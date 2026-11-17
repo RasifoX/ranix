@@ -16,6 +16,7 @@
 #include <kernel/tick.h>
 #include <kernel/time.h>
 #include <asm/cpu.h>
+#include <asm/sleep.h>
 #include <kernel/sync.h>
 void pic8259_mask(uint32_t irq);
 #include <kernel/board.h>
@@ -242,8 +243,6 @@ void lapic_bsp_tick_takeover(void)
 }
 
 /* ── Suspend (arch/x86_64/sleep.c) ───────────────────────────────────────── */
-extern volatile int sleep_frozen;      /* sleep.c: the BSP is in the s2idle loop */
-extern volatile int sleep_timer_fired;
 
 void lapic_timer_mask(void)
 {

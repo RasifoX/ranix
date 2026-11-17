@@ -57,6 +57,11 @@ void lapic_resume_cpu(void);
 void lapic_timer_start(void);
 void arch_smp_wake_cpu(int cpu_id, uint64_t page_phys);
 void arch_smp_park_send(int cpu_id);
+
+/* sleep.c, read by the timer interrupt in smp.c: the BSP is in the s2idle loop
+ * (its tick does no work), and a timer fired while it was */
+extern volatile int sleep_frozen;
+extern volatile int sleep_timer_fired;
 #endif
 
 #endif

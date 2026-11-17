@@ -179,6 +179,64 @@ static int sysfs_pci_fill(int type, int bdf, char *tmp)
 	return n;
 }
 
+/* The previous boot's kernel log, up to half a megabyte: a page at a time. */
+static ssize_t pstore_log_read(vfs_file_t *f, void *buf, size_t len)
+{
+	uint64_t ph = (uint64_t)buddy_alloc(0);
+	if (!ph) return -ENOMEM;
+	char *k = (char *)PHYS_TO_VIRT(ph);
+	size_t done = 0;
+	while (done < len) {
+		size_t want = len - done < 4096 ? len - done : 4096;
+		size_t got = pstore_prev_read((uint64_t)f->pos, k, want);
+		if (!got) break;
+		if (copy_fop_to_user((char *)buf + done, k, got) != 0) { buddy_free(ph, 0); return done ? (ssize_t)done : -EFAULT; }
+		f->pos += (off_t)got;
+		done += got;
+	}
+	buddy_free(ph, 0);
+	return (ssize_t)done;
+}
+
+/* /sys/block/NAME files: read-only flag, refused writes, ids, size, transfers. */
+static int sysfs_blk_fill(int type, int dev, char *tmp)
+{
+	int n = 0;
+	switch (type) {
+	case SF_BLK_RO: {
+		block_device_t *b = block_device_get(dev);
+		n = put_str(tmp, b && b->ro ? "1\n" : "0\n");
+		break;
+	}
+	case SF_BLK_RO_DENIED: {
+		block_device_t *b = block_device_get(dev);
+		if (b) { n = put_u64(tmp, b->ro_denied); tmp[n++] = '\n'; }
+		break;
+	}
+	case SF_BLK_ID: {
+		block_device_t *b = block_device_get(dev);
+		if (b) n = block_device_ids(b, tmp, 4096);
+		break;
+	}
+	case SF_BLK_SIZE: {
+		block_device_t *b = block_device_get(dev);
+		if (b) { n = put_u64(tmp, b->size_blocks); tmp[n++] = '\n'; }
+		break;
+	}
+	case SF_BLK_STAT: {
+		/* "<read-transfers> <sectors-read>": sequential readahead shows up as
+		 * far fewer transfers than sectors. */
+		block_device_t *b = block_device_get(dev);
+		if (b) {
+			n  = put_u64(tmp, b->nr_reads);     tmp[n++] = ' ';
+			n += put_u64(tmp + n, b->nr_read_secs); tmp[n++] = '\n';
+		}
+		break;
+	}
+	}
+	return n;
+}
+
 static ssize_t sysfs_file_read(vfs_file_t *f, void *buf, size_t len)
 {
 	sysfs_priv_t *pr = f->inode->priv;
@@ -188,22 +246,7 @@ static ssize_t sysfs_file_read(vfs_file_t *f, void *buf, size_t len)
 		process_t *me = task_current();
 		if (!capable_task(me, CAP_SYSLOG) && !capable_task(me, CAP_SYS_ADMIN)) return -EPERM;
 	}
-	if (pr->type == SF_PSTORE_LOG) {         /* up to half a megabyte: a page at a time */
-		uint64_t ph = (uint64_t)buddy_alloc(0);
-		if (!ph) return -ENOMEM;
-		char *k = (char *)PHYS_TO_VIRT(ph);
-		size_t done = 0;
-		while (done < len) {
-			size_t want = len - done < 4096 ? len - done : 4096;
-			size_t got = pstore_prev_read((uint64_t)f->pos, k, want);
-			if (!got) break;
-			if (copy_fop_to_user((char *)buf + done, k, got) != 0) { buddy_free(ph, 0); return done ? (ssize_t)done : -EFAULT; }
-			f->pos += (off_t)got;
-			done += got;
-		}
-		buddy_free(ph, 0);
-		return (ssize_t)done;
-	}
+	if (pr->type == SF_PSTORE_LOG) return pstore_log_read(f, buf, len);
 
 	uint64_t phys = (uint64_t)buddy_alloc(0);
 	if (!phys) return -1;
@@ -220,36 +263,9 @@ static ssize_t sysfs_file_read(vfs_file_t *f, void *buf, size_t len)
 	case SF_OSTYPE:    n = put_str(tmp, "Ranix\n");  break;
 	case SF_OSRELEASE: n = put_str(tmp, "6.6.0-ranix\n");  break;
 	case SF_HOSTNAME:  n = put_str(tmp, current_uts()->nodename); tmp[n++] = '\n'; break;
-	case SF_BLK_RO: {
-		block_device_t *b = block_device_get(pr->dev);
-		n = put_str(tmp, b && b->ro ? "1\n" : "0\n");
+	case SF_BLK_RO: case SF_BLK_RO_DENIED: case SF_BLK_ID: case SF_BLK_SIZE: case SF_BLK_STAT:
+		n = sysfs_blk_fill(pr->type, pr->dev, tmp);
 		break;
-	}
-	case SF_BLK_RO_DENIED: {
-		block_device_t *b = block_device_get(pr->dev);
-		if (b) { n = put_u64(tmp, b->ro_denied); tmp[n++] = '\n'; }
-		break;
-	}
-	case SF_BLK_ID: {
-		block_device_t *b = block_device_get(pr->dev);
-		if (b) n = block_device_ids(b, tmp, 4096);
-		break;
-	}
-	case SF_BLK_SIZE: {
-		block_device_t *b = block_device_get(pr->dev);
-		if (b) { n = put_u64(tmp, b->size_blocks); tmp[n++] = '\n'; }
-		break;
-	}
-	case SF_BLK_STAT: {
-		/* "<read-transfers> <sectors-read>": sequential readahead shows up as
-		 * far fewer transfers than sectors. */
-		block_device_t *b = block_device_get(pr->dev);
-		if (b) {
-			n  = put_u64(tmp, b->nr_reads);     tmp[n++] = ' ';
-			n += put_u64(tmp + n, b->nr_read_secs); tmp[n++] = '\n';
-		}
-		break;
-	}
 	case SF_CPU_ONLINE:
 	case SF_CPU_POSSIBLE:
 		if (smp_ncpus <= 1) { n = put_str(tmp, "0\n"); }

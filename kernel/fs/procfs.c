@@ -819,6 +819,73 @@ static int fill_sysvipc_file(int type, char *buf, size_t sz)
 
 static int procfs_fds_visible(int pid);
 
+/* /proc/PID/oom_score_adj and oom_score: 0..2000 for the score, the share of
+ * memory plus the adjustment */
+static int fill_proc_oom(char *tmp, int type, int pid)
+{
+	process_t *p = find_proc(pid);
+	long v = 0;
+	if (p) {
+		if (type == PROC_F_P_OOMADJ) v = p->oom_score_adj;
+		else {                              /* 0..2000: share of memory plus the adjustment */
+			uint64_t tot = buddy_total_pages() * 4096UL;
+			v = tot ? (long)((uint64_t)proc_rss_bytes(p) * 1000 / tot) : 0;
+			v += p->oom_score_adj;
+			if (v < 0) v = 0;
+			if (p->oom_score_adj <= -1000) v = 0;
+		}
+		proc_put(p);
+	}
+	char nb[24]; int k = 0, neg = v < 0; unsigned long u = neg ? (unsigned long)-v : (unsigned long)v;
+	char rv[24]; int r = 0;
+	do { rv[r++] = (char)('0' + u % 10); u /= 10; } while (u);
+	if (neg) nb[k++] = '-';
+	while (r) nb[k++] = rv[--r];
+	nb[k++] = '\n';
+	memcpy(tmp, nb, (size_t)k);
+	return k;
+}
+
+/* The /proc/sys files that print one fixed or global value; 0 for any other type. */
+static int fill_sysctl(char *tmp, int type)
+{
+	int n = 0;
+	switch (type) {
+	case PROC_F_SYS_HZ:           { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"100\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
+	case PROC_F_SYS_OSTYPE:       { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b, task_current()->uname_linux ? "Linux" : "Ranix"); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
+	case PROC_F_SYS_HOSTNAME:     { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,current_uts()->nodename); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
+	case PROC_F_SYS_DOMAINNAME:   { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,current_uts()->domainname); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
+	case PROC_F_SYS_OVERCOMMIT:   { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"0\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
+	case PROC_F_SYS_NGROUPS_MAX:  { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"65536\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
+	case PROC_F_SYS_PID_MAX:      { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"32768\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
+	case PROC_F_SYS_FILE_MAX:     { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"65536\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
+	case PROC_F_SYS_SOMAXCONN:    { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"128\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
+	case PROC_F_SYS_RMEM_DEFAULT: { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"212992\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
+	case PROC_F_SYS_WMEM_DEFAULT: { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"212992\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
+	case PROC_F_SYS_RMEM_MAX:     { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"134217728\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
+	case PROC_F_SYS_WMEM_MAX:     { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"134217728\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
+	case PROC_F_SYS_DENTRY:       { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_u64(&b,(uint64_t)vfs_dentry_count()); pb_str(&b,"\t0\t45\t0\t0\t0\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
+	case PROC_F_SYS_NFILE:        { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"4096\t0\t65536\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
+	case PROC_F_SYS_RANDOMIZE_VA: { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"0\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
+	case PROC_F_SYS_CORE_PATTERN: { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,core_pattern); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
+	case PROC_F_SYS_KPTR_RESTRICT:  { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_u64(&b,(uint64_t)kptr_restrict);  pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
+	case PROC_F_SYS_RANIX_SPLASH: n = splash_ctl_read(tmp, PROCFS_BUF_SIZE); break;
+	case PROC_F_SYS_RANIX_DEADLINE: { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_u64(&b,(uint64_t)(wdog_deadline_left ? wdog_deadline_left() : 0)); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
+	case PROC_F_SYS_IPC_FIRST ... PROC_F_SYSVIPC_MSG:
+		n = fill_sysvipc_file(type, tmp, PROCFS_BUF_SIZE); break;
+	case PROC_F_SYS_PIPE_MAX: { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_u64(&b, pipe_max_size); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
+	case PROC_F_SYS_TAINTED: { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b, "0\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
+	case PROC_F_SYS_DMESG_RESTRICT: { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_u64(&b,(uint64_t)dmesg_restrict); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
+	case PROC_F_SYS_MAX_MAP_COUNT:  { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"65530\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
+	case PROC_F_SYS_SWAPPINESS:     { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_u64(&b, (uint64_t)vm_swappiness); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
+	case PROC_F_SYS_MMAP_MIN:       { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_u64(&b,MMAP_MIN_ADDR); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
+	case PROC_F_SYS_SUID_DUMPABLE:  { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_u64(&b,(uint64_t)suid_dumpable); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
+	default: n = 0; break;
+	}
+	return n;
+}
+
+
 static ssize_t procfs_file_read(vfs_file_t *f, void *buf, size_t len)
 {
 	procfs_inode_priv_t *pr = f->inode->priv;
@@ -859,30 +926,7 @@ static ssize_t procfs_file_read(vfs_file_t *f, void *buf, size_t len)
 	case PROC_F_P_STAT:   n = fill_proc_stat(tmp,   PROCFS_BUF_SIZE, pr->pid); break;
 	case PROC_F_P_STATM:  n = fill_proc_statm(tmp,  PROCFS_BUF_SIZE, pr->pid); break;
 	case PROC_F_P_OOMADJ:
-	case PROC_F_P_OOMSCORE: {
-		process_t *p = find_proc(pr->pid);
-		long v = 0;
-		if (p) {
-			if (pr->type == PROC_F_P_OOMADJ) v = p->oom_score_adj;
-			else {                              /* 0..2000: share of memory plus the adjustment */
-				uint64_t tot = buddy_total_pages() * 4096UL;
-				v = tot ? (long)((uint64_t)proc_rss_bytes(p) * 1000 / tot) : 0;
-				v += p->oom_score_adj;
-				if (v < 0) v = 0;
-				if (p->oom_score_adj <= -1000) v = 0;
-			}
-			proc_put(p);
-		}
-		char nb[24]; int k = 0, neg = v < 0; unsigned long u = neg ? (unsigned long)-v : (unsigned long)v;
-		char rv[24]; int r = 0;
-		do { rv[r++] = (char)('0' + u % 10); u /= 10; } while (u);
-		if (neg) nb[k++] = '-';
-		while (r) nb[k++] = rv[--r];
-		nb[k++] = '\n';
-		memcpy(tmp, nb, (size_t)k);
-		n = k;
-		break;
-	}
+	case PROC_F_P_OOMSCORE: n = fill_proc_oom(tmp, pr->type, pr->pid); break;
 	case PROC_F_P_SYSCALL: n = fill_proc_syscall(tmp, PROCFS_BUF_SIZE, pr->pid); break;
 	case PROC_F_P_AUXV:   n = fill_proc_auxv(tmp, PROCFS_BUF_SIZE, pr->pid); break;
 	case PROC_F_P_MOUNTINFO: n = (int)vfs_proc_mountinfo(tmp, PROCFS_BUF_SIZE); break;
@@ -896,36 +940,7 @@ static ssize_t procfs_file_read(vfs_file_t *f, void *buf, size_t len)
 	case PROC_F_NET_IF6:   n = fill_net_if_inet6(tmp, PROCFS_BUF_SIZE); break;
 	case PROC_F_NET_UNIX:  n = fill_net_unix(tmp,  PROCFS_BUF_SIZE); break;
 	case PROC_F_NET_PNP:   n = fill_net_pnp(tmp,   PROCFS_BUF_SIZE); break;
-	case PROC_F_SYS_HZ:           { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"100\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_OSTYPE:       { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b, task_current()->uname_linux ? "Linux" : "Ranix"); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_HOSTNAME:     { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,current_uts()->nodename); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_DOMAINNAME:   { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,current_uts()->domainname); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_OVERCOMMIT:   { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"0\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_NGROUPS_MAX:  { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"65536\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_PID_MAX:      { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"32768\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_FILE_MAX:     { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"65536\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_SOMAXCONN:    { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"128\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_RMEM_DEFAULT: { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"212992\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_WMEM_DEFAULT: { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"212992\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_RMEM_MAX:     { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"134217728\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_WMEM_MAX:     { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"134217728\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_DENTRY:       { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_u64(&b,(uint64_t)vfs_dentry_count()); pb_str(&b,"\t0\t45\t0\t0\t0\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_NFILE:        { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"4096\t0\t65536\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_RANDOMIZE_VA: { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"0\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_CORE_PATTERN: { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,core_pattern); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_KPTR_RESTRICT:  { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_u64(&b,(uint64_t)kptr_restrict);  pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_RANIX_SPLASH: n = splash_ctl_read(tmp, PROCFS_BUF_SIZE); break;
-	case PROC_F_SYS_RANIX_DEADLINE: { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_u64(&b,(uint64_t)(wdog_deadline_left ? wdog_deadline_left() : 0)); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_IPC_FIRST ... PROC_F_SYSVIPC_MSG:
-		n = fill_sysvipc_file(pr->type, tmp, PROCFS_BUF_SIZE); break;
-	case PROC_F_SYS_PIPE_MAX: { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_u64(&b, pipe_max_size); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_TAINTED: { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b, "0\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_DMESG_RESTRICT: { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_u64(&b,(uint64_t)dmesg_restrict); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_MAX_MAP_COUNT:  { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"65530\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_SWAPPINESS:     { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_u64(&b, (uint64_t)vm_swappiness); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_MMAP_MIN:       { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_u64(&b,MMAP_MIN_ADDR); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_SUID_DUMPABLE:  { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_u64(&b,(uint64_t)suid_dumpable); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	default: n = 0; break;
+	default: n = fill_sysctl(tmp, pr->type); break;
 	}
 
 	/* serve from pos */
@@ -942,49 +957,56 @@ static ssize_t procfs_file_read(vfs_file_t *f, void *buf, size_t len)
 	return ret;
 }
 
+/* oom_score_adj: -1000..1000; anyone may make themselves a likelier victim,
+ * lowering takes root */
+static ssize_t oom_adj_write(int pid, const void *buf, size_t len)
+{
+	char tmp[16];
+	size_t n = len < sizeof(tmp) - 1 ? len : sizeof(tmp) - 1;
+	if (copy_fop_from_user(tmp, buf, n) != 0) return -EFAULT;
+	tmp[n] = '\0';
+	int neg = tmp[0] == '-', i = neg, v = 0;
+	if (tmp[i] < '0' || tmp[i] > '9') return -EINVAL;
+	for (; tmp[i] >= '0' && tmp[i] <= '9'; i++) v = v * 10 + (tmp[i] - '0');
+	if (neg) v = -v;
+	if (v < -1000 || v > 1000) return -EINVAL;
+	process_t *p = find_proc(pid);
+	if (!p) return -ESRCH;
+	process_t *me = task_current();
+	int ok = (me->euid == 0) || ((me->euid == p->uid) && v >= p->oom_score_adj);
+	if (ok) p->oom_score_adj = v;
+	proc_put(p);
+	return ok ? (ssize_t)len : -13;
+}
+
+/* kernel.hostname: CAP_SYS_ADMIN, or the same in a UTS namespace of its own */
+static ssize_t hostname_write(const void *buf, size_t len)
+{
+	if (len == 0 || len >= 65) return -EINVAL;
+	char tmp[65];
+	if (copy_fop_from_user(tmp, buf, len) != 0) return -EFAULT;
+	size_t n = len;
+	if (n > 0 && tmp[n-1] == '\n') n--;
+	if (n >= 65) return -EINVAL;
+	process_t *wr = task_current();
+	if (!capable_task(wr, CAP_SYS_ADMIN) &&
+	    !(cap_has(wr->cap_effective, CAP_SYS_ADMIN) && wr->uts_ns && wr->uts_ns != &init_uts_ns))
+		return -EPERM;
+	if (n > 0) {
+		uts_namespace_t *ns = current_uts();
+		memcpy(ns->nodename, tmp, n);
+		ns->nodename[n] = '\0';
+	}
+	return (ssize_t)len;
+}
+
 static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 {
 	procfs_inode_priv_t *pr = f->inode->priv;
 	if (!pr) return -1;
 
-	if (pr->type == PROC_F_P_OOMADJ) {
-		char tmp[16];
-		size_t n = len < sizeof(tmp) - 1 ? len : sizeof(tmp) - 1;
-		if (copy_fop_from_user(tmp, buf, n) != 0) return -EFAULT;
-		tmp[n] = '\0';
-		int neg = tmp[0] == '-', i = neg, v = 0;
-		if (tmp[i] < '0' || tmp[i] > '9') return -EINVAL;
-		for (; tmp[i] >= '0' && tmp[i] <= '9'; i++) v = v * 10 + (tmp[i] - '0');
-		if (neg) v = -v;
-		if (v < -1000 || v > 1000) return -EINVAL;
-		process_t *p = find_proc(pr->pid);
-		if (!p) return -ESRCH;
-		process_t *me = task_current();
-		/* anyone may make themselves a likelier victim; lowering takes root */
-		int ok = (me->euid == 0) || ((me->euid == p->uid) && v >= p->oom_score_adj);
-		if (ok) p->oom_score_adj = v;
-		proc_put(p);
-		return ok ? (ssize_t)len : -13;
-	}
-
-	if (pr->type == PROC_F_SYS_HOSTNAME) {
-		if (len == 0 || len >= 65) return -EINVAL;
-		char tmp[65];
-		if (copy_fop_from_user(tmp, buf, len) != 0) return -EFAULT;
-		size_t n = len;
-		if (n > 0 && tmp[n-1] == '\n') n--;
-		if (n >= 65) return -EINVAL;
-		process_t *wr = task_current();
-		if (!capable_task(wr, CAP_SYS_ADMIN) &&
-		    !(cap_has(wr->cap_effective, CAP_SYS_ADMIN) && wr->uts_ns && wr->uts_ns != &init_uts_ns))
-			return -EPERM;
-		if (n > 0) {
-			uts_namespace_t *ns = current_uts();
-			memcpy(ns->nodename, tmp, n);
-			ns->nodename[n] = '\0';
-		}
-		return (ssize_t)len;
-	}
+	if (pr->type == PROC_F_P_OOMADJ) return oom_adj_write(pr->pid, buf, len);
+	if (pr->type == PROC_F_SYS_HOSTNAME) return hostname_write(buf, len);
 	if (pr->type == PROC_F_SYS_CORE_PATTERN) {
 		if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
 		if (len == 0 || len >= 128) return -EINVAL;

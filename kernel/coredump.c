@@ -105,6 +105,78 @@ static int core_write(int fd, const void *kbuf, size_t len)
 }
 
 /* 1 if a core file was written: the wait status then carries WCOREDUMP */
+/* Where the core goes: core_pattern, under the task's cwd when it is relative.
+ * 0 if the absolute pattern does not fit. */
+static int core_path(process_t *proc, char *path, size_t size)
+{
+	if (core_pattern[0] == '/') {
+		size_t n = strlen(core_pattern);
+		if (n >= size) return 0;
+		memcpy(path, core_pattern, n + 1);
+		return 1;
+	}
+	fs_path_t *held = fs_cwd_get(proc->fs);
+	const char *cwd = held->s;
+	int n = 0;
+	for (const char *s = cwd; *s && n < 200; s++) path[n++] = *s;
+	fs_path_put(held);
+	if (n == 0 || path[n - 1] != '/') path[n++] = '/';
+	for (const char *s = core_pattern; *s && n < 250; s++) path[n++] = *s;
+	path[n] = '\0';
+	return 1;
+}
+
+/* The NOTE section: NT_PRSTATUS (signal, pid, registers) then NT_PRPSINFO
+ * (name, pid), each under the name "CORE". Nonzero on a write error. */
+static int core_write_notes(int fd, process_t *proc, int sig, arch_context_t *tf)
+{
+	uint8_t nb[8 + 4 + 4 + PRSTATUS_SIZE > 8 + 4 + 4 + PRPSINFO_SIZE
+	           ? 8 + 4 + 4 + PRSTATUS_SIZE : 8 + 4 + 4 + PRPSINFO_SIZE];
+	/* PRSTATUS */
+	memset(nb, 0, sizeof(nb));
+	*(uint32_t *)(nb + 0) = 5;              /* namesz "CORE\0" */
+	*(uint32_t *)(nb + 4) = PRSTATUS_SIZE;  /* descsz */
+	*(uint32_t *)(nb + 8) = NT_PRSTATUS;
+	memcpy(nb + 12, "CORE", 4);             /* name, 8-byte slot (padded) */
+	uint8_t *desc = nb + 20;
+	*(int16_t *)(desc + 12) = (int16_t)sig; /* pr_cursig */
+	*(int32_t *)(desc + 32) = (int32_t)proc->pid; /* pr_pid */
+	fill_pr_reg((uint64_t *)(desc + PRSTATUS_REG_OFF), tf);
+	if (core_write(fd, nb, 20 + PRSTATUS_SIZE)) return 1;
+
+	/* PRPSINFO */
+	memset(nb, 0, sizeof(nb));
+	*(uint32_t *)(nb + 0) = 5;
+	*(uint32_t *)(nb + 4) = PRPSINFO_SIZE;
+	*(uint32_t *)(nb + 8) = NT_PRPSINFO;
+	memcpy(nb + 12, "CORE", 4);
+	desc = nb + 20;
+	int nl = 0; while (proc->name[nl] && nl < 15) { desc[40 + nl] = proc->name[nl]; nl++; }
+	*(int32_t *)(desc + 24) = (int32_t)proc->pid; /* pr_pid */
+	if (core_write(fd, nb, 20 + PRPSINFO_SIZE)) return 1;
+	return 0;
+}
+
+/* One PT_LOAD body per VMA, page by page: zeros where nothing is mapped. */
+static void core_write_memory(int fd, process_t *proc, uint64_t total)
+{
+	static uint8_t zero[4096];
+	uint64_t written = 0;
+	for (vma_t *v = proc->vm->vmas; v && written < total; v = v->next) {
+		if (v->size == 0) continue;
+		if (written + v->size > total) break;
+		for (uint64_t a = 0; a < v->size; a += 4096) {
+			void *uaddr = (void *)(v->vaddr + a);
+			size_t chunk = (v->size - a) < 4096 ? (size_t)(v->size - a) : 4096;
+			if (user_pages_mapped(uaddr, chunk) || swap_pte_at(proc->vm, (uint64_t)uaddr))
+				core_write(fd, uaddr, chunk);
+			else
+				core_write(fd, zero, chunk);
+		}
+		written += v->size;
+	}
+}
+
 int coredump(process_t *proc, int sig, arch_context_t *tf)
 {
 	if (!proc || !core_signal(sig) || core_pattern[0] == '\0') return 0;
@@ -128,20 +200,7 @@ int coredump(process_t *proc, int sig, arch_context_t *tf)
 	}
 
 	char path[256];
-	if (core_pattern[0] == '/') {
-		size_t n = strlen(core_pattern);
-		if (n >= sizeof(path)) return 0;
-		memcpy(path, core_pattern, n + 1);
-	} else {
-		fs_path_t *held = fs_cwd_get(proc->fs);
-		const char *cwd = held->s;
-		int n = 0;
-		for (const char *s = cwd; *s && n < 200; s++) path[n++] = *s;
-		fs_path_put(held);
-		if (n == 0 || path[n - 1] != '/') path[n++] = '/';
-		for (const char *s = core_pattern; *s && n < 250; s++) path[n++] = *s;
-		path[n] = '\0';
-	}
+	if (!core_path(proc, path, sizeof(path))) return 0;
 
 	int fd;
 	if (as_root) {   /* Linux: only the fsuid becomes root's, for the open */
@@ -190,52 +249,9 @@ int coredump(process_t *proc, int sig, arch_context_t *tf)
 		off += v->size;
 	}
 
-	/* NOTE section: NT_PRSTATUS then NT_PRPSINFO, name "CORE" */
-	{
-		uint8_t nb[8 + 4 + 4 + PRSTATUS_SIZE > 8 + 4 + 4 + PRPSINFO_SIZE
-		           ? 8 + 4 + 4 + PRSTATUS_SIZE : 8 + 4 + 4 + PRPSINFO_SIZE];
-		/* PRSTATUS */
-		memset(nb, 0, sizeof(nb));
-		*(uint32_t *)(nb + 0) = 5;              /* namesz "CORE\0" */
-		*(uint32_t *)(nb + 4) = PRSTATUS_SIZE;  /* descsz */
-		*(uint32_t *)(nb + 8) = NT_PRSTATUS;
-		memcpy(nb + 12, "CORE", 4);             /* name, 8-byte slot (padded) */
-		uint8_t *desc = nb + 20;
-		*(int16_t *)(desc + 12) = (int16_t)sig; /* pr_cursig */
-		*(int32_t *)(desc + 32) = (int32_t)proc->pid; /* pr_pid */
-		fill_pr_reg((uint64_t *)(desc + PRSTATUS_REG_OFF), tf);
-		if (core_write(fd, nb, 20 + PRSTATUS_SIZE)) goto done;
+	if (core_write_notes(fd, proc, sig, tf)) goto done;
 
-		/* PRPSINFO */
-		memset(nb, 0, sizeof(nb));
-		*(uint32_t *)(nb + 0) = 5;
-		*(uint32_t *)(nb + 4) = PRPSINFO_SIZE;
-		*(uint32_t *)(nb + 8) = NT_PRPSINFO;
-		memcpy(nb + 12, "CORE", 4);
-		desc = nb + 20;
-		int nl = 0; while (proc->name[nl] && nl < 15) { desc[40 + nl] = proc->name[nl]; nl++; }
-		*(int32_t *)(desc + 24) = (int32_t)proc->pid; /* pr_pid */
-		if (core_write(fd, nb, 20 + PRPSINFO_SIZE)) goto done;
-	}
-
-	/* memory: one PT_LOAD body per VMA, page by page (zeros for unmapped) */
-	{
-		static uint8_t zero[4096];
-		uint64_t written = 0;
-		for (vma_t *v = proc->vm->vmas; v && written < total; v = v->next) {
-			if (v->size == 0) continue;
-			if (written + v->size > total) break;
-			for (uint64_t a = 0; a < v->size; a += 4096) {
-				void *uaddr = (void *)(v->vaddr + a);
-				size_t chunk = (v->size - a) < 4096 ? (size_t)(v->size - a) : 4096;
-				if (user_pages_mapped(uaddr, chunk) || swap_pte_at(proc->vm, (uint64_t)uaddr))
-					core_write(fd, uaddr, chunk);
-				else
-					core_write(fd, zero, chunk);
-			}
-			written += v->size;
-		}
-	}
+	core_write_memory(fd, proc, total);
 
 done:
 	vfs_close(fd);

@@ -219,6 +219,57 @@ static uint32_t tsc_khz(void)
 #define COPY_OUT(x) (copy_to_user(uarg, &(x), sizeof(x)) ? -EFAULT : 0)
 
 /* the vcpu ioctls past the registers: events, MSRs, CPUID, FPU, debug */
+/* The vCPU's run state and its in-kernel local APIC. */
+static int vcpu_ioctl_apic(kvm_vcpu_t *v, uint32_t cmd, void *uarg)
+{
+	int r;
+	switch (cmd) {
+	case KVM_GET_MP_STATE: {
+		/* without the APIC here the VMM keeps halts and SIPIs: always runnable */
+		struct kvm_mp_state mp = { v->mp_state };
+		return COPY_OUT(mp);
+	}
+	case KVM_SET_MP_STATE: {
+		struct kvm_mp_state mp;
+		if ((r = COPY_IN(mp))) return r;
+		if (mp.mp_state == KVM_MP_STATE_RUNNABLE) { v->mp_state = mp.mp_state; return 0; }
+		if (!v->apic || mp.mp_state > KVM_MP_STATE_SIPI_RECEIVED) return -EINVAL;
+		if (mp.mp_state == KVM_MP_STATE_SIPI_RECEIVED) {   /* the SIPI arrived: start at its vector */
+			v->sipi_pending = 1;
+			mp.mp_state = KVM_MP_STATE_INIT_RECEIVED;
+		}
+		v->mp_state = mp.mp_state;
+		return 0;
+	}
+	case KVM_TPR_ACCESS_REPORTING:
+	case KVM_SET_VAPIC_ADDR:
+		/* QEMU's TPR patching for old 32-bit guests: it acts on TPR access
+		 * reports, which this KVM never sends, so it never starts. Taken
+		 * and left unused. */
+		return v->apic ? 0 : -ENXIO;
+	case KVM_GET_LAPIC: {
+		if (!v->apic) return -ENXIO;
+		struct kvm_lapic_state *st = kmalloc(sizeof(*st));
+		if (!st) return -ENOMEM;
+		kvm_lapic_get(v, st);
+		r = copy_to_user(uarg, st, sizeof(*st)) ? -EFAULT : 0;
+		kfree(st);
+		return r;
+	}
+	case KVM_SET_LAPIC: {
+		if (!v->apic) return -ENXIO;
+		struct kvm_lapic_state *st = kmalloc(sizeof(*st));
+		if (!st) return -ENOMEM;
+		r = copy_from_user(st, uarg, sizeof(*st)) ? -EFAULT : 0;
+		if (!r) kvm_lapic_set(v, st);
+		kfree(st);
+		return r;
+	}
+	default:
+		return kvm_unknown("vcpu", cmd);
+	}
+}
+
 static int vcpu_ioctl_more(kvm_vcpu_t *v, uint32_t cmd, void *uarg)
 {
 	int r;
@@ -272,47 +323,6 @@ static int vcpu_ioctl_more(kvm_vcpu_t *v, uint32_t cmd, void *uarg)
 			if (x.xcrs[i].xcr != 0 || vmx_set_xcr0(v, x.xcrs[i].value)) return -EINVAL;
 		return 0;
 	}
-	case KVM_GET_MP_STATE: {
-		/* without the APIC here the VMM keeps halts and SIPIs: always runnable */
-		struct kvm_mp_state mp = { v->mp_state };
-		return COPY_OUT(mp);
-	}
-	case KVM_SET_MP_STATE: {
-		struct kvm_mp_state mp;
-		if ((r = COPY_IN(mp))) return r;
-		if (mp.mp_state == KVM_MP_STATE_RUNNABLE) { v->mp_state = mp.mp_state; return 0; }
-		if (!v->apic || mp.mp_state > KVM_MP_STATE_SIPI_RECEIVED) return -EINVAL;
-		if (mp.mp_state == KVM_MP_STATE_SIPI_RECEIVED) {   /* the SIPI arrived: start at its vector */
-			v->sipi_pending = 1;
-			mp.mp_state = KVM_MP_STATE_INIT_RECEIVED;
-		}
-		v->mp_state = mp.mp_state;
-		return 0;
-	}
-	case KVM_TPR_ACCESS_REPORTING:
-	case KVM_SET_VAPIC_ADDR:
-		/* QEMU's TPR patching for old 32-bit guests: it acts on TPR access
-		 * reports, which this KVM never sends, so it never starts. Taken
-		 * and left unused. */
-		return v->apic ? 0 : -ENXIO;
-	case KVM_GET_LAPIC: {
-		if (!v->apic) return -ENXIO;
-		struct kvm_lapic_state *st = kmalloc(sizeof(*st));
-		if (!st) return -ENOMEM;
-		kvm_lapic_get(v, st);
-		r = copy_to_user(uarg, st, sizeof(*st)) ? -EFAULT : 0;
-		kfree(st);
-		return r;
-	}
-	case KVM_SET_LAPIC: {
-		if (!v->apic) return -ENXIO;
-		struct kvm_lapic_state *st = kmalloc(sizeof(*st));
-		if (!st) return -ENOMEM;
-		r = copy_from_user(st, uarg, sizeof(*st)) ? -EFAULT : 0;
-		if (!r) kvm_lapic_set(v, st);
-		kfree(st);
-		return r;
-	}
 	case KVM_GET_VCPU_EVENTS: {
 		struct kvm_vcpu_events e;
 		if ((r = vmx_get_events(v, &e))) return r;
@@ -351,7 +361,7 @@ static int vcpu_ioctl_more(kvm_vcpu_t *v, uint32_t cmd, void *uarg)
 	case KVM_ENABLE_CAP:
 		return -EINVAL;
 	default:
-		return kvm_unknown("vcpu", cmd);
+		return vcpu_ioctl_apic(v, cmd, uarg);
 	}
 }
 
