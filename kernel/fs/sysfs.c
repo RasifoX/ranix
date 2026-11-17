@@ -286,7 +286,7 @@ static ssize_t sysfs_file_read(vfs_file_t *f, void *buf, size_t len)
 	}
 	case SF_BACKLIGHT: {
 		int v = backlight_get();
-		if (v < 0) return -ENODEV;
+		if (v < 0) { buddy_free(phys, 0); return -ENODEV; }   /* no panel to ask */
 		n = put_u64(tmp, (uint64_t)v); tmp[n++] = '\n';
 		break;
 	}
