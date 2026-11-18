@@ -11,6 +11,7 @@
 #include <kernel/cgroup.h>
 #include <kernel/net/tcp.h>
 #include <kernel/errno.h>
+#include <kernel/vfs.h>
 
 /* ── global socket table (dynamic) ──────────────────────── */
 
@@ -261,6 +262,7 @@ int unix_send_scm(socket_t *s, const void *data, uint16_t len, void **files, int
     skb->cg = cg;
     for (int i = 0; i < nfiles; i++) skb->scm_files[i] = files[i];
     skb->scm_nfiles = (uint8_t)nfiles;
+    unix_inflight_add(skb->scm_files, nfiles);
 
     uint64_t f = spin_lock_irq(&peer->recv_lock);
     skb->next = NULL;
@@ -273,6 +275,129 @@ int unix_send_scm(socket_t *s, const void *data, uint16_t len, void **files, int
     if (w) task_wake(w);
     poll_notify_key(peer);   /* a poll()/epoll waiter hears it too, as for plain data */
     return (int)len;
+}
+
+/* ── AF_UNIX garbage collection ──────────────────────────
+ * A socket passed into a receive queue that only passed sockets can reach is
+ * never read again: a socket sent through itself, or two sent through each
+ * other, then closed. Nothing would close them, nor the files waiting with
+ * them. This is Linux's unix_gc: every socket in flight whose file has no
+ * reference but its passed copies is a candidate. The copies that wait in
+ * candidates' own queues are taken off each candidate's count; one with copies
+ * left is held from outside, and so is all it carries, transitively. The
+ * candidates left are a closed loop: their queues are emptied, which closes
+ * what they carry and lets the loop go.
+ *
+ * In-flight counts change only under unix_gc_lock, as a file enters a queue
+ * (unix_send_scm) or leaves it (recvmsg, a dropped skb), so a candidate can not
+ * be received while the collector looks: it has no descriptor to read it by.
+ * Lock order: unix_gc_lock, then a socket's recv_lock. */
+static spinlock_t unix_gc_lock = SPINLOCK_INIT;
+static socket_t  *gc_inflight;    /* sockets with copies in flight */
+static uint32_t   gc_total;
+static int        gc_running;
+
+enum { GC_NONE, GC_CAND, GC_ALIVE };
+
+static socket_t *scm_unix_sock(void *file)
+{
+    vfs_file_t *f = file;
+    if (!f || !vfs_file_is_socket(f)) return NULL;
+    socket_t *s = f->inode->priv;
+    return s && s->domain == AF_UNIX ? s : NULL;
+}
+
+void unix_inflight_add(void **files, int n)
+{
+    uint64_t f = spin_lock_irq(&unix_gc_lock);
+    for (int i = 0; i < n; i++) {
+        socket_t *s = scm_unix_sock(files[i]);
+        if (!s) continue;
+        if (!s->unix_inflight++) {
+            s->gc_prev = NULL;
+            s->gc_next = gc_inflight;
+            if (gc_inflight) gc_inflight->gc_prev = s;
+            gc_inflight = s;
+        }
+        s->gc_file = files[i];
+        gc_total++;
+    }
+    spin_unlock_irq(&unix_gc_lock, f);
+}
+
+void unix_inflight_del(void **files, int n)
+{
+    uint64_t f = spin_lock_irq(&unix_gc_lock);
+    for (int i = 0; i < n; i++) {
+        socket_t *s = scm_unix_sock(files[i]);
+        if (!s || !s->unix_inflight) continue;
+        gc_total--;
+        if (--s->unix_inflight) continue;
+        if (s->gc_prev) s->gc_prev->gc_next = s->gc_next;
+        else            gc_inflight = s->gc_next;
+        if (s->gc_next) s->gc_next->gc_prev = s->gc_prev;
+        s->gc_next = s->gc_prev = NULL;
+        s->gc_state = GC_NONE;
+    }
+    spin_unlock_irq(&unix_gc_lock, f);
+}
+
+/* For each candidate whose copy waits in s's queue: take one off its count
+ * (dec), or, s being held, hold it too. Returns how many became held. */
+static int gc_scan_queue(socket_t *s, int dec)
+{
+    int held = 0;
+    uint64_t f = spin_lock_irq(&s->recv_lock);
+    for (skb_t *skb = s->recv_head; skb; skb = skb->next)
+        for (int i = 0; i < skb->scm_nfiles; i++) {
+            socket_t *c = scm_unix_sock(skb->scm_files[i]);
+            if (!c || c->gc_state != GC_CAND) continue;
+            if (dec) { if (c->gc_refs) c->gc_refs--; }
+            else if (!c->gc_refs++) held++;
+        }
+    spin_unlock_irq(&s->recv_lock, f);
+    return held;
+}
+
+void unix_gc(void)
+{
+    skb_t *hit = NULL;
+    uint64_t f = spin_lock_irq(&unix_gc_lock);
+    if (!gc_total || gc_running) { spin_unlock_irq(&unix_gc_lock, f); return; }
+    gc_running = 1;
+    for (socket_t *s = gc_inflight; s; s = s->gc_next) {
+        vfs_file_t *file = s->gc_file;
+        s->gc_refs = s->unix_inflight;
+        s->gc_state = file->refcount == s->unix_inflight ? GC_CAND : GC_NONE;
+    }
+    for (socket_t *s = gc_inflight; s; s = s->gc_next)
+        if (s->gc_state == GC_CAND) gc_scan_queue(s, 1);
+    /* held from outside: whatever it carries is reachable through it */
+    for (int changed = 1; changed; ) {
+        changed = 0;
+        for (socket_t *s = gc_inflight; s; s = s->gc_next)
+            if (s->gc_state == GC_CAND && s->gc_refs) {
+                s->gc_state = GC_ALIVE;
+                gc_scan_queue(s, 0);
+                changed = 1;
+            }
+    }
+    for (socket_t *s = gc_inflight; s; s = s->gc_next) {
+        if (s->gc_state != GC_CAND) { s->gc_state = GC_NONE; continue; }
+        s->gc_state = GC_NONE;
+        uint64_t g = spin_lock_irq(&s->recv_lock);
+        skb_t *q = s->recv_head;
+        s->recv_head = s->recv_tail = NULL;
+        spin_unlock_irq(&s->recv_lock, g);
+        while (q) { skb_t *n = q->next; q->next = hit; hit = q; q = n; }
+    }
+    spin_unlock_irq(&unix_gc_lock, f);
+    /* closing what they carried frees the loop; that may run unix_gc again,
+     * which finds gc_running and leaves it to the next close */
+    while (hit) { skb_t *n = hit->next; skb_free(hit); hit = n; }
+    f = spin_lock_irq(&unix_gc_lock);
+    gc_running = 0;
+    spin_unlock_irq(&unix_gc_lock, f);
 }
 
 /* ── ICMP delivery to RAW sockets ───────────────────────── */

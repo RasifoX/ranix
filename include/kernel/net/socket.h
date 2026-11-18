@@ -203,6 +203,14 @@ typedef struct socket {
     uint32_t  nl_groups;        /* joined multicast groups (nothing is sent to them) */
 
     struct net_namespace *net_ns;   /* network namespace this socket lives in */
+
+    /* AF_UNIX garbage collection (socket.c, unix_gc): how many passed copies of
+     * this socket's file wait in receive queues, and that file */
+    uint32_t       unix_inflight;
+    uint32_t       gc_refs;
+    uint8_t        gc_state;
+    struct socket *gc_next, *gc_prev;
+    void          *gc_file;
 } socket_t;
 
 /* Per-process socket table — max 16 sockets per process for now */
@@ -219,6 +227,12 @@ struct netdev;
 void      sock_packet_deliver(struct netdev *dev, const uint8_t *frame, uint16_t len);   /* AF_PACKET tap */
 int       net_dev_ifindex(struct netdev *dev);   /* 1-based, in its namespace; 0 if gone */
 void      sock_put(socket_t *s);    /* refcount--; frees the socket at 0 (NULL-safe) */
+
+/* SCM_RIGHTS files entering (sendmsg) and leaving (recvmsg, a dropped skb) a
+ * receive queue, and the collector of AF_UNIX sockets only those queues keep */
+void      unix_inflight_add(void **files, int n);
+void      unix_inflight_del(void **files, int n);
+void      unix_gc(void);
 
 /* UDP delivery hook (ns = the receiving device's network namespace) */
 void sock_udp_deliver(struct net_namespace *ns, uint32_t src_ip, uint16_t src_port,

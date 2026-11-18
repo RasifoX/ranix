@@ -4,6 +4,7 @@
  */
 #include <kernel/board.h>
 #include <kernel/net/net.h>
+#include <kernel/net/socket.h>
 #include <kernel/net/eth.h>
 #include <kernel/net/ipv6.h>
 #include <kernel/net/ndp.h>
@@ -53,12 +54,49 @@ skb_t *skb_alloc_big(uint32_t cap)
     return s;
 }
 
-void skb_free(skb_t *skb)
+/* Files passed with SCM_RIGHTS ride in the skb until recvmsg takes them. An skb
+ * that goes any other way (its socket closed unread, read() took only the
+ * bytes) closes them, as Linux's unix_destruct_scm does. Closing one can free a
+ * socket whose queue holds more passed files, so they go through one list
+ * drained in a loop, not by recursion: sockets nested in each other's queues
+ * thousands deep would otherwise overflow the kernel stack. Whoever finds the
+ * list being drained leaves its skb there for the drainer. */
+static spinlock_t scm_lock = SPINLOCK_INIT;
+static skb_t     *scm_pending;
+static int        scm_draining;
+
+static void skb_release(skb_t *skb)
 {
-    if (!skb) return;
     cgroup_file_release(skb->cg, SKB_TRUESIZE(skb));
     if (skb->ext) kfree(skb->ext);
     kfree(skb);
+}
+
+static void skb_free_scm(skb_t *skb)
+{
+    uint64_t f = spin_lock_irq(&scm_lock);
+    skb->next = scm_pending;
+    scm_pending = skb;
+    if (scm_draining) { spin_unlock_irq(&scm_lock, f); return; }
+    scm_draining = 1;
+    while ((skb = scm_pending) != NULL) {
+        scm_pending = skb->next;
+        spin_unlock_irq(&scm_lock, f);
+        unix_inflight_del(skb->scm_files, skb->scm_nfiles);
+        for (int i = 0; i < skb->scm_nfiles; i++) vfs_file_put((vfs_file_t *)skb->scm_files[i]);
+        skb->scm_nfiles = 0;
+        skb_release(skb);
+        f = spin_lock_irq(&scm_lock);
+    }
+    scm_draining = 0;
+    spin_unlock_irq(&scm_lock, f);
+}
+
+void skb_free(skb_t *skb)
+{
+    if (!skb) return;
+    if (skb->scm_nfiles) skb_free_scm(skb);
+    else skb_release(skb);
 }
 
 /* ── netdev registry (dynamic) ───────────────────────────── */

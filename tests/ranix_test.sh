@@ -486,6 +486,7 @@ check "c-deaddir"     "OK"            "$(timeout 40 /bin/test_deaddir 2>&1 | tai
 check "c-brkbig"      "OK"            "$(timeout 60 /bin/test_brkbig 2>&1 | tail -1)"
 check "c-renameloop"  "OK"            "$(timeout 60 /bin/test_renameloop 2>&1 | tail -1)"
 check "c-sysfsleak"    "OK"            "$(timeout 60 /bin/test_sysfsleak 2>&1 | tail -1)"
+check "c-scmleak"      "OK"            "$(timeout 60 /bin/test_scmleak 2>&1 | tail -1)"
 check "c-unixbuf"     "OK"            "$(timeout 60 /bin/test_unixbuf 2>&1 | tail -1)"
 check "c-sockzero"     "OK"            "$(timeout 40 /bin/test_sockzero 2>&1 | tail -1)"
 check "c-ramfsfull"    "OK"            "$(timeout 120 /bin/test_ramfsfull 2>&1 | tail -1)"

@@ -124,6 +124,7 @@ static int sock_close_vfs(vfs_file_t *file)
         }
         sock_free(s);
         in->priv = NULL;   /* socket freed; vfs_close frees the inode (avoid double free) */
+        unix_gc();         /* a loop of passed sockets may have lost its last way in */
         return 0;
     }
 
@@ -2051,6 +2052,7 @@ static long recvmsg_unix(socket_t *s, int fd, int flags, void *umsg, k_msghdr m,
             off += c; total += c; ioff += c;
             if (ioff == iov[iidx].len) { iidx++; ioff = 0; }
         }
+        unix_inflight_del(skb->scm_files, skb->scm_nfiles);
         for (int j = 0; j < skb->scm_nfiles; j++) {      /* collect fds once */
             if (ncf < SKB_SCM_MAX) cfiles[ncf++] = skb->scm_files[j];
             else { vfs_file_put((vfs_file_t *)skb->scm_files[j]); truncated = 1; }
