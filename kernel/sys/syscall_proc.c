@@ -836,12 +836,6 @@ static long sys_clock_settime(int clkid, const linux_timespec_t *tp)
 	return 0;
 }
 
-/* persist the current wall-clock to the hardware RTC (hwclock --systohc). */
-static void rtc_sync_to_hw(void)
-{
-	int64_t s, n; real_time(&s, &n);
-	arch_rtc_write(s);
-}
 
 static long sys_settimeofday(const linux_timeval_t *tv, const void *tz)
 {
@@ -855,7 +849,8 @@ static long sys_settimeofday(const linux_timeval_t *tv, const void *tz)
 	g_rt_off_sec  = (int64_t)k.tv_sec - ms;
 	g_rt_off_nsec = (int64_t)k.tv_usec * 1000 - mn;
 	vdso_time_changed();
-	rtc_sync_to_hw();   /* persist to hardware clock — survives reboot */
+	/* the hardware clock stays as it is, as on Linux: hwclock --systohc writes it
+	 * (RTC_SET_TIME on /dev/rtc0). A Windows beside us keeps local time there. */
 	return 0;
 }
 
@@ -894,7 +889,6 @@ static long sys_adjtimex(k_timex_t *utx)
 		if (nn < 0)             { nn += 1000000000LL; ns--; }
 		g_rt_off_sec = ns - ms; g_rt_off_nsec = nn - mn;
 		vdso_time_changed();
-		rtc_sync_to_hw();
 	}
 	if (tx.modes & 0x0002) g_tx_freq = tx.freq;   /* ADJ_FREQUENCY: store steer */
 

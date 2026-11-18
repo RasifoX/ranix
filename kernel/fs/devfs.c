@@ -17,6 +17,8 @@
 #include <kernel/csprng.h>
 #include <kernel/fs/devfs.h>
 #include <kernel/errno.h>
+#include <kernel/cmdline.h>
+#include <kernel/time.h>
 
 /*
  * devfs — virtual device filesystem at /dev.
@@ -224,11 +226,14 @@ static vfs_fops_t kmsg_fops = {
 };
 
 /* ── /dev/rtc0 ───────────────────────────────────────────────── */
-/* RTC_RD_TIME (the hwclock/dmesg-era ioctl) returns the current wall-clock
- * time broken down into a struct rtc_time. The wall clock comes from the same
- * RTC-seeded realtime offset the syscalls use. */
+/* The hardware clock, as Linux's rtc-cmos has it: RTC_RD_TIME reads the chip,
+ * RTC_SET_TIME (hwclock --systohc) writes it, CAP_SYS_TIME. Nothing else writes
+ * it: setting the system time leaves it alone. Under ranix.safe (a USB stick
+ * booted on someone else's computer) it is not written at all: a Windows on
+ * that machine keeps local time there. */
 
-#define RTC_RD_TIME 0x80247009u   /* _IOR('p', 0x09, struct rtc_time) */
+#define RTC_RD_TIME  0x80247009u   /* _IOR('p', 0x09, struct rtc_time) */
+#define RTC_SET_TIME 0x4024700au   /* _IOW('p', 0x0a, struct rtc_time) */
 
 struct rtc_time {
 	int tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year;
@@ -266,14 +271,37 @@ static void epoch_to_rtc(int64_t t, struct rtc_time *r)
 	r->tm_isdst = 0;
 }
 
+/* struct rtc_time to Unix seconds; -1 for a field out of range */
+static int64_t rtc_to_epoch(const struct rtc_time *r)
+{
+	static const int mdays[] = { 31,28,31,30,31,30,31,31,30,31,30,31 };
+	if (r->tm_mon < 0 || r->tm_mon > 11 || r->tm_mday < 1 || r->tm_mday > 31 || r->tm_hour < 0 ||
+	    r->tm_hour > 23 || r->tm_min < 0 || r->tm_min > 59 || r->tm_sec < 0 || r->tm_sec > 60 || r->tm_year < 70)
+		return -1;
+	int64_t y = 1900 + (int64_t)r->tm_year, days = 0;
+	for (int64_t k = 1970; k < y; k++) days += (k % 4 == 0 && (k % 100 != 0 || k % 400 == 0)) ? 366 : 365;
+	int leap = (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0));
+	for (int m = 0; m < r->tm_mon; m++) days += mdays[m] + (m == 1 && leap ? 1 : 0);
+	days += r->tm_mday - 1;
+	return days * 86400 + r->tm_hour * 3600 + r->tm_min * 60 + r->tm_sec;
+}
+
 static int rtc_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
 {
 	(void)f;
-	if (cmd != RTC_RD_TIME) return -ENOTTY;
-	int64_t s, n; ranix_walltime(&s, &n);
 	struct rtc_time r;
+	if (cmd == RTC_SET_TIME) {
+		if (!capable_task(task_current(), CAP_SYS_TIME)) return -EPERM;
+		if (copy_from_user(&r, (void *)(uintptr_t)arg, sizeof(r))) return -14;
+		int64_t t = rtc_to_epoch(&r);
+		if (t < 0) return -EINVAL;
+		if (cmdline_has("ranix.safe")) return -EPERM;   /* not ours to change */
+		arch_rtc_write(t);
+		return 0;
+	}
+	if (cmd != RTC_RD_TIME) return -ENOTTY;
 	memset(&r, 0, sizeof(r));
-	epoch_to_rtc(s, &r);
+	epoch_to_rtc(arch_rtc_read(), &r);
 	return copy_to_user((void *)(uintptr_t)arg, &r, sizeof(r)) ? -14 : 0;
 }
 
