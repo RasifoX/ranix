@@ -101,6 +101,7 @@ static int eventfd_close_vfs(vfs_file_t *file)
 }
 
 static vfs_fops_t eventfd_fops = {
+    .anon_name = "[eventfd]",
     .poll_keyed = 1,
     .read  = eventfd_read_vfs,
     .write = eventfd_write_vfs,
@@ -297,6 +298,7 @@ static int timerfd_close_vfs(vfs_file_t *file)
 }
 
 static vfs_fops_t timerfd_fops = {
+    .anon_name = "[timerfd]",
     .read  = timerfd_read_vfs,
     .poll  = timerfd_poll_vfs,
     .close = timerfd_close_vfs,
@@ -660,6 +662,7 @@ static int inotify_close_vfs(vfs_file_t *file)
 }
 
 static vfs_fops_t inotify_fops = {
+    .anon_name = "inotify",
     .read  = inotify_read_vfs,
     .poll  = inotify_poll_vfs,
     .close = inotify_close_vfs,
@@ -856,6 +859,7 @@ static int signalfd_close_vfs(vfs_file_t *file)
 }
 
 static vfs_fops_t signalfd_fops = {
+    .anon_name = "[signalfd]",
     .read  = signalfd_read_vfs,
     .poll  = signalfd_poll_vfs,
     .close = signalfd_close_vfs,

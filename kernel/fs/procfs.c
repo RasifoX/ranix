@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/kout.h>
 #include <kernel/smp.h>
 #include <kernel/fscred.h>
 #include <kernel/vfs.h>
@@ -1319,7 +1320,23 @@ static int procfs_fdlink_readlink(vfs_inode_t *in, char *buf, size_t sz)
 	vfs_file_t *f = fget(fds, pr->fd_n);   /* pin the file across the deref */
 	if (f) {
 		if (f->inode) {
-			const char *path = f->path[0] ? f->path : "anon";
+			/* a file with no path, named as Linux names it */
+			char name[64];
+			const char *path = f->path;
+			mode_t m = f->inode->mode;
+			if (!path[0]) {
+				kout_t o;
+				kout_init(&o, name, sizeof name);
+				if ((m & 0xF000) == 0xC000 || S_ISFIFO(m)) {   /* S_IFSOCK, S_IFIFO */
+					kout_s(&o, S_ISFIFO(m) ? "pipe:[" : "socket:[");
+					kout_u(&o, f->inode->ino);
+					kout_c(&o, ']');
+				} else {
+					kout_s(&o, "anon_inode:");
+					kout_s(&o, f->inode->fops && f->inode->fops->anon_name ? f->inode->fops->anon_name : "[unknown]");
+				}
+				path = name;
+			}
 			size_t n = strlen(path);
 			if (n + 1 <= sz) { memcpy(buf, path, n + 1); ret = 0; }
 		}

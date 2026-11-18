@@ -1051,7 +1051,7 @@ static long do_execve(char *kpath, char * const argv[], char * const envp[]);
 /* the pid is stored inline in priv (not heap), so clear it before teardown
  * frees the inode — otherwise fd_table_destroy would kfree a bogus pointer */
 static int pidfd_close_vfs(vfs_file_t *f) { if (f->inode) f->inode->priv = NULL; return 0; }
-static vfs_fops_t pidfd_fops = { .close = pidfd_close_vfs };
+static vfs_fops_t pidfd_fops = { .close = pidfd_close_vfs, .anon_name = "[pidfd]" };
 
 static long sys_pidfd_open(pid_t pid, unsigned int flags)
 {

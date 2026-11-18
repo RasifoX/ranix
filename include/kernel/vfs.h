@@ -177,6 +177,9 @@ typedef struct {
     /* Swap on a file (kernel/mm/swapon.c): the 512-byte sector holding byte pos
      * of the file, on the disk set in *bdev; 0 for a hole. */
     uint64_t (*bmap)(struct vfs_file *file, uint64_t pos, void **bdev);
+    /* A file with no path (eventfd, epoll...): what /proc/<pid>/fd/<n> names it,
+     * after "anon_inode:", as Linux does ("[eventfd]", "inotify"). */
+    const char *anon_name;
 } vfs_fops_t;
 
 /* ── inode ───────────────────────────────────────────────── */

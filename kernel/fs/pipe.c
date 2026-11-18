@@ -431,6 +431,8 @@ int vfs_pipe(int pipefd[2])
         return -1;
     }
     memset(inode, 0, sizeof(*inode));
+    static volatile uint32_t pipe_ino;   /* pipefs: each pipe its own, as fstat and /proc/<pid>/fd show */
+    inode->ino    = 0x60000000ULL + atomic_fetch_add32(&pipe_ino, 1);
     inode->mode   = S_IFIFO | 0666;
     inode->fops   = &pipe_fops;
     inode->priv   = pipe;

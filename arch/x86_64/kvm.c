@@ -410,6 +410,7 @@ static int vcpu_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
 }
 
 static vfs_fops_t vcpu_fops = {
+	.anon_name = "kvm-vcpu",
 	.ioctl = vcpu_ioctl,
 	.close = vcpu_close,
 	.mmap  = vcpu_mmap,
@@ -641,6 +642,7 @@ static int vm_close(vfs_file_t *f)
 }
 
 static vfs_fops_t vm_fops = {
+	.anon_name = "kvm-vm",
 	.ioctl = vm_ioctl,
 	.close = vm_close,
 };

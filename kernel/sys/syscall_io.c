@@ -343,7 +343,7 @@ static int epoll_close(vfs_file_t *file)
 	return 0;
 }
 
-static vfs_fops_t epoll_fops = { .close = epoll_close };
+static vfs_fops_t epoll_fops = { .close = epoll_close, .anon_name = "[eventpoll]" };
 
 /* Pins the epoll file: epoll_close frees the watch table, and a sibling thread
  * can close epfd during a wait. Release with fput(*held). */

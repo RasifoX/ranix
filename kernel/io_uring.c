@@ -117,6 +117,7 @@ static uint64_t io_ring_mmap(vfs_file_t *f, off_t off)
 }
 
 static vfs_fops_t io_ring_fops = {
+	.anon_name = "[io_uring]",
 	.close = io_ring_close,
 	.mmap  = io_ring_mmap,
 	.mmap_cacheable  = 1,
