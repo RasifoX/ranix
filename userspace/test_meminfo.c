@@ -58,7 +58,12 @@ int main(int argc, char **argv)
 	static char chunk[1 << 16];
 	memset(chunk, 'm', sizeof chunk);
 	for (int i = 0; i < FILE_MB * 16; i++)
-		if (write(fd, chunk, sizeof chunk) != (ssize_t)sizeof chunk) { printf("FAIL: write\n"); return 1; }
+		if (write(fd, chunk, sizeof chunk) != (ssize_t)sizeof chunk) {
+			printf("FAIL: write: %s\n", strerror(errno));   /* and leave the disk as it was */
+			close(fd);
+			unlink(path);
+			return 1;
+		}
 	fsync(fd);
 	lseek(fd, 0, SEEK_SET);
 	while (read(fd, chunk, sizeof chunk) > 0) {}
