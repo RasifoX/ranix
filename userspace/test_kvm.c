@@ -59,6 +59,11 @@
  * and the guest kept reading the old one through EPT. Then once more with
  * the memory MADV_DONTFORK, as QEMU marks it.
  *
+ * A ninth vcpu spins in the guest on its own thread; a signal to that thread
+ * must end its KVM_RUN (EINTR) at once, as QEMU kicks a vcpu to inject an
+ * interrupt: the signal had waited for the host CPU's next tick, 1 ms, and a
+ * guest's 1000 Hz timer lost ticks. Median under 200 us.
+ *
  * Prints OK, or SKIP where the CPU has no VMX (or is not x86), else FAIL lines. */
 #include <stdio.h>
 #include <stdint.h>
@@ -75,6 +80,7 @@
 #include <grp.h>
 #include <stdlib.h>
 #include <signal.h>
+#include <time.h>
 #include "../include/uapi/kvm.h"
 
 static int fails;
@@ -1098,6 +1104,82 @@ static void test_fork_ram(int kvm, int dontfork)
 	munmap(mem, MEM_SIZE);
 }
 
+struct kick { int fd; volatile int stop, exits; volatile uint64_t t_exit; };
+
+static uint64_t ns_now(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+
+static void *kick_vcpu(void *arg)
+{
+	struct kick *k = arg;
+	for (;;) {
+		int r = ioctl(k->fd, KVM_RUN, 0);
+		if (r < 0 && errno == EINTR) { k->t_exit = ns_now(); k->exits++; if (k->stop) return NULL; continue; }
+		return NULL;
+	}
+}
+
+static void on_kick(int sig) { (void)sig; }
+
+static int u64cmp(const void *a, const void *b)
+{
+	uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+	return x < y ? -1 : x > y;
+}
+
+static void test_kick(int kvm)
+{
+	if (sysconf(_SC_NPROCESSORS_ONLN) < 2) return;
+	int vm = ioctl(kvm, KVM_CREATE_VM, 0);
+	uint8_t *mem = mmap(NULL, MEM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (vm < 0 || mem == MAP_FAILED) { FAIL("kick VM"); return; }
+	mem[0x1000] = 0xEB;   /* jmp . */
+	mem[0x1001] = 0xFE;
+	if (set_slot(vm, 0, 0, MEM_SIZE, mem) != 0) FAIL("kick slot");
+	struct kick k = { .fd = ioctl(vm, KVM_CREATE_VCPU, 0) };
+	struct kvm_sregs sregs;
+	ioctl(k.fd, KVM_GET_SREGS, &sregs);
+	sregs.cs.selector = 0;
+	sregs.cs.base = 0;
+	ioctl(k.fd, KVM_SET_SREGS, &sregs);
+	struct kvm_regs regs;
+	memset(&regs, 0, sizeof(regs));
+	regs.rip = 0x1000;
+	regs.rflags = 0x2;
+	ioctl(k.fd, KVM_SET_REGS, &regs);
+	struct sigaction sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = on_kick;
+	sigaction(SIGUSR2, &sa, NULL);
+	pthread_t t;
+	pthread_create(&t, NULL, kick_vcpu, &k);
+	usleep(50000);
+	enum { N = 40 };
+	uint64_t d[N];
+	for (int i = 0; i < N; i++) {
+		int before = k.exits;
+		uint64_t t0 = ns_now(), lim = t0 + 1000000000ull;
+		pthread_kill(t, SIGUSR2);
+		while (k.exits == before && ns_now() < lim) {}
+		d[i] = k.exits == before ? 1000000000ull : k.t_exit - t0;
+		usleep(1000);
+	}
+	k.stop = 1;
+	pthread_kill(t, SIGUSR2);
+	pthread_join(t, NULL);
+	qsort(d, N, sizeof(d[0]), u64cmp);
+	if (d[N / 2] >= 200000)
+		FAIL("kick: a signal ended a spinning vcpu's KVM_RUN after %llu us (median), want under 200",
+		     (unsigned long long)(d[N / 2] / 1000));
+	close(k.fd);
+	close(vm);
+	munmap(mem, MEM_SIZE);
+}
+
 int main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);   /* a hang still shows how far it got */
@@ -1118,6 +1200,7 @@ int main(void)
 	test_pic_window(kvm);
 	test_fork_ram(kvm, 0);
 	test_fork_ram(kvm, 1);
+	test_kick(kvm);
 	close(kvm);
 	printf(fails ? "FAILED %d\n" : "OK\n", fails);
 	return fails != 0;

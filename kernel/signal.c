@@ -25,6 +25,16 @@ static void sig_wake_locked(process_t *t)
 		t->state = PROC_READY;
 		if (!t->on_cpu) runqueue_add(t);
 		arch_get_cpu_ctx()->need_resched = 1;
+		return;
+	}
+	/* Running on another CPU: make that CPU look now, as Linux's kick_process,
+	 * not at its next tick a millisecond on. A VMM's vcpu thread in KVM_RUN
+	 * leaves the guest for it (QEMU kicks a vcpu with a signal to inject). */
+	if (!t->on_cpu) return;
+	cpu_context_t *self = arch_get_cpu_ctx();
+	for (int i = 0; i < smp_ncpus; i++) {
+		cpu_context_t *c = all_cpus[i];
+		if (c && c != self && c->current == t) { smp_ipi_resched((int)c->cpu_id); break; }
 	}
 }
 
@@ -263,11 +273,7 @@ void task_signal_group(process_t *leader, int sig)
 
 	target->sig_pending |= bit;
 	sig_cont_stop_locked(target, sig);
-	if (target->state == PROC_SLEEPING) {
-		target->state = PROC_READY;
-		if (!target->on_cpu) runqueue_add(target);
-		arch_get_cpu_ctx()->need_resched = 1;
-	}
+	sig_wake_locked(target);
 	spin_unlock_irq(&sched_lock, f);
 }
 
@@ -302,11 +308,7 @@ void task_signal_pgrp(pid_t pgrp, int sig)
 			/* wake a blocked member so the signal is actually delivered — Ctrl-C/
 			 * Ctrl-Z to a foreground job stuck in a blocking syscall must fire.
 			 * (Linux: signal_wake_up.) */
-			if (t->state == PROC_SLEEPING) {
-				t->state = PROC_READY;
-				if (!t->on_cpu) runqueue_add(t);
-				arch_get_cpu_ctx()->need_resched = 1;
-			}
+			sig_wake_locked(t);
 		}
 	}
 	spin_unlock_irq(&sched_lock, f);
