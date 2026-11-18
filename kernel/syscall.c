@@ -1000,7 +1000,7 @@ static int syscall_events_ipc(long n, const long *a, long *ret)
 	case SYS_ARCH_SYNCFS:     *ret = sys_syncfs((int)a[0]); break;
 	case SYS_ARCH_FSETXATTR:  *ret = sys_fsetxattr((int)a[0], (const char *)a[1], (const void *)a[2], (size_t)a[3], (int)a[4]); break;
 	case SYS_ARCH_FLISTXATTR: *ret = sys_flistxattr((int)a[0], (char *)a[1], (size_t)a[2]); break;
-	case SYS_ARCH_LREMOVEXATTR: *ret = sys_removexattr((const char *)a[0], (const char *)a[1]); break;
+	case SYS_ARCH_LREMOVEXATTR: *ret = sys_lremovexattr((const char *)a[0], (const char *)a[1]); break;
 	case SYS_ARCH_FREMOVEXATTR: *ret = sys_fremovexattr((int)a[0], (const char *)a[1]); break;
 	case SYS_ARCH_SCHED_RR_GET_INTERVAL: *ret = sys_sched_rr_get_interval((pid_t)a[0], (int64_t *)a[1]); break;
 	case SYS_ARCH_SETDOMAINNAME: *ret = sys_setdomainname((const char *)a[0], (size_t)a[1]); break;

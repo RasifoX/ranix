@@ -183,16 +183,33 @@ static int xattr_ns(const char *name)
 	return 0; /* unknown namespace → EOPNOTSUPP */
 }
 
-static vfs_inode_t *xattr_resolve(const char *upath, char *kpath, int *ro)
+/* The inode a path names; with nofollow (the l*xattr calls) a final symlink is
+ * the link itself, as on Linux. *own is set when the inode is a private copy the
+ * caller must free (xattr_put). */
+static vfs_inode_t *xattr_resolve(const char *upath, char *kpath, int nofollow, int *ro, int *own)
 {
+	*own = 0;
 	if (resolve_path(kpath, AT_FDCWD, upath)) return NULL;
+	if (nofollow) {
+		int r = 0;
+		vfs_inode_t *in = vfs_lresolve(kpath, &r);
+		if (in && ro) *ro = r;
+		if (in && !in->cached) *own = 1;
+		return in;
+	}
 	vfs_dentry_t *d = vfs_dentry_resolve(kpath);
 	if (d && ro) *ro = vfs_dentry_readonly(d);
 	return (d && d->inode) ? d->inode : NULL;
 }
 
+static void xattr_put(vfs_inode_t *in, int own) { if (own) vfs_inode_free(in); }
+
+/* Linux xattr_permission: user.* lives only on regular files and directories;
+ * anywhere else writing it is EPERM and reading finds nothing. */
+static int xattr_user_ok(vfs_inode_t *in) { return S_ISREG(in->mode) || S_ISDIR(in->mode); }
+
 static long xattr_set(const char *upath, const char *uname, const void *uval,
-                      size_t size, int flags)
+                      size_t size, int flags, int nofollow)
 {
 	char kpath[PATH_MAX], kname[XATTR_NAME_MAX_LEN + 1];
 	if (strncpy_from_user(kname, uname, sizeof(kname)) < 0) return -EFAULT;
@@ -201,20 +218,23 @@ static long xattr_set(const char *upath, const char *uname, const void *uval,
 	process_t *cp = task_current();
 	if (ns == 2 && (!cp || cp->euid != 0)) return -EPERM;
 	if (size > XATTR_VALUE_MAX) return -E2BIG;
-	int ro = 0;
-	vfs_inode_t *in = xattr_resolve(upath, kpath, &ro);
+	int ro = 0, own;
+	vfs_inode_t *in = xattr_resolve(upath, kpath, nofollow, &ro, &own);
 	if (!in) return -ENOENT;
-	if (ro) return -EROFS;
-	if (ns == 1 && !S_ISREG(in->mode) && !S_ISDIR(in->mode)) return -EOPNOTSUPP;
+	long r;
 	void *kv = NULL;
+	if (ro) { r = -EROFS; goto out; }
+	if (ns == 1 && !xattr_user_ok(in)) { r = -EPERM; goto out; }
 	if (size) {
 		kv = kmalloc(size);
-		if (!kv) return -ENOMEM;
-		if (copy_from_user(kv, uval, size) != 0) { kfree(kv); return -EFAULT; }
+		if (!kv) { r = -ENOMEM; goto out; }
+		if (copy_from_user(kv, uval, size) != 0) { r = -EFAULT; goto out; }
 	}
 	vfs_iattr_t a = { .valid = ATTR_XATTR_SET, .xname = kname, .xval = kv, .xlen = size, .xflags = flags };
-	int r = vfs_inode_setattr(in, &a);
+	r = vfs_inode_setattr(in, &a);
+out:
 	if (kv) kfree(kv);
+	xattr_put(in, own);
 	return r;
 }
 
@@ -230,48 +250,65 @@ static long xattr_get_inode(vfs_inode_t *in, const char *kname, void *uval, size
 	return r;
 }
 
-static long xattr_get(const char *upath, const char *uname, void *uval, size_t size)
+static long xattr_get(const char *upath, const char *uname, void *uval, size_t size, int nofollow)
 {
 	char kpath[PATH_MAX], kname[XATTR_NAME_MAX_LEN + 1];
 	if (strncpy_from_user(kname, uname, sizeof(kname)) < 0) return -EFAULT;
-	vfs_inode_t *in = xattr_resolve(upath, kpath, NULL);
+	int own;
+	vfs_inode_t *in = xattr_resolve(upath, kpath, nofollow, NULL, &own);
 	if (!in) return -ENOENT;
-	return xattr_get_inode(in, kname, uval, size);
-}
-
-static long xattr_list(const char *upath, char *ulist, size_t size)
-{
-	char kpath[PATH_MAX];
-	vfs_inode_t *in = xattr_resolve(upath, kpath, NULL);
-	if (!in) return -ENOENT;
-	if (size == 0) return vfs_inode_listxattr(in, NULL, 0);
-	if (size > XATTR_VALUE_MAX) size = XATTR_VALUE_MAX;
-	char *kl = kmalloc(size);
-	if (!kl) return -ENOMEM;
-	ssize_t r = vfs_inode_listxattr(in, kl, size);
-	if (r >= 0 && copy_to_user(ulist, kl, (size_t)r) != 0) r = -14;
-	kfree(kl);
+	long r = (xattr_ns(kname) == 1 && !xattr_user_ok(in)) ? -ENODATA
+	       : xattr_get_inode(in, kname, uval, size);
+	xattr_put(in, own);
 	return r;
 }
 
-static long sys_getxattr(const char *p, const char *n, void *v, size_t s) { return xattr_get(p, n, v, s); }
-static long sys_lgetxattr(const char *p, const char *n, void *v, size_t s) { return xattr_get(p, n, v, s); }
-static long sys_setxattr(const char *p, const char *n, const void *v, size_t s, int f) { return xattr_set(p, n, v, s, f); }
-static long sys_lsetxattr(const char *p, const char *n, const void *v, size_t s, int f) { return xattr_set(p, n, v, s, f); }
-static long sys_listxattr(const char *p, char *l, size_t s) { return xattr_list(p, l, s); }
-static long sys_llistxattr(const char *p, char *l, size_t s) { return xattr_list(p, l, s); }
+static long xattr_list(const char *upath, char *ulist, size_t size, int nofollow)
+{
+	char kpath[PATH_MAX];
+	int own;
+	vfs_inode_t *in = xattr_resolve(upath, kpath, nofollow, NULL, &own);
+	if (!in) return -ENOENT;
+	long r;
+	if (size == 0) { r = vfs_inode_listxattr(in, NULL, 0); goto out; }
+	if (size > XATTR_VALUE_MAX) size = XATTR_VALUE_MAX;
+	char *kl = kmalloc(size);
+	if (!kl) { r = -ENOMEM; goto out; }
+	r = vfs_inode_listxattr(in, kl, size);
+	if (r >= 0 && copy_to_user(ulist, kl, (size_t)r) != 0) r = -14;
+	kfree(kl);
+out:
+	xattr_put(in, own);
+	return r;
+}
 
-static long sys_removexattr(const char *p, const char *n)
+static long sys_getxattr(const char *p, const char *n, void *v, size_t s) { return xattr_get(p, n, v, s, 0); }
+static long sys_lgetxattr(const char *p, const char *n, void *v, size_t s) { return xattr_get(p, n, v, s, 1); }
+static long sys_setxattr(const char *p, const char *n, const void *v, size_t s, int f) { return xattr_set(p, n, v, s, f, 0); }
+static long sys_lsetxattr(const char *p, const char *n, const void *v, size_t s, int f) { return xattr_set(p, n, v, s, f, 1); }
+static long sys_listxattr(const char *p, char *l, size_t s) { return xattr_list(p, l, s, 0); }
+static long sys_llistxattr(const char *p, char *l, size_t s) { return xattr_list(p, l, s, 1); }
+
+static long xattr_remove(const char *p, const char *n, int nofollow)
 {
 	char kpath[PATH_MAX], kname[XATTR_NAME_MAX_LEN + 1];
 	if (strncpy_from_user(kname, n, sizeof(kname)) < 0) return -EFAULT;
-	int ro = 0;
-	vfs_inode_t *in = xattr_resolve(p, kpath, &ro);
+	int ro = 0, own;
+	vfs_inode_t *in = xattr_resolve(p, kpath, nofollow, &ro, &own);
 	if (!in) return -ENOENT;
-	if (ro) return -EROFS;
-	vfs_iattr_t a = { .valid = ATTR_XATTR_REMOVE, .xname = kname };
-	return vfs_inode_setattr(in, &a);
+	long r;
+	if (ro) r = -EROFS;
+	else if (xattr_ns(kname) == 1 && !xattr_user_ok(in)) r = -EPERM;
+	else {
+		vfs_iattr_t a = { .valid = ATTR_XATTR_REMOVE, .xname = kname };
+		r = vfs_inode_setattr(in, &a);
+	}
+	xattr_put(in, own);
+	return r;
 }
+
+static long sys_removexattr(const char *p, const char *n) { return xattr_remove(p, n, 0); }
+static long sys_lremovexattr(const char *p, const char *n) { return xattr_remove(p, n, 1); }
 
 static long sys_fgetxattr(int fd, const char *n, void *v, size_t s)
 {

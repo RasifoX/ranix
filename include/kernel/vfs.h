@@ -407,6 +407,8 @@ int        vfs_chmod(const char *path, mode_t mode);
 int        vfs_chown(const char *path, uid_t uid, gid_t gid);
 int        vfs_lchown(const char *path, uid_t uid, gid_t gid);
 int        vfs_lutimes(const char *path, vfs_iattr_t *a, int explicit_times);
+/* the inode of the last component, a symlink not followed; free it when !cached */
+vfs_inode_t *vfs_lresolve(const char *path, int *ro);
 int        vfs_lchmod(const char *path, mode_t mode);
 int        vfs_chown_inode(vfs_inode_t *in, uid_t uid, gid_t gid);
 int        vfs_chmod_inode(vfs_inode_t *in, mode_t mode);

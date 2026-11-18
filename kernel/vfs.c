@@ -3413,7 +3413,7 @@ int vfs_chown(const char *path, uid_t uid, gid_t gid)
  * cached dentry's, the one every later walk checks: a private copy from lookup
  * would take the change while the walk kept the old mode and owner. Only below
  * a directory that caches nothing is it a fresh copy, freed by the caller. */
-static vfs_inode_t *vfs_lresolve(const char *path, int *ro)
+vfs_inode_t *vfs_lresolve(const char *path, int *ro)
 {
 	int len = (int)strlen(path);
 	const char *slash = path + (len > 0 ? len - 1 : 0);
