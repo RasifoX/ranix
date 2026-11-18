@@ -970,7 +970,11 @@ static int run_loaded(kvm_vcpu_t *v)
 		if (ret != RUN_GUEST) break;
 	}
 	v->guest_cpu = -1;
-	if (ret == RUN_USER) run_report(v);
+	/* every exit, not only those for userspace: a KVM_RUN a signal ends later
+	 * (the vcpu halted, say) returns these, and QEMU decides on them whether to
+	 * inject its PIC's interrupt or wait for a window a halted vcpu never opens.
+	 * Linux reports them on every return to userspace. */
+	run_report(v);
 	fpu_save(v);
 	vmcs_put(v, f);
 	return ret;

@@ -43,6 +43,15 @@
  * A sixth VM turns kvm-clock on (MSR_KVM_SYSTEM_TIME_NEW): its pvclock page
  * holds an even version, a TSC-to-ns factor and the stable flag.
  *
+ * A seventh VM takes its 8259's interrupts through KVM_INTERRUPT with the
+ * APICs in the kernel (QEMU's split irqchip, where the PIC is the VMM's). A
+ * KVM_RUN that a signal ends while the guest halts with IF set must report it
+ * ready for an interrupt (if_flag, ready_for_interrupt_injection as they are
+ * now, as Linux reports them on every return): QEMU then injects with
+ * KVM_INTERRUPT. With the values of the exit before it, QEMU asked for an
+ * interrupt window instead, which a halted vcpu never opens, and the PIC
+ * interrupt (a virtio NIC on a legacy line) waited for ever on an idle guest.
+ *
  * Prints OK, or SKIP where the CPU has no VMX (or is not x86), else FAIL lines. */
 #include <stdio.h>
 #include <stdint.h>
@@ -58,6 +67,7 @@
 #include <pthread.h>
 #include <grp.h>
 #include <stdlib.h>
+#include <signal.h>
 #include "../include/uapi/kvm.h"
 
 static int fails;
@@ -209,6 +219,31 @@ __asm__(
 	"	hlt\n"
 	".code64\n"
 	"guest3_end:\n"
+	".popsection\n");
+
+/* Seventh guest, real mode, APIC at 0xF0000: LVT0 takes the PIC (ExtINT), then
+ * STI; HLT. 0x1800: the PIC interrupt's handler (vector 0x20). */
+extern const unsigned char guest4_start[], guest4_end[];
+__asm__(
+	".pushsection .rodata\n"
+	".globl guest4_start, guest4_end\n"
+	"guest4_start:\n"
+	".code16\n"
+	"	mov $0xF000, %ax\n"
+	"	mov %ax, %ds\n"
+	"	movl $0x1FF, 0xF0\n"             /* SVR: on */
+	"	movl $0x700, 0x350\n"            /* LVT0: ExtINT, unmasked */
+	"	out %al, $0x50\n"
+	"	sti\n"
+	"	hlt\n"                           /* a signal ends KVM_RUN here; the interrupt the halt */
+	"	cli\n"
+	"	out %al, $0x53\n"
+	"	hlt\n"
+	".org guest4_start + 0x800\n"
+	"	out %al, $0x52\n"
+	"	iret\n"
+	".code64\n"
+	"guest4_end:\n"
 	".popsection\n");
 
 #define MEM_SIZE 0x10000
@@ -929,6 +964,72 @@ out:
 	_exit(1);   /* vcpu 1's thread may still wait in KVM_RUN */
 }
 
+static void on_alarm(int sig) { (void)sig; }
+
+/* KVM_RUN until an exit, a signal (alarm) ending it after secs */
+static int run_for(int vcpu, unsigned secs)
+{
+	alarm(secs);
+	int r = ioctl(vcpu, KVM_RUN, 0);
+	int e = errno;
+	alarm(0);
+	errno = e;
+	return r;
+}
+
+static void test_pic_window(int kvm)
+{
+	int vm = ioctl(kvm, KVM_CREATE_VM, 0);
+	uint8_t *mem = mmap(NULL, MEM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (vm < 0 || mem == MAP_FAILED) { FAIL("pic VM"); return; }
+	struct kvm_enable_cap cap = { .cap = KVM_CAP_SPLIT_IRQCHIP, .args = { 24 } };
+	if (ioctl(vm, KVM_ENABLE_CAP, &cap) != 0) { FAIL("pic: KVM_CAP_SPLIT_IRQCHIP: %s", strerror(errno)); return; }
+	memcpy(mem + 0x1000, guest4_start, (size_t)(guest4_end - guest4_start));
+	mem[0x20 * 4] = 0x00;
+	mem[0x20 * 4 + 1] = 0x18;   /* vector 0x20 -> 0000:1800 */
+	if (set_slot(vm, 0, 0, MEM_SIZE, mem) != 0) FAIL("pic slot");
+	int v = ioctl(vm, KVM_CREATE_VCPU, 0);
+	if (v < 0) { FAIL("pic vcpu: %s", strerror(errno)); return; }
+	size_t msz = (size_t)ioctl(kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
+	struct kvm_run *r = mmap(NULL, msz, PROT_READ | PROT_WRITE, MAP_SHARED, v, 0);
+	struct kvm_sregs sregs;
+	ioctl(v, KVM_GET_SREGS, &sregs);
+	sregs.apic_base = 0xF0000 | (1 << 11) | (1 << 8);
+	sregs.cs.selector = 0;
+	sregs.cs.base = 0;
+	ioctl(v, KVM_SET_SREGS, &sregs);
+	struct kvm_regs regs;
+	memset(&regs, 0, sizeof(regs));
+	regs.rip = 0x1000;
+	regs.rflags = 0x2;
+	regs.rsp = 0x8000;
+	ioctl(v, KVM_SET_REGS, &regs);
+	struct sigaction sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = on_alarm;   /* no SA_RESTART: KVM_RUN ends EINTR */
+	sigaction(SIGALRM, &sa, NULL);
+
+	if (run_until_port(v, r, 0x50)) goto out;
+	if (r->if_flag) FAIL("pic: if_flag set while the guest runs with IF clear");
+	/* halted with IF set, no window asked: only the signal ends KVM_RUN, and
+	 * what it reports must be the guest's state now, not at the last exit */
+	r->request_interrupt_window = 0;
+	if (run_for(v, 1) != -1 || errno != EINTR) { FAIL("pic: a halted vcpu's KVM_RUN not ended by the signal"); goto out; }
+	if (!r->if_flag || !r->ready_for_interrupt_injection)
+		FAIL("pic: after EINTR if_flag %u ready %u, the guest halts with IF set", r->if_flag, r->ready_for_interrupt_injection);
+	struct kvm_interrupt irq = { .irq = 0x20 };
+	if (ioctl(v, KVM_INTERRUPT, &irq) != 0) FAIL("pic: KVM_INTERRUPT: %s", strerror(errno));
+	if (run_until_port(v, r, 0x52)) goto out;   /* the handler */
+	if (run_until_port(v, r, 0x53)) goto out;
+	munmap(r, msz);
+	close(v);
+	close(vm);
+	munmap(mem, MEM_SIZE);
+	return;
+out:
+	FAIL("pic guest stopped early");
+}
+
 int main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);   /* a hang still shows how far it got */
@@ -946,6 +1047,7 @@ int main(void)
 	test_dirty_log(kvm);
 	test_stos(kvm);
 	test_kvmclock(kvm);
+	test_pic_window(kvm);
 	close(kvm);
 	printf(fails ? "FAILED %d\n" : "OK\n", fails);
 	return fails != 0;
