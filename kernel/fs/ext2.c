@@ -2816,6 +2816,17 @@ void ext2_shutdown_all(void)
 	mutex_unlock(&ext2_all_lock);
 }
 
+/* For /proc/meminfo: the block cache's pages, and how many wait to be written. */
+void ext2_cache_stats(uint64_t *pages, uint64_t *dirty)
+{
+	uint64_t p = 0, d = 0;
+	uint64_t f = spin_lock_irq(&ext2_all_spin);
+	for (ext2_fs_t *fs = ext2_all; fs; fs = fs->next) { p += fs->bc_pages; d += fs->bc_dirty; }
+	spin_unlock_irq(&ext2_all_spin, f);
+	*pages = p;
+	*dirty = d;
+}
+
 /* Memory pressure: give back clean, unmapped blocks. */
 uint64_t ext2_shrink(uint64_t want)
 {

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 #include <kernel/kout.h>
+#include <kernel/config.h>
 #include <kernel/smp.h>
 #include <kernel/fscred.h>
 #include <kernel/vfs.h>
@@ -140,24 +141,48 @@ static int fill_cpuinfo(char *buf, size_t sz)
 	return (int)(sz - b.rem);
 }
 
+uint64_t vm_wmark_low(void);   /* kernel/mm/reclaim.c */
+
+/* In Linux's order. Cached is the disk block cache and tmpfs (Shmem);
+ * MemAvailable is Linux's estimate (si_mem_available): free memory above the
+ * low watermark, plus the file cache less what reclaim would leave behind. */
 static int fill_meminfo(char *buf, size_t sz)
 {
 	uint64_t total = buddy_total_pages() * PAGE_SIZE;
 	uint64_t free  = pmm_free_pages()    * PAGE_SIZE;
-	uint64_t used  = total - free;
+	uint64_t bc_pages = 0, bc_dirty = 0, shmem = 0;
+#if IS_ENABLED(CONFIG_FS_EXT2)
+	ext2_cache_stats(&bc_pages, &bc_dirty);
+#endif
+#if IS_ENABLED(CONFIG_FS_TMPFS)
+	shmem = tmpfs_used_total();
+#endif
+	uint64_t filecache = bc_pages * PAGE_SIZE;
+	uint64_t cached = filecache + shmem;
+	if (cached > total - free) cached = total - free;
+	uint64_t low = vm_wmark_low() * PAGE_SIZE;
+	int64_t avail = (int64_t)free - (int64_t)low;
+	uint64_t keep = filecache / 2 < low ? filecache / 2 : low;
+	avail += (int64_t)(filecache - keep);
+	if (avail < 0) avail = 0;
+	if ((uint64_t)avail > total) avail = (int64_t)total;
+	uint64_t used = total - free;
+	uint64_t anon = used > cached ? used - cached : 0;
 	pb_t b = {buf, sz};
 	pb_str(&b, "MemTotal:       "); pb_u64kib(&b, total);
 	pb_str(&b, "MemFree:        "); pb_u64kib(&b, free);
-	pb_str(&b, "MemAvailable:   "); pb_u64kib(&b, free);
+	pb_str(&b, "MemAvailable:   "); pb_u64kib(&b, (uint64_t)avail);
 	pb_str(&b, "Buffers:        "); pb_u64kib(&b, 0);
-	pb_str(&b, "Cached:         "); pb_u64kib(&b, 0);
+	pb_str(&b, "Cached:         "); pb_u64kib(&b, cached);
 	uint64_t st, sf, sc;
 	swap_totals(&st, &sf, &sc);
 	pb_str(&b, "SwapCached:     "); pb_u64kib(&b, sc);
+	pb_str(&b, "Active:         "); pb_u64kib(&b, anon);
+	pb_str(&b, "Inactive:       "); pb_u64kib(&b, cached);
 	pb_str(&b, "SwapTotal:      "); pb_u64kib(&b, st);
 	pb_str(&b, "SwapFree:       "); pb_u64kib(&b, sf);
-	pb_str(&b, "Active:         "); pb_u64kib(&b, used);
-	pb_str(&b, "Inactive:       "); pb_u64kib(&b, 0);
+	pb_str(&b, "Dirty:          "); pb_u64kib(&b, bc_dirty * PAGE_SIZE);
+	pb_str(&b, "Shmem:          "); pb_u64kib(&b, shmem);
 	pb_str(&b, "AnonHugePages:  "); pb_u64kib(&b, huge2m_kb() * 1024);
 	return (int)(sz - b.rem);
 }

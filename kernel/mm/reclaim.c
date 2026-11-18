@@ -53,6 +53,7 @@ int swap_active(void)
 }
 
 /* Watermarks in pages: min = RAM/256, at least 1 MB; low = 2*min; high = 3*min. */
+uint64_t vm_wmark_low(void);
 static uint64_t wmark_min(void)
 {
 	uint64_t m = buddy_total_pages() / 256;
@@ -237,3 +238,6 @@ void swap_kswapd_start(void)
 	if (__atomic_exchange_n(&kswapd_running, 1, __ATOMIC_ACQ_REL)) return;
 	proc_create("kswapd", kswapd);
 }
+
+/* the low watermark, for MemAvailable */
+uint64_t vm_wmark_low(void) { return 2 * wmark_min(); }

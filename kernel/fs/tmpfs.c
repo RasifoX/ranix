@@ -57,12 +57,18 @@ static spinlock_t ino_lock = SPINLOCK_INIT;
 static spinlock_t dir_lock = SPINLOCK_INIT;
 static vfs_iops_t tmpfs_iops;
 
+/* every tmpfs together: /proc/meminfo's Shmem */
+static volatile uint64_t tmpfs_all_bytes;
+
+uint64_t tmpfs_used_total(void) { return __atomic_load_n(&tmpfs_all_bytes, __ATOMIC_RELAXED); }
+
 /* charge n bytes against the sb limit; 0 ok, -1 over limit */
 static int sb_charge(tmpfs_sb_t *sb, uint64_t n)
 {
 	uint64_t f = spin_lock_irq(&sb->lock);
 	if (sb->used_bytes + n > sb->max_bytes) { spin_unlock_irq(&sb->lock, f); return -1; }
 	sb->used_bytes += n;
+	__atomic_fetch_add(&tmpfs_all_bytes, n, __ATOMIC_RELAXED);
 	spin_unlock_irq(&sb->lock, f);
 	return 0;
 }
@@ -70,7 +76,9 @@ static int sb_charge(tmpfs_sb_t *sb, uint64_t n)
 static void sb_uncharge(tmpfs_sb_t *sb, uint64_t n)
 {
 	uint64_t f = spin_lock_irq(&sb->lock);
-	sb->used_bytes = (sb->used_bytes >= n) ? sb->used_bytes - n : 0;
+	uint64_t give = sb->used_bytes >= n ? n : sb->used_bytes;
+	sb->used_bytes -= give;
+	__atomic_fetch_sub(&tmpfs_all_bytes, give, __ATOMIC_RELAXED);
 	spin_unlock_irq(&sb->lock, f);
 }
 
