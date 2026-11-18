@@ -11,6 +11,7 @@
 #include <kernel/fs/devfs.h>
 #include <kernel/hal.h>
 #include <kernel/cmdline.h>
+#include <kernel/lib/idlist.h>
 #include <kernel/kprintf.h>
 #include <kernel/capabilities.h>
 #include <kernel/proc.h>
@@ -308,16 +309,7 @@ static int rw_listed(const char *prefix, const char *value)
         rw_list_read = 1;
         if (!cmdline_get("ranix.disk.rw", rw_list, sizeof(rw_list))) rw_list[0] = '\0';
     }
-    size_t pl = strlen(prefix), vl = strlen(value);
-    for (const char *p = rw_list; *p; ) {
-        const char *e = p;
-        while (*e && *e != ',') e++;
-        size_t n = (size_t)(e - p);
-        if (n == 3 && !memcmp(p, "all", 3)) return 1;
-        if (vl && n == pl + vl && !memcmp(p, prefix, pl) && !memcmp(p + pl, value, vl)) return 1;
-        p = *e ? e + 1 : e;
-    }
-    return 0;
+    return idlist_has(rw_list, prefix, value);
 }
 
 static int rw_allowed(const block_device_t *dev)
