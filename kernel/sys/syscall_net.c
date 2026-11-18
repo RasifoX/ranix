@@ -943,6 +943,18 @@ static int ip_port_taken(socket_t *self, int domain, int type, uint16_t port)
 }
 
 
+/* A free ephemeral port for s (bind to port 0, listen() on a socket never
+ * bound): the next one no other socket of this family and type holds, as
+ * Linux's inet_csk_get_port picks one, not merely the next number. 0: none. */
+static uint16_t free_port(socket_t *s, int domain)
+{
+    for (int i = 0; i < 65536 - 49152; i++) {
+        uint16_t p = alloc_port();
+        if (!ip_port_taken(s, domain, s->type, p)) return p;
+    }
+    return 0;
+}
+
 static long sys_bind(int fd, const void *uaddr, uint32_t addrlen)
 {
     (void)addrlen;
@@ -1026,7 +1038,7 @@ static long sys_bind(int fd, const void *uaddr, uint32_t addrlen)
         if (in6_v4mapped(&sa6.sin6_addr, &v4)) {        /* an IPv4 address after all */
             if (s->v6only) return -EADDRNOTAVAIL;
             if (port && port < 1024 && !capable_task(task_current(), CAP_NET_BIND_SERVICE)) return -EACCES;
-            if (!port) port = alloc_port();
+            if (!port && !(port = free_port(s, AF_INET))) return -EADDRINUSE;
             if (ip_port_taken(s, AF_INET, s->type, port)) return -EADDRINUSE;
             s->domain     = AF_INET;
             s->v4mapped   = 1;
@@ -1036,7 +1048,7 @@ static long sys_bind(int fd, const void *uaddr, uint32_t addrlen)
             return 0;
         }
         if (port && port < 1024 && !capable_task(task_current(), CAP_NET_BIND_SERVICE)) return -EACCES;
-        if (!port) port = alloc_port();   /* then listen() and getsockname() have one */
+        if (!port && !(port = free_port(s, AF_INET6))) return -EADDRINUSE;   /* then listen() and getsockname() have one */
         if (ip_port_taken(s, AF_INET6, s->type, port)) return -EADDRINUSE;
         s->local_ip6  = sa6.sin6_addr;
         s->local_port = port;
@@ -1049,7 +1061,7 @@ static long sys_bind(int fd, const void *uaddr, uint32_t addrlen)
     if (copy_from_user(&sa, uaddr, sizeof(sa)) != 0) return -EFAULT;
     uint16_t port = ntohs(sa.sin_port);
     if (port && port < 1024 && !capable_task(task_current(), CAP_NET_BIND_SERVICE)) return -EACCES;
-    if (!port) port = alloc_port();
+    if (!port && !(port = free_port(s, AF_INET))) return -EADDRINUSE;
     if (ip_port_taken(s, AF_INET, s->type, port)) return -EADDRINUSE;
     s->local_ip   = ntohl(sa.sin_addr);
     s->local_port = port;
@@ -1335,7 +1347,7 @@ static long sendto_icmp6(socket_t *s, uint8_t *kb, size_t len, in6_addr_t dst6)
 static long sendto_udp6(socket_t *s, uint8_t *kb, size_t len, in6_addr_t dst6, uint16_t dst_port6)
 {
     long rr = -38;
-    if (!s->local_port) s->local_port = alloc_port();
+    if (!s->local_port && !(s->local_port = free_port(s, s->domain))) return -EAGAIN;
     sock_register(s);
     netdev_t *txdev = net_route_dev6(&dst6, s->bound_dev);
     for (int attempt = 0; attempt < 64; attempt++) {
@@ -1394,7 +1406,7 @@ static long sendto_udp4(socket_t *s, uint8_t *kbuf, size_t len, uint32_t dst_ip,
     long r;
     /* an unbound socket needs a source port and a delivery registration, or
      * the peer's reply lands on port 0 and matches nothing */
-    if (!s->local_port) s->local_port = alloc_port();
+    if (!s->local_port && !(s->local_port = free_port(s, s->domain))) return -EAGAIN;
     sock_register(s);
     /* first send to an unresolved peer triggers ARP and is dropped; poll RX
      * for the reply and retry so the datagram actually goes out */
@@ -2174,7 +2186,10 @@ static long sys_getsockname(int fd, void *uaddr, uint32_t *uaddrlen)
     sockaddr_in_t sa; memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
     sa.sin_port   = htons(s->local_port);
-    sa.sin_addr   = htonl(s->local_ip ? s->local_ip : (s->dev ? s->dev->ip : 0));
+    /* bound to the wildcard: 0.0.0.0 until a peer picks the address it talks from */
+    uint32_t ip = s->local_ip ? s->local_ip : (s->remote_ip && s->dev ? s->dev->ip : 0);
+    if ((s->remote_ip >> 24) == 127 && !s->local_ip) ip = 0x7f000001;
+    sa.sin_addr   = htonl(ip);
     return sock_name_put_u(uaddr, &sa, sizeof(sa), uaddrlen);
 }
 
@@ -2520,6 +2535,8 @@ static long sys_listen(int fd, int bl)
         s->tcp_state = TCP_LISTEN;
         return 0;
     }
+    /* never bound: Linux binds it to the wildcard and a free port (inet_autobind) */
+    if (!s->local_port && !(s->local_port = free_port(s, s->domain))) return -EADDRINUSE;
     return tcp_listen(s, bl);
 }
 

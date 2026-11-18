@@ -743,6 +743,7 @@ UV=$(timeout 120 /bin/test_uvpipe 2>/dev/null); echo "$UV" | grep -vE "^(ok |OK$
 check "c-uvpipe"      "OK" "$(echo "$UV" | tail -1)"
 check "uvpipe-tail"   "node-shape-done" "$(timeout 30 /bin/test_uvpipe node 2000 2>&1 | tail -1)"
 check "c-netlink"     "OK" "$(timeout 30 /bin/test_netlink 2>/dev/null | tail -1)"
+check "c-autobind"    "OK" "$(timeout 20 /bin/test_autobind 2>&1 | tail -1)"
 check "ip-addr"       "yes" "$(ip a 2>&1 | grep -q 'inet 127.0.0.1/8' && echo yes)"
 check "ip-link"       "yes" "$(ip link 2>&1 | grep -q 'LOOPBACK' && echo yes)"
 check "ip-route-err"  "0"   "$(ip r >/dev/null 2>&1; echo $?)"
