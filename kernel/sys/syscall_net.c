@@ -1433,6 +1433,16 @@ static long sendto_icmp4(socket_t *s, uint8_t *kbuf, size_t len, uint32_t dst_ip
     if (len > SKB_DATA_MAX) len = SKB_DATA_MAX;   /* raw ICMP: single skb */
     netdev_t *txdev = sock_route4(s, dst_ip);
     if (txdev == &current_net_ns()->lo && (dst_ip >> 24) != 127) return -ENETUNREACH;
+    if (s->type == SOCK_DGRAM) {
+        /* a ping socket sends echo requests only, under its own identifier: its
+         * port, picked now if it has none, as Linux's ping_v4_sendmsg does. The
+         * reply comes back to it by that identifier (sock_icmp_deliver). */
+        if (len < sizeof(icmp_hdr_t) || kbuf[0] != 8 /* ICMP_ECHO */ || kbuf[1] != 0) return -EINVAL;
+        if (!s->local_port && !(s->local_port = free_port(s, AF_INET))) return -EAGAIN;
+        sock_register(s);
+        kbuf[4] = (uint8_t)(s->local_port >> 8);
+        kbuf[5] = (uint8_t)s->local_port;
+    }
     if (len >= sizeof(icmp_hdr_t)) {
         icmp_hdr_t *ih = (icmp_hdr_t *)kbuf;
         ih->checksum = 0;

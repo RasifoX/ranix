@@ -468,30 +468,15 @@ void sock_packet_deliver(struct netdev *dev, const uint8_t *frame, uint16_t len)
     }
 }
 
-void sock_icmp_deliver(struct net_namespace *ns, uint32_t src_ip, const void *data, uint16_t len)
+/* One echo reply into one ICMP socket: a raw one gets an IP header in front
+ * (Linux's raw ICMP sockets read it), a ping socket the ICMP message only. */
+static void icmp_queue(socket_t *s, uint32_t src_ip, const void *data, uint16_t len)
 {
-    uint64_t f = spin_lock_irq(&gsock_lock);
-    socket_t *found = NULL;
-    for (int i = 0; i < gsock_cap; i++) {
-        socket_t *s = gsock[i];
-        if (!s) continue;
-        if (s->net_ns != ns) continue;
-        if (s->type != SOCK_RAW && s->type != SOCK_DGRAM) continue;  /* incl. ping socket */
-        if (s->proto != 1 /* IPPROTO_ICMP */) continue;
-        found = s;
-        sock_hold(s);
-        break;
-    }
-    spin_unlock_irq(&gsock_lock, f);
-    if (!found) return;
-
     if (len > SKB_DATA_MAX) len = SKB_DATA_MAX;
     skb_t *skb = skb_alloc();
-    if (!skb) { sock_put(found); return; }
+    if (!skb) return;
     uint16_t total;
-    if (found->type == SOCK_RAW) {
-        /* SOCK_RAW: deliver with a fake IP header (src net order, TTL=64) — Linux
-         * raw ICMP sockets include the IP header; SOCK_DGRAM ping sockets do not */
+    if (s->type == SOCK_RAW) {
         memset(skb->data, 0, 20);
         skb->data[0] = 0x45;   /* ver=4, ihl=5 */
         skb->data[8] = 64;     /* TTL */
@@ -501,25 +486,36 @@ void sock_icmp_deliver(struct net_namespace *ns, uint32_t src_ip, const void *da
         memcpy(skb->data + 20, data, len);
         total = (uint16_t)(20 + len);
     } else {
-        memcpy(skb->data, data, len);   /* DGRAM ping socket: ICMP message only */
+        memcpy(skb->data, data, len);
         total = len;
     }
     skb->len = total;
+    if (sock_charge_skb(s, skb) != 0) { skb_free(skb); return; }
+    sock_queue_skb(s, skb);
+}
 
-    if (sock_charge_skb(found, skb) != 0) { skb_free(skb); sock_put(found); return; }
-
-    uint64_t sf = spin_lock_irq(&found->recv_lock);
-    skb->next = NULL;
-    if (found->recv_tail) found->recv_tail->next = skb;
-    else                  found->recv_head = skb;
-    found->recv_tail = skb;
-    process_t *waiter = found->recv_waiter;
-    found->recv_waiter = NULL;
-    spin_unlock_irq(&found->recv_lock, sf);
-
-    if (waiter) task_wake(waiter);
-    poll_notify_key(found);
-    sock_put(found);
+/* An echo reply, as Linux hands it out: a copy to every raw ICMP socket, and
+ * to the ping socket whose identifier (its port) the reply carries. */
+void sock_icmp_deliver(struct net_namespace *ns, uint32_t src_ip, const void *data, uint16_t len)
+{
+    uint16_t id = 0;
+    if (len >= 8) id = (uint16_t)(((const uint8_t *)data)[4] << 8 | ((const uint8_t *)data)[5]);
+    socket_t *m[PK_MATCH_MAX];
+    int n = 0;
+    uint64_t f = spin_lock_irq(&gsock_lock);
+    for (int i = 0; i < gsock_cap && n < PK_MATCH_MAX; i++) {
+        socket_t *s = gsock[i];
+        if (!s || s->net_ns != ns || s->proto != 1 /* IPPROTO_ICMP */) continue;
+        if (s->domain != AF_INET) continue;
+        if (s->type == SOCK_DGRAM ? s->local_port != id : s->type != SOCK_RAW) continue;
+        sock_hold(s);
+        m[n++] = s;
+    }
+    spin_unlock_irq(&gsock_lock, f);
+    for (int i = 0; i < n; i++) {
+        icmp_queue(m[i], src_ip, data, len);
+        sock_put(m[i]);
+    }
 }
 
 void sock_icmp6_deliver(struct net_namespace *ns, const in6_addr_t *src,
