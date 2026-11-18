@@ -5,7 +5,12 @@
 set -e
 D=$(cd "$(dirname "$0")" && pwd)
 O=$(mktemp -d)
-${CC:-gcc} -std=gnu11 -Wall -Wextra -Wno-unused-function -g -fsanitize=address,undefined -I"$D/stub" "$D/model.c" -o "$O/hda_model"
+# musl toolchains (Alpine, so Ranix building itself) ship no ASan/UBSan runtime:
+# the model still runs, only without the sanitizers.
+SAN="-fsanitize=address,undefined"
+echo "int main(void){return 0;}" | ${CC:-gcc} $SAN -x c - -o "$O/probe" 2>/dev/null ||
+	{ SAN=; echo "note: no sanitizer runtime in ${CC:-gcc}, model built without it" >&2; }
+${CC:-gcc} -std=gnu11 -Wall -Wextra -Wno-unused-function -g $SAN -I"$D/stub" "$D/model.c" -o "$O/hda_model"
 rc=0; "$O/hda_model" || rc=$?
 rm -rf "$O"
 exit $rc
