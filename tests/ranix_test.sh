@@ -1015,6 +1015,8 @@ CR=$(timeout 90 /bin/test_swap perm 2>&1); echo "$CR" | grep -v "^OK$" | sed 's/
 check "c-swap-perm" "OK" "$(echo "$CR" | tail -1)"
 CR=$(timeout 90 /bin/test_swap file 2>&1); echo "$CR" | grep -v "^OK$" | sed 's/^/  swap-file: /'
 check "c-swap-file" "OK" "$(echo "$CR" | tail -1)"
+CR=$(timeout 90 /bin/test_swap frag 2>&1); echo "$CR" | grep -v "^OK$" | sed 's/^/  swap-frag: /'
+check "c-swap-frag" "OK" "$(echo "$CR" | tail -1)"
 CR=$(timeout 90 /bin/test_swap race 2>&1); echo "$CR" | grep -v "^OK$" | sed 's/^/  swap-race: /'
 check "c-swap-race" "OK" "$(echo "$CR" | tail -1)"
 CR=$(timeout 90 /bin/test_swap signal 2>&1); echo "$CR" | grep -v "^OK$" | sed 's/^/  swap-signal: /'

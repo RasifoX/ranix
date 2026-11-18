@@ -12,6 +12,8 @@
  *   off      swapoff while pages are out, also a forked child's
  *   perm     swapon/swapoff/disksize/swappiness are root's; swappiness 0..200
  *   file     a swap file on the ext4 at /mnt; a file with holes is refused
+ *   frag     a swap file whose first page lies in pieces on the disk is taken,
+ *            as on Linux: the header is read through the file
  *   hog      (small-RAM VM) twice RAM of pattern, all back intact (hogz: compressible)
  *   oom      (small-RAM VM) RAM + swap exhausted: the hog dies, the system stays
  *   race     mprotect and THP collapse racing reclaim on other CPUs (SMP)
@@ -404,6 +406,42 @@ static void t_file(void)
 	unlink(holes);
 }
 
+/* The first page of the file in pieces on the disk: each 1 KB block of it is
+ * written and synced in turn with a block of another file, so the allocator
+ * hands out the two files' blocks interleaved. The swap header must still be
+ * found (it was read from the disk as if the page were one run), and the
+ * area must work. */
+static void t_frag(void)
+{
+	const char *path = "/mnt/swapfrag", *other = "/mnt/swapfrag-other";
+	const size_t bytes = 4 << 20, pages = 256;
+	int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+	int od = open(other, O_RDWR | O_CREAT | O_TRUNC, 0600);
+	CHECK(fd >= 0 && od >= 0, "create %s", path);
+	if (fd < 0 || od < 0) return;
+	static uint8_t z[1 << 16];
+	for (size_t off = 0; off < 4 * PG; off += 1024) {
+		CHECK(write(fd, z, 1024) == 1024 && write(od, z, 1024) == 1024, "interleaved write");
+		fsync(fd);
+		fsync(od);
+	}
+	for (size_t off = 4 * PG; off < bytes; off += sizeof z) CHECK(write(fd, z, sizeof z) == sizeof z, "write swapfrag");
+	CHECK(mkswap_fd(fd, bytes) == 0, "mkswap swapfrag");
+	fsync(fd);
+	close(fd);
+	close(od);
+	unlink(other);
+	CHECK(sys_swapon(path, 0) == 0, "swapon of a file with its first page in pieces");
+	uint8_t *p = anon(pages * PG);
+	fill(p, pages, 67);
+	madvise(p, pages * PG, MADV_PAGEOUT);
+	CHECK(bad_pages(p, pages, 67) == 0, "pages from the fragmented file came back wrong");
+	CHECK(sys_swapoff(path) == 0, "swapoff swapfrag");
+	CHECK(bad_pages(p, pages, 67) == 0, "pages wrong after swapoff of the fragmented file");
+	munmap(p, pages * PG);
+	unlink(path);
+}
+
 /* Small-RAM VM: twice MemTotal of pattern must all come back. */
 static void t_hog(void)
 {
@@ -657,7 +695,7 @@ int main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*fn)(void); } modes[] = {
 		{ "zram", t_zram }, { "cow", t_cow }, { "mlock", t_mlock }, { "prot", t_prot },
-		{ "off", t_off }, { "perm", t_perm }, { "file", t_file }, { "hog", t_hog }, { "hogz", t_hogz }, { "oom", t_oom },
+		{ "off", t_off }, { "perm", t_perm }, { "file", t_file }, { "frag", t_frag }, { "hog", t_hog }, { "hogz", t_hogz }, { "oom", t_oom },
 		{ "race", t_race }, { "signal", t_signal }, { "futex", t_futex }, { "busy", t_busy },
 		{ "lockall", t_lockall }, { "protnone", t_protnone }, { "racehook", t_racehook },
 	};

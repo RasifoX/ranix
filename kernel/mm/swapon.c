@@ -48,7 +48,9 @@ static int     auto_prio = -1;             /* areas without a priority: -2, -3, 
 static uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 
 /* The sector of each page of a file. A hole refuses the file (-EINVAL); a
- * page whose blocks lie apart on the disk is left unused, as a bad page. */
+ * page whose blocks lie apart on the disk is left unused, as a bad page, the
+ * header page too (it is never a slot, and area_header reads it through the
+ * file), as Linux's generic_swapfile_activate skips such pages. */
 static int file_map(swap_area_t *a, vfs_file_t *f)
 {
 	a->lba = vzalloc(a->pages * sizeof(uint64_t));
@@ -63,8 +65,7 @@ static int file_map(swap_area_t *a, vfs_file_t *f)
 			if (!at) return -EINVAL;
 			if (at != first + k) whole = 0;
 		}
-		if (!whole && s == 0) return -EINVAL;   /* the header must read as one page */
-		if (!whole && !a->count[s]) { a->count[s] = 0xFFFFFFFFu; a->inuse++; a->bad++; }
+		if (!whole && s > 0 && !a->count[s]) { a->count[s] = 0xFFFFFFFFu; a->inuse++; a->bad++; }
 		a->lba[s] = first;
 	}
 	return 0;
@@ -98,9 +99,13 @@ static int area_header(swap_area_t *a, vfs_file_t *f, uint64_t bytes)
 	uint8_t *h = (uint8_t *)PHYS_TO_VIRT((uint64_t)buddy_alloc(0));
 	if ((uint64_t)h == PHYS_TO_VIRT(0)) return -ENOMEM;
 	int r = -EINVAL;
-	uint64_t lba = 0;
-	if (a->is_file) { void *d; lba = f->inode->fops->bmap(f, 0, &d); }
-	if ((a->is_file && !lba) || block_read(a->bdev, lba, h, PAGE_SIZE / BLOCK_SIZE) != 0) goto out;
+	if (a->is_file) {
+		/* through the file, as Linux reads it from the page cache: page 0's
+		 * blocks need not lie together on the disk, nor be written back yet */
+		vfs_file_t at0 = *f;
+		at0.pos = 0;
+		if (!f->inode->fops->read || f->inode->fops->read(&at0, h, PAGE_SIZE) != (ssize_t)PAGE_SIZE) goto out;
+	} else if (block_read(a->bdev, 0, h, PAGE_SIZE / BLOCK_SIZE) != 0) goto out;
 	if (memcmp(h + PAGE_SIZE - 10, "SWAPSPACE2", 10) != 0 || rd32(h + HDR_VERSION) != 1) goto out;
 	uint64_t pages = (uint64_t)rd32(h + HDR_LAST_PAGE) + 1;
 	if (pages > bytes / PAGE_SIZE) pages = bytes / PAGE_SIZE;
