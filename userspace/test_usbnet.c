@@ -71,8 +71,12 @@ int main(void)
 	memset(&r, 0, sizeof r);
 	strcpy(r.ifr_name, "usbnet0");
 	if (ioctl(s, SIOCGIFHWADDR, &r) != 0) return fail("no-usbnet0");
+	/* The MAC is the one in the device's iMACAddress string. QEMU up to 10.1
+	 * puts 0x40 there in place of the first byte of mac=; 10.2 and later give
+	 * mac= as it is. Either is the device telling the truth. */
 	static const unsigned char mac[6] = { 0x52, 0x54, 0x00, 0x12, 0x34, 0x77 };
-	if (memcmp(r.ifr_hwaddr.sa_data, mac, 6)) return fail("mac");
+	const unsigned char *hw = (const unsigned char *)r.ifr_hwaddr.sa_data;
+	if ((hw[0] != 0x52 && hw[0] != 0x40) || memcmp(hw + 1, mac + 1, 5)) return fail("mac");
 	uint32_t ip = 0;
 	for (int i = 0; i < 50 && (ip >> 8) != 0xAC160B; i++) {   /* 172.22.11.x */
 		ip = addr_of(s, "usbnet0");
