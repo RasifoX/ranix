@@ -64,7 +64,18 @@ typedef struct kvm_vm {
 	 * first (see kvm_vm_quiesce). */
 	volatile uint64_t ept_gen;
 	uint64_t    cpu_gen[MAX_CPUS];
+	/* the guest TSC, one for all vcpus (kvm_tsc_write, Linux kvm_synchronize_tsc):
+	 * the offset the last generation of writes set, and that write's value and
+	 * time, under tsc_lock */
+	spinlock_t  tsc_lock;
+	int         tsc_set;
+	uint64_t    tsc_offset, tsc_last_write, tsc_last_ns;
 } kvm_vm_t;
+
+struct kvm_vcpu;
+/* A vcpu's TSC is set to data (WRMSR, KVM_SET_MSRS, a new vcpu with 0). VMCS
+ * loaded. */
+void kvm_tsc_write(struct kvm_vcpu *v, uint64_t data);
 
 /* Guest general registers by x86 register number (rax rcx rdx rbx rsp rbp rsi
  * rdi r8..r15), so an exit qualification's register field indexes r[]. r[4] is

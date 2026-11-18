@@ -657,6 +657,7 @@ static int kvm_vm_create(uint64_t type)
 	memset(vm, 0, sizeof(*vm));
 	vm->lock = (mutex_t)MUTEX_INIT;
 	vm->irq_lock = (spinlock_t)SPINLOCK_INIT;
+	vm->tsc_lock = (spinlock_t)SPINLOCK_INIT;
 	vm->refs = 1;
 	int r = kvm_ept_init(vm);
 	if (r) { kfree(vm); return r; }

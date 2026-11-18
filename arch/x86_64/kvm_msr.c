@@ -28,6 +28,10 @@
 #include <kernel/errno.h>
 #include <kernel/lib/string.h>
 #include <kernel/kprintf.h>
+#include <kernel/time.h>
+#include <kernel/sync.h>
+#include <asm/cpu.h>
+
 
 #define MSR_TSC              0x10
 #define MSR_PLATFORM_ID      0x17
@@ -208,7 +212,7 @@ int kvm_msr_set(kvm_vcpu_t *v, uint32_t idx, uint64_t val)
 	}
 	case MSR_FS_BASE_: if (!canonical(val)) return -1; vmwrite(GUEST_ES_BASE + 2 * SEG_FS, val); return 0;
 	case MSR_GS_BASE_: if (!canonical(val)) return -1; vmwrite(GUEST_ES_BASE + 2 * SEG_GS, val); return 0;
-	case MSR_TSC:        vmwrite(TSC_OFFSET, val - rdtsc()); return 0;
+	case MSR_TSC:        kvm_tsc_write(v, val); return 0;
 	case MSR_APIC_BASE:  v->apic_base = val; return 0;
 	case MSR_BIOS_SIGN_ID: return 0;   /* a microcode update check */
 	case MSR_MCG_STATUS: v->mcg_status = val; return 0;
@@ -252,4 +256,38 @@ int kvm_msr_index_list(struct kvm_msr_list *ul)
 	if (copy_to_user(ul, &h, sizeof(h))) return -EFAULT;
 	if (big) return -E2BIG;
 	return copy_to_user(ul->indices, saved, sizeof(saved)) ? -EFAULT : 0;
+}
+
+/* One TSC for all of a VM's vcpus, as Linux's kvm_synchronize_tsc: QEMU sets
+ * each vcpu's TSC to 0 at reset, one after the other, and a guest reads the TSC
+ * on any CPU as one clock (kvm-clock, the vDSO). Each vcpu taking the offset of
+ * its own moment put them apart by the time between the writes: a guest's
+ * CLOCK_MONOTONIC went backwards between its CPUs, sleeps woke early or a minute
+ * late. A write of 0, or of the value the last write has grown to since (within
+ * a second of it), joins the current generation and takes its offset; any other
+ * value starts a new one. */
+void kvm_tsc_write(kvm_vcpu_t *v, uint64_t data)
+{
+	kvm_vm_t *vm = v->vm;
+	uint64_t f = spin_lock_irq(&vm->tsc_lock);
+	uint64_t host = rdtsc(), ns = mono_ns();
+	int sync = 0;
+	if (vm->tsc_set) {
+		uint64_t khz = tsc_mult ? (1000000ULL << 28) / tsc_mult : 0;
+		uint64_t elapsed = ns - vm->tsc_last_ns;
+		if (data == 0) {
+			sync = 1;
+		} else if (khz) {
+			uint64_t exp = vm->tsc_last_write + elapsed / 1000 * khz / 1000;
+			uint64_t hz = khz * 1000;
+			sync = data < exp + hz && data + hz > exp;
+		}
+	}
+	uint64_t off = sync ? vm->tsc_offset : data - host;
+	vm->tsc_offset = off;
+	vm->tsc_last_write = data;
+	vm->tsc_last_ns = ns;
+	vm->tsc_set = 1;
+	spin_unlock_irq(&vm->tsc_lock, f);
+	vmwrite(TSC_OFFSET, off);
 }

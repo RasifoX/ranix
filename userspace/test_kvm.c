@@ -64,6 +64,10 @@
  * interrupt: the signal had waited for the host CPU's next tick, 1 ms, and a
  * guest's 1000 Hz timer lost ticks. Median under 200 us.
  *
+ * A tenth VM's two vcpus get TSC 0 from userspace 20 ms apart, as QEMU sets
+ * them at reset: they must read one TSC (Linux kvm_synchronize_tsc), not two
+ * 20 ms apart. Apart, a guest's monotonic clock went backwards between CPUs.
+ *
  * Prints OK, or SKIP where the CPU has no VMX (or is not x86), else FAIL lines. */
 #include <stdio.h>
 #include <stdint.h>
@@ -1180,6 +1184,28 @@ static void test_kick(int kvm)
 	munmap(mem, MEM_SIZE);
 }
 
+static void test_tsc_sync(int kvm)
+{
+	int vm = ioctl(kvm, KVM_CREATE_VM, 0);
+	if (vm < 0) { FAIL("tsc VM"); return; }
+	int v0 = ioctl(vm, KVM_CREATE_VCPU, 0), v1 = ioctl(vm, KVM_CREATE_VCPU, 1);
+	if (v0 < 0 || v1 < 0) { FAIL("tsc vcpus"); return; }
+	uint64_t zero = 0, a = 0, b = 0;
+	unsigned long long h0 = __builtin_ia32_rdtsc();
+	if (msr_io(v0, KVM_SET_MSRS, 0x10, &zero) != 1) FAIL("tsc: KVM_SET_MSRS TSC");
+	usleep(20000);
+	if (msr_io(v1, KVM_SET_MSRS, 0x10, &zero) != 1) FAIL("tsc: KVM_SET_MSRS TSC");
+	unsigned long long gap = __builtin_ia32_rdtsc() - h0;   /* the 20 ms in host cycles */
+	msr_io(v0, KVM_GET_MSRS, 0x10, &a);
+	msr_io(v1, KVM_GET_MSRS, 0x10, &b);
+	unsigned long long d = a > b ? a - b : b - a;
+	if (d > gap / 4)
+		FAIL("tsc: two vcpus set to 0 20 ms apart read %llu cycles apart (the 20 ms: %llu)", d, gap);
+	close(v0);
+	close(v1);
+	close(vm);
+}
+
 int main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);   /* a hang still shows how far it got */
@@ -1201,6 +1227,7 @@ int main(void)
 	test_fork_ram(kvm, 0);
 	test_fork_ram(kvm, 1);
 	test_kick(kvm);
+	test_tsc_sync(kvm);
 	close(kvm);
 	printf(fails ? "FAILED %d\n" : "OK\n", fails);
 	return fails != 0;

@@ -358,7 +358,7 @@ static void vmcs_setup(kvm_vcpu_t *v)
 	vmwrite(VM_ENTRY_INTR_INFO, 0);
 	vmwrite(EPT_POINTER, v->vm->eptp);
 	vmwrite(VMCS_LINK_POINTER, ~0ULL);
-	vmwrite(TSC_OFFSET, 0);
+	kvm_tsc_write(v, 0);   /* a new vcpu joins the VM's TSC, as Linux's kvm_arch_vcpu_postcreate */
 	/* CR0: everything but TS exits when the guest changes it; CR4: all of it */
 	vmwrite(CR0_GUEST_HOST_MASK, ~CR0_TS);
 	vmwrite(CR4_GUEST_HOST_MASK, ~0ULL);
