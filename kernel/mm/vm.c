@@ -501,13 +501,45 @@ uint64_t vm_pin_user_page(uint64_t va, int write)
 			return 0;
 		}
 		if (pg && (!write || (vf & VMA_WRITE))) {
-			pmm_hold((void *)pa);
+			pmm_pin((void *)pa);
 			spin_unlock_irq(&vs->fault_lock, lf);
 			return pa;
 		}
 		spin_unlock_irq(&vs->fault_lock, lf);   /* swapped out again meanwhile: once more */
 	}
 	return 0;
+}
+
+int vm_fork_any(vm_space_t *vs)
+{
+	for (vma_t *v = vs->vmas; v; v = v->next)
+		if (v->flags & (VMA_DONTFORK | VMA_WIPEONFORK)) return 1;
+	return 0;
+}
+
+int vm_fork_policy(vm_space_t *vs, uint64_t va, fork_cache_t *c)
+{
+	if (va >= c->start && va < c->end) return c->pol;
+	for (vma_t *v = vs->vmas; v; v = v->next) {
+		if (va < v->vaddr || va >= v->vaddr + v->size) continue;
+		c->start = v->vaddr;
+		c->end = v->vaddr + v->size;
+		c->pol = (v->flags & VMA_DONTFORK) ? FORK_SKIP : (v->flags & VMA_WIPEONFORK) ? FORK_WIPE : FORK_SHARE;
+		return c->pol;
+	}
+	c->start = va & PAGE_MASK;   /* outside every VMA: a share, as before */
+	c->end = c->start + PAGE_SIZE;
+	c->pol = FORK_SHARE;
+	return FORK_SHARE;
+}
+
+uint64_t vm_fork_copy_page(uint64_t pa)
+{
+	void *n = buddy_alloc(0);
+	if (!n) return 0;
+	memcpy((void *)PHYS_TO_VIRT((uint64_t)n), (const void *)PHYS_TO_VIRT(pa), PAGE_SIZE);
+	anon_page_mark((uint64_t)n);
+	return (uint64_t)n;
 }
 
 /* Drop a vm_pin_user_page hold. vs is the space it was taken in: when this was
@@ -517,6 +549,7 @@ void vm_unpin_user_page(vm_space_t *vs, uint64_t pa)
 {
 	page_t *pg = paddr_to_page(pa);
 	int anon = pg && (pg->flags & PG_ANON);
+	pmm_unpin((void *)pa);
 	if (anon_page_put(pa) && anon && vs) cgroup_uncharge_mem(vs, PAGE_SIZE);
 }
 

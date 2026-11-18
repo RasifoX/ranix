@@ -52,6 +52,13 @@
  * interrupt window instead, which a halted vcpu never opens, and the PIC
  * interrupt (a virtio NIC on a legacy line) waited for ever on an idle guest.
  *
+ * An eighth VM reads a byte of its memory and reports it at a port. The VMM
+ * forks, then changes that byte (as QEMU's DMA writes guest RAM after
+ * libslirp forked a guestfwd command): the guest must see the change. The
+ * fork made the page copy-on-write, the VMM's write gave the VMM a new page,
+ * and the guest kept reading the old one through EPT. Then once more with
+ * the memory MADV_DONTFORK, as QEMU marks it.
+ *
  * Prints OK, or SKIP where the CPU has no VMX (or is not x86), else FAIL lines. */
 #include <stdio.h>
 #include <stdint.h>
@@ -244,6 +251,22 @@ __asm__(
 	"	iret\n"
 	".code64\n"
 	"guest4_end:\n"
+	".popsection\n");
+
+/* Eighth guest, real mode: report the byte at 0x5000 at port 0x60, for ever. */
+extern const unsigned char guest5_start[], guest5_end[];
+__asm__(
+	".pushsection .rodata\n"
+	".globl guest5_start, guest5_end\n"
+	"guest5_start:\n"
+	".code16\n"
+	"	xor %ax, %ax\n"
+	"	mov %ax, %ds\n"
+	"1:	mov 0x5000, %al\n"
+	"	out %al, $0x60\n"
+	"	jmp 1b\n"
+	".code64\n"
+	"guest5_end:\n"
 	".popsection\n");
 
 #define MEM_SIZE 0x10000
@@ -1030,6 +1053,51 @@ out:
 	FAIL("pic guest stopped early");
 }
 
+/* the byte the guest reports next */
+static int guest_byte(int v, struct kvm_run *r)
+{
+	if (ioctl(v, KVM_RUN, 0) != 0 || r->exit_reason != KVM_EXIT_IO || r->io.port != 0x60) return -1;
+	return ((uint8_t *)r + r->io.data_offset)[0];
+}
+
+static void test_fork_ram(int kvm, int dontfork)
+{
+	const char *how = dontfork ? "fork (DONTFORK)" : "fork";
+	int vm = ioctl(kvm, KVM_CREATE_VM, 0);
+	uint8_t *mem = mmap(NULL, MEM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (vm < 0 || mem == MAP_FAILED) { FAIL("%s VM", how); return; }
+	if (dontfork && madvise(mem, MEM_SIZE, MADV_DONTFORK)) FAIL("%s: madvise: %s", how, strerror(errno));
+	memcpy(mem + 0x1000, guest5_start, (size_t)(guest5_end - guest5_start));
+	mem[0x5000] = 1;
+	if (set_slot(vm, 0, 0, MEM_SIZE, mem) != 0) FAIL("%s slot", how);
+	int v = ioctl(vm, KVM_CREATE_VCPU, 0);
+	size_t msz = (size_t)ioctl(kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
+	struct kvm_run *r = mmap(NULL, msz, PROT_READ | PROT_WRITE, MAP_SHARED, v, 0);
+	struct kvm_sregs sregs;
+	ioctl(v, KVM_GET_SREGS, &sregs);
+	sregs.cs.selector = 0;
+	sregs.cs.base = 0;
+	ioctl(v, KVM_SET_SREGS, &sregs);
+	struct kvm_regs regs;
+	memset(&regs, 0, sizeof(regs));
+	regs.rip = 0x1000;
+	regs.rflags = 0x2;
+	regs.rsp = 0x8000;
+	ioctl(v, KVM_SET_REGS, &regs);
+	int b = guest_byte(v, r);
+	if (b != 1) FAIL("%s: the guest read %d before the fork, want 1", how, b);
+	pid_t c = fork();
+	if (c == 0) _exit(0);
+	waitpid(c, NULL, 0);
+	mem[0x5000] = 2;   /* the VMM's write after the fork */
+	b = guest_byte(v, r);
+	if (b != 2) FAIL("%s: the guest reads %d after the VMM wrote 2: it kept the page from before the fork", how, b);
+	munmap(r, msz);
+	close(v);
+	close(vm);
+	munmap(mem, MEM_SIZE);
+}
+
 int main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);   /* a hang still shows how far it got */
@@ -1048,6 +1116,8 @@ int main(void)
 	test_stos(kvm);
 	test_kvmclock(kvm);
 	test_pic_window(kvm);
+	test_fork_ram(kvm, 0);
+	test_fork_ram(kvm, 1);
 	close(kvm);
 	printf(fails ? "FAILED %d\n" : "OK\n", fails);
 	return fails != 0;

@@ -22,6 +22,31 @@ void pmm_hold(void *p)
 	spin_unlock_irq(&pmm_lock, f);
 }
 
+void pmm_pin(void *p)
+{
+	page_t *pg = paddr_to_page((uint64_t)p);
+	if (!pg || !(pg->flags & PG_MANAGED)) return;
+	uint64_t f = spin_lock_irq(&pmm_lock);
+	pg->refcount += 1 + PMM_PIN_BIAS;
+	spin_unlock_irq(&pmm_lock, f);
+}
+
+void pmm_unpin(void *p)
+{
+	page_t *pg = paddr_to_page((uint64_t)p);
+	if (!pg || !(pg->flags & PG_MANAGED)) return;
+	uint64_t f = spin_lock_irq(&pmm_lock);
+	if (pg->refcount > PMM_PIN_BIAS) pg->refcount -= PMM_PIN_BIAS;
+	else kprintf(KERN_ERR "mm: pmm_unpin of a page not pinned phys=%p\n", p);
+	spin_unlock_irq(&pmm_lock, f);
+}
+
+int pmm_maybe_pinned(uint64_t pa)
+{
+	page_t *pg = paddr_to_page(pa);
+	return pg && (pg->flags & PG_MANAGED) && __atomic_load_n(&pg->refcount, __ATOMIC_RELAXED) >= PMM_PIN_BIAS;
+}
+
 int pmm_free(void *p)
 {
 	page_t *pg = paddr_to_page((uint64_t)p);

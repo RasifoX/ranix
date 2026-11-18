@@ -49,6 +49,7 @@ typedef struct {
 	uint32_t   locked_all; /* mlockall: no page of the space is swapped, heap and stack too */
 	uint32_t   test_hook;  /* PR_RANIX_TEST_HOOK, test kernels only (kernel/mm/reclaim.c) */
 	uint32_t   magic;      /* VM_SPACE_MAGIC; corruption/use-after-free tripwire */
+	long       fork_copied;/* vm_copy: pages copied for the child at once (pinned), to charge it */
 } vm_space_t;
 
 extern vm_space_t *kernel_vm_space;
@@ -77,6 +78,20 @@ size_t      vm_access_remote(vm_space_t *vs, uint64_t va, void *kbuf, size_t n, 
 /* A page of the caller's space held for a device that reaches it by physical
  * address (KVM guest memory): physical address or 0. Unpin with the same space. */
 uint64_t    vm_pin_user_page(uint64_t va, int write);
+
+/* fork (vm_copy): what the child gets of the page at va. FORK_SHARE a
+ * copy-on-write share; FORK_SKIP nothing (MADV_DONTFORK, and the parent's page
+ * keeps its write access); FORK_WIPE nothing yet, zero-filled when touched
+ * (MADV_WIPEONFORK). c remembers the VMA last looked up; caller holds
+ * vs->fault_lock. vm_fork_any: 0 when no VMA asks for either, so the walk can
+ * skip the lookups. */
+enum { FORK_SHARE = 0, FORK_SKIP = 1, FORK_WIPE = 2 };
+typedef struct { uint64_t start, end; int pol; } fork_cache_t;
+int         vm_fork_any(vm_space_t *vs);
+int         vm_fork_policy(vm_space_t *vs, uint64_t va, fork_cache_t *c);
+/* A pinned page (pmm_maybe_pinned) the child must not share: its own copy, or 0
+ * when there is no memory. */
+uint64_t    vm_fork_copy_page(uint64_t pa);
 void        vm_unpin_user_page(vm_space_t *vs, uint64_t pa);
 
 /* arch-specific: load page table into hardware. asid is the address space's

@@ -299,6 +299,8 @@ typedef struct {
 #define VMA_LOCKED 0x100 /* mlock/MAP_LOCKED — prefaulted, exempt from future reclaim */
 #define VMA_NOWRITE 0x200 /* MAP_SHARED of a read-only fd: mprotect must not add write */
 #define VMA_NOEXEC  0x400 /* file from a noexec mount: mprotect must not add exec (Linux !VM_MAYEXEC) */
+#define VMA_DONTFORK   0x800  /* MADV_DONTFORK: a forked child does not get it (Linux VM_DONTCOPY) */
+#define VMA_WIPEONFORK 0x1000 /* MADV_WIPEONFORK: a forked child gets it zero-filled */
 
 typedef struct vma {
     uint64_t    vaddr;

@@ -36,6 +36,16 @@ void pmm_free_region(uint64_t addr, uint64_t size);
 void *pmm_alloc(void);
 int  pmm_free(void *page);   /* 1 if that was the last reference */
 void pmm_hold(void *page);
+/* A hold for a device that reaches the page by its physical address (KVM's EPT):
+ * one reference plus PMM_PIN_BIAS, as Linux's FOLL_PIN, so the page is seen to
+ * be pinned (pmm_maybe_pinned) without a field of its own. Fork then copies it
+ * for the child rather than sharing it copy-on-write, which would leave the
+ * device on a page its owner no longer has. pmm_unpin takes the bias back and
+ * leaves the plain reference for the caller to drop. */
+#define PMM_PIN_BIAS 1024u
+void pmm_pin(void *page);
+void pmm_unpin(void *page);
+int  pmm_maybe_pinned(uint64_t paddr);
 long pmm_free_block(uint64_t phys, int order);
 
 page_t *paddr_to_page(uint64_t paddr);

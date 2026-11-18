@@ -419,6 +419,7 @@ static int fork_copy_vmas(process_t *child, process_t *parent)
 	uint64_t vlf = spin_lock_irq(&parent->vm->fault_lock);
 	vma_t **dst = &child->vm->vmas;
 	for (vma_t *v = parent->vm->vmas; v; v = v->next) {
+		if (v->flags & VMA_DONTFORK) continue;   /* MADV_DONTFORK: not the child's (vm_copy left it out) */
 		vma_t *nv = kmalloc(sizeof(*nv));
 		if (!nv) { spin_unlock_irq(&parent->vm->fault_lock, vlf); return -1; }
 		*nv = *v; nv->next = NULL;
@@ -644,10 +645,11 @@ static pid_t do_fork(uint64_t clone_flags, uint64_t newsp, struct asess *enter, 
 	/* expensive ops: vm_copy (TLB flush), fd dup, VMA list — all outside sched_lock */
 	child->vm = vm_copy(parent->vm);
 	if (!child->vm) goto fail_early;
-	/* Its pages stay charged where they are; its page tables are new. */
+	/* Its pages stay charged where they are; its page tables are new, and so
+	 * are the copies vm_copy made of pinned pages. */
 	child->vm->pt_charged = parent->vm->pt_charged;
 	if (cgroup_charge_mem(child->vm, enter ? asess_cgroup(enter) : parent->cgroup,
-	                      child->vm->pt_charged) != 0) {
+	                      child->vm->pt_charged + child->vm->fork_copied * (long)PAGE_SIZE) != 0) {
 		child->vm->pt_charged = 0;
 		err = -12;
 		goto fail_early;

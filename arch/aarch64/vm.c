@@ -536,6 +536,63 @@ void arch_vm_switch(uint64_t root_phys, uint32_t asid)
 	}
 }
 
+/* fork, one 1 GB slot at va: its 2 MB blocks COW (read-only in both, one
+ * reference per page) and its leaf tables: a page COW, out on swap shared by
+ * slot, pinned copied for the child, or nothing in a DONTFORK/WIPEONFORK range
+ * (as x86_64's copy_leaf_table). -1: no memory for a table or a copy. */
+static int copy_l2_table(vm_space_t *vs, vm_space_t *new_vs, uint64_t *l2_old, uint64_t *l2_new,
+                         uint64_t va1, int any, fork_cache_t *fc)
+{
+	for (int j = 0; j < 512; j++) {
+		if (!(l2_old[j] & PTE_VALID)) continue;
+		uint64_t va2 = va1 | ((uint64_t)j << 21);
+		if ((l2_old[j] & 3) != 3) {
+			if (any && vm_fork_policy(vs, va2, fc) != FORK_SHARE) continue;
+			uint64_t entry = l2_old[j];
+			if (entry & PTE_USER) {
+				entry |= PTE_RO;
+				l2_old[j] = entry;
+				uint64_t pa = entry & PA_2M_MASK;
+				for (int k = 0; k < 512; k++)
+					pmm_hold((void *)(pa + (uint64_t)k * PAGE_SIZE));
+			}
+			l2_new[j] = entry;
+			continue;
+		}
+		uint64_t *l3_old = (uint64_t *)PHYS_TO_VIRT(l2_old[j] & ~0xFFFUL);
+		uint64_t l3_new_phys = alloc_table();
+		if (!l3_new_phys) return -1;
+		uint64_t *l3_new = (uint64_t *)PHYS_TO_VIRT(l3_new_phys);
+		l2_new[j] = l3_new_phys | L12_TABLE;
+		for (int k = 0; k < 512; k++) {
+			if (any && l3_old[k] && vm_fork_policy(vs, va2 | ((uint64_t)k << 12), fc) != FORK_SHARE) continue;
+			if (!(l3_old[k] & PTE_VALID)) {
+				if (swp_pte_is(l3_old[k])) {   /* out on swap: both point at the slot */
+					swap_pte_dup(l3_old[k]);
+					l3_new[k] = l3_old[k];
+				}
+				continue;
+			}
+			uint64_t entry = l3_old[k];
+			if ((entry & PTE_USER) && !(entry & PTE_NOFREE)) {
+				uint64_t pa = entry & PA_MASK;
+				if (pmm_maybe_pinned(pa)) {
+					uint64_t n = vm_fork_copy_page(pa);
+					if (!n) return -1;
+					l3_new[k] = (entry & ~PA_MASK) | n;
+					new_vs->fork_copied++;
+					continue;
+				}
+				entry |= PTE_RO;
+				l3_old[k] = entry;
+				pmm_hold((void *)pa);
+			}
+			l3_new[k] = entry;
+		}
+	}
+	return 0;
+}
+
 vm_space_t *vm_copy(vm_space_t *vs)
 {
 	void *new_vs_phys = buddy_alloc(0);
@@ -557,6 +614,7 @@ vm_space_t *vm_copy(vm_space_t *vs)
 	new_vs->asid = asid_alloc();
 	new_vs->fault_lock = (spinlock_t)SPINLOCK_INIT;
 	new_vs->magic = VM_SPACE_MAGIC;
+	new_vs->fork_copied = 0;
 
 	uint64_t l0_phys     = alloc_table();   /* new L0 */
 	uint64_t l1_new_root = alloc_table();   /* new user L1 */
@@ -575,14 +633,20 @@ vm_space_t *vm_copy(vm_space_t *vs)
 
 	uint64_t *l1_old = (uint64_t *)PHYS_TO_VIRT(user_l1(vs));
 	uint64_t *l1_new = (uint64_t *)PHYS_TO_VIRT(l1_new_root);
+	/* MADV_DONTFORK / MADV_WIPEONFORK ranges: the child gets nothing there and
+	 * the parent's pages keep their write access (vm_fork_policy) */
+	int any = vm_fork_any(vs);
+	fork_cache_t fc = { 0, 0, FORK_SHARE };
 
 	/* Walk the whole 512 GB user L1: low user mappings live in the first two
 	 * 1 GB slots, 1 GB hugepages in their own high window. Empty slots skip. */
 	for (int i = 0; i < PT_ENTRIES; i++) {
 		if (!(l1_old[i] & PTE_VALID)) continue;
+		uint64_t va1 = (uint64_t)i << 30;
 		if ((l1_old[i] & 3) != 3) {
 			/* 1 GB L1 block: COW it — write-protect both + bump pool refcount;
 			 * a write fault copies the whole 1 GB. */
+			if (any && vm_fork_policy(vs, va1, &fc) != FORK_SHARE) continue;
 			uint64_t entry = l1_old[i];
 			if (entry & PTE_USER) {
 				entry |= PTE_RO;
@@ -599,43 +663,9 @@ vm_space_t *vm_copy(vm_space_t *vs)
 		uint64_t *l2_new = (uint64_t *)PHYS_TO_VIRT(l2_new_phys);
 		l1_new[i] = l2_new_phys | L12_TABLE;
 
-		for (int j = 0; j < 512; j++) {
-			if (!(l2_old[j] & PTE_VALID)) continue;
-			if ((l2_old[j] & 3) != 3) {
-				uint64_t entry = l2_old[j];
-				if (entry & PTE_USER) {
-					entry |= PTE_RO;
-					l2_old[j] = entry;
-					uint64_t pa = entry & PA_2M_MASK;
-					for (int k = 0; k < 512; k++)
-						pmm_hold((void *)(pa + (uint64_t)k * PAGE_SIZE));
-				}
-				l2_new[j] = entry;
-				continue;
-			}
-
-			uint64_t *l3_old = (uint64_t *)PHYS_TO_VIRT(l2_old[j] & ~0xFFFUL);
-			uint64_t l3_new_phys = alloc_table();
-			if (!l3_new_phys) { spin_unlock_irq(&vs->fault_lock, lf); goto oom; }
-			uint64_t *l3_new = (uint64_t *)PHYS_TO_VIRT(l3_new_phys);
-			l2_new[j] = l3_new_phys | L12_TABLE;
-
-			for (int k = 0; k < 512; k++) {
-				if (!(l3_old[k] & PTE_VALID)) {
-					if (swp_pte_is(l3_old[k])) {   /* out on swap: both point at the slot */
-						swap_pte_dup(l3_old[k]);
-						l3_new[k] = l3_old[k];
-					}
-					continue;
-				}
-				uint64_t entry = l3_old[k];
-				if ((entry & PTE_USER) && !(entry & PTE_NOFREE)) {
-					entry |= PTE_RO;
-					l3_old[k] = entry;
-					pmm_hold((void *)(entry & PA_MASK));
-				}
-				l3_new[k] = entry;
-			}
+		if (copy_l2_table(vs, new_vs, l2_old, l2_new, va1, any, &fc)) {
+			spin_unlock_irq(&vs->fault_lock, lf);
+			goto oom;
 		}
 	}
 

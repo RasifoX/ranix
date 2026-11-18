@@ -481,23 +481,73 @@ void arch_vm_switch(uint64_t root_phys, uint32_t asid)
 	__asm__ volatile("mov %0, %%cr3" :: "r"(root_phys) : "memory");
 }
 
-/* fork, one leaf table: a user page turns read-only in both spaces (COW) and
- * gains a reference; a page out on swap gains a reference on its slot. */
-static void copy_leaf_table(uint64_t *l1_old, uint64_t *l1_new)
+/* fork, one leaf table at va: a user page turns read-only in both spaces (COW)
+ * and gains a reference; a page out on swap gains a reference on its slot. A
+ * pinned page (KVM guest memory a device reaches by its physical address) is
+ * copied for the child instead, the parent keeping it writable: a COW share
+ * would hand the parent a new page on its next write while the device stayed
+ * on the old one (Linux: page_needs_cow_for_dma). Ranges marked MADV_DONTFORK
+ * or MADV_WIPEONFORK give the child nothing and leave the parent as it was.
+ * -1: no memory for a copy. */
+static int copy_leaf_table(vm_space_t *vs, vm_space_t *nvs, uint64_t *l1_old, uint64_t *l1_new,
+                           uint64_t va, int any, fork_cache_t *fc)
 {
-	for (int l = 0; l < 512; l++) {
+	for (int l = 0; l < 512; l++, va += PAGE_SIZE) {
 		uint64_t entry = l1_old[l];
+		if (!entry) continue;
+		if (any && vm_fork_policy(vs, va, fc) != FORK_SHARE) continue;
 		if (!(entry & PTE_P)) {
 			if (swp_pte_is(entry)) { swap_pte_dup(entry); l1_new[l] = entry; }
 			continue;
 		}
 		if ((entry & PTE_U) && !(entry & PTE_NOFREE)) {
+			uint64_t pa = entry & PA_MASK;
+			if (pmm_maybe_pinned(pa)) {
+				uint64_t n = vm_fork_copy_page(pa);
+				if (!n) return -1;
+				l1_new[l] = (entry & ~PA_MASK) | n;
+				nvs->fork_copied++;
+				continue;
+			}
 			entry &= ~PTE_W;
 			l1_old[l] = entry;
-			pmm_hold((void *)(entry & PA_MASK));
+			pmm_hold((void *)pa);
 		}
 		l1_new[l] = entry;
 	}
+	return 0;
+}
+
+/* fork, one 1 GB slot at va: its 2 MB blocks COW (write-protected in both, one
+ * reference per page) and its leaf tables through copy_leaf_table. -1: no
+ * memory for a table or a copy. */
+static int copy_l2_table(vm_space_t *vs, vm_space_t *nvs, uint64_t *l2_old, uint64_t *l2_new,
+                         uint64_t va, int any, fork_cache_t *fc)
+{
+	const uint64_t eflags = PTE_P | PTE_W | PTE_U;
+	for (int k = 0; k < 512; k++) {
+		if (!(l2_old[k] & PTE_P)) continue;
+		uint64_t va2 = va | ((uint64_t)k << 21);
+		if (l2_old[k] & PTE_PS) {
+			if (any && vm_fork_policy(vs, va2, fc) != FORK_SHARE) continue;
+			uint64_t entry = l2_old[k];
+			if (entry & PTE_U) {
+				entry &= ~PTE_W;
+				l2_old[k] = entry;
+				uint64_t pa = entry & PA_2M_MASK;
+				for (int l = 0; l < 512; l++)
+					pmm_hold((void *)(pa + (uint64_t)l * PAGE_SIZE));
+			}
+			l2_new[k] = entry;
+			continue;
+		}
+		uint64_t *l1_old = (uint64_t *)PHYS_TO_VIRT(l2_old[k] & ~0xFFFUL);
+		uint64_t l1_new_phys = alloc_table();
+		if (!l1_new_phys) return -1;
+		l2_new[k] = l1_new_phys | eflags;
+		if (copy_leaf_table(vs, nvs, l1_old, (uint64_t *)PHYS_TO_VIRT(l1_new_phys), va2, any, fc)) return -1;
+	}
+	return 0;
 }
 
 vm_space_t *vm_copy(vm_space_t *vs)
@@ -520,6 +570,7 @@ vm_space_t *vm_copy(vm_space_t *vs)
 	new_vs->asid = next_vm_tag();
 	new_vs->fault_lock = (spinlock_t)SPINLOCK_INIT;
 	new_vs->magic = VM_SPACE_MAGIC;
+	new_vs->fork_copied = 0;
 
 	uint64_t root_phys = alloc_table();   /* the new user PML4 */
 	if (!root_phys) goto oom;
@@ -543,6 +594,8 @@ vm_space_t *vm_copy(vm_space_t *vs)
 	/* Lock the parent across the walk: sibling threads may fault concurrently,
 	 * and vm_copy both reads and write-protects the parent's leaf PTEs. */
 	uint64_t lf = spin_lock_irq(&vs->fault_lock);
+	int any = vm_fork_any(vs);   /* a DONTFORK or WIPEONFORK range to look out for */
+	fork_cache_t fc = { 0, 0, FORK_SHARE };
 
 	uint64_t *l4_old = (uint64_t *)PHYS_TO_VIRT(user_pml4(vs));
 
@@ -559,9 +612,11 @@ vm_space_t *vm_copy(vm_space_t *vs)
 
 		for (int j = 0; j < 512; j++) {
 			if (!(l3_old[j] & PTE_P)) continue;
+			uint64_t va3 = ((uint64_t)i << 39) | ((uint64_t)j << 30);
 			if (l3_old[j] & PTE_PS) {
 				/* 1 GB block: COW it — write-protect both, bump the pool
 				 * refcount, copy the entry. A write fault copies the 1 GB. */
+				if (any && vm_fork_policy(vs, va3, &fc) != FORK_SHARE) continue;
 				uint64_t entry = l3_old[j];
 				if (entry & PTE_U) {
 					entry &= ~PTE_W;
@@ -578,28 +633,9 @@ vm_space_t *vm_copy(vm_space_t *vs)
 			uint64_t *l2_new = (uint64_t *)PHYS_TO_VIRT(l2_new_phys);
 			l3_new[j] = l2_new_phys | eflags;
 
-			for (int k = 0; k < 512; k++) {
-				if (!(l2_old[k] & PTE_P)) continue;
-				if (l2_old[k] & PTE_PS) {
-					uint64_t entry = l2_old[k];
-					if (entry & PTE_U) {
-						entry &= ~PTE_W;
-						l2_old[k] = entry;
-						uint64_t pa = entry & PA_2M_MASK;
-						for (int l = 0; l < 512; l++)
-							pmm_hold((void *)(pa + (uint64_t)l * PAGE_SIZE));
-					}
-					l2_new[k] = entry;
-					continue;
-				}
-
-				uint64_t *l1_old = (uint64_t *)PHYS_TO_VIRT(l2_old[k] & ~0xFFFUL);
-				uint64_t l1_new_phys = alloc_table();
-				if (!l1_new_phys) { spin_unlock_irq(&vs->fault_lock, lf); goto oom; }
-				uint64_t *l1_new = (uint64_t *)PHYS_TO_VIRT(l1_new_phys);
-				l2_new[k] = l1_new_phys | eflags;
-
-				copy_leaf_table(l1_old, l1_new);
+			if (copy_l2_table(vs, new_vs, l2_old, l2_new, va3, any, &fc)) {
+				spin_unlock_irq(&vs->fault_lock, lf);
+				goto oom;
 			}
 		}
 	}

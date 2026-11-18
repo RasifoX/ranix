@@ -765,6 +765,19 @@ static long sys_mprotect(uint64_t addr, size_t len, int prot)
 #define MADV_COLD       20
 #define MADV_PAGEOUT    21
 #define MADV_NOHUGEPAGE 15
+#define MADV_REMOVE     9
+#define MADV_DONTFORK   10
+#define MADV_DOFORK     11
+#define MADV_MERGEABLE  12
+#define MADV_UNMERGEABLE 13
+#define MADV_DONTDUMP   16
+#define MADV_DODUMP     17
+#define MADV_WIPEONFORK 18
+#define MADV_KEEPONFORK 19
+#define MADV_POPULATE_READ  22
+#define MADV_POPULATE_WRITE 23
+#define MADV_DONTNEED_LOCKED 24
+#define MADV_COLLAPSE   25
 
 /* Transparent hugepages: collapse a 2 MB-aligned span of sole-owned, fully
  * present anonymous 4K pages into one 2 MB block, preserving contents. Shared
@@ -954,6 +967,9 @@ static long mm_lru_check(process_t *p, uint64_t addr, size_t len)
 	return r;
 }
 
+static void mm_set_vflag(process_t *p, uint64_t addr, size_t len, uint32_t flag, int on);
+static long madv_fork_check(process_t *p, uint64_t addr, size_t len, int wipe);
+
 static long sys_madvise(uint64_t addr, size_t len, int advice)
 {
 	process_t *p = task_current();
@@ -976,14 +992,33 @@ static long sys_madvise(uint64_t addr, size_t len, int advice)
 	}
 	case MADV_DONTNEED:
 	case MADV_FREE:            mm_drop(p, addr, len);     return 0;
-	default:                   return 0;   /* NORMAL/RANDOM/SEQUENTIAL/NOHUGEPAGE: advisory */
+	case MADV_DONTFORK:
+	case MADV_DOFORK:
+	case MADV_WIPEONFORK:
+	case MADV_KEEPONFORK: {
+		int wipe = advice == MADV_WIPEONFORK || advice == MADV_KEEPONFORK;
+		long r = madv_fork_check(p, addr, len, advice == MADV_WIPEONFORK);
+		if (r) return r;
+		uint64_t span = (len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+		mm_set_vflag(p, addr, span, wipe ? VMA_WIPEONFORK : VMA_DONTFORK,
+		             advice == MADV_DONTFORK || advice == MADV_WIPEONFORK);
+		return 0;
+	}
+	case MADV_NORMAL: case MADV_RANDOM: case MADV_SEQUENTIAL: case MADV_NOHUGEPAGE:
+	case MADV_REMOVE: case MADV_MERGEABLE: case MADV_UNMERGEABLE: case MADV_DONTDUMP:
+	case MADV_DODUMP: case MADV_POPULATE_READ: case MADV_POPULATE_WRITE:
+	case MADV_DONTNEED_LOCKED: case MADV_COLLAPSE:
+		return 0;   /* advisory here, or not modelled: no effect */
+	default:
+		return -EINVAL;   /* as Linux: advice it does not know */
 	}
 }
 
-/* Mark/clear VMA_LOCKED across [addr, addr+len), splitting any VMA the range only
- * partly covers so the flag lands on exactly the requested span (same carve as
- * mprotect). Reclaim (kernel/mm/reclaim.c) never swaps a page of a locked VMA. */
-static void mm_set_locked(process_t *p, uint64_t addr, size_t len, int on)
+/* Set or clear a VMA flag across [addr, addr+len), splitting any VMA the range
+ * only partly covers so the flag lands on exactly the requested span (same
+ * carve as mprotect). VMA_LOCKED: reclaim (kernel/mm/reclaim.c) never swaps a
+ * page of a locked VMA; VMA_DONTFORK, VMA_WIPEONFORK: what fork gives the child. */
+static void mm_set_vflag(process_t *p, uint64_t addr, size_t len, uint32_t flag, int on)
 {
 	uint64_t end = addr + len;
 	uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
@@ -992,7 +1027,7 @@ static void mm_set_locked(process_t *p, uint64_t addr, size_t len, int on)
 		if (vend <= addr || vstart >= end) continue;
 		uint64_t lo = addr > vstart ? addr : vstart;
 		uint64_t hi = end < vend ? end : vend;
-		uint32_t newf = on ? (v->flags | VMA_LOCKED) : (v->flags & ~(uint32_t)VMA_LOCKED);
+		uint32_t newf = on ? (v->flags | flag) : (v->flags & ~flag);
 		if (newf == v->flags) continue;
 		if (vstart == lo && vend == hi) {
 			v->flags = newf;
@@ -1004,6 +1039,27 @@ static void mm_set_locked(process_t *p, uint64_t addr, size_t len, int on)
 		}
 	}
 	spin_unlock_irq(&p->vm->fault_lock, cf);
+}
+
+static void mm_set_locked(process_t *p, uint64_t addr, size_t len, int on)
+{
+	mm_set_vflag(p, addr, len, VMA_LOCKED, on);
+}
+
+/* MADV_WIPEONFORK takes private anonymous memory only (Linux: EINVAL else),
+ * and like the other range advice a range with a hole in it is ENOMEM. */
+static long madv_fork_check(process_t *p, uint64_t addr, size_t len, int wipe)
+{
+	uint64_t end = addr + ((len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1));
+	if (!range_mapped(p, addr, end)) return -ENOMEM;
+	if (!wipe) return 0;
+	long r = 0;
+	uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
+	for (vma_t *v = p->vm->vmas; v; v = v->next)
+		if (v->vaddr < end && v->vaddr + v->size > addr && (!(v->flags & VMA_ANON) || (v->flags & VMA_SHARED)))
+			r = -EINVAL;
+	spin_unlock_irq(&p->vm->fault_lock, cf);
+	return r;
 }
 
 /* Linux do_mlock: the range must be mapped, and the space's locked bytes after
