@@ -221,6 +221,9 @@ static int blkdev_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
     case BLKRANIXALLOW: {
         char id[BLK_ID_MAX];
         if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -1;
+        /* ranix.safe: what the boot line allowed is all there is, for root too
+         * (a USB stick booted on someone else's computer: its disks stay theirs) */
+        if (cmdline_has("ranix.safe")) return -1;
         if (strncpy_from_user(id, ua, sizeof(id)) < 0) return -EFAULT;
         id[sizeof(id) - 1] = '\0';
         return block_allow(bd, id);

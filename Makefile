@@ -71,6 +71,8 @@ LD  = ld.lld
 
 BUILD_DIR = build
 TARGET    = $(BUILD_DIR)/ranix.elf
+# the script the test VM runs as /test.sh; a boot test may bring its own
+TEST_SCRIPT ?= tests/ranix_test.sh
 
 # ── build configuration (Kconfig-style) ─────────────────────────────────────
 # .config (KEY=value) is the single source of truth. genconfig.sh turns it into
@@ -310,7 +312,7 @@ PY_VER             = 3.12.3
 PY_XY              = 3.12
 PY_SRC_URL         = https://www.python.org/ftp/python/$(PY_VER)/Python-$(PY_VER).tgz
 
-.PHONY: all clean qemu image initramfs bash-static curl python apk-static test persisttest oomboottest bootscreentest acpieventstest suspendtest hostpowertest hostnvtest flakehunt vdso defconfig tinyconfig
+.PHONY: all clean qemu image initramfs bash-static curl python apk-static test persisttest oomboottest bootscreentest acpieventstest suspendtest hostpowertest hostnvtest safeboottest flakehunt vdso defconfig tinyconfig
 
 # Switch the active .config to a committed preset and drop the stale generated
 # files so the next build regenerates them. defconfig = full build; tinyconfig =
@@ -571,7 +573,7 @@ DEB_DEP = $(DEB_STAMP)
 ARCH_DEP = $(ARCH_STAMP)
 endif
 
-$(BUILD_DIR)/initramfs.cpio: $(USER_CORE_BINS) $(USER_TEST_BINS) $(BASH_CACHED) $(DROPBEAR_BIN) $(CURL_BIN) $(SSL_SERVER_BIN) $(PYTHON_BIN) $(APK_STATIC_BIN) $(APK_KEYS_DIR) $(APK_CACERTS) $(LDSO_SRC) $(GLIBC_TEST_DEP) $(DEB_DEP) $(ARCH_DEP) $(wildcard tests/ranix_test.sh)
+$(BUILD_DIR)/initramfs.cpio: $(USER_CORE_BINS) $(USER_TEST_BINS) $(BASH_CACHED) $(DROPBEAR_BIN) $(CURL_BIN) $(SSL_SERVER_BIN) $(PYTHON_BIN) $(APK_STATIC_BIN) $(APK_KEYS_DIR) $(APK_CACERTS) $(LDSO_SRC) $(GLIBC_TEST_DEP) $(DEB_DEP) $(ARCH_DEP) $(wildcard $(TEST_SCRIPT))
 	@mkdir -p $(BUILD_DIR)/initramfs/bin $(BUILD_DIR)/initramfs/etc \
 	           $(BUILD_DIR)/initramfs/home/test $(CACHE_DIR)
 	@cp $(USER_CORE_BINS) $(BUILD_DIR)/initramfs/bin/
@@ -664,7 +666,7 @@ $(BUILD_DIR)/initramfs.cpio: $(USER_CORE_BINS) $(USER_TEST_BINS) $(BASH_CACHED) 
 	@chmod +x $(BUILD_DIR)/initramfs/bin/dropbearmulti
 	@for c in dropbear dbclient dropbearkey scp ssh; do ln -sf dropbearmulti $(BUILD_DIR)/initramfs/bin/$$c; done
 	@mkdir -p $(BUILD_DIR)/initramfs/etc/dropbear $(BUILD_DIR)/initramfs/root/.ssh
-	@if [ -z "$(DEMO)" ] && [ -f tests/ranix_test.sh ]; then cp tests/ranix_test.sh $(BUILD_DIR)/initramfs/test.sh; fi
+	@if [ -z "$(DEMO)" ] && [ -f $(TEST_SCRIPT) ]; then cp $(TEST_SCRIPT) $(BUILD_DIR)/initramfs/test.sh; fi
 	@printf 'root:x:0:0:root:/root:/bin/bash\ntest:x:1000:1000:Test User:/home/test:/bin/sh\n' \
 	    > $(BUILD_DIR)/initramfs/etc/passwd
 	@printf '/bin/sh\n/bin/bash\n' > $(BUILD_DIR)/initramfs/etc/shells
@@ -1072,6 +1074,10 @@ hostpowertest:
 hostnvtest:
 	@mkdir -p $(BUILD_DIR)/host
 	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/nv_host/run.sh
+
+# ranix.safe beside a disk it must leave alone (tests/safeboot.sh)
+safeboottest:
+	@bash tests/safeboot.sh
 
 persisttest:
 	@bash tests/persist.sh

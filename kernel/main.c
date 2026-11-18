@@ -381,7 +381,7 @@ static void mount_first_disk(void)
 	 * secondary disk that also carries a filesystem. */
 	int total = block_device_count();
 	/* Booting beside another OS: leave its filesystems alone. */
-	if (cmdline_has("ranix.noautomount")) total = 0;
+	if (cmdline_has("ranix.noautomount") || cmdline_has("ranix.safe")) total = 0;
 	int mounted = 0;
 	for (int pass = 0; pass < 2 && !mounted; pass++)
 	for (int bi = 0; bi < total; bi++) {
