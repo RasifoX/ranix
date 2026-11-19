@@ -486,6 +486,7 @@ check "c-rmdirrace"   "OK"            "$(timeout 40 /bin/test_rmdirrace 2>&1 | t
 check "c-deaddir"     "OK"            "$(timeout 40 /bin/test_deaddir 2>&1 | tail -1)"
 check "c-brkbig"      "OK"            "$(timeout 60 /bin/test_brkbig 2>&1 | tail -1)"
 check "c-renameloop"  "OK"            "$(timeout 60 /bin/test_renameloop 2>&1 | tail -1)"
+check "c-namerace"    "OK"            "$(timeout 120 /bin/test_namerace 2>&1 | tail -1)"
 check "c-sysfsleak"    "OK"            "$(timeout 60 /bin/test_sysfsleak 2>&1 | tail -1)"
 check "c-scmleak"      "OK"            "$(timeout 60 /bin/test_scmleak 2>&1 | tail -1)"
 check "c-unixbuf"     "OK"            "$(timeout 60 /bin/test_unixbuf 2>&1 | tail -1)"

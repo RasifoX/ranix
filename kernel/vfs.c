@@ -43,6 +43,12 @@ uint32_t vfs_inotify_cookie;
 
 static spinlock_t vfs_lock = SPINLOCK_INIT;
 static int dentry_count = 0;
+/* Bumped under vfs_lock by every unlink and rename once the filesystem has
+ * taken the name away. A lookup runs unlocked: if this moved meanwhile, what
+ * it found may be a name that is gone, and caching it would leave a dentry for
+ * it, one that outlives the inode once the file loses its last name (Linux
+ * keeps the directory locked across lookup, rename and unlink instead). */
+static uint32_t dentry_names_seq;
 static int dentry_max_val = DENTRY_MAX;
 
 int vfs_dentry_count(void) { return dentry_count; }
@@ -1108,12 +1114,28 @@ static vfs_dentry_t *walk_lookup(walk_t *w, const char *name)
 	}
 	vfs_inode_t *dir_inode = d->inode;
 	int parent_was_volatile = w->d_is_volatile;
+	int cacheable = !parent_was_volatile && !dir_inode->no_cache, tries = 0;
+again:;
+	uint32_t seq = dentry_names_seq;
 	spin_unlock_irq(&vfs_lock, w->f);
 	/* dir_inode may equal prev_volatile — do NOT free until after lookup */
 	vfs_inode_t *in = dir_inode->iops->lookup(dir_inode, name);
 	/* Now free the parent volatile inode (lookup is done with it) */
 	if (w->prev_volatile) { vfs_inode_free(w->prev_volatile); w->prev_volatile = NULL; }
 	w->f = spin_lock_irq(&vfs_lock);
+	if (in && cacheable && seq != dentry_names_seq) {
+		/* an unlink or rename ran meanwhile: the answer may name a file
+		 * that has left this name; ask again (d is real, so it stays).
+		 * Renames that never stop do not hold the walk up: past a few
+		 * tries the answer serves this walk alone, uncached. */
+		if (++tries < 8) {
+			spin_unlock_irq(&vfs_lock, w->f);
+			vfs_inode_free(in);
+			w->f = spin_lock_irq(&vfs_lock);
+			goto again;
+		}
+		cacheable = 0;
+	}
 	if (!in) {
 		spin_unlock_irq(&vfs_lock, w->f);
 		return NULL;
@@ -1122,7 +1144,7 @@ static vfs_dentry_t *walk_lookup(walk_t *w, const char *name)
 	/* Cached even past the limit: _dentry_create makes room by eviction, and
 	 * the volatile slot (where chroot, bind and a chain of first-time names
 	 * do not work) stays for directories that ask for it. */
-	if (!parent_was_volatile && !dir_inode->no_cache) {
+	if (cacheable) {
 		/* Re-check: another task may have added this dentry while unlocked */
 		child = d->child;
 		while (child && strcmp(child->name, name) != 0) child = child->next;
@@ -1469,14 +1491,23 @@ vfs_dentry_t *vfs_dentry_child(vfs_dentry_t *dir, const char *name)
 	spin_unlock_irq(&vfs_lock, f);
 	if (c) return c;
 
-	vfs_inode_t *in = di->iops->lookup(di, name);
-	if (!in) return NULL;
-	f = spin_lock_irq(&vfs_lock);
-	for (c = dir->child; c && strcmp(c->name, name) != 0; c = c->next) ;
-	if (c) vfs_inode_free(in);
-	else if (!(c = _dentry_create(dir, name, in))) vfs_inode_free(in);   /* unlinked meanwhile */
-	spin_unlock_irq(&vfs_lock, f);
-	return c;
+	for (int tries = 0; tries < 8; tries++) {
+		uint32_t seq = __atomic_load_n(&dentry_names_seq, __ATOMIC_ACQUIRE);
+		vfs_inode_t *in = di->iops->lookup(di, name);
+		if (!in) return NULL;
+		f = spin_lock_irq(&vfs_lock);
+		if (seq != dentry_names_seq) {      /* see dentry_names_seq: ask again */
+			spin_unlock_irq(&vfs_lock, f);
+			vfs_inode_free(in);
+			continue;
+		}
+		for (c = dir->child; c && strcmp(c->name, name) != 0; c = c->next) ;
+		if (c) vfs_inode_free(in);
+		else if (!(c = _dentry_create(dir, name, in))) vfs_inode_free(in);   /* unlinked meanwhile */
+		spin_unlock_irq(&vfs_lock, f);
+		return c;
+	}
+	return NULL;
 }
 
 vfs_dentry_t *vfs_dentry_resolve(const char *path)
@@ -2998,6 +3029,7 @@ int vfs_unlink(const char *path)
 	}
 	if (r == 0) {
 		uint64_t lf = spin_lock_irq(&vfs_lock);
+		dentry_names_seq++;
 		vfs_dentry_t **dp = &parent->child;
 		while (*dp) {
 			if (strcmp((*dp)->name, fname) == 0) {
@@ -3257,6 +3289,7 @@ int vfs_rename(const char *old_path, const char *new_path)
 	}
 	if (ret == 0) {
 		uint64_t f = spin_lock_irq(&vfs_lock);
+		dentry_names_seq++;
 		/* drop a cached dentry for an overwritten target: its inode went with it */
 		vfs_dentry_t **tp = &new_parent->child;
 		while (*tp) {
