@@ -588,7 +588,7 @@ typedef struct {
 } procfs_inode_priv_t;
 
 #define PROC_F_VERSION   0
-#define PROC_F_CONFIGGZ  102   /* /proc/config.gz: kernel/ikconfig.c */
+#define PROC_F_CONFIGGZ  104   /* /proc/config.gz: kernel/ikconfig.c (101..103 are pressure's) */
 #define PROC_F_CPUINFO   1
 #define PROC_F_MEMINFO   2
 #define PROC_F_MOUNTS    3
