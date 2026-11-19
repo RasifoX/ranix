@@ -2460,22 +2460,15 @@ static void vfs_canon_path(const char *in, char *out, size_t outsz)
 }
 
 static int vfs_open_fds_rp(fd_table_t *fds, uid_t uid, gid_t gid, mode_t umask,
-                           const char *path, int flags, mode_t mode, unsigned long mflags, char *rp);
+                           const char *path, int flags, mode_t mode, char *rp);
 int vfs_open_fds(fd_table_t *fds, uid_t uid, gid_t gid, mode_t umask,
                  const char *path, int flags, mode_t mode)
 {
 	if (!fds) return -1;
 
-	unsigned long mflags = vfs_path_mnt_flags(path);
-	if (mflags & MS_RDONLY) {
-		int acc = flags & 3;
-		if (acc == O_WRONLY || acc == O_RDWR ||
-		    (flags & (O_CREAT | O_TRUNC))) return -EROFS;
-	}
-
 	/* where the walk really went, for f->path: see resolve_walk_rp */
 	char *rp = path[0] == '/' ? kmalloc_buf(PATH_MAX) : NULL;
-	int ret = vfs_open_fds_rp(fds, uid, gid, umask, path, flags, mode, mflags, rp);
+	int ret = vfs_open_fds_rp(fds, uid, gid, umask, path, flags, mode, rp);
 	if (rp) kfree(rp);
 	return ret;
 }
@@ -2576,13 +2569,23 @@ static void file_set_path(vfs_file_t *f, const char *path, const char *rp)
 }
 
 static int vfs_open_fds_rp(fd_table_t *fds, uid_t uid, gid_t gid, mode_t umask,
-                           const char *path, int flags, mode_t mode, unsigned long mflags, char *rp)
+                           const char *path, int flags, mode_t mode, char *rp)
 {
 	vfs_inode_t  *inode = NULL;
 	walk_mnts_t ms;
 	int raced = 0;
 again:;
-	vfs_dentry_t *d = resolve_walk_ms(path, NULL, rp, &ms);
+	/* the one walk gives the mount's flags too (a missing name: those of the
+	 * directory it would be made in) */
+	unsigned long mflags = 0;
+	vfs_dentry_t *d = resolve_walk_ms(path, &mflags, rp, &ms);
+	if (mflags & MS_RDONLY) {
+		int acc = flags & 3;
+		if (acc == O_WRONLY || acc == O_RDWR || (flags & (O_CREAT | O_TRUNC))) {
+			if (vfs_dentry_is_volatile(d)) vfs_inode_free(d->inode);
+			return -EROFS;
+		}
+	}
 
 	if (!d) {
 		if (!(flags & O_CREAT)) return -ENOENT;
