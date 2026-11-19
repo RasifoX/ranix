@@ -1361,7 +1361,7 @@ static int walk_init(walk_t *w, const char *path, char *rp, char **workp)
 	/* mutable work buffer so symlink splicing can rewrite the path. Heap-backed
 	 * (PATH_MAX): a stack array this large would blow the kernel stack once
 	 * overlayfs lookup re-enters this resolver. */
-	char *work = kmalloc(PATH_MAX);
+	char *work = kmalloc_buf(PATH_MAX);
 	if (!work) { spin_unlock_irq(&vfs_lock, w->f); return -1; }
 	int wi = 0;
 	while (wi < PATH_MAX - 1 && path[wi]) { work[wi] = path[wi]; wi++; }
@@ -1555,7 +1555,7 @@ static char *vfs_parent_alloc(const char *path, const char **name)
 	const char *slash = path + (len > 0 ? len - 1 : 0);
 	while (slash > path && *slash != '/') slash--;
 	int dlen = (int)(slash - path);
-	char *dir = kmalloc(PATH_MAX);
+	char *dir = kmalloc_buf(PATH_MAX);
 	if (!dir) return NULL;
 	if (dlen == 0) { dir[0] = '/'; dir[1] = '\0'; }
 	else           { memcpy(dir, path, (size_t)dlen); dir[dlen] = '\0'; }
@@ -1570,7 +1570,7 @@ static void vfs_notify(const char *path, uint32_t mask, int isdir)
 {
 	if (!vfs_inotify_hook || !vfs_inotify_users || !path || path[0] != '/') return;
 	if (isdir) mask |= IN_ISDIR;
-	char *canon = kmalloc(PATH_MAX);   /* "dir/." names dir, not "." in it */
+	char *canon = kmalloc_buf(PATH_MAX);   /* "dir/." names dir, not "." in it */
 	if (!canon) return;
 	vfs_canon_path(path, canon, PATH_MAX);
 	vfs_inotify_hook(canon, mask, NULL);
@@ -2474,7 +2474,7 @@ int vfs_open_fds(fd_table_t *fds, uid_t uid, gid_t gid, mode_t umask,
 	}
 
 	/* where the walk really went, for f->path: see resolve_walk_rp */
-	char *rp = path[0] == '/' ? kmalloc(PATH_MAX) : NULL;
+	char *rp = path[0] == '/' ? kmalloc_buf(PATH_MAX) : NULL;
 	int ret = vfs_open_fds_rp(fds, uid, gid, umask, path, flags, mode, mflags, rp);
 	if (rp) kfree(rp);
 	return ret;

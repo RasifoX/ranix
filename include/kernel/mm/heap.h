@@ -9,6 +9,7 @@
 
 void heap_init(void);
 void *kmalloc(size_t size);
+void *kmalloc_buf(size_t size);   /* not zeroed: a buffer filled before it is read (paths) */
 void kfree(void *ptr);
 int  kmem_is_block(const void *ptr);              /* a live block of this heap */
 int  kmem_last_free(const void *ptr, void *by[3]);  /* who freed it last (3 frames), 0: unknown */

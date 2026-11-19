@@ -37,6 +37,18 @@ static size_t size_classes[NUM_CLASSES] = { 32, 64, 128, 256, 512, 1024, 2048 };
 static slab_node_t *free_lists[NUM_CLASSES];
 static spinlock_t heap_lock = SPINLOCK_INIT;
 
+/* Freed large blocks of the small orders wait here for the next request of the
+ * same order instead of going back to the buddy allocator: a path buffer
+ * (PATH_MAX, order 1) is taken and given back on every path walk. */
+#define LARGE_CACHE_ORDERS 3
+#define LARGE_CACHE_MAX    16
+static void *large_cache[LARGE_CACHE_ORDERS][LARGE_CACHE_MAX];
+static int large_cached[LARGE_CACHE_ORDERS];
+
+/* One empty slab page per class stays: a class whose last object comes and goes
+ * (one inode per walk) would otherwise take and give back a page each time */
+static void *spare_page[NUM_CLASSES];
+
 static inline slab_page_hdr_t *page_hdr_of(void *ptr)
 {
     return (slab_page_hdr_t *)((uint64_t)ptr & ~(uint64_t)(PAGE_SIZE - 1));
@@ -112,10 +124,14 @@ static void *kmalloc_raw(size_t size) {
     while (((size_t)PAGE_SIZE << ord) < total) ord++;
     if (ord >= BUDDY_MAX_ORDER) { spin_unlock_irq(&heap_lock, f); return NULL; }
 
-    void *page_phys = buddy_alloc(ord);
-    if (!page_phys) { spin_unlock_irq(&heap_lock, f); return NULL; }
-
-    heap_header_t *hdr = (heap_header_t *)PHYS_TO_VIRT(page_phys);
+    heap_header_t *hdr;
+    if (ord < LARGE_CACHE_ORDERS && large_cached[ord]) {
+        hdr = large_cache[ord][--large_cached[ord]];
+    } else {
+        void *page_phys = buddy_alloc(ord);
+        if (!page_phys) { spin_unlock_irq(&heap_lock, f); return NULL; }
+        hdr = (heap_header_t *)PHYS_TO_VIRT(page_phys);
+    }
     hdr->magic     = HEAP_LARGE;
     hdr->class_idx = (uint32_t)ord;
     spin_unlock_irq(&heap_lock, f);
@@ -128,6 +144,15 @@ static void *kmalloc_raw(size_t size) {
 void *kmalloc(size_t size) {
     void *p = kmalloc_raw(size);
     if (p) memset(p, 0, size);
+    return p;
+}
+
+/* Not zeroed, past an empty string at its start: for a buffer its owner fills
+ * before it reads it, a path being built, and never copies to user space whole
+ * (kmalloc's reason to zero). Freed with kfree. */
+void *kmalloc_buf(size_t size) {
+    char *p = kmalloc_raw(size);
+    if (p) p[0] = '\0';
     return p;
 }
 
@@ -194,7 +219,12 @@ void kfree(void *ptr) {
     }
 
     if (hdr->magic == HEAP_LARGE) {
-        buddy_free(VIRT_TO_PHYS(hdr), hdr->class_idx);
+        uint32_t ord = hdr->class_idx;
+        hdr->magic = 0;                     /* a second kfree finds no block */
+        if (ord < LARGE_CACHE_ORDERS && large_cached[ord] < LARGE_CACHE_MAX)
+            large_cache[ord][large_cached[ord]++] = hdr;
+        else
+            buddy_free(VIRT_TO_PHYS(hdr), ord);
     } else if (hdr->magic == HEAP_MAGIC) {
         uint32_t i = hdr->class_idx;
         if (i >= NUM_CLASSES) {
@@ -212,7 +242,15 @@ void kfree(void *ptr) {
             phdr->free_count++;
 
             if (phdr->free_count == phdr->total_count) {
-                /* All usable chunks are free — return page to PMM.
+                /* All usable chunks are free. One such page per class stays,
+                 * chunks and all, unless the one kept is itself empty. */
+                slab_page_hdr_t *sp = spare_page[i];
+                if (!sp || sp == phdr || sp->free_count != sp->total_count) {
+                    spare_page[i] = phdr;
+                    spin_unlock_irq(&heap_lock, f);
+                    return;
+                }
+                /* Return page to PMM.
                  * Walk free list and remove every chunk belonging to this page. */
                 uint64_t page_base = (uint64_t)phdr;
                 slab_node_t **prev = &free_lists[i];
