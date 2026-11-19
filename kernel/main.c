@@ -614,6 +614,7 @@ void kernel_main(void)
 
 	mount_first_disk();
 	zram_init();                    /* /dev/zram0, empty until sized (drivers/block/zram.c) */
+	loop_init();                    /* /dev/loop0-7 and /dev/loop-control (drivers/block/loop.c) */
 
 	disk_selftest_if_asked();
 

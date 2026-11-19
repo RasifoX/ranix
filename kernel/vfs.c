@@ -2398,6 +2398,36 @@ void fput(vfs_file_t *f)
 	file_free(f);
 }
 
+/* A new open file description of of's file, the caller's own: its position
+ * is not of's, so an in-kernel user (a loop device) moves through the file
+ * without moving the descriptor it was given. flags as open's (access mode,
+ * O_DIRECT...); the file's filesystem counts it as an open. NULL when of has no
+ * inode or the filesystem refuses. Release with fput. */
+vfs_file_t *vfs_file_reopen(vfs_file_t *of, int flags)
+{
+	if (!of || !of->inode) return NULL;
+	vfs_file_t *f = kmalloc(sizeof(*f));
+	if (!f) return NULL;
+	f->inode       = of->inode;
+	f->flags       = flags & ~(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC);
+	f->mnt_flags   = of->mnt_flags;
+	f->sdev        = of->sdev;
+	f->opened_root = of->opened_root;
+	memcpy(f->path, of->path, sizeof(f->path));
+	f->bdev = of->bdev;
+	if (f->bdev) block_get(f->bdev);
+	f->refcount = 1;
+	atomic_fetch_add32((volatile uint32_t *)&f->inode->open_refs, 1);
+	vfs_fops_t *ops = f->inode->fops;
+	if (ops && ops->open && ops->open(f->inode, f, f->flags) != 0) {
+		vfs_inode_drop_open(f->inode);
+		if (f->bdev) block_put(f->bdev);
+		kfree(f);
+		return NULL;
+	}
+	return f;
+}
+
 /* fd_get + take a reference, atomically under the table lock, so a sibling
  * close() can't free the file while a blocking read/write holds it. */
 vfs_file_t *fget(fd_table_t *t, int fd)

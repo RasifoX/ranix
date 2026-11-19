@@ -37,6 +37,10 @@ typedef struct block_device {
     char    part_name[BLOCK_PART_NAME_MAX + 1];   /* GPT label, empty if none */
     uint8_t part_type[16];                        /* GPT type GUID */
     int     kernel_only;                          /* no device node, not mountable */
+    uint32_t devno;                               /* (major << 8) | minor of its node; 0: sd's 8 */
+    /* driver ioctls past the generic block ones (loop's LOOP_*); -ENOTTY if not its */
+    int    (*ioctl)(struct block_device *dev, uint32_t cmd, uint64_t arg);
+    void   (*last_close)(struct block_device *dev);   /* its last open node closed */
 
     /* the drivers carry per-device scratch state and no internal locking, so all
      * access funnels through block_read/block_write which serialize on this.
@@ -90,6 +94,11 @@ void block_protect(block_device_t *dev);
 block_device_t *block_partition_add(block_device_t *parent, uint64_t start_lba,
                                     uint64_t nr_sectors, int idx,
                                     const block_part_info_t *info);
+
+/* Loop devices (drivers/block/loop.c) */
+void loop_init(void);
+int  loop_owns(block_device_t *dev);
+int  loop_backing_file(block_device_t *dev, char *buf, size_t cap);   /* 0: not bound */
 
 block_device_t *block_device_find(const char *name);
 block_device_t *block_device_find_part(const char *label);   /* by GPT label */

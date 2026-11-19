@@ -240,6 +240,7 @@ SRCS_KERNEL = $(filter-out kernel/proc.c kernel/signal.c,$(wildcard kernel/*.c))
     drivers/video/fbdev.c \
     drivers/video/backlight.c \
     drivers/block/zram.c \
+    drivers/block/loop.c \
     $(wildcard drivers/gpu/drm/*.c drivers/gpu/drm/i915/*.c drivers/gpu/drm/virtio/*.c drivers/thermal/*.c drivers/platform/*.c) \
     drivers/input/input_core.c \
     drivers/input/input_dev.c \
@@ -258,6 +259,14 @@ CFLAGS = -ffreestanding -nostdlib -nostdinc -O2 -fno-strict-aliasing -Wall -fno-
 LDFLAGS = -nostdlib
 
 OBJS  = $(SRCS_C:%.c=$(BUILD_DIR)/%.o)
+
+# /proc/config.gz: the Linux options Ranix answers to (kernel/linux.config) and
+# its architecture's, gzip'ed without a timestamp so the build is reproducible
+IKCONFIG_ARCH = $(if $(filter x86_64,$(ARCH)),X86_64,ARM64)
+$(BUILD_DIR)/ikconfig.gz: kernel/linux.config Makefile
+	@mkdir -p $(BUILD_DIR)
+	{ cat kernel/linux.config; echo "CONFIG_$(IKCONFIG_ARCH)=y"; } | gzip -9n > $@
+$(BUILD_DIR)/kernel/ikconfig.o: $(BUILD_DIR)/ikconfig.gz
 OBJS += $(SRCS_ASM:%.S=$(BUILD_DIR)/%.o)
 DEPS  = $(SRCS_C:%.c=$(BUILD_DIR)/%.d)
 -include $(DEPS)

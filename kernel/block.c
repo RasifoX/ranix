@@ -230,7 +230,7 @@ static int blkdev_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
         return block_allow(bd, id);
     }
     }
-    return -ENOTTY;
+    return bd->ioctl ? bd->ioctl(bd, cmd, arg) : -ENOTTY;
 }
 
 /* An open node keeps its disk from being handed to other hardware. */
@@ -243,7 +243,10 @@ static int blkdev_open(vfs_inode_t *inode, vfs_file_t *f, int flags)
 
 static int blkdev_close(vfs_file_t *f)
 {
-    if (f->inode && f->inode->priv) block_put(f->inode->priv);
+    block_device_t *bd = f->inode ? f->inode->priv : NULL;
+    if (!bd) return 0;
+    block_put(bd);
+    if (bd->last_close && bd->users == 0) bd->last_close(bd);
     return 0;
 }
 
@@ -434,7 +437,8 @@ int block_device_register(block_device_t *dev)
 
     if (!dev->kernel_only)
         devfs_register_device_priv(dev->name, S_IFBLK | 0660,
-                                   (dev_t)((8 << 8) | (blkdev_minor++ & 0xff)),
+                                   dev->devno ? (dev_t)dev->devno
+                                              : (dev_t)((8 << 8) | (blkdev_minor++ & 0xff)),
                                    &blkdev_fops, dev);
 
     uint64_t f = spin_lock_irq(&block_lock);

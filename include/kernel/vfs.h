@@ -441,6 +441,7 @@ int         fd_alloc_from(fd_table_t *t, vfs_file_t *f, int start);
 void        fd_free(fd_table_t *t, int fd);
 vfs_file_t *fd_get(fd_table_t *t, int fd);
 vfs_file_t *fget(fd_table_t *t, int fd);   /* fd_get + take a reference; release with fput */
+vfs_file_t *vfs_file_reopen(vfs_file_t *of, int flags);   /* a new description of of's file; fput */
 void        fput(vfs_file_t *f);           /* drop a fget reference (frees the file at refcount 0) */
 vfs_file_t *fd_remove(fd_table_t *t, int fd); /* atomically detach fd; caller fputs the result */
 

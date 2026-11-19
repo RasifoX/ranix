@@ -31,6 +31,7 @@
 #include <kernel/cgroup.h>
 #include <kernel/irq.h>
 #include <kernel/hwdiag.h>
+#include <kernel/ikconfig.h>
 #include <kernel/ksyms.h>
 #include <kernel/time.h>
 #include <kernel/vdso.h>
@@ -587,6 +588,7 @@ typedef struct {
 } procfs_inode_priv_t;
 
 #define PROC_F_VERSION   0
+#define PROC_F_CONFIGGZ  102   /* /proc/config.gz: kernel/ikconfig.c */
 #define PROC_F_CPUINFO   1
 #define PROC_F_MEMINFO   2
 #define PROC_F_MOUNTS    3
@@ -747,6 +749,7 @@ static const struct {
 	{ "stat",     PROC_F_STAT     },
 	{ "loadavg",  PROC_F_LOADAVG  },
 	{ "cmdline",  PROC_F_CMDLINE  },
+	{ "config.gz", PROC_F_CONFIGGZ },
 	{ "filesystems", PROC_F_FILESYSTEMS },
 	{ "modules",  PROC_F_MODULES  },
 	{ "swaps",    PROC_F_SWAPS    },
@@ -916,6 +919,14 @@ static ssize_t procfs_file_read(vfs_file_t *f, void *buf, size_t len)
 {
 	procfs_inode_priv_t *pr = f->inode->priv;
 	if (!pr) return -1;
+	if (pr->type == PROC_F_CONFIGGZ) {   /* bytes, not text: straight from the image */
+		size_t size = (size_t)(ikconfig_gz_end - ikconfig_gz);
+		if (f->pos < 0 || (size_t)f->pos >= size) return 0;
+		size_t n = size - (size_t)f->pos < len ? size - (size_t)f->pos : len;
+		if (copy_fop_to_user(buf, ikconfig_gz + f->pos, n)) return -EFAULT;
+		f->pos += (off_t)n;
+		return (ssize_t)n;
+	}
 	/* what a task is doing in the kernel: only to who may trace it (Linux lock_trace) */
 	if (pr->type == PROC_F_P_SYSCALL && !procfs_fds_visible(pr->pid)) return -EPERM;
 
@@ -1320,6 +1331,7 @@ static vfs_inode_t *procfs_inode_file(int pid, int type)
 	in->nlink   = 1;
 	in->refcount= 1;
 	in->fops    = (type == PROC_F_MOUNTS || type == PROC_F_P_MOUNTINFO) ? &procfs_mounts_fops : &procfs_fops;
+	if (type == PROC_F_CONFIGGZ) in->size = (uint64_t)(ikconfig_gz_end - ikconfig_gz);   /* as Linux */
 
 	procfs_inode_priv_t *pr = kmalloc(sizeof(*pr));
 	if (!pr) { kfree(in); return NULL; }
