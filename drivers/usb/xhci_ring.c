@@ -72,7 +72,7 @@ static int event_route(xhci_t *x, const event_t *ev)
 	uint32_t slot = ev->control >> 24, dci = (ev->control >> 16) & 0x1F;
 	for (int i = 0; i < MAX_DEVS; i++) {
 		usb_dev_t *d = &g_devs[i];
-		if (!d->used || d->slot != slot) continue;
+		if (!d->used || d->x != x || d->slot != slot) continue;   /* slots are per controller */
 		if (d->net && (d->dci_in == (int)dci || d->dci_out == (int)dci))
 			return un_event(d, dci, ev);
 		if (d->ser && d->dci_in == (int)dci) {

@@ -65,9 +65,9 @@ static void ser_pack(userial_t *s, uint8_t *t, int two)
 /* A new termios: keep what the port does, tell the chip, move the wires on B0. */
 static int ser_set(userial_t *s, const uint8_t *t, int two, int flush)
 {
-	if (mutex_lock_killable(&g_xhci.lock)) return -EINTR;
+	if (mutex_lock_killable(&usb_lock)) return -EINTR;
 	if (!s->dev) {
-		mutex_unlock(&g_xhci.lock);
+		mutex_unlock(&usb_lock);
 		return -EIO;
 	}
 	uint32_t was = us_cflag_baud(s->cflag, s->ospeed);
@@ -94,7 +94,7 @@ static int ser_set(userial_t *s, const uint8_t *t, int two, int flush)
 		s->dtr = s->rts = s->ospeed != 0;
 		bad += ser_modem(s);
 	}
-	mutex_unlock(&g_xhci.lock);
+	mutex_unlock(&usb_lock);
 	return bad ? -EIO : 0;
 }
 
@@ -119,7 +119,7 @@ static int ser_wires(userial_t *s, uint32_t cmd, uint64_t arg)
 {
 	uint32_t v = 0;
 	if (cmd != US_TIOCMGET && copy_from_user(&v, (const void *)(uintptr_t)arg, 4)) return -EFAULT;
-	if (mutex_lock_killable(&g_xhci.lock)) return -EINTR;
+	if (mutex_lock_killable(&usb_lock)) return -EINTR;
 	int r = 0;
 	if (!s->dev) {
 		r = -EIO;
@@ -134,7 +134,7 @@ static int ser_wires(userial_t *s, uint32_t cmd, uint64_t arg)
 		s->rts = !!(m & US_TIOCM_RTS);
 		r = ser_modem(s) ? -EIO : 0;
 	}
-	mutex_unlock(&g_xhci.lock);
+	mutex_unlock(&usb_lock);
 	if (r == 0 && cmd == US_TIOCMGET && copy_to_user((void *)(uintptr_t)arg, &v, 4)) return -EFAULT;
 	return r;
 }
@@ -151,12 +151,12 @@ static int ser_break(userial_t *s, int on)
 {
 	us_req_t r[US_MAXREQ];
 	us_line_t l;
-	if (mutex_lock_killable(&g_xhci.lock)) return -EINTR;
+	if (mutex_lock_killable(&usb_lock)) return -EINTR;
 	us_line_from_cflag(s->cflag, s->ospeed, &l);
 	int n = s->dev ? us_break_reqs(&s->desc, &l, on, r) : 0;
 	int rc = !s->dev ? -EIO : n == US_BREAK_RMW ? ch341_break(s->dev, on) :
 	         n < 0 ? -EOPNOTSUPP : ser_send(s->dev, r, n) ? -EIO : 0;
-	mutex_unlock(&g_xhci.lock);
+	mutex_unlock(&usb_lock);
 	return rc;
 }
 
@@ -200,7 +200,7 @@ static int ser_flush(userial_t *s, uint64_t which)
 {
 	if (which > 2) return -EINVAL;
 	if (which == 1) return 0;                 /* output: writes are already on the wire */
-	if (mutex_lock_killable(&g_xhci.lock)) return -EINTR;
+	if (mutex_lock_killable(&usb_lock)) return -EINTR;
 	uint64_t f = spin_lock_irq(&s->lock);
 	s->rh = s->rt;
 	s->llen = 0;
@@ -210,7 +210,7 @@ static int ser_flush(userial_t *s, uint64_t which)
 		s->rx_paused = 0;
 		ser_queue_rx(s->dev);
 	}
-	mutex_unlock(&g_xhci.lock);
+	mutex_unlock(&usb_lock);
 	return 0;
 }
 

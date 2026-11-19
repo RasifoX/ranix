@@ -142,9 +142,9 @@ static int usb_read(block_device_t *dev, uint64_t lba, void *buf, uint64_t count
 	usb_disk_t *k = dev->priv;
 	uint8_t *out = buf;
 	int rc = 0;
-	mutex_lock(&g_xhci.lock);
+	mutex_lock(&usb_lock);
 	usb_dev_t *d = k->dev;
-	if (!d) { mutex_unlock(&g_xhci.lock); return -1; }
+	if (!d) { mutex_unlock(&usb_lock); return -1; }
 	uint32_t spb = d->blk / 512;
 	while (count) {
 		uint32_t in = (uint32_t)(lba % spb);
@@ -159,7 +159,7 @@ static int usb_read(block_device_t *dev, uint64_t lba, void *buf, uint64_t count
 		memcpy(out, d->data + (uint64_t)in * 512, (size_t)have * 512);
 		out += have * 512; lba += have; count -= have;
 	}
-	mutex_unlock(&g_xhci.lock);
+	mutex_unlock(&usb_lock);
 	return rc;
 }
 
@@ -168,11 +168,11 @@ static int usb_write(block_device_t *dev, uint64_t lba, const void *buf, uint64_
 	usb_disk_t *k = dev->priv;
 	const uint8_t *in = buf;
 	int rc = 0;
-	mutex_lock(&g_xhci.lock);
+	mutex_lock(&usb_lock);
 	usb_dev_t *d = k->dev;
-	if (!d) { mutex_unlock(&g_xhci.lock); return -1; }
+	if (!d) { mutex_unlock(&usb_lock); return -1; }
 	uint32_t spb = d->blk / 512;
-	if ((lba | count) & (spb - 1)) { mutex_unlock(&g_xhci.lock); return -1; }   /* no partial device block */
+	if ((lba | count) & (spb - 1)) { mutex_unlock(&usb_lock); return -1; }   /* no partial device block */
 	while (count) {
 		uint32_t secs = count > DATA_BYTES / 512 ? DATA_BYTES / 512 : (uint32_t)count;
 		secs -= secs % spb;
@@ -180,7 +180,7 @@ static int usb_write(block_device_t *dev, uint64_t lba, const void *buf, uint64_
 		if (usb_rw(d, 1, lba / spb, secs / spb) != 0) { rc = -1; break; }
 		in += (uint64_t)secs * 512; lba += secs; count -= secs;
 	}
-	mutex_unlock(&g_xhci.lock);
+	mutex_unlock(&usb_lock);
 	return rc;
 }
 

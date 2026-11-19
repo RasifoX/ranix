@@ -79,6 +79,14 @@ int pci_find_nth(uint16_t vendor, uint16_t device, int n,
 int pci_find_class(uint8_t cls, uint8_t sub, uint8_t prog,
                    uint8_t *rbus, uint8_t *rdev, uint8_t *rfn)
 {
+	return pci_find_class_nth(cls, sub, prog, 0, rbus, rdev, rfn);
+}
+
+/* The n-th such function (0 the first), for a driver that takes every one: a
+ * laptop carries several xHCI controllers, each with ports of its own. */
+int pci_find_class_nth(uint8_t cls, uint8_t sub, uint8_t prog, int n,
+                       uint8_t *rbus, uint8_t *rdev, uint8_t *rfn)
+{
 	for (int b = 0; b < 256; b++) {
 		for (int d = 0; d < 32; d++) {
 			for (int f = 0; f < 8; f++) {
@@ -86,7 +94,7 @@ int pci_find_class(uint8_t cls, uint8_t sub, uint8_t prog,
 				if ((id & 0xFFFF) == 0xFFFF) continue;
 				uint32_t c = pci_read32((uint8_t)b, (uint8_t)d, (uint8_t)f, 0x08);
 				if ((c >> 24) == cls && ((c >> 16) & 0xFF) == sub &&
-				    ((c >> 8) & 0xFF) == prog) {
+				    ((c >> 8) & 0xFF) == prog && n-- == 0) {
 					*rbus = (uint8_t)b; *rdev = (uint8_t)d; *rfn = (uint8_t)f;
 					return 0;
 				}
@@ -148,5 +156,6 @@ void pci_write8(uint8_t b, uint8_t d, uint8_t f, uint8_t r, uint8_t v) { (void)b
 int pci_find(uint16_t v, uint16_t d, uint8_t *rb, uint8_t *rd, uint8_t *rf) { (void)v;(void)d;(void)rb;(void)rd;(void)rf; return -1; }
 int pci_find_nth(uint16_t v, uint16_t d, int n, uint8_t *rb, uint8_t *rd, uint8_t *rf) { (void)v;(void)d;(void)n;(void)rb;(void)rd;(void)rf; return -1; }
 int pci_find_class(uint8_t c, uint8_t s, uint8_t p, uint8_t *rb, uint8_t *rd, uint8_t *rf) { (void)c;(void)s;(void)p;(void)rb;(void)rd;(void)rf; return -1; }
+int pci_find_class_nth(uint8_t c, uint8_t s, uint8_t p, int n, uint8_t *rb, uint8_t *rd, uint8_t *rf) { (void)c;(void)s;(void)p;(void)n;(void)rb;(void)rd;(void)rf; return -1; }
 
 #endif

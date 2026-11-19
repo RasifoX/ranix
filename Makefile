@@ -1030,6 +1030,7 @@ test: hostpowertest hostnvtest iso $(BUILD_DIR)/gpt-test.img $(BUILD_DIR)/usb-te
 	    -device usb-serial,bus=xhci.0,chardev=ser0 \
 	    -netdev user,id=un0,net=172.22.11.0/24,host=172.22.11.2,dhcpstart=172.22.11.15,guestfwd=tcp:172.22.11.100:7-cmd:cat \
 	    -device usb-net,bus=xhci.0,netdev=un0,mac=52:54:00:12:34:77 \
+	    -device qemu-xhci,id=xhci2 -device usb-kbd,bus=xhci2.0 \
 	    -drive file=$(BUILD_DIR)/nvme-test.img,if=none,id=nvm0,format=raw \
 	    -device nvme,drive=nvm0,serial=ranix0 \
 	    $(TEST_GPU) \

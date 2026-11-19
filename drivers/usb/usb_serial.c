@@ -294,8 +294,7 @@ static int ser_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 {
 	(void)flags;
 	userial_t *s = in->priv;
-	xhci_t *x = &g_xhci;
-	if (mutex_lock_killable(&x->lock)) return -EINTR;
+	if (mutex_lock_killable(&usb_lock)) return -EINTR;
 	usb_dev_t *d = s->dev;
 	int r = 0;
 	if (!d) {
@@ -319,7 +318,7 @@ static int ser_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 			ser_queue_rx(d);
 		}
 	}
-	mutex_unlock(&x->lock);
+	mutex_unlock(&usb_lock);
 	if (r == 0) f->priv = s;
 	return r;
 }
@@ -328,8 +327,7 @@ static int ser_close(vfs_file_t *f)
 {
 	userial_t *s = f->priv;
 	if (!s) return 0;
-	xhci_t *x = &g_xhci;
-	mutex_lock(&x->lock);
+	mutex_lock(&usb_lock);
 	if (--s->opens == 0) {
 		s->excl = 0;
 		if (s->dev) {
@@ -341,7 +339,7 @@ static int ser_close(vfs_file_t *f)
 			ser_send(s->dev, q, us_close_reqs(&s->desc, q));
 		}
 	}
-	mutex_unlock(&x->lock);
+	mutex_unlock(&usb_lock);
 	f->priv = 0;
 	return 0;
 }
@@ -413,12 +411,12 @@ static ssize_t ser_read(vfs_file_t *f, void *buf, size_t len)
 	int resume = s->rx_paused && ser_room(s) >= US_RXLEN;
 	spin_unlock_irq(&s->lock, fl);
 	if (resume) {
-		mutex_lock(&g_xhci.lock);
+		mutex_lock(&usb_lock);
 		if (s->dev && s->rx_paused) {
 			s->rx_paused = 0;
 			ser_queue_rx(s->dev);
 		}
-		mutex_unlock(&g_xhci.lock);
+		mutex_unlock(&usb_lock);
 	}
 	if (n && copy_fop_to_user(buf, k, n)) return -EFAULT;
 	return (ssize_t)n;
@@ -456,9 +454,9 @@ static ssize_t ser_write(vfs_file_t *f, const void *buf, size_t len)
 			if (crlf && in[i] == '\n') out[m++] = '\r';
 			out[m++] = in[i];
 		}
-		if (mutex_lock_killable(&g_xhci.lock)) return done ? (ssize_t)done : -EINTR;
+		if (mutex_lock_killable(&usb_lock)) return done ? (ssize_t)done : -EINTR;
 		int r = ser_xmit(s, out, m);
-		mutex_unlock(&g_xhci.lock);
+		mutex_unlock(&usb_lock);
 		if (r < 0) return done ? (ssize_t)done : r;
 		done += n;
 		if (done < len && task_has_actionable_signal()) break;

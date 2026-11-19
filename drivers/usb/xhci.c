@@ -92,7 +92,8 @@ typedef struct {
 	uint32_t  evt_idx;
 	uint32_t  evt_cycle;
 
-	mutex_t   lock;            /* one event ring: one transfer at a time */
+	/* (one lock for every controller, usb_lock: the class drivers take it
+	 * without knowing which controller their device sits on) */
 
 	uint32_t  nports;          /* /proc/hwdiag */
 	volatile uint32_t n_recover;   /* endpoint resets after a failed transfer */
@@ -197,7 +198,14 @@ typedef struct usb_disk {
 	volatile uint8_t probe;    /* partitions to read, outside the lock */
 } usb_disk_t;
 
-static xhci_t     g_xhci;
+/* Every xHCI controller, each with ports and an event ring of its own (a Ryzen
+ * laptop has several: on an Acer Nitro the keyboard receiver sat on the second,
+ * which was never started). One lock serialises them all, as one did when there
+ * was one controller: transfers, enumeration and the class drivers' calls. */
+#define MAX_HC 8
+static xhci_t     g_hc[MAX_HC];
+static int        n_hc;
+static mutex_t    usb_lock = MUTEX_INIT;
 static usb_dev_t  g_devs[MAX_DEVS];
 static usb_disk_t g_disk[MAX_DISKS];
 static process_t *volatile usbd_task;
@@ -332,7 +340,6 @@ static int ring_has_event(xhci_t *x)
 
 static void usbd_thread(void)
 {
-	xhci_t *x = &g_xhci;
 	usbd_task = task_current();
 	for (;;) {
 		usbd_idle = 1;
@@ -340,16 +347,20 @@ static void usbd_thread(void)
 		task_sleep_until(kernel_ticks + TIMER_HZ);
 		usbd_idle = 0;
 
-		mutex_lock(&x->lock);
+		mutex_lock(&usb_lock);
 		event_t ev;
-		while (evt_next(x, &ev, 0))
-			;                              /* evt_next routed what mattered */
+		for (int h = 0; h < n_hc; h++)
+			while (evt_next(&g_hc[h], &ev, 0))
+				;                          /* evt_next routed what mattered */
 		un_register_pending();
 		if (__atomic_exchange_n(&un_kick, 0, __ATOMIC_SEQ_CST)) un_service();
 		if (__atomic_exchange_n(&ser_kick, 0, __ATOMIC_SEQ_CST)) ser_echo_out();
-		uint64_t ports = __atomic_exchange_n(&x->port_pending, 0, __ATOMIC_SEQ_CST);
-		for (uint32_t i = 0; i < x->nports && i < MAX_PORTS; i++)
-			if (ports >> i & 1) port_service(x, i);
+		for (int h = 0; h < n_hc; h++) {
+			xhci_t *x = &g_hc[h];
+			uint64_t ports = __atomic_exchange_n(&x->port_pending, 0, __ATOMIC_SEQ_CST);
+			for (uint32_t i = 0; i < x->nports && i < MAX_PORTS; i++)
+				if (ports >> i & 1) port_service(x, i);
+		}
 		for (int i = 0; i < MAX_DEVS; i++) {
 			usb_dev_t *d = &g_devs[i];
 			for (int k = 0; d->used && !d->gone && k < d->nhid; k++)
@@ -362,7 +373,7 @@ static void usbd_thread(void)
 					if (ch >> p & 1) hub_port(d, p);
 			}
 		}
-		mutex_unlock(&x->lock);
+		mutex_unlock(&usb_lock);
 
 		/* Partitions of a disk just plugged in: reads take the lock again. */
 		for (int i = 0; i < MAX_DISKS; i++) {
@@ -382,17 +393,17 @@ static void usbd_thread(void)
 /* From the timer, once a tick: one read of the ring head. */
 static void xhci_tick(void)
 {
-	xhci_t *x = &g_xhci;
 	if (!usbd_idle || !usbd_task) return;
-	if (ring_has_event(x) || un_kick || ser_kick || (rep_code && (int64_t)(kernel_ticks - rep_at) >= 0))
+	int ev = 0;
+	for (int h = 0; h < n_hc && !ev; h++) ev = ring_has_event(&g_hc[h]);
+	if (ev || un_kick || ser_kick || (rep_code && (int64_t)(kernel_ticks - rep_at) >= 0))
 		task_wake(usbd_task);
 }
 
 /* Port state straight from PORTSC (xHCI 1.2, 5.4.8). Only read, so the
  * write-1-to-clear change bits stay as the controller set them. */
-static void xhci_diag(hw_out_t *o)
+static void xhci_diag_one(hw_out_t *o, xhci_t *x, int h)
 {
-	xhci_t *x = &g_xhci;
 	uint32_t conn = 0, oca = 0, occ = 0;
 	for (uint32_t i = 0; i < x->nports; i++) {
 		uint32_t psc = rd32(x->op, OP_PORTS + i * 0x10);
@@ -401,7 +412,9 @@ static void xhci_diag(hw_out_t *o)
 		oca  += !!(psc & PORTSC_OCA);
 		occ  += !!(psc & PORTSC_OCC);
 	}
-	hw_begin(o, "usb", "xhci0");
+	char hcname[8] = "xhci0";
+	hcname[4] = (char)('0' + h);
+	hw_begin(o, "usb", hcname);
 	hw_ks(o, "driver", "xhci");
 	hw_kv(o, "ports", x->nports);
 	hw_kv(o, "connected", conn);
@@ -412,8 +425,12 @@ static void xhci_diag(hw_out_t *o)
 	for (uint32_t i = 0; i < x->nports; i++) {
 		uint32_t psc = rd32(x->op, OP_PORTS + i * 0x10);
 		if (psc == 0xFFFFFFFFu || !(psc & (PORTSC_CCS | PORTSC_OCA | PORTSC_OCC))) continue;
-		char name[12] = "port";
-		uint32_t n = i + 1, k = 4;
+		/* the first controller's ports keep their old names: port3; the
+		 * others say whose: hc1port3 */
+		char name[16];
+		uint32_t n = i + 1, k = 0;
+		if (h) { name[k++] = 'h'; name[k++] = 'c'; name[k++] = (char)('0' + h); }
+		name[k++] = 'p'; name[k++] = 'o'; name[k++] = 'r'; name[k++] = 't';
 		if (n >= 100) name[k++] = (char)('0' + n / 100);
 		if (n >= 10)  name[k++] = (char)('0' + (n / 10) % 10);
 		name[k++] = (char)('0' + n % 10);
@@ -428,7 +445,7 @@ static void xhci_diag(hw_out_t *o)
 			hw_kv(o, "pid", x->pinfo[i].pid);
 			hw_kv(o, "class", x->pinfo[i].cls);
 		}
-		usb_dev_t *ud = dev_on_port(i);
+		usb_dev_t *ud = dev_on_port(x, i);
 		if (ud) {
 			hw_kv(o, "disk", ud->is_disk);
 			if (ud->ser) hw_ks(o, "serial", ud->ser->name);
@@ -442,22 +459,22 @@ static void xhci_diag(hw_out_t *o)
 	}
 }
 
-void xhci_init(void)
+static void xhci_diag(hw_out_t *o)
 {
-	uint8_t bus, dev, fn;
-	if (pci_find_class(0x0C, 0x03, 0x30, &bus, &dev, &fn) != 0)
-		return;   /* no xHCI controller */
+	for (int h = 0; h < n_hc; h++) xhci_diag_one(o, &g_hc[h], h);
+}
 
+/* Bring one controller up and its connected ports with it. 0: running. */
+static int xhci_init_one(xhci_t *x, uint8_t bus, uint8_t dev, uint8_t fn)
+{
 	uint16_t cmd = pci_read16(bus, dev, fn, PCI_COMMAND);
 	pci_write16(bus, dev, fn, PCI_COMMAND, cmd | PCI_CMD_MEM | PCI_CMD_MASTER);
 
 	uint64_t bar = pci_read32(bus, dev, fn, PCI_BAR0) & ~0xFUL;
 	uint64_t barhi = pci_read32(bus, dev, fn, PCI_BAR1);
 	bar |= barhi << 32;
-	if (!bar) return;
+	if (!bar) return -1;
 
-	xhci_t *x = &g_xhci;
-	x->lock = (mutex_t)MUTEX_INIT;
 	x->cap = ioremap(bar, 0x10000, VM_READ | VM_WRITE | VM_NOCACHE | VM_DEVICE);
 
 	uint32_t caplen = rd32(x->cap, CAP_CAPLENGTH) & 0xFF;
@@ -484,23 +501,23 @@ void xhci_init(void)
 	if (wait_clear(x, OP_USBCMD, USBCMD_HCRST, 1000) != 0 ||
 	    wait_clear(x, OP_USBSTS, USBSTS_CNR, 1000) != 0) {
 		kprintf(KERN_ERR "xhci: controller did not come out of reset\n");
-		return;
+		return -1;
 	}
 
 	/* DCBAA */
 	x->dcbaa = dma_page(&x->dcbaa_phys);
-	if (!x->dcbaa || scratchpad_setup(x) != 0) return;
+	if (!x->dcbaa || scratchpad_setup(x) != 0) return -1;
 	wr32(x->op, OP_CONFIG, x->maxslots);
 	wr64(x->op, OP_DCBAAP, x->dcbaa_phys);
 
 	/* command ring */
-	if (ring_init(&x->cmd) != 0) return;
+	if (ring_init(&x->cmd) != 0) return -1;
 	wr64(x->op, OP_CRCR, x->cmd.phys | 1);   /* RCS=1 */
 
 	/* event ring: one segment + 1-entry ERST */
 	x->erst_seg = dma_page(&x->erst_seg_phys);
 	x->erst = dma_page(&x->erst_phys);
-	if (!x->erst_seg || !x->erst) return;
+	if (!x->erst_seg || !x->erst) return -1;
 	x->evt_idx = 0;
 	x->evt_cycle = 1;
 	x->erst[0] = x->erst_seg_phys;
@@ -516,14 +533,13 @@ void xhci_init(void)
 		cpu_relax();
 	if (rd32(x->op, OP_USBSTS) & USBSTS_HCH) {
 		kprintf(KERN_ERR "xhci: controller did not start\n");
-		return;
+		return -1;
 	}
 
-	kprintf(KERN_INFO "xhci: hc up, %u slots, ctx %u\n", x->maxslots, x->ctxsize);
+	kprintf(KERN_INFO "xhci: hc up at %02x:%02x.%u, %u slots, ctx %u\n", bus, dev, fn, x->maxslots, x->ctxsize);
 
 	uint32_t nports = (hcs1 >> 24) & 0xFF;
 	x->nports = nports;
-	hwdiag_register(xhci_diag);
 	for (uint32_t i = 0; i < nports; i++) {
 		uint32_t psc = rd32(x->op, OP_PORTS + i * 0x10);
 		if (!(psc & PORTSC_PP))
@@ -531,11 +547,24 @@ void xhci_init(void)
 	}
 	delay_ms(200);       /* USB 3 links train on their own after the reset */
 
-	/* every connected port: a disk may sit behind a webcam in port order */
+	/* every connected port: a disk may sit behind a webcam in port order.
+	 * At boot, before usbd: nothing else touches a controller yet. */
 	for (uint32_t i = 0; i < nports; i++)
 		if (rd32(x->op, OP_PORTS + i * 0x10) & PORTSC_CCS)
 			port_bringup(x, i);
+	return 0;
+}
 
+void xhci_init(void)
+{
+	uint8_t bus, dev, fn;
+	for (int k = 0; n_hc < MAX_HC && pci_find_class_nth(0x0C, 0x03, 0x30, k, &bus, &dev, &fn) == 0; k++) {
+		xhci_t *x = &g_hc[n_hc];
+		if (xhci_init_one(x, bus, dev, fn) == 0) n_hc++;
+		else memset(x, 0, sizeof(*x));
+	}
+	if (!n_hc) return;   /* no xHCI controller */
+	hwdiag_register(xhci_diag);
 	proc_create("usbd", usbd_thread);
 	tick_register(xhci_tick);
 }

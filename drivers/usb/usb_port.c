@@ -35,10 +35,10 @@ static void port_bringup(xhci_t *x, uint32_t i)
 		kprintf(KERN_DEBUG "xhci: port %u left unused\n", i + 1);
 }
 
-static usb_dev_t *dev_on_port(uint32_t i)
+static usb_dev_t *dev_on_port(xhci_t *x, uint32_t i)
 {
 	for (int k = 0; k < MAX_DEVS; k++)
-		if (g_devs[k].used && !g_devs[k].gone && !g_devs[k].parent && g_devs[k].port == i)
+		if (g_devs[k].used && !g_devs[k].gone && !g_devs[k].parent && g_devs[k].x == x && g_devs[k].port == i)
 			return &g_devs[k];
 	return 0;
 }
@@ -122,7 +122,7 @@ static void port_service(xhci_t *x, uint32_t i)
 	uint32_t psc = rd32(x->op, reg);
 	uint32_t changed = psc & PORTSC_CHANGES;
 	if (changed) wr32(x->op, reg, (psc & PORTSC_KEEP) | changed);
-	usb_dev_t *d = dev_on_port(i);
+	usb_dev_t *d = dev_on_port(x, i);
 	if (d && (!(psc & PORTSC_CCS) || (changed & PORTSC_CSC))) {
 		dev_unplug(d);
 		d = 0;

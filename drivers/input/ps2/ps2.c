@@ -10,6 +10,7 @@
 #include <kernel/cmdline.h>
 #include "synaptics.h"
 #include <kernel/board.h>
+#include <kernel/tick.h>
 #include <kernel/lib/string.h>
 
 #include <kernel/tty/tty_core.h>
@@ -418,8 +419,29 @@ static void ps2_service(void)
     }
 }
 
-static void kbd_irq_handler(void) { ps2_service(); }
-static void aux_irq_handler(void) { ps2_service(); }
+static volatile uint32_t ps2_irqs;
+static void kbd_irq_handler(void) { ps2_irqs++; ps2_service(); }
+static void aux_irq_handler(void) { ps2_irqs++; ps2_service(); }
+
+/* A keyboard whose interrupt never arrives. Many AMD Ryzen laptops wire IRQ1
+ * active-low, which the 8259 cannot see (Linux takes it through the IO-APIC
+ * with the polarity ACPI gives; Acer Nitro AN16-41: a dead keyboard). Until
+ * Ranix routes ISA lines through the IO-APIC, a byte left waiting in the
+ * controller is read on the tick, every 10 ms. The 8259 and the tick are both
+ * CPU0's, so this never runs beside the handler. */
+static void ps2_poll_tick(void)
+{
+    static unsigned n;
+    static int told;
+    if (++n % (TIMER_HZ / 100 ? TIMER_HZ / 100 : 1)) return;
+    if (!(inb(PS2_STATUS) & ST_OBF)) return;
+    uint32_t before = ps2_irqs;
+    ps2_service();
+    if (!told && ps2_irqs == before && ps2_irqs == 0) {
+        told = 1;
+        kprintf(KERN_WARN "ps2: no keyboard interrupt; reading the controller every 10 ms\n");
+    }
+}
 
 /* Polled helpers for set-up only, before the interrupts are on. Each wait is
  * bounded: a missing controller or device costs at most a few hundred ms. */
@@ -593,6 +615,7 @@ void ps2_kbd_init(void)
         devfs_register_device_gid("input/rawpad", S_IFCHR | 0660, DEVFS_GID_INPUT, 0x0D40, &rawpad_fops);
         devfs_register_device("input/rawkbd", S_IFCHR | 0600, 0x0D41, &rawkbd_fops);
     }
+    tick_register(ps2_poll_tick);
 }
 
 /* ---- /dev/input/mice ---- */
