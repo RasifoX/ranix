@@ -589,6 +589,7 @@ typedef struct {
 
 #define PROC_F_VERSION   0
 #define PROC_F_CONFIGGZ  104   /* /proc/config.gz: kernel/ikconfig.c (101..103 are pressure's) */
+#define PROC_F_SYS_THREADS_MAX 105   /* /proc/sys/kernel/threads-max */
 #define PROC_F_CPUINFO   1
 #define PROC_F_MEMINFO   2
 #define PROC_F_MOUNTS    3
@@ -887,6 +888,8 @@ static int fill_sysctl(char *tmp, int type)
 	case PROC_F_SYS_OVERCOMMIT:   { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"0\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
 	case PROC_F_SYS_NGROUPS_MAX:  { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"65536\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
 	case PROC_F_SYS_PID_MAX:      { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"32768\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
+	/* as many tasks as there are pids (kernel/sched.c PID_MAX) */
+	case PROC_F_SYS_THREADS_MAX:  { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"32768\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
 	case PROC_F_SYS_FILE_MAX:     { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"65536\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
 	case PROC_F_SYS_SOMAXCONN:    { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"128\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
 	case PROC_F_SYS_RMEM_DEFAULT: { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"212992\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
@@ -1044,6 +1047,17 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 
 	if (pr->type == PROC_F_P_OOMADJ) return oom_adj_write(pr->pid, buf, len);
 	if (pr->type == PROC_F_SYS_HOSTNAME) return hostname_write(buf, len);
+	if (pr->type == PROC_F_SYS_IPC_FIRST + 5) {   /* msgmni */
+		if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
+		char tmp[24];
+		if (len == 0 || len >= sizeof tmp) return -EINVAL;
+		if (copy_fop_from_user(tmp, buf, len) != 0) return -EFAULT;
+		uint64_t v = 0; size_t k = 0;
+		for (; k < len && tmp[k] >= '0' && tmp[k] <= '9'; k++) v = v * 10 + (uint64_t)(tmp[k] - '0');
+		if (k == 0 || (k < len && tmp[k] != '\n')) return -EINVAL;
+		int r = sysvipc_set_msgmni(v);
+		return r ? r : (ssize_t)len;
+	}
 	if (pr->type == PROC_F_SYS_CORE_PATTERN) {
 		if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
 		if (len == 0 || len >= 128) return -EINVAL;
@@ -3094,6 +3108,7 @@ static procfs_sysfile_t sys_kernel_files[] = {
 	{ "domainname",    PROC_F_SYS_DOMAINNAME  },
 	{ "ngroups_max",   PROC_F_SYS_NGROUPS_MAX },
 	{ "pid_max",       PROC_F_SYS_PID_MAX     },
+	{ "threads-max",   PROC_F_SYS_THREADS_MAX },
 	{ "randomize_va_space", PROC_F_SYS_RANDOMIZE_VA },
 	{ "core_pattern",  PROC_F_SYS_CORE_PATTERN },
 	{ "kptr_restrict",  PROC_F_SYS_KPTR_RESTRICT  },
@@ -3106,7 +3121,7 @@ static procfs_sysfile_t sys_kernel_files[] = {
 	{ "shmall",         PROC_F_SYS_IPC_FIRST + 2 },
 	{ "msgmax",         PROC_F_SYS_IPC_FIRST + 3 },
 	{ "msgmnb",         PROC_F_SYS_IPC_FIRST + 4 },
-	{ "msgmni",         PROC_F_SYS_IPC_FIRST + 5 },
+	{ "msgmni",         PROC_F_SYS_IPC_FIRST + 5 },   /* writable, as Linux's */
 	{ "sem",            PROC_F_SYS_SEM },
 };
 #define SYS_KERNEL_N 19
@@ -3156,7 +3171,8 @@ static vfs_inode_t *procfs_sysfile_inode(int type)
 	           type == PROC_F_SYS_CORE_PATTERN ||
 	           type == PROC_F_SYS_SWAPPINESS ||
 	           type == PROC_F_SYS_RANIX_DEADLINE ||
-	           type == PROC_F_SYS_RANIX_SPLASH))
+	           type == PROC_F_SYS_RANIX_SPLASH ||
+	           type == PROC_F_SYS_IPC_FIRST + 5))   /* msgmni */
 		in->mode = S_IFREG | 0644;
 	return in;
 }

@@ -665,6 +665,7 @@ static long sys_semctl(int semid, int semnum, int cmd, uint64_t arg)
 #define MSGMNB       16384  /* default bytes a queue holds */
 #define MSG_NOERROR  010000
 #define MSG_EXCEPT   020000
+#define MSG_COPY     040000   /* a copy of the msgtyp-th message, left in place (checkpoint/restore) */
 
 typedef struct {
     int      used;
@@ -694,6 +695,7 @@ typedef struct {
 } msgq_t;
 
 static msgq_t     msg_queues[MSGQ_MAX];
+static uint64_t   msgmni_set = MSGQ_MAX;   /* /proc/sys/kernel/msgmni; at most MSGQ_MAX take effect */
 static spinlock_t msgq_lock = SPINLOCK_INIT;
 
 static int msgq_key_to_id(key_t key)
@@ -720,9 +722,13 @@ static long sys_msgget(key_t key, int msgflg)
         }
         if (!(msgflg & IPC_CREAT)) { spin_unlock_irq(&msgq_lock, f); return -ENOENT; }
     }
-    int slot = -1;
-    for (int i = 0; i < MSGQ_MAX; i++) if (!msg_queues[i].valid) { slot = i; break; }
-    if (slot < 0) { spin_unlock_irq(&msgq_lock, f); return -ENOSPC; }
+    int slot = -1, inuse = 0;
+    for (int i = 0; i < MSGQ_MAX; i++) {
+        if (!msg_queues[i].valid) { if (slot < 0) slot = i; }
+        else if (msg_queues[i].ipc_ns == current_ipc()) inuse++;
+    }
+    /* /proc/sys/kernel/msgmni, as Linux's: no more queues than it says */
+    if (slot < 0 || (uint64_t)inuse >= msgmni_set) { spin_unlock_irq(&msgq_lock, f); return -ENOSPC; }
     msgq_t *q = &msg_queues[slot];
     q->key = key; q->valid = 1; q->count = 0; q->seq_next = 1;
     q->send_waiter = q->recv_waiter = NULL;
@@ -780,9 +786,48 @@ static long sys_msgsnd(int msqid, const void *msgp, size_t msgsz, int msgflg)
     }
 }
 
+/* MSG_COPY, as Linux's (CRIU reads a queue without emptying it): msgtyp is
+ * the message's place in the queue, oldest first; it stays where it is. It
+ * never waits: without IPC_NOWAIT, or with MSG_EXCEPT, it is EINVAL (LTP
+ * msgrcv03: Ranix waited for ever, and the queue the killed test left made
+ * every later message test EEXIST). */
+static long msgrcv_copy(int msqid, void *msgp, size_t msgsz, long msgtyp, int msgflg)
+{
+    if (!(msgflg & IPC_NOWAIT) || (msgflg & MSG_EXCEPT)) return -EINVAL;
+    uint64_t f = spin_lock_irq(&msgq_lock);
+    if (!msg_queues[msqid].valid || msg_queues[msqid].ipc_ns != current_ipc()) {
+        spin_unlock_irq(&msgq_lock, f); return -EIDRM;
+    }
+    msgq_t *q = &msg_queues[msqid];
+    if (!ipc_may(q->uid, q->gid, q->mode, 4)) { spin_unlock_irq(&msgq_lock, f); return -EACCES; }
+    int pick = -1;
+    if (msgtyp >= 0) {
+        /* the msgtyp-th oldest: count the used ones older than each */
+        for (int i = 0; i < MSGQ_NMSG && pick < 0; i++) {
+            if (!q->msgs[i].used) continue;
+            long older = 0;
+            for (int k = 0; k < MSGQ_NMSG; k++)
+                if (q->msgs[k].used && q->msgs[k].seq < q->msgs[i].seq) older++;
+            if (older == msgtyp) pick = i;
+        }
+    }
+    if (pick < 0) { spin_unlock_irq(&msgq_lock, f); return -ENOMSG; }
+    sysv_msg_t *m = &q->msgs[pick];
+    if (m->len > msgsz && !(msgflg & MSG_NOERROR)) { spin_unlock_irq(&msgq_lock, f); return -E2BIG; }
+    size_t copy = m->len > msgsz ? msgsz : m->len;
+    long mtype = m->mtype;
+    char tmp[MSGQ_MSGSZ];
+    if (copy) memcpy(tmp, m->data, copy);
+    spin_unlock_irq(&msgq_lock, f);
+    if (copy_to_user(msgp, &mtype, sizeof(long)) != 0) return -EFAULT;
+    if (copy && copy_to_user((char *)msgp + sizeof(long), tmp, copy) != 0) return -EFAULT;
+    return (long)copy;
+}
+
 static long sys_msgrcv(int msqid, void *msgp, size_t msgsz, long msgtyp, int msgflg)
 {
     if (msqid < 0 || msqid >= MSGQ_MAX || msgsz > MSGQ_MSGSZ) return -EINVAL;
+    if (msgflg & MSG_COPY) return msgrcv_copy(msqid, msgp, msgsz, msgtyp, msgflg);
 
     while (1) {
         uint64_t f = spin_lock_irq(&msgq_lock);
@@ -966,6 +1011,15 @@ int sysvipc_row(int kind, int idx, sysvipc_row_t *r)
     return got;
 }
 
+/* A write to /proc/sys/kernel/msgmni (Linux's range 0..IPCMNI). It reads back
+ * as written; beyond MSGQ_MAX the table's size is still the bound. */
+int sysvipc_set_msgmni(uint64_t v)
+{
+    if (v > 32768) return -EINVAL;
+    msgmni_set = v;
+    return 0;
+}
+
 uint64_t sysvipc_limit(const char *name)
 {
     if (!strcmp(name, "shmmax")) return SHMMAX_BYTES;
@@ -973,7 +1027,7 @@ uint64_t sysvipc_limit(const char *name)
     if (!strcmp(name, "shmall")) return SHMMAX_BYTES / PAGE_SIZE * SHM_MAX;
     if (!strcmp(name, "msgmax")) return MSGQ_MSGSZ;
     if (!strcmp(name, "msgmnb")) return MSGMNB;
-    if (!strcmp(name, "msgmni")) return MSGQ_MAX;
+    if (!strcmp(name, "msgmni")) return msgmni_set;
     if (!strcmp(name, "semmsl")) return SEM_NSEMS_MAX;
     if (!strcmp(name, "semmns")) return SEM_MAX * SEM_NSEMS_MAX;
     if (!strcmp(name, "semopm")) return SEMOPM;
