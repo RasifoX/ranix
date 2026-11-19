@@ -6,8 +6,8 @@
  * hands out a free /dev/loopN, LOOP_SET_FD binds a file, the device's sectors
  * are the file's bytes both ways, its size is the file's, LOOP_SET_STATUS64
  * names it and LOOP_GET_STATUS64 says which file it is, a bound device is
- * EBUSY to a second bind, LOOP_CLR_FD lets the file go at the device's last
- * close (EBUSY meanwhile) and an unbound one answers ENXIO. A file opened read-only makes a read-only device. Prints OK or FAIL
+ * EBUSY to a second bind, LOOP_CLR_FD lets the file go (at once when this is
+ * the only open, as LTP expects) and an unbound one answers ENXIO. A file opened read-only makes a read-only device. Prints OK or FAIL
  * lines. */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -91,10 +91,15 @@ int main(void)
 	CHECK(pread(d, b, sizeof b, 2 << 20) == sizeof b && !memcmp(a, b, sizeof a), "device does not show what the file took");
 	CHECK(pread(d, b, 16, SIZE) == 0, "read past the device's end gave bytes");
 
-	/* as Linux: the file goes with the device's last close; until then the
-	 * device is running down and refuses the rest */
+	/* as Linux: the file goes at once when this is the only open; LTP polls
+	 * for ENXIO on its own descriptor (tst_detach_device_by_fd) */
 	CHECK(ioctl(d, LOOP_CLR_FD, 0) == 0, "LOOP_CLR_FD: %s", strerror(errno));
-	CHECK(ioctl(d, LOOP_SET_FD, img) < 0 && errno == EBUSY, "LOOP_SET_FD while running down: want EBUSY, got %s", strerror(errno));
+	int gone = 0;
+	for (int k = 0; k < 300 && !gone; k++) {
+		gone = ioctl(d, LOOP_GET_STATUS64, &li) < 0 && errno == ENXIO;
+		if (!gone) usleep(10000);
+	}
+	CHECK(gone, "%s still bound 3 s after LOOP_CLR_FD with only our open", dev);
 	close(d);
 	CHECK(wait_unbound(dev), "%s still bound 3 s after CLR_FD and close", dev);
 	d = open(dev, O_RDWR);

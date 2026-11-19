@@ -11,7 +11,7 @@
  * its reads and writes neither move nor wait on the descriptor it was given.
  * I/O comes through block_read/block_write, already serialised on the
  * device's mutex, which is also what binding and unbinding take. LOOP_CLR_FD
- * lets the file go at the device's last close, as Linux does. */
+ * lets the file go at once, or with the last close if others hold it open. */
 #include <kernel/block.h>
 #include <kernel/vfs.h>
 #include <kernel/proc.h>
@@ -292,13 +292,13 @@ static int loop_ioctl(block_device_t *bd, uint32_t cmd, uint64_t arg)
 		return r;
 	}
 	case LOOP_CLR_FD:
-		/* as Linux: the file goes with the device's last close (the caller's
-		 * own open is one), and until then a new bind is EBUSY */
+		/* as Linux: the file goes at once when the caller's is the only open;
+		 * open elsewhere too (a mount, udev's probe), with the last close */
 		mutex_lock(&loop_ctl);
 		if (!lo->file) r = -ENXIO;
-		else lo->flags |= LO_FLAGS_AUTOCLEAR;
+		else if (bd->users > 1) lo->flags |= LO_FLAGS_AUTOCLEAR;
+		else loop_unbind(lo);
 		mutex_unlock(&loop_ctl);
-		if (!r && bd->users == 0) loop_last_close(bd);   /* asked with no node open */
 		return r;
 	case LOOP_SET_STATUS64:
 	case LOOP_SET_STATUS:

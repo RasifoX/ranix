@@ -819,9 +819,13 @@ static long sys_mount(const char *source, const char *target, const char *fstype
 	if (strcmp(kfstype, "securityfs") == 0) return 0;
 	if (strcmp(kfstype, "configfs") == 0) return 0;
 
+	/* a type this kernel does not have is ENODEV, as on Linux: tools probe for
+	 * filesystems that way (LTP took xfs and btrfs for present on EINVAL) */
+	if (!vfs_fstype_known(fsname)) return -ENODEV;
+
 	/* block-backed filesystems take a block_device as the fill data; resolve
 	 * source ("/dev/usb0") to its registered device. */
-	if (strcmp(fsname, "ext2") == 0 || strcmp(fsname, "ext4") == 0 ||
+	if (strcmp(fsname, "ext2") == 0 || strcmp(fsname, "ext3") == 0 || strcmp(fsname, "ext4") == 0 ||
 	    strcmp(fsname, "vfat") == 0 || strcmp(fsname, "fat") == 0 || strcmp(fsname, "msdos") == 0 ||
 	    strcmp(fsname, "exfat") == 0 || strcmp(fsname, "iso9660") == 0 || strcmp(fsname, "iso") == 0 ||
 	    strcmp(fsname, "ntfs") == 0) {

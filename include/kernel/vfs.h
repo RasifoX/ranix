@@ -489,6 +489,7 @@ int     vfs_inode_removexattr(vfs_inode_t *in, const char *name);
 void    vfs_inode_free_xattrs(vfs_inode_t *in);
 
 void vfs_register_fs(const char *name, int (*mount)(vfs_mount_t *, void *));
+int        vfs_fstype_known(const char *name);   /* listed in /proc/filesystems */
 int  vfs_file_is_socket(vfs_file_t *f);          /* sys/syscall_net.c */
 
 /* filesystems without a header of their own, registered by vfs_init() */

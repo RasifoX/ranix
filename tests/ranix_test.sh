@@ -490,6 +490,7 @@ check "c-namerace"    "OK"            "$(timeout 120 /bin/test_namerace 2>&1 | t
 check "c-chrootrm"    "OK"            "$(timeout 120 /bin/test_chrootrm 2>&1 | tail -1)"
 check "c-loopdev"     "OK"            "$(timeout 60 /bin/test_loopdev 2>&1 | tail -1)"
 check "c-procconfig"  "OK"            "$(timeout 30 /bin/test_procconfig 2>&1 | tail -1)"
+check "c-fsprobe"     "OK"            "$(timeout 20 /bin/test_fsprobe 2>&1 | tail -1)"
 check "c-sysfsleak"    "OK"            "$(timeout 60 /bin/test_sysfsleak 2>&1 | tail -1)"
 check "c-scmleak"      "OK"            "$(timeout 60 /bin/test_scmleak 2>&1 | tail -1)"
 check "c-unixbuf"     "OK"            "$(timeout 60 /bin/test_unixbuf 2>&1 | tail -1)"

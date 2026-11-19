@@ -3327,5 +3327,6 @@ int ext2_mount(vfs_mount_t *mnt, void *data)
 void ext2_register(void)
 {
 	vfs_register_fs("ext2", ext2_mount);
+	vfs_register_fs("ext3", ext2_mount);   /* ext2 with a journal, which this replays */
 	vfs_register_fs("ext4", ext2_mount);   /* ext4 is ext2-compatible */
 }

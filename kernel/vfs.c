@@ -1597,6 +1597,17 @@ typedef struct vfs_fstype {
 
 static vfs_fstype_t *fstype_list = NULL;
 
+/* Is fstype a filesystem this kernel has (what /proc/filesystems lists)? */
+int vfs_fstype_known(const char *name)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	int known = 0;
+	for (vfs_fstype_t *ft = fstype_list; ft && !known; ft = ft->next)
+		known = strcmp(ft->name, name) == 0;
+	spin_unlock_irq(&vfs_lock, f);
+	return known;
+}
+
 void vfs_register_fs(const char *name, int (*fill)(vfs_mount_t *, void *))
 {
 	vfs_fstype_t *ft = kmalloc(sizeof(*ft));
