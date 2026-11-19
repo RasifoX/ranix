@@ -192,6 +192,7 @@ static void asess_put(asess_t *s)
 	if (!last) return;
 	mnt_ns_put(s->mnt_ns);
 	cgroup_put(s->cg);
+	vfs_root_put(s->root);
 	kfree(s->keep);
 	kfree(s);
 }
@@ -226,7 +227,10 @@ int asess_prepare_child(process_t *c, asess_t *s)
 
 	mnt_ns_put(c->mnt_ns);
 	c->mnt_ns = mnt_ns_get(s->mnt_ns);
-	c->fs->root = s->root;   /* the fork gave it a private copy (no CLONE_FS) */
+	vfs_dentry_t *old_root = c->fs->root;   /* the fork gave it a private copy (no CLONE_FS) */
+	vfs_root_dup(s->root);
+	c->fs->root = s->root;
+	vfs_root_put(old_root);
 	fs_set_cwd(c->fs, "/");
 	c->ctty = NULL; c->ctty_fops = NULL;
 	return 0;
@@ -585,7 +589,8 @@ static long asess_create(const void *uattr, size_t size)
 	if (!S_ISDIR(d->inode->mode)) goto fail_path;
 	r = -22;
 	if (vfs_dentry_is_volatile(d)) goto fail_path;   /* the slot is reused, p->root outlives it */
-	vfs_dentry_keep(d);
+	r = -2;
+	if (!vfs_root_get(d)) goto fail_path;   /* removed meanwhile */
 	s->root = d;
 
 	r = view_build(s, a.tmp_mib ? a.tmp_mib : ASESS_DEFAULT_TMP_MIB);
@@ -623,6 +628,7 @@ fail_path:
 	kfree(path);
 fail:
 	if (s->mnt_ns) mnt_ns_put(s->mnt_ns);
+	vfs_root_put(s->root);
 	kfree(s->keep);
 	kfree(s);
 	return r;

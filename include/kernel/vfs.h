@@ -247,7 +247,6 @@ typedef struct vfs_dentry {
     struct vfs_dentry *grave_next;   /* its own link: next stays what a walker follows */
     struct vfs_dentry **pprev;   /* the link pointing here (parent->child or a sibling's next); NULL if in no list */
     struct vfs_dentry *lru_prev, *lru_next;   /* cache order, newest first; under vfs_lock */
-    uint32_t           keep;     /* some task's root: never evicted */
     uint32_t           holds;    /* open directories standing here: not evicted, and freed
                                   * after the last one closes; under grave_lock */
 } vfs_dentry_t;
@@ -367,7 +366,9 @@ void       vfs_walk_anchor(struct process *p, const char *path);
 int        vfs_walk_from(struct process *p, vfs_dentry_t *top);
 int        vfs_file_dirpath(vfs_file_t *f, char *out, vfs_dentry_t **top);
 void       vfs_dentry_pin(vfs_dentry_t *d);
-void       vfs_dentry_keep(vfs_dentry_t *d);   /* d becomes a task's root: never evicted */
+int        vfs_root_get(vfs_dentry_t *d);   /* d becomes a task's root: held until vfs_root_put; 0 if gone */
+void       vfs_root_dup(vfs_dentry_t *d);   /* one more holder of a root already held */
+void       vfs_root_put(vfs_dentry_t *d);
 vfs_dentry_t *vfs_empty_root(void);           /* an empty root nothing can be made in */
 void       vfs_dentry_unpin(vfs_dentry_t *d);
 void       vfs_dentry_free_tree(vfs_dentry_t *root, int free_inodes);

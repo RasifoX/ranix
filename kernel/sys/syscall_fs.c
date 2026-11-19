@@ -803,11 +803,13 @@ static long sys_chroot(const char *path)
 	if (!S_ISDIR(d->inode->mode)) return -ENOTDIR;
 	/* a generated directory has no dentry to hold: an empty root stands in */
 	if (vfs_dentry_is_volatile(d)) d = vfs_empty_root();
-	else vfs_dentry_keep(d);   /* the root points at it: the dcache must not drop it */
+	if (!vfs_root_get(d)) return -ENOENT;   /* removed meanwhile */
 	/* cwd is now relative to the new root; reset to "/" so a path that pointed
 	 * outside the jail can't be reached (simple, escape-safe). Shared under
 	 * CLONE_FS: the tasks sharing it move with it, as on Linux. */
+	vfs_dentry_t *old = p->fs->root;
 	p->fs->root = d;
+	vfs_root_put(old);
 	return fs_set_cwd(p->fs, "/");
 }
 
@@ -838,8 +840,10 @@ static long sys_pivot_root(const char *new_root, const char *put_old)
 	/* Switch the caller's root to new_root. Children inherit it, so an init that
 	 * pivot_roots and then execs the real init moves the whole process tree to
 	 * the new root without global mount-tree surgery (initramfs→disk switch). */
-	vfs_dentry_keep(dn);
+	if (!vfs_root_get(dn)) { ret = -2; goto pr_out; }   /* removed meanwhile */
+	vfs_dentry_t *old_root = p->fs->root;
 	p->fs->root = dn;
+	vfs_root_put(old_root);
 	ret = fs_set_cwd(p->fs, "/");
 pr_out:
 	kfree(knew); kfree(kold);

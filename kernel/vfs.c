@@ -466,6 +466,13 @@ static void dentry_unhold(vfs_dentry_t *d)
  * its last fd closes here. Returns 1 if the caller must not free the inode:
  * the filesystem frees it, or another open still uses it (/proc/self/fd/N
  * opened a second description of a /proc or /sys file); 0 otherwise. */
+/* A directory whose name is gone (rmdir, a rename over it) takes no new names:
+ * a task standing in it, or rooted there, gets ENOENT (Linux IS_DEADDIR). */
+static int dir_dead(const vfs_inode_t *dir)
+{
+	return dir && S_ISDIR(dir->mode) && dir->deferred_unlink;
+}
+
 /* A file lets go of its inode. Returns 1 when the caller must free the inode:
  * this was the last open, no dentry holds it (cached 0) and the grave does not
  * take it. The count and the cached test are one step under grave_lock: the
@@ -645,7 +652,7 @@ static void dentry_unlink(vfs_dentry_t *d)
 static int dentry_evictable(vfs_dentry_t *d)
 {
 	vfs_inode_t *in = d->inode;
-	return d->pprev && !d->child && !d->pins && !d->keep && !d->retired && !d->holds &&
+	return d->pprev && !d->child && !d->pins && !d->retired && !d->holds &&
 	       in && in->lookup_copy && !in->open_refs && !in->in_grave && d != root_dentry;
 }
 
@@ -709,7 +716,6 @@ static vfs_dentry_t *_dentry_create(vfs_dentry_t *parent, const char *name, vfs_
 	d->grave_next = NULL;
 	d->pprev  = NULL;
 	d->lru_prev = d->lru_next = NULL;
-	d->keep   = 0;
 	d->holds  = 0;
 
 	if (parent) {
@@ -764,18 +770,42 @@ static vfs_inode_t empty_root_inode = {
 	.ino = 1, .mode = S_IFDIR | 0555, .nlink = 2, .refcount = 1, .cached = 1,
 	.iops = &empty_root_iops,
 };
-static vfs_dentry_t empty_root = { .name = "/", .inode = &empty_root_inode, .keep = 1 };
+static vfs_dentry_t empty_root = { .name = "/", .inode = &empty_root_inode, .holds = 1 };   /* never let go */
 
 vfs_dentry_t *vfs_empty_root(void)
 {
 	return &empty_root;
 }
 
-void vfs_dentry_keep(vfs_dentry_t *d)
+/* d becomes a task's root, or a session's: it is held like an open directory,
+ * so an rmdir or a rename over it leaves it readable, retired, until the last
+ * task standing in it lets go (Linux: fs->root is a counted path). 0: d is
+ * retired already, and nothing is held. */
+int vfs_root_get(vfs_dentry_t *d)
 {
-	uint64_t f = spin_lock_irq(&vfs_lock);
-	d->keep = 1;
-	spin_unlock_irq(&vfs_lock, f);
+	if (!dentry_hold(d)) return 0;
+	/* and its inode, as an open directory does: a filesystem frees a nameless
+	 * one once it is out of every file (an rmdir racing this finds the count
+	 * up by the time its grave runs, after this syscall) */
+	if (d->inode) atomic_fetch_add32((volatile uint32_t *)&d->inode->open_refs, 1);
+	return 1;
+}
+
+/* One more task shares a root already held (fork without CLONE_FS) */
+void vfs_root_dup(vfs_dentry_t *d)
+{
+	if (!d) return;
+	uint64_t f = spin_lock_irq(&grave_lock);
+	d->holds++;
+	spin_unlock_irq(&grave_lock, f);
+	if (d->inode) atomic_fetch_add32((volatile uint32_t *)&d->inode->open_refs, 1);
+}
+
+void vfs_root_put(vfs_dentry_t *d)
+{
+	if (!d) return;
+	if (vfs_inode_drop_open(d->inode)) vfs_inode_free(d->inode);
+	dentry_unhold(d);
 }
 
 void vfs_dentry_pin(vfs_dentry_t *d)
@@ -2508,7 +2538,7 @@ static int open_create(const char *path, uid_t uid, gid_t gid, mode_t umask, mod
 	mode_t cmode = mode & ~umask;
 	/* /proc, /sys and friends have no create */
 	if (!parent->inode->iops->create) { kfree(dir_path); return -EACCES; }
-	int cr = parent->inode->iops->create(parent->inode, fname, cmode);
+	int cr = dir_dead(parent->inode) ? -ENOENT : parent->inode->iops->create(parent->inode, fname, cmode);
 	if (cr != 0) {
 		kfree(dir_path);
 		/* someone created it since the walk: this is then a plain open */
@@ -2913,7 +2943,7 @@ int vfs_mkdir(const char *path, mode_t mode)
 	if (!parent->inode->iops->mkdir) { kfree(dir_path); return -1; }   /* EPERM, as Linux */
 
 	mode_t cmode = mode & ~fs_umask_of((struct process *)p);
-	int mr = parent->inode->iops->mkdir(parent->inode, dname, cmode);
+	int mr = dir_dead(parent->inode) ? -ENOENT : parent->inode->iops->mkdir(parent->inode, dname, cmode);
 	if (mr != 0) { kfree(dir_path); return mr < -1 ? mr : -1; }   /* a racing mkdir -p needs EEXIST */
 
 	vfs_inode_t *in = parent->inode->iops->lookup(parent->inode, dname);
@@ -2944,7 +2974,7 @@ int vfs_mkfifo(const char *path, mode_t mode)
 	if (pr) { kfree(dir_path); return pr; }
 
 	mode_t cmode = (mode & 07777 & ~fs_umask_of((struct process *)p)) | S_IFIFO;
-	int r = parent->inode->iops->mknod(parent->inode, fname, cmode, 0);
+	int r = dir_dead(parent->inode) ? -ENOENT : parent->inode->iops->mknod(parent->inode, fname, cmode, 0);
 	if (r != 0) { kfree(dir_path); return r; }
 	vfs_inode_t *in = parent->inode->iops->lookup(parent->inode, fname);
 	if (in) vfs_dentry_create(parent, fname, in);
@@ -2978,7 +3008,7 @@ int vfs_mknod(const char *path, mode_t mode, dev_t dev)
 	int pr = vfs_check_perm(parent->inode, MAY_WRITE, task_fsuid(p), task_fsgid(p));
 	if (pr) { kfree(dir_path); return pr; }
 
-	int r = parent->inode->iops->mknod(parent->inode, fname, mode, dev);
+	int r = dir_dead(parent->inode) ? -ENOENT : parent->inode->iops->mknod(parent->inode, fname, mode, dev);
 	if (r != 0) { kfree(dir_path); return r; }
 	vfs_inode_t *in = parent->inode->iops->lookup(parent->inode, fname);
 	if (in) vfs_dentry_create(parent, fname, in);
@@ -3094,7 +3124,7 @@ int vfs_symlink(const char *target, const char *linkpath)
 
 	vfs_stat_t ls = {0};
 	if (vfs_lstat(linkpath, &ls) == 0) return -EEXIST;   /* filesystems report it as a bare -1 */
-	int sr = parent->inode->iops->symlink(parent->inode, fname, target);
+	int sr = dir_dead(parent->inode) ? -ENOENT : parent->inode->iops->symlink(parent->inode, fname, target);
 	if (sr) return sr < -1 ? sr : -5;
 
 	vfs_inode_t *in = parent->inode->iops->lookup(parent->inode, fname);
@@ -3277,7 +3307,7 @@ int vfs_rename(const char *old_path, const char *new_path)
 
 	if (!old_in->iops || !old_in->iops->rename) { ret = -ENOSYS; goto out; }
 
-	ret = old_in->iops->rename(old_in, old_name, new_in, new_name);
+	ret = dir_dead(new_in) ? -ENOENT : old_in->iops->rename(old_in, old_name, new_in, new_name);
 	if (ret == 0 && moving_dir) fs_rename_cwds(fs_root_of(task_current()), old_path, new_path);
 	if (ret == 0 && vfs_inotify_hook && vfs_inotify_users) {
 		uint32_t isdir = moving_dir ? IN_ISDIR : 0;
@@ -3534,6 +3564,7 @@ int vfs_link(const char *oldpath, const char *newpath)
 	 * of a read-only tree would turn it writable. */
 	if (old_mnt != dentry_mnt_root(nd)) return -EXDEV;
 
+	if (dir_dead(nd->inode)) return -ENOENT;
 	return nd->inode->iops->link(nd->inode, new_name, old_in);
 }
 

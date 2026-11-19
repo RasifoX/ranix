@@ -5,6 +5,7 @@
 /* A task's root, working directory and umask, shared between tasks made with
  * CLONE_FS and copied for the rest. See include/kernel/fs_struct.h. */
 #include <kernel/fs_struct.h>
+#include <kernel/vfs.h>
 #include <kernel/proc.h>
 #include <kernel/mm/heap.h>
 #include <kernel/lib/string.h>
@@ -48,7 +49,8 @@ fs_struct_t *fs_copy(fs_struct_t *old)
 	fs_struct_t *fs = fs_new();
 	if (!fs || !old) return fs;
 	fs->cwd   = fs_cwd_get(old);
-	fs->root  = old->root;      /* roots are kept dentries: no reference to take */
+	fs->root  = old->root;      /* held by old: one more holder */
+	vfs_root_dup(fs->root);
 	fs->umask = old->umask;
 	return fs;
 }
@@ -69,6 +71,7 @@ void fs_put(fs_struct_t *fs)
 	spin_unlock_irq(&fs->lock, f);
 	if (!last) return;
 	fs_path_put(fs->cwd);
+	vfs_root_put(fs->root);
 	kfree(fs);
 }
 
