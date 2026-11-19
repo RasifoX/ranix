@@ -142,6 +142,9 @@ typedef struct socket {
     uint32_t    rtx_next;       /* recovery has resent everything before this */
     uint64_t    persist_deadline; /* next zero-window probe */
     uint64_t    linger_deadline;  /* TIME_WAIT, or an orphan's FIN_WAIT2, ends */
+    uint64_t    delack_deadline;  /* a delayed ACK is owed by then (0: none owed) */
+    uint32_t    delack_bytes;     /* data taken in since the last ACK we sent */
+    uint32_t    rx_segs;          /* data segments taken in: the first few are ACKed at once */
 
     /* CUBIC state (RFC 8312); windows in bytes */
     uint32_t    cubic_wmax;     /* window just before the last reduction (W_max) */

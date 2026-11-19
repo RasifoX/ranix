@@ -24,6 +24,11 @@ void task_wake(process_t *p);
 #define TCP_RTO_MIN     (TIMER_HZ / 5)   /* 200ms floor */
 #define TCP_RTO_MAX     (60 * TIMER_HZ)  /* 60s ceiling */
 #define TCP_MSS        1460u  /* IPv4 on a 1500-byte MTU; a segment must fit one frame */
+/* Delayed ACK, as Linux: within 40 ms (TCP_DELACK_MIN), at once for the first
+ * 16 data segments of a connection (quick-ACK: the peer's slow start would
+ * wait on us) and whenever two full-sized segments are unanswered */
+#define TCP_DELACK_TICKS  ((TIMER_HZ * 40 + 999) / 1000)
+#define TCP_QUICKACKS     16u
 #define TCP_MSS6       1440u
 #define TCP_OPT_TS     12u    /* the timestamp option on every data segment */
 #define TCP_FIN_LINGER (30u * TIMER_HZ)  /* orphan in FIN_WAIT2: the peer may never close */
@@ -81,6 +86,7 @@ static int tcp_tx_seg(socket_t *s, uint8_t flags,
 {
     skb_t *skb = skb_alloc();
     if (!skb) return -ENOMEM;
+    if (flags & TCP_ACK) { s->delack_deadline = 0; s->delack_bytes = 0; }   /* this one carries it */
 
     /* copy payload */
     if (dlen) { memcpy(skb->data, data, dlen); skb->len = dlen; }
@@ -953,16 +959,27 @@ static void tcp_rx_data(socket_t *s, uint32_t seq, const uint8_t *data, uint16_t
         seq   = s->rcv_nxt;
     }
     uint32_t room = TCP_RCV_WND > s->rcv_buffered ? TCP_RCV_WND - s->rcv_buffered : 0;
+    int now = 1;   /* ACK at once: anything but plain in-order data that fit */
     if (seq == s->rcv_nxt) {
         if (len > room) len = (uint16_t)room;
         uint16_t n = (uint16_t)sock_tcp_deliver(s, data, len);
         s->rcv_nxt += n;
         s->rcv_refused = n < len;
+        int had_ooo = s->ooo_head != NULL;
         if (!s->rcv_refused) tcp_ooo_drain(s);
+        now = !n || s->rcv_refused || had_ooo;
+        s->delack_bytes += n;
     } else if (len && (seq - s->rcv_nxt) + len <= TCP_RCV_WND) {
         tcp_ooo_insert(s, seq, data, len);
     }
-    tcp_tx_seg(s, TCP_ACK, s->snd_nxt, s->rcv_nxt, NULL, 0);
+    /* Delayed ACK (RFC 1122 4.2.3.2, RFC 5681 4.2; Linux tcp_ack_snd_check): an
+     * answer the application sends soon carries the ACK, one segment instead of
+     * two each way */
+    uint32_t mss = s->domain == AF_INET6 ? TCP_MSS6 : TCP_MSS;
+    if (now || ++s->rx_segs <= TCP_QUICKACKS || s->delack_bytes >= 2 * mss)
+        tcp_tx_seg(s, TCP_ACK, s->snd_nxt, s->rcv_nxt, NULL, 0);
+    else if (!s->delack_deadline)
+        s->delack_deadline = kernel_ticks + TCP_DELACK_TICKS;
 }
 
 /* A segment for no connection: a SYN to a listener opens one (SYN-ACK sent,
@@ -1449,7 +1466,8 @@ static int tcp_timer_due(const socket_t *s, uint64_t now)
     return (s->orphan && s->tcp_state == TCP_CLOSED) ||
            (s->retx_deadline && now >= s->retx_deadline) ||
            (s->persist_deadline && now >= s->persist_deadline) ||
-           (s->linger_deadline && now >= s->linger_deadline);
+           (s->linger_deadline && now >= s->linger_deadline) ||
+           (s->delack_deadline && now >= s->delack_deadline);
 }
 
 void tcp_tick(void)
@@ -1481,6 +1499,8 @@ void tcp_tick(void)
             tcp_closed(s, 0);
         if (s->persist_deadline && kernel_ticks >= s->persist_deadline)
             tcp_persist(s);
+        if (s->delack_deadline && kernel_ticks >= s->delack_deadline && s->tcp_state != TCP_CLOSED)
+            tcp_tx_seg(s, TCP_ACK, s->snd_nxt, s->rcv_nxt, NULL, 0);
         if (!s->retx_deadline || kernel_ticks < s->retx_deadline) {
             spin_unlock_irq(&tcp_lock, tl);
             sock_put(s);
