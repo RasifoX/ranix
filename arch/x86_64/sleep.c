@@ -450,3 +450,5 @@ void arch_sleep_init(void)
 	 * faulted there */
 	probe();
 }
+
+int arch_has_sleep(void) { return 1; }

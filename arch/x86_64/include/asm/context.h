@@ -48,6 +48,14 @@ typedef struct {
 #define CTX_SYSCALL_IP(ctx)     ((ctx)->rip)   /* just past the syscall instruction */
 /* the return register as the call was made (Linux syscall_rollback): rax held the number */
 #define CTX_SYSCALL_ROLLBACK(nr, arg0)  (nr)
+#define ARCH_SYSCALL_INSN_LEN  2               /* syscall: 0f 05 */
+
+/* where a saved context was: program counter, stack, frame pointer, and
+ * whether it was running in user mode */
+#define CTX_PC(ctx)         ((ctx)->rip)
+#define CTX_SP(ctx)         ((ctx)->rsp)
+#define CTX_FP(ctx)         ((ctx)->rbp)
+#define CTX_FROM_USER(ctx)  (((ctx)->cs & 3) == 3)
 
 /* x86_64 syscall numbers */
 /* Linux syscall numbers (sorted by number; the dispatch in syscall.c
@@ -346,5 +354,19 @@ typedef struct {
 #define SYS_ARCH_IO_URING_SETUP    425
 #define SYS_ARCH_IO_URING_ENTER    426
 #define SYS_ARCH_IO_URING_REGISTER 427
+
+/* Legacy calls this ABI still has, for kernel/asess.c's allow table: A(name)
+ * allows a call, gate marks one whose arguments are checked */
+#define ARCH_ASESS_LEGACY(A, gate) \
+	A(OPEN), A(CREAT), A(STAT), A(LSTAT), A(ACCESS), A(READLINK), A(MKDIR), A(RMDIR), \
+	A(UNLINK), A(RENAME), A(LINK), A(SYMLINK), A(CHMOD), A(CHOWN), A(LCHOWN), A(TRUNCATE), \
+	A(PIPE), A(DUP2), A(POLL), A(SELECT), A(EPOLL_CREATE), A(EPOLL_WAIT), A(EVENTFD), \
+	A(PAUSE), A(ALARM), A(FORK), A(GETPGRP), A(ARCH_PRCTL), A(TIME_SYSCALL), \
+	[SYS_ARCH_MKNOD] = gate,
+#define ARCH_SYS_MKNOD_OR_NONE  SYS_ARCH_MKNOD
+
+/* clone(2) argument order (x86_64: clone(flags, stack, ptid, ctid, tls)) */
+#define ARCH_CLONE_ARG_TLS   4
+#define ARCH_CLONE_ARG_CTID  3
 
 #endif

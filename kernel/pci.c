@@ -5,49 +5,36 @@
 #include <kernel/pci.h>
 #include <kernel/kprintf.h>
 
-#define PCI_ADDR 0xCF8
-#define PCI_DATA 0xCFC
-
-#if defined(__x86_64__)
-#include <asm/io.h>
-
-static uint32_t pci_addr(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg)
-{
-	return 0x80000000u | ((uint32_t)bus << 16) | ((uint32_t)(dev & 0x1F) << 11)
-	     | ((uint32_t)(fn & 0x07) << 8) | (reg & 0xFC);
-}
-
+/* Configuration space as the platform reaches it (port I/O on a PC, ECAM
+ * elsewhere): arch_pci_cfg_* in the arch or board code, the no-PCI answers of
+ * kernel/optional.c without one. Everything below is the same on every one. */
 uint32_t pci_read32(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg)
 {
-	outl(PCI_ADDR, pci_addr(bus, dev, fn, reg));
-	return inl(PCI_DATA);
+	return arch_pci_cfg_read32(bus, dev, fn, reg);
 }
 
 uint16_t pci_read16(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg)
 {
-	outl(PCI_ADDR, pci_addr(bus, dev, fn, reg));
-	return (uint16_t)(inl(PCI_DATA) >> ((reg & 2) * 8));
+	return (uint16_t)(arch_pci_cfg_read32(bus, dev, fn, reg) >> ((reg & 2) * 8));
 }
 
 void pci_write32(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg, uint32_t v)
 {
-	outl(PCI_ADDR, pci_addr(bus, dev, fn, reg));
-	outl(PCI_DATA, v);
+	arch_pci_cfg_write32(bus, dev, fn, reg, v);
 }
 
 void pci_write16(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg, uint16_t v)
 {
-	outl(PCI_ADDR, pci_addr(bus, dev, fn, reg));
-	uint32_t cur = inl(PCI_DATA);
+	uint32_t cur = arch_pci_cfg_read32(bus, dev, fn, reg);
 	int shift = (reg & 2) * 8;
 	cur = (cur & ~(0xFFFFu << shift)) | ((uint32_t)v << shift);
-	outl(PCI_DATA, cur);
+	arch_pci_cfg_write32(bus, dev, fn, reg, cur);
 }
 
+/* a byte alone: the neighbours may be write-1-to-clear */
 void pci_write8(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg, uint8_t v)
 {
-	outl(PCI_ADDR, pci_addr(bus, dev, fn, reg));
-	outb((uint16_t)(PCI_DATA + (reg & 3)), v);
+	arch_pci_cfg_write8(bus, dev, fn, reg, v);
 }
 
 int pci_find(uint16_t vendor, uint16_t device, uint8_t *rbus, uint8_t *rdev, uint8_t *rfn)
@@ -144,18 +131,3 @@ uint8_t pci_find_cap(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t cap_id)
 	return 0;
 }
 
-#else
-
-uint32_t pci_read32(uint8_t b, uint8_t d, uint8_t f, uint8_t r) { (void)b;(void)d;(void)f;(void)r; return 0xFFFFFFFF; }
-int      pci_cap_ids(uint8_t b, uint8_t d, uint8_t f, uint8_t *ids, int m) { (void)b;(void)d;(void)f;(void)ids;(void)m; return 0; }
-uint8_t  pci_find_cap(uint8_t b, uint8_t d, uint8_t f, uint8_t c) { (void)b;(void)d;(void)f;(void)c; return 0; }
-uint16_t pci_read16(uint8_t b, uint8_t d, uint8_t f, uint8_t r) { (void)b;(void)d;(void)f;(void)r; return 0xFFFF; }
-void pci_write32(uint8_t b, uint8_t d, uint8_t f, uint8_t r, uint32_t v) { (void)b;(void)d;(void)f;(void)r;(void)v; }
-void pci_write16(uint8_t b, uint8_t d, uint8_t f, uint8_t r, uint16_t v) { (void)b;(void)d;(void)f;(void)r;(void)v; }
-void pci_write8(uint8_t b, uint8_t d, uint8_t f, uint8_t r, uint8_t v) { (void)b;(void)d;(void)f;(void)r;(void)v; }
-int pci_find(uint16_t v, uint16_t d, uint8_t *rb, uint8_t *rd, uint8_t *rf) { (void)v;(void)d;(void)rb;(void)rd;(void)rf; return -1; }
-int pci_find_nth(uint16_t v, uint16_t d, int n, uint8_t *rb, uint8_t *rd, uint8_t *rf) { (void)v;(void)d;(void)n;(void)rb;(void)rd;(void)rf; return -1; }
-int pci_find_class(uint8_t c, uint8_t s, uint8_t p, uint8_t *rb, uint8_t *rd, uint8_t *rf) { (void)c;(void)s;(void)p;(void)rb;(void)rd;(void)rf; return -1; }
-int pci_find_class_nth(uint8_t c, uint8_t s, uint8_t p, int n, uint8_t *rb, uint8_t *rd, uint8_t *rf) { (void)c;(void)s;(void)p;(void)n;(void)rb;(void)rd;(void)rf; return -1; }
-
-#endif

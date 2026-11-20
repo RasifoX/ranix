@@ -12,54 +12,12 @@
 
 
 /* User copy whose faulting access exits through __ex_table, so a bad user
- * address returns the count not copied instead of panicking. It was a byte loop:
- * every read, write and exec paid ~1 ns a byte (4 KB pread 3.7x Linux).
- * x86_64: rep movsb (ERMS); on a fault rcx is still the bytes left.
- * aarch64: 8 bytes at a time while 8 are left; an 8-byte access that faults
- * (it may straddle into an unmapped page) falls back to bytes, so the count
- * left stays exact. */
+ * address returns the count not copied instead of panicking (arch_copy_user,
+ * asm/arch.h). */
 static unsigned long __copy_user(void *dst, const void *src, unsigned long n)
 {
 	uaccess_begin();
-#if defined(__x86_64__)
-	__asm__ volatile(
-	".Lcu_rep%=:\n"
-	"	rep movsb\n"
-	".Lcu_out%=:\n"
-	_ASM_EXTABLE(".Lcu_rep%=", ".Lcu_out%=")
-	: "+c"(n), "+S"(src), "+D"(dst)
-	:: "memory");
-#else
-	__asm__ volatile(
-	".Lcu_w%=:\n"
-	"	cmp	%[n], #8\n"
-	"	b.lo	.Lcu_loop%=\n"
-	".Lcu_wld%=:\n"
-	"	ldr	x8, [%[src]]\n"
-	".Lcu_wst%=:\n"
-	"	str	x8, [%[dst]]\n"
-	"	add	%[src], %[src], #8\n"
-	"	add	%[dst], %[dst], #8\n"
-	"	sub	%[n], %[n], #8\n"
-	"	b	.Lcu_w%=\n"
-	".Lcu_loop%=:\n"
-	"	cbz	%[n], .Lcu_out%=\n"
-	".Lcu_ld%=:\n"
-	"	ldrb	w8, [%[src]]\n"
-	".Lcu_st%=:\n"
-	"	strb	w8, [%[dst]]\n"
-	"	add	%[src], %[src], #1\n"
-	"	add	%[dst], %[dst], #1\n"
-	"	sub	%[n], %[n], #1\n"
-	"	b	.Lcu_loop%=\n"
-	".Lcu_out%=:\n"
-	_ASM_EXTABLE(".Lcu_wld%=", ".Lcu_loop%=")
-	_ASM_EXTABLE(".Lcu_wst%=", ".Lcu_loop%=")
-	_ASM_EXTABLE(".Lcu_ld%=", ".Lcu_out%=")
-	_ASM_EXTABLE(".Lcu_st%=", ".Lcu_out%=")
-	: [n] "+r"(n), [src] "+r"(src), [dst] "+r"(dst)
-	:: "x8", "memory", "cc");
-#endif
+	n = arch_copy_user(dst, src, n);
 	uaccess_end();
 	return n;
 }
@@ -158,15 +116,7 @@ long strncpy_from_user(char *dst, const char *src, size_t n)
 
 void *memcpy(void *dst, const void *src, size_t n)
 {
-#if defined(__x86_64__)
-    /* ERMS: one rep movsb beats the loops below from ~64 bytes, aligned or not
-     * (the unaligned path was a byte loop) */
-    if (n >= 64) {
-        void *d0 = dst;
-        __asm__ volatile("rep movsb" : "+D"(dst), "+S"(src), "+c"(n) :: "memory");
-        return d0;
-    }
-#endif
+    if (arch_memcpy_fast(dst, src, n)) return dst;
     unsigned char       *d = (unsigned char *)dst;
     const unsigned char *s = (const unsigned char *)src;
 
@@ -193,7 +143,7 @@ void *memmove(void *dst, const void *src, size_t n)
     const unsigned char *s = (const unsigned char *)src;
 
     if (d < s) {
-        if ((size_t)(s - d) >= n) return memcpy(dst, src, n);   /* apart: rep movsb may run out of order */
+        if ((size_t)(s - d) >= n) return memcpy(dst, src, n);   /* apart: an arch fast copy may run out of order */
         while (n--) *d++ = *s++;
     } else if (d > s) {
         d += n;
@@ -206,13 +156,7 @@ void *memmove(void *dst, const void *src, size_t n)
 
 void *memset(void *dst, int c, size_t n)
 {
-#if defined(__x86_64__)
-    if (n >= 64) {
-        void *d0 = dst;
-        __asm__ volatile("rep stosb" : "+D"(dst), "+c"(n) : "a"(c) : "memory");
-        return d0;
-    }
-#endif
+    if (arch_memset_fast(dst, c, n)) return dst;
     unsigned char *d = (unsigned char *)dst;
     unsigned char  v = (unsigned char)c;
 

@@ -28,24 +28,45 @@
 #define S_ISFIFO(m) (((m) & 0xF000) == S_IFIFO)
 #define S_ISLNK(m)  (((m) & 0xF000) == S_IFLNK)
 
+/* open(2) flags: the arch's ABI values (asm/fcntl.h) where they differ from
+ * the generic ones below (Linux asm-generic/fcntl.h) */
+#include <asm/fcntl.h>
+#ifndef O_RDONLY
 #define O_RDONLY    0x0
+#endif
+#ifndef O_WRONLY
 #define O_WRONLY    0x1
+#endif
+#ifndef O_RDWR
 #define O_RDWR      0x2
+#endif
+#ifndef O_CREAT
 #define O_CREAT     0x40
+#endif
+#ifndef O_EXCL
 #define O_EXCL      0x80
+#endif
+#ifndef O_NOCTTY
 #define O_NOCTTY    0x100
+#endif
+#ifndef O_TRUNC
 #define O_TRUNC     0x200
+#endif
+#ifndef O_APPEND
 #define O_APPEND    0x400
+#endif
+#ifndef O_NONBLOCK
 #define O_NONBLOCK  0x800
-/* O_DIRECTORY/O_NOFOLLOW differ between the x86_64 and the generic (aarch64) ABI */
-#if defined(__x86_64__)
-#define O_DIRECTORY 0x10000
-#define O_NOFOLLOW  0x20000
-#else
+#endif
+#ifndef O_DIRECTORY
 #define O_DIRECTORY 0x4000
+#endif
+#ifndef O_NOFOLLOW
 #define O_NOFOLLOW  0x8000
 #endif
+#ifndef O_CLOEXEC
 #define O_CLOEXEC   0x80000
+#endif
 
 /* *at() flags — arch-generic in the Linux uapi (asm-generic/fcntl.h) */
 #define AT_FDCWD            (-100)

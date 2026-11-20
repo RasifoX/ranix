@@ -44,6 +44,14 @@ typedef struct {
 #define CTX_SYSCALL_IP(ctx)     ((ctx)->elr)   /* just past the svc instruction */
 /* the return register as the call was made (Linux syscall_rollback): x0 held arg0 */
 #define CTX_SYSCALL_ROLLBACK(nr, arg0)  (arg0)
+#define ARCH_SYSCALL_INSN_LEN  4               /* svc #0 */
+
+/* where a saved context was: program counter, stack, frame pointer, and
+ * whether it was running in user mode (EL0t) */
+#define CTX_PC(ctx)         ((ctx)->elr)
+#define CTX_SP(ctx)         ((ctx)->sp)
+#define CTX_FP(ctx)         ((ctx)->regs[29])
+#define CTX_FROM_USER(ctx)  (((ctx)->spsr & 0xF) == 0)
 
 /* aarch64 syscall numbers */
 /* Linux syscall numbers (sorted by number; the dispatch in syscall.c
@@ -306,5 +314,14 @@ typedef struct {
 #define SYS_ARCH_IO_URING_ENTER    426
 #define SYS_ARCH_IO_URING_REGISTER 427
 #define SYS_ARCH_FORK              1079 /* not a real AArch64 syscall; clone handles it */
+
+/* The generic ABI has none of the legacy calls (kernel/asess.c's allow table);
+ * -1 is a number no call has */
+#define ARCH_ASESS_LEGACY(A, gate)
+#define ARCH_SYS_MKNOD_OR_NONE  (-1)
+
+/* clone(2) argument order (generic: clone(flags, stack, ptid, tls, ctid)) */
+#define ARCH_CLONE_ARG_TLS   3
+#define ARCH_CLONE_ARG_CTID  4
 
 #endif

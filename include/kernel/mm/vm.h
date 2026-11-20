@@ -15,7 +15,7 @@
 #define VM_USER   (1 << 3)
 #define VM_NOCACHE (1 << 4)
 #define VM_DEVICE  (1 << 5)
-#define VM_WC      (1 << 12)   /* write-combining: x86 only, else as VM_NOCACHE */
+#define VM_WC      (1 << 12)   /* write-combining: each arch maps its nearest (x86 PAT WC, aarch64 Normal-NC) */
 #define VM_NOFREE  (1 << 6)   /* kernel-shared page (vDSO/vvar, rings): unmap, never free */
 
 #define HUGE_PAGE_SIZE  (2UL * 1024 * 1024)

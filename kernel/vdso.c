@@ -19,7 +19,7 @@
 #include "vdso_image.h"   /* generated: vdso_image[], vdso_image_len */
 #include <kernel/time.h>
 #include <kernel/lib/string.h>
-#include <asm/cpu.h>
+#include <kernel/hal.h>
 #include <kernel/vdso.h>
 #include <kernel/sleep.h>
 
@@ -62,22 +62,13 @@ void vdso_init(void)
 		if (n < PAGE_SIZE) memset(dst + n, 0, PAGE_SIZE - n);
 	}
 
-#if defined(__aarch64__)
-	/* cntvct is user-readable (EL0 access enabled at cpu init): give the vDSO a
-	 * mult/shift so delta_ns = (delta_cnt * mult) >> shift. */
-	uint64_t frq;
-	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
-	if (frq) { cnt_shift = 20; cnt_mult = (uint32_t)((1000000000ULL << 20) / frq); cnt_valid = 1; }
-#else
-	/* x86: the TSC when it can be trusted, else the per-tick base. */
-	tsc_calibrate();
-	/* the wall clock was set against the clock monotonic time had then, which may
-	 * have been the tick before the counters were up: set it again against this one */
-	rtc_init();
-	cnt_shift = 28;
-	cnt_mult = (uint32_t)tsc_mult;
-	cnt_valid = tsc_mult != 0;
-#endif
+	/* the arch's user-readable counter, when it has one it trusts: the vDSO
+	 * turns a count delta into ns as (delta * mult) >> shift */
+	{
+		uint32_t m = 0, sh = 0;
+		cnt_valid = arch_vdso_counter(&m, &sh) == 0;
+		cnt_mult = m; cnt_shift = sh;
+	}
 
 	vdso_update();
 	tick_register(vdso_update);
@@ -94,16 +85,7 @@ void vdso_map(vm_space_t *vm)
 		       VM_USER | VM_READ | VM_EXEC | VM_NOFREE);
 }
 
-static inline uint64_t hw_counter(void)
-{
-#if defined(__aarch64__)
-	uint64_t c; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(c)); return c;
-#else
-	uint32_t lo, hi;
-	__asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
-	return (uint64_t)hi << 32 | lo;
-#endif
-}
+static inline uint64_t hw_counter(void) { return arch_counter(); }
 
 /* Push a fresh vvar immediately — called when the kernel steps the clock
  * (settimeofday/clock_settime/adjtimex) or a time namespace offset is set, so
@@ -133,14 +115,13 @@ static void vdso_refresh(void)
 	uint64_t f = spin_lock_irq(&vdso_lock);
 	uint64_t cnt = hw_counter();
 	int64_t ms, mn, rs, rn;
-#if defined(__x86_64__)
-	/* the base count and the clock from the same TSC read: read again, anything
-	 * between the two (an SMI, ~16 us) stayed in this whole period's clock */
-	uint64_t ns = cnt_valid ? tsc_ns_at(cnt) : 0;
+	/* the base count and the clock from the same counter read where the arch
+	 * can say what the clock was at that count: read again, anything between
+	 * the two (an SMI, ~16 us) stayed in this whole period's clock */
+	uint64_t ns = cnt_valid ? arch_counter_ns(cnt) : 0;
 	if (ns)
 		ranix_times_at(ns, &ms, &mn, &rs, &rn);
 	else
-#endif
 	{
 		ranix_monotime(&ms, &mn);
 		ranix_walltime(&rs, &rn);

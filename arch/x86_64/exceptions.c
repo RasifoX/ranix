@@ -224,3 +224,40 @@ void prof_init(void)
 {
 	devfs_register_device("prof", S_IFCHR | 0600, 0x0F05, &prof_fops);
 }
+
+/* ── panic screen: what a fault looks like here ─────────────────────────── */
+static uint64_t panic_cr2, panic_cr3;
+
+void arch_panic_snapshot(void)
+{
+	__asm__ volatile("mov %%cr2,%0" : "=r"(panic_cr2));
+	__asm__ volatile("mov %%cr3,%0" : "=r"(panic_cr3));
+}
+
+/* Page fault: what kind of access, at which address, from which mode. */
+void arch_panic_fault(arch_context_t *ctx, uint64_t sp, int compact, int tiny)
+{
+    uint64_t cr2 = panic_cr2;
+    if (ctx && ctx->vector == 14) {
+        kprintf("  fault   %s %s at 0x%016lx in %s mode\n",
+                (ctx->error_code & 2)  ? "write" : (ctx->error_code & 16 ? "exec" : "read"),
+                (ctx->error_code & 1)  ? "(protection)" : "(not present)",
+                cr2, (ctx->error_code & 4) ? "user" : "kernel");
+        panic_fault_detail(cr2, sp, (ctx->error_code & 2) != 0,
+                           (ctx->error_code & 1) != 0, (ctx->error_code & 16) != 0,
+                           compact, tiny);
+    }
+}
+
+void arch_panic_registers(arch_context_t *ctx, int tiny)
+{
+    uint64_t cr2 = panic_cr2, cr3 = panic_cr3;
+    kprintf("    RIP %016lx RSP %016lx RFL %08lx CS %lx ERR %lx\n", ctx->rip, ctx->rsp, ctx->rflags, ctx->cs, ctx->error_code);
+    if (!tiny) {
+        kprintf("    RAX %016lx RBX %016lx RCX %016lx RDX %016lx\n", ctx->rax, ctx->rbx, ctx->rcx, ctx->rdx);
+        kprintf("    RSI %016lx RDI %016lx RBP %016lx\n", ctx->rsi, ctx->rdi, ctx->rbp);
+        kprintf("    R8  %016lx R9  %016lx R10 %016lx R11 %016lx\n", ctx->r8, ctx->r9, ctx->r10, ctx->r11);
+        kprintf("    R12 %016lx R13 %016lx R14 %016lx R15 %016lx\n", ctx->r12, ctx->r13, ctx->r14, ctx->r15);
+        kprintf("    CR2 %016lx CR3 %016lx\n", cr2, cr3);
+    }
+}

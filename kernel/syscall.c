@@ -42,6 +42,8 @@
 #include <kernel/net/netfilter.h>
 #include <kernel/io_uring.h>
 #include <kernel/asess.h>
+#include <asm/syscall_legacy.h>
+#include <kernel/sigframe.h>
 #include <kernel/config.h>
 #include <kernel/time.h>
 #include <kernel/fs/ramfs.h>
@@ -66,52 +68,8 @@
 #define PROT_WRITE 0x2
 #define PROT_EXEC  0x4
 
-/* stat struct (kernel ABI) — layout differs between x86_64 and aarch64 */
-#if defined(__x86_64__)
-typedef struct {
-	uint64_t st_dev;
-	uint64_t st_ino;
-	uint64_t st_nlink;   /* x86_64: nlink (8B) before mode */
-	uint32_t st_mode;
-	uint32_t st_uid;
-	uint32_t st_gid;
-	uint32_t __pad0;
-	uint64_t st_rdev;
-	int64_t  st_size;
-	int64_t  st_blksize;
-	int64_t  st_blocks;
-	int64_t  st_atime_sec;
-	uint64_t st_atime_nsec;
-	int64_t  st_mtime_sec;
-	uint64_t st_mtime_nsec;
-	int64_t  st_ctime_sec;
-	uint64_t st_ctime_nsec;
-	uint64_t __unused[3];
-} linux_stat_t;
-#else /* aarch64: mode (4B) before nlink (4B), extra pad after rdev */
-typedef struct {
-	uint64_t st_dev;
-	uint64_t st_ino;
-	uint32_t st_mode;    /* aarch64: mode before nlink */
-	uint32_t st_nlink;
-	uint32_t st_uid;
-	uint32_t st_gid;
-	uint64_t st_rdev;
-	uint64_t __pad1;
-	int64_t  st_size;
-	int32_t  st_blksize;
-	int32_t  __pad2;
-	int64_t  st_blocks;
-	int64_t  st_atime_sec;
-	uint64_t st_atime_nsec;
-	int64_t  st_mtime_sec;
-	uint64_t st_mtime_nsec;
-	int64_t  st_ctime_sec;
-	uint64_t st_ctime_nsec;
-	uint32_t __unused4;
-	uint32_t __unused5;
-} linux_stat_t;
-#endif
+/* stat struct (kernel ABI): each arch's own layout */
+#include <asm/stat.h>
 
 typedef struct {
 	void  *iov_base;
@@ -338,11 +296,7 @@ static int syscall_restartable(long n)
 struct seccomp_data { uint32_t nr; uint32_t arch; uint64_t instruction_pointer; uint64_t args[6]; };
 _Static_assert(sizeof(struct seccomp_data) == SECCOMP_DATA_SIZE, "seccomp_check bounds loads by this");
 
-#if defined(__aarch64__)
-#define SECCOMP_AUDIT_ARCH 0xc00000b7u   /* AUDIT_ARCH_AARCH64 */
-#else
-#define SECCOMP_AUDIT_ARCH 0xc000003eu   /* AUDIT_ARCH_X86_64 */
-#endif
+#define SECCOMP_AUDIT_ARCH ARCH_AUDIT_ARCH   /* seccomp_data.arch: this ABI's AUDIT_ARCH_* */
 
 static long seccomp_action(uint32_t r)
 {
@@ -539,9 +493,7 @@ static int syscall_takes_fd0(long n)
 	case SYS_ARCH_SPLICE: case SYS_ARCH_COPY_FILE_RANGE: case SYS_ARCH_FALLOCATE:
 	case SYS_ARCH_IO_URING_ENTER: case SYS_ARCH_IO_URING_REGISTER:
 	case SYS_ARCH_PIDFD_SEND_SIGNAL: case SYS_ARCH_SETNS:
-#if defined(__x86_64__)
-	case SYS_ARCH_EPOLL_WAIT:
-#endif
+	ARCH_SYSCALL_LEGACY_FD_CASES
 		return 1;
 	default:
 		return 0;
@@ -555,10 +507,13 @@ int slowsys_on = -1;
 uint64_t slowsys_ns(void) { int64_t s, ns; mono_time(&s, &ns); return (uint64_t)(s * 1000000000LL + ns); }
 static int slowsys_waits(long n)
 {
-#if defined(__x86_64__)
-	switch (n) { case 7: case 23: case 34: case 35: case 61: case 202: case 230: case 232:
-	case 247: case 270: case 271: case 281: case 441: return 1; }
-#endif
+	switch (n) {
+	case SYS_ARCH_NANOSLEEP: case SYS_ARCH_CLOCK_NANOSLEEP: case SYS_ARCH_WAIT4:
+	case SYS_ARCH_WAITID: case SYS_ARCH_FUTEX: case SYS_ARCH_PSELECT6: case SYS_ARCH_PPOLL:
+	case SYS_ARCH_EPOLL_PWAIT: case SYS_ARCH_EPOLL_PWAIT2:
+	ARCH_SYSCALL_LEGACY_WAIT_CASES
+		return 1;
+	}
 	return 0;
 }
 
@@ -623,11 +578,7 @@ static long syscall_clone(const long *a)
 	 * fault in ring 0 on a non-canonical address */
 	if (!access_ok((void *)a[1], 0)) return -EINVAL;
 	if ((flags & CLONE_SETTLS) &&
-#if defined(__aarch64__)
-	    !access_ok((void *)a[3], 0)
-#else
-	    !access_ok((void *)a[4], 0)
-#endif
+	    !access_ok((void *)a[ARCH_CLONE_ARG_TLS], 0)
 	   ) return -EPERM;
 	if (flags & CLONE_VFORK)
 		return sys_vfork((uint64_t)a[1], flags);   /* a[1] = child stack, if any */
@@ -640,13 +591,8 @@ static long syscall_clone(const long *a)
 		/* ABI: x86_64 clone(flags,newsp,ptid,ctid,tls)
 		 *            aarch64 clone(flags,newsp,ptid,tls,ctid) */
 		uint32_t *ptid  = (flags & CLONE_PTID)   ? (uint32_t*)a[2] : NULL;
-#if defined(__aarch64__)
-		uint64_t tls    = (flags & CLONE_SETTLS) ? (uint64_t)a[3] : 0;
-		uint32_t *ctid_arg = (uint32_t*)a[4];
-#else
-		uint32_t *ctid_arg = (uint32_t*)a[3];
-		uint64_t tls    = (flags & CLONE_SETTLS) ? (uint64_t)a[4] : 0;
-#endif
+		uint64_t tls    = (flags & CLONE_SETTLS) ? (uint64_t)a[ARCH_CLONE_ARG_TLS] : 0;
+		uint32_t *ctid_arg = (uint32_t*)a[ARCH_CLONE_ARG_CTID];
 		/* CLEARTID: clear+wake on exit (don't touch at creation).
 		 * SETTID: write the tid into *ctid at creation. These are
 		 * distinct flags sharing the one ctid argument. */
@@ -654,11 +600,7 @@ static long syscall_clone(const long *a)
 		uint32_t *set_tid   = (flags & CLONE_CSETTID) ? ctid_arg : NULL;
 		return (long)proc_clone_thread_ex(newsp, tls, clear_tid, ptid, set_tid, (flags & CLONE_THREAD) ? 0 : (int)((flags & 0xC00) | 1), (flags & CLONE_FS) != 0);
 	}
-#if defined(__aarch64__)
-	uint32_t *ctid = (flags & CLONE_CSETTID) ? (uint32_t *)a[4] : NULL;
-#else
-	uint32_t *ctid = (flags & CLONE_CSETTID) ? (uint32_t *)a[3] : NULL;
-#endif
+	uint32_t *ctid = (flags & CLONE_CSETTID) ? (uint32_t *)a[ARCH_CLONE_ARG_CTID] : NULL;
 	return (long)proc_fork_settid(flags, (uint64_t)a[1], ctid);   /* its own stack, if it gave one */
 }
 
@@ -719,17 +661,11 @@ static int syscall_files(long n, const long *a, long *ret)
 	case SYS_ARCH_DUP3:    *ret = sys_dup3((int)a[0], (int)a[1], (int)a[2]); break;
 	case SYS_ARCH_FCNTL:   *ret = sys_fcntl((int)a[0], (int)a[1], (uint64_t)a[2]); break;
 	case SYS_ARCH_PIPE2:   *ret = sys_pipe2((int*)a[0], (int)a[1]); break;
-#if defined(__x86_64__)
-	case SYS_ARCH_PIPE:    *ret = sys_pipe2((int*)a[0], 0); break;
-#endif
 	case SYS_ARCH_EPOLL_CREATE1: *ret = sys_epoll_create1((int)a[0]); break;
 	case SYS_ARCH_EPOLL_CTL:     *ret = sys_epoll_ctl((int)a[0], (int)a[1], (int)a[2], (linux_epoll_event_t*)a[3]); break;
 	case SYS_ARCH_EPOLL_PWAIT:   *ret = sys_epoll_pwait((int)a[0], (linux_epoll_event_t*)a[1], (int)a[2], (int)a[3], (void*)a[4]); break;
 	case SYS_ARCH_EPOLL_PWAIT2:  *ret = sys_epoll_pwait2((int)a[0], (linux_epoll_event_t*)a[1], (int)a[2], (const linux_timespec_t*)a[3], (void*)a[4]); break;
 	/* ── open / stat ─────────────────────────────────────── */
-#if defined(__x86_64__)
-	case SYS_ARCH_OPEN:       *ret = sys_open((const char*)a[0], (int)a[1], (mode_t)a[2]); break;
-#endif
 	case SYS_ARCH_OPENAT:     *ret = sys_openat((int)a[0], (const char*)a[1], (int)a[2], (mode_t)a[3]); break;
 	case SYS_ARCH_FSTAT:      *ret = sys_fstat((int)a[0], (linux_stat_t*)a[1]); break;
 	case SYS_ARCH_NEWFSTATAT: *ret = sys_newfstatat((int)a[0], (const char*)a[1], (linux_stat_t*)a[2], (int)a[3]); break;
@@ -755,27 +691,6 @@ static int syscall_files(long n, const long *a, long *ret)
 	/* ── poll / select ───────────────────────────────────── */
 	case SYS_ARCH_PSELECT6: *ret = sys_pselect6((int)a[0], (uint64_t*)a[1], (uint64_t*)a[2], (uint64_t*)a[3], (linux_timespec_t*)a[4], (void*)a[5]); break;
 	case SYS_ARCH_PPOLL:    *ret = sys_ppoll((linux_pollfd_t*)a[0], (uint64_t)a[1], (linux_timespec_t*)a[2], (void*)a[3]); break;
-#if defined(__x86_64__)
-	case SYS_ARCH_STAT:    *ret = sys_stat_path((const char*)a[0], (linux_stat_t*)a[1]); break;
-	case SYS_ARCH_LSTAT:   *ret = sys_lstat_path((const char*)a[0], (linux_stat_t*)a[1]); break;
-	case SYS_ARCH_ACCESS:  *ret = sys_access((const char*)a[0], (int)a[1]); break;
-	case SYS_ARCH_SELECT:  *ret = sys_select((int)a[0], (uint64_t*)a[1], (uint64_t*)a[2], (uint64_t*)a[3], (linux_timeval_t*)a[4]); break;
-	case SYS_ARCH_POLL:    *ret = sys_poll((linux_pollfd_t*)a[0], (uint64_t)a[1], (int)a[2]); break;
-	case SYS_ARCH_DUP2:    *ret = sys_dup2((int)a[0], (int)a[1]); break;
-	case SYS_ARCH_MKDIR:   *ret = sys_mkdir((const char*)a[0], (mode_t)a[1]); break;
-	case SYS_ARCH_RMDIR:   *ret = sys_rmdir((const char*)a[0]); break;
-	case SYS_ARCH_UNLINK:  *ret = sys_unlink((const char*)a[0]); break;
-	case SYS_ARCH_LINK:    *ret = sys_linkat(AT_FDCWD, (const char*)a[0], AT_FDCWD, (const char*)a[1], 0); break;
-	case SYS_ARCH_SYMLINK: *ret = sys_symlink((const char*)a[0], (const char*)a[1]); break;
-	case SYS_ARCH_READLINK: *ret = sys_readlinkat_vfs(AT_FDCWD, (const char*)a[0], (char*)a[1], (size_t)a[2]); break;
-	case SYS_ARCH_RENAME:  *ret = sys_rename((const char*)a[0], (const char*)a[1]); break;
-	case SYS_ARCH_CHMOD:   *ret = sys_chmod((const char*)a[0], (mode_t)a[1]); break;
-	case SYS_ARCH_CHOWN:   *ret = sys_chown((const char*)a[0], (uid_t)a[1], (gid_t)a[2]); break;
-	case SYS_ARCH_TRUNCATE: *ret = sys_truncate((const char*)a[0], (off_t)a[1]); break;
-	case SYS_ARCH_ARCH_PRCTL: *ret = sys_arch_prctl((int)a[0], (uint64_t)a[1]); break;
-	case SYS_ARCH_EPOLL_CREATE: *ret = (int)a[0] <= 0 ? -EINVAL : sys_epoll_create1(0); break;
-	case SYS_ARCH_EPOLL_WAIT:   *ret = sys_epoll_pwait((int)a[0], (linux_epoll_event_t*)a[1], (int)a[2], (int)a[3], NULL); break;
-#endif
 	default:
 		return 0;
 	}
@@ -824,11 +739,7 @@ static int syscall_process(arch_context_t *ctx, long n, const long *a, long *ret
 	case SYS_ARCH_GETSID:      *ret = sys_getsid((pid_t)a[0]); break;
 	case SYS_ARCH_GETPRIORITY: *ret = sys_getpriority((int)a[0], (int)a[1]); break;
 	case SYS_ARCH_SETPRIORITY: *ret = sys_setpriority((int)a[0], (int)a[1], (int)a[2]); break;
-#if defined(__aarch64__)
-	case SYS_ARCH_SIGALTSTACK: *ret = sys_sigaltstack((const stack_t *)a[0], (stack_t *)a[1], ctx->sp); break;
-#else
-	case SYS_ARCH_SIGALTSTACK: *ret = sys_sigaltstack((const stack_t *)a[0], (stack_t *)a[1], ctx->rsp); break;
-#endif
+	case SYS_ARCH_SIGALTSTACK: *ret = sys_sigaltstack((const stack_t *)a[0], (stack_t *)a[1], CTX_SP(ctx)); break;
 	case SYS_ARCH_UMASK:       *ret = sys_umask((mode_t)a[0]); break;
 	case SYS_ARCH_SET_TID_ADDR:
 		/* ABI: record the clear-on-exit address and return the tid. On
@@ -841,9 +752,6 @@ static int syscall_process(arch_context_t *ctx, long n, const long *a, long *ret
 	case SYS_ARCH_RT_SIGQUEUEINFO:   *ret = sys_rt_sigqueueinfo((pid_t)a[0], (int)a[1], (const void*)a[2]); break;
 	case SYS_ARCH_RT_TGSIGQUEUEINFO: *ret = sys_rt_tgsigqueueinfo((pid_t)a[0], (pid_t)a[1], (int)a[2], (const void*)a[3]); break;
 	case SYS_ARCH_FUTEX:      *ret = sys_futex((uint32_t*)a[0], (int)a[1], (uint32_t)a[2], (linux_timespec_t*)a[3], (uint32_t*)a[4], (uint32_t)a[5]); break;
-#if defined(__x86_64__)
-	case SYS_ARCH_GETPGRP:    *ret = sys_getpgrp(); break;
-#endif
 	case SYS_ARCH_SCHED_YIELD: *ret = sys_sched_yield(); break;
 	case SYS_ARCH_SCHED_SETAFFINITY: *ret = sys_sched_setaffinity((pid_t)a[0], (size_t)a[1], (void*)a[2]); break;
 	case SYS_ARCH_SCHED_GETAFFINITY: *ret = sys_sched_getaffinity((pid_t)a[0], (size_t)a[1], (void*)a[2]); break;
@@ -987,9 +895,6 @@ static int syscall_events_ipc(long n, const long *a, long *ret)
 {
 	switch (n) {
 	/* ── fd-based notifications ──────────────────────────────── */
-#if defined(__x86_64__)
-	case SYS_ARCH_EVENTFD:
-#endif
 	case SYS_ARCH_EVENTFD2:    *ret = sys_eventfd2((unsigned int)a[0], (int)a[1]); break;
 	case SYS_ARCH_PREADV:     *ret = sys_preadv((int)a[0], (const iovec_t *)a[1], (int)a[2], (off_t)a[3]); break;
 	case SYS_ARCH_PWRITEV:    *ret = sys_pwritev((int)a[0], (const iovec_t *)a[1], (int)a[2], (off_t)a[3]); break;
@@ -1026,9 +931,6 @@ static int syscall_events_ipc(long n, const long *a, long *ret)
 	case SYS_ARCH_TIMERFD_CREATE:  *ret = sys_timerfd_create((int)a[0], (int)a[1]); break;
 	case SYS_ARCH_TIMERFD_SETTIME: *ret = sys_timerfd_settime((int)a[0], (int)a[1], (linux_itimerspec_t*)a[2], (linux_itimerspec_t*)a[3]); break;
 	case SYS_ARCH_TIMERFD_GETTIME: *ret = sys_timerfd_gettime((int)a[0], (linux_itimerspec_t*)a[1]); break;
-#if defined(__x86_64__)
-	case SYS_ARCH_INOTIFY_INIT:
-#endif
 	case SYS_ARCH_INOTIFY_INIT1:      *ret = sys_inotify_init1((int)a[0]); break;
 	case SYS_ARCH_INOTIFY_ADD_WATCH:  *ret = sys_inotify_add_watch((int)a[0], (const char*)a[1], (uint32_t)a[2]); break;
 	case SYS_ARCH_INOTIFY_RM_WATCH:   *ret = sys_inotify_rm_watch((int)a[0], (int)a[1]); break;
@@ -1038,20 +940,8 @@ static int syscall_events_ipc(long n, const long *a, long *ret)
 	case SYS_ARCH_IO_URING_SETUP:    *ret = io_uring_setup((uint32_t)a[0], (struct io_uring_params*)a[1]); break;
 	case SYS_ARCH_IO_URING_ENTER:    *ret = io_uring_enter((int)a[0], (uint32_t)a[1], (uint32_t)a[2], (uint32_t)a[3], (const void*)a[4], (size_t)a[5]); break;
 	case SYS_ARCH_IO_URING_REGISTER: *ret = io_uring_register((int)a[0], (unsigned int)a[1], (void*)a[2], (unsigned int)a[3]); break;
-	/* ── arch-specific ───────────────────────────────────────── */
-#if defined(__x86_64__)
-	case SYS_ARCH_PAUSE:       *ret = sys_pause(); break;
-	case SYS_ARCH_ALARM:       *ret = sys_alarm((unsigned int)a[0]); break;
-	case SYS_ARCH_CREAT:       *ret = sys_creat((const char*)a[0], (mode_t)a[1]); break;
-	case SYS_ARCH_LCHOWN:      *ret = sys_lchown((const char*)a[0], (uid_t)a[1], (gid_t)a[2]); break;
-	case SYS_ARCH_MKNOD:       *ret = sys_mknod((const char*)a[0], (mode_t)a[1], (uint64_t)a[2]); break;
-	case SYS_ARCH_MKNODAT:     *ret = sys_mknodat((int)a[0], (const char*)a[1], (mode_t)a[2], (uint64_t)a[3]); break;
-	case SYS_ARCH_TIME_SYSCALL: *ret = sys_time_syscall((long*)a[0]); break;
-	case SYS_ARCH_RENAMEAT2:   *ret = sys_renameat2((int)a[0], (const char*)a[1], (int)a[2], (const char*)a[3], (unsigned int)a[4]); break;
-#else
 	case SYS_ARCH_MKNODAT:     *ret = sys_mknodat((int)a[0], (const char*)a[1], (mode_t)a[2], (uint64_t)a[3]); break;
 	case SYS_ARCH_RENAMEAT2:   *ret = sys_renameat2((int)a[0], (const char*)a[1], (int)a[2], (const char*)a[3], (unsigned int)a[4]); break;
-#endif
 	case SYS_ARCH_STATFS:    *ret = sys_statfs((const char*)a[0], (kernel_statfs_t*)a[1]); break;
 	case SYS_ARCH_FSTATFS:   *ret = sys_fstatfs((int)a[0], (kernel_statfs_t*)a[1]); break;
 	case SYS_ARCH_CAPGET:    *ret = sys_capget((void*)a[0], (void*)a[1]); break;
@@ -1091,6 +981,18 @@ static int syscall_events_ipc(long n, const long *a, long *ret)
 
 /* The syscall entry from both arches: gate, dispatch by number, then the
  * bookkeeping every return to user mode needs. */
+/* The calls only this arch's ABI still has (open, stat, pipe...): each one
+ * the same kernel function its generic successor reaches (asm/syscall_legacy.h) */
+static int syscall_legacy(long n, const long *a, long *ret)
+{
+	switch (n) {
+	ARCH_SYSCALL_LEGACY
+	default:
+		return 0;
+	}
+	return 1;
+}
+
 void syscall_handle(arch_context_t *ctx)
 {
 	int64_t ss_s = 0, ss_ns = 0;
@@ -1127,7 +1029,8 @@ void syscall_handle(arch_context_t *ctx)
 		sys_rt_sigreturn(ctx); task_current()->in_syscall = 0; return;
 	}
 	if (!sec_skip && !syscall_files(n, sargs, &ret) && !syscall_process(ctx, n, sargs, &ret) &&
-	    !syscall_time_net(n, sargs, &ret) && !syscall_events_ipc(n, sargs, &ret)) {
+	    !syscall_time_net(n, sargs, &ret) && !syscall_events_ipc(n, sargs, &ret) &&
+	    !syscall_legacy(n, sargs, &ret)) {
 		if (n >= 428 && n <= 433) {
 			/* The new mount API (open_tree, move_mount, fsopen, fsconfig, fsmount,
 			 * fspick; one number on every arch). Ranix has only mount(2), and

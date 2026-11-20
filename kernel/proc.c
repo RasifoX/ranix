@@ -441,11 +441,7 @@ static void new_task_ctx(process_t *child, process_t *parent, uint64_t newsp)
 	 * CLONE_VM|CLONE_VFORK + a stack): the child must run on it, not inherit
 	 * the parent's SP, or the two corrupt each other's frames. */
 	if (newsp) {
-#if defined(__aarch64__)
-		cctx->sp = newsp;
-#else
-		cctx->rsp = newsp;
-#endif
+		CTX_SP(cctx) = newsp;
 	}
 	child->ctx = cctx;
 }

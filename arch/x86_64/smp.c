@@ -563,3 +563,17 @@ void arch_tlb_shootdown_all(void)
 	spin_unlock(&tlb_shoot_lock);
 	irq_restore(f);
 }
+
+/* the ACPI MADT: one enabled Local APIC per CPU */
+int arch_smp_cpu_count(void)
+{
+	int n = acpi_detect_cpus();
+	return n > 0 ? n : 1;
+}
+
+/* the real-mode trampoline loads its own CR3 */
+void arch_smp_ap_roots(uint64_t *root0, uint64_t *root1)
+{
+	*root0 = 0;
+	*root1 = 0;
+}

@@ -2,6 +2,8 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/sigframe.h>
+
 /* ── signal delivery ─────────────────────────────────────────────────────────
  * The kernel side of POSIX signals: posting a signal to a task (task_signal /
  * task_signal_pgrp), deciding whether a pending signal is actionable, and
@@ -589,20 +591,15 @@ static int sig_default_kill(int sig)
  * way out of the handler. The argument registers are still as the call found them. */
 static void syscall_rewind(arch_context_t *tf, process_t *p)
 {
-#if defined(__x86_64__)
-	tf->rip -= 2;
-	tf->rax  = (uint64_t)(long)p->last_syscall;
-#elif defined(__aarch64__)
-	tf->elr -= 4;
-	tf->regs[0] = p->sys_arg0;
-#endif
+	CTX_SYSCALL_IP(tf) -= ARCH_SYSCALL_INSN_LEN;
+	CTX_SYSCALL_RET(tf, CTX_SYSCALL_ROLLBACK(p->last_syscall, p->sys_arg0));
 }
 #define SA_ONSTACK   0x08000000UL
 
 /* Where this delivery's frame goes: below sp, or at the top of the alternate stack
  * for an SA_ONSTACK handler unless already running on it. QEMU's coroutines and any
  * handler for a stack overflow depend on the frame not landing on the old stack. */
-static uint64_t sig_frame_sp(process_t *p, unsigned long sa_flags, uint64_t sp)
+uint64_t sig_frame_sp(process_t *p, unsigned long sa_flags, uint64_t sp)
 {
 	uint64_t lo = (uint64_t)p->altstack.ss_sp, size = p->altstack.ss_size;
 	if (!(sa_flags & SA_ONSTACK) || size == 0 || (p->altstack.ss_flags & SS_DISABLE)) return sp;
@@ -738,15 +735,13 @@ void signal_dispatch(arch_context_t *tf)
 		p->sys_intr = 0;
 		syscall_rewind(tf, p);
 	}
-#if defined(__x86_64__)
-	/* iretq to a non-canonical rip or rsp faults in ring 0, on an address the
-	 * user chose through sigaction, sigreturn, ptrace or clone. */
-	if (p && (tf->cs & 3) == 3 && ((tf->rip | tf->rsp) >> 47)) {
+	/* a pc or sp the CPU cannot return to (x86_64: non-canonical, which iretq
+	 * faults on in ring 0), chosen through sigaction, sigreturn, ptrace or clone */
+	if (p && CTX_FROM_USER(tf) && !arch_user_frame_ok(tf)) {
 		p->exit_code = 11; p->killed_by_sig = 1;
 		arch_get_cpu_ctx()->wd_where = "sig:badframe";
 		task_exit();
 	}
-#endif
 	/* also runs on kernel frames, where a sleeping pselect still needs its mask */
 	if (p && p->sig_mask_saved && !p->in_syscall) {   /* nothing was delivered under it */
 		p->sig_mask = p->sig_saved_mask;
@@ -756,7 +751,7 @@ void signal_dispatch(arch_context_t *tf)
 
 /* The frame could not be written to the user stack: the task dies of SIGSEGV
  * (Linux force_sigsegv), it does not fault in the kernel. */
-static void sig_kill_badframe(process_t *p)
+void sig_kill_badframe(process_t *p)
 {
 	p->exit_code = 11; p->killed_by_sig = 1;
 	arch_get_cpu_ctx()->wd_where = "sig:badframe";
@@ -764,7 +759,7 @@ static void sig_kill_badframe(process_t *p)
 }
 
 /* siginfo_t's first 32 bytes, the rest zero: signo, errno, code, pid, uid, value. */
-static void sig_put_siginfo(uint8_t *info, const sigqueue_t *si)
+void sig_put_siginfo(uint8_t *info, const sigqueue_t *si)
 {
 	memset(info, 0, 128);
 	*(int32_t  *)(info +  0) = si->si_signo;
@@ -871,193 +866,12 @@ static int sig_no_handler(arch_context_t *tf, process_t *p, int sig, void (*hand
 	return 0;
 }
 
-#if defined(__aarch64__)
-/* Build the handler frame on the user stack and point tf at the handler. */
-static void sig_setup_frame(arch_context_t *tf, process_t *p, int sig, void (*handler)(int),
-                            const sigaction_t *sa, const sigqueue_t *si, uint64_t old_mask)
-{
-	int siginfo_wanted = (sa->sa_flags & 4) != 0;   /* SA_SIGINFO */
-	/* Frame layout — 736 bytes, 16-byte aligned:
-	 *   [sp+  0]  orig_elr  (PC to resume)
-	 *   [sp+  8]  orig_x30  (LR)
-	 *   [sp+ 16]  old_mask
-	 *   [sp+ 24]  padding
-	 *   [sp+ 32]  orig_x0 .. orig_x18  (19 caller-saved + indirect-result regs)
-	 *   [sp+184]  orig_x29 (frame pointer)
-	 *   [sp+192]  orig_spsr
-	 *   [sp+200]  orig_fpsr (4) + orig_fpcr (4)
-	 *   [sp+208]  orig_q0 .. q31  (512 bytes)
-	 *   [sp+720]  padding × 2
-	 *   [sp+736]  siginfo_t (128 bytes, SA_SIGINFO)  (→ total 864)
-	 *
-	 * The FP/SIMD state MUST round-trip: musl's memcpy/strlen are vectorised,
-	 * so a signal landing mid-copy whose handler clobbers q-regs would resume
-	 * the interrupted op with garbage SIMD state and corrupt memory silently.
-	 */
-	uint64_t usp = (sig_frame_sp(p, sa->sa_flags, tf->sp) - 864) & ~15UL;
-	/* If the user stack can't hold the frame (bad/overflowed sp), writing it
-	 * would fault in EL1 and panic. Linux force_sigsegv's the task instead. */
-	if (!access_ok((void *)usp, 864)) {   /* a lazy page is fine: copy_to_user below faults it in */
-		sig_kill_badframe(p);
-	}
-	/* Staged in the kernel: a frame on a read-only stack passes the mapped check
-	 * above and would fault on a raw store. */
-	uint8_t kframe[864] __attribute__((aligned(16)));
-	uint64_t uframe = usp;
-	usp = (uint64_t)kframe;
-	*(uint64_t *)(usp +   0) = tf->elr;
-	*(uint64_t *)(usp +   8) = tf->regs[30];
-	*(uint64_t *)(usp +  16) = old_mask;
-	*(uint64_t *)(usp +  24) = 0;
-	for (int _i = 0; _i <= 18; _i++)
-		*(uint64_t *)(usp + 32 + (uint64_t)_i * 8) = tf->regs[_i];
-	*(uint64_t *)(usp + 184) = tf->regs[29];
-	*(uint64_t *)(usp + 192) = tf->spsr;
-	*(uint32_t *)(usp + 200) = tf->fpsr;
-	*(uint32_t *)(usp + 204) = tf->fpcr;
-	for (int _i = 0; _i < 64; _i++)
-		*(uint64_t *)(usp + 208 + (uint64_t)_i * 8) = tf->qregs[_i];
-	if (siginfo_wanted) sig_put_siginfo((uint8_t *)(usp + 736), si);
-	usp = uframe;
-	if (copy_to_user((void *)usp, kframe, sizeof(kframe)) != 0 &&
-	    !(swap_user_retry(usp, sizeof(kframe)) && copy_to_user((void *)usp, kframe, sizeof(kframe)) == 0)) {
-		sig_kill_badframe(p);
-	}
-	tf->sp                   = usp;
-	tf->regs[30]             = sa->sa_restorer ? (uint64_t)sa->sa_restorer
-	                                            : tf->elr;
-	tf->regs[0]              = (uint64_t)sig;
-	if (siginfo_wanted) {
-		tf->regs[1] = usp + 736;   /* siginfo_t * */
-		tf->regs[2] = 0;           /* ucontext * (unused by RT sigqueue clients) */
-	}
-	tf->elr                  = (uint64_t)handler;
-}
-#elif defined(__x86_64__)
-/* ucontext_t: flags, link, stack (SS_DISABLE), mcontext gregs[23] in
- * REG_R8..REG_CR2 order, fpregs → the fxsave area, sigmask */
-static void sig_fill_ucontext(arch_context_t *tf, process_t *p, int sig, uint8_t *uc,
-                              uint64_t uframe, uint64_t old_mask)
-{
-	memset(uc, 0, 432);
-	*(int32_t  *)(uc + 24) = 2;                      /* uc_stack.ss_flags = SS_DISABLE */
-	uint64_t *g = (uint64_t *)(uc + 40);
-	g[0]  = tf->r8;  g[1]  = tf->r9;  g[2]  = tf->r10; g[3]  = tf->r11;
-	g[4]  = tf->r12; g[5]  = tf->r13; g[6]  = tf->r14; g[7]  = tf->r15;
-	g[8]  = tf->rdi; g[9]  = tf->rsi; g[10] = tf->rbp; g[11] = tf->rbx;
-	g[12] = tf->rdx; g[13] = tf->rax; g[14] = tf->rcx; g[15] = tf->rsp;
-	g[16] = tf->rip; g[17] = tf->rflags;
-	g[18] = 0x33;                                    /* csgsfs: user cs */
-	if (p->fault_sig == sig) {
-		g[19] = p->fault_err;  g[20] = p->fault_trap;  g[22] = p->fault_addr;
-		p->fault_sig = 0;
-	}
-	g[21] = old_mask;
-	*(uint64_t *)(uc + 224) = uframe + 168;          /* fpregs */
-	*(uint64_t *)(uc + 296) = old_mask;              /* uc_sigmask */
-}
-
-/* Build the handler frame on the user stack and point tf at the handler. */
-static void sig_setup_frame(arch_context_t *tf, process_t *p, int sig, void (*handler)(int),
-                            const sigaction_t *sa, const sigqueue_t *si, uint64_t old_mask)
-{
-	int siginfo_wanted = (sa->sa_flags & 4) != 0;   /* SA_SIGINFO */
-	/* Frame layout — 168 bytes, rsp kept 8 mod 16 (post-call ABI convention):
-	 *   [rsp+  0]  return addr (sa_restorer → rt_sigreturn)
-	 *   [rsp+  8]  old_mask
-	 *   [rsp+ 16]  orig_rip
-	 *   [rsp+ 24]  orig_rsp
-	 *   [rsp+ 32]  orig_rflags
-	 *   [rsp+ 40]  orig_rax
-	 *   [rsp+ 48]  orig_rbx
-	 *   [rsp+ 56]  orig_rcx
-	 *   [rsp+ 64]  orig_rdx
-	 *   [rsp+ 72]  orig_rsi
-	 *   [rsp+ 80]  orig_rdi
-	 *   [rsp+ 88]  orig_rbp
-	 *   [rsp+ 96]  orig_r8
-	 *   [rsp+104]  orig_r9
-	 *   [rsp+112]  orig_r10
-	 *   [rsp+120]  orig_r11
-	 *   [rsp+128]  orig_r12
-	 *   [rsp+136]  orig_r13
-	 *   [rsp+144]  orig_r14
-	 *   [rsp+152]  orig_r15
-	 *   [rsp+160]  padding × 1
-	 *   [rsp+168]  fxsave area (512 bytes, 16-byte aligned)
-	 *   [rsp+680]  siginfo_t (128 bytes, SA_SIGINFO)
-	 *   [rsp+808]  ucontext_t, Linux x86_64 layout (424 bytes) + 8 pad
-	 *   [rsp+1240] upper halves of ymm0-15 (256 bytes, → total 1496)
-	 * rt_sigreturn reads base = ctx->rsp (= frame_base+8 after handler ret).
-	 * SA_SIGINFO handlers get the ucontext in rdx: JavaScriptCore's GC suspend
-	 * handler reads uc_mcontext.gregs[REG_RSP] and faulted at 0xa0 when it was
-	 * NULL. It is a snapshot: rt_sigreturn restores from the fields above, so
-	 * edits a handler makes to the ucontext are not applied.
-	 * The FP/SSE state must round-trip or a handler's xmm use corrupts the
-	 * interrupted code's vector registers (same class as the aarch64 bug). */
-	/* 128: the System V red zone, which a handler on the same stack must not touch.
-	 * 8-mod-16 entry; usp+168 is 16-aligned. */
-	uint64_t usp = ((sig_frame_sp(p, sa->sa_flags, tf->rsp - 128) & ~15UL) - 1496);
-	/* Bad/overflowed user sp: writing the frame would fault in the kernel and
-	 * panic. Force-kill with SIGSEGV instead. */
-	if (!access_ok((void *)usp, 1496)) {   /* a lazy page is fine: copy_to_user below faults it in */
-		sig_kill_badframe(p);
-	}
-	/* Staged in the kernel: a frame on a read-only stack passes the mapped check
-	 * above and would fault on a raw store. */
-	uint8_t kframe[1496] __attribute__((aligned(16)));
-	uint64_t uframe = usp;
-	usp = (uint64_t)kframe;
-	*(uint64_t *)(usp +   0) = sa->sa_restorer ? (uint64_t)sa->sa_restorer : tf->rip;
-	*(uint64_t *)(usp +   8) = old_mask;
-	*(uint64_t *)(usp +  16) = tf->rip;
-	*(uint64_t *)(usp +  24) = tf->rsp;
-	*(uint64_t *)(usp +  32) = tf->rflags;
-	*(uint64_t *)(usp +  40) = tf->rax;
-	*(uint64_t *)(usp +  48) = tf->rbx;
-	*(uint64_t *)(usp +  56) = tf->rcx;
-	*(uint64_t *)(usp +  64) = tf->rdx;
-	*(uint64_t *)(usp +  72) = tf->rsi;
-	*(uint64_t *)(usp +  80) = tf->rdi;
-	*(uint64_t *)(usp +  88) = tf->rbp;
-	*(uint64_t *)(usp +  96) = tf->r8;
-	*(uint64_t *)(usp + 104) = tf->r9;
-	*(uint64_t *)(usp + 112) = tf->r10;
-	*(uint64_t *)(usp + 120) = tf->r11;
-	*(uint64_t *)(usp + 128) = tf->r12;
-	*(uint64_t *)(usp + 136) = tf->r13;
-	*(uint64_t *)(usp + 144) = tf->r14;
-	*(uint64_t *)(usp + 152) = tf->r15;
-	*(uint64_t *)(usp + 160) = 0;
-	memcpy((void *)(usp + 168), tf->fxsave, sizeof(tf->fxsave));  /* 16-aligned */
-	memcpy((void *)(usp + 1240), tf->ymmh, sizeof(tf->ymmh));
-	if (siginfo_wanted) sig_put_siginfo((uint8_t *)(usp + 680), si);
-	sig_fill_ucontext(tf, p, sig, (uint8_t *)(usp + 808), uframe, old_mask);
-	usp = uframe;
-	if (copy_to_user((void *)usp, kframe, sizeof(kframe)) != 0 &&
-	    !(swap_user_retry(usp, sizeof(kframe)) && copy_to_user((void *)usp, kframe, sizeof(kframe)) == 0)) {
-		sig_kill_badframe(p);
-	}
-	tf->rsp                  = usp;
-	tf->rdi                  = (uint64_t)sig;
-	if (siginfo_wanted) {
-		tf->rsi = usp + 680;   /* siginfo_t * */
-		tf->rdx = usp + 808;   /* ucontext_t * */
-	}
-	tf->rip                  = (uint64_t)handler;
-	tf->rflags              &= ~(0x400UL | 0x100UL);   /* the handler starts with DF and TF clear (SysV ABI, Linux) */
-}
-#endif
 
 static void signal_dispatch_one(arch_context_t *tf)
 {
 	arch_get_cpu_ctx()->wd_where = "signal_dispatch";
 	/* Only deliver signals when returning to user space */
-#if defined(__x86_64__)
-	if ((tf->cs & 3) != 3) return;
-#elif defined(__aarch64__)
-	if ((tf->spsr & 0xF) != 0) return;
-#endif
+	if (!CTX_FROM_USER(tf)) return;
 	process_t *p = task_current();
 	if (!p) return;
 
@@ -1102,5 +916,5 @@ static void signal_dispatch_one(arch_context_t *tf)
 	 * again for ever, and no SIGTERM ends the process */
 	if (sa->sa_flags & SA_RESETHAND) sa->sa_handler = NULL;
 
-	sig_setup_frame(tf, p, sig, handler, sa, &si, old_mask);
+	arch_sig_setup_frame(tf, p, sig, handler, sa, &si, old_mask);
 }

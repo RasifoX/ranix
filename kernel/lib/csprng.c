@@ -3,64 +3,19 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 #include <kernel/csprng.h>
+#include <kernel/hal.h>
 #include <kernel/sync.h>
 #include <kernel/lib/string.h>
 #include <kernel/time.h>
 
 
 /* ── arch entropy source ─────────────────────────────────────
- * A free-running hardware counter (rdtsc / cntvct) gives per-call jitter; on
- * x86 RDSEED/RDRAND give a real hardware RNG when present. */
+ * The arch's free-running counter gives per-call jitter; a hardware RNG, where
+ * the CPU has one, gives real entropy (asm/arch.h). */
 
-static uint64_t hw_counter(void)
-{
-#if defined(__x86_64__)
-	uint32_t lo, hi;
-	__asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
-	return ((uint64_t)hi << 32) | lo;
-#elif defined(__aarch64__)
-	uint64_t c;
-	__asm__ volatile("mrs %0, cntvct_el0" : "=r"(c));
-	return c;
-#else
-	return kernel_ticks;
-#endif
-}
+static uint64_t hw_counter(void) { return arch_counter(); }
 
-#if defined(__x86_64__)
-static int x86_has_rdseed = -1, x86_has_rdrand = -1;
-
-static void x86_probe_rng(void)
-{
-	uint32_t a, b, c, d;
-	__asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
-	x86_has_rdrand = (c >> 30) & 1;
-	__asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(7), "c"(0));
-	x86_has_rdseed = (b >> 18) & 1;
-}
-
-static int hw_random64(uint64_t *out)
-{
-	if (x86_has_rdseed < 0) x86_probe_rng();
-	if (x86_has_rdseed) {
-		for (int i = 0; i < 64; i++) {
-			uint64_t v; uint8_t ok;
-			__asm__ volatile("rdseed %0; setc %1" : "=r"(v), "=qm"(ok));
-			if (ok) { *out = v; return 1; }
-		}
-	}
-	if (x86_has_rdrand) {
-		for (int i = 0; i < 64; i++) {
-			uint64_t v; uint8_t ok;
-			__asm__ volatile("rdrand %0; setc %1" : "=r"(v), "=qm"(ok));
-			if (ok) { *out = v; return 1; }
-		}
-	}
-	return 0;
-}
-#else
-static int hw_random64(uint64_t *out) { (void)out; return 0; }
-#endif
+static int hw_random64(uint64_t *out) { return arch_hw_random64(out); }
 
 /* ── ChaCha20 core ───────────────────────────────────────────── */
 

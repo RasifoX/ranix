@@ -277,7 +277,7 @@ int vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 	uint64_t *l3 = (uint64_t *)PHYS_TO_VIRT(l3_phys);
 
 	uint64_t attr = PTE_ATTR_NORMAL;
-	if (flags & VM_NOCACHE)     attr = PTE_ATTR_NORMAL_NC;
+	if (flags & (VM_NOCACHE | VM_WC)) attr = PTE_ATTR_NORMAL_NC;   /* write-combining is Normal-NC here */
 	if (flags & VM_DEVICE)      attr = PTE_ATTR_DEVICE;
 	if (flags & VM_USER)        attr |= PTE_USER | PTE_NG;
 	if (!(flags & VM_WRITE))    attr |= PTE_RO;
@@ -326,7 +326,7 @@ int vm_map_huge(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 	}
 
 	uint64_t attr = PTE_ATTR_NORMAL;
-	if (flags & VM_NOCACHE)  attr = PTE_ATTR_NORMAL_NC;
+	if (flags & (VM_NOCACHE | VM_WC)) attr = PTE_ATTR_NORMAL_NC;   /* write-combining is Normal-NC here */
 	if (flags & VM_DEVICE)   attr = PTE_ATTR_DEVICE;
 	if (flags & VM_USER)     attr |= PTE_USER | PTE_NG;
 	if (!(flags & VM_WRITE)) attr |= PTE_RO;
@@ -356,7 +356,7 @@ int vm_map_huge_1g(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flag
 	if ((l1[l1i] & PTE_VALID) && (l1[l1i] & 3) == 3) return -1;  /* a table is there */
 
 	uint64_t attr = PTE_ATTR_NORMAL;
-	if (flags & VM_NOCACHE)  attr = PTE_ATTR_NORMAL_NC;
+	if (flags & (VM_NOCACHE | VM_WC)) attr = PTE_ATTR_NORMAL_NC;   /* write-combining is Normal-NC here */
 	if (flags & VM_DEVICE)   attr = PTE_ATTR_DEVICE;
 	if (flags & VM_USER)     attr |= PTE_USER | PTE_NG;
 	if (!(flags & VM_WRITE)) attr |= PTE_RO;

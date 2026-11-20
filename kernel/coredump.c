@@ -31,13 +31,8 @@ int  suid_dumpable;   /* fs.suid_dumpable: 0 (Linux's default) */
 #define PF_W 2
 #define PF_R 4
 
-#if defined(__x86_64__)
-#define CORE_EM      62      /* EM_X86_64 */
-#define ELF_NGREG    27
-#elif defined(__aarch64__)
-#define CORE_EM      183     /* EM_AARCH64 */
-#define ELF_NGREG    34
-#endif
+#define CORE_EM      ARCH_ELF_MACHINE
+#define ELF_NGREG    ARCH_CORE_NGREG
 
 #define CORE_MAX_BYTES (8u * 1024 * 1024)
 #define PRSTATUS_REG_OFF 112                       /* pr_reg offset in elf_prstatus */
@@ -77,20 +72,7 @@ static int core_signal(int sig)
 	}
 }
 
-static void fill_pr_reg(uint64_t *r, arch_context_t *c)
-{
-#if defined(__x86_64__)
-	/* user_regs_struct order */
-	r[0]=c->r15; r[1]=c->r14; r[2]=c->r13; r[3]=c->r12; r[4]=c->rbp; r[5]=c->rbx;
-	r[6]=c->r11; r[7]=c->r10; r[8]=c->r9;  r[9]=c->r8;  r[10]=c->rax; r[11]=c->rcx;
-	r[12]=c->rdx; r[13]=c->rsi; r[14]=c->rdi; r[15]=c->rax; /* orig_rax */
-	r[16]=c->rip; r[17]=c->cs; r[18]=c->rflags; r[19]=c->rsp; r[20]=c->ss;
-	/* r[21..26] fs_base/gs_base/ds/es/fs/gs left zero */
-#elif defined(__aarch64__)
-	for (int i = 0; i < 31; i++) r[i] = c->regs[i];
-	r[31] = c->sp; r[32] = c->elr; r[33] = c->spsr;
-#endif
-}
+static void fill_pr_reg(uint64_t *r, arch_context_t *c) { arch_core_regs(r, c); }
 
 /* write exactly len bytes from kbuf to fd; returns 0 on success */
 static int core_write(int fd, const void *kbuf, size_t len)

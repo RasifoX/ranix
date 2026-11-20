@@ -1,0 +1,61 @@
+/*
+ * SPDX-FileCopyrightText: 2026 RasifoX
+ * SPDX-License-Identifier: EUPL-1.2
+ */
+/* Platform services a board may not have: a hardware watchdog with reset on
+ * panic, a persistent RAM log, a deeper idle state, the tick profiler. Common
+ * code calls them unconditionally; here they do nothing, and a platform that
+ * has one links its own definition, which takes the place of the weak one
+ * below. No architecture test anywhere in common code. */
+#include <uapi/types.h>
+#include <kernel/watchdog.h>
+#include <kernel/pstore.h>
+#include <kernel/hal.h>
+#include <kernel/pci.h>
+
+#define WEAK __attribute__((weak))
+
+WEAK void watchdog_init(void) {}
+WEAK void watchdog_start(void) {}
+WEAK void watchdog_touch(void) {}
+WEAK void watchdog_boot_done(void) {}
+WEAK void watchdog_sleep(void) {}
+WEAK void watchdog_wake(void) {}
+
+WEAK void panic_reset_begin(const char *msg) { (void)msg; }
+WEAK void panic_reset_nested(void) {}
+WEAK void panic_reset_finish(void) {}
+WEAK int  panic_will_reset(void) { return 0; }
+
+WEAK int  pstore_region(uint64_t lowest_free, uint64_t *base, uint64_t *size)
+{
+	(void)lowest_free; (void)base; (void)size;
+	return -1;                                /* nothing to keep out of the allocator */
+}
+WEAK void pstore_cancel(void) {}
+WEAK void pstore_attach(void) {}
+WEAK void pstore_putc(char c) { (void)c; }
+WEAK void pstore_commit(void) {}
+WEAK void pstore_beat(uint64_t ticks) { (void)ticks; }
+WEAK void pstore_end(uint32_t state, const char *reason) { (void)state; (void)reason; }
+WEAK uint64_t pstore_prev_size(void) { return 0; }
+WEAK size_t   pstore_prev_read(uint64_t off, char *buf, size_t len) { (void)off; (void)buf; (void)len; return 0; }
+WEAK int      pstore_prev_summary(char *buf, int cap) { (void)buf; (void)cap; return 0; }
+
+WEAK void arch_idle_init(void) {}
+WEAK void prof_init(void) {}
+
+/* no PCI bus: every slot reads empty */
+WEAK uint32_t arch_pci_cfg_read32(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg)
+{
+	(void)bus; (void)dev; (void)fn; (void)reg;
+	return 0xFFFFFFFFu;
+}
+WEAK void arch_pci_cfg_write32(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg, uint32_t v)
+{
+	(void)bus; (void)dev; (void)fn; (void)reg; (void)v;
+}
+WEAK void arch_pci_cfg_write8(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg, uint8_t v)
+{
+	(void)bus; (void)dev; (void)fn; (void)reg; (void)v;
+}

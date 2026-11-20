@@ -3,11 +3,14 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 #include <kernel/hal.h>
+#include <kernel/extable.h>
 #include <kernel/kprintf.h>
 #include <kernel/lib/string.h>
 #include <asm/gdt.h>
 #include <kernel/proc.h>
 #include <asm/cpu.h>
+#include <kernel/time.h>
+#include <kernel/errno.h>
 
 uint8_t avx_on;                     /* read by the entry stubs */
 
@@ -280,4 +283,158 @@ void arch_context_init_user(arch_context_t *ctx, uint64_t entry, uint64_t ustack
 	 * FCW=0 / MXCSR=0 instead of the standard 0x037f / 0x1f80. */
 	*(uint16_t *)&ctx->fxsave[0]  = 0x037f;   /* FCW */
 	*(uint32_t *)&ctx->fxsave[24] = 0x1f80;   /* MXCSR */
+}
+
+/* RDSEED where the CPU has it, else RDRAND; each may come back empty for a
+ * moment under load, so a few tries before giving up. 0 with neither. */
+static int has_rdseed = -1, has_rdrand = -1;
+
+int arch_hw_random64(uint64_t *out)
+{
+	if (has_rdseed < 0) {
+		uint32_t a, b, c, d;
+		__asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
+		has_rdrand = (c >> 30) & 1;
+		__asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(7), "c"(0));
+		has_rdseed = (b >> 18) & 1;
+	}
+	for (int i = 0; has_rdseed && i < 64; i++) {
+		uint64_t v; uint8_t ok;
+		__asm__ volatile("rdseed %0; setc %1" : "=r"(v), "=qm"(ok));
+		if (ok) { *out = v; return 1; }
+	}
+	for (int i = 0; has_rdrand && i < 64; i++) {
+		uint64_t v; uint8_t ok;
+		__asm__ volatile("rdrand %0; setc %1" : "=r"(v), "=qm"(ok));
+		if (ok) { *out = v; return 1; }
+	}
+	return 0;
+}
+
+void arch_core_regs(uint64_t *r, const arch_context_t *c)
+{
+	/* user_regs_struct order */
+	r[0]=c->r15; r[1]=c->r14; r[2]=c->r13; r[3]=c->r12; r[4]=c->rbp; r[5]=c->rbx;
+	r[6]=c->r11; r[7]=c->r10; r[8]=c->r9;  r[9]=c->r8;  r[10]=c->rax; r[11]=c->rcx;
+	r[12]=c->rdx; r[13]=c->rsi; r[14]=c->rdi; r[15]=c->rax; /* orig_rax */
+	r[16]=c->rip; r[17]=c->cs; r[18]=c->rflags; r[19]=c->rsp; r[20]=c->ss;
+	/* r[21..26] fs_base/gs_base/ds/es/fs/gs left zero */
+}
+
+/* the TSC when it can be trusted. The wall clock was set against the clock
+ * monotonic time had then, which may have been the tick before the TSC was
+ * calibrated: set it again against this one. */
+int arch_vdso_counter(uint32_t *mult, uint32_t *shift)
+{
+	tsc_calibrate();
+	rtc_init();
+	*shift = 28;
+	*mult = (uint32_t)tsc_mult;
+	return tsc_mult ? 0 : -1;
+}
+
+uint64_t arch_counter_ns(uint64_t cnt) { return tsc_ns_at(cnt); }
+
+/* rep movsb (ERMS); on a fault rcx is still the bytes left */
+unsigned long arch_copy_user(void *dst, const void *src, unsigned long n)
+{
+	__asm__ volatile(
+	".Lcu_rep%=:\n"
+	"	rep movsb\n"
+	".Lcu_out%=:\n"
+	_ASM_EXTABLE(".Lcu_rep%=", ".Lcu_out%=")
+	: "+c"(n), "+S"(src), "+D"(dst)
+	:: "memory");
+	return n;
+}
+
+/* /proc/cpuinfo after "processor": what CPUID says, Linux's x86 field names */
+void arch_cpuinfo(arch_text_t *t, int cpu)
+{
+	(void)cpu;
+	{
+		uint32_t r[12], a, bx, c, d;
+#define CPUID(l) __asm__ volatile("cpuid" : "=a"(a), "=b"(bx), "=c"(c), "=d"(d) : "a"(l), "c"(0))
+		char v[13], br[49];
+		CPUID(0);
+		((uint32_t *)v)[0] = bx; ((uint32_t *)v)[1] = d; ((uint32_t *)v)[2] = c;
+		v[12] = 0;
+		t->str(t->c, "vendor_id\t: "); t->str(t->c, v); t->str(t->c, "\n");
+		CPUID(1);
+		uint32_t fam = (a >> 8) & 15, mod = (a >> 4) & 15;
+		if (fam == 15) fam += (a >> 20) & 0xFF;
+		if (fam == 6 || fam >= 15) mod |= (a >> 12) & 0xF0;
+		uint32_t step = a & 15;
+		t->str(t->c, "cpu family\t: "); t->u64(t->c, fam); t->str(t->c, "\n");
+		t->str(t->c, "model\t\t: "); t->u64(t->c, mod); t->str(t->c, "\n");
+		for (uint32_t l = 0; l < 3; l++) {
+			CPUID(0x80000002 + l);
+			r[l * 4] = a; r[l * 4 + 1] = bx; r[l * 4 + 2] = c; r[l * 4 + 3] = d;
+		}
+		memcpy(br, r, 48);
+		br[48] = 0;
+		char *bp = br;
+		while (*bp == ' ') bp++;
+		t->str(t->c, "model name\t: "); t->str(t->c, bp); t->str(t->c, "\n");
+		t->str(t->c, "stepping\t: "); t->u64(t->c, step); t->str(t->c, "\n");
+#undef CPUID
+	}
+	t->str(t->c, "cpu MHz\t\t: 1000.000\n");
+	t->str(t->c, "cache size\t: 4096 KB\n");
+	t->str(t->c, "bogomips\t: 2000.00\n\n");
+}
+
+/* arch_prctl(2): the FS and GS bases a thread's TLS sits on */
+#define ARCH_SET_GS 0x1001
+#define ARCH_SET_FS 0x1002
+
+long sys_arch_prctl(int code, uint64_t addr)
+{
+	/* wrmsr #GPs in ring 0 on a non-canonical base */
+	if ((code == ARCH_SET_FS || code == ARCH_SET_GS) && !access_ok((void *)addr, 0)) return -1;
+	if (code == ARCH_SET_FS) {
+		__asm__ volatile("wrmsr" :: "c"(0xC0000100U), "a"((uint32_t)addr), "d"((uint32_t)(addr >> 32)));
+		task_current()->tls_base = addr;
+		return 0;
+	}
+	if (code == ARCH_SET_GS) {
+		/* When kernel is running, USER GS is stored in KERNEL_GS_BASE MSR. */
+		__asm__ volatile("wrmsr" :: "c"(0xC0000102U), "a"((uint32_t)addr), "d"((uint32_t)(addr >> 32)));
+		task_current()->user_gs_base = addr;
+		return 0;
+	}
+	return -EINVAL;
+}
+
+/* exec: the new image starts with no TLS bases */
+void arch_reset_tls(process_t *p)
+{
+	p->user_gs_base = 0;
+	__asm__ volatile("wrmsr" :: "c"(0xC0000102U), "a"(0U), "d"(0U));
+	__asm__ volatile("wrmsr" :: "c"(0xC0000100U), "a"(0U), "d"(0U));
+}
+
+/* monotonic ns from the TSC, else the HPET; 0 with neither */
+uint64_t arch_mono_ns(void)
+{
+	uint64_t hns = tsc_now_ns();
+	return hns ? hns : hpet_now_ns();
+}
+
+/* CLFLUSHOPT (Skylake+) pipelines where CLFLUSH serialises */
+void arch_dcache_wb_range(void *p, size_t len)
+{
+	static int has_clflushopt = -1;
+	if (has_clflushopt < 0) {
+		uint32_t a = 7, b, c = 0, d;
+		__asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+		has_clflushopt = (b >> 23) & 1;
+	}
+	uint8_t *q = (uint8_t *)((uintptr_t)p & ~63UL), *end = (uint8_t *)p + len;
+	__asm__ volatile("mfence" ::: "memory");
+	if (has_clflushopt)
+		for (; q < end; q += 64) __asm__ volatile("clflushopt (%0)" :: "r"(q) : "memory");
+	else
+		for (; q < end; q += 64) __asm__ volatile("clflush (%0)" :: "r"(q) : "memory");
+	__asm__ volatile("mfence" ::: "memory");
 }

@@ -44,11 +44,7 @@ static int elf_check_header(const elf64_hdr_t *hdr)
 	if (hdr->data    != ELF_LSB)               return -1;
 	if (hdr->type != ET_EXEC && hdr->type != ET_DYN) return -1;
 
-#if defined(__aarch64__)
-	if (hdr->machine != EM_AARCH64) return -1;
-#elif defined(__x86_64__)
-	if (hdr->machine != EM_X86_64)  return -1;
-#endif
+	if (hdr->machine != ARCH_ELF_MACHINE) return -1;
 
 	if (hdr->phoff == 0 || hdr->phnum == 0) return -1;
 	return 0;
@@ -121,24 +117,15 @@ static int elf_copy_segments(vm_space_t *vm, const elf_src_t *src, const elf64_h
 	return 0;
 }
 
+/* Freshly written instructions made visible to every CPU's instruction cache:
+ * the pages are recycled from the allocator and may hold another program's code
+ * in some core's cache (asm/arch.h; a no-op where the caches are coherent). */
 static void elf_sync_icache(vm_space_t *vm, uint64_t load_start, uint64_t load_end)
 {
-#if defined(__aarch64__)
-	/* Make freshly written instructions visible to every CPU's I-cache. The
-	 * pages are recycled from the allocator and may hold another program's
-	 * code in some core's I-cache; clean D to PoC, then invalidate I across
-	 * the inner-shareable domain (ic ialluis, not the CPU-local ic iallu) or a
-	 * core the process later migrates to fetches stale instructions and jumps
-	 * into garbage. */
 	for (uint64_t va = load_start & ~(uint64_t)(PAGE_SIZE - 1); va < load_end; va += PAGE_SIZE) {
 		uint64_t pa = arch_vm_get_paddr(vm->root, va);
-		if (!pa) continue;
-		uintptr_t p = (uintptr_t)PHYS_TO_VIRT(pa);
-		for (uintptr_t l = p; l < p + PAGE_SIZE; l += 64)
-			__asm__ volatile("dc cvac, %0" :: "r"(l) : "memory");
+		if (pa) arch_sync_icache((uintptr_t)PHYS_TO_VIRT(pa), PAGE_SIZE);
 	}
-	__asm__ volatile("dsb ish; ic ialluis; dsb ish; isb" ::: "memory");
-#endif
 }
 
 	/* Compute virtual address of program header table */

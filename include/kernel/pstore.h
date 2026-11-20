@@ -16,7 +16,8 @@
 #define PSTORE_STATE_POWEROFF 3
 #define PSTORE_STATE_PANIC    4
 
-#if defined(__x86_64__)
+/* A platform without a persistent RAM region links kernel/optional.c: no log
+ * kept, no previous boot to show. */
 /* Validate the region against the RAM map. Returns 0 and fills base/size if the
  * caller must keep it out of the page allocator. */
 int  pstore_region(uint64_t lowest_free, uint64_t *base, uint64_t *size);
@@ -33,14 +34,5 @@ void pstore_end(uint32_t state, const char *reason);  /* lock-free: machine goin
 uint64_t pstore_prev_size(void);
 size_t   pstore_prev_read(uint64_t off, char *buf, size_t len);
 int      pstore_prev_summary(char *buf, int cap);
-#else
-static inline uint64_t pstore_prev_size(void) { return 0; }
-static inline size_t   pstore_prev_read(uint64_t off, char *buf, size_t len) { (void)off; (void)buf; (void)len; return 0; }
-static inline int      pstore_prev_summary(char *buf, int cap) { (void)buf; (void)cap; return 0; }
-static inline void pstore_putc(char c) { (void)c; }
-static inline void pstore_commit(void) {}
-static inline void pstore_beat(uint64_t ticks) { (void)ticks; }
-static inline void pstore_end(uint32_t state, const char *reason) { (void)state; (void)reason; }
-#endif
 
 #endif

@@ -92,52 +92,18 @@ static int fill_version(char *buf, size_t sz)
 	return (int)(sz - b.rem);
 }
 
+static void cpuinfo_str(void *c, const char *s) { pb_str((pb_t *)c, s); }
+static void cpuinfo_u64(void *c, uint64_t v)    { pb_u64((pb_t *)c, v); }
+
+/* One stanza per CPU in the arch's own Linux format: "processor" here, the
+ * rest from arch_cpuinfo. */
 static int fill_cpuinfo(char *buf, size_t sz)
 {
 	pb_t b = {buf, sz};
+	arch_text_t t = { cpuinfo_str, cpuinfo_u64, &b };
 	for (int i = 0; i < smp_ncpus; i++) {
-#if defined(__aarch64__)
 		pb_str(&b, "processor\t: "); pb_u64(&b, i); pb_char(&b, '\n');
-		pb_str(&b, "BogoMIPS\t: 100.00\n");
-		pb_str(&b, "Features\t: fp asimd\n");
-		pb_str(&b, "CPU implementer\t: 0x41\n");
-		pb_str(&b, "CPU architecture: 8\n");
-		pb_str(&b, "CPU variant\t: 0x0\n");
-		pb_str(&b, "CPU part\t: 0xd08\n");
-		pb_str(&b, "CPU revision\t: 3\n\n");
-#else
-		pb_str(&b, "processor\t: "); pb_u64(&b, i); pb_char(&b, '\n');
-		{
-			uint32_t r[12], a, bx, c, d;
-#define CPUID(l) __asm__ volatile("cpuid" : "=a"(a), "=b"(bx), "=c"(c), "=d"(d) : "a"(l), "c"(0))
-			char v[13], br[49];
-			CPUID(0);
-			((uint32_t *)v)[0] = bx; ((uint32_t *)v)[1] = d; ((uint32_t *)v)[2] = c;
-			v[12] = 0;
-			pb_str(&b, "vendor_id\t: "); pb_str(&b, v); pb_char(&b, '\n');
-			CPUID(1);
-			uint32_t fam = (a >> 8) & 15, mod = (a >> 4) & 15;
-			if (fam == 15) fam += (a >> 20) & 0xFF;
-			if (fam == 6 || fam >= 15) mod |= (a >> 12) & 0xF0;
-			uint32_t step = a & 15;
-			pb_str(&b, "cpu family\t: "); pb_u64(&b, fam); pb_char(&b, '\n');
-			pb_str(&b, "model\t\t: "); pb_u64(&b, mod); pb_char(&b, '\n');
-			for (uint32_t l = 0; l < 3; l++) {
-				CPUID(0x80000002 + l);
-				r[l * 4] = a; r[l * 4 + 1] = bx; r[l * 4 + 2] = c; r[l * 4 + 3] = d;
-			}
-			memcpy(br, r, 48);
-			br[48] = 0;
-			char *bp = br;
-			while (*bp == ' ') bp++;
-			pb_str(&b, "model name\t: "); pb_str(&b, bp); pb_char(&b, '\n');
-			pb_str(&b, "stepping\t: "); pb_u64(&b, step); pb_char(&b, '\n');
-#undef CPUID
-		}
-		pb_str(&b, "cpu MHz\t\t: 1000.000\n");
-		pb_str(&b, "cache size\t: 4096 KB\n");
-		pb_str(&b, "bogomips\t: 2000.00\n\n");
-#endif
+		arch_cpuinfo(&t, i);
 	}
 	return (int)(sz - b.rem);
 }

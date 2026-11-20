@@ -1292,11 +1292,12 @@ static int fw_init(drm_fw_fb_t *fw)
 {
 	if (!global_fb_phys || global_fb.depth != 32 || !global_fb.width || !global_fb.height) return -1;
 	K.fb_bgr = global_fb.red_shift == 0 && global_fb.blue_shift == 16;
-#ifdef __x86_64__
-	uint8_t *mem = ioremap(global_fb_phys, global_fb.fb_size, VM_READ | VM_WRITE | VM_WC);   /* VM_DEVICE would make it UC */
-#else
-	uint8_t *mem = global_fb.fb;
-#endif
+	/* a write-combining view of the firmware's framebuffer where the CPU allows
+	 * a second mapping with other cache attributes (x86 PAT; VM_DEVICE would make
+	 * it UC); elsewhere (aarch64 forbids mismatched aliases) the boot mapping */
+	uint8_t *mem = ARCH_ALIAS_MAP_OK
+	             ? ioremap(global_fb_phys, global_fb.fb_size, VM_READ | VM_WRITE | VM_WC)
+	             : global_fb.fb;
 	if (!mem) return -1;
 	*fw = (drm_fw_fb_t){ global_fb.width, global_fb.height, global_fb.pitch, mem, global_fb.fb_size };
 	K.mode.hdisplay = (uint16_t)fw->w;

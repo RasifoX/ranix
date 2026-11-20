@@ -117,13 +117,9 @@ static const uint8_t gate[SYS_ARCH_ASESS + 1] = {
 
 	[SYS_ARCH_SOCKET]  = GATE_ARGS,
 	[SYS_ARCH_MKNODAT] = GATE_ARGS,
-#if defined(__x86_64__)
-	A(OPEN), A(CREAT), A(STAT), A(LSTAT), A(ACCESS), A(READLINK), A(MKDIR), A(RMDIR),
-	A(UNLINK), A(RENAME), A(LINK), A(SYMLINK), A(CHMOD), A(CHOWN), A(LCHOWN), A(TRUNCATE),
-	A(PIPE), A(DUP2), A(POLL), A(SELECT), A(EPOLL_CREATE), A(EPOLL_WAIT), A(EVENTFD),
-	A(PAUSE), A(ALARM), A(FORK), A(GETPGRP), A(ARCH_PRCTL), A(TIME_SYSCALL),
-	[SYS_ARCH_MKNOD] = GATE_ARGS,
-#endif
+	/* the calls only this arch's ABI still has (open, stat, fork...), as safe
+	 * here as their *at/generic forms above; mknod gated like mknodat */
+	ARCH_ASESS_LEGACY(A, GATE_ARGS)
 };
 #undef A
 
@@ -144,10 +140,8 @@ static int gate_args(long nr, long a0, long a1, long a2)
 		return (a1 & 0xf) != SOCK_RAW_ || a0 == AF_NETLINK_;
 	case SYS_ARCH_MKNODAT:
 		return mknod_mode_ok((mode_t)a2);
-#if defined(__x86_64__)
-	case SYS_ARCH_MKNOD:
+	case ARCH_SYS_MKNOD_OR_NONE:         /* the old mknod(path, mode, dev), where the ABI has it */
 		return mknod_mode_ok((mode_t)a1);
-#endif
 	}
 	return 0;
 }

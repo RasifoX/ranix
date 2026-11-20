@@ -36,11 +36,7 @@ static long sys_uname(linux_utsname_t *uts)
 	memcpy(k.nodename,   ns->nodename,   sizeof(k.nodename));
 	memcpy(k.release,    "6.6.0-ranix", 12);
 	memcpy(k.version,    "#1 SMP",  7);
-#if defined(__x86_64__)
-	memcpy(k.machine,    "x86_64",  7);
-#else
-	memcpy(k.machine,    "aarch64", 8);
-#endif
+	memcpy(k.machine, ARCH_UTS_MACHINE, sizeof(ARCH_UTS_MACHINE));
 	memcpy(k.domainname, ns->domainname, sizeof(k.domainname));
 	return copy_to_user(uts, &k, sizeof(k)) ? -14 : 0;
 }
@@ -628,29 +624,16 @@ static long sys_get_robust_list(pid_t tid, void **head_ptr, size_t *len_ptr)
 	return 0;
 }
 
-/* Monotonic wall time. On aarch64 read the generic counter for ~ns
- * resolution (the 100Hz tick clock is only 10ms); EL1 may always read
- * cntvct_el0. Split-divide to avoid 64-bit overflow on cnt*1e9. */
+/* Monotonic time from the arch's clock source (ns resolution where it has
+ * one; the 100 Hz tick is only 10 ms), else from the tick. */
 static void mono_time(int64_t *sec, int64_t *nsec)
 {
-#if defined(__aarch64__)
-	uint64_t cnt, frq;
-	__asm__ volatile("mrs %0, cntvct_el0" : "=r"(cnt));
-	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
-	if (frq) {
-		*sec  = (int64_t)(cnt / frq);
-		*nsec = (int64_t)(((cnt % frq) * 1000000000ULL) / frq);
-		return;
-	}
-#elif defined(__x86_64__)
-	uint64_t hns = tsc_now_ns();
-	if (!hns) hns = hpet_now_ns();
+	uint64_t hns = arch_mono_ns();
 	if (hns) {
 		*sec  = (int64_t)(hns / 1000000000ULL);
 		*nsec = (int64_t)(hns % 1000000000ULL);
 		return;
 	}
-#endif
 	*sec  = (int64_t)(kernel_ticks / TIMER_HZ);
 	*nsec = (int64_t)((kernel_ticks % TIMER_HZ) * (1000000000 / TIMER_HZ));
 }
@@ -1789,11 +1772,7 @@ static uint64_t exec_push_auxv(process_t *p, uint8_t *kbuf, uint64_t sp, const e
 	PUSH_AUX(23, secure_exec ? 1 : 0);   /* AT_SECURE */
 	PUSH_AUX(26, 0);   /* AT_HWCAP2 — no extra feature bits advertised */
 	PUSH_AUX(17, TIMER_HZ);
-#if defined(__aarch64__)
-	PUSH_AUX(16, 3);   /* AT_HWCAP: HWCAP_FP | HWCAP_ASIMD */
-#else
-	PUSH_AUX(16, 0);   /* AT_HWCAP: x86-64 glibc reads CPUID directly */
-#endif
+	PUSH_AUX(16, ARCH_ELF_HWCAP);   /* AT_HWCAP */
 	PUSH_AUX(14, 0);
 	PUSH_AUX(13, 0);
 	PUSH_AUX(12, 0);
@@ -1897,15 +1876,7 @@ static void exec_start_context(process_t *p, uint64_t jump_entry, uint64_t sp)
 
 	/* reset TLS */
 	p->tls_base = 0;
-#if defined(__x86_64__)
-	p->user_gs_base = 0;
-	__asm__ volatile("wrmsr" :: "c"(0xC0000102U), "a"(0U), "d"(0U));
-#endif
-#if defined(__aarch64__)
-	__asm__ volatile("msr tpidr_el0, xzr");
-#elif defined(__x86_64__)
-	__asm__ volatile("wrmsr" :: "c"(0xC0000100U), "a"(0U), "d"(0U));
-#endif
+	arch_reset_tls(p);
 }
 
 /* The point of no return: switch to the new address space and record its
@@ -2314,26 +2285,4 @@ static long sys_waitpid(pid_t pid, int *ustatus, int flags, void *rusage)
 	return r;
 }
 
-#if defined(__x86_64__)
-#define ARCH_SET_GS 0x1001
-#define ARCH_SET_FS 0x1002
-
-static long sys_arch_prctl(int code, uint64_t addr)
-{
-	/* wrmsr #GPs in ring 0 on a non-canonical base */
-	if ((code == ARCH_SET_FS || code == ARCH_SET_GS) && !access_ok((void *)addr, 0)) return -1;
-	if (code == ARCH_SET_FS) {
-		__asm__ volatile("wrmsr" :: "c"(0xC0000100U), "a"((uint32_t)addr), "d"((uint32_t)(addr >> 32)));
-		task_current()->tls_base = addr;
-		return 0;
-	}
-	if (code == ARCH_SET_GS) {
-		/* When kernel is running, USER GS is stored in KERNEL_GS_BASE MSR. */
-		__asm__ volatile("wrmsr" :: "c"(0xC0000102U), "a"((uint32_t)addr), "d"((uint32_t)(addr >> 32)));
-		task_current()->user_gs_base = addr;
-		return 0;
-	}
-	return -EINVAL;
-}
-#endif
 

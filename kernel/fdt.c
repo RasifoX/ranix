@@ -6,6 +6,7 @@
 #include <kernel/kprintf.h>
 #include <kernel/lib/string.h>
 #include <kernel/init.h>
+#include <asm/mmu.h>
 
 static void *_dtb;
 static uint64_t _dtb_phys;
@@ -308,12 +309,9 @@ uint64_t    fdt_get_phys(void) { return _dtb_phys; }
 void fdt_remap(void)
 {
     if (!_dtb) return;
-    /* Only remap if still using physical address (< 0xffff...0) */
-    if ((uint64_t)(uintptr_t)_dtb < 0xffff000000000000ULL) {
-#if defined(__aarch64__)
-        _dtb = (void *)((uint64_t)(uintptr_t)_dtb + 0xFFFF800000000000ULL);
-#endif
-    }
+    /* only while it is still the physical address fdt_init was handed */
+    if ((uint64_t)(uintptr_t)_dtb == _dtb_phys)
+        _dtb = (void *)(uintptr_t)PHYS_TO_VIRT(_dtb_phys);
 }
 
 void fdt_foreach_mem_region(void (*cb)(uint64_t, uint64_t, void *), void *ud)

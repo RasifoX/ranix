@@ -19,6 +19,7 @@
  * swap, goes. Locks: vs->fault_lock, then swap_lock, then pmm_lock. No I/O
  * is done under a spinlock. */
 #include "swap_area.h"
+#include <kernel/hal.h>
 #include <kernel/psi.h>
 #include <kernel/mm/pmm.h>
 #include <kernel/mm/buddy.h>
@@ -341,14 +342,7 @@ static uint32_t vma_flags_at(vm_space_t *vs, uint64_t va)
 
 static void sync_icache(uint64_t pa)
 {
-#if defined(__aarch64__)
-	uintptr_t pp = (uintptr_t)PHYS_TO_VIRT(pa);
-	for (uintptr_t l = pp; l < pp + PAGE_SIZE; l += 64)
-		__asm__ volatile("dc cvac, %0" :: "r"(l) : "memory");
-	__asm__ volatile("dsb ish; ic ialluis; dsb ish; isb" ::: "memory");
-#else
-	(void)pa;
-#endif
+	arch_sync_icache((uintptr_t)PHYS_TO_VIRT(pa), PAGE_SIZE);
 }
 
 /* Under vs->fault_lock: map pa where swap entry e is. Our reference on pa

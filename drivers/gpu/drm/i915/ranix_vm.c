@@ -12,6 +12,7 @@
  * every binding reads the zeroed scratch page instead of walking whatever sits
  * at physical address 0. Mapped pages are checked against the RAM map.
  */
+#include <kernel/hal.h>
 #include <kernel/mm/pmm.h>
 #include <kernel/mm/buddy.h>
 #include <kernel/lib/string.h>
@@ -24,14 +25,7 @@
 #define PTE_PAT     (1ULL << 7)          /* _PAGE_PAT: PPAT index 4 */
 #define ADDR_MASK   0x0000FFFFFFFFF000ULL
 
-static void flush_line(void *p)
-{
-#ifdef __x86_64__
-	__asm__ volatile("clflush (%0)" :: "r"(p) : "memory");
-#else
-	(void)p;
-#endif
-}
+static void flush_line(void *p) { arch_dcache_wb_line(p); }   /* the GPU's page walk does not snoop */
 
 /* scratch[0]: the scratch page; scratch[1..3]: a PT, PD and PDP whose every entry
  * points one level down the scratch chain. Shared by all address spaces, never freed. */

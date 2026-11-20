@@ -52,14 +52,8 @@ __attribute__((weak)) uint64_t arch_clock_raw_ns(void) { return mono_ns(); }
 __attribute__((weak)) int rtc_wakealarm_set(int64_t at) { (void)at; return -EINVAL; }
 __attribute__((weak)) int64_t rtc_wakealarm_get(void) { return 0; }
 
-static int arch_has_sleep(void)
-{
-#if defined(__x86_64__)
-	return 1;
-#else
-	return 0;
-#endif
-}
+/* the platform can put the machine to sleep (S3/S0ix): its sleep code says so */
+__attribute__((weak)) int arch_has_sleep(void) { return 0; }
 
 /* ---- the drivers ---- */
 
@@ -177,9 +171,7 @@ int sleep_enter(int kind)
 	}
 
 	cpumask_t *old = pin_cpu0();
-#if defined(__x86_64__)
 	watchdog_sleep();
-#endif
 	vdso_sleep(1);
 	in_progress = 1;
 
@@ -208,9 +200,7 @@ int sleep_enter(int kind)
 
 	in_progress = 0;
 	vdso_sleep(0);
-#if defined(__x86_64__)
 	watchdog_wake();
-#endif
 	for (i = 0; i < pm_n; i++)
 		if (pm_list[i]->resume) pm_list[i]->resume(kind);
 	unpin(old);

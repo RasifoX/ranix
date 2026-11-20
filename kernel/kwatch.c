@@ -84,11 +84,7 @@ static void kwatch_backtrace(process_t *p, kout_t *o)
 	if (p->on_cpu) { kout_s(o, "    (running on a cpu: no saved frame)\n"); return; }
 	arch_context_t *ctx = p->ctx;
 	if (!ctx) return;
-#if defined(__x86_64__)
-	uint64_t pc = ctx->rip, fp = ctx->rbp;
-#else
-	uint64_t pc = ctx->elr, fp = ctx->regs[29];
-#endif
+	uint64_t pc = CTX_PC(ctx), fp = CTX_FP(ctx);
 	for (int i = 0; i < 12; i++) {
 		uint64_t off = 0;
 		const char *s = ksym_lookup(pc, &off);

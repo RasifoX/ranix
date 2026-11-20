@@ -125,3 +125,54 @@
 
         panic_report(ec_name(ec), tf);
     }
+
+/* ── panic screen: what a fault looks like here ─────────────────────────── */
+static uint64_t panic_esr, panic_far;
+
+void arch_panic_snapshot(void)
+{
+	__asm__ volatile("mrs %0, far_el1" : "=r"(panic_far));
+	__asm__ volatile("mrs %0, esr_el1" : "=r"(panic_esr));
+}
+
+/* Synchronous abort: decode ESR into the kind of fault and the access. */
+void arch_panic_fault(arch_context_t *ctx, uint64_t sp, int compact, int tiny)
+{
+    uint64_t esr = panic_esr, far = panic_far;
+    if (ctx) {
+        kprintf("  fault   ESR 0x%08lx  FAR 0x%016lx\n", esr, far);
+        uint32_t ec2 = (uint32_t)(esr >> 26) & 0x3F;
+        if (ec2 == 0x20 || ec2 == 0x21 || ec2 == 0x24 || ec2 == 0x25) {
+            uint32_t fsc = (uint32_t)esr & 0x3F;
+            int      lvl = fsc & 3, has_lvl = 0, is_perm = 0;
+            const char *kind;
+            if      (fsc <= 0x03)                 { kind = "address size fault"; has_lvl = 1; }
+            else if (fsc <= 0x07)                 { kind = "translation fault";  has_lvl = 1; }
+            else if (fsc >= 0x08 && fsc <= 0x0B)  { kind = "access flag fault";  has_lvl = 1; }
+            else if (fsc >= 0x0C && fsc <= 0x0F)  { kind = "permission fault";   has_lvl = 1; is_perm = 1; }
+            else if (fsc == 0x10)                   kind = "external abort";
+            else if (fsc == 0x21)                   kind = "alignment fault";
+            else                                    kind = "fault";
+            int is_fetch = (ec2 == 0x20 || ec2 == 0x21);
+            int is_write = !is_fetch && (esr & (1u << 6));
+            if (!tiny) {
+                kprintf("  decode  %s", kind);
+                if (has_lvl) kprintf(" L%d", lvl);
+                kprintf(" \xc2\xb7 %s\n", is_fetch ? "instruction fetch" : (is_write ? "write" : "read"));
+            }
+            panic_fault_detail(far, sp, is_write, is_perm, is_fetch, compact, tiny);
+        }
+    }
+}
+
+void arch_panic_registers(arch_context_t *ctx, int tiny)
+{
+    kprintf("    ELR %016lx SP %016lx PSTATE %08lx\n", ctx->elr, ctx->sp, ctx->spsr);
+    if (!tiny)
+        for (int i = 0; i < 31; i += 4) {
+            kprintf("    ");
+            for (int j = i; j < i + 4 && j < 31; j++)
+                kprintf("X%02d %016lx ", j, ctx->regs[j]);
+            kprintf("\n");
+        }
+}

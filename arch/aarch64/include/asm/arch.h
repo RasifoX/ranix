@@ -1,0 +1,92 @@
+/*
+ * SPDX-FileCopyrightText: 2026 RasifoX
+ * SPDX-License-Identifier: EUPL-1.2
+ */
+#ifndef ASM_ARCH_H
+#define ASM_ARCH_H
+
+/* What common code asks of the CPU, aarch64's answers (see the x86_64 header
+ * for the contract). */
+
+#include <uapi/types.h>
+#include <asm/context.h>
+
+#define smp_mb()  __asm__ volatile("dsb ish" ::: "memory")
+#define smp_rmb() __asm__ volatile("dsb ishld" ::: "memory")
+#define smp_wmb() __asm__ volatile("dsb ishst" ::: "memory")
+#define cpu_relax() __asm__ volatile("yield" ::: "memory")
+#define arch_flush_icache() __asm__ volatile("dsb ish; ic iallu; dsb ish; isb" ::: "memory")
+
+/* Freshly written instructions at [va, va+len) (a kernel mapping) made visible
+ * to every CPU's instruction cache: clean D to PoC, then invalidate I across the
+ * inner-shareable domain (ic ialluis, not the CPU-local iallu) or a core the
+ * process migrates to later fetches stale instructions. */
+static inline void arch_sync_icache(uintptr_t va, size_t len)
+{
+	for (uintptr_t l = va & ~(uintptr_t)63; l < va + len; l += 64)
+		__asm__ volatile("dc cvac, %0" :: "r"(l) : "memory");
+	__asm__ volatile("dsb ish; ic ialluis; dsb ish; isb" ::: "memory");
+}
+
+/* write [va, va+len) back to memory for a reader with its caches off */
+static inline void arch_clean_dcache(uintptr_t va, size_t len)
+{
+	for (uintptr_t l = va & ~(uintptr_t)63; l < va + len; l += 64)
+		__asm__ volatile("dc cvac, %0" :: "r"(l) : "memory");
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+/* PAN enforcement is not on yet: the hooks every user access goes through */
+static inline void arch_user_access_begin(void) { __asm__ volatile("" ::: "memory"); }
+static inline void arch_user_access_end(void)   { __asm__ volatile("" ::: "memory"); }
+
+/* Write-back for a non-snooping device: the devices that read our memory on
+ * these boards (virtio, the firmware framebuffer) see it coherently */
+static inline void arch_dcache_wb_line(void *p) { (void)p; }
+static inline void arch_dcache_wb_range(void *p, size_t len) { (void)p; (void)len; }
+/* mismatched cache attributes for one physical page are not allowed */
+#define ARCH_ALIAS_MAP_OK  0
+
+/* the generic timer's virtual count */
+static inline uint64_t arch_counter(void)
+{
+	uint64_t c;
+	__asm__ volatile("mrs %0, cntvct_el0" : "=r"(c));
+	return c;
+}
+
+static inline int arch_hw_random64(uint64_t *out) { (void)out; return 0; }
+
+#define ARCH_AUDIT_ARCH    0xc00000b7u             /* AUDIT_ARCH_AARCH64: seccomp_data.arch */
+#define ARCH_UTS_MACHINE   "aarch64"
+#define ARCH_ELF_HWCAP     3               /* AT_HWCAP: HWCAP_FP | HWCAP_ASIMD */
+#define ARCH_ELF_MACHINE   183                     /* EM_AARCH64 */
+/* the lowest kernel virtual address: a pointer below it is not the kernel's */
+#define ARCH_KERNEL_VA_MIN 0xFFFF000000000000UL
+#define ARCH_IOREMAP_BASE  0xFFFFFFC000000000UL
+
+/* a core file's NT_PRSTATUS registers: how many, and filled from a saved
+ * user context in the order the arch's user_regs_struct has them */
+#define ARCH_CORE_NGREG    34
+void arch_core_regs(uint64_t *r, const arch_context_t *c);
+
+/* The counter user space reads for the vDSO clock: 0 with *mult and *shift set
+ * so ns = (count delta * mult) >> shift, -1 when there is none to trust (the
+ * vDSO then falls back to the per-tick base). Called once at vDSO setup. */
+int arch_vdso_counter(uint32_t *mult, uint32_t *shift);
+/* The clock (ns, monotonic base) at a counter value already read; 0 when the
+ * arch cannot say. */
+uint64_t arch_counter_ns(uint64_t cnt);
+
+/* Copy n bytes between kernel and user memory; a fault on the user side ends
+ * it through __ex_table. Returns the bytes NOT copied (0 on success). */
+unsigned long arch_copy_user(void *dst, const void *src, unsigned long n);
+
+/* no faster copy than the generic word loop: leave it to that */
+static inline int arch_memcpy_fast(void *dst, const void *src, size_t n) { (void)dst; (void)src; (void)n; return 0; }
+static inline int arch_memset_fast(void *dst, int c, size_t n) { (void)dst; (void)c; (void)n; return 0; }
+
+/* an undefined instruction: the trap every board takes (panic_test) */
+static inline void arch_trap_undefined(void) { __asm__ volatile("udf #0"); }
+
+#endif

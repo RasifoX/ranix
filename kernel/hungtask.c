@@ -113,11 +113,7 @@ void hung_backtrace(process_t *p)
 {
 	arch_context_t *ctx = p->ctx;
 	if (!ctx) return;
-#if defined(__x86_64__)
-	uint64_t pc = ctx->rip, fp = ctx->rbp;
-#else
-	uint64_t pc = ctx->elr, fp = ctx->regs[29];
-#endif
+	uint64_t pc = CTX_PC(ctx), fp = CTX_FP(ctx);
 	uint64_t off = 0;
 	const char *s = ksym_lookup(pc, &off);
 	if (s) kprintf(KERN_WARN "hung:   %s+0x%lx (0x%016lx)\n", s, off, pc);

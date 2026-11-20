@@ -15,12 +15,14 @@
 
 typedef struct { char *p; size_t rem; } hw_out_t;
 
+void hw_str(hw_out_t *o, const char *s);   /* raw text */
 void hw_begin(hw_out_t *o, const char *cls, const char *name);
 void hw_kv(hw_out_t *o, const char *key, uint64_t v);
 void hw_ks(hw_out_t *o, const char *key, const char *s);   /* s: no spaces */
 void hw_end(hw_out_t *o);
 
 typedef void (*hwdiag_fn)(hw_out_t *o);
+void arch_hwdiag_cpu(hw_out_t *o);   /* the CPU's thermal/power lines (arch) */
 
 /* Up to HWDIAG_MAX providers; called in process context from procfs reads. */
 #define HWDIAG_MAX 12

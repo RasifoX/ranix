@@ -1066,10 +1066,6 @@ static mq_t mq_table[MQ_MAX];
 static spinlock_t mq_lock = SPINLOCK_INIT;
 
 typedef struct { long mq_flags, mq_maxmsg, mq_msgsize, mq_curmsgs; } mq_attr_t;
-#define O_EXCL   0x80
-#define O_RDONLY 0
-#define O_WRONLY 1
-#define O_RDWR   2
 
 static ssize_t mqfd_read(vfs_file_t *file, void *buf, size_t len)
 {

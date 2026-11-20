@@ -42,11 +42,7 @@
 
 /* Boot-path pets. Long steps with bounded timeouts (DHCP, disk probing) must not
  * add up to a false reset, and a step that truly hangs stops the pets. */
-#if defined(__x86_64__)
 #define WD_BOOT_PROGRESS() watchdog_touch()
-#else
-#define WD_BOOT_PROGRESS() do { } while (0)
-#endif
 
 
 fb_info_t global_fb;
@@ -212,7 +208,6 @@ static int pmm_carve_1g_pool(uint64_t exc[8][2], int n_exc, uint64_t free_start,
 static int pmm_keep_pstore(uint64_t exc[8][2], int n_exc, uint64_t free_start,
                            uint64_t pool_lo, int hp_blocks)
 {
-#if defined(__x86_64__)
 	uint64_t ps_base, ps_size;
 	if (pstore_region(free_start, &ps_base, &ps_size) == 0) {
 		uint64_t pool_end = pool_lo + (uint64_t)hp_blocks * HUGE_1G_SIZE;
@@ -226,7 +221,6 @@ static int pmm_keep_pstore(uint64_t exc[8][2], int n_exc, uint64_t free_start,
 			n_exc++;
 		}
 	}
-#endif
 	return n_exc;
 }
 
@@ -327,11 +321,7 @@ static void keymap_from_cmdline(void)
 static void panic_test_if_asked(void)
 {
 	if (cmdline_has("panic_test")) {
-#if defined(__x86_64__)
-		__asm__ volatile("ud2");
-#else
-		__asm__ volatile("udf #0");
-#endif
+		arch_trap_undefined();
 	}
 }
 
@@ -540,9 +530,7 @@ void kernel_main(void)
 
 	setup_physical_memory(global_fb_phys, fb_sz, cfg);
 	keymap_from_cmdline();
-#if defined(__x86_64__)
 	pstore_attach();
-#endif
 	heap_init();
 
 	/* framebuffer TTY needs kmalloc — init after heap */
@@ -560,9 +548,7 @@ void kernel_main(void)
 
 	irq_init();
 	board_irq_init();
-#if defined(__x86_64__)
 	watchdog_init();   /* armed before anything below can stall the boot */
-#endif
 
 	panic_test_if_asked();
 
@@ -584,13 +570,9 @@ void kernel_main(void)
 	irq_enable();
 	rtc_init();
 	smp_init();
-#if defined(__x86_64__)
 	arch_idle_init();
-#endif
 	buddy_init_percpu(smp_ncpus);   /* enable per-CPU order-0 page caches */
-#if defined(__x86_64__)
 	watchdog_start();
-#endif
 	WD_BOOT_PROGRESS();
 	splash_progress(10);
 	board_drivers_register();
@@ -600,9 +582,7 @@ void kernel_main(void)
 	WD_BOOT_PROGRESS();
 	splash_progress(30);
 	fbdev_init();
-#ifdef __x86_64__
 	prof_init();                    /* /dev/prof, root only: the tick sampler (tests/bench.py BENCH_PROF) */
-#endif
 	drm_init();                     /* /dev/dri: KMS on the firmware's mode */
 	thermal_guard_init();           /* package temperature limit until ACPI drives the fan */
 	rescue_init();                  /* udp rescue channel + /dev/rescue (kernel/rescue.c) */
@@ -623,9 +603,7 @@ void kernel_main(void)
 
 	start_init();
 
-#if defined(__x86_64__)
 	watchdog_boot_done();
-#endif
 
 	boot_cpu_idle_loop();
 }

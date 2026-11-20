@@ -368,18 +368,9 @@ typedef struct {
 	uint32_t    vmflags;
 } mmap_file_t;
 
-/* Freshly mapped instructions must reach the instruction cache (aarch64 keeps
- * the two caches apart). */
-static void mmap_sync_icache(uintptr_t pp)
-{
-#if defined(__aarch64__)
-	for (uintptr_t l = pp; l < pp + PAGE_SIZE; l += 64)
-		__asm__ volatile("dc cvac, %0" :: "r"(l) : "memory");
-	__asm__ volatile("dsb ish; ic ialluis; dsb ish; isb" ::: "memory");
-#else
-	(void)pp;
-#endif
-}
+/* Freshly mapped instructions must reach the instruction cache (where the
+ * arch keeps the two caches apart). */
+static void mmap_sync_icache(uintptr_t pp) { arch_sync_icache(pp, PAGE_SIZE); }
 
 /* The file hands out its own pages one at a time (mmap_page fop). */
 static long mmap_file_pages(const mmap_file_t *m)
@@ -423,9 +414,9 @@ static long mmap_file_fop(const mmap_file_t *m)
 	int cacheable = f->inode->fops->mmap_cacheable;
 	uint64_t file_off = m->off;
 	uint32_t pte_flags = m->vmflags | (cacheable ? 0 : VM_NOCACHE);
-#ifdef __x86_64__
+	/* write-combining where the arch has it (each arch's vm maps VM_WC to its
+	 * nearest: PAT WC on x86_64, Normal-NC on aarch64) */
 	if (f->inode->fops->mmap_wc) pte_flags = (pte_flags & ~(uint32_t)VM_NOCACHE) | VM_WC;
-#endif
 	if (f->inode->fops->mmap_keep_pages) pte_flags |= VM_NOFREE;
 	for (uint64_t v = va; v < va + len; v += PAGE_SIZE) {
 		uint64_t phys = f->inode->fops->mmap(f, (off_t)file_off);

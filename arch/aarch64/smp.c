@@ -89,3 +89,18 @@ void arch_smp_ipi_ack(void)
 {
 	/* EOI for SGI is handled by the GIC irq_dispatch path */
 }
+
+/* the device tree's CPU nodes; the page tables must be in memory, not just in
+ * this CPU's cache, before a secondary walks them with its caches off */
+int arch_smp_cpu_count(void)
+{
+	mmu_clean_tables_poc();
+	return (int)fdt_get_info()->num_cpus;
+}
+
+/* the 4-level L0 roots the trampoline loads into TTBR0/TTBR1 */
+void arch_smp_ap_roots(uint64_t *root0, uint64_t *root1)
+{
+	*root0 = (uint64_t)kernel_l0;
+	*root1 = (uint64_t)kernel_l0_high;
+}

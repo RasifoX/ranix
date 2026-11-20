@@ -14,180 +14,59 @@
 #include <kernel/proc.h>
 #include <kernel/errno.h>
 
-/* v8.0-safe atomic RMW (cortex-a72 has no LSE, so we cannot let the compiler
- * emit ldadd/etc via __atomic — it would be an undefined instruction). x86
- * uses LOCK xadd. Used for shared refcounts (vm/fd_table) under SMP. */
+/* Atomic read-modify-write for shared refcounts and flags under SMP. The
+ * compiler's __atomic builtins emit each arch's own form: LOCK xadd/cmpxchg on
+ * x86_64, an LL/SC loop on aarch64 (built -march=armv8-a -mno-outline-atomics,
+ * so no LSE instruction a cortex-a72 lacks, and no libgcc helper call). An arch
+ * whose CPU cannot do one width in hardware (64-bit on a 32-bit CPU) supplies
+ * the __atomic_*_8 helper the compiler calls instead. Sequentially consistent,
+ * as the hand-written loops were (acquire+release). */
 uint32_t atomic_fetch_add32(volatile uint32_t *p, uint32_t v)
 {
-#if defined(__aarch64__)
-	uint32_t old, nw, res;
-	__asm__ volatile(
-		"1: ldaxr %w0, [%3]\n"
-		"   add   %w1, %w0, %w4\n"
-		"   stlxr %w2, %w1, [%3]\n"
-		"   cbnz  %w2, 1b\n"
-		: "=&r"(old), "=&r"(nw), "=&r"(res)
-		: "r"(p), "r"(v) : "memory");
-	return old;
-#elif defined(__x86_64__)
-	__asm__ volatile("lock xaddl %0, %1" : "+r"(v), "+m"(*p) :: "memory");
-	return v;
-#else
-	uint32_t old = *p; *p = old + v; return old;
-#endif
+	return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST);
 }
 
 uint32_t atomic_sub_fetch32(volatile uint32_t *p, uint32_t v)
 {
-#if defined(__aarch64__)
-	uint32_t nw, res;
-	__asm__ volatile(
-		"1: ldaxr %w0, [%2]\n"
-		"   sub   %w0, %w0, %w3\n"
-		"   stlxr %w1, %w0, [%2]\n"
-		"   cbnz  %w1, 1b\n"
-		: "=&r"(nw), "=&r"(res)
-		: "r"(p), "r"(v) : "memory");
-	return nw;
-#elif defined(__x86_64__)
-	uint32_t neg = (uint32_t)(-(int32_t)v);
-	__asm__ volatile("lock xaddl %0, %1" : "+r"(neg), "+m"(*p) :: "memory");
-	return neg - v;
-#else
-	*p -= v; return *p;
-#endif
+	return __atomic_sub_fetch(p, v, __ATOMIC_SEQ_CST);
 }
 
 uint64_t atomic_fetch_add64(volatile uint64_t *p, uint64_t v)
 {
-#if defined(__aarch64__)
-	uint64_t old, nw; uint32_t res;
-	__asm__ volatile(
-		"1: ldaxr %0, [%3]\n"
-		"   add   %1, %0, %4\n"
-		"   stlxr %w2, %1, [%3]\n"
-		"   cbnz  %w2, 1b\n"
-		: "=&r"(old), "=&r"(nw), "=&r"(res)
-		: "r"(p), "r"(v) : "memory");
-	return old;
-#elif defined(__x86_64__)
-	__asm__ volatile("lock xaddq %0, %1" : "+r"(v), "+m"(*p) :: "memory");
-	return v;
-#else
-	uint64_t old = *p; *p = old + v; return old;
-#endif
+	return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST);
 }
 
 uint64_t atomic_sub_fetch64(volatile uint64_t *p, uint64_t v)
 {
-#if defined(__aarch64__)
-	uint64_t nw; uint32_t res;
-	__asm__ volatile(
-		"1: ldaxr %0, [%2]\n"
-		"   sub   %0, %0, %3\n"
-		"   stlxr %w1, %0, [%2]\n"
-		"   cbnz  %w1, 1b\n"
-		: "=&r"(nw), "=&r"(res) : "r"(p), "r"(v) : "memory");
-	return nw;
-#elif defined(__x86_64__)
-	uint64_t neg = (uint64_t)(-(int64_t)v);
-	__asm__ volatile("lock xaddq %0, %1" : "+r"(neg), "+m"(*p) :: "memory");
-	return neg - v;
-#else
-	*p -= v; return *p;
-#endif
+	return __atomic_sub_fetch(p, v, __ATOMIC_SEQ_CST);
 }
 
 /* Compare-and-swap: if *p == old, store new. Returns the value *p held before. */
 uint32_t atomic_cmpxchg32(volatile uint32_t *p, uint32_t old, uint32_t nw)
 {
-#if defined(__aarch64__)
-	uint32_t prev; uint32_t res;
-	__asm__ volatile(
-		"1: ldaxr %w0, [%2]\n"
-		"   cmp   %w0, %w3\n"
-		"   b.ne  2f\n"
-		"   stlxr %w1, %w4, [%2]\n"
-		"   cbnz  %w1, 1b\n"
-		"2:\n"
-		: "=&r"(prev), "=&r"(res) : "r"(p), "r"(old), "r"(nw) : "memory", "cc");
-	return prev;
-#elif defined(__x86_64__)
-	uint32_t prev;
-	__asm__ volatile("lock cmpxchgl %2, %1"
-		: "=a"(prev), "+m"(*p) : "r"(nw), "0"(old) : "memory");
-	return prev;
-#else
-	uint32_t prev = *p; if (prev == old) *p = nw; return prev;
-#endif
+	__atomic_compare_exchange_n(p, &old, nw, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+	return old;   /* on failure the builtin wrote the value it found */
 }
 
 uint64_t atomic_cmpxchg64(volatile uint64_t *p, uint64_t old, uint64_t nw)
 {
-#if defined(__aarch64__)
-	uint64_t prev; uint32_t res;
-	__asm__ volatile(
-		"1: ldaxr %0, [%2]\n"
-		"   cmp   %0, %3\n"
-		"   b.ne  2f\n"
-		"   stlxr %w1, %4, [%2]\n"
-		"   cbnz  %w1, 1b\n"
-		"2:\n"
-		: "=&r"(prev), "=&r"(res) : "r"(p), "r"(old), "r"(nw) : "memory", "cc");
-	return prev;
-#elif defined(__x86_64__)
-	uint64_t prev;
-	__asm__ volatile("lock cmpxchgq %2, %1"
-		: "=a"(prev), "+m"(*p) : "r"(nw), "0"(old) : "memory");
-	return prev;
-#else
-	uint64_t prev = *p; if (prev == old) *p = nw; return prev;
-#endif
+	__atomic_compare_exchange_n(p, &old, nw, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+	return old;
 }
 
 /* Atomic bit-set / bit-clear on a 32-bit word (returns the previous value). */
 uint32_t atomic_or32(volatile uint32_t *p, uint32_t v)
 {
-#if defined(__aarch64__)
-	uint32_t old, nw, res;
-	__asm__ volatile(
-		"1: ldaxr %w0, [%3]\n"
-		"   orr   %w1, %w0, %w4\n"
-		"   stlxr %w2, %w1, [%3]\n"
-		"   cbnz  %w2, 1b\n"
-		: "=&r"(old), "=&r"(nw), "=&r"(res) : "r"(p), "r"(v) : "memory");
-	return old;
-#elif defined(__x86_64__)
-	uint32_t old, prev;
-	do { old = *p; prev = atomic_cmpxchg32(p, old, old | v); } while (prev != old);
-	return old;
-#else
-	uint32_t old = *p; *p = old | v; return old;
-#endif
+	return __atomic_fetch_or(p, v, __ATOMIC_SEQ_CST);
 }
 
 uint32_t atomic_and32(volatile uint32_t *p, uint32_t v)
 {
-#if defined(__aarch64__)
-	uint32_t old, nw, res;
-	__asm__ volatile(
-		"1: ldaxr %w0, [%3]\n"
-		"   and   %w1, %w0, %w4\n"
-		"   stlxr %w2, %w1, [%3]\n"
-		"   cbnz  %w2, 1b\n"
-		: "=&r"(old), "=&r"(nw), "=&r"(res) : "r"(p), "r"(v) : "memory");
-	return old;
-#elif defined(__x86_64__)
-	uint32_t old, prev;
-	do { old = *p; prev = atomic_cmpxchg32(p, old, old & v); } while (prev != old);
-	return old;
-#else
-	uint32_t old = *p; *p = old & v; return old;
-#endif
+	return __atomic_fetch_and(p, v, __ATOMIC_SEQ_CST);
 }
 
-/* Verify the atomic RMW assembly produces correct results (the LL/SC loops and
- * LOCK forms are easy to mis-encode). Panics on mismatch so a broken build can
+/* Verify the atomic RMW produces correct results (a wrong builtin lowering or a
+ * broken arch helper). Panics on mismatch so a broken build can
  * never boot. Concurrency itself is exercised by the SMP cow-race test, which
  * pounds the vm refcount through atomic_fetch_add32/sub32. */
 void atomic_selftest(void)

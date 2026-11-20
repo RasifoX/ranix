@@ -96,15 +96,7 @@ static int hexdec(uint8_t *dst, const char *src, size_t n)
 
 static uint64_t rdtsc_any(void)
 {
-#if defined(__x86_64__)
-	uint32_t lo, hi;
-	__asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
-	return (uint64_t)hi << 32 | lo;
-#else
-	uint64_t v;
-	__asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
-	return v;
-#endif
+	return arch_counter();
 }
 
 /* HMAC-SHA256 over the concatenation of up to three pieces. */

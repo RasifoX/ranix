@@ -28,6 +28,14 @@ void   klog_setup(void);           /* once the command line is known */
 void   klog_set_console_level(int level);
 void   kpanic(const char *msg) __attribute__((noreturn));
 void   panic_report(const char *msg, arch_context_t *ctx) __attribute__((noreturn));
+/* The panic screen's arch parts (arch/<arch>/exceptions.c): keep the fault
+ * registers, decode the fault, print the register file. */
+void   arch_panic_snapshot(void);
+void   arch_panic_fault(arch_context_t *ctx, uint64_t sp, int compact, int tiny);
+void   arch_panic_registers(arch_context_t *ctx, int tiny);
+/* a fault address and access kind read in human terms (kernel/kprintf.c) */
+void   panic_fault_detail(uint64_t fa, uint64_t sp, int is_write,
+                          int is_perm, int is_fetch, int compact, int tiny);
 void   kprintf_set_fb(void);
 void   kprintf_flush(void);
 size_t kprintf_read_log(char *dst, size_t max);

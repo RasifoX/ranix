@@ -8,6 +8,12 @@
 #include <uapi/types.h>
 
 /* PCI config space access (x86_64 port I/O) */
+/* configuration space as the platform reaches it (arch or board code; no PCI:
+ * reads all ones, writes go nowhere) */
+uint32_t arch_pci_cfg_read32(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg);
+void     arch_pci_cfg_write32(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg, uint32_t v);
+void     arch_pci_cfg_write8(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg, uint8_t v);
+
 uint32_t pci_read32(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg);
 uint16_t pci_read16(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg);
 void     pci_write32(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg, uint32_t v);

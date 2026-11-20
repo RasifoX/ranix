@@ -39,20 +39,8 @@
 #define NT_FPREGSET 2
 #define SIGTRAP_  5
 
-#if defined(__x86_64__)
-typedef struct {
-	uint64_t r15, r14, r13, r12, rbp, rbx;
-	uint64_t r11, r10, r9, r8;
-	uint64_t rax, rcx, rdx, rsi, rdi, orig_rax;
-	uint64_t rip, cs, eflags, rsp, ss;
-	uint64_t fs_base, gs_base, ds, es, fs, gs;
-} ptrace_regs_t;
-#else
-typedef struct {
-	uint64_t regs[31];
-	uint64_t sp, pc, pstate;
-} ptrace_regs_t;
-#endif
+/* user_regs_struct as this ABI lays it out (asm/ptrace.h) */
+#include <asm/ptrace.h>
 
 static void ptrace_do_stop(process_t *p)
 {
@@ -127,17 +115,12 @@ int ptrace_trap(int si_code)
  * the single-step state is a per-process flag, not a saved-frame bit, so it
  * survives the scheduler's context save/restore across the ptrace stop. TF is
  * (re)set on whatever frame is about to iret to user — Linux's TIF_SINGLESTEP
- * model. aarch64 software-step is a separate mechanism (TODO). */
+ * model; the arch sets its own step bit (aarch64 software-step: TODO). */
 void ptrace_apply_singlestep(arch_context_t *c)
 {
-#if defined(__x86_64__)
 	process_t *p = task_current();
-	if (!p || (c->cs & 3) != 3) return;   /* only on user returns */
-	if (p->single_step) c->rflags |= (1UL << 8);   /* RFLAGS.TF */
-	else                c->rflags &= ~(1UL << 8);
-#else
-	(void)c;
-#endif
+	if (!p || !CTX_FROM_USER(c)) return;   /* only on user returns */
+	arch_ptrace_single_step(c, p->single_step);
 }
 
 static void ptrace_report(process_t *p, int status, int kind)
@@ -270,24 +253,7 @@ static int ptrace_get_regs(process_t *tracee, ptrace_regs_t *ur)
 	arch_context_t *c = tracee->uctx ? tracee->uctx : tracee->ctx;
 	if (!c) return -EIO;
 	__builtin_memset(ur, 0, sizeof(*ur));
-#if defined(__x86_64__)
-	ur->r15 = c->r15; ur->r14 = c->r14; ur->r13 = c->r13; ur->r12 = c->r12;
-	ur->rbp = c->rbp; ur->rbx = c->rbx;
-	ur->r11 = c->r11; ur->r10 = c->r10; ur->r9  = c->r9;  ur->r8  = c->r8;
-	ur->rax = c->rax; ur->rcx = c->rcx; ur->rdx = c->rdx;
-	ur->rsi = c->rsi; ur->rdi = c->rdi;
-	ur->orig_rax = (tracee->in_syscall || tracee->ptrace_stop == 2)
-	             ? (uint64_t)(long)tracee->last_syscall : (uint64_t)-1;
-	/* Linux's selectors, not ours: gdb tells 64-bit from 32-bit by the value of cs */
-	ur->rip = c->rip; ur->cs  = 0x33;  ur->eflags  = c->rflags;
-	ur->rsp = c->rsp; ur->ss  = 0x2b;
-	ur->fs_base = tracee->tls_base;
-#else
-	for (int i = 0; i < 31; i++) ur->regs[i] = c->regs[i];
-	ur->sp     = c->sp;
-	ur->pc     = c->elr;
-	ur->pstate = c->spsr;
-#endif
+	arch_ptrace_get_regs(tracee, c, ur);
 	return 0;
 }
 
@@ -295,26 +261,7 @@ static int ptrace_set_regs(process_t *tracee, const ptrace_regs_t *ur)
 {
 	arch_context_t *c = tracee->uctx ? tracee->uctx : tracee->ctx;
 	if (!c) return -EIO;
-#if defined(__x86_64__)
-	c->r15 = ur->r15; c->r14 = ur->r14; c->r13 = ur->r13; c->r12 = ur->r12;
-	c->rbp = ur->rbp; c->rbx = ur->rbx;
-	c->r11 = ur->r11; c->r10 = ur->r10; c->r9  = ur->r9;  c->r8  = ur->r8;
-	c->rax = ur->rax; c->rcx = ur->rcx; c->rdx = ur->rdx;
-	c->rsi = ur->rsi; c->rdi = ur->rdi;
-	c->rip = ur->rip;
-	/* a tracee runs at ring 3 — sanitize like rt_sigreturn: keep the user
-	 * arithmetic flags, force IF=1 / IOPL=0 so SETREGS can't disable IRQs or
-	 * grant I/O privilege in the tracee. */
-	c->rflags = (ur->eflags & 0x00000CD5UL) | 0x202UL;
-	c->rsp = ur->rsp;
-#else
-	for (int i = 0; i < 31; i++) c->regs[i] = ur->regs[i];
-	c->sp   = ur->sp;
-	c->elr  = ur->pc;
-	/* keep only NZCV; force EL0t + IRQs-enabled so SETREGS can't make the
-	 * tracee eret into EL1 (local root). Same sanitize as rt_sigreturn. */
-	c->spsr = ur->pstate & 0xF0000000UL;
-#endif
+	arch_ptrace_set_regs(c, ur);   /* sanitized as rt_sigreturn: never kernel mode */
 	return 0;
 }
 
@@ -335,16 +282,21 @@ static long ptrace_regset(process_t *tracee, uint64_t type, uint64_t uiov, int w
 		iov.len = n;
 		return copy_to_user((void *)uiov, &iov, sizeof(iov)) ? -14 : 0;
 	}
-#if defined(__x86_64__)
 	if (type == NT_FPREGSET) {
 		arch_context_t *c = tracee->uctx ? tracee->uctx : tracee->ctx;
-		uint64_t n = iov.len < sizeof(c->fxsave) ? iov.len : sizeof(c->fxsave);
-		if (write) return copy_from_user(c->fxsave, iov.base, n) ? -14 : 0;
-		if (copy_to_user(iov.base, c->fxsave, n) != 0) return -EFAULT;
+		size_t fl = 0;
+		void *fp = c ? arch_ptrace_fpregs(c, &fl) : NULL;
+		if (!fp) return -EINVAL;               /* no FP image a tracer can see */
+		uint64_t n = iov.len < fl ? iov.len : fl;
+		if (write) {
+			if (copy_from_user(fp, iov.base, n) != 0) return -EFAULT;
+			arch_ptrace_fpregs_written(c);
+			return 0;
+		}
+		if (copy_to_user(iov.base, fp, n) != 0) return -EFAULT;
 		iov.len = n;
 		return copy_to_user((void *)uiov, &iov, sizeof(iov)) ? -14 : 0;
 	}
-#endif
 	return -EINVAL;
 }
 
@@ -403,20 +355,26 @@ static long ptrace_regs_req(process_t *p, process_t *tracee, long request, uint6
 		if (tracee->tracer != (pid_t)p->pid) return -ESRCH;
 		return ptrace_regset(tracee, addr, data, request == PTRACE_SETREGSET);
 
-#if defined(__x86_64__)
+	/* the user-area requests, where the ABI has them (x86_64; arm64 has only
+	 * the regsets): FP registers whole, one register by its offset */
 	case PTRACE_GETFPREGS:
 	case PTRACE_SETFPREGS: {
+		if (!ARCH_PTRACE_USER_AREA) return -ENOSYS;
 		if (tracee->tracer != (pid_t)p->pid) return -ESRCH;
 		arch_context_t *c = tracee->uctx ? tracee->uctx : tracee->ctx;
 		if (!c) return -EIO;
+		size_t fl = 0;
+		void *fp = arch_ptrace_fpregs(c, &fl);
+		if (!fp) return -EIO;
 		if (request == PTRACE_GETFPREGS)
-			return copy_to_user((void *)data, c->fxsave, sizeof(c->fxsave)) ? -14 : 0;
-		if (copy_from_user(c->fxsave, (void *)data, sizeof(c->fxsave)) != 0) return -EFAULT;
-		*(uint32_t *)&c->fxsave[24] &= 0xffff;   /* reserved MXCSR bits #GP in fxrstor */
+			return copy_to_user((void *)data, fp, fl) ? -14 : 0;
+		if (copy_from_user(fp, (void *)data, fl) != 0) return -EFAULT;
+		arch_ptrace_fpregs_written(c);
 		return 0;
 	}
 
 	case PTRACE_PEEKUSER: {
+		if (!ARCH_PTRACE_USER_AREA) return -ENOSYS;
 		if (tracee->tracer != (pid_t)p->pid) return -ESRCH;
 		ptrace_regs_t ur;
 		uint64_t val = 0;
@@ -430,6 +388,7 @@ static long ptrace_regs_req(process_t *p, process_t *tracee, long request, uint6
 	}
 
 	case PTRACE_POKEUSER: {
+		if (!ARCH_PTRACE_USER_AREA) return -ENOSYS;
 		if (tracee->tracer != (pid_t)p->pid) return -ESRCH;
 		ptrace_regs_t ur;
 		if (addr & 7) return -EIO;
@@ -439,7 +398,6 @@ static long ptrace_regs_req(process_t *p, process_t *tracee, long request, uint6
 		((uint64_t *)&ur)[addr / 8] = data;
 		return ptrace_set_regs(tracee, &ur);
 	}
-#endif
 
 	case PTRACE_GETREGS: {
 		if (tracee->tracer != (pid_t)p->pid) return -ESRCH;   /* only the tracer may peek */
@@ -561,12 +519,10 @@ static long ptrace_req(process_t *p, process_t *tracee, long request, uint64_t a
 
 	case PTRACE_GETREGSET:
 	case PTRACE_SETREGSET:
-#if defined(__x86_64__)
 	case PTRACE_GETFPREGS:
 	case PTRACE_SETFPREGS:
 	case PTRACE_PEEKUSER:
 	case PTRACE_POKEUSER:
-#endif
 	case PTRACE_GETREGS:
 	case PTRACE_SETREGS:
 		return ptrace_regs_req(p, tracee, request, addr, data);

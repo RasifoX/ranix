@@ -59,11 +59,7 @@ static uint64_t kernel_pt_phys;
 static vm_space_t _kernel_vm_space;
 vm_space_t *kernel_vm_space = &_kernel_vm_space;
 
-#ifdef __aarch64__
-static uint64_t ioremap_vaddr = 0xFFFFFFC000000000UL;
-#else
-static uint64_t ioremap_vaddr = 0xFFFFFFFFC0000000UL;
-#endif
+static uint64_t ioremap_vaddr = ARCH_IOREMAP_BASE;
 
 static spinlock_t vm_lock = SPINLOCK_INIT;
 
@@ -201,14 +197,8 @@ static inline int fault_cow_copy(process_t *p, uint64_t vaddr, uint64_t paddr, u
 	if (!new_p) { cgroup_uncharge_mem(p->vm, PAGE_SIZE); return may_kill ? ret : FAULT_NOMEM; }
 	memcpy((void *)PHYS_TO_VIRT(new_p), (void *)PHYS_TO_VIRT(paddr), PAGE_SIZE);
 	anon_page_mark((uint64_t)new_p);   /* the copy is this space's own */
-#if defined(__aarch64__)
-	if (cow_exec) {
-		uintptr_t pp = (uintptr_t)PHYS_TO_VIRT(new_p);
-		for (uintptr_t l = pp; l < pp + PAGE_SIZE; l += 64)
-			__asm__ volatile("dc cvac, %0" :: "r"(l) : "memory");
-		__asm__ volatile("dsb ish; ic ialluis; dsb ish; isb" ::: "memory");
-	}
-#endif
+	if (cow_exec)
+		arch_sync_icache((uintptr_t)PHYS_TO_VIRT(new_p), PAGE_SIZE);
 	if (vm_map(p->vm, vaddr, (uint64_t)new_p, VM_USER | VM_READ | VM_WRITE | cow_exec) == 0) {
 		/* A multithreaded space shares this page table across CPUs: a sibling
 		 * thread may hold a stale writable TLB entry for the old page. Defer the

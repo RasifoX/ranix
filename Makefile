@@ -120,6 +120,8 @@ ifeq ($(ARCH),aarch64)
         arch/aarch64/exceptions.c \
         arch/aarch64/irq.c \
         arch/aarch64/cpu.c \
+        arch/aarch64/ptrace.c \
+        arch/aarch64/signal.c \
         arch/aarch64/mmu.c \
         arch/aarch64/vm.c \
         arch/aarch64/smp.c \
@@ -150,6 +152,10 @@ else ifeq ($(ARCH),x86_64)
     QEMU_KERNEL = $(TARGET)
     SRCS_ARCH = \
         arch/x86_64/cpu.c \
+        arch/x86_64/pci.c \
+        arch/x86_64/ptrace.c \
+        arch/x86_64/signal.c \
+        arch/x86_64/hwdiag.c \
         arch/x86_64/irq.c \
         arch/x86_64/gdt.c \
         arch/x86_64/idt.c \

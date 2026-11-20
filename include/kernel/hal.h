@@ -7,25 +7,7 @@
 
 #include <asm/context.h>
 
-#if defined(__aarch64__)
-#define smp_mb()  __asm__ volatile("dsb ish" ::: "memory")
-#define smp_rmb() __asm__ volatile("dsb ishld" ::: "memory")
-#define smp_wmb() __asm__ volatile("dsb ishst" ::: "memory")
-#define arch_flush_icache() __asm__ volatile("dsb ish; ic iallu; dsb ish; isb" ::: "memory")
-#define cpu_relax() __asm__ volatile("yield" ::: "memory")
-#elif defined(__x86_64__)
-#define smp_mb()  __asm__ volatile("mfence" ::: "memory")
-#define smp_rmb() __asm__ volatile("lfence" ::: "memory")
-#define smp_wmb() __asm__ volatile("sfence" ::: "memory")
-#define arch_flush_icache() __asm__ volatile("" ::: "memory")
-#define cpu_relax() __asm__ volatile("pause" ::: "memory")
-#else
-#define smp_mb()  __asm__ volatile("" ::: "memory")
-#define smp_rmb() __asm__ volatile("" ::: "memory")
-#define smp_wmb() __asm__ volatile("" ::: "memory")
-#define arch_flush_icache() __asm__ volatile("" ::: "memory")
-#define cpu_relax() __asm__ volatile("" ::: "memory")
-#endif
+#include <asm/arch.h>   /* barriers, counter, icache, user-access hooks */
 
 void arch_halt(void);
 /* Idle-halt with a race-free wakeup check: disable IRQs, and only if *flag is
@@ -38,6 +20,17 @@ void arch_idle_deep(volatile int *flag, int deep);  /* the same, deeper if deep 
 void arch_tick_slow(int slow);                      /* this CPU's timer: TICK_SLOW times slower */
 #define TICK_SLOW 10
 void arch_yield(void);
+void arch_idle_init(void);   /* deeper idle states, where the CPU has them */
+void prof_init(void);        /* /dev/prof tick sampler, where the arch has one */
+int  arch_has_sleep(void);   /* the platform can suspend (S3/S0ix) */
+
+/* Text the arch writes into a buffer common code owns (/proc/cpuinfo) */
+typedef struct arch_text {
+	void (*str)(void *c, const char *s);
+	void (*u64)(void *c, uint64_t v);
+	void *c;
+} arch_text_t;
+void arch_cpuinfo(arch_text_t *t, int cpu);   /* one CPU, after its "processor" line */
 void arch_cpu_init(void);
 
 /* Initialize a fresh CPU context for a kernel task. */
@@ -81,6 +74,11 @@ typedef struct cpu_context {
 /* Get the current CPU's context structure. Implemented in arch/ */
 cpu_context_t *arch_get_cpu_ctx(void);
 
+/* SMP: how many CPUs the firmware lists (ACPI MADT, device tree); readies
+ * what the secondaries need before they start */
+int  arch_smp_cpu_count(void);
+/* SMP: the page-table roots a secondary's trampoline loads (0 when it takes none) */
+void arch_smp_ap_roots(uint64_t *root0, uint64_t *root1);
 /* SMP: bring secondary CPU online (arch-specific boot sequence) */
 void arch_smp_boot_cpu(int cpu_id);
 /* SMP: send reschedule IPI to cpu_id */
@@ -97,18 +95,14 @@ void arch_set_user_kstack(uint64_t kstack_top);
 struct process;
 void arch_save_tls(struct process *p);
 void arch_restore_tls(struct process *p);
+void arch_reset_tls(struct process *p);   /* exec: no TLS base in the new image */
 
-/* SMAP/PAN enforcement is OFF this phase: the two arch hooks below are no-ops.
- * Every user touch is already routed through them so a later enforcement phase
- * flips the whole tree on by editing only these two lines (x86: stac/clac,
- * aarch64: msr PSTATE.PAN clear/set). */
-#if defined(__x86_64__)
-static inline void arch_user_access_begin(void) { __asm__ volatile("" ::: "memory"); }
-static inline void arch_user_access_end(void)   { __asm__ volatile("" ::: "memory"); }
-#else
-static inline void arch_user_access_begin(void) { __asm__ volatile("" ::: "memory"); }
-static inline void arch_user_access_end(void)   { __asm__ volatile("" ::: "memory"); }
-#endif
+/* monotonic ns from the arch's clock source; 0 when it has none (the tick then) */
+uint64_t arch_mono_ns(void);
+
+/* SMAP/PAN enforcement is OFF this phase: arch_user_access_begin/end (asm/arch.h)
+ * are no-ops. Every user touch is already routed through them so a later
+ * enforcement phase flips the whole tree on in those two hooks per arch. */
 
 /* Bracket helpers for the bulk and user-stack cases (signal frame, ptrace
  * peek/poke) that cannot use copy_*_user. No-ops until enforcement; the single

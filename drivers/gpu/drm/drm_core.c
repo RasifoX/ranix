@@ -49,27 +49,10 @@ uint64_t drm_now_ns(void) { return mono_ns(); }
 void drm_sleep_ms(uint32_t ms) { task_sleep_until(kernel_ticks + ms); }   /* 1 kHz tick */
 
 /* Write the CPU's cache lines for [p, p+len) back to memory: the display and the
- * GPU's GGTT walks do not snoop. CLFLUSHOPT (Skylake+) pipelines where CLFLUSH
- * serialises. */
+ * GPU's GGTT walks do not snoop (asm/arch.h). */
 void drm_cache_flush(void *p, uint64_t len)
 {
-#ifdef __x86_64__
-	static int has_clflushopt = -1;
-	if (has_clflushopt < 0) {
-		uint32_t a = 7, b, c = 0, d;
-		__asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
-		has_clflushopt = (b >> 23) & 1;
-	}
-	uint8_t *q = (uint8_t *)((uintptr_t)p & ~63UL), *end = (uint8_t *)p + len;
-	__asm__ volatile("mfence" ::: "memory");
-	if (has_clflushopt)
-		for (; q < end; q += 64) __asm__ volatile("clflushopt (%0)" :: "r"(q) : "memory");
-	else
-		for (; q < end; q += 64) __asm__ volatile("clflush (%0)" :: "r"(q) : "memory");
-	__asm__ volatile("mfence" ::: "memory");
-#else
-	(void)p; (void)len;
-#endif
+	arch_dcache_wb_range(p, (size_t)len);
 }
 
 /* the same for part of an object, page by page (its pages are not contiguous) */

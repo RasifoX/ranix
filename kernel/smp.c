@@ -62,8 +62,8 @@ static void *percpu_alloc(uint64_t n)
  */
 __attribute__((section(".bss.boot")))
 volatile struct ap_boot_sync {
-	uint64_t ttbr0_phys;    /* offset  0 — aarch64: physical TTBR0 */
-	uint64_t ttbr1_phys;    /* offset  8 — aarch64: physical TTBR1 */
+	uint64_t ttbr0_phys;    /* offset  0 — page-table root 0 (aarch64 TTBR0), when the arch wants it */
+	uint64_t ttbr1_phys;    /* offset  8 — page-table root 1 (aarch64 TTBR1) */
 	uint64_t sp_phys;       /* offset 16 — physical kstack top */
 	int32_t  cpu_id;        /* offset 24 */
 	volatile int32_t ready; /* offset 28 — AP signals when C init done */
@@ -76,15 +76,7 @@ void smp_init(void)
 	all_cpus[0] = arch_get_cpu_ctx();
 	all_cpus[0]->online = 1;
 
-#ifdef __aarch64__
-	mmu_clean_tables_poc();
-	fdt_info_t *fi = fdt_get_info();
-	int ncpus = (int)fi->num_cpus;
-#else
-	/* x86_64: the ACPI MADT lists one enabled Local APIC per CPU. */
-	int ncpus = acpi_detect_cpus();
-	if (ncpus <= 0) ncpus = 1;
-#endif
+	int ncpus = arch_smp_cpu_count();   /* the firmware's CPU list (MADT, device tree) */
 	if (ncpus <= 0) ncpus = 1;
 	if (ncpus > MAX_CPUS) ncpus = MAX_CPUS;
 
@@ -119,25 +111,18 @@ void smp_init(void)
 		ap_boot_sync[i].go        = 0;
 		ap_boot_sync[i].sp_phys   = VIRT_TO_PHYS((uint64_t)(ap_kstacks[i] + KSTACK_SIZE));
 
-#ifdef __aarch64__
-		ap_boot_sync[i].ttbr0_phys = (uint64_t)kernel_l0;   /* 4-level: L0 roots */
-		ap_boot_sync[i].ttbr1_phys = (uint64_t)kernel_l0_high;
-#endif
+		{
+			uint64_t r0 = 0, r1 = 0;
+			arch_smp_ap_roots(&r0, &r1);   /* page-table roots, where the AP's trampoline takes them */
+			ap_boot_sync[i].ttbr0_phys = r0;
+			ap_boot_sync[i].ttbr1_phys = r1;
+		}
 
 		__asm__ volatile("" ::: "memory");
 
-#ifdef __aarch64__
-		/* The AP reads this entry with caches off (pre-MMU); our writes
-		 * above are still in this CPU's cache. Clean to PoC or the AP gets
-		 * stale zeros for ttbr0/ttbr1/sp. */
-		{
-			uint64_t s = (uint64_t)&ap_boot_sync[i] & ~63UL;
-			uint64_t e = (uint64_t)&ap_boot_sync[i] + sizeof(ap_boot_sync[i]);
-			for (uint64_t a = s; a < e; a += 64)
-				__asm__ volatile("dc cvac, %0" :: "r"(a) : "memory");
-			__asm__ volatile("dsb sy" ::: "memory");
-		}
-#endif
+		/* The AP may read this entry with its caches off (pre-MMU): our writes
+		 * must reach memory first, where the caches don't do that themselves */
+		arch_clean_dcache((uintptr_t)&ap_boot_sync[i], sizeof(ap_boot_sync[i]));
 
 		arch_smp_boot_cpu(i);
 
