@@ -1040,12 +1040,30 @@ static long do_execve(char *kpath, char * const argv[], char * const envp[]);
 
 /* ── pidfd (glibc 2.36+) ─────────────────────────────────────────────────────
  * A file descriptor referring to a process: the pid lives in the inode and
- * pidfd_send_signal translates into the normal kill path. (poll-on-exit is not
- * wired yet; the signal-sending use that glibc relies on works.) */
+ * pidfd_send_signal translates into the normal kill path. As on Linux it polls
+ * readable once the process has exited. Python's asyncio waits for a child that
+ * way and then calls a blocking waitpid: with no poll the fd was always
+ * readable, so asyncio stopped reading the child's output to wait for it, and a
+ * child with more than a pipe's worth to say never finished (LTP's kirk, hung
+ * five hours on copy_file_range01). */
 /* the pid is stored inline in priv (not heap), so clear it before teardown
  * frees the inode — otherwise fd_table_destroy would kfree a bogus pointer */
 static int pidfd_close_vfs(vfs_file_t *f) { if (f->inode) f->inode->priv = NULL; return 0; }
-static vfs_fops_t pidfd_fops = { .close = pidfd_close_vfs, .anon_name = "[pidfd]" };
+
+/* POLLIN once every task of the process has exited, it is reaped, or its pid
+ * was taken by a later one (the inode's ino holds the tick the fd was opened
+ * at). task_exit wakes the pollers through poll_notify_key on the pid, which
+ * is also priv, when the group's last task goes. */
+static int pidfd_poll(vfs_file_t *f)
+{
+	pid_t pid = f->inode ? (pid_t)(uint64_t)f->inode->priv : 0;
+	process_t *t = pid > 0 ? proc_get(pid) : NULL;
+	int gone = !t || t->start_tick > f->inode->ino || proc_group_exited(pid);
+	if (t) proc_put(t);
+	return gone ? 0x0001 : 0;   /* POLLIN */
+}
+static vfs_fops_t pidfd_fops = { .close = pidfd_close_vfs, .poll = pidfd_poll, .poll_keyed = 1,
+                                 .anon_name = "[pidfd]" };
 
 static long sys_pidfd_open(pid_t pid, unsigned int flags)
 {
@@ -1059,6 +1077,7 @@ static long sys_pidfd_open(pid_t pid, unsigned int flags)
 	memset(in, 0, sizeof(*in));
 	in->fops     = &pidfd_fops;
 	in->priv     = (void *)(uint64_t)global;
+	in->ino      = kernel_ticks;   /* a process started after this is another one */
 	in->refcount = 1;
 	vfs_file_t *f = kmalloc(sizeof(*f));
 	if (!f) { kfree(in); return -ENOMEM; }

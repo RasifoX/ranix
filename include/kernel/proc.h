@@ -476,6 +476,7 @@ pid_t      proc_clone_thread_ex(uint64_t newsp, uint64_t tls, uint32_t *ctid, ui
 int        proc_move_cgroup(process_t *t, void *cg);  /* 0, -1 at pids.max, -3 no live thread */
 process_t *proc_find(pid_t pid);           /* lookup, no reference — safe only under sched_lock or for an existence check */
 process_t *proc_find_child(pid_t ppid, struct pid_namespace *ns, int nr);
+int        proc_group_exited(pid_t tgid);   /* no task of the group left alive */
 process_t *proc_get(pid_t pid);            /* lookup + pin (get_task_struct); release with proc_put */
 void       proc_hold(process_t *p);        /* pin a process you already hold a live reference to */
 void       proc_put(process_t *p);         /* drop a proc_get/proc_hold pin (NULL-safe) */

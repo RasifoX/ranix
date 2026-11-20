@@ -962,6 +962,19 @@ process_t *proc_find(pid_t pid)
  * last one). refcount counts only outstanding pins; the PCB is freed when the
  * count reaches 0 after proc_reap has marked it reaped.
  */
+/* Has every task of thread group tgid exited (what a pidfd waits for)? */
+int proc_group_exited(pid_t tgid)
+{
+	int live = 0;
+	uint64_t f = spin_lock_irq(&sched_lock);
+	process_t *s0 = proctab[0];
+	int walk = 0, walk_max = proc_cnt + 8;
+	for (process_t *c = s0 ? s0->next : NULL; c && c != s0 && !live && ++walk <= walk_max; c = c->next)
+		live = c->tgid == tgid && c->state != PROC_DEAD && c->state != PROC_ZOMBIE;
+	spin_unlock_irq(&sched_lock, f);
+	return !live;
+}
+
 process_t *proc_get(pid_t pid)
 {
 	uint64_t f = spin_lock_irq(&sched_lock);
@@ -1512,6 +1525,10 @@ void task_exit(void)
 	exit_notify(p, group_left);
 
 	spin_unlock_irq(&sched_lock, f);
+
+	/* the group's last task: a pidfd on it polls readable now (out of
+	 * sched_lock, which waking a poller takes) */
+	if (!group_left) poll_notify_key((const void *)(uintptr_t)p->tgid);
 
 	if (exit_is_reaper) pid_ns_put(exit_pidns);   /* drop the teardown ref */
 
