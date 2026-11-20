@@ -516,6 +516,15 @@ static spinlock_t inot_pool_lock = SPINLOCK_INIT;
 /* caller holds inst->lock; a full queue drops the event */
 static void inot_queue(inotify_t *inst, int wd, uint32_t mask, uint32_t cookie, const char *name)
 {
+    /* the same event as the last one still unread is not queued again, as
+     * Linux's inotify_merge (LTP inotify02: a directory moved twice, one
+     * IN_MOVE_SELF) */
+    if (inst->evt_tail != inst->evt_head) {
+        inot_evt_t *l = &inst->evts[(inst->evt_tail + INOT_EVT_MAX - 1) % INOT_EVT_MAX];
+        if (l->wd == wd && l->mask == mask && l->cookie == cookie &&
+            strncmp(l->name, name ? name : "", 255) == 0)
+            return;
+    }
     int next = (inst->evt_tail + 1) % INOT_EVT_MAX;
     if (next == inst->evt_head) return;
     inot_evt_t *e = &inst->evts[inst->evt_tail];
