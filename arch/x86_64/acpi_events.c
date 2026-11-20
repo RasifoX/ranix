@@ -89,7 +89,7 @@ static void power_pressed(void)
 	input_sync();
 	process_t *init = proc_get(1);
 	if (init) {
-		task_signal(init, 30);     /* SIGPWR */
+		task_signal(init, SIGPWR);
 		proc_put(init);
 	}
 }

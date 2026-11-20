@@ -338,7 +338,7 @@ static void stop_holder(pid_t pid, uint64_t start)
 		return;
 	}
 	task_kill_many(me, pid, 15);
-	if (signal_may_send(me, p, 15)) task_signal_group(p, 15);
+	if (signal_may_send(me, p, SIGTERM)) task_signal_group(p, SIGTERM);
 	proc_put(p);
 	uint64_t f = spin_lock_irq(&cl_lock);
 	for (int i = 0; i < NKILL; i++)
@@ -487,8 +487,8 @@ static void claim_thread(void)
 		for (int i = 0; i < nk; i++) {                 /* allowed at STOP; still the same process? */
 			process_t *p = same_process(kill_now[i], kill_start[i]);
 			if (!p) continue;
-			task_signal_pgrp(kill_now[i], 9);
-			task_signal_group(p, 9);
+			task_signal_pgrp(kill_now[i], SIGKILL);
+			task_signal_group(p, SIGKILL);
 			proc_put(p);
 		}
 		if (swept) changed();

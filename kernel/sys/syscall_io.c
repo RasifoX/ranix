@@ -199,9 +199,10 @@ static long select_until(int nfds, uint64_t *readfds, uint64_t *writefds, uint64
 {
 	if (nfds < 0) return -EINVAL;
 
+	/* fd_set: the ABI's longs, as a sigset is (the first 64 descriptors) */
 	uint64_t rfds = 0, wfds = 0;
-	if (nfds && readfds  && copy_from_user(&rfds, readfds,  8) != 0) return -EFAULT;
-	if (nfds && writefds && copy_from_user(&wfds, writefds, 8) != 0) return -EFAULT;
+	if (nfds && readfds  && sigset_from_user(&rfds, readfds) != 0) return -EFAULT;
+	if (nfds && writefds && sigset_from_user(&wfds, writefds) != 0) return -EFAULT;
 
 	int ready = 0;
 	uint64_t rres = 0, wres = 0;
@@ -220,8 +221,8 @@ static long select_until(int nfds, uint64_t *readfds, uint64_t *writefds, uint64
 		poll_block_ns(end);
 	}
 
-	if (nfds && readfds  && copy_to_user(readfds,  &rres, 8) != 0) return -EFAULT;
-	if (nfds && writefds && copy_to_user(writefds, &wres, 8) != 0) return -EFAULT;
+	if (nfds && readfds  && sigset_to_user(readfds,  rres) != 0) return -EFAULT;
+	if (nfds && writefds && sigset_to_user(writefds, wres) != 0) return -EFAULT;
 	return ready;
 }
 
@@ -247,7 +248,7 @@ static long sys_select(int nfds, uint64_t *readfds, uint64_t *writefds,
 static long wait_mask_enter(const void *umask)
 {
 	uint64_t m;
-	if (copy_from_user(&m, umask, sizeof(m)) != 0) return -EFAULT;
+	if (sigset_from_user(&m, umask) != 0) return -EFAULT;
 	process_t *p = task_current();
 	p->sig_saved_mask = p->sig_mask;
 	p->sig_mask = m & ~((1UL << (SIGKILL - 1)) | (1UL << (SIGSTOP - 1)));

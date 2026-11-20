@@ -518,7 +518,7 @@ static inline int is_rt(const process_t *p) { return p->sched_policy != SCHED_NO
  * decays below the others and runs, so none starves. */
 static void cpu_rq_add(cpu_context_t *cpu, process_t *p)
 {
-	if ((uint64_t)p < 0xFFFF000000000000ULL) {
+	if ((uint64_t)p < ARCH_KERNEL_VA_MIN) {
 		kprintf(KERN_ERR "sched: cpu_rq_add bad p=%p cpu%d\n", p, (int)cpu->cpu_id);
 		kpanic("cpu_rq_add: invalid process ptr");
 	}
@@ -554,7 +554,7 @@ static process_t *cpu_rq_pop(cpu_context_t *cpu)
 {
 	if (!cpu->rq_head) return NULL;
 	process_t *p = cpu->rq_head;
-	if ((uint64_t)p < 0xFFFF000000000000ULL) {
+	if ((uint64_t)p < ARCH_KERNEL_VA_MIN) {
 		kprintf(KERN_ERR "sched: cpu_rq_pop bad head %p on cpu%d rq_tail=%p\n",
 		        p, (int)cpu->cpu_id, cpu->rq_tail);
 		cpu->rq_head = cpu->rq_tail = NULL;
@@ -562,7 +562,7 @@ static process_t *cpu_rq_pop(cpu_context_t *cpu)
 		kpanic("cpu_rq_pop: corrupt rq_head");
 	}
 	process_t *nxt = p->sched_next;
-	if (nxt && (uint64_t)nxt < 0xFFFF000000000000ULL) {
+	if (nxt && (uint64_t)nxt < ARCH_KERNEL_VA_MIN) {
 		kprintf(KERN_ERR "sched: cpu_rq_pop bad sched_next %p in proc pid=%lld cpu%d\n",
 		        nxt, (long long)p->pid, (int)cpu->cpu_id);
 		kpanic("cpu_rq_pop: corrupt sched_next");
@@ -794,11 +794,11 @@ static void itimer_charge_cpu(process_t *p)
 	uint64_t f = spin_lock_irq(&sched_lock);   /* set under the lock task_signal uses */
 	if (in_user && p->vtimer_value && --p->vtimer_value == 0) {
 		p->vtimer_value = p->vtimer_interval;
-		p->sig_pending |= (1ULL << (26 - 1));   /* SIGVTALRM */
+		p->sig_pending |= (1ULL << (SIGVTALRM - 1));
 	}
 	if (p->ptimer_value && --p->ptimer_value == 0) {
 		p->ptimer_value = p->ptimer_interval;
-		p->sig_pending |= (1ULL << (27 - 1));   /* SIGPROF */
+		p->sig_pending |= (1ULL << (SIGPROF - 1));
 	}
 	spin_unlock_irq(&sched_lock, f);
 }
@@ -1114,7 +1114,7 @@ void schedule(void)
 			        (int)me->pid, me->name);
 			spin_dump_held();
 			uint64_t *fp = (uint64_t *)__builtin_frame_address(0);
-			for (int k = 0; k < 12 && fp && (uint64_t)fp >= 0xFFFF000000000000UL && !((uint64_t)fp & 7); k++) {
+			for (int k = 0; k < 12 && fp && (uint64_t)fp >= ARCH_KERNEL_VA_MIN && !((uint64_t)fp & (sizeof(void *) - 1)); k++) {
 				uint64_t ret = fp[1], off = 0;
 				const char *sy = ksym_lookup(ret, &off);
 				kprintf(KERN_ERR "  %s+0x%lx\n", sy ? sy : "?", (unsigned long)off);
@@ -1158,7 +1158,7 @@ void schedule(void)
 		cpu_context_t *_cpu = arch_get_cpu_ctx();
 		next = _cpu->idle ? _cpu->idle : &idle_proc;
 	}
-	if ((uint64_t)next < 0xFFFF000000000000ULL) {
+	if ((uint64_t)next < ARCH_KERNEL_VA_MIN) {
 		kprintf(KERN_ERR "sched: bad next=%p prev=%p cpu%d rq_head=%p rq_tail=%p\n",
 		        next, prev, (int)arch_get_cpu_ctx()->cpu_id,
 		        arch_get_cpu_ctx()->rq_head, arch_get_cpu_ctx()->rq_tail);

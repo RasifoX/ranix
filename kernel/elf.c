@@ -36,12 +36,14 @@ static int src_read(const elf_src_t *s, uint64_t off, void *dst, size_t n)
 	return 0;
 }
 
-/* Is this an ELF64 executable or shared object for this CPU? 0 if so. */
+/* Is this an executable or shared object for this CPU (its ABI's ELF class and
+ * byte order, asm/arch.h)? 0 if so. */
 static int elf_check_header(const elf64_hdr_t *hdr)
 {
-	if (*(uint32_t *)hdr->magic != ELF_MAGIC) return -1;
-	if (hdr->class   != ELF_CLASS64)           return -1;
-	if (hdr->data    != ELF_LSB)               return -1;
+	if (hdr->magic[0] != 0x7f || hdr->magic[1] != 'E' || hdr->magic[2] != 'L' || hdr->magic[3] != 'F')
+		return -1;
+	if (hdr->class   != ARCH_ELF_CLASS)        return -1;
+	if (hdr->data    != ARCH_ELF_DATA)         return -1;
 	if (hdr->type != ET_EXEC && hdr->type != ET_DYN) return -1;
 
 	if (hdr->machine != ARCH_ELF_MACHINE) return -1;
@@ -143,11 +145,51 @@ static uint64_t elf_phdr_va(const elf64_hdr_t *hdr, const elf64_phdr_t *phdrs, u
 	return phdr_va;
 }
 
+/* ELF32 (a 32-bit ABI) read into the ELF64 form the loader works on: the same
+ * fields, widened */
+typedef struct {
+	uint8_t  ident[16];
+	uint16_t type, machine;
+	uint32_t version, entry, phoff, shoff, flags;
+	uint16_t ehsize, phentsize, phnum, shentsize, shnum, shstrndx;
+} __attribute__((packed)) elf32_hdr_t;
+
+typedef struct {
+	uint32_t type, offset, vaddr, paddr, filesz, memsz, flags, align;
+} __attribute__((packed)) elf32_phdr_t;
+
+static int elf_read_hdr(const elf_src_t *src, elf64_hdr_t *h)
+{
+	if (src_read(src, 0, h, 16) != 0) return -1;
+	if (h->class == ELF_CLASS64) return src_read(src, 0, h, sizeof(*h));
+	elf32_hdr_t e;
+	if (src_read(src, 0, &e, sizeof(e)) != 0) return -1;
+	h->type = e.type; h->machine = e.machine; h->version2 = e.version;
+	h->entry = e.entry; h->phoff = e.phoff; h->shoff = e.shoff; h->flags = e.flags;
+	h->ehsize = e.ehsize; h->phentsize = e.phentsize; h->phnum = e.phnum;
+	h->shentsize = e.shentsize; h->shnum = e.shnum; h->shstrndx = e.shstrndx;
+	return 0;
+}
+
+static int elf_read_phdrs(const elf_src_t *src, const elf64_hdr_t *h, elf64_phdr_t *ph)
+{
+	if (h->class == ELF_CLASS64)
+		return src_read(src, h->phoff, ph, (size_t)h->phnum * sizeof(*ph));
+	for (uint16_t i = 0; i < h->phnum; i++) {
+		elf32_phdr_t p;
+		if (src_read(src, h->phoff + (uint64_t)i * sizeof(p), &p, sizeof(p)) != 0) return -1;
+		ph[i] = (elf64_phdr_t){ .type = p.type, .flags = p.flags, .offset = p.offset,
+		                        .vaddr = p.vaddr, .paddr = p.paddr, .filesz = p.filesz,
+		                        .memsz = p.memsz, .align = p.align };
+	}
+	return 0;
+}
+
 static int elf_load_src(vm_space_t *vm, const elf_src_t *src,
                         uint64_t load_bias_hint, elf_info_t *out)
 {
 	elf64_hdr_t hdr_buf;
-	if (src_read(src, 0, &hdr_buf, sizeof(hdr_buf)) != 0) return -1;
+	if (elf_read_hdr(src, &hdr_buf) != 0) return -1;
 	const elf64_hdr_t *hdr = &hdr_buf;
 
 	if (elf_check_header(hdr) != 0) return -1;
@@ -157,7 +199,7 @@ static int elf_load_src(vm_space_t *vm, const elf_src_t *src,
 	size_t ph_bytes = (size_t)hdr->phnum * sizeof(elf64_phdr_t);
 	elf64_phdr_t *phdrs = kmalloc(ph_bytes);
 	if (!phdrs) return -1;
-	if (src_read(src, hdr->phoff, phdrs, ph_bytes) != 0) goto fail;
+	if (elf_read_phdrs(src, hdr, phdrs) != 0) goto fail;
 
 	if (elf_read_interp(src, hdr, phdrs, out) != 0) goto fail;
 
@@ -172,7 +214,7 @@ static int elf_load_src(vm_space_t *vm, const elf_src_t *src,
 		 * (`ld.so prog`). It must not sit where the ET_EXEC it maps goes, or
 		 * mapping that program replaces the loader's own running code. Wine's
 		 * preloader reserves up to 0x68000000 with MAP_FIXED, so stay above it. */
-		uint64_t dflt = out->interp[0] ? 0x400000UL : 0x100000000UL;
+		uint64_t dflt = out->interp[0] ? 0x400000UL : ARCH_ELF_LOADER_BASE;
 		load_bias = load_bias_hint ? load_bias_hint : dflt;
 	}
 
@@ -216,7 +258,7 @@ static int elf_load_src(vm_space_t *vm, const elf_src_t *src,
 	out->load_bias = load_bias;
 	out->phdr_va   = phdr_va;
 	out->phnum     = hdr->phnum;
-	out->phentsize = hdr->phentsize ? hdr->phentsize : sizeof(elf64_phdr_t);
+	out->phentsize = hdr->phentsize ? hdr->phentsize : (hdr->class == ELF_CLASS64 ? sizeof(elf64_phdr_t) : sizeof(elf32_phdr_t));
 	kfree(phdrs);
 	return 0;
 

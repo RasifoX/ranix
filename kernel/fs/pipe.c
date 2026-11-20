@@ -187,7 +187,7 @@ static ssize_t pipe_write(vfs_file_t *file, const void *buf, size_t len)
         if (pipe->readers == 0) {
             spin_unlock_irq(&pipe->lock, f);
             mutex_unlock(&pipe->wr_mutex);
-            task_signal(task_current(), 13); /* SIGPIPE */
+            task_signal(task_current(), SIGPIPE);
             return written ? (ssize_t)written : -32; /* EPIPE */
         }
         uint32_t free = pipe->size - pipe->count;

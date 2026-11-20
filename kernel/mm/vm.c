@@ -86,7 +86,7 @@ void *ioremap(uint64_t phys_addr, size_t size, uint32_t flags)
 	/* The window runs to the top of the address space and is never given back.
 	 * Past it the cursor wraps to low addresses, whose page tables the kernel
 	 * image shares on x86 (boot pd), and the mapping lands on kernel text. */
-	if (aligned_size >= 0 - vaddr) {
+	if (aligned_size >= (uint64_t)((uintptr_t)0 - (uintptr_t)vaddr)) {   /* to the top of a pointer's range */
 		spin_unlock_irq(&vm_lock, f);
 		kprintf(KERN_ERR "mm: ioremap window exhausted, %lu bytes refused\n", (unsigned long)aligned_size);
 		return NULL;
@@ -546,7 +546,7 @@ void vm_unpin_user_page(vm_space_t *vs, uint64_t pa)
 void vm_activate(void)
 {
 	task_t *t = task_current();
-	if ((uint64_t)t < 0xFFFF000000000000ULL) {
+	if ((uint64_t)t < ARCH_KERNEL_VA_MIN) {
 		kprintf(KERN_ERR "mm: vm_activate bad current=%p\n", t);
 		kpanic("vm_activate: invalid cpu->current");
 	}

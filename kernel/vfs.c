@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/hal.h>
 #include <kernel/vfs.h>
 #include <kernel/proc.h>
 #include <kernel/config.h>
@@ -185,7 +186,7 @@ void vfs_inode_free(vfs_inode_t *in)
 		void *by[3] = { 0, 0, 0 };
 		int known = kmem_last_free(in, by);
 		kprintf(KERN_ERR "vfs: inode %p freed again from %p %p; its priv %p is no heap block. "
-		        "Freed before%s by %p %p %p\n", in, __builtin_return_address(0), __builtin_return_address(1),
+		        "Freed before%s by %p %p %p\n", in, ARCH_RETURN_ADDRESS(0), ARCH_RETURN_ADDRESS(1),
 		        in->priv, known ? "" : " (not in the ring)", by[0], by[1], by[2]);
 		return;
 	}
@@ -397,12 +398,12 @@ static void inode_retire_if_idle(vfs_inode_t *in)
 {
 	if (in->in_grave == 7) {
 		kprintf(KERN_ERR "vfs: retire of an evicted inode %p from %p %p %p\n", in,
-		        __builtin_return_address(0), __builtin_return_address(1), __builtin_return_address(2));
+		        ARCH_RETURN_ADDRESS(0), ARCH_RETURN_ADDRESS(1), ARCH_RETURN_ADDRESS(2));
 		return;
 	}
 	if (in->open_refs || in->in_grave) return;
 	in->in_grave = 1;
-	in->retired_by = __builtin_return_address(0);
+	in->retired_by = ARCH_RETURN_ADDRESS(0);
 	in->grave_next = grave_new.in;
 	grave_new.in = in;
 }
@@ -413,7 +414,7 @@ void vfs_inode_orphan(vfs_inode_t *in)
 	uint64_t f = spin_lock_irq(&grave_lock);
 	if (in->deferred_unlink)
 		kprintf(KERN_ERR "vfs: inode %lu orphaned twice, from %p grave=%d refs=%u\n",
-		        (unsigned long)in->ino, __builtin_return_address(0), in->in_grave, in->open_refs);
+		        (unsigned long)in->ino, ARCH_RETURN_ADDRESS(0), in->in_grave, in->open_refs);
 	in->deferred_unlink = 1;
 	inode_retire_if_idle(in);
 	spin_unlock_irq(&grave_lock, f);
@@ -426,7 +427,7 @@ static void dentry_retire(vfs_dentry_t *d)
 	if (d->retired) {               /* twice would free it twice */
 		spin_unlock_irq(&grave_lock, f);
 		kprintf(KERN_ERR "vfs: dentry %s retired twice, from %p\n", d->name,
-		        __builtin_return_address(0));
+		        ARCH_RETURN_ADDRESS(0));
 		return;
 	}
 	d->retired = 1;

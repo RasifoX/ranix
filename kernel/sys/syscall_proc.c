@@ -986,27 +986,28 @@ static long sys_times(void *buf)
 static long sys_sysinfo(void *info)
 {
 	if (!info) return -EFAULT;
-	/* struct sysinfo layout (kernel ABI) */
+	/* struct sysinfo (kernel ABI): the ABI's longs, so 64 bytes on a 32-bit CPU */
 	struct {
-		int64_t  uptime;
-		uint64_t loads[3];
-		uint64_t totalram;
-		uint64_t freeram;
-		uint64_t sharedram;
-		uint64_t bufferram;
-		uint64_t totalswap;
-		uint64_t freeswap;
-		uint16_t procs;
-		uint8_t  _pad[22];
-		uint32_t mem_unit;
+		long          uptime;
+		unsigned long loads[3];
+		unsigned long totalram, freeram, sharedram, bufferram, totalswap, freeswap;
+		unsigned short procs, pad;
+		unsigned long totalhigh, freehigh;
+		unsigned int  mem_unit;
+		char          _f[20 - 2 * sizeof(long) - sizeof(int)];
 	} si = {0};
-	si.uptime    = (int64_t)(kernel_ticks / TIMER_HZ);
-	si.totalram  = buddy_total_pages() * PAGE_SIZE;
-	si.freeram   = buddy_free_pages()  * PAGE_SIZE;
-	uint64_t swap_cached;
-	swap_totals(&si.totalswap, &si.freeswap, &swap_cached);   /* free(1) reads these */
-	si.procs     = (uint16_t)task_count();
-	si.mem_unit  = 1;
+	uint64_t tram = buddy_total_pages() * PAGE_SIZE, fram = buddy_free_pages() * PAGE_SIZE;
+	uint64_t tswap, fswap, swap_cached;
+	swap_totals(&tswap, &fswap, &swap_cached);   /* free(1) reads these */
+	/* sizes in units a long holds: bytes where they fit, else pages (Linux) */
+	unsigned unit = (sizeof(long) < 8 && (tram | tswap) > 0xFFFFFFFFULL) ? PAGE_SIZE : 1;
+	si.uptime    = (long)(kernel_ticks / TIMER_HZ);
+	si.totalram  = (unsigned long)(tram / unit);
+	si.freeram   = (unsigned long)(fram / unit);
+	si.totalswap = (unsigned long)(tswap / unit);
+	si.freeswap  = (unsigned long)(fswap / unit);
+	si.procs     = (unsigned short)task_count();
+	si.mem_unit  = unit;
 	return copy_to_user(info, &si, sizeof(si)) ? -14 : 0;
 }
 
@@ -1749,16 +1750,21 @@ static void exec_apply_creds(process_t *p, uid_t new_euid, gid_t new_egid)
 	}
 }
 
-/* push the auxv (16 bytes per pair, stack grows down) and keep a copy for
+/* The initial stack's words (argc, argv[], envp[], auxv) are the user ABI's
+ * long: 8 bytes on a 64-bit CPU, 4 on a 32-bit one */
+typedef unsigned long uword_t;
+#define UW ((uint64_t)sizeof(uword_t))
+
+/* push the auxv (two words per pair, stack grows down) and keep a copy for
  * /proc/<pid>/auxv; returns the new sp */
 static uint64_t exec_push_auxv(process_t *p, uint8_t *kbuf, uint64_t sp, const elf_info_t *ei,
                                const exec_entry_t *en, uint64_t at_execfn_addr,
                                uint64_t at_random_addr, int secure_exec)
 {
 #define PUSH_AUX(k, v) do { \
-	sp -= 16; \
-	((uint64_t *)KB(sp))[0] = (uint64_t)(k); \
-	((uint64_t *)KB(sp))[1] = (uint64_t)(v); \
+	sp -= 2 * UW; \
+	((uword_t *)KB(sp))[0] = (uword_t)(k); \
+	((uword_t *)KB(sp))[1] = (uword_t)(v); \
 } while (0)
 
 	uint64_t aux_hi = sp;
@@ -1846,22 +1852,26 @@ static uint64_t exec_fill_stack(process_t *p, uint8_t *kbuf, uint64_t *uargv, ui
 
 	sp &= ~15ULL;
 
-	/* padding before auxv keeps the final sp 16-byte aligned;
-	   must NOT be placed between envp[] and auxv — musl would read it as AT_NULL */
-	if ((argc + envc + 3) % 2 != 0) {
-		sp -= 8;
-		*(uint64_t *)KB(sp) = 0;
-	}
+	uint64_t aux_top = sp;
 	sp = exec_push_auxv(p, kbuf, sp, ei, en, at_execfn_addr, at_random_addr, secure_exec);
+	/* the final sp 16-byte aligned: the auxv moves down by the slack, so the
+	 * padding sits above it — never between envp[] and auxv, where musl would
+	 * read it as AT_NULL */
+	uint64_t vec = (uint64_t)(argc + envc + 3) * UW;
+	uint64_t slack = (sp - vec) & 15;
+	if (slack) {
+		memmove(KB(sp - slack), KB(sp), (size_t)(aux_top - sp));
+		sp -= slack;
+	}
 
 	/* envp[] */
-	sp -= 8; *(uint64_t *)KB(sp) = 0;
-	for (int j = envc - 1; j >= 0; j--) { sp -= 8; *(uint64_t *)KB(sp) = uenvp[j]; }
+	sp -= UW; *(uword_t *)KB(sp) = 0;
+	for (int j = envc - 1; j >= 0; j--) { sp -= UW; *(uword_t *)KB(sp) = (uword_t)uenvp[j]; }
 	/* argv[] */
-	sp -= 8; *(uint64_t *)KB(sp) = 0;
-	for (int j = argc - 1; j >= 0; j--) { sp -= 8; *(uint64_t *)KB(sp) = uargv[j]; }
+	sp -= UW; *(uword_t *)KB(sp) = 0;
+	for (int j = argc - 1; j >= 0; j--) { sp -= UW; *(uword_t *)KB(sp) = (uword_t)uargv[j]; }
 	/* argc */
-	sp -= 8; *(uint64_t *)KB(sp) = (uint64_t)argc;
+	sp -= UW; *(uword_t *)KB(sp) = (uword_t)argc;
 	return sp;
 }
 
@@ -1968,7 +1978,7 @@ static long do_execve(char *kpath, char * const argv[], char * const envp[])
 	 * 256 GB span for the mmap window below the 1 GB-hugepage ceiling. */
 	/* a personality set by the caller must not weaken a setuid image */
 	int no_aslr = (task_current()->personality & 0x0040000) != 0 && !secure_exec;
-	en.mmap_base = USER_MMAP_BASE_ + (no_aslr ? 0 : ((rng_next() & 0xffffffULL) << 12));
+	en.mmap_base = USER_MMAP_BASE_ + (no_aslr ? 0 : ((rng_next() & ((1ULL << ARCH_MMAP_RND_BITS) - 1)) << 12));
 	/* the bump allocator never skips: an image with no interpreter sits at
 	 * 4 GB, so the window starts past it */
 	if (!ei.interp[0] && ei.load_bias) en.mmap_base += ei.load_bias;

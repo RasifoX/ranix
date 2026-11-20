@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/hal.h>
 #include <kernel/kprintf.h>
 #include <kernel/lib/string.h>
 #include <kernel/mm/buddy.h>
@@ -170,7 +171,7 @@ static void caller_frames(void *fp, void **by1, void **by2)
     *by1 = *by2 = NULL;
     uint64_t *f = (uint64_t *)fp;                      /* kfree's frame */
     for (int depth = 0; depth < 3; depth++) {
-        if (!f || ((uint64_t)f & 7) || (uint64_t)f < 0xffff800000000000ULL) return;
+        if (!f || ((uintptr_t)f & (sizeof(void *) - 1)) || (uint64_t)f < ARCH_KERNEL_VA_MIN) return;
         uint64_t *up = (uint64_t *)f[0];
         if (!up || up <= f || (uint64_t)up - (uint64_t)f > 65536) return;   /* stacks grow down */
         if (depth == 1) *by1 = (void *)up[1];
@@ -212,7 +213,7 @@ void kfree(void *ptr) {
     uint64_t f = spin_lock_irq(&heap_lock);
     if (hdr->magic == HEAP_LARGE || hdr->magic == HEAP_MAGIC) {
         free_ring[free_at % FREE_RING].ptr = ptr;
-        free_ring[free_at % FREE_RING].by = __builtin_return_address(0);
+        free_ring[free_at % FREE_RING].by = ARCH_RETURN_ADDRESS(0);
         caller_frames(__builtin_frame_address(0), &free_ring[free_at % FREE_RING].by1,
                       &free_ring[free_at % FREE_RING].by2);
         free_at++;
@@ -275,7 +276,7 @@ void kfree(void *ptr) {
         heap_bad_frees++;
         spin_unlock_irq(&heap_lock, f);
         kprintf(KERN_ERR "mm: kfree bad ptr=%p magic=0x%x by %p, %p; freed before by %p\n", ptr,
-                hdr->magic, __builtin_return_address(0), __builtin_return_address(1), first);
+                hdr->magic, ARCH_RETURN_ADDRESS(0), ARCH_RETURN_ADDRESS(1), first);
         return;
     }
 

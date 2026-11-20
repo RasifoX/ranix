@@ -52,8 +52,6 @@ static void pty_test_gap(void);    /* test kernels: PR_RANIX_TEST_HOOK bit 2 */
 #define TCOFLUSH   1
 #define TCIOFLUSH  2
 
-#define SIGTTIN    21
-#define SIGTTOU    22
 /* c_lflag */
 #define TOSTOP     0x0100
 
@@ -205,9 +203,9 @@ static ssize_t ldisc_input(pty_t *p, const void *src, size_t len)
 
 		if (p->c_lflag & ISIG) {
 			int sig = 0;
-			if (c == p->c_cc[VINTR])      sig = 2;
-			else if (c == p->c_cc[VQUIT]) sig = 3;
-			else if (c == p->c_cc[VSUSP]) sig = 20;
+			if (c == p->c_cc[VINTR])      sig = SIGINT;
+			else if (c == p->c_cc[VQUIT]) sig = SIGQUIT;
+			else if (c == p->c_cc[VSUSP]) sig = SIGTSTP;
 			if (sig) {
 				pid_t pg = p->fg_pgrp;
 				spin_unlock_irq(&p->lock, f);

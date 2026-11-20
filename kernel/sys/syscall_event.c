@@ -878,7 +878,7 @@ static long sys_signalfd4(int fd, const uint64_t *umask, size_t sigsetsize, int 
 {
     if (sigsetsize != 8 || (flags & ~(O_NONBLOCK | O_CLOEXEC))) return -EINVAL;
     uint64_t kmask = 0;
-    if (umask && copy_from_user(&kmask, umask, sizeof(kmask)) != 0) return -EFAULT;
+    if (umask && sigset_from_user(&kmask, umask) != 0) return -EFAULT;
     /* a read clears what it reports: SIGKILL must not be consumed that way */
     kmask &= ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
 

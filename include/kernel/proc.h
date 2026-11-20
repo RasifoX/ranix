@@ -31,29 +31,7 @@
 #define NSIG           64
 #define SIGRTMIN       32    /* libc keeps 32-34: musl sends SIGTIMER as a queued signal */
 #define SIGRTMAX       64
-#define SIGKILL        9
-#define SIGSTOP        19    /* uncatchable + unblockable, like SIGKILL */
-#ifndef SIGILL
-#define SIGILL         4
-#endif
-#ifndef SIGTRAP
-#define SIGTRAP        5
-#endif
-#ifndef SIGBUS
-#define SIGBUS         7
-#endif
-#ifndef SIGFPE
-#define SIGFPE         8
-#endif
-#define SIGSEGV        11
-#define SIGTERM        15
-#define SIGCHLD        17
-#define SIGCONT        18
-#define SIGTSTP        20
-#define SIGTTIN        21
-#define SIGTTOU        22
-#define SIGHUP          1
-#define SIGSYS         31    /* seccomp */
+#include <asm/signal.h>   /* the ABI's signal numbers */
 
 #define SI_USER        0     /* si_code: kill */
 #define SI_QUEUE       (-1)  /* sigqueue */

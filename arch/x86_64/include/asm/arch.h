@@ -47,6 +47,10 @@ int arch_hw_random64(uint64_t *out);
 #define ARCH_AUDIT_ARCH    0xc000003eu             /* AUDIT_ARCH_X86_64: seccomp_data.arch */
 #define ARCH_UTS_MACHINE   "x86_64"
 #define ARCH_ELF_HWCAP     0               /* AT_HWCAP: x86-64 glibc reads CPUID itself */
+#define ARCH_ELF_CLASS     2                       /* ELFCLASS64 */
+#define ARCH_ELF_DATA      1                       /* ELFDATA2LSB */
+/* where an ET_DYN run without an interpreter (a loader itself) goes */
+#define ARCH_ELF_LOADER_BASE 0x100000000ULL
 #define ARCH_ELF_MACHINE   62                      /* EM_X86_64 */
 /* the lowest kernel virtual address: a pointer below it is not the kernel's */
 #define ARCH_KERNEL_VA_MIN 0xFFFF000000000000UL
@@ -86,5 +90,14 @@ static inline int arch_memset_fast(void *dst, int c, size_t n)
 
 /* an undefined instruction: the trap every board takes (panic_test) */
 static inline void arch_trap_undefined(void) { __asm__ volatile("ud2"); }
+
+/* the return address n frames up, for diagnostics (frame pointers kept) */
+#define ARCH_RETURN_ADDRESS(n) __builtin_return_address(n)
+
+/* mmap flags: this ABI numbers them as the generic one does */
+#define arch_mmap_flags(f) (f)
+
+/* mmap base randomization: page-number bits (64 GB) */
+#define ARCH_MMAP_RND_BITS 24
 
 #endif

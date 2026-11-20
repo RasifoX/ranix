@@ -238,31 +238,35 @@ static void init_build_stack(process_t *p, const process_t *current, const char 
 
 	sp -= 16;
 	uint64_t at_random = sp;
-	csprng_bytes((void *)at_random, 16);
+	csprng_bytes((void *)(uintptr_t)at_random, 16);
 
 	size_t nlen_full = 0;
 	while (name[nlen_full] && nlen_full < PATH_MAX - 1) nlen_full++;
 	sp -= nlen_full + 1;
-	memcpy((char *)sp, name, nlen_full);
-	((char *)sp)[nlen_full] = '\0';
+	memcpy((char *)(uintptr_t)sp, name, nlen_full);
+	((char *)(uintptr_t)sp)[nlen_full] = '\0';
 	uint64_t at_execfn = sp;
 
 	sp &= ~15ULL;
 
-	/* auxv */
-	sp -= 16; ((uint64_t*)sp)[0] = 0; ((uint64_t*)sp)[1] = 0; /* AT_NULL */
-	sp -= 16; ((uint64_t*)sp)[0] = 9; ((uint64_t*)sp)[1] = ei->entry; /* AT_ENTRY */
-	sp -= 16; ((uint64_t*)sp)[0] = 7; ((uint64_t*)sp)[1] = at_base; /* AT_BASE */
-	sp -= 16; ((uint64_t*)sp)[0] = 6; ((uint64_t*)sp)[1] = PAGE_SIZE; /* AT_PAGESZ */
-	sp -= 16; ((uint64_t*)sp)[0] = 5; ((uint64_t*)sp)[1] = ei->phnum; /* AT_PHNUM */
-	sp -= 16; ((uint64_t*)sp)[0] = 4; ((uint64_t*)sp)[1] = ei->phentsize; /* AT_PHENT */
-	sp -= 16; ((uint64_t*)sp)[0] = 3; ((uint64_t*)sp)[1] = ei->phdr_va; /* AT_PHDR */
-	sp -= 16; ((uint64_t*)sp)[0] = 25; ((uint64_t*)sp)[1] = at_random; /* AT_RANDOM */
-
-	sp -= 8; *(uint64_t*)sp = 0; /* envp NULL */
-	sp -= 8; *(uint64_t*)sp = 0; /* argv NULL */
-	sp -= 8; *(uint64_t*)sp = at_execfn; /* argv[0] */
-	sp -= 8; *(uint64_t*)sp = 1; /* argc */
+	/* auxv, envp, argv, argc: words of the user ABI's long (4 bytes on a
+	 * 32-bit CPU); 20 words keep the 16-byte alignment on either */
+#define PUTW(v) do { sp -= sizeof(unsigned long); *(unsigned long *)(uintptr_t)sp = (unsigned long)(v); } while (0)
+#define PUTAUX(k, v) do { PUTW(v); PUTW(k); } while (0)
+	PUTAUX(0, 0);                    /* AT_NULL */
+	PUTAUX(9, ei->entry);            /* AT_ENTRY */
+	PUTAUX(7, at_base);              /* AT_BASE */
+	PUTAUX(6, PAGE_SIZE);            /* AT_PAGESZ */
+	PUTAUX(5, ei->phnum);            /* AT_PHNUM */
+	PUTAUX(4, ei->phentsize);        /* AT_PHENT */
+	PUTAUX(3, ei->phdr_va);          /* AT_PHDR */
+	PUTAUX(25, at_random);           /* AT_RANDOM */
+	PUTW(0);                         /* envp NULL */
+	PUTW(0);                         /* argv NULL */
+	PUTW(at_execfn);                 /* argv[0] */
+	PUTW(1);                         /* argc */
+#undef PUTAUX
+#undef PUTW
 
 	arch_context_init_user(ctx, jump_entry, sp);
 
@@ -1592,7 +1596,7 @@ static void wait_snap(process_t *c, int event, wait_snap_t *s)
 		s->status = c->killed_by_sig ? (c->exit_code & 0xFF)   /* the signal, 0x80 for a core */
 		                             : (c->exit_code & 0xFF) << 8;
 	else if (event == 2 || event == 5)
-		s->status = ((c->ptrace_stop_sig ? c->ptrace_stop_sig : 5 /* SIGTRAP */) << 8) | 0x7f;
+		s->status = ((c->ptrace_stop_sig ? c->ptrace_stop_sig : SIGTRAP) << 8) | 0x7f;
 	else if (event == 3)
 		s->status = (c->job_stop_sig << 8) | 0x7f;
 	else

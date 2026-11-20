@@ -719,14 +719,14 @@ static long sys_rt_sigpending(uint64_t *uset, size_t sigsetsize)
 	(void)sigsetsize;
 	if (!access_ok(uset, sizeof(uint64_t))) return -EFAULT;
 	uint64_t pending = task_current()->sig_pending;
-	return copy_to_user(uset, &pending, sizeof(pending)) == 0 ? 0 : -14;
+	return sigset_to_user(uset, pending) == 0 ? 0 : -14;
 }
 
 static long sys_rt_sigsuspend(const uint64_t *unewmask, size_t sigsetsize)
 {
 	(void)sigsetsize;
 	uint64_t newmask;
-	if (copy_from_user(&newmask, unewmask, sizeof(newmask)) != 0) return -EFAULT;
+	if (sigset_from_user(&newmask, unewmask) != 0) return -EFAULT;
 	process_t *p = task_current();
 	p->sig_saved_mask = p->sig_mask;
 	p->sig_mask = newmask & ~((1UL << (SIGKILL - 1)) | (1UL << (SIGSTOP - 1)));
@@ -1212,7 +1212,7 @@ static long sys_reboot(int magic1, int magic2, int cmd, void *arg)
 			if ((uint32_t)cmd != 0x01234567u && (uint32_t)cmd != 0xCDEF0123u &&
 			    (uint32_t)cmd != 0x4321FEDCu) return -EINVAL;
 			process_t *init = ns->reaper;
-			if (init) task_signal(init, 9);
+			if (init) task_signal(init, SIGKILL);
 			return 0;
 		}
 	}

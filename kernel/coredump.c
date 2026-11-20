@@ -56,16 +56,16 @@ typedef struct {
 static int core_signal(int sig)
 {
 	switch (sig) {
-	case 3:  /* SIGQUIT */
-	case 4:  /* SIGILL  */
-	case 5:  /* SIGTRAP */
-	case 6:  /* SIGABRT */
-	case 7:  /* SIGBUS  */
-	case 8:  /* SIGFPE  */
-	case 11: /* SIGSEGV */
-	case 24: /* SIGXCPU */
-	case 25: /* SIGXFSZ */
-	case 31: /* SIGSYS  */
+	case SIGQUIT:
+	case SIGILL:
+	case SIGTRAP:
+	case SIGABRT:
+	case SIGBUS:
+	case SIGFPE:
+	case SIGSEGV:
+	case SIGXCPU:
+	case SIGXFSZ:
+	case SIGSYS:
 		return 1;
 	default:
 		return 0;

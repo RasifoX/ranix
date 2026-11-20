@@ -44,6 +44,7 @@
 #include <kernel/asess.h>
 #include <asm/syscall_legacy.h>
 #include <kernel/sigframe.h>
+#include <kernel/sigset.h>
 #include <kernel/config.h>
 #include <kernel/time.h>
 #include <kernel/fs/ramfs.h>
@@ -251,6 +252,7 @@ static long sys_rt_tgsigqueueinfo(pid_t tgid, pid_t tid, int sig, const void *ui
 #include "sys/syscall_mm.c"
 #include "sys/syscall_sig.c"
 #include "sys/syscall_compat.c"
+#include "sys/syscall_time32.c"
 
 void syscall_eintr_final(void)
 {
@@ -437,7 +439,7 @@ static int syscall_gate(process_t *sc, uint64_t ip, long n, const long *a, long 
 	} else if (sc->seccomp_mode == 1) {
 		if (n != SYS_ARCH_READ && n != SYS_ARCH_WRITE && n != SYS_ARCH_EXIT &&
 		    n != SYS_ARCH_EXIT_GROUP && n != SYS_ARCH_RT_SIGRETURN) {
-			task_signal_group(sc, 9 /*SIGKILL*/);
+			task_signal_group(sc, SIGKILL);
 			return 1;
 		}
 	} else if (sc->seccomp_mode == 2) {

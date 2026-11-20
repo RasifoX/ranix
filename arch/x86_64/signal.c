@@ -134,11 +134,11 @@ void arch_rt_sigreturn(arch_context_t *ctx, process_t *p)
 	uint64_t base = ctx->rsp;
 	uint8_t kframe[160 + sizeof(ctx->fxsave)] __attribute__((aligned(16)));
 	if (copy_from_user(kframe, (void *)base, sizeof(kframe)) != 0) {
-		p->exit_code = 11; p->killed_by_sig = 1;
+		p->exit_code = SIGSEGV; p->killed_by_sig = 1;
 		task_exit();
 	}
 	if (copy_from_user(ctx->ymmh, (void *)(base + 1232), sizeof(ctx->ymmh)) != 0) {
-		p->exit_code = 11; p->killed_by_sig = 1;
+		p->exit_code = SIGSEGV; p->killed_by_sig = 1;
 		task_exit();
 	}
 	uint64_t kf = (uint64_t)kframe;

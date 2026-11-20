@@ -515,6 +515,7 @@ out:
 
 static long sys_mmap(uint64_t addr, size_t len, int prot, int flags, int fd, uint64_t off)
 {
+	flags = arch_mmap_flags(flags);   /* the ABI's numbering to the generic one */
 	if ((off & (PAGE_SIZE - 1)) || (int64_t)off < 0) return -EINVAL;
 	/* Linux looks the file up before any other check (ksys_mmap_pgoff) */
 	if (!(flags & MAP_ANONYMOUS)) {

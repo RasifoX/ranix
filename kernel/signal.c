@@ -555,29 +555,29 @@ void tty_hangup(void *tty, pid_t fg_pgrp)
 static int sig_default_kill(int sig)
 {
 	switch (sig) {
-	case 1:  /* SIGHUP  */
-	case 2:  /* SIGINT  */
-	case 3:  /* SIGQUIT */
-	case 4:  /* SIGILL  */
-	case 5:  /* SIGTRAP */
-	case 6:  /* SIGABRT */
-	case 7:  /* SIGBUS  */
-	case 8:  /* SIGFPE  */
-	case 9:  /* SIGKILL */
-	case 11: /* SIGSEGV */
-	case 13: /* SIGPIPE */
-	case 14: /* SIGALRM */
-	case 10: /* SIGUSR1 */
-	case 12: /* SIGUSR2 */
-	case 15: /* SIGTERM */
-	case 16: /* SIGSTKFLT */
-	case 24: /* SIGXCPU */
-	case 25: /* SIGXFSZ */
-	case 26: /* SIGVTALRM */
-	case 27: /* SIGPROF */
-	case 29: /* SIGIO   */
-	case 30: /* SIGPWR  */
-	case 31: /* SIGSYS  */
+	case SIGHUP:
+	case SIGINT:
+	case SIGQUIT:
+	case SIGILL:
+	case SIGTRAP:
+	case SIGABRT:
+	case SIGBUS:
+	case SIGFPE:
+	case SIGKILL:
+	case SIGSEGV:
+	case SIGPIPE:
+	case SIGALRM:
+	case SIGUSR1:
+	case SIGUSR2:
+	case SIGTERM:
+	case SIGSTKFLT:
+	case SIGXCPU:
+	case SIGXFSZ:
+	case SIGVTALRM:
+	case SIGPROF:
+	case SIGIO:
+	case SIGPWR:
+	case SIGSYS:
 		return 1;
 	default:
 		return sig >= SIGRTMIN;
@@ -686,7 +686,7 @@ static void force_unblock(process_t *p, int sig)
 void task_force_seccomp(uint64_t call_addr, int nr, uint32_t arch, int data)
 {
 	process_t *p = task_current();
-	int sig = 31;   /* SIGSYS */
+	int sig = SIGSYS;
 	uint64_t f = spin_lock_irq(&sched_lock);
 	force_unblock(p, sig);
 	p->fault_sig   = sig;
@@ -738,7 +738,7 @@ void signal_dispatch(arch_context_t *tf)
 	/* a pc or sp the CPU cannot return to (x86_64: non-canonical, which iretq
 	 * faults on in ring 0), chosen through sigaction, sigreturn, ptrace or clone */
 	if (p && CTX_FROM_USER(tf) && !arch_user_frame_ok(tf)) {
-		p->exit_code = 11; p->killed_by_sig = 1;
+		p->exit_code = SIGSEGV; p->killed_by_sig = 1;
 		arch_get_cpu_ctx()->wd_where = "sig:badframe";
 		task_exit();
 	}
@@ -753,7 +753,7 @@ void signal_dispatch(arch_context_t *tf)
  * (Linux force_sigsegv), it does not fault in the kernel. */
 void sig_kill_badframe(process_t *p)
 {
-	p->exit_code = 11; p->killed_by_sig = 1;
+	p->exit_code = SIGSEGV; p->killed_by_sig = 1;
 	arch_get_cpu_ctx()->wd_where = "sig:badframe";
 	task_exit();
 }

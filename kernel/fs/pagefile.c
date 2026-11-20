@@ -200,8 +200,8 @@ pagefile_t *pagefile_new(const pagefile_limit_t *limit, void *ctx)
 void pagefile_evict(pagefile_t *pf)
 {
 	if (pf->height == 0xDEAD) {             /* freed already: say by whom it came again */
-		kprintf(KERN_ERR "pagefile: %p evicted twice, via %p %p %p\n", pf, __builtin_return_address(0),
-		        __builtin_return_address(1), __builtin_return_address(2));
+		kprintf(KERN_ERR "pagefile: %p evicted twice, via %p %p %p\n", pf, ARCH_RETURN_ADDRESS(0),
+		        ARCH_RETURN_ADDRESS(1), ARCH_RETURN_ADDRESS(2));
 		return;
 	}
 	uint64_t data = 0, freed = pf_prune(&pf->root, pf->height, 0, 0, 1, &data);

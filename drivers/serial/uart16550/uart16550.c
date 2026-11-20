@@ -118,6 +118,12 @@ static void uart16550_irq_handler(void)
 		tty_input_char((char)inb(RBR));
 }
 
+/* boards that route no UART interrupt read it from the tick */
+void uart16550_poll(void)
+{
+	if (!uart_absent) uart16550_irq_handler();
+}
+
 void uart16550_irq_init(void)
 {
 	if (uart_absent) return;

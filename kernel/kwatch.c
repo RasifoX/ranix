@@ -91,7 +91,7 @@ static void kwatch_backtrace(process_t *p, kout_t *o)
 		kout_s(o, "    ");
 		if (s) { kout_s(o, s); kout_s(o, "+"); kout_x(o, off); } else kout_x(o, pc);
 		kout_c(o, '\n');
-		if (fp < 0xFFFF000000000000UL || (fp & 7)) break;
+		if (fp < ARCH_KERNEL_VA_MIN || (fp & (sizeof(void *) - 1))) break;
 		uint64_t next = ((uint64_t *)fp)[0];
 		pc = ((uint64_t *)fp)[1];
 		if (!pc || next <= fp) break;

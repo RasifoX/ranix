@@ -18,22 +18,19 @@ static long sys_rt_sigaction(int sig, const sigaction_t *act, sigaction_t *oldac
 	if (sig <= 0 || sig > NSIG || sigsetsize < 8) return -EINVAL;
 	if (sig == SIGKILL || sig == SIGSTOP) return -EINVAL;   /* uncatchable */
 
-	/* struct sigaction (kernel ABI): handler, flags, restorer, mask[N]
-	 * Our sigaction_t mirrors this layout. User struct may have larger
-	 * sa_mask (16 bytes for 128-bit RT sigset); we only store 64 bits. */
-	size_t copy_sz = sizeof(sigaction_t);
-	/* If user struct is larger (sigsetsize > 8), user's sa_mask is at offset
-	 * 24..24+sigsetsize. We read/write only the first 8 bytes of sa_mask
-	 * (offset 24..32 = sizeof sigaction_t). */
-
+	/* struct sigaction as the ABI lays it out (asm/signal.h), into and out of
+	 * the kernel's own form; the first 64 signals of a larger sa_mask */
 	process_t *p = task_current();
+	uint8_t ubuf[ARCH_SIGACTION_USIZE];
 	if (oldact) {
-		if (copy_to_user(oldact, &p->sighand->actions[sig - 1], copy_sz) != 0)
+		arch_sigaction_out(ubuf, &p->sighand->actions[sig - 1]);
+		if (copy_to_user(oldact, ubuf, sizeof ubuf) != 0)
 			return -EFAULT;
 	}
 	if (act) {
-		if (copy_from_user(&p->sighand->actions[sig - 1], act, copy_sz) != 0)
+		if (copy_from_user(ubuf, act, sizeof ubuf) != 0)
 			return -EFAULT;
+		arch_sigaction_in(&p->sighand->actions[sig - 1], ubuf);
 	}
 	return 0;
 }
@@ -43,12 +40,12 @@ static long sys_rt_sigprocmask(int how, const uint64_t *set, uint64_t *oldset, s
 	if (sigsetsize < 8) return -EINVAL;
 	process_t *p = task_current();
 	if (oldset) {
-		if (copy_to_user(oldset, &p->sig_mask, sizeof(uint64_t)) != 0)
+		if (sigset_to_user(oldset, p->sig_mask) != 0)
 			return -EFAULT;
 	}
 	if (set) {
 		uint64_t new_set;
-		if (copy_from_user(&new_set, set, sizeof(uint64_t)) != 0)
+		if (sigset_from_user(&new_set, set) != 0)
 			return -EFAULT;
 
 		if (how == 0) p->sig_mask |= new_set;        /* SIG_BLOCK */
@@ -89,7 +86,7 @@ static long tkill_task(process_t *t, int sig)
 void vfs_file_sigio(vfs_file_t *f)
 {
 	if (!f || !(f->flags & 020000 /* O_ASYNC */) || !f->owner) return;
-	int sig = f->owner_sig ? f->owner_sig : 29 /* SIGIO */;
+	int sig = f->owner_sig ? f->owner_sig : SIGIO;
 	if (f->owner > 0) {
 		process_t *p = proc_get(f->owner);
 		if (p) { task_signal(p, sig); proc_put(p); }
@@ -157,7 +154,7 @@ static long sys_rt_sigtimedwait(const uint64_t *uset, void *uinfo, const linux_t
 {
 	if (sz != 8) return -EINVAL;
 	uint64_t set;
-	if (copy_from_user(&set, uset, sizeof(set)) != 0) return -EFAULT;
+	if (sigset_from_user(&set, uset) != 0) return -EFAULT;
 	set &= ~((1UL << (SIGKILL - 1)) | (1UL << (SIGSTOP - 1)));
 	uint64_t end = 0;
 	if (uto) {

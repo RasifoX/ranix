@@ -163,7 +163,7 @@ static long sys_timer_create(int clk, const void *usev, int *uid)
 	t->tgid = p->tgid;
 	t->clock = clk;
 	t->notify = usev ? ev.notify : SIGEV_SIGNAL_;
-	t->sig = usev ? ev.sig : 14 /* SIGALRM */;
+	t->sig = usev ? ev.sig : SIGALRM;
 	t->value = usev ? ev.value : (uint64_t)t->id;
 	t->tid = (usev && ev.notify == SIGEV_THREAD_ID_) ? ev.tid : 0;
 	int id = t->id;

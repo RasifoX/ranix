@@ -80,7 +80,7 @@ void arch_rt_sigreturn(arch_context_t *ctx, process_t *p)
 	uint64_t usp  = ctx->sp;
 	uint8_t kframe[736];
 	if (copy_from_user(kframe, (void *)usp, sizeof(kframe)) != 0) {
-		p->exit_code = 11; p->killed_by_sig = 1;
+		p->exit_code = SIGSEGV; p->killed_by_sig = 1;
 		task_exit();
 	}
 	uint64_t kf = (uint64_t)kframe;

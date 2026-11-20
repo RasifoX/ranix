@@ -11,5 +11,6 @@ char uart16550_getc(void);
 int  uart16550_has_data(void);
 void uart16550_register(void);
 void uart16550_irq_init(void);
+void uart16550_poll(void);   /* boards that route no UART interrupt: from the tick */
 
 #endif

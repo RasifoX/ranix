@@ -37,7 +37,6 @@
 #define PTRACE_EVENT_EXEC  4
 #define NT_PRSTATUS 1
 #define NT_FPREGSET 2
-#define SIGTRAP_  5
 
 /* user_regs_struct as this ABI lays it out (asm/ptrace.h) */
 #include <asm/ptrace.h>
@@ -96,7 +95,7 @@ int ptrace_trap(int si_code)
 {
 	process_t *p = task_current();
 	if (!p->tracer) return 0;
-	p->ptrace_si.si_signo   = SIGTRAP_;
+	p->ptrace_si.si_signo   = SIGTRAP;
 	p->ptrace_si.si_code    = si_code;     /* how gdb tells a breakpoint from a step */
 	p->ptrace_si.si_pid     = 0;
 	p->ptrace_si.si_uid     = 0;
@@ -151,10 +150,10 @@ static void ptrace_stop_check(arch_context_t *ctx, int is_exit)
 	if (is_exit && p->ptrace_event) {            /* fork, clone or exec just finished */
 		int ev = p->ptrace_event;
 		p->ptrace_event = 0;
-		ptrace_report(p, SIGTRAP_ | (ev << 8), 1);
+		ptrace_report(p, SIGTRAP | (ev << 8), 1);
 	}
 	if (p->ptrace_opts != 1) return;
-	ptrace_report(p, SIGTRAP_ | ((p->ptrace_options & PTRACE_O_TRACESYSGOOD) ? 0x80 : 0), is_exit ? 2 : 1);
+	ptrace_report(p, SIGTRAP | ((p->ptrace_options & PTRACE_O_TRACESYSGOOD) ? 0x80 : 0), is_exit ? 2 : 1);
 }
 
 /* New task of a traced one: the tracer follows it if asked, and it starts stopped */
@@ -164,7 +163,7 @@ void ptrace_follow(process_t *parent, process_t *child, int kind, int event)
 	child->tracer         = parent->tracer;
 	child->ptrace_options = parent->ptrace_options;
 	child->ptrace_opts    = parent->ptrace_opts;
-	child->sig_pending   |= 1UL << (19 /* SIGSTOP */ - 1);
+	child->sig_pending   |= 1UL << (SIGSTOP - 1);
 	parent->ptrace_event  = event;
 	parent->ptrace_msg    = (uint64_t)child->pid;
 }
@@ -183,7 +182,7 @@ void ptrace_exec_done(process_t *p)
 {
 	if (!p->tracer) return;
 	if (p->ptrace_options & PTRACE_O_TRACEEXEC) p->ptrace_event = PTRACE_EVENT_EXEC;
-	else task_signal(p, SIGTRAP_);
+	else task_signal(p, SIGTRAP);
 }
 
 /* The siginfo to deliver after a signal-delivery-stop (Linux ptrace_signal):
@@ -433,7 +432,7 @@ static long ptrace_run_req(process_t *p, process_t *tracee, long request, uint64
 		tracee->tracer      = p->pid;
 		tracee->ptrace_opts = 0;
 		tracee->ptrace_options = 0;
-		task_signal(tracee, 19); /* SIGSTOP */
+		task_signal(tracee, SIGSTOP);
 		return 0;
 
 	case PTRACE_DETACH:

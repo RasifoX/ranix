@@ -118,7 +118,7 @@ void hung_backtrace(process_t *p)
 	const char *s = ksym_lookup(pc, &off);
 	if (s) kprintf(KERN_WARN "hung:   %s+0x%llx (0x%016llx)\n", s, off, pc);
 	else   kprintf(KERN_WARN "hung:   0x%016llx\n", pc);
-	for (int i = 0; i < 16 && fp >= 0xFFFF000000000000UL && (fp & 7) == 0; i++) {
+	for (int i = 0; i < 16 && fp >= ARCH_KERNEL_VA_MIN && (fp & (sizeof(void *) - 1)) == 0; i++) {
 		uint64_t next = ((uint64_t *)fp)[0];
 		uint64_t ret  = ((uint64_t *)fp)[1];
 		if (!ret) break;

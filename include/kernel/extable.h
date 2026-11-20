@@ -15,11 +15,19 @@ struct ex_entry {
 	unsigned long fixup;
 };
 
+/* entries are two unsigned longs: the directive of a long's width */
+#if __SIZEOF_LONG__ == 8
+#define _EX_WORD "  .quad "
+#define _EX_ALIGN "8"
+#else
+#define _EX_WORD "  .long "
+#define _EX_ALIGN "4"
+#endif
 #define _ASM_EXTABLE(insn, fixup)            \
 	"  .pushsection .__ex_table, \"a\"\n"    \
-	"  .balign 8\n"                          \
-	"  .quad " insn "\n"                     \
-	"  .quad " fixup "\n"                    \
+	"  .balign " _EX_ALIGN "\n"              \
+	_EX_WORD insn "\n"                       \
+	_EX_WORD fixup "\n"                      \
 	"  .popsection\n"
 
 unsigned long search_extable(unsigned long pc);

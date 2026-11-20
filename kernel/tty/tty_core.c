@@ -102,8 +102,8 @@ void tty_input_char(char c)
     if (t->c_lflag & ISIG) {
         unsigned char uc = (unsigned char)c;
         if (uc == t->c_cc[VINTR] || uc == t->c_cc[VQUIT] || uc == t->c_cc[VSUSP]) {
-            int sig = (uc == t->c_cc[VINTR]) ? 2 :
-                      (uc == t->c_cc[VQUIT]) ? 3 : 20;
+            int sig = (uc == t->c_cc[VINTR]) ? SIGINT :
+                      (uc == t->c_cc[VQUIT]) ? SIGQUIT : SIGTSTP;
             spin_unlock_irq(&t->lock, f);
             task_signal_pgrp(t->fg_pgrp, sig);
             return;
@@ -194,7 +194,7 @@ static ssize_t tty_read(vfs_file_t *f, void *buf, size_t len)
     size_t copied = 0;
 
     for (;;) {
-        int jc = tty_jobctl_check(t, &tty_fops, t->fg_pgrp, 21 /* SIGTTIN */);
+        int jc = tty_jobctl_check(t, &tty_fops, t->fg_pgrp, SIGTTIN);
         if (jc < 0) return jc;
         if (jc == 0) break;
     }
@@ -245,7 +245,7 @@ static ssize_t tty_write(vfs_file_t *f, const void *buf, size_t len)
 
     if (t->c_lflag & TOSTOP) {
         for (;;) {
-            int jc = tty_jobctl_check(t, &tty_fops, t->fg_pgrp, 22 /* SIGTTOU */);
+            int jc = tty_jobctl_check(t, &tty_fops, t->fg_pgrp, SIGTTOU);
             if (jc < 0) return jc;
             if (jc == 0) break;
         }
@@ -370,7 +370,7 @@ static int tty_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
         t->ws_row = ws[0]; t->ws_col = ws[1];
         pid_t pg = t->fg_pgrp;
         spin_unlock_irq(&t->lock, flags);
-        if (pg > 0) task_signal_pgrp(pg, 28);   /* SIGWINCH */
+        if (pg > 0) task_signal_pgrp(pg, SIGWINCH);
         return 0;
     }
     if (cmd == TIOCGPGRP) {
