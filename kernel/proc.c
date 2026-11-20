@@ -1421,6 +1421,20 @@ static void exit_free_tracees(process_t *p)
 		}
 }
 
+/* The machine's init gone leaves nothing to run user space: panic, as Linux
+ * does, so the panic policy (reboot, the watchdog) takes over instead of an
+ * idle kernel nobody can reach. */
+static void init_exit_check(const process_t *p)
+{
+	if (p->pid != 1 || p->tgid != 1 || p->pid_ns != &init_pid_ns) return;
+	static char msg[64] = "Attempted to kill init! exitcode=0x";
+	static const char hx[] = "0123456789abcdef";
+	uint32_t code = (uint32_t)(p->killed_by_sig ? p->exit_code : (uint32_t)p->exit_code << 8);
+	for (int i = 0; i < 8; i++) msg[35 + i] = hx[(code >> (28 - 4 * i)) & 15];
+	msg[43] = 0;
+	kpanic(msg);
+}
+
 void task_exit(void)
 {
 	process_t *p = task_current();
@@ -1437,6 +1451,7 @@ void task_exit(void)
 			arch_yield();
 		}
 	}
+	init_exit_check(p);
 	p->exiting = 1;
 	vfork_release(p);
 	if (p->killed_by_sig && !p->group_exiting)
