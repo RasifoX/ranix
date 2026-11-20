@@ -5,6 +5,7 @@
 /* MIPS32 CPU: contexts, idle, the counter, caches, user copy, TLS. One CPU
  * for now (the BMIPS4350's second thread comes with SMP). */
 #include <kernel/hal.h>
+#include <kernel/kprintf.h>
 #include <kernel/irq.h>
 #include <kernel/extable.h>
 #include <kernel/lib/string.h>
@@ -13,9 +14,11 @@
 #include <kernel/time.h>
 #include <asm/cp0.h>
 #include <asm/mmu.h>
+#include <kernel/mm/mmu.h>
 #include <asm/cpu.h>
 
 static cpu_context_t cpu0_ctx;
+static void cache_geometry(void);
 /* where entry from user mode finds this CPU's kernel stack top */
 uint8_t **mips_kstack_slot = &cpu0_ctx.kstack_top;
 void mips_vectors_install(void);
@@ -51,6 +54,7 @@ void arch_yield(void)
 void arch_cpu_init(void)
 {
 	cpu0_ctx.self = &cpu0_ctx;
+	cache_geometry();
 	mips_vectors_install();
 	/* timer and all lines unmasked at the CPU; Status.IE decides */
 	write_c0(12, (read_c0(12) & ~(ST_BEV | ST_IE)) | ST_IM);
@@ -112,30 +116,102 @@ uint64_t arch_mono_ns(void)
 int arch_vdso_counter(uint32_t *mult, uint32_t *shift) { (void)mult; (void)shift; return -1; }
 uint64_t arch_counter_ns(uint64_t cnt) { (void)cnt; return 0; }
 
-/* ── caches: index ops over the whole cache are simplest and the caches are
- *    small (24Kc, BMIPS4350: 32-64 KB); line 16 bytes is the smallest here ── */
-#define CACHE_LINE 16
+/* ── caches ────────────────────────────────────────────────────────────
+ * Geometry from Config1. Where a D-cache way is larger than a page (the
+ * BMIPS4350's is), one physical page can sit in the cache under two indexes,
+ * the kernel's kseg0 one and a user mapping's: they would not see each other's
+ * writes. Until mappings are coloured, the whole cache is written back and
+ * invalidated wherever a page changes hands (mips_cache_sync_all). QEMU has no
+ * caches to speak of; there it costs little. */
+static uint32_t d_line = 16, d_size = 16384, i_line = 16, i_size = 16384;
+int mips_cache_aliases;
+
+static void cache_geometry(void)
+{
+	uint32_t c1;
+	__asm__ volatile("mfc0 %0, $16, 1" : "=r"(c1));
+	uint32_t il = (c1 >> 19) & 7, is = (c1 >> 22) & 7, ia = (c1 >> 16) & 7;
+	uint32_t dl = (c1 >> 10) & 7, ds = (c1 >> 13) & 7, da = (c1 >> 7) & 7;
+	if (il) { i_line = 2u << il; i_size = (64u << is) * i_line * (ia + 1); }
+	if (dl) { d_line = 2u << dl; d_size = (64u << ds) * d_line * (da + 1); }
+	mips_cache_aliases = dl && (64u << ds) * d_line > PAGE_SIZE;
+	kprintf(KERN_INFO "mips: icache %u KB line %u, dcache %u KB line %u %u-way%s\n",
+	        i_size >> 10, i_line, d_size >> 10, d_line, da + 1,
+	        mips_cache_aliases ? ", aliasing" : "");
+}
+
+static void dcache_wbinv_all(void)
+{
+	for (uintptr_t a = 0x80000000u; a < 0x80000000u + d_size; a += d_line)
+		__asm__ volatile("cache 0x01, 0(%0)" :: "r"(a) : "memory");   /* Index_Writeback_Inv_D */
+	__asm__ volatile("sync" ::: "memory");
+}
+
+void arch_flush_icache_all(void)
+{
+	for (uintptr_t a = 0x80000000u; a < 0x80000000u + i_size; a += i_line)
+		__asm__ volatile("cache 0x00, 0(%0)" :: "r"(a) : "memory");   /* Index_Invalidate_I */
+	__asm__ volatile("sync" ::: "memory");
+}
+
+/* every view of every page consistent with memory (aliasing caches) */
+void mips_cache_sync_all(void)
+{
+	if (!mips_cache_aliases) return;
+	dcache_wbinv_all();
+	arch_flush_icache_all();
+}
+
+/* The lines a user mapping at va can occupy, in every way: by index, so
+ * whichever physical page sits there is written back and dropped. */
+void mips_cache_user_page(uint32_t va, uint64_t pa, int exec)
+{
+	if (!mips_cache_aliases) return;
+	uint32_t c1, ways, waysize, ioff;
+	__asm__ volatile("mfc0 %0, $16, 1" : "=r"(c1));
+	ways = ((c1 >> 7) & 7) + 1;
+	waysize = d_size / ways;
+	ioff = va & (waysize - 1) & ~(uint32_t)(PAGE_SIZE - 1);
+	for (uint32_t w = 0; w < ways; w++)
+		for (uint32_t o = 0; o < PAGE_SIZE; o += d_line)
+			__asm__ volatile("cache 0x01, 0(%0)" :: "r"(0x80000000u + w * waysize + ioff + o) : "memory");
+	/* the kernel's own view of the page: written back, gone from the cache */
+	uintptr_t k = (uintptr_t)PHYS_TO_VIRT(pa);
+	for (uint32_t o = 0; o < PAGE_SIZE; o += d_line)
+		__asm__ volatile("cache 0x15, 0(%0)" :: "r"(k + o) : "memory");   /* Hit_Writeback_Inv_D */
+	if (exec) {
+		uint32_t iways = ((c1 >> 16) & 7) + 1, iwaysize = i_size / iways;
+		uint32_t ii = va & (iwaysize - 1) & ~(uint32_t)(PAGE_SIZE - 1);
+		for (uint32_t w = 0; w < iways; w++)
+			for (uint32_t o = 0; o < PAGE_SIZE; o += i_line)
+				__asm__ volatile("cache 0x00, 0(%0)" :: "r"(0x80000000u + w * iwaysize + ii + o) : "memory");
+	}
+	__asm__ volatile("sync" ::: "memory");
+}
 
 void arch_clean_dcache(uintptr_t va, size_t len)
 {
-	for (uintptr_t a = va & ~(uintptr_t)(CACHE_LINE - 1); a < va + len; a += CACHE_LINE)
+	if (mips_cache_aliases) {   /* this view written back and dropped: no other view sees stale lines */
+		for (uintptr_t l = va & ~(uintptr_t)(d_line - 1); l < va + len; l += d_line)
+			__asm__ volatile("cache 0x15, 0(%0)" :: "r"(l) : "memory");   /* Hit_Writeback_Inv_D */
+		__asm__ volatile("sync" ::: "memory");
+		return;
+	}
+	for (uintptr_t a = va & ~(uintptr_t)(d_line - 1); a < va + len; a += d_line)
 		__asm__ volatile("cache 0x19, 0(%0)" :: "r"(a) : "memory");   /* Hit_Writeback_D */
 	__asm__ volatile("sync" ::: "memory");
 }
 
 void arch_sync_icache(uintptr_t va, size_t len)
 {
+	if (mips_cache_aliases) {   /* the user's index of this code is unknown here: all of I */
+		arch_clean_dcache(va, len);
+		arch_flush_icache_all();
+		return;
+	}
 	arch_clean_dcache(va, len);
-	for (uintptr_t a = va & ~(uintptr_t)(CACHE_LINE - 1); a < va + len; a += CACHE_LINE)
+	for (uintptr_t a = va & ~(uintptr_t)(i_line - 1); a < va + len; a += i_line)
 		__asm__ volatile("cache 0x10, 0(%0)" :: "r"(a) : "memory");   /* Hit_Invalidate_I */
-	__asm__ volatile("sync" ::: "memory");
-}
-
-/* the whole I-cache by index (Index_Invalidate_I over a 64 KB kseg0 span) */
-void arch_flush_icache_all(void)
-{
-	for (uintptr_t a = 0x80000000u; a < 0x80010000u; a += CACHE_LINE)
-		__asm__ volatile("cache 0x00, 0(%0)" :: "r"(a) : "memory");
 	__asm__ volatile("sync" ::: "memory");
 }
 

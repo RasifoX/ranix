@@ -152,10 +152,17 @@ else ifeq ($(ARCH),mips32)
     CLANG_TARGET = mips
     ARCH_CFLAGS = -march=mips32 -mabi=32 -msoft-float -mno-abicalls -fno-pic -G0
     LDFLAGS_ARCH = -m elf32btsmip
-    MACH_DIR    = arch/mips32/mach-malta
     LINKER      = arch/mips32/linker.ld
-    QEMU_CMD    = qemu-system-mips -M malta -m 64
-    QEMU_KERNEL = $(TARGET)
+    ifeq ($(BOARD),bcm63168)
+        # the ZTE H168N modem: started from RAM by the serial loader
+        MACH_DIR    = arch/mips32/mach-bcm63168
+        MIPS_UART   = drivers/serial/bcm63xx/bcm63xx_uart.c
+    else
+        MACH_DIR    = arch/mips32/mach-malta
+        MIPS_UART   = drivers/serial/uart16550/uart16550.c
+        QEMU_CMD    = qemu-system-mips -M malta -m 64
+        QEMU_KERNEL = $(TARGET)
+    endif
     SRCS_ARCH = \
         arch/mips32/cpu.c \
         arch/mips32/lib64.c \
@@ -171,7 +178,7 @@ else ifeq ($(ARCH),mips32)
         arch/mips32/boot.S \
         arch/mips32/exceptions_asm.S
     SRCS_DRIVERS = \
-        drivers/serial/uart16550/uart16550.c \
+        $(MIPS_UART) \
         drivers/irqchip/mips-cpu/mips_cpu.c
 else ifeq ($(ARCH),x86_64)
     ARCH_CFLAGS = -mno-sse -mno-avx -mno-red-zone -m64 -mcmodel=kernel

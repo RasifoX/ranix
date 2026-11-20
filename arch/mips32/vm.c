@@ -31,6 +31,7 @@
 #include <kernel/irq.h>
 #include <asm/mmu.h>
 #include <asm/cp0.h>
+#include <asm/cpu.h>
 
 #define PGD_ENTRIES   2048
 #define PT_ENTRIES    512
@@ -172,6 +173,7 @@ void vm_destroy(vm_space_t *vs)
 	KASSERT(vs->magic == VM_SPACE_MAGIC);
 	if (atomic_sub_fetch32(&vs->refcount, 1) > 0) return;
 	vma_free_space(vs);
+	mips_cache_sync_all();   /* every user-colour line of the space out before its pages are freed */
 	long freed = 0;
 	uint32_t *pgd = pgd_of(vs);
 	for (uint32_t i = 0; i < (ARCH_USER_VA_END >> 21); i++) {
@@ -208,6 +210,8 @@ int vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 	*pte = e;
 	if (swp_pte_is(old) && swap_pte_free(old)) cgroup_uncharge_mem(vs, PAGE_SIZE);
 	tlb_flush_page((uint32_t)vaddr);
+	if (flags & VM_USER)   /* the kernel's view of the page reaches memory, the old user lines go */
+		mips_cache_user_page((uint32_t)vaddr, paddr & ~0xFFFULL, (flags & VM_EXEC) != 0);
 	return 0;
 }
 
@@ -229,7 +233,12 @@ void vm_unmap(vm_space_t *vs, uint64_t vaddr)
 	uint64_t lf = spin_lock_irq(&vs->fault_lock);
 	uint64_t *pte = pte_of(vs, (uint32_t)vaddr, 0);
 	uint64_t e = 0;
-	if (pte) { e = *pte; *pte = 0; tlb_flush_page((uint32_t)vaddr); }
+	if (pte) {
+		e = *pte;
+		if (e & SW_PRESENT) mips_cache_user_page((uint32_t)vaddr, PTE_PA(e), 1);   /* user-colour lines out before the page is freed */
+		*pte = 0;
+		tlb_flush_page((uint32_t)vaddr);
+	}
 	spin_unlock_irq(&vs->fault_lock, lf);
 	if ((e & SW_PRESENT) && (e & SW_USER) && !(e & SW_NOFREE)) {
 		if (anon_page_put(PTE_PA(e))) cgroup_uncharge_mem(vs, PAGE_SIZE);
@@ -273,6 +282,7 @@ uint64_t *arch_pte_find(vm_space_t *vs, uint64_t va)
 void arch_pte_set(vm_space_t *vs, uint64_t va, uint64_t *pte, uint64_t val)
 {
 	(void)vs;
+	if (*pte & SW_PRESENT) mips_cache_user_page((uint32_t)va, PTE_PA(*pte), 1);   /* the old page leaves */
 	*pte = val;
 	tlb_flush_page((uint32_t)va);
 }
@@ -297,6 +307,8 @@ void arch_vm_switch(uint64_t root_phys, uint32_t asid)
 	(void)asid;
 	uintptr_t pgd = (uintptr_t)PHYS_TO_VIRT(root_phys);
 	if (pgd == mips_pgd_current) return;
+	/* no cache work: the caches are physically tagged, so two spaces using one
+	 * address never hit each other's lines */
 	mips_pgd_current = pgd;
 	tlb_flush_all();
 }
@@ -311,6 +323,7 @@ vm_space_t *vm_copy(vm_space_t *vs)
 	nv->huge1g_next = vs->huge1g_next;
 	nv->brk = vs->brk;
 
+	mips_cache_sync_all();   /* the parent's writes in memory before both share the pages */
 	uint64_t lf = spin_lock_irq(&vs->fault_lock);
 	uint32_t *pgd = pgd_of(vs), *npgd = pgd_of(nv);
 	int any = vm_fork_any(vs);
