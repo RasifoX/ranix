@@ -826,12 +826,12 @@ static int syscall_time_net(long n, const long *a, long *ret)
 	case SYS_ARCH_UNAME:   *ret = sys_uname((linux_utsname_t*)a[0]); break;
 	case SYS_ARCH_SYSINFO: *ret = sys_sysinfo((void*)a[0]); break;
 	/* ── sockets ─────────────────────────────────────────── */
-	case SYS_ARCH_SOCKET:      *ret = sys_socket((int)a[0], (int)a[1], (int)a[2]); break;
+	case SYS_ARCH_SOCKET:      *ret = sys_socket((int)a[0], arch_sock_type((int)a[1]), (int)a[2]); break;
 	case SYS_ARCH_BIND:        *ret = sys_bind((int)a[0], (const void*)a[1], (uint32_t)a[2]); break;
 	case SYS_ARCH_CONNECT:     *ret = sys_connect((int)a[0], (const void*)a[1], (uint32_t)a[2]); break;
 	case SYS_ARCH_LISTEN:      *ret = sys_listen((int)a[0], (int)a[1]); break;
 	case SYS_ARCH_ACCEPT:      *ret = sys_accept4((int)a[0], (void*)a[1], (uint32_t*)a[2], 0); break;
-	case SYS_ARCH_ACCEPT4:     *ret = sys_accept4((int)a[0], (void*)a[1], (uint32_t*)a[2], (int)a[3]); break;
+	case SYS_ARCH_ACCEPT4:     *ret = sys_accept4((int)a[0], (void*)a[1], (uint32_t*)a[2], arch_sock_type((int)a[3])); break;
 	case SYS_ARCH_SENDTO:      *ret = sys_sendto((int)a[0], (void*)a[1], (size_t)a[2], (int)a[3], (void*)a[4], (uint32_t)a[5]); break;
 	case SYS_ARCH_RECVFROM:    *ret = sys_recvfrom((int)a[0], (void*)a[1], (size_t)a[2], (int)a[3], (void*)a[4], (uint32_t*)a[5]); break;
 	case SYS_ARCH_SENDMSG:     *ret = sys_sendmsg((int)a[0], (const void*)a[1], (int)a[2]); break;
@@ -840,8 +840,17 @@ static int syscall_time_net(long n, const long *a, long *ret)
 	case SYS_ARCH_RECVMMSG:    *ret = sys_recvmmsg((int)a[0], (void*)a[1], (uint32_t)a[2], (int)a[3]); break;
 	case SYS_ARCH_GETSOCKNAME: *ret = sys_getsockname((int)a[0], (void*)a[1], (uint32_t*)a[2]); break;
 	case SYS_ARCH_GETPEERNAME: *ret = sys_getpeername((int)a[0], (void*)a[1], (uint32_t*)a[2]); break;
-	case SYS_ARCH_SETSOCKOPT:  *ret = sys_setsockopt((int)a[0], (int)a[1], (int)a[2], (void*)a[3], (uint32_t)a[4]); break;
-	case SYS_ARCH_GETSOCKOPT:  *ret = sys_getsockopt((int)a[0], (int)a[1], (int)a[2], (void*)a[3], (uint32_t*)a[4]); break;
+	case SYS_ARCH_SETSOCKOPT: {   /* the ABI's SOL_SOCKET/SO_ numbers to the generic ones */
+		int lv = (int)a[1], op = (int)a[2];
+		arch_sockopt(&lv, &op);
+		*ret = sys_setsockopt((int)a[0], lv, op, (void*)a[3], (uint32_t)a[4]);
+		break; }
+	case SYS_ARCH_GETSOCKOPT: {
+		int lv = (int)a[1], op = (int)a[2];
+		arch_sockopt(&lv, &op);
+		*ret = sys_getsockopt((int)a[0], lv, op, (void*)a[3], (uint32_t*)a[4]);
+		if (*ret == 0) arch_getsockopt_result(lv, op, (void*)a[3]);
+		break; }
 	case SYS_ARCH_SHUTDOWN:    *ret = sys_shutdown((int)a[0], (int)a[1]); break;
 	/* ── missing batch ───────────────────────────────────────── */
 	case SYS_ARCH_PREAD64:     *ret = sys_pread64((int)a[0], (void*)a[1], (size_t)a[2], (off_t)a[3]); break;
@@ -885,7 +894,7 @@ static int syscall_time_net(long n, const long *a, long *ret)
 	case SYS_ARCH_SPLICE:      *ret = sys_splice((int)a[0], (off_t*)a[1], (int)a[2], (off_t*)a[3], (size_t)a[4], (unsigned int)a[5]); break;
 	case SYS_ARCH_FALLOCATE:   *ret = sys_fallocate((int)a[0], (int)a[1], (off_t)a[2], (off_t)a[3]); break;
 	case SYS_ARCH_COPY_FILE_RANGE: *ret = sys_copy_file_range((int)a[0], (off_t*)a[1], (int)a[2], (off_t*)a[3], (size_t)a[4], (unsigned int)a[5]); break;
-	case SYS_ARCH_SOCKETPAIR:  *ret = sys_socketpair((int)a[0], (int)a[1], (int)a[2], (int*)a[3]); break;
+	case SYS_ARCH_SOCKETPAIR:  *ret = sys_socketpair((int)a[0], arch_sock_type((int)a[1]), (int)a[2], (int*)a[3]); break;
 	default:
 		return 0;
 	}

@@ -89,3 +89,42 @@ void arch_sigaction_out(void *u, const void *k)
 	w[2] = (uint32_t)a->sa_mask;
 	w[3] = (uint32_t)(a->sa_mask >> 32);
 }
+
+/* ── sockets ─────────────────────────────────────────────────────────── */
+#include <kernel/hal.h>
+
+/* type and flags: STREAM and DGRAM swap places; SOCK_NONBLOCK is O_NONBLOCK
+ * (0x80) here, 0x800 generic; SOCK_CLOEXEC agrees */
+int arch_sock_type(int t)
+{
+	int ty = t & 0xf, fl = t & ~0xf, g = ty;
+	if (ty == 1) g = 2;        /* SOCK_DGRAM */
+	else if (ty == 2) g = 1;   /* SOCK_STREAM */
+	if (fl & 0x80) { fl &= ~0x80; fl |= 0x800; }
+	return g | fl;
+}
+
+static const struct { int abi, gen; } so_map[] = {
+	{ 0x0004, 2 },  { 0x1008, 3 },  { 0x1007, 4 },  { 0x0010, 5 },  { 0x0020, 6 },
+	{ 0x1001, 7 },  { 0x1002, 8 },  { 0x0008, 9 },  { 0x0100, 10 }, { 0x0080, 13 },
+	{ 0x0200, 15 }, { 17, 16 },     { 18, 17 },     { 0x1004, 18 }, { 0x1003, 19 },
+	{ 0x1006, 20 }, { 0x1005, 21 }, { 0x1009, 30 }, { 0x1028, 38 }, { 0x1029, 39 },
+};
+
+void arch_sockopt(int *level, int *opt)
+{
+	if (*level != 0xffff) return;   /* IPPROTO_ levels agree */
+	*level = 1;                     /* SOL_SOCKET */
+	for (unsigned i = 0; i < sizeof so_map / sizeof so_map[0]; i++)
+		if (*opt == so_map[i].abi) { *opt = so_map[i].gen; return; }
+	/* 1 (DEBUG), 11, 12, 14 and from 22 up: the same numbers */
+}
+
+void arch_getsockopt_result(int level, int opt, void *uval)
+{
+	if (level != 1 || opt != 3) return;   /* SO_TYPE: the type in MIPS's numbering */
+	int t;
+	if (copy_from_user(&t, uval, sizeof t) != 0) return;
+	if (t == 1) t = 2; else if (t == 2) t = 1;
+	(void)copy_to_user(uval, &t, sizeof t);
+}

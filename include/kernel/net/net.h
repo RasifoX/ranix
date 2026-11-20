@@ -17,10 +17,13 @@ static inline uint16_t bswap16(uint16_t v) {
 static inline uint32_t bswap32(uint32_t v) {
     return (v >> 24) | ((v >> 8) & 0xff00) | ((v << 8) & 0xff0000) | (v << 24);
 }
-#define htons(x)  bswap16((uint16_t)(x))
-#define ntohs(x)  bswap16((uint16_t)(x))
-#define htonl(x)  bswap32((uint32_t)(x))
-#define ntohl(x)  bswap32((uint32_t)(x))
+/* network byte order is big-endian: a swap on a little-endian CPU, nothing on
+ * a big-endian one. The compiler knows which, and folds the choice away. */
+#define NET_BE (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+#define htons(x)  (NET_BE ? (uint16_t)(x) : bswap16((uint16_t)(x)))
+#define ntohs(x)  htons(x)
+#define htonl(x)  (NET_BE ? (uint32_t)(x) : bswap32((uint32_t)(x)))
+#define ntohl(x)  htonl(x)
 
 /* 128-bit IPv6 address in network byte order (see ipv6.h for helpers) */
 typedef struct { uint8_t s6[16]; } in6_addr_t;

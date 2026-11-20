@@ -182,16 +182,16 @@ void mips_syscall_ret(arch_context_t *ctx, long v);
 #define SYS_ARCH_RT_SIGTIMEDWAIT            4421   /* rt_sigtimedwait_time64: 64-bit time, as the kernel's structs */
 #define SYS_ARCH_RT_SIGQUEUEINFO            4198
 #define SYS_ARCH_RT_SIGSUSPEND              4199
-#define SYS_ARCH_PREAD64                    4200
-#define SYS_ARCH_PWRITE64                   4201
+#define SYS_ARCH_PREAD64                    4909   /* o32 splits the 64-bit offset: asm/syscall_legacy.h */
+#define SYS_ARCH_PWRITE64                   4910   /* o32 splits the 64-bit offset: asm/syscall_legacy.h */
 #define SYS_ARCH_CHOWN                      4202
 #define SYS_ARCH_GETCWD                     4203
 #define SYS_ARCH_CAPGET                     4204
 #define SYS_ARCH_CAPSET                     4205
 #define SYS_ARCH_SIGALTSTACK                4206
 #define SYS_ARCH_MMAP                       4210
-#define SYS_ARCH_TRUNCATE                   4211
-#define SYS_ARCH_FTRUNCATE                  4212
+#define SYS_ARCH_TRUNCATE                   4911   /* o32 splits the 64-bit offset: asm/syscall_legacy.h */
+#define SYS_ARCH_FTRUNCATE                  4912   /* o32 splits the 64-bit offset: asm/syscall_legacy.h */
 #define SYS_ARCH_STAT                       4213
 #define SYS_ARCH_LSTAT                      4214
 #define SYS_ARCH_FSTAT                      4215
@@ -201,7 +201,7 @@ void mips_syscall_ret(arch_context_t *ctx, long v);
 #define SYS_ARCH_GETDENTS64                 4219
 #define SYS_ARCH_FCNTL                      4220
 #define SYS_ARCH_GETTID                     4222
-#define SYS_ARCH_READAHEAD                  4223
+#define SYS_ARCH_READAHEAD                  4913   /* o32 splits the 64-bit offset: asm/syscall_legacy.h */
 #define SYS_ARCH_SETXATTR                   4224
 #define SYS_ARCH_LSETXATTR                  4225
 #define SYS_ARCH_FSETXATTR                  4226
@@ -279,7 +279,7 @@ void mips_syscall_ret(arch_context_t *ctx, long v);
 #define SYS_ARCH_FUTIMENS                   4412   /* utimensat_time64: 64-bit time, as the kernel's structs */
 #define SYS_ARCH_SIGNALFD                   4317
 #define SYS_ARCH_EVENTFD                    4319
-#define SYS_ARCH_FALLOCATE                  4320
+#define SYS_ARCH_FALLOCATE                  4914   /* o32 splits the 64-bit offset: asm/syscall_legacy.h */
 #define SYS_ARCH_TIMERFD_CREATE             4321
 #define SYS_ARCH_TIMERFD_GETTIME            4410   /* timerfd_gettime64: 64-bit time, as the kernel's structs */
 #define SYS_ARCH_TIMERFD_SETTIME            4411   /* timerfd_settime64: 64-bit time, as the kernel's structs */
@@ -289,8 +289,8 @@ void mips_syscall_ret(arch_context_t *ctx, long v);
 #define SYS_ARCH_DUP3                       4327
 #define SYS_ARCH_PIPE2                      4328
 #define SYS_ARCH_INOTIFY_INIT1              4329
-#define SYS_ARCH_PREADV                     4330
-#define SYS_ARCH_PWRITEV                    4331
+#define SYS_ARCH_PREADV                     4915   /* o32 splits the 64-bit offset: asm/syscall_legacy.h */
+#define SYS_ARCH_PWRITEV                    4916   /* o32 splits the 64-bit offset: asm/syscall_legacy.h */
 #define SYS_ARCH_RT_TGSIGQUEUEINFO          4332
 #define SYS_ARCH_ACCEPT4                    4334
 #define SYS_ARCH_RECVMMSG                   4417   /* recvmmsg_time64: 64-bit time, as the kernel's structs */
@@ -375,6 +375,18 @@ void mips_syscall_ret(arch_context_t *ctx, long v);
 #define O32_GETRUSAGE        4077
 #define O32_WAIT4            4114
 #define O32_SCHED_RR_GET_INTERVAL 4165
+
+/* the calls whose 64-bit offset o32 passes as two registers (an aligned
+ * high/low pair, big-endian: high first) */
+#define O32_LLSEEK       4140
+#define O32_PREAD64      4200
+#define O32_PWRITE64     4201
+#define O32_TRUNCATE64   4211
+#define O32_FTRUNCATE64  4212
+#define O32_READAHEAD    4223
+#define O32_FALLOCATE    4320
+#define O32_PREADV       4330
+#define O32_PWRITEV      4331
 
 #define SYS_ARCH_SET_THREAD_AREA            4283   /* o32: the TLS pointer rdhwr $29 returns */
 

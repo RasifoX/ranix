@@ -102,4 +102,10 @@ static inline void arch_trap_undefined(void) { __asm__ volatile("udf #0"); }
 /* mmap base randomization: page-number bits (64 GB) */
 #define ARCH_MMAP_RND_BITS 24
 
+/* sockets: this ABI numbers socket types, SOL_SOCKET and the SO_ options as
+ * the generic one does */
+#define arch_sock_type(t)                ((int)(t))
+#define arch_sockopt(lv, op)             ((void)(lv), (void)(op))
+#define arch_getsockopt_result(lv, op, u) ((void)(lv), (void)(op), (void)(u))
+
 #endif

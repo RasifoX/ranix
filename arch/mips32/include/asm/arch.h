@@ -66,4 +66,10 @@ int arch_mmap_flags(int f);
 /* mmap base randomization: page-number bits (16 MB, a 32-bit space has room for little more) */
 #define ARCH_MMAP_RND_BITS 12
 
+/* sockets in MIPS's numbering (SOCK_STREAM 2, SOL_SOCKET 0xffff, SO_ 0x10xx,
+ * SOCK_NONBLOCK = O_NONBLOCK) to the generic one, and SO_TYPE back (errno.c) */
+int  arch_sock_type(int t);
+void arch_sockopt(int *level, int *opt);
+void arch_getsockopt_result(int level, int opt, void *uval);
+
 #endif

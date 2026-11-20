@@ -7,6 +7,9 @@
 
 /* The calls o32 keeps from before the *at forms: each the same kernel function
  * its successor reaches (kernel/syscall.c's dispatch; a, ret are its) */
+/* a 64-bit value from its two 32-bit halves */
+#define O32_LL(hi, lo) (((uint64_t)(uint32_t)(hi) << 32) | (uint32_t)(lo))
+
 #define ARCH_SYSCALL_LEGACY \
 	case SYS_ARCH_PIPE: {   /* o32 pipe(): the two fds come back in v0 and v1 */ \
 		int fds_[2] = { -1, -1 }; \
@@ -49,6 +52,19 @@
 	case O32_GETRUSAGE:       *ret = sys_getrusage_time32((int)a[0], (void *)a[1]); break; \
 	case O32_WAIT4:           *ret = sys_wait4_time32((pid_t)a[0], (int *)a[1], (int)a[2], (void *)a[3]); break; \
 	case O32_SCHED_RR_GET_INTERVAL: *ret = sys_sched_rr_get_interval_time32((pid_t)a[0], (void *)a[1]); break; \
+	case O32_LLSEEK: { /* _llseek(fd, high, low, loff_t *result, whence) */ \
+		int64_t r_ = sys_lseek((int)a[0], (off_t)O32_LL(a[1], a[2]), (int)a[4]); \
+		if (r_ >= 0) *ret = copy_to_user((void *)a[3], &r_, sizeof r_) ? -EFAULT : 0; \
+		else *ret = (long)r_; \
+		break; } \
+	case O32_PREAD64:     *ret = sys_pread64((int)a[0], (void*)a[1], (size_t)a[2], (off_t)O32_LL(a[4], a[5])); break; \
+	case O32_PWRITE64:    *ret = sys_pwrite64((int)a[0], (void*)a[1], (size_t)a[2], (off_t)O32_LL(a[4], a[5])); break; \
+	case O32_TRUNCATE64:  *ret = sys_truncate((const char*)a[0], (off_t)O32_LL(a[2], a[3])); break; \
+	case O32_FTRUNCATE64: *ret = sys_ftruncate((int)a[0], (off_t)O32_LL(a[2], a[3])); break; \
+	case O32_READAHEAD:   *ret = sys_readahead((int)a[0], (off_t)O32_LL(a[2], a[3]), (size_t)a[4]); break; \
+	case O32_FALLOCATE:   *ret = sys_fallocate((int)a[0], (int)a[1], (off_t)O32_LL(a[2], a[3]), (off_t)O32_LL(a[4], a[5])); break; \
+	case O32_PREADV:      *ret = sys_preadv((int)a[0], (const iovec_t *)a[1], (int)a[2], (off_t)O32_LL(a[4], a[3])); break; \
+	case O32_PWRITEV:     *ret = sys_pwritev((int)a[0], (const iovec_t *)a[1], (int)a[2], (off_t)O32_LL(a[4], a[3])); break; \
 	case SYS_ARCH_SET_THREAD_AREA: task_current()->tls_base = (uint64_t)(unsigned long)a[0]; *ret = 0; break;
 
 #define ARCH_SYSCALL_LEGACY_FD_CASES   case SYS_ARCH_EPOLL_WAIT:
