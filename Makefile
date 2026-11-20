@@ -5,10 +5,14 @@ BOARD ?= raspi4
 
 MUSL_CC_AARCH64 ?= $(HOME)/opt/aarch64-linux-musl-cross/bin/aarch64-linux-musl-gcc
 MUSL_CC_X86_64  ?= $(HOME)/opt/x86_64-linux-musl-cross/bin/x86_64-linux-musl-gcc
+MUSL_CC_MIPS32  ?= $(HOME)/opt/mips-linux-musl-cross/bin/mips-linux-musl-gcc
 
 ifeq ($(ARCH),aarch64)
     MUSL_CC = $(MUSL_CC_AARCH64)
     MUSL_SYSROOT = $(HOME)/opt/aarch64-linux-musl-cross/aarch64-linux-musl
+else ifeq ($(ARCH),mips32)
+    MUSL_CC = $(MUSL_CC_MIPS32)
+    MUSL_SYSROOT = $(HOME)/opt/mips-linux-musl-cross/mips-linux-musl
 else ifeq ($(ARCH),x86_64)
     MUSL_CC = $(MUSL_CC_X86_64)
     MUSL_SYSROOT = $(HOME)/opt/x86_64-linux-musl-cross/x86_64-linux-musl
@@ -65,8 +69,11 @@ GLIBC_SPAWN_BIN = $(BUILD_DIR)/c-glibcspawn
 # __libc_start_main path (locale, argv/environ) beyond the trivial c-glibc.
 GNU_COREUTILS_BIN = $(if $(GLIBC_SYSROOT),$(GLIBC_SYSROOT)/bin/echo,/bin/echo)
 
-CC  = clang --target=$(ARCH)-none-elf
-AS  = clang --target=$(ARCH)-none-elf
+# the arch's clang target (its name when the two agree; arch blocks below set
+# CLANG_TARGET where they differ, as mips32 -> mips)
+CLANG_TARGET = $(ARCH)
+CC  = clang --target=$(CLANG_TARGET)-none-elf
+AS  = clang --target=$(CLANG_TARGET)-none-elf
 LD  = ld.lld
 
 BUILD_DIR = build
@@ -139,6 +146,33 @@ ifeq ($(ARCH),aarch64)
         drivers/block/virtio_blk.c \
         drivers/net/virtio_net.c \
         drivers/net/bcmgenet.c
+else ifeq ($(ARCH),mips32)
+    # MIPS32r2 big-endian, o32: QEMU's Malta now, the BCM63168 (BMIPS4350)
+    # modem next. No FPU in the kernel; kseg0 addressing needs no GOT.
+    CLANG_TARGET = mips
+    ARCH_CFLAGS = -march=mips32 -mabi=32 -msoft-float -mno-abicalls -fno-pic -G0
+    LDFLAGS_ARCH = -m elf32btsmip
+    MACH_DIR    = arch/mips32/mach-malta
+    LINKER      = arch/mips32/linker.ld
+    QEMU_CMD    = qemu-system-mips -M malta -m 64
+    QEMU_KERNEL = $(TARGET)
+    SRCS_ARCH = \
+        arch/mips32/cpu.c \
+        arch/mips32/lib64.c \
+        arch/mips32/errno.c \
+        arch/mips32/exceptions.c \
+        arch/mips32/irq.c \
+        arch/mips32/vm.c \
+        arch/mips32/smp.c \
+        arch/mips32/ptrace.c \
+        arch/mips32/signal.c \
+        $(MACH_DIR)/board.c
+    SRCS_ARCH_ASM = \
+        arch/mips32/boot.S \
+        arch/mips32/exceptions_asm.S
+    SRCS_DRIVERS = \
+        drivers/serial/uart16550/uart16550.c \
+        drivers/irqchip/mips-cpu/mips_cpu.c
 else ifeq ($(ARCH),x86_64)
     ARCH_CFLAGS = -mno-sse -mno-avx -mno-red-zone -m64 -mcmodel=kernel
     LINKER      = arch/x86_64/linker.ld
@@ -262,13 +296,13 @@ SRCS_ASM = $(SRCS_ARCH_ASM)
 # pointers of another type, and under strict aliasing the compiler may drop the
 # stores those reads depend on (seccomp_data's args were lost that way).
 CFLAGS = -ffreestanding -nostdlib -nostdinc -O2 -fno-strict-aliasing -Wall -fno-omit-frame-pointer $(ARCH_CFLAGS) $(INCLUDES) -MMD -MP
-LDFLAGS = -nostdlib
+LDFLAGS = -nostdlib $(LDFLAGS_ARCH)
 
 OBJS  = $(SRCS_C:%.c=$(BUILD_DIR)/%.o)
 
 # /proc/config.gz: the Linux options Ranix answers to (kernel/linux.config) and
 # its architecture's, gzip'ed without a timestamp so the build is reproducible
-IKCONFIG_ARCH = $(if $(filter x86_64,$(ARCH)),X86_64,ARM64)
+IKCONFIG_ARCH = $(if $(filter x86_64,$(ARCH)),X86_64,$(if $(filter mips32,$(ARCH)),MIPS,ARM64))
 $(BUILD_DIR)/ikconfig.gz: kernel/linux.config Makefile
 	@mkdir -p $(BUILD_DIR)
 	{ cat kernel/linux.config; echo "CONFIG_$(IKCONFIG_ARCH)=y"; } | gzip -9n > $@
