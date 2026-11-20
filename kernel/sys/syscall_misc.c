@@ -902,6 +902,7 @@ static long sys_clock_nanosleep(int clkid, int flags,
                                 linux_timespec_t *req, linux_timespec_t *rem)
 {
 	if (flags & ~1) return -EINVAL;
+	if (clkid == 3) return -EOPNOTSUPP;   /* CLOCK_THREAD_CPUTIME_ID: no sleeping on it, as Linux */
 	linux_timespec_t k, now;
 	if (!req) return -EFAULT;
 	if (copy_from_user(&k, req, sizeof(k)) != 0) return -EFAULT;

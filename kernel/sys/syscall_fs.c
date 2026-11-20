@@ -184,7 +184,20 @@ static long sys_rmdir(const char *path)
 	vfs_stat_t vs = {0};
 	if (vfs_lstat(kp, &vs) != 0) return -ENOENT;
 	if (!S_ISDIR(vs.mode)) return -ENOTDIR;
-	if (vfs_path_mnt_flags(kp) & MS_RDONLY) return -EROFS;
+	/* the name goes from its parent's mount: a filesystem mounted on the
+	 * directory is the directory's EBUSY, not EROFS (LTP rmdir02) */
+	if (vfs_parent_mnt_flags(kp) & MS_RDONLY) return -EROFS;
+	{   /* a mount point is EBUSY before its mounted tree's emptiness counts */
+		vfs_stat_t ps = {0};
+		size_t l = strlen(kp);
+		char *par = kmalloc_buf(l + 4);
+		if (par) {
+			memcpy(par, kp, l); memcpy(par + l, "/..", 4);
+			int busy = vfs_stat(par, &ps) == 0 && ps.sdev != vs.sdev;
+			kfree(par);
+			if (busy) return -EBUSY;
+		}
+	}
 	{ int e = dir_is_empty(kp); if (e < 0) return e; if (!e) return -ENOTEMPTY; }
 	r = vfs_unlink(kp);
 	return r == -30 || r == -16 || r == -13 || r == -1 ? r : (r == 0 ? 0 : -2);
@@ -304,6 +317,12 @@ static long access_check(const char *kp, int mode, int flags)
 	vfs_stat_t vs = {0};
 	int sr = (flags & AT_SYMLINK_NOFOLLOW) ? vfs_lstat(kp, &vs) : vfs_stat(kp, &vs);
 	if (sr != 0) return -ENOENT;
+	/* a write to a file, directory or link on a read-only mount is EROFS,
+	 * before any permission bit and for root too (Linux inode_permission) */
+	if ((mode & 2) && (S_ISREG(vs.mode) || S_ISDIR(vs.mode) || S_ISLNK(vs.mode))) {
+		unsigned long fl = (flags & AT_SYMLINK_NOFOLLOW) ? vfs_parent_mnt_flags(kp) : vfs_path_mnt_flags(kp);
+		if (fl & MS_RDONLY) return -EROFS;
+	}
 	return access_mode(&vs, mode, flags);
 }
 

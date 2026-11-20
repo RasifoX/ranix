@@ -2141,6 +2141,19 @@ unsigned long vfs_path_mnt_flags(const char *path)
 	return fl;
 }
 
+/* MS_* of the mount the directory holding path's last name is on: where an
+ * unlink, rmdir or a change to a symlink itself lands (not what it names, and
+ * not a filesystem mounted on it). */
+unsigned long vfs_parent_mnt_flags(const char *path)
+{
+	const char *name;
+	char *dir = vfs_parent_alloc(path, &name);
+	if (!dir) return 0;
+	unsigned long fl = vfs_path_mnt_flags(dir);
+	kfree(dir);
+	return fl;
+}
+
 int vfs_remount(const char *path, unsigned long flags)
 {
 	if (!path || path[0] != '/') return -EINVAL;
@@ -2659,6 +2672,9 @@ again:;
 		if ((acc != 0 || (flags & O_TRUNC)) && vfs_dentry_readonly(d)) return -EROFS;
 		if ((acc != 0 || (flags & O_TRUNC)) && inode->swapfile) return -ETXTBSY;   /* swap owns its blocks */
 		if (S_ISDIR(inode->mode) && (acc == 1 || acc == 2)) return -EISDIR;
+		/* O_CREAT names a file: a directory there, or a link to one, is EISDIR
+		 * even for reading (Linux, LTP open11) */
+		if (S_ISDIR(inode->mode) && (flags & O_CREAT)) return -EISDIR;
 		/* check read/write permission on existing file */
 		int accmode = 0;
 		if (acc == 0 || acc == 2) accmode |= MAY_READ;
@@ -3553,8 +3569,11 @@ int vfs_lchown(const char *path, uid_t uid, gid_t gid)
 {
 	int ro = 0;
 	vfs_inode_t *in = vfs_lresolve(path, &ro);
-	if (ro) return -EROFS;
 	if (!in) return -ENOENT;
+	if (ro || (vfs_parent_mnt_flags(path) & MS_RDONLY)) {   /* EROFS before EPERM, as Linux */
+		if (!in->cached) vfs_inode_free(in);
+		return -EROFS;
+	}
 	int rc = vfs_chown_inode(in, uid, gid);
 	if (!in->cached) vfs_inode_free(in);
 	return rc;
@@ -3587,7 +3606,7 @@ int vfs_link(const char *oldpath, const char *newpath)
 	if (vfs_path_mnt_flags(newpath) & MS_RDONLY) return -EROFS;
 	vfs_dentry_t *od = vfs_dentry_resolve(oldpath);
 	if (!od || !od->inode) return -ENOENT;
-	if (S_ISDIR(od->inode->mode)) return -EISDIR;
+	if (S_ISDIR(od->inode->mode)) return -EPERM;   /* Linux: no hard links to directories */
 	vfs_inode_t *old_in = od->inode;   /* the next resolve may reuse a volatile dentry */
 	if (old_in->iops == &snapshot_iops) return -EXDEV;   /* a copy, not the file */
 	vfs_dentry_t *old_mnt = dentry_mnt_root(od);

@@ -493,6 +493,7 @@ check "c-procconfig"  "OK"            "$(timeout 30 /bin/test_procconfig 2>&1 | 
 check "c-fsprobe"     "OK"            "$(timeout 20 /bin/test_fsprobe 2>&1 | tail -1)"
 check "c-msgcopy"     "OK"            "$(timeout 20 /bin/test_msgcopy 2>&1 | tail -1)"
 check "c-pidfdpoll"   "OK"            "$(timeout 30 /bin/test_pidfdpoll 2>&1 | tail -1)"
+check "c-errnos"      "OK"            "$(timeout 20 /bin/test_errnos 2>&1 | tail -1)"
 check "c-sysfsleak"    "OK"            "$(timeout 60 /bin/test_sysfsleak 2>&1 | tail -1)"
 check "c-scmleak"      "OK"            "$(timeout 60 /bin/test_scmleak 2>&1 | tail -1)"
 check "c-unixbuf"     "OK"            "$(timeout 60 /bin/test_unixbuf 2>&1 | tail -1)"

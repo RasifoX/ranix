@@ -314,6 +314,7 @@ int        vfs_mount(const char *path, const char *fstype, void *data);
 int        vfs_mount_flags(const char *path, const char *fstype, void *data, unsigned long flags);
 int        vfs_remount(const char *path, unsigned long flags);
 unsigned long vfs_path_mnt_flags(const char *path);   /* MS_* of the mount covering path */
+unsigned long vfs_parent_mnt_flags(const char *path);   /* the mount holding path's last name */
 const char *vfs_fstype_name(int idx);
 
 /* mount namespace — each holds a private list of mounts; processes following

@@ -1248,8 +1248,15 @@ static long sys_mq_open(const char *uname, int oflag, mode_t mode, mq_attr_t *at
 
 static long sys_mq_unlink(const char *uname)
 {
+    /* a name past NAME_MAX is ENAMETOOLONG, as Linux, not merely absent */
+    char lname[257];
+    long ln = strncpy_from_user(lname, uname, sizeof(lname));
+    if (ln < 0) return -EFAULT;
+    lname[sizeof(lname) - 1] = '\0';
+    if (strlen(lname) > 255) return -ENAMETOOLONG;
     char kname[64];
-    if (strncpy_from_user(kname, uname, sizeof(kname)) < 0) return -EFAULT;
+    size_t kl = strlen(lname) < sizeof(kname) - 1 ? strlen(lname) : sizeof(kname) - 1;
+    memcpy(kname, lname, kl); kname[kl] = '\0';
     ipc_namespace_t *cur = current_ipc();
     uint64_t f = spin_lock_irq(&mq_lock);
     for (int i = 0; i < MQ_MAX; i++) {
