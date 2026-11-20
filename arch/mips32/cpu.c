@@ -215,26 +215,43 @@ void arch_sync_icache(uintptr_t va, size_t len)
 	__asm__ volatile("sync" ::: "memory");
 }
 
-/* ── user copy: a byte loop whose load and store each fault out through
- *    __ex_table, leaving n the bytes not copied ── */
+/* ── user copy: words while both ends are aligned and four bytes are left,
+ *    then bytes. Each load and store can fault out through __ex_table: a word
+ *    that faults (it may cross into an unmapped page) falls back to bytes,
+ *    so n is exactly the bytes not copied. ── */
 unsigned long arch_copy_user(void *dst, const void *src, unsigned long n)
 {
-	unsigned long t;
+	unsigned long t, a;
 	__asm__ volatile(
 		"	.set push\n	.set noreorder\n"
-		"0:	beqz	%[n], 3f\n"
+		"	or	%[a], %[s], %[d]\n"
+		"	andi	%[a], %[a], 3\n"
+		"	bnez	%[a], 2f\n"
 		"	nop\n"
-		"1:	lbu	%[t], 0(%[s])\n"
-		"2:	sb	%[t], 0(%[d])\n"
+		"0:	sltiu	%[a], %[n], 4\n"
+		"	bnez	%[a], 2f\n"
+		"	nop\n"
+		"10:	lw	%[t], 0(%[s])\n"
+		"11:	sw	%[t], 0(%[d])\n"
+		"	addiu	%[s], %[s], 4\n"
+		"	addiu	%[d], %[d], 4\n"
+		"	b	0b\n"
+		"	addiu	%[n], %[n], -4\n"
+		"2:	beqz	%[n], 3f\n"
+		"	nop\n"
+		"20:	lbu	%[t], 0(%[s])\n"
+		"21:	sb	%[t], 0(%[d])\n"
 		"	addiu	%[s], %[s], 1\n"
 		"	addiu	%[d], %[d], 1\n"
-		"	b	0b\n"
+		"	b	2b\n"
 		"	addiu	%[n], %[n], -1\n"
 		"3:\n"
 		"	.set pop\n"
-		_ASM_EXTABLE("1b", "3b")
-		_ASM_EXTABLE("2b", "3b")
-		: [n] "+r"(n), [s] "+r"(src), [d] "+r"(dst), [t] "=&r"(t) :: "memory");
+		_ASM_EXTABLE("10b", "2b")
+		_ASM_EXTABLE("11b", "2b")
+		_ASM_EXTABLE("20b", "3b")
+		_ASM_EXTABLE("21b", "3b")
+		: [n] "+r"(n), [s] "+r"(src), [d] "+r"(dst), [t] "=&r"(t), [a] "=&r"(a) :: "memory");
 	return n;
 }
 

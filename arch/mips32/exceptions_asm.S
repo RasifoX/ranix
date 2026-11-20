@@ -166,6 +166,14 @@ mips_trap_entry:
 
 	.globl	mips_trap_restore
 mips_trap_restore:
+	/* interrupts off before EPC is loaded: C on the way out (signal
+	 * delivery) may have turned them on, and an interrupt taken between
+	 * loading EPC and eret would overwrite it with an address in here */
+	mfc0	$k0, $12
+	ori	$k0, $k0, ST_IE
+	xori	$k0, $k0, ST_IE
+	mtc0	$k0, $12
+	sll	$0, $0, 3                /* ehb */
 	lw	$k0, 128($sp)
 	mthi	$k0
 	lw	$k0, 132($sp)
