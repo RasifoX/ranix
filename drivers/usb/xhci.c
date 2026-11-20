@@ -136,6 +136,7 @@ typedef struct {
 	uint16_t out_mps;
 	uint8_t  prev[8];          /* keyboard: last report */
 	uint8_t  buttons;
+	uint8_t  shown;            /* mouse: first reports written to the log */
 } hid_ep_t;
 
 /* A device being enumerated, and afterwards a disk, a keyboard, a mouse, a hub. */

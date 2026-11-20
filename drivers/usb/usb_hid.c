@@ -89,6 +89,13 @@ static int32_t get_bits(const uint8_t *r, uint32_t len, uint32_t off, uint32_t s
 static void mouse_report(hid_ep_t *h, const uint8_t *r, uint32_t len)
 {
 	mouse_map_t *m = &h->map;
+	if (h->shown < 4) {          /* what a new mouse says, and whether it is taken */
+		h->shown++;
+		kprintf(KERN_INFO "xhci: mouse report %u bytes %02x %02x %02x %02x %02x %02x %02x %02x%s\n",
+		        len, len > 0 ? r[0] : 0, len > 1 ? r[1] : 0, len > 2 ? r[2] : 0, len > 3 ? r[3] : 0,
+		        len > 4 ? r[4] : 0, len > 5 ? r[5] : 0, len > 6 ? r[6] : 0, len > 7 ? r[7] : 0,
+		        m->id && (!len || r[0] != m->id) ? " (other report id)" : "");
+	}
 	if (m->id && (!len || r[0] != m->id)) return;
 	int b = 0;
 	for (int i = 0; i < m->nbtn && i < 3; i++)
@@ -417,6 +424,10 @@ static int hid_attach(usb_dev_t *d, uint32_t speed)
 		*h = src;
 		keep++;
 		kprintf(KERN_INFO "xhci: port %d %s\n", d->port + 1, hid_kind_name(h->kind));
+		if (h->kind == HID_MOUSE)
+			kprintf(KERN_INFO "xhci: port %d mouse iface %u proto %u mps %u id %u btn %u/%u x %u/%u y %u/%u w %u/%u\n",
+			        d->port + 1, h->iface, h->proto, h->mps, h->map.id, h->map.btn, h->map.nbtn,
+			        h->map.x, h->map.xs, h->map.y, h->map.ys, h->map.w, h->map.ws);
 	}
 	d->nhid = (uint8_t)keep;
 	if (!keep) return 0;
