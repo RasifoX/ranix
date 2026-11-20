@@ -1917,6 +1917,18 @@ static void exec_switch_vm(process_t *p, vm_space_t *new_vm, const elf_info_t *e
 		        VMA_USER | VMA_READ | VMA_WRITE | VMA_EXEC);
 }
 
+/* The staged stack into the new stack's pages, through the direct map. They
+ * are mapped for the user already: where the D-cache can hold the two views
+ * apart (MIPS), each page's kernel view is written back to memory. */
+static void exec_copy_stack(const uint64_t argpg[ARG_WIN_PAGES], const uint8_t *kbuf, int first_pg)
+{
+	for (int i = first_pg; i < ARG_WIN_PAGES; i++) {
+		if (!argpg[i]) continue;   /* need bounds sp: a page below the mapped top is never written */
+		memcpy((void *)PHYS_TO_VIRT(argpg[i]), kbuf + (uint64_t)i * PAGE_SIZE, PAGE_SIZE);
+		arch_clean_dcache((uintptr_t)PHYS_TO_VIRT(argpg[i]), PAGE_SIZE);
+	}
+}
+
 /* kpath: a kmalloc'd PATH_MAX kernel buffer, consumed. argv and envp are user. */
 static long do_execve(char *kpath, char * const argv[], char * const envp[])
 {
@@ -2025,10 +2037,7 @@ static long do_execve(char *kpath, char * const argv[], char * const envp[])
 	 * the wrong page. Only the pages actually written ([sp, top)) need copying. */
 	int first_pg = (int)((sp - ARG_BASE) / PAGE_SIZE);
 	if (first_pg < 0) first_pg = 0;
-	for (int _i = first_pg; _i < ARG_WIN_PAGES; _i++)
-		if (argpg[_i])   /* need bounds sp: a page below the mapped top is never written */
-		memcpy((void *)PHYS_TO_VIRT(argpg[_i]),
-		       kbuf + (uint64_t)_i * PAGE_SIZE, PAGE_SIZE);
+	exec_copy_stack(argpg, kbuf, first_pg);
 	kfree(kbuf);
 	kfree(uargv);
 	kfree(uenvp);

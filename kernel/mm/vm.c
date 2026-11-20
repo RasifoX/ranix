@@ -451,6 +451,10 @@ size_t vm_access_remote(vm_space_t *vs, uint64_t va, void *kbuf, size_t n, int w
 				pa = (uint64_t)np;
 			}
 			memcpy((uint8_t *)PHYS_TO_VIRT(pa) + off, (uint8_t *)kbuf + done, chunk);
+			/* a mapped page written through the kernel's view: to memory, for a
+			 * D-cache that can hold the two views apart (MIPS) */
+			arch_clean_dcache((uintptr_t)PHYS_TO_VIRT(pa) + off, chunk);
+			arch_sync_icache((uintptr_t)PHYS_TO_VIRT(pa) + off, chunk);   /* a debugger's breakpoint */
 		} else {
 			memcpy((uint8_t *)kbuf + done, (uint8_t *)PHYS_TO_VIRT(pa) + off, chunk);
 		}
