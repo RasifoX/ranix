@@ -152,7 +152,7 @@ static int probe_spt(uint16_t did)
 		return 0;
 	}
 	if (noreboot_clear(sbreg + SBREG_SMB_GC, SMB_GC_NO_REBOOT) != 0) {
-		kprintf(KERN_WARN "wdog: no_reboot is stuck set (sbreg=0x%lx)\n", sbreg);
+		kprintf(KERN_WARN "wdog: no_reboot is stuck set (sbreg=0x%llx)\n", sbreg);
 		return -2;
 	}
 	return 0;

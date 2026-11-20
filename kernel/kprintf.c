@@ -288,33 +288,34 @@ void kprintf(const char *fmt, ...)
         while (*fmt >= '0' && *fmt <= '9')
             width = width * 10 + (*fmt++ - '0');
 
+        /* C's length modifiers at C's widths: l a long, ll a long long (uint64_t
+         * everywhere), z a size_t; on a 32-bit CPU the three differ */
         int lng = 0;
         while (*fmt == 'l') { lng++; fmt++; }
-        if (*fmt == 'z') { lng = 1; fmt++; }
+        if (*fmt == 'z') { lng = sizeof(size_t) == sizeof(long long) ? 2 : 1; fmt++; }
+#define ARG_S() (lng >= 2 ? (int64_t)va_arg(args, long long) : lng ? (int64_t)va_arg(args, long) : (int64_t)va_arg(args, int))
+#define ARG_U() (lng >= 2 ? (uint64_t)va_arg(args, unsigned long long) : lng ? (uint64_t)va_arg(args, unsigned long) : (uint64_t)va_arg(args, unsigned int))
 
         switch (*fmt) {
         case 'd': case 'i': {
-            int64_t v = lng ? (int64_t)va_arg(args, long) : (int64_t)va_arg(args, int);
+            int64_t v = ARG_S();
             if (v < 0) { _putc('-'); fmt_uint((uint64_t)-v, 10, width, pad, 0); }
             else        fmt_uint((uint64_t)v,  10, width, pad, 0);
             break;
         }
         case 'u':
-            fmt_uint(lng ? va_arg(args, unsigned long) : (uint64_t)va_arg(args, unsigned int),
-                     10, width, pad, 0);
+            fmt_uint(ARG_U(), 10, width, pad, 0);
             break;
         case 'x':
-            fmt_uint(lng ? va_arg(args, unsigned long) : (uint64_t)va_arg(args, unsigned int),
-                     16, width, pad, 0);
+            fmt_uint(ARG_U(), 16, width, pad, 0);
             break;
         case 'X':
-            fmt_uint(lng ? va_arg(args, unsigned long) : (uint64_t)va_arg(args, unsigned int),
-                     16, width, pad, 1);
+            fmt_uint(ARG_U(), 16, width, pad, 1);
             break;
         case 'p': {
-            uint64_t v = va_arg(args, unsigned long);
+            uint64_t v = (uintptr_t)va_arg(args, void *);
             _puts("0x");
-            fmt_uint(v, 16, 16, '0', 0);
+            fmt_uint(v, 16, 2 * (int)sizeof(void *), '0', 0);
             break;
         }
         case 's': {
@@ -359,8 +360,8 @@ static void panic_sym(uint64_t pc)
 {
     uint64_t off = 0;
     const char *s = ksym_lookup(pc, &off);
-    if (s) kprintf("    %s+0x%lx  (0x%016lx)\n", s, off, pc);
-    else   kprintf("    0x%016lx\n", pc);
+    if (s) kprintf("    %s+0x%llx  (0x%016llx)\n", s, off, pc);
+    else   kprintf("    0x%016llx\n", pc);
 }
 
 /* Turn a raw fault address + access kind into a human reading: which region of
@@ -444,7 +445,7 @@ static void panic_code_and_stack(const char *sym, uint64_t pc, uint64_t sp, int 
     /* Raw stack words — a backstop when the frame-pointer unwind can't proceed. */
     if (!compact && sp >= ARCH_KERNEL_VA_MIN && (sp & 7) == 0) {
         const uint64_t *s = (const uint64_t *)sp;
-        kprintf("  stack   %016lx %016lx %016lx\n          %016lx %016lx %016lx\n",
+        kprintf("  stack   %016llx %016llx %016llx\n          %016llx %016llx %016llx\n",
                 s[0], s[1], s[2], s[3], s[4], s[5]);
     }
 }
@@ -511,14 +512,14 @@ void panic_report(const char *msg, arch_context_t *ctx)
     arch_panic_fault(ctx, sp, compact, tiny);
     uint64_t off = 0;
     const char *sym = ksym_lookup(pc, &off);
-    if (sym) kprintf("  where   %s+0x%lx  (0x%016lx)\n", sym, off, pc);
-    else     kprintf("  where   0x%016lx\n", pc);
+    if (sym) kprintf("  where   %s+0x%llx  (0x%016llx)\n", sym, off, pc);
+    else     kprintf("  where   0x%016llx\n", pc);
 
-    kprintf("  who     CPU %lu  PID %d (%s)  in %s\n",
+    kprintf("  who     CPU %llu  PID %d (%s)  in %s\n",
             c ? c->cpu_id : 0, p_ok ? (int)p->pid : -1,
             p_ok ? p->name : "?", c && c->wd_where ? c->wd_where : "?");
     kprintf("  build   ranix %s [%s] %s  %s\n", ranix_version, ranix_gitrev, ranix_arch, ranix_builddate);
-    kprintf("  uptime  %lu.%03lus\n", up_s, up_ms);
+    kprintf("  uptime  %llu.%03llus\n", up_s, up_ms);
 
     if (ctx) {
         kprintf("  registers\n");

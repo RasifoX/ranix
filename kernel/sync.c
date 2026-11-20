@@ -354,7 +354,7 @@ void mutex_lock(mutex_t *m)
 		if (!since) since = kernel_ticks;
 		else if (!told && kernel_ticks - since > 5 * TIMER_HZ) {
 			told = 1;           /* a lock held this long is a bug: name its holder */
-			kprintf(KERN_ERR "mutex: %p waited 5 s by pid %d at %p; held by pid %d (%s) state %d, taken at %p\n",
+			kprintf(KERN_ERR "mutex: %p waited 5 s by pid %llu at %p; held by pid %llu (%s) state %d, taken at %p\n",
 			        m, task_current() ? task_current()->pid : -1, __builtin_return_address(0),
 			        o ? o->pid : -1, o ? o->name : "?", o ? (int)o->state : -1, at);
 		}

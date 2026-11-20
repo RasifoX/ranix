@@ -324,4 +324,7 @@ typedef struct {
 #define ARCH_CLONE_ARG_TLS   3
 #define ARCH_CLONE_ARG_CTID  4
 
+/* the highest syscall number this ABI has (tables indexed by number) */
+#define ARCH_SYSCALL_NR_MAX  SYS_ARCH_ASESS
+
 #endif

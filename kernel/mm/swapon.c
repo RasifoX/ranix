@@ -28,11 +28,7 @@
 #include <kernel/lib/string.h>
 #include <asm/mmu.h>
 
-#ifdef ARCH_USER_VA_END
-#define USER_END ARCH_USER_VA_END
-#else
-#define USER_END (1UL << 39)
-#endif
+#define USER_END ARCH_USER_VA_END   /* the end of user space (asm/mmu.h) */
 
 #define SWAP_FLAG_PREFER     0x8000
 #define SWAP_FLAG_PRIO_MASK  0x7fff

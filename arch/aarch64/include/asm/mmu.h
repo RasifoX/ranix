@@ -22,6 +22,7 @@
 #define ARCH_USER_STACK_TOP   0x4000000000UL
 #define ARCH_USER_STACK_PAGES 256
 #define ARCH_USER_MMAP_BASE   0x40000000UL
+#define ARCH_USER_VA_END      (1UL << 39)    /* the span fork/exit walk: L0[0] */
 
 /* MAIR indices — must match mmu_asm.S enable_mmu() setup */
 #define MT_DEVICE_nGnRnE  0x0

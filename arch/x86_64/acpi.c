@@ -487,7 +487,7 @@ static void fadt_reset_init(struct rsdp *r)
 	fadt_reset_addr  = addr;
 	fadt_reset_val   = f[FADT_RESET_VALUE];
 	fadt_reset_ok    = 1;
-	kprintf(KERN_DEBUG "acpi: reset register %s 0x%lx value 0x%x\n",
+	kprintf(KERN_DEBUG "acpi: reset register %s 0x%llx value 0x%x\n",
 	        space == GAS_SPACE_IO ? "io" : "mem", addr, fadt_reset_val);
 }
 

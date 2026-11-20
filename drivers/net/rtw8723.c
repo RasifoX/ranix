@@ -1280,7 +1280,7 @@ void rtw8723_init(void)
         base |= (uint64_t)pci_read32(g.bus, g.dev, g.fn, CFG_BAR3) << 32;
     uint32_t size = bar_size(g.bus, g.dev, g.fn);
     if (!base || size < 0x2000) {
-        kprintf(KERN_ERR "rtw8723: bar2 unusable (base 0x%lx size 0x%x)\n", base, size);
+        kprintf(KERN_ERR "rtw8723: bar2 unusable (base 0x%llx size 0x%x)\n", base, size);
         return;
     }
     if (size > 0x10000) size = 0x10000;
@@ -1346,7 +1346,7 @@ void rtw8723_init(void)
     devfs_register_device("wlan0", S_IFCHR | 0600, 0x0F11, &wlan_fops);
     tick_register(rtw_tick);
 
-    kprintf(KERN_INFO "rtw8723: rtl8723be at %02x:%02x.%u, bar2 0x%lx/0x%x, efuse %s, "
+    kprintf(KERN_INFO "rtw8723: rtl8723be at %02x:%02x.%u, bar2 0x%llx/0x%x, efuse %s, "
             "mac %02x:%02x:%02x:%02x:%02x:%02x\n",
             g.bus, g.dev, g.fn, base, size, g.rom_ok ? "ok" : "partial",
             g.nd.mac[0], g.nd.mac[1], g.nd.mac[2], g.nd.mac[3], g.nd.mac[4], g.nd.mac[5]);

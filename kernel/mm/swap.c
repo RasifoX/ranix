@@ -406,11 +406,7 @@ int swap_user_retry(uint64_t uaddr, size_t len)
 	return got;
 }
 
-#ifdef ARCH_USER_VA_END
-#define USER_END ARCH_USER_VA_END
-#else
-#define USER_END (1UL << 39)
-#endif
+#define USER_END ARCH_USER_VA_END   /* the end of user space (asm/mmu.h) */
 
 void swap_in_all(vm_space_t *vs)
 {

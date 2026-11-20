@@ -109,13 +109,13 @@ void exc_dispatch(arch_context_t *ctx)
 		default: break;
 		}
 		if (task_fault_fatal(sig)) {
-			kprintf(KERN_WARN "fault: segfault pid=%d (%s) rip=0x%lx vec=%d err=0x%lx\n",
+			kprintf(KERN_WARN "fault: segfault pid=%d (%s) rip=0x%llx vec=%d err=0x%llx\n",
 			        (int)p->pid, p->name, ctx->rip, (int)ctx->vector, ctx->error_code);
 			if (ctx->vector == 14)
-				kprintf(KERN_WARN "fault: cr2=0x%lx\n", addr);
-			kprintf(KERN_WARN "fault: rax=0x%lx rbx=0x%lx rbp=0x%lx rsp=0x%lx\n",
+				kprintf(KERN_WARN "fault: cr2=0x%llx\n", addr);
+			kprintf(KERN_WARN "fault: rax=0x%llx rbx=0x%llx rbp=0x%llx rsp=0x%llx\n",
 			        ctx->rax, ctx->rbx, ctx->rbp, ctx->rsp);
-			kprintf(KERN_WARN "fault: rdi=0x%lx rsi=0x%lx rdx=0x%lx rcx=0x%lx\n",
+			kprintf(KERN_WARN "fault: rdi=0x%llx rsi=0x%llx rdx=0x%llx rcx=0x%llx\n",
 			        ctx->rdi, ctx->rsi, ctx->rdx, ctx->rcx);
 		}
 		task_force_fault(ctx, sig, code, addr, ctx->error_code, ctx->vector);
@@ -239,7 +239,7 @@ void arch_panic_fault(arch_context_t *ctx, uint64_t sp, int compact, int tiny)
 {
     uint64_t cr2 = panic_cr2;
     if (ctx && ctx->vector == 14) {
-        kprintf("  fault   %s %s at 0x%016lx in %s mode\n",
+        kprintf("  fault   %s %s at 0x%016llx in %s mode\n",
                 (ctx->error_code & 2)  ? "write" : (ctx->error_code & 16 ? "exec" : "read"),
                 (ctx->error_code & 1)  ? "(protection)" : "(not present)",
                 cr2, (ctx->error_code & 4) ? "user" : "kernel");
@@ -252,12 +252,12 @@ void arch_panic_fault(arch_context_t *ctx, uint64_t sp, int compact, int tiny)
 void arch_panic_registers(arch_context_t *ctx, int tiny)
 {
     uint64_t cr2 = panic_cr2, cr3 = panic_cr3;
-    kprintf("    RIP %016lx RSP %016lx RFL %08lx CS %lx ERR %lx\n", ctx->rip, ctx->rsp, ctx->rflags, ctx->cs, ctx->error_code);
+    kprintf("    RIP %016llx RSP %016llx RFL %08llx CS %llx ERR %llx\n", ctx->rip, ctx->rsp, ctx->rflags, ctx->cs, ctx->error_code);
     if (!tiny) {
-        kprintf("    RAX %016lx RBX %016lx RCX %016lx RDX %016lx\n", ctx->rax, ctx->rbx, ctx->rcx, ctx->rdx);
-        kprintf("    RSI %016lx RDI %016lx RBP %016lx\n", ctx->rsi, ctx->rdi, ctx->rbp);
-        kprintf("    R8  %016lx R9  %016lx R10 %016lx R11 %016lx\n", ctx->r8, ctx->r9, ctx->r10, ctx->r11);
-        kprintf("    R12 %016lx R13 %016lx R14 %016lx R15 %016lx\n", ctx->r12, ctx->r13, ctx->r14, ctx->r15);
-        kprintf("    CR2 %016lx CR3 %016lx\n", cr2, cr3);
+        kprintf("    RAX %016llx RBX %016llx RCX %016llx RDX %016llx\n", ctx->rax, ctx->rbx, ctx->rcx, ctx->rdx);
+        kprintf("    RSI %016llx RDI %016llx RBP %016llx\n", ctx->rsi, ctx->rdi, ctx->rbp);
+        kprintf("    R8  %016llx R9  %016llx R10 %016llx R11 %016llx\n", ctx->r8, ctx->r9, ctx->r10, ctx->r11);
+        kprintf("    R12 %016llx R13 %016llx R14 %016llx R15 %016llx\n", ctx->r12, ctx->r13, ctx->r14, ctx->r15);
+        kprintf("    CR2 %016llx CR3 %016llx\n", cr2, cr3);
     }
 }

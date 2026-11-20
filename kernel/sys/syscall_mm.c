@@ -132,11 +132,7 @@ static void map_undo(process_t *p, uint64_t va, uint64_t v, uint64_t len)
 	cgroup_uncharge_mem(p->vm, (long)(len - (v - va)));
 }
 
-#ifdef ARCH_USER_VA_END
-#define USER_SPAN ARCH_USER_VA_END
-#else
-#define USER_SPAN (1UL << 39)
-#endif
+#define USER_SPAN ARCH_USER_VA_END   /* the end of user space (asm/mmu.h) */
 
 /* PROT_* as the VMA's permission bits. */
 static uint32_t vma_prot(int prot)
@@ -244,7 +240,7 @@ static long mmap_noreplace_check(process_t *p, uint64_t addr, size_t len)
  * reserved pool, in the process's own high VA window. Eagerly populated. */
 static long mmap_huge_1g(process_t *p, uint64_t addr, size_t len, int prot, int flags, uint32_t vmflags)
 {
-	if (len > (uint64_t)-1 - (HUGE_1G_SIZE - 1)) return -ENOMEM;   /* rounding would wrap */
+	if (len > (size_t)-1 - (HUGE_1G_SIZE - 1)) return -ENOMEM;   /* rounding would wrap */
 	len = (len + HUGE_1G_SIZE - 1) & HUGE_1G_MASK;
 	uint64_t va;
 	if ((flags & MAP_FIXED) && addr) va = addr & HUGE_1G_MASK;
@@ -278,7 +274,7 @@ static long mmap_huge_1g(process_t *p, uint64_t addr, size_t len, int prot, int 
  * no demand-fault path to teach about blocks. */
 static long mmap_huge_2m(process_t *p, uint64_t addr, size_t len, int prot, int flags, uint32_t vmflags)
 {
-	if (len > (uint64_t)-1 - (HUGE_PAGE_SIZE - 1)) return -ENOMEM;   /* rounding would wrap */
+	if (len > (size_t)-1 - (HUGE_PAGE_SIZE - 1)) return -ENOMEM;   /* rounding would wrap */
 	len = (len + HUGE_PAGE_SIZE - 1) & HUGE_PAGE_MASK;
 	uint64_t va;
 	if ((flags & MAP_FIXED) && addr) va = addr & HUGE_PAGE_MASK;
@@ -344,7 +340,7 @@ static long mmap_anon(process_t *p, uint64_t va, size_t len, int prot, int flags
 		if (cgroup_charge_mem(p->vm, p->cgroup, (long)len) != 0) { cgroup_oom_kill(p->cgroup); return -ENOMEM; } /* over memory.max */
 		for (uint64_t v = va; v < va + len; v += PAGE_SIZE) {
 			void *pg = mm_alloc_page_oom();
-			if (!pg) { map_undo(p, va, v, len); kprintf(KERN_WARN "mm: mmap out of memory pid=%u va=0x%lx len=%zu free=%lu\n", p->pid, va, len, pmm_free_pages()); return -ENOMEM; }
+			if (!pg) { map_undo(p, va, v, len); kprintf(KERN_WARN "mm: mmap out of memory pid=%llu va=0x%llx len=%zu free=%llu\n", p->pid, va, len, pmm_free_pages()); return -ENOMEM; }
 			memset((void *)PHYS_TO_VIRT(pg), 0, PAGE_SIZE);
 			if (!(flags & MAP_SHARED)) anon_page_mark((uint64_t)pg);
 			vm_map(p->vm, v, (uint64_t)pg, vmflags);

@@ -160,7 +160,7 @@ int pstore_region(uint64_t lowest_free, uint64_t *base, uint64_t *size)
 	struct region_ctx rc = { want, want + PSTORE_SIZE, 0 };
 	board_foreach_mem_region(region_check, &rc);
 	if (!rc.inside) {
-		kprintf(KERN_WARN "pstore: 0x%lx is not usable RAM here, no persistent log\n", want);
+		kprintf(KERN_WARN "pstore: 0x%llx is not usable RAM here, no persistent log\n", want);
 		return -1;
 	}
 
@@ -171,7 +171,7 @@ int pstore_region(uint64_t lowest_free, uint64_t *base, uint64_t *size)
 	    rc.end > boot_initrd_start) clash = 1;
 	if (rsv_phys && want < rsv_phys + rsv_sz && rc.end > rsv_phys) clash = 1;
 	if (clash) {
-		kprintf(KERN_WARN "pstore: 0x%lx overlaps boot data, no persistent log\n", want);
+		kprintf(KERN_WARN "pstore: 0x%llx overlaps boot data, no persistent log\n", want);
 		return -1;
 	}
 
@@ -201,7 +201,7 @@ static void report_previous(const pstore_hdr_t *h, const char *data)
 		crc = "wrapped, data not checked";
 	else
 		crc = crc_buf(data, h->total) == h->data_crc ? "data intact" : "DATA CRC MISMATCH";
-	kprintf(KERN_INFO "pstore: previous boot #%lu: %s, %lu bytes, %s, last pet at %lus\n",
+	kprintf(KERN_INFO "pstore: previous boot #%llu: %s, %llu bytes, %s, last pet at %llus\n",
 	        h->seq, state_name(h->state), h->total, crc, h->beat_ticks / TIMER_HZ);
 	if (h->state == PSTORE_STATE_PANIC)
 		kprintf(KERN_WARN "pstore: previous panic: %s\n", h->reason);
@@ -248,7 +248,7 @@ void pstore_attach(void)
 	ps_hdr = h;
 	pstore_commit();
 
-	kprintf(KERN_INFO "pstore: logging to 0x%lx slot %d, boot #%lu\n", ps_base, use, seq);
+	kprintf(KERN_INFO "pstore: logging to 0x%llx slot %d, boot #%llu\n", ps_base, use, seq);
 }
 
 uint64_t pstore_prev_size(void)

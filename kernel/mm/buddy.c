@@ -154,7 +154,7 @@ static void *buddy_alloc_locked(int ord)
 	blk_order[p] = (uint8_t)ord;
 
 	if (!buddy_poison_ok(addr, ord))
-		kprintf(KERN_ERR "mm: use-after-free write at 0x%lx ord=%d, poison clobbered\n", addr, ord);
+		kprintf(KERN_ERR "mm: use-after-free write at 0x%llx ord=%d, poison clobbered\n", addr, ord);
 
 	uint64_t npg = 1ul << ord;
 	_free_pages -= npg;
@@ -225,7 +225,7 @@ void buddy_free(uint64_t addr, int ord)
 			uint64_t p = pidx(addr);
 			if (p < _npages && (mem_map[p].flags & PG_CACHED)) {
 				irq_restore(fl);
-				kprintf(KERN_ERR "mm: double free at 0x%lx ord=0, cached\n", addr);
+				kprintf(KERN_ERR "mm: double free at 0x%llx ord=0, cached\n", addr);
 				return;
 			}
 			if (mag->n == MAG_DEPTH) {
@@ -253,7 +253,7 @@ void buddy_free(uint64_t addr, int ord)
 	 * be pushed twice → the same page handed to two allocators. Catch + refuse. */
 	if (p < _npages && bm_get(p) && blk_order[p] == (uint8_t)ord) {
 		spin_unlock_irq(&buddy_lock, f);
-		kprintf(KERN_ERR "mm: double free at 0x%lx ord=%d, already free\n", addr, ord);
+		kprintf(KERN_ERR "mm: double free at 0x%llx ord=%d, already free\n", addr, ord);
 		return;
 	}
 	buddy_poison(addr, ord);
@@ -291,7 +291,7 @@ void *buddy_alloc(int ord)
 				int bad = !buddy_poison_ok(addr, 0);
 				irq_restore(fl);
 				if (bad)
-					kprintf(KERN_ERR "mm: use-after-free write at 0x%lx ord=0, poison clobbered\n", addr);
+					kprintf(KERN_ERR "mm: use-after-free write at 0x%llx ord=0, poison clobbered\n", addr);
 				return (void *)addr;
 			}
 		}

@@ -108,7 +108,7 @@ void initrd_init(void)
 
     uint64_t vaddr = PHYS_TO_VIRT(boot_initrd_start);
 
-    kprintf(KERN_DEBUG "initrd: parsing cpio at 0x%lx (size %lu)\n", vaddr, boot_initrd_size);
+    kprintf(KERN_DEBUG "initrd: parsing cpio at 0x%llx (size %llu)\n", vaddr, boot_initrd_size);
 
     uint8_t *db = (uint8_t *)vaddr;
     kprintf(KERN_DEBUG "initrd: dump: %02x %02x %02x %02x %02x %02x %02x %02x\n",
@@ -168,7 +168,7 @@ void initrd_init(void)
 
     kprintf(KERN_INFO "initrd: %lu files, %lu bytes\n", nfiles - skipped_files, nbytes - skipped_bytes);
     if (skipped_files)
-        kprintf(KERN_ERR "initrd: out of memory: %lu files (%lu MB) left out, %lu MB kept for the kernel\n",
+        kprintf(KERN_ERR "initrd: out of memory: %lu files (%lu MB) left out, %llu MB kept for the kernel\n",
                 skipped_files, skipped_bytes >> 20, (initrd_reserve_pages() * PAGE_SIZE) >> 20);
 
     /* /etc skeleton — only install if not already provided by initramfs */

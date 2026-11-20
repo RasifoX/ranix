@@ -116,16 +116,16 @@ void hung_backtrace(process_t *p)
 	uint64_t pc = CTX_PC(ctx), fp = CTX_FP(ctx);
 	uint64_t off = 0;
 	const char *s = ksym_lookup(pc, &off);
-	if (s) kprintf(KERN_WARN "hung:   %s+0x%lx (0x%016lx)\n", s, off, pc);
-	else   kprintf(KERN_WARN "hung:   0x%016lx\n", pc);
+	if (s) kprintf(KERN_WARN "hung:   %s+0x%llx (0x%016llx)\n", s, off, pc);
+	else   kprintf(KERN_WARN "hung:   0x%016llx\n", pc);
 	for (int i = 0; i < 16 && fp >= 0xFFFF000000000000UL && (fp & 7) == 0; i++) {
 		uint64_t next = ((uint64_t *)fp)[0];
 		uint64_t ret  = ((uint64_t *)fp)[1];
 		if (!ret) break;
 		off = 0;
 		s = ksym_lookup(ret, &off);
-		if (s) kprintf(KERN_WARN "hung:   %s+0x%lx (0x%016lx)\n", s, off, ret);
-		else   kprintf(KERN_WARN "hung:   0x%016lx\n", ret);
+		if (s) kprintf(KERN_WARN "hung:   %s+0x%llx (0x%016llx)\n", s, off, ret);
+		else   kprintf(KERN_WARN "hung:   0x%016llx\n", ret);
 		if (next <= fp) break;
 		fp = next;
 	}
@@ -186,7 +186,7 @@ static void hung_snap_put(int n)
 static void hung_report(process_t *p, uint64_t stalled_ticks)
 {
 	hung_task_count++;
-	kprintf(KERN_WARN "hung: task pid=%d (%s) %s for %lu s, last_syscall=%d\n",
+	kprintf(KERN_WARN "hung: task pid=%d (%s) %s for %llu s, last_syscall=%d\n",
 	        (int)p->pid, p->name, hung_state_name(p->state),
 	        stalled_ticks / TIMER_HZ, p->last_syscall);
 	if (p->state == PROC_READY) {     /* runnable and not run: is it on a queue at all? */
@@ -331,5 +331,5 @@ void hung_task_selftest(void)
 	t.hung_stall_start = now - to;
 	if (hung_eval(&t, now, to) != 0) kpanic("hungtask: interruptible sleeper flagged");
 
-	kprintf(KERN_INFO "hung: selftest ok, detector fired %lu times\n", hung_task_count);
+	kprintf(KERN_INFO "hung: selftest ok, detector fired %llu times\n", hung_task_count);
 }

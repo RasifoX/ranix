@@ -23,7 +23,7 @@
 #define KERN_DEBUG   "\x7f" "4"
 #define KERN_CONT    "\x7f" "c"   /* the rest of a line a previous call began */
 
-void   kprintf(const char *fmt, ...);
+void   kprintf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void   klog_setup(void);           /* once the command line is known */
 void   klog_set_console_level(int level);
 void   kpanic(const char *msg) __attribute__((noreturn));

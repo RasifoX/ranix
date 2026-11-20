@@ -438,7 +438,7 @@ static void probe_mmio(uint64_t phys, uint64_t size, void *ud)
         ((phys - VNET_MMIO_BASE) % 0x200) == 0)
         irq = VNET_MMIO_IRQ0 + (uint32_t)((phys - VNET_MMIO_BASE) / 0x200);
 
-    kprintf(KERN_INFO "virtio_net: found at 0x%lx irq=%u\n", phys, irq);
+    kprintf(KERN_INFO "virtio_net: found at 0x%llx irq=%u\n", phys, irq);
     virtio_net_setup(r, irq);
     g_init_done = 1;
 }

@@ -30,11 +30,7 @@
 
 int vm_swappiness = 60;
 
-#ifdef ARCH_USER_VA_END
-#define USER_END ARCH_USER_VA_END
-#else
-#define USER_END (1UL << 39)
-#endif
+#define USER_END ARCH_USER_VA_END   /* the end of user space (asm/mmu.h) */
 
 #define BATCH       32    /* pages written per fault_lock hold */
 #define SCAN_BUDGET 2048  /* page-table entries looked at per fault_lock hold */

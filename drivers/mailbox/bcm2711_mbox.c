@@ -150,7 +150,7 @@ int mbox_fb_init(u32 width, u32 height, fb_info_t *out) {
     out->green_shift = 8;
     out->blue_shift  = 16;
 
-    kprintf(KERN_INFO "fb: %dx%d, pitch %d, addr 0x%lx\n",
+    kprintf(KERN_INFO "fb: %dx%d, pitch %d, addr 0x%llx\n",
             width, height, pitch, (uint64_t)out->fb);
 
     return 0;

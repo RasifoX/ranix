@@ -72,18 +72,18 @@
          * EL0 fault → the process's signal (task_force_fault); EL1 → fall through
          * to panic_report. */
         if ((tf->spsr & 0xF) == 0) {
-            kprintf(KERN_WARN "fault: segfault pid=%d (%s) elr=0x%lx far=0x%lx ec=0x%x iss=0x%x\n",
+            kprintf(KERN_WARN "fault: segfault pid=%d (%s) elr=0x%llx far=0x%llx ec=0x%x iss=0x%x\n",
                     (int)p->pid, p->name, elr, far, ec, iss);
-            kprintf(KERN_WARN "fault: x0=0x%lx x1=0x%lx x2=0x%lx x3=0x%lx\n",
+            kprintf(KERN_WARN "fault: x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx\n",
                     tf->regs[0], tf->regs[1], tf->regs[2], tf->regs[3]);
-            kprintf(KERN_WARN "fault: x20=0x%lx x21=0x%lx fp=0x%lx lr=0x%lx sp=0x%lx\n",
+            kprintf(KERN_WARN "fault: x20=0x%llx x21=0x%llx fp=0x%llx lr=0x%llx sp=0x%llx\n",
                     tf->regs[20], tf->regs[21], tf->regs[29], tf->regs[30], tf->sp);
             {
               uint64_t fpa = (p && p->vm) ? arch_vm_get_paddr(p->vm->root, far & ~0xFFFUL) : 0;
               int hasvma = 0;
               for (vma_t *v = (p && p->vm) ? p->vm->vmas : 0; v; v = v->next)
                   if (far >= v->vaddr && far < v->vaddr + v->size) { hasvma = 1; break; }
-              kprintf(KERN_WARN "fault: far pte_pa=0x%lx vma=%d\n", fpa, hasvma); }
+              kprintf(KERN_WARN "fault: far pte_pa=0x%llx vma=%d\n", fpa, hasvma); }
             /* Walk frame pointer chain to get call stack */
             uint64_t fp = tf->regs[29];
             for (int _i = 0; _i < 6 && fp && fp < 0xFFFF000000000000UL && (fp & 7) == 0; _i++) {
@@ -95,7 +95,7 @@
                 uint64_t saved_fp  = *(uint64_t *)fp;
                 uint64_t saved_lr  = *(uint64_t *)(fp + 8);
                 uaccess_end();
-                kprintf(KERN_WARN "fault: frame[%d] fp=0x%lx lr=0x%lx\n", _i, saved_fp, saved_lr);
+                kprintf(KERN_WARN "fault: frame[%d] fp=0x%llx lr=0x%llx\n", _i, saved_fp, saved_lr);
                 if (!saved_fp || saved_fp == fp) break;
                 fp = saved_fp;
             }
@@ -140,7 +140,7 @@ void arch_panic_fault(arch_context_t *ctx, uint64_t sp, int compact, int tiny)
 {
     uint64_t esr = panic_esr, far = panic_far;
     if (ctx) {
-        kprintf("  fault   ESR 0x%08lx  FAR 0x%016lx\n", esr, far);
+        kprintf("  fault   ESR 0x%08llx  FAR 0x%016llx\n", esr, far);
         uint32_t ec2 = (uint32_t)(esr >> 26) & 0x3F;
         if (ec2 == 0x20 || ec2 == 0x21 || ec2 == 0x24 || ec2 == 0x25) {
             uint32_t fsc = (uint32_t)esr & 0x3F;
@@ -167,12 +167,12 @@ void arch_panic_fault(arch_context_t *ctx, uint64_t sp, int compact, int tiny)
 
 void arch_panic_registers(arch_context_t *ctx, int tiny)
 {
-    kprintf("    ELR %016lx SP %016lx PSTATE %08lx\n", ctx->elr, ctx->sp, ctx->spsr);
+    kprintf("    ELR %016llx SP %016llx PSTATE %08llx\n", ctx->elr, ctx->sp, ctx->spsr);
     if (!tiny)
         for (int i = 0; i < 31; i += 4) {
             kprintf("    ");
             for (int j = i; j < i + 4 && j < 31; j++)
-                kprintf("X%02d %016lx ", j, ctx->regs[j]);
+                kprintf("X%02d %016llx ", j, ctx->regs[j]);
             kprintf("\n");
         }
 }

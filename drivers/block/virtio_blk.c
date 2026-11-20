@@ -164,14 +164,14 @@ static int vblk_read(block_device_t *dev, uint64_t lba, void *buf, uint64_t coun
 		while (p->used->idx == p->last_used_idx) {
 			cpu_relax();
 			if (++spin > 10000000) {
-				kprintf(KERN_ERR "virtio_blk: timeout lba=%lu\n", lba + i);
+				kprintf(KERN_ERR "virtio_blk: timeout lba=%llu\n", lba + i);
 				return -1;
 			}
 		}
 		p->last_used_idx = p->used->idx;
 
 		if (*stat != 0) {
-			kprintf(KERN_ERR "virtio_blk: read error lba=%lu status=%u\n", lba + i, *stat);
+			kprintf(KERN_ERR "virtio_blk: read error lba=%llu status=%u\n", lba + i, *stat);
 			return -1;
 		}
 
@@ -226,14 +226,14 @@ static int vblk_write(block_device_t *dev, uint64_t lba, const void *buf, uint64
 		while (p->used->idx == p->last_used_idx) {
 			cpu_relax();
 			if (++spin > 10000000) {
-				kprintf(KERN_ERR "virtio_blk: write timeout lba=%lu\n", lba + i);
+				kprintf(KERN_ERR "virtio_blk: write timeout lba=%llu\n", lba + i);
 				return -1;
 			}
 		}
 		p->last_used_idx = p->used->idx;
 
 		if (*stat != 0) {
-			kprintf(KERN_ERR "virtio_blk: write error lba=%lu status=%u\n", lba + i, *stat);
+			kprintf(KERN_ERR "virtio_blk: write error lba=%llu status=%u\n", lba + i, *stat);
 			return -1;
 		}
 	}
@@ -316,7 +316,7 @@ void virtio_blk_init(void)
 	g_dev.priv        = &g_priv;
 
 	if (block_device_register(&g_dev) == 0)
-		kprintf(KERN_INFO "virtio_blk: %lu MB at io 0x%x\n",
+		kprintf(KERN_INFO "virtio_blk: %llu MB at io 0x%x\n",
 		        capacity >> 11, iobase);
 #endif
 }

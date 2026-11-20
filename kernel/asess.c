@@ -67,7 +67,7 @@ static spinlock_t asess_lock = SPINLOCK_INIT;   /* inside sched_lock on the fork
 enum { GATE_DENY = 0, GATE_ALLOW, GATE_ARGS };
 
 #define A(name) [SYS_ARCH_##name] = GATE_ALLOW
-static const uint8_t gate[SYS_ARCH_ASESS + 1] = {
+static const uint8_t gate[ARCH_SYSCALL_NR_MAX + 1] = {   /* indexed by the ABI's numbers */
 	A(READ), A(WRITE), A(READV), A(WRITEV), A(PREAD64), A(PWRITE64), A(CLOSE),
 	A(CLOSE_RANGE), A(LSEEK), A(IOCTL), A(DUP), A(DUP3), A(FCNTL), A(PIPE2), A(FLOCK),
 	A(SENDFILE), A(SPLICE), A(COPY_FILE_RANGE), A(FSYNC), A(FDATASYNC), A(SYNC),

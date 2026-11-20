@@ -170,7 +170,7 @@ static int cpus_dispatching(uint64_t now)
 			if (!wd_reported_stale) {
 				wd_reported_stale = 1;
 				process_t *cur = c->current;
-				kprintf(KERN_ERR "wdog: cpu%d not dispatching for %lu s, on-cpu pid=%d (%s), not petting\n",
+				kprintf(KERN_ERR "wdog: cpu%d not dispatching for %llu s, on-cpu pid=%d (%s), not petting\n",
 				        i, age / 1000, cur ? (int)cur->pid : -1, cur ? cur->name : "-");
 			}
 			return 0;

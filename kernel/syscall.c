@@ -528,7 +528,7 @@ static void slowsys_enter(arch_context_t *ctx, int64_t *ss_s, int64_t *ss_ns)
 	process_t *sc = task_current();
 	uint64_t now = (uint64_t)(*ss_s * 1000000000LL + *ss_ns);
 	if (sc->ss_exit_ns && now - sc->ss_exit_ns >= 500000000ULL)
-		kprintf(KERN_INFO "slowsys: user pid=%u tid=%u %lu ms faults=%u in %lu ms prev=%d next=%ld\n",
+		kprintf(KERN_INFO "slowsys: user pid=%u tid=%llu %lu ms faults=%u in %lu ms prev=%d next=%ld\n",
 		        sc->tgid, sc->pid, (unsigned long)((now - sc->ss_exit_ns) / 1000000), sc->ss_faults,
 		        (unsigned long)(sc->ss_fault_ns / 1000000), sc->ss_prevnr, (long)CTX_SYSCALL_N(ctx));
 }
@@ -542,7 +542,7 @@ static void slowsys_exit(long n, long ret, const long *a, int64_t ss_s, int64_t 
 	int64_t e_s, e_ns; mono_time(&e_s, &e_ns);
 	int64_t ms = (e_s - ss_s) * 1000 + (e_ns - ss_ns) / 1000000;
 	if (ms >= (w ? 500 : 150))
-		kprintf(KERN_INFO "slowsys: %s pid=%u tid=%u nr=%ld ret=%ld %ld ms a0=%lx a1=%lx a2=%lx a3=%lx\n",
+		kprintf(KERN_INFO "slowsys: %s pid=%u tid=%llu nr=%ld ret=%ld %ld ms a0=%lx a1=%lx a2=%lx a3=%lx\n",
 		        w ? "wait" : "call", task_current()->tgid, task_current()->pid, n, ret, (long)ms,
 		        a[0], a[1], a[2], a[3]);
 	process_t *sc = task_current();
@@ -1041,7 +1041,7 @@ void syscall_handle(arch_context_t *ctx)
 				kprintf(KERN_INFO "syscall: new mount API (428-433) not provided, ENOSYS\n");
 			}
 		} else {
-			kprintf(KERN_WARN "syscall: unimplemented %ld (pid=%u)\n",
+			kprintf(KERN_WARN "syscall: unimplemented %ld (pid=%llu)\n",
 			        n, task_current()->pid);
 		}
 		ret = -ENOSYS;

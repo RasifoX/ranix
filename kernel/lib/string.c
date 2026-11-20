@@ -163,7 +163,7 @@ void *memset(void *dst, int c, size_t n)
     unsigned long fill = v;
     fill |= fill << 8;
     fill |= fill << 16;
-    fill |= fill << 32;
+    fill |= (fill << 16) << 16;   /* the upper half where a long has one */
 
     /* fast path: aligned */
     if (((unsigned long)d % sizeof(unsigned long)) == 0) {
