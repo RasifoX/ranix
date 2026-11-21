@@ -96,7 +96,19 @@ static void mouse_report(hid_ep_t *h, const uint8_t *r, uint32_t len)
 		        len > 4 ? r[4] : 0, len > 5 ? r[5] : 0, len > 6 ? r[6] : 0, len > 7 ? r[7] : 0,
 		        m->id && (!len || r[0] != m->id) ? " (other report id)" : "");
 	}
-	if (m->id && (!len || r[0] != m->id)) return;
+	if (m->id && (!len || r[0] != m->id)) {
+		/* a boot mouse that stayed in boot protocol (SET_PROTOCOL ignored):
+		 * buttons, dx, dy and maybe a wheel, no report id. Report id 0 is
+		 * reserved, so a report that starts with 0 on an interface that
+		 * numbers its reports is this one, not another id's (media keys). */
+		if (h->proto == 2 && len >= 3 && len <= 4 && r[0] == 0 && ++h->boot_miss >= 2) {
+			*m = (mouse_map_t){.nbtn = 3, .btn = 0, .x = 8, .xs = 8, .y = 16, .ys = 8,
+			                   .w = len == 4 ? 24 : 0, .ws = len == 4 ? 8 : 0};
+			kprintf(KERN_INFO "xhci: mouse sends boot reports, reading them so\n");
+		} else {
+			return;
+		}
+	}
 	int b = 0;
 	for (int i = 0; i < m->nbtn && i < 3; i++)
 		b |= (get_bits(r, len, m->btn + (uint32_t)i, 1) & 1) << i;
@@ -404,6 +416,12 @@ static int hid_attach(usb_dev_t *d, uint32_t speed)
 			memset(d->dma, 0, 1024);
 			int got = ctrl_xfer(d, 0x81, 6, 0x2200, src.iface, 1024, 1) == 0;
 			int ok = got && mouse_parse(d->dma, 1024, &src.map);
+			/* the report descriptor's layout holds in report protocol only: a
+			 * boot-capable mouse left in boot protocol (firmware uses it) sends
+			 * the 3-4 byte boot report instead, as an Acer Nitro's receiver
+			 * (1ea7:0066) did. Ask for report protocol, as the spec's default. */
+			if (ok && src.proto == 2)
+				ctrl_xfer(d, 0x21, 0x0B, 1, src.iface, 0, 0);
 			if (!ok && got && joy_take(d, &src, 1024)) {
 				if (joy_node(d, &src) != 0) { joy_release(&src); continue; }
 				ok = 1;

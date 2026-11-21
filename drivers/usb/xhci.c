@@ -137,6 +137,7 @@ typedef struct {
 	uint8_t  prev[8];          /* keyboard: last report */
 	uint8_t  buttons;
 	uint8_t  shown;            /* mouse: first reports written to the log */
+	uint8_t  boot_miss;        /* mouse: boot-sized reports not matching the report id */
 } hid_ep_t;
 
 /* A device being enumerated, and afterwards a disk, a keyboard, a mouse, a hub. */
