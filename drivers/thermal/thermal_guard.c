@@ -25,7 +25,6 @@
  * (QEMU sets the hypervisor bit: no MSR reads there), and when the firmware has
  * locked 0x610 (then it only reports).
  */
-#include <asm/cpuid.h>
 #include <kernel/vfs.h>
 #include <kernel/mm/heap.h>
 #include <kernel/lib/string.h>
@@ -70,6 +69,7 @@ static struct {
 } T;
 
 #ifdef __x86_64__
+#include <asm/cpuid.h>
 static uint64_t rdmsr_(uint32_t m)
 {
 	uint32_t lo, hi;
