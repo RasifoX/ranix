@@ -156,7 +156,7 @@ else ifeq ($(ARCH),mips32)
     ifeq ($(BOARD),bcm63168)
         # the ZTE H168N modem: started from RAM by the serial loader
         MACH_DIR    = arch/mips32/mach-bcm63168
-        MIPS_UART   = drivers/serial/bcm63xx/bcm63xx_uart.c
+        MIPS_UART   = drivers/serial/bcm63xx/bcm63xx_uart.c drivers/net/bcm63xx_enetsw.c
     else
         MACH_DIR    = arch/mips32/mach-malta
         MIPS_UART   = drivers/serial/uart16550/uart16550.c

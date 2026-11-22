@@ -79,7 +79,13 @@ void board_irq_init(void)
 
 void board_secondary_irq_init(void) { }
 
-void board_drivers_register(void) { bcm63xx_uart_register(); }
+void bcm63xx_enetsw_init(void);
+
+void board_drivers_register(void)
+{
+	bcm63xx_uart_register();
+	bcm63xx_enetsw_init();
+}
 
 board_config_t *board_get_config(void) { return &config; }
 
