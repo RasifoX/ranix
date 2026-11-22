@@ -122,9 +122,11 @@ void syn_packet(syn_t *s, const uint8_t p[6], uint64_t ms, syn_emit_t emit)
 	if (s->dragging) btn |= BTN_LEFT;
 
 	if (z < (s->down ? Z_UP : Z_DOWN)) {
+		int scrolled = s->scrolled;          /* a touch that scrolled is no tap, however quick */
 		scroll_end(s);
 		if (s->down) {
-			int taps = syn_tap && !s->clicked && !s->dragging && ms - s->t0 <= TAP_MS && s->moved < TAP_MOVE;
+			int taps = syn_tap && !s->clicked && !s->dragging && !scrolled &&
+			           ms - s->t0 <= TAP_MS && s->moved < TAP_MOVE;
 			s->down = 0;
 			if (s->dragging) {
 				s->dragging = 0;

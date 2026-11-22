@@ -2,10 +2,13 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
-/* Host test of the touchpad logic: cc -I. tests/host_synaptics.c drivers/input/ps2/synaptics.c */
+/* Host test of the touchpad logic (make hostpowertest) */
 #include <stdio.h>
 #include <string.h>
+/* the kernel's off_t (64-bit everywhere) is not the C library's: kept apart */
+#define off_t ranix_off_t
 #include "drivers/input/ps2/synaptics.h"
+#undef off_t
 
 static int mx, my, wheel, presses, rpresses, mpresses, last, sv, sh, stops;
 
@@ -60,6 +63,18 @@ int main(void)
 	for (int i = 0; i < 30; i++) pk(&s, 3000, 3000 + i * 10, 60, 0, 0, i * 12);
 	pk(&s, 3000, 3300, 0, 0, 0, 600);
 	WANT(wheel >= 3 && wheel <= 4 && mx == 0 && my == 0 && rpresses == 0);
+
+	RESET();                      /* a quick two-finger flick scrolls and is no right click
+	                               * (Casper 11-21: scrolling clicked) */
+	for (int i = 0; i < 10; i++) pk(&s, 3000, 3000 + i * 12, 60, 0, 0, i * 12);
+	pk(&s, 3000, 3108, 0, 0, 0, 120);
+	WANT((sv != 0 || wheel != 0) && rpresses == 0 && presses == 0);
+
+	RESET();                      /* the same flick, one finger up before the other: still no click */
+	for (int i = 0; i < 10; i++) pk(&s, 3000, 3000 + i * 12, 60, 0, 0, i * 12);
+	pk(&s, 3000, 3108, 60, 4, 0, 120); pk(&s, 3000, 3108, 60, 4, 0, 132);
+	pk(&s, 3000, 3108, 0, 0, 0, 150);
+	WANT((sv != 0 || wheel != 0) && rpresses == 0 && presses == 0);
 
 	RESET();                      /* a palm does nothing */
 	for (int i = 0; i < 20; i++) pk(&s, 2000 + i * 30, 3000, 90, 14, 0, i * 12);
