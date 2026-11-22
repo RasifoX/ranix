@@ -115,14 +115,32 @@ setup_page_tables:
 	or   $0x3, %eax
 	mov  %eax, pdpt_hh + 510*8
 
-	/* direct map: PML4[256] → pdpt_dm, 1GB huge pages (PDPE1GB, no PD needed).
-	 * Fill all 512 entries → 512 GB physical (matches aarch64's range); the
-	 * PMM only manages RAM the memory map reports, so unbacked entries are
-	 * just page-table slots that are never touched. */
+	/* What this CPU can map: CPUID.80000001h EDX bit 20 = NX, bit 26 = 1 GB
+	 * pages. Without NX, bit 63 of an entry is reserved and faults; without
+	 * 1 GB pages, so does PS in a PDPT entry (Core 2 / Pentium Dual-Core, Atom
+	 * and earlier have neither guaranteed). Linux checks both the same way. */
+	push %ebx
+	mov  $0x80000001, %eax
+	cpuid
+	pop  %ebx
+	xor  %eax, %eax
+	test $(1 << 20), %edx
+	jz   1f
+	mov  $0x80000000, %eax
+1:	mov  %eax, boot_nx_hi      /* high dword of the NX bit, 0 when absent */
+	and  $(1 << 26), %edx
+	mov  %edx, boot_gbpages
+
+	/* direct map: PML4[256] → pdpt_dm */
 	mov  $pdpt_dm, %eax
 	or   $0x3, %eax
 	mov  %eax, pml4 + 256*8
+	cmpl $0, boot_gbpages
+	je   .dm_2m
 
+	/* 1 GB pages: all 512 entries → 512 GB physical (matches aarch64's range);
+	 * the PMM only manages RAM the memory map reports, so unbacked entries are
+	 * just page-table slots that are never touched. */
 	mov  $0, %ecx
 .fill_dm:
 	mov  %ecx, %eax            /* low dword: ((i & 3) << 30) | 0x83 */
@@ -130,13 +148,42 @@ setup_page_tables:
 	shl  $30, %eax
 	or   $0x83, %eax
 	mov  %eax, pdpt_dm(, %ecx, 8)
-	mov  %ecx, %eax            /* high dword: (i >> 2) | NX(bit 63) — direct map non-exec */
+	mov  %ecx, %eax            /* high dword: (i >> 2) | NX — direct map non-exec */
 	shr  $2, %eax
-	or   $0x80000000, %eax
+	or   boot_nx_hi, %eax
 	mov  %eax, pdpt_dm + 4(, %ecx, 8)
 	inc  %ecx
 	cmp  $512, %ecx
 	jl   .fill_dm
+	jmp  .dm_done
+
+	/* 2 MB pages: 0..4 GB through four page directories; RAM above 4 GB is
+	 * mapped later by arch_map_high_memory */
+.dm_2m:
+	mov  $0, %ecx
+.fill_dm_pdpt:
+	mov  %ecx, %eax
+	shl  $12, %eax
+	add  $pd_dm, %eax
+	or   $0x3, %eax
+	mov  %eax, pdpt_dm(, %ecx, 8)
+	inc  %ecx
+	cmp  $4, %ecx
+	jl   .fill_dm_pdpt
+	mov  $0, %ecx
+.fill_dm_pd:
+	mov  %ecx, %eax            /* low dword: ((i & 2047) << 21) | 0x83 */
+	shl  $21, %eax
+	or   $0x83, %eax
+	mov  %eax, pd_dm(, %ecx, 8)
+	mov  %ecx, %eax            /* high dword: i >> 11 (0 below 4 GB) | NX */
+	shr  $11, %eax
+	or   boot_nx_hi, %eax
+	mov  %eax, pd_dm + 4(, %ecx, 8)
+	inc  %ecx
+	cmp  $2048, %ecx
+	jl   .fill_dm_pd
+.dm_done:
 
 	/* fill pd: 0..1GB in 2MB pages (kernel text at -2GB uses pdpt_hh → pd) */
 	mov  $0, %ecx
@@ -177,6 +224,13 @@ long_mode_high:
 	xor  %eax, %eax
 	rep  stosq
 
+	/* the boot findings into the kernel's own .bss: the low identity map that
+	 * holds .bss.boot belongs to user space once the first process runs */
+	movl boot_nx_hi, %eax
+	movl %eax, x86_nx_hi(%rip)
+	movl boot_gbpages, %eax
+	movl %eax, x86_gbpages(%rip)
+
 	call kernel_main
 1:	hlt
 	jmp  1b
@@ -192,6 +246,10 @@ pd:      .skip 4096
 pdpt_hh: .skip 4096
 .global pdpt_dm
 pdpt_dm: .skip 4096
+pd_dm:   .skip 4 * 4096           /* 0..4 GB in 2 MB pages, CPUs without 1 GB pages */
+boot_nx_hi:    .skip 4
+boot_gbpages:  .skip 4
+.balign 4096
 
 .balign 16
 boot_stack32:     .skip 4096

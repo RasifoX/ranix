@@ -27,6 +27,9 @@
 #define PTE_PS  (1UL << 7)
 #define PTE_NOFREE (1UL << 9)   /* software bit: kernel-shared page, skip free on vm_destroy */
 #define PTE_NX  (1UL << 63)     /* no-execute (EFER.NXE); cleared only when VM_EXEC */
+/* NX only when the CPU has it (boot.S read CPUID): without NX, bit 63 is a
+ * reserved bit and every walk through such an entry faults */
+#define PTE_NX_IF_ANY ((uint64_t)x86_nx_hi << 32)
 
 /* Physical-address field of a PTE (bits 51:12). Masks off both the low flag
  * bits and the high attribute bits — notably PTE_NX at bit 63 — so a leaf
@@ -248,7 +251,7 @@ int vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 	if (flags & VM_WC)      entry |= PTE_PWT;   /* PAT 1 is WC, see arch_pat_init */
 	if (flags & VM_DEVICE)  entry |= PTE_PWT | PTE_PCD;
 	if (flags & VM_NOFREE)  entry |= PTE_NOFREE;   /* shared page: don't free on teardown */
-	if (!(flags & VM_EXEC)) entry |= PTE_NX;
+	if (!(flags & VM_EXEC)) entry |= PTE_NX_IF_ANY;
 	uint64_t old = pt[(vaddr >> 12) & 0x1FF];
 	/* a remap of the same page (mprotect, a fault going writable) keeps its owner
 	 * and, for device memory, its cache type */
@@ -279,7 +282,7 @@ int vm_map_huge(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 	if (flags & VM_USER)    entry |= PTE_U;
 	if (flags & VM_NOCACHE) entry |= PTE_PWT | PTE_PCD;
 	if (flags & VM_WC)      entry |= PTE_PWT;   /* PAT 1 is WC, see arch_pat_init */
-	if (!(flags & VM_EXEC)) entry |= PTE_NX;
+	if (!(flags & VM_EXEC)) entry |= PTE_NX_IF_ANY;
 	pd[(vaddr >> 21) & 0x1FF] = entry;
 	/* replacing a 4K leaf table (THP collapse): reclaim the now-orphaned table */
 	if ((old & PTE_P) && !(old & PTE_PS)) {
@@ -307,7 +310,7 @@ int vm_map_huge_1g(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flag
 	if (flags & VM_USER)    entry |= PTE_U;
 	if (flags & VM_NOCACHE) entry |= PTE_PWT | PTE_PCD;
 	if (flags & VM_WC)      entry |= PTE_PWT;   /* PAT 1 is WC, see arch_pat_init */
-	if (!(flags & VM_EXEC)) entry |= PTE_NX;
+	if (!(flags & VM_EXEC)) entry |= PTE_NX_IF_ANY;
 	pdp[(vaddr >> 30) & 0x1FF] = entry;
 
 	__asm__ volatile("invlpg (%0)" :: "r"(vaddr) : "memory");

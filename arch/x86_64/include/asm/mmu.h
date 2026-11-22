@@ -41,6 +41,10 @@
 #define PTE_GLOBAL  (1UL << 8)
 #define PTE_NX      (1UL << 63)  /* no-execute (needs EFER.NXE) */
 
+/* What boot.S found with CPUID 80000001h: the NX bit's high dword (0 when the
+ * CPU or firmware has no NX) and whether 1 GB pages exist (mmu.c) */
+extern uint32_t x86_nx_hi, x86_gbpages;
+
 #define PTE_ATTR_NORMAL  (PTE_VALID | PTE_WRITE | PTE_AF)
 #define PTE_ATTR_DEVICE  (PTE_VALID | PTE_WRITE | PTE_AF | PTE_PCD | PTE_PWT)
 /* no separate NC type on x86; use PCD+PWT for uncached MMIO */

@@ -85,9 +85,17 @@ void mmu_init(void)
 #define DM_EXTRA_PDPTS 254   /* PML4[257..510] */
 static uint64_t dm_pool[DM_EXTRA_PDPTS][512] __attribute__((aligned(4096)));
 
+/* Without 1 GB pages each GB above 4 GB takes a page directory of 2 MB
+ * entries. 60 of them reach 64 GB, far past what such machines carry. */
+#define DM_2M_PDS 60
+static uint64_t dm_pd_pool[DM_2M_PDS][512] __attribute__((aligned(4096)));
+/* set by boot.S from CPUID 80000001h before kernel_main */
+uint32_t x86_nx_hi, x86_gbpages;
+
 void arch_map_high_memory(uint64_t max_phys)
 {
-	/* 1GB huge pages (PDPE1GB) — no PD allocation, no buddy dependency. */
+	uint64_t nx = (uint64_t)x86_nx_hi << 32;   /* data only, when the CPU has NX */
+	unsigned pds = 0;
 	for (uint64_t phys = 4ULL << 30; phys < max_phys; phys += 1ULL << 30) {
 		uint64_t pml4i = 256 + (phys >> 39);          /* 512 GB per PML4 slot */
 		if (pml4i > 510) break;                       /* VA / kernel-region cap */
@@ -103,6 +111,18 @@ void arch_map_high_memory(uint64_t max_phys)
 			pml4[pml4i] = VIRT_TO_PHYS((uint64_t)pdpt) | 0x3UL;  /* P + RW */
 		}
 		if (pdpt[pdpti] & 1) continue;
-		pdpt[pdpti] = phys | 0x83UL | (1UL << 63);    /* P + RW + PS(1GB) + NX (data only) */
+		if (x86_gbpages) {
+			pdpt[pdpti] = phys | 0x83UL | nx;         /* P + RW + PS(1GB) */
+			continue;
+		}
+		if (pds == DM_2M_PDS) {
+			kprintf(KERN_WARN "mm: RAM past %llu GB left unmapped (no 1 GB pages)\n",
+			        (unsigned long long)(phys >> 30));
+			break;
+		}
+		uint64_t *pd = dm_pd_pool[pds++];
+		for (unsigned i = 0; i < 512; i++)
+			pd[i] = (phys + ((uint64_t)i << 21)) | 0x83UL | nx;   /* P + RW + PS(2MB) */
+		pdpt[pdpti] = VIRT_TO_PHYS((uint64_t)pd) | 0x3UL;
 	}
 }
