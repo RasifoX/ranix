@@ -117,6 +117,7 @@
 #define TXCFG_VALUE     0x03000700u  /* standard IFG, max DMA burst */
 #define TXCFG_HWREV     0x7C800000u  /* chip family bits */
 #define HWREV_8168H     0x54000000u
+#define HWREV_8101E     0x34000000u  /* 10/100 PCIe, pre-8168G engine (FreeBSD if_rlreg.h) */
 
 /* FIFO threshold none, unlimited DMA, 64K, early-off V2 (FreeBSD's G+ value) */
 #define RXCFG_VALUE     0x0000FF00u
@@ -143,6 +144,7 @@
 #define MCU_TX_EMPTY    0x20
 
 #define CPLUS_TXENB     0x0001  /* FreeBSD: "XXX magic", needed with MACSTAT_DIS */
+#define CPLUS_RXENB     0x0002  /* the C+ receive enable older chips need */
 #define CPLUS_PCI_MRW   0x0008
 #define CPLUS_MACSTAT   0x0080
 
@@ -230,9 +232,26 @@ typedef struct {
     int      order;
 } rtl_dma_t;
 
+/* The chip families this driver knows. g_plus: the RTL8168G-and-later engine
+ * (RXDV gate, MCU FIFO bits, TE/RE after configuration, MAC statistics off in
+ * C+). fast: a 10/100 PHY with no 1000BASE-T registers. The 8101E side follows
+ * FreeBSD re(4)'s pre-8168G path: plain command stop, C+ RX/TX enable, TE/RE
+ * before the TX and RX configuration, no PHY power register. */
+typedef struct {
+    uint32_t    hwrev;
+    const char *name;
+    uint8_t     g_plus, fast;
+} rtl_family_t;
+
+static const rtl_family_t rtl_families[] = {
+    { HWREV_8168H, "rtl8168h/8111h", 1, 0 },
+    { HWREV_8101E, "rtl8101e",       0, 1 },
+};
+
 typedef struct {
     volatile uint8_t *regs;
     uint8_t  bus, dev, fn;
+    const rtl_family_t *fam;
 
     rtl_dma_t rx_ring_mem, tx_ring_mem, rx_buf_mem, tx_buf_mem;
     rtl_desc_t *rx_ring;
@@ -424,7 +443,7 @@ static void rtl_phy_init(rtl_t *r)
 {
     uint16_t id1 = 0, gbcr = 0, bmcr = 0;
 
-    wr8(r, REG_PMCH, rd8(r, REG_PMCH) | PMCH_PHY_ON);
+    if (r->fam->g_plus) wr8(r, REG_PMCH, rd8(r, REG_PMCH) | PMCH_PHY_ON);
 
     if (rtl_phy_write(r, MII_PAGE, 0) != 0 ||
         rtl_phy_read(r, MII_PHYID1, &id1) != 0) {
@@ -451,7 +470,7 @@ static void rtl_phy_init(rtl_t *r)
     /* No pause advertised: a NIC whose poller stalled must not flood the LAN
      * with PAUSE frames. */
     rtl_phy_write(r, MII_ANAR, ANAR_10_100);
-    if (rtl_phy_read(r, MII_GBCR, &gbcr) == 0 &&
+    if (!r->fam->fast && rtl_phy_read(r, MII_GBCR, &gbcr) == 0 &&
         rtl_phy_write(r, MII_GBCR, gbcr | GBCR_1000FD) == 0)
         r->adv_1000 = 1;
     rtl_phy_write(r, MII_BMCR, BMCR_ANEG | BMCR_RESTART);
@@ -466,6 +485,13 @@ static void rtl_quiesce(rtl_t *r)
 {
     int i;
 
+    if (!r->fam->g_plus) {          /* older engine: FreeBSD re_stop's plain path */
+        wr8(r, REG_CMD, 0);
+        rtl_udelay(1000);
+        wr16(r, REG_IMR, 0);
+        wr16(r, REG_ISR, 0xFFFF);
+        return;
+    }
     wr16(r, REG_IMR, 0);
     wr16(r, REG_ISR, 0xFFFF);
     wr32(r, REG_RXCFG, rd32(r, REG_RXCFG) & ~RXCFG_ACCEPT);
@@ -521,7 +547,8 @@ static int rtl_start(rtl_t *r)
     wr8(r, REG_CFG9346, CFG9346_UNLOCK);
 
     /* C+ command goes first, per OpenBSD and FreeBSD. */
-    wr16(r, REG_CPLUS, CPLUS_PCI_MRW | CPLUS_MACSTAT | CPLUS_TXENB);
+    wr16(r, REG_CPLUS, r->fam->g_plus ? CPLUS_PCI_MRW | CPLUS_MACSTAT | CPLUS_TXENB
+                                       : CPLUS_PCI_MRW | CPLUS_RXENB | CPLUS_TXENB);
     (void)rd16(r, REG_CPLUS);
 
     wr16(r, REG_RMS, BUF_SIZE);
@@ -533,7 +560,14 @@ static int rtl_start(rtl_t *r)
     wr32(r, REG_RDSAR_HI, (uint32_t)(r->rx_ring_mem.phys >> 32));
     wr32(r, REG_RDSAR_LO, (uint32_t)r->rx_ring_mem.phys);
 
-    wr32(r, REG_MISC, rd32(r, REG_MISC) & ~MISC_RXDV_GATE);
+    if (r->fam->g_plus) {
+        wr32(r, REG_MISC, rd32(r, REG_MISC) & ~MISC_RXDV_GATE);
+    } else {
+        /* before 8168G the MACs are switched on before their configuration */
+        uint16_t c = pci_read16(r->bus, r->dev, r->fn, PCI_COMMAND);
+        pci_write16(r->bus, r->dev, r->fn, PCI_COMMAND, c | PCI_CMD_MASTER);
+        wr8(r, REG_CMD, CMD_TE | CMD_RE);
+    }
 
     wr32(r, REG_TXCFG, TXCFG_VALUE);
     /* All multicast: nothing programs a hash, and IPv6 NDP needs solicited-node
@@ -925,7 +959,8 @@ void rtl8168_init(void)
      * check below still decides: another family is reported and left alone. */
     if (pci_find(VENDOR_REALTEK, 0x8168, &r->bus, &r->dev, &r->fn) != 0 &&
         pci_find(VENDOR_REALTEK, 0x8161, &r->bus, &r->dev, &r->fn) != 0 &&
-        pci_find(VENDOR_REALTEK, 0x2600, &r->bus, &r->dev, &r->fn) != 0)
+        pci_find(VENDOR_REALTEK, 0x2600, &r->bus, &r->dev, &r->fn) != 0 &&
+        pci_find(VENDOR_REALTEK, 0x8136, &r->bus, &r->dev, &r->fn) != 0)   /* 810x */
         return;     /* no NIC: stay silent, this is the normal case in QEMU */
 
     rtl_pci_wake(r);
@@ -955,7 +990,10 @@ void rtl8168_init(void)
      * a family only after checking it. */
     uint32_t txcfg = rd32(r, REG_TXCFG);
     uint8_t  rev   = (uint8_t)pci_read32(r->bus, r->dev, r->fn, PCI_REV_CLASS);
-    if ((txcfg & TXCFG_HWREV) != HWREV_8168H) {
+    r->fam = NULL;
+    for (unsigned k = 0; k < sizeof rtl_families / sizeof rtl_families[0]; k++)
+        if ((txcfg & TXCFG_HWREV) == rtl_families[k].hwrev) r->fam = &rtl_families[k];
+    if (!r->fam) {
         kprintf(KERN_WARN "rtl8168: unsupported chip at %02x:%02x.%u: rev 0x%02x TxConfig 0x%08x, leaving it alone\n",
                 r->bus, r->dev, r->fn, rev, txcfg);
         return;
@@ -999,12 +1037,13 @@ void rtl8168_init(void)
         r->tally.virt = NULL;
     hwdiag_register(rtl_diag);
 
-    int msi = pci_msi_enable(r->bus, r->dev, r->fn, VEC_MSI_FIRST) == 0;
+    /* MSI is checked on the 8168H only; the others stay polled */
+    int msi = r->fam->g_plus && pci_msi_enable(r->bus, r->dev, r->fn, VEC_MSI_FIRST) == 0;
     if (msi) {
         irq_register(VEC_MSI_FIRST, rtl_irq);
         wr16(r, REG_IMR, IMR_RX);
     }
 
-    kprintf(KERN_INFO "rtl8168: rtl8168h/8111h at %02x:%02x.%u rev 0x%02x TxConfig 0x%08x, %s, no firmware patch\n",
-            r->bus, r->dev, r->fn, rev, txcfg, msi ? "MSI" : "polled");
+    kprintf(KERN_INFO "rtl8168: %s at %02x:%02x.%u rev 0x%02x TxConfig 0x%08x, %s, no firmware patch\n",
+            r->fam->name, r->bus, r->dev, r->fn, rev, txcfg, msi ? "MSI" : "polled");
 }
