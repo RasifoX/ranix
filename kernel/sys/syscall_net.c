@@ -478,13 +478,31 @@ static int net_admin_ok(void) { return net_cap_ok(CAP_NET_ADMIN); }
 static int sock_ioctl_ifset(uint32_t cmd, uint64_t arg)
 {
     if (!net_admin_ok()) return -EPERM;
-    if (cmd != SIOCSIFMTU) return -EOPNOTSUPP;
+    if (cmd != SIOCSIFMTU && cmd != SIOCSIFADDR && cmd != SIOCSIFNETMASK) return -EOPNOTSUPP;
     struct ifreq r;
     if (copy_from_user(&r, (void *)(uintptr_t)arg, sizeof(r))) return -EFAULT;
     netdev_t *d = ifr_dev(&r);
     if (!d) return -ENODEV;
-    if (r.u.ifru_mtu < 1280 || r.u.ifru_mtu > 1500) return -EINVAL;
-    d->mtu = (uint16_t)r.u.ifru_mtu;
+    if (cmd == SIOCSIFMTU) {
+        if (r.u.ifru_mtu < 1280 || r.u.ifru_mtu > 1500) return -EINVAL;
+        d->mtu = (uint16_t)r.u.ifru_mtu;
+        return 0;
+    }
+    if (d == &d->net_ns->lo) return -EOPNOTSUPP;   /* loopback stays 127.0.0.1 */
+    if (r.u.ifru_addr.sin_family != AF_INET) return -EINVAL;
+    uint32_t a = ntohl(r.u.ifru_addr.sin_addr);
+    if (cmd == SIOCSIFNETMASK) {
+        if (a & (~a >> 1)) return -EINVAL;           /* not a run of ones from the top */
+        d->mask = a;
+    } else {
+        /* Linux devinet_ioctl: a new address takes its class's mask (A /8,
+         * B /16, C /24) until SIOCSIFNETMASK says otherwise; 0.0.0.0 removes it */
+        d->ip = a;
+        d->mask = a == 0 ? 0 : (a >> 31) == 0 ? 0xff000000u : (a >> 30) == 2 ? 0xffff0000u : 0xffffff00u;
+        d->static_ip = a != 0;
+        d->renew_tick = 0;
+    }
+    route4_sync_dev(d);
     return 0;
 }
 

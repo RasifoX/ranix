@@ -100,6 +100,8 @@ typedef struct netdev {
     int         link_up;                  /* current carrier state (link watcher) */
     int         admin_down;               /* root set it down (`ip link set X down`) */
     uint64_t    renew_tick;               /* when to renew the DHCP lease, 0 = none */
+    int         static_ip;                /* root set the IPv4 address (SIOCSIFADDR):
+                                           * no DHCP replaces it, as with no client */
     int         keep_dns;                 /* a gadget's link (USB): its lease does not
                                            * replace the system's DNS server */
     uint32_t    dns;                      /* the DNS server its last lease gave, 0 none

@@ -40,6 +40,7 @@
 #include <kernel/net/tcp.h>
 #include <kernel/net/net.h>
 #include <kernel/net/netfilter.h>
+#include <kernel/net/route.h>
 #include <kernel/io_uring.h>
 #include <kernel/asess.h>
 #include <asm/syscall_legacy.h>

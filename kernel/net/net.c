@@ -570,7 +570,9 @@ static void net_dhcp_one(netdev_t *d, int can_sleep)
     if (!d || !d->poll || (d->ip >> 24) == 127) return;   /* skip loopback */
 
     uint32_t dns = 0;
-    if (dhcp_configure(d, &dns, can_sleep) == 0) {
+    if (d->static_ip) {
+        /* an address root gave is kept: Linux has no DHCP of its own either */
+    } else if (dhcp_configure(d, &dns, can_sleep) == 0) {
         route4_sync_dev(d);   /* new lease: its subnet and gateway */
         /* Renew halfway: a router that reassigns an expired address cuts the
          * machine off while its own view of the network still looks fine. */
