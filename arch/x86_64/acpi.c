@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <asm/cpuid.h>
 #include <uapi/types.h>
 #include <kernel/kprintf.h>
 #include <kernel/lib/string.h>
@@ -321,8 +322,9 @@ static uint64_t kvm_clock_mult(void)
 
 void tsc_calibrate(void)
 {
-	uint32_t a, d;
-	__asm__ volatile("cpuid" : "=a"(a), "=d"(d) : "a"(0x80000007U) : "ebx", "ecx");
+	uint32_t r[4];
+	x86_cpuid(0x80000007U, 0, r);
+	uint32_t d = r[3];
 	if (!(d & (1U << 8)) && hpet_base) {
 		uint64_t m = kvm_clock_mult();
 		if (m) {

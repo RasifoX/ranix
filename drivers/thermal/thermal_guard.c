@@ -25,6 +25,7 @@
  * (QEMU sets the hypervisor bit: no MSR reads there), and when the firmware has
  * locked 0x610 (then it only reports).
  */
+#include <asm/cpuid.h>
 #include <kernel/vfs.h>
 #include <kernel/mm/heap.h>
 #include <kernel/lib/string.h>
@@ -81,7 +82,9 @@ static void wrmsr_(uint32_t m, uint64_t v)
 }
 static void cpuid_(uint32_t leaf, uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d)
 {
-	__asm__ volatile("cpuid" : "=a"(*a), "=b"(*b), "=c"(*c), "=d"(*d) : "a"(leaf), "c"(0));
+	uint32_t r[4];
+	x86_cpuid(leaf, 0, r);
+	*a = r[0]; *b = r[1]; *c = r[2]; *d = r[3];
 }
 
 static uint32_t mw_to_units(uint32_t mw) { return (uint32_t)(((uint64_t)mw << T.unit_mw_shift) / 1000); }

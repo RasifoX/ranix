@@ -4,6 +4,7 @@
  */
 /* /sys hwdiag's CPU lines on x86_64: the digital thermal sensor and power-limit
  * logs (Intel MSRs), RAPL energy counters, and the board's power supplies. */
+#include <asm/cpuid.h>
 #include <kernel/hwdiag.h>
 #include <kernel/power_supply.h>
 #include <kernel/extable.h>
@@ -25,8 +26,7 @@ static void supply_line(hw_out_t *o)
 
 static void cpuid4(uint32_t leaf, uint32_t r[4])
 {
-	__asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3])
-	                 : "a"(leaf), "c"(0));
+	x86_cpuid(leaf, 0, r);
 }
 
 /* rdmsr that returns -1 instead of panicking when the MSR does not exist. */

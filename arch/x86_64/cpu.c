@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <asm/cpuid.h>
 #include <kernel/hal.h>
 #include <kernel/extable.h>
 #include <kernel/kprintf.h>
@@ -181,8 +182,9 @@ void arch_pat_init(void)
  * threads 64%. Asks for the full range, leaning to performance as Linux does. */
 void arch_hwp_init(void)
 {
-	uint32_t a;
-	__asm__ volatile("cpuid" : "=a"(a) : "a"(6) : "ebx", "ecx", "edx");
+	uint32_t r6[4];
+	x86_cpuid(6, 0, r6);
+	uint32_t a = r6[0];
 	if (!(a & (1U << 7)))
 		return;
 	__asm__ volatile("wrmsr" :: "c"(0x770U), "a"(1U), "d"(0U));
@@ -238,9 +240,9 @@ void arch_cpu_init(void)
 	 * paths still touch user buffers directly (some via copy_*_user, some via raw
 	 * memcpy), so enabling it needs every fop funnelled through the uaccess
 	 * helpers first. */
-	uint32_t ebx7;
-	__asm__ volatile("movl $7, %%eax\n\txorl %%ecx, %%ecx\n\tcpuid\n"
-		: "=b"(ebx7) :: "eax", "ecx", "edx");
+	uint32_t r7[4];
+	x86_cpuid(7, 0, r7);
+	uint32_t ebx7 = r7[1];
 	if (ebx7 & (1U << 7)) cr4_val |= (1ULL << 20);   /* SMEP */
 	/* AVX. Software that reads CPUID without asking the OS (libopus does) runs
 	 * ymm code regardless, and video and crypto want it anyway. The upper halves
@@ -292,11 +294,11 @@ static int has_rdseed = -1, has_rdrand = -1;
 int arch_hw_random64(uint64_t *out)
 {
 	if (has_rdseed < 0) {
-		uint32_t a, b, c, d;
-		__asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
-		has_rdrand = (c >> 30) & 1;
-		__asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(7), "c"(0));
-		has_rdseed = (b >> 18) & 1;
+		uint32_t r[4];
+		x86_cpuid(1, 0, r);
+		has_rdrand = (r[2] >> 30) & 1;
+		x86_cpuid(7, 0, r);
+		has_rdseed = (r[1] >> 18) & 1;
 	}
 	for (int i = 0; has_rdseed && i < 64; i++) {
 		uint64_t v; uint8_t ok;
@@ -426,9 +428,9 @@ void arch_dcache_wb_range(void *p, size_t len)
 {
 	static int has_clflushopt = -1;
 	if (has_clflushopt < 0) {
-		uint32_t a = 7, b, c = 0, d;
-		__asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
-		has_clflushopt = (b >> 23) & 1;
+		uint32_t r[4];
+		x86_cpuid(7, 0, r);
+		has_clflushopt = (r[1] >> 23) & 1;
 	}
 	uint8_t *q = (uint8_t *)((uintptr_t)p & ~63UL), *end = (uint8_t *)p + len;
 	__asm__ volatile("mfence" ::: "memory");
