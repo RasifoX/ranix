@@ -1926,7 +1926,7 @@ static long sys_sendmsg(int fd, const void *umsg, int flags)
                 process_t *p = task_current();
                 void *files[SKB_SCM_MAX]; int nf = 0;
                 for (int i = 0; i < nfd; i++) {
-                    vfs_file_t *vf = fget(p->fds, cfds[i]);   /* atomic in-flight ref under the table lock */
+                    vfs_file_t *vf = fget_raw(p->fds, cfds[i]);   /* atomic in-flight ref; O_PATH passes too */
                     if (!vf) { for (int j = 0; j < nf; j++) vfs_file_put(files[j]); return -EBADF; }
                     files[nf++] = vf;
                 }

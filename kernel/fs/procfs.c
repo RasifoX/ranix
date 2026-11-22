@@ -1334,7 +1334,7 @@ static int procfs_fdlink_readlink(vfs_inode_t *in, char *buf, size_t sz)
 	fd_table_t *fds = self ? task_current()->fds : proc_get_fds((pid_t)pr->pid);
 	if (!fds) return -1;
 	int ret = -1;
-	vfs_file_t *f = fget(fds, pr->fd_n);   /* pin the file across the deref */
+	vfs_file_t *f = fget_raw(fds, pr->fd_n);   /* pin the file across the deref */
 	if (f) {
 		if (f->inode) {
 			/* a file with no path, named as Linux names it */
@@ -1371,7 +1371,7 @@ static vfs_file_t *procfs_fdlink_file(vfs_inode_t *in)
 	int self = (pr->pid == 0);
 	fd_table_t *fds = self ? task_current()->fds : proc_get_fds((pid_t)pr->pid);
 	if (!fds) return NULL;
-	vfs_file_t *f = fget(fds, pr->fd_n);
+	vfs_file_t *f = fget_raw(fds, pr->fd_n);
 	if (!self) fd_table_put(fds);
 	return f;
 }
@@ -1418,7 +1418,7 @@ static vfs_inode_t *procfs_fddir_lookup(vfs_inode_t *dir, const char *name)
 	int self = (pid == 0);
 	fd_table_t *fds = self ? task_current()->fds : proc_get_fds((pid_t)pid);
 	if (!fds) return NULL;
-	vfs_inode_t *ret = fd_get(fds, fd_n) ? procfs_fdlink_inode(pid, fd_n) : NULL;
+	vfs_inode_t *ret = fd_get_raw(fds, fd_n) ? procfs_fdlink_inode(pid, fd_n) : NULL;
 	if (!self) fd_table_put(fds);
 	return ret;
 }
@@ -1440,7 +1440,7 @@ static int procfs_fd_nth(fd_table_t *fds, uint32_t idx)
 {
 	uint32_t found = 0;
 	for (int i = 0; i < fds->cap; i++) {
-		if (!fd_get(fds, i)) continue;
+		if (!fd_get_raw(fds, i)) continue;
 		if (found++ == idx) return i;
 	}
 	return -1;
@@ -1556,7 +1556,7 @@ static int procfs_fdinfo_format(int pid, int fd_n, char *b)
 {
 	fd_table_t *fds = procfs_fds_get(pid);
 	if (!fds) return -1;
-	vfs_file_t *f = fget(fds, fd_n);   /* pin the file across the deref */
+	vfs_file_t *f = fget_raw(fds, fd_n);   /* pin the file across the deref */
 	unsigned flags = f ? (unsigned)f->flags : 0;
 	if (f && fd_is_cloexec(fds, fd_n)) flags |= 02000000;   /* O_CLOEXEC, as Linux shows it */
 	procfs_fds_put(pid, fds);
@@ -1619,7 +1619,7 @@ static vfs_inode_t *procfs_fdinfodir_lookup(vfs_inode_t *dir, const char *name)
 	if (*s) return NULL;
 	fd_table_t *fds = procfs_fds_get(pid);
 	if (!fds) return NULL;
-	vfs_inode_t *ret = fd_get(fds, fd_n) ? procfs_fdinfo_inode(pid, fd_n) : NULL;
+	vfs_inode_t *ret = fd_get_raw(fds, fd_n) ? procfs_fdinfo_inode(pid, fd_n) : NULL;
 	procfs_fds_put(pid, fds);
 	return ret;
 }

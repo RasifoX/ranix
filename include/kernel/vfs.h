@@ -67,6 +67,9 @@
 #ifndef O_CLOEXEC
 #define O_CLOEXEC   0x80000
 #endif
+#ifndef O_PATH
+#define O_PATH      0x200000   /* 010000000: names a file, opens nothing (same on every Linux ABI) */
+#endif
 
 /* *at() flags — arch-generic in the Linux uapi (asm-generic/fcntl.h) */
 #define AT_FDCWD            (-100)
@@ -461,8 +464,15 @@ int         fd_alloc(fd_table_t *t, vfs_file_t *f);
 int         fd_alloc_at(fd_table_t *t, vfs_file_t *f, int fd);
 int         fd_alloc_from(fd_table_t *t, vfs_file_t *f, int start);
 void        fd_free(fd_table_t *t, int fd);
+/* fd_get and fget refuse an O_PATH descriptor (NULL, so the caller says EBADF),
+ * as Linux's fdget does: reading, writing, mapping, listing, locking and
+ * ioctl go through them. The _raw forms take O_PATH too, for what Linux allows
+ * on one: fstat(at)/statx, fstatfs, fchdir, dup, fcntl's descriptor commands,
+ * the directory of an *at call, execveat, /proc/<pid>/fd, SCM_RIGHTS, kcmp. */
 vfs_file_t *fd_get(fd_table_t *t, int fd);
 vfs_file_t *fget(fd_table_t *t, int fd);   /* fd_get + take a reference; release with fput */
+vfs_file_t *fd_get_raw(fd_table_t *t, int fd);
+vfs_file_t *fget_raw(fd_table_t *t, int fd);
 vfs_file_t *vfs_file_reopen(vfs_file_t *of, int flags);   /* a new description of of's file; fput */
 void        fput(vfs_file_t *f);           /* drop a fget reference (frees the file at refcount 0) */
 vfs_file_t *fd_remove(fd_table_t *t, int fd); /* atomically detach fd; caller fputs the result */

@@ -2398,13 +2398,19 @@ void fd_free(fd_table_t *t, int fd)
 	spin_unlock_irq(&t->lock, fl);
 }
 
-vfs_file_t *fd_get(fd_table_t *t, int fd)
+vfs_file_t *fd_get_raw(fd_table_t *t, int fd)
 {
 	if (!t || fd < 0 || fd >= t->cap) return NULL;
 	uint64_t fl = spin_lock_irq(&t->lock);
 	vfs_file_t *f = BM_TST(t->open_bm, fd) ? t->files[fd] : NULL;
 	spin_unlock_irq(&t->lock, fl);
 	return f;
+}
+
+vfs_file_t *fd_get(fd_table_t *t, int fd)
+{
+	vfs_file_t *f = fd_get_raw(t, fd);
+	return f && (f->flags & O_PATH) ? NULL : f;
 }
 
 /* Drop a file reference; the last one tears the file down. Canonical teardown
@@ -2415,9 +2421,11 @@ void fput(vfs_file_t *f)
 	if (atomic_sub_fetch32((volatile uint32_t *)&f->refcount, 1) != 0) return;
 	vfs_flock_release(f);
 	vfs_posix_drop_ofd(f);
-	notify_file(f, (f->flags & 3) != 0 ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE);
-	if (f->inode && f->inode->fops && f->inode->fops->close)
-		f->inode->fops->close(f);
+	if (!(f->flags & O_PATH)) {         /* an O_PATH file was never opened */
+		notify_file(f, (f->flags & 3) != 0 ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE);
+		if (f->inode && f->inode->fops && f->inode->fops->close)
+			f->inode->fops->close(f);
+	}
 	if (vfs_inode_drop_open(f->inode))
 		vfs_inode_free(f->inode);
 	file_free(f);
@@ -2455,13 +2463,20 @@ vfs_file_t *vfs_file_reopen(vfs_file_t *of, int flags)
 
 /* fd_get + take a reference, atomically under the table lock, so a sibling
  * close() can't free the file while a blocking read/write holds it. */
-vfs_file_t *fget(fd_table_t *t, int fd)
+vfs_file_t *fget_raw(fd_table_t *t, int fd)
 {
 	if (!t) return NULL;
 	uint64_t fl = spin_lock_irq(&t->lock);
 	vfs_file_t *f = (fd >= 0 && fd < t->cap && BM_TST(t->open_bm, fd)) ? t->files[fd] : NULL;
 	if (f) atomic_fetch_add32((volatile uint32_t *)&f->refcount, 1);
 	spin_unlock_irq(&t->lock, fl);
+	return f;
+}
+
+vfs_file_t *fget(fd_table_t *t, int fd)
+{
+	vfs_file_t *f = fget_raw(t, fd);
+	if (f && (f->flags & O_PATH)) { fput(f); return NULL; }
 	return f;
 }
 
@@ -2557,6 +2572,39 @@ static int last_is_fdlink(const char *path)
 	return r;
 }
 
+/* The inode path's last name is, the name itself rather than where a link
+ * there points: O_PATH | O_NOFOLLOW opens a symlink as itself (Linux). NULL
+ * when the parent or the name is missing or the parent cannot be searched. */
+static vfs_inode_t *lookup_last_nofollow(const char *path)
+{
+	const char *fname;
+	char *pp = vfs_parent_alloc(path, &fname);
+	if (!pp) return NULL;
+	if (!fname[0] || (fname[0] == '.' && (!fname[1] || (fname[1] == '.' && !fname[2])))) {
+		kfree(pp);
+		return NULL;
+	}
+	vfs_dentry_t *parent = vfs_dentry_resolve(pp);
+	vfs_inode_t *pin = parent ? parent->inode : NULL;
+	kfree(pp);
+	if (!pin) return NULL;
+	vfs_inode_t *in = NULL;
+	if (S_ISDIR(pin->mode) && pin->iops && pin->iops->lookup && vfs_may_search(pin))
+		in = pin->iops->lookup(pin, fname);
+	if (!pin->cached) vfs_inode_free(pin);
+	return in;
+}
+
+/* O_PATH | O_NOFOLLOW on a symlink: the link's own inode, else NULL */
+static vfs_inode_t *opath_link(const char *path, int flags)
+{
+	if ((flags & (O_PATH | O_NOFOLLOW)) != (O_PATH | O_NOFOLLOW)) return NULL;
+	vfs_inode_t *li = lookup_last_nofollow(path);
+	if (li && S_ISLNK(li->mode)) return li;
+	if (li && !li->cached) vfs_inode_free(li);
+	return NULL;
+}
+
 /* O_CREAT of a name the walk did not find: make it in its parent directory.
  * 0 with *dp and *inp set; 1 when someone made it meanwhile (the caller walks
  * again, once); else -errno. */
@@ -2629,11 +2677,22 @@ static int vfs_open_fds_rp(fd_table_t *fds, uid_t uid, gid_t gid, mode_t umask,
 	vfs_inode_t  *inode = NULL;
 	walk_mnts_t ms;
 	int raced = 0;
+	/* O_PATH names a file and opens nothing: the other flags do not apply */
+	int opath = (flags & O_PATH) != 0;
+	if (opath) flags &= O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+	vfs_inode_t *as_link = opath_link(path, flags);
 again:;
 	/* the one walk gives the mount's flags too (a missing name: those of the
 	 * directory it would be made in) */
 	unsigned long mflags = 0;
-	vfs_dentry_t *d = resolve_walk_ms(path, &mflags, rp, &ms);
+	vfs_dentry_t *d = as_link ? NULL : resolve_walk_ms(path, &mflags, rp, &ms);
+	if (as_link) {
+		inode = as_link;
+		if (flags & O_DIRECTORY) { if (!inode->cached) vfs_inode_free(inode); return -ENOTDIR; }
+		memset(&ms, 0, sizeof ms);
+		rp = NULL;                          /* the link's own name, not where it points */
+		goto make_file;
+	}
 	if (mflags & MS_RDONLY) {
 		int acc = flags & 3;
 		if (acc == O_WRONLY || acc == O_RDWR || (flags & (O_CREAT | O_TRUNC))) {
@@ -2643,7 +2702,7 @@ again:;
 	}
 
 	if (!d) {
-		if (!(flags & O_CREAT)) return -ENOENT;
+		if (!(flags & O_CREAT) || opath) return -ENOENT;
 		/* /proc/self/fd/N whose file has no name left (unlinked, renamed): Linux
 		 * follows the magic link to the open file and creates nothing. The
 		 * caller (sys_open's reopen on ENOENT) opens it, with its own checks */
@@ -2663,6 +2722,7 @@ again:;
 		if ((flags & O_CREAT) && (flags & O_EXCL)) return -EEXIST;
 		inode = d->inode;
 		if (!inode) return -ENOENT; /* negative dentry — no backing inode, ENOENT */
+		if (opath) goto checked;            /* no access is asked for: nothing to check */
 		if (flags & O_NOFOLLOW) {
 			/* note: vfs_lstat re-resolves and may mutate the dentry tree, so
 			 * cache inode above before calling it. */
@@ -2683,32 +2743,34 @@ again:;
 		int pr = vfs_check_perm(inode, accmode, uid, gid);
 		if (pr) return pr;
 	}
+checked:
 
 	if (!inode) return -EIO;
 	if (inode->iops == &snapshot_iops) return -ENXIO;   /* names no file to open */
-	if ((mflags & MS_NODEV) && (S_ISCHR(inode->mode) || S_ISBLK(inode->mode)))
+	if (!opath && (mflags & MS_NODEV) && (S_ISCHR(inode->mode) || S_ISBLK(inode->mode)))
 		return -EACCES;
 	if ((flags & O_DIRECTORY) && !S_ISDIR(inode->mode)) return -ENOTDIR;
-	if (!inode->fops && !S_ISDIR(inode->mode)) return -ENXIO;
+	if (!opath && !inode->fops && !S_ISDIR(inode->mode)) return -ENXIO;
+make_file:;
 
 	vfs_file_t *f = kmalloc(sizeof(*f));
 	if (!f) return -ENOMEM;
 	memset(f, 0, sizeof(*f));
 	f->inode    = inode;
 	f->flags    = flags & ~O_CLOEXEC; /* cloexec is per-fd, stored in fd_table */
-	f->mnt_flags = mflags | (vfs_dentry_readonly(d) ? MS_RDONLY : 0);
+	f->mnt_flags = mflags | (d && vfs_dentry_readonly(d) ? MS_RDONLY : 0);
 	f->refcount = 0; /* incremented by fd_alloc */
-	f->bdev     = dentry_bdev_get(d);
-	f->sdev     = dentry_sdev(d);
+	f->bdev     = d ? dentry_bdev_get(d) : NULL;
+	f->sdev     = d ? dentry_sdev(d) : 0;
 	file_set_path(f, path, rp);
-	if (S_ISDIR(inode->mode)) f->at = dirpos_new(d, &ms);
+	if (d && S_ISDIR(inode->mode)) f->at = dirpos_new(d, &ms);
 	f->opened_root = ms.start;
 
 	/* held from here; only an open that may block for good (FIFO, device) leaves the walk */
 	atomic_fetch_add32((volatile uint32_t *)&inode->open_refs, 1);
 	if (!S_ISREG(inode->mode) && !S_ISDIR(inode->mode)) vfs_walk_done(task_current());
 
-	int orc = (inode->fops && inode->fops->open) ? inode->fops->open(inode, f, flags) : 0;
+	int orc = (!opath && inode->fops && inode->fops->open) ? inode->fops->open(inode, f, flags) : 0;
 	if (orc != 0) {
 		vfs_inode_drop_open(inode);
 		file_free(f);
@@ -2718,13 +2780,13 @@ again:;
 	int fd = fd_alloc(fds, f);
 	if (fd < 0) {
 		/* open ran, so its state (a pty pair, a fifo end) needs close */
-		if (inode->fops && inode->fops->close) inode->fops->close(f);
+		if (!opath && inode->fops && inode->fops->close) inode->fops->close(f);
 		vfs_inode_drop_open(inode);
 		file_free(f);
 		return fd;
 	}
 	if (flags & O_CLOEXEC) BM_SET(fds->cloexec, fd);
-	notify_file(f, IN_OPEN);
+	if (!opath) notify_file(f, IN_OPEN);
 	return fd;
 }
 
@@ -2892,9 +2954,11 @@ void vfs_file_put(vfs_file_t *f)
 	if (atomic_sub_fetch32((volatile uint32_t *)&f->refcount, 1) == 0) {
 		vfs_flock_release(f);
 		vfs_posix_drop_ofd(f);
-		notify_file(f, (f->flags & 3) != 0 ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE);
-		if (f->inode && f->inode->fops && f->inode->fops->close)
-			f->inode->fops->close(f);
+		if (!(f->flags & O_PATH)) {     /* an O_PATH file was never opened */
+			notify_file(f, (f->flags & 3) != 0 ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE);
+			if (f->inode && f->inode->fops && f->inode->fops->close)
+				f->inode->fops->close(f);
+		}
 		if (vfs_inode_drop_open(f->inode))
 			vfs_inode_free(f->inode);
 		file_free(f);

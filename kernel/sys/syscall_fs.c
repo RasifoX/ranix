@@ -30,7 +30,7 @@ static void path_trim_trailing_slash(char *p)
  * cache keeps no position. *top: as vfs_file_dirpath. */
 static int dirfd_base(process_t *p, int dirfd, char *base, vfs_dentry_t **top)
 {
-	vfs_file_t *f = (p && p->fds) ? fget(p->fds, dirfd) : NULL;
+	vfs_file_t *f = (p && p->fds) ? fget_raw(p->fds, dirfd) : NULL;
 	int r = 0;
 	*top = NULL;
 	if (!f) return -EBADF;
@@ -247,7 +247,7 @@ static long proc_fd_stat(const char *kp, linux_stat_t *st)
 	int n = 0;
 	if (*p < '0' || *p > '9') return -ENOENT;
 	while (*p >= '0' && *p <= '9') n = n * 10 + (*p++ - '0');
-	if (*p || !fd_get(cur->fds, n)) return -ENOENT;
+	if (*p || !fd_get_raw(cur->fds, n)) return -ENOENT;
 	return sys_fstat(n, st);
 }
 
@@ -337,7 +337,7 @@ static long access_fd(int fd, int mode, int flags)
 		fs_path_put(cwd);
 		if (r) return -ENOENT;
 	} else {
-		vfs_file_t *f = fget(p->fds, fd);
+		vfs_file_t *f = fget_raw(p->fds, fd);
 		if (!f) return -EBADF;
 		vs.mode = f->inode->mode;
 		vs.uid  = f->inode->uid;
@@ -476,7 +476,7 @@ static long sys_getdents64(int fd, void *buf, size_t bufsize)
 static long sys_dup(int oldfd)
 {
 	process_t  *p = task_current();
-	vfs_file_t *f = fget(p->fds, oldfd);
+	vfs_file_t *f = fget_raw(p->fds, oldfd);
 	if (!f) return -EBADF;
 	int newfd = fd_alloc(p->fds, f);
 	fput(f);
@@ -489,11 +489,11 @@ static long sys_dup2(int oldfd, int newfd)
 {
 	if (newfd < 0) return -EBADF;
 	process_t *p = task_current();
-	vfs_file_t *src = p->fds ? fget(p->fds, oldfd) : NULL;
+	vfs_file_t *src = p->fds ? fget_raw(p->fds, oldfd) : NULL;
 	if (!src) return -EBADF;
 	if (oldfd == newfd) { fput(src); return newfd; }
 	if (newfd >= p->fds->rlim_nofile) { fput(src); return -EBADF; }
-	if (fd_get(p->fds, newfd)) vfs_close(newfd);
+	if (fd_get_raw(p->fds, newfd)) vfs_close(newfd);
 	int r = fd_alloc_at(p->fds, src, newfd);
 	fput(src);
 	if (r < 0) return -EMFILE;
@@ -692,12 +692,18 @@ static long fcntl_lease(int fd, int cmd, uint64_t arg)
 static long sys_fcntl(int fd, int cmd, uint64_t arg)
 {
 	process_t  *p = task_current();
+	/* on an O_PATH descriptor only the descriptor commands work (Linux) */
+	if (cmd != F_DUPFD && cmd != F_DUPFD_CLOEXEC && cmd != F_GETFD && cmd != F_SETFD &&
+	    cmd != F_GETFL) {
+		vfs_file_t *pf = fd_get_raw(p->fds, fd);
+		if (pf && (pf->flags & O_PATH)) return -EBADF;
+	}
 	switch (cmd) {
 	case F_DUPFD:
 	case F_DUPFD_CLOEXEC: {
 		/* dup to first fd >= arg */
 		if ((int)arg < 0) return -EINVAL;
-		vfs_file_t *f = fget(p->fds, fd);
+		vfs_file_t *f = fget_raw(p->fds, fd);
 		if (!f) return -EBADF;
 		int nfd = fd_alloc_from(p->fds, f, (int)arg);
 		fput(f);
@@ -706,21 +712,21 @@ static long sys_fcntl(int fd, int cmd, uint64_t arg)
 		return nfd;
 	}
 	case F_GETFD: {
-		vfs_file_t *f = fd_get(p->fds, fd);
+		vfs_file_t *f = fd_get_raw(p->fds, fd);
 		if (!f) return -EBADF;
 		return fd_is_cloexec(p->fds, fd) ? FD_CLOEXEC : 0;
 	}
 	case F_SETFD: {
-		if (!fd_get(p->fds, fd)) return -EBADF;
+		if (!fd_get_raw(p->fds, fd)) return -EBADF;
 		fd_set_cloexec(p->fds, fd, !!(arg & FD_CLOEXEC));
 		return 0;
 	}
 	case F_GETFL: {
-		vfs_file_t *f = fd_get(p->fds, fd);
+		vfs_file_t *f = fd_get_raw(p->fds, fd);
 		return f ? (long)f->flags : -9;
 	}
 	case F_SETFL: {
-		vfs_file_t *f = fd_get(p->fds, fd);
+		vfs_file_t *f = fd_get_raw(p->fds, fd);
 		if (!f) return -EBADF;
 		/* the access mode is fixed at open: pipe_close keys off it to tell a
 		 * reader from a writer */
@@ -735,7 +741,7 @@ static long sys_fcntl(int fd, int cmd, uint64_t arg)
 	case F_OFD_GETLK: case F_OFD_SETLK: case F_OFD_SETLKW: {
 		/* pinned: F_SETLKW sleeps, and a sibling close() must not free the
 		 * file under it (an OFD lock taken after that would outlive it) */
-		vfs_file_t *f = fget(p->fds, fd);
+		vfs_file_t *f = fget_raw(p->fds, fd);
 		if (!f) return -EBADF;
 		long r = fcntl_lock(f, cmd, arg);
 		fput(f);
@@ -747,7 +753,7 @@ static long sys_fcntl(int fd, int cmd, uint64_t arg)
 	case F_SETLEASE: case F_GETLEASE:
 		return fcntl_lease(fd, cmd, arg);
 	case F_GETPIPE_SZ: case F_SETPIPE_SZ: {
-		vfs_file_t *f = fget(p->fds, fd);
+		vfs_file_t *f = fget_raw(p->fds, fd);
 		if (!f) return -EBADF;
 		long r = pipe_fcntl_size(f, cmd == F_SETPIPE_SZ, arg);
 		fput(f);
@@ -756,7 +762,7 @@ static long sys_fcntl(int fd, int cmd, uint64_t arg)
 	/* Not here, and saying so: a success that does nothing would let a caller
 	 * believe it is notified (F_NOTIFY, dnotify) or that a memfd is sealed. */
 	case F_NOTIFY: case F_ADD_SEALS: case F_GET_SEALS:
-	default: return fd_get(p->fds, fd) ? -22 : -9;
+	default: return fd_get_raw(p->fds, fd) ? -22 : -9;
 	}
 }
 

@@ -1033,7 +1033,7 @@ void syscall_handle(arch_context_t *ctx)
 	int sec_skip = syscall_gate(task_current(), CTX_SYSCALL_IP(ctx), n, sargs, &ret);
 
 	vfs_file_t *fd0_pin = (!sec_skip && syscall_takes_fd0(n))
-	                    ? fget(task_current()->fds, (int)arg0) : NULL;
+	                    ? fget_raw(task_current()->fds, (int)arg0) : NULL;
 
 	if (!sec_skip && n == SYS_ARCH_RT_SIGRETURN) {
 		/* returns directly (no ret value), but must still clear in_syscall or

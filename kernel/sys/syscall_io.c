@@ -913,7 +913,7 @@ static long proc_fd_reopen(const char *kp, int flags)
 	while (*p >= '0' && *p <= '9') n = n * 10 + (*p++ - '0');
 	if (*p) return -ENOENT;
 	/* pinned: a sibling thread's close must not free it (and its inode) under us */
-	vfs_file_t *of = fget(cur->fds, n);
+	vfs_file_t *of = fget_raw(cur->fds, n);
 	if (!of) return -ENOENT;
 	if (!of->inode || !S_ISREG(of->inode->mode)) { fput(of); return -ENOENT; }
 	int deny = reopen_check(of, flags);
@@ -984,7 +984,7 @@ static long sys_close_range(unsigned int first, unsigned int last, unsigned int 
 	unsigned int hi  = (last >= cap) ? (cap ? cap - 1 : 0) : last;
 	for (unsigned int fd = first; fd < cap && fd <= hi; fd++) {
 		if (flags & 4u) {                       /* CLOSE_RANGE_CLOEXEC */
-			if (fd_get(p->fds, (int)fd)) fd_set_cloexec(p->fds, (int)fd, 1);
+			if (fd_get_raw(p->fds, (int)fd)) fd_set_cloexec(p->fds, (int)fd, 1);
 		} else {
 			vfs_close((int)fd);                 /* already-closed fds return -1, ignored */
 		}
@@ -1000,7 +1000,7 @@ static long sys_lseek(int fd, off_t off, int whence)
 static long sys_fstat(int fd, linux_stat_t *st)
 {
 	process_t  *p = task_current();
-	vfs_file_t *f = fget(p->fds, fd);
+	vfs_file_t *f = fget_raw(p->fds, fd);
 	if (!f) return -EBADF;
 	linux_stat_t ks;
 	memset(&ks, 0, sizeof(ks));

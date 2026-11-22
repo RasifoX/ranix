@@ -1218,7 +1218,7 @@ static long sys_kcmp(pid_t pid1, pid_t pid2, int type, unsigned long idx1, unsig
 	const void *x, *y;
 	switch (type) {
 	case 0: {                                   /* KCMP_FILE */
-		vfs_file_t *fa = fget(a->fds, (int)idx1), *fb = fget(b->fds, (int)idx2);
+		vfs_file_t *fa = fget_raw(a->fds, (int)idx1), *fb = fget_raw(b->fds, (int)idx2);
 		x = fa; y = fb;
 		if (fa) fput(fa);
 		if (fb) fput(fb);
@@ -1286,7 +1286,7 @@ static long sys_execveat(int dirfd, const char *path, char * const argv[],
 	char *kp = kmalloc(PATH_MAX);
 	if (!kp) return -ENOMEM;
 	if ((flags & AT_EMPTY_PATH) && !first) {
-		vfs_file_t *f = fget(task_current()->fds, dirfd);
+		vfs_file_t *f = fget_raw(task_current()->fds, dirfd);
 		if (!f) { kfree(kp); return -EBADF; }
 		if (!f->path[0]) { fput(f); kfree(kp); return -EBADF; }
 		memcpy(kp, f->path, strlen(f->path) + 1);
@@ -1585,7 +1585,7 @@ static int exec_scrub_env(char **kenvp, int envc)
 static void exec_real_path(process_t *p, int fd, char exe_real[PROC_NAME_MAX])
 {
 	exe_real[0] = '\0';
-	vfs_file_t *ef = fd_get(p->fds, fd);
+	vfs_file_t *ef = fd_get_raw(p->fds, fd);
 	const char *rp = ef ? (ef->lpath ? ef->lpath : ef->path) : NULL;
 	size_t rl = rp ? strlen(rp) : 0;
 	if (rp && rp[0] == '/' && rl < PROC_NAME_MAX)

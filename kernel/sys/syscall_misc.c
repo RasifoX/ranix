@@ -96,7 +96,7 @@ static long sys_fstatfs(int fd, kernel_statfs_t *buf)
 {
 	if (!access_ok(buf, sizeof(*buf))) return -EFAULT;
 	const char *fs = "ramfs";
-	vfs_file_t *f = fget(task_current()->fds, fd);
+	vfs_file_t *f = fget_raw(task_current()->fds, fd);
 	if (!f) return -EBADF;
 	if (f->path[0] == '/') fs = vfs_path_fstype(f->path);
 	kernel_statfs_t st;
@@ -514,7 +514,7 @@ static long sys_fchdir(int fd)
 {
 	process_t *p = task_current();
 	if (!p->fds) return -EBADF;
-	vfs_file_t *f = fd_get(p->fds, fd);
+	vfs_file_t *f = fd_get_raw(p->fds, fd);
 	if (!f) return -EBADF;
 	if (!f->inode || (f->inode->mode & 0xF000) != 0x4000) return -ENOTDIR;
 	if (vfs_may_enter(f->inode)) return -EACCES;   /* as chdir() */
@@ -1841,7 +1841,7 @@ static long sys_statx(int dirfd, const char *path, int flags, unsigned int mask,
 		char tmp[2];
 		if (strncpy_from_user(tmp, path, 2) >= 0 && tmp[0] == '\0') {
 			process_t *p = task_current();
-			vfs_file_t *f = (p && p->fds) ? fd_get(p->fds, dirfd) : NULL;
+			vfs_file_t *f = (p && p->fds) ? fd_get_raw(p->fds, dirfd) : NULL;
 			if (!f || !f->inode) return -EBADF;
 			memset(&ks, 0, sizeof(ks));
 			ks.ino = f->inode->ino; ks.mode = f->inode->mode;
