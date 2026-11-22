@@ -66,12 +66,15 @@ void board_secondary_irq_init(void)
 #include <drivers/gpu/nvidia/nv_probe.h>
 #include <kernel/sleep.h>
 
+void ata_init(void);
+
 void board_drivers_register(void)
 {
 	uart16550_register();
 	pit_register();
 	virtio_blk_init();
 	ahci_init();
+	ata_init();                /* IDE-mode controllers (ICH/PIIX), read-only */
 	xhci_init();
 	nvme_init();
 	virtio_net_pci_init();
