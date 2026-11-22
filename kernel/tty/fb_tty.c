@@ -22,7 +22,13 @@ static u32 _scale = 1;
 #define FONT_W  (GLYPH_W * _scale)
 #define FONT_H  (GLYPH_H * _scale)
 
+/* _fb is what the console draws into: the real framebuffer when it has 32-bit
+ * pixels, otherwise a 32-bit view (_virt) whose rows are converted to the
+ * screen's 24- or 16-bit pixels (_hw) as they are copied out. Old VBE BIOSes
+ * (Intel G31 and the like) often offer only 24-bit modes. */
 static fb_info_t *_fb;
+static fb_info_t *_hw;
+static fb_info_t  _virt;
 static u32  _cols, _rows;
 static u32  _cur_col, _cur_row;
 static u8  *shadow;
@@ -78,11 +84,39 @@ static int _csi_n;
 static int _csi_private;
 
 
+/* one 32-bit console pixel (0xAARRGGBB in _virt's layout) as the screen wants it */
+static void hw_put(u8 *dst, u32 px)
+{
+    u32 r = (px >> 16) & 0xff, g = (px >> 8) & 0xff, b = px & 0xff;
+    if (_hw->depth == 24) {
+        u32 v = r << _hw->red_shift | g << _hw->green_shift | b << _hw->blue_shift;
+        dst[0] = (u8)v; dst[1] = (u8)(v >> 8); dst[2] = (u8)(v >> 16);
+    } else {   /* 16 (5-6-5) or 15 (5-5-5) bits */
+        u32 gb = _hw->depth == 16 ? 6 : 5;
+        u16 v = (u16)((r >> 3) << _hw->red_shift | (g >> (8 - gb)) << _hw->green_shift |
+                      (b >> 3) << _hw->blue_shift);
+        dst[0] = (u8)v; dst[1] = (u8)(v >> 8);
+    }
+}
+
+/* LOCK HELD: shadow pixels x0..x0+n of row y to the screen */
+static void hw_row(u32 y, u32 x0, u32 n, u32 invert)
+{
+    u32 bpp = (_hw->depth + 7) / 8;
+    const u32 *src = (const u32 *)(shadow + y * _fb->pitch) + x0;
+    u8 *dst = (u8 *)_hw->fb + y * _hw->pitch + x0 * bpp;
+    for (u32 x = 0; x < n; x++, dst += bpp) hw_put(dst, src[x] ^ invert);
+}
+
 /* LOCK HELD */
 static void flush_region(u32 y_start, u32 y_end)
 {
     if (y_end > _fb->height) y_end = _fb->height;
     if (y_start >= y_end) return;
+    if (_fb != _hw) {
+        for (u32 y = y_start; y < y_end; y++) hw_row(y, 0, _fb->width, 0);
+        return;
+    }
     u8 *dst = (u8 *)_fb->fb + y_start * _fb->pitch;
     u8 *src = shadow + y_start * _fb->pitch;
     memcpy(dst, src, (y_end - y_start) * _fb->pitch);
@@ -91,6 +125,7 @@ static void flush_region(u32 y_start, u32 y_end)
 /* LOCK HELD */
 static void flush_all(void)
 {
+    if (_fb != _hw) { flush_region(0, _fb->height); return; }
     memcpy(_fb->fb, shadow, _fb->height * _fb->pitch);
 }
 
@@ -101,6 +136,7 @@ static void cursor_erase_from_fb(void)
     u32 px = _cursor_fb_col * FONT_W;
     u32 py = _cursor_fb_row * FONT_H;
     for (u32 y = 0; y < FONT_H && py + y < _fb->height; y++) {
+        if (_fb != _hw) { hw_row(py + y, px, FONT_W, 0); continue; }
         u32 *dst = (u32 *)((u8 *)_fb->fb + (py + y) * _fb->pitch) + px;
         u32 *src = (u32 *)(shadow         + (py + y) * _fb->pitch) + px;
         for (u32 x = 0; x < FONT_W; x++) dst[x] = src[x];
@@ -115,6 +151,7 @@ static void cursor_draw_on_fb(void)
     u32 px = _cur_col * FONT_W;
     u32 py = _cur_row * FONT_H;
     for (u32 y = 0; y < FONT_H && py + y < _fb->height; y++) {
+        if (_fb != _hw) { hw_row(py + y, px, FONT_W, 0x00FFFFFF); continue; }
         u32 *line = (u32 *)((u8 *)_fb->fb + (py + y) * _fb->pitch) + px;
         for (u32 x = 0; x < FONT_W; x++) line[x] ^= 0x00FFFFFF;
     }
@@ -347,6 +384,15 @@ static u32 pick_scale(const fb_info_t *fb)
 
 void fb_tty_init(fb_info_t *fb)
 {
+    _hw = fb;
+    if (fb->depth != 32) {
+        _virt = *fb;
+        _virt.depth = 32;
+        _virt.pitch = fb->width * 4;
+        _virt.red_shift = 16; _virt.green_shift = 8; _virt.blue_shift = 0;
+        _virt.set_virt_offset = 0;   /* panning moves the screen's own rows */
+        fb = &_virt;
+    }
     _fb       = fb;
     _scale    = pick_scale(fb);
     _cols     = fb->width  / FONT_W;

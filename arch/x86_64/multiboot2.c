@@ -128,7 +128,7 @@ void multiboot2_parse(uint64_t ptr, uint64_t *mem_size_out)
                 _rsdp_phys = (uint64_t)(p + 8);
         } else if (tag->type == MB2_TAG_TYPE_FRAMEBUFFER) {
             mb2_fb_tag_t *fb = (mb2_fb_tag_t *)(p + 8);
-            if (fb->type == 1 && fb->bpp == 32) {
+            if (fb->type == 1 && (fb->bpp == 32 || fb->bpp == 24 || fb->bpp == 16 || fb->bpp == 15)) {
                 mb2_fb.fb          = (void *)fb->addr;
                 mb2_fb.width       = fb->width;
                 mb2_fb.height      = fb->height;
@@ -139,9 +139,13 @@ void multiboot2_parse(uint64_t ptr, uint64_t *mem_size_out)
                 mb2_fb.green_shift = fb->green_pos;
                 mb2_fb.blue_shift  = fb->blue_pos;
                 mb2_fb_valid       = 1;
-                kprintf(KERN_INFO "boot: framebuffer %dx%d at 0x%llx r=%d g=%d b=%d\n",
-                        fb->width, fb->height, (unsigned long long)fb->addr,
+                kprintf(KERN_INFO "boot: framebuffer %dx%d %d-bit at 0x%llx r=%d g=%d b=%d\n",
+                        fb->width, fb->height, fb->bpp, (unsigned long long)fb->addr,
                         fb->red_pos, fb->green_pos, fb->blue_pos);
+            } else {
+                /* fb_tty draws 32-bit pixels only: say why the screen stays dark */
+                kprintf(KERN_WARN "boot: framebuffer %dx%d type %d, %d bits per pixel: not used "
+                        "(the console takes 15, 16, 24 or 32)\n", fb->width, fb->height, fb->type, fb->bpp);
             }
         }
         p += ((uint64_t)tag->size + 7) & ~(uint64_t)7;
