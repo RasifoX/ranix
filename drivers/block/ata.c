@@ -247,6 +247,29 @@ static void probe_drive(ata_channel_t *c, int slave)
 	        (unsigned long long)(sectors >> 11), d->lba48 ? "48" : "28");
 }
 
+/* Intel ICH7 SATA in IDE mode (PCI 8086:27c0, 27c4): a "hard reset" of the
+ * channel's SATA ports by switching their enable bits in PCS (config 0x92)
+ * off and on, then up to 1 s for the drives to report present again (bits
+ * 4..7). A drive the firmware left busy comes back as after power-on. With
+ * MAP 0 the primary channel has ports 0 and 2, the secondary 1 and 3.
+ * Learned from FreeBSD sys/dev/ata/chipsets/ata-intel.c (ata_intel_reset). */
+static void ich_sata_port_reset(uint8_t b, uint8_t d, uint8_t f, int unit)
+{
+	if ((pci_read16(b, d, f, 0x90) & 0x03) != 0) return;   /* combined mode: not handled here */
+	uint16_t mask = unit == 0 ? 0x05 : 0x0A;
+	uint16_t pcs = pci_read16(b, d, f, 0x92);
+	pci_write16(b, d, f, 0x92, (uint16_t)(pcs & ~mask));
+	ata_udelay(100);
+	pci_write16(b, d, f, 0x92, (uint16_t)(pci_read16(b, d, f, 0x92) | mask));
+	uint64_t end = kernel_ticks + TIMER_HZ;
+	while (kernel_ticks < end && ((pci_read16(b, d, f, 0x92) >> 4) & mask) != (pcs >> 4 & mask))
+		ata_udelay(1000);
+	kprintf(KERN_INFO "ata: ich7 sata ports 0x%x reset, PCS 0x%04x -> 0x%04x\n", mask, pcs,
+	        pci_read16(b, d, f, 0x92));
+}
+
+static int ich_bus = -1, ich_dev, ich_fn, ich_unit;
+
 static void add_channel(uint16_t cmd, uint16_t ctl)
 {
 	for (int i = 0; i < nchannels; i++)
@@ -256,6 +279,7 @@ static void add_channel(uint16_t cmd, uint16_t ctl)
 	c->cmd = cmd;
 	c->ctl = ctl;
 	c->lock = (mutex_t)MUTEX_INIT;
+	if (ich_bus >= 0) ich_sata_port_reset((uint8_t)ich_bus, (uint8_t)ich_dev, (uint8_t)ich_fn, ich_unit);
 	uint8_t before = altstatus(c);
 	kprintf(KERN_INFO "ata: channel 0x%x: status 0x%02x at cmd+7, alt 0x%02x at 0x%x, BARs %x %x %x %x %x\n",
 	        cmd, inb((uint16_t)(cmd + REG_STATUS)), before, ctl, bar_dump[0], bar_dump[1], bar_dump[2],
@@ -301,10 +325,15 @@ void ata_init(void)
 			}
 			if (!(cmd & 1)) continue;                     /* I/O decode off: the BIOS left it unused */
 			for (int i = 0; i < 5; i++) bar_dump[i] = pci_read32(b, d, f, (uint8_t)(0x10 + 4 * i));
+			uint16_t ven = pci_read16(b, d, f, 0), did = pci_read16(b, d, f, 2);
+			int ich7 = ven == 0x8086 && (did == 0x27c0 || did == 0x27c4);
+			ich_bus = ich7 ? b : -1; ich_dev = d; ich_fn = f; ich_unit = 0;
 			if (pi & 0x01) add_channel(io_bar(b, d, f, 0), (uint16_t)(io_bar(b, d, f, 1) + 2));
 			else           add_channel(0x1F0, 0x3F6);
+			ich_unit = 1;
 			if (pi & 0x04) add_channel(io_bar(b, d, f, 2), (uint16_t)(io_bar(b, d, f, 3) + 2));
 			else           add_channel(0x170, 0x376);
+			ich_bus = -1;
 		}
 	}
 }
