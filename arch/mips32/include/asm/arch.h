@@ -68,6 +68,7 @@ int arch_mmap_flags(int f);
 
 /* sockets in MIPS's numbering (SOCK_STREAM 2, SOL_SOCKET 0xffff, SO_ 0x10xx,
  * SOCK_NONBLOCK = O_NONBLOCK) to the generic one, and SO_TYPE back (errno.c) */
+#define ARCH_SOL_SOCKET 0xffff   /* SOL_SOCKET as the user writes it (cmsg levels) */
 int  arch_sock_type(int t);
 void arch_sockopt(int *level, int *opt);
 void arch_getsockopt_result(int level, int opt, void *uval);

@@ -1830,19 +1830,24 @@ static long sys_recvfrom(int fd, void *buf, size_t len, int flags,
 
 /* sendmsg/recvmsg — vectored send/receive + SCM_RIGHTS fd-passing over AF_UNIX.
  * Plain data delegates to the tested sendto/recvfrom/read/write paths. */
+/* The user's struct msghdr: pointers and size_t lengths are the user's
+ * word size (56 bytes on a 64-bit machine, 28 on o32), as in Linux. */
 typedef struct {
     void     *msg_name;
     uint32_t  msg_namelen;
-    uint32_t  _pad;
     k_iovec  *msg_iov;
-    uint64_t  msg_iovlen;
+    size_t    msg_iovlen;
     void     *msg_control;
-    uint64_t  msg_controllen;
+    size_t    msg_controllen;
     int       msg_flags;
 } k_msghdr;
+#define MSG_NAMELEN_OFF    __builtin_offsetof(k_msghdr, msg_namelen)
+#define MSG_CONTROLLEN_OFF __builtin_offsetof(k_msghdr, msg_controllen)
+#define MSG_FLAGS_OFF      __builtin_offsetof(k_msghdr, msg_flags)
 
-typedef struct { uint64_t cmsg_len; int cmsg_level; int cmsg_type; } k_cmsghdr;
-#define SOL_SOCKET_  1
+typedef struct { size_t cmsg_len; int cmsg_level; int cmsg_type; } k_cmsghdr;
+#define CMSG_ALIGN_(n) (((n) + sizeof(size_t) - 1) & ~(sizeof(size_t) - 1))
+#define SOL_SOCKET_  ARCH_SOL_SOCKET   /* control messages carry the user's number */
 #define SCM_RIGHTS_  1
 #define MSG_CTRUNC_  8
 
@@ -1890,7 +1895,7 @@ static long sys_sendmsg(int fd, const void *umsg, int flags)
                 k_cmsghdr *c = (k_cmsghdr *)(cb + co);
                 if (c->cmsg_len < sizeof(k_cmsghdr) || c->cmsg_len > clen - co) break;
                 if (c->cmsg_level == SOL_SOCKET_ && c->cmsg_type == SCM_RIGHTS_) { ch = c; break; }
-                co += (c->cmsg_len + 7) & ~(size_t)7;
+                co += CMSG_ALIGN_(c->cmsg_len);
             }
             if (ch->cmsg_level == SOL_SOCKET_ && ch->cmsg_type == SCM_RIGHTS_ &&
                 ch->cmsg_len >= sizeof(k_cmsghdr) && (uint8_t *)ch + ch->cmsg_len <= cb + clen) {
@@ -1977,9 +1982,9 @@ static long recvmsg_netlink(socket_t *s, int fd, int flags, void *umsg, k_msghdr
         uint32_t have = m.msg_namelen < sizeof(kernel) ? m.msg_namelen : sizeof(kernel);
         uint32_t full = sizeof(kernel);
         copy_to_user(m.msg_name, &kernel, have);
-        copy_to_user((char *)umsg + 8, &full, sizeof(full)); /* msg_namelen */
+        copy_to_user((char *)umsg + MSG_NAMELEN_OFF, &full, sizeof(full)); /* msg_namelen */
     }
-    copy_to_user((char *)umsg + 48, &mflags, sizeof(mflags));
+    copy_to_user((char *)umsg + MSG_FLAGS_OFF, &mflags, sizeof(mflags));
     return r;
 }
 
@@ -1993,13 +1998,15 @@ static void recvmsg_unix_cmsg(socket_t *s, void *umsg, k_msghdr m,
      * when this socket asked with SO_PASSCRED */
     uint64_t cused = 0;
     if (s->so_passcred && have_cred && m.msg_control) {
-        struct { k_cmsghdr h; int32_t pid; uint32_t uid, gid; uint32_t pad; } cc;
-        memset(&cc, 0, sizeof(cc));
-        cc.h.cmsg_len = sizeof(k_cmsghdr) + 12;
-        cc.h.cmsg_level = SOL_SOCKET_; cc.h.cmsg_type = 2 /* SCM_CREDENTIALS */;
-        cc.pid = cr_pid; cc.uid = cr_uid; cc.gid = cr_gid;
+        /* CMSG_SPACE(sizeof(struct ucred)): 32 bytes on 64-bit, 24 on 32-bit */
+        uint8_t cc[CMSG_ALIGN_(sizeof(k_cmsghdr) + 12)];
+        k_cmsghdr h = { sizeof(k_cmsghdr) + 12, SOL_SOCKET_, 2 /* SCM_CREDENTIALS */ };
+        uint32_t cred[3] = { (uint32_t)cr_pid, cr_uid, cr_gid };
+        memset(cc, 0, sizeof(cc));
+        memcpy(cc, &h, sizeof(h));
+        memcpy(cc + sizeof(h), cred, sizeof(cred));
         if (m.msg_controllen >= sizeof(cc)) {
-            if (copy_to_user(m.msg_control, &cc, sizeof(cc)) == 0) cused = sizeof(cc);
+            if (copy_to_user(m.msg_control, cc, sizeof(cc)) == 0) cused = sizeof(cc);
         } else {
             truncated = 1;
         }
@@ -2022,13 +2029,15 @@ static void recvmsg_unix_cmsg(socket_t *s, void *umsg, k_msghdr m,
             ch->cmsg_level = SOL_SOCKET_; ch->cmsg_type = SCM_RIGHTS_;
             memcpy(cb + sizeof(k_cmsghdr), newfds, (size_t)nf * sizeof(int));
             copy_to_user((char *)m.msg_control + cused, cb, ch->cmsg_len);
-            cused += ch->cmsg_len;
+            /* Linux counts CMSG_SPACE, the padded size, up to what the buffer had */
+            size_t space = CMSG_ALIGN_(ch->cmsg_len);
+            cused += space < m.msg_controllen - cused ? space : m.msg_controllen - cused;
         }
     }
-    if (cused) copy_to_user((char *)umsg + 40, &cused, sizeof(cused));
+    if (cused) { size_t cl = (size_t)cused; copy_to_user((char *)umsg + MSG_CONTROLLEN_OFF, &cl, sizeof(cl)); }
     if (truncated || msg_trunc) {
         int fl = (truncated ? MSG_CTRUNC_ : 0) | (msg_trunc ? MSG_TRUNC_ : 0);
-        copy_to_user((char *)umsg + 48, &fl, sizeof(fl));
+        copy_to_user((char *)umsg + MSG_FLAGS_OFF, &fl, sizeof(fl));
     }
 }
 
@@ -2124,9 +2133,9 @@ static long sys_recvmsg(int fd, void *umsg, int flags)
 {
     k_msghdr m;
     if (copy_from_user(&m, umsg, sizeof(m)) != 0) return -EFAULT;
-    uint64_t zero64 = 0; int zero32 = 0;
-    if (copy_to_user((char *)umsg + 40, &zero64, sizeof(zero64)) != 0) return -EFAULT; /* msg_controllen */
-    if (copy_to_user((char *)umsg + 48, &zero32, sizeof(zero32)) != 0) return -EFAULT; /* msg_flags */
+    size_t zerolen = 0; int zero32 = 0;
+    if (copy_to_user((char *)umsg + MSG_CONTROLLEN_OFF, &zerolen, sizeof(zerolen)) != 0) return -EFAULT;
+    if (copy_to_user((char *)umsg + MSG_FLAGS_OFF, &zero32, sizeof(zero32)) != 0) return -EFAULT; /* msg_flags */
     if (m.msg_iovlen > 64) {
         socket_t *t = fd_to_sock(fd);
         if (m.msg_iovlen > 1024 || !t || t->type != SOCK_STREAM) return -EINVAL;
@@ -2156,8 +2165,8 @@ static long sys_recvmsg(int fd, void *umsg, int flags)
     uint32_t nl = m.msg_namelen;
     int mflags = 0;
     long r = do_recviov(fd, iov, m.msg_iovlen, flags, &mflags, m.msg_name, m.msg_name ? &nl : (uint32_t *)0);
-    if (r >= 0 && m.msg_name) copy_to_user((char *)umsg + 8, &nl, sizeof(nl));
-    if (r >= 0 && mflags) copy_to_user((char *)umsg + 48, &mflags, sizeof(mflags));
+    if (r >= 0 && m.msg_name) copy_to_user((char *)umsg + MSG_NAMELEN_OFF, &nl, sizeof(nl));
+    if (r >= 0 && mflags) copy_to_user((char *)umsg + MSG_FLAGS_OFF, &mflags, sizeof(mflags));
     return r;
 }
 
@@ -2636,8 +2645,9 @@ static void unix_wake_reader(socket_t *s)
 
 /* struct mmsghdr: a msghdr and how many bytes went through it. glibc's resolver
  * sends its A and AAAA queries with sendmmsg. */
-#define MMSG_SIZE    64
-#define MMSG_LEN_OFF 56
+typedef struct { k_msghdr hdr; unsigned int len; } k_mmsghdr;
+#define MMSG_SIZE    sizeof(k_mmsghdr)
+#define MMSG_LEN_OFF __builtin_offsetof(k_mmsghdr, len)
 #define UIO_MAXIOV   1024
 
 static long sys_sendmmsg(int fd, void *uvec, uint32_t vlen, int flags)

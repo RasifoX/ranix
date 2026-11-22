@@ -102,6 +102,7 @@ static inline void arch_trap_undefined(void) { __asm__ volatile("ud2"); }
 
 /* sockets: this ABI numbers socket types, SOL_SOCKET and the SO_ options as
  * the generic one does */
+#define ARCH_SOL_SOCKET                  1   /* SOL_SOCKET as the user writes it */
 #define arch_sock_type(t)                ((int)(t))
 #define arch_sockopt(lv, op)             ((void)(lv), (void)(op))
 #define arch_getsockopt_result(lv, op, u) ((void)(lv), (void)(op), (void)(u))

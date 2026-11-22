@@ -74,7 +74,7 @@ typedef struct {
     uint32_t nl_groups;
 } sockaddr_nl_t;
 
-typedef struct { void *base; uint64_t len; } k_iovec;
+typedef struct { void *base; size_t len; } k_iovec;   /* the user's struct iovec */
 
 typedef struct socket {
     int       type;         /* SOCK_STREAM / SOCK_DGRAM */

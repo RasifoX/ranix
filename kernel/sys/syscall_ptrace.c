@@ -266,7 +266,7 @@ static int ptrace_set_regs(process_t *tracee, const ptrace_regs_t *ur)
 
 static long ptrace_regset(process_t *tracee, uint64_t type, uint64_t uiov, int write)
 {
-	struct { void *base; uint64_t len; } iov;
+	struct { void *base; size_t len; } iov;   /* the user's struct iovec */
 	if (copy_from_user(&iov, (void *)uiov, sizeof(iov)) != 0) return -EFAULT;
 	if (type == NT_PRSTATUS) {
 		ptrace_regs_t ur;
