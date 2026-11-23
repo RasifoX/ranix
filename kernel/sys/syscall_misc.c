@@ -1855,8 +1855,10 @@ static long sys_statx(int dirfd, const char *path, int flags, unsigned int mask,
 	{
 		int r = resolve_path(kp, dirfd, path);
 		if (r) return r;
-		int sr = (flags & AT_SYMLINK_NOFOLLOW) ? vfs_lstat(kp, &ks) : vfs_stat(kp, &ks);
+		int slash = upath_dir_slash(path);
+		int sr = ((flags & AT_SYMLINK_NOFOLLOW) && !slash) ? vfs_lstat(kp, &ks) : vfs_stat(kp, &ks);
 		if (sr < 0) return -ENOENT;
+		if (slash && !S_ISDIR(ks.mode)) return -ENOTDIR;
 	}
 fill:;
 

@@ -19,6 +19,20 @@ static int copy_path_from_user(char *dst, const char *upath)
  * ignores trailing slashes ("a/b/" names "b"); without this a tool that appends
  * one (busybox mkdir -p, apk's dir extraction) makes the parent split see an
  * empty final component. Operates in place on a mutable kernel buffer. */
+/* Did the caller's path end in a slash? resolve_path trims it (mkdir, rename
+ * and the rest want the name), but a trailing slash also says "a directory":
+ * Linux LOOKUP_DIRECTORY makes "file/" ENOTDIR for open and stat, and
+ * open("new/", O_CREAT) EISDIR. 0 for "/" itself. */
+static int upath_dir_slash(const char *upath)
+{
+	char *b = kmalloc(PATH_MAX);
+	if (!b) return 0;
+	int n = copy_path_from_user(b, upath) ? 0 : (int)strlen(b);
+	int r = n > 1 && b[n - 1] == '/';
+	kfree(b);
+	return r;
+}
+
 static void path_trim_trailing_slash(char *p)
 {
 	int n = (int)strlen(p);
@@ -259,6 +273,7 @@ static long sys_stat_path(const char *path, linux_stat_t *st)
 	if (r) return r;
 	vfs_stat_t vs = {0};
 	if (vfs_stat(kp, &vs) != 0) return proc_fd_stat(kp, st);
+	if (!S_ISDIR(vs.mode) && upath_dir_slash(path)) return -ENOTDIR;
 	linux_stat_t ks;
 	fill_linux_stat(&ks, &vs);
 	return copy_to_user(st, &ks, sizeof(ks)) ? -14 : 0;
@@ -272,7 +287,9 @@ static long sys_lstat_path(const char *path, linux_stat_t *st)
 	int r = resolve_path(kp, AT_FDCWD, path);
 	if (r) return r;
 	vfs_stat_t vs = {0};
-	if (vfs_lstat(kp, &vs) != 0) return -ENOENT;
+	int slash = upath_dir_slash(path);   /* "link/" follows the link, as Linux */
+	if ((slash ? vfs_stat(kp, &vs) : vfs_lstat(kp, &vs)) != 0) return -ENOENT;
+	if (slash && !S_ISDIR(vs.mode)) return -ENOTDIR;
 	linux_stat_t ks;
 	fill_linux_stat(&ks, &vs);
 	return copy_to_user(st, &ks, sizeof(ks)) ? -14 : 0;
@@ -290,8 +307,11 @@ static long sys_newfstatat(int dirfd, const char *path, linux_stat_t *st, int fl
 	int r = resolve_path(kp, dirfd, path);
 	if (r) return r;
 	vfs_stat_t vs = {0};
-	int sr = (flags & AT_SYMLINK_NOFOLLOW) ? vfs_lstat(kp, &vs) : vfs_stat(kp, &vs);
-	if (sr != 0) return (flags & AT_SYMLINK_NOFOLLOW) ? -2 : proc_fd_stat(kp, st);
+	int slash = upath_dir_slash(path);
+	int nofollow = (flags & AT_SYMLINK_NOFOLLOW) && !slash;
+	int sr = nofollow ? vfs_lstat(kp, &vs) : vfs_stat(kp, &vs);
+	if (sr != 0) return nofollow ? -2 : proc_fd_stat(kp, st);
+	if (slash && !S_ISDIR(vs.mode)) return -ENOTDIR;
 	linux_stat_t ks;
 	fill_linux_stat(&ks, &vs);
 	return copy_to_user(st, &ks, sizeof(ks)) ? -14 : 0;

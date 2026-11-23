@@ -871,17 +871,17 @@ static long sys_readv(int fd, const iovec_t *iov, int cnt)
 
 static long proc_fd_reopen(const char *kp, int flags);
 
+static long open_resolved(char *kpath, const char *path, int flags, mode_t mode);
+
+/* open(2) and openat(2) share open_resolved; each keeps its own one path
+ * buffer (open is dispatched from a frame that already holds a PATH_MAX one:
+ * calling sys_openat from here stacked two and overflowed the kernel stack) */
 static long sys_open(const char *path, int flags, mode_t mode)
 {
 	char kpath[PATH_MAX];
 	int r = resolve_path(kpath, AT_FDCWD, path);
 	if (r) return r;
-	long fd = vfs_open(kpath, flags, mode);
-	if (fd == -2 || fd == -1) {
-		long re = proc_fd_reopen(kpath, flags);
-		if (re != -2) return re;
-	}
-	return fd;
+	return open_resolved(kpath, path, flags, mode);
 }
 
 /* May open(/proc/self/fd/N, flags) make a new open of of's file? The reopen
@@ -981,6 +981,22 @@ static long sys_openat(int dirfd, const char *path, int flags, mode_t mode)
 	char kpath[PATH_MAX];
 	int r = resolve_path(kpath, dirfd, path);
 	if (r) return r;
+	return open_resolved(kpath, path, flags, mode);
+}
+
+/* kpath: path resolved by the caller; path: the user's, for its trailing slash */
+static long open_resolved(char *kpath, const char *path, int flags, mode_t mode)
+{
+	if (upath_dir_slash(path)) {
+		/* "name/" is a directory: O_CREAT (which makes files) is EISDIR, or
+		 * ENOTDIR where a file already is; otherwise it must open a directory */
+		if (flags & O_CREAT) {
+			vfs_stat_t vs = {0};
+			if (vfs_stat(kpath, &vs) != 0 || S_ISDIR(vs.mode)) return -EISDIR;
+			return -ENOTDIR;
+		}
+		flags |= O_DIRECTORY;
+	}
 	long fd = vfs_open(kpath, flags, mode);
 	if (fd == -2 || fd == -1) {
 		long re = proc_fd_reopen(kpath, flags);
