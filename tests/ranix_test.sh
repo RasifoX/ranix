@@ -494,7 +494,10 @@ check "c-splicerule"  "OK"            "$(timeout 40 /bin/test_splicerule 2>&1 | 
 check "c-rmdirrace"   "OK"            "$(timeout 40 /bin/test_rmdirrace 2>&1 | tail -1)"
 check "c-deaddir"     "OK"            "$(timeout 40 /bin/test_deaddir 2>&1 | tail -1)"
 check "c-brkbig"      "OK"            "$(timeout 60 /bin/test_brkbig 2>&1 | tail -1)"
-check "c-renameloop"  "OK"            "$(timeout 60 /bin/test_renameloop 2>&1 | tail -1)"
+timeout 60 /bin/test_renameloop > /tmp/c-renameloop.out 2>&1
+_g=$(tail -1 /tmp/c-renameloop.out); check "c-renameloop"  "OK"            "$_g"
+[ "$_g" = OK ] || fail_dump c-renameloop /tmp/c-renameloop.out
+rm -f /tmp/c-renameloop.out
 check "c-namerace"    "OK"            "$(timeout 120 /bin/test_namerace 2>&1 | tail -1)"
 check "c-chrootrm"    "OK"            "$(timeout 120 /bin/test_chrootrm 2>&1 | tail -1)"
 check "c-loopdev"     "OK"            "$(timeout 60 /bin/test_loopdev 2>&1 | tail -1)"
@@ -947,6 +950,12 @@ ISO_OUT=$(timeout 20 /bin/test_asess_isolate 2>&1)
 check "asess-isolate" "OK" "$(echo "$ISO_OUT" | tail -1)"
 case "$ISO_OUT" in *FAIL*) echo "$ISO_OUT" | grep FAIL | head -6;; esac
 check "asess-churn"   "OK" "$(timeout 30 /bin/test_asess_churn 2>&1 | tail -1)"
+# ranix-sess watch: a session's refused mount shows by name (the kernel's own
+# syscall list, made at build time); the agent sleeps so the frame finds it
+( /bin/ranix-sess run -r / -u 1000 -l wt -- /bin/sh -c 'mount -t tmpfs t /mnt 2>/dev/null; sleep 3' </dev/null 2>&1 | cat >/dev/null & )
+sleep 1
+check "c-sesswatch"   "wt mount" "$(/bin/ranix-sess watch -n 1 2>&1 | awk '$2 == "wt" {print $2, $NF}')"
+sleep 3
 check "unix-shutdown" "OK" "$(timeout 10 /bin/test_unix_shutdown 2>&1 | tail -1)"
 check "asess-mem"     "OK" "$(timeout 60 /bin/test_asess_mem 2>&1 | tail -1)"
 # ".." at a bind root goes back the way the walk came in (chroot and debian-run binds)

@@ -765,6 +765,16 @@ userspace/%: userspace/%.c
 	@mkdir -p $(UDEP)
 	$(MUSL_CC) $(UDEPFLAGS) -static -no-pie -O2 -o $@ $< -lpthread
 
+# ranix-sess names refused system calls: { number, "name" } made from this
+# arch's SYS_ARCH_* list, so the table is the kernel's own, per arch.
+$(BUILD_DIR)/sysnames.h: arch/$(ARCH)/include/asm/context.h
+	@mkdir -p $(BUILD_DIR)
+	sed -n 's/^#define SYS_ARCH_\([A-Z0-9_]*\)[ \t]*\([0-9][0-9]*\).*/{ \2, "\1" },/p' $< | tr 'A-Z' 'a-z' > $@
+
+userspace/ranix-sess: userspace/ranix-sess.c $(BUILD_DIR)/sysnames.h
+	@mkdir -p $(UDEP)
+	$(MUSL_CC) $(UDEPFLAGS) -static -no-pie -O2 -I$(BUILD_DIR) -o $@ $< -lpthread
+
 # dynamically linked (PT_INTERP → /lib/ld-musl-*.so.1); exercises the in-kernel
 # dynamic-linker loading path. Explicit rule overrides the static one above.
 userspace/test_dynamic: userspace/test_dynamic.c

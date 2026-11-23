@@ -38,7 +38,14 @@
  *             follows a symlink in DIR, makes staged symlinks as symlinks, and drops
  *             set-user-ID and set-group-ID bits. An interrupted commit is finished
  *             by running commit again. Hard links in the stage become copies.
- * run -S NAME again continues the same stage. */
+ * run -S NAME again continues the same stage.
+ *
+ *   ranix-sess watch [-n FRAMES] [-i MS]
+ *
+ * shows the sessions this user may see, one line each, refreshed every MS
+ * milliseconds (default 1000): label, state, tasks, memory, how many calls were
+ * refused and the last ones by name (/proc/asess/ID). On a terminal each frame
+ * replaces the last; elsewhere frames follow one another. -n stops after FRAMES. */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -55,6 +62,12 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include "../include/uapi/asess.h"
+#include <time.h>
+/* { number, "name" } for this arch's system calls, made at build time from the
+ * kernel's own list (Makefile: $(BUILD_DIR)/sysnames.h) */
+static const struct { int nr; const char *name; } sysnames[] = {
+#include "sysnames.h"
+};
 
 static volatile pid_t session_pid;
 
@@ -70,7 +83,8 @@ static int usage(void)
 	      " [-m TMP_MIB] [-M MEM_MIB] [-w DIR | -S DIR [-n NAME]] -- CMD [ARG...]\n"
 	      "       ranix-sess diff|snapshot NAME\n"
 	      "       ranix-sess rollback NAME [SNAP]\n"
-	      "       ranix-sess commit NAME [-f]\n", stderr);
+	      "       ranix-sess commit NAME [-f]\n"
+	      "       ranix-sess watch [-n FRAMES] [-i MS]\n", stderr);
 	return 2;
 }
 
@@ -758,6 +772,113 @@ static int cmd_commit(const char *name, int force)
 	return 0;
 }
 
+/* ── watch ──────────────────────────────────────────────────── */
+
+static const char *sysname(int nr)
+{
+	for (size_t i = 0; i < sizeof(sysnames) / sizeof(sysnames[0]); i++)
+		if (sysnames[i].nr == nr) return sysnames[i].name;
+	return NULL;
+}
+
+/* the value of "key: value" in a /proc/asess file, or "" */
+static void field(const char *text, const char *key, char *out, size_t cap)
+{
+	size_t kl = strlen(key);
+	out[0] = 0;
+	for (const char *l = text; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL) {
+		if (strncmp(l, key, kl) || l[kl] != ':') continue;
+		const char *v = l + kl + 1;
+		while (*v == ' ') v++;
+		size_t n = strcspn(v, "\n");
+		if (n >= cap) n = cap - 1;
+		memcpy(out, v, n);
+		out[n] = 0;
+		return;
+	}
+}
+
+static ssize_t slurp(const char *path, char *buf, size_t cap)
+{
+	int fd = open(path, O_RDONLY);
+	if (fd < 0) return -1;
+	ssize_t n = read(fd, buf, cap - 1);
+	close(fd);
+	if (n < 0) n = 0;
+	buf[n] = 0;
+	return n;
+}
+
+/* One frame: a line per session. The last refusals by name, newest last. */
+static void watch_frame(int tty)
+{
+	char now[16];
+	time_t t = time(NULL);
+	strftime(now, sizeof now, "%H:%M:%S", localtime(&t));
+	if (tty) fputs("\033[H\033[J", stdout);
+	printf("agent sessions  %s\n%-4s %-14s %-8s %-9s %-15s %-6s %s\n", now,
+	       "ID", "LABEL", "STATE", "TASKS", "MEMORY MB", "DENIED", "LAST REFUSED");
+	/* by id, oldest first */
+	long ids[256]; int nid = 0;
+	DIR *d = opendir("/proc/asess");
+	for (struct dirent *e; d && (e = readdir(d)) && nid < 256;)
+		if (e->d_name[0] >= '0' && e->d_name[0] <= '9') ids[nid++] = atol(e->d_name);
+	if (d) closedir(d);
+	for (int i = 1; i < nid; i++)
+		for (int j = i; j > 0 && ids[j - 1] > ids[j]; j--) { long t = ids[j]; ids[j] = ids[j - 1]; ids[j - 1] = t; }
+	int shown = 0;
+	for (int k = 0; k < nid; k++) {
+		char idstr[24];
+		snprintf(idstr, sizeof idstr, "%ld", ids[k]);
+		char path[64], st[1024], dn[2048], lab[40], state[16], tasks[16], maxt[16], cur[24], max[24], den[16];
+		snprintf(path, sizeof path, "/proc/asess/%s/status", idstr);
+		if (slurp(path, st, sizeof st) < 0) continue;
+		snprintf(path, sizeof path, "/proc/asess/%s/denied", idstr);
+		if (slurp(path, dn, sizeof dn) < 0) dn[0] = 0;
+		field(st, "label", lab, sizeof lab);       field(st, "state", state, sizeof state);
+		field(st, "tasks", tasks, sizeof tasks);   field(st, "max_tasks", maxt, sizeof maxt);
+		field(st, "mem_cur", cur, sizeof cur);     field(st, "mem_max", max, sizeof max);
+		field(st, "denied", den, sizeof den);
+		char tk[24], mem[24], last[96] = "";
+		snprintf(tk, sizeof tk, "%s/%s", tasks, maxt);
+		snprintf(mem, sizeof mem, "%.1f/%.0f", strtod(cur, NULL) / 1048576.0, strtod(max, NULL) / 1048576.0);
+		/* "rule=gate syscall=N pid=P" lines: the last three, by name */
+		const char *ln[16]; int nl = 0;
+		for (char *l = dn; *l && nl < 16; ) { ln[nl++] = l; char *nx = strchr(l, '\n'); if (!nx) break; l = nx + 1; }
+		for (int i = nl > 3 ? nl - 3 : 0; i < nl; i++) {
+			const char *s = strstr(ln[i], "syscall=");
+			if (!s) continue;
+			int nr = atoi(s + 8);
+			const char *nm = sysname(nr);
+			char one[32];
+			if (nm) snprintf(one, sizeof one, "%s ", nm); else snprintf(one, sizeof one, "#%d ", nr);
+			strncat(last, one, sizeof last - strlen(last) - 1);
+		}
+		printf("%-4s %-14s %-8s %-9s %-15s %-6s %s\n", idstr, lab, state, tk, mem, den, last);
+		shown++;
+	}
+	if (!shown) puts("(none)");
+	fflush(stdout);
+}
+
+static int cmd_watch(int argc, char **argv)
+{
+	long frames = -1, ms = 1000;
+	for (int i = 2; i < argc; i++) {
+		if (!strcmp(argv[i], "-n") && i + 1 < argc) frames = atol(argv[++i]);
+		else if (!strcmp(argv[i], "-i") && i + 1 < argc) ms = atol(argv[++i]);
+		else return usage();
+	}
+	if (ms < 50) ms = 50;
+	int tty = isatty(1);
+	for (long f = 0; frames < 0 || f < frames; f++) {
+		if (f) usleep((useconds_t)ms * 1000);
+		watch_frame(tty);
+		if (!tty && (frames < 0 || f + 1 < frames)) putchar('\n');
+	}
+	return 0;
+}
+
 /* ── run ────────────────────────────────────────────────────── */
 
 int main(int argc, char **argv)
@@ -770,6 +891,7 @@ int main(int argc, char **argv)
 
 	is_root = geteuid() == 0;
 	if (argc < 2) return usage();
+	if (!strcmp(argv[1], "watch")) return cmd_watch(argc, argv);
 	if (!strcmp(argv[1], "diff") && argc == 3) return cmd_diff(argv[2]);
 	if (!strcmp(argv[1], "snapshot") && argc == 3) return cmd_snapshot(argv[2]);
 	if (!strcmp(argv[1], "rollback") && (argc == 3 || argc == 4)) return cmd_rollback(argv[2], argc == 4 ? argv[3] : NULL);
