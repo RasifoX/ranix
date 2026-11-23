@@ -256,12 +256,29 @@ static vma_t *file_vma_at(vm_space_t *vs, uint64_t vaddr)
 	return NULL;
 }
 
+/* A fresh page holding the file's bytes at off (zeros past its end): a private
+ * mapping's own page of a file read through read(). 0 with no memory. */
+static uint64_t file_read_page(vfs_file_t *f, uint64_t off)
+{
+	void *pg = buddy_alloc(0);
+	if (!pg) return 0;
+	void *va = (void *)PHYS_TO_VIRT(pg);
+	memset(va, 0, PAGE_SIZE);
+	vfs_file_t tmp = *f;      /* its own position, as mmap_file_copy reads */
+	tmp.pos = (off_t)off;
+	(void)f->inode->fops->read(&tmp, va, PAGE_SIZE);
+	anon_page_mark((uint64_t)pg);
+	return (uint64_t)pg;
+}
+
 /* A page of a file mapping, at its first touch (mmap_file_pages leaves them to
  * here, as Linux's filemap_fault). The file may read from disk, so fault_lock
  * (held on entry) is dropped around it, holding the file; then the page goes in
  * only if the range still maps that file at that offset and no sibling put a
  * page there first. Shared writable: mapped writable, the file's own page.
  * Private: read-only, and a write retries into the COW path, which copies it.
+ * A file with no mmap_page (tmpfs, ramfs, ext2 with small blocks; private
+ * mappings only) is read into a page of the mapping's own, charged to it.
  * Not from a fault taken under a spinlock (may_sleep 0): it cannot read. */
 static int fault_file(vm_space_t *vs, vma_t *v, uint64_t vaddr, int is_write, uint64_t lf, int may_sleep)
 {
@@ -277,8 +294,17 @@ static int fault_file(vm_space_t *vs, vma_t *v, uint64_t vaddr, int is_write, ui
 	atomic_fetch_add32((volatile uint32_t *)&f->refcount, 1);
 	spin_unlock_irq(&vs->fault_lock, lf);
 
-	int ret = -1;
-	uint64_t phys = f->inode->fops->mmap_page(f, (off_t)off, swrite);
+	int ret = -1, own = !f->inode->fops->mmap_page;
+	uint64_t phys = 0;
+	if (own) {
+		if (v->flags & VMA_WRITE) mf |= VM_WRITE;   /* the page is this mapping's alone */
+		if (cgroup_charge_mem(vs, NULL, PAGE_SIZE) == 0) {   /* over memory.max: none */
+			phys = file_read_page(f, off);
+			if (!phys) cgroup_uncharge_mem(vs, PAGE_SIZE);
+		}
+	} else {
+		phys = f->inode->fops->mmap_page(f, (off_t)off, swrite);
+	}
 	if (phys) {
 		if (mf & VM_EXEC) arch_sync_icache((uintptr_t)PHYS_TO_VIRT(phys), PAGE_SIZE);
 		lf = spin_lock_irq(&vs->fault_lock);
@@ -291,7 +317,7 @@ static int fault_file(vm_space_t *vs, vma_t *v, uint64_t vaddr, int is_write, ui
 			phys = 0;                        /* the mapping's now */
 		}
 		spin_unlock_irq(&vs->fault_lock, lf);
-		if (phys) anon_page_put(phys);
+		if (phys && anon_page_put(phys) && own) cgroup_uncharge_mem(vs, PAGE_SIZE);
 	}
 	fput(f);
 	return ret;

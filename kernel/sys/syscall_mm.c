@@ -430,6 +430,15 @@ static long mmap_file_copy(const mmap_file_t *m)
 	process_t *p = m->p; vfs_file_t *f = m->f;
 	uint64_t va = m->va; size_t len = m->len;
 	if (!f->inode->fops || !f->inode->fops->read) return -ENODEV;
+	/* a private mapping of a regular file: each page read in when touched
+	 * (mm/vm.c, fault_file), into a page of its own. Shared copies stay eager:
+	 * what is written to them goes back through filecopy. */
+	if (!(m->flags & MAP_SHARED) && S_ISREG(f->inode->mode)) {
+		uint32_t vf = VMA_USER | vma_prot(m->prot);
+		if (m->noexec) vf |= VMA_NOEXEC;
+		long r = vma_replace_file(p, va, len, vf, f, m->off);
+		return r < 0 ? r : (long)va;
+	}
 	if (len / PAGE_SIZE > buddy_total_pages()) return -ENOMEM;      /* copied eagerly */
 	if (cgroup_charge_mem(p->vm, p->cgroup, (long)len) != 0) return -ENOMEM;
 
