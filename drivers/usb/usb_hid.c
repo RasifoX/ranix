@@ -17,62 +17,10 @@
 /* ---- HID: keyboards and mice ---- */
 
 
-#define E0 0x100
-/* HID usage 0x04.. to scancode set 1, E0 for the extended ones */
-static const uint16_t hid_sc[] = {
-	0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,   /* a-m */
-	0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C,   /* n-z */
-	0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B,                     /* 1-0 */
-	0x1C, 0x01, 0x0E, 0x0F, 0x39, 0x0C, 0x0D, 0x1A, 0x1B, 0x2B, 0x2B, 0x27, 0x28,
-	0x29, 0x33, 0x34, 0x35, 0x3A,                                                   /* caps */
-	0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x41, 0x42, 0x43, 0x44, 0x57, 0x58,         /* F1-12 */
-	E0 | 0x37, 0x46, 0, E0 | 0x52, E0 | 0x47, E0 | 0x49, E0 | 0x53, E0 | 0x4F,
-	E0 | 0x51, E0 | 0x4D, E0 | 0x4B, E0 | 0x50, E0 | 0x48,                          /* arrows */
-	0x45, E0 | 0x35, 0x37, 0x4A, 0x4E, E0 | 0x1C,                                   /* keypad */
-	0x4F, 0x50, 0x51, 0x4B, 0x4C, 0x4D, 0x47, 0x48, 0x49, 0x52, 0x53, 0x56, E0 | 0x5D,
-};
-static const uint16_t hid_mod[8] = {
-	0x1D, 0x2A, 0x38, E0 | 0x5B, E0 | 0x1D, 0x36, E0 | 0x38, E0 | 0x5C
-};
-
-static uint16_t usage_code(uint8_t u)
-{
-	if (u < 4 || u - 4u >= sizeof(hid_sc) / sizeof(hid_sc[0])) return 0;
-	return hid_sc[u - 4];
-}
-
-static void key_change(uint16_t code, int down)
-{
-	if (!code) return;
-	input_usb_key(code, down);
-	if (down) {
-		rep_at = kernel_ticks + REP_DELAY_MS * TIMER_HZ / 1000;
-		rep_code = code;
-	} else if (rep_code == code) {
-		rep_code = 0;
-	}
-}
-
-static int in_report(const uint8_t *r, uint8_t u)
-{
-	for (int i = 2; i < 8; i++)
-		if (r[i] == u) return 1;
-	return 0;
-}
-
+/* boot keyboard reports: drivers/usb/hid_kbd.c, shared with UHCI */
 static void kbd_report(hid_ep_t *h, const uint8_t *r)
 {
-	if (r[2] == 1) return;                 /* too many keys held: nothing is known */
-	for (int i = 0; i < 8; i++)
-		if ((r[0] ^ h->prev[0]) & (1u << i))
-			input_usb_key(hid_mod[i], (r[0] >> i) & 1);
-	for (int i = 2; i < 8; i++)
-		if (h->prev[i] && !in_report(r, h->prev[i]))
-			key_change(usage_code(h->prev[i]), 0);
-	for (int i = 2; i < 8; i++)
-		if (r[i] && !in_report(h->prev, r[i]))
-			key_change(usage_code(r[i]), 1);
-	for (int i = 0; i < 8; i++) h->prev[i] = r[i];
+	hid_kbd_report(h->prev, r);
 }
 
 static int32_t get_bits(const uint8_t *r, uint32_t len, uint32_t off, uint32_t size)

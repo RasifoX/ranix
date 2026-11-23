@@ -241,6 +241,9 @@ else ifeq ($(ARCH),x86_64)
         drivers/block/ata.c \
         drivers/block/nvme.c \
         drivers/usb/xhci.c \
+        drivers/usb/hid_kbd.c \
+        drivers/usb/ehci_route.c \
+        drivers/usb/uhci.c \
         drivers/usb/userial_proto.c \
         drivers/usb/usbnet_proto.c \
         drivers/net/virtio_net.c \

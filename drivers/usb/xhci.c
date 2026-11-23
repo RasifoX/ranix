@@ -60,6 +60,7 @@
 
 #if defined(__x86_64__)
 
+#include <drivers/usb/hid_kbd.h>
 #include "xhci_hw.h"
 #include "userial_proto.h"
 #include "usbnet_proto.h"
@@ -213,11 +214,6 @@ static usb_disk_t g_disk[MAX_DISKS];
 static process_t *volatile usbd_task;
 static volatile int usbd_idle;
 
-/* Key repeat: PS/2 keyboards do it themselves, USB ones leave it to the host. */
-static volatile uint16_t rep_code;
-static volatile uint64_t rep_at;
-#define REP_DELAY_MS 400u
-#define REP_EVERY_MS 33u
 
 static void hid_event(usb_dev_t *d, hid_ep_t *h, uint32_t status);
 static void ser_rx_event(usb_dev_t *d, uint32_t status);
@@ -384,11 +380,7 @@ static void usbd_thread(void)
 			if (gpt_probe(&k->bd) != 0) mbr_probe(&k->bd);
 		}
 
-		uint16_t c = rep_code;
-		if (c && (int64_t)(kernel_ticks - rep_at) >= 0) {
-			rep_at = kernel_ticks + REP_EVERY_MS * TIMER_HZ / 1000;
-			input_usb_key(c, 1);
-		}
+		hid_kbd_repeat_run();   /* a held key (drivers/usb/hid_kbd.c) */
 	}
 }
 
@@ -398,7 +390,7 @@ static void xhci_tick(void)
 	if (!usbd_idle || !usbd_task) return;
 	int ev = 0;
 	for (int h = 0; h < n_hc && !ev; h++) ev = ring_has_event(&g_hc[h]);
-	if (ev || un_kick || ser_kick || (rep_code && (int64_t)(kernel_ticks - rep_at) >= 0))
+	if (ev || un_kick || ser_kick || hid_kbd_repeat_due())
 		task_wake(usbd_task);
 }
 

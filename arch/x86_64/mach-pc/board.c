@@ -2,6 +2,8 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <drivers/usb/ehci_route.h>
+#include <drivers/usb/uhci.h>
 #include <drivers/serial/uart16550/uart16550.h>
 #include <drivers/irqchip/pic8259/pic8259.h>
 #include <drivers/irqchip/pit/pit.h>
@@ -76,6 +78,8 @@ void board_drivers_register(void)
 	ahci_init();
 	ata_init();                /* IDE-mode controllers (ICH/PIIX), read-only */
 	xhci_init();
+	ehci_route_init();         /* EHCI ports to the companions, before they are probed */
+	uhci_init();               /* USB 1.1 keyboards and mice (ICH, PIIX, VIA) */
 	nvme_init();
 	virtio_net_pci_init();
 	rtl8168_init();
