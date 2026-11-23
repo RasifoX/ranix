@@ -422,6 +422,7 @@ static int pty_common_ioctl(pty_t *p, int master, uint32_t cmd, uint64_t arg)
 	}
 	/* line-control requests have nothing to act on here; anything else must not
 	 * read as success, or a caller trusts the buffer it passed */
+	if (cmd == 0x540A && arg > 3) return -EINVAL;   /* TCXONC: TCOOFF..TCION only */
 	switch (cmd) {
 	case 0x5409: case 0x540A:                /* TCSBRK, TCXONC */
 	case 0x540C: case 0x540D:                /* TIOCEXCL, TIOCNXCL */

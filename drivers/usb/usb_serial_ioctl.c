@@ -239,6 +239,7 @@ static int ser_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
 	case US_TCFLSH:
 		return ser_flush(s, arg);
 	case US_TCXONC:
+		if (arg > 3) return -EINVAL;                      /* TCOOFF..TCION only */
 		return arg == 1 || arg == 3 ? 0 : -EOPNOTSUPP;   /* nothing is ever stopped */
 	case US_TIOCEXCL: case US_TIOCNXCL:
 		s->excl = cmd == US_TIOCEXCL;
