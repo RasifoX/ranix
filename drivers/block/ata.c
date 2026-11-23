@@ -16,6 +16,7 @@
  * (programming interface, BAR layout). No other driver's code was used.
  */
 #include <kernel/sync.h>
+#include <kernel/proc.h>
 #include <kernel/pci.h>
 #include <kernel/block.h>
 #include <kernel/lib/string.h>
@@ -54,6 +55,9 @@
 typedef struct {
 	uint16_t cmd, ctl;         /* command block base, device control port */
 	mutex_t  lock;             /* both drives of a channel share its registers */
+	int16_t  ich_bus;          /* an ICH7 SATA function to port-reset first, else -1 */
+	uint8_t  ich_dev, ich_fn, ich_unit;
+	uint32_t bars[5];          /* its function's BARs, for the probe's log line */
 } ata_channel_t;
 
 typedef struct {
@@ -76,12 +80,16 @@ static void ata_udelay(uint32_t us) { while (us--) (void)inb(0x80); }
 static uint8_t altstatus(ata_channel_t *c) { return inb(c->ctl); }
 
 /* wait until BSY clears; 0 ok, -1 timeout (the timer tick measures it) */
+/* the probe runs in its own thread (atad): long waits there sleep */
+static volatile int ata_may_sleep;
+
 static int wait_not_busy(ata_channel_t *c, uint32_t ms)
 {
-	uint64_t end = kernel_ticks + (uint64_t)ms * TIMER_HZ / 1000 + 1;
+	uint64_t start = kernel_ticks, end = start + (uint64_t)ms * TIMER_HZ / 1000 + 1;
 	do {
 		if (!(altstatus(c) & ST_BSY)) return 0;
-		ata_udelay(10);
+		if (ata_may_sleep && kernel_ticks - start > 2) task_sleep_until(kernel_ticks + 1);
+		else ata_udelay(10);
 	} while (kernel_ticks < end);
 	return (altstatus(c) & ST_BSY) ? -1 : 0;
 }
@@ -270,6 +278,7 @@ static void ich_sata_port_reset(uint8_t b, uint8_t d, uint8_t f, int unit)
 
 static int ich_bus = -1, ich_dev, ich_fn, ich_unit;
 
+/* found at boot: recorded only; probed by atad */
 static void add_channel(uint16_t cmd, uint16_t ctl)
 {
 	for (int i = 0; i < nchannels; i++)
@@ -279,25 +288,44 @@ static void add_channel(uint16_t cmd, uint16_t ctl)
 	c->cmd = cmd;
 	c->ctl = ctl;
 	c->lock = (mutex_t)MUTEX_INIT;
-	if (ich_bus >= 0) ich_sata_port_reset((uint8_t)ich_bus, (uint8_t)ich_dev, (uint8_t)ich_fn, ich_unit);
+	c->ich_bus = (int16_t)ich_bus;
+	c->ich_dev = (uint8_t)ich_dev; c->ich_fn = (uint8_t)ich_fn; c->ich_unit = (uint8_t)ich_unit;
+	memcpy(c->bars, bar_dump, sizeof(c->bars));
+}
+
+/* Reset a channel and find its drives. A drive the firmware left busy (or still
+ * spinning up) gets up to 30 s, as at power-on. */
+static void probe_channel(ata_channel_t *c)
+{
+	if (c->ich_bus >= 0) ich_sata_port_reset((uint8_t)c->ich_bus, c->ich_dev, c->ich_fn, c->ich_unit);
 	uint8_t before = altstatus(c);
 	kprintf(KERN_INFO "ata: channel 0x%x: status 0x%02x at cmd+7, alt 0x%02x at 0x%x, BARs %x %x %x %x %x\n",
-	        cmd, inb((uint16_t)(cmd + REG_STATUS)), before, ctl, bar_dump[0], bar_dump[1], bar_dump[2],
-	        bar_dump[3], bar_dump[4]);
+	        c->cmd, inb((uint16_t)(c->cmd + REG_STATUS)), before, c->ctl, c->bars[0], c->bars[1],
+	        c->bars[2], c->bars[3], c->bars[4]);
 	if (before != 0xFF) {
-		/* software reset, as at power-on: a drive the firmware left busy (or
-		 * still spinning up) comes back to a known state; up to 30 s for it */
 		outb(c->ctl, CTL_NIEN | CTL_SRST);
 		ata_udelay(10);
 		outb(c->ctl, CTL_NIEN);
 		ata_udelay(2000);
 		if (wait_not_busy(c, 30000) < 0)
-			kprintf(KERN_WARN "ata: channel 0x%x still busy 30 s after reset\n", cmd);
+			kprintf(KERN_WARN "ata: channel 0x%x still busy 30 s after reset\n", c->cmd);
 	}
 	kprintf(KERN_INFO "ata: channel at 0x%x, control 0x%x, status 0x%02x, after reset 0x%02x\n",
-	        cmd, ctl, before, altstatus(c));
+	        c->cmd, c->ctl, before, altstatus(c));
 	probe_drive(c, 0);
 	probe_drive(c, 1);
+}
+
+/* The channels are probed here, after boot goes on: a drive that stays busy
+ * held the whole boot for 40 s on the G31 (its failing Maxtor), as a busy
+ * drive would at every boot. Linux probes its ports asynchronously too. A
+ * disk registers when found; nothing boots from these read-only disks. */
+static void atad_thread(void)
+{
+	ata_may_sleep = 1;
+	for (int i = 0; i < nchannels; i++) probe_channel(&channels[i]);
+	kprintf(KERN_INFO "ata: %d channel(s) probed, %d disk(s)\n", nchannels, ndisks);
+	task_exit();
 }
 
 static uint16_t io_bar(uint8_t b, uint8_t d, uint8_t f, int i)
@@ -336,4 +364,5 @@ void ata_init(void)
 			ich_bus = -1;
 		}
 	}
+	if (nchannels) proc_create("atad", atad_thread);
 }
