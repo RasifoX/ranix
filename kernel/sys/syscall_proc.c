@@ -1099,7 +1099,8 @@ static vfs_fops_t pidfd_fops = { .close = pidfd_close_vfs, .poll = pidfd_poll, .
 static long sys_pidfd_open(pid_t pid, unsigned int flags)
 {
 	if (flags & ~0x800u) return -EINVAL;   /* PIDFD_NONBLOCK */
-	process_t *t = pid > 0 ? proc_get_user(pid) : NULL;
+	if (pid <= 0) return -EINVAL;           /* Linux: no "this process" or group form */
+	process_t *t = proc_get_user(pid);
 	if (!t) return -ESRCH;
 	pid_t global = (pid_t)t->pid;   /* the fd can reach another pid namespace */
 	proc_put(t);

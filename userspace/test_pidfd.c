@@ -3,8 +3,10 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 /* pidfd_open + pidfd_send_signal: open a pidfd for a child and signal it through
- * the fd; the child must die from that signal. */
+ * the fd; the child must die from that signal. A pid of 0 or below is EINVAL, as
+ * in Linux (CPython's test_posix.test_pidfd_open). */
 #include <stdio.h>
+#include <errno.h>
 #include <unistd.h>
 #include <signal.h>
 #include <sys/syscall.h>
@@ -12,6 +14,9 @@
 
 int main(void)
 {
+	if (syscall(SYS_pidfd_open, -1, 0) != -1 || errno != EINVAL) { puts("FAIL pid -1 not EINVAL"); return 1; }
+	if (syscall(SYS_pidfd_open, 0, 0) != -1 || errno != EINVAL) { puts("FAIL pid 0 not EINVAL"); return 1; }
+
 	pid_t pid = fork();
 	if (pid == 0) { for (;;) pause(); _exit(0); }
 
