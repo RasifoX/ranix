@@ -89,6 +89,13 @@
 #define MS_NODEV   0x0004
 #define MS_NOEXEC  0x0008
 #define MS_REMOUNT 0x0020
+#define MS_SILENT  0x8000
+#define MS_REC     0x4000
+#define MS_UNBINDABLE (1UL << 17)
+#define MS_PRIVATE    (1UL << 18)
+#define MS_SLAVE      (1UL << 19)
+#define MS_SHARED     (1UL << 20)
+#define MS_PROPAGATION (MS_UNBINDABLE | MS_PRIVATE | MS_SLAVE | MS_SHARED)
 
 struct vfs_inode;
 struct vfs_iattr;

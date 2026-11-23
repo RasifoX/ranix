@@ -801,6 +801,20 @@ static long sys_mount(const char *source, const char *target, const char *fstype
 	int tr = resolve_path(ktarget, AT_FDCWD, target);
 	if (tr) return tr;
 
+	/* mount --make-{private,slave,unbindable,shared}[r]: source and fstype
+	 * are ignored and may be NULL (unshare -m, systemd, container runtimes).
+	 * Ranix keeps no peer groups: every mount namespace is a private copy, so
+	 * a mount never propagates, which is what private/slave/unbindable ask for.
+	 * Shared is accepted as well and behaves as private (no peers to reach). */
+	if (flags & MS_PROPAGATION) {
+		unsigned long type = flags & MS_PROPAGATION;
+		if ((type & (type - 1)) || (flags & ~(MS_PROPAGATION | MS_REC | MS_SILENT)))
+			return -EINVAL;
+		vfs_dentry_t *d = vfs_dentry_resolve(ktarget);
+		if (!d || !d->inode || vfs_dentry_is_volatile(d)) return -ENOENT;
+		return 0;
+	}
+
 	if (flags & MS_REMOUNT)
 		return vfs_remount(ktarget, flags) == 0 ? 0 : -22;
 
