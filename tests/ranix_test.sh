@@ -14,6 +14,14 @@ check() {
     fi
 }
 
+# For a check that fails now and then: its whole output and the memory state go
+# to the log when it fails, so the next failure says why (a bare 'FAIL' told
+# nothing: c-ext2hard-4k's 'FAIL 9', c-schedfair, c-wakepreempt).
+fail_dump() {
+    echo "--- $1: output"; cat "$2" 2>/dev/null
+    echo "--- $1: memory"; head -4 /proc/meminfo 2>/dev/null; echo "--- $1: end"
+}
+
 # ── 1. echo / printf ──────────────────────────────────────────
 check "echo-basic"     "hello"         "$(echo hello)"
 check "echo-n"         "ab"            "$(echo -n a; echo -n b)"
@@ -634,8 +642,13 @@ check "c-trailslash"   "OK"  "$(timeout 20 /bin/test_trailslash 2>&1 | tail -1)"
 check "c-execmask"     "OK"  "$(timeout 20 /bin/test_execmask 2>&1 | tail -1)"
 check "c-killexec"        "OK"                 "$(timeout 60 /bin/test_killexec /bin/sleep 2>&1 | tail -1)"
 check "c-waitrace"        "OK"                 "$(timeout 60 /bin/test_waitrace 2>&1 | tail -1)"
-check "c-wakepreempt"  "OK"  "$(timeout 60 /bin/test_wakepreempt 2>&1 | tail -1)"
-check "c-schedfair"    "OK"  "$(timeout 60 /bin/test_schedfair 2>&1 | tail -1)"
+timeout 60 /bin/test_wakepreempt > /tmp/c-wakepreempt.out 2>&1
+_g=$(tail -1 /tmp/c-wakepreempt.out); check "c-wakepreempt"  "OK"  "$_g"
+[ "$_g" = OK ] || fail_dump c-wakepreempt /tmp/c-wakepreempt.out
+timeout 60 /bin/test_schedfair > /tmp/c-schedfair.out 2>&1
+_g=$(tail -1 /tmp/c-schedfair.out); check "c-schedfair"    "OK"  "$_g"
+[ "$_g" = OK ] || fail_dump c-schedfair /tmp/c-schedfair.out
+rm -f /tmp/c-wakepreempt.out /tmp/c-schedfair.out
 check "c-rtwake"       "OK"  "$(timeout 60 /bin/test_rtwake 2>&1 | tail -1)"
 check "c-bigmmap"    "OK"  "$(timeout 20 /bin/test_bigmmap 2>/dev/null)"
 check "c-mremap"     "OK"  "$(timeout 10 /bin/test_mremap 2>/dev/null | tail -1)"
@@ -736,7 +749,11 @@ check "c-fscrash-log-1k"  "OK"                 "$(mkdir -p /mnt/fsc; timeout 40 
 check "c-fscrash-4k"      "OK"                 "$(mkdir -p /mnt2/fsc; timeout 40 /bin/test_fscrash smoke /mnt2/fsc 3 2>&1 | tail -1 | cut -c1-2; rm -rf /mnt2/fsc)"
 # names, rename across directories, every indirect level, EFBIG (ENOSPC runs on small disk images, outside this suite)
 check "c-ext2hard-log-1k" "OK"                 "$(mkdir -p /mnt/hard; timeout 180 /bin/test_ext2hard /mnt/hard nofill 2>&1 | grep -E "^OK|FAIL" | head -4 | tr "\n" " " | sed "s/ $//"; rm -rf /mnt/hard)"
-check "c-ext2hard-4k"     "OK"                 "$(mkdir -p /mnt2/hard; timeout 180 /bin/test_ext2hard /mnt2/hard nofill 2>&1 | grep -E "^OK|FAIL" | head -4 | tr "\n" " " | sed "s/ $//"; rm -rf /mnt2/hard)"
+mkdir -p /mnt2/hard; timeout 180 /bin/test_ext2hard /mnt2/hard nofill > /tmp/c-ext2hard.out 2>&1; rm -rf /mnt2/hard
+_g=$(grep -E "^OK|FAIL" /tmp/c-ext2hard.out | head -4 | tr "\n" " " | sed "s/ $//")
+check "c-ext2hard-4k"     "OK"                 "$_g"
+[ "$_g" = OK ] || fail_dump c-ext2hard-4k /tmp/c-ext2hard.out
+rm -f /tmp/c-ext2hard.out
 check "c-mmaplazy"        "OK"                 "$(timeout 60 /bin/test_mmaplazy /mnt2 2>&1 | tail -1)"
 check "c-mmaplazycopy"    "OK"                 "$(timeout 60 /bin/test_mmaplazycopy /tmp 2>&1 | tail -1)"
 # umount while a file, a directory or a mapped page is in use: EBUSY, and the
