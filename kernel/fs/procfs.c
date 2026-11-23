@@ -617,6 +617,7 @@ typedef struct {
 #define PROC_F_SYS_HOSTNAME      31
 #define PROC_F_SYS_OSTYPE        26
 #define PROC_F_SYS_PRINTK        106   /* console, default, minimum, boot-time default levels */
+#define PROC_F_SYS_INOTIFY_FIRST 107   /* 107..109: /proc/sys/fs/inotify/max_{user_instances,user_watches,queued_events} */
 #define PROC_F_SYS_DOMAINNAME    32
 #define PROC_F_SYS_OVERCOMMIT    33
 #define PROC_F_SYS_NGROUPS_MAX   34
@@ -889,6 +890,14 @@ static int fill_sysctl(char *tmp, int type)
 	case PROC_F_SYS_RMEM_MAX:     { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"134217728\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
 	case PROC_F_SYS_WMEM_MAX:     { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"134217728\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
 	case PROC_F_SYS_DENTRY:       { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_u64(&b,(uint64_t)vfs_dentry_count()); pb_str(&b,"\t0\t45\t0\t0\t0\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
+	case PROC_F_SYS_INOTIFY_FIRST:
+	case PROC_F_SYS_INOTIFY_FIRST + 1:
+	case PROC_F_SYS_INOTIFY_FIRST + 2: {
+		unsigned long v = type == PROC_F_SYS_INOTIFY_FIRST ? inotify_max_user_instances :
+		                  type == PROC_F_SYS_INOTIFY_FIRST + 1 ? inotify_max_user_watches :
+		                  inotify_max_queued_events;
+		pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_u64(&b, v); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem);
+	} break;
 	case PROC_F_SYS_NFILE:        { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"4096\t0\t65536\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
 	case PROC_F_SYS_RANDOMIZE_VA: { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"0\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
 	case PROC_F_SYS_CORE_PATTERN: { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,core_pattern); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
@@ -1048,6 +1057,26 @@ static ssize_t printk_sysctl_write(const void *buf, size_t len)
 	return (ssize_t)len;
 }
 
+/* fs.inotify.*: a positive int, CAP_SYS_ADMIN, as on Linux */
+static ssize_t sysctl_write_inotify(int type, const void *buf, size_t len)
+{
+	process_t *c = task_current();
+	if (c && !capable_task(c, CAP_SYS_ADMIN)) return -EPERM;
+	char tmp[24];
+	size_t n = len < sizeof(tmp) - 1 ? len : sizeof(tmp) - 1;
+	if (copy_fop_from_user(tmp, buf, n) != 0) return -EFAULT;
+	tmp[n] = '\0';
+	if (tmp[0] < '0' || tmp[0] > '9') return -EINVAL;
+	unsigned long v = 0;
+	char *q = tmp;
+	for (; *q >= '0' && *q <= '9' && v <= 0x7fffffffUL; q++) v = v * 10 + (unsigned long)(*q - '0');
+	if (v == 0 || v > 0x7fffffffUL || (*q && *q != '\n' && *q != ' ')) return -EINVAL;
+	if (type == PROC_F_SYS_INOTIFY_FIRST)          inotify_max_user_instances = v;
+	else if (type == PROC_F_SYS_INOTIFY_FIRST + 1) inotify_max_user_watches = v;
+	else                                           inotify_max_queued_events = v;
+	return (ssize_t)len;
+}
+
 static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 {
 	procfs_inode_priv_t *pr = f->inode->priv;
@@ -1117,6 +1146,8 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 		vm_swappiness = (int)v;
 		return (ssize_t)len;
 	}
+	if (pr->type >= PROC_F_SYS_INOTIFY_FIRST && pr->type <= PROC_F_SYS_INOTIFY_FIRST + 2)
+		return sysctl_write_inotify(pr->type, buf, len);
 	if (pr->type == PROC_F_SYS_PIPE_MAX) {
 		process_t *c = task_current();
 		if (c && c->euid != 0 && !capable_task(c, CAP_SYS_RESOURCE)) return -EPERM;
@@ -3192,6 +3223,7 @@ static vfs_inode_t *procfs_sysfile_inode(int type)
 	           type == PROC_F_SYS_DMESG_RESTRICT ||
 	           type == PROC_F_SYS_PRINTK ||
 	           type == PROC_F_SYS_PIPE_MAX ||
+	           (type >= PROC_F_SYS_INOTIFY_FIRST && type <= PROC_F_SYS_INOTIFY_FIRST + 2) ||
 	           type == PROC_F_SYS_SUID_DUMPABLE ||
 	           type == PROC_F_SYS_CORE_PATTERN ||
 	           type == PROC_F_SYS_SWAPPINESS ||
@@ -3309,6 +3341,42 @@ static vfs_inode_t *procfs_sysnetdir_inode(void)
 	return &d;
 }
 
+/* /proc/sys/fs/inotify */
+static const char *const sys_inotify_names[] = { "max_user_instances", "max_user_watches", "max_queued_events" };
+static vfs_inode_t *procfs_sysinotifydir_lookup(vfs_inode_t *dir, const char *name)
+{
+	(void)dir;
+	for (int i = 0; i < 3; i++)
+		if (strcmp(sys_inotify_names[i], name) == 0)
+			return procfs_sysfile_inode(PROC_F_SYS_INOTIFY_FIRST + i);
+	return NULL;
+}
+static int procfs_sysinotifydir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	(void)dir;
+	if (idx >= 3) return -1;
+	out->ino = proc_file_ino(-1, PROC_F_SYS_INOTIFY_FIRST + (int)idx); out->mode = S_IFREG | 0644; out->next_off = idx + 1;
+	const char *n = sys_inotify_names[idx];
+	int nlen = 0; while (n[nlen]) nlen++;
+	memcpy(out->name, n, nlen); out->name[nlen] = '\0';
+	return 0;
+}
+static vfs_iops_t procfs_sysinotifydir_iops = {
+	.lookup  = procfs_sysinotifydir_lookup,
+	.readdir = procfs_sysinotifydir_readdir,
+	.stat    = procfs_syssubdir_stat,
+};
+static vfs_inode_t *procfs_sysinotifydir_inode(void)
+{
+	static vfs_inode_t d; static int init = 0;
+	if (!init) {
+		memset(&d, 0, sizeof(d)); d.ino = 0xa310; d.mode = S_IFDIR | 0555;
+		d.nlink = 2; d.refcount = 1; d.iops = &procfs_sysinotifydir_iops;
+		d.fops = &procfs_dir_fops; d.cached = 1; init = 1;
+	}
+	return &d;
+}
+
 /* /proc/sys/fs */
 static vfs_inode_t *procfs_sysfsdir_lookup(vfs_inode_t *dir, const char *name)
 {
@@ -3316,12 +3384,18 @@ static vfs_inode_t *procfs_sysfsdir_lookup(vfs_inode_t *dir, const char *name)
 	for (int i = 0; i < SYS_FS_N; i++)
 		if (strcmp(sys_fs_files[i].name, name) == 0)
 			return procfs_sysfile_inode(sys_fs_files[i].type);
+	if (strcmp(name, "inotify") == 0) return procfs_sysinotifydir_inode();
 	return NULL;
 }
 static int procfs_sysfsdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	(void)dir;
-	if (idx >= (uint32_t)SYS_FS_N) return -1;
+	if (idx == (uint32_t)SYS_FS_N) {
+		out->ino = 0xa310; out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+		memcpy(out->name, "inotify", 8);
+		return 0;
+	}
+	if (idx > (uint32_t)SYS_FS_N) return -1;
 	out->ino = proc_file_ino(-1, sys_fs_files[idx].type); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
 	const char *n = sys_fs_files[idx].name;
 	int nlen = 0; while (n[nlen]) nlen++;

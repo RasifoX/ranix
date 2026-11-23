@@ -532,6 +532,7 @@ check "c-pidfdprocdir" "OK"            "$(timeout 10 /bin/test_pidfd_procdir 2>&
 check "c-sigchldinfo"  "OK"            "$(timeout 20 /bin/test_sigchldinfo 2>&1 | tail -1)"
 check "c-capambient"   "OK"            "$(timeout 20 /bin/test_capambient 2>&1 | tail -1)"
 check "c-mountprop"    "OK"            "$(timeout 20 /bin/test_mountprop 2>&1 | tail -1)"
+check "c-inotifylimits" "OK"           "$(timeout 30 /bin/test_inotifylimits 2>&1 | tail -1)"
 check "c-rusagethreads" "OK"           "$(timeout 20 /bin/test_rusage_threads 2>&1 | tail -1)"
 check "c-rusage"       "OK"            "$(timeout 20 /bin/test_rusage 2>&1 | tail -1)"
 check "c-sodomain"     "OK"            "$(timeout 10 /bin/test_sodomain 2>&1 | tail -1)"

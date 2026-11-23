@@ -483,56 +483,73 @@ static long sys_memfd_create(const char *uname, unsigned int flags)
 #define IN_IGNORED       0x00008000u
 #define IN_ALL_EVENTS    0x00000ffffu
 
-#define INOT_MAX         8    /* max inotify instances */
-#define INOT_WATCH_MAX   32
-#define INOT_EVT_MAX     64
+#define IN_Q_OVERFLOW    0x00004000u
+#define IN_MASK_CREATE   0x10000000u
+#define IN_MASK_ADD      0x20000000u
 
-typedef struct {
+/* Limits, per real uid as on Linux; /proc/sys/fs/inotify sets them (root). */
+unsigned long inotify_max_user_instances = 128;
+unsigned long inotify_max_user_watches   = 65536;
+unsigned long inotify_max_queued_events  = 16384;
+
+typedef struct inot_watch {
+    struct inot_watch *next;
     int      wd;
-    char     path[256];
     uint32_t mask;
+    char    *path;      /* canonical; a PATH_MAX buffer, a move rewrites it */
 } inot_watch_t;
 
-typedef struct {
-    int        wd;
-    uint32_t   mask;
-    uint32_t   cookie;     /* the rename a MOVED_FROM/MOVED_TO belongs to */
-    char       name[256];
+typedef struct inot_evt {
+    struct inot_evt *next;
+    int      wd;
+    uint32_t mask;
+    uint32_t cookie;     /* the rename a MOVED_FROM/MOVED_TO belongs to */
+    uint32_t namelen;    /* with its NUL; 0: no name */
+    char     name[];
 } inot_evt_t;
 
-typedef struct {
-    int          active;
-    int          wd_next;
-    inot_watch_t watches[INOT_WATCH_MAX];
-    spinlock_t   lock;
-    wait_queue_t rd_wait;
-    inot_evt_t   evts[INOT_EVT_MAX];
-    int          evt_head;
-    int          evt_tail;
+typedef struct inotify {
+    struct inotify *next;
+    uid_t         uid;          /* whose limits it counts against */
+    int           wd_next;
+    int           nwatches;
+    inot_watch_t *watches;
+    spinlock_t    lock;
+    wait_queue_t  rd_wait;
+    inot_evt_t   *head, *tail;
+    unsigned long nevts;
+    int           overflowed;   /* an IN_Q_OVERFLOW waits in the queue */
 } inotify_t;
 
-static inotify_t inot_pool[INOT_MAX];
+/* every live instance; event delivery walks it under inot_pool_lock, then
+ * each instance's lock */
+static inotify_t *inot_list;
 static spinlock_t inot_pool_lock = SPINLOCK_INIT;
 
-/* caller holds inst->lock; a full queue drops the event */
+/* caller holds inst->lock. A full queue takes one IN_Q_OVERFLOW (wd -1) and
+ * drops what follows until that is read, as Linux. */
 static void inot_queue(inotify_t *inst, int wd, uint32_t mask, uint32_t cookie, const char *name)
 {
     /* the same event as the last one still unread is not queued again, as
      * Linux's inotify_merge (LTP inotify02: a directory moved twice, one
      * IN_MOVE_SELF) */
-    if (inst->evt_tail != inst->evt_head) {
-        inot_evt_t *l = &inst->evts[(inst->evt_tail + INOT_EVT_MAX - 1) % INOT_EVT_MAX];
-        if (l->wd == wd && l->mask == mask && l->cookie == cookie &&
-            strncmp(l->name, name ? name : "", 255) == 0)
-            return;
+    inot_evt_t *l = inst->tail;
+    if (l && l->wd == wd && l->mask == mask && l->cookie == cookie &&
+        strcmp(l->namelen ? l->name : "", name ? name : "") == 0)
+        return;
+    if (inst->nevts >= inotify_max_queued_events) {
+        if (inst->overflowed) return;
+        inst->overflowed = 1;
+        wd = -1; mask = IN_Q_OVERFLOW; cookie = 0; name = NULL;
     }
-    int next = (inst->evt_tail + 1) % INOT_EVT_MAX;
-    if (next == inst->evt_head) return;
-    inot_evt_t *e = &inst->evts[inst->evt_tail];
-    e->wd = wd; e->mask = mask; e->cookie = cookie;
-    if (name) { strncpy(e->name, name, 255); e->name[255] = '\0'; }
-    else      e->name[0] = '\0';
-    inst->evt_tail = next;
+    size_t nl = (name && name[0]) ? strlen(name) + 1 : 0;
+    inot_evt_t *e = kmalloc(sizeof(*e) + nl);
+    if (!e) return;
+    e->wd = wd; e->mask = mask; e->cookie = cookie; e->namelen = (uint32_t)nl;
+    if (nl) memcpy(e->name, name, nl);
+    if (inst->tail) inst->tail->next = e; else inst->head = e;
+    inst->tail = e;
+    inst->nevts++;
     wake_up(&inst->rd_wait);
 }
 
@@ -703,37 +720,36 @@ static void inotify_deliver_canon(const char *path, uint32_t mask, const char *n
     uint32_t cookie = (ev & (IN_MOVED_FROM | IN_MOVED_TO)) ? vfs_inotify_cookie : 0;
     size_t pl_len = strlen(path);
     uint64_t pl = spin_lock_irq(&inot_pool_lock);
-    for (int i = 0; i < INOT_MAX; i++) {
-        inotify_t *inst = &inot_pool[i];
-        if (!inst->active) continue;
+    for (inotify_t *inst = inot_list; inst; inst = inst->next) {
         uint64_t f = spin_lock_irq(&inst->lock);
-        for (int w = 0; w < INOT_WATCH_MAX; w++) {
-            inot_watch_t *wt = &inst->watches[w];
-            if (!wt->wd) continue;
+        for (inot_watch_t **pp = &inst->watches; *pp; ) {
+            inot_watch_t *wt = *pp;
             if (ev == IN_MOVE_SELF) {
                 int self = strcmp(wt->path, path) == 0;
                 int below = !self && strncmp(wt->path, path, pl_len) == 0 && wt->path[pl_len] == '/';
                 if (self && (wt->mask & IN_MOVE_SELF)) inot_queue(inst, wt->wd, IN_MOVE_SELF, 0, NULL);
                 if ((self || below) && name) {
-                    char np[256];
                     size_t nl = strlen(name), rest = strlen(wt->path + pl_len);
-                    if (nl + rest < sizeof(np)) {
-                        memcpy(np, name, nl);
-                        memcpy(np + nl, wt->path + pl_len, rest + 1);
-                        memcpy(wt->path, np, nl + rest + 1);
+                    if (nl + rest < PATH_MAX) {
+                        memmove(wt->path + nl, wt->path + pl_len, rest + 1);
+                        memcpy(wt->path, name, nl);
                     }
                 }
+                pp = &wt->next;
                 continue;
             }
-            if (strncmp(wt->path, path, 255) != 0) continue;
+            if (strcmp(wt->path, path) != 0) { pp = &wt->next; continue; }
             if (ev == IN_DELETE_SELF) {
                 if (wt->mask & IN_DELETE_SELF) inot_queue(inst, wt->wd, IN_DELETE_SELF, 0, NULL);
                 inot_queue(inst, wt->wd, IN_IGNORED, 0, NULL);
-                wt->wd = 0;
+                *pp = wt->next;
+                inst->nwatches--;
+                kfree(wt->path);
+                kfree(wt);
                 continue;
             }
-            if (!(wt->mask & ev)) continue;
-            inot_queue(inst, wt->wd, mask, cookie, name);
+            if (wt->mask & ev) inot_queue(inst, wt->wd, mask, cookie, name);
+            pp = &wt->next;
         }
         spin_unlock_irq(&inst->lock, f);
     }
@@ -746,18 +762,17 @@ static ssize_t inotify_read_vfs(vfs_file_t *file, void *buf, size_t len)
 {
     inotify_t *inst = (inotify_t *)file->inode->priv;
     if (!inst) return -EBADF;
-    size_t cap = len < INOT_EVT_MAX * (16 + 256) ? len : INOT_EVT_MAX * (16 + 256);
+    size_t cap = len < 65536 ? len : 65536;
     uint8_t *kb = kmalloc(cap ? cap : 1);
     if (!kb) return -ENOMEM;
     while (1) {
         uint64_t f = spin_lock_irq(&inst->lock);
         size_t out = 0;
-        while (inst->evt_head != inst->evt_tail) {
-            inot_evt_t *e = &inst->evts[inst->evt_head];
+        while (inst->head) {
+            inot_evt_t *e = inst->head;
             /* struct inotify_event { int wd; u32 mask; u32 cookie; u32 len; char name[]; },
              * the name NUL-padded to a multiple of 4 */
-            uint32_t namelen = e->name[0] ? (uint32_t)(strlen(e->name) + 1) : 0;
-            uint32_t padded = (namelen + 3) & ~3u;
+            uint32_t padded = (e->namelen + 3) & ~3u;
             size_t evsize = 16 + padded;
             if (out + evsize > cap) break;   /* staged: the copy out can fault, this lock is IRQ-off */
             uint8_t *ev = kb + out;
@@ -766,11 +781,15 @@ static ssize_t inotify_read_vfs(vfs_file_t *file, void *buf, size_t len)
             memcpy(ev +  4, &e->mask,   4);
             memcpy(ev +  8, &e->cookie, 4);
             memcpy(ev + 12, &padded,    4);
-            if (namelen) memcpy(ev + 16, e->name, namelen);
-            inst->evt_head = (inst->evt_head + 1) % INOT_EVT_MAX;
+            if (e->namelen) memcpy(ev + 16, e->name, e->namelen);
+            if (e->mask == IN_Q_OVERFLOW) inst->overflowed = 0;
+            inst->head = e->next;
+            if (!inst->head) inst->tail = NULL;
+            inst->nevts--;
+            kfree(e);
             out += evsize;
         }
-        int pending = inst->evt_head != inst->evt_tail;
+        int pending = inst->head != NULL;
         if (out) {
             spin_unlock_irq(&inst->lock, f);
             ssize_t r = copy_fop_to_user(buf, kb, out) ? -14 : (ssize_t)out;
@@ -789,21 +808,25 @@ static int inotify_poll_vfs(vfs_file_t *file)
     inotify_t *inst = (inotify_t *)file->inode->priv;
     if (!inst) return 0;
     uint64_t f = spin_lock_irq(&inst->lock);
-    int r = (inst->evt_head != inst->evt_tail) ? 1 : 0;
+    int r = inst->head != NULL;
     spin_unlock_irq(&inst->lock, f);
     return r;
 }
 
+/* the last reference: out of the list (no event reaches it after), then freed */
 static int inotify_close_vfs(vfs_file_t *file)
 {
     inotify_t *inst = (inotify_t *)file->inode->priv;
-    if (inst) {
-        uint64_t f = spin_lock_irq(&inot_pool_lock);
-        if (inst->active) __atomic_sub_fetch(&vfs_inotify_users, 1, __ATOMIC_RELAXED);
-        inst->active = 0;
-        spin_unlock_irq(&inot_pool_lock, f);
-    }
-    file->inode->priv = NULL;   /* inst is pool-managed; vfs_close frees the inode */
+    file->inode->priv = NULL;   /* vfs_close frees the inode */
+    if (!inst) return 0;
+    uint64_t f = spin_lock_irq(&inot_pool_lock);
+    for (inotify_t **pp = &inot_list; *pp; pp = &(*pp)->next)
+        if (*pp == inst) { *pp = inst->next; break; }
+    __atomic_sub_fetch(&vfs_inotify_users, 1, __ATOMIC_RELAXED);
+    spin_unlock_irq(&inot_pool_lock, f);
+    for (inot_watch_t *w = inst->watches, *nw; w; w = nw) { nw = w->next; kfree(w->path); kfree(w); }
+    for (inot_evt_t *e = inst->head, *ne; e; e = ne) { ne = e->next; kfree(e); }
+    kfree(inst);
     return 0;
 }
 
@@ -816,41 +839,46 @@ static vfs_fops_t inotify_fops = {
 
 static long sys_inotify_init1(int flags)
 {
+    if (flags & ~(O_NONBLOCK | O_CLOEXEC)) return -EINVAL;
     /* register the VFS hook on first call */
     if (!vfs_inotify_hook) vfs_inotify_hook = inotify_deliver_event;
+    process_t *p = task_current();
+
+    inotify_t *inst = kmalloc(sizeof(*inst));
+    vfs_inode_t *in = kmalloc(sizeof(*in));
+    vfs_file_t *f = kmalloc(sizeof(*f));
+    if (!inst || !in || !f) { kfree(inst); kfree(in); kfree(f); return -ENOMEM; }
+    inst->uid     = p->uid;
+    inst->wd_next = 1;
+    inst->lock    = (spinlock_t)SPINLOCK_INIT;
 
     uint64_t pl = spin_lock_irq(&inot_pool_lock);
-    inotify_t *inst = NULL;
-    for (int i = 0; i < INOT_MAX; i++) {
-        if (!inot_pool[i].active) { inst = &inot_pool[i]; break; }
+    unsigned long mine = 0;
+    for (inotify_t *i = inot_list; i; i = i->next) if (i->uid == inst->uid) mine++;
+    if (mine >= inotify_max_user_instances) {
+        spin_unlock_irq(&inot_pool_lock, pl);
+        kfree(inst); kfree(in); kfree(f);
+        return -EMFILE;
     }
-    if (inst) {
-        memset(inst, 0, sizeof(*inst));
-        inst->active  = 1;
-        __atomic_add_fetch(&vfs_inotify_users, 1, __ATOMIC_RELAXED);
-        inst->wd_next = 1;
-        inst->lock    = (spinlock_t)SPINLOCK_INIT;
-    }
+    inst->next = inot_list;
+    inot_list  = inst;
+    __atomic_add_fetch(&vfs_inotify_users, 1, __ATOMIC_RELAXED);
     spin_unlock_irq(&inot_pool_lock, pl);
-    if (!inst) return -EMFILE;
 
-    vfs_inode_t *in = kmalloc(sizeof(*in));
-    if (!in) { inst->active = 0; __atomic_sub_fetch(&vfs_inotify_users, 1, __ATOMIC_RELAXED); return -ENOMEM; }
-    memset(in, 0, sizeof(*in));
     in->fops     = &inotify_fops;
     in->priv     = inst;
     in->refcount = 1;
-
-    vfs_file_t *f = kmalloc(sizeof(*f));
-    if (!f) { kfree(in); inst->active = 0; __atomic_sub_fetch(&vfs_inotify_users, 1, __ATOMIC_RELAXED); return -ENOMEM; }
-    memset(f, 0, sizeof(*f));
     f->inode    = in;
     f->refcount = 0;   /* fd_alloc takes the +1; close() frees */
     f->flags    = flags & O_NONBLOCK;
 
-    process_t *p = task_current();
     int fd = fd_alloc(p->fds, f);
-    if (fd < 0) { kfree(f); kfree(in); inst->active = 0; __atomic_sub_fetch(&vfs_inotify_users, 1, __ATOMIC_RELAXED); return fd == -1 ? -12 : fd; }
+    if (fd < 0) {
+        f->refcount = 1;
+        inotify_close_vfs(f);
+        kfree(f); kfree(in);
+        return fd == -1 ? -12 : fd;
+    }
     if (flags & O_CLOEXEC) fd_set_cloexec(p->fds, fd, 1);
     return fd;
 }
@@ -864,40 +892,51 @@ static long sys_inotify_add_watch(int ifd, const char *upath, uint32_t mask)
     if (!inst) return -EBADF;
 
     if (!(mask & 0x00000fffu)) return -EINVAL;   /* no event requested */
+    if ((mask & IN_MASK_ADD) && (mask & IN_MASK_CREATE)) return -EINVAL;
     /* events carry the absolute path, so a relative one would never match */
-    char kpath[PATH_MAX];
+    char *kpath = kmalloc(PATH_MAX);
+    if (!kpath) return -ENOMEM;
     int rp = resolve_path(kpath, AT_FDCWD, upath);
-    if (rp) return rp;
+    if (rp) { kfree(kpath); return rp; }
     path_normalize(kpath);   /* "." is the directory: events carry canonical paths */
-    if (strlen(kpath) >= 256) return -ENAMETOOLONG;    /* inot_watch_t.path */
     long ar = access_check(kpath, 4, AT_EACCESS);     /* a watch reads the directory's names */
-    if (ar) return ar;
+    if (ar) { kfree(kpath); return ar; }
+    inot_watch_t *nw = kmalloc(sizeof(*nw));
+    if (!nw) { kfree(kpath); return -ENOMEM; }
 
+    uint64_t pl = spin_lock_irq(&inot_pool_lock);
     uint64_t f = spin_lock_irq(&inst->lock);
-    /* check if path already watched — update mask */
-    for (int i = 0; i < INOT_WATCH_MAX; i++) {
-        if (inst->watches[i].wd && strcmp(inst->watches[i].path, kpath) == 0) {
-            inst->watches[i].mask = mask;
-            int wd = inst->watches[i].wd;
-            spin_unlock_irq(&inst->lock, f);
-            return wd;
-        }
+    for (inot_watch_t *w = inst->watches; w; w = w->next) {
+        if (strcmp(w->path, kpath) != 0) continue;
+        int wd = w->wd;
+        if (mask & IN_MASK_CREATE) wd = -EEXIST;
+        else w->mask = (mask & IN_MASK_ADD) ? (w->mask | mask) : mask;
+        spin_unlock_irq(&inst->lock, f);
+        spin_unlock_irq(&inot_pool_lock, pl);
+        kfree(nw); kfree(kpath);
+        return wd;
     }
-    /* find free slot */
-    int slot = -1;
-    for (int i = 0; i < INOT_WATCH_MAX; i++) {
-        if (!inst->watches[i].wd) { slot = i; break; }
+    unsigned long mine = 0;
+    for (inotify_t *i = inot_list; i; i = i->next) if (i->uid == inst->uid) mine += (unsigned long)i->nwatches;
+    if (mine >= inotify_max_user_watches) {
+        spin_unlock_irq(&inst->lock, f);
+        spin_unlock_irq(&inot_pool_lock, pl);
+        kfree(nw); kfree(kpath);
+        return -ENOSPC;
     }
-    if (slot < 0) { spin_unlock_irq(&inst->lock, f); return -ENOSPC; }
-    int wd = inst->wd_next++;
-    inst->watches[slot].wd   = wd;
-    inst->watches[slot].mask = mask;
-    strncpy(inst->watches[slot].path, kpath, 255);
-    inst->watches[slot].path[255] = '\0';
+    nw->wd   = inst->wd_next++;
+    nw->mask = mask;
+    nw->path = kpath;
+    nw->next = inst->watches;
+    inst->watches = nw;
+    inst->nwatches++;
+    int wd = nw->wd;
     spin_unlock_irq(&inst->lock, f);
+    spin_unlock_irq(&inot_pool_lock, pl);
     return wd;
 }
 
+/* the watch ends with an IN_IGNORED, as on Linux */
 static long sys_inotify_rm_watch(int ifd, int wd)
 {
     process_t  *p = task_current();
@@ -907,12 +946,16 @@ static long sys_inotify_rm_watch(int ifd, int wd)
     if (!inst) return -EBADF;
 
     uint64_t f = spin_lock_irq(&inst->lock);
-    for (int i = 0; i < INOT_WATCH_MAX; i++) {
-        if (inst->watches[i].wd == wd) {
-            inst->watches[i].wd = 0;
-            spin_unlock_irq(&inst->lock, f);
-            return 0;
-        }
+    for (inot_watch_t **pp = &inst->watches; *pp; pp = &(*pp)->next) {
+        inot_watch_t *w = *pp;
+        if (w->wd != wd) continue;
+        *pp = w->next;
+        inst->nwatches--;
+        inot_queue(inst, wd, IN_IGNORED, 0, NULL);
+        spin_unlock_irq(&inst->lock, f);
+        kfree(w->path);
+        kfree(w);
+        return 0;
     }
     spin_unlock_irq(&inst->lock, f);
     return -EINVAL;
