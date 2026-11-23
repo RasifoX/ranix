@@ -39,6 +39,7 @@ static void pty_test_gap(void);    /* test kernels: PR_RANIX_TEST_HOOK bit 2 */
 #define TCSETSF    0x5404
 #define TIOCSCTTY  0x540E
 #define TIOCGPGRP  0x540F
+#define TIOCGSID   0x5429
 #define TIOCSPGRP  0x5410
 #define TIOCGWINSZ 0x5413
 #define TIOCSWINSZ 0x5414
@@ -406,6 +407,12 @@ static int pty_common_ioctl(pty_t *p, int master, uint32_t cmd, uint64_t arg)
 		pid_t pgrp = pid_to_user(p->fg_pgrp);
 		return copy_to_user((void *)(uintptr_t)arg, &pgrp, sizeof(pgrp)) ? -14 : 0;
 	}
+	case TIOCGSID: {   /* tcgetsid: the session it controls; ENOTTY unless it is the caller's */
+		process_t *cur = task_current();
+		if (!cur || cur->ctty != p) return -ENOTTY;
+		pid_t sid = pid_to_user(cur->sid);
+		return copy_to_user((void *)(uintptr_t)arg, &sid, sizeof(sid)) ? -14 : 0;
+	}
 	case TIOCSPGRP: {
 		pid_t pgrp;
 		if (copy_from_user(&pgrp, (const void *)(uintptr_t)arg, sizeof(pgrp))) return -EFAULT;
@@ -565,7 +572,6 @@ static int master_close(vfs_file_t *file)
 
 static int pts_open(vfs_inode_t *inode, vfs_file_t *file, int flags)
 {
-	(void)flags;
 	int idx = (int)(inode->rdev & 0xFF);
 	if (idx < 0 || idx >= PTY_MAX) return -ENXIO;
 	pty_t *p = &ptys[idx];
@@ -583,6 +589,9 @@ static int pts_open(vfs_inode_t *inode, vfs_file_t *file, int flags)
 	spin_unlock_irq(&p->lock, f);
 	spin_unlock_irq(&pool_lock, pf);
 	file->priv = p;
+	/* a session leader with no terminal takes this one, as Linux's tty_open */
+	if (!(flags & O_NOCTTY) && me && tty_acquire(p, pts_fops_ptr(), 0) == 0 && me->pgrp > 0)
+		p->fg_pgrp = me->pgrp;
 	return 0;
 }
 static ssize_t slave_read(vfs_file_t *file, void *buf, size_t len)

@@ -73,6 +73,9 @@ static void tty_echo_str(tty_t *t, const char *s, int len)
 {
     (void)t;
     fb_tty_console_write(s, len);
+    /* on the screen now: a keystroke's echo waited in the dirty region until
+     * the next write (the serial input path flushed, the keyboard's did not) */
+    fb_tty_flush();
     for (int i = 0; i < len; i++) {
         if (s[i] == '\n') uart_putc('\r');
         uart_putc(s[i]);
@@ -313,6 +316,7 @@ static int tty_poll(vfs_file_t *f)
 #define TIOCGWINSZ 0x5413
 #define TIOCSWINSZ 0x5414
 #define TIOCGPGRP  0x540f
+#define TIOCGSID   0x5429
 #define TIOCSPGRP  0x5410
 #define TIOCSCTTY  0x540e
 #define TIOCNOTTY  0x5422
@@ -376,6 +380,12 @@ static int tty_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
     if (cmd == TIOCGPGRP) {
         pid_t pgrp = pid_to_user(t->fg_pgrp);
         return copy_to_user((void *)(uintptr_t)arg, &pgrp, sizeof(pgrp)) ? -14 : 0;
+    }
+    if (cmd == TIOCGSID) {   /* tcgetsid: the session it controls; ENOTTY unless it is the caller's */
+        process_t *cur = task_current();
+        if (!cur || cur->ctty != t) return -ENOTTY;
+        pid_t sid = pid_to_user(cur->sid);
+        return copy_to_user((void *)(uintptr_t)arg, &sid, sizeof(sid)) ? -14 : 0;
     }
     if (cmd == TIOCSPGRP) {
         pid_t pgrp;
@@ -441,7 +451,23 @@ static int tty_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
     return -ENOTTY;
 }
 
+/* Opening a terminal makes it the controlling terminal of a session leader
+ * that has none, unless O_NOCTTY or the terminal is another session's: Linux's
+ * tty_open_proc_set_tty. /dev/console never does, as in Linux. A shell
+ * started on the screen with setsid (busybox sh, getty) had no terminal, no
+ * foreground group, and took no input. */
+static int tty_open(vfs_inode_t *in, vfs_file_t *f, int flags)
+{
+    (void)f;
+    if ((flags & O_NOCTTY) || (in && in->rdev == 0x0501)) return 0;
+    process_t *cur = task_current();
+    if (cur && tty_acquire(&tty0, &tty_fops, 0) == 0 && cur->pgrp > 0)
+        tty0.fg_pgrp = cur->pgrp;
+    return 0;
+}
+
 static vfs_fops_t tty_fops = {
+    .open  = tty_open,
     .read  = tty_read,
     .write = tty_write,
     .poll  = tty_poll,
