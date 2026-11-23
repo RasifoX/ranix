@@ -794,7 +794,13 @@ static int unix_path_reachable(const sockaddr_un_t *su, int connecting)
     memcpy(kp + n, su->sun_path, slen);
     kp[n + slen] = '\0';
     int r = vfs_path_searchable(kp);
-    if (!r && connecting) r = unix_may_connect(kp);
+    if (!r && connecting) {
+        /* no file by that name: ENOENT, as Linux's unix_find_bsd; refused is
+         * for a name that is there with nobody listening (asyncio tells the
+         * two apart: test_create_unix_connection_pathlike) */
+        vfs_stat_t vs = {0};
+        r = vfs_stat(kp, &vs) != 0 ? -ENOENT : unix_may_connect(kp);
+    }
     kfree(kp);
     return r;
 }
@@ -979,9 +985,15 @@ static int ip_port_taken(socket_t *self, int domain, int type, uint16_t port)
         if (o->domain != domain || o->type != type) continue;
         if (o->local_port != port) continue;
         if (o->orphan) continue;   /* the last of a closed connection holds nothing */
-        if ((self->so_reuseaddr && o->so_reuseaddr) ||
-            (self->so_reuseport && o->so_reuseport))
-            continue;   /* both opted in — sharing allowed */
+        /* both opted in: sharing allowed, except that SO_REUSEADDR does not
+         * reach a listening TCP socket (Linux inet_csk_bind_conflict): a
+         * second server on a port being served is EADDRINUSE, not a silent
+         * second listener (asyncio's test_create_server_addr_in_use) */
+        if (self->so_reuseaddr && o->so_reuseaddr &&
+            !(type == SOCK_STREAM && o->tcp_state == TCP_LISTEN))
+            continue;
+        if (self->so_reuseport && o->so_reuseport)
+            continue;
         taken = 1;
         break;
     }
@@ -1302,7 +1314,11 @@ static long sys_connect(int fd, const void *uaddr, uint32_t addrlen)
 
     long pr = connect_set_peer(s, ka, addrlen, family);
     if (pr) return pr;
-    if (s->type == SOCK_DGRAM) return 0;
+    /* a datagram socket takes its port now, as Linux's inet_dgram_connect
+     * autobinds: getsockname after connect named port 0 while the first send
+     * went out from another */
+    if (s->type == SOCK_DGRAM)
+        return (s->local_port || (s->local_port = free_port(s, s->domain))) ? 0 : -EAGAIN;
     if (s->type != SOCK_STREAM) return -ENOSYS;
     if (!s->dev) return -ENETUNREACH;   /* no network device to reach the peer */
     /* a namespace with only loopback has no way to this peer; the SYN would loop
@@ -1564,6 +1580,8 @@ static long sock_sendto(socket_t *s, int nonblock, const void *buf, size_t len,
      * frame — exactly what a libc syslog write to /dev/log does. */
     if (s->domain == AF_UNIX)
         return unix_send_user(s, buf, len, nonblock, fop);
+    /* a datagram with nowhere to go: no address given, none connected */
+    if (s->type == SOCK_DGRAM && !uaddr && !s->remote_port) return -EDESTADDRREQ;
     if (s->type == SOCK_STREAM)   /* the connected remote; a dst in uaddr means nothing */
         return tcp_stream_tx(s, buf, len, nonblock, fop);
     if (!s->dev) return -EBADF;
@@ -1740,7 +1758,10 @@ static void recv_dgram_name(socket_t *s, skb_t *skb, void *uaddr, uint32_t *klen
         memset(&sa6, 0, sizeof(sa6));
         sa6.sin6_family = AF_INET6;
         sa6.sin6_addr   = skb->src_ip6;
-        sa6.sin6_port   = htons(s->remote_port);
+        /* the datagram's own source port: the socket's peer port is 0 when it
+         * is not connected, and a reply to port 0 reached nobody (asyncio's
+         * test_create_datagram_endpoint_ipv6) */
+        sa6.sin6_port   = htons(skb->src_port ? skb->src_port : s->remote_port);
         sock_name_put(uaddr, &sa6, sizeof(sa6), klen);
     } else if (uaddr) {
         sockaddr_in_t sa;
@@ -2258,9 +2279,12 @@ static long sys_getpeername(int fd, void *uaddr, uint32_t *addrlen)
         if (!s->unix_peer) return -ENOTCONN;
         return sock_name_unix(s->unix_peer, uaddr, addrlen);
     }
+    /* no peer: ENOTCONN, as Linux. An unconnected UDP socket answered
+     * 0.0.0.0:0, and asyncio took its server socket for a connected one and
+     * replied with send(), which failed (test_create_datagram_endpoint) */
+    if (s->type == SOCK_RAW ? (s->domain == AF_INET && !s->remote_ip) : !s->remote_port) return -ENOTCONN;
     if (s->domain == AF_INET6) return sock_name6(&s->remote_ip6, s->remote_port, uaddr, addrlen);
     if (s->v4mapped) {
-        if (!s->remote_port) return -ENOTCONN;
         in6_addr_t a;
         in6_set_v4mapped(&a, s->remote_ip);
         return sock_name6(&a, s->remote_port, uaddr, addrlen);
