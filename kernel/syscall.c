@@ -1129,6 +1129,10 @@ void syscall_handle(arch_context_t *ctx)
 		if (task_current()->walk_err) ret = -task_current()->walk_err;
 		else if (task_current()->walk_denied) ret = -EACCES;
 	}
+	/* a session's call refused by its view rather than its gate: a write to the
+	 * read-only files, a connect with no network. Recorded with the gate's. */
+	if (task_current()->asess && !sec_skip && (ret == -EROFS || ret == -ENETUNREACH))
+		asess_note_refusal(task_current(), n, ret == -EROFS ? ASESS_RULE_FS : ASESS_RULE_NET);
 
 	vfs_walk_done(task_current());
 	slowsys_exit(n, ret, sargs, ss_s, ss_ns);

@@ -44,7 +44,8 @@
  *
  * shows the sessions this user may see, one line each, refreshed every MS
  * milliseconds (default 1000): label, state, tasks, memory, how many calls were
- * refused and the last ones by name (/proc/asess/ID). On a terminal each frame
+ * refused and the last ones by name (/proc/asess/ID), marked (fs) or (net) when
+ * the view refused them rather than the gate. On a terminal each frame
  * replaces the last; elsewhere frames follow one another. -n stops after FRAMES. */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -850,8 +851,10 @@ static void watch_frame(int tty)
 			if (!s) continue;
 			int nr = atoi(s + 8);
 			const char *nm = sysname(nr);
-			char one[32];
-			if (nm) snprintf(one, sizeof one, "%s ", nm); else snprintf(one, sizeof one, "#%d ", nr);
+			/* what refused it: the gate, or the view (fs: read-only files, net: no network) */
+			const char *why = strstr(ln[i], "rule=fs") ? "(fs)" : strstr(ln[i], "rule=net") ? "(net)" : "";
+			char one[40];
+			if (nm) snprintf(one, sizeof one, "%s%s ", nm, why); else snprintf(one, sizeof one, "#%d%s ", nr, why);
 			strncat(last, one, sizeof last - strlen(last) - 1);
 		}
 		printf("%-4s %-14s %-8s %-9s %-15s %-6s %s\n", idstr, lab, state, tk, mem, den, last);

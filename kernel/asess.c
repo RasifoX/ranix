@@ -48,7 +48,7 @@ typedef struct asess {
 	int             *keep;          /* fds surviving into the child */
 	uint32_t         nkeep;
 	uint32_t         denied;
-	struct { int nr; int pid; } recent[ASESS_DENIALS_KEPT];   /* ring, by denied */
+	struct { int nr; int pid; int rule; } recent[ASESS_DENIALS_KEPT];   /* ring, by denied */
 	char             label[ASESS_LABEL_MAX];
 	struct asess    *next;
 } asess_t;
@@ -152,13 +152,20 @@ int asess_syscall_allowed(process_t *p, long nr, long a0, long a1, long a2)
 		if (gate[nr] == GATE_ALLOW) return 1;
 		if (gate[nr] == GATE_ARGS && gate_args(nr, a0, a1, a2)) return 1;
 	}
+	asess_note_refusal(p, nr, ASESS_RULE_GATE);
+	return 0;
+}
+
+void asess_note_refusal(process_t *p, long nr, int rule)
+{
 	asess_t *s = p->asess;
+	if (!s) return;
 	uint64_t f = spin_lock_irq(&asess_lock);
 	uint32_t slot = s->denied++ % ASESS_DENIALS_KEPT;
-	s->recent[slot].nr  = (int)nr;
-	s->recent[slot].pid = task_vpid(p);
+	s->recent[slot].nr   = (int)nr;
+	s->recent[slot].pid  = task_vpid(p);
+	s->recent[slot].rule = rule;
 	spin_unlock_irq(&asess_lock, f);
-	return 0;
 }
 
 /* Pipes, sockets and terminals carry bytes only. Anything with a path or a
@@ -309,6 +316,7 @@ int asess_view(uint64_t id, asess_view_t *out)
 				uint32_t slot = (s->denied - n + i) % ASESS_DENIALS_KEPT;
 				out->recent[i].nr  = s->recent[slot].nr;
 				out->recent[i].pid = s->recent[slot].pid;
+				out->recent[i].rule = s->recent[slot].rule;
 			}
 			r = 0;
 		}

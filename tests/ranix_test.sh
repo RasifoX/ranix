@@ -952,10 +952,14 @@ case "$ISO_OUT" in *FAIL*) echo "$ISO_OUT" | grep FAIL | head -6;; esac
 check "asess-churn"   "OK" "$(timeout 30 /bin/test_asess_churn 2>&1 | tail -1)"
 # ranix-sess watch: a session's refused mount shows by name (the kernel's own
 # syscall list, made at build time); the agent sleeps so the frame finds it
-( /bin/ranix-sess run -r / -u 1000 -l wt -- /bin/sh -c 'mount -t tmpfs t /mnt 2>/dev/null; sleep 3' </dev/null 2>&1 | cat >/dev/null & )
-sleep 1
-check "c-sesswatch"   "wt mount" "$(/bin/ranix-sess watch -n 1 2>&1 | awk '$2 == "wt" {print $2, $NF}')"
-sleep 3
+check "c-asessrefusals" "OK" "$(timeout 20 /bin/test_asess_refusals 2>&1 | tail -1)"
+( /bin/ranix-sess run -r / -u 1000 -l wt -- /bin/sh -c 'mount -t tmpfs t /mnt 2>/dev/null; sleep 6' </dev/null 2>&1 | cat >/dev/null & )
+for _i in 1 2 3 4 5 6 7 8 9 10; do   # up to 5 s for the session to start under load
+	_g=$(/bin/ranix-sess watch -n 1 2>&1 | awk '$2 == "wt" {print $2, $NF}')
+	[ "$_g" = "wt mount" ] && break; sleep 0.5
+done
+check "c-sesswatch"   "wt mount" "$_g"
+sleep 6
 check "unix-shutdown" "OK" "$(timeout 10 /bin/test_unix_shutdown 2>&1 | tail -1)"
 check "asess-mem"     "OK" "$(timeout 60 /bin/test_asess_mem 2>&1 | tail -1)"
 # ".." at a bind root goes back the way the walk came in (chroot and debian-run binds)

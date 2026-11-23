@@ -30,13 +30,21 @@ typedef struct {
 	uint32_t tasks, max_tasks, denied;
 	long     mem_cur, mem_max;
 	char     label[ASESS_LABEL_MAX];
-	struct { int nr; int pid; } recent[ASESS_DENIALS_KEPT];   /* oldest first */
+	struct { int nr; int pid; int rule; } recent[ASESS_DENIALS_KEPT];   /* oldest first */
 	uint32_t nrecent;
 } asess_view_t;
 
 long sys_asess(unsigned int op, int sfd, void *arg, size_t size);
 
 int  asess_syscall_allowed(process_t *p, long nr, long a0, long a1, long a2);
+/* what refused a session's call: the syscall gate, the read-only view of the
+ * files, or the network it does not have */
+#define ASESS_RULE_GATE 0
+#define ASESS_RULE_FS   1
+#define ASESS_RULE_NET  2
+/* a call the gate let through that the view refused (EROFS, ENETUNREACH):
+ * recorded with the gate's, so a watcher sees every refusal */
+void asess_note_refusal(process_t *p, long nr, int rule);
 int  asess_file_allowed(vfs_file_t *f);
 
 /* the fork path; asess_fork and asess_fork_cancel run under sched_lock */

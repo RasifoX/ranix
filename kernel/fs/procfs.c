@@ -2428,7 +2428,10 @@ static int fill_asess_denied(uint64_t id, char *buf, size_t sz)
 	if (asess_view(id, &v) != 0) return 0;
 	pb_t b = { buf, sz };
 	for (uint32_t i = 0; i < v.nrecent; i++) {
-		pb_str(&b, "rule=gate syscall="); pb_u64(&b, (uint64_t)v.recent[i].nr);
+		static const char *const rule[] = { "gate", "fs", "net" };
+		int r = v.recent[i].rule;
+		pb_str(&b, "rule="); pb_str(&b, r >= 0 && r <= 2 ? rule[r] : "gate");
+		pb_str(&b, " syscall="); pb_u64(&b, (uint64_t)v.recent[i].nr);
 		pb_str(&b, " pid=");              pb_u64(&b, (uint64_t)v.recent[i].pid);
 		pb_char(&b, '\n');
 	}
