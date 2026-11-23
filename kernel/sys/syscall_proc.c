@@ -2270,6 +2270,37 @@ static void fill_wait_rusage(void *urusage, process_t *child)
 	copy_to_user(urusage, r, sizeof(r));
 }
 
+/* waitpid(pid) with pid > 0: child is pinned by the caller */
+static long wait_one_child(process_t *p, process_t *child, pid_t pid, wait_snap_t *ws,
+                           int flags, void *rusage)
+{
+	int wnohang = (flags & WNOHANG) != 0;
+	int intr = 0;
+	while (1) {
+		int r = proc_check_or_sleep(child, p, !wnohang && !intr, flags, ws);
+		if (r < 0) return -ECHILD;   /* reaped by another wait, or exits not asked for */
+		if (r == 1) break;           /* zombie, now ours */
+		if (r) return (long)pid;     /* ptrace stop, job stop, continued */
+		if (wnohang) return 0;
+		if (intr && child->state != PROC_DEAD) return -EINTR;   /* mid-exit: wait for it */
+		arch_yield();
+		p->in_wait = 0;
+		if (task_has_actionable_signal()) intr = 1;   /* look once more, as do_waitpid */
+	}
+
+	if (flags & WNOWAIT) return (long)pid;
+	fill_wait_rusage(rusage, child);
+	if (child->pid == child->tgid && child->ppid != p->tgid) {
+		/* a tracee that is someone else's child: they reap it */
+		child->tracer = 0;
+		child->reaped = 0;
+		proc_wake_waiters(child->ppid);
+		return (long)pid;
+	}
+	proc_reap(child);
+	return (long)pid;
+}
+
 /* One wait: ws gets the status word, pid number and uid of the child it
  * reports (wait_snap_t). flags: WNOHANG, WUNTRACED, WCONTINUED, WEXITED (an
  * exit counts only with it) and WNOWAIT (report, reap nothing). */
@@ -2314,30 +2345,9 @@ static long do_waitpid(pid_t pid, wait_snap_t *ws, int flags, void *rusage)
 
 	process_t *child = pid > 0 ? proc_find_child(p->tgid, current_pid_ns(), (int)pid) : NULL;
 	if (!child) return -ECHILD;
-
-	int intr = 0;
-	while (1) {
-		int r = proc_check_or_sleep(child, p, !wnohang && !intr, flags, ws);
-		if (r < 0) return -ECHILD;   /* exited, and the caller did not ask for exits */
-		if (r == 1) break;           /* zombie */
-		if (r) return (long)pid;     /* ptrace stop, job stop, continued */
-		if (wnohang) return 0;
-		if (intr && child->state != PROC_DEAD) return -EINTR;   /* mid-exit: wait for it */
-		arch_yield();
-		p->in_wait = 0;
-		if (task_has_actionable_signal()) intr = 1;   /* as above: look once more */
-	}
-
-	if (flags & WNOWAIT) return (long)pid;
-	fill_wait_rusage(rusage, child);
-	if (child->pid == child->tgid && child->ppid != p->tgid) {
-		child->tracer = 0;
-		proc_wake_waiters(child->ppid);
-		return (long)pid;
-	}
-	child->reaped = 1;
-	proc_reap(child);
-	return (long)pid;
+	long ret = wait_one_child(p, child, pid, ws, flags, rusage);
+	proc_put(child);   /* proc_find_child's pin; a reaped child is freed here */
+	return ret;
 }
 
 /* wait4: exits always count; WEXITED and WNOWAIT are waitid's (Linux EINVAL) */

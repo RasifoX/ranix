@@ -1552,6 +1552,9 @@ void task_exit(void)
 
 /* The child of ppid that namespace ns numbers nr. Searches the process list: a
  * zombie has already left the namespace's map. */
+/* The caller's child numbered nr, pinned (release with proc_put): another
+ * thread of the caller may reap and free it meanwhile. A zombie another wait
+ * has already claimed is no longer a child. */
 process_t *proc_find_child(pid_t ppid, pid_namespace_t *ns, int nr)
 {
 	uint64_t f = spin_lock_irq(&sched_lock);
@@ -1560,7 +1563,11 @@ process_t *proc_find_child(pid_t ppid, pid_namespace_t *ns, int nr)
 	for (process_t *c = sentinel->next; c && c != sentinel; c = c->next) {
 		if (((c->ppid == ppid && (c->pid == c->tgid || c->tracer)) ||
 		     c->tracer == (pid_t)task_current()->pid) &&
-		    task_pid_nr_ns(c, ns) == nr) { found = c; break; }
+		    task_pid_nr_ns(c, ns) == nr && !(c->state == PROC_ZOMBIE && c->reaped)) {
+			found = c;
+			found->refcount++;
+			break;
+		}
 	}
 	spin_unlock_irq(&sched_lock, f);
 	return found;
@@ -1692,6 +1699,14 @@ int proc_check_or_sleep(process_t *child, process_t *parent, int will_sleep, int
 {
 	int keep = (flags & WNOWAIT) != 0;
 	uint64_t f = spin_lock_irq(&sched_lock);
+	/* another thread's wait reaped it first: it is gone (Linux: ECHILD). Two
+	 * waits on one pid both reaped it, freed the process twice, and two new
+	 * processes shared its memory, which looped the process list (CPython's
+	 * asyncio subprocess tests froze the machine) */
+	if (child->state == PROC_ZOMBIE && child->reaped) {
+		spin_unlock_irq(&sched_lock, f);
+		return -2;
+	}
 	int zombie = (child->state == PROC_ZOMBIE) && !group_running(child) &&
 	             !(child->tracer && child->tracer != (pid_t)parent->pid);
 	int ptrace = !zombie && child->ptrace_stop && !child->ptrace_stop_reported &&
@@ -1701,6 +1716,7 @@ int proc_check_or_sleep(process_t *child, process_t *parent, int will_sleep, int
 	int jcont  = !zombie && !ptrace && !jstop && (flags & WCONTINUED) && child->job_continued;
 	int ev = zombie ? 1 : (ptrace ? 2 : (jstop ? 3 : (jcont ? 4 : 0)));
 	if (zombie && !(flags & WEXITED)) ev = -1;
+	if (ev == 1 && !keep) child->reaped = 1;   /* this wait reaps it, no other */
 	if (ptrace && !keep) child->ptrace_stop_reported = 1;
 	if (jstop && !keep)  child->job_stop_reported = 1;
 	if (jcont && !keep)  child->job_continued = 0;
