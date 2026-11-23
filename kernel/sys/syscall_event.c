@@ -473,6 +473,7 @@ static long sys_memfd_create(const char *uname, unsigned int flags)
 
 #define IN_ACCESS        0x00000001u
 #define IN_MODIFY        0x00000002u
+#define IN_ATTRIB        0x00000004u
 #define IN_CREATE        0x00000100u
 #define IN_DELETE        0x00000200u
 #define IN_MOVED_FROM    0x00000040u
@@ -540,6 +541,7 @@ static void inot_queue(inotify_t *inst, int wd, uint32_t mask, uint32_t cookie, 
  * follows), and MOVE_SELF, whose name is the new path, moves it and every
  * watch below it there. */
 static void inotify_deliver_canon(const char *path, uint32_t mask, const char *name);
+static void dnotify_deliver(const char *dir, uint32_t mask);
 
 /* watches hold canonical paths ("dir/./x" is "dir/x"), so events are made so too */
 static void inotify_deliver_event(const char *path, uint32_t mask, const char *name)
@@ -556,8 +558,143 @@ static void inotify_deliver_event(const char *path, uint32_t mask, const char *n
         name = np;
     }
     inotify_deliver_canon(p, mask, name);
+    if (name) dnotify_deliver(p, mask);   /* an entry of directory p */
     kfree(np);
     kfree(p);
+}
+
+/* ── dnotify (fcntl F_NOTIFY) ────────────────────────────────
+ * The old directory watch, on the inotify hook: an open directory asks for a
+ * signal (SIGIO, or F_SETSIG's) to its process when an entry in it is read,
+ * written, made, removed, renamed or changes attributes. Without DN_MULTISHOT
+ * one signal ends it; closing the fd ends it (Linux dnotify_flush). */
+#define DN_ACCESS     0x00000001u
+#define DN_MODIFY     0x00000002u
+#define DN_CREATE     0x00000004u
+#define DN_DELETE     0x00000008u
+#define DN_RENAME     0x00000010u
+#define DN_ATTRIB     0x00000020u
+#define DN_MULTISHOT  0x80000000u
+#define DN_MAX        64
+
+typedef struct {
+    vfs_file_t *file;      /* the directory's open file; NULL: a free slot */
+    void       *owner_fds; /* the fd table that registered it, for close */
+    pid_t       tgid;      /* who hears it */
+    uint32_t    mask;
+    char       *path;      /* canonical, kmalloc'd */
+} dnotify_t;
+
+static dnotify_t dn_pool[DN_MAX];
+static spinlock_t dn_lock = SPINLOCK_INIT;
+static volatile int dn_used;
+
+/* the inotify event an entry change is, as DN_* (Linux convert_arg, inverted) */
+static uint32_t dn_bits_of(uint32_t ev)
+{
+    uint32_t d = 0;
+    if (ev & IN_ACCESS)                     d |= DN_ACCESS;
+    if (ev & IN_MODIFY)                     d |= DN_MODIFY;
+    if (ev & (IN_CREATE | IN_MOVED_TO))     d |= DN_CREATE;
+    if (ev & (IN_DELETE | IN_MOVED_FROM))   d |= DN_DELETE;
+    if (ev & (IN_MOVED_FROM | IN_MOVED_TO)) d |= DN_RENAME;
+    if (ev & IN_ATTRIB)                     d |= DN_ATTRIB;
+    return d;
+}
+
+static void dn_free_slot(dnotify_t *d, char **path_out)
+{
+    *path_out = d->path;
+    d->file = NULL;
+    d->path = NULL;
+    __atomic_sub_fetch(&dn_used, 1, __ATOMIC_RELAXED);
+    __atomic_sub_fetch(&vfs_inotify_users, 1, __ATOMIC_RELAXED);
+}
+
+/* an entry of the canonical directory dir changed: signal who asked */
+static void dnotify_deliver(const char *dir, uint32_t mask)
+{
+    if (!dn_used) return;
+    uint32_t bits = dn_bits_of(mask);
+    if (!bits) return;
+    pid_t who[DN_MAX];
+    int sig[DN_MAX], n = 0;
+    char *drop[DN_MAX];
+    int nd = 0;
+    uint64_t f = spin_lock_irq(&dn_lock);
+    for (int i = 0; i < DN_MAX; i++) {
+        dnotify_t *d = &dn_pool[i];
+        if (!d->file || !(d->mask & bits) || strcmp(d->path, dir) != 0) continue;
+        who[n] = d->tgid;
+        sig[n++] = d->file->owner_sig ? d->file->owner_sig : SIGIO;
+        if (!(d->mask & DN_MULTISHOT)) dn_free_slot(d, &drop[nd++]);
+    }
+    spin_unlock_irq(&dn_lock, f);
+    for (int i = 0; i < nd; i++) kfree(drop[i]);
+    for (int i = 0; i < n; i++) {
+        process_t *p = proc_get(who[i]);
+        if (p) { task_signal(p, sig[i]); proc_put(p); }
+    }
+}
+
+/* f is closed by owner_fds (NULL: its last reference went): its watches end */
+void vfs_dnotify_flush(vfs_file_t *f, void *owner_fds)
+{
+    if (!dn_used) return;
+    char *drop[DN_MAX];
+    int nd = 0;
+    uint64_t fl = spin_lock_irq(&dn_lock);
+    for (int i = 0; i < DN_MAX; i++)
+        if (dn_pool[i].file == f && (!owner_fds || dn_pool[i].owner_fds == owner_fds))
+            dn_free_slot(&dn_pool[i], &drop[nd++]);
+    spin_unlock_irq(&dn_lock, fl);
+    for (int i = 0; i < nd; i++) kfree(drop[i]);
+}
+
+/* fcntl(fd, F_NOTIFY, arg) */
+static long dnotify_fcntl(vfs_file_t *f, unsigned long arg)
+{
+    process_t *cur = task_current();
+    uint32_t mask = (uint32_t)arg & (DN_ACCESS | DN_MODIFY | DN_CREATE | DN_DELETE |
+                                     DN_RENAME | DN_ATTRIB | DN_MULTISHOT);
+    if (!(mask & ~DN_MULTISHOT)) {          /* nothing asked: stop watching */
+        vfs_dnotify_flush(f, cur->fds);
+        return 0;
+    }
+    if (!f->inode || !S_ISDIR(f->inode->mode)) return -ENOTDIR;
+    char *path = kmalloc(PATH_MAX);
+    if (!path) return -ENOMEM;
+    const char *src = f->lpath ? f->lpath : f->path;
+    if (src[0] != '/') { kfree(path); return -EINVAL; }
+    strncpy(path, src, PATH_MAX - 1);
+    path[PATH_MAX - 1] = '\0';
+    path_normalize(path);
+    /* the caller's process hears it, as Linux's __f_setown in fcntl_dirnotify */
+    f->owner = (int)cur->tgid;
+    f->owner_type = F_OWNER_PID;
+    if (!vfs_inotify_hook) vfs_inotify_hook = inotify_deliver_event;
+    uint64_t fl = spin_lock_irq(&dn_lock);
+    dnotify_t *slot = NULL;
+    for (int i = 0; i < DN_MAX; i++) {
+        dnotify_t *d = &dn_pool[i];
+        if (d->file == f && d->owner_fds == cur->fds) {   /* again: the masks add up */
+            d->mask |= mask;
+            spin_unlock_irq(&dn_lock, fl);
+            kfree(path);
+            return 0;
+        }
+        if (!d->file && !slot) slot = d;
+    }
+    if (!slot) { spin_unlock_irq(&dn_lock, fl); kfree(path); return -ENOSPC; }
+    slot->file = f;
+    slot->owner_fds = cur->fds;
+    slot->tgid = cur->tgid;
+    slot->mask = mask;
+    slot->path = path;
+    __atomic_add_fetch(&dn_used, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&vfs_inotify_users, 1, __ATOMIC_RELAXED);
+    spin_unlock_irq(&dn_lock, fl);
+    return 0;
 }
 
 static void inotify_deliver_canon(const char *path, uint32_t mask, const char *name)

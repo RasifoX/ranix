@@ -635,6 +635,7 @@ static long fcntl_lock(vfs_file_t *f, int cmd, uint64_t arg)
 #define F_GETOWN_EX  16
 #define F_SETLEASE   1024
 #define F_GETLEASE   1025
+static long dnotify_fcntl(vfs_file_t *f, unsigned long arg);   /* syscall_event.c */
 #define F_NOTIFY     1026
 #define F_SETPIPE_SZ 1031
 #define F_GETPIPE_SZ 1032
@@ -779,9 +780,16 @@ static long sys_fcntl(int fd, int cmd, uint64_t arg)
 		fput(f);
 		return r;
 	}
+	case F_NOTIFY: {
+		vfs_file_t *f = fget_raw(p->fds, fd);
+		if (!f) return -EBADF;
+		long r = (f->flags & O_PATH) ? -EBADF : dnotify_fcntl(f, arg);
+		fput(f);
+		return r;
+	}
 	/* Not here, and saying so: a success that does nothing would let a caller
-	 * believe it is notified (F_NOTIFY, dnotify) or that a memfd is sealed. */
-	case F_NOTIFY: case F_ADD_SEALS: case F_GET_SEALS:
+	 * believe that a memfd is sealed. */
+	case F_ADD_SEALS: case F_GET_SEALS:
 	default: return fd_get_raw(p->fds, fd) ? -22 : -9;
 	}
 }

@@ -2421,6 +2421,7 @@ void fput(vfs_file_t *f)
 	if (atomic_sub_fetch32((volatile uint32_t *)&f->refcount, 1) != 0) return;
 	vfs_flock_release(f);
 	vfs_posix_drop_ofd(f);
+	vfs_dnotify_flush(f, NULL);
 	if (!(f->flags & O_PATH)) {         /* an O_PATH file was never opened */
 		notify_file(f, (f->flags & 3) != 0 ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE);
 		if (f->inode && f->inode->fops && f->inode->fops->close)
@@ -2954,6 +2955,7 @@ void vfs_file_put(vfs_file_t *f)
 	if (atomic_sub_fetch32((volatile uint32_t *)&f->refcount, 1) == 0) {
 		vfs_flock_release(f);
 		vfs_posix_drop_ofd(f);
+		vfs_dnotify_flush(f, NULL);
 		if (!(f->flags & O_PATH)) {     /* an O_PATH file was never opened */
 			notify_file(f, (f->flags & 3) != 0 ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE);
 			if (f->inode && f->inode->fops && f->inode->fops->close)
@@ -2971,6 +2973,7 @@ int vfs_close(int fd)
 	vfs_file_t *f = fd_remove(p->fds, fd);   /* atomic detach: only one close wins */
 	if (!f) return -1;
 	if (f->inode && p) vfs_posix_drop_pid_inode(f->inode, (int)p->tgid);
+	if (p) vfs_dnotify_flush(f, p->fds);    /* its dnotify watch ends with the fd */
 	fput(f);
 	return 0;
 }
