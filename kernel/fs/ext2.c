@@ -163,6 +163,29 @@ typedef struct __attribute__((packed)) {
 	uint32_t i_projid;
 } ext2_inode_t;
 
+/* uid and gid are 32-bit on disk: the low half in i_uid_lo/i_gid_lo, the high
+ * half in the Linux osd2 area (l_i_uid_high at 4, l_i_gid_high at 6, little
+ * endian), as Linux writes them unless mounted nouid32 */
+static uint32_t ino_uid(const ext2_inode_t *r)
+{
+	return r->i_uid_lo | (uint32_t)(r->i_osd2[4] | r->i_osd2[5] << 8) << 16;
+}
+static uint32_t ino_gid(const ext2_inode_t *r)
+{
+	return r->i_gid_lo | (uint32_t)(r->i_osd2[6] | r->i_osd2[7] << 8) << 16;
+}
+static void ino_set_uid(ext2_inode_t *r, uint32_t uid)
+{
+	r->i_uid_lo = (uint16_t)uid;
+	r->i_osd2[4] = (uint8_t)(uid >> 16); r->i_osd2[5] = (uint8_t)(uid >> 24);
+}
+static void ino_set_gid(ext2_inode_t *r, uint32_t gid)
+{
+	r->i_gid_lo = (uint16_t)gid;
+	r->i_osd2[6] = (uint8_t)(gid >> 16); r->i_osd2[7] = (uint8_t)(gid >> 24);
+}
+
+
 typedef struct __attribute__((packed)) {
 	uint32_t inode;
 	uint16_t rec_len;
@@ -1161,8 +1184,8 @@ static void iforget(ext2_fs_t *fs, ext2_inode_priv_t *p)
 static void vn_fill(ext2_fs_t *fs, const ext2_inode_t *raw, vfs_inode_t *vi)
 {
 	vi->mode  = raw->i_mode;
-	vi->uid   = raw->i_uid_lo;
-	vi->gid   = raw->i_gid_lo;
+	vi->uid   = ino_uid(raw);
+	vi->gid   = ino_gid(raw);
 	vi->size  = ino_size(raw);
 	vi->nlink = raw->i_links_count;
 	vi->atime = raw->i_atime;
@@ -2131,8 +2154,8 @@ static ext2_inode_priv_t *ino_new(ext2_fs_t *fs, ext2_inode_priv_t *dp, uint16_t
 	p->raw.i_mode        = mode;
 	p->raw.i_links_count = links;
 	process_t *t = task_current();
-	p->raw.i_uid_lo = (uint16_t)task_fsuid(t);
-	p->raw.i_gid_lo = (uint16_t)task_fsgid(t);
+	ino_set_uid(&p->raw, task_fsuid(t));
+	ino_set_gid(&p->raw, task_fsgid(t));
 	if (fs->inode_size >= sizeof(ext2_inode_t)) p->raw.i_extra_isize = 32;
 	ino_stamp(fs, &p->raw, NULL, 1);
 	p->raw.i_atime = p->raw.i_mtime;
@@ -2511,8 +2534,8 @@ static int ext2_setattr(vfs_inode_t *vi, const vfs_iattr_t *a)
 	int ns = has_nsec(fs, in);
 	mutex_lock(&fs->lock);
 	if (a->valid & ATTR_MODE) in->i_mode = (uint16_t)((in->i_mode & 0xF000) | (vi->mode & 0xFFF));
-	if (a->valid & ATTR_UID)  in->i_uid_lo = (uint16_t)vi->uid;
-	if (a->valid & ATTR_GID)  in->i_gid_lo = (uint16_t)vi->gid;
+	if (a->valid & ATTR_UID)  ino_set_uid(in, vi->uid);
+	if (a->valid & ATTR_GID)  ino_set_gid(in, vi->gid);
 	if (a->valid & ATTR_ATIME) { in->i_atime = (uint32_t)vi->atime; if (ns) in->i_atime_extra = vi->atime_nsec << 2; }
 	if (a->valid & ATTR_MTIME) { in->i_mtime = (uint32_t)vi->mtime; if (ns) in->i_mtime_extra = vi->mtime_nsec << 2; }
 	if (a->valid & ATTR_CTIME) { in->i_ctime = (uint32_t)vi->ctime; if (ns) in->i_ctime_extra = vi->ctime_nsec << 2; }
@@ -2639,8 +2662,8 @@ static int ext2_stat(vfs_inode_t *vi, vfs_stat_t *out)
 	out->ino   = vi->ino;
 	out->mode  = in->i_mode;
 	out->nlink = in->i_links_count;
-	out->uid   = in->i_uid_lo;
-	out->gid   = in->i_gid_lo;
+	out->uid   = ino_uid(in);
+	out->gid   = ino_gid(in);
 	out->size  = ino_size(in);
 	out->rdev  = vi->rdev;
 	out->atime = in->i_atime; out->atime_nsec = ns ? in->i_atime_extra >> 2 : 0;
