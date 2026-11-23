@@ -404,7 +404,7 @@ static void ps2_service(void)
 {
     for (int i = 0; i < 16; i++) {
         uint8_t st = inb(PS2_STATUS);
-        if (!(st & ST_OBF))
+        if (!(st & ST_OBF) || st == 0xFF)   /* empty, or no controller at all */
             return;
         uint8_t b = inb(PS2_DATA);
         int aux = (st & ST_AUX) != 0;
@@ -601,7 +601,12 @@ static void aux_init(void)
 
 void ps2_kbd_init(void)
 {
-    while (inb(PS2_STATUS) & 0x01)
+    /* No i8042 on the bus (a legacy-free PC, QEMU's i8042=off): its status
+     * port floats to 0xFF, whose "output full" bit never clears, and draining
+     * it waited forever, which stopped the boot. Drain a bounded handful. */
+    if (inb(PS2_STATUS) == 0xFF)
+        kprintf(KERN_INFO "ps2: no i8042 controller\n");
+    for (int i = 0; i < 16 && (inb(PS2_STATUS) & 0x01) && inb(PS2_STATUS) != 0xFF; i++)
         inb(PS2_DATA);
 
     aux_init();
