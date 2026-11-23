@@ -26,6 +26,9 @@
 void   kprintf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void   klog_setup(void);           /* once the command line is known */
 void   klog_set_console_level(int level);
+int    klog_get_console_level(void);
+int    klog_level_from_linux(int n);     /* Linux console_loglevel (1-8) to a KLOG_ level */
+int    klog_level_to_linux(int level);
 void   kpanic(const char *msg) __attribute__((noreturn));
 void   panic_report(const char *msg, arch_context_t *ctx) __attribute__((noreturn));
 /* The panic screen's arch parts (arch/<arch>/exceptions.c): keep the fault

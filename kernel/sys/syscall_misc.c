@@ -1259,6 +1259,25 @@ static long sys_syslog(int type, char *buf, int len)
 	}
 	if (type == 10)
 		return (long)kprintf_log_len();
+	/* the console's share of the log (dmesg -n, -D, -E), as Linux: these
+	 * answered 0 and changed nothing, so a boot script could not quiet the
+	 * console before handing it to a person */
+	static int saved_level = -1;
+	if (type == 6) {                                  /* SYSLOG_ACTION_CONSOLE_OFF */
+		if (saved_level < 0) saved_level = klog_get_console_level();
+		klog_set_console_level(KLOG_ERR);
+		return 0;
+	}
+	if (type == 7) {                                  /* SYSLOG_ACTION_CONSOLE_ON */
+		if (saved_level >= 0) { klog_set_console_level(saved_level); saved_level = -1; }
+		return 0;
+	}
+	if (type == 8) {                                  /* SYSLOG_ACTION_CONSOLE_LEVEL */
+		if (len < 1 || len > 8) return -EINVAL;
+		klog_set_console_level(klog_level_from_linux(len));
+		saved_level = -1;
+		return 0;
+	}
 	return 0;
 }
 

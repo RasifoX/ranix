@@ -603,6 +603,7 @@ typedef struct {
 #define PROC_F_SYS_HZ            30
 #define PROC_F_SYS_HOSTNAME      31
 #define PROC_F_SYS_OSTYPE        26
+#define PROC_F_SYS_PRINTK        106   /* console, default, minimum, boot-time default levels */
 #define PROC_F_SYS_DOMAINNAME    32
 #define PROC_F_SYS_OVERCOMMIT    33
 #define PROC_F_SYS_NGROUPS_MAX   34
@@ -859,6 +860,7 @@ static int fill_sysctl(char *tmp, int type)
 	int n = 0;
 	switch (type) {
 	case PROC_F_SYS_HZ:           { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"100\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
+	case PROC_F_SYS_PRINTK: { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_u64(&b,(uint64_t)klog_level_to_linux(klog_get_console_level())); pb_str(&b,"\t4\t1\t7\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
 	case PROC_F_SYS_OSTYPE:       { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b, task_current()->uname_linux ? "Linux" : "Ranix"); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
 	case PROC_F_SYS_HOSTNAME:     { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,current_uts()->nodename); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
 	case PROC_F_SYS_DOMAINNAME:   { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,current_uts()->domainname); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
@@ -1017,6 +1019,22 @@ static ssize_t hostname_write(const void *buf, size_t len)
 	return (ssize_t)len;
 }
 
+/* /proc/sys/kernel/printk: its first number is the console level, as dmesg -n */
+static ssize_t printk_sysctl_write(const void *buf, size_t len)
+{
+	process_t *c = task_current();
+	if (c && c->euid != 0 && !capable_task(c, CAP_SYS_ADMIN)) return -EPERM;
+	char tmp[16];
+	size_t n = len < sizeof(tmp) - 1 ? len : sizeof(tmp) - 1;
+	if (copy_fop_from_user(tmp, buf, n) != 0) return -EFAULT;
+	tmp[n] = '\0';
+	size_t i = 0;
+	while (i < n && (tmp[i] == ' ' || tmp[i] == '\t')) i++;
+	if (tmp[i] < '1' || tmp[i] > '8') return -EINVAL;
+	klog_set_console_level(klog_level_from_linux(tmp[i] - '0'));
+	return (ssize_t)len;
+}
+
 static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 {
 	procfs_inode_priv_t *pr = f->inode->priv;
@@ -1112,6 +1130,7 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 		suid_dumpable = tmp[i] - '0';
 		return (ssize_t)len;
 	}
+	if (pr->type == PROC_F_SYS_PRINTK) return printk_sysctl_write(buf, len);
 	if (pr->type == PROC_F_SYS_KPTR_RESTRICT || pr->type == PROC_F_SYS_DMESG_RESTRICT) {
 		process_t *c = task_current();
 		if (c && c->euid != 0 && !capable_task(c, CAP_SYS_ADMIN)) return -EPERM;
@@ -3019,7 +3038,9 @@ static const struct { const char *name; int type; } net_files[] = {
 	{ "unix",    PROC_F_NET_UNIX  },
 	{ "pnp",     PROC_F_NET_PNP   },
 };
-#define NET_FILES_N 7
+/* Each table's count is the table's own: a hand-written 19 hid sem and msgmni
+ * once an entry was added to /proc/sys/kernel. */
+#define NET_FILES_N ((int)(sizeof(net_files) / sizeof(net_files[0])))
 
 static vfs_inode_t *procfs_netdir_inode(void);
 
@@ -3081,6 +3102,7 @@ typedef struct { const char *name; int type; } procfs_sysfile_t;
 
 static procfs_sysfile_t sys_kernel_files[] = {
 	{ "ostype",        PROC_F_SYS_OSTYPE      }, /* uname's sysname, as on Linux */
+	{ "printk",        PROC_F_SYS_PRINTK      }, /* the console's log level (dmesg -n) */
 	{ "hostname",      PROC_F_SYS_HOSTNAME    },
 	{ "domainname",    PROC_F_SYS_DOMAINNAME  },
 	{ "ngroups_max",   PROC_F_SYS_NGROUPS_MAX },
@@ -3101,7 +3123,7 @@ static procfs_sysfile_t sys_kernel_files[] = {
 	{ "msgmni",         PROC_F_SYS_IPC_FIRST + 5 },   /* writable, as Linux's */
 	{ "sem",            PROC_F_SYS_SEM },
 };
-#define SYS_KERNEL_N 19
+#define SYS_KERNEL_N ((int)(sizeof(sys_kernel_files) / sizeof(sys_kernel_files[0])))
 
 /* /proc/sys/vm — overcommit_memory lives here in Linux (not under kernel.*) */
 static procfs_sysfile_t sys_vm_files[] = {
@@ -3110,7 +3132,7 @@ static procfs_sysfile_t sys_vm_files[] = {
 	{ "swappiness",        PROC_F_SYS_SWAPPINESS    },
 	{ "mmap_min_addr",     PROC_F_SYS_MMAP_MIN      },   /* read-only */
 };
-#define SYS_VM_N 4
+#define SYS_VM_N ((int)(sizeof(sys_vm_files) / sizeof(sys_vm_files[0])))
 
 static procfs_sysfile_t sys_net_core_files[] = {
 	{ "somaxconn",       PROC_F_SYS_SOMAXCONN    },
@@ -3119,7 +3141,7 @@ static procfs_sysfile_t sys_net_core_files[] = {
 	{ "rmem_max",        PROC_F_SYS_RMEM_MAX     },
 	{ "wmem_max",        PROC_F_SYS_WMEM_MAX     },
 };
-#define SYS_NET_CORE_N 5
+#define SYS_NET_CORE_N ((int)(sizeof(sys_net_core_files) / sizeof(sys_net_core_files[0])))
 
 static procfs_sysfile_t sys_fs_files[] = {
 	{ "pipe-max-size", PROC_F_SYS_PIPE_MAX },
@@ -3128,7 +3150,7 @@ static procfs_sysfile_t sys_fs_files[] = {
 	{ "dentry-state", PROC_F_SYS_DENTRY  },
 	{ "suid_dumpable", PROC_F_SYS_SUID_DUMPABLE },
 };
-#define SYS_FS_N 5
+#define SYS_FS_N ((int)(sizeof(sys_fs_files) / sizeof(sys_fs_files[0])))
 
 /* forward declarations */
 static vfs_inode_t *procfs_sysdir_inode(void);
@@ -3143,6 +3165,7 @@ static vfs_inode_t *procfs_sysfile_inode(int type)
 	if (in && (type == PROC_F_SYS_HOSTNAME ||
 	           type == PROC_F_SYS_KPTR_RESTRICT ||
 	           type == PROC_F_SYS_DMESG_RESTRICT ||
+	           type == PROC_F_SYS_PRINTK ||
 	           type == PROC_F_SYS_PIPE_MAX ||
 	           type == PROC_F_SYS_SUID_DUMPABLE ||
 	           type == PROC_F_SYS_CORE_PATTERN ||
