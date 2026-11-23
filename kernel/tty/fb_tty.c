@@ -32,6 +32,19 @@ static fb_info_t  _virt;
 static u32  _cols, _rows;
 static u32  _cur_col, _cur_row;
 static u8  *shadow;
+/* The shadow's text rows are a ring: a scroll moves _top (pixel rows, a
+ * multiple of FONT_H) and blanks one row, where it copied the whole shadow up
+ * (1.2 MB per line at 640x480, with interrupts off). Pixel rows below the last
+ * whole text row are not in the ring. */
+static u32  _top;
+
+/* LOCK HELD: logical pixel row y of the shadow */
+static inline u8 *srow(u32 y)
+{
+    u32 ring = _rows * FONT_H;
+    if (y < ring) { y += _top; if (y >= ring) y -= ring; }
+    return shadow + (size_t)y * _fb->pitch;
+}
 static u32  _dirty_y0, _dirty_y1;
 
 static spinlock_t fb_tty_lock = SPINLOCK_INIT;
@@ -103,7 +116,7 @@ static void hw_put(u8 *dst, u32 px)
 static void hw_row(u32 y, u32 x0, u32 n, u32 invert)
 {
     u32 bpp = (_hw->depth + 7) / 8;
-    const u32 *src = (const u32 *)(shadow + y * _fb->pitch) + x0;
+    const u32 *src = (const u32 *)srow(y) + x0;
     u8 *dst = (u8 *)_hw->fb + y * _hw->pitch + x0 * bpp;
     for (u32 x = 0; x < n; x++, dst += bpp) hw_put(dst, src[x] ^ invert);
 }
@@ -117,16 +130,24 @@ static void flush_region(u32 y_start, u32 y_end)
         for (u32 y = y_start; y < y_end; y++) hw_row(y, 0, _fb->width, 0);
         return;
     }
-    u8 *dst = (u8 *)_fb->fb + y_start * _fb->pitch;
-    u8 *src = shadow + y_start * _fb->pitch;
-    memcpy(dst, src, (y_end - y_start) * _fb->pitch);
+    /* the ring wraps once at most: two runs */
+    while (y_start < y_end) {
+        u32 ring = _rows * FONT_H, n = y_end - y_start;
+        if (y_start < ring && _top) {
+            u32 phys = y_start + _top >= ring ? y_start + _top - ring : y_start + _top;
+            u32 until_wrap = phys < _top ? ring - y_start : ring - phys;
+            if (n > until_wrap) n = until_wrap;
+        }
+        memcpy((u8 *)_fb->fb + (size_t)y_start * _fb->pitch, srow(y_start), (size_t)n * _fb->pitch);
+        y_start += n;
+    }
 }
 
 /* LOCK HELD */
 static void flush_all(void)
 {
     if (_fb != _hw) { flush_region(0, _fb->height); return; }
-    memcpy(_fb->fb, shadow, _fb->height * _fb->pitch);
+    flush_region(0, _fb->height);
 }
 
 /* LOCK HELD */
@@ -138,7 +159,7 @@ static void cursor_erase_from_fb(void)
     for (u32 y = 0; y < FONT_H && py + y < _fb->height; y++) {
         if (_fb != _hw) { hw_row(py + y, px, FONT_W, 0); continue; }
         u32 *dst = (u32 *)((u8 *)_fb->fb + (py + y) * _fb->pitch) + px;
-        u32 *src = (u32 *)(shadow         + (py + y) * _fb->pitch) + px;
+        u32 *src = (u32 *)srow(py + y) + px;
         for (u32 x = 0; x < FONT_W; x++) dst[x] = src[x];
     }
     _cursor_on_fb = 0;
@@ -182,9 +203,10 @@ static void dirty_flush_locked(void)
 static void scroll_up(void)
 {
     u32 row_bytes = FONT_H * _fb->pitch;
-    memcpy(shadow, shadow + row_bytes, (_rows - 1) * row_bytes);
+    _top += FONT_H;
+    if (_top >= _rows * FONT_H) _top = 0;
     u64 bg = (u64)_cur_bg | ((u64)_cur_bg << 32);
-    u64 *last = (u64 *)(shadow + (_rows - 1) * row_bytes);
+    u64 *last = (u64 *)srow((_rows - 1) * FONT_H);   /* the old top row, contiguous */
     u32 count = row_bytes / 8;
     for (u32 i = 0; i < count; i++) last[i] = bg;
     /* dirty region covers entire screen after a scroll */
@@ -199,7 +221,7 @@ static void draw_glyph(u32 col, u32 row, u32 cp)
     u32 px = col * FONT_W;
     u32 py = row * FONT_H;
     for (u32 y = 0; y < FONT_H; y++) {
-        u32 *line = (u32 *)(shadow + (py + y) * _fb->pitch);
+        u32 *line = (u32 *)srow(py + y);
         u8 bits = glyph[y / _scale];
         for (u32 x = 0; x < FONT_W; x++)
             line[px + x] = (bits & (0x80 >> (x / _scale))) ? _cur_fg : _cur_bg;
@@ -344,6 +366,7 @@ static void execute_csi(char cmd)
             u64 bg = (u64)_cur_bg | ((u64)_cur_bg << 32);
             u64 *ptr = (u64 *)shadow;
             for (u32 i = 0; i < shadow_size / 8; i++) ptr[i] = bg;
+            _top = 0;
             _dirty_y0 = 0; _dirty_y1 = _fb->height;
             _cur_col = 0; _cur_row = 0;
         } else if (p0 == 0) {
@@ -638,6 +661,7 @@ void fb_tty_clear_shadow(void)
     u64 bg = (u64)_def_bg | ((u64)_def_bg << 32);
     u64 *p = (u64 *)shadow;
     for (u32 i = 0; i < shadow_size / 8; i++) p[i] = bg;
+    _top = 0;
     _cur_col  = 0;
     _cur_row  = 0;
     _dirty_y0 = _fb->height;
@@ -656,6 +680,7 @@ void fb_tty_clear(void)
     u64 bg = (u64)_def_bg | ((u64)_def_bg << 32);
     u64 *p = (u64 *)shadow;
     for (u32 i = 0; i < shadow_size / 8; i++) p[i] = bg;
+    _top = 0;
     _cur_col  = 0;
     _cur_row  = 0;
     _cur_fg   = _def_fg;
