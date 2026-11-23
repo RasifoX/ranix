@@ -551,6 +551,23 @@ static long sys_getrusage(int who, void *usage)
 	r[1] = (int64_t)((ut % hz) * (1000000 / hz));    /* ru_utime.tv_usec */
 	r[2] = (int64_t)(st / hz);                       /* ru_stime.tv_sec  */
 	r[3] = (int64_t)((st % hz) * (1000000 / hz));    /* ru_stime.tv_usec */
+	/* the counters: ru_maxrss (KB), ru_minflt, ru_majflt, ru_nvcsw, ru_nivcsw.
+	 * SELF sums the live threads of the group (ended ones were added to the
+	 * leader); THREAD is this one; CHILDREN the reaped ones. */
+	uint64_t mf = 0, jf = 0, vc = 0, ic = 0, rss = 0;
+	if (who == -1) {
+		mf = p->cmin_flt; jf = p->cmaj_flt; vc = p->cnvcsw; ic = p->cnivcsw; rss = p->cmaxrss_kb;
+	} else {
+		uint64_t c[5];
+		proc_rusage_counts(p, who == 1, c);
+		mf = c[0]; jf = c[1]; vc = c[2]; ic = c[3]; rss = c[4];
+		if (p->vm && (uint64_t)p->vm->rss_hiwater / 1024 > rss) rss = (uint64_t)p->vm->rss_hiwater / 1024;
+	}
+	r[4]  = (int64_t)rss;
+	r[8]  = (int64_t)mf;   /* ru_minflt: after ixrss, idrss, isrss */
+	r[9]  = (int64_t)jf;
+	r[16] = (int64_t)vc;   /* after nswap, inblock, oublock, msgsnd, msgrcv, nsignals */
+	r[17] = (int64_t)ic;
 	if (copy_to_user(usage, r, sizeof(r)) != 0) return -EFAULT;
 	return 0;
 }

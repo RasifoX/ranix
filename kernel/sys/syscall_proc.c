@@ -1963,6 +1963,8 @@ static void exec_switch_vm(process_t *p, vm_space_t *new_vm, const elf_info_t *e
                            const exec_entry_t *en, int secure_exec)
 {
 	vm_space_t *old_vm = p->vm;
+	if (old_vm && (uint64_t)old_vm->rss_hiwater / 1024 > p->maxrss_kb)   /* ru_maxrss outlives exec */
+		p->maxrss_kb = (uint64_t)old_vm->rss_hiwater / 1024;
 	p->vm        = new_vm;
 	p->vm->brk   = ei->load_end;
 	p->vm->mmap_next = en->mmap_base;

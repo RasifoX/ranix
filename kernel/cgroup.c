@@ -175,6 +175,8 @@ int cgroup_charge_mem(vm_space_t *vm, void *cgp, long n)
 		return -1;
 	}
 	cg_vm_add(vm, cg, n);
+	if (vm->mem_charged - vm->pt_charged > vm->rss_hiwater)
+		vm->rss_hiwater = vm->mem_charged - vm->pt_charged;
 	spin_unlock_irq(&cg_lock, f);
 	return 0;
 }

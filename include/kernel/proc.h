@@ -129,6 +129,11 @@ typedef struct process {
 	uint64_t        stime_ticks;    /* ticks spent in kernel (syscalls) */
 	uint64_t        cutime_ticks;   /* reaped children's user time (times(2)) */
 	uint64_t        cstime_ticks;   /* reaped children's system time */
+	/* getrusage counters: this thread's, and (c*) the reaped children's. A
+	 * thread that ends adds its own to its group leader's. */
+	uint64_t        min_flt, maj_flt, nvcsw, nivcsw;
+	uint64_t        cmin_flt, cmaj_flt, cnvcsw, cnivcsw;
+	uint64_t        maxrss_kb, cmaxrss_kb;   /* peak resident set, kept across exec */
 	int             nice;          /* -20..19, default 0 */
 	int             oom_score_adj; /* -1000 (never) .. 1000, /proc/PID/oom_score_adj; inherited */
 	int             uname_linux;   /* uname says "Linux": Linux-only programs (Java checks os.name); inherited, kept on exec */
@@ -430,6 +435,9 @@ void       task_force_seccomp(uint64_t call_addr, int nr, uint32_t arch, int dat
 int        task_fault_fatal(int sig);
 int        task_dequeue_signal(process_t *p, uint64_t set, sigqueue_t *si, int *have);
 void       task_exit(void);
+/* getrusage counters of p (thread_only) or of its live thread group:
+ * minflt, majflt, nvcsw, nivcsw, maxrss KB */
+void       proc_rusage_counts(process_t *p, int thread_only, uint64_t out[5]);
 
 process_t *task_current(void);
 

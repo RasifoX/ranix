@@ -113,6 +113,7 @@ vm_space_t *vm_create(void)
 	vs->root = NULL;
 	vs->vmas = NULL;
 	vs->vma_gone = NULL;
+	vs->rss_hiwater = 0;
 	vs->mem_cg = NULL;
 	vs->mem_charged = 0;
 	vs->pt_charged = 0;
@@ -602,6 +603,7 @@ vm_space_t *vm_copy(vm_space_t *vs)
 	new_vs->root = NULL;
 	new_vs->vmas = NULL;
 	new_vs->vma_gone = NULL;
+	new_vs->rss_hiwater = 0;
 	new_vs->mem_cg = NULL;
 	new_vs->mem_charged = 0;
 	new_vs->pt_charged = 0;

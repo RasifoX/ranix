@@ -547,6 +547,19 @@ static pid_t fork_publish(process_t *child, process_t *parent, struct asess *ent
 	return ret;
 }
 
+void proc_rusage_counts(process_t *p, int thread_only, uint64_t out[5])
+{
+	for (int i = 0; i < 5; i++) out[i] = 0;
+	uint64_t f = spin_lock_irq(&sched_lock);
+	process_t *hs = proctab[0];
+	for (process_t *t = hs->next; t && t != hs; t = t->next) {
+		if (thread_only ? t != p : t->tgid != p->tgid) continue;
+		out[0] += t->min_flt; out[1] += t->maj_flt; out[2] += t->nvcsw; out[3] += t->nivcsw;
+		if (t->maxrss_kb > out[4]) out[4] = t->maxrss_kb;
+	}
+	spin_unlock_irq(&sched_lock, f);
+}
+
 /* Release what a half-made forked child holds (not the PCB, not its pid ns). */
 static void fork_undo(process_t *child)
 {
@@ -1323,6 +1336,8 @@ static void exit_hangup_session(process_t *p)
 static void exit_release(process_t *p)
 {
 	uint64_t f = spin_lock_irq(&sched_lock);
+	if (p->vm && (uint64_t)p->vm->rss_hiwater / 1024 > p->maxrss_kb)   /* getrusage ru_maxrss */
+		p->maxrss_kb = (uint64_t)p->vm->rss_hiwater / 1024;
 	vm_space_t *dying_vm  = p->vm;   p->vm  = NULL;
 	fd_table_t *dying_fds = p->fds;  p->fds = NULL;
 	sighand_t  *dying_sh  = p->sighand; p->sighand = NULL;
@@ -1755,6 +1770,19 @@ void proc_reap(process_t *child)
 	if (par) {
 		par->cutime_ticks += child->utime_ticks + child->cutime_ticks;
 		par->cstime_ticks += child->stime_ticks + child->cstime_ticks;
+		/* getrusage: a thread's counters are its group's own, a child's (and
+		 * its reaped children's) go to RUSAGE_CHILDREN */
+		int thread = child->pid != child->tgid;
+		uint64_t *mf = thread ? &par->min_flt : &par->cmin_flt, *jf = thread ? &par->maj_flt : &par->cmaj_flt;
+		uint64_t *vc = thread ? &par->nvcsw : &par->cnvcsw, *ic = thread ? &par->nivcsw : &par->cnivcsw;
+		*mf += child->min_flt + (thread ? 0 : child->cmin_flt);
+		*jf += child->maj_flt + (thread ? 0 : child->cmaj_flt);
+		*vc += child->nvcsw + (thread ? 0 : child->cnvcsw);
+		*ic += child->nivcsw + (thread ? 0 : child->cnivcsw);
+		if (!thread) {
+			uint64_t kb = child->maxrss_kb > child->cmaxrss_kb ? child->maxrss_kb : child->cmaxrss_kb;
+			if (kb > par->cmaxrss_kb) par->cmaxrss_kb = kb;
+		}
 	}
 	/* defer the PCB free if a /proc reader still holds a proc_get pin */
 	child->pcb_dead = 1;

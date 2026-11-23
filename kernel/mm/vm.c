@@ -245,7 +245,10 @@ static int fault_swapped(process_t *p, uint64_t vaddr, uint64_t e, int is_write,
 	for (vma_t *v = p->vm->vmas; v; v = v->next)
 		if (vaddr >= v->vaddr && vaddr < v->vaddr + v->size) { readable &= (v->flags & VMA_READ) != 0; break; }
 	spin_unlock_irq(&p->vm->fault_lock, lf);
-	return readable ? swap_fault(p->vm, vaddr, e, is_write) : -1;
+	if (!readable) return -1;
+	int r = swap_fault(p->vm, vaddr, e, is_write);
+	if (r == 0) p->maj_flt++;
+	return r;
 }
 
 #define FAULT_AROUND 16   /* pages: Linux's fault_around_bytes, 64 KB */
@@ -529,6 +532,7 @@ int vm_handle_fault_irq(uint64_t vaddr, int is_write, int irqs_on)
 	uint64_t irqf = irq_save();
 	if (may_sleep) { irq_enable(); swap_memory_check(); }
 	int ret;
+	uint64_t maj = p->maj_flt;   /* a swap read in fault_swapped counts major */
 	for (int pass = 0; ; pass++) {
 		int last = !may_sleep || !swap_active() || pass >= RECLAIM_PASSES;
 		ret = fault_resolve(p, vaddr, is_write, last, may_sleep);
@@ -537,6 +541,7 @@ int vm_handle_fault_irq(uint64_t vaddr, int is_write, int irqs_on)
 		swap_reclaim(32, RECLAIM_ANON);
 		psi_leave(psi);
 	}
+	if (ret == 0 && p->maj_flt == maj) p->min_flt++;
 	irq_restore(irqf);
 	return ret;
 }

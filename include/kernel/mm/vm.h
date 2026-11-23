@@ -46,6 +46,7 @@ typedef struct {
 	void      *mem_cg;     /* cgroup holding mem_charged, set by the first charge */
 	long       mem_charged;/* bytes this space asked for; the OOM killer's score */
 	long       pt_charged; /* of which page tables, freed with the space */
+	long       rss_hiwater;/* peak of mem_charged - pt_charged: getrusage ru_maxrss */
 	uint64_t   swap_scan;  /* reclaim's clock hand: the next VA it looks at (kernel/mm/reclaim.c) */
 	uint32_t   locked_all; /* mlockall: no page of the space is swapped, heap and stack too */
 	uint32_t   test_hook;  /* PR_RANIX_TEST_HOOK, test kernels only (kernel/mm/reclaim.c) */

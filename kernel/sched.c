@@ -1164,6 +1164,12 @@ void schedule(void)
 		        arch_get_cpu_ctx()->rq_head, arch_get_cpu_ctx()->rq_tail);
 		kpanic("schedule: invalid next process");
 	}
+	/* getrusage: left asleep, a voluntary switch; still runnable, involuntary
+	 * (as Linux counts, sched_yield included) */
+	if (next != prev && prev->pid) {
+		if (prev->preempted) prev->nivcsw++;
+		else if (prev->state == PROC_SLEEPING) prev->nvcsw++;
+	}
 	next->state = PROC_RUNNING;
 	next->on_cpu = 1;
 	next->ticks_remaining = sched_slice(next);
