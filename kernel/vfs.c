@@ -1912,17 +1912,33 @@ mnt_namespace_t *mnt_ns_rooted(vfs_dentry_t *root, unsigned long flags)
 	return ns;
 }
 
+/* The mount of the caller's namespace whose filesystem root is d, if it hangs
+ * on a mountpoint (caller holds vfs_lock) */
+static vfs_mount_t *mount_rooted_at(vfs_dentry_t *d)
+{
+	for (vfs_mount_t *m = current_mnt_ns()->mounts; m; m = m->next)
+		if (m->root == d && m->mountpoint && m->mountpoint != d) return m;
+	return NULL;
+}
+
 /* Reconstruct a dentry's absolute path by walking parents (caller holds
- * vfs_lock). Root (no parent, or self-parent) yields "/". */
+ * vfs_lock), across mounts: a filesystem's root goes on at the mountpoint it
+ * covers, as Linux's d_path does. It stopped there: a mount on /tmp/a (inside
+ * the tmpfs on /tmp) read as "/a", and /proc/mounts left it out. Root (no
+ * parent, or self-parent) yields "/". */
 static void dentry_abspath(vfs_dentry_t *d, char *out, size_t sz)
 {
 	vfs_dentry_t *chain[64];
 	int n = 0;
 	process_t *cur = task_current();
-	for (vfs_dentry_t *c = d; c && n < 64; c = c->parent) {
-		if (!c->parent || c->parent == c) break;   /* reached root */
+	vfs_dentry_t *c = d;
+	for (int steps = 0; c && n < 64 && steps < 256; steps++) {
 		if (cur && c == fs_root_of((struct process *)cur)) break;   /* nothing above it is visible */
+		vfs_mount_t *m = mount_rooted_at(c);
+		if (m) { c = m->mountpoint; continue; }    /* up into the filesystem it is mounted on */
+		if (!c->parent || c->parent == c) break;   /* reached root */
 		chain[n++] = c;
+		c = c->parent;
 	}
 	if (n == 0) { if (sz > 1) { out[0] = '/'; out[1] = '\0'; } else if (sz) out[0] = '\0'; return; }
 	size_t p = 0;
