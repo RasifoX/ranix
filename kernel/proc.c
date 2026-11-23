@@ -427,6 +427,7 @@ static int fork_copy_vmas(process_t *child, process_t *parent)
 		vma_t *nv = kmalloc(sizeof(*nv));
 		if (!nv) { spin_unlock_irq(&parent->vm->fault_lock, vlf); return -1; }
 		*nv = *v; nv->next = NULL;
+		if (nv->file) atomic_fetch_add32((volatile uint32_t *)&nv->file->refcount, 1);
 		*dst = nv; dst = &nv->next;
 	}
 	spin_unlock_irq(&parent->vm->fault_lock, vlf);

@@ -38,6 +38,7 @@ typedef struct {
 	uint32_t   asid;       /* aarch64 TLB tag (1..255; 0 = flush-on-switch); unused on x86 */
 	spinlock_t fault_lock; /* serializes fault resolution + the cursors below among shared threads */
 	struct vma *vmas;      /* mapped-region list; shared by all threads of this space */
+	struct vma *vma_gone;  /* removed file VMAs whose file is put after fault_lock is dropped */
 	uint64_t   mmap_next;  /* bump cursor for anon/file mmap placement (shared by all threads) */
 	uint64_t   huge1g_next;/* bump cursor for the 1 GB-hugepage VA window (shared by all threads) */
 	uint64_t   brk;        /* program break: one per address space, not per task */

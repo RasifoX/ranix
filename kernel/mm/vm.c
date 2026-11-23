@@ -248,6 +248,65 @@ static int fault_swapped(process_t *p, uint64_t vaddr, uint64_t e, int is_write,
 	return readable ? swap_fault(p->vm, vaddr, e, is_write) : -1;
 }
 
+/* The lazily filled file VMA covering vaddr, else NULL (fault_lock held). */
+static vma_t *file_vma_at(vm_space_t *vs, uint64_t vaddr)
+{
+	for (vma_t *v = vs->vmas; v; v = v->next)
+		if (vaddr >= v->vaddr && vaddr < v->vaddr + v->size) return v->file ? v : NULL;
+	return NULL;
+}
+
+/* A page of a file mapping, at its first touch (mmap_file_pages leaves them to
+ * here, as Linux's filemap_fault). The file may read from disk, so fault_lock
+ * (held on entry) is dropped around it, holding the file; then the page goes in
+ * only if the range still maps that file at that offset and no sibling put a
+ * page there first. Shared writable: mapped writable, the file's own page.
+ * Private: read-only, and a write retries into the COW path, which copies it.
+ * Not from a fault taken under a spinlock (may_sleep 0): it cannot read. */
+static int fault_file(vm_space_t *vs, vma_t *v, uint64_t vaddr, int is_write, uint64_t lf, int may_sleep)
+{
+	uint64_t page = vaddr & ~(uint64_t)(PAGE_SIZE - 1);
+	if (!may_sleep || !(v->flags & VMA_READ) || (is_write && !(v->flags & VMA_WRITE))) {
+		spin_unlock_irq(&vs->fault_lock, lf);
+		return -1;
+	}
+	vfs_file_t *f = v->file;
+	uint64_t off = v->pgoff + (page - v->vaddr);
+	int swrite = (v->flags & VMA_SHARED) && (v->flags & VMA_WRITE);
+	uint32_t mf = VM_USER | VM_READ | (swrite ? VM_WRITE : 0) | ((v->flags & VMA_EXEC) ? VM_EXEC : 0);
+	atomic_fetch_add32((volatile uint32_t *)&f->refcount, 1);
+	spin_unlock_irq(&vs->fault_lock, lf);
+
+	int ret = -1;
+	uint64_t phys = f->inode->fops->mmap_page(f, (off_t)off, swrite);
+	if (phys) {
+		if (mf & VM_EXEC) arch_sync_icache((uintptr_t)PHYS_TO_VIRT(phys), PAGE_SIZE);
+		lf = spin_lock_irq(&vs->fault_lock);
+		vma_t *now = file_vma_at(vs, page);
+		if (arch_vm_get_paddr(vs->root, page)) {
+			ret = 0;                         /* a sibling's fault put it in first */
+		} else if (now && now->file == f && now->pgoff + (page - now->vaddr) == off &&
+		           vm_map(vs, page, phys, mf) == 0) {
+			ret = 0;
+			phys = 0;                        /* the mapping's now */
+		}
+		spin_unlock_irq(&vs->fault_lock, lf);
+		if (phys) anon_page_put(phys);
+	}
+	fput(f);
+	return ret;
+}
+
+/* A remote access (ptrace, /proc/<pid>/mem) to a file page not touched yet:
+ * bring it in. 1: it is in now. */
+static int file_fault_at(vm_space_t *vs, uint64_t va)
+{
+	uint64_t lf = spin_lock_irq(&vs->fault_lock);
+	vma_t *v = file_vma_at(vs, va);
+	if (!v || arch_vm_get_paddr(vs->root, va)) { spin_unlock_irq(&vs->fault_lock, lf); return 0; }
+	return fault_file(vs, v, va, 0, lf, 1) == 0;
+}
+
 /* One try at the fault under the space's fault_lock. may_kill: an allocation
  * that fails runs the OOM killer; else it returns FAULT_NOMEM. may_sleep: no
  * spinlock was held at the fault, so a page may be read in from swap. */
@@ -267,6 +326,8 @@ static int fault_resolve(process_t *p, uint64_t vaddr, int is_write, int may_kil
 	if (!paddr) {
 		uint64_t *pte = arch_pte_find(p->vm, vaddr);
 		if (pte && swp_pte_is(*pte)) return fault_swapped(p, vaddr, *pte, is_write, lf, may_sleep);
+		vma_t *fv = file_vma_at(p->vm, vaddr);
+		if (fv) return fault_file(p->vm, fv, vaddr, is_write, lf, may_sleep);
 		ret = fault_not_present(p, vaddr, may_kill);
 		goto out;
 	}
@@ -441,6 +502,7 @@ size_t vm_access_remote(vm_space_t *vs, uint64_t va, void *kbuf, size_t n, int w
 		if (!pg) {
 			spin_unlock_irq(&vs->fault_lock, lf);
 			if (!pa && swap_fault_at(vs, pgva) == 1) continue;   /* was out on swap: read in, again */
+			if (!pa && file_fault_at(vs, pgva)) continue;          /* a file page not touched yet */
 			break;
 		}
 		if (write) {

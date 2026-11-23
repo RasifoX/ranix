@@ -368,31 +368,22 @@ typedef struct {
  * arch keeps the two caches apart). */
 static void mmap_sync_icache(uintptr_t pp) { arch_sync_icache(pp, PAGE_SIZE); }
 
-/* The file hands out its own pages one at a time (mmap_page fop). */
+/* The file hands out its own pages one at a time (mmap_page fop), each when it
+ * is first touched (mm/vm.c, fault_file), as Linux's filemap_fault: the VMA
+ * holds the file and the offset. Taking them all here made a mapping cost its
+ * whole size at once: a 2 GB sparse file could not be mapped in 2 GB of RAM
+ * (every hole a zero page), and a large one cost its read up front. MAP_FIXED
+ * cleared the range before (drop_old_pages). */
 static long mmap_file_pages(const mmap_file_t *m)
 {
-	process_t *p = m->p; vfs_file_t *f = m->f;
-	uint64_t va = m->va; size_t len = m->len; int prot = m->prot;
-	int shared = (m->flags & MAP_SHARED) != 0;
-	int swrite = shared && (prot & PROT_WRITE);
-	uint32_t pte_flags = shared ? m->vmflags : m->vmflags & ~(uint32_t)VM_WRITE;
-	uint64_t file_off = m->off;
-	for (uint64_t v = va; v < va + len; v += PAGE_SIZE) {
-		uint64_t phys = f->inode->fops->mmap_page(f, (off_t)file_off, swrite);
-		if (!phys) {
-			for (uint64_t u = va; u < v; u += PAGE_SIZE) vm_unmap(p->vm, u);
-			return -ENOMEM;
-		}
-		vm_map(p->vm, v, phys, pte_flags);
-		file_off += PAGE_SIZE;
-		if (prot & PROT_EXEC) mmap_sync_icache((uintptr_t)PHYS_TO_VIRT(phys));
-	}
-	uint32_t vf = VMA_USER | vma_prot(prot);
-	if (shared) vf |= VMA_SHARED;
+	process_t *p = m->p;
+	uint64_t va = m->va; size_t len = m->len;
+	uint32_t vf = VMA_USER | vma_prot(m->prot);
+	if (m->flags & MAP_SHARED) vf |= VMA_SHARED;
 	if (m->ro_shared) vf |= VMA_NOWRITE;
 	if (m->noexec) vf |= VMA_NOEXEC;
-	vma_replace(p, va, len, vf);
-	return (long)va;
+	long r = vma_replace_file(p, va, len, vf, m->f, m->off);
+	return r < 0 ? r : (long)va;
 }
 
 /* Mapping backed by an inode-owned page via the mmap fop. Two kinds:
@@ -691,8 +682,9 @@ static long sys_mprotect(uint64_t addr, size_t len, int prot)
 			v->flags = newf;                       /* whole VMA */
 		} else {
 			uint32_t oldf = v->flags;              /* carve out the middle */
-			if (vstart < lo) vma_add_locked(p->vm, vstart, lo - vstart, oldf);
-			if (hi < vend)   vma_add_locked(p->vm, hi, vend - hi, oldf);
+			if (vstart < lo) vma_add_like_locked(p->vm, v, vstart, lo - vstart, oldf);
+			if (hi < vend)   vma_add_like_locked(p->vm, v, hi, vend - hi, oldf);
+			if (v->file) v->pgoff += lo - vstart;
 			v->vaddr = lo; v->size = hi - lo; v->flags = newf;
 		}
 	}
@@ -1021,8 +1013,9 @@ static void mm_set_vflag(process_t *p, uint64_t addr, size_t len, uint32_t flag,
 			v->flags = newf;
 		} else {
 			uint32_t oldf = v->flags;
-			if (vstart < lo) vma_add_locked(p->vm, vstart, lo - vstart, oldf);
-			if (hi < vend)   vma_add_locked(p->vm, hi, vend - hi, oldf);
+			if (vstart < lo) vma_add_like_locked(p->vm, v, vstart, lo - vstart, oldf);
+			if (hi < vend)   vma_add_like_locked(p->vm, v, hi, vend - hi, oldf);
+			if (v->file) v->pgoff += lo - vstart;
 			v->vaddr = lo; v->size = hi - lo; v->flags = newf;
 		}
 	}

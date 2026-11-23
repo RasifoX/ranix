@@ -112,6 +112,7 @@ vm_space_t *vm_create(void)
 	vm_space_t *vs = (vm_space_t *)PHYS_TO_VIRT(vs_phys);
 	vs->root = NULL;
 	vs->vmas = NULL;
+	vs->vma_gone = NULL;
 	vs->mem_cg = NULL;
 	vs->mem_charged = 0;
 	vs->pt_charged = 0;
@@ -600,6 +601,7 @@ vm_space_t *vm_copy(vm_space_t *vs)
 	vm_space_t *new_vs = (vm_space_t *)PHYS_TO_VIRT(new_vs_phys);
 	new_vs->root = NULL;
 	new_vs->vmas = NULL;
+	new_vs->vma_gone = NULL;
 	new_vs->mem_cg = NULL;
 	new_vs->mem_charged = 0;
 	new_vs->pt_charged = 0;

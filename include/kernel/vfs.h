@@ -330,6 +330,11 @@ typedef struct vma {
     uint64_t    size;
     uint32_t    flags;
     struct vma *next;
+    /* A file mapping filled lazily (mm/vm.c, fault_file): the file, held by one
+     * reference of this VMA, and its byte offset at vaddr. NULL: anonymous, or
+     * a mapping whose pages were all put in at mmap time. */
+    struct vfs_file *file;
+    uint64_t    pgoff;
 } vma_t;
 
 /* ── VFS interface ───────────────────────────────────────── */

@@ -102,15 +102,54 @@ static long sys_fstat(int fd, linux_stat_t *st);
  * munmap on another CPU can't corrupt it mid-scan. The *_locked helpers assume
  * the caller holds it; the public entry points take it. A thread that lacks a
  * vm only during teardown has no regions to track. */
-static void vma_add_locked(vm_space_t *vs, uint64_t vaddr, uint64_t size, uint32_t flags)
+static vma_t *vma_add_locked(vm_space_t *vs, uint64_t vaddr, uint64_t size, uint32_t flags)
 {
 	vma_t *v = kmalloc(sizeof(*v));
-	if (!v) return;
+	if (!v) return NULL;
 	v->vaddr = vaddr;
 	v->size  = size;
 	v->flags = flags;
+	v->file  = NULL;
+	v->pgoff = 0;
 	v->next  = vs->vmas;
 	vs->vmas = v;
+	return v;
+}
+
+/* A piece [vaddr, vaddr+size) of src, as a split leaves it: a file VMA's piece
+ * holds its own file reference, at its own offset. */
+static void vma_add_like_locked(vm_space_t *vs, const vma_t *src, uint64_t vaddr, uint64_t size,
+                                uint32_t flags)
+{
+	vma_t *v = vma_add_locked(vs, vaddr, size, flags);
+	if (!v || !src->file) return;
+	atomic_fetch_add32((volatile uint32_t *)&src->file->refcount, 1);
+	v->file  = src->file;
+	v->pgoff = src->pgoff + (vaddr - src->vaddr);
+}
+
+/* A removed VMA: one with a file waits on vma_gone, as putting the file may
+ * sleep and the caller holds fault_lock. */
+static void vma_drop_locked(vm_space_t *vs, vma_t *v)
+{
+	if (!v->file) { kfree(v); return; }
+	v->next = vs->vma_gone;
+	vs->vma_gone = v;
+}
+
+/* After fault_lock is dropped: put the files of the VMAs removed under it. */
+static void vma_reap(vm_space_t *vs)
+{
+	uint64_t f = spin_lock_irq(&vs->fault_lock);
+	vma_t *v = vs->vma_gone;
+	vs->vma_gone = NULL;
+	spin_unlock_irq(&vs->fault_lock, f);
+	while (v) {
+		vma_t *next = v->next;
+		fput(v->file);
+		kfree(v);
+		v = next;
+	}
 }
 
 void vma_add(process_t *p, uint64_t vaddr, uint64_t size, uint32_t flags)
@@ -135,9 +174,9 @@ static void vma_clip_locked(vm_space_t *vs, uint64_t va, uint64_t len)
 			uint64_t rv = end,      rs = (vend > end)    ? vend - end    : 0;
 			uint32_t fl = v->flags;
 			*pp = v->next;
-			kfree(v);
-			if (ls) vma_add_locked(vs, lv, ls, fl);
-			if (rs) vma_add_locked(vs, rv, rs, fl);
+			if (ls) vma_add_like_locked(vs, v, lv, ls, fl);
+			if (rs) vma_add_like_locked(vs, v, rv, rs, fl);
+			vma_drop_locked(vs, v);
 			changed = 1;   /* list mutated — restart the scan */
 			break;
 		}
@@ -155,6 +194,7 @@ void vma_clip(process_t *p, uint64_t va, uint64_t len)
 	uint64_t f = spin_lock_irq(&p->vm->fault_lock);
 	vma_clip_locked(p->vm, va, len);
 	spin_unlock_irq(&p->vm->fault_lock, f);
+	vma_reap(p->vm);
 }
 
 /* Clip [va,va+len) and install one fresh VMA over it, atomically under the lock
@@ -167,6 +207,26 @@ void vma_replace(process_t *p, uint64_t va, uint64_t len, uint32_t flags)
 	vma_clip_locked(p->vm, va, len);
 	vma_add_locked(p->vm, va, len, flags);
 	spin_unlock_irq(&p->vm->fault_lock, f);
+	vma_reap(p->vm);
+}
+
+/* vma_replace for a lazily filled file mapping: the VMA takes its own file
+ * reference; its pages come in at the fault (mm/vm.c, fault_file). */
+static int vma_replace_file(process_t *p, uint64_t va, uint64_t len, uint32_t flags,
+                            vfs_file_t *file, uint64_t pgoff)
+{
+	if (!p->vm) return -ENOMEM;
+	uint64_t f = spin_lock_irq(&p->vm->fault_lock);
+	vma_clip_locked(p->vm, va, len);
+	vma_t *v = vma_add_locked(p->vm, va, len, flags);
+	if (v) {
+		atomic_fetch_add32((volatile uint32_t *)&file->refcount, 1);
+		v->file  = file;
+		v->pgoff = pgoff;
+	}
+	spin_unlock_irq(&p->vm->fault_lock, f);
+	vma_reap(p->vm);
+	return v ? 0 : -ENOMEM;
 }
 
 /* Free the whole VMA list of an address space. Called from vm_destroy when the
@@ -178,10 +238,12 @@ void vma_free_space(vm_space_t *vs)
 	vma_t *v = vs->vmas;
 	while (v) {
 		vma_t *next = v->next;
+		if (v->file) fput(v->file);
 		kfree(v);
 		v = next;
 	}
 	vs->vmas = NULL;
+	vma_reap(vs);
 }
 
 /* exit/getpid → sys/syscall_proc.c; reboot/syslog/utimensat → sys/syscall_misc.c */
