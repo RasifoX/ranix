@@ -62,15 +62,7 @@ static void dev_unplug(usb_dev_t *d)
 	}
 	if (d->ser) ser_unplug(d);         /* the name stays, hidden */
 	if (d->net) un_unplug(d);          /* the interface stays, its carrier down */
-	if (d->disk) {                     /* the name stays, reading nothing */
-		usb_disk_t *k = d->disk;
-		k->dev = NULL;
-		k->probe = 0;
-		block_device_rebind(&k->bd);   /* partitions empty, protection back */
-		k->bd.size_blocks = 0;
-		kprintf(KERN_INFO "xhci: %s pulled%s\n", k->bd.name,
-		        k->bd.users ? ", still mounted or open" : "");
-	}
+	if (d->bot.disk) usb_bot_detach(&d->bot);   /* the name stays, reading nothing */
 	dev_release(d);
 }
 

@@ -16,8 +16,13 @@
  * at the TDs every few milliseconds, which a keyboard (bInterval 10 ms and
  * more) does not notice.
  *
- * Not yet: hubs, mass storage, and devices in report protocol only. They are
- * named in the log and on /proc/hwdiag and left alone.
+ * Mass storage: a bulk QH after the control QH, one transfer at a time, its TDs
+ * on a page of their own; the protocol and the disk are drivers/usb/usb_bot.c's,
+ * shared with xHCI. One lock (uhci_lock) holds every control and bulk transfer:
+ * a disk is read from any process.
+ *
+ * Not yet: hubs and devices in report protocol only. They are named in the
+ * log and on /proc/hwdiag and left alone.
  */
 #include <uapi/types.h>
 #include <kernel/pci.h>
@@ -36,6 +41,9 @@
 #include <drivers/usb/usb_time.h>
 #include <drivers/usb/hid_kbd.h>
 #include <drivers/usb/uhci.h>
+#include <drivers/usb/usb_bot.h>
+#include <kernel/sync.h>
+#include <kernel/hal.h>
 
 /* registers, from the I/O BAR (BAR4) */
 #define R_CMD     0x00
@@ -84,6 +92,9 @@ typedef struct { volatile uint32_t head, elem, pad[2]; } __attribute__((aligned(
 #define MAX_PORTS 7                /* the root hub's limit (Linux UHCI_RH_MAXCHILD) */
 #define CTD_MAX  64                /* control TDs: setup, data, status */
 #define MAX_EP   8
+#define BTD_MAX  256               /* a page of bulk TDs: 16 KB at 64-byte packets */
+#define MAX_MSC  4
+#define MSC_DATA_ORDER 2           /* 16 KB data stage, contiguous below 4 GB */
 
 struct uhci_hc;
 typedef struct {
@@ -104,8 +115,9 @@ typedef struct uhci_hc {
 	uint32_t *frames;  uint32_t frames_phys;
 	uint8_t  *pool;    uint32_t pool_phys;      /* QHs and TDs */
 	uint8_t  *dbuf;    uint32_t dbuf_phys;      /* control data, interrupt buffers */
-	qh_t     *anchor, *ctrl;
+	qh_t     *anchor, *ctrl, *bulk;
 	td_t     *ctd;
+	td_t     *btd;   uint32_t btd_phys;      /* bulk TDs, a page: BTD_MAX */
 	uint8_t   next_addr;
 	struct { uint8_t present, ls, addr, kind; uint16_t vid, pid; uint8_t cls; } port[MAX_PORTS];
 	uint8_t   nports;                         /* counted at start, not assumed */
@@ -118,6 +130,17 @@ typedef struct uhci_hc {
 #define KIND_OTHER 5
 
 static uhci_hc_t g_hc[MAX_HC];
+/* Waits for the controller give the CPU away once the scheduler runs the poll
+ * thread: a bulk transfer takes milliseconds (frames), and a process reading a
+ * disk spun in the kernel until the soft-lockup detector spoke. During boot's
+ * enumeration there is nothing to give it to. */
+static volatile int may_yield;
+
+static void uhci_wait_step(void)
+{
+	if (may_yield) arch_yield();
+	else cpu_relax();
+}
 static int       n_hc;
 static uhci_ep_t g_ep[MAX_EP];
 
@@ -204,7 +227,7 @@ static int ctrl_xfer(uhci_hc_t *h, uint8_t addr, int ls, uint8_t mps, const uint
 		}
 		if (moved_on < 0) break;
 		if (usb_now() - start > 500 * USB_NS_PER_MS) break;
-		cpu_relax();
+		uhci_wait_step();
 	}
 	h->ctrl->elem = L_T;
 	if (rc < 0) return -1;
@@ -280,6 +303,8 @@ static int ep_add(uhci_hc_t *h, int port, uint8_t addr, int ls, uint8_t kind, ui
 	return -1;
 }
 
+static void msc_drop(uhci_hc_t *h, int port);
+
 static void port_drop(uhci_hc_t *h, int port)
 {
 	for (int i = 0; i < MAX_EP; i++)
@@ -288,7 +313,146 @@ static void port_drop(uhci_hc_t *h, int port)
 			g_ep[i].used = 0;
 		}
 	relink(h);
+	msc_drop(h, port);
 	memset(&h->port[port], 0, sizeof(h->port[port]));
+}
+
+/* ---- mass storage: bulk transfers for drivers/usb/usb_bot.c ---- */
+
+typedef struct {
+	uhci_hc_t *hc;
+	uint8_t  used, port, addr, iface, mps0, ep_in, ep_out, tog_in, tog_out;
+	uint16_t mps_in, mps_out;
+	usb_bot_t bot;
+	uint8_t *cmd;  uint32_t cmd_phys;      /* CBW and CSW: a page */
+	uint8_t *data; uint32_t data_phys;     /* the data stage */
+} uhci_msc_t;
+
+static uhci_msc_t g_msc[MAX_MSC];
+static mutex_t uhci_lock = MUTEX_INIT;
+
+static void uhci_bot_lock(void)   { mutex_lock(&uhci_lock); }
+static void uhci_bot_unlock(void) { mutex_unlock(&uhci_lock); }
+
+/* What a finished chain did: bytes moved, packets that went through (each
+ * flips the toggle), and whether it stalled or failed. */
+static int bulk_result(td_t *t, int n, int in, uint32_t *got, int *done)
+{
+	*got = 0;
+	*done = 0;
+	for (int i = 0; i < n; i++) {
+		uint32_t cs = t[i].cs;
+		if (cs & TD_ACTIVE) return USB_BOT_XFER_ERROR;
+		if (cs & TD_STALL) return USB_BOT_XFER_STALL;
+		if (cs & TD_ERRMASK & ~TD_NAK) return USB_BOT_XFER_ERROR;
+		uint32_t moved = (cs + 1) & 0x7FF, want = ((t[i].token >> 21) + 1) & 0x7FF;
+		*got += moved;
+		(*done)++;
+		if (in && moved < want) break;                 /* short packet: the transfer ends */
+	}
+	return USB_BOT_XFER_OK;
+}
+
+static int uhci_bot_bulk(usb_bot_t *b, int in, uint64_t phys, uint32_t len, uint32_t *got)
+{
+	uhci_msc_t *m = b->hc;
+	uhci_hc_t *h = m->hc;
+	uint16_t mps = in ? m->mps_in : m->mps_out;
+	uint8_t ep = (uint8_t)((in ? m->ep_in : m->ep_out) & 0x0F), *tog = in ? &m->tog_in : &m->tog_out;
+	int n = len ? (int)((len + mps - 1) / mps) : 1;
+	if (n > BTD_MAX) return USB_BOT_XFER_ERROR;
+	td_t *t = h->btd;
+	for (int i = 0; i < n; i++) {
+		uint32_t off = (uint32_t)i * mps, l = len - off < mps ? len - off : mps;
+		td_fill(&t[i], L_T, 0, in ? PID_IN : PID_OUT, m->addr, ep, (*tog + i) & 1, l,
+		        (uint32_t)phys + off, in ? TD_SPD : 0);
+		if (i) t[i - 1].link = (h->btd_phys + (uint32_t)i * sizeof(td_t)) | L_VF;
+	}
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	h->bulk->elem = h->btd_phys;
+	uint64_t start = usb_now();
+	for (;;) {                                          /* the last TD, a short one, or an error */
+		int i = 0;
+		while (i < n && !(t[i].cs & TD_ACTIVE)) {
+			uint32_t cs = t[i].cs;
+			if ((cs & TD_ERRMASK & ~TD_NAK) ||
+			    (in && ((cs + 1) & 0x7FF) < (((t[i].token >> 21) + 1) & 0x7FF))) { i = n; break; }
+			i++;
+		}
+		if (i >= n) break;
+		if (usb_now() - start > 5000 * USB_NS_PER_MS) break;   /* a stick may take its time */
+		uhci_wait_step();
+	}
+	h->bulk->elem = L_T;
+	int done;
+	int rc = bulk_result(t, n, in, got, &done);
+	*tog = (uint8_t)((*tog + done) & 1);
+	return rc;
+}
+
+static void uhci_bot_clear(uhci_msc_t *m, int in)
+{
+	ctrl_req(m->hc, m->addr, 0, m->mps0, 0x02, 1, 0, in ? m->ep_in : m->ep_out, 0);   /* CLEAR_FEATURE halt */
+	if (in) m->tog_in = 0; else m->tog_out = 0;
+}
+
+static void uhci_bot_recover(usb_bot_t *b, int in, int stalled)
+{
+	(void)stalled;
+	uhci_bot_clear(b->hc, in);
+}
+
+static void uhci_bot_reset(usb_bot_t *b)
+{
+	uhci_msc_t *m = b->hc;
+	ctrl_req(m->hc, m->addr, 0, m->mps0, 0x21, 0xFF, 0, m->iface, 0);   /* Bulk-Only Mass Storage Reset */
+	uhci_bot_clear(m, 1);
+	uhci_bot_clear(m, 0);
+}
+
+static const usb_bot_ops_t uhci_bot_ops = {
+	.bulk = uhci_bot_bulk, .recover = uhci_bot_recover, .reset = uhci_bot_reset,
+	.lock = uhci_bot_lock, .unlock = uhci_bot_unlock, .name = "uhci",
+};
+
+/* a configured Bulk-Only device on a root port becomes a disk */
+static int msc_attach(uhci_hc_t *h, int port, uint8_t addr, uint8_t mps0, const usb_bot_desc_t *d)
+{
+	uhci_msc_t *m = NULL;
+	for (int i = 0; i < MAX_MSC && !m; i++) if (!g_msc[i].used) m = &g_msc[i];
+	if (!m) return -1;
+	if (!m->cmd && !(m->cmd = dma32_page(&m->cmd_phys))) return -1;
+	if (!m->data) {
+		void *p = buddy_alloc(MSC_DATA_ORDER);
+		if (!p) return -1;
+		if ((uint64_t)p >> 32) { buddy_free((uint64_t)p, MSC_DATA_ORDER); return -1; }
+		m->data_phys = (uint32_t)(uint64_t)p;
+		m->data = (uint8_t *)PHYS_TO_VIRT((uint64_t)p);
+	}
+	m->hc = h; m->port = (uint8_t)port; m->addr = addr; m->mps0 = mps0;
+	m->iface = d->iface; m->ep_in = d->ep_in; m->ep_out = d->ep_out;
+	m->mps_in = d->mps_in > 64 ? 64 : d->mps_in; m->mps_out = d->mps_out > 64 ? 64 : d->mps_out;
+	m->tog_in = m->tog_out = 0;
+	usb_bot_t *b = &m->bot;
+	memset(b, 0, sizeof(*b));
+	b->ops = &uhci_bot_ops;
+	b->hc = m;
+	b->cmd = m->cmd;   b->cmd_phys = m->cmd_phys;
+	b->data = m->data; b->data_phys = m->data_phys;
+	b->data_max = 4096u << MSC_DATA_ORDER;
+	m->used = 1;
+	int r = usb_bot_attach(b);
+	if (r != 0) m->used = 0;
+	return r;
+}
+
+static void msc_drop(uhci_hc_t *h, int port)
+{
+	for (int i = 0; i < MAX_MSC; i++)
+		if (g_msc[i].used && g_msc[i].hc == h && g_msc[i].port == port) {
+			usb_bot_detach(&g_msc[i].bot);
+			g_msc[i].used = 0;                 /* its buffers stay for the next */
+		}
 }
 
 /* ---- enumeration ---- */
@@ -370,9 +534,19 @@ static void port_enumerate(uhci_hc_t *h, int port)
 	h->port[port].ls = (uint8_t)ls;
 	h->port[port].addr = addr;
 	h->port[port].kind = kind;
+	usb_bot_desc_t msc;
+	usb_bot_find(d, (uint32_t)total, &msc);
+	int driven = hid || (msc.found && !ls);
 	kprintf(KERN_INFO "uhci%u: port %d: %04x:%04x %s-speed %s%s\n", h->idx, port + 1,
 	        h->port[port].vid, h->port[port].pid, ls ? "low" : "full", kind_name(kind),
-	        hid ? "" : " (not driven by uhci yet)");
+	        driven ? "" : " (not driven by uhci yet)");
+	if (!hid && driven) {                                  /* a disk */
+		if (ctrl_req(h, addr, 0, mps0, 0x00, 9, cfgval, 0, 0) < 0) return;      /* SET_CONFIGURATION */
+		int r = msc_attach(h, port, addr, mps0, &msc);
+		if (r != 0 && r != USB_BOT_NO_MEDIUM)
+			kprintf(KERN_WARN "uhci%u: port %d: the disk did not come up\n", h->idx, port + 1);
+		return;
+	}
 	if (!hid) return;
 	if (ctrl_req(h, addr, ls, mps0, 0x00, 9, cfgval, 0, 0) < 0) return;          /* SET_CONFIGURATION */
 	ctrl_req(h, addr, ls, mps0, 0x21, 0x0B, 0, iface, 0);                       /* SET_PROTOCOL boot */
@@ -432,7 +606,11 @@ static int hc_start(uhci_hc_t *h)
 	h->anchor = (qh_t *)h->pool;
 	h->ctrl   = (qh_t *)(h->pool + 32);
 	h->ctd    = (td_t *)(h->pool + 64);                  /* CTD_MAX x 16 bytes, to 1088 */
-	h->ctrl->head = L_T;
+	h->bulk   = (qh_t *)(h->pool + 1088);                /* after the control TDs */
+	if (!(h->btd = dma32_page(&h->btd_phys))) return -1;
+	h->bulk->head = L_T;
+	h->bulk->elem = L_T;
+	h->ctrl->head = pool_phys(h, h->bulk) | L_Q;        /* control, then bulk, each frame */
 	h->ctrl->elem = L_T;
 	h->anchor->elem = L_T;
 	h->anchor->head = pool_phys(h, h->ctrl) | L_Q;
@@ -475,6 +653,7 @@ static void hc_ports(uhci_hc_t *h, int boot)
 
 static void uhci_thread(void)
 {
+	may_yield = 1;
 	uint32_t n = 0, led_seen = input_kbd_led_gen();
 	for (;;) {
 		task_sleep_until(kernel_ticks + 4 * TIMER_HZ / 1000 + 1);
@@ -482,12 +661,18 @@ static void uhci_thread(void)
 			if (g_ep[i].used) ep_poll(&g_ep[i]);
 		if (input_kbd_led_gen() != led_seen) {           /* a lock key, on any keyboard */
 			led_seen = input_kbd_led_gen();
+			mutex_lock(&uhci_lock);
 			for (int i = 0; i < MAX_EP; i++)
 				if (g_ep[i].used && g_ep[i].kind == KIND_KBD) kbd_leds(&g_ep[i]);
+			mutex_unlock(&uhci_lock);
 		}
 		hid_kbd_repeat_run();
-		if (++n % 64 == 0)                                /* plugged or pulled: about 4 times a second */
+		if (++n % 64 == 0) {                              /* plugged or pulled: about 4 times a second */
+			mutex_lock(&uhci_lock);
 			for (int h = 0; h < n_hc; h++) hc_ports(&g_hc[h], 0);
+			mutex_unlock(&uhci_lock);
+			usb_bot_probe();                              /* partitions of a disk just attached */
+		}
 	}
 }
 

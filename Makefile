@@ -242,6 +242,7 @@ else ifeq ($(ARCH),x86_64)
         drivers/block/nvme.c \
         drivers/usb/xhci.c \
         drivers/usb/hid_kbd.c \
+        drivers/usb/usb_bot.c \
         drivers/usb/ehci_route.c \
         drivers/usb/uhci.c \
         drivers/usb/userial_proto.c \

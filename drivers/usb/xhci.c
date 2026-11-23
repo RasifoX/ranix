@@ -62,6 +62,7 @@
 
 #include <drivers/usb/hid_kbd.h>
 #include <drivers/usb/usb_time.h>
+#include <drivers/usb/usb_bot.h>
 #include "xhci_hw.h"
 #include "userial_proto.h"
 #include "usbnet_proto.h"
@@ -163,9 +164,7 @@ typedef struct usb_dev {
 	uint8_t  *data;            /* SCSI data stage, DATA_BYTES contiguous */
 	uint64_t  data_phys;
 
-	uint32_t  tag;
-	uint32_t  blk;             /* device block size */
-	struct usb_disk *disk;     /* the block device it backs, NULL if not a disk */
+	usb_bot_t bot;             /* a disk: drivers/usb/usb_bot.c's view of it */
 	char      serial[48];
 
 	uint8_t   used, port;
@@ -190,17 +189,6 @@ typedef struct usb_dev {
 	volatile uint32_t hub_change;
 } usb_dev_t;
 
-/* The block layer has no unregister: mounts, open nodes and /dev keep pointers to a
- * device. So a name, once registered, stays; the hardware behind it comes and goes.
- * Pulled, a disk drops its device record at once and reads fail; plugged, a new
- * disk takes the first name nothing holds. All of it under the controller lock,
- * which every transfer holds too. */
-typedef struct usb_disk {
-	block_device_t bd;
-	usb_dev_t *dev;            /* NULL while nothing is plugged in behind it */
-	uint8_t   registered;
-	volatile uint8_t probe;    /* partitions to read, outside the lock */
-} usb_disk_t;
 
 /* Every xHCI controller, each with ports and an event ring of its own (a Ryzen
  * laptop has several: on an Acer Nitro the keyboard receiver sat on the second,
@@ -211,7 +199,6 @@ static xhci_t     g_hc[MAX_HC];
 static int        n_hc;
 static mutex_t    usb_lock = MUTEX_INIT;
 static usb_dev_t  g_devs[MAX_DEVS];
-static usb_disk_t g_disk[MAX_DISKS];
 static process_t *volatile usbd_task;
 static volatile int usbd_idle;
 
@@ -372,12 +359,7 @@ static void usbd_thread(void)
 		}
 		mutex_unlock(&usb_lock);
 
-		/* Partitions of a disk just plugged in: reads take the lock again. */
-		for (int i = 0; i < MAX_DISKS; i++) {
-			usb_disk_t *k = &g_disk[i];
-			if (!k->probe || !__atomic_exchange_n(&k->probe, 0, __ATOMIC_SEQ_CST)) continue;
-			if (gpt_probe(&k->bd) != 0) mbr_probe(&k->bd);
-		}
+		usb_bot_probe();   /* partitions of a disk just plugged in: reads take the lock again */
 
 		hid_kbd_repeat_run();   /* a held key (drivers/usb/hid_kbd.c) */
 	}

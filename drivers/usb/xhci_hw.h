@@ -94,7 +94,6 @@ typedef struct {
 
 #define RING_TRBS  256
 #define EVT_TRBS   256
-#define MAX_DISKS  16           /* names usb0..: a pulled disk's name is reused once nothing holds it */
 #define MAX_DEVS   24
 #define MAX_HID    3            /* interfaces per device */
 #define MAX_PORTS  64

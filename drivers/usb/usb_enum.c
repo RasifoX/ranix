@@ -181,11 +181,11 @@ fail:
 
 /* The device is a Bulk-Only disk (m): take its endpoints, configure it and
  * attach the SCSI LUN. 0 on success; on failure the caller releases it. */
-static int disk_attach(usb_dev_t *d, const msc_desc_t *mp, uint8_t cfgval, uint8_t serial_idx)
+static int disk_attach(usb_dev_t *d, const usb_bot_desc_t *mp, uint8_t cfgval, uint8_t serial_idx)
 {
 	xhci_t *x = d->x;
 	uint8_t slot = d->slot;
-	const msc_desc_t m = *mp;
+	const usb_bot_desc_t m = *mp;
 	uint32_t *ic = ctx_ctrl(d), *sc = ctx_slot(d);
 	void *dp = buddy_alloc(DATA_ORDER);
 	if (!dp) goto fail;
@@ -290,8 +290,8 @@ static int enumerate(xhci_t *x, int port, usb_dev_t *parent, int hub_port, uint3
 		return 0;
 	}
 
-	msc_desc_t m;
-	cfg_parse(d->dma, total, &m);
+	usb_bot_desc_t m;
+	usb_bot_find(d->dma, total, &m);
 	un_desc_t nd;
 	uint8_t ncfgval = cfgval;
 	if (!m.found && usbnet_find(d, ncfg, total, &nd, &ncfgval) != UN_NONE) {

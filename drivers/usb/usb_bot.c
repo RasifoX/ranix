@@ -1,0 +1,368 @@
+/*
+ * SPDX-FileCopyrightText: 2026 RasifoX
+ * SPDX-License-Identifier: EUPL-1.2
+ */
+/*
+ * USB mass storage for every host controller: Bulk-Only Transport, the SCSI
+ * commands a disk needs, the block device each LUN 0 becomes, and the
+ * configuration parsing that finds the interface. The controller (xHCI, UHCI)
+ * gives bulk transfers, recovery after an error, the BOT reset and its lock
+ * (include/drivers/usb/usb_bot.h). This was part of the xHCI driver; it moved
+ * out when UHCI needed the same, so the protocol exists once and the usbN names
+ * come from one pool.
+ *
+ * The block layer has no unregister: mounts, open nodes and /dev keep pointers to
+ * a device. So a name, once registered, stays; the hardware behind it comes and
+ * goes. Pulled, a disk drops its device at once and reads fail; plugged, a new
+ * disk takes the first name nothing holds. All of it under the controller's
+ * lock, which every transfer holds too.
+ */
+#include <uapi/types.h>
+#include <kernel/block.h>
+#include <kernel/kprintf.h>
+#include <kernel/lib/string.h>
+#include <kernel/fs/gpt.h>
+#include <kernel/fs/mbr.h>
+#include <asm/arch.h>
+#include <drivers/usb/usb_bot.h>
+#include <drivers/usb/usb_time.h>
+
+#define MAX_DISKS 16          /* names usb0..: a pulled disk's name is reused once nothing holds it */
+
+typedef struct usb_bot_disk {
+	block_device_t bd;
+	usb_bot_t *dev;            /* NULL while nothing is plugged in behind it */
+	const usb_bot_ops_t *ops;  /* its controller's lock, kept when it is pulled */
+	uint8_t   registered;
+	volatile uint8_t probe;    /* partitions to read, outside the lock */
+} usb_bot_disk_t;
+
+static usb_bot_disk_t g_disk[MAX_DISKS];
+
+static void bot_delay_ms(uint32_t ms)
+{
+	uint64_t t = usb_now();
+	while (usb_now() - t < ms * USB_NS_PER_MS) cpu_relax();
+}
+
+/* ---- BOT ---- */
+
+typedef struct {
+	uint32_t sig;       /* 0x43425355 'USBC' */
+	uint32_t tag;
+	uint32_t len;       /* data transfer length */
+	uint8_t  flags;     /* bit7: 1=IN */
+	uint8_t  lun;
+	uint8_t  cblen;     /* command block length */
+	uint8_t  cb[16];
+} __attribute__((packed)) cbw_t;
+
+typedef struct {
+	uint32_t sig;       /* 0x53425355 'USBS' */
+	uint32_t tag;
+	uint32_t residue;
+	uint8_t  status;
+} __attribute__((packed)) csw_t;
+
+#define BOT_OK      0
+#define BOT_CHECK   1       /* the device reports a failure: ask for sense */
+#define BOT_FAIL   (-1)     /* the transport lost its place, recovery has been run */
+
+static void bot_abort(usb_bot_t *b, int in, int rc)
+{
+	b->ops->recover(b, in, rc == USB_BOT_XFER_STALL);
+	b->ops->reset(b);
+}
+
+/* one SCSI command: the CBW, a data stage in b->data, the CSW */
+static int bot_scsi(usb_bot_t *b, const uint8_t *cdb, int cdblen, int data_in,
+                    uint32_t dlen, int want_all)
+{
+	cbw_t *cbw = (cbw_t *)b->cmd;
+	uint32_t tag = ++b->tag;
+	memset(cbw, 0, sizeof(*cbw));
+	cbw->sig = 0x43425355;
+	cbw->tag = tag;
+	cbw->len = dlen;
+	cbw->flags = data_in ? 0x80 : 0;
+	cbw->lun = 0;
+	cbw->cblen = (uint8_t)cdblen;
+	memcpy(cbw->cb, cdb, (size_t)cdblen);
+	uint32_t got = 0;
+	int rc = b->ops->bulk(b, 0, b->cmd_phys, 31, &got);
+	if (rc != USB_BOT_XFER_OK) { bot_abort(b, 0, rc); return BOT_FAIL; }
+
+	uint32_t moved = 0;
+	if (dlen) {
+		rc = b->ops->bulk(b, data_in, b->data_phys, dlen, &moved);
+		if (rc == USB_BOT_XFER_STALL) b->ops->recover(b, data_in, 1);   /* the CSW still follows */
+		else if (rc != USB_BOT_XFER_OK) { bot_abort(b, data_in, rc); return BOT_FAIL; }
+	}
+
+	csw_t *csw = (csw_t *)(b->cmd + 64);
+	memset(csw, 0, sizeof(*csw));
+	rc = b->ops->bulk(b, 1, b->cmd_phys + 64, 13, &got);
+	if (rc == USB_BOT_XFER_STALL) {
+		b->ops->recover(b, 1, 1);
+		rc = b->ops->bulk(b, 1, b->cmd_phys + 64, 13, &got);
+	}
+	if (rc != USB_BOT_XFER_OK) { bot_abort(b, 1, rc); return BOT_FAIL; }
+	if (got != 13 || csw->sig != 0x53425355 || csw->tag != tag || csw->status > 1) {
+		b->ops->reset(b);
+		return BOT_FAIL;
+	}
+	if (csw->status) return BOT_CHECK;
+	if (want_all && (moved != dlen || csw->residue)) return BOT_FAIL;
+	return BOT_OK;
+}
+
+#define BOT_NO_MEDIUM (-2)   /* NOT READY, medium not present (ASC 3Ah): a card reader with no card */
+
+/* A command with the retries a real bridge needs: a unit attention after reset, or
+ * not ready while the drive behind it wakes. No medium is said at once: waiting
+ * for a card nobody put in cost seconds per empty reader at every boot. */
+static int bot_command(usb_bot_t *b, const uint8_t *cdb, int cdblen, int data_in,
+                       uint32_t dlen, int want_all)
+{
+	for (int t = 0; t < 8; t++) {
+		int rc = bot_scsi(b, cdb, cdblen, data_in, dlen, want_all);
+		if (rc == BOT_OK) return 0;
+		if (rc == BOT_FAIL) {
+			if (t >= 2) return -1;
+			continue;
+		}
+		uint8_t rs[6] = {0x03, 0, 0, 0, 18, 0};
+		if (bot_scsi(b, rs, 6, 1, 18, 0) != BOT_OK) return -1;
+		uint8_t key = b->data[2] & 0xF;
+		if (key == 2 && b->data[12] == 0x3A) return BOT_NO_MEDIUM;
+		if (key != 2 && key != 6) return -1;   /* only NOT READY and UNIT ATTENTION pass */
+		bot_delay_ms(key == 2 ? 200 : 10);
+	}
+	return -1;
+}
+
+/* One transfer of nb device blocks, in or out of b->data. */
+static int bot_rw(usb_bot_t *b, int write, uint64_t blk, uint32_t nb)
+{
+	uint8_t cdb[16];
+	int len;
+	memset(cdb, 0, sizeof(cdb));
+	if ((blk + nb) >> 32) {
+		cdb[0] = write ? 0x8A : 0x88;          /* READ/WRITE(16), past 2 TB of 512s */
+		for (int i = 0; i < 8; i++) cdb[2 + i] = (uint8_t)(blk >> (56 - 8 * i));
+		cdb[12] = (uint8_t)(nb >> 8);
+		cdb[13] = (uint8_t)nb;
+		len = 16;
+	} else {
+		cdb[0] = write ? 0x2A : 0x28;
+		cdb[2] = (uint8_t)(blk >> 24);
+		cdb[3] = (uint8_t)(blk >> 16);
+		cdb[4] = (uint8_t)(blk >> 8);
+		cdb[5] = (uint8_t)blk;
+		cdb[7] = (uint8_t)(nb >> 8);
+		cdb[8] = (uint8_t)nb;
+		len = 10;
+	}
+	return bot_command(b, cdb, len, !write, nb * b->blk, 1);
+}
+
+/* ---- the block device ---- */
+
+/* The block layer counts 512-byte sectors, a bridge may show 4 KB blocks. */
+static int bot_read(block_device_t *dev, uint64_t lba, void *buf, uint64_t count)
+{
+	usb_bot_disk_t *k = dev->priv;
+	uint8_t *out = buf;
+	int rc = 0;
+	k->ops->lock();
+	usb_bot_t *b = k->dev;
+	if (!b) { k->ops->unlock(); return -1; }
+	uint32_t spb = b->blk / 512;
+	while (count) {
+		uint32_t in = (uint32_t)(lba % spb);
+		uint64_t want = in + count;
+		uint32_t max = b->data_max / 512;
+		uint32_t secs = want > max ? max : (uint32_t)want;
+		uint32_t nb = (secs + spb - 1) / spb;
+		if (nb * b->blk > b->data_max) nb = b->data_max / b->blk;
+		if (bot_rw(b, 0, lba / spb, nb) != 0) { rc = -1; break; }
+		uint64_t have = (uint64_t)nb * spb - in;
+		if (have > count) have = count;
+		memcpy(out, b->data + (uint64_t)in * 512, (size_t)have * 512);
+		out += have * 512; lba += have; count -= have;
+	}
+	k->ops->unlock();
+	return rc;
+}
+
+static int bot_write(block_device_t *dev, uint64_t lba, const void *buf, uint64_t count)
+{
+	usb_bot_disk_t *k = dev->priv;
+	const uint8_t *in = buf;
+	int rc = 0;
+	k->ops->lock();
+	usb_bot_t *b = k->dev;
+	if (!b) { k->ops->unlock(); return -1; }
+	uint32_t spb = b->blk / 512;
+	if ((lba | count) & (spb - 1)) { k->ops->unlock(); return -1; }   /* no partial device block */
+	while (count) {
+		uint32_t secs = count > b->data_max / 512 ? b->data_max / 512 : (uint32_t)count;
+		secs -= secs % spb;
+		memcpy(b->data, in, (size_t)secs * 512);
+		if (bot_rw(b, 1, lba / spb, secs / spb) != 0) { rc = -1; break; }
+		in += (uint64_t)secs * 512; lba += secs; count -= secs;
+	}
+	k->ops->unlock();
+	return rc;
+}
+
+/* last block and block size from READ CAPACITY (10, else 16); 0 when usable */
+static int bot_capacity(usb_bot_t *b, uint64_t *last_out, uint32_t *bsz_out)
+{
+	uint8_t rc10[10] = {0x25};
+	if (bot_command(b, rc10, 10, 1, 8, 1) != 0) {
+		kprintf(KERN_ERR "%s: read capacity failed\n", b->ops->name);
+		return -1;
+	}
+	const uint8_t *d = b->data;
+	uint64_t last = (uint32_t)d[0] << 24 | (uint32_t)d[1] << 16 | (uint32_t)d[2] << 8 | d[3];
+	uint32_t bsz  = (uint32_t)d[4] << 24 | (uint32_t)d[5] << 16 | (uint32_t)d[6] << 8 | d[7];
+	if (last == 0xFFFFFFFFu) {                   /* too big for ten bytes */
+		uint8_t rc16[16] = {0x9E, 0x10};
+		rc16[13] = 32;
+		if (bot_command(b, rc16, 16, 1, 32, 0) != 0) return -1;
+		last = 0;
+		for (int i = 0; i < 8; i++) last = last << 8 | d[i];
+		bsz = (uint32_t)d[8] << 24 | (uint32_t)d[9] << 16 | (uint32_t)d[10] << 8 | d[11];
+	}
+	if ((bsz != 512 && bsz != 1024 && bsz != 2048 && bsz != 4096) || !last || bsz > b->data_max) {
+		kprintf(KERN_ERR "%s: unusable capacity, block size %u\n", b->ops->name, bsz);
+		return -1;
+	}
+	*last_out = last;
+	*bsz_out = bsz;
+	return 0;
+}
+
+/* a free name: registered and held by nothing, else never registered */
+static usb_bot_disk_t *disk_name(void)
+{
+	for (int i = 0; i < MAX_DISKS; i++)
+		if (g_disk[i].registered && !g_disk[i].dev && !g_disk[i].bd.users) return &g_disk[i];
+	for (int i = 0; i < MAX_DISKS; i++)
+		if (!g_disk[i].registered) return &g_disk[i];
+	return NULL;
+}
+
+int usb_bot_attach(usb_bot_t *b)
+{
+	uint8_t inq[6] = {0x12, 0, 0, 0, 36, 0};
+	if (bot_command(b, inq, 6, 1, 36, 0) != 0) {
+		kprintf(KERN_ERR "%s: inquiry failed\n", b->ops->name);
+		return -1;
+	}
+	if ((b->data[0] & 0x1F) != 0) {              /* peripheral type 0: a disk */
+		kprintf(KERN_INFO "%s: lun 0 is not a disk (type %u)\n", b->ops->name, b->data[0] & 0x1F);
+		return -1;
+	}
+	uint8_t tur[6] = {0};
+	for (int t = 0; t < 25; t++) {               /* five seconds for a drive to wake */
+		int r = bot_command(b, tur, 6, 0, 0, 0);
+		if (r == 0) break;
+		if (r == BOT_NO_MEDIUM) {
+			kprintf(KERN_INFO "%s: a card reader with no card in it\n", b->ops->name);
+			return USB_BOT_NO_MEDIUM;
+		}
+		bot_delay_ms(200);
+	}
+	uint64_t last;
+	uint32_t bsz;
+	if (bot_capacity(b, &last, &bsz) != 0) return -1;
+	b->blk = bsz;
+
+	usb_bot_disk_t *k = disk_name();
+	if (!k) {
+		kprintf(KERN_WARN "%s: all %d disk names are held\n", b->ops->name, MAX_DISKS);
+		return -1;
+	}
+	int nr = (int)(k - g_disk);
+	block_device_t *bd = &k->bd;
+	bd->size_blocks = (last + 1) * (bsz / 512);
+	bd->lba_size = bsz;
+	memcpy(bd->serial, b->serial, sizeof(bd->serial));
+	b->disk = k;
+	k->dev = b;
+	k->ops = b->ops;
+	if (k->registered) {
+		block_device_rebind(bd);
+		if (bd->ro) kprintf(KERN_INFO "block: %s read-only until allowed\n", bd->name);
+	} else {
+		int n = 0;
+		bd->name[n++] = 'u'; bd->name[n++] = 's'; bd->name[n++] = 'b';
+		if (nr >= 10) bd->name[n++] = (char)('0' + nr / 10);
+		bd->name[n++] = (char)('0' + nr % 10);
+		bd->name[n] = '\0';
+		bd->read  = bot_read;
+		bd->write = bot_write;
+		bd->priv  = k;
+		block_device_register(bd);
+		k->registered = 1;
+	}
+	k->probe = 1;
+	kprintf(KERN_INFO "%s: %s %lu sectors (bsz %u)\n", b->ops->name, bd->name,
+	        (unsigned long)bd->size_blocks, bsz);
+	return 0;
+}
+
+void usb_bot_detach(usb_bot_t *b)
+{
+	usb_bot_disk_t *k = b->disk;
+	if (!k) return;
+	k->dev = NULL;
+	k->probe = 0;
+	block_device_rebind(&k->bd);   /* partitions empty, protection back */
+	k->bd.size_blocks = 0;
+	b->disk = NULL;
+	kprintf(KERN_INFO "%s: %s pulled%s\n", b->ops->name, k->bd.name,
+	        k->bd.users ? ", still mounted or open" : "");
+}
+
+void usb_bot_probe(void)
+{
+	for (int i = 0; i < MAX_DISKS; i++) {
+		usb_bot_disk_t *k = &g_disk[i];
+		if (!k->probe || !__atomic_exchange_n(&k->probe, 0, __ATOMIC_SEQ_CST)) continue;
+		if (gpt_probe(&k->bd) != 0) mbr_probe(&k->bd);
+	}
+}
+
+/* Find a BOT interface in the configuration descriptor. */
+void usb_bot_find(const uint8_t *c, uint32_t total, usb_bot_desc_t *m)
+{
+	int in_bot = 0, last_in = 0, any_uas = 0;
+	memset(m, 0, sizeof(*m));
+	for (uint32_t i = 0; i + 2 <= total; ) {
+		uint8_t blen = c[i], btype = c[i + 1];
+		if (blen < 2 || blen > total - i) break;
+		if (btype == 4 && blen >= 9) {            /* interface */
+			uint8_t cls = c[i + 5], sub = c[i + 6], proto = c[i + 7];
+			in_bot = cls == 8 && sub == 6 && proto == 0x50 && c[i + 3] == 0 && !m->found;
+			if (in_bot) { m->found = 1; m->iface = c[i + 2]; }
+			if (cls == 8 && proto == 0x62) any_uas = 1;
+		} else if (btype == 5 && blen >= 7 && in_bot) {   /* endpoint */
+			uint8_t addr = c[i + 2];
+			uint16_t mps = (uint16_t)(c[i + 4] | c[i + 5] << 8) & 0x7FF;
+			if ((c[i + 3] & 3) == 2) {
+				last_in = addr & 0x80;
+				if (last_in) { m->ep_in = addr; m->mps_in = mps; }
+				else { m->ep_out = addr; m->mps_out = mps; }
+			}
+		} else if (btype == 0x30 && blen >= 6 && in_bot) {  /* SS endpoint companion */
+			if (last_in) m->burst_in = c[i + 2];
+			else m->burst_out = c[i + 2];
+		}
+		i += blen;
+	}
+	m->uas_only = any_uas && !m->found;
+	if (!m->ep_in || !m->ep_out || !m->mps_in || !m->mps_out) m->found = 0;
+}
