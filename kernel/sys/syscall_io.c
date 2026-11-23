@@ -195,41 +195,64 @@ static long do_poll(linux_pollfd_t *fds, uint64_t nfds, uint64_t end)
 	return ready;
 }
 
-static long select_until(int nfds, uint64_t *readfds, uint64_t *writefds, uint64_t end)
+/* select's sets: arrays of the user's unsigned long (32 or 64 bits), fd i at
+ * word i / bits, bit i % bits, as in Linux. Readable is POLLIN, POLLHUP or
+ * POLLERR; writable POLLOUT or POLLERR; an exception is POLLPRI only (urgent
+ * data), never a pipe (Linux POLLIN_SET / POLLOUT_SET / POLLEX_SET). All three
+ * sets are written back, so a bit the caller set and that is not ready reads 0. */
+#define SEL_BITS (8 * sizeof(unsigned long))
+static long select_until(int nfds, void *readfds, void *writefds, void *exceptfds, uint64_t end)
 {
 	if (nfds < 0) return -EINVAL;
+	fd_table_t *ft = task_current()->fds;  /* past the table nothing can be open (Linux max_fds) */
+	if (ft && nfds > ft->cap) nfds = ft->cap;
+	size_t words = ((size_t)nfds + SEL_BITS - 1) / SEL_BITS, bytes = words * sizeof(unsigned long);
+	unsigned long *in = NULL;               /* r, w, e in, then r, w, e out */
+	if (words) {
+		in = kmalloc(6 * bytes);
+		if (!in) return -ENOMEM;
+		memset(in, 0, 6 * bytes);
+	}
+	unsigned long *rin = in, *win = in + words, *ein = in + 2 * words;
+	unsigned long *rout = in + 3 * words, *wout = in + 4 * words, *eout = in + 5 * words;
+	if ((readfds && words && copy_from_user(rin, readfds, bytes)) ||
+	    (writefds && words && copy_from_user(win, writefds, bytes)) ||
+	    (exceptfds && words && copy_from_user(ein, exceptfds, bytes))) {
+		kfree(in);
+		return -EFAULT;
+	}
 
-	/* fd_set: the ABI's longs, as a sigset is (the first 64 descriptors) */
-	uint64_t rfds = 0, wfds = 0;
-	if (nfds && readfds  && sigset_from_user(&rfds, readfds) != 0) return -EFAULT;
-	if (nfds && writefds && sigset_from_user(&wfds, writefds) != 0) return -EFAULT;
-
-	int ready = 0;
-	uint64_t rres = 0, wres = 0;
+	long ready = 0;
 	while (1) {
 		poll_arm_scan();
-		rres = 0; wres = 0; ready = 0;
-		for (int i = 0; i < nfds && i < 64; i++) {
-			if (!((rfds | wfds) & (1ULL << i))) continue;
+		ready = 0;
+		if (words) memset(rout, 0, 3 * bytes);
+		for (int i = 0; i < nfds; i++) {
+			size_t w = (size_t)i / SEL_BITS;
+			unsigned long m = 1UL << (i % SEL_BITS);
+			if (!((rin[w] | win[w] | ein[w]) & m)) continue;
 			int bits = fd_poll_bits(i);
-			if (bits & POLLNVAL) return -EBADF;
-			if ((rfds & (1ULL << i)) && (bits & POLLIN))  { rres |= (1ULL << i); ready++; }
-			if ((wfds & (1ULL << i)) && (bits & POLLOUT)) { wres |= (1ULL << i); ready++; }
+			if (bits & POLLNVAL) { kfree(in); return -EBADF; }
+			if ((rin[w] & m) && (bits & (POLLIN | POLLHUP | POLLERR))) { rout[w] |= m; ready++; }
+			if ((win[w] & m) && (bits & (POLLOUT | POLLERR)))          { wout[w] |= m; ready++; }
+			if ((ein[w] & m) && (bits & 0x0002 /* POLLPRI */))         { eout[w] |= m; ready++; }
 		}
 		if (ready > 0 || wait_over(end)) break;
-		if (task_has_actionable_signal()) return -EINTR;
+		if (task_has_actionable_signal()) { kfree(in); return -EINTR; }
 		poll_block_ns(end);
 	}
 
-	if (nfds && readfds  && sigset_to_user(readfds,  rres) != 0) return -EFAULT;
-	if (nfds && writefds && sigset_to_user(writefds, wres) != 0) return -EFAULT;
+	if ((readfds && words && copy_to_user(readfds, rout, bytes)) ||
+	    (writefds && words && copy_to_user(writefds, wout, bytes)) ||
+	    (exceptfds && words && copy_to_user(exceptfds, eout, bytes)))
+		ready = -EFAULT;
+	kfree(in);
 	return ready;
 }
 
 static long sys_select(int nfds, uint64_t *readfds, uint64_t *writefds,
                        uint64_t *exceptfds, linux_timeval_t *timeout)
 {
-	(void)exceptfds;
 	uint64_t end = WAIT_FOREVER;
 	if (timeout) {
 		linux_timeval_t tv;
@@ -238,7 +261,7 @@ static long sys_select(int nfds, uint64_t *readfds, uint64_t *writefds,
 		linux_timespec_t k = { tv.tv_sec, tv.tv_usec * 1000 };
 		end = wait_end_ts(&k);
 	}
-	return select_until(nfds, readfds, writefds, end);
+	return select_until(nfds, readfds, writefds, exceptfds, end);
 }
 
 /* pselect6 / ppoll */
@@ -271,7 +294,6 @@ static long sys_pselect6(int nfds, uint64_t *r, uint64_t *w, uint64_t *e,
 {
 	struct { const void *set; size_t len; } sa = { NULL, 0 };
 	if (sigarg && copy_from_user(&sa, sigarg, sizeof(sa)) != 0) return -EFAULT;
-	(void)e;
 	uint64_t end = WAIT_FOREVER;
 	if (ts) {
 		linux_timespec_t k;
@@ -283,7 +305,7 @@ static long sys_pselect6(int nfds, uint64_t *r, uint64_t *w, uint64_t *e,
 		long m = wait_mask_enter(sa.set);
 		if (m) return m;
 	}
-	return wait_mask_leave(select_until(nfds, r, w, end));
+	return wait_mask_leave(select_until(nfds, r, w, e, end));
 }
 
 static long sys_ppoll(linux_pollfd_t *fds, uint64_t nfds,
