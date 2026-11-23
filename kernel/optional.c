@@ -12,8 +12,18 @@
 #include <kernel/pstore.h>
 #include <kernel/hal.h>
 #include <kernel/pci.h>
+#include <drivers/serial/uart.h>
 
 #define WEAK __attribute__((weak))
+
+WEAK void uart_tty_write(const char *s, size_t n, int may_sleep)
+{
+	(void)may_sleep;
+	for (size_t i = 0; i < n; i++) {
+		if (s[i] == '\n') uart_putc('\r');
+		uart_putc(s[i]);
+	}
+}
 
 WEAK void watchdog_init(void) {}
 WEAK void watchdog_start(void) {}

@@ -69,17 +69,20 @@ static tty_t tty0 = {
     .lock    = SPINLOCK_INIT,
 };
 
-static void tty_echo_str(tty_t *t, const char *s, int len)
+/* may_sleep: from a program's write (not an interrupt's echo) */
+static void tty_out(const char *s, int len, int may_sleep)
 {
-    (void)t;
     fb_tty_console_write(s, len);
     /* on the screen now: a keystroke's echo waited in the dirty region until
      * the next write (the serial input path flushed, the keyboard's did not) */
     fb_tty_flush();
-    for (int i = 0; i < len; i++) {
-        if (s[i] == '\n') uart_putc('\r');
-        uart_putc(s[i]);
-    }
+    uart_tty_write(s, (size_t)len, may_sleep);
+}
+
+static void tty_echo_str(tty_t *t, const char *s, int len)
+{
+    (void)t;
+    tty_out(s, len, 0);
 }
 
 static void tty_echo_char(tty_t *t, char c)
@@ -294,7 +297,7 @@ static ssize_t tty_write(vfs_file_t *f, const void *buf, size_t len)
             for (size_t i = 0; i < 3; i++) carry[i] = p[emit + i];
             carry_n = 3;
         }
-        tty_echo_str(t, p, (int)emit);
+        tty_out(p, (int)emit, 1);
         off += want;
     }
     fb_tty_flush();
