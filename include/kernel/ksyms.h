@@ -16,4 +16,7 @@ extern const char ranix_gitrev[];
 extern const char ranix_builddate[];
 extern const char ranix_arch[];
 
+/* uname -r: the Linux ABI release ("6.6.0-ranix", or ranix.linux_release=) */
+const char *ranix_uts_release(void);
+
 #endif

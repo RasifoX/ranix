@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/ksyms.h>
 #include <kernel/board.h>
 #include <kernel/capabilities.h>
 #include <kernel/proc.h>
@@ -23,6 +24,18 @@ typedef struct {
 	char domainname[65];
 } linux_utsname_t;
 
+/* uname's version: Linux's "#1 SMP" start (tools read it), then what this
+ * kernel is, "Ranix 0.9.1 (commit) date": the release field stays the Linux
+ * ABI it keeps to (ranix_uts_release), this one names Ranix itself */
+static void ranix_uts_version(char *out, size_t sz)
+{
+	const char *parts[] = { "#1 SMP Ranix ", ranix_version, " (", ranix_gitrev, ") ", ranix_builddate };
+	size_t n = 0;
+	for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++)
+		for (const char *c = parts[i]; *c && n + 1 < sz; c++) out[n++] = *c;
+	out[n] = 0;
+}
+
 static long sys_uname(linux_utsname_t *uts)
 {
 	if (!uts) return -EFAULT;
@@ -34,8 +47,11 @@ static long sys_uname(linux_utsname_t *uts)
 	if (task_current()->uname_linux) memcpy(k.sysname, "Linux", 6);
 	else                              memcpy(k.sysname, "Ranix", 6);
 	memcpy(k.nodename,   ns->nodename,   sizeof(k.nodename));
-	memcpy(k.release,    "6.6.0-ranix", 12);
-	memcpy(k.version,    "#1 SMP",  7);
+	{
+		const char *rel = ranix_uts_release();
+		for (size_t i = 0; rel[i] && i + 1 < sizeof(k.release); i++) k.release[i] = rel[i];
+	}
+	ranix_uts_version(k.version, sizeof(k.version));
 	memcpy(k.machine, ARCH_UTS_MACHINE, sizeof(ARCH_UTS_MACHINE));
 	memcpy(k.domainname, ns->domainname, sizeof(k.domainname));
 	return copy_to_user(uts, &k, sizeof(k)) ? -14 : 0;

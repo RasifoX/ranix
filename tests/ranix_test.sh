@@ -986,6 +986,7 @@ check "c-singlestep" "OK"  "$(timeout 8 /bin/test_singlestep 2>/dev/null)"
 
 # ── 40. misc ─────────────────────────────────────────────────
 check "uname-has-output"  "1"    "$(uname -r | wc -c | awk '{print ($1>0)?1:0}')"
+check "uname-ranix-version" "2"   "$( { uname -v; cat /proc/version; } | grep -c '#1 SMP Ranix [0-9]')"
 check "date-epoch"        "1"    "$(date +%s | awk '{print ($1>0)?1:0}')"
 check "clock-monotonic"   "OK"   "$(timeout 8 /bin/test_clock 2>/dev/null)"
 check "env-has-path"      "1"    "$(env | grep -c '^PATH=')"

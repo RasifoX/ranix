@@ -87,8 +87,19 @@ static void pb_hex16(pb_t *b, uint64_t v)
 static int fill_version(char *buf, size_t sz)
 {
 	pb_t b = {buf, sz};
-	pb_str(&b, "Ranix version 6.6.0-ranix (ranix@ranix) "
-	           "(gcc version 12.0) #1 SMP\n");
+	/* Linux's layout (tools parse it), with what built it and what it is */
+#if defined(__clang__)
+	pb_str(&b, "Ranix version "); pb_str(&b, ranix_uts_release());
+	pb_str(&b, " (ranix@ranix) (clang version " __clang_version__ ") ");
+#elif defined(__GNUC__)
+	pb_str(&b, "Ranix version "); pb_str(&b, ranix_uts_release());
+	pb_str(&b, " (ranix@ranix) (gcc version " __VERSION__ ") ");
+#else
+	pb_str(&b, "Ranix version "); pb_str(&b, ranix_uts_release()); pb_str(&b, " (ranix@ranix) ");
+#endif
+	pb_str(&b, "#1 SMP Ranix "); pb_str(&b, ranix_version);
+	pb_str(&b, " ("); pb_str(&b, ranix_gitrev); pb_str(&b, ") ");
+	pb_str(&b, ranix_builddate); pb_char(&b, '\n');
 	return (int)(sz - b.rem);
 }
 

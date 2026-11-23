@@ -12,6 +12,7 @@
  * Directory entries are generated on demand from the live netdev list, so lo
  * and eth0 appear automatically.
  * ───────────────────────────────────────────────────────────────────────── */
+#include <kernel/ksyms.h>
 #include <kernel/vfs.h>
 #include <kernel/proc.h>
 #include <kernel/input.h>
@@ -261,7 +262,7 @@ static ssize_t sysfs_file_read(vfs_file_t *f, void *buf, size_t len)
 		n = sysfs_pci_fill(pr->type, pr->dev, tmp);
 		break;
 	case SF_OSTYPE:    n = put_str(tmp, "Ranix\n");  break;
-	case SF_OSRELEASE: n = put_str(tmp, "6.6.0-ranix\n");  break;
+	case SF_OSRELEASE: n = put_str(tmp, ranix_uts_release()); n += put_str(tmp + n, "\n"); break;
 	case SF_HOSTNAME:  n = put_str(tmp, current_uts()->nodename); tmp[n++] = '\n'; break;
 	case SF_BLK_RO: case SF_BLK_RO_DENIED: case SF_BLK_ID: case SF_BLK_SIZE: case SF_BLK_STAT:
 		n = sysfs_blk_fill(pr->type, pr->dev, tmp);
