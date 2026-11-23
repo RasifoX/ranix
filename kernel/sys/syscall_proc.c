@@ -1079,7 +1079,7 @@ static long sys_sysinfo(void *info)
 
 /* ── execve ──────────────────────────────────────────────────────────────────
  * Replace the running process image: read and validate the ELF, build a fresh
- * address space (stack + guard page + loaded segments), apply suid/sgid and the
+ * address space (stack + loaded segments), apply suid/sgid and the
  * capability transition, lay out the SysV initial stack (argv/envp/auxv), then
  * switch to the new space — freeing the old one only after the switch succeeds.
  * Relies on syscall.c helpers (vma_add, rng_next) and the
@@ -1725,7 +1725,7 @@ static long exec_load_interp(process_t *p, vm_space_t *new_vm, const elf_info_t 
  * Linux in a profile. */
 static long exec_map_stack(process_t *p, vm_space_t *new_vm, uint64_t argpg[ARG_WIN_PAGES], int top)
 {
-	if (cgroup_charge_mem(new_vm, p->cgroup, (uint64_t)(top + 1) * PAGE_SIZE) != 0)
+	if (cgroup_charge_mem(new_vm, p->cgroup, (uint64_t)top * PAGE_SIZE) != 0)
 		return -ENOMEM;
 	for (int j = 0; j < ARG_WIN_PAGES; j++) argpg[j] = 0;
 	for (int j = ARG_WIN_PAGES - top; j < ARG_WIN_PAGES; j++) {
@@ -1735,12 +1735,9 @@ static long exec_map_stack(process_t *p, vm_space_t *new_vm, uint64_t argpg[ARG_
 		vm_map(new_vm, ARG_BASE + (uint64_t)j * PAGE_SIZE, (uint64_t)pg, VM_USER | VM_READ | VM_WRITE);
 		argpg[j] = (uint64_t)pg;
 	}
-	void *guard = buddy_alloc(0);
-	if (guard) {
-		memset((void *)PHYS_TO_VIRT(guard), 0, PAGE_SIZE);
-		uint64_t guard_va = USER_STACK_TOP_ - (uint64_t)(USER_STACK_PAGES_ + 1) * PAGE_SIZE;
-		vm_map(new_vm, guard_va, (uint64_t)guard, VM_USER | VM_READ);
-	}
+	/* no guard page under the first window any more: the stack grows down to
+	 * RLIMIT_STACK, and the fault handler keeps a gap to whatever lies below
+	 * (vm.c, stack_may_grow) */
 	return 0;
 }
 

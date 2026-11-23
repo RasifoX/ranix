@@ -19,6 +19,7 @@
 #include <kernel/smp.h>
 #include <kernel/vfs.h>
 #include <kernel/cgroup.h>
+#include <kernel/rlimit.h>
 #include <asm/mmu.h>
 
 /* Buddy retries under memory pressure: 0 → kill the biggest user process so its
@@ -102,7 +103,7 @@ void *ioremap(uint64_t phys_addr, size_t size, uint32_t flags)
 }
 
 #define USER_STACK_TOP  ARCH_USER_STACK_TOP
-#define MAX_STACK_SIZE  (256 * PAGE_SIZE)
+#define MAX_STACK_SIZE  (ARCH_USER_STACK_PAGES * PAGE_SIZE)   /* the first window; it grows past it (stack_may_grow) */
 
 /* Slot-0 invariant: vm_copy/vm_destroy walk only the top-level user slot (x86
  * PML4 index 0, aarch64 L0[0]), each covering the first 512 GB of user VA. The
@@ -124,12 +125,29 @@ _Static_assert(ARCH_USER_STACK_TOP < ARCH_USER_VA_END && HUGE1G_VA_BASE < ARCH_U
 	 * fault in a fresh zero page; the anon case maps with the VMA's recorded
 	 * permissions so a read-only region stays read-only. A VMA without VMA_READ
 	 * (PROT_NONE) is not a candidate — leave ret=-1 for SIGSEGV. */
+/* Below the stack's first window: may the stack grow down to vaddr? Up to
+ * RLIMIT_STACK (8 MB before one is set), and only into free space: no mapping
+ * within STACK_GUARD_GAP under it, as Linux keeps its stack_guard_gap. Asked
+ * of the address space itself, so each arch's layout decides how far it goes. */
+static int stack_may_grow(process_t *p, uint64_t vaddr)
+{
+	uint64_t lim = p->rlim_set ? p->rlim_cur[RLIMIT_STACK] : RLIMIT_STACK_DEFAULT;
+	if (vaddr >= USER_STACK_TOP || (lim < USER_STACK_TOP && vaddr < USER_STACK_TOP - lim)) return 0;
+	uint64_t lo = vaddr > STACK_GUARD_GAP ? vaddr - STACK_GUARD_GAP : 0;
+	for (vma_t *v = p->vm->vmas; v; v = v->next) {
+		if (v->vaddr >= USER_STACK_TOP - MAX_STACK_SIZE) continue;   /* the stack's own */
+		if (v->vaddr < vaddr + PAGE_SIZE && v->vaddr + v->size > lo) return 0;
+	}
+	return 1;
+}
+
 static inline int fault_not_present(process_t *p, uint64_t vaddr, int may_kill)
 {
 	int ret = -1;
 	uint32_t mf = 0;
 	int anon = 1;   /* a private page: it may go to swap */
-	if (vaddr >= USER_STACK_TOP - MAX_STACK_SIZE && vaddr < USER_STACK_TOP) {
+	if ((vaddr >= USER_STACK_TOP - MAX_STACK_SIZE && vaddr < USER_STACK_TOP) ||
+	    stack_may_grow(p, vaddr)) {
 		mf = VM_USER | VM_READ | VM_WRITE;
 	} else {
 		for (vma_t *v = p->vm->vmas; v; v = v->next) {
