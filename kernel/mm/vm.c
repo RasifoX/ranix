@@ -248,6 +248,8 @@ static int fault_swapped(process_t *p, uint64_t vaddr, uint64_t e, int is_write,
 	return readable ? swap_fault(p->vm, vaddr, e, is_write) : -1;
 }
 
+#define FAULT_AROUND 16   /* pages: Linux's fault_around_bytes, 64 KB */
+
 /* The lazily filled file VMA covering vaddr, else NULL (fault_lock held). */
 static vma_t *file_vma_at(vm_space_t *vs, uint64_t vaddr)
 {
@@ -291,10 +293,29 @@ static int fault_file(vm_space_t *vs, vma_t *v, uint64_t vaddr, int is_write, ui
 	uint64_t off = v->pgoff + (page - v->vaddr);
 	int swrite = (v->flags & VMA_SHARED) && (v->flags & VMA_WRITE);
 	uint32_t mf = VM_USER | VM_READ | (swrite ? VM_WRITE : 0) | ((v->flags & VMA_EXEC) ? VM_EXEC : 0);
+	int own = !f->inode->fops->mmap_page;
+	/* fault-around, as Linux maps the cached pages near a fault: the empty
+	 * pages of the aligned window around this one, inside the VMA and the
+	 * file. Only where they cost nothing more than the cache's page (no own
+	 * copy, no block allocated for a shared write). A library's text then
+	 * comes in a window at a time, not a fault a page: an import-heavy CPython
+	 * start was 3% slower than mapping it all at mmap time without it. */
+	uint64_t near[FAULT_AROUND], nphys[FAULT_AROUND];
+	int nn = 0;
+	if (!own && !swrite) {
+		uint64_t lo = page & ~(uint64_t)(FAULT_AROUND * PAGE_SIZE - 1), hi = lo + FAULT_AROUND * PAGE_SIZE;
+		if (lo < v->vaddr) lo = v->vaddr;
+		if (hi > v->vaddr + v->size) hi = v->vaddr + v->size;
+		for (uint64_t a = lo; a < hi && nn < FAULT_AROUND; a += PAGE_SIZE) {
+			if (a == page) continue;
+			if (v->pgoff + (a - v->vaddr) >= f->inode->size) break;   /* past the file's end */
+			if (!arch_vm_get_paddr(vs->root, a)) near[nn++] = a;
+		}
+	}
 	atomic_fetch_add32((volatile uint32_t *)&f->refcount, 1);
 	spin_unlock_irq(&vs->fault_lock, lf);
 
-	int ret = -1, own = !f->inode->fops->mmap_page;
+	int ret = -1;
 	uint64_t phys = 0;
 	if (own) {
 		if (v->flags & VMA_WRITE) mf |= VM_WRITE;   /* the page is this mapping's alone */
@@ -304,6 +325,10 @@ static int fault_file(vm_space_t *vs, vma_t *v, uint64_t vaddr, int is_write, ui
 		}
 	} else {
 		phys = f->inode->fops->mmap_page(f, (off_t)off, swrite);
+	}
+	for (int i = 0; i < nn; i++) {
+		nphys[i] = phys ? f->inode->fops->mmap_page(f, (off_t)(off + (near[i] - page)), 0) : 0;
+		if (nphys[i] && (mf & VM_EXEC)) arch_sync_icache((uintptr_t)PHYS_TO_VIRT(nphys[i]), PAGE_SIZE);
 	}
 	if (phys) {
 		if (mf & VM_EXEC) arch_sync_icache((uintptr_t)PHYS_TO_VIRT(phys), PAGE_SIZE);
@@ -316,9 +341,19 @@ static int fault_file(vm_space_t *vs, vma_t *v, uint64_t vaddr, int is_write, ui
 			ret = 0;
 			phys = 0;                        /* the mapping's now */
 		}
+		/* the neighbours, each only into a still empty page of the same mapping */
+		for (int i = 0; i < nn; i++) {
+			if (!nphys[i] || !now || now->file != f || near[i] < now->vaddr ||
+			    near[i] >= now->vaddr + now->size || arch_vm_get_paddr(vs->root, near[i]) ||
+			    now->pgoff + (near[i] - now->vaddr) != off + (near[i] - page))
+				continue;
+			if (vm_map(vs, near[i], nphys[i], mf) == 0) nphys[i] = 0;
+		}
 		spin_unlock_irq(&vs->fault_lock, lf);
 		if (phys && anon_page_put(phys) && own) cgroup_uncharge_mem(vs, PAGE_SIZE);
 	}
+	for (int i = 0; i < nn; i++)
+		if (nphys[i]) anon_page_put(nphys[i]);
 	fput(f);
 	return ret;
 }
