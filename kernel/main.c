@@ -344,10 +344,11 @@ static void mount_early_filesystems(void)
 	vfs_mkdir("/sys",  0555);
 	vfs_mount("/sys",  "sysfs", NULL);
 	vfs_mkdir("/run",  0755);
-	/* POSIX shared memory: /dev/shm is a symlink to /run/shm, which must be a
-	 * real tmpfs for shm_open/Python-multiprocessing/Chrome. */
-	vfs_mkdir("/run/shm", 0777);
-	vfs_mount("/run/shm", "tmpfs", NULL);
+	/* POSIX shared memory (shm_open, sem_open, Python's multiprocessing,
+	 * Chrome): a tmpfs on /dev/shm, as on Linux; /run/shm points there, as on
+	 * Debian. */
+	vfs_mount("/dev/shm", "tmpfs", NULL);
+	vfs_symlink("/dev/shm", "/run/shm");
 	/* cgroup2 hierarchy (pids controller). Canonical path is /sys/fs/cgroup;
 	 * mounted here until sysfs exposes that mountpoint. */
 	vfs_mkdir("/cgroup", 0755);

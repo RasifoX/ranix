@@ -1091,9 +1091,10 @@ _a1=$(/bin/test_aslr 2>/dev/null)
 _a2=$(/bin/test_aslr 2>/dev/null)
 check "aslr-mmap-differs" "1" "$([ \"$_a1\" != \"$_a2\" ] && echo 1 || echo 0)"
 
-# ── 43. /dev/shm symlink → /run/shm ──────────────────────────
-check "devshm-link"  "/run/shm"  "$(readlink /dev/shm)"
-check "devshm-write" "ok"        "$(echo ok > /run/shm/t && cat /run/shm/t && rm /run/shm/t)"
+# ── 43. /dev/shm: a tmpfs, /run/shm a symlink to it ───────────
+check "devshm-link"  "/dev/shm"  "$(readlink /run/shm)"
+check "devshm-write" "ok"        "$(echo ok > /dev/shm/t && cat /run/shm/t && rm /dev/shm/t)"
+check "c-devshmdir"  "OK"        "$(timeout 10 /bin/test_devshmdir 2>&1 | tail -1)"
 
 # ── 44. signalfd + epoll ──────────────────────────────────────
 check "c-signalfd"   "OK"  "$(timeout 5 /bin/test_signalfd 2>/dev/null | tail -1)"

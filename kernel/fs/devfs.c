@@ -383,9 +383,13 @@ typedef struct {
 
 static devfs_symlink_t devfs_symlinks[] = {
 	{ "fd",  "/proc/self/fd" },
-	{ "shm", "/run/shm"      },
 };
-#define DEVFS_NSYMLINKS 2
+#define DEVFS_NSYMLINKS 1
+
+/* Empty directories, there to be mounted on: shm (1777) takes a tmpfs, as on
+ * Linux. Each devfs mount has its own, so a chroot's devtmpfs offers an empty
+ * shm for its own tmpfs (a symlink to /run/shm led a chroot outside itself). */
+#define DEVFS_SHM_INO 0xdf00
 
 static devfs_entry_t devfs_builtins[] = {
 	{ "null",    S_IFCHR | 0666, &null_fops,    0x0103, &devfs_builtins[1] },
@@ -625,6 +629,11 @@ static vfs_inode_t *devfs_lookup(vfs_inode_t *dir, const char *name)
 	for (int i = 0; i < DEVFS_NSYMLINKS; i++)
 		if (strcmp(devfs_symlinks[i].name, name) == 0)
 			return devfs_symlink_inode(&devfs_symlinks[i]);
+	if (strcmp(name, "shm") == 0) {
+		vfs_inode_t *in = devfs_subdir_make("shm/");   /* no devices under it: empty */
+		if (in) { in->mode = S_IFDIR | 01777; in->ino = DEVFS_SHM_INO; }
+		return in;
+	}
 	int nlen = 0; while (name[nlen]) nlen++;
 	for (devfs_entry_t *e = devfs_list; e; e = e->next) {
 		if (strncmp(e->name, name, (size_t)nlen) == 0 && e->name[nlen] == '/')
@@ -665,6 +674,14 @@ static int devfs_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 			out->name[nlen] = '\0';
 			return 0;
 		}
+	}
+
+	if (count++ == idx) {
+		out->ino      = DEVFS_SHM_INO;
+		out->mode     = S_IFDIR | 01777;
+		out->next_off = idx + 1;
+		memcpy(out->name, "shm", 4);
+		return 0;
 	}
 
 	uint64_t ino = 0xd000;
