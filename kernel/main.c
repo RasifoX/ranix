@@ -535,7 +535,12 @@ void kernel_main(void)
 
 	/* framebuffer TTY needs kmalloc — init after heap */
 	if (global_fb_phys) {
-		global_fb.fb = ioremap(global_fb_phys, fb_sz, VM_READ | VM_WRITE | VM_NOCACHE | VM_DEVICE);
+		/* write-combining (x86 PAT 1, set by arch_cpu_init above; Normal-NC on
+		 * aarch64; uncached on mips32): it was uncached, every pixel a bus
+		 * write, so a line of text took ~22 ms and a scroll ~160 ms, with
+		 * interrupts off and the CPU kept (test_wakepreempt). Linux maps a
+		 * firmware framebuffer write-combining too. */
+		global_fb.fb = ioremap(global_fb_phys, fb_sz, VM_READ | VM_WRITE | VM_WC);
 		fb_tty_init(&global_fb);
 		splash_init(&global_fb);    /* quiet: the boot screen from this first frame */
 		kprintf_set_fb();

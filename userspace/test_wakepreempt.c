@@ -9,7 +9,10 @@
  * woken through the kernel's timer thread, a second wakeup): how late they end
  * stays under 200 us at the median and 500 us at the 90th percentile (Linux and
  * Ranix with wakeup preemption: tens of us; without it Ranix was 0.1-0.9 ms
- * at the median, up to a tick, in KVM with kvm-clock). */
+ * at the median, up to a tick, in KVM with kvm-clock). Then the timerfd waits
+ * again while one more process scrolls the console (16 newlines to /dev/tty0
+ * every 2 ms): the console drew a whole write with interrupts off and never
+ * gave the CPU up, so a wakeup waited 7-190 ms behind it (median 6.8 ms). */
 #define _GNU_SOURCE
 #include <signal.h>
 #include <sys/prctl.h>
@@ -18,6 +21,8 @@
 #include <stdlib.h>
 #include <sys/timerfd.h>
 #include <sys/wait.h>
+#include <fcntl.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -92,6 +97,28 @@ int main(void)
 		late[i] = now_ns() - a - 100000;
 	}
 	bad += verdict(ncpu, "100 us POSIX timer");
+
+	pid_t scroller = fork();
+	if (scroller == 0) {
+		prctl(PR_SET_PDEATHSIG, SIGKILL); alarm(60);
+		int c = open("/dev/tty0", O_WRONLY);
+		if (c < 0) _exit(1);
+		char nl[16]; memset(nl, '\n', sizeof(nl));
+		struct timespec pause = { 0, 2000000 };   /* bounds the blank lines in the log */
+		for (;;) { write(c, nl, sizeof(nl)); nanosleep(&pause, NULL); }
+	}
+	struct timespec start = { 0, 10000000 };
+	nanosleep(&start, NULL);
+	for (int i = 0; i < N; i++) {
+		long long a = now_ns();
+		timerfd_settime(fd, 0, &its, NULL);
+		uint64_t e;
+		if (read(fd, &e, sizeof(e)) != sizeof(e)) { puts("timerfd read failed"); bad++; break; }
+		late[i] = now_ns() - a - 100000;
+	}
+	kill(scroller, SIGKILL);
+	waitpid(scroller, NULL, 0);
+	bad += verdict(ncpu, "100 us timerfd, console scrolling,");
 
 	for (long i = 0; i < ncpu; i++) kill(kids[i], SIGKILL);
 	for (long i = 0; i < ncpu; i++) waitpid(kids[i], NULL, 0);
