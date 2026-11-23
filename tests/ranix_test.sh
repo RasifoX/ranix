@@ -517,6 +517,7 @@ check "c-peercred"    "OK"            "$(timeout 10 /bin/test_peercred 2>&1 | ta
 check "c-inputsrc"     "OK"            "$(timeout 20 /bin/test_inputsrc 2>&1 </dev/null | tail -1)"
 check "c-keypad"       "OK"            "$(timeout 20 /bin/test_keypad 2>&1 </dev/null | tail -1)"
 check "c-cttyopen"     "OK"            "$(timeout 10 /bin/test_cttyopen 2>&1 </dev/null | tail -1)"
+check "c-devpts"       "OK"            "$(timeout 10 /bin/test_devpts 2>&1 </dev/null | tail -1)"
 check "c-consolelevel" "OK"            "$(timeout 10 /bin/test_consolelevel 2>&1 | tail -1)"
 check "c-mediakeys"    "OK"            "$(timeout 20 /bin/test_mediakeys 2>&1 </dev/null | tail -1)"
 check "c-padknobs"     "OK"            "$(timeout 10 /bin/test_padknobs 2>&1 </dev/null | tail -1)"

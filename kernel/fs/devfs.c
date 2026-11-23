@@ -780,10 +780,26 @@ int devfs_mount(vfs_mount_t *mnt, void *data)
 	return vfs_simple_sb(mnt, NULL);
 }
 
+/* devpts: the device list's pts/ directory as a filesystem of its own, for
+ * `mount -t devpts devpts /dev/pts` (chroots, containers, init scripts). The
+ * PTYs are one pool, as with Linux's single devpts instance; its options
+ * (gid=, mode=, ptmxmode=) are taken and not applied. */
+static int devpts_mount(vfs_mount_t *mnt, void *data)
+{
+	(void)data;
+	vfs_inode_t *root = devfs_subdir_make("pts/");
+	if (!root) return -1;
+	vfs_dentry_t *d = vfs_dentry_create(NULL, "/", root);
+	if (!d) { kfree(root); return -1; }
+	mnt->root = d;
+	return vfs_simple_sb(mnt, NULL);
+}
+
 void devfs_register(void)
 {
 	vfs_register_fs("devfs", devfs_mount);
 	vfs_register_fs("devtmpfs", devfs_mount);   /* keep the name for /proc/mounts + statfs */
+	vfs_register_fs("devpts", devpts_mount);
 	devfs_register_device("kmsg", S_IFCHR | 0644, 0x010b, &kmsg_fops);     /* 1:11 */
 	devfs_register_device("rtc0", S_IFCHR | 0644, 0xfe00, &rtc_fops);      /* 254:0 */
 }
