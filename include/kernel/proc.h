@@ -134,6 +134,7 @@ typedef struct process {
 	uint64_t        min_flt, maj_flt, nvcsw, nivcsw;
 	uint64_t        cmin_flt, cmaj_flt, cnvcsw, cnivcsw;
 	uint64_t        maxrss_kb, cmaxrss_kb;   /* peak resident set, kept across exec */
+	uint64_t        dead_utime_ticks, dead_stime_ticks;   /* the group leader's: its ended threads' time */
 	int             nice;          /* -20..19, default 0 */
 	int             oom_score_adj; /* -1000 (never) .. 1000, /proc/PID/oom_score_adj; inherited */
 	int             uname_linux;   /* uname says "Linux": Linux-only programs (Java checks os.name); inherited, kept on exec */
@@ -435,9 +436,10 @@ void       task_force_seccomp(uint64_t call_addr, int nr, uint32_t arch, int dat
 int        task_fault_fatal(int sig);
 int        task_dequeue_signal(process_t *p, uint64_t set, sigqueue_t *si, int *have);
 void       task_exit(void);
-/* getrusage counters of p (thread_only) or of its live thread group:
- * minflt, majflt, nvcsw, nivcsw, maxrss KB */
-void       proc_rusage_counts(process_t *p, int thread_only, uint64_t out[5]);
+/* getrusage counters of p (thread_only) or of its thread group (live threads,
+ * and the leader's record of ended ones): minflt, majflt, nvcsw, nivcsw,
+ * maxrss KB, utime ticks, stime ticks */
+void       proc_rusage_counts(process_t *p, int thread_only, uint64_t out[7]);
 
 process_t *task_current(void);
 

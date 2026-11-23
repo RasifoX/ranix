@@ -540,10 +540,20 @@ static long sys_getrusage(int who, void *usage)
 {
 	if (!usage) return -EFAULT;
 	process_t *p = task_current();
-	uint64_t ut, st;
 	if (who != 0 && who != -1 && who != 1) return -EINVAL;
-	if (who == -1 /* RUSAGE_CHILDREN */) { ut = p->cutime_ticks; st = p->cstime_ticks; }
-	else                                  { ut = p->utime_ticks;  st = p->stime_ticks; }  /* SELF / THREAD */
+	/* SELF: the whole process, every live thread and the leader's record of
+	 * ended ones; THREAD: the caller; CHILDREN: the reaped child processes.
+	 * The counters: ru_maxrss (KB), ru_minflt, ru_majflt, ru_nvcsw, ru_nivcsw. */
+	uint64_t ut, st, mf, jf, vc, ic, rss;
+	if (who == -1) {
+		ut = p->cutime_ticks; st = p->cstime_ticks;
+		mf = p->cmin_flt; jf = p->cmaj_flt; vc = p->cnvcsw; ic = p->cnivcsw; rss = p->cmaxrss_kb;
+	} else {
+		uint64_t c[7];
+		proc_rusage_counts(p, who == 1, c);
+		mf = c[0]; jf = c[1]; vc = c[2]; ic = c[3]; rss = c[4]; ut = c[5]; st = c[6];
+		if (p->vm && (uint64_t)p->vm->rss_hiwater / 1024 > rss) rss = (uint64_t)p->vm->rss_hiwater / 1024;
+	}
 	int64_t r[18];   /* struct rusage = 18 longs (144 bytes) */
 	memset(r, 0, sizeof(r));
 	uint64_t hz = TIMER_HZ;
@@ -551,18 +561,6 @@ static long sys_getrusage(int who, void *usage)
 	r[1] = (int64_t)((ut % hz) * (1000000 / hz));    /* ru_utime.tv_usec */
 	r[2] = (int64_t)(st / hz);                       /* ru_stime.tv_sec  */
 	r[3] = (int64_t)((st % hz) * (1000000 / hz));    /* ru_stime.tv_usec */
-	/* the counters: ru_maxrss (KB), ru_minflt, ru_majflt, ru_nvcsw, ru_nivcsw.
-	 * SELF sums the live threads of the group (ended ones were added to the
-	 * leader); THREAD is this one; CHILDREN the reaped ones. */
-	uint64_t mf = 0, jf = 0, vc = 0, ic = 0, rss = 0;
-	if (who == -1) {
-		mf = p->cmin_flt; jf = p->cmaj_flt; vc = p->cnvcsw; ic = p->cnivcsw; rss = p->cmaxrss_kb;
-	} else {
-		uint64_t c[5];
-		proc_rusage_counts(p, who == 1, c);
-		mf = c[0]; jf = c[1]; vc = c[2]; ic = c[3]; rss = c[4];
-		if (p->vm && (uint64_t)p->vm->rss_hiwater / 1024 > rss) rss = (uint64_t)p->vm->rss_hiwater / 1024;
-	}
 	r[4]  = (int64_t)rss;
 	r[8]  = (int64_t)mf;   /* ru_minflt: after ixrss, idrss, isrss */
 	r[9]  = (int64_t)jf;

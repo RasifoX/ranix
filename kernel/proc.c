@@ -547,15 +547,17 @@ static pid_t fork_publish(process_t *child, process_t *parent, struct asess *ent
 	return ret;
 }
 
-void proc_rusage_counts(process_t *p, int thread_only, uint64_t out[5])
+void proc_rusage_counts(process_t *p, int thread_only, uint64_t out[7])
 {
-	for (int i = 0; i < 5; i++) out[i] = 0;
+	for (int i = 0; i < 7; i++) out[i] = 0;
 	uint64_t f = spin_lock_irq(&sched_lock);
 	process_t *hs = proctab[0];
 	for (process_t *t = hs->next; t && t != hs; t = t->next) {
 		if (thread_only ? t != p : t->tgid != p->tgid) continue;
 		out[0] += t->min_flt; out[1] += t->maj_flt; out[2] += t->nvcsw; out[3] += t->nivcsw;
 		if (t->maxrss_kb > out[4]) out[4] = t->maxrss_kb;
+		out[5] += t->utime_ticks; out[6] += t->stime_ticks;
+		if (!thread_only && t->pid == t->tgid) { out[5] += t->dead_utime_ticks; out[6] += t->dead_stime_ticks; }
 	}
 	spin_unlock_irq(&sched_lock, f);
 }
@@ -1507,9 +1509,10 @@ void task_exit(void)
 	vfs_walk_done(p);
 	uint64_t f = spin_lock_irq(&sched_lock);
 	if (p->pid != p->tgid && p->tgid > 0 && p->tgid < proc_cnt && proctab[p->tgid]) {
-		/* a thread's CPU time is its process's, and `time` reads it from the leader */
-		proctab[p->tgid]->utime_ticks += p->utime_ticks;
-		proctab[p->tgid]->stime_ticks += p->stime_ticks;
+		/* a thread's CPU time is its process's: kept by the leader apart from its
+		 * own (RUSAGE_SELF and times() add it, RUSAGE_THREAD does not) */
+		proctab[p->tgid]->dead_utime_ticks += p->utime_ticks;
+		proctab[p->tgid]->dead_stime_ticks += p->stime_ticks;
 		p->utime_ticks = p->stime_ticks = 0;
 	}
 	p->state = PROC_DEAD;
@@ -1768,8 +1771,16 @@ void proc_reap(process_t *child)
 	pid_t up = child->pid == child->tgid ? child->ppid : child->tgid;   /* a thread's time is its group's */
 	process_t *par = (up >= 0 && up < proc_cnt) ? proctab[up] : NULL;
 	if (par) {
-		par->cutime_ticks += child->utime_ticks + child->cutime_ticks;
-		par->cstime_ticks += child->stime_ticks + child->cstime_ticks;
+		/* times(2): a thread's time is its group's own (the leader keeps it),
+		 * a child process's (its threads' and its reaped children's included)
+		 * the parent's cutime/cstime */
+		if (child->pid != child->tgid) {
+			par->dead_utime_ticks += child->utime_ticks;
+			par->dead_stime_ticks += child->stime_ticks;
+		} else {
+			par->cutime_ticks += child->utime_ticks + child->dead_utime_ticks + child->cutime_ticks;
+			par->cstime_ticks += child->stime_ticks + child->dead_stime_ticks + child->cstime_ticks;
+		}
 		/* getrusage: a thread's counters are its group's own, a child's (and
 		 * its reaped children's) go to RUSAGE_CHILDREN */
 		int thread = child->pid != child->tgid;

@@ -400,16 +400,18 @@ static int fill_proc_stat(char *buf, size_t sz, int pid)
 	pb_u64(&b, (uint64_t)p->pgrp); pb_char(&b, ' ');            /* 5: pgrp */
 	pb_u64(&b, (uint64_t)p->sid);  pb_char(&b, ' ');            /* 6: session */
 	pb_str(&b, "0 -1 0 ");                                      /* 7-9: tty_nr tpgid flags */
-	{   /* 10-13: minflt cminflt majflt cmajflt, the thread group's (as Linux) */
-		uint64_t c[5];
-		proc_rusage_counts(p, 0, c);
-		pb_u64(&b, c[0]);        pb_char(&b, ' ');
-		pb_u64(&b, p->cmin_flt); pb_char(&b, ' ');
-		pb_u64(&b, c[1]);        pb_char(&b, ' ');
-		pb_u64(&b, p->cmaj_flt); pb_char(&b, ' ');
-	}
-	pb_u64(&b, TICKS_USER(p->utime_ticks));  pb_char(&b, ' ');              /* 14: utime  */
-	pb_u64(&b, TICKS_USER(p->stime_ticks));  pb_char(&b, ' ');              /* 15: stime  */
+	uint64_t c[7];
+	proc_rusage_counts(p, 0, c);
+	/* 10-13: minflt cminflt majflt cmajflt, the thread group's (as Linux) */
+	pb_u64(&b, c[0]);        pb_char(&b, ' ');
+	pb_u64(&b, p->cmin_flt); pb_char(&b, ' ');
+	pb_u64(&b, c[1]);        pb_char(&b, ' ');
+	pb_u64(&b, p->cmaj_flt); pb_char(&b, ' ');
+	/* 14-15: the process's time for its leader (ended threads included, as ps
+	 * and top read it), a thread's own for a thread */
+	int leader = p->pid == p->tgid;
+	pb_u64(&b, TICKS_USER(leader ? c[5] : p->utime_ticks)); pb_char(&b, ' ');   /* 14: utime  */
+	pb_u64(&b, TICKS_USER(leader ? c[6] : p->stime_ticks)); pb_char(&b, ' ');   /* 15: stime  */
 	pb_u64(&b, TICKS_USER(p->cutime_ticks)); pb_char(&b, ' ');              /* 16: cutime */
 	pb_u64(&b, TICKS_USER(p->cstime_ticks)); pb_char(&b, ' ');              /* 17: cstime */
 	if (prio < 0) { pb_char(&b, '-'); pb_u64(&b, (uint64_t)(-prio)); }       else pb_u64(&b, (uint64_t)prio);

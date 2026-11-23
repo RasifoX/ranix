@@ -744,8 +744,8 @@ void ranix_times_at(uint64_t ns, int64_t *msec, int64_t *mnsec, int64_t *rsec, i
  * plus what exited threads left on the leader (proc.c folds them there). */
 static uint64_t cpu_ticks_of(process_t *t, int whole_group, int user_only)
 {
-	/* one thread: its own counter. utime/stime of a leader also hold what its
-	 * exited threads left there, which is the process's, not this thread's */
+	/* one thread: its own counter. The process: its live threads, and the
+	 * leader's record of the ended ones (dead_utime/dead_stime) */
 	if (!whole_group) return user_only ? t->utime_ticks : t->ticks;
 	uint64_t sum = 0;
 	int n = task_count(), tg = t->tgid;
@@ -754,6 +754,7 @@ static uint64_t cpu_ticks_of(process_t *t, int whole_group, int user_only)
 		process_t *q = task_peek_locked(i);
 		if (!q || q->magic != PROC_MAGIC || q->tgid != tg || q->state == PROC_DEAD) continue;
 		sum += q->utime_ticks + (user_only ? 0 : q->stime_ticks);
+		if (q->pid == q->tgid) sum += q->dead_utime_ticks + (user_only ? 0 : q->dead_stime_ticks);
 	}
 	spin_unlock_irq(&sched_lock, f);
 	return sum;
@@ -1040,8 +1041,10 @@ static long sys_times(void *buf)
 	if (buf) {
 		process_t *p = task_current();
 		int64_t tms[4];   /* tms_utime, tms_stime, tms_cutime, tms_cstime — in ticks (CLK_TCK==TIMER_HZ) */
-		tms[0] = (int64_t)TICKS_USER(p ? p->utime_ticks  : 0);
-		tms[1] = (int64_t)TICKS_USER(p ? p->stime_ticks  : 0);
+		uint64_t c[7] = {0};
+		if (p) proc_rusage_counts(p, 0, c);   /* the whole process, as Linux */
+		tms[0] = (int64_t)TICKS_USER(c[5]);
+		tms[1] = (int64_t)TICKS_USER(c[6]);
 		tms[2] = (int64_t)TICKS_USER(p ? p->cutime_ticks : 0);
 		tms[3] = (int64_t)TICKS_USER(p ? p->cstime_ticks : 0);
 		if (copy_to_user(buf, tms, sizeof(tms)) != 0) return -EFAULT;
@@ -2282,8 +2285,8 @@ static void fill_wait_rusage(void *urusage, process_t *child)
 	int64_t r[18];
 	memset(r, 0, sizeof(r));
 	uint64_t hz = TIMER_HZ;
-	uint64_t ut = child->utime_ticks + child->cutime_ticks;
-	uint64_t st = child->stime_ticks + child->cstime_ticks;
+	uint64_t ut = child->utime_ticks + child->dead_utime_ticks + child->cutime_ticks;   /* its threads too */
+	uint64_t st = child->stime_ticks + child->dead_stime_ticks + child->cstime_ticks;
 	r[0] = (int64_t)(ut / hz); r[1] = (int64_t)((ut % hz) * (1000000 / hz));
 	r[2] = (int64_t)(st / hz); r[3] = (int64_t)((st % hz) * (1000000 / hz));
 	/* the counters, the child's and its reaped descendants' (getrusage order) */
