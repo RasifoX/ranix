@@ -529,6 +529,7 @@ check "c-inputsrc"     "OK"            "$(timeout 20 /bin/test_inputsrc 2>&1 </d
 check "c-keypad"       "OK"            "$(timeout 20 /bin/test_keypad 2>&1 </dev/null | tail -1)"
 check "c-cttyopen"     "OK"            "$(timeout 10 /bin/test_cttyopen 2>&1 </dev/null | tail -1)"
 check "c-pidfdprocdir" "OK"            "$(timeout 10 /bin/test_pidfd_procdir 2>&1 | tail -1)"
+check "c-sigchldinfo"  "OK"            "$(timeout 20 /bin/test_sigchldinfo 2>&1 | tail -1)"
 check "c-rusagethreads" "OK"           "$(timeout 20 /bin/test_rusage_threads 2>&1 | tail -1)"
 check "c-rusage"       "OK"            "$(timeout 20 /bin/test_rusage 2>&1 | tail -1)"
 check "c-sodomain"     "OK"            "$(timeout 10 /bin/test_sodomain 2>&1 | tail -1)"

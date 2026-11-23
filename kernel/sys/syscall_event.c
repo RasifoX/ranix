@@ -965,11 +965,13 @@ static ssize_t signalfd_read_vfs(vfs_file_t *file, void *buf, size_t len)
          * concurrent poster / nested timer tick OR's into sig_pending. */
         uint64_t sf = spin_lock_irq(&sched_lock);
         uint64_t pending = p->sig_pending & sfd->mask;
-        int sig = 0;
+        int sig = 0, have = 0;
+        sigqueue_t si;
         if (pending) {
             sig = 1;
             while (sig <= 64 && !((pending >> (sig-1)) & 1)) sig++;
             p->sig_pending &= ~(1ULL << (sig-1));
+            have = sig_info_take_locked(p, sig, &si);   /* who sent it, and how */
             sig_from_forget(p, 1ULL << (sig-1));
         }
         spin_unlock_irq(&sched_lock, sf);
@@ -978,6 +980,13 @@ static ssize_t signalfd_read_vfs(vfs_file_t *file, void *buf, size_t len)
             __builtin_memset(&info, 0, sizeof(info));
             info.ssi_signo = (uint32_t)sig;
             info.ssi_pid   = (uint32_t)p->pid;
+            if (have) {   /* the sender's record: kill's pid/uid, SIGCHLD's CLD_* and status */
+                info.ssi_code = si.si_code;
+                info.ssi_pid  = (uint32_t)si.si_pid;
+                info.ssi_uid  = (uint32_t)si.si_uid;
+                if (sig == SIGCHLD) info.ssi_status = (int32_t)si.si_value;
+                else { info.ssi_int = (int32_t)si.si_value; info.ssi_ptr = si.si_value; }
+            }
             return copy_fop_to_user(buf, &info, sizeof(info)) == 0
                    ? (ssize_t)sizeof(info) : -14;
         }

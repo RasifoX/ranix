@@ -416,6 +416,9 @@ int        task_signal_info(process_t *p, int sig, int si_code, pid_t si_pid,
 void       sigqueue_drop(process_t *p);   /* free all queued siginfo (exec/exit) */
 /* A standard signal's pending bit was cleared without taking it: drop its sender
  * too, or the next kernel-posted instance would report it. Under sched_lock. */
+void sig_post_chld_locked(process_t *t, process_t *c);           /* SIGCHLD with CLD_*, pid, uid, status */
+int  sig_info_take_locked(process_t *t, int sig, sigqueue_t *si);  /* a standard signal's sender record */
+
 static inline void sig_from_forget(process_t *t, uint64_t bits)
 {
 	t->sig_from_valid &= (uint32_t)~bits;

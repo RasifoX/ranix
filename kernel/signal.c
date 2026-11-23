@@ -138,6 +138,34 @@ static int sig_from_take_locked(process_t *t, int sig, sigqueue_t *si)
 	return 1;
 }
 
+/* SIGCHLD to t for child c's end, filled as Linux does: si_code CLD_EXITED,
+ * CLD_KILLED or CLD_DUMPED, the child's pid as t's namespace numbers it, its
+ * real uid, and si_status, which the siginfo union keeps where si_value is (so
+ * an SA_SIGINFO handler and signalfd both find it). It was posted as a bare
+ * bit: signalfd readers got si_code 0 and status 0, and util-linux script(1),
+ * which reaps on CLD_* only, waited forever. Caller holds sched_lock. */
+void sig_post_chld_locked(process_t *t, process_t *c)
+{
+	int code, status;
+	if (c->killed_by_sig) {
+		status = c->exit_code & 0x7f;
+		code = (c->exit_code & 0x80) ? 3 /* CLD_DUMPED */ : 2 /* CLD_KILLED */;
+	} else {
+		status = c->exit_code & 0xff;
+		code = 1;   /* CLD_EXITED */
+	}
+	sig_from_note_locked(t, SIGCHLD, code, (pid_t)task_pid_nr_ns(c, t->pid_ns), c->uid,
+	                     (uint64_t)(uint32_t)status);
+	t->sig_pending |= 1UL << (SIGCHLD - 1);
+}
+
+/* signalfd: the sender record of standard signal sig, taken with its pending
+ * bit (caller holds sched_lock and has just cleared it). 1 if there was one. */
+int sig_info_take_locked(process_t *t, int sig, sigqueue_t *si)
+{
+	return sig_from_take_locked(t, sig, si);
+}
+
 /* The group leader of the caller, pinned; NULL when the caller leads. */
 static process_t *sig_sender_leader(process_t *cur)
 {

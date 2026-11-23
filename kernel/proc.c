@@ -1389,7 +1389,7 @@ static void exit_notify(process_t *p, int group_left)
 			t->state = PROC_READY;
 			if (!t->on_cpu) runqueue_add(t);
 		}
-		t->sig_pending |= 1UL << (SIGCHLD - 1);
+		sig_post_chld_locked(t, p);
 	}
 	/* A thread is nobody's child: no wakeup, no SIGCHLD. The process ends with its
 	 * last thread, which need not be the leader. */
@@ -1401,7 +1401,7 @@ static void exit_notify(process_t *p, int group_left)
 				if (!parent->on_cpu) runqueue_add(parent);
 				arch_get_cpu_ctx()->need_resched = 1;
 			}
-			parent->sig_pending |= (1UL << (SIGCHLD - 1));
+			sig_post_chld_locked(parent, p);
 		}
 		wake_group_waiters(p->ppid);
 	}
