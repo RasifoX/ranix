@@ -2273,7 +2273,7 @@ static long sys_pipe2(int *pipefd, int flags)
 
 
 
-/* wait4 rusage: the reaped child's CPU time, including descendants it waited
+/* wait4 rusage: the reaped child's CPU time and counters, including descendants it waited
  * for (Linux folds those into the child's own ru_*). Must run before proc_reap
  * frees the struct. */
 static void fill_wait_rusage(void *urusage, process_t *child)
@@ -2286,6 +2286,12 @@ static void fill_wait_rusage(void *urusage, process_t *child)
 	uint64_t st = child->stime_ticks + child->cstime_ticks;
 	r[0] = (int64_t)(ut / hz); r[1] = (int64_t)((ut % hz) * (1000000 / hz));
 	r[2] = (int64_t)(st / hz); r[3] = (int64_t)((st % hz) * (1000000 / hz));
+	/* the counters, the child's and its reaped descendants' (getrusage order) */
+	r[4]  = (int64_t)(child->maxrss_kb > child->cmaxrss_kb ? child->maxrss_kb : child->cmaxrss_kb);
+	r[8]  = (int64_t)(child->min_flt + child->cmin_flt);
+	r[9]  = (int64_t)(child->maj_flt + child->cmaj_flt);
+	r[16] = (int64_t)(child->nvcsw + child->cnvcsw);
+	r[17] = (int64_t)(child->nivcsw + child->cnivcsw);
 	copy_to_user(urusage, r, sizeof(r));
 }
 
