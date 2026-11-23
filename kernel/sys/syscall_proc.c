@@ -1146,9 +1146,13 @@ static long sys_pidfd_send_signal(int pidfd, int sig, void *info, unsigned int f
 	if (flags) return -EINVAL;
 	vfs_file_t *f = fget(task_current()->fds, pidfd);
 	if (!f) return -EBADF;
-	if (!f->inode || f->inode->fops != &pidfd_fops) { fput(f); return -EBADF; }
-	process_t *t = proc_get((pid_t)(uint64_t)f->inode->priv);
+	/* a pidfd, or a /proc/<pid> directory: Linux takes both */
+	pid_t pid = !f->inode ? 0
+	          : f->inode->fops == &pidfd_fops ? (pid_t)(uint64_t)f->inode->priv
+	          : (pid_t)procfs_dir_pid(f->inode);
 	fput(f);
+	if (pid <= 0) return -EBADF;
+	process_t *t = proc_get(pid);
 	long r = (t && task_pid_nr_ns(t, current_pid_ns())) ? kill_task(t, sig) : -3;
 	proc_put(t);
 	return r;

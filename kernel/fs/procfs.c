@@ -2646,6 +2646,15 @@ static int procfs_piddir_stat(vfs_inode_t *in, vfs_stat_t *out)
 	return 0;
 }
 
+static vfs_iops_t procfs_piddir_iops;
+
+/* A /proc/<pid> directory's pid, else 0: Linux takes such an fd as a pidfd */
+int procfs_dir_pid(const vfs_inode_t *in)
+{
+	return in && in->iops == &procfs_piddir_iops && in->priv
+	       ? ((const procfs_piddir_priv_t *)in->priv)->pid : 0;
+}
+
 static vfs_iops_t procfs_piddir_iops = {
 	.lookup  = procfs_piddir_lookup,
 	.readdir = procfs_piddir_readdir,
