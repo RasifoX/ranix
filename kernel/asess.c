@@ -221,7 +221,7 @@ int asess_prepare_child(process_t *c, asess_t *s)
 	c->gid = c->egid = c->sgid = s->gid;
 	c->fs_uid_set = c->fs_gid_set = 0;
 	c->ngroups = 0;
-	c->cap_permitted = c->cap_effective = c->cap_inheritable = 0;
+	c->cap_permitted = c->cap_effective = c->cap_inheritable = c->cap_ambient = 0;
 	c->no_new_privs = 1;
 
 	fd_table_keep_only(c->fds, s->keep, (int)s->nkeep);

@@ -1802,6 +1802,10 @@ static void exec_reset_signals(process_t *p)
 /* apply credentials: suid/sgid set to new euid/egid after exec */
 static void exec_apply_creds(process_t *p, uid_t new_euid, gid_t new_egid)
 {
+	/* a setuid/setgid exec drops the ambient set, as on Linux; every exec
+	 * clears keepcaps */
+	if (new_euid != p->uid || new_egid != p->gid) p->cap_ambient = 0;
+	p->keepcaps = 0;
 	p->euid = new_euid; p->suid = new_euid;
 	p->egid = new_egid; p->sgid = new_egid;
 	p->fs_uid_set = p->fs_gid_set = 0;   /* fsuid/fsgid = the new euid/egid */
@@ -1815,8 +1819,8 @@ static void exec_apply_creds(process_t *p, uid_t new_euid, gid_t new_egid)
 		p->cap_permitted   = CAP_FULL;
 		p->cap_effective   = CAP_FULL;
 	} else {
-		p->cap_permitted   = p->cap_inheritable;
-		p->cap_effective   = p->cap_inheritable;
+		p->cap_permitted   = p->cap_inheritable | p->cap_ambient;
+		p->cap_effective   = p->cap_permitted;
 	}
 }
 

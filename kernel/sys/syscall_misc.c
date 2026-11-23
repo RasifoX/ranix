@@ -163,6 +163,7 @@ static long sys_capset(void *hdrp, const void *datap)
 	p->cap_permitted   = new_perm;
 	p->cap_effective   = new_eff;
 	p->cap_inheritable = new_inh;
+	p->cap_ambient    &= new_perm & new_inh;   /* ambient never outlives P or I */
 	return 0;
 }
 
@@ -1701,6 +1702,9 @@ static long sys_fadvise64(int fd, int64_t off, int64_t len, int advice)
 	return 0;
 }
 
+#define PR_GET_KEEPCAPS     7
+#define PR_SET_KEEPCAPS     8
+#define PR_CAP_AMBIENT     47
 #define PR_CAPBSET_READ    23
 #define PR_CAPBSET_DROP    24
 #define PR_GET_SECUREBITS  27
@@ -1708,6 +1712,30 @@ static long sys_fadvise64(int fd, int64_t off, int64_t len, int advice)
 #define PR_SET_TIMERSLACK  29
 #define PR_GET_TIMERSLACK  30
 #define CAP_LAST_CAP_NR    40
+
+/* PR_CAP_AMBIENT, as on Linux: IS_SET 1, RAISE 2, LOWER 3, CLEAR_ALL 4.
+ * A capability can be raised only while it is in both permitted and
+ * inheritable; unused arguments must be zero. */
+static long prctl_cap_ambient(process_t *p, uint64_t op, uint64_t cap, uint64_t a4, uint64_t a5)
+{
+	if (a4 || a5) return -EINVAL;
+	if (op == 4) {   /* CLEAR_ALL */
+		if (cap) return -EINVAL;
+		p->cap_ambient = 0;
+		return 0;
+	}
+	if (cap > CAP_LAST_CAP_NR) return -EINVAL;
+	uint64_t bit = 1ULL << cap;
+	switch (op) {
+	case 1: return (p->cap_ambient & bit) ? 1 : 0;
+	case 2:
+		if (!(p->cap_permitted & bit) || !(p->cap_inheritable & bit)) return -EPERM;
+		p->cap_ambient |= bit;
+		return 0;
+	case 3: p->cap_ambient &= ~bit; return 0;
+	default: return -EINVAL;
+	}
+}
 
 static long sys_prctl(int option, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5)
 {
@@ -1780,6 +1808,14 @@ static long sys_prctl(int option, uint64_t arg2, uint64_t arg3, uint64_t arg4, u
 	}
 	/* No bounding set is kept and none is ever narrowed: every capability is in
 	 * it. Changing it, or the securebits, takes CAP_SETPCAP, and is not done. */
+	case PR_GET_KEEPCAPS:
+		return p->keepcaps;
+	case PR_SET_KEEPCAPS:
+		if (arg2 > 1) return -EINVAL;
+		p->keepcaps = (uint8_t)arg2;
+		return 0;
+	case PR_CAP_AMBIENT:
+		return prctl_cap_ambient(p, arg2, arg3, arg4, arg5);
 	case PR_CAPBSET_READ:
 		return arg2 > CAP_LAST_CAP_NR ? -EINVAL : 1;
 	case PR_GET_SECUREBITS:

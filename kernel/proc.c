@@ -766,6 +766,8 @@ void copy_creds(process_t *child, const process_t *parent)
 	child->cap_permitted   = parent->cap_permitted;
 	child->cap_effective   = parent->cap_effective;
 	child->cap_inheritable = parent->cap_inheritable;
+	child->cap_ambient     = parent->cap_ambient;
+	child->keepcaps        = parent->keepcaps;
 	child->no_new_privs = parent->no_new_privs;   /* sticky */
 	child->mdwe         = parent->mdwe;           /* irreversible */
 	child->dumpable     = parent->dumpable;
@@ -1049,9 +1051,14 @@ void cred_setxuid_fixup(process_t *p, int was_priv, uid_t old_euid)
 {
 	int has_root = (p->uid == 0 || p->euid == 0 || p->suid == 0);
 	if (was_priv && !has_root) {
-		p->cap_permitted   = 0;
-		p->cap_effective   = 0;
-		p->cap_inheritable = 0;
+		/* with PR_SET_KEEPCAPS the permitted set survives (Linux keeps the
+		 * inheritable set either way; Ranix clears it unless keepcaps) */
+		if (!p->keepcaps) {
+			p->cap_permitted   = 0;
+			p->cap_inheritable = 0;
+		}
+		p->cap_effective = 0;
+		p->cap_ambient   = 0;
 	} else if (old_euid == 0 && p->euid != 0) {
 		p->cap_effective = 0;
 	}

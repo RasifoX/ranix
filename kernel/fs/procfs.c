@@ -379,6 +379,9 @@ static int fill_proc_status(char *buf, size_t sz, int pid)
 	pb_str(&b, "CapInh:\t"); pb_hex16(&b, p->cap_inheritable); pb_char(&b, '\n');
 	pb_str(&b, "CapPrm:\t"); pb_hex16(&b, p->cap_permitted);   pb_char(&b, '\n');
 	pb_str(&b, "CapEff:\t"); pb_hex16(&b, p->cap_effective);   pb_char(&b, '\n');
+	/* bounding set: caps 0-40, none is ever dropped (see PR_CAPBSET_DROP) */
+	pb_str(&b, "CapBnd:\t"); pb_hex16(&b, (1ULL << 41) - 1);  pb_char(&b, '\n');
+	pb_str(&b, "CapAmb:\t"); pb_hex16(&b, p->cap_ambient);     pb_char(&b, '\n');
 	proc_put(p);
 	return (int)(sz - b.rem);
 }
