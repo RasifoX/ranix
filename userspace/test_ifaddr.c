@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: EUPL-1.2 */
 /* ifconfig's way of giving a device an address: SIOCSIFADDR sets it with its
  * class's mask, SIOCSIFNETMASK narrows the mask, the subnet is routed out of
- * that device, a mask with a hole is refused. eth1 gets its old address back
- * at the end. Root only. Prints OK. */
+ * that device, a mask with a hole is refused, and SIOCGIFBRDADDR follows
+ * address and mask (ifconfig printed "Bcast:[NONE SET]" on the modem).
+ * eth1 gets its old address back at the end. Root only. Prints OK. */
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>
@@ -62,8 +63,10 @@ int main(void)
 	if (set(SIOCSIFADDR, "eth1", "172.20.1.5") < 0) { printf("FAIL: SIOCSIFADDR: %s\n", strerror(errno)); return 1; }
 	if (strcmp(get(SIOCGIFADDR, "eth1", b), "172.20.1.5")) bad = "address not set";
 	else if (strcmp(get(SIOCGIFNETMASK, "eth1", b), "255.255.0.0")) bad = "class B mask not given";
+	else if (strcmp(get(SIOCGIFBRDADDR, "eth1", b), "172.20.255.255")) bad = "broadcast not the class B subnet's";
 	else if (set(SIOCSIFNETMASK, "eth1", "255.255.255.0") < 0) bad = "SIOCSIFNETMASK refused";
 	else if (strcmp(get(SIOCGIFNETMASK, "eth1", b), "255.255.255.0")) bad = "mask not set";
+	else if (strcmp(get(SIOCGIFBRDADDR, "eth1", b), "172.20.1.255")) bad = "broadcast did not follow the mask";
 	else if (strcmp(source_for("172.20.1.9", b), "172.20.1.5")) bad = "subnet not routed out of eth1";
 	else if (set(SIOCSIFNETMASK, "eth1", "255.0.255.0") == 0 || errno != EINVAL) bad = "mask with a hole taken";
 

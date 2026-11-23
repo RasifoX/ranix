@@ -396,6 +396,7 @@ static ssize_t sock_write_vfs(vfs_file_t *file, const void *buf, size_t len)
 #define SIOCGIFCONF    0x8912
 #define SIOCGIFFLAGS   0x8913
 #define SIOCGIFADDR    0x8915
+#define SIOCGIFBRDADDR 0x8919
 #define SIOCGIFNETMASK 0x891b
 #define SIOCGIFMTU     0x8921
 #define SIOCGIFHWADDR  0x8927
@@ -532,6 +533,17 @@ static int sock_ioctl_ifreq(uint32_t cmd, uint64_t arg)
         r.u.ifru_addr.sin_addr   = htonl(d->mask);
         break;
     }
+    case SIOCGIFBRDADDR: {
+        /* the subnet's broadcast, from the address and mask as Linux sets it
+         * on SIOCSIFADDR/SIOCSIFNETMASK; none on a device that has no
+         * broadcast (loopback). It was not answered: ifconfig said
+         * "Bcast:[NONE SET]" on the modem. */
+        memset(&r.u, 0, sizeof(r.u));
+        r.u.ifru_addr.sin_family = AF_INET;
+        if ((ifr_flags(d) & IFF_BROADCAST) && d->ip)
+            r.u.ifru_addr.sin_addr = htonl(d->ip | ~d->mask);
+        break;
+    }
     case SIOCGIFFLAGS:
         memset(&r.u, 0, sizeof(r.u));
         r.u.ifru_flags = ifr_flags(d);
@@ -606,7 +618,7 @@ static int sock_ioctl_vfs(vfs_file_t *file, uint32_t cmd, uint64_t arg)
     socket_t *s = (socket_t *)file->inode->priv;
     if (!s) return -EBADF;
     switch (cmd) {
-    case SIOCGIFADDR: case SIOCGIFNETMASK: case SIOCGIFFLAGS:
+    case SIOCGIFADDR: case SIOCGIFNETMASK: case SIOCGIFFLAGS: case SIOCGIFBRDADDR:
     case SIOCGIFMTU:  case SIOCGIFINDEX:   case SIOCGIFHWADDR:
     case SIOCGIFTXQLEN: case SIOCSIFFLAGS:
         return sock_ioctl_ifreq(cmd, arg);
