@@ -2320,6 +2320,8 @@ static long sys_getpeername(int fd, void *uaddr, uint32_t *addrlen)
 #define SO_RCVTIMEO    20
 #define SO_SNDTIMEO    21
 #define SO_ACCEPTCONN  30
+#define SO_PROTOCOL    38
+#define SO_DOMAIN      39
 #define SO_BINDTODEVICE 25
 #define SO_IPPROTO_TCP  6
 #define SO_TCP_NODELAY  1
@@ -2466,7 +2468,7 @@ static long sys_setsockopt(int fd, int lv, int opt, const void *val, uint32_t le
 			if (opt == SO_RCVTIMEO) s->rcv_timeo = t; else s->snd_timeo = t;
 			return 0;
 		}
-		case SO_ERROR: case SO_TYPE: case SO_ACCEPTCONN:
+		case SO_ERROR: case SO_TYPE: case SO_ACCEPTCONN: case SO_PROTOCOL: case SO_DOMAIN:
 			return -ENOPROTOOPT;   /* read-only */
 		case SO_PASSCRED:   s->so_passcred = iv ? 1 : 0; return 0;
 		case SO_OOBINLINE:  s->so_oobinline = iv ? 1 : 0; return 0;   /* kept, no effect here */
@@ -2493,6 +2495,16 @@ static long sys_setsockopt(int fd, int lv, int opt, const void *val, uint32_t le
 	/* IP, IPv6 and UDP options in their ranges (ttl, multicast, pktinfo,
 	 * UDP_CORK..UDP_GRO): accepted with no effect; the rest is unknown */
 	return sockopt_known(s, lv, opt) || !sockopt_strict(s) ? 0 : -ENOPROTOOPT;
+}
+
+/* SO_PROTOCOL: what the socket is, for a program handed its fd (inetd, socket
+ * activation, CPython's socket(fileno=)); the real protocol when socket() was
+ * given 0 */
+static int sock_protocol(const socket_t *s)
+{
+	if (s->proto || (s->domain != AF_INET && s->domain != AF_INET6)) return s->proto;
+	return s->type == SOCK_STREAM ? 6 /* IPPROTO_TCP */
+	     : s->type == SOCK_DGRAM  ? 17 /* IPPROTO_UDP */ : 0;
 }
 
 static long sys_getsockopt(int fd, int lv, int opt, void *val, uint32_t *len)
@@ -2584,6 +2596,8 @@ static long sys_getsockopt(int fd, int lv, int opt, void *val, uint32_t *len)
 		case SO_ERROR:      out = s->so_error; s->so_error = 0;
 		                    s->connect_inprog = 0; break;  /* read-and-clear */
 		case SO_ACCEPTCONN: out = (s->tcp_state == TCP_LISTEN); break;
+		case SO_DOMAIN:     out = s->domain; break;
+		case SO_PROTOCOL:   out = sock_protocol(s); break;
 		case SO_RCVBUF:     out = (int)s->so_rcvbuf; break;
 		case SO_SNDBUF:     out = (int)s->so_sndbuf; break;
 		case SO_REUSEADDR:  out = s->so_reuseaddr; break;
