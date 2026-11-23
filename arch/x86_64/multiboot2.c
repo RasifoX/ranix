@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <asm/bios.h>
 #include <uapi/types.h>
 #include <kernel/kprintf.h>
 #include <kernel/fb.h>
@@ -62,6 +63,8 @@ static uint64_t _mmap_base = 0;
 static uint32_t _mmap_entry_sz = 0;
 static uint32_t _mmap_count = 0;
 
+static int _mb2_efi;   /* the loader said EFI */
+
 int mb2_get_fb(fb_info_t *out)
 {
 	if (!mb2_fb_valid) return -1;
@@ -77,6 +80,13 @@ void mb2_get_reserved(uint64_t *base, uint32_t *size) { *base = _mb2_base; *size
 
 static uint64_t _rsdp_phys = 0;
 uint64_t mb2_get_rsdp(void) { return _rsdp_phys; }
+
+int x86_bios_numlock(void)
+{
+    if (_mb2_efi) return 0;
+    volatile uint8_t *flags = (volatile uint8_t *)PHYS_TO_VIRT(0x417);
+    return (*flags >> 5) & 1;
+}
 
 void multiboot2_parse(uint64_t ptr, uint64_t *mem_size_out)
 {
@@ -97,6 +107,11 @@ void multiboot2_parse(uint64_t ptr, uint64_t *mem_size_out)
         if (tag->type == MB2_TAG_TYPE_END) break;
         if (tag->size < 8) break;
 
+        /* EFI system table (11, 12), EFI memory map (17), boot services
+         * left on (18), image handles (19, 20): the firmware is EFI, and the
+         * BIOS data area means nothing */
+        if (tag->type == 11 || tag->type == 12 || (tag->type >= 17 && tag->type <= 20))
+            _mb2_efi = 1;
         if (tag->type == MB2_TAG_TYPE_CMDLINE) {
             /* cmdline string starts right after the 8-byte tag header */
             const char *cl = (const char *)(p + 8);

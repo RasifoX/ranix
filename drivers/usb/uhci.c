@@ -87,7 +87,7 @@ typedef struct { volatile uint32_t head, elem, pad[2]; } __attribute__((aligned(
 struct uhci_hc;
 typedef struct {
 	struct uhci_hc *hc;
-	uint8_t  used, port, addr, ep, ls, mps, kind, toggle, iface;
+	uint8_t  used, port, addr, ep, ls, mps, kind, toggle, iface, mps0;
 	qh_t    *qh;  uint32_t qh_phys;
 	td_t    *td;  uint32_t td_phys;
 	uint8_t *buf; uint32_t buf_phys;
@@ -251,15 +251,22 @@ static void ep_arm(uhci_ep_t *e)
 	e->qh->elem = e->td_phys;
 }
 
+/* the lock lights on a keyboard: HID SET_REPORT, output report, one byte */
+static void kbd_leds(uhci_ep_t *e)
+{
+	e->hc->dbuf[64] = input_kbd_leds();
+	ctrl_req(e->hc, e->addr, e->ls, e->mps0, 0x21, 0x09, 0x0200, e->iface, 1);
+}
+
 static int ep_add(uhci_hc_t *h, int port, uint8_t addr, int ls, uint8_t kind, uint8_t iface,
-                  uint8_t epaddr, uint16_t mps)
+                  uint8_t epaddr, uint16_t mps, uint8_t mps0)
 {
 	for (int i = 0; i < MAX_EP; i++) {
 		uhci_ep_t *e = &g_ep[i];
 		if (e->used) continue;
 		memset(e, 0, sizeof(*e));
 		e->hc = h; e->port = (uint8_t)port; e->addr = addr; e->ls = (uint8_t)ls;
-		e->kind = kind; e->iface = iface; e->ep = epaddr & 0x0F;
+		e->kind = kind; e->iface = iface; e->ep = epaddr & 0x0F; e->mps0 = mps0;
 		e->mps = (uint8_t)(mps > 64 ? 64 : mps ? mps : 8);
 		/* each endpoint: one QH, one TD and a 64-byte buffer of its own */
 		e->qh = (qh_t *)(h->pool + 2048 + i * 64);
@@ -272,6 +279,7 @@ static int ep_add(uhci_hc_t *h, int port, uint8_t addr, int ls, uint8_t kind, ui
 		e->used = 1;
 		ep_arm(e);
 		relink(h);
+		if (kind == KIND_KBD) kbd_leds(e);      /* show the locks as they stand */
 		return 0;
 	}
 	return -1;
@@ -374,7 +382,7 @@ static void port_enumerate(uhci_hc_t *h, int port)
 	if (ctrl_req(h, addr, ls, mps0, 0x00, 9, cfgval, 0, 0) < 0) return;          /* SET_CONFIGURATION */
 	ctrl_req(h, addr, ls, mps0, 0x21, 0x0B, 0, iface, 0);                       /* SET_PROTOCOL boot */
 	if (kind == KIND_KBD) ctrl_req(h, addr, ls, mps0, 0x21, 0x0A, 0, iface, 0); /* SET_IDLE */
-	if (ep_add(h, port, addr, ls, kind, iface, epaddr, mps) != 0)
+	if (ep_add(h, port, addr, ls, kind, iface, epaddr, mps, mps0) != 0)
 		kprintf(KERN_WARN "uhci%u: port %d: no endpoint slot left\n", h->idx, port + 1);
 }
 
@@ -461,11 +469,16 @@ static void hc_ports(uhci_hc_t *h, int boot)
 
 static void uhci_thread(void)
 {
-	uint32_t n = 0;
+	uint32_t n = 0, led_seen = input_kbd_led_gen();
 	for (;;) {
 		task_sleep_until(kernel_ticks + 4 * TIMER_HZ / 1000 + 1);
 		for (int i = 0; i < MAX_EP; i++)
 			if (g_ep[i].used) ep_poll(&g_ep[i]);
+		if (input_kbd_led_gen() != led_seen) {           /* a lock key, on any keyboard */
+			led_seen = input_kbd_led_gen();
+			for (int i = 0; i < MAX_EP; i++)
+				if (g_ep[i].used && g_ep[i].kind == KIND_KBD) kbd_leds(&g_ep[i]);
+		}
 		hid_kbd_repeat_run();
 		if (++n % 64 == 0)                                /* plugged or pulled: about 4 times a second */
 			for (int h = 0; h < n_hc; h++) hc_ports(&g_hc[h], 0);

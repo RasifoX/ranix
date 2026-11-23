@@ -344,6 +344,13 @@ static void gip_start(usb_dev_t *d, hid_ep_t *h)
 	}
 }
 
+/* the lock lights on a keyboard: HID SET_REPORT, output report, one byte */
+static void kbd_leds(usb_dev_t *d, hid_ep_t *h)
+{
+	d->dma[0] = input_kbd_leds();
+	ctrl_xfer(d, 0x21, 0x09, 0x0200, h->iface, 1, 0);
+}
+
 /* After SET_CONFIGURATION: name each interface, open its endpoint, start listening.
  * Returns how many are in use. */
 static int hid_attach(usb_dev_t *d, uint32_t speed)
@@ -355,6 +362,7 @@ static int hid_attach(usb_dev_t *d, uint32_t speed)
 		if (src.kind == HID_KBD) {
 			ctrl_xfer(d, 0x21, 0x0B, 0, src.iface, 0, 0);   /* boot protocol */
 			ctrl_xfer(d, 0x21, 0x0A, 0, src.iface, 0, 0);   /* report on change only */
+			kbd_leds(d, &src);                               /* the locks as they stand */
 		} else if (src.kind == HID_XPAD || src.kind == HID_GIP) {
 			if (src.kind == HID_GIP && !src.out_addr) continue;
 			if (joy_node(d, &src) != 0) continue;

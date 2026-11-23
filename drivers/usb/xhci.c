@@ -336,6 +336,8 @@ static int ring_has_event(xhci_t *x)
 	return (x->erst_seg[x->evt_idx].control & TRB_C) == x->evt_cycle;
 }
 
+static volatile uint32_t led_seen;   /* the lock-light change last shown (input_kbd_led_gen) */
+
 static void usbd_thread(void)
 {
 	usbd_task = task_current();
@@ -346,6 +348,12 @@ static void usbd_thread(void)
 		usbd_idle = 0;
 
 		mutex_lock(&usb_lock);
+		if (input_kbd_led_gen() != led_seen) {          /* a lock key, on any keyboard */
+			led_seen = input_kbd_led_gen();
+			for (int i = 0; i < MAX_DEVS; i++)
+				for (int k = 0; g_devs[i].used && !g_devs[i].gone && k < g_devs[i].nhid; k++)
+					if (g_devs[i].hid[k].kind == HID_KBD) kbd_leds(&g_devs[i], &g_devs[i].hid[k]);
+		}
 		event_t ev;
 		for (int h = 0; h < n_hc; h++)
 			while (evt_next(&g_hc[h], &ev, 0))
@@ -390,7 +398,7 @@ static void xhci_tick(void)
 	if (!usbd_idle || !usbd_task) return;
 	int ev = 0;
 	for (int h = 0; h < n_hc && !ev; h++) ev = ring_has_event(&g_hc[h]);
-	if (ev || un_kick || ser_kick || hid_kbd_repeat_due())
+	if (ev || un_kick || ser_kick || hid_kbd_repeat_due() || input_kbd_led_gen() != led_seen)
 		task_wake(usbd_task);
 }
 

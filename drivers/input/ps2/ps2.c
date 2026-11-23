@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <asm/bios.h>
 #include <drivers/input/ps2.h>
 #include <drivers/irqchip/irqchip.h>
 #include <kernel/irq.h>
@@ -35,6 +36,64 @@ static int shift_pressed = 0;
 static int ctrl_pressed  = 0;
 static int alt_pressed   = 0;
 static int caps_lock     = 0;
+static int num_lock      = 0;   /* at boot: as the BIOS left it (ps2_kbd_init) */
+static int scroll_lock   = 0;
+
+/* ---- the lock lights ----
+ * One state for every keyboard: a lock key on any of them changes it, and
+ * each shows it. USB keyboards are set by their host controller's thread
+ * (input_kbd_leds, input_kbd_led_gen); the PS/2 one here, from the interrupt:
+ * 0xED, its ACK (0xFA), the bits, its ACK, with the ACKs kept off the keys.
+ * No answer in 100 ms (no keyboard on the port): given up until the next. */
+static volatile uint32_t led_gen;
+static int     led_step;          /* 0 idle, 1 waiting for 0xED's ACK, 2 for the bits' */
+static uint8_t led_sent;
+static uint64_t led_at;
+static int     kbd_port;          /* an i8042 is there */
+static int wait_write(void);
+
+static uint8_t leds_ps2(void)     /* bit 0 Scroll, 1 Num, 2 Caps */
+{
+    return (uint8_t)(scroll_lock | num_lock << 1 | caps_lock << 2);
+}
+
+uint8_t input_kbd_leds(void)      /* USB HID order: bit 0 Num, 1 Caps, 2 Scroll */
+{
+    return (uint8_t)(num_lock | caps_lock << 1 | scroll_lock << 2);
+}
+
+uint32_t input_kbd_led_gen(void) { return led_gen; }
+
+static void ps2_led_send(uint8_t b)
+{
+    if (wait_write()) outb(0x60, b);
+}
+
+static void leds_changed(void)
+{
+    led_gen++;
+    if (!kbd_port) return;
+    if (led_step && kernel_ticks - led_at < TIMER_HZ / 10) return;   /* the running one sends again */
+    led_step = 1;
+    led_at = kernel_ticks;
+    ps2_led_send(0xED);
+}
+
+/* a byte that answers the LED command: 1 when it was one, not a key */
+static int led_answer(uint8_t sc)
+{
+    if (!led_step || (sc != 0xFA && sc != 0xFE)) return 0;
+    if (sc == 0xFE || kernel_ticks - led_at > TIMER_HZ / 10) { led_step = 0; return 1; }
+    if (led_step == 1) {
+        led_step = 2;
+        led_sent = leds_ps2();
+        ps2_led_send(led_sent);
+    } else {
+        led_step = 0;
+        if (led_sent != leds_ps2()) leds_changed();   /* changed while it was going */
+    }
+    return 1;
+}
 static int e0_prefix     = 0;
 static int altgr_pressed = 0;
 
@@ -106,61 +165,94 @@ static void super_track(uint8_t sc)
     }
 }
 
+/* The keypad (scancodes 0x47-0x53): digits with NumLock on, the keys printed
+ * under them with it off, as the Linux console has them. It typed nothing:
+ * a USB keyboard whose embedded keypad was on (L sends keypad 3) wrote no
+ * characters at all. */
+static int keypad_key(uint8_t key)
+{
+    static const char digit[] = "789-456+1230.";
+    static const char *const nav[] = { "\033[H", "\033[A", "\033[5~", 0, "\033[D", 0, "\033[C", 0,
+                                        "\033[F", "\033[B", "\033[6~", "\033[2~", "\033[3~" };
+    if (key < 0x47 || key > 0x53) return 0;
+    char d = digit[key - 0x47];
+    if (num_lock || d == '-' || d == '+')
+        tty_input_char(d);
+    else if (nav[key - 0x47])
+        tty_input_str(nav[key - 0x47]);
+    return 1;
+}
+
+/* A key after the E0 prefix: arrows, the editing block, keypad Enter and /,
+ * the right Ctrl and Alt, media and power keys. */
+static void kbd_e0(uint8_t sc)
+{
+    int pressed = !(sc & 0x80);
+    /* the shifts a keyboard fakes around Print Screen and the arrows: not keys */
+    if ((sc & 0x7F) == 0x2A || (sc & 0x7F) == 0x36) return;
+    {   /* extended keys have codes of their own, or an arrow reads as a keypad digit */
+        static const uint8_t E0[128] = {
+            [0x1C] = 96, [0x1D] = 97, [0x35] = 98, [0x38] = 100, [0x47] = 102, [0x48] = 103,
+            [0x49] = 104, [0x4B] = 105, [0x4D] = 106, [0x4F] = 107, [0x50] = 108, [0x51] = 109,
+            [0x52] = 110, [0x53] = 111, [0x5B] = 125, [0x5C] = 126, [0x5D] = 127,
+            [0x37] = 99 /* KEY_SYSRQ: Print Screen */,
+            /* media keys: their evdev names, or a program reads 'd', 'c', 'b' */
+            [0x20] = 113 /* KEY_MUTE */, [0x2E] = 114 /* KEY_VOLUMEDOWN */, [0x30] = 115 /* KEY_VOLUMEUP */,
+            [0x22] = 164 /* KEY_PLAYPAUSE */, [0x24] = 166 /* KEY_STOPCD */,
+            [0x19] = 163 /* KEY_NEXTSONG */, [0x10] = 165 /* KEY_PREVIOUSSONG */,
+            [0x5E] = 116 /* KEY_POWER */, [0x5F] = 142 /* KEY_SLEEP */, [0x63] = 143 /* KEY_WAKEUP */};
+        uint8_t code = E0[sc & 0x7F];
+        input_report_key(code ? code : sc & 0x7F, pressed);
+    }
+    input_sync();
+    if (pressed) {
+        switch (sc & 0x7F) {
+        case 0x1C: tty_input_char('\n'); break;   /* keypad Enter: Enter */
+        case 0x35: tty_input_char('/'); break;    /* keypad / */
+        case 0x48: tty_input_str("\033[A"); break;
+        case 0x50: tty_input_str("\033[B"); break;
+        case 0x4D: tty_input_str("\033[C"); break;
+        case 0x4B: tty_input_str("\033[D"); break;
+        case 0x47: tty_input_str("\033[H"); break;
+        case 0x4F: tty_input_str("\033[F"); break;
+        case 0x49: tty_input_str("\033[5~"); break;
+        case 0x51: tty_input_str("\033[6~"); break;
+        case 0x53: tty_input_str("\033[3~"); break;
+        case 0x37:                                       /* Print Screen: the desk takes it */
+            tty_input_str(alt_pressed ? "\033[32;3~" : shift_pressed ? "\033[32;2~" : "\033[32~");
+            break;
+        case 0x52: tty_input_str(shift_pressed ? "\033[2;2~" : "\033[2~"); break;   /* Insert */
+        /* the laptop's own sound keys */
+        case 0x20: { static int muted_at;
+            if (sound_volume()) { muted_at = sound_volume(); sound_set_volume(0); }
+            else sound_set_volume(muted_at ? muted_at : 60);
+            break; }
+        case 0x2E: sound_set_volume(sound_volume() > 5 ? sound_volume() - 5 : 0); break;
+        case 0x30: sound_set_volume(sound_volume() < 95 ? sound_volume() + 5 : 100); break;
+        case 0x38: alt_pressed = 1; altgr_pressed = 1; break;
+        }
+    } else {
+        if ((sc & 0x7F) == 0x38) { alt_pressed = 0; altgr_pressed = 0; }
+    }
+}
+
 static void kbd_byte(uint8_t sc)
 {
+    if (led_answer(sc)) return;
     backlight_unblank();
 
     if (sc == 0xE0) { e0_prefix = 1; return; }
+    /* Pause is E1 1D 45 E1 9D C5: two bytes after each E1 are part of it, not
+     * a Ctrl and a NumLock */
+    static int e1_skip;
+    if (sc == 0xE1) { e1_skip = 2; return; }
+    if (e1_skip) { e1_skip--; return; }
 
     super_track(sc);
 
     if (e0_prefix) {
         e0_prefix = 0;
-        int pressed = !(sc & 0x80);
-        /* the shifts a keyboard fakes around Print Screen and the arrows: not keys */
-        if ((sc & 0x7F) == 0x2A || (sc & 0x7F) == 0x36) return;
-        {   /* extended keys have codes of their own, or an arrow reads as a keypad digit */
-            static const uint8_t E0[128] = {
-                [0x1C] = 96, [0x1D] = 97, [0x35] = 98, [0x38] = 100, [0x47] = 102, [0x48] = 103,
-                [0x49] = 104, [0x4B] = 105, [0x4D] = 106, [0x4F] = 107, [0x50] = 108, [0x51] = 109,
-                [0x52] = 110, [0x53] = 111, [0x5B] = 125, [0x5C] = 126, [0x5D] = 127,
-                [0x37] = 99 /* KEY_SYSRQ: Print Screen */,
-                /* media keys: their evdev names, or a program reads 'd', 'c', 'b' */
-                [0x20] = 113 /* KEY_MUTE */, [0x2E] = 114 /* KEY_VOLUMEDOWN */, [0x30] = 115 /* KEY_VOLUMEUP */,
-                [0x22] = 164 /* KEY_PLAYPAUSE */, [0x24] = 166 /* KEY_STOPCD */,
-                [0x19] = 163 /* KEY_NEXTSONG */, [0x10] = 165 /* KEY_PREVIOUSSONG */,
-                [0x5E] = 116 /* KEY_POWER */, [0x5F] = 142 /* KEY_SLEEP */, [0x63] = 143 /* KEY_WAKEUP */};
-            uint8_t code = E0[sc & 0x7F];
-            input_report_key(code ? code : sc & 0x7F, pressed);
-        }
-        input_sync();
-        if (pressed) {
-            switch (sc & 0x7F) {
-            case 0x48: tty_input_str("\033[A"); break;
-            case 0x50: tty_input_str("\033[B"); break;
-            case 0x4D: tty_input_str("\033[C"); break;
-            case 0x4B: tty_input_str("\033[D"); break;
-            case 0x47: tty_input_str("\033[H"); break;
-            case 0x4F: tty_input_str("\033[F"); break;
-            case 0x49: tty_input_str("\033[5~"); break;
-            case 0x51: tty_input_str("\033[6~"); break;
-            case 0x53: tty_input_str("\033[3~"); break;
-            case 0x37:                                       /* Print Screen: the desk takes it */
-                tty_input_str(alt_pressed ? "\033[32;3~" : shift_pressed ? "\033[32;2~" : "\033[32~");
-                break;
-            case 0x52: tty_input_str(shift_pressed ? "\033[2;2~" : "\033[2~"); break;   /* Insert */
-            /* the laptop's own sound keys */
-            case 0x20: { static int muted_at;
-                if (sound_volume()) { muted_at = sound_volume(); sound_set_volume(0); }
-                else sound_set_volume(muted_at ? muted_at : 60);
-                break; }
-            case 0x2E: sound_set_volume(sound_volume() > 5 ? sound_volume() - 5 : 0); break;
-            case 0x30: sound_set_volume(sound_volume() < 95 ? sound_volume() + 5 : 100); break;
-            case 0x38: alt_pressed = 1; altgr_pressed = 1; break;
-            }
-        } else {
-            if ((sc & 0x7F) == 0x38) { alt_pressed = 0; altgr_pressed = 0; }
-        }
+        kbd_e0(sc);
         return;
     }
 
@@ -176,7 +268,13 @@ static void kbd_byte(uint8_t sc)
     case 0x1D:            ctrl_pressed  = pressed; return;
     case 0x38:            alt_pressed   = pressed; return;
     case 0x3A:
-        if (pressed) caps_lock ^= 1;
+        if (pressed) { caps_lock ^= 1; leds_changed(); }
+        return;
+    case 0x45:
+        if (pressed) { num_lock ^= 1; leds_changed(); }
+        return;
+    case 0x46:
+        if (pressed) { scroll_lock ^= 1; leds_changed(); }
         return;
     }
 
@@ -209,6 +307,7 @@ static void kbd_byte(uint8_t sc)
         break;
     }
 
+    if (keypad_key(key)) return;
     if (input_keymap == KEYMAP_TR && !ctrl_pressed && tr_key(key)) return;
 
     if (key < sizeof(map_lower)) {
@@ -606,6 +705,8 @@ void ps2_kbd_init(void)
      * it waited forever, which stopped the boot. Drain a bounded handful. */
     if (inb(PS2_STATUS) == 0xFF)
         kprintf(KERN_INFO "ps2: no i8042 controller\n");
+    kbd_port = inb(PS2_STATUS) != 0xFF;
+    num_lock = x86_bios_numlock();          /* as the BIOS left it, like Linux's kbd_status */
     for (int i = 0; i < 16 && (inb(PS2_STATUS) & 0x01) && inb(PS2_STATUS) != 0xFF; i++)
         inb(PS2_DATA);
 

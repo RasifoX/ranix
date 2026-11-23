@@ -12,5 +12,9 @@ void ps2_kbd_init(void);
 void input_usb_key(uint16_t code, int down);
 void input_usb_mouse(int dx, int dy, int wheel, int buttons);
 int  ps2_aux_report(char *buf, int len);          /* touchpad state for /sys */
+/* the lock lights every keyboard shows: bit 0 NumLock, 1 CapsLock, 2 ScrollLock
+ * (USB HID order), and a count that moves on each change */
+uint8_t  input_kbd_leds(void);
+uint32_t input_kbd_led_gen(void);
 
 #endif
