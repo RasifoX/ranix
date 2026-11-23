@@ -50,9 +50,19 @@ static ssize_t null_write(vfs_file_t *f, const void *buf, size_t len)
 	return (ssize_t)len;
 }
 
+/* null, zero and full seek anywhere and stay at 0, as Linux's null_lseek:
+ * Python's open(os.devnull, "r+") tells and seeks */
+static off_t mem_dev_seek(vfs_file_t *f, off_t off, int whence)
+{
+	(void)off; (void)whence;
+	f->pos = 0;
+	return 0;
+}
+
 static vfs_fops_t null_fops = {
 	.read  = null_read,
 	.write = null_write,
+	.seek  = mem_dev_seek,
 };
 
 /* ── /dev/zero ───────────────────────────────────────────────── */
@@ -74,6 +84,7 @@ static ssize_t zero_read(vfs_file_t *f, void *buf, size_t len)
 static vfs_fops_t zero_fops = {
 	.read  = zero_read,
 	.write = null_write,
+	.seek  = mem_dev_seek,
 };
 
 /* ── /dev/full ───────────────────────────────────────────────── */
@@ -87,6 +98,7 @@ static ssize_t full_write(vfs_file_t *f, const void *buf, size_t len)
 static vfs_fops_t full_fops = {
 	.read  = zero_read,
 	.write = full_write,
+	.seek  = mem_dev_seek,
 };
 
 /* ── /dev/urandom (and /dev/random) ──────────────────────────── */

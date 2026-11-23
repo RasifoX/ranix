@@ -1435,14 +1435,14 @@ static void procfs_fds_put(int pid, fd_table_t *fds)
 	if (pid != 0) fd_table_put(fds);
 }
 
-/* the number of the idx-th open fd, or -1 */
-static int procfs_fd_nth(fd_table_t *fds, uint32_t idx)
+/* The first open fd at or after pos, or -1. The directory position is the fd
+ * number (the entry's next_off is fd + 1), as in Linux: a reader that closes
+ * fds while it lists them (CPython's subprocess close_fds reads one entry per
+ * getdents64) must not skip any, which "the idx-th open fd" did. */
+static int procfs_fd_from(fd_table_t *fds, uint32_t pos)
 {
-	uint32_t found = 0;
-	for (int i = 0; i < fds->cap; i++) {
-		if (!fd_get_raw(fds, i)) continue;
-		if (found++ == idx) return i;
-	}
+	for (int i = (int)pos; i < fds->cap; i++)
+		if (fd_get_raw(fds, i)) return i;
 	return -1;
 }
 
@@ -1465,8 +1465,8 @@ static int procfs_fddir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *ou
 	if (!procfs_fds_visible(pid)) return -1;
 	fd_table_t *fds = procfs_fds_get(pid);
 	if (!fds) return -1;
-	int i = procfs_fd_nth(fds, idx);
-	if (i >= 0) procfs_num_dirent(out, i, idx, S_IFLNK | 0777);
+	int i = procfs_fd_from(fds, idx);
+	if (i >= 0) procfs_num_dirent(out, i, (uint32_t)i, S_IFLNK | 0777);
 	procfs_fds_put(pid, fds);
 	return i >= 0 ? 0 : -1;
 }
@@ -1631,8 +1631,8 @@ static int procfs_fdinfodir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t
 	if (!procfs_fds_visible(pid)) return -1;
 	fd_table_t *fds = procfs_fds_get(pid);
 	if (!fds) return -1;
-	int i = procfs_fd_nth(fds, idx);
-	if (i >= 0) procfs_num_dirent(out, i, idx, S_IFREG | 0444);
+	int i = procfs_fd_from(fds, idx);
+	if (i >= 0) procfs_num_dirent(out, i, (uint32_t)i, S_IFREG | 0444);
 	procfs_fds_put(pid, fds);
 	return i >= 0 ? 0 : -1;
 }

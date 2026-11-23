@@ -3026,9 +3026,11 @@ off_t vfs_seek(int fd, off_t off, int whence)
 	vfs_file_t *f = fd_get(p->fds, fd);
 	if (!f) return -EBADF;
 
-	/* pipes and character devices are not seekable */
+	/* pipes are not seekable; a character device only when its driver says how
+	 * (Linux: /dev/null, zero and full answer 0) */
 	if (f->inode && (f->inode->mode & 0170000) == 0010000) return -ESPIPE;   /* S_IFIFO */
-	if (f->inode && (f->inode->mode & 0170000) == 0020000) return -ESPIPE;   /* S_IFCHR */
+	if (f->inode && (f->inode->mode & 0170000) == 0020000 &&
+	    !(f->inode->fops && f->inode->fops->seek)) return -ESPIPE;          /* S_IFCHR */
 	if (f->inode && (f->inode->mode & 0170000) == 0140000) return -ESPIPE;   /* S_IFSOCK: pread/pwrite too */
 
 	if (f->inode->fops && f->inode->fops->seek)
