@@ -341,6 +341,31 @@ static long unix_send_wait(socket_t *s, const uint8_t *kb, size_t len, int nonbl
     return (long)done;
 }
 
+/* write/send on a unix socket from the caller's buffer (fop: buf may be kernel
+ * memory, splice and sendfile): copied in 64 KB pieces, a stream until all of it
+ * is queued (a blocking one waits for room), a datagram whole. send() cut a
+ * stream at one skb, 1536 bytes: asyncio's unix server waited for the rest of a
+ * line that never came (CPython test_asyncio.test_server). */
+static long unix_send_user(socket_t *s, const void *buf, size_t len, int nonblock, int fop)
+{
+    size_t done = 0;
+    size_t cap = len < UNIX_COPY_MAX ? len : UNIX_COPY_MAX;
+    uint8_t *kb = kmalloc(cap ? cap : 1);
+    if (!kb) return -ENOMEM;
+    while (done < len) {
+        size_t n = len - done < cap ? len - done : cap;
+        int bad = fop ? copy_fop_from_user(kb, (const uint8_t *)buf + done, n)
+                      : copy_from_user(kb, (const uint8_t *)buf + done, n);
+        if (bad) { kfree(kb); return done ? (long)done : -EFAULT; }
+        long r = unix_send_wait(s, kb, n, nonblock);
+        if (r < 0) { kfree(kb); return done ? (long)done : r; }
+        done += (size_t)r;
+        if ((size_t)r < n || s->type != SOCK_STREAM) break;
+    }
+    kfree(kb);
+    return (long)done;
+}
+
 static long sock_sendto(socket_t *s, int nonblock, const void *buf, size_t len,
                         const void *uaddr, uint32_t addrlen, int fop);
 static long packet_sendto(socket_t *s, const void *buf, size_t len, const uint8_t *ka, uint32_t alen, int fop);
@@ -354,25 +379,7 @@ static ssize_t sock_write_vfs(vfs_file_t *file, const void *buf, size_t len)
         return nl_sendv(s, &v, 1, NULL, 0);
     }
     if (s->type == SOCK_STREAM || (s->domain == AF_UNIX && s->type == SOCK_DGRAM)) {
-        if (s->domain == AF_UNIX) {
-            size_t done = 0;
-            size_t cap = len < UNIX_COPY_MAX ? len : UNIX_COPY_MAX;
-            uint8_t *kb = kmalloc(cap);
-            if (!kb) return -ENOMEM;
-            while (done < len) {
-                size_t n = len - done < cap ? len - done : cap;
-                if (copy_fop_from_user(kb, (const uint8_t *)buf + done, n) != 0) {
-                    kfree(kb);
-                    return done ? (ssize_t)done : -14;
-                }
-                long r = unix_send_wait(s, kb, n, file->flags & O_NONBLOCK);
-                if (r < 0) { kfree(kb); return done ? (ssize_t)done : r; }
-                done += (size_t)r;
-                if ((size_t)r < n || s->type != SOCK_STREAM) break;
-            }
-            kfree(kb);
-            return (ssize_t)done;
-        }
+        if (s->domain == AF_UNIX) return unix_send_user(s, buf, len, file->flags & O_NONBLOCK, 1);
         return tcp_stream_tx(s, buf, len, file->flags & O_NONBLOCK, 1);
     }
     if (s->domain == AF_PACKET) return packet_sendto(s, buf, len, NULL, 0, 1);
@@ -1327,18 +1334,6 @@ static long sys_connect(int fd, const void *uaddr, uint32_t addrlen)
     return connect_tcp_wait(s);
 }
 
-/* send on a unix socket: copy the data in and queue it on the peer. */
-static long sendto_unix(socket_t *s, int nonblock, const void *buf, size_t len)
-{
-    if (len > SKB_DATA_MAX) len = SKB_DATA_MAX;
-    uint8_t *kb = kmalloc(len);
-    if (!kb) return -ENOMEM;
-    if (copy_from_user(kb, buf, len) != 0) { kfree(kb); return -EFAULT; }
-    long rc = unix_send_wait(s, kb, len, nonblock);
-    kfree(kb);
-    return rc;
-}
-
 /* a datagram to ::ffff:a.b.c.d from an IPv6 socket on "::" is IPv4 */
 static long sendto_v4mapped(socket_t *s, const uint8_t *ka)
 {
@@ -1567,9 +1562,8 @@ static long sock_sendto(socket_t *s, int nonblock, const void *buf, size_t len,
      * stack. Without this an AF_UNIX datagram socket (s->dev is set like any
      * socket) falls into the udp_tx path below and is shipped as a bogus UDP
      * frame — exactly what a libc syslog write to /dev/log does. */
-    if (s->domain == AF_UNIX) {
-        return sendto_unix(s, nonblock, buf, len);
-    }
+    if (s->domain == AF_UNIX)
+        return unix_send_user(s, buf, len, nonblock, fop);
     if (s->type == SOCK_STREAM)   /* the connected remote; a dst in uaddr means nothing */
         return tcp_stream_tx(s, buf, len, nonblock, fop);
     if (!s->dev) return -EBADF;

@@ -852,6 +852,7 @@ check "proc-if-inet6" "1" "$(grep -c '00000000000000000000000000000001' /proc/ne
 check "c-execveat"   "OK"  "$(timeout 10 /bin/test_execveat 2>/dev/null)"
 check "c-pidfd"      "OK"  "$(timeout 10 /bin/test_pidfd 2>/dev/null)"
 check "c-fdlistclose" "OK"  "$(timeout 10 /bin/test_fdlistclose 2>&1 | tail -1)"
+check "c-unixsend"   "OK"  "$(timeout 20 /bin/test_unixsend 2>&1 | tail -1)"
 check "c-sched"      "OK"  "$(timeout 10 /bin/test_sched 2>/dev/null)"
 check "c-seccomp"    "OK"  "$(timeout 10 /bin/test_seccomp 2>/dev/null)"
 check "c-seccomp-trap" "OK" "$(timeout 15 /bin/test_seccomp_trap 2>&1 | tail -1)"
