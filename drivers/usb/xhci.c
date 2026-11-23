@@ -61,6 +61,7 @@
 #if defined(__x86_64__)
 
 #include <drivers/usb/hid_kbd.h>
+#include <drivers/usb/usb_time.h>
 #include "xhci_hw.h"
 #include "userial_proto.h"
 #include "usbnet_proto.h"
@@ -218,21 +219,11 @@ static volatile int usbd_idle;
 static void hid_event(usb_dev_t *d, hid_ep_t *h, uint32_t status);
 static void ser_rx_event(usb_dev_t *d, uint32_t status);
 
-static inline uint64_t tsc(void)
-{
-	uint32_t lo, hi;
-	__asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
-	return (uint64_t)hi << 32 | lo;
-}
-
-/* The TSC runs at no less than a GHz on anything with xHCI: a ms here is at least a
- * ms and a few on a fast chip, which suits timeouts and settling delays. */
-#define TSC_PER_MS 3000000ULL
 
 static void delay_ms(uint32_t ms)
 {
-	uint64_t t = tsc();
-	while (tsc() - t < ms * TSC_PER_MS) cpu_relax();
+	uint64_t t = usb_now();
+	while (usb_now() - t < ms * USB_NS_PER_MS) cpu_relax();
 }
 
 static uint32_t rd32(volatile uint8_t *base, uint32_t off)
@@ -282,9 +273,9 @@ static void bios_handoff(xhci_t *x, uint32_t hcc1)
 		uint32_t cap = rd32(x->cap, off);
 		if ((cap & 0xFF) == 1) {
 			wr32(x->cap, off, cap | (1u << 24));
-			uint64_t t = tsc();
+			uint64_t t = usb_now();
 			while (rd32(x->cap, off) & (1u << 16)) {
-				if (tsc() - t > 1000 * TSC_PER_MS) {
+				if (usb_now() - t > 1000 * USB_NS_PER_MS) {
 					kprintf(KERN_WARN "xhci: bios kept ownership, taking it\n");
 					wr32(x->cap, off, (rd32(x->cap, off) & ~(1u << 16)) | (1u << 24));
 					break;
@@ -322,9 +313,9 @@ static int scratchpad_setup(xhci_t *x)
 
 static int wait_clear(xhci_t *x, uint32_t off, uint32_t mask, uint32_t ms)
 {
-	uint64_t t = tsc();
+	uint64_t t = usb_now();
 	while (rd32(x->op, off) & mask) {
-		if (tsc() - t > ms * TSC_PER_MS) return -1;
+		if (usb_now() - t > ms * USB_NS_PER_MS) return -1;
 		cpu_relax();
 	}
 	return 0;
@@ -495,8 +486,8 @@ static int xhci_init_one(xhci_t *x, uint8_t bus, uint8_t dev, uint8_t fn)
 	uint32_t sts = rd32(x->op, OP_USBSTS);
 	if (!(sts & USBSTS_HCH)) {
 		wr32(x->op, OP_USBCMD, rd32(x->op, OP_USBCMD) & ~USBCMD_RS);
-		uint64_t t = tsc();
-		while (!(rd32(x->op, OP_USBSTS) & USBSTS_HCH) && tsc() - t < 100 * TSC_PER_MS)
+		uint64_t t = usb_now();
+		while (!(rd32(x->op, OP_USBSTS) & USBSTS_HCH) && usb_now() - t < 100 * USB_NS_PER_MS)
 			cpu_relax();
 	}
 	wr32(x->op, OP_USBCMD, USBCMD_HCRST);
@@ -530,8 +521,8 @@ static int xhci_init_one(xhci_t *x, uint8_t bus, uint8_t dev, uint8_t fn)
 
 	/* run */
 	wr32(x->op, OP_USBCMD, USBCMD_RS);
-	uint64_t t = tsc();
-	while ((rd32(x->op, OP_USBSTS) & USBSTS_HCH) && tsc() - t < 100 * TSC_PER_MS)
+	uint64_t t = usb_now();
+	while ((rd32(x->op, OP_USBSTS) & USBSTS_HCH) && usb_now() - t < 100 * USB_NS_PER_MS)
 		cpu_relax();
 	if (rd32(x->op, OP_USBSTS) & USBSTS_HCH) {
 		kprintf(KERN_ERR "xhci: controller did not start\n");

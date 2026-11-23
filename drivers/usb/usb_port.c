@@ -20,10 +20,10 @@ static void port_bringup(xhci_t *x, uint32_t i)
 	if (i < MAX_PORTS) x->port_tried |= 1ULL << i;
 
 	wr32(x->op, reg, (psc & PORTSC_KEEP) | PORTSC_PR);
-	uint64_t pt = tsc();
+	uint64_t pt = usb_now();
 	for (;;) {
 		psc = rd32(x->op, reg);
-		if ((psc & PORTSC_PRC) || tsc() - pt > 500 * TSC_PER_MS) break;
+		if ((psc & PORTSC_PRC) || usb_now() - pt > 500 * USB_NS_PER_MS) break;
 		cpu_relax();
 	}
 	wr32(x->op, reg, (psc & PORTSC_KEEP) | PORTSC_PRC);

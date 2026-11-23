@@ -33,6 +33,7 @@
 #include <asm/arch.h>
 #include <asm/mmu.h>
 #include <drivers/input/ps2.h>
+#include <drivers/usb/usb_time.h>
 #include <drivers/usb/hid_kbd.h>
 #include <drivers/usb/uhci.h>
 
@@ -80,7 +81,7 @@ typedef struct { volatile uint32_t link, cs, token, buf; } __attribute__((aligne
 typedef struct { volatile uint32_t head, elem, pad[2]; } __attribute__((aligned(16))) qh_t;
 
 #define MAX_HC   4
-#define NPORTS   2
+#define MAX_PORTS 7                /* the root hub's limit (Linux UHCI_RH_MAXCHILD) */
 #define CTD_MAX  64                /* control TDs: setup, data, status */
 #define MAX_EP   8
 
@@ -106,7 +107,8 @@ typedef struct uhci_hc {
 	qh_t     *anchor, *ctrl;
 	td_t     *ctd;
 	uint8_t   next_addr;
-	struct { uint8_t present, ls, addr, kind; uint16_t vid, pid; uint8_t cls; } port[NPORTS];
+	struct { uint8_t present, ls, addr, kind; uint16_t vid, pid; uint8_t cls; } port[MAX_PORTS];
+	uint8_t   nports;                         /* counted at start, not assumed */
 } uhci_hc_t;
 
 #define KIND_KBD   1
@@ -119,18 +121,11 @@ static uhci_hc_t g_hc[MAX_HC];
 static int       n_hc;
 static uhci_ep_t g_ep[MAX_EP];
 
-static inline uint64_t uhci_tsc(void)
-{
-	uint32_t lo, hi;
-	__asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
-	return ((uint64_t)hi << 32) | lo;
-}
-#define TSC_PER_MS 3000000ULL      /* at least a ms on anything with UHCI */
 
 static void uhci_delay_ms(uint32_t ms)
 {
-	uint64_t t = uhci_tsc();
-	while (uhci_tsc() - t < ms * TSC_PER_MS) cpu_relax();
+	uint64_t t = usb_now();
+	while (usb_now() - t < ms * USB_NS_PER_MS) cpu_relax();
 }
 
 /* a zeroed page the controller can reach: UHCI addresses 32 bits */
@@ -191,7 +186,7 @@ static int ctrl_xfer(uhci_hc_t *h, uint8_t addr, int ls, uint8_t mps, const uint
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 	h->ctrl->elem = pool_phys(h, &t[0]);
 
-	uint64_t start = uhci_tsc();
+	uint64_t start = usb_now();
 	int rc = -1;
 	for (;;) {
 		if (!(t[status].cs & TD_ACTIVE)) { rc = (t[status].cs & TD_ERRMASK & ~TD_NAK) ? -1 : 0; break; }
@@ -208,7 +203,7 @@ static int ctrl_xfer(uhci_hc_t *h, uint8_t addr, int ls, uint8_t mps, const uint
 			}
 		}
 		if (moved_on < 0) break;
-		if (uhci_tsc() - start > 500 * TSC_PER_MS) break;
+		if (usb_now() - start > 500 * USB_NS_PER_MS) break;
 		cpu_relax();
 	}
 	h->ctrl->elem = L_T;
@@ -444,6 +439,17 @@ static int hc_start(uhci_hc_t *h)
 	for (int i = 0; i < 1024; i++) h->frames[i] = h->pool_phys | L_Q;
 	h->next_addr = 1;
 
+	/* how many root ports: each reads bit 7 as 1, the first that does not (or
+	 * floats to 0xFFFF) is past the end, as Linux's uhci_count_ports; two when
+	 * the count makes no sense, the number every UHCI has */
+	int np = 0;
+	while (np < MAX_PORTS) {
+		uint16_t sc = inw((uint16_t)(h->io + R_PORT + np * 2));
+		if (!(sc & 0x0080) || sc == 0xFFFF) break;
+		np++;
+	}
+	h->nports = (uint8_t)(np < 2 ? 2 : np);
+
 	outw((uint16_t)(h->io + R_INTR), 0);                 /* polled */
 	outw((uint16_t)(h->io + R_FRNUM), 0);
 	outl((uint16_t)(h->io + R_FLBASE), h->frames_phys);
@@ -456,7 +462,7 @@ static int hc_start(uhci_hc_t *h)
 
 static void hc_ports(uhci_hc_t *h, int boot)
 {
-	for (int p = 0; p < NPORTS; p++) {
+	for (int p = 0; p < h->nports; p++) {
 		uint16_t r = (uint16_t)(h->io + R_PORT + p * 2);
 		uint16_t sc = inw(r);
 		if (sc == 0xFFFF || !(sc & 0x0080)) continue;  /* bit 7 reads 1 on a real port */
@@ -489,7 +495,7 @@ static void uhci_diag(hw_out_t *o)
 {
 	for (int h = 0; h < n_hc; h++) {
 		uhci_hc_t *c = &g_hc[h];
-		for (int p = 0; p < NPORTS; p++) {
+		for (int p = 0; p < c->nports; p++) {
 			char name[16] = "uhci0port1";
 			name[4] = (char)('0' + h);
 			name[9] = (char)('1' + p);
@@ -550,7 +556,7 @@ void uhci_init(void)
 			kprintf(KERN_ERR "uhci: %02x:%02x.%u did not start\n", bus, dev, fn);
 			continue;
 		}
-		kprintf(KERN_INFO "uhci%u: %02x:%02x.%u at io 0x%x\n", h->idx, bus, dev, fn, h->io);
+		kprintf(KERN_INFO "uhci%u: %02x:%02x.%u at io 0x%x, %u ports\n", h->idx, bus, dev, fn, h->io, h->nports);
 		n_hc++;
 		uhci_delay_ms(100);                               /* devices settle after the reset */
 		hc_ports(h, 1);

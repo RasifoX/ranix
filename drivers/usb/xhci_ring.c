@@ -91,7 +91,7 @@ static int event_route(xhci_t *x, const event_t *ev)
 /* The next event of any type: 1, or 0 when ms passes with none. */
 static int evt_next(xhci_t *x, event_t *ev, uint32_t ms)
 {
-	uint64_t t0 = tsc();
+	uint64_t t0 = usb_now();
 	for (;;) {
 		volatile trb_t *e = &x->erst_seg[x->evt_idx];   /* DMA-written */
 		uint32_t ctrl = e->control;
@@ -107,7 +107,7 @@ static int evt_next(xhci_t *x, event_t *ev, uint32_t ms)
 			if (event_route(x, ev)) continue;
 			return 1;
 		}
-		if (tsc() - t0 > ms * TSC_PER_MS) return 0;
+		if (usb_now() - t0 > ms * USB_NS_PER_MS) return 0;
 		cpu_relax();
 	}
 }

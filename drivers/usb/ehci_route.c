@@ -20,6 +20,7 @@
 #include <kernel/kprintf.h>
 #include <kernel/mm/vm.h>
 #include <asm/arch.h>
+#include <drivers/usb/usb_time.h>
 #include <drivers/usb/ehci_route.h>
 
 #define EHCI_CAPLENGTH   0x00
@@ -33,20 +34,13 @@
 #define LEGSUP_BIOS      (1u << 16)
 #define LEGSUP_OS        (1u << 24)
 
-static inline uint64_t ehci_tsc(void)
-{
-	uint32_t lo, hi;
-	__asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
-	return ((uint64_t)hi << 32) | lo;
-}
-#define TSC_PER_MS 3000000ULL      /* at least a ms on anything with EHCI */
 
 /* wait until (reg & mask) == want, up to ms; 0 when it got there */
 static int ehci_wait(volatile uint32_t *reg, uint32_t mask, uint32_t want, uint32_t ms)
 {
-	uint64_t t = ehci_tsc();
+	uint64_t t = usb_now();
 	while ((*reg & mask) != want)
-		if (ehci_tsc() - t > ms * TSC_PER_MS) return -1;
+		if (usb_now() - t > ms * USB_NS_PER_MS) return -1;
 		else cpu_relax();
 	return 0;
 }
@@ -59,9 +53,9 @@ static void ehci_bios_handoff(uint8_t bus, uint8_t dev, uint8_t fn, uint32_t hcc
 		if ((cap & 0xFF) == 1) {                     /* USBLEGSUP */
 			if (cap & LEGSUP_BIOS) {
 				pci_write32(bus, dev, fn, eecp, cap | LEGSUP_OS);
-				uint64_t t = ehci_tsc();
+				uint64_t t = usb_now();
 				while ((pci_read32(bus, dev, fn, eecp) & LEGSUP_BIOS) &&
-				       ehci_tsc() - t < 1000 * TSC_PER_MS)
+				       usb_now() - t < 1000 * USB_NS_PER_MS)
 					cpu_relax();
 				if (pci_read32(bus, dev, fn, eecp) & LEGSUP_BIOS)
 					kprintf(KERN_WARN "ehci: %02x:%02x.%u: the BIOS kept it, taking it anyway\n",
