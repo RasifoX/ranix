@@ -724,12 +724,56 @@ void ranix_times_at(uint64_t ns, int64_t *msec, int64_t *mnsec, int64_t *rsec, i
 
 /* CPU time consumed by the current task: process_t.ticks counts timer ticks
  * the task was running on-CPU (sched.c). */
-static void cpu_time(int64_t *sec, int64_t *nsec)
+/* CPU ticks of one thread, or of its whole thread group: the live threads
+ * plus what exited threads left on the leader (proc.c folds them there). */
+static uint64_t cpu_ticks_of(process_t *t, int whole_group, int user_only)
 {
-	process_t *p = task_current();
-	uint64_t t = p ? p->ticks : 0;
+	/* one thread: its own counter. utime/stime of a leader also hold what its
+	 * exited threads left there, which is the process's, not this thread's */
+	if (!whole_group) return user_only ? t->utime_ticks : t->ticks;
+	uint64_t sum = 0;
+	int n = task_count(), tg = t->tgid;
+	uint64_t f = spin_lock_irq(&sched_lock);
+	for (int i = 0; i < n; i++) {
+		process_t *q = task_peek_locked(i);
+		if (!q || q->magic != PROC_MAGIC || q->tgid != tg || q->state == PROC_DEAD) continue;
+		sum += q->utime_ticks + (user_only ? 0 : q->stime_ticks);
+	}
+	spin_unlock_irq(&sched_lock, f);
+	return sum;
+}
+
+/* The CPU-time clocks: CLOCK_PROCESS_CPUTIME_ID, CLOCK_THREAD_CPUTIME_ID and
+ * the ones clock_getcpuclockid/pthread_getcpuclockid make for another process
+ * or thread, Linux's encoding: ~pid << 3 | per-thread (4) | kind (0 PROF,
+ * 1 VIRT = user time, 2 SCHED). A thread clock names a thread of the caller's
+ * own process, a process clock a process (its leader). 0 or -EINVAL. */
+static int cpu_clock_ticks(int clkid, uint64_t *out)
+{
+	process_t *me = task_current();
+	if (!me) return -EINVAL;
+	if (clkid == CLOCK_PROCESS_CPUTIME_ID) { *out = cpu_ticks_of(me, 1, 0); return 0; }
+	if (clkid == CLOCK_THREAD_CPUTIME_ID)  { *out = cpu_ticks_of(me, 0, 0); return 0; }
+	if (clkid >= 0 || (clkid & 3) == 3) return -EINVAL;
+	int thread = (clkid & 4) != 0, user_only = (clkid & 3) == 1;
+	pid_t pid = (pid_t)~(clkid >> 3);
+	if (pid == 0) { *out = cpu_ticks_of(me, !thread, user_only); return 0; }
+	process_t *t = proc_get_user(pid);
+	if (!t) return -EINVAL;
+	int ok = thread ? t->tgid == me->tgid : (int)t->pid == t->tgid;
+	if (ok) *out = cpu_ticks_of(t, !thread, user_only);
+	proc_put(t);
+	return ok ? 0 : -EINVAL;
+}
+
+static int cpu_time(int clkid, int64_t *sec, int64_t *nsec)
+{
+	uint64_t t = 0;
+	int r = cpu_clock_ticks(clkid, &t);
+	if (r) return r;
 	*sec  = (int64_t)(t / TIMER_HZ);
 	*nsec = (int64_t)((t % TIMER_HZ) * (1000000000ULL / TIMER_HZ));
+	return 0;
 }
 
 static long sys_clock_gettime(int clkid, linux_timespec_t *tp)
@@ -741,10 +785,6 @@ static long sys_clock_gettime(int clkid, linux_timespec_t *tp)
 	case CLOCK_REALTIME_COARSE:
 	case CLOCK_TAI:                /* no leap-second table → TAI == UTC for now */
 		real_time(&k.tv_sec, &k.tv_nsec);
-		break;
-	case CLOCK_PROCESS_CPUTIME_ID:
-	case CLOCK_THREAD_CPUTIME_ID:
-		cpu_time(&k.tv_sec, &k.tv_nsec);
 		break;
 	case CLOCK_MONOTONIC:
 	case CLOCK_BOOTTIME: {
@@ -762,8 +802,11 @@ static long sys_clock_gettime(int clkid, linux_timespec_t *tp)
 	case CLOCK_MONOTONIC_COARSE:
 		mono_time(&k.tv_sec, &k.tv_nsec);
 		break;
-	default:
-		return -EINVAL;   /* unknown clock */
+	default: {
+		int r = cpu_time(clkid, &k.tv_sec, &k.tv_nsec);   /* the CPU-time clocks, else EINVAL */
+		if (r) return r;
+		break;
+	}
 	}
 	return copy_to_user(tp, &k, sizeof(k)) ? -14 : 0;
 }
@@ -776,7 +819,11 @@ static long sys_clock_getres(int clkid, linux_timespec_t *res)
 	case CLOCK_PROCESS_CPUTIME_ID: case CLOCK_THREAD_CPUTIME_ID:
 	case CLOCK_REALTIME_COARSE: case CLOCK_MONOTONIC_COARSE:
 		break;
-	default: return -EINVAL;
+	default: {
+		uint64_t t;
+		if (cpu_clock_ticks(clkid, &t)) return -EINVAL;   /* a CPU clock of a real thread */
+		break;
+	}
 	}
 	if (res) {
 		linux_timespec_t r;
@@ -785,7 +832,7 @@ static long sys_clock_getres(int clkid, linux_timespec_t *res)
 		 * a tick, like a Linux kernel without high resolution timers. Reading
 		 * the clock is nanosecond-fine either way. CPU-time clocks: 1 ns. */
 		r.tv_sec = 0;
-		r.tv_nsec = (clkid == CLOCK_PROCESS_CPUTIME_ID || clkid == CLOCK_THREAD_CPUTIME_ID || hrtimer_on)
+		r.tv_nsec = (clkid == CLOCK_PROCESS_CPUTIME_ID || clkid == CLOCK_THREAD_CPUTIME_ID || clkid < 0 || hrtimer_on)
 		          ? 1 : 1000000000L / TIMER_HZ;
 		return copy_to_user(res, &r, sizeof(r)) ? -14 : 0;
 	}
@@ -1711,7 +1758,9 @@ static void exec_close_cloexec(process_t *p)
 
 /* reset signal state: SIG_IGN stays, user handlers reset to SIG_DFL. If the
  * disposition table is still shared with sibling threads, detach to a private
- * copy first so the reset doesn't reach them. */
+ * copy first so the reset doesn't reach them. The blocked mask and the pending
+ * signals (queued ones too) carry over, as POSIX and Linux keep them: a
+ * posix_spawn with setsigmask blocks a signal for the new program this way. */
 static void exec_reset_signals(process_t *p)
 {
 	p->altstack = (stack_t){0};   /* the old image's stack is gone */
@@ -1723,10 +1772,7 @@ static void exec_reset_signals(process_t *p)
 		if (p->sighand->actions[i].sa_handler != (void (*)(int))1 /* SIG_IGN */)
 			p->sighand->actions[i] = (sigaction_t){0};
 	}
-	p->sig_mask    = 0;
-	p->sig_pending = 0;
-	sigqueue_drop(p);
-	ptimer_drop(p->tgid);
+	ptimer_drop(p->tgid);   /* POSIX timers do not survive exec (Linux exit_itimers) */
 }
 
 /* apply credentials: suid/sgid set to new euid/egid after exec */

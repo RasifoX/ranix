@@ -620,6 +620,8 @@ check "c-ifaddr"       "OK"  "$(timeout 20 /bin/test_ifaddr 2>&1 | tail -1)"
 check "c-opath"        "OK"  "$(timeout 20 /bin/test_opath 2>&1 | tail -1)"
 check "c-selectx"      "OK"  "$(timeout 20 /bin/test_selectx 2>&1 | tail -1)"
 check "c-epolletsock"  "OK"  "$(timeout 30 /bin/test_epolletsock 2>&1 | tail -1)"
+check "c-cpuclock"     "OK"  "$(timeout 30 /bin/test_cpuclock 2>&1 | tail -1)"
+check "c-execmask"     "OK"  "$(timeout 20 /bin/test_execmask 2>&1 | tail -1)"
 check "c-wakepreempt"  "OK"  "$(timeout 60 /bin/test_wakepreempt 2>&1 | tail -1)"
 check "c-schedfair"    "OK"  "$(timeout 60 /bin/test_schedfair 2>&1 | tail -1)"
 check "c-rtwake"       "OK"  "$(timeout 60 /bin/test_rtwake 2>&1 | tail -1)"
@@ -711,6 +713,8 @@ check "ext2-multi-mnt"    "ranix-gpt-ok"       "$(cat /mnt/hello.txt 2>/dev/null
 # write into /mnt2 and confirm /mnt's marker file is untouched (separate caches)
 echo -n ranix-mnt2-w > /mnt2/w2.txt 2>/dev/null
 check "ext2-multi-iso"    "ranix-mnt2-w|ranix-gpt-ok" "$(cat /mnt2/w2.txt 2>/dev/null)|$(cat /mnt/hello.txt 2>/dev/null)"
+# 32-bit owners on ext2: the high half lives in the inode's osd2 (Linux), so a
+# uid or gid past 65535 survives a remount (CPython test_posix.test_chown)
 check "c-ext2rw-1k"       "OK"                 "$(timeout 40 /bin/test_ext2rw /mnt 2>&1 | tail -1)"
 check "c-ext2rw-4k"       "OK"                 "$(timeout 40 /bin/test_ext2rw /mnt2 2>&1 | tail -1)"
 # fsync, rename and overwrite promises under four writers; /mnt also commits through its jbd2 log
