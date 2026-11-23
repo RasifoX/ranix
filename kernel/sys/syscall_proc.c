@@ -996,10 +996,13 @@ static long sys_setitimer(int which, const itimerval_t *new_v, itimerval_t *old_
         if (nval.it_value.tv_sec < 0 || nval.it_interval.tv_sec < 0 ||
             (uint64_t)nval.it_value.tv_usec >= 1000000 ||
             (uint64_t)nval.it_interval.tv_usec >= 1000000) return -EINVAL;
+        /* rounded up to whole ticks, as Linux rounds to its resolution: a time
+         * under one tick rounded down to 0, which disarms the timer (CPython's
+         * test_signal re-arms 1 us from its SIGALRM handler and waited forever) */
         uint64_t nv = (uint64_t)nval.it_value.tv_sec * hz +
-                      (uint64_t)nval.it_value.tv_usec * hz / 1000000;
+                      ((uint64_t)nval.it_value.tv_usec * hz + 999999) / 1000000;
         uint64_t ni = (uint64_t)nval.it_interval.tv_sec * hz +
-                      (uint64_t)nval.it_interval.tv_usec * hz / 1000000;
+                      ((uint64_t)nval.it_interval.tv_usec * hz + 999999) / 1000000;
         /* store both fields under sched_lock so a nested timer tick (aarch64) or
          * a cross-CPU sched_tick can't decrement against a half-updated pair. */
         uint64_t sf = spin_lock_irq(&sched_lock);

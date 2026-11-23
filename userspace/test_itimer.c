@@ -4,7 +4,9 @@
  */
 /* ITIMER_PROF / ITIMER_VIRTUAL: arming a CPU-time interval timer delivers
  * SIGPROF / SIGVTALRM as the process burns CPU (previously these were silently
- * accepted and never fired). Invalid which is EINVAL. */
+ * accepted and never fired). Invalid which is EINVAL. A time shorter than a
+ * tick still fires (Linux rounds up; CPython's test_signal re-arms 1 us from its
+ * handler), and getitimer says it is armed. */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <signal.h>
@@ -57,6 +59,18 @@ int main(void)
 		for (volatile unsigned long i = 0; i < 3000000; i++) sink += i;
 	disarm(1);
 	if (virt_n < 2) { printf("itimer-fail virt n=%d\n", (int)virt_n); return 0; }
+
+	for (int k = 0; k < 5; k++) {          /* 1 us, re-armed after each firing */
+		int before = real_n;
+		struct itimerval one = {{0,0},{0,1}}, cur;
+		setitimer(ITIMER_REAL, &one, 0);
+		getitimer(ITIMER_REAL, &cur);
+		if (real_n == before && cur.it_value.tv_sec == 0 && cur.it_value.tv_usec == 0) {
+			printf("itimer-fail 1us timer reads disarmed\n"); return 0;
+		}
+		for (int i = 0; i < 1000 && real_n == before; i++) usleep(1000);
+		if (real_n == before) { printf("itimer-fail 1us timer never fired\n"); return 0; }
+	}
 
 	struct itimerval z = {{0,0},{0,0}};
 	if (setitimer(99, &z, 0) != -1 || errno != EINVAL) { printf("itimer-fail einval\n"); return 0; }
