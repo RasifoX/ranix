@@ -649,8 +649,18 @@ static int sock_ioctl_vfs(vfs_file_t *file, uint32_t cmd, uint64_t arg)
     }
 }
 
+/* EPOLLET edges: a socket changes when someone notifies its key (data in, room
+ * out, a connection, a shutdown), not when anything else in the system does.
+ * One counter for both directions: Linux too reports the full mask on any
+ * wakeup of the socket. */
+static void sock_poll_gens(vfs_file_t *f, uint64_t *in_gen, uint64_t *out_gen)
+{
+    *in_gen = *out_gen = poll_key_gen(f->inode->priv);
+}
+
 static vfs_fops_t sock_fops = {
     .poll_keyed = 1,
+    .poll_gens = sock_poll_gens,
     .read  = sock_read_vfs,
     .write = sock_write_vfs,
     .close = sock_close_vfs,
@@ -2708,14 +2718,14 @@ static long sys_shutdown(int fd, int how)
         }
         if (how != 0 /* SHUT_RD */) {
             s->unix_wr_shut = 1;
-            if (peer) { peer->unix_rd_eof = 1; unix_wake_reader(peer); }
+            if (peer) { peer->unix_rd_eof = 1; unix_wake_reader(peer); poll_notify_key(peer); }
         }
-        poll_notify();
+        poll_notify_key(s);
     } else if (s && s->type == SOCK_STREAM) {
         if (how != 1 /* SHUT_WR */) {   /* reads end: queued data stays, then EOF */
             s->rd_shut = 1;
             unix_wake_reader(s);
-            poll_notify();
+            poll_notify_key(s);
         }
         if (how != 0 /* SHUT_RD */) tcp_close(s);   /* a FIN says we stopped sending */
     }

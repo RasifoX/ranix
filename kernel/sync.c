@@ -542,6 +542,11 @@ void poll_arm_scan(void)
 	task_current()->poll_nk = 0;
 }
 
+uint64_t poll_key_gen(const void *key)
+{
+	return __atomic_load_n(&poll_kgen[PK_HASH(key)], __ATOMIC_SEQ_CST);
+}
+
 void poll_notify_key(const void *key)
 {
 	__atomic_add_fetch(&poll_gen, 1, __ATOMIC_SEQ_CST);

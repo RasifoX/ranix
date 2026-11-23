@@ -112,6 +112,9 @@ void poll_notify(void);
 void poll_arm(void);                 /* call before scanning the fds */
 void poll_arm_scan(void);
 void poll_notify_key(const void *key);
+/* how many times key was notified (shared by keys that hash alike: a
+ * collision only costs a spare edge): a file's own edge counter for EPOLLET */
+uint64_t poll_key_gen(const void *key);
 void poll_note_key(const void *key);
 void poll_block(uint64_t deadline);
 void poll_block_ns(uint64_t end_ns);   /* to a CLOCK_MONOTONIC instant, ~0 = none */

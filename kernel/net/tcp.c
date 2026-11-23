@@ -526,6 +526,7 @@ static void tcp_wake_connect(socket_t *s)
     s->connect_waiter = NULL;
     spin_unlock_irq(&s->recv_lock, f);
     if (w) task_wake(w);
+    poll_notify_key(s);   /* connected (or refused): writable, an EPOLLET edge */
 }
 
 static void tcp_wake_recv(socket_t *s)
