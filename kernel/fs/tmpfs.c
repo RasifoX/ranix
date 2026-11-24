@@ -160,6 +160,15 @@ static tmpfs_entry_t *tmpfs_lookup_locked(tmpfs_dir_t *rd, const char *name)
 	return NULL;
 }
 
+/* a name longer than NAME_MAX (255) is refused, as on Linux; it used to be
+ * cut to 255 and stored under the cut name */
+static int name_too_long(const char *name)
+{
+	int n = 0;
+	while (name[n]) if (++n > 255) return 1;
+	return 0;
+}
+
 static tmpfs_entry_t *dir_new_entry(tmpfs_dir_t *rd, const char *name, vfs_inode_t *in)
 {
 	tmpfs_entry_t *ent = kmalloc(sizeof(*ent));
@@ -175,6 +184,7 @@ static tmpfs_entry_t *dir_new_entry(tmpfs_dir_t *rd, const char *name, vfs_inode
 
 static int tmpfs_create_locked(vfs_inode_t *dir, const char *name, mode_t mode)
 {
+	if (name_too_long(name)) return -ENAMETOOLONG;
 	tmpfs_dir_t *rd = dir->priv;
 	if (!rd) return -1;
 	for (tmpfs_entry_t *e = rd->entries; e; e = e->next)
@@ -194,6 +204,7 @@ static int tmpfs_create_locked(vfs_inode_t *dir, const char *name, mode_t mode)
 
 static int tmpfs_mknod_locked(vfs_inode_t *dir, const char *name, mode_t mode, dev_t dev)
 {
+	if (name_too_long(name)) return -ENAMETOOLONG;
 	tmpfs_dir_t *rd = dir->priv;
 	if (!rd) return -1;
 	int type = mode & 0xF000;
@@ -218,6 +229,7 @@ static int tmpfs_mknod_locked(vfs_inode_t *dir, const char *name, mode_t mode, d
 
 static int tmpfs_mkdir_locked(vfs_inode_t *dir, const char *name, mode_t mode)
 {
+	if (name_too_long(name)) return -ENAMETOOLONG;
 	tmpfs_dir_t *rd = dir->priv;
 	if (!rd) return -1;
 	for (tmpfs_entry_t *e = rd->entries; e; e = e->next)
@@ -318,6 +330,7 @@ static int tmpfs_rename_locked(vfs_inode_t *old_dir, const char *old_name,
 {
 	tmpfs_dir_t *rd = old_dir->priv, *nrd = new_dir->priv;
 	if (!rd || !nrd) return -ENOENT;
+	if (name_too_long(new_name)) return -ENAMETOOLONG;
 	if (!tmpfs_lookup_locked(rd, old_name)) return -ENOENT;
 	if (tmpfs_unlink_locked(new_dir, new_name) == -39) return -ENOTEMPTY;
 
@@ -325,7 +338,7 @@ static int tmpfs_rename_locked(vfs_inode_t *old_dir, const char *old_name,
 	tmpfs_entry_t **pp = &rd->entries;
 	while (strcmp((*pp)->name, old_name) != 0) pp = &(*pp)->next;
 	tmpfs_entry_t *e = *pp;
-	int nlen = 0; while (new_name[nlen] && nlen < 254) nlen++;
+	int nlen = 0; while (new_name[nlen] && nlen < 255) nlen++;
 	memcpy(e->name, new_name, nlen); e->name[nlen] = '\0';
 	if (old_dir != new_dir) {
 		*pp = e->next;
@@ -366,6 +379,7 @@ static int tmpfs_readlink(vfs_inode_t *inode, char *buf, size_t bufsize)
 
 static int tmpfs_symlink_locked(vfs_inode_t *dir, const char *name, const char *target)
 {
+	if (name_too_long(name)) return -ENAMETOOLONG;
 	tmpfs_dir_t *rd = dir->priv;
 	if (!rd) return -1;
 	for (tmpfs_entry_t *e = rd->entries; e; e = e->next)
@@ -387,6 +401,7 @@ static int tmpfs_symlink_locked(vfs_inode_t *dir, const char *name, const char *
 
 static int tmpfs_link_locked(vfs_inode_t *dir, const char *name, vfs_inode_t *target)
 {
+	if (name_too_long(name)) return -ENAMETOOLONG;
 	if (S_ISDIR(target->mode)) return -EISDIR;
 	if (!target->nlink || target->deferred_unlink) return -ENOENT;   /* no name left to add to */
 	tmpfs_dir_t *rd = dir->priv;
