@@ -193,7 +193,6 @@ static int fill_stat(char *buf, size_t sz)
 	uint64_t tb = 0, ti = 0;
 	for (int i = 0; i < smp_ncpus; i++)
 		if (all_cpus[i]) { tb += all_cpus[i]->busy_ticks; ti += all_cpus[i]->idle_ticks; }
-	(void)kernel_ticks;
 	pb_str(&b, "cpu  ");
 	pb_u64(&b, TICKS_USER(tb)); pb_str(&b, " 0 0 "); pb_u64(&b, TICKS_USER(ti)); pb_str(&b, " 0 0 0 0\n");
 	for (int i = 0; i < smp_ncpus; i++) {
@@ -203,7 +202,12 @@ static int fill_stat(char *buf, size_t sz)
 	}
 	pb_str(&b, "intr 0\n");
 	pb_str(&b, "ctxt 0\n");
-	pb_str(&b, "btime 0\n");          /* boot epoch — vmstat/uptime read these */
+	{   /* boot epoch: ps STARTED = btime + starttime/CLK_TCK, vmstat reads it too */
+		int64_t sec, nsec;
+		ranix_walltime(&sec, &nsec);
+		int64_t boot = sec - (int64_t)(kernel_ticks / TIMER_HZ);
+		pb_str(&b, "btime "); pb_u64(&b, boot > 0 ? (uint64_t)boot : 0); pb_char(&b, '\n');
+	}
 	pb_str(&b, "processes "); pb_u64(&b, (uint64_t)task_count()); pb_char(&b, '\n');
 	pb_str(&b, "procs_running "); pb_u64(&b, (uint64_t)sched_running_now()); pb_char(&b, '\n');
 	pb_str(&b, "procs_blocked 0\n");
@@ -426,7 +430,7 @@ static int fill_proc_stat(char *buf, size_t sz, int pid)
 	pb_u64(&b, (uint64_t)proc_thread_count(p->tgid)); pb_char(&b, ' ');  /* 20: num_threads */
 	uint64_t vm_bytes = proc_vm_bytes(p);
 	pb_str(&b, "0 ");                                           /* 21: itrealvalue */
-	pb_u64(&b, p->start_tick);   pb_char(&b, ' ');              /* 22: starttime (ticks since boot) */
+	pb_u64(&b, TICKS_USER(p->start_tick)); pb_char(&b, ' ');  /* 22: starttime (USER_HZ ticks since boot) */
 	pb_u64(&b, vm_bytes); pb_char(&b, ' '); /* 23: vsize (bytes) */
 	pb_u64(&b, proc_rss_bytes(p) / PAGE_SIZE); pb_char(&b, ' '); /* 24: rss (pages) */
 	pb_str(&b, "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");  /* 25-52 */
