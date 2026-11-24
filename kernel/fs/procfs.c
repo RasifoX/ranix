@@ -787,6 +787,7 @@ static const struct {
 #pragma weak wdog_deadline_left
 #pragma weak wdog_deadline_set
 #define PROCFS_BUF_SIZE 4096
+#define PROCFS_MAX_ORDER 8   /* 4 KB << 8 = 1 MB: the most one /proc file renders */
 
 static void pb_i64(pb_t *b, int64_t v)
 {
@@ -875,55 +876,107 @@ static int fill_proc_oom(char *tmp, int type, int pid)
 }
 
 /* The /proc/sys files that print one fixed or global value; 0 for any other type. */
-static int fill_sysctl(char *tmp, int type)
+static int fill_sysctl(char *tmp, size_t sz, int type)
 {
 	int n = 0;
 	switch (type) {
-	case PROC_F_SYS_HZ:           { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"100\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_PRINTK: { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_u64(&b,(uint64_t)klog_level_to_linux(klog_get_console_level())); pb_str(&b,"\t4\t1\t7\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_OSTYPE:       { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b, task_current()->uname_linux ? "Linux" : "Ranix"); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_HOSTNAME:     { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,current_uts()->nodename); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_DOMAINNAME:   { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,current_uts()->domainname); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_OVERCOMMIT:   { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"0\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_NGROUPS_MAX:  { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"65536\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_PID_MAX:      { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"32768\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
+	case PROC_F_SYS_HZ:           { pb_t b = {tmp,sz}; pb_str(&b,"100\n"); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_PRINTK: { pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)klog_level_to_linux(klog_get_console_level())); pb_str(&b,"\t4\t1\t7\n"); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_OSTYPE:       { pb_t b = {tmp,sz}; pb_str(&b, task_current()->uname_linux ? "Linux" : "Ranix"); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_HOSTNAME:     { pb_t b = {tmp,sz}; pb_str(&b,current_uts()->nodename); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_DOMAINNAME:   { pb_t b = {tmp,sz}; pb_str(&b,current_uts()->domainname); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_OVERCOMMIT:   { pb_t b = {tmp,sz}; pb_str(&b,"0\n"); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_NGROUPS_MAX:  { pb_t b = {tmp,sz}; pb_str(&b,"65536\n"); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_PID_MAX:      { pb_t b = {tmp,sz}; pb_str(&b,"32768\n"); n=(int)(sz-b.rem); } break;
 	/* as many tasks as there are pids (kernel/sched.c PID_MAX) */
-	case PROC_F_SYS_THREADS_MAX:  { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"32768\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_FILE_MAX:     { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"65536\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_SOMAXCONN:    { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"128\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_RMEM_DEFAULT: { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"212992\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_WMEM_DEFAULT: { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"212992\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_RMEM_MAX:     { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"134217728\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_WMEM_MAX:     { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"134217728\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_DENTRY:       { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_u64(&b,(uint64_t)vfs_dentry_count()); pb_str(&b,"\t0\t45\t0\t0\t0\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
+	case PROC_F_SYS_THREADS_MAX:  { pb_t b = {tmp,sz}; pb_str(&b,"32768\n"); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_FILE_MAX:     { pb_t b = {tmp,sz}; pb_str(&b,"65536\n"); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_SOMAXCONN:    { pb_t b = {tmp,sz}; pb_str(&b,"128\n"); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_RMEM_DEFAULT: { pb_t b = {tmp,sz}; pb_str(&b,"212992\n"); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_WMEM_DEFAULT: { pb_t b = {tmp,sz}; pb_str(&b,"212992\n"); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_RMEM_MAX:     { pb_t b = {tmp,sz}; pb_str(&b,"134217728\n"); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_WMEM_MAX:     { pb_t b = {tmp,sz}; pb_str(&b,"134217728\n"); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_DENTRY:       { pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)vfs_dentry_count()); pb_str(&b,"\t0\t45\t0\t0\t0\n"); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_INOTIFY_FIRST:
 	case PROC_F_SYS_INOTIFY_FIRST + 1:
 	case PROC_F_SYS_INOTIFY_FIRST + 2: {
 		unsigned long v = type == PROC_F_SYS_INOTIFY_FIRST ? inotify_max_user_instances :
 		                  type == PROC_F_SYS_INOTIFY_FIRST + 1 ? inotify_max_user_watches :
 		                  inotify_max_queued_events;
-		pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_u64(&b, v); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem);
+		pb_t b = {tmp,sz}; pb_u64(&b, v); pb_char(&b,'\n'); n=(int)(sz-b.rem);
 	} break;
-	case PROC_F_SYS_NFILE:        { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"4096\t0\t65536\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_RANDOMIZE_VA: { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"0\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_CORE_PATTERN: { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,core_pattern); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_KPTR_RESTRICT:  { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_u64(&b,(uint64_t)kptr_restrict);  pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_RANIX_SPLASH: n = splash_ctl_read(tmp, PROCFS_BUF_SIZE); break;
-	case PROC_F_SYS_RANIX_DEADLINE: { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_u64(&b,(uint64_t)(wdog_deadline_left ? wdog_deadline_left() : 0)); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
+	case PROC_F_SYS_NFILE:        { pb_t b = {tmp,sz}; pb_str(&b,"4096\t0\t65536\n"); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_RANDOMIZE_VA: { pb_t b = {tmp,sz}; pb_str(&b,"0\n"); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_CORE_PATTERN: { pb_t b = {tmp,sz}; pb_str(&b,core_pattern); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_KPTR_RESTRICT:  { pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)kptr_restrict);  pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_RANIX_SPLASH: n = splash_ctl_read(tmp, sz); break;
+	case PROC_F_SYS_RANIX_DEADLINE: { pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)(wdog_deadline_left ? wdog_deadline_left() : 0)); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_IPC_FIRST ... PROC_F_SYSVIPC_MSG:
-		n = fill_sysvipc_file(type, tmp, PROCFS_BUF_SIZE); break;
-	case PROC_F_SYS_PIPE_MAX: { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_u64(&b, pipe_max_size); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_TAINTED: { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b, "0\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_DMESG_RESTRICT: { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_u64(&b,(uint64_t)dmesg_restrict); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_MAX_MAP_COUNT:  { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_str(&b,"65530\n"); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_SWAPPINESS:     { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_u64(&b, (uint64_t)vm_swappiness); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_MMAP_MIN:       { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_u64(&b,MMAP_MIN_ADDR); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
-	case PROC_F_SYS_SUID_DUMPABLE:  { pb_t b = {tmp,PROCFS_BUF_SIZE}; pb_u64(&b,(uint64_t)suid_dumpable); pb_char(&b,'\n'); n=(int)(PROCFS_BUF_SIZE-b.rem); } break;
+		n = fill_sysvipc_file(type, tmp, sz); break;
+	case PROC_F_SYS_PIPE_MAX: { pb_t b = {tmp,sz}; pb_u64(&b, pipe_max_size); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_TAINTED: { pb_t b = {tmp,sz}; pb_str(&b, "0\n"); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_DMESG_RESTRICT: { pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)dmesg_restrict); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_MAX_MAP_COUNT:  { pb_t b = {tmp,sz}; pb_str(&b,"65530\n"); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_SWAPPINESS:     { pb_t b = {tmp,sz}; pb_u64(&b, (uint64_t)vm_swappiness); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_MMAP_MIN:       { pb_t b = {tmp,sz}; pb_u64(&b,MMAP_MIN_ADDR); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_SUID_DUMPABLE:  { pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)suid_dumpable); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	default: n = 0; break;
 	}
 	return n;
 }
 
+
+/* Render one /proc file into tmp (sz bytes); returns its length, sz when it
+ * did not fit. */
+static int procfs_fill(procfs_inode_priv_t *pr, char *tmp, size_t sz)
+{
+	int n = 0;
+	switch (pr->type) {
+	case PROC_F_VERSION:  n = fill_version(tmp,  sz); break;
+	case PROC_F_CPUINFO:  n = fill_cpuinfo(tmp,  sz); break;
+	case PROC_F_MEMINFO:  n = fill_meminfo(tmp,  sz); break;
+	case PROC_F_MOUNTS:   n = fill_mounts(tmp,   sz); break;
+	case PROC_F_UPTIME:   n = fill_uptime(tmp,   sz); break;
+	case PROC_F_STAT:     n = fill_stat(tmp,     sz); break;
+	case PROC_F_LOADAVG:  n = fill_loadavg(tmp,  sz); break;
+	case PROC_F_PRESSURE:
+	case PROC_F_PRESSURE + 1:
+	case PROC_F_PRESSURE + 2:
+		n = psi_show(pr->type - PROC_F_PRESSURE, tmp, sz); break;
+	case PROC_F_INTERRUPTS: n = fill_interrupts(tmp, sz); break;
+	case PROC_F_HWDIAG:   n = hwdiag_fill(tmp,   sz); break;
+	case PROC_F_ASESS_STATUS: n = fill_asess_status((uint64_t)pr->pid, tmp, sz); break;
+	case PROC_F_ASESS_TASKS:  n = fill_asess_tasks((uint64_t)pr->pid, tmp, sz); break;
+	case PROC_F_ASESS_DENIED: n = fill_asess_denied((uint64_t)pr->pid, tmp, sz); break;
+	case PROC_F_CMDLINE:  n = fill_cmdline(tmp,  sz); break;
+	case PROC_F_FILESYSTEMS: n = fill_proc_filesystems(tmp, sz); break;
+	case PROC_F_MODULES:  n = fill_modules(tmp,  sz); break;
+	case PROC_F_SWAPS:    n = fill_swaps(tmp,    sz); break;
+	case PROC_F_VMSTAT:   n = fill_vmstat(tmp,   sz); break;
+	case PROC_F_PARTITIONS: n = fill_partitions(tmp, sz); break;
+	case PROC_F_DISKSTATS: n = fill_diskstats(tmp, sz); break;
+	case PROC_F_P_STATUS: n = fill_proc_status(tmp, sz, pr->pid); break;
+	case PROC_F_P_STAT:   n = fill_proc_stat(tmp,   sz, pr->pid); break;
+	case PROC_F_P_STATM:  n = fill_proc_statm(tmp,  sz, pr->pid); break;
+	case PROC_F_P_OOMADJ:
+	case PROC_F_P_OOMSCORE: n = fill_proc_oom(tmp, pr->type, pr->pid); break;
+	case PROC_F_P_SYSCALL: n = fill_proc_syscall(tmp, sz, pr->pid); break;
+	case PROC_F_P_AUXV:   n = fill_proc_auxv(tmp, sz, pr->pid); break;
+	case PROC_F_P_MOUNTINFO: n = (int)vfs_proc_mountinfo(tmp, sz); break;
+	case PROC_F_P_CMDLINE:n = fill_proc_cmdline(tmp, sz, pr->pid); break;
+	case PROC_F_P_MAPS:   n = fill_proc_maps(tmp,    sz, pr->pid); break;
+	case PROC_F_P_COMM:   n = fill_proc_comm(tmp,    sz, pr->pid); break;
+	case PROC_F_NET_DEV:   n = fill_net_dev(tmp,   sz); break;
+	case PROC_F_NET_TCP:   n = fill_net_tcp(tmp,   sz); break;
+	case PROC_F_NET_UDP:   n = fill_net_udp(tmp,   sz); break;
+	case PROC_F_NET_ROUTE: n = fill_net_route(tmp, sz); break;
+	case PROC_F_NET_IF6:   n = fill_net_if_inet6(tmp, sz); break;
+	case PROC_F_NET_UNIX:  n = fill_net_unix(tmp,  sz); break;
+	case PROC_F_NET_PNP:   n = fill_net_pnp(tmp,   sz); break;
+	default: n = fill_sysctl(tmp, sz, pr->type); break;
+	}
+	return n;
+}
 
 static ssize_t procfs_file_read(vfs_file_t *f, void *buf, size_t len)
 {
@@ -940,54 +993,19 @@ static ssize_t procfs_file_read(vfs_file_t *f, void *buf, size_t len)
 	/* what a task is doing in the kernel: only to who may trace it (Linux lock_trace) */
 	if (pr->type == PROC_F_P_SYSCALL && !procfs_fds_visible(pr->pid)) return -EPERM;
 
-	uint64_t phys = (uint64_t)buddy_alloc(0);
-	if (!phys) return -1;
-	char *tmp = (char *)PHYS_TO_VIRT(phys);
-
-	int n = 0;
-	switch (pr->type) {
-	case PROC_F_VERSION:  n = fill_version(tmp,  PROCFS_BUF_SIZE); break;
-	case PROC_F_CPUINFO:  n = fill_cpuinfo(tmp,  PROCFS_BUF_SIZE); break;
-	case PROC_F_MEMINFO:  n = fill_meminfo(tmp,  PROCFS_BUF_SIZE); break;
-	case PROC_F_MOUNTS:   n = fill_mounts(tmp,   PROCFS_BUF_SIZE); break;
-	case PROC_F_UPTIME:   n = fill_uptime(tmp,   PROCFS_BUF_SIZE); break;
-	case PROC_F_STAT:     n = fill_stat(tmp,     PROCFS_BUF_SIZE); break;
-	case PROC_F_LOADAVG:  n = fill_loadavg(tmp,  PROCFS_BUF_SIZE); break;
-	case PROC_F_PRESSURE:
-	case PROC_F_PRESSURE + 1:
-	case PROC_F_PRESSURE + 2:
-		n = psi_show(pr->type - PROC_F_PRESSURE, tmp, PROCFS_BUF_SIZE); break;
-	case PROC_F_INTERRUPTS: n = fill_interrupts(tmp, PROCFS_BUF_SIZE); break;
-	case PROC_F_HWDIAG:   n = hwdiag_fill(tmp,   PROCFS_BUF_SIZE); break;
-	case PROC_F_ASESS_STATUS: n = fill_asess_status((uint64_t)pr->pid, tmp, PROCFS_BUF_SIZE); break;
-	case PROC_F_ASESS_TASKS:  n = fill_asess_tasks((uint64_t)pr->pid, tmp, PROCFS_BUF_SIZE); break;
-	case PROC_F_ASESS_DENIED: n = fill_asess_denied((uint64_t)pr->pid, tmp, PROCFS_BUF_SIZE); break;
-	case PROC_F_CMDLINE:  n = fill_cmdline(tmp,  PROCFS_BUF_SIZE); break;
-	case PROC_F_FILESYSTEMS: n = fill_proc_filesystems(tmp, PROCFS_BUF_SIZE); break;
-	case PROC_F_MODULES:  n = fill_modules(tmp,  PROCFS_BUF_SIZE); break;
-	case PROC_F_SWAPS:    n = fill_swaps(tmp,    PROCFS_BUF_SIZE); break;
-	case PROC_F_VMSTAT:   n = fill_vmstat(tmp,   PROCFS_BUF_SIZE); break;
-	case PROC_F_PARTITIONS: n = fill_partitions(tmp, PROCFS_BUF_SIZE); break;
-	case PROC_F_DISKSTATS: n = fill_diskstats(tmp, PROCFS_BUF_SIZE); break;
-	case PROC_F_P_STATUS: n = fill_proc_status(tmp, PROCFS_BUF_SIZE, pr->pid); break;
-	case PROC_F_P_STAT:   n = fill_proc_stat(tmp,   PROCFS_BUF_SIZE, pr->pid); break;
-	case PROC_F_P_STATM:  n = fill_proc_statm(tmp,  PROCFS_BUF_SIZE, pr->pid); break;
-	case PROC_F_P_OOMADJ:
-	case PROC_F_P_OOMSCORE: n = fill_proc_oom(tmp, pr->type, pr->pid); break;
-	case PROC_F_P_SYSCALL: n = fill_proc_syscall(tmp, PROCFS_BUF_SIZE, pr->pid); break;
-	case PROC_F_P_AUXV:   n = fill_proc_auxv(tmp, PROCFS_BUF_SIZE, pr->pid); break;
-	case PROC_F_P_MOUNTINFO: n = (int)vfs_proc_mountinfo(tmp, PROCFS_BUF_SIZE); break;
-	case PROC_F_P_CMDLINE:n = fill_proc_cmdline(tmp, PROCFS_BUF_SIZE, pr->pid); break;
-	case PROC_F_P_MAPS:   n = fill_proc_maps(tmp,    PROCFS_BUF_SIZE, pr->pid); break;
-	case PROC_F_P_COMM:   n = fill_proc_comm(tmp,    PROCFS_BUF_SIZE, pr->pid); break;
-	case PROC_F_NET_DEV:   n = fill_net_dev(tmp,   PROCFS_BUF_SIZE); break;
-	case PROC_F_NET_TCP:   n = fill_net_tcp(tmp,   PROCFS_BUF_SIZE); break;
-	case PROC_F_NET_UDP:   n = fill_net_udp(tmp,   PROCFS_BUF_SIZE); break;
-	case PROC_F_NET_ROUTE: n = fill_net_route(tmp, PROCFS_BUF_SIZE); break;
-	case PROC_F_NET_IF6:   n = fill_net_if_inet6(tmp, PROCFS_BUF_SIZE); break;
-	case PROC_F_NET_UNIX:  n = fill_net_unix(tmp,  PROCFS_BUF_SIZE); break;
-	case PROC_F_NET_PNP:   n = fill_net_pnp(tmp,   PROCFS_BUF_SIZE); break;
-	default: n = fill_sysctl(tmp, pr->type); break;
+	/* Render into one page; output that fills it is cut, so render again into
+	 * twice the space, up to 1 MB (a big process's maps, every CPU's flags). */
+	uint64_t phys = 0;
+	char *tmp = 0;
+	int n = 0, order = 0;
+	for (;; order++) {
+		phys = (uint64_t)buddy_alloc(order);
+		if (!phys) return order ? -ENOMEM : -1;
+		tmp = (char *)PHYS_TO_VIRT(phys);
+		size_t sz = (size_t)PROCFS_BUF_SIZE << order;
+		n = procfs_fill(pr, tmp, sz);
+		if ((size_t)n < sz || order == PROCFS_MAX_ORDER) break;
+		buddy_free(phys, order);
 	}
 
 	/* serve from pos */
@@ -995,12 +1013,12 @@ static ssize_t procfs_file_read(vfs_file_t *f, void *buf, size_t len)
 	if (f->pos < (off_t)n) {
 		size_t avail = (size_t)(n - f->pos);
 		if (len > avail) len = avail;
-		if (copy_fop_to_user(buf, tmp + f->pos, len) != 0) { buddy_free(phys, 0); return -EFAULT; }
+		if (copy_fop_to_user(buf, tmp + f->pos, len) != 0) { buddy_free(phys, order); return -EFAULT; }
 		f->pos += (off_t)len;
 		ret = (ssize_t)len;
 	}
 
-	buddy_free(phys, 0);
+	buddy_free(phys, order);
 	return ret;
 }
 

@@ -51,6 +51,7 @@ void arch_halt(void)  { __asm__ volatile("hlt"); }
  * hint is taken only if the local timer survives there (ARAT) and CPUID lists the state. */
 static uint32_t mwait_hint;
 static int mwait_ok;
+static int mwait_usable;   /* MONITOR/MWAIT, ARAT and a C-state listed: deep idle may be chosen */
 
 void arch_idle_init(void)
 {
@@ -67,6 +68,7 @@ void arch_idle_init(void)
 		if ((d >> (n * 4)) & 0xF) {
 			mwait_hint = (uint32_t)(n - 1) << 4;
 			mwait_ok = 1;
+			mwait_usable = 1;
 			kprintf(KERN_INFO "cpu: idle by mwait, hint 0x%x\n", mwait_hint);
 			return;
 		}
@@ -78,6 +80,9 @@ int arch_idle_get(void) { return mwait_ok ? (int)(mwait_hint >> 4) + 1 : 0; }
 int arch_idle_set(int n)
 {
 	if (n < 0 || n > 8) return -22;
+	/* deep idle only where arch_idle_init found MWAIT usable: on a CPU without
+	 * it (a VM, a Core 2 without ARAT) the instruction would fault in idle */
+	if (n > 0 && !mwait_usable) return -22;
 	mwait_ok = n > 0;
 	mwait_hint = n > 0 ? (uint32_t)(n - 1) << 4 : 0;
 	return 0;
@@ -350,6 +355,115 @@ unsigned long arch_copy_user(void *dst, const void *src, unsigned long n)
 	return n;
 }
 
+/* CPUID feature bits under Linux's /proc/cpuinfo names (arch/x86 cpufeatures);
+ * NULL: not printed. One table per (leaf, subleaf, register). */
+static const char *const cpuflag_1_edx[32] = {
+	"fpu", "vme", "de", "pse", "tsc", "msr", "pae", "mce", "cx8", "apic", 0, "sep",
+	"mtrr", "pge", "mca", "cmov", "pat", "pse36", "pn", "clflush", 0, "dts", "acpi",
+	"mmx", "fxsr", "sse", "sse2", "ss", "ht", "tm", "ia64", "pbe" };
+static const char *const cpuflag_1_ecx[32] = {
+	"pni", "pclmulqdq", "dtes64", "monitor", "ds_cpl", "vmx", "smx", "est", "tm2",
+	"ssse3", "cid", "sdbg", "fma", "cx16", "xtpr", "pdcm", 0, "pcid", "dca", "sse4_1",
+	"sse4_2", "x2apic", "movbe", "popcnt", "tsc_deadline_timer", "aes", "xsave", 0,
+	"avx", "f16c", "rdrand", "hypervisor" };
+static const char *const cpuflag_x1_edx[32] = {
+	[11] = "syscall", [20] = "nx", [22] = "mmxext", [25] = "fxsr_opt", [26] = "pdpe1gb",
+	[27] = "rdtscp", [29] = "lm", [30] = "3dnowext", [31] = "3dnow" };
+static const char *const cpuflag_x1_ecx[32] = {
+	"lahf_lm", "cmp_legacy", "svm", "extapic", "cr8_legacy", "abm", "sse4a",
+	"misalignsse", "3dnowprefetch", "osvw", "ibs", "xop", "skinit", "wdt", 0, "lwp",
+	"fma4", "tce", 0, "nodeid_msr", 0, "tbm", "topoext", "perfctr_core", "perfctr_nb",
+	0, "bpext", "ptsc", "perfctr_llc", "mwaitx" };
+static const char *const cpuflag_6_eax[32] = {
+	"dtherm", "ida", "arat", 0, "pln", 0, "pts", "hwp", "hwp_notify", "hwp_act_window",
+	"hwp_epp", "hwp_pkg_req" };
+static const char *const cpuflag_7_ebx[32] = {
+	"fsgsbase", "tsc_adjust", "sgx", "bmi1", "hle", "avx2", 0, "smep", "bmi2", "erms",
+	"invpcid", "rtm", "cqm", 0, "mpx", "rdt_a", "avx512f", "avx512dq", "rdseed", "adx",
+	"smap", "avx512ifma", 0, "clflushopt", "clwb", "intel_pt", "avx512pf", "avx512er",
+	"avx512cd", "sha_ni", "avx512bw", "avx512vl" };
+static const char *const cpuflag_7_ecx[32] = {
+	[1] = "avx512vbmi", [2] = "umip", [3] = "pku", [4] = "ospke", [5] = "waitpkg",
+	[6] = "avx512_vbmi2", [8] = "gfni", [9] = "vaes", [10] = "vpclmulqdq",
+	[11] = "avx512_vnni", [12] = "avx512_bitalg", [14] = "avx512_vpopcntdq",
+	[16] = "la57", [22] = "rdpid", [25] = "cldemote", [27] = "movdiri", [28] = "movdir64b" };
+static const char *const cpuflag_7_edx[32] = {
+	[4] = "fsrm", [10] = "md_clear", [14] = "serialize", [28] = "flush_l1d",
+	[29] = "arch_capabilities" };
+static const char *const cpuflag_d1_eax[32] = { "xsaveopt", "xsavec", "xgetbv1", "xsaves" };
+
+/* A flag whose state the OS must enable is shown only when it is: the AVX
+ * family needs YMM in XCR0, AVX-512 its three ZMM components (Ranix enables
+ * x87|SSE|AVX only, so AVX-512 stays hidden, as on Linux with it off). */
+static int cpuflag_usable(const char *n, uint64_t xcr0)
+{
+	if (!strncmp(n, "avx512", 6)) return (xcr0 & 0xE6) == 0xE6;
+	if (!strcmp(n, "avx") || !strcmp(n, "avx2") || !strcmp(n, "fma") || !strcmp(n, "f16c") ||
+	    !strcmp(n, "vaes") || !strcmp(n, "vpclmulqdq")) return (xcr0 & 6) == 6;
+	return 1;
+}
+
+static void cpuflag_put(arch_text_t *t, const char *const *names, uint32_t bits, uint64_t xcr0)
+{
+	for (int i = 0; i < 32; i++)
+		if ((bits >> i & 1) && names[i] && cpuflag_usable(names[i], xcr0)) {
+			t->str(t->c, " ");
+			t->str(t->c, names[i]);
+		}
+}
+
+static void cpuid_sub(uint32_t leaf, uint32_t sub, uint32_t r[4])
+{
+	__asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(leaf), "c"(sub));
+}
+
+/* "cpuid level" .. "flags" and the address lines after bogomips, as Linux */
+static void cpuinfo_features(arch_text_t *t, int tail)
+{
+	uint32_t r[4], max, maxx, one[4];
+	cpuid_sub(0, 0, r); max = r[0];
+	cpuid_sub(0x80000000, 0, r); maxx = r[0];
+	cpuid_sub(1, 0, one);
+	if (tail) {
+		t->str(t->c, "clflush size\t: "); t->u64(t->c, ((one[1] >> 8) & 0xff) * 8);
+		t->str(t->c, "\ncache_alignment\t: "); t->u64(t->c, ((one[1] >> 8) & 0xff) * 8);
+		t->str(t->c, "\n");
+		if (maxx >= 0x80000008) {
+			cpuid_sub(0x80000008, 0, r);
+			t->str(t->c, "address sizes\t: "); t->u64(t->c, r[0] & 0xff);
+			t->str(t->c, " bits physical, "); t->u64(t->c, (r[0] >> 8) & 0xff);
+			t->str(t->c, " bits virtual\n");
+		}
+		t->str(t->c, "power management:\n\n");
+		return;
+	}
+	uint64_t xcr0 = 0;
+	if (one[2] & (1u << 27)) {
+		uint32_t lo, hi;
+		__asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+		xcr0 = ((uint64_t)hi << 32) | lo;
+	}
+	t->str(t->c, "fpu\t\t: yes\nfpu_exception\t: yes\ncpuid level\t: ");
+	t->u64(t->c, max);
+	t->str(t->c, "\nwp\t\t: yes\nflags\t\t:");
+	cpuflag_put(t, cpuflag_1_edx, one[3], xcr0);
+	cpuflag_put(t, cpuflag_1_ecx, one[2], xcr0);
+	if (maxx >= 0x80000001) {
+		cpuid_sub(0x80000001, 0, r);
+		cpuflag_put(t, cpuflag_x1_edx, r[3], xcr0);
+		cpuflag_put(t, cpuflag_x1_ecx, r[2], xcr0);
+	}
+	if (max >= 6) { cpuid_sub(6, 0, r); cpuflag_put(t, cpuflag_6_eax, r[0], xcr0); }
+	if (max >= 7) {
+		cpuid_sub(7, 0, r);
+		cpuflag_put(t, cpuflag_7_ebx, r[1], xcr0);
+		cpuflag_put(t, cpuflag_7_ecx, r[2], xcr0);
+		cpuflag_put(t, cpuflag_7_edx, r[3], xcr0);
+	}
+	if (max >= 0xd) { cpuid_sub(0xd, 1, r); cpuflag_put(t, cpuflag_d1_eax, r[0], xcr0); }
+	t->str(t->c, "\n");
+}
+
 /* /proc/cpuinfo after "processor": what CPUID says, Linux's x86 field names */
 void arch_cpuinfo(arch_text_t *t, int cpu)
 {
@@ -383,7 +497,9 @@ void arch_cpuinfo(arch_text_t *t, int cpu)
 	}
 	t->str(t->c, "cpu MHz\t\t: 1000.000\n");
 	t->str(t->c, "cache size\t: 4096 KB\n");
-	t->str(t->c, "bogomips\t: 2000.00\n\n");
+	cpuinfo_features(t, 0);
+	t->str(t->c, "bogomips\t: 2000.00\n");
+	cpuinfo_features(t, 1);
 }
 
 /* arch_prctl(2): the FS and GS bases a thread's TLS sits on */
