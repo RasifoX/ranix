@@ -9,7 +9,7 @@
  * TIMEOUT and reloads; the second, with no TCO_RLD write in between, resets the
  * platform unless NO_REBOOT is set. So one full countdown is 2 * TCO_TMR ticks.
  *
- * Two chipset families are handled. They differ only in where the registers are:
+ * Two layouts are handled (ICH7 shares ICH9's). They differ only in where the registers are:
  *
  *                  TCO I/O base             NO_REBOOT
  *   ICH9 (q35)     LPC PMBASE + 0x60        RCBA + 0x3410 (GCS) bit 5
@@ -158,10 +158,23 @@ static int probe_spt(uint16_t did)
 	return 0;
 }
 
-/* ICH9: q35 in QEMU. TCO sits inside the ACPI PM block. */
+/* LPC bridges with the ICH9 layout (TCO v2): ICH9 itself (q35 in QEMU) and
+ * ICH7, whose datasheet places PMBASE (0x40), ACPI_CNTL (0x44), RCBA (0xF0) and
+ * GCS.NO_REBOOT (RCBA + 0x3410 bit 5) the same way (G31 desktop: 0x27B8). */
+static int ich9_layout(uint16_t did)
+{
+	if (did >= 0x2910 && did <= 0x291F) return 1;          /* ICH9 */
+	switch (did) {
+	case 0x27B8: case 0x27B9: case 0x27BD: case 0x27B0: case 0x27BC:   /* ICH7, -M, -DH, DH, NM10 */
+		return 1;
+	}
+	return 0;
+}
+
+/* ICH9 and ICH7: TCO sits inside the ACPI PM block. */
 static int probe_ich9(uint16_t did)
 {
-	if (did < 0x2910 || did > 0x291F)
+	if (!ich9_layout(did))
 		return -1;
 
 	uint32_t pmb  = pci_read32(0, PCH_DEV, LPC_FN, LPC_PMBASE);
