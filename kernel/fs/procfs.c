@@ -346,10 +346,12 @@ static int fill_proc_status(char *buf, size_t sz, int pid)
 	pb_u64(&b, p->egid); pb_char(&b, '\t');
 	pb_u64(&b, p->sgid); pb_char(&b, '\t');
 	pb_u64(&b, task_fsgid(p)); pb_char(&b, '\n');
+	/* each group followed by a space, as Linux prints it (crashpad's parser
+	 * insists: "format error: unrecognized Groups format") */
 	pb_str(&b, "Groups:\t");
 	for (int _i = 0; _i < p->ngroups; _i++) {
-		if (_i) pb_char(&b, ' ');
 		pb_u64(&b, p->groups[_i]);
+		pb_char(&b, ' ');
 	}
 	pb_char(&b, '\n');
 	uint64_t vm_kb = proc_vm_bytes(p) / 1024;
