@@ -140,6 +140,7 @@ typedef struct net_namespace {
     unix_bind_t   unix_reg[UNIX_REG_MAX];
     struct net_namespace *dying_next; /* net_ns_put to net_poll */
     struct user_namespace *owner;     /* its creator's user ns: whose CAP_NET_ADMIN counts (NULL: init) */
+    int           ip_forward;         /* net.ipv4.ip_forward: route packets not for this machine */
 } net_namespace_t;
 
 extern net_namespace_t init_net_ns;
@@ -155,6 +156,7 @@ void net_register(netdev_t *dev);
 netdev_t *net_dev(int idx);          /* idx-th device in the current namespace */
 netdev_t *net_dev_in(net_namespace_t *ns, int idx);
 netdev_t *net_dev_by_ip(uint32_t ip);
+netdev_t *net_dev_by_ip_in(net_namespace_t *ns, uint32_t ip);
 int       net_ifindex(const netdev_t *dev);   /* 1-based, within its namespace */
 int       net_set_admin_up(netdev_t *dev, int up);   /* root's link up/down */
 netdev_t *net_default_dev(void);     /* real NIC if present, else loopback */

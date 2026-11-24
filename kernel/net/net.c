@@ -248,6 +248,15 @@ int net_ifindex(const netdev_t *dev)
     return 0;
 }
 
+/* the device of namespace ns that has address ip: a router's own addresses on
+ * its other links are its, not to be forwarded */
+netdev_t *net_dev_by_ip_in(net_namespace_t *ns, uint32_t ip)
+{
+    for (int i = 0; i < ndevs; i++)
+        if (devs[i]->net_ns == ns && devs[i]->ip == ip) return devs[i];
+    return NULL;
+}
+
 netdev_t *net_dev_by_ip(uint32_t ip)
 {
     net_namespace_t *ns = current_net_ns();

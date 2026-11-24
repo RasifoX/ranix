@@ -28,4 +28,9 @@ void ip_rx(netdev_t *dev, skb_t *skb);
 /* Prepend IP header and send. skb->data/len = payload on entry. */
 int  ip_tx(netdev_t *dev, skb_t *skb, uint32_t dst, uint8_t proto);
 
+/* routing (net.ipv4.ip_forward): a packet not for this machine, its IP header
+ * at skb->data; and ICMP errors about a packet, to its source */
+void ip_forward(netdev_t *in, skb_t *skb);
+void icmp_send_error(netdev_t *in, const ip_hdr_t *iph, uint32_t len, uint8_t type, uint8_t code, uint16_t mtu);
+
 #endif

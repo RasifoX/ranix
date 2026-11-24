@@ -2447,6 +2447,7 @@ static long sys_setsockopt(int fd, int lv, int opt, const void *val, uint32_t le
 		char line[160];
 		if (!val || len == 0 || len >= sizeof(line)) return -EINVAL;
 		if (copy_from_user(line, val, len) != 0) return -EFAULT;
+		if (len > 4 && !memcmp(line, "nat ", 4)) return nat_ctl_line(line, len);   /* masquerade */
 		return nf_ctl_set(line, len);
 	}
 

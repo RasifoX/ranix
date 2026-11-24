@@ -624,6 +624,7 @@ typedef struct {
 #define PROC_F_SYS_OSTYPE        26
 #define PROC_F_SYS_PRINTK        106   /* console, default, minimum, boot-time default levels */
 #define PROC_F_SYS_INOTIFY_FIRST 107   /* 107..109: /proc/sys/fs/inotify/max_{user_instances,user_watches,queued_events} */
+#define PROC_F_SYS_IP_FORWARD     110   /* /proc/sys/net/ipv4/ip_forward, per network namespace */
 #define PROC_F_SYS_DOMAINNAME    32
 #define PROC_F_SYS_OVERCOMMIT    33
 #define PROC_F_SYS_NGROUPS_MAX   34
@@ -892,6 +893,7 @@ static int fill_sysctl(char *tmp, size_t sz, int type)
 	case PROC_F_SYS_THREADS_MAX:  { pb_t b = {tmp,sz}; pb_str(&b,"32768\n"); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_FILE_MAX:     { pb_t b = {tmp,sz}; pb_str(&b,"65536\n"); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_SOMAXCONN:    { pb_t b = {tmp,sz}; pb_str(&b,"128\n"); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_IP_FORWARD:   { pb_t b = {tmp,sz}; pb_str(&b, current_net_ns()->ip_forward ? "1\n" : "0\n"); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_RMEM_DEFAULT: { pb_t b = {tmp,sz}; pb_str(&b,"212992\n"); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_WMEM_DEFAULT: { pb_t b = {tmp,sz}; pb_str(&b,"212992\n"); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_RMEM_MAX:     { pb_t b = {tmp,sz}; pb_str(&b,"134217728\n"); n=(int)(sz-b.rem); } break;
@@ -1081,6 +1083,18 @@ static ssize_t printk_sysctl_write(const void *buf, size_t len)
 	return (ssize_t)len;
 }
 
+/* net.ipv4.ip_forward: 0 or 1, this network namespace's, CAP_NET_ADMIN */
+static ssize_t sysctl_write_ip_forward(const void *buf, size_t len)
+{
+	process_t *c = task_current();
+	if (c && !capable_task(c, CAP_NET_ADMIN)) return -EPERM;
+	char v;
+	if (!len || copy_fop_from_user(&v, buf, 1) != 0) return len ? -EFAULT : -EINVAL;
+	if (v != '0' && v != '1') return -EINVAL;
+	current_net_ns()->ip_forward = v == '1';
+	return (ssize_t)len;
+}
+
 /* fs.inotify.*: a positive int, CAP_SYS_ADMIN, as on Linux */
 static ssize_t sysctl_write_inotify(int type, const void *buf, size_t len)
 {
@@ -1172,6 +1186,7 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 	}
 	if (pr->type >= PROC_F_SYS_INOTIFY_FIRST && pr->type <= PROC_F_SYS_INOTIFY_FIRST + 2)
 		return sysctl_write_inotify(pr->type, buf, len);
+	if (pr->type == PROC_F_SYS_IP_FORWARD) return sysctl_write_ip_forward(buf, len);
 	if (pr->type == PROC_F_SYS_PIPE_MAX) {
 		process_t *c = task_current();
 		if (c && c->euid != 0 && !capable_task(c, CAP_SYS_RESOURCE)) return -EPERM;
@@ -3248,6 +3263,7 @@ static vfs_inode_t *procfs_sysfile_inode(int type)
 	           type == PROC_F_SYS_PRINTK ||
 	           type == PROC_F_SYS_PIPE_MAX ||
 	           (type >= PROC_F_SYS_INOTIFY_FIRST && type <= PROC_F_SYS_INOTIFY_FIRST + 2) ||
+	           type == PROC_F_SYS_IP_FORWARD ||
 	           type == PROC_F_SYS_SUID_DUMPABLE ||
 	           type == PROC_F_SYS_CORE_PATTERN ||
 	           type == PROC_F_SYS_SWAPPINESS ||
@@ -3333,20 +3349,50 @@ static vfs_inode_t *procfs_sysnetcoredir_inode(void)
 	return &d;
 }
 
+/* /proc/sys/net/ipv4: ip_forward */
+static vfs_inode_t *procfs_sysnetipv4dir_lookup(vfs_inode_t *dir, const char *name)
+{
+	(void)dir;
+	return strcmp(name, "ip_forward") == 0 ? procfs_sysfile_inode(PROC_F_SYS_IP_FORWARD) : NULL;
+}
+static int procfs_sysnetipv4dir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	(void)dir;
+	if (idx != 0) return -1;
+	out->ino = proc_file_ino(-1, PROC_F_SYS_IP_FORWARD); out->mode = S_IFREG | 0644; out->next_off = 1;
+	memcpy(out->name, "ip_forward", 11);
+	return 0;
+}
+static vfs_iops_t procfs_sysnetipv4dir_iops = {
+	.lookup  = procfs_sysnetipv4dir_lookup,
+	.readdir = procfs_sysnetipv4dir_readdir,
+	.stat    = procfs_syssubdir_stat,
+};
+static vfs_inode_t *procfs_sysnetipv4dir_inode(void)
+{
+	static vfs_inode_t d; static int init = 0;
+	if (!init) {
+		memset(&d, 0, sizeof(d)); d.ino = 0xa220; d.mode = S_IFDIR | 0555;
+		d.nlink = 2; d.refcount = 1; d.iops = &procfs_sysnetipv4dir_iops;
+		d.fops = &procfs_dir_fops; d.cached = 1; init = 1;
+	}
+	return &d;
+}
+
 /* /proc/sys/net — contains core/ */
 static vfs_inode_t *procfs_sysnetdir_lookup(vfs_inode_t *dir, const char *name)
 {
 	(void)dir;
 	if (strcmp(name, "core") == 0) return procfs_sysnetcoredir_inode();
+	if (strcmp(name, "ipv4") == 0) return procfs_sysnetipv4dir_inode();
 	return NULL;
 }
 static int procfs_sysnetdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	(void)dir;
-	if (idx != 0) return -1;
-	out->ino = 0xa210; out->mode = S_IFDIR | 0555; out->next_off = 1;
-	out->name[0] = 'c'; out->name[1] = 'o'; out->name[2] = 'r';
-	out->name[3] = 'e'; out->name[4] = '\0';
+	if (idx > 1) return -1;
+	out->ino = idx ? 0xa220 : 0xa210; out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+	memcpy(out->name, idx ? "ipv4" : "core", 5);
 	return 0;
 }
 static vfs_iops_t procfs_sysnetdir_iops = {

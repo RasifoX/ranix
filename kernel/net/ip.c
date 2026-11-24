@@ -10,6 +10,7 @@
 #include <kernel/net/tcp.h>
 #include <kernel/net/netfilter.h>
 #include <kernel/net/route.h>
+#include <kernel/net/nat.h>
 #include <kernel/lib/string.h>
 #include <kernel/mm/heap.h>
 #include <kernel/sync.h>
@@ -20,6 +21,7 @@
 int net_drop_hit(void);
 
 #define IP_MTU       1500
+#define IP_DF        0x4000   /* don't fragment */
 #define IP_MF        0x2000   /* more fragments */
 #define IP_OFFMASK   0x1fff   /* fragment offset, in 8-byte units */
 
@@ -147,15 +149,27 @@ void ip_rx(netdev_t *dev, skb_t *skb)
         skb->len = tot;
     }
 
+    /* an answer to a masqueraded flow: back to the inside host it belongs to */
+    if (!skb->looped && dev->net_ns && dev->net_ns->ip_forward && nat_in(dev, skb)) {
+        ip_forward(dev, skb);
+        return;
+    }
     uint32_t dst = ntohl(iph->dst);
     if (dst != dev->ip && dst != 0xffffffff && dst != (dev->ip | ~dev->mask) &&
-        (dst >> 24) != 127)   /* 127/8 = loopback, looped back by ip_tx */
-    { skb_free(skb); return; }  /* not for us */
-    /* martians: no packet comes from 0.0.0.0 (our own DHCP reads its replies
-     * before this), and 127/8 only ever comes back from this machine */
+        (dst >> 24) != 127) {   /* 127/8 = loopback, looped back by ip_tx */
+        if (!skb->looped && dev->net_ns && dev->net_ns->ip_forward && !net_dev_by_ip_in(dev->net_ns, dst)) {
+            ip_forward(dev, skb);   /* a router: on to where the table says */
+            return;
+        }
+        skb_free(skb); return;  /* not for us */
+    }
+    /* martians, as Linux's ip_route_input_slow: 0.0.0.0 is a source only for
+     * a host that has no address yet, so only to the limited broadcast (a DHCP
+     * DISCOVER to a server here); 127/8 only ever comes back from this machine */
     {
         uint32_t src = ntohl(iph->src);
-        if (!src || (!skb->looped && ((src >> 24) == 127 || (dst >> 24) == 127)))
+        if ((!src && dst != 0xffffffff) ||
+            (!skb->looped && ((src >> 24) == 127 || (dst >> 24) == 127)))
         { skb_free(skb); return; }
     }
 
@@ -214,6 +228,96 @@ static int ip_xmit(netdev_t *dev, skb_t *skb, uint32_t dst_ip)
     memcpy(eh->src, dev->mac, 6);
     eh->type = htons(ETH_P_IP);
     return netdev_tx(dev, skb);
+}
+
+static int ip_xmit(netdev_t *dev, skb_t *skb, uint32_t dst_ip);
+
+/* Cut a forwarded packet (header at pkt, hlen bytes, len in all) into
+ * fragments for out: its header on each, offsets and MF set, as RFC 791. */
+static void ip_forward_frag(netdev_t *out, const uint8_t *pkt, uint32_t hlen, uint32_t len, uint32_t dst)
+{
+    const ip_hdr_t *orig = (const ip_hdr_t *)pkt;
+    uint16_t fo = ntohs(orig->frag_off);
+    uint32_t base = (uint32_t)(fo & IP_OFFMASK) * 8, plen = len - hlen;
+    uint32_t maxdata = (netdev_mtu(out) - hlen) & ~7u;
+    for (uint32_t off = 0; off < plen; off += maxdata) {
+        uint32_t chunk = plen - off < maxdata ? plen - off : maxdata;
+        int more = off + chunk < plen || (fo & IP_MF);
+        skb_t *f = skb_alloc();
+        if (!f) return;
+        memcpy(f->data, pkt, hlen);
+        memcpy(f->data + hlen, pkt + hlen + off, chunk);
+        f->len = (uint16_t)(hlen + chunk);
+        ip_hdr_t *h = (ip_hdr_t *)f->data;
+        h->tot_len  = htons((uint16_t)(hlen + chunk));
+        h->frag_off = htons((uint16_t)(((base + off) / 8) | (more ? IP_MF : 0)));
+        h->checksum = 0;
+        h->checksum = inet_cksum(h, hlen);
+        ip_xmit(out, f, dst);
+    }
+}
+
+/* ICMP error about the IPv4 packet at iph (RFC 792): type, code and, for
+ * "fragmentation needed", the next hop's MTU; the offending header and the
+ * first 8 bytes of its data go back to its source. Never about an ICMP
+ * error, a broadcast, or a fragment past the first. */
+void icmp_send_error(netdev_t *in, const ip_hdr_t *iph, uint32_t len, uint8_t type, uint8_t code, uint16_t mtu)
+{
+    uint8_t ihl = (iph->ver_ihl & 0x0f) * 4;
+    uint32_t src = ntohl(iph->src);
+    if (!src || src == 0xffffffffu || (ntohs(iph->frag_off) & IP_OFFMASK)) return;
+    if (iph->proto == IP_PROTO_ICMP && len > ihl) {
+        uint8_t t = ((const uint8_t *)iph)[ihl];
+        if (t != ICMP_ECHO_REQUEST && t != ICMP_ECHO_REPLY) return;
+    }
+    uint32_t quote = ihl + 8 < len ? ihl + 8u : len;
+    skb_t *skb = skb_alloc();
+    if (!skb) return;
+    icmp_hdr_t *h = (icmp_hdr_t *)skb->data;
+    memset(h, 0, sizeof *h);
+    h->type = type;
+    h->code = code;
+    if (mtu) h->seq = htons(mtu);
+    memcpy(skb->data + sizeof *h, iph, quote);
+    skb->len = (uint16_t)(sizeof *h + quote);
+    h->checksum = inet_cksum(skb->data, skb->len);
+    ip_tx(in, skb, src, IP_PROTO_ICMP);
+}
+
+/* A packet for someone else, net.ipv4.ip_forward on (RFC 1812 5.2/5.3): out
+ * through the device the routing table picks, its TTL one less. TTL spent:
+ * ICMP time exceeded. No route: net unreachable. Larger than the next link
+ * with DF: fragmentation needed and that link's MTU (PMTU discovery);
+ * without DF it is cut into fragments. skb->data is the IP header. */
+void ip_forward(netdev_t *in, skb_t *skb)
+{
+    ip_hdr_t *iph = (ip_hdr_t *)skb->data;
+    uint32_t dst = ntohl(iph->dst), nexthop;
+    if (iph->ttl <= 1) {
+        icmp_send_error(in, iph, skb->len, 11, 0, 0);
+        skb_free(skb); return;
+    }
+    netdev_t *out = route4_lookup(in->net_ns, dst, NULL, &nexthop);
+    if (!out || out == &in->net_ns->lo) {
+        icmp_send_error(in, iph, skb->len, 3, 0, 0);
+        skb_free(skb); return;
+    }
+    if (nat_out(out, skb) < 0) { skb_free(skb); return; }   /* masquerade: no room in the map */
+    if (skb->len > netdev_mtu(out)) {
+        if (ntohs(iph->frag_off) & IP_DF) {
+            icmp_send_error(in, iph, skb->len, 3, 4, (uint16_t)netdev_mtu(out));
+            skb_free(skb); return;
+        }
+        uint8_t ihl = (iph->ver_ihl & 0x0f) * 4;
+        iph->ttl--;
+        ip_forward_frag(out, skb->data, ihl, skb->len, nexthop);
+        skb_free(skb); return;
+    }
+    iph->ttl--;
+    iph->checksum = 0;
+    iph->checksum = inet_cksum(iph, (iph->ver_ihl & 0x0f) * 4u);
+    (void)nexthop;
+    ip_xmit(out, skb, dst);
 }
 
 /* Split a payload larger than the MTU into IP fragments. */
