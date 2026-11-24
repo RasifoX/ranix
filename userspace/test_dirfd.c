@@ -227,7 +227,11 @@ static int t_no_escape_proc(void)
 		while ((e = readdir(d))) {
 			if (e->d_name[0] == '.' || (k == 1 && atoi(e->d_name) == dirfd(d))) continue;
 			snprintf(p, sizeof p, "%s/%s", dirs[k], e->d_name);
-			int fd = open(p, O_RDONLY | O_NONBLOCK);
+			/* a pipe has no place in any tree: our own reopens, as on Linux
+			 * (bash's <(...)); what must not open is a file outside the root */
+			struct stat ps;
+			int own_pipe = k == 1 && stat(p, &ps) == 0 && S_ISFIFO(ps.st_mode);
+			int fd = own_pipe ? -1 : open(p, O_RDONLY | O_NONBLOCK);
 			snprintf(m, sizeof m, "%s: opened through it", p);
 			if (fd >= 0) return fail(m);
 			snprintf(m, sizeof m, "%s: chmod through it", p);

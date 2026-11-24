@@ -252,8 +252,9 @@ static int pipe_close(vfs_file_t *file)
     file->inode = NULL;
     uint64_t f = spin_lock_irq(&pipe->lock);
 
-    if ((file->flags & 3) == O_RDONLY) { if (--pipe->readers == 0) pipe->out_gen++; }
-    else                               { if (--pipe->writers == 0) pipe->in_gen++; }
+    int acc = file->flags & 3;           /* O_RDWR: a reopened end counts as both */
+    if (acc != O_WRONLY && pipe->readers > 0) { if (--pipe->readers == 0) pipe->out_gen++; }
+    if (acc != O_RDONLY && pipe->writers > 0) { if (--pipe->writers == 0) pipe->in_gen++; }
     if (pipe->async_rd == file) pipe->async_rd = NULL;
 
     wake_up(&pipe->rd_wait);
@@ -314,8 +315,29 @@ static int pipe_ioctl(vfs_file_t *file, uint32_t cmd, uint64_t arg)
     return copy_to_user((void *)(uintptr_t)arg, &avail, sizeof(avail)) ? -14 : 0;
 }
 
+static vfs_fops_t pipe_fops;
+/* open("/proc/self/fd/N") of a pipe end: one more reader, writer or both, as
+ * on Linux (bash's <(...) hands out /dev/fd/63). The pipe is open already, so
+ * nothing waits; pipe_close takes the count back. */
+static int pipe_open_again(vfs_inode_t *in, vfs_file_t *file, int flags)
+{
+    pipe_t *pipe = (pipe_t *)in->priv;
+    int acc = flags & 3;
+    uint64_t f = spin_lock_irq(&pipe->lock);
+    if (pipe->readers == 0 && pipe->writers == 0) { spin_unlock_irq(&pipe->lock, f); return -ENXIO; }
+    if (acc != O_WRONLY) pipe->readers++;
+    if (acc != O_RDONLY) pipe->writers++;
+    spin_unlock_irq(&pipe->lock, f);
+    (void)file;
+    return 0;
+}
+
+/* an anonymous pipe: its inode is its own and goes with its last end */
+int vfs_is_anon_pipe(const vfs_inode_t *in) { return in && in->fops == &pipe_fops; }
+
 static vfs_fops_t pipe_fops = {
     .poll_keyed = 1,
+    .open  = pipe_open_again,
     .read  = pipe_read,
     .write = pipe_write,
     .close = pipe_close,

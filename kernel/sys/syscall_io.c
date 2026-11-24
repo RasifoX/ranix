@@ -869,7 +869,7 @@ static long sys_readv(int fd, const iovec_t *iov, int cnt)
 	return total;
 }
 
-static long proc_fd_reopen(const char *kp, int flags);
+static long proc_fd_reopen(const char *kp, int flags, int pipes_only);
 
 static long open_resolved(char *kpath, const char *path, int flags, mode_t mode);
 
@@ -915,15 +915,18 @@ static int reopen_check(vfs_file_t *of, int flags)
 /* /proc/self/fd/N opens the file itself, not a path to it: a memfd has none, an
  * unlinked file has none left. O_CREAT without O_EXCL comes here too (the VFS
  * makes nothing for a procfs fd link) and opens the file, as on Linux. */
-static long proc_fd_reopen(const char *kp, int flags)
+static long proc_fd_reopen(const char *kp, int flags, int pipes_only)
 {
 	const char *p = kp;
 	process_t *cur = task_current();
-	if (strncmp(p, "/proc/", 6) != 0) return -ENOENT;
-	p += 6;
-	if (strncmp(p, "self/fd/", 8) == 0) {
+	if (strncmp(p, "/dev/fd/", 8) == 0) {   /* the standard link to /proc/self/fd */
 		p += 8;
+	} else if (strncmp(p, "/proc/", 6) != 0) {
+		return -ENOENT;
+	} else if (strncmp(p + 6, "self/fd/", 8) == 0) {
+		p += 14;
 	} else {
+		p += 6;
 		long pid = 0;
 		while (*p >= '0' && *p <= '9') pid = pid * 10 + (*p++ - '0');
 		if (pid != task_vpid(cur) && pid != (long)cur->tgid) return -ENOENT;
@@ -937,7 +940,12 @@ static long proc_fd_reopen(const char *kp, int flags)
 	/* pinned: a sibling thread's close must not free it (and its inode) under us */
 	vfs_file_t *of = fget_raw(cur->fds, n);
 	if (!of) return -ENOENT;
-	if (!of->inode || !S_ISREG(of->inode->mode)) { fput(of); return -ENOENT; }
+	/* a file, or a pipe or FIFO: a new open of the same, as Linux */
+	if (!of->inode || !(S_ISREG(of->inode->mode) || S_ISFIFO(of->inode->mode))) { fput(of); return -ENOENT; }
+	/* after ENXIO only a pipe: that is the open naming no file of this tree (a
+	 * chroot's copy behind fd/N), and it stays refused */
+	if (pipes_only && !S_ISFIFO(of->inode->mode)) { fput(of); return -ENXIO; }
+	int anon = vfs_is_anon_pipe(of->inode);   /* frees its own inode: no open count on it */
 	int deny = reopen_check(of, flags);
 	if (deny) { fput(of); return deny; }
 	if (flags & O_TRUNC) {                  /* allowed above: the file itself is truncated */
@@ -959,15 +967,18 @@ static long proc_fd_reopen(const char *kp, int flags)
 	memcpy(f->path, of->path, sizeof(f->path));
 	f->bdev = of->bdev;
 	if (f->bdev) block_get(f->bdev);
-	atomic_fetch_add32((volatile uint32_t *)&f->inode->open_refs, 1);
-	fput(of);                            /* the new open holds the inode now */
+	if (!anon) atomic_fetch_add32((volatile uint32_t *)&f->inode->open_refs, 1);
+	vfs_file_t *keep = anon ? of : 0;    /* a pipe: its end held until the count is taken */
+	if (!anon) fput(of);                 /* the new open holds the inode now */
 	/* a new open of the file: its filesystem counts it as one, close uncounts it */
 	vfs_fops_t *ops = f->inode->fops;
 	int orc = ops && ops->open ? ops->open(f->inode, f, f->flags) : 0;
 	int fd = orc ? orc : fd_alloc(cur->fds, f);
+	if (keep) fput(keep);
 	if (fd < 0) {
+		vfs_inode_t *in = f->inode;          /* a pipe's close clears f->inode */
 		if (!orc && ops && ops->close) ops->close(f);
-		atomic_sub_fetch32((volatile uint32_t *)&f->inode->open_refs, 1);
+		if (!anon) atomic_sub_fetch32((volatile uint32_t *)&in->open_refs, 1);
 		if (f->bdev) block_put(f->bdev);
 		kfree(f);
 		return fd == -1 ? -12 : fd;
@@ -998,8 +1009,9 @@ static long open_resolved(char *kpath, const char *path, int flags, mode_t mode)
 		flags |= O_DIRECTORY;
 	}
 	long fd = vfs_open(kpath, flags, mode);
-	if (fd == -2 || fd == -1) {
-		long re = proc_fd_reopen(kpath, flags);
+	if (fd == -2 || fd == -1 || fd == -ENXIO) {   /* ENXIO: maybe the link names a pipe */
+		long re = proc_fd_reopen(kpath, flags, fd == -ENXIO);
+		if (fd == -ENXIO && re == -ENOENT) return fd;
 		if (re != -2) return re;
 	}
 	return fd;
