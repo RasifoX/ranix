@@ -217,6 +217,7 @@ typedef struct {
 #define SYS_ARCH_MOUNT             165
 #define SYS_ARCH_UMOUNT2           166
 #define SYS_ARCH_REBOOT            169
+#define SYS_ARCH_KEXEC_LOAD               246
 #define SYS_ARCH_SETHOSTNAME       170
 #define SYS_ARCH_GETTID            186
 #define SYS_ARCH_SETXATTR          188

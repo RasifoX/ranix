@@ -22,6 +22,9 @@ void arch_flush_icache_all(void);
 /* written instructions reach the I-cache: write D back, invalidate I */
 void arch_sync_icache(uintptr_t va, size_t len);
 void arch_clean_dcache(uintptr_t va, size_t len);
+/* kexec (arch/mips32/kexec.c): the stub's code, and the caches it must handle */
+extern char kexec_stub[], kexec_stub_end[];
+void mips_cache_geometry(uint32_t *dsize, uint32_t *dline, uint32_t *isize, uint32_t *iline);
 static inline void arch_dcache_wb_line(void *p) { arch_clean_dcache((uintptr_t)p, 1); }
 static inline void arch_dcache_wb_range(void *p, size_t len) { arch_clean_dcache((uintptr_t)p, len); }
 #define ARCH_ALIAS_MAP_OK  0

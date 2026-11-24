@@ -22,6 +22,7 @@
 #include <kernel/cmdline.h>
 #include <kernel/lib/string.h>
 #include <kernel/kprintf.h>
+#include <kernel/kexec.h>
 #include <asm/mmu.h>
 #include <asm/arch.h>
 #include <asm/cp0.h>
@@ -613,6 +614,15 @@ static void phy_scan(void)
 			}
 }
 
+/* before kexec: the DMA engine must stop writing the rings, which are the
+ * next kernel's memory */
+static void es_quiesce(void)
+{
+	ch_wr(RX_CH, CH_CFG, 0);
+	ch_wr(TX_CH, CH_CFG, 0);
+	wr32(DMA_BASE + DMA_CFG, 0);
+}
+
 void bcm63xx_enetsw_init(void)
 {
 	netdev_t *dev = &es_dev;
@@ -633,6 +643,7 @@ void bcm63xx_enetsw_init(void)
 	if (es.loop_port >= es.nports) es.loop_port = -1;
 	switch_setup();
 	es.tx_lock = (spinlock_t)SPINLOCK_INIT;
+	kexec_quiesce_register(es_quiesce);
 	if (dma_setup() < 0) {
 		kprintf(KERN_ERR "enetsw: out of memory for DMA rings\n");
 		return;

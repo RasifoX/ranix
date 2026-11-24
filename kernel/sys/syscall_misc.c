@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/kexec.h>
 #include <kernel/pid_namespace.h>
 #include <kernel/capabilities.h>
 #include <kernel/block.h>
@@ -1221,7 +1222,8 @@ static long sys_reboot(int magic1, int magic2, int cmd, void *arg)
 	 * the refusal names the claim even to an unprivileged caller (claims are public
 	 * in /dev/claim), and a test can prove the gate without the power to reboot. */
 	if ((uint32_t)magic1 == 0xfee1dead &&
-	    ((uint32_t)cmd == 0x01234567u || (uint32_t)cmd == 0xCDEF0123u || (uint32_t)cmd == 0x4321FEDCu) &&
+	    ((uint32_t)cmd == 0x01234567u || (uint32_t)cmd == 0xCDEF0123u || (uint32_t)cmd == 0x4321FEDCu ||
+	     (uint32_t)cmd == LINUX_REBOOT_CMD_KEXEC) &&
 	    current_pid_ns() == &init_pid_ns) {
 		process_t *me = task_current();
 		if (me->tgid != 1 && claim_reboot_check(me)) return -EBUSY;
@@ -1246,6 +1248,11 @@ static long sys_reboot(int magic1, int magic2, int cmd, void *arg)
 			return 0;
 		}
 	}
+	/* KEXEC: the loaded kernel instead of the firmware. Refused before
+	 * anything is shut when nothing is loaded or the arch cannot. */
+	int kexec = (uint32_t)cmd == LINUX_REBOOT_CMD_KEXEC;
+	if (kexec && !kexec_loaded()) return -EINVAL;
+	if (kexec && !arch_kexec_supported()) return -ENOSYS;
 #if IS_ENABLED(CONFIG_FS_EXT2)
 	ext2_sync_all();
 #endif
@@ -1253,12 +1260,13 @@ static long sys_reboot(int magic1, int magic2, int cmd, void *arg)
 	 * so it must not fall through to a reset. */
 	if (cmd == 0 || (uint32_t)cmd == 0x89ABCDEFu) return 0;
 	if ((uint32_t)cmd != 0x01234567u && (uint32_t)cmd != 0xCDEF0123u &&
-	    (uint32_t)cmd != 0x4321FEDCu) return -EINVAL;
+	    (uint32_t)cmd != 0x4321FEDCu && !kexec) return -EINVAL;
 #if IS_ENABLED(CONFIG_FS_EXT2)
 	ext2_shutdown_all();   /* only now: the commands above leave the system running */
 #endif
 	block_flush_all();
 	kprintf(KERN_INFO "reboot: system going down\n");
+	if (kexec) return kexec_execute();
 	if ((uint32_t)cmd != 0x01234567u) /* HALT, POWER_OFF */
 		board_poweroff();
 	board_reset();

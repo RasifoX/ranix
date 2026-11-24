@@ -140,6 +140,12 @@ static void cache_geometry(void)
 	        mips_cache_aliases ? ", aliasing" : "");
 }
 
+/* for code that must handle the caches itself (kexec's last stub) */
+void mips_cache_geometry(uint32_t *dsize, uint32_t *dline, uint32_t *isize, uint32_t *iline)
+{
+	*dsize = d_size; *dline = d_line; *isize = i_size; *iline = i_line;
+}
+
 static void dcache_wbinv_all(void)
 {
 	for (uintptr_t a = 0x80000000u; a < 0x80000000u + d_size; a += d_line)

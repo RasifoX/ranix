@@ -111,6 +111,7 @@ void mips_syscall_ret(arch_context_t *ctx, long v);
 #define SYS_ARCH_READLINK                   4085
 #define SYS_ARCH_SWAPON                     4087
 #define SYS_ARCH_REBOOT                     4088
+#define SYS_ARCH_KEXEC_LOAD               4311
 #define SYS_ARCH_MUNMAP                     4091
 #define SYS_ARCH_FCHMOD                     4094
 #define SYS_ARCH_FCHOWN                     4095

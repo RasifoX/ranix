@@ -173,10 +173,12 @@ else ifeq ($(ARCH),mips32)
         arch/mips32/smp.c \
         arch/mips32/ptrace.c \
         arch/mips32/signal.c \
+        arch/mips32/kexec.c \
         $(MACH_DIR)/board.c
     SRCS_ARCH_ASM = \
         arch/mips32/boot.S \
-        arch/mips32/exceptions_asm.S
+        arch/mips32/exceptions_asm.S \
+        arch/mips32/kexec_stub.S
     SRCS_DRIVERS = \
         $(MIPS_UART) \
         drivers/irqchip/mips-cpu/mips_cpu.c

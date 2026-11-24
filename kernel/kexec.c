@@ -1,0 +1,162 @@
+/*
+ * SPDX-FileCopyrightText: 2026 RasifoX
+ * SPDX-License-Identifier: EUPL-1.2
+ */
+/* kexec: load another kernel's segments now, start it on reboot(KEXEC).
+ *
+ * kexec_load(entry, nr, segments, 0) copies each segment (Linux's struct
+ * kexec_segment: buf, bufsz, mem, memsz) into pages of its own, zero past
+ * bufsz. None of those pages lies inside any segment's destination, so the
+ * arch can copy them into place in any order once this kernel is gone. nr 0
+ * unloads. Root (CAP_SYS_BOOT) only; flags other than 0 are refused.
+ *
+ * reboot(LINUX_REBOOT_CMD_KEXEC) syncs the filesystems as a reboot does, runs
+ * the quiesce hooks (DMA stopped) with IRQs off and hands the image to
+ * arch_kexec_jump. An arch that cannot says so before anything is shut. */
+#include <kernel/kexec.h>
+#include <kernel/proc.h>
+#include <kernel/capabilities.h>
+#include <kernel/errno.h>
+#include <kernel/hal.h>
+#include <kernel/irq.h>
+#include <kernel/kprintf.h>
+#include <kernel/sync.h>
+#include <kernel/mm/buddy.h>
+#include <kernel/mm/heap.h>
+#include <kernel/mm/mmu.h>
+#include <kernel/lib/string.h>
+
+typedef struct {                 /* Linux's struct kexec_segment, native widths */
+	const void *buf;
+	size_t      bufsz;
+	uintptr_t   mem;
+	size_t      memsz;
+} kexec_user_seg_t;
+
+static kexec_image_t g_img;
+static int g_loaded;
+static mutex_t g_lock = MUTEX_INIT;
+
+#define KEXEC_MAX_QUIESCE 8
+static void (*g_quiesce[KEXEC_MAX_QUIESCE])(void);
+static int g_nquiesce;
+
+void kexec_quiesce_register(void (*fn)(void))
+{
+	if (g_nquiesce < KEXEC_MAX_QUIESCE) g_quiesce[g_nquiesce++] = fn;
+}
+
+__attribute__((weak)) int arch_kexec_supported(void) { return 0; }
+__attribute__((weak)) int arch_kexec_dest_ok(uint64_t mem, uint64_t len) { (void)mem; (void)len; return 1; }
+__attribute__((weak)) void arch_kexec_jump(const kexec_image_t *img) { (void)img; for (;;) ; }
+
+int kexec_loaded(void) { return g_loaded; }
+
+static void image_free(kexec_image_t *img)
+{
+	for (int i = 0; i < img->nseg; i++) {
+		kexec_seg_t *s = &img->seg[i];
+		if (!s->pages) continue;
+		for (uint64_t p = 0; p < s->memsz / PAGE_SIZE; p++)
+			if (s->pages[p]) buddy_free(s->pages[p], 0);
+		kfree(s->pages);
+		s->pages = NULL;
+	}
+	img->nseg = 0;
+}
+
+static int in_any_dest(const kexec_user_seg_t *u, unsigned long nr, uint64_t pa)
+{
+	for (unsigned long i = 0; i < nr; i++)
+		if (pa + PAGE_SIZE > u[i].mem && pa < (uint64_t)u[i].mem + u[i].memsz) return 1;
+	return 0;
+}
+
+/* a page outside every destination; the ones that were inside are held
+ * aside meanwhile (so the next try is another page) and freed at the end */
+static uint64_t safe_page(const kexec_user_seg_t *u, unsigned long nr, uint64_t *held, int *nheld, int cap)
+{
+	for (;;) {
+		uint64_t pa = (uint64_t)(uintptr_t)buddy_alloc(0);
+		if (!pa) return 0;
+		if (!in_any_dest(u, nr, pa)) return pa;
+		if (*nheld >= cap) { buddy_free(pa, 0); return 0; }
+		held[(*nheld)++] = pa;
+	}
+}
+
+static long check_segments(const kexec_user_seg_t *u, unsigned long nr)
+{
+	for (unsigned long i = 0; i < nr; i++) {
+		if ((u[i].mem | u[i].memsz) & (PAGE_SIZE - 1)) return -EINVAL;
+		if (!u[i].memsz || u[i].bufsz > u[i].memsz) return -EINVAL;
+		if ((uint64_t)u[i].mem + u[i].memsz < u[i].mem) return -EINVAL;
+		if (!arch_kexec_dest_ok(u[i].mem, u[i].memsz)) return -EADDRNOTAVAIL;
+		for (unsigned long j = 0; j < i; j++)
+			if (u[i].mem < u[j].mem + u[j].memsz && u[j].mem < u[i].mem + u[i].memsz) return -EINVAL;
+	}
+	return 0;
+}
+
+static long load_segment(kexec_seg_t *s, const kexec_user_seg_t *u, const kexec_user_seg_t *all, unsigned long nr,
+                         uint64_t *held, int *nheld, int cap)
+{
+	uint64_t np = u->memsz / PAGE_SIZE;
+	s->mem = u->mem;
+	s->memsz = u->memsz;
+	s->pages = kmalloc(np * sizeof(uint64_t));
+	if (!s->pages) return -ENOMEM;
+	memset(s->pages, 0, np * sizeof(uint64_t));
+	for (uint64_t p = 0; p < np; p++) {
+		uint64_t pa = safe_page(all, nr, held, nheld, cap);
+		if (!pa) return -ENOMEM;
+		s->pages[p] = pa;
+		uint8_t *k = (uint8_t *)(uintptr_t)PHYS_TO_VIRT(pa);
+		uint64_t off = p * PAGE_SIZE, n = 0;
+		if (off < u->bufsz) n = u->bufsz - off < PAGE_SIZE ? u->bufsz - off : PAGE_SIZE;
+		if (n && copy_from_user(k, (const uint8_t *)u->buf + off, (size_t)n)) return -EFAULT;
+		if (n < PAGE_SIZE) memset(k + n, 0, PAGE_SIZE - (size_t)n);
+	}
+	return 0;
+}
+
+long sys_kexec_load(unsigned long entry, unsigned long nr, const void *segs, unsigned long flags)
+{
+	if (!capable_task(task_current(), CAP_SYS_BOOT)) return -EPERM;
+	if (flags) return -EINVAL;               /* KEXEC_ARCH_DEFAULT only; no crash kernels */
+	if (nr > KEXEC_MAX_SEGMENTS) return -EINVAL;
+	kexec_user_seg_t u[KEXEC_MAX_SEGMENTS];
+	if (nr && copy_from_user(u, segs, nr * sizeof(u[0]))) return -EFAULT;
+	long r = check_segments(u, nr);
+	if (r) return r;
+
+	mutex_lock(&g_lock);
+	image_free(&g_img);
+	g_loaded = 0;
+	if (nr == 0) { mutex_unlock(&g_lock); return 0; }   /* unload */
+	enum { HELD = 4096 };
+	uint64_t *held = kmalloc(HELD * sizeof(uint64_t));
+	int nheld = 0;
+	if (!held) { mutex_unlock(&g_lock); return -ENOMEM; }
+	for (unsigned long i = 0; i < nr && !r; i++) {
+		g_img.nseg = (int)i + 1;
+		r = load_segment(&g_img.seg[i], &u[i], u, nr, held, &nheld, HELD);
+	}
+	for (int i = 0; i < nheld; i++) buddy_free(held[i], 0);
+	kfree(held);
+	if (r) image_free(&g_img);
+	else { g_img.entry = entry; g_loaded = 1; }
+	mutex_unlock(&g_lock);
+	return r;
+}
+
+long kexec_execute(void)
+{
+	if (!arch_kexec_supported()) return -ENOSYS;
+	if (!g_loaded) return -EINVAL;
+	kprintf(KERN_INFO "kexec: starting the loaded kernel at %lx (%d segments)\n",
+	        (unsigned long)g_img.entry, g_img.nseg);
+	irq_disable();
+	for (int i = 0; i < g_nquiesce; i++) g_quiesce[i]();
+	arch_kexec_jump(&g_img);
+}

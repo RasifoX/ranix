@@ -538,6 +538,7 @@ check "c-cstateguard" "OK"             "$(timeout 20 /bin/test_cstateguard 2>&1 
 check "c-cpuinfoflags" "OK"            "$(timeout 20 /bin/test_cpuinfoflags 2>&1 | tail -1)"
 check "c-procbig" "OK"                 "$(timeout 30 /bin/test_procbig 2>&1 | tail -1)"
 check "c-procfdpipe" "OK"              "$(timeout 20 /bin/test_procfdpipe 2>&1 | tail -1)"
+check "c-kexec" "OK"                   "$(timeout 20 /bin/test_kexec 2>&1 | tail -1)"
 check "c-capambient"   "OK"            "$(timeout 20 /bin/test_capambient 2>&1 | tail -1)"
 check "c-mountprop"    "OK"            "$(timeout 20 /bin/test_mountprop 2>&1 | tail -1)"
 check "c-inotifylimits" "OK"           "$(timeout 30 /bin/test_inotifylimits 2>&1 | tail -1)"

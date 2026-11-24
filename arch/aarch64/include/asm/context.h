@@ -200,6 +200,7 @@ typedef struct {
 #define SYS_ARCH_SETPRIORITY       140
 #define SYS_ARCH_GETPRIORITY       141
 #define SYS_ARCH_REBOOT            142
+#define SYS_ARCH_KEXEC_LOAD               104
 #define SYS_ARCH_SETREGID          143
 #define SYS_ARCH_SETGID            144
 #define SYS_ARCH_SETREUID          145
