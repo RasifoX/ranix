@@ -64,12 +64,7 @@ static uint16_t tcp_cksum(uint32_t src, uint32_t dst,
     uint32_t acc = 0;
     const uint16_t *p = (const uint16_t *)&ph;
     for (int i = 0; i < (int)sizeof(ph) / 2; i++) acc += p[i];
-    p = (const uint16_t *)tcpdata;
-    int n = tcplen;
-    while (n > 1) { acc += *p++; n -= 2; }
-    if (n) acc += *(const uint8_t *)p;
-    while (acc >> 16) acc = (acc & 0xffff) + (acc >> 16);
-    return ~(uint16_t)acc;
+    return inet_csum_fold(inet_csum_add(acc, tcpdata, tcplen));
 }
 
 static uint32_t tcp_rwnd(const socket_t *s)

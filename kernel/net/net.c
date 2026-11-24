@@ -416,24 +416,38 @@ static void net_rx_thread(void)
 
 /* ── checksum ────────────────────────────────────────────── */
 
-uint16_t inet_cksum(const void *data, size_t len)
+/* The one's-complement sum of RFC 1071 over data, added to sum (not folded).
+ * Words are read as they lie in memory, so the sum is in memory order on any
+ * CPU. A last odd byte is the first byte of a word whose second byte is zero:
+ * it is copied into a zeroed word, not added as a number, which put it in the
+ * low half on a big-endian CPU (MIPS: every odd-length TCP segment and UDP
+ * datagram left with a wrong checksum, and the peer dropped it). */
+uint32_t inet_csum_add(uint32_t sum, const void *data, size_t len)
 {
     const uint16_t *p = (const uint16_t *)data;
-    uint32_t sum = 0;
     while (len > 1) { sum += *p++; len -= 2; }
-    if (len) sum += *(const uint8_t *)p;
+    if (len) {
+        uint16_t last = 0;
+        memcpy(&last, p, 1);
+        sum += last;
+    }
+    return sum;
+}
+
+uint16_t inet_csum_fold(uint32_t sum)
+{
     while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
     return (uint16_t)~sum;
 }
 
+uint16_t inet_cksum(const void *data, size_t len)
+{
+    return inet_csum_fold(inet_csum_add(0, data, len));
+}
+
 uint16_t inet_cksum_buf(uint16_t seed, const void *data, size_t len)
 {
-    const uint16_t *p = (const uint16_t *)data;
-    uint32_t sum = (uint16_t)~seed;
-    while (len > 1) { sum += *p++; len -= 2; }
-    if (len) sum += *(const uint8_t *)p;
-    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
-    return (uint16_t)~sum;
+    return inet_csum_fold(inet_csum_add((uint16_t)~seed, data, len));
 }
 
 /* ── loopback device ─────────────────────────────────────── */

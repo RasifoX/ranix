@@ -191,6 +191,8 @@ int  netdev_tx(netdev_t *dev, skb_t *skb);
 skb_t *netdev_rx_dequeue(netdev_t *dev);
 
 /* Internet checksum over len bytes */
+uint32_t inet_csum_add(uint32_t sum, const void *data, size_t len);   /* RFC 1071, unfolded, any endianness */
+uint16_t inet_csum_fold(uint32_t sum);
 uint16_t inet_cksum(const void *data, size_t len);
 /* Incrementally update checksum for 4-byte field swap */
 uint16_t inet_cksum_buf(uint16_t seed, const void *data, size_t len);

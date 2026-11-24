@@ -47,12 +47,7 @@ uint16_t ipv6_pseudo_cksum(const in6_addr_t *src, const in6_addr_t *dst,
     sum += htons(seg_len);            /* upper-layer length, high 16 bits zero */
     sum += htons((uint16_t)next_hdr); /* 24 zero bits + next-header byte */
 
-    p = (const uint16_t *)seg;
-    uint16_t n = seg_len;
-    while (n > 1) { sum += *p++; n -= 2; }
-    if (n) sum += *(const uint8_t *)p;
-    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
-    return (uint16_t)~sum;
+    return inet_csum_fold(inet_csum_add(sum, seg, seg_len));
 }
 
 in6_addr_t ipv6_src_for(netdev_t *dev, const in6_addr_t *dst)
