@@ -15,9 +15,11 @@
 #define FBIOGET_VSCREENINFO 0x4600
 #define FBIOGET_FSCREENINFO 0x4602
 
+/* the caller's layout (uapi/linux/fb.h): the two addresses are unsigned
+ * longs, so the struct is 68 bytes on a 32-bit arch and 80 on a 64-bit one */
 struct fb_fix_screeninfo {
 	char id[16];
-	uint64_t smem_start;
+	unsigned long smem_start;
 	uint32_t smem_len;
 	uint32_t type;
 	uint32_t type_aux;
@@ -26,12 +28,14 @@ struct fb_fix_screeninfo {
 	uint16_t ypanstep;
 	uint16_t ywrapstep;
 	uint32_t line_length;
-	uint64_t mmio_start;
+	unsigned long mmio_start;
 	uint32_t mmio_len;
 	uint32_t accel;
 	uint16_t capabilities;
 	uint16_t reserved[2];
 };
+_Static_assert(sizeof(struct fb_fix_screeninfo) == (sizeof(long) == 8 ? 80 : 68),
+               "struct fb_fix_screeninfo must match the user ABI");
 
 struct fb_var_screeninfo {
 	uint32_t xres;
@@ -85,7 +89,7 @@ static int fbdev_ioctl(vfs_file_t *file, uint32_t cmd, uint64_t arg)
 	if (cmd == FBIOGET_FSCREENINFO) {
 		struct fb_fix_screeninfo f = {0};
 		memcpy(f.id, "ranixfb", 8);
-		f.smem_start = global_fb_phys;
+		f.smem_start = (unsigned long)global_fb_phys;
 		f.smem_len = global_fb.fb_size;
 		f.line_length = global_fb.pitch;
 		if (copy_to_user((void *)(uintptr_t)arg, &f, sizeof(f)) != 0) return -14;

@@ -1040,13 +1040,13 @@ static long sys_times(void *buf)
 {
 	if (buf) {
 		process_t *p = task_current();
-		int64_t tms[4];   /* tms_utime, tms_stime, tms_cutime, tms_cstime — in ticks (CLK_TCK==TIMER_HZ) */
+		long tms[4];   /* struct tms: four clock_t (long, 32-bit on a 32-bit arch), in ticks (CLK_TCK==TIMER_HZ) */
 		uint64_t c[7] = {0};
 		if (p) proc_rusage_counts(p, 0, c);   /* the whole process, as Linux */
-		tms[0] = (int64_t)TICKS_USER(c[5]);
-		tms[1] = (int64_t)TICKS_USER(c[6]);
-		tms[2] = (int64_t)TICKS_USER(p ? p->cutime_ticks : 0);
-		tms[3] = (int64_t)TICKS_USER(p ? p->cstime_ticks : 0);
+		tms[0] = (long)TICKS_USER(c[5]);
+		tms[1] = (long)TICKS_USER(c[6]);
+		tms[2] = (long)TICKS_USER(p ? p->cutime_ticks : 0);
+		tms[3] = (long)TICKS_USER(p ? p->cstime_ticks : 0);
 		if (copy_to_user(buf, tms, sizeof(tms)) != 0) return -EFAULT;
 	}
 	return (long)TICKS_USER(kernel_ticks);

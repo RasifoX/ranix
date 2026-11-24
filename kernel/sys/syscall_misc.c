@@ -16,21 +16,8 @@
 #include <kernel/errno.h>
 
 /* ── statfs ──────────────────────────────────────────────── */
+#include <kernel/statfs.h>
 
-typedef struct {
-	long     f_type;
-	long     f_bsize;
-	uint64_t f_blocks;
-	uint64_t f_bfree;
-	uint64_t f_bavail;
-	uint64_t f_files;
-	uint64_t f_ffree;
-	int      f_fsid[2];  /* __kernel_fsid_t = 2 x int = 8 bytes */
-	long     f_namelen;
-	long     f_frsize;
-	long     f_flags;
-	long     f_spare[4];
-} kernel_statfs_t;
 
 /* filesystem-type → statfs f_type magic (Linux values, what programs branch on) */
 static long fstype_to_magic(const char *fs)
@@ -75,9 +62,17 @@ static void apply_fs_statfs(kernel_statfs_t *st, const vfs_statfs_t *vs)
 	if (vs->namelen) st->f_namelen = vs->namelen;
 }
 
-static long sys_statfs(const char *path, kernel_statfs_t *buf)
+/* to the caller's struct: want 0 is statfs/fstatfs, else statfs64's size
+ * argument, which must be the struct's (Linux: EINVAL) */
+__attribute__((weak)) long arch_statfs_out(void *ubuf, unsigned long want, const kernel_statfs_t *st)
 {
-	if (!access_ok(buf, sizeof(*buf))) return -EFAULT;
+	if (want && want != sizeof(*st)) return -EINVAL;
+	return copy_to_user(ubuf, st, sizeof(*st)) ? -EFAULT : 0;
+}
+
+static long sys_statfs(const char *path, unsigned long want, void *buf)
+{
+	if (!buf) return -EFAULT;
 	char kp[PATH_MAX];
 	const char *fs = "ramfs";
 	int r = resolve_path(kp, -100 /*AT_FDCWD*/, path);
@@ -90,12 +85,12 @@ static long sys_statfs(const char *path, kernel_statfs_t *buf)
 	vfs_statfs_t vs;
 	if (vfs_statfs_path(kp, &vs) == 0) apply_fs_statfs(&st, &vs);
 	if (task_current()->walk_denied) return -ENOENT;
-	return copy_to_user(buf, &st, sizeof(st)) ? -14 : 0;
+	return arch_statfs_out(buf, want, &st);
 }
 
-static long sys_fstatfs(int fd, kernel_statfs_t *buf)
+static long sys_fstatfs(int fd, unsigned long want, void *buf)
 {
-	if (!access_ok(buf, sizeof(*buf))) return -EFAULT;
+	if (!buf) return -EFAULT;
 	const char *fs = "ramfs";
 	vfs_file_t *f = fget_raw(task_current()->fds, fd);
 	if (!f) return -EBADF;
@@ -107,7 +102,7 @@ static long sys_fstatfs(int fd, kernel_statfs_t *buf)
 		if (vfs_statfs_inode(f->inode, &vs) == 0) apply_fs_statfs(&st, &vs);
 	}
 	fput(f);
-	return copy_to_user(buf, &st, sizeof(st)) ? -14 : 0;
+	return arch_statfs_out(buf, want, &st);
 }
 
 /* ── capabilities (root always has all) ─────────────────── */

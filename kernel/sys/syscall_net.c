@@ -422,6 +422,17 @@ static ssize_t sock_write_vfs(vfs_file_t *file, const void *buf, size_t len)
 #define ARPHRD_ETHER    1
 #define ARPHRD_LOOPBACK 772
 
+/* struct ifreq and struct ifconf with the caller's own layout: the union's
+ * size is set by struct ifmap's unsigned longs and the pointers, so it is 16
+ * bytes on a 32-bit arch and 24 on a 64-bit one (Linux's uapi/linux/if.h). A
+ * fixed 24 wrote 8 bytes past every 32-bit caller's struct (udhcpd's saved
+ * registers on the modem). */
+struct ifmap_abi {
+    unsigned long  mem_start, mem_end;
+    unsigned short base_addr;
+    unsigned char  irq, dma, port;
+};
+
 struct ifreq {
     char ifr_name[IFNAMSIZ];
     union {
@@ -431,14 +442,18 @@ struct ifreq {
         int            ifru_qlen;
         int            ifru_mtu;
         struct { unsigned short sa_family; char sa_data[14]; } ifru_hwaddr;
-        char           ifru_pad[24];
+        struct ifmap_abi ifru_map;
+        char          *ifru_data;
     } u;
 };
+_Static_assert(sizeof(struct ifreq) == IFNAMSIZ + (sizeof(long) == 8 ? 24 : 16),
+               "struct ifreq must match the user ABI");
 
 struct ifconf {
     int   ifc_len;
-    union { uint64_t pad; struct ifreq *ifcu_req; } u;
+    union { char *ifcu_buf; struct ifreq *ifcu_req; } u;
 };
+_Static_assert(sizeof(struct ifconf) == 2 * sizeof(void *), "struct ifconf must match the user ABI");
 
 static netdev_t *ifr_dev(const struct ifreq *r)
 {
@@ -2344,6 +2359,21 @@ static long sys_getpeername(int fd, void *uaddr, uint32_t *addrlen)
 
 struct k_timeval { int64_t tv_sec; int64_t tv_usec; };
 
+/* SO_RCVTIMEO/SO_SNDTIMEO take the arch's struct timeval (two longs: 8 bytes
+ * on a 32-bit arch); the _NEW numbers take two 64-bit fields everywhere,
+ * which a 32-bit libc with a 64-bit time_t tries first (musl on MIPS). 1 for
+ * the receive timeout, 2 for the send one, 0 neither; *wide: 64-bit fields. */
+#define SO_RCVTIMEO_NEW 66
+#define SO_SNDTIMEO_NEW 67
+static int timeo_opt(int lv, int opt, int *wide)
+{
+	if (lv != SO_SOL_SOCKET) return 0;
+	*wide = opt == SO_RCVTIMEO_NEW || opt == SO_SNDTIMEO_NEW;
+	if (opt == SO_RCVTIMEO || opt == SO_RCVTIMEO_NEW) return 1;
+	if (opt == SO_SNDTIMEO || opt == SO_SNDTIMEO_NEW) return 2;
+	return 0;
+}
+
 static uint32_t tv_to_ticks(const struct k_timeval *tv)
 {
 	return (uint32_t)((uint64_t)tv->tv_sec * TIMER_HZ +
@@ -2440,8 +2470,32 @@ static long sys_setsockopt(int fd, int lv, int opt, const void *val, uint32_t le
 
 	/* an int option's value is an int: shorter is EINVAL, unreadable EFAULT */
 	int iv = 0;
-	int timeval_opt = lv == SO_SOL_SOCKET && (opt == SO_RCVTIMEO || opt == SO_SNDTIMEO);
-	if (!timeval_opt && sockopt_known(s, lv, opt)) {
+	int wide = 0, timeo = timeo_opt(lv, opt, &wide);
+	if (timeo) {
+		struct k_timeval tv = {0, 0};
+		if (wide) {
+			if (len < sizeof(tv)) return -EINVAL;
+			if (!val || copy_from_user(&tv, val, sizeof(tv)) != 0) return -EFAULT;
+		} else {
+			long o[2];
+			if (len < sizeof(o)) return -EINVAL;
+			if (!val || copy_from_user(o, val, sizeof(o)) != 0) return -EFAULT;
+			tv.tv_sec = o[0]; tv.tv_usec = o[1];
+		}
+		if (tv.tv_usec < 0 || tv.tv_usec >= 1000000) return -EDOM;   /* Linux sock_set_timeout */
+		uint32_t t = tv.tv_sec < 0 ? 0 : tv_to_ticks(&tv);           /* negative: no timeout */
+		if (timeo == 1) s->rcv_timeo = t; else s->snd_timeo = t;
+		return 0;
+	}
+	if (lv == SO_SOL_SOCKET && opt == SO_LINGER) {   /* struct linger: two ints */
+		int l[2];
+		if (len < sizeof(l)) return -EINVAL;
+		if (!val || copy_from_user(l, val, sizeof(l)) != 0) return -EFAULT;
+		s->so_linger_on = l[0] ? 1 : 0;
+		s->so_linger_secs = l[1] < 0 ? 0 : l[1];   /* kept; close does not wait here */
+		return 0;
+	}
+	if (sockopt_known(s, lv, opt)) {
 		if (len < sizeof(int)) return -EINVAL;
 		if (!val || copy_from_user(&iv, val, sizeof(int)) != 0) return -EFAULT;
 	}
@@ -2459,15 +2513,6 @@ static long sys_setsockopt(int fd, int lv, int opt, const void *val, uint32_t le
 			if (opt == 32) s->so_sndbuf = (uint32_t)(iv < 0 ? 0 : iv);
 			else           s->so_rcvbuf = (uint32_t)(iv < 0 ? 0 : iv);
 			return 0;
-		case SO_RCVTIMEO:
-		case SO_SNDTIMEO: {
-			struct k_timeval tv = {0, 0};
-			if (len < sizeof(tv)) return -EINVAL;
-			if (!val || copy_from_user(&tv, val, sizeof(tv)) != 0) return -EFAULT;
-			uint32_t t = tv_to_ticks(&tv);
-			if (opt == SO_RCVTIMEO) s->rcv_timeo = t; else s->snd_timeo = t;
-			return 0;
-		}
 		case SO_ERROR: case SO_TYPE: case SO_ACCEPTCONN: case SO_PROTOCOL: case SO_DOMAIN:
 			return -ENOPROTOOPT;   /* read-only */
 		case SO_PASSCRED:   s->so_passcred = iv ? 1 : 0; return 0;
@@ -2475,7 +2520,7 @@ static long sys_setsockopt(int fd, int lv, int opt, const void *val, uint32_t le
 		case SO_BROADCAST:  s->so_broadcast = iv ? 1 : 0; return 0;
 		case SO_DONTROUTE:  s->so_dontroute = iv ? 1 : 0; return 0;
 		case SO_PRIORITY:   s->so_priority = iv; return 0;
-		case SO_LINGER: case SO_BSDCOMPAT:
+		case SO_BSDCOMPAT:
 			return 0;     /* known but no behavioral effect here */
 		default:
 			return -ENOPROTOOPT;
@@ -2505,6 +2550,34 @@ static int sock_protocol(const socket_t *s)
 	if (s->proto || (s->domain != AF_INET && s->domain != AF_INET6)) return s->proto;
 	return s->type == SOCK_STREAM ? 6 /* IPPROTO_TCP */
 	     : s->type == SOCK_DGRAM  ? 17 /* IPPROTO_UDP */ : 0;
+}
+
+/* the SOL_SOCKET options whose value is a struct (timeouts, linger): 0 or
+ * -errno when answered, 1 when opt is not one of them */
+static long sockopt_get_struct(socket_t *s, int lv, int opt, void *val, uint32_t ulen, void *len)
+{
+	int wide = 0, timeo = timeo_opt(lv, opt, &wide);
+	if (timeo) {
+		uint32_t t = timeo == 1 ? s->rcv_timeo : s->snd_timeo;
+		struct k_timeval tv;
+		tv.tv_sec  = t / TIMER_HZ;
+		tv.tv_usec = (int64_t)(t % TIMER_HZ) * 1000000 / TIMER_HZ;
+		long o[2] = { (long)tv.tv_sec, (long)tv.tv_usec };
+		const void *src = wide ? (const void *)&tv : (const void *)o;
+		uint32_t n = wide ? (uint32_t)sizeof(tv) : (uint32_t)sizeof(o);
+		uint32_t cp = ulen < n ? ulen : n;
+		if (cp && copy_to_user(val, src, cp) != 0) return -EFAULT;
+		if (copy_to_user(len, &n, sizeof(n)) != 0) return -EFAULT;
+		return 0;
+	}
+	if (lv == SO_SOL_SOCKET && opt == SO_LINGER) {
+		int l[2] = { s->so_linger_on, s->so_linger_secs };
+		uint32_t n = sizeof(l), cp = ulen < n ? ulen : n;
+		if (cp && copy_to_user(val, l, cp) != 0) return -EFAULT;
+		if (copy_to_user(len, &n, sizeof(n)) != 0) return -EFAULT;
+		return 0;
+	}
+	return 1;
 }
 
 static long sys_getsockopt(int fd, int lv, int opt, void *val, uint32_t *len)
@@ -2577,17 +2650,8 @@ static long sys_getsockopt(int fd, int lv, int opt, void *val, uint32_t *len)
 		return 0;
 	}
 
-	if (lv == SO_SOL_SOCKET && (opt == SO_RCVTIMEO || opt == SO_SNDTIMEO)) {
-		uint32_t t = (opt == SO_RCVTIMEO) ? s->rcv_timeo : s->snd_timeo;
-		struct k_timeval tv;
-		tv.tv_sec  = t / TIMER_HZ;
-		tv.tv_usec = (int64_t)(t % TIMER_HZ) * 1000000 / TIMER_HZ;
-		uint32_t cp = ulen < sizeof(tv) ? ulen : sizeof(tv);
-		if (cp && copy_to_user(val, &tv, cp) != 0) return -EFAULT;
-		uint32_t rl = sizeof(tv);
-		if (copy_to_user(len, &rl, sizeof(rl)) != 0) return -EFAULT;
-		return 0;
-	}
+	long sr = sockopt_get_struct(s, lv, opt, val, ulen, len);
+	if (sr != 1) return sr;
 
 	int out;
 	if (lv == SO_SOL_SOCKET) {

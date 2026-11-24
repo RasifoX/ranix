@@ -167,6 +167,7 @@ else ifeq ($(ARCH),mips32)
         arch/mips32/cpu.c \
         arch/mips32/lib64.c \
         arch/mips32/errno.c \
+        arch/mips32/abi.c \
         arch/mips32/exceptions.c \
         arch/mips32/irq.c \
         arch/mips32/vm.c \

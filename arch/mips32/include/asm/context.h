@@ -227,8 +227,10 @@ void mips_syscall_ret(arch_context_t *ctx, long v);
 #define SYS_ARCH_SET_TID_ADDR               4252
 #define SYS_ARCH_RESTART_SYSCALL            4253
 #define SYS_ARCH_FADVISE64                  4254
-#define SYS_ARCH_STATFS                     4255
-#define SYS_ARCH_FSTATFS                    4256
+#define SYS_ARCH_STATFS                     4099   /* MIPS's struct statfs, longs */
+#define SYS_ARCH_FSTATFS                    4100
+#define SYS_ARCH_STATFS64                   4255   /* (path, size, struct statfs64 *) */
+#define SYS_ARCH_FSTATFS64                  4256
 #define SYS_ARCH_TIMER_CREATE               4257
 #define SYS_ARCH_TIMER_SETTIME              4409   /* timer_settime64: 64-bit time, as the kernel's structs */
 #define SYS_ARCH_TIMER_GETTIME              4408   /* timer_gettime64: 64-bit time, as the kernel's structs */

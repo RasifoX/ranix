@@ -547,6 +547,9 @@ static int syscall_takes_fd0(long n)
 	case SYS_ARCH_FCHOWN: case SYS_ARCH_FSYNC: case SYS_ARCH_FDATASYNC:
 	case SYS_ARCH_SYNC_FILE_RANGE: case SYS_ARCH_FCHDIR: case SYS_ARCH_FLOCK:
 	case SYS_ARCH_FSTATFS: case SYS_ARCH_FGETXATTR: case SYS_ARCH_PREAD64:
+#ifdef SYS_ARCH_FSTATFS64
+	case SYS_ARCH_FSTATFS64:
+#endif
 	case SYS_ARCH_PWRITE64: case SYS_ARCH_SENDFILE: case SYS_ARCH_SENDTO:
 	case SYS_ARCH_RECVFROM: case SYS_ARCH_SENDMSG: case SYS_ARCH_RECVMSG:
 	case SYS_ARCH_SENDMMSG: case SYS_ARCH_RECVMMSG: case SYS_ARCH_CONNECT:
@@ -1018,8 +1021,12 @@ static int syscall_events_ipc(long n, const long *a, long *ret)
 	case SYS_ARCH_IO_URING_REGISTER: *ret = io_uring_register((int)a[0], (unsigned int)a[1], (void*)a[2], (unsigned int)a[3]); break;
 	case SYS_ARCH_MKNODAT:     *ret = sys_mknodat((int)a[0], (const char*)a[1], (mode_t)a[2], (uint64_t)a[3]); break;
 	case SYS_ARCH_RENAMEAT2:   *ret = sys_renameat2((int)a[0], (const char*)a[1], (int)a[2], (const char*)a[3], (unsigned int)a[4]); break;
-	case SYS_ARCH_STATFS:    *ret = sys_statfs((const char*)a[0], (kernel_statfs_t*)a[1]); break;
-	case SYS_ARCH_FSTATFS:   *ret = sys_fstatfs((int)a[0], (kernel_statfs_t*)a[1]); break;
+	case SYS_ARCH_STATFS:    *ret = sys_statfs((const char*)a[0], 0, (void*)a[1]); break;
+	case SYS_ARCH_FSTATFS:   *ret = sys_fstatfs((int)a[0], 0, (void*)a[1]); break;
+#ifdef SYS_ARCH_STATFS64
+	case SYS_ARCH_STATFS64:  *ret = sys_statfs((const char*)a[0], (unsigned long)a[1], (void*)a[2]); break;
+	case SYS_ARCH_FSTATFS64: *ret = sys_fstatfs((int)a[0], (unsigned long)a[1], (void*)a[2]); break;
+#endif
 	case SYS_ARCH_CAPGET:    *ret = sys_capget((void*)a[0], (void*)a[1]); break;
 	case SYS_ARCH_CAPSET:    *ret = sys_capset((void*)a[0], (const void*)a[1]); break;
 	case SYS_ARCH_GETXATTR:  *ret = sys_getxattr((const char*)a[0],(const char*)a[1],(void*)a[2],(size_t)a[3]); break;
