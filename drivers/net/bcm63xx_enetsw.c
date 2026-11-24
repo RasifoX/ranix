@@ -97,7 +97,13 @@
 #define GMGMT_RST_MIB   1u
 #define SW_MIB(p, off)  (0x2000 + ((p) << 8) + (off))
 #define IMP_PORT        8
-#define NPORTS          4                     /* front ports 0..3 = PHY 1..4 */
+#define MAX_PORTS       8                     /* the Robo switch's ports, IMP aside */
+#define MDIO_EXT        (1u << 16)            /* the external MDIO bus (RGMII PHYs) */
+#define RGMII_PORT0     4                     /* ports 4..7 are RGMII (b53: B53_63XX_RGMII0) */
+#define SW_RGMII_CTRL(p) (0x0060 + (p))
+#define RGMII_GMII_EN   (1u << 7)
+#define RGMII_OVERRIDE  (1u << 6)             /* 63268: the port takes the override's speed */
+#define MIB_RX_OCTETS   0x44
 
 #define MII_BMCR        0
 #define MII_BMSR        1
@@ -127,7 +133,12 @@ static struct {
 	uint8_t *rxbuf, *txbuf;       /* uncached views of the buffers */
 	uint32_t rxbuf_pa, txbuf_pa;
 	uint32_t rx_next, tx_next, tx_done;
-	uint8_t  port_up[NPORTS];
+	uint8_t  port_up[MAX_PORTS];
+	int      nports;              /* front ports with an internal PHY, found by asking */
+	int      ext_phy;             /* address of a PHY on the external bus, -1 none */
+	int      ext_port;            /* the RGMII port it sits behind, -1 not found yet */
+	int      ext_up, ext_probe;   /* its link; seconds left to watch the RGMII ports */
+	uint32_t ext_rx0[MAX_PORTS];  /* each RGMII port's RxOctets when the watch began */
 	int      loop_port;           /* PHY loopback self-test port, -1 none */
 	spinlock_t tx_lock;
 	volatile uint32_t poll_busy;
@@ -155,13 +166,14 @@ static void clear_bits(uint32_t a, uint32_t m) { wr32(a, rd32(a) & ~m); }
 
 /* ── PHYs through the switch's MDIO master ──────────────────── */
 
-static int mdio_read(int phy, int reg)
+static int mdio_read_bus(int ext, int phy, int reg)
 {
 	sw_wr32(SW_MDIO_CTRL, 0);
-	sw_wr32(SW_MDIO_CTRL, MDIO_RD | (uint32_t)phy << 25 | (uint32_t)reg << 20);
+	sw_wr32(SW_MDIO_CTRL, MDIO_RD | (ext ? MDIO_EXT : 0) | (uint32_t)phy << 25 | (uint32_t)reg << 20);
 	udelay(50);
 	return (int)(sw_rd32(SW_MDIO_DATA) >> 16);   /* the 16-bit data sits in the word's first half */
 }
+
 
 static void mdio_write(int phy, int reg, uint16_t v)
 {
@@ -193,7 +205,7 @@ static void port_force(int p, uint8_t ov)
 
 static void switch_setup(void)
 {
-	for (int p = 0; p < NPORTS; p++) port_force(p, OV_ENABLE);   /* down until a PHY says up */
+	for (int p = 0; p < es.nports; p++) port_force(p, OV_ENABLE);   /* down until a PHY says up */
 	sw_wr8(SW_GLOBAL_MGMT, sw_rd8(SW_GLOBAL_MGMT) | GMGMT_RST_MIB);
 	udelay(1000);
 	sw_wr8(SW_GLOBAL_MGMT, sw_rd8(SW_GLOBAL_MGMT) & ~GMGMT_RST_MIB);
@@ -339,28 +351,90 @@ static void es_poll(netdev_t *dev)
 	__atomic_store_n(&es.poll_busy, 0, __ATOMIC_RELEASE);
 }
 
-/* the switch does not read its PHYs by itself here: follow each front
- * port's PHY and copy what it negotiated into the port's override */
+/* What the PHY negotiated, as the switch port's override (link up). */
+static uint8_t phy_override(int ext, int phy)
+{
+	int common = mdio_read_bus(ext, phy, MII_ADV) & mdio_read_bus(ext, phy, MII_LPA);
+	uint8_t ov = OV_ENABLE | OV_LINK;
+	if ((mdio_read_bus(ext, phy, MII_GCTRL) & 0x300) && (mdio_read_bus(ext, phy, MII_GSTAT) & 0xc00)) ov |= OV_1000 | OV_FDX;
+	else if (common & 0x180) ov |= OV_100 | ((common & 0x100) ? OV_FDX : 0);
+	else if (common & 0x40) ov |= OV_FDX;
+	return ov;
+}
+
+static int phy_link(int ext, int phy)
+{
+	(void)mdio_read_bus(ext, phy, MII_BMSR);         /* link bit latches low */
+	int bmsr = mdio_read_bus(ext, phy, MII_BMSR);
+	return bmsr != 0xffff && (bmsr & BMSR_LINK);
+}
+
+static void say_up(const char *what, int n, uint8_t ov)
+{
+	kprintf(KERN_INFO "enetsw: %s %d up, %s Mb/s %s duplex\n", what, n,
+	        (ov & OV_1000) ? "1000" : (ov & OV_100) ? "100" : "10", (ov & OV_FDX) ? "full" : "half");
+}
+
+static void rgmii_port_on(int p, uint8_t ov)
+{
+	sw_wr8(SW_RGMII_CTRL(p), sw_rd8(SW_RGMII_CTRL(p)) | RGMII_GMII_EN | RGMII_OVERRIDE);
+	port_force(p, ov);
+}
+
+/* The PHY on the external bus: which RGMII port it is wired to is the board's
+ * business, not the chip's. On its first link every RGMII port is opened
+ * with its speed; the one whose receive counter moves is it, the others
+ * close again. Nothing about the board is assumed. */
+static int ext_link_check(void)
+{
+	if (es.ext_phy < 0) return 0;
+	int up = phy_link(1, es.ext_phy);
+	if (up && !es.ext_up) {
+		uint8_t ov = phy_override(1, es.ext_phy);
+		say_up("external phy", es.ext_phy, ov);
+		if (es.ext_port >= 0) {
+			rgmii_port_on(es.ext_port, ov);
+		} else {
+			for (int p = RGMII_PORT0; p < MAX_PORTS; p++) {
+				rgmii_port_on(p, ov);
+				es.ext_rx0[p] = sw_rd32(SW_MIB(p, MIB_RX_OCTETS));
+			}
+			es.ext_probe = 5;
+		}
+	} else if (!up && es.ext_up) {
+		kprintf(KERN_INFO "enetsw: external phy %d down\n", es.ext_phy);
+		for (int p = RGMII_PORT0; p < MAX_PORTS; p++)
+			if (es.ext_port < 0 || p == es.ext_port) port_force(p, OV_ENABLE);
+		es.ext_probe = 0;
+	} else if (up && es.ext_port < 0 && es.ext_probe > 0) {
+		for (int p = RGMII_PORT0; p < MAX_PORTS && es.ext_port < 0; p++)
+			if (sw_rd32(SW_MIB(p, MIB_RX_OCTETS)) != es.ext_rx0[p]) es.ext_port = p;
+		if (es.ext_port >= 0) {
+			kprintf(KERN_INFO "enetsw: external phy %d is behind switch port %d\n", es.ext_phy, es.ext_port);
+			for (int p = RGMII_PORT0; p < MAX_PORTS; p++)
+				if (p != es.ext_port) port_force(p, OV_ENABLE);
+		} else if (--es.ext_probe == 0) {
+			kprintf(KERN_INFO "enetsw: external phy %d: no RGMII port saw traffic\n", es.ext_phy);
+			for (int p = RGMII_PORT0; p < MAX_PORTS; p++) port_force(p, OV_ENABLE);
+		}
+	}
+	es.ext_up = up;
+	return up && es.ext_port >= 0;
+}
+
+/* the switch does not read its PHYs by itself here: follow each port's PHY
+ * and copy what it negotiated into the port's override */
 static int es_link_check(netdev_t *dev)
 {
 	(void)dev;
 	int any = 0;
-	for (int p = 0; p < NPORTS; p++) {
+	for (int p = 0; p < es.nports; p++) {
 		if (p == es.loop_port) { any = 1; continue; }
-		int phy = p + 1;
-		(void)mdio_read(phy, MII_BMSR);         /* link bit latches low */
-		int bmsr = mdio_read(phy, MII_BMSR);
-		int up = bmsr != 0xffff && (bmsr & BMSR_LINK);
+		int up = phy_link(0, p + 1);
 		if (up && !es.port_up[p]) {
-			int common = mdio_read(phy, MII_ADV) & mdio_read(phy, MII_LPA);
-			uint8_t ov = OV_ENABLE | OV_LINK;
-			if ((mdio_read(phy, MII_GCTRL) & 0x300) && (mdio_read(phy, MII_GSTAT) & 0xc00)) ov |= OV_1000 | OV_FDX;
-			else if (common & 0x180) ov |= OV_100 | ((common & 0x100) ? OV_FDX : 0);
-			else if (common & 0x40) ov |= OV_FDX;
+			uint8_t ov = phy_override(0, p + 1);
 			port_force(p, ov);
-			kprintf(KERN_INFO "enetsw: port %d up, %s Mb/s %s duplex\n", p,
-			        (ov & OV_1000) ? "1000" : (ov & OV_100) ? "100" : "10",
-			        (ov & OV_FDX) ? "full" : "half");
+			say_up("port", p, ov);
 		} else if (!up && es.port_up[p]) {
 			port_force(p, OV_ENABLE);
 			kprintf(KERN_INFO "enetsw: port %d down\n", p);
@@ -368,7 +442,7 @@ static int es_link_check(netdev_t *dev)
 		es.port_up[p] = (uint8_t)up;
 		any |= up;
 	}
-	return any;
+	return ext_link_check() | any;
 }
 
 /* ── PHY loopback self-test (enetsw.loopback=PORT) ─────────── */
@@ -434,6 +508,31 @@ static int parse_mac(const char *s, uint8_t m[6])
 	return 0;
 }
 
+/* Which PHYs answer, on both MDIO buses: nothing assumed about the board.
+ * Front port p has its PHY at internal address p + 1 (the switch's own
+ * wiring); the ports are those whose PHY answers, counted from port 0. PHYs
+ * on the external bus sit behind the RGMII ports; they are reported. */
+static int phy_present(int ext, int a)
+{
+	int id1 = mdio_read_bus(ext, a, MII_PHYID1), id2 = mdio_read_bus(ext, a, MII_PHYID2);
+	return id1 != 0xffff && id2 != 0xffff && (id1 | id2) != 0;
+}
+
+static void phy_scan(void)
+{
+	es.nports = 0;
+	es.ext_phy = es.ext_port = -1;
+	while (es.nports < MAX_PORTS && phy_present(0, es.nports + 1)) es.nports++;
+	for (int ext = 0; ext < 2; ext++)
+		for (int a = 0; a < 32; a++)
+			if (phy_present(ext, a)) {
+				if (ext && es.ext_phy < 0) es.ext_phy = a;
+				kprintf(KERN_INFO "enetsw: %s mdio %d: phy %04x:%04x bmsr %04x%s\n", ext ? "external" : "internal", a,
+				        mdio_read_bus(ext, a, MII_PHYID1), mdio_read_bus(ext, a, MII_PHYID2),
+				        mdio_read_bus(ext, a, MII_BMSR), !ext && a >= 1 && a <= es.nports ? "" : " (no front port)");
+			}
+}
+
 void bcm63xx_enetsw_init(void)
 {
 	netdev_t *dev = &es_dev;
@@ -446,13 +545,12 @@ void bcm63xx_enetsw_init(void)
 		memcpy(dev->mac, m, 6);
 	}
 	es.loop_port = -1;
-	if (cmdline_get("enetsw.loopback", buf, sizeof buf) && buf[0] >= '0' && buf[0] < '0' + NPORTS)
+	if (cmdline_get("enetsw.loopback", buf, sizeof buf) && buf[0] >= '0' && buf[0] < '0' + MAX_PORTS)
 		es.loop_port = buf[0] - '0';
 
 	power_up();
-	for (int phy = 1; phy <= NPORTS; phy++)
-		kprintf(KERN_INFO "enetsw: phy %d id %04x:%04x bmsr %04x\n", phy,
-		        mdio_read(phy, MII_PHYID1), mdio_read(phy, MII_PHYID2), mdio_read(phy, MII_BMSR));
+	phy_scan();
+	if (es.loop_port >= es.nports) es.loop_port = -1;
 	switch_setup();
 	es.tx_lock = (spinlock_t)SPINLOCK_INIT;
 	if (dma_setup() < 0) {
@@ -470,6 +568,6 @@ void bcm63xx_enetsw_init(void)
 	dev->priv       = &es;
 	dev->rx_lock    = (spinlock_t)SPINLOCK_INIT;
 	net_register(dev);
-	kprintf(KERN_INFO "enetsw: BCM63268 switch, 4 ports, mac %02x:%02x:%02x:%02x:%02x:%02x, polled\n",
-	        dev->mac[0], dev->mac[1], dev->mac[2], dev->mac[3], dev->mac[4], dev->mac[5]);
+	kprintf(KERN_INFO "enetsw: chip %08x switch, %d ports, mac %02x:%02x:%02x:%02x:%02x:%02x, polled\n",
+	        rd32(PERIPH), es.nports, dev->mac[0], dev->mac[1], dev->mac[2], dev->mac[3], dev->mac[4], dev->mac[5]);
 }
