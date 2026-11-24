@@ -73,7 +73,6 @@
 #define D_SOP           (1u << 13)
 #define D_WRAP          (1u << 12)
 #define D_APPEND_CRC    (1u << 8)
-#define D_RX_ERR        0x217u                /* overrun, oversize, rx error, crc, under */
 #define D_LEN(ls)       (((ls) >> 16) & 0xfff)
 
 /* Robo switch registers (page << 8 | offset) */
@@ -303,8 +302,17 @@ static int rx_take(uint8_t *out, uint32_t cap, uint32_t *len)
 {
 	uint32_t i = es.rx_next, ls = es.rx[i].len_stat;
 	if (ls & D_OWNER) return -1;
-	int ok = (ls & (D_SOP | D_EOP)) == (D_SOP | D_EOP) && !(ls & D_RX_ERR) &&
+	/* The low status bits are error flags on the plain MAC's DMA only; behind
+	 * the switch they carry other things and every real frame looked bad (the
+	 * PHY loopback frame happened to have them clear). The switch drops bad
+	 * frames itself, as Linux's driver trusts it to. Whole frames only. */
+	int ok = (ls & (D_SOP | D_EOP)) == (D_SOP | D_EOP) &&
 	         D_LEN(ls) > 14 + 4 && D_LEN(ls) - 4 <= cap;
+	static int told;
+	if (!ok && told < 4) {                      /* what a dropped frame looked like */
+		told++;
+		kprintf(KERN_INFO "enetsw: rx drop, status %x\n", ls);
+	}
 	if (ok) {
 		*len = D_LEN(ls) - 4;
 		memcpy(out, es.rxbuf + i * BUF_SIZE, *len);
