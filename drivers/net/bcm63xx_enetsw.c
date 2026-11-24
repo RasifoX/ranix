@@ -104,6 +104,26 @@
 #define RGMII_GMII_EN   (1u << 7)
 #define RGMII_OVERRIDE  (1u << 6)             /* 63268: the port takes the override's speed */
 #define MIB_RX_OCTETS   0x44
+/* 802.1Q in the switch (b53 63xx layout): page 0x34 VLAN control, page 0x05 table */
+#define SW_VLAN_CTRL0   0x3400
+#define VC0_VLAN_EN     (1u << 7)
+#define VC0_VID_CHK_EN  (1u << 6)
+#define VC0_VID_HASH    (1u << 5)
+#define SW_VLAN_CTRL1   0x3401
+#define VC1_MCST_UNTAG  (1u << 3)
+#define VC1_MCST_FWD    (1u << 2)
+#define SW_VLAN_CTRL4   0x3406
+#define VC4_VIO_DROP    (1u << 6)            /* ingress VID check: drop violations */
+#define SW_VLAN_CTRL5   0x3407
+#define VC5_DROP_MISS   (1u << 3)
+#define SW_PVID(p)      (0x3410 + 2 * (p))
+#define SW_VT_ACCESS    0x0560
+#define VTA_START       (1u << 7)
+#define SW_VT_INDEX     0x0562
+#define SW_VT_ENTRY     0x0564
+#define VID_INT         1                     /* the internal PHY ports: eth0 */
+#define VID_EXT         2                     /* the RGMII ports: eth1 */
+#define ETH_P_8021Q     0x8100
 
 #define MII_BMCR        0
 #define MII_BMSR        1
@@ -144,12 +164,14 @@ static struct {
 	volatile uint32_t poll_busy;
 } es;
 
-static netdev_t es_dev;
+static netdev_t es_dev, es_ext_dev;   /* internal ports; the external-PHY ports */
+static int es_vlans;                    /* frames to and from the CPU carry a VLAN tag */
 
 static inline uint32_t rd32(uint32_t a) { return *(volatile uint32_t *)(uintptr_t)a; }
 static inline void wr32(uint32_t a, uint32_t v) { *(volatile uint32_t *)(uintptr_t)a = v; }
 static inline uint8_t sw_rd8(uint32_t r) { return *(volatile uint8_t *)(uintptr_t)(SW_BASE + r); }
 static inline void sw_wr8(uint32_t r, uint8_t v) { *(volatile uint8_t *)(uintptr_t)(SW_BASE + r) = v; }
+static inline void sw_wr16(uint32_t r, uint16_t v) { *(volatile uint16_t *)(uintptr_t)(SW_BASE + r) = v; }
 static inline uint32_t sw_rd32(uint32_t r) { return rd32(SW_BASE + r); }
 static inline void sw_wr32(uint32_t r, uint32_t v) { wr32(SW_BASE + r, v); }
 static inline void ch_wr(uint32_t ch, uint32_t r, uint32_t v) { wr32(DMAC_BASE + ch * CH_STRIDE + r, v); }
@@ -281,9 +303,8 @@ static int dma_setup(void)
 
 static int es_tx(netdev_t *dev, skb_t *skb)
 {
-	(void)dev;
 	uint32_t len = skb->len;
-	if (len > BUF_SIZE - 4) { skb_free(skb); return -1; }
+	if (len > BUF_SIZE - 8) { skb_free(skb); return -1; }
 	uint64_t f = spin_lock_irq(&es.tx_lock);
 	while (es.tx_done != es.tx_next && !(es.tx[es.tx_done].len_stat & D_OWNER))
 		es.tx_done = (es.tx_done + 1) % TX_COUNT;
@@ -294,7 +315,16 @@ static int es_tx(netdev_t *dev, skb_t *skb)
 		return -1;
 	}
 	uint8_t *buf = es.txbuf + i * BUF_SIZE;
-	memcpy(buf, skb->data, len);
+	if (es_vlans && len >= 14) {               /* which ports: the VLAN the device stands for */
+		uint16_t vid = dev == &es_ext_dev ? VID_EXT : VID_INT;
+		memcpy(buf, skb->data, 12);
+		buf[12] = ETH_P_8021Q >> 8; buf[13] = ETH_P_8021Q & 0xff;
+		buf[14] = (uint8_t)(vid >> 8); buf[15] = (uint8_t)vid;
+		memcpy(buf + 16, skb->data + 12, len - 12);
+		len += 4;
+	} else {
+		memcpy(buf, skb->data, len);
+	}
 	if (len < ETH_MIN) { memset(buf + len, 0, ETH_MIN - len); len = ETH_MIN; }
 	uint32_t ls = len << 16 | D_SOP | D_EOP | D_APPEND_CRC | D_OWNER;
 	if (i == TX_COUNT - 1) ls |= D_WRAP;
@@ -345,8 +375,15 @@ static void es_poll(netdev_t *dev)
 		int r = rx_take(s->data, SKB_DATA_MAX, &len);
 		if (r < 0) { skb_free(s); break; }
 		if (r > 0) { skb_free(s); netdev_rx_drop(dev); continue; }
+		netdev_t *to = &es_dev;
+		if (es_vlans && len >= 18 && s->data[12] == (ETH_P_8021Q >> 8) && s->data[13] == (ETH_P_8021Q & 0xff)) {
+			uint16_t vid = (uint16_t)((s->data[14] << 8 | s->data[15]) & 0xfff);
+			if (vid == VID_EXT) to = &es_ext_dev;
+			memmove(s->data + 12, s->data + 16, len - 16);   /* the tag goes */
+			len -= 4;
+		}
 		s->len = (uint16_t)len;
-		netdev_rx_enqueue(dev, s);
+		netdev_rx_enqueue(to, s);
 	}
 	__atomic_store_n(&es.poll_busy, 0, __ATOMIC_RELEASE);
 }
@@ -442,7 +479,50 @@ static int es_link_check(netdev_t *dev)
 		es.port_up[p] = (uint8_t)up;
 		any |= up;
 	}
+	if (es_vlans) return any;               /* the external ports are eth1's */
 	return ext_link_check() | any;
+}
+
+static int es_ext_link_check(netdev_t *dev)
+{
+	(void)dev;
+	return ext_link_check();
+}
+
+/* ── two networks out of one switch ───────────────────────────
+ * With a PHY on the external bus there are two kinds of port: the internal
+ * PHYs' and the RGMII ports. Each kind becomes its own VLAN, untagged on its
+ * ports and tagged to the CPU, and its own network device, so what comes in
+ * on one never reaches the other through the switch. */
+static int vt_write(uint16_t vid, uint32_t members, uint32_t untag)
+{
+	sw_wr16(SW_VT_INDEX, vid);
+	sw_wr32(SW_VT_ENTRY, untag << 9 | members);
+	sw_wr8(SW_VT_ACCESS, VTA_START);            /* command 0: write */
+	for (int i = 0; i < 100; i++) {
+		if (!(sw_rd8(SW_VT_ACCESS) & VTA_START)) return 0;
+		udelay(10);
+	}
+	return -1;
+}
+
+static void vlan_setup(void)
+{
+	uint32_t in = 0, ext = 0;
+	for (int p = 0; p < es.nports; p++) in |= 1u << p;
+	for (int p = RGMII_PORT0; p < MAX_PORTS; p++) ext |= 1u << p;
+	if (vt_write(VID_INT, in | 1u << IMP_PORT, in) || vt_write(VID_EXT, ext | 1u << IMP_PORT, ext)) {
+		kprintf(KERN_WARN "enetsw: VLAN table did not take the entries, one network for all ports\n");
+		return;
+	}
+	for (int p = 0; p < MAX_PORTS; p++) sw_wr16(SW_PVID(p), (in >> p & 1) ? VID_INT : VID_EXT);
+	sw_wr16(SW_PVID(IMP_PORT), VID_INT);
+	sw_wr8(SW_VLAN_CTRL1, sw_rd8(SW_VLAN_CTRL1) | VC1_MCST_UNTAG | VC1_MCST_FWD);
+	sw_wr8(SW_VLAN_CTRL4, (sw_rd8(SW_VLAN_CTRL4) & 0x3f) | VC4_VIO_DROP);
+	sw_wr8(SW_VLAN_CTRL5, sw_rd8(SW_VLAN_CTRL5) | VC5_DROP_MISS);
+	sw_wr8(SW_VLAN_CTRL0, sw_rd8(SW_VLAN_CTRL0) | VC0_VLAN_EN | VC0_VID_CHK_EN | VC0_VID_HASH);
+	es_vlans = 1;
+	kprintf(KERN_INFO "enetsw: VLAN %d = ports %x (eth0), VLAN %d = ports %x (eth1)\n", VID_INT, in, VID_EXT, ext);
 }
 
 /* ── PHY loopback self-test (enetsw.loopback=PORT) ─────────── */
@@ -559,6 +639,7 @@ void bcm63xx_enetsw_init(void)
 	}
 	if (es.loop_port >= 0) loopback_selftest(es.loop_port);
 	es.loop_port = -1;
+	if (es.ext_phy >= 0) vlan_setup();
 
 	memcpy(dev->name, "eth0", 5);
 	dev->ip         = 0;
@@ -568,6 +649,19 @@ void bcm63xx_enetsw_init(void)
 	dev->priv       = &es;
 	dev->rx_lock    = (spinlock_t)SPINLOCK_INIT;
 	net_register(dev);
+	if (es_vlans) {                             /* the second network: its own address too */
+		netdev_t *x = &es_ext_dev;
+		memcpy(x->mac, dev->mac, 6);
+		x->mac[5] ^= 1;
+		memcpy(x->name, "eth1", 5);
+		x->ip         = 0;
+		x->tx         = es_tx;
+		x->poll       = es_poll;
+		x->link_check = es_ext_link_check;
+		x->priv       = &es;
+		x->rx_lock    = (spinlock_t)SPINLOCK_INIT;
+		net_register(x);
+	}
 	kprintf(KERN_INFO "enetsw: chip %08x switch, %d ports, mac %02x:%02x:%02x:%02x:%02x:%02x, polled\n",
 	        rd32(PERIPH), es.nports, dev->mac[0], dev->mac[1], dev->mac[2], dev->mac[3], dev->mac[4], dev->mac[5]);
 }
