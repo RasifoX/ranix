@@ -422,7 +422,9 @@ static void rgmii_port_on(int p, uint8_t ov)
 /* The PHY on the external bus: which RGMII port it is wired to is the board's
  * business, not the chip's. On its first link every RGMII port is opened
  * with its speed; the one whose receive counter moves is it, the others
- * close again. Nothing about the board is assumed. */
+ * close again. Until then the link counts as up, so the device's own traffic
+ * (DHCP) draws the answers that tell; a quiet network only waits longer.
+ * Nothing about the board is assumed. */
 static int ext_link_check(void)
 {
 	if (es.ext_phy < 0) return 0;
@@ -444,20 +446,24 @@ static int ext_link_check(void)
 		for (int p = RGMII_PORT0; p < MAX_PORTS; p++)
 			if (es.ext_port < 0 || p == es.ext_port) port_force(p, OV_ENABLE);
 		es.ext_probe = 0;
-	} else if (up && es.ext_port < 0 && es.ext_probe > 0) {
+	} else if (up && es.ext_port < 0 && es.ext_probe != 0) {
 		for (int p = RGMII_PORT0; p < MAX_PORTS && es.ext_port < 0; p++)
 			if (sw_rd32(SW_MIB(p, MIB_RX_OCTETS)) != es.ext_rx0[p]) es.ext_port = p;
 		if (es.ext_port >= 0) {
 			kprintf(KERN_INFO "enetsw: external phy %d is behind switch port %d\n", es.ext_phy, es.ext_port);
 			for (int p = RGMII_PORT0; p < MAX_PORTS; p++)
 				if (p != es.ext_port) port_force(p, OV_ENABLE);
-		} else if (--es.ext_probe == 0) {
-			kprintf(KERN_INFO "enetsw: external phy %d: no RGMII port saw traffic\n", es.ext_phy);
-			for (int p = RGMII_PORT0; p < MAX_PORTS; p++) port_force(p, OV_ENABLE);
+		} else if (es.ext_probe > 1) {
+			es.ext_probe--;
+		} else if (es.ext_probe == 1) {           /* a quiet network: say so once, keep watching */
+			es.ext_probe = -1;
+			kprintf(KERN_INFO "enetsw: external phy %d: no traffic yet, all RGMII ports stay open\n", es.ext_phy);
 		}
 	}
 	es.ext_up = up;
-	return up && es.ext_port >= 0;
+	/* up while the port is still unknown too: what the device sends (DHCP)
+	 * leaves on every RGMII port, and the answers show which one is wired */
+	return up;
 }
 
 /* the switch does not read its PHYs by itself here: follow each port's PHY
