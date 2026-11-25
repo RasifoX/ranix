@@ -231,6 +231,45 @@ static int vma_replace_file(process_t *p, uint64_t va, uint64_t len, uint32_t fl
 	return v ? 0 : -ENOMEM;
 }
 
+/* VMAs over the parts of [lo, hi) no VMA covers yet: exec's record of the
+ * image's eagerly loaded pages, around the file regions the loader made. */
+void vma_add_gaps(process_t *p, uint64_t lo, uint64_t hi, uint32_t flags)
+{
+	if (!p->vm) return;
+	uint64_t f = spin_lock_irq(&p->vm->fault_lock);
+	while (lo < hi) {
+		uint64_t next = hi;   /* start of the first VMA at or above lo, or its end if lo is in it */
+		int inside = 0;
+		for (vma_t *v = p->vm->vmas; v; v = v->next) {
+			uint64_t ve = v->vaddr + v->size;
+			if (lo >= v->vaddr && lo < ve) { inside = 1; next = ve; break; }
+			if (v->vaddr > lo && v->vaddr < next) next = v->vaddr;
+		}
+		if (next > hi) next = hi;
+		if (!inside && !vma_add_locked(p->vm, lo, next - lo, flags)) break;
+		lo = next;
+	}
+	spin_unlock_irq(&p->vm->fault_lock, f);
+}
+
+/* A file region, filled at the fault, in a space no task runs yet (exec builds
+ * the new image's before switching to it): taking its own file reference. */
+int vma_add_file_space(vm_space_t *vs, uint64_t va, uint64_t len, uint32_t flags,
+                       vfs_file_t *file, uint64_t pgoff)
+{
+	uint64_t f = spin_lock_irq(&vs->fault_lock);
+	vma_clip_locked(vs, va, len);
+	vma_t *v = vma_add_locked(vs, va, len, flags);
+	if (v) {
+		atomic_fetch_add32((volatile uint32_t *)&file->refcount, 1);
+		v->file  = file;
+		v->pgoff = pgoff;
+	}
+	spin_unlock_irq(&vs->fault_lock, f);
+	vma_reap(vs);
+	return v ? 0 : -ENOMEM;
+}
+
 /* Free the whole VMA list of an address space. Called from vm_destroy when the
  * last thread drops its reference — the regions outlive any single thread. */
 void vma_free_space(vm_space_t *vs)
