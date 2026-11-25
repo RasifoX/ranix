@@ -194,8 +194,8 @@ void mips_syscall_ret(arch_context_t *ctx, long v);
 #define SYS_ARCH_SIGALTSTACK                4206
 #define SYS_ARCH_MMAP                       4090   /* old mmap: offset in bytes */
 #define SYS_ARCH_MMAP2                      4210   /* mmap2: offset in 4096-byte units (musl's) */
-#define SYS_ARCH_TRUNCATE                   4911   /* o32 splits the 64-bit offset: asm/syscall_legacy.h */
-#define SYS_ARCH_FTRUNCATE                  4912   /* o32 splits the 64-bit offset: asm/syscall_legacy.h */
+#define SYS_ARCH_TRUNCATE                   4911   /* unnumbered: o32 has truncate (4092) and truncate64 (4211) instead, asm/syscall_legacy.h */
+#define SYS_ARCH_FTRUNCATE                  4912   /* unnumbered: o32 has ftruncate (4093) and ftruncate64 (4212) instead */
 #define SYS_ARCH_STAT                       4213
 #define SYS_ARCH_LSTAT                      4214
 #define SYS_ARCH_FSTAT                      4215
