@@ -182,6 +182,7 @@ else ifeq ($(ARCH),mips32)
         arch/mips32/kexec_stub.S
     SRCS_DRIVERS = \
         $(MIPS_UART) \
+        drivers/watchdog/wdog_core.c \
         drivers/irqchip/mips-cpu/mips_cpu.c
 else ifeq ($(ARCH),x86_64)
     ARCH_CFLAGS = -mno-sse -mno-avx -mno-red-zone -m64 -mcmodel=kernel

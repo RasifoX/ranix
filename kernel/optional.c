@@ -67,6 +67,11 @@ WEAK void arch_sync_icache_page(uint64_t pa, uint64_t uva)
 	arch_sync_icache((uintptr_t)PHYS_TO_VIRT(pa), PAGE_SIZE);
 }
 
+/* no hardware watchdog timer (include/kernel/watchdog.h) */
+WEAK const wdog_hw_t *board_watchdog(int asked) { (void)asked; return NULL; }
+WEAK uint64_t arch_wdog_ns(void) { return arch_mono_ns(); }
+WEAK void arch_wdog_delay_us(void) { for (volatile int i = 0; i < 200; i++) cpu_relax(); }
+
 /* data caches that do not alias: one colour (include/kernel/mm/pmm.h) */
 WEAK uint32_t arch_cache_colours(void) { return 1; }
 

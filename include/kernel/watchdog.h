@@ -5,6 +5,8 @@
 #ifndef KERNEL_WATCHDOG_H
 #define KERNEL_WATCHDOG_H
 
+#include <uapi/types.h>
+
 /* Unattended-boot safety net: hardware watchdog plus reset-on-panic.
  * See docs/watchdog_pstore.md. A platform that has none links the do-nothing
  * defaults in kernel/optional.c. */
@@ -20,6 +22,31 @@ void panic_reset_begin(const char *msg);  /* first thing in a panic, no locks */
 void panic_reset_nested(void);            /* a fault while painting the panic */
 void panic_reset_finish(void);            /* banner done: reset, or return to freeze */
 int  panic_will_reset(void);
+
+/* A hardware watchdog timer, programmed in seconds (the driver rounds to what
+ * its hardware holds), under the policy of drivers/watchdog/wdog_core.c: only a
+ * machine whose every CPU still dispatches gets a pet. The board names its own
+ * (board_watchdog; NULL where there is none). asked: the cmdline set
+ * ranix.watchdog; unasked, only a board whose loader leaves its timer running
+ * returns it (and nothing is probed), to be armed for default_secs. counter:
+ * what is left of the countdown, to see that it counts; NULL skips that check. */
+typedef struct {
+	const char *name;
+	unsigned    max_secs;
+	unsigned    default_secs;
+	int       (*start)(unsigned secs);      /* 0 = counting down */
+	void      (*pet)(void);
+	void      (*halt)(void);                /* stop counting (suspend); start again after */
+	void      (*set_secs)(unsigned secs);   /* reprogram a running timer and reload */
+	unsigned  (*counter)(void);
+	int         fired_last_boot;
+} wdog_hw_t;
+const wdog_hw_t *board_watchdog(int asked);   /* probes; NULL: no hardware timer */
+
+/* the clock canaries age by (independent of the tick where the arch can: x86's
+ * HPET), and a short busy wait for the panic delay with IRQs off */
+uint64_t arch_wdog_ns(void);
+void     arch_wdog_delay_us(void);
 
 /* Deadline watchdog (drivers/watchdog/wdog_core.c where the platform has one;
  * kernel/optional.c otherwise). */

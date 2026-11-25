@@ -26,6 +26,7 @@
 #include <kernel/kprintf.h>
 #include <kernel/mm/vm.h>
 #include <asm/io.h>
+#include <kernel/watchdog.h>
 #include "itco.h"
 
 #define INTEL_VID       0x8086
@@ -307,4 +308,31 @@ void itco_set_ticks(unsigned ticks)
 uint16_t itco_counter(void)
 {
 	return tco_base ? (uint16_t)(tco_r16(TCO_RLD) & TCO_TMR_MASK) : 0;
+}
+
+/* ── the PC's watchdog under wdog_core (include/kernel/watchdog.h) ──────────
+ * One countdown is two stages of 0.6 s ticks: ticks = secs / 1.2. */
+static unsigned itco_ticks_of(unsigned secs)
+{
+	unsigned t = secs * 10 / 12;
+	if (t < ITCO_TICKS_MIN) t = ITCO_TICKS_MIN;
+	if (t > ITCO_TICKS_MAX) t = ITCO_TICKS_MAX;
+	return t;
+}
+
+static int      itco_hw_start(unsigned secs) { return itco_start(itco_ticks_of(secs)); }
+static void     itco_hw_set(unsigned secs)   { itco_set_ticks(itco_ticks_of(secs)); }
+static unsigned itco_hw_counter(void)        { return itco_counter(); }
+
+static wdog_hw_t itco_hw = {
+	.name = "tco", .max_secs = 1227,   /* 2 stages of 1023 ticks at 0.6 s */
+	.start = itco_hw_start, .pet = itco_pet, .halt = itco_halt,
+	.set_secs = itco_hw_set, .counter = itco_hw_counter,
+};
+
+const wdog_hw_t *board_watchdog(int asked)
+{
+	if (!asked || itco_probe() != 0) return NULL;   /* off unless ranix.watchdog asks */
+	itco_hw.fired_last_boot = itco_fired_last_boot();
+	return &itco_hw;
 }

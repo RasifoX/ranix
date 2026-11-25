@@ -14,6 +14,7 @@
 #include <kernel/board.h>
 #include <kernel/irq.h>
 #include <kernel/tick.h>
+#include <kernel/watchdog.h>
 #include <kernel/cmdline.h>
 #include <kernel/init.h>
 #include <kernel/lib/string.h>
@@ -59,16 +60,39 @@ void board_early_init(void)
 
 int board_fb_alloc(fb_info_t *out) { (void)out; return -1; }
 
-/* The loader left the watchdog running: the tick keeps it from firing, so a
- * kernel that stops ticking resets the board within 30 s */
-static void wdt_pet(void)
+/* The SoC's watchdog, 50 MHz ticks in 32 bits (85 s at most). The loader leaves
+ * it running; the tick pets it only until wdog_core takes it over at boot
+ * (drivers/watchdog/wdog_core.c), which pets only while the CPU still runs its
+ * threads. Petted from the tick alone, a kernel loop with IRQs on kept the modem
+ * hung for good (11-26, a test sweep). */
+static volatile int wdt_policy;   /* wdog_core owns it: no more pets from the tick */
+
+static void wdt_load(unsigned secs)
 {
-	static unsigned n;
-	if (n++ % 100) return;
-	WDT_TIMEOUT = 30u * 50000000u;
+	WDT_TIMEOUT = secs * 50000000u;
 	WDT_CMD = 0xff00;
 	WDT_CMD = 0x00ff;
 }
+
+static void wdt_pet(void)
+{
+	static unsigned n;
+	if (wdt_policy || n++ % 100) return;
+	wdt_load(30);
+}
+
+static unsigned wdt_secs = 30;
+static int  wdt_start(unsigned secs)    { wdt_secs = secs; wdt_policy = 1; wdt_load(secs); return 0; }
+static void wdt_hw_pet(void)            { wdt_load(wdt_secs); }
+static void wdt_halt(void)              { WDT_CMD = 0xee00; WDT_CMD = 0x00ee; }
+static void wdt_set(unsigned secs)      { wdt_secs = secs; wdt_load(secs); }
+
+static const wdog_hw_t bcm_wdt = {
+	.name = "bcm63xx", .max_secs = 85, .default_secs = 30,
+	.start = wdt_start, .pet = wdt_hw_pet, .halt = wdt_halt, .set_secs = wdt_set,
+};
+
+const wdog_hw_t *board_watchdog(int asked) { (void)asked; return &bcm_wdt; }   /* running already */
 
 void board_irq_init(void)
 {

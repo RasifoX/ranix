@@ -3,9 +3,10 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 /* Watchdog policy: arm from the cmdline, decide when the machine has earned a
- * pet, and make every panic end in a reset. Hardware access is in itco.c.
+ * pet, and make every panic end in a reset. The hardware is the board's
+ * (board_watchdog: itco.c on a PC, the SoC timer on the BCM63168 modem).
  *
- * What a pet means. The TCO timer is reloaded only by a kernel thread, so a dead
+ * What a pet means. The timer is reloaded only by a kernel thread, so a dead
  * scheduler or a stopped tick stops the pets with no further logic. That alone
  * misses a CPU wedged in a non-preemptible kernel loop while its neighbours run
  * fine, so one canary thread is pinned to each CPU and the pet thread refuses to
@@ -32,21 +33,18 @@
 #include <kernel/sync.h>
 #include <kernel/lib/string.h>
 #include <kernel/watchdog.h>
-#include <asm/io.h>
-#include "itco.h"
 #include <kernel/time.h>
 #include <asm/cpu.h>
 #include <kernel/tick.h>
 
 
 #define WD_SECS_MIN        10
-#define WD_SECS_MAX        1227   /* 2 stages of 1023 ticks at 0.6 s */
 #define PANIC_DELAY_DEF    5      /* seconds on screen before an automatic reset */
 #define PANIC_HW_MARGIN    6      /* TCO backstop, seconds after the software reset */
 #define WD_COUNT_CHECK_SECS 3     /* several 0.6 s ticks, short of any timeout */
 
+static const wdog_hw_t *wd_hw;
 static unsigned wd_secs;
-static unsigned wd_ticks_armed;   /* the stage ticks itco_start took: again after a sleep */
 static int      wd_armed;
 static uint64_t wd_stale_ms;
 static volatile int wd_stop_pets;
@@ -67,50 +65,42 @@ static unsigned parse_uint(const char *s, int *ok)
 	return v;
 }
 
-/* One countdown is two stages of 0.6 s ticks: ticks = secs / 1.2. */
-static unsigned secs_to_stage_ticks(unsigned secs)
-{
-	unsigned t = secs * 10 / 12;
-	if (t < ITCO_TICKS_MIN) t = ITCO_TICKS_MIN;
-	if (t > ITCO_TICKS_MAX) t = ITCO_TICKS_MAX;
-	return t;
-}
-
 void watchdog_init(void)
 {
 	char buf[16];
-	int ok;
-
-	if (!cmdline_get("ranix.watchdog", buf, sizeof(buf))) return;
-
-	unsigned secs = parse_uint(buf, &ok);
-	if (!ok) {
-		kprintf(KERN_WARN "wdog: bad ranix.watchdog='%s', staying off\n", buf);
-		return;
+	int ok, asked = cmdline_get("ranix.watchdog", buf, sizeof(buf)) != NULL;
+	unsigned secs = 0;
+	if (asked) {
+		secs = parse_uint(buf, &ok);
+		if (!ok) {
+			kprintf(KERN_WARN "wdog: bad ranix.watchdog='%s', staying off\n", buf);
+			return;
+		}
+		if (secs == 0) {
+			kprintf(KERN_INFO "wdog: off (ranix.watchdog=0)\n");
+			return;
+		}
 	}
-	if (secs == 0) {
-		kprintf(KERN_INFO "wdog: off (ranix.watchdog=0)\n");
-		return;
+	const wdog_hw_t *hw = board_watchdog(asked);
+	if (!asked) {
+		if (!hw || !hw->default_secs) return;   /* only when asked */
+		secs = hw->default_secs;
 	}
-	if (secs < WD_SECS_MIN) secs = WD_SECS_MIN;
-	if (secs > WD_SECS_MAX) secs = WD_SECS_MAX;
-
-	if (itco_probe() != 0) {
+	if (!hw) {
 		kprintf(KERN_WARN "wdog: hardware timer unavailable, panic reset still active\n");
 		return;
 	}
-	if (itco_fired_last_boot())
-		kprintf(KERN_WARN "wdog: the previous reset was a tco timeout\n");
+	if (secs < WD_SECS_MIN) secs = WD_SECS_MIN;
+	if (secs > hw->max_secs) secs = hw->max_secs;
+	if (hw->fired_last_boot)
+		kprintf(KERN_WARN "wdog: the previous reset was a %s timeout\n", hw->name);
+	if (hw->start(secs) != 0) return;
 
-	unsigned ticks = secs_to_stage_ticks(secs);
-	if (itco_start(ticks) != 0) return;
-
+	wd_hw = hw;
 	wd_secs = secs;
-	wd_ticks_armed = ticks;
 	wd_stale_ms = (uint64_t)(secs / 2) * 1000;
 	wd_armed = 1;
-	kprintf(KERN_INFO "wdog: armed, reset %u s after the last pet (%u ticks per stage)\n",
-	        secs, ticks);
+	kprintf(KERN_INFO "wdog: armed (%s), reset %u s after the last pet\n", hw->name, secs);
 }
 
 /* Canary ages in real time. The HPET is independent of the tick, whose rate is
@@ -118,13 +108,13 @@ void watchdog_init(void)
  * turn into false resets. Machines without one fall back to the tick. */
 static uint64_t wd_now_ms(void)
 {
-	uint64_t ns = hpet_now_ns();
+	uint64_t ns = arch_wdog_ns();
 	return ns ? ns / 1000000 : kernel_ticks * (1000 / TIMER_HZ);
 }
 
 void watchdog_touch(void)
 {
-	if (wd_armed && !wd_stop_pets) itco_pet();
+	if (wd_armed && !wd_stop_pets) wd_hw->pet();
 }
 
 void watchdog_boot_done(void)
@@ -132,7 +122,7 @@ void watchdog_boot_done(void)
 	if (!wd_armed) return;
 	uint64_t now = wd_now_ms();
 	for (int i = 0; i < smp_ncpus; i++) canary_beat[i] = now;
-	itco_pet();
+	wd_hw->pet();
 	smp_mb();
 	wd_boot_finished = 1;
 }
@@ -188,10 +178,11 @@ static int cpus_dispatching(uint64_t now)
  * log says so; pets go on, harmless on a dead register and right if it ever runs. */
 static void hw_timer_check(void)
 {
-	itco_pet();
-	uint16_t before = itco_counter();
+	if (!wd_hw->counter) return;
+	wd_hw->pet();
+	unsigned before = wd_hw->counter();
 	task_sleep_until(kernel_ticks + WD_COUNT_CHECK_SECS * TIMER_HZ);
-	uint16_t left = itco_counter();
+	unsigned left = wd_hw->counter();
 
 	if (left < before) {
 		kprintf(KERN_DEBUG "wdog: hardware timer counting (%u -> %u)\n",
@@ -215,7 +206,7 @@ static void pet_thread(void)
 		task_sleep_until(kernel_ticks + period);
 		if (wd_stop_pets) continue;
 		if (cpus_dispatching(wd_now_ms())) {
-			itco_pet();
+			wd_hw->pet();
 			klog_pstore_beat(kernel_ticks);
 		}
 	}
@@ -271,7 +262,7 @@ void watchdog_sleep(void)
 	if (!wd_armed) return;
 	wd_stop_pets = 1;
 	smp_mb();
-	itco_halt();
+	wd_hw->halt();
 }
 
 void watchdog_wake(void)
@@ -279,7 +270,7 @@ void watchdog_wake(void)
 	if (!wd_armed) return;
 	uint64_t now = wd_now_ms();
 	for (int i = 0; i < smp_ncpus; i++) canary_beat[i] = now;
-	itco_start(wd_ticks_armed);
+	wd_hw->start(wd_secs);
 	smp_mb();
 	wd_stop_pets = 0;
 }
@@ -373,7 +364,7 @@ void panic_reset_begin(const char *msg)
 	 * framebuffer lock and walks possibly corrupt memory. */
 	int delay = panic_delay_secs();
 	if (wd_armed && delay >= 0)
-		itco_set_ticks(secs_to_stage_ticks((unsigned)delay + PANIC_HW_MARGIN));
+		wd_hw->set_secs((unsigned)delay + PANIC_HW_MARGIN);
 }
 
 void panic_reset_nested(void)
@@ -381,17 +372,18 @@ void panic_reset_nested(void)
 	if (panic_will_reset()) board_reset();
 }
 
-/* No timers here: IRQs are off and the tick is dead. HPET when the machine has
- * one; a bounded port-0x80 loop (about 1 us per write) caps it either way. */
+/* No timers here: IRQs are off and the tick is dead. The watchdog's clock when
+ * the machine has one; a bounded loop of short waits (about 1 us each) caps it
+ * either way. */
 static void panic_delay(int secs)
 {
-	uint64_t start = hpet_now_ns();
+	uint64_t start = arch_wdog_ns();
 	uint64_t target = (uint64_t)secs * 1000000000ULL;
 	uint64_t limit = (uint64_t)secs * 1000000ULL;
 
 	for (uint64_t i = 0; i < limit; i++) {
-		io_wait();
-		if (start && hpet_now_ns() - start >= target) break;
+		arch_wdog_delay_us();
+		if (start && arch_wdog_ns() - start >= target) break;
 	}
 }
 

@@ -12,6 +12,7 @@
 #include <kernel/proc.h>
 #include <kernel/board.h>
 #include <kernel/hwdiag.h>
+#include <kernel/watchdog.h>
 #include <kernel/time.h>
 #include <asm/cpu.h>
 #include <kernel/hal.h>
@@ -237,6 +238,11 @@ uint64_t hpet_now_ns(void)
 	if (!hpet_base) return 0;
 	return hpet_raw_ns() + (uint64_t)hpet_off;
 }
+
+/* The watchdog's clocks (include/kernel/watchdog.h): the HPET, independent of
+ * the tick (0 without one: the tick then), and a port-0x80 write, about 1 us. */
+uint64_t arch_wdog_ns(void) { return hpet_now_ns(); }
+void arch_wdog_delay_us(void) { io_wait(); }
 
 /* S3 powered the HPET down: its counter is 0 again and stopped. */
 void hpet_resume(void)
