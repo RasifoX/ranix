@@ -842,7 +842,19 @@ $(CURL_BIN): $(MBEDTLS_A)
 	@echo "[OK] curl $(CURL_VER) for $(ARCH) ready ($$(du -h $@ | cut -f1))"
 
 # CPython — a real Python 3 interpreter. The cross-build needs a host
-# interpreter of the same version to freeze modules, so build that first.
+# interpreter of the same version (major.minor) to freeze modules. The one
+# built here may not run where the tree is now (built on Debian, the cache
+# copied to a Fjord whose loader is not glibc's): then the host's own python3
+# of that version does, and failing both the host build is made again. Before
+# this an mtime refresh (pod esitle) sent the cross-build to a host python that
+# could not start, and the suite stopped at "incompatible version".
+PY_MM := $(word 1,$(subst ., ,$(PY_VER))).$(word 2,$(subst ., ,$(PY_VER)))
+BUILD_PYTHON := $(shell if "$(PYTHON_HOST)" -c 'import sys' >/dev/null 2>&1; then echo "$(CURDIR)/$(PYTHON_HOST)"; \
+	elif python3 -c 'import sys; sys.exit("%d.%d" % sys.version_info[:2] != "$(PY_MM)")' >/dev/null 2>&1; then command -v python3; fi)
+ifeq ($(BUILD_PYTHON),)
+.PHONY: $(PYTHON_HOST)   # there but unable to run here: build it again
+endif
+
 $(PYTHON_HOST):
 	@mkdir -p $(CACHE_DIR)
 	@if [ ! -f "$(CACHE_DIR)/Python-$(PY_VER).tgz" ]; then \
@@ -860,7 +872,7 @@ $(PYTHON_HOST):
 # Cross-build: musl, static C extensions (no shared loader search), every
 # optional module needing an external lib (zlib/ssl/ctypes/curses/...) dropped.
 python: $(PYTHON_BIN)
-$(PYTHON_BIN): $(PYTHON_HOST) scripts/python-static-modules
+$(PYTHON_BIN): $(if $(BUILD_PYTHON),,$(PYTHON_HOST)) scripts/python-static-modules
 	@echo "Building CPython $(PY_VER) for $(ARCH)..."
 	@rm -rf "$(CACHE_DIR)/python-$(ARCH)"
 	@mkdir -p "$(CACHE_DIR)/python-$(ARCH)"
@@ -872,7 +884,7 @@ $(PYTHON_BIN): $(PYTHON_HOST) scripts/python-static-modules
 	    CC="$(MUSL_CC)" CONFIG_SITE=/dev/null \
 	    PKG_CONFIG_LIBDIR=/nonexistent PKG_CONFIG_PATH= \
 	    ./configure --host=$(ARCH)-linux-musl --build=$$(uname -m)-linux-gnu \
-	                --with-build-python=$(CURDIR)/$(PYTHON_HOST) \
+	                --with-build-python=$(or $(BUILD_PYTHON),$(CURDIR)/$(PYTHON_HOST)) \
 	                --disable-test-modules --without-ensurepip \
 	                --disable-shared --disable-ipv6 --prefix=/usr \
 	                ac_cv_file__dev_ptmx=yes ac_cv_file__dev_ptc=no \
@@ -886,6 +898,7 @@ $(PYTHON_BIN): $(PYTHON_HOST) scripts/python-static-modules
 	                py_cv_module__bz2=n/a py_cv_module__ssl=n/a \
 	                py_cv_module__hashlib=n/a py_cv_module__sqlite3=n/a \
 	                py_cv_module__uuid=n/a \
+	                ac_cv_header_libintl_h=no ac_cv_lib_intl_textdomain=no \
 	                >/dev/null 2>&1
 	@cd "$(CACHE_DIR)/python-$(ARCH)" && $(MAKE) python -j$$(nproc) >/dev/null 2>&1
 	@# the host's own python3: it only packs .py files, and the bootstrap host
