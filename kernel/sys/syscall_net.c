@@ -2528,6 +2528,10 @@ static long sys_setsockopt(int fd, int lv, int opt, const void *val, uint32_t le
 	if (lv == SO_SOL_SOCKET && opt == SO_BINDTODEVICE)
 		return sock_bind_to_device(s, val, len);
 
+	/* classic BPF socket filters: packet sockets run them (kernel/net/packet.c) */
+	if (lv == SO_SOL_SOCKET && (opt == 26 || opt == 27 || opt == 44))
+		return sock_filter_setopt(s, opt, val, len);
+
 	/* SOL_PACKET: versions, the TPACKET_V2 ring, memberships (kernel/net/packet.c) */
 	if (s->domain == AF_PACKET && lv == 263 /* SOL_PACKET */)
 		return packet_setsockopt(s, opt, val, len);
@@ -2653,10 +2657,14 @@ static long sys_getsockopt(int fd, int lv, int opt, void *val, uint32_t *len)
 {
 	socket_t *s = fd_to_sock(fd);
 	if (!s) return sock_fd_err(fd);            /* EBADF */
-	if (!val || !len) return -EFAULT;
+	if (!len) return -EFAULT;
 
 	uint32_t ulen;
 	if (copy_from_user(&ulen, len, sizeof(ulen)) != 0) return -EFAULT;
+	/* SO_GET_FILTER with a length of 0 asks only for the count: no buffer then */
+	if (s->domain == AF_PACKET && lv == SO_SOL_SOCKET && opt == 26)
+		return sock_filter_getopt(s, val, len, ulen);
+	if (!val) return -EFAULT;
 	if ((int32_t)ulen < 0) return -EINVAL;
 	if (s->domain == AF_PACKET && lv == 263 /* SOL_PACKET */)
 		return packet_getsockopt(s, opt, val, len, ulen);

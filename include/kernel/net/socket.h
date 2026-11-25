@@ -190,6 +190,8 @@ typedef struct socket {
     uint32_t  pk_reserve;       /* AF_PACKET: PACKET_RESERVE, room before each frame's data */
     uint32_t  pk_packets, pk_drops;   /* AF_PACKET: PACKET_STATISTICS since last read */
     struct pk_ring *pk_ring;    /* AF_PACKET: PACKET_RX_RING (kernel/net/packet.c) */
+    struct sk_filter *filter;   /* SO_ATTACH_FILTER (classic BPF), under recv_lock; packet sockets run it */
+    uint8_t   filter_locked;    /* SO_LOCK_FILTER: no attach or detach any more */
 
     /* AF_UNIX: peer socket for socketpair() and path-based connections */
     struct socket *unix_peer;
@@ -238,9 +240,13 @@ void      sock_packet_deliver_out(struct netdev *dev, const uint8_t *frame, uint
 extern volatile uint32_t packet_socks;   /* AF_PACKET sockets alive: 0 skips the tap */
 /* kernel/net/packet.c: SOL_PACKET options and the TPACKET_V2 receive ring */
 long     packet_setsockopt(socket_t *s, int opt, const void *uval, uint32_t len);
+long     sock_filter_setopt(socket_t *s, int opt, const void *uval, uint32_t len);   /* SO_{ATTACH,DETACH,LOCK}_FILTER */
+long     sock_filter_getopt(socket_t *s, void *uval, uint32_t *ulenp, uint32_t ulen);  /* SO_GET_FILTER */
 long     packet_getsockopt(socket_t *s, int opt, void *uval, uint32_t *ulenp, uint32_t ulen);
 int      packet_ring_put(socket_t *s, struct netdev *dev, int ifindex, const uint8_t *frame,
-                         uint16_t len, uint8_t pkttype);   /* 1: the ring took (or dropped) it */
+                         uint16_t len, uint8_t pkttype, uint32_t cap);   /* 1: the ring took (or dropped) it */
+uint32_t packet_filter_run(socket_t *s, struct netdev *dev, int ifindex, const uint8_t *frame,
+                           uint16_t len, uint8_t pkttype);   /* bytes kept, 0 drops; under recv_lock */
 uint64_t packet_ring_mmap(socket_t *s, uint64_t off);     /* page of the ring, held for the map */
 int      packet_ring_readable(socket_t *s);
 void     packet_ring_free(socket_t *s);

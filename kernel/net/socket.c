@@ -114,6 +114,7 @@ void sock_put(socket_t *s)
     if (s->type == SOCK_STREAM) { tcp_sock_free(s); }
     if (s->domain == AF_PACKET) {
         packet_ring_free(s);
+        kfree(s->filter);
         __atomic_fetch_sub(&packet_socks, 1, __ATOMIC_RELAXED);
     }
     net_ns_put(s->net_ns);
@@ -436,8 +437,13 @@ static void packet_queue(socket_t *s, netdev_t *dev, int ifindex, const uint8_t 
     int bcast = dst[0] == 0xff && dst[1] == 0xff && dst[2] == 0xff && dst[3] == 0xff && dst[4] == 0xff && dst[5] == 0xff;
     uint8_t pkttype = outgoing ? 4 /* PACKET_OUTGOING */
                     : bcast ? 1 : (dst[0] & 1) ? 2 : memcmp(dst, dev->mac, 6) == 0 ? 0 : 3;
-    if (packet_ring_put(s, dev, ifindex, frame, len, pkttype)) return;
     uint64_t f = spin_lock_irq(&s->recv_lock);
+    uint32_t keep = packet_filter_run(s, dev, ifindex, frame, len, pkttype);
+    spin_unlock_irq(&s->recv_lock, f);
+    if (!keep) return;   /* the filter said no: not counted, as Linux */
+    if (packet_ring_put(s, dev, ifindex, frame, len, pkttype, keep)) return;
+    if (keep < (uint32_t)(len - skip)) len = (uint16_t)(skip + keep);   /* the filter's length */
+    f = spin_lock_irq(&s->recv_lock);
     int n = 0;
     for (skb_t *q = s->recv_head; q && n < PK_QUEUE_MAX; q = q->next) n++;
     s->pk_packets++;

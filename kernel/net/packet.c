@@ -24,6 +24,7 @@
 #include <kernel/time.h>
 #include <kernel/hal.h>
 #include <kernel/errno.h>
+#include <kernel/net/bpf.h>
 #include <asm/mmu.h>
 
 #define PACKET_ADD_MEMBERSHIP  1
@@ -187,7 +188,7 @@ int packet_ring_readable(socket_t *s)
 }
 
 int packet_ring_put(socket_t *s, netdev_t *dev, int ifindex, const uint8_t *frame,
-                    uint16_t len, uint8_t pkttype)
+                    uint16_t len, uint8_t pkttype, uint32_t cap)
 {
 	uint64_t f = spin_lock_irq(&s->recv_lock);
 	pk_ring_t *r = s->pk_ring;
@@ -207,7 +208,7 @@ int packet_ring_put(socket_t *s, netdev_t *dev, int ifindex, const uint8_t *fram
 	uint32_t macoff = netoff - maclen;
 	const uint8_t *data = frame + (14 - maclen);
 	uint32_t dlen = len - (14 - maclen);
-	uint32_t snap = dlen;
+	uint32_t snap = dlen < cap ? dlen : cap;   /* the filter's say */
 	if (macoff + snap > r->frame_size) snap = r->frame_size > macoff ? r->frame_size - macoff : 0;
 
 	uint64_t base = frame_off(r, idx);
@@ -317,4 +318,82 @@ long packet_getsockopt(socket_t *s, int opt, void *uval, uint32_t *ulenp, uint32
 	if (ulen < n) n = ulen;
 	if (copy_to_user(uval, out, n) || copy_to_user(ulenp, &n, sizeof(n))) return -EFAULT;
 	return 0;
+}
+
+/* ── socket filters (SO_ATTACH_FILTER) ─────────────────────────────────────
+ * Packet sockets run them (packet_queue), as libpcap and DHCP clients expect;
+ * other sockets still say ENOPROTOOPT rather than take a filter they would
+ * not apply. struct sock_fprog in the caller's ABI: a u16 count, then a
+ * pointer at its natural alignment. */
+struct sock_fprog_abi { unsigned short len; const bpf_insn_t *filter; };
+
+#define SO_ATTACH_FILTER 26
+#define SO_DETACH_FILTER 27
+#define SO_LOCK_FILTER   44
+
+long sock_filter_setopt(socket_t *s, int opt, const void *uval, uint32_t len)
+{
+	if (s->domain != AF_PACKET) return -ENOPROTOOPT;
+	if (len < sizeof(int)) return -EINVAL;   /* Linux, for every one of the three */
+	if (opt == SO_LOCK_FILTER) {
+		int v;
+		long r = get_int(uval, len, &v);
+		if (r) return r;
+		if (!v && s->filter_locked) return -EPERM;   /* a lock is for good */
+		s->filter_locked = v != 0;
+		return 0;
+	}
+	if (s->filter_locked) return -EPERM;
+	sk_filter_t *nf = NULL;
+	if (opt == SO_ATTACH_FILTER) {
+		struct sock_fprog_abi fp;
+		if (len < sizeof(fp)) return -EINVAL;
+		if (copy_from_user(&fp, uval, sizeof(fp))) return -EFAULT;
+		if (!fp.len || fp.len > BPF_MAXINSNS) return -EINVAL;
+		nf = kmalloc(sizeof(*nf) + fp.len * sizeof(bpf_insn_t));
+		if (!nf) return -ENOMEM;
+		nf->len = fp.len;
+		if (copy_from_user(nf->insns, fp.filter, fp.len * sizeof(bpf_insn_t))) { kfree(nf); return -EFAULT; }
+		if (bpf_check(nf->insns, nf->len)) { kfree(nf); return -EINVAL; }
+	} else if (opt != SO_DETACH_FILTER) {
+		return -ENOPROTOOPT;
+	}
+	uint64_t f = spin_lock_irq(&s->recv_lock);
+	sk_filter_t *old = s->filter;
+	s->filter = nf;
+	spin_unlock_irq(&s->recv_lock, f);
+	if (opt == SO_DETACH_FILTER && !old) return -ENOENT;   /* Linux: nothing to detach */
+	kfree(old);
+	return 0;
+}
+
+long sock_filter_getopt(socket_t *s, void *uval, uint32_t *ulenp, uint32_t ulen)
+{
+	if (s->domain != AF_PACKET) return -ENOPROTOOPT;
+	uint64_t f = spin_lock_irq(&s->recv_lock);
+	sk_filter_t *flt = s->filter;
+	uint32_t n = flt ? flt->len : 0;
+	bpf_insn_t copy[64];
+	uint32_t give = ulen == 0 ? 0 : n;   /* Linux: a length of 0 asks for the count */
+	if (give > 64) give = 0;             /* too long to copy under the lock: count only */
+	if (give && ulen < n) { spin_unlock_irq(&s->recv_lock, f); return -EINVAL; }
+	for (uint32_t i = 0; i < give; i++) copy[i] = flt->insns[i];
+	spin_unlock_irq(&s->recv_lock, f);
+	if (give && copy_to_user(uval, copy, give * sizeof(bpf_insn_t))) return -EFAULT;
+	return copy_to_user(ulenp, &n, sizeof(n)) ? -EFAULT : 0;   /* the length is in blocks */
+}
+
+/* How many bytes of a frame the socket's filter keeps: len with none, 0 drops.
+ * Caller holds recv_lock. */
+uint32_t packet_filter_run(socket_t *s, netdev_t *dev, int ifindex, const uint8_t *frame,
+                           uint16_t len, uint8_t pkttype)
+{
+	if (!s->filter) return len;
+	uint32_t skip = s->type == SOCK_DGRAM ? 14 : 0;
+	bpf_ctx_t c = { .mac = frame, .net = frame + 14, .maclen = 14, .pkttype = pkttype,
+	                .ifindex = (uint32_t)ifindex,
+	                .hatype = dev == &dev->net_ns->lo ? 772 : 1 };
+	memcpy(&c.protocol, frame + 12, 2);
+	uint32_t keep = bpf_run(s->filter, frame + skip, len - skip, &c);
+	return keep;
 }
