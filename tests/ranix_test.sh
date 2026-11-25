@@ -764,6 +764,10 @@ check "ext2-multi-iso"    "ranix-mnt2-w|ranix-gpt-ok" "$(cat /mnt2/w2.txt 2>/dev
 check "c-ext2uid"         "OK"                 "$(timeout 30 /bin/test_ext2uid /dev/nvme0n1 /mnt2 2>&1 | tail -1)"
 check "c-ext2rw-1k"       "OK"                 "$(timeout 40 /bin/test_ext2rw /mnt 2>&1 | tail -1)"
 check "c-ext2rw-4k"       "OK"                 "$(timeout 40 /bin/test_ext2rw /mnt2 2>&1 | tail -1)"
+# one cached entry per name: a name made and removed while others look it up is
+# gone afterwards (11-24 Casper: a second entry outlived rm -rf build)
+check "c-dentrydup-ext2"  "OK"                 "$(timeout 60 /bin/test_dentrydup /mnt2 3 2>&1 | tail -1)"
+check "c-dentrydup-tmp"   "OK"                 "$(timeout 60 /bin/test_dentrydup /tmp 2 2>&1 | tail -1)"
 # fsync, rename and overwrite promises under four writers; /mnt also commits through its jbd2 log
 check "ext4-log-active"   "yes"                "$(dmesg | grep -q 'ext2: log active' && echo yes)"
 check "c-fscrash-log-1k"  "OK"                 "$(mkdir -p /mnt/fsc; timeout 40 /bin/test_fscrash smoke /mnt/fsc 3 2>&1 | tail -1 | cut -c1-2; rm -rf /mnt/fsc)"

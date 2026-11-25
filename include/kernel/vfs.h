@@ -280,6 +280,8 @@ typedef struct vfs_dentry {
     struct vfs_dentry *lru_prev, *lru_next;   /* cache order, newest first; under vfs_lock */
     uint32_t           holds;    /* open directories standing here: not evicted, and freed
                                   * after the last one closes; under grave_lock */
+    uint32_t           unlinking;   /* removes of a child name in flight: no lookup
+                                     * caches a child meanwhile; under vfs_lock */
 } vfs_dentry_t;
 
 /* ── mount ───────────────────────────────────────────────── */

@@ -267,6 +267,12 @@ typedef struct ext2_inode_priv {
 	int             orphan;
 	struct ext2_inode_priv *hnext;
 	struct ext2_vnode *vnodes;   /* live vfs_inodes of this file, under fs->vn_lock */
+	/* The inode is freed on disk but copies still point here (a walk, a dentry
+	 * on its way out): 1 while any copy is left, 2 once the last is released.
+	 * Not reused before 2, so a copy never reaches another file's inode, and
+	 * every operation through it is ENOENT (its number and blocks may belong to
+	 * a new file already). On fs->idead, under vn_lock. */
+	int             dead;
 } ext2_inode_priv_t;
 
 /* A vfs_inode of ours: the VFS frees it with kfree, so it comes first. */
@@ -321,6 +327,7 @@ typedef struct ext2_fs {
 	spinlock_t      vn_lock;    /* the vnodes lists; taken under vfs_lock as well */
 	ext2_inode_priv_t *ihash[EXT2_IHASH_SIZE];
 	ext2_inode_priv_t *ifree;
+	ext2_inode_priv_t *idead;   /* freed inodes copies still point at; under vn_lock */
 	uint8_t        *ra_buf;     /* one multi-block transfer, NULL if unavailable */
 	int             ra_order;
 	/* Who keeps it: the mount table entries that show it and the files open on
@@ -1145,11 +1152,26 @@ static inline int has_nsec(ext2_fs_t *fs, const ext2_inode_t *in)
 }
 
 /* Caller holds fs->lock. */
+/* Dead inodes whose last copy is gone can be reused. Caller holds fs->lock. */
+static void ext2_reap_dead(ext2_fs_t *fs)
+{
+	uint64_t f = spin_lock_irq(&fs->vn_lock);
+	for (ext2_inode_priv_t **pp = &fs->idead; *pp; ) {
+		ext2_inode_priv_t *p = *pp;
+		if (p->dead != 2) { pp = &p->hnext; continue; }
+		*pp = p->hnext;
+		p->hnext = fs->ifree;
+		fs->ifree = p;
+	}
+	spin_unlock_irq(&fs->vn_lock, f);
+}
+
 static ext2_inode_priv_t *iget(ext2_fs_t *fs, uint32_t ino)
 {
 	ext2_inode_priv_t **slot = &fs->ihash[ino % EXT2_IHASH_SIZE];
 	for (ext2_inode_priv_t *p = *slot; p; p = p->hnext)
 		if (p->ino == ino) return p;
+	ext2_reap_dead(fs);
 	ext2_inode_priv_t *p = fs->ifree;
 	if (p) fs->ifree = p->hnext;
 	else if (!(p = kmalloc(sizeof(*p)))) return NULL;
@@ -1171,13 +1193,20 @@ static void iforget(ext2_fs_t *fs, ext2_inode_priv_t *p)
 	ext2_inode_priv_t **pp = &fs->ihash[p->ino % EXT2_IHASH_SIZE];
 	while (*pp != p) pp = &(*pp)->hnext;
 	*pp = p->hnext;
-	/* a walk may still hold a vfs_inode pointing here, so it is reused, not freed;
-	 * such a copy of a gone file takes no more updates */
+	/* a walk may still hold a vfs_inode pointing here: then p waits, dead, for
+	 * its last copy (ext2_release), and is not reused before */
 	uint64_t f = spin_lock_irq(&fs->vn_lock);
-	p->vnodes = NULL;
+	if (p->vnodes) {
+		p->dead = 1;
+		p->raw.i_links_count = 0;
+		for (ext2_vnode_t *v = p->vnodes; v; v = v->next) v->vi.nlink = 0;
+		p->hnext = fs->idead;
+		fs->idead = p;
+	} else {
+		p->hnext = fs->ifree;
+		fs->ifree = p;
+	}
 	spin_unlock_irq(&fs->vn_lock, f);
-	p->hnext = fs->ifree;
-	fs->ifree = p;
 }
 
 /* The attributes a vfs_inode copies from the disk inode. */
@@ -1216,6 +1245,7 @@ static void ext2_release(vfs_inode_t *vi)
 	uint64_t f = spin_lock_irq(&p->fs->vn_lock);
 	for (ext2_vnode_t **pp = &p->vnodes; *pp; pp = &(*pp)->next)
 		if (&(*pp)->vi == vi) { *pp = (*pp)->next; break; }
+	if (p->dead && !p->vnodes) p->dead = 2;   /* the next iget may reuse it */
 	spin_unlock_irq(&p->fs->vn_lock, f);
 }
 
@@ -2047,6 +2077,11 @@ static int ext2_open(vfs_inode_t *vi, vfs_file_t *f, int flags)
 	int r = 0;
 	if (ext2_hold(fs)) return -ENOENT;   /* unmounted since the walk found it */
 	mutex_lock(&fs->lock);
+	if (priv->dead) {               /* freed since the walk found it */
+		mutex_unlock(&fs->lock);
+		ext2_drop(fs, &fs->opens);
+		return -ENOENT;
+	}
 	priv->opens++;
 	if ((flags & O_TRUNC) && (flags & 3) && ino_size(&priv->raw))
 		r = do_truncate(fs, priv, vi, 0);
@@ -2094,7 +2129,7 @@ static int ext2_truncate(vfs_inode_t *vi, off_t len)
 	ext2_fs_t *fs = priv->fs;
 	if (len < 0) return -EINVAL;
 	mutex_lock(&fs->lock);
-	int r = do_truncate(fs, priv, vi, (uint64_t)len);
+	int r = priv->dead ? -ENOENT : do_truncate(fs, priv, vi, (uint64_t)len);
 	mutex_unlock(&fs->lock);
 	return r;
 }
@@ -2171,6 +2206,7 @@ static int ext2_create(vfs_inode_t *dir, const char *name, mode_t mode)
 	if (strlen(name) > 255) return -ENAMETOOLONG;
 
 	mutex_lock(&fs->lock);
+	if (dpriv->dead) { r = -ENOENT; goto out; }   /* a removed directory takes no names */
 	if (dir_find(fs, &dpriv->raw, name, NULL)) { r = -17; goto out; }
 	ext2_inode_priv_t *p = ino_new(fs, dpriv, (uint16_t)(S_IFREG | (mode & 0xFFF)), 1);
 	if (!p) { r = -28; goto out; }
@@ -2197,6 +2233,7 @@ static int ext2_mkdir(vfs_inode_t *dir, const char *name, mode_t mode)
 	if (strlen(name) > 255) return -ENAMETOOLONG;
 
 	mutex_lock(&fs->lock);
+	if (dpriv->dead) { r = -ENOENT; goto out; }   /* a removed directory takes no names */
 	if (dir_find(fs, &dpriv->raw, name, NULL)) { r = -17; goto out; }
 	if (dpriv->raw.i_links_count >= EXT2_LINK_MAX) { r = -31; goto out; }
 	ext2_inode_priv_t *p = ino_new(fs, dpriv, (uint16_t)(S_IFDIR | (mode & 0xFFF ? mode & 0xFFF : 0755)), 2);
@@ -2342,7 +2379,7 @@ static int ext2_unlink(vfs_inode_t *dir, const char *name)
 	ext2_inode_priv_t *dpriv = dir->priv;
 	ext2_fs_t *fs = dpriv->fs;
 	mutex_lock(&fs->lock);
-	int r = ext2_remove(fs, dpriv, dir, name);
+	int r = dpriv->dead ? -ENOENT : ext2_remove(fs, dpriv, dir, name);
 	mutex_unlock(&fs->lock);
 	return r;
 }
@@ -2356,6 +2393,7 @@ static int ext2_rename(vfs_inode_t *odir, const char *oname, vfs_inode_t *ndir, 
 	if (strlen(nname) > 255) return -ENAMETOOLONG;
 
 	mutex_lock(&fs->lock);
+	if (op->dead || np->dead) { r = -ENOENT; goto out; }
 	uint32_t ino = dir_find(fs, &op->raw, oname, &ft);
 	if (!ino) { r = -2; goto out; }
 	ext2_inode_priv_t *p = iget(fs, ino);
@@ -2427,7 +2465,7 @@ static int ext2_link(vfs_inode_t *dir, const char *name, vfs_inode_t *target)
 	mutex_lock(&fs->lock);
 	/* a file whose last name is gone stays gone: a new name would put an orphan
 	 * back in the tree, and its next unlink would release it twice */
-	int r = p->raw.i_links_count == 0 || p->orphan ? -2
+	int r = dpriv->dead || p->dead || p->raw.i_links_count == 0 || p->orphan ? -2
 	      : dir_find(fs, &dpriv->raw, name, NULL) ? -17
 	      : p->raw.i_links_count >= EXT2_LINK_MAX ? -31
 	      : dir_add_entry(fs, dpriv->ino, &dpriv->raw, p->ino, name, mode_ftype(target->mode));
@@ -2459,6 +2497,7 @@ static int ext2_mknod(vfs_inode_t *dir, const char *name, mode_t mode, dev_t dev
 	uint8_t ft = type == S_IFIFO ? 5 : type == S_IFCHR ? 3 : type == S_IFBLK ? 4 : 6;
 
 	mutex_lock(&fs->lock);
+	if (dpriv->dead) { r = -ENOENT; goto out; }   /* a removed directory takes no names */
 	if (dir_find(fs, &dpriv->raw, name, NULL)) { r = -17; goto out; }
 	ext2_inode_priv_t *p = ino_new(fs, dpriv, (uint16_t)(type | (mode & 0xFFF)), 1);
 	if (!p) { r = -28; goto out; }
@@ -2491,6 +2530,7 @@ static int ext2_symlink(vfs_inode_t *dir, const char *name, const char *target)
 	if (len == 0 || len >= fs->block_size || strlen(name) > 255) return -ENAMETOOLONG;
 
 	mutex_lock(&fs->lock);
+	if (dpriv->dead) { r = -ENOENT; goto out; }   /* a removed directory takes no names */
 	if (dir_find(fs, &dpriv->raw, name, NULL)) { r = -17; goto out; }
 	ext2_inode_priv_t *p = ino_new(fs, dpriv, (uint16_t)(S_IFLNK | 0777), 1);
 	if (!p) { r = -28; goto out; }
@@ -2533,6 +2573,7 @@ static int ext2_setattr(vfs_inode_t *vi, const vfs_iattr_t *a)
 	ext2_inode_t *in = &priv->raw;
 	int ns = has_nsec(fs, in);
 	mutex_lock(&fs->lock);
+	if (priv->dead) { mutex_unlock(&fs->lock); return -ENOENT; }   /* its slot may be another file's */
 	if (a->valid & ATTR_MODE) in->i_mode = (uint16_t)((in->i_mode & 0xF000) | (vi->mode & 0xFFF));
 	if (a->valid & ATTR_UID)  ino_set_uid(in, vi->uid);
 	if (a->valid & ATTR_GID)  ino_set_gid(in, vi->gid);
@@ -2593,7 +2634,7 @@ static vfs_inode_t *ext2_lookup(vfs_inode_t *dir, const char *name)
 	vfs_inode_t       *vi   = NULL;
 
 	mutex_lock(&fs->lock);
-	uint32_t ino = dir_find(fs, &priv->raw, name, NULL);
+	uint32_t ino = priv->dead ? 0 : dir_find(fs, &priv->raw, name, NULL);
 	ext2_inode_priv_t *p = ino ? iget(fs, ino) : NULL;
 	if (p) vi = ext2_vfs_inode(fs, p);
 	mutex_unlock(&fs->lock);
@@ -2608,6 +2649,7 @@ static int ext2_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 	ext2_fs_t         *fs   = priv->fs;
 	ext2_inode_t      *in   = &priv->raw;
 	uint64_t           size = ino_size(in);
+	if (priv->dead) return -1;   /* its blocks may be another file's now */
 	uint8_t *blk = ext2_alloc_page();
 	if (!blk) return -1;
 
@@ -2707,6 +2749,7 @@ static int ext2_readlink(vfs_inode_t *vi, char *buf, size_t bufsize)
 	ext2_inode_t      *in   = &priv->raw;
 	uint64_t           len  = vi->size;
 
+	if (priv->dead) return -ENOENT;
 	if (len == 0 || len >= bufsize) return -1;
 
 	if (len < 60) {
@@ -2897,13 +2940,18 @@ static void ext2_free(ext2_fs_t *fs)
 	 * in a file whose close came last and is still being taken down. They keep
 	 * their attributes and lose every operation, so none reaches back here. */
 	uint64_t f = spin_lock_irq(&fs->vn_lock);
-	for (int i = 0; i < EXT2_IHASH_SIZE; i++)
-		for (ext2_inode_priv_t *p = fs->ihash[i]; p; p = p->hnext)
+	for (int i = 0; i <= EXT2_IHASH_SIZE; i++)   /* the last: the dead ones */
+		for (ext2_inode_priv_t *p = i < EXT2_IHASH_SIZE ? fs->ihash[i] : fs->idead; p; p = p->hnext)
 			for (ext2_vnode_t *v = p->vnodes; v; v = v->next) {
 				v->vi.iops = &ext2_gone_iops;
 				v->vi.fops = NULL;
 				v->vi.priv = NULL;
 			}
+	while (fs->idead) {
+		ext2_inode_priv_t *p = fs->idead;
+		fs->idead = p->hnext;
+		kfree(p);
+	}
 	spin_unlock_irq(&fs->vn_lock, f);
 	while (fs->lru_head) {
 		bc_ent_t *e = fs->lru_head;
