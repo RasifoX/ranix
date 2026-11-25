@@ -2045,10 +2045,11 @@ static void exec_switch_vm(process_t *p, vm_space_t *new_vm, const elf_info_t *e
 	/* record initial VMAs */
 	vma_add(p, USER_STACK_TOP_ - USER_STACK_PAGES_ * PAGE_SIZE,
 	        USER_STACK_PAGES_ * PAGE_SIZE, VMA_USER | VMA_READ | VMA_WRITE);
-	/* around the file regions of pages read as touched (kernel/elf.c) */
-	vma_add_gaps(p, ei->load_bias, ei->load_end, VMA_USER | VMA_READ | VMA_WRITE | VMA_EXEC);
+	vma_add(p, ei->load_bias, ei->load_end - ei->load_bias,
+	        VMA_USER | VMA_READ | VMA_WRITE | VMA_EXEC);
 	if (en->interp_hi > en->interp_lo)
-		vma_add_gaps(p, en->interp_lo, en->interp_hi, VMA_USER | VMA_READ | VMA_WRITE | VMA_EXEC);
+		vma_add(p, en->interp_lo, en->interp_hi - en->interp_lo,
+		        VMA_USER | VMA_READ | VMA_WRITE | VMA_EXEC);
 }
 
 /* The staged stack into the new stack's pages, through the direct map. They

@@ -1089,7 +1089,7 @@ static long sys_fallocate(int fd, int mode, off_t offset, off_t len)
 	vfs_inode_t *in = f->inode;
 	if (S_ISDIR(in->mode)) return -EISDIR;
 	if (!S_ISREG(in->mode)) return -EBADF;         /* ESPIPE-ish; Linux: EBADF/ENODEV */
-	if (vfs_inode_write_busy(in)) return -ETXTBSY;
+	if (in->swapfile) return -ETXTBSY;
 	if (!in->iops || !in->iops->truncate) return -EOPNOTSUPP;
 
 	/* KEEP_SIZE only reserves blocks (no ramfs concept) → honest success. */

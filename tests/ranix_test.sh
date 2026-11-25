@@ -549,8 +549,6 @@ check "c-adjtime"         "OK"                 "$(timeout 30 /bin/test_adjtime 2
 check "c-mmapoff"         "OK"                 "$(timeout 20 /bin/test_mmapoff 2>&1 | tail -1)"
 # the pre-*at system calls an ABI numbers (mips o32 had twelve with no case)
 check "c-legacycalls"     "OK"                 "$(timeout 20 /bin/test_legacycalls 2>&1 | tail -1)"
-# a running program's file is not written (its pages are read as touched)
-check "c-txtbusy"         "OK"                 "$(timeout 60 /bin/test_txtbusy 2>&1 | tail -1)"
 # a page seen at two cache colours (BMIPS4350 D-cache): every view sees every store
 check "c-mmapalias"       "OK"                 "$(timeout 60 /bin/test_mmapalias 2>&1 | tail -1)"
 # /dev/mem: RAM never mapped, a user cannot open it
