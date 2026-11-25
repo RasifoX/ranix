@@ -499,6 +499,8 @@ _g=$(tail -1 /tmp/c-renameloop.out); check "c-renameloop"  "OK"            "$_g"
 [ "$_g" = OK ] || fail_dump c-renameloop /tmp/c-renameloop.out
 rm -f /tmp/c-renameloop.out
 check "c-namerace"    "OK"            "$(timeout 120 /bin/test_namerace 2>&1 | tail -1)"
+# the same race made certain: a rename paused between the filesystem and the cache
+check "c-renamehook"      "OK"                 "$(timeout 30 /bin/test_renamehook 2>&1 | tail -1)"
 check "c-chrootrm"    "OK"            "$(timeout 120 /bin/test_chrootrm 2>&1 | tail -1)"
 check "c-loopdev"     "OK"            "$(timeout 60 /bin/test_loopdev 2>&1 | tail -1)"
 check "c-procconfig"  "OK"            "$(timeout 30 /bin/test_procconfig 2>&1 | tail -1)"

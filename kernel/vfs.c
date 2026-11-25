@@ -24,6 +24,7 @@
 #include <kernel/errno.h>
 #include <kernel/fscred.h>
 #include <kernel/capabilities.h>
+#include <kernel/time.h>
 
 static vfs_dentry_t *root_dentry = NULL;
 static vfs_dentry_t *follow_mounts(vfs_dentry_t *d);
@@ -777,6 +778,16 @@ static void dentry_drop_name(vfs_dentry_t *parent, const char *name)
  * it again (parent->unlinking) until the filesystem has answered: a walk then
  * either began before the remove (the grave waits for it) or finds no name.
  * Returns the detached dentries, for names_settle. */
+/* Test kernels only (PR_RANIX_TEST_HOOK bit 4): 200 ms between a rename's
+ * filesystem answer and its dentry update, so a walk lands there for certain. */
+static void rename_test_pause(void)
+{
+	process_t *c = task_current();
+	if (!c || !c->vm || !(c->vm->test_hook & 4)) return;
+	uint64_t end = mono_ns() + 200000000ULL;
+	while (mono_ns() < end) task_sleep_until_ns(end);
+}
+
 static vfs_dentry_t *names_detach(vfs_dentry_t *parent, const char *name)
 {
 	vfs_dentry_t *out = NULL;
@@ -797,10 +808,9 @@ static vfs_dentry_t *names_detach(vfs_dentry_t *parent, const char *name)
 
 /* The filesystem answered: gone, the detached dentries go to the grave (and any
  * cached since, which only vfs_dentry_create can have made); kept, they go back. */
-static void names_settle(vfs_dentry_t *parent, const char *name, vfs_dentry_t *list, int gone)
+static void names_settle_locked(vfs_dentry_t *parent, const char *name, vfs_dentry_t *list, int gone)
 {
 	if (!parent || vfs_dentry_is_volatile(parent)) return;
-	uint64_t f = spin_lock_irq(&vfs_lock);
 	dentry_names_seq++;
 	while (list) {
 		vfs_dentry_t *d = list;
@@ -811,6 +821,12 @@ static void names_settle(vfs_dentry_t *parent, const char *name, vfs_dentry_t *l
 	}
 	if (gone) dentry_drop_name(parent, name);
 	parent->unlinking--;
+}
+
+static void names_settle(vfs_dentry_t *parent, const char *name, vfs_dentry_t *list, int gone)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	names_settle_locked(parent, name, list, gone);
 	spin_unlock_irq(&vfs_lock, f);
 }
 
@@ -3518,7 +3534,8 @@ int vfs_rename(const char *old_path, const char *new_path)
 	 * leaves the cache first (names_detach) */
 	vfs_dentry_t *tdetached = names_detach(new_parent, new_name);
 	ret = dir_dead(new_in) ? -ENOENT : old_in->iops->rename(old_in, old_name, new_in, new_name);
-	names_settle(new_parent, new_name, tdetached, ret == 0);
+	if (ret) names_settle(new_parent, new_name, tdetached, 0);
+	else rename_test_pause();
 	if (ret == 0 && moving_dir) fs_rename_cwds(fs_root_of(task_current()), old_path, new_path);
 	if (ret == 0 && vfs_inotify_hook && vfs_inotify_users) {
 		uint32_t isdir = moving_dir ? IN_ISDIR : 0;
@@ -3530,6 +3547,9 @@ int vfs_rename(const char *old_path, const char *new_path)
 	}
 	if (ret == 0) {
 		uint64_t f = spin_lock_irq(&vfs_lock);
+		/* the target's name goes and the moved dentry takes it in one hold of
+		 * the lock: in between, a walk could cache the new name a second time */
+		names_settle_locked(new_parent, new_name, tdetached, 1);
 		dentry_names_seq++;
 		/* detach the moved dentry from its old parent's child list (a volatile
 		 * parent keeps none, and the slot may hold the new parent by now) */
