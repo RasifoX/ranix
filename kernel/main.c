@@ -593,6 +593,7 @@ void kernel_main(void)
 	thermal_guard_init();           /* package temperature limit until ACPI drives the fan */
 	rescue_init();                  /* udp rescue channel + /dev/rescue (kernel/rescue.c) */
 	claim_init();                   /* /dev/claim: visible resource claims (kernel/claim.c) */
+	swap_kswapd_start();            /* the memory keeper: swap drain, leak scan; reclaim once swap is on */
 	input_core_init();
 	tty_core_init();
 	pty_init();

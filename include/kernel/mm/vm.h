@@ -52,6 +52,11 @@ typedef struct {
 	uint32_t   test_hook;  /* PR_RANIX_TEST_HOOK, test kernels only (kernel/mm/reclaim.c) */
 	uint32_t   magic;      /* VM_SPACE_MAGIC; corruption/use-after-free tripwire */
 	long       fork_copied;/* vm_copy: pages copied for the child at once (pinned), to charge it */
+	/* leak scan (kernel/mm/reclaim.c): the size at the last scan, how many scans
+	 * in a row it grew, and from what; reported once per streak */
+	long       leak_last, leak_from;
+	uint32_t   leak_streak, leak_gen;
+	uint8_t    leak_told;
 } vm_space_t;
 
 extern vm_space_t *kernel_vm_space;

@@ -366,6 +366,13 @@ static int fill_proc_status(char *buf, size_t sz, int pid)
 	pb_str(&b, "VmSize:\t"); pb_u64(&b, vm_kb); pb_str(&b, " kB\n");
 	pb_str(&b, "VmHWM:\t");  pb_u64(&b, rss_kb); pb_str(&b, " kB\n");
 	pb_str(&b, "VmRSS:\t");  pb_u64(&b, rss_kb); pb_str(&b, " kB\n");
+	if (p->vm) {   /* Ranix leak scan: scans in a row it grew at, and by how much */
+		vm_space_t *lv = p->vm;
+		pb_str(&b, "VmGrowthScans:\t"); pb_u64(&b, lv->leak_streak); pb_char(&b, '\n');
+		pb_str(&b, "VmGrowthKB:\t");
+		pb_u64(&b, lv->leak_streak && lv->leak_last > lv->leak_from ? (uint64_t)(lv->leak_last - lv->leak_from) >> 10 : 0);
+		pb_char(&b, '\n');
+	}
 	uint64_t lck = 0;
 	for (vma_t *v = p->vm ? p->vm->vmas : NULL; v; v = v->next)
 		if (v->flags & VMA_LOCKED) lck += v->size;
@@ -628,6 +635,7 @@ typedef struct {
 #define PROC_F_SYS_INOTIFY_FIRST 107   /* 107..109: /proc/sys/fs/inotify/max_{user_instances,user_watches,queued_events} */
 #define PROC_F_SYS_IP_FORWARD     110   /* /proc/sys/net/ipv4/ip_forward, per network namespace */
 #define PROC_F_SYS_SWAP_DRAIN     111   /* /proc/sys/vm/swap_drain (Ranix): quiet seconds, 0 off */
+#define PROC_F_SYS_LEAK_SCAN      114   /* /proc/sys/vm/leak_scan (Ranix): seconds between scans, 0 off */
 #define PROC_F_SYS_DOMAINNAME    32
 #define PROC_F_SYS_OVERCOMMIT    33
 #define PROC_F_SYS_NGROUPS_MAX   34
@@ -928,6 +936,7 @@ static int fill_sysctl(char *tmp, size_t sz, int type)
 	case PROC_F_SYS_MAX_MAP_COUNT:  { pb_t b = {tmp,sz}; pb_str(&b,"65530\n"); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_SWAPPINESS:     { pb_t b = {tmp,sz}; pb_u64(&b, (uint64_t)vm_swappiness); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_SWAP_DRAIN:     { pb_t b = {tmp,sz}; pb_u64(&b, (uint64_t)vm_swap_drain); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_LEAK_SCAN:      { pb_t b = {tmp,sz}; pb_u64(&b, (uint64_t)vm_leak_scan); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_MMAP_MIN:       { pb_t b = {tmp,sz}; pb_u64(&b,MMAP_MIN_ADDR); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_SUID_DUMPABLE:  { pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)suid_dumpable); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	default: n = 0; break;
@@ -1200,6 +1209,7 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 	}
 	if (pr->type == PROC_F_SYS_SWAPPINESS) return sysctl_write_root_int(buf, len, 200, &vm_swappiness);
 	if (pr->type == PROC_F_SYS_SWAP_DRAIN) return sysctl_write_root_int(buf, len, 86400, &vm_swap_drain);
+	if (pr->type == PROC_F_SYS_LEAK_SCAN) return sysctl_write_root_int(buf, len, 86400, &vm_leak_scan);
 	if (pr->type >= PROC_F_SYS_INOTIFY_FIRST && pr->type <= PROC_F_SYS_INOTIFY_FIRST + 2)
 		return sysctl_write_inotify(pr->type, buf, len);
 	if (pr->type == PROC_F_SYS_IP_FORWARD) return sysctl_write_ip_forward(buf, len);
@@ -3290,6 +3300,7 @@ static procfs_sysfile_t sys_vm_files[] = {
 	{ "overcommit_memory", PROC_F_SYS_OVERCOMMIT    },
 	{ "swappiness",        PROC_F_SYS_SWAPPINESS    },
 	{ "swap_drain",        PROC_F_SYS_SWAP_DRAIN    },   /* Ranix */
+	{ "leak_scan",         PROC_F_SYS_LEAK_SCAN     },   /* Ranix */
 	{ "mmap_min_addr",     PROC_F_SYS_MMAP_MIN      },   /* read-only */
 };
 #define SYS_VM_N ((int)(sizeof(sys_vm_files) / sizeof(sys_vm_files[0])))
@@ -3333,6 +3344,7 @@ static vfs_inode_t *procfs_sysfile_inode(int type)
 	           type == PROC_F_SYS_CORE_PATTERN ||
 	           type == PROC_F_SYS_SWAPPINESS ||
 	           type == PROC_F_SYS_SWAP_DRAIN ||
+	           type == PROC_F_SYS_LEAK_SCAN ||
 	           type == PROC_F_SYS_RANIX_DEADLINE ||
 	           type == PROC_F_SYS_RANIX_SPLASH ||
 	           type == PROC_F_SYS_IPC_FIRST + 5))   /* msgmni */

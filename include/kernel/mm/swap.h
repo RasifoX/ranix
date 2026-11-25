@@ -50,6 +50,8 @@ void swap_memory_check(void);                /* fault entry: wake kswapd, reclai
 long swap_pageout(vm_space_t *vs, uint64_t start, uint64_t end);   /* MADV_PAGEOUT; pages swapped */
 extern int vm_swappiness;                    /* /proc/sys/vm/swappiness, 0..200 */
 extern int vm_swap_drain;                    /* /proc/sys/vm/swap_drain: quiet seconds, 0 off */
+extern int vm_leak_scan;                     /* /proc/sys/vm/leak_scan: seconds between scans, 0 off */
+void swap_kswapd_start(void);                /* at boot: drain and leak scan; reclaim once swap is on */
 long swap_drain_some(long max);              /* read up to max pages back in; how many came */
 uint64_t swap_drained(void);                 /* pages swap drain read back, since boot */
 long swap_test_hook_set(uint64_t on);        /* PR_RANIX_TEST_HOOK: test kernels only */

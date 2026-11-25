@@ -1550,6 +1550,12 @@ fi
 # the kernel keeps nothing it was given back: 200 rounds of everyday work leave
 # kmalloc_live where it was (Rasi 11-25: no memory that only a reboot frees)
 check "c-kleak"           "OK"                 "$(timeout 120 /bin/test_kleak 2>&1 | tail -1)"
+# a process that only grows is named (vm.leak_scan), one holding still is not
+timeout 60 /bin/test_leakscan > /tmp/c-leakscan.out 2>&1
+_g=$(tail -1 /tmp/c-leakscan.out)
+check "c-leakscan"        "OK"                 "$_g"
+[ "$_g" = OK ] || fail_dump c-leakscan /tmp/c-leakscan.out
+rm -f /tmp/c-leakscan.out
 
 check "dmesg-no-bad-free" "0" "$(awk '/^kfree_bad / {print $2}' /proc/vmstat)"
 

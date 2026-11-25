@@ -26,10 +26,12 @@
 #include <kernel/kprintf.h>
 #include <kernel/cmdline.h>
 #include <kernel/errno.h>
+#include <kernel/lib/string.h>
 #include <asm/mmu.h>
 
 int vm_swappiness = 60;
 int vm_swap_drain = 30;   /* seconds without a page going out before drain starts; 0 off */
+int vm_leak_scan = 60;    /* seconds between leak scans; 0 off */
 
 #define USER_END ARCH_USER_VA_END   /* the end of user space (asm/mmu.h) */
 
@@ -237,12 +239,71 @@ static void swap_drain_tick(void)
 	}
 }
 
+/* Leak scan (Ranix, Rasi 11-25): a process whose memory grows at every scan
+ * for LEAK_STREAK scans in a row, by LEAK_MIN_GROWTH at least, is named once in
+ * the kernel log and in its /proc/PID/status (VmGrowthScans, VmGrowthKB): the
+ * one a reboot would otherwise have hidden. The kernel cannot mend a program's
+ * leak; it can say whose it is. A scan that sees it shrink or stay ends the
+ * streak. */
+#define LEAK_STREAK     8
+#define LEAK_MIN_GROWTH (16L << 20)
+#define LEAK_TELL_MAX   8
+static uint32_t leak_gen;
+static uint64_t leak_next;
+
+static void leak_scan_tick(void)
+{
+	if (!vm_leak_scan) return;
+	/* a shorter interval set meanwhile counts from now, not after the old one */
+	uint64_t soonest = kernel_ticks + (uint64_t)vm_leak_scan * TIMER_HZ;
+	if (leak_next > soonest) leak_next = soonest;
+	if (kernel_ticks < leak_next) return;
+	leak_next = kernel_ticks + (uint64_t)vm_leak_scan * TIMER_HZ;
+	struct { int pid; char name[16]; long from, to; uint32_t n; } tell[LEAK_TELL_MAX];
+	int ntell = 0;
+	leak_gen++;
+	uint64_t f = spin_lock_irq(&sched_lock);
+	int n = task_count();
+	for (int i = 0; i < n; i++) {
+		process_t *p = task_peek_locked(i);
+		vm_space_t *vs = p ? p->vm : NULL;
+		if (!vs || p->pid != p->tgid || vs->leak_gen == leak_gen) continue;   /* a space once */
+		vs->leak_gen = leak_gen;
+		long size = vs->mem_charged - vs->pt_charged;
+		if (size < 0) size = 0;   /* page tables charged before the pages, at fork */
+		if (vs->leak_last && size > vs->leak_last) {
+			if (!vs->leak_streak) vs->leak_from = vs->leak_last;
+			vs->leak_streak++;
+		} else {
+			vs->leak_streak = 0;
+			vs->leak_told = 0;
+		}
+		vs->leak_last = size;
+		if (vs->leak_streak >= LEAK_STREAK && !vs->leak_told && size - vs->leak_from >= LEAK_MIN_GROWTH &&
+		    ntell < LEAK_TELL_MAX) {
+			vs->leak_told = 1;
+			tell[ntell].pid = p->pid;
+			memcpy(tell[ntell].name, p->name, sizeof(tell[ntell].name) - 1);
+			tell[ntell].name[sizeof(tell[ntell].name) - 1] = '\0';
+			tell[ntell].from = vs->leak_from;
+			tell[ntell].to = size;
+			tell[ntell].n = vs->leak_streak;
+			ntell++;
+		}
+	}
+	spin_unlock_irq(&sched_lock, f);
+	for (int i = 0; i < ntell; i++)
+		kprintf(KERN_WARN "mem: pid %d (%s) grew at each of %u scans, %ld -> %ld KB: a leak?\n",
+		        tell[i].pid, tell[i].name, tell[i].n, tell[i].from >> 10, tell[i].to >> 10);
+}
+
 static void kswapd(void)
 {
 	for (;;) {
 		uint64_t f = spin_lock_irq(&kswapd_lock);
 		sleep_on_locked_until(&kswapd_wq, &kswapd_lock, f, kernel_ticks + TIMER_HZ);
 		uint64_t min = wmark_min();
+		leak_scan_tick();
 		if (swap_active() && vm_swappiness && buddy_free_pages() < 2 * min) {
 			while (buddy_free_pages() < 3 * min && swap_active())
 				if (swap_reclaim(BATCH, RECLAIM_ANON) <= 0) break;
