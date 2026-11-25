@@ -536,16 +536,42 @@ netdev_t *net_route_dev6(const in6_addr_t *dst, netdev_t *oif)
  * not, as on Linux. A device with a carrier watcher is marked carrier-less so
  * the watcher looks again and renews the lease: the cable may have moved.
  * Loopback cannot be taken down: half the system talks to itself through it. */
+void ipv6_autoconf_forget(netdev_t *d, const char *why)
+{
+    if (d == &d->net_ns->lo) return;
+    int had = !in6_is_unspec(&d->ip6) || d->ip6_has_router;
+    memset(&d->ip6, 0, sizeof(d->ip6));
+    d->ip6_has_router = 0;
+    d->ip6_valid_until = d->ip6_router_until = 0;
+    if (had) kprintf(KERN_INFO "net: %s ipv6 autoconfiguration dropped (%s)\n", d->name, why);
+}
+
+void ipv6_autoconf_expire(netdev_t *d)
+{
+    if (d->ip6_valid_until && kernel_ticks >= d->ip6_valid_until) {
+        memset(&d->ip6, 0, sizeof(d->ip6));
+        d->ip6_valid_until = 0;
+        kprintf(KERN_INFO "net: %s ipv6 address lifetime ended\n", d->name);
+    }
+    if (d->ip6_router_until && kernel_ticks >= d->ip6_router_until) {
+        d->ip6_has_router = 0;
+        d->ip6_router_until = 0;
+        kprintf(KERN_INFO "net: %s ipv6 default router lifetime ended\n", d->name);
+    }
+}
+
 int net_set_admin_up(netdev_t *d, int up)
 {
     if (!up && d == &d->net_ns->lo) return -EOPNOTSUPP;
     if (up == !d->admin_down) return 0;
     d->admin_down = !up;
     if (up) {
-        if (d->link_check) d->link_up = 0;
+        if (d->link_check) d->link_up = 0;   /* the watcher renews it all, RS included */
+        else ndp_send_rs(d);                 /* none: ask the routers here at once */
         route4_sync_dev(d);
     } else {
         route4_flush_dev(d);
+        ipv6_autoconf_forget(d, "set down");
     }
     kprintf(KERN_INFO "%s: set %s by root\n", d->name, up ? "up" : "down");
     return 0;
@@ -657,6 +683,7 @@ static void net_link_thread(void)
 {
     for (;;) {
         task_sleep_until(kernel_ticks + TIMER_HZ);   /* ~1s */
+        for (int i = 0; i < ndevs; i++) ipv6_autoconf_expire(devs[i]);
         for (int i = 0; i < ndevs; i++) {
             netdev_t *d = devs[i];
             if (!d->poll || !d->link_check || (d->ip >> 24) == 127) continue;
@@ -665,6 +692,9 @@ static void net_link_thread(void)
             if (up && !d->link_up) {
                 kprintf(KERN_INFO "%s: link up, renewing address configuration\n", d->name);
                 d->link_up = 1;
+                /* maybe another network now: what the old routers taught goes,
+                 * and the RS below learns this one's (none: no IPv6 here) */
+                ipv6_autoconf_forget(d, "link up again");
                 net_dhcp_one(d, 1);
             } else if (!up && d->link_up) {
                 kprintf(KERN_WARN "%s: link down (carrier lost)\n", d->name);

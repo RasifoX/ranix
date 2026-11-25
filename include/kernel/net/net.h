@@ -93,6 +93,8 @@ typedef struct netdev {
     in6_addr_t  ip6;        /* global/ULA address (SLAAC or static), :: if unset */
     in6_addr_t  ip6_router; /* default router (from a Router Advertisement) */
     int         ip6_has_router;
+    uint64_t    ip6_valid_until;  /* kernel_ticks the SLAAC address lapses at, 0 = never */
+    uint64_t    ip6_router_until; /* kernel_ticks the default router lapses at */
 
     int       (*tx)(struct netdev *, skb_t *);
     void      (*poll)(struct netdev *);   /* hardware poll, set by driver */
@@ -187,6 +189,11 @@ void net_lo_drain(void);   /* after a send: receive its own loopback frames here
 /* Push received skb onto dev's RX queue */
 void netdev_rx_enqueue(netdev_t *dev, skb_t *skb);
 void netdev_loop(netdev_t *dev, skb_t *skb);       /* a frame to our own address: taps, then rx */
+/* Forget what Router Advertisements taught the device (SLAAC address, default
+ * router): the link went down and up, possibly onto another network, or root
+ * took the device down (Linux flushes them then too). */
+void ipv6_autoconf_forget(netdev_t *dev, const char *why);
+void ipv6_autoconf_expire(netdev_t *dev);          /* drop what outlived its lifetime */
 void netdev_rx_drop(netdev_t *dev);              /* driver discarded a frame */
 void netdev_count_tx(netdev_t *dev, uint32_t len);
 /* Every frame leaves through here, not dev->tx: this is what counts it. */

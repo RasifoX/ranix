@@ -7,6 +7,8 @@
 #include <kernel/net/icmpv6.h>
 #include <kernel/net/eth.h>
 #include <kernel/lib/string.h>
+#include <kernel/board.h>
+#include <kernel/time.h>
 
 /* ── neighbour cache ─────────────────────────────────────── */
 
@@ -183,9 +185,17 @@ void ndp_rx_na(netdev_t *dev, const void *msg, uint16_t len)
     if (tlla) ndp_cache_update(&target, tlla);
 }
 
+/* a lifetime in seconds as a kernel_ticks deadline; all ones is forever (0) */
+static uint64_t lifetime_until(uint32_t secs)
+{
+    if (secs == 0xffffffffu) return 0;
+    return kernel_ticks + (uint64_t)secs * TIMER_HZ + 1;
+}
+
 void ndp_rx_ra(netdev_t *dev, ipv6_hdr_t *ip6, const void *msg, uint16_t len)
 {
     if (len < 16) return;
+    if (dev == &dev->net_ns->lo) return;   /* loopback takes no autoconfiguration (Linux) */
     const uint8_t *m = msg;
     uint16_t router_lifetime = ((uint16_t)m[6] << 8) | m[7];
 
@@ -202,13 +212,25 @@ void ndp_rx_ra(netdev_t *dev, ipv6_hdr_t *ip6, const void *msg, uint16_t len)
         in6_addr_t g;
         memcpy(g.s6, pfx + 14, 8);          /* high 64 bits: the prefix */
         memcpy(g.s6 + 8, ll.s6 + 8, 8);     /* low 64 bits: our EUI-64 */
-        dev->ip6 = g;
+        uint32_t valid = (uint32_t)pfx[2] << 24 | (uint32_t)pfx[3] << 16 | (uint32_t)pfx[4] << 8 | pfx[5];
+        if (valid) {
+            dev->ip6 = g;
+            dev->ip6_valid_until = lifetime_until(valid);
+        } else if (in6_eq(&dev->ip6, &g)) {   /* lifetime 0: the prefix is gone (RFC 4862) */
+            memset(&dev->ip6, 0, sizeof(dev->ip6));
+            dev->ip6_valid_until = 0;
+        }
     }
 
     /* default router: the advertisement's source (a link-local address) */
+    if (router_lifetime == 0 && dev->ip6_has_router && in6_eq(&dev->ip6_router, &ip6->src)) {
+        dev->ip6_has_router = 0;   /* "no longer a default router" (RFC 4861 6.3.4) */
+        dev->ip6_router_until = 0;
+    }
     if (router_lifetime > 0) {
         dev->ip6_router     = ip6->src;
         dev->ip6_has_router = 1;
+        dev->ip6_router_until = lifetime_until(router_lifetime);
         const uint8_t *slla = nd_find_opt(opts, olen, ND_OPT_SLLA);
         if (slla) ndp_cache_update(&ip6->src, slla);
     }

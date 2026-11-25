@@ -835,6 +835,15 @@ check "c-procnetaddr"     "OK"                 "$(timeout 30 /bin/test_procnetad
 check "c-pktring"         "OK"                 "$(timeout 30 /bin/test_pktring 2>&1 | tail -1)"
 # classic BPF on a packet socket: tcpdump's own program, a length cap, detach/lock answers
 check "c-sockfilter"      "OK"                 "$(timeout 30 /bin/test_sockfilter 2>&1 | tail -1)"
+# What Router Advertisements taught goes with the link (Linux flushes SLAAC on
+# down) and is learnt again on up (RS, then QEMU's RA): a cable moved to another
+# network no longer keeps the old prefix and router (Casper, 11-25)
+_g6() { grep eth0 /proc/net/if_inet6 | grep -c ' 00 '; }
+_r6() { ip -6 route 2>/dev/null | grep -c 'default.*dev eth0'; }
+ip link set eth0 down 2>/dev/null; sleep 1; _sd="$(_g6)$(_r6)"
+ip link set eth0 up 2>/dev/null
+for _i in 1 2 3 4 5 6 7 8 9 10; do [ "$(_g6)" = 1 ] && [ "$(_r6)" = 1 ] && break; sleep 1; done
+check "slaac-down-up"     "00|11"              "$_sd|$(_g6)$(_r6)"
 check "c-autobind"    "OK" "$(timeout 20 /bin/test_autobind 2>&1 | tail -1)"
 check "c-fdlink"      "OK" "$(timeout 10 /bin/test_fdlink 2>&1 | tail -1)"
 check "c-pingsock"    "OK" "$(timeout 15 /bin/test_pingsock 2>&1 | tail -1)"
