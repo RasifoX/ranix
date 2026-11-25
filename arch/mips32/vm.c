@@ -210,8 +210,11 @@ int vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 	*pte = e;
 	if (swp_pte_is(old) && swap_pte_free(old)) cgroup_uncharge_mem(vs, PAGE_SIZE);
 	tlb_flush_page((uint32_t)vaddr);
-	if (flags & VM_USER)   /* the kernel's view of the page reaches memory, the old user lines go */
+	if (flags & VM_USER) {   /* the kernel's view of the page reaches memory, the old user lines go */
+		if (!(flags & (VM_NOCACHE | VM_DEVICE | VM_WC)) && !pmm_colour_same(vaddr >> PAGE_SHIFT, paddr >> PAGE_SHIFT))
+			atomic_fetch_add64(&pmm_colour_map_miss, 1);
 		mips_cache_user_page((uint32_t)vaddr, paddr & ~0xFFFULL, (flags & VM_EXEC) != 0);
+	}
 	return 0;
 }
 

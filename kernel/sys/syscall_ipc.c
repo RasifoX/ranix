@@ -182,7 +182,10 @@ static long sys_shmat(int shmid, const void *shmaddr, int shmflg)
     void *kaddr = seg->kaddr;
     process_t *p = task_current();
     uint64_t va = (uint64_t)shmaddr;
-    if ((va & (PAGE_SIZE - 1)) || (va && !access_ok((void *)va, size))) {
+    /* at the cache colour of the segment's pages (pmm_colours), as SHMLBA */
+    uint64_t cmask = (uint64_t)(pmm_colours() - 1) << PAGE_SHIFT;
+    uint64_t colour = VIRT_TO_PHYS(kaddr) & cmask;
+    if ((va & (PAGE_SIZE - 1)) || (va && !access_ok((void *)va, size)) || (va && (va & cmask) != colour)) {
         spin_unlock_irq(&shm_lock, f);
         return -EINVAL;
     }
@@ -197,6 +200,7 @@ static long sys_shmat(int shmid, const void *shmaddr, int shmflg)
         uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
         va = p->vm->mmap_next;
         if (!va) va = 0x50000000ULL;
+        va += (colour - va) & cmask;
         p->vm->mmap_next = va + size + PAGE_SIZE;
         spin_unlock_irq(&p->vm->fault_lock, cf);
     }

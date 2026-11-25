@@ -53,4 +53,30 @@ uint64_t page_to_paddr(page_t *page);
 
 uint64_t pmm_free_pages(void);
 
+/* Cache colours. Where the data cache is indexed by virtual address and a way
+ * spans more than a page (the BMIPS4350: 16 KB ways over 4 KB pages), a page
+ * sits in the cache by the low bits of the page number it is reached through:
+ * its colour. Two views of one page at different colours are two copies that
+ * do not see each other's stores. The kernel reaches every page at its
+ * physical colour, so a page a task maps at an address of the same colour is
+ * seen alike by both; a file page takes the colour of its index, and mmap
+ * places shared and file mappings so every task maps it there too.
+ *
+ * pmm_colours: how many (arch_cache_colours; 1 where caches do not alias, and
+ * the rest is a plain allocation). pmm_alloc_colour: an order-0 page of the
+ * colour of key, a page number (PMM_KEY_VA(va), or a file page index); another
+ * colour only when none is free, counted in pmm_colour_miss (/proc/vmstat
+ * colour_alloc_miss). pmm_colour_map_miss counts user mappings made at a
+ * colour other than the page's (colour_map_miss), which the arch has to keep
+ * coherent the slow way. */
+uint32_t arch_cache_colours(void);
+uint32_t pmm_colours(void);
+void    *pmm_alloc_colour(uint64_t key);
+#define  PMM_KEY_VA(va) ((uint64_t)(va) >> PAGE_SHIFT)
+static inline int pmm_colour_same(uint64_t a, uint64_t b)
+{
+	return ((a ^ b) & (pmm_colours() - 1)) == 0;   /* two page numbers */
+}
+extern volatile uint64_t pmm_colour_miss, pmm_colour_map_miss;
+
 #endif

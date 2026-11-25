@@ -15,6 +15,7 @@ uint64_t buddy_init(uint64_t base, uint64_t size);
 void     buddy_init_percpu(int ncpus);
 void     buddy_add_region(uint64_t addr, uint64_t size);
 void    *buddy_alloc(int order);
+void    *buddy_alloc_colour(uint32_t colour, uint32_t mask);   /* see pmm_alloc_colour */
 void     buddy_free(uint64_t addr, int order);
 uint64_t buddy_free_pages(void);
 uint64_t buddy_total_pages(void);

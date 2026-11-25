@@ -207,14 +207,14 @@ static void init_load_interp(process_t *p, const elf_info_t *ei, uint64_t *jump_
 static int init_map_stack(process_t *p)
 {
 	for (int i = 0; i < ARCH_USER_STACK_PAGES; i++) {
-		void *spage_phys = buddy_alloc(0);
+		uint64_t sva = ARCH_USER_STACK_TOP - (uint64_t)(ARCH_USER_STACK_PAGES - i) * PAGE_SIZE;
+		void *spage_phys = pmm_alloc_colour(PMM_KEY_VA(sva));
 		if (!spage_phys) return -1;
 		memset((void *)PHYS_TO_VIRT(spage_phys), 0, PAGE_SIZE);
-		uint64_t sva = ARCH_USER_STACK_TOP - (uint64_t)(ARCH_USER_STACK_PAGES - i) * PAGE_SIZE;
 		vm_map(p->vm, sva, (uint64_t)spage_phys, VM_USER | VM_READ | VM_WRITE);
 	}
 	{
-		void *guard_phys = buddy_alloc(0);
+		void *guard_phys = pmm_alloc_colour(PMM_KEY_VA(ARCH_USER_STACK_TOP));
 		if (guard_phys) {
 			memset((void *)PHYS_TO_VIRT(guard_phys), 0, PAGE_SIZE);
 			vm_map(p->vm, ARCH_USER_STACK_TOP, (uint64_t)guard_phys, VM_USER | VM_READ | VM_WRITE);

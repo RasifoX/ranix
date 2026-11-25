@@ -346,6 +346,16 @@ static inline uint8_t *ext2_alloc_page(void)
 	return p ? (uint8_t *)PHYS_TO_VIRT((uint64_t)p) : NULL;
 }
 
+/* A cache page for a block, keyed by the file page it holds (its logical block
+ * number; mmap maps it there, pmm_alloc_colour), or BC_ANY for metadata. */
+#define BC_ANY (~0ULL)
+static inline uint8_t *ext2_alloc_page_key(uint64_t key)
+{
+	if (key == BC_ANY) return ext2_alloc_page();
+	void *p = pmm_alloc_colour(key);
+	return p ? (uint8_t *)PHYS_TO_VIRT((uint64_t)p) : NULL;
+}
+
 static inline void ext2_free_page(uint8_t *p)
 {
 	if (p) buddy_free(VIRT_TO_PHYS((uint64_t)p), 0);
@@ -426,7 +436,7 @@ static uint64_t bc_evict(ext2_fs_t *fs, uint64_t want)
 
 /* The entry for blkno, pinned, or NULL with no memory. *fresh: the caller must
  * fill it and set valid. */
-static bc_ent_t *bc_lookup(ext2_fs_t *fs, uint64_t blkno, int *fresh)
+static bc_ent_t *bc_lookup(ext2_fs_t *fs, uint64_t blkno, int *fresh, uint64_t key)
 {
 	*fresh = 0;
 	uint64_t f = spin_lock_irq(&fs->cache_lock);
@@ -440,10 +450,10 @@ static bc_ent_t *bc_lookup(ext2_fs_t *fs, uint64_t blkno, int *fresh)
 	}
 	spin_unlock_irq(&fs->cache_lock, f);
 
-	uint8_t *pg = ext2_alloc_page();
+	uint8_t *pg = ext2_alloc_page_key(key);
 	if (!pg) {
 		bc_evict(fs, 256);
-		pg = ext2_alloc_page();
+		pg = ext2_alloc_page_key(key);
 		if (!pg) return NULL;
 	}
 	bc_ent_t *n = kmalloc(sizeof(*n));
@@ -522,28 +532,32 @@ static bc_ent_t *bc_finish(ext2_fs_t *fs, bc_ent_t *e, int err)
 	return e;
 }
 
-static bc_ent_t *bget(ext2_fs_t *fs, uint64_t blkno)
+static bc_ent_t *bget_key(ext2_fs_t *fs, uint64_t blkno, uint64_t key)
 {
 	int fresh;
 	if (blkno >= fs->total_blocks) return NULL;
-	bc_ent_t *e = bc_lookup(fs, blkno, &fresh);
+	bc_ent_t *e = bc_lookup(fs, blkno, &fresh, key);
 	if (!e) return NULL;
 	if (!fresh) return bc_ready(fs, e);
 	return bc_finish(fs, e, block_read(fs->bdev, blkno * fs->sectors_per_block, e->buf,
 	                                   fs->sectors_per_block));
 }
 
+static bc_ent_t *bget(ext2_fs_t *fs, uint64_t blkno) { return bget_key(fs, blkno, BC_ANY); }
+
 /* For a caller about to replace the whole block: nothing is read. */
-static bc_ent_t *bnew(ext2_fs_t *fs, uint64_t blkno)
+static bc_ent_t *bnew_key(ext2_fs_t *fs, uint64_t blkno, uint64_t key)
 {
 	int fresh;
 	if (blkno >= fs->total_blocks) return NULL;
-	bc_ent_t *e = bc_lookup(fs, blkno, &fresh);
+	bc_ent_t *e = bc_lookup(fs, blkno, &fresh, key);
 	if (!e) return NULL;
 	if (!fresh) return bc_ready(fs, e);
 	memset(e->buf, 0, PAGE_SIZE);
 	return bc_finish(fs, e, 0);
 }
+
+static bc_ent_t *bnew(ext2_fs_t *fs, uint64_t blkno) { return bnew_key(fs, blkno, BC_ANY); }
 
 static void bdirty(ext2_fs_t *fs, bc_ent_t *e)
 {
@@ -929,17 +943,17 @@ static bc_ent_t *bget_file(ext2_fs_t *fs, ext2_inode_t *in, uint32_t lbn, uint64
 	uint32_t n = 0, want = 1 + (left < EXT2_RA_MAX ? (uint32_t)left : EXT2_RA_MAX);
 	int fresh;
 
-	if (!fs->ra_buf || want < 2 || EXT2_RA_MAX < 2) return bget(fs, phys);
+	if (!fs->ra_buf || want < 2 || EXT2_RA_MAX < 2) return bget_key(fs, phys, lbn);
 	if (phys >= fs->total_blocks) return NULL;
 	if (want > EXT2_RA_MAX) want = EXT2_RA_MAX;
 	if (want > fs->total_blocks - phys) want = (uint32_t)(fs->total_blocks - phys);
-	bc_ent_t *first = bc_lookup(fs, phys, &fresh);
+	bc_ent_t *first = bc_lookup(fs, phys, &fresh, lbn);
 	if (!first) return NULL;
 	if (!fresh) return bc_ready(fs, first);
 	run[n++] = first;
 	while (n < want) {
 		if (inode_map_block(fs, in, lbn + n) != phys + n) break;
-		bc_ent_t *e = bc_lookup(fs, phys + n, &fresh);
+		bc_ent_t *e = bc_lookup(fs, phys + n, &fresh, lbn + n);
 		if (!e) break;
 		if (!fresh) { bput(fs, e); break; }
 		run[n++] = e;
@@ -1746,7 +1760,7 @@ static ssize_t ext2_write(vfs_file_t *f, const void *buf, size_t len)
 				/* All one transaction, as a commit can fall anywhere in this loop:
 				 * the pointer, a size reaching it (fsck rejects blocks past EOF)
 				 * and zeros for the block, or the log would expose old contents. */
-				e = bnew(fs, phys);
+				e = bnew_key(fs, phys, lbn);
 				if (e) { e->data = 1; bdirty(fs, e); }
 				if (ino_size(in) < (uint64_t)lbn * fs->block_size) {
 					uint64_t sz = (uint64_t)lbn * fs->block_size;
@@ -1760,7 +1774,7 @@ static ssize_t ext2_write(vfs_file_t *f, const void *buf, size_t len)
 		mutex_unlock(&fs->lock);
 		if (!phys) { err = -28; break; }
 
-		if (!e) e = chunk == fs->block_size ? bnew(fs, phys) : bget(fs, phys);
+		if (!e) e = chunk == fs->block_size ? bnew_key(fs, phys, lbn) : bget_key(fs, phys, lbn);
 		if (!e) { err = -5; break; }
 		e->data = 1;
 		int r = copy_fop_from_user(e->buf + boff, src + done, chunk);
@@ -1814,7 +1828,7 @@ static uint64_t ext2_mmap_page(vfs_file_t *f, off_t off, int shared_write)
 		}
 		if (phys) {
 			if (created) {   /* with the pointer, as in ext2_write */
-				bc_ent_t *z = bnew(fs, phys);
+				bc_ent_t *z = bnew_key(fs, phys, lbn);
 				if (z) { z->data = 1; bdirty(fs, z); bput(fs, z); }
 			}
 			ino_write(fs, priv);
@@ -1823,13 +1837,13 @@ static uint64_t ext2_mmap_page(vfs_file_t *f, off_t off, int shared_write)
 		if (!phys) return 0;
 	}
 	if (!phys) {
-		uint8_t *pg = ext2_alloc_page();
+		uint8_t *pg = ext2_alloc_page_key(lbn);
 		if (!pg) return 0;
 		memset(pg, 0, PAGE_SIZE);
 		return VIRT_TO_PHYS((uint64_t)pg);
 	}
 	/* a block just allocated holds whatever was there, and must not be read */
-	bc_ent_t *e = created ? bnew(fs, phys)
+	bc_ent_t *e = created ? bnew_key(fs, phys, lbn)
 	                      : bget_file(fs, in, lbn, phys, (size - 1 - (uint64_t)off) / PAGE_SIZE);
 	if (!e) return 0;
 	uint64_t pa = VIRT_TO_PHYS((uint64_t)e->buf);

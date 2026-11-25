@@ -1791,7 +1791,7 @@ static long exec_map_stack(process_t *p, vm_space_t *new_vm, uint64_t argpg[ARG_
 		return -ENOMEM;
 	for (int j = 0; j < ARG_WIN_PAGES; j++) argpg[j] = 0;
 	for (int j = ARG_WIN_PAGES - top; j < ARG_WIN_PAGES; j++) {
-		void *pg = buddy_alloc(0);
+		void *pg = pmm_alloc_colour(PMM_KEY_VA(ARG_BASE + (uint64_t)j * PAGE_SIZE));
 		if (!pg) return -ENOMEM;
 		memset((void *)PHYS_TO_VIRT(pg), 0, PAGE_SIZE);
 		vm_map(new_vm, ARG_BASE + (uint64_t)j * PAGE_SIZE, (uint64_t)pg, VM_USER | VM_READ | VM_WRITE);

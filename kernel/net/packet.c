@@ -147,7 +147,7 @@ static long ring_set(socket_t *s, const struct tpacket_req *q)
 	if (!r) return -ENOMEM;
 	memset(r, 0, sizeof(*r));
 	for (uint32_t i = 0; i < np; i++) {
-		void *pg = pmm_alloc();
+		void *pg = pmm_alloc_colour(i);   /* mapped from offset 0: page i at colour i */
 		if (!pg) { r->npages = i; ring_drop(r); return -ENOMEM; }
 		memset((void *)PHYS_TO_VIRT(pg), 0, PAGE_SIZE);   /* every status TP_STATUS_KERNEL */
 		r->page[i] = (uint64_t)pg;

@@ -21,15 +21,16 @@
  * memory instead of failing outright. Bounded — a kill freeing nothing
  * (the requester itself is the victim, dying only on syscall return) falls
  * through to ENOMEM rather than spinning. */
-static void *mm_alloc_page_oom(void)
+static void *mm_alloc_page_oom(uint64_t va)
 {
-	void *pg = buddy_alloc(0);
+	uint64_t key = PMM_KEY_VA(va);              /* at the colour of the address it goes to */
+	void *pg = pmm_alloc_colour(key);
 	if (pg) return pg;
 	unsigned psi = psi_enter(PSI_MEM);           /* waiting for memory from here on */
 	for (int i = 0; !pg && i < 8; i++) {
-		if (swap_active() && swap_reclaim(32, RECLAIM_ANON) > 0) { pg = buddy_alloc(0); continue; }   /* swap first */
+		if (swap_active() && swap_reclaim(32, RECLAIM_ANON) > 0) { pg = pmm_alloc_colour(key); continue; }   /* swap first */
 		if (oom_kill_alloc_ex(1) != OOM_KILLED_OTHER) break;
-		pg = buddy_alloc(0);
+		pg = pmm_alloc_colour(key);
 	}
 	psi_leave(psi);
 	return pg;
@@ -66,7 +67,7 @@ static uint64_t brk_set(process_t *p, uint64_t addr)
 	for (uint64_t va = cur; va < new_brk; va += PAGE_SIZE) {
 		void *page = NULL;
 		if (cgroup_charge_mem(vm, p->cgroup, PAGE_SIZE) == 0) {
-			page = mm_alloc_page_oom();
+			page = mm_alloc_page_oom(va);
 			if (!page) cgroup_uncharge_mem(vm, PAGE_SIZE);
 		}
 		if (!page) {
@@ -305,10 +306,21 @@ static long mmap_huge_2m(process_t *p, uint64_t addr, size_t len, int prot, int 
 }
 
 /* Pick the address of a page-granular mapping: the caller's for MAP_FIXED,
- * else the next free stretch of the mmap window. 0, or -ENOMEM: no room. */
-static long mmap_pick_va(process_t *p, uint64_t addr, size_t len, int flags, uint64_t *vap)
+ * else the next free stretch of the mmap window. A file mapping starts at the
+ * cache colour of its file offset, as Linux's colour alignment on MIPS, so
+ * every task maps a file page where the kernel caches it (pmm_alloc_colour);
+ * a shared one placed elsewhere by MAP_FIXED is refused there. 0, -EINVAL, or
+ * -ENOMEM: no room. */
+static long mmap_pick_va(process_t *p, uint64_t addr, size_t len, int flags, uint64_t off, uint64_t *vap)
 {
-	if ((flags & MAP_FIXED) && addr) { *vap = addr & ~(uint64_t)(PAGE_SIZE - 1); return 0; }
+	uint64_t cmask = (uint64_t)(pmm_colours() - 1) << PAGE_SHIFT;
+	int file = !(flags & MAP_ANONYMOUS);
+	if ((flags & MAP_FIXED) && addr) {
+		if (file && (flags & MAP_SHARED) && ((addr - off) & cmask)) return -EINVAL;
+		*vap = addr & ~(uint64_t)(PAGE_SIZE - 1);
+		return 0;
+	}
+	if (!file) cmask = 0;
 	/* The bump cursor lives on the (thread-shared) address space; bump it
 	 * under fault_lock so two threads mmap'ing at once get distinct ranges
 	 * instead of the same VA. The window ends below the 1 GB-hugepage window
@@ -316,11 +328,12 @@ static long mmap_pick_va(process_t *p, uint64_t addr, size_t len, int flags, uin
 	 * returns ENOMEM when no region fits) rather than colliding. */
 	uint64_t ceil = HUGE1G_VA_BASE;
 	uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
-	if (p->vm->mmap_next + len > ceil || p->vm->mmap_next + len < p->vm->mmap_next) {
+	uint64_t va = p->vm->mmap_next + ((off - p->vm->mmap_next) & cmask);
+	if (va + len > ceil || va + len < va || va < p->vm->mmap_next) {
 		spin_unlock_irq(&p->vm->fault_lock, cf);
 		return -ENOMEM;
 	}
-	*vap = p->vm->mmap_next; p->vm->mmap_next += len;
+	*vap = va; p->vm->mmap_next = va + len;
 	spin_unlock_irq(&p->vm->fault_lock, cf);
 	return 0;
 }
@@ -339,7 +352,7 @@ static long mmap_anon(process_t *p, uint64_t va, size_t len, int prot, int flags
 		if (len / PAGE_SIZE > buddy_total_pages()) return -ENOMEM;
 		if (cgroup_charge_mem(p->vm, p->cgroup, (long)len) != 0) { cgroup_oom_kill(p->cgroup); return -ENOMEM; } /* over memory.max */
 		for (uint64_t v = va; v < va + len; v += PAGE_SIZE) {
-			void *pg = mm_alloc_page_oom();
+			void *pg = mm_alloc_page_oom(v);
 			if (!pg) { map_undo(p, va, v, len); kprintf(KERN_WARN "mm: mmap out of memory pid=%llu va=0x%llx len=%zu free=%llu\n", p->pid, va, len, pmm_free_pages()); return -ENOMEM; }
 			memset((void *)PHYS_TO_VIRT(pg), 0, PAGE_SIZE);
 			if (!(flags & MAP_SHARED)) anon_page_mark((uint64_t)pg);
@@ -444,7 +457,7 @@ static long mmap_file_copy(const mmap_file_t *m)
 
 	uint64_t file_off = m->off;
 	for (uint64_t v = va; v < va + len; v += PAGE_SIZE) {
-		void *pg = buddy_alloc(0);
+		void *pg = pmm_alloc_colour(PMM_KEY_VA(v));   /* shared: v is aligned to the file's page index */
 		if (!pg) { map_undo(p, va, v, len); return -ENOMEM; }
 		void *pg_virt = (void *)PHYS_TO_VIRT(pg);
 		memset(pg_virt, 0, PAGE_SIZE);
@@ -569,7 +582,8 @@ static long sys_mmap(uint64_t addr, size_t len, int prot, int flags, int fd, uin
 
 	len = (len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
 	uint64_t va;
-	if (mmap_pick_va(p, addr, len, flags, &va) != 0) return -ENOMEM;
+	long pr = mmap_pick_va(p, addr, len, flags, off, &va);
+	if (pr) return pr;
 	/* a page left under the new one would be lost to its owner and to the allocator */
 	if (flags & MAP_FIXED) drop_old_pages(p, va, len);
 
@@ -726,7 +740,7 @@ static long sys_mprotect(uint64_t addr, size_t len, int prot)
 				continue;
 			}
 			if (cgroup_charge_mem(p->vm, p->cgroup, PAGE_SIZE) != 0) return -ENOMEM;
-			void *pg = buddy_alloc(0);
+			void *pg = pmm_alloc_colour(PMM_KEY_VA(va));
 			if (!pg) { cgroup_uncharge_mem(p->vm, PAGE_SIZE); return -ENOMEM; }
 			memset((void *)PHYS_TO_VIRT(pg), 0, PAGE_SIZE);
 			if (!mprotect_fill(p, va, (uint64_t)pg, vmflags)) {   /* filled meanwhile */
@@ -873,7 +887,7 @@ static void mm_prefault(process_t *p, uint64_t addr, size_t len)
 		if (arch_vm_get_paddr(p->vm->root, va)) continue;
 		if (swap_fault_at(p->vm, va) != 0) continue;   /* was out on swap: read back in */
 		if (cgroup_charge_mem(p->vm, p->cgroup, PAGE_SIZE) != 0) return;
-		void *pg = mm_alloc_page_oom();
+		void *pg = mm_alloc_page_oom(va);
 		if (!pg) { cgroup_uncharge_mem(p->vm, PAGE_SIZE); return; }
 		memset((void *)PHYS_TO_VIRT(pg), 0, PAGE_SIZE);
 		if (!(vfl & VMA_SHARED)) anon_page_mark((uint64_t)pg);

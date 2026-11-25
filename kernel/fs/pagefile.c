@@ -83,8 +83,9 @@ static void pf_uncharge(pagefile_t *pf, uint64_t n, uint64_t data)
 	pf->charged -= n;
 }
 
-/* a zeroed, charged page; 0 with *err set when it cannot be had */
-static uint64_t pf_new_page(pagefile_t *pf, int *err, int is_data)
+/* a zeroed, charged page; 0 with *err set when it cannot be had. A data page
+ * takes the cache colour of its index, where every mapping of it lands. */
+static uint64_t pf_new_page(pagefile_t *pf, int *err, int is_data, uint64_t idx)
 {
 	uint64_t data = is_data ? PAGE_SIZE : 0;
 	*err = -28; /* ENOSPC */
@@ -95,7 +96,7 @@ static uint64_t pf_new_page(pagefile_t *pf, int *err, int is_data)
 		return 0;
 	}
 	pf->charged += PAGE_SIZE;
-	uint64_t pa = (uint64_t)buddy_alloc(0);
+	uint64_t pa = (uint64_t)(is_data ? pmm_alloc_colour(idx) : buddy_alloc(0));
 	if (!pa) { pf_uncharge(pf, PAGE_SIZE, data); return 0; }
 	memset((void *)PHYS_TO_VIRT(pa), 0, PAGE_SIZE);
 	return pa;
@@ -114,7 +115,7 @@ static uint64_t pf_get_page(pagefile_t *pf, uint64_t idx, int *err)
 	while (idx >> (FANOUT_BITS * pf->height)) {
 		uint64_t n = 0;
 		if (pf->root) {
-			n = pf_new_page(pf, err, 0);
+			n = pf_new_page(pf, err, 0, 0);
 			if (!n) return 0;
 			slots(n)[0] = pf->root;
 		}
@@ -127,14 +128,14 @@ static uint64_t pf_get_page(pagefile_t *pf, uint64_t idx, int *err)
 	uint64_t *slot = &pf->root;
 	for (int l = pf->height; l > 0; l--) {
 		if (!*slot) {
-			uint64_t n = pf_new_page(pf, err, 0);
+			uint64_t n = pf_new_page(pf, err, 0, 0);
 			if (!n) return 0;
 			pf_publish(pf, slot, n);
 		}
 		slot = &slots(*slot)[(idx >> (FANOUT_BITS * (l - 1))) & (FANOUT - 1)];
 	}
 	if (!*slot) {
-		uint64_t n = pf_new_page(pf, err, 1);
+		uint64_t n = pf_new_page(pf, err, 1, idx);
 		if (!n) return 0;
 		pf_publish(pf, slot, n);
 	}

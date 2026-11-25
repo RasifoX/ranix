@@ -12,6 +12,7 @@
 #include <kernel/pstore.h>
 #include <kernel/hal.h>
 #include <kernel/pci.h>
+#include <kernel/mm/pmm.h>
 #include <drivers/serial/uart.h>
 
 #define WEAK __attribute__((weak))
@@ -59,6 +60,9 @@ WEAK void prof_init(void) {}
 /* /dev/mem (drivers/char/mem.c): may root map the physical page at pa? Only a
  * board that knows its register windows says yes, and never for RAM, as Linux's
  * STRICT_DEVMEM: with no board answer nothing is mapped. */
+/* data caches that do not alias: one colour (include/kernel/mm/pmm.h) */
+WEAK uint32_t arch_cache_colours(void) { return 1; }
+
 WEAK int arch_devmem_allowed(uint64_t pa)
 {
 	(void)pa;

@@ -736,6 +736,10 @@ static int fill_vmstat(char *buf, size_t sz)
 	pb_str(&b, "kfree_bad "); pb_u64(&b, heap_bad_frees); pb_char(&b, '\n');   /* Ranix: bad frees since boot */
 	pb_str(&b, "kmalloc_live "); pb_u64(&b, (uint64_t)heap_live_blocks); pb_char(&b, '\n');        /* Ranix */
 	pb_str(&b, "kmalloc_live_bytes "); pb_u64(&b, (uint64_t)heap_live_bytes); pb_char(&b, '\n');  /* Ranix */
+	/* Ranix: user pages handed out at another cache colour than asked, and user
+	 * mappings made at another colour than their page's (include/kernel/mm/pmm.h) */
+	pb_str(&b, "colour_alloc_miss "); pb_u64(&b, pmm_colour_miss); pb_char(&b, '\n');
+	pb_str(&b, "colour_map_miss "); pb_u64(&b, pmm_colour_map_miss); pb_char(&b, '\n');
 	return (int)(sz - b.rem);
 }
 

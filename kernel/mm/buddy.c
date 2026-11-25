@@ -127,6 +127,28 @@ static void buddy_free_locked(uint64_t addr, int ord)
 	push(ord, p);
 }
 
+/* Hand out the block at page p, already off the free lists, as allocated.
+ * Caller holds buddy_lock. */
+static void *buddy_take_locked(uint64_t p, int ord)
+{
+	uint64_t addr = paddr(p);
+	blk_order[p] = (uint8_t)ord;
+
+	if (!buddy_poison_ok(addr, ord))
+		kprintf(KERN_ERR "mm: use-after-free write at 0x%llx ord=%d, poison clobbered\n", addr, ord);
+
+	uint64_t npg = 1ul << ord;
+	_free_pages -= npg;
+	for (uint64_t i = 0; i < npg; i++) {
+		uint64_t idx = (addr + (i << PAGE_SHIFT)) >> PAGE_SHIFT;
+		if (idx < _npages) {
+			mem_map[idx].refcount = 1;
+			mem_map[idx].flags &= PG_MANAGED;
+		}
+	}
+	return (void *)addr;
+}
+
 /* Carve a block of `ord` off the free list (splitting larger if needed) and
  * return it allocated. Caller holds buddy_lock. NULL on OOM. */
 static void *buddy_alloc_locked(int ord)
@@ -151,21 +173,7 @@ static void *buddy_alloc_locked(int ord)
 		push(o, half_p);
 	}
 
-	blk_order[p] = (uint8_t)ord;
-
-	if (!buddy_poison_ok(addr, ord))
-		kprintf(KERN_ERR "mm: use-after-free write at 0x%llx ord=%d, poison clobbered\n", addr, ord);
-
-	uint64_t npg = 1ul << ord;
-	_free_pages -= npg;
-	for (uint64_t i = 0; i < npg; i++) {
-		uint64_t idx = (addr + (i << PAGE_SHIFT)) >> PAGE_SHIFT;
-		if (idx < _npages) {
-			mem_map[idx].refcount = 1;
-			mem_map[idx].flags &= PG_MANAGED;
-		}
-	}
-	return (void *)addr;
+	return buddy_take_locked(p, ord);
 }
 
 /*
@@ -379,3 +387,61 @@ uint64_t buddy_free_pages(void)
 
 /* what the allocator was given: _npages also spans holes and reserved windows */
 uint64_t buddy_total_pages(void) { return _managed; }
+
+/* An order-0 page of colour (its page number's low bits, mask = colours - 1):
+ * this CPU's magazine first, then a short walk of the free single pages, then a
+ * block that holds every colour, split, the rest going back. NULL when none of
+ * that colour is to be had; the caller decides what else will do. */
+void *buddy_alloc_colour(uint32_t colour, uint32_t mask)
+{
+	if (buddy_mags) {
+		uint64_t fl = irq_save();
+		buddy_mag_t *mag = this_mag();
+		for (uint32_t i = mag ? mag->n : 0; i-- > 0;) {
+			uint64_t p = mag->pg[i];
+			if ((p & mask) != colour) continue;
+			mag->pg[i] = mag->pg[--mag->n];
+			uint64_t addr = paddr(p);
+			if (p < _npages) {
+				mem_map[p].flags &= PG_MANAGED;   /* clears PG_CACHED */
+				mem_map[p].refcount = 1;
+			}
+			int bad = !buddy_poison_ok(addr, 0);
+			irq_restore(fl);
+			if (bad)
+				kprintf(KERN_ERR "mm: use-after-free write at 0x%llx ord=0, poison clobbered\n", addr);
+			return (void *)addr;
+		}
+		irq_restore(fl);
+	}
+	uint64_t f = spin_lock_irq(&buddy_lock);
+	void *r = NULL;
+	uint64_t p = free_list[0];
+	for (int n = 0; p != BUDDY_NIL && n < 64; p = mem_map[p].free_next, n++) {
+		if ((p & mask) != colour) continue;
+		list_remove(0, p);
+		bm_clr(p);
+		r = buddy_take_locked(p, 0);
+		break;
+	}
+	int ord = 0;
+	while ((1u << ord) <= mask) ord++;
+	int o = ord;
+	while (!r && o < BUDDY_MAX_ORDER && free_list[o] == BUDDY_NIL) o++;
+	if (!r && o < BUDDY_MAX_ORDER) {
+		uint64_t b = pidx((uint64_t)buddy_alloc_locked(ord));
+		/* the block's pages are still poisoned (taking only checks the stamp) */
+		for (uint64_t i = 0; i < (1ull << ord); i++) {
+			if (!r && ((b + i) & mask) == colour) { r = (void *)paddr(b + i); continue; }
+			buddy_free_locked(paddr(b + i), 0);
+		}
+		if (r) {   /* the kept page: an order-0 block of its own */
+			uint64_t kp = pidx((uint64_t)r);
+			blk_order[kp] = 0;
+			mem_map[kp].refcount = 1;
+			mem_map[kp].flags &= PG_MANAGED;
+		}
+	}
+	spin_unlock_irq(&buddy_lock, f);
+	return r;
+}

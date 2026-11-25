@@ -11,6 +11,26 @@ uint64_t pmm_init(uint64_t base, uint64_t limit) { return buddy_init(base, limit
 void     pmm_free_region(uint64_t addr, uint64_t size) { buddy_add_region(addr, size); }
 void    *pmm_alloc(void)   { return buddy_alloc(0); }
 
+volatile uint64_t pmm_colour_miss, pmm_colour_map_miss;
+/* asked each time: the arch learns its caches during boot, after the first
+ * pages are handed out */
+uint32_t pmm_colours(void)
+{
+	uint32_t n = arch_cache_colours();
+	return (n && !(n & (n - 1))) ? n : 1;   /* a power of two, else none */
+}
+
+void *pmm_alloc_colour(uint64_t key)
+{
+	uint32_t n = pmm_colours();
+	if (n == 1) return buddy_alloc(0);
+	void *p = buddy_alloc_colour((uint32_t)(key & (n - 1)), n - 1);
+	if (p) return p;
+	p = buddy_alloc(0);
+	if (p) atomic_fetch_add64(&pmm_colour_miss, 1);
+	return p;
+}
+
 static spinlock_t pmm_lock = SPINLOCK_INIT;
 
 void pmm_hold(void *p)

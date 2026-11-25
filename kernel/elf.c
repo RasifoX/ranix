@@ -13,6 +13,7 @@
 #include <kernel/proc.h>
 #include <kernel/hal.h>
 #include <kernel/mm/vm.h>
+#include <kernel/mm/pmm.h>
 
 /* Image source: a buffer already in memory, or an open file. Reading through
  * this keeps a large executable out of one contiguous kernel allocation. */
@@ -83,7 +84,7 @@ static int elf_map_pages(vm_space_t *vm, process_t *cur, uint64_t vstart, uint64
 			continue;
 		}
 		if (cgroup_charge_mem(vm, cur ? cur->cgroup : NULL, PAGE_SIZE) != 0) return -12;
-		void *page_phys = buddy_alloc(0);
+		void *page_phys = pmm_alloc_colour(PMM_KEY_VA(va));
 		if (!page_phys) return -1;
 		memset((void *)PHYS_TO_VIRT(page_phys), 0, PAGE_SIZE);
 		vm_map(vm, va, (uint64_t)page_phys, vmflags);

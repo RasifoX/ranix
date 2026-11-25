@@ -258,11 +258,12 @@ long swap_writeback(const uint64_t *pages, int n)
 	return freed;
 }
 
-/* A page for swap-in: reclaim, then the OOM killer, as a fault would. */
-static uint64_t swapin_alloc(void)
+/* A page for swap-in at va's colour (every sharer maps it at va, as forked):
+ * reclaim, then the OOM killer, as a fault would. */
+static uint64_t swapin_alloc(uint64_t va)
 {
 	for (int i = 0; i < 8; i++) {
-		void *pg = buddy_alloc(0);
+		void *pg = pmm_alloc_colour(PMM_KEY_VA(va));
 		if (pg) return (uint64_t)pg;
 		if (swap_reclaim(32, RECLAIM_ANON) > 0) continue;
 		if (oom_kill_alloc_ex(1) != OOM_KILLED_OTHER) break;
@@ -285,7 +286,7 @@ static void cache_add_reading(swap_area_t *a, uint64_t slot, uint64_t e, uint64_
 /* The page of swap entry e, with a reference for the caller: from the cache,
  * or read in. -ENOENT: the entry no longer names a used slot (the caller
  * looks at its page table again). -ENOMEM, -EIO. */
-static int swap_in_page(uint64_t e, uint64_t *pap)
+static int swap_in_page(uint64_t e, uint64_t *pap, uint64_t va)
 {
 	uint64_t slot = swp_slot(e), np = 0;
 	for (;;) {
@@ -306,7 +307,7 @@ static int swap_in_page(uint64_t e, uint64_t *pap)
 		}
 		if (!np) {                            /* allocate unlocked, then look again */
 			spin_unlock_irq(&swap_lock, f);
-			if (!(np = swapin_alloc())) return -ENOMEM;
+			if (!(np = swapin_alloc(va))) return -ENOMEM;
 			continue;
 		}
 		cache_add_reading(a, slot, e, np);
@@ -376,7 +377,7 @@ int swap_fault(vm_space_t *vs, uint64_t va, uint64_t e, int is_write)
 	(void)is_write;   /* a write to a shared page faults again and copies */
 	uint64_t pa = 0;
 	unsigned psi = psi_enter(PSI_MEM);         /* a swap-in is a memory stall */
-	int r = swap_in_page(e, &pa);
+	int r = swap_in_page(e, &pa, va);
 	psi_leave(psi);
 	uint64_t lf = spin_lock_irq(&vs->fault_lock);
 	uint64_t *pte = arch_pte_find(vs, va);

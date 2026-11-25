@@ -547,6 +547,8 @@ check "c-abiguard" "OK"                "$(timeout 20 /bin/test_abiguard 2>&1 | t
 check "c-adjtime"         "OK"                 "$(timeout 30 /bin/test_adjtime 2>&1 | tail -1)"
 # a file mapped at a nonzero offset (mmap2's units on a 32-bit arch)
 check "c-mmapoff"         "OK"                 "$(timeout 20 /bin/test_mmapoff 2>&1 | tail -1)"
+# a page seen at two cache colours (BMIPS4350 D-cache): every view sees every store
+check "c-mmapalias"       "OK"                 "$(timeout 60 /bin/test_mmapalias 2>&1 | tail -1)"
 # /dev/mem: RAM never mapped, a user cannot open it
 check "c-devmem"          "OK"                 "$(timeout 20 /bin/test_devmem 2>&1 | tail -1)"
 check "c-ipforward" "OK"               "$(timeout 20 /bin/test_ipforward 2>&1 | tail -1)"

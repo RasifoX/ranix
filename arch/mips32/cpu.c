@@ -12,6 +12,7 @@
 #include <kernel/proc.h>
 #include <kernel/errno.h>
 #include <kernel/time.h>
+#include <kernel/mm/pmm.h>
 #include <asm/cp0.h>
 #include <asm/mmu.h>
 #include <kernel/mm/mmu.h>
@@ -120,11 +121,14 @@ uint64_t arch_counter_ns(uint64_t cnt) { (void)cnt; return 0; }
  * Geometry from Config1. Where a D-cache way is larger than a page (the
  * BMIPS4350's is), one physical page can sit in the cache under two indexes,
  * the kernel's kseg0 one and a user mapping's: they would not see each other's
- * writes. Until mappings are coloured, the whole cache is written back and
- * invalidated wherever a page changes hands (mips_cache_sync_all). QEMU has no
- * caches to speak of; there it costs little. */
+ * writes. User pages are allocated at the colour of their address
+ * (pmm_alloc_colour), so the two views are one; a page mapped at another
+ * colour is written back and dropped by index when its mapping comes and goes
+ * (mips_cache_user_page), and the whole cache wherever a space's pages change
+ * hands at once (mips_cache_sync_all). QEMU has no caches to speak of. */
 static uint32_t d_line = 16, d_size = 16384, i_line = 16, i_size = 16384;
 int mips_cache_aliases;
+static uint32_t d_colours = 1;   /* pages per D-cache way where it aliases */
 
 static void cache_geometry(void)
 {
@@ -135,6 +139,7 @@ static void cache_geometry(void)
 	if (il) { i_line = 2u << il; i_size = (64u << is) * i_line * (ia + 1); }
 	if (dl) { d_line = 2u << dl; d_size = (64u << ds) * d_line * (da + 1); }
 	mips_cache_aliases = dl && (64u << ds) * d_line > PAGE_SIZE;
+	if (mips_cache_aliases) d_colours = (64u << ds) * d_line / PAGE_SIZE;
 	kprintf(KERN_INFO "mips: icache %u KB line %u, dcache %u KB line %u %u-way%s\n",
 	        i_size >> 10, i_line, d_size >> 10, d_line, da + 1,
 	        mips_cache_aliases ? ", aliasing" : "");
@@ -168,8 +173,14 @@ void mips_cache_sync_all(void)
 	arch_flush_icache_all();
 }
 
-/* The lines a user mapping at va can occupy, in every way: by index, so
- * whichever physical page sits there is written back and dropped. */
+/* pages per D-cache way: the colours a page can take (include/kernel/mm/pmm.h) */
+uint32_t arch_cache_colours(void) { return d_colours; }
+
+/* A user mapping of pa at va comes or goes. At the page's own colour the user
+ * and the kernel share the cache lines: nothing to do for data, and only for
+ * code is the kernel's view written back for the I-cache to fetch. At another
+ * colour the lines the mapping can occupy, in every way, are written back and
+ * dropped by index, whichever page sits there, and the kernel's view too. */
 void mips_cache_user_page(uint32_t va, uint64_t pa, int exec)
 {
 	if (!mips_cache_aliases) return;
@@ -178,7 +189,9 @@ void mips_cache_user_page(uint32_t va, uint64_t pa, int exec)
 	ways = ((c1 >> 7) & 7) + 1;
 	waysize = d_size / ways;
 	ioff = va & (waysize - 1) & ~(uint32_t)(PAGE_SIZE - 1);
-	for (uint32_t w = 0; w < ways; w++)
+	int same = ioff == ((uint32_t)pa & (waysize - 1) & ~(uint32_t)(PAGE_SIZE - 1));
+	if (same && !exec) return;
+	for (uint32_t w = 0; !same && w < ways; w++)
 		for (uint32_t o = 0; o < PAGE_SIZE; o += d_line)
 			__asm__ volatile("cache 0x01, 0(%0)" :: "r"(0x80000000u + w * waysize + ioff + o) : "memory");
 	/* the kernel's own view of the page: written back, gone from the cache */

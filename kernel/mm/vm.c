@@ -36,22 +36,13 @@
 #define FAULT_NOMEM   (-2)
 #define RECLAIM_PASSES 4
 
-static void *vm_alloc_page_oom(int may_kill)
+/* a page for a user address: at its colour (pmm_alloc_colour) */
+static void *vm_alloc_page_oom(uint64_t va, int may_kill)
 {
-	void *pg = buddy_alloc(0);
+	void *pg = pmm_alloc_colour(PMM_KEY_VA(va));
 	for (int i = 0; !pg && may_kill && i < OOM_RETRIES; i++) {
 		if (oom_kill_alloc() != OOM_KILLED_OTHER) break;
-		pg = buddy_alloc(0);
-	}
-	return pg;
-}
-
-static void *vm_pmm_page_oom(void)
-{
-	void *pg = pmm_alloc();
-	for (int i = 0; !pg && i < OOM_RETRIES; i++) {
-		if (oom_kill_alloc() != OOM_KILLED_OTHER) break;
-		pg = pmm_alloc();
+		pg = pmm_alloc_colour(PMM_KEY_VA(va));
 	}
 	return pg;
 }
@@ -162,7 +153,7 @@ static inline int fault_not_present(process_t *p, uint64_t vaddr, int may_kill)
 	}
 	if (mf) {
 		if (cgroup_charge_mem(p->vm, p->cgroup, PAGE_SIZE) != 0) return ret; /* over memory.max */
-		void *pg = vm_alloc_page_oom(may_kill);
+		void *pg = vm_alloc_page_oom(vaddr, may_kill);
 		if (pg) {
 			memset((void *)PHYS_TO_VIRT(pg), 0, PAGE_SIZE);
 			if (anon) anon_page_mark((uint64_t)pg);
@@ -211,7 +202,7 @@ static inline int fault_cow_copy(process_t *p, uint64_t vaddr, uint64_t paddr, u
 {
 	int ret = -1;
 	if (cgroup_charge_mem(p->vm, p->cgroup, PAGE_SIZE) != 0) return ret; /* over memory.max */
-	void *new_p = vm_alloc_page_oom(may_kill);
+	void *new_p = vm_alloc_page_oom(vaddr, may_kill);
 	if (!new_p) { cgroup_uncharge_mem(p->vm, PAGE_SIZE); return may_kill ? ret : FAULT_NOMEM; }
 	memcpy((void *)PHYS_TO_VIRT(new_p), (void *)PHYS_TO_VIRT(paddr), PAGE_SIZE);
 	anon_page_mark((uint64_t)new_p);   /* the copy is this space's own */
@@ -263,9 +254,9 @@ static vma_t *file_vma_at(vm_space_t *vs, uint64_t vaddr)
 
 /* A fresh page holding the file's bytes at off (zeros past its end): a private
  * mapping's own page of a file read through read(). 0 with no memory. */
-static uint64_t file_read_page(vfs_file_t *f, uint64_t off)
+static uint64_t file_read_page(vfs_file_t *f, uint64_t off, uint64_t uva)
 {
-	void *pg = buddy_alloc(0);
+	void *pg = pmm_alloc_colour(PMM_KEY_VA(uva));   /* at the colour of where it is mapped */
 	if (!pg) return 0;
 	void *va = (void *)PHYS_TO_VIRT(pg);
 	memset(va, 0, PAGE_SIZE);
@@ -323,7 +314,7 @@ static int fault_file(vm_space_t *vs, vma_t *v, uint64_t vaddr, int is_write, ui
 	if (own) {
 		if (v->flags & VMA_WRITE) mf |= VM_WRITE;   /* the page is this mapping's alone */
 		if (cgroup_charge_mem(vs, NULL, PAGE_SIZE) == 0) {   /* over memory.max: none */
-			phys = file_read_page(f, off);
+			phys = file_read_page(f, off, page);
 			if (!phys) cgroup_uncharge_mem(vs, PAGE_SIZE);
 		}
 	} else {
@@ -579,7 +570,7 @@ size_t vm_access_remote(vm_space_t *vs, uint64_t va, void *kbuf, size_t n, int w
 			if (!(vf & VMA_SHARED) && pg->refcount > 1) {
 				void *np = NULL;
 				if (cgroup_charge_mem(vs, cur->cgroup, PAGE_SIZE) == 0) {
-					np = vm_pmm_page_oom();
+					np = vm_alloc_page_oom(pgva, 1);
 					if (!np) cgroup_uncharge_mem(vs, PAGE_SIZE);
 				}
 				if (!np) { spin_unlock_irq(&vs->fault_lock, lf); break; }
@@ -675,7 +666,7 @@ int vm_fork_policy(vm_space_t *vs, uint64_t va, fork_cache_t *c)
 
 uint64_t vm_fork_copy_page(uint64_t pa)
 {
-	void *n = buddy_alloc(0);
+	void *n = pmm_alloc_colour(pa >> PAGE_SHIFT);   /* the child maps it where the parent has it */
 	if (!n) return 0;
 	memcpy((void *)PHYS_TO_VIRT((uint64_t)n), (const void *)PHYS_TO_VIRT(pa), PAGE_SIZE);
 	anon_page_mark((uint64_t)n);

@@ -42,7 +42,9 @@ static void vdso_refresh(void);
 
 void vdso_init(void)
 {
-	void *p = buddy_alloc(0);
+	/* at the colours of their fixed addresses: the tick's stores to vvar reach
+	 * every task through a D-cache indexed by virtual address (pmm_alloc_colour) */
+	void *p = pmm_alloc_colour(PMM_KEY_VA(VVAR_VADDR));
 	if (!p) return;
 	vvar_phys = (uint64_t)p;
 	vvar_k = (struct vdso_vvar *)PHYS_TO_VIRT(vvar_phys);
@@ -51,7 +53,7 @@ void vdso_init(void)
 	vdso_npg = (int)((vdso_image_len + PAGE_SIZE - 1) / PAGE_SIZE);
 	if (vdso_npg > VDSO_MAXPG) vdso_npg = VDSO_MAXPG;
 	for (int i = 0; i < vdso_npg; i++) {
-		void *q = buddy_alloc(0);
+		void *q = pmm_alloc_colour(PMM_KEY_VA(VDSO_VADDR + (uint64_t)i * PAGE_SIZE));
 		if (!q) { vvar_phys = 0; return; }
 		vdso_phys[i] = (uint64_t)q;
 		uint8_t *dst = (uint8_t *)PHYS_TO_VIRT(vdso_phys[i]);
