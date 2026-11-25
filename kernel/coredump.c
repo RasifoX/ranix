@@ -193,7 +193,7 @@ int coredump(process_t *proc, int sig, arch_context_t *tf)
 		fd = vfs_open(path, O_CREAT | O_WRONLY | O_EXCL | O_NOFOLLOW, 0600);
 		me->fs_uid_set = was_set; me->fsuid = was;
 	} else {
-		fd = vfs_open(path, 0x41 /*O_CREAT|O_WRONLY*/ | 0x200 /*O_TRUNC*/, 0600);
+		fd = vfs_open(path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
 	}
 	if (fd < 0) return 0;
 

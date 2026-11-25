@@ -537,8 +537,7 @@ static long sys_dup3(int oldfd, int newfd, int flags)
 #define F_SETFD    2
 #define F_GETFL    3
 #define F_SETFL    4
-#define O_ASYNC_FL 020000
-#define SETFL_MASK (O_APPEND | O_NONBLOCK | O_ASYNC_FL)
+#define SETFL_MASK (O_APPEND | O_NONBLOCK | O_ASYNC)
 #define F_DUPFD_CLOEXEC 1030
 #define F_GETLK    5
 #define F_SETLK    6
@@ -753,7 +752,7 @@ static long sys_fcntl(int fd, int cmd, uint64_t arg)
 		 * reader from a writer */
 		int was = f->flags;
 		f->flags = (f->flags & ~SETFL_MASK) | ((int)arg & SETFL_MASK);
-		if ((was ^ f->flags) & O_ASYNC_FL) pipe_fcntl_async(f);
+		if ((was ^ f->flags) & O_ASYNC) pipe_fcntl_async(f);
 		return 0;
 	}
 	case F_GETLK:

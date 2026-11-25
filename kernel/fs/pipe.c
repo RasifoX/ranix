@@ -572,7 +572,7 @@ void pipe_fcntl_async(vfs_file_t *file)
         return;
     pipe_t *pipe = (pipe_t *)file->inode->priv;
     uint64_t f = spin_lock_irq(&pipe->lock);
-    if (file->flags & 020000 /* O_ASYNC */) pipe->async_rd = file;
+    if (file->flags & O_ASYNC) pipe->async_rd = file;
     else if (pipe->async_rd == file)        pipe->async_rd = NULL;
     spin_unlock_irq(&pipe->lock, f);
 }

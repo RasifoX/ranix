@@ -30,6 +30,19 @@
 	case SYS_ARCH_RENAME:  *ret = sys_rename((const char*)a[0], (const char*)a[1]); break; \
 	case SYS_ARCH_CHMOD:   *ret = sys_chmod((const char*)a[0], (mode_t)a[1]); break; \
 	case SYS_ARCH_GETPGRP: *ret = sys_getpgrp(); break; \
+	case SYS_ARCH_LINK:    *ret = sys_linkat(AT_FDCWD, (const char*)a[0], AT_FDCWD, (const char*)a[1], 0); break; \
+	case SYS_ARCH_SYMLINK: *ret = sys_symlink((const char*)a[0], (const char*)a[1]); break; \
+	case SYS_ARCH_READLINK: *ret = sys_readlinkat_vfs(AT_FDCWD, (const char*)a[0], (char*)a[1], (size_t)a[2]); break; \
+	case SYS_ARCH_CREAT:   *ret = sys_creat((const char*)a[0], (mode_t)a[1]); break; \
+	case SYS_ARCH_CHOWN:   *ret = sys_chown((const char*)a[0], (uid_t)a[1], (gid_t)a[2]); break; \
+	case SYS_ARCH_LCHOWN:  *ret = sys_lchown((const char*)a[0], (uid_t)a[1], (gid_t)a[2]); break; \
+	case O32_TRUNCATE:     *ret = sys_truncate((const char*)a[0], (off_t)(int32_t)a[1]); break;   /* a long */ \
+	case O32_FTRUNCATE:    *ret = sys_ftruncate((int)a[0], (off_t)(int32_t)a[1]); break; \
+	case SYS_ARCH_ALARM:   *ret = sys_alarm((unsigned int)a[0]); break; \
+	case SYS_ARCH_TIME_SYSCALL: *ret = sys_time_syscall((long*)a[0]); break; \
+	case SYS_ARCH_EPOLL_CREATE: *ret = (int)a[0] <= 0 ? -EINVAL : sys_epoll_create1(0); break; \
+	case SYS_ARCH_EVENTFD: *ret = sys_eventfd2((unsigned int)a[0], 0); break;   /* eventfd(initval): no flags argument */ \
+	case SYS_ARCH_INOTIFY_INIT: *ret = sys_inotify_init1(0); break; \
 	case O32_NANOSLEEP:       *ret = sys_nanosleep_time32((const void *)a[0], (void *)a[1]); break; \
 	case O32_CLOCK_GETTIME:   *ret = sys_clock_gettime_time32((int)a[0], (void *)a[1]); break; \
 	case O32_CLOCK_SETTIME:   *ret = sys_clock_settime_time32((int)a[0], (const void *)a[1]); break; \

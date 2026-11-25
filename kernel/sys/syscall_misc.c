@@ -522,7 +522,7 @@ static long sys_fchdir(int fd)
 
 static long sys_creat(const char *path, mode_t mode)
 {
-	return sys_open(path, 0101 /* O_CREAT|O_WRONLY */ | 01000 /* O_TRUNC */, mode);
+	return sys_open(path, O_CREAT | O_WRONLY | O_TRUNC, mode);   /* the ABI's values (asm/fcntl.h) */
 }
 
 static long sys_lchown(const char *path, uid_t uid, gid_t gid)
@@ -756,7 +756,7 @@ static long do_mknod(const char *kp, mode_t mode, uint64_t dev)
 	if (type == 0x2000 /* S_IFCHR */ || type == 0x6000 /* S_IFBLK */)
 		return vfs_mknod(kp, mode, (dev_t)dev);
 	if (type == 0 || type == 0x8000 /* S_IFREG */) {
-		int fd = vfs_open(kp, 0x41 /*O_CREAT|O_WRONLY*/, mode & 0777);
+		int fd = vfs_open(kp, O_CREAT | O_WRONLY, mode & 0777);
 		if (fd < 0) return fd;
 		vfs_close(fd);
 		return 0;

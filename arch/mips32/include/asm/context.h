@@ -387,6 +387,8 @@ void mips_syscall_ret(arch_context_t *ctx, long v);
 #define O32_LLSEEK       4140
 #define O32_PREAD64      4200
 #define O32_PWRITE64     4201
+#define O32_TRUNCATE     4092   /* truncate(path, long) */
+#define O32_FTRUNCATE    4093
 #define O32_TRUNCATE64   4211
 #define O32_FTRUNCATE64  4212
 #define O32_READAHEAD    4223

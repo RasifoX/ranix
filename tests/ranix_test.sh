@@ -547,6 +547,8 @@ check "c-abiguard" "OK"                "$(timeout 20 /bin/test_abiguard 2>&1 | t
 check "c-adjtime"         "OK"                 "$(timeout 30 /bin/test_adjtime 2>&1 | tail -1)"
 # a file mapped at a nonzero offset (mmap2's units on a 32-bit arch)
 check "c-mmapoff"         "OK"                 "$(timeout 20 /bin/test_mmapoff 2>&1 | tail -1)"
+# the pre-*at system calls an ABI numbers (mips o32 had twelve with no case)
+check "c-legacycalls"     "OK"                 "$(timeout 20 /bin/test_legacycalls 2>&1 | tail -1)"
 # a page seen at two cache colours (BMIPS4350 D-cache): every view sees every store
 check "c-mmapalias"       "OK"                 "$(timeout 60 /bin/test_mmapalias 2>&1 | tail -1)"
 # /dev/mem: RAM never mapped, a user cannot open it

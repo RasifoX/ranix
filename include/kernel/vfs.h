@@ -67,6 +67,9 @@
 #ifndef O_CLOEXEC
 #define O_CLOEXEC   0x80000
 #endif
+#ifndef O_ASYNC
+#define O_ASYNC     0x2000     /* FASYNC: SIGIO when I/O is possible */
+#endif
 #ifndef O_PATH
 #define O_PATH      0x200000   /* 010000000: names a file, opens nothing (same on every Linux ABI) */
 #endif
