@@ -617,6 +617,8 @@ typedef struct {
 #define PROC_F_NET_IF6   24
 #define PROC_F_NET_UNIX  29
 #define PROC_F_NET_PNP   27
+#define PROC_F_NET_TCP6  112   /* /proc/net/tcp6 */
+#define PROC_F_NET_UDP6  113   /* /proc/net/udp6 */
 
 /* /proc/sys entries */
 #define PROC_F_SYS_HZ            30
@@ -732,6 +734,7 @@ static int fill_asess_tasks(uint64_t id, char *buf, size_t sz);
 static int fill_asess_denied(uint64_t id, char *buf, size_t sz);
 static int fill_net_dev(char *buf, size_t sz);
 static int fill_net_tcp(char *buf, size_t sz);
+static int fill_net_inet6(char *buf, size_t sz, int type);
 static int fill_net_udp(char *buf, size_t sz);
 static int fill_net_route(char *buf, size_t sz);
 static int fill_net_if_inet6(char *buf, size_t sz);
@@ -974,6 +977,8 @@ static int procfs_fill(procfs_inode_priv_t *pr, char *tmp, size_t sz)
 	case PROC_F_NET_DEV:   n = fill_net_dev(tmp,   sz); break;
 	case PROC_F_NET_TCP:   n = fill_net_tcp(tmp,   sz); break;
 	case PROC_F_NET_UDP:   n = fill_net_udp(tmp,   sz); break;
+	case PROC_F_NET_TCP6:  n = fill_net_inet6(tmp, sz, SOCK_STREAM); break;
+	case PROC_F_NET_UDP6:  n = fill_net_inet6(tmp, sz, SOCK_DGRAM); break;
 	case PROC_F_NET_ROUTE: n = fill_net_route(tmp, sz); break;
 	case PROC_F_NET_IF6:   n = fill_net_if_inet6(tmp, sz); break;
 	case PROC_F_NET_UNIX:  n = fill_net_unix(tmp,  sz); break;
@@ -2946,6 +2951,54 @@ static void pb_addr_hex(pb_t *b, uint32_t host)
 	pb_hex8(b, htonl(host));
 }
 
+/* An IPv6 address as Linux prints it in /proc/net/{tcp6,udp6}: its four 32-bit
+ * words, each read in the CPU's own order. */
+static void pb_addr6_hex(pb_t *b, const in6_addr_t *a)
+{
+	for (int i = 0; i < 4; i++) {
+		uint32_t w;
+		memcpy(&w, (const uint8_t *)a + 4 * i, 4);
+		pb_hex8(b, w);
+	}
+}
+
+/* /proc/net/tcp6 and udp6: AF_INET6 sockets, in the IPv4 files' columns (netstat,
+ * ss and busybox netstat read both; without them netstat -tln printed an error) */
+static int fill_net_inet6(char *buf, size_t sz, int type)
+{
+	pb_t b = {buf, sz};
+	pb_str(&b, "  sl  local_address                         remote_address                        "
+	           "st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
+	int sl = 0;
+	for (int i = 0; i < gsock_cap; i++) {
+		socket_t *s = gsock[i];
+		if (!s || s->type != type || s->domain != AF_INET6) continue;
+		pb_str(&b, "   ");
+		pb_u64(&b, (uint64_t)sl);
+		pb_str(&b, ": ");
+		pb_addr6_hex(&b, &s->local_ip6);
+		pb_char(&b, ':');
+		pb_hex4(&b, s->local_port);
+		pb_char(&b, ' ');
+		pb_addr6_hex(&b, &s->remote_ip6);
+		pb_char(&b, ':');
+		pb_hex4(&b, s->remote_port);
+		pb_char(&b, ' ');
+		unsigned st = type != SOCK_STREAM ? 0x07
+		            : (unsigned)s->tcp_state < sizeof linux_tcp_state ? linux_tcp_state[s->tcp_state] : 0x07;
+		static const char hx[] = "0123456789ABCDEF";
+		pb_char(&b, hx[st >> 4]);
+		pb_char(&b, hx[st & 0xF]);
+		pb_str(&b, " 00000000:00000000 00:00000000 00000000 ");
+		pb_u64col(&b, s->own_uid, 5);
+		pb_str(&b, "        0 ");
+		pb_u64(&b, (uint64_t)(0x10000 + i));
+		pb_str(&b, " 1 0000000000000000\n");
+		sl++;
+	}
+	return (int)(sz - b.rem);
+}
+
 static int fill_net_tcp(char *buf, size_t sz)
 {
 	pb_t b = {buf, sz};
@@ -3135,6 +3188,8 @@ static const struct { const char *name; int type; } net_files[] = {
 	{ "dev",     PROC_F_NET_DEV   },
 	{ "tcp",     PROC_F_NET_TCP   },
 	{ "udp",     PROC_F_NET_UDP   },
+	{ "tcp6",    PROC_F_NET_TCP6  },
+	{ "udp6",    PROC_F_NET_UDP6  },
 	{ "route",   PROC_F_NET_ROUTE },
 	{ "if_inet6",PROC_F_NET_IF6   },
 	{ "unix",    PROC_F_NET_UNIX  },

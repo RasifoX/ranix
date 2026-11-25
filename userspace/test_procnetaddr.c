@@ -6,7 +6,8 @@
  * the network-order word printed in the CPU's own order, so a reader that
  * scans the hex into a uint32_t and stores it in an in_addr gets the address
  * back on either byte order (busybox route, netstat, ss). Checks a TCP listener
- * and a UDP socket on 127.0.0.2, and the connected route of every device with
+ * and a UDP socket on 127.0.0.2 and on ::1 or :: (tcp6/udp6: four such words), and
+ * the connected route of every device with
  * an address and a broadcast link. Prints FAIL lines, then OK or FAIL. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -41,6 +42,43 @@ static int has_sock(const char *file, struct in_addr want, unsigned port)
 	return found;
 }
 
+/* a "W0W1W2W3:PPPP" field: four words, each in the CPU's order */
+static int has_sock6(const char *file, struct in6_addr want, unsigned port)
+{
+	FILE *f = fopen(file, "r");
+	char line[512];
+	int found = 0;
+	if (!f) return 0;
+	if (!fgets(line, sizeof line, f)) { fclose(f); return 0; }
+	while (fgets(line, sizeof line, f)) {
+		unsigned sl, w[4], p;
+		if (sscanf(line, " %u: %8X%8X%8X%8X:%4X", &sl, &w[0], &w[1], &w[2], &w[3], &p) != 6) continue;
+		struct in6_addr got;
+		memcpy(&got, w, 16);
+		if (!memcmp(&got, &want, 16) && p == port) found = 1;
+	}
+	fclose(f);
+	return found;
+}
+
+/* on ::1 where the host has it (its words show the order), else on :: */
+static int sock6_on(int type, unsigned *port, struct in6_addr *at)
+{
+	int s = socket(AF_INET6, type, 0);
+	struct sockaddr_in6 a = { .sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT };
+	socklen_t l = sizeof a;
+	if (s >= 0 && bind(s, (struct sockaddr *)&a, sizeof a) != 0) {
+		a.sin6_addr = in6addr_any;
+		if (bind(s, (struct sockaddr *)&a, sizeof a) != 0) return -1;
+	}
+	if (s < 0) return -1;
+	*at = a.sin6_addr;
+	if (type == SOCK_STREAM && listen(s, 1) != 0) return -1;
+	getsockname(s, (struct sockaddr *)&a, &l);
+	*port = ntohs(a.sin6_port);
+	return s;
+}
+
 static int sock_on(int type, const char *ip, unsigned *port)
 {
 	int s = socket(AF_INET, type, 0);
@@ -63,6 +101,12 @@ int main(void)
 	CHECK(t >= 0 && u >= 0, "sockets on 127.0.0.2: %s", strerror(errno));
 	CHECK(has_sock("/proc/net/tcp", lo2, tp), "/proc/net/tcp has no 127.0.0.2:%u read in CPU order", tp);
 	CHECK(has_sock("/proc/net/udp", lo2, up), "/proc/net/udp has no 127.0.0.2:%u read in CPU order", up);
+	unsigned tp6 = 0, up6 = 0;
+	struct in6_addr ta, ua;
+	int t6 = sock6_on(SOCK_STREAM, &tp6, &ta), u6 = sock6_on(SOCK_DGRAM, &up6, &ua);
+	CHECK(t6 >= 0 && u6 >= 0, "sockets on [::]: %s", strerror(errno));
+	CHECK(has_sock6("/proc/net/tcp6", ta, tp6), "/proc/net/tcp6 has no socket on port %u", tp6);
+	CHECK(has_sock6("/proc/net/udp6", ua, up6), "/proc/net/udp6 has no socket on port %u", up6);
 
 	/* every device with an address has its connected route, read the same way */
 	struct if_nameindex *ifs = if_nameindex();
@@ -93,7 +137,7 @@ int main(void)
 		checked++;
 	}
 	if_freenameindex(ifs);
-	close(s); close(t); close(u);
+	close(s); close(t); close(u); close(t6); close(u6);
 	printf("devices %d\n", checked);
 	puts(fails ? "FAIL" : "OK");
 	return fails != 0;
