@@ -13,6 +13,7 @@ void *kmalloc_buf(size_t size);   /* not zeroed: a buffer filled before it is re
 void kfree(void *ptr);
 int  kmem_is_block(const void *ptr);              /* a live block of this heap */
 int  kmem_last_free(const void *ptr, void *by[3]);  /* who freed it last (3 frames), 0: unknown */
-extern uint64_t heap_bad_frees;   /* kfree of a block that is not a live one ("kfree bad ptr") */
+extern uint64_t heap_bad_frees;
+extern int64_t heap_live_blocks, heap_live_bytes;   /* kmalloc'd and not freed (/proc/vmstat) */   /* kfree of a block that is not a live one ("kfree bad ptr") */
 
 #endif

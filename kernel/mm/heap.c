@@ -60,6 +60,18 @@ void heap_init(void) {
         free_lists[i] = NULL;
 }
 
+/* Blocks given out and not yet freed, and their bytes as the allocator counts
+ * them (the class's chunk, the large block's pages): /proc/vmstat kmalloc_live
+ * and kmalloc_live_bytes (Ranix), what a leak test watches go back to where it
+ * started. */
+int64_t heap_live_blocks, heap_live_bytes;
+
+static inline void heap_live_add(int64_t blocks, int64_t bytes)
+{
+    __atomic_add_fetch(&heap_live_blocks, blocks, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&heap_live_bytes, bytes, __ATOMIC_RELAXED);
+}
+
 static void *kmalloc_raw(size_t size) {
     /* user-derived sizes reach here: the header add and the order loop below
      * must not wrap */
@@ -85,6 +97,7 @@ static void *kmalloc_raw(size_t size) {
             heap_header_t *hdr = (heap_header_t *)node;
             hdr->magic = HEAP_MAGIC;
             hdr->class_idx = (uint32_t)i;
+            heap_live_add(1, size_classes[i]);
             return (void *)(hdr + 1);
         }
 
@@ -117,6 +130,7 @@ static void *kmalloc_raw(size_t size) {
         }
 
         spin_unlock_irq(&heap_lock, f);
+        heap_live_add(1, chunk);
         return (void *)(hdr + 1);
     }
 
@@ -136,6 +150,7 @@ static void *kmalloc_raw(size_t size) {
     hdr->magic     = HEAP_LARGE;
     hdr->class_idx = (uint32_t)ord;
     spin_unlock_irq(&heap_lock, f);
+    heap_live_add(1, (size_t)PAGE_SIZE << ord);
     return (void *)(hdr + 1);
 }
 
@@ -222,6 +237,7 @@ void kfree(void *ptr) {
     if (hdr->magic == HEAP_LARGE) {
         uint32_t ord = hdr->class_idx;
         hdr->magic = 0;                     /* a second kfree finds no block */
+        heap_live_add(-1, -(int64_t)((size_t)PAGE_SIZE << ord));
         if (ord < LARGE_CACHE_ORDERS && large_cached[ord] < LARGE_CACHE_MAX)
             large_cache[ord][large_cached[ord]++] = hdr;
         else
@@ -231,6 +247,7 @@ void kfree(void *ptr) {
         if (i >= NUM_CLASSES) {
             kpanic("kfree: invalid SLAB class index");
         }
+        heap_live_add(-1, -(int64_t)size_classes[i]);
 
         /* Return chunk to free list */
         slab_node_t *node = (slab_node_t *)hdr;

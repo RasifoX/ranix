@@ -1547,6 +1547,10 @@ fi
 # A free of a block that is not a live heap block is memory corruption waiting
 # to happen; the heap logs it and goes on. Any one fails the whole run: the
 # count since boot (/proc/vmstat kfree_bad), which a wrapped kernel log cannot hide.
+# the kernel keeps nothing it was given back: 200 rounds of everyday work leave
+# kmalloc_live where it was (Rasi 11-25: no memory that only a reboot frees)
+check "c-kleak"           "OK"                 "$(timeout 120 /bin/test_kleak 2>&1 | tail -1)"
+
 check "dmesg-no-bad-free" "0" "$(awk '/^kfree_bad / {print $2}' /proc/vmstat)"
 
 echo "---"
