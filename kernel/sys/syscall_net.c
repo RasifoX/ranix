@@ -520,13 +520,66 @@ static int sock_ioctl_ifset(uint32_t cmd, uint64_t arg)
     } else {
         /* Linux devinet_ioctl: a new address takes its class's mask (A /8,
          * B /16, C /24) until SIOCSIFNETMASK says otherwise; 0.0.0.0 removes it */
-        d->ip = a;
-        d->mask = a == 0 ? 0 : (a >> 31) == 0 ? 0xff000000u : (a >> 30) == 2 ? 0xffff0000u : 0xffffff00u;
-        d->static_ip = a != 0;
-        d->renew_tick = 0;
+        net_addr4_set(d, a, (a >> 31) == 0 ? 0xff000000u : (a >> 30) == 2 ? 0xffff0000u : 0xffffff00u);
+        return 0;
     }
     route4_sync_dev(d);
     return 0;
+}
+
+/* SIOCADDRT / SIOCDELRT: busybox and net-tools `route add|del`. struct rtentry
+ * in the caller's longs and pointers (so mips32 and x86_64 alike). */
+#define SIOCADDRT 0x890B
+#define SIOCDELRT 0x890C
+#define RTF_UP_      0x0001
+#define RTF_GATEWAY_ 0x0002
+#define RTF_HOST_    0x0004
+struct rtentry_abi {
+    unsigned long   rt_pad1;
+    sockaddr_in_t   rt_dst, rt_gateway, rt_genmask;
+    unsigned short  rt_flags;
+    short           rt_pad2;
+    unsigned long   rt_pad3;
+    void           *rt_pad4;
+    short           rt_metric;   /* the route's metric + 1; 0 = none given */
+    char           *rt_dev;
+    unsigned long   rt_mtu, rt_window;
+    unsigned short  rt_irtt;
+};
+_Static_assert(sizeof(struct rtentry_abi) == (sizeof(long) == 8 ? 120 : 84),
+               "struct rtentry must match the user ABI");
+
+static int sock_ioctl_rt(uint32_t cmd, uint64_t arg)
+{
+    if (!net_admin_ok()) return -EPERM;
+    struct rtentry_abi e;
+    if (copy_from_user(&e, (void *)(uintptr_t)arg, sizeof(e))) return -EFAULT;
+    if (e.rt_dst.sin_family != AF_INET) return -EAFNOSUPPORT;
+    net_namespace_t *ns = current_net_ns();
+    route4_t r;
+    memset(&r, 0, sizeof(r));
+    r.mask = (e.rt_flags & RTF_HOST_) ? 0xffffffffu : ntohl(e.rt_genmask.sin_addr);
+    if (r.mask & (~r.mask >> 1)) return -EINVAL;             /* not a run of ones */
+    r.dst = ntohl(e.rt_dst.sin_addr) & r.mask;
+    if (e.rt_flags & RTF_GATEWAY_) {
+        if (e.rt_gateway.sin_family != AF_INET) return -EINVAL;
+        r.gw = ntohl(e.rt_gateway.sin_addr);
+    }
+    if (e.rt_metric > 0) r.metric = (uint32_t)(e.rt_metric - 1);
+    r.proto = 3;   /* RTPROT_BOOT, as Linux records an ioctl route */
+    if (e.rt_dev) {
+        char name[16];
+        long n = strncpy_from_user(name, e.rt_dev, sizeof(name));
+        if (n < 0) return -EFAULT;
+        if (n >= (long)sizeof(name)) return -ENODEV;
+        netdev_t *d;
+        for (int i = 0; (d = net_dev_in(ns, i)); i++)
+            if (strcmp(d->name, name) == 0) break;
+        if (!d) return -ENODEV;
+        r.dev = d;
+    }
+    if (cmd == SIOCDELRT) return route4_del(ns, &r);
+    return route4_add_user(ns, &r, 0, RT_ADD);
 }
 
 static int sock_ioctl_ifreq(uint32_t cmd, uint64_t arg)
@@ -537,12 +590,14 @@ static int sock_ioctl_ifreq(uint32_t cmd, uint64_t arg)
     if (!d) return -ENODEV;
     switch (cmd) {
     case SIOCGIFADDR: {
+        if (!d->ip) return -EADDRNOTAVAIL;   /* no IPv4 address, as Linux says */
         memset(&r.u, 0, sizeof(r.u));
         r.u.ifru_addr.sin_family = AF_INET;
         r.u.ifru_addr.sin_addr   = htonl(d->ip);
         break;
     }
     case SIOCGIFNETMASK: {
+        if (!d->ip) return -EADDRNOTAVAIL;
         memset(&r.u, 0, sizeof(r.u));
         r.u.ifru_addr.sin_family = AF_INET;
         r.u.ifru_addr.sin_addr   = htonl(d->mask);
@@ -642,6 +697,8 @@ static int sock_ioctl_vfs(vfs_file_t *file, uint32_t cmd, uint64_t arg)
         return sock_ioctl_ifset(cmd, arg);
     case SIOCGIFCONF:
         return sock_ioctl_ifconf(arg);
+    case SIOCADDRT: case SIOCDELRT:
+        return sock_ioctl_rt(cmd, arg);
     case FIONREAD: {   /* Linux SIOCINQ: a stream's (and seqpacket's) queue, a datagram's next */
         if (s->type == SOCK_STREAM && s->tcp_state == TCP_LISTEN) return -EINVAL;
         int all = s->type == SOCK_STREAM || s->unix_seqpacket;

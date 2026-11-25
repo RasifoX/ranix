@@ -738,6 +738,8 @@ check "c-userial"    "OK"           "$(timeout 40 /bin/test_userial 2>&1 | tail 
 # USB network adapter: QEMU's usb-net (a gadget like the roboRIO's USB port) is usbnet0,
 # leased 172.22.11.x by its DHCP; bytes go round a TCP echo behind it
 check "c-usbnet"     "OK"           "$(timeout 60 /bin/test_usbnet 2>&1 | tail -1)"
+# `ip addr add|del` (rtnetlink) and `route add|del` (SIOCADDRT) on the idle usbnet0
+check "c-ipaddr"          "OK"                 "$(timeout 30 /bin/test_ipaddr usbnet0 2>&1 | tail -1)"
 # a second xHCI controller (laptops have several; an Acer Nitro's keyboard
 # receiver sat on one never started): its own ports, and the USB keyboard on it
 check "usb-second-hc" "keyboard"    "$(grep '^usb hc1port' /proc/hwdiag | grep -o 'hid=keyboard' | head -1 | cut -d= -f2)"

@@ -35,6 +35,13 @@ typedef struct route4 {
 #define RT_REPLACE 1
 #define RT_CHANGE  2
 int  route4_add(const route4_t *r, int mode);
+/* A route root asked for (netlink, SIOCADDRT): a gateway must be on a link we
+ * route to, unless onlink names the device; the device is the gateway's when
+ * not given; a preferred source must be the device's address. Then route4_add. */
+int  route4_add_user(net_namespace_t *ns, route4_t *r, int onlink, int mode);
+/* Set the device's IPv4 address and mask as root gives them (SIOCSIFADDR,
+ * RTM_NEWADDR); 0.0.0.0 removes it and hands the device back to DHCP. */
+void net_addr4_set(netdev_t *d, uint32_t ip, uint32_t mask);
 /* Delete the first route of namespace ns matching r->dst/r->mask and every
  * other field of r that is non-zero (gw, dev, metric, proto). -ESRCH if none. */
 int  route4_del(net_namespace_t *ns, const route4_t *r);

@@ -84,6 +84,41 @@ int route4_add(const route4_t *r, int mode)
     return rc;
 }
 
+int route4_add_user(net_namespace_t *ns, route4_t *r, int onlink, int mode)
+{
+    if (r->gw) {
+        /* the gateway must be on a link of ours: a device's own subnet counts
+         * whether or not a cable is in (Linux keeps such a route, "linkdown");
+         * only a device root took down does not */
+        netdev_t *via = NULL, *d;
+        for (int i = 0; (d = net_dev_in(ns, i)) && !via; i++)
+            if (d != &ns->lo && !d->admin_down && d->ip && d->ip != r->gw &&
+                (!r->dev || d == r->dev) && (r->gw & d->mask) == (d->ip & d->mask))
+                via = d;
+        if (!via) {   /* or reached by a link route root added by hand */
+            uint32_t nh;
+            via = route4_lookup(ns, r->gw, r->dev, &nh);
+            if (via && (via == &ns->lo || nh != r->gw || via->ip == r->gw)) via = NULL;
+        }
+        if (!via && !(onlink && r->dev)) return -ENETUNREACH;
+        if (!r->dev) r->dev = via;
+    }
+    if (!r->dev) return -EINVAL;                          /* neither gateway nor device */
+    if (r->dev == &ns->lo) return -EOPNOTSUPP;            /* loopback is not routed */
+    if (r->src && r->src != r->dev->ip) return -EINVAL;
+    if (!r->src) r->src = r->gw ? 0 : r->dev->ip;
+    return route4_add(r, mode);
+}
+
+void net_addr4_set(netdev_t *d, uint32_t ip, uint32_t mask)
+{
+    d->ip = ip;
+    d->mask = ip ? mask : 0;
+    d->static_ip = ip != 0;
+    d->renew_tick = 0;   /* no address: the link watcher asks DHCP again */
+    route4_sync_dev(d);
+}
+
 int route4_del(net_namespace_t *ns, const route4_t *r)
 {
     int rc = -ESRCH;

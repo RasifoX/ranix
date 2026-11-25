@@ -54,6 +54,7 @@ typedef struct {
 #define RTM_GETLINK   18
 #define RTM_SETLINK   19
 #define RTM_NEWADDR   20
+#define RTM_DELADDR   21
 #define RTM_GETADDR   22
 #define RTM_NEWROUTE  24
 #define RTM_DELROUTE  25
@@ -497,22 +498,47 @@ static int nl_new_route(nl_out_t *o, const nl_hdr_t *h, const uint8_t *body, siz
     if (onlink < 0) return onlink;
     if (((const nl_route_t *)body)->type != RTN_UNICAST_) return -EOPNOTSUPP;
 
-    if (r.gw) {
-        uint32_t nh;
-        netdev_t *via = route4_lookup(ns, r.gw, r.dev, &nh);
-        int ok = via && via != &ns->lo && nh == r.gw && via->ip != r.gw;
-        if (!ok && !(onlink && r.dev)) return -ENETUNREACH;
-        if (!r.dev) r.dev = via;
-    }
-    if (!r.dev) return -EINVAL;                          /* neither gateway nor device */
-    if (dev_is_lo(r.dev)) return -EOPNOTSUPP;            /* loopback is not routed */
-    if (r.src && r.src != r.dev->ip) return -EINVAL;
-    if (!r.src) r.src = r.gw ? 0 : r.dev->ip;
-
     int mode = RT_ADD;
     if (h->flags & NLF_REPLACE) mode = (h->flags & NLF_CREATE) ? RT_REPLACE : RT_CHANGE;
     else if (!(h->flags & NLF_CREATE)) mode = RT_CHANGE;
-    return route4_add(&r, mode);
+    return route4_add_user(ns, &r, onlink, mode);
+}
+
+/* RTM_NEWADDR / RTM_DELADDR: `ip addr add|replace|del`. A Ranix device has one
+ * IPv4 address: adding a second is refused (EOPNOTSUPP) rather than taken in
+ * place of the first, unless the request says replace. IPv6 addresses are
+ * SLAAC's, not set by hand. */
+static int nl_change_addr(nl_out_t *o, const nl_hdr_t *h, const uint8_t *body, size_t blen)
+{
+    nl_addr_t req;
+    if (blen < sizeof(req)) return -EINVAL;
+    memcpy(&req, body, sizeof(req));
+    if (req.family != AF_INET) return -EOPNOTSUPP;   /* Linux: no handler for the family */
+    if (req.prefixlen > 32) return -EINVAL;
+    netdev_t *d = req.index ? net_dev_in(o->s->net_ns, (int)req.index - 1) : NULL;
+    if (!d) return -ENODEV;
+    const uint8_t *at = body + sizeof(req);
+    size_t alen = blen - sizeof(req);
+    uint16_t n = 0;
+    uint32_t v = 0, ip = 0;
+    const void *a = nl_find(at, alen, IFA_LOCAL, &n);
+    if (!a || n != 4) a = nl_find(at, alen, IFA_ADDRESS, &n);
+    if (a && n == 4) { memcpy(&v, a, 4); ip = ntohl(v); }
+    uint32_t mask = req.prefixlen ? ~0u << (32 - req.prefixlen) : 0;
+
+    if (h->type == RTM_DELADDR) {
+        if (!d->ip || (ip && ip != d->ip) || (req.prefixlen && mask != d->mask)) return -EADDRNOTAVAIL;
+        if (dev_is_lo(d)) return -EOPNOTSUPP;   /* loopback stays 127.0.0.1 */
+        net_addr4_set(d, 0, 0);
+        d->static_ip = 1;   /* root took it away: no DHCP takes it back (ifconfig 0.0.0.0 would) */
+        return 0;
+    }
+    if (!ip) return -EINVAL;
+    if (dev_is_lo(d)) return ip == d->ip ? -EEXIST : -EOPNOTSUPP;
+    if (d->ip == ip && d->mask == mask) return (h->flags & NLF_EXCL) ? -EEXIST : 0;
+    if (d->ip && !(h->flags & NLF_REPLACE)) return -EOPNOTSUPP;   /* one address per device */
+    net_addr4_set(d, ip, mask);
+    return 0;
 }
 
 /* RTM_DELROUTE: `ip route del`; fields left out match anything */
@@ -591,9 +617,11 @@ static void nl_handle(nl_out_t *o, const nl_hdr_t *h, const uint8_t *body, size_
             if (!capable_task(task_current(), CAP_NET_ADMIN)) err = -EPERM;
             else if (h->type == RTM_NEWROUTE) err = nl_new_route(o, h, body, blen);
             else if (h->type == RTM_DELROUTE) err = nl_del_route(o, body, blen);
+            else if (h->type == RTM_NEWADDR || h->type == RTM_DELADDR)
+                err = nl_change_addr(o, h, body, blen);
             else if (h->type == RTM_NEWLINK || h->type == RTM_SETLINK)
                 err = nl_set_link(o, h, body, blen);
-            else err = -EOPNOTSUPP;   /* addresses, deleting links: not here */
+            else err = -EOPNOTSUPP;   /* deleting links: not here */
         } else if (h->type != RTM_GETLINK && h->type != RTM_GETADDR && h->type != RTM_GETROUTE) {
             err = -95; /* EOPNOTSUPP */
         } else if ((h->flags & NLF_DUMP) == NLF_DUMP) {
