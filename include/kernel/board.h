@@ -51,7 +51,10 @@ void board_drivers_register(void);
 
 board_config_t *board_get_config(void);
 
-/* Iterate over all physical RAM regions. Calls cb(base, size, ud) for each. */
+/* Iterate over all physical RAM regions. Calls cb(base, size, ud) for each.
+ * Boot-time on some boards: x86_64 reads the boot loader's memory map, which is
+ * not mapped any more once the kernel runs (/dev/mem called it late: a page
+ * fault in mb2_foreach_mem_region). A board that answers later says so. */
 void board_foreach_mem_region(void (*cb)(uint64_t, uint64_t, void *), void *ud);
 
 /* Return a platform-specific reserved region that must be excluded from the

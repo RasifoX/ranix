@@ -776,6 +776,15 @@ static int syscall_process(arch_context_t *ctx, long n, const long *a, long *ret
 	case SYS_ARCH_MMAP:
 		*ret = sys_mmap((uint64_t)a[0], (size_t)a[1], (int)a[2], (int)a[3], (int)a[4], (uint64_t)a[5]);
 		break;
+#ifdef SYS_ARCH_MMAP2
+	/* a 32-bit arch's mmap2: the offset counts 4096-byte units whatever the page
+	 * size, so files past 4 GB can be mapped (taking it as bytes mapped every
+	 * nonzero offset 4096 times too low: /dev/mem at 0x10000000 hit RAM) */
+	case SYS_ARCH_MMAP2:
+		*ret = sys_mmap((uint64_t)a[0], (size_t)a[1], (int)a[2], (int)a[3], (int)a[4],
+		                (uint64_t)(unsigned long)a[5] << 12);
+		break;
+#endif
 	case SYS_ARCH_MUNMAP:  *ret = sys_munmap((uint64_t)a[0], (size_t)a[1]); break;
 	case SYS_ARCH_MPROTECT: *ret = sys_mprotect((uint64_t)a[0], (size_t)a[1], (int)a[2]); break;
 	case SYS_ARCH_MBIND:         *ret = sys_mbind((int)a[2]); break;

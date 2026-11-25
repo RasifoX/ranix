@@ -110,3 +110,10 @@ void board_poweroff(void) { board_reset(); }
 
 int64_t arch_rtc_read(void) { return 0; }
 void arch_rtc_write(int64_t epoch) { (void)epoch; }
+
+/* /dev/mem: the peripheral registers (0x10000000..0x1fffffff, kseg1's view),
+ * nothing else; RAM is refused before this is asked */
+int arch_devmem_allowed(uint64_t pa)
+{
+	return pa >= 0x10000000u && pa < 0x20000000u;
+}

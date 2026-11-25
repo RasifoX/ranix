@@ -19,6 +19,8 @@
 #include <kernel/errno.h>
 #include <kernel/cmdline.h>
 #include <kernel/time.h>
+#include <kernel/board.h>
+#include <kernel/mm/pmm.h>
 
 /*
  * devfs — virtual device filesystem at /dev.
@@ -85,6 +87,70 @@ static vfs_fops_t zero_fops = {
 	.read  = zero_read,
 	.write = null_write,
 	.seek  = mem_dev_seek,
+};
+
+/* ── /dev/mem ────────────────────────────────────────────────── */
+/* Physical memory, as Linux's with STRICT_DEVMEM: root (CAP_SYS_RAWIO) maps a
+ * device's registers (busybox devmem, bring-up of a board), uncached; RAM is
+ * never mapped, and only what the board names as a register window is
+ * (arch_devmem_allowed). read and write are not offered: devmem maps. */
+struct devmem_probe { uint64_t pa; int ram; };
+
+static void devmem_ram_cb(uint64_t base, uint64_t size, void *ud)
+{
+	struct devmem_probe *p = ud;
+	if (p->pa >= base && p->pa - base < size) p->ram = 1;
+}
+
+static int devmem_page_ok(uint64_t pa)
+{
+	struct devmem_probe p = { pa & ~(uint64_t)(PAGE_SIZE - 1), 0 };
+	/* the board's window first: a board without one (x86_64) never reaches the
+	 * memory map, which there is the boot loader's and gone after boot */
+	if (!arch_devmem_allowed(p.pa)) return 0;
+	board_foreach_mem_region(devmem_ram_cb, &p);
+	return !p.ram;
+}
+
+static int devmem_open(vfs_inode_t *in, vfs_file_t *f, int flags)
+{
+	(void)in; (void)f; (void)flags;
+	return capable_task(task_current(), CAP_SYS_RAWIO) ? 0 : -EPERM;
+}
+
+static uint64_t devmem_mmap(vfs_file_t *f, off_t off)
+{
+	(void)f;
+	if (off < 0 || !devmem_page_ok((uint64_t)off)) return 0;   /* the mmap fails */
+	return (uint64_t)off;
+}
+
+static ssize_t devmem_rw(vfs_file_t *f, void *buf, size_t len)
+{
+	(void)f; (void)buf; (void)len;
+	return -EINVAL;
+}
+
+static ssize_t devmem_w(vfs_file_t *f, const void *buf, size_t len)
+{
+	(void)f; (void)buf; (void)len;
+	return -EINVAL;
+}
+
+static off_t devmem_seek(vfs_file_t *f, off_t off, int whence)
+{
+	if (whence == 0) f->pos = off;          /* SEEK_SET */
+	else if (whence == 1) f->pos += off;    /* SEEK_CUR */
+	else return -EINVAL;
+	return f->pos;
+}
+
+static vfs_fops_t mem_fops = {
+	.open  = devmem_open,
+	.read  = devmem_rw,
+	.write = devmem_w,
+	.seek  = devmem_seek,
+	.mmap  = devmem_mmap,   /* mmap_cacheable 0: uncached, as registers want */
 };
 
 /* ── /dev/full ───────────────────────────────────────────────── */
@@ -396,7 +462,8 @@ static devfs_entry_t devfs_builtins[] = {
 	{ "zero",    S_IFCHR | 0666, &zero_fops,    0x0105, &devfs_builtins[2] },
 	{ "full",    S_IFCHR | 0666, &full_fops,    0x0107, &devfs_builtins[3] },
 	{ "urandom", S_IFCHR | 0444, &urandom_fops, 0x0109, &devfs_builtins[4] },
-	{ "random",  S_IFCHR | 0444, &urandom_fops, 0x0108, NULL               },
+	{ "random",  S_IFCHR | 0444, &urandom_fops, 0x0108, &devfs_builtins[5] },
+	{ "mem",     S_IFCHR | 0640, &mem_fops,     0x0101, NULL               },   /* 1:1, as Linux; root only */
 };
 static devfs_entry_t *devfs_list = devfs_builtins;
 

@@ -116,6 +116,8 @@ int  user_pages_mapped(const void *addr, size_t n);
 long copy_from_user(void *dst, const void *src, size_t n);
 long copy_to_user(void *dst, const void *src, size_t n);
 long strncpy_from_user(char *dst, const char *src, size_t n);
+/* /dev/mem: may root map the physical page at pa (a board register window, never RAM) */
+int  arch_devmem_allowed(uint64_t pa);
 
 /* Single-scalar accessors built on the same extable-protected primitive as
  * copy_*_user. Return 0 on success, -1 on bad address/fault. */

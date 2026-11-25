@@ -56,6 +56,15 @@ WEAK void arch_idle_init(void) {}
 WEAK void prof_init(void) {}
 
 /* no PCI bus: every slot reads empty */
+/* /dev/mem (drivers/char/mem.c): may root map the physical page at pa? Only a
+ * board that knows its register windows says yes, and never for RAM, as Linux's
+ * STRICT_DEVMEM: with no board answer nothing is mapped. */
+WEAK int arch_devmem_allowed(uint64_t pa)
+{
+	(void)pa;
+	return 0;
+}
+
 WEAK uint32_t arch_pci_cfg_read32(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg)
 {
 	(void)bus; (void)dev; (void)fn; (void)reg;

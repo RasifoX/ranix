@@ -545,6 +545,10 @@ check "c-ifreqabi" "OK"                "$(timeout 20 /bin/test_ifreqabi 2>&1 | t
 check "c-abiguard" "OK"                "$(timeout 20 /bin/test_abiguard 2>&1 | tail -1)"
 # adjtimex / clock_adjtime(64) keep to the caller's struct timex; unsteerable clocks EOPNOTSUPP
 check "c-adjtime"         "OK"                 "$(timeout 30 /bin/test_adjtime 2>&1 | tail -1)"
+# a file mapped at a nonzero offset (mmap2's units on a 32-bit arch)
+check "c-mmapoff"         "OK"                 "$(timeout 20 /bin/test_mmapoff 2>&1 | tail -1)"
+# /dev/mem: RAM never mapped, a user cannot open it
+check "c-devmem"          "OK"                 "$(timeout 20 /bin/test_devmem 2>&1 | tail -1)"
 check "c-ipforward" "OK"               "$(timeout 20 /bin/test_ipforward 2>&1 | tail -1)"
 check "c-martian" "OK"                 "$(timeout 20 /bin/test_martian 2>&1 | tail -1)"
 check "c-capambient"   "OK"            "$(timeout 20 /bin/test_capambient 2>&1 | tail -1)"
