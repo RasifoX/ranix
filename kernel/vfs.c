@@ -2517,6 +2517,35 @@ vfs_file_t *fd_get(fd_table_t *t, int fd)
 	return f && (f->flags & O_PATH) ? NULL : f;
 }
 
+int vfs_deny_write(vfs_file_t *f)
+{
+	vfs_inode_t *in = f->inode;
+	if (!in || !S_ISREG(in->mode)) return 0;
+	if (f->deny_write) return 1;
+	/* counted first, then the opens looked at; an opener counts itself first,
+	 * then looks at exec_files: one of the two sees the other */
+	uint32_t n = atomic_fetch_add32((volatile uint32_t *)&in->exec_files, 1) + 1;
+	if (__atomic_load_n(&in->open_refs, __ATOMIC_SEQ_CST) != n) {
+		atomic_sub_fetch32((volatile uint32_t *)&in->exec_files, 1);
+		return 0;
+	}
+	f->deny_write = 1;
+	return 1;
+}
+
+/* An open for writing of a running image's file (or swap's), counted in
+ * open_refs before it looks: vfs_deny_write's other half */
+static int open_write_refused(vfs_inode_t *in, int flags, int opath)
+{
+	return !opath && ((flags & 3) || (flags & O_TRUNC)) && vfs_inode_write_busy(in);
+}
+
+static void deny_write_end(vfs_file_t *f)
+{
+	if (f->deny_write) atomic_sub_fetch32((volatile uint32_t *)&f->inode->exec_files, 1);
+	f->deny_write = 0;
+}
+
 /* Drop a file reference; the last one tears the file down. Canonical teardown
  * shared by vfs_close, fd_table_destroy and the fget() readers. */
 void fput(vfs_file_t *f)
@@ -2531,6 +2560,7 @@ void fput(vfs_file_t *f)
 		if (f->inode && f->inode->fops && f->inode->fops->close)
 			f->inode->fops->close(f);
 	}
+	deny_write_end(f);
 	if (vfs_inode_drop_open(f->inode))
 		vfs_inode_free(f->inode);
 	file_free(f);
@@ -2544,6 +2574,7 @@ void fput(vfs_file_t *f)
 vfs_file_t *vfs_file_reopen(vfs_file_t *of, int flags)
 {
 	if (!of || !of->inode) return NULL;
+	if ((flags & 3) && vfs_inode_write_busy(of->inode)) return NULL;   /* a running image */
 	vfs_file_t *f = kmalloc(sizeof(*f));
 	if (!f) return NULL;
 	f->inode       = of->inode;
@@ -2876,6 +2907,7 @@ make_file:;
 
 	/* held from here; only an open that may block for good (FIFO, device) leaves the walk */
 	atomic_fetch_add32((volatile uint32_t *)&inode->open_refs, 1);
+	if (open_write_refused(inode, flags, opath)) { vfs_inode_drop_open(inode); file_free(f); return -ETXTBSY; }
 	if (!S_ISREG(inode->mode) && !S_ISDIR(inode->mode)) vfs_walk_done(task_current());
 
 	int orc = (!opath && inode->fops && inode->fops->open) ? inode->fops->open(inode, f, flags) : 0;
@@ -3068,6 +3100,7 @@ void vfs_file_put(vfs_file_t *f)
 			if (f->inode && f->inode->fops && f->inode->fops->close)
 				f->inode->fops->close(f);
 		}
+		deny_write_end(f);
 		if (vfs_inode_drop_open(f->inode))
 			vfs_inode_free(f->inode);
 		file_free(f);

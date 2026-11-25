@@ -459,6 +459,10 @@ pid_t      proc_exec(const char *name, const void *elf_data, size_t elf_len);
 void       proc_set_cmdline(process_t *p, const char *block, uint32_t len); /* replace /proc/<pid>/cmdline argv (NUL-separated) */
 void       vma_add(process_t *p, uint64_t vaddr, uint64_t size, uint32_t flags);
 void       vma_clip(process_t *p, uint64_t va, uint64_t len);
+void       vma_add_gaps(process_t *p, uint64_t lo, uint64_t hi, uint32_t flags);
+struct vfs_file;
+int        vma_add_file_space(vm_space_t *vs, uint64_t va, uint64_t len, uint32_t flags,
+                              struct vfs_file *file, uint64_t pgoff);
 pid_t      proc_fork(uint64_t clone_flags, uint64_t newsp);
 pid_t      proc_fork_settid(uint64_t clone_flags, uint64_t newsp, uint32_t *ctid);   /* CLONE_CHILD_SETTID */
 pid_t      proc_fork_asess(struct asess *s);   /* fork with the child inside s; see asess_spawn */

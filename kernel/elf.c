@@ -97,7 +97,7 @@ static int elf_map_pages(vm_space_t *vm, process_t *cur, uint64_t vstart, uint64
 	 * so a segment spanning multiple pages — or sharing a page with another —
 	 * lands correctly regardless of which vm is currently active. */
 static int elf_copy_segments(vm_space_t *vm, const elf_src_t *src, const elf64_hdr_t *hdr,
-                             const elf64_phdr_t *phdrs, uint64_t load_bias)
+                             const elf64_phdr_t *phdrs, uint64_t load_bias, const uint64_t *lazy)
 {
 	for (uint16_t i = 0; i < hdr->phnum; i++) {
 		const elf64_phdr_t *ph = &phdrs[i];
@@ -106,6 +106,10 @@ static int elf_copy_segments(vm_space_t *vm, const elf_src_t *src, const elf64_h
 		uint64_t vbase = load_bias + ph->vaddr;
 		for (uint64_t off = 0; off < ph->filesz; ) {
 			uint64_t va       = vbase + off;
+			if (va >= lazy[2 * i] && va < lazy[2 * i + 1]) {   /* read at the fault */
+				off = lazy[2 * i + 1] - vbase;
+				continue;
+			}
 			uint64_t pa       = arch_vm_get_paddr(vm->root, va);
 			if (!pa) return -1;
 			uint64_t page_off = va & (PAGE_SIZE - 1);
@@ -186,6 +190,56 @@ static int elf_read_phdrs(const elf_src_t *src, const elf64_hdr_t *h, elf64_phdr
 	return 0;
 }
 
+/* The pages of segment i read from the file only when touched, as Linux maps
+ * an image: [lazy[2i], lazy[2i+1]), whole pages of file bytes that no other
+ * segment shares, in a file VMA (fault_file: a private page, copied on write).
+ * The rest (a page shared with a neighbour, the one where the bytes end and the
+ * bss begins) is read in now. Empty for an image in memory, or one whose file
+ * someone else has open and might write (vfs_deny_write). */
+static int elf_lazy_spans(vm_space_t *vm, vfs_file_t *lf, const elf64_hdr_t *hdr,
+                          const elf64_phdr_t *phdrs, uint64_t load_bias, uint64_t *lazy)
+{
+	const uint64_t pm = PAGE_SIZE - 1;
+	for (uint16_t i = 0; i < hdr->phnum; i++) {
+		const elf64_phdr_t *ph = &phdrs[i];
+		lazy[2 * i] = lazy[2 * i + 1] = 0;
+		if (!lf || ph->type != PT_LOAD || ph->filesz == 0) continue;
+		uint64_t vbase = load_bias + ph->vaddr;
+		if ((vbase - ph->offset) & pm) continue;   /* file and memory pages do not line up */
+		uint64_t ls = vbase & ~pm, le = (vbase + ph->filesz) & ~pm;
+		for (uint16_t j = 0; j < hdr->phnum && ls < le; j++) {
+			const elf64_phdr_t *pj = &phdrs[j];
+			if (j == i || pj->type != PT_LOAD || pj->memsz == 0) continue;
+			uint64_t js = (load_bias + pj->vaddr) & ~pm;
+			uint64_t je = (load_bias + pj->vaddr + pj->memsz + pm) & ~pm;
+			if (je <= ls || js >= le) continue;
+			if (js <= ls) ls = je; else le = js;
+		}
+		if (ls >= le || !access_ok((void *)ls, le - ls)) continue;
+		uint32_t vf = VMA_USER | VMA_READ;
+		if (ph->flags & ELF_PF_W) vf |= VMA_WRITE;
+		if (ph->flags & ELF_PF_X) vf |= VMA_EXEC;
+		if (vma_add_file_space(vm, ls, le - ls, vf, lf, ph->offset + ls - vbase) != 0) return -1;
+		lazy[2 * i] = ls;
+		lazy[2 * i + 1] = le;
+	}
+	return 0;
+}
+
+/* The file behind src when its image may be read lazily, held; else NULL */
+static vfs_file_t *elf_lazy_file(const elf_src_t *src)
+{
+	if (src->mem) return NULL;
+	vfs_file_t *f = fget(task_current()->fds, src->fd);
+	if (!f) return NULL;
+	if (!f->inode || !S_ISREG(f->inode->mode) || !f->inode->fops || !f->inode->fops->read ||
+	    !vfs_deny_write(f)) {
+		fput(f);
+		return NULL;
+	}
+	return f;
+}
+
 static int elf_load_src(vm_space_t *vm, const elf_src_t *src,
                         uint64_t load_bias_hint, elf_info_t *out)
 {
@@ -198,8 +252,10 @@ static int elf_load_src(vm_space_t *vm, const elf_src_t *src,
 	process_t *cur = task_current();
 	int err = -1;
 	size_t ph_bytes = (size_t)hdr->phnum * sizeof(elf64_phdr_t);
-	elf64_phdr_t *phdrs = kmalloc(ph_bytes);
+	elf64_phdr_t *phdrs = kmalloc(ph_bytes + (size_t)hdr->phnum * 2 * sizeof(uint64_t));
 	if (!phdrs) return -1;
+	uint64_t *lazy = (uint64_t *)(phdrs + hdr->phnum);
+	vfs_file_t *lf = NULL;
 	if (elf_read_phdrs(src, hdr, phdrs) != 0) goto fail;
 
 	if (elf_read_interp(src, hdr, phdrs, out) != 0) goto fail;
@@ -223,7 +279,10 @@ static int elf_load_src(vm_space_t *vm, const elf_src_t *src,
 	 * with the union of permissions of all segments that touch it. Adjacent
 	 * segments (e.g. R-X text and RW data) commonly share a boundary page; a
 	 * page must not be re-allocated per segment or the earlier segment's bytes
-	 * in that page would be lost and the old page leaked. */
+	 * in that page would be lost and the old page leaked. The lazy spans are
+	 * left out: their pages come at the fault. */
+	lf = elf_lazy_file(src);
+	if (elf_lazy_spans(vm, lf, hdr, phdrs, load_bias, lazy) != 0) goto fail;
 	for (uint16_t i = 0; i < hdr->phnum; i++) {
 		const elf64_phdr_t *ph = &phdrs[i];
 		if (ph->type != PT_LOAD || ph->memsz == 0) continue;
@@ -243,11 +302,14 @@ static int elf_load_src(vm_space_t *vm, const elf_src_t *src,
 		if (ph->flags & ELF_PF_W) vmflags |= VM_WRITE;
 		if (ph->flags & ELF_PF_X) vmflags |= VM_EXEC;
 
-		int e = elf_map_pages(vm, cur, vstart, vend, vmflags);
+		uint64_t ls = lazy[2 * i], le = lazy[2 * i + 1];
+		int e = ls < le ? elf_map_pages(vm, cur, vstart, ls, vmflags)
+		                : elf_map_pages(vm, cur, vstart, vend, vmflags);
+		if (!e && ls < le) e = elf_map_pages(vm, cur, le, vend, vmflags);
 		if (e) { err = e; goto fail; }
 	}
 
-	if (elf_copy_segments(vm, src, hdr, phdrs, load_bias) != 0) goto fail;
+	if (elf_copy_segments(vm, src, hdr, phdrs, load_bias, lazy) != 0) goto fail;
 
 	elf_sync_icache(vm, load_start, load_end);
 
@@ -260,10 +322,12 @@ static int elf_load_src(vm_space_t *vm, const elf_src_t *src,
 	out->phdr_va   = phdr_va;
 	out->phnum     = hdr->phnum;
 	out->phentsize = hdr->phentsize ? hdr->phentsize : (hdr->class == ELF_CLASS64 ? sizeof(elf64_phdr_t) : sizeof(elf32_phdr_t));
+	fput(lf);   /* its VMAs hold it now */
 	kfree(phdrs);
 	return 0;
 
 fail:
+	fput(lf);
 	kfree(phdrs);
 	return err;
 }

@@ -237,6 +237,8 @@ typedef struct vfs_inode {
     uint32_t     priv_static; /* 1: priv borrows static/caller-owned data — do not kfree it */
     uint32_t     swapfile;  /* an active swap area (Linux S_SWAPFILE): swap writes its blocks
                              * itself, so writes, truncate and fallocate get ETXTBSY */
+    uint32_t     exec_files; /* running images read from it as they are touched (kernel/elf.c,
+                              * vfs_deny_write): no new writer, ETXTBSY, as Linux's */
     void        *xattrs;    /* extended attributes: vfs_xattr_t list (NULL if none) */
     int64_t      atime, mtime, ctime;
     uint32_t     atime_nsec, mtime_nsec, ctime_nsec;
@@ -267,6 +269,7 @@ typedef struct vfs_file {
     int          owner;      /* F_SETOWN: a global pid (a tid for F_OWNER_TID), -pgrp, 0 none */
     int          owner_type; /* F_OWNER_TID 0, F_OWNER_PID 1, F_OWNER_PGRP 2 */
     int          owner_sig;  /* F_SETSIG: what O_ASYNC sends; 0 is SIGIO */
+    int          deny_write; /* counted in its inode's exec_files (vfs_deny_write) */
 } vfs_file_t;
 
 /* ── directory entry (path tree node) ───────────────────── */
@@ -516,6 +519,16 @@ static inline void fd_set_cloexec(fd_table_t *t, int fd, int v)
 /* pipe IPC */
 int vfs_pipe(int pipefd[2]);
 long pipe_fcntl_size(vfs_file_t *file, int set, unsigned long arg);   /* F_GETPIPE_SZ/F_SETPIPE_SZ */
+/* A program's image, read from f as its pages are touched: from here no one may
+ * open the file for writing or truncate it (ETXTBSY) until f is let go. 1 when
+ * that holds now, that is, when every open of the file is such an image; 0
+ * when some other open might write, and the image must be read in at once. */
+int vfs_deny_write(vfs_file_t *f);
+/* a write or truncation of in refused: swap's area, or a running image */
+static inline int vfs_inode_write_busy(const vfs_inode_t *in)
+{
+	return in->swapfile || __atomic_load_n(&in->exec_files, __ATOMIC_SEQ_CST);
+}
 void pipe_fcntl_async(vfs_file_t *file);                            /* O_ASYNC changed on a pipe end */
 void vfs_file_sigio(vfs_file_t *file);
 void vfs_dnotify_flush(vfs_file_t *f, void *owner_fds);   /* fd closed: end its F_NOTIFY watch */                              /* tell an O_ASYNC file's owner */
