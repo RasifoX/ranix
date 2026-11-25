@@ -186,6 +186,7 @@ void net_lo_drain(void);   /* after a send: receive its own loopback frames here
 
 /* Push received skb onto dev's RX queue */
 void netdev_rx_enqueue(netdev_t *dev, skb_t *skb);
+void netdev_loop(netdev_t *dev, skb_t *skb);       /* a frame to our own address: taps, then rx */
 void netdev_rx_drop(netdev_t *dev);              /* driver discarded a frame */
 void netdev_count_tx(netdev_t *dev, uint32_t len);
 /* Every frame leaves through here, not dev->tx: this is what counts it. */

@@ -246,8 +246,7 @@ static int ipv6_xmit(netdev_t *dev, skb_t *skb, const in6_addr_t *dst)
         memcpy(eh->dst, dev->mac, 6);
         memcpy(eh->src, dev->mac, 6);
         eh->type = htons(ETH_P_IPV6);
-        skb->looped = 1;
-        netdev_rx_enqueue(dev, skb);
+        netdev_loop(dev, skb);
         return 0;
     }
     uint8_t dmac[6];

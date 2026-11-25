@@ -179,6 +179,7 @@ static int sock_poll_vfs(vfs_file_t *file)
     uint64_t f = spin_lock_irq(&s->recv_lock);
     int has_data = (s->recv_head != NULL);
     spin_unlock_irq(&s->recv_lock, f);
+    if (s->domain == AF_PACKET && s->pk_ring) has_data = packet_ring_readable(s);
     int out = 0x0004;
     if (s->domain != AF_UNIX && s->type == SOCK_STREAM &&
         (s->tcp_state == TCP_ESTABLISHED || s->tcp_state == TCP_CLOSE_WAIT) && !tcp_can_send(s)) {
@@ -699,6 +700,9 @@ static int sock_ioctl_vfs(vfs_file_t *file, uint32_t cmd, uint64_t arg)
         return sock_ioctl_ifconf(arg);
     case SIOCADDRT: case SIOCDELRT:
         return sock_ioctl_rt(cmd, arg);
+    case 0x8946:   /* SIOCETHTOOL: no ethtool commands here; Linux's answer for
+                    * one a driver lacks, which libpcap takes as "not offered" */
+        return -EOPNOTSUPP;
     case FIONREAD: {   /* Linux SIOCINQ: a stream's (and seqpacket's) queue, a datagram's next */
         if (s->type == SOCK_STREAM && s->tcp_state == TCP_LISTEN) return -EINVAL;
         int all = s->type == SOCK_STREAM || s->unix_seqpacket;
@@ -749,8 +753,19 @@ static void sock_poll_gens(vfs_file_t *f, uint64_t *in_gen, uint64_t *out_gen)
     *in_gen = *out_gen = poll_key_gen(f->inode->priv);
 }
 
+/* mmap of a packet socket: its PACKET_RX_RING, a page at a time, each held by
+ * the mapping (munmap frees it, the ring's own goes with the socket) */
+static uint64_t sock_mmap_vfs(vfs_file_t *f, off_t off)
+{
+    socket_t *s = (socket_t *)f->inode->priv;
+    if (!s || s->domain != AF_PACKET || off < 0) return 0;
+    return packet_ring_mmap(s, (uint64_t)off);
+}
+
 static vfs_fops_t sock_fops = {
     .poll_keyed = 1,
+    .mmap  = sock_mmap_vfs,
+    .mmap_cacheable = 1,
     .poll_gens = sock_poll_gens,
     .read  = sock_read_vfs,
     .write = sock_write_vfs,
@@ -1046,6 +1061,7 @@ static long sys_socket(int domain, int type, int proto)
         !capable_task(task_current(), CAP_NET_RAW)) return -1;
     socket_t *s = sock_alloc(domain, type, proto);
     if (!s) return -ENOMEM;
+    if (domain == AF_PACKET) __atomic_fetch_add(&packet_socks, 1, __ATOMIC_RELAXED);   /* sock_put takes it back */
     if (sock_own(s) != 0) { sock_free(s); return -ENOMEM; }
     s->dev = net_default_dev();
     if (domain == AF_PACKET) s->pk_proto = (uint16_t)proto;   /* the ethertype, network order */
@@ -2512,14 +2528,9 @@ static long sys_setsockopt(int fd, int lv, int opt, const void *val, uint32_t le
 	if (lv == SO_SOL_SOCKET && opt == SO_BINDTODEVICE)
 		return sock_bind_to_device(s, val, len);
 
-	/* SOL_PACKET: no rings here, so only TPACKET_V1, the version without one */
-	if (s->domain == AF_PACKET && lv == 263 /* SOL_PACKET */) {
-		if (opt != 10 /* PACKET_VERSION */) return -ENOPROTOOPT;
-		int v;
-		if (len < sizeof(v)) return -EINVAL;
-		if (copy_from_user(&v, val, sizeof(v)) != 0) return -EFAULT;
-		return v == 0 /* TPACKET_V1 */ ? 0 : -EINVAL;
-	}
+	/* SOL_PACKET: versions, the TPACKET_V2 ring, memberships (kernel/net/packet.c) */
+	if (s->domain == AF_PACKET && lv == 263 /* SOL_PACKET */)
+		return packet_setsockopt(s, opt, val, len);
 
 	/* the level is the protocol's to answer first: AF_UNIX knows only
 	 * SOL_SOCKET; inet knows its own and IP's, and nothing else (Linux) */
@@ -2647,13 +2658,8 @@ static long sys_getsockopt(int fd, int lv, int opt, void *val, uint32_t *len)
 	uint32_t ulen;
 	if (copy_from_user(&ulen, len, sizeof(ulen)) != 0) return -EFAULT;
 	if ((int32_t)ulen < 0) return -EINVAL;
-	if (s->domain == AF_PACKET && lv == 263 /* SOL_PACKET */) {
-		if (opt != 10 /* PACKET_VERSION */) return -ENOPROTOOPT;
-		int v = 0;   /* TPACKET_V1 */
-		uint32_t n = ulen < sizeof(v) ? ulen : sizeof(v);
-		if (copy_to_user(val, &v, n) != 0 || copy_to_user(len, &n, sizeof(n)) != 0) return -EFAULT;
-		return 0;
-	}
+	if (s->domain == AF_PACKET && lv == 263 /* SOL_PACKET */)
+		return packet_getsockopt(s, opt, val, len, ulen);
 	/* a level the socket's protocol does not know is EOPNOTSUPP here (it is
 	 * ENOPROTOOPT for setsockopt: Linux's own asymmetry) */
 	if (lv != SO_SOL_SOCKET && lv != SOL_RANIX_FILTER &&

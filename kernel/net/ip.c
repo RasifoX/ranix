@@ -209,8 +209,7 @@ static int ip_xmit(netdev_t *dev, skb_t *skb, uint32_t dst_ip)
         eh->type = htons(ETH_P_IP);
         netdev_count_tx(dev, skb->len);
         if (net_drop_hit()) { skb_free(skb); return 0; }   /* this is the loopback path */
-        skb->looped = 1;
-        netdev_rx_enqueue(dev, skb);
+        netdev_loop(dev, skb);
         return 0;
     }
     if (dev->admin_down) { skb_free(skb); return -ENETDOWN; }

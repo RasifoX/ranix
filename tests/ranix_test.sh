@@ -831,6 +831,8 @@ check "uvpipe-tail"   "node-shape-done" "$(timeout 30 /bin/test_uvpipe node 2000
 check "c-netlink"     "OK" "$(timeout 30 /bin/test_netlink 2>/dev/null | tail -1)"
 # /proc/net/{tcp,udp,route} addresses read back in the CPU's own order (big-endian modem too)
 check "c-procnetaddr"     "OK"                 "$(timeout 30 /bin/test_procnetaddr 2>&1 | tail -1)"
+# libpcap's capture: a TPACKET_V2 ring on lo, both directions, statistics, a mapping past close
+check "c-pktring"         "OK"                 "$(timeout 30 /bin/test_pktring 2>&1 | tail -1)"
 check "c-autobind"    "OK" "$(timeout 20 /bin/test_autobind 2>&1 | tail -1)"
 check "c-fdlink"      "OK" "$(timeout 10 /bin/test_fdlink 2>&1 | tail -1)"
 check "c-pingsock"    "OK" "$(timeout 15 /bin/test_pingsock 2>&1 | tail -1)"

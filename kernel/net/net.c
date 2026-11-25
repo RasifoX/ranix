@@ -286,10 +286,21 @@ int netdev_tx(netdev_t *dev, skb_t *skb)
         return -ENETDOWN;
     }
     uint32_t len = skb->len;              /* dev->tx frees the skb */
+    if (packet_socks) sock_packet_deliver_out(dev, skb->data, (uint16_t)skb->len);   /* tcpdump's outgoing */
     int rc = dev->tx(dev, skb);
     if (rc < 0) atomic_fetch_add64(&dev->tx_dropped, 1);
     else        netdev_count_tx(dev, len);
     return rc;
+}
+
+/* A frame to one of our own addresses: it turns round here without a driver.
+ * The taps see it leave (PACKET_OUTGOING) as netdev_tx would show them, then
+ * arrive. */
+void netdev_loop(netdev_t *dev, skb_t *skb)
+{
+    if (packet_socks) sock_packet_deliver_out(dev, skb->data, (uint16_t)skb->len);
+    skb->looped = 1;
+    netdev_rx_enqueue(dev, skb);
 }
 
 void netdev_rx_enqueue(netdev_t *dev, skb_t *skb)

@@ -112,6 +112,10 @@ void sock_put(socket_t *s)
     skb_t *skb = s->recv_head;
     while (skb) { skb_t *n = skb->next; skb_free(skb); skb = n; }
     if (s->type == SOCK_STREAM) { tcp_sock_free(s); }
+    if (s->domain == AF_PACKET) {
+        packet_ring_free(s);
+        __atomic_fetch_sub(&packet_socks, 1, __ATOMIC_RELAXED);
+    }
     net_ns_put(s->net_ns);
     cgroup_file_release(s->cg, sizeof(*s));
     kfree(s);
@@ -406,8 +410,11 @@ void unix_gc(void)
  * Every frame a device takes in is offered to the packet sockets of its
  * namespace that ask for its ethertype (or ETH_P_ALL) on that interface (or
  * any): SOCK_RAW gets the whole frame, SOCK_DGRAM what follows the Ethernet
- * header. No rings (PACKET_RX_RING); a socket that is not read drops after
- * PK_QUEUE_MAX frames rather than growing without end. */
+ * header. A socket with a PACKET_RX_RING gets them there (packet.c); one
+ * without that is not read drops after PK_QUEUE_MAX frames rather than growing
+ * without end. What the machine sends reaches the ETH_P_ALL taps too, marked
+ * PACKET_OUTGOING, as Linux's dev_queue_xmit_nit does (tcpdump shows both ways). */
+volatile uint32_t packet_socks;
 #define PK_QUEUE_MAX 256
 #define PK_MATCH_MAX 16
 
@@ -420,13 +427,21 @@ int net_dev_ifindex(struct netdev *dev)
     }
 }
 
-static void packet_queue(socket_t *s, netdev_t *dev, int ifindex, const uint8_t *frame, uint16_t len)
+static void packet_queue(socket_t *s, netdev_t *dev, int ifindex, const uint8_t *frame, uint16_t len,
+                         int outgoing)
 {
     uint16_t skip = s->type == SOCK_DGRAM ? 14 : 0;
     if (len <= skip || len - skip > SKB_DATA_MAX) return;
+    const uint8_t *dst = frame;
+    int bcast = dst[0] == 0xff && dst[1] == 0xff && dst[2] == 0xff && dst[3] == 0xff && dst[4] == 0xff && dst[5] == 0xff;
+    uint8_t pkttype = outgoing ? 4 /* PACKET_OUTGOING */
+                    : bcast ? 1 : (dst[0] & 1) ? 2 : memcmp(dst, dev->mac, 6) == 0 ? 0 : 3;
+    if (packet_ring_put(s, dev, ifindex, frame, len, pkttype)) return;
     uint64_t f = spin_lock_irq(&s->recv_lock);
     int n = 0;
     for (skb_t *q = s->recv_head; q && n < PK_QUEUE_MAX; q = q->next) n++;
+    s->pk_packets++;
+    if (n >= PK_QUEUE_MAX) s->pk_drops++;
     spin_unlock_irq(&s->recv_lock, f);
     if (n >= PK_QUEUE_MAX) return;
     skb_t *skb = skb_alloc();
@@ -437,16 +452,14 @@ static void packet_queue(socket_t *s, netdev_t *dev, int ifindex, const uint8_t 
     memcpy(skb->ll_src, frame + 6, 6);
     skb->ll_ifindex = ifindex;
     skb->ll_loop = dev == &dev->net_ns->lo;
-    const uint8_t *dst = frame;
-    int bcast = dst[0] == 0xff && dst[1] == 0xff && dst[2] == 0xff && dst[3] == 0xff && dst[4] == 0xff && dst[5] == 0xff;
-    skb->ll_pkttype = bcast ? 1 : (dst[0] & 1) ? 2 : memcmp(dst, dev->mac, 6) == 0 ? 0 : 3;
+    skb->ll_pkttype = pkttype;
     if (sock_charge_skb(s, skb) != 0) { skb_free(skb); return; }
     sock_queue_skb(s, skb);
 }
 
-void sock_packet_deliver(struct netdev *dev, const uint8_t *frame, uint16_t len)
+static void packet_deliver(struct netdev *dev, const uint8_t *frame, uint16_t len, int outgoing)
 {
-    if (len < 14) return;
+    if (len < 14 || !packet_socks) return;
     uint16_t type;
     memcpy(&type, frame + 12, 2);
     socket_t *m[PK_MATCH_MAX];
@@ -455,7 +468,7 @@ void sock_packet_deliver(struct netdev *dev, const uint8_t *frame, uint16_t len)
     for (int i = 0; i < gsock_cap && n < PK_MATCH_MAX; i++) {
         socket_t *s = gsock[i];
         if (!s || s->domain != AF_PACKET || s->net_ns != dev->net_ns) continue;
-        if (s->pk_proto != htons(0x0003) && s->pk_proto != type) continue;
+        if (s->pk_proto != htons(0x0003) && (outgoing || s->pk_proto != type)) continue;
         sock_hold(s);
         m[n++] = s;
     }
@@ -463,9 +476,19 @@ void sock_packet_deliver(struct netdev *dev, const uint8_t *frame, uint16_t len)
     if (n) ifindex = net_dev_ifindex(dev);
     for (int i = 0; i < n; i++) {
         if (!m[i]->pk_ifindex || m[i]->pk_ifindex == ifindex)
-            packet_queue(m[i], dev, ifindex, frame, len);
+            packet_queue(m[i], dev, ifindex, frame, len, outgoing);
         sock_put(m[i]);
     }
+}
+
+void sock_packet_deliver(struct netdev *dev, const uint8_t *frame, uint16_t len)
+{
+    packet_deliver(dev, frame, len, 0);
+}
+
+void sock_packet_deliver_out(struct netdev *dev, const uint8_t *frame, uint16_t len)
+{
+    packet_deliver(dev, frame, len, 1);
 }
 
 /* One echo reply into one ICMP socket: a raw one gets an IP header in front

@@ -186,6 +186,10 @@ typedef struct socket {
     uint8_t   so_no_check;      /* SO_NO_CHECK (UDP sends no checksum here either way) */
     uint16_t  pk_proto;         /* AF_PACKET: ethertype taken, network order (0: none, 0x0300: all) */
     int32_t   pk_ifindex;       /* AF_PACKET: bound interface, 0 = any */
+    uint8_t   pk_version;       /* AF_PACKET: TPACKET_V1 (0) or V2 (1) */
+    uint32_t  pk_reserve;       /* AF_PACKET: PACKET_RESERVE, room before each frame's data */
+    uint32_t  pk_packets, pk_drops;   /* AF_PACKET: PACKET_STATISTICS since last read */
+    struct pk_ring *pk_ring;    /* AF_PACKET: PACKET_RX_RING (kernel/net/packet.c) */
 
     /* AF_UNIX: peer socket for socketpair() and path-based connections */
     struct socket *unix_peer;
@@ -229,6 +233,17 @@ void      sock_free(socket_t *s);
 void      sock_hold(socket_t *s);   /* refcount++ */
 struct netdev;
 void      sock_packet_deliver(struct netdev *dev, const uint8_t *frame, uint16_t len);   /* AF_PACKET tap */
+/* what the machine sends, to the ETH_P_ALL taps as PACKET_OUTGOING (netdev_tx) */
+void      sock_packet_deliver_out(struct netdev *dev, const uint8_t *frame, uint16_t len);
+extern volatile uint32_t packet_socks;   /* AF_PACKET sockets alive: 0 skips the tap */
+/* kernel/net/packet.c: SOL_PACKET options and the TPACKET_V2 receive ring */
+long     packet_setsockopt(socket_t *s, int opt, const void *uval, uint32_t len);
+long     packet_getsockopt(socket_t *s, int opt, void *uval, uint32_t *ulenp, uint32_t ulen);
+int      packet_ring_put(socket_t *s, struct netdev *dev, int ifindex, const uint8_t *frame,
+                         uint16_t len, uint8_t pkttype);   /* 1: the ring took (or dropped) it */
+uint64_t packet_ring_mmap(socket_t *s, uint64_t off);     /* page of the ring, held for the map */
+int      packet_ring_readable(socket_t *s);
+void     packet_ring_free(socket_t *s);
 int       net_dev_ifindex(struct netdev *dev);   /* 1-based, in its namespace; 0 if gone */
 void      sock_put(socket_t *s);    /* refcount--; frees the socket at 0 (NULL-safe) */
 
