@@ -250,6 +250,7 @@ typedef struct {
 #define SYS_ARCH_CLOCK_GETTIME     228
 #define SYS_ARCH_CLOCK_GETRES      229
 #define SYS_ARCH_ADJTIMEX          159
+#define SYS_ARCH_CLOCK_ADJTIME     305
 #define SYS_ARCH_CLOCK_NANOSLEEP   230
 #define SYS_ARCH_EXIT_GROUP        231
 #define SYS_ARCH_EPOLL_WAIT        232

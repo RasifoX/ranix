@@ -883,7 +883,13 @@ static int syscall_time_net(long n, const long *a, long *ret)
 	case SYS_ARCH_CLOCK_SETTIME: *ret = sys_clock_settime((int)a[0], (const linux_timespec_t*)a[1]); break;
 	case SYS_ARCH_GETTIMEOFDAY:  *ret = sys_gettimeofday((linux_timeval_t*)a[0], (void*)a[1]); break;
 	case SYS_ARCH_CLOCK_GETRES:  *ret = sys_clock_getres((int)a[0], (linux_timespec_t*)a[1]); break;
-	case SYS_ARCH_ADJTIMEX:      *ret = sys_adjtimex((k_timex_t*)a[0]); break;
+	case SYS_ARCH_ADJTIMEX:      *ret = sys_adjtimex((long_timex_t*)a[0]); break;
+#ifdef SYS_ARCH_CLOCK_ADJTIME
+	case SYS_ARCH_CLOCK_ADJTIME: *ret = sys_clock_adjtime((long)a[0], (long_timex_t*)a[1]); break;
+#endif
+#ifdef SYS_ARCH_CLOCK_ADJTIME64
+	case SYS_ARCH_CLOCK_ADJTIME64: *ret = sys_clock_adjtime64((long)a[0], (k_timex_t*)a[1]); break;
+#endif
 #ifdef SYS_ARCH_SETTIMEOFDAY
 	case SYS_ARCH_SETTIMEOFDAY:  *ret = sys_settimeofday((const linux_timeval_t*)a[0], (const void*)a[1]); break;
 #endif

@@ -171,6 +171,7 @@ typedef struct {
 #define SYS_ARCH_CLOCK_GETRES      114
 #define SYS_ARCH_CLOCK_NANOSLEEP   115
 #define SYS_ARCH_ADJTIMEX          171
+#define SYS_ARCH_CLOCK_ADJTIME     266
 #define SYS_ARCH_SYSLOG            116
 #define SYS_ARCH_PTRACE            117
 #define SYS_ARCH_SCHED_SETAFFINITY 122

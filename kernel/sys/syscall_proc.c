@@ -901,9 +901,10 @@ static long sys_settimeofday(const linux_timeval_t *tv, const void *tz)
 	return 0;
 }
 
-/* struct timex — kernel/musl layout (64-bit). adjtimex is the NTP discipline
- * interface: ntpd uses it to step (ADJ_SETOFFSET) and steer (ADJ_FREQUENCY)
- * the clock. */
+/* struct timex in its 64-bit form (Linux __kernel_timex): clock_adjtime64 on a
+ * 32-bit arch, and every timex call on a 64-bit one. adjtimex is the NTP
+ * discipline interface: ntpd uses it to step (ADJ_SETOFFSET) and steer
+ * (ADJ_FREQUENCY) the clock. */
 typedef struct {
 	int32_t modes; int32_t _p0;
 	int64_t offset, freq, maxerror, esterror;
@@ -915,21 +916,36 @@ typedef struct {
 	int64_t stabil, jitcnt, calcnt, errcnt, stbcnt;
 	int32_t tai; int32_t _p3[11];
 } k_timex_t;
+_Static_assert(sizeof(k_timex_t) == 208, "__kernel_timex is 208 bytes");
+
+/* The caller's own struct timex (adjtimex, clock_adjtime): its fields are
+ * longs, so on a 32-bit arch it is 128 bytes (Linux old_timex32). Copying the
+ * 64-bit form there wrote 80 bytes past the caller's struct. */
+typedef struct {
+	int32_t modes;
+	long offset, freq, maxerror, esterror;
+	int32_t status;
+	long constant, precision, tolerance;
+	long time_sec, time_usec;
+	long tick, ppsfreq, jitter;
+	int32_t shift;
+	long stabil, jitcnt, calcnt, errcnt, stbcnt;
+	int32_t tai; int32_t _p[11];
+} long_timex_t;
+_Static_assert(sizeof(long_timex_t) == (sizeof(long) == 8 ? 208 : 128), "struct timex in longs");
 
 static int64_t g_tx_freq = 0;   /* steered frequency (scaled ppm, freq/65536 = ppm) */
 
-static long sys_adjtimex(k_timex_t *utx)
+/* The discipline itself, on a kernel copy. */
+static long timex_apply(k_timex_t *tx)
 {
-	if (!utx) return -EFAULT;
-	k_timex_t tx;
-	if (copy_from_user(&tx, utx, sizeof(tx)) != 0) return -EFAULT;
-	if (tx.modes != 0 && !capable_task(task_current(), CAP_SYS_TIME))
+	if (tx->modes != 0 && !capable_task(task_current(), CAP_SYS_TIME))
 		return -EPERM;   /* read-only adjtimex (modes==0) stays unprivileged */
 
-	if (tx.modes & 0x0100) {           /* ADJ_SETOFFSET: step the clock by .time */
-		int64_t add_s = tx.time_sec;
-		int64_t add_n = (tx.modes & 0x2000) ? tx.time_usec   /* ADJ_NANO */
-		                                     : tx.time_usec * 1000;
+	if (tx->modes & 0x0100) {          /* ADJ_SETOFFSET: step the clock by .time */
+		int64_t add_s = tx->time_sec;
+		int64_t add_n = (tx->modes & 0x2000) ? tx->time_usec   /* ADJ_NANO */
+		                                      : tx->time_usec * 1000;
 		int64_t ms, mn, cs, cn; mono_time(&ms, &mn); real_time(&cs, &cn);
 		int64_t ns = cs + add_s + add_n / 1000000000LL, nn = cn + add_n % 1000000000LL;
 		if (nn >= 1000000000LL) { nn -= 1000000000LL; ns++; }
@@ -937,12 +953,55 @@ static long sys_adjtimex(k_timex_t *utx)
 		g_rt_off_sec = ns - ms; g_rt_off_nsec = nn - mn;
 		vdso_time_changed();
 	}
-	if (tx.modes & 0x0002) g_tx_freq = tx.freq;   /* ADJ_FREQUENCY: store steer */
+	if (tx->modes & 0x0002) g_tx_freq = tx->freq;   /* ADJ_FREQUENCY: store steer */
 
 	/* report current discipline state */
-	tx.offset = 0; tx.freq = g_tx_freq; tx.maxerror = 0; tx.esterror = 0;
-	tx.status = 0; tx.tick = 10000; tx.tai = 0;
-	return copy_to_user(utx, &tx, sizeof(tx)) ? -14 : 0;   /* TIME_OK */
+	tx->offset = 0; tx->freq = g_tx_freq; tx->maxerror = 0; tx->esterror = 0;
+	tx->status = 0; tx->tick = 10000; tx->tai = 0;
+	return 0;   /* TIME_OK */
+}
+
+/* Only the realtime clock is steered; Linux says EOPNOTSUPP for one it cannot
+ * adjust and EINVAL for no clock at all. */
+static long timex_clock_ok(long clk)
+{
+	if (clk == 0) return 0;   /* CLOCK_REALTIME */
+	return (clk >= 1 && clk <= 11) ? -EOPNOTSUPP : -EINVAL;
+}
+
+static __attribute__((unused)) long sys_clock_adjtime64(long clk, k_timex_t *utx)
+{
+	long r = timex_clock_ok(clk);
+	if (r) return r;
+	k_timex_t tx;
+	if (!utx || copy_from_user(&tx, utx, sizeof(tx)) != 0) return -EFAULT;
+	r = timex_apply(&tx);
+	if (r) return r;
+	return copy_to_user(utx, &tx, sizeof(tx)) ? -EFAULT : 0;
+}
+
+static long sys_clock_adjtime(long clk, long_timex_t *utx)
+{
+	long r = timex_clock_ok(clk);
+	if (r) return r;
+	long_timex_t u;
+	if (!utx || copy_from_user(&u, utx, sizeof(u)) != 0) return -EFAULT;
+	k_timex_t tx;
+	memset(&tx, 0, sizeof(tx));
+	tx.modes = u.modes; tx.offset = u.offset; tx.freq = u.freq;
+	tx.maxerror = u.maxerror; tx.esterror = u.esterror; tx.status = u.status;
+	tx.constant = u.constant; tx.time_sec = u.time_sec; tx.time_usec = u.time_usec;
+	tx.tick = u.tick;
+	r = timex_apply(&tx);
+	if (r) return r;
+	u.offset = (long)tx.offset; u.freq = (long)tx.freq; u.maxerror = (long)tx.maxerror;
+	u.esterror = (long)tx.esterror; u.status = tx.status; u.tick = (long)tx.tick; u.tai = tx.tai;
+	return copy_to_user(utx, &u, sizeof(u)) ? -EFAULT : 0;
+}
+
+static long sys_adjtimex(long_timex_t *utx)
+{
+	return sys_clock_adjtime(0, utx);
 }
 
 /* EINTR with the time still to sleep in *urem, so a retry loop resumes */

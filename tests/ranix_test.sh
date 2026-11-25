@@ -543,6 +543,8 @@ check "c-procfdpipe" "OK"              "$(timeout 20 /bin/test_procfdpipe 2>&1 |
 check "c-kexec" "OK"                   "$(timeout 20 /bin/test_kexec 2>&1 | tail -1)"
 check "c-ifreqabi" "OK"                "$(timeout 20 /bin/test_ifreqabi 2>&1 | tail -1)"
 check "c-abiguard" "OK"                "$(timeout 20 /bin/test_abiguard 2>&1 | tail -1)"
+# adjtimex / clock_adjtime(64) keep to the caller's struct timex; unsteerable clocks EOPNOTSUPP
+check "c-adjtime"         "OK"                 "$(timeout 30 /bin/test_adjtime 2>&1 | tail -1)"
 check "c-ipforward" "OK"               "$(timeout 20 /bin/test_ipforward 2>&1 | tail -1)"
 check "c-martian" "OK"                 "$(timeout 20 /bin/test_martian 2>&1 | tail -1)"
 check "c-capambient"   "OK"            "$(timeout 20 /bin/test_capambient 2>&1 | tail -1)"

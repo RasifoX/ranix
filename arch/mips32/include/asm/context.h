@@ -127,7 +127,9 @@ void mips_syscall_ret(arch_context_t *ctx, long v);
 #define SYS_ARCH_CLONE                      4120
 #define SYS_ARCH_SETDOMAINNAME              4121
 #define SYS_ARCH_UNAME                      4122
-#define SYS_ARCH_ADJTIMEX                   4124
+#define SYS_ARCH_ADJTIMEX                   4124   /* struct timex in 32-bit longs */
+#define SYS_ARCH_CLOCK_ADJTIME              4341   /* the same, with a clock */
+#define SYS_ARCH_CLOCK_ADJTIME64            4405   /* clock_adjtime64: 64-bit fields (__kernel_timex) */
 #define SYS_ARCH_MPROTECT                   4125
 #define SYS_ARCH_GETPGID                    4132
 #define SYS_ARCH_FCHDIR                     4133
