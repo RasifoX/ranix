@@ -305,6 +305,21 @@ static long mmap_huge_2m(process_t *p, uint64_t addr, size_t len, int prot, int 
 	return (long)va;
 }
 
+#ifdef ARCH_MMAP32_END
+/* MAP_32BIT: the next free stretch of the arch's low window, as Linux's
+ * [1 GB, 2 GB) on x86_64; ENOMEM once it is used up. */
+static long mmap_pick_va32(process_t *p, size_t len, uint64_t cmask, uint64_t off, uint64_t *vap)
+{
+	uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
+	uint64_t next = p->vm->mmap32_next ? p->vm->mmap32_next : ARCH_MMAP32_BASE;
+	uint64_t va = next + ((off - next) & cmask);
+	if (va + len > ARCH_MMAP32_END || va + len < va) { spin_unlock_irq(&p->vm->fault_lock, cf); return -ENOMEM; }
+	*vap = va; p->vm->mmap32_next = va + len;
+	spin_unlock_irq(&p->vm->fault_lock, cf);
+	return 0;
+}
+#endif
+
 /* Pick the address of a page-granular mapping: the caller's for MAP_FIXED,
  * else the next free stretch of the mmap window. A file mapping starts at the
  * cache colour of its file offset, as Linux's colour alignment on MIPS, so
@@ -321,6 +336,9 @@ static long mmap_pick_va(process_t *p, uint64_t addr, size_t len, int flags, uin
 		return 0;
 	}
 	if (!file) cmask = 0;
+#ifdef ARCH_MMAP32_END
+	if (flags & MAP_32BIT) return mmap_pick_va32(p, len, cmask, off, vap);
+#endif
 	/* The bump cursor lives on the (thread-shared) address space; bump it
 	 * under fault_lock so two threads mmap'ing at once get distinct ranges
 	 * instead of the same VA. The window ends below the 1 GB-hugepage window

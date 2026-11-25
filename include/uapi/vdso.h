@@ -14,7 +14,7 @@
  * here, so no ASLR/collision handling is needed for a first version. The vDSO
  * reads vvar through the absolute VVAR address (no relocation, PIC-safe). */
 #define VVAR_VADDR  0x3FFF0000UL
-#define VDSO_VADDR  0x3FFF1000UL   /* AT_SYSINFO_EHDR; image fits below mmap base 0x40000000 */
+#define VDSO_VADDR  0x3FFF1000UL   /* AT_SYSINFO_EHDR; the image fits below 0x40000000 (mmap base on aarch64, MAP_32BIT window on x86_64) */
 
 /* Timekeeping page, written by the kernel and read by the vDSO without a
  * syscall. A seqlock (odd = update in progress) lets the reader retry on a torn

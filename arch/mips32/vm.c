@@ -327,6 +327,7 @@ vm_space_t *vm_copy(vm_space_t *vs)
 	vm_space_t *nv = vm_create();
 	if (!nv) return NULL;
 	nv->mmap_next = vs->mmap_next;
+	nv->mmap32_next = vs->mmap32_next;
 	nv->huge1g_next = vs->huge1g_next;
 	nv->brk = vs->brk;
 

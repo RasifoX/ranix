@@ -60,6 +60,7 @@
 #define MAP_PRIVATE   0x02
 #define MAP_FIXED     0x10
 #define MAP_ANONYMOUS 0x20
+#define MAP_32BIT     0x40     /* x86_64: an address in the first 2 GB (old JITs, Wine) */
 #define MAP_GROWSDOWN 0x0100   /* stack mapping — pages fault in on demand (auto-grow) */
 #define MAP_LOCKED    0x2000   /* lock+prefault the mapping (mmap-time mlock) */
 #define MAP_POPULATE  0x8000   /* prefault hint — honoured lazily (best-effort) */

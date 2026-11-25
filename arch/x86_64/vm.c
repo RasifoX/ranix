@@ -568,6 +568,7 @@ vm_space_t *vm_copy(vm_space_t *vs)
 	new_vs->mem_charged = 0;
 	new_vs->pt_charged = 0;
 	new_vs->mmap_next = vs->mmap_next;
+	new_vs->mmap32_next = vs->mmap32_next;
 	new_vs->huge1g_next = vs->huge1g_next;
 	new_vs->brk = vs->brk;
 	new_vs->swap_scan = 0;

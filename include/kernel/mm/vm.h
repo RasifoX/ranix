@@ -41,6 +41,7 @@ typedef struct {
 	struct vma *vma_gone;  /* removed file VMAs whose file is put after fault_lock is dropped */
 	uint64_t   mmap_next;  /* bump cursor for anon/file mmap placement (shared by all threads) */
 	uint64_t   huge1g_next;/* bump cursor for the 1 GB-hugepage VA window (shared by all threads) */
+	uint64_t   mmap32_next;/* MAP_32BIT's cursor where the arch has that window (0: its start) */
 	uint64_t   brk;        /* program break: one per address space, not per task */
 	mutex_t    brk_lock;   /* serializes brk; it allocates, so it cannot hold fault_lock */
 	void      *mem_cg;     /* cgroup holding mem_charged, set by the first charge */

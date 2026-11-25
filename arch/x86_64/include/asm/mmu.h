@@ -25,7 +25,13 @@
 #define ARCH_USER_CODE_BASE   0x400000UL
 #define ARCH_USER_STACK_TOP   0x7FFF00000000UL
 #define ARCH_USER_STACK_PAGES 256
-#define ARCH_USER_MMAP_BASE   0x40000000UL
+/* mmap from 32 TB up, as Linux puts it high (top-down below the stack): the low
+ * 16 TB above 2 GB stay free for AddressSanitizer's shadow, [0x7fff8000,
+ * 0x10007fff8000), which it maps MAP_FIXED; a library mapped at 33 GB made it
+ * abort ("Shadow memory range interleaves"). MAP_32BIT takes [1 GB, 2 GB). */
+#define ARCH_USER_MMAP_BASE   0x200000000000UL
+#define ARCH_MMAP32_BASE      0x40000000UL
+#define ARCH_MMAP32_END       0x80000000UL
 #define ARCH_USER_VA_END      0x800000000000UL
 #define ARCH_USER_PT_SLOTS    256
 #define ARCH_HUGE1G_VA_BASE   0x7F0000000000UL   /* 1 GB-page window, below the stack */
