@@ -216,7 +216,8 @@ static void inet_socks(void)
 	WANT("udp SIOCINQ is the next datagram", wait_for(d2, SIOCINQ, 3), 3);
 	WANT("udp SIOCOUTQ", qv(d1, SIOCOUTQ), 0);
 	CHECK(recv(d2, b, sizeof b, 0) == 3, "udp recv");
-	WANT("udp SIOCINQ, the second datagram", qv(d2, SIOCINQ), 5);
+	/* loopback hands each datagram over on its own; the second may still be on its way */
+	WANT("udp SIOCINQ, the second datagram", wait_for(d2, SIOCINQ, 5), 5);
 	close(d1); close(d2);
 }
 

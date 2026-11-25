@@ -919,7 +919,11 @@ static long proc_fd_reopen(const char *kp, int flags, int pipes_only)
 {
 	const char *p = kp;
 	process_t *cur = task_current();
-	if (strncmp(p, "/dev/fd/", 8) == 0) {   /* the standard link to /proc/self/fd */
+	/* devfs's links to /proc/self/fd/0..2 (a pipe on the fd has no path to follow) */
+	if (!strcmp(p, "/dev/stdin")) p = "0";
+	else if (!strcmp(p, "/dev/stdout")) p = "1";
+	else if (!strcmp(p, "/dev/stderr")) p = "2";
+	else if (strncmp(p, "/dev/fd/", 8) == 0) {   /* the standard link to /proc/self/fd */
 		p += 8;
 	} else if (strncmp(p, "/proc/", 6) != 0) {
 		return -ENOENT;

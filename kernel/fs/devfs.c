@@ -33,9 +33,8 @@
  *   random    : alias for urandom
  *   tty       : reads/writes to UART + framebuffer
  *   console   : alias for tty
- *   stdin     : alias for tty (read-only view)
- *   stdout    : alias for tty (write-only view)
- *   stderr    : alias for tty (write-only view)
+ *   stdin, stdout, stderr, fd : links to /proc/self/fd/0, 1, 2 and /proc/self/fd,
+ *               as Linux: opening one opens the file behind the fd
  */
 
 /* ── /dev/null ───────────────────────────────────────────────── */
@@ -398,59 +397,22 @@ typedef struct devfs_entry {
 	int                 hidden;  /* hardware gone: not looked up, not listed */
 } devfs_entry_t;
 
-/* ── /dev/stdin, /dev/stdout, /dev/stderr fd-proxy devices ──── */
-
-typedef struct {
-	const char *link_target; /* for readlink() */
-	int         fd_n;        /* process fd to proxy */
-} devfs_fdproxy_t;
-
-static ssize_t fdproxy_read(vfs_file_t *f, void *buf, size_t len)
-{
-	devfs_fdproxy_t *dp = f->inode->priv;
-	process_t *cur = task_current();
-	if (!cur || !cur->fds) return -EBADF;
-	vfs_file_t *target = fget(cur->fds, dp->fd_n);  /* pin across the blocking read */
-	/* the target's own open decides, not this node's: no read through a write-only fd */
-	if (!target || !target->inode || !target->inode->fops || (target->flags & 3) == O_WRONLY ||
-	    !target->inode->fops->read) { if (target) fput(target); return -EBADF; }
-	ssize_t r = target->inode->fops->read(target, buf, len);
-	fput(target);
-	return r;
-}
-
-static ssize_t fdproxy_write(vfs_file_t *f, const void *buf, size_t len)
-{
-	devfs_fdproxy_t *dp = f->inode->priv;
-	process_t *cur = task_current();
-	if (!cur || !cur->fds) return -EBADF;
-	vfs_file_t *target = fget(cur->fds, dp->fd_n);  /* pin across the blocking write */
-	/* the target's own open decides, not this node's: no write through a read-only fd */
-	if (!target || !target->inode || !target->inode->fops || (target->flags & 3) == O_RDONLY ||
-	    !target->inode->fops->write) { if (target) fput(target); return -EBADF; }
-	ssize_t r = target->inode->fops->write(target, buf, len);
-	fput(target);
-	return r;
-}
-
-static vfs_fops_t fdproxy_fops = {
-	.read  = fdproxy_read,
-	.write = fdproxy_write,
-};
-
-static devfs_fdproxy_t fdproxy_stdin  = { "/proc/self/fd/0", 0 };
-static devfs_fdproxy_t fdproxy_stdout = { "/proc/self/fd/1", 1 };
-static devfs_fdproxy_t fdproxy_stderr = { "/proc/self/fd/2", 2 };
 
 typedef struct {
 	const char *name;
 	const char *target;
 } devfs_symlink_t;
 
+/* Links, as Linux's: /dev/stdout opens the file fd 1 names. They were devices
+ * passing each read and write on to the fd; one put on fd 1 passed its writes
+ * on to itself until the kernel stack overflowed. */
 static devfs_symlink_t devfs_symlinks[] = {
-	{ "fd",  "/proc/self/fd" },
+	{ "fd",     "/proc/self/fd" },
+	{ "stdin",  "/proc/self/fd/0" },
+	{ "stdout", "/proc/self/fd/1" },
+	{ "stderr", "/proc/self/fd/2" },
 };
-#define DEVFS_NSYMLINKS 1
+#define DEVFS_NSYMLINKS 4
 
 /* Empty directories, there to be mounted on: shm (1777) takes a tmpfs, as on
  * Linux. Each devfs mount has its own, so a chroot's devtmpfs offers an empty
@@ -646,53 +608,10 @@ static vfs_iops_t devfs_symlink_iops = {
 	.stat     = devfs_stat,
 };
 
-static int fdproxy_readlink(vfs_inode_t *inode, char *buf, size_t bufsize)
-{
-	devfs_fdproxy_t *dp = inode->priv;
-	if (!dp) return -1;
-	size_t len = strlen(dp->link_target);
-	if (len >= bufsize) len = bufsize - 1;
-	memcpy(buf, dp->link_target, len);
-	buf[len] = '\0';
-	return 0;
-}
-
-static vfs_iops_t devfs_fdproxy_iops = {
-	.readlink = fdproxy_readlink,
-	.stat     = devfs_stat,
-};
-
-static vfs_inode_t *devfs_fdproxy_inode(devfs_fdproxy_t *dp)
-{
-	vfs_inode_t *in = kmalloc(sizeof(*in));
-	if (!in) return NULL;
-	memset(in, 0, sizeof(*in));
-	uint64_t f = spin_lock_irq(&dev_ino_lock);
-	in->ino = dev_ino_next++;
-	spin_unlock_irq(&dev_ino_lock, f);
-	in->mode     = S_IFCHR | 0666;
-	in->nlink    = 1;
-	in->refcount = 1;
-	in->priv     = dp;
-	in->priv_static = 1; /* borrows the static fdproxy descriptor */
-	in->fops     = &fdproxy_fops;
-	in->iops     = &devfs_fdproxy_iops;
-	return in;
-}
-
-static struct { const char *name; devfs_fdproxy_t *dp; } devfs_fdproxies[] = {
-	{ "stdin",  &fdproxy_stdin  },
-	{ "stdout", &fdproxy_stdout },
-	{ "stderr", &fdproxy_stderr },
-};
-#define DEVFS_NFDPROXIES 3
 
 static vfs_inode_t *devfs_lookup(vfs_inode_t *dir, const char *name)
 {
 	(void)dir;
-	for (int i = 0; i < DEVFS_NFDPROXIES; i++)
-		if (strcmp(devfs_fdproxies[i].name, name) == 0)
-			return devfs_fdproxy_inode(devfs_fdproxies[i].dp);
 	for (int i = 0; i < DEVFS_NSYMLINKS; i++)
 		if (strcmp(devfs_symlinks[i].name, name) == 0)
 			return devfs_symlink_inode(&devfs_symlinks[i]);
@@ -717,20 +636,7 @@ static int devfs_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 	(void)dir;
 	uint32_t count = 0;
 
-	/* emit fd-proxy devices (stdin/stdout/stderr) */
-	for (int i = 0; i < DEVFS_NFDPROXIES; i++, count++) {
-		if (count == idx) {
-			out->ino      = 0xd700 + (uint64_t)i;
-			out->mode     = S_IFCHR | 0666;
-			out->next_off = idx + 1;
-			int nlen = 0; while (devfs_fdproxies[i].name[nlen]) nlen++;
-			memcpy(out->name, devfs_fdproxies[i].name, (size_t)nlen);
-			out->name[nlen] = '\0';
-			return 0;
-		}
-	}
-
-	/* emit symlinks (fd → /proc/self/fd) */
+	/* emit symlinks (fd, stdin, stdout, stderr → /proc/self/fd...) */
 	for (int i = 0; i < DEVFS_NSYMLINKS; i++, count++) {
 		if (count == idx) {
 			out->ino      = 0xd800 + (uint64_t)i;
