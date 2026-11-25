@@ -2937,6 +2937,15 @@ static const uint8_t linux_tcp_state[] = {
 	[TCP_CLOSE_WAIT] = 0x08, [TCP_CLOSING] = 0x0B, [TCP_LAST_ACK] = 0x09, [TCP_TIME_WAIT] = 0x06,
 };
 
+/* /proc/net/{tcp,udp,route}: Linux prints an IPv4 address as the network-order
+ * word read in the CPU's own order (%08X of a __be32): 0100007F for 127.0.0.1
+ * on a little-endian CPU, 7F000001 on a big-endian one. A fixed byte swap was
+ * right on x86 only; the modem's busybox route read 0.1.168.192. */
+static void pb_addr_hex(pb_t *b, uint32_t host)
+{
+	pb_hex8(b, htonl(host));
+}
+
 static int fill_net_tcp(char *buf, size_t sz)
 {
 	pb_t b = {buf, sz};
@@ -2949,16 +2958,13 @@ static int fill_net_tcp(char *buf, size_t sz)
 		pb_str(&b, "   ");
 		pb_u64(&b, (uint64_t)sl);
 		pb_str(&b, ": ");
-		/* local addr in network byte order (little-endian hex = host byte order reversed) */
 		uint32_t la = s->local_ip;
-		pb_hex8(&b, ((la & 0xFF) << 24) | (((la >> 8) & 0xFF) << 16) |
-		             (((la >> 16) & 0xFF) << 8) | ((la >> 24) & 0xFF));
+		pb_addr_hex(&b, la);
 		pb_char(&b, ':');
 		pb_hex4(&b, s->local_port);
 		pb_str(&b, " ");
 		uint32_t ra = s->remote_ip;
-		pb_hex8(&b, ((ra & 0xFF) << 24) | (((ra >> 8) & 0xFF) << 16) |
-		             (((ra >> 16) & 0xFF) << 8) | ((ra >> 24) & 0xFF));
+		pb_addr_hex(&b, ra);
 		pb_char(&b, ':');
 		pb_hex4(&b, s->remote_port);
 		pb_str(&b, " ");
@@ -2988,8 +2994,7 @@ static int fill_net_udp(char *buf, size_t sz)
 		pb_u64(&b, (uint64_t)sl);
 		pb_str(&b, ": ");
 		uint32_t la = s->local_ip;
-		pb_hex8(&b, ((la & 0xFF) << 24) | (((la >> 8) & 0xFF) << 16) |
-		             (((la >> 16) & 0xFF) << 8) | ((la >> 24) & 0xFF));
+		pb_addr_hex(&b, la);
 		pb_char(&b, ':');
 		pb_hex4(&b, s->local_port);
 		pb_str(&b, " 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 ");
@@ -2998,13 +3003,6 @@ static int fill_net_udp(char *buf, size_t sz)
 		sl++;
 	}
 	return (int)(sz - b.rem);
-}
-
-/* Linux prints each address as the raw network-order word in hex */
-static void pb_route_hex(pb_t *b, uint32_t host)
-{
-	pb_hex8(b, ((host & 0xFF) << 24) | (((host >> 8) & 0xFF) << 16) |
-	           (((host >> 16) & 0xFF) << 8) | ((host >> 24) & 0xFF));
 }
 
 /* /proc/net/route: the IPv4 table (route.c) of the reader's namespace */
@@ -3016,13 +3014,13 @@ static int fill_net_route(char *buf, size_t sz)
 	for (int i = 0; route4_get(current_net_ns(), i, &r) == 0; i++) {
 		pb_str(&b, r.dev->name);
 		pb_char(&b, '\t');
-		pb_route_hex(&b, r.dst);
+		pb_addr_hex(&b, r.dst);
 		pb_char(&b, '\t');
-		pb_route_hex(&b, r.gw);
+		pb_addr_hex(&b, r.gw);
 		pb_str(&b, r.gw ? "\t0003\t0\t0\t" : "\t0001\t0\t0\t");   /* RTF_UP, RTF_GATEWAY */
 		pb_u64(&b, r.metric);
 		pb_char(&b, '\t');
-		pb_route_hex(&b, r.mask);
+		pb_addr_hex(&b, r.mask);
 		pb_str(&b, "\t0\t0\t0\n");
 	}
 	return (int)(sz - b.rem);
