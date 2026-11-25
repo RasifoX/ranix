@@ -23,6 +23,8 @@
  *   busy     an active swap file or device refuses write/truncate/fallocate (ETXTBSY)
  *   lockall  mlockall keeps heap and stack in RAM
  *   protnone PROT_NONE pages out keep their contents; swapoff says EBUSY
+ *   drain    (Ranix) with RAM to spare, pages left out come back by themselves
+ *            once nothing has gone out for vm.swap_drain seconds; 0 turns it off
  * Prints FAIL lines, then OK or FAIL. Runs as root. */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -191,6 +193,54 @@ static void t_zram(void)
 	munmap(p, pages * PG);
 	zram_down();
 	CHECK(swap_total_kb() == 0, "SwapTotal %ld after swapoff", swap_total_kb());
+}
+
+/* Swap empties by itself once memory is plentiful again (Ranix vm.swap_drain):
+ * no swapoff, no reboot, no process touching its pages. */
+static int read_int(const char *path)
+{
+	char b[32] = {0};
+	int fd = open(path, O_RDONLY);
+	if (fd < 0) return -1;
+	ssize_t n = read(fd, b, sizeof b - 1);
+	close(fd);
+	return n > 0 ? atoi(b) : -1;
+}
+
+static void t_drain(void)
+{
+	const char *knob = "/proc/sys/vm/swap_drain";
+	const size_t pages = 2048;               /* 8 MB */
+	int was = read_int(knob);
+	CHECK(was == 30, "%s reads %d, want the default 30", knob, was);
+	CHECK(put_file(knob, "abc") != 0, "%s took a word", knob);
+	if (zram_up(64)) return;
+	uint8_t *p = anon(pages * PG);
+	fill(p, pages, 11);
+
+	/* off: pages stay out */
+	CHECK(put_file(knob, "0") == 0, "%s = 0", knob);
+	CHECK(madvise(p, pages * PG, MADV_PAGEOUT) == 0, "MADV_PAGEOUT");
+	long out = vm_swap_kb();
+	CHECK(out >= (long)(pages * 4) - 64, "VmSwap %ld kB after pageout", out);
+	sleep(4);
+	CHECK(vm_swap_kb() == out, "drain off, yet VmSwap went %ld -> %ld kB", out, vm_swap_kb());
+
+	/* on, one quiet second: everything comes back without being touched */
+	long d0 = vmstat("swap_drained"), free0 = swap_free_kb();
+	CHECK(put_file(knob, "1") == 0, "%s = 1", knob);
+	int waited = 0;
+	while (vm_swap_kb() > 0 && waited < 20) { sleep(1); waited++; }
+	CHECK(vm_swap_kb() == 0, "VmSwap %ld kB %d s after drain was turned on", vm_swap_kb(), waited);
+	CHECK(resident(p, pages * PG) >= (int)pages - 16, "%d of %zu pages resident after drain",
+	      resident(p, pages * PG), pages);
+	CHECK(vmstat("swap_drained") - d0 >= (long)pages - 16, "swap_drained +%ld", vmstat("swap_drained") - d0);
+	CHECK(swap_free_kb() - free0 >= (long)(pages * 4) - 64, "SwapFree rose only %ld kB", swap_free_kb() - free0);
+	CHECK(bad_pages(p, pages, 11) == 0, "%zu pages came back wrong", bad_pages(p, pages, 11));
+
+	put_file(knob, "30");
+	munmap(p, pages * PG);
+	zram_down();
 }
 
 /* parent and child share pages; both send them out; each reads them back */
@@ -697,7 +747,7 @@ int main(int argc, char **argv)
 		{ "zram", t_zram }, { "cow", t_cow }, { "mlock", t_mlock }, { "prot", t_prot },
 		{ "off", t_off }, { "perm", t_perm }, { "file", t_file }, { "frag", t_frag }, { "hog", t_hog }, { "hogz", t_hogz }, { "oom", t_oom },
 		{ "race", t_race }, { "signal", t_signal }, { "futex", t_futex }, { "busy", t_busy },
-		{ "lockall", t_lockall }, { "protnone", t_protnone }, { "racehook", t_racehook },
+		{ "lockall", t_lockall }, { "protnone", t_protnone }, { "racehook", t_racehook }, { "drain", t_drain },
 	};
 	const char *m = argc > 1 ? argv[1] : "zram";
 	int found = 0;

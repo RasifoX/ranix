@@ -49,6 +49,9 @@ long swap_reclaim(long want, int flags);     /* pages freed */
 void swap_memory_check(void);                /* fault entry: wake kswapd, reclaim directly when low */
 long swap_pageout(vm_space_t *vs, uint64_t start, uint64_t end);   /* MADV_PAGEOUT; pages swapped */
 extern int vm_swappiness;                    /* /proc/sys/vm/swappiness, 0..200 */
+extern int vm_swap_drain;                    /* /proc/sys/vm/swap_drain: quiet seconds, 0 off */
+long swap_drain_some(long max);              /* read up to max pages back in; how many came */
+uint64_t swap_drained(void);                 /* pages swap drain read back, since boot */
 long swap_test_hook_set(uint64_t on);        /* PR_RANIX_TEST_HOOK: test kernels only */
 void swap_test_race(vm_space_t *vs, uint64_t va);   /* the hook point: no lock held */
 

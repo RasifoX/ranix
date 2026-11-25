@@ -424,6 +424,51 @@ void swap_in_all(vm_space_t *vs)
 	}
 }
 
+/* Swap drain (kswapd, Ranix): read pages that are out back in while memory is
+ * plentiful, a few at a time, so swap empties without a swapoff or a reboot.
+ * The hand goes round the processes as reclaim's clock does; a page that cannot
+ * come in (PROT_NONE, an I/O error) is passed over. */
+static int      drain_proc;
+static uint64_t drain_va, drain_total;
+
+static long drain_space(vm_space_t *vs, long max)
+{
+	long got = 0;
+	while (got < max && drain_va < USER_END) {
+		uint64_t e = 0, at = 0, *pte;
+		int budget = 4096;
+		uint64_t lf = spin_lock_irq(&vs->fault_lock);
+		while (budget-- > 0 && (pte = arch_pte_next(vs, &drain_va, USER_END))) {
+			if (swp_pte_is(*pte)) { e = *pte; at = drain_va; break; }
+			drain_va += PAGE_SIZE;
+		}
+		spin_unlock_irq(&vs->fault_lock, lf);
+		if (!e) continue;
+		drain_va = at + PAGE_SIZE;
+		if (swap_fault(vs, at, e, 0) == 0) got++;
+	}
+	return got;
+}
+
+long swap_drain_some(long max)
+{
+	long got = 0;
+	int n = task_count();
+	for (int seen = 0; seen <= n && got < max; seen++) {
+		if (drain_proc >= n) drain_proc = 0;
+		vm_space_t *vs = proc_get_vm(drain_proc);
+		if (vs) {
+			got += drain_space(vs, max - got);
+			vm_destroy(vs);
+		}
+		if (!vs || drain_va >= USER_END) { drain_proc++; drain_va = 0; }
+	}
+	drain_total += (uint64_t)got;
+	return got;
+}
+
+uint64_t swap_drained(void) { return drain_total; }
+
 int swap_pte_at(vm_space_t *vs, uint64_t va)
 {
 	uint64_t lf = spin_lock_irq(&vs->fault_lock);

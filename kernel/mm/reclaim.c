@@ -29,6 +29,7 @@
 #include <asm/mmu.h>
 
 int vm_swappiness = 60;
+int vm_swap_drain = 30;   /* seconds without a page going out before drain starts; 0 off */
 
 #define USER_END ARCH_USER_VA_END   /* the end of user space (asm/mmu.h) */
 
@@ -196,16 +197,58 @@ void swap_memory_check(void)
 
 /* Keep free memory between the low and high marks while swap is on. Sleeps up
  * to a second at a time, so a missed wake costs at most that. */
+/* Pages out on swap, the header and bad pages left aside. */
+static uint64_t swap_used_pages(void)
+{
+	uint64_t used = 0;
+	for (int i = 0; i < SWAP_AREAS; i++) {
+		swap_area_t *a = &swap_areas[i];
+		if (a->on && a->inuse > 1 + a->bad) used += a->inuse - 1 - a->bad;
+	}
+	return used;
+}
+
+/* Swap drain (Ranix): Linux and Windows leave pages on swap until a process
+ * touches them, so swap stays full long after the pressure went, until a
+ * reboot. Once nothing has gone out for vm_swap_drain seconds and a quarter of
+ * RAM is free, kswapd reads them back, up to 4 MB a second, and stops at the
+ * first sign of pressure (a page going out, free memory under the floor). */
+#define DRAIN_STEP  64     /* pages per call: the floor is looked at in between */
+#define DRAIN_SLICE 1024   /* pages per second at most */
+static uint64_t drain_seen_out, drain_quiet_since;
+
+static void swap_drain_tick(void)
+{
+	uint64_t out = swap_nr_out;
+	if (out != drain_seen_out || !vm_swap_drain) {
+		drain_seen_out = out;
+		drain_quiet_since = kernel_ticks;
+		return;
+	}
+	if (kernel_ticks - drain_quiet_since < (uint64_t)vm_swap_drain * TIMER_HZ) return;
+	uint64_t floor = buddy_total_pages() / 4, min = wmark_min();
+	if (floor < 8 * min) floor = 8 * min;
+	for (long done = 0; done < DRAIN_SLICE; ) {
+		if (!swap_used_pages() || buddy_free_pages() < floor + DRAIN_STEP) return;
+		if (swap_nr_out != drain_seen_out) return;   /* pressure again */
+		long got = swap_drain_some(DRAIN_STEP);
+		if (got <= 0) return;                        /* nothing more can come in now */
+		done += got;
+	}
+}
+
 static void kswapd(void)
 {
 	for (;;) {
 		uint64_t f = spin_lock_irq(&kswapd_lock);
 		sleep_on_locked_until(&kswapd_wq, &kswapd_lock, f, kernel_ticks + TIMER_HZ);
-		if (!swap_active() || vm_swappiness == 0) continue;
 		uint64_t min = wmark_min();
-		if (buddy_free_pages() >= 2 * min) continue;
-		while (buddy_free_pages() < 3 * min && swap_active())
-			if (swap_reclaim(BATCH, RECLAIM_ANON) <= 0) break;
+		if (swap_active() && vm_swappiness && buddy_free_pages() < 2 * min) {
+			while (buddy_free_pages() < 3 * min && swap_active())
+				if (swap_reclaim(BATCH, RECLAIM_ANON) <= 0) break;
+			continue;
+		}
+		swap_drain_tick();
 	}
 }
 

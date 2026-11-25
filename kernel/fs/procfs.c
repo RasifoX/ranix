@@ -625,6 +625,7 @@ typedef struct {
 #define PROC_F_SYS_PRINTK        106   /* console, default, minimum, boot-time default levels */
 #define PROC_F_SYS_INOTIFY_FIRST 107   /* 107..109: /proc/sys/fs/inotify/max_{user_instances,user_watches,queued_events} */
 #define PROC_F_SYS_IP_FORWARD     110   /* /proc/sys/net/ipv4/ip_forward, per network namespace */
+#define PROC_F_SYS_SWAP_DRAIN     111   /* /proc/sys/vm/swap_drain (Ranix): quiet seconds, 0 off */
 #define PROC_F_SYS_DOMAINNAME    32
 #define PROC_F_SYS_OVERCOMMIT    33
 #define PROC_F_SYS_NGROUPS_MAX   34
@@ -721,6 +722,7 @@ static int fill_vmstat(char *buf, size_t sz)
 	swap_counts(&in, &out);
 	pb_str(&b, "pswpin "); pb_u64(&b, in); pb_char(&b, '\n');
 	pb_str(&b, "pswpout "); pb_u64(&b, out); pb_char(&b, '\n');
+	pb_str(&b, "swap_drained "); pb_u64(&b, swap_drained()); pb_char(&b, '\n');   /* Ranix */
 	pb_str(&b, "kfree_bad "); pb_u64(&b, heap_bad_frees); pb_char(&b, '\n');   /* Ranix: bad frees since boot */
 	return (int)(sz - b.rem);
 }
@@ -920,6 +922,7 @@ static int fill_sysctl(char *tmp, size_t sz, int type)
 	case PROC_F_SYS_DMESG_RESTRICT: { pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)dmesg_restrict); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_MAX_MAP_COUNT:  { pb_t b = {tmp,sz}; pb_str(&b,"65530\n"); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_SWAPPINESS:     { pb_t b = {tmp,sz}; pb_u64(&b, (uint64_t)vm_swappiness); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_SWAP_DRAIN:     { pb_t b = {tmp,sz}; pb_u64(&b, (uint64_t)vm_swap_drain); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_MMAP_MIN:       { pb_t b = {tmp,sz}; pb_u64(&b,MMAP_MIN_ADDR); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_SUID_DUMPABLE:  { pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)suid_dumpable); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	default: n = 0; break;
@@ -1115,6 +1118,25 @@ static ssize_t sysctl_write_inotify(int type, const void *buf, size_t len)
 	return (ssize_t)len;
 }
 
+/* A root-only number 0..max (vm.swappiness, vm.swap_drain): a shell's newline,
+ * written apart, is taken as nothing. */
+static ssize_t sysctl_write_root_int(const char *buf, size_t len, long max, int *out)
+{
+	process_t *c = task_current();
+	if (c && !capable_task(c, CAP_SYS_ADMIN)) return -EPERM;
+	char tmp[16];
+	size_t n = len < sizeof(tmp) - 1 ? len : sizeof(tmp) - 1;
+	if (copy_fop_from_user(tmp, buf, n) != 0) return -EFAULT;
+	tmp[n] = '\0';
+	if (tmp[0] == '\n') return (ssize_t)len;
+	if (tmp[0] < '0' || tmp[0] > '9') return -EINVAL;
+	long v = 0;
+	for (char *q = tmp; *q >= '0' && *q <= '9' && v <= max; q++) v = v * 10 + (*q - '0');
+	if (v > max) return -EINVAL;
+	*out = (int)v;
+	return (ssize_t)len;
+}
+
 static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 {
 	procfs_inode_priv_t *pr = f->inode->priv;
@@ -1169,21 +1191,8 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 		int r = wdog_deadline_set(v);
 		return r ? r : (ssize_t)len;
 	}
-	if (pr->type == PROC_F_SYS_SWAPPINESS) {   /* vm.swappiness: 0..200, root */
-		process_t *c = task_current();
-		if (c && !capable_task(c, CAP_SYS_ADMIN)) return -EPERM;
-		char tmp[16];
-		size_t n = len < sizeof(tmp) - 1 ? len : sizeof(tmp) - 1;
-		if (copy_fop_from_user(tmp, buf, n) != 0) return -EFAULT;
-		tmp[n] = '\0';
-		if (tmp[0] == '\n') return (ssize_t)len;   /* a shell's newline, written apart */
-		if (tmp[0] < '0' || tmp[0] > '9') return -EINVAL;
-		long v = 0;
-		for (char *q = tmp; *q >= '0' && *q <= '9' && v <= 200; q++) v = v * 10 + (*q - '0');
-		if (v > 200) return -EINVAL;
-		vm_swappiness = (int)v;
-		return (ssize_t)len;
-	}
+	if (pr->type == PROC_F_SYS_SWAPPINESS) return sysctl_write_root_int(buf, len, 200, &vm_swappiness);
+	if (pr->type == PROC_F_SYS_SWAP_DRAIN) return sysctl_write_root_int(buf, len, 86400, &vm_swap_drain);
 	if (pr->type >= PROC_F_SYS_INOTIFY_FIRST && pr->type <= PROC_F_SYS_INOTIFY_FIRST + 2)
 		return sysctl_write_inotify(pr->type, buf, len);
 	if (pr->type == PROC_F_SYS_IP_FORWARD) return sysctl_write_ip_forward(buf, len);
@@ -3225,6 +3234,7 @@ static procfs_sysfile_t sys_vm_files[] = {
 	{ "max_map_count",     PROC_F_SYS_MAX_MAP_COUNT },
 	{ "overcommit_memory", PROC_F_SYS_OVERCOMMIT    },
 	{ "swappiness",        PROC_F_SYS_SWAPPINESS    },
+	{ "swap_drain",        PROC_F_SYS_SWAP_DRAIN    },   /* Ranix */
 	{ "mmap_min_addr",     PROC_F_SYS_MMAP_MIN      },   /* read-only */
 };
 #define SYS_VM_N ((int)(sizeof(sys_vm_files) / sizeof(sys_vm_files[0])))
@@ -3267,6 +3277,7 @@ static vfs_inode_t *procfs_sysfile_inode(int type)
 	           type == PROC_F_SYS_SUID_DUMPABLE ||
 	           type == PROC_F_SYS_CORE_PATTERN ||
 	           type == PROC_F_SYS_SWAPPINESS ||
+	           type == PROC_F_SYS_SWAP_DRAIN ||
 	           type == PROC_F_SYS_RANIX_DEADLINE ||
 	           type == PROC_F_SYS_RANIX_SPLASH ||
 	           type == PROC_F_SYS_IPC_FIRST + 5))   /* msgmni */
