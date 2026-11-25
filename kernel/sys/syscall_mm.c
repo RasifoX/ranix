@@ -379,7 +379,7 @@ typedef struct {
 
 /* Freshly mapped instructions must reach the instruction cache (where the
  * arch keeps the two caches apart). */
-static void mmap_sync_icache(uintptr_t pp) { arch_sync_icache(pp, PAGE_SIZE); }
+static void mmap_sync_icache(uint64_t pa, uint64_t va) { arch_sync_icache_page(pa, va); }
 
 /* The file hands out its own pages one at a time (mmap_page fop), each when it
  * is first touched (mm/vm.c, fault_file), as Linux's filemap_fault: the VMA
@@ -471,7 +471,7 @@ static long mmap_file_copy(const mmap_file_t *m)
 
 		if (!(m->flags & MAP_SHARED)) anon_page_mark((uint64_t)pg);   /* a private copy */
 		vm_map(p->vm, v, (uint64_t)pg, m->vmflags);
-		if (m->prot & PROT_EXEC) mmap_sync_icache((uintptr_t)pg_virt);
+		if (m->prot & PROT_EXEC) mmap_sync_icache((uint64_t)pg, v);
 	}
 	uint32_t vf = VMA_USER | vma_prot(m->prot);
 	if (m->flags & MAP_SHARED) vf |= VMA_SHARED;

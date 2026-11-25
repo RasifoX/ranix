@@ -57,6 +57,9 @@ typedef struct {
 	long       leak_last, leak_from;
 	uint32_t   leak_streak, leak_gen;
 	uint8_t    leak_told;
+	/* a user page was mapped at another cache colour than its own (pmm.h): the
+	 * arch then keeps the space coherent the slow way at fork and exit */
+	uint8_t    colour_mixed;
 } vm_space_t;
 
 extern vm_space_t *kernel_vm_space;

@@ -341,9 +341,9 @@ static uint32_t vma_flags_at(vm_space_t *vs, uint64_t va)
 	return VMA_ANON | VMA_READ | VMA_WRITE;
 }
 
-static void sync_icache(uint64_t pa)
+static void sync_icache(uint64_t pa, uint64_t va)
 {
-	arch_sync_icache((uintptr_t)PHYS_TO_VIRT(pa), PAGE_SIZE);
+	arch_sync_icache_page(pa, va);
 }
 
 /* Under vs->fault_lock: map pa where swap entry e is. Our reference on pa
@@ -365,7 +365,7 @@ static int swap_install(vm_space_t *vs, uint64_t va, uint64_t e, uint64_t pa)
 	}
 	spin_unlock_irq(&swap_lock, f);
 	uint32_t mf = VM_USER | VM_READ;
-	if (vf & VMA_EXEC) { mf |= VM_EXEC; sync_icache(pa); }
+	if (vf & VMA_EXEC) { mf |= VM_EXEC; sync_icache(pa, va); }
 	/* a page others still hold is read-only: a write takes the COW path */
 	if ((vf & VMA_WRITE) && paddr_to_page(pa)->refcount == 1) mf |= VM_WRITE;
 	vm_map(vs, va, pa, mf);

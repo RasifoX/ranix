@@ -173,7 +173,9 @@ void vm_destroy(vm_space_t *vs)
 	KASSERT(vs->magic == VM_SPACE_MAGIC);
 	if (atomic_sub_fetch32(&vs->refcount, 1) > 0) return;
 	vma_free_space(vs);
-	mips_cache_sync_all();   /* every user-colour line of the space out before its pages are freed */
+	/* a page mapped at another colour than its own: its user-colour lines out
+	 * before it is freed. At its own colour the kernel's view is the same lines. */
+	if (vs->colour_mixed) mips_cache_sync_all();
 	long freed = 0;
 	uint32_t *pgd = pgd_of(vs);
 	for (uint32_t i = 0; i < (ARCH_USER_VA_END >> 21); i++) {
@@ -211,8 +213,10 @@ int vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 	if (swp_pte_is(old) && swap_pte_free(old)) cgroup_uncharge_mem(vs, PAGE_SIZE);
 	tlb_flush_page((uint32_t)vaddr);
 	if (flags & VM_USER) {   /* the kernel's view of the page reaches memory, the old user lines go */
-		if (!(flags & (VM_NOCACHE | VM_DEVICE | VM_WC)) && !pmm_colour_same(vaddr >> PAGE_SHIFT, paddr >> PAGE_SHIFT))
+		if (!(flags & (VM_NOCACHE | VM_DEVICE | VM_WC)) && !pmm_colour_same(vaddr >> PAGE_SHIFT, paddr >> PAGE_SHIFT)) {
 			atomic_fetch_add64(&pmm_colour_map_miss, 1);
+			vs->colour_mixed = 1;
+		}
 		mips_cache_user_page((uint32_t)vaddr, paddr & ~0xFFFULL, (flags & VM_EXEC) != 0);
 	}
 	return 0;
@@ -326,7 +330,9 @@ vm_space_t *vm_copy(vm_space_t *vs)
 	nv->huge1g_next = vs->huge1g_next;
 	nv->brk = vs->brk;
 
-	mips_cache_sync_all();   /* the parent's writes in memory before both share the pages */
+	/* the parent's writes where the child sees them: at a page's own colour they
+	 * already are (the child maps it at the same address) */
+	if (vs->colour_mixed) { mips_cache_sync_all(); nv->colour_mixed = 1; }
 	uint64_t lf = spin_lock_irq(&vs->fault_lock);
 	uint32_t *pgd = pgd_of(vs), *npgd = pgd_of(nv);
 	int any = vm_fork_any(vs);

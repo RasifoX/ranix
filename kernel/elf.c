@@ -127,7 +127,7 @@ static void elf_sync_icache(vm_space_t *vm, uint64_t load_start, uint64_t load_e
 {
 	for (uint64_t va = load_start & ~(uint64_t)(PAGE_SIZE - 1); va < load_end; va += PAGE_SIZE) {
 		uint64_t pa = arch_vm_get_paddr(vm->root, va);
-		if (pa) arch_sync_icache((uintptr_t)PHYS_TO_VIRT(pa), PAGE_SIZE);
+		if (pa) arch_sync_icache_page(pa, va);
 	}
 }
 

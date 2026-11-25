@@ -208,6 +208,13 @@ void mips_cache_user_page(uint32_t va, uint64_t pa, int exec)
 	__asm__ volatile("sync" ::: "memory");
 }
 
+/* one page's lines: the kernel's view written back, the task's I lines dropped */
+void arch_sync_icache_page(uint64_t pa, uint64_t uva)
+{
+	if (!mips_cache_aliases) { arch_sync_icache((uintptr_t)PHYS_TO_VIRT(pa), PAGE_SIZE); return; }
+	mips_cache_user_page((uint32_t)uva, pa, 1);
+}
+
 void arch_clean_dcache(uintptr_t va, size_t len)
 {
 	if (mips_cache_aliases) {   /* this view written back and dropped: no other view sees stale lines */

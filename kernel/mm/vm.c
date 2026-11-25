@@ -207,7 +207,7 @@ static inline int fault_cow_copy(process_t *p, uint64_t vaddr, uint64_t paddr, u
 	memcpy((void *)PHYS_TO_VIRT(new_p), (void *)PHYS_TO_VIRT(paddr), PAGE_SIZE);
 	anon_page_mark((uint64_t)new_p);   /* the copy is this space's own */
 	if (cow_exec)
-		arch_sync_icache((uintptr_t)PHYS_TO_VIRT(new_p), PAGE_SIZE);
+		arch_sync_icache_page((uint64_t)new_p, vaddr);
 	if (vm_map(p->vm, vaddr, (uint64_t)new_p, VM_USER | VM_READ | VM_WRITE | cow_exec) == 0) {
 		/* A multithreaded space shares this page table across CPUs: a sibling
 		 * thread may hold a stale writable TLB entry for the old page. Defer the
@@ -322,10 +322,10 @@ static int fault_file(vm_space_t *vs, vma_t *v, uint64_t vaddr, int is_write, ui
 	}
 	for (int i = 0; i < nn; i++) {
 		nphys[i] = phys ? f->inode->fops->mmap_page(f, (off_t)(off + (near[i] - page)), 0) : 0;
-		if (nphys[i] && (mf & VM_EXEC)) arch_sync_icache((uintptr_t)PHYS_TO_VIRT(nphys[i]), PAGE_SIZE);
+		if (nphys[i] && (mf & VM_EXEC)) arch_sync_icache_page(nphys[i], near[i]);
 	}
 	if (phys) {
-		if (mf & VM_EXEC) arch_sync_icache((uintptr_t)PHYS_TO_VIRT(phys), PAGE_SIZE);
+		if (mf & VM_EXEC) arch_sync_icache_page(phys, page);
 		lf = spin_lock_irq(&vs->fault_lock);
 		vma_t *now = file_vma_at(vs, page);
 		if (arch_vm_get_paddr(vs->root, page)) {

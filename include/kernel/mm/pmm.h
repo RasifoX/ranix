@@ -79,4 +79,11 @@ static inline int pmm_colour_same(uint64_t a, uint64_t b)
 }
 extern volatile uint64_t pmm_colour_miss, pmm_colour_map_miss;
 
+/* Code just written to the page at pa through the kernel's view, for a task
+ * that runs it at uva: made visible to instruction fetch there. Knowing uva,
+ * an arch whose caches are indexed by virtual address maintains one page's
+ * lines rather than the whole cache. Default: arch_sync_icache on the kernel's
+ * view (kernel/optional.c). */
+void arch_sync_icache_page(uint64_t pa, uint64_t uva);
+
 #endif
