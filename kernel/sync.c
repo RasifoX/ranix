@@ -9,6 +9,7 @@
 #include <kernel/hal.h>
 #include <kernel/kprintf.h>
 #include <kernel/ksyms.h>
+#include <kernel/kout.h>
 #include <kernel/smp.h>
 #include <kernel/time.h>
 #include <kernel/proc.h>
@@ -335,6 +336,22 @@ void spin_unlock_irq(spinlock_t *l, uint64_t flags)
 	irq_restore(flags);
 }
 
+/* A code address as "name+0xoff" when the kernel's symbols cover it, else hex:
+ * a long wait names where it waited and where the lock was taken without the
+ * build's ELF at hand (Nitro 11-24 needed the image's kernel dug out to read
+ * one such line: ext2_flushd waiting on ext2_sync_all). The table has text
+ * symbols only, so the lock itself stays an address. */
+static const char *sym_or_hex(const void *p, char *buf, size_t n)
+{
+	uint64_t off;
+	const char *s = ksym_lookup((uint64_t)(uintptr_t)p, &off);
+	kout_t o;
+	kout_init(&o, buf, n);
+	if (s && off < 0x10000) { kout_s(&o, s); kout_s(&o, "+"); kout_x(&o, off); }
+	else kout_x(&o, (uint64_t)(uintptr_t)p);
+	return buf;
+}
+
 void mutex_lock(mutex_t *m)
 {
 	uint64_t since = 0;
@@ -354,9 +371,13 @@ void mutex_lock(mutex_t *m)
 		if (!since) since = kernel_ticks;
 		else if (!told && kernel_ticks - since > 5 * TIMER_HZ) {
 			told = 1;           /* a lock held this long is a bug: name its holder */
-			kprintf(KERN_ERR "mutex: %p waited 5 s by pid %llu at %p; held by pid %llu (%s) state %d, taken at %p\n",
-			        m, task_current() ? task_current()->pid : -1, __builtin_return_address(0),
-			        o ? o->pid : -1, o ? o->name : "?", o ? (int)o->state : -1, at);
+			char sw[64], sa[64];
+			process_t *me = task_current();
+			kprintf(KERN_ERR "mutex: %p waited 5 s by pid %d (%s) at %s; held by pid %d (%s) state %d, taken at %s\n",
+			        m, me ? (int)me->pid : -1, me ? me->name : "?",
+			        sym_or_hex(__builtin_return_address(0), sw, sizeof sw),
+			        o ? (int)o->pid : -1, o ? o->name : "?", o ? (int)o->state : -1,
+			        sym_or_hex(at, sa, sizeof sa));
 		}
 		yield();   /* an unlock wakes nobody, so a sleep here could last for good */
 	}
@@ -382,8 +403,9 @@ int mutex_lock_killable(mutex_t *m)
 		if (!since) since = kernel_ticks;
 		else if (!told && kernel_ticks - since > 5 * TIMER_HZ) {
 			told = 1;
-			kprintf(KERN_ERR "mutex: %p waited 5 s (killable) by pid %d; held by pid %d (%s)\n",
-			        m, me ? (int)me->pid : -1, o ? (int)o->pid : -1, o ? o->name : "?");
+			kprintf(KERN_ERR "mutex: %p waited 5 s (killable) by pid %d (%s); held by pid %d (%s)\n",
+			        (void *)m, me ? (int)me->pid : -1, me ? me->name : "?",
+			        o ? (int)o->pid : -1, o ? o->name : "?");
 		}
 		yield();
 	}

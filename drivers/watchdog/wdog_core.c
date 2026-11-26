@@ -221,6 +221,8 @@ static void pet_thread(void)
  *   ranix.wdtest=stack    the stack pointer on an unmapped page, then a push:
  *                         the fault cannot push its frame, a double fault
  *                         (x86_64: it must panic on its own stack, not reset)
+ *   ranix.wdtest=mutex    a lock held 7 s while another thread waits: the
+ *                         wait report must name both places in the code
  *   ranix.wdtest=deep     a call chain that runs off this thread's stack
  *                         (x86_64: into the guard page, a named panic)
  *   ranix.wdtest=canary   what a stack overflow leaves at the base of this
@@ -233,7 +235,17 @@ static __attribute__((noinline)) int wdtest_deep(int n)
 	volatile char frame[512];
 	frame[0] = (char)n;
 	frame[511] = (char)n;
+	if (frame[0] == 1 && n < 0) return 0;   /* never: a volatile read the compiler cannot see through */
 	return wdtest_deep(n + 1) + frame[0] + frame[511];
+}
+
+static mutex_t wdtest_mutex = MUTEX_INIT;
+
+static void wdtest_mutex_waiter(void)
+{
+	mutex_lock(&wdtest_mutex);
+	mutex_unlock(&wdtest_mutex);
+	task_exit();
 }
 
 static void test_thread(void)
@@ -242,7 +254,7 @@ static void test_thread(void)
 	cmdline_get("ranix.wdtest", buf, sizeof(buf));
 	/* panic and stack need no hardware watchdog to be watched by */
 	while (!wd_boot_finished && strcmp(buf, "panic") != 0 && strcmp(buf, "stack") != 0 &&
-	       strcmp(buf, "canary") != 0 && strcmp(buf, "deep") != 0)
+	       strcmp(buf, "canary") != 0 && strcmp(buf, "deep") != 0 && strcmp(buf, "mutex") != 0)
 		task_sleep_until(kernel_ticks + TIMER_HZ);
 	task_sleep_until(kernel_ticks + 3 * TIMER_HZ);
 
@@ -259,6 +271,12 @@ static void test_thread(void)
 		kpanic((const char *)0xDEAD000000000000UL);   /* non-canonical: must fault */
 	} else if (strcmp(buf, "stack") == 0) {
 		arch_wdtest_bad_stack();
+	} else if (strcmp(buf, "mutex") == 0) {
+		mutex_lock(&wdtest_mutex);
+		proc_create("wdtest-waiter", wdtest_mutex_waiter);
+		task_sleep_until(kernel_ticks + 7 * TIMER_HZ);
+		mutex_unlock(&wdtest_mutex);
+		kprintf(KERN_WARN "wdog: test mutex released\n");
 	} else if (strcmp(buf, "deep") == 0) {
 		wdtest_deep(0);
 		kpanic("wdtest: deep: the call chain came back");
