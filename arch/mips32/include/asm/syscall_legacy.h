@@ -89,6 +89,17 @@
 	case O32_PWRITEV:     *ret = sys_pwritev((int)a[0], (const iovec_t *)a[1], (int)a[2], (off_t)O32_LL(a[4], a[3])); break; \
 	case SYS_ARCH_SET_THREAD_AREA: task_current()->tls_base = (uint64_t)(unsigned long)a[0]; *ret = 0; break;
 
+/* An older number and the call that replaced it, for rules that go by the call
+ * (kernel/syscall.c syscall_restartable): musl on o32 reaches pselect6 and
+ * ppoll by their time32 numbers whenever the timeout fits, and those were
+ * restarted after a handler where Linux says EINTR. The ipc(2) multiplexer
+ * carries semop, msgrcv and msgsnd. */
+#define ARCH_SYSCALL_SUCCESSORS(X) \
+	X(O32_NANOSLEEP, SYS_ARCH_NANOSLEEP) X(O32_CLOCK_NANOSLEEP, SYS_ARCH_CLOCK_NANOSLEEP) \
+	X(O32_NEWSELECT, SYS_ARCH_PSELECT6) X(O32_PSELECT6, SYS_ARCH_PSELECT6) \
+	X(O32_PPOLL, SYS_ARCH_PPOLL) X(O32_RT_SIGTIMEDWAIT, SYS_ARCH_RT_SIGTIMEDWAIT) \
+	X(O32_IPC, SYS_ARCH_SEMOP)
+
 #define ARCH_SYSCALL_LEGACY_FD_CASES   case SYS_ARCH_EPOLL_WAIT:
 #define ARCH_SYSCALL_LEGACY_WAIT_CASES \
 	case SYS_ARCH_POLL: case SYS_ARCH_PAUSE: case SYS_ARCH_EPOLL_WAIT: \

@@ -369,6 +369,11 @@ void syscall_eintr_final(void)
  * for a signal or a deadline: those report EINTR whatever the handler's flags. */
 static int syscall_restartable(long n)
 {
+#ifdef ARCH_SYSCALL_SUCCESSORS
+#define SUCCESSOR(old, new) if (n == (old)) n = (new);
+	ARCH_SYSCALL_SUCCESSORS(SUCCESSOR)   /* the rule is the call's, whatever number reached it */
+#undef SUCCESSOR
+#endif
 	switch (n) {
 #ifdef SYS_ARCH_PAUSE
 	case SYS_ARCH_PAUSE:
