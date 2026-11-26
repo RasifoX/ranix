@@ -638,6 +638,7 @@ typedef struct {
 #define PROC_F_SYS_IP_FORWARD     110   /* /proc/sys/net/ipv4/ip_forward, per network namespace */
 #define PROC_F_SYS_SWAP_DRAIN     111   /* /proc/sys/vm/swap_drain (Ranix): quiet seconds, 0 off */
 #define PROC_F_SYS_LEAK_SCAN      114   /* /proc/sys/vm/leak_scan (Ranix): seconds between scans, 0 off */
+#define PROC_F_KVM_EXITS 115   /* the host KVM's exits by reason (arch_kvm_exits_fill) */
 #define PROC_F_SYS_DOMAINNAME    32
 #define PROC_F_SYS_OVERCOMMIT    33
 #define PROC_F_SYS_NGROUPS_MAX   34
@@ -779,6 +780,7 @@ static const struct {
 	{ "diskstats", PROC_F_DISKSTATS },
 	{ "interrupts", PROC_F_INTERRUPTS },
 	{ "hwdiag",   PROC_F_HWDIAG   },
+	{ "kvm_exits", PROC_F_KVM_EXITS },
 };
 #define ROOT_FILES_N ((int)(sizeof(root_files) / sizeof(root_files[0])))
 
@@ -970,6 +972,7 @@ static int procfs_fill(procfs_inode_priv_t *pr, char *tmp, size_t sz)
 		n = psi_show(pr->type - PROC_F_PRESSURE, tmp, sz); break;
 	case PROC_F_INTERRUPTS: n = fill_interrupts(tmp, sz); break;
 	case PROC_F_HWDIAG:   n = hwdiag_fill(tmp,   sz); break;
+	case PROC_F_KVM_EXITS: n = arch_kvm_exits_fill(tmp, sz); break;
 	case PROC_F_ASESS_STATUS: n = fill_asess_status((uint64_t)pr->pid, tmp, sz); break;
 	case PROC_F_ASESS_TASKS:  n = fill_asess_tasks((uint64_t)pr->pid, tmp, sz); break;
 	case PROC_F_ASESS_DENIED: n = fill_asess_denied((uint64_t)pr->pid, tmp, sz); break;

@@ -18,21 +18,45 @@ uint8_t smep_on;                    /* the boot CPU turned SMEP on: so does ever
 
 #define MSR_FS_BASE 0xC0000100U
 
+/* The user's FS base and (in the kernel, put aside by swapgs) GS base live in
+ * MSRs. A task's own values are p->tls_base and p->user_gs_base: they change
+ * only through arch_prctl, exec and clone, never behind the kernel's back
+ * (FSGSBASE is off). So a switch reads nothing, and writes an MSR only when
+ * the next task's value differs from what this CPU holds. Under a hypervisor
+ * that traps these MSRs (Ranix's own KVM does) every access is a VM exit: a
+ * thread switch cost one rdmsr and two wrmsr, three exits, 4.6 us in a guest
+ * against 0.8 us on the bare machine. */
+#define MSR_KERNEL_GS_BASE 0xC0000102U
+
+static void tls_msr_write(uint32_t msr, uint64_t v)
+{
+	__asm__ volatile("wrmsr" :: "c"(msr), "a"((uint32_t)v), "d"((uint32_t)(v >> 32)));
+}
+
+void arch_tls_set(uint64_t fs, uint64_t kgs)
+{
+	cpu_context_t *c = arch_get_cpu_ctx();
+	if (!c->tls_cached || c->fs_cached != fs) tls_msr_write(MSR_FS_BASE, fs);
+	if (!c->tls_cached || c->kgs_cached != kgs) tls_msr_write(MSR_KERNEL_GS_BASE, kgs);
+	c->fs_cached = fs;
+	c->kgs_cached = kgs;
+	c->tls_cached = 1;
+}
+
+/* the MSRs were written behind the cache (CPU bring-up): forget it */
+void arch_tls_forget(void)
+{
+	arch_get_cpu_ctx()->tls_cached = 0;
+}
+
 void arch_save_tls(process_t *p)
 {
-	uint32_t lo, hi;
-	__asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(MSR_FS_BASE));
-	p->tls_base = ((uint64_t)hi << 32) | lo;
+	(void)p;   /* p->tls_base is always the task's: nothing to read back */
 }
 
 void arch_restore_tls(process_t *p)
 {
-	uint32_t lo = (uint32_t)p->tls_base;
-	uint32_t hi = (uint32_t)(p->tls_base >> 32);
-	__asm__ volatile("wrmsr" :: "c"(MSR_FS_BASE), "a"(lo), "d"(hi));
-	/* in the kernel the user's GS base is the one swapgs has put aside */
-	__asm__ volatile("wrmsr" :: "c"(0xC0000102U), "a"((uint32_t)p->user_gs_base),
-	                 "d"((uint32_t)(p->user_gs_base >> 32)));
+	arch_tls_set(p->tls_base, p->user_gs_base);
 }
 
 
@@ -224,6 +248,7 @@ void arch_cpu_init(void)
 		"wrmsr\n"
 		:: "r"(gs_base) : "rax", "ecx", "rdx"
 	);
+	arch_tls_forget();   /* KERNEL_GS_BASE holds the kernel's now, not a task's */
 
 	/* enable SSE and FXSAVE; CR0.WP so ring-0 stores honour the read-only PTE bit.
 	 * Without WP, a kernel write to a COW-write-protected user page (e.g. pipe_read
@@ -507,15 +532,16 @@ long sys_arch_prctl(int code, uint64_t addr)
 {
 	/* wrmsr #GPs in ring 0 on a non-canonical base */
 	if ((code == ARCH_SET_FS || code == ARCH_SET_GS) && !access_ok((void *)addr, 0)) return -1;
+	process_t *me = task_current();
 	if (code == ARCH_SET_FS) {
-		__asm__ volatile("wrmsr" :: "c"(0xC0000100U), "a"((uint32_t)addr), "d"((uint32_t)(addr >> 32)));
-		task_current()->tls_base = addr;
+		me->tls_base = addr;
+		arch_tls_set(me->tls_base, me->user_gs_base);
 		return 0;
 	}
 	if (code == ARCH_SET_GS) {
 		/* When kernel is running, USER GS is stored in KERNEL_GS_BASE MSR. */
-		__asm__ volatile("wrmsr" :: "c"(0xC0000102U), "a"((uint32_t)addr), "d"((uint32_t)(addr >> 32)));
-		task_current()->user_gs_base = addr;
+		me->user_gs_base = addr;
+		arch_tls_set(me->tls_base, me->user_gs_base);
 		return 0;
 	}
 	return -EINVAL;
@@ -525,8 +551,8 @@ long sys_arch_prctl(int code, uint64_t addr)
 void arch_reset_tls(process_t *p)
 {
 	p->user_gs_base = 0;
-	__asm__ volatile("wrmsr" :: "c"(0xC0000102U), "a"(0U), "d"(0U));
-	__asm__ volatile("wrmsr" :: "c"(0xC0000100U), "a"(0U), "d"(0U));
+	p->tls_base = 0;
+	arch_tls_set(0, 0);
 }
 
 /* monotonic ns from the TSC, else the HPET; 0 with neither */

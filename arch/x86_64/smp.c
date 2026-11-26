@@ -391,6 +391,7 @@ void arch_secondary_init(int cpu_id)
 		"wrmsr\n"
 		:: "r"(gs_base) : "rax", "ecx", "rdx"
 	);
+	arch_tls_forget();   /* KERNEL_GS_BASE holds the kernel's now, not a task's */
 
 	/* Load per-CPU GDT and shared IDT */
 	gdt_init(cpu_id);

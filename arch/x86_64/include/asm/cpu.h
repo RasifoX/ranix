@@ -15,6 +15,8 @@
 /* cpu.c */
 extern uint8_t avx_on;
 extern uint8_t smep_on;
+void arch_tls_set(uint64_t fs, uint64_t kgs);   /* user FS and parked GS bases, written only on a change */
+void arch_tls_forget(void);                      /* the MSRs changed behind the per-CPU cache */
 void syscall_entry(void);                        /* exceptions_asm.S */
 void arch_syscall_init(void);
 void arch_pat_init(void);

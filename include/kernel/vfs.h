@@ -473,7 +473,8 @@ uint64_t   ext2_shrink(uint64_t want);          /* drop clean blocks; never slee
 int        procfs_dir_pid(const vfs_inode_t *in); /* a /proc/<pid> directory's pid, else 0 */
 void       ext2_cache_stats(uint64_t *pages, uint64_t *dirty);   /* block cache, for /proc/meminfo */
 uint64_t   tmpfs_used_total(void);              /* bytes in every tmpfs: Shmem */
-uint64_t   pagefile_data_total(void);           /* file data in RAM (ramfs, tmpfs, memfd, shm): Cached */
+uint64_t   pagefile_data_total(void);
+int        arch_kvm_exits_fill(char *buf, size_t sz);   /* /proc/kvm_exits: "reason count" lines */           /* file data in RAM (ramfs, tmpfs, memfd, shm): Cached */
 int        vfs_link(const char *oldpath, const char *newpath);
 
 /* fd_table helpers */

@@ -69,6 +69,10 @@ typedef struct cpu_context {
 	uint32_t            idle_run;       /* idle ticks in a row */
 	int                 rq_n;           /* tasks on rq: counted, not walked, under sched_lock */
 	uint32_t vm_tag;                    /* address space whose TLB entries this CPU may hold */
+	/* x86_64: the user FS base and the parked user GS base this CPU's MSRs
+	 * hold, when tls_cached is set: a switch writes them only on a change */
+	int      tls_cached;
+	uint64_t fs_cached, kgs_cached;
 } cpu_context_t;
 
 /* Get the current CPU's context structure. Implemented in arch/ */

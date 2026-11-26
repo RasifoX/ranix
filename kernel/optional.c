@@ -151,3 +151,6 @@ WEAK void arch_fpu_save(process_t *p) { (void)p; }
 WEAK void arch_fpu_load(process_t *p) { (void)p; }
 WEAK void arch_fpu_init(process_t *p) { (void)p; }
 WEAK void arch_fpu_switch(process_t *prev, process_t *next) { (void)prev; (void)next; }
+
+/* /proc/kvm_exits where the arch runs no guests: empty */
+WEAK int arch_kvm_exits_fill(char *buf, size_t sz) { (void)buf; (void)sz; return 0; }
