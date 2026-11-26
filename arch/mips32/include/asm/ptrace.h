@@ -8,7 +8,7 @@
 #include <uapi/types.h>
 #include <asm/context.h>
 
-/* user_regs_struct, as PTRACE_GETREGS and NT_PRSTATUS hand it out */
+/* elf_gregset_t, as NT_PRSTATUS (and GETREGSET) hands it out */
 typedef struct {
 	uint32_t pad0[6];          /* o32 elf_gregset_t: EF_R0 starts at 6 */
 	uint32_t regs[32];
@@ -17,8 +17,17 @@ typedef struct {
 	uint32_t pad1;
 } ptrace_regs_t;
 
-/* o32 has PEEKUSER/POKEUSER, not wired yet */
+/* PEEKUSER/POKEUSER go by register number on mips, not by offset in a user
+ * area (ARCH_PTRACE_USER_AREA is the x86_64 kind); PTRACE_GETREGS/SETREGS
+ * take struct user_pt_regs: 38 64-bit words. Both in arch/mips32/ptrace.c. */
 #define ARCH_PTRACE_USER_AREA  0
+#define ARCH_PTRACE_REGNO_USER 1
+#define ARCH_PTRACE_PT_REGS64  1
+struct process;
+long arch_ptrace_peekusr(const struct process *t, const arch_context_t *c, uint64_t regno, uint32_t *out);
+long arch_ptrace_pokeusr(arch_context_t *c, uint64_t regno, uint32_t val);
+void arch_ptrace_pt_regs_out(const ptrace_regs_t *ur, uint64_t pt[38]);
+void arch_ptrace_pt_regs_in(ptrace_regs_t *ur, const uint64_t pt[38]);
 
 struct process;
 /* the tracee's saved user context read into / written from user_regs_struct;

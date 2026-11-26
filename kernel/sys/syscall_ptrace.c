@@ -362,6 +362,17 @@ static long ptrace_regs_req(process_t *p, process_t *tracee, long request, uint6
 	}
 
 	case PTRACE_PEEKUSER: {
+#ifdef ARCH_PTRACE_REGNO_USER
+		{   /* by register number (mips): one word, as the ABI's long */
+			if (tracee->tracer != (pid_t)p->pid) return -ESRCH;
+			arch_context_t *c = tracee->uctx ? tracee->uctx : tracee->ctx;
+			if (!c) return -EIO;
+			uint32_t w = 0;
+			long r = arch_ptrace_peekusr(tracee, c, addr, &w);
+			if (r) return r;
+			return copy_to_user((void *)data, &w, sizeof(w)) ? -14 : 0;
+		}
+#endif
 		if (!ARCH_PTRACE_USER_AREA) return -ENOSYS;
 		if (tracee->tracer != (pid_t)p->pid) return -ESRCH;
 		ptrace_regs_t ur;
@@ -376,6 +387,14 @@ static long ptrace_regs_req(process_t *p, process_t *tracee, long request, uint6
 	}
 
 	case PTRACE_POKEUSER: {
+#ifdef ARCH_PTRACE_REGNO_USER
+		{
+			if (tracee->tracer != (pid_t)p->pid) return -ESRCH;
+			arch_context_t *c = tracee->uctx ? tracee->uctx : tracee->ctx;
+			if (!c) return -EIO;
+			return arch_ptrace_pokeusr(c, addr, (uint32_t)data);
+		}
+#endif
 		if (!ARCH_PTRACE_USER_AREA) return -ENOSYS;
 		if (tracee->tracer != (pid_t)p->pid) return -ESRCH;
 		ptrace_regs_t ur;
@@ -392,14 +411,28 @@ static long ptrace_regs_req(process_t *p, process_t *tracee, long request, uint6
 		ptrace_regs_t ur;
 		int r = ptrace_get_regs(tracee, &ur);
 		if (r) return r;
+#ifdef ARCH_PTRACE_PT_REGS64
+		uint64_t pt[38];   /* struct user_pt_regs, not the gregset */
+		arch_ptrace_pt_regs_out(&ur, pt);
+		return copy_to_user((void *)data, pt, sizeof(pt)) ? -14 : 0;
+#else
 		return copy_to_user((void *)data, &ur, sizeof(ur)) ? -14 : 0;
+#endif
 	}
 
 	case PTRACE_SETREGS: {
 		if (tracee->tracer != (pid_t)p->pid) return -ESRCH;
 		ptrace_regs_t ur;
+#ifdef ARCH_PTRACE_PT_REGS64
+		uint64_t pt[38];
+		if (copy_from_user(pt, (const void *)data, sizeof(pt)) != 0) return -EFAULT;
+		int g = ptrace_get_regs(tracee, &ur);   /* what pt does not carry stays */
+		if (g) return g;
+		arch_ptrace_pt_regs_in(&ur, pt);
+#else
 		if (copy_from_user(&ur, (const void *)data, sizeof(ur)) != 0)
 			return -EFAULT;
+#endif
 		return ptrace_set_regs(tracee, &ur);
 	}
 

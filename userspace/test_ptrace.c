@@ -8,12 +8,17 @@
 #include <unistd.h>
 #include <stdio.h>
 #include <string.h>
+#include <errno.h>
 #include <stdlib.h>
 
 #if defined(__x86_64__)
 #include <sys/user.h>
 typedef struct user_regs_struct ptrace_regs;
 #define REG_PC(r) ((r).rip)
+#elif defined(__mips__)
+/* struct user_pt_regs: regs[32], lo, hi, cp0_epc, ... as 64-bit words */
+typedef struct { unsigned long long regs[32], lo, hi, cp0_epc, badvaddr, status, cause; } ptrace_regs;
+#define REG_PC(r) ((r).cp0_epc)
 #else
 /* aarch64 */
 struct arm_pt_regs { unsigned long long regs[31]; unsigned long long sp, pc, pstate; };
@@ -89,6 +94,19 @@ int main(void)
         waitpid(child, NULL, 0);
         return 1;
     }
+
+#if defined(__mips__)
+    /* PEEKUSER by register number (64 = PC, 31 = ra), as gdb reads o32 */
+    errno = 0;
+    long pc = ptrace(PTRACE_PEEKUSER, child, (void *)64, NULL);
+    long ra = ptrace(PTRACE_PEEKUSER, child, (void *)31, NULL);
+    if (errno || (unsigned long)pc != (unsigned long)REG_PC(regs) || (unsigned long)ra != (unsigned long)regs.regs[31]) {
+        printf("FAIL: peekuser pc %lx ra %lx, getregs %llx %llx (errno %d)\n", pc, ra, REG_PC(regs), regs.regs[31], errno);
+        ptrace(PTRACE_CONT, child, NULL, NULL);
+        waitpid(child, NULL, 0);
+        return 1;
+    }
+#endif
 
     /* Continue until child exits */
     ptrace(PTRACE_CONT, child, NULL, NULL);

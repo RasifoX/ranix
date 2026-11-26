@@ -73,6 +73,9 @@ int main(void)
      * PEEKDATA at it — confirms the tracer can read the tracee's memory. */
 #if defined(__x86_64__)
     struct { unsigned long long r[27]; } regs;
+#elif defined(__mips__)
+    /* struct user_pt_regs: regs[32], lo, hi, cp0_epc, ... as 64-bit words */
+    struct { unsigned long long regs[32], lo, hi, pc, badvaddr, status, cause; } regs;
 #else
     struct { unsigned long long regs[31], sp, pc, pstate; } regs;
 #endif
