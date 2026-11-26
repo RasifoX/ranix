@@ -11,15 +11,9 @@ typedef struct { int64_t tv_sec, tv_usec; } ktv_t;
 
 static long iov_at(int fd, const iovec_t *iov, int cnt, off_t pos, int write)
 {
-	if (cnt < 0 || cnt > 1024) return -EINVAL;   /* IOV_MAX */
 	if (pos < 0) return -EINVAL;
-	/* the whole request first: a length past SSIZE_MAX, alone or summed, is EINVAL */
-	uint64_t sum = 0;
-	for (int i = 0; i < cnt; i++) {
-		iovec_t v;
-		if (copy_from_user(&v, &iov[i], sizeof(v)) != 0) return -14;
-		if ((int64_t)v.iov_len < 0 || (sum += v.iov_len) > 0x7fffffffffffffffULL) return -EINVAL;
-	}
+	long bad = iov_check(iov, cnt);   /* syscall_io.c */
+	if (bad) return bad;
 	long total = 0;
 	for (int i = 0; i < cnt; i++) {
 		iovec_t v;

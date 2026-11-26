@@ -16,10 +16,11 @@
 
 static long raw_clone(unsigned long flags, int *ctid)
 {
-#if defined(__aarch64__)
-	return syscall(SYS_clone, flags, 0, NULL, 0, ctid);   /* flags, stack, ptid, tls, ctid */
-#else
+#if defined(__x86_64__)
 	return syscall(SYS_clone, flags, 0, NULL, ctid, 0);   /* flags, stack, ptid, ctid, tls */
+#else
+	/* CLONE_BACKWARDS, as aarch64, mips, arm, i386 have it: tls before ctid */
+	return syscall(SYS_clone, flags, 0, NULL, 0, ctid);   /* flags, stack, ptid, tls, ctid */
 #endif
 }
 

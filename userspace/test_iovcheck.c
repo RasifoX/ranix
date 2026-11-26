@@ -29,6 +29,8 @@ int main(void)
 	struct iovec huge = { b, (size_t)-1 }, ok = { b, 4 };
 	errno = 0; want("preadv huge iov_len", preadv(fd, &huge, 1, 0), EINVAL);
 	errno = 0; want("pwritev huge iov_len", pwritev(fd, &huge, 1, 0), EINVAL);
+	errno = 0; want("readv huge iov_len", readv(fd, &huge, 1), EINVAL);
+	errno = 0; want("writev huge iov_len", writev(fd, &huge, 1), EINVAL);
 	errno = 0; want("preadv2 flags -1", syscall(SYS_preadv2, fd, &ok, 1, 0L, 0L, -1), EOPNOTSUPP);
 	errno = 0; want("pwritev2 flags -1", syscall(SYS_pwritev2, fd, &ok, 1, 0L, 0L, -1), EOPNOTSUPP);
 	errno = 0; want("preadv2 good", syscall(SYS_preadv2, fd, &ok, 1, 0L, 0L, 0), 0);

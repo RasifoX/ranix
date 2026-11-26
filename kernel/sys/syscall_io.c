@@ -794,9 +794,26 @@ static int writev_pipe_atomic(int fd, const iovec_t *iov, int cnt, long *ret)
 	return 1;
 }
 
-static long sys_writev(int fd, const iovec_t *iov, int cnt)
+/* The whole request before any of it moves, as Linux's import_iovec: at most
+ * IOV_MAX vectors, and none whose length is negative as the ABI's ssize_t
+ * (EINVAL; a sum past it is cut short, not refused). size_t is 32 bits on
+ * mips, where (size_t)-1 checked as a 64-bit number passed and the copy failed
+ * with EFAULT; readv and writev did not check at all. 0, or -errno. */
+static long iov_check(const iovec_t *iov, int cnt)
 {
 	if (cnt < 0 || cnt > 1024) return -EINVAL;   /* IOV_MAX */
+	for (int i = 0; i < cnt; i++) {
+		iovec_t v;
+		if (copy_from_user(&v, &iov[i], sizeof(v)) != 0) return -EFAULT;
+		if (v.iov_len > ((size_t)-1 >> 1)) return -EINVAL;
+	}
+	return 0;
+}
+
+static long sys_writev(int fd, const iovec_t *iov, int cnt)
+{
+	long bad = iov_check(iov, cnt);
+	if (bad) return bad;
 
 	long total = 0;
 	if (writev_pipe_atomic(fd, iov, cnt, &total)) return total;
@@ -869,7 +886,8 @@ static long sys_sendfile(int out_fd, int in_fd, long *offset, size_t count)
 
 static long sys_readv(int fd, const iovec_t *iov, int cnt)
 {
-	if (cnt < 0 || cnt > 1024) return -EINVAL;   /* IOV_MAX */
+	long bad = iov_check(iov, cnt);
+	if (bad) return bad;
 
 	long total = 0;
 	for (int i = 0; i < cnt; i++) {

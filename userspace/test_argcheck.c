@@ -37,7 +37,9 @@ int main(void)
 	errno = 0; want("waitpid INT_MIN", waitpid(INT_MIN, NULL, 0), ESRCH);
 	int fd = open("/tmp/argcheck", O_CREAT | O_RDWR | O_TRUNC, 0644);
 	ftruncate(fd, 4096);
-	void *m = mmap(NULL, 4096, PROT_READ, MAP_SHARED_VALIDATE | (1 << 10), fd, 0);
+	/* 1 << 21: no flag on any ABI (1 << 10 is MAP_NORESERVE on mips, which
+	 * SHARED_VALIDATE takes, as Linux does) */
+	void *m = mmap(NULL, 4096, PROT_READ, MAP_SHARED_VALIDATE | (1 << 21), fd, 0);
 	errno = m == MAP_FAILED ? errno : 0;
 	want("MAP_SHARED_VALIDATE unknown flag", m == MAP_FAILED ? -1 : 0, EOPNOTSUPP);
 	close(fd);
