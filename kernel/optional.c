@@ -9,6 +9,7 @@
  * below. No architecture test anywhere in common code. */
 #include <uapi/types.h>
 #include <kernel/watchdog.h>
+#include <kernel/kprintf.h>
 #include <kernel/pstore.h>
 #include <kernel/hal.h>
 #include <kernel/pci.h>
@@ -140,3 +141,6 @@ WEAK uint32_t arch_ioctl_cmd(uint32_t cmd) { return cmd; }
 /* errno values are the generic ones (asm: mips renumbers them) */
 WEAK int arch_errno_value(int e) { return e; }
 WEAK int arch_errno_generic(int e) { return e; }
+
+/* ranix.wdtest=stack where the arch has no way to break its stack on purpose */
+WEAK void arch_wdtest_bad_stack(void) { kpanic("wdtest: no bad-stack injection on this arch"); }

@@ -17,6 +17,7 @@
 #include <kernel/sync.h>
 #include <kernel/time.h>
 #include <kernel/irq.h>
+#include <kernel/watchdog.h>
 
 void exceptions_init(void)
 {
@@ -260,4 +261,14 @@ void arch_panic_registers(arch_context_t *ctx, int tiny)
         kprintf("    R12 %016llx R13 %016llx R14 %016llx R15 %016llx\n", ctx->r12, ctx->r13, ctx->r14, ctx->r15);
         kprintf("    CR2 %016llx CR3 %016llx\n", cr2, cr3);
     }
+}
+
+/* ranix.wdtest=stack: the page fault this push takes cannot push its own frame
+ * onto page 0, so the CPU raises a double fault, which runs on its IST stack
+ * (gdt.c) and panics. Without the IST the double fault faulted too: a triple
+ * fault, a reset, and nothing said. */
+void arch_wdtest_bad_stack(void)
+{
+	__asm__ volatile("mov $0x1000, %%rsp\n\tpushq $0" ::: "memory");
+	for (;;) ;
 }

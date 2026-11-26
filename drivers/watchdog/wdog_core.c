@@ -217,12 +217,16 @@ static void pet_thread(void)
  *   ranix.wdtest=spin     kernel loop with IRQs on: ticks live, run queue dead
  *   ranix.wdtest=panic    plain panic
  *   ranix.wdtest=nested   fault while printing the panic
- *   ranix.wdtest=boothang stall the boot path with a secondary CPU healthy */
+ *   ranix.wdtest=boothang stall the boot path with a secondary CPU healthy
+ *   ranix.wdtest=stack    the stack pointer on an unmapped page, then a push:
+ *                         the fault cannot push its frame, a double fault
+ *                         (x86_64: it must panic on its own stack, not reset) */
 static void test_thread(void)
 {
 	char buf[16];
 	cmdline_get("ranix.wdtest", buf, sizeof(buf));
-	while (!wd_boot_finished && strcmp(buf, "panic") != 0)
+	/* panic and stack need no hardware watchdog to be watched by */
+	while (!wd_boot_finished && strcmp(buf, "panic") != 0 && strcmp(buf, "stack") != 0)
 		task_sleep_until(kernel_ticks + TIMER_HZ);
 	task_sleep_until(kernel_ticks + 3 * TIMER_HZ);
 
@@ -237,6 +241,8 @@ static void test_thread(void)
 		kpanic("wdtest: injected panic");
 	} else if (strcmp(buf, "nested") == 0) {
 		kpanic((const char *)0xDEAD000000000000UL);   /* non-canonical: must fault */
+	} else if (strcmp(buf, "stack") == 0) {
+		arch_wdtest_bad_stack();
 	}
 	task_exit();
 }

@@ -47,6 +47,8 @@ const wdog_hw_t *board_watchdog(int asked);   /* probes; NULL: no hardware timer
  * HPET), and a short busy wait for the panic delay with IRQs off */
 uint64_t arch_wdog_ns(void);
 void     arch_wdog_delay_us(void);
+/* ranix.wdtest=stack: run on a stack pointer that cannot be pushed to */
+void     arch_wdtest_bad_stack(void) __attribute__((noreturn));
 
 /* Deadline watchdog (drivers/watchdog/wdog_core.c where the platform has one;
  * kernel/optional.c otherwise). */

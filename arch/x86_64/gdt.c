@@ -5,6 +5,8 @@
 #include <asm/gdt.h>
 #include <kernel/smp.h>
 #include <uapi/types.h>
+#include <kernel/mm/buddy.h>
+#include <asm/mmu.h>
 
 struct gdt_entry {
 	uint16_t limit_lo;
@@ -50,6 +52,23 @@ static struct {
 } __attribute__((packed)) cpu_gdt[MAX_CPUS];
 
 static struct tss64 cpu_tss[MAX_CPUS];
+
+/* The double fault's own stack (TSS IST1, idt.c gives #DF ist 1). A #DF on a
+ * kernel stack that overflowed pushed its frame onto the same broken stack,
+ * faulted again and triple-faulted: the machine reset with nothing in pstore
+ * (Casper, 11-26 01:05). The boot CPU's is here; an AP takes two pages when
+ * it comes up (the allocator is running by then), or shares the boot CPU's
+ * if there are none, which only matters if two CPUs double-fault at once. */
+#define DF_STACK_SIZE 8192
+static uint8_t df_stack_boot[DF_STACK_SIZE] __attribute__((aligned(16)));
+
+static uint64_t df_stack_top(int cpu_id)
+{
+	if (cpu_id == 0) return (uint64_t)&df_stack_boot[DF_STACK_SIZE];
+	uint64_t pa = (uint64_t)buddy_alloc(1);   /* 2 pages */
+	if (!pa) return (uint64_t)&df_stack_boot[DF_STACK_SIZE];
+	return (uint64_t)PHYS_TO_VIRT(pa) + DF_STACK_SIZE;
+}
 static struct gdtr  cpu_gdtr[MAX_CPUS];
 
 void tss_set_rsp0(uint64_t rsp0)
@@ -85,6 +104,8 @@ void gdt_init(int cpu_id)
 	cpu_gdt[cpu_id].tssd.reserved   = 0;
 
 	cpu_tss[cpu_id].iopb = sizeof(struct tss64);
+	if (!cpu_tss[cpu_id].ist[0])   /* once: gdt_init runs again on resume */
+		cpu_tss[cpu_id].ist[0] = df_stack_top(cpu_id);
 
 	cpu_gdtr[cpu_id].limit = sizeof(cpu_gdt[0]) - 1;
 	cpu_gdtr[cpu_id].base  = (uint64_t)&cpu_gdt[cpu_id];
