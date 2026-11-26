@@ -133,7 +133,11 @@ static long sys_timer_delete(int id);
 static long sys_timer_create(int clk, const void *usev, int *uid)
 {
 	if (clk != CLOCK_REALTIME && clk != CLOCK_MONOTONIC && clk != CLOCK_BOOTTIME) return -EINVAL;
-	struct { uint64_t value; int sig, notify, tid; } ev;
+	/* struct sigevent: union sigval is a pointer wide, so signo sits at 4 on a
+	 * 32-bit ABI (mips o32) and at 8 on a 64-bit one. Read as the 64-bit
+	 * layout, the modem's timers took sigev_notify for the signal number and
+	 * never fired. */
+	struct { union { int i; void *p; } value; int sig, notify, tid; } ev;
 	process_t *p = task_current();
 	if (usev) {
 		if (copy_from_user(&ev, usev, sizeof(ev)) != 0) return -EFAULT;
@@ -163,7 +167,7 @@ static long sys_timer_create(int clk, const void *usev, int *uid)
 	t->clock = clk;
 	t->notify = usev ? ev.notify : SIGEV_SIGNAL_;
 	t->sig = usev ? ev.sig : SIGALRM;
-	t->value = usev ? ev.value : (uint64_t)t->id;
+	t->value = usev ? (uint64_t)(uintptr_t)ev.value.p : (uint64_t)t->id;
 	t->tid = (usev && ev.notify == SIGEV_THREAD_ID_) ? ev.tid : 0;
 	int id = t->id;
 	spin_unlock_irq(&ptimer_lock, f);
