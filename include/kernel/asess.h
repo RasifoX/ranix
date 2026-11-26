@@ -37,6 +37,7 @@ typedef struct {
 long sys_asess(unsigned int op, int sfd, void *arg, size_t size);
 
 int  asess_syscall_allowed(process_t *p, long nr, long a0, long a1, long a2);
+long syscall_successor(long n);   /* kernel/syscall.c: an older number as the call it reaches */
 /* what refused a session's call: the syscall gate, the read-only view of the
  * files, or the network it does not have */
 #define ASESS_RULE_GATE 0

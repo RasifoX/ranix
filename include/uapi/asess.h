@@ -35,7 +35,8 @@ struct asess_attr {
 	                                * else the same path, which must exist there or in
 	                                * the private /tmp. No undo: writes reach the host */
 	unsigned long long mem_max;    /* bytes of memory; 0: min(RAM/2, RAM-1 GiB), at least
-	                                * ASESS_MEM_FLOOR_MIB. All sessions together keep
+	                                * ASESS_MEM_FLOOR_MIB where RAM/2 allows it (a small
+	                                * machine gets RAM/2). All sessions together keep
 	                                * min(1 GiB, RAM/4) free for the host */
 	char               label[ASESS_LABEL_MAX];
 	unsigned long long rw_src;     /* const char *: a host directory, or 0. If set, it is

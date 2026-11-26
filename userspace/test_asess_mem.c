@@ -388,7 +388,11 @@ static void host_survives(void)
 
 	struct asess_info in;
 	CHECK(asess(ASESS_INFO, (int)sfd[0], &in, sizeof(in)) == 0, "info from outside");
-	CHECK(in.mem_max >= ASESS_MEM_FLOOR_MIB * MIB, "a default budget");
+	{   /* the floor, or half the RAM on a machine too small for it */
+		long ram_b = meminfo_kb("MemTotal:") * 1024;
+		long want = (long)ASESS_MEM_FLOOR_MIB * MIB < ram_b / 2 ? (long)ASESS_MEM_FLOOR_MIB * MIB : ram_b / 2;
+		CHECK((long)in.mem_max >= want - (long)MIB, "a default budget");
+	}
 
 	/* cgroupfs shows it, and an open file goes stale with the session */
 	char path[80], buf[64];

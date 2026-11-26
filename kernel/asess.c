@@ -148,11 +148,19 @@ static int gate_args(long nr, long a0, long a1, long a2)
 
 int asess_syscall_allowed(process_t *p, long nr, long a0, long a1, long a2)
 {
+	long asked = nr;
+#ifdef SYS_ARCH_INDIRECT
+	if (nr == SYS_ARCH_INDIRECT) {   /* syscall(n, ...) on o32: the gate is n's */
+		nr = a0; a0 = a1; a1 = a2; a2 = 0;
+		if (nr == SYS_ARCH_INDIRECT) nr = -1;   /* no nesting */
+	}
+#endif
+	nr = syscall_successor(nr);   /* an older number goes by the call it reaches */
 	if (nr >= 0 && nr < (long)sizeof(gate)) {
 		if (gate[nr] == GATE_ALLOW) return 1;
 		if (gate[nr] == GATE_ARGS && gate_args(nr, a0, a1, a2)) return 1;
 	}
-	asess_note_refusal(p, nr, ASESS_RULE_GATE);
+	asess_note_refusal(p, asked, ASESS_RULE_GATE);
 	return 0;
 }
 
@@ -508,15 +516,17 @@ static int view_build(asess_t *s, unsigned tmp_mib)
 	return err;
 }
 
-/* The defaults: min(R/2, R-1 GiB) a session, with a floor, and
- * min(1 GiB, R/4) of R held back from all sessions together. */
+/* The defaults: min(R/2, R-1 GiB) a session, with a floor of
+ * ASESS_MEM_FLOOR_MIB but never past R/2, and min(1 GiB, R/4) of R held back
+ * from all sessions together. The floor alone (256 MB) was more than the
+ * modem's 57 MB, so no session could be made on any machine under 512 MB. */
 static int budget_build(asess_t *s, const struct asess_attr *a)
 {
 	const long gib = 1L << 30, floor = (long)ASESS_MEM_FLOOR_MIB << 20;
 	long ram = (long)(buddy_total_pages() * PAGE_SIZE);
 	long mem = ram / 2 < ram - gib ? ram / 2 : ram - gib;
-	if (mem < floor) mem = floor;
-	if (mem > ram) return -ENOMEM;
+	if (mem < floor) mem = floor < ram / 2 ? floor : ram / 2;
+	if (mem <= 0) return -ENOMEM;
 	if (a->mem_max) mem = (long)a->mem_max;
 	long reserve = gib < ram / 4 ? gib : ram / 4;
 

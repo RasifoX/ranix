@@ -369,13 +369,22 @@ void syscall_eintr_final(void)
 
 /* SA_RESTART restarts a call a signal interrupted, except those that exist to wait
  * for a signal or a deadline: those report EINTR whatever the handler's flags. */
-static int syscall_restartable(long n)
+/* The call a number reaches: an older number (o32's time32 forms, truncate64,
+ * the pread pair...) as the call that replaced it, for rules that go by the
+ * call, whatever number reached it (asm/syscall_legacy.h). */
+long syscall_successor(long n)
 {
 #ifdef ARCH_SYSCALL_SUCCESSORS
-#define SUCCESSOR(old, new) if (n == (old)) n = (new);
-	ARCH_SYSCALL_SUCCESSORS(SUCCESSOR)   /* the rule is the call's, whatever number reached it */
+#define SUCCESSOR(old, new) if (n == (old)) return (new);
+	ARCH_SYSCALL_SUCCESSORS(SUCCESSOR)
 #undef SUCCESSOR
 #endif
+	return n;
+}
+
+static int syscall_restartable(long n)
+{
+	n = syscall_successor(n);
 	switch (n) {
 #ifdef SYS_ARCH_PAUSE
 	case SYS_ARCH_PAUSE:

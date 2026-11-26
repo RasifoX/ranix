@@ -89,16 +89,33 @@
 	case O32_PWRITEV:     *ret = sys_pwritev((int)a[0], (const iovec_t *)a[1], (int)a[2], (off_t)O32_LL(a[4], a[3])); break; \
 	case SYS_ARCH_SET_THREAD_AREA: task_current()->tls_base = (uint64_t)(unsigned long)a[0]; *ret = 0; break;
 
-/* An older number and the call that replaced it, for rules that go by the call
- * (kernel/syscall.c syscall_restartable): musl on o32 reaches pselect6 and
- * ppoll by their time32 numbers whenever the timeout fits, and those were
- * restarted after a handler where Linux says EINTR. The ipc(2) multiplexer
- * carries semop, msgrcv and msgsnd. */
+/* Every older number and the call that replaced it, for rules that go by the
+ * call (syscall_successor: the restart rule, a session's gate). musl on
+ * o32 reaches pselect6, ppoll and the other time calls by their time32 numbers
+ * whenever the time fits, truncate by truncate64, pread by its pair form: the
+ * restart rule restarted pselect where Linux says EINTR, and a session's gate,
+ * knowing only the generic numbers, refused truncate, pwrite, wait4 and the rest
+ * with EPERM. The ipc(2) multiplexer carries semop, msgrcv and msgsnd (and the
+ * shm and msg calls, which the gate allows alike). */
 #define ARCH_SYSCALL_SUCCESSORS(X) \
 	X(O32_NANOSLEEP, SYS_ARCH_NANOSLEEP) X(O32_CLOCK_NANOSLEEP, SYS_ARCH_CLOCK_NANOSLEEP) \
 	X(O32_NEWSELECT, SYS_ARCH_PSELECT6) X(O32_PSELECT6, SYS_ARCH_PSELECT6) \
 	X(O32_PPOLL, SYS_ARCH_PPOLL) X(O32_RT_SIGTIMEDWAIT, SYS_ARCH_RT_SIGTIMEDWAIT) \
-	X(O32_IPC, SYS_ARCH_SEMOP)
+	X(O32_IPC, SYS_ARCH_SEMOP) \
+	X(O32_CLOCK_GETTIME, SYS_ARCH_CLOCK_GETTIME) X(O32_CLOCK_SETTIME, SYS_ARCH_CLOCK_SETTIME) \
+	X(O32_CLOCK_GETRES, SYS_ARCH_CLOCK_GETRES) X(O32_GETTIMEOFDAY, SYS_ARCH_GETTIMEOFDAY) \
+	X(O32_SETTIMEOFDAY, SYS_ARCH_SETTIMEOFDAY) X(O32_FUTEX, SYS_ARCH_FUTEX) \
+	X(O32_UTIMENSAT, SYS_ARCH_UTIMENSAT) X(O32_TIMERFD_SETTIME, SYS_ARCH_TIMERFD_SETTIME) \
+	X(O32_TIMERFD_GETTIME, SYS_ARCH_TIMERFD_GETTIME) X(O32_TIMER_SETTIME, SYS_ARCH_TIMER_SETTIME) \
+	X(O32_TIMER_GETTIME, SYS_ARCH_TIMER_GETTIME) X(O32_SETITIMER, SYS_ARCH_SETITIMER) \
+	X(O32_GETITIMER, SYS_ARCH_GETITIMER) X(O32_GETRUSAGE, SYS_ARCH_GETRUSAGE) \
+	X(O32_WAIT4, SYS_ARCH_WAIT4) X(O32_SCHED_RR_GET_INTERVAL, SYS_ARCH_SCHED_RR_GET_INTERVAL) \
+	X(O32_LLSEEK, SYS_ARCH_LSEEK) X(O32_PREAD64, SYS_ARCH_PREAD64) X(O32_PWRITE64, SYS_ARCH_PWRITE64) \
+	X(O32_TRUNCATE, SYS_ARCH_TRUNCATE) X(O32_TRUNCATE64, SYS_ARCH_TRUNCATE) \
+	X(O32_FTRUNCATE, SYS_ARCH_FTRUNCATE) X(O32_FTRUNCATE64, SYS_ARCH_FTRUNCATE) \
+	X(O32_READAHEAD, SYS_ARCH_READAHEAD) X(O32_FALLOCATE, SYS_ARCH_FALLOCATE) \
+	X(O32_PREADV, SYS_ARCH_PREADV) X(O32_PWRITEV, SYS_ARCH_PWRITEV) \
+	X(O32_MQ_TIMEDSEND, SYS_ARCH_MQ_TIMEDSEND) X(O32_MQ_TIMEDRECEIVE, SYS_ARCH_MQ_TIMEDRECEIVE)
 
 #define ARCH_SYSCALL_LEGACY_FD_CASES   case SYS_ARCH_EPOLL_WAIT:
 #define ARCH_SYSCALL_LEGACY_WAIT_CASES \
