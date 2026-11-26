@@ -149,11 +149,15 @@ static int kstack_order_val = 2; /* buddy order; 2 = 4 pages = 16384 bytes */
 
 static uint8_t *kstack_alloc(void)
 {
-	void *p = buddy_alloc(kstack_order_val);
-	if (!p) return NULL;
-	uint8_t *ks = (uint8_t *)PHYS_TO_VIRT(p);
+	uint8_t *ks = arch_kstack_alloc(kstack_order_val);
+	if (!ks) return NULL;
 	*(uint64_t *)ks = KSTACK_CANARY;
 	return ks;
+}
+
+void kstack_free(uint8_t *ks)
+{
+	if (ks) arch_kstack_free(ks, kstack_order_val);
 }
 
 /* Canary at the base (lowest address) of the kernel stack — the last word before
@@ -166,7 +170,7 @@ static uint8_t *kstack_alloc(void)
 static void kstack_breach(process_t *p)
 {
 	const uintptr_t *w = (const uintptr_t *)p->kstack;
-	kprintf(KERN_ERR "kstack: pid %d (%s) canary gone; lowest words of its stack:\n", p->pid, p->name);
+	kprintf(KERN_ERR "kstack: pid %d (%s) canary gone; lowest words of its stack:\n", (int)p->pid, p->name);
 	for (int i = 0; i < 16; i++) {
 		uint64_t off;
 		const char *s = ksym_lookup((uint64_t)w[i], &off);
@@ -993,7 +997,7 @@ void sched_free_dying_kstack(void)
 	cpu_context_t *cpu = arch_get_cpu_ctx();
 
 	if (cpu->dying_kstack) {
-		buddy_free(VIRT_TO_PHYS(cpu->dying_kstack), cpu->dying_kstack_order);
+		arch_kstack_free(cpu->dying_kstack, cpu->dying_kstack_order);
 		cpu->dying_kstack = NULL;
 	}
 }

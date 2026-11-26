@@ -543,6 +543,11 @@ process_t *task_peek_locked(int index);
 int  sched_running_now(void);
 extern uint64_t load_avg[3];
 void kstack_check(void);
+void kstack_free(uint8_t *ks);               /* a stack from kstack_alloc */
+/* the arch's stack memory: x86_64 a guarded window (arch/x86_64/kstack.c),
+ * elsewhere 2^order pages of the direct map (kernel/optional.c) */
+uint8_t *arch_kstack_alloc(int order);
+void     arch_kstack_free(uint8_t *ks, int order);
 void cond_resched(void);
 void sched_bsp_wake(void);                       /* from the BSP's idle loop */
 

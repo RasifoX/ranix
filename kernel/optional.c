@@ -14,6 +14,7 @@
 #include <kernel/hal.h>
 #include <kernel/pci.h>
 #include <kernel/mm/pmm.h>
+#include <kernel/mm/buddy.h>
 #include <kernel/sysvipc.h>
 #include <kernel/errno.h>
 #include <kernel/proc.h>
@@ -154,3 +155,11 @@ WEAK void arch_fpu_switch(process_t *prev, process_t *next) { (void)prev; (void)
 
 /* /proc/kvm_exits where the arch runs no guests: empty */
 WEAK int arch_kvm_exits_fill(char *buf, size_t sz) { (void)buf; (void)sz; return 0; }
+
+/* Kernel stacks from the direct map where the arch has no guarded window */
+WEAK uint8_t *arch_kstack_alloc(int order)
+{
+	void *p = buddy_alloc(order);
+	return p ? (uint8_t *)PHYS_TO_VIRT((uint64_t)(uintptr_t)p) : NULL;
+}
+WEAK void arch_kstack_free(uint8_t *ks, int order) { buddy_free(VIRT_TO_PHYS(ks), order); }

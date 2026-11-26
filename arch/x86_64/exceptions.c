@@ -239,6 +239,13 @@ void arch_panic_snapshot(void)
 void arch_panic_fault(arch_context_t *ctx, uint64_t sp, int compact, int tiny)
 {
     uint64_t cr2 = panic_cr2;
+    /* a double fault after a push into a stack's guard page (kstack.c): the
+     * page fault could not push its frame on the stack that ran off its base */
+    if (ctx && ctx->vector == 8 && x86_kstack_guard_hit(cr2)) {
+        process_t *p = task_current();
+        kprintf("  fault   kernel stack overflow: a push at 0x%016llx hit the guard page below the stack of pid %d (%s)\n",
+                cr2, p ? (int)p->pid : -1, p ? p->name : "?");
+    }
     if (ctx && ctx->vector == 14) {
         kprintf("  fault   %s %s at 0x%016llx in %s mode\n",
                 (ctx->error_code & 2)  ? "write" : (ctx->error_code & 16 ? "exec" : "read"),

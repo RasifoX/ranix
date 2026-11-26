@@ -123,7 +123,7 @@ pid_t proc_create(const char *name, void (*fn)(void))
 	int pid = alloc_pid();
 	if (pid < 0) {
 		spin_unlock_irq(&sched_lock, f);
-		buddy_free(VIRT_TO_PHYS(p->kstack), kstack_order_val);
+		kstack_free(p->kstack);
 		buddy_free(VIRT_TO_PHYS(p), PCB_ORDER);
 		return -1;
 	}
@@ -376,7 +376,7 @@ fail:
 	if (p->fds) fd_table_destroy(p->fds);
 	fs_put(p->fs);
 	sighand_put(p->sighand);
-	if (p->kstack) buddy_free(VIRT_TO_PHYS(p->kstack), kstack_order_val);
+	if (p->kstack) kstack_free(p->kstack);
 	buddy_free(VIRT_TO_PHYS(p), PCB_ORDER);
 	return -1;
 }
@@ -575,7 +575,7 @@ static void fork_undo(process_t *child)
 	if (child->vm)     vm_destroy(child->vm);
 	if (child->fds)    fd_table_destroy(child->fds);
 	sighand_put(child->sighand);
-	if (child->kstack) buddy_free(VIRT_TO_PHYS(child->kstack), kstack_order_val);
+	if (child->kstack) kstack_free(child->kstack);
 	if (child->uts_ns) uts_ns_put(child->uts_ns);
 	if (child->ipc_ns) ipc_ns_put(child->ipc_ns);
 	if (child->time_ns) time_ns_put(child->time_ns);
@@ -859,7 +859,7 @@ static void thread_undo(process_t *child)
 	if (child->vm) vm_destroy(child->vm);
 	if (child->fds) fd_table_put(child->fds);
 	sighand_put(child->sighand);
-	if (child->kstack) buddy_free(VIRT_TO_PHYS(child->kstack), kstack_order_val);
+	if (child->kstack) kstack_free(child->kstack);
 	if (child->uts_ns) uts_ns_put(child->uts_ns);
 	if (child->ipc_ns) ipc_ns_put(child->ipc_ns);
 	if (child->time_ns) time_ns_put(child->time_ns);
@@ -1818,7 +1818,7 @@ void proc_reap(process_t *child)
 	 * has completed — no CPU has child as cpu->current anymore.
 	 */
 	if (child->kstack)
-		buddy_free(VIRT_TO_PHYS(child->kstack), kstack_order_val);
+		kstack_free(child->kstack);
 	if (free_now) {
 		cpu_affinity_free(child);
 		proc_cmdline_free(child);

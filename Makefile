@@ -197,6 +197,7 @@ else ifeq ($(ARCH),x86_64)
     QEMU_KERNEL = $(TARGET)
     SRCS_ARCH = \
         arch/x86_64/cpu.c \
+        arch/x86_64/kstack.c \
         arch/x86_64/pci.c \
         arch/x86_64/ptrace.c \
         arch/x86_64/signal.c \
@@ -377,7 +378,7 @@ PY_VER             = 3.12.3
 PY_XY              = 3.12
 PY_SRC_URL         = https://www.python.org/ftp/python/$(PY_VER)/Python-$(PY_VER).tgz
 
-.PHONY: all clean qemu image initramfs bash-static curl python apk-static test persisttest oomboottest dfboottest kcanaryboottest oldcpuboottest bootscreentest acpieventstest suspendtest hostpowertest hostnvtest safeboottest flakehunt vdso defconfig tinyconfig
+.PHONY: all clean qemu image initramfs bash-static curl python apk-static test persisttest oomboottest dfboottest kcanaryboottest kdeepboottest oldcpuboottest bootscreentest acpieventstest suspendtest hostpowertest hostnvtest safeboottest flakehunt vdso defconfig tinyconfig
 
 # Switch the active .config to a committed preset and drop the stale generated
 # files so the next build regenerates them. defconfig = full build; tinyconfig =
@@ -1139,6 +1140,9 @@ dfboottest:
 
 kcanaryboottest:
 	@bash tests/kcanaryboot.sh
+
+kdeepboottest:
+	@bash tests/kdeepboot.sh
 
 oldcpuboottest:
 	@bash tests/oldcpuboot.sh
