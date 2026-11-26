@@ -28,6 +28,7 @@
 #include <kernel/mm/mmu.h>
 #include <kernel/lib/string.h>
 #include <kernel/board.h>
+#include <kernel/mm/pmm.h>
 #include <kernel/errno.h>
 
 #define IORING_MAX_ENTRIES 4096
@@ -173,8 +174,16 @@ long io_uring_setup(uint32_t entries, struct io_uring_params *uparams)
 	uint32_t cq_off_cqes     = cq_base + 256;
 	size_t   ring_bytes      = cq_off_cqes + cq * sizeof(struct io_uring_cqe);
 
+	/* Each block at least as big as the cache's colour span, so it starts at
+	 * colour 0 and page i has colour i, the colour of the offset userspace maps
+	 * it at (IORING_OFF_* are multiples of it): on an aliasing D-cache (mips)
+	 * a lone page of any colour left the kernel and the process each looking
+	 * at their own cache lines, and io_uring_enter waited for SQEs it never saw. */
+	int colour_order = __builtin_ctz(pmm_colours());
 	r->ring_order = order_for(ring_bytes);
 	r->sqes_order = order_for(sq * sizeof(struct io_uring_sqe));
+	if (r->ring_order < colour_order) r->ring_order = colour_order;
+	if (r->sqes_order < colour_order) r->sqes_order = colour_order;
 	r->ring_phys  = buddy_alloc(r->ring_order);
 	r->sqes_phys  = buddy_alloc(r->sqes_order);
 	if (!r->ring_phys || !r->sqes_phys) { io_ring_free(r); return -ENOMEM; }
