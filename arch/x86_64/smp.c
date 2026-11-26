@@ -409,6 +409,9 @@ void arch_secondary_init(int cpu_id)
 	arch_pat_init();
 	arch_hwp_init();
 	if (avx_on) cr4_val |= (1ULL << 18);
+	/* SMEP as on the boot CPU: the APs ran without it, so a kernel jump into a
+	 * user page faulted only on CPU 0 */
+	if (smep_on) cr4_val |= (1ULL << 20);
 	__asm__ volatile("mov %0, %%cr4" :: "r"(cr4_val));
 	if (avx_on)
 		__asm__ volatile("xsetbv" :: "a"(7), "d"(0), "c"(0));

@@ -14,6 +14,7 @@
 #include <kernel/errno.h>
 
 uint8_t avx_on;                     /* read by the entry stubs */
+uint8_t smep_on;                    /* the boot CPU turned SMEP on: so does every AP */
 
 #define MSR_FS_BASE 0xC0000100U
 
@@ -248,7 +249,7 @@ void arch_cpu_init(void)
 	uint32_t r7[4];
 	x86_cpuid(7, 0, r7);
 	uint32_t ebx7 = r7[1];
-	if (ebx7 & (1U << 7)) cr4_val |= (1ULL << 20);   /* SMEP */
+	if (ebx7 & (1U << 7)) { cr4_val |= (1ULL << 20); smep_on = 1; }   /* SMEP */
 	/* AVX. Software that reads CPUID without asking the OS (libopus does) runs
 	 * ymm code regardless, and video and crypto want it anyway. The upper halves
 	 * are kept beside the FXSAVE image; AVX-512 stays off, its state is not saved. */
