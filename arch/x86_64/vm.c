@@ -81,6 +81,9 @@ vm_space_t *vm_create(void)
 	void *vs_phys = buddy_alloc(0);
 	if (!vs_phys) return NULL;
 	vm_space_t *vs = (vm_space_t *)PHYS_TO_VIRT(vs_phys);
+	/* every field from zero: one added later and not named below kept the
+	 * page's last contents (MAP_32BIT's cursor gave an odd address) */
+	memset(vs, 0, sizeof(*vs));
 	vs->root = NULL;
 	vs->vmas = NULL;
 	vs->vma_gone = NULL;
