@@ -10,6 +10,12 @@
 
 #define ICMP_ECHO_REPLY   0
 #define ICMP_ECHO_REQUEST 8
+#define ICMP_DEST_UNREACH 3
+
+/* An IP packet (its header at ip, len bytes of it) that could not be delivered:
+ * the transport that sent it is told err (a TCP connect fails). For ICMP
+ * destination unreachable received, and for a neighbour that never answered. */
+void ip_report_unreachable(struct net_namespace *ns, const void *ip, uint32_t len, int err);
 
 typedef struct {
     uint8_t  type;

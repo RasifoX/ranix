@@ -547,8 +547,12 @@ check "c-abiguard" "OK"                "$(timeout 20 /bin/test_abiguard 2>&1 | t
 check "c-adjtime"         "OK"                 "$(timeout 30 /bin/test_adjtime 2>&1 | tail -1)"
 # a file mapped at a nonzero offset (mmap2's units on a 32-bit arch)
 check "c-mmapoff"         "OK"                 "$(timeout 20 /bin/test_mmapoff 2>&1 | tail -1)"
+# a connect to a local address no neighbour answers: EHOSTUNREACH in about 3 s, as Linux
+AF=$(timeout 30 /bin/test_arpfail 2>&1); echo "$AF" | grep -v "^OK$" | sed 's/^/  arpfail: /'
+check "c-arpfail"         "OK"                 "$(echo "$AF" | tail -1)"
 # x86_64: mmap above 32 TB, ASan's shadow range free, MAP_32BIT below 2 GB
-check "c-asanlayout"      "OK"                 "$(timeout 20 /bin/test_asanlayout 2>&1 | tail -1)"
+AL=$(timeout 20 /bin/test_asanlayout 2>&1); echo "$AL" | grep -v "^OK$" | sed 's/^/  asanlayout: /'
+check "c-asanlayout"      "OK"                 "$(echo "$AL" | tail -1)"
 # /dev/stdin..stderr: links to /proc/self/fd/N (a device put on fd 1 wrote to itself until the stack overflowed)
 check "c-devstdio"        "OK"                 "$(timeout 30 /bin/test_devstdio 2>&1 | tail -1)"
 # the pre-*at system calls an ABI numbers (mips o32 had twelve with no case)

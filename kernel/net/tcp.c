@@ -617,6 +617,17 @@ socket_t *tcp_sock_find(struct net_namespace *ns, uint32_t local_ip, uint16_t lo
     return NULL;
 }
 
+void tcp_unreachable(struct net_namespace *ns, uint32_t local_ip, uint16_t local_port,
+                     uint32_t remote_ip, uint16_t remote_port, int err)
+{
+    socket_t *s = tcp_sock_find(ns, local_ip, local_port, remote_ip, remote_port);
+    if (!s) return;
+    uint64_t tl = spin_lock_irq(&tcp_lock);
+    if (s->tcp_state == TCP_SYN_SENT) tcp_closed(s, err);
+    spin_unlock_irq(&tcp_lock, tl);
+    sock_put(s);
+}
+
 socket_t *tcp_sock_find6(struct net_namespace *ns, uint16_t local_port,
                          const in6_addr_t *remote_ip6, uint16_t remote_port)
 {

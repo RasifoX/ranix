@@ -4,6 +4,7 @@
  */
 #include <kernel/board.h>
 #include <kernel/net/net.h>
+#include <kernel/net/arp.h>
 #include <kernel/net/socket.h>
 #include <kernel/net/eth.h>
 #include <kernel/net/ipv6.h>
@@ -590,6 +591,7 @@ void net_init(void)
     lo->rx_lock = (spinlock_t)SPINLOCK_INIT;
     lo->net_ns  = &init_net_ns;
     net_register(lo);
+    arp_init();
 
     char db[16];
     if (cmdline_get("netdrop", db, sizeof(db))) {

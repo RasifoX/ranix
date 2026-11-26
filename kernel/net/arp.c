@@ -7,6 +7,10 @@
 #include <kernel/net/eth.h>
 #include <kernel/lib/string.h>
 #include <kernel/kprintf.h>
+#include <kernel/tick.h>
+#include <kernel/board.h>
+#include <kernel/time.h>
+#include <kernel/net/icmp.h>
 
 #define ARP_HW_ETH   1
 #define ARP_OP_REQ   1
@@ -100,6 +104,86 @@ static void arp_flush(netdev_t *dev, uint32_t ip, const uint8_t *mac)
     }
 }
 
+static void arp_request(netdev_t *dev, uint32_t ip);
+
+/* ── a neighbour that does not answer ──────────────────────────────
+ * Linux asks three times a second apart (mcast_solicit, retrans_time), then
+ * gives up on the neighbour: what waits on it is dropped and its sender told
+ * "no route to host" (a connect() fails in 3 s). Asked once and then never
+ * again, a connect to a dead address waited out every SYN retry. */
+#define ARP_PROBES       3
+#define ARP_RETRANS_TICK TIMER_HZ
+static struct { netdev_t *dev; uint32_t ip; uint64_t next; int sent; } arp_pend[ARP_HOLD_SIZE];
+
+/* under arp_hold_lock */
+static int pend_find(netdev_t *dev, uint32_t ip)
+{
+    for (int i = 0; i < ARP_HOLD_SIZE; i++)
+        if (arp_pend[i].sent && arp_pend[i].ip == ip && arp_pend[i].dev == dev) return i;
+    return -1;
+}
+
+/* a request for ip, unless one is out already; 1 when the caller sends it */
+static int pend_start(netdev_t *dev, uint32_t ip)
+{
+    uint64_t f = spin_lock_irq(&arp_hold_lock);
+    int i = pend_find(dev, ip), send = 0;
+    if (i < 0) {
+        for (i = 0; i < ARP_HOLD_SIZE && arp_pend[i].sent; i++) ;
+        if (i < ARP_HOLD_SIZE) {
+            arp_pend[i].dev = dev; arp_pend[i].ip = ip; arp_pend[i].sent = 1;
+            arp_pend[i].next = kernel_ticks + ARP_RETRANS_TICK;
+        }
+        send = 1;   /* a full table asks anyway, as before, untracked */
+    }
+    spin_unlock_irq(&arp_hold_lock, f);
+    return send;
+}
+
+static void pend_done(netdev_t *dev, uint32_t ip)
+{
+    uint64_t f = spin_lock_irq(&arp_hold_lock);
+    int i = pend_find(dev, ip);
+    if (i >= 0) arp_pend[i].sent = 0;
+    spin_unlock_irq(&arp_hold_lock, f);
+}
+
+/* Every tick: ask again, or give up on, the neighbours with no answer yet */
+static void arp_tick(void)
+{
+    for (int i = 0; i < ARP_HOLD_SIZE; i++) {
+        uint64_t f = spin_lock_irq(&arp_hold_lock);
+        netdev_t *dev = arp_pend[i].dev;
+        uint32_t ip = arp_pend[i].ip;
+        int act = 0;   /* 1: ask again, 2: give up */
+        skb_t *held = NULL;
+        if (arp_pend[i].sent && kernel_ticks >= arp_pend[i].next) {
+            if (arp_pend[i].sent < ARP_PROBES) {
+                arp_pend[i].sent++;
+                arp_pend[i].next = kernel_ticks + ARP_RETRANS_TICK;
+                act = 1;
+            } else {
+                arp_pend[i].sent = 0;
+                for (int h = 0; h < ARP_HOLD_SIZE; h++)
+                    if (arp_held[h].skb && arp_held[h].ip == ip && arp_held[h].dev == dev) {
+                        held = arp_held[h].skb;
+                        arp_held[h].skb = NULL;
+                        break;
+                    }
+                act = 2;
+            }
+        }
+        spin_unlock_irq(&arp_hold_lock, f);
+        if (act == 1) arp_request(dev, ip);
+        if (held) {
+            ip_report_unreachable(dev->net_ns, held->data, held->len, 113 /* EHOSTUNREACH */);
+            skb_free(held);
+        }
+    }
+}
+
+void arp_init(void) { tick_register(arp_tick); }
+
 int arp_lookup(netdev_t *dev, uint32_t ip, uint8_t *mac_out)
 {
     /* loopback / self */
@@ -111,10 +195,14 @@ int arp_lookup(netdev_t *dev, uint32_t ip, uint8_t *mac_out)
             return 0;
         }
     }
+    if (pend_start(dev, ip)) arp_request(dev, ip);
+    return -1;
+}
 
-    /* send request */
+static void arp_request(netdev_t *dev, uint32_t ip)
+{
     skb_t *skb = skb_alloc();
-    if (!skb) return -1;
+    if (!skb) return;
     arp_pkt_t *a = (arp_pkt_t *)skb->data;
     skb->len = sizeof(arp_pkt_t);
     a->htype = htons(ARP_HW_ETH);
@@ -133,7 +221,6 @@ int arp_lookup(netdev_t *dev, uint32_t ip, uint8_t *mac_out)
     eh->type = htons(ETH_P_ARP);
 
     netdev_tx(dev, skb);
-    return -1;
 }
 
 void arp_rx(netdev_t *dev, skb_t *skb)
@@ -149,6 +236,7 @@ void arp_rx(netdev_t *dev, skb_t *skb)
     uint32_t tpa = ntohl(a->tpa);
 
     arp_table_update(spa, a->sha);
+    pend_done(dev, spa);
     arp_flush(dev, spa, a->sha);
 
     if (ntohs(a->oper) == ARP_OP_REQ && tpa == dev->ip) {

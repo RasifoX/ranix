@@ -79,6 +79,12 @@ int sock_tcp_deliver(socket_t *s, const void *data, uint16_t len);
 /* Find a SOCK_STREAM socket by 4-tuple */
 socket_t *tcp_sock_find(struct net_namespace *ns, uint32_t local_ip, uint16_t local_port,
                         uint32_t remote_ip, uint16_t remote_port);
+/* A packet of this connection could not reach its peer (no neighbour answered,
+ * or an ICMP destination unreachable came back): a connect still waiting fails
+ * with err, as Linux's tcp_v4_err in SYN_SENT; an open connection carries on.
+ * Addresses and ports in host order. */
+void tcp_unreachable(struct net_namespace *ns, uint32_t local_ip, uint16_t local_port,
+                     uint32_t remote_ip, uint16_t remote_port, int err);
 socket_t *tcp_sock_find6(struct net_namespace *ns, uint16_t local_port,
                          const in6_addr_t *remote_ip6, uint16_t remote_port);
 

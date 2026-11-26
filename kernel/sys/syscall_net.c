@@ -1368,10 +1368,20 @@ static long connect_set_peer(socket_t *s, const uint8_t *ka, uint32_t addrlen, u
      * under the same lock is atomic against the waker (no lost wakeup, no poll). */
 static long connect_tcp_wait(socket_t *s)
 {
+    /* SO_SNDTIMEO bounds a blocking connect, as Linux's sk_sndtimeo: past it the
+     * attempt goes on and connect says EINPROGRESS */
+    uint64_t deadline = s->snd_timeo ? kernel_ticks + s->snd_timeo : 0;
     uint64_t cf = spin_lock_irq(&s->recv_lock);
     while (s->tcp_state == TCP_SYN_SENT) {
+        if (deadline && kernel_ticks >= deadline) {
+            spin_unlock_irq(&s->recv_lock, cf);
+            s->connect_inprog = 1;
+            return -EINPROGRESS;
+        }
         s->connect_waiter = task_current();
+        if (deadline) { task_current()->wake_deadline = deadline; sched_note_wake_deadline(deadline); }
         task_sleep_unlock(&s->recv_lock, cf);
+        task_current()->wake_deadline = 0;
         if (task_has_actionable_signal()) {
             cf = spin_lock_irq(&s->recv_lock);
             s->connect_waiter = NULL;
