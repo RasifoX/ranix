@@ -121,7 +121,8 @@ static int fill_cpuinfo(char *buf, size_t sz)
 
 uint64_t vm_wmark_low(void);   /* kernel/mm/reclaim.c */
 
-/* In Linux's order. Cached is the disk block cache and tmpfs (Shmem);
+/* In Linux's order. Cached is the disk block cache plus file data held in RAM
+ * (ramfs, tmpfs, memfd, shm: pagefile_data_total), Shmem the tmpfs part;
  * MemAvailable is Linux's estimate (si_mem_available): free memory above the
  * low watermark, plus the file cache less what reclaim would leave behind. */
 static int fill_meminfo(char *buf, size_t sz)
@@ -136,7 +137,8 @@ static int fill_meminfo(char *buf, size_t sz)
 	shmem = tmpfs_used_total();
 #endif
 	uint64_t filecache = bc_pages * PAGE_SIZE;
-	uint64_t cached = filecache + shmem;
+	uint64_t ramfiles = pagefile_data_total();   /* ramfs, tmpfs, memfd, shm */
+	uint64_t cached = filecache + (ramfiles > shmem ? ramfiles : shmem);
 	if (cached > total - free) cached = total - free;
 	uint64_t low = vm_wmark_low() * PAGE_SIZE;
 	int64_t avail = (int64_t)free - (int64_t)low;

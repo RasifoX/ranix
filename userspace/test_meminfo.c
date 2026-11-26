@@ -12,7 +12,8 @@
  * earlyoom and Fjord's own slot tool decide on MemAvailable: with the cache
  * left out a machine that only read files looked full. Also the fields tools
  * look for are there (Shmem, Dirty).
- *   test_meminfo [DIR]   DIR on a disk filesystem, default /mnt
+ *   test_meminfo [DIR]   DIR on a disk filesystem, default /mnt (on ramfs or
+ *   tmpfs only Cached is checked: that cache is not memory to be had)
  * Prints OK or FAIL lines. */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -21,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/vfs.h>
 
 #define FILE_MB 8
 
@@ -72,7 +74,11 @@ int main(int argc, char **argv)
 	if (cached - cached0 < FILE_MB * 1024 / 2)
 		{ printf("FAIL: Cached grew %ld kB for a %d MB file just read\n", cached - cached0, FILE_MB); failed = 1; }
 	long grew = cached - cached0, spare = avail - freek;
-	if (spare - spare0 < grew / 2 - 1024)
+	/* a file in RAM (ramfs, tmpfs: the modem's root) is cached but not memory
+	 * to be had: Linux leaves it out of MemAvailable too */
+	struct statfs sf;
+	int in_ram = statfs(dir, &sf) == 0 && (sf.f_type == 0x858458f6 /* RAMFS */ || sf.f_type == 0x01021994 /* TMPFS */);
+	if (!in_ram && spare - spare0 < grew / 2 - 1024)
 		{ printf("FAIL: MemAvailable less MemFree went %ld -> %ld kB while Cached grew %ld kB: the cache is not counted\n",
 		         spare0, spare, grew); failed = 1; }
 	if (avail > total || cached > total)

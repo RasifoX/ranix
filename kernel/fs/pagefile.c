@@ -74,10 +74,24 @@ static uint64_t pf_find(pagefile_t *pf, uint64_t idx)
 	return e;
 }
 
+/* Data bytes in every pagefile (ramfs, tmpfs, memfd, SysV shm): /proc/meminfo
+ * counts them in Cached, as Linux counts ramfs and shmem pages. Only tmpfs
+ * was counted (as Shmem), so the modem, whose root is a ramfs, showed Cached 0
+ * for everything it held in files. */
+static volatile uint64_t pf_all_data;
+
+uint64_t pagefile_data_total(void) { return __atomic_load_n(&pf_all_data, __ATOMIC_RELAXED); }
+
+static void pf_data_add(pagefile_t *pf, int64_t d)
+{
+	pf->data_bytes += (uint64_t)d;
+	__atomic_fetch_add(&pf_all_data, (uint64_t)d, __ATOMIC_RELAXED);
+}
+
 static void pf_uncharge(pagefile_t *pf, uint64_t n, uint64_t data)
 {
 	if (pf->limit && data) pf->limit->uncharge(pf->limit_ctx, data);
-	pf->data_bytes -= data;
+	pf_data_add(pf, -(int64_t)data);
 	if (!n) return;
 	cgroup_file_uncharge(pf->cg, (long)n);
 	pf->charged -= n;
@@ -90,7 +104,7 @@ static uint64_t pf_new_page(pagefile_t *pf, int *err, int is_data, uint64_t idx)
 	uint64_t data = is_data ? PAGE_SIZE : 0;
 	*err = -28; /* ENOSPC */
 	if (pf->limit && data && pf->limit->charge(pf->limit_ctx, data) != 0) return 0;
-	pf->data_bytes += data;
+	pf_data_add(pf, (int64_t)data);
 	if (cgroup_charge_file(&pf->cg, (long)pf->charged, PAGE_SIZE) != 0) {
 		pf_uncharge(pf, 0, data);
 		return 0;
@@ -207,6 +221,7 @@ void pagefile_evict(pagefile_t *pf)
 	}
 	uint64_t data = 0, freed = pf_prune(&pf->root, pf->height, 0, 0, 1, &data);
 	if (pf->limit) pf->limit->uncharge(pf->limit_ctx, pf->data_bytes);
+	pf_data_add(pf, -(int64_t)pf->data_bytes);
 	cgroup_file_release(pf->cg, (long)freed);
 	pf->height = 0xDEAD;
 	kfree(pf);
