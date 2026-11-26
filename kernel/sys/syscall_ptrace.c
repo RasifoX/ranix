@@ -51,9 +51,9 @@ static void ptrace_do_stop(process_t *p)
 		proc_put(tracer);
 	}
 	/* resumed by the tracer's task_wake (PTRACE_CONT) or a signal */
-	while (p->ptrace_in_syscall && p->tracer && !(p->sig_pending & (1UL << (SIGKILL - 1))))
+	while (p->ptrace_in_syscall && p->tracer && !(p->sig_pending & SIG_BIT(SIGKILL)))
 		task_sleep_if(p->ptrace_in_syscall && p->tracer &&
-		              !(p->sig_pending & (1UL << (SIGKILL - 1))));
+		              !(p->sig_pending & SIG_BIT(SIGKILL)));
 	p->ptrace_in_syscall = 0;
 }
 
@@ -79,9 +79,9 @@ void ptrace_group_stop(int sig)
 	 * (clears tracer); a fatal SIGKILL also breaks out to terminate. A spurious
 	 * wake (another posted signal) must not un-stop us — re-check and re-sleep. */
 	while (p->ptrace_stop && p->tracer &&
-	       !(p->sig_pending & (1UL << (SIGKILL - 1))))
+	       !(p->sig_pending & SIG_BIT(SIGKILL)))
 		task_sleep_if(p->ptrace_stop && p->tracer &&
-		              !(p->sig_pending & (1UL << (SIGKILL - 1))));
+		              !(p->sig_pending & SIG_BIT(SIGKILL)));
 	p->ptrace_in_syscall    = 0;
 	p->ptrace_stop          = 0;
 	p->ptrace_stop_reported = 0;
@@ -163,7 +163,7 @@ void ptrace_follow(process_t *parent, process_t *child, int kind, int event)
 	child->tracer         = parent->tracer;
 	child->ptrace_options = parent->ptrace_options;
 	child->ptrace_opts    = parent->ptrace_opts;
-	child->sig_pending   |= 1UL << (SIGSTOP - 1);
+	child->sig_pending   |= SIG_BIT(SIGSTOP);
 	parent->ptrace_event  = event;
 	parent->ptrace_msg    = (uint64_t)child->pid;
 }
@@ -314,14 +314,8 @@ static long ptrace_info_req(process_t *p, process_t *tracee, long request, uint6
 
 	case PTRACE_GETSIGINFO: {
 		if (tracee->tracer != (pid_t)p->pid) return -ESRCH;
-		int32_t info[32];
-		__builtin_memset(info, 0, sizeof(info));
-		info[0] = tracee->ptrace_si.si_signo;
-		info[1] = tracee->ptrace_si.si_errno;
-		info[2] = tracee->ptrace_si.si_code;
-		info[4] = (int32_t)tracee->ptrace_si.si_pid;
-		info[5] = (int32_t)tracee->ptrace_si.si_uid;
-		__builtin_memcpy(&info[6], &tracee->ptrace_si.si_value, 8);
+		uint8_t info[128];
+		sig_put_siginfo(info, &tracee->ptrace_si);   /* the ABI's layout */
 		return copy_to_user((void *)data, info, sizeof(info)) ? -14 : 0;
 	}
 
@@ -329,14 +323,9 @@ static long ptrace_info_req(process_t *p, process_t *tracee, long request, uint6
 		/* what the tracee gets if continued with this signal (ptrace_signal_stop);
 		 * a sigqueue_t holds the first 32 bytes, the rest are zero on delivery */
 		if (tracee->tracer != (pid_t)p->pid) return -ESRCH;
-		int32_t info[32];
+		uint8_t info[128];
 		if (copy_from_user(info, (const void *)data, sizeof(info)) != 0) return -EFAULT;
-		tracee->ptrace_si.si_signo = info[0];
-		tracee->ptrace_si.si_errno = info[1];
-		tracee->ptrace_si.si_code  = info[2];
-		tracee->ptrace_si.si_pid   = (pid_t)info[4];
-		tracee->ptrace_si.si_uid   = (uid_t)info[5];
-		__builtin_memcpy(&tracee->ptrace_si.si_value, &info[6], 8);
+		sig_get_siginfo(&tracee->ptrace_si, info);
 		return 0;
 	}
 

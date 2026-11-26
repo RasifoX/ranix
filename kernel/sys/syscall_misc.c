@@ -742,7 +742,7 @@ static long sys_rt_sigsuspend(const uint64_t *unewmask, size_t sigsetsize)
 	if (sigset_from_user(&newmask, unewmask) != 0) return -EFAULT;
 	process_t *p = task_current();
 	p->sig_saved_mask = p->sig_mask;
-	p->sig_mask = newmask & ~((1UL << (SIGKILL - 1)) | (1UL << (SIGSTOP - 1)));
+	p->sig_mask = newmask & ~(SIG_BIT(SIGKILL) | SIG_BIT(SIGSTOP));
 	p->sig_mask_saved = 1;   /* the handler must run under newmask */
 	while (!(p->sig_pending & ~p->sig_mask))
 		task_sleep_if(!(p->sig_pending & ~p->sig_mask));
@@ -991,18 +991,19 @@ static long sys_waitid(int idtype, int id, void *infop, int options, void *rusag
 	if (r < 0) return r;
 	if (infop) {
 		/* siginfo_t for SIGCHLD; si_pid stays 0 when WNOHANG found nothing */
-		int32_t si[8];
-		memset(si, 0, sizeof(si));
-		if (r) {
+		uint8_t si[128];
+		sigqueue_t q = { 0 };
+		if (r) {   /* _sigchld: pid, uid, then si_status where sigval would be */
 			int code, status;
 			waitid_code(&ws, &code, &status);
-			si[0] = SIGCHLD;
-			si[2] = code;
-			si[4] = (int32_t)r;
-			si[5] = (int32_t)from_kuid(current_user_ns(), ws.uid);
-			si[6] = status;
+			q.si_signo = SIGCHLD;
+			q.si_code = code;
+			q.si_pid = (pid_t)r;
+			q.si_uid = from_kuid(current_user_ns(), ws.uid);
+			q.si_value = (uint32_t)status;
 		}
-		if (copy_to_user(infop, si, sizeof(si)) != 0) return -EFAULT;
+		sig_put_siginfo(si, &q);
+		if (copy_to_user(infop, si, 32) != 0) return -EFAULT;   /* the head, as before */
 	}
 	return 0;
 }

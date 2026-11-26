@@ -297,7 +297,7 @@ static void cmd_ps(kout_t *o)
 		uint64_t pid = p->pid; int tgid = p->tgid, ppid = p->ppid, uid = (int)p->uid;
 		char st = st_letter(p->state); int ins = p->in_syscall, sc = p->last_syscall;
 		uint64_t cpu = p->ticks / TIMER_HZ;
-		int killed = (p->sig_pending & (1UL << (SIGKILL - 1))) != 0;
+		int killed = (p->sig_pending & SIG_BIT(SIGKILL)) != 0;
 		char name[17]; int k = 0;
 		for (; k < 16 && p->name[k]; k++) name[k] = p->name[k];
 		name[k] = 0;

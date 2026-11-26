@@ -142,7 +142,7 @@ void arch_rt_sigreturn(arch_context_t *ctx, process_t *p)
 		task_exit();
 	}
 	uint64_t kf = (uint64_t)kframe;
-	p->sig_mask   = *(uint64_t *)(kf +   0) & ~((1UL << (SIGKILL - 1)) | (1UL << (SIGSTOP - 1)));
+	p->sig_mask   = *(uint64_t *)(kf +   0) & ~(SIG_BIT(SIGKILL) | SIG_BIT(SIGSTOP));
 	ctx->rip      = *(uint64_t *)(kf +   8);
 	ctx->rsp      = *(uint64_t *)(kf +  16);
 	/* RFLAGS comes from the untrusted user stack — keep only the user arithmetic
@@ -182,7 +182,7 @@ void arch_rt_sigreturn(arch_context_t *ctx, process_t *p)
 	ctx->rdx = g[12]; ctx->rax = g[13]; ctx->rcx = g[14]; ctx->rsp = g[15];
 	ctx->rip = g[16];
 	ctx->rflags = (g[17] & 0x00000CD5UL) | 0x202UL;
-	p->sig_mask = umask & ~((1UL << (SIGKILL - 1)) | (1UL << (SIGSTOP - 1)));
+	p->sig_mask = umask & ~(SIG_BIT(SIGKILL) | SIG_BIT(SIGSTOP));
 }
 
 /* iretq faults in ring 0 on a non-canonical rip or rsp */

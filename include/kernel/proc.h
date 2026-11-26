@@ -36,6 +36,9 @@
 #define SI_USER        0     /* si_code: kill */
 #define SI_QUEUE       (-1)  /* sigqueue */
 #define SI_TKILL       (-6)  /* tgkill, tkill */
+#ifndef SI_TIMER_ABI
+#define SI_TIMER_ABI   (-2)  /* timer_create's signal; asm/signal.h may differ */
+#endif
 
 typedef struct {
 	void (*sa_handler)(int);
@@ -56,6 +59,11 @@ typedef struct sighand {
 sighand_t *sighand_alloc(sighand_t *copy_from);   /* refcount 1; NULL src → zeroed */
 sighand_t *sighand_get(sighand_t *sh);            /* refcount++ */
 void       sighand_put(sighand_t *sh);            /* refcount--; frees at 0 */
+
+/* sig's bit in a 64-signal set (sig_pending, sig_mask). Always this: 1UL is 32
+ * bits on a 32-bit kernel, where 1UL << 37 wrapped to bit 5 and kill(38)
+ * arrived as SIGABRT (tests/sigbit_audit.sh rejects the bare shift). */
+#define SIG_BIT(sig) ((uint64_t)1 << ((sig) - 1))
 
 /* Kernel-side siginfo for a queued RT signal. Mirrors the userspace siginfo_t
  * head (si_signo/errno/code) plus the sender's pid/uid and sigval payload at
@@ -409,6 +417,7 @@ void       task_kill_session(struct asess *s);
 /* The calling task as a signal to t names it: its thread group id in t's pid
  * namespace (0 if not visible there) and its real uid in t's user namespace. */
 void       signal_sender(process_t *t, pid_t *pid, uid_t *uid);
+int        task_is_ns_init(process_t *t);   /* nr 1 of its pid namespace */
 /* kill, tgkill, sigqueue: post sig with its siginfo. An RT signal queues it, a
  * standard one keeps it unless the signal is already pending.
  * thread_directed != 0 targets the exact thread `p`; otherwise it is process-

@@ -86,7 +86,7 @@ void arch_rt_sigreturn(arch_context_t *ctx, process_t *p)
 	uint64_t kf = (uint64_t)kframe;
 	ctx->elr      = *(uint64_t *)(kf +   0);
 	ctx->regs[30] = *(uint64_t *)(kf +   8);
-	p->sig_mask   = *(uint64_t *)(kf +  16) & ~((1UL << (SIGKILL - 1)) | (1UL << (SIGSTOP - 1)));
+	p->sig_mask   = *(uint64_t *)(kf +  16) & ~(SIG_BIT(SIGKILL) | SIG_BIT(SIGSTOP));
 	for (int _i = 0; _i <= 18; _i++)
 		ctx->regs[_i] = *(uint64_t *)(kf + 32 + (uint64_t)_i * 8);
 	ctx->regs[29] = *(uint64_t *)(kf + 184);

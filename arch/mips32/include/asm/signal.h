@@ -9,6 +9,22 @@
  * pass as sigsetsize (include/kernel/sigset.h) */
 #define ARCH_SIGSET_BYTES 16
 
+/* siginfo_t on mips o32: si_code before si_errno, the union after three ints
+ * (12 bytes, not 16), pointers and sigval 4 bytes (kernel/signal.c) */
+#define ARCH_SI_CODE_OFF  4
+#define ARCH_SI_ERRNO_OFF 8
+#define ARCH_SI_UNION_OFF 12
+
+/* sigprocmask's how: 1, 2, 3 here (0, 1, 2 generic); a mips SIG_BLOCK read as
+ * the generic SIG_UNBLOCK let every "blocked" signal through */
+#define SIG_BLOCK_ABI   1
+#define SIG_UNBLOCK_ABI 2
+#define SIG_SETMASK_ABI 3
+
+/* si_code for a POSIX timer's signal: -3 here, -2 generic (SI_ASYNCIO and
+ * SI_MESGQ trade places with it) */
+#define SI_TIMER_ABI (-3)
+
 /* Signal numbers as MIPS numbers them (Linux arch/mips uapi signal.h): SIGBUS
  * 10, SIGCHLD 18, SIGSTOP 23... and no SIGSTKFLT */
 #define SIGHUP     1

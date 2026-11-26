@@ -815,7 +815,7 @@ static pid_t thread_publish(process_t *child, process_t *parent, int as_process,
 		child->group_exiting = 1;
 		child->exit_code     = parent->exit_code;
 		child->killed_by_sig = parent->killed_by_sig;
-		child->sig_pending  |= 1UL << (SIGKILL - 1);
+		child->sig_pending  |= SIG_BIT(SIGKILL);
 	}
 	seccomp_fork(child, parent);
 	child->next      = proctab[0]->next;
@@ -1170,7 +1170,7 @@ int oom_victim_pending(void)
 
 process_t *oom_select_victim(long *charged)
 {
-	uint64_t bit = 1UL << (SIGKILL - 1);
+	uint64_t bit = SIG_BIT(SIGKILL);
 	uint64_t f = spin_lock_irq(&sched_lock);
 	process_t *best = NULL;
 	long best_mem = -1;
@@ -1196,7 +1196,7 @@ void oom_kill_victim(process_t *v)
 {
 	if (!v) return;
 	uint64_t f = spin_lock_irq(&sched_lock);
-	v->sig_pending |= (1UL << (SIGKILL - 1));
+	v->sig_pending |= SIG_BIT(SIGKILL);
 	v->oom_victim = 1;
 	if (v->state == PROC_SLEEPING) {
 		v->state = PROC_READY;
@@ -1322,11 +1322,11 @@ static void exit_hangup_session(process_t *p)
 	process_t *hs = proctab[0];
 	for (process_t *t = hs->next; t && t != hs; t = t->next) {
 		if (t->ctty == dead_ctty && t->sid == dead_sid && t != p) {
-			t->sig_pending |= (1UL << (SIGHUP - 1)) | (1UL << (SIGCONT - 1));
-			t->sig_pending &= ~((1UL << (SIGTSTP - 1)) | (1UL << (SIGTTIN - 1)) |
-			                    (1UL << (SIGTTOU - 1)));
-			sig_from_forget(t, (1UL << (SIGTSTP - 1)) | (1UL << (SIGTTIN - 1)) |
-			                   (1UL << (SIGTTOU - 1)));
+			t->sig_pending |= SIG_BIT(SIGHUP) | SIG_BIT(SIGCONT);
+			t->sig_pending &= ~(SIG_BIT(SIGTSTP) | SIG_BIT(SIGTTIN) |
+			                    SIG_BIT(SIGTTOU));
+			sig_from_forget(t, SIG_BIT(SIGTSTP) | SIG_BIT(SIGTTIN) |
+			                   SIG_BIT(SIGTTOU));
 			if (t->job_stopped) { t->job_stopped = 0; t->job_continued = 1; }
 			if (t->state == PROC_SLEEPING) {
 				t->state = PROC_READY;
@@ -1421,7 +1421,7 @@ static void exit_kill_pidns(process_t *p, pid_namespace_t *exit_pidns)
 	exit_pidns->dead = 1;
 	for (process_t *c = proctab[0]->next; c && c != proctab[0]; c = c->next)
 		if (c != p && c->pid_ns == exit_pidns) {
-			c->sig_pending |= (1UL << (SIGKILL - 1));
+			c->sig_pending |= SIG_BIT(SIGKILL);
 			if (c->state == PROC_SLEEPING) {
 				c->state = PROC_READY;
 				if (!c->on_cpu) runqueue_add(c);
@@ -1550,14 +1550,14 @@ void task_exit(void)
 			                  ? cns->reaper : init_proc;
 			c->ppid = reaper ? (pid_t)reaper->pid : 0;
 			if (c->pdeathsig > 0 && c->pdeathsig <= NSIG) {
-				c->sig_pending |= 1UL << (c->pdeathsig - 1);
+				c->sig_pending |= SIG_BIT(c->pdeathsig);
 				if (c->state == PROC_SLEEPING) {
 					c->state = PROC_READY;
 					if (!c->on_cpu) runqueue_add(c);
 				}
 			}
 			if ((c->state == PROC_DEAD || c->state == PROC_ZOMBIE) && reaper)
-				reaper->sig_pending |= (1UL << (SIGCHLD - 1));
+				reaper->sig_pending |= SIG_BIT(SIGCHLD);
 		}
 	}
 

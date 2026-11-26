@@ -24,6 +24,7 @@ int  arch_user_frame_ok(const arch_context_t *tf);
 /* kernel/signal.c's helpers the frames are built with */
 uint64_t sig_frame_sp(process_t *p, unsigned long sa_flags, uint64_t sp);
 void     sig_kill_badframe(process_t *p);
-void     sig_put_siginfo(uint8_t *info, const sigqueue_t *si);
+void     sig_put_siginfo(uint8_t *info, const sigqueue_t *si);   /* the ABI's siginfo_t, 128 bytes */
+void     sig_get_siginfo(sigqueue_t *si, const uint8_t *info);
 
 #endif

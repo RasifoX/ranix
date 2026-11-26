@@ -274,7 +274,7 @@ static long wait_mask_enter(const void *umask)
 	if (sigset_from_user(&m, umask) != 0) return -EFAULT;
 	process_t *p = task_current();
 	p->sig_saved_mask = p->sig_mask;
-	p->sig_mask = m & ~((1UL << (SIGKILL - 1)) | (1UL << (SIGSTOP - 1)));
+	p->sig_mask = m & ~(SIG_BIT(SIGKILL) | SIG_BIT(SIGSTOP));
 	p->sig_mask_saved = 1;
 	return 0;
 }

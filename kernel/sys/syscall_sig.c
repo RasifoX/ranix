@@ -48,12 +48,12 @@ static long sys_rt_sigprocmask(int how, const uint64_t *set, uint64_t *oldset, s
 		if (sigset_from_user(&new_set, set) != 0)
 			return -EFAULT;
 
-		if (how == 0) p->sig_mask |= new_set;        /* SIG_BLOCK */
-		else if (how == 1) p->sig_mask &= ~new_set;  /* SIG_UNBLOCK */
-		else if (how == 2) p->sig_mask = new_set;    /* SIG_SETMASK */
+		if (how == SIG_BLOCK_ABI) p->sig_mask |= new_set;
+		else if (how == SIG_UNBLOCK_ABI) p->sig_mask &= ~new_set;
+		else if (how == SIG_SETMASK_ABI) p->sig_mask = new_set;
 		else return -EINVAL;
 
-		p->sig_mask &= ~((1UL << (SIGKILL - 1)) | (1UL << (SIGSTOP - 1)));  /* unblockable */
+		p->sig_mask &= ~(SIG_BIT(SIGKILL) | SIG_BIT(SIGSTOP));  /* unblockable */
 	}
 	return 0;
 }
@@ -155,7 +155,7 @@ static long sys_rt_sigtimedwait(const uint64_t *uset, void *uinfo, const linux_t
 	if (!sigset_size_ok(sz)) return -EINVAL;   /* 16 on mips: it waited for nothing */
 	uint64_t set;
 	if (sigset_from_user(&set, uset) != 0) return -EFAULT;
-	set &= ~((1UL << (SIGKILL - 1)) | (1UL << (SIGSTOP - 1)));
+	set &= ~(SIG_BIT(SIGKILL) | SIG_BIT(SIGSTOP));
 	uint64_t end = 0;
 	if (uto) {
 		linux_timespec_t k;
@@ -176,16 +176,12 @@ static long sys_rt_sigtimedwait(const uint64_t *uset, void *uinfo, const linux_t
 		p->sig_mask = blocked & ~set;
 		if (sig) {
 			ret = sig;
-			if (uinfo) {
-				int32_t info[32];
-				memset(info, 0, sizeof(info));
-				info[0] = sig;
-				if (have) {
-					info[2] = si.si_code;
-					info[4] = (int32_t)si.si_pid;
-					info[5] = (int32_t)si.si_uid;
-					memcpy(&info[6], &si.si_value, 8);
-				}
+			if (uinfo) {   /* in the ABI's siginfo_t (sig_put_siginfo) */
+				uint8_t info[128];
+				sigqueue_t q = { 0 };
+				q.si_signo = sig;
+				if (have) { q.si_code = si.si_code; q.si_pid = si.si_pid; q.si_uid = si.si_uid; q.si_value = si.si_value; }
+				sig_put_siginfo(info, &q);
 				if (copy_to_user(uinfo, info, sizeof(info)) != 0) ret = -14;
 			}
 			break;
@@ -212,13 +208,24 @@ static int siginfo_forged(int32_t si_code, pid_t tid)
 	return (si_code >= 0 || si_code == SI_TKILL) && tid != task_vpid(task_current());
 }
 
+/* si_code and sigval from a siginfo_t the caller built, in the ABI's layout */
+static int siginfo_from_user(const void *uinfo, int32_t *code, uint64_t *value)
+{
+	uint8_t info[128];
+	if (copy_from_user(info, uinfo, sizeof info) != 0) return -1;
+	sigqueue_t q;
+	sig_get_siginfo(&q, info);
+	*code = q.si_code;
+	*value = q.si_value;
+	return 0;
+}
+
 static long sys_rt_sigqueueinfo(pid_t pid, int sig, const void *uinfo)
 {
 	if (sig <= 0 || sig > NSIG) return -EINVAL;
 	int32_t  si_code = 0;
 	uint64_t si_value = 0;
-	if (copy_from_user(&si_code, (const uint8_t *)uinfo + 8, sizeof(si_code)) != 0) return -EFAULT;
-	if (copy_from_user(&si_value, (const uint8_t *)uinfo + 24, sizeof(si_value)) != 0) return -EFAULT;
+	if (siginfo_from_user(uinfo, &si_code, &si_value)) return -EFAULT;
 	if (siginfo_forged(si_code, pid)) return -EPERM;
 	process_t *p = proc_get_user(pid);
 	if (!p) return -ESRCH;
@@ -238,8 +245,7 @@ static long sys_rt_tgsigqueueinfo(pid_t tgid, pid_t tid, int sig, const void *ui
 	if (tgid <= 0 || tid <= 0 || sig <= 0 || sig > NSIG) return -EINVAL;
 	int32_t  si_code = 0;
 	uint64_t si_value = 0;
-	if (copy_from_user(&si_code, (const uint8_t *)uinfo + 8, sizeof(si_code)) != 0) return -EFAULT;
-	if (copy_from_user(&si_value, (const uint8_t *)uinfo + 24, sizeof(si_value)) != 0) return -EFAULT;
+	if (siginfo_from_user(uinfo, &si_code, &si_value)) return -EFAULT;
 	if (siginfo_forged(si_code, tid)) return -EPERM;
 	process_t *t = proc_get_user(tid);
 	process_t *leader = proc_get_user(tgid);

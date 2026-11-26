@@ -16,6 +16,13 @@
 #endif
 static inline int sigset_size_ok(unsigned long sz) { return sz == ARCH_SIGSET_BYTES; }
 
+/* rt_sigprocmask's how, as the ABI numbers it (asm/signal.h: mips 1-3) */
+#ifndef SIG_BLOCK_ABI
+#define SIG_BLOCK_ABI   0
+#define SIG_UNBLOCK_ABI 1
+#define SIG_SETMASK_ABI 2
+#endif
+
 /* A user sigset_t is an array of the ABI's longs, signal n at bit (n-1) % W of
  * word (n-1) / W. Read as one 64-bit value it is right only where a long is
  * 64 bits or the CPU little-endian; word by word it is right everywhere. The

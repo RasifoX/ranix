@@ -1380,7 +1380,7 @@ static long sys_process_mrelease(int pidfd, unsigned int flags)
 	process_t *t = proc_get((pid_t)(uint64_t)f->inode->priv);
 	fput(f);
 	if (!t) return -ESRCH;
-	long r = (t->sig_pending & (1UL << (SIGKILL - 1))) || t->state == PROC_ZOMBIE || t->state == PROC_DEAD ? 0 : -22;
+	long r = (t->sig_pending & SIG_BIT(SIGKILL)) || t->state == PROC_ZOMBIE || t->state == PROC_DEAD ? 0 : -22;
 	proc_put(t);
 	return r;
 }

@@ -19,7 +19,6 @@
 #define SIGEV_SIGNAL_ 0
 #define SIGEV_NONE_   1
 #define SIGEV_THREAD_ID_ 4
-#define SI_TIMER_     (-2)
 
 typedef struct {
 	int      used, id;
@@ -95,7 +94,7 @@ static void ptimer_thread(void)
 			if (!fire) continue;
 			process_t *p = proc_get(c.tid ? c.tid : c.tgid);
 			if (p && p->tgid == c.tgid)
-				task_signal_info(p, c.sig, SI_TIMER_, (pid_t)c.id, (uid_t)c.overrun,
+				task_signal_info(p, c.sig, SI_TIMER_ABI, (pid_t)c.id, (uid_t)c.overrun,
 				                 c.value, c.tid != 0);
 			proc_put(p);
 		}

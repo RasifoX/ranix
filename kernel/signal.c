@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 #include <kernel/sigframe.h>
+#include <asm/signal.h>
 
 /* ── signal delivery ─────────────────────────────────────────────────────────
  * The kernel side of POSIX signals: posting a signal to a task (task_signal /
@@ -90,8 +91,8 @@ void sigqueue_drop(process_t *p)
 	while (q) { sigqueue_t *n = q->next; kfree(q); q = n; }
 }
 
-#define STOP_SIG_MASK ((1UL << (SIGSTOP - 1)) | (1UL << (SIGTSTP - 1)) | \
-                       (1UL << (SIGTTIN - 1)) | (1UL << (SIGTTOU - 1)))
+#define STOP_SIG_MASK (SIG_BIT(SIGSTOP) | SIG_BIT(SIGTSTP) | \
+                       SIG_BIT(SIGTTIN) | SIG_BIT(SIGTTOU))
 
 /* POSIX: SIGCONT and the stop signals cancel each other when posted. SIGCONT
  * also resumes a job-stopped task immediately so it can run to deliver. Caller
@@ -106,8 +107,8 @@ static void sig_cont_stop_locked(process_t *t, int sig)
 			t->job_continued = 1;
 		}
 	} else if (sig_default_stop(sig)) {
-		t->sig_pending &= ~(1UL << (SIGCONT - 1));
-		sig_from_forget(t, 1UL << (SIGCONT - 1));
+		t->sig_pending &= ~SIG_BIT(SIGCONT);
+		sig_from_forget(t, SIG_BIT(SIGCONT));
 	}
 }
 
@@ -115,7 +116,7 @@ static void sig_cont_stop_locked(process_t *t, int sig)
  * is already pending keeps its first sender. Caller holds sched_lock. */
 static void sig_from_note_locked(process_t *t, int sig, int code, pid_t pid, uid_t uid, uint64_t value)
 {
-	uint64_t bit = 1UL << (sig - 1);
+	uint64_t bit = SIG_BIT(sig);
 	if (sig >= SIGRTMIN || (t->sig_pending & bit)) return;
 	t->sig_from[sig - 1] = (sig_from_t){ code, pid, uid, value };
 	t->sig_from_valid |= (uint32_t)bit;
@@ -125,8 +126,9 @@ static void sig_from_note_locked(process_t *t, int sig, int code, pid_t pid, uid
  * Caller holds sched_lock and is clearing sig's pending bit. */
 static int sig_from_take_locked(process_t *t, int sig, sigqueue_t *si)
 {
-	uint32_t bit = 1U << (sig - 1);
-	if (sig >= SIGRTMIN || !(t->sig_from_valid & bit)) return 0;
+	if (sig >= SIGRTMIN) return 0;
+	uint32_t bit = (uint32_t)SIG_BIT(sig);   /* standard signals: below 32 */
+	if (!(t->sig_from_valid & bit)) return 0;
 	t->sig_from_valid &= ~bit;
 	const sig_from_t *f = &t->sig_from[sig - 1];
 	si->si_signo = sig;
@@ -156,7 +158,7 @@ void sig_post_chld_locked(process_t *t, process_t *c)
 	}
 	sig_from_note_locked(t, SIGCHLD, code, (pid_t)task_pid_nr_ns(c, t->pid_ns), c->uid,
 	                     (uint64_t)(uint32_t)status);
-	t->sig_pending |= 1UL << (SIGCHLD - 1);
+	t->sig_pending |= SIG_BIT(SIGCHLD);
 }
 
 /* signalfd: the sender record of standard signal sig, taken with its pending
@@ -194,7 +196,7 @@ void task_signal(process_t *p, int sig)
 {
 	if (!p || sig <= 0 || sig > NSIG) return;
 	uint64_t f = spin_lock_irq(&sched_lock);
-	p->sig_pending |= (1UL << (sig - 1));
+	p->sig_pending |= SIG_BIT(sig);
 	if (sig == SIGKILL && !p->kill_posted_at) p->kill_posted_at = kernel_ticks ? kernel_ticks : 1;
 	sig_cont_stop_locked(p, sig);
 	sig_wake_locked(p);
@@ -204,7 +206,7 @@ void task_signal(process_t *p, int sig)
 int fatal_signal_pending(process_t *p)
 {
 	if (!p) return 0;
-	if (p->sig_pending & (1UL << (SIGKILL - 1))) return 1;
+	if (p->sig_pending & SIG_BIT(SIGKILL)) return 1;
 	return p->group_exiting || p->exiting;
 }
 
@@ -216,10 +218,29 @@ int kloop_should_stop(void)
 	return fatal_signal_pending(p);
 }
 
+/* Any thread of its pid namespace's nr 1 (the global init, or a container's) */
+int task_is_ns_init(process_t *t)
+{
+	if (!t || !t->pid_ns || t->pid_ns == &init_pid_ns) return t && t->tgid == 1;
+	return t->pid_ns->reaper && t->pid_ns->reaper->tgid == t->tgid;
+}
+
+/* Linux's SIGNAL_UNKILLABLE, the half that needs the sender: SIGKILL and
+ * SIGSTOP reach a namespace's init only from outside it (an ancestor
+ * namespace) or from the kernel. Every other signal its handler leaves at
+ * SIG_DFL is dropped on delivery (init_ignores). Ctrl-C on the modem's
+ * console killed init=/bin/sh and panicked. */
+static int init_refuses_locked(process_t *s, process_t *t, int sig)
+{
+	if ((sig != SIGKILL && sig != SIGSTOP) || !s || !task_is_ns_init(t)) return 0;
+	return task_pid_nr_ns(s, t->pid_ns) != 0;   /* the sender is inside */
+}
+
 int task_signal_info(process_t *p, int sig, int si_code, pid_t si_pid,
                      uid_t si_uid, uint64_t si_value, int thread_directed)
 {
 	if (!p || sig <= 0 || sig > NSIG) return -EINVAL;
+	if (init_refuses_locked(task_current(), p, sig)) return 0;   /* as Linux: no error */
 
 	/* Standard signals coalesce — the bitmask is sufficient and the siginfo is
 	 * synthesized on delivery. Only RT signals queue. */
@@ -245,7 +266,7 @@ int task_signal_info(process_t *p, int sig, int si_code, pid_t si_pid,
 	process_t *target = p;
 	if (!thread_directed) {
 		/* process-directed: pick an eligible thread, mirroring task_signal_group */
-		uint64_t bit = 1UL << (sig - 1);
+		uint64_t bit = SIG_BIT(sig);
 		target = NULL;
 		if (p->state != PROC_DEAD && p->state != PROC_ZOMBIE && !(p->sig_mask & bit))
 			target = p;
@@ -270,7 +291,7 @@ int task_signal_info(process_t *p, int sig, int si_code, pid_t si_pid,
 	}
 	if (q) sigq_append_locked(target, q);
 	sig_from_note_locked(target, sig, si_code, si_pid, si_uid, si_value);
-	target->sig_pending |= (1UL << (sig - 1));
+	target->sig_pending |= SIG_BIT(sig);
 	if (sig == SIGKILL && !target->kill_posted_at) target->kill_posted_at = kernel_ticks ? kernel_ticks : 1;
 	sig_cont_stop_locked(target, sig);
 	sig_wake_locked(target);
@@ -286,7 +307,7 @@ int task_signal_info(process_t *p, int sig, int si_code, pid_t si_pid,
 void task_signal_group(process_t *leader, int sig)
 {
 	if (!leader || sig <= 0 || sig > NSIG) return;
-	uint64_t bit = 1UL << (sig - 1);
+	uint64_t bit = SIG_BIT(sig);
 	uint64_t f = spin_lock_irq(&sched_lock);
 
 	process_t *target = NULL;
@@ -321,7 +342,7 @@ void task_group_exit(process_t *p, int code, int by_sig)
 		t->killed_by_sig = by_sig;
 		if (t->state == PROC_DEAD || t->state == PROC_ZOMBIE) continue;
 		t->group_exiting = 1;
-		t->sig_pending  |= 1UL << (SIGKILL - 1);
+		t->sig_pending  |= SIG_BIT(SIGKILL);
 		sig_wake_locked(t);
 	}
 	spin_unlock_irq(&sched_lock, f);
@@ -332,8 +353,9 @@ void task_signal_pgrp(pid_t pgrp, int sig)
 	uint64_t f = spin_lock_irq(&sched_lock);
 	process_t *sentinel = proctab[0];
 	for (process_t *t = sentinel->next; t && t != sentinel; t = t->next) {
-		if (t->pgrp == pgrp && t->state != PROC_DEAD && t->state != PROC_ZOMBIE) {
-			t->sig_pending |= (1UL << (sig - 1));
+		if (t->pgrp == pgrp && t->state != PROC_DEAD && t->state != PROC_ZOMBIE &&
+		    !init_refuses_locked(task_current(), t, sig)) {
+			t->sig_pending |= SIG_BIT(sig);
 			sig_cont_stop_locked(t, sig);
 			/* wake a blocked member so the signal is actually delivered — Ctrl-C/
 			 * Ctrl-Z to a foreground job stuck in a blocking syscall must fire.
@@ -409,10 +431,10 @@ int task_kill_many(process_t *s, pid_t pgrp, int sig)
 		seen++;
 		if (!signal_may_send(s, t, sig)) continue;
 		sent++;
-		if (sig) {
+		if (sig && !init_refuses_locked(s, t, sig)) {
 			sig_from_note_locked(t, sig, SI_USER, sig_sender_pid(who, t),
 			                     (uid_t)from_kuid(t->user_ns, s->uid), 0);
-			t->sig_pending |= (1UL << (sig - 1));
+			t->sig_pending |= SIG_BIT(sig);
 			sig_cont_stop_locked(t, sig);
 			sig_wake_locked(t);
 		}
@@ -429,7 +451,7 @@ void task_kill_session(struct asess *s)
 	process_t *sentinel = proctab[0];
 	for (process_t *t = sentinel->next; t && t != sentinel; t = t->next) {
 		if (t->asess != s) continue;
-		t->sig_pending |= 1UL << (SIGKILL - 1);
+		t->sig_pending |= SIG_BIT(SIGKILL);
 		sig_wake_locked(t);
 	}
 	spin_unlock_irq(&sched_lock, f);
@@ -456,8 +478,8 @@ static void job_stop_self(int sig)
 	if (par) task_wake(par);
 	proc_wake_waiters(p->ppid);
 	arch_get_cpu_ctx()->wd_where = "sig:stop";
-	while (p->job_stopped && !(p->sig_pending & (1UL << (SIGKILL - 1))))
-		task_sleep_if(p->job_stopped && !(p->sig_pending & (1UL << (SIGKILL - 1))));
+	while (p->job_stopped && !(p->sig_pending & SIG_BIT(SIGKILL)))
+		task_sleep_if(p->job_stopped && !(p->sig_pending & SIG_BIT(SIGKILL)));
 	p->job_stopped = 0;
 }
 
@@ -488,7 +510,7 @@ int tty_jobctl_check(void *tty, vfs_fops_t *tty_fops, pid_t fg_pgrp, int sig)
 	if (!p || p->ctty != tty || p->ctty_fops != tty_fops) return 0;
 	if (fg_pgrp <= 0 || p->pgrp == fg_pgrp) return 0;
 
-	uint64_t bit = 1UL << (sig - 1);
+	uint64_t bit = SIG_BIT(sig);
 	void (*h)(int) = p->sighand->actions[sig - 1].sa_handler;
 	int ignored = ((uintptr_t)h == 1);
 	int blocked = (p->sig_mask & bit) != 0;
@@ -672,10 +694,10 @@ int task_dequeue_signal(process_t *p, uint64_t set, sigqueue_t *si, int *have)
 		sig = __builtin_ctzl(ready) + 1;
 		if (sig >= SIGRTMIN && sig <= SIGRTMAX) {
 			*have = sigq_pop_locked(t, sig, si);
-			if (!sigq_has_locked(t, sig)) t->sig_pending &= ~(1UL << (sig - 1));
+			if (!sigq_has_locked(t, sig)) t->sig_pending &= ~SIG_BIT(sig);
 		} else {
 			*have = sig_from_take_locked(t, sig, si);
-			t->sig_pending &= ~(1UL << (sig - 1));
+			t->sig_pending &= ~SIG_BIT(sig);
 		}
 	}
 	spin_unlock_irq(&sched_lock, f);
@@ -699,7 +721,7 @@ static void fault_siginfo(process_t *p, sigqueue_t *si)
  * sched_lock. */
 static void force_unblock(process_t *p, int sig)
 {
-	uint64_t bit = 1UL << (sig - 1);
+	uint64_t bit = SIG_BIT(sig);
 	sigaction_t *sa = &p->sighand->actions[sig - 1];
 	if ((p->sig_mask & bit) || (uintptr_t)sa->sa_handler == 1) {
 		sa->sa_handler = 0;
@@ -724,14 +746,14 @@ void task_force_seccomp(uint64_t call_addr, int nr, uint32_t arch, int data)
 	p->fault_trap  = 0;
 	p->fault_value = (uint32_t)nr | ((uint64_t)arch << 32);
 	p->fault_errno = data;
-	p->sig_pending |= 1UL << (sig - 1);
+	p->sig_pending |= SIG_BIT(sig);
 	spin_unlock_irq(&sched_lock, f);
 }
 
 void task_force_fault(arch_context_t *tf, int sig, int code, uint64_t addr, uint64_t err, uint64_t trap)
 {
 	process_t *p = task_current();
-	uint64_t bit = 1UL << (sig - 1);
+	uint64_t bit = SIG_BIT(sig);
 	uint64_t f = spin_lock_irq(&sched_lock);
 	force_unblock(p, sig);
 	p->fault_value = 0;
@@ -751,7 +773,7 @@ int task_fault_fatal(int sig)
 {
 	process_t *p = task_current();
 	void (*h)(int) = p->sighand->actions[sig - 1].sa_handler;
-	return (uintptr_t)h <= 1 || (p->sig_mask & (1UL << (sig - 1)));
+	return (uintptr_t)h <= 1 || (p->sig_mask & SIG_BIT(sig));
 }
 
 void signal_dispatch(arch_context_t *tf)
@@ -786,16 +808,44 @@ void sig_kill_badframe(process_t *p)
 	task_exit();
 }
 
-/* siginfo_t's first 32 bytes, the rest zero: signo, errno, code, pid, uid, value. */
+/* siginfo_t as the ABI lays it out (asm/signal.h may move these): signo at 0,
+ * errno and code after it, the union past them. Generic and 64-bit: errno 4,
+ * code 8, union 16 (a long aligns it). mips o32: code 4, errno 8, union 12;
+ * written as the generic one, a handler read si_pid from padding and the pid
+ * as si_uid. */
+#ifndef ARCH_SI_ERRNO_OFF
+#define ARCH_SI_ERRNO_OFF 4
+#define ARCH_SI_CODE_OFF  8
+#define ARCH_SI_UNION_OFF 16
+#endif
+
+/* All 128 bytes, the rest zero. The union holds pid then uid (or, for a fault,
+ * the address's two halves: si_addr on either word size), then sigval as wide
+ * as a pointer (on 32 bits its low word: big-endian put the high one there). */
 void sig_put_siginfo(uint8_t *info, const sigqueue_t *si)
 {
 	memset(info, 0, 128);
-	*(int32_t  *)(info +  0) = si->si_signo;
-	*(int32_t  *)(info +  4) = si->si_errno;
-	*(int32_t  *)(info +  8) = si->si_code;
-	*(int32_t  *)(info + 16) = (int32_t)si->si_pid;
-	*(uint32_t *)(info + 20) = (uint32_t)si->si_uid;
-	*(uint64_t *)(info + 24) = si->si_value;
+	uint8_t *u = info + ARCH_SI_UNION_OFF;
+	*(int32_t  *)(info + 0) = si->si_signo;
+	*(int32_t  *)(info + ARCH_SI_ERRNO_OFF) = si->si_errno;
+	*(int32_t  *)(info + ARCH_SI_CODE_OFF) = si->si_code;
+	*(int32_t  *)(u + 0) = (int32_t)si->si_pid;
+	*(uint32_t *)(u + 4) = (uint32_t)si->si_uid;
+	if (sizeof(void *) == 8) memcpy(u + 8, &si->si_value, 8);
+	else { uint32_t v = (uint32_t)si->si_value; memcpy(u + 8, &v, 4); }
+}
+
+/* The other way, for a siginfo the user hands in (PTRACE_SETSIGINFO) */
+void sig_get_siginfo(sigqueue_t *si, const uint8_t *info)
+{
+	const uint8_t *u = info + ARCH_SI_UNION_OFF;
+	si->si_signo = *(const int32_t *)(info + 0);
+	si->si_errno = *(const int32_t *)(info + ARCH_SI_ERRNO_OFF);
+	si->si_code  = *(const int32_t *)(info + ARCH_SI_CODE_OFF);
+	si->si_pid   = (pid_t)*(const int32_t *)(u + 0);
+	si->si_uid   = (uid_t)*(const uint32_t *)(u + 4);
+	if (sizeof(void *) == 8) memcpy(&si->si_value, u + 8, 8);
+	else { uint32_t v; memcpy(&v, u + 8, 4); si->si_value = v; }
 }
 
 /* Take the lowest unblocked pending signal off p and fill *si for it.
@@ -807,7 +857,7 @@ static int sig_take_next(process_t *p, sigqueue_t *si)
 
 	int sig = 0;
 	for (int i = 0; i < NSIG; i++) {
-		if (mask & (1UL << i)) { sig = i + 1; break; }
+		if (mask & SIG_BIT(i + 1)) { sig = i + 1; break; }
 	}
 	if (!sig) return 0;
 
@@ -823,10 +873,10 @@ static int sig_take_next(process_t *p, sigqueue_t *si)
 		/* Keep the pending bit set if more instances of this RT signal remain
 		 * queued, so the next delivery picks them up; otherwise clear it. */
 		if (!sigq_has_locked(p, sig))
-			p->sig_pending &= ~(1UL << (sig - 1));
+			p->sig_pending &= ~SIG_BIT(sig);
 	} else {
 		have_si = sig_from_take_locked(p, sig, si);
-		p->sig_pending &= ~(1UL << (sig - 1));
+		p->sig_pending &= ~SIG_BIT(sig);
 	}
 	spin_unlock_irq(&sched_lock, sigf);
 
@@ -844,8 +894,18 @@ static int sig_take_next(process_t *p, sigqueue_t *si)
 
 /* Everything but running a user handler: stop, continue, ignore or the default
  * action. 1: the signal was dealt with here. */
+/* The other half of SIGNAL_UNKILLABLE: a namespace's init does not die, stop
+ * or dump of a signal it left at SIG_DFL, unless the kernel forced it (a
+ * fault: init's SIGSEGV still ends it, and the system with it). SIGKILL and
+ * SIGSTOP got here only from outside (init_refuses_locked). */
+static int init_ignores(process_t *p, int sig, void (*handler)(int))
+{
+	return !handler && sig != SIGKILL && sig != SIGSTOP && p->fault_sig != sig && task_is_ns_init(p);
+}
+
 static int sig_no_handler(arch_context_t *tf, process_t *p, int sig, void (*handler)(int))
 {
+	if (init_ignores(p, sig, handler)) return 1;
 
 	/* Job-control stop: SIG_DFL for SIGSTOP/TSTP/TTIN/TTOU stops the process.
 	 * SIGSTOP is uncatchable. We sleep here on the user-return path; SIGCONT (or
@@ -937,7 +997,7 @@ static void signal_dispatch_one(arch_context_t *tf)
 	/* Block this signal during handler execution; save old mask for restore */
 	uint64_t old_mask = p->sig_mask_saved ? p->sig_saved_mask : p->sig_mask;
 	p->sig_mask_saved = 0;
-	if (!(sa->sa_flags & SA_NODEFER)) p->sig_mask |= (1UL << (sig - 1));
+	if (!(sa->sa_flags & SA_NODEFER)) p->sig_mask |= SIG_BIT(sig);
 	p->sig_mask |= sa->sa_mask;
 
 	/* Node's SIGTERM handler resets stdio and re-raises: without the reset it runs

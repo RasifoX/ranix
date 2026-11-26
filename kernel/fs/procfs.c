@@ -382,8 +382,8 @@ static int fill_proc_status(char *buf, size_t sz, int pid)
 	uint64_t sigign = 0, sigcgt = 0;
 	for (int _i = 0; p->sighand && _i < NSIG; _i++) {
 		void *h = (void *)p->sighand->actions[_i].sa_handler;
-		if ((uintptr_t)h == 1) sigign |= (1UL << _i);
-		else if (h)            sigcgt |= (1UL << _i);
+		if ((uintptr_t)h == 1) sigign |= SIG_BIT(_i + 1);
+		else if (h)            sigcgt |= SIG_BIT(_i + 1);
 	}
 	pb_str(&b, "SigPnd:\t"); pb_hex16(&b, p->sig_pending); pb_char(&b, '\n');
 	pb_str(&b, "SigBlk:\t"); pb_hex16(&b, p->sig_mask);    pb_char(&b, '\n');

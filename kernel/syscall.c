@@ -665,7 +665,7 @@ static void slowsys_exit(long n, long ret, const long *a, int64_t ss_s, int64_t 
 static void syscall_freeze_wait(void)
 {
 	process_t *cur = task_current();
-	while (cgroup_frozen(cur->cgroup) && !(cur->sig_pending & (1UL << (SIGKILL - 1)))) {
+	while (cgroup_frozen(cur->cgroup) && !(cur->sig_pending & SIG_BIT(SIGKILL))) {
 		cur->in_freeze = 1;                            /* proc_wake_frozen ends it */
 		task_sleep_if(cgroup_frozen(cur->cgroup));
 		cur->in_freeze = 0;
