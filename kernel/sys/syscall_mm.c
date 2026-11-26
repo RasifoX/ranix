@@ -544,9 +544,18 @@ out:
  * SYNC, FIXED_NOREPLACE, UNINITIALIZED and the huge page size bits */
 #define MAP_KNOWN_FLAGS 0xFC1FF973u
 
+/* mmap with flags in the generic numbering: what the kernel's own callers use
+ * (mremap). sys_mmap takes the ABI's: mremap passing 0x22 (generic ANONYMOUS|
+ * PRIVATE) through it read, on mips, as a file mapping of fd -1: EBADF. */
+static long mmap_generic(uint64_t addr, size_t len, int prot, int flags, int fd, uint64_t off);
+
 static long sys_mmap(uint64_t addr, size_t len, int prot, int flags, int fd, uint64_t off)
 {
-	flags = arch_mmap_flags(flags);   /* the ABI's numbering to the generic one */
+	return mmap_generic(addr, len, prot, arch_mmap_flags(flags), fd, off);   /* the ABI's numbering to the generic one */
+}
+
+static long mmap_generic(uint64_t addr, size_t len, int prot, int flags, int fd, uint64_t off)
+{
 	if ((off & (PAGE_SIZE - 1)) || (int64_t)off < 0) return -EINVAL;
 	/* Linux looks the file up before any other check (ksys_mmap_pgoff) */
 	if (!(flags & MAP_ANONYMOUS)) {

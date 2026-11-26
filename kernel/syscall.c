@@ -325,6 +325,7 @@ static uint64_t rng_next(void)
 static long sys_brk(uint64_t addr);
 static void drop_old_pages(process_t *p, uint64_t va, uint64_t len);
 static long sys_mmap(uint64_t addr, size_t len, int prot, int flags, int fd, uint64_t off);
+static long mmap_generic(uint64_t addr, size_t len, int prot, int flags, int fd, uint64_t off);
 static long sys_munmap(uint64_t addr, size_t len);
 static long sys_mprotect(uint64_t addr, size_t len, int prot);
 static long sys_madvise(uint64_t addr, size_t len, int advice);

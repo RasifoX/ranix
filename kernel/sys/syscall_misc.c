@@ -373,12 +373,12 @@ static long sys_mremap(uint64_t old_addr, size_t old_size, size_t new_size,
 		if (!v || !(v->flags & VMA_ANON) || (v->flags & VMA_SHARED)) return -ENOMEM;
 		int prot = (v->flags & VMA_READ ? PROT_READ : 0) | (v->flags & VMA_WRITE ? PROT_WRITE : 0) |
 		           (v->flags & VMA_EXEC ? PROT_EXEC : 0);
-		long r = sys_mmap(old_addr + old_size, new_size - old_size, prot,
-		                  0x32 /*MAP_ANON|MAP_PRIVATE|MAP_FIXED*/, -1, 0);
+		long r = mmap_generic(old_addr + old_size, new_size - old_size, prot,
+		                      MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED, -1, 0);
 		return r < 0 ? r : (long)old_addr;
 	}
 	/* growing: allocate new, copy, unmap old */
-	long na = sys_mmap(0, new_size, 3 /*RW*/, 0x22 /*MAP_ANON|MAP_PRIVATE*/, -1, 0);
+	long na = mmap_generic(0, new_size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
 	if (na < 0) return -ENOMEM;
 	/* Through a buffer with fault fixups: the destination is demand-zero, and a
 	 * fault refused by memory.max must not land in a bare kernel copy. */
