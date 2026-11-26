@@ -790,6 +790,7 @@ check "ext2-multi-iso"    "ranix-mnt2-w|ranix-gpt-ok" "$(cat /mnt2/w2.txt 2>/dev
 # 32-bit owners on ext2: the high half lives in the inode's osd2 (Linux), so a
 # uid or gid past 65535 survives a remount (CPython test_posix.test_chown)
 check "c-ext2uid"         "OK"                 "$(timeout 30 /bin/test_ext2uid /dev/nvme0n1 /mnt2 2>&1 | tail -1)"
+check "c-mounttwice"      "OK"                 "$(timeout 30 /bin/test_mounttwice /dev/nvme0n1 /mnt2 2>&1 | tail -1)"
 check "c-ext2rw-1k"       "OK"                 "$(timeout 40 /bin/test_ext2rw /mnt 2>&1 | tail -1)"
 check "c-ext2rw-4k"       "OK"                 "$(timeout 40 /bin/test_ext2rw /mnt2 2>&1 | tail -1)"
 # one cached entry per name: a name made and removed while others look it up is

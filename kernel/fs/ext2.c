@@ -334,6 +334,7 @@ typedef struct ext2_fs {
 	 * it. When both are gone it is sealed (dead), and freed once no path walk
 	 * can still be holding a pointer into it. Under ref_lock. */
 	spinlock_t      ref_lock;
+	uint32_t        sdev;     /* st_dev of the first mount; a second mount of the disk shares it */
 	uint32_t        mounts, opens;
 	int             dead;
 	vfs_deferred_t  gone;
@@ -3277,8 +3278,16 @@ static void ext2_log_start(ext2_fs_t *fs, vfs_mount_t *mnt, uint32_t compat, uin
 	}
 	if (incompat & EXT2_IN_RECOVER) {
 		if (fs->rdonly || !have_log) {
-			/* reads see the state before the crash, consistent but stale */
-			kprintf(KERN_WARN "ext2: journal needs recovery, not replayed\n");
+			/* reads see the state before the crash, consistent but stale. Say
+			 * which filesystem and why: on a laptop booted from a USB stick in
+			 * ranix.safe every other disk is read-only, and an unexplained
+			 * "not replayed" reads like a fault (Nitro, 11-24) */
+			kprintf(KERN_WARN "ext2: %s: journal needs recovery, not replayed: %s; "
+			        "mounted read-only as it was before the last unclean shutdown\n",
+			        fs->bdev->name,
+			        !have_log ? "its log cannot be used here"
+			        : fs->bdev->ro ? "the disk is read-only (ranix.safe writes only the boot disk)"
+			        : "mounted read-only on request");
 			if (!fs->rdonly) { mnt->flags |= MS_RDONLY; fs->rdonly = 1; }
 		} else {
 			if (jrecover(fs) != 0) {
@@ -3312,11 +3321,49 @@ static void ext2_log_start(ext2_fs_t *fs, vfs_mount_t *mnt, uint32_t compat, uin
 	}
 }
 
+/* A second mount of a disk already mounted shows the same filesystem, as on
+ * Linux (one superblock per device): its own root dentry over the shared
+ * inode and block caches. A second instance would read the disk under the
+ * live one's cache, see the live log's recovery flag as a crash, and keep a
+ * stale read-only copy (Nitro, 11-24: the USB's root and home mounted again
+ * by a partition scan, "journal needs recovery, not replayed" for both). */
+static int ext2_mount_shared(vfs_mount_t *mnt, ext2_fs_t *fs)
+{
+	mutex_lock(&fs->lock);
+	ext2_inode_priv_t *root_priv = iget(fs, EXT2_ROOT_INO);
+	mutex_unlock(&fs->lock);
+	vfs_inode_t *root_vi = root_priv ? ext2_vfs_inode(fs, root_priv) : NULL;
+	vfs_dentry_t *root_dentry = root_vi ? vfs_dentry_create(NULL, "/", root_vi) : NULL;
+	if (!root_dentry) {
+		if (root_vi) { ext2_release(root_vi); kfree(root_vi); }
+		ext2_kill_sb(fs);
+		return -1;
+	}
+	mnt->priv    = fs;
+	mnt->kill_sb = ext2_kill_sb;
+	mnt->get_sb  = ext2_get_sb;
+	mnt->busy    = ext2_busy;
+	mnt->root    = root_dentry;
+	mnt->sdev    = fs->sdev;
+	if (fs->rdonly) mnt->flags |= MS_RDONLY;
+	if (fs->bdev->ro) { mnt->flags |= MS_RDONLY; mnt->ro_lock = 1; }
+	kprintf(KERN_DEBUG "ext2: %s mounted already, sharing it\n", fs->bdev->name);
+	return 0;
+}
+
 int ext2_mount(vfs_mount_t *mnt, void *data)
 {
 	static int flushd_up;
 	block_device_t *bdev = data;
 	if (!bdev) return -1;
+
+	ext2_fs_t *live = NULL;
+	uint64_t lf = spin_lock_irq(&ext2_all_spin);
+	for (ext2_fs_t *x = ext2_all; x && !live; x = x->next)
+		if (x->bdev == bdev && !x->dead) live = x;
+	if (live) ext2_get_sb(live);
+	spin_unlock_irq(&ext2_all_spin, lf);
+	if (live) return ext2_mount_shared(mnt, live);
 
 	/* superblock at byte 1024, i.e. LBA 2 for 512-byte sectors */
 	uint8_t *sb_buf = ext2_alloc_page();
@@ -3401,6 +3448,7 @@ int ext2_mount(vfs_mount_t *mnt, void *data)
 	mnt->get_sb  = ext2_get_sb;
 	mnt->busy    = ext2_busy;
 	mnt->root    = root_dentry;
+	fs->sdev     = mnt->sdev;
 	if (bdev->ro) {
 		mnt->flags  |= MS_RDONLY;
 		mnt->ro_lock = 1;
