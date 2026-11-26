@@ -25,6 +25,9 @@
  * SI_MESGQ trade places with it) */
 #define SI_TIMER_ABI (-3)
 
+/* stack_t: ss_sp, ss_size, then ss_flags here (generic: sp, flags, size) */
+#define ARCH_STACK_T_SIZE_FIRST 1
+
 /* Signal numbers as MIPS numbers them (Linux arch/mips uapi signal.h): SIGBUS
  * 10, SIGCHLD 18, SIGSTOP 23... and no SIGSTKFLT */
 #define SIGHUP     1

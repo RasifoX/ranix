@@ -1240,21 +1240,41 @@ static long sys_setpriority(int which, int who, int prio)
 	return r;
 }
 
-static long sys_sigaltstack(const stack_t *uss, stack_t *uoss, uint64_t usp)
+/* stack_t as the ABI lays it out. mips puts ss_size before ss_flags: read as
+ * the generic one, a 64 KB stack's size came out as its flags and every
+ * sigaltstack said ENOMEM on the modem. */
+typedef struct {
+	void   *ss_sp;
+#ifdef ARCH_STACK_T_SIZE_FIRST
+	size_t  ss_size;
+	int     ss_flags;
+#else
+	int     ss_flags;
+	size_t  ss_size;
+#endif
+} abi_stack_t;
+
+static long sys_sigaltstack(const stack_t *uss_, stack_t *uoss_, uint64_t usp)
 {
+	const abi_stack_t *uss = (const abi_stack_t *)uss_;
+	abi_stack_t *uoss = (abi_stack_t *)uoss_;
 	process_t *p = task_current();
 	uint64_t lo = (uint64_t)p->altstack.ss_sp;
 	int on = p->altstack.ss_size && usp >= lo && usp - lo < p->altstack.ss_size;
 	if (uoss) {
-		stack_t o = p->altstack;
+		abi_stack_t o;
+		memset(&o, 0, sizeof o);
+		o.ss_sp = p->altstack.ss_sp;
+		o.ss_size = p->altstack.ss_size;
 		o.ss_flags = on ? SS_ONSTACK : (o.ss_size ? 0 : SS_DISABLE);
-		if (copy_to_user(uoss, &o, sizeof(stack_t)) != 0)
+		if (copy_to_user(uoss, &o, sizeof o) != 0)
 			return -EFAULT;
 	}
 	if (uss) {
-		stack_t ss;
-		if (copy_from_user(&ss, uss, sizeof(stack_t)) != 0)
+		abi_stack_t us;
+		if (copy_from_user(&us, uss, sizeof us) != 0)
 			return -EFAULT;
+		stack_t ss = { .ss_sp = us.ss_sp, .ss_flags = us.ss_flags, .ss_size = us.ss_size };
 		if (on) return -EPERM;   /* cannot swap the stack being run on */
 		if (ss.ss_flags & SS_DISABLE) {
 			p->altstack.ss_flags = SS_DISABLE;
