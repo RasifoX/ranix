@@ -136,3 +136,6 @@ WEAK int termios_from_user(uint8_t *k, const void *u, int two)
 	return copy_from_user(k, u, two ? TERMIOS2_K_SIZE : TERMIOS_K_SIZE) ? -EFAULT : 0;
 }
 WEAK uint32_t arch_ioctl_cmd(uint32_t cmd) { return cmd; }
+
+/* errno values are the generic ones (asm: mips renumbers them) */
+WEAK int arch_errno_value(int e) { return e; }

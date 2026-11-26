@@ -18,11 +18,19 @@ static const unsigned short errno_mips[] = {
 	162, 163, 164, 165, 166, 167, 168
 };
 
+/* An errno value as mips numbers it, wherever it reaches the user: a call's
+ * result, and the ones written as data (SO_ERROR, an io_uring completion,
+ * si_errno). The bound counted bytes, not entries: past 134 it read beyond
+ * the table. */
+int arch_errno_value(int e)
+{
+	return e >= 0 && (unsigned)e < sizeof errno_mips / sizeof errno_mips[0] ? errno_mips[e] : e;
+}
+
 void mips_syscall_ret(arch_context_t *ctx, long v)
 {
 	if ((unsigned long)v >= (unsigned long)-4095L) {
-		unsigned long e = (unsigned long)-v;
-		ctx->regs[2] = e < sizeof errno_mips ? errno_mips[e] : (uint32_t)e;
+		ctx->regs[2] = (uint32_t)arch_errno_value((int)-v);
 		ctx->regs[7] = 1;
 	} else {
 		ctx->regs[2] = (uint32_t)v;

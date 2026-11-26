@@ -4,6 +4,7 @@
  */
 #include <kernel/sigframe.h>
 #include <asm/signal.h>
+#include <kernel/errno.h>
 
 /* ── signal delivery ─────────────────────────────────────────────────────────
  * The kernel side of POSIX signals: posting a signal to a task (task_signal /
@@ -827,7 +828,7 @@ void sig_put_siginfo(uint8_t *info, const sigqueue_t *si)
 	memset(info, 0, 128);
 	uint8_t *u = info + ARCH_SI_UNION_OFF;
 	*(int32_t  *)(info + 0) = si->si_signo;
-	*(int32_t  *)(info + ARCH_SI_ERRNO_OFF) = si->si_errno;
+	*(int32_t  *)(info + ARCH_SI_ERRNO_OFF) = arch_errno_value(si->si_errno);
 	*(int32_t  *)(info + ARCH_SI_CODE_OFF) = si->si_code;
 	*(int32_t  *)(u + 0) = (int32_t)si->si_pid;
 	*(uint32_t *)(u + 4) = (uint32_t)si->si_uid;

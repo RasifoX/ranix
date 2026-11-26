@@ -2739,7 +2739,7 @@ static long sys_getsockopt(int fd, int lv, int opt, void *val, uint32_t *len)
 	if (lv == SO_SOL_SOCKET) {
 		switch (opt) {
 		case SO_TYPE:       out = s->unix_seqpacket ? 5 /* SOCK_SEQPACKET */ : s->type; break;
-		case SO_ERROR:      out = s->so_error; s->so_error = 0;
+		case SO_ERROR:      out = arch_errno_value(s->so_error); s->so_error = 0;
 		                    s->connect_inprog = 0; break;  /* read-and-clear */
 		case SO_ACCEPTCONN: out = (s->tcp_state == TCP_LISTEN); break;
 		case SO_DOMAIN:     out = s->domain; break;

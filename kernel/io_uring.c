@@ -243,7 +243,7 @@ static void cqe_post(io_ring_t *r, uint64_t user_data, int32_t res)
 	if (tail - head >= r->cq_entries) { (*r->cq_overflow)++; return; }
 	struct io_uring_cqe *c = &r->cqes[tail & r->cq_mask];
 	c->user_data = user_data;
-	c->res       = res;
+	c->res       = res < 0 ? -arch_errno_value(-res) : res;   /* a -errno, as the ABI numbers it */
 	c->flags     = 0;
 	__sync_synchronize();      /* fill the CQE before publishing the new tail */
 	*r->cq_tail = tail + 1;
