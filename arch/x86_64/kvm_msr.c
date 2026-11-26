@@ -2,9 +2,9 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
-/* MSRs of a KVM guest: the guest's RDMSR/WRMSR (every one exits: there is no
- * MSR bitmap) and userspace's KVM_GET_MSRS/KVM_SET_MSRS, with the VMCS of the
- * vcpu loaded.
+/* MSRs of a KVM guest: the guest's RDMSR/WRMSR (each exits but FS_BASE,
+ * GS_BASE and KERNEL_GS_BASE, which the MSR bitmap in vmx.c lets through) and
+ * userspace's KVM_GET_MSRS/KVM_SET_MSRS, with the VMCS of the vcpu loaded.
  *
  * Where each lives. The ones VMX switches itself (SYSENTER_*, PAT, DEBUGCTL,
  * EFER, FS/GS base) are VMCS guest fields. The SYSCALL MSRs and
