@@ -5,7 +5,10 @@
 /* core dump: a process killed by SIGSEGV leaves an ELF ET_CORE file. We verify
  * the structure (ELF magic, e_type==ET_CORE, a PT_NOTE + PT_LOAD program
  * headers) and that real memory was dumped — a sentinel written into an mmap'd
- * page is found somewhere in the core's PT_LOAD bodies. */
+ * page is found in the core where its PT_LOAD says that address lies (the page
+ * also holds its own address): the notes' size was once miscounted and every
+ * PT_LOAD pointed 8 bytes off. The core is in the process's own ELF class and
+ * byte order. */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <string.h>
@@ -29,6 +32,7 @@ int main(void)
 		                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 		if (pg == MAP_FAILED) _exit(41);
 		memcpy(pg, SENTINEL, sizeof(SENTINEL));
+		memcpy(pg + 64, &pg, sizeof pg);   /* where the sentinel lives */
 		*(volatile int *)0 = 1;   /* SIGSEGV */
 		_exit(42);
 	}
@@ -49,27 +53,44 @@ int main(void)
 	close(fd);
 
 	if (total < 64 || memcmp(buf, "\177ELF", 4) != 0) { printf("coredump-fail magic\n"); return 0; }
+	/* the process's own class and byte order (ELFCLASS32 MSB on mips o32) */
+	int c64 = buf[4] == 2, want64 = sizeof(void *) == 8;
+	int msb = buf[5] == 2, want_msb = __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__;
+	if (c64 != want64 || msb != want_msb) { printf("coredump-fail class=%d data=%d\n", buf[4], buf[5]); return 0; }
 	unsigned short e_type = *(unsigned short *)(buf + 16);
-	unsigned short e_phnum = *(unsigned short *)(buf + 56);
+	unsigned short e_phnum = *(unsigned short *)(buf + (c64 ? 56 : 44));
 	if (e_type != ET_CORE) { printf("coredump-fail type=%d\n", e_type); return 0; }
 	if (e_phnum < 2) { printf("coredump-fail phnum=%d\n", e_phnum); return 0; }
 
 	/* PT_NOTE (type 4) present among program headers? */
-	unsigned long phoff = *(unsigned long *)(buf + 32);
+	unsigned long phoff = c64 ? *(unsigned long *)(buf + 32) : *(unsigned int *)(buf + 28);
 	int saw_note = 0, saw_load = 0;
 	for (int i = 0; i < e_phnum; i++) {
-		unsigned int *ph = (unsigned int *)(buf + phoff + (long)i * 56);
+		unsigned int *ph = (unsigned int *)(buf + phoff + (long)i * (c64 ? 56 : 32));
 		if (ph[0] == 4) saw_note = 1;
 		if (ph[0] == 1) saw_load = 1;
 	}
 	if (!saw_note || !saw_load) { printf("coredump-fail ph note=%d load=%d\n", saw_note, saw_load); return 0; }
 
 	/* the mmap'd sentinel must appear in the dumped memory */
-	int found = 0;
+	long at = -1;
 	for (long i = 0; i + (long)sizeof(SENTINEL) <= total; i++) {
-		if (buf[i] == 'R' && memcmp(buf + i, SENTINEL, sizeof(SENTINEL)) == 0) { found = 1; break; }
+		if (buf[i] == 'R' && memcmp(buf + i, SENTINEL, sizeof(SENTINEL)) == 0) { at = i; break; }
 	}
-	if (!found) { printf("coredump-fail sentinel total=%ld\n", total); return 0; }
+	if (at < 0) { printf("coredump-fail sentinel total=%ld\n", total); return 0; }
+
+	/* and at the file offset its PT_LOAD gives for its address */
+	unsigned long addr = 0;
+	memcpy(&addr, buf + at + 64, sizeof(void *));
+	long want = -1;
+	for (int i = 0; i < e_phnum; i++) {
+		const char *ph = buf + phoff + (long)i * (c64 ? 56 : 32);
+		unsigned long type = *(const unsigned int *)ph, off, va, fsz;
+		if (c64) { off = *(const unsigned long *)(ph + 8); va = *(const unsigned long *)(ph + 16); fsz = *(const unsigned long *)(ph + 32); }
+		else { off = *(const unsigned int *)(ph + 4); va = *(const unsigned int *)(ph + 8); fsz = *(const unsigned int *)(ph + 16); }
+		if (type == 1 && addr >= va && addr < va + fsz) want = (long)(off + (addr - va));
+	}
+	if (want != at) { printf("coredump-fail sentinel at %ld, its PT_LOAD says %ld\n", at, want); return 0; }
 
 	printf("OK\n");
 	return 0;

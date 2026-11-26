@@ -52,6 +52,7 @@ static inline int arch_memset_fast(void *dst, int c, size_t n) { (void)dst; (voi
 #define ARCH_IOREMAP_BASE  0xC0000000UL            /* kseg2: mapped kernel space */
 
 #define ARCH_CORE_NGREG    45
+#define ARCH_CORE_EFLAGS   0x1000                  /* EF_MIPS_ABI_O32: gdb picks the ABI by it */
 void arch_core_regs(uint64_t *r, const arch_context_t *c);
 
 static inline void arch_trap_undefined(void) { __asm__ volatile(".word 0x0000000d"); }  /* break */

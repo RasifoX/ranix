@@ -36,10 +36,41 @@ int  suid_dumpable;   /* fs.suid_dumpable: 0 (Linux's default) */
 #define ELF_NGREG    ARCH_CORE_NGREG
 
 #define CORE_MAX_BYTES (8u * 1024 * 1024)
-#define PRSTATUS_REG_OFF 112                       /* pr_reg offset in elf_prstatus */
-#define PRSTATUS_SIZE   (PRSTATUS_REG_OFF + ELF_NGREG * 8 + 8)
-#define PRPSINFO_SIZE   136
 
+/* The core is an ELF of the process's own class and byte order: a 32-bit ABI
+ * (mips o32) gets ELFCLASS32 with its longs, its order (big-endian there).
+ * Written as ELF64 LSB, gdb could not read a modem's core at all.
+ * elf_prstatus and elf_prpsinfo in the ABI's longs (L): pr_cursig at 12, pr_pid
+ * after si_* (12), cursig (4) and two sigsets (2L); pr_reg after the four ids
+ * and four timevals (8L); then pr_fpvalid. prpsinfo: pr_flag at L, the ids,
+ * pr_fname, pr_psargs[80]. L 8: 112/336/136, as before; L 4: 72/256/128. */
+#define CORE_L           __SIZEOF_POINTER__
+#define PRSTATUS_PID_OFF (16 + 2 * CORE_L)
+#define PRSTATUS_REG_OFF (32 + 10 * CORE_L)
+#define PRSTATUS_SIZE    ((PRSTATUS_REG_OFF + ELF_NGREG * CORE_L + 4 + CORE_L - 1) / CORE_L * CORE_L)
+#define PRPSINFO_PID_OFF (2 * CORE_L + 8)
+#define PRPSINFO_FNAME_OFF (2 * CORE_L + 24)
+#define PRPSINFO_SIZE    (2 * CORE_L + 120)
+#ifndef ARCH_CORE_EFLAGS
+#define ARCH_CORE_EFLAGS 0
+#endif
+
+#if CORE_L == 4
+#define CORE_CLASS 1   /* ELFCLASS32 */
+typedef uint32_t core_addr_t;
+typedef struct {
+	unsigned char e_ident[16];
+	uint16_t e_type, e_machine;
+	uint32_t e_version, e_entry, e_phoff, e_shoff, e_flags;
+	uint16_t e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx;
+} Elf_Ehdr;
+typedef struct {
+	uint32_t p_type, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_flags, p_align;
+} Elf_Phdr;
+_Static_assert(sizeof(Elf_Ehdr) == 52 && sizeof(Elf_Phdr) == 32, "ELF32 headers");
+#else
+#define CORE_CLASS 2   /* ELFCLASS64 */
+typedef uint64_t core_addr_t;
 typedef struct {
 	unsigned char e_ident[16];
 	uint16_t e_type, e_machine;
@@ -47,12 +78,13 @@ typedef struct {
 	uint64_t e_entry, e_phoff, e_shoff;
 	uint32_t e_flags;
 	uint16_t e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx;
-} Elf64_Ehdr;
-
+} Elf_Ehdr;
 typedef struct {
 	uint32_t p_type, p_flags;
 	uint64_t p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align;
-} Elf64_Phdr;
+} Elf_Phdr;
+_Static_assert(sizeof(Elf_Ehdr) == 64 && sizeof(Elf_Phdr) == 56, "ELF64 headers");
+#endif
 
 static int core_signal(int sig)
 {
@@ -73,7 +105,17 @@ static int core_signal(int sig)
 	}
 }
 
-static void fill_pr_reg(uint64_t *r, arch_context_t *c) { arch_core_regs(r, c); }
+/* pr_reg in the ABI's longs: arch_core_regs fills 64-bit slots */
+static void fill_pr_reg(uint8_t *out, arch_context_t *c)
+{
+	uint64_t r[ELF_NGREG];
+	memset(r, 0, sizeof r);
+	arch_core_regs(r, c);
+	for (int i = 0; i < ELF_NGREG; i++) {
+		core_addr_t v = (core_addr_t)r[i];
+		memcpy(out + i * CORE_L, &v, CORE_L);
+	}
+}
 
 /* write exactly len bytes from kbuf to fd; returns 0 on success */
 static int core_write(int fd, const void *kbuf, size_t len)
@@ -111,21 +153,22 @@ static int core_path(process_t *proc, char *path, size_t size)
 
 /* The NOTE section: NT_PRSTATUS (signal, pid, registers) then NT_PRPSINFO
  * (name, pid), each under the name "CORE". Nonzero on a write error. */
+#define CORE_NOTE_HDR 20   /* namesz, descsz, type, "CORE\0" in 8 */
+
 static int core_write_notes(int fd, process_t *proc, int sig, arch_context_t *tf)
 {
-	uint8_t nb[8 + 4 + 4 + PRSTATUS_SIZE > 8 + 4 + 4 + PRPSINFO_SIZE
-	           ? 8 + 4 + 4 + PRSTATUS_SIZE : 8 + 4 + 4 + PRPSINFO_SIZE];
+	uint8_t nb[CORE_NOTE_HDR + (PRSTATUS_SIZE > PRPSINFO_SIZE ? PRSTATUS_SIZE : PRPSINFO_SIZE)];
 	/* PRSTATUS */
 	memset(nb, 0, sizeof(nb));
 	*(uint32_t *)(nb + 0) = 5;              /* namesz "CORE\0" */
 	*(uint32_t *)(nb + 4) = PRSTATUS_SIZE;  /* descsz */
 	*(uint32_t *)(nb + 8) = NT_PRSTATUS;
 	memcpy(nb + 12, "CORE", 4);             /* name, 8-byte slot (padded) */
-	uint8_t *desc = nb + 20;
+	uint8_t *desc = nb + CORE_NOTE_HDR;
 	*(int16_t *)(desc + 12) = (int16_t)sig; /* pr_cursig */
-	*(int32_t *)(desc + 32) = (int32_t)proc->pid; /* pr_pid */
-	fill_pr_reg((uint64_t *)(desc + PRSTATUS_REG_OFF), tf);
-	if (core_write(fd, nb, 20 + PRSTATUS_SIZE)) return 1;
+	*(int32_t *)(desc + PRSTATUS_PID_OFF) = (int32_t)proc->pid; /* pr_pid */
+	fill_pr_reg(desc + PRSTATUS_REG_OFF, tf);
+	if (core_write(fd, nb, CORE_NOTE_HDR + PRSTATUS_SIZE)) return 1;
 
 	/* PRPSINFO */
 	memset(nb, 0, sizeof(nb));
@@ -133,10 +176,10 @@ static int core_write_notes(int fd, process_t *proc, int sig, arch_context_t *tf
 	*(uint32_t *)(nb + 4) = PRPSINFO_SIZE;
 	*(uint32_t *)(nb + 8) = NT_PRPSINFO;
 	memcpy(nb + 12, "CORE", 4);
-	desc = nb + 20;
-	int nl = 0; while (proc->name[nl] && nl < 15) { desc[40 + nl] = proc->name[nl]; nl++; }
-	*(int32_t *)(desc + 24) = (int32_t)proc->pid; /* pr_pid */
-	if (core_write(fd, nb, 20 + PRPSINFO_SIZE)) return 1;
+	desc = nb + CORE_NOTE_HDR;
+	int nl = 0; while (proc->name[nl] && nl < 15) { desc[PRPSINFO_FNAME_OFF + nl] = proc->name[nl]; nl++; }
+	*(int32_t *)(desc + PRPSINFO_PID_OFF) = (int32_t)proc->pid; /* pr_pid */
+	if (core_write(fd, nb, CORE_NOTE_HDR + PRPSINFO_SIZE)) return 1;
 	return 0;
 }
 
@@ -199,23 +242,29 @@ int coredump(process_t *proc, int sig, arch_context_t *tf)
 	if (fd < 0) return 0;
 
 	int phnum = 1 + nv;  /* PT_NOTE + PT_LOADs */
-	uint64_t phoff = sizeof(Elf64_Ehdr);
-	uint64_t notesz = (8 + 4 + 4 + PRSTATUS_SIZE) + (8 + 4 + 4 + PRPSINFO_SIZE);
-	/* note name "CORE" padded: namesz=5 → 8 bytes; descs padded to 4 (already aligned) */
-	uint64_t data_off = phoff + (uint64_t)phnum * sizeof(Elf64_Phdr);
+	uint64_t phoff = sizeof(Elf_Ehdr);
+	/* each note: namesz, descsz, type (12), the name "CORE\0" padded to 8, the
+	 * desc (sizes already 4-aligned): 20 + desc, as core_write_notes writes. It
+	 * was counted as 16 + desc: the PT_NOTE came out 8 bytes short and every
+	 * PT_LOAD pointed 8 bytes before its memory, so gdb read each address
+	 * from the wrong place. */
+	uint64_t notesz = (CORE_NOTE_HDR + PRSTATUS_SIZE) + (CORE_NOTE_HDR + PRPSINFO_SIZE);
+	uint64_t data_off = phoff + (uint64_t)phnum * sizeof(Elf_Phdr);
 	uint64_t note_off = data_off;
 	uint64_t load_off = note_off + notesz;
 
-	Elf64_Ehdr eh; memset(&eh, 0, sizeof(eh));
+	Elf_Ehdr eh; memset(&eh, 0, sizeof(eh));
 	eh.e_ident[0]=0x7f; eh.e_ident[1]='E'; eh.e_ident[2]='L'; eh.e_ident[3]='F';
-	eh.e_ident[4]=2; /* ELFCLASS64 */ eh.e_ident[5]=1; /* LSB */ eh.e_ident[6]=1;
-	eh.e_type=ET_CORE; eh.e_machine=CORE_EM; eh.e_version=1;
-	eh.e_phoff=phoff; eh.e_ehsize=sizeof(Elf64_Ehdr);
-	eh.e_phentsize=sizeof(Elf64_Phdr); eh.e_phnum=(uint16_t)phnum;
+	eh.e_ident[4]=CORE_CLASS;
+	eh.e_ident[5]=__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__ ? 2 : 1;   /* MSB : LSB */
+	eh.e_ident[6]=1;
+	eh.e_type=ET_CORE; eh.e_machine=CORE_EM; eh.e_version=1; eh.e_flags=ARCH_CORE_EFLAGS;
+	eh.e_phoff=phoff; eh.e_ehsize=sizeof(Elf_Ehdr);
+	eh.e_phentsize=sizeof(Elf_Phdr); eh.e_phnum=(uint16_t)phnum;
 	if (core_write(fd, &eh, sizeof(eh))) goto done;
 
 	/* PT_NOTE phdr */
-	Elf64_Phdr ph; memset(&ph, 0, sizeof(ph));
+	Elf_Phdr ph; memset(&ph, 0, sizeof(ph));
 	ph.p_type=PT_NOTE; ph.p_offset=note_off; ph.p_filesz=notesz; ph.p_align=4;
 	if (core_write(fd, &ph, sizeof(ph))) goto done;
 
