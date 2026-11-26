@@ -20,6 +20,7 @@
 #define ARCH_USER_STACK_TOP   0x7FFF0000UL
 #define ARCH_USER_STACK_PAGES 64
 #define ARCH_USER_MMAP_BASE   0x40000000UL
+#define ARCH_USER_MMAP_END    0x7E000000UL   /* kernel-chosen maps end here: 32 MB under the stack top for it to grow */
 #define ARCH_USER_VA_END      0x80000000UL   /* kuseg */
 
 /* EntryLo bits (R4K TLB): PFN << 6 | cache attribute << 3 | D | V | G */

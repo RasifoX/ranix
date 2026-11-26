@@ -273,6 +273,8 @@ static long mmap_huge_1g(process_t *p, uint64_t addr, size_t len, int prot, int 
 /* MAP_HUGETLB: back the region with 2 MB blocks. Both length and address
  * round to the huge-page boundary; pages are populated eagerly so there is
  * no demand-fault path to teach about blocks. */
+static uint64_t mmap_window_end(void);
+
 static long mmap_huge_2m(process_t *p, uint64_t addr, size_t len, int prot, int flags, uint32_t vmflags)
 {
 	if (len > (size_t)-1 - (HUGE_PAGE_SIZE - 1)) return -ENOMEM;   /* rounding would wrap */
@@ -280,7 +282,7 @@ static long mmap_huge_2m(process_t *p, uint64_t addr, size_t len, int prot, int 
 	uint64_t va;
 	if ((flags & MAP_FIXED) && addr) va = addr & HUGE_PAGE_MASK;
 	else {
-		uint64_t ceil = HUGE1G_VA_BASE;   /* mmap window ends below the 1 GB-hugepage window, itself below the stack */
+		uint64_t ceil = mmap_window_end();   /* below the 1 GB-hugepage window, itself below the stack */
 		uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
 		uint64_t next = (p->vm->mmap_next + HUGE_PAGE_SIZE - 1) & HUGE_PAGE_MASK;
 		if (next + len > ceil || next + len < next) { spin_unlock_irq(&p->vm->fault_lock, cf); return -ENOMEM; }   /* over window / wrap */
@@ -326,6 +328,69 @@ static long mmap_pick_va32(process_t *p, size_t len, uint64_t cmask, uint64_t of
  * every task maps a file page where the kernel caches it (pmm_alloc_colour);
  * a shared one placed elsewhere by MAP_FIXED is refused there. 0, -EINVAL, or
  * -ENOMEM: no room. */
+/* Where kernel-chosen mappings end: below the 1 GB-hugepage window where there
+ * is one, else the arch's own end (asm/mmu.h ARCH_USER_MMAP_END: mips keeps
+ * room under its stack at 0x7fff0000; 252 GB meant nothing in 2 GB). */
+static uint64_t mmap_window_end(void)
+{
+#ifdef ARCH_USER_MMAP_END
+	return ARCH_USER_MMAP_END;
+#else
+	return HUGE1G_VA_BASE;
+#endif
+}
+
+/* A page or a swapped-out page at a. Caller holds fault_lock, which
+ * swap_pte_at takes itself: called from here it deadlocked the modem. */
+static int page_in_use_locked(process_t *p, uint64_t a)
+{
+	if (arch_vm_get_paddr(p->vm->root, a)) return 1;
+	uint64_t *pte = arch_pte_find(p->vm, a);
+	return pte && swp_pte_is(*pte);
+}
+
+/* The VMA holding a, or NULL. Caller holds fault_lock. */
+static vma_t *vma_at_locked(process_t *p, uint64_t a)
+{
+	for (vma_t *v = p->vm->vmas; v; v = v->next)
+		if (v->size && a >= v->vaddr && a < v->vaddr + v->size) return v;
+	return NULL;
+}
+
+/* A free len-byte range for a kernel-chosen mapping, va == off modulo the
+ * colour mask. The cursor moves up past each mapping; when it reaches the end
+ * of the window the first hole from the bottom is taken. The cursor alone
+ * never reused what munmap gave back, so on mips (2 GB of user space) a loop
+ * of 16 MB mmap/munmap pairs walked past 0x80000000 into kernel space and
+ * faulted there. Free means no VMA and no page (the heap has no VMA). The
+ * search is one pass up the window: a VMA is jumped whole, a page in use moves
+ * the start past it, and no page is looked at twice (restarting the check at
+ * every conflict held fault_lock, IRQs off, long enough for the modem's
+ * watchdog). Caller holds fault_lock. 0, or -ENOMEM. */
+static long vm_pick_area_locked(process_t *p, size_t len, uint64_t cmask, uint64_t off, uint64_t *vap)
+{
+	uint64_t ceil = mmap_window_end();
+	uint64_t va = p->vm->mmap_next + ((off - p->vm->mmap_next) & cmask);
+	if (va >= p->vm->mmap_next && va + len >= va && va + len <= ceil) {
+		*vap = va; p->vm->mmap_next = va + len;
+		return 0;
+	}
+	uint64_t c = ARCH_USER_MMAP_BASE;
+	c += (off - c) & cmask;
+	for (uint64_t a = c; ; ) {
+		if (c + len < c || c + len > ceil) return -ENOMEM;
+		if (a >= c + len) { *vap = c; return 0; }   /* [c, c+len) all free */
+		vma_t *v = vma_at_locked(p, a);
+		uint64_t past;
+		if (v) past = v->vaddr + v->size;
+		else if (page_in_use_locked(p, a)) past = a + PAGE_SIZE;
+		else { a += PAGE_SIZE; continue; }
+		c = (past + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+		c += (off - c) & cmask;
+		a = c;
+	}
+}
+
 static long mmap_pick_va(process_t *p, uint64_t addr, size_t len, int flags, uint64_t off, uint64_t *vap)
 {
 	uint64_t cmask = (uint64_t)(pmm_colours() - 1) << PAGE_SHIFT;
@@ -339,21 +404,13 @@ static long mmap_pick_va(process_t *p, uint64_t addr, size_t len, int flags, uin
 #ifdef ARCH_MMAP32_END
 	if (flags & MAP_32BIT) return mmap_pick_va32(p, len, cmask, off, vap);
 #endif
-	/* The bump cursor lives on the (thread-shared) address space; bump it
-	 * under fault_lock so two threads mmap'ing at once get distinct ranges
-	 * instead of the same VA. The window ends below the 1 GB-hugepage window
-	 * (itself below the stack); refuse a VA that would overrun it (Linux
-	 * returns ENOMEM when no region fits) rather than colliding. */
-	uint64_t ceil = HUGE1G_VA_BASE;
+	/* The cursor lives on the (thread-shared) address space; pick under
+	 * fault_lock so two threads mmap'ing at once get distinct ranges. No room
+	 * in the window is ENOMEM, as on Linux (vm_pick_area_locked). */
 	uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
-	uint64_t va = p->vm->mmap_next + ((off - p->vm->mmap_next) & cmask);
-	if (va + len > ceil || va + len < va || va < p->vm->mmap_next) {
-		spin_unlock_irq(&p->vm->fault_lock, cf);
-		return -ENOMEM;
-	}
-	*vap = va; p->vm->mmap_next = va + len;
+	long r = vm_pick_area_locked(p, len, cmask, off, vap);
 	spin_unlock_irq(&p->vm->fault_lock, cf);
-	return 0;
+	return r;
 }
 
 /* Anonymous memory at va. */

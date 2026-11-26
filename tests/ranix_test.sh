@@ -698,6 +698,7 @@ rm -f /tmp/c-wakepreempt.out /tmp/c-schedfair.out
 check "c-rtwake"       "OK"  "$(timeout 60 /bin/test_rtwake 2>&1 | tail -1)"
 check "c-bigmmap"    "OK"  "$(timeout 20 /bin/test_bigmmap 2>/dev/null)"
 check "c-mremap"     "OK"  "$(timeout 10 /bin/test_mremap 2>/dev/null | tail -1)"
+check "c-mmapchurn"  "OK"  "$(timeout 20 /bin/test_mmapchurn 2>/dev/null | tail -1)"
 check "c-faultrace"  "OK"  "$(timeout 120 /bin/test_faultrace 2>/dev/null | tail -1)"
 check "c-iouring"    "OK"  "$(timeout 8 /bin/test_iouring 2>/dev/null)"
 check "c-oom"        "OK"  "$(timeout 90 /bin/test_oom 2>/dev/null)"

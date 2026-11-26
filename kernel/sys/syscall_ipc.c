@@ -164,6 +164,8 @@ static long sys_shmget(key_t key, size_t size, int shmflg)
     return id;
 }
 
+static long vm_pick_area_locked(process_t *p, size_t len, uint64_t cmask, uint64_t off, uint64_t *vap);   /* syscall_mm.c */
+
 static long sys_shmat(int shmid, const void *shmaddr, int shmflg)
 {
     int rdonly = (shmflg & 010000 /* SHM_RDONLY */) != 0;
@@ -196,13 +198,16 @@ static long sys_shmat(int shmid, const void *shmaddr, int shmflg)
 
     if (va) drop_old_pages(p, va, size);
     if (!va) {
-        /* kernel picks address; the bump cursor is shared by all threads */
+        /* kernel picks address, where mmap would (holes reused: syscall_mm.c) */
         uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
-        va = p->vm->mmap_next;
-        if (!va) va = 0x50000000ULL;
-        va += (colour - va) & cmask;
-        p->vm->mmap_next = va + size + PAGE_SIZE;
+        long pr = vm_pick_area_locked(p, size, cmask, colour, &va);
         spin_unlock_irq(&p->vm->fault_lock, cf);
+        if (pr) {   /* no room: give back the count taken above, as shmdt would */
+            uint64_t fl = spin_lock_irq(&shm_lock);
+            seg->refs--;
+            spin_unlock_irq(&shm_lock, fl);
+            return pr;
+        }
     }
 
     /* map physical pages of kaddr into user VA; each mapping holds its pages,
