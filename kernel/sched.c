@@ -1114,14 +1114,11 @@ void schedule(void)
 			kprintf(KERN_ERR "sched: pid %d (%s) leaves the CPU holding a spinlock\n",
 			        (int)me->pid, me->name);
 			spin_dump_held();
-			uint64_t *fp = (uint64_t *)__builtin_frame_address(0);
-			for (int k = 0; k < 12 && fp && (uint64_t)fp >= ARCH_KERNEL_VA_MIN && !((uint64_t)fp & (sizeof(void *) - 1)); k++) {
-				uint64_t ret = fp[1], off = 0;
+			uintptr_t fp = (uintptr_t)__builtin_frame_address(0), ret;
+			for (int k = 0; k < 12 && arch_frame_step(&fp, &ret); k++) {
+				uint64_t off = 0;
 				const char *sy = ksym_lookup(ret, &off);
 				kprintf(KERN_ERR "  %s+0x%lx\n", sy ? sy : "?", (unsigned long)off);
-				uint64_t *nx = (uint64_t *)fp[0];
-				if (nx <= fp) break;
-				fp = nx;
 			}
 		}
 	}

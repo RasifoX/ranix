@@ -97,6 +97,15 @@ void arch_save_tls(struct process *p);
 void arch_restore_tls(struct process *p);
 void arch_reset_tls(struct process *p);   /* exec: no TLS base in the new image */
 
+/* One step up a chain of frame pointers: *fp, a frame, becomes its caller's and
+ * *ret the address it returns to. 0 where the chain ends, or where the arch
+ * keeps none (mips: the saved ra sits wherever each function put it). Every
+ * step is checked (pointer-aligned, in kernel space, growing toward the stack
+ * base, within 64 KB), so a stale or foreign frame stops the walk instead of
+ * faulting it. kernel/optional.c: [fp] the caller's frame, [fp + 1] the return
+ * address, in pointer-sized words (x86_64, aarch64). */
+int arch_frame_step(uintptr_t *fp, uintptr_t *ret);
+
 /* monotonic ns from the arch's clock source; 0 when it has none (the tick then) */
 uint64_t arch_mono_ns(void);
 

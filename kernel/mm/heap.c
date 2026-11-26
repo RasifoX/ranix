@@ -184,14 +184,15 @@ uint64_t heap_bad_frees;   /* /proc/vmstat kfree_bad: the suite fails on any */
 static void caller_frames(void *fp, void **by1, void **by2)
 {
     *by1 = *by2 = NULL;
-    uint64_t *f = (uint64_t *)fp;                      /* kfree's frame */
-    for (int depth = 0; depth < 3; depth++) {
-        if (!f || ((uintptr_t)f & (sizeof(void *) - 1)) || (uint64_t)f < ARCH_KERNEL_VA_MIN) return;
-        uint64_t *up = (uint64_t *)f[0];
-        if (!up || up <= f || (uint64_t)up - (uint64_t)f > 65536) return;   /* stacks grow down */
-        if (depth == 1) *by1 = (void *)up[1];
-        if (depth == 2) *by2 = (void *)up[1];
-        f = up;
+    /* through arch_frame_step: walked here as 64-bit words, mips32 made a frame
+     * pointer of two words and loaded from an odd address (an address-error
+     * panic in kfree, from the modem's rescue channel) */
+    uintptr_t f = (uintptr_t)fp, ret;                   /* kfree's frame */
+    /* step k leaves the return address the k-th frame up holds: the two
+     * recorded are those of the 3rd and 4th, as before */
+    for (int step = 1; step <= 4 && arch_frame_step(&f, &ret); step++) {
+        if (step == 3) *by1 = (void *)ret;
+        if (step == 4) *by2 = (void *)ret;
     }
 }
 

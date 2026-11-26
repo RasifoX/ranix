@@ -469,14 +469,9 @@ static void panic_call_trace(uint64_t pc, uint64_t fp)
 {
     kprintf("  call trace\n");
     panic_sym(pc);
-    for (int i = 0; i < 24 && fp >= ARCH_KERNEL_VA_MIN && (fp & 7) == 0; i++) {
-        uint64_t next = ((uint64_t *)fp)[0];
-        uint64_t ret  = ((uint64_t *)fp)[1];
-        if (!ret) break;
+    uintptr_t f = (uintptr_t)fp, ret;   /* arch_frame_step: checked steps, none on mips */
+    for (int i = 0; i < 24 && arch_frame_step(&f, &ret) && ret; i++)
         panic_sym(ret);
-        if (next <= fp) break;       /* frames must grow toward the stack base */
-        fp = next;
-    }
 }
 
 /* Branded panic screen — plain ASCII, no color and no timestamps, so it reads

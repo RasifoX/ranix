@@ -67,6 +67,18 @@ WEAK void arch_sync_icache_page(uint64_t pa, uint64_t uva)
 	arch_sync_icache((uintptr_t)PHYS_TO_VIRT(pa), PAGE_SIZE);
 }
 
+WEAK int arch_frame_step(uintptr_t *fp, uintptr_t *ret)
+{
+    uintptr_t f = *fp;
+    if (!f || (f & (sizeof(void *) - 1)) || (uint64_t)f < ARCH_KERNEL_VA_MIN) return 0;
+    uintptr_t up = ((uintptr_t *)f)[0];
+    uintptr_t ra = ((uintptr_t *)f)[1];
+    if (!up || (up & (sizeof(void *) - 1)) || up <= f || up - f > 65536) return 0;
+    *fp = up;
+    *ret = ra;
+    return 1;
+}
+
 /* no hardware watchdog timer (include/kernel/watchdog.h) */
 WEAK const wdog_hw_t *board_watchdog(int asked) { (void)asked; return NULL; }
 WEAK uint64_t arch_wdog_ns(void) { return arch_mono_ns(); }

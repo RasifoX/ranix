@@ -297,3 +297,7 @@ void arch_cpuinfo(arch_text_t *t, int cpu)
 	t->u64(t->c, mips_count_hz * 2 / 1000000);
 	t->str(t->c, ".00\nisa\t\t\t: mips1 mips2 mips32r1\n\n");
 }
+
+/* No frame chain to follow: gcc's mips frames keep $ra and $fp wherever each
+ * function's prologue put them (include/kernel/hal.h) */
+int arch_frame_step(uintptr_t *fp, uintptr_t *ret) { (void)fp; (void)ret; return 0; }
