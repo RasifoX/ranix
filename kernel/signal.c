@@ -691,7 +691,7 @@ int task_dequeue_signal(process_t *p, uint64_t set, sigqueue_t *si, int *have)
 			if (c->tgid == p->tgid && (c->sig_pending & set)) { t = c; break; }
 	uint64_t ready = t->sig_pending & set;
 	if (ready) {
-		sig = __builtin_ctzl(ready) + 1;
+		sig = __builtin_ctzll(ready) + 1;   /* ll: a long is 32 bits on mips; ctzl gave 33 for 37 */
 		if (sig >= SIGRTMIN && sig <= SIGRTMAX) {
 			*have = sigq_pop_locked(t, sig, si);
 			if (!sigq_has_locked(t, sig)) t->sig_pending &= ~SIG_BIT(sig);
