@@ -1598,15 +1598,16 @@ static long exec_resolve_shebang(process_t *p, char **kpathp, char **pre, int *p
 	return 0;
 }
 
-/* Stage argv/envp into kernel memory before the VM switch: pre[] (consumed
- * here, freed on every path) then the caller's argv, skipping its argv[0] when
- * a #! prefix replaces it. On failure nothing is left allocated in *a. */
-static long exec_stage_args(exec_args_t *a, char **pre, int shebang_n,
-                            char * const argv[], char * const envp[])
+/* One try at staging into cap bytes of strings: pre[] then the caller's argv,
+ * skipping its argv[0] when a #! prefix replaces it, then envp. -E2BIG when
+ * they do not fit. On failure nothing is left allocated in *a; pre[] stays the
+ * caller's. */
+static long exec_stage_try(exec_args_t *a, char **pre, int shebang_n,
+                           char * const argv[], char * const envp[], int cap)
 {
 	memset(a, 0, sizeof(*a));
-	a->kstrs = kmalloc(ARG_STR_MAX);
-	if (!a->kstrs) { for (int k=0;k<shebang_n;k++) kfree(pre[k]); return -ENOMEM; }
+	a->kstrs = kmalloc((size_t)cap);
+	if (!a->kstrs) return -ENOMEM;
 
 	/* count args/env (bounded so an unterminated user array can't loop forever) */
 	int max_ptrs = (int)(ARG_WIN_BYTES / sizeof(uint64_t));
@@ -1614,17 +1615,14 @@ static long exec_stage_args(exec_args_t *a, char **pre, int shebang_n,
 	int user_skip = shebang_n ? 1 : 0;
 	long user_argc = exec_count_uvec(argv, max_ptrs);
 	long ucount_env = exec_count_uvec(envp, max_ptrs);
-	if (user_argc < 0 || ucount_env < 0) {
-		for (int k=0;k<shebang_n;k++) kfree(pre[k]);
-		exec_args_free(a); return -EFAULT;
-	}
+	if (user_argc < 0 || ucount_env < 0) { exec_args_free(a); return -EFAULT; }
 	int user_start = (user_skip && user_argc > 0) ? 1 : 0;
 	int argc = shebang_n + ((int)user_argc - user_start);
 	int envc = (int)ucount_env;
 
 	a->kargv = kmalloc((size_t)(argc + 1) * sizeof(char *));
 	a->kenvp = kmalloc((size_t)(envc + 1) * sizeof(char *));
-	if (!a->kargv || !a->kenvp) { for (int k=0;k<shebang_n;k++) kfree(pre[k]); exec_args_free(a); return -ENOMEM; }
+	if (!a->kargv || !a->kenvp) { exec_args_free(a); return -ENOMEM; }
 
 	char *kstrs = a->kstrs;
 	int koff = 0;
@@ -1635,7 +1633,7 @@ static long exec_stage_args(exec_args_t *a, char **pre, int shebang_n,
 		long sr = -7;
 		if (i < shebang_n) {
 			int n = strlen(pre[i]);
-			if (koff + n + 1 <= ARG_STR_MAX) {
+			if (koff + n + 1 <= cap) {
 				memcpy(kstrs + koff, pre[i], (size_t)n + 1);
 				koff += n + 1;
 				sr = 0;
@@ -1643,15 +1641,11 @@ static long exec_stage_args(exec_args_t *a, char **pre, int shebang_n,
 		} else {
 			char *s = NULL;
 			sr = get_user(s, &argv[user_start + (i - shebang_n)]) != 0 || !s ? -14
-			   : exec_stage_ustr(kstrs, &koff, ARG_STR_MAX, s);
+			   : exec_stage_ustr(kstrs, &koff, cap, s);
 		}
-		if (sr) {
-			for (int k=0;k<shebang_n;k++) kfree(pre[k]);
-			exec_args_free(a); return sr;
-		}
+		if (sr) { exec_args_free(a); return sr; }
 		a->kargv[i] = kstrs + at;
 	}
-	for (int k = 0; k < shebang_n; k++) kfree(pre[k]);
 	/* kstrs[0..koff) now holds the argv strings, each NUL-terminated and
 	 * contiguous — exactly the /proc/<pid>/cmdline layout. Capture before envp
 	 * strings get appended below. */
@@ -1660,7 +1654,7 @@ static long exec_stage_args(exec_args_t *a, char **pre, int shebang_n,
 		int at = koff;
 		char *s = NULL;
 		long sr = get_user(s, &envp[e]) != 0 || !s ? -14
-		        : exec_stage_ustr(kstrs, &koff, ARG_STR_MAX, s);
+		        : exec_stage_ustr(kstrs, &koff, cap, s);
 		if (sr) { exec_args_free(a); return sr; }
 		a->kenvp[e] = kstrs + at;
 	}
@@ -1668,6 +1662,23 @@ static long exec_stage_args(exec_args_t *a, char **pre, int shebang_n,
 	a->envc = envc;
 	a->koff = koff;
 	return 0;
+}
+
+/* Stage argv/envp into kernel memory before the VM switch, pre[] consumed. The
+ * strings take what they need, from a page up to ARG_STR_MAX: one 128 KB block
+ * per exec failed on a modem whose 57 MB were in pieces, and then no program
+ * started at all (busybox: Out of memory). */
+static long exec_stage_args(exec_args_t *a, char **pre, int shebang_n,
+                            char * const argv[], char * const envp[])
+{
+	long r;
+	for (int cap = PAGE_SIZE; ; cap *= 2) {
+		if (cap > ARG_STR_MAX) cap = ARG_STR_MAX;
+		r = exec_stage_try(a, pre, shebang_n, argv, envp, cap);
+		if (r != -E2BIG || cap == ARG_STR_MAX) break;
+	}
+	for (int k = 0; k < shebang_n; k++) kfree(pre[k]);
+	return r;
 }
 
 /* The new image's effective ids. no_new_privs (and a still-traced task)
@@ -2063,6 +2074,20 @@ static void exec_copy_stack(const uint64_t argpg[ARG_WIN_PAGES], const uint8_t *
 	}
 }
 
+/* The stack image: only the top pages of the arg window the stack reaches,
+ * zeroed, not all 256 KB of it in one block (a fragmented 57 MB modem had none).
+ * *kwin is where the window would start, so KB() and exec_copy_stack address
+ * the pages it holds. NULL with no memory. */
+static uint8_t *exec_stack_buf(int top, uint8_t **kwin)
+{
+	size_t len = (size_t)top * PAGE_SIZE;
+	uint8_t *b = kmalloc(len);
+	if (!b) return NULL;
+	memset(b, 0, len);
+	*kwin = b - (ARG_WIN_BYTES - len);
+	return b;
+}
+
 /* kpath: a kmalloc'd PATH_MAX kernel buffer, consumed. argv and envp are user. */
 static long do_execve(char *kpath, char * const argv[], char * const envp[])
 {
@@ -2155,23 +2180,23 @@ static long do_execve(char *kpath, char * const argv[], char * const envp[])
 
 	uint64_t *uargv = kmalloc((size_t)(a.argc + 1) * sizeof(uint64_t));
 	uint64_t *uenvp = kmalloc((size_t)(a.envc + 1) * sizeof(uint64_t));
-	uint8_t  *kbuf  = kmalloc(ARG_WIN_BYTES);
+	uint8_t  *kwin  = NULL, *kbuf = exec_stack_buf(top, &kwin);
 	if (!uargv || !uenvp || !kbuf) {
 		kfree(uargv); kfree(uenvp); kfree(kbuf); EXEC_STAGE_FREE(); return -ENOMEM;
 	}
-	memset(kbuf, 0, ARG_WIN_BYTES);
 
 	exec_switch_vm(p, new_vm, &ei, &en, secure_exec);
 
-	uint64_t sp = exec_fill_stack(p, kbuf, uargv, uenvp, &a, kpath, &ei, &en,
+	uint64_t sp = exec_fill_stack(p, kwin, uargv, uenvp, &a, kpath, &ei, &en,
 	                              no_aslr, secure_exec);
+	BUG_ON(sp < ARG_BASE + ARG_WIN_BYTES - (uint64_t)top * PAGE_SIZE);   /* need was short */
 
 	/* publish the staged stack into the new address space via the pages' kernel
 	 * direct-map address — no user-VA stores, so a nested trap can't land them in
 	 * the wrong page. Only the pages actually written ([sp, top)) need copying. */
 	int first_pg = (int)((sp - ARG_BASE) / PAGE_SIZE);
 	if (first_pg < 0) first_pg = 0;
-	exec_copy_stack(argpg, kbuf, first_pg);
+	exec_copy_stack(argpg, kwin, first_pg);
 	kfree(kbuf);
 	kfree(uargv);
 	kfree(uenvp);

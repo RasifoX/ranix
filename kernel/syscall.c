@@ -19,6 +19,7 @@
 #include <kernel/kprintf.h>
 #include <kernel/mm/buddy.h>
 #include <kernel/mm/pmm.h>
+#include <kernel/bug.h>
 #include <kernel/mm/heap.h>
 #include <kernel/mm/mmu.h>
 #include <kernel/mm/vm.h>
