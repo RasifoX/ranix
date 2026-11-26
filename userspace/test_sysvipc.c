@@ -105,7 +105,11 @@ static void msg_tests(void)
 	CHECK(as_nobody(nb_msgget, &key) == EACCES, "msgget as nobody on 0600: not EACCES");
 	CHECK(as_nobody(nb_msgstat, &id) == EACCES, "msgctl IPC_STAT as nobody: not EACCES");
 	CHECK(as_nobody(nb_msgset, &id) == EPERM, "msgctl IPC_SET as nobody: not EPERM");
-	CHECK(msgctl(id, IPC_STAT, (struct msqid_ds *)-1) < 0 && errno == EFAULT, "IPC_STAT bad buf: not EFAULT");
+	/* where libc has a 64-bit time_t over 32-bit longs (musl on mips o32, i386)
+	 * it stats into its own buffer and copies after: the bad pointer is libc's
+	 * to fault on, not the kernel's to refuse */
+	if (!(sizeof(time_t) == 8 && sizeof(long) == 4))
+		CHECK(msgctl(id, IPC_STAT, (struct msqid_ds *)-1) < 0 && errno == EFAULT, "IPC_STAT bad buf: not EFAULT");
 	d.msg_perm.mode = 0640;
 	d.msg_qbytes -= 1;
 	CHECK(msgctl(id, IPC_SET, &d) == 0, "msgctl IPC_SET: %s", strerror(errno));

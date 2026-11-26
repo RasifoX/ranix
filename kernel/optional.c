@@ -13,6 +13,8 @@
 #include <kernel/hal.h>
 #include <kernel/pci.h>
 #include <kernel/mm/pmm.h>
+#include <kernel/sysvipc.h>
+#include <kernel/errno.h>
 #include <asm/mmu.h>
 #include <drivers/serial/uart.h>
 
@@ -77,6 +79,22 @@ WEAK int arch_frame_step(uintptr_t *fp, uintptr_t *ret)
     *fp = up;
     *ret = ra;
     return 1;
+}
+
+/* SysV IPC structs in the 64-bit layout, as the kernel keeps them */
+static unsigned long ipc_ds_size(int kind)
+{
+	return kind == SYSVIPC_SHM ? sizeof(shmid_ds_t) : kind == SYSVIPC_SEM ? sizeof(semid_ds_t) :
+	       kind == SYSVIPC_SHMINFO ? sizeof(shminfo_t) : kind == SYSVIPC_SHM_INFO ? sizeof(shm_info_t) :
+	       sizeof(msqid_ds_t);
+}
+WEAK long arch_ipc_ds_out(int kind, void *ubuf, const void *kds)
+{
+	return copy_to_user(ubuf, kds, ipc_ds_size(kind)) ? -EFAULT : 0;
+}
+WEAK long arch_ipc_ds_in(int kind, void *kds, const void *ubuf)
+{
+	return copy_from_user(kds, ubuf, ipc_ds_size(kind)) ? -EFAULT : 0;
 }
 
 /* no hardware watchdog timer (include/kernel/watchdog.h) */

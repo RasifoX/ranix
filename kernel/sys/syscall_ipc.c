@@ -252,23 +252,7 @@ static long sys_shmdt(const void *shmaddr)
     return 0;
 }
 
-/* struct ipc64_perm, 48 bytes */
-typedef struct {
-    key_t    key;
-    uint32_t uid, gid, cuid, cgid, mode;
-    uint16_t seq, _p0;
-    uint32_t _p1;
-    uint64_t _u1, _u2;
-} ipc_perm_t;
 
-typedef struct {
-    ipc_perm_t shm_perm;
-    size_t     shm_segsz;
-    int64_t    shm_atime, shm_dtime, shm_ctime;
-    int        shm_cpid, shm_lpid;
-    uint64_t   shm_nattch;
-    uint64_t   _u4, _u5;
-} shmid_ds_t;
 
 #define SHM_LOCK     11
 #define SHM_UNLOCK   12
@@ -278,8 +262,6 @@ typedef struct {
 #define SHM_LOCKED   02000
 #define SHMMAX_BYTES ((uint64_t)PAGE_SIZE << (BUDDY_MAX_ORDER - 1))   /* one buddy block */
 
-typedef struct { uint64_t shmmax, shmmin, shmmni, shmseg, shmall, _u[4]; } shminfo_t;
-typedef struct { int used_ids; uint64_t shm_tot, shm_rss, shm_swp, swap_attempts, swap_successes; } shm_info_t;
 
 /* Attachments: each one holds the segment's pages, and so does fork's copy of
  * one, while the segment itself holds one reference. */
@@ -329,7 +311,7 @@ static long shm_info(int cmd, void *buf)
         si.shm_rss += shm_segs[i].size / PAGE_SIZE;
     }
     spin_unlock_irq(&shm_lock, f);
-    int r = cmd == IPC_INFO ? copy_to_user(buf, &li, sizeof(li)) : copy_to_user(buf, &si, sizeof(si));
+    int r = cmd == IPC_INFO ? arch_ipc_ds_out(SYSVIPC_SHMINFO, buf, &li) : arch_ipc_ds_out(SYSVIPC_SHM_INFO, buf, &si);
     return r ? -EFAULT : max;
 }
 
@@ -338,7 +320,7 @@ static long sys_shmctl(int shmid, int cmd, void *buf)
     cmd &= ~IPC_64;
     if (cmd == IPC_INFO || cmd == SHM_INFO) return shm_info(cmd, buf);
     shmid_ds_t ds;
-    if (cmd == IPC_SET && copy_from_user(&ds, buf, sizeof(ds)) != 0) return -EFAULT;
+    if (cmd == IPC_SET && arch_ipc_ds_in(SYSVIPC_SHM, &ds, buf) != 0) return -EFAULT;
     if (shmid < 0 || shmid >= SHM_MAX) return -EINVAL;
     uint64_t f = spin_lock_irq(&shm_lock);
     if (!shm_segs[shmid].valid || shm_segs[shmid].ipc_ns != current_ipc()) {
@@ -363,7 +345,7 @@ static long sys_shmctl(int shmid, int cmd, void *buf)
         if (cmd != SHM_STAT_ANY && !ipc_may(seg->uid, seg->gid, seg->mode, 4)) { ret = -EACCES; break; }
         shm_fill(&ds, seg);
         spin_unlock_irq(&shm_lock, f);
-        if (copy_to_user(buf, &ds, sizeof(ds)) != 0) return -EFAULT;
+        if (arch_ipc_ds_out(SYSVIPC_SHM, buf, &ds) != 0) return -EFAULT;
         return cmd == IPC_STAT ? 0 : shmid;
     case IPC_SET:
         if (!ipc_owner(seg->uid, seg->cuid)) { ret = -EPERM; break; }
@@ -547,15 +529,6 @@ static long sys_semop(int semid, const sembuf_t *usops, size_t nsops)
 #define SEM_STAT_ANY 20
 #define SEMOPM   SEM_NSEMS_MAX   /* ops per semop */
 
-typedef struct {
-    ipc_perm_t sem_perm;
-    int64_t    sem_otime;
-    uint64_t   _u1;
-    int64_t    sem_ctime;
-    uint64_t   _u2;
-    uint64_t   sem_nsems;
-    uint64_t   _u3, _u4;
-} semid_ds_t;
 
 typedef struct { int semmap, semmni, semmns, semmnu, semmsl, semopm, semume, semusz, semvmx, semaem; } seminfo_t;
 
@@ -579,7 +552,7 @@ static long sys_semctl(int semid, int semnum, int cmd, uint64_t arg)
     cmd &= ~IPC_64;
     if (cmd == IPC_INFO || cmd == SEM_INFO) return sem_info(cmd, (void *)arg);
     semid_ds_t ds;
-    if (cmd == IPC_SET && copy_from_user(&ds, (const void *)arg, sizeof(ds)) != 0) return -EFAULT;
+    if (cmd == IPC_SET && arch_ipc_ds_in(SYSVIPC_SEM, &ds, (const void *)arg) != 0) return -EFAULT;
     if (semid < 0 || semid >= SEM_MAX) return -EINVAL;
     uint64_t f = spin_lock_irq(&sem_lock);
     if (!sem_arrs[semid].valid || sem_arrs[semid].ipc_ns != current_ipc()) {
@@ -639,7 +612,7 @@ static long sys_semctl(int semid, int semnum, int cmd, uint64_t arg)
         ds.sem_ctime = arr->ctime;
         ds.sem_nsems = (uint64_t)arr->nsems;
         spin_unlock_irq(&sem_lock, f);
-        if (copy_to_user((void *)arg, &ds, sizeof(ds)) != 0) return -EFAULT;
+        if (arch_ipc_ds_out(SYSVIPC_SEM, (void *)arg, &ds) != 0) return -EFAULT;
         return cmd == IPC_STAT ? 0 : semid;
     case IPC_SET:
         if (!ipc_owner(arr->uid, arr->cuid)) { ret = -EPERM; break; }
@@ -893,13 +866,6 @@ static long sys_msgrcv(int msqid, void *msgp, size_t msgsz, long msgtyp, int msg
 #define MSG_INFO     12
 #define MSG_STAT_ANY 13
 
-typedef struct {
-    ipc_perm_t msg_perm;
-    int64_t    msg_stime, msg_rtime, msg_ctime;
-    uint64_t   msg_cbytes, msg_qnum, msg_qbytes;
-    int        msg_lspid, msg_lrpid;
-    uint64_t   _u4, _u5;
-} msqid_ds_t;
 
 typedef struct { int msgpool, msgmap, msgmax, msgmnb, msgmni, msgssz, msgtql; uint16_t msgseg; } msginfo_t;
 
@@ -925,7 +891,7 @@ static long sys_msgctl(int msqid, int cmd, void *buf)
     cmd &= ~IPC_64;
     if (cmd == IPC_INFO || cmd == MSG_INFO) return msg_info(cmd, buf);
     msqid_ds_t ds;
-    if (cmd == IPC_SET && copy_from_user(&ds, buf, sizeof(ds)) != 0) return -EFAULT;
+    if (cmd == IPC_SET && arch_ipc_ds_in(SYSVIPC_MSG, &ds, buf) != 0) return -EFAULT;
     if (msqid < 0 || msqid >= MSGQ_MAX) return -EINVAL;
     uint64_t f = spin_lock_irq(&msgq_lock);
     if (!msg_queues[msqid].valid || msg_queues[msqid].ipc_ns != current_ipc()) {
@@ -953,7 +919,7 @@ static long sys_msgctl(int msqid, int cmd, void *buf)
         ds.msg_lspid  = q->lspid;
         ds.msg_lrpid  = q->lrpid;
         spin_unlock_irq(&msgq_lock, f);
-        if (copy_to_user(buf, &ds, sizeof(ds)) != 0) return -EFAULT;
+        if (arch_ipc_ds_out(SYSVIPC_MSG, buf, &ds) != 0) return -EFAULT;
         return cmd == IPC_STAT ? 0 : msqid;
     case IPC_SET:
         if (!ipc_owner(q->uid, q->cuid)) { ret = -EPERM; break; }
