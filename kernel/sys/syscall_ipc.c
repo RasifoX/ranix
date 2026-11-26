@@ -1398,3 +1398,58 @@ void ipc_ns_put(ipc_namespace_t *ns)
     spin_unlock_irq(&ipc_ns_lock, f);
     if (last) ipc_ns_destroy(ns);
 }
+
+/* ipc(2), the one call SysV IPC goes through on ABIs that never had the
+ * separate ones (mips o32 as musl uses it; i386 and arm32 have it too):
+ * call's low half picks semop..shmctl, its high half a version. Linux's
+ * ksys_ipc. semtimedop's timeout is not kept (as semop's). */
+#define IPC_SEMOP       1
+#define IPC_SEMGET      2
+#define IPC_SEMCTL      3
+#define IPC_SEMTIMEDOP  4
+#define IPC_MSGSND     11
+#define IPC_MSGRCV     12
+#define IPC_MSGGET     13
+#define IPC_MSGCTL     14
+#define IPC_SHMAT      21
+#define IPC_SHMDT      22
+#define IPC_SHMGET     23
+#define IPC_SHMCTL     24
+
+static __attribute__((unused)) long sys_ipc(unsigned int call, long first, unsigned long second,
+                    unsigned long third, void *ptr, long fifth)
+{
+    unsigned version = call >> 16;
+    switch (call & 0xffff) {
+    case IPC_SEMOP:
+    case IPC_SEMTIMEDOP: return sys_semop((int)first, (const sembuf_t *)ptr, (size_t)second);
+    case IPC_SEMGET:     return sys_semget((key_t)first, (int)second, (int)third);
+    case IPC_SEMCTL: {   /* the union semun arrives by address */
+        unsigned long arg = 0;
+        if (ptr && copy_from_user(&arg, ptr, sizeof(arg)) != 0) return -EFAULT;
+        return sys_semctl((int)first, (int)second, (int)third, (uint64_t)arg);
+    }
+    case IPC_MSGSND:     return sys_msgsnd((int)first, ptr, (size_t)second, (int)third);
+    case IPC_MSGRCV:
+        if (version == 0) {   /* the old form: { msgp, msgtyp } at ptr */
+            struct { void *msgp; long msgtyp; } k;
+            if (!ptr || copy_from_user(&k, ptr, sizeof(k)) != 0) return -EFAULT;
+            return sys_msgrcv((int)first, k.msgp, (size_t)second, k.msgtyp, (int)third);
+        }
+        return sys_msgrcv((int)first, ptr, (size_t)second, fifth, (int)third);
+    case IPC_MSGGET:     return sys_msgget((key_t)first, (int)second);
+    case IPC_MSGCTL:     return sys_msgctl((int)first, (int)second, ptr);
+    case IPC_SHMAT: {    /* the address comes back through third */
+        if (version == 1) return -EINVAL;   /* iBCS2's form */
+        long r = sys_shmat((int)first, ptr, (int)second);
+        if (r < 0 && r > -4096) return r;
+        unsigned long at = (unsigned long)r;
+        return copy_to_user((void *)third, &at, sizeof(at)) ? -EFAULT : 0;
+    }
+    case IPC_SHMDT:      return sys_shmdt(ptr);
+    case IPC_SHMGET:     return sys_shmget((key_t)first, (size_t)second, (int)third);
+    case IPC_SHMCTL:     return sys_shmctl((int)first, (int)second, ptr);
+    default:             return -ENOSYS;
+    }
+}
+

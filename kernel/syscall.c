@@ -1157,6 +1157,12 @@ void syscall_handle(arch_context_t *ctx)
 	task_current()->walk_err = 0;
 	ptrace_stop_check(ctx, 0);
 
+#ifdef SYS_ARCH_INDIRECT
+	/* syscall(n, ...) as a call of its own (mips o32 4000): n with the rest */
+	if (n == SYS_ARCH_INDIRECT && arg0 != SYS_ARCH_INDIRECT) {
+		n = arg0; arg0 = arg1; arg1 = arg2; arg2 = arg3; arg3 = arg4; arg4 = arg5; arg5 = 0;
+	}
+#endif
 	long sargs[6] = { arg0, arg1, arg2, arg3, arg4, arg5 };
 	int sec_skip = syscall_gate(task_current(), CTX_SYSCALL_IP(ctx), n, sargs, &ret);
 

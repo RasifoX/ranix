@@ -547,6 +547,8 @@ check "c-abiguard" "OK"                "$(timeout 20 /bin/test_abiguard 2>&1 | t
 check "c-adjtime"         "OK"                 "$(timeout 30 /bin/test_adjtime 2>&1 | tail -1)"
 # a file mapped at a nonzero offset (mmap2's units on a 32-bit arch)
 check "c-mmapoff"         "OK"                 "$(timeout 20 /bin/test_mmapoff 2>&1 | tail -1)"
+# ipc(2), SysV IPC multiplexed (mips o32, i386); a no-op where the ABI has none
+check "c-ipcmux"          "OK"                 "$(timeout 20 /bin/test_ipcmux 2>&1 | tail -1)"
 # a connect to a local address no neighbour answers: EHOSTUNREACH in about 3 s, as Linux
 AF=$(timeout 30 /bin/test_arpfail 2>&1); echo "$AF" | grep -v "^OK$" | sed 's/^/  arpfail: /'
 check "c-arpfail"         "OK"                 "$(echo "$AF" | tail -1)"

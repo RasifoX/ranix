@@ -5,6 +5,8 @@
 #ifndef ASM_SYSCALL_LEGACY_H
 #define ASM_SYSCALL_LEGACY_H
 
+#include <asm/cpu.h>   /* mips_cache_sync_all, for cacheflush */
+
 /* The calls o32 keeps from before the *at forms: each the same kernel function
  * its successor reaches (kernel/syscall.c's dispatch; a, ret are its) */
 /* a 64-bit value from its two 32-bit halves */
@@ -44,6 +46,10 @@
 	case SYS_ARCH_EVENTFD: *ret = sys_eventfd2((unsigned int)a[0], 0); break;   /* eventfd(initval): no flags argument */ \
 	case SYS_ARCH_INOTIFY_INIT: *ret = sys_inotify_init1(0); break; \
 	case SYS_ARCH_PAUSE:   *ret = sys_pause(); break; \
+	case O32_IPC:          *ret = sys_ipc((unsigned int)a[0], (long)a[1], (unsigned long)a[2], (unsigned long)a[3], (void*)a[4], (long)a[5]); break; \
+	case O32_CACHEFLUSH:   mips_cache_sync_all(); *ret = 0; break;   /* every view, I and D */ \
+	case O32_MQ_TIMEDSEND: *ret = sys_mq_timedsend((int)a[0], (const char*)a[1], (size_t)a[2], (uint32_t)a[3], (const void*)a[4]); break; \
+	case O32_MQ_TIMEDRECEIVE: *ret = sys_mq_timedreceive((int)a[0], (char*)a[1], (size_t)a[2], (uint32_t*)a[3], (const void*)a[4]); break; \
 	case SYS_ARCH_MKNOD:   *ret = sys_mknod((const char*)a[0], (mode_t)a[1], (uint64_t)(uint32_t)a[2]); break; \
 	case SYS_ARCH_EPOLL_WAIT: *ret = sys_epoll_pwait((int)a[0], (linux_epoll_event_t*)a[1], (int)a[2], (int)a[3], NULL); break; \
 	case O32_NANOSLEEP:       *ret = sys_nanosleep_time32((const void *)a[0], (void *)a[1]); break; \
