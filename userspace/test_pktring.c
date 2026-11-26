@@ -18,6 +18,7 @@
 #include <poll.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -78,7 +79,10 @@ int main(void)
 				      ll->sll_protocol == htons(ETH_P_IP), "sockaddr_ll: family %d ifindex %d proto %04x",
 				      ll->sll_family, ll->sll_ifindex, ntohs(ll->sll_protocol));
 				CHECK(h->tp_len == h->tp_snaplen, "tp_len %u snaplen %u", h->tp_len, h->tp_snaplen);
-				CHECK(h->tp_sec > 1600000000u, "tp_sec %u is no wall time", h->tp_sec);
+				/* wall time, as now: a machine with no RTC and no NTP yet (the
+				 * modem at boot) is in 1970, so no fixed lower bound */
+				long long dt = (long long)h->tp_sec - (long long)time(NULL);
+				CHECK(dt >= -5 && dt <= 5, "tp_sec %u is %lld s from the wall clock", h->tp_sec, dt);
 			}
 			__atomic_store_n(&h->tp_status, TP_STATUS_KERNEL, __ATOMIC_RELEASE);   /* give it back */
 		}
