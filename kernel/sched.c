@@ -19,6 +19,7 @@
 #include <kernel/tick.h>
 #include <kernel/elf.h>
 #include <kernel/kprintf.h>
+#include <kernel/ksyms.h>
 #include <kernel/mm/heap.h>
 #include <kernel/irq.h>
 #include <kernel/mm/buddy.h>
@@ -159,11 +160,27 @@ static uint8_t *kstack_alloc(void)
  * an overflow runs off the bottom. schedule() checks it per context switch; this
  * lets the common user-return path catch a breach in the same trap that caused
  * it. (idle/pid 0 uses a static stack without the canary — skip it.) */
+/* The canary is gone: before the panic, the lowest words of the stack, named
+ * where they are kernel text. Return addresses there mean the stack ran off its
+ * base (a deep call chain); data with none means something else wrote it. */
+static void kstack_breach(process_t *p)
+{
+	const uintptr_t *w = (const uintptr_t *)p->kstack;
+	kprintf(KERN_ERR "kstack: pid %d (%s) canary gone; lowest words of its stack:\n", p->pid, p->name);
+	for (int i = 0; i < 16; i++) {
+		uint64_t off;
+		const char *s = ksym_lookup((uint64_t)w[i], &off);
+		if (s) kprintf(KERN_ERR "  +%3d %p %s+0x%llx\n", i * (int)sizeof w[0], (void *)w[i], s, (unsigned long long)off);
+		else   kprintf(KERN_ERR "  +%3d %p\n", i * (int)sizeof w[0], (void *)w[i]);
+	}
+	kpanic("kstack overflow detected");
+}
+
 void kstack_check(void)
 {
 	process_t *p = task_current();
 	if (p && p->pid != 0 && p->kstack && *(uint64_t *)p->kstack != KSTACK_CANARY)
-		kpanic("kstack overflow detected");
+		kstack_breach(p);
 }
 
 
@@ -1186,7 +1203,7 @@ void schedule(void)
 
 	if (next->pid != 0 && next->kstack &&
 	    *(uint64_t *)next->kstack != KSTACK_CANARY)
-		kpanic("kstack overflow detected");
+		kstack_breach(next);
 
 	sched_retire_dead(prev, cpu);
 
