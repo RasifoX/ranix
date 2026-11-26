@@ -15,6 +15,7 @@
 #include <kernel/mm/pmm.h>
 #include <kernel/sysvipc.h>
 #include <kernel/errno.h>
+#include <kernel/termios_abi.h>
 #include <asm/mmu.h>
 #include <drivers/serial/uart.h>
 
@@ -124,3 +125,14 @@ WEAK void arch_pci_cfg_write8(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg,
 {
 	(void)bus; (void)dev; (void)fn; (void)reg; (void)v;
 }
+
+/* termios and ioctl numbers in the generic layout: nothing to convert */
+WEAK int termios_to_user(void *u, const uint8_t *k, int two)
+{
+	return copy_to_user(u, k, two ? TERMIOS2_K_SIZE : TERMIOS_K_SIZE) ? -EFAULT : 0;
+}
+WEAK int termios_from_user(uint8_t *k, const void *u, int two)
+{
+	return copy_from_user(k, u, two ? TERMIOS2_K_SIZE : TERMIOS_K_SIZE) ? -EFAULT : 0;
+}
+WEAK uint32_t arch_ioctl_cmd(uint32_t cmd) { return cmd; }

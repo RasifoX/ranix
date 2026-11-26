@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 #include <kernel/block.h>
+#include <kernel/termios_abi.h>
 
 /* ── ioctl ───────────────────────────────────────────────── */
 
@@ -25,6 +26,7 @@ typedef struct { uint16_t ws_row, ws_col, ws_xpixel, ws_ypixel; } linux_winsize_
 
 static long sys_ioctl(int fd, uint32_t cmd, uint64_t arg)
 {
+	cmd = arch_ioctl_cmd(cmd);   /* the drivers know the generic numbers */
 	process_t  *p = task_current();
 	vfs_file_t *f = fget(p->fds, fd);   /* pin: ioctl fops may block (tty, block dev) */
 	if (f) {
@@ -72,8 +74,8 @@ static long sys_ioctl(int fd, uint32_t cmd, uint64_t arg)
 		return copy_to_user((void *)(uintptr_t)arg, &ws, sizeof(ws)) ? -14 : 0;
 	}
 	case TCGETS: {
-		uint8_t termios[36]; memset(termios, 0, 36);
-		return copy_to_user((void *)(uintptr_t)arg, termios, 36) ? -14 : 0;
+		uint8_t termios[TERMIOS_K_SIZE]; memset(termios, 0, sizeof termios);
+		return termios_to_user((void *)(uintptr_t)arg, termios, 0);
 	}
 	case TCSETS: case TCSETSW: case TCSETSF: return 0;
 	case TIOCGPGRP: { int pgid = (int)tty_fg_pgrp; return copy_to_user((void *)(uintptr_t)arg, &pgid, 4) ? -14 : 0; }

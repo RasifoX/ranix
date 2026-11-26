@@ -181,3 +181,97 @@ long arch_ipc_ds_in(int kind, void *kds, const void *ubuf)
 	return 0;
 }
 
+
+/* ── ioctl numbers and termios (Linux arch/mips/include/uapi/asm/ioctls.h,
+ * termbits.h) ────────────────────────────────────────────────────────── */
+#include <kernel/termios_abi.h>
+
+/* The tty and socket calls mips numbers its own way, and the encoded ones it
+ * gives other numbers than the generic ABI does (TIOCGWINSZ is _IOR('t', 104)
+ * here, 0x5413 there). Read as generic, mips's TCSETS (0x540e) was TIOCSCTTY. */
+static const struct { uint32_t abi, generic; } ioctl_map[] = {   /* "mips" is a predefined macro here */
+	{ 0x5401, 0x5405 }, { 0x5402, 0x5406 }, { 0x5403, 0x5407 }, { 0x5404, 0x5408 },   /* TCGETA..TCSETAF */
+	{ 0x5405, 0x5409 }, { 0x5406, 0x540A }, { 0x5407, 0x540B },                       /* TCSBRK, TCXONC, TCFLSH */
+	{ 0x540D, 0x5401 }, { 0x540E, 0x5402 }, { 0x540F, 0x5403 }, { 0x5410, 0x5404 },   /* TCGETS..TCSETSF */
+	{ 0x740D, 0x540C }, { 0x740E, 0x540D }, { 0x7472, 0x5411 }, { 0x5472, 0x5412 },   /* TIOCEXCL, NXCL, OUTQ, STI */
+	{ 0x741D, 0x5415 }, { 0x741B, 0x5416 }, { 0x741C, 0x5417 }, { 0x741A, 0x5418 },   /* TIOCMGET, MBIS, MBIC, MSET */
+	{ 0x5470, 0x5420 }, { 0x80087467, 0x5414 }, { 0x40087468, 0x5413 },               /* TIOCPKT, TIOCSWINSZ, TIOCGWINSZ */
+	{ 0x5471, 0x5422 }, { 0x7401, 0x5423 }, { 0x7400, 0x5424 },                       /* TIOCNOTTY, SETD, GETD */
+	{ 0x6601, 0x5451 }, { 0x6602, 0x5450 }, { 0x667D, 0x5452 }, { 0x667E, 0x5421 }, { 0x667F, 0x5460 },  /* FIOCLEX..FIOQSIZE */
+	{ 0x80047476, 0x5410 }, { 0x40047477, 0x540F }, { 0x80047478, 0x541D },           /* TIOCSPGRP, GPGRP, CONS */
+	{ 0x467F, 0x541B },                                                               /* FIONREAD */
+	{ 0x5427, 0x5427 }, { 0x5428, 0x5428 }, { 0x7416, 0x5429 }, { 0x5437, 0x5437 },   /* TIOCSBRK, CBRK, GSID, VHANGUP */
+	{ 0x5480, 0x540E }, { 0x5481, 0x5419 }, { 0x5482, 0x541A }, { 0x5483, 0x541C },   /* TIOCSCTTY, G/SSOFTCAR, LINUX */
+	{ 0x5484, 0x541E }, { 0x5485, 0x541F }, { 0x5486, 0x5425 },                       /* TIOCG/SSERIAL, TCSBRKP */
+	{ 0x5491, 0x545C }, { 0x5492, 0x545D },                                           /* TIOCMIWAIT, GICOUNT */
+	{ 0x4004667B, 0x8903 }, { 0x8004667C, 0x8901 },                                   /* FIOGETOWN, FIOSETOWN */
+	{ 0x40047307, 0x8905 }, { 0x80047308, 0x8902 }, { 0x40047309, 0x8904 },           /* SIOCATMARK, S/GPGRP */
+	{ 0x4030542A, 0x802C542A }, { 0x8030542B, 0x402C542B },                           /* TCGETS2, TCSETS2: the */
+	{ 0x8030542C, 0x402C542C }, { 0x8030542D, 0x402C542D },                           /* size is termios2's */
+	{ 0x4020542E, 0x542E }, { 0xC020542F, 0x542F },                                   /* TIOCGRS485, TIOCSRS485 */
+};
+
+uint32_t arch_ioctl_cmd(uint32_t cmd)
+{
+	for (unsigned i = 0; i < sizeof ioctl_map / sizeof ioctl_map[0]; i++)
+		if (ioctl_map[i].abi == cmd) return ioctl_map[i].generic;
+	/* _IOC: three direction bits at 29 (none 1, read 2, write 4), 13 of size;
+	 * generic: two at 30 (write 1, read 2), 14 of size */
+	uint32_t dir = cmd >> 29;
+	if (dir == 1 || dir == 2 || dir == 4 || dir == 6) {
+		uint32_t g = (dir & 2 ? 2u : 0) | (dir & 4 ? 1u : 0);
+		return g << 30 | ((cmd >> 16) & 0x1fff) << 16 | (cmd & 0xffff);
+	}
+	return cmd;
+}
+
+/* struct termios here: the four flags, c_line, c_cc[23]: 40 bytes (termios2:
+ * then c_ispeed, c_ospeed). The control characters in mips's order and
+ * TOSTOP, IEXTEN and FLUSHO on mips's bits; iflag, oflag, cflag agree. */
+#define M_TERMIOS 40
+static const uint8_t cc_to_mips[17] = { 0, 1, 2, 3, 16, 5, 4, 7, 8, 9, 10, 17, 12, 13, 14, 15, 6 };
+static const struct { uint32_t g, m; } lflag_moved[] = { { 0x100, 0x8000 }, { 0x8000, 0x100 }, { 0x1000, 0x2000 } };
+
+static uint32_t lflag_conv(uint32_t v, int to_mips)
+{
+	uint32_t moved = 0, out = 0;
+	for (unsigned i = 0; i < 3; i++) moved |= to_mips ? lflag_moved[i].g : lflag_moved[i].m;
+	out = v & ~moved;
+	for (unsigned i = 0; i < 3; i++) {
+		uint32_t from = to_mips ? lflag_moved[i].g : lflag_moved[i].m;
+		uint32_t to   = to_mips ? lflag_moved[i].m : lflag_moved[i].g;
+		if (v & from) out |= to;
+	}
+	return out;
+}
+
+int termios_to_user(void *u, const uint8_t *k, int two)
+{
+	uint8_t m[M_TERMIOS + 8];
+	memset(m, 0, sizeof m);
+	memcpy(m, k, 12);                                   /* iflag, oflag, cflag */
+	uint32_t l;
+	memcpy(&l, k + 12, 4);
+	l = lflag_conv(l, 1);
+	memcpy(m + 12, &l, 4);
+	m[16] = k[16];                                      /* c_line */
+	for (unsigned i = 0; i < sizeof cc_to_mips; i++) m[17 + cc_to_mips[i]] = k[17 + i];
+	if (two) memcpy(m + M_TERMIOS, k + TERMIOS_K_SIZE, 8);
+	return copy_to_user(u, m, two ? M_TERMIOS + 8 : M_TERMIOS) ? -EFAULT : 0;
+}
+
+int termios_from_user(uint8_t *k, const void *u, int two)
+{
+	uint8_t m[M_TERMIOS + 8];
+	if (copy_from_user(m, u, two ? M_TERMIOS + 8 : M_TERMIOS)) return -EFAULT;
+	memset(k, 0, two ? TERMIOS2_K_SIZE : TERMIOS_K_SIZE);
+	memcpy(k, m, 12);
+	uint32_t l;
+	memcpy(&l, m + 12, 4);
+	l = lflag_conv(l, 0);
+	memcpy(k + 12, &l, 4);
+	k[16] = m[16];
+	for (unsigned i = 0; i < sizeof cc_to_mips; i++) k[17 + i] = m[17 + cc_to_mips[i]];
+	if (two) memcpy(k + TERMIOS_K_SIZE, m + M_TERMIOS, 8);
+	return 0;
+}

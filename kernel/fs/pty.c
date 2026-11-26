@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/termios_abi.h>
 #include <kernel/vfs.h>
 #include <kernel/mm/heap.h>
 #include <kernel/sync.h>
@@ -378,11 +379,11 @@ static int pty_common_ioctl(pty_t *p, int master, uint32_t cmd, uint64_t arg)
 	case TCGETS: {
 		uint8_t t[36];
 		termios_pack(p, t);
-		return copy_to_user((void *)(uintptr_t)arg, t, 36) ? -14 : 0;
+		return termios_to_user((void *)(uintptr_t)arg, t, 0);
 	}
 	case TCSETS: case TCSETSW: case TCSETSF: {
 		uint8_t t[36];
-		if (copy_from_user(t, (const void *)(uintptr_t)arg, 36)) return -EFAULT;
+		if (termios_from_user(t, (const void *)(uintptr_t)arg, 0)) return -EFAULT;
 		uint64_t f = spin_lock_irq(&p->lock);
 		termios_unpack(p, t);
 		spin_unlock_irq(&p->lock, f);

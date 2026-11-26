@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/termios_abi.h>
 #include <kernel/tty/tty_core.h>
 #include <kernel/tty/fb_tty.h>
 #include <kernel/kprintf.h>
@@ -339,7 +340,7 @@ static int tty_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
     tty_t *t = &tty0;
 
     if (cmd == TCGETS) {
-        uint8_t termios[36];
+        uint8_t termios[TERMIOS_K_SIZE];
         memset(termios, 0, sizeof(termios));
         ((uint32_t *)termios)[0] = t->c_iflag;
         ((uint32_t *)termios)[1] = t->c_oflag;
@@ -347,11 +348,11 @@ static int tty_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
         ((uint32_t *)termios)[3] = t->c_lflag;
         termios[16] = t->c_line;
         memcpy(termios + 17, t->c_cc, NCCS);
-        return copy_to_user((void *)(uintptr_t)arg, termios, sizeof(termios)) ? -14 : 0;
+        return termios_to_user((void *)(uintptr_t)arg, termios, 0);
     }
     if (cmd == TCSETS || cmd == TCSETSW || cmd == TCSETSF) {
-        uint8_t termios[36];
-        if (copy_from_user(termios, (const void *)(uintptr_t)arg, sizeof(termios))) return -EFAULT;
+        uint8_t termios[TERMIOS_K_SIZE];
+        if (termios_from_user(termios, (const void *)(uintptr_t)arg, 0)) return -EFAULT;
         uint64_t flags = spin_lock_irq(&t->lock);
         t->c_iflag = ((uint32_t *)termios)[0];
         t->c_oflag = ((uint32_t *)termios)[1];

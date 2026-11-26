@@ -223,10 +223,10 @@ static int ser_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
 	switch (cmd) {
 	case US_TCGETS: case US_TCGETS2:
 		ser_pack(s, t, two);
-		return copy_to_user(ua, t, two ? 44 : 36) ? -EFAULT : 0;
+		return termios_to_user(ua, t, two);
 	case US_TCSETS: case US_TCSETSW: case US_TCSETSF:
 	case US_TCSETS2: case US_TCSETSW2: case US_TCSETSF2:
-		if (copy_from_user(t, ua, two ? 44 : 36)) return -EFAULT;
+		if (termios_from_user(t, ua, two)) return -EFAULT;
 		return ser_set(s, t, two, cmd == US_TCSETSF || cmd == US_TCSETSF2);
 	case US_TIOCMGET: case US_TIOCMBIS: case US_TIOCMBIC: case US_TIOCMSET:
 		return ser_wires(s, cmd, arg);
