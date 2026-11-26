@@ -1658,7 +1658,7 @@ static int seccomp_tsync_one(process_t *t, void *caller)
  * with TSYNC_ESRCH), and nothing is installed. */
 static long seccomp_install(process_t *p, uint64_t fprog_uptr, unsigned flags)
 {
-	struct { uint16_t len; uint64_t filter; } fp;
+	struct sock_fprog_abi fp;   /* the ABI's layout (kernel/net/bpf.h) */
 	if (copy_from_user(&fp, (void *)(uintptr_t)fprog_uptr, sizeof(fp)) != 0) return -EFAULT;
 	if (fp.len == 0 || fp.len > 4096) return -EINVAL;
 	if (p->seccomp_mode == 1) return -EINVAL;

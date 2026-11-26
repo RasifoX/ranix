@@ -16,6 +16,12 @@
 
 typedef struct { uint16_t code; uint8_t jt, jf; uint32_t k; } bpf_insn_t;
 
+/* struct sock_fprog as the caller's ABI lays it out: a u16 count, then a
+ * pointer at its natural alignment (4 on mips o32, 8 on a 64-bit ABI). Read
+ * with a u64 at 8, seccomp took the filter pointer from past the struct on the
+ * modem and no filter could be installed. SO_ATTACH_FILTER and seccomp. */
+struct sock_fprog_abi { unsigned short len; const bpf_insn_t *filter; };
+
 typedef struct sk_filter {
 	uint32_t   len;
 	bpf_insn_t insns[];

@@ -323,9 +323,7 @@ long packet_getsockopt(socket_t *s, int opt, void *uval, uint32_t *ulenp, uint32
 /* ── socket filters (SO_ATTACH_FILTER) ─────────────────────────────────────
  * Packet sockets run them (packet_queue), as libpcap and DHCP clients expect;
  * other sockets still say ENOPROTOOPT rather than take a filter they would
- * not apply. struct sock_fprog in the caller's ABI: a u16 count, then a
- * pointer at its natural alignment. */
-struct sock_fprog_abi { unsigned short len; const bpf_insn_t *filter; };
+ * not apply. struct sock_fprog_abi: include/kernel/net/bpf.h. */
 
 #define SO_ATTACH_FILTER 26
 #define SO_DETACH_FILTER 27

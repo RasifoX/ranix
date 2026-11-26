@@ -27,6 +27,16 @@ int arch_errno_value(int e)
 	return e >= 0 && (unsigned)e < sizeof errno_mips / sizeof errno_mips[0] ? errno_mips[e] : e;
 }
 
+/* The other way: the generic errno that arch_errno_value turns into e, for an
+ * errno the user wrote in the ABI's numbers (a seccomp filter's RET_ERRNO).
+ * A number the table never gives stays as it is. */
+int arch_errno_generic(int e)
+{
+	for (unsigned i = 0; i < sizeof errno_mips / sizeof errno_mips[0]; i++)
+		if (errno_mips[i] == e) return (int)i;
+	return e;
+}
+
 void mips_syscall_ret(arch_context_t *ctx, long v)
 {
 	if ((unsigned long)v >= (unsigned long)-4095L) {

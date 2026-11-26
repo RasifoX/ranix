@@ -147,5 +147,8 @@
  * (SO_ERROR, io_uring's res, si_errno); a call's own result is renumbered on
  * the way out already. */
 int arch_errno_value(int e);
+/* The reverse, for an errno the user gave in the ABI's numbers (seccomp's
+ * RET_ERRNO data): what the call returns so the user sees that number. */
+int arch_errno_generic(int e);
 
 #endif

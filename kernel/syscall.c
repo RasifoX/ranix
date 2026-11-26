@@ -53,6 +53,7 @@
 #include <kernel/time.h>
 #include <kernel/fs/ramfs.h>
 #include <kernel/errno.h>
+#include <kernel/net/bpf.h>   /* struct sock_fprog_abi: seccomp */
 #include <kernel/mm/filecopy.h>
 #include <kernel/fscred.h>
 
@@ -562,7 +563,9 @@ static int syscall_gate(process_t *sc, uint64_t ip, long n, const long *a, long 
 		case 0x7ffc0000u:            /* LOG */
 			return 0;
 		case 0x00050000u:            /* ERRNO: -data, at most MAX_ERRNO; 0 is success */
-			*ret = -(long)(data > 4095 ? 4095 : data);
+			/* data is the filter's errno in the ABI's own numbers, returned
+			 * as it is: on mips 77 came back as whatever 77 renumbers to */
+			*ret = -(long)arch_errno_generic((int)(data > 4095 ? 4095 : data));
 			return 1;
 		case 0x00030000u:            /* TRAP: not run, rolled back, SIGSYS on the way out */
 			*ret = CTX_SYSCALL_ROLLBACK(n, a[0]);
