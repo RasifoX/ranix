@@ -31,7 +31,9 @@ int main(int argc, char **argv)
 	if (n <= 0) { puts("FAIL read"); return 1; }
 	buf[n] = '\0';
 
-	if (!has_token(buf, n, "test_proccmdline")) { puts("FAIL argv0"); return 1; }
+	/* argv[0] as this process got it (the suite runs it as /bin/test_proccmdline,
+	 * a test run by another name) */
+	if (!has_token(buf, n, argv[0])) { puts("FAIL argv0"); return 1; }
 
 	if (argc < 2) {
 		char *av[] = { argv[0], "ranix-marker", NULL };

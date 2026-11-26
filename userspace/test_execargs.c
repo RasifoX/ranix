@@ -127,7 +127,11 @@ int main(int argc, char **argv)
 	if (argc >= 2 && strcmp(argv[1], "count") == 0)
 		return count_mode(argc, argv);
 
-	const char *self = "/bin/test_execargs";
+	/* itself, wherever it was put (the suite's /bin, a test run's /tmp) */
+	static char self[256] = "/bin/test_execargs";
+	ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
+	if (sl > 0) self[sl] = 0;
+	else strcpy(self, "/bin/test_execargs");
 	int ok_argv = run_big_argv(self);
 	int ok_long = run_long_path();
 	int ok_2big = run_too_long_path();
