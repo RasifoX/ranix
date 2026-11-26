@@ -9,6 +9,7 @@
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <errno.h>
+#include <signal.h>
 #include <unistd.h>
 #include <stdlib.h>
 #include <sys/wait.h>
@@ -44,11 +45,12 @@ static int bounded_body(void)
 	int saw = 0;
 	int n = fork_until_eagain(pids, 64, &saw);
 
+	/* the children go whatever the verdict: left parked they kept the test
+	 * runner's output pipe open (the mips sweep stalled on them) */
+	for (int i = 0; i < n; i++) { kill(pids[i], SIGKILL); waitpid(pids[i], NULL, 0); }
 	if (!saw) { printf("fail no-eagain n=%d\n", n); return 1; }
 	/* this process counts toward the cap, so children must be < CAP */
 	if (n >= CAP) { printf("fail too-many n=%d\n", n); return 1; }
-
-	for (int i = 0; i < n; i++) { kill(pids[i], SIGKILL); waitpid(pids[i], NULL, 0); }
 
 	/* count recovered: one more fork must now succeed */
 	pid_t c = fork();

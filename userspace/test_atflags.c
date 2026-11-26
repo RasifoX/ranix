@@ -6,6 +6,7 @@
  * EOPNOTSUPP and leaves the target alone (a link has no mode, as on Linux), unlinkat AT_REMOVEDIR is rmdir (and rejects files / non-dirs), and a
  * relative path resolves against the dir fd, not the cwd. */
 #define _GNU_SOURCE
+#include "new_sysnr.h"
 #include <stdio.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -22,7 +23,7 @@ static int raw_fchmodat(int dfd, const char *p, mode_t m)
 }
 static int raw_fchmodat2(int dfd, const char *p, mode_t m, int f)
 {
-	return syscall(452, dfd, p, m, f);
+	return syscall(SYS_fchmodat2, dfd, p, m, f);
 }
 static int raw_fchownat(int dfd, const char *p, uid_t u, gid_t g, int f)
 {

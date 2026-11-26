@@ -5,7 +5,7 @@
 /* The system calls an ABI keeps from before the *at forms answer, each as its
  * successor. musl reaches them by number where the ABI has one (x86_64, mips
  * o32): readlink, symlink, link, creat, chown, lchown, truncate, alarm, time,
- * epoll_create, eventfd, inotify_init. A number left without a case came back
+ * epoll_create, eventfd, inotify_init, pause, epoll_wait. A number left without a case came back
  * ENOSYS: on the modem (mips) `ls -l` could not read a symlink. Each is called
  * by its own number where the ABI defines it, else skipped. Also the open flags
  * the kernel spells itself (creat's O_CREAT|O_TRUNC, O_ASYNC through F_SETFL):
@@ -20,9 +20,20 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <time.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int fails;
+static __attribute__((unused)) void on_usr1(int s) { (void)s; }
+static __attribute__((unused)) int epoll_like_create(void)
+{
+#ifdef SYS_epoll_create1
+	return (int)syscall(SYS_epoll_create1, 0);
+#else
+	return -1;
+#endif
+}
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL " __VA_ARGS__); printf("\n"); fails++; } } while (0)
 
 int main(void)
@@ -104,6 +115,30 @@ int main(void)
 	r = syscall(SYS_inotify_init);
 	CHECK(r >= 0, "inotify_init: %s", strerror(errno));
 	if (r >= 0) close((int)r);
+#endif
+#ifdef SYS_pause
+	{   /* pause waits for a signal: ENOSYS left a fork bomb's children spinning */
+		pid_t c = fork();
+		if (c == 0) {
+			signal(SIGUSR1, on_usr1);
+			long pr = syscall(SYS_pause);
+			_exit(pr == -1 && errno == EINTR ? 0 : 1);
+		}
+		usleep(200000);
+		kill(c, SIGUSR1);
+		int st = 0;
+		waitpid(c, &st, 0);
+		CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "pause did not wait for the signal (status %d)", st);
+	}
+#endif
+#ifdef SYS_epoll_wait
+	{
+		int ep = epoll_like_create();
+		char ev[16];
+		r = ep >= 0 ? syscall(SYS_epoll_wait, ep, ev, 1, 0) : -1;
+		CHECK(r == 0, "epoll_wait on an empty set: %ld (%s)", r, strerror(errno));
+		if (ep >= 0) close(ep);
+	}
 #endif
 	{
 		int pp[2];   /* a pipe takes O_ASYNC; a regular file has no fasync on Linux */

@@ -15,14 +15,14 @@
 
 static int check(const char *who)
 {
-	uint64_t v[128];
+	unsigned long v[128];   /* the ABI's word: 32-bit pairs on a 32-bit arch, as Linux */
 	int fd = open("/proc/self/auxv", O_RDONLY);
 	if (fd < 0) { printf("FAIL %s open\n", who); return 1; }
 	ssize_t n = read(fd, v, sizeof v);
 	close(fd);
-	if (n < 32 || n % 16) { printf("FAIL %s size %zd\n", who, n); return 1; }
+	if (n < (ssize_t)(4 * sizeof(long)) || n % (2 * sizeof(long))) { printf("FAIL %s size %zd\n", who, n); return 1; }
 	int ent = 0, ph = 0, pg = 0, end = 0;
-	for (int i = 0; i + 1 < n / 8; i += 2) {
+	for (int i = 0; i + 1 < n / (ssize_t)sizeof(long); i += 2) {
 		if (v[i] == AT_NULL) { end = 1; break; }
 		if (v[i] == AT_ENTRY) ent = v[i + 1] == getauxval(AT_ENTRY);
 		if (v[i] == AT_PHDR) ph = v[i + 1] == getauxval(AT_PHDR);

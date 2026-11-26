@@ -1,0 +1,29 @@
+/*
+ * SPDX-FileCopyrightText: 2026 RasifoX
+ * SPDX-License-Identifier: EUPL-1.2
+ */
+/* The system calls added from Linux 5.1 on (number 424 and up) carry one number
+ * on every arch, past the ABI's base: mips o32 counts from 4000. A test that
+ * wrote 452 for fchmodat2 asked a mips kernel for an unrelated call (ENOSYS).
+ * Names the tests use when the libc headers do not know them yet. */
+#ifndef USERSPACE_NEW_SYSNR_H
+#define USERSPACE_NEW_SYSNR_H
+#include <sys/syscall.h>
+
+#if defined(__mips__)
+#define NEW_SYSNR(n) (4000 + (n))
+#else
+#define NEW_SYSNR(n) (n)
+#endif
+
+#ifndef SYS_io_uring_setup
+#define SYS_io_uring_setup NEW_SYSNR(425)
+#endif
+#ifndef SYS_epoll_pwait2
+#define SYS_epoll_pwait2 NEW_SYSNR(441)
+#endif
+#ifndef SYS_fchmodat2
+#define SYS_fchmodat2 NEW_SYSNR(452)
+#endif
+
+#endif

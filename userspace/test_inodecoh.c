@@ -26,6 +26,7 @@
  *   hardlink-chmod chmod 600 through one name: nobody must get EACCES through the other
  * Prints one PASS/FAIL line a case, then OK or FAIL. Runs as root. */
 #define _GNU_SOURCE
+#include "new_sysnr.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -134,7 +135,7 @@ int main(int argc, char **argv)
 	snprintf(d, sizeof d, "%s/s", g_dir); snprintf(f, sizeof f, "%s/f", d);
 	mkdir(d, 0755);
 	put(f, "secret", 0644);
-	long s2 = syscall(452, AT_FDCWD, d, 0700, AT_SYMLINK_NOFOLLOW);
+	long s2 = syscall(SYS_fchmodat2, AT_FDCWD, d, 0700, AT_SYMLINK_NOFOLLOW);
 	int e2 = errno;
 	r = read_as_nobody(f, NULL);
 	if (s2 != 0) printf("     (fchmodat2 rc %ld errno %d)\n", s2, e2);
@@ -209,7 +210,7 @@ int main(int argc, char **argv)
 	snprintf(a, sizeof a, "%s/t2", g_dir); snprintf(l, sizeof l, "%s/t2l", g_dir);
 	put(a, "x", 0644);
 	if (symlink("t2", l) != 0) { }
-	long s3 = syscall(452, AT_FDCWD, l, 0600, AT_SYMLINK_NOFOLLOW);
+	long s3 = syscall(SYS_fchmodat2, AT_FDCWD, l, 0600, AT_SYMLINK_NOFOLLOW);
 	int e3 = errno;
 	struct stat ts;
 	int tm = stat(a, &ts) == 0 ? (int)(ts.st_mode & 07777) : -1;

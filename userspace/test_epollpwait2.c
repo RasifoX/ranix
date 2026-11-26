@@ -5,6 +5,7 @@
 /* epoll_pwait2 (441): timespec timeout, NULL waits, bad nsec is EINVAL, a sigmask
  * is accepted. libuv in Claude Code calls it first. First failure or OK. */
 #define _GNU_SOURCE
+#include "new_sysnr.h"
 #include <errno.h>
 #include <signal.h>
 #include <stdio.h>
@@ -15,7 +16,7 @@
 
 static long pw2(int ep, struct epoll_event *ev, int n, const struct timespec *ts, const sigset_t *m)
 {
-	return syscall(441, ep, ev, n, ts, m, m ? 8 : 0);
+	return syscall(SYS_epoll_pwait2, ep, ev, n, ts, m, m ? 8 : 0);
 }
 
 static long ms_now(void)

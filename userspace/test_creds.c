@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include "new_sysnr.h"
 #include <unistd.h>
 #include <stdio.h>
 #include <string.h>
@@ -44,7 +45,7 @@ static int capget(cap_hdr *h, cap_data *d)
 static long getrandom_sc(void *buf, size_t len, unsigned flags)
 {
 #ifdef __x86_64__
-    return syscall(318, buf, len, flags);
+    return syscall(SYS_getrandom, buf, len, flags);
 #else
     return syscall(278, buf, len, flags);
 #endif

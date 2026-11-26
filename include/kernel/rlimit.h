@@ -2,7 +2,8 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
-/* Resource limits (getrlimit/setrlimit/prlimit64). The numbers are Linux's.
+/* Resource limits (getrlimit/setrlimit/prlimit64). The numbers are Linux's, the
+ * ABI's own where it has them (asm/resource.h: mips numbers five differently).
  * Limits belong to the thread group: every thread holds the same copy, a change
  * is written to all of them (rlimit_store_group), a new thread copies its
  * creator's (copy_creds), so a thread cannot step around a limit its group set. */
@@ -10,11 +11,25 @@
 #define KERNEL_RLIMIT_H
 #include <uapi/types.h>
 
+#include <asm/resource.h>
+
 #define RLIMIT_STACK   3
+#define RLIMIT_CORE    4
+#ifndef RLIMIT_RSS
+#define RLIMIT_RSS     5
+#endif
+#ifndef RLIMIT_NPROC
 #define RLIMIT_NPROC   6
+#endif
+#ifndef RLIMIT_NOFILE
 #define RLIMIT_NOFILE  7
+#endif
+#ifndef RLIMIT_MEMLOCK
 #define RLIMIT_MEMLOCK 8
+#endif
+#ifndef RLIMIT_AS
 #define RLIMIT_AS      9
+#endif
 #define RLIM_NLIMITS   16
 #define RLIM_INFINITY  ((uint64_t)-1)
 

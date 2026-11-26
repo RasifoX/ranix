@@ -8,6 +8,7 @@
  * regular file or directory cannot be watched (EPERM); an epoll that would
  * contain itself is ELOOP, and epolls nest at most 5 deep. */
 #define _GNU_SOURCE
+#include "new_sysnr.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -56,7 +57,7 @@ int main(void)
 	errno = 0; want("watch a pipe", add(ep, p[0]), 0);
 	/* an anonymous inode may look like a file, but it is not one (LTP epoll_pwait06) */
 	char params[120] = { 0 };
-	int ring = (int)syscall(425 /* io_uring_setup */, 4, params);
+	int ring = (int)syscall(SYS_io_uring_setup, 4, params);
 	if (ring >= 0) { errno = 0; want("watch an io_uring", add(ep, ring), 0); }
 
 	int a = epoll_create1(0), b = epoll_create1(0);

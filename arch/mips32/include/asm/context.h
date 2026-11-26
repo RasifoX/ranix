@@ -136,7 +136,7 @@ void mips_syscall_ret(arch_context_t *ctx, long v);
 #define SYS_ARCH_PERSONALITY                4136
 #define SYS_ARCH_SETFSUID                   4138
 #define SYS_ARCH_SETFSGID                   4139
-#define SYS_ARCH_SELECT                     4904   /* o32 has only the time32 form: asm/syscall_legacy.h */
+#define SYS_ARCH_SELECT                     4904   /* unnumbered: o32 has only the time32 _newselect (O32_NEWSELECT) */
 #define SYS_ARCH_FLOCK                      4143
 #define SYS_ARCH_MSYNC                      4144
 #define SYS_ARCH_READV                      4145

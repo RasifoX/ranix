@@ -5,6 +5,7 @@
 /* The thin calls: positioned vectored I/O, the older time setters, fd forms of the
  * xattr calls, mincore. Each is a library's first choice on some path. */
 #define _GNU_SOURCE
+#include "new_sysnr.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -72,7 +73,7 @@ int main(void)
 	close(o2);
 	how.resolve = 2;
 	WANT(syscall(SYS_openat2, AT_FDCWD, p, &how, sizeof how) == -1 && errno == ENOSYS);
-	WANT(syscall(452 /* fchmodat2 */, AT_FDCWD, p, 0600, 0) == 0 && stat(p, &st) == 0 && (st.st_mode & 0777) == 0600);
+	WANT(syscall(SYS_fchmodat2, AT_FDCWD, p, 0600, 0) == 0 && stat(p, &st) == 0 && (st.st_mode & 0777) == 0600);
 
 	WANT(syscall(SYS_pkey_alloc, 0, 0) == -1 && errno == ENOSPC);
 	struct timespec ts;

@@ -7,6 +7,7 @@
  * select02, pselect01, epoll_wait02, epoll_pwait03). A 0.3 ms ppoll or
  * epoll_pwait2 waits (it is not a 0 ms poll). */
 #define _GNU_SOURCE
+#include "new_sysnr.h"
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -36,7 +37,7 @@ static void wait_once(int how, long want)
 	case 2: ppoll(&pf, 1, &ts, NULL); break;
 	case 3: pselect(p[0] + 1, &r, NULL, NULL, &ts, NULL); break;
 	case 4: epoll_wait(ep, &e, 1, (int)(want / 1000000)); break;
-	case 5: syscall(441 /* epoll_pwait2 (x86_64, aarch64) */, ep, &e, 1, &ts, NULL, 8); break;
+	case 5: syscall(SYS_epoll_pwait2, ep, &e, 1, &ts, NULL, 8); break;
 	}
 }
 

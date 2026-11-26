@@ -13,6 +13,7 @@
  */
 #include <kernel/proc.h>
 #include <kernel/vfs.h>
+#include <kernel/rlimit.h>
 #include <kernel/mm/heap.h>
 #include <kernel/mm/swap.h>
 #include <kernel/lib/string.h>
@@ -163,7 +164,7 @@ int coredump(process_t *proc, int sig, arch_context_t *tf)
 {
 	if (!proc || !core_signal(sig) || core_pattern[0] == '\0') return 0;
 	/* Linux writes no ELF core under a page of RLIMIT_CORE */
-	if (proc->rlim_set && proc->rlim_cur[4 /* RLIMIT_CORE */] < 4096 /* a page */) return 0;
+	if (proc->rlim_set && proc->rlim_cur[RLIMIT_CORE] < 4096 /* a page */) return 0;
 	/* A task that is not dumpable (it changed its ids: it may hold what its old
 	 * identity read) leaves no core. Dumpable 2 (suid_dumpable 2) dumps as root,
 	 * only to an absolute core_pattern, a new file of root's that no link can

@@ -43,6 +43,9 @@
 	case SYS_ARCH_EPOLL_CREATE: *ret = (int)a[0] <= 0 ? -EINVAL : sys_epoll_create1(0); break; \
 	case SYS_ARCH_EVENTFD: *ret = sys_eventfd2((unsigned int)a[0], 0); break;   /* eventfd(initval): no flags argument */ \
 	case SYS_ARCH_INOTIFY_INIT: *ret = sys_inotify_init1(0); break; \
+	case SYS_ARCH_PAUSE:   *ret = sys_pause(); break; \
+	case SYS_ARCH_MKNOD:   *ret = sys_mknod((const char*)a[0], (mode_t)a[1], (uint64_t)(uint32_t)a[2]); break; \
+	case SYS_ARCH_EPOLL_WAIT: *ret = sys_epoll_pwait((int)a[0], (linux_epoll_event_t*)a[1], (int)a[2], (int)a[3], NULL); break; \
 	case O32_NANOSLEEP:       *ret = sys_nanosleep_time32((const void *)a[0], (void *)a[1]); break; \
 	case O32_CLOCK_GETTIME:   *ret = sys_clock_gettime_time32((int)a[0], (void *)a[1]); break; \
 	case O32_CLOCK_SETTIME:   *ret = sys_clock_settime_time32((int)a[0], (const void *)a[1]); break; \
