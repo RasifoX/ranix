@@ -18,6 +18,7 @@
 #   lang    a Turkish letter anywhere in the tree outside test data (tests/ntfs): English only
 #   secret  an API key, token, private key, clear password, private path, home network address
 #           or private e-mail anywhere in the tree: nothing private is published
+#   merge   a merge conflict marker left in a file (a line opening with seven < or > and a space)
 #   overwrite with GATE_BASE=<tree before the change>: a userspace/test_*.c that exists in both trees
 #           but lost more than 80% of its lines (another test written over it)
 # The baseline only shrinks: when you fix an exception, run --baseline and commit it.
@@ -174,12 +175,37 @@ if os.environ.get('GATE_PRIVATE'):
 SECRET_OK = ('rasifox34@gmail.com',)   # the licensor's published address (SPDX, CONTRIBUTING)
 secret_bad = []
 import subprocess
-tracked = subprocess.run(['git', 'ls-files', '-co', '--exclude-standard'], capture_output=True, text=True).stdout.split('\n')
+# The files to scan: git's list where there is a repository; else (a pod
+# workspace has no .git) a walk minus what .gitignore names. Before the walk,
+# a workspace gave git an error, an empty list, and a scan that passed having
+# read nothing. An empty list is a failure, never a pass.
+def tree_files():
+    g = subprocess.run(['git', 'ls-files', '-co', '--exclude-standard'], capture_output=True, text=True)
+    if g.returncode == 0: return g.stdout.split('\n')
+    import fnmatch
+    pats = [l.strip() for l in open('.gitignore') if l.strip() and not l.startswith('#')] if os.path.exists('.gitignore') else []
+    def ignored(rel, isdir):
+        for pt in pats:
+            d = pt.endswith('/'); pt = pt.rstrip('/')
+            if d and not isdir: continue
+            if ('/' in pt and fnmatch.fnmatch(rel, pt.lstrip('/'))) or fnmatch.fnmatch(os.path.basename(rel), pt): return True
+        return False
+    out = []
+    for dp, dn, fn in os.walk('.'):
+        rel = os.path.relpath(dp)
+        dn[:] = sorted(d for d in dn if d not in ('.git', '.pod-ws') and not ignored(os.path.normpath(os.path.join(rel, d)), True))
+        out += [os.path.normpath(os.path.join(rel, f)) for f in sorted(fn) if f != '.pod-ws' and not ignored(os.path.normpath(os.path.join(rel, f)), False)]
+    return out
+tracked = [t for t in tree_files() if t]
+if not tracked:
+    secret_bad.append('secret\t.   (no files to scan: neither git nor a walk found any)')
 for q in sorted(t for t in tracked if t and t != 'tools/gate.sh' and not t.startswith('build/')):   # this file names the patterns
     if True:
         try: txt = open(q, encoding='utf-8').read()
         except (OSError, UnicodeDecodeError): continue
         for i, l in enumerate(txt.split('\n'), 1):
+            if l.startswith(('<' * 7 + ' ', '>' * 7 + ' ', '|' * 7 + ' ')):
+                secret_bad.append(f'merge\t{q}:{i}   (merge conflict marker: resolve the conflict)')
             for what, rx in SECRET:
                 m = re.search(rx, l)
                 if not m: continue
