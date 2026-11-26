@@ -726,12 +726,13 @@ static long sys_getcpu(unsigned int *cpu, unsigned int *node, void *tcache)
 	return 0;
 }
 
+/* Linux: up to sizeof(sigset_t), that many bytes written */
 static long sys_rt_sigpending(uint64_t *uset, size_t sigsetsize)
 {
-	(void)sigsetsize;
-	if (!access_ok(uset, sizeof(uint64_t))) return -EFAULT;
+	if (sigsetsize > ARCH_SIGSET_BYTES) return -EINVAL;
+	if (!access_ok(uset, sigsetsize)) return -EFAULT;
 	uint64_t pending = task_current()->sig_pending;
-	return sigset_to_user(uset, pending) == 0 ? 0 : -14;
+	return sigset_to_user_n(uset, pending, sigsetsize) == 0 ? 0 : -14;
 }
 
 static long sys_rt_sigsuspend(const uint64_t *unewmask, size_t sigsetsize)

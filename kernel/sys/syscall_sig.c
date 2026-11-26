@@ -37,10 +37,10 @@ static long sys_rt_sigaction(int sig, const sigaction_t *act, sigaction_t *oldac
 
 static long sys_rt_sigprocmask(int how, const uint64_t *set, uint64_t *oldset, size_t sigsetsize)
 {
-	if (sigsetsize < 8) return -EINVAL;
+	if (!sigset_size_ok(sigsetsize)) return -EINVAL;   /* Linux: exactly sizeof(sigset_t) */
 	process_t *p = task_current();
 	if (oldset) {
-		if (sigset_to_user(oldset, p->sig_mask) != 0)
+		if (sigset_to_user_n(oldset, p->sig_mask, sigsetsize) != 0)
 			return -EFAULT;
 	}
 	if (set) {
@@ -152,7 +152,7 @@ static long sys_tkill(pid_t tid, int sig)
  * the loop dequeues before user mode is reached, so no handler runs. */
 static long sys_rt_sigtimedwait(const uint64_t *uset, void *uinfo, const linux_timespec_t *uto, size_t sz)
 {
-	if (sz != 8) return -EINVAL;
+	if (!sigset_size_ok(sz)) return -EINVAL;   /* 16 on mips: it waited for nothing */
 	uint64_t set;
 	if (sigset_from_user(&set, uset) != 0) return -EFAULT;
 	set &= ~((1UL << (SIGKILL - 1)) | (1UL << (SIGSTOP - 1)));

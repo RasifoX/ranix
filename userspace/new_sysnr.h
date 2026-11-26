@@ -26,4 +26,14 @@
 #define SYS_fchmodat2 NEW_SYSNR(452)
 #endif
 
+/* futex with libc's struct timespec: on a 32-bit ABI with 64-bit time (musl
+ * 1.2: mips o32, i386, arm32) that is futex_time64; plain futex there reads a
+ * 32-bit time, and a big-endian 64-bit tv_sec read as one is 0 (the wait timed
+ * out at once). 64-bit ABIs have the one futex. */
+#ifdef SYS_futex_time64
+#define SYS_futex_ts SYS_futex_time64
+#else
+#define SYS_futex_ts SYS_futex
+#endif
+
 #endif

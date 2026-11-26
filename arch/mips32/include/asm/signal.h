@@ -5,6 +5,10 @@
 #ifndef ASM_SIGNAL_H
 #define ASM_SIGNAL_H
 
+/* sigset_t is 128 signals on mips (_NSIG 128): 16 bytes, which musl and glibc
+ * pass as sigsetsize (include/kernel/sigset.h) */
+#define ARCH_SIGSET_BYTES 16
+
 /* Signal numbers as MIPS numbers them (Linux arch/mips uapi signal.h): SIGBUS
  * 10, SIGCHLD 18, SIGSTOP 23... and no SIGSTKFLT */
 #define SIGHUP     1

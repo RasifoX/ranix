@@ -9,6 +9,7 @@
  * word, it wakes until one waiter is woken. A private page stays private: the
  * child's wake must not reach the parent's copy. */
 #define _GNU_SOURCE
+#include "new_sysnr.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/futex.h>
@@ -21,7 +22,7 @@
 
 static long fut(volatile int *a, int op, int val, struct timespec *t)
 {
-	return syscall(SYS_futex, a, op, val, t, NULL, 0);
+	return syscall(SYS_futex_ts, a, op, val, t, NULL, 0);
 }
 
 /* the child wakes until somebody was woken (at most 2 s); the parent waits 3 s */

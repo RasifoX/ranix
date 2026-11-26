@@ -7,6 +7,14 @@
 
 #include <uapi/types.h>
 #include <kernel/hal.h>
+#include <asm/signal.h>
+
+/* The ABI's sigset_t in bytes: what sigsetsize must say (Linux asks for exactly
+ * this). 8 where there are 64 signals; mips has 128. */
+#ifndef ARCH_SIGSET_BYTES
+#define ARCH_SIGSET_BYTES 8
+#endif
+static inline int sigset_size_ok(unsigned long sz) { return sz == ARCH_SIGSET_BYTES; }
 
 /* A user sigset_t is an array of the ABI's longs, signal n at bit (n-1) % W of
  * word (n-1) / W. Read as one 64-bit value it is right only where a long is
@@ -23,12 +31,17 @@ static inline int sigset_from_user(uint64_t *k, const void *u)
 	return 0;
 }
 
-static inline int sigset_to_user(void *u, uint64_t k)
+/* n bytes of the ABI's set (at most ARCH_SIGSET_BYTES): signals past the
+ * kernel's 64 read as none (on mips the upper half of a 16-byte set was left as
+ * the caller's buffer had it) */
+static inline int sigset_to_user_n(void *u, uint64_t k, unsigned long n)
 {
-	unsigned long w[8 / sizeof(unsigned long)];
-	for (unsigned i = 0; i < sizeof w / sizeof w[0]; i++)
+	unsigned long w[ARCH_SIGSET_BYTES / sizeof(unsigned long)] = { 0 };
+	for (unsigned i = 0; i < 8 / sizeof(unsigned long); i++)
 		w[i] = (unsigned long)(k >> (i * 8 * sizeof(unsigned long)));
-	return copy_to_user(u, w, sizeof w) != 0 ? -1 : 0;
+	if (n > sizeof w) n = sizeof w;
+	return copy_to_user(u, w, n) != 0 ? -1 : 0;
 }
+static inline int sigset_to_user(void *u, uint64_t k) { return sigset_to_user_n(u, k, 8); }
 
 #endif

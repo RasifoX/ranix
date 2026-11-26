@@ -9,6 +9,7 @@
  * pthread_cond_timedwait waits this way: Claude Code (Bun) threads slept until
  * some unrelated wake-up, and its first start took ~97 s instead of ~1 s. */
 #define _GNU_SOURCE
+#include "new_sysnr.h"
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -28,7 +29,7 @@ static int wait_until(clockid_t clk, int flags, long ms)
 	struct timespec d; clock_gettime(clk, &d);
 	d.tv_nsec += ms * 1000000L; d.tv_sec += d.tv_nsec / 1000000000L; d.tv_nsec %= 1000000000L;
 	double t0 = mono_ms();
-	long r = syscall(SYS_futex, &word, FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG | flags, 0, &d, NULL, 0xffffffffu);
+	long r = syscall(SYS_futex_ts, &word, FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG | flags, 0, &d, NULL, 0xffffffffu);
 	int e = errno; double dt = mono_ms() - t0;
 	if (r != -1 || e != ETIMEDOUT || dt < ms - 5 || dt > ms + 400) {
 		printf("FAIL %s: r=%ld errno=%d after %.0f ms (want ETIMEDOUT after %ld ms)\n",

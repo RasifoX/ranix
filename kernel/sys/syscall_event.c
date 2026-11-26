@@ -1065,7 +1065,7 @@ static vfs_fops_t signalfd_fops = {
 
 static long sys_signalfd4(int fd, const uint64_t *umask, size_t sigsetsize, int flags)
 {
-    if (sigsetsize != 8 || (flags & ~(O_NONBLOCK | O_CLOEXEC))) return -EINVAL;
+    if (!sigset_size_ok(sigsetsize) || (flags & ~(O_NONBLOCK | O_CLOEXEC))) return -EINVAL;
     uint64_t kmask = 0;
     if (umask && sigset_from_user(&kmask, umask) != 0) return -EFAULT;
     /* a read clears what it reports: SIGKILL must not be consumed that way */

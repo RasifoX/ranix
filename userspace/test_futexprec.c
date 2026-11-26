@@ -6,6 +6,7 @@
  * overshoot under 400 us (LTP allows 400 us for a context switch) for 1 ms (LTP futex_wait05; pthread timed waits and
  * sigtimedwait share the path). */
 #define _GNU_SOURCE
+#include "new_sysnr.h"
 #include <linux/futex.h>
 #include <signal.h>
 #include <stdio.h>
@@ -29,7 +30,7 @@ int main(void)
 		for (int i = 0; i < 40; i++) {
 			struct timespec d = { 0, 1000000 };
 			long long a = ns();
-			if (how == 0) syscall(SYS_futex, &word, FUTEX_WAIT_PRIVATE, 0, &d, NULL, 0);
+			if (how == 0) syscall(SYS_futex_ts, &word, FUTEX_WAIT_PRIVATE, 0, &d, NULL, 0);
 			else sigtimedwait(&set, NULL, &d);
 			over[i] = ns() - a - 1000000;
 			if (over[i] < 0) early++;

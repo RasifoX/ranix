@@ -12,6 +12,7 @@
  *   test_killwins          all wait cases          -> last line "OK" / "FAIL ..."
  *   test_killwins kwatch   a loop that never checks (13 s): the kstall watch must
  *                          name it, and the kill must land when it returns. */
+#include "new_sysnr.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -110,7 +111,7 @@ static void park(int which)
 		open(f, O_RDONLY);
 		break;
 	}
-	case C_FUTEX: { static int v; syscall(SYS_futex, &v, FUTEX_WAIT, 0, NULL, NULL, 0); break; }
+	case C_FUTEX: { static int v; syscall(SYS_futex_ts, &v, FUTEX_WAIT, 0, NULL, NULL, 0); break; }
 	case C_SLEEP: sleep(100); break;
 	case C_WAITPID: {
 		pid_t g = fork();
