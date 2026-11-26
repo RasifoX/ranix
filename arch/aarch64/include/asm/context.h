@@ -329,4 +329,7 @@ typedef struct {
 /* the highest syscall number this ABI has (tables indexed by number) */
 #define ARCH_SYSCALL_NR_MAX  SYS_ARCH_ASESS
 
+/* no FPU image of its own yet: the frame carries what this arch saves */
+#define ARCH_FPU_BYTES 16
+
 #endif

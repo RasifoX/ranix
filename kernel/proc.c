@@ -269,6 +269,7 @@ static void init_build_stack(process_t *p, const process_t *current, const char 
 #undef PUTW
 
 	arch_context_init_user(ctx, jump_entry, sp);
+	arch_fpu_init(p);   /* loaded when it is first switched to */
 
 	if (old_vm) arch_vm_switch((uint64_t)old_vm->root, old_vm->asid);
 	else arch_vm_switch((uint64_t)kernel_vm_space->root, 0);
@@ -441,6 +442,9 @@ static void new_task_ctx(process_t *child, process_t *parent, uint64_t newsp)
 	uint8_t *ksp = child->kstack + kstack_size_val;
 	arch_context_t *cctx = (arch_context_t *)(ksp - sizeof(arch_context_t));
 	memcpy(cctx, parent->in_syscall ? parent->uctx : parent->ctx, sizeof(arch_context_t));   /* a sleep moves ctx */
+	/* the FPU as the parent has it now: in the registers if it is running here */
+	if (parent == task_current()) arch_fpu_save(parent);
+	memcpy(child->fpu, parent->fpu, sizeof child->fpu);
 	CTX_SYSCALL_RET(cctx, 0);
 	/* clone/vfork with an explicit child stack (e.g. glibc posix_spawn passes
 	 * CLONE_VM|CLONE_VFORK + a stack): the child must run on it, not inherit

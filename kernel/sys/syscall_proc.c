@@ -2027,6 +2027,8 @@ static void exec_start_context(process_t *p, uint64_t jump_entry, uint64_t sp)
 	 * file can do either, and the entry point must land in the syscall's frame */
 	p->ctx = p->uctx;
 	arch_context_init_user(p->ctx, jump_entry, sp);
+	arch_fpu_init(p);   /* the new image starts from the reset state, in the registers too */
+	if (p == task_current()) arch_fpu_load(p);
 
 	/* reset TLS */
 	p->tls_base = 0;

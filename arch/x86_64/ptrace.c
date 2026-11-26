@@ -43,14 +43,18 @@ void arch_ptrace_single_step(arch_context_t *c, int on)
 	else    c->rflags &= ~(1UL << 8);
 }
 
-void *arch_ptrace_fpregs(arch_context_t *c, size_t *len)
+/* the tracee is stopped, off the CPU: its FPU state is in its task, put
+ * there when it left the CPU (arch_fpu_switch) */
+void *arch_ptrace_fpregs(process_t *t, arch_context_t *c, size_t *len)
 {
-	*len = sizeof(c->fxsave);
-	return c->fxsave;
+	(void)c;
+	*len = 512;   /* the fxsave image */
+	return t->fpu;
 }
 
-/* reserved MXCSR bits would #GP in fxrstor */
-void arch_ptrace_fpregs_written(arch_context_t *c)
+/* reserved MXCSR bits would #GP in fxrstor; loaded when it runs next */
+void arch_ptrace_fpregs_written(process_t *t, arch_context_t *c)
 {
-	*(uint32_t *)&c->fxsave[24] &= 0xffff;
+	(void)c;
+	*(uint32_t *)&t->fpu[24] &= 0xffff;
 }

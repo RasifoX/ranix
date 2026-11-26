@@ -1182,6 +1182,7 @@ void schedule(void)
 	next->ticks_remaining = sched_slice(next);
 
 	arch_save_tls(prev);
+	arch_fpu_switch(prev, next);   /* the FPU changes hands here, and only here */
 
 	if (next->pid != 0 && next->kstack &&
 	    *(uint64_t *)next->kstack != KSTACK_CANARY)

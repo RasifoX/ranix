@@ -37,7 +37,7 @@ void arch_ptrace_set_regs(arch_context_t *c, const ptrace_regs_t *ur);
 /* single-step on the next return to user mode (or not) */
 void arch_ptrace_single_step(arch_context_t *c, int on);
 /* the FP register image a tracer sees, and its size; NULL when there is none */
-void *arch_ptrace_fpregs(arch_context_t *c, size_t *len);
-void  arch_ptrace_fpregs_written(arch_context_t *c);   /* after a tracer wrote it */
+void *arch_ptrace_fpregs(struct process *t, arch_context_t *c, size_t *len);
+void  arch_ptrace_fpregs_written(struct process *t, arch_context_t *c);   /* after a tracer wrote it */
 
 #endif

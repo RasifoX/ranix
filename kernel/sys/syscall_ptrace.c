@@ -284,12 +284,12 @@ static long ptrace_regset(process_t *tracee, uint64_t type, uint64_t uiov, int w
 	if (type == NT_FPREGSET) {
 		arch_context_t *c = tracee->uctx ? tracee->uctx : tracee->ctx;
 		size_t fl = 0;
-		void *fp = c ? arch_ptrace_fpregs(c, &fl) : NULL;
+		void *fp = c ? arch_ptrace_fpregs(tracee, c, &fl) : NULL;
 		if (!fp) return -EINVAL;               /* no FP image a tracer can see */
 		uint64_t n = iov.len < fl ? iov.len : fl;
 		if (write) {
 			if (copy_from_user(fp, iov.base, n) != 0) return -EFAULT;
-			arch_ptrace_fpregs_written(c);
+			arch_ptrace_fpregs_written(tracee, c);
 			return 0;
 		}
 		if (copy_to_user(iov.base, fp, n) != 0) return -EFAULT;
@@ -352,12 +352,12 @@ static long ptrace_regs_req(process_t *p, process_t *tracee, long request, uint6
 		arch_context_t *c = tracee->uctx ? tracee->uctx : tracee->ctx;
 		if (!c) return -EIO;
 		size_t fl = 0;
-		void *fp = arch_ptrace_fpregs(c, &fl);
+		void *fp = arch_ptrace_fpregs(tracee, c, &fl);
 		if (!fp) return -EIO;
 		if (request == PTRACE_GETFPREGS)
 			return copy_to_user((void *)data, fp, fl) ? -14 : 0;
 		if (copy_from_user(fp, (void *)data, fl) != 0) return -EFAULT;
-		arch_ptrace_fpregs_written(c);
+		arch_ptrace_fpregs_written(tracee, c);
 		return 0;
 	}
 

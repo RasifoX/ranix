@@ -250,6 +250,12 @@ typedef struct process {
 	uint64_t        tls_base;
 	uint64_t        user_gs_base;   /* x86_64 arch_prctl(ARCH_SET_GS); Wine keeps its TEB here */
 
+	/* ── the user's FPU/vector state, while it is off the CPU ─────────────
+	 * Saved and loaded at a task switch only (arch_fpu_switch): the kernel
+	 * never uses these registers, so an interrupt or a call that does not
+	 * switch tasks leaves them in place. */
+	uint8_t         fpu[ARCH_FPU_BYTES] __attribute__((aligned(16)));
+
 	/* ── wait queue tracking ──────────────────── */
 	int             sleeping_on_queue; /* 1 when sleeping via sleep_on/sleep_on_locked */
 	uint64_t        wake_deadline;     /* tick to wake at (0 = none); for timed sleeps */
@@ -464,6 +470,11 @@ process_t *task_get(int index);
 
 /* process lifecycle */
 pid_t      proc_create(const char *name, void (*fn)(void));
+/* a task's FPU/vector state (process_t.fpu), kept at task switches only */
+void       arch_fpu_save(process_t *p);     /* the registers into p->fpu (p is current) */
+void       arch_fpu_load(process_t *p);     /* p->fpu into the registers */
+void       arch_fpu_init(process_t *p);     /* the reset state */
+void       arch_fpu_switch(process_t *prev, process_t *next);
 pid_t      proc_exec(const char *name, const void *elf_data, size_t elf_len);
 void       proc_set_cmdline(process_t *p, const char *block, uint32_t len); /* replace /proc/<pid>/cmdline argv (NUL-separated) */
 void       vma_add(process_t *p, uint64_t vaddr, uint64_t size, uint32_t flags);

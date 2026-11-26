@@ -16,6 +16,7 @@
 #include <kernel/mm/pmm.h>
 #include <kernel/sysvipc.h>
 #include <kernel/errno.h>
+#include <kernel/proc.h>
 #include <kernel/termios_abi.h>
 #include <asm/mmu.h>
 #include <drivers/serial/uart.h>
@@ -144,3 +145,9 @@ WEAK int arch_errno_generic(int e) { return e; }
 
 /* ranix.wdtest=stack where the arch has no way to break its stack on purpose */
 WEAK void arch_wdtest_bad_stack(void) { kpanic("wdtest: no bad-stack injection on this arch"); }
+
+/* an arch whose frames still carry the FPU state has nothing to keep apart */
+WEAK void arch_fpu_save(process_t *p) { (void)p; }
+WEAK void arch_fpu_load(process_t *p) { (void)p; }
+WEAK void arch_fpu_init(process_t *p) { (void)p; }
+WEAK void arch_fpu_switch(process_t *prev, process_t *next) { (void)prev; (void)next; }

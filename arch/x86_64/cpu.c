@@ -286,11 +286,7 @@ void arch_context_init_user(arch_context_t *ctx, uint64_t entry, uint64_t ustack
 	ctx->rflags = ARCH_SPSR_USER_TASK;
 	ctx->rsp    = ustack_top;
 	ctx->ss     = GDT_USER_DATA;
-	/* Architectural FPU/SSE reset state for a fresh process: the first
-	 * return-to-user fxrstors this image, so a zeroed area would load
-	 * FCW=0 / MXCSR=0 instead of the standard 0x037f / 0x1f80. */
-	*(uint16_t *)&ctx->fxsave[0]  = 0x037f;   /* FCW */
-	*(uint32_t *)&ctx->fxsave[24] = 0x1f80;   /* MXCSR */
+	/* the FPU's reset state is the task's (arch_fpu_init), not the frame's */
 }
 
 /* RDSEED where the CPU has it, else RDRAND; each may come back empty for a
@@ -556,4 +552,77 @@ void arch_dcache_wb_range(void *p, size_t len)
 	else
 		for (; q < end; q += 64) __asm__ volatile("clflush (%0)" :: "r"(q) : "memory");
 	__asm__ volatile("mfence" ::: "memory");
+}
+
+/* ── a task's FPU/vector state, kept at task switches only ───────────────
+ * The kernel is built with -mno-sse -mno-avx and never uses these registers,
+ * so the user's values stay in them across interrupts and system calls; they
+ * are put away when the task leaves the CPU and taken back when one comes in.
+ * Saving them on every kernel entry, as the frames did, cost each interrupt
+ * and each call two 512-byte copies and 32 ymm half moves. Layout: the fxsave
+ * area, then the upper halves of ymm0-15 when AVX is on. */
+void arch_fpu_save(process_t *p)
+{
+	__asm__ volatile("fxsave64 (%0)" :: "r"(p->fpu) : "memory");
+	if (avx_on)
+		__asm__ volatile(
+		"vextractf128 $1, %%ymm0, 512(%0)\n\t"
+		"vextractf128 $1, %%ymm1, 528(%0)\n\t"
+		"vextractf128 $1, %%ymm2, 544(%0)\n\t"
+		"vextractf128 $1, %%ymm3, 560(%0)\n\t"
+		"vextractf128 $1, %%ymm4, 576(%0)\n\t"
+		"vextractf128 $1, %%ymm5, 592(%0)\n\t"
+		"vextractf128 $1, %%ymm6, 608(%0)\n\t"
+		"vextractf128 $1, %%ymm7, 624(%0)\n\t"
+		"vextractf128 $1, %%ymm8, 640(%0)\n\t"
+		"vextractf128 $1, %%ymm9, 656(%0)\n\t"
+		"vextractf128 $1, %%ymm10, 672(%0)\n\t"
+		"vextractf128 $1, %%ymm11, 688(%0)\n\t"
+		"vextractf128 $1, %%ymm12, 704(%0)\n\t"
+		"vextractf128 $1, %%ymm13, 720(%0)\n\t"
+		"vextractf128 $1, %%ymm14, 736(%0)\n\t"
+		"vextractf128 $1, %%ymm15, 752(%0)\n\t"
+		:: "r"(p->fpu) : "memory");
+}
+
+void arch_fpu_load(process_t *p)
+{
+	__asm__ volatile("fxrstor64 (%0)" :: "r"(p->fpu) : "memory");
+	if (avx_on)
+		__asm__ volatile(
+		"vinsertf128 $1, 512(%0), %%ymm0, %%ymm0\n\t"
+		"vinsertf128 $1, 528(%0), %%ymm1, %%ymm1\n\t"
+		"vinsertf128 $1, 544(%0), %%ymm2, %%ymm2\n\t"
+		"vinsertf128 $1, 560(%0), %%ymm3, %%ymm3\n\t"
+		"vinsertf128 $1, 576(%0), %%ymm4, %%ymm4\n\t"
+		"vinsertf128 $1, 592(%0), %%ymm5, %%ymm5\n\t"
+		"vinsertf128 $1, 608(%0), %%ymm6, %%ymm6\n\t"
+		"vinsertf128 $1, 624(%0), %%ymm7, %%ymm7\n\t"
+		"vinsertf128 $1, 640(%0), %%ymm8, %%ymm8\n\t"
+		"vinsertf128 $1, 656(%0), %%ymm9, %%ymm9\n\t"
+		"vinsertf128 $1, 672(%0), %%ymm10, %%ymm10\n\t"
+		"vinsertf128 $1, 688(%0), %%ymm11, %%ymm11\n\t"
+		"vinsertf128 $1, 704(%0), %%ymm12, %%ymm12\n\t"
+		"vinsertf128 $1, 720(%0), %%ymm13, %%ymm13\n\t"
+		"vinsertf128 $1, 736(%0), %%ymm14, %%ymm14\n\t"
+		"vinsertf128 $1, 752(%0), %%ymm15, %%ymm15\n\t"
+		:: "r"(p->fpu) : "memory");
+}
+
+/* the architectural reset state: FCW 0x037f, MXCSR 0x1f80, the rest 0 */
+void arch_fpu_init(process_t *p)
+{
+	memset(p->fpu, 0, sizeof p->fpu);
+	*(uint16_t *)&p->fpu[0]  = 0x037f;
+	*(uint32_t *)&p->fpu[24] = 0x1f80;
+}
+
+/* A switch from prev to next on this CPU: a task with an address space of its
+ * own puts its state away (always: it may run next on another CPU) and the
+ * next such task takes its own. Kernel threads have no user state to keep. */
+void arch_fpu_switch(process_t *prev, process_t *next)
+{
+	if (prev == next) return;
+	if (prev && prev->vm) arch_fpu_save(prev);
+	if (next && next->vm) arch_fpu_load(next);
 }

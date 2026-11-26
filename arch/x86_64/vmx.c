@@ -936,6 +936,9 @@ static int run_loaded(kvm_vcpu_t *v)
 	kvm_msr_host_save(v);
 	kvm_mmio_flags(v);
 	if (v->apic) apic_events(v);
+	/* the VMM's own FPU state is live in the registers (task switches keep it):
+	 * put it away before the guest's goes in, and take it back after */
+	arch_fpu_save(task_current());
 	fpu_load(v);
 	v->guest_cpu = cpu;
 	smp_mb();   /* guest_cpu before ept_gen: see kvm_vm_quiesce */
@@ -976,6 +979,7 @@ static int run_loaded(kvm_vcpu_t *v)
 	 * Linux reports them on every return to userspace. */
 	run_report(v);
 	fpu_save(v);
+	arch_fpu_load(task_current());
 	vmcs_put(v, f);
 	return ret;
 }

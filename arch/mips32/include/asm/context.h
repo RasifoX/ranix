@@ -407,4 +407,7 @@ void mips_syscall_ret(arch_context_t *ctx, long v);
 /* the highest syscall number this ABI has (tables indexed by number) */
 #define ARCH_SYSCALL_NR_MAX  4999
 
+/* no FPU image of its own yet: the frame carries what this arch saves */
+#define ARCH_FPU_BYTES 16
+
 #endif

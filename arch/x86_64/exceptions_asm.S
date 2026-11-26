@@ -24,49 +24,11 @@
 	pushq %r14
 	pushq %r15
 	subq  $768, %rsp
-	fxsave (%rsp)
-	cmpb  $0, avx_on(%rip)
-	je    .Lno_avx_save\@
-	vextractf128 $1, %ymm0,  512(%rsp)
-	vextractf128 $1, %ymm1,  528(%rsp)
-	vextractf128 $1, %ymm2,  544(%rsp)
-	vextractf128 $1, %ymm3,  560(%rsp)
-	vextractf128 $1, %ymm4,  576(%rsp)
-	vextractf128 $1, %ymm5,  592(%rsp)
-	vextractf128 $1, %ymm6,  608(%rsp)
-	vextractf128 $1, %ymm7,  624(%rsp)
-	vextractf128 $1, %ymm8,  640(%rsp)
-	vextractf128 $1, %ymm9,  656(%rsp)
-	vextractf128 $1, %ymm10, 672(%rsp)
-	vextractf128 $1, %ymm11, 688(%rsp)
-	vextractf128 $1, %ymm12, 704(%rsp)
-	vextractf128 $1, %ymm13, 720(%rsp)
-	vextractf128 $1, %ymm14, 736(%rsp)
-	vextractf128 $1, %ymm15, 752(%rsp)
-.Lno_avx_save\@:
+	/* the FPU stays as it is: saved at a task switch (arch_fpu_switch) */
 .endm
 
 .macro restore_context
-	fxrstor (%rsp)
-	cmpb  $0, avx_on(%rip)
-	je    .Lno_avx_rest\@
-	vinsertf128 $1, 512(%rsp), %ymm0,  %ymm0
-	vinsertf128 $1, 528(%rsp), %ymm1,  %ymm1
-	vinsertf128 $1, 544(%rsp), %ymm2,  %ymm2
-	vinsertf128 $1, 560(%rsp), %ymm3,  %ymm3
-	vinsertf128 $1, 576(%rsp), %ymm4,  %ymm4
-	vinsertf128 $1, 592(%rsp), %ymm5,  %ymm5
-	vinsertf128 $1, 608(%rsp), %ymm6,  %ymm6
-	vinsertf128 $1, 624(%rsp), %ymm7,  %ymm7
-	vinsertf128 $1, 640(%rsp), %ymm8,  %ymm8
-	vinsertf128 $1, 656(%rsp), %ymm9,  %ymm9
-	vinsertf128 $1, 672(%rsp), %ymm10, %ymm10
-	vinsertf128 $1, 688(%rsp), %ymm11, %ymm11
-	vinsertf128 $1, 704(%rsp), %ymm12, %ymm12
-	vinsertf128 $1, 720(%rsp), %ymm13, %ymm13
-	vinsertf128 $1, 736(%rsp), %ymm14, %ymm14
-	vinsertf128 $1, 752(%rsp), %ymm15, %ymm15
-.Lno_avx_rest\@:
+	/* the FPU is the task's already (arch_fpu_switch) */
 	addq  $768, %rsp
 	popq  %r15
 	popq  %r14

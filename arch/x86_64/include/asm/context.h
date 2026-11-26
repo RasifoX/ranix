@@ -30,6 +30,9 @@ typedef struct {
 	uint64_t rip, cs, rflags, rsp, ss;
 } arch_context_t;
 
+/* a task's FPU image (process_t.fpu): the fxsave area, then ymm0-15's upper halves */
+#define ARCH_FPU_BYTES 768
+
 #define ARCH_SPSR_KERNEL_TASK  0x202UL   /* RFLAGS kernel: IF=1 */
 #define ARCH_SPSR_USER_TASK    0x202UL   /* RFLAGS user:   IF=1 */
 

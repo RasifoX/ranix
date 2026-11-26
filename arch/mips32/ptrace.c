@@ -27,8 +27,8 @@ void arch_ptrace_set_regs(arch_context_t *c, const ptrace_regs_t *ur)
 /* no hardware single step on these cores: TODO (Linux breaks at the next pc) */
 void arch_ptrace_single_step(arch_context_t *c, int on) { (void)c; (void)on; }
 
-void *arch_ptrace_fpregs(arch_context_t *c, size_t *len) { (void)c; *len = 0; return 0; }
-void  arch_ptrace_fpregs_written(arch_context_t *c) { (void)c; }
+void *arch_ptrace_fpregs(process_t *t, arch_context_t *c, size_t *len) { (void)t; (void)c; *len = 0; return 0; }
+void  arch_ptrace_fpregs_written(process_t *t, arch_context_t *c) { (void)t; (void)c; }
 
 /* struct user_pt_regs (Linux arch/mips uapi): regs[32], lo, hi, cp0_epc,
  * cp0_badvaddr, cp0_status, cp0_cause, each a __u64 that a 32-bit kernel

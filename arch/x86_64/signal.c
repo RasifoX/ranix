@@ -108,8 +108,10 @@ void arch_sig_setup_frame(arch_context_t *tf, process_t *p, int sig, void (*hand
 	*(uint64_t *)(usp + 144) = tf->r14;
 	*(uint64_t *)(usp + 152) = tf->r15;
 	*(uint64_t *)(usp + 160) = 0;
-	memcpy((void *)(usp + 168), tf->fxsave, sizeof(tf->fxsave));  /* 16-aligned */
-	memcpy((void *)(usp + 1240), tf->ymmh, sizeof(tf->ymmh));
+	/* the FPU is in the registers (it is kept at task switches): take it */
+	arch_fpu_save(p);
+	memcpy((void *)(usp + 168), p->fpu, 512);          /* fxsave image, 16-aligned */
+	memcpy((void *)(usp + 1240), p->fpu + 512, 256);   /* ymm upper halves */
 	if (siginfo_wanted) sig_put_siginfo((uint8_t *)(usp + 680), si);
 	sig_fill_ucontext(tf, p, sig, (uint8_t *)(usp + 808), uframe, old_mask);
 	usp = uframe;
@@ -132,12 +134,12 @@ void arch_rt_sigreturn(arch_context_t *ctx, process_t *p)
 	/* After handler ret + restorer syscall, ctx->rsp = frame_base+8.
 	 * Frame layout matches signal_dispatch: offsets from frame_base+8. */
 	uint64_t base = ctx->rsp;
-	uint8_t kframe[160 + sizeof(ctx->fxsave)] __attribute__((aligned(16)));
+	uint8_t kframe[160 + 512] __attribute__((aligned(16)));
 	if (copy_from_user(kframe, (void *)base, sizeof(kframe)) != 0) {
 		p->exit_code = SIGSEGV; p->killed_by_sig = 1;
 		task_exit();
 	}
-	if (copy_from_user(ctx->ymmh, (void *)(base + 1232), sizeof(ctx->ymmh)) != 0) {
+	if (copy_from_user(p->fpu + 512, (void *)(base + 1232), 256) != 0) {
 		p->exit_code = SIGSEGV; p->killed_by_sig = 1;
 		task_exit();
 	}
@@ -165,9 +167,10 @@ void arch_rt_sigreturn(arch_context_t *ctx, process_t *p)
 	ctx->r13      = *(uint64_t *)(kf + 128);
 	ctx->r14      = *(uint64_t *)(kf + 136);
 	ctx->r15      = *(uint64_t *)(kf + 144);
-	memcpy(ctx->fxsave, (void *)(kf + 160), sizeof(ctx->fxsave));
+	memcpy(p->fpu, (void *)(kf + 160), 512);
 	/* fxrstor runs in ring 0 and #GPs on a reserved MXCSR bit */
-	*(uint32_t *)&ctx->fxsave[24] &= 0xffff;
+	*(uint32_t *)&p->fpu[24] &= 0xffff;
+	arch_fpu_load(p);   /* back into the registers: no frame restores it now */
 	/* A handler edits the ucontext it was given: a JIT moves rip past a trapping
 	 * instruction, Go injects a call. That copy is what the program sees as its
 	 * registers, so it wins over the frame's. Frame base + 808, as in signal.c. */
