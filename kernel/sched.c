@@ -298,6 +298,15 @@ void tick_notify(void)
 	}
 }
 
+/* /proc/stat's busy and idle time for the CPU this tick ran on, from both
+ * ticks: the BSP's (sched_tick) counted neither, so a one-CPU machine (the
+ * modem, a uniprocessor PC) showed all zeros to top and vmstat. */
+static void cpu_time_charge(cpu_context_t *cc, process_t *current)
+{
+	if (current->pid != 0) cc->busy_ticks++;
+	else cc->idle_ticks += cc->tick_slow ? TICK_SLOW : 1;
+}
+
 /* Per-CPU tick: scheduler accounting only, no global bookkeeping. Runs on
  * every CPU from its own local timer; the global walk (kernel_ticks, sleeper
  * wakeups, itimers, watchdog) stays on the BSP's tick_notify. */
@@ -308,12 +317,11 @@ void sched_tick_local(void)
 	if (!current) return;
 	current->ticks++;
 	cpu_context_t *cc = arch_get_cpu_ctx();
+	cpu_time_charge(cc, current);
 	if (current->pid != 0) {
 		run_charge(current);
-		cc->busy_ticks++;
 		cc->idle_run = 0;
 	} else {
-		cc->idle_ticks += cc->tick_slow ? TICK_SLOW : 1;
 		/* Nothing to do for a while: wake less often, so the core can really sleep.
 		 * Not the BSP, its tick is the clock. */
 		if (cc->cpu_id != 0 && !cc->tick_slow && ++cc->idle_run >= 8) {
@@ -884,6 +892,7 @@ void sched_tick(void)
 	if (!current) return;
 
 	current->ticks++;
+	cpu_time_charge(arch_get_cpu_ctx(), current);
 	if (current->pid != 0) run_charge(current);
 	itimer_charge_cpu(current);
 	kwatch_tick_local(current, arch_get_cpu_ctx());
