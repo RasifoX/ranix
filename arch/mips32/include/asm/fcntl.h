@@ -17,4 +17,15 @@
 #define O_NOFOLLOW  0x20000
 #define O_CLOEXEC   0x80000
 
+/* fcntl numbers mips gives its own (kernel/sys/syscall_fs.c turns them into the
+ * generic ones): the lock commands with 64-bit offsets are 33-35, as musl uses
+ * them; 14, 6 and 7 take the old struct flock with a 32-bit off_t (ABI_FLOCK32) */
+#define ABI_F_GETLK    14
+#define ABI_F_SETOWN   24
+#define ABI_F_GETOWN   23
+#define ABI_F_GETLK64  33
+#define ABI_F_SETLK64  34
+#define ABI_F_SETLKW64 35
+#define ABI_FLOCK32    1
+
 #endif

@@ -571,12 +571,39 @@ static int plock_would_deadlock(pid_t me, pid_t holder)
 	return 0;
 }
 
-/* F_GETLK/F_SETLK/F_SETLKW and the F_OFD_ forms on a pinned file */
-static long fcntl_lock(vfs_file_t *f, int cmd, uint64_t arg)
+/* The old struct flock of a 32-bit ABI (mips o32): a 32-bit off_t, l_sysid,
+ * padding. Read into the 64-bit one; written back from it, EOVERFLOW when the
+ * answer does not fit, as Linux's compat path. */
+typedef struct { int16_t l_type, l_whence; int32_t l_start, l_len, l_sysid, l_pid, pad[4]; } k_flock32;
+
+static int flock_in(k_flock *fl, uint64_t arg, int old32)
+{
+	if (!old32) return copy_from_user(fl, (const void *)arg, sizeof(*fl)) ? -EFAULT : 0;
+	k_flock32 o;
+	if (copy_from_user(&o, (const void *)arg, sizeof(o)) != 0) return -EFAULT;
+	memset(fl, 0, sizeof(*fl));
+	fl->l_type = o.l_type; fl->l_whence = o.l_whence;
+	fl->l_start = o.l_start; fl->l_len = o.l_len; fl->l_pid = o.l_pid;
+	return 0;
+}
+
+static int flock_out(uint64_t arg, const k_flock *fl, int old32)
+{
+	if (!old32) return copy_to_user((void *)arg, fl, sizeof(*fl)) ? -EFAULT : 0;
+	if (fl->l_start != (int32_t)fl->l_start || fl->l_len != (int32_t)fl->l_len) return -EOVERFLOW;
+	k_flock32 o = { .l_type = fl->l_type, .l_whence = fl->l_whence, .l_start = (int32_t)fl->l_start,
+	                .l_len = (int32_t)fl->l_len, .l_pid = fl->l_pid };
+	return copy_to_user((void *)arg, &o, sizeof(o)) ? -EFAULT : 0;
+}
+
+/* F_GETLK/F_SETLK/F_SETLKW and the F_OFD_ forms on a pinned file; old32: the
+ * 32-bit off_t struct flock of the ABI (flock_in) */
+static long fcntl_lock(vfs_file_t *f, int cmd, uint64_t arg, int old32)
 {
 	if (!f->inode) return -EBADF;
 	k_flock fl;
-	if (copy_from_user(&fl, (const void *)arg, sizeof(fl)) != 0) return -EFAULT;
+	int fe = flock_in(&fl, arg, old32);
+	if (fe) return fe;
 	/* OFD locks belong to the open file, so a fork child or a dup shares them
 	 * and a second open() of the same file conflicts even in one process. */
 	int ofd = cmd >= F_OFD_GETLK;
@@ -605,7 +632,7 @@ static long fcntl_lock(vfs_file_t *f, int cmd, uint64_t arg)
 		} else {
 			fl.l_type = 2; /* F_UNLCK: range is free */
 		}
-		return copy_to_user((void *)arg, &fl, sizeof(fl)) == 0 ? 0 : -14;
+		return flock_out(arg, &fl, old32);
 	}
 	if (fl.l_type == 2) { vfs_posix_unlock(f->inode, pid, start, end); return 0; } /* F_UNLCK */
 	int type = (fl.l_type == 1) ? 1 : 0;   /* F_WRLCK : F_RDLCK */
@@ -710,9 +737,36 @@ static long fcntl_lease(int fd, int cmd, uint64_t arg)
 	return -EINVAL;
 }
 
+/* The ABI's fcntl number as the generic one (asm/fcntl.h names where it differs:
+ * mips); -1 for a number the ABI does not have. *old32: a lock command taking the
+ * 32-bit off_t struct flock. */
+static int fcntl_cmd_generic(int cmd, int *old32)
+{
+	*old32 = 0;
+#ifdef ABI_F_GETLK64
+	if (cmd == ABI_F_GETLK64)  return F_GETLK;
+	if (cmd == ABI_F_SETLK64)  return F_SETLK;
+	if (cmd == ABI_F_SETLKW64) return F_SETLKW;
+#endif
+#ifdef ABI_F_GETLK
+	if (cmd == ABI_F_GETLK) { *old32 = ABI_FLOCK32; return F_GETLK; }
+	if (cmd == F_SETLK || cmd == F_SETLKW) { *old32 = ABI_FLOCK32; return cmd; }
+	if (cmd == F_GETLK) return -1;
+#endif
+#ifdef ABI_F_SETOWN
+	if (cmd == ABI_F_SETOWN) return F_SETOWN;
+	if (cmd == ABI_F_GETOWN) return F_GETOWN;
+	if (cmd == F_SETOWN || cmd == F_GETOWN) return -1;
+#endif
+	return cmd;
+}
+
 static long sys_fcntl(int fd, int cmd, uint64_t arg)
 {
 	process_t  *p = task_current();
+	int old32;
+	cmd = fcntl_cmd_generic(cmd, &old32);
+	if (cmd < 0) return -EINVAL;
 	/* on an O_PATH descriptor only the descriptor commands work (Linux) */
 	if (cmd != F_DUPFD && cmd != F_DUPFD_CLOEXEC && cmd != F_GETFD && cmd != F_SETFD &&
 	    cmd != F_GETFL) {
@@ -764,7 +818,7 @@ static long sys_fcntl(int fd, int cmd, uint64_t arg)
 		 * file under it (an OFD lock taken after that would outlive it) */
 		vfs_file_t *f = fget_raw(p->fds, fd);
 		if (!f) return -EBADF;
-		long r = fcntl_lock(f, cmd, arg);
+		long r = fcntl_lock(f, cmd, arg, old32);
 		fput(f);
 		return r;
 	}
