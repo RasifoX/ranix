@@ -6,6 +6,8 @@
  * truncated, mapped, executed, and charged to the right session. Two writers
  * growing one file must neither lose data nor miscount it. */
 #define _GNU_SOURCE
+#include <sys/sysinfo.h>
+#include <stdint.h>
 #include <elf.h>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -362,6 +364,15 @@ static void create_race(const char *dir)
 
 int main(void)
 {
+	/* the files here reach 200 MB of tmpfs and a 64 MB shared map: on a machine
+	 * with less than half a gigabyte (the 57 MB modem) that is the whole of RAM,
+	 * which Linux could not survive either; the watchdog reset the modem */
+	struct sysinfo si;
+	if (sysinfo(&si) == 0 && (uint64_t)si.totalram * si.mem_unit < 512ULL * MIB) {
+		printf("skip: %llu MB of RAM, the test needs 512\nOK\n",
+		       (unsigned long long)((uint64_t)si.totalram * si.mem_unit / MIB));
+		return 0;
+	}
 	alarm(150);
 	mkdir(MNT, 0755);
 	CHECK(mount("none", MNT, "tmpfs", 0, "size=200m") == 0, "mount tmpfs");
