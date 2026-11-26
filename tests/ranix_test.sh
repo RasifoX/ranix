@@ -618,6 +618,7 @@ check "c-lxattr"     "OK"  "$(timeout 8 /bin/test_lxattr 2>/dev/null | tail -1)"
 check "c-futex-timed" "OK" "$(timeout 8 /bin/test_futex_timed 2>/dev/null)"
 check "c-robustfutex" "OK" "$(timeout 8 /bin/test_robustfutex 2>/dev/null)"
 check "c-pipedata"    "OK" "$(timeout 40 /bin/test_pipedata 2>/dev/null | tail -1)"
+check "c-preadrace"   "OK" "$(timeout 60 /bin/test_preadrace /tmp 2>&1 | tail -1)"
 check "c-condvarstress" "OK" "$(timeout 90 /bin/test_condvarstress 2>/dev/null | tail -1)"
 check "c-spinstorm"   "OK"  "$(timeout 60 /bin/test_spinstorm 15 8 2>/dev/null | tail -1)"
 check "c-poll"       "OK"  "$(timeout 8 /bin/test_poll 2>/dev/null)"
@@ -791,6 +792,7 @@ check "ext2-multi-iso"    "ranix-mnt2-w|ranix-gpt-ok" "$(cat /mnt2/w2.txt 2>/dev
 # uid or gid past 65535 survives a remount (CPython test_posix.test_chown)
 check "c-ext2uid"         "OK"                 "$(timeout 30 /bin/test_ext2uid /dev/nvme0n1 /mnt2 2>&1 | tail -1)"
 check "c-mounttwice"      "OK"                 "$(timeout 30 /bin/test_mounttwice /dev/nvme0n1 /mnt2 2>&1 | tail -1)"
+check "c-preadrace-ext2" "OK"                 "$(timeout 60 /bin/test_preadrace /mnt2 1 2>&1 | tail -1)"
 check "c-ext2rw-1k"       "OK"                 "$(timeout 40 /bin/test_ext2rw /mnt 2>&1 | tail -1)"
 check "c-ext2rw-4k"       "OK"                 "$(timeout 40 /bin/test_ext2rw /mnt2 2>&1 | tail -1)"
 # one cached entry per name: a name made and removed while others look it up is

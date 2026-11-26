@@ -441,6 +441,8 @@ void       vfs_posix_drop_ofd(vfs_file_t *f);
 ssize_t    vfs_read(int fd, void *buf, size_t len);
 ssize_t    vfs_write(int fd, const void *buf, size_t len);
 off_t      vfs_seek(int fd, off_t off, int whence);
+ssize_t vfs_pread(int fd, void *buf, size_t len, off_t off);          /* the shared position untouched */
+ssize_t vfs_pwrite(int fd, const void *buf, size_t len, off_t off);
 int        vfs_mkdir(const char *path, mode_t mode);
 int        vfs_mkfifo(const char *path, mode_t mode);
 int        vfs_mknod(const char *path, mode_t mode, dev_t dev);

@@ -322,25 +322,13 @@ static long sys_fgetxattr(int fd, const char *n, void *v, size_t s)
 static long sys_pread64(int fd, void *buf, size_t count, off_t offset)
 {
 	if (!access_ok(buf, count)) return -EFAULT;
-	if (offset < 0) return -EINVAL;
-	off_t saved = vfs_seek(fd, 0, 1);
-	if (saved < 0) return saved;
-	vfs_seek(fd, offset, 0);
-	long n = vfs_read(fd, buf, count);
-	vfs_seek(fd, saved, 0);
-	return n;
+	return vfs_pread(fd, buf, count, offset);
 }
 
 static long sys_pwrite64(int fd, const void *buf, size_t count, off_t offset)
 {
 	if (!access_ok(buf, count)) return -EFAULT;
-	if (offset < 0) return -EINVAL;
-	off_t saved = vfs_seek(fd, 0, 1);
-	if (saved < 0) return saved;
-	vfs_seek(fd, offset, 0);
-	long n = vfs_write(fd, buf, count);
-	vfs_seek(fd, saved, 0);
-	return n;
+	return vfs_pwrite(fd, buf, count, offset);
 }
 
 static long sys_mremap(uint64_t old_addr, size_t old_size, size_t new_size,

@@ -3163,6 +3163,55 @@ ssize_t vfs_write(int fd, const void *buf, size_t len)
 	return r;
 }
 
+/* pread and pwrite: I/O at a given offset that leaves the file's position as
+ * it was. The position belongs to the open file, which every thread (and every
+ * process after fork) holding the descriptor shares. Moving it there and back,
+ * as these used to, let threads move it under each other: four threads reading
+ * one file got another block's bytes several times a second, and libext2fs,
+ * which reads bitmaps that way, made e2fsck report damage that was not on the
+ * disk (Casper, 11-27). A pwrite racing the same way lands in the wrong place.
+ * The I/O goes through a copy of the open file with a position of its own: the
+ * filesystem sees the same inode, flags and private data, and the shared
+ * position is never touched. A file with its own seek sets the copy's. */
+static ssize_t vfs_pio(int fd, void *buf, size_t len, off_t off, int write)
+{
+	if (off < 0) return -EINVAL;
+	process_t  *p = task_current();
+	vfs_file_t *f = fget(p->fds, fd);
+	if (!f) return -EBADF;
+	ssize_t r;
+	mode_t m = f->inode->mode;
+	vfs_file_t c;
+	if (S_ISFIFO(m) || (m & 0xF000) == 0xC000 /* socket */ || (S_ISCHR(m) && !(f->inode->fops && f->inode->fops->seek))) {
+		r = -ESPIPE;
+	} else if (S_ISDIR(m)) {
+		r = write ? -EBADF : -EISDIR;
+	} else if ((S_ISREG(m) || S_ISBLK(m) || S_ISCHR(m)) && (f->flags & 3) == (write ? O_RDONLY : O_WRONLY)) {
+		r = -EBADF;
+	} else if (!f->inode->fops || !(write ? (void *)f->inode->fops->write : (void *)f->inode->fops->read)) {
+		r = -EINVAL;
+	} else if (write && f->inode->swapfile) {
+		r = -ETXTBSY;
+	} else {
+		memcpy(&c, f, sizeof c);
+		/* Linux: on an O_APPEND file pwrite appends whatever the offset */
+		if (write && (f->flags & O_APPEND) && S_ISREG(m)) off = (off_t)f->inode->size;
+		c.pos = off;
+		r = 0;
+		if (f->inode->fops->seek) {
+			off_t at = f->inode->fops->seek(&c, off, SEEK_SET);
+			if (at < 0) r = at;
+		}
+		if (!r) r = write ? f->inode->fops->write(&c, buf, len) : f->inode->fops->read(&c, buf, len);
+	}
+	if (r > 0) notify_file(f, write ? IN_MODIFY : IN_ACCESS);
+	fput(f);
+	return r;
+}
+
+ssize_t vfs_pread(int fd, void *buf, size_t len, off_t off)         { return vfs_pio(fd, buf, len, off, 0); }
+ssize_t vfs_pwrite(int fd, const void *buf, size_t len, off_t off)  { return vfs_pio(fd, (void *)buf, len, off, 1); }
+
 off_t vfs_seek(int fd, off_t off, int whence)
 {
 	process_t  *p = task_current();
