@@ -933,9 +933,11 @@ void sched_tick(void)
 	 * producer) or deadline-armed. */
 	int do_itimer   = sched_itimer_armed > 0;
 	int do_deadline = dh_over && sched_next_wake && kernel_ticks >= sched_next_wake;
-	if (!dh_over) {
-		struct dh_ent due[64];
-		int n = dh_pop_due(kernel_ticks, due, 64);
+	/* due sleepers in batches of 16: a 64-entry batch was 1.5 KB of the frame
+	 * this timer interrupt adds to whichever task stack it lands on */
+	for (int n = 16; !dh_over && n == 16; ) {
+		struct dh_ent due[16];
+		n = dh_pop_due(kernel_ticks, due, 16);
 		for (int i = 0; i < n; i++) {
 			process_t *t = due[i].t;
 			if (due[i].pid <= 0 || due[i].pid >= proc_cnt || proctab[due[i].pid] != t) continue;

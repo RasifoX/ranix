@@ -109,6 +109,10 @@ void arch_reset_tls(struct process *p);   /* exec: no TLS base in the new image 
  * faulting it. kernel/optional.c: [fp] the caller's frame, [fp + 1] the return
  * address, in pointer-sized words (x86_64, aarch64). */
 int arch_frame_step(uintptr_t *fp, uintptr_t *ret);
+/* addr is a kernel address that must not be read: x86_64, a stack's guard page.
+ * The panic screen asks before it reads a stack word (a stack overflow's own
+ * panic has its stack pointer in the guard). */
+int arch_kaddr_unreadable(uint64_t addr);
 
 /* monotonic ns from the arch's clock source; 0 when it has none (the tick then) */
 uint64_t arch_mono_ns(void);

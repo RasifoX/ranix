@@ -457,7 +457,10 @@ static void panic_code_and_stack(const char *sym, uint64_t pc, uint64_t sp, int 
     }
 
     /* Raw stack words — a backstop when the frame-pointer unwind can't proceed. */
-    if (!compact && sp >= ARCH_KERNEL_VA_MIN && (sp & 7) == 0) {
+    /* a stack overflow's sp is in the guard page: start at the first word past it */
+    while (!compact && sp >= ARCH_KERNEL_VA_MIN && arch_kaddr_unreadable(sp) && (sp & 0xFFF)) sp += 8;
+    if (!compact && sp >= ARCH_KERNEL_VA_MIN && (sp & 7) == 0 && !arch_kaddr_unreadable(sp) &&
+        !arch_kaddr_unreadable(sp + 40)) {
         const uint64_t *s = (const uint64_t *)sp;
         kprintf("  stack   %016llx %016llx %016llx\n          %016llx %016llx %016llx\n",
                 s[0], s[1], s[2], s[3], s[4], s[5]);

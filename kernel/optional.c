@@ -73,10 +73,13 @@ WEAK void arch_sync_icache_page(uint64_t pa, uint64_t uva)
 	arch_sync_icache((uintptr_t)PHYS_TO_VIRT(pa), PAGE_SIZE);
 }
 
+WEAK int arch_kaddr_unreadable(uint64_t addr) { (void)addr; return 0; }
+
 WEAK int arch_frame_step(uintptr_t *fp, uintptr_t *ret)
 {
     uintptr_t f = *fp;
     if (!f || (f & (sizeof(void *) - 1)) || (uint64_t)f < ARCH_KERNEL_VA_MIN) return 0;
+    if (arch_kaddr_unreadable(f) || arch_kaddr_unreadable(f + sizeof(void *))) return 0;
     uintptr_t up = ((uintptr_t *)f)[0];
     uintptr_t ra = ((uintptr_t *)f)[1];
     if (!up || (up & (sizeof(void *) - 1)) || up <= f || up - f > 65536) return 0;

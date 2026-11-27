@@ -200,6 +200,8 @@ void arch_kstack_free(uint8_t *ks, int order)
 	spin_unlock_irq(&ks_lock, f);
 }
 
+int arch_kaddr_unreadable(uint64_t addr) { return x86_kstack_guard_hit(addr); }
+
 /* Is va a stack's guard page? For the double fault: a push there means that
  * stack ran off its base. */
 int x86_kstack_guard_hit(uint64_t va)

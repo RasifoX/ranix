@@ -225,7 +225,7 @@ static void hung_report(process_t *p, uint64_t stalled_ticks)
  * until its last pin is dropped. hung_report relies on pid 0 meaning idle. */
 static void hung_snapshot_selftest(void)
 {
-	process_t t;
+	static process_t t;   /* 4.7 KB: not on a stack the timer interrupt shares */
 	memset(&t, 0, sizeof(t));
 	int where, cur, bad = 0, ncpu = 0, nidle = 0;
 	int n = hung_snapshot(&t, &where, &cur, 1);
@@ -297,7 +297,7 @@ void hung_task_selftest(void)
 	 * this early and never consume/cache the configured value. */
 	const uint64_t to = 20 * TIMER_HZ;
 
-	process_t t;
+	static process_t t;   /* 4.7 KB: not on a stack the timer interrupt shares */
 	memset(&t, 0, sizeof(t));
 	t.magic = PROC_MAGIC;
 	t.pid   = 0x7e57;

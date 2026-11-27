@@ -778,11 +778,14 @@ static long sys_sync(void)
 	return 0;
 }
 
-static long sys_mount(const char *source, const char *target, const char *fstype,
-                      unsigned long flags, const void *data)
+/* ktarget and ksrc: PATH_MAX each, from sys_mount's allocation. On the stack
+ * they made this the largest frame in the kernel (8.3 KB of a 16 KB stack); a
+ * disk mount runs deep (ext2 log start, NVMe read) and a timer interrupt on top
+ * ran the stack off its end (c-umountbusy, 11-26). */
+static long sys_mount_in(const char *source, const char *target, const char *fstype,
+                         unsigned long flags, const void *data, char *ktarget, char *ksrc)
 {
-	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
-	char ktarget[PATH_MAX]; char kfstype[64];
+	char kfstype[64];
 	int tr = resolve_path(ktarget, AT_FDCWD, target);
 	if (tr) return tr;
 
@@ -807,7 +810,6 @@ static long sys_mount(const char *source, const char *target, const char *fstype
 	 * containers build their /dev, /home and sockets. Submounts are not carried
 	 * (MS_REC is taken as plain), and a single file cannot be bound yet. */
 	if (flags & 0x1000 /* MS_BIND */) {
-		char ksrc[PATH_MAX];
 		int sr = resolve_path(ksrc, AT_FDCWD, source);
 		if (sr) return sr;
 		vfs_dentry_t *src = vfs_dentry_resolve(ksrc);
@@ -876,6 +878,17 @@ static long sys_mount(const char *source, const char *target, const char *fstype
 
 	int r = vfs_mount_flags(ktarget, fsname, (void *)kdp, mflags);
 	return r == 0 ? 0 : -22;
+}
+
+static long sys_mount(const char *source, const char *target, const char *fstype,
+                      unsigned long flags, const void *data)
+{
+	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
+	char *buf = kmalloc(2 * PATH_MAX);
+	if (!buf) return -ENOMEM;
+	long r = sys_mount_in(source, target, fstype, flags, data, buf, buf + PATH_MAX);
+	kfree(buf);
+	return r;
 }
 
 static long sys_umount2(const char *target, int flags)

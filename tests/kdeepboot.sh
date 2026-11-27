@@ -27,7 +27,10 @@ rm -f "$LOG"
 timeout 120 $QEMU -smp 2 -m 1G -display none -no-reboot -serial file:"$LOG" -boot d -cdrom "$B/kd.iso" || true
 rm -rf "$B"
 grep -a -E "wdtest|stack overflow|stop " "$LOG" | head -4
-if grep -aq "wdog: test injecting deep" "$LOG" && grep -aq "kernel stack overflow: a push at .* pid [0-9]* (wdtest)" "$LOG"; then
+# and the call trace that ran off the stack: the overflow's sp is in the guard,
+# so the screen must not read there (it used to fault and stop before the trace)
+if grep -aq "wdog: test injecting deep" "$LOG" && grep -aq "kernel stack overflow: a push at .* pid [0-9]* (wdtest)" "$LOG" &&
+   [ "$(sed -n '/call trace/,$p' "$LOG" | grep -ac 'wdtest_deep+')" -ge 3 ]; then
 	echo "[kdeepboot] PASS: the overflow hit the guard page and was named"
 	exit 0
 fi
