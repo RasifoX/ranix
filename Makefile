@@ -1114,7 +1114,7 @@ test: hostpowertest hostnvtest iso $(BUILD_DIR)/gpt-test.img $(BUILD_DIR)/usb-te
 	    -drive file=$(BUILD_DIR)/nvme-test.img,if=none,id=nvm0,format=raw \
 	    -device nvme,drive=nvm0,serial=ranix0 \
 	    $(TEST_GPU) \
-	    -audiodev none,id=a0 -device intel-hda -device hda-output,audiodev=a0 || true
+	    -audiodev none,id=a0 -device intel-hda,id=hda0 -device intel-hda,id=hda1 -device hda-output,bus=hda1.0,audiodev=a0 || true
 else
 test: initramfs $(TARGET)
 	@rm -f $(TEST_LOG)

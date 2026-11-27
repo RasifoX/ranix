@@ -1047,6 +1047,10 @@ check "c-epollet"     "OK" "$(timeout 40 /bin/test_epollet 2>&1 | tail -1)"
 check "c-scmfds"      "OK" "$(timeout 15 /bin/test_scmfds 2>&1 | tail -1)"
 check "c-avx"         "OK" "$(timeout 30 /bin/test_avx 2>&1 | tail -1 | cut -c1-2)"
 check "c-dsp"         "OK" "$(timeout 15 /bin/test_dsp 2>&1 | tail -1)"
+# the test VM's first HDA controller has no codec, its second has the output one
+# (as an Acer Nitro: the GPU's HDMI controller first, the Realtek behind the AMD one):
+# the driver must go on to the second
+check "hda-second-ctl" "c|looked_at=2" "$([ -c /dev/dsp ] && echo c)|$(grep -a 'sound hda' /proc/hwdiag | grep -o 'looked_at=[0-9]*')"
 check "c-pdeathsig"   "OK" "$(timeout 20 /bin/test_pdeathsig 2>&1 | tail -1)"
 check "c-faultsig"    "OK" "$(timeout 20 /bin/test_faultsig 2>&1 | tail -1)"
 check "c-ptimer"      "OK" "$(timeout 30 /bin/test_ptimer 2>&1 | tail -1)"

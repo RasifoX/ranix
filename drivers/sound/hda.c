@@ -4,7 +4,15 @@
  */
 /*
  * Intel High Definition Audio, from the Intel HD Audio specification. One codec,
- * one output stream, playback only. The codec's widget graph is walked from each
+ * one output stream, playback only. Every HDA controller is tried in PCI order,
+ * and on each every codec, until one has a speaker, headphone or line-out path:
+ * a laptop's first controller is often its GPU's, with only an HDMI codec (Acer
+ * Nitro, 11-24: the NVIDIA HDMI codec was all it looked at, the Realtek ALC245
+ * behind the AMD controller was never reached). AMD and ATI controllers get
+ * their snoop bit set, as Linux's hda_intel does (ATI_SB450_HDAUDIO_MISC_CNTR,
+ * PCI config 0x42), or the controller reads the ring from memory past the CPU's
+ * cache. What was tried and why each was passed over is in the boot log and in
+ * /proc/hwdiag "sound hda". The codec's widget graph is walked from each
  * connected output pin back to a converter, and everything on the way is powered
  * and unmuted; the mixers' other inputs (the analog loopback, where the
  * microphones are) are muted, or they hum in the speakers. Programs use /dev/dsp,
@@ -43,6 +51,7 @@
 #include <kernel/errno.h>
 #include <kernel/hwdiag.h>
 #include <kernel/cmdline.h>
+#include <kernel/kout.h>
 
 
 #define R_GCAP      0x00
@@ -126,6 +135,11 @@ static int ampnodes[MAXDAC * 4], namp;
 static uint32_t amp_caps[MAXDAC * 4];
 static int spk[MAXPIN], nspk, hp[MAXPIN], nhp, hp_in = -1;   /* hp_in: headphones seen, -1 not yet */
 static int automute = 1;
+static char tried[384];          /* each controller and codec looked at (the boot log has it too) */
+static size_t tried_len;
+static uint32_t ntried;
+static uint16_t hda_vid, hda_did;  /* the controller in use */
+static uint32_t hda_subsys;
 static uint32_t idle_stops;
 static volatile uint8_t *sd;
 static uint8_t *ring;
@@ -705,6 +719,9 @@ static void hda_watch(void)
 static void hda_diag(hw_out_t *o)
 {
 	hw_begin(o, "sound", "hda");
+	hw_kv(o, "controller", ((uint64_t)hda_vid << 16) | hda_did);
+	hw_kv(o, "subsystem", hda_subsys);
+	hw_kv(o, "looked_at", ntried);   /* controllers and codecs; each named in the boot log */
 	hw_kv(o, "codec", codec);
 	hw_kv(o, "dacs", (uint64_t)ndac);
 	hw_kv(o, "speakers", (uint64_t)nspk);
@@ -789,18 +806,41 @@ void sound_set_volume(int v)
 	}
 }
 
-void hda_init(void)
+static void tried_add(const char *fmt_ctl, uint32_t a, uint32_t b2, uint32_t c, const char *why)
 {
-	uint8_t b, d, fn;
-	if (pci_find_class(4, 3, 0, &b, &d, &fn) != 0 && pci_find_class(4, 3, 0x80, &b, &d, &fn) != 0)
-		return;
+	char line[96];
+	kout_t o;
+	kout_init(&o, line, sizeof line);
+	kout_s(&o, fmt_ctl); kout_x(&o, a); kout_s(&o, " "); kout_x(&o, b2);
+	if (c != 0xFFFFFFFFu) { kout_s(&o, " codec "); kout_x(&o, c); }
+	kout_s(&o, ": "); kout_s(&o, why);
+	kprintf(KERN_INFO "hda: %s\n", line);
+	for (size_t i = 0; line[i] && tried_len + 2 < sizeof tried; i++) tried[tried_len++] = line[i];
+	if (tried_len + 1 < sizeof tried) tried[tried_len++] = ';';
+	ntried++;
+	tried[tried_len] = 0;
+}
+
+/* The controller at b:d.fn: reset, rings, and a codec with an analog output
+ * path. 0 with regs, codec and the path set up; -1 with the controller held in
+ * reset again and its DMA stopped (the rings' page stays: a controller that is
+ * not quite stopped never writes into memory given to someone else). */
+static int hda_try(uint8_t b, uint8_t d, uint8_t fn)
+{
+	uint16_t vid = pci_read16(b, d, fn, 0), did = pci_read16(b, d, fn, 2);
+	uint32_t loc = ((uint32_t)b << 16) | ((uint32_t)d << 8) | fn;
+	uint32_t ids = ((uint32_t)vid << 16) | did;
 	pci_write16(b, d, fn, 4, (uint16_t)(pci_read16(b, d, fn, 4) | 6));   /* memory, bus master */
+	if (vid == 0x1022 || vid == 0x1002) {    /* AMD/ATI: snoop on (Linux ATI_SB450_HDAUDIO_ENABLE_SNOOP) */
+		uint8_t v = (uint8_t)(pci_read32(b, d, fn, 0x40) >> 16);
+		pci_write8(b, d, fn, 0x42, (uint8_t)((v & ~0x07) | 0x02));
+	}
 	uint32_t bar = pci_read32(b, d, fn, 0x10);
 	uint64_t base = bar & ~0xFUL;
 	if ((bar & 6) == 4) base |= (uint64_t)pci_read32(b, d, fn, 0x14) << 32;
-	if (!base || (bar & 1)) return;
+	if (!base || (bar & 1)) { tried_add("pci ", loc, ids, 0xFFFFFFFFu, "no memory BAR"); return -1; }
 	regs = ioremap(base, 0x4000, VM_READ | VM_WRITE | VM_NOCACHE | VM_DEVICE);
-	if (!regs) return;
+	if (!regs) return -1;
 
 	W32(R_INTCTL, 0);                        /* polled */
 	W32(R_GCTL, R32(R_GCTL) & ~GCTL_CRST);
@@ -811,22 +851,49 @@ void hda_init(void)
 	spin(3000000);                           /* codecs announce themselves in 521 us */
 	uint16_t present = R16(R_STATESTS);
 	W16(R_STATESTS, present);
-	if (!present) { kprintf(KERN_WARN "hda: no codec\n"); regs = NULL; return; }
-	if (rings_init() != 0) { regs = NULL; return; }
+	if (!present) { tried_add("pci ", loc, ids, 0xFFFFFFFFu, "no codec"); goto fail; }
+	if (rings_init() != 0) goto fail;
 
-	uint32_t vendor = 0;
-	for (int c = 0; c < 15; c++) {           /* a display's HDMI codec cannot drive speakers */
+	for (int c = 0; c < 15; c++) {
 		if (!(present & (1 << c))) continue;
 		codec = c;
+		afg = 0; ndac = namp = nspk = nhp = 0; cmd_dead = 0; hp_in = -1;
 		uint32_t id = param(0, 0);
-		vendor = id;
-		if ((id >> 16) != 0x8086) break;
+		if (!id || id == 0xFFFFFFFFu) { tried_add("pci ", loc, ids, (uint32_t)c, "no answer"); continue; }
+		if (codec_init() != 0 || !ndac || cmd_dead >= 3) {
+			tried_add("pci ", loc, ids, id, "no speaker, headphone or line-out path (HDMI?)");
+			continue;
+		}
+		hda_subsys = param(afg, 0x20);       /* the board's subsystem id, for quirks */
+		hda_vid = vid; hda_did = did;
+		tried_add("pci ", loc, ids, id, "using it");
+		return 0;
 	}
-	if (!vendor || vendor == 0xFFFFFFFFu || codec_init() != 0 || !ndac || cmd_dead >= 3) {
-		kprintf(KERN_WARN "hda: codec %d (0x%08x) has no output path\n", codec, vendor);
-		regs = NULL;
+fail:
+	W8(R_CORBCTL, 0);
+	W8(R_RIRBCTL, 0);
+	W32(R_GCTL, R32(R_GCTL) & ~GCTL_CRST);
+	regs = NULL;
+	codec = -1;
+	return -1;
+}
+
+void hda_init(void)
+{
+	uint8_t b, d, fn;
+	int found = 0;
+	static const uint8_t progs[] = { 0, 0x80 };
+	for (int p = 0; p < 2 && !found; p++)
+		for (int n = 0; !found && pci_find_class_nth(4, 3, progs[p], n, &b, &d, &fn) == 0; n++)
+			found = hda_try(b, d, fn) == 0;
+	if (!found) {
+		if (tried_len) {
+			kprintf(KERN_WARN "hda: no codec with an output path on any controller\n");
+			hwdiag_register(hda_diag);
+		}
 		return;
 	}
+	uint32_t vendor = param(0, 0);
 
 	uint16_t gcap = R16(R_GCAP);
 	int iss = (gcap >> 8) & 0xF;
