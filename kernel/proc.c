@@ -223,9 +223,11 @@ static int init_map_stack(process_t *p)
 	return 0;
 }
 
-/* argv = { name }, no envp, a short auxv: written straight into the new
- * address space while it is switched in; ctx enters at jump_entry. */
+/* argv = { name } or the given one, no envp, a short auxv: written straight
+ * into the new address space while it is switched in; ctx enters at jump_entry. */
+#define INIT_ARGV_MAX 4
 static void init_build_stack(process_t *p, const process_t *current, const char *name,
+                             const char *const *argv,
                              const elf_info_t *ei, uint64_t jump_entry, uint64_t at_base,
                              arch_context_t *ctx)
 {
@@ -247,10 +249,31 @@ static void init_build_stack(process_t *p, const process_t *current, const char 
 	((char *)(uintptr_t)sp)[nlen_full] = '\0';
 	uint64_t at_execfn = sp;
 
+	/* the arguments, last first; argv[0] is the name when none are given */
+	uint64_t argp[INIT_ARGV_MAX];
+	int argc = 0;
+	while (argv && argc < INIT_ARGV_MAX && argv[argc]) argc++;
+	for (int i = argc - 1; i >= 0; i--) {
+		size_t l = 0;
+		while (argv[i][l] && l < PATH_MAX - 1) l++;
+		sp -= l + 1;
+		memcpy((char *)(uintptr_t)sp, argv[i], l);
+		((char *)(uintptr_t)sp)[l] = '\0';
+		argp[i] = sp;
+	}
+	if (!argc) { argp[0] = at_execfn; argc = 1; }
+
 	sp &= ~15ULL;
+	/* 16 auxv words, envp NULL, argv NULL, argc pointers and argc: padded so
+	 * the whole is a multiple of 16 bytes and sp ends 16-byte aligned */
+	{
+		unsigned per16 = 16 / sizeof(unsigned long);
+		unsigned words = 19 + (unsigned)argc;
+		sp -= ((per16 - words % per16) % per16) * sizeof(unsigned long);
+	}
 
 	/* auxv, envp, argv, argc: words of the user ABI's long (4 bytes on a
-	 * 32-bit CPU); 20 words keep the 16-byte alignment on either */
+	 * 32-bit CPU), aligned above */
 #define PUTW(v) do { sp -= sizeof(unsigned long); *(unsigned long *)(uintptr_t)sp = (unsigned long)(v); } while (0)
 #define PUTAUX(k, v) do { PUTW(v); PUTW(k); } while (0)
 	PUTAUX(0, 0);                    /* AT_NULL */
@@ -263,8 +286,8 @@ static void init_build_stack(process_t *p, const process_t *current, const char 
 	PUTAUX(25, at_random);           /* AT_RANDOM */
 	PUTW(0);                         /* envp NULL */
 	PUTW(0);                         /* argv NULL */
-	PUTW(at_execfn);                 /* argv[0] */
-	PUTW(1);                         /* argc */
+	for (int i = argc - 1; i >= 0; i--) PUTW(argp[i]);
+	PUTW(argc);
 #undef PUTAUX
 #undef PUTW
 
@@ -275,7 +298,7 @@ static void init_build_stack(process_t *p, const process_t *current, const char 
 	else arch_vm_switch((uint64_t)kernel_vm_space->root, 0);
 }
 
-pid_t proc_exec(const char *name, const void *elf_data, size_t elf_len)
+pid_t proc_exec_argv(const char *name, const void *elf_data, size_t elf_len, const char *const *argv)
 {
 	void *pcb_phys = buddy_alloc(PCB_ORDER);
 	if (!pcb_phys) return -1;
@@ -320,7 +343,7 @@ pid_t proc_exec(const char *name, const void *elf_data, size_t elf_len)
 	uint8_t *ksp = p->kstack + kstack_size_val;
 	arch_context_t *ctx = (arch_context_t *)(ksp - sizeof(arch_context_t));
 
-	init_build_stack(p, current, name, &ei, jump_entry, at_base, ctx);
+	init_build_stack(p, current, name, argv, &ei, jump_entry, at_base, ctx);
 
 	p->ctx = ctx;
 	/* Record the initial VMAs (stack, image, interpreter) like execve does. The
@@ -379,6 +402,11 @@ fail:
 	if (p->kstack) kstack_free(p->kstack);
 	buddy_free(VIRT_TO_PHYS(p), PCB_ORDER);
 	return -1;
+}
+
+pid_t proc_exec(const char *name, const void *elf_data, size_t elf_len)
+{
+	return proc_exec_argv(name, elf_data, elf_len, NULL);
 }
 
 static void reap_dead_threads(void);

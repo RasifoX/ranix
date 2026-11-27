@@ -19,6 +19,7 @@
 #include <kernel/mm/vm.h>
 #include <kernel/mm/hugetlb.h>
 #include <kernel/proc.h>
+#include <kernel/lib/string.h>
 #include <kernel/pstore.h>
 #include <kernel/watchdog.h>
 #include <kernel/block.h>
@@ -436,6 +437,49 @@ static void disk_selftest_if_asked(void)
 	}
 }
 
+/* A whole file into kmalloc'd memory; NULL if it cannot be read */
+static uint8_t *read_whole(const char *path, size_t *len)
+{
+	vfs_stat_t st = {0};
+	if (vfs_stat(path, &st) != 0 || st.size <= 0) return NULL;
+	uint8_t *buf = kmalloc(st.size);
+	if (!buf) return NULL;
+	int fd = vfs_open(path, O_RDONLY, 0);
+	if (fd < 0) { kfree(buf); return NULL; }
+	ssize_t n = vfs_read(fd, buf, st.size);
+	vfs_close(fd);
+	if (n != (ssize_t)st.size) { kfree(buf); return NULL; }
+	*len = st.size;
+	return buf;
+}
+
+/* init as a script: "#!INTERPRETER [ONE ARGUMENT]" on its first line, run as
+ * INTERPRETER [ARGUMENT] SCRIPT, as execve does for any program and Linux's
+ * kernel_init for init. Before, only an ELF init ran and a script one stopped
+ * the boot with "elf_load failed" (a busybox initramfs's /init, the modem). */
+static void start_init_script(const char *path, const uint8_t *buf, size_t len)
+{
+	char line[128];
+	size_t n = 0;
+	for (size_t i = 2; i < len && buf[i] != '\n' && n < sizeof line - 1; i++) line[n++] = (char)buf[i];
+	line[n] = 0;
+	char *interp = line;
+	while (*interp == ' ' || *interp == '\t') interp++;
+	char *arg = interp;
+	while (*arg && *arg != ' ' && *arg != '\t') arg++;
+	if (*arg) { *arg++ = 0; while (*arg == ' ' || *arg == '\t') arg++; }
+	for (char *e = arg + strlen(arg); e > arg && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r'); ) *--e = 0;
+	if (!*interp) { kprintf(KERN_ERR "init: %s: #! with no interpreter\n", path); return; }
+	size_t ilen;
+	uint8_t *ibuf = read_whole(interp, &ilen);
+	if (!ibuf) { kprintf(KERN_ERR "init: %s: interpreter %s cannot be read\n", path, interp); return; }
+	const char *argv[4] = { interp, *arg ? arg : path, *arg ? path : NULL, NULL };
+	if (!cmdline_has("quiet"))
+		kprintf(KERN_INFO "init: starting %s through %s\n", path, interp);
+	proc_exec_argv(interp, ibuf, ilen, argv);
+	kfree(ibuf);
+}
+
 /* Start init (PID 1) as the primary task */
 static void start_init(void)
 {
@@ -468,9 +512,13 @@ static void start_init(void)
 			if (fd >= 0) {
 				vfs_read(fd, buf, st.size);
 				vfs_close(fd);
-				if (!cmdline_has("quiet"))
-					kprintf(KERN_INFO "init: starting %s\n", init_path);
-				proc_exec(init_path, buf, st.size);
+				if (st.size > 2 && buf[0] == '#' && buf[1] == '!') {
+					start_init_script(init_path, buf, st.size);
+				} else {
+					if (!cmdline_has("quiet"))
+						kprintf(KERN_INFO "init: starting %s\n", init_path);
+					proc_exec(init_path, buf, st.size);
+				}
 			} else {
 				kprintf(KERN_ERR "init: vfs_open %s failed\n", init_path);
 			}

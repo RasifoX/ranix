@@ -476,6 +476,8 @@ void       arch_fpu_load(process_t *p);     /* p->fpu into the registers */
 void       arch_fpu_init(process_t *p);     /* the reset state */
 void       arch_fpu_switch(process_t *prev, process_t *next);
 pid_t      proc_exec(const char *name, const void *elf_data, size_t elf_len);
+pid_t      proc_exec_argv(const char *name, const void *elf_data, size_t elf_len,
+                          const char *const *argv);   /* argv NULL-ended, at most 4 */
 void       proc_set_cmdline(process_t *p, const char *block, uint32_t len); /* replace /proc/<pid>/cmdline argv (NUL-separated) */
 void       vma_add(process_t *p, uint64_t vaddr, uint64_t size, uint32_t flags);
 void       vma_clip(process_t *p, uint64_t va, uint64_t len);
