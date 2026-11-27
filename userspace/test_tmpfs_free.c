@@ -3,11 +3,12 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 /* File data in tmpfs and ramfs goes back to the allocator: on unlink, on overwrite
- * by rename, on umount and when a session's private /tmp ends, whatever is left
+ * by rename, on umount (-l, with files still open) and when a session's private /tmp ends, whatever is left
  * open or mapped at that moment. Each loop moves far more data than the machine
  * has free, so anything leaked at scale ends in ENOSPC or an OOM kill long before
  * the drift check; the check catches the small leaks. */
 #define _GNU_SOURCE
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
@@ -107,7 +108,8 @@ static void open_round(int i)
 	int dir = open("/tmp/tf", O_RDONLY);
 	CHECK(gone >= 0 && kept >= 0 && dir >= 0, "open");
 	CHECK(unlink("/tmp/tf/a") == 0, "unlink");
-	CHECK(umount("/tmp/tf") == 0, "umount with open files");
+	CHECK(umount("/tmp/tf") != 0 && errno == EBUSY, "umount with open files is EBUSY");
+	CHECK(umount2("/tmp/tf", MNT_DETACH) == 0, "umount -l with open files");
 	char c = 1;
 	CHECK(lseek(gone, 16 * MIB - 1, SEEK_SET) > 0 && read(gone, &c, 1) == 1 && c == 'r', "read after umount");
 	CHECK(lseek(kept, 3 * MIB, SEEK_SET) > 0 && read(kept, &c, 1) == 1 && c == 'r', "read after umount");
@@ -132,7 +134,7 @@ static void mapped_round(int i)
 	}
 	waitpid(p, NULL, 0);
 	close(fd);
-	CHECK(umount("/tmp/tf") == 0, "umount under a mapping");
+	CHECK(umount2("/tmp/tf", MNT_DETACH) == 0, "umount -l under a mapping");
 	for (long off = 0; off < 8 * MIB; off += 4096) {
 		if (m[off] != 'r') { printf("FAIL page %ld lost\n", off); fails++; break; }
 		m[off] = 'x';

@@ -900,15 +900,23 @@ static long sys_mount(const char *source, const char *target, const char *fstype
 	return r;
 }
 
+#define MNT_FORCE       1
+#define MNT_DETACH      2
+#define MNT_EXPIRE      4
+#define UMOUNT_NOFOLLOW 8
+
 static long sys_umount2(const char *target, int flags)
 {
-	(void)flags;
+	/* as Linux: unknown bits, and MNT_EXPIRE with FORCE or DETACH, are EINVAL;
+	 * MNT_FORCE asks filesystems that can abort pending I/O, none here does */
+	if (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW)) return -EINVAL;
+	if ((flags & MNT_EXPIRE) && (flags & (MNT_FORCE | MNT_DETACH))) return -EINVAL;
 	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
 	PATHBUF(kpath);
 	if (!kpath) return -ENOMEM;
 	int r = resolve_path(kpath, AT_FDCWD, target);
 	if (r) return r;
-	r = vfs_umount(kpath);
+	r = vfs_umount(kpath, flags & MNT_DETACH);
 	return r == 0 || r == -16 ? r : -22;
 }
 

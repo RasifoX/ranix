@@ -5,6 +5,9 @@
  * first one's cache: stale contents, and a live log taken for a crash, so it
  * came up read-only with "journal needs recovery, not replayed" (Nitro, 11-24:
  * a partition scan mounting the USB stick's root and home again).
+ * umount is decided per mount, as on Linux: a file open through the second mount
+ * makes its umount EBUSY, while one open through the first does not hold the
+ * second (before, the filesystem was counted: with two mounts neither was busy).
  * Usage: test_mounttwice DEVICE MOUNTPOINT (DEVICE mounted there, ext2). Prints OK. */
 #include <stdio.h>
 #include <string.h>
@@ -63,7 +66,15 @@ int main(int argc, char **argv)
 		bad = 1;
 	}
 	unlink(b1);
-	if (umount(m2)) { printf("FAIL: umount the second: %s\n", strerror(errno)); return 1; }
+	int f1 = open(a1, O_RDONLY), f2 = open(a2, O_RDONLY);
+	if (f1 < 0 || f2 < 0) { printf("FAIL: open: %s\n", strerror(errno)); return 1; }
+	if (umount(m2) == 0) { printf("FAIL: umount of the second mount went while a file was open through it\n"); return 1; }
+	if (errno != EBUSY) { printf("FAIL: umount with a file open: %s, want EBUSY\n", strerror(errno)); bad = 1; }
+	if (umount2(m2, 0x100) == 0 || errno != EINVAL) { printf("FAIL: umount2 with an unknown flag: want EINVAL\n"); bad = 1; }
+	if (umount2(m2, MNT_EXPIRE | MNT_DETACH) == 0 || errno != EINVAL) { printf("FAIL: MNT_EXPIRE|MNT_DETACH: want EINVAL\n"); bad = 1; }
+	close(f2);
+	if (umount(m2)) { printf("FAIL: umount the second (a file open only through the first): %s\n", strerror(errno)); return 1; }
+	close(f1);
 	if (get(a1, buf, sizeof buf) || strcmp(buf, "one")) { printf("FAIL: the first mount lost its file\n"); return 1; }
 	unlink(a1);
 	if (bad) return 1;

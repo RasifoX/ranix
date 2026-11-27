@@ -1068,10 +1068,45 @@ uint32_t vfs_path_sdev(const char *path)
 	return d ? dentry_sdev(d) : 0;
 }
 
+/* The mount entry whose tree holds d, counted as one more open file through it
+ * (as Linux holds the vfsmount, not the filesystem): umount of that entry is EBUSY
+ * until mount_unhold, while another entry showing the same filesystem may go. */
+static vfs_mount_t *dentry_mount_hold(vfs_dentry_t *d)
+{
+	mnt_namespace_t *ns = current_mnt_ns();
+	vfs_mount_t *hit = NULL;
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	for (; d && !hit; d = d->parent)
+		for (vfs_mount_t *m = ns->mounts; m; m = m->next)
+			if (m->root == d) { hit = m; m->files++; break; }
+	spin_unlock_irq(&vfs_lock, f);
+	return hit;
+}
+
+static void mount_rehold(vfs_mount_t *m)
+{
+	if (!m) return;
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	m->files++;
+	spin_unlock_irq(&vfs_lock, f);
+}
+
+static void mount_release(vfs_mount_t *m);
+
+static void mount_unhold(vfs_mount_t *m)
+{
+	if (!m) return;
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	int last = --m->files == 0 && m->gone;
+	spin_unlock_irq(&vfs_lock, f);
+	if (last) mount_release(m);
+}
+
 static void file_free(vfs_file_t *f)
 {
 	if (f->at) { dentry_unhold(f->at->d ? f->at->d : f->at->start); kfree(f->at); }
 	if (f->bdev) block_put(f->bdev);
+	mount_unhold(f->mnt);
 	kfree(f->lpath);
 	kfree(f);
 }
@@ -1767,11 +1802,22 @@ mnt_namespace_t *mnt_ns_clone(mnt_namespace_t *old)
 	return ns;
 }
 
-/* The entry itself; whatever filesystem it showed is the caller's business. */
-static void mount_free(vfs_mount_t *m)
+static void mount_release(vfs_mount_t *m)
 {
 	if (m->bdev) block_put(m->bdev);
 	kfree(m);
+}
+
+/* The entry itself, out of its table; whatever filesystem it showed is the
+ * caller's business. A file opened through it (a namespace's last process gone,
+ * the boot root after pivot_root) still points here: the last close frees it. */
+static void mount_free(vfs_mount_t *m)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	m->gone = 1;
+	int now = !m->files;
+	spin_unlock_irq(&vfs_lock, f);
+	if (now) mount_release(m);
 }
 
 void mnt_ns_put(mnt_namespace_t *ns)
@@ -2289,7 +2335,12 @@ static volatile uint32_t mounts_event;
 void vfs_mounts_changed(void) { __atomic_add_fetch(&mounts_event, 1, __ATOMIC_RELAXED); poll_notify(); }
 uint32_t vfs_mounts_event(void) { return mounts_event; }
 
-int vfs_umount(const char *path)
+/* detach (umount -l, MNT_DETACH): the entry leaves the table though files are
+ * open through it or the filesystem is in use; they keep what they hold and the
+ * last close frees the entry (the filesystems already outlive kill_sb while an
+ * inode is open). A tree still pinned (a cwd, a mount below) stays EBUSY even so:
+ * Linux would detach it whole. */
+int vfs_umount(const char *path, int detach)
 {
 	if (!path || path[0] != '/') return -EINVAL;
 
@@ -2313,7 +2364,10 @@ int vfs_umount(const char *path)
 	int busy = dentry_tree_pinned(root);
 	if (mnt->pin_root) root->pins++;
 	/* open files and mapped pages; the boot root's state outlives its entry */
-	if (!busy && mnt->busy && root != root_dentry) busy = mnt->busy(mnt->priv);
+	if (!busy && !detach && mnt->busy && root != root_dentry) busy = mnt->busy(mnt->priv);
+	/* a file opened through this entry (Linux: the vfsmount is held), whichever
+	 * other entries show the same filesystem */
+	if (!busy && !detach && mnt->files && root != root_dentry) busy = 1;
 	if (busy) { spin_unlock_irq(&vfs_lock, f); return -EBUSY; } /* EBUSY */
 
 	if (prev) prev->next = mnt->next;
@@ -2585,12 +2639,15 @@ vfs_file_t *vfs_file_reopen(vfs_file_t *of, int flags)
 	memcpy(f->path, of->path, sizeof(f->path));
 	f->bdev = of->bdev;
 	if (f->bdev) block_get(f->bdev);
+	f->mnt = of->mnt;
+	mount_rehold(f->mnt);
 	f->refcount = 1;
 	atomic_fetch_add32((volatile uint32_t *)&f->inode->open_refs, 1);
 	vfs_fops_t *ops = f->inode->fops;
 	if (ops && ops->open && ops->open(f->inode, f, f->flags) != 0) {
 		vfs_inode_drop_open(f->inode);
 		if (f->bdev) block_put(f->bdev);
+		mount_unhold(f->mnt);
 		kfree(f);
 		return NULL;
 	}
@@ -2901,6 +2958,7 @@ make_file:;
 	f->refcount = 0; /* incremented by fd_alloc */
 	f->bdev     = d ? dentry_bdev_get(d) : NULL;
 	f->sdev     = d ? dentry_sdev(d) : 0;
+	f->mnt      = d ? dentry_mount_hold(d) : NULL;
 	file_set_path(f, path, rp);
 	if (d && S_ISDIR(inode->mode)) f->at = dirpos_new(d, &ms);
 	f->opened_root = ms.start;

@@ -270,6 +270,7 @@ typedef struct vfs_file {
     int          owner_type; /* F_OWNER_TID 0, F_OWNER_PID 1, F_OWNER_PGRP 2 */
     int          owner_sig;  /* F_SETSIG: what O_ASYNC sends; 0 is SIGIO */
     int          deny_write; /* counted in its inode's exec_files (vfs_deny_write) */
+    struct vfs_mount *mnt;   /* the mount entry it was opened through, counted in its files */
 } vfs_file_t;
 
 /* ── directory entry (path tree node) ───────────────────── */
@@ -308,6 +309,8 @@ typedef struct vfs_mount {
     char               mnt_path[256]; /* absolute mountpoint path, for flag/fstype lookup */
     void              *bdev;          /* block device under it, counted in its users; else NULL */
     uint32_t           sdev;          /* st_dev of everything on it (major 0); a bind shares its source's */
+    uint32_t           files;         /* open files opened through this entry: umount is EBUSY */
+    int                gone;          /* out of its table; the last of files frees it */
     struct vfs_mount  *next;
 } vfs_mount_t;
 
@@ -382,7 +385,7 @@ mnt_namespace_t *nsfile_to_mnt(struct vfs_file *f);
 int              vfs_bind(mnt_namespace_t *ns, vfs_dentry_t *mp, vfs_dentry_t *dir,
                           const char *path, unsigned long flags);
 vfs_dentry_t    *vfs_follow_in(mnt_namespace_t *ns, vfs_dentry_t *d);
-int        vfs_umount(const char *path);
+int        vfs_umount(const char *path, int detach);   /* detach: MNT_DETACH, users keep what they hold */
 /* the mount table changed (mount, umount): /proc/<pid>/mounts and mountinfo
  * pollers see EPOLLPRI; vfs_mounts_event counts the changes */
 void       vfs_mounts_changed(void);
