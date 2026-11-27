@@ -2,6 +2,35 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <generated/autoconf.h>
+
+/* Call fn on this CPU's IRQ stack (cpu_context.irq_stack, %gs:24) when the
+ * interrupt came from the kernel: the task's stack may then be deep in a
+ * syscall already, and the handler on top of it ran it off its end (sys_mount's
+ * frames under a disk mount, the timer interrupt's hung-task sweep on top:
+ * c-umountbusy, 11-27). From user mode the task stack holds only the frame, and
+ * the reschedule that follows must be on it, so the call stays there; nested
+ * on the IRQ stack it stays too. After save_context: the interrupted CS is at
+ * 912(%rsp). Uses rax, rcx and r13 (restored from the frame by restore_context);
+ * rdi carries fn's argument through. */
+.macro irq_call fn
+	testq $3, 912(%rsp)
+	jnz 8f
+	movq %gs:24, %rax
+	leaq -CONFIG_KSTACK_SIZE(%rax), %rcx
+	cmpq %rcx, %rsp
+	jb 7f
+	cmpq %rax, %rsp
+	jb 8f
+7:	movq %rsp, %r13
+	movq %rax, %rsp
+	call \fn
+	movq %r13, %rsp
+	jmp 9f
+8:	call \fn
+9:
+.endm
+
 .macro save_context
 	/* DF is the user's to set (std, or a sigreturn frame) and no IDT gate clears it:
 	 * with it set the kernel's rep movsb/stosb run backwards, and a page fault's
@@ -112,7 +141,7 @@ common_irq:
 
 	/* get vector number from the stack (arch_context_t.vector) */
 	movq 888(%rsp), %rdi
-	call irq_dispatch
+	irq_call irq_dispatch
 
 	/* An IRQ that interrupted ring 0 (the kernel, e.g. mid-syscall) is
 	 * non-preemptible: restore the interrupted path's ctx (saved in r14) and
@@ -323,7 +352,7 @@ irq_stub_lapic:
 	call task_current
 	movq 16(%rax), %r14    /* interrupted ctx, restored for a kernel nested IRQ */
 	movq %r15, 16(%rax)
-	call lapic_timer_irq
+	irq_call lapic_timer_irq
 	/* Kernel (ring 0) interruption is non-preemptible — restore and iretq. */
 	testq $3, 912(%rsp)
 	jz .lapic_ret_kernel

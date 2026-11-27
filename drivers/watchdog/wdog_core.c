@@ -221,6 +221,9 @@ static void pet_thread(void)
  *   ranix.wdtest=stack    the stack pointer on an unmapped page, then a push:
  *                         the fault cannot push its frame, a double fault
  *                         (x86_64: it must panic on its own stack, not reset)
+ *   ranix.wdtest=irqdeep  this thread's stack filled to ~1 KB of its end, then
+ *                         a few timer ticks: an interrupt must not land there
+ *                         (x86_64 runs it on the CPU's IRQ stack)
  *   ranix.wdtest=mutex    a lock held 7 s while another thread waits: the
  *                         wait report must name both places in the code
  *   ranix.wdtest=deep     a call chain that runs off this thread's stack
@@ -239,6 +242,21 @@ static __attribute__((noinline)) int wdtest_deep(int n)
 	return wdtest_deep(n + 1) + frame[0] + frame[511];
 }
 
+/* Small frames down to within 1000-1100 bytes of the stack's base, then wait
+ * out a few timer ticks with interrupts on, then come back up. An interrupt's
+ * saved frame (about 950 bytes, pushed before any handler runs) fits there; the
+ * frame and its handler's calls do not. */
+static __attribute__((noinline)) int wdtest_irqdeep(uintptr_t base)
+{
+	volatile char frame[48];
+	frame[0] = 1;
+	uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+	if (sp - base > 1100) return wdtest_irqdeep(base) + frame[0] - 1;
+	uint64_t until = kernel_ticks + 4;
+	while (kernel_ticks < until) cpu_relax();
+	return 4 + frame[0] - 1;
+}
+
 static mutex_t wdtest_mutex = MUTEX_INIT;
 
 static void wdtest_mutex_waiter(void)
@@ -254,7 +272,8 @@ static void test_thread(void)
 	cmdline_get("ranix.wdtest", buf, sizeof(buf));
 	/* panic and stack need no hardware watchdog to be watched by */
 	while (!wd_boot_finished && strcmp(buf, "panic") != 0 && strcmp(buf, "stack") != 0 &&
-	       strcmp(buf, "canary") != 0 && strcmp(buf, "deep") != 0 && strcmp(buf, "mutex") != 0)
+	       strcmp(buf, "canary") != 0 && strcmp(buf, "deep") != 0 && strcmp(buf, "mutex") != 0 &&
+	       strcmp(buf, "irqdeep") != 0)
 		task_sleep_until(kernel_ticks + TIMER_HZ);
 	task_sleep_until(kernel_ticks + 3 * TIMER_HZ);
 
@@ -271,6 +290,9 @@ static void test_thread(void)
 		kpanic((const char *)0xDEAD000000000000UL);   /* non-canonical: must fault */
 	} else if (strcmp(buf, "stack") == 0) {
 		arch_wdtest_bad_stack();
+	} else if (strcmp(buf, "irqdeep") == 0) {
+		int r = wdtest_irqdeep((uintptr_t)task_current()->kstack);
+		kprintf(KERN_WARN "wdog: test irqdeep survived %d timer ticks at the end of its stack\n", r);
 	} else if (strcmp(buf, "mutex") == 0) {
 		mutex_lock(&wdtest_mutex);
 		proc_create("wdtest-waiter", wdtest_mutex_waiter);
