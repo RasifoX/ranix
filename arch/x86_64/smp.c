@@ -23,6 +23,7 @@ void pic8259_mask(uint32_t irq);
 #include <kernel/sync.h>
 #include <kernel/irq.h>
 #include <kernel/cpumask.h>
+#include <kernel/cmdline.h>
 
 /* LAPIC register offsets */
 #define LAPIC_ID         0x020
@@ -62,11 +63,87 @@ static volatile uint32_t *lapic;
 
 /* logical cpu index -> physical APIC id (filled by ACPI MADT parse) */
 
-static inline uint32_t lapic_read(uint32_t reg)        { return lapic[reg / 4]; }
-static inline void     lapic_write(uint32_t reg, uint32_t val) { lapic[reg / 4] = val; }
+/* x2APIC (SDM 10.12): the same registers as MSRs 0x800 + offset/16, and the ICR
+ * one 64-bit write with a 32-bit destination. Used when CPUID offers it, as
+ * Linux does: an IPI is one write instead of two (nothing can slip between
+ * them), there is no delivery-status wait, and under a hypervisor each access
+ * is a plain MSR exit instead of a decoded MMIO one. Firmware that hands over in
+ * x2APIC mode leaves no choice: the MMIO page is dead then. ranix.nox2apic (or
+ * nox2apic, Linux's name) keeps the MMIO page. */
+#define MSR_APIC_BASE    0x1B
+#define APIC_BASE_EXTD   (1ULL << 10)
+#define APIC_BASE_EN     (1ULL << 11)
+#define X2APIC_MSR(reg)  (0x800u + ((reg) >> 4))
+
+static int x2apic;
+
+static inline uint64_t msr_get(uint32_t msr)
+{
+	uint32_t lo, hi;
+	__asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+	return ((uint64_t)hi << 32) | lo;
+}
+
+static inline void msr_put(uint32_t msr, uint64_t v)
+{
+	__asm__ volatile("wrmsr" :: "c"(msr), "a"((uint32_t)v), "d"((uint32_t)(v >> 32)) : "memory");
+}
+
+static inline uint32_t lapic_read(uint32_t reg)
+{
+	return x2apic ? (uint32_t)msr_get(X2APIC_MSR(reg)) : lapic[reg / 4];
+}
+
+static inline void lapic_write(uint32_t reg, uint32_t val)
+{
+	if (x2apic) msr_put(X2APIC_MSR(reg), val);
+	else        lapic[reg / 4] = val;
+}
+
+/* An IPI: lo is the ICR's low word (mode, vector), apic_id the destination. */
+static void lapic_icr(uint32_t apic_id, uint32_t lo)
+{
+	if (x2apic) { msr_put(X2APIC_MSR(LAPIC_ICR_LO), ((uint64_t)apic_id << 32) | lo); return; }
+	uint64_t f = irq_save();   /* an interrupt sending its own IPI between the two writes */
+	while (lapic[LAPIC_ICR_LO / 4] & (1u << 12))   /* the last one still in delivery */
+		__asm__ volatile("pause" ::: "memory");
+	lapic[LAPIC_ICR_HI / 4] = apic_id << 24;
+	lapic[LAPIC_ICR_LO / 4] = lo;
+	irq_restore(f);
+}
+
+/* This CPU's APIC into x2APIC mode, if that is the mode (from xAPIC with the
+ * APIC enabled: SDM 10.12.5; after S3 or INIT it comes back as xAPIC). */
+static void x2apic_enter(void)
+{
+	if (!x2apic) return;
+	uint64_t b = msr_get(MSR_APIC_BASE);
+	if ((b & (APIC_BASE_EN | APIC_BASE_EXTD)) != (APIC_BASE_EN | APIC_BASE_EXTD))
+		msr_put(MSR_APIC_BASE, b | APIC_BASE_EN | APIC_BASE_EXTD);
+}
+
+static void x2apic_choose(void)
+{
+	uint32_t a, b, c, d;
+	__asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
+	int have = (c >> 21) & 1;
+	int on = have && (msr_get(MSR_APIC_BASE) & APIC_BASE_EXTD);
+	int off = cmdline_has("ranix.nox2apic") || cmdline_has("nox2apic");
+	if (on) {
+		x2apic = 1;
+		kprintf(KERN_INFO "apic: x2APIC, left on by the firmware\n");
+	} else if (have && !off) {
+		x2apic = 1;
+		kprintf(KERN_INFO "apic: x2APIC\n");
+	} else {
+		kprintf(KERN_INFO "apic: xAPIC (%s)\n", have ? "nox2apic" : "no x2APIC in CPUID");
+	}
+	x2apic_enter();
+}
 
 static void lapic_init_bsp(void)
 {
+	x2apic_choose();
 	lapic = (volatile uint32_t *)ioremap(LAPIC_PHYS, 0x1000,
 	                                     VM_READ | VM_WRITE | VM_NOCACHE | VM_DEVICE);
 	lapic_write(LAPIC_SPIV, lapic_read(LAPIC_SPIV) | 0x100 | 0xFF);
@@ -266,6 +343,7 @@ void lapic_sleep_arm(uint64_t ns)
 void lapic_resume_cpu(void)
 {
 	if (!lapic) return;
+	x2apic_enter();   /* S3 brings it back as xAPIC */
 	lapic_write(LAPIC_SPIV, lapic_read(LAPIC_SPIV) | 0x100 | 0xFF);
 	if (arch_get_cpu_ctx()->cpu_id == 0) {
 		lapic_write(LAPIC_LVT_LINT0, LVT_DM_EXTINT);
@@ -277,15 +355,12 @@ void lapic_resume_cpu(void)
 void arch_smp_wake_cpu(int cpu_id, uint64_t page_phys)
 {
 	uint32_t apic_id = cpu_apic_id[cpu_id];
-	lapic_write(LAPIC_ICR_HI, apic_id << 24);
-	lapic_write(LAPIC_ICR_LO, ICR_INIT | ICR_ASSERT | ICR_LEVEL);
+	lapic_icr(apic_id, ICR_INIT | ICR_ASSERT | ICR_LEVEL);
 	io_delay();
-	lapic_write(LAPIC_ICR_HI, apic_id << 24);
-	lapic_write(LAPIC_ICR_LO, ICR_INIT | ICR_LEVEL);
+	lapic_icr(apic_id, ICR_INIT | ICR_LEVEL);
 	io_delay();
 	for (int i = 0; i < 2; i++) {
-		lapic_write(LAPIC_ICR_HI, apic_id << 24);
-		lapic_write(LAPIC_ICR_LO, ICR_SIPI | (uint32_t)(page_phys >> 12));
+		lapic_icr(apic_id, ICR_SIPI | (uint32_t)(page_phys >> 12));
 		io_delay();
 	}
 }
@@ -294,10 +369,7 @@ void arch_smp_wake_cpu(int cpu_id, uint64_t page_phys)
 void arch_smp_park_send(int cpu_id)
 {
 	if (!lapic) return;
-	while (lapic_read(LAPIC_ICR_LO) & (1u << 12))
-		__asm__ volatile("pause" ::: "memory");
-	lapic_write(LAPIC_ICR_HI, cpu_apic_id[cpu_id] << 24);
-	lapic_write(LAPIC_ICR_LO, ICR_FIXED | 0xF3);
+	lapic_icr(cpu_apic_id[cpu_id], ICR_FIXED | 0xF3);
 }
 
 /* Vector 0xF1 handler — scheduler tick. The BSP's carries the global tick. */
@@ -361,18 +433,14 @@ void arch_smp_boot_cpu(int cpu_id)
 	uint32_t apic_id = cpu_apic_id[cpu_id];
 
 	/* INIT-SIPI-SIPI sequence per Intel spec */
-	lapic_write(LAPIC_ICR_HI, apic_id << 24);
-	lapic_write(LAPIC_ICR_LO, ICR_INIT | ICR_ASSERT | ICR_LEVEL);
+	lapic_icr(apic_id, ICR_INIT | ICR_ASSERT | ICR_LEVEL);
 	io_delay();
-	lapic_write(LAPIC_ICR_HI, apic_id << 24);
-	lapic_write(LAPIC_ICR_LO, ICR_INIT | ICR_LEVEL);
+	lapic_icr(apic_id, ICR_INIT | ICR_LEVEL);
 	io_delay();
 
-	lapic_write(LAPIC_ICR_HI, apic_id << 24);
-	lapic_write(LAPIC_ICR_LO, ICR_SIPI | (TRAMP_PHYS >> 12));
+	lapic_icr(apic_id, ICR_SIPI | (TRAMP_PHYS >> 12));
 	io_delay();
-	lapic_write(LAPIC_ICR_HI, apic_id << 24);
-	lapic_write(LAPIC_ICR_LO, ICR_SIPI | (TRAMP_PHYS >> 12));
+	lapic_icr(apic_id, ICR_SIPI | (TRAMP_PHYS >> 12));
 }
 
 void arch_secondary_init(int cpu_id)
@@ -417,9 +485,11 @@ void arch_secondary_init(int cpu_id)
 	if (avx_on)
 		__asm__ volatile("xsetbv" :: "a"(7), "d"(0), "c"(0));
 
-	/* Enable AP LAPIC so it can receive IPIs */
-	if (lapic)
+	/* Enable AP LAPIC so it can receive IPIs (in the boot CPU's mode) */
+	if (lapic) {
+		x2apic_enter();
 		lapic_write(LAPIC_SPIV, lapic_read(LAPIC_SPIV) | 0x100 | 0xFF);
+	}
 
 	/* Enable syscall instruction on this AP (EFER.SCE + LSTAR/STAR/SFMASK) */
 	arch_syscall_init();
@@ -437,14 +507,13 @@ void lapic_eoi(void)
 
 uint32_t lapic_self_id(void)
 {
-	return lapic_read(LAPIC_ID) >> 24;
+	return x2apic ? lapic_read(LAPIC_ID) : lapic_read(LAPIC_ID) >> 24;   /* x2APIC: all 32 bits */
 }
 
 void arch_smp_ipi_send(int cpu_id)
 {
 	if (!lapic) return;
-	lapic_write(LAPIC_ICR_HI, cpu_apic_id[cpu_id] << 24);
-	lapic_write(LAPIC_ICR_LO, ICR_FIXED | 0xF0);
+	lapic_icr(cpu_apic_id[cpu_id], ICR_FIXED | 0xF0);
 }
 
 void arch_smp_ipi_ack(void)
@@ -496,10 +565,7 @@ static void tlb_ipi_send(int cpu_id)
 {
 	/* Wait for any prior IPI to leave the ICR (delivery-status, bit 12) so we
 	 * don't overwrite an in-flight command. */
-	while (lapic_read(LAPIC_ICR_LO) & (1u << 12))
-		__asm__ volatile("pause" ::: "memory");
-	lapic_write(LAPIC_ICR_HI, cpu_apic_id[cpu_id] << 24);
-	lapic_write(LAPIC_ICR_LO, ICR_FIXED | VEC_TLB_SHOOTDOWN);
+	lapic_icr(cpu_apic_id[cpu_id], ICR_FIXED | VEC_TLB_SHOOTDOWN);
 }
 
 void arch_tlb_shootdown_all(void)

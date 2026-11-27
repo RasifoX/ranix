@@ -240,6 +240,13 @@ void kvm_lapic_ack(kvm_vcpu_t *v, int vec);
 int  kvm_lapic_accepts_pic(kvm_vcpu_t *v);
 uint32_t kvm_lapic_read(kvm_vcpu_t *v, uint32_t off);
 int  kvm_lapic_write(kvm_vcpu_t *v, uint32_t off, uint32_t val);   /* a level EOI's vector, else -1 */
+#define KVM_APIC_BASE_EN   (1ULL << 11)
+#define KVM_APIC_BASE_EXTD (1ULL << 10)
+static inline int kvm_x2apic_mode(const kvm_vcpu_t *v) { return (v->apic_base & KVM_APIC_BASE_EXTD) != 0; }
+int  kvm_x2apic_msr(uint32_t idx);                                   /* 0x800-0x8FF */
+int  kvm_x2apic_get(kvm_vcpu_t *v, uint32_t idx, uint64_t *val);     /* 0, or -1 for a #GP */
+int  kvm_x2apic_set(kvm_vcpu_t *v, uint32_t idx, uint64_t val, int *eoi_vec);
+int  kvm_apic_base_set(kvm_vcpu_t *v, uint64_t val);                 /* 0, or -1 for a #GP */
 uint64_t kvm_lapic_cr8(kvm_vcpu_t *v);
 void kvm_lapic_set_cr8(kvm_vcpu_t *v, uint64_t cr8);
 void kvm_lapic_get(kvm_vcpu_t *v, struct kvm_lapic_state *s);

@@ -727,6 +727,25 @@ static int fail_entry(kvm_vcpu_t *v, uint64_t why, int cpu)
 static int exit_msr(kvm_vcpu_t *v, int write)
 {
 	uint32_t idx = (uint32_t)v->g.r[R_CX];
+	if (kvm_x2apic_msr(idx)) {   /* the local APIC in x2APIC mode: no decoding, one exit */
+		int vec = -1;
+		if (write) {
+			if (kvm_x2apic_set(v, idx, (v->g.r[R_DX] << 32) | (uint32_t)v->g.r[R_AX], &vec)) {
+				inject_exception(v, 13, 1, 0);
+				return RUN_GUEST;
+			}
+		} else {
+			uint64_t val;
+			if (kvm_x2apic_get(v, idx, &val)) { inject_exception(v, 13, 1, 0); return RUN_GUEST; }
+			v->g.r[R_AX] = (uint32_t)val;
+			v->g.r[R_DX] = val >> 32;
+		}
+		skip_instruction();
+		if (vec < 0) return RUN_GUEST;
+		v->run->exit_reason = KVM_EXIT_IOAPIC_EOI;   /* a level-triggered one: the IOAPIC's (VMM) */
+		v->run->eoi.vector = (uint8_t)vec;
+		return RUN_USER;
+	}
 	if (write) {
 		uint64_t val = (v->g.r[R_DX] << 32) | (uint32_t)v->g.r[R_AX];
 		if (kvm_msr_set(v, idx, val)) { inject_exception(v, 13, 1, 0); return RUN_GUEST; }
@@ -770,7 +789,8 @@ static int exit_dr(kvm_vcpu_t *v)
 static int exit_ept_violation(kvm_vcpu_t *v)
 {
 	uint64_t gpa = vmread(GUEST_PHYSICAL_ADDRESS);
-	if (v->apic && (v->apic_base & (1ULL << 11)) && (gpa & ~0xFFFULL) == (v->apic_base & ~0xFFFULL)) {
+	if (v->apic && (v->apic_base & (1ULL << 11)) && !kvm_x2apic_mode(v) &&
+	    (gpa & ~0xFFFULL) == (v->apic_base & ~0xFFFULL)) {
 		switch (kvm_mmio_apic(v, gpa)) {
 		case KVM_MMIO_RETRY: return RUN_OUTER;
 		case KVM_MMIO_GUEST: return RUN_GUEST;

@@ -49,7 +49,8 @@ static void filter(uint32_t fn, uint32_t idx, uint32_t r[4])
 	switch (fn) {
 	case 1:
 		r[2] &= ~(BIT(2) | BIT(3) | BIT(4) | BIT(5) | BIT(6) | BIT(7) | BIT(8) |   /* DTES64 MONITOR DS-CPL VMX SMX EST TM2 */
-		          BIT(15) | BIT(17) | BIT(18) | BIT(21) | BIT(24) | BIT(27));       /* PDCM PCID DCA x2APIC TSC-deadline OSXSAVE */
+		          BIT(15) | BIT(17) | BIT(18) | BIT(24) | BIT(27));                 /* PDCM PCID DCA TSC-deadline OSXSAVE */
+		r[2] |= BIT(21);   /* x2APIC: kvm_lapic.c, whatever the host has (Linux offers it always) */
 		r[2] |= BIT(31);                                                            /* hypervisor */
 		r[3] &= ~(BIT(7) | BIT(14) | BIT(21) | BIT(22) | BIT(29) | BIT(31));         /* MCE MCA DS ACPI TM PBE */
 		break;

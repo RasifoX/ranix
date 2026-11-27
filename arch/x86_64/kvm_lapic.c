@@ -16,6 +16,13 @@
  * steady. Only the vcpu's own thread moves bits from IRR to ISR, ends them
  * (EOI) and runs the timer.
  *
+ * x2APIC mode (SDM 10.12), entered through IA32_APIC_BASE: the same page,
+ * reached through MSRs 0x800 + offset/16 instead (the MMIO page is off then).
+ * The ID is the vcpu's, 32 bits; the LDR is derived from it (cluster in 31:16,
+ * one bit of 15:0); the ICR is one 64-bit MSR with a 32-bit destination, kept
+ * in ICR2's word; SELF_IPI is a write-only MSR. A guest that uses it sends an
+ * IPI in one exit with nothing to decode.
+ *
  * The timer counts an APIC bus of 1 GHz through the divide register, in
  * one-shot and periodic mode; the guest's TSC deadline mode is not offered in
  * CPUID. A running guest is stopped at the deadline by the VMX preemption timer
@@ -154,10 +161,19 @@ static void accept(kvm_vcpu_t *v, int vec, int level)
 	kvm_vcpu_kick(v);
 }
 
-/* Does v's APIC answer to dest in this destination mode? */
-static int matches(kvm_vcpu_t *v, uint32_t dest, int logical)
+/* Does v's APIC answer to dest in this destination mode? x2 is the format of
+ * dest: 32 bits from an x2APIC ICR, else 8 (an xAPIC ICR, an MSI). */
+static int matches(kvm_vcpu_t *v, uint32_t dest, int logical, int x2)
 {
 	kvm_lapic_t *a = v->apic;
+	if (x2 || kvm_x2apic_mode(v)) {
+		uint32_t all = x2 ? 0xFFFFFFFFU : 0xFF;
+		if (dest == all) return 1;
+		if (!logical) return dest == (uint32_t)v->id;
+		if (!x2 || !kvm_x2apic_mode(v)) return 0;   /* logical across the two modes: none here */
+		uint32_t id = (uint32_t)v->id;
+		return (dest >> 16) == (id >> 4) && (dest & (1U << (id & 15))) != 0;
+	}
 	if (!logical) return dest == 0xFF || dest == (*R(a, APIC_ID) >> 24);
 	uint32_t ldr = *R(a, APIC_LDR) >> 24;
 	if (dest == 0xFF) return 1;
@@ -165,9 +181,18 @@ static int matches(kvm_vcpu_t *v, uint32_t dest, int logical)
 	return (ldr >> 4) == (dest >> 4) && (ldr & dest & 0xF) != 0;             /* cluster */
 }
 
+static void deliver(kvm_vm_t *vm, kvm_vcpu_t *src, uint32_t dest, int logical, int shorthand,
+                    int mode, int vec, int level, int x2);
+
 /* Deliver to every matching APIC of the VM: an IPI (src set) or an MSI. */
 void kvm_lapic_deliver(kvm_vm_t *vm, kvm_vcpu_t *src, uint32_t dest, int logical, int shorthand,
                        int mode, int vec, int level)
+{
+	deliver(vm, src, dest, logical, shorthand, mode, vec, level, 0);
+}
+
+static void deliver(kvm_vm_t *vm, kvm_vcpu_t *src, uint32_t dest, int logical, int shorthand,
+                    int mode, int vec, int level, int x2)
 {
 	uint64_t f = spin_lock_irq(&vm->irq_lock);
 	for (int i = 0; i < KVM_MAX_VCPUS; i++) {
@@ -175,7 +200,7 @@ void kvm_lapic_deliver(kvm_vm_t *vm, kvm_vcpu_t *src, uint32_t dest, int logical
 		if (!v || !v->apic) continue;
 		int hit = shorthand == 1 ? v == src :
 		          shorthand == 2 ? 1 :
-		          shorthand == 3 ? v != src : matches(v, dest, logical);
+		          shorthand == 3 ? v != src : matches(v, dest, logical, x2);
 		if (!hit) continue;
 		switch (mode) {
 		case DM_FIXED:
@@ -363,6 +388,86 @@ int kvm_lapic_write(kvm_vcpu_t *v, uint32_t off, uint32_t val)
 		break;   /* read-only, reserved */
 	}
 	return -1;
+}
+
+/* ── x2APIC ──────────────────────────────────────────────── */
+
+#define X2APIC_SELF_IPI 0x3F0
+
+int kvm_x2apic_msr(uint32_t idx) { return idx >= 0x800 && idx <= 0x8FF; }
+
+/* IA32_APIC_BASE from the guest (SDM 10.12.5): x2APIC only with the APIC on,
+ * and out of it only by turning the APIC off; entering it sets the ID and LDR
+ * the x2APIC way. */
+int kvm_apic_base_set(kvm_vcpu_t *v, uint64_t val)
+{
+	uint64_t old = v->apic_base, en = KVM_APIC_BASE_EN, x = KVM_APIC_BASE_EXTD;
+	if ((val & x) && (!(val & en) || !v->apic)) return -1;
+	if ((old & x) && (val & en) && !(val & x)) return -1;   /* x2APIC to xAPIC directly */
+	v->apic_base = val;
+	if ((val & x) && !(old & x)) {
+		uint32_t id = (uint32_t)v->id;
+		*R(v->apic, APIC_ID)  = id;
+		*R(v->apic, APIC_LDR) = ((id >> 4) << 16) | (1U << (id & 15));
+	} else if (!(val & en) && (old & x)) {
+		*R(v->apic, APIC_ID)  = (uint32_t)v->id << 24;   /* back to the xAPIC reset values */
+		*R(v->apic, APIC_LDR) = 0;
+	}
+	return 0;
+}
+
+int kvm_x2apic_get(kvm_vcpu_t *v, uint32_t idx, uint64_t *val)
+{
+	if (!v->apic || !kvm_x2apic_mode(v)) return -1;
+	uint32_t off = (idx - 0x800) << 4;
+	kvm_lapic_t *a = v->apic;
+	switch (off) {
+	case APIC_ID:    *val = (uint32_t)v->id; return 0;
+	case APIC_ICR:   *val = ((uint64_t)*R(a, APIC_ICR2) << 32) | *R(a, APIC_ICR); return 0;
+	case APIC_DFR: case APIC_ICR2: case APIC_EOI: case X2APIC_SELF_IPI:
+		return -1;   /* not in x2APIC, or write-only */
+	}
+	if (off == APIC_LVR || off == APIC_TPR || off == APIC_PPR || off == APIC_LDR ||
+	    off == APIC_SVR || off == APIC_ESR || off == APIC_ICR || off == APIC_TMICT ||
+	    off == APIC_TMCCT || off == APIC_TDCR || (off >= APIC_LVTT && off <= APIC_LVTERR) ||
+	    (off >= 0x100 && off < 0x280)) {   /* ISR, TMR, IRR */
+		*val = kvm_lapic_read(v, off);
+		return 0;
+	}
+	return -1;
+}
+
+int kvm_x2apic_set(kvm_vcpu_t *v, uint32_t idx, uint64_t val, int *eoi_vec)
+{
+	*eoi_vec = -1;
+	if (!v->apic || !kvm_x2apic_mode(v)) return -1;
+	uint32_t off = (idx - 0x800) << 4;
+	kvm_lapic_t *a = v->apic;
+	if (off != APIC_ICR && (val >> 32)) return -1;   /* the rest are 32-bit */
+	switch (off) {
+	case APIC_ICR: {
+		uint32_t lo = (uint32_t)val, dest = (uint32_t)(val >> 32);
+		*R(a, APIC_ICR2) = dest;
+		*R(a, APIC_ICR) = lo & ~(1U << 12);
+		if (((lo >> 8) & 7) == DM_INIT && !(lo & (1U << 14))) return 0;   /* de-assert: nothing */
+		deliver(v->vm, v, dest, (lo >> 11) & 1, (lo >> 18) & 3, (lo >> 8) & 7, lo & 0xFF, (lo >> 15) & 1, 1);
+		return 0;
+	}
+	case X2APIC_SELF_IPI:
+		deliver(v->vm, v, 0, 0, 1, DM_FIXED, (int)(val & 0xFF), 0, 1);
+		return 0;
+	case APIC_EOI:
+		if (val) return -1;
+		*eoi_vec = kvm_lapic_write(v, off, 0);
+		return 0;
+	case APIC_TPR: case APIC_SVR: case APIC_ESR: case APIC_TMICT: case APIC_TDCR:
+	case APIC_LVTT: case APIC_LVTTHM: case APIC_LVTPC: case APIC_LVT0: case APIC_LVT1: case APIC_LVTERR:
+		if (off == APIC_ESR && val) return -1;
+		kvm_lapic_write(v, off, (uint32_t)val);
+		return 0;
+	default:
+		return -1;   /* ID, LDR, version, ISR/TMR/IRR: read-only; DFR, ICR2: gone */
+	}
 }
 
 /* CR8 is TPR bits 7:4 */

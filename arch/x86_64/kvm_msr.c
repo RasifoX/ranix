@@ -213,7 +213,7 @@ int kvm_msr_set(kvm_vcpu_t *v, uint32_t idx, uint64_t val)
 	case MSR_FS_BASE_: if (!canonical(val)) return -1; vmwrite(GUEST_ES_BASE + 2 * SEG_FS, val); return 0;
 	case MSR_GS_BASE_: if (!canonical(val)) return -1; vmwrite(GUEST_ES_BASE + 2 * SEG_GS, val); return 0;
 	case MSR_TSC:        kvm_tsc_write(v, val); return 0;
-	case MSR_APIC_BASE:  v->apic_base = val; return 0;
+	case MSR_APIC_BASE:  return kvm_apic_base_set(v, val);
 	case MSR_BIOS_SIGN_ID: return 0;   /* a microcode update check */
 	case MSR_MCG_STATUS: v->mcg_status = val; return 0;
 	case MSR_MISC_ENABLE: v->misc_enable = val; return 0;

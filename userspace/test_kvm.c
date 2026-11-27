@@ -238,6 +238,87 @@ __asm__(
 	"guest3_end:\n"
 	".popsection\n");
 
+/* The x2APIC guest (real mode; RDMSR and WRMSR work there): into x2APIC mode
+ * through IA32_APIC_BASE, its ID from MSR 0x802, the timer through MSRs, a
+ * SELF_IPI, INIT and SIPI to vcpu 1 with one ICR write, and a #GP for ICR2,
+ * which x2APIC does not have. Handlers: 0x1800 timer (0x30), 0x1820 self IPI
+ * (0x31), 0x1860 #GP (13: steps over the 2-byte WRMSR). */
+extern const unsigned char guestx2_start[], guestx2_end[];
+__asm__(
+	".pushsection .rodata\n"
+	".globl guestx2_start, guestx2_end\n"
+	"guestx2_start:\n"
+	".code16\n"
+	"	mov $0x1B, %ecx\n"
+	"	rdmsr\n"
+	"	or $0xC00, %eax\n"               /* enabled, x2APIC */
+	"	wrmsr\n"
+	"	mov $0x802, %ecx\n"              /* ID */
+	"	rdmsr\n"
+	"	out %al, $0x50\n"                /* userspace checks it is 0 */
+	"	mov $0x80F, %ecx\n"              /* SVR: on, spurious 0xFF */
+	"	mov $0x1FF, %eax\n"
+	"	xor %edx, %edx\n"
+	"	wrmsr\n"
+	"	mov $0x83E, %ecx\n"              /* divide by 1 */
+	"	mov $0xB, %eax\n"
+	"	wrmsr\n"
+	"	mov $0x832, %ecx\n"              /* timer: vector 0x30, one-shot */
+	"	mov $0x30, %eax\n"
+	"	wrmsr\n"
+	"	mov $0x838, %ecx\n"              /* 200 us */
+	"	mov $200000, %eax\n"
+	"	wrmsr\n"
+	"	sti\n"
+	"	hlt\n"
+	"	cli\n"
+	"	mov $0x83F, %ecx\n"              /* SELF_IPI, vector 0x31 */
+	"	mov $0x31, %eax\n"
+	"	wrmsr\n"
+	"	sti\n"
+	"	nop\n"
+	"	cli\n"
+	"	mov $0x831, %ecx\n"              /* ICR2: gone in x2APIC, a #GP */
+	"	xor %eax, %eax\n"
+	"	wrmsr\n"
+	"	mov $0x830, %ecx\n"              /* ICR: destination 1 in EDX */
+	"	mov $1, %edx\n"
+	"	mov $0x4500, %eax\n"             /* INIT */
+	"	wrmsr\n"
+	"	mov $0x4602, %eax\n"             /* SIPI, vector 2: 0x2000 */
+	"	wrmsr\n"
+	"	out %al, $0x37\n"
+	".org guestx2_start + 0x800\n"
+	"	mov $0x30, %al\n"
+	"	out %al, $0x30\n"
+	"	mov $0x80B, %ecx\n"              /* EOI */
+	"	xor %eax, %eax\n"
+	"	xor %edx, %edx\n"
+	"	wrmsr\n"
+	"	iret\n"
+	".org guestx2_start + 0x820\n"
+	"	mov $0x33, %al\n"
+	"	out %al, $0x33\n"
+	"	mov $0x80B, %ecx\n"
+	"	xor %eax, %eax\n"
+	"	xor %edx, %edx\n"
+	"	wrmsr\n"
+	"	iret\n"
+	".org guestx2_start + 0x860\n"
+	"	mov $0x3D, %al\n"
+	"	out %al, $0x3D\n"
+	"	mov %sp, %bp\n"
+	"	addw $2, (%bp)\n"                /* past the WRMSR or RDMSR */
+	"	iret\n"
+	".org guestx2_start + 0x1000\n"       /* 0x2000: vcpu 1 */
+	"	mov $0x41, %al\n"
+	"	out %al, $0x40\n"
+	"	cli\n"
+	"	hlt\n"
+	".code64\n"
+	"guestx2_end:\n"
+	".popsection\n");
+
 /* Seventh guest, real mode, APIC at 0xF0000: LVT0 takes the PIC (ExtINT), then
  * STI; HLT. 0x1800: the PIC interrupt's handler (vector 0x20). */
 extern const unsigned char guest4_start[], guest4_end[];
@@ -1073,6 +1154,66 @@ out:
 	_exit(1);   /* vcpu 1's thread may still wait in KVM_RUN */
 }
 
+/* The local APIC in x2APIC mode, as Linux and Ranix guests use it when CPUID
+ * offers it: CPUID says so, and the guest above runs through. */
+static void test_x2apic(int kvm)
+{
+	struct { struct kvm_cpuid2 h; struct kvm_cpuid_entry2 e[64]; } cs;
+	memset(&cs, 0, sizeof(cs));
+	cs.h.nent = 64;
+	if (ioctl(kvm, KVM_GET_SUPPORTED_CPUID, &cs) != 0) { FAIL("x2apic: KVM_GET_SUPPORTED_CPUID: %s", strerror(errno)); return; }
+	int offered = 0;
+	for (unsigned i = 0; i < cs.h.nent; i++)
+		if (cs.e[i].function == 1) offered = (cs.e[i].ecx >> 21) & 1;
+	if (!offered) FAIL("x2apic: not in KVM_GET_SUPPORTED_CPUID");
+	int vm = ioctl(kvm, KVM_CREATE_VM, 0);
+	uint8_t *mem = mmap(NULL, MEM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (vm < 0 || mem == MAP_FAILED) { FAIL("x2apic VM"); return; }
+	struct kvm_enable_cap cap = { .cap = KVM_CAP_SPLIT_IRQCHIP, .args = { 24 } };
+	if (ioctl(vm, KVM_ENABLE_CAP, &cap) != 0) { FAIL("x2apic: KVM_CAP_SPLIT_IRQCHIP: %s", strerror(errno)); return; }
+	memcpy(mem + 0x1000, guestx2_start, (size_t)(guestx2_end - guestx2_start));
+	const struct { int vec; uint16_t off; } ivt[] = { { 0x30, 0x1800 }, { 0x31, 0x1820 }, { 13, 0x1860 } };
+	for (int i = 0; i < 3; i++) {
+		mem[ivt[i].vec * 4] = (uint8_t)ivt[i].off;
+		mem[ivt[i].vec * 4 + 1] = (uint8_t)(ivt[i].off >> 8);
+	}
+	if (set_slot(vm, 0, 0, MEM_SIZE, mem) != 0) FAIL("x2apic slot");
+	int v0 = ioctl(vm, KVM_CREATE_VCPU, 0), v1 = ioctl(vm, KVM_CREATE_VCPU, 1);
+	if (v0 < 0 || v1 < 0) { FAIL("x2apic vcpus: %s", strerror(errno)); return; }
+	size_t msz = (size_t)ioctl(kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
+	struct kvm_run *r0 = mmap(NULL, msz, PROT_READ | PROT_WRITE, MAP_SHARED, v0, 0);
+	struct kvm_run *r1 = mmap(NULL, msz, PROT_READ | PROT_WRITE, MAP_SHARED, v1, 0);
+	struct kvm_sregs sregs;
+	struct kvm_regs regs;
+	ioctl(v0, KVM_GET_SREGS, &sregs);
+	sregs.cs.selector = 0; sregs.cs.base = 0;
+	ioctl(v0, KVM_SET_SREGS, &sregs);
+	memset(&regs, 0, sizeof(regs));
+	regs.rip = 0x1000; regs.rflags = 0x2; regs.rsp = 0x8000;
+	ioctl(v0, KVM_SET_REGS, &regs);
+	memset(&regs, 0, sizeof(regs));
+	regs.rflags = 0x2; regs.rsp = 0x9000;
+	ioctl(v1, KVM_SET_REGS, &regs);
+	struct vcpu1 c1 = { v1, r1, 0 };
+	pthread_t t;
+	pthread_create(&t, NULL, vcpu1_thread, &c1);
+	if (run_until_port(v0, r0, 0x50)) goto out;     /* in x2APIC mode, its ID read */
+	if (r0->io.size != 1 || ((uint8_t *)r0 + r0->io.data_offset)[0] != 0) FAIL("x2apic: vcpu 0's ID is not 0");
+	if (run_until_port(v0, r0, 0x30)) goto out;     /* the timer, set through MSRs */
+	if (run_until_port(v0, r0, 0x33)) goto out;     /* the SELF_IPI */
+	if (run_until_port(v0, r0, 0x3D)) goto out;     /* ICR2 is a #GP */
+	if (run_until_port(v0, r0, 0x37)) goto out;     /* INIT, SIPI in one write each */
+	pthread_join(t, NULL);
+	if (c1.got != 0x41) FAIL("x2apic: vcpu 1 did not start at its SIPI vector (%d)", c1.got);
+	munmap(r0, msz); munmap(r1, msz);
+	close(v0); close(v1); close(vm);
+	munmap(mem, MEM_SIZE);
+	return;
+out:
+	FAIL("x2apic guest stopped early");
+	_exit(1);
+}
+
 static void on_alarm(int sig) { (void)sig; }
 
 /* KVM_RUN until an exit, a signal (alarm) ending it after secs */
@@ -1296,6 +1437,7 @@ int main(void)
 	test_tables(kvm);
 	test_guest2(kvm);
 	test_apic(kvm);
+	test_x2apic(kvm);
 	test_dirty_log(kvm);
 	test_romem(kvm);
 	test_stos(kvm);
