@@ -32,12 +32,52 @@ static int64_t days_from_civil(int64_t y, unsigned m, unsigned d)
 	return era * 146097 + (int64_t)doe - 719468;
 }
 
-int64_t arch_rtc_read(void)
+struct rsdp;
+static struct rsdp *find_rsdp(void);
+static void *find_table(struct rsdp *r, const char *sig);
+#define FADT_CENTURY 108          /* CMOS index of the century, 0 if the RTC has none */
+
+/* Where the century is kept, as the FADT says (Linux: acpi_gbl_FADT.century). Not
+ * every board keeps one, and there 0x32 is some other byte of the firmware's
+ * NVRAM: reading it gives a wrong year, writing it breaks a firmware setting. */
+static uint8_t rtc_century_reg(void)
+{
+	static int known;
+	static uint8_t reg;
+	if (known) return reg;
+	known = 1;
+	struct rsdp *r = find_rsdp();
+	uint8_t *f = r ? find_table(r, "FACP") : NULL;
+	if (f && ((const uint32_t *)f)[1] > FADT_CENTURY) reg = f[FADT_CENTURY];
+	if (reg < 0x0E || reg > 0x7F) reg = 0;   /* inside the clock's own registers, or past the bank */
+	if (reg) kprintf(KERN_INFO "rtc: century in CMOS 0x%x (FADT)\n", reg);
+	else     kprintf(KERN_INFO "rtc: no century register (FADT), years taken as 20yy\n");
+	return reg;
+}
+
+struct cmos_time { uint8_t s, mi, h, d, mo, y, cent; };
+
+static void cmos_time_read(struct cmos_time *t, uint8_t creg)
 {
 	for (int i = 0; i < 1000000; i++) { outb(0x70, 0x0A); if (!(inb(0x71) & 0x80)) break; }
-	uint8_t s = cmos_read(0x00), mi = cmos_read(0x02), h = cmos_read(0x04);
-	uint8_t d = cmos_read(0x07), mo = cmos_read(0x08), y = cmos_read(0x09);
-	uint8_t cent = cmos_read(0x32);
+	t->s = cmos_read(0x00); t->mi = cmos_read(0x02); t->h = cmos_read(0x04);
+	t->d = cmos_read(0x07); t->mo = cmos_read(0x08); t->y = cmos_read(0x09);
+	t->cent = creg ? cmos_read(creg) : 0;
+}
+
+int64_t arch_rtc_read(void)
+{
+	/* an update may land between two registers (23:59:59 read as 00:59:59 of the
+	 * same day): read until two passes agree, as Linux mc146818_get_time */
+	uint8_t creg = rtc_century_reg();
+	struct cmos_time a, b;
+	cmos_time_read(&a, creg);
+	for (int i = 0; i < 10; i++) {
+		cmos_time_read(&b, creg);
+		if (!memcmp(&a, &b, sizeof(a))) break;
+		a = b;
+	}
+	uint8_t s = a.s, mi = a.mi, h = a.h, d = a.d, mo = a.mo, y = a.y, cent = a.cent;
 	uint8_t regb = cmos_read(0x0B);
 	if (!(regb & 0x04)) { /* BCD → binary */
 		s = bcd2bin(s); mi = bcd2bin(mi);
@@ -82,7 +122,8 @@ void arch_rtc_write(int64_t epoch)
 	cmos_write(0x07, bcd ? bin2bcd(dd) : (uint8_t)dd);
 	cmos_write(0x08, bcd ? bin2bcd(mo) : (uint8_t)mo);
 	cmos_write(0x09, bcd ? bin2bcd((unsigned)(y % 100)) : (uint8_t)(y % 100));
-	cmos_write(0x32, bcd ? bin2bcd((unsigned)(y / 100)) : (uint8_t)(y / 100));
+	uint8_t creg = rtc_century_reg();
+	if (creg) cmos_write(creg, bcd ? bin2bcd((unsigned)(y / 100)) : (uint8_t)(y / 100));
 	cmos_write(0x0B, regb);                     /* clear SET: resume */
 }
 

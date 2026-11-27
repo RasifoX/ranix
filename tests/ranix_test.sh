@@ -255,6 +255,7 @@ check "c-newmount"       "OK"      "$(timeout 20 /bin/test_newmount 2>/dev/null 
 # synthetic blocked task and emits a marker. Prove DETECTION works (the loud
 # report fired) without any task actually wedging the kernel.
 check "hungtask-selftest" "ok"     "$(dmesg 2>/dev/null | grep -q 'hung: selftest ok' && echo ok)"
+check "rtc-century-fadt"  "ok"     "$(dmesg 2>/dev/null | grep -q 'rtc: century in CMOS 0x32 (FADT)' && echo ok)"
 check "hungtask-detects"  "ok"     "$(dmesg 2>/dev/null | grep -q 'hung: task pid=' && echo ok)"
 # the first sweep (~5 s after boot, all CPUs up) checks the locked run-queue
 # snapshot hung_report prints from: every queue counted as rq_n says, pins held
