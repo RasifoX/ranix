@@ -313,9 +313,9 @@ SRCS_ASM = $(SRCS_ARCH_ASM)
 # pointers of another type, and under strict aliasing the compiler may drop the
 # stores those reads depend on (seccomp_data's args were lost that way).
 # A kernel stack is 16 KB and an interrupt runs on top of whatever task it
-# lands on: no function may take more than 4.5 KB of it (c-umountbusy ran off
+# lands on: no function may take more than 3 KB of it (c-umountbusy ran off
 # the end, 11-27: sys_mount 8.3 KB + a timer interrupt at 4.8 KB). The goal is 2 KB.
-CFLAGS = -ffreestanding -nostdlib -nostdinc -O2 -fno-strict-aliasing -Wall -fno-omit-frame-pointer -Wframe-larger-than=4608 -Werror=frame-larger-than $(ARCH_CFLAGS) $(INCLUDES) -MMD -MP
+CFLAGS = -ffreestanding -nostdlib -nostdinc -O2 -fno-strict-aliasing -Wall -fno-omit-frame-pointer -Wframe-larger-than=3072 -Werror=frame-larger-than $(ARCH_CFLAGS) $(INCLUDES) -MMD -MP
 LDFLAGS = -nostdlib $(LDFLAGS_ARCH)
 
 OBJS  = $(SRCS_C:%.c=$(BUILD_DIR)/%.o)

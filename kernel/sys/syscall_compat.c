@@ -216,7 +216,8 @@ static long sys_fchmodat2(int d, const char *p, mode_t m, int flags)
 		if (strncpy_from_user(t, p, 2) >= 0 && t[0] == '\0') return sys_fchmod(d, m);
 	}
 	if (!(flags & AT_SYMLINK_NOFOLLOW)) return sys_fchmodat(d, p, m);
-	char kp[PATH_MAX];
+	PATHBUF(kp);
+	if (!kp) return -ENOMEM;
 	int r = resolve_path(kp, d, p);
 	if (r) return r;
 	return vfs_lchmod(kp, m);

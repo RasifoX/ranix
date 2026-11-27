@@ -1239,14 +1239,16 @@ static long sys_mlockall(int flags)
 /* swapon(2)/swapoff(2): the work is in kernel/mm/swapon.c */
 static long sys_swapon(const char *path, int flags)
 {
-	char kpath[PATH_MAX];
+	PATHBUF(kpath);
+	if (!kpath) return -ENOMEM;
 	int r = resolve_path(kpath, AT_FDCWD, path);
 	return r ? r : swap_on(kpath, flags);
 }
 
 static long sys_swapoff(const char *path)
 {
-	char kpath[PATH_MAX];
+	PATHBUF(kpath);
+	if (!kpath) return -ENOMEM;
 	int r = resolve_path(kpath, AT_FDCWD, path);
 	return r ? r : swap_off(kpath);
 }

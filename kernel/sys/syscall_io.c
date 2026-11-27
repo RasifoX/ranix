@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 #include <kernel/block.h>
+#include <kernel/pathbuf.h>
 #include <kernel/termios_abi.h>
 
 /* ── ioctl ───────────────────────────────────────────────── */
@@ -688,7 +689,8 @@ static long sys_linkat(int od, const char *o, int nd, const char *n, int f)
 
 static long sys_chmod(const char *p, mode_t m)
 {
-	char kp[PATH_MAX];
+	PATHBUF(kp);
+	if (!kp) return -ENOMEM;
 	int r = resolve_path(kp, AT_FDCWD, p);
 	if (r) return r;
 	return vfs_chmod(kp, m);
@@ -705,14 +707,16 @@ static long sys_fchmod(int fd, mode_t m)
  * a libc left in the fourth register means nothing. fchmodat2 has the flags. */
 static long sys_fchmodat(int d, const char *p, mode_t m)
 {
-	char kp[PATH_MAX];
+	PATHBUF(kp);
+	if (!kp) return -ENOMEM;
 	int r = resolve_path(kp, d, p);
 	if (r) return r;
 	return vfs_chmod(kp, m);
 }
 static long sys_chown(const char *p, uid_t u, gid_t g)
 {
-	char kp[PATH_MAX];
+	PATHBUF(kp);
+	if (!kp) return -ENOMEM;
 	int r = resolve_path(kp, AT_FDCWD, p);
 	if (r) return r;
 	return vfs_chown(kp, u, g);
@@ -731,7 +735,8 @@ static long sys_fchownat(int d, const char *p, uid_t u, gid_t g, int flags)
 		char t[2];
 		if (strncpy_from_user(t, p, 2) >= 0 && t[0] == '\0') return sys_fchown(d, u, g);
 	}
-	char kp[PATH_MAX];
+	PATHBUF(kp);
+	if (!kp) return -ENOMEM;
 	int r = resolve_path(kp, d, p);
 	if (r) return r;
 	return (flags & AT_SYMLINK_NOFOLLOW) ? vfs_lchown(kp, u, g) : vfs_chown(kp, u, g);
@@ -831,7 +836,8 @@ static long sys_writev(int fd, const iovec_t *iov, int cnt)
 
 static long sys_sendfile(int out_fd, int in_fd, long *offset, size_t count)
 {
-	char buf[4096];
+	KBUF(buf, 4096);
+	if (!buf) return -ENOMEM;
 	size_t sent = 0;
 	long err = 0;
 	process_t *p = task_current();
@@ -864,7 +870,7 @@ static long sys_sendfile(int out_fd, int in_fd, long *offset, size_t count)
 		if (task_has_actionable_signal()) { err = -4; break; }
 		cond_resched();   /* the kernel is not preemptible: a long copy shares the CPU */
 		size_t n = count - sent;
-		if (n > sizeof(buf)) n = sizeof(buf);
+		if (n > 4096) n = 4096;
 		long r = vfs_read(in_fd, buf, n);
 		if (r <= 0) { err = r; break; }
 		long w = vfs_write(out_fd, buf, (size_t)r);
@@ -911,7 +917,8 @@ static long open_resolved(char *kpath, const char *path, int flags, mode_t mode)
  * calling sys_openat from here stacked two and overflowed the kernel stack) */
 static long sys_open(const char *path, int flags, mode_t mode)
 {
-	char kpath[PATH_MAX];
+	PATHBUF(kpath);
+	if (!kpath) return -ENOMEM;
 	int r = resolve_path(kpath, AT_FDCWD, path);
 	if (r) return r;
 	return open_resolved(kpath, path, flags, mode);
@@ -1026,7 +1033,8 @@ static long proc_fd_reopen(const char *kp, int flags, int pipes_only)
 
 static long sys_openat(int dirfd, const char *path, int flags, mode_t mode)
 {
-	char kpath[PATH_MAX];
+	PATHBUF(kpath);
+	if (!kpath) return -ENOMEM;
 	int r = resolve_path(kpath, dirfd, path);
 	if (r) return r;
 	return open_resolved(kpath, path, flags, mode);

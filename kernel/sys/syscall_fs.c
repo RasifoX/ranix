@@ -96,7 +96,8 @@ static int resolve_path(char *out, int dirfd, const char *upath)
 
 static long sys_mkdir(const char *path, mode_t mode)
 {
-	char kp[PATH_MAX];
+	PATHBUF(kp);
+	if (!kp) return -ENOMEM;
 	int r = resolve_path(kp, AT_FDCWD, path);
 	if (r) return r;
 	return vfs_mkdir(kp, mode);
@@ -104,7 +105,8 @@ static long sys_mkdir(const char *path, mode_t mode)
 
 static long sys_mkdirat(int dirfd, const char *path, mode_t mode)
 {
-	char kp[PATH_MAX];
+	PATHBUF(kp);
+	if (!kp) return -ENOMEM;
 	int r = resolve_path(kp, dirfd, path);
 	if (r) return r;
 	return vfs_mkdir(kp, mode);
@@ -127,7 +129,8 @@ static int dir_is_empty(const char *kp)
 
 static long sys_unlink(const char *path)
 {
-	char kp[PATH_MAX];
+	PATHBUF(kp);
+	if (!kp) return -ENOMEM;
 	int r = resolve_path(kp, AT_FDCWD, path);
 	if (r) return r;
 	vfs_stat_t vs = {0};
@@ -140,7 +143,8 @@ static long sys_unlink(const char *path)
 static long sys_unlinkat(int dirfd, const char *path, int flags)
 {
 	if (flags & ~AT_REMOVEDIR) return -EINVAL;
-	char kp[PATH_MAX];
+	PATHBUF(kp);
+	if (!kp) return -ENOMEM;
 	int r = resolve_path(kp, dirfd, path);
 	if (r) return r;
 	vfs_stat_t vs = {0};
@@ -192,7 +196,8 @@ static long sys_renameat(int olddirfd, const char *old, int newdirfd, const char
 
 static long sys_rmdir(const char *path)
 {
-	char kp[PATH_MAX];
+	PATHBUF(kp);
+	if (!kp) return -ENOMEM;
 	int r = resolve_path(kp, AT_FDCWD, path);
 	if (r) return r;
 	vfs_stat_t vs = {0};
@@ -268,7 +273,8 @@ static long proc_fd_stat(const char *kp, linux_stat_t *st)
 static long sys_stat_path(const char *path, linux_stat_t *st)
 {
 	if (!st) return -EFAULT;
-	char kp[PATH_MAX];
+	PATHBUF(kp);
+	if (!kp) return -ENOMEM;
 	int r = resolve_path(kp, AT_FDCWD, path);
 	if (r) return r;
 	vfs_stat_t vs = {0};
@@ -283,7 +289,8 @@ static long sys_stat_path(const char *path, linux_stat_t *st)
 static long sys_lstat_path(const char *path, linux_stat_t *st)
 {
 	if (!st) return -EFAULT;
-	char kp[PATH_MAX];
+	PATHBUF(kp);
+	if (!kp) return -ENOMEM;
 	int r = resolve_path(kp, AT_FDCWD, path);
 	if (r) return r;
 	vfs_stat_t vs = {0};
@@ -298,7 +305,8 @@ static long sys_lstat_path(const char *path, linux_stat_t *st)
 static long sys_newfstatat(int dirfd, const char *path, linux_stat_t *st, int flags)
 {
 	if (!st) return -EFAULT;
-	char kp[PATH_MAX];
+	PATHBUF(kp);
+	if (!kp) return -ENOMEM;
 	if (flags & AT_EMPTY_PATH) {
 		/* stat the fd itself */
 		if (strncpy_from_user(kp, path, 2) >= 0 && kp[0] == '\0')
@@ -369,7 +377,8 @@ static long access_fd(int fd, int mode, int flags)
 
 static long sys_access(const char *path, int mode)
 {
-	char kp[PATH_MAX];
+	PATHBUF(kp);
+	if (!kp) return -ENOMEM;
 	int r = resolve_path(kp, AT_FDCWD, path);
 	if (r) return r;
 	return access_check(kp, mode, 0);
@@ -379,7 +388,8 @@ static long sys_access(const char *path, int mode)
 static long sys_faccessat(int dirfd, const char *path, int mode, int flags)
 {
 	if (flags & ~(AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) return -EINVAL;
-	char kp[PATH_MAX];
+	PATHBUF(kp);
+	if (!kp) return -ENOMEM;
 	if (flags & AT_EMPTY_PATH) {
 		if (strncpy_from_user(kp, path, 2) >= 0 && kp[0] == '\0') return access_fd(dirfd, mode, flags);
 	}
@@ -391,7 +401,8 @@ static long sys_faccessat(int dirfd, const char *path, int mode, int flags)
 static long sys_truncate(const char *path, off_t len)
 {
 	if (len < 0) return -EINVAL;
-	char kp[PATH_MAX];
+	PATHBUF(kp);
+	if (!kp) return -ENOMEM;
 	int r = resolve_path(kp, AT_FDCWD, path);
 	if (r) return r;
 	if (vfs_path_mnt_flags(kp) & MS_RDONLY) return -EROFS;
@@ -884,7 +895,8 @@ static void path_normalize(char *path)
 
 static long sys_chdir(const char *path)
 {
-	char kp[PATH_MAX];
+	PATHBUF(kp);
+	if (!kp) return -ENOMEM;
 	int r = resolve_path(kp, -100 /*AT_FDCWD*/, path);
 	if (r) return r;
 	vfs_stat_t st;
@@ -902,7 +914,8 @@ static long sys_chroot(const char *path)
 	/* in the caller's own user namespace, as Linux: a rootless sandbox may
 	 * chroot (its paths stay under the old root; setuid there is inert) */
 	if (!capable_own_ns((struct process *)p, CAP_SYS_CHROOT)) return -EPERM;
-	char kp[PATH_MAX];
+	PATHBUF(kp);
+	if (!kp) return -ENOMEM;
 	int r = resolve_path(kp, -100 /*AT_FDCWD*/, path);
 	if (r) return r;
 	vfs_dentry_t *d = vfs_dentry_resolve(kp);

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 #include <kernel/kexec.h>
+#include <kernel/pathbuf.h>
 #include <kernel/pid_namespace.h>
 #include <kernel/capabilities.h>
 #include <kernel/block.h>
@@ -73,7 +74,8 @@ __attribute__((weak)) long arch_statfs_out(void *ubuf, unsigned long want, const
 static long sys_statfs(const char *path, unsigned long want, void *buf)
 {
 	if (!buf) return -EFAULT;
-	char kp[PATH_MAX];
+	PATHBUF(kp);
+	if (!kp) return -ENOMEM;
 	const char *fs = "ramfs";
 	int r = resolve_path(kp, -100 /*AT_FDCWD*/, path);
 	if (r) return r;
@@ -208,7 +210,8 @@ static int xattr_user_ok(vfs_inode_t *in) { return S_ISREG(in->mode) || S_ISDIR(
 static long xattr_set(const char *upath, const char *uname, const void *uval,
                       size_t size, int flags, int nofollow)
 {
-	char kpath[PATH_MAX], kname[XATTR_NAME_MAX_LEN + 1];
+	char kname[XATTR_NAME_MAX_LEN + 1]; PATHBUF(kpath);
+	if (!kpath) return -ENOMEM;
 	if (strncpy_from_user(kname, uname, sizeof(kname)) < 0) return -EFAULT;
 	int ns = xattr_ns(kname);
 	if (!ns) return -EOPNOTSUPP;
@@ -249,7 +252,8 @@ static long xattr_get_inode(vfs_inode_t *in, const char *kname, void *uval, size
 
 static long xattr_get(const char *upath, const char *uname, void *uval, size_t size, int nofollow)
 {
-	char kpath[PATH_MAX], kname[XATTR_NAME_MAX_LEN + 1];
+	char kname[XATTR_NAME_MAX_LEN + 1]; PATHBUF(kpath);
+	if (!kpath) return -ENOMEM;
 	if (strncpy_from_user(kname, uname, sizeof(kname)) < 0) return -EFAULT;
 	int own;
 	vfs_inode_t *in = xattr_resolve(upath, kpath, nofollow, NULL, &own);
@@ -262,7 +266,8 @@ static long xattr_get(const char *upath, const char *uname, void *uval, size_t s
 
 static long xattr_list(const char *upath, char *ulist, size_t size, int nofollow)
 {
-	char kpath[PATH_MAX];
+	PATHBUF(kpath);
+	if (!kpath) return -ENOMEM;
 	int own;
 	vfs_inode_t *in = xattr_resolve(upath, kpath, nofollow, NULL, &own);
 	if (!in) return -ENOENT;
@@ -288,7 +293,8 @@ static long sys_llistxattr(const char *p, char *l, size_t s) { return xattr_list
 
 static long xattr_remove(const char *p, const char *n, int nofollow)
 {
-	char kpath[PATH_MAX], kname[XATTR_NAME_MAX_LEN + 1];
+	char kname[XATTR_NAME_MAX_LEN + 1]; PATHBUF(kpath);
+	if (!kpath) return -ENOMEM;
 	if (strncpy_from_user(kname, n, sizeof(kname)) < 0) return -EFAULT;
 	int ro = 0, own;
 	vfs_inode_t *in = xattr_resolve(p, kpath, nofollow, &ro, &own);
@@ -515,7 +521,8 @@ static long sys_creat(const char *path, mode_t mode)
 
 static long sys_lchown(const char *path, uid_t uid, gid_t gid)
 {
-	char kp[PATH_MAX];
+	PATHBUF(kp);
+	if (!kp) return -ENOMEM;
 	int r = resolve_path(kp, AT_FDCWD, path);
 	if (r) return r;
 	return vfs_lchown(kp, uid, gid);
@@ -755,7 +762,8 @@ static long do_mknod(const char *kp, mode_t mode, uint64_t dev)
 
 static long sys_mknod(const char *path, mode_t mode, uint64_t dev)
 {
-	char kp[PATH_MAX];
+	PATHBUF(kp);
+	if (!kp) return -ENOMEM;
 	int r = resolve_path(kp, -100 /*AT_FDCWD*/, path);
 	if (r) return r;
 	return do_mknod(kp, mode, dev);
@@ -763,7 +771,8 @@ static long sys_mknod(const char *path, mode_t mode, uint64_t dev)
 
 static long sys_mknodat(int dirfd, const char *path, mode_t mode, uint64_t dev)
 {
-	char kp[PATH_MAX];
+	PATHBUF(kp);
+	if (!kp) return -ENOMEM;
 	int r = resolve_path(kp, dirfd, path);
 	if (r) return r;
 	return do_mknod(kp, mode, dev);
@@ -895,7 +904,8 @@ static long sys_umount2(const char *target, int flags)
 {
 	(void)flags;
 	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
-	char kpath[PATH_MAX];
+	PATHBUF(kpath);
+	if (!kpath) return -ENOMEM;
 	int r = resolve_path(kpath, AT_FDCWD, target);
 	if (r) return r;
 	r = vfs_umount(kpath);
@@ -1023,7 +1033,8 @@ static long sys_splice(int fd_in, off_t *off_in, int fd_out, off_t *off_out,
                        size_t len, unsigned int flags)
 {
 	(void)flags;
-	char buf[4096];
+	KBUF(buf, 4096);
+	if (!buf) return -ENOMEM;
 	size_t done = 0;
 	off_t oin = 0, oout = 0;
 	/* As on Linux, one end must be a pipe, and a pipe end takes no offset. Without
@@ -1059,7 +1070,7 @@ static long sys_splice(int fd_in, off_t *off_in, int fd_out, off_t *off_out,
 		if (done && ((pin && splice_pipe_would_block(fd_in, 0x0011)) ||
 		             (pout && splice_pipe_would_block(fd_out, 0x000c)))) break;
 		size_t chunk = len - done;
-		if (chunk > sizeof(buf)) chunk = sizeof(buf);
+		if (chunk > 4096) chunk = 4096;
 		if (off_in) vfs_seek(fd_in, oin, 0);
 		long r = vfs_read(fd_in, buf, chunk);
 		if (r <= 0) { if (done == 0) return r; break; }
@@ -1171,7 +1182,8 @@ static long sys_copy_file_range(int fd_in, off_t *off_in, int fd_out, off_t *off
 	if (bad) return -EBADF;
 	if (dir) return -EISDIR;
 	if (!reg) return -EINVAL;
-	char buf[4096];
+	KBUF(buf, 4096);
+	if (!buf) return -ENOMEM;
 	/* When an offset pointer is given, read/write at that offset and advance the
 	 * caller's copy without disturbing the fd's own position; otherwise use the
 	 * fd position (and let vfs_read/write advance it). */
@@ -1186,7 +1198,7 @@ static long sys_copy_file_range(int fd_in, off_t *off_in, int fd_out, off_t *off
 	while (done < len) {
 		if (task_has_actionable_signal()) { if (done == 0) return -EINTR; break; }
 		cond_resched();
-		size_t chunk = len - done; if (chunk > sizeof(buf)) chunk = sizeof(buf);
+		size_t chunk = len - done; if (chunk > 4096) chunk = 4096;
 		if (off_in) vfs_seek(fd_in, in_off, SEEK_SET);
 		long r = vfs_read(fd_in, buf, chunk);
 		if (r <= 0) { if (done == 0 && r < 0) return r; break; }
@@ -1320,7 +1332,8 @@ static long sys_syslog(int type, char *buf, int len)
 static long do_utimensat(int dirfd, const char *path, const void *times, int flags, int kernel_times)
 {
 	vfs_inode_t *in = NULL;
-	char lpath[PATH_MAX];
+	PATHBUF(lpath);
+	if (!lpath) return -ENOMEM;
 	int nofollow = path && (flags & 0x100 /* AT_SYMLINK_NOFOLLOW */);
 	if (!path) {                                   /* futimens: dirfd is the fd */
 		process_t *p = task_current();
@@ -1332,7 +1345,8 @@ static long do_utimensat(int dirfd, const char *path, const void *times, int fla
 		int r = resolve_path(lpath, dirfd, path);
 		if (r) return r;
 	} else {
-		char kp[PATH_MAX];
+		PATHBUF(kp);
+		if (!kp) return -ENOMEM;
 		int r = resolve_path(kp, dirfd, path);
 		if (r) return r;
 		if (vfs_path_mnt_flags(kp) & MS_RDONLY) return -EROFS;
@@ -1924,7 +1938,8 @@ typedef struct {
 static long sys_statx(int dirfd, const char *path, int flags, unsigned int mask, linux_statx_t *buf)
 {
 	(void)mask;
-	char kp[PATH_MAX];
+	PATHBUF(kp);
+	if (!kp) return -ENOMEM;
 	vfs_stat_t ks = {0};   /* a filesystem need not fill all of it; it reaches sx */
 
 	if (flags & AT_EMPTY_PATH) {
