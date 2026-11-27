@@ -2059,7 +2059,8 @@ static long sys_sendmsg(int fd, const void *umsg, int flags)
                 }
                 int *cfds = (int *)((uint8_t *)ch + sizeof(k_cmsghdr));
                 process_t *p = task_current();
-                void *files[SKB_SCM_MAX]; int nf = 0;
+                KARRAY(void *, files, nfd); int nf = 0;   /* 1 KB on the stack before */
+                if (!files && nfd) return -ENOMEM;
                 for (int i = 0; i < nfd; i++) {
                     vfs_file_t *vf = fget_raw(p->fds, cfds[i]);   /* atomic in-flight ref; O_PATH passes too */
                     if (!vf) { for (int j = 0; j < nf; j++) vfs_file_put(files[j]); return -EBADF; }
@@ -2202,7 +2203,10 @@ static long recvmsg_unix(socket_t *s, int fd, int flags, void *umsg, k_msghdr m,
     size_t cap = 0;
     for (uint64_t i = 0; i < m.msg_iovlen; i++) cap += (size_t)iov[i].len;
     size_t total = 0; uint64_t iidx = 0; size_t ioff = 0;
-    void *cfiles[SKB_SCM_MAX]; int ncf = 0, truncated = 0, fault = 0;
+    /* the passed files, taken only when a message carries some (1 KB on the
+     * stack for every receive before) */
+    void **cfiles __attribute__((cleanup(kptr_put))) = NULL;
+    int ncf = 0, truncated = 0, fault = 0;
     int have_cred = 0; int32_t cr_pid = 0; uint32_t cr_uid = 0, cr_gid = 0;
     int msg_trunc = 0;
     size_t full = 0;   /* a cut datagram's real length */
@@ -2253,7 +2257,8 @@ static long recvmsg_unix(socket_t *s, int fd, int flags, void *umsg, k_msghdr m,
         }
         unix_inflight_del(skb->scm_files, skb->scm_nfiles);
         for (int j = 0; j < skb->scm_nfiles; j++) {      /* collect fds once */
-            if (ncf < SKB_SCM_MAX) cfiles[ncf++] = skb->scm_files[j];
+            if (!cfiles) cfiles = kmalloc_buf(sizeof(void *) * SKB_SCM_MAX);
+            if (cfiles && ncf < SKB_SCM_MAX) cfiles[ncf++] = skb->scm_files[j];
             else { vfs_file_put((vfs_file_t *)skb->scm_files[j]); truncated = 1; }
         }
         skb->scm_nfiles = 0;

@@ -26,6 +26,10 @@ static inline void pathbuf_put(char **p) { pathbuf_release(*p); }
 static inline void kbuf_put(char **p) { kfree(*p); }
 
 #define PATHBUF(name) char *name __attribute__((cleanup(pathbuf_put))) = pathbuf_get()
+static inline void kptr_put(void *pp) { kfree(*(void **)pp); }
+/* an array of n type, from the heap, freed with its scope; NULL if n is 0 */
+#define KARRAY(type, name, n) type *name __attribute__((cleanup(kptr_put))) = \
+	((n) ? (type *)kmalloc_buf(sizeof(type) * (size_t)(n)) : NULL)
 /* any other large scratch buffer, from the heap (a copy loop's 4 KB) */
 #define KBUF(name, n) char *name __attribute__((cleanup(kbuf_put))) = kmalloc_buf(n)
 
