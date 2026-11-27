@@ -6,7 +6,9 @@
  * terminal, TIOCSCTTY cannot take a terminal another session holds, and the
  * console, where init's shell has no controlling terminal, keeps working. */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
+#include <poll.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -90,6 +92,53 @@ static int stranger(void)
 	return 0;
 }
 
+/* The shell has said nothing for 4 s (it hangs about 1 run in 75 here, 11-27:
+ * after "fg", in "sleep 0 & wait"): print it and its children as the kernel
+ * sees them, before its alarm ends it. */
+static void dump_line(const char *path, const char *keys)
+{
+	char b[2048];
+	int fd = open(path, O_RDONLY);
+	if (fd < 0) return;
+	int n = read(fd, b, sizeof b - 1);
+	close(fd);
+	if (n <= 0) return;
+	b[n] = 0;
+	for (char *l = strtok(b, "\n"); l; l = strtok(NULL, "\n")) {
+		char key[16] = "";
+		sscanf(l, "%15[^:]", key);
+		if (!keys || (key[0] && strstr(keys, key))) printf("  %s\n", l);
+	}
+}
+
+static void dump_tree(pid_t top)
+{
+	DIR *d = opendir("/proc");
+	struct dirent *e;
+	while (d && (e = readdir(d))) {
+		pid_t pid = atoi(e->d_name);
+		if (pid <= 0) continue;
+		char path[64], st[512] = "";
+		snprintf(path, sizeof path, "/proc/%d/stat", pid);
+		int fd = open(path, O_RDONLY);
+		if (fd < 0) continue;
+		int n = read(fd, st, sizeof st - 1);
+		close(fd);
+		if (n <= 0) continue;
+		st[n] = 0;
+		char *rp = strrchr(st, ')');
+		int ppid = rp ? atoi(rp + 4) : 0;
+		if (pid != top && ppid != top) continue;
+		printf("hung: %s", st);
+		snprintf(path, sizeof path, "/proc/%d/wchan", pid);
+		dump_line(path, NULL);
+		snprintf(path, sizeof path, "/proc/%d/status", pid);
+		dump_line(path, "State SigPnd ShdPnd SigBlk SigCgt");
+	}
+	if (d) closedir(d);
+	fflush(stdout);
+}
+
 static int console(void)
 {
 	int fd = open("/dev/console", O_RDWR | O_NOCTTY);
@@ -130,7 +179,12 @@ static int console(void)
 	close(pp[1]);
 	char out[512];
 	int n = 0, r;
-	while (n < (int)sizeof(out) - 1 && (r = read(pp[0], out + n, sizeof(out) - 1 - n)) > 0) n += r;
+	for (;;) {
+		struct pollfd pf = { .fd = pp[0], .events = POLLIN };
+		if (poll(&pf, 1, 4000) == 0) { dump_tree(c); break; }   /* silent 4 s: say what it waits for */
+		if (n >= (int)sizeof(out) - 1 || (r = read(pp[0], out + n, sizeof(out) - 1 - n)) <= 0) break;
+		n += r;
+	}
 	out[n] = 0;
 	close(pp[0]);
 	waitpid(c, &st, 0);
@@ -138,7 +192,11 @@ static int console(void)
 	/* the group is gone with the child; the caller's own session gets it back */
 	ioctl(fd, TIOCSPGRP, &was);
 	close(fd);
-	if (!strstr(out, "console-shell-ok")) { printf("shell said: %s\n", out); return 2; }
+	if (!strstr(out, "console-shell-ok")) {
+		printf("shell said: %s (%s %d)\n", out, WIFSIGNALED(st) ? "signal" : "exit",
+		       WIFSIGNALED(st) ? WTERMSIG(st) : WEXITSTATUS(st));
+		return 2;
+	}
 	return 0;
 }
 

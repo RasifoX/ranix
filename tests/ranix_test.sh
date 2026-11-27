@@ -1238,6 +1238,7 @@ check "c-tlbshoot" "OK" \
 # ── interactive shell over a pts (line discipline + job control) ──────────────
 check "c-ptyshell" "OK" "$(timeout 20 /bin/test_ptyshell 2>/dev/null | tail -1)"
 check "tty-pgrp"   "OK" "$(timeout 15 /bin/test_tty_pgrp 2>/dev/null | tail -1)"
+check "c-waitnohang" "OK" "$(timeout 60 /bin/test_waitnohang 2>&1 | tail -1)"
 
 # ── curl over loopback (real curl binary, mbedTLS backend) ────────────────────
 # HTTP: a tiny loopback server (httpd_test) serves a known body; curl fetches it.

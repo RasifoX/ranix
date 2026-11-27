@@ -524,7 +524,9 @@ void panic_report(const char *msg, arch_context_t *ctx)
     if (sym) kprintf("  where   %s+0x%llx  (0x%016llx)\n", sym, off, pc);
     else     kprintf("  where   0x%016llx\n", pc);
 
-    kprintf("  who     CPU %llu  PID %d (%s)  in %s\n",
+    /* wd_where is the last region a breadcrumb marked, not where the CPU is: a
+     * stack overflow in a watchdog test thread read "in signal_dispatch" */
+    kprintf("  who     CPU %llu  PID %d (%s)  last mark %s\n",
             c ? c->cpu_id : 0, p_ok ? (int)p->pid : -1,
             p_ok ? p->name : "?", c && c->wd_where ? c->wd_where : "?");
     kprintf("  build   ranix %s [%s] %s  %s\n", ranix_version, ranix_gitrev, ranix_arch, ranix_builddate);
