@@ -440,6 +440,7 @@ struct kvm_dirty_log {
 #define KVM_CAP_EXT_CPUID                   7
 #define KVM_CAP_NR_VCPUS                    9
 #define KVM_CAP_NR_MEMSLOTS                 10
+#define KVM_CAP_READONLY_MEM                81
 #define KVM_CAP_MP_STATE                    14
 #define KVM_CAP_DESTROY_MEMORY_REGION_WORKS 21
 #define KVM_CAP_USER_NMI                    22

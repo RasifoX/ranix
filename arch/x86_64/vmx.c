@@ -777,12 +777,19 @@ static int exit_ept_violation(kvm_vcpu_t *v)
 		default:             return RUN_USER;
 		}
 	}
-	int present = kvm_slot_present(v->vm, gpa);
+	int write = (vmread(EXIT_QUALIFICATION) >> 1) & 1;   /* SDM 27-7: bit 1, a write */
+	/* A write to read-only memory (a firmware's flash, KVM_MEM_READONLY) is the
+	 * VMM's to handle, as an MMIO write: QEMU's pflash takes its commands this
+	 * way. Mapping the page again would give no write access and the guest
+	 * would exit on the same store for good. */
+	int ro = write ? kvm_slot_readonly(v->vm, gpa) : 0;
+	if (ro < 0) return RUN_OUTER;
+	int present = ro ? 0 : kvm_slot_present(v->vm, gpa);
 	if (present != 0) {
 		/* a slot (or the slots changing): map the page in the outer loop,
 		 * where a miss is decided under the lock */
 		v->prefault = gpa & ~(uint64_t)(PAGE_SIZE - 1);
-		v->prefault_write = (vmread(EXIT_QUALIFICATION) >> 1) & 1;   /* SDM 27-7: bit 1, a write */
+		v->prefault_write = write;
 		return RUN_OUTER;
 	}
 	switch (kvm_mmio_exit(v, gpa)) {

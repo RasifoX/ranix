@@ -270,5 +270,6 @@ int  kvm_gpa_read(kvm_vm_t *vm, uint64_t gpa, void *buf, size_t n, uint64_t *mis
 int  kvm_gpa_write(kvm_vm_t *vm, uint64_t gpa, const void *buf, size_t n, uint64_t *missing);
 kvm_slot_t *kvm_slot_find(kvm_vm_t *vm, uint64_t gpa);
 int  kvm_slot_present(kvm_vm_t *vm, uint64_t gpa);  /* without the lock: 1, 0, or -1 changing */
+int  kvm_slot_readonly(kvm_vm_t *vm, uint64_t gpa); /* the same, for a KVM_MEM_READONLY slot */
 
 #endif

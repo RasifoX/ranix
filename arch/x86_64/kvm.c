@@ -118,6 +118,8 @@ static int kvm_check_extension(uint64_t cap)
 	case KVM_CAP_NR_VCPUS:
 	case KVM_CAP_MAX_VCPUS:
 		return KVM_MAX_VCPUS;
+	case KVM_CAP_READONLY_MEM:     /* a write to such a slot exits as MMIO (vmx.c) */
+		return 1;
 	case KVM_CAP_NR_MEMSLOTS:
 		return KVM_MAX_SLOTS;
 	default:
@@ -481,7 +483,6 @@ static int vm_set_memory(kvm_vm_t *vm, const struct kvm_userspace_memory_region 
 	if (m->guest_phys_addr + m->memory_size < m->guest_phys_addr ||
 	    m->guest_phys_addr + m->memory_size > (1ULL << 48)) return -EINVAL;
 	if (m->memory_size && !access_ok((void *)(uintptr_t)m->userspace_addr, m->memory_size)) return -EFAULT;
-	if (m->flags & KVM_MEM_READONLY) return -EINVAL;   /* not offered (KVM_CAP_READONLY_MEM is 0) */
 
 	uint64_t *bits = NULL;               /* a bit per page, whole words */
 	if (m->memory_size && (m->flags & KVM_MEM_LOG_DIRTY_PAGES)) {

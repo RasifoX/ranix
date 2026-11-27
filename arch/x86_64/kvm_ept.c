@@ -107,6 +107,18 @@ int kvm_slot_present(kvm_vm_t *vm, uint64_t gpa)
 	return __atomic_load_n(&vm->slots_seq, __ATOMIC_RELAXED) == seq ? found : -1;
 }
 
+/* Is gpa in a KVM_MEM_READONLY slot? As kvm_slot_present: 1, 0, or -1 while
+ * the slots change. */
+int kvm_slot_readonly(kvm_vm_t *vm, uint64_t gpa)
+{
+	uint32_t seq = __atomic_load_n(&vm->slots_seq, __ATOMIC_ACQUIRE);
+	if (seq & 1) return -1;
+	kvm_slot_t *s = kvm_slot_find(vm, gpa);
+	int ro = s && (s->flags & KVM_MEM_READONLY);
+	__atomic_thread_fence(__ATOMIC_ACQUIRE);
+	return __atomic_load_n(&vm->slots_seq, __ATOMIC_RELAXED) == seq ? ro : -1;
+}
+
 /* Map the page at gpa from its slot, for a write when write. The caller is the
  * VM owner's thread, in process context (pinning may fault the page in and sleep). */
 int kvm_ept_fault(kvm_vm_t *vm, uint64_t gpa, int write)

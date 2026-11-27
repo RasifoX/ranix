@@ -498,6 +498,82 @@ out:
 	munmap(mem, MEM_SIZE);
 }
 
+/* Read-only memory (KVM_MEM_READONLY, KVM_CAP_READONLY_MEM), what QEMU needs
+ * for a UEFI firmware's flash (-drive if=pflash): a slot at 0x20000 the guest
+ * reads at full speed but whose writes exit as MMIO writes, the memory left as
+ * it was. Before, the flag was refused and QEMU would not start OVMF under KVM.
+ * The guest at 0x1000: DS 0x2000; read DS:0 (0xAB) out 0x44; store 0x5A to
+ * DS:0; read DS:0 again out 0x45; hlt. */
+extern const unsigned char guestro_start[], guestro_end[];
+__asm__(
+	".pushsection .rodata\n"
+	".globl guestro_start, guestro_end\n"
+	"guestro_start:\n"
+	".code16\n"
+	"	mov $0x2000, %ax\n"
+	"	mov %ax, %ds\n"
+	"	mov 0x0, %al\n"
+	"	out %al, $0x44\n"
+	"	movb $0x5a, 0x0\n"
+	"	mov 0x0, %al\n"
+	"	out %al, $0x45\n"
+	"	hlt\n"
+	".code64\n"
+	"guestro_end:\n"
+	".popsection\n");
+
+#ifndef KVM_CAP_READONLY_MEM
+#define KVM_CAP_READONLY_MEM 81
+#endif
+
+static void test_romem(int kvm)
+{
+	if (ioctl(kvm, KVM_CHECK_EXTENSION, KVM_CAP_READONLY_MEM) != 1) { FAIL("romem: KVM_CAP_READONLY_MEM not offered"); return; }
+	int vm = ioctl(kvm, KVM_CREATE_VM, 0);
+	if (vm < 0) { FAIL("romem: KVM_CREATE_VM: %s", strerror(errno)); return; }
+	uint8_t *mem = mmap(NULL, MEM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	uint8_t *rom = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (mem == MAP_FAILED || rom == MAP_FAILED) { FAIL("romem: mmap"); close(vm); return; }
+	memcpy(mem + 0x1000, guestro_start, (size_t)(guestro_end - guestro_start));
+	memset(rom, 0xAB, 0x1000);
+	int vcpu = -1, msz = 0;
+	struct kvm_run *run = MAP_FAILED;
+	struct kvm_userspace_memory_region ro = {
+		.slot = 1, .flags = KVM_MEM_READONLY, .guest_phys_addr = 0x20000, .memory_size = 0x1000,
+		.userspace_addr = (uint64_t)(uintptr_t)rom,
+	};
+	if (set_slot(vm, 0, 0, 0x10000, mem) != 0) { FAIL("romem: RAM slot: %s", strerror(errno)); goto out; }
+	if (ioctl(vm, KVM_SET_USER_MEMORY_REGION, &ro) != 0) { FAIL("romem: read-only slot: %s", strerror(errno)); goto out; }
+	vcpu = ioctl(vm, KVM_CREATE_VCPU, 0);
+	msz = ioctl(kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
+	run = vcpu < 0 ? MAP_FAILED : mmap(NULL, (size_t)msz, PROT_READ | PROT_WRITE, MAP_SHARED, vcpu, 0);
+	if (run == MAP_FAILED) { FAIL("romem: vcpu"); goto out; }
+	struct kvm_sregs sregs;
+	ioctl(vcpu, KVM_GET_SREGS, &sregs);
+	sregs.cs.selector = 0; sregs.cs.base = 0;
+	ioctl(vcpu, KVM_SET_SREGS, &sregs);
+	struct kvm_regs regs; memset(&regs, 0, sizeof(regs));
+	regs.rip = 0x1000; regs.rflags = 0x2;
+	ioctl(vcpu, KVM_SET_REGS, &regs);
+	if (ioctl(vcpu, KVM_RUN, 0) != 0 || run->exit_reason != KVM_EXIT_IO || run->io.port != 0x44 ||
+	    ((uint8_t *)run)[run->io.data_offset] != 0xAB)
+		{ FAIL("romem: the read: exit %u port %x, want out 0x44 of 0xab", run->exit_reason, run->io.port); goto out; }
+	if (ioctl(vcpu, KVM_RUN, 0) != 0 || run->exit_reason != KVM_EXIT_MMIO || !run->mmio.is_write ||
+	    run->mmio.phys_addr != 0x20000 || run->mmio.len != 1 || run->mmio.data[0] != 0x5A)
+		{ FAIL("romem: the store: exit %u, want an MMIO write of 0x5a at 0x20000", run->exit_reason); goto out; }
+	if (ioctl(vcpu, KVM_RUN, 0) != 0 || run->exit_reason != KVM_EXIT_IO || run->io.port != 0x45 ||
+	    ((uint8_t *)run)[run->io.data_offset] != 0xAB)
+		{ FAIL("romem: the read after the store: exit %u, want out 0x45 of 0xab", run->exit_reason); goto out; }
+	if (ioctl(vcpu, KVM_RUN, 0) != 0 || run->exit_reason != KVM_EXIT_HLT) FAIL("romem: end exit %u", run->exit_reason);
+	if (rom[0] != 0xAB) FAIL("romem: the read-only page changed to %02x", rom[0]);
+out:
+	if (run != MAP_FAILED) munmap(run, (size_t)msz);
+	if (vcpu >= 0) close(vcpu);
+	close(vm);
+	munmap(mem, MEM_SIZE);
+	munmap(rom, 0x1000);
+}
+
 /* The STOS guest, at 0x1000: ES at 0x20000 (no slot there), three words
  * forwards from 0, then two bytes backwards from 4, then "AB" from RAM at
  * 0x5000 to ES:0x10. */
@@ -1221,6 +1297,7 @@ int main(void)
 	test_guest2(kvm);
 	test_apic(kvm);
 	test_dirty_log(kvm);
+	test_romem(kvm);
 	test_stos(kvm);
 	test_kvmclock(kvm);
 	test_pic_window(kvm);
