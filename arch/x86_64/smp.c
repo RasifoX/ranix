@@ -223,6 +223,66 @@ static void lapic_timer_calibrate(void)
  * timer interrupt that comes for a wakeup does no tick work. Without such a
  * clock the timer stays periodic and sleeps end on the tick. */
 static uint8_t  lapic_oneshot[MAX_CPUS];   /* per CPU: a CPU still periodic must not be re-armed */
+
+/* TSC-deadline mode (SDM 10.5.4.1): the timer fires when the TSC reaches the
+ * value written to IA32_TSC_DEADLINE, so an end is set in one write with
+ * nothing to convert or measure. Used when CPUID offers it and the TSC is the
+ * clock, as Linux does; not on the parts whose early microcode loses deadlines
+ * (Linux's deadline_match table: Haswell to Coffee Lake client parts below the
+ * fixed revision; the server parts of those years are left on the counter).
+ * Under a hypervisor the table does not apply. ranix.notscdeadline turns it off. */
+#define MSR_TSC_DEADLINE   0x6E0
+#define LVT_TSC_DEADLINE   (2U << 17)
+static int tsc_deadline;   /* 0 not decided, 1 used, -1 not */
+static uint8_t lapic_dl[MAX_CPUS];   /* per CPU: its LVT is in TSC-deadline mode */
+
+static int tsc_deadline_errata(void)
+{
+	static const struct { uint8_t model; uint32_t rev; } fixed[] = {
+		{ 0x3C, 0x22 }, { 0x45, 0x20 }, { 0x46, 0x17 },   /* Haswell */
+		{ 0x3D, 0x25 }, { 0x47, 0x17 },                   /* Broadwell */
+		{ 0x4E, 0xB2 }, { 0x5E, 0xB2 },                   /* Skylake */
+		{ 0x8E, 0x52 }, { 0x9E, 0x52 },                   /* Kaby Lake, Coffee Lake */
+	};
+	static const uint8_t server[] = { 0x3F, 0x4F, 0x56, 0x55 };
+	uint32_t a, b, c, d;
+	__asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0), "c"(0));
+	if (b != 0x756E6547) return 0;   /* "Genu"ineIntel only */
+	__asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
+	if (c & (1U << 31)) return 0;    /* a hypervisor's */
+	uint32_t fam = (a >> 8) & 15, model = ((a >> 4) & 15) | ((a >> 12) & 0xF0);
+	if (fam != 6) return 0;
+	for (unsigned i = 0; i < sizeof(server); i++)
+		if (model == server[i]) return 1;
+	for (unsigned i = 0; i < sizeof(fixed) / sizeof(fixed[0]); i++) {
+		if (model != fixed[i].model) continue;
+		msr_put(0x8B, 0);                              /* BIOS_SIGN_ID: the loaded revision, */
+		__asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));   /* after CPUID */
+		uint32_t rev = (uint32_t)(msr_get(0x8B) >> 32);
+		if (rev < fixed[i].rev) {
+			kprintf(KERN_INFO "timer: no TSC-deadline, microcode 0x%x below 0x%x (erratum)\n", rev, fixed[i].rev);
+			return 1;
+		}
+		return 0;
+	}
+	return 0;
+}
+
+static int tsc_deadline_ok(void)
+{
+	if (tsc_deadline) return tsc_deadline > 0;
+	if (!tsc_now_ns()) return 0;   /* the boot CPU goes one-shot before the TSC is calibrated: later */
+	uint32_t a, b, c, d;
+	__asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
+	int have = (c >> 24) & 1;
+	if (have && !cmdline_has("ranix.notscdeadline") && !tsc_deadline_errata()) {
+		tsc_deadline = 1;
+		kprintf(KERN_INFO "timer: TSC-deadline\n");
+	} else {
+		tsc_deadline = -1;
+	}
+	return tsc_deadline > 0;
+}
 static uint64_t lapic_cnt_per_ms;          /* local timer counts per ms of mono_ns, measured */
 static uint64_t tick_due_ns[MAX_CPUS];
 
@@ -239,6 +299,18 @@ void arch_timer_reprogram(void)
 	uint64_t at = hr < due ? hr : due;
 	uint64_t delta = at > now ? at - now : 0;
 	if (delta < 2000) delta = 2000;   /* not sooner than the interrupt can be taken */
+	if (!lapic_dl[cpu] && tsc_deadline_ok()) {   /* this CPU's first end since the TSC is the clock */
+		lapic_write(LAPIC_LVT_TIMER, VEC_LAPIC_TIMER | LVT_TSC_DEADLINE);
+		__asm__ volatile("mfence" ::: "memory");   /* the LVT write before the deadline (SDM 10.5.4.1) */
+		lapic_dl[cpu] = 1;
+	}
+	if (lapic_dl[cpu]) {
+		/* the store that set this end must be seen before the timer (Linux: an
+		 * MFENCE; LFENCE pair before the WRMSR, which does not order them) */
+		__asm__ volatile("mfence; lfence" ::: "memory");
+		msr_put(MSR_TSC_DEADLINE, tsc_at_ns(now + delta));
+		return;
+	}
 	uint64_t cnt = delta * lapic_cnt_per_ms / 1000000ULL;
 	if (cnt < 1) cnt = 1;
 	if (cnt > 0xFFFFFFFFULL) cnt = 0xFFFFFFFFULL;
@@ -275,7 +347,8 @@ static int lapic_go_oneshot(void)
 	tick_due_ns[cpu] = mono_ns() + tick_period_ns();
 	lapic_oneshot[cpu] = 1;
 	hrtimer_on = 1;
-	lapic_write(LAPIC_LVT_TIMER, VEC_LAPIC_TIMER);   /* one-shot */
+	lapic_dl[cpu] = 0;
+	lapic_write(LAPIC_LVT_TIMER, VEC_LAPIC_TIMER);   /* one-shot; arch_timer_reprogram moves it to TSC-deadline */
 	arch_timer_reprogram();
 	return 1;
 }
@@ -323,6 +396,7 @@ void lapic_bsp_tick_takeover(void)
 
 void lapic_timer_mask(void)
 {
+	lapic_dl[arch_get_cpu_ctx()->cpu_id] = 0;
 	if (lapic) lapic_write(LAPIC_LVT_TIMER, LVT_MASKED);
 }
 
@@ -331,6 +405,7 @@ void lapic_timer_mask(void)
 void lapic_sleep_arm(uint64_t ns)
 {
 	if (!lapic || !lapic_cnt_per_ms) return;
+	lapic_dl[arch_get_cpu_ctx()->cpu_id] = 0;   /* a count again */
 	lapic_write(LAPIC_LVT_TIMER, ns ? VEC_LAPIC_TIMER : LVT_MASKED);
 	lapic_write(LAPIC_TIMER_DIV, 0x3);
 	uint64_t cnt = ns * lapic_cnt_per_ms / 1000000ULL;

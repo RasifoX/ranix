@@ -460,6 +460,29 @@ uint64_t tsc_ns_at(uint64_t tsc)
 	return tsc_ns_from(tsc, t0, ns0);
 }
 
+/* The TSC value at monotonic ns (the inverse of tsc_ns_at), for a TSC-deadline
+ * timer; 0 without a trusted TSC. */
+uint64_t tsc_at_ns(uint64_t ns)
+{
+	if (!tsc_mult)
+		return 0;
+	uint32_t s;
+	uint64_t t0, ns0;
+	do {
+		s = tsc_seq;
+		__asm__ volatile("" ::: "memory");
+		t0 = tsc0;
+		ns0 = tsc_ns0;
+		__asm__ volatile("" ::: "memory");
+	} while ((s & 1) || s != tsc_seq);
+	if (ns <= ns0)
+		return t0;
+	/* (ns - ns0) << 28 / mult in two 64-bit steps: no 128-bit divide here; the
+	 * remainder is below mult (about 2^27), so its shift does not overflow */
+	uint64_t d = ns - ns0, q = d / tsc_mult, r = d % tsc_mult;
+	return t0 + (q << 28) + (r << 28) / tsc_mult;
+}
+
 uint64_t tsc_now_ns(void)
 {
 	if (!tsc_mult)

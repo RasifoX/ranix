@@ -24,8 +24,11 @@
  * IPI in one exit with nothing to decode.
  *
  * The timer counts an APIC bus of 1 GHz through the divide register, in
- * one-shot and periodic mode; the guest's TSC deadline mode is not offered in
- * CPUID. A running guest is stopped at the deadline by the VMX preemption timer
+ * one-shot and periodic mode, and the TSC-deadline mode (SDM 10.5.4.1): the
+ * guest writes the TSC value it wants the interrupt at to IA32_TSC_DEADLINE,
+ * which here becomes a monotonic end like the others (the guest's TSC runs at
+ * the host's rate, offset only). One write per timer, no count to convert, as
+ * Linux guests use it. A running guest is stopped at the deadline by the VMX preemption timer
  * (vmx.c), a halted one sleeps until it.
  *
  * Provenance: register layout and behaviour from the Intel SDM Vol. 3 chapter
@@ -34,6 +37,7 @@
  * Original code. */
 
 #include <asm/kvm.h>
+#include <asm/cpu.h>
 #include <uapi/kvm.h>
 #include <kernel/proc.h>
 #include <kernel/sched.h>
@@ -249,8 +253,14 @@ static uint64_t tick_ns(kvm_lapic_t *a)
 	return code == 7 ? 1 : 2ULL << code;   /* a 1 GHz bus divided */
 }
 
+#define LVT_MODE      (3U << 17)
+#define LVT_DEADLINE  (2U << 17)
+
+static int deadline_mode(kvm_lapic_t *a) { return (*R(a, APIC_LVTT) & LVT_MODE) == LVT_DEADLINE; }
+
 static void timer_start(kvm_lapic_t *a, uint64_t now)
 {
+	if (deadline_mode(a)) return;   /* TMICT means nothing there */
 	uint32_t count = *R(a, APIC_TMICT);
 	a->timer_end = count ? now + count * tick_ns(a) : 0;
 	a->timer_period = count * tick_ns(a);
@@ -263,7 +273,10 @@ void kvm_lapic_timer_check(kvm_vcpu_t *v, uint64_t now)
 	if (!a || !a->timer_end || now < a->timer_end) return;
 	uint32_t lvt = *R(a, APIC_LVTT);
 	if (!(lvt & LVT_MASKED)) accept(v, lvt & 0xFF, 0);
-	if ((lvt & LVT_PERIODIC) && a->timer_period) {
+	if (deadline_mode(a)) {
+		a->timer_end = 0;
+		a->tsc_deadline = 0;   /* reads 0 once it fired (SDM 10.5.4.1) */
+	} else if ((lvt & LVT_PERIODIC) && a->timer_period) {
 		a->timer_end += a->timer_period;
 		if (a->timer_end <= now) a->timer_end = now + a->timer_period;   /* far behind: no storm of catch-ups */
 	} else {
@@ -320,6 +333,7 @@ uint32_t kvm_lapic_read(kvm_vcpu_t *v, uint32_t off)
 	switch (off) {
 	case APIC_PPR: return ppr(a);
 	case APIC_TMCCT: {
+		if (deadline_mode(a)) return 0;
 		uint64_t now = mono_ns();
 		if (!a->timer_end || now >= a->timer_end) return 0;
 		return (uint32_t)((a->timer_end - now) / tick_ns(a));
@@ -373,10 +387,17 @@ int kvm_lapic_write(kvm_vcpu_t *v, uint32_t off, uint32_t val)
 		kvm_lapic_deliver(v->vm, v, *R(a, APIC_ICR2) >> 24, (val >> 11) & 1, (val >> 18) & 3,
 		                  (val >> 8) & 7, val & 0xFF, (val >> 15) & 1);
 		break;
-	case APIC_LVTT: case APIC_LVTTHM: case APIC_LVTPC: case APIC_LVT0: case APIC_LVT1: case APIC_LVTERR:
+	case APIC_LVTT: case APIC_LVTTHM: case APIC_LVTPC: case APIC_LVT0: case APIC_LVT1: case APIC_LVTERR: {
 		if (!(*R(a, APIC_SVR) & SVR_ENABLE)) val |= LVT_MASKED;
+		uint32_t was = *R(a, APIC_LVTT) & LVT_MODE;
+		if (off == APIC_LVTT && (val & LVT_MODE) == LVT_MODE) val &= ~LVT_MODE;   /* reserved: one-shot */
 		*R(a, off) = val & (off == APIC_LVTT ? 0x700FF : 0x1F7FF);
+		if (off == APIC_LVTT && (was == LVT_DEADLINE) != ((val & LVT_MODE) == LVT_DEADLINE)) {
+			a->timer_end = 0;   /* a change into or out of TSC-deadline mode disarms */
+			a->tsc_deadline = 0;
+		}
 		break;
+	}
 	case APIC_TMICT:
 		*R(a, off) = val;
 		timer_start(a, mono_ns());
@@ -468,6 +489,29 @@ int kvm_x2apic_set(kvm_vcpu_t *v, uint32_t idx, uint64_t val, int *eoi_vec)
 	default:
 		return -1;   /* ID, LDR, version, ISR/TMR/IRR: read-only; DFR, ICR2: gone */
 	}
+}
+
+/* ── IA32_TSC_DEADLINE ───────────────────────────────────── */
+
+uint64_t kvm_tsc_deadline_get(kvm_vcpu_t *v)
+{
+	return v->apic && deadline_mode(v->apic) ? v->apic->tsc_deadline : 0;
+}
+
+/* The guest's TSC is the host's plus an offset, at the host's rate: a deadline
+ * ahead by d counts ends d counts of the host TSC from now. Outside
+ * TSC-deadline mode the write is ignored (SDM 10.5.4.1). */
+void kvm_tsc_deadline_set(kvm_vcpu_t *v, uint64_t guest_tsc_now, uint64_t val)
+{
+	kvm_lapic_t *a = v->apic;
+	if (!a || !deadline_mode(a)) return;
+	a->tsc_deadline = val;
+	a->timer_period = 0;
+	if (!val) { a->timer_end = 0; return; }
+	uint64_t now = mono_ns();
+	uint64_t ahead = val > guest_tsc_now ? val - guest_tsc_now : 0;
+	a->timer_end = now + (uint64_t)(((unsigned __int128)ahead * tsc_mult) >> 28);
+	if (!a->timer_end) a->timer_end = 1;
 }
 
 /* CR8 is TPR bits 7:4 */

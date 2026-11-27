@@ -272,6 +272,22 @@ __asm__(
 	"	sti\n"
 	"	hlt\n"
 	"	cli\n"
+	"	mov $0x832, %ecx\n"              /* timer: TSC-deadline mode, vector 0x30 */
+	"	mov $0x40030, %eax\n"
+	"	xor %edx, %edx\n"
+	"	wrmsr\n"
+	"	rdtsc\n"
+	"	add $200000, %eax\n"             /* 200k TSC counts from now */
+	"	adc $0, %edx\n"
+	"	mov $0x6E0, %ecx\n"
+	"	wrmsr\n"
+	"	sti\n"
+	"	hlt\n"
+	"	cli\n"
+	"	mov $0x6E0, %ecx\n"              /* reads 0 once it fired */
+	"	rdmsr\n"
+	"	or %edx, %eax\n"
+	"	out %al, $0x51\n"
 	"	mov $0x83F, %ecx\n"              /* SELF_IPI, vector 0x31 */
 	"	mov $0x31, %eax\n"
 	"	wrmsr\n"
@@ -1164,8 +1180,9 @@ static void test_x2apic(int kvm)
 	if (ioctl(kvm, KVM_GET_SUPPORTED_CPUID, &cs) != 0) { FAIL("x2apic: KVM_GET_SUPPORTED_CPUID: %s", strerror(errno)); return; }
 	int offered = 0;
 	for (unsigned i = 0; i < cs.h.nent; i++)
-		if (cs.e[i].function == 1) offered = (cs.e[i].ecx >> 21) & 1;
-	if (!offered) FAIL("x2apic: not in KVM_GET_SUPPORTED_CPUID");
+		if (cs.e[i].function == 1) offered = ((cs.e[i].ecx >> 21) & 1) | (((cs.e[i].ecx >> 24) & 1) << 1);
+	if (!(offered & 1)) FAIL("x2apic: not in KVM_GET_SUPPORTED_CPUID");
+	if (!(offered & 2)) FAIL("x2apic: TSC-deadline not in KVM_GET_SUPPORTED_CPUID");
 	int vm = ioctl(kvm, KVM_CREATE_VM, 0);
 	uint8_t *mem = mmap(NULL, MEM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (vm < 0 || mem == MAP_FAILED) { FAIL("x2apic VM"); return; }
@@ -1200,6 +1217,9 @@ static void test_x2apic(int kvm)
 	if (run_until_port(v0, r0, 0x50)) goto out;     /* in x2APIC mode, its ID read */
 	if (r0->io.size != 1 || ((uint8_t *)r0 + r0->io.data_offset)[0] != 0) FAIL("x2apic: vcpu 0's ID is not 0");
 	if (run_until_port(v0, r0, 0x30)) goto out;     /* the timer, set through MSRs */
+	if (run_until_port(v0, r0, 0x30)) goto out;     /* the TSC-deadline timer */
+	if (run_until_port(v0, r0, 0x51)) goto out;
+	if (((uint8_t *)r0 + r0->io.data_offset)[0] != 0) FAIL("x2apic: IA32_TSC_DEADLINE is not 0 after it fired");
 	if (run_until_port(v0, r0, 0x33)) goto out;     /* the SELF_IPI */
 	if (run_until_port(v0, r0, 0x3D)) goto out;     /* ICR2 is a #GP */
 	if (run_until_port(v0, r0, 0x37)) goto out;     /* INIT, SIPI in one write each */

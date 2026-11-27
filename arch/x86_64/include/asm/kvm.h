@@ -37,6 +37,7 @@ typedef struct kvm_lapic {
 	uint32_t reg[256];        /* the 1 KB register page: reg[offset / 4] */
 	uint64_t timer_end;       /* monotonic ns it fires, 0: stopped */
 	uint64_t timer_period;    /* ns, for periodic mode */
+	uint64_t tsc_deadline;    /* IA32_TSC_DEADLINE, guest TSC; 0: none */
 } kvm_lapic_t;
 
 struct kvm_irqfd_ent;
@@ -247,6 +248,8 @@ int  kvm_x2apic_msr(uint32_t idx);                                   /* 0x800-0x
 int  kvm_x2apic_get(kvm_vcpu_t *v, uint32_t idx, uint64_t *val);     /* 0, or -1 for a #GP */
 int  kvm_x2apic_set(kvm_vcpu_t *v, uint32_t idx, uint64_t val, int *eoi_vec);
 int  kvm_apic_base_set(kvm_vcpu_t *v, uint64_t val);                 /* 0, or -1 for a #GP */
+uint64_t kvm_tsc_deadline_get(kvm_vcpu_t *v);
+void kvm_tsc_deadline_set(kvm_vcpu_t *v, uint64_t guest_tsc_now, uint64_t val);
 uint64_t kvm_lapic_cr8(kvm_vcpu_t *v);
 void kvm_lapic_set_cr8(kvm_vcpu_t *v, uint64_t cr8);
 void kvm_lapic_get(kvm_vcpu_t *v, struct kvm_lapic_state *s);

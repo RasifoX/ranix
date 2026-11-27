@@ -38,6 +38,7 @@
 #define MSR_APIC_BASE        0x1B
 #define MSR_TSC_ADJUST       0x3B
 #define MSR_BIOS_SIGN_ID     0x8B
+#define MSR_TSC_DEADLINE     0x6E0
 #define MSR_MTRRCAP          0xFE
 #define MSR_MCG_CAP          0x179
 #define MSR_MCG_STATUS       0x17A
@@ -75,7 +76,7 @@ static const uint32_t switched[KVM_SWITCHED_MSRS] = {
 static const uint32_t saved[] = {
 	MSR_IA32_SYSENTER_CS, MSR_IA32_SYSENTER_ESP, MSR_IA32_SYSENTER_EIP,
 	MSR_STAR, MSR_LSTAR, MSR_CSTAR, MSR_SFMASK, MSR_KERNEL_GS_BASE,
-	MSR_TSC, MSR_IA32_PAT, MSR_MISC_ENABLE,
+	MSR_TSC, MSR_IA32_PAT, MSR_MISC_ENABLE, MSR_TSC_DEADLINE,
 };
 
 static uint64_t rdtsc(void)
@@ -161,6 +162,7 @@ int kvm_msr_get(kvm_vcpu_t *v, uint32_t idx, uint64_t *val)
 	case MSR_GS_BASE_:          *val = vmread(GUEST_ES_BASE + 2 * SEG_GS); return 0;
 	case MSR_TSC:               *val = rdtsc() + vmread(TSC_OFFSET); return 0;
 	case MSR_APIC_BASE:         *val = v->apic_base; return 0;
+	case MSR_TSC_DEADLINE:      if (!v->apic) return -1; *val = kvm_tsc_deadline_get(v); return 0;
 	case MSR_IA32_FEATURE_CONTROL: *val = FEATURE_CONTROL_LOCK; return 0;   /* locked, VMX off */
 	case MSR_PLATFORM_ID:
 	case MSR_BIOS_SIGN_ID:
@@ -214,6 +216,10 @@ int kvm_msr_set(kvm_vcpu_t *v, uint32_t idx, uint64_t val)
 	case MSR_GS_BASE_: if (!canonical(val)) return -1; vmwrite(GUEST_ES_BASE + 2 * SEG_GS, val); return 0;
 	case MSR_TSC:        kvm_tsc_write(v, val); return 0;
 	case MSR_APIC_BASE:  return kvm_apic_base_set(v, val);
+	case MSR_TSC_DEADLINE:
+		if (!v->apic) return -1;
+		kvm_tsc_deadline_set(v, rdtsc() + vmread(TSC_OFFSET), val);
+		return 0;
 	case MSR_BIOS_SIGN_ID: return 0;   /* a microcode update check */
 	case MSR_MCG_STATUS: v->mcg_status = val; return 0;
 	case MSR_MISC_ENABLE: v->misc_enable = val; return 0;
