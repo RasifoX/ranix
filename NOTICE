@@ -98,15 +98,19 @@ as long as its notice is kept.
 
 7. Linux mt76 parts in the MediaTek MT7922 Wi-Fi driver
    Path:      drivers/net/mt7922_hw.c, drivers/net/mt7922_hw.h,
-              drivers/net/mt7922_fw.c, drivers/net/mt7922_fw.h
+              drivers/net/mt7922_fw.c, drivers/net/mt7922_fw.h,
+              drivers/net/mt7922_mcu.c, drivers/net/mt7922_mcu.h
    Origin:    Linux 6.12 drivers/net/wireless/mediatek/mt76 (mt7921/pci.c,
-              mt792x_regs.h, mt7921/regs.h, mt792x_core.c, mt792x_dma.c,
+              mt7921/pci_mcu.c, mt7921/mcu.c, mt792x_regs.h, mt7921/regs.h,
+              mt792x_core.c, mt792x_dma.c, dma.{c,h}, mcu.c,
               mt76_connac_mcu.{c,h}), files tagged ISC in that release. The host
               address map, register addresses and bits, the bring-up order and
-              timeouts, and the firmware container layouts were adapted; the code
+              timeouts, the DMA ring and MCU message formats, the firmware download
+              sequence, and the firmware container layouts were adapted; the code
               is written for Ranix. (Later mt76 releases moved to
               BSD-3-Clause-Clear; none of that code was used.)
-   Copyright: Copyright (C) 2016 Felix Fietkau; Copyright (C) 2020 MediaTek Inc.
+   Copyright: Copyright (C) 2016 Felix Fietkau; Copyright (C) 2019 Lorenzo Bianconi;
+              Copyright (C) 2020 MediaTek Inc.
    Licence:   ISC. Full text in the file headers. SPDX: EUPL-1.2 AND ISC.
    Firmware:  not in this tree. The MT7922 needs mediatek/WIFI_MT7922_patch_mcu_1_1_hdr.bin
               and mediatek/WIFI_RAM_CODE_MT7922_1.bin from linux-firmware, under

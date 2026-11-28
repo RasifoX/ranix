@@ -18,6 +18,7 @@ typedef struct mt_bus {
     void     (*wr)(struct mt_bus *b, uint32_t off, uint32_t v);
     void     (*udelay)(uint32_t us);
     void     *priv;
+    void     (*wmb)(void);                                    /* order descriptor writes before a kick */
 } mt_bus_t;
 
 /* Chip addresses (as in mt76's mt792x_regs.h and mt7921/regs.h). */

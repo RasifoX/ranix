@@ -1,22 +1,29 @@
 /* SPDX-License-Identifier: EUPL-1.2 */
 /*
  * MediaTek MT7922 Wi-Fi (PCI 14c3:0616, also sold as 14c3:7922; AMD RZ616):
- * the kernel half, step 1 of 4.
+ * the kernel half, steps 1 and 2 of 4.
  *
- * Step 1 (this file today): find the card, wake it to D0, map BAR0, and run the
+ * Step 1, at boot: find the card, wake it to D0, map BAR0, and run the
  * register-only bring-up in mt7922_hw.c (ownership handshake, chip id, Wi-Fi
  * subsystem reset, WFDMA stopped). Bus mastering stays off and no interrupt is
- * enabled: nothing here lets the card touch memory. The result is one boot log
- * line and one /proc/hwdiag line saying how far the card got:
+ * enabled: nothing at boot lets the card touch memory. One boot log line and one
+ * /proc/hwdiag line say how far the card got:
  *
- *   wifi mt7922 bdf=02:00.0 device=1558 stage=regs-ok chip=31010 rev=0 ...
+ *   wifi mt7922 bdf=02:00.0 device=1558 stage=regs-ok chip=31010 rev=0 ... fw=none
  *
- * Later steps: firmware download and MCU commands (DMA rings), then scan, then
- * WPA2 join; the 802.11 and WPA2 side runs in user space as it does for the
- * RTL8723BE (rtw8723.c).
+ * Step 2, on request: "load" written to /dev/mt7922 (a boot service does it once
+ * the root file system is there) reads the two firmware files from
+ * /lib/firmware/mediatek, turns bus mastering on, starts the MCU DMA rings and
+ * boots the firmware (mt7922_mcu.c). The result is a log line and fw=<stage> in
+ * the hwdiag line; fw=up with a MAC address means the firmware runs and answers.
+ * Reading /dev/mt7922 gives the same state as one text line. Polled, no
+ * interrupts.
+ *
+ * Later steps: scan, then WPA2 join; the 802.11 and WPA2 side runs in user space
+ * as it does for the RTL8723BE (rtw8723.c).
  *
  * Ranix's own code. The chip facts come from Linux mt76 (ISC) and are credited
- * in mt7922_hw.c and mt7922_fw.c, the files that use them. PCI facts: PCI Local
+ * in mt7922_hw.c, mt7922_mcu.c and mt7922_fw.c, the files that use them. PCI facts: PCI Local
  * Bus Specification 3.0 (6.2.2 Command, 6.2.5.1 BAR sizing with decode off),
  * PCI Bus Power Management Interface 1.2 (PMCSR, 10 ms after D3hot), PCI Express
  * Base 3.0 (7.8.7 Link Control, ASPM bits 1:0).
@@ -28,8 +35,21 @@
 #include <kernel/hwdiag.h>
 #include <kernel/cmdline.h>
 #include <kernel/init.h>
+#include <kernel/vfs.h>
+#include <kernel/errno.h>
+#include <kernel/hal.h>
+#include <kernel/fs/devfs.h>
+#include <kernel/mm/buddy.h>
+#include <kernel/mm/heap.h>
+#include <kernel/lib/string.h>
+#include <asm/mmu.h>
 #include <asm/io.h>
 #include "mt7922_hw.h"
+#include "mt7922_mcu.h"
+
+#define FW_PATCH "/lib/firmware/mediatek/WIFI_MT7922_patch_mcu_1_1_hdr.bin"
+#define FW_RAM   "/lib/firmware/mediatek/WIFI_RAM_CODE_MT7922_1.bin"
+#define FW_MAX   (4u << 20)
 
 #define VENDOR_MEDIATEK  0x14c3
 #define PCI_CMD_INTX_OFF 0x0400
@@ -45,6 +65,9 @@ static struct {
     volatile uint8_t *regs;
     mt_bus_t b;
     mt_hwinfo_t hw;
+    mt_mcu_t mcu;
+    volatile int loading;
+    uint32_t loads;
 } g;
 
 static void mt_udelay(uint32_t us) { while (us--) (void)inb(0x80); }   /* ~1 us per read, as rtw8723.c */
@@ -90,9 +113,130 @@ static void mt_diag(hw_out_t *o)
         hw_kv(o, "misc", g.hw.misc);
         hw_kv(o, "conn_status", g.hw.conn_status);
     }
-    hw_kv(o, "fw", 0);          /* step 2 loads it */
+    hw_ks(o, "fw", mt_fw_stage_word(g.mcu.stage));
+    if (g.mcu.stage != MT_FW_ST_NONE) {
+        hw_kv(o, "fw_loads", g.loads);
+        hw_kv(o, "fw_sem", (uint64_t)(g.mcu.sem < 0 ? 9 : g.mcu.sem));
+        hw_kv(o, "mcu_timeouts", g.mcu.timeouts);
+        hw_kv(o, "mcu_last_cmd", g.mcu.last_cmd);
+        hw_kv(o, "mcu_events", g.mcu.events);
+    }
+    if (g.mcu.stage == MT_FW_ST_UP) {
+        char mac[13];
+        for (int i = 0; i < 6; i++) { mac[2 * i] = hx[g.mcu.mac[i] >> 4]; mac[2 * i + 1] = hx[g.mcu.mac[i] & 15]; }
+        mac[12] = 0;
+        hw_ks(o, "mac", mac);
+        hw_kv(o, "n9_ms", g.mcu.n9_ms);
+    }
     hw_end(o);
 }
+
+/* ── step 2: firmware boot on request ─────────────────────── */
+
+static void mt_wmb(void) { __asm__ volatile("sfence" ::: "memory"); }
+
+/* DMA memory below 4 GiB, never freed: the card may still hold any address it was
+ * given. Blocks above 4 GiB are held aside until a low one comes (as rtw8723.c). */
+static void *mt_dma_alloc(mt_bus_t *b, uint32_t bytes, uint64_t *phys)
+{
+    (void)b;
+    int order = 0;
+    while ((4096UL << order) < bytes) order++;
+    void *held[64];
+    int nheld = 0;
+    uint64_t got = 0;
+    for (int t = 0; t < 64; t++) {
+        void *p = buddy_alloc(order);
+        if (!p) break;
+        if ((uint64_t)p + (4096UL << order) <= 0x100000000UL) { got = (uint64_t)p; break; }
+        held[nheld++] = p;
+    }
+    while (nheld) buddy_free((uint64_t)held[--nheld], order);
+    if (!got) return 0;
+    *phys = got;
+    void *v = (void *)PHYS_TO_VIRT(got);
+    memset(v, 0, 4096UL << order);
+    return v;
+}
+
+/* A whole file into kmalloc'd memory, in the writer's process context. */
+static uint8_t *mt_read_file(const char *path, size_t *len)
+{
+    vfs_stat_t st = {0};
+    if (vfs_stat(path, &st) != 0 || st.size <= 0 || (uint64_t)st.size > FW_MAX) return 0;
+    uint8_t *buf = kmalloc((size_t)st.size);
+    if (!buf) return 0;
+    int fd = vfs_open(path, O_RDONLY, 0);
+    if (fd < 0) { kfree(buf); return 0; }
+    size_t got = 0;
+    while (got < (size_t)st.size) {
+        ssize_t n = vfs_read(fd, buf + got, (size_t)st.size - got);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    vfs_close(fd);
+    if (got != (size_t)st.size) { kfree(buf); return 0; }
+    *len = got;
+    return buf;
+}
+
+static int mt_load(void)
+{
+    if (g.hw.stage != MT_ST_REGS_OK) return -ENODEV;
+    if (g.mcu.stage == MT_FW_ST_UP) return 0;            /* once is enough until a reset path exists */
+    g.loads++;
+    size_t pl = 0, rl = 0;
+    uint8_t *patch = mt_read_file(FW_PATCH, &pl);
+    uint8_t *ram = patch ? mt_read_file(FW_RAM, &rl) : 0;
+    if (!patch || !ram) {
+        g.mcu.stage = MT_FW_ST_NOFILE;
+        kprintf(KERN_ERR "mt7922: firmware: cannot read %s, stage nofile\n", patch ? FW_RAM : FW_PATCH);
+        kfree(patch);
+        return -ENOENT;
+    }
+    /* The card may now reach memory: only the rings below are ever given to it. */
+    uint16_t cmd = pci_read16(g.bus, g.dev, g.fn, PCI_COMMAND);
+    pci_write16(g.bus, g.dev, g.fn, PCI_COMMAND, (uint16_t)(cmd | PCI_CMD_MEM | PCI_CMD_MASTER));
+    g.mcu.b = &g.b;
+    int st = mt_dma_start(&g.mcu, mt_dma_alloc) ? g.mcu.stage : mt_fw_boot(&g.mcu, patch, pl, ram, rl);
+    kfree(patch);
+    kfree(ram);
+    const uint8_t *m = g.mcu.mac;
+    kprintf(KERN_INFO "mt7922: firmware stage %s: sem %d, %u bytes sent, events %u (stray %u), timeouts %u, "
+            "last cmd 0x%02x seq %u, ready %u ms, mac %02x:%02x:%02x:%02x:%02x:%02x\n",
+            mt_fw_stage_word(st), g.mcu.sem, g.mcu.sent_bytes, g.mcu.events, g.mcu.stray, g.mcu.timeouts,
+            g.mcu.last_cmd, g.mcu.last_seq, g.mcu.n9_ms, m[0], m[1], m[2], m[3], m[4], m[5]);
+    return st == MT_FW_ST_UP ? 0 : -EIO;
+}
+
+static ssize_t mt_dev_write(vfs_file_t *f, const void *buf, size_t len)
+{
+    (void)f;
+    char c[8] = {0};
+    if (copy_fop_from_user(c, buf, len < sizeof c - 1 ? len : sizeof c - 1)) return -EFAULT;
+    if (memcmp(c, "load", 4) != 0) return -EINVAL;
+    if (g.loading) return -EBUSY;
+    g.loading = 1;
+    int e = mt_load();
+    g.loading = 0;
+    return e ? e : (ssize_t)len;
+}
+
+static ssize_t mt_dev_read(vfs_file_t *f, void *buf, size_t len)
+{
+    (void)f;
+    char t[512];
+    hw_out_t o = { t, sizeof t };
+    mt_diag(&o);
+    size_t n = sizeof t - o.rem;
+    if (n > len) n = len;
+    return copy_fop_to_user(buf, t, n) ? -EFAULT : (ssize_t)n;
+}
+
+static vfs_fops_t mt_fops = {
+    .read  = mt_dev_read,
+    .write = mt_dev_write,
+};
 
 static int mt_find(void)
 {
@@ -184,6 +328,7 @@ void mt7922_init(void)
     g.b.rd = bus_rd;
     g.b.wr = bus_wr;
     g.b.udelay = mt_udelay;
+    g.b.wmb = mt_wmb;
 
     int st = mt_bringup_regs(&g.b, &g.hw);
     kprintf(KERN_INFO "mt7922: stage %s: D%d->D0, BAR0 0x%llx/0x%llx, lpctl 0x%08x, own %u/%u tries, "
@@ -192,4 +337,6 @@ void mt7922_init(void)
             (unsigned long long)g.bar0_size, g.hw.lpctl_arrival, g.hw.fwown_tries, g.hw.drvown_tries,
             g.hw.chipid, g.hw.rev, g.hw.bound, g.hw.wfsys_ms, g.hw.glo_arrival, g.hw.misc,
             g.hw.conn_status);
+    if (st == MT_ST_REGS_OK)
+        devfs_register_device("mt7922", S_IFCHR | 0600, 0x0F12, &mt_fops);
 }

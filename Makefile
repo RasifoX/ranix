@@ -259,6 +259,7 @@ else ifeq ($(ARCH),x86_64)
         drivers/net/mt7922.c \
         drivers/net/mt7922_hw.c \
         drivers/net/mt7922_fw.c \
+        drivers/net/mt7922_mcu.c \
         drivers/sound/hda.c \
         drivers/gpu/nvidia/nv_chip.c \
         drivers/gpu/nvidia/nv_probe.c
