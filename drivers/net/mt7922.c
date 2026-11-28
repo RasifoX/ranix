@@ -137,6 +137,13 @@ static void mt_wmb(void) { __asm__ volatile("sfence" ::: "memory"); }
 
 /* DMA memory below 4 GiB, never freed: the card may still hold any address it was
  * given. Blocks above 4 GiB are held aside until a low one comes (as rtw8723.c). */
+static void bus_master(mt_bus_t *b)
+{
+    (void)b;
+    uint16_t cmd = pci_read16(g.bus, g.dev, g.fn, PCI_COMMAND);
+    pci_write16(g.bus, g.dev, g.fn, PCI_COMMAND, (uint16_t)(cmd | PCI_CMD_MASTER));
+}
+
 static void *mt_dma_alloc(mt_bus_t *b, uint32_t bytes, uint64_t *phys)
 {
     (void)b;
@@ -194,9 +201,10 @@ static int mt_load(void)
         kfree(patch);
         return -ENOENT;
     }
-    /* The card may now reach memory: only the rings below are ever given to it. */
+    /* Registers only: bus mastering comes from mt_dma_start (bus_master),
+     * once every ring is the driver's or parked. */
     uint16_t cmd = pci_read16(g.bus, g.dev, g.fn, PCI_COMMAND);
-    pci_write16(g.bus, g.dev, g.fn, PCI_COMMAND, (uint16_t)(cmd | PCI_CMD_MEM | PCI_CMD_MASTER));
+    pci_write16(g.bus, g.dev, g.fn, PCI_COMMAND, (uint16_t)(cmd | PCI_CMD_MEM));
     g.mcu.b = &g.b;
     int st = mt_dma_start(&g.mcu, mt_dma_alloc) ? g.mcu.stage : mt_fw_boot(&g.mcu, patch, pl, ram, rl);
     kfree(patch);
@@ -329,6 +337,7 @@ void mt7922_init(void)
     g.b.wr = bus_wr;
     g.b.udelay = mt_udelay;
     g.b.wmb = mt_wmb;
+    g.b.master = bus_master;
 
     int st = mt_bringup_regs(&g.b, &g.hw);
     kprintf(KERN_INFO "mt7922: stage %s: D%d->D0, BAR0 0x%llx/0x%llx, lpctl 0x%08x, own %u/%u tries, "

@@ -49,6 +49,7 @@
 #define  RST_DMASHDL_ALL      0x20u
 #define WFDMA0_MCU2HOST_SW    MT_WFDMA0(0x1f4)
 #define WFDMA0_RST_DTX_PTR    MT_WFDMA0(0x20c)
+#define WFDMA0_RST_DRX_PTR    MT_WFDMA0(0x280)
 #define WFDMA0_GLO_CFG_EXT0   MT_WFDMA0(0x2b0)
 #define  EXT0_TX_DMASHDL_EN   0x40u
 #define WFDMA0_PRI_DLY_INT0   MT_WFDMA0(0x2f0)
@@ -242,6 +243,13 @@ static int rx_take(mt_mcu_t *m, mt_ring_t *q, uint8_t *out, uint32_t max)
     return (int)len;
 }
 
+static void park(mt_mcu_t *m, uint32_t regs)
+{
+    m->b->wr(m->b, regs + Q_CPU, 0);
+    m->b->wr(m->b, regs + Q_BASE, (uint32_t)m->park_phys);
+    m->b->wr(m->b, regs + Q_SIZE, MT_PARK_N);
+}
+
 #define PREFETCH(base, depth) ((uint32_t)(base) << 16 | (depth))
 
 int mt_dma_start(mt_mcu_t *m, mt_dma_alloc_fn alloc)
@@ -252,7 +260,8 @@ int mt_dma_start(mt_mcu_t *m, mt_dma_alloc_fn alloc)
         e |= ring_alloc(m, alloc, &m->tx_fwdl, MT_TX_RING_BASE, MT_TXQ_FWDL, MT_TX_N, MT_TX_BUF, 0);
         e |= ring_alloc(m, alloc, &m->rx_ev, MT_RX_RING_BASE, MT_RXQ_MCU_EV, MT_RX_N, MT_RX_BUF, 1);
         e |= ring_alloc(m, alloc, &m->rx_ev2, MT_RX_RING_BASE, MT_RXQ_MCU_EV2, MT_RX_N, MT_RX_BUF, 1);
-        if (e) return m->stage = MT_FW_ST_NOMEM, -1;
+        m->park = alloc(b, 16u * MT_PARK_N, &m->park_phys);
+        if (e || !m->park) return m->stage = MT_FW_ST_NOMEM, -1;
         m->rings_alloc = 1;
     }
 
@@ -271,6 +280,21 @@ int mt_dma_start(mt_mcu_t *m, mt_dma_alloc_fn alloc)
     uint32_t r = b->rd(b, WFDMA0_RST);
     b->wr(b, WFDMA0_RST, r & ~(RST_DMASHDL_ALL | RST_LOGIC));
     b->wr(b, WFDMA0_RST, r | RST_DMASHDL_ALL | RST_LOGIC);
+
+    /* Every ring this step does not use is parked before the card may reach
+     * memory: the driver that ran before (Windows, after a warm reboot) left
+     * them pointing at its own buffers, RX data ring 2 with buffers handed out,
+     * and the RX engine would write frames there, into memory that is Ranix's
+     * now. Parked: base on idle descriptors of ours, both indexes 0 (no
+     * buffer to fill, nothing to send). Linux owns ring 2 and resets it, so it
+     * never meets this. */
+    for (uint16_t i = 0; i < MT_PARK_N; i++) { m->park[4u * i] = m->park[4u * i + 2] = m->park[4u * i + 3] = 0; m->park[4u * i + 1] = MT_DMA_CTL_DMA_DONE; }
+    for (uint32_t i = 0; i < MT_TX_RINGS; i++)
+        if (i != MT_TXQ_MCU_WM && i != MT_TXQ_FWDL) park(m, MT_TX_RING_BASE + 0x10u * i);
+    for (uint32_t i = 0; i < MT_RX_RINGS; i++)
+        if (i != MT_RXQ_MCU_EV && i != MT_RXQ_MCU_EV2) park(m, MT_RX_RING_BASE + 0x10u * i);
+    b->wr(b, WFDMA0_RST_DTX_PTR, 0xffffffffu);
+    b->wr(b, WFDMA0_RST_DRX_PTR, 0xffffffffu);
 
     ring_reset(m, &m->tx_wm);
     ring_reset(m, &m->tx_fwdl);
@@ -294,6 +318,7 @@ int mt_dma_start(mt_mcu_t *m, mt_dma_alloc_fn alloc)
     g = b->rd(b, MT_WFDMA0_GLO_CFG) | GLO_TX_WB_DDONE | GLO_FIFO_LE | GLO_CLK_GAT_DIS | GLO_OMIT_TX_INFO |
         GLO_DMA_SIZE_3 | GLO_FIFO_DIS_CHECK | GLO_RX_WB_DDONE | GLO_BASE_PTR_CHAIN | GLO_OMIT_RX_PFET2;
     b->wr(b, MT_WFDMA0_GLO_CFG, g);
+    if (b->master) b->master(b);        /* only now: every ring is ours or parked */
     b->wr(b, MT_WFDMA0_GLO_CFG, g | GLO_TX_DMA_EN | GLO_RX_DMA_EN);
     mt_wr(b, WFDMA_DUMMY_CR, mt_rr(b, WFDMA_DUMMY_CR) | NEED_REINIT);
     b->wr(b, WFDMA0_MCU2HOST_SW, b->rd(b, WFDMA0_MCU2HOST_SW) | 0x1u);   /* MT_MCU_CMD_WAKE_RX_PCIE */

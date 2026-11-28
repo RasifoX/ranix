@@ -26,6 +26,9 @@
 #define MT_RXQ_MCU_EV          0          /* events before the RAM code runs */
 #define MT_RXQ_MCU_EV2         4          /* events after (mt76 "MCU_WA" queue at 0x540) */
 
+#define MT_TX_RINGS            18         /* WFDMA0 ring register sets: TX 0-17, RX 0-7 */
+#define MT_RX_RINGS            8
+#define MT_PARK_N              16
 #define MT_TX_N                16
 #define MT_TX_BUF              4352       /* a 64-byte header + a 4096-byte chunk, rounded */
 #define MT_RX_N                16
@@ -64,6 +67,8 @@ typedef struct {
     mt_bus_t *b;
     mt_ring_t tx_wm, tx_fwdl, rx_ev, rx_ev2;
     int      rings_alloc;
+    uint32_t *park;          /* idle descriptors every ring this driver does not use points at */
+    uint64_t park_phys;
     uint8_t  msg_seq;
     /* the last event that matched a command */
     uint8_t  ev[MT_RX_BUF];

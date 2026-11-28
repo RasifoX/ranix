@@ -126,7 +126,7 @@ static void wr(mt_bus_t *b, uint32_t off, uint32_t v)
 
 static void udelay(uint32_t us) { m.now_us += us; }
 
-static mt_bus_t bus = { rd, wr, udelay, 0, 0 };
+static mt_bus_t bus = { rd, wr, udelay, 0, 0, 0 };
 
 /* ---- bring-up cases ---- */
 

@@ -69,6 +69,7 @@ static struct {
     int sem_taken, sem_released, patch_finished, started;
     uint32_t max_chunk, bad_desc, cmds;
     uint8_t last_seq;
+    int mastered, stray_dma;
 } c;
 
 static void card_reset(void)
@@ -76,6 +77,14 @@ static void card_reset(void)
     memset(&c, 0, sizeof c);
     c.lpcr = 0x1;                                   /* firmware owns the MCU side until asked */
     memcpy(c.mac, "\x00\x0a\xf5\x12\x34\x56", 6);
+}
+
+/* What another driver (Windows) may leave in WFDMA after a warm reboot: every
+ * ring pointed at its own memory, buffers handed out, ring 2 (RX data) among them. */
+static void card_leftovers(void)
+{
+    for (int i = 0; i < 18; i++) c.tx[i] = (ringreg_t){ 0x7f000000u + 0x10000u * i, 256, 7, 3 };
+    for (int i = 0; i < 8; i++) c.rx[i] = (ringreg_t){ 0x7e000000u + 0x10000u * i, 512, 511, 0 };
 }
 
 static void put32(uint8_t *p, uint32_t v) { p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }
@@ -209,6 +218,21 @@ static int ringreg(uint32_t off, ringreg_t **r, uint32_t *field)
     return 0;
 }
 
+/* With bus mastering on and an engine enabled, the card may walk any ring whose
+ * CPU and DMA indexes differ: each such ring must sit in the driver's memory. */
+static void dma_check(void)
+{
+    if (!c.mastered || !(c.glo & 5)) return;
+    for (int i = 0; i < 18; i++)
+        if ((c.glo & 1) && c.tx[i].size && c.tx[i].cpu != c.tx[i].dma && !P(c.tx[i].base, 16 * c.tx[i].size)) {
+            c.stray_dma++; CHECK(0, "TX ring %d live at foreign %08x", i, c.tx[i].base);
+        }
+    for (int i = 0; i < 8; i++)
+        if ((c.glo & 4) && c.rx[i].size && c.rx[i].cpu != c.rx[i].dma && !P(c.rx[i].base, 16 * c.rx[i].size)) {
+            c.stray_dma++; CHECK(0, "RX ring %d live at foreign %08x", i, c.rx[i].base);
+        }
+}
+
 static uint32_t rd(mt_bus_t *b, uint32_t off)
 {
     (void)b;
@@ -246,6 +270,7 @@ static void wr(mt_bus_t *b, uint32_t off, uint32_t v)
     switch (off) {
     case MT_WFDMA0_GLO_CFG:
         c.glo = v;
+        dma_check();
         if (v & 1) { tx_run(MT_TXQ_MCU_WM); tx_run(MT_TXQ_FWDL); }
         return;
     case 0xd42b0: c.ext0 = v; return;
@@ -254,7 +279,9 @@ static void wr(mt_bus_t *b, uint32_t off, uint32_t v)
     case 0x10194: c.pcie_pm = v; return;
     case 0xd6004: c.dmashdl = v; return;
     case 0x02120: c.dummy = v; return;
-    case 0xd420c: case 0xd42f0: return;             /* RST_DTX_PTR, PRI_DLY_INT_CFG0 */
+    case 0xd420c: for (int i = 0; i < 18; i++) if (v & (1u << i)) c.tx[i].dma = 0; return;   /* RST_DTX_PTR */
+    case 0xd4280: for (int i = 0; i < 8; i++) if (v & (1u << i)) c.rx[i].dma = 0; return;    /* RST_DRX_PTR */
+    case 0xd42f0: return;                           /* PRI_DLY_INT_CFG0 */
     case MT_HIF_REMAP_L1: c.l1 = v & 0xffff; return;
     }
     if ((off >= 0xd4600 && off < 0xd4648) || (off >= 0xd4680 && off < 0xd46a0)) return;   /* prefetch */
@@ -267,7 +294,8 @@ static void wr(mt_bus_t *b, uint32_t off, uint32_t v)
 
 static void udelay(uint32_t us) { c.now_us += us; }
 static void wmb(void) {}
-static mt_bus_t bus = { rd, wr, udelay, 0, wmb };
+static void master(mt_bus_t *b) { (void)b; c.mastered = 1; dma_check(); }
+static mt_bus_t bus = { rd, wr, udelay, 0, wmb, master };
 
 /* ---- firmware images ---- */
 
@@ -346,6 +374,23 @@ static void t_boot(void)
     CHECK(c.bad_desc == 0, "%u descriptors outside driver memory", c.bad_desc);
     CHECK(m.stray >= 1, "stray events skipped: %u", m.stray);
     CHECK(m.n9_ms >= 29 && m.n9_ms <= 31, "ready after %u ms", m.n9_ms);
+    free(patch); free(ram);
+}
+
+/* After Windows: rings the driver does not use (RX data ring 2 above all) still
+ * point at Windows' buffers. The card must not get bus mastering while any of
+ * them is live, and must have it before the engines are needed. */
+static void t_leftovers(void)
+{
+    static mt_mcu_t m;
+    size_t pl, rl;
+    uint8_t *patch = mk_patch(&pl, 3000), *ram = mk_ram(&rl);
+    card_reset(); card_leftovers(); fresh(&m);
+    CHECK(mt_dma_start(&m, dalloc) == 0, "rings up over leftovers");
+    CHECK(c.mastered, "bus mastering turned on by the DMA start");
+    CHECK(c.stray_dma == 0, "no live ring outside the driver's memory (%d)", c.stray_dma);
+    int st = mt_fw_boot(&m, patch, pl, ram, rl);
+    CHECK(st == MT_FW_ST_UP, "boot over leftovers: %s", mt_fw_stage_word(st));
     free(patch); free(ram);
 }
 
@@ -434,6 +479,7 @@ int main(int argc, char **argv)
 {
     arena = malloc(ARENA);
     t_boot();
+    t_leftovers();
     t_patch_present();
     t_failures();
     int real = argc > 1 && argv[1][0] ? t_real(argv[1]) : 0;
