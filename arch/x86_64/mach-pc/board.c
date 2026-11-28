@@ -86,6 +86,7 @@ void board_drivers_register(void)
 	hda_init();
 	nv_probe_init();           /* NVIDIA GPU: identify, BARs, MSI vector; nothing more yet */
 	rtw8723_init();
+	mt7922_init();             /* MediaTek MT7922 Wi-Fi (Nitro): registers only so far */
 	casper_ec_init();          /* one laptop's EC: the one way into it */
 	casper_power_init();       /* its adapter and battery (EC RAM); needs casper_ec_init */
 	acpi_button_start();       /* power button; the SCI (ranix.sci=1) needs the EC's board known */

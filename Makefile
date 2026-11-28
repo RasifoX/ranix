@@ -256,6 +256,9 @@ else ifeq ($(ARCH),x86_64)
         drivers/virtio/virtio_pci.c \
         drivers/net/rtl8168.c \
         drivers/net/rtw8723.c \
+        drivers/net/mt7922.c \
+        drivers/net/mt7922_hw.c \
+        drivers/net/mt7922_fw.c \
         drivers/sound/hda.c \
         drivers/gpu/nvidia/nv_chip.c \
         drivers/gpu/nvidia/nv_probe.c
@@ -381,7 +384,7 @@ PY_VER             = 3.12.3
 PY_XY              = 3.12
 PY_SRC_URL         = https://www.python.org/ftp/python/$(PY_VER)/Python-$(PY_VER).tgz
 
-.PHONY: all clean qemu image initramfs bash-static curl python apk-static test persisttest oomboottest dfboottest kcanaryboottest kdeepboottest irqdeepboottest kmutexboottest scriptinitboottest oldcpuboottest bootscreentest acpieventstest suspendtest hostpowertest hostnvtest safeboottest flakehunt vdso defconfig tinyconfig
+.PHONY: all clean qemu image initramfs bash-static curl python apk-static test persisttest oomboottest dfboottest kcanaryboottest kdeepboottest irqdeepboottest kmutexboottest scriptinitboottest oldcpuboottest bootscreentest acpieventstest suspendtest hostpowertest hostnvtest hostwifitest safeboottest flakehunt vdso defconfig tinyconfig
 
 # Switch the active .config to a committed preset and drop the stale generated
 # files so the next build regenerates them. defconfig = full build; tinyconfig =
@@ -1099,7 +1102,7 @@ ifeq ($(ARCH),x86_64)
 # -m 3G so the 1 GB hugepage pool reserves a block, letting c-hugepage1g
 # exercise 1 GB map/write/read/unmap (fork COW needs 2 blocks → -m 6G one-off).
 # hostpowertest first: the Casper EC/battery model runs where QEMU has no such EC
-test: hostpowertest hostnvtest iso $(BUILD_DIR)/gpt-test.img $(BUILD_DIR)/usb-test.img $(BUILD_DIR)/nvme-test.img
+test: hostpowertest hostnvtest hostwifitest iso $(BUILD_DIR)/gpt-test.img $(BUILD_DIR)/usb-test.img $(BUILD_DIR)/nvme-test.img
 	@rm -f $(TEST_LOG) $(BUILD_DIR)/userial
 	@mkfifo $(BUILD_DIR)/userial
 	timeout $(TEST_TIMEOUT) $(QEMU_CMD) $(QEMU_NET) -smp 4 -m 3G -display none \
@@ -1191,6 +1194,13 @@ hostpowertest:
 hostnvtest:
 	@mkdir -p $(BUILD_DIR)/host
 	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/nv_host/run.sh
+
+# Host test of the MT7922 Wi-Fi bring-up and firmware parser (drivers/net/mt7922*):
+# a register model of the card; QEMU has no MT7922. MT7922_FW_DIR: the real
+# linux-firmware files, if at hand (else synthetic images only).
+hostwifitest:
+	@mkdir -p $(BUILD_DIR)/host
+	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/mt7922_host/run.sh
 
 # ranix.safe beside a disk it must leave alone (tests/safeboot.sh)
 safeboottest:
