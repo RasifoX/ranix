@@ -330,6 +330,7 @@ typedef struct ext2_fs {
 	ext2_inode_priv_t *idead;   /* freed inodes copies still point at; under vn_lock */
 	uint8_t        *ra_buf;     /* one multi-block transfer, NULL if unavailable */
 	int             ra_order;
+	uint8_t        *jrun;       /* the log's own multi-block transfer (jcommit, under fs->lock) */
 	/* Who keeps it: the mount table entries that show it and the files open on
 	 * it. When both are gone it is sealed (dead), and freed once no path walk
 	 * can still be holding a pointer into it. Under ref_lock. */
@@ -761,18 +762,57 @@ static int jsb_store(ext2_fs_t *fs, uint32_t start, uint32_t seq)
 /* m[0..n) reach the log, durably, as one transaction. Returns 0, 1 if they cannot
  * fit in the log at all, or -5. Caller holds fs->lock, so they are one consistent
  * state of the metadata. */
-static int jcommit(ext2_fs_t *fs, bc_ent_t **m, uint32_t n)
+/* The log written in runs: blocks at consecutive log positions that are also
+ * consecutive on disk go out in one command, as many as fs->jrun holds. One
+ * command per 4 KB block made a commit of a few hundred blocks take seconds on
+ * a USB stick (Nitro 29a), with fs->lock held and every open() waiting. */
+typedef struct { ext2_fs_t *fs; uint32_t first, n; } jrun_t;
+
+static int jrun_flush(jrun_t *r)
+{
+	ext2_fs_t *fs = r->fs;
+	if (!r->n) return 0;
+	int e = block_write(fs->bdev, fs->jmap[r->first] * fs->sectors_per_block, fs->jrun,
+	                    (uint64_t)r->n * fs->sectors_per_block);
+	r->n = 0;
+	return e ? -EIO : 0;
+}
+
+static int jrun_put(jrun_t *r, uint32_t pos, const void *buf)
+{
+	ext2_fs_t *fs = r->fs;
+	if (!fs->jrun || EXT2_RA_MAX < 2) return jwrite(fs, pos, buf) ? -EIO : 0;
+	if (r->n && (r->n == EXT2_RA_MAX || pos != r->first + r->n ||
+	             fs->jmap[pos] != fs->jmap[r->first + r->n - 1] + 1))
+		if (jrun_flush(r)) return -EIO;
+	if (!r->n) r->first = pos;
+	memcpy(fs->jrun + (size_t)r->n * fs->block_size, buf, fs->block_size);
+	r->n++;
+	return 0;
+}
+
+/* Whether a commit of n blocks fits the log at all (jcommit's 1 otherwise). */
+static int jfits(ext2_fs_t *fs, uint32_t n)
+{
+	uint32_t per = (fs->block_size - 12 - 16) / fs->jtag;
+	return (n + per - 1) / per + n + 1 <= fs->jlen - fs->jfirst;
+}
+
+/* copy: the blocks' contents, n of them in a row, when taken beforehand under
+ * fs->lock; NULL to read the cache entries themselves. */
+static int jcommit(ext2_fs_t *fs, bc_ent_t **m, uint32_t n, const uint8_t *copy)
 {
 	uint32_t bs = fs->block_size;
 	uint32_t per = (bs - 12 - 16) / fs->jtag;
 	uint32_t need = (n + per - 1) / per + n + 1;
-	if (need > fs->jlen - fs->jfirst) return 1;
+	if (!jfits(fs, n)) return 1;
 	if (fs->jhead + need > fs->jlen) {
 		/* the log restarts over old transactions: nothing may still point at them */
 		if (jsb_store(fs, fs->jfirst, fs->jseq) || block_flush_all()) return -EIO;
 		fs->jhead = fs->jfirst;
 	}
 	uint32_t pos = fs->jhead, i = 0;
+	jrun_t jr = { fs, 0, 0 };
 	uint8_t *d = fs->jbuf;
 	while (i < n) {
 		uint32_t c = n - i < per ? n - i : per, off = 12;
@@ -782,8 +822,9 @@ static int jcommit(ext2_fs_t *fs, bc_ent_t **m, uint32_t n)
 		put_be32(d + 8, fs->jseq);
 		for (uint32_t k = 0; k < c; k++) {
 			bc_ent_t *e = m[i + k];
+			const uint8_t *eb = copy ? copy + (size_t)(i + k) * bs : e->buf;
 			uint32_t fl = (k ? JBD_FLAG_SAME : 0) | (k == c - 1 ? JBD_FLAG_LAST : 0);
-			if (be32(e->buf) == JBD_MAGIC) fl |= JBD_FLAG_ESCAPE;
+			if (be32(eb) == JBD_MAGIC) fl |= JBD_FLAG_ESCAPE;
 			put_be32(d + off, (uint32_t)e->blkno);
 			d[off + 6] = (uint8_t)(fl >> 8);
 			d[off + 7] = (uint8_t)fl;
@@ -791,20 +832,20 @@ static int jcommit(ext2_fs_t *fs, bc_ent_t **m, uint32_t n)
 			off += fs->jtag;
 			if (!k) { memcpy(d + off, fs->juuid, 16); off += 16; }
 		}
-		if (jwrite(fs, pos++, d)) return -EIO;
+		if (jrun_put(&jr, pos++, d)) return -EIO;
 		for (uint32_t k = 0; k < c; k++, i++) {
-			bc_ent_t *e = m[i];
-			if (be32(e->buf) == JBD_MAGIC) {
-				memcpy(d, e->buf, bs);
+			const uint8_t *eb = copy ? copy + (size_t)i * bs : m[i]->buf;
+			if (be32(eb) == JBD_MAGIC) {
+				memcpy(d, eb, bs);
 				memset(d, 0, 4);
-				if (jwrite(fs, pos++, d)) return -EIO;
-			} else if (jwrite(fs, pos++, e->buf)) {
+				if (jrun_put(&jr, pos++, d)) return -EIO;
+			} else if (jrun_put(&jr, pos++, eb)) {
 				return -EIO;
 			}
 		}
 	}
 	/* the commit block alone decides whether the transaction exists */
-	if (block_flush_all()) return -EIO;
+	if (jrun_flush(&jr) || block_flush_all()) return -EIO;
 	memset(d, 0, bs);
 	put_be32(d, JBD_MAGIC);
 	put_be32(d + 4, JBD_COMMIT);
@@ -852,6 +893,41 @@ static void pend_apply(ext2_fs_t *fs)
  * a random reset almost never hits and which is the only case recovery is for. */
 static uint64_t fscrash_tick;
 
+/* The blocks of a commit to their homes, from the copy the commit was written
+ * from: taken under fs->lock, so exactly this commit (a change made since
+ * dirties the block for the next one), and written without it; the next commit
+ * waits on fs->flush_lock, which the caller holds. With fs->lock kept across
+ * the log and these writes, every open() on a USB stick waited for them all
+ * (Nitro 29a). Consecutive blocks go in one command. */
+#define COMMIT_COPY_MAX (4u << 20)
+static void home_write(ext2_fs_t *fs, uint32_t n, const uint8_t *c)
+{
+	uint32_t bs = fs->block_size;
+	int crash = fscrash_tick && kernel_ticks >= fscrash_tick;
+	for (uint32_t i = 0; i < n;) {
+		if (fs->jm[i]->dead) { i++; continue; }
+		uint32_t k = 1;
+		while (i + k < n && !fs->jm[i + k]->dead && fs->jm[i + k]->blkno == fs->jm[i]->blkno + k) k++;
+		if (crash && i <= n / 2 && n / 2 < i + k) board_reset();   /* committed, half home */
+		if (block_write(fs->bdev, fs->jm[i]->blkno * fs->sectors_per_block, c + (size_t)i * bs,
+		                (uint64_t)k * fs->sectors_per_block)) {
+			kprintf(KERN_ERR "ext2: write error at block %lu, %u blocks lost\n",
+			        (unsigned long)fs->jm[i]->blkno, k);
+			if (!fs->err) fs->err = -5;
+		}
+		i += k;
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		bc_ent_t *e = fs->jm[i];
+		if (!e->dead && e->shared) {
+			page_t *pg = paddr_to_page(VIRT_TO_PHYS((uint64_t)e->buf));
+			if (pg && pg->refcount > 1) bdirty(fs, e);
+			else e->shared = 0;
+		}
+		bput(fs, e);
+	}
+}
+
 /* Metadata reaches the disk in place, journalled if there is a log. */
 static void flush_meta(ext2_fs_t *fs, bc_ent_t *l)
 {
@@ -871,7 +947,31 @@ static void flush_meta(ext2_fs_t *fs, bc_ent_t *l)
 				e->dirty = 0;
 			}
 			spin_unlock_irq(&fs->cache_lock, f);
-			int r = jcommit(fs, fs->jm, n);
+			uint8_t *c = NULL;
+			int corder = 0;
+			if (jfits(fs, n) && (uint64_t)n * fs->block_size <= COMMIT_COPY_MAX) {
+				while ((4096ULL << corder) < (uint64_t)n * fs->block_size) corder++;
+				void *cp = buddy_alloc(corder);
+				c = cp ? (uint8_t *)PHYS_TO_VIRT((uint64_t)cp) : NULL;
+			}
+			if (c) {                          /* the log and the homes without fs->lock */
+				for (uint32_t i = 0; i < n; i++)
+					memcpy(c + (size_t)i * fs->block_size, fs->jm[i]->buf, fs->block_size);
+				mutex_unlock(&fs->lock);
+				int r = jcommit(fs, fs->jm, n, c);
+				if (r == 0) home_write(fs, n, c);
+				buddy_free(VIRT_TO_PHYS((uint64_t)c), corder);
+				if (r != 0) {
+					kprintf(KERN_ERR "ext2: journal write failed, no further writes\n");
+					fs->aborted = 1;
+					for (uint32_t i = 0; i < n; i++) bput(fs, fs->jm[i]);
+					return;
+				}
+				if (block_flush_all() && !fs->err) fs->err = -5;
+				if (jsb_store(fs, fs->jhead, fs->jseq) && !fs->err) fs->err = -5;
+				return;
+			}
+			int r = jcommit(fs, fs->jm, n, NULL);
 			if (r < 0) {
 				/* in-core state is now ahead of a log we cannot write */
 				kprintf(KERN_ERR "ext2: journal write failed, no further writes\n");
@@ -2846,6 +2946,21 @@ int ext2_sync_all(void)
 	return r;
 }
 
+/* fsync: the filesystem the file is on, written back as ext2_sync_all does for
+ * each. 1 for an inode that is not an ext2 file or directory (a FIFO or device
+ * node on ext2 has nothing here to write). An open file keeps its mount. */
+int ext2_sync_inode_fs(vfs_inode_t *in)
+{
+	if (!in || in->iops != &ext2_iops || !in->priv) return 1;
+	ext2_fs_t *fs = ((ext2_inode_priv_t *)in->priv)->fs;
+	if (!fs) return 1;
+	int r = 0;
+	ext2_flush(fs);
+	if (fs->err) { r = fs->err; fs->err = 0; }
+	if (fs->aborted && !r) r = -5;
+	return r;
+}
+
 /* What the superblock says about how this mount ended. Direct, as the log is
  * being retired and a later cache flush must not undo it. */
 static void sb_state(ext2_fs_t *fs, int clean)
@@ -2985,6 +3100,7 @@ static void ext2_free(ext2_fs_t *fs)
 		kfree(p);
 	}
 	if (fs->ra_buf) buddy_free(VIRT_TO_PHYS((uint64_t)fs->ra_buf), fs->ra_order);
+	if (fs->jrun) buddy_free(VIRT_TO_PHYS((uint64_t)fs->jrun), fs->ra_order);
 	ext2_free_page(fs->jsb);
 	ext2_free_page(fs->jbuf);
 	kfree(fs->jmap);
@@ -3257,6 +3373,8 @@ static ext2_fs_t *ext2_fs_new(block_device_t *bdev, const ext2_super_t *sb, uint
 	void *rp = buddy_alloc(ra_order);
 	fs->ra_buf   = rp ? (uint8_t *)PHYS_TO_VIRT((uint64_t)rp) : NULL;
 	fs->ra_order = ra_order;
+	void *jp = buddy_alloc(ra_order);
+	fs->jrun     = jp ? (uint8_t *)PHYS_TO_VIRT((uint64_t)jp) : NULL;
 	return fs;
 }
 

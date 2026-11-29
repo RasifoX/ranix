@@ -108,6 +108,10 @@ static int evt_next(xhci_t *x, event_t *ev, uint32_t ms)
 			return 1;
 		}
 		if (usb_now() - t0 > ms * USB_NS_PER_MS) return 0;
+		/* the kernel is not preemptible and this waits on the device: a USB stick
+		 * slow to write kept CPU 0 for seconds and everything queued on it, the
+		 * desktop among them, stood still (Nitro 29a, softlockup cpu0) */
+		cond_resched();
 		cpu_relax();
 	}
 }

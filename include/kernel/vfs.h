@@ -473,6 +473,7 @@ int        vfs_utimes_inode(vfs_inode_t *in, vfs_iattr_t *a, int explicit_times)
 int        vfs_inode_setattr(vfs_inode_t *in, const vfs_iattr_t *a);
 int        vfs_iattr_apply(vfs_inode_t *in, const vfs_iattr_t *a);  /* the in-core edit */
 int        ext2_sync_all(void);                 /* the write-back cache reaches the disk */
+int        ext2_sync_inode_fs(vfs_inode_t *in); /* fsync: in's filesystem only; 1 when in is not ext2's */
 void       ext2_shutdown_all(void);             /* last flush; the disks read as unmounted */
 uint64_t   ext2_shrink(uint64_t want);          /* drop clean blocks; never sleeps */
 int        procfs_dir_pid(const vfs_inode_t *in); /* a /proc/<pid> directory's pid, else 0 */
