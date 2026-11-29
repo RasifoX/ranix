@@ -540,6 +540,7 @@ check "c-procunits" "OK"               "$(timeout 30 /bin/test_procunits 2>&1 | 
 check "c-cstateguard" "OK"             "$(timeout 20 /bin/test_cstateguard 2>&1 | tail -1)"
 check "c-cpuinfoflags" "OK"            "$(timeout 20 /bin/test_cpuinfoflags 2>&1 | tail -1)"
 check "c-procbig" "OK"                 "$(timeout 30 /bin/test_procbig 2>&1 | tail -1)"
+check "c-profsample" "OK"              "$(timeout 60 /bin/test_profsample 2>&1 | tail -1)"
 check "c-procfdpipe" "OK"              "$(timeout 20 /bin/test_procfdpipe 2>&1 | tail -1)"
 check "c-kexec" "OK"                   "$(timeout 20 /bin/test_kexec 2>&1 | tail -1)"
 check "c-ifreqabi" "OK"                "$(timeout 20 /bin/test_ifreqabi 2>&1 | tail -1)"

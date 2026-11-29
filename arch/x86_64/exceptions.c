@@ -145,6 +145,22 @@ static prof_t prof_buf[PROF_N];
 static volatile uint32_t prof_n;
 static volatile int prof_on;
 
+/* Does [a, a+n) lie on a stack this CPU may be running on: the current task's
+ * (its kstack up to the top the switch set) or this CPU's IRQ stack? Frame
+ * pointers read from an interrupted context are data: a kernel thread's first
+ * rbp, or one asm reused, points anywhere, and one slot past a stack's top is
+ * its guard page (prof_sample read it and panicked, 11-30). */
+static int on_this_stack(uint64_t a, uint64_t n)
+{
+	cpu_context_t *c = arch_get_cpu_ctx();
+	process_t *p = task_current();
+	if (a & 7) return 0;
+	uint64_t lo = p && p->kstack ? (uint64_t)p->kstack : 0, hi = (uint64_t)c->kstack_top;
+	if (lo && a >= lo && a + n <= hi && a + n > a) return 1;
+	hi = (uint64_t)c->irq_stack; lo = hi - KSTACK_SIZE;
+	return c->irq_stack && a >= lo && a + n <= hi && a + n > a;
+}
+
 /* Soft lockup: a task that has held a CPU in the kernel for seconds without once
  * switching starves everything queued behind it (the kernel is not preemptible).
  * Say where it is, from the interrupted frame, every 5 s while it lasts. */
@@ -163,10 +179,10 @@ static void softlockup_check(arch_context_t *ctx)
 	if (held < 5 * TIMER_HZ || held - st[i].told < 5 * TIMER_HZ) return;
 	st[i].told = held;
 	uint64_t r1 = 0, r2 = 0, fp = ctx->rbp;
-	if (fp >= 0xFFFF000000000000UL && !(fp & 7)) {
+	if (on_this_stack(fp, 16)) {
 		r1 = ((uint64_t *)fp)[1];
 		uint64_t f2 = ((uint64_t *)fp)[0];
-		if (f2 > fp && f2 - fp < 16384) r2 = ((uint64_t *)f2)[1];
+		if (f2 > fp && on_this_stack(f2, 16)) r2 = ((uint64_t *)f2)[1];
 	}
 	kprintf(KERN_ERR "softlockup: cpu%d pid %d (%s) in the kernel for %lu s at %p <- %p <- %p\n",
 	        i, (int)p->pid, p->name, (unsigned long)(held / TIMER_HZ), (void *)ctx->rip, (void *)r1, (void *)r2);
@@ -185,14 +201,14 @@ void prof_sample(arch_context_t *ctx)
 	if (!(ctx->cs & 3)) {
 		/* the frame chain names who called even when the top of stack is data;
 		 * only followed when it stays on this stack, asm may use rbp otherwise */
-		caller = *(uint64_t *)ctx->rsp;
+		if (on_this_stack(ctx->rsp, 8)) caller = *(uint64_t *)ctx->rsp;
 		/* irq_restore: the tick waited behind its popf and lands on the epilogue,
 		 * pop %rbp (the return address one slot up) or ret (on top): the caller
 		 * is whose IRQs-off stretch it was, not irq_restore itself */
 		uint8_t op = *(const uint8_t *)ctx->rip;
-		if (ctx->rip - (uint64_t)irq_restore < 64 && (op == 0x5d || op == 0xc3))
-			caller = *(uint64_t *)(ctx->rsp + (op == 0x5d ? 8 : 0));
-		else if (ctx->rbp > ctx->rsp && ctx->rbp - ctx->rsp < 8192 && !(ctx->rbp & 7))
+		if (ctx->rip - (uint64_t)irq_restore < 64 && (op == 0x5d || op == 0xc3)) {
+			if (on_this_stack(ctx->rsp, 16)) caller = *(uint64_t *)(ctx->rsp + (op == 0x5d ? 8 : 0));
+		} else if (ctx->rbp > ctx->rsp && on_this_stack(ctx->rbp, 16))
 			caller = *(uint64_t *)(ctx->rbp + 8);
 	}
 	prof_buf[i] = (prof_t){ctx->rip, caller, p ? (uint32_t)p->pid : 0, (uint32_t)arch_get_cpu_ctx()->cpu_id};
