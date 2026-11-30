@@ -110,8 +110,11 @@ static int evt_next(xhci_t *x, event_t *ev, uint32_t ms)
 		if (usb_now() - t0 > ms * USB_NS_PER_MS) return 0;
 		/* the kernel is not preemptible and this waits on the device: a USB stick
 		 * slow to write kept CPU 0 for seconds and everything queued on it, the
-		 * desktop among them, stood still (Nitro 29a, softlockup cpu0) */
-		cond_resched();
+		 * desktop among them, stood still (Nitro 29a, softlockup cpu0). Only with
+		 * usb_lock held, so nothing else reaches the rings meanwhile: bring-up at
+		 * boot runs without it, and yielding there let a second walker in (QEMU
+		 * TCG, 12 CPUs: its xHCI heap corrupted, 3 boots of 3). */
+		if (usb_lock.owner == task_current()) cond_resched();
 		cpu_relax();
 	}
 }

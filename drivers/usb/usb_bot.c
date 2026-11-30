@@ -26,7 +26,6 @@
 #include <asm/arch.h>
 #include <drivers/usb/usb_bot.h>
 #include <drivers/usb/usb_time.h>
-#include <kernel/proc.h>
 
 #define MAX_DISKS 16          /* names usb0..: a pulled disk's name is reused once nothing holds it */
 
@@ -43,7 +42,7 @@ static usb_bot_disk_t g_disk[MAX_DISKS];
 static void bot_delay_ms(uint32_t ms)
 {
 	uint64_t t = usb_now();
-	while (usb_now() - t < ms * USB_NS_PER_MS) { cond_resched(); cpu_relax(); }
+	while (usb_now() - t < ms * USB_NS_PER_MS) cpu_relax();
 }
 
 /* ---- BOT ---- */
