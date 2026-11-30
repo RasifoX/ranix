@@ -181,6 +181,7 @@ typedef struct socket {
      * socket as IPv6 (Gradle's daemon, the JDT language server). */
     uint8_t   v4mapped;
     uint8_t   v6only;           /* IPV6_V6ONLY: a "::" listener takes no IPv4 */
+    uint8_t   ip_freebind;      /* IP_FREEBIND/IP_TRANSPARENT: bind to an address not (yet) ours */
     uint8_t   unix_seqpacket;   /* AF_UNIX SOCK_SEQPACKET (kept as SOCK_DGRAM): EOF when the peer goes */
     uint8_t   rd_shut;          /* TCP shutdown(SHUT_RD): reads end, poll says POLLRDHUP */
     uint8_t   so_no_check;      /* SO_NO_CHECK (UDP sends no checksum here either way) */

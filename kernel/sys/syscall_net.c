@@ -1048,6 +1048,20 @@ static int inet_proto_ok(int domain, int type, int proto)
          : proto > 0 && proto < 256;
 }
 
+/* An IPv4 address a socket may bind to, as Linux inet_bind with
+ * ip_nonlocal_bind off: any, loopback (127/8), multicast, broadcast, or an
+ * address or subnet broadcast of a device in this namespace. Ranix took any
+ * (LTP bind01: a non-local address succeeded, EADDRNOTAVAIL is Linux's). */
+static int ipv4_bindable(uint32_t ip)
+{
+    if (ip == 0 || (ip >> 24) == 127 || (ip >> 28) == 0xE || ip == 0xFFFFFFFFu) return 1;
+    for (int i = 0; ; i++) {
+        netdev_t *d = net_dev(i);
+        if (!d) return 0;
+        if (d->ip && (d->ip == ip || (d->mask && (d->ip | ~d->mask) == ip))) return 1;
+    }
+}
+
 static long sys_socket(int domain, int type, int proto)
 {
     int sflags = type & (SOCK_CLOEXEC | SOCK_NONBLOCK);
@@ -1243,6 +1257,7 @@ static long sys_bind(int fd, const void *uaddr, uint32_t addrlen)
     sockaddr_in_t sa;
     if (addrlen < sizeof(sa)) return -EINVAL;
     if (copy_from_user(&sa, uaddr, sizeof(sa)) != 0) return -EFAULT;
+    if (!s->ip_freebind && !ipv4_bindable(ntohl(sa.sin_addr))) return -EADDRNOTAVAIL;   /* first, as Linux */
     uint16_t port = ntohs(sa.sin_port);
     if (port && port < 1024 && !capable_task(task_current(), CAP_NET_BIND_SERVICE)) return -EACCES;
     if (!port && !(port = free_port(s, AF_INET))) return -EADDRINUSE;
@@ -2663,6 +2678,11 @@ static long sys_setsockopt(int fd, int lv, int opt, const void *val, uint32_t le
 		 * sets them on every connection and logs ENOPROTOOPT) */
 		if (opt >= 4 && opt <= 6) return iv > 0 ? 0 : -22;
 		return -ENOPROTOOPT;
+	}
+	if (lv == 0 /* IPPROTO_IP */ && (opt == 15 /* IP_FREEBIND */ || opt == 19 /* IP_TRANSPARENT */)) {
+		if (opt == 19 && iv && !net_cap_ok(CAP_NET_ADMIN)) return -EPERM;   /* Linux: CAP_NET_RAW or ADMIN */
+		s->ip_freebind = iv ? 1 : 0;
+		return 0;
 	}
 	if (lv == 41 /* IPPROTO_IPV6 */ && opt == 26 /* IPV6_V6ONLY */) {
 		if (s->domain != AF_INET6) return -EINVAL;
