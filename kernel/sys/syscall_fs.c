@@ -19,22 +19,12 @@ static int copy_path_from_user(char *dst, const char *upath)
  * ignores trailing slashes ("a/b/" names "b"); without this a tool that appends
  * one (busybox mkdir -p, apk's dir extraction) makes the parent split see an
  * empty final component. Operates in place on a mutable kernel buffer. */
-/* Did the caller's path end in a slash? resolve_path trims it (mkdir, rename
- * and the rest want the name), but a trailing slash also says "a directory":
- * Linux LOOKUP_DIRECTORY makes "file/" ENOTDIR for open and stat, and
- * open("new/", O_CREAT) EISDIR. 0 for "/" itself. */
-static int upath_dir_slash(const char *upath)
-{
-	PATHBUF(b);   /* cached, unzeroed: a zeroed 4 KB per stat made it 35% slower than 11-20 */
-	if (!b) return 0;
-	int n = copy_path_from_user(b, upath) ? 0 : (int)strlen(b);
-	return n > 1 && b[n - 1] == '/';
-}
 
-static void path_trim_trailing_slash(char *p)
+static int path_trim_trailing_slash(char *p)
 {
-	int n = (int)strlen(p);
-	while (n > 1 && p[n - 1] == '/') p[--n] = '\0';
+	int n = (int)strlen(p), cut = 0;
+	while (n > 1 && p[n - 1] == '/') { p[--n] = '\0'; cut = 1; }
+	return cut;
 }
 
 /* The path of the directory dirfd names, into base (PATH_MAX), for a walk:
@@ -59,14 +49,29 @@ static int dirfd_base(process_t *p, int dirfd, char *base, vfs_dentry_t **top)
 /* resolve a (possibly dirfd-relative) user path to an absolute kernel path.
  * `out` must hold PATH_MAX bytes. A relative path is joined onto its base in a
  * heap scratch buffer so this stays a single PATH_MAX stack frame. */
-static int resolve_path(char *out, int dirfd, const char *upath)
+/* *slash (if given): did the caller's path end in '/'? resolve_path trims it
+ * (mkdir, rename and the rest want the name), but a trailing slash also says
+ * "a directory": Linux LOOKUP_DIRECTORY makes "file/" ENOTDIR for open and
+ * stat, and open("new/", O_CREAT) EISDIR. 0 for "/" itself. Read off the copy
+ * made here: copying the user's path a second time to look at its last byte
+ * cost open and stat 250 ns each (c1023). */
+static int resolve_path_slash(char *out, int dirfd, const char *upath, int *slash)
 {
+	if (slash) *slash = 0;
 	int r = copy_path_from_user(out, upath);
 	if (r) return r;
 	/* "" names nothing; joined onto the base it would silently mean the cwd */
 	if (!out[0]) return -ENOENT;
 	process_t *p = task_current();
-	if (out[0] == '/') { path_trim_trailing_slash(out); return vfs_walk_from(p, NULL); }
+	if (out[0] == '/') {
+		int cut = path_trim_trailing_slash(out);
+		if (slash) *slash = cut;
+		return vfs_walk_from(p, NULL);
+	}
+	{
+		int n = (int)strlen(out);
+		if (slash) *slash = n > 0 && out[n - 1] == '/';
+	}
 	char *tmp = pathbuf_get();          /* the cache, as kp itself */
 	if (!tmp) return -ENOMEM;
 	vfs_dentry_t *top = NULL;
@@ -88,6 +93,11 @@ static int resolve_path(char *out, int dirfd, const char *upath)
 	pathbuf_release(tmp);
 	path_trim_trailing_slash(out);
 	return 0;
+}
+
+static int resolve_path(char *out, int dirfd, const char *upath)
+{
+	return resolve_path_slash(out, dirfd, upath, NULL);
 }
 
 /* ── fs syscalls ─────────────────────────────────────────── */
@@ -273,11 +283,12 @@ static long sys_stat_path(const char *path, linux_stat_t *st)
 	if (!st) return -EFAULT;
 	PATHBUF(kp);
 	if (!kp) return -ENOMEM;
-	int r = resolve_path(kp, AT_FDCWD, path);
+	int slash;
+	int r = resolve_path_slash(kp, AT_FDCWD, path, &slash);
 	if (r) return r;
 	vfs_stat_t vs = {0};
 	if (vfs_stat(kp, &vs) != 0) return proc_fd_stat(kp, st);
-	if (!S_ISDIR(vs.mode) && upath_dir_slash(path)) return -ENOTDIR;
+	if (!S_ISDIR(vs.mode) && slash) return -ENOTDIR;
 	linux_stat_t ks;
 	fill_linux_stat(&ks, &vs);
 	return copy_to_user(st, &ks, sizeof(ks)) ? -14 : 0;
@@ -289,10 +300,10 @@ static long sys_lstat_path(const char *path, linux_stat_t *st)
 	if (!st) return -EFAULT;
 	PATHBUF(kp);
 	if (!kp) return -ENOMEM;
-	int r = resolve_path(kp, AT_FDCWD, path);
+	int slash;                           /* "link/" follows the link, as Linux */
+	int r = resolve_path_slash(kp, AT_FDCWD, path, &slash);
 	if (r) return r;
 	vfs_stat_t vs = {0};
-	int slash = upath_dir_slash(path);   /* "link/" follows the link, as Linux */
 	if ((slash ? vfs_stat(kp, &vs) : vfs_lstat(kp, &vs)) != 0) return -ENOENT;
 	if (slash && !S_ISDIR(vs.mode)) return -ENOTDIR;
 	linux_stat_t ks;
@@ -310,10 +321,10 @@ static long sys_newfstatat(int dirfd, const char *path, linux_stat_t *st, int fl
 		if (strncpy_from_user(kp, path, 2) >= 0 && kp[0] == '\0')
 			return sys_fstat(dirfd, st);
 	}
-	int r = resolve_path(kp, dirfd, path);
+	int slash;
+	int r = resolve_path_slash(kp, dirfd, path, &slash);
 	if (r) return r;
 	vfs_stat_t vs = {0};
-	int slash = upath_dir_slash(path);
 	int nofollow = (flags & AT_SYMLINK_NOFOLLOW) && !slash;
 	int sr = nofollow ? vfs_lstat(kp, &vs) : vfs_stat(kp, &vs);
 	if (sr != 0) return nofollow ? -2 : proc_fd_stat(kp, st);

@@ -910,7 +910,7 @@ static long sys_readv(int fd, const iovec_t *iov, int cnt)
 
 static long proc_fd_reopen(const char *kp, int flags, int pipes_only);
 
-static long open_resolved(char *kpath, const char *path, int flags, mode_t mode);
+static long open_resolved(char *kpath, int slash, int flags, mode_t mode);
 
 /* open(2) and openat(2) share open_resolved; each keeps its own one path
  * buffer (open is dispatched from a frame that already holds a PATH_MAX one:
@@ -919,9 +919,10 @@ static long sys_open(const char *path, int flags, mode_t mode)
 {
 	PATHBUF(kpath);
 	if (!kpath) return -ENOMEM;
-	int r = resolve_path(kpath, AT_FDCWD, path);
+	int slash;
+	int r = resolve_path_slash(kpath, AT_FDCWD, path, &slash);
 	if (r) return r;
-	return open_resolved(kpath, path, flags, mode);
+	return open_resolved(kpath, slash, flags, mode);
 }
 
 /* May open(/proc/self/fd/N, flags) make a new open of of's file? The reopen
@@ -1035,15 +1036,16 @@ static long sys_openat(int dirfd, const char *path, int flags, mode_t mode)
 {
 	PATHBUF(kpath);
 	if (!kpath) return -ENOMEM;
-	int r = resolve_path(kpath, dirfd, path);
+	int slash;
+	int r = resolve_path_slash(kpath, dirfd, path, &slash);
 	if (r) return r;
-	return open_resolved(kpath, path, flags, mode);
+	return open_resolved(kpath, slash, flags, mode);
 }
 
-/* kpath: path resolved by the caller; path: the user's, for its trailing slash */
-static long open_resolved(char *kpath, const char *path, int flags, mode_t mode)
+/* kpath: path resolved by the caller; slash: the user's path ended in '/' */
+static long open_resolved(char *kpath, int slash, int flags, mode_t mode)
 {
-	if (upath_dir_slash(path)) {
+	if (slash) {
 		/* "name/" is a directory: O_CREAT (which makes files) is EISDIR, or
 		 * ENOTDIR where a file already is; otherwise it must open a directory */
 		if (flags & O_CREAT) {
