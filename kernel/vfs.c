@@ -2859,6 +2859,17 @@ static vfs_inode_t *opath_link(const char *path, int flags)
  * again, once); else -errno. */
 static mode_t prepare_mode(const vfs_inode_t *dir, mode_t mode, mode_t umask);   /* below */
 
+/* vfs_open of a name the walk found nothing behind: with O_NOFOLLOW the last
+ * name being a link is ELOOP, as Linux, also when the link dangles (LTP
+ * openat02: a relative target that resolves nowhere said ENOENT). O_PATH
+ * opens the link itself, and O_CREAT|O_EXCL never follows it (EEXIST below). */
+static int open_nofollow_link(const char *path, int flags, int opath)
+{
+	if (opath || !(flags & O_NOFOLLOW) || ((flags & O_CREAT) && (flags & O_EXCL))) return 0;
+	vfs_stat_t ls = {0};
+	return vfs_lstat(path, &ls) == 0 && S_ISLNK(ls.mode) ? -ELOOP : 0;
+}
+
 /* vfs_open: what refuses a found inode before a file is made for it */
 static int open_refused(vfs_inode_t *inode, int flags, unsigned long mflags, int opath)
 {
@@ -2970,6 +2981,7 @@ again:;
 	}
 
 	if (!d) {
+		{ int nf = open_nofollow_link(path, flags, opath); if (nf) return nf; }
 		if (!(flags & O_CREAT) || opath) return -ENOENT;
 		/* /proc/self/fd/N whose file has no name left (unlinked, renamed): Linux
 		 * follows the magic link to the open file and creates nothing. The
