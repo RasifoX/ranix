@@ -431,21 +431,14 @@ static long sys_mremap(uint64_t old_addr, size_t old_size, size_t new_size,
 		                      MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED, -1, 0);
 		return r < 0 ? r : (long)old_addr;
 	}
-	/* growing: allocate new, copy, unmap old */
-	long na = mmap_generic(0, new_size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+	/* growing, may move: a free range of the new size, then moved there as
+	 * MREMAP_FIXED does, so a shared file mapping stays the file's (LTP mremap01:
+	 * a copy into anonymous memory never reached the file) and the protection
+	 * stays what it was */
+	long na = mmap_generic(0, new_size, 0 /* PROT_NONE */, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
 	if (na < 0) return -ENOMEM;
-	/* Through a buffer with fault fixups: the destination is demand-zero, and a
-	 * fault refused by memory.max must not land in a bare kernel copy. */
-	char *b = kmalloc(PAGE_SIZE);
-	if (!b) { sys_munmap((uint64_t)na, new_size); return -ENOMEM; }
-	long r = na;
-	for (size_t off = 0; off < old_size && r == na; off += PAGE_SIZE) {
-		size_t n = old_size - off < PAGE_SIZE ? old_size - off : PAGE_SIZE;
-		if (copy_from_user(b, (const void *)(old_addr + off), n) != 0) r = -14;
-		else if (copy_to_user((void *)(na + off), b, n) != 0) r = -12;
-	}
-	kfree(b);
-	sys_munmap(r == na ? old_addr : (uint64_t)na, r == na ? old_size : new_size);
+	long r = mremap_fixed(p, old_addr, old_size, new_size, 3, (uint64_t)na);
+	if (r < 0) sys_munmap((uint64_t)na, new_size);
 	return r;
 }
 
