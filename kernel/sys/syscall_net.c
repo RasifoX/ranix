@@ -385,6 +385,8 @@ static long sock_sendto(socket_t *s, int nonblock, const void *buf, size_t len,
                         const void *uaddr, uint32_t addrlen, int fop);
 static long packet_sendto(socket_t *s, const void *buf, size_t len, const uint8_t *ka, uint32_t alen, int fop);
 
+static long sock_epipe(long r, int flags);   /* SIGPIPE, below */
+
 static ssize_t sock_write_vfs(vfs_file_t *file, const void *buf, size_t len)
 {
     socket_t *s = (socket_t *)file->inode->priv;
@@ -394,8 +396,9 @@ static ssize_t sock_write_vfs(vfs_file_t *file, const void *buf, size_t len)
         return nl_sendv(s, &v, 1, NULL, 0);
     }
     if (s->type == SOCK_STREAM || (s->domain == AF_UNIX && s->type == SOCK_DGRAM)) {
-        if (s->domain == AF_UNIX) return unix_send_user(s, buf, len, file->flags & O_NONBLOCK, 1);
-        return tcp_stream_tx(s, buf, len, file->flags & O_NONBLOCK, 1);
+        /* write() always raises SIGPIPE on EPIPE, as Linux */
+        if (s->domain == AF_UNIX) return sock_epipe(unix_send_user(s, buf, len, file->flags & O_NONBLOCK, 1), 0);
+        return sock_epipe(tcp_stream_tx(s, buf, len, file->flags & O_NONBLOCK, 1), 0);
     }
     if (s->domain == AF_PACKET) return packet_sendto(s, buf, len, NULL, 0, 1);
     if (s->type == SOCK_DGRAM && s->remote_port)   /* a connected UDP socket */
@@ -1796,8 +1799,10 @@ static long sendto_ipv4(socket_t *s, const void *buf, size_t len, const uint8_t 
         dst_ip = s->remote_ip; dst_port = s->remote_port;
     }
 
-    /* UDP datagrams up to the IPv4 max (65507) are fragmented by ip_tx; other
-     * paths (raw ICMP) still copy into one skb and clamp below. */
+    /* UDP datagrams up to the IPv4 max (65507) are fragmented by ip_tx; a larger
+     * one is EMSGSIZE, as Linux (LTP sendto01 got 0). Other paths (raw ICMP)
+     * still copy into one skb and clamp. */
+    if (len > 65507 && s->type == SOCK_DGRAM && s->proto != 1) return -EMSGSIZE;
     if (len > 65507) len = 65507;
     uint8_t *kbuf = kmalloc(len);
     if (!kbuf) return -ENOMEM;
@@ -1853,14 +1858,33 @@ static long sock_sendto(socket_t *s, int nonblock, const void *buf, size_t len,
     return sendto_ipv4(s, buf, len, kaddr, addrlen, fop);
 }
 
+#define MSG_OOB_      0x1
+#define MSG_NOSIGNAL_ 0x4000
+
+/* A send that met a closed or unconnected stream (EPIPE) also raises SIGPIPE
+ * unless MSG_NOSIGNAL, as Linux; Ranix's sockets never did. */
+static long sock_epipe(long r, int flags)
+{
+    if (r == -EPIPE && !(flags & MSG_NOSIGNAL_)) task_signal(task_current(), SIGPIPE);
+    return r;
+}
+
+/* UDP has no out-of-band data: MSG_OOB is EOPNOTSUPP, as Linux udp_sendmsg
+ * (LTP sendto01 "invalid flags set" was sent) */
+static int sock_oob_refused(const socket_t *s, int flags)
+{
+    return (flags & MSG_OOB_) && s->type == SOCK_DGRAM && (s->domain == AF_INET || s->domain == AF_INET6);
+}
+
 static long sys_sendto(int fd, const void *buf, size_t len, int flags,
                        const void *uaddr, uint32_t addrlen)
 {
     socket_t *s = fd_to_sock(fd);
     if (!s) return sock_fd_err(fd);
+    if (sock_oob_refused(s, flags)) return -EOPNOTSUPP;
     /* the netlink path copies through the kernel-or-user fop helpers */
     if (!access_ok(buf, len)) return -EFAULT;
-    return sock_sendto(s, sock_nonblocking(fd, flags), buf, len, uaddr, addrlen, 0);
+    return sock_epipe(sock_sendto(s, sock_nonblocking(fd, flags), buf, len, uaddr, addrlen, 0), flags);
 }
 
 /* klen: kernel copy of the caller's name length, NULL when no name is wanted */
@@ -2187,7 +2211,16 @@ static long sendmsg_gather(socket_t *ns, int fd, int flags, const k_msghdr *m, c
     return r;
 }
 
+static long sendmsg_impl(int fd, const void *umsg, int flags);
+
 static long sys_sendmsg(int fd, const void *umsg, int flags)
+{
+    socket_t *s = fd_to_sock(fd);
+    if (s && sock_oob_refused(s, flags)) return -EOPNOTSUPP;
+    return sock_epipe(sendmsg_impl(fd, umsg, flags), flags);
+}
+
+static long sendmsg_impl(int fd, const void *umsg, int flags)
 {
     k_msghdr m;
     if (copy_from_user(&m, umsg, sizeof(m)) != 0) return -EFAULT;
@@ -2197,6 +2230,7 @@ static long sys_sendmsg(int fd, const void *umsg, int flags)
     if (m.msg_iovlen == 0) return 0;
     /* Linux: a name of length 0 is no name, a longer one is cut to the maximum */
     if (m.msg_namelen == 0) m.msg_name = NULL;
+    if (m.msg_iovlen > 1024 || (int)m.msg_namelen < 0) return m.msg_iovlen > 1024 ? -EMSGSIZE : -EINVAL;   /* Linux UIO_MAXIOV; a negative name length */
     if (m.msg_namelen > SOCK_ADDR_MAX) m.msg_namelen = SOCK_ADDR_MAX;
     if (m.msg_iovlen > 64) {
         /* A stream may take part of it: the caller sends the rest. Firefox's IPC
@@ -2464,6 +2498,7 @@ static long sys_recvmsg(int fd, void *umsg, int flags)
     size_t zerolen = 0; int zero32 = 0;
     if (copy_to_user((char *)umsg + MSG_CONTROLLEN_OFF, &zerolen, sizeof(zerolen)) != 0) return -EFAULT;
     if (copy_to_user((char *)umsg + MSG_FLAGS_OFF, &zero32, sizeof(zero32)) != 0) return -EFAULT; /* msg_flags */
+    if (m.msg_iovlen > 1024 || (int)m.msg_namelen < 0) return m.msg_iovlen > 1024 ? -EMSGSIZE : -EINVAL;   /* Linux UIO_MAXIOV; a negative name length */
     if (m.msg_iovlen > 64) {
         socket_t *t = fd_to_sock(fd);
         if (m.msg_iovlen > 1024 || !t || t->type != SOCK_STREAM) return -EINVAL;

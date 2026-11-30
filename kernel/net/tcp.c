@@ -1357,7 +1357,8 @@ int tcp_send(socket_t *s, const void *data, uint16_t len)
         if (s->tcp_state == TCP_SYN_SENT) rc = -11;
         else if (s->tcp_state == TCP_CLOSED) {
             if (s->so_error) { rc = -s->so_error; s->so_error = 0; }
-            else if (!s->snd_nxt) rc = -107;   /* never connected */
+            /* never connected: EPIPE too, as Linux sk_stream_wait_connect (LTP
+             * sendto01, sendmsg01 wanted it, Ranix said ENOTCONN) */
         }
         spin_unlock_irq(&tcp_lock, tl);
         return rc;
