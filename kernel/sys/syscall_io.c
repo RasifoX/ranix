@@ -725,12 +725,33 @@ static long sys_fchown(int fd, uid_t u, gid_t g)
 	if (f->mnt_flags & MS_RDONLY) return -EROFS;
 	return vfs_chown_inode(f->inode, u, g);
 }
+/* fchownat / fchmodat2 with AT_EMPTY_PATH and "": the file d names itself, an
+ * O_PATH descriptor too (Linux: only fchown/fchmod refuse one), the cwd for
+ * AT_FDCWD. LTP fchmodat2_01 chmods a directory through O_PATH: EBADF here.
+ * Returns 1 and sets *r when the call is of that form. */
+static int empty_path_attr(int d, const char *p, int flags, int chmod, mode_t m, uid_t u, gid_t g, long *r)
+{
+	char t[2];
+	if (!(flags & AT_EMPTY_PATH) || strncpy_from_user(t, p, 2) < 0 || t[0] != '\0') return 0;
+	process_t *proc = task_current();
+	if (d == AT_FDCWD) {
+		fs_path_t *cwd = fs_cwd_get(proc->fs);
+		*r = chmod ? vfs_chmod(cwd->s, m) : vfs_chown(cwd->s, u, g);
+		fs_path_put(cwd);
+		return 1;
+	}
+	vfs_file_t *f = (proc && proc->fds) ? fget_raw(proc->fds, d) : NULL;
+	if (!f || !f->inode) { if (f) fput(f); *r = -EBADF; return 1; }
+	if (f->mnt_flags & MS_RDONLY) *r = -EROFS;
+	else *r = chmod ? vfs_chmod_inode(f->inode, m) : vfs_chown_inode(f->inode, u, g);
+	fput(f);
+	return 1;
+}
+
 static long sys_fchownat(int d, const char *p, uid_t u, gid_t g, int flags)
 {
-	if (flags & AT_EMPTY_PATH) {
-		char t[2];
-		if (strncpy_from_user(t, p, 2) >= 0 && t[0] == '\0') return sys_fchown(d, u, g);
-	}
+	long er;
+	if (empty_path_attr(d, p, flags, 0, 0, u, g, &er)) return er;
 	PATHBUF(kp);
 	if (!kp) return -ENOMEM;
 	int r = resolve_path(kp, d, p);

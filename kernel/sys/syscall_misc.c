@@ -337,6 +337,65 @@ static long sys_pwrite64(int fd, const void *buf, size_t count, off_t offset)
 	return vfs_pwrite(fd, buf, count, offset);
 }
 
+/* mremap(MREMAP_MAYMOVE | MREMAP_FIXED): the range moves to new_addr, whatever
+ * its size. It used to be taken only when growing and then ignored new_addr, and
+ * a same-size move returned old_addr untouched: LTP mremap06 read another page's
+ * data through it. A shared file mapping moves as a VMA, pages refault from the
+ * file at the same offset; anything else is copied into a mapping of the same
+ * protection at new_addr. Linux: EINVAL without MAYMOVE, unaligned, overlap. */
+static long mremap_fixed(process_t *p, uint64_t old_addr, size_t old_size, size_t new_size,
+                         int flags, uint64_t new_addr)
+{
+	if (!(flags & 1) || (new_addr & (PAGE_SIZE - 1))) return -EINVAL;
+	if (old_size == 0) return -EINVAL;
+	if (!access_ok((void *)new_addr, new_size)) return -EINVAL;
+	if (new_addr < old_addr + old_size && old_addr < new_addr + new_size) return -EINVAL;
+	vm_space_t *vs = p->vm;
+	uint64_t f = spin_lock_irq(&vs->fault_lock);
+	vma_t *v = vs->vmas;
+	while (v && !(old_addr >= v->vaddr && old_addr < v->vaddr + v->size)) v = v->next;
+	int whole = v && old_addr + old_size <= v->vaddr + v->size;
+	uint32_t vfl = v ? v->flags : 0;
+	int by_vma = whole && v->file && !(vfl & VMA_ANON) && (vfl & VMA_SHARED);
+	spin_unlock_irq(&vs->fault_lock, f);
+	if (!whole) return -EFAULT;
+	if (sys_munmap(new_addr, new_size) < 0) return -ENOMEM;
+	if (by_vma) {
+		f = spin_lock_irq(&vs->fault_lock);
+		v = vs->vmas;   /* again: the lock was dropped */
+		while (v && !(old_addr >= v->vaddr && old_addr < v->vaddr + v->size)) v = v->next;
+		vma_t *n = (v && v->file && old_addr + old_size <= v->vaddr + v->size)
+		           ? vma_add_locked(vs, new_addr, new_size, v->flags) : NULL;
+		if (n) {
+			atomic_fetch_add32((volatile uint32_t *)&v->file->refcount, 1);
+			n->file  = v->file;
+			n->pgoff = v->pgoff + (old_addr - v->vaddr);
+		}
+		spin_unlock_irq(&vs->fault_lock, f);
+		if (!n) return -ENOMEM;
+		sys_munmap(old_addr, old_size);
+		return (long)new_addr;
+	}
+	int prot = (vfl & VMA_READ ? PROT_READ : 0) | (vfl & VMA_WRITE ? PROT_WRITE : 0) |
+	           (vfl & VMA_EXEC ? PROT_EXEC : 0);
+	long na = mmap_generic(new_addr, new_size, PROT_READ | PROT_WRITE,
+	                       MAP_ANONYMOUS | ((vfl & VMA_SHARED) ? MAP_SHARED : MAP_PRIVATE) | MAP_FIXED, -1, 0);
+	if (na < 0) return na;
+	char *b = kmalloc(PAGE_SIZE);
+	if (!b) { sys_munmap(new_addr, new_size); return -ENOMEM; }
+	long r = na;
+	size_t n = old_size < new_size ? old_size : new_size;
+	for (size_t off = 0; off < n && r == na; off += PAGE_SIZE) {
+		if (copy_from_user(b, (const void *)(old_addr + off), PAGE_SIZE) != 0) r = -EFAULT;
+		else if (copy_to_user((void *)(new_addr + off), b, PAGE_SIZE) != 0) r = -ENOMEM;
+	}
+	kfree(b);
+	if (r != na) { sys_munmap(new_addr, new_size); return r; }
+	if (prot != (PROT_READ | PROT_WRITE)) sys_mprotect(new_addr, new_size, prot);
+	sys_munmap(old_addr, old_size);
+	return (long)new_addr;
+}
+
 static long sys_mremap(uint64_t old_addr, size_t old_size, size_t new_size,
                        int flags, uint64_t new_addr)
 {
@@ -346,6 +405,7 @@ static long sys_mremap(uint64_t old_addr, size_t old_size, size_t new_size,
 	if ((flags & 2) && new_addr < MMAP_MIN_ADDR && !capable_task(p, CAP_SYS_RAWIO)) return -EPERM;
 	old_size = (old_size + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1);
 	new_size = (new_size + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1);
+	if (flags & 2) return mremap_fixed(p, old_addr, old_size, new_size, flags, new_addr);
 	if (new_size == old_size) return (long)old_addr;
 	if (new_size < old_size) {
 		sys_munmap(old_addr + new_size, old_size - new_size);

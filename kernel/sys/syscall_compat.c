@@ -226,10 +226,8 @@ static long sys_openat2(int dirfd, const char *path, const void *uhow, size_t si
 static long sys_fchmodat2(int d, const char *p, mode_t m, int flags)
 {
 	if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) return -EINVAL;
-	if (flags & AT_EMPTY_PATH) {
-		char t[2];
-		if (strncpy_from_user(t, p, 2) >= 0 && t[0] == '\0') return sys_fchmod(d, m);
-	}
+	long er;
+	if (empty_path_attr(d, p, flags, 1, m, 0, 0, &er)) return er;
 	if (!(flags & AT_SYMLINK_NOFOLLOW)) return sys_fchmodat(d, p, m);
 	PATHBUF(kp);
 	if (!kp) return -ENOMEM;

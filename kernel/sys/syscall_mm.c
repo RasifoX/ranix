@@ -814,6 +814,14 @@ static long sys_mprotect(uint64_t addr, size_t len, int prot)
 			/* nothing there: refuse, or this fills all of an address range with pages */
 			if (!m) { arch_tlb_flush_range(p->vm, addr, addr + len); return -ENOMEM; }
 			if (prot == 0) continue;
+			/* A file's page refaults from the file with the new protection
+			 * (fault_file). A zero page here hid the file's data: LTP mremap06
+			 * read 0 from a page mprotect had made read-only. */
+			if (m->file && !(m->flags & VMA_ANON)) {
+				uint64_t end = m->vaddr + m->size;
+				va = (end < addr + len ? end : addr + len) - PAGE_SIZE;
+				continue;
+			}
 			if (m && (m->flags & VMA_ANON) && !(m->flags & VMA_SHARED) && (m->flags & VMA_READ)) {
 				uint64_t end = m->vaddr + m->size;
 				for (uint64_t x = va; x < end && x < addr + len; x += PAGE_SIZE) {
