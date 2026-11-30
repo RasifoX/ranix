@@ -1060,6 +1060,17 @@ static long sys_socket(int domain, int type, int proto)
         if (proto != NETLINK_ROUTE) return -EPROTONOSUPPORT;
     }
     if (domain == AF_UNIX && type == SOCK_RAW) return -ESOCKTNOSUPPORT;
+    /* the protocol must be one this type carries, checked before any permission,
+     * as Linux inet_create: a stream is TCP, a datagram UDP or ICMP (ping), a raw
+     * socket names its protocol (0 is none). Anything else made a socket of the
+     * type's own protocol (LTP socket01: TCP dgram, UDP stream succeeded) */
+    if (domain == AF_INET || domain == AF_INET6) {
+        int icmp = domain == AF_INET ? 1 /* IPPROTO_ICMP */ : 58 /* IPPROTO_ICMPV6 */;
+        int ok = type == SOCK_STREAM ? (proto == 0 || proto == 6 /* TCP */)
+               : type == SOCK_DGRAM  ? (proto == 0 || proto == 17 /* UDP */ || proto == icmp)
+               : proto > 0 && proto < 256;
+        if (!ok) return -EPROTONOSUPPORT;
+    }
     /* a raw socket sees and forges traffic that is not the caller's: CAP_NET_RAW
      * over this network namespace, as Linux, so root of a user namespace may in
      * its own (LTP sendmsg03 via tst_setup_netns got EPERM) */
