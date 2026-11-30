@@ -2857,6 +2857,8 @@ static vfs_inode_t *opath_link(const char *path, int flags)
 /* O_CREAT of a name the walk did not find: make it in its parent directory.
  * 0 with *dp and *inp set; 1 when someone made it meanwhile (the caller walks
  * again, once); else -errno. */
+static mode_t prepare_mode(const vfs_inode_t *dir, mode_t mode, mode_t umask);   /* below */
+
 static int open_create(const char *path, uid_t uid, gid_t gid, mode_t umask, mode_t mode,
                        char *rp, int raced, vfs_dentry_t **dp, vfs_inode_t **inp)
 {
@@ -2880,7 +2882,7 @@ static int open_create(const char *path, uid_t uid, gid_t gid, mode_t umask, mod
 	int pr = vfs_check_perm(parent->inode, MAY_WRITE | MAY_EXEC, uid, gid);
 	if (pr) { kfree(dir_path); return pr; }
 
-	mode_t cmode = mode & ~umask;
+	mode_t cmode = prepare_mode(parent->inode, mode, umask);
 	/* /proc, /sys and friends have no create */
 	if (!parent->inode->iops->create) { kfree(dir_path); return -EACCES; }
 	int cr = dir_dead(parent->inode) ? -ENOENT : parent->inode->iops->create(parent->inode, fname, cmode);
@@ -3200,16 +3202,31 @@ static int lease_break_inner(vfs_inode_t *in, int for_write, int nonblock)
 	}
 }
 
+/* Linux mode_strip_sgid: a group-executable setgid non-directory made in a
+ * setgid directory by someone outside its group, without CAP_FSETID, must not
+ * keep S_ISGID (CVE-2018-13405). */
+static int sgid_strip(mode_t dmode, gid_t dgid, mode_t mode)
+{
+	if (!(dmode & S_ISGID) || S_ISDIR(mode) || (mode & (S_ISGID | 0010)) != (S_ISGID | 0010)) return 0;
+	process_t *p = task_current();
+	fs_cred_t c;
+	fs_cred_task(p, &c);
+	return !fs_in_group(&c, dgid) && !capable_task(p, CAP_FSETID);
+}
+
+/* Linux vfs_prepare_mode: S_ISGID is judged before the umask, which may take
+ * the group execute bit away (LTP creat09 with umask S_IXGRP kept it). */
+static mode_t prepare_mode(const vfs_inode_t *dir, mode_t mode, mode_t umask)
+{
+	if (dir && sgid_strip(dir->mode, dir->gid, mode)) mode &= ~(mode_t)S_ISGID;
+	return mode & ~umask;
+}
+
 gid_t vfs_new_inode_gid(mode_t dmode, gid_t dgid, mode_t *mode)
 {
-	process_t *p = task_current();
-	if (!(dmode & S_ISGID)) return task_fsgid(p);
+	if (!(dmode & S_ISGID)) return task_fsgid(task_current());
 	if (S_ISDIR(*mode)) { *mode |= S_ISGID; return dgid; }
-	if ((*mode & (S_ISGID | 0010)) == (S_ISGID | 0010)) {
-		fs_cred_t c;
-		fs_cred_task(p, &c);
-		if (!fs_in_group(&c, dgid) && !capable_task(p, CAP_FSETID)) *mode &= ~(mode_t)S_ISGID;
-	}
+	if (sgid_strip(dmode, dgid, *mode)) *mode &= ~(mode_t)S_ISGID;
 	return dgid;
 }
 
@@ -3575,7 +3592,7 @@ int vfs_mkfifo(const char *path, mode_t mode)
 	int pr = may_change(parent->inode);
 	if (pr) { kfree(dir_path); return pr; }
 
-	mode_t cmode = (mode & 07777 & ~fs_umask_of((struct process *)p)) | S_IFIFO;
+	mode_t cmode = (prepare_mode(parent->inode, mode & 07777, fs_umask_of((struct process *)p)) & 07777) | S_IFIFO;
 	int r = dir_dead(parent->inode) ? -ENOENT : parent->inode->iops->mknod(parent->inode, fname, cmode, 0);
 	if (r != 0) { kfree(dir_path); return r; }
 	vfs_inode_t *in = parent->inode->iops->lookup(parent->inode, fname);
