@@ -802,6 +802,7 @@ check "c-ext2rw-4k"       "OK"                 "$(timeout 40 /bin/test_ext2rw /m
 check "c-lockfair"        "OK"                 "$(timeout 30 /bin/test_lockfair /mnt2 2>&1 | tail -1)"
 check "c-fsyncscope"      "OK"                 "$(timeout 30 /bin/test_fsyncscope /mnt2 2>&1 | tail -1)"
 check "c-linksym"         "OK"                 "$(timeout 30 /bin/test_linksym /tmp /mnt2 2>&1 | tail -1)"
+check "c-dgramgather"      "OK"                 "$(timeout 30 /bin/test_dgramgather 2>&1 | tail -1)"
 check "c-signalfdupd"     "OK"                 "$(timeout 30 /bin/test_signalfdupd 2>&1 | tail -1)"
 check "c-renametype"      "OK"                 "$(timeout 30 /bin/test_renametype /mnt2 /tmp 2>&1 | tail -1)"
 check "c-openloopnoatime" "OK"                 "$(timeout 30 /bin/test_openloopnoatime /mnt2 2>&1 | tail -1)"

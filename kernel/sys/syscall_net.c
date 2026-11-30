@@ -2015,10 +2015,42 @@ typedef struct { size_t cmsg_len; int cmsg_level; int cmsg_type; } k_cmsghdr;
 #define SCM_RIGHTS_  1
 #define MSG_CTRUNC_  8
 
+/* A datagram or seqpacket message sent in pieces is one message however many
+ * pieces it comes in, as Linux: gathered here. Sent piece by piece, "one"+"two"
+ * on UDP arrived as two datagrams (LTP sendmmsg01). AF_UNIX without a name goes
+ * through its peer's queue and may wait; the rest (UDP, raw, packet, a named
+ * AF_UNIX send) through sock_sendto with kernel data. */
+static long sendmsg_gather(socket_t *ns, int fd, int flags, const k_msghdr *m, const k_iovec *iov)
+{
+    int unix_peer = ns->domain == AF_UNIX && !m->msg_name;
+    size_t want = 0;
+    for (uint64_t i = 0; i < m->msg_iovlen; i++) want += (size_t)iov[i].len;
+    if (want > (unix_peer ? UNIX_DGRAM_MAX : 65535)) return -EMSGSIZE;
+    uint8_t *kb = kmalloc(want ? want : 1);
+    if (!kb) return -ENOMEM;
+    size_t dl = 0;
+    for (uint64_t i = 0; i < m->msg_iovlen; i++) {
+        if (iov[i].len && copy_from_user(kb + dl, iov[i].base, (size_t)iov[i].len) != 0) { kfree(kb); return -EFAULT; }
+        dl += (size_t)iov[i].len;
+    }
+    long r;
+    if (unix_peer) {
+        vfs_file_t *sf = fd_get(task_current()->fds, fd);
+        r = unix_send_wait(ns, kb, dl, sock_nonblocking(fd, flags) || (sf && (sf->flags & O_NONBLOCK)));
+    } else {
+        r = sock_sendto(ns, sock_nonblocking(fd, flags), kb, dl, m->msg_name, m->msg_namelen, 1);   /* fop: kernel data */
+    }
+    kfree(kb);
+    return r;
+}
+
 static long sys_sendmsg(int fd, const void *umsg, int flags)
 {
     k_msghdr m;
     if (copy_from_user(&m, umsg, sizeof(m)) != 0) return -EFAULT;
+    /* the fd first: an empty message to a bad fd is EBADF, not a send of
+     * nothing (LTP sendmmsg02 got 1 for fd -1) */
+    if (!fd_to_sock(fd)) return sock_fd_err(fd);
     if (m.msg_iovlen == 0) return 0;
     /* Linux: a name of length 0 is no name, a longer one is cut to the maximum */
     if (m.msg_namelen == 0) m.msg_name = NULL;
@@ -2104,24 +2136,8 @@ static long sys_sendmsg(int fd, const void *umsg, int flags)
         }
     }
 
-    /* an AF_UNIX datagram/seqpacket is one message however many pieces it
-     * comes in: gather them, rather than one message per piece */
-    if (ns && ns->domain == AF_UNIX && ns->type != SOCK_STREAM && m.msg_iovlen > 1 && !m.msg_name) {
-        size_t want = 0;
-        for (uint64_t i = 0; i < m.msg_iovlen; i++) want += (size_t)iov[i].len;
-        if (want > UNIX_DGRAM_MAX) return -EMSGSIZE;
-        uint8_t *kb = kmalloc(want ? want : 1);
-        if (!kb) return -ENOMEM;
-        size_t dl = 0;
-        for (uint64_t i = 0; i < m.msg_iovlen; i++) {
-            if (iov[i].len && copy_from_user(kb + dl, iov[i].base, (size_t)iov[i].len) != 0) { kfree(kb); return -EFAULT; }
-            dl += (size_t)iov[i].len;
-        }
-        vfs_file_t *sf = fd_get(task_current()->fds, fd);
-        long r = unix_send_wait(ns, kb, dl, sock_nonblocking(fd, flags) || (sf && (sf->flags & O_NONBLOCK)));
-        kfree(kb);
-        return r;
-    }
+    /* a message socket's pieces are one message (sendmsg_gather) */
+    if (ns && ns->type != SOCK_STREAM && m.msg_iovlen > 1) return sendmsg_gather(ns, fd, flags, &m, iov);
 
     long total = 0;
     for (uint64_t i = 0; i < m.msg_iovlen; i++) {
