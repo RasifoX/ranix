@@ -1060,9 +1060,11 @@ static long sys_socket(int domain, int type, int proto)
         if (proto != NETLINK_ROUTE) return -EPROTONOSUPPORT;
     }
     if (domain == AF_UNIX && type == SOCK_RAW) return -ESOCKTNOSUPPORT;
-    /* a raw socket sees and forges traffic that is not the caller's */
+    /* a raw socket sees and forges traffic that is not the caller's: CAP_NET_RAW
+     * over this network namespace, as Linux, so root of a user namespace may in
+     * its own (LTP sendmsg03 via tst_setup_netns got EPERM) */
     if ((domain == AF_INET || domain == AF_INET6) && type == SOCK_RAW &&
-        !capable_task(task_current(), CAP_NET_RAW)) return -1;
+        !net_cap_ok(CAP_NET_RAW)) return -1;
     socket_t *s = sock_alloc(domain, type, proto);
     if (!s) return -ENOMEM;
     if (domain == AF_PACKET) __atomic_fetch_add(&packet_socks, 1, __ATOMIC_RELAXED);   /* sock_put takes it back */
@@ -2537,7 +2539,7 @@ static int sockopt_known(socket_t *s, int lv, int opt)
  * Received packets are not filtered by device. */
 static long sock_bind_to_device(socket_t *s, const void *val, uint32_t len)
 {
-	if (!capable_task(task_current(), CAP_NET_RAW)) return -EPERM;
+	if (!net_cap_ok(CAP_NET_RAW)) return -EPERM;   /* over this network namespace */
 	char name[IFNAMSIZ];
 	memset(name, 0, sizeof(name));
 	if (len > IFNAMSIZ - 1) len = IFNAMSIZ - 1;
