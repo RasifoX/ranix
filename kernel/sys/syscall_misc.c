@@ -805,15 +805,19 @@ static long do_mknod(const char *kp, mode_t mode, uint64_t dev)
 {
 	int type = mode & 0xF000;
 	if (type == 0x1000 /* S_IFIFO */) return vfs_mkfifo(kp, mode);
+	/* the umask applies to every node, as Linux; a socket node needs no CAP_MKNOD
+	 * (vfs_mknod) and was refused with EINVAL (LTP mknod07 wants EACCES, EROFS) */
+	mode_t perm = mode & 07777 & ~fs_umask_of(task_current());
 	if (type == 0x2000 /* S_IFCHR */ || type == 0x6000 /* S_IFBLK */)
-		return vfs_mknod(kp, mode, (dev_t)dev);
+		return vfs_mknod(kp, (mode_t)type | perm, (dev_t)dev);
+	if (type == 0xC000 /* S_IFSOCK */) return vfs_mknod(kp, (mode_t)type | perm, 0);
 	if (type == 0 || type == 0x8000 /* S_IFREG */) {
 		int fd = vfs_open(kp, O_CREAT | O_WRONLY, mode & 0777);
 		if (fd < 0) return fd;
 		vfs_close(fd);
 		return 0;
 	}
-	return -EINVAL; /* S_IFSOCK etc.: not supported */
+	return -EINVAL; /* not a node type */
 }
 
 static long sys_mknod(const char *path, mode_t mode, uint64_t dev)
