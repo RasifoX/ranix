@@ -20,4 +20,8 @@ void     buddy_free(uint64_t addr, int order);
 uint64_t buddy_free_pages(void);
 uint64_t buddy_total_pages(void);
 
+extern volatile uint64_t buddy_direct_reclaims;
+extern volatile int mm_reclaim_ready;
+/* clean caches given back for a failed allocation (kernel/mm/reclaim.c); pages */
+uint64_t mm_direct_reclaim(uint64_t want);
 #endif

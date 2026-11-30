@@ -342,3 +342,15 @@ void swap_kswapd_start(void)
 
 /* the low watermark, for MemAvailable */
 uint64_t vm_wmark_low(void) { return 2 * wmark_min(); }
+
+/* An allocation found no free block: the clean ext2 cache goes first, as Linux's
+ * direct reclaim does with the page cache. Only locks that are free are taken. */
+uint64_t mm_direct_reclaim(uint64_t want)
+{
+#if IS_ENABLED(CONFIG_FS_EXT2)
+	return ext2_try_shrink(want);
+#else
+	(void)want;
+	return 0;
+#endif
+}

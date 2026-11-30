@@ -742,6 +742,7 @@ static int fill_vmstat(char *buf, size_t sz)
 	/* Ranix: user pages handed out at another cache colour than asked, and user
 	 * mappings made at another colour than their page's (include/kernel/mm/pmm.h) */
 	pb_str(&b, "colour_alloc_miss "); pb_u64(&b, pmm_colour_miss); pb_char(&b, '\n');
+	pb_str(&b, "direct_reclaim "); pb_u64(&b, buddy_direct_reclaims); pb_char(&b, '\n');
 	pb_str(&b, "colour_map_miss "); pb_u64(&b, pmm_colour_map_miss); pb_char(&b, '\n');
 	return (int)(sz - b.rem);
 }

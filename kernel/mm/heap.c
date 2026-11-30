@@ -72,7 +72,7 @@ static inline void heap_live_add(int64_t blocks, int64_t bytes)
     __atomic_add_fetch(&heap_live_bytes, bytes, __ATOMIC_RELAXED);
 }
 
-static void *kmalloc_raw(size_t size) {
+static void *kmalloc_raw_once(size_t size) {
     /* user-derived sizes reach here: the header add and the order loop below
      * must not wrap */
     if (size == 0 || size > ((size_t)PAGE_SIZE << BUDDY_MAX_ORDER)) return NULL;
@@ -102,7 +102,10 @@ static void *kmalloc_raw(size_t size) {
         }
 
         /* Allocate a new page; chunk 0 is the page header */
+        cpu_context_t *cc = mm_reclaim_ready ? arch_get_cpu_ctx() : NULL;
+        if (cc) cc->no_reclaim++;   /* heap_lock held: a reclaim's kfree would wait on it */
         void *page_phys = pmm_alloc();
+        if (cc) cc->no_reclaim--;
         if (!page_phys) { spin_unlock_irq(&heap_lock, f); return NULL; }
 
         size_t chunk  = size_classes[i];
@@ -143,7 +146,10 @@ static void *kmalloc_raw(size_t size) {
     if (ord < LARGE_CACHE_ORDERS && large_cached[ord]) {
         hdr = large_cache[ord][--large_cached[ord]];
     } else {
+        cpu_context_t *cc = mm_reclaim_ready ? arch_get_cpu_ctx() : NULL;
+        if (cc) cc->no_reclaim++;
         void *page_phys = buddy_alloc(ord);
+        if (cc) cc->no_reclaim--;
         if (!page_phys) { spin_unlock_irq(&heap_lock, f); return NULL; }
         hdr = (heap_header_t *)PHYS_TO_VIRT(page_phys);
     }
@@ -152,6 +158,27 @@ static void *kmalloc_raw(size_t size) {
     spin_unlock_irq(&heap_lock, f);
     heap_live_add(1, (size_t)PAGE_SIZE << ord);
     return (void *)(hdr + 1);
+}
+
+/* The heap allocates its pages under heap_lock, where no reclaim may run (its
+ * kfree would wait on that lock): when that failed, give back clean cache out
+ * here, with no lock held, and try once more. fork's structures come from here. */
+static void *kmalloc_raw(size_t size) {
+    void *p = kmalloc_raw_once(size);
+    if (p || !mm_reclaim_ready) return p;
+    cpu_context_t *c = arch_get_cpu_ctx();
+    if (!c || c->no_reclaim) return NULL;
+    int ord = 0;
+    while (((size_t)PAGE_SIZE << ord) < size + 64) ord++;
+    for (int round = 0; round < 8 && !p; round++) {
+        c->no_reclaim++;
+        uint64_t got = mm_direct_reclaim(ord < 8 ? 256 : 1ULL << ord);
+        c->no_reclaim--;
+        if (!got) break;
+        __atomic_add_fetch(&buddy_direct_reclaims, 1, __ATOMIC_RELAXED);
+        p = kmalloc_raw_once(size);
+    }
+    return p;
 }
 
 /* Zeroed, always. Structures here reach user space field by field, and freed

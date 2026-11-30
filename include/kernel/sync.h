@@ -63,6 +63,8 @@ static inline int64_t atomic64_add_return(atomic64_t *v, int64_t i)
 static inline int64_t atomic64_inc_return(atomic64_t *v) { return atomic64_add_return(v, 1); }
 /* IRQ-safe variants — use these from interrupt context */
 uint64_t spin_lock_irq(spinlock_t *l);
+/* 1 and the lock held (IRQs off, *flags to restore) if it was free; 0 otherwise */
+int      spin_trylock_irq(spinlock_t *l, uint64_t *flags);
 void     spin_unlock_irq(spinlock_t *l, uint64_t flags);
 
 /*

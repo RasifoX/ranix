@@ -407,11 +407,14 @@ static void bc_release(bc_ent_t *e)
 	kfree(e);
 }
 
-static uint64_t bc_evict(ext2_fs_t *fs, uint64_t want)
+/* try: only if cache_lock is free (direct reclaim, whose caller may hold it) */
+static uint64_t bc_evict_how(ext2_fs_t *fs, uint64_t want, int try)
 {
 	bc_ent_t *gone = NULL;
 	uint64_t scan = 0, limit = want * 64, got = 0;
-	uint64_t f = spin_lock_irq(&fs->cache_lock);
+	uint64_t f;
+	if (try) { if (!spin_trylock_irq(&fs->cache_lock, &f)) return 0; }
+	else f = spin_lock_irq(&fs->cache_lock);
 	for (bc_ent_t *e = fs->lru_tail, *prev; e && got < want && scan < limit; e = prev) {
 		prev = e->lprev;
 		scan++;
@@ -435,6 +438,8 @@ static uint64_t bc_evict(ext2_fs_t *fs, uint64_t want)
 	}
 	return got;
 }
+
+static uint64_t bc_evict(ext2_fs_t *fs, uint64_t want) { return bc_evict_how(fs, want, 0); }
 
 /* The entry for blkno, pinned, or NULL with no memory. *fresh: the caller must
  * fill it and set valid. */
@@ -3021,6 +3026,20 @@ void ext2_cache_stats(uint64_t *pages, uint64_t *dirty)
 	spin_unlock_irq(&ext2_all_spin, f);
 	*pages = p;
 	*dirty = d;
+}
+
+/* The same from an allocation that found no free page (buddy_alloc): every lock
+ * only if free, as its caller may hold one of them. Before, the allocation
+ * failed with gigabytes of clean cache in RAM: Casper's update service saw fork
+ * fail with ENOMEM, 'mm: buddy out of memory' and 3.6 GB cached (11-30). */
+uint64_t ext2_try_shrink(uint64_t want)
+{
+	uint64_t got = 0, f;
+	if (!spin_trylock_irq(&ext2_all_spin, &f)) return 0;
+	for (ext2_fs_t *fs = ext2_all; fs && got < want; fs = fs->next)
+		got += bc_evict_how(fs, want - got, 1);
+	spin_unlock_irq(&ext2_all_spin, f);
+	return got;
 }
 
 /* Memory pressure: give back clean, unmapped blocks. */

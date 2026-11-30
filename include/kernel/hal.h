@@ -73,6 +73,7 @@ typedef struct cpu_context {
 	 * hold, when tls_cached is set: a switch writes them only on a change */
 	int      tls_cached;
 	uint64_t fs_cached, kgs_cached;
+	int      no_reclaim;   /* > 0: an allocation failing here must not reclaim (the heap holds its lock) */
 } cpu_context_t;
 
 /* Get the current CPU's context structure. Implemented in arch/ */

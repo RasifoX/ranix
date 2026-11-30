@@ -330,6 +330,25 @@ uint64_t spin_lock_irq(spinlock_t *l)
 	return flags;
 }
 
+int spin_trylock_irq(spinlock_t *l, uint64_t *flags)
+{
+	uint64_t f = irq_save();
+	uint32_t t = l->tail;
+	if (l->head != t || !__sync_bool_compare_and_swap(&l->tail, t, t + 1)) {
+		irq_restore(f);
+		return 0;
+	}
+	if (spin_diag_on) {
+		int self = (int)arch_get_cpu_ctx()->cpu_id;
+		struct spin_cpu *sc = &spin_cpus[self];
+		l->owner = self;
+		int n = sc->nheld++;
+		if (n >= 0 && n < SPIN_HELD_MAX) { sc->held[n] = l; sc->held_pc[n] = __builtin_return_address(0); }
+	}
+	*flags = f;
+	return 1;
+}
+
 void spin_unlock_irq(spinlock_t *l, uint64_t flags)
 {
 	spin_unlock(l);
