@@ -167,6 +167,8 @@ typedef struct socket {
     uint8_t   so_reuseport;
     uint8_t   so_keepalive;
     uint8_t   tcp_nodelay;      /* disable Nagle: send small segments immediately */
+    uint8_t  *udp_cork;         /* UDP MSG_MORE: the datagram still being built (kmalloc) */
+    uint32_t  udp_cork_len;
     uint32_t  so_rcvbuf;        /* advisory receive buffer size (bytes) */
     uint32_t  so_sndbuf;        /* advisory send buffer size (bytes) */
     uint32_t  rcv_timeo;        /* SO_RCVTIMEO in ticks, 0 = block forever */

@@ -1909,6 +1909,39 @@ static int sock_oob_refused(const socket_t *s, int flags)
     return (flags & MSG_OOB_) && s->type == SOCK_DGRAM && (s->domain == AF_INET || s->domain == AF_INET6);
 }
 
+#define MSG_MORE_     0x8000
+
+/* UDP MSG_MORE, as Linux (corking): a send with it adds to a datagram that is
+ * not sent yet, and the next send without it sends the whole as one, to the
+ * address that send gives (or the connected peer). Ranix sent each piece at
+ * once (LTP send02: 16 bytes read where 16+1 were one datagram). Returns 1
+ * with *r set when it took the send; buf is the caller's (fop 0). */
+static int udp_cork_send(socket_t *s, int nonblock, const void *buf, size_t len, int flags,
+                         const void *uaddr, uint32_t addrlen, long *r)
+{
+    int udp = s->type == SOCK_DGRAM && (s->domain == AF_INET || s->domain == AF_INET6) && s->proto != 1;
+    if (!udp || (!(flags & MSG_MORE_) && !s->udp_cork_len)) return 0;
+    size_t total = s->udp_cork_len + len;
+    if (total > 65507) {   /* the corked datagram would be too big: dropped, as Linux */
+        kfree(s->udp_cork); s->udp_cork = NULL; s->udp_cork_len = 0;
+        *r = -EMSGSIZE;
+        return 1;
+    }
+    uint8_t *nb = kmalloc(total ? total : 1);
+    if (!nb) { *r = -ENOMEM; return 1; }
+    if (s->udp_cork_len) memcpy(nb, s->udp_cork, s->udp_cork_len);
+    if (len && copy_from_user(nb + s->udp_cork_len, buf, len) != 0) { kfree(nb); *r = -EFAULT; return 1; }
+    kfree(s->udp_cork);
+    s->udp_cork = nb;
+    s->udp_cork_len = (uint32_t)total;
+    if (flags & MSG_MORE_) { *r = (long)len; return 1; }
+    long sr = sock_sendto(s, nonblock, nb, total, uaddr, addrlen, 1);   /* fop: kernel data */
+    s->udp_cork = NULL; s->udp_cork_len = 0;
+    kfree(nb);
+    *r = sr < 0 ? sr : (long)len;
+    return 1;
+}
+
 static long sys_sendto(int fd, const void *buf, size_t len, int flags,
                        const void *uaddr, uint32_t addrlen)
 {
@@ -1917,6 +1950,8 @@ static long sys_sendto(int fd, const void *buf, size_t len, int flags,
     if (sock_oob_refused(s, flags)) return -EOPNOTSUPP;
     /* the netlink path copies through the kernel-or-user fop helpers */
     if (!access_ok(buf, len)) return -EFAULT;
+    long cr;
+    if (udp_cork_send(s, sock_nonblocking(fd, flags), buf, len, flags, uaddr, addrlen, &cr)) return cr;
     return sock_epipe(sock_sendto(s, sock_nonblocking(fd, flags), buf, len, uaddr, addrlen, 0), flags);
 }
 
