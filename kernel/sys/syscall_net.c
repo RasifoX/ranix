@@ -307,7 +307,6 @@ static ssize_t sock_read_vfs(vfs_file_t *file, void *buf, size_t len)
         }
         s->recv_waiter = task_current();
         task_sleep_unlock(&s->recv_lock, f);
-        process_t *p = task_current();
         if (task_has_actionable_signal()) { s->recv_waiter = NULL; return -EINTR; }
     }
 }
