@@ -6,7 +6,10 @@
  * scan a second, a child that takes 3 MB more each second shows VmGrowthScans
  * of 8 or more and VmGrowthKB of 16 MB or more in its /proc status and is named
  * in the kernel log; a child that holds still shows 0 and is not named. Root
- * (it sets the sysctl, and puts 60 back). Prints FAIL lines, then OK or FAIL. */
+ * (it sets the sysctl, and puts 60 back). Prints FAIL lines, then OK or FAIL.
+ * Under 512 MB (the 57 MB modem) the steps are 2 MB and the still child holds
+ * 1 MB: 3 MB a second plus 8 MB still took 38 MB before the kernel had seen 16 MB
+ * of growth, and the test was killed for memory, not the kernel at fault. */
 #define _GNU_SOURCE
 #include <signal.h>
 #include <stdio.h>
@@ -38,26 +41,40 @@ static long status_val(pid_t pid, const char *key)
 	return v;
 }
 
+static long meminfo_mb(void)
+{
+	FILE *f = fopen("/proc/meminfo", "r");
+	char l[128];
+	long kb = -1;
+	while (f && fgets(l, sizeof l, f))
+		if (!strncmp(l, "MemTotal:", 9)) kb = atol(l + 9);
+	if (f) fclose(f);
+	return kb / 1024;
+}
+
 int main(void)
 {
+	long mem = meminfo_mb();
+	int small = (mem > 0 && mem < 512) || getenv("LEAKSCAN_SMALL");   /* the env: that path on a big machine */
+	size_t step = (small ? 2u : 3u) << 20, hold = (small ? 1u : 8u) << 20;
 	put("/proc/sys/vm/leak_scan", "1");
 	pid_t grower = fork();
 	if (grower == 0) {
 		for (int i = 0; i < 40; i++) {
-			char *m = mmap(NULL, 3 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-			if (m != MAP_FAILED) memset(m, 1, 3 << 20);   /* touched: it counts */
+			char *m = mmap(NULL, step, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+			if (m != MAP_FAILED) memset(m, 1, step);   /* touched: it counts */
 			sleep(1);
 		}
 		_exit(0);
 	}
 	pid_t still = fork();
 	if (still == 0) {
-		char *m = mmap(NULL, 8 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-		if (m != MAP_FAILED) memset(m, 1, 8 << 20);
+		char *m = mmap(NULL, hold, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (m != MAP_FAILED) memset(m, 1, hold);
 		for (;;) pause();
 	}
 	long gs = 0, gk = 0;
-	for (int t = 0; t < 20; t++) {
+	for (int t = 0; t < 30; t++) {
 		sleep(1);
 		gs = status_val(grower, "VmGrowthScans:");
 		gk = status_val(grower, "VmGrowthKB:");

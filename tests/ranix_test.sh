@@ -1589,6 +1589,7 @@ _g=$(tail -1 /tmp/c-leakscan.out)
 check "c-leakscan"        "OK"                 "$_g"
 [ "$_g" = OK ] || fail_dump c-leakscan /tmp/c-leakscan.out
 rm -f /tmp/c-leakscan.out
+check "c-leakscan-small"  "OK"                 "$(LEAKSCAN_SMALL=1 timeout 60 /bin/test_leakscan 2>&1 | tail -1)"
 
 check "dmesg-no-bad-free" "0" "$(awk '/^kfree_bad / {print $2}' /proc/vmstat)"
 
