@@ -1387,6 +1387,8 @@ static vfs_inode_t *ext2_vfs_inode(ext2_fs_t *fs, ext2_inode_priv_t *priv)
 		vi->rdev = raw->i_block[0] ? raw->i_block[0] : raw->i_block[1];
 	if (S_ISREG(vi->mode)) vi->fops = fs->block_size == PAGE_SIZE ? &ext2_fops_paged : &ext2_fops;
 	if (S_ISDIR(vi->mode)) vi->fops = &ext2_dir_fops;
+	if (S_ISFIFO(vi->mode) || S_ISCHR(vi->mode) || S_ISBLK(vi->mode) || (vi->mode & 0170000) == 0140000)
+		vi->i_sb = fs;              /* priv goes to the pipe or driver: how setattr finds the disk inode */
 	if (S_ISFIFO(vi->mode)) {   /* priv is the pipe from here on, not ours */
 		fifo_init_inode(vi);
 		vi->priv_static = 0;
@@ -2848,8 +2850,45 @@ static int ext2_fifo_stat(vfs_inode_t *vi, vfs_stat_t *out)
 	return 0;
 }
 
+static ext2_fs_t *ext2_all;
+static spinlock_t ext2_all_spin;
+
+/* chmod, chown and utimes of a FIFO, device node or socket on ext2. Their priv
+ * is the pipe's or the driver's, so the change reached only this in-core copy
+ * and was gone at the next lookup: Fjord's control socket, chmod'ed 0666 on an
+ * ext2 test root, read back 0755 (Linux writes it to the inode). The disk inode
+ * is found by number on the filesystem the copy was made from (i_sb), if that
+ * is still mounted. */
+static int ext2_node_setattr(vfs_inode_t *vi, const vfs_iattr_t *a)
+{
+	int r = vfs_iattr_apply(vi, a);
+	if (r || !(a->valid & (ATTR_MODE | ATTR_UID | ATTR_GID | ATTR_ATIME | ATTR_MTIME | ATTR_CTIME)))
+		return r;
+	ext2_fs_t *fs = vi->i_sb;
+	int live = 0;
+	uint64_t f = spin_lock_irq(&ext2_all_spin);
+	for (ext2_fs_t *x = ext2_all; x; x = x->next) if (x == fs) live = 1;
+	spin_unlock_irq(&ext2_all_spin, f);
+	if (!fs || !live || fs->rdonly) return fs && live ? -EROFS : 0;
+	mutex_lock(&fs->lock);
+	ext2_inode_priv_t *p = iget(fs, (uint32_t)vi->ino);
+	if (!p || p->dead || !p->raw.i_links_count) { mutex_unlock(&fs->lock); return -ENOENT; }
+	ext2_inode_t *in = &p->raw;
+	int ns = has_nsec(fs, in);
+	if (a->valid & ATTR_MODE) in->i_mode = (uint16_t)((in->i_mode & 0xF000) | (vi->mode & 0xFFF));
+	if (a->valid & ATTR_UID)  ino_set_uid(in, vi->uid);
+	if (a->valid & ATTR_GID)  ino_set_gid(in, vi->gid);
+	if (a->valid & ATTR_ATIME) { in->i_atime = (uint32_t)vi->atime; if (ns) in->i_atime_extra = vi->atime_nsec << 2; }
+	if (a->valid & ATTR_MTIME) { in->i_mtime = (uint32_t)vi->mtime; if (ns) in->i_mtime_extra = vi->mtime_nsec << 2; }
+	if (a->valid & ATTR_CTIME) { in->i_ctime = (uint32_t)vi->ctime; if (ns) in->i_ctime_extra = vi->ctime_nsec << 2; }
+	r = ino_write(fs, p) ? -5 : 0;
+	mutex_unlock(&fs->lock);
+	return r;
+}
+
 static vfs_iops_t ext2_fifo_iops = {
 	.stat = ext2_fifo_stat,
+	.setattr = ext2_node_setattr,
 };
 
 static int ext2_dev_stat(vfs_inode_t *vi, vfs_stat_t *out)
@@ -2861,6 +2900,7 @@ static int ext2_dev_stat(vfs_inode_t *vi, vfs_stat_t *out)
 
 static vfs_iops_t ext2_dev_iops = {
 	.stat = ext2_dev_stat,
+	.setattr = ext2_node_setattr,
 };
 
 static int ext2_readlink(vfs_inode_t *vi, char *buf, size_t bufsize)
