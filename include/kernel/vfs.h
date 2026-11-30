@@ -70,6 +70,9 @@
 #ifndef O_ASYNC
 #define O_ASYNC     0x2000     /* FASYNC: SIGIO when I/O is possible */
 #endif
+#ifndef O_NOATIME
+#define O_NOATIME   0x40000    /* 01000000: the same on x86, arm, riscv and mips */
+#endif
 #ifndef O_PATH
 #define O_PATH      0x200000   /* 010000000: names a file, opens nothing (same on every Linux ABI) */
 #endif

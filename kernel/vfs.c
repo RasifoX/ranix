@@ -2859,6 +2859,20 @@ static vfs_inode_t *opath_link(const char *path, int flags)
  * again, once); else -errno. */
 static mode_t prepare_mode(const vfs_inode_t *dir, mode_t mode, mode_t umask);   /* below */
 
+/* vfs_open: what refuses a found inode before a file is made for it */
+static int open_refused(vfs_inode_t *inode, int flags, unsigned long mflags, int opath)
+{
+	if (!inode) return -EIO;
+	if (inode->iops == &snapshot_iops) return -ENXIO;   /* names no file to open */
+	/* O_NOATIME: the file's owner or CAP_FOWNER only, as Linux (LTP open02) */
+	if (!opath && (flags & O_NOATIME) && !fs_owner_or_capable(inode->uid, inode->gid)) return -EPERM;
+	if (!opath && (mflags & MS_NODEV) && (S_ISCHR(inode->mode) || S_ISBLK(inode->mode)))
+		return -EACCES;
+	if ((flags & O_DIRECTORY) && !S_ISDIR(inode->mode)) return -ENOTDIR;
+	if (!opath && !inode->fops && !S_ISDIR(inode->mode)) return -ENXIO;
+	return 0;
+}
+
 static int open_create(const char *path, uid_t uid, gid_t gid, mode_t umask, mode_t mode,
                        char *rp, int raced, vfs_dentry_t **dp, vfs_inode_t **inp)
 {
@@ -2961,6 +2975,10 @@ again:;
 		 * follows the magic link to the open file and creates nothing. The
 		 * caller (sys_open's reopen on ENOENT) opens it, with its own checks */
 		if (!(flags & O_EXCL) && last_is_fdlink(path)) return -ENOENT;
+		/* the last name is a link the walk gave up on as a loop: O_CREAT without
+		 * O_EXCL follows it, so ELOOP, not the EEXIST creating the name gives
+		 * (LTP creat06) */
+		if (!(flags & O_EXCL) && task_current()->walk_err == ELOOP) return -ELOOP;
 
 		int cr = open_create(path, uid, gid, umask, mode, rp, raced, &d, &inode);
 		if (cr == 1) { raced = 1; goto again; }
@@ -2999,12 +3017,7 @@ again:;
 	}
 checked:
 
-	if (!inode) return -EIO;
-	if (inode->iops == &snapshot_iops) return -ENXIO;   /* names no file to open */
-	if (!opath && (mflags & MS_NODEV) && (S_ISCHR(inode->mode) || S_ISBLK(inode->mode)))
-		return -EACCES;
-	if ((flags & O_DIRECTORY) && !S_ISDIR(inode->mode)) return -ENOTDIR;
-	if (!opath && !inode->fops && !S_ISDIR(inode->mode)) return -ENXIO;
+	{ int rf = open_refused(inode, flags, mflags, opath); if (rf) return rf; }
 make_file:;
 
 	vfs_file_t *f = kmalloc(sizeof(*f));
