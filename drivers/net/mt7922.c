@@ -42,6 +42,8 @@
 #include <kernel/mm/buddy.h>
 #include <kernel/mm/heap.h>
 #include <kernel/lib/string.h>
+#include <kernel/proc.h>
+#include <kernel/time.h>
 #include <asm/mmu.h>
 #include <asm/io.h>
 #include "mt7922_hw.h"
@@ -71,6 +73,21 @@ static struct {
 } g;
 
 static void mt_udelay(uint32_t us) { while (us--) (void)inb(0x80); }   /* ~1 us per read, as rtw8723.c */
+
+/* The firmware load's waits: asleep, so the CPU serves the rest of the machine
+ * meanwhile. A pending signal ends a sleep at once: the rest of that wait spins. */
+static void mt_msleep(uint32_t ms)
+{
+    uint64_t end = mono_ns() + (uint64_t)ms * 1000000ULL;
+    while (mono_ns() < end) {
+        if (task_has_actionable_signal()) {
+            uint64_t left_us = (end - mono_ns()) / 1000ULL;
+            mt_udelay((uint32_t)left_us);
+            return;
+        }
+        task_sleep_until_ns(end);
+    }
+}
 
 static uint32_t bus_rd(mt_bus_t *b, uint32_t off)
 {
@@ -206,7 +223,12 @@ static int mt_load(void)
     uint16_t cmd = pci_read16(g.bus, g.dev, g.fn, PCI_COMMAND);
     pci_write16(g.bus, g.dev, g.fn, PCI_COMMAND, (uint16_t)(cmd | PCI_CMD_MEM));
     g.mcu.b = &g.b;
+    kprintf(KERN_INFO "mt7922: firmware load starts (%zu + %zu bytes)\n", pl, rl);   /* a load that never ends shows */
+    uint64_t t0 = mono_ns();
+    g.b.msleep = mt_msleep;   /* a write: this task may sleep */
     int st = mt_dma_start(&g.mcu, mt_dma_alloc) ? g.mcu.stage : mt_fw_boot(&g.mcu, patch, pl, ram, rl);
+    g.b.msleep = 0;
+    kprintf(KERN_INFO "mt7922: firmware load took %llu ms\n", (unsigned long long)((mono_ns() - t0) / 1000000ULL));
     kfree(patch);
     kfree(ram);
     const uint8_t *m = g.mcu.mac;

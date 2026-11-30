@@ -110,7 +110,15 @@
 #define NIC_CAP_MAC_ADDR               7
 #define FW_CHUNK                       4096
 
-static void mdelay(mt_bus_t *b, uint32_t ms) { while (ms--) b->udelay(1000); }
+/* Waits for the card sleep when the caller can: the firmware load waited on
+ * every chunk and event by spinning (udelay = port reads), up to seconds with
+ * the CPU never given away when the card did not answer; on the Nitro the
+ * mouse stuttered and the machine froze while the load never finished. */
+static void mdelay(mt_bus_t *b, uint32_t ms)
+{
+    if (b->msleep) { b->msleep(ms); return; }
+    while (ms--) b->udelay(1000);
+}
 
 static void put32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
 static uint32_t get32(const uint8_t *p) { return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }

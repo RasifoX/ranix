@@ -295,7 +295,7 @@ static void wr(mt_bus_t *b, uint32_t off, uint32_t v)
 static void udelay(uint32_t us) { c.now_us += us; }
 static void wmb(void) {}
 static void master(mt_bus_t *b) { (void)b; c.mastered = 1; dma_check(); }
-static mt_bus_t bus = { rd, wr, udelay, 0, wmb, master };
+static mt_bus_t bus = { rd, wr, udelay, 0, wmb, master, 0 };
 
 /* ---- firmware images ---- */
 
@@ -475,10 +475,33 @@ static int t_real(const char *dir)
     return 1;
 }
 
+/* The kernel gives the firmware load a sleeping wait (msleep): every wait of the
+ * load goes through it, so the CPU is given away, and the boot is the same.
+ * The load spun in udelay for seconds when the card did not answer (Nitro). */
+static unsigned sleeps;
+static void msleep_model(uint32_t ms) { sleeps++; c.now_us += (uint64_t)ms * 1000; }
+
+static void t_sleep(void)
+{
+    static mt_mcu_t m;
+    size_t pl, rl;
+    uint8_t *patch = mk_patch(&pl, 10000), *ram = mk_ram(&rl);
+    card_reset(); fresh(&m);
+    bus.msleep = msleep_model;
+    sleeps = 0;
+    int ok = mt_dma_start(&m, dalloc) == 0;
+    int st = ok ? mt_fw_boot(&m, patch, pl, ram, rl) : -1;
+    bus.msleep = 0;
+    CHECK(ok && st == MT_FW_ST_UP, "boot with sleeping waits: stage %d", st);
+    CHECK(sleeps > 0, "no wait went through msleep");
+    free(patch); free(ram);
+}
+
 int main(int argc, char **argv)
 {
     arena = malloc(ARENA);
     t_boot();
+    t_sleep();
     t_leftovers();
     t_patch_present();
     t_failures();

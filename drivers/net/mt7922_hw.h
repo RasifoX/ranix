@@ -20,6 +20,9 @@ typedef struct mt_bus {
     void     *priv;
     void     (*wmb)(void);                                    /* order descriptor writes before a kick */
     void     (*master)(struct mt_bus *b);   /* PCI bus mastering on: the card may reach memory from here */
+    /* A millisecond wait that gives the CPU away; NULL: udelay spins. Set only
+     * where the caller may sleep (the firmware load, in a write) */
+    void     (*msleep)(uint32_t ms);
 } mt_bus_t;
 
 /* Chip addresses (as in mt76's mt792x_regs.h and mt7921/regs.h). */
