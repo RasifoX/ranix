@@ -116,6 +116,16 @@ _Static_assert(ARCH_USER_STACK_TOP < ARCH_USER_VA_END && HUGE1G_VA_BASE < ARCH_U
 	 * fault in a fresh zero page; the anon case maps with the VMA's recorded
 	 * permissions so a read-only region stays read-only. A VMA without VMA_READ
 	 * (PROT_NONE) is not a candidate — leave ret=-1 for SIGSEGV. */
+/* May a fault map this region at all? PROT_WRITE and PROT_EXEC pages are
+ * readable too, as on Linux (x86 has no write-only page, and Linux's
+ * protection_map makes a write-only mapping readable on every arch): only
+ * PROT_NONE refuses. LTP mmap21 maps a file PROT_WRITE, MAP_SHARED and writes
+ * it; Ranix sent SIGSEGV. /proc/PID/maps still shows the -w- asked for. */
+static inline int vma_mappable(const vma_t *v)
+{
+	return (v->flags & (VMA_READ | VMA_WRITE | VMA_EXEC)) != 0;
+}
+
 /* Below the stack's first window: may the stack grow down to vaddr? Up to
  * RLIMIT_STACK (8 MB before one is set), and only into free space: no mapping
  * within STACK_GUARD_GAP under it, as Linux keeps its stack_guard_gap. Asked
@@ -143,7 +153,7 @@ static inline int fault_not_present(process_t *p, uint64_t vaddr, int may_kill)
 	} else {
 		for (vma_t *v = p->vm->vmas; v; v = v->next) {
 			if (vaddr < v->vaddr || vaddr >= v->vaddr + v->size) continue;
-			if (!(v->flags & VMA_ANON) || !(v->flags & VMA_READ)) break;
+			if (!(v->flags & VMA_ANON) || !vma_mappable(v)) break;
 			mf = VM_USER | VM_READ;
 			if (v->flags & VMA_WRITE) mf |= VM_WRITE;
 			if (v->flags & VMA_EXEC)  mf |= VM_EXEC;
@@ -234,7 +244,7 @@ static int fault_swapped(process_t *p, uint64_t vaddr, uint64_t e, int is_write,
 {
 	int readable = may_sleep;
 	for (vma_t *v = p->vm->vmas; v; v = v->next)
-		if (vaddr >= v->vaddr && vaddr < v->vaddr + v->size) { readable &= (v->flags & VMA_READ) != 0; break; }
+		if (vaddr >= v->vaddr && vaddr < v->vaddr + v->size) { readable &= vma_mappable(v); break; }
 	spin_unlock_irq(&p->vm->fault_lock, lf);
 	if (!readable) return -1;
 	int r = swap_fault(p->vm, vaddr, e, is_write);
@@ -279,7 +289,7 @@ static uint64_t file_read_page(vfs_file_t *f, uint64_t off, uint64_t uva)
 static int fault_file(vm_space_t *vs, vma_t *v, uint64_t vaddr, int is_write, uint64_t lf, int may_sleep)
 {
 	uint64_t page = vaddr & ~(uint64_t)(PAGE_SIZE - 1);
-	if (!may_sleep || !(v->flags & VMA_READ) || (is_write && !(v->flags & VMA_WRITE))) {
+	if (!may_sleep || !vma_mappable(v) || (is_write && !(v->flags & VMA_WRITE))) {
 		spin_unlock_irq(&vs->fault_lock, lf);
 		return -1;
 	}
