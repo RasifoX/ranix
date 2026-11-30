@@ -802,6 +802,7 @@ check "c-ext2rw-4k"       "OK"                 "$(timeout 40 /bin/test_ext2rw /m
 check "c-lockfair"        "OK"                 "$(timeout 30 /bin/test_lockfair /mnt2 2>&1 | tail -1)"
 check "c-fsyncscope"      "OK"                 "$(timeout 30 /bin/test_fsyncscope /mnt2 2>&1 | tail -1)"
 check "c-linksym"         "OK"                 "$(timeout 30 /bin/test_linksym /tmp /mnt2 2>&1 | tail -1)"
+check "c-unixdgramreply"   "OK"                 "$(timeout 30 /bin/test_unixdgramreply /mnt2 2>&1 | tail -1)"
 check "c-unixdgram"        "OK"                 "$(timeout 30 /bin/test_unixdgram /mnt2 2>&1 | tail -1)"
 check "c-bindlocal"        "OK"                 "$(timeout 30 /bin/test_bindlocal 2>&1 | tail -1)"
 check "c-sockerr"          "OK"                 "$(timeout 30 /bin/test_sockerr 2>&1 | tail -1)"

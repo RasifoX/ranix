@@ -242,6 +242,10 @@ int unix_send_to(socket_t *s, socket_t *peer, const void *data, uint16_t len)
     memcpy(skb->data, data, len);
     skb->len = len;
     unix_skb_cred(skb);
+    if (whole && s->unix_path_len > 0 && s->unix_path_len <= (int)sizeof(skb->unix_src)) {   /* recvfrom's name */
+        memcpy(skb->unix_src, s->unix_path, (size_t)s->unix_path_len);
+        skb->unix_src_len = (uint8_t)s->unix_path_len;
+    }
     void *cg = cgroup_current();
     if (cgroup_charge_to(cg, SKB_TRUESIZE(skb), sock_stream_room(peer)) != 0) {
         skb_free(skb);

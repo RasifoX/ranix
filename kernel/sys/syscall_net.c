@@ -36,6 +36,10 @@ static void in6_set_v4mapped(in6_addr_t *a, uint32_t v4)
 
 static int sock_at_eof(const socket_t *s)
 {
+    /* a plain datagram socket has no end, as Linux: one that sends by name never
+     * had a peer, and a pair's survivor waits as Linux's does (LTP bind05 read
+     * 0 at once); only shutdown ends it. Streams and seqpacket end with the peer. */
+    if (s->domain == AF_UNIX && s->type == SOCK_DGRAM && !s->unix_seqpacket) return s->unix_rd_eof;
     if (s->domain == AF_UNIX) return s->unix_peer == NULL || s->unix_rd_eof;
     return s->type == SOCK_STREAM &&
            (s->rd_shut || s->tcp_state == TCP_CLOSE_WAIT || s->tcp_state == TCP_CLOSED ||
@@ -1978,6 +1982,15 @@ static void recv_dgram_name(socket_t *s, skb_t *skb, void *uaddr, uint32_t *klen
 {
     if (!klen) {
         /* no name wanted */
+    } else if (uaddr && s->domain == AF_UNIX) {
+        /* the sender's bound name, as Linux: a server answers by sendto() to it
+         * (LTP bind05); an unbound sender gives no name, length 0 */
+        if (!skb->unix_src_len) { *klen = 0; return; }
+        sockaddr_un_t su;
+        memset(&su, 0, sizeof(su));
+        su.sun_family = AF_UNIX;
+        memcpy(su.sun_path, skb->unix_src, skb->unix_src_len);
+        sock_name_put(uaddr, &su, (uint32_t)(sizeof(su.sun_family) + skb->unix_src_len), klen);
     } else if (uaddr && s->domain == AF_PACKET) {
         sockaddr_ll_t a;
         memset(&a, 0, sizeof(a));

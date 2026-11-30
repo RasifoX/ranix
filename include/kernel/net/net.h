@@ -57,6 +57,9 @@ typedef struct skb {
     /* AF_UNIX sender, for SCM_CREDENTIALS when the receiver set SO_PASSCRED */
     int32_t     cred_pid;
     uint32_t    cred_uid, cred_gid;
+    /* AF_UNIX datagram: the sender's bound name, for recvfrom (0: unbound) */
+    uint8_t     unix_src_len;
+    char        unix_src[108];
     /* AF_PACKET: what recvfrom's sockaddr_ll says about the frame */
     uint16_t    ll_proto;       /* ethertype, network order */
     uint8_t     ll_pkttype;     /* PACKET_HOST, _BROADCAST, _MULTICAST, _OTHERHOST */
