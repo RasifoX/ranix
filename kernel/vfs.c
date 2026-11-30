@@ -3200,6 +3200,19 @@ static int lease_break_inner(vfs_inode_t *in, int for_write, int nonblock)
 	}
 }
 
+gid_t vfs_new_inode_gid(mode_t dmode, gid_t dgid, mode_t *mode)
+{
+	process_t *p = task_current();
+	if (!(dmode & S_ISGID)) return task_fsgid(p);
+	if (S_ISDIR(*mode)) { *mode |= S_ISGID; return dgid; }
+	if ((*mode & (S_ISGID | 0010)) == (S_ISGID | 0010)) {
+		fs_cred_t c;
+		fs_cred_task(p, &c);
+		if (!fs_in_group(&c, dgid) && !capable_task(p, CAP_FSETID)) *mode &= ~(mode_t)S_ISGID;
+	}
+	return dgid;
+}
+
 /* ── flock(2): BSD whole-file advisory locks, tied to the open file ──
  * LOCK_SH=1 LOCK_EX=2 LOCK_NB=4 LOCK_UN=8. The lock follows the open file
  * description (shared by dup/fork), released when the file is finally closed. */

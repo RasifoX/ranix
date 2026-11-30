@@ -2327,12 +2327,14 @@ static ext2_inode_priv_t *ino_new(ext2_fs_t *fs, ext2_inode_priv_t *dp, uint16_t
 	if (!ino) return NULL;
 	ext2_inode_priv_t *p = iget(fs, ino);
 	if (!p) { free_inode(fs, ino, S_ISDIR(mode)); return NULL; }
+	mode_t m = mode;
+	gid_t gid = vfs_new_inode_gid(dp->raw.i_mode, ino_gid(&dp->raw), &m);   /* a setgid dir's group */
 	memset(&p->raw, 0, sizeof(p->raw));
-	p->raw.i_mode        = mode;
+	p->raw.i_mode        = (uint16_t)m;
 	p->raw.i_links_count = links;
 	process_t *t = task_current();
 	ino_set_uid(&p->raw, task_fsuid(t));
-	ino_set_gid(&p->raw, task_fsgid(t));
+	ino_set_gid(&p->raw, gid);
 	if (fs->inode_size >= sizeof(ext2_inode_t)) p->raw.i_extra_isize = 32;
 	ino_stamp(fs, &p->raw, NULL, 1);
 	p->raw.i_atime = p->raw.i_mtime;

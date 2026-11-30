@@ -802,6 +802,7 @@ check "c-ext2rw-4k"       "OK"                 "$(timeout 40 /bin/test_ext2rw /m
 check "c-lockfair"        "OK"                 "$(timeout 30 /bin/test_lockfair /mnt2 2>&1 | tail -1)"
 check "c-fsyncscope"      "OK"                 "$(timeout 30 /bin/test_fsyncscope /mnt2 2>&1 | tail -1)"
 check "c-linksym"         "OK"                 "$(timeout 30 /bin/test_linksym /tmp /mnt2 2>&1 | tail -1)"
+check "c-setgiddir"        "OK"                 "$(timeout 30 /bin/test_setgiddir /mnt2 /tmp / 2>&1 | tail -1)"
 check "c-lease"            "OK"                 "$(timeout 60 /bin/test_lease /mnt2 2>&1 | tail -1)"
 check "c-emptypathattr"    "OK"                 "$(timeout 30 /bin/test_emptypathattr /mnt2 2>&1 | tail -1)"
 check "c-mremapfixed"     "OK"                 "$(timeout 30 /bin/test_mremapfixed /mnt2 2>&1 | tail -1)"

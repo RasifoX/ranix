@@ -445,6 +445,11 @@ int        vfs_close(int fd);
 void       vfs_file_put(vfs_file_t *f);
 int        vfs_flock_try(vfs_file_t *f, int cmd);   /* cmd: 1=LOCK_SH 2=LOCK_EX */
 void       vfs_flock_release(vfs_file_t *f);
+/* The group a new inode in a directory (mode dmode, group dgid) gets, as Linux's
+ * inode_init_owner + mode_strip_sgid; *mode may gain S_ISGID (a directory in a
+ * setgid one) or lose it (a group-executable file whose group the creator is
+ * not in, without CAP_FSETID). dmode 0: no directory (a filesystem's root). */
+gid_t      vfs_new_inode_gid(mode_t dmode, gid_t dgid, mode_t *mode);
 /* File leases (fcntl F_SETLEASE): types are F_RDLCK 0, F_WRLCK 1, F_UNLCK 2. */
 extern int vfs_lease_break_time;                 /* /proc/sys/fs/lease-break-time, seconds */
 long       vfs_lease_set(vfs_file_t *f, int type);

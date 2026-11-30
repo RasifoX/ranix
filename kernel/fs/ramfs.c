@@ -65,8 +65,9 @@ static spinlock_t  ino_lock   = SPINLOCK_INIT;
 static spinlock_t  dir_lock   = SPINLOCK_INIT;
 static vfs_iops_t  ramfs_iops;   /* forward declaration */
 
-static vfs_inode_t *ramfs_inode_alloc(mode_t mode)
+static vfs_inode_t *ramfs_inode_alloc(const vfs_inode_t *dir, mode_t mode)
 {
+	gid_t gid = vfs_new_inode_gid(dir ? dir->mode : 0, dir ? dir->gid : 0, &mode);   /* a setgid dir's group */
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
@@ -79,7 +80,7 @@ static vfs_inode_t *ramfs_inode_alloc(mode_t mode)
 	in->cached   = 1;   /* fs-owned: freed via unlink/evict, never by the VFS transient-free path */
 	process_t *p = task_current();
 	in->uid = task_fsuid(p);
-	in->gid = task_fsgid(p);
+	in->gid = gid;
 	int64_t s, ns; ranix_walltime(&s, &ns);
 	in->atime = in->mtime = in->ctime = s;
 	in->atime_nsec = in->mtime_nsec = in->ctime_nsec = (uint32_t)ns;
@@ -122,7 +123,7 @@ static int ramfs_create_locked(vfs_inode_t *dir, const char *name, mode_t mode)
 	for (ramfs_entry_t *e = rd->entries; e; e = e->next)
 		if (strcmp(e->name, name) == 0) return -EEXIST;
 
-	vfs_inode_t *in = ramfs_inode_alloc(mode | S_IFREG);
+	vfs_inode_t *in = ramfs_inode_alloc(dir, mode | S_IFREG);
 	if (!in) return -1;
 
 	pagefile_t *pf = pagefile_new(&ramfs_limit, NULL);
@@ -152,7 +153,7 @@ static int ramfs_mknod_locked(vfs_inode_t *dir, const char *name, mode_t mode, d
 		return -1; /* unsupported node type */
 	for (ramfs_entry_t *e = rd->entries; e; e = e->next)
 		if (strcmp(e->name, name) == 0) return -EEXIST;
-	vfs_inode_t *in = ramfs_inode_alloc(mode);
+	vfs_inode_t *in = ramfs_inode_alloc(dir, mode);
 	if (!in) return -1;
 	in->iops = &ramfs_iops;
 	if (type == S_IFIFO) {
@@ -179,7 +180,7 @@ static int ramfs_mkdir_locked(vfs_inode_t *dir, const char *name, mode_t mode)
 	for (ramfs_entry_t *e = rd->entries; e; e = e->next)
 		if (strcmp(e->name, name) == 0) return -1;
 
-	vfs_inode_t *in = ramfs_inode_alloc(mode | S_IFDIR);
+	vfs_inode_t *in = ramfs_inode_alloc(dir, mode | S_IFDIR);
 	if (!in) return -1;
 
 	ramfs_dir_t *nrd = kmalloc(sizeof(*nrd));
@@ -358,7 +359,7 @@ static int ramfs_symlink_locked(vfs_inode_t *dir, const char *name, const char *
 	for (ramfs_entry_t *e = rd->entries; e; e = e->next)
 		if (strcmp(e->name, name) == 0) return -1;
 
-	vfs_inode_t *in = ramfs_inode_alloc(S_IFLNK | 0777);
+	vfs_inode_t *in = ramfs_inode_alloc(dir, S_IFLNK | 0777);
 	if (!in) return -1;
 
 	int tlen = 0; while (target[tlen]) tlen++;
@@ -473,7 +474,7 @@ int ramfs_mount(vfs_mount_t *mnt, void *data)
 {
 	(void)data;
 
-	vfs_inode_t *root_inode = ramfs_inode_alloc(S_IFDIR | 0755);
+	vfs_inode_t *root_inode = ramfs_inode_alloc(NULL, S_IFDIR | 0755);
 	if (!root_inode) return -1;
 
 	ramfs_dir_t *rd = kmalloc(sizeof(*rd));
@@ -499,7 +500,7 @@ void ramfs_register(void)
 
 vfs_inode_t *ramfs_create_anon(void)
 {
-	vfs_inode_t *in = ramfs_inode_alloc(S_IFREG | 0600);
+	vfs_inode_t *in = ramfs_inode_alloc(NULL, S_IFREG | 0600);
 	if (!in) return NULL;
 	pagefile_t *pf = pagefile_new(&ramfs_limit, NULL);
 	if (!pf) { kfree(in); return NULL; }

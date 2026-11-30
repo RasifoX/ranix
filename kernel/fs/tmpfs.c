@@ -103,8 +103,9 @@ static void sb_uncharge_inode(tmpfs_sb_t *sb)
 	spin_unlock_irq(&sb->lock, f);
 }
 
-static vfs_inode_t *tmpfs_inode_alloc(tmpfs_sb_t *sb, mode_t mode)
+static vfs_inode_t *tmpfs_inode_alloc(tmpfs_sb_t *sb, const vfs_inode_t *dir, mode_t mode)
 {
+	gid_t gid = vfs_new_inode_gid(dir ? dir->mode : 0, dir ? dir->gid : 0, &mode);   /* a setgid dir's group */
 	if (sb_charge_inode(sb) != 0) return NULL;
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) { sb_uncharge_inode(sb); return NULL; }
@@ -119,7 +120,7 @@ static vfs_inode_t *tmpfs_inode_alloc(tmpfs_sb_t *sb, mode_t mode)
 	in->i_sb     = sb;
 	process_t *p = task_current();
 	in->uid = task_fsuid(p);
-	in->gid = task_fsgid(p);
+	in->gid = gid;
 	int64_t s, ns; ranix_walltime(&s, &ns);
 	in->atime = in->mtime = in->ctime = s;
 	in->atime_nsec = in->mtime_nsec = in->ctime_nsec = (uint32_t)ns;
@@ -190,7 +191,7 @@ static int tmpfs_create_locked(vfs_inode_t *dir, const char *name, mode_t mode)
 	for (tmpfs_entry_t *e = rd->entries; e; e = e->next)
 		if (strcmp(e->name, name) == 0) return -EEXIST;
 
-	vfs_inode_t *in = tmpfs_inode_alloc(dir->i_sb, mode | S_IFREG);
+	vfs_inode_t *in = tmpfs_inode_alloc(dir->i_sb, dir, mode | S_IFREG);
 	if (!in) return -ENOSPC;   /* out of inodes */
 	pagefile_t *pf = pagefile_new(&sb_limit, dir->i_sb);
 	if (!pf) { sb_uncharge_inode(dir->i_sb); kfree(in); return -ENOMEM; }
@@ -212,7 +213,7 @@ static int tmpfs_mknod_locked(vfs_inode_t *dir, const char *name, mode_t mode, d
 	if (type != S_IFIFO && type != S_IFCHR && type != S_IFBLK && type != 0140000) return -1;
 	for (tmpfs_entry_t *e = rd->entries; e; e = e->next)
 		if (strcmp(e->name, name) == 0) return -EEXIST;
-	vfs_inode_t *in = tmpfs_inode_alloc(dir->i_sb, mode);
+	vfs_inode_t *in = tmpfs_inode_alloc(dir->i_sb, dir, mode);
 	if (!in) return -ENOSPC;
 	in->iops = &tmpfs_iops;
 	if (type == S_IFIFO) {
@@ -235,7 +236,7 @@ static int tmpfs_mkdir_locked(vfs_inode_t *dir, const char *name, mode_t mode)
 	for (tmpfs_entry_t *e = rd->entries; e; e = e->next)
 		if (strcmp(e->name, name) == 0) return -EEXIST;
 
-	vfs_inode_t *in = tmpfs_inode_alloc(dir->i_sb, mode | S_IFDIR);
+	vfs_inode_t *in = tmpfs_inode_alloc(dir->i_sb, dir, mode | S_IFDIR);
 	if (!in) return -ENOSPC;
 	tmpfs_dir_t *nrd = kmalloc(sizeof(*nrd));
 	if (!nrd) { sb_uncharge_inode(dir->i_sb); kfree(in); return -ENOMEM; }
@@ -385,7 +386,7 @@ static int tmpfs_symlink_locked(vfs_inode_t *dir, const char *name, const char *
 	for (tmpfs_entry_t *e = rd->entries; e; e = e->next)
 		if (strcmp(e->name, name) == 0) return -EEXIST;
 
-	vfs_inode_t *in = tmpfs_inode_alloc(dir->i_sb, S_IFLNK | 0777);
+	vfs_inode_t *in = tmpfs_inode_alloc(dir->i_sb, dir, S_IFLNK | 0777);
 	if (!in) return -ENOSPC;
 	int tlen = 0; while (target[tlen]) tlen++;
 	char *t = kmalloc(tlen + 1);
@@ -571,7 +572,7 @@ int tmpfs_mount(vfs_mount_t *mnt, void *data)
 	sb->max_inodes = sb->max_bytes / PAGE_SIZE + 16;       /* one per data page, plus headroom */
 	if (sb->max_inodes < 64) sb->max_inodes = 64;
 
-	vfs_inode_t *root_inode = tmpfs_inode_alloc(sb, S_IFDIR | parse_mode_opt((const char *)data));
+	vfs_inode_t *root_inode = tmpfs_inode_alloc(sb, NULL, S_IFDIR | parse_mode_opt((const char *)data));
 	if (!root_inode) { kfree(sb); return -1; }
 	tmpfs_dir_t *rd = kmalloc(sizeof(*rd));
 	if (!rd) { kfree(root_inode); kfree(sb); return -1; }
