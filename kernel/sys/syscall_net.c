@@ -1466,6 +1466,10 @@ static long connect_set_peer(socket_t *s, const uint8_t *ka, uint32_t addrlen, u
         sockaddr_in6_t sa6;
         memcpy(&sa6, ka, sizeof(sa6));
         s->remote_ip6  = sa6.sin6_addr;
+        {   /* "::" as a destination is this host (::1), as Linux */
+            static const uint8_t zero[16];
+            if (!memcmp(&s->remote_ip6, zero, 16)) ((uint8_t *)&s->remote_ip6)[15] = 1;
+        }
         s->remote_port = ntohs(sa6.sin6_port);
         if (s->type == SOCK_DGRAM) {
             /* getaddrinfo probes a source address this way: no route means no such
@@ -1478,6 +1482,9 @@ static long connect_set_peer(socket_t *s, const uint8_t *ka, uint32_t addrlen, u
         sockaddr_in_t sa;
         memcpy(&sa, ka, sizeof(sa));
         s->remote_ip   = ntohl(sa.sin_addr);
+        /* the wildcard as a destination is this host, as Linux (ip_route_connect):
+         * a connect to a listener's getsockname 0.0.0.0 hung (LTP connect01) */
+        if (!s->remote_ip) s->remote_ip = 0x7f000001;
         s->remote_port = ntohs(sa.sin_port);
         if (s->domain == AF_INET && s->type == SOCK_DGRAM) {
             /* the route's device names the source getsockname reports */
@@ -1783,6 +1790,7 @@ static long sendto_ipv4(socket_t *s, const void *buf, size_t len, const uint8_t 
         sockaddr_in_t sa;
         memcpy(&sa, ka, sizeof(sa));
         dst_ip   = ntohl(sa.sin_addr);
+        if (!dst_ip) dst_ip = 0x7f000001;   /* the wildcard: this host, as Linux (bind05 got EINVAL) */
         dst_port = ntohs(sa.sin_port);
     } else {
         dst_ip = s->remote_ip; dst_port = s->remote_port;
