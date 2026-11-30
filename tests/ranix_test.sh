@@ -540,6 +540,7 @@ check "c-procunits" "OK"               "$(timeout 30 /bin/test_procunits 2>&1 | 
 check "c-cstateguard" "OK"             "$(timeout 20 /bin/test_cstateguard 2>&1 | tail -1)"
 check "c-cpuinfoflags" "OK"            "$(timeout 20 /bin/test_cpuinfoflags 2>&1 | tail -1)"
 check "c-procbig" "OK"                 "$(timeout 30 /bin/test_procbig 2>&1 | tail -1)"
+check "c-pivotmounts"     "OK"                 "$(timeout 30 /bin/test_pivotmounts 2>&1 | tail -1)"
 check "c-forkrss"         "OK"                 "$(timeout 60 /bin/test_forkrss 2>&1 | tail -1)"
 check "c-profsample" "OK"              "$(timeout 60 /bin/test_profsample 2>&1 | tail -1)"
 check "c-procfdpipe" "OK"              "$(timeout 20 /bin/test_procfdpipe 2>&1 | tail -1)"

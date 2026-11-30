@@ -2095,6 +2095,32 @@ static vfs_dentry_t *my_root(void)
 	return r ? r : root_dentry;
 }
 
+/* Can the caller reach m at all? pivot_root and chroot move a task's root but
+ * leave the old tree's mounts in the table, hanging from a root it cannot walk
+ * to: after Fjord's rootsw pivoted to the disk, /proc/mounts listed /proc three
+ * times and /dev, /sys twice. Up from the mountpoint, across the mounts it
+ * hangs on, it must meet the caller's root. Caller holds vfs_lock. */
+static int mount_reachable(vfs_mount_t *m)
+{
+	vfs_dentry_t *root = my_root();
+	if (m->root == root || m->mountpoint == root) return 1;
+	if (!m->mountpoint) return root == root_dentry;    /* hangs from the boot root */
+	vfs_dentry_t *c = m->mountpoint;
+	for (int steps = 0; c && steps < 512; steps++) {
+		if (c == root) return 1;
+		vfs_mount_t *up = mount_rooted_at(c);
+		if (up) {
+			if (up->root == root) return 1;
+			if (!up->mountpoint) return root == root_dentry;
+			c = up->mountpoint;
+			continue;
+		}
+		if (!c->parent || c->parent == c) return c == root || root == root_dentry;
+		c = c->parent;
+	}
+	return 0;
+}
+
 /* The position of a directory f just opened, which the walk ended on at d */
 static struct vfs_dirpos *dirpos_new(vfs_dentry_t *d, const walk_mnts_t *ms)
 {
@@ -2192,6 +2218,7 @@ size_t vfs_proc_mounts(char *buf, size_t sz)
 	size_t pos = 0;
 	for (vfs_mount_t *m = mns->mounts; m; m = m->next) {
 		if (m->root == root_dentry && my_root() != root_dentry) continue;   /* outside this root */
+		if (!mount_reachable(m)) continue;
 		char path[256];
 		if (m->root == my_root() || (m->mountpoint && m->mountpoint == my_root())) { path[0] = '/'; path[1] = '\0'; }   /* what pivot_root made the root */
 		else if (!m->mountpoint) memcpy(path, m->mnt_path, sizeof(path));
@@ -2216,6 +2243,7 @@ size_t vfs_proc_mountinfo(char *buf, size_t sz)
 	int id = 36;
 	for (vfs_mount_t *m = mns->mounts; m; m = m->next, id++) {
 		if (m->root == root_dentry && my_root() != root_dentry) continue;   /* outside this root */
+		if (!mount_reachable(m)) continue;
 		char path[256];
 		if (m->root == my_root() || (m->mountpoint && m->mountpoint == my_root())) { path[0] = '/'; path[1] = '\0'; }   /* what pivot_root made the root */
 		else if (!m->mountpoint) memcpy(path, m->mnt_path, sizeof(path));
