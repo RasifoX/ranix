@@ -81,11 +81,26 @@ static long sys_mincore(uint64_t addr, size_t len, uint8_t *uvec)
 		uint8_t in = user_pages_mapped((void *)va, 1) ? 1 : 0;
 		if (!in) {
 			int known = 0;
+			vfs_file_t *file = NULL;
+			off_t foff = 0;
 			uint64_t f = spin_lock_irq(&vm->fault_lock);
-			for (vma_t *v = vm->vmas; v && !known; v = v->next)
+			for (vma_t *v = vm->vmas; v && !known; v = v->next) {
 				known = va >= v->vaddr && va < v->vaddr + v->size;
+				/* a file's page this mapping has not touched may be in memory
+				 * all the same: ask the file (mapped lazily since c1057) */
+				if (known && v->file && !(v->flags & VMA_ANON) && v->file->inode &&
+				    v->file->inode->fops && v->file->inode->fops->page_cached) {
+					file = v->file;
+					__atomic_add_fetch(&file->refcount, 1, __ATOMIC_SEQ_CST);
+					foff = (off_t)(v->pgoff + (va - v->vaddr));
+				}
+			}
 			spin_unlock_irq(&vm->fault_lock, f);
 			if (!known && !swap_pte_at(vm, va)) return -ENOMEM;   /* nothing mapped there */
+			if (file) {
+				in = file->inode->fops->page_cached(file, foff) ? 1 : 0;
+				fput(file);
+			}
 		}
 		if (copy_to_user(uvec + i, &in, 1) != 0) return -EFAULT;
 	}

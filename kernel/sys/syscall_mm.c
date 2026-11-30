@@ -941,6 +941,23 @@ static uint32_t anon_vma_at(process_t *p, uint64_t va, uint64_t *end)
 	return r;
 }
 
+/* Is va in a file-backed mapping (not PROT_NONE)? mlock faults those pages in
+ * through the ordinary fault path: mapped lazily since c1057, a locked file
+ * range was never read, and mincore said its pages were not in memory (LTP
+ * mincore02, which passed before). */
+static int file_vma_at(process_t *p, uint64_t va)
+{
+	int r = 0;
+	uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
+	for (vma_t *v = p->vm->vmas; v; v = v->next) {
+		if (va < v->vaddr || va >= v->vaddr + v->size) continue;
+		r = v->file && !(v->flags & VMA_ANON) && (v->flags & (VMA_READ | VMA_WRITE | VMA_EXEC));
+		break;
+	}
+	spin_unlock_irq(&p->vm->fault_lock, cf);
+	return r;
+}
+
 /* Last page before the next VMA above va, for a caller's va += PAGE_SIZE: a range
  * of empty address space must not be walked page by page. No VMA above: stops
  * the caller by landing past every user address. */
@@ -966,6 +983,10 @@ static void mm_prefault(process_t *p, uint64_t addr, size_t len)
 	uint64_t end   = (addr + len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
 	for (uint64_t va = start; va < end; va += PAGE_SIZE) {
 		uint32_t vfl = anon_vma_at(p, va, NULL);
+		if (!vfl && file_vma_at(p, va)) {   /* a file's page: the fault path reads it */
+			if (!arch_vm_get_paddr(p->vm->root, va)) vm_handle_fault_irq(va, 0, 1);
+			continue;
+		}
 		if (!vfl) { va = vma_next_after(p, va); continue; }
 		if (!(vfl & VMA_READ)) continue;
 		if (arch_vm_get_paddr(p->vm->root, va)) continue;

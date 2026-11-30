@@ -802,6 +802,7 @@ check "c-ext2rw-4k"       "OK"                 "$(timeout 40 /bin/test_ext2rw /m
 check "c-lockfair"        "OK"                 "$(timeout 30 /bin/test_lockfair /mnt2 2>&1 | tail -1)"
 check "c-fsyncscope"      "OK"                 "$(timeout 30 /bin/test_fsyncscope /mnt2 2>&1 | tail -1)"
 check "c-linksym"         "OK"                 "$(timeout 30 /bin/test_linksym /tmp /mnt2 2>&1 | tail -1)"
+check "c-mincorefile"     "OK"                 "$(timeout 30 /bin/test_mincorefile /mnt2 2>&1 | tail -1)"
 check "c-wronlymap"       "OK"                 "$(timeout 30 /bin/test_wronlymap /mnt2 2>&1 | tail -1)"
 check "c-nodeattr"        "OK"                 "$(timeout 30 /bin/test_nodeattr /mnt2 /dev/nvme0n1 /mnt2 2>&1 | tail -1)"
 # one cached entry per name: a name made and removed while others look it up is

@@ -1911,6 +1911,26 @@ static ssize_t ext2_write(vfs_file_t *f, const void *buf, size_t len)
  * cached block itself, so every process mapping a library shares it, a private
  * mapping copying only what it writes. A hole or the space past EOF reads as
  * zeros, from a page of the mapping's own. */
+/* mincore: the page's block is in the cache and valid. Like Linux's page cache
+ * lookup, from any process: a page another one faulted in (LTP mincore04) is
+ * in memory for this one too. Block map lookups may read metadata, never data.
+ * A hole inside the file counts as in memory: it reads as zeros with no I/O,
+ * which is what mincore is asked for (Linux says so once a reader touched it;
+ * Ranix keeps no zero page per hole to tell). */
+static int ext2_page_cached(vfs_file_t *f, off_t off)
+{
+	ext2_inode_priv_t *priv = f->inode->priv;
+	ext2_fs_t *fs = priv->fs;
+	if (off < 0 || fs->block_size != PAGE_SIZE || (uint64_t)off >= ino_size(&priv->raw)) return 0;
+	uint64_t phys = inode_map_block(fs, &priv->raw, (uint32_t)((uint64_t)off / PAGE_SIZE));
+	if (!phys) return 1;
+	uint64_t fl = spin_lock_irq(&fs->cache_lock);
+	bc_ent_t *e = bc_find(fs, phys);
+	int r = e && e->valid;
+	spin_unlock_irq(&fs->cache_lock, fl);
+	return r;
+}
+
 static uint64_t ext2_mmap_page(vfs_file_t *f, off_t off, int shared_write)
 {
 	ext2_inode_priv_t *priv = f->inode->priv;
@@ -2744,6 +2764,7 @@ static vfs_fops_t ext2_fops_paged = {
 	.write = ext2_write,
 	.seek  = ext2_seek,
 	.mmap_page = ext2_mmap_page,
+	.page_cached = ext2_page_cached,
 	.bmap  = ext2_bmap,
 };
 

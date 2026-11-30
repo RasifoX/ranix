@@ -208,6 +208,9 @@ typedef struct {
      * private maps alike; a private one is mapped read-only and copied on write.
      * shared_write: stores through the mapping must reach the file. */
     uint64_t (*mmap_page)(struct vfs_file *file, off_t off, int shared_write);
+    /* Is the page of the file at off in memory now (mincore on a mapping that has
+     * not touched it)? Never reads; NULL: say no. */
+    int (*page_cached)(struct vfs_file *file, off_t off);
     /* Swap on a file (kernel/mm/swapon.c): the 512-byte sector holding byte pos
      * of the file, on the disk set in *bdev; 0 for a hole. */
     uint64_t (*bmap)(struct vfs_file *file, uint64_t pos, void **bdev);
