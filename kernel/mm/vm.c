@@ -436,7 +436,7 @@ out:
 	if (cow_old) {
 		if (vm_tlb_elsewhere(p->vm))
 			arch_tlb_flush_range(p->vm, vaddr, vaddr + PAGE_SIZE);
-		if (anon_page_put(cow_old)) cgroup_uncharge_mem(p->vm, PAGE_SIZE);
+		user_page_unmapped(p->vm, cow_old);
 	}
 	return ret;
 }
@@ -485,8 +485,8 @@ void vm_unmap_range(vm_space_t *vs, uint64_t lo, uint64_t hi)
 		if (n && vm_tlb_elsewhere(vs)) arch_tlb_flush_range(vs, lo, va);
 		for (int i = 0; i < n; i++) {
 			uint64_t pa = arch_pte_page(old[i]);
-			if (pa) { if (anon_page_put(pa)) cgroup_uncharge_mem(vs, PAGE_SIZE); }
-			else if (swp_pte_is(old[i]) && swap_pte_free(old[i])) cgroup_uncharge_mem(vs, PAGE_SIZE);
+			if (pa) user_page_unmapped(vs, pa);
+			else if (swp_pte_is(old[i])) swap_entry_unmapped(vs, old[i]);
 		}
 		cond_resched();
 	}
@@ -598,7 +598,7 @@ size_t vm_access_remote(vm_space_t *vs, uint64_t va, void *kbuf, size_t n, int w
 		spin_unlock_irq(&vs->fault_lock, lf);
 		if (cow_old) {
 			arch_tlb_flush_range(vs, pgva, pgva + PAGE_SIZE);
-			if (anon_page_put(cow_old)) cgroup_uncharge_mem(vs, PAGE_SIZE);
+			user_page_unmapped(vs, cow_old);
 		}
 		done += chunk;
 	}
@@ -681,7 +681,7 @@ void vm_unpin_user_page(vm_space_t *vs, uint64_t pa)
 	page_t *pg = paddr_to_page(pa);
 	int anon = pg && (pg->flags & PG_ANON);
 	pmm_unpin((void *)pa);
-	if (anon_page_put(pa) && anon && vs) cgroup_uncharge_mem(vs, PAGE_SIZE);
+	if (anon_page_put(pa) && anon && vs) cgroup_uncharge_unmapped(vs, PAGE_SIZE);   /* its unmap took it off the resident size */
 }
 
 void vm_activate(void)

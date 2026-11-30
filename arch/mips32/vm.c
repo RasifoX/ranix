@@ -210,7 +210,7 @@ int vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 	if ((old & SW_PRESENT) && PTE_PA(old) == (paddr & ~0xFFFULL))
 		e = (e & ~(LO_C(7) | SW_NOFREE)) | (old & (LO_C(7) | SW_NOFREE));
 	*pte = e;
-	if (swp_pte_is(old) && swap_pte_free(old)) cgroup_uncharge_mem(vs, PAGE_SIZE);
+	if (swp_pte_is(old)) swap_entry_unmapped(vs, old);
 	tlb_flush_page((uint32_t)vaddr);
 	if (flags & VM_USER) {   /* the kernel's view of the page reaches memory, the old user lines go */
 		if (!(flags & (VM_NOCACHE | VM_DEVICE | VM_WC)) && !pmm_colour_same(vaddr >> PAGE_SHIFT, paddr >> PAGE_SHIFT)) {
@@ -248,9 +248,9 @@ void vm_unmap(vm_space_t *vs, uint64_t vaddr)
 	}
 	spin_unlock_irq(&vs->fault_lock, lf);
 	if ((e & SW_PRESENT) && (e & SW_USER) && !(e & SW_NOFREE)) {
-		if (anon_page_put(PTE_PA(e))) cgroup_uncharge_mem(vs, PAGE_SIZE);
+		user_page_unmapped(vs, PTE_PA(e));
 	} else if (swp_pte_is(e)) {
-		if (swap_pte_free(e)) cgroup_uncharge_mem(vs, PAGE_SIZE);
+		swap_entry_unmapped(vs, e);
 	}
 }
 
@@ -350,7 +350,7 @@ vm_space_t *vm_copy(vm_space_t *vs)
 			uint64_t va = ((uint64_t)i << 21) | ((uint64_t)k << 12);
 			if (any && vm_fork_policy(vs, va, &fc) != FORK_SHARE) continue;
 			if (!(e & SW_PRESENT)) {
-				if (swp_pte_is(e)) { swap_pte_dup(e); nt[k] = e; }
+				if (swp_pte_is(e)) { swap_pte_dup(e); nt[k] = e; nv->fork_shared++; }
 				continue;
 			}
 			if ((e & SW_USER) && !(e & SW_NOFREE)) {
@@ -365,6 +365,8 @@ vm_space_t *vm_copy(vm_space_t *vs)
 				e &= ~LO_D;                    /* write-protect both: COW */
 				t[k] = e;
 				pmm_hold((void *)(uintptr_t)pa);
+				page_t *pg = paddr_to_page(pa);
+				if (pg && (pg->flags & PG_ANON)) nv->fork_shared++;
 			}
 			nt[k] = e;
 		}

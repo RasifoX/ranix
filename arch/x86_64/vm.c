@@ -264,7 +264,7 @@ int vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 		entry |= old & (PTE_NOFREE | PTE_PWT | PTE_PCD);
 	pt[(vaddr >> 12) & 0x1FF] = entry;
 	/* a page mapped over a swapped-out one replaces it: the slot goes */
-	if (swp_pte_is(old) && swap_pte_free(old)) cgroup_uncharge_mem(vs, PAGE_SIZE);
+	if (swp_pte_is(old)) swap_entry_unmapped(vs, old);
 
 	__asm__ volatile("invlpg (%0)" :: "r"(vaddr) : "memory");
 	return 0;
@@ -390,10 +390,11 @@ void vm_unmap(vm_space_t *vs, uint64_t vaddr)
 		for (int i = 0; i < 512; i++)
 			freed += PAGE_SIZE * pmm_free((void *)(huge_base + (uint64_t)i * PAGE_SIZE));
 		cgroup_uncharge_mem(vs, freed);
+		cgroup_unmap_mem(vs, 512L * PAGE_SIZE - freed);   /* the rest a fork child still maps */
 	} else if ((pte & PTE_P) && (pte & PTE_U) && !(pte & PTE_NOFREE)) {
-		if (anon_page_put(pte & PA_MASK)) cgroup_uncharge_mem(vs, PAGE_SIZE);
+		user_page_unmapped(vs, pte & PA_MASK);
 	} else if (swp_pte_is(pte)) {
-		if (swap_pte_free(pte)) cgroup_uncharge_mem(vs, PAGE_SIZE);
+		swap_entry_unmapped(vs, pte);
 	}
 }
 
@@ -505,7 +506,7 @@ static int copy_leaf_table(vm_space_t *vs, vm_space_t *nvs, uint64_t *l1_old, ui
 		if (!entry) continue;
 		if (any && vm_fork_policy(vs, va, fc) != FORK_SHARE) continue;
 		if (!(entry & PTE_P)) {
-			if (swp_pte_is(entry)) { swap_pte_dup(entry); l1_new[l] = entry; }
+			if (swp_pte_is(entry)) { swap_pte_dup(entry); l1_new[l] = entry; nvs->fork_shared++; }
 			continue;
 		}
 		if ((entry & PTE_U) && !(entry & PTE_NOFREE)) {
@@ -520,6 +521,8 @@ static int copy_leaf_table(vm_space_t *vs, vm_space_t *nvs, uint64_t *l1_old, ui
 			entry &= ~PTE_W;
 			l1_old[l] = entry;
 			pmm_hold((void *)pa);
+			page_t *pg = paddr_to_page(pa);
+			if (pg && (pg->flags & PG_ANON)) nvs->fork_shared++;   /* the page cache was never charged */
 		}
 		l1_new[l] = entry;
 	}
@@ -545,6 +548,7 @@ static int copy_l2_table(vm_space_t *vs, vm_space_t *nvs, uint64_t *l2_old, uint
 				uint64_t pa = entry & PA_2M_MASK;
 				for (int l = 0; l < 512; l++)
 					pmm_hold((void *)(pa + (uint64_t)l * PAGE_SIZE));
+				nvs->fork_shared += 512;
 			}
 			l2_new[k] = entry;
 			continue;
@@ -582,6 +586,8 @@ vm_space_t *vm_copy(vm_space_t *vs)
 	new_vs->fault_lock = (spinlock_t)SPINLOCK_INIT;
 	new_vs->magic = VM_SPACE_MAGIC;
 	new_vs->fork_copied = 0;
+	new_vs->fork_shared = 0;
+	new_vs->rss = 0;
 
 	uint64_t root_phys = alloc_table();   /* the new user PML4 */
 	if (!root_phys) goto oom;

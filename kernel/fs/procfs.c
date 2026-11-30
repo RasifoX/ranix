@@ -297,7 +297,7 @@ static uint64_t proc_vm_bytes(process_t *p)
 static uint64_t proc_rss_bytes(process_t *p)
 {
 	if (!p->vm) return 0;
-	long n = p->vm->mem_charged - p->vm->pt_charged;
+	long n = p->vm->rss - p->vm->pt_charged;
 	return n > 0 ? (uint64_t)n : 0;
 }
 

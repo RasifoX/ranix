@@ -22,7 +22,10 @@ int  cgroup_mount(struct vfs_mount *mnt, void *data);
 /* memory controller (cg = a process's ->cgroup, void to keep cgroup_t opaque).
  * cg only places a space's first charge; after that the space's cgroup holds. */
 int  cgroup_charge_mem(vm_space_t *vm, void *cg, long n);   /* 0 ok, -1 over memory.max */
-void cgroup_uncharge_mem(vm_space_t *vm, long n);
+void cgroup_uncharge_mem(vm_space_t *vm, long n);   /* freed: the charge and vm's resident size */
+void cgroup_unmap_mem(vm_space_t *vm, long n);      /* unmapped, still held elsewhere: resident size only */
+void cgroup_uncharge_unmapped(vm_space_t *vm, long n); /* freed after vm unmapped it: the charge only */
+void cgroup_note_mapped(vm_space_t *vm, long n);    /* mapped, paid by another (fork): resident size only */
 void cgroup_charge_table(vm_space_t *vm);   /* one page-table page; cannot fail */
 int  cgroup_charge_file(void **owner, long have, long n);   /* see kernel/cgroup.c */
 void *cgroup_current(void);

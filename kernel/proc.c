@@ -702,6 +702,7 @@ static pid_t do_fork(uint64_t clone_flags, uint64_t newsp, struct asess *enter, 
 		err = -12;
 		goto fail_early;
 	}
+	cgroup_note_mapped(child->vm, child->vm->fork_shared * (long)PAGE_SIZE);
 
 	child->fds = fd_table_copy(parent->fds);
 	if (!child->fds) goto fail_early;
@@ -1213,7 +1214,7 @@ process_t *oom_select_victim(long *charged)
 		if (p->sig_pending & bit) continue;   /* already condemned, will free soon */
 		if (p->oom_score_adj <= -1000) continue;   /* asked never to be chosen */
 		/* the adjustment shifts the score by its thousandths of all memory, as on Linux */
-		long mem = p->vm->mem_charged + (long)p->oom_score_adj * (long)(buddy_total_pages() * 4096UL / 1000);
+		long mem = p->vm->rss + (long)p->oom_score_adj * (long)(buddy_total_pages() * 4096UL / 1000);
 		if (mem > best_mem) { best_mem = mem; best = p; }
 	}
 	if (best) { best->refcount++; *charged = best_mem; }

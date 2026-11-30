@@ -919,7 +919,7 @@ static void thp_collapse(process_t *p, uint64_t va)
 	}
 	arch_tlb_flush_range(p->vm, va, va + HUGE_PAGE_SIZE);
 	for (int j = 0; j < 512; j++)
-		if (anon_page_put(old[j])) cgroup_uncharge_mem(p->vm, PAGE_SIZE);
+		user_page_unmapped(p->vm, old[j]);
 	kfree(old);
 }
 

@@ -162,6 +162,7 @@ static void cg_vm_add(vm_space_t *vm, cgroup_t *cg, long n)
 	if (!vm->mem_cg) cg->refs++;
 	vm->mem_cg = cg;
 	vm->mem_charged += n;
+	vm->rss += n;
 }
 
 /* memory controller: charge n bytes to the space's cgroup and its ancestors; fail
@@ -175,8 +176,8 @@ int cgroup_charge_mem(vm_space_t *vm, void *cgp, long n)
 		return -1;
 	}
 	cg_vm_add(vm, cg, n);
-	if (vm->mem_charged - vm->pt_charged > vm->rss_hiwater)
-		vm->rss_hiwater = vm->mem_charged - vm->pt_charged;
+	if (vm->rss - vm->pt_charged > vm->rss_hiwater)
+		vm->rss_hiwater = vm->rss - vm->pt_charged;
 	spin_unlock_irq(&cg_lock, f);
 	return 0;
 }
@@ -291,6 +292,40 @@ void cgroup_uncharge_mem(vm_space_t *vm, long n)
 	uint64_t f = spin_lock_irq(&cg_lock);
 	if (vm->mem_cg) cg_mem_add(vm->mem_cg, -n);
 	vm->mem_charged = vm->mem_charged > n ? vm->mem_charged - n : 0;
+	vm->rss = vm->rss > n ? vm->rss - n : 0;
+	spin_unlock_irq(&cg_lock, f);
+}
+
+/* Resident size follows the mappings, the charge follows the pages. A page
+ * shared at fork stays charged to the space that paid for it and is freed by
+ * whichever unmaps it last; taking that free off the freer's resident size and
+ * never off the payer's grew a forking shell's VmRSS by a page per copy-on-write
+ * (Casper's update service: VmRSS 34 MB, VmSize 2.5 MB). So: */
+
+/* a page (or swap slot) unmapped from vm while another space still has it */
+void cgroup_unmap_mem(vm_space_t *vm, long n)
+{
+	uint64_t f = spin_lock_irq(&cg_lock);
+	vm->rss = vm->rss > n ? vm->rss - n : 0;
+	spin_unlock_irq(&cg_lock, f);
+}
+
+/* the last reference to a page vm had already unmapped (a pin, the swap cache) */
+void cgroup_uncharge_unmapped(vm_space_t *vm, long n)
+{
+	uint64_t f = spin_lock_irq(&cg_lock);
+	if (vm->mem_cg) cg_mem_add(vm->mem_cg, -n);
+	vm->mem_charged = vm->mem_charged > n ? vm->mem_charged - n : 0;
+	spin_unlock_irq(&cg_lock, f);
+}
+
+/* pages a fork child maps from its parent, paid by the parent */
+void cgroup_note_mapped(vm_space_t *vm, long n)
+{
+	uint64_t f = spin_lock_irq(&cg_lock);
+	vm->rss += n;
+	if (vm->rss - vm->pt_charged > vm->rss_hiwater)
+		vm->rss_hiwater = vm->rss - vm->pt_charged;
 	spin_unlock_irq(&cg_lock, f);
 }
 

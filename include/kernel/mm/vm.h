@@ -47,12 +47,16 @@ typedef struct {
 	void      *mem_cg;     /* cgroup holding mem_charged, set by the first charge */
 	long       mem_charged;/* bytes this space asked for; the OOM killer's score */
 	long       pt_charged; /* of which page tables, freed with the space */
-	long       rss_hiwater;/* peak of mem_charged - pt_charged: getrusage ru_maxrss */
+	long       rss_hiwater;/* peak of rss - pt_charged: getrusage ru_maxrss */
+	long       rss;        /* bytes mapped here (shared ones too) plus page tables: VmRSS, the
+	                        * OOM score. mem_charged counts what this space paid for; a page
+	                        * shared at fork is paid by one, freed by another */
 	uint64_t   swap_scan;  /* reclaim's clock hand: the next VA it looks at (kernel/mm/reclaim.c) */
 	uint32_t   locked_all; /* mlockall: no page of the space is swapped, heap and stack too */
 	uint32_t   test_hook;  /* PR_RANIX_TEST_HOOK, test kernels only (kernel/mm/reclaim.c) */
 	uint32_t   magic;      /* VM_SPACE_MAGIC; corruption/use-after-free tripwire */
 	long       fork_copied;/* vm_copy: pages copied for the child at once (pinned), to charge it */
+	long       fork_shared;/* vm_copy: pages and swap slots the child shares with the parent */
 	/* leak scan (kernel/mm/reclaim.c): the size at the last scan, how many scans
 	 * in a row it grew, and from what; reported once per streak */
 	long       leak_last, leak_from;
@@ -62,6 +66,12 @@ typedef struct {
 	 * arch then keeps the space coherent the slow way at fork and exit */
 	uint8_t    colour_mixed;
 } vm_space_t;
+
+/* a user page or swap slot leaves vs's tables (kernel/mm/swap.c): anon_page_put or
+ * swap_pte_free, then the charge if it was the last reference and vs's resident
+ * size if it was anonymous */
+void user_page_unmapped(vm_space_t *vs, uint64_t pa);
+void swap_entry_unmapped(vm_space_t *vs, uint64_t e);
 
 extern vm_space_t *kernel_vm_space;
 

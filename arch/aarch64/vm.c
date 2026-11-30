@@ -298,7 +298,7 @@ int vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 
 	l3[l3i] = (paddr & ~0xFFFUL) | L3_PAGE | attr;
 	/* a page mapped over a swapped-out one replaces it: the slot goes */
-	if (swp_pte_is(old) && swap_pte_free(old)) cgroup_uncharge_mem(vs, PAGE_SIZE);
+	if (swp_pte_is(old)) swap_entry_unmapped(vs, old);
 
 	__asm__ volatile(
 		"dsb ishst\n"
@@ -434,10 +434,11 @@ void vm_unmap(vm_space_t *vs, uint64_t vaddr)
 		for (int i = 0; i < 512; i++)
 			freed += PAGE_SIZE * pmm_free((void *)(huge_base + (uint64_t)i * PAGE_SIZE));
 		cgroup_uncharge_mem(vs, freed);
+		cgroup_unmap_mem(vs, 512L * PAGE_SIZE - freed);   /* the rest a fork child still maps */
 	} else if ((pte & PTE_VALID) && (pte & PTE_USER) && !(pte & PTE_NOFREE)) {
-		if (anon_page_put(pte & PA_MASK)) cgroup_uncharge_mem(vs, PAGE_SIZE);
+		user_page_unmapped(vs, pte & PA_MASK);
 	} else if (swp_pte_is(pte)) {
-		if (swap_pte_free(pte)) cgroup_uncharge_mem(vs, PAGE_SIZE);
+		swap_entry_unmapped(vs, pte);
 	}
 }
 
@@ -575,6 +576,7 @@ static int copy_l2_table(vm_space_t *vs, vm_space_t *new_vs, uint64_t *l2_old, u
 				if (swp_pte_is(l3_old[k])) {   /* out on swap: both point at the slot */
 					swap_pte_dup(l3_old[k]);
 					l3_new[k] = l3_old[k];
+					new_vs->fork_shared++;
 				}
 				continue;
 			}
@@ -591,6 +593,8 @@ static int copy_l2_table(vm_space_t *vs, vm_space_t *new_vs, uint64_t *l2_old, u
 				entry |= PTE_RO;
 				l3_old[k] = entry;
 				pmm_hold((void *)pa);
+				page_t *pg = paddr_to_page(pa);
+				if (pg && (pg->flags & PG_ANON)) new_vs->fork_shared++;
 			}
 			l3_new[k] = entry;
 		}
@@ -623,6 +627,8 @@ vm_space_t *vm_copy(vm_space_t *vs)
 	new_vs->fault_lock = (spinlock_t)SPINLOCK_INIT;
 	new_vs->magic = VM_SPACE_MAGIC;
 	new_vs->fork_copied = 0;
+	new_vs->fork_shared = 0;
+	new_vs->rss = 0;
 
 	uint64_t l0_phys     = alloc_table();   /* new L0 */
 	uint64_t l1_new_root = alloc_table();   /* new user L1 */

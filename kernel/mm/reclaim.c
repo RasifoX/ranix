@@ -269,7 +269,7 @@ static void leak_scan_tick(void)
 		vm_space_t *vs = p ? p->vm : NULL;
 		if (!vs || p->pid != p->tgid || vs->leak_gen == leak_gen) continue;   /* a space once */
 		vs->leak_gen = leak_gen;
-		long size = vs->mem_charged - vs->pt_charged;
+		long size = vs->rss - vs->pt_charged;
 		if (size < 0) size = 0;   /* page tables charged before the pages, at fork */
 		if (vs->leak_last && size > vs->leak_last) {
 			if (!vs->leak_streak) vs->leak_from = vs->leak_last;

@@ -173,6 +173,24 @@ int anon_page_put(uint64_t pa)
 	return gone;
 }
 
+/* A user page leaves vs's page tables: the charge goes when it was the last
+ * reference, the resident size goes either way for an anonymous page (another
+ * space keeps it after a fork). A page of the page cache was never charged. */
+void user_page_unmapped(vm_space_t *vs, uint64_t pa)
+{
+	page_t *pg = paddr_to_page(pa);
+	int anon = pg && (pg->flags & PG_ANON);
+	if (anon_page_put(pa)) cgroup_uncharge_mem(vs, PAGE_SIZE);
+	else if (anon) cgroup_unmap_mem(vs, PAGE_SIZE);
+}
+
+/* The same for a swap slot an entry in vs's tables pointed at. */
+void swap_entry_unmapped(vm_space_t *vs, uint64_t e)
+{
+	if (swap_pte_free(e)) cgroup_uncharge_mem(vs, PAGE_SIZE);
+	else cgroup_unmap_mem(vs, PAGE_SIZE);
+}
+
 long swap_writeback_pending(void)
 {
 	uint64_t take[PENDING];
@@ -384,7 +402,7 @@ int swap_fault(vm_space_t *vs, uint64_t va, uint64_t e, int is_write)
 	int moved = !pte || *pte != e;
 	int done = (r == 0) ? swap_install(vs, va, e, pa) : 0;
 	spin_unlock_irq(&vs->fault_lock, lf);
-	if (r == 0 && done <= 0 && anon_page_put(pa)) cgroup_uncharge_mem(vs, PAGE_SIZE);   /* unmapped meanwhile */
+	if (r == 0 && done <= 0 && anon_page_put(pa)) cgroup_uncharge_unmapped(vs, PAGE_SIZE);   /* unmapped meanwhile, which took it off the resident size */
 	if (done < 0) return -1;                  /* PROT_NONE: stays out */
 	if (r == 0 || moved) return 0;            /* mapped, or someone else resolved it */
 	return -1;                                /* no memory, an I/O error, or a bad entry */
