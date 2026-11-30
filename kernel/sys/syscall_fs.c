@@ -979,9 +979,10 @@ pr_out:
 	return ret;
 }
 
+/* As Linux: a size too small is ERANGE whatever the buffer (0 too, and NULL),
+ * only then a bad buffer EFAULT (LTP getcwd01 got EFAULT for both). */
 static long sys_getcwd(char *buf, size_t size)
 {
-	if (!buf || size == 0) return -EFAULT;
 	fs_path_t *cwd = fs_cwd_get(task_current()->fs);
 	int n = strlen(cwd->s);
 	long r = (size_t)(n + 1) > size ? -34                         /* ERANGE */
