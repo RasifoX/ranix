@@ -196,6 +196,8 @@ typedef struct socket {
 
     /* AF_UNIX: peer socket for socketpair() and path-based connections */
     struct socket *unix_peer;
+    char           unix_dst[108];   /* a datagram socket connect()ed by name: where send() goes */
+    uint8_t        unix_dst_len;
     int            unix_rd_eof;   /* shutdown: reads end once the queue drains */
     int            unix_wr_shut;  /* shutdown: sends fail */
     char           unix_path[108];  /* bound path; [0]=='\0' → abstract namespace */
@@ -293,6 +295,7 @@ long netlink_recv(socket_t *s, const k_iovec *iov, uint64_t niov, int flags,
 
 /* AF_UNIX send */
 int unix_send(socket_t *s, const void *data, uint16_t len);
+int unix_send_to(socket_t *s, socket_t *peer, const void *data, uint16_t len);   /* a datagram to a named socket */
 int unix_can_send(socket_t *s);
 int unix_send_scm(socket_t *s, const void *data, uint16_t len, void **files, int nfiles);
 

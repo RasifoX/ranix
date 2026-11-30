@@ -346,8 +346,19 @@ static long unix_send_wait(socket_t *s, const uint8_t *kb, size_t len, int nonbl
  * is queued (a blocking one waits for room), a datagram whole. send() cut a
  * stream at one skb, 1536 bytes: asyncio's unix server waited for the rest of a
  * line that never came (CPython test_asyncio.test_server). */
+static long unix_dgram_user(socket_t *s, const void *buf, size_t len, int nonblock, int fop,
+                            const uint8_t *ka, uint32_t addrlen);   /* below, by the name registry */
+
+/* An AF_UNIX datagram socket with no peer object (not a socketpair, not
+ * seqpacket) sends by name, as Linux's do. */
+static int unix_by_name(const socket_t *s)
+{
+    return s->domain == AF_UNIX && s->type == SOCK_DGRAM && !s->unix_seqpacket && !s->unix_peer;
+}
+
 static long unix_send_user(socket_t *s, const void *buf, size_t len, int nonblock, int fop)
 {
+    if (unix_by_name(s)) return unix_dgram_user(s, buf, len, nonblock, fop, NULL, 0);   /* connect()ed name */
     size_t done = 0;
     size_t cap = len < UNIX_COPY_MAX ? len : UNIX_COPY_MAX;
     uint8_t *kb = kmalloc(cap ? cap : 1);
@@ -946,6 +957,75 @@ static socket_t *unix_reg_find(net_namespace_t *ns, const char *path, int pathle
     return found;
 }
 
+/* The socket a datagram name is bound to, held (sock_put); NULL with *err set:
+ * nobody there ECONNREFUSED; a stream or seqpacket socket EPROTOTYPE on a path,
+ * ECONNREFUSED on an abstract name (Linux looks those up by type). */
+static socket_t *unix_dgram_target(socket_t *s, const char *path, int pathlen, int *err)
+{
+    uint64_t rf = spin_lock_irq(&unix_reg_lock);
+    socket_t *t = unix_reg_find_locked(s->net_ns, path, pathlen);
+    if (!t) *err = -ECONNREFUSED;
+    else if (t->type != SOCK_DGRAM || t->unix_seqpacket) { *err = path[0] ? -EPROTOTYPE : -ECONNREFUSED; t = NULL; }
+    else sock_hold(t);
+    spin_unlock_irq(&unix_reg_lock, rf);
+    return t;
+}
+
+/* A sockaddr_un's registry key: the abstract name's bytes, or the path made
+ * absolute; the path must be reachable (search permission, as connect). */
+static int unix_dgram_key(sockaddr_un_t *su, uint32_t addrlen, int *pathlen)
+{
+    if (addrlen <= sizeof(su->sun_family) || su->sun_family != AF_UNIX) return -EINVAL;
+    if (su->sun_path[0] == '\0') {
+        *pathlen = (int)addrlen - 2;
+        if (*pathlen > 108) return -EINVAL;
+    } else {
+        *pathlen = unix_path_key(su);
+    }
+    return unix_path_reachable(su, 1);
+}
+
+/* An AF_UNIX datagram by name, as Linux unix_dgram_sendmsg: to the address
+ * given (ka), else to the one connect() named, else ENOTCONN. Ranix took
+ * datagrams only between a socketpair or a listener's accepted pair, so a
+ * client could neither sendto() a bound socket nor connect() to one (LTP
+ * bind05: ECONNREFUSED; sd_notify, syslog clients). */
+static long unix_dgram_user(socket_t *s, const void *buf, size_t len, int nonblock, int fop,
+                            const uint8_t *ka, uint32_t addrlen)
+{
+    sockaddr_un_t su;
+    const char *path = s->unix_dst;
+    int pathlen = s->unix_dst_len;
+    if (ka) {
+        memset(&su, 0, sizeof(su));
+        memcpy(&su, ka, addrlen < sizeof(su) ? addrlen : sizeof(su));
+        int e = unix_dgram_key(&su, addrlen, &pathlen);
+        if (e) return e;
+        path = su.sun_path;
+    } else if (!pathlen) {
+        return -ENOTCONN;
+    }
+    if (len > UNIX_DGRAM_MAX) return -EMSGSIZE;
+    uint8_t *kb = kmalloc(len ? len : 1);
+    if (!kb) return -ENOMEM;
+    if (len && (fop ? copy_fop_from_user(kb, buf, len) : copy_from_user(kb, buf, len)) != 0) { kfree(kb); return -EFAULT; }
+    int err = 0;
+    socket_t *t = unix_dgram_target(s, path, pathlen, &err);
+    long r = err;
+    if (t) {
+        for (;;) {   /* its queue full: wait for room, as unix_send_wait */
+            r = unix_send_to(s, t, kb, (uint16_t)len);
+            if (r != -11 || nonblock) break;
+            if (task_has_actionable_signal()) { r = -4; break; }
+            poll_arm();
+            poll_block((uint64_t)-1);
+        }
+        sock_put(t);
+    }
+    kfree(kb);
+    return r;
+}
+
 static int unix_reg_add(const char *path, int pathlen, socket_t *s)
 {
     unix_bind_t *unix_reg = s->net_ns->unix_reg;
@@ -1195,7 +1275,7 @@ static long sys_bind(int fd, const void *uaddr, uint32_t addrlen)
         if (su.sun_path[0] == '\0') {
             /* abstract namespace: name is sun_path[0..addrlen-3], includes \0 */
             pathlen = (int)addrlen - 2;
-            if (pathlen <= 0 || pathlen > 107) return -EINVAL;
+            if (pathlen <= 0 || pathlen > 108) return -EINVAL;   /* all of sun_path */
         } else {
             /* filesystem path: use strlen+1 (null terminator included) */
             pathlen = unix_path_key(&su);
@@ -1293,12 +1373,21 @@ static long connect_unix(socket_t *s, const void *uaddr, uint32_t addrlen)
     int pathlen;
     if (su.sun_path[0] == '\0') {
         pathlen = (int)addrlen - 2;
-        if (pathlen <= 0 || pathlen > 107) return -EINVAL;
+        if (pathlen <= 0 || pathlen > 108) return -EINVAL;   /* all of sun_path */
     } else {
         pathlen = unix_path_key(&su);
     }
     int pr = unix_path_reachable(&su, 1);
     if (pr) return pr;
+    if (s->type == SOCK_DGRAM && !s->unix_seqpacket) {   /* by name: only where send() goes, as Linux */
+        int err = 0;
+        socket_t *t = unix_dgram_target(s, su.sun_path, pathlen, &err);
+        if (!t) return err;
+        sock_put(t);
+        memcpy(s->unix_dst, su.sun_path, (size_t)pathlen);
+        s->unix_dst_len = (uint8_t)pathlen;
+        return 0;
+    }
 
     /* allocate server-side peer socket */
     socket_t *peer = sock_alloc(AF_UNIX, s->type, 0);
@@ -1732,7 +1821,8 @@ static long sock_sendto(socket_t *s, int nonblock, const void *buf, size_t len,
      * socket) falls into the udp_tx path below and is shipped as a bogus UDP
      * frame — exactly what a libc syslog write to /dev/log does. */
     if (s->domain == AF_UNIX)
-        return unix_send_user(s, buf, len, nonblock, fop);
+        return kaddr && unix_by_name(s) ? unix_dgram_user(s, buf, len, nonblock, fop, kaddr, addrlen)
+                                        : unix_send_user(s, buf, len, nonblock, fop);
     /* a datagram with nowhere to go: no address given, none connected */
     if (s->type == SOCK_DGRAM && !uaddr && !s->remote_port) return -EDESTADDRREQ;
     if (s->type == SOCK_STREAM)   /* the connected remote; a dst in uaddr means nothing */

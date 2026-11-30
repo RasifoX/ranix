@@ -224,6 +224,14 @@ int unix_send(socket_t *s, const void *data, uint16_t len)
 {
     socket_t *peer = s->unix_peer;
     if (!peer || s->unix_wr_shut) return -EPIPE;
+    return unix_send_to(s, peer, data, len);
+}
+
+/* Queue one message (a stream's piece) on peer: s's peer, or for a datagram
+ * sent by name the socket bound to it (held by the caller). */
+int unix_send_to(socket_t *s, socket_t *peer, const void *data, uint16_t len)
+{
+    if (s->unix_wr_shut) return -EPIPE;
     if (!len) return 0;
     if (unix_peer_full(s, peer)) return -EAGAIN;
     /* a datagram (or seqpacket) is one message, whole: a stream is cut to skbs */
