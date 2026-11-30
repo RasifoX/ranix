@@ -1074,12 +1074,14 @@ static long sys_signalfd4(int fd, const uint64_t *umask, size_t sigsetsize, int 
     process_t *p = task_current();
 
     if (fd != -1) {
-        /* update mask on existing signalfd */
+        /* a new mask for an existing signalfd, as Linux: the flags stay as the
+         * fd was made, and the fd itself comes back (LTP signalfd01 got 0);
+         * an fd that is not a signalfd is EINVAL, not EBADF (signalfd02) */
         vfs_file_t *f = fd_get(p->fds, fd);
-        if (!f || !f->inode || f->inode->fops != &signalfd_fops) return -EBADF;
-        ((signalfd_t *)f->inode->priv)->mask  = kmask;
-        ((signalfd_t *)f->inode->priv)->flags = flags;
-        return 0;
+        if (!f) return -EBADF;
+        if (!f->inode || f->inode->fops != &signalfd_fops) return -EINVAL;
+        ((signalfd_t *)f->inode->priv)->mask = kmask;
+        return fd;
     }
 
     signalfd_t *sfd = kmalloc(sizeof(*sfd));
