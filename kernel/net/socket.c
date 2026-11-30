@@ -261,7 +261,14 @@ int unix_send_to(socket_t *s, socket_t *peer, const void *data, uint16_t len)
 int unix_send_scm(socket_t *s, const void *data, uint16_t len, void **files, int nfiles)
 {
     socket_t *peer = s->unix_peer;
-    if (!peer || s->unix_wr_shut) return -EPIPE;
+    if (!peer) return -EPIPE;
+    return unix_send_scm_to(s, peer, data, len, files, nfiles);
+}
+
+/* The same to a named datagram socket the caller holds (sendmsg by name). */
+int unix_send_scm_to(socket_t *s, socket_t *peer, const void *data, uint16_t len, void **files, int nfiles)
+{
+    if (s->unix_wr_shut) return -EPIPE;
     if (unix_peer_full(s, peer)) return -EAGAIN;
     int whole = s->type != SOCK_STREAM;
     skb_t *skb = whole ? skb_alloc_big(len) : skb_alloc();

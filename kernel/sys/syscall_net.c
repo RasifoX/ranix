@@ -992,6 +992,32 @@ static int unix_dgram_key(sockaddr_un_t *su, uint32_t addrlen, int *pathlen)
     return unix_path_reachable(su, 1);
 }
 
+/* SCM_RIGHTS over a datagram sent by name: to msg_name, else the connect()ed
+ * name, else ENOTCONN. Ranix passed files only to a peer, so sendmsg with a
+ * name and rights was EPIPE (LTP sendmsg01 "rights passing"). */
+static int unix_scm_by_name(socket_t *s, const void *uname, uint32_t namelen, const uint8_t *kb, size_t len,
+                            void **files, int nf)
+{
+    sockaddr_un_t su;
+    const char *path = s->unix_dst;
+    int pathlen = s->unix_dst_len;
+    if (uname && namelen) {
+        memset(&su, 0, sizeof(su));
+        if (copy_from_user(&su, uname, namelen < sizeof(su) ? namelen : sizeof(su)) != 0) return -EFAULT;
+        int e = unix_dgram_key(&su, namelen, &pathlen);
+        if (e) return e;
+        path = su.sun_path;
+    } else if (!pathlen) {
+        return -ENOTCONN;
+    }
+    int err = 0;
+    socket_t *t = unix_dgram_target(s, path, pathlen, &err);
+    if (!t) return err;
+    int r = unix_send_scm_to(s, t, kb, (uint16_t)len, files, nf);
+    sock_put(t);
+    return r;
+}
+
 /* An AF_UNIX datagram by name, as Linux unix_dgram_sendmsg: to the address
  * given (ka), else to the one connect() named, else ENOTCONN. Ranix took
  * datagrams only between a socketpair or a listener's accepted pair, so a
@@ -1810,7 +1836,14 @@ static long sendto_ipv4(socket_t *s, const void *buf, size_t len, const uint8_t 
 
     long r = -38;
     if (s->type == SOCK_DGRAM && s->proto != 1 /* not an ICMP ping socket */) {
+        /* a datagram to this host is delivered before the send returns, as
+         * Linux: through the net thread a recvmmsg right after a sendmmsg of
+         * two found only the first (c-dgramgather, now and then) */
+        process_t *self = task_current();
+        self->net_lo_inline = 1;
         r = sendto_udp4(s, kbuf, len, dst_ip, dst_port);
+        self->net_lo_inline = 0;
+        net_lo_drain();
     } else if ((s->type == SOCK_RAW || s->type == SOCK_DGRAM) && s->proto == 1 /* IPPROTO_ICMP */) {
         r = sendto_icmp4(s, kbuf, len, dst_ip);
     }
@@ -2119,12 +2152,27 @@ static long recvfrom_dgram(socket_t *s, const k_iovec *iov, uint64_t niov, int n
 
 /* recv into iovecs the caller checked with access_ok; never netlink.
  * *mflags (may be NULL) collects the msg_flags recvmsg reports. */
+#define MSG_ERRQUEUE_ 0x2000
+
+/* Receive flags with nothing to give, as Linux: MSG_ERRQUEUE on an INET socket
+ * reads the error queue, empty here: EAGAIN; MSG_OOB on a stream asks for
+ * urgent data, which Ranix never holds: EINVAL. Both read data instead (LTP
+ * recv01, recvmsg01). */
+static long recv_flags_refused(const socket_t *s, int flags)
+{
+    if ((flags & MSG_ERRQUEUE_) && (s->domain == AF_INET || s->domain == AF_INET6)) return -EAGAIN;
+    if ((flags & MSG_OOB_) && s->type == SOCK_STREAM) return -EINVAL;
+    return 0;
+}
+
 static long do_recviov(int fd, const k_iovec *iov, uint64_t niov, int flags, int *mflags,
                        void *uaddr, uint32_t *klen)
 {
     int nonblock = sock_nonblocking(fd, flags);
     socket_t *s = fd_to_sock(fd);
     if (!s) return sock_fd_err(fd);
+    long rf = recv_flags_refused(s, flags);
+    if (rf) return rf;
     uint64_t rcv_deadline = s->rcv_timeo ? kernel_ticks + s->rcv_timeo : 0;
 
     if (s->type == SOCK_STREAM) {
@@ -2305,7 +2353,8 @@ static long sendmsg_impl(int fd, const void *umsg, int flags)
                     }
                     dl += c;
                 }
-                int r = unix_send_scm(s, dbuf, (uint16_t)dl, files, nf);
+                int r = unix_by_name(s) ? unix_scm_by_name(s, m.msg_name, m.msg_namelen, dbuf, dl, files, nf)
+                                        : unix_send_scm(s, dbuf, (uint16_t)dl, files, nf);
                 kfree(dbuf);
                 if (r < 0) { for (int j = 0; j < nf; j++) vfs_file_put(files[j]); return r; }
                 return r;
@@ -2513,6 +2562,7 @@ static long sys_recvmsg(int fd, void *umsg, int flags)
         if (!access_ok(iov[i].base, (size_t)iov[i].len)) return -EFAULT;
 
     socket_t *s = fd_to_sock(fd);
+    if (s) { long rf = recv_flags_refused(s, flags); if (rf) return rf; }
 
     if (s && s->domain == AF_NETLINK) {
         return recvmsg_netlink(s, fd, flags, umsg, m, iov);

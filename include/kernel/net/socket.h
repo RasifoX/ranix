@@ -298,5 +298,6 @@ int unix_send(socket_t *s, const void *data, uint16_t len);
 int unix_send_to(socket_t *s, socket_t *peer, const void *data, uint16_t len);   /* a datagram to a named socket */
 int unix_can_send(socket_t *s);
 int unix_send_scm(socket_t *s, const void *data, uint16_t len, void **files, int nfiles);
+int unix_send_scm_to(socket_t *s, socket_t *peer, const void *data, uint16_t len, void **files, int nfiles);
 
 #endif
