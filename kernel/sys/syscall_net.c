@@ -1038,6 +1038,16 @@ static long packet_sendto(socket_t *s, const void *buf, size_t len, const uint8_
     return r < 0 ? r : (long)len;
 }
 
+/* An INET protocol this socket type carries (Linux inet_create): a stream is
+ * TCP, a datagram UDP or ICMP (ping), a raw socket names its protocol. */
+static int inet_proto_ok(int domain, int type, int proto)
+{
+    int icmp = domain == AF_INET ? 1 /* IPPROTO_ICMP */ : 58 /* IPPROTO_ICMPV6 */;
+    return type == SOCK_STREAM ? (proto == 0 || proto == 6 /* TCP */)
+         : type == SOCK_DGRAM  ? (proto == 0 || proto == 17 /* UDP */ || proto == icmp)
+         : proto > 0 && proto < 256;
+}
+
 static long sys_socket(int domain, int type, int proto)
 {
     int sflags = type & (SOCK_CLOEXEC | SOCK_NONBLOCK);
@@ -1064,13 +1074,7 @@ static long sys_socket(int domain, int type, int proto)
      * as Linux inet_create: a stream is TCP, a datagram UDP or ICMP (ping), a raw
      * socket names its protocol (0 is none). Anything else made a socket of the
      * type's own protocol (LTP socket01: TCP dgram, UDP stream succeeded) */
-    if (domain == AF_INET || domain == AF_INET6) {
-        int icmp = domain == AF_INET ? 1 /* IPPROTO_ICMP */ : 58 /* IPPROTO_ICMPV6 */;
-        int ok = type == SOCK_STREAM ? (proto == 0 || proto == 6 /* TCP */)
-               : type == SOCK_DGRAM  ? (proto == 0 || proto == 17 /* UDP */ || proto == icmp)
-               : proto > 0 && proto < 256;
-        if (!ok) return -EPROTONOSUPPORT;
-    }
+    if ((domain == AF_INET || domain == AF_INET6) && !inet_proto_ok(domain, type, proto)) return -EPROTONOSUPPORT;
     /* a raw socket sees and forges traffic that is not the caller's: CAP_NET_RAW
      * over this network namespace, as Linux, so root of a user namespace may in
      * its own (LTP sendmsg03 via tst_setup_netns got EPERM) */
@@ -2845,6 +2849,9 @@ static long sys_accept4(int fd, void *ua, uint32_t *al, int fl)
     if (!lf) return -EBADF;
     if (!lf->inode || lf->inode->fops != &sock_fops) return -ENOTSOCK;
     socket_t *ls = (socket_t *)lf->inode->priv;
+    /* a datagram socket has no connections to accept: EOPNOTSUPP, as Linux
+     * (LTP accept01 got EINVAL); an AF_UNIX seqpacket one does */
+    if (ls->type == SOCK_DGRAM && !ls->unix_seqpacket) return -EOPNOTSUPP;
     if (ls->tcp_state != TCP_LISTEN) return -EINVAL;
     int nonblock = (lf->flags & O_NONBLOCK) ? 1 : 0;
 

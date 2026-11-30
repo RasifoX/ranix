@@ -467,10 +467,19 @@ static long sys_alarm(unsigned int seconds)
 
 static long sys_socketpair(int domain, int type, int protocol, int *sv)
 {
-    (void)protocol;
     int sflags = type & (SOCK_CLOEXEC | SOCK_NONBLOCK);
     type &= SOCK_TYPE_MASK;
+    /* An INET pair goes through socket()'s checks, then has no pair to make:
+     * EINVAL type, EPROTONOSUPPORT protocol, EPERM raw, else EOPNOTSUPP, as
+     * Linux (LTP socketpair01 got EAFNOSUPPORT for all) */
+    if (domain == AF_INET || domain == AF_INET6) {
+        if (type != SOCK_STREAM && type != SOCK_DGRAM && type != SOCK_RAW) return -EINVAL;
+        if (!inet_proto_ok(domain, type, protocol)) return -EPROTONOSUPPORT;
+        if (type == SOCK_RAW && !net_cap_ok(CAP_NET_RAW)) return -EPERM;
+        return -EOPNOTSUPP;
+    }
     if (domain != AF_UNIX) return -EAFNOSUPPORT;
+    if (protocol != 0 && protocol != AF_UNIX) return -EPROTONOSUPPORT;
     int seqpacket = type == 5;
     if (type == 5 /* SOCK_SEQPACKET */) type = SOCK_DGRAM;   /* a pair keeps its boundaries */
     if (type != SOCK_STREAM && type != SOCK_DGRAM) return -EINVAL;
