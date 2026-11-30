@@ -1050,6 +1050,11 @@ static long sys_socket(int domain, int type, int proto)
         if (type != SOCK_RAW && type != SOCK_DGRAM) return -ESOCKTNOSUPPORT;
         if (!net_cap_ok(CAP_NET_RAW)) return -EPERM;
     }
+    /* AF_UNIX SOCK_SEQPACKET: kept as SOCK_DGRAM, which keeps boundaries, marked
+     * so listen, connect and accept treat it as a connection (socketpair did so
+     * already; socket() said EINVAL and the desktop's control socket fell back) */
+    int seqpacket = domain == AF_UNIX && type == 5 /* SOCK_SEQPACKET */;
+    if (seqpacket) type = SOCK_DGRAM;
     if (type != SOCK_DGRAM && type != SOCK_STREAM && type != SOCK_RAW) return -EINVAL;
     if (domain == AF_NETLINK) {
         if (type == SOCK_STREAM) return -ESOCKTNOSUPPORT;
@@ -1064,6 +1069,7 @@ static long sys_socket(int domain, int type, int proto)
     if (domain == AF_PACKET) __atomic_fetch_add(&packet_socks, 1, __ATOMIC_RELAXED);   /* sock_put takes it back */
     if (sock_own(s) != 0) { sock_free(s); return -ENOMEM; }
     s->dev = net_default_dev();
+    s->unix_seqpacket = (uint8_t)seqpacket;
     if (domain == AF_PACKET) s->pk_proto = (uint16_t)proto;   /* the ethertype, network order */
     if (type == SOCK_RAW || domain == AF_NETLINK || domain == AF_PACKET) sock_register(s);
     int fd = sock_to_fd(s, sflags);
@@ -1277,6 +1283,12 @@ static long connect_unix(socket_t *s, const void *uaddr, uint32_t addrlen)
         sock_free(peer);
         return -ECONNREFUSED;
     }
+    if (ls->type != s->type || ls->unix_seqpacket != s->unix_seqpacket) {   /* Linux: EPROTOTYPE */
+        spin_unlock_irq(&unix_reg_lock, rf);
+        sock_free(peer);
+        return -EPROTOTYPE;
+    }
+    peer->unix_seqpacket = s->unix_seqpacket;
     peer->unix_peer = s;
     s->unix_peer    = peer;
     {   /* SO_PEERCRED both ways: the server side sees us, we see the listener */
@@ -2782,7 +2794,7 @@ static long sys_listen(int fd, int bl)
 {
     socket_t *s = fd_to_sock(fd);
     if (!s) return sock_fd_err(fd);
-    if (s->type != SOCK_STREAM) return -EOPNOTSUPP;
+    if (s->type != SOCK_STREAM && !s->unix_seqpacket) return -EOPNOTSUPP;
     if (s->domain == AF_UNIX && s->unix_peer) return -EINVAL;   /* a connected socket cannot also accept */
     /* a listener is a door: remember whose (SO_PEERCRED, /proc/net/tcp uid) */
     process_t *me = task_current();
