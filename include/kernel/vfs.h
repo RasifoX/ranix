@@ -481,7 +481,7 @@ void       ext2_cache_stats(uint64_t *pages, uint64_t *dirty);   /* block cache,
 uint64_t   tmpfs_used_total(void);              /* bytes in every tmpfs: Shmem */
 uint64_t   pagefile_data_total(void);
 int        arch_kvm_exits_fill(char *buf, size_t sz);   /* /proc/kvm_exits: "reason count" lines */           /* file data in RAM (ramfs, tmpfs, memfd, shm): Cached */
-int        vfs_link(const char *oldpath, const char *newpath);
+int        vfs_link(const char *oldpath, const char *newpath, int follow);   /* follow: AT_SYMLINK_FOLLOW */
 
 /* fd_table helpers */
 fd_table_t *fd_table_create(void);

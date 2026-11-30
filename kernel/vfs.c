@@ -3905,15 +3905,57 @@ int vfs_lchmod(const char *path, mode_t mode)
 	return r;
 }
 
-int vfs_link(const char *oldpath, const char *newpath)
+/* oldpath's own inode, a final symlink not followed, and the root of its mount:
+ * what link(2) without AT_SYMLINK_FOLLOW names. *put: the inode is a lookup's
+ * uncached copy, for the caller to free. */
+static int vfs_link_inode(vfs_inode_t *old_in, vfs_dentry_t *old_mnt, const char *newpath);
+static vfs_inode_t *link_source_nofollow(const char *oldpath, vfs_dentry_t **mnt, int *put)
+{
+	*put = 0;
+	const char *fname;
+	char *parent_path = vfs_parent_alloc(oldpath, &fname);
+	if (!parent_path) return NULL;
+	vfs_dentry_t *parent = vfs_dentry_resolve(parent_path);
+	kfree(parent_path);
+	if (!parent || !parent->inode || not_dir(parent) || !parent->inode->iops ||
+	    !parent->inode->iops->lookup || !vfs_may_search(parent->inode))
+		return NULL;
+	vfs_inode_t *pin = parent->inode;
+	vfs_dentry_t *c = vfs_dentry_is_volatile(parent) ? NULL : vfs_dentry_child(parent, fname);
+	if (c && c->inode && !S_ISLNK(c->inode->mode)) return NULL;   /* not a link: the usual path */
+	*mnt = dentry_mnt_root(parent);
+	if (c) return c->inode;
+	vfs_inode_t *in = pin->iops->lookup(pin, fname);
+	if (in && !S_ISLNK(in->mode)) { if (!in->cached) vfs_inode_free(in); return NULL; }
+	if (in && !in->cached) *put = 1;
+	return in;
+}
+
+/* follow: AT_SYMLINK_FOLLOW, a final symlink's target gets the new name. Without
+ * it the symlink itself does, as Linux (cp -al keeps a tree's links that way;
+ * Ranix said EINVAL, 11-30). */
+int vfs_link(const char *oldpath, const char *newpath, int follow)
 {
 	if (vfs_path_mnt_flags(newpath) & MS_RDONLY) return -EROFS;
-	vfs_dentry_t *od = vfs_dentry_resolve(oldpath);
-	if (!od || !od->inode) return -ENOENT;
-	if (S_ISDIR(od->inode->mode)) return -EPERM;   /* Linux: no hard links to directories */
-	vfs_inode_t *old_in = od->inode;   /* the next resolve may reuse a volatile dentry */
+	vfs_inode_t *old_in = NULL;
+	vfs_dentry_t *old_mnt = NULL;
+	int put = 0;
+	if (!follow) old_in = link_source_nofollow(oldpath, &old_mnt, &put);
+	if (!old_in) {
+		vfs_dentry_t *od = vfs_dentry_resolve(oldpath);
+		if (!od || !od->inode) return -ENOENT;
+		if (S_ISDIR(od->inode->mode)) return -EPERM;   /* Linux: no hard links to directories */
+		old_in = od->inode;   /* the next resolve may reuse a volatile dentry */
+		old_mnt = dentry_mnt_root(od);
+	}
+	int r = vfs_link_inode(old_in, old_mnt, newpath);
+	if (put) vfs_inode_free(old_in);
+	return r;
+}
+
+static int vfs_link_inode(vfs_inode_t *old_in, vfs_dentry_t *old_mnt, const char *newpath)
+{
 	if (old_in->iops == &snapshot_iops) return -EXDEV;   /* a copy, not the file */
-	vfs_dentry_t *old_mnt = dentry_mnt_root(od);
 
 	const char *new_name;
 	char *new_dir = vfs_parent_alloc(newpath, &new_name);

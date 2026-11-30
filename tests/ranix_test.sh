@@ -800,6 +800,7 @@ check "c-ext2rw-1k"       "OK"                 "$(timeout 40 /bin/test_ext2rw /m
 check "c-ext2rw-4k"       "OK"                 "$(timeout 40 /bin/test_ext2rw /mnt2 2>&1 | tail -1)"
 check "c-lockfair"        "OK"                 "$(timeout 30 /bin/test_lockfair /mnt2 2>&1 | tail -1)"
 check "c-fsyncscope"      "OK"                 "$(timeout 30 /bin/test_fsyncscope /mnt2 2>&1 | tail -1)"
+check "c-linksym"         "OK"                 "$(timeout 30 /bin/test_linksym /tmp /mnt2 2>&1 | tail -1)"
 # one cached entry per name: a name made and removed while others look it up is
 # gone afterwards (11-24 Casper: a second entry outlived rm -rf build)
 check "c-dentrydup-ext2"  "OK"                 "$(timeout 60 /bin/test_dentrydup /mnt2 3 2>&1 | tail -1)"

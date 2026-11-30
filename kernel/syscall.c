@@ -816,7 +816,7 @@ static int syscall_files(long n, const long *a, long *ret)
 	case SYS_ARCH_FCHOWNAT: *ret = sys_fchownat((int)a[0], (const char*)a[1], (uid_t)a[2], (gid_t)a[3], (int)a[4]); break;
 	case SYS_ARCH_READLINKAT: *ret = sys_readlinkat_vfs((int)a[0], (const char*)a[1], (char*)a[2], (size_t)a[3]); break;
 	case SYS_ARCH_SYMLINKAT: *ret = sys_symlinkat((const char*)a[0], (int)a[1], (const char*)a[2]); break;
-	case SYS_ARCH_LINKAT:   *ret = sys_linkat((int)a[0], (const char*)a[1], (int)a[2], (const char*)a[3], 0); break;
+	case SYS_ARCH_LINKAT:   *ret = sys_linkat((int)a[0], (const char*)a[1], (int)a[2], (const char*)a[3], (int)a[4]); break;   /* flags: AT_SYMLINK_FOLLOW was dropped */
 	case SYS_ARCH_FACCESSAT:  *ret = sys_faccessat((int)a[0], (const char*)a[1], (int)a[2], 0); break;   /* three arguments */
 	case SYS_ARCH_FACCESSAT2: *ret = sys_faccessat((int)a[0], (const char*)a[1], (int)a[2], (int)a[3]); break;
 	/* ── poll / select ───────────────────────────────────── */

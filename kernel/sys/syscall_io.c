@@ -675,11 +675,7 @@ static long sys_linkat(int od, const char *o, int nd, const char *n, int f)
 	if ((r = resolve_path(ko, od, o)) || (r = resolve_path(kn, nd, n)))
 		ret = r;
 	else {
-		vfs_stat_t ls = {0};
-		if (!(f & AT_SYMLINK_FOLLOW) && vfs_lstat(ko, &ls) == 0 && S_ISLNK(ls.mode))
-			ret = -22;                          /* hardlink to a symlink unsupported */
-		else
-			ret = vfs_link(ko, kn);
+		ret = vfs_link(ko, kn, (f & AT_SYMLINK_FOLLOW) != 0);
 	}
 	kfree(ko); kfree(kn);
 	return ret;
