@@ -25,12 +25,10 @@ static int copy_path_from_user(char *dst, const char *upath)
  * open("new/", O_CREAT) EISDIR. 0 for "/" itself. */
 static int upath_dir_slash(const char *upath)
 {
-	char *b = kmalloc(PATH_MAX);
+	PATHBUF(b);   /* cached, unzeroed: a zeroed 4 KB per stat made it 35% slower than 11-20 */
 	if (!b) return 0;
 	int n = copy_path_from_user(b, upath) ? 0 : (int)strlen(b);
-	int r = n > 1 && b[n - 1] == '/';
-	kfree(b);
-	return r;
+	return n > 1 && b[n - 1] == '/';
 }
 
 static void path_trim_trailing_slash(char *p)
@@ -69,7 +67,7 @@ static int resolve_path(char *out, int dirfd, const char *upath)
 	if (!out[0]) return -ENOENT;
 	process_t *p = task_current();
 	if (out[0] == '/') { path_trim_trailing_slash(out); return vfs_walk_from(p, NULL); }
-	char *tmp = kmalloc(PATH_MAX);
+	char *tmp = pathbuf_get();          /* the cache, as kp itself */
 	if (!tmp) return -ENOMEM;
 	vfs_dentry_t *top = NULL;
 	if (dirfd == AT_FDCWD) {
@@ -82,12 +80,12 @@ static int resolve_path(char *out, int dirfd, const char *upath)
 	if (!r) r = vfs_walk_from(p, top);
 	int blen = r ? 0 : (int)strlen(tmp), plen = (int)strlen(out);
 	if (!r && blen + 1 + plen >= PATH_MAX) r = -36;
-	if (r) { kfree(tmp); return r; }
+	if (r) { pathbuf_release(tmp); return r; }
 	if (blen == 0 || tmp[blen - 1] != '/') tmp[blen++] = '/';
 	memcpy(tmp + blen, out, plen);
 	tmp[blen + plen] = '\0';
 	memcpy(out, tmp, blen + plen + 1);
-	kfree(tmp);
+	pathbuf_release(tmp);
 	path_trim_trailing_slash(out);
 	return 0;
 }

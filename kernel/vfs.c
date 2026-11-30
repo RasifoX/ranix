@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/pathbuf.h>
 #include <kernel/hal.h>
 #include <kernel/vfs.h>
 #include <kernel/proc.h>
@@ -1485,11 +1486,11 @@ static int walk_init(walk_t *w, const char *path, char *rp, char **workp)
 	/* mutable work buffer so symlink splicing can rewrite the path. Heap-backed
 	 * (PATH_MAX): a stack array this large would blow the kernel stack once
 	 * overlayfs lookup re-enters this resolver. */
-	char *work = kmalloc_buf(PATH_MAX);
+	char *work = pathbuf_get();   /* the cache: a heap block per walk was a tenth of stat() */
 	if (!work) { spin_unlock_irq(&vfs_lock, w->f); return -1; }
 	int wi = 0;
 	while (wi < PATH_MAX - 1 && path[wi]) { work[wi] = path[wi]; wi++; }
-	if (path[wi]) { kfree(work); spin_unlock_irq(&vfs_lock, w->f); return -1; }
+	if (path[wi]) { pathbuf_release(work); spin_unlock_irq(&vfs_lock, w->f); return -1; }
 	work[wi] = '\0';
 
 	/* chroot: an absolute path is relative to the process's own root, not the
@@ -1624,7 +1625,7 @@ static vfs_dentry_t *resolve_walk_ms(const char *path, unsigned long *mflags, ch
 	/* prev_volatile (if set) is the FINAL component's inode — freed by vfs_close */
 	spin_unlock_irq(&vfs_lock, w.f);
 out:
-	kfree(work);
+	pathbuf_release(work);
 	if (ms) {
 		ms->n = w.d ? w.nmnt : 0;
 		ms->start = w.start;
