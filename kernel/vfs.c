@@ -3890,8 +3890,17 @@ int vfs_rename(const char *old_path, const char *new_path)
 	dir_locked = 1;
 	/* a directory takes along the tasks standing in it (fs_rename_cwds); looked
 	 * up before the parents, whose dentries a later walk may reuse */
-	vfs_stat_t mst;
-	int moving_dir = vfs_lstat(old_path, &mst) == 0 && S_ISDIR(mst.mode);
+	vfs_stat_t mst, tst;
+	int old_ok = vfs_lstat(old_path, &mst) == 0;
+	int moving_dir = old_ok && S_ISDIR(mst.mode);
+	/* the target must be of the same kind, as Linux: a file over a directory is
+	 * EISDIR, a directory over a file ENOTDIR (LTP rename05, rename07: the
+	 * filesystem replaced it). Two names of one file: nothing to do. */
+	if (old_ok && vfs_lstat(new_path, &tst) == 0) {
+		if (tst.sdev && tst.ino == mst.ino && tst.sdev == mst.sdev) { ret = 0; goto out; }   /* sdev 0: unknown */
+		if (moving_dir && !S_ISDIR(tst.mode)) { ret = -ENOTDIR; goto out; }
+		if (!moving_dir && S_ISDIR(tst.mode)) { ret = -EISDIR; goto out; }
+	}
 
 	vfs_dentry_t *old_parent = vfs_dentry_resolve(old_dir);
 	if (!old_parent || !old_parent->inode) { ret = -ENOENT; goto out; }
