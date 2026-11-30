@@ -424,6 +424,8 @@ static long sys_truncate(const char *path, off_t len)
 	if (r) return r;
 	if (vfs_inode_write_busy(in)) return -ETXTBSY;   /* swap's blocks, a running image */
 	if (!in->iops || !in->iops->truncate) return -EINVAL;
+	r = vfs_lease_break_truncate(in);   /* as an open for writing would */
+	if (r) return r;
 	return in->iops->truncate(in, len);
 }
 
@@ -739,22 +741,20 @@ static long fcntl_owner(int fd, int cmd, uint64_t arg)
 	return -EINVAL;
 }
 
-/* Leases are not kept: a lease that is never broken would promise what it
- * cannot. One that could not be had anyway gets Linux's answer, EAGAIN (the
- * file is open for writing, or open elsewhere for a write lease); the rest is
- * EINVAL, as on a Linux with leases off. There is never one to report. */
+/* F_SETLEASE / F_GETLEASE (kernel/vfs.c keeps and breaks them). Taking one
+ * needs the file's owner or CAP_LEASE, as Linux. */
 static long fcntl_lease(int fd, int cmd, uint64_t arg)
 {
-	vfs_file_t *f = fd_get(task_current()->fds, fd);
+	process_t *p = task_current();
+	vfs_file_t *f = fget(p->fds, fd);   /* pinned: a sibling close must not free it */
 	if (!f) return -EBADF;
-	if (cmd == F_GETLEASE) return 2;   /* F_UNLCK */
-	if (!f->inode || !S_ISREG(f->inode->mode)) return -EINVAL;
-	if (arg == 2) return 0;            /* F_UNLCK: there is none to drop */
-	if (arg != 0 && arg != 1) return -EINVAL;
-	int writable = (f->flags & 3) != 0;
-	if (arg == 0 && writable) return -EAGAIN;                    /* F_RDLCK */
-	if (arg == 1 && f->inode->open_refs > 1) return -EAGAIN;     /* F_WRLCK */
-	return -EINVAL;
+	long r;
+	if (cmd == F_GETLEASE) r = vfs_lease_get(f);
+	else if (!f->inode || !S_ISREG(f->inode->mode)) r = -EINVAL;
+	else if ((int)arg != 2 && task_fsuid(p) != f->inode->uid && !capable_task(p, CAP_LEASE)) r = -EACCES;
+	else r = vfs_lease_set(f, (int)arg);
+	fput(f);
+	return r;
 }
 
 /* The ABI's fcntl number as the generic one (asm/fcntl.h names where it differs:

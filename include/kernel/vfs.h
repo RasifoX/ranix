@@ -247,6 +247,8 @@ typedef struct vfs_inode {
     uint32_t     atime_nsec, mtime_nsec, ctime_nsec;
     void        *flock_ex;   /* vfs_file holding an exclusive flock, or NULL */
     int          flock_sh;   /* count of shared flock holders */
+    struct vfs_file *leases; /* open files holding an F_SETLEASE lease on it (lease_lock) */
+    uint32_t     write_refs; /* open files opened for writing, for a read lease (vfs_open) */
     int          in_grave;   /* queued for iops->evict */
     void        *retired_by; /* who queued it: a debugging aid */
     int          dotdot_lookup; /* no_cache dir: lookup("..") names its parent, NULL at the mount root */
@@ -263,6 +265,11 @@ typedef struct vfs_file {
     char         path[256];
     void        *priv;       /* per-open private data (e.g. captured namespace) */
     int          flock_held; /* this open file's flock: 0, LOCK_SH(1) or LOCK_EX(2) */
+    uint8_t      lease;      /* F_SETLEASE: its type + 1, 0 none */
+    uint8_t      lease_to;   /* being broken: the type + 1 it must come down to, 0 not */
+    uint8_t      write_counted; /* counted in its inode's write_refs */
+    uint64_t     lease_deadline; /* mono ns: the break is forced then (lease-break-time) */
+    struct vfs_file *lease_next; /* the inode's next leased file */
     unsigned long mnt_flags; /* MS_* of the mount it was opened through; 0 if no path */
     char        *lpath;      /* kmalloc'd absolute path when it does not fit path[]; else NULL */
     void        *bdev;       /* block device of the filesystem it is on, held while open */
@@ -438,6 +445,13 @@ int        vfs_close(int fd);
 void       vfs_file_put(vfs_file_t *f);
 int        vfs_flock_try(vfs_file_t *f, int cmd);   /* cmd: 1=LOCK_SH 2=LOCK_EX */
 void       vfs_flock_release(vfs_file_t *f);
+/* File leases (fcntl F_SETLEASE): types are F_RDLCK 0, F_WRLCK 1, F_UNLCK 2. */
+extern int vfs_lease_break_time;                 /* /proc/sys/fs/lease-break-time, seconds */
+long       vfs_lease_set(vfs_file_t *f, int type);
+int        vfs_lease_get(vfs_file_t *f);
+int        vfs_lease_break(vfs_inode_t *in, int for_write, int nonblock);
+int        vfs_lease_break_truncate(vfs_inode_t *in);   /* truncate(2) by name */
+void       vfs_file_signal_owner(vfs_file_t *f); /* kernel/sys/syscall_sig.c */
 int        vfs_posix_setlk(void *inode, long pid, int type, int64_t start, int64_t end);
 void       vfs_posix_unlock(void *inode, long pid, int64_t start, int64_t end);
 int        vfs_posix_getlk(void *inode, long pid, int *type, int64_t *start, int64_t *end, int *holder_pid);

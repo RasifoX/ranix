@@ -2631,10 +2631,37 @@ static void deny_write_end(vfs_file_t *f)
 
 /* Drop a file reference; the last one tears the file down. Canonical teardown
  * shared by vfs_close, fd_table_destroy and the fget() readers. */
+static void lease_release(vfs_file_t *f);   /* file leases, below */
+
+/* vfs_open: a lease on the file is broken before it opens (may wait) */
+static int open_lease_break(vfs_inode_t *in, int flags, int opath)
+{
+	if (opath || !S_ISREG(in->mode) || !__atomic_load_n(&in->leases, __ATOMIC_ACQUIRE)) return 0;
+	vfs_walk_done(task_current());   /* a lease break may wait lease-break-time */
+	return vfs_lease_break(in, (flags & 3) || (flags & O_TRUNC), flags & O_NONBLOCK);
+}
+
+/* vfs_open: an open for writing, counted so a read lease is refused meanwhile */
+static void open_count_writer(vfs_inode_t *in, vfs_file_t *f)
+{
+	atomic_fetch_add32((volatile uint32_t *)&in->write_refs, 1);
+	f->write_counted = 1;
+}
+
+/* vfs_open's failure after the inode was held: let go of what it took */
+static void open_fail(vfs_inode_t *in, vfs_file_t *f)
+{
+	if (f->write_counted) atomic_sub_fetch32((volatile uint32_t *)&in->write_refs, 1);
+	vfs_inode_drop_open(in);
+	file_free(f);
+}
+
 void fput(vfs_file_t *f)
 {
 	if (!f) return;
 	if (atomic_sub_fetch32((volatile uint32_t *)&f->refcount, 1) != 0) return;
+	lease_release(f);
+	if (f->write_counted) atomic_sub_fetch32((volatile uint32_t *)&f->inode->write_refs, 1);
 	vfs_flock_release(f);
 	vfs_posix_drop_ofd(f);
 	vfs_dnotify_flush(f, NULL);
@@ -2996,6 +3023,7 @@ make_file:;
 	atomic_fetch_add32((volatile uint32_t *)&inode->open_refs, 1);
 	if (open_write_refused(inode, flags, opath)) { vfs_inode_drop_open(inode); file_free(f); return -ETXTBSY; }
 	if (!S_ISREG(inode->mode) && !S_ISDIR(inode->mode)) vfs_walk_done(task_current());
+	{ int lb = open_lease_break(inode, flags, opath); if (lb) { open_fail(inode, f); return lb; } }
 
 	int orc = (!opath && inode->fops && inode->fops->open) ? inode->fops->open(inode, f, flags) : 0;
 	if (orc != 0) {
@@ -3004,17 +3032,172 @@ make_file:;
 		return orc;
 	}
 
+	if (!opath && (flags & 3)) open_count_writer(inode, f);
 	int fd = fd_alloc(fds, f);
 	if (fd < 0) {
 		/* open ran, so its state (a pty pair, a fifo end) needs close */
 		if (!opath && inode->fops && inode->fops->close) inode->fops->close(f);
-		vfs_inode_drop_open(inode);
-		file_free(f);
+		open_fail(inode, f);
 		return fd;
 	}
 	if (flags & O_CLOEXEC) BM_SET(fds->cloexec, fd);
 	if (!opath) notify_file(f, IN_OPEN);
 	return fd;
+}
+
+/* ── File leases: fcntl F_SETLEASE ──
+ * A lease is held by an open file description. An open (or truncate) that
+ * conflicts with one - any open against a write lease, an open for writing or a
+ * truncate against a read lease - breaks it: the holder's owner (set to the
+ * caller when the lease was taken, unless F_SETOWN had one) gets F_SETSIG's
+ * signal, SIGIO by default, and the opener waits until the holder downgrades or
+ * lets go, or lease-break-time seconds pass and the kernel does it; with
+ * O_NONBLOCK it gets EWOULDBLOCK at once. As Linux (fs/locks.c). Samba and
+ * NFS servers keep their caches coherent this way. */
+#define LEASE_RD   (0 + 1)   /* F_RDLCK + 1 */
+#define LEASE_WR   (1 + 1)   /* F_WRLCK + 1 */
+#define LEASE_NONE (2 + 1)   /* F_UNLCK + 1: a break's target, the lease removed */
+static spinlock_t lease_lock = SPINLOCK_INIT;
+int vfs_lease_break_time = 45;
+
+static void lease_unlink_locked(vfs_file_t *f)
+{
+	for (vfs_file_t **pp = &f->inode->leases; *pp; pp = &(*pp)->lease_next)
+		if (*pp == f) { *pp = f->lease_next; break; }
+	f->lease_next = NULL;
+	f->lease = f->lease_to = 0;
+}
+
+static void lease_release(vfs_file_t *f)
+{
+	if (!f || !f->lease) return;
+	uint64_t fl = spin_lock_irq(&lease_lock);
+	if (f->lease) lease_unlink_locked(f);
+	spin_unlock_irq(&lease_lock, fl);
+}
+
+/* Is there a lease on in, other than f's, that type would conflict with? */
+static int lease_other_locked(vfs_inode_t *in, vfs_file_t *f)
+{
+	for (vfs_file_t *o = in->leases; o; o = o->lease_next)
+		if (o != f) return 1;
+	return 0;
+}
+
+long vfs_lease_set(vfs_file_t *f, int type)
+{
+	vfs_inode_t *in = f->inode;
+	if (!in || !S_ISREG(in->mode)) return -EINVAL;
+	if (type != 0 && type != 1 && type != 2) return -EINVAL;
+	long r = 0;
+	uint64_t fl = spin_lock_irq(&lease_lock);
+	if (type == 2) {                                   /* F_UNLCK */
+		if (f->lease) lease_unlink_locked(f);
+	} else if (f->lease_to) {
+		/* being broken: only coming down to what the break asks for */
+		if (type == 0 && f->lease_to == LEASE_RD) { f->lease = LEASE_RD; f->lease_to = 0; }
+		else if (!(type == 0 && f->lease == LEASE_RD)) r = -EAGAIN;
+	} else if (type == 0) {                            /* F_RDLCK */
+		/* no writer at all, this file included; no write lease elsewhere */
+		uint32_t mine = f->write_counted ? 1 : 0;
+		if ((f->flags & 3) != 0 || in->write_refs > mine) r = -EAGAIN;
+		for (vfs_file_t *o = in->leases; o && !r; o = o->lease_next)
+			if (o != f && o->lease == LEASE_WR) r = -EAGAIN;
+	} else {                                           /* F_WRLCK */
+		/* open nowhere else: this file is the inode's only open one */
+		if (in->open_refs > 1 || lease_other_locked(in, f)) r = -EAGAIN;
+	}
+	if (!r && type != 2 && !f->lease_to) {
+		if (!f->lease) { f->lease_next = in->leases; in->leases = f; }
+		f->lease = (uint8_t)(type + 1);
+	}
+	spin_unlock_irq(&lease_lock, fl);
+	if (!r && type != 2 && !f->owner) {   /* who the break signals, if F_SETOWN named none */
+		process_t *p = task_current();
+		f->owner = p->tgid ? p->tgid : p->pid;
+		f->owner_type = 1;   /* F_OWNER_PID */
+	}
+	return r;
+}
+
+/* F_GETLEASE: the lease, or while it is being broken what it must come down to */
+int vfs_lease_get(vfs_file_t *f)
+{
+	uint64_t fl = spin_lock_irq(&lease_lock);
+	int t = f->lease_to ? f->lease_to - 1 : f->lease ? f->lease - 1 : 2;
+	spin_unlock_irq(&lease_lock, fl);
+	return t;
+}
+
+/* Does lease l stand in the way of an open for_write (or for reading)? */
+static int lease_conflicts(vfs_file_t *l, int for_write)
+{
+	return l->lease && (for_write || l->lease == LEASE_WR);
+}
+
+#define LEASE_SIGNAL_MAX 8
+
+/* Break what stands in the way of an open of in (for_write: writing or truncate).
+ * 0 when nothing does any more; -EWOULDBLOCK for nonblock; -EINTR on a signal.
+ * The caller holds the inode (an open reference) and no lock: this may sleep for
+ * lease-break-time. */
+static int lease_break_inner(vfs_inode_t *in, int for_write, int nonblock);
+
+/* truncate(2) by name: the inode is held like an open's while the break waits */
+int vfs_lease_break_truncate(vfs_inode_t *in)
+{
+	if (!in || !__atomic_load_n(&in->leases, __ATOMIC_ACQUIRE)) return 0;
+	atomic_fetch_add32((volatile uint32_t *)&in->open_refs, 1);
+	vfs_walk_done(task_current());
+	int r = lease_break_inner(in, 1, 0);
+	if (vfs_inode_drop_open(in)) vfs_inode_free(in);
+	return r;
+}
+
+int vfs_lease_break(vfs_inode_t *in, int for_write, int nonblock)
+{
+	return lease_break_inner(in, for_write, nonblock);
+}
+
+static int lease_break_inner(vfs_inode_t *in, int for_write, int nonblock)
+{
+	if (!in || !__atomic_load_n(&in->leases, __ATOMIC_ACQUIRE)) return 0;
+	uint8_t target = for_write ? LEASE_NONE : LEASE_RD;
+	for (;;) {
+		vfs_file_t *sig[LEASE_SIGNAL_MAX];
+		int nsig = 0, conflict = 0;
+		uint64_t now = mono_ns(), next = ~0ULL;
+		uint64_t fl = spin_lock_irq(&lease_lock);
+		vfs_file_t *l = in->leases;
+		while (l) {
+			vfs_file_t *nx = l->lease_next;
+			if (!lease_conflicts(l, for_write)) { l = nx; continue; }
+			if (!l->lease_to || l->lease_to < target) {   /* newly broken, or further */
+				if (!l->lease_to)
+					l->lease_deadline = now + (uint64_t)vfs_lease_break_time * 1000000000ULL;
+				l->lease_to = target;
+				if (nsig < LEASE_SIGNAL_MAX) {
+					atomic_fetch_add32((volatile uint32_t *)&l->refcount, 1);
+					sig[nsig++] = l;
+				}
+			}
+			if (!nonblock && now >= l->lease_deadline) {   /* its holder had the time it gets */
+				if (l->lease_to == LEASE_NONE) lease_unlink_locked(l);
+				else { l->lease = LEASE_RD; l->lease_to = 0; }
+			} else {
+				conflict = 1;
+				if (l->lease_deadline < next) next = l->lease_deadline;
+			}
+			l = nx;
+		}
+		spin_unlock_irq(&lease_lock, fl);
+		for (int i = 0; i < nsig; i++) { vfs_file_signal_owner(sig[i]); fput(sig[i]); }
+		if (!conflict) return 0;
+		if (nonblock) return -EWOULDBLOCK;
+		if (task_has_actionable_signal()) return -EINTR;
+		uint64_t poll = now + 10000000ULL;   /* the holder's F_SETLEASE is seen within 10 ms */
+		task_sleep_until_ns(next < poll ? next : poll);
+	}
 }
 
 /* ── flock(2): BSD whole-file advisory locks, tied to the open file ──

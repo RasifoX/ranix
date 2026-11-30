@@ -85,7 +85,15 @@ static long tkill_task(process_t *t, int sig)
  * signal F_SETSIG chose, SIGIO by default. */
 void vfs_file_sigio(vfs_file_t *f)
 {
-	if (!f || !(f->flags & O_ASYNC) || !f->owner) return;
+	if (!f || !(f->flags & O_ASYNC)) return;
+	vfs_file_signal_owner(f);
+}
+
+/* The open file's owner hears F_SETSIG's signal, SIGIO by default: O_ASYNC
+ * readiness, a lease being broken. */
+void vfs_file_signal_owner(vfs_file_t *f)
+{
+	if (!f || !f->owner) return;
 	int sig = f->owner_sig ? f->owner_sig : SIGIO;
 	if (f->owner > 0) {
 		process_t *p = proc_get(f->owner);

@@ -28,6 +28,7 @@
 #define CAP_SYS_PTRACE       19
 #define CAP_SYS_CHROOT       18
 #define CAP_MKNOD            27
+#define CAP_LEASE            28
 #define CAP_SYS_BOOT         22
 #define CAP_SYS_NICE         23
 #define CAP_SYS_RESOURCE     24
