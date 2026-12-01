@@ -38,6 +38,7 @@
 #include <kernel/watchdog.h>
 #include <kernel/sysvipc.h>
 #include <kernel/psi.h>
+#include <kernel/rlimit.h>
 
 /*
  * procfs — virtual filesystem at /proc.
@@ -640,6 +641,7 @@ typedef struct {
 #define PROC_F_SYS_LEAK_SCAN      114   /* /proc/sys/vm/leak_scan (Ranix): seconds between scans, 0 off */
 #define PROC_F_KVM_EXITS 115   /* the host KVM's exits by reason (arch_kvm_exits_fill) */
 #define PROC_F_SYS_LEASE_BREAK    116   /* /proc/sys/fs/lease-break-time: seconds a lease holder gets */
+#define PROC_F_SYS_NR_OPEN        117   /* /proc/sys/fs/nr_open: RLIMIT_NOFILE's ceiling */
 #define PROC_F_SYS_DOMAINNAME    32
 #define PROC_F_SYS_OVERCOMMIT    33
 #define PROC_F_SYS_NGROUPS_MAX   34
@@ -950,6 +952,7 @@ static int fill_sysctl(char *tmp, size_t sz, int type)
 	case PROC_F_SYS_MMAP_MIN:       { pb_t b = {tmp,sz}; pb_u64(&b,MMAP_MIN_ADDR); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_SUID_DUMPABLE:  { pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)suid_dumpable); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_LEASE_BREAK:    { pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)vfs_lease_break_time); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_NR_OPEN:        { pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)fs_nr_open); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	default: n = 0; break;
 	}
 	return n;
@@ -1223,6 +1226,7 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 	if (pr->type == PROC_F_SYS_SWAP_DRAIN) return sysctl_write_root_int(buf, len, 86400, &vm_swap_drain);
 	if (pr->type == PROC_F_SYS_LEAK_SCAN) return sysctl_write_root_int(buf, len, 86400, &vm_leak_scan);
 	if (pr->type == PROC_F_SYS_LEASE_BREAK) return sysctl_write_root_int(buf, len, 86400, &vfs_lease_break_time);
+	if (pr->type == PROC_F_SYS_NR_OPEN) return sysctl_write_root_int(buf, len, 0x7FFFFFF8, &fs_nr_open);
 	if (pr->type >= PROC_F_SYS_INOTIFY_FIRST && pr->type <= PROC_F_SYS_INOTIFY_FIRST + 2)
 		return sysctl_write_inotify(pr->type, buf, len);
 	if (pr->type == PROC_F_SYS_IP_FORWARD) return sysctl_write_ip_forward(buf, len);
@@ -3334,6 +3338,7 @@ static procfs_sysfile_t sys_fs_files[] = {
 	{ "dentry-state", PROC_F_SYS_DENTRY  },
 	{ "suid_dumpable", PROC_F_SYS_SUID_DUMPABLE },
 	{ "lease-break-time", PROC_F_SYS_LEASE_BREAK },
+	{ "nr_open", PROC_F_SYS_NR_OPEN },
 };
 #define SYS_FS_N ((int)(sizeof(sys_fs_files) / sizeof(sys_fs_files[0])))
 
@@ -3360,6 +3365,7 @@ static vfs_inode_t *procfs_sysfile_inode(int type)
 	           type == PROC_F_SYS_SWAP_DRAIN ||
 	           type == PROC_F_SYS_LEAK_SCAN ||
 	           type == PROC_F_SYS_LEASE_BREAK ||
+	           type == PROC_F_SYS_NR_OPEN ||
 	           type == PROC_F_SYS_RANIX_DEADLINE ||
 	           type == PROC_F_SYS_RANIX_SPLASH ||
 	           type == PROC_F_SYS_IPC_FIRST + 5))   /* msgmni */

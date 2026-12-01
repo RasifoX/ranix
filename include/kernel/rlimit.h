@@ -21,6 +21,9 @@
 #ifndef RLIMIT_NPROC
 #define RLIMIT_NPROC   6
 #endif
+/* /proc/sys/fs/nr_open: the most RLIMIT_NOFILE's hard limit may be (Linux's 1048576) */
+extern int fs_nr_open;
+
 #ifndef RLIMIT_NOFILE
 #define RLIMIT_NOFILE  7
 #endif

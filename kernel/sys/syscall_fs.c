@@ -1047,11 +1047,16 @@ static void rlimit_seed(process_t *p)
 	p->rlim_set = 1;
 }
 
+int fs_nr_open = 1048576;
+
 static long do_setrlimit(process_t *p, int res, uint64_t cur, uint64_t max)
 {
 	if (res < 0 || res >= RLIM_NLIMITS) return -EINVAL;
 	rlimit_seed(p);
 	if (max != RLIM_INFINITY && cur > max) return -EINVAL;
+	/* no file limit above nr_open, root's neither, as Linux (LTP setrlimit03
+	 * set 1048577 and RLIM_INFINITY) */
+	if (res == RLIMIT_NOFILE && max > (uint64_t)fs_nr_open) return -EPERM;
 	/* raising the hard limit needs privilege; RLIM_INFINITY is the top value, so
 	 * lowering from it is always allowed. The caller's, not the target's, for
 	 * prlimit on another task. */
