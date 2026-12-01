@@ -3607,10 +3607,26 @@ off_t vfs_seek(int fd, off_t off, int whence)
 	    !(f->inode->fops && f->inode->fops->seek)) return -ESPIPE;          /* S_IFCHR */
 	if (f->inode && (f->inode->mode & 0170000) == 0140000) return -ESPIPE;   /* S_IFSOCK: pread/pwrite too */
 
+	off_t newpos;
+	if ((whence == SEEK_DATA || whence == SEEK_HOLE) && f->inode && S_ISREG(f->inode->mode)) {
+		/* before a filesystem's own seek (ext2, ntfs know only SET/CUR/END):
+		 * one that knows its holes says where they are; any other regular file
+		 * is data up to EOF, where the one hole is (Linux's
+		 * generic_file_llseek_size); an offset at or past EOF is ENXIO */
+		if (f->inode->fops && f->inode->fops->seek_data) {
+			newpos = f->inode->fops->seek_data(f->inode, off, whence == SEEK_HOLE);
+			if (newpos < 0) return newpos;
+		} else {
+			if (off < 0 || (uint64_t)off >= f->inode->size) return -ENXIO;
+			newpos = whence == SEEK_HOLE ? (off_t)f->inode->size : off;
+		}
+		f->pos = newpos;
+		return newpos;
+	}
+
 	if (f->inode->fops && f->inode->fops->seek)
 		return f->inode->fops->seek(f, off, whence);
 
-	off_t newpos;
 	switch (whence) {
 	case SEEK_SET: newpos = off; break;
 	case SEEK_CUR: newpos = f->pos + off; break;

@@ -136,6 +136,7 @@ static vfs_fops_t tmpfs_fops = {
 	.mmap  = pagefile_mmap,
 	.mmap_page = pagefile_mmap_page,   /* mappings fault pages in, holding the file */
 	.punch_hole = pagefile_punch,
+	.seek_data = pagefile_seek_data,
 	.mmap_cacheable = 1,
 };
 

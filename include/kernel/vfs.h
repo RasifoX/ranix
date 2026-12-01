@@ -88,6 +88,8 @@
 #define SEEK_SET   0
 #define SEEK_CUR   1
 #define SEEK_END   2
+#define SEEK_DATA  3
+#define SEEK_HOLE  4
 
 /* ── mount flags (subset of the Linux MS_* ABI) ──────────── */
 #define MS_RDONLY  0x0001
@@ -201,6 +203,7 @@ typedef struct {
      * freed" for this file, so an edge comes only from its own direction */
     void    (*poll_gens)(struct vfs_file *file, uint64_t *in_gen, uint64_t *out_gen);
     int     (*punch_hole)(struct vfs_inode *in, uint64_t off, uint64_t len);   /* fallocate PUNCH_HOLE */
+    off_t   (*seek_data)(struct vfs_inode *in, off_t off, int hole);   /* SEEK_DATA (0) / SEEK_HOLE (1); none: the whole file is data */
     uint64_t (*mmap)(struct vfs_file *file, off_t off); /* returns physical address */
     int      mmap_keep_pages; /* kernel owns the pages: unmap must not free them */
     int mmap_wc;      /* map write-combining: a framebuffer */

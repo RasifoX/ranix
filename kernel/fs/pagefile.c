@@ -348,6 +348,52 @@ uint64_t pagefile_mmap_page(vfs_file_t *f, off_t off, int shared_write)
  * and the whole pages among them go back (a mapped one is zeroed in place, as
  * truncate does); the size stays. Ranix could not punch a hole on tmpfs or a
  * memfd (EOPNOTSUPP: LTP memfd_create01). */
+#define PF_NONE (~0ULL)
+
+/* The first page index at or past start that holds a page (want 1) or none
+ * (want 0), under the node at slot e of the given level covering base onward;
+ * PF_NONE when the subtree has no such index. Empty subtrees are skipped whole,
+ * so a sparse file is not walked page by page. */
+static uint64_t pf_next(uint64_t e, int level, uint64_t base, uint64_t start, int want)
+{
+	uint64_t span = 1ULL << (FANOUT_BITS * level);   /* pages under this node */
+	if (!e) return want ? PF_NONE : (start > base ? start : base);
+	if (level == 0) return want ? (start > base ? start : base) : PF_NONE;
+	uint64_t cs = span >> FANOUT_BITS;
+	uint32_t i = start > base ? (uint32_t)((start - base) / cs) : 0;
+	for (; i < FANOUT; i++) {
+		uint64_t r = pf_next(slots(e)[i], level - 1, base + i * cs, start, want);
+		if (r != PF_NONE) return r;
+	}
+	return PF_NONE;
+}
+
+/* lseek SEEK_DATA / SEEK_HOLE on a pagefile, as Linux's shmem_file_llseek: page
+ * granular, a hole runs to EOF at the latest (EOF is a hole), and an offset at
+ * or past EOF is ENXIO. */
+off_t pagefile_seek_data(vfs_inode_t *in, off_t off, int hole)
+{
+	pagefile_t *pf = in->priv;
+	uint64_t size = in->size;
+	if (off < 0 || (uint64_t)off >= size) return -ENXIO;
+	if (!pf) return hole ? (off_t)size : off;
+	uint64_t start = (uint64_t)off >> PAGE_SHIFT, idx;
+	uint64_t l = spin_lock_irq(&pf->lock);
+	if (start >> (FANOUT_BITS * pf->height))   /* past what the tree covers: all hole */
+		idx = hole ? start : PF_NONE;
+	else
+		idx = pf_next(pf->root, pf->height, 0, start, !hole);
+	spin_unlock_irq(&pf->lock, l);
+	if (hole) {
+		uint64_t at = idx == PF_NONE ? size : idx << PAGE_SHIFT;
+		if (at < (uint64_t)off) at = (uint64_t)off;
+		return (off_t)(at < size ? at : size);
+	}
+	if (idx == PF_NONE || (idx << PAGE_SHIFT) >= size) return -ENXIO;
+	uint64_t at = idx << PAGE_SHIFT;
+	return (off_t)(at > (uint64_t)off ? at : (uint64_t)off);
+}
+
 int pagefile_punch(vfs_inode_t *in, uint64_t off, uint64_t len)
 {
 	pagefile_t *pf = in->priv;
