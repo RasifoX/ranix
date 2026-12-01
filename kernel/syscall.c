@@ -642,7 +642,7 @@ static int slowsys_waits(long n)
 {
 	switch (n) {
 	case SYS_ARCH_NANOSLEEP: case SYS_ARCH_CLOCK_NANOSLEEP: case SYS_ARCH_WAIT4:
-	case SYS_ARCH_WAITID: case SYS_ARCH_FUTEX: case SYS_ARCH_PSELECT6: case SYS_ARCH_PPOLL:
+	case SYS_ARCH_WAITID: case SYS_ARCH_FUTEX: case SYS_ARCH_FUTEX_WAITV: case SYS_ARCH_PSELECT6: case SYS_ARCH_PPOLL:
 	case SYS_ARCH_EPOLL_PWAIT: case SYS_ARCH_EPOLL_PWAIT2:
 	ARCH_SYSCALL_LEGACY_WAIT_CASES
 		return 1;
@@ -894,6 +894,7 @@ static int syscall_process(arch_context_t *ctx, long n, const long *a, long *ret
 	case SYS_ARCH_TGKILL:     *ret = sys_tgkill((pid_t)a[0], (pid_t)a[1], (int)a[2]); break;
 	case SYS_ARCH_RT_SIGQUEUEINFO:   *ret = sys_rt_sigqueueinfo((pid_t)a[0], (int)a[1], (const void*)a[2]); break;
 	case SYS_ARCH_RT_TGSIGQUEUEINFO: *ret = sys_rt_tgsigqueueinfo((pid_t)a[0], (pid_t)a[1], (int)a[2], (const void*)a[3]); break;
+	case SYS_ARCH_FUTEX_WAITV: *ret = sys_futex_waitv((const struct futex_waitv_u *)a[0], (unsigned)a[1], (unsigned)a[2], (const linux_timespec_t *)a[3], (int)a[4]); break;
 	case SYS_ARCH_FUTEX:      *ret = sys_futex((uint32_t*)a[0], (int)a[1], (uint32_t)a[2], (linux_timespec_t*)a[3], (uint32_t*)a[4], (uint32_t)a[5]); break;
 	case SYS_ARCH_SCHED_YIELD: *ret = sys_sched_yield(); break;
 	case SYS_ARCH_SCHED_SETAFFINITY: *ret = sys_sched_setaffinity((pid_t)a[0], (size_t)a[1], (void*)a[2]); break;

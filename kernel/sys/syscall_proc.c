@@ -474,6 +474,115 @@ static long futex_wait(process_t *self, void *mm, uint32_t *key, uint32_t *uaddr
 	}
 }
 
+/* futex_waitv(2), as Linux (5.16): wait on up to 128 32-bit words at once,
+ * each with its value and FUTEX2_PRIVATE or not; the answer is the index of a
+ * word that was woken, EAGAIN when a word does not hold its value when the
+ * wait begins, ETIMEDOUT at an absolute time on CLOCK_MONOTONIC or
+ * CLOCK_REALTIME, EINTR for a signal. Ranix had none (ENOSYS: LTP
+ * futex_waitv01-03; Wine and Proton wait this way). The task is queued on
+ * every word; whichever FUTEX_WAKE finds it wakes it, and the others are taken
+ * off again. */
+#define FUTEX2_SIZE_U32  0x02
+#define FUTEX2_SIZE_MASK 0x03
+#define FUTEX2_PRIVATE_  0x80
+#define FUTEX_WAITV_MAX  128
+struct futex_waitv_u { uint64_t val, uaddr; uint32_t flags, reserved; };
+
+/* the waiters, read and checked: 0 or -errno; keys filled */
+static long futex_waitv_in(process_t *self, const struct futex_waitv_u *uw, unsigned nr,
+                           struct futex_waitv_u *w, futex_q_t *q)
+{
+	if (copy_from_user(w, uw, nr * sizeof *w) != 0) return -EFAULT;
+	for (unsigned i = 0; i < nr; i++) {
+		if (w[i].reserved || (w[i].flags & ~(FUTEX2_SIZE_MASK | FUTEX2_PRIVATE_)) ||
+		    (w[i].flags & FUTEX2_SIZE_MASK) != FUTEX2_SIZE_U32 || w[i].val > 0xffffffffULL)
+			return -EINVAL;
+		uint32_t *ua = (uint32_t *)(uintptr_t)w[i].uaddr;
+		void *mm; uint32_t *key;
+		long r = futex_key(self, (w[i].flags & FUTEX2_PRIVATE_) ? FUTEX_PRIVATE_FLAG : 0, ua, &mm, &key);
+		if (r) return r;
+		q[i] = (futex_q_t){ self, key, mm, 0, NULL };
+	}
+	return 0;
+}
+
+/* under futex_lock: take every waiter that is still queued off; the index of
+ * the first one woken, or -1 */
+static int futex_waitv_done(futex_q_t *q, unsigned nr)
+{
+	int first = -1;
+	for (unsigned i = 0; i < nr; i++) {
+		if (q[i].woken) { if (first < 0) first = (int)i; }
+		else futex_unlink(&q[i]);
+	}
+	return first;
+}
+
+static long sys_futex_waitv(const struct futex_waitv_u *uw, unsigned nr, unsigned flags,
+                            const linux_timespec_t *uts, int clockid)
+{
+	if (flags || !uw || nr == 0 || nr > FUTEX_WAITV_MAX) return -EINVAL;
+	int64_t end_ns = 0;
+	if (uts) {
+		linux_timespec_t ts;
+		if (clockid != 1 /* CLOCK_MONOTONIC */ && clockid != 0 /* CLOCK_REALTIME */) return -EINVAL;
+		if (copy_from_user(&ts, uts, sizeof ts) != 0) return -EFAULT;
+		if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000L) return -EINVAL;
+		int64_t ms, mn; mono_time(&ms, &mn);
+		end_ns = ts.tv_sec * 1000000000LL + ts.tv_nsec;
+		if (clockid == 0) {   /* CLOCK_REALTIME: onto the monotonic clock */
+			int64_t rs, rn; real_time(&rs, &rn);
+			end_ns -= (rs * 1000000000LL + rn) - (ms * 1000000000LL + mn);
+		}
+	}
+	process_t *self = task_current();
+	struct futex_waitv_u *w = kmalloc(nr * (sizeof *w + sizeof(futex_q_t)));
+	if (!w) return -ENOMEM;
+	futex_q_t *q = (futex_q_t *)(w + nr);
+	long r = futex_waitv_in(self, uw, nr, w, q);
+	if (!r && task_has_actionable_signal()) r = -EINTR;
+	uint64_t f = 0;
+	if (!r) {
+		f = spin_lock_irq(&futex_lock);
+		for (unsigned i = 0; i < nr && !r; i++) {   /* every word still holds its value */
+			uint32_t cur;
+			if (copy_from_user(&cur, (void *)(uintptr_t)w[i].uaddr, sizeof cur) != 0) r = -EFAULT;
+			else if (cur != (uint32_t)w[i].val) r = -EAGAIN;
+		}
+		if (r) spin_unlock_irq(&futex_lock, f);
+	}
+	if (r) { kfree(w); return r; }
+	for (unsigned i = 0; i < nr; i++) {
+		unsigned h = futex_hash(q[i].mm, q[i].uaddr);
+		q[i].next = futex_bucket[h]; futex_bucket[h] = &q[i];
+	}
+	for (;;) {
+		uint64_t fs = spin_lock_irq(&sched_lock);
+		self->state = PROC_SLEEPING;
+		self->sleeping_on_queue = 1;
+		if (uts) { self->wake_deadline = futex_deadline_ticks(end_ns);
+		           sched_note_wake_deadline(self->wake_deadline);
+		           if (end_ns > 0) sched_note_wake_ns((uint64_t)end_ns); }
+		spin_unlock_irq(&sched_lock, fs);
+		spin_unlock_irq(&futex_lock, f);
+		arch_yield();
+		f = spin_lock_irq(&futex_lock);
+		int any = 0;
+		for (unsigned i = 0; i < nr && !any; i++) any = q[i].woken;
+		int tmo = 0;
+		if (uts) { int64_t s, n; mono_time(&s, &n); tmo = (s * 1000000000LL + n) >= end_ns; }
+		int sig = !any && task_has_actionable_signal();
+		if (any || tmo || sig) {
+			int idx = futex_waitv_done(q, nr);
+			self->wake_deadline = 0;
+			self->wake_ns = 0;
+			spin_unlock_irq(&futex_lock, f);
+			kfree(w);
+			return idx >= 0 ? idx : (sig ? -EINTR : -ETIMEDOUT);
+		}
+	}
+}
+
 /* FUTEX_WAKE_OP: change *uaddr2 by the op in val3, wake val waiters on uaddr and,
  * when the old value passes val3's comparison, up to val2 (in timeout) on uaddr2. */
 static long futex_wake_op(void *mm, uint32_t *key, uint32_t val, void *mm2, uint32_t *key2,

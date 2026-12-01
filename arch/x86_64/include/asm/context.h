@@ -234,6 +234,7 @@ typedef struct {
 #define SYS_ARCH_TKILL             200
 #define SYS_ARCH_TIME_SYSCALL      201
 #define SYS_ARCH_FUTEX             202
+#define SYS_ARCH_FUTEX_WAITV       449
 #define SYS_ARCH_SCHED_SETAFFINITY 203
 #define SYS_ARCH_SCHED_SETPARAM        142
 #define SYS_ARCH_SCHED_SETSCHEDULER    144

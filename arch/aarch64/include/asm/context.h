@@ -163,6 +163,7 @@ typedef struct {
 #define SYS_ARCH_SET_TID_ADDR      96
 #define SYS_ARCH_UNSHARE           97
 #define SYS_ARCH_FUTEX             98
+#define SYS_ARCH_FUTEX_WAITV       449
 #define SYS_ARCH_SET_ROBUST_LIST   99
 #define SYS_ARCH_GET_ROBUST_LIST   100
 #define SYS_ARCH_NANOSLEEP         101
