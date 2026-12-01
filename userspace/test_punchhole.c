@@ -46,6 +46,13 @@ int main(void)
 		snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
 		if (open(p, O_RDWR | O_TRUNC) != -1 || errno != EPERM) FAIL("O_TRUNC reopen of a sealed memfd: errno %d", errno);
 	}
+	{   /* an end past the largest offset: EFBIG, also with KEEP_SIZE */
+		int g = (int)syscall(SYS_memfd_create, "big", 0);
+		long long big = 0x7fffffffffffffffLL - 1023;
+		if (fallocate(g, FALLOC_FL_KEEP_SIZE, big, 1024) != -1 || errno != EFBIG) FAIL("KEEP_SIZE past the end: errno %d", errno);
+		if (fallocate(g, FALLOC_FL_KEEP_SIZE, 1024, big) != -1 || errno != EFBIG) FAIL("KEEP_SIZE long length: errno %d", errno);
+		close(g);
+	}
 	puts("OK");
 	return 0;
 }

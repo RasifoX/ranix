@@ -1313,6 +1313,9 @@ static long sys_fallocate(int fd, int mode, off_t offset, off_t len)
 	if (!S_ISREG(in->mode)) return -EBADF;         /* ESPIPE-ish; Linux: EBADF/ENODEV */
 	if (vfs_inode_write_busy(in)) return -ETXTBSY;
 	if (!in->iops || !in->iops->truncate) return -EOPNOTSUPP;
+	/* an end past the largest file size is EFBIG for every mode, KEEP_SIZE
+	 * and PUNCH_HOLE too (Linux's vfs_fallocate; LTP fallocate02) */
+	if ((uint64_t)offset + (uint64_t)len > 0x7fffffffffffffffULL) return -EFBIG;
 
 	if (mode & FALLOC_FL_PUNCH_HOLE) {   /* the range reads zeros; the size stays */
 		if (in->seals & 0x18) return -EPERM;   /* a memfd sealed against writes */
