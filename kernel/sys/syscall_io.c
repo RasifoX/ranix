@@ -1014,7 +1014,10 @@ static long proc_fd_reopen(const char *kp, int flags, int pipes_only)
 	if (deny) { fput(of); return deny; }
 	if (flags & O_TRUNC) {                  /* allowed above: the file itself is truncated */
 		vfs_inode_t *in = of->inode;
-		int tr = in->iops && in->iops->truncate ? in->iops->truncate(in, 0) : 0;
+		/* a memfd sealed against shrinking refuses it, as Linux (shmem_setattr:
+		 * the size seals; F_SEAL_WRITE alone lets a truncate through) */
+		int tr = vfs_seal_resize(in, 0) ? -EPERM : 0;
+		if (!tr) tr = in->iops && in->iops->truncate ? in->iops->truncate(in, 0) : 0;
 		if (tr) { fput(of); return tr; }
 	}
 	vfs_file_t *f = kmalloc(sizeof(*f));

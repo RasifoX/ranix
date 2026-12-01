@@ -161,12 +161,13 @@ static uint64_t pf_get_page(pagefile_t *pf, uint64_t idx, int *err)
  * stays in place, zeroed: the mapping must keep seeing the file if it grows back.
  * With all set everything goes and the result counts only what reached the
  * allocator, since a mapped page lives on and is paid for until it is unmapped. */
-static uint64_t pf_prune(uint64_t *slot, int level, uint64_t base, uint64_t first, int all,
-                         uint64_t *data)
+static uint64_t pf_prune(uint64_t *slot, int level, uint64_t base, uint64_t first, uint64_t last,
+                         int all, uint64_t *data)
 {
 	uint64_t e = *slot;
 	if (!e) return 0;
 	if (level == 0) {
+		if (base < first || base >= last) return 0;   /* a hole's range: pages [first, last) */
 		if (!all && paddr_to_page(e)->refcount != 1) {
 			memset((void *)PHYS_TO_VIRT(e), 0, PAGE_SIZE);
 			return 0;
@@ -180,8 +181,8 @@ static uint64_t pf_prune(uint64_t *slot, int level, uint64_t base, uint64_t firs
 	uint64_t *n = slots(e);
 	int empty = 1;
 	for (uint32_t i = 0; i < FANOUT; i++) {
-		if (n[i] && base + (i + 1) * span > first)
-			gone += pf_prune(&n[i], level - 1, base + i * span, first, all, data);
+		if (n[i] && base + (i + 1) * span > first && base + i * span < last)
+			gone += pf_prune(&n[i], level - 1, base + i * span, first, last, all, data);
 		if (n[i]) empty = 0;
 	}
 	if (empty) {
@@ -220,7 +221,7 @@ void pagefile_evict(pagefile_t *pf)
 		        ARCH_RETURN_ADDRESS(1), ARCH_RETURN_ADDRESS(2));
 		return;
 	}
-	uint64_t data = 0, freed = pf_prune(&pf->root, pf->height, 0, 0, 1, &data);
+	uint64_t data = 0, freed = pf_prune(&pf->root, pf->height, 0, 0, ~0ULL, 1, &data);
 	if (pf->limit) pf->limit->uncharge(pf->limit_ctx, pf->data_bytes);
 	pf_data_add(pf, -(int64_t)pf->data_bytes);
 	cgroup_file_release(pf->cg, (long)freed);
@@ -343,6 +344,43 @@ uint64_t pagefile_mmap_page(vfs_file_t *f, off_t off, int shared_write)
 	return pagefile_mmap(f, off);
 }
 
+/* fallocate(PUNCH_HOLE): the bytes [off, off+len) read as zeros from now on,
+ * and the whole pages among them go back (a mapped one is zeroed in place, as
+ * truncate does); the size stays. Ranix could not punch a hole on tmpfs or a
+ * memfd (EOPNOTSUPP: LTP memfd_create01). */
+int pagefile_punch(vfs_inode_t *in, uint64_t off, uint64_t len)
+{
+	pagefile_t *pf = in->priv;
+	if (!pf) return -EINVAL;
+	pf_enter(pf);
+	uint64_t end = off + len < in->size ? off + len : in->size;
+	if (off < end) {
+		/* the partial pages at either edge: their bytes only */
+		uint64_t a = off, b = end;
+		while (a < b) {
+			uint64_t pg = a >> PAGE_SHIFT, pend = (pg + 1) << PAGE_SHIFT;
+			uint64_t to = pend < b ? pend : b;
+			if (a & (PAGE_SIZE - 1) || to - a < PAGE_SIZE) {
+				uint64_t pa = pf_find(pf, pg);
+				if (pa) memset((uint8_t *)PHYS_TO_VIRT(pa) + (a & (PAGE_SIZE - 1)), 0, to - a);
+			}
+			a = to;
+		}
+		uint64_t first = (off + PAGE_SIZE - 1) >> PAGE_SHIFT, last = end >> PAGE_SHIFT;
+		if (first < last) {   /* whole pages: out of the tree */
+			uint64_t data = 0, gone = 0;
+			uint64_t l = spin_lock_irq(&pf->lock);
+			if (first < 1ULL << (FANOUT_BITS * pf->height) || pf->height == 0)
+				gone = pf_prune(&pf->root, pf->height, 0, first, last, 0, &data);
+			if (!pf->root) pf->height = 0;
+			spin_unlock_irq(&pf->lock, l);
+			pf_uncharge(pf, gone, data);
+		}
+	}
+	pf_leave(pf);
+	return 0;
+}
+
 int pagefile_truncate(vfs_inode_t *in, off_t len)
 {
 	pagefile_t *pf = in->priv;
@@ -361,7 +399,7 @@ int pagefile_truncate(vfs_inode_t *in, off_t len)
 		uint64_t l = spin_lock_irq(&pf->lock);
 		in->size = newlen;
 		if (first < 1ULL << (FANOUT_BITS * pf->height))
-			gone = pf_prune(&pf->root, pf->height, 0, first, 0, &data);
+			gone = pf_prune(&pf->root, pf->height, 0, first, ~0ULL, 0, &data);
 		if (!pf->root) pf->height = 0;
 		spin_unlock_irq(&pf->lock, l);
 		pf_uncharge(pf, gone, data);
@@ -375,6 +413,7 @@ int pagefile_open(vfs_inode_t *inode, vfs_file_t *file, int flags)
 {
 	if ((flags & O_TRUNC) && inode->priv) {
 		uint64_t was = inode->size;
+		if (was && vfs_seal_resize(inode, 0)) return -EPERM;   /* a memfd sealed against shrinking */
 		int r = pagefile_truncate(inode, 0);
 		if (r) return r;
 		if (was) vm_unmap_file_beyond(inode, 0);   /* mapped pages go, as truncate(2) */

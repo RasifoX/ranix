@@ -1299,8 +1299,10 @@ static long sys_vmsplice(int fd, const void *uiov, unsigned long nr, unsigned in
 static long sys_fallocate(int fd, int mode, off_t offset, off_t len)
 {
 	if (offset < 0 || len <= 0) return -EINVAL;
-	/* hole-punch / collapse / zero / insert: no block-level support */
-	if (mode & ~FALLOC_FL_KEEP_SIZE) return -EOPNOTSUPP;
+	/* PUNCH_HOLE must come with KEEP_SIZE (Linux); collapse, zero and insert
+	 * ranges are not here */
+	if (mode & ~(FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE)) return -EOPNOTSUPP;
+	if ((mode & FALLOC_FL_PUNCH_HOLE) && !(mode & FALLOC_FL_KEEP_SIZE)) return -EOPNOTSUPP;
 
 	process_t  *p = task_current();
 	vfs_file_t *f = fd_get(p->fds, fd);
@@ -1312,6 +1314,12 @@ static long sys_fallocate(int fd, int mode, off_t offset, off_t len)
 	if (vfs_inode_write_busy(in)) return -ETXTBSY;
 	if (!in->iops || !in->iops->truncate) return -EOPNOTSUPP;
 
+	if (mode & FALLOC_FL_PUNCH_HOLE) {   /* the range reads zeros; the size stays */
+		if (in->seals & 0x18) return -EPERM;   /* a memfd sealed against writes */
+		if (!in->fops || !in->fops->punch_hole) return -EOPNOTSUPP;
+		uint64_t l = (uint64_t)offset + (uint64_t)len < (uint64_t)offset ? ~0ULL - (uint64_t)offset : (uint64_t)len;
+		return in->fops->punch_hole(in, (uint64_t)offset, l);
+	}
 	/* KEEP_SIZE only reserves blocks (no ramfs concept) → honest success. */
 	if (mode & FALLOC_FL_KEEP_SIZE) return 0;
 

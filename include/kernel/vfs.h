@@ -200,6 +200,7 @@ typedef struct {
     /* optional, for edge-triggered epoll: counters of "data arrived" and "space
      * freed" for this file, so an edge comes only from its own direction */
     void    (*poll_gens)(struct vfs_file *file, uint64_t *in_gen, uint64_t *out_gen);
+    int     (*punch_hole)(struct vfs_inode *in, uint64_t off, uint64_t len);   /* fallocate PUNCH_HOLE */
     uint64_t (*mmap)(struct vfs_file *file, off_t off); /* returns physical address */
     int      mmap_keep_pages; /* kernel owns the pages: unmap must not free them */
     int mmap_wc;      /* map write-combining: a framebuffer */
