@@ -1015,10 +1015,6 @@ uint64_t sysvipc_limit(const char *name)
 
 #define MQ_MAX      CONFIG_MQ_MAX
 #define MQ_PRIO_MAX_   32768
-#define MQ_DFL_MSG     10            /* /proc/sys/fs/mqueue/msg_default */
-#define MQ_DFL_SIZE    8192          /* msgsize_default */
-#define MQ_MSG_LIMIT   10            /* msg_max: more needs CAP_SYS_RESOURCE */
-#define MQ_SIZE_LIMIT  8192          /* msgsize_max */
 #define MQ_HARD_MSG    65536
 #define MQ_HARD_SIZE   (16 * 1024 * 1024)
 #define SI_MESGQ_      (-3)
@@ -1066,6 +1062,16 @@ typedef struct {
 
 static mq_t mq_table[MQ_MAX];
 static spinlock_t mq_lock = SPINLOCK_INIT;
+
+/* /proc/sys/fs/mqueue, Linux's defaults and ranges (ipc/mq_sysctl.c) */
+static int mq_queues_max = 256, mq_msg_max = 10, mq_msgsize_max = 8192, mq_msg_default = 10, mq_msgsize_default = 8192;
+const mq_sysctl_t mq_sysctl[5] = {
+    { "queues_max",      &mq_queues_max,      0,   1024 },
+    { "msg_max",         &mq_msg_max,         1,   MQ_HARD_MSG },
+    { "msgsize_max",     &mq_msgsize_max,     128, MQ_HARD_SIZE },
+    { "msg_default",     &mq_msg_default,     1,   MQ_HARD_MSG },
+    { "msgsize_default", &mq_msgsize_default, 128, MQ_HARD_SIZE },
+};
 
 typedef struct { long mq_flags, mq_maxmsg, mq_msgsize, mq_curmsgs; } mq_attr_t;
 typedef struct { int64_t sec, nsec; } mq_ts_t;
@@ -1350,20 +1356,20 @@ static int mq_attr_ok(const mq_attr_t *a)
 {
     if (a->mq_maxmsg <= 0 || a->mq_msgsize <= 0) return -EINVAL;
     int cap = capable_task(task_current(), CAP_SYS_RESOURCE);
-    if (a->mq_maxmsg > (cap ? MQ_HARD_MSG : MQ_MSG_LIMIT)) return -EINVAL;
-    if (a->mq_msgsize > (cap ? MQ_HARD_SIZE : MQ_SIZE_LIMIT)) return -EINVAL;
+    if (a->mq_maxmsg > (cap ? MQ_HARD_MSG : mq_msg_max)) return -EINVAL;
+    if (a->mq_msgsize > (cap ? MQ_HARD_SIZE : mq_msgsize_max)) return -EINVAL;
     return 0;
 }
 
 /* a name as the kernel sees it (the C library took the leading '/'):
- * 0, -ENAMETOOLONG, -ENOENT for an empty one, -EACCES with a '/' in it */
+ * 0, -ENAMETOOLONG, -EACCES for an empty one or with a '/' in it */
 static int mq_name_in(const char *uname, char *kname)
 {
     char tmp[257];
     long n = strncpy_from_user(tmp, uname, sizeof tmp);
     if (n < 0) return -EFAULT;
     if (n >= 256) return -ENAMETOOLONG;
-    if (!n) return -ENOENT;
+    if (!n) return -EACCES;   /* as Linux's lookup of an empty name */
     for (long i = 0; i < n; i++) if (tmp[i] == '/') return -EACCES;
     memcpy(kname, tmp, (size_t)n + 1);
     return 0;
@@ -1377,11 +1383,24 @@ static mq_t *mq_lookup_locked(ipc_namespace_t *ns, const char *name)
     return NULL;
 }
 
-static long mq_open_fd(mq_t *mq, int oflag)
+/* a queue this open made and could not hand out goes again, as on Linux, where
+ * the descriptor comes first: a queue left behind by an EMFILE open made the
+ * next user's open of that name EACCES (LTP mq_open01 NO_SPACE) */
+static void mq_open_undo(mq_t *mq, int created)
+{
+    if (created) {
+        uint64_t f = spin_lock_irq(&mq_lock);
+        mq->valid = 0;
+        spin_unlock_irq(&mq_lock, f);
+    }
+    mq_drop_ref(mq);
+}
+
+static long mq_open_fd(mq_t *mq, int oflag, int created)
 {
     vfs_inode_t *in = kmalloc(sizeof(*in));
     vfs_file_t *vf = in ? kmalloc(sizeof(*vf)) : NULL;
-    if (!vf) { kfree(in); mq_drop_ref(mq); return -ENOMEM; }
+    if (!vf) { kfree(in); mq_open_undo(mq, created); return -ENOMEM; }
     memset(in, 0, sizeof(*in));
     in->fops = &mq_fops;
     in->priv = mq;
@@ -1392,7 +1411,7 @@ static long mq_open_fd(mq_t *mq, int oflag)
     vf->refcount = 0;   /* fd_alloc takes the +1; close() frees */
     vf->flags = oflag & (O_NONBLOCK | 3);
     int fd = fd_alloc(task_current()->fds, vf);
-    if (fd < 0) { kfree(vf); kfree(in); mq_drop_ref(mq); return fd == -1 ? -EMFILE : fd; }
+    if (fd < 0) { kfree(vf); kfree(in); mq_open_undo(mq, created); return fd == -1 ? -EMFILE : fd; }
     if (oflag & O_CLOEXEC) fd_set_cloexec(task_current()->fds, fd, 1);
     return fd;
 }
@@ -1402,12 +1421,14 @@ static long sys_mq_open(const char *uname, int oflag, mode_t mode, mq_attr_t *ua
     char kname[256];
     int r = mq_name_in(uname, kname);
     if (r) return r;
-    mq_attr_t a = { 0, MQ_DFL_MSG, MQ_DFL_SIZE, 0 };
+    mq_attr_t a = { 0, mq_msg_default < mq_msg_max ? mq_msg_default : mq_msg_max,
+                    mq_msgsize_default < mq_msgsize_max ? mq_msgsize_default : mq_msgsize_max, 0 };
     if ((oflag & O_CREAT) && uattr) {
         if (copy_from_user(&a, uattr, sizeof a) != 0) return -EFAULT;
         if ((r = mq_attr_ok(&a))) return r;
     }
     ipc_namespace_t *cur = current_ipc();
+    int created = 0;
     uint64_t f = spin_lock_irq(&mq_lock);
     mq_t *mq = mq_lookup_locked(cur, kname);
     if (mq) {
@@ -1418,9 +1439,12 @@ static long sys_mq_open(const char *uname, int oflag, mode_t mode, mq_attr_t *ua
     } else if (!(oflag & O_CREAT)) {
         r = -ENOENT;
     } else {
+        /* queues_max counts the namespace's queues, CAP_SYS_RESOURCE aside */
+        int n = 0;
+        for (int i = 0; i < MQ_MAX; i++) if (mq_table[i].used && mq_table[i].ipc_ns == cur) n++;
         for (int i = 0; i < MQ_MAX && !mq; i++)
             if (!mq_table[i].used) mq = &mq_table[i];
-        if (!mq) r = -ENOSPC;
+        if (!mq || (n >= mq_queues_max && !capable_task(task_current(), CAP_SYS_RESOURCE))) { mq = NULL; r = -ENOSPC; }
         else {
             memset(mq, 0, sizeof(*mq));
             wait_queue_init(&mq->rd_wait);
@@ -1433,11 +1457,12 @@ static long sys_mq_open(const char *uname, int oflag, mode_t mode, mq_attr_t *ua
             mq->mode = (int)(mode & 0777 & ~fs_umask_of(task_current()));
             mq->maxmsg = a.mq_maxmsg;
             mq->msgsize = a.mq_msgsize;
+            created = 1;
         }
     }
     if (!r) mq->refs++;
     spin_unlock_irq(&mq_lock, f);
-    return r ? r : mq_open_fd(mq, oflag);
+    return r ? r : mq_open_fd(mq, oflag, created);
 }
 
 static long sys_mq_unlink(const char *uname)

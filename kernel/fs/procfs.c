@@ -642,6 +642,7 @@ typedef struct {
 #define PROC_F_KVM_EXITS 115   /* the host KVM's exits by reason (arch_kvm_exits_fill) */
 #define PROC_F_SYS_LEASE_BREAK    116   /* /proc/sys/fs/lease-break-time: seconds a lease holder gets */
 #define PROC_F_SYS_NR_OPEN        117   /* /proc/sys/fs/nr_open: RLIMIT_NOFILE's ceiling */
+#define PROC_F_SYS_MQ_FIRST       118   /* 118..122: /proc/sys/fs/mqueue/{queues_max,msg_max,msgsize_max,msg_default,msgsize_default} */
 #define PROC_F_SYS_DOMAINNAME    32
 #define PROC_F_SYS_OVERCOMMIT    33
 #define PROC_F_SYS_NGROUPS_MAX   34
@@ -934,6 +935,9 @@ static int fill_sysctl(char *tmp, size_t sz, int type)
 		                  inotify_max_queued_events;
 		pb_t b = {tmp,sz}; pb_u64(&b, v); pb_char(&b,'\n'); n=(int)(sz-b.rem);
 	} break;
+	case PROC_F_SYS_MQ_FIRST: case PROC_F_SYS_MQ_FIRST + 1: case PROC_F_SYS_MQ_FIRST + 2:
+	case PROC_F_SYS_MQ_FIRST + 3: case PROC_F_SYS_MQ_FIRST + 4:
+		{ pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)*mq_sysctl[type - PROC_F_SYS_MQ_FIRST].v); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_NFILE:        { pb_t b = {tmp,sz}; pb_str(&b,"4096\t0\t65536\n"); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_RANDOMIZE_VA: { pb_t b = {tmp,sz}; pb_str(&b,"0\n"); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_CORE_PATTERN: { pb_t b = {tmp,sz}; pb_str(&b,core_pattern); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
@@ -1227,6 +1231,15 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 	if (pr->type == PROC_F_SYS_LEAK_SCAN) return sysctl_write_root_int(buf, len, 86400, &vm_leak_scan);
 	if (pr->type == PROC_F_SYS_LEASE_BREAK) return sysctl_write_root_int(buf, len, 86400, &vfs_lease_break_time);
 	if (pr->type == PROC_F_SYS_NR_OPEN) return sysctl_write_root_int(buf, len, 0x7FFFFFF8, &fs_nr_open);
+	if (pr->type >= PROC_F_SYS_MQ_FIRST && pr->type <= PROC_F_SYS_MQ_FIRST + 4) {
+		const mq_sysctl_t *m = &mq_sysctl[pr->type - PROC_F_SYS_MQ_FIRST];
+		int v = *m->v;
+		ssize_t r = sysctl_write_root_int(buf, len, m->max, &v);
+		if (r < 0) return r;
+		if (v < m->min) return -EINVAL;   /* Linux's ranges (ipc/mq_sysctl.c) */
+		*m->v = v;
+		return r;
+	}
 	if (pr->type >= PROC_F_SYS_INOTIFY_FIRST && pr->type <= PROC_F_SYS_INOTIFY_FIRST + 2)
 		return sysctl_write_inotify(pr->type, buf, len);
 	if (pr->type == PROC_F_SYS_IP_FORWARD) return sysctl_write_ip_forward(buf, len);
@@ -3358,6 +3371,7 @@ static vfs_inode_t *procfs_sysfile_inode(int type)
 	           type == PROC_F_SYS_PRINTK ||
 	           type == PROC_F_SYS_PIPE_MAX ||
 	           (type >= PROC_F_SYS_INOTIFY_FIRST && type <= PROC_F_SYS_INOTIFY_FIRST + 2) ||
+	           (type >= PROC_F_SYS_MQ_FIRST && type <= PROC_F_SYS_MQ_FIRST + 4) ||
 	           type == PROC_F_SYS_IP_FORWARD ||
 	           type == PROC_F_SYS_SUID_DUMPABLE ||
 	           type == PROC_F_SYS_CORE_PATTERN ||
@@ -3546,6 +3560,40 @@ static vfs_inode_t *procfs_sysinotifydir_inode(void)
 	return &d;
 }
 
+/* /proc/sys/fs/mqueue */
+static vfs_inode_t *procfs_sysmqdir_lookup(vfs_inode_t *dir, const char *name)
+{
+	(void)dir;
+	for (int i = 0; i < 5; i++)
+		if (strcmp(mq_sysctl[i].name, name) == 0) return procfs_sysfile_inode(PROC_F_SYS_MQ_FIRST + i);
+	return NULL;
+}
+static int procfs_sysmqdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	(void)dir;
+	if (idx >= 5) return -1;
+	out->ino = proc_file_ino(-1, PROC_F_SYS_MQ_FIRST + (int)idx); out->mode = S_IFREG | 0644; out->next_off = idx + 1;
+	const char *n = mq_sysctl[idx].name;
+	int nlen = 0; while (n[nlen]) nlen++;
+	memcpy(out->name, n, nlen); out->name[nlen] = '\0';
+	return 0;
+}
+static vfs_iops_t procfs_sysmqdir_iops = {
+	.lookup  = procfs_sysmqdir_lookup,
+	.readdir = procfs_sysmqdir_readdir,
+	.stat    = procfs_syssubdir_stat,
+};
+static vfs_inode_t *procfs_sysmqdir_inode(void)
+{
+	static vfs_inode_t d; static int init = 0;
+	if (!init) {
+		memset(&d, 0, sizeof(d)); d.ino = 0xa320; d.mode = S_IFDIR | 0555;
+		d.nlink = 2; d.refcount = 1; d.iops = &procfs_sysmqdir_iops;
+		d.fops = &procfs_dir_fops; d.cached = 1; init = 1;
+	}
+	return &d;
+}
+
 /* /proc/sys/fs */
 static vfs_inode_t *procfs_sysfsdir_lookup(vfs_inode_t *dir, const char *name)
 {
@@ -3554,6 +3602,7 @@ static vfs_inode_t *procfs_sysfsdir_lookup(vfs_inode_t *dir, const char *name)
 		if (strcmp(sys_fs_files[i].name, name) == 0)
 			return procfs_sysfile_inode(sys_fs_files[i].type);
 	if (strcmp(name, "inotify") == 0) return procfs_sysinotifydir_inode();
+	if (strcmp(name, "mqueue") == 0) return procfs_sysmqdir_inode();
 	return NULL;
 }
 static int procfs_sysfsdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
@@ -3564,7 +3613,12 @@ static int procfs_sysfsdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t 
 		memcpy(out->name, "inotify", 8);
 		return 0;
 	}
-	if (idx > (uint32_t)SYS_FS_N) return -1;
+	if (idx == (uint32_t)SYS_FS_N + 1) {
+		out->ino = 0xa320; out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+		memcpy(out->name, "mqueue", 7);
+		return 0;
+	}
+	if (idx > (uint32_t)SYS_FS_N + 1) return -1;
 	out->ino = proc_file_ino(-1, sys_fs_files[idx].type); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
 	const char *n = sys_fs_files[idx].name;
 	int nlen = 0; while (n[nlen]) nlen++;

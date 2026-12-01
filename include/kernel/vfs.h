@@ -544,6 +544,9 @@ static inline int fd_is_cloexec(fd_table_t *t, int fd)
 typedef void (*vfs_inotify_fn_t)(const char *path, uint32_t mask, const char *name);
 extern vfs_inotify_fn_t vfs_inotify_hook;
 extern unsigned long inotify_max_user_instances, inotify_max_user_watches, inotify_max_queued_events;   /* /proc/sys/fs/inotify */
+/* /proc/sys/fs/mqueue: queues_max, msg_max, msgsize_max, msg_default, msgsize_default (sys/syscall_ipc.c) */
+typedef struct { const char *name; int *v; int min; long max; } mq_sysctl_t;
+extern const mq_sysctl_t mq_sysctl[5];
 extern volatile int vfs_inotify_users;   /* live inotify instances: 0 skips every event */
 extern uint32_t vfs_inotify_cookie;      /* the rename the next MOVED_FROM/MOVED_TO pair belongs to */
 
