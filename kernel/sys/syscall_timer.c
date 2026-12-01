@@ -140,6 +140,7 @@ static void ptimer_thread(void)
 	uint64_t rlim_scan_at = 0;
 	for (;;) {
 		uint64_t mono = ptimer_now();
+		ntp_leap_check();   /* a leap second steps the clock even with nobody reading it */
 		if (mono >= rlim_scan_at) {
 			rlim_scan_at = mono + NS;
 			uint32_t g = __atomic_load_n(&ptimer_rlim_gen, __ATOMIC_ACQUIRE);
@@ -193,6 +194,8 @@ static void ptimer_thread(void)
 		 * its 20 s without a signal */
 		if (__atomic_load_n(&ptimer_rlim_gen, __ATOMIC_ACQUIRE) != ptimer_rlim_idle && rlim_scan_at < soonest)
 			soonest = rlim_scan_at;
+		if (__atomic_load_n(&g_leap_at, __ATOMIC_ACQUIRE) && now + NS / 10 < soonest)
+			soonest = now + NS / 10;   /* a leap second due: look 10 times a second */
 		/* A slot armed after it was scanned left ptimer_kick set: scan again.
 		 * Otherwise sleep, released atomically with the lock, so a later arm's
 		 * wake_up finds this thread on the queue. */

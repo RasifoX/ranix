@@ -41,19 +41,20 @@ int main(void)
 
 	prep(&g);
 	int r = adjtimex(&g.t);
-	CHECK(r == TIME_OK, "adjtimex read: %d (%s)", r, strerror(errno));
+	/* the clock state: TIME_OK or, not synchronized (STA_UNSYNC), TIME_ERROR */
+	CHECK(r >= TIME_OK && r <= TIME_ERROR, "adjtimex read: %d (%s)", r, strerror(errno));
 	CHECK(guard_ok(&g), "adjtimex wrote past struct timex (%zu bytes)", sizeof g.t);
 	CHECK(g.t.tick == 10000, "tick %ld, want 10000", (long)g.t.tick);
 
 	prep(&g);
 	r = clock_adjtime(CLOCK_REALTIME, &g.t);
-	CHECK(r == TIME_OK, "clock_adjtime(REALTIME) read: %d (%s)", r, strerror(errno));
+	CHECK(r >= TIME_OK && r <= TIME_ERROR, "clock_adjtime(REALTIME) read: %d (%s)", r, strerror(errno));
 	CHECK(guard_ok(&g), "clock_adjtime wrote past struct timex");
 
 #ifdef SYS_adjtimex
 	prep(&g);
 	r = (int)syscall(SYS_adjtimex, &g.t);
-	CHECK(r == TIME_OK, "raw adjtimex: %d (%s)", r, strerror(errno));
+	CHECK(r >= TIME_OK && r <= TIME_ERROR, "raw adjtimex: %d (%s)", r, strerror(errno));
 	CHECK(guard_ok(&g), "raw adjtimex wrote past struct timex");
 #endif
 

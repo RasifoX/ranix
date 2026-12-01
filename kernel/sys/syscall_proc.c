@@ -675,8 +675,50 @@ static int64_t g_rt_off_sec  = 0;
 static int64_t g_rt_off_nsec = 0;
 static int vdso_advertise = 1;         /* AT_SYSINFO_EHDR on/off (see execve) */
 
+/* NTP leap seconds, as Linux: with STA_INS the last second of the UTC day
+ * comes twice (TIME_OOP while it repeats, TIME_WAIT after); with STA_DEL it is
+ * skipped. g_leap_at is the realtime second the step happens at, armed by
+ * adjtimex and by every clock set. Checked by the realtime readers and once a
+ * second by the timer service (ntp_leap_check). */
+#define TIME_OK_   0
+#define TIME_INS_  1
+#define TIME_DEL_  2
+#define TIME_OOP_  3
+#define TIME_WAIT_ 4
+static int     g_leap_state = TIME_OK_;
+static int64_t g_leap_at;          /* 0: none due */
+static spinlock_t g_leap_lock = SPINLOCK_INIT;
+
+/* struct timezone, kept and reported by gettimeofday, as Linux (sys_tz) */
+static struct { int minuteswest, dsttime; } g_sys_tz;
+
+static void ntp_leap_check(void)
+{
+	if (!__atomic_load_n(&g_leap_at, __ATOMIC_ACQUIRE)) return;
+	int64_t ms, mn; mono_time(&ms, &mn);
+	int changed = 0;
+	uint64_t f = spin_lock_irq(&g_leap_lock);
+	int64_t now = ms + g_rt_off_sec + ((mn + g_rt_off_nsec) >= 1000000000LL ? 1 : (mn + g_rt_off_nsec) < 0 ? -1 : 0);
+	if (g_leap_at && g_leap_state == TIME_INS_ && now >= g_leap_at) {
+		g_rt_off_sec -= 1;           /* 23:59:59 again */
+		g_leap_state = TIME_OOP_;    /* until the clock is back at the leap */
+		changed = 1;
+	} else if (g_leap_at && g_leap_state == TIME_OOP_ && now >= g_leap_at) {
+		g_leap_state = TIME_WAIT_;
+		g_leap_at = 0;
+	} else if (g_leap_at && g_leap_state == TIME_DEL_ && now >= g_leap_at - 1) {
+		g_rt_off_sec += 1;           /* 23:59:59 never comes */
+		g_leap_state = TIME_WAIT_;
+		g_leap_at = 0;
+		changed = 1;
+	}
+	spin_unlock_irq(&g_leap_lock, f);
+	if (changed) vdso_time_changed();
+}
+
 static void real_time(int64_t *sec, int64_t *nsec)
 {
+	ntp_leap_check();
 	int64_t ms, mn; mono_time(&ms, &mn);
 	int64_t s = ms + g_rt_off_sec, n = mn + g_rt_off_nsec;
 	if (n >= 1000000000LL) { s++; n -= 1000000000LL; }
@@ -859,7 +901,7 @@ static long sys_clock_getres(int clkid, linux_timespec_t *res)
 
 static long sys_gettimeofday(linux_timeval_t *tv, void *tz)
 {
-	(void)tz;
+	if (tz && copy_to_user(tz, &g_sys_tz, sizeof(g_sys_tz)) != 0) return -EFAULT;
 	if (!tv) return 0;
 	linux_timeval_t k;
 	int64_t s, ns;
@@ -869,33 +911,50 @@ static long sys_gettimeofday(linux_timeval_t *tv, void *tz)
 	return copy_to_user(tv, &k, sizeof(k)) ? -14 : 0;
 }
 
+static void ntp_leap_arm(void);
+static void ptimer_service_kick(void);   /* sys/syscall_timer.c: it also steps leap seconds */
+
+/* the clock set to sec.nsec: the leap second due moves with it */
+static void clock_set_real(int64_t sec, int64_t nsec)
+{
+	int64_t ms, mn; mono_time(&ms, &mn);
+	uint64_t f = spin_lock_irq(&g_leap_lock);
+	g_rt_off_sec  = sec - ms;
+	g_rt_off_nsec = nsec - mn;
+	spin_unlock_irq(&g_leap_lock, f);
+	ntp_leap_arm();
+	vdso_time_changed();
+}
+
+/* As Linux, the value is checked before the privilege: a bad time is EINVAL
+ * for anyone (LTP settimeofday02 wanted EINVAL, Ranix said EPERM). */
 static long sys_clock_settime(int clkid, const linux_timespec_t *tp)
 {
-	if (!capable_task(task_current(), CAP_SYS_TIME)) return -EPERM;
-	if (clkid != CLOCK_REALTIME || !tp) return -EINVAL;
+	if (clkid != CLOCK_REALTIME) return -EINVAL;   /* the others cannot be set */
 	linux_timespec_t k;
-	if (copy_from_user(&k, tp, sizeof(k)) != 0) return -EFAULT;
+	if (!tp || copy_from_user(&k, tp, sizeof(k)) != 0) return -EFAULT;
 	if (k.tv_sec < 0 || k.tv_nsec < 0 || k.tv_nsec >= 1000000000L) return -EINVAL;
-	int64_t ms, mn; mono_time(&ms, &mn);
-	g_rt_off_sec  = (int64_t)k.tv_sec  - ms;
-	g_rt_off_nsec = (int64_t)k.tv_nsec - mn;
-	vdso_time_changed();
+	if (!capable_task(task_current(), CAP_SYS_TIME)) return -EPERM;
+	clock_set_real(k.tv_sec, k.tv_nsec);
 	return 0;
 }
 
 
+/* settimeofday(tv, tz), as Linux: either may be NULL. hwclock -s calls it with
+ * only a timezone first, and Ranix said EFAULT ('settimeofday() failed: Bad
+ * address'); now the timezone is kept. Values are checked before the privilege. */
 static long sys_settimeofday(const linux_timeval_t *tv, const void *tz)
 {
-	(void)tz;
-	if (!capable_task(task_current(), CAP_SYS_TIME)) return -EPERM;
-	if (!tv) return -EFAULT;
 	linux_timeval_t k;
-	if (copy_from_user(&k, tv, sizeof(k)) != 0) return -EFAULT;
-	if (k.tv_sec < 0 || k.tv_usec < 0 || k.tv_usec >= 1000000L) return -EINVAL;
-	int64_t ms, mn; mono_time(&ms, &mn);
-	g_rt_off_sec  = (int64_t)k.tv_sec - ms;
-	g_rt_off_nsec = (int64_t)k.tv_usec * 1000 - mn;
-	vdso_time_changed();
+	typeof(g_sys_tz) z;
+	if (tv && copy_from_user(&k, tv, sizeof(k)) != 0) return -EFAULT;
+	if (tv && (k.tv_sec < 0 || k.tv_usec < 0 || k.tv_usec >= 1000000L)) return -EINVAL;
+	if (tz && copy_from_user(&z, tz, sizeof(z)) != 0) return -EFAULT;
+	if (tz && (z.minuteswest < -15 * 60 || z.minuteswest > 15 * 60)) return -EINVAL;
+	if (!capable_task(task_current(), CAP_SYS_TIME)) return -EPERM;
+	if (tz) g_sys_tz = z;
+	if (!tv) return 0;
+	clock_set_real(k.tv_sec, (int64_t)k.tv_usec * 1000);
 	/* the hardware clock stays as it is, as on Linux: hwclock --systohc writes it
 	 * (RTC_SET_TIME on /dev/rtc0). A Windows beside us keeps local time there. */
 	return 0;
@@ -934,31 +993,123 @@ typedef struct {
 } long_timex_t;
 _Static_assert(sizeof(long_timex_t) == (sizeof(long) == 8 ? 208 : 128), "struct timex in longs");
 
-static int64_t g_tx_freq = 0;   /* steered frequency (scaled ppm, freq/65536 = ppm) */
+/* The NTP state adjtimex keeps and reports, as Linux's ntp.c: the fields a
+ * caller sets read back (LTP clock_adjtime01: ADJ_TIMECONST did not), the
+ * status bits, the clock state as the return value. The clock is stepped
+ * (ADJ_SETOFFSET) and leap seconds happen; the PLL and adjtime's slew do not
+ * steer the rate here, an offset given is kept and reported. */
+#define ADJ_OFFSET_     0x0001
+#define ADJ_FREQUENCY_  0x0002
+#define ADJ_MAXERROR_   0x0004
+#define ADJ_ESTERROR_   0x0008
+#define ADJ_STATUS_     0x0010
+#define ADJ_TIMECONST_  0x0020
+#define ADJ_TAI_        0x0080
+#define ADJ_SETOFFSET_  0x0100
+#define ADJ_MICRO_      0x1000
+#define ADJ_NANO_       0x2000
+#define ADJ_TICK_       0x4000
+#define ADJ_ADJTIME_    0x8000          /* with ADJ_OFFSET: adjtime(3)'s single shot */
+#define STA_PLL_        0x0001
+#define STA_INS_        0x0010
+#define STA_DEL_        0x0020
+#define STA_UNSYNC_     0x0040
+#define STA_CLOCKERR_   0x1000
+#define STA_NANO_       0x2000
+#define STA_RONLY_      0xff00          /* PPS*, CLOCKERR, NANO, MODE, CLK: not settable */
+#define MAXFREQ_SCALED_ (500LL << 16)   /* 500 ppm */
+#define USER_HZ_        100
 
-/* The discipline itself, on a kernel copy. */
+static struct {
+	int64_t freq, maxerror, esterror, constant, offset, adjtime_us, tick;
+	int32_t status, tai;
+} g_ntp = { .maxerror = 16000000, .esterror = 16000000, .constant = 2, .tick = 1000000 / USER_HZ_,
+            .status = STA_UNSYNC_ };
+
+/* the next leap second, for the state and status now: the end of the UTC day */
+static void ntp_leap_arm(void)
+{
+	int64_t s, n;
+	uint64_t f = spin_lock_irq(&g_leap_lock);
+	int st = g_ntp.status;
+	if (g_leap_state == TIME_OK_ || g_leap_state == TIME_INS_ || g_leap_state == TIME_DEL_)
+		g_leap_state = (st & STA_INS_) ? TIME_INS_ : (st & STA_DEL_) ? TIME_DEL_ : TIME_OK_;
+	else if (g_leap_state == TIME_WAIT_ && !(st & (STA_INS_ | STA_DEL_)))
+		g_leap_state = TIME_OK_;
+	spin_unlock_irq(&g_leap_lock, f);
+	real_time(&s, &n);
+	f = spin_lock_irq(&g_leap_lock);
+	if (g_leap_state == TIME_INS_ || g_leap_state == TIME_DEL_) g_leap_at = s - s % 86400 + 86400;
+	else if (g_leap_state != TIME_OOP_) g_leap_at = 0;
+	spin_unlock_irq(&g_leap_lock, f);
+}
+
+/* Linux's timekeeping_validate_timex: 0 or -errno, before anything changes */
+static long timex_validate(const k_timex_t *tx)
+{
+	int cap = capable_task(task_current(), CAP_SYS_TIME);
+	if (tx->modes & ADJ_ADJTIME_) {
+		if ((tx->modes & 0x8001) != 0x8001) return -EINVAL;   /* only with ADJ_OFFSET */
+		if (!(tx->modes & ADJ_NANO_) && !cap) return -EPERM;  /* 0xa001 reads */
+	} else {
+		if (tx->modes && !cap) return -EPERM;
+		if ((tx->modes & ADJ_TICK_) && (tx->tick < 900000 / USER_HZ_ || tx->tick > 1100000 / USER_HZ_))
+			return -EINVAL;
+	}
+	if (tx->modes & ADJ_SETOFFSET_) {
+		if (!cap) return -EPERM;
+		if (tx->time_usec < 0 || tx->time_usec >= ((tx->modes & ADJ_NANO_) ? 1000000000LL : 1000000LL))
+			return -EINVAL;
+	}
+	return 0;
+}
+
+/* The discipline itself, on a kernel copy: the clock state, or -errno. */
 static long timex_apply(k_timex_t *tx)
 {
-	if (tx->modes != 0 && !capable_task(task_current(), CAP_SYS_TIME))
-		return -EPERM;   /* read-only adjtimex (modes==0) stays unprivileged */
-
-	if (tx->modes & 0x0100) {          /* ADJ_SETOFFSET: step the clock by .time */
-		int64_t add_s = tx->time_sec;
-		int64_t add_n = (tx->modes & 0x2000) ? tx->time_usec   /* ADJ_NANO */
-		                                      : tx->time_usec * 1000;
-		int64_t ms, mn, cs, cn; mono_time(&ms, &mn); real_time(&cs, &cn);
-		int64_t ns = cs + add_s + add_n / 1000000000LL, nn = cn + add_n % 1000000000LL;
+	long r = timex_validate(tx);
+	if (r) return r;
+	int m = tx->modes;
+	if (m & ADJ_SETOFFSET_) {          /* step the clock by .time */
+		int64_t add_n = (m & ADJ_NANO_) ? tx->time_usec : tx->time_usec * 1000;
+		int64_t cs, cn; real_time(&cs, &cn);
+		int64_t ns = cs + tx->time_sec, nn = cn + add_n;
 		if (nn >= 1000000000LL) { nn -= 1000000000LL; ns++; }
-		if (nn < 0)             { nn += 1000000000LL; ns--; }
-		g_rt_off_sec = ns - ms; g_rt_off_nsec = nn - mn;
-		vdso_time_changed();
+		clock_set_real(ns, nn);
 	}
-	if (tx->modes & 0x0002) g_tx_freq = tx->freq;   /* ADJ_FREQUENCY: store steer */
-
-	/* report current discipline state */
-	tx->offset = 0; tx->freq = g_tx_freq; tx->maxerror = 0; tx->esterror = 0;
-	tx->status = 0; tx->tick = 10000; tx->tai = 0;
-	return 0;   /* TIME_OK */
+	int64_t old_adjtime = g_ntp.adjtime_us;
+	if (m & ADJ_ADJTIME_) {
+		if (!(m & ADJ_NANO_)) g_ntp.adjtime_us = tx->offset;   /* 0xa001 only reads */
+	} else {
+		if (m & ADJ_NANO_)  g_ntp.status |= STA_NANO_;
+		if (m & ADJ_MICRO_) g_ntp.status &= ~STA_NANO_;
+		if (m & ADJ_STATUS_) {
+			g_ntp.status = (g_ntp.status & STA_RONLY_) | (tx->status & ~STA_RONLY_);
+			ntp_leap_arm();
+			if (__atomic_load_n(&g_leap_at, __ATOMIC_ACQUIRE)) ptimer_service_kick();
+		}
+		if (m & ADJ_FREQUENCY_)
+			g_ntp.freq = tx->freq > MAXFREQ_SCALED_ ? MAXFREQ_SCALED_ : tx->freq < -MAXFREQ_SCALED_ ? -MAXFREQ_SCALED_ : tx->freq;
+		if (m & ADJ_MAXERROR_)  g_ntp.maxerror = tx->maxerror;
+		if (m & ADJ_ESTERROR_)  g_ntp.esterror = tx->esterror;
+		if (m & ADJ_TIMECONST_) g_ntp.constant = tx->constant < 0 ? 0 : tx->constant > 10 ? 10 : tx->constant;
+		if ((m & ADJ_TAI_) && tx->constant >= 0) g_ntp.tai = (int32_t)tx->constant;
+		if ((m & ADJ_OFFSET_) && (g_ntp.status & STA_PLL_)) g_ntp.offset = tx->offset;
+		if (m & ADJ_TICK_) g_ntp.tick = tx->tick;
+	}
+	/* what it is now */
+	tx->offset = (m & ADJ_ADJTIME_) ? old_adjtime : g_ntp.offset;
+	tx->freq = g_ntp.freq; tx->maxerror = g_ntp.maxerror; tx->esterror = g_ntp.esterror;
+	tx->status = g_ntp.status; tx->constant = g_ntp.constant;
+	tx->precision = 1; tx->tolerance = MAXFREQ_SCALED_;
+	tx->tick = g_ntp.tick; tx->tai = g_ntp.tai;
+	tx->ppsfreq = tx->jitter = tx->stabil = tx->jitcnt = tx->calcnt = tx->errcnt = tx->stbcnt = 0;
+	tx->shift = 0;
+	int64_t s, n; real_time(&s, &n);
+	tx->time_sec = s;
+	tx->time_usec = (g_ntp.status & STA_NANO_) ? n : n / 1000;
+	if (g_ntp.status & (STA_UNSYNC_ | STA_CLOCKERR_)) return 5;   /* TIME_ERROR */
+	return __atomic_load_n(&g_leap_state, __ATOMIC_ACQUIRE);
 }
 
 /* Only the realtime clock is steered; Linux says EOPNOTSUPP for one it cannot
@@ -976,8 +1127,8 @@ static __attribute__((unused)) long sys_clock_adjtime64(long clk, k_timex_t *utx
 	k_timex_t tx;
 	if (!utx || copy_from_user(&tx, utx, sizeof(tx)) != 0) return -EFAULT;
 	r = timex_apply(&tx);
-	if (r) return r;
-	return copy_to_user(utx, &tx, sizeof(tx)) ? -EFAULT : 0;
+	if (r < 0) return r;
+	return copy_to_user(utx, &tx, sizeof(tx)) ? -EFAULT : r;
 }
 
 static long sys_clock_adjtime(long clk, long_timex_t *utx)
@@ -993,10 +1144,13 @@ static long sys_clock_adjtime(long clk, long_timex_t *utx)
 	tx.constant = u.constant; tx.time_sec = u.time_sec; tx.time_usec = u.time_usec;
 	tx.tick = u.tick;
 	r = timex_apply(&tx);
-	if (r) return r;
+	if (r < 0) return r;
 	u.offset = (long)tx.offset; u.freq = (long)tx.freq; u.maxerror = (long)tx.maxerror;
 	u.esterror = (long)tx.esterror; u.status = tx.status; u.tick = (long)tx.tick; u.tai = tx.tai;
-	return copy_to_user(utx, &u, sizeof(u)) ? -EFAULT : 0;
+	u.constant = (long)tx.constant; u.precision = (long)tx.precision; u.tolerance = (long)tx.tolerance;
+	u.time_sec = (long)tx.time_sec; u.time_usec = (long)tx.time_usec;
+	u.ppsfreq = u.jitter = u.stabil = u.jitcnt = u.calcnt = u.errcnt = u.stbcnt = 0; u.shift = 0;
+	return copy_to_user(utx, &u, sizeof(u)) ? -EFAULT : r;
 }
 
 static long sys_adjtimex(long_timex_t *utx)
