@@ -182,7 +182,7 @@ static T32_UNUSED long sys_timerfd_gettime_time32(int fd, void *cur)
 static T32_UNUSED long sys_timer_settime_time32(int id, int flags, const void *nv, void *ov)
 {
 	uintptr_t a = t32_stage(0), b = t32_stage(1);
-	if (!nv) return -EFAULT;
+	if (!nv) return -EINVAL;   /* as the 64-bit call */
 	T32_IN(a, nv, 2);
 	long r = sys_timer_settime(id, flags, (const kits_t *)a, T32_PTR(b, ov));
 	if (r == 0 && ov && t32_out(ov, b, 2) != 0) return -EFAULT;

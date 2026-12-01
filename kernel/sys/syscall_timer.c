@@ -187,6 +187,7 @@ static void ptimer_read(ptimer_t *t, uint64_t now, kits_t *o)
 static long sys_timer_settime(int id, int flags, const kits_t *unew, kits_t *uold)
 {
 	kits_t n, o;
+	if (!unew) return -EINVAL;   /* no new setting is EINVAL, as Linux, not EFAULT (LTP timer_settime02) */
 	if (copy_from_user(&n, unew, sizeof(n)) != 0) return -EFAULT;
 	if (n.value.sec < 0 || n.value.nsec < 0 || n.value.nsec >= (int64_t)NS ||
 	    n.interval.sec < 0 || n.interval.nsec < 0 || n.interval.nsec >= (int64_t)NS) return -EINVAL;
