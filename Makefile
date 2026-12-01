@@ -208,6 +208,7 @@ else ifeq ($(ARCH),x86_64)
         arch/x86_64/mmu.c \
         arch/x86_64/vm.c \
         arch/x86_64/exceptions.c \
+        arch/x86_64/nmi_watchdog.c \
         arch/x86_64/smp.c \
         arch/x86_64/mach-pc/board.c \
         arch/x86_64/mach-pc/pstore.c \

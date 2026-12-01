@@ -24,6 +24,7 @@ void pic8259_mask(uint32_t irq);
 #include <kernel/irq.h>
 #include <kernel/cpumask.h>
 #include <kernel/cmdline.h>
+#include <asm/nmi_watchdog.h>
 
 /* LAPIC register offsets */
 #define LAPIC_ID         0x020
@@ -40,6 +41,7 @@ void pic8259_mask(uint32_t irq);
 #define LVT_MASKED         0x10000
 #define LAPIC_LVT_LINT0    0x350
 #define LAPIC_LVT_LINT1    0x360
+#define LAPIC_LVT_PERF     0x340
 #define LVT_DM_EXTINT      0x700
 #define LVT_DM_NMI         0x400
 #define VEC_LAPIC_TIMER    0xF1
@@ -98,6 +100,13 @@ static inline void lapic_write(uint32_t reg, uint32_t val)
 {
 	if (x2apic) msr_put(X2APIC_MSR(reg), val);
 	else        lapic[reg / 4] = val;
+}
+
+/* the performance counter's LVT as an NMI (the hard lockup detector); its
+ * delivery masks it, so the NMI handler writes it again */
+void lapic_lvt_perf_nmi(void)
+{
+	if (lapic || x2apic) lapic_write(LAPIC_LVT_PERF, LVT_DM_NMI);
 }
 
 /* An IPI: lo is the ICR's low word (mode, vector), apic_id the destination. */
@@ -420,6 +429,7 @@ void lapic_resume_cpu(void)
 	if (!lapic) return;
 	x2apic_enter();   /* S3 brings it back as xAPIC */
 	lapic_write(LAPIC_SPIV, lapic_read(LAPIC_SPIV) | 0x100 | 0xFF);
+	nmi_watchdog_resume((int)arch_get_cpu_ctx()->cpu_id);
 	if (arch_get_cpu_ctx()->cpu_id == 0) {
 		lapic_write(LAPIC_LVT_LINT0, LVT_DM_EXTINT);
 		lapic_write(LAPIC_LVT_LINT1, LVT_DM_NMI);

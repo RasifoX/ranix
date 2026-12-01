@@ -55,4 +55,8 @@ void     arch_wdtest_bad_stack(void) __attribute__((noreturn));
 unsigned wdog_deadline_left(void);
 int      wdog_deadline_set(unsigned secs);
 
+/* NMIs per CPU from the hard lockup detector, -1 when the arch has none or it
+ * is off (/proc/interrupts' NMI row) */
+int nmi_watchdog_counts(uint32_t *out, int max);
+
 #endif

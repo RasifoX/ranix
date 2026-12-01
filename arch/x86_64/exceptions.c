@@ -18,6 +18,7 @@
 #include <kernel/time.h>
 #include <kernel/irq.h>
 #include <kernel/watchdog.h>
+#include <asm/nmi_watchdog.h>
 
 void exceptions_init(void)
 {
@@ -47,6 +48,8 @@ static uint64_t read_cr2(void)
 
 void exc_dispatch(arch_context_t *ctx)
 {
+	/* the hard lockup detector's NMI; any other NMI is reported as before */
+	if (ctx->vector == 2 && nmi_watchdog_nmi(ctx, (int)arch_get_cpu_ctx()->cpu_id)) return;
 
 	if ((ctx->cs & 3) == 3) {
 		process_t *cur = task_current();
@@ -190,6 +193,7 @@ static void softlockup_check(arch_context_t *ctx)
 
 void prof_sample(arch_context_t *ctx)
 {
+	nmi_watchdog_tick((int)arch_get_cpu_ctx()->cpu_id);
 	softlockup_check(ctx);
 	if (!prof_on) return;
 	uint32_t i = __sync_fetch_and_add(&prof_n, 1);
@@ -239,6 +243,7 @@ static vfs_fops_t prof_fops = { .read = prof_read, .write = prof_write };
 
 void prof_init(void)
 {
+	nmi_watchdog_probe();   /* shares the timer interrupt with the profiler */
 	devfs_register_device("prof", S_IFCHR | 0600, 0x0F05, &prof_fops);
 }
 

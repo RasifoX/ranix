@@ -214,6 +214,8 @@ static void pet_thread(void)
 
 /* Fault injection for the QEMU tests:
  *   ranix.wdtest=hang     IRQs off, spin: all ticks on this CPU stop
+ *   ranix.wdtest=irqoff   the same with no hardware watchdog armed: what the
+ *                         NMI hard lockup detector sees (tests/nmiboot.sh)
  *   ranix.wdtest=spin     kernel loop with IRQs on: ticks live, run queue dead
  *   ranix.wdtest=panic    plain panic
  *   ranix.wdtest=nested   fault while printing the panic
@@ -273,12 +275,12 @@ static void test_thread(void)
 	/* panic and stack need no hardware watchdog to be watched by */
 	while (!wd_boot_finished && strcmp(buf, "panic") != 0 && strcmp(buf, "stack") != 0 &&
 	       strcmp(buf, "canary") != 0 && strcmp(buf, "deep") != 0 && strcmp(buf, "mutex") != 0 &&
-	       strcmp(buf, "irqdeep") != 0)
+	       strcmp(buf, "irqdeep") != 0 && strcmp(buf, "irqoff") != 0)
 		task_sleep_until(kernel_ticks + TIMER_HZ);
 	task_sleep_until(kernel_ticks + 3 * TIMER_HZ);
 
 	kprintf(KERN_WARN "wdog: test injecting %s\n", buf);
-	if (strcmp(buf, "hang") == 0) {
+	if (strcmp(buf, "hang") == 0 || strcmp(buf, "irqoff") == 0) {
 		irq_disable();
 		for (;;) cpu_relax();
 	} else if (strcmp(buf, "spin") == 0) {

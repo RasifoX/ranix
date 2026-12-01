@@ -271,6 +271,12 @@ static int fill_interrupts(char *buf, size_t sz)
 		pb_str(&b, name ? name : "unhandled");
 		pb_char(&b, '\n');
 	}
+	uint32_t nmi[32];
+	if (nmi_watchdog_counts(nmi, cpus) == cpus) {   /* as Linux's NMI row */
+		pb_str(&b, "NMI:");
+		for (int c = 0; c < cpus; c++) pb_u64_right(&b, nmi[c], 11);
+		pb_str(&b, "   Non-maskable interrupts\n");
+	}
 	return (int)(sz - b.rem);
 }
 
