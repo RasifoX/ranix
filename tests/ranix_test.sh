@@ -811,6 +811,7 @@ check "c-cfroff"           "OK"                 "$(cd /tmp && timeout 30 /bin/te
 check "c-prioall"          "OK"                 "$(timeout 30 /bin/test_prioall 2>&1 | tail -1)"
 check "c-schedpol"         "OK"                 "$(timeout 30 /bin/test_schedpol 2>&1 | tail -1)"
 check "c-sigsetsize"       "OK"                 "$(timeout 30 /bin/test_sigsetsize 2>&1 | tail -1)"
+check "c-readaheadfd"      "OK"                 "$(timeout 30 /bin/test_readaheadfd 2>&1 | tail -1)"
 check "c-memfdseal"        "OK"                 "$(timeout 30 /bin/test_memfdseal </dev/null 2>&1 | tail -1)"
 check "c-truncmap-tmpfs"   "OK"                 "$(timeout 30 /bin/test_truncmap /tmp 2>&1 | tail -1)"
 check "c-sigbus-tmpfs"     "OK"                 "$(timeout 30 /bin/test_sigbus /tmp 2>&1 | tail -1)"

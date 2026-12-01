@@ -213,7 +213,9 @@ long io_uring_setup(uint32_t entries, struct io_uring_params *uparams)
 	vfs_file_t  *file  = kmalloc(sizeof(*file));
 	if (!inode || !file) { kfree(inode); kfree(file); io_ring_free(r); return -ENOMEM; }
 	memset(inode, 0, sizeof(*inode));
-	inode->mode = S_IFREG | 0600;
+	/* no file type, as Linux's anon inodes (and Ranix's eventfd): typed as a
+	 * regular file, the ring took readahead, fstat called it one */
+	inode->mode = 0600;
 	inode->fops = &io_ring_fops;
 	inode->iops = &io_ring_iops;
 	/* cached=0: fput() frees this inode when the last fd ref drops, which is

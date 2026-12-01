@@ -114,10 +114,20 @@ static vfs_file_t *fd_file(int fd)
 	return (f && f->inode) ? f : NULL;
 }
 
+/* Ranix reads ahead on its own; the call only says whether it could, as
+ * Linux's ksys_readahead: EBADF for no file or one not open for reading,
+ * EINVAL for anything but a regular file or a block device (a directory, a
+ * pipe, a socket, an event fd...), which Ranix all said yes to (LTP
+ * readahead01). */
 static long sys_readahead(int fd, off_t off, size_t count)
 {
 	(void)off; (void)count;
-	return fd_file(fd) ? 0 : -9;
+	vfs_file_t *f = fd_file(fd);
+	if (!f) return -EBADF;
+	if ((f->flags & 3) == O_WRONLY) return -EBADF;
+	mode_t m = f->inode->mode;
+	if (!S_ISREG(m) && !S_ISBLK(m)) return -EINVAL;
+	return 0;
 }
 
 /* syncfs(2), unlike sync(2), reports a writeback error, as fsync does: a caller
