@@ -295,6 +295,16 @@ static int fault_file(vm_space_t *vs, vma_t *v, uint64_t vaddr, int is_write, ui
 	}
 	vfs_file_t *f = v->file;
 	uint64_t off = v->pgoff + (page - v->vaddr);
+	/* Past the page holding a regular file's end: SIGBUS, as Linux (the page
+	 * with the end reads zeros after it). Ranix mapped a page there: LTP mmap13
+	 * got no signal, futex_wake05 read a word of a truncated file. Only a
+	 * regular file has such an end: a device's mapping (a framebuffer, a DRM
+	 * buffer) has size 0 and pages of its own. */
+	if (S_ISREG(f->inode->mode) &&
+	    off >= ((f->inode->size + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1))) {
+		spin_unlock_irq(&vs->fault_lock, lf);
+		return VM_FAULT_SIGBUS;
+	}
 	int swrite = (v->flags & VMA_SHARED) && (v->flags & VMA_WRITE);
 	uint32_t mf = VM_USER | VM_READ | (swrite ? VM_WRITE : 0) | ((v->flags & VMA_EXEC) ? VM_EXEC : 0);
 	int own = !f->inode->fops->mmap_page;

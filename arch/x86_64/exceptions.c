@@ -56,6 +56,7 @@ void exc_dispatch(arch_context_t *ctx)
 		if (cur) cur->uctx = ctx;
 	}
 
+	int fault_bus = 0;   /* the page fault was past a file's end: SIGBUS */
 	if (ctx->vector == 14) {
 		uint64_t cr2 = read_cr2();
 		int is_write = (ctx->error_code & (1 << 1)) != 0;
@@ -76,6 +77,7 @@ void exc_dispatch(arch_context_t *ctx)
 				}
 			}
 			int fr = vm_handle_fault_irq(cr2, is_write, (ctx->rflags & 0x200) != 0);   /* IF */
+			fault_bus = fr == VM_FAULT_SIGBUS;
 			if (ft0) { process_t *fc = task_current(); if (fc) { fc->ss_faults++; fc->ss_fault_ns += slowsys_ns() - ft0; } }
 			if (fr == 0) {
 				ptrace_apply_singlestep(ctx);
@@ -106,7 +108,9 @@ void exc_dispatch(arch_context_t *ctx)
 		case 3:  sig = SIGTRAP; code = 1 /* TRAP_BRKPT */;  addr = ctx->rip; break;
 		case 6:  sig = SIGILL;  code = 2 /* ILL_ILLOPN */;  addr = ctx->rip; break;
 		case 14: addr = read_cr2();
-		         code = (ctx->error_code & 1) ? 2 /* SEGV_ACCERR */ : 1 /* SEGV_MAPERR */; break;
+		         code = (ctx->error_code & 1) ? 2 /* SEGV_ACCERR */ : 1 /* SEGV_MAPERR */;
+		         if (fault_bus) { sig = SIGBUS; code = 2 /* BUS_ADRERR */; }   /* past a file's end */
+		         break;
 		case 16: case 19:
 		         sig = SIGFPE;  code = 7 /* FPE_FLTINV */;  addr = ctx->rip; break;
 		case 17: sig = SIGBUS;  code = 1 /* BUS_ADRALN */;  addr = ctx->rip; break;

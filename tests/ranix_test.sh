@@ -802,6 +802,7 @@ check "c-ext2rw-4k"       "OK"                 "$(timeout 40 /bin/test_ext2rw /m
 check "c-lockfair"        "OK"                 "$(timeout 30 /bin/test_lockfair /mnt2 2>&1 | tail -1)"
 check "c-fsyncscope"      "OK"                 "$(timeout 30 /bin/test_fsyncscope /mnt2 2>&1 | tail -1)"
 check "c-linksym"         "OK"                 "$(timeout 30 /bin/test_linksym /tmp /mnt2 2>&1 | tail -1)"
+check "c-sigbus"           "OK"                 "$(timeout 30 /bin/test_sigbus /mnt2 2>&1 | tail -1)"
 check "c-futexkey"         "OK"                 "$(timeout 30 /bin/test_futexkey 2>&1 | tail -1)"
 check "c-futexrq"          "OK"                 "$(timeout 30 /bin/test_futexrq 2>&1 | tail -1)"
 check "c-prctlargs"        "OK"                 "$(timeout 30 /bin/test_prctlargs 2>&1 | tail -1)"

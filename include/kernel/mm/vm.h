@@ -148,4 +148,7 @@ uint64_t  arch_pte_page(uint64_t e);
 #define MMAP_MIN_ADDR 65536UL
 void vma_free_space(vm_space_t *vs);
 
+/* vm_handle_fault: the page is past the end of the file it maps (SIGBUS, BUS_ADRERR) */
+#define VM_FAULT_SIGBUS (-3)
+
 #endif
