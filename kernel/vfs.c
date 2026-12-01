@@ -4158,7 +4158,11 @@ int vfs_lchown(const char *path, uid_t uid, gid_t gid)
 	int ro = 0;
 	vfs_inode_t *in = vfs_lresolve(path, &ro);
 	if (!in) return -ENOENT;
-	if (ro || (vfs_parent_mnt_flags(path) & MS_RDONLY)) {   /* EROFS before EPERM, as Linux */
+	/* EROFS before EPERM, as Linux. A name that is not a link is walked through
+	 * a mount on it: lchown of a read-only mount's mount point is that
+	 * filesystem's root, read-only (LTP lchown02 got EPERM from the parent's) */
+	if (ro || (vfs_parent_mnt_flags(path) & MS_RDONLY) ||
+	    (!S_ISLNK(in->mode) && (vfs_path_mnt_flags(path) & MS_RDONLY))) {
 		if (!in->cached) vfs_inode_free(in);
 		return -EROFS;
 	}
