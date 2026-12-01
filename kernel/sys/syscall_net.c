@@ -3227,9 +3227,35 @@ static long sys_shutdown(int fd, int how)
 
 /* ── readlinkat via VFS ──────────────────────────────────── */
 
+/* readlinkat(fd, "", ...): the link fd names itself (opened O_PATH|O_NOFOLLOW),
+ * as Linux since 2.6.39; ENOENT when fd is not a link (LTP readlinkat01 got
+ * ENOENT for a link too). Returns 1 with *r set when the path is empty. */
+static int readlink_fd(int dirfd, const char *upath, char *ubuf, size_t bufsiz, long *r)
+{
+    char c;
+    if (copy_from_user(&c, upath, 1) != 0 || c != '\0') return 0;
+    process_t *p = task_current();
+    vfs_file_t *f = dirfd == AT_FDCWD ? NULL : fget_raw(p->fds, dirfd);
+    if (!f) { *r = dirfd == AT_FDCWD ? -ENOENT : -EBADF; return 1; }
+    vfs_inode_t *in = f->inode;
+    if (!in || !S_ISLNK(in->mode) || !in->iops || !in->iops->readlink) { fput(f); *r = -ENOENT; return 1; }
+    char *kbuf = kmalloc(PATH_MAX);
+    if (!kbuf) { fput(f); *r = -ENOMEM; return 1; }
+    int n = in->iops->readlink(in, kbuf, PATH_MAX);
+    fput(f);
+    if (n < 0) { kfree(kbuf); *r = n; return 1; }
+    size_t slen = strlen(kbuf);
+    if (slen > bufsiz) slen = bufsiz;
+    *r = copy_to_user(ubuf, kbuf, slen) ? -EFAULT : (long)slen;
+    kfree(kbuf);
+    return 1;
+}
+
 static long sys_readlinkat_vfs(int dirfd, const char *upath, char *ubuf, size_t bufsiz)
 {
     if (!bufsiz) return -EINVAL;
+    long er;
+    if (readlink_fd(dirfd, upath, ubuf, bufsiz, &er)) return er;
     char *kp = kmalloc(PATH_MAX);
     if (!kp) return -ENOMEM;
     char *parent_path = kmalloc(PATH_MAX);
@@ -3248,8 +3274,12 @@ static long sys_readlinkat_vfs(int dirfd, const char *upath, char *ubuf, size_t 
     const char *fname = slash + 1;
 
     vfs_dentry_t *parent = vfs_dentry_resolve(parent_path);
-    if (!parent || !parent->inode || !vfs_may_search(parent->inode)) { ret = -2; goto out; }
+    if (!parent || !parent->inode) { ret = -2; goto out; }
+    /* a file in the middle is ENOTDIR before any search permission: asking
+     * that of a file marked the walk denied, and ENOENT came out EACCES (LTP
+     * readlinkat02 "test_file/test_file") */
     if (!S_ISDIR(parent->inode->mode)) { ret = -ENOTDIR; goto out; }
+    if (!vfs_may_search(parent->inode)) { ret = -2; goto out; }
     /* a final component of "", ".", or ".." names a directory (the parent or an
      * ancestor, already shown to exist) — never a symlink → EINVAL, not ENOENT. */
     if (fname[0] == '\0' ||
