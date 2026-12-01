@@ -471,6 +471,7 @@ int pagefile_open(vfs_inode_t *inode, vfs_file_t *file, int flags)
 		if (r) return r;
 		if (was) vm_unmap_file_beyond(inode, 0);   /* mapped pages go, as truncate(2) */
 	}
-	if (flags & O_APPEND) file->pos = (off_t)inode->size;
+	/* O_APPEND leaves the position at 0 until a write, which goes to the end
+	 * and moves it there (as Linux; it was put at the end here, LTP open12) */
 	return 0;
 }

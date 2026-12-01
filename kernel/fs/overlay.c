@@ -148,7 +148,6 @@ static int ovl_real_open(ovl_file_t *of, vfs_inode_t *real, vfs_file_t *file, in
 		of->opened = 1;
 		return 0;
 	}
-	if (flags & O_APPEND) file->pos = (off_t)real->size;
 	return 0;
 }
 

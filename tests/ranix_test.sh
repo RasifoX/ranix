@@ -817,6 +817,7 @@ check "c-uringmsg"         "OK"                 "$(timeout 30 /bin/test_uringmsg
 check "c-fsyncinval"       "OK"                 "$(timeout 30 /bin/test_fsyncinval 2>&1 | tail -1)"
 check "c-madvchk"          "OK"                 "$(timeout 30 /bin/test_madvchk 2>&1 | tail -1)"
 check "c-tmpfile"          "OK"                 "$(timeout 30 /bin/test_tmpfile 2>&1 | tail -1)"
+check "c-appendpos"        "OK"                 "$(timeout 30 /bin/test_appendpos 2>&1 | tail -1)"
 check "c-memfdseal"        "OK"                 "$(timeout 30 /bin/test_memfdseal </dev/null 2>&1 | tail -1)"
 check "c-truncmap-tmpfs"   "OK"                 "$(timeout 30 /bin/test_truncmap /tmp 2>&1 | tail -1)"
 check "c-sigbus-tmpfs"     "OK"                 "$(timeout 30 /bin/test_sigbus /tmp 2>&1 | tail -1)"
