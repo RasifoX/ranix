@@ -806,6 +806,7 @@ void copy_creds(process_t *child, const process_t *parent)
 	child->dumpable     = parent->dumpable;
 	child->rlim_set     = parent->rlim_set;
 	memcpy(child->rlim_cur, parent->rlim_cur, sizeof child->rlim_cur);
+	child->xcpu_sent    = 0;   /* its own CPU time starts at 0 */
 	memcpy(child->rlim_max, parent->rlim_max, sizeof child->rlim_max);
 }
 

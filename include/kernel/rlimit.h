@@ -18,6 +18,9 @@
 #ifndef RLIMIT_RSS
 #define RLIMIT_RSS     5
 #endif
+#ifndef RLIMIT_CPU
+#define RLIMIT_CPU     0   /* CPU seconds: SIGXCPU past the soft limit, SIGKILL at the hard */
+#endif
 #ifndef RLIMIT_NPROC
 #define RLIMIT_NPROC   6
 #endif

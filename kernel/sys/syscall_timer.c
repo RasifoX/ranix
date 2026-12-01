@@ -92,9 +92,43 @@ static void ptimer_service_kick(void)
 	else       wake_up(&ptimer_wq);
 }
 
+/* RLIMIT_CPU, as Linux: past the soft limit a process gets SIGXCPU, once a CPU
+ * second, and at the hard limit SIGKILL. The limits were stored and never
+ * acted on (LTP setrlimit06: no signal). Checked here once a second for the
+ * group leaders with a finite limit; the scan reads CPU time outside the
+ * scheduler lock it collects them under. */
+static void rlimit_cpu_scan(void)
+{
+	pid_t pids[64];
+	int n = 0, cnt = task_count();
+	uint64_t f = spin_lock_irq(&sched_lock);
+	for (int i = 0; i < cnt && n < 64; i++) {
+		process_t *q = task_peek_locked(i);
+		if (q && q->magic == PROC_MAGIC && q->state != PROC_DEAD && q->pid == q->tgid &&
+		    q->rlim_set && q->rlim_cur[RLIMIT_CPU] != RLIM_INFINITY)
+			pids[n++] = (pid_t)q->pid;
+	}
+	spin_unlock_irq(&sched_lock, f);
+	for (int i = 0; i < n; i++) {
+		process_t *p = proc_get(pids[i]);
+		if (!p) continue;
+		uint64_t s = cpu_ticks_of(p, 1, 0) / TIMER_HZ;
+		if (p->rlim_max[RLIMIT_CPU] != RLIM_INFINITY && s >= p->rlim_max[RLIMIT_CPU]) {
+			task_signal(p, SIGKILL);
+		} else if (s >= p->rlim_cur[RLIMIT_CPU] && s > p->xcpu_sent) {
+			p->xcpu_sent = (uint32_t)s;
+			task_signal(p, SIGXCPU);
+		}
+		proc_put(p);
+	}
+}
+
 static void ptimer_thread(void)
 {
+	uint64_t rlim_scan_at = 0;
 	for (;;) {
+		uint64_t mono = ptimer_now();
+		if (mono >= rlim_scan_at) { rlim_scan_at = mono + NS; rlimit_cpu_scan(); }
 		uint64_t f = spin_lock_irq(&ptimer_lock);
 		ptimer_kick = 0;
 		spin_unlock_irq(&ptimer_lock, f);

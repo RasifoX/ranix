@@ -196,6 +196,7 @@ typedef struct process {
 	uint64_t        rlim_cur[RLIM_NLIMITS];   /* the group's, see kernel/rlimit.h */
 	uint64_t        rlim_max[RLIM_NLIMITS];
 	uint8_t         rlim_set;      /* 0 until first getrlimit/setrlimit seeds defaults */
+	uint32_t        xcpu_sent;     /* RLIMIT_CPU: the CPU second the last SIGXCPU was for */
 	int             mlock_future;  /* mlockall(MCL_FUTURE): lock+prefault later mmaps */
 	pid_t           ppid;
 	pid_t           tgid;          /* thread group id (== pid for main thread) */
