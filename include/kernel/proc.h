@@ -227,6 +227,7 @@ typedef struct process {
 	uint64_t        cap_effective;
 	uint64_t        cap_inheritable;
 	uint64_t        cap_ambient;     /* PR_CAP_AMBIENT: kept across a non-setuid exec; always within permitted & inheritable */
+	uint64_t        cap_bset_dropped; /* the bounding set, inverted (PR_CAPBSET_DROP): 0 = all, so a zeroed task has the full set */
 	uint8_t         keepcaps;        /* PR_SET_KEEPCAPS: a setuid away from root keeps the permitted set; cleared by exec */
 	int             exit_code;
 	int             killed_by_sig; /* non-zero if exited due to signal */

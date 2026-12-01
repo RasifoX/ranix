@@ -109,55 +109,77 @@ static long sys_fstatfs(int fd, unsigned long want, void *buf)
 
 /* ── capabilities (root always has all) ─────────────────── */
 
-static long sys_capget(void *hdrp, void *datap)
+#define CAP_V1_ 0x19980330   /* one 32-bit set */
+#define CAP_V2_ 0x20071026   /* two, as v3 */
+
+/* The header, as Linux's cap_validate_magic: v1 has one data struct, v2 and v3
+ * two; any other version is EINVAL with v3 written back (LTP capset02). *n is
+ * the number of data structs. */
+static long cap_header(void *hdrp, uint32_t *version, int32_t *pid, int *n)
 {
-	if (!hdrp || !access_ok(hdrp, 8)) return -EFAULT;
-
-	uint32_t version;
-	if (copy_from_user(&version, hdrp, 4)) return -EFAULT;
-	/* always report v3 back */
-	version = _LINUX_CAPABILITY_VERSION_3;
-	if (copy_to_user(hdrp, &version, 4)) return -EFAULT;
-
-	if (!datap) return 0;
-	if (!access_ok(datap, 24)) return -EFAULT;
-
-	process_t *p = task_current();
-	/* v3 layout: two cap_user_data structs (caps 0-31, caps 32-63) */
-	uint32_t data[6] = {
-		(uint32_t)(p->cap_effective  & 0xffffffff),
-		(uint32_t)(p->cap_permitted  & 0xffffffff),
-		(uint32_t)(p->cap_inheritable & 0xffffffff),
-		(uint32_t)(p->cap_effective  >> 32),
-		(uint32_t)(p->cap_permitted  >> 32),
-		(uint32_t)(p->cap_inheritable >> 32),
-	};
-	return copy_to_user(datap, data, 24) == 0 ? 0 : -14;
+	struct { uint32_t version; int32_t pid; } h;
+	if (!hdrp || copy_from_user(&h, hdrp, sizeof h) != 0) return -EFAULT;
+	*version = h.version;
+	*pid = h.pid;
+	if (h.version == CAP_V1_) { *n = 1; return 0; }
+	if (h.version == CAP_V2_ || h.version == _LINUX_CAPABILITY_VERSION_3) { *n = 2; return 0; }
+	uint32_t v3 = _LINUX_CAPABILITY_VERSION_3;
+	if (copy_to_user(hdrp, &v3, 4) != 0) return -EFAULT;
+	return -EINVAL;
 }
 
+/* capget, as Linux: another process's sets by pid (ESRCH), the version's
+ * number of structs. With a bad version and no data pointer it is a probe:
+ * the preferred version is written back and the answer is 0. */
+static long sys_capget(void *hdrp, void *datap)
+{
+	uint32_t version; int32_t pid; int n;
+	long r = cap_header(hdrp, &version, &pid, &n);
+	if (r == -EINVAL && !datap) return 0;
+	if (r) return r;
+	if (!datap) return 0;
+	process_t *p = task_current(), *t = p;
+	if (pid < 0) return -EINVAL;
+	if (pid && pid != (int32_t)p->pid) {
+		t = proc_get_user(pid);
+		if (!t) return -ESRCH;
+	}
+	uint32_t data[6] = {
+		(uint32_t)t->cap_effective, (uint32_t)t->cap_permitted, (uint32_t)t->cap_inheritable,
+		(uint32_t)(t->cap_effective >> 32), (uint32_t)(t->cap_permitted >> 32), (uint32_t)(t->cap_inheritable >> 32),
+	};
+	if (t != p) proc_put(t);
+	return copy_to_user(datap, data, (size_t)n * 12) == 0 ? 0 : -EFAULT;
+}
+
+/* capset, as Linux's cap_capset: only the caller's own sets (another pid is
+ * EPERM); permitted may only shrink, effective stays within it, and the new
+ * inheritable set stays within the old inheritable and the bounding set, and
+ * without CAP_SETPCAP within old inheritable and permitted. Ranix let root
+ * skip the inheritable rule, took any version and any pid (LTP capset02-04). */
 static long sys_capset(void *hdrp, const void *datap)
 {
-	if (!hdrp || !access_ok(hdrp, 8)) return -EFAULT;
+	uint32_t version; int32_t pid; int n;
+	long r = cap_header(hdrp, &version, &pid, &n);
+	if (r) return r;
 	process_t *p = task_current();
-	/* only permitted to drop or set within permitted set; root can do anything */
-	if (!datap) return -EFAULT;
-	if (!access_ok(datap, 24)) return -EFAULT;
-
-	uint32_t data[6];
-	if (copy_from_user(data, datap, 24)) return -EFAULT;
-
+	if (pid && pid != (int32_t)p->pid && pid != (int32_t)p->tgid) return -EPERM;
+	uint32_t data[6] = { 0 };
+	if (!datap || copy_from_user(data, datap, (size_t)n * 12) != 0) return -EFAULT;
 	uint64_t new_eff  = (uint64_t)data[0] | ((uint64_t)data[3] << 32);
 	uint64_t new_perm = (uint64_t)data[1] | ((uint64_t)data[4] << 32);
 	uint64_t new_inh  = (uint64_t)data[2] | ((uint64_t)data[5] << 32);
-
-	/* new_permitted must be subset of current permitted */
+	if (n == 1) {   /* v1 sets the low 32 and keeps the rest */
+		new_eff  |= p->cap_effective   & ~0xffffffffULL;
+		new_perm |= p->cap_permitted   & ~0xffffffffULL;
+		new_inh  |= p->cap_inheritable & ~0xffffffffULL;
+	}
+	if (!(p->cap_effective & (1ULL << CAP_SETPCAP)) &&
+	    (new_inh & ~(p->cap_inheritable | p->cap_permitted)) != 0)
+		return -EPERM;
+	if ((new_inh & ~(p->cap_inheritable | ~p->cap_bset_dropped)) != 0) return -EPERM;
 	if ((new_perm & ~p->cap_permitted) != 0) return -EPERM;
-	/* new_effective must be subset of new permitted */
-	if ((new_eff & ~new_perm) != 0) return -1;
-	/* inheritable: unprivileged can only inherit from current inheritable ∪ permitted */
-	if (p->euid != 0 && (new_inh & ~(p->cap_inheritable | p->cap_permitted)) != 0)
-		return -1;
-
+	if ((new_eff & ~new_perm) != 0) return -EPERM;
 	p->cap_permitted   = new_perm;
 	p->cap_effective   = new_eff;
 	p->cap_inheritable = new_inh;
@@ -2017,12 +2039,14 @@ static long sys_prctl(int option, uint64_t arg2, uint64_t arg3, uint64_t arg4, u
 	case PR_CAP_AMBIENT:
 		return prctl_cap_ambient(p, arg2, arg3, arg4, arg5);
 	case PR_CAPBSET_READ:
-		return arg2 > CAP_LAST_CAP_NR ? -EINVAL : 1;
+		return arg2 > CAP_LAST_CAP_NR ? -EINVAL : !(p->cap_bset_dropped & (1ULL << arg2));
+	case PR_CAPBSET_DROP:   /* the bounding set: what an exec as root may gain (LTP capset02) */
+		if (arg2 > CAP_LAST_CAP_NR) return -EINVAL;
+		if (!capable_task(p, CAP_SETPCAP)) return -EPERM;
+		p->cap_bset_dropped |= 1ULL << arg2;
+		return 0;
 	case PR_GET_SECUREBITS:
 		return 0;
-	case PR_CAPBSET_DROP:
-		if (arg2 > CAP_LAST_CAP_NR) return -EINVAL;
-		/* fall through */
 	case PR_SET_SECUREBITS:
 		return capable_task(p, CAP_SETPCAP) ? -EINVAL : -EPERM;
 	default:

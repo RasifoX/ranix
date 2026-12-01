@@ -800,6 +800,7 @@ void copy_creds(process_t *child, const process_t *parent)
 	child->cap_effective   = parent->cap_effective;
 	child->cap_inheritable = parent->cap_inheritable;
 	child->cap_ambient     = parent->cap_ambient;
+	child->cap_bset_dropped = parent->cap_bset_dropped;
 	child->keepcaps        = parent->keepcaps;
 	child->no_new_privs = parent->no_new_privs;   /* sticky */
 	child->mdwe         = parent->mdwe;           /* irreversible */

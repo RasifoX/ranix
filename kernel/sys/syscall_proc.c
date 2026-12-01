@@ -2039,9 +2039,9 @@ static void exec_apply_creds(process_t *p, uid_t new_euid, gid_t new_egid)
 	 * P'(effective)   = P'(permitted)   (if new euid == 0, keep all)
 	 * P'(inheritable) = P(inheritable)  (unchanged)
 	 * Root gets full caps, others keep only inherited subset */
-	if (new_euid == 0) {
-		p->cap_permitted   = CAP_FULL;
-		p->cap_effective   = CAP_FULL;
+	if (new_euid == 0) {   /* as Linux: P' = P(inheritable) | bounding set */
+		p->cap_permitted   = p->cap_inheritable | ~p->cap_bset_dropped;
+		p->cap_effective   = p->cap_permitted;
 	} else {
 		p->cap_permitted   = p->cap_inheritable | p->cap_ambient;
 		p->cap_effective   = p->cap_permitted;
