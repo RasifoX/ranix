@@ -21,6 +21,9 @@
 #ifndef RLIMIT_CPU
 #define RLIMIT_CPU     0   /* CPU seconds: SIGXCPU past the soft limit, SIGKILL at the hard */
 #endif
+#ifndef RLIMIT_FSIZE
+#define RLIMIT_FSIZE   1   /* bytes a file may grow to: writes cut, then SIGXFSZ and EFBIG */
+#endif
 #ifndef RLIMIT_NPROC
 #define RLIMIT_NPROC   6
 #endif

@@ -26,6 +26,7 @@
 #include <kernel/fscred.h>
 #include <kernel/capabilities.h>
 #include <kernel/time.h>
+#include <kernel/rlimit.h>
 
 static vfs_dentry_t *root_dentry = NULL;
 static vfs_dentry_t *follow_mounts(vfs_dentry_t *d);
@@ -3473,6 +3474,24 @@ ssize_t vfs_read(int fd, void *buf, size_t len)
 	return r;
 }
 
+/* RLIMIT_FSIZE, as Linux: a regular file grows no further than the limit; a
+ * write is cut to it, and one that starts at or past it raises SIGXFSZ and is
+ * EFBIG. The limit was stored and never applied (LTP setrlimit01: 26 bytes
+ * written past a limit of 10). 0, or -EFBIG; *len may shrink. */
+int vfs_fsize_check(vfs_inode_t *in, off_t pos, size_t *len)
+{
+	process_t *p = task_current();
+	if (!in || !S_ISREG(in->mode) || !p || !p->rlim_set || p->rlim_cur[RLIMIT_FSIZE] == RLIM_INFINITY) return 0;
+	uint64_t lim = p->rlim_cur[RLIMIT_FSIZE];
+	if (pos < 0 || (uint64_t)pos >= lim) {
+		if (*len == 0) return 0;
+		task_signal(p, SIGXFSZ);
+		return -EFBIG;
+	}
+	if ((uint64_t)pos + *len > lim) *len = (size_t)(lim - (uint64_t)pos);
+	return 0;
+}
+
 ssize_t vfs_write(int fd, const void *buf, size_t len)
 {
 	process_t  *p = task_current();
@@ -3490,7 +3509,8 @@ ssize_t vfs_write(int fd, const void *buf, size_t len)
 		/* O_APPEND: each write lands at end of file, regardless of the seek pos. */
 		if ((f->flags & O_APPEND) && S_ISREG(f->inode->mode))
 			f->pos = (off_t)f->inode->size;
-		r = f->inode->fops->write(f, buf, len);
+		r = vfs_fsize_check(f->inode, f->pos, &len);
+		if (!r) r = f->inode->fops->write(f, buf, len);
 	}
 	if (r > 0) notify_file(f, IN_MODIFY);
 	fput(f);
@@ -3536,6 +3556,7 @@ static ssize_t vfs_pio(int fd, void *buf, size_t len, off_t off, int write)
 			off_t at = f->inode->fops->seek(&c, off, SEEK_SET);
 			if (at < 0) r = at;
 		}
+		if (!r && write) r = vfs_fsize_check(f->inode, off, &len);
 		if (!r) r = write ? f->inode->fops->write(&c, buf, len) : f->inode->fops->read(&c, buf, len);
 	}
 	if (r > 0) notify_file(f, write ? IN_MODIFY : IN_ACCESS);

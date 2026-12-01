@@ -426,6 +426,7 @@ static long sys_truncate(const char *path, off_t len)
 	if (!in->iops || !in->iops->truncate) return -EINVAL;
 	r = vfs_lease_break_truncate(in);   /* as an open for writing would */
 	if (r) return r;
+	if (len > 0) { size_t one = 1; if (vfs_fsize_check(in, len - 1, &one)) return -EFBIG; }   /* RLIMIT_FSIZE */
 	return in->iops->truncate(in, len);
 }
 
@@ -438,6 +439,10 @@ static long sys_ftruncate(int fd, off_t len)
 	vfs_inode_t *in = f->inode;
 	int busy = vfs_inode_write_busy(in);
 	long r = busy ? -ETXTBSY : -22;
+	if (!busy && len > 0 && (f->flags & 3) != O_RDONLY && S_ISREG(in->mode)) {   /* RLIMIT_FSIZE */
+		size_t one = 1;
+		if (vfs_fsize_check(in, len - 1, &one)) { fput(f); return -EFBIG; }
+	}
 	if (!busy && (f->flags & 3) != O_RDONLY && !S_ISDIR(in->mode) && in->iops && in->iops->truncate)
 		r = in->iops->truncate(in, len);
 	fput(f);
