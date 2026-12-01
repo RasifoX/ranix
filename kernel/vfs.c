@@ -4045,6 +4045,10 @@ static int current_owns(vfs_inode_t *in)
 int vfs_chmod_inode(vfs_inode_t *in, mode_t mode)
 {
 	if (!in) return -ENOENT;
+	/* a link's own mode cannot change, however it is reached (lchmod, a
+	 * /proc/self/fd of an O_PATH link): EOPNOTSUPP, as Linux since 6.6
+	 * (LTP chmod09 got EPERM) */
+	if (S_ISLNK(in->mode)) return -EOPNOTSUPP;
 	if (!current_owns(in)) return -EPERM;
 	/* a set-group-ID bit only from a member of the file's group or CAP_FSETID,
 	 * dropped quietly otherwise, as Linux setattr_copy (LTP chmod05: the owner,
