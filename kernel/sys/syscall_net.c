@@ -3373,3 +3373,9 @@ out:
     return ret;
 }
 
+
+/* sendmsg(2) and recvmsg(2) as io_uring's SENDMSG and RECVMSG run them: in
+ * the submitter, so its root, credentials and fd table apply, as a worker
+ * inheriting them does on Linux (CVE-2020-29373: io_uring past a chroot) */
+long net_sendmsg_fd(int fd, const void *umsg, int flags) { return sys_sendmsg(fd, umsg, flags); }
+long net_recvmsg_fd(int fd, void *umsg, int flags)       { return sys_recvmsg(fd, umsg, flags); }

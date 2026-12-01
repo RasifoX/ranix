@@ -425,6 +425,14 @@ static int32_t sqe_execute(io_ring_t *r, const struct io_uring_sqe *s)
 		return res < 0 ? res : total;
 	}
 
+	case IORING_OP_SENDMSG:
+	case IORING_OP_RECVMSG:
+		/* the socket layer works on fds; a registered file has none to give it */
+		if (s->flags & IOSQE_FIXED_FILE) return -EOPNOTSUPP;
+		return (int32_t)(s->opcode == IORING_OP_SENDMSG
+		                 ? net_sendmsg_fd(s->fd, (const void *)(uintptr_t)s->addr, (int)s->msg_flags)
+		                 : net_recvmsg_fd(s->fd, (void *)(uintptr_t)s->addr, (int)s->msg_flags));
+
 	case IORING_OP_FSYNC: {   /* as fsync(2): it said 0 and wrote nothing back */
 		vfs_file_t *f = sqe_file(r, s);
 		if (!f) return -EBADF;
