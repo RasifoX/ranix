@@ -48,6 +48,8 @@ void idt_init(void)
 		idt_set_gate(i, exc_stubs[i], 0x8E);  /* present, ring0, interrupt gate */
 	idt_set_gate(3, exc_stub_3, 0xEE);  /* #BP: DPL=3 so a ring-3 int3 traps (gdb breakpoints) */
 	idt[8].ist = 1;   /* #DF on its own stack (gdt.c): a kernel stack overflow is reported, not a triple fault */
+	idt_set_gate(2, exc_stub_nmi, 0x8E);
+	idt[2].ist = 2;   /* NMI on its own stack: it can land on the syscall entry's user stack */
 
 	/* hardware IRQs from PIC */
 	static void *irq_stubs[16] = {

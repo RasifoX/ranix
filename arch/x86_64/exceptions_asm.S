@@ -97,6 +97,35 @@ exc_has_err 8;  exc_no_err  9;  exc_has_err 10; exc_has_err 11
 exc_has_err 12; exc_has_err 13; exc_has_err 14; exc_no_err  15
 exc_no_err  16; exc_has_err 17; exc_no_err  18; exc_no_err  19
 
+/* NMI, as Linux's paranoid entry. It can arrive anywhere, IRQs off or not,
+ * including the first instructions of the syscall entry, where the CPU is in
+ * ring 0 on the user's stack with the user's GS. Through common_exc it took
+ * that stack and judged GS by the interrupted CS: with the hard lockup
+ * detector's NMI every second, Casper reset under load with nothing in pstore
+ * (12-01). Here it runs on its own stack (TSS IST2, idt.c), and GS is the
+ * kernel's exactly when MSR_GS_BASE holds a kernel address; it is swapped in
+ * and back only when it was not. No task state is touched. */
+.global exc_stub_nmi
+exc_stub_nmi:
+	pushq $0
+	pushq $2
+	save_context
+	movl $0xC0000101, %ecx      /* MSR_GS_BASE */
+	rdmsr
+	xorl %ebx, %ebx
+	testl %edx, %edx            /* a kernel address has the top bit set */
+	js 1f
+	swapgs
+	movl $1, %ebx               /* rbx is callee-saved: swap back after */
+1:	movq %rsp, %rdi
+	call exc_dispatch
+	testl %ebx, %ebx
+	jz 2f
+	swapgs
+2:	restore_context
+	addq $16, %rsp
+	iretq
+
 common_exc:
 	/* Before save_context: [RSP+0]=vec [RSP+8]=err [RSP+16]=RIP [RSP+24]=CS */
 	testq $3, 24(%rsp)

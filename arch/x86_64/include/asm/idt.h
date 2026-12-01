@@ -20,6 +20,7 @@ void idt_set_gate(uint8_t vec, void *handler, uint8_t flags);
 /* exception stubs declared in exceptions_asm.S */
 extern void exc_stub_0(void);  extern void exc_stub_1(void);
 extern void exc_stub_2(void);  extern void exc_stub_3(void);
+extern void exc_stub_nmi(void);   /* NMI: own stack, GS from the MSR */
 extern void exc_stub_4(void);  extern void exc_stub_5(void);
 extern void exc_stub_6(void);  extern void exc_stub_7(void);
 extern void exc_stub_8(void);  extern void exc_stub_9(void);

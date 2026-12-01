@@ -69,6 +69,18 @@ static uint64_t df_stack_top(int cpu_id)
 	if (!pa) return (uint64_t)&df_stack_boot[DF_STACK_SIZE];
 	return (uint64_t)PHYS_TO_VIRT(pa) + DF_STACK_SIZE;
 }
+/* The NMI's own stack (TSS IST2, idt.c gives NMI ist 2): an NMI can arrive in
+ * the syscall entry before the switch to the kernel stack. Two pages per CPU,
+ * as the double fault's. */
+static uint8_t nmi_stack_boot[DF_STACK_SIZE] __attribute__((aligned(16)));
+
+static uint64_t nmi_stack_top(int cpu_id)
+{
+	if (cpu_id == 0) return (uint64_t)&nmi_stack_boot[DF_STACK_SIZE];
+	uint64_t pa = (uint64_t)buddy_alloc(1);
+	if (!pa) return (uint64_t)&nmi_stack_boot[DF_STACK_SIZE];
+	return (uint64_t)PHYS_TO_VIRT(pa) + DF_STACK_SIZE;
+}
 static struct gdtr  cpu_gdtr[MAX_CPUS];
 
 void tss_set_rsp0(uint64_t rsp0)
@@ -106,6 +118,8 @@ void gdt_init(int cpu_id)
 	cpu_tss[cpu_id].iopb = sizeof(struct tss64);
 	if (!cpu_tss[cpu_id].ist[0])   /* once: gdt_init runs again on resume */
 		cpu_tss[cpu_id].ist[0] = df_stack_top(cpu_id);
+	if (!cpu_tss[cpu_id].ist[1])
+		cpu_tss[cpu_id].ist[1] = nmi_stack_top(cpu_id);
 
 	cpu_gdtr[cpu_id].limit = sizeof(cpu_gdt[0]) - 1;
 	cpu_gdtr[cpu_id].base  = (uint64_t)&cpu_gdt[cpu_id];
