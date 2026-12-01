@@ -1224,7 +1224,24 @@ static long sys_vmsplice(int fd, const void *uiov, unsigned long nr, unsigned in
         if (copy_from_user(&v, (const char *)uiov + i * sizeof v, sizeof v) != 0) { r = -EFAULT; break; }
         if (!v.len) continue;
         if (!access_ok(v.base, v.len)) { r = -EFAULT; break; }
-        r = pipe_end_io(f, v.base, v.len, write, flags);
+        /* Into a pipe, as Linux: wait for room only while nothing has gone in,
+         * then put in what fits and return. A write of the whole waited for
+         * the whole: a 128 KB vmsplice into a 64 KB pipe drained by the same
+         * thread hung (LTP vmsplice01). The first piece, at most PIPE_BUF,
+         * waits (the pipe takes it whole); the rest only fills the room left. */
+        if (write && !done) {
+            size_t first = v.len < 4096 ? v.len : 4096;
+            r = pipe_end_io(f, v.base, first, 1, flags);   /* may wait for room */
+            if (r == (long)first && v.len > first) {
+                long more = pipe_end_io(f, (char *)v.base + first, v.len - first, 1, flags | SPLICE_F_NONBLOCK);
+                if (more > 0) r += more;
+            }
+        } else if (write) {
+            r = pipe_end_io(f, v.base, v.len, 1, flags | SPLICE_F_NONBLOCK);
+            if (r == -EAGAIN) break;   /* full: what went in is the answer */
+        } else {
+            r = pipe_end_io(f, v.base, v.len, 0, flags);
+        }
         if (r < 0) break;
         done += r;
         if ((size_t)r < v.len) break;

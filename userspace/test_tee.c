@@ -41,6 +41,16 @@ int main(void)
 	if (vmsplice(fd, iv, 1, 0) != -1 || errno != EBADF) FAIL("vmsplice to a file: errno %d", errno);
 	if (vmsplice(a[1], iv, IOV_MAX + 1, 0) != -1 || errno != EINVAL) FAIL("vmsplice past IOV_MAX: errno %d", errno);
 	if (tee(a[0], b[1], 1, SPLICE_F_NONBLOCK) != -1 || errno != EAGAIN) FAIL("tee from an empty pipe, NONBLOCK: errno %d", errno);
+	/* a vmsplice bigger than the pipe puts in what fits and returns, as
+	 * Linux (Ranix waited for room for all of it: LTP vmsplice01 hung) */
+	{
+		static char huge[256 * 1024];
+		int c[2];
+		if (pipe(c)) FAIL("pipe");
+		long put = vmsplice(c[1], &(struct iovec){ huge, sizeof huge }, 1, 0);
+		if (put <= 0 || put >= (long)sizeof huge) FAIL("vmsplice of 256 KB into an empty pipe: %ld", put);
+		close(c[0]); close(c[1]);
+	}
 	static char big[4096];
 	while (vmsplice(a[1], &(struct iovec){ big, sizeof big }, 1, SPLICE_F_NONBLOCK) > 0)
 		;
