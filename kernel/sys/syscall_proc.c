@@ -289,9 +289,10 @@ static int futex_unlink(futex_q_t *q)
 }
 
 /* caller holds futex_lock; wake up to max waiters on (mm,uaddr), requeue up to
- * max_req of the remainder onto uaddr2. returns number woken. */
-static int futex_do_wake(void *mm, uint32_t *uaddr, int max,
-                         void *mm2, uint32_t *uaddr2, int max_req)
+ * max_req of the remainder onto uaddr2. returns number woken; *nreq, if given,
+ * the number requeued. */
+static int futex_do_wake_rq(void *mm, uint32_t *uaddr, int max,
+                            void *mm2, uint32_t *uaddr2, int max_req, int *nreq)
 {
 	int woken = 0, requeued = 0;
 	futex_q_t **pp = &futex_bucket[futex_hash(mm, uaddr)];
@@ -314,7 +315,13 @@ static int futex_do_wake(void *mm, uint32_t *uaddr, int max,
 			pp = &q->next;
 		}
 	}
+	if (nreq) *nreq = requeued;
 	return woken;
+}
+
+static int futex_do_wake(void *mm, uint32_t *uaddr, int max, void *mm2, uint32_t *uaddr2, int max_req)
+{
+	return futex_do_wake_rq(mm, uaddr, max, mm2, uaddr2, max_req, NULL);
 }
 
 static void mono_time(int64_t *sec, int64_t *nsec);
@@ -520,19 +527,30 @@ static long sys_futex(uint32_t *uaddr, int op, uint32_t val,
 		return futex_wake_op(mm, key, val, mm2, key2, uaddr2, timeout, val3);
 
 	if (cmd == FUTEX_REQUEUE || cmd == 4 /* FUTEX_CMP_REQUEUE */) {
-		if (cmd == 4) {
-			uint32_t cur;
-			if (copy_from_user(&cur, uaddr, sizeof(cur)) != 0) return -EFAULT;
-			if (cur != val3) return -EAGAIN;
-		}
+		/* As Linux's futex_requeue: negative counts are EINVAL, both words must
+		 * be readable (EFAULT), and the answer is the waiters woken plus those
+		 * requeued. Ranix answered only the woken, took negative counts, and
+		 * never looked at uaddr2 (LTP futex_cmp_requeue01-03). */
+		int nr_wake = (int)val, nr_req = (int)(uintptr_t)timeout;
+		if (nr_wake < 0 || nr_req < 0) return -EINVAL;
+		uint32_t cur, cur2;
+		if (copy_from_user(&cur, uaddr, sizeof(cur)) != 0) return -EFAULT;
+		/* a shared futex's key needs the page (get_futex_key), a private one
+		 * only a user address */
+		if (!access_ok(uaddr2, sizeof(cur2))) return -EFAULT;
+		if (!(op & FUTEX_PRIVATE_FLAG) && copy_from_user(&cur2, uaddr2, sizeof(cur2)) != 0) return -EFAULT;
+		if (cmd == 4 && cur != val3) return -EAGAIN;
 		uint64_t f = spin_lock_irq(&futex_lock);
 		/* onto itself the requeue keeps re-finding the same waiter, up to 2^31
 		 * times with IRQs off */
 		int same = mm == mm2 && key == key2;
-		int woken = futex_do_wake(mm, key, (int)val, mm2, same ? NULL : key2,
-		                          (int)(uintptr_t)timeout);
+		int requeued = 0;
+		int woken = futex_do_wake_rq(mm, key, nr_wake, mm2, same ? NULL : key2, nr_req, &requeued);
+		if (same)   /* requeued onto the word they wait on: they stay, and count, as Linux */
+			for (futex_q_t *q = futex_bucket[futex_hash(mm, key)]; q && requeued < nr_req; q = q->next)
+				if (q->mm == mm && q->uaddr == key) requeued++;
 		spin_unlock_irq(&futex_lock, f);
-		return woken;
+		return woken + requeued;
 	}
 
 	return -ENOSYS;
