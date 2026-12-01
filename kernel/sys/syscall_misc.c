@@ -2158,7 +2158,13 @@ typedef struct {
 
 static long sys_statx(int dirfd, const char *path, int flags, unsigned int mask, linux_statx_t *buf)
 {
-	(void)mask;
+	/* as Linux's do_statx: flags beyond SYMLINK_NOFOLLOW (0x100), NO_AUTOMOUNT
+	 * (0x800), EMPTY_PATH (0x1000) and the sync type (0x6000, of which both
+	 * bits at once mean nothing), or the reserved mask bit, are EINVAL (LTP
+	 * statx03); any other mask is a wish list, answered with what there is */
+	if (flags & ~(0x100 | 0x800 | 0x1000 | 0x6000)) return -EINVAL;
+	if ((flags & 0x6000) == 0x6000) return -EINVAL;
+	if (mask & 0x80000000u) return -EINVAL;
 	PATHBUF(kp);
 	if (!kp) return -ENOMEM;
 	vfs_stat_t ks = {0};   /* a filesystem need not fill all of it; it reaches sx */
