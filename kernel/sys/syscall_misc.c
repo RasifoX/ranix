@@ -1395,6 +1395,8 @@ static long sys_copy_file_range(int fd_in, off_t *off_in, int fd_out, off_t *off
 	          (fo->flags & O_APPEND);
 	int reg = fi && fo && fi->inode && fo->inode && S_ISREG(fi->inode->mode) && S_ISREG(fo->inode->mode);
 	int dir = fi && fo && fi->inode && fo->inode && (S_ISDIR(fi->inode->mode) || S_ISDIR(fo->inode->mode));
+	int same = reg && fi->inode == fo->inode;
+	off_t in_pos = fi ? fi->pos : 0, out_pos = fo ? fo->pos : 0;
 	if (fi) fput(fi);
 	if (fo) fput(fo);
 	if (bad) return -EBADF;
@@ -1402,13 +1404,17 @@ static long sys_copy_file_range(int fd_in, off_t *off_in, int fd_out, off_t *off
 	if (!reg) return -EINVAL;
 	KBUF(buf, 4096);
 	if (!buf) return -ENOMEM;
-	/* When an offset pointer is given, read/write at that offset and advance the
-	 * caller's copy without disturbing the fd's own position; otherwise use the
-	 * fd position (and let vfs_read/write advance it). */
-	off_t in_off = 0, out_off = 0;
+	/* When an offset pointer is given, read/write at that offset (pread and
+	 * pwrite) and advance the caller's copy, the fd's own position untouched;
+	 * otherwise the fd position is used and advances (read and write). The fd
+	 * positions moved before: an offset given for one side was set as that fd's
+	 * position (LTP copy_file_range01: 1524 failures). */
+	off_t in_off = in_pos, out_off = out_pos;
 	if (off_in  && copy_from_user(&in_off,  off_in,  sizeof(in_off))  != 0) return -EFAULT;
 	if (off_out && copy_from_user(&out_off, off_out, sizeof(out_off)) != 0) return -EFAULT;
 	if (in_off < 0 || out_off < 0) return -EINVAL;
+	/* the ranges of one file must not overlap (Linux generic_copy_file_checks) */
+	if (same && len && in_off < out_off + (off_t)len && out_off < in_off + (off_t)len) return -EINVAL;
 
 	size_t done = 0;
 	/* an endless source and sink must stay killable */
@@ -1417,12 +1423,11 @@ static long sys_copy_file_range(int fd_in, off_t *off_in, int fd_out, off_t *off
 		if (task_has_actionable_signal()) { if (done == 0) return -EINTR; break; }
 		cond_resched();
 		size_t chunk = len - done; if (chunk > 4096) chunk = 4096;
-		if (off_in) vfs_seek(fd_in, in_off, SEEK_SET);
-		long r = vfs_read(fd_in, buf, chunk);
+		long r = off_in ? vfs_pread(fd_in, buf, chunk, in_off) : vfs_read(fd_in, buf, chunk);
 		if (r <= 0) { if (done == 0 && r < 0) return r; break; }
-		if (off_out) vfs_seek(fd_out, out_off, SEEK_SET);
-		long w = vfs_write(fd_out, buf, (size_t)r);
+		long w = off_out ? vfs_pwrite(fd_out, buf, (size_t)r, out_off) : vfs_write(fd_out, buf, (size_t)r);
 		if (w < 0) { if (done == 0) return w; break; }
+		if (w < r && !off_in) vfs_seek(fd_in, in_off + w, SEEK_SET);   /* give back what was read but not written */
 		in_off  += w;
 		out_off += w;
 		done    += (size_t)w;
