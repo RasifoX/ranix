@@ -1059,7 +1059,7 @@ static void rlimit_seed(process_t *p)
 
 int fs_nr_open = 1048576;
 
-static void ptimer_service_kick(void);   /* sys/syscall_timer.c: it watches RLIMIT_CPU */
+void ptimer_rlimit_kick(void);   /* sys/syscall_timer.c: it watches RLIMIT_CPU */
 
 static long do_setrlimit(process_t *p, int res, uint64_t cur, uint64_t max)
 {
@@ -1081,7 +1081,7 @@ static long do_setrlimit(process_t *p, int res, uint64_t cur, uint64_t max)
 		p->fds->rlim_nofile = n;
 	}
 	rlimit_store_group(p);   /* the group's limit, not this thread's */
-	if (res == RLIMIT_CPU && cur != RLIM_INFINITY) ptimer_service_kick();
+	if (res == RLIMIT_CPU && cur != RLIM_INFINITY) ptimer_rlimit_kick();
 	return 0;
 }
 

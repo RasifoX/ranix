@@ -97,7 +97,18 @@ static void ptimer_service_kick(void)
  * acted on (LTP setrlimit06: no signal). Checked here once a second for the
  * group leaders with a finite limit; the scan reads CPU time outside the
  * scheduler lock it collects them under. */
-static void rlimit_cpu_scan(void)
+/* A finite RLIMIT_CPU was set: the service wakes each second until a scan,
+ * begun after the last setrlimit, finds nothing to watch. */
+static uint32_t ptimer_rlim_gen, ptimer_rlim_idle;
+
+void ptimer_rlimit_kick(void)
+{
+	__atomic_add_fetch(&ptimer_rlim_gen, 1, __ATOMIC_ACQ_REL);
+	ptimer_service_kick();
+}
+
+/* how many processes it watched: none, and the second-by-second wakeup stops */
+static int rlimit_cpu_scan(void)
 {
 	pid_t pids[64];
 	int n = 0, cnt = task_count();
@@ -121,6 +132,7 @@ static void rlimit_cpu_scan(void)
 		}
 		proc_put(p);
 	}
+	return n;
 }
 
 static void ptimer_thread(void)
@@ -128,7 +140,11 @@ static void ptimer_thread(void)
 	uint64_t rlim_scan_at = 0;
 	for (;;) {
 		uint64_t mono = ptimer_now();
-		if (mono >= rlim_scan_at) { rlim_scan_at = mono + NS; rlimit_cpu_scan(); }
+		if (mono >= rlim_scan_at) {
+			rlim_scan_at = mono + NS;
+			uint32_t g = __atomic_load_n(&ptimer_rlim_gen, __ATOMIC_ACQUIRE);
+			ptimer_rlim_idle = rlimit_cpu_scan() ? g - 1 : g;   /* only the service thread writes it */
+		}
 		uint64_t f = spin_lock_irq(&ptimer_lock);
 		ptimer_kick = 0;
 		spin_unlock_irq(&ptimer_lock, f);
@@ -172,6 +188,11 @@ static void ptimer_thread(void)
 			proc_put(p);
 		}
 		if (cpu_armed && now + 10000000ULL < soonest) soonest = now + 10000000ULL;
+		/* RLIMIT_CPU is looked at each second whatever else is due: a timerfd
+		 * minutes away set the sleep, and on Casper setrlimit06's child spun
+		 * its 20 s without a signal */
+		if (__atomic_load_n(&ptimer_rlim_gen, __ATOMIC_ACQUIRE) != ptimer_rlim_idle && rlim_scan_at < soonest)
+			soonest = rlim_scan_at;
 		/* A slot armed after it was scanned left ptimer_kick set: scan again.
 		 * Otherwise sleep, released atomically with the lock, so a later arm's
 		 * wake_up finds this thread on the queue. */

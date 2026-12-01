@@ -3,8 +3,10 @@
 /* RLIMIT_CPU, as Linux: a process past its soft limit gets SIGXCPU, and at the
  * hard limit SIGKILL. Ranix stored the limit and never acted (LTP setrlimit06).
  * A child with 1 s soft, 3 s hard burns CPU: it sees SIGXCPU, keeps burning,
- * and dies of SIGKILL. OK. */
+ * and dies of SIGKILL. A timerfd a minute away is armed first: the timer
+ * service slept to it, and on Casper (LTP setrlimit06) no signal came. OK. */
 #include <signal.h>
+#include <sys/timerfd.h>
 #include <stdio.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -18,6 +20,9 @@ int main(void)
 {
 	int p[2];
 	if (pipe(p)) return 1;
+	int tfd = timerfd_create(CLOCK_MONOTONIC, 0);
+	struct itimerspec far = { .it_value = { 60, 0 } };
+	if (tfd < 0 || timerfd_settime(tfd, 0, &far, NULL)) { puts("FAIL timerfd"); return 1; }
 	pid_t c = fork();
 	if (c == 0) {
 		close(p[0]);
