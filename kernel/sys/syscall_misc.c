@@ -171,6 +171,15 @@ static long sys_capset(void *hdrp, const void *datap)
  * resolve like the plain ones — user.* xattrs are not allowed on symlinks
  * anyway, so this only differs for the rarely-used privileged namespaces. */
 #define XATTR_NAME_MAX_LEN 255
+
+/* An attribute name from the caller: empty or longer than 255 is ERANGE, as
+ * Linux; it was cut quietly to 255 and the call went on (LTP setxattr01). */
+static long xattr_name_in(char *kname, size_t sz, const char *uname)
+{
+	long n = strncpy_from_user(kname, uname, sz);
+	if (n < 0) return -EFAULT;
+	return n == 0 || (size_t)n >= sz ? -ERANGE : 0;
+}
 #define XATTR_VALUE_MAX    65536
 
 static int xattr_ns(const char *name)
@@ -212,7 +221,8 @@ static long xattr_set(const char *upath, const char *uname, const void *uval,
 {
 	char kname[XATTR_NAME_MAX_LEN + 1]; PATHBUF(kpath);
 	if (!kpath) return -ENOMEM;
-	if (strncpy_from_user(kname, uname, sizeof(kname)) < 0) return -EFAULT;
+	if (flags & ~(1 | 2)) return -EINVAL;   /* only XATTR_CREATE, XATTR_REPLACE; first, as Linux */
+	{ long ne = xattr_name_in(kname, sizeof(kname), uname); if (ne) return ne; }
 	int ns = xattr_ns(kname);
 	if (!ns) return -EOPNOTSUPP;
 	process_t *cp = task_current();
@@ -254,7 +264,7 @@ static long xattr_get(const char *upath, const char *uname, void *uval, size_t s
 {
 	char kname[XATTR_NAME_MAX_LEN + 1]; PATHBUF(kpath);
 	if (!kpath) return -ENOMEM;
-	if (strncpy_from_user(kname, uname, sizeof(kname)) < 0) return -EFAULT;
+	{ long ne = xattr_name_in(kname, sizeof(kname), uname); if (ne) return ne; }
 	int own;
 	vfs_inode_t *in = xattr_resolve(upath, kpath, nofollow, NULL, &own);
 	if (!in) return -ENOENT;
@@ -295,7 +305,7 @@ static long xattr_remove(const char *p, const char *n, int nofollow)
 {
 	char kname[XATTR_NAME_MAX_LEN + 1]; PATHBUF(kpath);
 	if (!kpath) return -ENOMEM;
-	if (strncpy_from_user(kname, n, sizeof(kname)) < 0) return -EFAULT;
+	{ long ne = xattr_name_in(kname, sizeof(kname), n); if (ne) return ne; }
 	int ro = 0, own;
 	vfs_inode_t *in = xattr_resolve(p, kpath, nofollow, &ro, &own);
 	if (!in) return -ENOENT;
@@ -319,7 +329,7 @@ static long sys_fgetxattr(int fd, const char *n, void *v, size_t s)
 	vfs_file_t *f = (cp && cp->fds) ? fd_get(cp->fds, fd) : NULL;
 	if (!f || !f->inode) return -EBADF;
 	char kname[XATTR_NAME_MAX_LEN + 1];
-	if (strncpy_from_user(kname, n, sizeof(kname)) < 0) return -EFAULT;
+	{ long ne = xattr_name_in(kname, sizeof(kname), n); if (ne) return ne; }
 	return xattr_get_inode(f->inode, kname, v, s);
 }
 
