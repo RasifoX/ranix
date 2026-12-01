@@ -437,6 +437,24 @@ static long sys_mremap(uint64_t old_addr, size_t old_size, size_t new_size,
 	if ((flags & 2) && new_addr < MMAP_MIN_ADDR && !capable_task(p, CAP_SYS_RAWIO)) return -EPERM;
 	old_size = (old_size + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1);
 	new_size = (new_size + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1);
+	/* As Linux's vma_to_resize, on every path: nothing mapped at old_addr, or
+	 * an old range running past its mapping, is EFAULT. The moving paths said
+	 * EINVAL (LTP mremap03: one PROT_NONE page, an old size of several). The
+	 * heap has no VMA here, so a page there counts as mapped. */
+	{
+		vma_t *v = p->vm->vmas;
+		while (v && !(old_addr >= v->vaddr && old_addr < v->vaddr + v->size)) v = v->next;
+		if (!v && !arch_vm_get_paddr(p->vm->root, old_addr) && !swap_pte_at(p->vm, old_addr)) return -EFAULT;
+		/* Linux merges neighbouring anonymous mappings into one; Ranix keeps
+		 * them apart (a grow in place adds one), so the old range may run on
+		 * through mappings that touch: only a gap in it is EFAULT. */
+		for (uint64_t at = v ? v->vaddr + v->size : 0; v && at < old_addr + old_size; ) {
+			vma_t *n = p->vm->vmas;
+			while (n && n->vaddr != at) n = n->next;
+			if (!n) return -EFAULT;
+			at = n->vaddr + n->size;
+		}
+	}
 	if (flags & 2) return mremap_fixed(p, old_addr, old_size, new_size, flags, new_addr);
 	if (new_size == old_size) return (long)old_addr;
 	if (new_size < old_size) {
