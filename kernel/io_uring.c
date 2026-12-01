@@ -59,7 +59,43 @@ typedef struct io_ring {
 
 	spinlock_t   lock;      /* serializes enter() on this ring */
 	wait_queue_t cq_wait;   /* waiters in io_uring_enter(GETEVENTS) */
+
+	/* IORING_REGISTER_BUFFERS: the user ranges READ_FIXED/WRITE_FIXED may use.
+	 * Ops run synchronously in the submitter, so the ranges are checked, not
+	 * pinned. IORING_REGISTER_FILES: a reference on each file, the fd of an
+	 * IOSQE_FIXED_FILE SQE being an index here. Both under reg_lock (register
+	 * against enter on another thread). */
+	spinlock_t reg_lock;
+	struct io_reg_buf { uint64_t base, len; } *bufs;
+	uint32_t   nbufs;
+	vfs_file_t **files;
+	uint32_t   nfiles;
 } io_ring_t;
+
+#define IORING_MAX_REG_BUFFERS (1U << 14)   /* Linux's */
+#define IORING_MAX_FIXED_FILES (1U << 15)
+
+static void reg_drop_files(io_ring_t *r)
+{
+	uint64_t l = spin_lock_irq(&r->reg_lock);
+	vfs_file_t **files = r->files;
+	uint32_t n = r->nfiles;
+	r->files = NULL;
+	r->nfiles = 0;
+	spin_unlock_irq(&r->reg_lock, l);
+	for (uint32_t i = 0; i < n; i++) if (files[i]) fput(files[i]);
+	kfree(files);
+}
+
+static void reg_drop_bufs(io_ring_t *r)
+{
+	uint64_t l = spin_lock_irq(&r->reg_lock);
+	struct io_reg_buf *b = r->bufs;
+	r->bufs = NULL;
+	r->nbufs = 0;
+	spin_unlock_irq(&r->reg_lock, l);
+	kfree(b);
+}
 
 /* round x up to a power of two (x in 1..IORING_MAX_ENTRIES) */
 static uint32_t roundup_pow2(uint32_t x)
@@ -80,6 +116,8 @@ static int order_for(size_t bytes)
 static void io_ring_free(io_ring_t *r)
 {
 	if (!r) return;
+	reg_drop_files(r);
+	reg_drop_bufs(r);
 	/* A live user mapping may outlast the fd and there is no unmap hook, so a
 	 * mapped ring stays allocated: a small leak, never a use-after-free. */
 	if (!r->mapped) {
@@ -148,6 +186,7 @@ long io_uring_setup(uint32_t entries, struct io_uring_params *uparams)
 	r->sq_mask    = sq - 1;
 	r->cq_mask    = cq - 1;
 	r->lock       = (spinlock_t)SPINLOCK_INIT;
+	r->reg_lock   = (spinlock_t)SPINLOCK_INIT;
 	wait_queue_init(&r->cq_wait);
 
 	/* Ring block layout (single mmap region):
@@ -269,9 +308,36 @@ static int sqe_badmode(const vfs_file_t *f, int refused)
 	return (S_ISREG(m) || S_ISBLK(m) || S_ISCHR(m)) && (f->flags & 3) == refused;
 }
 
-static int32_t sqe_execute(const struct io_uring_sqe *s)
+/* The SQE's file, with a reference: a registered one for IOSQE_FIXED_FILE
+ * (its fd an index; Ranix took the index for an fd number and acted on
+ * whatever file that was), else the submitter's fd. */
+static vfs_file_t *sqe_file(io_ring_t *r, const struct io_uring_sqe *s)
 {
-	process_t *p = task_current();
+	if (!(s->flags & IOSQE_FIXED_FILE)) return fget(task_current()->fds, s->fd);
+	vfs_file_t *f = NULL;
+	uint64_t l = spin_lock_irq(&r->reg_lock);
+	if (s->fd >= 0 && (uint32_t)s->fd < r->nfiles) f = r->files[s->fd];
+	if (f) atomic_fetch_add32((volatile uint32_t *)&f->refcount, 1);
+	spin_unlock_irq(&r->reg_lock, l);
+	return f;
+}
+
+/* READ_FIXED / WRITE_FIXED: [addr, addr+len) must lie in registered buffer
+ * buf_index (Linux: EFAULT otherwise, and with none registered) */
+static int sqe_fixed_ok(io_ring_t *r, const struct io_uring_sqe *s)
+{
+	int ok = 0;
+	uint64_t l = spin_lock_irq(&r->reg_lock);
+	if (s->buf_index < r->nbufs) {
+		const struct io_reg_buf *b = &r->bufs[s->buf_index];
+		ok = s->addr >= b->base && s->addr - b->base <= b->len && s->len <= b->len - (s->addr - b->base);
+	}
+	spin_unlock_irq(&r->reg_lock, l);
+	return ok;
+}
+
+static int32_t sqe_execute(io_ring_t *r, const struct io_uring_sqe *s)
+{
 
 	/* The file ops trust f->pos, which lseek keeps non-negative. An SQE sets it
 	 * straight from user memory, and a negative one indexes /proc's scratch
@@ -283,11 +349,16 @@ static int32_t sqe_execute(const struct io_uring_sqe *s)
 	case IORING_OP_NOP:
 		return 0;
 
+	case IORING_OP_READ_FIXED:
+	case IORING_OP_WRITE_FIXED:
+		if (!sqe_fixed_ok(r, s)) return -EFAULT;
+		if (s->opcode == IORING_OP_WRITE_FIXED) goto write;
+		/* fall through: a READ into the registered range */
 	case IORING_OP_READ:
 	case IORING_OP_RECV: {
 		void *buf = (void *)(uintptr_t)s->addr;
 		if (!access_ok(buf, s->len)) return -EFAULT;
-		vfs_file_t *f = fget(p->fds, s->fd);
+		vfs_file_t *f = sqe_file(r, s);
 		if (!f) return -EBADF;
 		int32_t res;
 		if (sqe_badmode(f, O_WRONLY)) { res = -9; }   /* as read(2) */
@@ -295,28 +366,31 @@ static int32_t sqe_execute(const struct io_uring_sqe *s)
 		else {
 			vfs_file_t tmp = *f;
 			/* off==-1 means "use the file's current position" (Linux) */
-			if (s->opcode == IORING_OP_READ && s->off != (uint64_t)-1) tmp.pos = (off_t)s->off;
+			int positioned = s->opcode != IORING_OP_RECV;
+			if (positioned && s->off != (uint64_t)-1) tmp.pos = (off_t)s->off;
 			res = (int32_t)f->inode->fops->read(&tmp, buf, s->len);
-			if (s->opcode == IORING_OP_READ && s->off == (uint64_t)-1 && res > 0) f->pos = tmp.pos;
+			if (positioned && s->off == (uint64_t)-1 && res > 0) f->pos = tmp.pos;
 		}
 		fput(f);
 		return res;
 	}
 
 	case IORING_OP_WRITE:
-	case IORING_OP_SEND: {
+	case IORING_OP_SEND:
+	write: {
 		const void *buf = (const void *)(uintptr_t)s->addr;
 		if (!access_ok(buf, s->len)) return -EFAULT;
-		vfs_file_t *f = fget(p->fds, s->fd);
+		vfs_file_t *f = sqe_file(r, s);
 		if (!f) return -EBADF;
 		int32_t res;
 		if (sqe_badmode(f, O_RDONLY)) { res = -9; }   /* as write(2) */
 		else if (!f->inode->fops || !f->inode->fops->write) { res = -22; }
 		else {
 			vfs_file_t tmp = *f;
-			if (s->opcode == IORING_OP_WRITE && s->off != (uint64_t)-1) tmp.pos = (off_t)s->off;
+			int positioned = s->opcode != IORING_OP_SEND;
+			if (positioned && s->off != (uint64_t)-1) tmp.pos = (off_t)s->off;
 			res = (int32_t)f->inode->fops->write(&tmp, buf, s->len);
-			if (s->opcode == IORING_OP_WRITE && s->off == (uint64_t)-1 && res > 0) f->pos = tmp.pos;
+			if (positioned && s->off == (uint64_t)-1 && res > 0) f->pos = tmp.pos;
 		}
 		fput(f);
 		return res;
@@ -327,7 +401,7 @@ static int32_t sqe_execute(const struct io_uring_sqe *s)
 		const struct { void *base; size_t len; } *uiov =
 			(const void *)(uintptr_t)s->addr;
 		if (!access_ok(uiov, (size_t)s->len * sizeof(*uiov))) return -EFAULT;
-		vfs_file_t *f = fget(p->fds, s->fd);
+		vfs_file_t *f = sqe_file(r, s);
 		if (!f) return -EBADF;
 		int is_write = (s->opcode == IORING_OP_WRITEV);
 		vfs_fops_t *fo = f->inode->fops;
@@ -351,8 +425,13 @@ static int32_t sqe_execute(const struct io_uring_sqe *s)
 		return res < 0 ? res : total;
 	}
 
-	case IORING_OP_FSYNC:
-		return 0;   /* ramfs/tmpfs are memory-backed: durable by definition */
+	case IORING_OP_FSYNC: {   /* as fsync(2): it said 0 and wrote nothing back */
+		vfs_file_t *f = sqe_file(r, s);
+		if (!f) return -EBADF;
+		int32_t res = vfs_fsync_inode(f->inode);
+		fput(f);
+		return res;
+	}
 
 	default:
 		return -EINVAL;   /* unsupported opcode */
@@ -367,6 +446,11 @@ static uint32_t submit_sqes(io_ring_t *r, uint32_t to_submit)
 	uint32_t tail = *r->sq_tail;
 	__sync_synchronize();   /* read the SQEs userspace wrote before the tail */
 	uint32_t submitted = 0;
+	/* A failed SQE of an IOSQE_IO_LINK chain cancels the rest of the chain
+	 * (-ECANCELED, up to and with its last SQE, the first without a link
+	 * flag); IO_HARDLINK does not break on failure. Ops run one after another
+	 * in submission order, so IO_DRAIN and ASYNC hold as they are. */
+	int cancel = 0;
 	if (to_submit > r->sq_entries) to_submit = r->sq_entries;
 	while (submitted < to_submit && r->sq_local_head != tail) {
 		uint32_t idx = r->sq_array[r->sq_local_head & r->sq_mask];
@@ -374,12 +458,24 @@ static uint32_t submit_sqes(io_ring_t *r, uint32_t to_submit)
 		struct io_uring_sqe s = r->sqes[idx];   /* snapshot out of the shared page */
 		r->sq_local_head++;
 		submitted++;
-		/* An SQE is a read or write on any file: it can sleep, fault and close.
-		 * Doing that under this IRQ-off lock took the CPU's timer with it and
-		 * switched tasks with the lock held. */
-		spin_unlock_irq(&r->lock, lf);
-		int32_t res = sqe_execute(&s);
-		lf = spin_lock_irq(&r->lock);
+		int chained = (s.flags & (IOSQE_IO_LINK | IOSQE_IO_HARDLINK)) != 0;
+		int32_t res;
+		if (cancel) {
+			res = -ECANCELED;
+		} else if (s.flags & ~(IOSQE_FIXED_FILE | IOSQE_IO_DRAIN | IOSQE_IO_LINK | IOSQE_IO_HARDLINK |
+		                       IOSQE_ASYNC | IOSQE_CQE_SKIP_SUCCESS)) {
+			res = -EINVAL;   /* BUFFER_SELECT (no provided buffers here) or unknown */
+		} else {
+			/* An SQE is a read or write on any file: it can sleep, fault and
+			 * close. Doing that under this IRQ-off lock took the CPU's timer
+			 * with it and switched tasks with the lock held. */
+			spin_unlock_irq(&r->lock, lf);
+			res = sqe_execute(r, &s);
+			lf = spin_lock_irq(&r->lock);
+		}
+		if (!cancel && res < 0 && chained && !(s.flags & IOSQE_IO_HARDLINK && res != -EINVAL)) cancel = 1;
+		else if (cancel && !chained) cancel = 0;
+		if (res >= 0 && (s.flags & IOSQE_CQE_SKIP_SUCCESS)) continue;   /* no completion wanted */
 		cqe_post(r, s.user_data, res);
 	}
 	*r->sq_head = r->sq_local_head;   /* publish consumption to userspace */
@@ -420,23 +516,87 @@ long io_uring_enter(int fd, uint32_t to_submit, uint32_t min_complete,
 	return (long)submitted;
 }
 
+/* IORING_REGISTER_BUFFERS: nr iovecs, each a user range of at most 1 GB (a
+ * NULL base only with length 0), as Linux's io_buffer_validate */
+static long reg_buffers(io_ring_t *r, const void *arg, unsigned int nr)
+{
+	if (!nr || nr > IORING_MAX_REG_BUFFERS) return -EINVAL;
+	struct io_reg_buf *b = kmalloc(sizeof(*b) * nr);
+	if (!b) return -ENOMEM;
+	const struct { uint64_t base, len; } *uiov = arg;
+	for (unsigned int i = 0; i < nr; i++) {
+		struct { uint64_t base, len; } iov;
+		if (copy_from_user(&iov, &uiov[i], sizeof iov)) { kfree(b); return -EFAULT; }
+		if ((!iov.base && iov.len) || iov.len > (1ULL << 30) ||
+		    (iov.len && !access_ok((void *)(uintptr_t)iov.base, iov.len))) { kfree(b); return -EFAULT; }
+		b[i].base = iov.base;
+		b[i].len  = iov.len;
+	}
+	uint64_t l = spin_lock_irq(&r->reg_lock);
+	int busy = r->bufs != NULL;
+	if (!busy) { r->bufs = b; r->nbufs = nr; }
+	spin_unlock_irq(&r->reg_lock, l);
+	if (busy) { kfree(b); return -EBUSY; }
+	return 0;
+}
+
+/* IORING_REGISTER_FILES: nr fds, -1 leaving a slot empty; a reference on each
+ * file is held until unregistered or the ring goes. An io_uring fd cannot be
+ * registered (Linux: a ring holding itself would never be freed). */
+static long reg_files(io_ring_t *r, const void *arg, unsigned int nr)
+{
+	if (!nr || nr > IORING_MAX_FIXED_FILES) return -EINVAL;
+	vfs_file_t **files = kmalloc(sizeof(*files) * nr);
+	if (!files) return -ENOMEM;
+	memset(files, 0, sizeof(*files) * nr);
+	const int32_t *ufd = arg;
+	long err = 0;
+	for (unsigned int i = 0; i < nr && !err; i++) {
+		int32_t fd;
+		if (copy_from_user(&fd, &ufd[i], sizeof fd)) { err = -EFAULT; break; }
+		if (fd == -1) continue;
+		files[i] = fget(task_current()->fds, fd);
+		if (!files[i]) err = -EBADF;
+		else if (files[i]->inode && files[i]->inode->fops == &io_ring_fops) err = -EBADF;
+	}
+	if (!err) {
+		uint64_t l = spin_lock_irq(&r->reg_lock);
+		if (r->files) err = -EBUSY;
+		else { r->files = files; r->nfiles = nr; }
+		spin_unlock_irq(&r->reg_lock, l);
+		if (!err) return 0;
+	}
+	for (unsigned int i = 0; i < nr; i++) if (files[i]) fput(files[i]);
+	kfree(files);
+	return err;
+}
+
 long io_uring_register(int fd, unsigned int opcode, void *arg, unsigned int nr_args)
 {
-	(void)arg; (void)nr_args;
 	process_t *p = task_current();
 	vfs_file_t *f = fget(p->fds, fd);
 	if (!f) return -EBADF;
 	if (f->inode->fops != &io_ring_fops) { fput(f); return -EINVAL; }
-	fput(f);
-	/* Buffer/file pre-registration is an optimization; accept the calls but do
-	 * not pin anything yet (ops resolve fds/buffers per-SQE). */
+	io_ring_t *r = (io_ring_t *)f->priv;
+	long ret;
 	switch (opcode) {
-	case IORING_REGISTER_BUFFERS:
+	case IORING_REGISTER_BUFFERS: ret = reg_buffers(r, arg, nr_args); break;
+	case IORING_REGISTER_FILES:   ret = reg_files(r, arg, nr_args); break;
 	case IORING_UNREGISTER_BUFFERS:
-	case IORING_REGISTER_FILES:
-	case IORING_UNREGISTER_FILES:
-		return 0;
-	default:
-		return -EINVAL;
+	case IORING_UNREGISTER_FILES: {
+		/* nothing registered: ENXIO, as Linux */
+		int files = opcode == IORING_UNREGISTER_FILES;
+		uint64_t l = spin_lock_irq(&r->reg_lock);
+		int any = files ? r->files != NULL : r->bufs != NULL;
+		spin_unlock_irq(&r->reg_lock, l);
+		if (arg || nr_args) ret = -EINVAL;
+		else if (!any) ret = -ENXIO;
+		else { if (files) reg_drop_files(r); else reg_drop_bufs(r); ret = 0; }
+		break;
 	}
+	default:
+		ret = -EINVAL;
+	}
+	fput(f);
+	return ret;
 }

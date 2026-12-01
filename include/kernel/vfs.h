@@ -496,6 +496,7 @@ int        vfs_kernel_install(const char *path, const void *data, size_t len);
 int        vfs_symlink(const char *target, const char *linkpath);
 
 int        vfs_stat(const char *path, vfs_stat_t *out);
+int        vfs_fsync_inode(vfs_inode_t *in);                       /* fsync(2)'s write-back of one file */
 int        vfs_inode_getattr(vfs_inode_t *in, vfs_stat_t *out);   /* zeroed, then the filesystem's stat (or the inode's fields) */
 uint64_t   vfs_stat_blocks(const vfs_stat_t *vs);                 /* st_blocks */
 int        vfs_lstat(const char *path, vfs_stat_t *out);

@@ -595,15 +595,7 @@ static long sys_fsync(int fd)
 	process_t *p = task_current();
 	vfs_file_t *f = (p && p->fds) ? fd_get(p->fds, fd) : NULL;
 	if (!f) return -EBADF;
-	int r = 0;
-#if IS_ENABLED(CONFIG_FS_EXT2)
-	/* the filesystem the file is on, not every mount: one small file's fsync
-	 * wrote back both partitions of a slow USB stick (Nitro 29a froze) */
-	r = ext2_sync_inode_fs(f->inode);
-	if (r > 0) r = 0;                     /* not on ext2 */
-#endif
-	int b = block_flush_all();
-	return r ? r : b;
+	return vfs_fsync_inode(f->inode);
 }
 static long sys_fdatasync(int fd) { return sys_fsync(fd); }
 

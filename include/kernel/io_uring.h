@@ -53,6 +53,15 @@ struct io_uring_cqe {
 #define IORING_OP_SEND       26
 #define IORING_OP_RECV       27
 
+/* sqe->flags */
+#define IOSQE_FIXED_FILE       (1U << 0)   /* fd indexes the registered files */
+#define IOSQE_IO_DRAIN         (1U << 1)
+#define IOSQE_IO_LINK          (1U << 2)
+#define IOSQE_IO_HARDLINK      (1U << 3)
+#define IOSQE_ASYNC            (1U << 4)
+#define IOSQE_BUFFER_SELECT    (1U << 5)
+#define IOSQE_CQE_SKIP_SUCCESS (1U << 6)
+
 /* io_uring_enter() flags */
 #define IORING_ENTER_GETEVENTS 1
 

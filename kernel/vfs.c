@@ -2738,6 +2738,24 @@ vfs_file_t *fget_raw(fd_table_t *t, int fd)
 	return f;
 }
 
+/* fsync's work for one file: its filesystem written back, then the disks'
+ * caches flushed. fsync(2) and io_uring's FSYNC both come here (io_uring's
+ * wrote nothing back and said 0). */
+int vfs_fsync_inode(vfs_inode_t *in)
+{
+	int r = 0;
+#if IS_ENABLED(CONFIG_FS_EXT2)
+	/* the filesystem the file is on, not every mount: one small file's fsync
+	 * wrote back both partitions of a slow USB stick (Nitro 29a froze) */
+	r = ext2_sync_inode_fs(in);
+	if (r > 0) r = 0;                     /* not on ext2 */
+#else
+	(void)in;
+#endif
+	int b = block_flush_all();
+	return r ? r : b;
+}
+
 vfs_file_t *fget(fd_table_t *t, int fd)
 {
 	vfs_file_t *f = fget_raw(t, fd);
