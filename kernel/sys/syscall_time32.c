@@ -126,11 +126,11 @@ static T32_UNUSED long sys_futex_time32(uint32_t *uaddr, int op, uint32_t val, c
 	return sys_futex(uaddr, op, val, (void *)ts, uaddr2, val3);
 }
 
-static T32_UNUSED long sys_ppoll_time32(linux_pollfd_t *fds, uint64_t n, const void *ts, void *mask)
+static T32_UNUSED long sys_ppoll_time32(linux_pollfd_t *fds, uint64_t n, const void *ts, void *mask, size_t ssz)
 {
 	uintptr_t a = t32_stage(0);
 	T32_IN(a, ts, 1);
-	return sys_ppoll(fds, n, T32_PTR(a, ts), mask);
+	return sys_ppoll(fds, n, T32_PTR(a, ts), mask, ssz);
 }
 
 static T32_UNUSED long sys_pselect6_time32(int n, uint64_t *r, uint64_t *w, uint64_t *e, const void *ts, void *sig)

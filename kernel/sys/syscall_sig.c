@@ -15,7 +15,9 @@
 
 static long sys_rt_sigaction(int sig, const sigaction_t *act, sigaction_t *oldact, size_t sigsetsize)
 {
-	if (sig <= 0 || sig > NSIG || sigsetsize < 8) return -EINVAL;
+	/* exactly the kernel's sigset_t, as Linux: any other size was taken, a
+	 * size of -1 too (LTP rt_sigaction03: 150 failures) */
+	if (sig <= 0 || sig > NSIG || !sigset_size_ok(sigsetsize)) return -EINVAL;
 	if (sig == SIGKILL || sig == SIGSTOP) return -EINVAL;   /* uncatchable */
 
 	/* struct sigaction as the ABI lays it out (asm/signal.h), into and out of

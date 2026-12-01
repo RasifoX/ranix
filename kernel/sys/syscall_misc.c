@@ -847,7 +847,7 @@ static long sys_rt_sigpending(uint64_t *uset, size_t sigsetsize)
 
 static long sys_rt_sigsuspend(const uint64_t *unewmask, size_t sigsetsize)
 {
-	(void)sigsetsize;
+	if (!sigset_size_ok(sigsetsize)) return -EINVAL;   /* as Linux */
 	uint64_t newmask;
 	if (sigset_from_user(&newmask, unewmask) != 0) return -EFAULT;
 	process_t *p = task_current();

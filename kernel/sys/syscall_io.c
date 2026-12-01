@@ -305,6 +305,7 @@ static long sys_pselect6(int nfds, uint64_t *r, uint64_t *w, uint64_t *e,
 		end = wait_end_ts(&k);
 	}
 	if (sa.set) {
+		if (!sigset_size_ok(sa.len)) return -EINVAL;   /* as Linux's set_user_sigmask */
 		long m = wait_mask_enter(sa.set);
 		if (m) return m;
 	}
@@ -312,8 +313,9 @@ static long sys_pselect6(int nfds, uint64_t *r, uint64_t *w, uint64_t *e,
 }
 
 static long sys_ppoll(linux_pollfd_t *fds, uint64_t nfds,
-                      linux_timespec_t *ts, void *sigmask)
+                      linux_timespec_t *ts, void *sigmask, size_t sigsetsize)
 {
+	if (sigmask && !sigset_size_ok(sigsetsize)) return -EINVAL;   /* as Linux's set_user_sigmask */
 	uint64_t end = WAIT_FOREVER;
 	if (ts) {   /* in nanoseconds: under a millisecond is not "no wait" */
 		linux_timespec_t k;
@@ -603,8 +605,9 @@ static long epoll_wait_events(int epfd, linux_epoll_event_t *uevents, int maxeve
 }
 
 static long sys_epoll_pwait(int epfd, linux_epoll_event_t *uevents, int maxevents,
-                            int timeout_ms, void *sigmask)
+                            int timeout_ms, void *sigmask, size_t sigsetsize)
 {
+	if (sigmask && !sigset_size_ok(sigsetsize)) return -EINVAL;
 	if (sigmask) {
 		long m = wait_mask_enter(sigmask);
 		if (m) return m;
@@ -615,8 +618,9 @@ static long sys_epoll_pwait(int epfd, linux_epoll_event_t *uevents, int maxevent
 /* epoll_pwait2: a timespec instead of milliseconds (NULL waits forever), kept
  * in nanoseconds, so a short wait is neither a poll nor rounded to a tick. */
 static long sys_epoll_pwait2(int epfd, linux_epoll_event_t *uevents, int maxevents,
-                             const linux_timespec_t *ts, void *sigmask)
+                             const linux_timespec_t *ts, void *sigmask, size_t sigsetsize)
 {
+	if (sigmask && !sigset_size_ok(sigsetsize)) return -EINVAL;
 	uint64_t end = WAIT_FOREVER;
 	if (ts) {   /* in nanoseconds, not rounded to milliseconds */
 		linux_timespec_t k;

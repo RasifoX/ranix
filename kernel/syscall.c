@@ -796,8 +796,8 @@ static int syscall_files(long n, const long *a, long *ret)
 	case SYS_ARCH_PIPE2:   *ret = sys_pipe2((int*)a[0], (int)a[1]); break;
 	case SYS_ARCH_EPOLL_CREATE1: *ret = sys_epoll_create1((int)a[0]); break;
 	case SYS_ARCH_EPOLL_CTL:     *ret = sys_epoll_ctl((int)a[0], (int)a[1], (int)a[2], (linux_epoll_event_t*)a[3]); break;
-	case SYS_ARCH_EPOLL_PWAIT:   *ret = sys_epoll_pwait((int)a[0], (linux_epoll_event_t*)a[1], (int)a[2], (int)a[3], (void*)a[4]); break;
-	case SYS_ARCH_EPOLL_PWAIT2:  *ret = sys_epoll_pwait2((int)a[0], (linux_epoll_event_t*)a[1], (int)a[2], (const linux_timespec_t*)a[3], (void*)a[4]); break;
+	case SYS_ARCH_EPOLL_PWAIT:   *ret = sys_epoll_pwait((int)a[0], (linux_epoll_event_t*)a[1], (int)a[2], (int)a[3], (void*)a[4], (size_t)a[5]); break;
+	case SYS_ARCH_EPOLL_PWAIT2:  *ret = sys_epoll_pwait2((int)a[0], (linux_epoll_event_t*)a[1], (int)a[2], (const linux_timespec_t*)a[3], (void*)a[4], (size_t)a[5]); break;
 	/* ── open / stat ─────────────────────────────────────── */
 	case SYS_ARCH_OPENAT:     *ret = sys_openat((int)a[0], (const char*)a[1], (int)a[2], (mode_t)a[3]); break;
 	case SYS_ARCH_FSTAT:      *ret = sys_fstat((int)a[0], (linux_stat_t*)a[1]); break;
@@ -823,7 +823,7 @@ static int syscall_files(long n, const long *a, long *ret)
 	case SYS_ARCH_FACCESSAT2: *ret = sys_faccessat((int)a[0], (const char*)a[1], (int)a[2], (int)a[3]); break;
 	/* ── poll / select ───────────────────────────────────── */
 	case SYS_ARCH_PSELECT6: *ret = sys_pselect6((int)a[0], (uint64_t*)a[1], (uint64_t*)a[2], (uint64_t*)a[3], (linux_timespec_t*)a[4], (void*)a[5]); break;
-	case SYS_ARCH_PPOLL:    *ret = sys_ppoll((linux_pollfd_t*)a[0], (uint64_t)a[1], (linux_timespec_t*)a[2], (void*)a[3]); break;
+	case SYS_ARCH_PPOLL:    *ret = sys_ppoll((linux_pollfd_t*)a[0], (uint64_t)a[1], (linux_timespec_t*)a[2], (void*)a[3], (size_t)a[4]); break;
 	default:
 		return 0;
 	}

@@ -51,7 +51,7 @@
 	case O32_MQ_TIMEDSEND: *ret = sys_mq_timedsend32((int)a[0], (const char*)a[1], (size_t)a[2], (uint32_t)a[3], (const void*)a[4]); break; \
 	case O32_MQ_TIMEDRECEIVE: *ret = sys_mq_timedreceive32((int)a[0], (char*)a[1], (size_t)a[2], (uint32_t*)a[3], (const void*)a[4]); break; \
 	case SYS_ARCH_MKNOD:   *ret = sys_mknod((const char*)a[0], (mode_t)a[1], (uint64_t)(uint32_t)a[2]); break; \
-	case SYS_ARCH_EPOLL_WAIT: *ret = sys_epoll_pwait((int)a[0], (linux_epoll_event_t*)a[1], (int)a[2], (int)a[3], NULL); break; \
+	case SYS_ARCH_EPOLL_WAIT: *ret = sys_epoll_pwait((int)a[0], (linux_epoll_event_t*)a[1], (int)a[2], (int)a[3], NULL, 0); break; \
 	case O32_NANOSLEEP:       *ret = sys_nanosleep_time32((const void *)a[0], (void *)a[1]); break; \
 	case O32_CLOCK_GETTIME:   *ret = sys_clock_gettime_time32((int)a[0], (void *)a[1]); break; \
 	case O32_CLOCK_SETTIME:   *ret = sys_clock_settime_time32((int)a[0], (const void *)a[1]); break; \
@@ -61,7 +61,7 @@
 	case O32_SETTIMEOFDAY:    *ret = sys_settimeofday_time32((const void *)a[0], (const void *)a[1]); break; \
 	case O32_NEWSELECT:       *ret = sys_select_time32((int)a[0], (uint64_t *)a[1], (uint64_t *)a[2], (uint64_t *)a[3], (const void *)a[4]); break; \
 	case O32_PSELECT6:        *ret = sys_pselect6_time32((int)a[0], (uint64_t *)a[1], (uint64_t *)a[2], (uint64_t *)a[3], (const void *)a[4], (void *)a[5]); break; \
-	case O32_PPOLL:           *ret = sys_ppoll_time32((linux_pollfd_t *)a[0], (uint64_t)(unsigned long)a[1], (const void *)a[2], (void *)a[3]); break; \
+	case O32_PPOLL:           *ret = sys_ppoll_time32((linux_pollfd_t *)a[0], (uint64_t)(unsigned long)a[1], (const void *)a[2], (void *)a[3], (size_t)a[4]); break; \
 	case O32_FUTEX:           *ret = sys_futex_time32((uint32_t *)a[0], (int)a[1], (uint32_t)a[2], (const void *)a[3], (uint32_t *)a[4], (uint32_t)a[5]); break; \
 	case O32_RT_SIGTIMEDWAIT: *ret = sys_rt_sigtimedwait_time32((const uint64_t *)a[0], (void *)a[1], (const void *)a[2], (size_t)a[3]); break; \
 	case O32_UTIMENSAT:       *ret = sys_utimensat_time32((int)a[0], (const char *)a[1], (const void *)a[2], (int)a[3]); break; \

@@ -31,7 +31,7 @@ long sys_arch_prctl(int code, uint64_t addr);   /* arch/x86_64/cpu.c */
 	case SYS_ARCH_TRUNCATE: *ret = sys_truncate((const char*)a[0], (off_t)a[1]); break; \
 	case SYS_ARCH_ARCH_PRCTL: *ret = sys_arch_prctl((int)a[0], (uint64_t)a[1]); break; \
 	case SYS_ARCH_EPOLL_CREATE: *ret = (int)a[0] <= 0 ? -EINVAL : sys_epoll_create1(0); break; \
-	case SYS_ARCH_EPOLL_WAIT:   *ret = sys_epoll_pwait((int)a[0], (linux_epoll_event_t*)a[1], (int)a[2], (int)a[3], NULL); break; \
+	case SYS_ARCH_EPOLL_WAIT:   *ret = sys_epoll_pwait((int)a[0], (linux_epoll_event_t*)a[1], (int)a[2], (int)a[3], NULL, 0); break; \
 	case SYS_ARCH_GETPGRP:    *ret = sys_getpgrp(); break; \
 	case SYS_ARCH_EVENTFD:    *ret = sys_eventfd2((unsigned int)a[0], 0); break;   /* eventfd(initval): no flags argument */ \
 	case SYS_ARCH_INOTIFY_INIT: *ret = sys_inotify_init1(0); break; \
