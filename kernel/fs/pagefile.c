@@ -330,6 +330,19 @@ uint64_t pagefile_mmap(vfs_file_t *f, off_t off)
 	return pa;
 }
 
+/* The page a fault wants (mmap_page fop, mm/vm.c fault_file), as Linux's
+ * shmem_fault: the file's own page, so MAP_SHARED stores are the file's and
+ * read() sees them; MAP_PRIVATE maps it read-only and copies on write. The
+ * mapping holds the file, so a page past the end is SIGBUS and a truncate takes
+ * mapped pages away. The eager fop (pagefile_mmap) mapped every page at mmap
+ * time into a VMA without the file: a mapping reaching past the end was
+ * EINVAL, and neither SIGBUS nor truncate worked on tmpfs. */
+uint64_t pagefile_mmap_page(vfs_file_t *f, off_t off, int shared_write)
+{
+	(void)shared_write;
+	return pagefile_mmap(f, off);
+}
+
 int pagefile_truncate(vfs_inode_t *in, off_t len)
 {
 	pagefile_t *pf = in->priv;

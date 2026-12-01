@@ -94,6 +94,7 @@ static vfs_fops_t ramfs_fops = {
 	.read  = pagefile_read,
 	.write = pagefile_write,
 	.mmap  = pagefile_mmap,
+	.mmap_page = pagefile_mmap_page,   /* mappings fault pages in, holding the file */
 	.mmap_cacheable = 1,
 };
 

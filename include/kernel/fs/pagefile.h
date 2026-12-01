@@ -26,6 +26,7 @@ void pagefile_evict(pagefile_t *pf);
 ssize_t  pagefile_read(vfs_file_t *f, void *buf, size_t len);
 ssize_t  pagefile_write(vfs_file_t *f, const void *buf, size_t len);
 uint64_t pagefile_mmap(vfs_file_t *f, off_t off);
+uint64_t pagefile_mmap_page(vfs_file_t *f, off_t off, int shared_write);   /* the fault path's */
 int      pagefile_open(vfs_inode_t *inode, vfs_file_t *file, int flags);
 int      pagefile_truncate(vfs_inode_t *inode, off_t len);
 
