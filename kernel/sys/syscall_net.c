@@ -203,18 +203,21 @@ static int sock_poll_vfs(vfs_file_t *file)
 #define TCP_COPY_MAX 65536UL
 static long tcp_stream_tx(socket_t *s, const void *buf, size_t len, int nonblock, int fop)
 {
-    if (!len) return 0;
-    uint8_t *kbuf = kmalloc(len < TCP_COPY_MAX ? len : TCP_COPY_MAX);
+    if (!len && !s->tcp_hold_len) return 0;
+    /* bytes an earlier MSG_MORE send held go first, in the same segment */
+    uint8_t *kbuf = kmalloc(TCP_HOLD_MAX + (len < TCP_COPY_MAX ? len : TCP_COPY_MAX));
     if (!kbuf) return -ENOMEM;
+    size_t held = s->tcp_hold_len ? tcp_hold_take(s, kbuf) : 0;
     size_t done = 0;
     long err = 0;
-    while (done < len && !err) {
+    while ((done < len || held) && !err) {
         size_t n = len - done < TCP_COPY_MAX ? len - done : TCP_COPY_MAX;
         const char *from = (const char *)buf + done;
-        if ((fop ? copy_fop_from_user(kbuf, from, n) : copy_from_user(kbuf, from, n)) != 0) {
+        if (n && (fop ? copy_fop_from_user(kbuf + held, from, n) : copy_from_user(kbuf + held, from, n)) != 0) {
             err = -14;
             break;
         }
+        n += held;
         for (size_t off = 0; off < n; ) {
             process_t *self = task_current();
             self->net_lo_inline = 1;
@@ -229,11 +232,30 @@ static long tcp_stream_tx(socket_t *s, const void *buf, size_t len, int nonblock
             }
             if (rc < 0) { err = rc; break; }
             off += (size_t)rc;
-            done += (size_t)rc;
+            size_t mine = (size_t)rc;   /* the caller's bytes: past the held ones */
+            if (held) { size_t h = mine < held ? mine : held; held -= h; mine -= h; }
+            done += mine;
         }
+        held = 0;
     }
     kfree(kbuf);
-    return done ? (long)done : err;
+    return done || !len ? (long)done : err;
+}
+
+/* TCP MSG_MORE: hold a small send for the next (tcp_hold_put). 1 with *r set when held. */
+static int tcp_more_hold(socket_t *s, const void *buf, size_t len, int flags, int fop, long *r)
+{
+    if (!(flags & 0x8000 /* MSG_MORE */) || s->type != SOCK_STREAM || s->domain == AF_UNIX ||
+        !len || len >= TCP_HOLD_MAX)
+        return 0;
+    uint8_t *k = kmalloc(len), *spare = s->tcp_hold ? NULL : kmalloc(TCP_HOLD_MAX);
+    int held = 0;
+    if (k && (s->tcp_hold || spare) && (fop ? copy_fop_from_user(k, buf, len) : copy_from_user(k, buf, len)) == 0)
+        held = tcp_hold_put(s, k, (uint32_t)len, &spare);
+    kfree(k);
+    kfree(spare);
+    if (held) *r = (long)len;
+    return held;
 }
 
 static ssize_t sock_read_vfs(vfs_file_t *file, void *buf, size_t len)
@@ -1991,6 +2013,7 @@ static long sys_sendto(int fd, const void *buf, size_t len, int flags,
     if (!access_ok(buf, len)) return -EFAULT;
     long cr;
     if (udp_cork_send(s, sock_nonblocking(fd, flags), buf, len, flags, uaddr, addrlen, &cr)) return cr;
+    if (tcp_more_hold(s, buf, len, flags, 0, &cr)) return cr;
     return sock_epipe(sock_sendto(s, sock_nonblocking(fd, flags), buf, len, uaddr, addrlen, 0), flags);
 }
 
@@ -2326,7 +2349,7 @@ static long sendmsg_gather(socket_t *ns, int fd, int flags, const k_msghdr *m, c
     if (unix_peer) {
         vfs_file_t *sf = fd_get(task_current()->fds, fd);
         r = unix_send_wait(ns, kb, dl, sock_nonblocking(fd, flags) || (sf && (sf->flags & O_NONBLOCK)));
-    } else {
+    } else if (!tcp_more_hold(ns, kb, dl, flags, 1, &r)) {
         r = sock_sendto(ns, sock_nonblocking(fd, flags), kb, dl, m->msg_name, m->msg_namelen, 1);   /* fop: kernel data */
     }
     kfree(kb);

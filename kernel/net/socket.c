@@ -118,6 +118,7 @@ void sock_put(socket_t *s)
         __atomic_fetch_sub(&packet_socks, 1, __ATOMIC_RELAXED);
     }
     kfree(s->udp_cork);
+    kfree(s->tcp_hold);
     net_ns_put(s->net_ns);
     cgroup_file_release(s->cg, sizeof(*s));
     kfree(s);

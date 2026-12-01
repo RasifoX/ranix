@@ -169,6 +169,9 @@ typedef struct socket {
     uint8_t   tcp_nodelay;      /* disable Nagle: send small segments immediately */
     uint8_t  *udp_cork;         /* UDP MSG_MORE: the datagram still being built (kmalloc) */
     uint32_t  udp_cork_len;
+    uint8_t  *tcp_hold;         /* TCP MSG_MORE: bytes held for the next send (TCP_HOLD_MAX, kmalloc) */
+    uint32_t  tcp_hold_len;
+    uint64_t  tcp_hold_deadline;   /* tick by which held bytes go out anyway (200 ms) */
     uint32_t  so_rcvbuf;        /* advisory receive buffer size (bytes) */
     uint32_t  so_sndbuf;        /* advisory send buffer size (bytes) */
     uint32_t  rcv_timeo;        /* SO_RCVTIMEO in ticks, 0 = block forever */
