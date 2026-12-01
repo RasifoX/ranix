@@ -25,7 +25,8 @@ typedef struct {
 	pid_t    tgid, tid;       /* tid: SIGEV_THREAD_ID's target, else 0 */
 	int      sig, notify, clock;
 	uint64_t value;           /* si_value */
-	uint64_t next_ns;         /* monotonic; 0 = disarmed */
+	pid_t    cpu_tid;         /* CLOCK_THREAD_CPUTIME_ID: the thread whose time counts */
+	uint64_t next_ns;         /* on the timer's clock (monotonic, or CPU time); 0 = disarmed */
 	uint64_t interval_ns;
 	int      overrun;
 } ptimer_t;
@@ -40,11 +41,39 @@ static int        ptimer_kick;    /* a timer was armed since the last scan began
 static int        ptimer_started;
 static int        ptimer_next_id = 1;
 
+static ptimer_t *ptimer_find(int id);
+
 static uint64_t ptimer_now(void)
 {
 	int64_t s, n;
 	mono_time(&s, &n);
 	return (uint64_t)s * NS + (uint64_t)n;
+}
+
+/* CPU-time timers (CLOCK_PROCESS_CPUTIME_ID 2, CLOCK_THREAD_CPUTIME_ID 3), as
+ * Linux: they run on the process's or the thread's CPU time. timer_create
+ * refused both (LTP timer_settime01-03). CPU time has no instant on the
+ * monotonic clock to sleep to, so with one armed the service looks every 10 ms,
+ * where Linux looks at each tick. Read without ptimer_lock: sched_lock. */
+static int ptimer_is_cpu(int clock) { return clock == 2 || clock == 3; }
+
+static uint64_t ptimer_cpu_now(int clock, pid_t tgid, pid_t tid)
+{
+	process_t *p = proc_get(clock == 3 ? tid : tgid);
+	uint64_t ticks = p && p->tgid == tgid ? cpu_ticks_of(p, clock == 2, 0) : 0;
+	proc_put(p);
+	return ticks * (NS / TIMER_HZ);
+}
+
+/* now on timer id's clock: CPU time for a CPU-time timer, else monotonic */
+static uint64_t ptimer_clock_now(int id)
+{
+	uint64_t f = spin_lock_irq(&ptimer_lock);
+	ptimer_t *t = ptimer_find(id);
+	int clock = t ? t->clock : 1;
+	pid_t tgid = t ? t->tgid : 0, tid = t ? t->cpu_tid : 0;
+	spin_unlock_irq(&ptimer_lock, f);
+	return ptimer_is_cpu(clock) ? ptimer_cpu_now(clock, tgid, tid) : ptimer_now();
 }
 
 /* The timer service: POSIX timers and timerfds expire here, the thread sleeping
@@ -71,16 +100,23 @@ static void ptimer_thread(void)
 		spin_unlock_irq(&ptimer_lock, f);
 		uint64_t now = ptimer_now();
 		uint64_t soonest = timerfd_run_due(now);
+		int cpu_armed = 0;
 		for (int i = 0; i < PTIMER_MAX; i++) {
 			uint64_t f = spin_lock_irq(&ptimer_lock);
 			ptimer_t *t = &ptimers[i];
-			ptimer_t c;
+			ptimer_t c = *t;
+			spin_unlock_irq(&ptimer_lock, f);
+			if (!c.used || !c.next_ns) continue;
+			/* a CPU-time timer's now, read outside ptimer_lock */
+			uint64_t tnow = ptimer_is_cpu(c.clock) ? ptimer_cpu_now(c.clock, c.tgid, c.cpu_tid) : now;
+			f = spin_lock_irq(&ptimer_lock);
 			int fire = 0;
+			if (!t->used || t->id != c.id) { spin_unlock_irq(&ptimer_lock, f); continue; }
 			if (t->used && t->next_ns) {
-				if (t->next_ns <= now) {
+				if (t->next_ns <= tnow) {
 					fire = t->notify != SIGEV_NONE_;
 					if (t->interval_ns) {
-						uint64_t late = (now - t->next_ns) / t->interval_ns;
+						uint64_t late = (tnow - t->next_ns) / t->interval_ns;
 						t->next_ns += (late + 1) * t->interval_ns;
 						t->overrun = late > 0x7fffffff ? 0x7fffffff : (int)late;
 					} else {
@@ -88,7 +124,10 @@ static void ptimer_thread(void)
 					}
 				}
 			}
-			if (t->used && t->next_ns && t->next_ns < soonest) soonest = t->next_ns;
+			if (t->used && t->next_ns) {
+				if (ptimer_is_cpu(t->clock)) cpu_armed = 1;
+				else if (t->next_ns < soonest) soonest = t->next_ns;
+			}
 			c = *t;
 			spin_unlock_irq(&ptimer_lock, f);
 			if (!fire) continue;
@@ -98,6 +137,7 @@ static void ptimer_thread(void)
 				                 c.value, c.tid != 0);
 			proc_put(p);
 		}
+		if (cpu_armed && now + 10000000ULL < soonest) soonest = now + 10000000ULL;
 		/* A slot armed after it was scanned left ptimer_kick set: scan again.
 		 * Otherwise sleep, released atomically with the lock, so a later arm's
 		 * wake_up finds this thread on the queue. */
@@ -132,7 +172,8 @@ static long sys_timer_delete(int id);
 
 static long sys_timer_create(int clk, const void *usev, int *uid)
 {
-	if (clk != CLOCK_REALTIME && clk != CLOCK_MONOTONIC && clk != CLOCK_BOOTTIME) return -EINVAL;
+	if (clk != CLOCK_REALTIME && clk != CLOCK_MONOTONIC && clk != CLOCK_BOOTTIME && !ptimer_is_cpu(clk))
+		return -EINVAL;
 	/* struct sigevent: union sigval is a pointer wide, so signo sits at 4 on a
 	 * 32-bit ABI (mips o32) and at 8 on a 64-bit one. Read as the 64-bit
 	 * layout, the modem's timers took sigev_notify for the signal number and
@@ -165,6 +206,7 @@ static long sys_timer_create(int clk, const void *usev, int *uid)
 	if (ptimer_next_id < 0) ptimer_next_id = 1;
 	t->tgid = p->tgid;
 	t->clock = clk;
+	t->cpu_tid = (pid_t)p->pid;   /* the creating thread: CLOCK_THREAD_CPUTIME_ID's */
 	t->notify = usev ? ev.notify : SIGEV_SIGNAL_;
 	t->sig = usev ? ev.sig : SIGALRM;
 	t->value = usev ? (uint64_t)(uintptr_t)ev.value.p : (uint64_t)t->id;
@@ -191,7 +233,7 @@ static long sys_timer_settime(int id, int flags, const kits_t *unew, kits_t *uol
 	if (copy_from_user(&n, unew, sizeof(n)) != 0) return -EFAULT;
 	if (n.value.sec < 0 || n.value.nsec < 0 || n.value.nsec >= (int64_t)NS ||
 	    n.interval.sec < 0 || n.interval.nsec < 0 || n.interval.nsec >= (int64_t)NS) return -EINVAL;
-	uint64_t now = ptimer_now();
+	uint64_t now = ptimer_clock_now(id);   /* the timer's own clock */
 	uint64_t val = (uint64_t)n.value.sec * NS + (uint64_t)n.value.nsec;
 	uint64_t f = spin_lock_irq(&ptimer_lock);
 	ptimer_t *t = ptimer_find(id);
@@ -224,7 +266,7 @@ static long sys_timer_settime(int id, int flags, const kits_t *unew, kits_t *uol
 static long sys_timer_gettime(int id, kits_t *ucur)
 {
 	kits_t o;
-	uint64_t now = ptimer_now();
+	uint64_t now = ptimer_clock_now(id);
 	uint64_t f = spin_lock_irq(&ptimer_lock);
 	ptimer_t *t = ptimer_find(id);
 	if (!t) { spin_unlock_irq(&ptimer_lock, f); return -EINVAL; }
