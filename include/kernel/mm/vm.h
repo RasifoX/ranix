@@ -85,6 +85,8 @@ int         vm_map_huge_1g(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint3
 void        vm_unmap(vm_space_t *vs, uint64_t vaddr);
 /* [lo, hi): a shootdown per batch, not per page; may sleep (no spinlock held) */
 void        vm_unmap_range(vm_space_t *vs, uint64_t lo, uint64_t hi);
+struct vfs_inode;
+void        vm_unmap_file_beyond(struct vfs_inode *in, uint64_t len);   /* truncate: drop mapped pages past the new end */
 uint64_t    vm_skip_empty(vm_space_t *vs, uint64_t vaddr);
 uint64_t    vm_skip_empty(vm_space_t *vs, uint64_t vaddr);   /* next VA whose page table exists */
 void        vm_activate(void);

@@ -9,6 +9,7 @@
 #include <kernel/mm/mmu.h>
 #include <kernel/mm/hugetlb.h>
 #include <kernel/mm/oom.h>
+#include <kernel/mm/heap.h>
 #include <kernel/mm/swap.h>
 #include <kernel/irq.h>
 #include <kernel/sync.h>
@@ -717,4 +718,42 @@ void vm_activate(void)
 	} else if (kernel_pt_phys) {
 		arch_vm_switch(kernel_pt_phys, 0);
 	}
+}
+
+/* A file shrank to len: every mapping's pages past the page holding the new
+ * end go, as Linux's truncate_pagecache (unmap_mapping_range), private copies
+ * included, so the next touch there is SIGBUS (fault_file) rather than a page
+ * of what the file no longer has. The mappings themselves stay. Ranix left the
+ * pages mapped: a word read after the truncate was the old data. */
+void vm_unmap_file_beyond(vfs_inode_t *in, uint64_t len)
+{
+	uint64_t cut = (len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+	int n = task_count();
+	pid_t *pids = n > 0 ? kmalloc((size_t)n * sizeof *pids) : NULL;
+	if (!pids) return;
+	int m = 0;
+	uint64_t f = spin_lock_irq(&sched_lock);
+	for (int i = 0; i < n; i++) {   /* one per address space: the thread group leaders */
+		process_t *q = task_peek_locked(i);
+		if (q && q->magic == PROC_MAGIC && q->state != PROC_DEAD && q->vm && q->pid == q->tgid) pids[m++] = (pid_t)q->pid;
+	}
+	spin_unlock_irq(&sched_lock, f);
+	for (int i = 0; i < m; i++) {
+		process_t *p = proc_get(pids[i]);
+		vm_space_t *vs = p ? p->vm : NULL;
+		uint64_t lo[8], hi[8];
+		int k = 0;
+		if (vs) {
+			uint64_t lf = spin_lock_irq(&vs->fault_lock);
+			for (vma_t *v = vs->vmas; v && k < 8; v = v->next) {
+				if (!v->file || v->file->inode != in || v->pgoff + v->size <= cut) continue;
+				lo[k] = v->vaddr + (cut > v->pgoff ? cut - v->pgoff : 0);
+				hi[k++] = v->vaddr + v->size;
+			}
+			spin_unlock_irq(&vs->fault_lock, lf);
+			for (int j = 0; j < k; j++) vm_unmap_range(vs, lo[j], hi[j]);
+		}
+		proc_put(p);
+	}
+	kfree(pids);
 }

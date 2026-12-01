@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/mm/vm.h>
 #include <kernel/vfs.h>
 #include <kernel/fscred.h>
 #include <kernel/hal.h>
@@ -2225,12 +2226,14 @@ static int ext2_open(vfs_inode_t *vi, vfs_file_t *f, int flags)
 		return -ENOENT;
 	}
 	priv->opens++;
-	if ((flags & O_TRUNC) && (flags & 3) && ino_size(&priv->raw))
+	int trunc = (flags & O_TRUNC) && (flags & 3) && ino_size(&priv->raw);
+	if (trunc)
 		r = do_truncate(fs, priv, vi, 0);
 	if (r) priv->opens--;
 	mutex_unlock(&fs->lock);
 	if (r) ext2_drop(fs, &fs->opens);
 	else f->priv = fs;              /* counted: its close uncounts it */
+	if (!r && trunc) vm_unmap_file_beyond(vi, 0);   /* mapped pages go, as truncate(2); outside fs->lock */
 	return r;
 }
 

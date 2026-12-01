@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/mm/vm.h>
 #include <kernel/kprintf.h>
 #include <kernel/fs/pagefile.h>
 #include <kernel/hal.h>
@@ -360,8 +361,10 @@ int pagefile_truncate(vfs_inode_t *in, off_t len)
 int pagefile_open(vfs_inode_t *inode, vfs_file_t *file, int flags)
 {
 	if ((flags & O_TRUNC) && inode->priv) {
+		uint64_t was = inode->size;
 		int r = pagefile_truncate(inode, 0);
 		if (r) return r;
+		if (was) vm_unmap_file_beyond(inode, 0);   /* mapped pages go, as truncate(2) */
 	}
 	if (flags & O_APPEND) file->pos = (off_t)inode->size;
 	return 0;

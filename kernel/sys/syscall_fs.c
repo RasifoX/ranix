@@ -427,7 +427,10 @@ static long sys_truncate(const char *path, off_t len)
 	r = vfs_lease_break_truncate(in);   /* as an open for writing would */
 	if (r) return r;
 	if (len > 0) { size_t one = 1; if (vfs_fsize_check(in, len - 1, &one)) return -EFBIG; }   /* RLIMIT_FSIZE */
-	return in->iops->truncate(in, len);
+	uint64_t was = in->size;
+	r = in->iops->truncate(in, len);
+	if (!r && S_ISREG(in->mode) && (uint64_t)len < was) vm_unmap_file_beyond(in, (uint64_t)len);
+	return r;
 }
 
 static long sys_ftruncate(int fd, off_t len)
@@ -443,8 +446,12 @@ static long sys_ftruncate(int fd, off_t len)
 		size_t one = 1;
 		if (vfs_fsize_check(in, len - 1, &one)) { fput(f); return -EFBIG; }
 	}
-	if (!busy && (f->flags & 3) != O_RDONLY && !S_ISDIR(in->mode) && in->iops && in->iops->truncate)
+	if (!busy && (f->flags & 3) != O_RDONLY && !S_ISDIR(in->mode) && in->iops && in->iops->truncate) {
+		uint64_t was = in->size;
 		r = in->iops->truncate(in, len);
+		/* what is mapped past the new end goes, as Linux (unmap_mapping_range) */
+		if (!r && S_ISREG(in->mode) && (uint64_t)len < was) vm_unmap_file_beyond(in, (uint64_t)len);
+	}
 	fput(f);
 	return r;
 }
