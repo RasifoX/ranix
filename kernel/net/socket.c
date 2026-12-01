@@ -165,7 +165,7 @@ void sock_queue_skb(socket_t *s, skb_t *skb)
     s->recv_waiter = NULL;
     spin_unlock_irq(&s->recv_lock, f);
     if (w) task_wake(w);
-    poll_notify_key(s);
+    sock_notify(s);
 }
 
 /* ── AF_UNIX send ────────────────────────────────────────── */
@@ -299,7 +299,7 @@ int unix_send_scm_to(socket_t *s, socket_t *peer, const void *data, uint16_t len
     peer->recv_waiter = NULL;
     spin_unlock_irq(&peer->recv_lock, f);
     if (w) task_wake(w);
-    poll_notify_key(peer);   /* a poll()/epoll waiter hears it too, as for plain data */
+    sock_notify(peer);   /* a poll()/epoll waiter hears it too, as for plain data */
     return (int)len;
 }
 
@@ -606,7 +606,7 @@ void sock_icmp6_deliver(struct net_namespace *ns, const in6_addr_t *src,
     spin_unlock_irq(&found->recv_lock, sf);
 
     if (waiter) task_wake(waiter);
-    poll_notify_key(found);
+    sock_notify(found);
     sock_put(found);
 }
 
@@ -649,7 +649,7 @@ void sock_udp6_deliver(struct net_namespace *ns, const in6_addr_t *src, uint16_t
     spin_unlock_irq(&found->recv_lock, sf);
 
     if (waiter) task_wake(waiter);
-    poll_notify_key(found);
+    sock_notify(found);
     sock_put(found);
 }
 
@@ -691,6 +691,6 @@ void sock_udp_deliver(struct net_namespace *ns, uint32_t src_ip, uint16_t src_po
     spin_unlock_irq(&found->recv_lock, sf);
 
     if (waiter) task_wake(waiter);
-    poll_notify_key(found);
+    sock_notify(found);
     sock_put(found);
 }

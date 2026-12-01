@@ -151,7 +151,7 @@ static int sock_close_vfs(vfs_file_t *file)
  * unix_send_wait or in poll for POLLOUT) looks again. Only the key is used. */
 static void unix_dequeued(socket_t *s)
 {
-    if (s->domain == AF_UNIX && s->unix_peer) poll_notify_key(s->unix_peer);
+    if (s->domain == AF_UNIX && s->unix_peer) sock_notify(s->unix_peer);
 }
 
 static int sock_poll_vfs(vfs_file_t *file)
@@ -789,7 +789,8 @@ static int sock_ioctl_vfs(vfs_file_t *file, uint32_t cmd, uint64_t arg)
  * wakeup of the socket. */
 static void sock_poll_gens(vfs_file_t *f, uint64_t *in_gen, uint64_t *out_gen)
 {
-    *in_gen = *out_gen = poll_key_gen(f->inode->priv);
+    socket_t *s = (socket_t *)f->inode->priv;
+    *in_gen = *out_gen = s ? __atomic_load_n(&s->poll_events, __ATOMIC_SEQ_CST) : 0;
 }
 
 /* mmap of a packet socket: its PACKET_RX_RING, a page at a time, each held by
@@ -3275,14 +3276,14 @@ static long sys_shutdown(int fd, int how)
         }
         if (how != 0 /* SHUT_RD */) {
             s->unix_wr_shut = 1;
-            if (peer) { peer->unix_rd_eof = 1; unix_wake_reader(peer); poll_notify_key(peer); }
+            if (peer) { peer->unix_rd_eof = 1; unix_wake_reader(peer); sock_notify(peer); }
         }
-        poll_notify_key(s);
+        sock_notify(s);
     } else if (s && s->type == SOCK_STREAM) {
         if (how != 1 /* SHUT_WR */) {   /* reads end: queued data stays, then EOF */
             s->rd_shut = 1;
             unix_wake_reader(s);
-            poll_notify_key(s);
+            sock_notify(s);
         }
         if (how != 0 /* SHUT_RD */) tcp_close(s);   /* a FIN says we stopped sending */
     }

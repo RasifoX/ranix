@@ -168,6 +168,7 @@ typedef struct socket {
     uint8_t   so_keepalive;
     uint8_t   tcp_nodelay;      /* disable Nagle: send small segments immediately */
     uint8_t  *udp_cork;         /* UDP MSG_MORE: the datagram still being built (kmalloc) */
+    volatile uint64_t poll_events;   /* this socket's own notifications: EPOLLET edges (sock_notify) */
     uint32_t  udp_cork_len;
     uint8_t  *tcp_hold;         /* TCP MSG_MORE: bytes held for the next send (TCP_HOLD_MAX, kmalloc) */
     uint32_t  tcp_hold_len;
@@ -307,5 +308,16 @@ int unix_send_to(socket_t *s, socket_t *peer, const void *data, uint16_t len);  
 int unix_can_send(socket_t *s);
 int unix_send_scm(socket_t *s, const void *data, uint16_t len, void **files, int nfiles);
 int unix_send_scm_to(socket_t *s, socket_t *peer, const void *data, uint16_t len, void **files, int nfiles);
+
+/* A change on the socket a poller should hear of (data in, room out, a
+ * connection, a shutdown): counted on the socket itself, so an edge-triggered
+ * epoll sees this socket's events only. The shared poll key counters are
+ * hashed into buckets: another file in the same bucket (a pipe) looked like an
+ * edge here (test_epolletsock, 1 in 200 on Casper). */
+static inline void sock_notify(socket_t *s)
+{
+    __atomic_add_fetch(&s->poll_events, 1, __ATOMIC_SEQ_CST);
+    poll_notify_key(s);
+}
 
 #endif

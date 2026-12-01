@@ -521,7 +521,20 @@ static void tcp_wake_connect(socket_t *s)
     s->connect_waiter = NULL;
     spin_unlock_irq(&s->recv_lock, f);
     if (w) task_wake(w);
-    poll_notify_key(s);   /* connected (or refused): writable, an EPOLLET edge */
+    sock_notify(s);   /* connected (or refused): writable, an EPOLLET edge */
+}
+
+/* A sender blocked on the window (tcp_send_wait) waits on connect_waiter too:
+ * an ACK wakes it, and that is all. Through tcp_wake_connect every ACK was a
+ * poll notification, an EPOLLOUT edge with nothing new (Linux wakes writers on
+ * an ACK only when the send buffer was full: the line above it here). */
+static void tcp_wake_sender(socket_t *s)
+{
+    uint64_t f = spin_lock_irq(&s->recv_lock);
+    process_t *w = s->connect_waiter;
+    s->connect_waiter = NULL;
+    spin_unlock_irq(&s->recv_lock, f);
+    if (w) task_wake(w);
 }
 
 static void tcp_wake_recv(socket_t *s)
@@ -531,7 +544,7 @@ static void tcp_wake_recv(socket_t *s)
     s->recv_waiter = NULL;
     spin_unlock_irq(&s->recv_lock, f);
     if (w) task_wake(w);
-    poll_notify_key(s);
+    sock_notify(s);
 }
 
 /* The connection is over; err is left for the next syscall to report. */
@@ -929,8 +942,8 @@ static void tcp_ack_in(socket_t *s, uint32_t ack, const tcp_hdr_t *th, uint8_t h
             s->retx_deadline = kernel_ticks + s->rto;
         }
     }
-    if (s->poll_out_blocked && tcp_can_send(s)) { s->poll_out_blocked = 0; poll_notify_key(s); }
-    tcp_wake_connect(s);
+    if (s->poll_out_blocked && tcp_can_send(s)) { s->poll_out_blocked = 0; sock_notify(s); }
+    tcp_wake_sender(s);
 }
 
 static void tcp_enter_time_wait(socket_t *s)
@@ -1093,7 +1106,7 @@ static int tcp_to_accept_queue(socket_t *s)
         ls->accept_waiter = NULL;
         spin_unlock_irq(&ls->recv_lock, af);
         if (aw) task_wake(aw);
-        poll_notify_key(ls);
+        sock_notify(ls);
     } else {                    /* the listener went away during the handshake */
         tcp_tx_seg(s, TCP_RST | TCP_ACK, s->snd_nxt, s->rcv_nxt, NULL, 0);
         tcp_closed(s, 0);
