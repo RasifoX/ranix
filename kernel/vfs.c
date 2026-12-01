@@ -3492,6 +3492,31 @@ int vfs_fsize_check(vfs_inode_t *in, off_t pos, size_t *len)
 	return 0;
 }
 
+/* memfd seals (Linux shmem): F_SEAL_WRITE and F_SEAL_FUTURE_WRITE refuse any
+ * write, F_SEAL_GROW one past the end; F_SEAL_SHRINK and F_SEAL_GROW a resize
+ * that way. Ranix stored no seals and F_ADD_SEALS said EINVAL (LTP
+ * memfd_create01). 0 or -EPERM. */
+#define F_SEAL_SHRINK_       0x0002
+#define F_SEAL_GROW_         0x0004
+#define F_SEAL_WRITE_        0x0008
+#define F_SEAL_FUTURE_WRITE_ 0x0010
+int vfs_seal_write(vfs_inode_t *in, uint64_t pos, size_t len)
+{
+	uint32_t s = in ? __atomic_load_n(&in->seals, __ATOMIC_ACQUIRE) : 0;
+	if (!s || !len) return 0;
+	if (s & (F_SEAL_WRITE_ | F_SEAL_FUTURE_WRITE_)) return -EPERM;
+	if ((s & F_SEAL_GROW_) && pos + len > in->size) return -EPERM;
+	return 0;
+}
+
+int vfs_seal_resize(vfs_inode_t *in, uint64_t len)
+{
+	uint32_t s = in ? __atomic_load_n(&in->seals, __ATOMIC_ACQUIRE) : 0;
+	if ((s & F_SEAL_SHRINK_) && len < in->size) return -EPERM;
+	if ((s & F_SEAL_GROW_) && len > in->size) return -EPERM;
+	return 0;
+}
+
 ssize_t vfs_write(int fd, const void *buf, size_t len)
 {
 	process_t  *p = task_current();
@@ -3510,6 +3535,7 @@ ssize_t vfs_write(int fd, const void *buf, size_t len)
 		if ((f->flags & O_APPEND) && S_ISREG(f->inode->mode))
 			f->pos = (off_t)f->inode->size;
 		r = vfs_fsize_check(f->inode, f->pos, &len);
+		if (!r) r = vfs_seal_write(f->inode, (uint64_t)f->pos, len);
 		if (!r) r = f->inode->fops->write(f, buf, len);
 	}
 	if (r > 0) notify_file(f, IN_MODIFY);
@@ -3557,6 +3583,7 @@ static ssize_t vfs_pio(int fd, void *buf, size_t len, off_t off, int write)
 			if (at < 0) r = at;
 		}
 		if (!r && write) r = vfs_fsize_check(f->inode, off, &len);
+		if (!r && write) r = vfs_seal_write(f->inode, (uint64_t)off, len);
 		if (!r) r = write ? f->inode->fops->write(&c, buf, len) : f->inode->fops->read(&c, buf, len);
 	}
 	if (r > 0) notify_file(f, write ? IN_MODIFY : IN_ACCESS);

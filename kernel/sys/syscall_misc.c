@@ -1317,6 +1317,7 @@ static long sys_fallocate(int fd, int mode, off_t offset, off_t len)
 
 	uint64_t need = (uint64_t)offset + (uint64_t)len;
 	if (need > 0x7fffffffffffffffUL) return -EFBIG;
+	if (need > in->size && vfs_seal_resize(in, need)) return -EPERM;   /* a memfd sealed against growing */
 	if (need <= in->size) return 0;                /* already covered */
 	return in->iops->truncate(in, (off_t)need);    /* grows + zero-fills */
 }

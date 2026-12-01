@@ -757,3 +757,32 @@ void vm_unmap_file_beyond(vfs_inode_t *in, uint64_t len)
 	}
 	kfree(pids);
 }
+
+/* Whether any address space maps inode shared and writable (F_SEAL_WRITE says
+ * EBUSY then, as Linux's mapping_writably_mapped). */
+int vm_file_shared_writable(vfs_inode_t *in)
+{
+	int n = task_count(), found = 0;
+	pid_t *pids = n > 0 ? kmalloc((size_t)n * sizeof *pids) : NULL;
+	if (!pids) return 0;
+	int m = 0;
+	uint64_t f = spin_lock_irq(&sched_lock);
+	for (int i = 0; i < n; i++) {
+		process_t *q = task_peek_locked(i);
+		if (q && q->magic == PROC_MAGIC && q->state != PROC_DEAD && q->vm && q->pid == q->tgid) pids[m++] = (pid_t)q->pid;
+	}
+	spin_unlock_irq(&sched_lock, f);
+	for (int i = 0; i < m && !found; i++) {
+		process_t *p = proc_get(pids[i]);
+		vm_space_t *vs = p ? p->vm : NULL;
+		if (vs) {
+			uint64_t lf = spin_lock_irq(&vs->fault_lock);
+			for (vma_t *v = vs->vmas; v && !found; v = v->next)
+				found = v->file && v->file->inode == in && (v->flags & VMA_SHARED) && (v->flags & VMA_WRITE);
+			spin_unlock_irq(&vs->fault_lock, lf);
+		}
+		proc_put(p);
+	}
+	kfree(pids);
+	return found;
+}

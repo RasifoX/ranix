@@ -440,9 +440,18 @@ static long sys_timerfd_gettime(int fd, linux_itimerspec_t *ucur)
 
 static long sys_memfd_create(const char *uname, unsigned int flags)
 {
-    char ign[2];
-    if (flags & ~7u) return -EINVAL;   /* CLOEXEC, ALLOW_SEALING, HUGETLB */
-    if (strncpy_from_user(ign, uname, sizeof(ign)) < 0) return -EFAULT;
+    /* As Linux: CLOEXEC, ALLOW_SEALING, HUGETLB (with a page size in bits 26-31
+     * only then), NOEXEC_SEAL and EXEC (not both); a name of at most 249 bytes
+     * (MFD_NAME_MAX_LEN): longer is EINVAL, not cut (LTP memfd_create02). */
+    unsigned huge = (flags >> 26) & 0x3f;
+    if (flags & ~(0x1fu | (0x3fu << 26))) return -EINVAL;
+    if (huge && !(flags & 4)) return -EINVAL;
+    if ((flags & 0x18) == 0x18) return -EINVAL;
+    if (flags & 4) return -EINVAL;   /* hugetlb memfd: not here yet (no hugetlbfs memfd) */
+    char kname[251];
+    long nl = strncpy_from_user(kname, uname, sizeof(kname));
+    if (nl < 0) return -EFAULT;
+    if (nl > 249) return -EINVAL;
     /* Create an anonymous tmpfs file backed by ramfs */
     /* Use ramfs to allocate an inode; return an fd */
     vfs_inode_t *in = ramfs_create_anon();
@@ -451,6 +460,9 @@ static long sys_memfd_create(const char *uname, unsigned int flags)
     vfs_file_t *f = kmalloc(sizeof(*f));
     if (!f) { in->iops->evict(in); return -ENOMEM; }
     memset(f, 0, sizeof(*f));
+    in->memfd   = 1;
+    /* without MFD_ALLOW_SEALING the memfd is sealed against seals (Linux) */
+    in->seals   = (flags & 2) ? ((flags & 8) ? 0x20 /* F_SEAL_EXEC */ : 0) : 0x0001 /* F_SEAL_SEAL */;
     f->inode    = in;
     f->flags    = O_RDWR;
     f->refcount = 0;   /* fd_alloc takes the +1; close() frees */

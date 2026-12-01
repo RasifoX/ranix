@@ -578,6 +578,13 @@ static long mmap_file(process_t *p, uint64_t va, size_t len, int prot, int flags
 	 * the io_uring rings, carry no access mode */
 	int ro_shared = (flags & MAP_SHARED) && f->path[0] == '/' && (f->flags & 3) == O_RDONLY;
 	if (ro_shared && (prot & PROT_WRITE)) { r = -EACCES; goto out; }
+	/* a memfd sealed against writes: no writable shared mapping (Linux EPERM) */
+	if ((flags & MAP_SHARED) && (prot & PROT_WRITE) && (f->inode->seals & 0x18 /* WRITE, FUTURE_WRITE */)) {
+		r = -EPERM; goto out;
+	}
+	/* and a read-only one cannot be made writable later (Linux clears
+	 * VM_MAYWRITE: mprotect is refused; LTP memfd_create01) */
+	if ((flags & MAP_SHARED) && (f->inode->seals & 0x18)) ro_shared = 1;
 	/* an active swap area: stores through the mapping would reach its blocks */
 	if (f->inode->swapfile && (flags & MAP_SHARED) && (prot & PROT_WRITE)) { r = -ETXTBSY; goto out; }
 

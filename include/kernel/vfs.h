@@ -241,6 +241,8 @@ typedef struct vfs_inode {
     uint32_t     no_cache;  /* 1: VFS must not cache children of this dir */
     uint32_t     cached;    /* 1: owned by dentry tree or pipe; 0: free when last fd closes */
     uint32_t     priv_static; /* 1: priv borrows static/caller-owned data — do not kfree it */
+    uint32_t     seals;     /* memfd: F_SEAL_* (fcntl F_ADD_SEALS); 0 elsewhere */
+    uint8_t      memfd;     /* made by memfd_create: sealable */
     uint32_t     swapfile;  /* an active swap area (Linux S_SWAPFILE): swap writes its blocks
                              * itself, so writes, truncate and fallocate get ETXTBSY */
     uint32_t     exec_files; /* running images read from it as they are touched (kernel/elf.c,
@@ -449,6 +451,8 @@ void       vfs_file_put(vfs_file_t *f);
 int        vfs_flock_try(vfs_file_t *f, int cmd);   /* cmd: 1=LOCK_SH 2=LOCK_EX */
 void       vfs_flock_release(vfs_file_t *f);
 int        vfs_fsize_check(vfs_inode_t *in, off_t pos, size_t *len);   /* RLIMIT_FSIZE */
+int        vfs_seal_write(vfs_inode_t *in, uint64_t pos, size_t len);   /* memfd seals: 0 or -EPERM */
+int        vfs_seal_resize(vfs_inode_t *in, uint64_t len);              /* memfd seals: 0 or -EPERM */
 int        vfs_real_path(const char *path, char *out);   /* links resolved; PATH_MAX out */
 /* The group a new inode in a directory (mode dmode, group dgid) gets, as Linux's
  * inode_init_owner + mode_strip_sgid; *mode may gain S_ISGID (a directory in a

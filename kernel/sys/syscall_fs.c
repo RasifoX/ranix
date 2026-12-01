@@ -446,6 +446,10 @@ static long sys_ftruncate(int fd, off_t len)
 		size_t one = 1;
 		if (vfs_fsize_check(in, len - 1, &one)) { fput(f); return -EFBIG; }
 	}
+	if (!busy && (f->flags & 3) != O_RDONLY && S_ISREG(in->mode) && vfs_seal_resize(in, (uint64_t)len)) {
+		fput(f);
+		return -EPERM;   /* a memfd sealed against it */
+	}
 	if (!busy && (f->flags & 3) != O_RDONLY && !S_ISDIR(in->mode) && in->iops && in->iops->truncate) {
 		uint64_t was = in->size;
 		r = in->iops->truncate(in, len);
@@ -793,6 +797,28 @@ static int fcntl_cmd_generic(int cmd, int *old32)
 	return cmd;
 }
 
+/* memfd seals, as Linux's memfd_fcntl: a memfd only (EINVAL elsewhere); adding
+ * needs the file open for writing (EPERM) and no F_SEAL_SEAL yet (EPERM), and
+ * F_SEAL_WRITE none of it mapped shared and writable (EBUSY). */
+#define F_SEAL_SEAL_  0x0001
+#define F_SEAL_ALL_   0x003f   /* SEAL, SHRINK, GROW, WRITE, FUTURE_WRITE, EXEC */
+static long fcntl_seals(process_t *p, int fd, int cmd, unsigned long arg)
+{
+	vfs_file_t *f = fget(p->fds, fd);
+	if (!f) return -EBADF;
+	vfs_inode_t *in = f->inode;
+	long r;
+	if (!in || !in->memfd) r = -EINVAL;
+	else if (cmd == F_GET_SEALS) r = (long)__atomic_load_n(&in->seals, __ATOMIC_ACQUIRE);
+	else if (arg & ~(unsigned long)F_SEAL_ALL_) r = -EINVAL;
+	else if ((f->flags & 3) == O_RDONLY) r = -EPERM;
+	else if (in->seals & F_SEAL_SEAL_) r = -EPERM;
+	else if ((arg & 0x0008 /* F_SEAL_WRITE */) && vm_file_shared_writable(in)) r = -EBUSY;
+	else { __atomic_or_fetch(&in->seals, (uint32_t)arg, __ATOMIC_ACQ_REL); r = 0; }
+	fput(f);
+	return r;
+}
+
 static long sys_fcntl(int fd, int cmd, uint64_t arg)
 {
 	process_t  *p = task_current();
@@ -873,9 +899,7 @@ static long sys_fcntl(int fd, int cmd, uint64_t arg)
 		fput(f);
 		return r;
 	}
-	/* Not here, and saying so: a success that does nothing would let a caller
-	 * believe that a memfd is sealed. */
-	case F_ADD_SEALS: case F_GET_SEALS:
+	case F_ADD_SEALS: case F_GET_SEALS: return fcntl_seals(p, fd, cmd, arg);
 	default: return fd_get_raw(p->fds, fd) ? -22 : -9;
 	}
 }
