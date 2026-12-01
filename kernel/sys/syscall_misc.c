@@ -1140,10 +1140,13 @@ static long sys_splice(int fd_in, off_t *off_in, int fd_out, off_t *off_out,
 #undef SPLICE_MODED
 	int pin  = fi && fi->inode && S_ISFIFO(fi->inode->mode);
 	int pout = fo && fo->inode && S_ISFIFO(fo->inode->mode);
+	/* as Linux, not into a file opened O_APPEND: splice writes at a position
+	 * (LTP splice03 wanted EINVAL, Ranix wrote) */
+	int append = fo && !pout && (fo->flags & O_APPEND);
 	if (fi) fput(fi);
 	if (fo) fput(fo);
 	if (bad) return -EBADF;
-	if (!pin && !pout) return -EINVAL;
+	if ((!pin && !pout) || append) return -EINVAL;
 	if ((pin && off_in) || (pout && off_out)) return -ESPIPE;
 	if (off_in  && copy_from_user(&oin,  off_in,  sizeof(oin))  != 0) return -EFAULT;
 	if (off_out && copy_from_user(&oout, off_out, sizeof(oout)) != 0) return -EFAULT;

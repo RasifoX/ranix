@@ -51,6 +51,14 @@ int main(void)
 		if (put <= 0 || put >= (long)sizeof huge) FAIL("vmsplice of 256 KB into an empty pipe: %ld", put);
 		close(c[0]); close(c[1]);
 	}
+	{   /* splice into an O_APPEND file is EINVAL, as Linux */
+		int c[2], af = open("/tmp/rx-splice-append", O_CREAT | O_WRONLY | O_APPEND, 0600);
+		if (af < 0 || pipe(c) || write(c[1], "abc", 3) != 3) FAIL("setup for the O_APPEND splice");
+		long sr = splice(c[0], NULL, af, NULL, 3, 0);
+		int se = errno;
+		close(af); close(c[0]); close(c[1]); unlink("/tmp/rx-splice-append");
+		if (sr != -1 || se != EINVAL) FAIL("splice into an O_APPEND file: %ld errno %d, want EINVAL", sr, se);
+	}
 	static char big[4096];
 	while (vmsplice(a[1], &(struct iovec){ big, sizeof big }, 1, SPLICE_F_NONBLOCK) > 0)
 		;
