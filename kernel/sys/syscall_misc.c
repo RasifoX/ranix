@@ -2011,7 +2011,8 @@ static long sys_prctl(int option, uint64_t arg2, uint64_t arg3, uint64_t arg4, u
 		if (arg2 != 1 || arg3 || arg4 || arg5) return -EINVAL;
 		p->no_new_privs = 1;
 		return 0;
-	case 39: /* PR_GET_NO_NEW_PRIVS */
+	case 39: /* PR_GET_NO_NEW_PRIVS: no arguments, as Linux (LTP prctl02) */
+		if (arg2 || arg3 || arg4 || arg5) return -EINVAL;
 		return p->no_new_privs;
 	case 1:  /* PR_SET_PDEATHSIG */
 		if (arg2 > 64) return -EINVAL;
