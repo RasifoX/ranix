@@ -16,6 +16,7 @@
 #define O_DIRECTORY 0x10000
 #define O_NOFOLLOW  0x20000
 #define O_CLOEXEC   0x80000
+#define O_TMPFILE_FLAG 0x800000   /* Linux's __O_TMPFILE on mips */
 
 /* fcntl numbers mips gives its own (kernel/sys/syscall_fs.c turns them into the
  * generic ones): the lock commands with 64-bit offsets are 33-35, as musl uses

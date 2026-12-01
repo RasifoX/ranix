@@ -207,6 +207,22 @@ static int tmpfs_create_locked(vfs_inode_t *dir, const char *name, mode_t mode)
 	return 0;
 }
 
+/* O_TMPFILE: the file without a directory entry; the VFS orphans it once it is
+ * open (it goes at the last close) unless linkat gives it a name */
+static int tmpfs_tmpfile_locked(vfs_inode_t *dir, mode_t mode, vfs_inode_t **out)
+{
+	vfs_inode_t *in = tmpfs_inode_alloc(dir->i_sb, dir, mode | S_IFREG);
+	if (!in) return -ENOSPC;
+	pagefile_t *pf = pagefile_new(&sb_limit, dir->i_sb);
+	if (!pf) { sb_uncharge_inode(dir->i_sb); kfree(in); return -ENOMEM; }
+	in->priv = pf;
+	in->fops = &tmpfs_fops;
+	in->iops = &tmpfs_iops;
+	in->nlink = 0;
+	*out = in;
+	return 0;
+}
+
 static int tmpfs_mknod_locked(vfs_inode_t *dir, const char *name, mode_t mode, dev_t dev)
 {
 	if (name_too_long(name)) return -ENAMETOOLONG;
@@ -408,12 +424,14 @@ static int tmpfs_link_locked(vfs_inode_t *dir, const char *name, vfs_inode_t *ta
 {
 	if (name_too_long(name)) return -ENAMETOOLONG;
 	if (S_ISDIR(target->mode)) return -EISDIR;
-	if (!target->nlink || target->deferred_unlink) return -ENOENT;   /* no name left to add to */
+	/* no name left to add to, unless it is an O_TMPFILE file made to be named */
+	if ((!target->nlink || target->deferred_unlink) && !target->linkable) return -ENOENT;
 	tmpfs_dir_t *rd = dir->priv;
 	if (!rd) return -1;
 	for (tmpfs_entry_t *e = rd->entries; e; e = e->next)
 		if (strcmp(e->name, name) == 0) return -EEXIST;
 	if (!dir_new_entry(rd, name, target)) return -ENOMEM;
+	if (target->linkable && !target->nlink) vfs_inode_unorphan(target);   /* named now: it stays */
 	target->nlink++;
 	return 0;
 }
@@ -460,6 +478,7 @@ DIR_LOCKED(tmpfs_readdir, (vfs_inode_t *d, uint32_t i, vfs_dirent_t *o), (d, i, 
 DIR_LOCKED(tmpfs_rename, (vfs_inode_t *od, const char *on, vfs_inode_t *nd, const char *nn), (od, on, nd, nn))
 DIR_LOCKED(tmpfs_symlink, (vfs_inode_t *d, const char *n, const char *t), (d, n, t))
 DIR_LOCKED(tmpfs_link, (vfs_inode_t *d, const char *n, vfs_inode_t *t), (d, n, t))
+DIR_LOCKED(tmpfs_tmpfile, (vfs_inode_t *d, mode_t m, vfs_inode_t **o), (d, m, o))
 
 static vfs_iops_t tmpfs_iops = {
 	.lookup   = tmpfs_lookup,
@@ -474,6 +493,7 @@ static vfs_iops_t tmpfs_iops = {
 	.symlink  = tmpfs_symlink,
 	.truncate = tmpfs_truncate,
 	.link     = tmpfs_link,
+	.tmpfile  = tmpfs_tmpfile,
 	.statfs   = tmpfs_statfs,
 	.evict    = tmpfs_evict,
 };

@@ -424,6 +424,17 @@ void vfs_inode_orphan(vfs_inode_t *in)
 	grave_advance();
 }
 
+/* An O_TMPFILE file got its first name (linkat): it is no orphan any more and
+ * stays when its last file closes. Only while a file holds it, so it is not in
+ * the grave yet. Called with the filesystem's directory lock held, as orphan is. */
+void vfs_inode_unorphan(vfs_inode_t *in)
+{
+	uint64_t f = spin_lock_irq(&grave_lock);
+	if (!in->in_grave) in->deferred_unlink = 0;
+	in->linkable = 0;
+	spin_unlock_irq(&grave_lock, f);
+}
+
 static void dentry_retire(vfs_dentry_t *d)
 {
 	uint64_t f = spin_lock_irq(&grave_lock);
@@ -1381,7 +1392,13 @@ static int walk_fdlink(walk_t *w, vfs_dentry_t *child, const char *end)
 	spin_unlock_irq(&vfs_lock, w->f);
 	vfs_file_t *f = lin->iops->link_file(lin);
 	int r = 0;
-	if (f && !*rest && !(f->path[0] == '/' && f->opened_root == w->proc_root)) {
+	if (f && !*rest && f->inode && f->inode->linkable) {
+		/* an O_TMPFILE file has no name to walk: the link is the file itself,
+		 * so linkat(AT_SYMLINK_FOLLOW) can name it (Linux); the filesystem
+		 * keeps the inode (cached), the walk only borrows it */
+		in = f->inode;
+		r = 1;
+	} else if (f && !*rest && !(f->path[0] == '/' && f->opened_root == w->proc_root)) {
 		in = f->inode ? inode_snapshot(f->inode) : NULL;
 		r = in ? 1 : -1;
 	}
@@ -2987,6 +3004,104 @@ static void file_set_path(vfs_file_t *f, const char *path, const char *rp)
 	}
 }
 
+/* O_TMPFILE: a file with no name in d's filesystem, as Linux's vfs_tmpfile:
+ * write and search on the directory, the mode as create gives it; a filesystem
+ * without the operation says EOPNOTSUPP. Without O_EXCL linkat may name it. */
+/* O_TMPFILE is its bit with O_DIRECTORY, never O_CREAT, and for writing, as
+ * Linux's build_open_flags */
+static int tmpfile_flags_ok(int flags)
+{
+	return (flags & (O_TMPFILE_FLAG | O_DIRECTORY | O_CREAT)) == (O_TMPFILE_FLAG | O_DIRECTORY) &&
+	       ((flags & 3) == 1 || (flags & 3) == 2);
+}
+
+static int open_tmpfile(vfs_dentry_t *d, uid_t uid, gid_t gid, mode_t umask, mode_t mode,
+                        int *flags, vfs_inode_t **out)
+{
+	if (!d || !d->inode) return -ENOENT;
+	vfs_inode_t *dir = d->inode;
+	if (!S_ISDIR(dir->mode)) return -ENOTDIR;
+	if (vfs_dentry_readonly(d)) return -EROFS;
+	int pr = vfs_check_perm(dir, MAY_WRITE | MAY_EXEC, uid, gid);
+	if (pr) return pr;
+	if (dir_dead(dir)) return -ENOENT;
+	if (!dir->iops || !dir->iops->tmpfile) return -EOPNOTSUPP;
+	int tr = dir->iops->tmpfile(dir, prepare_mode(dir, mode, umask), out);
+	if (tr) return tr;
+	(*out)->linkable = !(*flags & O_EXCL);
+	*flags &= ~(O_TMPFILE_FLAG | O_DIRECTORY | O_EXCL);   /* a regular file from here */
+	return 0;
+}
+
+/* An O_TMPFILE file's f->path: the directory, "#" and its number, as Linux
+ * names one in /proc/self/fd ("/tmp/#123 (deleted)", without the suffix) */
+static void file_set_tmpfile_path(vfs_file_t *f, const char *dir, uint64_t ino)
+{
+	char *tp = kmalloc_buf(PATH_MAX);
+	size_t pl = strlen(dir);
+	if (tp && pl + 24 < PATH_MAX) {
+		char num[21];
+		int n = 0;
+		do { num[n++] = (char)('0' + ino % 10); ino /= 10; } while (ino);
+		memcpy(tp, dir, pl);
+		if (pl > 1 && tp[pl - 1] == '/') pl--;
+		tp[pl++] = '/';
+		tp[pl++] = '#';
+		while (n) tp[pl++] = num[--n];
+		tp[pl] = 0;
+		file_set_path(f, tp, NULL);
+	}
+	if (tp) kfree(tp);
+}
+
+/* The open file for inode, put in fds: the last part of every open (a found
+ * file, a created one, an O_PATH link, an O_TMPFILE file). */
+static int open_install(fd_table_t *fds, vfs_dentry_t *d, vfs_inode_t *inode, int flags,
+                        unsigned long mflags, int opath, int tmpfile, const char *path,
+                        const char *rp, walk_mnts_t *msp)
+{
+	vfs_file_t *f = kmalloc(sizeof(*f));
+	if (!f) return -ENOMEM;
+	memset(f, 0, sizeof(*f));
+	f->inode    = inode;
+	f->flags    = flags & ~O_CLOEXEC; /* cloexec is per-fd, stored in fd_table */
+	f->mnt_flags = mflags | (d && vfs_dentry_readonly(d) ? MS_RDONLY : 0);
+	f->refcount = 0; /* incremented by fd_alloc */
+	f->bdev     = d ? dentry_bdev_get(d) : NULL;
+	f->sdev     = d ? dentry_sdev(d) : 0;
+	f->mnt      = d ? dentry_mount_hold(d) : NULL;
+	if (tmpfile) file_set_tmpfile_path(f, path, inode->ino);
+	else file_set_path(f, path, rp);
+	if (d && S_ISDIR(inode->mode)) f->at = dirpos_new(d, msp);
+	f->opened_root = msp->start;
+
+	/* held from here; only an open that may block for good (FIFO, device) leaves the walk */
+	atomic_fetch_add32((volatile uint32_t *)&inode->open_refs, 1);
+	if (tmpfile) vfs_inode_orphan(inode);   /* nameless: it goes with its last file, a failed open below included */
+	if (open_write_refused(inode, flags, opath)) { vfs_inode_drop_open(inode); file_free(f); return -ETXTBSY; }
+	if (!S_ISREG(inode->mode) && !S_ISDIR(inode->mode)) vfs_walk_done(task_current());
+	{ int lb = open_lease_break(inode, flags, opath); if (lb) { open_fail(inode, f); return lb; } }
+
+	int orc = (!opath && inode->fops && inode->fops->open) ? inode->fops->open(inode, f, flags) : 0;
+	if (orc != 0) {
+		vfs_inode_drop_open(inode);
+		file_free(f);
+		return orc;
+	}
+
+	if (!opath && (flags & 3)) open_count_writer(inode, f);
+	int fd = fd_alloc(fds, f);
+	if (fd < 0) {
+		/* open ran, so its state (a pty pair, a fifo end) needs close */
+		if (!opath && inode->fops && inode->fops->close) inode->fops->close(f);
+		open_fail(inode, f);
+		return fd;
+	}
+	if (flags & O_CLOEXEC) BM_SET(fds->cloexec, fd);
+	if (!opath) notify_file(f, IN_OPEN);
+	return fd;
+}
+
 static int vfs_open_fds_rp(fd_table_t *fds, uid_t uid, gid_t gid, mode_t umask,
                            const char *path, int flags, mode_t mode, char *rp)
 {
@@ -2995,8 +3110,11 @@ static int vfs_open_fds_rp(fd_table_t *fds, uid_t uid, gid_t gid, mode_t umask,
 	int raced = 0;
 	/* O_PATH names a file and opens nothing: the other flags do not apply */
 	int opath = (flags & O_PATH) != 0;
+	int tmpfile = (flags & O_TMPFILE_FLAG) != 0;   /* the path names the directory */
+	if (tmpfile && !tmpfile_flags_ok(flags)) return -EINVAL;
+	if (tmpfile) opath = 0;
 	if (opath) flags &= O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
-	vfs_inode_t *as_link = opath_link(path, flags);
+	vfs_inode_t *as_link = tmpfile ? NULL : opath_link(path, flags);
 again:;
 	/* the one walk gives the mount's flags too (a missing name: those of the
 	 * directory it would be made in) */
@@ -3015,6 +3133,11 @@ again:;
 			if (vfs_dentry_is_volatile(d)) vfs_inode_free(d->inode);
 			return -EROFS;
 		}
+	}
+	if (tmpfile) {
+		int tr = open_tmpfile(d, uid, gid, umask, mode, &flags, &inode);
+		if (tr) return tr;
+		goto make_file;
 	}
 
 	if (!d) {
@@ -3067,46 +3190,8 @@ again:;
 checked:
 
 	{ int rf = open_refused(inode, flags, mflags, opath); if (rf) return rf; }
-make_file:;
-
-	vfs_file_t *f = kmalloc(sizeof(*f));
-	if (!f) return -ENOMEM;
-	memset(f, 0, sizeof(*f));
-	f->inode    = inode;
-	f->flags    = flags & ~O_CLOEXEC; /* cloexec is per-fd, stored in fd_table */
-	f->mnt_flags = mflags | (d && vfs_dentry_readonly(d) ? MS_RDONLY : 0);
-	f->refcount = 0; /* incremented by fd_alloc */
-	f->bdev     = d ? dentry_bdev_get(d) : NULL;
-	f->sdev     = d ? dentry_sdev(d) : 0;
-	f->mnt      = d ? dentry_mount_hold(d) : NULL;
-	file_set_path(f, path, rp);
-	if (d && S_ISDIR(inode->mode)) f->at = dirpos_new(d, &ms);
-	f->opened_root = ms.start;
-
-	/* held from here; only an open that may block for good (FIFO, device) leaves the walk */
-	atomic_fetch_add32((volatile uint32_t *)&inode->open_refs, 1);
-	if (open_write_refused(inode, flags, opath)) { vfs_inode_drop_open(inode); file_free(f); return -ETXTBSY; }
-	if (!S_ISREG(inode->mode) && !S_ISDIR(inode->mode)) vfs_walk_done(task_current());
-	{ int lb = open_lease_break(inode, flags, opath); if (lb) { open_fail(inode, f); return lb; } }
-
-	int orc = (!opath && inode->fops && inode->fops->open) ? inode->fops->open(inode, f, flags) : 0;
-	if (orc != 0) {
-		vfs_inode_drop_open(inode);
-		file_free(f);
-		return orc;
-	}
-
-	if (!opath && (flags & 3)) open_count_writer(inode, f);
-	int fd = fd_alloc(fds, f);
-	if (fd < 0) {
-		/* open ran, so its state (a pty pair, a fifo end) needs close */
-		if (!opath && inode->fops && inode->fops->close) inode->fops->close(f);
-		open_fail(inode, f);
-		return fd;
-	}
-	if (flags & O_CLOEXEC) BM_SET(fds->cloexec, fd);
-	if (!opath) notify_file(f, IN_OPEN);
-	return fd;
+make_file:
+	return open_install(fds, d, inode, flags, mflags, opath, tmpfile, path, rp, &ms);
 }
 
 /* ── File leases: fcntl F_SETLEASE ──
@@ -3881,11 +3966,21 @@ int vfs_inode_getattr(vfs_inode_t *in, vfs_stat_t *out)
 		out->size  = in->size;
 		out->rdev  = in->rdev;
 	}
+	if (in->deferred_unlink && !S_ISDIR(out->mode) && !in->nlink) out->unlinked = 1;
 	if (!out->blocks_known && S_ISREG(out->mode) && in->fops && in->fops->alloc_bytes) {
 		out->blocks = (in->fops->alloc_bytes(in) + 511) / 512;
 		out->blocks_known = 1;
 	}
 	return rc;
+}
+
+/* st_nlink: what the filesystem said; 0 for a file with no name left (Linux
+ * reports 0 for a file open after its last unlink, and for O_TMPFILE); a
+ * filesystem that leaves nlink unset reads as 1 */
+uint32_t vfs_stat_nlink(const vfs_stat_t *vs)
+{
+	if (vs->unlinked) return 0;
+	return vs->nlink ? vs->nlink : 1;
 }
 
 uint64_t vfs_stat_blocks(const vfs_stat_t *vs)
@@ -4314,6 +4409,16 @@ int vfs_lchmod(const char *path, mode_t mode)
  * what link(2) without AT_SYMLINK_FOLLOW names. *put: the inode is a lookup's
  * uncached copy, for the caller to free. */
 static int vfs_link_inode(vfs_inode_t *old_in, vfs_dentry_t *old_mnt, const char *newpath);
+
+/* linkat(fd, "", ..., AT_EMPTY_PATH) of an O_TMPFILE file: the file itself */
+int vfs_link_file(vfs_file_t *f, const char *newpath)
+{
+	if (!f || !f->inode) return -EBADF;
+	if (vfs_path_mnt_flags(newpath) & MS_RDONLY) return -EROFS;
+	if (!f->inode->linkable) return -ENOENT;
+	return vfs_link_inode(f->inode, NULL, newpath);
+}
+
 static vfs_inode_t *link_source_nofollow(const char *oldpath, vfs_dentry_t **mnt, int *put)
 {
 	*put = 0;
@@ -4360,6 +4465,7 @@ int vfs_link(const char *oldpath, const char *newpath, int follow)
 
 static int vfs_link_inode(vfs_inode_t *old_in, vfs_dentry_t *old_mnt, const char *newpath)
 {
+	if (old_in->nlink == 0 && old_in->deferred_unlink && !old_in->linkable) return -ENOENT;
 	if (old_in->iops == &snapshot_iops) return -EXDEV;   /* a copy, not the file */
 
 	const char *new_name;
@@ -4375,8 +4481,12 @@ static int vfs_link_inode(vfs_inode_t *old_in, vfs_dentry_t *old_mnt, const char
 	int pr = may_change(nd->inode);
 	if (pr) return pr;
 	/* The new name's mount would decide the flags for the old inode: a link out
-	 * of a read-only tree would turn it writable. */
-	if (old_mnt != dentry_mnt_root(nd)) return -EXDEV;
+	 * of a read-only tree would turn it writable. An O_TMPFILE file has no mount
+	 * of its own name to compare (it came through /proc/self/fd): the same
+	 * filesystem is the rule for it. */
+	if (old_in->linkable) {
+		if (!old_in->i_sb || old_in->i_sb != nd->inode->i_sb) return -EXDEV;
+	} else if (old_mnt != dentry_mnt_root(nd)) return -EXDEV;
 
 	if (dir_dead(nd->inode)) return -ENOENT;
 	return nd->inode->iops->link(nd->inode, new_name, old_in);

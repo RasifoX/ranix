@@ -676,6 +676,20 @@ static long sys_linkat(int od, const char *o, int nd, const char *n, int f)
 	if (!kn) { kfree(ko); return -ENOMEM; }
 	long ret;
 	int r;
+	char first = 0;
+	if ((f & AT_EMPTY_PATH) && copy_from_user(&first, o, 1) == 0 && first == 0) {
+		/* the fd itself (Linux: CAP_DAC_READ_SEARCH); for an O_TMPFILE file
+		 * that is how it gets a name, having none to resolve */
+		vfs_file_t *fl = fget_raw(task_current()->fds, od);
+		if (fl && fl->inode && fl->inode->linkable) {
+			ret = !capable_task(task_current(), CAP_DAC_READ_SEARCH) ? -ENOENT
+			    : (r = resolve_path(kn, nd, n)) ? r : vfs_link_file(fl, kn);
+			fput(fl);
+			kfree(ko); kfree(kn);
+			return ret;
+		}
+		if (fl) fput(fl);
+	}
 	if ((r = resolve_path(ko, od, o)) || (r = resolve_path(kn, nd, n)))
 		ret = r;
 	else {
@@ -1141,7 +1155,7 @@ static long sys_fstat(int fd, linux_stat_t *st)
 	ks.st_mode    = vs.mode;
 	ks.st_ino     = vs.ino;
 	ks.st_size    = (int64_t)vs.size;
-	ks.st_nlink   = vs.nlink ? vs.nlink : 1;
+	ks.st_nlink   = vfs_stat_nlink(&vs);
 	ks.st_uid     = vs.uid;
 	ks.st_gid     = vs.gid;
 	ks.st_blksize = 4096;

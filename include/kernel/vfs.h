@@ -61,6 +61,9 @@
 #ifndef O_DIRECTORY
 #define O_DIRECTORY 0x4000
 #endif
+#ifndef O_TMPFILE_FLAG
+#define O_TMPFILE_FLAG 0x400000   /* Linux's __O_TMPFILE (020000000); O_TMPFILE is it | O_DIRECTORY */
+#endif
 #ifndef O_NOFOLLOW
 #define O_NOFOLLOW  0x8000
 #endif
@@ -132,6 +135,7 @@ typedef struct {
     uint32_t sdev;           /* the filesystem it is on (minor of major 0), set by the VFS; 0 unknown */
     uint64_t blocks;         /* 512-byte units the file holds, when blocks_known */
     uint8_t  blocks_known;   /* else st_blocks is derived from the size (vfs_stat_blocks) */
+    uint8_t  unlinked;       /* no name left (open after unlink, O_TMPFILE): st_nlink is 0 */
 } vfs_stat_t;
 
 /* ── filesystem statistics (statfs) ──────────────────────── */
@@ -160,6 +164,8 @@ typedef struct {
     int               (*symlink)(struct vfs_inode *dir, const char *name, const char *target);
     int               (*truncate)(struct vfs_inode *inode, off_t len);
     int               (*link)(struct vfs_inode *dir, const char *name, struct vfs_inode *target);
+    /* O_TMPFILE: a regular file with no name (nlink 0) on dir's filesystem; none: EOPNOTSUPP */
+    int               (*tmpfile)(struct vfs_inode *dir, mode_t mode, struct vfs_inode **out);
     int               (*statfs)(struct vfs_inode *inode, vfs_statfs_t *out);
     void              (*evict)(struct vfs_inode *inode); /* free a deferred-unlink inode at last close */
     int               (*setattr)(struct vfs_inode *in, const struct vfs_iattr *a);  /* NULL: in-core edit only */
@@ -245,6 +251,7 @@ typedef struct vfs_inode {
     uint32_t     refcount;
     uint32_t     open_refs;       /* live open file descriptions referencing this inode */
     uint32_t     deferred_unlink; /* no name left; evict once out of every file and walk */
+    uint8_t      linkable;  /* an O_TMPFILE file opened without O_EXCL: linkat may give it a name (Linux I_LINKABLE) */
     uint32_t     no_cache;  /* 1: VFS must not cache children of this dir */
     uint32_t     cached;    /* 1: owned by dentry tree or pipe; 0: free when last fd closes */
     uint32_t     priv_static; /* 1: priv borrows static/caller-owned data — do not kfree it */
@@ -496,9 +503,12 @@ int        vfs_kernel_install(const char *path, const void *data, size_t len);
 int        vfs_symlink(const char *target, const char *linkpath);
 
 int        vfs_stat(const char *path, vfs_stat_t *out);
+int        vfs_link_file(vfs_file_t *f, const char *newpath);   /* AT_EMPTY_PATH of an O_TMPFILE file */
+void       vfs_inode_unorphan(vfs_inode_t *in);                  /* an O_TMPFILE file named */
 int        vfs_fsync_inode(vfs_inode_t *in);                       /* fsync(2)'s write-back of one file */
 int        vfs_inode_getattr(vfs_inode_t *in, vfs_stat_t *out);   /* zeroed, then the filesystem's stat (or the inode's fields) */
 uint64_t   vfs_stat_blocks(const vfs_stat_t *vs);                 /* st_blocks */
+uint32_t   vfs_stat_nlink(const vfs_stat_t *vs);                  /* st_nlink */
 int        vfs_lstat(const char *path, vfs_stat_t *out);
 uint32_t vfs_path_sdev(const char *path);   /* st_dev minor of the filesystem path is on */
 int        vfs_readdir(const char *path, uint32_t idx, vfs_dirent_t *out);

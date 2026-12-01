@@ -2201,7 +2201,7 @@ fill:;
 	memset(&sx, 0, sizeof(sx));
 	sx.stx_mask       = 0x7FF;
 	sx.stx_blksize    = 4096;
-	sx.stx_nlink      = ks.nlink;
+	sx.stx_nlink      = vfs_stat_nlink(&ks);
 	sx.stx_uid        = ks.uid;
 	sx.stx_gid        = ks.gid;
 	sx.stx_mode       = (uint16_t)ks.mode;
