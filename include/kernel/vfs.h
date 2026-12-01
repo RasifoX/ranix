@@ -130,6 +130,8 @@ typedef struct {
     int64_t  atime, mtime, ctime;
     uint32_t atime_nsec, mtime_nsec, ctime_nsec;
     uint32_t sdev;           /* the filesystem it is on (minor of major 0), set by the VFS; 0 unknown */
+    uint64_t blocks;         /* 512-byte units the file holds, when blocks_known */
+    uint8_t  blocks_known;   /* else st_blocks is derived from the size (vfs_stat_blocks) */
 } vfs_stat_t;
 
 /* ── filesystem statistics (statfs) ──────────────────────── */
@@ -204,6 +206,7 @@ typedef struct {
     void    (*poll_gens)(struct vfs_file *file, uint64_t *in_gen, uint64_t *out_gen);
     int     (*punch_hole)(struct vfs_inode *in, uint64_t off, uint64_t len);   /* fallocate PUNCH_HOLE */
     off_t   (*seek_data)(struct vfs_inode *in, off_t off, int hole);   /* SEEK_DATA (0) / SEEK_HOLE (1); none: the whole file is data */
+    uint64_t (*alloc_bytes)(struct vfs_inode *in);   /* bytes of storage the file holds (st_blocks); none: its size */
     uint64_t (*mmap)(struct vfs_file *file, off_t off); /* returns physical address */
     int      mmap_keep_pages; /* kernel owns the pages: unmap must not free them */
     int mmap_wc;      /* map write-combining: a framebuffer */
@@ -493,6 +496,8 @@ int        vfs_kernel_install(const char *path, const void *data, size_t len);
 int        vfs_symlink(const char *target, const char *linkpath);
 
 int        vfs_stat(const char *path, vfs_stat_t *out);
+int        vfs_inode_getattr(vfs_inode_t *in, vfs_stat_t *out);   /* zeroed, then the filesystem's stat (or the inode's fields) */
+uint64_t   vfs_stat_blocks(const vfs_stat_t *vs);                 /* st_blocks */
 int        vfs_lstat(const char *path, vfs_stat_t *out);
 uint32_t vfs_path_sdev(const char *path);   /* st_dev minor of the filesystem path is on */
 int        vfs_readdir(const char *path, uint32_t idx, vfs_dirent_t *out);

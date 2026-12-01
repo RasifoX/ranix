@@ -1338,20 +1338,26 @@ static int snapshot_setattr(vfs_inode_t *in, const vfs_iattr_t *a)
 	(void)in; (void)a;
 	return -1;
 }
-static vfs_iops_t snapshot_iops = { .setattr = snapshot_setattr };
+/* the copy answers stat with all the file said, its storage too (st_blocks),
+ * not only what fits in the inode's fields */
+static int snapshot_stat(vfs_inode_t *in, vfs_stat_t *out)
+{
+	memcpy(out, in->priv, sizeof(*out));
+	return 0;
+}
+static vfs_iops_t snapshot_iops = { .setattr = snapshot_setattr, .stat = snapshot_stat };
 
 static vfs_inode_t *inode_snapshot(vfs_inode_t *src)
 {
-	vfs_stat_t st = {0};
-	if (src->iops && src->iops->stat) {
-		if (src->iops->stat(src, &st)) return NULL;
-	} else {
-		st.ino = src->ino; st.mode = src->mode; st.nlink = src->nlink;
-		st.uid = src->uid; st.gid = src->gid; st.size = src->size; st.rdev = src->rdev;
-	}
+	vfs_stat_t st;
+	if (vfs_inode_getattr(src, &st)) return NULL;
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
+	vfs_stat_t *keep = kmalloc(sizeof(*keep));
+	if (!keep) { kfree(in); return NULL; }
+	memcpy(keep, &st, sizeof(*keep));
+	in->priv = keep;   /* freed with the inode (vfs_inode_free) */
 	in->ino = st.ino; in->mode = st.mode; in->nlink = st.nlink;
 	in->uid = st.uid; in->gid = st.gid; in->size = st.size; in->rdev = st.rdev;
 	in->atime = src->atime; in->mtime = src->mtime; in->ctime = src->ctime;
@@ -3835,15 +3841,14 @@ int vfs_symlink(const char *target, const char *linkpath)
 	return 0;
 }
 
-int vfs_stat(const char *path, vfs_stat_t *out)
+/* One inode's attributes: what its filesystem says, else the inode's own
+ * fields, plus the storage a regular file holds when its filesystem knows it
+ * (tmpfs: the pages present, so a sparse or punched file shows fewer blocks
+ * than its size, as on Linux). stat, lstat, fstat and statx all come here. */
+int vfs_inode_getattr(vfs_inode_t *in, vfs_stat_t *out)
 {
-	vfs_dentry_t *d = vfs_dentry_resolve(path);
-	if (!d) return -1;
-	/* For volatile (no_cache) nodes d is the task's slot, which the next resolve
-	 * reuses: operate solely on the inode. */
-	vfs_inode_t *in = d->inode;
-	if (!in) return -1;
-	int rc;
+	memset(out, 0, sizeof(*out));
+	int rc = 0;
 	if (in->iops && in->iops->stat) {
 		rc = in->iops->stat(in, out);
 	} else {
@@ -3854,8 +3859,28 @@ int vfs_stat(const char *path, vfs_stat_t *out)
 		out->gid   = in->gid;
 		out->size  = in->size;
 		out->rdev  = in->rdev;
-		rc = 0;
 	}
+	if (!out->blocks_known && S_ISREG(out->mode) && in->fops && in->fops->alloc_bytes) {
+		out->blocks = (in->fops->alloc_bytes(in) + 511) / 512;
+		out->blocks_known = 1;
+	}
+	return rc;
+}
+
+uint64_t vfs_stat_blocks(const vfs_stat_t *vs)
+{
+	return vs->blocks_known ? vs->blocks : (vs->size + 511) / 512;
+}
+
+int vfs_stat(const char *path, vfs_stat_t *out)
+{
+	vfs_dentry_t *d = vfs_dentry_resolve(path);
+	if (!d) return -1;
+	/* For volatile (no_cache) nodes d is the task's slot, which the next resolve
+	 * reuses: operate solely on the inode. */
+	vfs_inode_t *in = d->inode;
+	if (!in) return -1;
+	int rc = vfs_inode_getattr(in, out);
 	out->sdev = dentry_sdev(d);
 	if (!in->cached) vfs_inode_free(in);
 	return rc;
@@ -3901,13 +3926,7 @@ int vfs_lstat(const char *path, vfs_stat_t *out)
 	if (!pin->cached) vfs_inode_free(pin);
 	if (!in) return -1;
 
-	int rc = 0;
-	if (in->iops && in->iops->stat) {
-		rc = in->iops->stat(in, out);
-	} else {
-		out->ino = in->ino; out->mode = in->mode; out->nlink = in->nlink;
-		out->uid = in->uid; out->gid = in->gid; out->size = in->size; out->rdev = in->rdev;
-	}
+	int rc = vfs_inode_getattr(in, out);
 	/* a symlink is on its directory's filesystem; anything else may be a mount
 	 * point, whose stat is the mounted root's */
 	out->sdev = S_ISLNK(out->mode) ? psdev : vfs_path_sdev(path);

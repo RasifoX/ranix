@@ -28,6 +28,7 @@ ssize_t  pagefile_write(vfs_file_t *f, const void *buf, size_t len);
 uint64_t pagefile_mmap(vfs_file_t *f, off_t off);
 int      pagefile_punch(vfs_inode_t *in, uint64_t off, uint64_t len);   /* fallocate PUNCH_HOLE */
 off_t    pagefile_seek_data(vfs_inode_t *in, off_t off, int hole);      /* lseek SEEK_DATA/SEEK_HOLE */
+uint64_t pagefile_alloc_bytes(vfs_inode_t *in);                         /* st_blocks */
 uint64_t pagefile_mmap_page(vfs_file_t *f, off_t off, int shared_write);   /* the fault path's */
 int      pagefile_open(vfs_inode_t *inode, vfs_file_t *file, int flags);
 int      pagefile_truncate(vfs_inode_t *inode, off_t len);

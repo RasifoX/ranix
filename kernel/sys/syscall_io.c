@@ -1124,20 +1124,8 @@ static long sys_fstat(int fd, linux_stat_t *st)
 	linux_stat_t ks;
 	memset(&ks, 0, sizeof(ks));
 
-	vfs_stat_t vs = {0};
-	if (f->inode->iops && f->inode->iops->stat) {
-		f->inode->iops->stat(f->inode, &vs);
-	} else {
-		/* Same fallback as vfs_stat, or procfs reports mode 0 through fstat
-		 * and programs that check S_ISREG refuse the file. */
-		vs.ino   = f->inode->ino;
-		vs.mode  = f->inode->mode;
-		vs.nlink = f->inode->nlink;
-		vs.uid   = f->inode->uid;
-		vs.gid   = f->inode->gid;
-		vs.size  = f->inode->size;
-		vs.rdev  = f->inode->rdev;
-	}
+	vfs_stat_t vs;
+	vfs_inode_getattr(f->inode, &vs);   /* as stat: procfs needs its mode through fstat too */
 
 	uint32_t f_sdev = f->sdev;
 	fput(f);
@@ -1153,7 +1141,7 @@ static long sys_fstat(int fd, linux_stat_t *st)
 	ks.st_uid     = vs.uid;
 	ks.st_gid     = vs.gid;
 	ks.st_blksize = 4096;
-	ks.st_blocks  = (vs.size + 511) / 512;
+	ks.st_blocks  = vfs_stat_blocks(&vs);
 	return copy_to_user(st, &ks, sizeof(ks)) ? -14 : 0;
 }
 

@@ -348,6 +348,13 @@ uint64_t pagefile_mmap_page(vfs_file_t *f, off_t off, int shared_write)
  * and the whole pages among them go back (a mapped one is zeroed in place, as
  * truncate does); the size stays. Ranix could not punch a hole on tmpfs or a
  * memfd (EOPNOTSUPP: LTP memfd_create01). */
+/* st_blocks: the data pages the file holds */
+uint64_t pagefile_alloc_bytes(vfs_inode_t *in)
+{
+	pagefile_t *pf = in->priv;
+	return pf ? __atomic_load_n(&pf->data_bytes, __ATOMIC_RELAXED) : 0;
+}
+
 #define PF_NONE (~0ULL)
 
 /* The first page index at or past start that holds a page (want 1) or none

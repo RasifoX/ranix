@@ -243,7 +243,7 @@ static void fill_linux_stat(linux_stat_t *st, const vfs_stat_t *vs)
 	st->st_uid     = vs->uid;
 	st->st_gid     = vs->gid;
 	st->st_blksize = 4096;
-	st->st_blocks  = (vs->size + 511) / 512;
+	st->st_blocks  = vfs_stat_blocks(vs);
 	st->st_rdev    = vs->rdev;
 	st->st_atime_sec = vs->atime; st->st_atime_nsec = vs->atime_nsec;
 	st->st_mtime_sec = vs->mtime; st->st_mtime_nsec = vs->mtime_nsec;

@@ -2169,11 +2169,7 @@ static long sys_statx(int dirfd, const char *path, int flags, unsigned int mask,
 			process_t *p = task_current();
 			vfs_file_t *f = (p && p->fds) ? fd_get_raw(p->fds, dirfd) : NULL;
 			if (!f || !f->inode) return -EBADF;
-			memset(&ks, 0, sizeof(ks));
-			ks.ino = f->inode->ino; ks.mode = f->inode->mode;
-			ks.uid = f->inode->uid; ks.gid = f->inode->gid;
-			ks.size = (uint64_t)f->inode->size; ks.nlink = f->inode->nlink;
-			ks.rdev = f->inode->rdev;
+			vfs_inode_getattr(f->inode, &ks);   /* as fstat: the filesystem's times too */
 			ks.sdev = f->sdev;
 			goto fill;
 		}
@@ -2198,7 +2194,7 @@ fill:;
 	sx.stx_mode       = (uint16_t)ks.mode;
 	sx.stx_ino        = ks.ino;
 	sx.stx_size       = (uint64_t)ks.size;
-	sx.stx_blocks     = (ks.size + 511) / 512;
+	sx.stx_blocks     = vfs_stat_blocks(&ks);
 	sx.stx_dev_major  = 0;
 	sx.stx_dev_minor  = ks.sdev ? ks.sdev : 1;
 	sx.stx_rdev_major = (uint32_t)(ks.rdev >> 8);
