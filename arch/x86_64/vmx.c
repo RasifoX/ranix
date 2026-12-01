@@ -1111,6 +1111,14 @@ int vmx_vcpu_run(kvm_vcpu_t *v)
 			run->exit_reason = KVM_EXIT_INTR;
 			return -EINTR;
 		}
+		/* The host's tick asked for the CPU (host_wants_cpu sent us out here,
+		 * the VMCS put away): give it, as Linux's vcpu_run does with
+		 * cond_resched. The kernel is not preemptible, and a guest that kept
+		 * running only came back through userspace on an exit for it: a busy
+		 * guest's vcpu held its CPU for seconds, and a task queued there
+		 * starved (a spinning test got 3 s of CPU in 20 s on Casper while the
+		 * suite ran, and a SIGKILL sent to it waited 17 s to land). */
+		cond_resched();
 		if (v->apic && !vcpu_ready(v)) continue;
 		if (v->prefault != NO_PREFAULT) {
 			uint64_t gpa = v->prefault;
