@@ -331,21 +331,30 @@ static void real_time(int64_t *sec, int64_t *nsec);
  * process that maps the page, so it is keyed by the page (mm NULL, physical
  * address), as Linux keys it by inode and offset. Anything else, and every
  * FUTEX_PRIVATE_FLAG futex, belongs to this address space alone. */
-static void futex_key(process_t *self, int op, uint32_t *uaddr, void **mm, uint32_t **key)
+/* 0, or as Linux's get_futex_key: -EINVAL for a word not 4-aligned, -EFAULT
+ * for one outside user space, and for a shared futex (no FUTEX_PRIVATE_FLAG)
+ * a word that cannot be read: unmapped, PROT_NONE, past a truncated file.
+ * The key fell back to the bare address there and the call went on (LTP
+ * futex_wake05: FUTEX_WAKE on such words succeeded). A private futex is its
+ * address and is not read. */
+static int futex_key(process_t *self, int op, uint32_t *uaddr, void **mm, uint32_t **key)
 {
 	*mm = self->vm;
 	*key = uaddr;
-	if ((op & FUTEX_PRIVATE_FLAG) || !uaddr || !self->vm) return;
+	if ((uintptr_t)uaddr & 3) return -EINVAL;
+	if (!access_ok(uaddr, sizeof(uint32_t))) return -EFAULT;
+	if ((op & FUTEX_PRIVATE_FLAG) || !self->vm) return 0;
+	uint32_t cur;
+	if (copy_from_user(&cur, uaddr, sizeof(cur)) != 0) return -EFAULT;   /* faults the page in */
 	uint64_t va = (uint64_t)uaddr;
 	vma_t *v = self->vm->vmas;
 	while (v && !(va >= v->vaddr && va < v->vaddr + v->size)) v = v->next;
-	if (!v || !(v->flags & VMA_SHARED)) return;
-	uint32_t cur;
-	if (copy_from_user(&cur, uaddr, sizeof(cur)) != 0) return;   /* faults the page in */
+	if (!v || !(v->flags & VMA_SHARED)) return 0;
 	uint64_t pa = arch_vm_get_paddr(self->vm->root, va);   /* a huge page's comes with the offset */
-	if (!pa) return;
+	if (!pa) return 0;
 	*mm = NULL;
 	*key = (uint32_t *)((pa & ~(uint64_t)(PAGE_SIZE - 1)) | (va & (PAGE_SIZE - 1)));
+	return 0;
 }
 
 /* Tick value for the deadline sweep to wake a timed futex waiter at the ns
@@ -509,9 +518,12 @@ static long sys_futex(uint32_t *uaddr, int op, uint32_t val,
 	process_t *self = task_current();
 	void *mm, *mm2 = NULL;
 	uint32_t *key, *key2 = NULL;
-	futex_key(self, op, uaddr, &mm, &key);
-	if (cmd == FUTEX_WAKE_OP || cmd == FUTEX_REQUEUE || cmd == 4 /* FUTEX_CMP_REQUEUE */)
-		futex_key(self, op, uaddr2, &mm2, &key2);
+	int kr = futex_key(self, op, uaddr, &mm, &key);
+	if (kr) return kr;
+	if (cmd == FUTEX_WAKE_OP || cmd == FUTEX_REQUEUE || cmd == 4 /* FUTEX_CMP_REQUEUE */) {
+		kr = futex_key(self, op, uaddr2, &mm2, &key2);
+		if (kr) return kr;
+	}
 
 	if (cmd == FUTEX_WAIT || cmd == 9 /* FUTEX_WAIT_BITSET */)
 		return futex_wait(self, mm, key, uaddr, op, cmd, val, timeout);
@@ -563,7 +575,7 @@ void futex_wake_addr(uint32_t *uaddr)
 	process_t *self = task_current();
 	void *mm = self ? self->vm : NULL;
 	uint32_t *key = uaddr;
-	if (self) futex_key(self, 0, uaddr, &mm, &key);
+	if (self) (void)futex_key(self, 0, uaddr, &mm, &key);   /* best effort at exit */
 	uint64_t f = spin_lock_irq(&futex_lock);
 	futex_do_wake(mm, key, 0x7fffffff, NULL, NULL, 0);
 	spin_unlock_irq(&futex_lock, f);
@@ -605,7 +617,7 @@ static void robust_handle_futex(process_t *self, void *mm, uint32_t *uaddr, uint
 		if (check == new) break;
 	}
 	uint32_t *key = uaddr;
-	futex_key(self, 0, uaddr, &mm, &key);
+	(void)futex_key(self, 0, uaddr, &mm, &key);   /* the word was just read: it is there */
 	uint64_t f = spin_lock_irq(&futex_lock);
 	futex_do_wake(mm, key, 1, NULL, NULL, 0);
 	spin_unlock_irq(&futex_lock, f);
