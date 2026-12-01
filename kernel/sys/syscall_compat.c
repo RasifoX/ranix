@@ -178,10 +178,16 @@ static long sys_flistxattr(int fd, char *ulist, size_t size)
 	return r;
 }
 
+/* As Linux: a negative pid is EINVAL, an unknown one ESRCH; SCHED_FIFO has no
+ * slice (0), every other policy the default one */
 static long sys_sched_rr_get_interval(pid_t pid, int64_t *uts)
 {
-	(void)pid;
-	int64_t ts[2] = { 0, 100000000 };   /* the default slice */
+	if (pid < 0) return -EINVAL;
+	process_t *p = pid ? proc_get_user(pid) : task_current();
+	if (!p) return -ESRCH;
+	int fifo = p->sched_policy == SCHED_FIFO;
+	if (pid) proc_put(p);
+	int64_t ts[2] = { 0, fifo ? 0 : 100000000 };
 	return copy_to_user(uts, ts, sizeof(ts)) == 0 ? 0 : -14;
 }
 

@@ -1518,11 +1518,24 @@ static long sys_pidfd_send_signal(int pidfd, int sig, void *info, unsigned int f
  * of SCHED_NORMAL ones. */
 struct ranix_sched_param { int sched_priority; };
 
+static int policy_rt(int policy) { return policy == SCHED_FIFO || policy == SCHED_RR; }
+static int policy_known(int policy)
+{
+	return policy == SCHED_NORMAL || policy_rt(policy) || policy == SCHED_BATCH || policy == SCHED_IDLE;
+}
+
+/* As Linux's sched_setscheduler: BATCH and IDLE are normal policies (priority
+ * 0, no privilege; Ranix runs them as NORMAL), SCHED_RESET_ON_FORK may be or'ed
+ * in, a negative pid or no param is EINVAL; leaving IDLE or dropping the reset
+ * flag takes CAP_SYS_NICE (Ranix has no RLIMIT_NICE). A real-time policy needs
+ * CAP_SYS_NICE: a real-time spinner starves every normal task on its CPU. */
 static long sys_sched_setscheduler(pid_t pid, int policy, const void *uparam)
 {
-	if (policy != SCHED_NORMAL && policy != SCHED_FIFO && policy != SCHED_RR) return -EINVAL;
-	/* a real-time spinner starves every normal task on its CPU */
-	if (policy != SCHED_NORMAL && !capable_task(task_current(), CAP_SYS_NICE)) return -1;
+	if (pid < 0 || !uparam) return -EINVAL;
+	int reset = (policy & SCHED_RESET_ON_FORK) != 0;
+	policy &= ~SCHED_RESET_ON_FORK;
+	if (!policy_known(policy)) return -EINVAL;
+	if (policy_rt(policy) && !capable_task(task_current(), CAP_SYS_NICE)) return -1;
 	process_t *p = pid ? proc_get_user(pid) : task_current();
 	if (!p) return -ESRCH;
 	if (pid && !task_may_control(p, CAP_SYS_NICE)) { proc_put(p); return -1; } /* EPERM */
@@ -1534,16 +1547,22 @@ static long sys_sched_setscheduler(pid_t pid, int policy, const void *uparam)
 		else prio = sp.sched_priority;
 	}
 	if (ret == 0) {
-		if (policy == SCHED_NORMAL) { if (prio != 0) ret = -22; }
+		if (!policy_rt(policy)) { if (prio != 0) ret = -22; }
 		else if (prio < 1 || prio > 99) ret = -22;
 	}
-	if (ret == 0) { p->sched_policy = policy; p->rt_priority = prio; }
+	/* dropping the flag is a privilege, as Linux: an unprivileged task may
+	 * not let its children escape a reset it was given */
+	if (ret == 0 && p->sched_reset_on_fork && !reset && !capable_task(task_current(), CAP_SYS_NICE)) ret = -1;
+	/* and so is leaving SCHED_IDLE (Linux: can_nice) */
+	if (ret == 0 && p->sched_policy == SCHED_IDLE && policy != SCHED_IDLE && !capable_task(task_current(), CAP_SYS_NICE)) ret = -1;
+	if (ret == 0) { p->sched_policy = policy; p->rt_priority = prio; p->sched_reset_on_fork = (uint8_t)reset; }
 	if (pid) proc_put(p);
 	return ret;
 }
 
 static long sys_sched_setparam(pid_t pid, const void *uparam)
 {
+	if (pid < 0 || !uparam) return -EINVAL;
 	process_t *p = pid ? proc_get_user(pid) : task_current();
 	if (!p) return -ESRCH;
 	if (pid && !task_may_control(p, CAP_SYS_NICE)) { proc_put(p); return -1; } /* EPERM */
@@ -1551,7 +1570,7 @@ static long sys_sched_setparam(pid_t pid, const void *uparam)
 	struct ranix_sched_param sp;
 	if (!uparam) ret = -14;
 	else if (copy_from_user(&sp, uparam, sizeof(sp)) != 0) ret = -14;
-	else if (p->sched_policy == SCHED_NORMAL) { if (sp.sched_priority != 0) ret = -22; }
+	else if (!policy_rt(p->sched_policy)) { if (sp.sched_priority != 0) ret = -22; }
 	else if (sp.sched_priority < 1 || sp.sched_priority > 99) ret = -22;
 	else if (sp.sched_priority > p->rt_priority && !capable_task(task_current(), CAP_SYS_NICE)) ret = -1;
 	if (ret == 0) p->rt_priority = sp.sched_priority;
@@ -1561,8 +1580,9 @@ static long sys_sched_setparam(pid_t pid, const void *uparam)
 
 static long sys_sched_getscheduler(pid_t pid)
 {
+	if (pid < 0) return -EINVAL;
 	process_t *p = pid ? proc_get_user(pid) : task_current();
-	long r = p ? (long)p->sched_policy : -3;
+	long r = p ? (long)p->sched_policy | (p->sched_reset_on_fork ? SCHED_RESET_ON_FORK : 0) : -3;
 	if (pid) proc_put(p);
 	return r;
 }
@@ -1587,6 +1607,7 @@ static long sys_sched_getattr(pid_t pid, void *uattr, unsigned int usize, unsign
 	memset(&a, 0, sizeof(a));
 	a.size     = usize < sizeof(a) ? usize : (uint32_t)sizeof(a);
 	a.policy   = (uint32_t)p->sched_policy;
+	a.flags    = p->sched_reset_on_fork ? 1 : 0;   /* SCHED_FLAG_RESET_ON_FORK */
 	a.nice     = p->nice;
 	a.priority = (uint32_t)p->rt_priority;
 	if (pid) proc_put(p);
@@ -1604,17 +1625,20 @@ static long sys_sched_setattr(pid_t pid, const void *uattr, unsigned int flags)
 	if (sz < 48 || sz > 4096) return -E2BIG;   /* as Linux */
 	if (copy_from_user(&a, uattr, sz < sizeof(a) ? sz : sizeof(a))) return -EFAULT;
 	int policy = (int)a.policy;
-	if (policy == 3 || policy == 5) policy = SCHED_NORMAL;      /* BATCH, IDLE */
-	if (policy != SCHED_NORMAL && policy != SCHED_FIFO && policy != SCHED_RR) return -EINVAL;
-	if (policy == SCHED_NORMAL) {
+	if (pid < 0) return -EINVAL;
+	if (a.flags & ~1ULL) return -EINVAL;   /* only SCHED_FLAG_RESET_ON_FORK here */
+	if (!policy_known(policy)) return -EINVAL;
+	if (!policy_rt(policy)) {   /* NORMAL, BATCH, IDLE: a nice, no priority */
 		if (a.priority) return -EINVAL;
-		long r = sys_sched_setscheduler(pid, SCHED_NORMAL, NULL);
-		if (r) return r;
 		process_t *p = pid ? proc_get_user(pid) : task_current();
 		if (!p) return -ESRCH;
+		long r = 0;
 		int nice = a.nice < -20 ? -20 : a.nice > 19 ? 19 : a.nice;
-		if (nice < p->nice && !capable_task(task_current(), CAP_SYS_NICE)) r = -1;
-		else p->nice = nice;
+		if (pid && !task_may_control(p, CAP_SYS_NICE)) r = -1;
+		else if (nice < p->nice && !capable_task(task_current(), CAP_SYS_NICE)) r = -1;
+		else if (p->sched_reset_on_fork && !(a.flags & 1) && !capable_task(task_current(), CAP_SYS_NICE)) r = -1;
+		else if (p->sched_policy == SCHED_IDLE && policy != SCHED_IDLE && !capable_task(task_current(), CAP_SYS_NICE)) r = -1;
+		else { p->sched_policy = policy; p->rt_priority = 0; p->nice = nice; p->sched_reset_on_fork = (uint8_t)(a.flags & 1); }
 		if (pid) proc_put(p);
 		return r;
 	}
@@ -1627,7 +1651,7 @@ static long sys_sched_setattr(pid_t pid, const void *uattr, unsigned int flags)
 	if (!capable_task(task_current(), CAP_SYS_NICE)) r = -1;
 	else if (pid && !task_may_control(p, CAP_SYS_NICE)) r = -1;
 	else if (sp.sched_priority < 1 || sp.sched_priority > 99) r = -22;
-	else { p->sched_policy = policy; p->rt_priority = sp.sched_priority; }
+	else { p->sched_policy = policy; p->rt_priority = sp.sched_priority; p->sched_reset_on_fork = (uint8_t)(a.flags & 1); }
 	if (pid) proc_put(p);
 	return r;
 }
@@ -1680,6 +1704,7 @@ static long sys_process_mrelease(int pidfd, unsigned int flags)
 
 static long sys_sched_getparam(pid_t pid, void *uparam)
 {
+	if (pid < 0 || !uparam) return -EINVAL;
 	process_t *p = pid ? proc_get_user(pid) : task_current();
 	if (!p) return -ESRCH;
 	struct ranix_sched_param sp = { p->rt_priority };
@@ -1690,15 +1715,15 @@ static long sys_sched_getparam(pid_t pid, void *uparam)
 
 static long sys_sched_get_priority_max(int policy)
 {
-	if (policy == SCHED_FIFO || policy == SCHED_RR) return 99;
-	if (policy == SCHED_NORMAL) return 0;
+	if (policy_rt(policy)) return 99;
+	if (policy_known(policy) || policy == SCHED_DEADLINE) return 0;
 	return -EINVAL;
 }
 
 static long sys_sched_get_priority_min(int policy)
 {
-	if (policy == SCHED_FIFO || policy == SCHED_RR) return 1;
-	if (policy == SCHED_NORMAL) return 0;
+	if (policy_rt(policy)) return 1;
+	if (policy_known(policy) || policy == SCHED_DEADLINE) return 0;
 	return -EINVAL;
 }
 

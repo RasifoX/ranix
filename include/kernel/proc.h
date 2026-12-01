@@ -25,6 +25,10 @@
 
 /* scheduling policies (sched_setscheduler) */
 #define SCHED_NORMAL  0
+#define SCHED_BATCH   3
+#define SCHED_IDLE    5
+#define SCHED_DEADLINE 6
+#define SCHED_RESET_ON_FORK 0x40000000
 #define SCHED_FIFO    1
 #define SCHED_RR      2
 
@@ -147,7 +151,8 @@ typedef struct process {
 	int             oom_score_adj; /* -1000 (never) .. 1000, /proc/PID/oom_score_adj; inherited */
 	int             uname_linux;   /* uname says "Linux": Linux-only programs (Java checks os.name); inherited, kept on exec */
 	struct cpumask *cpu_affinity;  /* sched_setaffinity mask; NULL = all CPUs */
-	int             sched_policy;  /* SCHED_NORMAL/FIFO/RR */
+	int             sched_policy;  /* SCHED_NORMAL/FIFO/RR/BATCH/IDLE (BATCH and IDLE run as NORMAL) */
+	uint8_t         sched_reset_on_fork;   /* SCHED_RESET_ON_FORK: children start normal, nice >= 0 */
 	int             rt_priority;   /* 1..99 for FIFO/RR, 0 for NORMAL */
 	int             seccomp_mode;  /* 0 off, 1 strict, 2 filter */
 	struct seccomp_filter *seccomp_filter;  /* newest filter of the chain; holds a reference */

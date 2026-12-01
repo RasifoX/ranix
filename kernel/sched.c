@@ -537,7 +537,7 @@ static void sched_fork_share(process_t *child, process_t *parent)
 	child->preempted     = 1;
 }
 
-static inline int is_rt(const process_t *p) { return p->sched_policy != SCHED_NORMAL; }
+static inline int is_rt(const process_t *p) { return p->sched_policy == SCHED_FIFO || p->sched_policy == SCHED_RR; }
 
 /* Per-CPU runqueue helpers — caller must hold sched_lock */
 

@@ -787,11 +787,34 @@ static void reap_dead_threads(void)
 pid_t proc_clone_thread_ex(uint64_t newsp, uint64_t tls, uint32_t *ctid, uint32_t *ptid, uint32_t *set_tid,
                            int as_process, int share_fs);
 
+/* A new task (process or thread) runs as its creator does: nice, policy and
+ * real-time priority, as Linux's sched_fork. With SCHED_RESET_ON_FORK it starts
+ * as a normal task instead: a real-time one at nice 0, any other with its nice
+ * raised to 0 if it was below; the flag is not passed on. Ranix started
+ * every child at nice 0 and SCHED_NORMAL, so "nice make"
+ * ran its compilers unniced. */
+static void sched_fork(process_t *child, const process_t *parent)
+{
+	child->nice         = parent->nice;
+	child->sched_policy = parent->sched_policy;
+	child->rt_priority  = parent->rt_priority;
+	if (parent->sched_reset_on_fork) {
+		if (child->sched_policy == SCHED_FIFO || child->sched_policy == SCHED_RR) {
+			child->sched_policy = SCHED_NORMAL;   /* and nice 0, whatever it was */
+			child->rt_priority  = 0;
+			child->nice         = 0;
+		} else if (child->nice < 0) {
+			child->nice = 0;
+		}
+	}
+}
+
 /* Who a new task is and what it may do, the same for fork and for a new thread:
  * one place, so the two paths cannot drift apart again (a thread once started
  * with unset, i.e. infinite, limits). */
 void copy_creds(process_t *child, const process_t *parent)
 {
+	sched_fork(child, parent);   /* how it is scheduled, too */
 	child->uid  = parent->uid;  child->euid = parent->euid; child->suid = parent->suid;
 	child->gid  = parent->gid;  child->egid = parent->egid; child->sgid = parent->sgid;
 	child->ngroups = parent->ngroups;
