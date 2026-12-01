@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/kout.h>
 /* ── SysV IPC: shared memory + semaphores ─────────────────── */
 
 typedef int32_t key_t;
@@ -1013,110 +1014,288 @@ uint64_t sysvipc_limit(const char *name)
 /* ── POSIX Message Queues ─────────────────────────────────── */
 
 #define MQ_MAX      CONFIG_MQ_MAX
-#define MQ_MSG_MAX  CONFIG_MQ_MSG_MAX
-#define MQ_MSGSIZE  CONFIG_MQ_MSGSIZE
+#define MQ_PRIO_MAX_   32768
+#define MQ_DFL_MSG     10            /* /proc/sys/fs/mqueue/msg_default */
+#define MQ_DFL_SIZE    8192          /* msgsize_default */
+#define MQ_MSG_LIMIT   10            /* msg_max: more needs CAP_SYS_RESOURCE */
+#define MQ_SIZE_LIMIT  8192          /* msgsize_max */
+#define MQ_HARD_MSG    65536
+#define MQ_HARD_SIZE   (16 * 1024 * 1024)
+#define SI_MESGQ_      (-3)
+#define NOTIFY_COOKIE_ 32
 
-typedef struct {
-    char    buf[MQ_MSGSIZE];
-    size_t  len;
+/* POSIX message queues, as Linux's ipc/mqueue.c: each queue has its own
+ * maxmsg and msgsize (from mq_open's attr), messages come out highest
+ * priority first and in order within one, send and receive take an absolute
+ * CLOCK_REALTIME timeout, mq_notify registers one process to hear of a
+ * message arriving in an empty queue (a signal, nothing, or for SIGEV_THREAD
+ * a cookie on the caller's netlink socket, as glibc and musl expect), and
+ * mq_unlink removes the name at once while the queue lives on for the
+ * descriptors still open. The earlier table kept 32 messages of 512 bytes per
+ * queue, ignored priority, timeouts and attr, had no mq_notify, and left an
+ * unlinked name findable (LTP mq_notify01-03, mq_open01, mq_timedsend01,
+ * mq_timedreceive01, mq_unlink01). */
+typedef struct mq_msg {
+    struct mq_msg *next;
+    size_t   len;
     uint32_t prio;
+    char     data[];
 } mq_msg_t;
 
 typedef struct {
-    char      name[64];
-    int       valid;
-    int       flags;
-    mq_msg_t  msgs[MQ_MSG_MAX];
-    int       head, tail, count;
-    process_t *send_waiter;
-    process_t *recv_waiter;
-    int       refs;
-    ipc_namespace_t *ipc_ns;  /* owning IPC namespace */
+    char      name[256];
+    int       valid;            /* named: mq_open finds it */
+    int       used;             /* the slot holds a queue (named or still open) */
+    long      maxmsg, msgsize, curmsgs;
+    mq_msg_t *msgs;             /* highest priority first, FIFO within one */
+    wait_queue_t rd_wait, wr_wait;
+    int       rd_waiting;       /* receivers asleep: a message goes to them, no notification */
+    int       refs;             /* open descriptions */
+    ipc_namespace_t *ipc_ns;
     uid_t     uid;
     gid_t     gid;
     int       mode;
+    /* mq_notify */
+    pid_t     notify_owner;     /* tgid; 0: none */
+    int       notify_how, notify_sig;
+    uint64_t  notify_value;
+    uid_t     notify_uid;
+    socket_t *notify_sock;      /* SIGEV_THREAD: the caller's netlink socket */
+    uint8_t   notify_cookie[NOTIFY_COOKIE_];
 } mq_t;
 
 static mq_t mq_table[MQ_MAX];
 static spinlock_t mq_lock = SPINLOCK_INIT;
 
 typedef struct { long mq_flags, mq_maxmsg, mq_msgsize, mq_curmsgs; } mq_attr_t;
+typedef struct { int64_t sec, nsec; } mq_ts_t;
 
-static ssize_t mqfd_read(vfs_file_t *file, void *buf, size_t len)
+static vfs_fops_t mq_fops;
+
+/* under mq_lock: a queue nobody names or holds gives its messages back */
+static void mq_release_locked(mq_t *mq, mq_msg_t **freeq)
 {
-    /* mqd_t is an fd backed by this; receive = pop highest-priority msg */
-    mq_t *mq = (mq_t *)file->inode->priv;
-    while (1) {
-        uint64_t f = spin_lock_irq(&mq_lock);
-        if (mq->count > 0) {
-            /* highest priority, oldest-first within a priority */
-            int best = mq->head, bestk = 0;
-            for (int i = 0; i < mq->count; i++) {
-                int slot = (mq->head + i) % MQ_MSG_MAX;
-                if (mq->msgs[slot].prio > mq->msgs[best].prio) { best = slot; bestk = i; }
-            }
-            /* Copy out and remove the slot entirely under the lock, so two
-             * concurrent readers can't pop the same message (count underflow)
-             * and a re-used slot can't tear the copy. Shift the head..best run
-             * forward by one and advance head to drop the chosen entry. */
-            char tmp[MQ_MSGSIZE];
-            size_t copy = mq->msgs[best].len < len ? mq->msgs[best].len : len;
-            __builtin_memcpy(tmp, mq->msgs[best].buf, copy);
-            for (int j = bestk; j >= 1; j--)
-                mq->msgs[(mq->head + j) % MQ_MSG_MAX] = mq->msgs[(mq->head + j - 1) % MQ_MSG_MAX];
-            mq->head = (mq->head + 1) % MQ_MSG_MAX;
-            mq->count--;
-            if (mq->send_waiter) {
-                task_wake_no_resched(mq->send_waiter);
-                mq->send_waiter = NULL;
-            }
-            spin_unlock_irq(&mq_lock, f);
-            if (copy_fop_to_user(buf, tmp, copy) != 0) return -EFAULT;
-            return (ssize_t)copy;
-        }
-        if (file->flags & O_NONBLOCK) { spin_unlock_irq(&mq_lock, f); return -EAGAIN; }
-        mq->recv_waiter = task_current();
-        task_sleep_unlock(&mq_lock, f);
-        if (task_has_actionable_signal()) {
-            f = spin_lock_irq(&mq_lock);
-            if (mq->recv_waiter == task_current()) mq->recv_waiter = NULL;
-            spin_unlock_irq(&mq_lock, f);
-            return -EINTR;
-        }
-    }
+    if (mq->valid || mq->refs > 0) return;
+    mq_msg_t *m = mq->msgs;
+    while (m && m->next) m = m->next;
+    if (m) { m->next = *freeq; *freeq = mq->msgs; }
+    mq->msgs = NULL;
+    mq->curmsgs = 0;
+    mq->used = 0;
 }
 
-static ssize_t mqfd_write(vfs_file_t *file, const void *buf, size_t len)
+static void mq_free_list(mq_msg_t *m)
 {
-    if (len > MQ_MSGSIZE) return -EMSGSIZE;
-    mq_t *mq = (mq_t *)file->inode->priv;
-    char tmp[MQ_MSGSIZE];
-    if (copy_fop_from_user(tmp, buf, len) != 0) return -EFAULT;
-    while (1) {
-        uint64_t f = spin_lock_irq(&mq_lock);
-        if (mq->count < MQ_MSG_MAX) {
-            int slot = (mq->head + mq->count) % MQ_MSG_MAX;
-            __builtin_memcpy(mq->msgs[slot].buf, tmp, len);
-            mq->msgs[slot].len  = len;
-            mq->msgs[slot].prio = 0;
-            mq->count++;
-            if (mq->recv_waiter) {
-                task_wake_no_resched(mq->recv_waiter);
-                mq->recv_waiter = NULL;
-            }
-            spin_unlock_irq(&mq_lock, f);
-            return (ssize_t)len;
-        }
-        if (file->flags & O_NONBLOCK) { spin_unlock_irq(&mq_lock, f); return -EAGAIN; }
-        mq->send_waiter = task_current();
-        task_sleep_unlock(&mq_lock, f);
-        if (task_has_actionable_signal()) {
-            f = spin_lock_irq(&mq_lock);
-            if (mq->send_waiter == task_current()) mq->send_waiter = NULL;
-            spin_unlock_irq(&mq_lock, f);
-            return -EINTR;
-        }
+    while (m) { mq_msg_t *n = m->next; kfree(m); m = n; }
+}
+
+/* under mq_lock: take the registration off, handing back what must be told
+ * outside the lock (SIGEV_THREAD's socket and cookie) */
+static socket_t *mq_notify_take_locked(mq_t *mq, uint8_t *cookie)
+{
+    socket_t *s = mq->notify_how == 2 /* SIGEV_THREAD */ ? mq->notify_sock : NULL;
+    if (s) memcpy(cookie, mq->notify_cookie, NOTIFY_COOKIE_);
+    mq->notify_owner = 0;
+    mq->notify_sock = NULL;
+    return s;
+}
+
+/* outside mq_lock: tell a SIGEV_THREAD registration, the last cookie byte
+ * saying why (1 woken up, 2 removed), and drop the socket */
+static void mq_notify_post(socket_t *s, uint8_t *cookie, uint8_t why)
+{
+    if (!s) return;
+    cookie[NOTIFY_COOKIE_ - 1] = why;
+    netlink_post(s, cookie, NOTIFY_COOKIE_);
+    sock_put(s);
+}
+
+static int mq_file(int fd, vfs_file_t **out)
+{
+    vfs_file_t *f = fget(task_current()->fds, fd);
+    if (!f || !f->inode || f->inode->fops != &mq_fops) { if (f) fput(f); return -EBADF; }
+    *out = f;
+    return 0;
+}
+
+/* the timeout, an absolute CLOCK_REALTIME time, as a monotonic deadline in ns
+ * (0: none); checked whether or not it is needed, as Linux */
+static int mq_deadline(const mq_ts_t *ts, uint64_t *deadline)
+{
+    *deadline = 0;
+    if (!ts) return 0;
+    if (ts->sec < 0 || ts->nsec < 0 || ts->nsec >= 1000000000LL) return -EINVAL;
+    int64_t rs, rn, ms, mn;
+    real_time(&rs, &rn);
+    mono_time(&ms, &mn);
+    int64_t left = (ts->sec - rs) * 1000000000LL + (ts->nsec - rn);
+    uint64_t now = (uint64_t)ms * 1000000000ULL + (uint64_t)mn;
+    *deadline = left > 0 ? now + (uint64_t)left : 1;   /* 1: already past */
+    return 0;
+}
+
+static int mq_ts_in(const void *uts, int ts32, mq_ts_t *k, const mq_ts_t **out)
+{
+    *out = NULL;
+    if (!uts) return 0;
+    if (ts32) {
+        int32_t t[2];
+        if (copy_from_user(t, uts, sizeof t) != 0) return -EFAULT;
+        k->sec = t[0]; k->nsec = t[1];
+    } else if (copy_from_user(k, uts, sizeof *k) != 0) {
+        return -EFAULT;
     }
+    *out = k;
+    return 0;
+}
+
+/* sleep on q under mq_lock until woken, the deadline, or a signal:
+ * 0, -ETIMEDOUT or -EINTR; mq_lock is held again on return */
+static int mq_wait(wait_queue_t *q, uint64_t *f, uint64_t deadline)
+{
+    int64_t ms, mn;
+    mono_time(&ms, &mn);
+    uint64_t now = (uint64_t)ms * 1000000000ULL + (uint64_t)mn;
+    if (deadline && now >= deadline) return -ETIMEDOUT;
+    if (task_has_actionable_signal()) return -EINTR;
+    if (deadline) sleep_on_locked_until_ns(q, &mq_lock, *f, deadline);
+    else          sleep_on_locked(q, &mq_lock, *f);
+    *f = spin_lock_irq(&mq_lock);
+    return 0;
+}
+
+/* under mq_lock: the message goes in by priority; a notification is due when
+ * the queue was empty and nobody waits to receive */
+static void mq_insert_locked(mq_t *mq, mq_msg_t *m)
+{
+    mq_msg_t **pp = &mq->msgs;
+    while (*pp && (*pp)->prio >= m->prio) pp = &(*pp)->next;
+    m->next = *pp;
+    *pp = m;
+    mq->curmsgs++;
+}
+
+static void mq_fire(mq_t *mq, uint64_t *f)
+{
+    if (!mq->notify_owner || mq->curmsgs != 1 || mq->rd_waiting) return;
+    int how = mq->notify_how, sig = mq->notify_sig;
+    pid_t owner = mq->notify_owner;
+    uint64_t value = mq->notify_value;
+    uint8_t cookie[NOTIFY_COOKIE_];
+    socket_t *s = mq_notify_take_locked(mq, cookie);
+    spin_unlock_irq(&mq_lock, *f);
+    if (how == 0 /* SIGEV_SIGNAL */) {
+        process_t *p = proc_get(owner);
+        process_t *me = task_current();
+        if (p && p->tgid == owner)
+            task_signal_info(p, sig, SI_MESGQ_, (pid_t)me->tgid, from_kuid(current_user_ns(), me->uid), value, 0);
+        proc_put(p);
+    }
+    mq_notify_post(s, cookie, 1);
+    *f = spin_lock_irq(&mq_lock);
+}
+
+static long mq_send_k(int fd, const char *umsg, size_t len, uint32_t prio, const mq_ts_t *ts)
+{
+    if (prio >= MQ_PRIO_MAX_) return -EINVAL;
+    uint64_t deadline;
+    long r = mq_deadline(ts, &deadline);
+    if (r) return r;
+    vfs_file_t *file;
+    if ((r = mq_file(fd, &file))) return r;
+    mq_t *mq = (mq_t *)file->inode->priv;
+    if ((file->flags & 3) == O_RDONLY) { fput(file); return -EBADF; }
+    if ((long)len > mq->msgsize) { fput(file); return -EMSGSIZE; }
+    mq_msg_t *m = kmalloc(sizeof(*m) + (len ? len : 1));
+    if (!m) { fput(file); return -ENOMEM; }
+    /* the caller's memory only: copy_fop would take a kernel address too (test_uaccess) */
+    if (len && copy_from_user(m->data, umsg, len) != 0) { kfree(m); fput(file); return -EFAULT; }
+    m->len = len;
+    m->prio = prio;
+    uint64_t f = spin_lock_irq(&mq_lock);
+    while (mq->curmsgs >= mq->maxmsg) {
+        if (file->flags & O_NONBLOCK) { r = -EAGAIN; break; }
+        if ((r = mq_wait(&mq->wr_wait, &f, deadline))) break;
+    }
+    if (!r) {
+        mq_insert_locked(mq, m);
+        m = NULL;
+        wake_up(&mq->rd_wait);
+        mq_fire(mq, &f);
+    }
+    spin_unlock_irq(&mq_lock, f);
+    kfree(m);
+    if (!r) poll_notify();
+    fput(file);
+    return r;
+}
+
+static long mq_receive_k(int fd, char *umsg, size_t len, uint32_t *uprio, const mq_ts_t *ts)
+{
+    uint64_t deadline;
+    long r = mq_deadline(ts, &deadline);
+    if (r) return r;
+    vfs_file_t *file;
+    if ((r = mq_file(fd, &file))) return r;
+    mq_t *mq = (mq_t *)file->inode->priv;
+    if ((file->flags & 3) == O_WRONLY) { fput(file); return -EBADF; }
+    if ((long)len < mq->msgsize) { fput(file); return -EMSGSIZE; }
+    if (!access_ok(umsg, len)) { fput(file); return -EFAULT; }   /* before a message is taken */
+    mq_msg_t *m = NULL;
+    uint64_t f = spin_lock_irq(&mq_lock);
+    while (!mq->msgs) {
+        if (file->flags & O_NONBLOCK) { r = -EAGAIN; break; }
+        mq->rd_waiting++;
+        r = mq_wait(&mq->rd_wait, &f, deadline);
+        mq->rd_waiting--;
+        if (r) break;
+    }
+    if (!r) {
+        m = mq->msgs;
+        mq->msgs = m->next;
+        mq->curmsgs--;
+        wake_up(&mq->wr_wait);
+    }
+    spin_unlock_irq(&mq_lock, f);
+    if (m) {
+        r = (long)m->len;
+        if (copy_to_user(umsg, m->data, m->len) != 0 ||
+            (uprio && copy_to_user(uprio, &m->prio, sizeof(*uprio)) != 0))
+            r = -EFAULT;
+        kfree(m);
+        poll_notify();
+    }
+    fput(file);
+    return r;
+}
+
+/* read(2) on a queue's descriptor, as Linux's mqueue file: its status line */
+static ssize_t mqfd_read(vfs_file_t *file, void *buf, size_t len)
+{
+    mq_t *mq = (mq_t *)file->inode->priv;
+    char line[96];
+    kout_t o;
+    kout_init(&o, line, sizeof line);
+    uint64_t f = spin_lock_irq(&mq_lock);
+    int64_t v[4] = { 0, mq->notify_owner ? mq->notify_how : 0,
+                     mq->notify_owner && mq->notify_how == 0 ? mq->notify_sig : 0, mq->notify_owner };
+    for (mq_msg_t *m = mq->msgs; m; m = m->next) v[0] += (int64_t)m->len;
+    spin_unlock_irq(&mq_lock, f);
+    static const char *const key[4] = { "QSIZE:", "NOTIFY:", "SIGNO:", "NOTIFY_PID:" };
+    static const int width[4] = { 10, 5, 5, 6 };
+    for (int i = 0; i < 4; i++) {   /* "%-10ld %-5d %-5d %-6d", as Linux */
+        kout_s(&o, key[i]);
+        size_t at = o.len;
+        kout_i(&o, v[i]);
+        while (o.len - at < (size_t)width[i]) kout_c(&o, ' ');
+        kout_c(&o, i < 3 ? ' ' : '\n');
+    }
+    int n = (int)o.len;
+    if (file->pos >= n) return 0;
+    size_t c = (size_t)(n - file->pos) < len ? (size_t)(n - file->pos) : len;
+    if (copy_fop_to_user(buf, line + file->pos, c) != 0) return -EFAULT;
+    file->pos += (off_t)c;
+    return (ssize_t)c;
 }
 
 static int mqfd_poll(vfs_file_t *file)
@@ -1124,174 +1303,272 @@ static int mqfd_poll(vfs_file_t *file)
     mq_t *mq = (mq_t *)file->inode->priv;
     int r = 0;
     uint64_t f = spin_lock_irq(&mq_lock);
-    if (mq->count > 0)           r |= POLLIN;
-    if (mq->count < MQ_MSG_MAX)  r |= POLLOUT;
+    if (mq->curmsgs > 0)          r |= POLLIN;
+    if (mq->curmsgs < mq->maxmsg) r |= POLLOUT;
     spin_unlock_irq(&mq_lock, f);
     return r;
 }
 
+/* the last close of a description: the owner's registration goes with it */
 static int mqfd_close(vfs_file_t *file)
 {
     mq_t *mq = (mq_t *)file->inode->priv;
+    mq_msg_t *freeq = NULL;
+    uint8_t cookie[NOTIFY_COOKIE_];
+    socket_t *s = NULL;
     uint64_t f = spin_lock_irq(&mq_lock);
+    if (mq->notify_owner && mq->notify_owner == task_current()->tgid)
+        s = mq_notify_take_locked(mq, cookie);
     mq->refs--;
+    mq_release_locked(mq, &freeq);
     spin_unlock_irq(&mq_lock, f);
-    file->inode->priv = NULL;   /* mq is refcounted/pool-managed; vfs_close frees inode + file */
+    mq_notify_post(s, cookie, 2);
+    mq_free_list(freeq);
+    file->inode->priv = NULL;
     return 0;
 }
 
 static vfs_fops_t mq_fops = {
     .read  = mqfd_read,
-    .write = mqfd_write,
     .poll  = mqfd_poll,
     .close = mqfd_close,
 };
 
 static void mq_drop_ref(mq_t *mq)
 {
+    mq_msg_t *freeq = NULL;
     uint64_t f = spin_lock_irq(&mq_lock);
     mq->refs--;
+    mq_release_locked(mq, &freeq);
     spin_unlock_irq(&mq_lock, f);
+    mq_free_list(freeq);
 }
 
-static long sys_mq_open(const char *uname, int oflag, mode_t mode, mq_attr_t *attr)
+/* mq_open's attr, as Linux: both sizes positive, within msg_max/msgsize_max
+ * unless CAP_SYS_RESOURCE, and the hard limits always. 0 or -EINVAL. */
+static int mq_attr_ok(const mq_attr_t *a)
 {
-    (void)attr;
-    char kname[64];
-    if (strncpy_from_user(kname, uname, sizeof(kname)) < 0) return -EFAULT;
+    if (a->mq_maxmsg <= 0 || a->mq_msgsize <= 0) return -EINVAL;
+    int cap = capable_task(task_current(), CAP_SYS_RESOURCE);
+    if (a->mq_maxmsg > (cap ? MQ_HARD_MSG : MQ_MSG_LIMIT)) return -EINVAL;
+    if (a->mq_msgsize > (cap ? MQ_HARD_SIZE : MQ_SIZE_LIMIT)) return -EINVAL;
+    return 0;
+}
 
+/* a name as the kernel sees it (the C library took the leading '/'):
+ * 0, -ENAMETOOLONG, -ENOENT for an empty one, -EACCES with a '/' in it */
+static int mq_name_in(const char *uname, char *kname)
+{
+    char tmp[257];
+    long n = strncpy_from_user(tmp, uname, sizeof tmp);
+    if (n < 0) return -EFAULT;
+    if (n >= 256) return -ENAMETOOLONG;
+    if (!n) return -ENOENT;
+    for (long i = 0; i < n; i++) if (tmp[i] == '/') return -EACCES;
+    memcpy(kname, tmp, (size_t)n + 1);
+    return 0;
+}
+
+static mq_t *mq_lookup_locked(ipc_namespace_t *ns, const char *name)
+{
+    for (int i = 0; i < MQ_MAX; i++)
+        if (mq_table[i].valid && mq_table[i].ipc_ns == ns && strcmp(mq_table[i].name, name) == 0)
+            return &mq_table[i];
+    return NULL;
+}
+
+static long mq_open_fd(mq_t *mq, int oflag)
+{
+    vfs_inode_t *in = kmalloc(sizeof(*in));
+    vfs_file_t *vf = in ? kmalloc(sizeof(*vf)) : NULL;
+    if (!vf) { kfree(in); mq_drop_ref(mq); return -ENOMEM; }
+    memset(in, 0, sizeof(*in));
+    in->fops = &mq_fops;
+    in->priv = mq;
+    in->refcount = 1;
+    in->mode = S_IFREG | (mode_t)mq->mode;
+    memset(vf, 0, sizeof(*vf));
+    vf->inode = in;
+    vf->refcount = 0;   /* fd_alloc takes the +1; close() frees */
+    vf->flags = oflag & (O_NONBLOCK | 3);
+    int fd = fd_alloc(task_current()->fds, vf);
+    if (fd < 0) { kfree(vf); kfree(in); mq_drop_ref(mq); return fd == -1 ? -EMFILE : fd; }
+    if (oflag & O_CLOEXEC) fd_set_cloexec(task_current()->fds, fd, 1);
+    return fd;
+}
+
+static long sys_mq_open(const char *uname, int oflag, mode_t mode, mq_attr_t *uattr)
+{
+    char kname[256];
+    int r = mq_name_in(uname, kname);
+    if (r) return r;
+    mq_attr_t a = { 0, MQ_DFL_MSG, MQ_DFL_SIZE, 0 };
+    if ((oflag & O_CREAT) && uattr) {
+        if (copy_from_user(&a, uattr, sizeof a) != 0) return -EFAULT;
+        if ((r = mq_attr_ok(&a))) return r;
+    }
     ipc_namespace_t *cur = current_ipc();
     uint64_t f = spin_lock_irq(&mq_lock);
-    int slot = -1;
-    for (int i = 0; i < MQ_MAX; i++) {
-        if (mq_table[i].valid && mq_table[i].ipc_ns == cur &&
-            strcmp(mq_table[i].name, kname) == 0) {
-            if ((oflag & O_CREAT) && (oflag & O_EXCL)) {
-                spin_unlock_irq(&mq_lock, f);
-                return -EEXIST;
-            }
-            int acc = oflag & 3;
-            if (!ipc_may(mq_table[i].uid, mq_table[i].gid, mq_table[i].mode,
-                         acc == O_RDONLY ? 4 : (acc == O_WRONLY ? 2 : 6))) {
-                spin_unlock_irq(&mq_lock, f);
-                return -EACCES;
-            }
-            slot = i;
-            break;
+    mq_t *mq = mq_lookup_locked(cur, kname);
+    if (mq) {
+        int acc = oflag & 3;
+        if ((oflag & O_CREAT) && (oflag & O_EXCL)) r = -EEXIST;
+        else if (acc == 3) r = -EINVAL;
+        else if (!ipc_may(mq->uid, mq->gid, mq->mode, acc == O_RDONLY ? 4 : acc == O_WRONLY ? 2 : 6)) r = -EACCES;
+    } else if (!(oflag & O_CREAT)) {
+        r = -ENOENT;
+    } else {
+        for (int i = 0; i < MQ_MAX && !mq; i++)
+            if (!mq_table[i].used) mq = &mq_table[i];
+        if (!mq) r = -ENOSPC;
+        else {
+            memset(mq, 0, sizeof(*mq));
+            wait_queue_init(&mq->rd_wait);
+            wait_queue_init(&mq->wr_wait);
+            strcpy(mq->name, kname);
+            mq->valid = mq->used = 1;
+            mq->ipc_ns = cur;
+            mq->uid = task_current()->euid;
+            mq->gid = task_current()->egid;
+            mq->mode = (int)(mode & 0777 & ~fs_umask_of(task_current()));
+            mq->maxmsg = a.mq_maxmsg;
+            mq->msgsize = a.mq_msgsize;
         }
     }
-    if (slot < 0) {
-        if (!(oflag & O_CREAT)) { spin_unlock_irq(&mq_lock, f); return -ENOENT; }
-        for (int i = 0; i < MQ_MAX; i++) {
-            if (!mq_table[i].valid) { slot = i; break; }
-        }
-        if (slot < 0) { spin_unlock_irq(&mq_lock, f); return -ENOSPC; }
-        __builtin_memset(&mq_table[slot], 0, sizeof(mq_table[slot]));
-        strncpy(mq_table[slot].name, kname, 63);
-        mq_table[slot].valid  = 1;
-        mq_table[slot].ipc_ns = cur;
-        mq_table[slot].uid    = task_current()->euid;
-        mq_table[slot].gid    = task_current()->egid;
-        mq_table[slot].mode   = mode & 0777;
-    }
-    mq_table[slot].refs++;
+    if (!r) mq->refs++;
     spin_unlock_irq(&mq_lock, f);
-
-    vfs_inode_t *in = kmalloc(sizeof(*in));
-    if (!in) { mq_drop_ref(&mq_table[slot]); return -ENOMEM; }
-    __builtin_memset(in, 0, sizeof(*in));
-    in->fops     = &mq_fops;
-    in->priv     = &mq_table[slot];
-    in->refcount = 1;
-
-    vfs_file_t *vf = kmalloc(sizeof(*vf));
-    if (!vf) { kfree(in); mq_drop_ref(&mq_table[slot]); return -ENOMEM; }
-    __builtin_memset(vf, 0, sizeof(*vf));
-    vf->inode    = in;
-    vf->refcount = 0;   /* fd_alloc takes the +1; close() frees */
-    vf->flags    = oflag & O_NONBLOCK;
-
-    process_t *p = task_current();
-    int fd = fd_alloc(p->fds, vf);
-    if (fd < 0) { kfree(vf); kfree(in); mq_drop_ref(&mq_table[slot]); return fd == -1 ? -12 : fd; }
-    return fd;
+    return r ? r : mq_open_fd(mq, oflag);
 }
 
 static long sys_mq_unlink(const char *uname)
 {
-    /* a name past NAME_MAX is ENAMETOOLONG, as Linux, not merely absent */
-    char lname[257];
-    long ln = strncpy_from_user(lname, uname, sizeof(lname));
-    if (ln < 0) return -EFAULT;
-    lname[sizeof(lname) - 1] = '\0';
-    if (strlen(lname) > 255) return -ENAMETOOLONG;
-    char kname[64];
-    size_t kl = strlen(lname) < sizeof(kname) - 1 ? strlen(lname) : sizeof(kname) - 1;
-    memcpy(kname, lname, kl); kname[kl] = '\0';
-    ipc_namespace_t *cur = current_ipc();
+    char kname[256];
+    int r = mq_name_in(uname, kname);
+    if (r) return r;
+    mq_msg_t *freeq = NULL;
     uint64_t f = spin_lock_irq(&mq_lock);
-    for (int i = 0; i < MQ_MAX; i++) {
-        if (mq_table[i].valid && mq_table[i].ipc_ns == cur &&
-            strcmp(mq_table[i].name, kname) == 0) {
-            if (!ipc_owner(mq_table[i].uid, mq_table[i].uid)) { spin_unlock_irq(&mq_lock, f); return -EACCES; }
-            if (mq_table[i].refs == 0) mq_table[i].valid = 0;
-            spin_unlock_irq(&mq_lock, f);
-            return 0;
-        }
+    mq_t *mq = mq_lookup_locked(current_ipc(), kname);
+    if (!mq) r = -ENOENT;
+    else if (!ipc_owner(mq->uid, mq->uid)) r = -EACCES;
+    else {
+        mq->valid = 0;               /* the name is gone now; the queue, at the last close */
+        mq_release_locked(mq, &freeq);
     }
     spin_unlock_irq(&mq_lock, f);
-    return -ENOENT;
+    mq_free_list(freeq);
+    return r;
 }
 
-static long sys_mq_timedsend(int mqdes, const char *umsg, size_t len,
-                             uint32_t prio, const void *ts)
+static long sys_mq_timedsend(int mqdes, const char *umsg, size_t len, uint32_t prio, const void *uts)
 {
-    (void)prio; (void)ts;
-    /* the write path copies through the kernel-or-user fop helper */
-    if (!access_ok(umsg, len)) return -EFAULT;
-    /* reuse write path */
-    process_t *p = task_current();
-    vfs_file_t *f = fget(p->fds, mqdes);   /* pin across the blocking send */
-    if (!f || !f->inode || f->inode->fops != &mq_fops) { if (f) fput(f); return -EBADF; }
-    long r = mqfd_write(f, umsg, len);
-    fput(f);
-    return r < 0 ? r : 0;   /* the byte count is write(2)'s answer, not this one's */
+    mq_ts_t k; const mq_ts_t *ts;
+    long r = mq_ts_in(uts, 0, &k, &ts);
+    return r ? r : mq_send_k(mqdes, umsg, len, prio, ts);
 }
 
-static long sys_mq_timedreceive(int mqdes, char *umsg, size_t len,
-                                uint32_t *uprio, const void *ts)
+static long sys_mq_timedreceive(int mqdes, char *umsg, size_t len, uint32_t *uprio, const void *uts)
 {
-    (void)uprio; (void)ts;
-    /* the read path copies through the kernel-or-user fop helper */
-    if (!access_ok(umsg, len)) return -EFAULT;
-    process_t *p = task_current();
-    vfs_file_t *f = fget(p->fds, mqdes);   /* pin across the blocking receive */
-    if (!f || !f->inode || f->inode->fops != &mq_fops) { if (f) fput(f); return -EBADF; }
-    long r = mqfd_read(f, umsg, len);
-    fput(f);
+    mq_ts_t k; const mq_ts_t *ts;
+    long r = mq_ts_in(uts, 0, &k, &ts);
+    return r ? r : mq_receive_k(mqdes, umsg, len, uprio, ts);
+}
+
+/* 32-bit time forms (mips o32 4273/4274) */
+static __attribute__((unused)) long sys_mq_timedsend32(int mqdes, const char *umsg, size_t len, uint32_t prio, const void *uts)
+{
+    mq_ts_t k; const mq_ts_t *ts;
+    long r = mq_ts_in(uts, 1, &k, &ts);
+    return r ? r : mq_send_k(mqdes, umsg, len, prio, ts);
+}
+
+static __attribute__((unused)) long sys_mq_timedreceive32(int mqdes, char *umsg, size_t len, uint32_t *uprio, const void *uts)
+{
+    mq_ts_t k; const mq_ts_t *ts;
+    long r = mq_ts_in(uts, 1, &k, &ts);
+    return r ? r : mq_receive_k(mqdes, umsg, len, uprio, ts);
+}
+
+/* mq_notify, as Linux: the sigevent is checked first (EINVAL), then the
+ * descriptor (EBADF); one registration per queue (EBUSY); NULL takes the
+ * caller's own off. SIGEV_THREAD names a netlink socket in sigev_signo and
+ * a 32-byte cookie at sigev_value. */
+static long sys_mq_notify(int mqdes, const void *usev)
+{
+    struct { union { int i; void *p; } value; int sig, notify, tid; } ev;
+    uint8_t cookie[NOTIFY_COOKIE_] = { 0 };
+    socket_t *ns = NULL;
+    if (usev) {
+        if (copy_from_user(&ev, usev, sizeof ev) != 0) return -EFAULT;
+        if (ev.notify != 0 && ev.notify != 1 && ev.notify != 2) return -EINVAL;   /* SIGNAL, NONE, THREAD */
+        if (ev.notify == 0 && (ev.sig < 0 || ev.sig > NSIG)) return -EINVAL;
+        if (ev.notify == 2) {
+            if (copy_from_user(cookie, ev.value.p, NOTIFY_COOKIE_) != 0) return -EFAULT;
+            ns = fd_to_sock(ev.sig);
+            if (!ns || ns->domain != AF_NETLINK) return -EBADF;
+            sock_hold(ns);
+        }
+    }
+    vfs_file_t *file;
+    long r = mq_file(mqdes, &file);
+    if (r) { if (ns) sock_put(ns); return r; }
+    mq_t *mq = (mq_t *)file->inode->priv;
+    process_t *me = task_current();
+    uint8_t old[NOTIFY_COOKIE_];
+    socket_t *gone = NULL;
+    uint64_t f = spin_lock_irq(&mq_lock);
+    if (!usev) {
+        if (mq->notify_owner == me->tgid) gone = mq_notify_take_locked(mq, old);
+    } else if (mq->notify_owner) {
+        r = -EBUSY;
+    } else {
+        mq->notify_owner = me->tgid;
+        mq->notify_how = ev.notify;
+        mq->notify_sig = ev.sig;
+        mq->notify_value = (uint64_t)(uintptr_t)ev.value.p;
+        mq->notify_sock = ns;
+        memcpy(mq->notify_cookie, cookie, NOTIFY_COOKIE_);
+        ns = NULL;
+    }
+    spin_unlock_irq(&mq_lock, f);
+    if (ns) sock_put(ns);
+    mq_notify_post(gone, old, 2);
+    fput(file);
     return r;
 }
 
 static long sys_mq_getsetattr(int mqdes, const mq_attr_t *newattr, mq_attr_t *oldattr)
 {
-    process_t *p = task_current();
-    vfs_file_t *f = fd_get(p->fds, mqdes);
-    if (!f || !f->inode || f->inode->fops != &mq_fops) return -EBADF;
+    mq_attr_t na;
+    if (newattr && copy_from_user(&na, newattr, sizeof(na)) != 0) return -EFAULT;
+    vfs_file_t *f;
+    long r = mq_file(mqdes, &f);
+    if (r) return r;
     mq_t *mq = (mq_t *)f->inode->priv;
-    if (oldattr) {
-        mq_attr_t a = { .mq_flags = f->flags & O_NONBLOCK,
-                        .mq_maxmsg = MQ_MSG_MAX,
-                        .mq_msgsize = MQ_MSGSIZE,
-                        .mq_curmsgs = mq->count };
-        if (copy_to_user(oldattr, &a, sizeof(a)) != 0) return -EFAULT;
-    }
+    uint64_t lf = spin_lock_irq(&mq_lock);
+    mq_attr_t a = { .mq_flags = f->flags & O_NONBLOCK, .mq_maxmsg = mq->maxmsg,
+                    .mq_msgsize = mq->msgsize, .mq_curmsgs = mq->curmsgs };
+    spin_unlock_irq(&mq_lock, lf);
     if (newattr) {
-        mq_attr_t na;
-        if (copy_from_user(&na, newattr, sizeof(na)) != 0) return -EFAULT;
         if (na.mq_flags & O_NONBLOCK) f->flags |= O_NONBLOCK;
         else                          f->flags &= ~O_NONBLOCK;
     }
-    return 0;
+    if (oldattr && copy_to_user(oldattr, &a, sizeof(a)) != 0) r = -EFAULT;
+    fput(f);
+    return r;
+}
+
+/* an IPC namespace's end: its queues lose their names */
+static void mq_ns_drop(ipc_namespace_t *ns)
+{
+    mq_msg_t *freeq = NULL;
+    uint64_t f = spin_lock_irq(&mq_lock);
+    for (int i = 0; i < MQ_MAX; i++)
+        if (mq_table[i].used && mq_table[i].ipc_ns == ns) {
+            mq_table[i].valid = 0;
+            mq_release_locked(&mq_table[i], &freeq);
+        }
+    spin_unlock_irq(&mq_lock, f);
+    mq_free_list(freeq);
 }
 
 /* ── IPC namespace lifecycle ──────────────────────────────────
@@ -1348,10 +1625,7 @@ static void ipc_ns_destroy(ipc_namespace_t *ns)
         if (sem_arrs[i].valid && sem_arrs[i].ipc_ns == ns) sem_arrs[i].valid = 0;
     spin_unlock_irq(&sem_lock, f);
 
-    f = spin_lock_irq(&mq_lock);
-    for (int i = 0; i < MQ_MAX; i++)
-        if (mq_table[i].valid && mq_table[i].ipc_ns == ns) mq_table[i].valid = 0;
-    spin_unlock_irq(&mq_lock, f);
+    mq_ns_drop(ns);
 
     f = spin_lock_irq(&msgq_lock);
     for (int i = 0; i < MSGQ_MAX; i++)

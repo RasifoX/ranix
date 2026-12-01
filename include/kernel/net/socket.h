@@ -297,6 +297,7 @@ void sock_queue_skb(socket_t *s, skb_t *skb);
 #define NETLINK_SEND_MAX 32768
 int  netlink_bind(socket_t *s, uint32_t pid, uint32_t groups);
 int  netlink_request(socket_t *s, const void *buf, size_t len);
+int  netlink_post(socket_t *s, const void *data, uint32_t n);   /* raw datagram from the kernel */
 long netlink_recv(socket_t *s, const k_iovec *iov, uint64_t niov, int flags,
                   int nonblock, int *out_flags);
 

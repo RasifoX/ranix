@@ -672,6 +672,20 @@ int netlink_request(socket_t *s, const void *buf, size_t len)
 #define MSG_PEEK_  0x02
 #define MSG_TRUNC_ 0x20
 
+/* one datagram of raw bytes onto a netlink socket, from the kernel (mq_notify's
+ * SIGEV_THREAD cookie). 0, or -ENOMEM / -ENOBUFS. */
+int netlink_post(socket_t *s, const void *data, uint32_t n)
+{
+    if (n > SKB_DATA_MAX) return -EINVAL;
+    nl_out_t o = { .s = s };
+    o.skb = skb_alloc();
+    if (!o.skb) return -ENOMEM;
+    memcpy(o.skb->data, data, n);
+    o.skb->len = (uint16_t)n;
+    nl_flush(&o);
+    return o.err;
+}
+
 long netlink_recv(socket_t *s, const k_iovec *iov, uint64_t niov, int flags,
                   int nonblock, int *out_flags)
 {

@@ -621,6 +621,7 @@ static int syscall_takes_fd0(long n)
 	case SYS_ARCH_EPOLL_PWAIT: case SYS_ARCH_TIMERFD_SETTIME: case SYS_ARCH_TIMERFD_GETTIME:
 	case SYS_ARCH_SIGNALFD4: case SYS_ARCH_INOTIFY_ADD_WATCH: case SYS_ARCH_INOTIFY_RM_WATCH:
 	case SYS_ARCH_MQ_TIMEDSEND: case SYS_ARCH_MQ_TIMEDRECEIVE: case SYS_ARCH_MQ_GETSETATTR:
+	case SYS_ARCH_MQ_NOTIFY:
 	case SYS_ARCH_SPLICE: case SYS_ARCH_COPY_FILE_RANGE: case SYS_ARCH_FALLOCATE:
 	case SYS_ARCH_TEE: case SYS_ARCH_VMSPLICE:
 	case SYS_ARCH_IO_URING_ENTER: case SYS_ARCH_IO_URING_REGISTER:
@@ -1135,6 +1136,7 @@ static int syscall_events_ipc(long n, const long *a, long *ret)
 	case SYS_ARCH_MQ_UNLINK:       *ret = sys_mq_unlink((const char*)a[0]); break;
 	case SYS_ARCH_MQ_TIMEDSEND:    *ret = sys_mq_timedsend((int)a[0],(const char*)a[1],(size_t)a[2],(uint32_t)a[3],(const void*)a[4]); break;
 	case SYS_ARCH_MQ_TIMEDRECEIVE: *ret = sys_mq_timedreceive((int)a[0],(char*)a[1],(size_t)a[2],(uint32_t*)a[3],(const void*)a[4]); break;
+	case SYS_ARCH_MQ_NOTIFY:       *ret = sys_mq_notify((int)a[0],(const void*)a[1]); break;
 	case SYS_ARCH_MQ_GETSETATTR:   *ret = sys_mq_getsetattr((int)a[0],(const mq_attr_t*)a[1],(mq_attr_t*)a[2]); break;
 	default:
 		return 0;

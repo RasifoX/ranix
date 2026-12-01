@@ -244,6 +244,7 @@ typedef struct {
 #define SYS_ARCH_MQ_TIMEDSEND      182
 #define SYS_ARCH_MQ_TIMEDRECEIVE   183
 #define SYS_ARCH_ASESS             2048   /* Ranix agent sessions, same number on every arch */
+#define SYS_ARCH_MQ_NOTIFY         184
 #define SYS_ARCH_MQ_GETSETATTR     185
 #define SYS_ARCH_MSGGET            186
 #define SYS_ARCH_MSGCTL            187

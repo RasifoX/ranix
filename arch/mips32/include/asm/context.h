@@ -252,6 +252,7 @@ void mips_syscall_ret(arch_context_t *ctx, long v);
 #define SYS_ARCH_MQ_UNLINK                  4272
 #define SYS_ARCH_MQ_TIMEDSEND               4418   /* mq_timedsend_time64: 64-bit time, as the kernel's structs */
 #define SYS_ARCH_MQ_TIMEDRECEIVE            4419   /* mq_timedreceive_time64: 64-bit time, as the kernel's structs */
+#define SYS_ARCH_MQ_NOTIFY                  4275
 #define SYS_ARCH_MQ_GETSETATTR              4276
 #define SYS_ARCH_WAITID                     4278
 #define SYS_ARCH_INOTIFY_INIT               4284
@@ -394,7 +395,7 @@ void mips_syscall_ret(arch_context_t *ctx, long v);
 #define O32_TRUNCATE     4092   /* truncate(path, long) */
 #define O32_IPC          4117   /* SysV IPC multiplexed, as musl reaches it (sys_ipc) */
 #define O32_CACHEFLUSH   4147   /* cacheflush(addr, nbytes, cache): JITs, libffi */
-#define O32_MQ_TIMEDSEND    4273   /* time32 forms: the time is not kept anyway */
+#define O32_MQ_TIMEDSEND    4273   /* time32 forms: a 32-bit timespec */
 #define O32_MQ_TIMEDRECEIVE 4274
 #define O32_FTRUNCATE    4093
 #define O32_TRUNCATE64   4211
