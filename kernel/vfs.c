@@ -1545,6 +1545,15 @@ static vfs_dentry_t *resolve_walk_rp(const char *path, unsigned long *mflags, ch
 	return resolve_walk_ms(path, mflags, rp, NULL);
 }
 
+/* The path with every link resolved (PATH_MAX bytes in out), as the walk took
+ * it: 0, or -1 when there is none to give (nothing there, a generated dir). */
+int vfs_real_path(const char *path, char *out)
+{
+	out[0] = '\0';
+	vfs_dentry_t *d = resolve_walk_rp(path, NULL, out);
+	return d && out[0] == '/' ? 0 : -1;
+}
+
 /* With ms set, also the mounts the walk ended inside (for vfs_dirpos). */
 static vfs_dentry_t *resolve_walk_ms(const char *path, unsigned long *mflags, char *rp,
                                      walk_mnts_t *ms)

@@ -914,6 +914,11 @@ static long sys_chdir(const char *path)
 	path_normalize(kp);
 	process_t *p = task_current();
 	if (access_check(kp, 1, AT_EACCESS)) return -EACCES;
+	/* the working directory is where the walk ended, links resolved, as Linux:
+	 * a chdir through a link to a directory read back the link's path in
+	 * getcwd (LTP getcwd03) */
+	PATHBUF(real);
+	if (real && vfs_real_path(kp, real) == 0) return fs_set_cwd(p->fs, real);
 	return fs_set_cwd(p->fs, kp);
 }
 

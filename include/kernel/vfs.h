@@ -448,6 +448,7 @@ int        vfs_close(int fd);
 void       vfs_file_put(vfs_file_t *f);
 int        vfs_flock_try(vfs_file_t *f, int cmd);   /* cmd: 1=LOCK_SH 2=LOCK_EX */
 void       vfs_flock_release(vfs_file_t *f);
+int        vfs_real_path(const char *path, char *out);   /* links resolved; PATH_MAX out */
 /* The group a new inode in a directory (mode dmode, group dgid) gets, as Linux's
  * inode_init_owner + mode_strip_sgid; *mode may gain S_ISGID (a directory in a
  * setgid one) or lose it (a group-executable file whose group the creator is
