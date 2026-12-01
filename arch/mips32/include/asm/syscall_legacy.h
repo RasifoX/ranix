@@ -85,6 +85,11 @@
 	case O32_FTRUNCATE64: *ret = sys_ftruncate((int)a[0], (off_t)O32_LL(a[2], a[3])); break; \
 	case O32_READAHEAD:   *ret = sys_readahead((int)a[0], (off_t)O32_LL(a[2], a[3]), (size_t)a[4]); break; \
 	case O32_FALLOCATE:   *ret = sys_fallocate((int)a[0], (int)a[1], (off_t)O32_LL(a[2], a[3]), (off_t)O32_LL(a[4], a[5])); break; \
+	case O32_SYNC_FILE_RANGE: { /* fd, pad, offset (a2:a3), nbytes (stack 16:20), flags (stack 24) */ \
+		uint32_t fl_ = 0; \
+		if (copy_from_user(&fl_, (const void *)(uintptr_t)(task_current()->ctx->regs[29] + 24), sizeof fl_)) { *ret = -EFAULT; break; } \
+		*ret = sys_sync_file_range((int)a[0], (off_t)O32_LL(a[2], a[3]), (off_t)O32_LL(a[4], a[5]), fl_); \
+		break; } \
 	case O32_PREADV:      *ret = sys_preadv((int)a[0], (const iovec_t *)a[1], (int)a[2], (off_t)O32_LL(a[4], a[3])); break; \
 	case O32_PWRITEV:     *ret = sys_pwritev((int)a[0], (const iovec_t *)a[1], (int)a[2], (off_t)O32_LL(a[4], a[3])); break; \
 	case SYS_ARCH_SET_THREAD_AREA: task_current()->tls_base = (uint64_t)(unsigned long)a[0]; *ret = 0; break;
@@ -114,6 +119,7 @@
 	X(O32_TRUNCATE, SYS_ARCH_TRUNCATE) X(O32_TRUNCATE64, SYS_ARCH_TRUNCATE) \
 	X(O32_FTRUNCATE, SYS_ARCH_FTRUNCATE) X(O32_FTRUNCATE64, SYS_ARCH_FTRUNCATE) \
 	X(O32_READAHEAD, SYS_ARCH_READAHEAD) X(O32_FALLOCATE, SYS_ARCH_FALLOCATE) \
+	X(O32_SYNC_FILE_RANGE, SYS_ARCH_SYNC_FILE_RANGE) \
 	X(O32_PREADV, SYS_ARCH_PREADV) X(O32_PWRITEV, SYS_ARCH_PWRITEV) \
 	X(O32_MQ_TIMEDSEND, SYS_ARCH_MQ_TIMEDSEND) X(O32_MQ_TIMEDRECEIVE, SYS_ARCH_MQ_TIMEDRECEIVE)
 

@@ -2743,6 +2743,9 @@ vfs_file_t *fget_raw(fd_table_t *t, int fd)
  * wrote nothing back and said 0). */
 int vfs_fsync_inode(vfs_inode_t *in)
 {
+	/* only what has storage behind it: a pipe, socket or character device is
+	 * EINVAL, as Linux says for a file with no fsync (LTP fsync03) */
+	if (!S_ISREG(in->mode) && !S_ISDIR(in->mode) && !S_ISBLK(in->mode)) return -EINVAL;
 	int r = 0;
 #if IS_ENABLED(CONFIG_FS_EXT2)
 	/* the filesystem the file is on, not every mount: one small file's fsync

@@ -599,13 +599,23 @@ static long sys_fsync(int fd)
 }
 static long sys_fdatasync(int fd) { return sys_fsync(fd); }
 
-/* sync_file_range(fd, offset, nbytes, flags): a writeback hint for a byte range.
- * Ranix-backed files live in RAM with no deferred writeback, so initiating it is
- * a no-op that completes immediately. Validate the fd like fsync. */
+/* sync_file_range(fd, offset, nbytes, flags): write back a byte range. Ranix
+ * writes back the whole file, as fsync does. Its checks are Linux's: flags
+ * beyond WAIT_BEFORE|WRITE|WAIT_AFTER (7), a negative offset or length, or an
+ * end that wraps are EINVAL; a file that is not regular, a directory, a block
+ * device or a symlink is ESPIPE (a pipe, a socket); a bad fd EBADF. It took
+ * anything an fd went with (LTP sync_file_range01). */
 static long sys_sync_file_range(int fd, off_t offset, off_t nbytes, unsigned int flags)
 {
-	(void)offset; (void)nbytes; (void)flags;
-	return sys_fsync(fd);
+	if (flags & ~7u) return -EINVAL;
+	if (offset < 0 || nbytes < 0 || (uint64_t)offset + (uint64_t)nbytes > 0x7fffffffffffffffULL) return -EINVAL;
+	process_t *p = task_current();
+	vfs_file_t *f = (p && p->fds) ? fd_get(p->fds, fd) : NULL;
+	if (!f) return -EBADF;
+	mode_t m = f->inode->mode;
+	if (!S_ISREG(m) && !S_ISDIR(m) && !S_ISBLK(m) && !S_ISLNK(m)) return -ESPIPE;
+	if (!flags) return 0;   /* nothing asked for */
+	return S_ISLNK(m) ? 0 : vfs_fsync_inode(f->inode);
 }
 
 static long sys_fchdir(int fd)
