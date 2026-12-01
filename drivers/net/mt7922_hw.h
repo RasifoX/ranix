@@ -43,6 +43,7 @@ typedef struct mt_bus {
 
 /* BAR offsets used directly (mt76 MT_WFDMA0 = 0xd4000). */
 #define MT_WFDMA0(o)              (0xd4000u + (o))
+#define MT_WFDMA0_HOST_INT_STA    MT_WFDMA0(0x200)   /* mt792x regs.h */
 #define MT_WFDMA0_HOST_INT_ENA    MT_WFDMA0(0x204)
 #define MT_WFDMA0_GLO_CFG         MT_WFDMA0(0x208)
 #define  GLO_TX_DMA_EN            0x00000001u

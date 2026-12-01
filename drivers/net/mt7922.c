@@ -204,6 +204,54 @@ static uint8_t *mt_read_file(const char *path, size_t *len)
     return buf;
 }
 
+/* Once the firmware runs, nothing on the host takes what the card sends: there
+ * is no data path yet and no interrupt handler (INTx is off, the step is
+ * polled). Left as it was, with bus mastering on, the WFDMA engines running and
+ * the firmware producing events, the card was free to write host memory; Nitro
+ * froze a few seconds after "firmware stage up" every time and ran with
+ * mt7922.off (12-02, a tester). Quiet it: host interrupts masked, both WFDMA
+ * engines stopped and idle, bus mastering off, until a data path takes the
+ * card. mt7922.keepdma on the command line leaves it running (for that work). */
+static void mt_quiesce(void)
+{
+    if (cmdline_has("mt7922.keepdma")) {
+        kprintf(KERN_INFO "mt7922: card left running after firmware up (mt7922.keepdma)\n");
+        return;
+    }
+    uint32_t sta = mt_rr(&g.b, MT_WFDMA0_HOST_INT_STA);
+    mt_wr(&g.b, MT_WFDMA0_HOST_INT_ENA, 0);
+    uint32_t glo = mt_rr(&g.b, MT_WFDMA0_GLO_CFG);
+    mt_wr(&g.b, MT_WFDMA0_GLO_CFG, glo & ~(GLO_TX_DMA_EN | GLO_RX_DMA_EN));
+    int idle = 0, ms = 0;
+    for (; ms < 100 && !idle; ms++) {
+        idle = !(mt_rr(&g.b, MT_WFDMA0_GLO_CFG) & (GLO_TX_DMA_BUSY | GLO_RX_DMA_BUSY));
+        if (!idle) mt_msleep(1);
+    }
+    uint16_t cmd = pci_read16(g.bus, g.dev, g.fn, PCI_COMMAND);
+    pci_write16(g.bus, g.dev, g.fn, PCI_COMMAND, (uint16_t)(cmd & ~PCI_CMD_MASTER));
+    kprintf(KERN_INFO "mt7922: quiet after firmware up: int_sta 0x%08x, glo 0x%08x, dma %s in %d ms, bus master off\n",
+            sta, glo, idle ? "idle" : "STILL BUSY", ms);
+}
+
+/* MSI and MSI-X off at probe: the card runs polled, and an MSI it sent with an
+ * enable some earlier owner left on would land as an unrouted vector. */
+static void mt_msi_off(void)
+{
+    uint8_t c = pci_find_cap(g.bus, g.dev, g.fn, PCI_CAP_MSI);
+    uint16_t was_msi = 0, was_msix = 0;
+    if (c) {
+        was_msi = pci_read16(g.bus, g.dev, g.fn, (uint8_t)(c + 2));
+        pci_write16(g.bus, g.dev, g.fn, (uint8_t)(c + 2), (uint16_t)(was_msi & ~1u));
+    }
+    c = pci_find_cap(g.bus, g.dev, g.fn, PCI_CAP_MSIX);
+    if (c) {
+        was_msix = pci_read16(g.bus, g.dev, g.fn, (uint8_t)(c + 2));
+        pci_write16(g.bus, g.dev, g.fn, (uint8_t)(c + 2), (uint16_t)(was_msix & ~0x8000u));
+    }
+    if ((was_msi & 1) || (was_msix & 0x8000))
+        kprintf(KERN_WARN "mt7922: MSI%s was left enabled, turned off\n", (was_msix & 0x8000) ? "-X" : "");
+}
+
 static int mt_load(void)
 {
     if (g.hw.stage != MT_ST_REGS_OK) return -ENODEV;
@@ -227,6 +275,7 @@ static int mt_load(void)
     uint64_t t0 = mono_ns();
     g.b.msleep = mt_msleep;   /* a write: this task may sleep */
     int st = mt_dma_start(&g.mcu, mt_dma_alloc) ? g.mcu.stage : mt_fw_boot(&g.mcu, patch, pl, ram, rl);
+    if (st == MT_FW_ST_UP) mt_quiesce();
     g.b.msleep = 0;
     kprintf(KERN_INFO "mt7922: firmware load took %llu ms\n", (unsigned long long)((mono_ns() - t0) / 1000000ULL));
     kfree(patch);
@@ -343,6 +392,7 @@ void mt7922_init(void)
     uint16_t cmd = pci_read16(g.bus, g.dev, g.fn, PCI_COMMAND);
     pci_write16(g.bus, g.dev, g.fn, PCI_COMMAND,
                 (uint16_t)((cmd | PCI_CMD_MEM | PCI_CMD_INTX_OFF) & ~PCI_CMD_MASTER));
+    mt_msi_off();
     uint8_t pcie = pci_find_cap(g.bus, g.dev, g.fn, PCI_CAP_PCIE);
     if (pcie) {                          /* ASPM off: the ownership handshake is timed */
         uint16_t lc = pci_read16(g.bus, g.dev, g.fn, (uint8_t)(pcie + 0x10));
