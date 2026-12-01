@@ -4046,6 +4046,15 @@ int vfs_chmod_inode(vfs_inode_t *in, mode_t mode)
 {
 	if (!in) return -ENOENT;
 	if (!current_owns(in)) return -EPERM;
+	/* a set-group-ID bit only from a member of the file's group or CAP_FSETID,
+	 * dropped quietly otherwise, as Linux setattr_copy (LTP chmod05: the owner,
+	 * outside the group, kept it on a directory) */
+	if (mode & S_ISGID) {
+		process_t *p = task_current();
+		fs_cred_t c;
+		fs_cred_task(p, &c);
+		if (!fs_in_group(&c, in->gid) && !capable_task(p, CAP_FSETID)) mode &= ~(mode_t)S_ISGID;
+	}
 	vfs_iattr_t a = { .valid = ATTR_MODE, .mode = mode };
 	iattr_stamp_ctime(&a);
 	return vfs_inode_setattr(in, &a);
