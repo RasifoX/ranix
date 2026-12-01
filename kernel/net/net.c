@@ -325,6 +325,7 @@ void netdev_rx_enqueue(netdev_t *dev, skb_t *skb)
 }
 
 static void net_poll_run(int hw);
+static volatile int net_poll_busy;   /* defined with net_poll_run below */
 
 void net_lo_drain(void)
 {
@@ -333,10 +334,25 @@ void net_lo_drain(void)
     /* what the drain itself sends back (the peer's ACK) is drained here too */
     uint8_t was = p->net_lo_inline;
     p->net_lo_inline = 1;
-    do {
+    /* The send returns with its frames received, as Linux runs them in the
+     * sender's softirq. When another runner held the queues (the RX thread on
+     * another CPU), net_poll_run returned at once and the send returned with its
+     * data still queued: the peer's ACK could come first, and an edge-triggered
+     * epoll saw EPOLLOUT alone where Linux shows EPOLLIN|EPOLLOUT (test_epolletsock
+     * failed 27 of 200 on Casper). Wait for that runner, then run again, until
+     * the queues are empty; bounded, so a runner that sleeps cannot hold the
+     * send (the RX thread takes what is left). */
+    uint64_t give_up = mono_ns() + 20000000ULL;   /* 20 ms */
+    for (;;) {
         p->net_lo_pending = 0;
         net_poll_run(0);
-    } while (p->net_lo_pending);
+        int queued = 0;
+        for (int i = 0; i < ndevs && !queued; i++)   /* a turned-round frame: a NIC's own traffic is the thread's */
+            if (devs[i]->rx_head && devs[i]->rx_head->looped && !devs[i]->rx_claimed) queued = 1;
+        if (!p->net_lo_pending && !queued && !net_poll_busy) break;
+        if (mono_ns() > give_up) break;
+        if (net_poll_busy) cond_resched();   /* the other runner is at it */
+    }
     p->net_lo_inline = was;
     /* a drain running on another CPU may have finished its queues before ours
      * went in; then net_poll returned at its busy guard: the thread takes it */
