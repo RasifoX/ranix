@@ -808,6 +808,7 @@ check "c-seekhole"         "OK"                 "$(cd /tmp && timeout 30 /bin/te
 check "c-stblocks"         "OK"                 "$(timeout 30 /bin/test_stblocks 2>&1 | tail -1)"
 check "c-statxargs"        "OK"                 "$(timeout 30 /bin/test_statxargs 2>&1 | tail -1)"
 check "c-cfroff"           "OK"                 "$(cd /tmp && timeout 30 /bin/test_cfroff 2>&1 | tail -1)"
+check "c-prioall"          "OK"                 "$(timeout 30 /bin/test_prioall 2>&1 | tail -1)"
 check "c-memfdseal"        "OK"                 "$(timeout 30 /bin/test_memfdseal </dev/null 2>&1 | tail -1)"
 check "c-truncmap-tmpfs"   "OK"                 "$(timeout 30 /bin/test_truncmap /tmp 2>&1 | tail -1)"
 check "c-sigbus-tmpfs"     "OK"                 "$(timeout 30 /bin/test_sigbus /tmp 2>&1 | tail -1)"

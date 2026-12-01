@@ -445,6 +445,39 @@ int task_kill_many(process_t *s, pid_t pgrp, int sig)
 	return sent ? 0 : seen ? -1 : -3;
 }
 
+/* getpriority/setpriority for PRIO_PGRP (which 1: group key) and PRIO_USER
+ * (which 2: real uid key), as Linux's: every task the caller's pid namespace
+ * sees in the group or of the user. get (set == 0): the highest priority
+ * among them, 20 - the lowest nice, in *out. set: each one's nice becomes nice
+ * where the caller may (its euid is the task's uid or euid, or may_any: it has
+ * CAP_SYS_NICE), lowering only with lower_ok; the result is 0 once a task was
+ * set and no refusal came before it, else the refusal, else -ESRCH. */
+int task_prio_many(process_t *s, int which, uint32_t key, int set, int nice,
+                   int may_any, int lower_ok, long *out)
+{
+	pid_namespace_t *ns = current_pid_ns();
+	int err = -3, best = -1;
+	uint64_t f = spin_lock_irq(&sched_lock);
+	process_t *sentinel = proctab[0];
+	for (process_t *t = sentinel->next; t && t != sentinel; t = t->next) {
+		if (t->state == PROC_DEAD || t->state == PROC_ZOMBIE) continue;
+		if (!task_pid_nr_ns(t, ns)) continue;
+		if (which == 1 ? (uint32_t)t->pgrp != key : (uint32_t)t->uid != key) continue;
+		if (!set) {
+			if (20 - t->nice > best) best = 20 - t->nice;
+			err = 0;
+			continue;
+		}
+		if (!may_any && s->euid != t->uid && s->euid != t->euid) { err = -1; continue; }   /* EPERM */
+		if (nice < t->nice && !lower_ok) { err = -13; continue; }                        /* EACCES */
+		t->nice = nice;
+		if (err == -3) err = 0;   /* as Linux: a refusal met before stays the answer */
+	}
+	spin_unlock_irq(&sched_lock, f);
+	if (!set && !err) *out = best;
+	return err;
+}
+
 /* SIGKILL every member of an agent session. */
 void task_kill_session(struct asess *s)
 {

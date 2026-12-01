@@ -421,6 +421,8 @@ int        task_pgrp_exists(pid_t pgrp);   /* setsid: is the caller a group lead
 int        signal_may_send(process_t *sender, process_t *t, int sig);
 int        task_in_group(process_t *p, gid_t g);   /* egid or a supplementary group */
 int        task_kill_many(process_t *sender, pid_t pgrp, int sig);
+int        task_prio_many(process_t *s, int which, uint32_t key, int set, int nice,
+                          int may_any, int lower_ok, long *out);   /* PRIO_PGRP / PRIO_USER */
 void       task_kill_session(struct asess *s);
 /* The calling task as a signal to t names it: its thread group id in t's pid
  * namespace (0 if not visible there) and its real uid in t's user namespace. */

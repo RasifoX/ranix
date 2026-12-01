@@ -1266,8 +1266,9 @@ static long sys_setgid(gid_t gid)
 
 /* PRIO_PROCESS with a pid acts on that process, and only if the caller may
  * control it (task_may_control: not a setuid program the caller started).
- * PRIO_PGRP/PRIO_USER act on the caller alone, and only when they name its own
- * group or user (0 = own). */
+ * PRIO_PGRP and PRIO_USER go to task_prio_many (every member; who 0 = the
+ * caller's own group or real uid): they acted on the caller alone, so a
+ * setpriority on another group said ESRCH (LTP setpriority01). */
 static process_t *prio_target(int which, int who, int *err)
 {
 	process_t *cur = task_current();
@@ -1280,13 +1281,24 @@ static process_t *prio_target(int which, int who, int *err)
 		if (t == cur) proc_put(t);   /* callers hold a reference only on others */
 		return t;
 	}
-	if ((which == 1 && (pid_t)who == cur->pgrp) || (which == 2 && (uid_t)who == cur->uid)) return cur;
 	*err = -3;
 	return NULL;
 }
 
+static uint32_t prio_key(int which, int who)
+{
+	process_t *cur = task_current();
+	if (who) return (uint32_t)who;
+	return which == 1 ? (uint32_t)cur->pgrp : (uint32_t)cur->uid;
+}
+
 static long sys_getpriority(int which, int who)
 {
+	if (which == 1 || which == 2) {
+		long best = 0;
+		int e = task_prio_many(task_current(), which, prio_key(which, who), 0, 0, 0, 0, &best);
+		return e ? e : best;
+	}
 	int err;
 	process_t *t = prio_target(which, who, &err);
 	if (!t) return err;
@@ -1296,14 +1308,18 @@ static long sys_getpriority(int which, int who)
 }
 static long sys_setpriority(int which, int who, int prio)
 {
-	int err;
-	process_t *t = prio_target(which, who, &err);
-	if (!t) return err;
-	process_t *cur = task_current();
 	/* the raw nice value: only getpriority applies the 20-nice offset */
 	int nice = prio;
 	if (nice < -20) nice = -20;
 	if (nice >  19) nice =  19;
+	process_t *cur = task_current();
+	if (which == 1 || which == 2) {
+		int cap = capable_task(cur, CAP_SYS_NICE);
+		return task_prio_many(cur, which, prio_key(which, who), 1, nice, cap, cap, NULL);
+	}
+	int err;
+	process_t *t = prio_target(which, who, &err);
+	if (!t) return err;
 	long r = 0;
 	if (t != cur && !task_may_control(t, CAP_SYS_NICE)) r = -1;                   /* EPERM */
 	else if (nice < t->nice && !capable_task(cur, CAP_SYS_NICE)) r = -13;          /* EACCES */
