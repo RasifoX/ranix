@@ -1174,6 +1174,65 @@ static long sys_splice(int fd_in, off_t *off_in, int fd_out, off_t *off_out,
 	return (long)done;
 }
 
+#define SPLICE_F_NONBLOCK 2
+
+/* One pipe end's I/O, SPLICE_F_NONBLOCK making it non-blocking whatever the
+ * end's own O_NONBLOCK: through a copy of the open file, as vfs_pio does. */
+static ssize_t pipe_end_io(vfs_file_t *f, void *buf, size_t len, int write, unsigned int flags)
+{
+    vfs_file_t c;
+    memcpy(&c, f, sizeof c);
+    if (flags & SPLICE_F_NONBLOCK) c.flags |= O_NONBLOCK;
+    return write ? f->inode->fops->write(&c, buf, len) : f->inode->fops->read(&c, buf, len);
+}
+
+/* tee(2), as Linux: copies up to len bytes from one pipe to another and leaves
+ * them in the first. Both must be pipes, and not the same one (EINVAL). Ranix
+ * had no tee (ENOSYS: LTP tee01-02). */
+static long sys_tee(int fd_in, int fd_out, size_t len, unsigned int flags)
+{
+    process_t *p = task_current();
+    vfs_file_t *fi = fget(p->fds, fd_in), *fo = fget(p->fds, fd_out);
+    long r;
+    if (!fi || !fo || (fi->flags & 3) == O_WRONLY || (fo->flags & 3) == O_RDONLY) r = -EBADF;
+    else if (!pipe_of(fi) || !pipe_of(fo) || pipe_of(fi) == pipe_of(fo)) r = -EINVAL;
+    else {
+        if (len > 65536) len = 65536;
+        uint8_t *k = kmalloc(len ? len : 1);
+        r = k ? pipe_peek(fi, k, len, flags & SPLICE_F_NONBLOCK) : -ENOMEM;
+        if (r > 0) r = pipe_end_io(fo, k, (size_t)r, 1, flags);   /* kernel memory, as splice */
+        kfree(k);
+    }
+    if (fi) fput(fi);
+    if (fo) fput(fo);
+    return r;
+}
+
+/* vmsplice(2): the caller's memory into a pipe (the write end) or out of it
+ * (the read end); Ranix copies, as Linux does without SPLICE_F_GIFT. EBADF for
+ * anything but a pipe, EINVAL past IOV_MAX segments. Ranix had none (ENOSYS:
+ * LTP vmsplice01-04). */
+static long sys_vmsplice(int fd, const void *uiov, unsigned long nr, unsigned int flags)
+{
+    if (nr > 1024) return -EINVAL;
+    vfs_file_t *f = fget(task_current()->fds, fd);
+    if (!f || !pipe_of(f)) { if (f) fput(f); return -EBADF; }
+    int write = (f->flags & 3) != O_RDONLY;
+    long done = 0, r = 0;
+    for (unsigned long i = 0; i < nr; i++) {
+        struct { void *base; size_t len; } v;
+        if (copy_from_user(&v, (const char *)uiov + i * sizeof v, sizeof v) != 0) { r = -EFAULT; break; }
+        if (!v.len) continue;
+        if (!access_ok(v.base, v.len)) { r = -EFAULT; break; }
+        r = pipe_end_io(f, v.base, v.len, write, flags);
+        if (r < 0) break;
+        done += r;
+        if ((size_t)r < v.len) break;
+    }
+    fput(f);
+    return done ? done : r;
+}
+
 #define FALLOC_FL_KEEP_SIZE  1
 #define FALLOC_FL_PUNCH_HOLE 2
 

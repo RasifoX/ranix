@@ -478,6 +478,8 @@ int        vfs_mkfifo(const char *path, mode_t mode);
 int        vfs_mknod(const char *path, mode_t mode, dev_t dev);
 void       fifo_init_inode(vfs_inode_t *in);
 int        vfs_is_anon_pipe(const vfs_inode_t *in);   /* pipe(2)'s, not a FIFO on disk */
+void      *pipe_of(vfs_file_t *file);                 /* the pipe behind an end, or NULL */
+ssize_t    pipe_peek(vfs_file_t *file, void *kbuf, size_t len, int nonblock);   /* tee(2) */
 int        vfs_unlink(const char *path);
 int        vfs_kernel_install(const char *path, const void *data, size_t len);
 int        vfs_symlink(const char *target, const char *linkpath);

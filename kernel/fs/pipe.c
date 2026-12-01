@@ -509,6 +509,42 @@ int vfs_pipe(int pipefd[2])
     return 0;
 }
 
+void *pipe_of(vfs_file_t *file)
+{
+    if (!file || !file->inode || (file->inode->fops != &pipe_fops && file->inode->fops != &fifo_fops))
+        return NULL;
+    return file->inode->priv;
+}
+
+/* tee(2): up to len bytes from the front of the pipe into kbuf, left in it.
+ * Waits for data as a read does unless nonblock (SPLICE_F_NONBLOCK or the end's
+ * O_NONBLOCK); 0 when it is empty with no writer left. */
+ssize_t pipe_peek(vfs_file_t *file, void *kbuf, size_t len, int nonblock)
+{
+    pipe_t *pipe = pipe_of(file);
+    if (!pipe) return -EINVAL;
+    if (!len) return 0;
+    if (mutex_lock_killable(&pipe->rd_mutex)) return -EINTR;
+    for (;;) {
+        uint64_t f = spin_lock_irq(&pipe->lock);
+        if (pipe->count) {
+            uint32_t n = pipe->count < len ? pipe->count : (uint32_t)len;
+            uint32_t tail = pipe->tail;
+            ring_out(pipe, kbuf, n);
+            pipe->tail = tail;   /* a look, not a read */
+            spin_unlock_irq(&pipe->lock, f);
+            mutex_unlock(&pipe->rd_mutex);
+            return n;
+        }
+        int stop = pipe->writers == 0 ? 0 : nonblock || (file->flags & O_NONBLOCK) ? -EAGAIN :
+                   task_has_actionable_signal() ? -EINTR : 1;
+        if (stop <= 0) { spin_unlock_irq(&pipe->lock, f); mutex_unlock(&pipe->rd_mutex); return stop; }
+        mutex_unlock(&pipe->rd_mutex);
+        sleep_on_locked(&pipe->rd_wait, &pipe->lock, f);
+        if (mutex_lock_killable(&pipe->rd_mutex)) return -EINTR;
+    }
+}
+
 /* F_GETPIPE_SZ and F_SETPIPE_SZ. A size becomes a power-of-two number of pages;
  * the data in the pipe moves over, and must fit (EBUSY). -EBADF: not a pipe. */
 long pipe_fcntl_size(vfs_file_t *file, int set, unsigned long arg)

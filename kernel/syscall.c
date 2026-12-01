@@ -622,6 +622,7 @@ static int syscall_takes_fd0(long n)
 	case SYS_ARCH_SIGNALFD4: case SYS_ARCH_INOTIFY_ADD_WATCH: case SYS_ARCH_INOTIFY_RM_WATCH:
 	case SYS_ARCH_MQ_TIMEDSEND: case SYS_ARCH_MQ_TIMEDRECEIVE: case SYS_ARCH_MQ_GETSETATTR:
 	case SYS_ARCH_SPLICE: case SYS_ARCH_COPY_FILE_RANGE: case SYS_ARCH_FALLOCATE:
+	case SYS_ARCH_TEE: case SYS_ARCH_VMSPLICE:
 	case SYS_ARCH_IO_URING_ENTER: case SYS_ARCH_IO_URING_REGISTER:
 	case SYS_ARCH_PIDFD_SEND_SIGNAL: case SYS_ARCH_SETNS:
 	ARCH_SYSCALL_LEGACY_FD_CASES
@@ -1036,6 +1037,8 @@ static int syscall_time_net(long n, const long *a, long *ret)
 	case SYS_ARCH_TKILL:       *ret = sys_tkill((pid_t)a[0], (int)a[1]); break;
 	case SYS_ARCH_CLOCK_NANOSLEEP: *ret = sys_clock_nanosleep((int)a[0], (int)a[1], (linux_timespec_t*)a[2], (linux_timespec_t*)a[3]); break;
 	case SYS_ARCH_WAITID:      *ret = sys_waitid((int)a[0], (int)a[1], (void*)a[2], (int)a[3], (void*)a[4]); break;
+	case SYS_ARCH_TEE:         *ret = sys_tee((int)a[0], (int)a[1], (size_t)a[2], (unsigned int)a[3]); break;
+	case SYS_ARCH_VMSPLICE:    *ret = sys_vmsplice((int)a[0], (const void *)a[1], (unsigned long)a[2], (unsigned int)a[3]); break;
 	case SYS_ARCH_SPLICE:      *ret = sys_splice((int)a[0], (off_t*)a[1], (int)a[2], (off_t*)a[3], (size_t)a[4], (unsigned int)a[5]); break;
 	case SYS_ARCH_FALLOCATE:   *ret = sys_fallocate((int)a[0], (int)a[1], (off_t)a[2], (off_t)a[3]); break;
 	case SYS_ARCH_COPY_FILE_RANGE: *ret = sys_copy_file_range((int)a[0], (off_t*)a[1], (int)a[2], (off_t*)a[3], (size_t)a[4], (unsigned int)a[5]); break;

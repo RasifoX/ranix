@@ -115,6 +115,8 @@ typedef struct {
 #define SYS_ARCH_PPOLL             73
 #define SYS_ARCH_SIGNALFD4         74
 #define SYS_ARCH_SPLICE            76
+#define SYS_ARCH_TEE               77
+#define SYS_ARCH_VMSPLICE          75
 #define SYS_ARCH_READLINKAT        78
 #define SYS_ARCH_NEWFSTATAT        79
 #define SYS_ARCH_FSTAT             80

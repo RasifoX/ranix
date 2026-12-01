@@ -274,6 +274,8 @@ void mips_syscall_ret(arch_context_t *ctx, long v);
 #define SYS_ARCH_PPOLL                      4414   /* ppoll_time64: 64-bit time, as the kernel's structs */
 #define SYS_ARCH_UNSHARE                    4303
 #define SYS_ARCH_SPLICE                     4304
+#define SYS_ARCH_TEE                        4306
+#define SYS_ARCH_VMSPLICE                   4307
 #define SYS_ARCH_SYNC_FILE_RANGE            4305
 #define SYS_ARCH_SET_ROBUST_LIST            4309
 #define SYS_ARCH_GET_ROBUST_LIST            4310
