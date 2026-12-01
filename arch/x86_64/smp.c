@@ -112,7 +112,17 @@ void lapic_lvt_perf_nmi(void)
 /* An IPI: lo is the ICR's low word (mode, vector), apic_id the destination. */
 static void lapic_icr(uint32_t apic_id, uint32_t lo)
 {
-	if (x2apic) { msr_put(X2APIC_MSR(LAPIC_ICR_LO), ((uint64_t)apic_id << 32) | lo); return; }
+	if (x2apic) {
+		/* A WRMSR to an x2APIC register is not serializing (SDM 10.12.3): the
+		 * IPI can reach the target while this CPU's earlier stores still sit
+		 * in its store buffer, and the target then finds the work it was sent
+		 * for not there yet (need_resched still 0, an empty runqueue) and
+		 * sleeps on. Linux fences first (weak_wrmsr_fence: MFENCE; LFENCE). The
+		 * xAPIC MMIO write below is uncached and ordered after them anyway. */
+		__asm__ volatile("mfence; lfence" ::: "memory");
+		msr_put(X2APIC_MSR(LAPIC_ICR_LO), ((uint64_t)apic_id << 32) | lo);
+		return;
+	}
 	uint64_t f = irq_save();   /* an interrupt sending its own IPI between the two writes */
 	while (lapic[LAPIC_ICR_LO / 4] & (1u << 12))   /* the last one still in delivery */
 		__asm__ volatile("pause" ::: "memory");
