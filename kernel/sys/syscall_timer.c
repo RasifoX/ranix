@@ -305,9 +305,16 @@ static long sys_timer_settime(int id, int flags, const kits_t *unew, kits_t *uol
 			clock_boot_offset(&bs, &bn);
 			base += (uint64_t)bs * NS + (uint64_t)bn;
 		}
-		val = val > base ? val - base : 1;
+		/* in the past, it expired then, and a periodic timer has missed every
+		 * interval since, as Linux counts them (LTP timer_settime03: a start
+		 * 3 s back at 1 ns wants the overrun capped at INT_MAX; taken as now,
+		 * Ranix counted a few thousand) */
+		if (val > base) val = now + (val - base);
+		else            val = base - val < now ? now - (base - val) : 1;
+	} else if (val) {
+		val += now;
 	}
-	t->next_ns = val ? now + val : 0;
+	t->next_ns = val;
 	t->interval_ns = val ? (uint64_t)n.interval.sec * NS + (uint64_t)n.interval.nsec : 0;
 	t->overrun = 0;
 	int kick = t->next_ns != 0;
