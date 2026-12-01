@@ -194,16 +194,23 @@ static uint64_t locked_bytes(process_t *p, uint64_t start, uint64_t end, uint64_
 	return total;
 }
 
-/* Is every page of [start, end) in some VMA? mlock and munlock of a hole are ENOMEM. */
+/* Is every page of [start, end) mapped? mlock, munlock and madvise of a hole
+ * are ENOMEM. A page counts when a VMA covers it, or, outside every VMA, when
+ * the page tables hold it (present or swapped out): the heap (brk) and the
+ * stack have no VMA here, and a hole check by VMAs alone called them holes
+ * (madvise of the heap said ENOMEM where Linux says EINVAL for a locked one). */
 static int range_mapped(process_t *p, uint64_t start, uint64_t end)
 {
 	uint64_t cur = start;
 	uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
-	int moved = 1;
-	while (cur < end && moved) {
-		moved = 0;
+	while (cur < end) {
+		int moved = 0;
 		for (vma_t *v = p->vm->vmas; v; v = v->next)
 			if (cur >= v->vaddr && cur < v->vaddr + v->size) { cur = v->vaddr + v->size; moved = 1; }
+		if (moved) continue;
+		uint64_t *pte = arch_pte_find(p->vm, cur);
+		if (!arch_vm_get_paddr(p->vm->root, cur) && !(pte && swp_pte_is(*pte))) break;
+		cur += PAGE_SIZE;
 	}
 	spin_unlock_irq(&p->vm->fault_lock, cf);
 	return cur >= end;
@@ -1093,11 +1100,89 @@ static long mm_lru_check(process_t *p, uint64_t addr, size_t len)
 static void mm_set_vflag(process_t *p, uint64_t addr, size_t len, uint32_t flag, int on);
 static long madv_fork_check(process_t *p, uint64_t addr, size_t len, int wipe);
 
+/* What Linux's madvise checks on each VMA of the range before acting
+ * (madvise_dontneed_free_valid_vma, madvise_remove): DONTNEED and FREE skip
+ * nothing locked (EINVAL), FREE takes private anonymous memory only, REMOVE
+ * needs a shared mapping of a file it may write (EINVAL locked or no file,
+ * EACCES else). Ranix dropped the pages of a locked range and took FREE on a
+ * file (LTP madvise02). */
+static long madv_vma_check(process_t *p, uint64_t addr, uint64_t end, int advice)
+{
+	/* after mlockall the heap and stack, which have no VMA, are locked too */
+	long r = p->vm->locked_all && (advice == MADV_DONTNEED || advice == MADV_FREE || advice == MADV_REMOVE)
+	         ? -EINVAL : 0;
+	uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
+	for (vma_t *v = p->vm->vmas; v && !r; v = v->next) {
+		if (v->vaddr >= end || v->vaddr + v->size <= addr) continue;
+		uint32_t fl = v->flags;
+		if ((advice == MADV_DONTNEED || advice == MADV_FREE || advice == MADV_REMOVE) && (fl & VMA_LOCKED))
+			r = -EINVAL;
+		else if (advice == MADV_FREE && (!(fl & VMA_ANON) || (fl & VMA_SHARED)))
+			r = -EINVAL;
+		else if (advice == MADV_REMOVE && (fl & VMA_ANON) && !(fl & VMA_SHARED))
+			r = -EINVAL;   /* no file behind it */
+		else if (advice == MADV_REMOVE && (!(fl & VMA_SHARED) || (fl & VMA_NOWRITE)))
+			r = -EACCES;
+	}
+	spin_unlock_irq(&p->vm->fault_lock, cf);
+	return r;
+}
+
+/* MADV_REMOVE: punch the range out of the file behind each VMA (as fallocate
+ * PUNCH_HOLE|KEEP_SIZE), so it reads zeros through every mapping and the file;
+ * a filesystem that cannot punch holes says EOPNOTSUPP, as do Ranix's shared
+ * anonymous and eagerly copied mappings, which have no file to punch here. */
+static long madv_remove(process_t *p, uint64_t addr, uint64_t end)
+{
+	for (uint64_t cur = addr; cur < end; ) {
+		vfs_file_t *f = NULL;
+		uint64_t off = 0, stop = end;
+		int in_vma = 0;
+		uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
+		for (vma_t *v = p->vm->vmas; v; v = v->next) {
+			if (cur < v->vaddr || cur >= v->vaddr + v->size) continue;
+			in_vma = 1;
+			if (v->file && v->file->inode) {
+				f = v->file;   /* held past the lock: the punch can sleep */
+				atomic_fetch_add32((volatile uint32_t *)&f->refcount, 1);
+				off = v->pgoff + (cur - v->vaddr);
+			}
+			if (v->vaddr + v->size < stop) stop = v->vaddr + v->size;
+			break;
+		}
+		spin_unlock_irq(&p->vm->fault_lock, cf);
+		if (!in_vma) return -EINVAL;   /* the heap or stack (no VMA): anonymous, no file */
+		if (!f) return -EOPNOTSUPP;
+		vfs_inode_t *in = f->inode;
+		long r = in->fops && in->fops->punch_hole ? in->fops->punch_hole(in, off, stop - cur) : -EOPNOTSUPP;
+		fput(f);
+		if (r) return r;
+		cur = stop;
+	}
+	return 0;
+}
+
 static long sys_madvise(uint64_t addr, size_t len, int advice)
 {
 	process_t *p = task_current();
 	if (addr & (PAGE_SIZE - 1)) return -EINVAL;
 	if (len >= USER_SPAN || !access_ok((void *)addr, len)) return -ENOMEM;
+	switch (advice) {   /* Linux's madvise_behavior_valid, without KSM */
+	case MADV_NORMAL: case MADV_RANDOM: case MADV_SEQUENTIAL: case MADV_WILLNEED:
+	case MADV_DONTNEED: case MADV_FREE: case MADV_REMOVE: case MADV_DONTFORK: case MADV_DOFORK:
+	case MADV_WIPEONFORK: case MADV_KEEPONFORK: case MADV_HUGEPAGE: case MADV_NOHUGEPAGE:
+	case MADV_DONTDUMP: case MADV_DODUMP: case MADV_COLD: case MADV_PAGEOUT: case MADV_POPULATE_READ:
+	case MADV_POPULATE_WRITE: case MADV_DONTNEED_LOCKED: case MADV_COLLAPSE:
+		break;
+	default:
+		return -EINVAL;   /* MERGEABLE/UNMERGEABLE (no KSM), or unknown */
+	}
+	uint64_t end = addr + ((len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1));
+	if (end == addr) return 0;
+	/* a hole in the range is ENOMEM (Linux's madvise_walk_vmas) */
+	if (!range_mapped(p, addr, end)) return -ENOMEM;
+	long chk = madv_vma_check(p, addr, end, advice);
+	if (chk) return chk;
 	switch (advice) {
 	case MADV_HUGEPAGE: {
 		uint64_t start = (addr + HUGE_PAGE_SIZE - 1) & HUGE_PAGE_MASK;
@@ -1115,6 +1200,8 @@ static long sys_madvise(uint64_t addr, size_t len, int advice)
 	}
 	case MADV_DONTNEED:
 	case MADV_FREE:            mm_drop(p, addr, len);     return 0;
+	case MADV_DONTNEED_LOCKED: mm_drop(p, addr, len);     return 0;   /* locked too, by request */
+	case MADV_REMOVE:          return madv_remove(p, addr, end);
 	case MADV_DONTFORK:
 	case MADV_DOFORK:
 	case MADV_WIPEONFORK:
@@ -1128,9 +1215,8 @@ static long sys_madvise(uint64_t addr, size_t len, int advice)
 		return 0;
 	}
 	case MADV_NORMAL: case MADV_RANDOM: case MADV_SEQUENTIAL: case MADV_NOHUGEPAGE:
-	case MADV_REMOVE: case MADV_MERGEABLE: case MADV_UNMERGEABLE: case MADV_DONTDUMP:
-	case MADV_DODUMP: case MADV_POPULATE_READ: case MADV_POPULATE_WRITE:
-	case MADV_DONTNEED_LOCKED: case MADV_COLLAPSE:
+	case MADV_DONTDUMP: case MADV_DODUMP: case MADV_POPULATE_READ: case MADV_POPULATE_WRITE:
+	case MADV_COLLAPSE:
 		return 0;   /* advisory here, or not modelled: no effect */
 	default:
 		return -EINVAL;   /* as Linux: advice it does not know */

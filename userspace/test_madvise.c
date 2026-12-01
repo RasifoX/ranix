@@ -3,10 +3,13 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 /*
- * madvise + mlock behaviour check. mlock must prefault+pin; MADV_DONTNEED must
- * drop the pages so an anonymous re-read returns zero (a no-op stub would still
- * see the old pattern); MADV_WILLNEED must keep data intact and return 0.
+ * madvise + mlock behaviour check. mlock must prefault+pin; MADV_DONTNEED on a
+ * locked range is EINVAL and keeps the data (as Linux; this test expected the
+ * pages dropped, which Linux refuses); unlocked, MADV_DONTNEED must drop the
+ * pages so an anonymous re-read returns zero (a no-op stub would still see the
+ * old pattern); MADV_WILLNEED must keep data intact and return 0.
  */
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
@@ -26,6 +29,9 @@ int main(void)
 	for (size_t i = 0; i < len; i += 4096)
 		if (p[i] != 0xAB) { puts("FAIL write"); return 1; }
 
+	if (madvise(p, len, MADV_DONTNEED) != -1 || errno != EINVAL) { puts("FAIL locked dontneed"); return 1; }
+	if (p[0] != 0xAB) { puts("CORRUPT locked page dropped"); return 1; }
+	munlock(p, len);
 	if (madvise(p, len, MADV_DONTNEED) != 0) { puts("FAIL madvise"); return 1; }
 	for (size_t i = 0; i < len; i += 4096)
 		if (p[i] != 0) { puts("CORRUPT dontneed-not-zero"); return 1; }
