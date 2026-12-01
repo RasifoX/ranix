@@ -1891,6 +1891,45 @@ static long sock_sendto(socket_t *s, int nonblock, const void *buf, size_t len,
     return sendto_ipv4(s, buf, len, kaddr, addrlen, fop);
 }
 
+/* IPv4 multicast membership, kept as Linux keeps it per socket: a group joined
+ * twice is EADDRINUSE, one never joined cannot be left (EADDRNOTAVAIL), at most
+ * 20, only multicast addresses. A socket accept() makes starts with none. The
+ * options were taken and forgotten, so leaving a group the socket never joined
+ * succeeded (LTP accept02). Membership is bookkeeping only: Ranix receives no
+ * multicast traffic yet. opt: IP_ADD_MEMBERSHIP 35, IP_DROP_MEMBERSHIP 36
+ * (ip_mreq: the group first), MCAST_JOIN_GROUP 42, MCAST_LEAVE_GROUP 45
+ * (group_req: an interface, then a sockaddr_storage aligned as long). */
+static long ip_membership(socket_t *s, int opt, const void *val, uint32_t len)
+{
+    if (s->domain != AF_INET) return -ENOPROTOOPT;
+    uint32_t g;
+    if (opt == 35 || opt == 36) {
+        uint8_t m[8];
+        if (len < sizeof(m)) return -EINVAL;
+        if (!val || copy_from_user(m, val, sizeof(m)) != 0) return -EFAULT;
+        g = (uint32_t)m[0] << 24 | (uint32_t)m[1] << 16 | (uint32_t)m[2] << 8 | m[3];
+    } else {
+        size_t off = sizeof(unsigned long);   /* gr_group after gr_interface */
+        uint8_t sa[8];
+        if (len < off + 16) return -EINVAL;
+        if (!val || copy_from_user(sa, (const uint8_t *)val + off, sizeof(sa)) != 0) return -EFAULT;
+        if ((sa[0] | sa[1] << 8) != AF_INET) return -EINVAL;
+        g = (uint32_t)sa[4] << 24 | (uint32_t)sa[5] << 16 | (uint32_t)sa[6] << 8 | sa[7];
+    }
+    if ((g >> 28) != 0xE) return -EINVAL;
+    int at = -1;
+    for (int i = 0; i < s->mc4_n; i++) if (s->mc4[i] == g) at = i;
+    if (opt == 35 || opt == 42) {
+        if (at >= 0) return -EADDRINUSE;
+        if (s->mc4_n >= 20) return -ENOBUFS;
+        s->mc4[s->mc4_n++] = g;
+        return 0;
+    }
+    if (at < 0) return -EADDRNOTAVAIL;
+    s->mc4[at] = s->mc4[--s->mc4_n];
+    return 0;
+}
+
 #define MSG_OOB_      0x1
 #define MSG_NOSIGNAL_ 0x4000
 
@@ -2910,6 +2949,8 @@ static long sys_setsockopt(int fd, int lv, int opt, const void *val, uint32_t le
 		if (opt >= 4 && opt <= 6) return iv > 0 ? 0 : -22;
 		return -ENOPROTOOPT;
 	}
+	if (lv == 0 /* IPPROTO_IP */ && (opt == 35 || opt == 36 || opt == 42 || opt == 45))
+		return ip_membership(s, opt, val, len);
 	if (lv == 0 /* IPPROTO_IP */ && (opt == 15 /* IP_FREEBIND */ || opt == 19 /* IP_TRANSPARENT */)) {
 		if (opt == 19 && iv && !net_cap_ok(CAP_NET_ADMIN)) return -EPERM;   /* Linux: CAP_NET_RAW or ADMIN */
 		s->ip_freebind = iv ? 1 : 0;

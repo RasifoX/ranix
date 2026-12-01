@@ -1,0 +1,51 @@
+// SPDX-FileCopyrightText: 2026 RasifoX
+// SPDX-License-Identifier: EUPL-1.2
+/* IPv4 multicast membership per socket, as Linux: joining a group twice is
+ * EADDRINUSE, leaving one never joined EADDRNOTAVAIL, a unicast address EINVAL;
+ * a socket accept() makes has none of its listener's groups. Ranix took and
+ * forgot the options, so any leave succeeded (LTP accept02). OK. */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+static void grp(struct group_req *g, const char *ip)
+{
+	memset(g, 0, sizeof *g);
+	struct sockaddr_in *a = (struct sockaddr_in *)&g->gr_group;
+	a->sin_family = AF_INET;
+	inet_pton(AF_INET, ip, &a->sin_addr);
+}
+
+int main(void)
+{
+	struct group_req g;
+	grp(&g, "224.0.0.123");
+	int l = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+	struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+	socklen_t al = sizeof a;
+	setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+	if (setsockopt(l, IPPROTO_IP, MCAST_JOIN_GROUP, &g, sizeof g)) { printf("FAIL join: errno %d\n", errno); return 1; }
+	if (setsockopt(l, IPPROTO_IP, MCAST_JOIN_GROUP, &g, sizeof g) != -1 || errno != EADDRINUSE) { printf("FAIL join twice: errno %d, want EADDRINUSE\n", errno); return 1; }
+	if (bind(l, (void *)&a, sizeof a) || listen(l, 1) || getsockname(l, (void *)&a, &al)) { puts("FAIL listen"); return 1; }
+	int c = socket(AF_INET, SOCK_STREAM, 0);
+	if (connect(c, (void *)&a, sizeof a)) { puts("FAIL connect"); return 1; }
+	int s = accept(l, NULL, NULL);
+	if (s < 0) { puts("FAIL accept"); return 1; }
+	if (setsockopt(s, IPPROTO_IP, MCAST_LEAVE_GROUP, &g, sizeof g) != -1 || errno != EADDRNOTAVAIL) { printf("FAIL accepted socket left its listener's group: errno %d, want EADDRNOTAVAIL\n", errno); return 1; }
+	if (setsockopt(l, IPPROTO_IP, MCAST_LEAVE_GROUP, &g, sizeof g)) { printf("FAIL leave: errno %d\n", errno); return 1; }
+	if (setsockopt(l, IPPROTO_IP, MCAST_LEAVE_GROUP, &g, sizeof g) != -1 || errno != EADDRNOTAVAIL) { printf("FAIL leave twice: errno %d, want EADDRNOTAVAIL\n", errno); return 1; }
+	struct ip_mreq m = { .imr_interface.s_addr = htonl(INADDR_ANY) };
+	inet_pton(AF_INET, "10.1.2.3", &m.imr_multiaddr);
+	int u = socket(AF_INET, SOCK_DGRAM, 0);
+	if (setsockopt(u, IPPROTO_IP, IP_ADD_MEMBERSHIP, &m, sizeof m) != -1 || errno != EINVAL) { printf("FAIL a unicast group: errno %d, want EINVAL\n", errno); return 1; }
+	inet_pton(AF_INET, "239.1.2.3", &m.imr_multiaddr);
+	if (setsockopt(u, IPPROTO_IP, IP_ADD_MEMBERSHIP, &m, sizeof m) || setsockopt(u, IPPROTO_IP, IP_DROP_MEMBERSHIP, &m, sizeof m)) { printf("FAIL ip_mreq join/drop: errno %d\n", errno); return 1; }
+	close(u); close(s); close(c); close(l);
+	puts("OK");
+	return 0;
+}
