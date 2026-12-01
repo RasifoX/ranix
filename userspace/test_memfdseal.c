@@ -42,6 +42,14 @@ int main(void)
 	if (ftruncate(s, 16384) != -1 || errno != EPERM) FAIL("grow under F_SEAL_GROW: errno %d", errno);
 	if (fcntl(s, F_ADD_SEALS, F_SEAL_SEAL) || fcntl(s, F_ADD_SEALS, F_SEAL_GROW) != -1 || errno != EPERM)
 		FAIL("seals after F_SEAL_SEAL: errno %d", errno);
+	{   /* a reopen through /proc/self/fd is the same memfd, seals and all */
+		char p[64];
+		snprintf(p, sizeof p, "/proc/self/fd/%d", s);
+		int r = open(p, O_RDWR);
+		if (r < 0) FAIL("reopen through %s: errno %d", p, errno);
+		if (fcntl(r, F_GET_SEALS) != fcntl(s, F_GET_SEALS)) FAIL("the reopened memfd has other seals");
+		close(r);
+	}
 	if (fcntl(0, F_GET_SEALS) != -1 || errno != EINVAL) FAIL("F_GET_SEALS on stdin: errno %d", errno);
 	char longname[260];
 	memset(longname, 'a', sizeof longname - 1); longname[sizeof longname - 1] = 0;

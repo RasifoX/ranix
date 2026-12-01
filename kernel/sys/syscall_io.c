@@ -1004,9 +1004,11 @@ static long proc_fd_reopen(const char *kp, int flags, int pipes_only)
 	if (!of) return -ENOENT;
 	/* a file, or a pipe or FIFO: a new open of the same, as Linux */
 	if (!of->inode || !(S_ISREG(of->inode->mode) || S_ISFIFO(of->inode->mode))) { fput(of); return -ENOENT; }
-	/* after ENXIO only a pipe: that is the open naming no file of this tree (a
-	 * chroot's copy behind fd/N), and it stays refused */
-	if (pipes_only && !S_ISFIFO(of->inode->mode)) { fput(of); return -ENXIO; }
+	/* after ENXIO only a pipe or a memfd: that is the open naming no file of
+	 * this tree (a chroot's copy behind fd/N), and it stays refused. A memfd
+	 * has no name in any tree either, and Linux reopens it this way (LTP
+	 * memfd_create01: open(/proc/self/fd/N) was ENXIO) */
+	if (pipes_only && !S_ISFIFO(of->inode->mode) && !of->inode->memfd) { fput(of); return -ENXIO; }
 	int anon = vfs_is_anon_pipe(of->inode);   /* frees its own inode: no open count on it */
 	int deny = reopen_check(of, flags);
 	if (deny) { fput(of); return deny; }
