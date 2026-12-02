@@ -2191,6 +2191,7 @@ static void exec_set_names(process_t *p, const char *kpath, const char *exe_real
 	const char *last_slash = kpath;
 	for (int j = 0; kpath[j]; j++) if (kpath[j] == '/') last_slash = kpath + j + 1;
 
+	p->execed = 1;
 	int nlen = 0;
 	while (last_slash[nlen] && nlen < PROC_NAME_MAX - 1) {
 		p->name[nlen] = last_slash[nlen];

@@ -1195,9 +1195,17 @@ static long sys_setpgid(pid_t pid, pid_t pgid) {
 	process_t *par = proc_get(p->ppid);
 	pid_t pgrp = pgid ? pid_from_user(pgid) : (pid_t)p->pid;
 	long r = 0;
-	if (p->tgid != cur->tgid && (!par || par->tgid != cur->tgid))
+	/* Linux's order: not the caller or its child ESRCH; a child in another
+	 * session EPERM, one that has run exec EACCES (LTP setpgid03); a session
+	 * leader EPERM */
+	int child = p->tgid != cur->tgid;
+	if (child && (!par || par->tgid != cur->tgid))
 		r = -3;
-	else if (p->sid != cur->sid || p->sid == (pid_t)p->pid)
+	else if (p->sid != cur->sid)
+		r = -1;
+	else if (child && p->execed)
+		r = -EACCES;
+	else if (p->sid == (pid_t)p->pid)
 		r = -1;
 	else if (pgrp != (pid_t)p->pid && (!pgrp || !task_pgrp_in_session(pgrp, p->sid)))
 		r = -1;
