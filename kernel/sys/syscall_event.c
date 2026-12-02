@@ -349,10 +349,13 @@ static long sys_timerfd_create(int clockid, int flags)
     return fd;
 }
 
-static timerfd_t *fd_to_timerfd(int fd)
+/* fd's timerfd, as Linux timerfd_fget: *err is EBADF when fd is not open and
+ * EINVAL when it is open on something else (LTP timerfd_settime01/gettime01) */
+static timerfd_t *fd_to_timerfd(int fd, long *err)
 {
     process_t  *p = task_current();
     vfs_file_t *f = fd_get(p->fds, fd);
+    *err = f ? -EINVAL : -EBADF;
     if (!f || !f->inode || f->inode->fops != &timerfd_fops) return NULL;
     return (timerfd_t *)f->inode->priv;
 }
@@ -361,14 +364,16 @@ static long sys_timerfd_settime(int fd, int flags,
                                 const linux_itimerspec_t *unew,
                                 linux_itimerspec_t *uold)
 {
-    timerfd_t *t = fd_to_timerfd(fd);
-    if (!t) return -EBADF;
+    /* as Linux: the value and the flags are checked before the fd */
     linux_itimerspec_t kn;
     if (copy_from_user(&kn, unew, sizeof(kn)) != 0) return -EFAULT;
     if (flags & ~3) return -EINVAL;
     if (kn.it_value.tv_sec < 0 || kn.it_interval.tv_sec < 0 ||
         (uint64_t)kn.it_value.tv_nsec >= 1000000000UL ||
         (uint64_t)kn.it_interval.tv_nsec >= 1000000000UL) return -EINVAL;
+    long terr;
+    timerfd_t *t = fd_to_timerfd(fd, &terr);
+    if (!t) return terr;
 
 
     uint64_t new_interval_ns = (uint64_t)kn.it_interval.tv_sec * 1000000000UL
@@ -421,8 +426,9 @@ static long sys_timerfd_settime(int fd, int flags,
 
 static long sys_timerfd_gettime(int fd, linux_itimerspec_t *ucur)
 {
-    timerfd_t *t = fd_to_timerfd(fd);
-    if (!t) return -EBADF;
+    long terr;
+    timerfd_t *t = fd_to_timerfd(fd, &terr);
+    if (!t) return terr;
 
     linux_itimerspec_t ko = {{0,0},{0,0}};
     uint64_t now = mono_ns();

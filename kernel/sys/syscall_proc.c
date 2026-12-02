@@ -62,9 +62,26 @@ static long sys_uname(linux_utsname_t *uts)
  * Only CLONE_NEWUTS is supported: it gives the caller a private copy of the
  * UTS namespace, so later sethostname/uname changes stay local.
  */
+#define UNSHARE_VM      0x00000100UL   /* Linux values */
+#define UNSHARE_SIGHAND 0x00000800UL
+#define UNSHARE_THREAD  0x00010000UL
+#define UNSHARE_SYSVSEM 0x00040000UL
+
 static long sys_unshare(unsigned long flags)
 {
 	process_t *p = task_current();
+	/* as Linux check_unshare_flags, before any permission check: an unknown
+	 * flag is EINVAL (unshare(-1) succeeded), and unsharing the thread, the
+	 * signal table or the address space is only possible for a task that
+	 * already has them alone, which leaves nothing to do. SYSVSEM: Ranix keeps
+	 * no semaphore undo list, so there is none to detach. */
+	const unsigned long known = UNSHARE_VM | CLONE_FS | CLONE_FILES | UNSHARE_SIGHAND |
+	                            UNSHARE_THREAD | UNSHARE_SYSVSEM | CLONE_NEW_ANY | CLONE_NEWTIME;
+	if (flags & ~known) return -EINVAL;
+	if ((flags & (UNSHARE_THREAD | UNSHARE_SIGHAND | UNSHARE_VM)) && proc_thread_count(p->tgid) > 1)
+		return -EINVAL;
+	if ((flags & (UNSHARE_SIGHAND | UNSHARE_VM)) && p->sighand && p->sighand->refcount > 1)
+		return -EINVAL;
 	if (!may_create_ns(p, flags)) return -EPERM;
 	if (flags & CLONE_FILES) {   /* a private copy: closes here stop reaching the others */
 		int e = fd_table_unshare(&p->fds);
