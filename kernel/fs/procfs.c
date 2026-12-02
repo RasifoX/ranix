@@ -2025,6 +2025,7 @@ static vfs_inode_t *procfs_fdinfodir_inode(int pid)
 
 typedef struct {
 	int pid;
+	int thread;   /* /proc/PID/task/TID: a thread's own dir, which has no task/ */
 } procfs_piddir_priv_t;
 
 /* ── /proc/<pid>/{exe,cwd,root} symlinks ─────────────────────── */
@@ -2874,14 +2875,14 @@ static vfs_inode_t *procfs_asessroot_inode(void)
 
 static vfs_inode_t *procfs_taskdir_inode(int pid);
 
-static vfs_inode_t *procfs_piddir_entry(int pid, const char *name);
+static vfs_inode_t *procfs_piddir_entry(int pid, const char *name, int thread);
 
 /* Each entry with Linux's mode, and owned as task_dump_owner says */
 static vfs_inode_t *procfs_piddir_lookup(vfs_inode_t *dir, const char *name)
 {
 	procfs_piddir_priv_t *pp = dir->priv;
 	if (!pp) return NULL;
-	vfs_inode_t *in = procfs_piddir_entry(pp->pid, name);
+	vfs_inode_t *in = procfs_piddir_entry(pp->pid, name, pp->thread);
 	if (!in || strcmp(name, "asess") == 0) return in;
 	if (strcmp(name, "syscall") == 0 || strcmp(name, "auxv") == 0)
 		in->mode = S_IFREG | 0400;
@@ -2901,10 +2902,12 @@ static vfs_inode_t *procfs_piddir_lookup(vfs_inode_t *dir, const char *name)
 	return in;
 }
 
-static vfs_inode_t *procfs_piddir_entry(int pid, const char *name)
+static vfs_inode_t *procfs_piddir_entry(int pid, const char *name, int thread)
 {
+	/* as Linux, a thread's dir has no task/: task/TID/task/TID/... recursed
+	 * without end (LTP proc01 walked it until a path overflowed its buffer) */
 	if (strcmp(name, "task") == 0)
-		return procfs_taskdir_inode(pid);
+		return thread ? NULL : procfs_taskdir_inode(pid);
 	if (strcmp(name, "fd") == 0)
 		return procfs_fddir_inode(pid);
 	if (strcmp(name, "fdinfo") == 0)
@@ -2944,8 +2947,9 @@ static vfs_inode_t *procfs_piddir_entry(int pid, const char *name)
 
 static int procfs_piddir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
-	if (idx >= (uint32_t)(PID_FILES_N + 4 + PID_LINKS_N)) return -1;
 	procfs_piddir_priv_t *pp = dir->priv;
+	/* the last entry is task/, which a thread's own dir does not have */
+	if (idx >= (uint32_t)(PID_FILES_N + 4 + PID_LINKS_N) - (pp && pp->thread ? 1 : 0)) return -1;
 	int pid = pp ? pp->pid : 0;
 	if (idx < PID_FILES_N) {
 		out->ino      = proc_file_ino(pid, pid_files[idx].type);
@@ -3026,6 +3030,7 @@ static vfs_inode_t *procfs_piddir_inode(int pid)
 	procfs_piddir_priv_t *pp = kmalloc(sizeof(*pp));
 	if (!pp) { kfree(in); return NULL; }
 	pp->pid  = pid;
+	pp->thread = 0;
 	in->priv = pp;
 	procfs_owner(in, pid);
 	return in;
@@ -3055,7 +3060,10 @@ static vfs_inode_t *procfs_taskdir_lookup(vfs_inode_t *dir, const char *name)
 	vfs_inode_t *in = procfs_piddir_inode(tid);
 	/* distinct ino from /proc/<tid>: the leader's task/<tid> shares pid==tid and
 	 * would otherwise alias the top-level pid dir. */
-	if (in) in->ino = proc_ino_alloc();
+	if (in) {
+		in->ino = proc_ino_alloc();
+		((procfs_piddir_priv_t *)in->priv)->thread = 1;
+	}
 	return in;
 }
 /* Enumerate the tgid's live threads. Each readdir(idx) returns the idx-th
@@ -3121,6 +3129,7 @@ static vfs_inode_t *procfs_taskdir_inode(int pid)
 	procfs_piddir_priv_t *pp = kmalloc(sizeof(*pp));
 	if (!pp) { kfree(in); return NULL; }
 	pp->pid  = pid;
+	pp->thread = 0;
 	in->priv = pp;
 	return in;
 }
