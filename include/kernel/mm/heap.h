@@ -8,6 +8,7 @@
 #include <uapi/types.h>
 
 void heap_init(void);
+void heap_trace_init(void);   /* after the command line: ranix.test_hooks or ranix.kfree_trace keep kfree's deep trail */
 void *kmalloc(size_t size);
 void *kmalloc_buf(size_t size);   /* not zeroed: a buffer filled before it is read (paths) */
 void kfree(void *ptr);

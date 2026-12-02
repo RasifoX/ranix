@@ -643,6 +643,7 @@ void kernel_main(void)
 	claim_init();                   /* /dev/claim: visible resource claims (kernel/claim.c) */
 	swap_kswapd_start();            /* the memory keeper: swap drain, leak scan; reclaim once swap is on */
 	mm_reclaim_ready = 1;           /* per-CPU areas exist: a failed allocation may reclaim (buddy.c) */
+	heap_trace_init();              /* kfree's deep trail on test and trace kernels (heap.c) */
 	input_core_init();
 	tty_core_init();
 	pty_init();

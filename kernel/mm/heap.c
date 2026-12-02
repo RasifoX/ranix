@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/cmdline.h>
 #include <kernel/hal.h>
 #include <kernel/kprintf.h>
 #include <kernel/lib/string.h>
@@ -199,10 +200,20 @@ void *kmalloc_buf(size_t size) {
     return p;
 }
 
-/* The last frees and who made them: a block freed twice names its first freer. */
+/* The last frees and who made them: a block freed twice names its first freer.
+ * The caller is always kept; its two callers above (a walk of the frame chain,
+ * under heap_lock) only on kernels booted with ranix.test_hooks or
+ * ranix.kfree_trace: that walk was ~9% of an open and close of /proc/self/stat
+ * on Casper (3880 -> 3530 ns), the one measure still slower than Linux. */
 #define FREE_RING 512
 static struct { void *ptr, *by, *by1, *by2; } free_ring[FREE_RING];
 static uint32_t free_at;
+static int free_trace_deep;
+
+void heap_trace_init(void)
+{
+    free_trace_deep = cmdline_has("ranix.test_hooks") || cmdline_has("ranix.kfree_trace");
+}
 uint64_t heap_bad_frees;   /* /proc/vmstat kfree_bad: the suite fails on any */
 
 /* The callers one and two frames above kfree's caller, through the frame
@@ -257,8 +268,11 @@ void kfree(void *ptr) {
     if (hdr->magic == HEAP_LARGE || hdr->magic == HEAP_MAGIC) {
         free_ring[free_at % FREE_RING].ptr = ptr;
         free_ring[free_at % FREE_RING].by = ARCH_RETURN_ADDRESS(0);
-        caller_frames(__builtin_frame_address(0), &free_ring[free_at % FREE_RING].by1,
-                      &free_ring[free_at % FREE_RING].by2);
+        if (free_trace_deep)
+            caller_frames(__builtin_frame_address(0), &free_ring[free_at % FREE_RING].by1,
+                          &free_ring[free_at % FREE_RING].by2);
+        else
+            free_ring[free_at % FREE_RING].by1 = free_ring[free_at % FREE_RING].by2 = NULL;
         free_at++;
     }
 
