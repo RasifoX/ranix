@@ -39,6 +39,9 @@ extern int fs_nr_open;
 #ifndef RLIMIT_AS
 #define RLIMIT_AS      9
 #endif
+#ifndef RLIMIT_SIGPENDING
+#define RLIMIT_SIGPENDING 11   /* queued signals: the same number on every ABI */
+#endif
 #define RLIM_NLIMITS   16
 #define RLIM_INFINITY  ((uint64_t)-1)
 

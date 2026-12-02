@@ -82,7 +82,8 @@ typedef struct sigqueue {
 	uint64_t  si_value;   /* union sigval (sival_int / sival_ptr) */
 } sigqueue_t;
 
-#define SIGQUEUE_MAX  256   /* per-process cap; overflow → -EAGAIN */
+#define SIGQUEUE_MAX  256   /* per-process cap by default (RLIMIT_SIGPENDING); overflow → -EAGAIN */
+#define SIGQUEUE_HARD 65536 /* what RLIMIT_SIGPENDING may raise it to: the kernel memory it may pin */
 
 /* Who sent a pending standard signal. Standard signals coalesce, so one record
  * per signal is enough: the first sender wins until the signal is taken (Linux

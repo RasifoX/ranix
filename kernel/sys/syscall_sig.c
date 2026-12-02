@@ -131,6 +131,14 @@ static long sys_kill(pid_t pid, int sig)
  * named thread group (tgid). Threads are individual process_t sharing a tgid,
  * so the tid resolves directly; the tgid check guards against a stale tid that
  * has exited and been reused by an unrelated process. */
+/* A thread that has exited is no target for tkill/tgkill, though its slot may
+ * wait to be reaped (Linux: its pid is detached at exit; LTP tgkill03 sends to
+ * a defunct tid and wants ESRCH). A group leader stays: its pid names the group. */
+static int thread_gone(process_t *t)
+{
+	return t->pid != t->tgid && (t->state == PROC_ZOMBIE || t->state == PROC_DEAD);
+}
+
 static long sys_tgkill(pid_t tgid, pid_t tid, int sig)
 {
 	if (tgid <= 0 || tid <= 0 || sig < 0 || sig > NSIG) return -EINVAL;
@@ -138,6 +146,7 @@ static long sys_tgkill(pid_t tgid, pid_t tid, int sig)
 	process_t *leader = proc_get_user(tgid);
 	long r = 0;
 	if (!t || !leader || t->tgid != leader->pid) r = -ESRCH; /* tid not in tgid */
+	else if (thread_gone(t)) r = -ESRCH;
 	else r = tkill_task(t, sig);
 	proc_put(leader);
 	proc_put(t);
@@ -152,7 +161,7 @@ static long sys_tkill(pid_t tid, int sig)
 	if (tid <= 0 || sig < 0 || sig > NSIG) return -EINVAL;
 	process_t *t = proc_get_user(tid);
 	if (!t) return -ESRCH;
-	long r = tkill_task(t, sig);
+	long r = thread_gone(t) ? -ESRCH : tkill_task(t, sig);
 	proc_put(t);
 	return r;
 }

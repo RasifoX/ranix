@@ -314,7 +314,12 @@ int task_signal_info(process_t *p, int sig, int si_code, pid_t si_pid,
 		if (!target) target = p;
 	}
 
-	if (q && target->sigq_count >= SIGQUEUE_MAX) {
+	/* RLIMIT_SIGPENDING, the target's own (Linux counts per user; Ranix per
+	 * process), within what kernel memory allows: tgkill02 lowers it and wants
+	 * EAGAIN past it, where Ranix's fixed 256 let the signals through */
+	uint64_t qcap = target->rlim_set ? target->rlim_cur[RLIMIT_SIGPENDING] : SIGQUEUE_MAX;
+	if (qcap > SIGQUEUE_HARD) qcap = SIGQUEUE_HARD;
+	if (q && target->sigq_count >= qcap) {
 		if (si_code != SI_USER) {
 			spin_unlock_irq(&sched_lock, f);
 			kfree(q);

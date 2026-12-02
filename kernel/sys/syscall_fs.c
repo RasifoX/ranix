@@ -1111,6 +1111,8 @@ static void rlimit_seed(process_t *p)
 	p->rlim_cur[RLIMIT_NOFILE] = FD_MAX;
 	p->rlim_max[RLIMIT_NOFILE] = FD_MAX;
 	p->rlim_cur[RLIMIT_STACK]  = RLIMIT_STACK_DEFAULT;
+	/* the queued-signal cap the kernel applies, shown as the limit it is */
+	p->rlim_cur[RLIMIT_SIGPENDING] = p->rlim_max[RLIMIT_SIGPENDING] = SIGQUEUE_MAX;
 	if (p->fds) p->rlim_cur[RLIMIT_NOFILE] = p->fds->rlim_nofile;
 	p->rlim_set = 1;
 }
