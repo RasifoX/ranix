@@ -53,10 +53,53 @@ int swap_active(void)
 
 /* Watermarks in pages: min = RAM/256, at least 1 MB; low = 2*min; high = 3*min. */
 uint64_t vm_wmark_low(void);
+/* vm.min_free_kbytes as root set it (min_free_set), else the default below */
+static int      min_free_set;
+static uint64_t min_free_kb;
+
 static uint64_t wmark_min(void)
 {
+	if (min_free_set) {
+		uint64_t pages = min_free_kb / (PAGE_SIZE / 1024);
+		return pages ? pages : 1;   /* reclaim keeps at least a page */
+	}
 	uint64_t m = buddy_total_pages() / 256;
 	return m < 256 ? 256 : m;
+}
+
+/* /proc/sys/vm/min_free_kbytes, as Linux's: the free memory reclaim keeps, in
+ * KB; root sets any value from 0 (Linux's minimum) and reads it back as set;
+ * more than a quarter of memory is refused here, where Linux would let it
+ * starve every allocation */
+uint64_t vm_min_free_kbytes(void) { return min_free_set ? min_free_kb : wmark_min() * (PAGE_SIZE / 1024); }
+int vm_set_min_free_kbytes(uint64_t kb)
+{
+	if (kb / (PAGE_SIZE / 1024) > buddy_total_pages() / 4) return -EINVAL;
+	min_free_kb = kb;
+	min_free_set = 1;
+	return 0;
+}
+
+/* /proc/sys/vm/drop_caches: 1 (and 3) drops the clean ext2 cache, as Linux's
+ * drop_pagecache_sb; dirty blocks stay (sync first). 2 (dentries, inodes) has
+ * nothing more to drop here. Returns the pages freed. */
+uint64_t vm_drop_caches(int what)
+{
+	uint64_t total = 0;
+#if IS_ENABLED(CONFIG_FS_EXT2)
+	/* in batches, the CPU given back between them: one sweep of everything
+	 * would hold ext2's locks with interrupts off for all of it */
+	if (what & 1) {
+		uint64_t n;
+		while ((n = ext2_shrink(1024)) > 0 && !task_has_actionable_signal()) {
+			total += n;
+			cond_resched();
+		}
+	}
+#else
+	(void)what;
+#endif
+	return total;
 }
 
 typedef struct {

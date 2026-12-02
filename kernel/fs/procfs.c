@@ -122,6 +122,9 @@ static int fill_cpuinfo(char *buf, size_t sz)
 }
 
 uint64_t vm_wmark_low(void);   /* kernel/mm/reclaim.c */
+uint64_t vm_min_free_kbytes(void);
+int      vm_set_min_free_kbytes(uint64_t kb);
+uint64_t vm_drop_caches(int what);
 
 /* In Linux's order. Cached is the disk block cache plus file data held in RAM
  * (ramfs, tmpfs, memfd, shm: pagefile_data_total), Shmem the tmpfs part;
@@ -654,6 +657,8 @@ typedef struct {
 #define PROC_F_SYS_LEASE_BREAK    116   /* /proc/sys/fs/lease-break-time: seconds a lease holder gets */
 #define PROC_F_SYS_NR_OPEN        117   /* /proc/sys/fs/nr_open: RLIMIT_NOFILE's ceiling */
 #define PROC_F_SYS_MQ_FIRST       118   /* 118..122: /proc/sys/fs/mqueue/{queues_max,msg_max,msgsize_max,msg_default,msgsize_default} */
+#define PROC_F_SYS_DROP_CACHES    123   /* /proc/sys/vm/drop_caches: write 1, 2 or 3 (root) */
+#define PROC_F_SYS_MIN_FREE       124   /* /proc/sys/vm/min_free_kbytes: reclaim's floor */
 #define PROC_F_SYS_DOMAINNAME    32
 #define PROC_F_SYS_OVERCOMMIT    33
 #define PROC_F_SYS_NGROUPS_MAX   34
@@ -961,6 +966,8 @@ static int fill_sysctl(char *tmp, size_t sz, int type)
 	case PROC_F_SYS_TAINTED: { pb_t b = {tmp,sz}; pb_str(&b, "0\n"); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_DMESG_RESTRICT: { pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)dmesg_restrict); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_MAX_MAP_COUNT:  { pb_t b = {tmp,sz}; pb_str(&b,"65530\n"); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_DROP_CACHES:    { pb_t b = {tmp,sz}; pb_str(&b,"0\n"); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_MIN_FREE:       { pb_t b = {tmp,sz}; pb_u64(&b, vm_min_free_kbytes()); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_SWAPPINESS:     { pb_t b = {tmp,sz}; pb_u64(&b, (uint64_t)vm_swappiness); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_SWAP_DRAIN:     { pb_t b = {tmp,sz}; pb_u64(&b, (uint64_t)vm_swap_drain); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_LEAK_SCAN:      { pb_t b = {tmp,sz}; pb_u64(&b, (uint64_t)vm_leak_scan); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
@@ -1183,6 +1190,22 @@ static ssize_t sysctl_write_root_int(const char *buf, size_t len, long max, int 
 	return (ssize_t)len;
 }
 
+/* vm.drop_caches (as Linux: 1 page cache, 2 slab, 3 both, 4 quiet; else EINVAL)
+ * and vm.min_free_kbytes, root's */
+static ssize_t vm_sysctl_write(int type, const void *buf, size_t len)
+{
+	int v = 0;
+	ssize_t r = sysctl_write_root_int(buf, len, type == PROC_F_SYS_DROP_CACHES ? 4 : 0x7fffffff, &v);
+	if (r < 0) return r;
+	if (type == PROC_F_SYS_DROP_CACHES) {
+		if (v < 1) return -EINVAL;
+		vm_drop_caches(v);
+		return r;
+	}
+	int e = vm_set_min_free_kbytes((uint64_t)v);
+	return e ? e : r;
+}
+
 static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 {
 	procfs_inode_priv_t *pr = f->inode->priv;
@@ -1237,6 +1260,7 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 		int r = wdog_deadline_set(v);
 		return r ? r : (ssize_t)len;
 	}
+	if (pr->type == PROC_F_SYS_DROP_CACHES || pr->type == PROC_F_SYS_MIN_FREE) return vm_sysctl_write(pr->type, buf, len);
 	if (pr->type == PROC_F_SYS_SWAPPINESS) return sysctl_write_root_int(buf, len, 200, &vm_swappiness);
 	if (pr->type == PROC_F_SYS_SWAP_DRAIN) return sysctl_write_root_int(buf, len, 86400, &vm_swap_drain);
 	if (pr->type == PROC_F_SYS_LEAK_SCAN) return sysctl_write_root_int(buf, len, 86400, &vm_leak_scan);
@@ -3363,6 +3387,8 @@ static procfs_sysfile_t sys_vm_files[] = {
 	{ "swap_drain",        PROC_F_SYS_SWAP_DRAIN    },   /* Ranix */
 	{ "leak_scan",         PROC_F_SYS_LEAK_SCAN     },   /* Ranix */
 	{ "mmap_min_addr",     PROC_F_SYS_MMAP_MIN      },   /* read-only */
+	{ "drop_caches",       PROC_F_SYS_DROP_CACHES   },
+	{ "min_free_kbytes",   PROC_F_SYS_MIN_FREE      },
 };
 #define SYS_VM_N ((int)(sizeof(sys_vm_files) / sizeof(sys_vm_files[0])))
 
@@ -3407,6 +3433,7 @@ static vfs_inode_t *procfs_sysfile_inode(int type)
 	           type == PROC_F_SYS_SUID_DUMPABLE ||
 	           type == PROC_F_SYS_CORE_PATTERN ||
 	           type == PROC_F_SYS_SWAPPINESS ||
+	           type == PROC_F_SYS_MIN_FREE ||
 	           type == PROC_F_SYS_SWAP_DRAIN ||
 	           type == PROC_F_SYS_LEAK_SCAN ||
 	           type == PROC_F_SYS_LEASE_BREAK ||
@@ -3415,6 +3442,7 @@ static vfs_inode_t *procfs_sysfile_inode(int type)
 	           type == PROC_F_SYS_RANIX_SPLASH ||
 	           type == PROC_F_SYS_IPC_FIRST + 5))   /* msgmni */
 		in->mode = S_IFREG | 0644;
+	if (in && type == PROC_F_SYS_DROP_CACHES) in->mode = S_IFREG | 0200;   /* write-only, as Linux */
 	return in;
 }
 

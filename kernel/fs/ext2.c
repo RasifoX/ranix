@@ -412,10 +412,17 @@ static void bc_release(bc_ent_t *e)
 static uint64_t bc_evict_how(ext2_fs_t *fs, uint64_t want, int try)
 {
 	bc_ent_t *gone = NULL;
-	uint64_t scan = 0, limit = want * 64, got = 0;
+	uint64_t scan = 0, got = 0;
 	uint64_t f;
 	if (try) { if (!spin_trylock_irq(&fs->cache_lock, &f)) return 0; }
 	else f = spin_lock_irq(&fs->cache_lock);
+	/* A mapped block goes to the front and the walk goes on, so it comes round
+	 * again: the walk ends at want * 64 entries, and at most at one pass over
+	 * the cache. Without that a want of everything (drop_caches) went round the
+	 * mapped blocks forever, cache_lock held and interrupts off, until the hard
+	 * lockup detector took the machine down (Casper, 12-02). */
+	uint64_t limit = want > (uint64_t)-1 / 64 ? (uint64_t)-1 : want * 64;
+	if (limit > fs->bc_pages + 1) limit = fs->bc_pages + 1;
 	for (bc_ent_t *e = fs->lru_tail, *prev; e && got < want && scan < limit; e = prev) {
 		prev = e->lprev;
 		scan++;
