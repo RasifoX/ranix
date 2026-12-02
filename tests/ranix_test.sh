@@ -828,6 +828,7 @@ check "c-hugememinfo"      "OK"                 "$(timeout 30 /bin/test_hugememi
 check "c-hugetlbfsmnt"     "OK"                 "$(timeout 30 /bin/test_hugetlbfsmnt 2>&1 | tail -1)"
 check "c-chownsgid"        "OK"                 "$(timeout 30 /bin/test_chownsgid 2>&1 | tail -1)"
 check "c-rmdirdots"        "OK"                 "$(timeout 30 /bin/test_rmdirdots 2>&1 | tail -1)"
+check "c-pipehup"          "OK"                 "$(timeout 30 /bin/test_pipehup 2>&1 | tail -1)"
 check "c-memfdseal"        "OK"                 "$(timeout 30 /bin/test_memfdseal </dev/null 2>&1 | tail -1)"
 check "c-truncmap-tmpfs"   "OK"                 "$(timeout 30 /bin/test_truncmap /tmp 2>&1 | tail -1)"
 check "c-sigbus-tmpfs"     "OK"                 "$(timeout 30 /bin/test_sigbus /tmp 2>&1 | tail -1)"

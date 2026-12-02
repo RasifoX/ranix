@@ -292,7 +292,10 @@ static int pipe_poll(vfs_file_t *file)
     int r = 0;
     if (acc != O_WRONLY) {
         if (avail > 0) r |= 0x0001; /* POLLIN  */
-        if (pipe->writers == 0) r |= 0x0011; /* POLLHUP | POLLIN: drained EOF is readable */
+        /* no writer: POLLHUP, and POLLIN only while data is left, as Linux's
+         * pipe_poll (LTP poll03). poll and epoll report POLLHUP unasked and
+         * select counts it readable, so a reader still sees its EOF. */
+        if (pipe->writers == 0) r |= 0x0010;
     }
     if (acc != O_RDONLY) {
         /* writable with a page free, as Linux's page-sized slots give (and
