@@ -66,6 +66,7 @@ static int sigq_pop_locked(process_t *p, int sig, sigqueue_t *out)
 			p->sigq_count--;
 			*out = *q;
 			kfree(q);
+			if (out->si_code == SI_TIMER_ABI) out->si_uid = (uid_t)ptimer_delivered((int)out->si_pid);
 			return 1;
 		}
 		pp = &q->next;
@@ -138,6 +139,8 @@ static int sig_from_take_locked(process_t *t, int sig, sigqueue_t *si)
 	si->si_pid   = f->si_pid;
 	si->si_uid   = f->si_uid;
 	si->si_value = f->si_value;
+	/* a POSIX timer's signal: its overrun count is taken now, at delivery */
+	if (si->si_code == SI_TIMER_ABI) si->si_uid = (uid_t)ptimer_delivered((int)si->si_pid);
 	return 1;
 }
 

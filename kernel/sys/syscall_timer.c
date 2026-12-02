@@ -28,7 +28,9 @@ typedef struct {
 	pid_t    cpu_tid;         /* CLOCK_THREAD_CPUTIME_ID: the thread whose time counts */
 	uint64_t next_ns;         /* on the timer's clock (monotonic, or CPU time); 0 = disarmed */
 	uint64_t interval_ns;
-	int      overrun;
+	int      overrun;         /* timer_getoverrun: the count its last delivered signal carried */
+	int      overrun_acc;     /* expiries missed since its signal was queued */
+	uint8_t  queued;          /* its signal is posted and not yet delivered */
 } ptimer_t;
 
 typedef struct { int64_t sec, nsec; } kts_t;
@@ -165,13 +167,28 @@ static void ptimer_thread(void)
 			if (!t->used || t->id != c.id) { spin_unlock_irq(&ptimer_lock, f); continue; }
 			if (t->used && t->next_ns) {
 				if (t->next_ns <= tnow) {
-					fire = t->notify != SIGEV_NONE_;
+					/* As Linux: while its signal waits to be delivered the timer
+					 * queues no other, it counts the expiries it misses; the
+					 * delivery takes the count (ptimer_delivered). The count of
+					 * each firing replaced the last, so a handler that ran late
+					 * read the latest firing's, not its own (c-overrun under
+					 * load: 115716 for INT_MAX). */
+					uint64_t late = 0;
 					if (t->interval_ns) {
-						uint64_t late = (tnow - t->next_ns) / t->interval_ns;
+						late = (tnow - t->next_ns) / t->interval_ns;
 						t->next_ns += (late + 1) * t->interval_ns;
-						t->overrun = late > 0x7fffffff ? 0x7fffffff : (int)late;
 					} else {
 						t->next_ns = 0;
+					}
+					if (t->notify == SIGEV_NONE_) {
+						/* no signal: nothing to count against */
+					} else if (t->queued) {
+						uint64_t acc = (uint64_t)t->overrun_acc + late + 1;
+						t->overrun_acc = acc > 0x7fffffff ? 0x7fffffff : (int)acc;
+					} else {
+						t->overrun_acc = late > 0x7fffffff ? 0x7fffffff : (int)late;
+						t->queued = 1;
+						fire = 1;
 					}
 				}
 			}
@@ -184,7 +201,7 @@ static void ptimer_thread(void)
 			if (!fire) continue;
 			process_t *p = proc_get(c.tid ? c.tid : c.tgid);
 			if (p && p->tgid == c.tgid)
-				task_signal_info(p, c.sig, SI_TIMER_ABI, (pid_t)c.id, (uid_t)c.overrun,
+				task_signal_info(p, c.sig, SI_TIMER_ABI, (pid_t)c.id, (uid_t)c.overrun_acc,
 				                 c.value, c.tid != 0);
 			proc_put(p);
 		}
@@ -321,6 +338,8 @@ static long sys_timer_settime(int id, int flags, const kits_t *unew, kits_t *uol
 	t->next_ns = val;
 	t->interval_ns = val ? (uint64_t)n.interval.sec * NS + (uint64_t)n.interval.nsec : 0;
 	t->overrun = 0;
+	t->overrun_acc = 0;
+	t->queued = 0;   /* a signal still pending from before latches nothing */
 	int kick = t->next_ns != 0;
 	if (kick) ptimer_kick = 1;
 	spin_unlock_irq(&ptimer_lock, f);
@@ -339,6 +358,24 @@ static long sys_timer_gettime(int id, kits_t *ucur)
 	ptimer_read(t, now, &o);
 	spin_unlock_irq(&ptimer_lock, f);
 	return copy_to_user(ucur, &o, sizeof(o)) == 0 ? 0 : -14;
+}
+
+/* The signal of timer id is being delivered (the signal code, under sched_lock):
+ * the expiries it missed meanwhile become its count, for its siginfo and for
+ * timer_getoverrun, and the timer may queue its next one. */
+int ptimer_delivered(int id)
+{
+	int r = 0;
+	uint64_t f = spin_lock_irq(&ptimer_lock);
+	ptimer_t *t = ptimer_find(id);
+	if (t) {
+		t->overrun = t->overrun_acc;
+		t->overrun_acc = 0;
+		t->queued = 0;
+		r = t->overrun;
+	}
+	spin_unlock_irq(&ptimer_lock, f);
+	return r;
 }
 
 static long sys_timer_getoverrun(int id)

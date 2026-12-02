@@ -823,6 +823,7 @@ check "c-pidfdinfo"        "OK"                 "$(timeout 30 /bin/test_pidfdinf
 check "c-pidfdopen"        "OK"                 "$(timeout 30 /bin/test_pidfdopen 2>&1 | tail -1)"
 check "c-timensclk"        "OK"                 "$(timeout 30 /bin/test_timensclk 2>&1 | tail -1)"
 check "c-vmsysctl"         "OK"                 "$(timeout 30 /bin/test_vmsysctl 2>&1 | tail -1)"
+check "c-overrunpend"      "OK"                 "$(timeout 30 /bin/test_overrunpend 2>&1 | tail -1)"
 check "c-memfdseal"        "OK"                 "$(timeout 30 /bin/test_memfdseal </dev/null 2>&1 | tail -1)"
 check "c-truncmap-tmpfs"   "OK"                 "$(timeout 30 /bin/test_truncmap /tmp 2>&1 | tail -1)"
 check "c-sigbus-tmpfs"     "OK"                 "$(timeout 30 /bin/test_sigbus /tmp 2>&1 | tail -1)"

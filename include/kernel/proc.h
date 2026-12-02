@@ -437,6 +437,7 @@ int        task_is_ns_init(process_t *t);   /* nr 1 of its pid namespace */
  * standard one keeps it unless the signal is already pending.
  * thread_directed != 0 targets the exact thread `p`; otherwise it is process-
  * directed (any eligible thread of p's group). Returns 0 or -EAGAIN on overflow. */
+int        ptimer_delivered(int id);   /* a POSIX timer's signal delivered: its overrun count, latched */
 int        task_signal_info(process_t *p, int sig, int si_code, pid_t si_pid,
                             uid_t si_uid, uint64_t si_value, int thread_directed);
 void       sigqueue_drop(process_t *p);   /* free all queued siginfo (exec/exit) */
