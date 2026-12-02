@@ -4016,7 +4016,11 @@ static int procfs_self_readlink(vfs_inode_t *in, char *buf, size_t sz)
 {
 	(void)in;
 	process_t *cur = task_current();
-	uint64_t pid = cur ? (uint64_t)task_vpid(cur) : 0;
+	/* the process, not the thread: a second thread's self is its group's pid
+	 * as Linux (it read its own tid, which is thread-self's job) */
+	process_t *lead = (cur && cur->tgid && cur->tgid != cur->pid) ? proc_get(cur->tgid) : NULL;
+	uint64_t pid = lead ? (uint64_t)task_vpid(lead) : cur ? (uint64_t)task_vpid(cur) : 0;
+	if (lead) proc_put(lead);
 	/* "N", as on Linux: relative, so it is walked inside this procfs whatever the
 	 * reader's root (a /proc fd held from before a chroot reaches self/ too) */
 	char tmp[32]; int ti = 0;
@@ -4036,6 +4040,46 @@ static int procfs_self_readlink(vfs_inode_t *in, char *buf, size_t sz)
 static vfs_iops_t procfs_self_iops = {
 	.readlink = procfs_self_readlink,
 };
+
+/* /proc/thread-self: "PID/task/TID" for the calling thread, as Linux 3.17+ (glibc
+ * and systemd read a thread's own files through it), relative like self */
+static int procfs_thread_self_readlink(vfs_inode_t *in, char *buf, size_t sz)
+{
+	process_t *cur = task_current();
+	if (procfs_self_readlink(in, buf, sz)) return -1;
+	size_t n = 0;
+	while (buf[n]) n++;
+	uint64_t tid = cur ? (uint64_t)task_vpid(cur) : 0;
+	char rev[20]; int ri = 0;
+	do { rev[ri++] = '0' + (int)(tid % 10); tid /= 10; } while (tid);
+	if (n + 6 + (size_t)ri + 1 > sz) return -1;
+	memcpy(buf + n, "/task/", 6);
+	n += 6;
+	while (ri) buf[n++] = rev[--ri];
+	buf[n] = '\0';
+	return 0;
+}
+
+static vfs_iops_t procfs_thread_self_iops = {
+	.readlink = procfs_thread_self_readlink,
+};
+
+static vfs_inode_t *procfs_thread_self_inode(void)
+{
+	static vfs_inode_t ts;
+	static int init = 0;
+	if (!init) {
+		memset(&ts, 0, sizeof(ts));
+		ts.ino      = 0x7ffd;
+		ts.mode     = S_IFLNK | 0777;
+		ts.nlink    = 1;
+		ts.refcount = 1;
+		ts.iops     = &procfs_thread_self_iops;
+		ts.cached   = 1;   /* static: never freed */
+		init = 1;
+	}
+	return &ts;
+}
 
 static vfs_inode_t *procfs_self_inode(void)
 {
@@ -4061,6 +4105,8 @@ static vfs_inode_t *procfs_root_lookup(vfs_inode_t *dir, const char *name)
 	/* "self" → symlink that resolves to /proc/<current_pid> at traversal time */
 	if (strcmp(name, "self") == 0)
 		return procfs_self_inode();
+	if (strcmp(name, "thread-self") == 0)
+		return procfs_thread_self_inode();
 
 	/* "net" subdirectory */
 	if (strcmp(name, "net") == 0)
@@ -4172,6 +4218,15 @@ static int procfs_root_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out
 	}
 	idx--;
 
+	if (idx == 0) {
+		out->ino      = 0x7ffd;
+		out->mode     = S_IFLNK | 0777;
+		out->next_off = ROOT_FILES_N + 7;
+		memcpy(out->name, "thread-self", 12);
+		return 0;
+	}
+	idx--;
+
 	/* per-process dirs: the idx-th process visible in the caller's pid namespace,
 	 * named by its pid as seen in that namespace (vnr). */
 	pid_namespace_t *cur_ns = current_pid_ns();
@@ -4189,7 +4244,7 @@ static int procfs_root_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out
 		{
 			out->ino      = 0x8000 + (uint64_t)vnr * 100 + 50;
 			out->mode     = S_IFDIR | 0555;
-			out->next_off = ROOT_FILES_N + 6 + (uint32_t)i + 1;
+			out->next_off = ROOT_FILES_N + 7 + (uint32_t)i + 1;
 			char tmp[16]; int ti = 0;
 			uint32_t v = (uint32_t)vnr;
 			if (v == 0) { tmp[ti++] = '0'; }
@@ -4222,7 +4277,7 @@ static vfs_iops_t procfs_root_iops = {
 static int procfs_session_allows(const char *name)
 {
 	static const char *const allowed[] = {
-		"self", "sys", "version", "cpuinfo", "meminfo", "mounts", "uptime", "stat",
+		"self", "thread-self", "sys", "version", "cpuinfo", "meminfo", "mounts", "uptime", "stat",
 		"loadavg", "filesystems", "pressure",
 	};
 	if (name[0] >= '0' && name[0] <= '9') return 1;
