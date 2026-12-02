@@ -4297,9 +4297,26 @@ int vfs_chmod(const char *path, mode_t mode)
 	return r;
 }
 
+/* The mode a chown leaves, as Linux's chown_common and setattr_should_drop_sgid:
+ * a directory keeps its bits (a setgid directory stays one: LTP mkdir02's
+ * directory lost S_ISGID in its setup). Other files lose set-user-ID; and
+ * set-group-ID only when it means one (group execute set), or the caller is
+ * neither in the file's group nor holds CAP_FSETID: without group execute it
+ * marks mandatory locking, which chown leaves (chown02, fchown02). */
+static mode_t chown_kept_mode(const vfs_inode_t *in, const fs_cred_t *c)
+{
+	mode_t m = in->mode & 07777;
+	if (S_ISDIR(in->mode)) return m;
+	m &= ~(mode_t)S_ISUID;
+	if ((m & S_ISGID) && ((m & 0010) ||
+	    (!fs_in_group(c, in->gid) && !capable_task(task_current(), CAP_FSETID))))
+		m &= ~(mode_t)S_ISGID;
+	return m;
+}
+
 /* change owner/group of an inode (uid/gid == (uid_t)-1 leaves it unchanged).
  * Linux chown_ok/chgrp_ok: CAP_CHOWN may do anything; the owner may only give
- * the file a group it is in. Clears set-user/group-ID bits. */
+ * the file a group it is in. Set-user/group-ID bits: chown_kept_mode. */
 int vfs_chown_inode(vfs_inode_t *in, uid_t uid, gid_t gid)
 {
 	if (!in) return -ENOENT;
@@ -4311,7 +4328,7 @@ int vfs_chown_inode(vfs_inode_t *in, uid_t uid, gid_t gid)
 		if (gid != (gid_t)-1 && gid != in->gid && !fs_in_group(&c, gid)) return -EPERM;
 	}
 	vfs_iattr_t a = { .valid = ATTR_MODE, .uid = uid, .gid = gid };
-	a.mode = in->mode & 07777 & ~(mode_t)06000;    /* drop setuid/setgid on chown */
+	a.mode = chown_kept_mode(in, &c);
 	if (uid != (uid_t)-1) a.valid |= ATTR_UID;
 	if (gid != (gid_t)-1) a.valid |= ATTR_GID;
 	iattr_stamp_ctime(&a);
