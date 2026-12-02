@@ -623,6 +623,8 @@ out:
  * (mremap). sys_mmap takes the ABI's: mremap passing 0x22 (generic ANONYMOUS|
  * PRIVATE) through it read, on mips, as a file mapping of fd -1: EBADF. */
 static long mmap_generic(uint64_t addr, size_t len, int prot, int flags, int fd, uint64_t off);
+static void mm_prefault(process_t *p, uint64_t addr, size_t len);
+static void mm_set_locked(process_t *p, uint64_t addr, size_t len, int on);
 
 static long sys_mmap(uint64_t addr, size_t len, int prot, int flags, int fd, uint64_t off)
 {
@@ -699,7 +701,16 @@ static long mmap_generic(uint64_t addr, size_t len, int prot, int flags, int fd,
 
 	if (flags & MAP_ANONYMOUS)
 		return mmap_anon(p, va, len, prot, flags, vmflags);
-	return mmap_file(p, va, len, prot, flags, fd, off, vmflags);
+	long r = mmap_file(p, va, len, prot, flags, fd, off, vmflags);
+	/* MAP_LOCKED (or mlockall's MCL_FUTURE) on a file is mlock's work, as
+	 * Linux: locked, then every page in (the limit was checked above). Only
+	 * anonymous memory was ever locked: a locked file mapping could be
+	 * reclaimed, and msync's MS_INVALIDATE could not refuse it (EBUSY). */
+	if (r >= 0 && ((flags & MAP_LOCKED) || p->mlock_future)) {
+		mm_set_locked(p, va, len, 1);
+		mm_prefault(p, va, len);
+	}
+	return r;
 }
 
 /* Unmap a range and drop any VMA fully contained in it. */
@@ -1404,13 +1415,22 @@ static long sys_msync(uint64_t addr, size_t len, int flags)
 	if (addr & 0xFFF) return -EINVAL;   /* must be page-aligned */
 	process_t *p = task_current();
 	uint64_t end = addr + ((len + 0xFFF) & ~0xFFFULL);
-	/* the whole range must be mapped, else ENOMEM */
-	for (uint64_t va = addr; va < end; va += 0x1000) {
-		int found = 0;
-		for (vma_t *v = p->vm->vmas; v; v = v->next)
-			if (va >= v->vaddr && va < v->vaddr + v->size) { found = 1; break; }
-		if (!found) return -ENOMEM;
+	if (end < addr) return -ENOMEM;     /* wraps: past every mapping */
+	/* As Linux, a mapping at a time under fault_lock: a gap is ENOMEM, and
+	 * MS_INVALIDATE on a locked mapping EBUSY (its pages may not be dropped:
+	 * LTP msync03). It went a page at a time over the whole VMA list, unlocked,
+	 * so a huge length took as long as its page count. */
+	int r = 0;
+	uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
+	for (uint64_t va = addr; va < end && !r; ) {
+		vma_t *v = p->vm->vmas;
+		while (v && !(va >= v->vaddr && va < v->vaddr + v->size)) v = v->next;
+		if (!v) r = -ENOMEM;
+		else if ((flags & 2) && (v->flags & VMA_LOCKED)) r = -EBUSY;
+		else va = v->vaddr + v->size;
 	}
+	spin_unlock_irq(&p->vm->fault_lock, cf);
+	if (r) return r;
 	if (flags & 5) filecopy_sync(p->vm, addr, end - addr);   /* MS_SYNC, MS_ASYNC */
 #if IS_ENABLED(CONFIG_FS_EXT2)
 	if (flags & 4) ext2_sync_all();   /* the disk cache is write-back */
