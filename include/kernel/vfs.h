@@ -310,6 +310,7 @@ typedef struct vfs_file {
     int          owner_sig;  /* F_SETSIG: what O_ASYNC sends; 0 is SIGIO */
     int          deny_write; /* counted in its inode's exec_files (vfs_deny_write) */
     struct vfs_mount *mnt;   /* the mount entry it was opened through, counted in its files */
+    uint32_t     epoll_refs; /* epoll watches on it: its last fput takes them out (epoll_file_release) */
 } vfs_file_t;
 
 /* ── directory entry (path tree node) ───────────────────── */
@@ -551,6 +552,7 @@ int        vfs_link(const char *oldpath, const char *newpath, int follow);   /* 
 /* fd_table helpers */
 fd_table_t *fd_table_create(void);
 fd_table_t *fd_table_copy(fd_table_t *old);
+void        epoll_file_release(vfs_file_t *f);   /* the file's last fput: out of every epoll */
 int         fd_table_unshare(fd_table_t **tp);   /* a shared table becomes the caller's own copy; 0 or -ENOMEM */
 #define CLONE_FILES 0x00000400   /* share the fd table (Linux value) */
 void       fd_table_keep_only(fd_table_t *t, const int *keep, int n);

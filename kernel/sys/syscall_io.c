@@ -98,18 +98,6 @@ static long sys_ioctl(int fd, uint32_t cmd, uint64_t arg)
 
 typedef struct { int fd; short events; short revents; } linux_pollfd_t;
 
-/* The file's own edge counters (poll_gens fop): 1 if it has them */
-static int fd_poll_gens(int fd, uint64_t *in_gen, uint64_t *out_gen)
-{
-	process_t  *p = task_current();
-	vfs_file_t *f = p->fds ? fget(p->fds, fd) : NULL;
-	if (!f) return 0;
-	int have = f->inode && f->inode->fops && f->inode->fops->poll_gens;
-	if (have) f->inode->fops->poll_gens(f, in_gen, out_gen);
-	fput(f);
-	return have;
-}
-
 static int fd_poll_bits(int fd)
 {
 	process_t  *p = task_current();
@@ -362,23 +350,77 @@ _Static_assert(sizeof(linux_epoll_event_t) == 12, "x86_64's epoll_event is packe
 _Static_assert(sizeof(linux_epoll_event_t) == 16, "epoll_event: data aligned to 8");
 #endif
 
-#define EPOLL_MAX_WATCH 64
+/* An epoll watches (file, fd) pairs, as Linux's epitems: the open file is the
+ * thing watched, the number only names it. A watch holds no reference on its
+ * file (it would keep a pipe end open and its reader would never see EOF); the
+ * file's last fput takes it out of every epoll (epoll_file_release). Watches
+ * were fd numbers re-read at each scan: a closed fd's number reused by another
+ * file was silently watched in its place, and 64 watches was the limit (ENOSPC
+ * on the 65th; Linux allows hundreds of thousands). The table now grows. */
+#define EPOLL_WATCH_MAX 65536
 
 typedef struct {
-	spinlock_t lock;
-	int        fds[EPOLL_MAX_WATCH];
-	uint32_t   ev[EPOLL_MAX_WATCH];
-	uint64_t   data[EPOLL_MAX_WATCH];
-	uint32_t   last_ready[EPOLL_MAX_WATCH]; /* for EPOLLET edge tracking */
-	uint64_t   seen[EPOLL_MAX_WATCH];       /* poll_gen when last reported */
-	uint64_t   seen_in[EPOLL_MAX_WATCH];    /* the file's own edge counters when last reported */
-	uint64_t   seen_out[EPOLL_MAX_WATCH];
-	int        next;                        /* where the next scan starts: ready fds take turns */
+	vfs_file_t *file;               /* NULL: a free slot */
+	int         fd;
+	uint32_t    ev;
+	uint64_t    data;
+	uint32_t    last_ready;         /* for EPOLLET edge tracking */
+	uint64_t    seen;               /* poll_gen when last reported */
+	uint64_t    seen_in, seen_out;  /* the file's own edge counters when last reported */
+} epitem_t;
+
+typedef struct epoll {
+	spinlock_t     lock;
+	epitem_t      *items;
+	int            n, cap;          /* slots used (free ones included) / allocated */
+	int            next;            /* where the next scan starts: ready fds take turns */
+	struct epoll  *all_next;        /* every epoll, for epoll_file_release */
 } epoll_t;
+
+static epoll_t   *epoll_all;
+static spinlock_t epoll_all_lock = SPINLOCK_INIT;
+
+/* A file's last reference went: no epoll watches it any more. Called from fput
+ * only for a file some epoll watched (f->epoll_refs). */
+void epoll_file_release(vfs_file_t *f)
+{
+	uint64_t a = spin_lock_irq(&epoll_all_lock);
+	for (epoll_t *ep = epoll_all; ep && __atomic_load_n(&f->epoll_refs, __ATOMIC_ACQUIRE); ep = ep->all_next) {
+		uint64_t l = spin_lock_irq(&ep->lock);
+		for (int i = 0; i < ep->n; i++)
+			if (ep->items[i].file == f) {
+				ep->items[i].file = NULL;
+				__atomic_sub_fetch(&f->epoll_refs, 1, __ATOMIC_ACQ_REL);
+			}
+		spin_unlock_irq(&ep->lock, l);
+	}
+	spin_unlock_irq(&epoll_all_lock, a);
+}
+
+/* A reference on a watch's file if it is still alive, under ep->lock: a file
+ * whose count already reached 0 is being released and is skipped. */
+static vfs_file_t *epitem_pin(epitem_t *it)
+{
+	vfs_file_t *f = it->file;
+	if (!f) return NULL;
+	uint32_t c = __atomic_load_n(&f->refcount, __ATOMIC_ACQUIRE);
+	while (c) {
+		if (__atomic_compare_exchange_n(&f->refcount, &c, c + 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+			return f;
+	}
+	return NULL;
+}
 
 static int epoll_close(vfs_file_t *file)
 {
-	epoll_t     *ep = (epoll_t *)file->inode->priv;
+	epoll_t *ep = (epoll_t *)file->inode->priv;
+	uint64_t a = spin_lock_irq(&epoll_all_lock);
+	for (epoll_t **pp = &epoll_all; *pp; pp = &(*pp)->all_next)
+		if (*pp == ep) { *pp = ep->all_next; break; }
+	spin_unlock_irq(&epoll_all_lock, a);
+	for (int i = 0; i < ep->n; i++)
+		if (ep->items[i].file) __atomic_sub_fetch(&ep->items[i].file->epoll_refs, 1, __ATOMIC_ACQ_REL);
+	kfree(ep->items);
 	kfree(ep);
 	file->inode->priv = NULL;   /* vfs_close frees the inode (avoid double free) */
 	return 0;
@@ -405,26 +447,26 @@ static long epfd_errno(int epfd)
 	return p->fds && fd_get(p->fds, epfd) ? -EINVAL : -EBADF;
 }
 
+static int file_is_epoll(vfs_file_t *f) { return f && f->inode && f->inode->fops == &epoll_fops; }
+
 /* Watching epoll t from ep: a way back to ep is a cycle (ELOOP), and a chain of
- * more than 5 epolls is EINVAL, as on Linux. A watch is an fd of this process,
- * so the walk follows the fds. */
+ * more than 5 epolls is EINVAL, as on Linux. Followed through the files t
+ * watches, each pinned while it is looked into. */
 #define EPOLL_MAX_NESTS 4
 static long epoll_check_nest(epoll_t *ep, epoll_t *t, int depth)
 {
 	if (t == ep) return -ELOOP;
 	if (depth > EPOLL_MAX_NESTS) return -EINVAL;
-	for (int i = 0; i < EPOLL_MAX_WATCH; i++) {
-		uint64_t f = spin_lock_irq(&t->lock);
-		int wfd = t->fds[i];
-		spin_unlock_irq(&t->lock, f);
-		vfs_file_t *held;
-		epoll_t *sub = wfd >= 0 ? epfd_get(wfd, &held) : NULL;
-		if (!sub) continue;
-		long r = epoll_check_nest(ep, sub, depth + 1);
-		fput(held);
+	for (int i = 0; ; i++) {
+		uint64_t l = spin_lock_irq(&t->lock);
+		if (i >= t->n) { spin_unlock_irq(&t->lock, l); return 0; }
+		vfs_file_t *f = file_is_epoll(t->items[i].file) ? epitem_pin(&t->items[i]) : NULL;
+		spin_unlock_irq(&t->lock, l);
+		if (!f) continue;
+		long r = epoll_check_nest(ep, (epoll_t *)f->inode->priv, depth + 1);
+		fput(f);
 		if (r) return r;
 	}
-	return 0;
 }
 
 static long sys_epoll_create1(int flags)
@@ -434,7 +476,6 @@ static long sys_epoll_create1(int flags)
 	if (!ep) return -ENOMEM;
 	memset(ep, 0, sizeof(*ep));
 	ep->lock = (spinlock_t)SPINLOCK_INIT;
-	for (int i = 0; i < EPOLL_MAX_WATCH; i++) ep->fds[i] = -1;
 
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) { kfree(ep); return -ENOMEM; }
@@ -453,47 +494,76 @@ static long sys_epoll_create1(int flags)
 	int fd = fd_alloc(p->fds, f);
 	if (fd < 0) { kfree(f); kfree(ep); kfree(in); return fd == -1 ? -12 : fd; }
 	if (flags & O_CLOEXEC) fd_set_cloexec(p->fds, fd, 1);
+	uint64_t a = spin_lock_irq(&epoll_all_lock);
+	ep->all_next = epoll_all;
+	epoll_all = ep;
+	spin_unlock_irq(&epoll_all_lock, a);
 	return fd;
 }
 
-static long epoll_ctl_do(epoll_t *ep, int op, int fd, linux_epoll_event_t ev)
+/* The slot watching (file, fd), -1 if none. ep->lock held. */
+static int epitem_find(epoll_t *ep, vfs_file_t *file, int fd)
 {
-	uint64_t f = spin_lock_irq(&ep->lock);
+	for (int i = 0; i < ep->n; i++)
+		if (ep->items[i].file == file && ep->items[i].fd == fd) return i;
+	return -1;
+}
 
-	if (op == EPOLL_CTL_ADD) {
-		for (int i = 0; i < EPOLL_MAX_WATCH; i++) {
-			if (ep->fds[i] == fd) { spin_unlock_irq(&ep->lock, f); return -EEXIST; }
-		}
-		for (int i = 0; i < EPOLL_MAX_WATCH; i++) {
-			if (ep->fds[i] < 0) {
-				ep->fds[i]        = fd;
-				ep->ev[i]         = ev.events;
-				ep->data[i]       = ev.data;
-				ep->last_ready[i] = 0;
-				spin_unlock_irq(&ep->lock, f);
-				return 0;
-			}
-		}
-		spin_unlock_irq(&ep->lock, f);
-		return -ENOSPC;
+/* A free slot, growing the table if none (ep->lock dropped while allocating,
+ * so the caller looks for an existing watch again after). -ENOSPC past the cap. */
+static int epitem_slot(epoll_t *ep, uint64_t *l)
+{
+	for (;;) {
+		for (int i = 0; i < ep->n; i++) if (!ep->items[i].file) return i;
+		if (ep->n < ep->cap) return ep->n++;
+		if (ep->cap >= EPOLL_WATCH_MAX) return -ENOSPC;
+		int cap = ep->cap ? ep->cap * 2 : 16;
+		spin_unlock_irq(&ep->lock, *l);
+		epitem_t *nt = kmalloc((size_t)cap * sizeof(*nt));
+		*l = spin_lock_irq(&ep->lock);
+		if (!nt) return -ENOMEM;
+		if (ep->cap >= cap) { spin_unlock_irq(&ep->lock, *l); kfree(nt); *l = spin_lock_irq(&ep->lock); continue; }
+		memset(nt, 0, (size_t)cap * sizeof(*nt));
+		if (ep->n) memcpy(nt, ep->items, (size_t)ep->n * sizeof(*nt));
+		epitem_t *old = ep->items;
+		ep->items = nt;
+		ep->cap = cap;
+		spin_unlock_irq(&ep->lock, *l);
+		kfree(old);
+		*l = spin_lock_irq(&ep->lock);
 	}
+}
 
-	for (int i = 0; i < EPOLL_MAX_WATCH; i++) {
-		if (ep->fds[i] != fd) continue;
-		if (op == EPOLL_CTL_DEL) {
-			ep->fds[i]        = -1;
-			ep->last_ready[i] = 0;
-		} else if (op == EPOLL_CTL_MOD) {
-			ep->ev[i]         = ev.events;
-			ep->data[i]       = ev.data;
-			ep->last_ready[i] = 0; /* re-arm clears edge state */
-		}
-		spin_unlock_irq(&ep->lock, f);
+static long epoll_ctl_do(epoll_t *ep, int op, int fd, vfs_file_t *file, linux_epoll_event_t ev)
+{
+	uint64_t l = spin_lock_irq(&ep->lock);
+	int i = epitem_find(ep, file, fd);
+	if (op == EPOLL_CTL_ADD) {
+		if (i >= 0) { spin_unlock_irq(&ep->lock, l); return -EEXIST; }
+		int s = epitem_slot(ep, &l);
+		if (s < 0) { spin_unlock_irq(&ep->lock, l); return s; }
+		if (epitem_find(ep, file, fd) >= 0) { spin_unlock_irq(&ep->lock, l); return -EEXIST; }
+		epitem_t *it = &ep->items[s];
+		memset(it, 0, sizeof(*it));
+		it->file = file;
+		it->fd   = fd;
+		it->ev   = ev.events;
+		it->data = ev.data;
+		__atomic_add_fetch(&file->epoll_refs, 1, __ATOMIC_ACQ_REL);
+		spin_unlock_irq(&ep->lock, l);
 		return 0;
 	}
-
-	spin_unlock_irq(&ep->lock, f);
-	return (op == EPOLL_CTL_MOD || op == EPOLL_CTL_DEL) ? -2 : -22;
+	if (i < 0) { spin_unlock_irq(&ep->lock, l); return -ENOENT; }
+	if (op == EPOLL_CTL_DEL) {
+		ep->items[i].file = NULL;
+		__atomic_sub_fetch(&file->epoll_refs, 1, __ATOMIC_ACQ_REL);
+	} else {   /* EPOLL_CTL_MOD: re-arm clears edge state */
+		ep->items[i].ev = ev.events;
+		ep->items[i].data = ev.data;
+		ep->items[i].last_ready = 0;
+	}
+	spin_unlock_irq(&ep->lock, l);
+	return 0;
 }
 
 static long sys_epoll_ctl(int epfd, int op, int fd, linux_epoll_event_t *uevent)
@@ -502,97 +572,128 @@ static long sys_epoll_ctl(int epfd, int op, int fd, linux_epoll_event_t *uevent)
 	linux_epoll_event_t ev = {0};
 	if (op != EPOLL_CTL_DEL && copy_from_user(&ev, uevent, sizeof(ev)) != 0)
 		return -EFAULT;
-	vfs_file_t *held, *target, *theld;
+	vfs_file_t *held, *target = NULL;
 	epoll_t *ep = epfd_get(epfd, &held);
 	if (!ep) return epfd_errno(epfd);
 	long r = 0;
-	if (fd == epfd) r = -22;
-	else if (!(target = fd_get(task_current()->fds, fd))) r = -9;
+	if (fd == epfd) r = -EINVAL;
+	else if (!(target = fget(task_current()->fds, fd))) r = -EBADF;
 	else if (op == EPOLL_CTL_ADD) {
 		/* a file or directory opened by its path is always ready: Linux will
 		 * not watch it. Anonymous inodes (io_uring's) may say S_IFREG too. */
 		mode_t m = target->inode ? target->inode->mode : 0;
 		int pollable = target->inode && target->inode->fops && target->inode->fops->poll;
-		epoll_t *t = epfd_get(fd, &theld);
 		if ((S_ISREG(m) || S_ISDIR(m)) && !pollable && target->path[0] == '/') r = -EPERM;
-		else if (t) { r = epoll_check_nest(ep, t, 1); fput(theld); }
+		else if (file_is_epoll(target)) r = epoll_check_nest(ep, (epoll_t *)target->inode->priv, 1);
 	}
-	if (!r) r = epoll_ctl_do(ep, op, fd, ev);
+	if (!r) r = epoll_ctl_do(ep, op, fd, target, ev);
+	if (target) fput(target);
 	fput(held);
 	return r;
 }
 
+/* What the watch's file is ready for, from its poll fop (always ready without one) */
+static int file_poll_bits(vfs_file_t *f)
+{
+	if (!f->inode || !f->inode->fops || !f->inode->fops->poll) return 0x0005;
+	poll_note_key(f->inode->fops->poll_keyed ? f->inode->priv : NULL);
+	return f->inode->fops->poll(f);
+}
+
+/* One watch looked at: the events to report (0 for none). ep->lock is not
+ * held across the poll fop, which may block or take other locks. */
+static uint32_t epitem_scan(epoll_t *ep, int i, uint64_t *data)
+{
+	uint64_t l = spin_lock_irq(&ep->lock);
+	if (i >= ep->n || !ep->items[i].file || !ep->items[i].ev) { spin_unlock_irq(&ep->lock, l); return 0; }
+	vfs_file_t *f = epitem_pin(&ep->items[i]);
+	uint32_t want = ep->items[i].ev;
+	spin_unlock_irq(&ep->lock, l);
+	if (!f) return 0;
+	uint64_t gen = poll_gen, gin = 0, gout = 0;
+	int bits = file_poll_bits(f);
+	int own = (want & EPOLLET) && f->inode && f->inode->fops && f->inode->fops->poll_gens;
+	if (own) f->inode->fops->poll_gens(f, &gin, &gout);
+	l = spin_lock_irq(&ep->lock);
+	uint32_t report = 0;
+	epitem_t *it = i < ep->n ? &ep->items[i] : NULL;
+	if (it && it->file == f) {   /* still the same watch */
+		uint32_t r = 0;
+		if ((it->ev & EPOLLIN)  && (bits & POLLIN))  r |= EPOLLIN;
+		if ((it->ev & EPOLLOUT) && (bits & POLLOUT)) r |= EPOLLOUT;
+		if ((it->ev & EPOLLRDHUP) && (bits & EPOLLRDHUP)) r |= EPOLLRDHUP;
+		if ((it->ev & 0x0002) && (bits & 0x0002)) r |= 0x0002;   /* EPOLLPRI */
+		if (bits & POLLHUP) r |= EPOLLHUP;   /* always reported (Linux) */
+		if (bits & POLLERR) r |= EPOLLERR;
+		int rep;
+		if (it->ev & EPOLLET) {
+			/* edge-trigger: newly ready bits, or new data after a read that left
+			 * the file looking the same (the reader saw EAGAIN and sleeps until
+			 * told, so a second arrival must count as an edge) */
+			rep = (r & ~it->last_ready) != 0;
+			if (own)   /* the file says which direction moved (Linux: the wakeup's key) */
+				rep |= ((r & EPOLLIN) && gin != it->seen_in) || ((r & EPOLLOUT) && gout != it->seen_out);
+			else
+				rep |= r && gen != it->seen;
+			it->last_ready = r;
+			if (rep) { it->seen = gen; it->seen_in = gin; it->seen_out = gout; }
+		} else {
+			rep = r != 0;   /* level-trigger: report whenever ready */
+			it->last_ready = 0;
+		}
+		if (rep) {
+			report = r;
+			*data = it->data;
+			if (it->ev & EPOLLONESHOT) it->ev = 0;   /* disarm until re-armed with MOD */
+		}
+	}
+	spin_unlock_irq(&ep->lock, l);
+	fput(f);   /* outside ep->lock: a last fput takes it again (epoll_file_release) */
+	return report;
+}
+
+/* Linux's EP_MAX_EVENTS: more than fit in an int's worth of bytes is EINVAL */
+#define EP_MAX_EVENTS ((int)(0x7fffffff / sizeof(linux_epoll_event_t)))
+
 static long epoll_wait_events(int epfd, linux_epoll_event_t *uevents, int maxevents,
                               uint64_t end)
 {
-	if (!uevents || maxevents <= 0) return -EINVAL;
+	if (!uevents || maxevents <= 0 || maxevents > EP_MAX_EVENTS) return -EINVAL;
 	if (!access_ok(uevents, (size_t)maxevents * sizeof(linux_epoll_event_t))) return -EFAULT;
-	/* at most EPOLL_MAX_WATCH can be ready, whatever the caller asked for */
-	if (maxevents > EPOLL_MAX_WATCH) maxevents = EPOLL_MAX_WATCH;
 	vfs_file_t *held;
 	epoll_t *ep = epfd_get(epfd, &held);
 	if (!ep) return epfd_errno(epfd);
 
-	linux_epoll_event_t *kev = kmalloc((size_t)maxevents * sizeof(*kev));
-	if (!kev) { fput(held); return -ENOMEM; }
-
 	int ready = 0;
+	linux_epoll_event_t *kev = NULL;
+	int kcap = 0;
 	while (1) {
 		poll_arm_scan();
 		ready = 0;
-		/* start after the last fd reported, as Linux rotates its ready list:
-		 * with more ready than maxevents, every one gets its turn */
-		int first = ep->next, last = -1;
-		for (int k = 0; k < EPOLL_MAX_WATCH && ready < maxevents; k++) {
-			int i = (first + k) % EPOLL_MAX_WATCH;
-			uint64_t f = spin_lock_irq(&ep->lock);
-			int wfd = ep->fds[i];
-			if (wfd < 0 || ep->ev[i] == 0) { spin_unlock_irq(&ep->lock, f); continue; }
-			spin_unlock_irq(&ep->lock, f);
-			/* a poll fop may block or take other locks: not under ep->lock */
-			uint64_t gen = poll_gen, gin = 0, gout = 0;
-			int bits = fd_poll_bits(wfd);
-			int own = (ep->ev[i] & EPOLLET) && fd_poll_gens(wfd, &gin, &gout);
-			f = spin_lock_irq(&ep->lock);
-			if (ep->fds[i] != wfd) { spin_unlock_irq(&ep->lock, f); continue; }
-			uint32_t r = 0;
-			if ((ep->ev[i] & EPOLLIN)  && (bits & POLLIN))  r |= EPOLLIN;
-			if ((ep->ev[i] & EPOLLOUT) && (bits & POLLOUT)) r |= EPOLLOUT;
-			if ((ep->ev[i] & EPOLLRDHUP) && (bits & EPOLLRDHUP)) r |= EPOLLRDHUP;
-			if ((ep->ev[i] & 0x0002) && (bits & 0x0002)) r |= 0x0002;   /* EPOLLPRI */
-			if (bits & POLLHUP) r |= EPOLLHUP;   /* always reported (Linux) */
-			if (bits & POLLERR) r |= EPOLLERR;
-
-			int report;
-			if (ep->ev[i] & EPOLLET) {
-				/* edge-trigger: newly ready bits, or new data after a read that
-				 * left the fd looking the same: the reader saw EAGAIN and sleeps
-				 * until told, so a second arrival must count as an edge */
-				report = (r & ~ep->last_ready[i]) != 0;
-				if (own)   /* the file says which direction moved (Linux: the wakeup's key) */
-					report |= ((r & EPOLLIN) && gin != ep->seen_in[i]) ||
-					          ((r & EPOLLOUT) && gout != ep->seen_out[i]);
-				else
-					report |= r && gen != ep->seen[i];
-				ep->last_ready[i] = r;
-				if (report) { ep->seen[i] = gen; ep->seen_in[i] = gin; ep->seen_out[i] = gout; }
-			} else {
-				/* level-trigger: report whenever ready */
-				report = (r != 0);
-				ep->last_ready[i] = 0;
-			}
-
-			if (report) {
-				kev[ready].events = r;
-				kev[ready].data   = ep->data[i];
-				ready++;
-				last = i;
-				if (ep->ev[i] & EPOLLONESHOT)
-					ep->ev[i] = 0; /* disarm until re-armed with MOD */
-			}
-			spin_unlock_irq(&ep->lock, f);
+		uint64_t l = spin_lock_irq(&ep->lock);
+		int n = ep->n, first = n ? ep->next % n : 0;
+		spin_unlock_irq(&ep->lock, l);
+		int want = maxevents < n ? maxevents : n;
+		if (want > kcap) {   /* no more can be ready than there are watches */
+			kfree(kev);
+			kev = kmalloc((size_t)want * sizeof(*kev));
+			if (!kev) { fput(held); return -ENOMEM; }
+			kcap = want;
 		}
-		if (last >= 0) ep->next = (last + 1) % EPOLL_MAX_WATCH;
+		/* start after the last watch reported, as Linux rotates its ready list:
+		 * with more ready than maxevents, every one gets its turn */
+		int last = -1;
+		for (int k = 0; k < n && ready < want; k++) {
+			int i = (first + k) % n;
+			uint64_t data = 0;
+			uint32_t r = epitem_scan(ep, i, &data);
+			if (!r) continue;
+			kev[ready].events = r;
+			kev[ready].data   = data;
+			ready++;
+			last = i;
+		}
+		if (last >= 0) { l = spin_lock_irq(&ep->lock); ep->next = last + 1; spin_unlock_irq(&ep->lock, l); }
 		if (ready > 0 || wait_over(end)) break;
 		if (task_has_actionable_signal()) { kfree(kev); fput(held); return -EINTR; }
 		poll_block_ns(end);

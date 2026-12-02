@@ -2723,6 +2723,7 @@ void fput(vfs_file_t *f)
 {
 	if (!f) return;
 	if (atomic_sub_fetch32((volatile uint32_t *)&f->refcount, 1) != 0) return;
+	if (__atomic_load_n(&f->epoll_refs, __ATOMIC_ACQUIRE)) epoll_file_release(f);
 	lease_release(f);
 	if (f->write_counted) atomic_sub_fetch32((volatile uint32_t *)&f->inode->write_refs, 1);
 	vfs_flock_release(f);
