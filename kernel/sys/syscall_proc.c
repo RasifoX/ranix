@@ -1470,9 +1470,12 @@ static int pidfd_poll(vfs_file_t *f)
 static vfs_fops_t pidfd_fops = { .close = pidfd_close_vfs, .poll = pidfd_poll, .poll_keyed = 1,
                                  .anon_name = "[pidfd]" };
 
+/* As Linux's pidfd_open: PIDFD_NONBLOCK is O_NONBLOCK (0x80 on mips, so not a
+ * fixed 0x800), the fd is always close-on-exec and opened O_RDWR (LTP
+ * pidfd_open01, 04). */
 static long sys_pidfd_open(pid_t pid, unsigned int flags)
 {
-	if (flags & ~0x800u) return -EINVAL;   /* PIDFD_NONBLOCK */
+	if (flags & ~(unsigned int)O_NONBLOCK) return -EINVAL;   /* PIDFD_NONBLOCK */
 	if (pid <= 0) return -EINVAL;           /* Linux: no "this process" or group form */
 	process_t *t = proc_get_user(pid);
 	if (!t) return -ESRCH;
@@ -1489,10 +1492,29 @@ static long sys_pidfd_open(pid_t pid, unsigned int flags)
 	if (!f) { kfree(in); return -ENOMEM; }
 	memset(f, 0, sizeof(*f));
 	f->inode    = in;
+	f->flags    = O_RDWR | (flags & O_NONBLOCK);
 	f->refcount = 0;   /* fd_alloc takes the +1 */
 	int fd = fd_alloc(task_current()->fds, f);
 	if (fd < 0) { kfree(f); kfree(in); return fd == -1 ? -12 : fd; }
+	fd_set_cloexec(task_current()->fds, fd, 1);
 	return fd;
+}
+
+/* waitid(P_PIDFD, fd): the process fd names, as the caller numbers it, and
+ * whether the fd is O_NONBLOCK. -EBADF for no fd and for one that is no pidfd
+ * (Linux's pidfd_get_pid). */
+static int pidfd_target(int fd, pid_t *pid, int *nonblock)
+{
+	vfs_file_t *f = fget(task_current()->fds, fd);
+	if (!f) return -EBADF;
+	int r = 0;
+	if (!f->inode || f->inode->fops != &pidfd_fops) r = -EBADF;
+	else {
+		*pid = pid_to_user((pid_t)(uint64_t)f->inode->priv);
+		*nonblock = (f->flags & O_NONBLOCK) != 0;
+	}
+	fput(f);
+	return r;
 }
 
 static long sys_pidfd_send_signal(int pidfd, int sig, void *info, unsigned int flags)

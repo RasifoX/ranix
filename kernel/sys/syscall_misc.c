@@ -1121,14 +1121,21 @@ static void waitid_code(const wait_snap_t *ws, int *code, int *status)
  * si_code CLD_*, si_pid, si_uid (the child's real uid) and si_status. */
 static long sys_waitid(int idtype, int id, void *infop, int options, void *rusage)
 {
-	if (idtype < 0 || idtype > 2) return -EINVAL;
+	if (idtype < 0 || idtype > 3) return -EINVAL;   /* P_ALL, P_PID, P_PGID, P_PIDFD */
 	if (options & ~(WNOHANG | WNOWAIT | WEXITED | WUNTRACED | WCONTINUED | WAIT_LINUX_ONLY))
 		return -EINVAL;
 	if (!(options & (WEXITED | WUNTRACED | WCONTINUED))) return -EINVAL;
 	pid_t wpid = (idtype == 0) ? -1 : (idtype == 1) ? (pid_t)id : -(pid_t)id;
+	int nonblock = 0;
+	if (idtype == 3) {   /* the child a pidfd names; an O_NONBLOCK one does not wait (Linux 5.10) */
+		int e = pidfd_target(id, &wpid, &nonblock);
+		if (e) return e;
+		if (wpid <= 0) return -ECHILD;   /* not in the caller's pid namespace */
+	}
 	wait_snap_t ws = { 0 };
-	long r = do_waitpid(wpid, &ws, options & ~WAIT_LINUX_ONLY, rusage);
+	long r = do_waitpid(wpid, &ws, (options & ~WAIT_LINUX_ONLY) | (nonblock ? WNOHANG : 0), rusage);
 	if (r < 0) return r;
+	if (r == 0 && nonblock && !(options & WNOHANG)) return -EAGAIN;
 	if (infop) {
 		/* siginfo_t for SIGCHLD; si_pid stays 0 when WNOHANG found nothing */
 		uint8_t si[128];
