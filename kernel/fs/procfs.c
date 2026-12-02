@@ -169,6 +169,14 @@ static int fill_meminfo(char *buf, size_t sz)
 	pb_str(&b, "Dirty:          "); pb_u64kib(&b, bc_dirty * PAGE_SIZE);
 	pb_str(&b, "Shmem:          "); pb_u64kib(&b, shmem);
 	pb_str(&b, "AnonHugePages:  "); pb_u64kib(&b, huge2m_kb() * 1024);
+	/* the 2 MB hugetlb pool (nr_hugepages), as Linux lists it: programs and
+	 * LTP's tst_hugepage read Hugepagesize and HugePages_* from here */
+	pb_str(&b, "HugePages_Total: "); pb_u64(&b, (uint64_t)huge2m_nr_total()); pb_char(&b, '\n');
+	pb_str(&b, "HugePages_Free:  "); pb_u64(&b, (uint64_t)huge2m_nr_free()); pb_char(&b, '\n');
+	pb_str(&b, "HugePages_Rsvd:  0\n");
+	pb_str(&b, "HugePages_Surp:  0\n");
+	pb_str(&b, "Hugepagesize:    "); pb_u64kib(&b, HUGE_2M_SIZE);
+	pb_str(&b, "Hugetlb:         "); pb_u64kib(&b, (uint64_t)huge2m_nr_total() * HUGE_2M_SIZE);
 	return (int)(sz - b.rem);
 }
 
@@ -659,6 +667,7 @@ typedef struct {
 #define PROC_F_SYS_MQ_FIRST       118   /* 118..122: /proc/sys/fs/mqueue/{queues_max,msg_max,msgsize_max,msg_default,msgsize_default} */
 #define PROC_F_SYS_DROP_CACHES    123   /* /proc/sys/vm/drop_caches: write 1, 2 or 3 (root) */
 #define PROC_F_SYS_MIN_FREE       124   /* /proc/sys/vm/min_free_kbytes: reclaim's floor */
+#define PROC_F_SYS_NR_HUGEPAGES   125   /* /proc/sys/vm/nr_hugepages: the 2 MB pool, as sysfs's */
 #define PROC_F_SYS_DOMAINNAME    32
 #define PROC_F_SYS_OVERCOMMIT    33
 #define PROC_F_SYS_NGROUPS_MAX   34
@@ -968,6 +977,7 @@ static int fill_sysctl(char *tmp, size_t sz, int type)
 	case PROC_F_SYS_MAX_MAP_COUNT:  { pb_t b = {tmp,sz}; pb_str(&b,"65530\n"); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_DROP_CACHES:    { pb_t b = {tmp,sz}; pb_str(&b,"0\n"); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_MIN_FREE:       { pb_t b = {tmp,sz}; pb_u64(&b, vm_min_free_kbytes()); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_NR_HUGEPAGES:   { pb_t b = {tmp,sz}; pb_u64(&b, (uint64_t)huge2m_nr_total()); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_SWAPPINESS:     { pb_t b = {tmp,sz}; pb_u64(&b, (uint64_t)vm_swappiness); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_SWAP_DRAIN:     { pb_t b = {tmp,sz}; pb_u64(&b, (uint64_t)vm_swap_drain); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_LEAK_SCAN:      { pb_t b = {tmp,sz}; pb_u64(&b, (uint64_t)vm_leak_scan); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
@@ -1202,6 +1212,10 @@ static ssize_t vm_sysctl_write(int type, const void *buf, size_t len)
 		vm_drop_caches(v);
 		return r;
 	}
+	if (type == PROC_F_SYS_NR_HUGEPAGES) {   /* the pool, as /sys/kernel/mm/hugepages: pages in use stay */
+		huge2m_nr_set(v);
+		return r;
+	}
 	int e = vm_set_min_free_kbytes((uint64_t)v);
 	return e ? e : r;
 }
@@ -1260,7 +1274,8 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 		int r = wdog_deadline_set(v);
 		return r ? r : (ssize_t)len;
 	}
-	if (pr->type == PROC_F_SYS_DROP_CACHES || pr->type == PROC_F_SYS_MIN_FREE) return vm_sysctl_write(pr->type, buf, len);
+	if (pr->type == PROC_F_SYS_DROP_CACHES || pr->type == PROC_F_SYS_MIN_FREE ||
+	    pr->type == PROC_F_SYS_NR_HUGEPAGES) return vm_sysctl_write(pr->type, buf, len);
 	if (pr->type == PROC_F_SYS_SWAPPINESS) return sysctl_write_root_int(buf, len, 200, &vm_swappiness);
 	if (pr->type == PROC_F_SYS_SWAP_DRAIN) return sysctl_write_root_int(buf, len, 86400, &vm_swap_drain);
 	if (pr->type == PROC_F_SYS_LEAK_SCAN) return sysctl_write_root_int(buf, len, 86400, &vm_leak_scan);
@@ -3389,6 +3404,7 @@ static procfs_sysfile_t sys_vm_files[] = {
 	{ "mmap_min_addr",     PROC_F_SYS_MMAP_MIN      },   /* read-only */
 	{ "drop_caches",       PROC_F_SYS_DROP_CACHES   },
 	{ "min_free_kbytes",   PROC_F_SYS_MIN_FREE      },
+	{ "nr_hugepages",      PROC_F_SYS_NR_HUGEPAGES  },
 };
 #define SYS_VM_N ((int)(sizeof(sys_vm_files) / sizeof(sys_vm_files[0])))
 
@@ -3434,6 +3450,7 @@ static vfs_inode_t *procfs_sysfile_inode(int type)
 	           type == PROC_F_SYS_CORE_PATTERN ||
 	           type == PROC_F_SYS_SWAPPINESS ||
 	           type == PROC_F_SYS_MIN_FREE ||
+	           type == PROC_F_SYS_NR_HUGEPAGES ||
 	           type == PROC_F_SYS_SWAP_DRAIN ||
 	           type == PROC_F_SYS_LEAK_SCAN ||
 	           type == PROC_F_SYS_LEASE_BREAK ||
