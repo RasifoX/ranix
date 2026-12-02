@@ -2557,6 +2557,10 @@ static int ext2_rename(vfs_inode_t *odir, const char *oname, vfs_inode_t *ndir, 
 
 	uint32_t tino = dir_find(fs, &np->raw, nname, NULL);
 	if (tino == ino) goto out;   /* two names of one file: nothing to do */
+	/* a directory moved into another parent adds a link to it (its ..): at the
+	 * limit that is EMLINK, as for mkdir, unless it replaces a directory there,
+	 * which takes one away (Linux ext2_rename; LTP renameat01) */
+	if (isdir && op != np && !tino && np->raw.i_links_count >= EXT2_LINK_MAX) { r = -EMLINK; goto out; }
 	uint8_t nft = ft ? ft : mode_ftype(p->raw.i_mode);
 	if (tino) {
 		ext2_inode_priv_t *t = iget(fs, tino);
