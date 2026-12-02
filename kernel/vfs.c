@@ -2634,9 +2634,23 @@ void fd_free(fd_table_t *t, int fd)
 	spin_unlock_irq(&t->lock, fl);
 }
 
+/* A table nobody else holds (refcount 1: no thread, no CLONE_FILES sharer) is
+ * changed only by its owner, and the owner is the caller: every write goes
+ * through the caller's own p->fds, nothing writes a table from an interrupt,
+ * and another process only reads one (/proc/PID/fd, pidfd_getfd) under its
+ * lock. So the lookup needs neither the lock nor its IRQs-off stretch, as
+ * Linux's __fget_light. A sharer leaving lowers the count only after it is
+ * done with the table. ctxsw_rtt spent ~0.6 us a round trip in these locks. */
+static inline int fd_table_own(fd_table_t *t)
+{
+	return __atomic_load_n(&t->refcount, __ATOMIC_ACQUIRE) == 1 &&
+	       task_current() && task_current()->fds == t;
+}
+
 vfs_file_t *fd_get_raw(fd_table_t *t, int fd)
 {
 	if (!t || fd < 0 || fd >= t->cap) return NULL;
+	if (fd_table_own(t)) return BM_TST(t->open_bm, fd) ? t->files[fd] : NULL;
 	uint64_t fl = spin_lock_irq(&t->lock);
 	vfs_file_t *f = BM_TST(t->open_bm, fd) ? t->files[fd] : NULL;
 	spin_unlock_irq(&t->lock, fl);
@@ -2764,6 +2778,11 @@ vfs_file_t *vfs_file_reopen(vfs_file_t *of, int flags)
 vfs_file_t *fget_raw(fd_table_t *t, int fd)
 {
 	if (!t) return NULL;
+	if (fd_table_own(t)) {   /* the owner, alone: no lock (fd_table_own) */
+		vfs_file_t *f = (fd >= 0 && fd < t->cap && BM_TST(t->open_bm, fd)) ? t->files[fd] : NULL;
+		if (f) atomic_fetch_add32((volatile uint32_t *)&f->refcount, 1);
+		return f;
+	}
 	uint64_t fl = spin_lock_irq(&t->lock);
 	vfs_file_t *f = (fd >= 0 && fd < t->cap && BM_TST(t->open_bm, fd)) ? t->files[fd] : NULL;
 	if (f) atomic_fetch_add32((volatile uint32_t *)&f->refcount, 1);
