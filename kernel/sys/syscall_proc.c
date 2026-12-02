@@ -78,6 +78,14 @@ static long sys_unshare(unsigned long flags)
 	const unsigned long known = UNSHARE_VM | CLONE_FS | CLONE_FILES | UNSHARE_SIGHAND |
 	                            UNSHARE_THREAD | UNSHARE_SYSVSEM | CLONE_NEW_ANY | CLONE_NEWTIME;
 	if (flags & ~known) return -EINVAL;
+	/* the flags each one implies, as Linux ksys_unshare: a new mount namespace
+	 * needs a private root and cwd (unshare(CLONE_NEWNS) left them shared, LTP
+	 * unshare04), a new user namespace a private thread and fs, a private
+	 * address space a private signal table, and that a private thread */
+	if (flags & CLONE_NEWUSER) flags |= UNSHARE_THREAD | CLONE_FS;
+	if (flags & UNSHARE_VM) flags |= UNSHARE_SIGHAND;
+	if (flags & UNSHARE_SIGHAND) flags |= UNSHARE_THREAD;
+	if (flags & CLONE_NEWNS) flags |= CLONE_FS;
 	if ((flags & (UNSHARE_THREAD | UNSHARE_SIGHAND | UNSHARE_VM)) && proc_thread_count(p->tgid) > 1)
 		return -EINVAL;
 	if ((flags & (UNSHARE_SIGHAND | UNSHARE_VM)) && p->sighand && p->sighand->refcount > 1)
