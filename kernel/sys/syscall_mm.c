@@ -398,9 +398,12 @@ static long vm_pick_area_locked(process_t *p, size_t len, uint64_t cmask, uint64
 	}
 }
 
-static long mmap_pick_va(process_t *p, uint64_t addr, size_t len, int flags, uint64_t off, uint64_t *vap)
+static long mmap_pick_va(process_t *p, uint64_t addr, size_t len, int flags, uint64_t off,
+                         uint64_t align, uint64_t *vap)
 {
 	uint64_t cmask = (uint64_t)(pmm_colours() - 1) << PAGE_SHIFT;
+	/* va = off modulo the mask: with off a multiple of align, va is one too */
+	if (align > PAGE_SIZE) cmask |= (align - 1) & ~(uint64_t)(PAGE_SIZE - 1);
 	int file = !(flags & MAP_ANONYMOUS);
 	if ((flags & MAP_FIXED) && addr) {
 		if (file && (flags & MAP_SHARED) && ((addr - off) & cmask)) return -EINVAL;
@@ -630,9 +633,11 @@ static long mmap_generic(uint64_t addr, size_t len, int prot, int flags, int fd,
 {
 	if ((off & (PAGE_SIZE - 1)) || (int64_t)off < 0) return -EINVAL;
 	/* Linux looks the file up before any other check (ksys_mmap_pgoff) */
+	uint64_t align = 0;
 	if (!(flags & MAP_ANONYMOUS)) {
 		vfs_file_t *f = fget(task_current()->fds, fd);
 		if (!f) return -EBADF;
+		if (f->inode->fops) align = f->inode->fops->mmap_align;
 		fput(f);
 	}
 	if (len == 0 || off + len < off) return -EINVAL;
@@ -644,6 +649,12 @@ static long mmap_generic(uint64_t addr, size_t len, int prot, int flags, int fd,
 	}
 	if ((flags & MAP_FIXED) && (addr & (PAGE_SIZE - 1))) return -EINVAL;
 	if (len >= USER_SPAN) return -ENOMEM;   /* more than all of user space; rounding must not wrap */
+	/* a file mapped in larger units (hugetlbfs): checked before anything is
+	 * unmapped, so a refused MAP_FIXED leaves the old mapping (LTP hugemmap19) */
+	if (align > PAGE_SIZE) {
+		if ((off & (align - 1)) || ((flags & MAP_FIXED) && (addr & (align - 1)))) return -EINVAL;
+		len = (len + align - 1) & ~(align - 1);
+	}
 	process_t *p = task_current();
 	if ((flags & (MAP_FIXED | 0x100000 /* MAP_FIXED_NOREPLACE */)) && addr < MMAP_MIN_ADDR &&
 	    !capable_task(p, CAP_SYS_RAWIO))
@@ -681,7 +692,7 @@ static long mmap_generic(uint64_t addr, size_t len, int prot, int flags, int fd,
 
 	len = (len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
 	uint64_t va;
-	long pr = mmap_pick_va(p, addr, len, flags, off, &va);
+	long pr = mmap_pick_va(p, addr, len, flags, off, align, &va);
 	if (pr) return pr;
 	/* a page left under the new one would be lost to its owner and to the allocator */
 	if (flags & MAP_FIXED) drop_old_pages(p, va, len);

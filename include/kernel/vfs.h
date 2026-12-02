@@ -225,6 +225,11 @@ typedef struct {
     /* A writable mapping reaching `end` makes the file that long first (hugetlbfs,
      * as Linux's hugetlbfs_file_mmap). 0, or -errno to refuse the mapping. */
     int (*mmap_extend)(struct vfs_file *file, uint64_t end);
+    /* Mappings of this file go in units of this many bytes (a power of two, a
+     * hugetlbfs page): the offset and a MAP_FIXED address must be multiples of
+     * it (EINVAL), the length is rounded up to it, the address chosen is one.
+     * 0: the page size. */
+    uint64_t mmap_align;
     /* Page of the file at off with one reference for the mapping, for shared and
      * private maps alike; a private one is mapped read-only and copied on write.
      * shared_write: stores through the mapping must reach the file. */

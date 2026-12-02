@@ -11,7 +11,12 @@
  * mapping is not. A file unlinked while open (LTP makes every file so) lives
  * on until its last close: unlink freed it at once, and the next mmap read
  * freed memory (Casper reset at once, a guest panicked). A directory with
- * entries is not removed (ENOTEMPTY). On Ranix as root only: the mount and the pool change would
+ * entries is not removed (ENOTEMPTY). Mappings go in whole huge pages, as
+ * Linux's (LTP hugemmap18, 19): the address chosen is aligned, a misaligned
+ * hint is ignored, a misaligned MAP_FIXED address or offset is EINVAL and the
+ * old mapping stays, a 4 KB length maps a whole huge page. A PROT_NONE
+ * shared mapping cannot be read (it could: hugemmap23), and made readable
+ * again it shows the file's data. On Ranix as root only: the mount and the pool change would
  * be the live system's on Linux. OK. */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -19,6 +24,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -27,6 +34,15 @@
 #include <unistd.h>
 
 #define FAIL(...) do { printf("FAIL " __VA_ARGS__); putchar('\n'); goto out; } while (0)
+
+static sigjmp_buf jb;
+static void on_segv(int s) { (void)s; siglongjmp(jb, 1); }
+static int readable(volatile char *p)
+{
+	if (sigsetjmp(jb, 1)) return 0;
+	(void)*p;
+	return 1;
+}
 
 static long nr_get(void) { FILE *f = fopen("/proc/sys/vm/nr_hugepages", "r"); long v = -1; if (f) { if (fscanf(f, "%ld", &v) != 1) v = -1; fclose(f); } return v; }
 static void nr_set(long v) { FILE *f = fopen("/proc/sys/vm/nr_hugepages", "w"); if (f) { fprintf(f, "%ld\n", v); fclose(f); } }
@@ -68,6 +84,37 @@ int main(void)
 	q[4096] = 9;
 	if (pread(fd, &c, 1, 4096) != 1 || c != 7) FAIL("store through the private mapping reached the file: %d", c);
 	munmap(q, hp);
+	/* whole huge pages */
+	unsigned long pg = (unsigned long)getpagesize();
+	char *h = mmap(NULL, hp, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+	if (h == MAP_FAILED || (unsigned long)h % hp) FAIL("no-hint mapping at %p, not 2 MB aligned", (void *)h);
+	munmap(h, hp);
+	h = mmap((char *)at + pg, hp, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+	if (h == MAP_FAILED || (unsigned long)h % hp) FAIL("misaligned hint gave %p", (void *)h);
+	munmap(h, hp);
+	h = mmap((void *)at, hp, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
+	if (h == MAP_FAILED) FAIL("fixed mapping: errno %d", errno);
+	h[0] = 42;
+	errno = 0;
+	if (mmap((char *)at + pg, hp, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0) != MAP_FAILED || errno != EINVAL)
+		FAIL("misaligned MAP_FIXED: errno %d, want EINVAL", errno);
+	errno = 0;
+	if (mmap((void *)at, hp, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, pg) != MAP_FAILED || errno != EINVAL)
+		FAIL("misaligned offset: errno %d, want EINVAL", errno);
+	if (h[0] != 42) FAIL("refused mapping changed the old one: %d", h[0]);
+	munmap(h, hp);
+	h = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+	if (h == MAP_FAILED) FAIL("4 KB length: errno %d", errno);
+	h[hp - 1] = 1;   /* the whole huge page is mapped */
+	munmap(h, hp);
+	signal(SIGSEGV, on_segv);
+	h = mmap(NULL, hp, PROT_NONE, MAP_SHARED, fd, 0);
+	if (h == MAP_FAILED) FAIL("PROT_NONE mapping: errno %d", errno);
+	if (readable(h)) FAIL("a PROT_NONE shared mapping could be read");
+	if (mprotect(h, hp, PROT_READ)) FAIL("mprotect back: errno %d", errno);
+	if (!readable(h + 4096) || h[4096] != 7) FAIL("made readable it shows %d, want the file's 7", h[4096]);
+	munmap(h, hp);
+	signal(SIGSEGV, SIG_DFL);
 	close(fd);
 	unlink(path);
 	/* unlinked while open, then used, three times over */

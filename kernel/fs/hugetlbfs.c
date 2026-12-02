@@ -18,24 +18,23 @@
 /*
  * hugetlbfs — a filesystem whose regular files are backed by 2 MB huge pages
  * drawn from the nr_hugepages pool (kernel/mm/hugetlb.c). It is the portable
- * interface AI/DB frameworks use for big buffers: open a file here, ftruncate
+ * interface databases and numeric libraries use for big buffers: open a file here, ftruncate
  * to size, mmap it, and the mapping covers physically-contiguous 2 MB blocks,
  * cutting TLB pressure.
  *
  * Backing is an array of 2 MB block physical addresses, one per 2 MB of the
  * file's huge-rounded length; the inode owns one page reference per backing
- * page. The mmap fop (vfs_fops_t.mmap) hands the covering block's physical page
- * to the generic file-mmap path in sys_mmap, taking an extra page reference so
- * the unmap there drops only the mapping's reference and the file keeps its own.
- * Freeing a file drops its references; a block still mapped survives until the
- * last unmap, so unlink-while-mapped is safe.
+ * page. The mmap_page fop hands the fault path (mm/vm.c, fault_file) the page
+ * at an offset with an extra reference, so an unmap drops only the mapping's
+ * and the file keeps its own; mappings are in whole huge pages (mmap_align) and
+ * a writable one past the end grows the file (mmap_extend). The last name goes
+ * by vfs_inode_orphan and evict frees the file after its last close; a block
+ * still mapped survives until the last unmap.
  *
- * Limitation: sys_mmap's file path maps a returned page at 4 KB granularity and
- * with VM_NOCACHE, so the user PTEs are 4 KB and non-cacheable even though the
- * backing is one contiguous 2 MB block. Real 2 MB leaf PTEs (and write-back)
- * would need the shared mmap path to special-case this fop, which this fs does
- * not own. The backing contiguity and the pool accounting — what the use case
- * needs — are correct regardless.
+ * Limitation: the user PTEs are 4 KB (write-back) even though the backing is
+ * one contiguous 2 MB block; 2 MB leaf entries would need the fault path to
+ * map a whole aligned block at once. The backing contiguity and the pool
+ * accounting are correct regardless.
  */
 
 #define HPAGES_PER_BLOCK  (HUGE_2M_SIZE / PAGE_SIZE)   /* 512 */
@@ -162,10 +161,15 @@ static ssize_t hugetlbfs_write(vfs_file_t *f, const void *buf, size_t len)
 	return (ssize_t)done;
 }
 
-/* Hand the generic mmap path the physical page covering `off`, holding an extra
- * reference so its per-page unmap leaves the file's own reference intact. */
-static uint64_t hugetlbfs_mmap(vfs_file_t *f, off_t off)
+/* The page of the file at off, with a reference for the mapping (its unmap
+ * drops that one, the file keeps its own), for the fault path (mm/vm.c,
+ * fault_file): pages come in as touched, a PROT_NONE mapping is denied, a
+ * private one is copied on its first write. Mapped all at mmap time before,
+ * a PROT_NONE shared mapping could still be read (LTP hugemmap23), and an
+ * mprotect back from PROT_NONE had no way to bring the file's page back. */
+static uint64_t hugetlbfs_mmap_page(vfs_file_t *f, off_t off, int shared_write)
 {
+	(void)shared_write;   /* the blocks are allocated: a store needs nothing more */
 	hugetlbfs_file_t *hf = f->inode->priv;
 	if (!hf || off < 0) return 0;
 	uint64_t blk = (uint64_t)off / HUGE_2M_SIZE;
@@ -191,9 +195,9 @@ static int hugetlbfs_mmap_extend(vfs_file_t *f, uint64_t end)
 static vfs_fops_t hugetlbfs_fops = {
 	.read  = hugetlbfs_read,
 	.write = hugetlbfs_write,
-	.mmap  = hugetlbfs_mmap,
+	.mmap_page = hugetlbfs_mmap_page,   /* RAM, mapped write-back as the direct map has it */
 	.mmap_extend = hugetlbfs_mmap_extend,
-	.mmap_cacheable = 1,   /* its blocks are RAM: write-back, as the direct map has them */
+	.mmap_align = HUGE_2M_SIZE,   /* as Linux's hugetlbfs: whole huge pages */
 };
 
 /* ── inode ops ───────────────────────────────────────────── */
