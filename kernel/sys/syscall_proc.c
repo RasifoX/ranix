@@ -1733,7 +1733,9 @@ static long sys_kcmp(pid_t pid1, pid_t pid2, int type, unsigned long idx1, unsig
 	}
 	case 1: x = a->vm; y = b->vm; break;        /* KCMP_VM */
 	case 2: x = a->fds; y = b->fds; break;      /* KCMP_FILES */
+	case 3: x = a->fs; y = b->fs; break;        /* KCMP_FS: root, cwd and umask (CLONE_FS) */
 	case 4: x = a->sighand; y = b->sighand; break;   /* KCMP_SIGHAND */
+	case 5: x = (const void *)(uintptr_t)a->io_id; y = (const void *)(uintptr_t)b->io_id; break;   /* KCMP_IO (CLONE_IO) */
 	default: r = -22; goto out;
 	}
 	r = x == y ? 0 : (uintptr_t)x < (uintptr_t)y ? 1 : 2;

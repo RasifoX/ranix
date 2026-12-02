@@ -419,8 +419,21 @@ static fs_struct_t *task_fs_for_child(process_t *parent, int share)
 
 /* What a new task carries over from its creator besides ids, memory, files and
  * its place in the file tree: the same for fork and for a new thread. */
-static void copy_task_state(process_t *child, const process_t *parent)
+#define CLONE_IO_ 0x80000000ULL
+
+/* Linux's io_context, as far as kcmp(KCMP_IO) can tell: made lazily (two tasks
+ * without one compare equal), shared by CLONE_IO. */
+static void io_ctx_for_child(process_t *child, process_t *parent, uint64_t clone_flags)
 {
+	static uint64_t next_io_id;
+	if (!(clone_flags & CLONE_IO_)) return;
+	if (!parent->io_id) parent->io_id = __atomic_add_fetch(&next_io_id, 1, __ATOMIC_RELAXED);
+	child->io_id = parent->io_id;
+}
+
+static void copy_task_state(process_t *child, process_t *parent, uint64_t clone_flags)
+{
+	io_ctx_for_child(child, parent, clone_flags);
 	memcpy(child->exe_path, parent->exe_path, sizeof(child->exe_path));
 	memcpy(child->saved_auxv, parent->saved_auxv, sizeof(child->saved_auxv));
 	child->saved_auxv_len = parent->saved_auxv_len;
@@ -708,7 +721,7 @@ static pid_t do_fork(uint64_t clone_flags, uint64_t newsp, struct asess *enter, 
 	if (!child->fds) goto fail_early;
 	child->fs = task_fs_for_child(parent, clone_flags & CLONE_FS);
 	if (!child->fs) goto fail_early;
-	copy_task_state(child, parent);
+	copy_task_state(child, parent, clone_flags);
 
 	if (fork_copy_vmas(child, parent)) goto fail_early;
 
@@ -960,7 +973,7 @@ pid_t proc_clone_thread_ex(uint64_t newsp, uint64_t tls, uint32_t *ctid, uint32_
 	child->fs = task_fs_for_child(parent, share_fs);
 	if (!child->fs) goto fail;
 
-	copy_task_state(child, parent);
+	copy_task_state(child, parent, 0);
 
 	/* Threads share signal dispositions (CLONE_SIGHAND) but each has its own
 	 * blocked mask, inherited from the creator. */
