@@ -2522,6 +2522,20 @@ void fd_table_destroy(fd_table_t *t)
 	kfree(t->files); kfree(t->open_bm); kfree(t->cloexec); kfree(t);
 }
 
+/* Linux unshare_files: a table another task shares (CLONE_FILES) becomes this
+ * one's own copy, and closes or opens here stop reaching the others. exec,
+ * close_range(CLOSE_RANGE_UNSHARE) and unshare(CLONE_FILES) take it. */
+int fd_table_unshare(fd_table_t **tp)
+{
+	fd_table_t *t = *tp;
+	if (!t || __atomic_load_n(&t->refcount, __ATOMIC_ACQUIRE) <= 1) return 0;
+	fd_table_t *own = fd_table_copy(t);
+	if (!own) return -ENOMEM;
+	*tp = own;
+	fd_table_put(t);
+	return 0;
+}
+
 fd_table_t *fd_table_copy(fd_table_t *old)
 {
 	if (!old) return NULL;

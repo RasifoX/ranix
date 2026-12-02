@@ -66,6 +66,10 @@ static long sys_unshare(unsigned long flags)
 {
 	process_t *p = task_current();
 	if (!may_create_ns(p, flags)) return -EPERM;
+	if (flags & CLONE_FILES) {   /* a private copy: closes here stop reaching the others */
+		int e = fd_table_unshare(&p->fds);
+		if (e) return e;
+	}
 	if ((flags & CLONE_FS) && p->fs && p->fs->users > 1) {
 		/* a private copy: chdir and chroot no longer reach the others */
 		fs_struct_t *fs = fs_copy(p->fs);
@@ -2545,6 +2549,10 @@ static long do_execve(char *kpath, char * const argv[], char * const envp[])
 	}
 
 	vdso_map(new_vm);   /* REALTIME/gettimeofday fast path (AT_SYSINFO_EHDR below) */
+	/* a table shared with another process (CLONE_FILES) becomes this one's
+	 * before close-on-exec runs, or the new image would close the other's
+	 * descriptors; before the point of no return, so no memory fails the exec */
+	if ((r = fd_table_unshare(&p->fds)) != 0) { vm_destroy(new_vm); EXEC_STAGE_FREE(); return r; }
 
 	exec_set_names(p, kpath, exe_real, &a);
 	exec_close_cloexec(p);

@@ -551,6 +551,8 @@ int        vfs_link(const char *oldpath, const char *newpath, int follow);   /* 
 /* fd_table helpers */
 fd_table_t *fd_table_create(void);
 fd_table_t *fd_table_copy(fd_table_t *old);
+int         fd_table_unshare(fd_table_t **tp);   /* a shared table becomes the caller's own copy; 0 or -ENOMEM */
+#define CLONE_FILES 0x00000400   /* share the fd table (Linux value) */
 void       fd_table_keep_only(fd_table_t *t, const int *keep, int n);
 fd_table_t *fd_table_get(fd_table_t *t);   /* increment refcount, return t */
 void        fd_table_put(fd_table_t *t);    /* decrement refcount; destroy when 0 */

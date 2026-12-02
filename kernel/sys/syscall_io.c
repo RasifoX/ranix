@@ -1117,6 +1117,10 @@ static long sys_close_range(unsigned int first, unsigned int last, unsigned int 
 	if (first > last || (flags & ~6u)) return -EINVAL;
 	process_t *p = task_current();
 	if (!p->fds) return 0;
+	if (flags & 2u) {   /* CLOSE_RANGE_UNSHARE: the table becomes this task's own first */
+		int e = fd_table_unshare(&p->fds);
+		if (e) return e;
+	}
 	unsigned int cap = (unsigned int)p->fds->cap;
 	unsigned int hi  = (last >= cap) ? (cap ? cap - 1 : 0) : last;
 	for (unsigned int fd = first; fd < cap && fd <= hi; fd++) {
