@@ -1252,7 +1252,10 @@ static long sys_madvise(uint64_t addr, size_t len, int advice)
  * page of a locked VMA; VMA_DONTFORK, VMA_WIPEONFORK: what fork gives the child. */
 static void mm_set_vflag(process_t *p, uint64_t addr, size_t len, uint32_t flag, int on)
 {
-	uint64_t end = addr + len;
+	/* whole pages: mlock(addr, 2 pages + 1) locks 3. The unrounded end split a
+	 * VMA mid-page, and VmLck, summing VMA sizes, showed 2 (LTP mlock201) */
+	uint64_t end = (addr + len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+	addr &= ~(uint64_t)(PAGE_SIZE - 1);
 	uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
 	for (vma_t *v = p->vm->vmas; v; v = v->next) {
 		uint64_t vstart = v->vaddr, vend = v->vaddr + v->size;
