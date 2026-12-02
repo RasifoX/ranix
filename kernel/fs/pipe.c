@@ -37,7 +37,27 @@ typedef struct {
     vfs_file_t   *async_rd;    /* the read end that asked for O_ASYNC, told when data comes */
     uint64_t      in_gen;      /* data arrived or the last writer left: an EPOLLIN edge */
     uint64_t      out_gen;     /* a page came free or the last reader left: an EPOLLOUT edge */
+    uint8_t       polled;      /* poll, select or epoll has looked at it: readiness changes go to poll_wq */
 } pipe_t;
+
+/* Readiness changes reach poll_wq only for a pipe someone polls. poll_notify_key
+ * walks every poller in the system under one IRQs-off lock; a pipe nobody polls
+ * (a shell pipeline, ctxsw's ping-pong) paid that on every write and read.
+ * polled is set under pipe->lock by pipe_poll and pipe_poll_gens, which every
+ * poller runs before it sleeps, and read after the writer's own pipe->lock
+ * section: a poller that looked first is seen, one that looks later sees the data. */
+static inline void pipe_notify(pipe_t *pipe)
+{
+    if (__atomic_load_n(&pipe->polled, __ATOMIC_ACQUIRE)) poll_notify_key(pipe);
+}
+
+/* The sleeper queued itself under pipe->lock (sleep_on_locked), and the change it
+ * waits for was made under pipe->lock just before: a queue seen empty after that
+ * section has nobody to wake, and anyone queued is woken outside pipe->lock. */
+static inline void pipe_wake(wait_queue_t *q)
+{
+    if (__atomic_load_n(&q->tasks, __ATOMIC_ACQUIRE)) wake_up(q);
+}
 
 /* /proc/sys/fs/pipe-max-size: what F_SETPIPE_SZ grants without CAP_SYS_RESOURCE */
 unsigned long pipe_max_size = 1048576;
@@ -165,9 +185,9 @@ static ssize_t pipe_read(vfs_file_t *file, void *buf, size_t len)
         /* the read that makes it writable again is the writer's edge */
         int now_writable = !was_writable && pipe_writable(pipe);
         if (now_writable) pipe->out_gen++;
-        wake_up(&pipe->wr_wait);
         spin_unlock_irq(&pipe->lock, f);
-        if (now_writable) poll_notify_key(pipe);   /* an epoll/poll writer waits on poll_wq, not wr_wait */
+        pipe_wake(&pipe->wr_wait);
+        if (now_writable) pipe_notify(pipe);   /* an epoll/poll writer waits on poll_wq, not wr_wait */
         read += n;
     }
     mutex_unlock(&pipe->rd_mutex);
@@ -228,10 +248,10 @@ static ssize_t pipe_write(vfs_file_t *file, const void *buf, size_t len)
         pipe->head = (pipe->head + n) & (pipe->size - 1);
         pipe->count += n;
         pipe->in_gen++;
-        wake_up(&pipe->rd_wait);
         vfs_file_t *async_rd = pipe->async_rd;
         spin_unlock_irq(&pipe->lock, f);
-        poll_notify_key(pipe);
+        pipe_wake(&pipe->rd_wait);
+        pipe_notify(pipe);
         vfs_file_sigio(async_rd);
         written += n;
     }
@@ -277,6 +297,11 @@ static void pipe_poll_gens(vfs_file_t *file, uint64_t *in_gen, uint64_t *out_gen
 {
     pipe_t *pipe = (pipe_t *)file->inode->priv;
     if (!pipe) { *in_gen = *out_gen = 0; return; }
+    if (!__atomic_load_n(&pipe->polled, __ATOMIC_ACQUIRE)) {   /* set under the lock: see pipe_notify */
+        uint64_t f = spin_lock_irq(&pipe->lock);
+        pipe->polled = 1;
+        spin_unlock_irq(&pipe->lock, f);
+    }
     *in_gen  = __atomic_load_n(&pipe->in_gen, __ATOMIC_RELAXED);
     *out_gen = __atomic_load_n(&pipe->out_gen, __ATOMIC_RELAXED);
 }
@@ -285,6 +310,7 @@ static int pipe_poll(vfs_file_t *file)
 {
     pipe_t *pipe = (pipe_t *)file->inode->priv;
     uint64_t f = spin_lock_irq(&pipe->lock);
+    pipe->polled = 1;   /* pipe_notify: from now on its changes reach poll_wq */
     uint32_t avail = pipe->count;
     uint32_t free  = pipe->size - avail;
     spin_unlock_irq(&pipe->lock, f);

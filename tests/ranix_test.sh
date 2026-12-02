@@ -833,6 +833,7 @@ check "c-setpgidexec"      "OK"                 "$(timeout 30 /bin/test_setpgide
 check "c-clonefiles"       "OK"                 "$(timeout 30 /bin/test_clonefiles 2>&1 | tail -1)"
 check "c-msynclock"        "OK"                 "$(timeout 30 /bin/test_msynclock 2>&1 | tail -1)"
 check "c-kcmpfsio"         "OK"                 "$(timeout 30 /bin/test_kcmpfsio 2>&1 | tail -1)"
+check "c-pipepollwake"     "OK"                 "$(timeout 60 /bin/test_pipepollwake 2>&1 | tail -1)"
 check "c-memfdseal"        "OK"                 "$(timeout 30 /bin/test_memfdseal </dev/null 2>&1 | tail -1)"
 check "c-truncmap-tmpfs"   "OK"                 "$(timeout 30 /bin/test_truncmap /tmp 2>&1 | tail -1)"
 check "c-sigbus-tmpfs"     "OK"                 "$(timeout 30 /bin/test_sigbus /tmp 2>&1 | tail -1)"
