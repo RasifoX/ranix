@@ -1175,6 +1175,7 @@ void *proc_get_ns(pid_t pid, int kind)
 	case PROC_NS_USER:   ns = user_ns_get(p->user_ns);     break;
 	case PROC_NS_NET:    ns = net_ns_get(p->net_ns);       break;
 	case PROC_NS_CGROUP: ns = cgroup_ns_get(p->cgroup_ns); break;
+	case PROC_NS_TIME_CHILDREN: ns = time_ns_get(p->time_ns_new ? p->time_ns_new : p->time_ns); break;
 	}
 	spin_unlock_irq(&sched_lock, f);
 	return ns;

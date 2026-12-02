@@ -7,6 +7,7 @@
 #include <kernel/smp.h>
 #include <kernel/fscred.h>
 #include <kernel/vfs.h>
+#include <kernel/sleep.h>
 #include <kernel/proc.h>
 #include <kernel/capabilities.h>
 #include <kernel/cmdline.h>
@@ -178,10 +179,14 @@ static int fill_mounts(char *buf, size_t sz)
 #include <kernel/errno.h>
 #include <kernel/tty/splash.h>
 
+/* the reader's CLOCK_BOOTTIME, as Linux: suspend and its time namespace counted
+ * (it was the tick count, behind both; LTP sysinfo03 compares the two) */
 static int fill_uptime(char *buf, size_t sz)
 {
-	uint64_t secs = kernel_ticks / TIMER_HZ;
-	uint64_t centi = ((kernel_ticks % TIMER_HZ) * 100) / TIMER_HZ;
+	int64_t bs, bn;
+	clock_boottime_caller(&bs, &bn);
+	uint64_t secs = (uint64_t)bs;
+	uint64_t centi = (uint64_t)bn / 10000000ULL;
 	pb_t b = {buf, sz};
 	pb_u64(&b, secs); pb_char(&b, '.'); pb_u64(&b, centi);
 	pb_str(&b, " ");
@@ -1905,8 +1910,11 @@ static vfs_inode_t *procfs_pidlink_inode(int pid, int kind)
 
 /* ── /proc/<pid>/ns/{uts,ipc} — namespace identity ("<kind>:[<inum>]") ── */
 
-enum { NS_UTS = 0, NS_IPC, NS_TIME, NS_MNT, NS_PID, NS_USER, NS_NET, NS_CGROUP };
-static const char *ns_kinds[] = { "uts", "ipc", "time", "mnt", "pid", "user", "net", "cgroup" };
+/* the same order as proc.h's PROC_NS_*: proc_get_ns takes these. time_for_children
+ * is the time namespace the next child gets (LTP clock_gettime03 opens it) */
+enum { NS_UTS = 0, NS_IPC, NS_TIME, NS_MNT, NS_PID, NS_USER, NS_NET, NS_CGROUP, NS_TIME_CHILDREN };
+static const char *ns_kinds[] = { "uts", "ipc", "time", "mnt", "pid", "user", "net", "cgroup",
+                                  "time_for_children" };
 #define NS_KINDS_N ((int)(sizeof(ns_kinds) / sizeof(ns_kinds[0])))
 
 typedef struct { int pid; int kind; } procfs_nslink_priv_t;
@@ -1931,6 +1939,10 @@ static unsigned long nslink_inum(int pid, int kind, const char **prefix_out)
 		case NS_USER:   prefix = "user:[";   inum = (p->user_ns ? p->user_ns : &init_user_ns)->inum; break;
 		case NS_NET:    prefix = "net:[";    inum = (p->net_ns ? p->net_ns : &init_net_ns)->inum; break;
 		case NS_CGROUP: prefix = "cgroup:["; inum = cgroup_ns_inum(p->cgroup_ns); break;
+		case NS_TIME_CHILDREN:
+			prefix = "time:[";
+			inum = (p->time_ns_new ? p->time_ns_new : p->time_ns ? p->time_ns : &init_time_ns)->inum;
+			break;
 		default:        prefix = "uts:[";    inum = (p->uts_ns ? p->uts_ns : &init_uts_ns)->inum; break;
 		}
 	} else {
@@ -1938,7 +1950,9 @@ static unsigned long nslink_inum(int pid, int kind, const char **prefix_out)
 		if (!ns) return 0;
 		switch (pp->kind) {
 		case NS_IPC:    prefix = "ipc:[";    inum = ((ipc_namespace_t *)ns)->inum;  ipc_ns_put(ns);  break;
-		case NS_TIME:   prefix = "time:[";   inum = ((time_namespace_t *)ns)->inum; time_ns_put(ns); break;
+		case NS_TIME:
+		case NS_TIME_CHILDREN:
+		                prefix = "time:[";   inum = ((time_namespace_t *)ns)->inum; time_ns_put(ns); break;
 		case NS_MNT:    prefix = "mnt:[";    inum = ((mnt_namespace_t *)ns)->inum;  mnt_ns_put(ns);  break;
 		case NS_PID:    prefix = "pid:[";    inum = ((pid_namespace_t *)ns)->inum;  pid_ns_put(ns);  break;
 		case NS_USER:   prefix = "user:[";   inum = ((user_namespace_t *)ns)->inum; user_ns_put(ns); break;
@@ -2031,8 +2045,10 @@ static int procfs_timens_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 	(void)flags;
 	procfs_nslink_priv_t *pp = in->priv;
 	int pid = pp ? pp->pid : 0;
-	f->priv = pid == 0 ? time_ns_get(task_current()->time_ns)
-	                   : proc_get_ns((pid_t)pid, PROC_NS_TIME);
+	int children = pp && pp->kind == NS_TIME_CHILDREN;
+	process_t *me = task_current();
+	f->priv = pid == 0 ? time_ns_get(children && me->time_ns_new ? me->time_ns_new : me->time_ns)
+	                   : proc_get_ns((pid_t)pid, children ? PROC_NS_TIME_CHILDREN : PROC_NS_TIME);
 	if (!f->priv) return -1;
 	return 0;
 }
@@ -2228,7 +2244,7 @@ static vfs_inode_t *procfs_nslink_inode(int pid, int kind)
 	in->refcount = 1;
 	in->iops     = &procfs_nslink_iops;
 	in->fops     = (kind == NS_IPC)  ? &procfs_ipcns_fops  :
-	               (kind == NS_TIME) ? &procfs_timens_fops :
+	               (kind == NS_TIME || kind == NS_TIME_CHILDREN) ? &procfs_timens_fops :
 	               (kind == NS_MNT)  ? &procfs_mntns_fops  :
 	               (kind == NS_PID)  ? &procfs_pidns_fops  :
 	               (kind == NS_USER) ? &procfs_userns_fops :
@@ -2344,12 +2360,20 @@ static ssize_t procfs_timens_off_write(vfs_file_t *f, const void *buf, size_t le
 	if (copy_fop_from_user(kb, buf, len) != 0) { if (pid) proc_put(p); return -EFAULT; }
 	kb[len] = '\0';
 
+	/* each line "<clock> <sec> <nsec>", the clock by name or by number, as Linux's
+	 * proc_timens_set_offset: monotonic or 1, boottime or 7, anything else
+	 * EINVAL, nsec 0..999999999. The number was not read (LTP writes "1 10 0"):
+	 * the offset stayed 0 (clock_gettime03, sysinfo03, timerfd04). */
 	const char *s = kb;
 	while (*s) {
 		while (*s == ' ' || *s == '\t' || *s == '\n') s++;
 		if (!*s) break;
-		char first = *s;
-		while (*s && *s != ' ' && *s != '\t') s++;          /* skip name */
+		const char *name = s;
+		while (*s && *s != ' ' && *s != '\t') s++;
+		size_t nl = (size_t)(s - name);
+		int which = (nl == 9 && !memcmp(name, "monotonic", 9)) || (nl == 1 && name[0] == '1') ? 'm'
+		          : (nl == 8 && !memcmp(name, "boottime", 8)) || (nl == 1 && name[0] == '7') ? 'b' : 0;
+		if (!which) { if (pid) proc_put(p); return -EINVAL; }
 		while (*s == ' ' || *s == '\t') s++;
 		int neg = 0; if (*s == '-') { neg = 1; s++; }
 		long sec = 0; while (*s >= '0' && *s <= '9') sec = sec * 10 + (*s++ - '0');
@@ -2358,12 +2382,13 @@ static ssize_t procfs_timens_off_write(vfs_file_t *f, const void *buf, size_t le
 		int neg2 = 0; if (*s == '-') { neg2 = 1; s++; }
 		long nsec = 0; while (*s >= '0' && *s <= '9') nsec = nsec * 10 + (*s++ - '0');
 		if (neg2) nsec = -nsec;
+		if (nsec < 0 || nsec >= 1000000000L) { if (pid) proc_put(p); return -EINVAL; }
 		while (*s && *s != '\n') s++;
 
 		vdso_timens_used = 1;
 		vdso_time_changed();   /* monotonic clocks take the syscall from now on */
-		if (first == 'm') { p->time_ns_new->mono_sec = sec; p->time_ns_new->mono_nsec = nsec; }
-		else if (first == 'b') { p->time_ns_new->boot_sec = sec; p->time_ns_new->boot_nsec = nsec; }
+		if (which == 'm') { p->time_ns_new->mono_sec = sec; p->time_ns_new->mono_nsec = nsec; }
+		else { p->time_ns_new->boot_sec = sec; p->time_ns_new->boot_nsec = nsec; }
 	}
 	if (pid) proc_put(p);
 	return (ssize_t)len;

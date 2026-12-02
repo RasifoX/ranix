@@ -1085,6 +1085,12 @@ static long sys_clock_nanosleep(int clkid, int flags,
 		now.tv_sec += bs; now.tv_nsec += bn;
 		if (now.tv_nsec >= 1000000000L) { now.tv_sec++; now.tv_nsec -= 1000000000L; }
 	}
+	{   /* now on the caller's time namespace clock, as an absolute req is */
+		int64_t off = timens_offset_ns(clkid);
+		now.tv_sec += off / 1000000000LL; now.tv_nsec += off % 1000000000LL;
+		if (now.tv_nsec >= 1000000000L) { now.tv_sec++; now.tv_nsec -= 1000000000L; }
+		if (now.tv_nsec < 0) { now.tv_sec--; now.tv_nsec += 1000000000L; }
+	}
 	if (flags & 1) {                 /* TIMER_ABSTIME: an instant, not a span */
 		k.tv_sec  -= now.tv_sec;
 		k.tv_nsec -= now.tv_nsec;

@@ -872,6 +872,36 @@ static int64_t g_boot_off_nsec = 0;
 
 void clock_boot_offset(int64_t *sec, int64_t *nsec) { *sec = g_boot_off_sec; *nsec = g_boot_off_nsec; }
 
+/* The caller's time namespace offset for a clock, in ns: CLOCK_MONOTONIC and
+ * its RAW and COARSE forms take the monotonic one, CLOCK_BOOTTIME the boottime
+ * one (time_namespaces(7)); every other clock 0. clock_gettime adds it; an
+ * absolute time given on such a clock is the namespace's, so the timers and
+ * clock_nanosleep take it off before comparing with the host's clock (Linux's
+ * timens_ktime_to_host): they waited the offset too long or not at all
+ * (LTP timerfd04, clock_nanosleep03). */
+int64_t timens_offset_ns(int clkid)
+{
+	time_namespace_t *ns = current_time_ns();
+	if (!ns) return 0;
+	if (clkid == CLOCK_MONOTONIC || clkid == 4 || clkid == 6)
+		return (int64_t)ns->mono_sec * 1000000000LL + ns->mono_nsec;
+	if (clkid == CLOCK_BOOTTIME)
+		return (int64_t)ns->boot_sec * 1000000000LL + ns->boot_nsec;
+	return 0;
+}
+
+/* CLOCK_BOOTTIME as the caller sees it: monotonic, plus the time spent in
+ * suspend, plus its time namespace's offset; /proc/uptime and sysinfo's uptime
+ * are this (they were the tick count, with neither) */
+void clock_boottime_caller(int64_t *sec, int64_t *nsec)
+{
+	int64_t s, n;
+	mono_time(&s, &n);
+	int64_t t = s * 1000000000LL + n + g_boot_off_sec * 1000000000LL + g_boot_off_nsec + timens_offset_ns(CLOCK_BOOTTIME);
+	*sec = t / 1000000000LL;
+	*nsec = t % 1000000000LL;
+}
+
 /* After a sleep: the raw clock was re-anchored at mono_at_entry_ns (arch_clock_rebase),
  * so MONOTONIC continues from where it stopped; the offsets take the sleep. */
 void clock_sleep_resume(uint64_t mono_at_entry_ns, uint64_t slept_ns)
@@ -985,21 +1015,18 @@ static long sys_clock_gettime(int clkid, linux_timespec_t *tp)
 		real_time(&k.tv_sec, &k.tv_nsec);
 		break;
 	case CLOCK_MONOTONIC:
-	case CLOCK_BOOTTIME: {
+	case CLOCK_BOOTTIME:
+	case CLOCK_MONOTONIC_RAW:      /* raw: no NTP adjust; the namespace offset all the same */
+	case CLOCK_MONOTONIC_COARSE: {
 		mono_time(&k.tv_sec, &k.tv_nsec);
-		time_namespace_t *ns = current_time_ns();
-		long osec  = (clkid == CLOCK_BOOTTIME) ? ns->boot_sec  : ns->mono_sec;
-		long onsec = (clkid == CLOCK_BOOTTIME) ? ns->boot_nsec : ns->mono_nsec;
-		if (clkid == CLOCK_BOOTTIME) { osec += g_boot_off_sec; onsec += g_boot_off_nsec; }
-		k.tv_sec  += osec; k.tv_nsec += onsec;
+		int64_t off = timens_offset_ns(clkid);
+		if (clkid == CLOCK_BOOTTIME) off += g_boot_off_sec * 1000000000LL + g_boot_off_nsec;
+		k.tv_sec  += off / 1000000000LL;
+		k.tv_nsec += off % 1000000000LL;
 		while (k.tv_nsec >= 1000000000L) { k.tv_sec++; k.tv_nsec -= 1000000000L; }
 		while (k.tv_nsec < 0)            { k.tv_sec--; k.tv_nsec += 1000000000L; }
 		break;
 	}
-	case CLOCK_MONOTONIC_RAW:      /* raw: no NTP adjust, no namespace offset */
-	case CLOCK_MONOTONIC_COARSE:
-		mono_time(&k.tv_sec, &k.tv_nsec);
-		break;
 	default: {
 		int r = cpu_time(clkid, &k.tv_sec, &k.tv_nsec);   /* the CPU-time clocks, else EINVAL */
 		if (r) return r;
@@ -1422,7 +1449,11 @@ static long sys_sysinfo(void *info)
 	swap_totals(&tswap, &fswap, &swap_cached);   /* free(1) reads these */
 	/* sizes in units a long holds: bytes where they fit, else pages (Linux) */
 	unsigned unit = (sizeof(long) < 8 && (tram | tswap) > 0xFFFFFFFFULL) ? PAGE_SIZE : 1;
-	si.uptime    = (long)(kernel_ticks / TIMER_HZ);
+	{   /* as /proc/uptime; a started second counts, as Linux's do_sysinfo rounds up */
+		int64_t us, un;
+		clock_boottime_caller(&us, &un);
+		si.uptime = (long)(us + (un ? 1 : 0));
+	}
 	si.totalram  = (unsigned long)(tram / unit);
 	si.freeram   = (unsigned long)(fram / unit);
 	si.totalswap = (unsigned long)(tswap / unit);

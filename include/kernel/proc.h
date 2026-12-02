@@ -522,7 +522,8 @@ void       cred_setxuid_fixup(process_t *p, int was_priv, uid_t old_euid); /* dr
 
 /* namespace kinds for proc_get_ns (matches procfs ns-link ordering) */
 enum { PROC_NS_UTS = 0, PROC_NS_IPC, PROC_NS_TIME, PROC_NS_MNT, PROC_NS_PID,
-       PROC_NS_USER, PROC_NS_NET, PROC_NS_CGROUP };
+       PROC_NS_USER, PROC_NS_NET, PROC_NS_CGROUP,
+       PROC_NS_TIME_CHILDREN };   /* the time ns its children get: unshare(CLONE_NEWTIME)'s, else its own */
 /* pin a target's namespace of the given kind for an ns-link open; NULL if the
  * target is gone or the ns is. Release with the matching xxx_ns_put. */
 void      *proc_get_ns(pid_t pid, int kind);

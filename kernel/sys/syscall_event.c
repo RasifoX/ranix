@@ -398,6 +398,8 @@ static long sys_timerfd_settime(int fd, int flags,
         /* an instant on the timer's own clock; CLOCK_REALTIME moves onto the
          * monotonic one (a later settimeofday does not move it) */
         uint64_t at = new_value_ns;
+        int64_t tno = timens_offset_ns(t->clockid);   /* the namespace's clock to the host's */
+        if (tno) at = (int64_t)at > tno ? (uint64_t)((int64_t)at - tno) : now;
         if (t->clockid == CLOCK_REALTIME) {
             int64_t rs, rn; real_time(&rs, &rn);
             uint64_t real_now = (uint64_t)rs * 1000000000UL + (uint64_t)rn;

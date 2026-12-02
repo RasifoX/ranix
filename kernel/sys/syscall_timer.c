@@ -308,6 +308,7 @@ static long sys_timer_settime(int id, int flags, const kits_t *unew, kits_t *uol
 			clock_boot_offset(&bs, &bn);
 			base += (uint64_t)bs * NS + (uint64_t)bn;
 		}
+		base += (uint64_t)timens_offset_ns(t->clock);   /* now on the namespace's clock, as val is */
 		/* in the past, it expired then, and a periodic timer has missed every
 		 * interval since, as Linux counts them (LTP timer_settime03: a start
 		 * 3 s back at 1 ns wants the overrun capped at INT_MAX; taken as now,
