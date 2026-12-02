@@ -438,7 +438,8 @@ typedef struct vfs_deferred {
     void               (*fn)(struct vfs_deferred *d);
 } vfs_deferred_t;
 void       vfs_defer(vfs_deferred_t *d);
-void       vfs_inode_orphan(vfs_inode_t *in);  /* last name gone: iops->evict follows, in time */
+void       vfs_inode_orphan(vfs_inode_t *in);
+int        vfs_dir_dead(const vfs_inode_t *dir);   /* its name is gone (rmdir): no new names, no listing */  /* last name gone: iops->evict follows, in time */
 struct process;
 void       vfs_walk_done(struct process *p);
 void       fifo_free_inode(vfs_inode_t *in);

@@ -2804,7 +2804,9 @@ static int ext2_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 	ext2_fs_t         *fs   = priv->fs;
 	ext2_inode_t      *in   = &priv->raw;
 	uint64_t           size = ino_size(in);
-	if (priv->dead) return -1;   /* its blocks may be another file's now */
+	/* removed: its blocks may be another file's now. ENOENT, not the end: a
+	 * listing of a removed directory fails, as Linux's (getdents02) */
+	if (priv->dead) return -ENOENT;
 	uint8_t *blk = ext2_alloc_page();
 	if (!blk) return -1;
 

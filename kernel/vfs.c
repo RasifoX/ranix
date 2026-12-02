@@ -488,6 +488,8 @@ static int dir_dead(const vfs_inode_t *dir)
 	return dir && S_ISDIR(dir->mode) && dir->deferred_unlink;
 }
 
+int vfs_dir_dead(const vfs_inode_t *dir) { return dir_dead(dir); }
+
 /* A file lets go of its inode. Returns 1 when the caller must free the inode:
  * this was the last open, no dentry holds it (cached 0) and the grave does not
  * take it. The count and the cached test are one step under grave_lock: the

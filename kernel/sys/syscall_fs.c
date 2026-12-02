@@ -148,9 +148,31 @@ static long sys_unlink(const char *path)
 	return r == -30 || r == -16 || r == -13 || r == -1 ? r : (r == 0 ? 0 : -2);
 }
 
+/* Linux do_rmdir: a last component "." is EINVAL and ".." is ENOTEMPTY, judged
+ * on the path as written (trailing slashes aside) before any lookup. The path
+ * was resolved first, and on ext2 rmdir(".") removed the directory the caller
+ * stood in; on tmpfs it was ENOENT. 0 when neither. */
+static int rmdir_dots(const char *upath)
+{
+	PATHBUF(kp);
+	if (!kp) return -ENOMEM;
+	int r = copy_path_from_user(kp, upath);
+	if (r) return r;
+	path_trim_trailing_slash(kp);
+	const char *last = strrchr(kp, '/');
+	last = last ? last + 1 : kp;
+	if (!strcmp(last, ".")) return -EINVAL;
+	if (!strcmp(last, "..")) return -ENOTEMPTY;
+	return 0;
+}
+
 static long sys_unlinkat(int dirfd, const char *path, int flags)
 {
 	if (flags & ~AT_REMOVEDIR) return -EINVAL;
+	if (flags & AT_REMOVEDIR) {
+		int d = rmdir_dots(path);
+		if (d) return d;
+	}
 	PATHBUF(kp);
 	if (!kp) return -ENOMEM;
 	int r = resolve_path(kp, dirfd, path);
@@ -204,6 +226,8 @@ static long sys_renameat(int olddirfd, const char *old, int newdirfd, const char
 
 static long sys_rmdir(const char *path)
 {
+	int d = rmdir_dots(path);
+	if (d) return d;
 	PATHBUF(kp);
 	if (!kp) return -ENOMEM;
 	int r = resolve_path(kp, AT_FDCWD, path);
@@ -480,6 +504,9 @@ static long sys_getdents64(int fd, void *buf, size_t bufsize)
 	if (!S_ISDIR(inode->mode)) { fput(f); return -ENOTDIR; }
 	if (!inode->iops || !inode->iops->readdir) { fput(f); return -EOPNOTSUPP; }
 	if (!bufsize) { fput(f); return -EINVAL; }
+	/* a removed directory lists nothing, ENOENT (Linux IS_DEADDIR): tmpfs gave
+	 * its "." and "..", ext2 an empty end (LTP getdents02) */
+	if (vfs_dir_dead(inode)) { fput(f); return -ENOENT; }
 
 	uint8_t *kbuf = kmalloc(bufsize > 4096 ? 4096 : bufsize);
 	if (!kbuf) { fput(f); return -ENOMEM; }
