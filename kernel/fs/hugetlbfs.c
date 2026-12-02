@@ -73,6 +73,7 @@ static vfs_inode_t *hugetlbfs_inode_alloc(mode_t mode)
 	in->mode     = mode;
 	in->nlink    = 1;
 	in->refcount = 1;
+	in->cached   = 1;   /* fs-owned: freed by evict, never by the VFS transient-free path */
 	in->iops     = &hugetlbfs_iops;
 	process_t *p = task_current();
 	in->uid = task_fsuid(p);
@@ -174,10 +175,25 @@ static uint64_t hugetlbfs_mmap(vfs_file_t *f, off_t off)
 	return pa;
 }
 
+/* As Linux's hugetlbfs_file_mmap: a writable mapping past the end makes the
+ * file that long, its huge pages taken from the pool now (none left: ENOMEM).
+ * The file stayed at its size and the mapping had nothing behind it there. */
+static int hugetlbfs_mmap_extend(vfs_file_t *f, uint64_t end)
+{
+	hugetlbfs_file_t *hf = f->inode->priv;
+	if (!hf) return -ENODEV;
+	if (end <= hf->size) return 0;
+	if (file_resize(hf, end)) return -ENOMEM;
+	f->inode->size = hf->size;
+	return 0;
+}
+
 static vfs_fops_t hugetlbfs_fops = {
 	.read  = hugetlbfs_read,
 	.write = hugetlbfs_write,
 	.mmap  = hugetlbfs_mmap,
+	.mmap_extend = hugetlbfs_mmap_extend,
+	.mmap_cacheable = 1,   /* its blocks are RAM: write-back, as the direct map has them */
 };
 
 /* ── inode ops ───────────────────────────────────────────── */
@@ -242,6 +258,16 @@ static int hugetlbfs_mkdir(vfs_inode_t *dir, const char *name, mode_t mode)
 	return 0;
 }
 
+/* After the last name and the last fd: the file's huge pages go back to the
+ * pool (a page still mapped stays until its unmap, by its own reference). */
+static void hugetlbfs_evict(vfs_inode_t *in)
+{
+	if (S_ISREG(in->mode) && in->priv) file_free(in->priv);
+	else if (S_ISDIR(in->mode)) kfree(in->priv);
+	in->priv = NULL;
+	kfree(in);
+}
+
 static int hugetlbfs_unlink(vfs_inode_t *dir, const char *name)
 {
 	hugetlbfs_dir_t *hd = dir->priv;
@@ -250,15 +276,19 @@ static int hugetlbfs_unlink(vfs_inode_t *dir, const char *name)
 	while (*pp) {
 		if (strcmp((*pp)->name, name) == 0) {
 			hugetlbfs_entry_t *e = *pp;
-			*pp = e->next;
 			vfs_inode_t *in = e->inode;
+			if (S_ISDIR(in->mode) && in->priv && ((hugetlbfs_dir_t *)in->priv)->entries)
+				return -ENOTEMPTY;   /* its entries would be lost with it */
+			*pp = e->next;
+			/* the last name goes, not the file: an fd or a mapping may still use
+			 * it (LTP's files are unlinked the moment they are made). It was
+			 * freed here, and the next mmap read freed memory: Casper reset. */
 			if (S_ISDIR(in->mode)) {
 				dir->nlink--;
-				kfree(in->priv);
-				kfree(in);
+				in->nlink = 0;
+				vfs_inode_orphan(in);
 			} else if (in->nlink > 0 && --in->nlink == 0) {
-				if (in->priv) file_free(in->priv);
-				kfree(in);
+				vfs_inode_orphan(in);
 			}
 			kfree(e);
 			return 0;
@@ -336,6 +366,7 @@ static vfs_iops_t hugetlbfs_iops = {
 	.create   = hugetlbfs_create,
 	.mkdir    = hugetlbfs_mkdir,
 	.unlink   = hugetlbfs_unlink,
+	.evict    = hugetlbfs_evict,
 	.readdir  = hugetlbfs_readdir,
 	.stat     = hugetlbfs_stat,
 	.truncate = hugetlbfs_truncate,

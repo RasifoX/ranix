@@ -33,6 +33,7 @@ static long fstype_to_magic(const char *fs)
 	if (!strcmp(fs, "ntfs"))     return 0x5346544e;
 	if (!strcmp(fs, "tmpfs"))    return 0x01021994;
 	if (!strcmp(fs, "cgroup2"))  return 0x63677270;
+	if (!strcmp(fs, "hugetlbfs")) return 0x958458f6;   /* HUGETLBFS_MAGIC */
 	if (!strcmp(fs, "devfs") || !strcmp(fs, "devtmpfs")) return 0x1cd1;
 	return 0x858458f6; /* RAMFS_MAGIC */
 }
@@ -959,7 +960,6 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 	const char *fsname = kfstype;
 	if (strcmp(kfstype, "cgroup") == 0)  return 0;
 	if (strcmp(kfstype, "mqueue") == 0)  return 0;
-	if (strcmp(kfstype, "hugetlbfs") == 0) return 0;
 	if (strcmp(kfstype, "binfmt_misc") == 0) return 0;
 	if (strcmp(kfstype, "pstore") == 0)  return 0;
 	if (strcmp(kfstype, "efivarfs") == 0) return 0;

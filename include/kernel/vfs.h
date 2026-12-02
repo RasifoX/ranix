@@ -218,8 +218,13 @@ typedef struct {
     int mmap_wc;      /* map write-combining: a framebuffer */
     int poll_keyed;   /* its readiness changes come through poll_notify_key(inode->priv) */
     int      mmap_cacheable; /* 1: mmap() backing is normal write-back RAM owned by the inode
-                              *    (ramfs/tmpfs) — map cacheable + NOFREE so a per-mapping unmap
-                              *    never frees the file's buffer. 0: device/hugetlb, map NOCACHE. */
+                              *    (ramfs/tmpfs/hugetlbfs) — map cacheable + NOFREE so a per-mapping
+                              *    unmap never frees the file's buffer. 0: device memory, map NOCACHE.
+                              *    RAM mapped NOCACHE while the kernel's direct map holds it write-back
+                              *    is two memory types on one page: real hardware may machine-check. */
+    /* A writable mapping reaching `end` makes the file that long first (hugetlbfs,
+     * as Linux's hugetlbfs_file_mmap). 0, or -errno to refuse the mapping. */
+    int (*mmap_extend)(struct vfs_file *file, uint64_t end);
     /* Page of the file at off with one reference for the mapping, for shared and
      * private maps alike; a private one is mapped read-only and copied on write.
      * shared_write: stores through the mapping must reach the file. */
