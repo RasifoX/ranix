@@ -502,10 +502,34 @@ int vfs_pipe(int pipefd[2])
     wf->flags = O_WRONLY;
     wf->refcount = 0;
 
+    /* Both ends in the table or neither. The results were not looked at: past
+     * RLIMIT_NOFILE pipe() said 0 with -EMFILE for an fd, and the pipe, its
+     * buffer, inode and files were never freed, so a process at its limit
+     * calling pipe() in a loop ate kernel memory until the machine had none. */
     process_t *p = task_current();
-    pipefd[0] = fd_alloc(p->fds, rf);
-    pipefd[1] = fd_alloc(p->fds, wf);
-
+    int r0 = fd_alloc(p->fds, rf);
+    if (r0 < 0) {
+        pipe_buffer_undo(pipe);
+        kfree(pipe);
+        kfree(inode);
+        kfree(rf);
+        kfree(wf);
+        return r0;
+    }
+    int r1 = fd_alloc(p->fds, wf);
+    if (r1 < 0) {
+        /* the read end is in the table: take it back and let it go as any close
+         * would (fput: pipe_close drops the reader); the write end never was in
+         * it, so its close is called directly, and the pipe goes with it */
+        vfs_file_t *x = fd_remove(p->fds, r0);
+        if (x == rf) fput(x);
+        else if (x) fd_alloc_at(p->fds, x, r0);   /* not ours any more: put it back */
+        pipe_close(wf);
+        kfree(wf);
+        return r1;
+    }
+    pipefd[0] = r0;
+    pipefd[1] = r1;
     return 0;
 }
 
