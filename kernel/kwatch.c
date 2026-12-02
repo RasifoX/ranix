@@ -81,21 +81,15 @@ void kwatch_tick_local(process_t *cur, cpu_context_t *cc)
 /* Backtrace of a task that is not on a CPU, into o (one frame per line). */
 static void kwatch_backtrace(process_t *p, kout_t *o)
 {
-	if (p->on_cpu) { kout_s(o, "    (running on a cpu: no saved frame)\n"); return; }
-	arch_context_t *ctx = p->ctx;
-	if (!ctx) return;
-	uint64_t pc = CTX_PC(ctx), fp = CTX_FP(ctx);
-	for (int i = 0; i < 12; i++) {
+	uint64_t pcs[12];
+	int n = task_backtrace(p, pcs, 12);
+	if (!n && p->on_cpu) kout_s(o, "    (running on a cpu: no saved frame)\n");
+	for (int i = 0; i < n; i++) {
 		uint64_t off = 0;
-		const char *s = ksym_lookup(pc, &off);
+		const char *s = ksym_lookup(pcs[i], &off);
 		kout_s(o, "    ");
-		if (s) { kout_s(o, s); kout_s(o, "+"); kout_x(o, off); } else kout_x(o, pc);
+		if (s) { kout_s(o, s); kout_s(o, "+"); kout_x(o, off); } else kout_x(o, pcs[i]);
 		kout_c(o, '\n');
-		if (fp < ARCH_KERNEL_VA_MIN || (fp & (sizeof(void *) - 1))) break;
-		uint64_t next = ((uint64_t *)fp)[0];
-		pc = ((uint64_t *)fp)[1];
-		if (!pc || next <= fp) break;
-		fp = next;
 	}
 }
 

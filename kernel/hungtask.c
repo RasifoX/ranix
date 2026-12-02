@@ -111,23 +111,14 @@ static uint64_t hung_eval(process_t *p, uint64_t now, uint64_t to)
 
 void hung_backtrace(process_t *p)
 {
-	arch_context_t *ctx = p->ctx;
-	if (!ctx) return;
-	uint64_t pc = CTX_PC(ctx), fp = CTX_FP(ctx);
-	uint64_t off = 0;
-	const char *s = ksym_lookup(pc, &off);
-	if (s) kprintf(KERN_WARN "hung:   %s+0x%llx (0x%016llx)\n", s, off, pc);
-	else   kprintf(KERN_WARN "hung:   0x%016llx\n", pc);
-	for (int i = 0; i < 16 && fp >= ARCH_KERNEL_VA_MIN && (fp & (sizeof(void *) - 1)) == 0; i++) {
-		uint64_t next = ((uint64_t *)fp)[0];
-		uint64_t ret  = ((uint64_t *)fp)[1];
-		if (!ret) break;
-		off = 0;
-		s = ksym_lookup(ret, &off);
-		if (s) kprintf(KERN_WARN "hung:   %s+0x%llx (0x%016llx)\n", s, off, ret);
-		else   kprintf(KERN_WARN "hung:   0x%016llx\n", ret);
-		if (next <= fp) break;
-		fp = next;
+	uint64_t pcs[17];
+	int n = task_backtrace(p, pcs, 17);
+	if (!n && p->on_cpu) kprintf(KERN_WARN "hung:   (running on a cpu: no saved frame)\n");
+	for (int i = 0; i < n; i++) {
+		uint64_t off = 0;
+		const char *s = ksym_lookup(pcs[i], &off);
+		if (s) kprintf(KERN_WARN "hung:   %s+0x%llx (0x%016llx)\n", s, off, pcs[i]);
+		else   kprintf(KERN_WARN "hung:   0x%016llx\n", pcs[i]);
 	}
 }
 

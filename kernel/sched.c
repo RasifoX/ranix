@@ -160,6 +160,35 @@ void kstack_free(uint8_t *ks)
 	if (ks) arch_kstack_free(ks, kstack_order_val);
 }
 
+/* The return addresses of a task that is not running, from its saved frame,
+ * at most max: pcs[0] is where it stopped. Every frame read lies inside the
+ * task's own kernel stack and each is above the last, all under sched_lock, so
+ * the task cannot run (and move its frames) or exit (and free its stack)
+ * meanwhile. Frame pointers are data: a stale or garbage rbp walked unbounded
+ * read the next stack's guard page and panicked (test_rescue's "stuck" report,
+ * 12-02). 0 for a running task: it has no saved frame. */
+int task_backtrace(process_t *p, uint64_t *pcs, int max)
+{
+	int n = 0;
+	uint64_t f = spin_lock_irq(&sched_lock);
+	uint64_t lo = (uint64_t)p->kstack;
+	uint64_t hi = lo + (p->kstack == idle_kstack ? sizeof idle_kstack : (PAGE_SIZE << kstack_order_val));
+	arch_context_t *ctx = p->ctx;
+	if (!p->on_cpu && lo && ctx && (uint64_t)ctx >= lo && (uint64_t)ctx + sizeof *ctx <= hi && max > 0) {
+		pcs[n++] = CTX_PC(ctx);
+		uint64_t fp = CTX_FP(ctx);
+		while (n < max && !(fp & 7) && fp >= lo && fp + 16 <= hi) {
+			uint64_t next = ((uint64_t *)fp)[0], ret = ((uint64_t *)fp)[1];
+			if (!ret) break;
+			pcs[n++] = ret;
+			if (next <= fp) break;
+			fp = next;
+		}
+	}
+	spin_unlock_irq(&sched_lock, f);
+	return n;
+}
+
 /* Canary at the base (lowest address) of the kernel stack — the last word before
  * an overflow runs off the bottom. schedule() checks it per context switch; this
  * lets the common user-return path catch a breach in the same trap that caused

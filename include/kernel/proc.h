@@ -474,6 +474,7 @@ process_t *task_current(void);
 
 int        task_count(void);
 void       copy_creds(process_t *child, const process_t *parent);   /* ids, groups, caps, limits */
+int        task_backtrace(process_t *p, uint64_t *pcs, int max);   /* a stopped task's return addresses, bounded to its stack */
 int        proc_count_uid(uid_t uid);      /* live processes owned by ruid (RLIMIT_NPROC) */
 process_t *task_get(int index);
 
