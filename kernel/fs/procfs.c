@@ -17,6 +17,7 @@
 #include <kernel/mm/heap.h>
 #include <kernel/mm/mmu.h>
 #include <kernel/mm/swap.h>
+#include <kernel/mm/vm.h>
 #include <kernel/lib/string.h>
 #include <kernel/kprintf.h>
 #include <kernel/sync.h>
@@ -580,29 +581,159 @@ static int fill_proc_filesystems(char *buf, size_t sz)
 	return (int)(sz - b.rem);
 }
 
+/* A VMA's maps line: start-end perms offset dev:ino path, addresses as
+ * Linux's %08lx (at least 8 hex digits, no more padding) */
+static void pb_addr(pb_t *b, uint64_t x)
+{
+	char hex[17]; int hi = 16;
+	hex[16] = '\0';
+	do { hex[--hi] = "0123456789abcdef"[x & 0xf]; x >>= 4; } while (x || hi > 8);
+	pb_str(b, hex + hi);
+}
+
+static void pb_maps_line(pb_t *b, const vma_t *v)
+{
+	pb_addr(b, v->vaddr); pb_char(b, '-'); pb_addr(b, v->vaddr + v->size); pb_char(b, ' ');
+	pb_char(b, (v->flags & VMA_READ)  ? 'r' : '-');
+	pb_char(b, (v->flags & VMA_WRITE) ? 'w' : '-');
+	pb_char(b, (v->flags & VMA_EXEC)  ? 'x' : '-');
+	pb_char(b, (v->flags & VMA_SHARED) ? 's' : 'p');
+	pb_str(b, " 00000000 00:00 0\n");
+}
+
 static int fill_proc_maps(char *buf, size_t sz, int pid)
 {
 	pb_t b = {buf, sz};
 	if (!proc_may_access(pid)) return (int)(sz - b.rem);   /* ptrace gate; empty on denial */
 	process_t *p = find_proc(pid);
 	if (!p || !p->vm) return (int)(sz - b.rem);
-	/* iterate VMAs: start-end perms offset dev:ino path, addresses as Linux's
-	 * %08lx (at least 8 hex digits, no more padding) */
-	for (vma_t *v = p->vm->vmas; v; v = v->next) {
-		uint64_t ends[2] = { v->vaddr, v->vaddr + v->size };
-		for (int e = 0; e < 2; e++) {
-			char hex[17]; int hi = 16;
-			uint64_t tmp = ends[e];
-			hex[16] = '\0';
-			do { hex[--hi] = "0123456789abcdef"[tmp & 0xf]; tmp >>= 4; } while (tmp || hi > 8);
-			pb_str(&b, hex + hi); pb_char(&b, e ? ' ' : '-');
-		}
-		pb_char(&b, (v->flags & VMA_READ)  ? 'r' : '-');
-		pb_char(&b, (v->flags & VMA_WRITE) ? 'w' : '-');
-		pb_char(&b, (v->flags & VMA_EXEC)  ? 'x' : '-');
-		pb_char(&b, (v->flags & VMA_SHARED) ? 's' : 'p');
-		pb_str(&b, " 00000000 00:00 0\n");
+	for (vma_t *v = p->vm->vmas; v; v = v->next) pb_maps_line(&b, v);
+	proc_put(p);
+	return (int)(sz - b.rem);
+}
+
+/* What a VMA holds: its pages in memory and out on swap, from its page table
+ * (vs->fault_lock held). A page the kernel may not take (VM_NOFREE: a device
+ * or framebuffer mapping) is not counted, as Linux leaves VM_PFNMAP out. */
+typedef struct { uint64_t rss, swap; } smaps_count_t;
+
+static smaps_count_t smaps_count(vm_space_t *vs, const vma_t *v)
+{
+	smaps_count_t c = {0, 0};
+	uint64_t va = v->vaddr, end = v->vaddr + v->size;
+	if (v->flags & (VMA_HUGE | VMA_HUGE_1G)) return c;   /* hugetlb: not in Rss (Linux: *_Hugetlb) */
+	while (va < end) {
+		uint64_t *pte = arch_pte_next(vs, &va, end);
+		if (!pte) break;
+		if (swp_pte_is(*pte)) c.swap += PAGE_SIZE;
+		else if (arch_pte_page(*pte)) c.rss += PAGE_SIZE;
+		va += PAGE_SIZE;
 	}
+	return c;
+}
+
+/* Linux's "%-16s%8lu kB" */
+static void pb_kb(pb_t *b, const char *label, uint64_t bytes)
+{
+	int n = 0;
+	while (label[n]) n++;
+	pb_str(b, label);
+	for (; n < 16; n++) pb_char(b, ' ');
+	uint64_t kb = bytes / 1024, t = kb;
+	int w = 0;
+	do { w++; t /= 10; } while (t);
+	for (; w < 8; w++) pb_char(b, ' ');
+	pb_u64(b, kb);
+	pb_str(b, " kB\n");
+}
+
+/* /proc/PID/smaps (rollup 0) and smaps_rollup (1), Linux's fields. What Ranix
+ * does not track per page it reports from the mapping: a private mapping's
+ * pages are Private_*, a shared one's Shared_* with Pss equal to Rss (no
+ * per-page map count); anonymous pages are dirty, file pages clean. */
+static int fill_proc_smaps(char *buf, size_t sz, int pid, int rollup)
+{
+	pb_t b = {buf, sz};
+	if (!proc_may_access(pid)) return (int)(sz - b.rem);
+	process_t *p = find_proc(pid);
+	if (!p || !p->vm) { if (p) proc_put(p); return (int)(sz - b.rem); }
+	vm_space_t *vs = p->vm;
+	uint64_t t_size = 0, t_rss = 0, t_anon = 0, t_swap = 0, t_lck = 0, t_sh = 0, t_pd = 0, t_pc = 0, lo = 0, hi = 0;
+	uint64_t lf = spin_lock_irq(&vs->fault_lock);
+	for (vma_t *v = vs->vmas; v; v = v->next) {
+		smaps_count_t c = smaps_count(vs, v);
+		int anon = (v->flags & VMA_ANON) != 0, shared = (v->flags & VMA_SHARED) != 0;
+		uint64_t lck = (v->flags & VMA_LOCKED) ? c.rss : 0;
+		if (!lo || v->vaddr < lo) lo = v->vaddr;
+		if (v->vaddr + v->size > hi) hi = v->vaddr + v->size;
+		t_size += v->size; t_rss += c.rss; t_swap += c.swap; t_lck += lck;
+		if (anon) t_anon += c.rss;
+		if (shared) t_sh += c.rss; else if (anon) t_pd += c.rss; else t_pc += c.rss;
+		if (rollup) continue;
+		pb_maps_line(&b, v);
+		pb_kb(&b, "Size:", v->size);
+		pb_kb(&b, "KernelPageSize:", PAGE_SIZE);
+		pb_kb(&b, "MMUPageSize:", PAGE_SIZE);
+		pb_kb(&b, "Rss:", c.rss);
+		pb_kb(&b, "Pss:", c.rss);
+		pb_kb(&b, "Pss_Dirty:", anon ? c.rss : 0);
+		pb_kb(&b, "Shared_Clean:", shared && !anon ? c.rss : 0);
+		pb_kb(&b, "Shared_Dirty:", shared && anon ? c.rss : 0);
+		pb_kb(&b, "Private_Clean:", !shared && !anon ? c.rss : 0);
+		pb_kb(&b, "Private_Dirty:", !shared && anon ? c.rss : 0);
+		pb_kb(&b, "Referenced:", c.rss);
+		pb_kb(&b, "Anonymous:", anon ? c.rss : 0);
+		pb_kb(&b, "KSM:", 0);
+		pb_kb(&b, "LazyFree:", 0);
+		pb_kb(&b, "AnonHugePages:", 0);
+		pb_kb(&b, "ShmemPmdMapped:", 0);
+		pb_kb(&b, "FilePmdMapped:", 0);
+		pb_kb(&b, "Shared_Hugetlb:", (v->flags & (VMA_HUGE | VMA_HUGE_1G)) && shared ? v->size : 0);
+		pb_kb(&b, "Private_Hugetlb:", (v->flags & (VMA_HUGE | VMA_HUGE_1G)) && !shared ? v->size : 0);
+		pb_kb(&b, "Swap:", c.swap);
+		pb_kb(&b, "SwapPss:", c.swap);
+		pb_kb(&b, "Locked:", lck);
+		pb_str(&b, "THPeligible:    0\nVmFlags:");
+		if (v->flags & VMA_READ)  pb_str(&b, " rd");
+		if (v->flags & VMA_WRITE) pb_str(&b, " wr");
+		if (v->flags & VMA_EXEC)  pb_str(&b, " ex");
+		if (shared) pb_str(&b, " sh");
+		pb_str(&b, " mr mw me");
+		if (shared) pb_str(&b, " ms");
+		if (v->flags & VMA_LOCKED) pb_str(&b, " lo");
+		if (v->flags & VMA_DONTFORK) pb_str(&b, " dc");
+		if (v->flags & VMA_WIPEONFORK) pb_str(&b, " wf");
+		if (v->flags & (VMA_HUGE | VMA_HUGE_1G)) pb_str(&b, " ht");
+		pb_char(&b, '\n');
+	}
+	spin_unlock_irq(&vs->fault_lock, lf);
+	if (rollup) {
+		pb_addr(&b, lo); pb_char(&b, '-'); pb_addr(&b, hi);
+		pb_str(&b, " ---p 00000000 00:00 0                          [rollup]\n");
+		pb_kb(&b, "Rss:", t_rss);
+		pb_kb(&b, "Pss:", t_rss);
+		pb_kb(&b, "Pss_Dirty:", t_anon);
+		pb_kb(&b, "Pss_Anon:", t_anon);
+		pb_kb(&b, "Pss_File:", t_rss - t_anon);
+		pb_kb(&b, "Pss_Shmem:", 0);
+		pb_kb(&b, "Shared_Clean:", 0);
+		pb_kb(&b, "Shared_Dirty:", t_sh);
+		pb_kb(&b, "Private_Clean:", t_pc);
+		pb_kb(&b, "Private_Dirty:", t_pd);
+		pb_kb(&b, "Referenced:", t_rss);
+		pb_kb(&b, "Anonymous:", t_anon);
+		pb_kb(&b, "KSM:", 0);
+		pb_kb(&b, "LazyFree:", 0);
+		pb_kb(&b, "AnonHugePages:", 0);
+		pb_kb(&b, "ShmemPmdMapped:", 0);
+		pb_kb(&b, "FilePmdMapped:", 0);
+		pb_kb(&b, "Shared_Hugetlb:", 0);
+		pb_kb(&b, "Private_Hugetlb:", 0);
+		pb_kb(&b, "Swap:", t_swap);
+		pb_kb(&b, "SwapPss:", t_swap);
+		pb_kb(&b, "Locked:", t_lck);
+	}
+	(void)t_size;
 	proc_put(p);
 	return (int)(sz - b.rem);
 }
@@ -636,6 +767,8 @@ typedef struct {
 #define PROC_F_P_CMDLINE 12
 #define PROC_F_P_MAPS    13
 #define PROC_F_P_COMM    14
+#define PROC_F_P_SMAPS   126   /* /proc/PID/smaps */
+#define PROC_F_P_SMAPS_ROLLUP 127   /* /proc/PID/smaps_rollup */
 #define PROC_F_P_STATM   19
 #define PROC_F_P_SYSCALL 96
 #define PROC_F_P_AUXV    97
@@ -823,6 +956,8 @@ static const struct {
 	{ "stat",    PROC_F_P_STAT    },
 	{ "cmdline", PROC_F_P_CMDLINE },
 	{ "maps",    PROC_F_P_MAPS    },
+	{ "smaps",   PROC_F_P_SMAPS   },
+	{ "smaps_rollup", PROC_F_P_SMAPS_ROLLUP },
 	{ "comm",    PROC_F_P_COMM    },
 	{ "statm",   PROC_F_P_STATM   },
 	{ "syscall", PROC_F_P_SYSCALL },
@@ -1031,6 +1166,8 @@ static int procfs_fill(procfs_inode_priv_t *pr, char *tmp, size_t sz)
 	case PROC_F_P_MOUNTINFO: n = (int)vfs_proc_mountinfo(tmp, sz); break;
 	case PROC_F_P_CMDLINE:n = fill_proc_cmdline(tmp, sz, pr->pid); break;
 	case PROC_F_P_MAPS:   n = fill_proc_maps(tmp,    sz, pr->pid); break;
+	case PROC_F_P_SMAPS:  n = fill_proc_smaps(tmp,   sz, pr->pid, 0); break;
+	case PROC_F_P_SMAPS_ROLLUP: n = fill_proc_smaps(tmp, sz, pr->pid, 1); break;
 	case PROC_F_P_COMM:   n = fill_proc_comm(tmp,    sz, pr->pid); break;
 	case PROC_F_NET_DEV:   n = fill_net_dev(tmp,   sz); break;
 	case PROC_F_NET_TCP:   n = fill_net_tcp(tmp,   sz); break;
@@ -1341,7 +1478,8 @@ static int procfs_file_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 {
 	(void)f; (void)flags;
 	procfs_inode_priv_t *pr = in->priv;
-	if (pr && (pr->type == PROC_F_P_MAPS || pr->type == PROC_F_P_AUXV) &&
+	if (pr && (pr->type == PROC_F_P_MAPS || pr->type == PROC_F_P_SMAPS ||
+	           pr->type == PROC_F_P_SMAPS_ROLLUP || pr->type == PROC_F_P_AUXV) &&
 	    !procfs_fds_visible(pr->pid))
 		return -EACCES;
 	return 0;
