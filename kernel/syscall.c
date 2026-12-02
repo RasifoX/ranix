@@ -703,11 +703,58 @@ static void syscall_freeze_wait(void)
 #define CLONE_CTID     0x00200000 /* CLONE_CHILD_CLEARTID */
 #define CLONE_CSETTID  0x01000000 /* CLONE_CHILD_SETTID */
 #define CLONE_VFORK    0x00004000
+#define CLONE_SIGHAND_ 0x00000800
+#define CLONE_PARENT_  0x00008000
+#define CLONE_PIDFD    0x00001000
+#define CLONE_DETACHED 0x00400000
+#define CLONE_CLEAR_SIGHAND (1ULL << 32)
+#define CLONE_INTO_CGROUP   (1ULL << 33)
+
+/* The checks Linux's copy_process makes for every clone: signal handlers are
+ * shared only with the address space, a thread only with the handlers, a new
+ * user namespace takes a private fs, and a pidfd is for a process, not a
+ * thread. */
+static long clone_flags_check(uint64_t flags)
+{
+	if ((flags & CLONE_SIGHAND_) && !(flags & CLONE_VM)) return -EINVAL;
+	if ((flags & CLONE_THREAD) && !(flags & CLONE_SIGHAND_)) return -EINVAL;
+	if ((flags & CLONE_NEWUSER) && (flags & CLONE_FS)) return -EINVAL;
+	if ((flags & CLONE_PIDFD) && (flags & (CLONE_THREAD | CLONE_DETACHED))) return -EINVAL;
+	return 0;
+}
+
+/* Run fork(flags) for clone/clone3 with CLONE_PIDFD: the fd first, written to
+ * *where before the child exists (a bad address is EFAULT, no child), bound
+ * to the child after. */
+static long clone_with_pidfd(uint64_t flags, int *where, long (*go)(const void *), const void *arg)
+{
+	if (!(flags & CLONE_PIDFD)) return go(arg);
+	int fd = pidfd_reserve(0);
+	if (fd < 0) return fd;
+	if (copy_to_user(where, &fd, sizeof(fd)) != 0) { pidfd_unreserve(fd); return -EFAULT; }
+	long pid = go(arg);
+	if (pid <= 0) { pidfd_unreserve(fd); return pid; }
+	pidfd_bind(fd, (pid_t)pid);
+	return pid;
+}
 
 /* clone(2): a vfork child, a thread sharing the address space, or a fork. */
+static long syscall_clone_go(const void *arg);
+
 static long syscall_clone(const long *a)
 {
-	uint64_t flags = (uint64_t)a[0];
+	uint64_t flags = (uint64_t)(unsigned long)a[0];
+	long e = clone_flags_check(flags);
+	if (e) return e;
+	/* CLONE_PIDFD writes the fd where the parent tid would go */
+	if ((flags & CLONE_PIDFD) && (flags & CLONE_PTID)) return -EINVAL;
+	return clone_with_pidfd(flags, (int *)a[2], syscall_clone_go, a);
+}
+
+static long syscall_clone_go(const void *arg)
+{
+	const long *a = arg;
+	uint64_t flags = (uint64_t)(unsigned long)a[0];
 	/* the child starts straight in iretq and fs_base goes through wrmsr: both
 	 * fault in ring 0 on a non-canonical address */
 	if (!access_ok((void *)a[1], 0)) return -EINVAL;
@@ -735,19 +782,59 @@ static long syscall_clone(const long *a)
 		return (long)proc_clone_thread_ex(newsp, tls, clear_tid, ptid, set_tid, (flags & CLONE_THREAD) ? 0 : (int)((flags & 0xC00) | 1), (flags & CLONE_FS) != 0);
 	}
 	uint32_t *ctid = (flags & CLONE_CSETTID) ? (uint32_t *)a[ARCH_CLONE_ARG_CTID] : NULL;
-	return (long)proc_fork_settid(flags, (uint64_t)a[1], ctid);   /* its own stack, if it gave one */
+	/* its own stack, if it gave one; the low byte is the exit signal */
+	return (long)proc_fork_settid((flags & ~(uint64_t)CLONE_PIDFD) | CLONE_KEXITSIG, (uint64_t)a[1], ctid);
 }
 
 /* clone3(2), glibc 2.34+ thread creation. The struct clone_args prefix we use:
  * flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls. */
+typedef struct { uint64_t flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls,
+                 set_tid, set_tid_size, cgroup; } clone_args_t;
+
+static long syscall_clone3_go(const void *arg);
+
 static long syscall_clone3(const long *a)
 {
-	struct { uint64_t flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls,
-	         set_tid, set_tid_size; } ca;
+	clone_args_t ca;
 	memset(&ca, 0, sizeof(ca));
-	size_t csz = (size_t)a[1] < sizeof(ca) ? (size_t)a[1] : sizeof(ca);
+	/* the struct's size, as Linux copy_clone_args_from_user: below version 0
+	 * (64 bytes) EINVAL, above a page E2BIG, and bytes past the fields known
+	 * here must be zero (E2BIG) so a newer caller's request is not dropped */
+	size_t sz = (size_t)a[1];
+	if (sz > 4096) return -E2BIG;
+	if (sz < 64) return -EINVAL;
+	size_t csz = sz < sizeof(ca) ? sz : sizeof(ca);
 	if (copy_from_user(&ca, (void*)a[0], csz) != 0) return -EFAULT;
+	for (size_t off = sizeof(ca); off < sz; ) {
+		uint8_t buf[64];
+		size_t n = sz - off < sizeof(buf) ? sz - off : sizeof(buf);
+		if (copy_from_user(buf, (const uint8_t *)a[0] + off, n) != 0) return -EFAULT;
+		for (size_t i = 0; i < n; i++) if (buf[i]) return -E2BIG;
+		off += n;
+	}
 	uint64_t flags = ca.flags;
+	/* clone3_args_valid: no flags outside the known ones, the exit signal in
+	 * its own field (a valid signal, none for a thread or a sibling), and a
+	 * stack is a base with a size */
+	if (flags & ~(0xffffffffULL | CLONE_CLEAR_SIGHAND | CLONE_INTO_CGROUP)) return -EINVAL;
+	if (flags & (CLONE_DETACHED | (0xff & ~0x80ULL))) return -EINVAL;   /* 0x80: CLONE_NEWTIME */
+	if ((flags & (CLONE_SIGHAND_ | CLONE_CLEAR_SIGHAND)) == (CLONE_SIGHAND_ | CLONE_CLEAR_SIGHAND)) return -EINVAL;
+	if (ca.exit_signal > NSIG) return -EINVAL;
+	if ((flags & (CLONE_THREAD | CLONE_PARENT_)) && ca.exit_signal) return -EINVAL;
+	if (ca.stack ? !ca.stack_size : ca.stack_size != 0) return -EINVAL;
+	if (ca.stack && !access_ok((void *)ca.stack, ca.stack_size)) return -EFAULT;
+	long e = clone_flags_check(flags);
+	if (e) return e;
+	return clone_with_pidfd(flags, (int *)ca.pidfd, syscall_clone3_go, &ca);
+}
+
+static long syscall_clone3_go(const void *arg)
+{
+	clone_args_t ca = *(const clone_args_t *)arg;
+	/* the exit signal goes in the low byte, where clone(2) has it. That byte
+	 * is also CLONE_NEWTIME (0x80) here, which fork does not act on (as before):
+	 * clearing it keeps it from reading as part of the signal */
+	uint64_t flags = (ca.flags & ~(uint64_t)(0xff | CLONE_PIDFD | CLONE_CLEAR_SIGHAND | CLONE_INTO_CGROUP));
 	/* set_tid (a chosen pid, for checkpoint/restore) takes CAP_SYS_ADMIN over
 	 * the pid namespace (EPERM, as Linux). Choosing pids is not implemented:
 	 * a privileged caller is told EINVAL rather than given another pid. */
@@ -773,7 +860,7 @@ static long syscall_clone3(const long *a)
 		uint32_t *set_tid   = (flags & CLONE_CSETTID) ? (uint32_t*)ca.child_tid : NULL;
 		return (long)proc_clone_thread_ex(newsp, tls, clear_tid, ptid, set_tid, (flags & CLONE_THREAD) ? 0 : (int)((flags & 0xC00) | 1), (flags & CLONE_FS) != 0);
 	}
-	return (long)proc_fork_settid(flags, ca.stack ? newsp : 0,
+	return (long)proc_fork_settid(flags | CLONE_KEXITSIG | (ca.exit_signal & 0xff), ca.stack ? newsp : 0,
 	                              (flags & CLONE_CSETTID) ? (uint32_t *)ca.child_tid : NULL);
 }
 

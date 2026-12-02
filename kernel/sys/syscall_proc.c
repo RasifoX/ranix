@@ -1560,6 +1560,44 @@ static long sys_pidfd_open(pid_t pid, unsigned int flags)
 	return fd;
 }
 
+/* CLONE_PIDFD: the fd is made before the child, so a full table fails the
+ * clone instead of leaving a child nobody was told of (Linux copy_process).
+ * Until pidfd_bind it names no process: signals give EBADF, poll says gone. */
+int pidfd_reserve(unsigned int flags)
+{
+	vfs_inode_t *in = kmalloc(sizeof(*in));
+	if (!in) return -ENOMEM;
+	memset(in, 0, sizeof(*in));
+	in->fops     = &pidfd_fops;
+	in->refcount = 1;
+	vfs_file_t *f = kmalloc(sizeof(*f));
+	if (!f) { kfree(in); return -ENOMEM; }
+	memset(f, 0, sizeof(*f));
+	f->inode = in;
+	f->flags = O_RDWR | (flags & O_NONBLOCK);
+	int fd = fd_alloc(task_current()->fds, f);
+	if (fd < 0) { kfree(f); kfree(in); return fd == -1 ? -ENOMEM : fd; }
+	fd_set_cloexec(task_current()->fds, fd, 1);
+	return fd;
+}
+
+void pidfd_bind(int fd, pid_t pid)
+{
+	process_t *t = pid > 0 ? proc_get_user(pid) : NULL;
+	vfs_file_t *f = fget(task_current()->fds, fd);
+	if (f && f->inode && f->inode->fops == &pidfd_fops && t) {
+		f->inode->ino  = t->start_tick;   /* this process, not one started later */
+		f->inode->priv = (void *)(uint64_t)t->pid;
+	}
+	if (f) fput(f);
+	if (t) proc_put(t);
+}
+
+void pidfd_unreserve(int fd)
+{
+	sys_close(fd);
+}
+
 /* waitid(P_PIDFD, fd): the process fd names, as the caller numbers it, and
  * whether the fd is O_NONBLOCK. -EBADF for no fd and for one that is no pidfd
  * (Linux's pidfd_get_pid). */
@@ -1568,7 +1606,7 @@ static int pidfd_target(int fd, pid_t *pid, int *nonblock)
 	vfs_file_t *f = fget(task_current()->fds, fd);
 	if (!f) return -EBADF;
 	int r = 0;
-	if (!f->inode || f->inode->fops != &pidfd_fops) r = -EBADF;
+	if (!f->inode || f->inode->fops != &pidfd_fops || !f->inode->priv) r = -EBADF;
 	else {
 		*pid = pid_to_user((pid_t)(uint64_t)f->inode->priv);
 		*nonblock = (f->flags & O_NONBLOCK) != 0;

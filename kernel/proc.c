@@ -637,6 +637,18 @@ static void fork_start_settid(process_t *child, uint32_t *ctid)
 	spin_unlock_irq(&sched_lock, f);
 }
 
+/* The child's exit signal, as Linux copy_process: a CLONE_PARENT sibling's
+ * comes from the caller's own (its new parent hears what it would have);
+ * clone(2)/clone3 with no signal, or none valid, sends nothing; every other
+ * fork sends SIGCHLD (0). */
+static uint8_t fork_exit_signal(process_t *parent, uint64_t clone_flags)
+{
+	if (clone_flags & CLONE_PARENT) return parent->exit_signal;
+	if (!(clone_flags & CLONE_KEXITSIG)) return 0;
+	unsigned es = (unsigned)(clone_flags & 0xff);
+	return (es == 0 || es > NSIG) ? EXIT_SIG_NONE : es == SIGCHLD ? 0 : (uint8_t)es;
+}
+
 static pid_t do_fork(uint64_t clone_flags, uint64_t newsp, struct asess *enter, uint32_t *ctid)
 {
 	reap_dead_threads();
@@ -689,12 +701,12 @@ static pid_t do_fork(uint64_t clone_flags, uint64_t newsp, struct asess *enter, 
 	child->sid       = parent->sid;
 	child->state     = PROC_READY;
 	copy_creds(child, parent);   /* pdeathsig is NOT inherited */
+	child->exit_signal = fork_exit_signal(parent, clone_flags);
 	/* the child's slack, current and default, is the parent's current one */
 	child->timer_slack = child->timer_slack_default = parent->timer_slack ? parent->timer_slack
 	                                                : parent->timer_slack_default;
 	child->mlock_future = parent->mlock_future;
 	child->cpu_affinity = cpu_affinity_dup(parent->cpu_affinity);
-	child->reaped    = 0;
 
 	int nlen = 0;
 	while (parent->name[nlen] && nlen < PROC_NAME_MAX - 3) nlen++;
@@ -1480,7 +1492,9 @@ static void exit_notify(process_t *p, int group_left)
 				if (!parent->on_cpu) runqueue_add(parent);
 				arch_get_cpu_ctx()->need_resched = 1;
 			}
-			sig_post_chld_locked(parent, p);
+			/* the process's end sends its exit signal; a traced thread's, SIGCHLD */
+			if (!group_left) sig_post_exit_locked(parent, p);
+			else sig_post_chld_locked(parent, p);
 		}
 		wake_group_waiters(p->ppid);
 	}
@@ -1621,6 +1635,7 @@ void task_exit(void)
 			                     cns->reaper != p)
 			                  ? cns->reaper : init_proc;
 			c->ppid = reaper ? (pid_t)reaper->pid : 0;
+			c->exit_signal = 0;   /* the reaper hears SIGCHLD (Linux reparent_leader) */
 			if (c->pdeathsig > 0 && c->pdeathsig <= NSIG) {
 				c->sig_pending |= SIG_BIT(c->pdeathsig);
 				if (c->state == PROC_SLEEPING) {

@@ -174,6 +174,27 @@ void sig_post_chld_locked(process_t *t, process_t *c)
 	t->sig_pending |= SIG_BIT(SIGCHLD);
 }
 
+/* c's end, told to its parent t with c's exit signal (clone's choice, else
+ * SIGCHLD) and the same CLD_* siginfo; none for EXIT_SIG_NONE. Under sched_lock. */
+void sig_post_exit_locked(process_t *t, process_t *c)
+{
+	if (c->exit_signal == EXIT_SIG_NONE) return;
+	int sig = c->exit_signal ? c->exit_signal : SIGCHLD;
+	if (sig == SIGCHLD) { sig_post_chld_locked(t, c); return; }
+	int code, status;
+	if (c->killed_by_sig) {
+		status = c->exit_code & 0x7f;
+		code = (c->exit_code & 0x80) ? 3 : 2;
+	} else {
+		status = c->exit_code & 0xff;
+		code = 1;
+	}
+	if (sig < SIGRTMIN)   /* a real-time one goes without its siginfo */
+		sig_from_note_locked(t, sig, code, (pid_t)task_pid_nr_ns(c, t->pid_ns), c->uid,
+		                     (uint64_t)(uint32_t)status);
+	t->sig_pending |= SIG_BIT(sig);
+}
+
 /* signalfd: the sender record of standard signal sig, taken with its pending
  * bit (caller holds sched_lock and has just cleared it). 1 if there was one. */
 int sig_info_take_locked(process_t *t, int sig, sigqueue_t *si)

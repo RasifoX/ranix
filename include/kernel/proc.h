@@ -221,6 +221,7 @@ typedef struct process {
 	int             no_new_privs; /* prctl(PR_SET_NO_NEW_PRIVS): sticky, inherited */
 	uint8_t         mdwe;              /* PR_SET_MDWE: refuse W+X mappings; inherited, irreversible */
 	int             pdeathsig;    /* prctl(PR_SET_PDEATHSIG): signal on parent death */
+	uint8_t         exit_signal;  /* sent to the parent at exit: 0 SIGCHLD, EXIT_SIG_NONE none, else the clone's choice */
 	uint64_t        timer_slack;  /* PR_SET_TIMERSLACK, ns; 0 is the default */
 	uint64_t        timer_slack_default; /* what PR_SET_TIMERSLACK 0 restores; 0 is 50 us */
 	uid_t           fsuid;     /* filesystem uid; fs_uid_set==0 → follows euid */
@@ -446,6 +447,16 @@ void       sigqueue_drop(process_t *p);   /* free all queued siginfo (exec/exit)
 /* A standard signal's pending bit was cleared without taking it: drop its sender
  * too, or the next kernel-posted instance would report it. Under sched_lock. */
 void sig_post_chld_locked(process_t *t, process_t *c);           /* SIGCHLD with CLD_*, pid, uid, status */
+void sig_post_exit_locked(process_t *t, process_t *c);           /* c's exit signal (exit_signal), same siginfo */
+/* clone(2)/clone3(2): the low byte of the flags is the child's exit signal.
+ * Kernel-internal forks (fork(2), vfork, spawns) do not set this bit and get
+ * SIGCHLD. */
+#define CLONE_KEXITSIG (1ULL << 63)
+#define EXIT_SIG_NONE  0xff
+/* CLONE_PIDFD: an fd made before the child exists, bound to it after */
+int  pidfd_reserve(unsigned int flags);
+void pidfd_bind(int fd, pid_t pid);    /* pid as the caller numbers it */
+void pidfd_unreserve(int fd);
 int  sig_info_take_locked(process_t *t, int sig, sigqueue_t *si);  /* a standard signal's sender record */
 
 static inline void sig_from_forget(process_t *t, uint64_t bits)

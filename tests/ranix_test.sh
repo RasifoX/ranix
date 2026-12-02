@@ -826,6 +826,7 @@ check "c-vmsysctl"         "OK"                 "$(timeout 30 /bin/test_vmsysctl
 check "c-overrunpend"      "OK"                 "$(timeout 30 /bin/test_overrunpend 2>&1 | tail -1)"
 check "c-timerstale"       "OK"                 "$(timeout 120 /bin/test_timerstale 2>&1 | tail -1)"
 check "c-unshareflags"     "OK"                 "$(timeout 30 /bin/test_unshareflags 2>&1 | tail -1)"
+check "c-clone3args"       "OK"                 "$(timeout 30 /bin/test_clone3args 2>&1 | tail -1)"
 check "c-hugememinfo"      "OK"                 "$(timeout 30 /bin/test_hugememinfo 2>&1 | tail -1)"
 check "c-hugetlbfsmnt"     "OK"                 "$(timeout 30 /bin/test_hugetlbfsmnt 2>&1 | tail -1)"
 check "c-chownsgid"        "OK"                 "$(timeout 30 /bin/test_chownsgid 2>&1 | tail -1)"
