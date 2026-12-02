@@ -1030,6 +1030,7 @@ static ssize_t signalfd_read_vfs(vfs_file_t *file, void *buf, size_t len)
             p->sig_pending &= ~(1ULL << (sig-1));
             have = sig_info_take_locked(p, sig, &si);   /* who sent it, and how */
             sig_from_forget(p, 1ULL << (sig-1));
+            if (have < 0) { have = 0; sig = 0; }   /* a stale timer signal: dropped */
         }
         spin_unlock_irq(&sched_lock, sf);
         if (sig) {

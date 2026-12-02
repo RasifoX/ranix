@@ -824,6 +824,7 @@ check "c-pidfdopen"        "OK"                 "$(timeout 30 /bin/test_pidfdope
 check "c-timensclk"        "OK"                 "$(timeout 30 /bin/test_timensclk 2>&1 | tail -1)"
 check "c-vmsysctl"         "OK"                 "$(timeout 30 /bin/test_vmsysctl 2>&1 | tail -1)"
 check "c-overrunpend"      "OK"                 "$(timeout 30 /bin/test_overrunpend 2>&1 | tail -1)"
+check "c-timerstale"       "OK"                 "$(timeout 120 /bin/test_timerstale 2>&1 | tail -1)"
 check "c-hugememinfo"      "OK"                 "$(timeout 30 /bin/test_hugememinfo 2>&1 | tail -1)"
 check "c-hugetlbfsmnt"     "OK"                 "$(timeout 30 /bin/test_hugetlbfsmnt 2>&1 | tail -1)"
 check "c-chownsgid"        "OK"                 "$(timeout 30 /bin/test_chownsgid 2>&1 | tail -1)"

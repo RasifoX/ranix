@@ -31,6 +31,7 @@ typedef struct {
 	int      overrun;         /* timer_getoverrun: the count its last delivered signal carried */
 	int      overrun_acc;     /* expiries missed since its signal was queued */
 	uint8_t  queued;          /* its signal is posted and not yet delivered */
+	uint32_t gen;             /* its setting: each timer_settime moves it; a signal carries the one it fired in */
 } ptimer_t;
 
 typedef struct { int64_t sec, nsec; } kts_t;
@@ -201,7 +202,8 @@ static void ptimer_thread(void)
 			if (!fire) continue;
 			process_t *p = proc_get(c.tid ? c.tid : c.tgid);
 			if (p && p->tgid == c.tgid)
-				task_signal_info(p, c.sig, SI_TIMER_ABI, (pid_t)c.id, (uid_t)c.overrun_acc,
+				/* si_uid carries the setting it fired in; delivery puts the overrun there */
+				task_signal_info(p, c.sig, SI_TIMER_ABI, (pid_t)c.id, (uid_t)c.gen,
 				                 c.value, c.tid != 0);
 			proc_put(p);
 		}
@@ -340,6 +342,7 @@ static long sys_timer_settime(int id, int flags, const kits_t *unew, kits_t *uol
 	t->overrun = 0;
 	t->overrun_acc = 0;
 	t->queued = 0;   /* a signal still pending from before latches nothing */
+	t->gen++;        /* and is dropped at delivery (ptimer_delivered) */
 	int kick = t->next_ns != 0;
 	if (kick) ptimer_kick = 1;
 	spin_unlock_irq(&ptimer_lock, f);
@@ -360,15 +363,19 @@ static long sys_timer_gettime(int id, kits_t *ucur)
 	return copy_to_user(ucur, &o, sizeof(o)) == 0 ? 0 : -14;
 }
 
-/* The signal of timer id is being delivered (the signal code, under sched_lock):
- * the expiries it missed meanwhile become its count, for its siginfo and for
- * timer_getoverrun, and the timer may queue its next one. */
-int ptimer_delivered(int id)
+/* The signal of timer id, fired in setting gen, is being delivered (the signal
+ * code, under sched_lock): the expiries it missed meanwhile become its count,
+ * for its siginfo and for timer_getoverrun, and the timer may queue its next
+ * one. -1: the timer was set again or deleted since it fired, and the signal is
+ * dropped, as Linux (posixtimer_deliver_signal). A firing decided just before a
+ * timer_settime posted its signal after it, and the next round's handler took
+ * it with the new setting's count, 0 (c-overrun once under load). */
+int ptimer_delivered(int id, uint32_t gen)
 {
-	int r = 0;
+	int r = -1;
 	uint64_t f = spin_lock_irq(&ptimer_lock);
 	ptimer_t *t = ptimer_find(id);
-	if (t) {
+	if (t && t->gen == gen) {
 		t->overrun = t->overrun_acc;
 		t->overrun_acc = 0;
 		t->queued = 0;

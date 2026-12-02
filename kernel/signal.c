@@ -66,7 +66,11 @@ static int sigq_pop_locked(process_t *p, int sig, sigqueue_t *out)
 			p->sigq_count--;
 			*out = *q;
 			kfree(q);
-			if (out->si_code == SI_TIMER_ABI) out->si_uid = (uid_t)ptimer_delivered((int)out->si_pid);
+			if (out->si_code == SI_TIMER_ABI) {   /* -1: a stale timer signal, dropped */
+				int o = ptimer_delivered((int)out->si_pid, (uint32_t)out->si_uid);
+				if (o < 0) return -1;
+				out->si_uid = (uid_t)o;
+			}
 			return 1;
 		}
 		pp = &q->next;
@@ -139,8 +143,13 @@ static int sig_from_take_locked(process_t *t, int sig, sigqueue_t *si)
 	si->si_pid   = f->si_pid;
 	si->si_uid   = f->si_uid;
 	si->si_value = f->si_value;
-	/* a POSIX timer's signal: its overrun count is taken now, at delivery */
-	if (si->si_code == SI_TIMER_ABI) si->si_uid = (uid_t)ptimer_delivered((int)si->si_pid);
+	/* a POSIX timer's signal: its overrun count is taken now, at delivery;
+	 * -1 for one the timer's new setting made stale: the caller drops it */
+	if (si->si_code == SI_TIMER_ABI) {
+		int o = ptimer_delivered((int)si->si_pid, (uint32_t)si->si_uid);
+		if (o < 0) return -1;
+		si->si_uid = (uid_t)o;
+	}
 	return 1;
 }
 
@@ -736,6 +745,7 @@ int task_dequeue_signal(process_t *p, uint64_t set, sigqueue_t *si, int *have)
 			*have = sig_from_take_locked(t, sig, si);
 			t->sig_pending &= ~SIG_BIT(sig);
 		}
+		if (*have < 0) { *have = 0; sig = 0; }   /* a stale timer signal: none */
 	}
 	spin_unlock_irq(&sched_lock, f);
 	return sig;
@@ -916,6 +926,7 @@ static int sig_take_next(process_t *p, sigqueue_t *si)
 		p->sig_pending &= ~SIG_BIT(sig);
 	}
 	spin_unlock_irq(&sched_lock, sigf);
+	if (have_si < 0) return 0;   /* a stale timer signal, dropped: nothing to deliver */
 
 	if (!have_si) {
 		si->si_signo = sig;
