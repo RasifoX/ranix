@@ -230,6 +230,29 @@ static int siginfo_from_user(const void *uinfo, int32_t *code, uint64_t *value)
 	return 0;
 }
 
+/* pidfd_send_signal to t: with no siginfo as kill(2) (SI_USER); with one, as
+ * Linux's: its si_signo must be sig (EINVAL), and to another process it may not
+ * look like the kernel's or a tgkill's (EPERM); its si_code and value are
+ * delivered. Ranix ignored the siginfo and sent whatever sig was (LTP
+ * pidfd_send_signal02 was killed by the signal it expected refused). */
+static long pidfd_signal_task(process_t *t, int sig, const void *uinfo)
+{
+	if (sig < 0 || sig > NSIG) return -EINVAL;
+	if (!uinfo) return kill_task(t, sig);
+	uint8_t info[128];
+	if (copy_from_user(info, uinfo, sizeof info) != 0) return -EFAULT;
+	sigqueue_t q;
+	sig_get_siginfo(&q, info);
+	if (q.si_signo != sig) return -EINVAL;
+	if ((q.si_code >= 0 || q.si_code == SI_TKILL) && t->tgid != task_current()->tgid) return -EPERM;
+	if (!signal_may_send(task_current(), t, sig)) return -EPERM;
+	if (!sig) return 0;
+	pid_t spid;
+	uid_t suid;
+	signal_sender(t, &spid, &suid);
+	return task_signal_info(t, sig, q.si_code, spid, suid, q.si_value, 0);
+}
+
 static long sys_rt_sigqueueinfo(pid_t pid, int sig, const void *uinfo)
 {
 	if (sig <= 0 || sig > NSIG) return -EINVAL;

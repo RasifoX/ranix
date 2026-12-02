@@ -346,6 +346,7 @@ static long sys_rt_sigaction(int sig, const sigaction_t *act, sigaction_t *oldac
 static long sys_rt_sigprocmask(int how, const uint64_t *set, uint64_t *oldset, size_t sigsetsize);
 static long sys_kill(pid_t pid, int sig);
 static long kill_task(process_t *t, int sig);
+static long pidfd_signal_task(process_t *t, int sig, const void *uinfo);
 static long sys_tgkill(pid_t tgid, pid_t tid, int sig);
 static long sys_rt_sigqueueinfo(pid_t pid, int sig, const void *uinfo);
 static long sys_rt_tgsigqueueinfo(pid_t tgid, pid_t tid, int sig, const void *uinfo);

@@ -1497,7 +1497,6 @@ static long sys_pidfd_open(pid_t pid, unsigned int flags)
 
 static long sys_pidfd_send_signal(int pidfd, int sig, void *info, unsigned int flags)
 {
-	(void)info;
 	if (flags) return -EINVAL;
 	vfs_file_t *f = fget(task_current()->fds, pidfd);
 	if (!f) return -EBADF;
@@ -1508,7 +1507,7 @@ static long sys_pidfd_send_signal(int pidfd, int sig, void *info, unsigned int f
 	fput(f);
 	if (pid <= 0) return -EBADF;
 	process_t *t = proc_get(pid);
-	long r = (t && task_pid_nr_ns(t, current_pid_ns())) ? kill_task(t, sig) : -3;
+	long r = (t && task_pid_nr_ns(t, current_pid_ns())) ? pidfd_signal_task(t, sig, info) : -3;
 	proc_put(t);
 	return r;
 }
