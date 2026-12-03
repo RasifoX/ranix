@@ -1356,6 +1356,9 @@ static long sys_renameat2(int odfd, const char *op, int ndfd, const char *np, un
 {
 	if (flags & ~(unsigned)(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT)) return -EINVAL;
 	if ((flags & RENAME_NOREPLACE) && (flags & RENAME_EXCHANGE)) return -EINVAL;
+	/* as Linux do_renameat2: a whiteout with an exchange is an invalid request
+	 * (EINVAL) before it is an unsupported one (LTP renameat201 case 6) */
+	if ((flags & RENAME_WHITEOUT) && (flags & RENAME_EXCHANGE)) return -EINVAL;
 	if (flags & RENAME_WHITEOUT) return -EOPNOTSUPP;   /* no overlay whiteouts */
 	if (!flags) return sys_renameat(odfd, op, ndfd, np);
 
