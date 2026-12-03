@@ -843,6 +843,7 @@ check "c-uptimebase"       "OK"                 "$(timeout 30 /bin/test_uptimeba
 check "c-nofilehard"       "OK"                 "$(timeout 30 /bin/test_nofilehard 2>&1 | tail -1)"
 check "c-proclimits"       "OK"                 "$(timeout 30 /bin/test_proclimits 2>&1 | tail -1)"
 check "c-rlimprio"         "OK"                 "$(timeout 30 /bin/test_rlimprio 2>&1 | tail -1)"
+check "c-mqrlimit"         "OK"                 "$(timeout 30 /bin/test_mqrlimit 2>&1 | tail -1)"
 check "c-proctask"         "OK"                 "$(timeout 30 /bin/test_proctask 2>&1 | tail -1)"
 check "c-threadself"       "OK"                 "$(timeout 30 /bin/test_threadself 2>&1 | tail -1)"
 check "c-tgkillsrch"       "OK"                 "$(timeout 30 /bin/test_tgkillsrch 2>&1 | tail -1)"

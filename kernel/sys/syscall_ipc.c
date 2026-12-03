@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/rlimit.h>
 #include <kernel/kout.h>
 /* ── SysV IPC: shared memory + semaphores ─────────────────── */
 
@@ -1197,6 +1198,8 @@ typedef struct {
     uid_t     uid;
     gid_t     gid;
     int       mode;
+    uid_t     charge_uid;       /* the creator's real uid, charged charge_bytes against RLIMIT_MSGQUEUE */
+    uint64_t  charge_bytes;
     /* mq_notify */
     pid_t     notify_owner;     /* tgid; 0: none */
     int       notify_how, notify_sig;
@@ -1583,6 +1586,25 @@ static long mq_open_fd(mq_t *mq, int oflag, int created)
     return fd;
 }
 
+/* What a queue costs its creator's RLIMIT_MSGQUEUE, as Linux mqueue_get_inode:
+ * its messages' bytes, plus a message header and a priority tree node per
+ * message (48 bytes each on 64-bit, 24 on 32-bit: six longs), the nodes no more
+ * than MQ_PRIO_MAX. The default limit, 819200, holds 9 queues of 10 x 8192. */
+static uint64_t mq_cost(long maxmsg, long msgsize)
+{
+    uint64_t per = 6 * sizeof(long);
+    uint64_t nodes = (uint64_t)maxmsg < 32768 ? (uint64_t)maxmsg : 32768;   /* MQ_PRIO_MAX */
+    return (uint64_t)maxmsg * per + nodes * per + (uint64_t)maxmsg * (uint64_t)msgsize;
+}
+
+/* the bytes the user's living queues hold (unlinked ones count until the last close, as Linux) */
+static uint64_t mq_charged_locked(uid_t uid)
+{
+    uint64_t t = 0;
+    for (int i = 0; i < MQ_MAX; i++) if (mq_table[i].used && mq_table[i].charge_uid == uid) t += mq_table[i].charge_bytes;
+    return t;
+}
+
 static long sys_mq_open(const char *uname, int oflag, mode_t mode, mq_attr_t *uattr)
 {
     char kname[256];
@@ -1596,6 +1618,10 @@ static long sys_mq_open(const char *uname, int oflag, mode_t mode, mq_attr_t *ua
     }
     ipc_namespace_t *cur = current_ipc();
     int created = 0;
+    uint64_t lim, lmax;
+    rlimit_get(task_current(), RLIMIT_MSGQUEUE, &lim, &lmax);
+    uint64_t cost = mq_cost(a.mq_maxmsg, a.mq_msgsize);
+    uid_t ruid = task_current()->uid;
     uint64_t f = spin_lock_irq(&mq_lock);
     mq_t *mq = mq_lookup_locked(cur, kname);
     if (mq) {
@@ -1612,6 +1638,8 @@ static long sys_mq_open(const char *uname, int oflag, mode_t mode, mq_attr_t *ua
         for (int i = 0; i < MQ_MAX && !mq; i++)
             if (!mq_table[i].used) mq = &mq_table[i];
         if (!mq || (n >= mq_queues_max && !capable_task(task_current(), CAP_SYS_RESOURCE))) { mq = NULL; r = -ENOSPC; }
+        /* then the user's bytes, root's too, as Linux (EMFILE) */
+        else if (lim != RLIM_INFINITY && mq_charged_locked(ruid) + cost > lim) { mq = NULL; r = -EMFILE; }
         else {
             memset(mq, 0, sizeof(*mq));
             wait_queue_init(&mq->rd_wait);
@@ -1624,6 +1652,8 @@ static long sys_mq_open(const char *uname, int oflag, mode_t mode, mq_attr_t *ua
             mq->mode = (int)(mode & 0777 & ~fs_umask_of(task_current()));
             mq->maxmsg = a.mq_maxmsg;
             mq->msgsize = a.mq_msgsize;
+            mq->charge_uid = ruid;
+            mq->charge_bytes = cost;
             created = 1;
         }
     }

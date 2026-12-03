@@ -67,4 +67,8 @@ int rlimit_rt_ok(struct process *p, int policy, int prio);
 #define RLIMIT_RTPRIO  14
 #endif
 #define RLIMIT_MEMLOCK_DEFAULT (8ULL << 20)   /* Linux MLOCK_LIMIT since 5.16 */
+#ifndef RLIMIT_MSGQUEUE
+#define RLIMIT_MSGQUEUE 12
+#endif
+#define RLIMIT_MSGQUEUE_DEFAULT 819200ULL     /* Linux MQ_BYTES_MAX */
 #endif

@@ -1109,7 +1109,7 @@ static long sys_setgroups(int size, const gid_t *list) {
 
 /* seed per-process rlimits on first use, Linux's defaults: infinite except
  * NOFILE (FD_MAX soft, NOFILE_HARD_DEFAULT hard), the stack's soft limit (8 MB),
- * MEMLOCK (8 MB; root is not held to it) and NICE and RTPRIO (0: raising a
+ * MEMLOCK (8 MB; root is not held to it), MSGQUEUE (819200) and NICE and RTPRIO (0: raising a
  * priority takes CAP_SYS_NICE, as it always did here; the file said unlimited) */
 static void rlimit_seed(process_t *p)
 {
@@ -1119,6 +1119,7 @@ static void rlimit_seed(process_t *p)
 	p->rlim_max[RLIMIT_NOFILE] = NOFILE_HARD_DEFAULT;
 	p->rlim_cur[RLIMIT_STACK]  = RLIMIT_STACK_DEFAULT;
 	p->rlim_cur[RLIMIT_MEMLOCK] = p->rlim_max[RLIMIT_MEMLOCK] = RLIMIT_MEMLOCK_DEFAULT;
+	p->rlim_cur[RLIMIT_MSGQUEUE] = p->rlim_max[RLIMIT_MSGQUEUE] = RLIMIT_MSGQUEUE_DEFAULT;
 	p->rlim_cur[RLIMIT_NICE]   = p->rlim_max[RLIMIT_NICE]   = 0;
 	p->rlim_cur[RLIMIT_RTPRIO] = p->rlim_max[RLIMIT_RTPRIO] = 0;
 	/* the queued-signal cap the kernel applies, shown as the limit it is */
