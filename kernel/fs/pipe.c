@@ -182,6 +182,7 @@ static void *pipe_buffer_alloc(pipe_t *pipe)
                 return p;
             }
             cgroup_file_release(pipe->cg, size);
+            pipe->cg = NULL;   /* the release dropped the hold: the next try takes its own */
         }
         if (order == 0) { pipe_account(pipe->acct_uid, -(long)pipe->acct_pages); pipe->acct_pages = 0; return NULL; }
     }
@@ -725,8 +726,17 @@ long pipe_fcntl_size(vfs_file_t *file, int set, unsigned long arg)
             return -EPERM;
         }
     }
-    void *cg = pipe->cg;
-    if (cgroup_charge_file(&cg, 0, size) != 0) { if (grow > 0) pipe_account(pipe->acct_uid, -grow); return -ENOMEM; }
+    /* The new buffer is charged to the pipe's owner with a hold of its own, which
+     * the old buffer's release then gives back. cgroup_charge_file took no hold
+     * when the caller's cgroup was the owner, and the release always drops one:
+     * each resize cost the owner a reference, until a cgroup still in use was
+     * parked and reused (an unprivileged loop of resized pipes reset Casper; in
+     * the test boots the root cgroup holds too many references to reach 0). */
+    void *oldcg = pipe->cg, *cg = oldcg;
+    if (oldcg ? cgroup_charge_to(oldcg, size, 0) : cgroup_charge_file(&cg, 0, size)) {
+        if (grow > 0) pipe_account(pipe->acct_uid, -grow);
+        return -ENOMEM;
+    }
     void *phys = buddy_alloc(order);
     if (!phys) { cgroup_file_release(cg, size); if (grow > 0) pipe_account(pipe->acct_uid, -grow); return -ENOMEM; }
     uint8_t *nb = (uint8_t *)PHYS_TO_VIRT((uint64_t)phys);
@@ -758,8 +768,9 @@ long pipe_fcntl_size(vfs_file_t *file, int set, unsigned long arg)
     spin_unlock_irq(&pipe->lock, f);
     mutex_unlock(&pipe->rd_mutex);
     mutex_unlock(&pipe->wr_mutex);
+    pipe->cg = cg;
     buddy_free(VIRT_TO_PHYS((uint64_t)old), old_order);
-    cgroup_file_release(cg, old_size);
+    cgroup_file_release(oldcg, old_size);   /* no owner: nothing was charged for it */
     if (grow < 0) pipe_account(pipe->acct_uid, grow);
     pipe->acct_pages = 1u << order;
     poll_notify_key(pipe);
