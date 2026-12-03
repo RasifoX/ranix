@@ -1516,7 +1516,7 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 	if (pr->type == PROC_F_P_COREFILTER) return corefilter_write(pr->pid, buf, len);
 	if (pr->type == PROC_F_SYS_HOSTNAME) return hostname_write(buf, len);
 	if (pr->type == PROC_F_SYS_IPC_FIRST + 5 || pr->type == PROC_F_SYS_IPC_FIRST + 0 ||
-	    pr->type == PROC_F_SYS_IPC_FIRST + 2) {   /* msgmni, shmmax, shmall */
+	    pr->type == PROC_F_SYS_IPC_FIRST + 1 || pr->type == PROC_F_SYS_IPC_FIRST + 2) {   /* msgmni, shmmax, shmmni, shmall */
 		if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
 		char tmp[24];
 		if (len == 0 || len >= sizeof tmp) return -EINVAL;
@@ -3766,7 +3766,8 @@ static vfs_inode_t *procfs_sysfile_inode(int type)
 	           type == PROC_F_SYS_RANIX_DEADLINE ||
 	           type == PROC_F_SYS_RANIX_SPLASH ||
 	           type == PROC_F_SYS_IPC_FIRST + 5 ||   /* msgmni */
-	           type == PROC_F_SYS_IPC_FIRST + 0 || type == PROC_F_SYS_IPC_FIRST + 2))   /* shmmax, shmall */
+	           type == PROC_F_SYS_IPC_FIRST + 0 || type == PROC_F_SYS_IPC_FIRST + 1 ||
+	           type == PROC_F_SYS_IPC_FIRST + 2))   /* shmmax, shmmni, shmall */
 		in->mode = S_IFREG | 0644;
 	if (in && type == PROC_F_SYS_DROP_CACHES) in->mode = S_IFREG | 0200;   /* write-only, as Linux */
 	return in;
