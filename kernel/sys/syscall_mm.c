@@ -447,6 +447,7 @@ static long mmap_anon(process_t *p, uint64_t va, size_t len, int prot, int flags
 	uint32_t vf = VMA_USER | VMA_ANON | vma_prot(prot);
 	if (flags & MAP_SHARED) vf |= VMA_SHARED;
 	if ((flags & MAP_LOCKED) || p->mlock_future) vf |= VMA_LOCKED;
+	if ((flags & MAP_GROWSDOWN) && !(flags & MAP_SHARED)) vf |= VMA_GROWSDOWN;
 	vma_replace(p, va, len, vf);
 	return (long)va;
 }
