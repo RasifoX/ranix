@@ -388,6 +388,7 @@ typedef struct {
 #define VMA_DONTFORK   0x800  /* MADV_DONTFORK: a forked child does not get it (Linux VM_DONTCOPY) */
 #define VMA_WIPEONFORK 0x1000 /* MADV_WIPEONFORK: a forked child gets it zero-filled */
 #define VMA_DONTDUMP   0x2000 /* MADV_DONTDUMP: left out of a core dump (Linux VM_DONTDUMP) */
+#define VMA_NOMERGE    0x4000 /* a fork's copy of a private anonymous region: never merged with a new one (Linux: its anon_vma is shared with the parent's) */
 
 typedef struct vma {
     uint64_t    vaddr;

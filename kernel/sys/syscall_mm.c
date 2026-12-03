@@ -821,7 +821,10 @@ static long sys_mprotect(uint64_t addr, size_t len, int prot)
 		if (vend <= addr || vstart >= addr + len) continue; /* no overlap */
 		uint64_t lo = addr > vstart ? addr : vstart;
 		uint64_t hi = (addr + len) < vend ? (addr + len) : vend;
-		uint32_t newf = vmaflags | (v->flags & (VMA_SHARED | VMA_ANON | VMA_NOWRITE | VMA_NOEXEC));
+		/* only the protection changes: mlock, MADV_DONTFORK/WIPEONFORK/DONTDUMP
+		 * and the rest stay (they were dropped, so an mlocked range was
+		 * unlocked by an mprotect) */
+		uint32_t newf = vmaflags | (v->flags & ~(uint32_t)(VMA_READ | VMA_WRITE | VMA_EXEC));
 		if (vstart == lo && vend == hi) {
 			v->flags = newf;                       /* whole VMA */
 		} else {
@@ -832,6 +835,7 @@ static long sys_mprotect(uint64_t addr, size_t len, int prot)
 			v->vaddr = lo; v->size = hi - lo; v->flags = newf;
 		}
 	}
+	vma_merge_locked(p->vm, addr, addr + len);   /* back to alike neighbours: one again */
 	spin_unlock_irq(&p->vm->fault_lock, vf);
 
 	/* PTEs are updated after the VMA flags are already published, one page at
@@ -1279,6 +1283,7 @@ static void mm_set_vflag(process_t *p, uint64_t addr, size_t len, uint32_t flag,
 			v->vaddr = lo; v->size = hi - lo; v->flags = newf;
 		}
 	}
+	vma_merge_locked(p->vm, addr, end);
 	spin_unlock_irq(&p->vm->fault_lock, cf);
 }
 

@@ -144,6 +144,39 @@ static void vma_drop_locked(vm_space_t *vs, vma_t *v)
 	vs->vma_gone = v;
 }
 
+/* Two VMAs are one region if they meet and are alike: anonymous, private, not
+ * hugetlb, no file, every flag the same (Linux vma_merge, for the anonymous
+ * case). Ranix kept one VMA per mmap and per split, so a program that grew its
+ * heap in pieces, or mprotected a range and back, held many where Linux holds
+ * one, which /proc/PID/maps showed and a VMA limit would count. */
+static int vma_mergeable(const vma_t *a, const vma_t *b)
+{
+	return !a->file && !b->file && a->flags == b->flags && (a->flags & VMA_ANON) &&
+	       !(a->flags & (VMA_SHARED | VMA_HUGE | VMA_HUGE_1G | VMA_NOMERGE));
+}
+
+/* Merge the alike VMAs that meet in or at the edges of [lo, hi). fault_lock held;
+ * the merged-away VMAs have no file, so they are freed at once. */
+static void vma_merge_locked(vm_space_t *vs, uint64_t lo, uint64_t hi)
+{
+	for (int again = 1; again; ) {
+		again = 0;
+		for (vma_t *v = vs->vmas; v && !again; v = v->next) {
+			uint64_t vend = v->vaddr + v->size;
+			if (vend < lo || v->vaddr > hi) continue;
+			for (vma_t **pp = &vs->vmas; *pp; pp = &(*pp)->next) {
+				vma_t *w = *pp;
+				if (w == v || w->vaddr != vend || !vma_mergeable(v, w)) continue;
+				v->size += w->size;   /* v takes w's pages: anonymous, nothing else to move */
+				*pp = w->next;
+				kfree(w);
+				again = 1;
+				break;
+			}
+		}
+	}
+}
+
 /* After fault_lock is dropped: put the files of the VMAs removed under it. */
 static void vma_reap(vm_space_t *vs)
 {
@@ -213,6 +246,7 @@ void vma_replace(process_t *p, uint64_t va, uint64_t len, uint32_t flags)
 	uint64_t f = spin_lock_irq(&p->vm->fault_lock);
 	vma_clip_locked(p->vm, va, len);
 	vma_add_locked(p->vm, va, len, flags);
+	vma_merge_locked(p->vm, va, va + len);
 	spin_unlock_irq(&p->vm->fault_lock, f);
 	vma_reap(p->vm);
 }
