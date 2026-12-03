@@ -81,20 +81,27 @@ static int proctab_ensure(void)
  * reference to a dead pid (a `timeout` parent's liveness probe / kill, musl's
  * __thread_list_lock keyed on a tid) would then land on an unrelated process
  * that reused the number. Only after the space fills do we wrap and reuse. */
-#define PID_MAX 32768
+int pid_max = 32768;   /* kernel.pid_max: Linux's default (PID_MAX_DEFAULT) */
 static int last_pid = 0;
 /* Exited threads nobody waits for; the next task created releases them. */
 static int dead_threads = 0;
 static int alloc_pid(void)
 {
-	if (proc_cnt < PID_MAX && proctab_ensure() == 0) {
+	int lim = __atomic_load_n(&pid_max, __ATOMIC_RELAXED);
+	if (proc_cnt < lim && proctab_ensure() == 0) {
 		last_pid = proc_cnt;
 		return proc_cnt++;
 	}
-	for (int n = 1; n < proc_cnt; n++) {
+	/* wrap: below pid_max only, which root may have lowered under pids in use
+	 * (they stay; new ones come from below it, as Linux) */
+	int top = proc_cnt < lim ? proc_cnt : lim;
+	/* past the wrap, from RESERVED_PIDS (300) as Linux alloc_pid, clear of the
+	 * daemons started early */
+	int lo = top > 300 ? 300 : 1;
+	if (last_pid >= top || last_pid < lo) last_pid = lo - 1;
+	for (int n = 1; n <= top - lo; n++) {
 		int i = last_pid + n;
-		if (i >= proc_cnt) i -= (proc_cnt - 1);   /* wrap, skipping slot 0 */
-		if (i == 0) i = 1;
+		if (i >= top) i = lo + (i - top) % (top - lo);
 		if (!proctab[i]) { last_pid = i; return i; }
 	}
 	return -1;

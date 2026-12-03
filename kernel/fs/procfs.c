@@ -1092,7 +1092,7 @@ static int fill_sysctl(char *tmp, size_t sz, int type)
 	case PROC_F_SYS_DOMAINNAME:   { pb_t b = {tmp,sz}; pb_str(&b,current_uts()->domainname); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_OVERCOMMIT:   { pb_t b = {tmp,sz}; pb_str(&b,"0\n"); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_NGROUPS_MAX:  { pb_t b = {tmp,sz}; pb_str(&b,"65536\n"); n=(int)(sz-b.rem); } break;
-	case PROC_F_SYS_PID_MAX:      { pb_t b = {tmp,sz}; pb_str(&b,"32768\n"); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_PID_MAX:      { pb_t b = {tmp,sz}; pb_u64(&b, (uint64_t)pid_max); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	/* as many tasks as there are pids (kernel/sched.c PID_MAX) */
 	case PROC_F_SYS_THREADS_MAX:  { pb_t b = {tmp,sz}; pb_str(&b,"32768\n"); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_FILE_MAX:     { pb_t b = {tmp,sz}; pb_str(&b,"65536\n"); n=(int)(sz-b.rem); } break;
@@ -1582,6 +1582,14 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 	if (pr->type >= PROC_F_SYS_INOTIFY_FIRST && pr->type <= PROC_F_SYS_INOTIFY_FIRST + 2)
 		return sysctl_write_inotify(pr->type, buf, len);
 	if (pr->type == PROC_F_SYS_IP_FORWARD) return sysctl_write_ip_forward(buf, len);
+	if (pr->type == PROC_F_SYS_PID_MAX) {   /* kernel.pid_max: root, 301..PID_MAX_LIMIT (Linux EINVAL outside) */
+		int v = 0;
+		ssize_t r = sysctl_write_root_int(buf, len, 0x7fffffff, &v);
+		if (r < 0) return r;
+		if (v < PID_MAX_MIN || v > (int)PID_MAX_LIMIT) return -EINVAL;
+		__atomic_store_n(&pid_max, v, __ATOMIC_RELAXED);
+		return r;
+	}
 	if (pr->type == PROC_F_SYS_PIPE_USER_SOFT || pr->type == PROC_F_SYS_PIPE_USER_HARD ||
 	    pr->type == PROC_F_SYS_PIPE_MAX) return pipe_sysctl_write(pr->type, buf, len);
 	if (pr->type == PROC_F_SYS_SUID_DUMPABLE) {   /* fs.suid_dumpable: 0, 1 or 2, root */
@@ -3737,6 +3745,7 @@ static vfs_inode_t *procfs_sysfile_inode(int type)
 	           (type >= PROC_F_SYS_INOTIFY_FIRST && type <= PROC_F_SYS_INOTIFY_FIRST + 2) ||
 	           (type >= PROC_F_SYS_MQ_FIRST && type <= PROC_F_SYS_MQ_FIRST + 4) ||
 	           type == PROC_F_SYS_IP_FORWARD ||
+	           type == PROC_F_SYS_PID_MAX ||
 	           type == PROC_F_SYS_SUID_DUMPABLE ||
 	           type == PROC_F_SYS_CORE_PATTERN ||
 	           type == PROC_F_SYS_SWAPPINESS ||

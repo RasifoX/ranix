@@ -625,4 +625,10 @@ extern char core_pattern[128];
 extern int  suid_dumpable;
 int  coredump(process_t *p, int sig, arch_context_t *ctx);   /* 1: a core was written */
 
+/* kernel.pid_max: new pids stay below it; root sets it from 301 to
+ * PID_MAX_LIMIT, as Linux (pid_max_min, pid_max_max) */
+extern int pid_max;
+#define PID_MAX_MIN   301
+#define PID_MAX_LIMIT (sizeof(long) == 8 ? 4194304 : 32768)
+
 #endif

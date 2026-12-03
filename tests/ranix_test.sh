@@ -846,6 +846,7 @@ check "c-rlimprio"         "OK"                 "$(timeout 30 /bin/test_rlimprio
 check "c-mqrlimit"         "OK"                 "$(timeout 30 /bin/test_mqrlimit 2>&1 | tail -1)"
 check "c-mqnames"          "OK"                 "$(timeout 30 /bin/test_mqnames 2>&1 | tail -1)"
 check "c-shanonlazy"       "OK"                 "$(timeout 30 /bin/test_shanonlazy 2>&1 | tail -1)"
+check "c-pidmax"           "OK"                 "$(timeout 30 /bin/test_pidmax 2>&1 | tail -1)"
 check "c-proctask"         "OK"                 "$(timeout 30 /bin/test_proctask 2>&1 | tail -1)"
 check "c-threadself"       "OK"                 "$(timeout 30 /bin/test_threadself 2>&1 | tail -1)"
 check "c-tgkillsrch"       "OK"                 "$(timeout 30 /bin/test_tgkillsrch 2>&1 | tail -1)"
