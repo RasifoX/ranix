@@ -2525,10 +2525,25 @@ void fd_table_destroy(fd_table_t *t)
 /* Linux unshare_files: a table another task shares (CLONE_FILES) becomes this
  * one's own copy, and closes or opens here stop reaching the others. exec,
  * close_range(CLOSE_RANGE_UNSHARE) and unshare(CLONE_FILES) take it. */
+/* An open fd at or past fs.nr_open (the limit was lowered after it was
+ * opened): a copy of the table may not hold it, EMFILE, as Linux dup_fd for
+ * fork and unshare(CLONE_FILES) (LTP unshare03; Ranix copied it). */
+int fd_table_over_nr_open(fd_table_t *t)
+{
+	if (!t) return 0;
+	int over = 0;
+	uint64_t fl = spin_lock_irq(&t->lock);
+	for (int i = t->cap - 1; i >= fs_nr_open && i >= 0; i--)
+		if (BM_TST(t->open_bm, i)) { over = 1; break; }
+	spin_unlock_irq(&t->lock, fl);
+	return over;
+}
+
 int fd_table_unshare(fd_table_t **tp)
 {
 	fd_table_t *t = *tp;
 	if (!t || __atomic_load_n(&t->refcount, __ATOMIC_ACQUIRE) <= 1) return 0;
+	if (fd_table_over_nr_open(t)) return -EMFILE;
 	fd_table_t *own = fd_table_copy(t);
 	if (!own) return -ENOMEM;
 	*tp = own;

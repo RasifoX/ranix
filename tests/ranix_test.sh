@@ -835,6 +835,7 @@ check "c-smaps"            "OK"                 "$(timeout 30 /bin/test_smaps 2>
 check "c-vmamerge"         "OK"                 "$(timeout 30 /bin/test_vmamerge 2>&1 | tail -1)"
 check "c-maxmapcount"      "OK"                 "$(timeout 30 /bin/test_maxmapcount 2>&1 | tail -1)"
 check "c-growsdown"        "OK"                 "$(timeout 30 /bin/test_growsdown 2>&1 | tail -1)"
+check "c-nropenfork"       "OK"                 "$(timeout 30 /bin/test_nropenfork 2>&1 | tail -1)"
 check "c-proctask"         "OK"                 "$(timeout 30 /bin/test_proctask 2>&1 | tail -1)"
 check "c-threadself"       "OK"                 "$(timeout 30 /bin/test_threadself 2>&1 | tail -1)"
 check "c-tgkillsrch"       "OK"                 "$(timeout 30 /bin/test_tgkillsrch 2>&1 | tail -1)"

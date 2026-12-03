@@ -666,6 +666,16 @@ static void fork_start_settid(process_t *child, uint32_t *ctid)
  * comes from the caller's own (its new parent hears what it would have);
  * clone(2)/clone3 with no signal, or none valid, sends nothing; every other
  * fork sends SIGCHLD (0). */
+/* The child's fd table: the parent's one with CLONE_FILES (Linux), else a
+ * copy, which may not hold an fd past fs.nr_open (EMFILE, as dup_fd). */
+static long fork_fds(process_t *child, process_t *parent, uint64_t clone_flags)
+{
+	if (clone_flags & CLONE_FILES) child->fds = fd_table_get(parent->fds);
+	else if (fd_table_over_nr_open(parent->fds)) return -EMFILE;
+	else child->fds = fd_table_copy(parent->fds);
+	return child->fds ? 0 : -ENOMEM;
+}
+
 static uint8_t fork_exit_signal(process_t *parent, uint64_t clone_flags)
 {
 	if (clone_flags & CLONE_PARENT) return parent->exit_signal;
@@ -754,8 +764,7 @@ static pid_t do_fork(uint64_t clone_flags, uint64_t newsp, struct asess *enter, 
 	}
 	cgroup_note_mapped(child->vm, child->vm->fork_shared * (long)PAGE_SIZE);
 
-	child->fds = (clone_flags & CLONE_FILES) ? fd_table_get(parent->fds) : fd_table_copy(parent->fds);   /* one table (Linux) */
-	if (!child->fds) goto fail_early;
+	if ((err = fork_fds(child, parent, clone_flags)) != 0) goto fail_early;
 	child->fs = task_fs_for_child(parent, clone_flags & CLONE_FS);
 	if (!child->fs) goto fail_early;
 	copy_task_state(child, parent, clone_flags);
