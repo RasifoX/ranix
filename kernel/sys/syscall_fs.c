@@ -182,7 +182,7 @@ static long sys_unlinkat(int dirfd, const char *path, int flags)
 	if (flags & AT_REMOVEDIR) {
 		if (!S_ISDIR(vs.mode)) return -ENOTDIR;
 		if (vfs_path_mnt_flags(kp) & MS_RDONLY) return -EROFS;
-		{ int e = dir_is_empty(kp); if (e < 0) return e; if (!e) return -ENOTEMPTY; }
+		if (!vs.rmdir_own) { int e = dir_is_empty(kp); if (e < 0) return e; if (!e) return -ENOTEMPTY; }
 	} else {
 		if (S_ISDIR(vs.mode)) return -EISDIR;
 	}
@@ -249,7 +249,7 @@ static long sys_rmdir(const char *path)
 			if (busy) return -EBUSY;
 		}
 	}
-	{ int e = dir_is_empty(kp); if (e < 0) return e; if (!e) return -ENOTEMPTY; }
+	if (!vs.rmdir_own) { int e = dir_is_empty(kp); if (e < 0) return e; if (!e) return -ENOTEMPTY; }
 	r = vfs_unlink(kp);
 	return r == -30 || r == -16 || r == -13 || r == -1 ? r : (r == 0 ? 0 : -2);
 }

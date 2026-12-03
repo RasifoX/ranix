@@ -139,6 +139,7 @@ typedef struct {
     uint64_t blocks;         /* 512-byte units the file holds, when blocks_known */
     uint8_t  blocks_known;   /* else st_blocks is derived from the size (vfs_stat_blocks) */
     uint8_t  unlinked;       /* no name left (open after unlink, O_TMPFILE): st_nlink is 0 */
+    uint8_t  rmdir_own;      /* a directory whose filesystem decides if rmdir may take it (inode's) */
 } vfs_stat_t;
 
 /* ── filesystem statistics (statfs) ──────────────────────── */
@@ -276,6 +277,8 @@ typedef struct vfs_inode {
     uint32_t     seals;     /* memfd: F_SEAL_* (fcntl F_ADD_SEALS); 0 elsewhere */
     uint8_t      memfd;     /* made by memfd_create: sealable */
     uint8_t      sysv_shm;  /* a SysV shared memory segment's file: shmdt detaches its mappings */
+    uint8_t      rmdir_own; /* a directory rmdir does not test for emptiness: its filesystem's unlink
+                             * decides (cgroupfs, whose control files are always there, as kernfs) */
     uint32_t     swapfile;  /* an active swap area (Linux S_SWAPFILE): swap writes its blocks
                              * itself, so writes, truncate and fallocate get ETXTBSY */
     uint32_t     exec_files; /* running images read from it as they are touched (kernel/elf.c,

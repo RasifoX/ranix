@@ -48,6 +48,8 @@ typedef struct cgroup {
 	long            mem_cur;    /* memory.current bytes in this subtree */
 	int             frozen;     /* cgroup.freeze: 1 = this subtree is frozen */
 	int             cpu_weight; /* cpu.weight: 1..10000, default 100 */
+	uint8_t         subtree;    /* cgroup.subtree_control: CG_C_* its children get */
+	uint8_t         removed;    /* rmdir took it: gone from the tree, still held by what charges it */
 	uint32_t        refs;       /* holders; a child, a task, a space, a file count one each */
 	uint32_t        gen;        /* bumped when the struct is parked */
 } cgroup_t;
@@ -512,9 +514,77 @@ int cgroup_migrate(void *fromp, void *top, long n, vm_space_t *vm)
 /* ── cgroupfs ────────────────────────────────────────────────── */
 
 enum { CG_PROCS = 0, CG_PIDS_MAX, CG_PIDS_CURRENT, CG_CONTROLLERS, CG_MEM_MAX, CG_MEM_CUR,
-       CG_FREEZE, CG_CPU_WEIGHT, CG_NFILES };
+       CG_FREEZE, CG_CPU_WEIGHT, CG_SUBTREE, CG_NFILES };
 static const char *cg_files[] = { "cgroup.procs", "pids.max", "pids.current", "cgroup.controllers",
-                                  "memory.max", "memory.current", "cgroup.freeze", "cpu.weight" };
+                                  "memory.max", "memory.current", "cgroup.freeze", "cpu.weight",
+                                  "cgroup.subtree_control" };
+
+/* The controllers, as cgroup v2 names them. A cgroup offers its children those
+ * its cgroup.subtree_control enables, and has itself those its parent enables
+ * (cgroup.controllers; the root has all). Ranix keeps every controller file in
+ * every cgroup, enforced as before: what it lacked was the enabling itself,
+ * which cgroup v2 tools write first (LTP's tst_cgroup: thousands of TBROKs). */
+enum { CG_C_CPU = 1, CG_C_MEMORY = 2, CG_C_PIDS = 4, CG_C_ALL = 7 };
+static const char *const cg_ctrl_names[] = { "cpu", "memory", "pids" };
+
+static int cg_controllers(const cgroup_t *cg) { return cg->parent ? cg->parent->subtree : CG_C_ALL; }
+
+static int cg_put_ctrls(char *b, int mask)
+{
+	int n = 0;
+	for (int i = 0; i < 3; i++) {
+		if (!(mask & (1 << i))) continue;
+		if (n) b[n++] = ' ';
+		for (const char *s = cg_ctrl_names[i]; *s; s++) b[n++] = *s;
+	}
+	b[n++] = '\n';
+	return n;
+}
+
+/* a task of its own, not of a child (cg_lock not needed: a racing move only
+ * makes the answer as stale as the caller's view) */
+static int cg_has_own_tasks(const cgroup_t *cg)
+{
+	for (int i = 0; i < task_count(); i++) {
+		process_t *p = task_get(i);
+		if (p && (cgroup_t *)p->cgroup == cg) return 1;
+	}
+	return 0;
+}
+
+/* "+memory -pids ...", as Linux cgroup_subtree_control_write: a controller the
+ * cgroup does not have is ENOENT; disabling one a child still enables is
+ * EBUSY; enabling in a cgroup, not the root, that holds tasks of its own is
+ * EBUSY (no internal process: tasks live in leaves). */
+static ssize_t cg_subtree_write(cgroup_t *cg, const char *kb, size_t len)
+{
+	int en = 0, dis = 0;
+	for (size_t i = 0; kb[i];) {
+		while (kb[i] == ' ' || kb[i] == '\n' || kb[i] == '\t') i++;
+		if (!kb[i]) break;
+		char sign = kb[i++];
+		size_t s = i;
+		while (kb[i] && kb[i] != ' ' && kb[i] != '\n' && kb[i] != '\t') i++;
+		int bit = 0;
+		for (int c = 0; c < 3; c++)
+			if (strlen(cg_ctrl_names[c]) == i - s && !strncmp(kb + s, cg_ctrl_names[c], i - s)) bit = 1 << c;
+		if ((sign != '+' && sign != '-') || !bit) return -EINVAL;
+		if (sign == '+') { en |= bit; dis &= ~bit; } else { dis |= bit; en &= ~bit; }
+	}
+	uint64_t f = spin_lock_irq(&cg_lock);
+	ssize_t r = (ssize_t)len;
+	if ((en | dis) & ~cg_controllers(cg)) r = -ENOENT;
+	for (cgroup_t *c = cg->children; r > 0 && c; c = c->sibling)
+		if (!c->removed && (c->subtree & dis)) r = -EBUSY;
+	spin_unlock_irq(&cg_lock, f);
+	if (r > 0 && (en & ~cg->subtree) && cg->parent && cg_has_own_tasks(cg)) r = -EBUSY;
+	if (r > 0) {
+		f = spin_lock_irq(&cg_lock);
+		cg->subtree = (uint8_t)((cg->subtree | en) & ~dis);
+		spin_unlock_irq(&cg_lock, f);
+	}
+	return r;
+}
 
 typedef struct { cgroup_t *cg; uint32_t gen; int file; } cg_priv_t;   /* file=-1 → directory */
 
@@ -561,7 +631,10 @@ static ssize_t cg_file_read(vfs_file_t *f, void *buf, size_t len)
 		n = cg_putlong(tmp, pr->cg->cpu_weight ? pr->cg->cpu_weight : 100); tmp[n++] = '\n';
 		break;
 	case CG_CONTROLLERS:
-		for (const char *s = "cpu memory pids\n"; *s; s++) tmp[n++] = *s;
+		n = cg_put_ctrls(tmp, cg_controllers(pr->cg));
+		break;
+	case CG_SUBTREE:
+		n = cg_put_ctrls(tmp, pr->cg->subtree);
 		break;
 	default: /* cgroup.procs: pids whose cgroup is exactly this one */
 		for (int i = 0; i < task_count(); i++) {
@@ -591,6 +664,7 @@ static ssize_t cg_file_write(vfs_file_t *f, const void *buf, size_t len)
 	if (copy_from_user(kb, buf, n) != 0) return -EFAULT;
 	kb[n] = '\0';
 
+	if (pr->file == CG_SUBTREE) return cg_subtree_write(pr->cg, kb, len);
 	if (pr->file == CG_PIDS_MAX) {
 		if (kb[0] == 'm') { pr->cg->pids_max = -1; }           /* "max" */
 		else { long v = 0; for (int i = 0; kb[i] >= '0' && kb[i] <= '9'; i++) v = v*10 + (kb[i]-'0'); pr->cg->pids_max = v; }
@@ -658,7 +732,7 @@ static vfs_inode_t *cg_lookup(vfs_inode_t *dir, const char *name)
 		if (strcmp(name, cg_files[i]) == 0) return cg_file_inode(cg, i);
 	uint64_t f = spin_lock_irq(&cg_lock);
 	for (cgroup_t *c = cg->children; c; c = c->sibling)
-		if (strcmp(c->name, name) == 0) { spin_unlock_irq(&cg_lock, f); return cg_dir_inode(c); }
+		if (!c->removed && strcmp(c->name, name) == 0) { spin_unlock_irq(&cg_lock, f); return cg_dir_inode(c); }
 	spin_unlock_irq(&cg_lock, f);
 	return NULL;
 }
@@ -676,10 +750,11 @@ static int cg_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 	}
 	uint32_t k = CG_NFILES;
 	uint64_t f = spin_lock_irq(&cg_lock);
-	for (cgroup_t *c = dp->cg->children; c; c = c->sibling, k++) {
-		if (k == idx) {
+	for (cgroup_t *c = dp->cg->children; c; c = c->sibling) {
+		if (c->removed) continue;
+		if (k++ == idx) {
 			int l = 0; while (c->name[l]) l++;
-			out->ino = 0; out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+			out->ino = 0; out->mode = S_IFDIR | 0755; out->next_off = idx + 1;
 			memcpy(out->name, c->name, l); out->name[l] = '\0';
 			spin_unlock_irq(&cg_lock, f);
 			return 0;
@@ -694,10 +769,40 @@ static int cg_mkdir(vfs_inode_t *dir, const char *name, mode_t mode)
 	(void)mode;
 	cg_priv_t *dp = dir->priv;
 	if (dp->gen != dp->cg->gen) return -ENOENT;
+	for (int i = 0; i < CG_NFILES; i++) if (!strcmp(name, cg_files[i])) return -EEXIST;
+	uint64_t f = spin_lock_irq(&cg_lock);
+	for (cgroup_t *c = dp->cg->children; c; c = c->sibling)
+		if (!c->removed && !strcmp(c->name, name)) { spin_unlock_irq(&cg_lock, f); return -EEXIST; }
+	spin_unlock_irq(&cg_lock, f);
 	return cg_alloc(dp->cg, name, -1, -1) ? 0 : -12;
 }
 
-static vfs_iops_t cg_dir_iops = { .lookup = cg_lookup, .readdir = cg_readdir, .mkdir = cg_mkdir };
+/* rmdir of a cgroup, as Linux cgroup_rmdir: EBUSY while it has tasks in its
+ * subtree or child cgroups; its control files never count (rmdir_own). It
+ * leaves the tree at once (its open files read ENODEV: gen) and its struct
+ * goes with the last hold, which charged pages may keep a while. Ranix had no
+ * rmdir: a cgroup could not be removed (LTP's cleanup, ENOTEMPTY). */
+static int cg_rmdir(vfs_inode_t *dir, const char *name)
+{
+	cg_priv_t *dp = dir->priv;
+	if (dp->gen != dp->cg->gen) return -ENOENT;
+	uint64_t f = spin_lock_irq(&cg_lock);
+	cgroup_t *c = dp->cg->children;
+	while (c && (c->removed || strcmp(c->name, name))) c = c->sibling;
+	int r = 0;
+	if (!c) r = -ENOENT;
+	else if (c->nr_procs) r = -EBUSY;
+	else for (cgroup_t *k = c->children; k && !r; k = k->sibling) if (!k->removed) r = -EBUSY;
+	if (!r) {
+		c->removed = 1;
+		c->gen++;
+		cg_put_locked(c);   /* the hold mkdir gave it */
+	}
+	spin_unlock_irq(&cg_lock, f);
+	return r;
+}
+
+static vfs_iops_t cg_dir_iops = { .lookup = cg_lookup, .readdir = cg_readdir, .mkdir = cg_mkdir, .unlink = cg_rmdir };
 static vfs_fops_t cg_dir_fops = { 0 };
 
 static vfs_inode_t *cg_dir_inode(cgroup_t *cg)
@@ -705,9 +810,10 @@ static vfs_inode_t *cg_dir_inode(cgroup_t *cg)
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
-	in->mode     = S_IFDIR | 0555;
+	in->mode     = S_IFDIR | 0755;
 	in->nlink    = 2;
 	in->refcount = 1;
+	in->rmdir_own = 1;
 	in->iops     = &cg_dir_iops;
 	in->fops     = &cg_dir_fops;
 	in->no_cache = 1;

@@ -4018,6 +4018,7 @@ int vfs_inode_getattr(vfs_inode_t *in, vfs_stat_t *out)
 		out->rdev  = in->rdev;
 	}
 	if (in->deferred_unlink && !S_ISDIR(out->mode) && !in->nlink) out->unlinked = 1;
+	out->rmdir_own = in->rmdir_own;
 	if (!out->blocks_known && S_ISREG(out->mode) && in->fops && in->fops->alloc_bytes) {
 		out->blocks = (in->fops->alloc_bytes(in) + 511) / 512;
 		out->blocks_known = 1;
