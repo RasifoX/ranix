@@ -31,6 +31,7 @@
 #include <kernel/hal.h>
 #include <kernel/mm/heap.h>
 #include <kernel/mm/mmu.h>
+#include <kernel/mm/vm.h>
 #include <kernel/sync.h>
 #include <kernel/lib/string.h>
 #include <kernel/nsproxy.h>
@@ -514,10 +515,10 @@ int cgroup_migrate(void *fromp, void *top, long n, vm_space_t *vm)
 /* ── cgroupfs ────────────────────────────────────────────────── */
 
 enum { CG_PROCS = 0, CG_PIDS_MAX, CG_PIDS_CURRENT, CG_CONTROLLERS, CG_MEM_MAX, CG_MEM_CUR,
-       CG_FREEZE, CG_CPU_WEIGHT, CG_SUBTREE, CG_KILL, CG_NFILES };
+       CG_FREEZE, CG_CPU_WEIGHT, CG_SUBTREE, CG_KILL, CG_MEM_STAT, CG_NFILES };
 static const char *cg_files[] = { "cgroup.procs", "pids.max", "pids.current", "cgroup.controllers",
                                   "memory.max", "memory.current", "cgroup.freeze", "cpu.weight",
-                                  "cgroup.subtree_control", "cgroup.kill" };
+                                  "cgroup.subtree_control", "cgroup.kill", "memory.stat" };
 
 /* cgroup.kill is not in the root, as Linux's (CFTYPE_NOT_ON_ROOT) */
 static int cg_file_shown(const cgroup_t *cg, int file) { return file != CG_KILL || cg->parent; }
@@ -613,11 +614,103 @@ static int cg_putlong(char *b, long v)
 	return i;
 }
 
+/* What memory.current holds, split as memory.stat says it (Linux cgroup v2):
+ * the spaces of the subtree's tasks paid for their pages (anon) and page
+ * tables (pagetables, the kernel's part); the rest is file data, which Ranix
+ * charges only for in-memory files (tmpfs, ramfs, memfd, SysV shm: Linux's
+ * shmem, inside file). Read past the locks the walk takes, as
+ * vm_file_vma_count: the pids first, each task held while its space is read. */
+static void cg_mem_split(cgroup_t *cg, long *anon, long *pt, long *file)
+{
+	*anon = *pt = 0;
+	int n = task_count(), m = 0;
+	pid_t *pids = n > 0 ? kmalloc((size_t)n * sizeof *pids) : NULL;
+	if (pids) {
+		uint64_t f = spin_lock_irq(&sched_lock);
+		for (int i = 0; i < n; i++) {
+			process_t *q = task_peek_locked(i);
+			if (q && q->magic == PROC_MAGIC && q->state != PROC_DEAD && q->vm && q->pid == q->tgid) pids[m++] = (pid_t)q->pid;
+		}
+		spin_unlock_irq(&sched_lock, f);
+	}
+	uint64_t f = spin_lock_irq(&cg_lock);
+	long cur = cg->mem_cur;
+	spin_unlock_irq(&cg_lock, f);
+	for (int i = 0; i < m; i++) {
+		process_t *p = proc_get(pids[i]);
+		vm_space_t *vs = p ? p->vm : NULL;
+		if (vs) {
+			f = spin_lock_irq(&cg_lock);
+			int in = 0;
+			for (cgroup_t *c = vs->mem_cg; c && !in; c = c->parent) in = c == cg;
+			if (in) { *pt += vs->pt_charged; *anon += vs->mem_charged - vs->pt_charged; }
+			spin_unlock_irq(&cg_lock, f);
+		}
+		proc_put(p);
+	}
+	kfree(pids);
+	if (*anon < 0) *anon = 0;
+	*file = cur - *anon - *pt;
+	if (*file < 0) *file = 0;
+}
+
+static int cg_stat_line(char *b, const char *key, long v)
+{
+	int n = 0;
+	while (*key) b[n++] = *key++;
+	b[n++] = ' ';
+	n += cg_putlong(b + n, v);
+	b[n++] = '\n';
+	return n;
+}
+
+/* memory.stat in Linux's keys and order (the ones Ranix can say; the rest 0) */
+static int cg_mem_stat(cgroup_t *cg, char *b)
+{
+	long anon, pt, file;
+	cg_mem_split(cg, &anon, &pt, &file);
+	static const char *const zero[] = { "sec_pagetables", "percpu", "sock", "vmalloc" };
+	int n = 0;
+	n += cg_stat_line(b + n, "anon", anon);
+	n += cg_stat_line(b + n, "file", file);
+	n += cg_stat_line(b + n, "kernel", pt);
+	n += cg_stat_line(b + n, "kernel_stack", 0);
+	n += cg_stat_line(b + n, "pagetables", pt);
+	for (unsigned i = 0; i < sizeof zero / sizeof *zero; i++) n += cg_stat_line(b + n, zero[i], 0);
+	n += cg_stat_line(b + n, "shmem", file);
+	n += cg_stat_line(b + n, "file_mapped", 0);
+	n += cg_stat_line(b + n, "file_dirty", 0);
+	n += cg_stat_line(b + n, "file_writeback", 0);
+	n += cg_stat_line(b + n, "anon_thp", 0);
+	n += cg_stat_line(b + n, "inactive_anon", 0);
+	n += cg_stat_line(b + n, "active_anon", anon + file);   /* shmem lives on the anon lists, as Linux's */
+	n += cg_stat_line(b + n, "inactive_file", 0);
+	n += cg_stat_line(b + n, "active_file", 0);
+	n += cg_stat_line(b + n, "unevictable", 0);
+	n += cg_stat_line(b + n, "slab_reclaimable", 0);
+	n += cg_stat_line(b + n, "slab_unreclaimable", 0);
+	n += cg_stat_line(b + n, "slab", 0);
+	return n;
+}
+
+static ssize_t cg_stat_read(vfs_file_t *f, cgroup_t *cg, void *buf, size_t len)
+{
+	char tmp[768];
+	int n = cg_mem_stat(cg, tmp);
+	if (f->pos >= (off_t)n) return 0;
+	size_t avail = (size_t)(n - f->pos);
+	if (len > avail) len = avail;
+	if (copy_to_user(buf, tmp + f->pos, len) != 0) return -EFAULT;
+	f->pos += (off_t)len;
+	return (ssize_t)len;
+}
+
 static ssize_t cg_file_read(vfs_file_t *f, void *buf, size_t len)
 {
 	cg_priv_t *pr = f->inode->priv;
 	char tmp[96]; int n = 0;
 	if (pr->gen != pr->cg->gen) return -ENODEV;
+	if (pr->file == CG_MEM_STAT) return cg_stat_read(f, pr->cg, buf, len);
 	switch (pr->file) {
 	case CG_PIDS_MAX:
 		if (pr->cg->pids_max < 0) { tmp[n++]='m';tmp[n++]='a';tmp[n++]='x'; }
@@ -728,7 +821,7 @@ static vfs_inode_t *cg_file_inode(cgroup_t *cg, int file)
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
-	in->mode     = S_IFREG | (file == CG_PIDS_CURRENT || file == CG_CONTROLLERS ? 0444 : file == CG_KILL ? 0200 : 0644);
+	in->mode     = S_IFREG | (file == CG_PIDS_CURRENT || file == CG_CONTROLLERS || file == CG_MEM_STAT ? 0444 : file == CG_KILL ? 0200 : 0644);
 	in->nlink    = 1;
 	in->refcount = 1;
 	in->fops     = &cg_file_fops;
