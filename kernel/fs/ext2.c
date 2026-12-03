@@ -2538,15 +2538,28 @@ static int ext2_unlink(vfs_inode_t *dir, const char *name)
 	return r;
 }
 
-static int ext2_rename(vfs_inode_t *odir, const char *oname, vfs_inode_t *ndir, const char *nname)
+/* a moved directory's .. (the block's second entry) names its new parent */
+static void dir_set_dotdot(ext2_fs_t *fs, ext2_inode_priv_t *p, uint32_t parent)
+{
+	uint64_t phys = inode_map_block(fs, &p->raw, 0);
+	bc_ent_t *e = phys ? bget(fs, phys) : NULL;
+	if (!e) return;
+	uint32_t first = ((ext2_dirent_t *)e->buf)->rec_len;
+	if (first >= 8 && first + 8 <= fs->block_size) {
+		ext2_dirent_t *dd = (ext2_dirent_t *)(e->buf + first);
+		dd->inode = parent;
+		bdirty(fs, e);
+	}
+	bput(fs, e);
+}
+
+/* fs->lock held */
+static int ext2_rename_locked(vfs_inode_t *odir, const char *oname, vfs_inode_t *ndir, const char *nname)
 {
 	ext2_inode_priv_t *op = odir->priv, *np = ndir->priv;
 	ext2_fs_t *fs = op->fs;
 	int r = 0;
 	uint8_t ft = 0;
-	if (strlen(nname) > 255) return -ENAMETOOLONG;
-
-	mutex_lock(&fs->lock);
 	if (op->dead || np->dead) { r = -ENOENT; goto out; }
 	uint32_t ino = dir_find(fs, &op->raw, oname, &ft);
 	if (!ino) { r = -2; goto out; }
@@ -2588,18 +2601,7 @@ static int ext2_rename(vfs_inode_t *odir, const char *oname, vfs_inode_t *ndir, 
 	ino_write(fs, p);
 
 	if (isdir && op != np) {
-		/* .. is the block's second entry and now names the new parent */
-		uint64_t phys = inode_map_block(fs, &p->raw, 0);
-		bc_ent_t *e = phys ? bget(fs, phys) : NULL;
-		if (e) {
-			uint32_t first = ((ext2_dirent_t *)e->buf)->rec_len;
-			if (first >= 8 && first + 8 <= fs->block_size) {
-				ext2_dirent_t *dd = (ext2_dirent_t *)(e->buf + first);
-				dd->inode = np->ino;
-				bdirty(fs, e);
-			}
-			bput(fs, e);
-		}
+		dir_set_dotdot(fs, p, np->ino);
 		op->raw.i_links_count--;
 		np->raw.i_links_count++;
 		odir->nlink = op->raw.i_links_count;
@@ -2610,6 +2612,75 @@ static int ext2_rename(vfs_inode_t *odir, const char *oname, vfs_inode_t *ndir, 
 	odir->size = op->raw.i_size_lo;
 	ndir->size = np->raw.i_size_lo;
 out:
+	return r;
+}
+
+static int ext2_rename(vfs_inode_t *odir, const char *oname, vfs_inode_t *ndir, const char *nname)
+{
+	ext2_fs_t *fs = ((ext2_inode_priv_t *)odir->priv)->fs;
+	if (strlen(nname) > 255) return -ENAMETOOLONG;
+	mutex_lock(&fs->lock);
+	int r = ext2_rename_locked(odir, oname, ndir, nname);
+	mutex_unlock(&fs->lock);
+	return r;
+}
+
+/* RENAME_EXCHANGE: the two entries trade inodes in place, fs->lock held. A
+ * directory that changes parent gets its .. and both parents their link
+ * counts; neither may land under itself, nor a parent pass the link limit. */
+static int ext2_exchange_locked(vfs_inode_t *odir, const char *oname, vfs_inode_t *ndir, const char *nname)
+{
+	ext2_inode_priv_t *op = odir->priv, *np = ndir->priv;
+	ext2_fs_t *fs = op->fs;
+	if (op->dead || np->dead) return -ENOENT;
+	uint8_t ft1 = 0, ft2 = 0;
+	uint32_t i1 = dir_find(fs, &op->raw, oname, &ft1), i2 = dir_find(fs, &np->raw, nname, &ft2);
+	if (!i1 || !i2) return -ENOENT;
+	if (i1 == i2) return 0;
+	ext2_inode_priv_t *p1 = iget(fs, i1), *p2 = iget(fs, i2);
+	if (!p1 || !p2) return -EIO;
+	int d1 = S_ISDIR(p1->raw.i_mode), d2 = S_ISDIR(p2->raw.i_mode);
+	if (op != np) {
+		if ((d1 && dir_under(fs, np, i1)) || (d2 && dir_under(fs, op, i2))) return -EINVAL;
+		if ((d1 && !d2 && np->raw.i_links_count >= EXT2_LINK_MAX) ||
+		    (d2 && !d1 && op->raw.i_links_count >= EXT2_LINK_MAX)) return -EMLINK;
+	}
+	if (!ft1) ft1 = mode_ftype(p1->raw.i_mode);
+	if (!ft2) ft2 = mode_ftype(p2->raw.i_mode);
+	int r = dir_retarget(fs, &op->raw, oname, i2, ft2);
+	if (r) return r;
+	r = dir_retarget(fs, &np->raw, nname, i1, ft1);
+	if (r) { dir_retarget(fs, &op->raw, oname, i1, ft1); return r; }
+	if (op != np) {
+		if (d1) dir_set_dotdot(fs, p1, np->ino);
+		if (d2) dir_set_dotdot(fs, p2, op->ino);
+		op->raw.i_links_count = (uint16_t)(op->raw.i_links_count + d2 - d1);
+		np->raw.i_links_count = (uint16_t)(np->raw.i_links_count + d1 - d2);
+		odir->nlink = op->raw.i_links_count;
+		ndir->nlink = np->raw.i_links_count;
+	}
+	ino_stamp(fs, &op->raw, odir, 1);
+	ino_stamp(fs, &np->raw, ndir, 1);
+	ino_stamp(fs, &p1->raw, NULL, 0);
+	ino_stamp(fs, &p2->raw, NULL, 0);
+	ino_write(fs, p1);
+	ino_write(fs, p2);
+	ino_write(fs, op);
+	if (np != op) ino_write(fs, np);
+	odir->size = op->raw.i_size_lo;
+	ndir->size = np->raw.i_size_lo;
+	return 0;
+}
+
+static int ext2_rename2(vfs_inode_t *odir, const char *oname, vfs_inode_t *ndir, const char *nname, unsigned flags)
+{
+	ext2_fs_t *fs = ((ext2_inode_priv_t *)odir->priv)->fs;
+	if (strlen(nname) > 255) return -ENAMETOOLONG;
+	mutex_lock(&fs->lock);
+	int r;
+	if (flags & VFS_RENAME_EXCHANGE) r = ext2_exchange_locked(odir, oname, ndir, nname);
+	else if (dir_find(fs, &((ext2_inode_priv_t *)ndir->priv)->raw, nname, NULL)) r = -EEXIST;   /* NOREPLACE */
+	else r = ext2_rename_locked(odir, oname, ndir, nname);
 	mutex_unlock(&fs->lock);
 	return r;
 }
@@ -3002,6 +3073,7 @@ static vfs_iops_t ext2_iops = {
 	.statfs   = ext2_statfs,
 	.rename   = ext2_rename,
 	.link     = ext2_link,
+	.rename2  = ext2_rename2,
 	.symlink  = ext2_symlink,
 	.truncate = ext2_truncate,
 	.setattr  = ext2_setattr,

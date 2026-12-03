@@ -4131,9 +4131,119 @@ static int dentry_under(vfs_dentry_t *d, uint64_t ino, vfs_dentry_t *top)
 	return hit;
 }
 
+/* RENAME_EXCHANGE's names after the filesystem swapped them: each cached
+ * dentry takes the other's name and parent, tasks standing in either directory
+ * follow it, and inotify hears both moves. The two lists were detached before
+ * the swap (names_detach), under rename_dir_lock. */
+static void rename_exchange_commit(vfs_dentry_t *op, const char *on, vfs_dentry_t *a,
+                                   vfs_dentry_t *np, const char *nn, vfs_dentry_t *b)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	dentry_names_seq++;
+	struct { vfs_dentry_t *list, *to; const char *name; } mv[2] = { { a, np, nn }, { b, op, on } };
+	for (int k = 0; k < 2; k++) {
+		vfs_dentry_t *list = mv[k].list;
+		while (list) {
+			vfs_dentry_t *d = list;
+			list = d->next;
+			d->next = NULL;
+			int n = 0;
+			while (mv[k].name[n] && n < 254) n++;
+			memcpy(d->name, mv[k].name, n);
+			d->name[n] = '\0';
+			if (mv[k].to && !vfs_dentry_is_volatile(mv[k].to)) dentry_link(mv[k].to, d);
+			else { dentry_retire(d); dentry_count--; }
+		}
+	}
+	names_settle_locked(op, on, NULL, 0);
+	names_settle_locked(np, nn, NULL, 0);
+	spin_unlock_irq(&vfs_lock, f);
+}
+
+static void rename_exchange_notify(const char *old_path, const char *new_path, int odir, int ndir,
+                                   const char *old_dir, const char *on, const char *new_dir, const char *nn)
+{
+	/* the tasks in either directory go with it: through a name neither has */
+	if (odir || ndir) {
+		char *mark = kmalloc(PATH_MAX);
+		if (mark) {
+			size_t l = strlen(old_path);
+			if (l + 8 < PATH_MAX) {
+				memcpy(mark, old_path, l);
+				memcpy(mark + l, "/\x01xchg", 7);
+				mark[l + 7] = '\0';
+				vfs_dentry_t *root = fs_root_of(task_current());
+				if (odir) fs_rename_cwds(root, old_path, mark);
+				if (ndir) fs_rename_cwds(root, new_path, old_path);
+				if (odir) fs_rename_cwds(root, mark, new_path);
+			}
+			kfree(mark);
+		}
+	}
+	if (vfs_inotify_hook && vfs_inotify_users) {
+		vfs_inotify_cookie = __atomic_add_fetch(&vfs_inotify_cookie, 1, __ATOMIC_RELAXED) ?: 1;
+		vfs_inotify_hook(old_dir, 0x00000040 | (odir ? IN_ISDIR : 0), on);
+		vfs_inotify_hook(new_dir, 0x00000080 | (odir ? IN_ISDIR : 0), nn);
+		vfs_inotify_cookie = __atomic_add_fetch(&vfs_inotify_cookie, 1, __ATOMIC_RELAXED) ?: 1;
+		vfs_inotify_hook(new_dir, 0x00000040 | (ndir ? IN_ISDIR : 0), nn);
+		vfs_inotify_hook(old_dir, 0x00000080 | (ndir ? IN_ISDIR : 0), on);
+	}
+}
+
+/* A rename the filesystem made: tasks in a moved directory follow it, inotify
+ * hears the move, the target's cached name goes and the moved dentry takes it. */
+static void rename_commit(const char *old_path, const char *new_path, int moving_dir,
+                          const char *old_dir, const char *old_name, const char *new_dir,
+                          const char *new_name, vfs_dentry_t *old_parent, vfs_dentry_t *new_parent,
+                          int same_dir, vfs_dentry_t *tdetached)
+{
+	if (moving_dir) fs_rename_cwds(fs_root_of(task_current()), old_path, new_path);
+	if (vfs_inotify_hook && vfs_inotify_users) {
+		uint32_t isdir = moving_dir ? IN_ISDIR : 0;
+		vfs_inotify_cookie = __atomic_add_fetch(&vfs_inotify_cookie, 1, __ATOMIC_RELAXED) ?: 1;
+		vfs_inotify_hook(old_dir, 0x00000040 /*IN_MOVED_FROM*/ | isdir, old_name);
+		vfs_inotify_hook(new_dir, 0x00000080 /*IN_MOVED_TO*/   | isdir, new_name);
+		/* MOVE_SELF's name is where it went: watches on and under it follow */
+		vfs_inotify_hook(old_path, IN_MOVE_SELF, new_path);
+	}
+	{
+		uint64_t f = spin_lock_irq(&vfs_lock);
+		/* the target's name goes and the moved dentry takes it in one hold of
+		 * the lock: in between, a walk could cache the new name a second time */
+		names_settle_locked(new_parent, new_name, tdetached, 1);
+		dentry_names_seq++;
+		/* detach the moved dentry from its old parent's child list (a volatile
+		 * parent keeps none, and the slot may hold the new parent by now) */
+		vfs_dentry_t **pp = old_parent ? &old_parent->child : NULL;
+		while (pp && *pp && strcmp((*pp)->name, old_name) != 0) pp = &(*pp)->next;
+		vfs_dentry_t *d = pp ? *pp : NULL;
+		if (d) {
+			int nlen = 0;
+			while (new_name[nlen] && nlen < 254) nlen++;
+			memcpy(d->name, new_name, nlen);
+			d->name[nlen] = '\0';
+			if (!same_dir) {
+				dentry_unlink(d);
+				dentry_link(new_parent, d);
+			}
+		}
+		spin_unlock_irq(&vfs_lock, f);
+	}
+}
+
 int vfs_rename(const char *old_path, const char *new_path)
 {
+	return vfs_rename_flags(old_path, new_path, 0);
+}
+
+/* rename, and renameat2's NOREPLACE and EXCHANGE: those two are done by the
+ * filesystem in one step under its own lock (rename2), so no other task sees a
+ * moment with one name missing or the target made in between; a filesystem
+ * without it refuses them (EINVAL), as Linux. */
+int vfs_rename_flags(const char *old_path, const char *new_path, unsigned flags)
+{
 	int dir_locked = 0;
+	int xchg = (flags & VFS_RENAME_EXCHANGE) != 0;
 	const char *old_name, *new_name;
 	char *old_dir = vfs_parent_alloc(old_path, &old_name);
 	char *new_dir = vfs_parent_alloc(new_path, &new_name);
@@ -4152,10 +4262,15 @@ int vfs_rename(const char *old_path, const char *new_path)
 	/* the target must be of the same kind, as Linux: a file over a directory is
 	 * EISDIR, a directory over a file ENOTDIR (LTP rename05, rename07: the
 	 * filesystem replaced it). Two names of one file: nothing to do. */
-	if (old_ok && vfs_lstat(new_path, &tst) == 0) {
+	int new_ok = old_ok && vfs_lstat(new_path, &tst) == 0;
+	int target_dir = new_ok && S_ISDIR(tst.mode);
+	if (xchg && old_ok && !new_ok) { ret = -ENOENT; goto out; }   /* both names must be there */
+	if (new_ok) {
 		if (tst.sdev && tst.ino == mst.ino && tst.sdev == mst.sdev) { ret = 0; goto out; }   /* sdev 0: unknown */
-		if (moving_dir && !S_ISDIR(tst.mode)) { ret = -ENOTDIR; goto out; }
-		if (!moving_dir && S_ISDIR(tst.mode)) { ret = -EISDIR; goto out; }
+		if ((flags & VFS_RENAME_NOREPLACE)) { ret = -EEXIST; goto out; }
+		/* an exchange swaps any two kinds; a rename keeps the kind */
+		if (!xchg && moving_dir && !S_ISDIR(tst.mode)) { ret = -ENOTDIR; goto out; }
+		if (!xchg && !moving_dir && S_ISDIR(tst.mode)) { ret = -EISDIR; goto out; }
 	}
 
 	vfs_dentry_t *old_parent = vfs_dentry_resolve(old_dir);
@@ -4182,6 +4297,12 @@ int vfs_rename(const char *old_path, const char *new_path)
 	size_t ol = strlen(old_path);
 	if (strncmp(old_path, new_path, ol) == 0 && new_path[ol] == '/') { ret = -EINVAL; goto out; }
 	if (moving_dir && !same_dir && dentry_under(new_parent, mst.ino, old_mnt)) { ret = -EINVAL; goto out; }
+	if (xchg) {   /* the target moves too: not under itself either */
+		size_t nl = strlen(new_path);
+		if (strncmp(new_path, old_path, nl) == 0 && old_path[nl] == '/') { ret = -EINVAL; goto out; }
+		if (target_dir && !same_dir && dentry_under(old_parent, tst.ino, old_mnt)) { ret = -EINVAL; goto out; }
+		if (dentry_child_pinned(old_parent, old_name)) { ret = -EBUSY; goto out; }
+	}
 	if (dentry_child_pinned(new_parent, new_name)) { ret = -EBUSY; goto out; }
 	if (old_in->iops && new_in->iops &&
 	    (sticky_denied(old_in, old_name) || sticky_denied(new_in, new_name))) {
@@ -4189,45 +4310,33 @@ int vfs_rename(const char *old_path, const char *new_path)
 	}
 
 	if (!old_in->iops || !old_in->iops->rename) { ret = -ENOSYS; goto out; }
+	if (flags && !old_in->iops->rename2) { ret = -EINVAL; goto out; }
+
+	if (xchg) {
+		vfs_dentry_t *a = names_detach(old_parent, old_name);
+		vfs_dentry_t *b = names_detach(new_parent, new_name);
+		ret = dir_dead(new_in) || dir_dead(old_in) ? -ENOENT
+		    : old_in->iops->rename2(old_in, old_name, new_in, new_name, flags);
+		if (ret) {
+			names_settle(new_parent, new_name, b, 0);
+			names_settle(old_parent, old_name, a, 0);
+			goto out;
+		}
+		rename_exchange_commit(old_vol ? NULL : old_parent, old_name, a, new_parent, new_name, b);
+		rename_exchange_notify(old_path, new_path, moving_dir, target_dir, old_dir, old_name, new_dir, new_name);
+		goto out;
+	}
 
 	/* an overwritten target's inode may be freed inside the rename: its name
 	 * leaves the cache first (names_detach) */
 	vfs_dentry_t *tdetached = names_detach(new_parent, new_name);
-	ret = dir_dead(new_in) ? -ENOENT : old_in->iops->rename(old_in, old_name, new_in, new_name);
+	ret = dir_dead(new_in) ? -ENOENT
+	    : flags ? old_in->iops->rename2(old_in, old_name, new_in, new_name, flags)
+	    : old_in->iops->rename(old_in, old_name, new_in, new_name);
 	if (ret) names_settle(new_parent, new_name, tdetached, 0);
 	else rename_test_pause();
-	if (ret == 0 && moving_dir) fs_rename_cwds(fs_root_of(task_current()), old_path, new_path);
-	if (ret == 0 && vfs_inotify_hook && vfs_inotify_users) {
-		uint32_t isdir = moving_dir ? IN_ISDIR : 0;
-		vfs_inotify_cookie = __atomic_add_fetch(&vfs_inotify_cookie, 1, __ATOMIC_RELAXED) ?: 1;
-		vfs_inotify_hook(old_dir, 0x00000040 /*IN_MOVED_FROM*/ | isdir, old_name);
-		vfs_inotify_hook(new_dir, 0x00000080 /*IN_MOVED_TO*/   | isdir, new_name);
-		/* MOVE_SELF's name is where it went: watches on and under it follow */
-		vfs_inotify_hook(old_path, IN_MOVE_SELF, new_path);
-	}
-	if (ret == 0) {
-		uint64_t f = spin_lock_irq(&vfs_lock);
-		/* the target's name goes and the moved dentry takes it in one hold of
-		 * the lock: in between, a walk could cache the new name a second time */
-		names_settle_locked(new_parent, new_name, tdetached, 1);
-		dentry_names_seq++;
-		/* detach the moved dentry from its old parent's child list (a volatile
-		 * parent keeps none, and the slot may hold the new parent by now) */
-		vfs_dentry_t **pp = old_vol ? NULL : &old_parent->child;
-		while (pp && *pp && strcmp((*pp)->name, old_name) != 0) pp = &(*pp)->next;
-		vfs_dentry_t *d = pp ? *pp : NULL;
-		if (d) {
-			int nlen = 0;
-			while (new_name[nlen] && nlen < 254) nlen++;
-			memcpy(d->name, new_name, nlen);
-			d->name[nlen] = '\0';
-			if (!same_dir) {
-				dentry_unlink(d);
-				dentry_link(new_parent, d);
-			}
-		}
-		spin_unlock_irq(&vfs_lock, f);
-	}
+	if (ret == 0) rename_commit(old_path, new_path, moving_dir, old_dir, old_name, new_dir, new_name,
+	                            old_vol ? NULL : old_parent, new_parent, same_dir, tdetached);
 out:
 	if (dir_locked) mutex_unlock(&rename_dir_lock);
 	put_walked(old_in);

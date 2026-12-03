@@ -833,6 +833,8 @@ check "c-proctask"         "OK"                 "$(timeout 30 /bin/test_proctask
 check "c-threadself"       "OK"                 "$(timeout 30 /bin/test_threadself 2>&1 | tail -1)"
 check "c-tgkillsrch"       "OK"                 "$(timeout 30 /bin/test_tgkillsrch 2>&1 | tail -1)"
 check "c-renameflags"      "OK"                 "$(timeout 30 /bin/test_renameflags 2>&1 | tail -1)"
+check "c-renamexchg-tmp"   "OK"                 "$(timeout 60 /bin/test_renamexchg /tmp 2>&1 | tail -1)"
+check "c-renamexchg-ext2"  "OK"                 "$(timeout 60 /bin/test_renamexchg /mnt 2>&1 | tail -1)"
 check "c-hugememinfo"      "OK"                 "$(timeout 30 /bin/test_hugememinfo 2>&1 | tail -1)"
 check "c-hugetlbfsmnt"     "OK"                 "$(timeout 30 /bin/test_hugetlbfsmnt 2>&1 | tail -1)"
 check "c-chownsgid"        "OK"                 "$(timeout 30 /bin/test_chownsgid 2>&1 | tail -1)"

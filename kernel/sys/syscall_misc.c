@@ -1362,42 +1362,18 @@ static long sys_renameat2(int odfd, const char *op, int ndfd, const char *np, un
 	if (flags & RENAME_WHITEOUT) return -EOPNOTSUPP;   /* no overlay whiteouts */
 	if (!flags) return sys_renameat(odfd, op, ndfd, np);
 
+	/* NOREPLACE and EXCHANGE are one step in the filesystem (vfs_rename_flags):
+	 * the exchange was three renames through a temporary name, so a crash or
+	 * another task could see one name gone, and every error read ENOENT */
 	char *ko = kmalloc(PATH_MAX);
 	char *kn = kmalloc(PATH_MAX);
-	char *tmp = kmalloc(PATH_MAX);
 	long ret;
 	int r;
-	vfs_stat_t st = {0}, sst = {0};
-	int dst_exists;
-	if (!ko || !kn || !tmp) { ret = -12; goto out; }
-
-	if ((r = resolve_path(ko, odfd, op)) || (r = resolve_path(kn, ndfd, np))) {
-		ret = r; goto out;
-	}
-
-	dst_exists = (vfs_stat(kn, &st) == 0);
-
-	if (flags & RENAME_NOREPLACE) {
-		if (dst_exists) ret = -17;                  /* EEXIST */
-		else            ret = vfs_rename(ko, kn);
-		goto out;
-	}
-
-	/* RENAME_EXCHANGE: both must exist; swap via a temporary name. Not a single
-	 * atomic step (no fs primitive), but the data of neither side is lost. */
-	if (vfs_stat(ko, &sst) != 0 || !dst_exists) { ret = -2; goto out; }
-
-	int tn = 0;
-	for (const char *c = kn; *c && tn < PATH_MAX - 16; c++) tmp[tn++] = *c;
-	for (const char *c = ".rx-exch~"; *c; c++) tmp[tn++] = *c;
-	tmp[tn] = '\0';
-
-	if (vfs_rename(kn, tmp) != 0)      { ret = -2; goto out; }
-	if (vfs_rename(ko, kn) != 0)       { vfs_rename(tmp, kn); ret = -2; goto out; }
-	if (vfs_rename(tmp, ko) != 0)      { ret = -2; goto out; }
-	ret = 0;
-out:
-	kfree(ko); kfree(kn); kfree(tmp);
+	if (!ko || !kn) ret = -ENOMEM;
+	else if ((r = resolve_path(ko, odfd, op)) || (r = resolve_path(kn, ndfd, np))) ret = r;
+	else ret = vfs_rename_flags(ko, kn, (flags & RENAME_EXCHANGE) ? VFS_RENAME_EXCHANGE : VFS_RENAME_NOREPLACE);
+	kfree(ko);
+	kfree(kn);
 	return ret;
 }
 

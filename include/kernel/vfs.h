@@ -160,6 +160,11 @@ typedef struct {
     int               (*stat)(struct vfs_inode *inode, vfs_stat_t *out);
     int               (*rename)(struct vfs_inode *old_dir, const char *old_name,
                                 struct vfs_inode *new_dir, const char *new_name);
+    /* renameat2's flags, done in one step under the filesystem's own lock:
+     * VFS_RENAME_NOREPLACE (EEXIST if the new name is there) or
+     * VFS_RENAME_EXCHANGE (the two names swap). None: those flags are EINVAL. */
+    int               (*rename2)(struct vfs_inode *old_dir, const char *old_name,
+                                 struct vfs_inode *new_dir, const char *new_name, unsigned flags);
     int               (*readlink)(struct vfs_inode *inode, char *buf, size_t bufsize);
     int               (*symlink)(struct vfs_inode *dir, const char *name, const char *target);
     int               (*truncate)(struct vfs_inode *inode, off_t len);
@@ -525,6 +530,9 @@ int        vfs_lstat(const char *path, vfs_stat_t *out);
 uint32_t vfs_path_sdev(const char *path);   /* st_dev minor of the filesystem path is on */
 int        vfs_readdir(const char *path, uint32_t idx, vfs_dirent_t *out);
 int        vfs_rename(const char *old_path, const char *new_path);
+#define VFS_RENAME_NOREPLACE 1   /* renameat2's RENAME_NOREPLACE */
+#define VFS_RENAME_EXCHANGE  2   /* renameat2's RENAME_EXCHANGE */
+int vfs_rename_flags(const char *old_path, const char *new_path, unsigned flags);
 int        vfs_chmod(const char *path, mode_t mode);
 int        vfs_chown(const char *path, uid_t uid, gid_t gid);
 int        vfs_lchown(const char *path, uid_t uid, gid_t gid);

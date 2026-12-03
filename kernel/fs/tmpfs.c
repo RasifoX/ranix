@@ -475,7 +475,33 @@ DIR_LOCKED(tmpfs_mknod, (vfs_inode_t *d, const char *n, mode_t m, dev_t v), (d, 
 DIR_LOCKED(tmpfs_mkdir, (vfs_inode_t *d, const char *n, mode_t m), (d, n, m))
 DIR_LOCKED(tmpfs_unlink, (vfs_inode_t *d, const char *n), (d, n))
 DIR_LOCKED(tmpfs_readdir, (vfs_inode_t *d, uint32_t i, vfs_dirent_t *o), (d, i, o))
+/* renameat2's flags under dir_lock: NOREPLACE finds no target before it moves;
+ * EXCHANGE trades the two entries' inodes, a directory that changes parent
+ * moving one link from parent to parent (the parent counts its subdirs). */
+static int tmpfs_rename2_locked(vfs_inode_t *od, const char *on, vfs_inode_t *nd, const char *nn, unsigned flags)
+{
+	tmpfs_dir_t *a = od->priv, *b = nd->priv;
+	if (!a || !b) return -ENOENT;
+	tmpfs_entry_t *e1 = NULL, *e2 = NULL;
+	for (tmpfs_entry_t *e = a->entries; e; e = e->next) if (!strcmp(e->name, on)) { e1 = e; break; }
+	for (tmpfs_entry_t *e = b->entries; e; e = e->next) if (!strcmp(e->name, nn)) { e2 = e; break; }
+	if (!e1) return -ENOENT;
+	if (!(flags & VFS_RENAME_EXCHANGE)) return e2 ? -EEXIST : tmpfs_rename_locked(od, on, nd, nn);
+	if (!e2) return -ENOENT;
+	if (e1 == e2) return 0;
+	vfs_inode_t *i1 = e1->inode, *i2 = e2->inode;
+	e1->inode = i2;
+	e2->inode = i1;
+	if (od != nd) {
+		int d1 = S_ISDIR(i1->mode), d2 = S_ISDIR(i2->mode);
+		od->nlink = (uint32_t)((int)od->nlink + d2 - d1);
+		nd->nlink = (uint32_t)((int)nd->nlink + d1 - d2);
+	}
+	return 0;
+}
+
 DIR_LOCKED(tmpfs_rename, (vfs_inode_t *od, const char *on, vfs_inode_t *nd, const char *nn), (od, on, nd, nn))
+DIR_LOCKED(tmpfs_rename2, (vfs_inode_t *od, const char *on, vfs_inode_t *nd, const char *nn, unsigned fl), (od, on, nd, nn, fl))
 DIR_LOCKED(tmpfs_symlink, (vfs_inode_t *d, const char *n, const char *t), (d, n, t))
 DIR_LOCKED(tmpfs_link, (vfs_inode_t *d, const char *n, vfs_inode_t *t), (d, n, t))
 DIR_LOCKED(tmpfs_tmpfile, (vfs_inode_t *d, mode_t m, vfs_inode_t **o), (d, m, o))
@@ -488,6 +514,7 @@ static vfs_iops_t tmpfs_iops = {
 	.unlink   = tmpfs_unlink,
 	.readdir  = tmpfs_readdir,
 	.rename   = tmpfs_rename,
+	.rename2  = tmpfs_rename2,
 	.stat     = tmpfs_stat,
 	.readlink = tmpfs_readlink,
 	.symlink  = tmpfs_symlink,
