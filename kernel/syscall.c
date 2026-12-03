@@ -53,6 +53,7 @@
 #include <kernel/config.h>
 #include <kernel/time.h>
 #include <kernel/fs/ramfs.h>
+#include <kernel/fs/pagefile.h>   /* pagefile_alloc_bytes: a SysV segment's touched pages (sys/syscall_ipc.c) */
 #include <kernel/errno.h>
 #include <kernel/net/bpf.h>   /* struct sock_fprog_abi: seccomp */
 #include <kernel/mm/filecopy.h>

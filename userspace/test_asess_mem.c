@@ -194,6 +194,18 @@ static void give_back(void)
 
 /* ── limits ───────────────────────────────────────────────── */
 
+static int shm_ids[8];
+
+static void eat_shm(void)
+{
+	for (int i = 0; i < 8; i++) {
+		char *m = shmat(shm_ids[i], NULL, 0);
+		if (m == (void *)-1) _exit(8);
+		touch(m, 8 * MIB);
+	}
+	_exit(9);   /* not reached: the fault past the limit is refused */
+}
+
 static void eat_anon(void)
 {
 	long len = 4 * LIMIT;
@@ -259,14 +271,19 @@ static void limits(void)
 	unlink("/tmp/f");
 	CHECK(used() <= base + SLACK, "unlink gives back");
 
-	int ids[8], nseg = 0;
+	/* a segment's pages come when touched, as Linux's: shmget costs nothing,
+	 * and touching them past the budget is refused (it was charged at shmget) */
+	int nseg = 0;
 	while (nseg < 8) {
-		ids[nseg] = shmget(IPC_PRIVATE, 8 * MIB, IPC_CREAT | 0600);
-		if (ids[nseg] < 0) { CHECK(errno == ENOMEM, "shmget past the limit"); break; }
+		shm_ids[nseg] = shmget(IPC_PRIVATE, 8 * MIB, IPC_CREAT | 0600);
+		CHECK(shm_ids[nseg] >= 0, "shmget costs nothing until touched");
+		if (shm_ids[nseg] < 0) break;
 		nseg++;
 	}
-	CHECK(nseg >= 2 && nseg < 8, "shm stops at the limit");
-	for (int i = 0; i < nseg; i++) CHECK(shmctl(ids[i], IPC_RMID, NULL) == 0, "shm rmid");
+	CHECK(used() <= base + SLACK, "untouched segments cost nothing");
+	st = in_child(eat_shm);
+	CHECK(WIFSIGNALED(st), "touching shm stops at the limit");
+	for (int i = 0; i < nseg; i++) CHECK(shmctl(shm_ids[i], IPC_RMID, NULL) == 0, "shm rmid");
 	CHECK(used() <= base + SLACK, "IPC_RMID gives back");
 
 	/* survive the attach of a segment by an exiting process */

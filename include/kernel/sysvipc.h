@@ -75,5 +75,6 @@ int sysvipc_row(int kind, int idx, sysvipc_row_t *r);
 /* /proc/sys/kernel/<name>: shmmax shmmni shmall msgmax msgmnb msgmni, and sem's four */
 uint64_t sysvipc_limit(const char *name);
 int      sysvipc_set_msgmni(uint64_t v);   /* /proc/sys/kernel/msgmni written */
+int      sysvipc_set_shm(const char *name, uint64_t v);   /* kernel.shmmax or kernel.shmall written */
 
 #endif

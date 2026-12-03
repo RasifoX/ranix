@@ -485,30 +485,49 @@ static long mmap_file_pages(const mmap_file_t *m)
 	return r < 0 ? r : (long)va;
 }
 
+/* An in-memory file with no name, len bytes of zeros whose pages come on first
+ * touch: shared anonymous memory and SysV segments (Linux: shmem files). The
+ * caller holds the one reference returned; each mapping takes its own. */
+static vfs_file_t *shmem_file_new(size_t len)
+{
+	vfs_inode_t *in = ramfs_create_anon();
+	if (!in) return NULL;
+	vfs_file_t *f = in->iops->truncate(in, (off_t)len) < 0 ? NULL : kmalloc(sizeof(*f));
+	if (!f) { in->iops->evict(in); return NULL; }
+	memset(f, 0, sizeof(*f));
+	f->inode    = in;
+	f->flags    = O_RDWR;
+	f->refcount = 1;
+	atomic_fetch_add32((volatile uint32_t *)&in->open_refs, 1);
+	return f;
+}
+
+/* Map such a file shared at va (picked and cleared by the caller); read-only
+ * stays so (mprotect cannot add PROT_WRITE, as Linux without VM_MAYWRITE). */
+static long shmem_file_map(process_t *p, uint64_t va, size_t len, int prot, int rdonly, vfs_file_t *f)
+{
+	uint32_t vmflags = VM_USER | (prot & PROT_READ ? VM_READ : 0) | (prot & PROT_WRITE ? VM_WRITE : 0) |
+	                   (prot & PROT_EXEC ? VM_EXEC : 0);
+	mmap_file_t m = { .p = p, .f = f, .va = va, .off = 0, .len = len, .prot = prot,
+	                  .flags = MAP_SHARED, .ro_shared = rdonly, .vmflags = vmflags };
+	return mmap_file_pages(&m);
+}
+
 /* Shared anonymous memory is a file with no name, as Linux's shmem_zero_setup:
  * its pages come on first touch (fault_file), and they are the file's, so a
  * fork child, and a mremap that moves the mapping, share every page, touched
  * before the fork or after. Ranix allocated the whole size at mmap time (a
  * shared 1 GB cost 1 GB at once; mincore showed untouched pages in memory,
  * MLOCK_ONFAULT counted them: LTP mlock201), and mremap made a private copy.
- * The file is a memfd's kind (ramfs_create_anon, memfd marked: core dumps file
- * it as anonymous shared, as Linux a shmem file without links); the mapping
- * holds it, and it goes with the last mapping. */
+ * The file is marked a memfd's kind: core dumps file it as anonymous shared, as
+ * Linux a shmem file without links. It goes with the last mapping. */
 static long mmap_shared_anon(process_t *p, uint64_t va, size_t len, int prot, int flags, uint32_t vmflags)
 {
-	vfs_inode_t *in = ramfs_create_anon();
-	if (!in) return -ENOMEM;
-	in->memfd = 1;
-	vfs_file_t *f = in->iops->truncate(in, (off_t)len) < 0 ? NULL : kmalloc(sizeof(*f));
-	if (!f) { in->iops->evict(in); return -ENOMEM; }
-	memset(f, 0, sizeof(*f));
-	f->inode    = in;
-	f->flags    = O_RDWR;
-	f->refcount = 1;
-	atomic_fetch_add32((volatile uint32_t *)&in->open_refs, 1);
-	mmap_file_t m = { .p = p, .f = f, .va = va, .off = 0, .len = len, .prot = prot,
-	                  .flags = flags, .vmflags = vmflags };
-	long r = mmap_file_pages(&m);
+	(void)flags; (void)vmflags;
+	vfs_file_t *f = shmem_file_new(len);
+	if (!f) return -ENOMEM;
+	f->inode->memfd = 1;
+	long r = shmem_file_map(p, va, len, prot, 0, f);
 	fput(f);   /* the mapping's reference keeps it */
 	return r;
 }

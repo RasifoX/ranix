@@ -792,9 +792,12 @@ void vm_unmap_file_beyond(vfs_inode_t *in, uint64_t len)
 	kfree(pids);
 }
 
-/* Whether any address space maps inode shared and writable (F_SEAL_WRITE says
- * EBUSY then, as Linux's mapping_writably_mapped). */
-int vm_file_shared_writable(vfs_inode_t *in)
+/* The mappings of inode in across every address space (one per process, its
+ * threads share it): only the shared writable ones if writable, and counting
+ * stops at stop_at when that is not 0. Takes the scheduler and each space's
+ * fault lock in turn: call it holding no lock. A SysV segment's attach count
+ * (shm_nattch) is this, as Linux counts a VMA per attachment. */
+int vm_file_vma_count(vfs_inode_t *in, int writable, int stop_at)
 {
 	int n = task_count(), found = 0;
 	pid_t *pids = n > 0 ? kmalloc((size_t)n * sizeof *pids) : NULL;
@@ -806,13 +809,14 @@ int vm_file_shared_writable(vfs_inode_t *in)
 		if (q && q->magic == PROC_MAGIC && q->state != PROC_DEAD && q->vm && q->pid == q->tgid) pids[m++] = (pid_t)q->pid;
 	}
 	spin_unlock_irq(&sched_lock, f);
-	for (int i = 0; i < m && !found; i++) {
+	for (int i = 0; i < m && (!stop_at || found < stop_at); i++) {
 		process_t *p = proc_get(pids[i]);
 		vm_space_t *vs = p ? p->vm : NULL;
 		if (vs) {
 			uint64_t lf = spin_lock_irq(&vs->fault_lock);
-			for (vma_t *v = vs->vmas; v && !found; v = v->next)
-				found = v->file && v->file->inode == in && (v->flags & VMA_SHARED) && (v->flags & VMA_WRITE);
+			for (vma_t *v = vs->vmas; v && (!stop_at || found < stop_at); v = v->next)
+				found += v->file && v->file->inode == in &&
+				         (!writable || ((v->flags & VMA_SHARED) && (v->flags & VMA_WRITE)));
 			spin_unlock_irq(&vs->fault_lock, lf);
 		}
 		proc_put(p);
@@ -820,3 +824,7 @@ int vm_file_shared_writable(vfs_inode_t *in)
 	kfree(pids);
 	return found;
 }
+
+/* Whether any address space maps inode shared and writable (F_SEAL_WRITE says
+ * EBUSY then, as Linux's mapping_writably_mapped). */
+int vm_file_shared_writable(vfs_inode_t *in) { return vm_file_vma_count(in, 1, 1) > 0; }

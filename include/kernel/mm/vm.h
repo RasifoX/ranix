@@ -89,6 +89,7 @@ void        vm_unmap_range(vm_space_t *vs, uint64_t lo, uint64_t hi);
 struct vfs_inode;
 void        vm_unmap_file_beyond(struct vfs_inode *in, uint64_t len);   /* truncate: drop mapped pages past the new end */
 int         vm_file_shared_writable(struct vfs_inode *in);            /* a writable shared mapping exists */
+int         vm_file_vma_count(struct vfs_inode *in, int writable, int stop_at); /* mappings of in (shared and writable only, if asked), counting to stop_at (0: all) */
 uint64_t    vm_skip_empty(vm_space_t *vs, uint64_t vaddr);
 uint64_t    vm_skip_empty(vm_space_t *vs, uint64_t vaddr);   /* next VA whose page table exists */
 void        vm_activate(void);

@@ -275,6 +275,7 @@ typedef struct vfs_inode {
     uint32_t     priv_static; /* 1: priv borrows static/caller-owned data — do not kfree it */
     uint32_t     seals;     /* memfd: F_SEAL_* (fcntl F_ADD_SEALS); 0 elsewhere */
     uint8_t      memfd;     /* made by memfd_create: sealable */
+    uint8_t      sysv_shm;  /* a SysV shared memory segment's file: shmdt detaches its mappings */
     uint32_t     swapfile;  /* an active swap area (Linux S_SWAPFILE): swap writes its blocks
                              * itself, so writes, truncate and fallocate get ETXTBSY */
     uint32_t     exec_files; /* running images read from it as they are touched (kernel/elf.c,

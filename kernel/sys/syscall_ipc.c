@@ -32,11 +32,9 @@ typedef int32_t key_t;
 typedef struct {
     key_t    key;
     size_t   size;
-    void    *kaddr;   /* kernel virtual address of the shared buffer */
-    int      refs;    /* number of active shmat attachments */
+    vfs_file_t *file; /* its pages: an unnamed in-memory file, mapped at each shmat */
     int      valid;
     ipc_namespace_t *ipc_ns;  /* owning IPC namespace */
-    void    *cg;      /* cgroup paying for it */
     uid_t    uid;     /* owner; these objects are reachable by any task in the */
     gid_t    gid;     /* namespace that guesses a small id, so they need these */
     int      mode;
@@ -49,7 +47,15 @@ typedef struct {
 
 static shm_seg_t shm_segs[SHM_MAX];
 static spinlock_t shm_lock = SPINLOCK_INIT;
-static int shm_next_id = 1;
+
+/* kernel.shmmax and kernel.shmall, Linux's defaults (SHMMAX, SHMALL: ULONG_MAX
+ * less 2^24, no limit in practice). A segment was one contiguous buddy block,
+ * 32 MB at most: a 4K screen's image (X's MIT-SHM) did not fit. */
+static unsigned long shm_ctlmax = ~0UL - (1UL << 24);
+static unsigned long shm_ctlall = ~0UL - (1UL << 24);
+
+static vfs_file_t *shmem_file_new(size_t len);                                                      /* syscall_mm.c */
+static long shmem_file_map(process_t *p, uint64_t va, size_t len, int prot, int rdonly, vfs_file_t *f); /* syscall_mm.c */
 
 /* The caller's right to a SysV object. want: 4 read, 2 write. */
 static int ipc_may(uid_t uid, gid_t gid, int mode, int want)
@@ -126,24 +132,19 @@ static long sys_shmget(key_t key, size_t size, int shmflg)
             held += shm_segs[i].valid && shm_segs[i].ipc_ns == current_ipc();
         if (held >= SHM_NS_MAX) { spin_unlock_irq(&shm_lock, f); return -ENOSPC; }
     }
-    if (size == 0) { spin_unlock_irq(&shm_lock, f); return -EINVAL; }   /* SHMMIN is 1 */
+    /* SHMMIN is 1; past shmmax EINVAL, past shmall's pages in all ENOSPC (Linux newseg) */
+    if (size == 0 || size > shm_ctlmax) { spin_unlock_irq(&shm_lock, f); return -EINVAL; }
     size_t segsz = size;
-    /* one contiguous buddy block; rounding and the order loop below must not wrap */
-    if (size > ((size_t)PAGE_SIZE << (BUDDY_MAX_ORDER - 1))) {
-        spin_unlock_irq(&shm_lock, f);
-        return -EINVAL;
-    }
+    if (size > ~(size_t)0 - PAGE_SIZE) { spin_unlock_irq(&shm_lock, f); return -ENOSPC; }
     size = (size + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1);
-
-    int order = 0;
-    size_t pages = size / PAGE_SIZE;
-    while ((size_t)(1 << order) < pages) order++;
-    void *cg = NULL;
-    long block = PAGE_SIZE << order;
-    if (cgroup_charge_file(&cg, 0, block) != 0) { spin_unlock_irq(&shm_lock, f); return -ENOMEM; }
-    void *phys = buddy_alloc(order);
-    if (!phys) { cgroup_file_release(cg, block); spin_unlock_irq(&shm_lock, f); return -ENOMEM; }
-    memset((void *)PHYS_TO_VIRT(phys), 0, (size_t)PAGE_SIZE << order);   /* the last owner's bytes */
+    unsigned long tot = 0;
+    for (int i = 0; i < SHM_MAX; i++)
+        if (shm_segs[i].valid && shm_segs[i].ipc_ns == current_ipc()) tot += shm_segs[i].size / PAGE_SIZE;
+    if (tot + size / PAGE_SIZE < tot || tot + size / PAGE_SIZE > shm_ctlall) { spin_unlock_irq(&shm_lock, f); return -ENOSPC; }
+    /* its pages come when touched, charged then (the pagefile does) */
+    vfs_file_t *file = shmem_file_new(size);
+    if (!file) { spin_unlock_irq(&shm_lock, f); return -ENOMEM; }
+    file->inode->sysv_shm = 1;
 
     shm_segs[slot].uid    = shm_segs[slot].cuid = task_current()->euid;
     shm_segs[slot].gid    = shm_segs[slot].cgid = task_current()->egid;
@@ -153,24 +154,37 @@ static long sys_shmget(key_t key, size_t size, int shmflg)
     shm_segs[slot].ctime  = ipc_now();
     shm_segs[slot].cpid   = ipc_pid();
     shm_segs[slot].lpid   = 0;
-    shm_segs[slot].cg     = cg;
     shm_segs[slot].key    = key;
     shm_segs[slot].size   = size;
-    shm_segs[slot].kaddr  = (void *)PHYS_TO_VIRT(phys);
-    shm_segs[slot].refs   = 0;
+    shm_segs[slot].file   = file;
     shm_segs[slot].valid  = 1;
     shm_segs[slot].ipc_ns = current_ipc();
-    int id = slot;
-    (void)shm_next_id;
     spin_unlock_irq(&shm_lock, f);
-    return id;
+    return slot;
 }
 
 static long vm_pick_area_locked(process_t *p, size_t len, uint64_t cmask, uint64_t off, uint64_t *vap);   /* syscall_mm.c */
 
+static long mmap_noreplace_check(process_t *p, uint64_t addr, size_t len);   /* syscall_mm.c */
+
+/* shmat maps the segment's file shared: its pages come on first touch and are
+ * the segment's, so every attachment, a fork's too, sees the same bytes. As
+ * Linux do_shmat: SHM_RDONLY reads only (and mprotect cannot add writing),
+ * SHM_EXEC adds PROT_EXEC and asks the execute bit, SHM_RND rounds a given
+ * address down to the segment's alignment, which is otherwise EINVAL; a range
+ * already mapped is EINVAL without SHM_REMAP (Ranix mapped over it). */
 static long sys_shmat(int shmid, const void *shmaddr, int shmflg)
 {
     int rdonly = (shmflg & 010000 /* SHM_RDONLY */) != 0;
+    int exec = (shmflg & 0100000 /* SHM_EXEC */) != 0;
+    process_t *p = task_current();
+    /* at cache colour 0, where the file's page 0 is (pmm_colours), as SHMLBA */
+    uint64_t cmask = ((uint64_t)(pmm_colours() - 1) << PAGE_SHIFT) | (PAGE_SIZE - 1);
+    uint64_t va = (uint64_t)shmaddr;
+    if (va & cmask) {
+        if (!(shmflg & 020000 /* SHM_RND */)) return -EINVAL;
+        va &= ~cmask;
+    }
     uint64_t f = spin_lock_irq(&shm_lock);
     if (shmid < 0 || shmid >= SHM_MAX || !shm_segs[shmid].valid ||
         shm_segs[shmid].ipc_ns != current_ipc()) {
@@ -178,84 +192,70 @@ static long sys_shmat(int shmid, const void *shmaddr, int shmflg)
         return -EINVAL;
     }
     shm_seg_t *seg = &shm_segs[shmid];
-    if (!ipc_may(seg->uid, seg->gid, seg->mode, rdonly ? 4 : 6)) {
+    if (!ipc_may(seg->uid, seg->gid, seg->mode, (rdonly ? 4 : 6) | (exec ? 1 : 0))) {
         spin_unlock_irq(&shm_lock, f);
         return -EACCES;
     }
     size_t size = seg->size;
-    void *kaddr = seg->kaddr;
-    process_t *p = task_current();
-    uint64_t va = (uint64_t)shmaddr;
-    /* at the cache colour of the segment's pages (pmm_colours), as SHMLBA */
-    uint64_t cmask = (uint64_t)(pmm_colours() - 1) << PAGE_SHIFT;
-    uint64_t colour = VIRT_TO_PHYS(kaddr) & cmask;
-    if ((va & (PAGE_SIZE - 1)) || (va && !access_ok((void *)va, size)) || (va && (va & cmask) != colour)) {
-        spin_unlock_irq(&shm_lock, f);
-        return -EINVAL;
-    }
-    seg->refs++;
+    vfs_file_t *file = seg->file;
+    atomic_fetch_add32((volatile uint32_t *)&file->refcount, 1);   /* past the lock: an IPC_RMID may come */
     seg->atime = ipc_now();
     seg->lpid  = ipc_pid();
     spin_unlock_irq(&shm_lock, f);
 
-    if (va) drop_old_pages(p, va, size);
-    if (!va) {
+    long r = 0;
+    if (va) {
+        if (!access_ok((void *)va, size)) r = -EINVAL;
+        else if (!(shmflg & 040000 /* SHM_REMAP */) && mmap_noreplace_check(p, va, size)) r = -EINVAL;
+        else drop_old_pages(p, va, size);
+    } else {
         /* kernel picks address, where mmap would (holes reused: syscall_mm.c) */
         uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
-        long pr = vm_pick_area_locked(p, size, cmask, colour, &va);
+        r = vm_pick_area_locked(p, size, cmask & ~(uint64_t)(PAGE_SIZE - 1), 0, &va);
         spin_unlock_irq(&p->vm->fault_lock, cf);
-        if (pr) {   /* no room: give back the count taken above, as shmdt would */
-            uint64_t fl = spin_lock_irq(&shm_lock);
-            seg->refs--;
-            spin_unlock_irq(&shm_lock, fl);
-            return pr;
-        }
     }
-
-    /* map physical pages of kaddr into user VA; each mapping holds its pages,
-     * which unmap and exit drop */
-    uint64_t phys = VIRT_TO_PHYS(kaddr);
-    uint32_t vmflags = VM_USER | VM_READ | (rdonly ? 0 : VM_WRITE);
-    for (size_t off = 0; off < size; off += PAGE_SIZE) {
-        pmm_hold((void *)(phys + off));
-        vm_map(p->vm, va + off, phys + off, vmflags);
-    }
-
-    /* record VMA so munmap / process exit can clean up */
-    vma_replace(p, va, size, VMA_USER | VMA_READ | VMA_SHARED | (rdonly ? 0 : VMA_WRITE));
-
-    return (long)va;
+    if (!r) r = shmem_file_map(p, va, size, PROT_READ | (rdonly ? 0 : PROT_WRITE) | (exec ? PROT_EXEC : 0), rdonly, file);
+    fput(file);
+    return r < 0 ? r : (long)va;
 }
 
+/* shmdt detaches the attachment starting at shmaddr: as Linux, every mapping of
+ * that segment's file from there on whose offset matches its distance from
+ * shmaddr, up to the segment's size (an attachment mprotect split stays one).
+ * A segment already removed detaches the same: the mapping knows its file. */
 static long sys_shmdt(const void *shmaddr)
 {
     process_t *p  = task_current();
     uint64_t   va = (uint64_t)shmaddr;
-
-    /* the attachment starts at va */
-    size_t size = 0;
+    if (va & (PAGE_SIZE - 1)) return -EINVAL;
+    enum { MAXR = 16 };
+    uint64_t lo[MAXR], hi[MAXR];
+    int n = 0;
+    vfs_inode_t *in = NULL;
     uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
     for (vma_t *v = p->vm->vmas; v; v = v->next)
-        if (v->vaddr == va && (v->flags & VMA_SHARED)) { size = v->size; break; }
+        if (v->vaddr == va && v->pgoff == 0 && v->file && v->file->inode && v->file->inode->sysv_shm) { in = v->file->inode; break; }
+    if (in) {
+        uint64_t end = va + ((in->size + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1));
+        for (vma_t *v = p->vm->vmas; v && n < MAXR; v = v->next)
+            if (v->file && v->file->inode == in && v->vaddr >= va && v->vaddr < end && v->pgoff == v->vaddr - va) {
+                lo[n] = v->vaddr; hi[n] = v->vaddr + v->size < end ? v->vaddr + v->size : end; n++;
+            }
+    }
     spin_unlock_irq(&p->vm->fault_lock, cf);
-    if (!size) return -EINVAL;
-
-    /* the segment is the one whose pages sit there; another of the same size must
-     * not lose a count */
-    uint64_t pa = arch_vm_get_paddr(p->vm->root, va);
+    if (!in) return -EINVAL;
     uint64_t fl = spin_lock_irq(&shm_lock);
-    for (int i = 0; pa && i < SHM_MAX; i++) {
-        if (shm_segs[i].valid && VIRT_TO_PHYS(shm_segs[i].kaddr) == pa) {
-            shm_segs[i].refs--;
+    for (int i = 0; i < SHM_MAX; i++)
+        if (shm_segs[i].valid && shm_segs[i].file && shm_segs[i].file->inode == in) {
             shm_segs[i].dtime = ipc_now();
             shm_segs[i].lpid  = ipc_pid();
             break;
         }
-    }
     spin_unlock_irq(&shm_lock, fl);
-
-    drop_old_pages(p, va, size);
-    vma_clip(p, va, size);
+    for (int i = 0; i < n; i++) {
+        drop_old_pages(p, lo[i], hi[i] - lo[i]);
+        vma_clip(p, lo[i], hi[i] - lo[i]);
+    }
     return 0;
 }
 
@@ -267,15 +267,15 @@ static long sys_shmdt(const void *shmaddr)
 #define SHM_INFO     14
 #define SHM_STAT_ANY 15
 #define SHM_LOCKED   02000
-#define SHMMAX_BYTES ((uint64_t)PAGE_SIZE << (BUDDY_MAX_ORDER - 1))   /* one buddy block */
 
 
 /* Attachments: each one holds the segment's pages, and so does fork's copy of
  * one, while the segment itself holds one reference. */
-static uint64_t shm_nattch(const shm_seg_t *s)
+/* Attachments: the mappings of the segment's file in every address space, as
+ * Linux counts a VMA per attachment. Holding no lock (it takes them). */
+static uint64_t shm_nattch(vfs_file_t *file)
 {
-    page_t *pg = paddr_to_page(VIRT_TO_PHYS(s->kaddr));
-    return pg && pg->refcount > 1 ? pg->refcount - 1 : 0;
+    return file ? (uint64_t)vm_file_vma_count(file->inode, 0, 0) : 0;
 }
 
 static void ipc_fill_perm(ipc_perm_t *pm, key_t key, uid_t uid, gid_t gid, uid_t cuid, gid_t cgid, int mode)
@@ -285,7 +285,7 @@ static void ipc_fill_perm(ipc_perm_t *pm, key_t key, uid_t uid, gid_t gid, uid_t
     pm->mode = (uint32_t)mode;
 }
 
-static void shm_fill(shmid_ds_t *ds, const shm_seg_t *s)
+static void shm_fill(shmid_ds_t *ds, const shm_seg_t *s, uint64_t nattch)
 {
     __builtin_memset(ds, 0, sizeof(*ds));
     ipc_fill_perm(&ds->shm_perm, s->key, s->uid, s->gid, s->cuid, s->cgid, s->mode);
@@ -295,7 +295,7 @@ static void shm_fill(shmid_ds_t *ds, const shm_seg_t *s)
     ds->shm_ctime  = s->ctime;
     ds->shm_cpid   = s->cpid;
     ds->shm_lpid   = s->lpid;
-    ds->shm_nattch = shm_nattch(s);
+    ds->shm_nattch = nattch;
 }
 
 /* IPC_INFO and SHM_INFO: the limits, or what is in use; either way the answer
@@ -306,8 +306,8 @@ static long shm_info(int cmd, void *buf)
     shm_info_t si;
     __builtin_memset(&li, 0, sizeof(li));
     __builtin_memset(&si, 0, sizeof(si));
-    li.shmmax = SHMMAX_BYTES; li.shmmin = 1; li.shmmni = SHM_MAX; li.shmseg = SHM_MAX;
-    li.shmall = SHMMAX_BYTES / PAGE_SIZE * SHM_MAX;
+    li.shmmax = shm_ctlmax; li.shmmin = 1; li.shmmni = SHM_MAX; li.shmseg = SHM_MAX;
+    li.shmall = shm_ctlall;
     int max = 0;
     uint64_t f = spin_lock_irq(&shm_lock);
     for (int i = 0; i < SHM_MAX; i++) {
@@ -315,7 +315,7 @@ static long shm_info(int cmd, void *buf)
         max = i;
         si.used_ids++;
         si.shm_tot += shm_segs[i].size / PAGE_SIZE;
-        si.shm_rss += shm_segs[i].size / PAGE_SIZE;
+        si.shm_rss += pagefile_alloc_bytes(shm_segs[i].file->inode) / PAGE_SIZE;   /* the pages touched */
     }
     spin_unlock_irq(&shm_lock, f);
     int r = cmd == IPC_INFO ? arch_ipc_ds_out(SYSVIPC_SHMINFO, buf, &li) : arch_ipc_ds_out(SYSVIPC_SHM_INFO, buf, &si);
@@ -338,22 +338,24 @@ static long sys_shmctl(int shmid, int cmd, void *buf)
     switch (cmd) {
     case IPC_RMID: {
         if (!ipc_owner(seg->uid, seg->cuid)) { ret = -EPERM; break; }
-        /* each attachment holds its pages, so they outlive the segment; waiting for
-         * refs to reach 0 would keep a slot forever, as exit does not count down */
-        size_t pages = seg->size / PAGE_SIZE;
-        int order = 0;
-        while ((size_t)(1 << order) < pages) order++;
-        long freed = pmm_free_block(VIRT_TO_PHYS(seg->kaddr), order);
-        cgroup_file_release(seg->cg, freed * PAGE_SIZE);
+        /* the slot goes now; each attachment holds the file, and its pages go with the last */
+        vfs_file_t *file = seg->file;
+        seg->file  = NULL;
         seg->valid = 0;
-        break;
-    }
-    case IPC_STAT: case SHM_STAT: case SHM_STAT_ANY:
-        if (cmd != SHM_STAT_ANY && !ipc_may(seg->uid, seg->gid, seg->mode, 4)) { ret = -EACCES; break; }
-        shm_fill(&ds, seg);
         spin_unlock_irq(&shm_lock, f);
+        fput(file);
+        return 0;
+    }
+    case IPC_STAT: case SHM_STAT: case SHM_STAT_ANY: {
+        if (cmd != SHM_STAT_ANY && !ipc_may(seg->uid, seg->gid, seg->mode, 4)) { ret = -EACCES; break; }
+        shm_seg_t snap = *seg;   /* counted past the lock: the count takes others */
+        atomic_fetch_add32((volatile uint32_t *)&snap.file->refcount, 1);
+        spin_unlock_irq(&shm_lock, f);
+        shm_fill(&ds, &snap, shm_nattch(snap.file));
+        fput(snap.file);
         if (arch_ipc_ds_out(SYSVIPC_SHM, buf, &ds) != 0) return -EFAULT;
         return cmd == IPC_STAT ? 0 : shmid;
+    }
     case IPC_SET:
         if (!ipc_owner(seg->uid, seg->cuid)) { ret = -EPERM; break; }
         seg->uid   = ds.shm_perm.uid;
@@ -1104,13 +1106,17 @@ int sysvipc_row(int kind, int idx, sysvipc_row_t *r)
     if (kind == SYSVIPC_SHM) {
         f = spin_lock_irq(&shm_lock);
         shm_seg_t *s = &shm_segs[idx];
+        vfs_file_t *file = NULL;
         if ((got = s->valid && s->ipc_ns == current_ipc())) {
-            r->key = s->key; r->mode = (uint32_t)s->mode; r->a = s->segsz; r->b = shm_nattch(s);
+            r->key = s->key; r->mode = (uint32_t)s->mode; r->a = s->segsz;
             r->pid1 = s->cpid; r->pid2 = s->lpid;
             r->uid = s->uid; r->gid = s->gid; r->cuid = s->cuid; r->cgid = s->cgid;
             r->t1 = s->atime; r->t2 = s->dtime; r->t3 = s->ctime;
+            file = s->file;
+            atomic_fetch_add32((volatile uint32_t *)&file->refcount, 1);
         }
         spin_unlock_irq(&shm_lock, f);
+        if (file) { r->b = shm_nattch(file); fput(file); }   /* past the lock: the count takes others */
     } else if (kind == SYSVIPC_SEM) {
         f = spin_lock_irq(&sem_lock);
         sem_arr_t *s = &sem_arrs[idx];
@@ -1136,6 +1142,16 @@ int sysvipc_row(int kind, int idx, sysvipc_row_t *r)
 
 /* A write to /proc/sys/kernel/msgmni (Linux's range 0..IPCMNI). It reads back
  * as written; beyond MSGQ_MAX the table's size is still the bound. */
+/* kernel.shmmax and kernel.shmall: any value, as Linux's unbounded
+ * proc_doulongvec_minmax; a new segment is held to them */
+int sysvipc_set_shm(const char *name, uint64_t v)
+{
+    if (!strcmp(name, "shmmax")) shm_ctlmax = (unsigned long)v;
+    else if (!strcmp(name, "shmall")) shm_ctlall = (unsigned long)v;
+    else return -EINVAL;
+    return 0;
+}
+
 int sysvipc_set_msgmni(uint64_t v)
 {
     if (v > 32768) return -EINVAL;
@@ -1145,9 +1161,9 @@ int sysvipc_set_msgmni(uint64_t v)
 
 uint64_t sysvipc_limit(const char *name)
 {
-    if (!strcmp(name, "shmmax")) return SHMMAX_BYTES;
+    if (!strcmp(name, "shmmax")) return shm_ctlmax;
     if (!strcmp(name, "shmmni")) return SHM_MAX;
-    if (!strcmp(name, "shmall")) return SHMMAX_BYTES / PAGE_SIZE * SHM_MAX;
+    if (!strcmp(name, "shmall")) return shm_ctlall;
     if (!strcmp(name, "msgmax")) return MSGQ_MSGSZ;
     if (!strcmp(name, "msgmnb")) return MSGMNB;
     if (!strcmp(name, "msgmni")) return msgmni_set;
@@ -1834,17 +1850,18 @@ ipc_namespace_t *ipc_ns_clone(ipc_namespace_t *old)
 
 static void ipc_ns_destroy(ipc_namespace_t *ns)
 {
+    vfs_file_t *gone[SHM_MAX];
+    int ng = 0;
     uint64_t f = spin_lock_irq(&shm_lock);
     for (int i = 0; i < SHM_MAX; i++) {
         if (shm_segs[i].valid && shm_segs[i].ipc_ns == ns) {
-            size_t pages = shm_segs[i].size / PAGE_SIZE;
-            int order = 0; while ((size_t)(1 << order) < pages) order++;
-            long freed = pmm_free_block(VIRT_TO_PHYS(shm_segs[i].kaddr), order);
-            cgroup_file_release(shm_segs[i].cg, freed * PAGE_SIZE);
+            gone[ng++] = shm_segs[i].file;   /* released past the lock */
+            shm_segs[i].file  = NULL;
             shm_segs[i].valid = 0;
         }
     }
     spin_unlock_irq(&shm_lock, f);
+    for (int i = 0; i < ng; i++) fput(gone[i]);
 
     f = spin_lock_irq(&sem_lock);
     for (int i = 0; i < SEM_MAX; i++)

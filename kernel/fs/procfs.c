@@ -1515,15 +1515,22 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 	if (pr->type == PROC_F_P_OOMADJ) return oom_adj_write(pr->pid, buf, len);
 	if (pr->type == PROC_F_P_COREFILTER) return corefilter_write(pr->pid, buf, len);
 	if (pr->type == PROC_F_SYS_HOSTNAME) return hostname_write(buf, len);
-	if (pr->type == PROC_F_SYS_IPC_FIRST + 5) {   /* msgmni */
+	if (pr->type == PROC_F_SYS_IPC_FIRST + 5 || pr->type == PROC_F_SYS_IPC_FIRST + 0 ||
+	    pr->type == PROC_F_SYS_IPC_FIRST + 2) {   /* msgmni, shmmax, shmall */
 		if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
 		char tmp[24];
 		if (len == 0 || len >= sizeof tmp) return -EINVAL;
 		if (copy_fop_from_user(tmp, buf, len) != 0) return -EFAULT;
 		uint64_t v = 0; size_t k = 0;
-		for (; k < len && tmp[k] >= '0' && tmp[k] <= '9'; k++) v = v * 10 + (uint64_t)(tmp[k] - '0');
+		for (; k < len && tmp[k] >= '0' && tmp[k] <= '9'; k++) {
+			uint64_t d = (uint64_t)(tmp[k] - '0');
+			if (v > (~0ULL - d) / 10) return -EINVAL;   /* past 64 bits */
+			v = v * 10 + d;
+		}
 		if (k == 0 || (k < len && tmp[k] != '\n')) return -EINVAL;
-		int r = sysvipc_set_msgmni(v);
+		if (pr->type != PROC_F_SYS_IPC_FIRST + 5 && v > (uint64_t)~0UL) return -EINVAL;   /* an unsigned long's */
+		int r = pr->type == PROC_F_SYS_IPC_FIRST + 5 ? sysvipc_set_msgmni(v)
+		      : sysvipc_set_shm(ipc_limit_names[pr->type - PROC_F_SYS_IPC_FIRST], v);
 		return r ? r : (ssize_t)len;
 	}
 	if (pr->type == PROC_F_SYS_CORE_PATTERN) {
@@ -3680,7 +3687,7 @@ static procfs_sysfile_t sys_kernel_files[] = {
 	{ "ranix_deadline", PROC_F_SYS_RANIX_DEADLINE },
 	{ "ranix_splash",   PROC_F_SYS_RANIX_SPLASH },   /* the boot screen (kernel/tty/splash.c) */
 	{ "tainted",        PROC_F_SYS_TAINTED },   /* nothing taints this kernel: always 0 */
-	{ "shmmax",         PROC_F_SYS_IPC_FIRST + 0 },   /* SysV IPC limits, read-only */
+	{ "shmmax",         PROC_F_SYS_IPC_FIRST + 0 },   /* SysV IPC limits; shmmax, shmall, msgmni writable */
 	{ "shmmni",         PROC_F_SYS_IPC_FIRST + 1 },
 	{ "shmall",         PROC_F_SYS_IPC_FIRST + 2 },
 	{ "msgmax",         PROC_F_SYS_IPC_FIRST + 3 },
@@ -3758,7 +3765,8 @@ static vfs_inode_t *procfs_sysfile_inode(int type)
 	           type == PROC_F_SYS_NR_OPEN ||
 	           type == PROC_F_SYS_RANIX_DEADLINE ||
 	           type == PROC_F_SYS_RANIX_SPLASH ||
-	           type == PROC_F_SYS_IPC_FIRST + 5))   /* msgmni */
+	           type == PROC_F_SYS_IPC_FIRST + 5 ||   /* msgmni */
+	           type == PROC_F_SYS_IPC_FIRST + 0 || type == PROC_F_SYS_IPC_FIRST + 2))   /* shmmax, shmall */
 		in->mode = S_IFREG | 0644;
 	if (in && type == PROC_F_SYS_DROP_CACHES) in->mode = S_IFREG | 0200;   /* write-only, as Linux */
 	return in;
