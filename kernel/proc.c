@@ -576,7 +576,7 @@ static pid_t fork_publish(process_t *child, process_t *parent, struct asess *ent
 		spin_unlock_irq(&sched_lock, f);
 		return -EAGAIN;
 	}
-	void *cg = enter ? asess_cgroup(enter) : parent->cgroup;
+	void *cg = enter ? asess_cgroup(enter) : parent->fork_into_cg ? parent->fork_into_cg : parent->cgroup;
 	if (cgroup_can_fork(cg) != 0) {
 		asess_fork_cancel(child);
 		spin_unlock_irq(&sched_lock, f);
@@ -920,7 +920,8 @@ static pid_t thread_publish(process_t *child, process_t *parent, int as_process,
 		spin_unlock_irq(&sched_lock, f);
 		return -EAGAIN;
 	}
-	if (cgroup_can_fork(parent->cgroup) != 0) {
+	void *born_cg = parent->fork_into_cg ? parent->fork_into_cg : parent->cgroup;   /* CLONE_INTO_CGROUP */
+	if (cgroup_can_fork(born_cg) != 0) {
 		asess_fork_cancel(child);
 		spin_unlock_irq(&sched_lock, f);
 		return -EAGAIN;
@@ -928,11 +929,11 @@ static pid_t thread_publish(process_t *child, process_t *parent, int as_process,
 	int pid = alloc_pid();
 	if (pid < 0) {
 		asess_fork_cancel(child);
-		cgroup_cancel_fork(parent->cgroup);
+		cgroup_cancel_fork(born_cg);
 		spin_unlock_irq(&sched_lock, f);
 		return -ENOMEM;
 	}
-	cgroup_fork_attach(child, parent->cgroup);
+	cgroup_fork_attach(child, born_cg);
 	child->pid  = pid;
 	child->tgid = as_process ? pid : parent->tgid;
 	if (as_process) child->ppid = parent->tgid;

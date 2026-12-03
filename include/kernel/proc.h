@@ -344,6 +344,7 @@ typedef struct process {
 
 	/* cgroup membership (NULL = root cgroup) */
 	void           *cgroup;
+	void           *fork_into_cg;   /* clone3 CLONE_INTO_CGROUP: the cgroup this task's next child is born in (held) */
 	struct cgroup_namespace *cgroup_ns;
 
 	struct asess   *asess;         /* agent session; set before the task can run, cleared only at exit */

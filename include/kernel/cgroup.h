@@ -14,6 +14,11 @@ struct vfs_mount;
 int  cgroup_can_fork(void *cg);       /* the new task's cgroup; charges on success, -1 if at limit */
 void cgroup_fork_attach(struct process *child, void *cg);
 void cgroup_cancel_fork(void *cg);
+/* clone3 CLONE_INTO_CGROUP: the cgroup an open cgroupfs directory names, held
+ * (cgroup_put), after the checks a move into it takes; NULL with -errno in
+ * *err otherwise (EBADF: not a cgroup directory) */
+struct vfs_file;
+void *cgroup_fork_target(struct vfs_file *f, int *err);
 void cgroup_exit(struct process *p);
 
 void cgroup_register(void);

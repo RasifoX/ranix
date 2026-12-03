@@ -819,6 +819,29 @@ static int cg_rmdir(vfs_inode_t *dir, const char *name)
 	return r;
 }
 
+static vfs_iops_t cg_dir_iops;
+
+/* As Linux cgroup_css_set_fork: the fd must be a cgroup v2 directory (EBADF),
+ * its cgroup.procs writable by the caller (EACCES: root's own, 0644), and a
+ * cgroup that enables controllers for its children holds no tasks of its own
+ * unless it is the root (EBUSY). The pids limit is the fork's (cgroup_can_fork). */
+void *cgroup_fork_target(vfs_file_t *f, int *err)
+{
+	*err = -EBADF;
+	if (!f || !f->inode || f->inode->iops != &cg_dir_iops) return NULL;
+	cg_priv_t *pr = f->inode->priv;
+	process_t *me = task_current();
+	if (me->euid != 0 && !capable_task(me, CAP_DAC_OVERRIDE)) { *err = -EACCES; return NULL; }
+	uint64_t fl = spin_lock_irq(&cg_lock);
+	cgroup_t *cg = pr->cg;
+	if (pr->gen != cg->gen || cg->removed) { spin_unlock_irq(&cg_lock, fl); *err = -ENOENT; return NULL; }
+	if (cg->parent && cg->subtree) { spin_unlock_irq(&cg_lock, fl); *err = -EBUSY; return NULL; }
+	cg->refs++;
+	spin_unlock_irq(&cg_lock, fl);
+	*err = 0;
+	return cg;
+}
+
 static vfs_iops_t cg_dir_iops = { .lookup = cg_lookup, .readdir = cg_readdir, .mkdir = cg_mkdir, .unlink = cg_rmdir };
 static vfs_fops_t cg_dir_fops = { 0 };
 

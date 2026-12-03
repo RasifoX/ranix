@@ -869,7 +869,23 @@ static long syscall_clone3(const long *a)
 	if (ca.stack && !access_ok((void *)ca.stack, ca.stack_size)) return -EFAULT;
 	long e = clone_flags_check(flags);
 	if (e) return e;
-	return clone_with_pidfd(flags, (int *)ca.pidfd, syscall_clone3_go, &ca);
+	if (!(flags & CLONE_INTO_CGROUP)) return clone_with_pidfd(flags, (int *)ca.pidfd, syscall_clone3_go, &ca);
+	/* CLONE_INTO_CGROUP: the child is born in the cgroup the fd names, as
+	 * Linux's (systemd and container runtimes start services this way); a
+	 * thread stays with its group's (EINVAL). Ranix took the flag and left the
+	 * child in its parent's cgroup (LTP clone303). */
+	if (ca.cgroup > 0x7fffffffULL || (flags & CLONE_THREAD)) return -EINVAL;
+	process_t *me = task_current();
+	vfs_file_t *cf = fget_raw(me->fds, (int)ca.cgroup);   /* an O_PATH fd too, as Linux's fdget_raw (LTP opens it so) */
+	int err;
+	void *cg = cgroup_fork_target(cf, &err);
+	if (cf) fput(cf);
+	if (!cg) return err;
+	me->fork_into_cg = cg;
+	long r = clone_with_pidfd(flags, (int *)ca.pidfd, syscall_clone3_go, &ca);
+	me->fork_into_cg = NULL;
+	cgroup_put(cg);
+	return r;
 }
 
 static long syscall_clone3_go(const void *arg)
