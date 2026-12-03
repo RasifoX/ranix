@@ -167,10 +167,12 @@ static int suppress_ts = 0;   /* panic banner: no [   S.UUUUUU] prefix */
 static void _putc(char c)
 {
     if (at_line_start && c != '\n' && !suppress_ts) {
-        /* prepend [    S.UUUUUU] timestamp */
-        uint64_t t    = kernel_ticks;
-        uint32_t secs = (uint32_t)(t / TIMER_HZ);
-        uint32_t usec = (uint32_t)((t % TIMER_HZ) * (1000000 / TIMER_HZ));
+        /* prepend [    S.UUUUUU] timestamp: the monotonic clock, as Linux's
+         * local_clock, so the log and /proc/uptime agree; the tick count
+         * falls behind it where ticks are lost (4.4 s in 234 s in a KVM guest) */
+        uint64_t t    = mono_ns();
+        uint32_t secs = (uint32_t)(t / 1000000000ULL);
+        uint32_t usec = (uint32_t)((t % 1000000000ULL) / 1000);
         int i;
         _emit('[');
         /* 5-digit seconds, space-padded */

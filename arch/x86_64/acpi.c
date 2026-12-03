@@ -255,6 +255,8 @@ static volatile uint8_t *hpet_base;
 static uint64_t          hpet_period_fs;
 static int64_t           hpet_off;      /* ns: the HPET re-anchored after a sleep (S3 resets it) */
 
+static uint64_t hpet_raw_ns(void);
+
 static void hpet_init_from(struct rsdp *r)
 {
 	void *t = find_table(r, "HPET");
@@ -265,6 +267,11 @@ static void hpet_init_from(struct rsdp *r)
 	hpet_period_fs = (*(volatile uint64_t *)hpet_base) >> 32;
 	if (!hpet_period_fs || hpet_period_fs > 100000000ULL) { hpet_base = 0; return; }
 	*(volatile uint64_t *)(hpet_base + 0x10) |= 1;      /* ENABLE_CNF */
+	/* the clocks start here, as Linux's do at boot: the counter has run since
+	 * the firmware enabled it, and CLOCK_MONOTONIC, /proc/uptime and the boot
+	 * epoch carried the firmware and boot loader's seconds (about 10 s on
+	 * Casper), which the log's tick stamps do not */
+	hpet_off = -(int64_t)hpet_raw_ns();
 }
 
 static uint64_t hpet_raw_ns(void)
