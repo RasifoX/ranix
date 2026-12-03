@@ -623,6 +623,7 @@ out:
  * (mremap). sys_mmap takes the ABI's: mremap passing 0x22 (generic ANONYMOUS|
  * PRIVATE) through it read, on mips, as a file mapping of fd -1: EBADF. */
 static long mmap_generic(uint64_t addr, size_t len, int prot, int flags, int fd, uint64_t off);
+int vm_max_map_count = 65530;   /* /proc/sys/vm/max_map_count: Linux's default */
 static void mm_prefault(process_t *p, uint64_t addr, size_t len);
 static void mm_set_locked(process_t *p, uint64_t addr, size_t len, int on);
 
@@ -663,6 +664,8 @@ static long mmap_generic(uint64_t addr, size_t len, int prot, int flags, int fd,
 		return -EPERM;
 
 	if (mmap_over_rlimit(p, len)) return -ENOMEM;
+	/* vm.max_map_count, as Linux do_mmap: past it no mapping is made */
+	if (p->vm && p->vm->map_count > (uint32_t)vm_max_map_count) return -ENOMEM;
 	long ml = mmap_memlock_check(p, len, flags);
 	if (ml) return ml;
 
@@ -714,6 +717,17 @@ static long mmap_generic(uint64_t addr, size_t len, int prot, int flags, int fd,
 }
 
 /* Unmap a range and drop any VMA fully contained in it. */
+/* [addr, addr+len) lies strictly inside one region: unmapping it splits that one */
+static int munmap_splits(process_t *p, uint64_t addr, size_t len)
+{
+	int r = 0;
+	uint64_t f = spin_lock_irq(&p->vm->fault_lock);
+	for (vma_t *v = p->vm->vmas; v; v = v->next)
+		if (v->vaddr < addr && addr + len < v->vaddr + v->size) { r = 1; break; }
+	spin_unlock_irq(&p->vm->fault_lock, f);
+	return r;
+}
+
 static long sys_munmap(uint64_t addr, size_t len)
 {
 	process_t *p  = task_current();
@@ -721,6 +735,10 @@ static long sys_munmap(uint64_t addr, size_t len)
 	if (len >= USER_SPAN) return -EINVAL;
 	len           = (len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
 	if (!access_ok((void *)addr, len)) return -EINVAL;   /* user range only */
+	/* a hole punched in the middle of one region makes two of it: at the
+	 * vm.max_map_count limit that is ENOMEM and nothing is unmapped (Linux
+	 * do_vmi_align_munmap; LTP munmap04) */
+	if (p->vm && p->vm->map_count >= (uint32_t)vm_max_map_count && munmap_splits(p, addr, len)) return -ENOMEM;
 	drop_old_pages(p, addr, len);                    /* a per-page walk of 512 GB cannot be killed */
 	/* Drop the VMA coverage for exactly [addr, addr+len): trims VMAs the range
 	 * partially overlaps and splits one it punches a hole in, not just the fully
@@ -773,6 +791,22 @@ static int mprotect_fill(process_t *p, uint64_t va, uint64_t pg, uint32_t fl)
 /* Change a range's protection. The PTEs are remapped and the covering VMAs'
  * flags are updated so the fault handler enforces the new protection (a write
  * to a now read-only page must fault). */
+/* mprotect's refusals, decided before anything changes (fault_lock held):
+ * what a mapping was refused at mmap time it cannot gain (EACCES), and a region
+ * the range only partly covers is split, not at vm.max_map_count (ENOMEM,
+ * Linux split_vma) */
+static long mprotect_refused_locked(process_t *p, uint64_t addr, size_t len, int prot)
+{
+	uint32_t never = ((prot & PROT_WRITE) ? VMA_NOWRITE : 0) | ((prot & PROT_EXEC) ? VMA_NOEXEC : 0);
+	int full = p->vm->map_count >= (uint32_t)vm_max_map_count;
+	for (vma_t *v = p->vm->vmas; v; v = v->next) {
+		if (v->vaddr >= addr + len || v->vaddr + v->size <= addr) continue;
+		if (v->flags & never) return -EACCES;
+		if (full && (v->vaddr < addr || v->vaddr + v->size > addr + len)) return -ENOMEM;
+	}
+	return 0;
+}
+
 static long sys_mprotect(uint64_t addr, size_t len, int prot)
 {
 	if (addr & (PAGE_SIZE - 1)) return -EINVAL;
@@ -808,14 +842,8 @@ static long sys_mprotect(uint64_t addr, size_t len, int prot)
 	if (prot & PROT_WRITE) vmaflags |= VMA_WRITE;
 	if (prot & PROT_EXEC)  vmaflags |= VMA_EXEC;
 	uint64_t vf = spin_lock_irq(&p->vm->fault_lock);
-	/* what the mapping was refused at mmap time it cannot gain here */
-	uint32_t never = ((prot & PROT_WRITE) ? VMA_NOWRITE : 0) | ((prot & PROT_EXEC) ? VMA_NOEXEC : 0);
-	if (never)
-		for (vma_t *v = p->vm->vmas; v; v = v->next)
-			if ((v->flags & never) && v->vaddr < addr + len && v->vaddr + v->size > addr) {
-				spin_unlock_irq(&p->vm->fault_lock, vf);
-				return -EACCES;
-			}
+	long refuse = mprotect_refused_locked(p, addr, len, prot);
+	if (refuse) { spin_unlock_irq(&p->vm->fault_lock, vf); return refuse; }
 	for (vma_t *v = p->vm->vmas; v; v = v->next) {
 		uint64_t vstart = v->vaddr, vend = v->vaddr + v->size;
 		if (vend <= addr || vstart >= addr + len) continue; /* no overlap */

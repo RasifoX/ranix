@@ -479,6 +479,7 @@ static int fork_copy_vmas(process_t *child, process_t *parent)
 		if ((nv->flags & VMA_ANON) && !(nv->flags & VMA_SHARED)) nv->flags |= VMA_NOMERGE;
 		if (nv->file) atomic_fetch_add32((volatile uint32_t *)&nv->file->refcount, 1);
 		*dst = nv; dst = &nv->next;
+		child->vm->map_count++;
 	}
 	spin_unlock_irq(&parent->vm->fault_lock, vlf);
 	return 0;

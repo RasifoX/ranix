@@ -120,6 +120,7 @@ static vma_t *vma_add_locked(vm_space_t *vs, uint64_t vaddr, uint64_t size, uint
 	v->pgoff = 0;
 	v->next  = vs->vmas;
 	vs->vmas = v;
+	vs->map_count++;
 	return v;
 }
 
@@ -139,6 +140,7 @@ static void vma_add_like_locked(vm_space_t *vs, const vma_t *src, uint64_t vaddr
  * sleep and the caller holds fault_lock. */
 static void vma_drop_locked(vm_space_t *vs, vma_t *v)
 {
+	vs->map_count--;
 	if (!v->file) { kfree(v); return; }
 	v->next = vs->vma_gone;
 	vs->vma_gone = v;
@@ -156,24 +158,29 @@ static int vma_mergeable(const vma_t *a, const vma_t *b)
 }
 
 /* Merge the alike VMAs that meet in or at the edges of [lo, hi). fault_lock held;
- * the merged-away VMAs have no file, so they are freed at once. */
+ * the merged-away VMAs have no file, so they are freed at once. One pass finds
+ * the few VMAs touching the range; the list is walked again only to unlink one
+ * that merged (it was two nested walks per call: quadratic in the VMA count). */
 static void vma_merge_locked(vm_space_t *vs, uint64_t lo, uint64_t hi)
 {
-	for (int again = 1; again; ) {
-		again = 0;
-		for (vma_t *v = vs->vmas; v && !again; v = v->next) {
-			uint64_t vend = v->vaddr + v->size;
-			if (vend < lo || v->vaddr > hi) continue;
-			for (vma_t **pp = &vs->vmas; *pp; pp = &(*pp)->next) {
-				vma_t *w = *pp;
-				if (w == v || w->vaddr != vend || !vma_mergeable(v, w)) continue;
-				v->size += w->size;   /* v takes w's pages: anonymous, nothing else to move */
-				*pp = w->next;
-				kfree(w);
-				again = 1;
-				break;
-			}
-		}
+	for (;;) {
+		vma_t *near[16];
+		int n = 0;
+		for (vma_t *v = vs->vmas; v && n < 16; v = v->next)
+			if (v->vaddr <= hi && v->vaddr + v->size >= lo) near[n++] = v;
+		vma_t *a = NULL, *b = NULL;
+		for (int i = 0; i < n && !a; i++)
+			for (int j = 0; j < n; j++)
+				if (i != j && near[i]->vaddr + near[i]->size == near[j]->vaddr && vma_mergeable(near[i], near[j])) {
+					a = near[i]; b = near[j];
+					break;
+				}
+		if (!a) return;
+		a->size += b->size;   /* a takes b's pages: anonymous, nothing else to move */
+		for (vma_t **pp = &vs->vmas; *pp; pp = &(*pp)->next)
+			if (*pp == b) { *pp = b->next; break; }
+		kfree(b);
+		vs->map_count--;
 	}
 }
 
@@ -323,6 +330,7 @@ void vma_free_space(vm_space_t *vs)
 		v = next;
 	}
 	vs->vmas = NULL;
+	vs->map_count = 0;
 	vma_reap(vs);
 }
 

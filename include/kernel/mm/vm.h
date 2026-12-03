@@ -39,6 +39,7 @@ typedef struct {
 	spinlock_t fault_lock; /* serializes fault resolution + the cursors below among shared threads */
 	struct vma *vmas;      /* mapped-region list; shared by all threads of this space */
 	struct vma *vma_gone;  /* removed file VMAs whose file is put after fault_lock is dropped */
+	uint32_t   map_count;  /* VMAs in the list (under fault_lock): vm.max_map_count's count */
 	uint64_t   mmap_next;  /* bump cursor for anon/file mmap placement (shared by all threads) */
 	uint64_t   huge1g_next;/* bump cursor for the 1 GB-hugepage VA window (shared by all threads) */
 	uint64_t   mmap32_next;/* MAP_32BIT's cursor where the arch has that window (0: its start) */
@@ -149,6 +150,9 @@ uint64_t  arch_pte_page(uint64_t e);
 /* vm.mmap_min_addr: nothing is mapped below it for a task without
  * CAP_SYS_RAWIO, so a kernel NULL dereference never lands on user memory */
 #define MMAP_MIN_ADDR 65536UL
+/* vm.max_map_count: the most VMAs a space may hold (mmap, and a split by munmap
+ * or mprotect, is ENOMEM past it) */
+extern int vm_max_map_count;
 void vma_free_space(vm_space_t *vs);
 
 /* vm_handle_fault: the page is past the end of the file it maps (SIGBUS, BUS_ADRERR) */

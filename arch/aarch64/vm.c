@@ -607,6 +607,10 @@ vm_space_t *vm_copy(vm_space_t *vs)
 	void *new_vs_phys = buddy_alloc(0);
 	if (!new_vs_phys) return NULL;
 	vm_space_t *new_vs = (vm_space_t *)PHYS_TO_VIRT(new_vs_phys);
+	/* every field from zero, as vm_create: one added later and not named
+	 * below kept the page's last contents (vm.max_map_count's count came out
+	 * as noise and refused every mmap after a fork) */
+	memset(new_vs, 0, sizeof(*new_vs));
 	new_vs->root = NULL;
 	new_vs->vmas = NULL;
 	new_vs->vma_gone = NULL;

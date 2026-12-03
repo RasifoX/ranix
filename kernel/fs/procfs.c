@@ -1112,7 +1112,7 @@ static int fill_sysctl(char *tmp, size_t sz, int type)
 	case PROC_F_SYS_PIPE_MAX: { pb_t b = {tmp,sz}; pb_u64(&b, pipe_max_size); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_TAINTED: { pb_t b = {tmp,sz}; pb_str(&b, "0\n"); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_DMESG_RESTRICT: { pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)dmesg_restrict); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
-	case PROC_F_SYS_MAX_MAP_COUNT:  { pb_t b = {tmp,sz}; pb_str(&b,"65530\n"); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_MAX_MAP_COUNT:  { pb_t b = {tmp,sz}; pb_u64(&b, (uint64_t)vm_max_map_count); pb_char(&b, '\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_DROP_CACHES:    { pb_t b = {tmp,sz}; pb_str(&b,"0\n"); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_MIN_FREE:       { pb_t b = {tmp,sz}; pb_u64(&b, vm_min_free_kbytes()); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_NR_HUGEPAGES:   { pb_t b = {tmp,sz}; pb_u64(&b, (uint64_t)huge2m_nr_total()); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
@@ -1462,6 +1462,7 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 	if (pr->type == PROC_F_SYS_DROP_CACHES || pr->type == PROC_F_SYS_MIN_FREE ||
 	    pr->type == PROC_F_SYS_NR_HUGEPAGES) return vm_sysctl_write(pr->type, buf, len);
 	if (pr->type == PROC_F_SYS_SWAPPINESS) return sysctl_write_root_int(buf, len, 200, &vm_swappiness);
+	if (pr->type == PROC_F_SYS_MAX_MAP_COUNT) return sysctl_write_root_int(buf, len, 0x7fffffff, &vm_max_map_count);
 	if (pr->type == PROC_F_SYS_SWAP_DRAIN) return sysctl_write_root_int(buf, len, 86400, &vm_swap_drain);
 	if (pr->type == PROC_F_SYS_LEAK_SCAN) return sysctl_write_root_int(buf, len, 86400, &vm_leak_scan);
 	if (pr->type == PROC_F_SYS_LEASE_BREAK) return sysctl_write_root_int(buf, len, 86400, &vfs_lease_break_time);
@@ -3644,6 +3645,7 @@ static vfs_inode_t *procfs_sysfile_inode(int type)
 	           type == PROC_F_SYS_SUID_DUMPABLE ||
 	           type == PROC_F_SYS_CORE_PATTERN ||
 	           type == PROC_F_SYS_SWAPPINESS ||
+	           type == PROC_F_SYS_MAX_MAP_COUNT ||
 	           type == PROC_F_SYS_MIN_FREE ||
 	           type == PROC_F_SYS_NR_HUGEPAGES ||
 	           type == PROC_F_SYS_SWAP_DRAIN ||
