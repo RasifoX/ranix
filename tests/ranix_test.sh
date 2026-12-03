@@ -856,6 +856,7 @@ check "c-forkkillstorm"    "OK"                 "$(timeout 120 /bin/test_forkkil
 check "c-cgkill"           "OK"                 "$(timeout 30 /bin/test_cgkill 2>&1 | tail -1)"
 check "c-cloneintocg"      "OK"                 "$(timeout 30 /bin/test_cloneintocg 2>&1 | tail -1)"
 check "c-memstat"          "OK"                 "$(timeout 30 /bin/test_memstat 2>&1 | tail -1)"
+check "c-cgdeleg"          "OK"                 "$(timeout 30 /bin/test_cgdeleg 2>&1 | tail -1)"
 check "c-proctask"         "OK"                 "$(timeout 30 /bin/test_proctask 2>&1 | tail -1)"
 check "c-threadself"       "OK"                 "$(timeout 30 /bin/test_threadself 2>&1 | tail -1)"
 check "c-tgkillsrch"       "OK"                 "$(timeout 30 /bin/test_tgkillsrch 2>&1 | tail -1)"

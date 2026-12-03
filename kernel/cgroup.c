@@ -51,6 +51,12 @@ typedef struct cgroup {
 	int             cpu_weight; /* cpu.weight: 1..10000, default 100 */
 	uint8_t         subtree;    /* cgroup.subtree_control: CG_C_* its children get */
 	uint8_t         removed;    /* rmdir took it: gone from the tree, still held by what charges it */
+	/* chown/chmod of its files (index CG_*) and its directory (CG_OWN_DIR), kept
+	 * here since their inodes are made afresh at each lookup: delegation */
+	uint32_t        own_set;
+	uid_t           own_uid[16];
+	gid_t           own_gid[16];
+	uint16_t        own_mode[16];
 	uint32_t        refs;       /* holders; a child, a task, a space, a file count one each */
 	uint32_t        gen;        /* bumped when the struct is parked */
 } cgroup_t;
@@ -599,6 +605,68 @@ static ssize_t cg_subtree_write(cgroup_t *cg, const char *kb, size_t len)
 }
 
 typedef struct { cgroup_t *cg; uint32_t gen; int file; } cg_priv_t;   /* file=-1 → directory */
+#define CG_OWN_DIR 15   /* own_* index of the directory itself */
+_Static_assert(CG_NFILES <= CG_OWN_DIR, "own_* has a slot per cgroupfs file and one for the directory");
+
+/* the ownership chown/chmod gave a file (or the directory), else root's */
+static void cg_own_apply(const cgroup_t *cg, int idx, vfs_inode_t *in)
+{
+	if (!(cg->own_set & (1u << idx))) return;
+	in->uid = cg->own_uid[idx];
+	in->gid = cg->own_gid[idx];
+	in->mode = (in->mode & 0xF000) | cg->own_mode[idx];
+}
+
+/* chown, chmod (the VFS checked who may): applied, and kept with the cgroup */
+static int cg_setattr(vfs_inode_t *in, const vfs_iattr_t *a)
+{
+	cg_priv_t *pr = in->priv;
+	int r = vfs_iattr_apply(in, a);
+	if (r || !(a->valid & (ATTR_MODE | ATTR_UID | ATTR_GID))) return r;
+	if (pr->gen != pr->cg->gen) return -ENOENT;
+	int idx = pr->file < 0 ? CG_OWN_DIR : pr->file;
+	uint64_t f = spin_lock_irq(&cg_lock);
+	pr->cg->own_uid[idx]  = in->uid;
+	pr->cg->own_gid[idx]  = in->gid;
+	pr->cg->own_mode[idx] = (uint16_t)(in->mode & 07777);
+	pr->cg->own_set |= 1u << idx;
+	spin_unlock_irq(&cg_lock, f);
+	return 0;
+}
+
+/* cgroup.procs remembers who opened it: a migration is checked with the
+ * opener's credentials, not the writer's (Linux 1756d7994ad8, CVE-2021-4197:
+ * an fd an unprivileged task opened and a privileged one wrote moved tasks
+ * past delegation). priv: 1 | opener is root (2) | opener euid << 2 */
+static int cg_file_open(vfs_inode_t *in, vfs_file_t *f, int flags)
+{
+	(void)flags;
+	cg_priv_t *pr = in->priv;
+	if (pr && pr->file == 0 /* CG_PROCS */) {
+		process_t *me = task_current();
+		int root = me->euid == 0 || capable_task(me, CAP_DAC_OVERRIDE);
+		f->priv = (void *)(uintptr_t)(1u | (root ? 2u : 0u) | ((uintptr_t)me->euid << 2));
+	}
+	return 0;
+}
+
+/* Linux cgroup_procs_write_permission: moving a task from its cgroup to dst
+ * takes write access to cgroup.procs of their common ancestor, for the opener */
+static int cg_migrate_permitted(const vfs_file_t *f, const cgroup_t *src, const cgroup_t *dst)
+{
+	uintptr_t o = (uintptr_t)f->priv;
+	if (!(o & 1) || (o & 2)) return 1;
+	uid_t euid = (uid_t)(o >> 2);
+	const cgroup_t *com = dst;
+	for (; com; com = com->parent) {
+		const cgroup_t *c = src;
+		while (c && c != com) c = c->parent;
+		if (c) break;
+	}
+	if (!com || !(com->own_set & 1u)) return 0;   /* root's, 0644 */
+	if (com->own_uid[0] == euid) return (com->own_mode[0] & 0200) != 0;
+	return (com->own_mode[0] & 0002) != 0;
+}
 
 static vfs_inode_t *cg_dir_inode(cgroup_t *cg);
 
@@ -801,7 +869,10 @@ static ssize_t cg_file_write(vfs_file_t *f, const void *buf, size_t len)
 		if (!t) return -ESRCH;
 		if (!pid) proc_hold(t);
 		ssize_t ret = (ssize_t)len;
-		if (!task_may_control(t, CAP_SYS_ADMIN))
+		uint64_t fl = spin_lock_irq(&cg_lock);
+		int allowed = cg_migrate_permitted(f, t->cgroup ? (cgroup_t *)t->cgroup : &cgroup_root, pr->cg);
+		spin_unlock_irq(&cg_lock, fl);
+		if (!allowed || !task_may_control(t, CAP_SYS_ADMIN))
 			ret = -13; /* EACCES */
 		else {
 			int r = proc_move_cgroup(t, pr->cg);
@@ -814,7 +885,8 @@ static ssize_t cg_file_write(vfs_file_t *f, const void *buf, size_t len)
 	return -EINVAL;   /* read-only file */
 }
 
-static vfs_fops_t cg_file_fops = { .read = cg_file_read, .write = cg_file_write };
+static vfs_iops_t cg_file_iops = { .setattr = cg_setattr };
+static vfs_fops_t cg_file_fops = { .open = cg_file_open, .read = cg_file_read, .write = cg_file_write };
 
 static vfs_inode_t *cg_file_inode(cgroup_t *cg, int file)
 {
@@ -829,6 +901,8 @@ static vfs_inode_t *cg_file_inode(cgroup_t *cg, int file)
 	if (!pr) { kfree(in); return NULL; }
 	pr->cg = cg; pr->gen = cg->gen; pr->file = file;
 	in->priv = pr;
+	in->iops = &cg_file_iops;
+	cg_own_apply(cg, file, in);
 	return in;
 }
 
@@ -935,7 +1009,8 @@ void *cgroup_fork_target(vfs_file_t *f, int *err)
 	return cg;
 }
 
-static vfs_iops_t cg_dir_iops = { .lookup = cg_lookup, .readdir = cg_readdir, .mkdir = cg_mkdir, .unlink = cg_rmdir };
+static vfs_iops_t cg_dir_iops = { .lookup = cg_lookup, .readdir = cg_readdir, .mkdir = cg_mkdir, .unlink = cg_rmdir,
+                                   .setattr = cg_setattr };
 static vfs_fops_t cg_dir_fops = { 0 };
 
 static vfs_inode_t *cg_dir_inode(cgroup_t *cg)
@@ -954,6 +1029,7 @@ static vfs_inode_t *cg_dir_inode(cgroup_t *cg)
 	if (!pr) { kfree(in); return NULL; }
 	pr->cg = cg; pr->gen = cg->gen; pr->file = -1;
 	in->priv = pr;
+	cg_own_apply(cg, CG_OWN_DIR, in);
 	return in;
 }
 
