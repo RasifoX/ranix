@@ -1539,8 +1539,12 @@ static int mq_name_in(const char *uname, char *kname)
     long n = strncpy_from_user(tmp, uname, sizeof tmp);
     if (n < 0) return -EFAULT;
     if (n >= 256) return -ENAMETOOLONG;
-    if (!n) return -EACCES;   /* as Linux's lookup of an empty name */
+    /* as Linux measured (6.8): an empty name is ENOENT (only glibc says
+     * EINVAL, before the call); a '/' anywhere, "." and ".." are EACCES (the
+     * mqueue root's own entries; Ranix made queues by those two names) */
+    if (!n) return -ENOENT;
     for (long i = 0; i < n; i++) if (tmp[i] == '/') return -EACCES;
+    if (!strcmp(tmp, ".") || !strcmp(tmp, "..")) return -EACCES;
     memcpy(kname, tmp, (size_t)n + 1);
     return 0;
 }
