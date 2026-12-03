@@ -258,6 +258,9 @@ static uint64_t core_vma_size(process_t *proc, vma_t *v)
 	int shared = (v->flags & VMA_SHARED) != 0;
 	if (v->flags & (VMA_HUGE | VMA_HUGE_1G)) return (flt & (shared ? 0x40 : 0x20)) ? v->size : 0;
 	if (v->flags & VMA_ANON) return (flt & (shared ? 0x02 : 0x01)) ? v->size : 0;
+	/* shared anonymous memory and a memfd: a shmem file without links, which
+	 * Linux files as anonymous shared (vma_dump_size) */
+	if (v->file && v->file->inode && v->file->inode->memfd) return (flt & (shared ? 0x02 : 0x01)) ? v->size : 0;
 	if (shared) return (flt & 0x08) ? v->size : 0;
 	if ((v->flags & VMA_WRITE) && (flt & 0x01)) return v->size;
 	if (flt & 0x04) return v->size;

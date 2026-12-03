@@ -141,6 +141,9 @@ static void give_back(void)
 
 	m = mmap(NULL, 8 * MIB, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
 	CHECK(m != MAP_FAILED, "shared anon");
+	/* its pages come when touched, as Linux's (it was all allocated at mmap) */
+	CHECK(used() <= base + SLACK, "untouched shared anon costs nothing");
+	touch(m, 8 * MIB);
 	CHECK(used() >= base + 8 * MIB, "shared anon is charged");
 	munmap(m, 8 * MIB);
 	CHECK(used() <= base + SLACK, "shared anon uncharges");
