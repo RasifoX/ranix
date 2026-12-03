@@ -1102,14 +1102,19 @@ static long sys_setgroups(int size, const gid_t *list) {
 	return 0;
 }
 
-/* seed per-process rlimits on first use: infinite except NOFILE (FD_MAX) and
- * the stack's soft limit (8 MB, as Linux) */
+/* RLIMIT_NOFILE's hard default: 4096, as Linux INR_OPEN_MAX (the soft one is
+ * FD_MAX, 1024 as INR_OPEN_CUR). It was FD_MAX too, so no unprivileged program
+ * could raise its own soft limit (LTP pipe15 wants 2051 and stopped at TCONF). */
+#define NOFILE_HARD_DEFAULT (FD_MAX > 4096 ? FD_MAX : 4096)
+
+/* seed per-process rlimits on first use: infinite except NOFILE (FD_MAX soft,
+ * NOFILE_HARD_DEFAULT hard) and the stack's soft limit (8 MB, as Linux) */
 static void rlimit_seed(process_t *p)
 {
 	if (p->rlim_set) return;
 	for (int i = 0; i < RLIM_NLIMITS; i++) { p->rlim_cur[i] = RLIM_INFINITY; p->rlim_max[i] = RLIM_INFINITY; }
 	p->rlim_cur[RLIMIT_NOFILE] = FD_MAX;
-	p->rlim_max[RLIMIT_NOFILE] = FD_MAX;
+	p->rlim_max[RLIMIT_NOFILE] = NOFILE_HARD_DEFAULT;
 	p->rlim_cur[RLIMIT_STACK]  = RLIMIT_STACK_DEFAULT;
 	/* the queued-signal cap the kernel applies, shown as the limit it is */
 	p->rlim_cur[RLIMIT_SIGPENDING] = p->rlim_max[RLIMIT_SIGPENDING] = SIGQUEUE_MAX;
