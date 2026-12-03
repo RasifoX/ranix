@@ -53,4 +53,6 @@ extern int fs_nr_open;
 struct process;
 /* copy p's limits to every other thread of its group (under the scheduler lock) */
 void rlimit_store_group(struct process *p);
+/* a task's limit as getrlimit would give it (seeded on first use): /proc/PID/limits */
+void rlimit_get(struct process *p, int res, uint64_t *cur, uint64_t *max);
 #endif

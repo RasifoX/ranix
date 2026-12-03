@@ -1124,6 +1124,13 @@ static void rlimit_seed(process_t *p)
 
 int fs_nr_open = 1048576;
 
+void rlimit_get(process_t *p, int res, uint64_t *cur, uint64_t *max)
+{
+	rlimit_seed(p);
+	*cur = p->rlim_cur[res];
+	*max = p->rlim_max[res];
+}
+
 void ptimer_rlimit_kick(void);   /* sys/syscall_timer.c: it watches RLIMIT_CPU */
 
 static long do_setrlimit(process_t *p, int res, uint64_t cur, uint64_t max)

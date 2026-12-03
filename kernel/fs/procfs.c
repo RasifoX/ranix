@@ -778,9 +778,11 @@ typedef struct {
 #define PROC_F_P_SMAPS   126   /* /proc/PID/smaps */
 #define PROC_F_P_SMAPS_ROLLUP 127   /* /proc/PID/smaps_rollup */
 #define PROC_F_P_COREFILTER   128   /* /proc/PID/coredump_filter */
+#define PROC_F_P_LIMITS       131   /* /proc/PID/limits */
 #define PROC_F_SYS_PIPE_USER_SOFT 129   /* /proc/sys/fs/pipe-user-pages-soft */
 #define PROC_F_SYS_PIPE_USER_HARD 130   /* /proc/sys/fs/pipe-user-pages-hard */
 static int fill_proc_corefilter(char *buf, size_t sz, int pid);
+static int fill_proc_limits(char *buf, size_t sz, int pid);
 #define PROC_F_P_STATM   19
 #define PROC_F_P_SYSCALL 96
 #define PROC_F_P_AUXV    97
@@ -978,6 +980,7 @@ static const struct {
 	{ "mounts",    PROC_F_MOUNTS },        /* what /proc/mounts shows */
 	{ "oom_score_adj", PROC_F_P_OOMADJ },
 	{ "coredump_filter", PROC_F_P_COREFILTER },
+	{ "limits",          PROC_F_P_LIMITS },
 	{ "oom_score", PROC_F_P_OOMSCORE },
 	{ "environ",   PROC_F_P_ENVIRON },     /* listed; the lookup makes its own inode */
 };
@@ -1184,6 +1187,7 @@ static int procfs_fill(procfs_inode_priv_t *pr, char *tmp, size_t sz)
 	case PROC_F_P_SMAPS:  n = fill_proc_smaps(tmp,   sz, pr->pid, 0); break;
 	case PROC_F_P_SMAPS_ROLLUP: n = fill_proc_smaps(tmp, sz, pr->pid, 1); break;
 	case PROC_F_P_COREFILTER: n = fill_proc_corefilter(tmp, sz, pr->pid); break;
+	case PROC_F_P_LIMITS:     n = fill_proc_limits(tmp, sz, pr->pid); break;
 	case PROC_F_P_COMM:   n = fill_proc_comm(tmp,    sz, pr->pid); break;
 	case PROC_F_NET_DEV:   n = fill_net_dev(tmp,   sz); break;
 	case PROC_F_NET_TCP:   n = fill_net_tcp(tmp,   sz); break;
@@ -1245,6 +1249,66 @@ static ssize_t procfs_file_read(vfs_file_t *f, void *buf, size_t len)
 
 /* oom_score_adj: -1000..1000; anyone may make themselves a likelier victim,
  * lowering takes root */
+/* /proc/PID/limits: the task's resource limits as Linux's table (fs/proc/base.c
+ * lnames, rows by limit number, which the ABI sets: mips orders them its own
+ * way), so prlimit(1), ulimit wrappers and monitoring read them; everyone may */
+static void pb_pad(pb_t *b, const char *s, int w)
+{
+	int n = 0;
+	for (; s[n]; n++) pb_char(b, s[n]);
+	for (; n < w; n++) pb_char(b, ' ');
+}
+
+static void pb_limit(pb_t *b, uint64_t v)
+{
+	char t[24];
+	if (v == RLIM_INFINITY) { pb_pad(b, "unlimited", 20); return; }
+	int i = 23; t[i] = 0;
+	do { t[--i] = (char)('0' + v % 10); v /= 10; } while (v);
+	pb_pad(b, t + i, 20);
+}
+
+static int fill_proc_limits(char *buf, size_t sz, int pid)
+{
+	static const struct { const char *name, *unit; } ln[RLIM_NLIMITS] = {
+		[RLIMIT_CPU]        = { "Max cpu time",          "seconds" },
+		[RLIMIT_FSIZE]      = { "Max file size",         "bytes" },
+		[2]                 = { "Max data size",         "bytes" },   /* RLIMIT_DATA */
+		[RLIMIT_STACK]      = { "Max stack size",        "bytes" },
+		[RLIMIT_CORE]       = { "Max core file size",    "bytes" },
+		[RLIMIT_RSS]        = { "Max resident set",      "bytes" },
+		[RLIMIT_NPROC]      = { "Max processes",         "processes" },
+		[RLIMIT_NOFILE]     = { "Max open files",        "files" },
+		[RLIMIT_MEMLOCK]    = { "Max locked memory",     "bytes" },
+		[RLIMIT_AS]         = { "Max address space",     "bytes" },
+		[10]                = { "Max file locks",        "locks" },   /* RLIMIT_LOCKS */
+		[RLIMIT_SIGPENDING] = { "Max pending signals",   "signals" },
+		[12]                = { "Max msgqueue size",     "bytes" },   /* RLIMIT_MSGQUEUE */
+		[13]                = { "Max nice priority",     0 },
+		[14]                = { "Max realtime priority", 0 },
+		[15]                = { "Max realtime timeout",  "us" },
+	};
+	process_t *p = find_proc(pid);
+	if (!p) return 0;
+	pb_t b = {buf, sz};
+	pb_pad(&b, "Limit", 25); pb_char(&b, ' ');
+	pb_pad(&b, "Soft Limit", 20); pb_char(&b, ' ');
+	pb_pad(&b, "Hard Limit", 20); pb_char(&b, ' ');
+	pb_pad(&b, "Units", 10); pb_char(&b, '\n');
+	for (int i = 0; i < RLIM_NLIMITS; i++) {
+		if (!ln[i].name) continue;
+		uint64_t cur, max;
+		rlimit_get(p, i, &cur, &max);
+		pb_pad(&b, ln[i].name, 25); pb_char(&b, ' ');
+		pb_limit(&b, cur); pb_char(&b, ' ');
+		pb_limit(&b, max); pb_char(&b, ' ');
+		if (ln[i].unit) pb_pad(&b, ln[i].unit, 10);
+		pb_char(&b, '\n');
+	}
+	proc_put(p);
+	return (int)(sz - b.rem);
+}
+
 /* /proc/PID/coredump_filter: which mappings a core dump holds, "%08x" as Linux */
 static int fill_proc_corefilter(char *buf, size_t sz, int pid)
 {
