@@ -73,8 +73,7 @@ static long sys_unshare(unsigned long flags)
 	/* as Linux check_unshare_flags, before any permission check: an unknown
 	 * flag is EINVAL (unshare(-1) succeeded), and unsharing the thread, the
 	 * signal table or the address space is only possible for a task that
-	 * already has them alone, which leaves nothing to do. SYSVSEM: Ranix keeps
-	 * no semaphore undo list, so there is none to detach. */
+	 * already has them alone, which leaves nothing to do. SYSVSEM: below. */
 	const unsigned long known = UNSHARE_VM | CLONE_FS | CLONE_FILES | UNSHARE_SIGHAND |
 	                            UNSHARE_THREAD | UNSHARE_SYSVSEM | CLONE_NEW_ANY | CLONE_NEWTIME;
 	if (flags & ~known) return -EINVAL;
@@ -91,6 +90,9 @@ static long sys_unshare(unsigned long flags)
 	if ((flags & (UNSHARE_SIGHAND | UNSHARE_VM)) && p->sighand && p->sighand->refcount > 1)
 		return -EINVAL;
 	if (!may_create_ns(p, flags)) return -EPERM;
+	/* SYSVSEM, as Linux exit_sem: the SEM_UNDO list is let go (applied if this
+	 * was its last holder) and the task starts with none */
+	if (flags & UNSHARE_SYSVSEM) sem_undo_put(p);
 	if (flags & CLONE_FILES) {   /* a private copy: closes here stop reaching the others */
 		int e = fd_table_unshare(&p->fds);
 		if (e) return e;
@@ -1801,6 +1803,7 @@ static long sys_kcmp(pid_t pid1, pid_t pid2, int type, unsigned long idx1, unsig
 	case 3: x = a->fs; y = b->fs; break;        /* KCMP_FS: root, cwd and umask (CLONE_FS) */
 	case 4: x = a->sighand; y = b->sighand; break;   /* KCMP_SIGHAND */
 	case 5: x = (const void *)(uintptr_t)a->io_id; y = (const void *)(uintptr_t)b->io_id; break;   /* KCMP_IO (CLONE_IO) */
+	case 6: x = a->semundo; y = b->semundo; break;   /* KCMP_SYSVSEM: the SEM_UNDO list (CLONE_SYSVSEM) */
 	default: r = -22; goto out;
 	}
 	r = x == y ? 0 : (uintptr_t)x < (uintptr_t)y ? 1 : 2;

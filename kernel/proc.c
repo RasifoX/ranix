@@ -451,6 +451,9 @@ static void copy_task_state(process_t *child, process_t *parent, uint64_t clone_
 	}
 	child->oom_score_adj = parent->oom_score_adj;
 	child->coredump_filter_x = parent->coredump_filter_x;
+	/* CLONE_SYSVSEM: one SEM_UNDO list for both, as threads have; else none
+	 * (a new thread takes the group's after this, in proc_clone_thread_ex) */
+	child->semundo = (clone_flags & 0x00040000) ? sem_undo_share(parent, 1) : NULL;
 	child->uname_linux   = parent->uname_linux;
 	child->ctty          = parent->ctty;
 	child->ctty_fops     = parent->ctty_fops;
@@ -609,6 +612,21 @@ void proc_rusage_counts(process_t *p, int thread_only, uint64_t out[7])
 }
 
 /* Release what a half-made forked child holds (not the PCB, not its pid ns). */
+/* A SEM_UNDO list made now is the whole thread group's: set it on every live
+ * task of p's group that has none (sem_lock held by the caller, then sched_lock). */
+int proc_group_set_semundo(process_t *p, struct sem_undo_list *l)
+{
+	int n = 0;
+	uint64_t f = spin_lock_irq(&sched_lock);
+	for (process_t *t = proctab[0]->next; t && t != proctab[0]; t = t->next)
+		if (t->tgid == p->tgid && !t->semundo && t->state != PROC_DEAD && t->state != PROC_ZOMBIE) {
+			t->semundo = l;
+			n++;
+		}
+	spin_unlock_irq(&sched_lock, f);
+	return n;
+}
+
 static void fork_undo(process_t *child)
 {
 	fs_put(child->fs);
@@ -625,6 +643,7 @@ static void fork_undo(process_t *child)
 	if (child->user_ns) user_ns_put(child->user_ns);
 	if (child->net_ns) net_ns_put(child->net_ns);
 	if (child->cgroup_ns) cgroup_ns_put(child->cgroup_ns);
+	if (child->semundo) sem_undo_put(child);   /* a CLONE_SYSVSEM hold it never used */
 }
 
 /* CLONE_CHILD_SETTID on a fork: the tid goes into the child's own copy of
@@ -987,6 +1006,7 @@ pid_t proc_clone_thread_ex(uint64_t newsp, uint64_t tls, uint32_t *ctid, uint32_
 	if (!child->fs) goto fail;
 
 	copy_task_state(child, parent, 0);
+	child->semundo = sem_undo_share(parent, 0);   /* the group's list, if it has one */
 
 	/* Threads share signal dispositions (CLONE_SIGHAND) but each has its own
 	 * blocked mask, inherited from the creator. */
@@ -1572,6 +1592,8 @@ void task_exit(void)
 	 * so only the last thread using its fd table lets them go */
 	if (!p->fds || (int32_t)p->fds->refcount <= 1)
 		vfs_posix_drop_pid((int)p->tgid);
+	/* SEM_UNDO: the last task holding the list applies it */
+	sem_undo_put(p);
 
 	exit_user_state(p);
 

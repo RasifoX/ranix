@@ -293,6 +293,7 @@ check "c-hwclock"     "OK"            "$(timeout 8 /bin/test_hwclock 2>&1 | tail
 check "c-tz"         "OK"            "$(timeout 8 /bin/test_tz 2>/dev/null)"
 check "c-coredump"   "OK"            "$(timeout 12 /bin/test_coredump 2>/dev/null)"
 check "c-coredontdump" "OK"            "$(timeout 20 /bin/test_coredontdump 2>&1 | tail -1)"
+check "c-semundo"       "OK"            "$(timeout 30 /bin/test_semundo 2>&1 | tail -1)"
 check "core-pattern"  "core"          "$(cat /proc/sys/kernel/core_pattern 2>/dev/null | tr -d "\n")"
 check "c-pivot-root"  "OK"            "$(timeout 10 /bin/test_pivot 2>/dev/null)"
 check "c-pcicaps"     "OK"            "$(timeout 8 /bin/test_pcicaps 2>/dev/null)"

@@ -455,21 +455,96 @@ static long sys_semget(key_t key, int nsems, int semflg)
 typedef struct { uint16_t sem_num; int16_t sem_op; int16_t sem_flg; } sembuf_t;
 
 #define IPC_NOWAIT 04000
+#define SEM_UNDO   0x1000
+#define SEMOPM_    SEM_NSEMS_MAX   /* ops per semop (SEMOPM, defined with semctl's below) */
+#define SEMAEM     SEMVMX   /* the largest adjustment an undo entry may hold */
 
-static long sys_semop(int semid, const sembuf_t *usops, size_t nsops)
+/* SEM_UNDO, as Linux: each SEM_UNDO op adds its opposite to the caller's
+ * adjustment for that semaphore; when the last task holding the list exits
+ * the adjustments are applied (clamped to 0..SEMVMX) and sleepers woken, so a
+ * process killed holding a semaphore gives it back. Ranix took the flag and
+ * kept nothing (a child's +3 stayed after its exit). SETVAL and SETALL clear
+ * the semaphore's adjustments everywhere; an entry whose array went (IPC_RMID,
+ * a reused slot: seq) is dropped. Lists and entries change under sem_lock. */
+typedef struct sem_undo {
+    struct sem_undo *next;
+    int      semid;
+    uint32_t seq;
+    int16_t  adj[SEM_NSEMS_MAX];
+} sem_undo_t;
+
+struct sem_undo_list {
+    struct sem_undo_list *next, *prev;   /* every list, for SETVAL/SETALL */
+    int        refcount;
+    sem_undo_t *head;
+};
+
+static struct sem_undo_list *sem_lists;
+
+/* SETVAL (semnum >= 0) or SETALL (-1): that array's adjustments go. sem_lock held. */
+static void sem_undo_clear_locked(int semid, uint32_t seq, int semnum)
 {
-    if (semid < 0 || semid >= SEM_MAX) return -EINVAL;
-    if (nsops == 0 || nsops > SEM_NSEMS_MAX) return -EINVAL;
+    for (struct sem_undo_list *l = sem_lists; l; l = l->next)
+        for (sem_undo_t *u = l->head; u; u = u->next)
+            if (u->semid == semid && u->seq == seq) {
+                if (semnum >= 0) u->adj[semnum] = 0;
+                else __builtin_memset(u->adj, 0, sizeof(u->adj));
+            }
+}
 
-    sembuf_t sops[SEM_NSEMS_MAX];
-    if (copy_from_user(sops, usops, nsops * sizeof(sembuf_t)) != 0) return -EFAULT;
+/* Make sure p's group has a list (make) and take a hold on it for a new task.
+ * A list made now is set on every thread of the group, which shares it. */
+struct sem_undo_list *sem_undo_share(process_t *parent, int make)
+{
+    struct sem_undo_list *nl = (make && !parent->semundo) ? kmalloc(sizeof(*nl)) : NULL;
+    if (nl) __builtin_memset(nl, 0, sizeof(*nl));
+    uint64_t f = spin_lock_irq(&sem_lock);
+    struct sem_undo_list *l = parent->semundo;
+    if (!l && nl) {
+        l = nl; nl = NULL;
+        l->next = sem_lists;
+        if (sem_lists) sem_lists->prev = l;
+        sem_lists = l;
+        l->refcount += proc_group_set_semundo(parent, l);
+    }
+    if (l) l->refcount++;
+    spin_unlock_irq(&sem_lock, f);
+    if (nl) kfree(nl);
+    return l;
+}
 
-    for (size_t i = 0; i < nsops; i++)
-        if (sops[i].sem_num >= SEM_NSEMS_MAX) return -EFBIG;
+/* p lets go of its list; the last hold applies it. */
+void sem_undo_put(process_t *p)
+{
+    uint64_t f = spin_lock_irq(&sem_lock);
+    struct sem_undo_list *l = p->semundo;
+    p->semundo = NULL;
+    if (!l || --l->refcount > 0) { spin_unlock_irq(&sem_lock, f); return; }
+    if (l->prev) l->prev->next = l->next; else sem_lists = l->next;
+    if (l->next) l->next->prev = l->prev;
+    sem_undo_t *u = l->head;
+    for (sem_undo_t *e = u; e; e = e->next) {
+        sem_arr_t *arr = &sem_arrs[e->semid];
+        if (!arr->valid || arr->seq != e->seq) continue;
+        int any = 0;
+        for (int i = 0; i < arr->nsems; i++) {
+            if (!e->adj[i]) continue;
+            int v = arr->sems[i].val + e->adj[i];
+            arr->sems[i].val = (int16_t)(v < 0 ? 0 : v > SEMVMX ? SEMVMX : v);
+            arr->sems[i].pid = (int)p->tgid;
+            any = 1;
+        }
+        if (any) { arr->otime = ipc_now(); wake_up(&arr->wq); }
+    }
+    spin_unlock_irq(&sem_lock, f);
+    while (u) { sem_undo_t *n = u->next; kfree(u); u = n; }
+    kfree(l);
+}
 
-    /* waiting for zero only reads; anything else alters */
-    int alter = 0;
-    for (size_t i = 0; i < nsops; i++) alter |= sops[i].sem_op != 0;
+/* semop's wait-and-apply loop; *spare is an undo entry it may take */
+static long sem_op_run(int semid, const sembuf_t *sops, size_t nsops, int alter, int undo,
+                       process_t *me, sem_undo_t **spare)
+{
     uint32_t seq = 0;
     int first = 1;
     while (1) {
@@ -498,6 +573,27 @@ static long sys_semop(int semid, const sembuf_t *usops, size_t nsops)
             if (v > SEMVMX) { spin_unlock_irq(&sem_lock, f); return -ERANGE; }   /* ERANGE */
             vals[n] = v;
         }
+        if (blocked < 0 && undo) {
+            /* the adjustments must fit too (Linux: ERANGE past SEMAEM) */
+            sem_undo_t *u = me->semundo ? me->semundo->head : NULL;
+            while (u && !(u->semid == semid && u->seq == seq)) u = u->next;
+            int16_t adj[SEM_NSEMS_MAX];
+            if (u) __builtin_memcpy(adj, u->adj, sizeof(adj)); else __builtin_memset(adj, 0, sizeof(adj));
+            for (size_t i = 0; i < nsops; i++) {
+                if (!(sops[i].sem_flg & SEM_UNDO)) continue;
+                int a = adj[sops[i].sem_num] - sops[i].sem_op;
+                if (a < -SEMAEM - 1 || a > SEMAEM) { spin_unlock_irq(&sem_lock, f); return -ERANGE; }
+                adj[sops[i].sem_num] = (int16_t)a;
+            }
+            if (!u && me->semundo) {
+                u = *spare; *spare = NULL;
+                __builtin_memset(u, 0, sizeof(*u));
+                u->semid = semid; u->seq = seq;
+                u->next = me->semundo->head;
+                me->semundo->head = u;
+            }
+            if (u) __builtin_memcpy(u->adj, adj, sizeof(adj));
+        }
         if (blocked < 0) {
             for (int i = 0; i < arr->nsems; i++) arr->sems[i].val = (int16_t)vals[i];
             for (size_t i = 0; i < nsops; i++) arr->sems[sops[i].sem_num].pid = ipc_pid();
@@ -521,6 +617,40 @@ static long sys_semop(int semid, const sembuf_t *usops, size_t nsops)
         spin_unlock_irq(&sem_lock, f);
         if (task_has_actionable_signal()) return -EINTR;
     }
+}
+
+static long sys_semop(int semid, const sembuf_t *usops, size_t nsops)
+{
+    if (semid < 0 || semid >= SEM_MAX) return -EINVAL;
+    if (nsops == 0) return -EINVAL;
+    if (nsops > SEMOPM_) return -E2BIG;   /* more ops than one call takes (Linux; LTP semop02) */
+
+    sembuf_t sops[SEM_NSEMS_MAX];
+    if (copy_from_user(sops, usops, nsops * sizeof(sembuf_t)) != 0) return -EFAULT;
+
+    for (size_t i = 0; i < nsops; i++)
+        if (sops[i].sem_num >= SEM_NSEMS_MAX) return -EFBIG;
+
+    /* waiting for zero only reads; anything else alters */
+    int alter = 0, undo = 0;
+    for (size_t i = 0; i < nsops; i++) {
+        alter |= sops[i].sem_op != 0;
+        undo |= (sops[i].sem_flg & SEM_UNDO) && sops[i].sem_op != 0;
+    }
+    /* the list and an entry made before sem_lock is taken */
+    process_t *me = task_current();
+    if (undo && !me->semundo) {
+        struct sem_undo_list *held = sem_undo_share(me, 1);
+        if (!held) return -ENOMEM;
+        uint64_t hf = spin_lock_irq(&sem_lock);
+        held->refcount--;   /* only made: me holds it through its own pointer */
+        spin_unlock_irq(&sem_lock, hf);
+    }
+    sem_undo_t *spare = undo ? kmalloc(sizeof(*spare)) : NULL;
+    if (undo && !spare) return -ENOMEM;
+    long r = sem_op_run(semid, sops, nsops, alter, undo, me, &spare);
+    if (spare) kfree(spare);
+    return r;
 }
 
 #define GETPID   11
@@ -580,6 +710,7 @@ static long sys_semctl(int semid, int semnum, int cmd, uint64_t arg)
         if ((int)arg < 0 || (int)arg > SEMVMX) { ret = -34; break; }   /* ERANGE */
         arr->sems[semnum].val = (int16_t)arg;
         arr->sems[semnum].pid = ipc_pid();
+        sem_undo_clear_locked(semid, arr->seq, semnum);   /* a set value owes nothing back */
         arr->ctime = ipc_now();
         wake_up(&arr->wq);   /* sleepers recheck their whole op list */
         break;
@@ -607,6 +738,7 @@ static long sys_semctl(int semid, int semnum, int cmd, uint64_t arg)
         /* removed, or the slot went to another array, while we copied */
         if (!arr->valid || arr->seq != seq) { ret = -43; break; }   /* EIDRM */
         for (int i = 0; i < nsems; i++) arr->sems[i].val = (int16_t)vals[i];
+        sem_undo_clear_locked(semid, arr->seq, -1);
         arr->ctime = ipc_now();
         wake_up(&arr->wq);
         break;
