@@ -935,6 +935,15 @@ void clock_boottime_caller(int64_t *sec, int64_t *nsec)
 	*nsec = t % 1000000000LL;
 }
 
+/* CLOCK_BOOTTIME without a namespace's offset: what a task's start and the boot
+ * epoch are measured on (Linux start_boottime, getboottime64). */
+uint64_t clock_boottime_ns(void)
+{
+	int64_t s, n;
+	mono_time(&s, &n);
+	return (uint64_t)(s * 1000000000LL + n + g_boot_off_sec * 1000000000LL + g_boot_off_nsec);
+}
+
 /* After a sleep: the raw clock was re-anchored at mono_at_entry_ns (arch_clock_rebase),
  * so MONOTONIC continues from where it stopped; the offsets take the sleep. */
 void clock_sleep_resume(uint64_t mono_at_entry_ns, uint64_t slept_ns)

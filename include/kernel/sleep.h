@@ -83,6 +83,7 @@ void clock_boot_offset(int64_t *sec, int64_t *nsec);
 void clock_real_now(int64_t *sec, int64_t *nsec);   /* CLOCK_REALTIME, for the kernel's own use */
 int64_t timens_offset_ns(int clkid);                       /* the caller's time namespace offset for a clock */
 void clock_boottime_caller(int64_t *sec, int64_t *nsec);   /* CLOCK_BOOTTIME as the caller sees it */
+uint64_t clock_boottime_ns(void);   /* CLOCK_BOOTTIME of the initial namespace, ns: boot instants (btime, a task's start) */
 
 /* the arch side (arch/x86_64/sleep.c) */
 #define WAKE_NONE    0

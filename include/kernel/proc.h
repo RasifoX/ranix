@@ -322,6 +322,7 @@ typedef struct process {
 
 	/* kernel_ticks when the PCB was created, for /proc/<pid>/stat starttime */
 	uint64_t        start_tick;
+	uint64_t        start_boot_ns;   /* CLOCK_BOOTTIME at creation: /proc/PID/stat starttime, as uptime is measured */
 
 	/* namespaces (shared on fork, copied on unshare) */
 	struct uts_namespace  *uts_ns;

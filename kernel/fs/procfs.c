@@ -222,10 +222,14 @@ static int fill_stat(char *buf, size_t sz)
 	}
 	pb_str(&b, "intr 0\n");
 	pb_str(&b, "ctxt 0\n");
-	{   /* boot epoch: ps STARTED = btime + starttime/CLK_TCK, vmstat reads it too */
+	{   /* boot epoch: ps STARTED = btime + starttime/CLK_TCK, vmstat reads it too.
+		 * The wall clock less CLOCK_BOOTTIME, as Linux getboottime64: it was less
+		 * the tick count, which falls behind the clock when ticks are lost (a
+		 * guest), so btime + /proc/uptime ran seconds ahead of the time */
 		int64_t sec, nsec;
 		ranix_walltime(&sec, &nsec);
-		int64_t boot = sec - (int64_t)(kernel_ticks / TIMER_HZ);
+		uint64_t bt = clock_boottime_ns();
+		int64_t boot = sec - (int64_t)(bt / 1000000000ULL) - (nsec < (int64_t)(bt % 1000000000ULL) ? 1 : 0);
 		pb_str(&b, "btime "); pb_u64(&b, boot > 0 ? (uint64_t)boot : 0); pb_char(&b, '\n');
 	}
 	pb_str(&b, "processes "); pb_u64(&b, (uint64_t)task_count()); pb_char(&b, '\n');
@@ -463,7 +467,11 @@ static int fill_proc_stat(char *buf, size_t sz, int pid)
 	pb_u64(&b, (uint64_t)proc_thread_count(p->tgid)); pb_char(&b, ' ');  /* 20: num_threads */
 	uint64_t vm_bytes = proc_vm_bytes(p);
 	pb_str(&b, "0 ");                                           /* 21: itrealvalue */
-	pb_u64(&b, TICKS_USER(p->start_tick)); pb_char(&b, ' ');  /* 22: starttime (USER_HZ ticks since boot) */
+	{   /* 22: starttime, USER_HZ ticks since boot on CLOCK_BOOTTIME as the reader
+	     * sees it (Linux: timens_add_boottime_ns(start_boottime)), as /proc/uptime is */
+		int64_t st = (int64_t)p->start_boot_ns + timens_offset_ns(7 /* CLOCK_BOOTTIME */);
+		pb_u64(&b, st > 0 ? (uint64_t)st / (1000000000ULL / USER_HZ) : 0); pb_char(&b, ' ');
+	}
 	pb_u64(&b, vm_bytes); pb_char(&b, ' '); /* 23: vsize (bytes) */
 	pb_u64(&b, proc_rss_bytes(p) / PAGE_SIZE); pb_char(&b, ' '); /* 24: rss (pages) */
 	pb_str(&b, "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");  /* 25-52 */

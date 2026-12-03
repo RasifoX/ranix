@@ -838,6 +838,7 @@ check "c-growsdown"        "OK"                 "$(timeout 30 /bin/test_growsdow
 check "c-nropenfork"       "OK"                 "$(timeout 30 /bin/test_nropenfork 2>&1 | tail -1)"
 check "c-pipepkt"          "OK"                 "$(timeout 30 /bin/test_pipepkt 2>&1 | tail -1)"
 check "c-pipeuser"         "OK"                 "$(timeout 30 /bin/test_pipeuser 2>&1 | tail -1)"
+check "c-boottimes"        "OK"                 "$(timeout 30 /bin/test_boottimes 2>&1 | tail -1)"
 check "c-proctask"         "OK"                 "$(timeout 30 /bin/test_proctask 2>&1 | tail -1)"
 check "c-threadself"       "OK"                 "$(timeout 30 /bin/test_threadself 2>&1 | tail -1)"
 check "c-tgkillsrch"       "OK"                 "$(timeout 30 /bin/test_tgkillsrch 2>&1 | tail -1)"

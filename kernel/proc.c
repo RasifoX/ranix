@@ -91,6 +91,7 @@ pid_t proc_create(const char *name, void (*fn)(void))
 	if (!p->sighand) { buddy_free(VIRT_TO_PHYS(p), PCB_ORDER); return -1; }
 	p->magic = PROC_MAGIC;
 	p->start_tick = kernel_ticks;
+	p->start_boot_ns = clock_boottime_ns();
 
 	process_t *current = task_current();
 	p->ppid  = current ? current->pid : 0;
@@ -306,6 +307,7 @@ pid_t proc_exec_argv(const char *name, const void *elf_data, size_t elf_len, con
 	memset(p, 0, sizeof(*p));
 	p->magic = PROC_MAGIC;
 	p->start_tick = kernel_ticks;
+	p->start_boot_ns = clock_boottime_ns();
 	p->sighand = sighand_alloc(NULL);
 	if (!p->sighand) { buddy_free(VIRT_TO_PHYS(p), PCB_ORDER); return -1; }
 
@@ -715,6 +717,7 @@ static pid_t do_fork(uint64_t clone_flags, uint64_t newsp, struct asess *enter, 
 	memset(child, 0, sizeof(*child));
 	child->magic = PROC_MAGIC;
 	child->start_tick = kernel_ticks;
+	child->start_boot_ns = clock_boottime_ns();
 
 	/* pick the child's pid namespace: a fresh one for clone(CLONE_NEWPID), the
 	 * parent's pending ns (unshare CLONE_NEWPID), else the parent's own. */
@@ -994,6 +997,7 @@ pid_t proc_clone_thread_ex(uint64_t newsp, uint64_t tls, uint32_t *ctid, uint32_
 	memset(child, 0, sizeof(*child));
 	child->magic = PROC_MAGIC;
 	child->start_tick = kernel_ticks;
+	child->start_boot_ns = clock_boottime_ns();
 
 	child->ppid         = parent->ppid;   /* a thread has the group's parent */
 	child->pgrp         = parent->pgrp;
