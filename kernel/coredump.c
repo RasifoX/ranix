@@ -19,8 +19,11 @@
 #include <kernel/lib/string.h>
 #include <kernel/hal.h>
 #include <asm/context.h>
+#include <kernel/sleep.h>
+#include <kernel/nsproxy.h>
 
 char core_pattern[128] = "core";
+int  core_uses_pid = 0;   /* kernel.core_uses_pid: Linux's default */
 int  suid_dumpable;   /* fs.suid_dumpable: 0 (Linux's default) */
 
 #define ET_CORE     4
@@ -129,24 +132,83 @@ static int core_write(int fd, const void *kbuf, size_t len)
 	return 0;
 }
 
-/* 1 if a core file was written: the wait status then carries WCOREDUMP */
-/* Where the core goes: core_pattern, under the task's cwd when it is relative.
- * 0 if the absolute pattern does not fit. */
-static int core_path(process_t *proc, char *path, size_t size)
+static size_t core_put_num(char *out, size_t n, size_t size, uint64_t v)
 {
-	if (core_pattern[0] == '/') {
-		size_t n = strlen(core_pattern);
+	char r[24]; int k = 0;
+	do { r[k++] = (char)('0' + v % 10); v /= 10; } while (v);
+	while (k && n + 1 < size) out[n++] = r[--k];
+	return n;
+}
+
+static size_t core_put_str(char *out, size_t n, size_t size, const char *s, int bang)
+{
+	for (; *s && n + 1 < size; s++) out[n++] = (bang && *s == '/') ? '!' : *s;
+	return n;
+}
+
+/* core_pattern's specifiers, as Linux format_corename: %p %P the process id in
+ * its own and the initial namespace, %i %I the thread's, %u %g the ids, %s the
+ * signal, %t the time, %h the host, %e the name, %E the executable's path with
+ * / as !, %c the core size limit, %d the dumpable mode, %% a %. Unknown ones
+ * are dropped. A pattern without %p ends in .PID when core_uses_pid is set.
+ * Ranix wrote the pattern as it stood ("dump-%p"; LTP madvise08). */
+static int core_expand(process_t *proc, int sig, char *out, size_t size)
+{
+	size_t n = 0;
+	int had_pid = 0;
+	process_t *lead = proc->tgid && proc->tgid != proc->pid ? proc_get(proc->tgid) : NULL;
+	process_t *g = lead ? lead : proc;
+	for (const char *s = core_pattern; *s && n + 1 < size; s++) {
+		if (*s != '%') { out[n++] = *s; continue; }
+		switch (*++s) {
+		case '\0': s--; break;
+		case '%': out[n++] = '%'; break;
+		case 'p': had_pid = 1; n = core_put_num(out, n, size, (uint64_t)task_vpid(g)); break;
+		case 'P': had_pid = 1; n = core_put_num(out, n, size, (uint64_t)g->pid); break;
+		case 'i': n = core_put_num(out, n, size, (uint64_t)task_vpid(proc)); break;
+		case 'I': n = core_put_num(out, n, size, (uint64_t)proc->pid); break;
+		case 'u': n = core_put_num(out, n, size, (uint64_t)proc->uid); break;
+		case 'g': n = core_put_num(out, n, size, (uint64_t)proc->gid); break;
+		case 's': n = core_put_num(out, n, size, (uint64_t)sig); break;
+		case 'd': n = core_put_num(out, n, size, (uint64_t)proc->dumpable); break;
+		case 't': { int64_t sec, ns; clock_real_now(&sec, &ns); n = core_put_num(out, n, size, (uint64_t)(sec > 0 ? sec : 0)); break; }
+		case 'h': n = core_put_str(out, n, size, proc->uts_ns ? proc->uts_ns->nodename : "ranix", 1); break;
+		case 'e': n = core_put_str(out, n, size, proc->name, 1); break;
+		case 'E': n = core_put_str(out, n, size, proc->exe_path, 1); break;
+		case 'c': {
+			uint64_t c = proc->rlim_set ? proc->rlim_cur[RLIMIT_CORE] : RLIM_INFINITY;
+			n = c == RLIM_INFINITY ? core_put_num(out, n, size, (uint64_t)-1) : core_put_num(out, n, size, c);
+			break;
+		}
+		default: break;   /* unknown: dropped, as Linux */
+		}
+	}
+	if (!had_pid && core_uses_pid && n + 1 < size) { out[n++] = '.'; n = core_put_num(out, n, size, (uint64_t)task_vpid(g)); }
+	out[n] = '\0';
+	if (lead) proc_put(lead);
+	return n + 1 < size;
+}
+
+/* 1 if a core file was written: the wait status then carries WCOREDUMP */
+/* Where the core goes: core_pattern expanded, under the task's cwd when it is
+ * relative. 0 if it does not fit. */
+static int core_path(process_t *proc, int sig, char *path, size_t size)
+{
+	char name[256];
+	if (!core_expand(proc, sig, name, sizeof name)) return 0;
+	if (name[0] == '/') {
+		size_t n = strlen(name);
 		if (n >= size) return 0;
-		memcpy(path, core_pattern, n + 1);
+		memcpy(path, name, n + 1);
 		return 1;
 	}
 	fs_path_t *held = fs_cwd_get(proc->fs);
 	const char *cwd = held->s;
-	int n = 0;
-	for (const char *s = cwd; *s && n < 200; s++) path[n++] = *s;
+	size_t n = 0;
+	for (const char *s = cwd; *s && n + 1 < size; s++) path[n++] = *s;
 	fs_path_put(held);
 	if (n == 0 || path[n - 1] != '/') path[n++] = '/';
-	for (const char *s = core_pattern; *s && n < 250; s++) path[n++] = *s;
+	for (const char *s = name; *s && n + 1 < size; s++) path[n++] = *s;
 	path[n] = '\0';
 	return 1;
 }
@@ -183,29 +245,59 @@ static int core_write_notes(int fd, process_t *proc, int sig, arch_context_t *tf
 	return 0;
 }
 
+/* How much of a VMA the core holds, as Linux vma_dump_size: none for
+ * MADV_DONTDUMP; else by the task's coredump_filter bits: 0 anonymous private,
+ * 1 anonymous shared, 2 file private, 3 file shared, 4 an ELF file's first page,
+ * 5/6 hugetlb private/shared. A written private file mapping (Ranix cannot see
+ * its copied pages apart) counts as anonymous private, as Linux's anon_vma test
+ * makes it. The PT_LOAD stays, with a smaller p_filesz. */
+static uint64_t core_vma_size(process_t *proc, vma_t *v)
+{
+	unsigned flt = proc_coredump_filter(proc);
+	if (v->size == 0 || (v->flags & VMA_DONTDUMP)) return 0;
+	int shared = (v->flags & VMA_SHARED) != 0;
+	if (v->flags & (VMA_HUGE | VMA_HUGE_1G)) return (flt & (shared ? 0x40 : 0x20)) ? v->size : 0;
+	if (v->flags & VMA_ANON) return (flt & (shared ? 0x02 : 0x01)) ? v->size : 0;
+	if (shared) return (flt & 0x08) ? v->size : 0;
+	if ((v->flags & VMA_WRITE) && (flt & 0x01)) return v->size;
+	if (flt & 0x04) return v->size;
+	if ((flt & 0x10) && v->pgoff == 0 && (v->flags & VMA_READ)) {   /* an ELF's header page */
+		uint8_t m[4];
+		if (user_pages_mapped((void *)v->vaddr, 4) &&
+		    copy_from_user(m, (const void *)v->vaddr, 4) == 0 &&
+		    m[0] == 0x7f && m[1] == 'E' && m[2] == 'L' && m[3] == 'F')
+			return v->size < 4096 ? v->size : 4096;
+	}
+	return 0;
+}
+
 /* One PT_LOAD body per VMA, page by page: zeros where nothing is mapped. */
 static void core_write_memory(int fd, process_t *proc, uint64_t total)
 {
 	static uint8_t zero[4096];
 	uint64_t written = 0;
 	for (vma_t *v = proc->vm->vmas; v && written < total; v = v->next) {
-		if (v->size == 0) continue;
-		if (written + v->size > total) break;
-		for (uint64_t a = 0; a < v->size; a += 4096) {
+		uint64_t ds = core_vma_size(proc, v);
+		if (ds == 0) continue;
+		if (written + ds > total) break;
+		for (uint64_t a = 0; a < ds; a += 4096) {
 			void *uaddr = (void *)(v->vaddr + a);
-			size_t chunk = (v->size - a) < 4096 ? (size_t)(v->size - a) : 4096;
+			size_t chunk = (ds - a) < 4096 ? (size_t)(ds - a) : 4096;
 			if (user_pages_mapped(uaddr, chunk) || swap_pte_at(proc->vm, (uint64_t)uaddr))
 				core_write(fd, uaddr, chunk);
 			else
 				core_write(fd, zero, chunk);
 		}
-		written += v->size;
+		written += ds;
 	}
 }
 
 int coredump(process_t *proc, int sig, arch_context_t *tf)
 {
 	if (!proc || !core_signal(sig) || core_pattern[0] == '\0') return 0;
+	/* "|program": Linux pipes the core to a helper; Ranix runs none, and a
+	 * file named after the command line is no core either */
+	if (core_pattern[0] == '|') return 0;
 	/* Linux writes no ELF core under a page of RLIMIT_CORE */
 	if (proc->rlim_set && proc->rlim_cur[RLIMIT_CORE] < 4096 /* a page */) return 0;
 	/* A task that is not dumpable (it changed its ids: it may hold what its old
@@ -221,12 +313,13 @@ int coredump(process_t *proc, int sig, arch_context_t *tf)
 	uint64_t total = 0;
 	for (vma_t *v = proc->vm->vmas; v; v = v->next) {
 		if (v->size == 0) continue;
-		if (total + v->size > CORE_MAX_BYTES) break;
-		total += v->size; nv++;
+		uint64_t ds = core_vma_size(proc, v);
+		if (total + ds > CORE_MAX_BYTES) break;
+		total += ds; nv++;
 	}
 
 	char path[256];
-	if (!core_path(proc, path, sizeof(path))) return 0;
+	if (!core_path(proc, sig, path, sizeof(path))) return 0;
 
 	int fd;
 	if (as_root) {   /* Linux: only the fsuid becomes root's, for the open */
@@ -270,15 +363,17 @@ int coredump(process_t *proc, int sig, arch_context_t *tf)
 
 	/* PT_LOAD phdrs */
 	uint64_t off = load_off;
-	for (vma_t *v = proc->vm->vmas; v; v = v->next) {
+	int left = nv;
+	for (vma_t *v = proc->vm->vmas; v && left; v = v->next) {
 		if (v->size == 0) continue;
-		if (off + v->size > load_off + total) break;
+		uint64_t ds = core_vma_size(proc, v);
+		left--;
 		memset(&ph, 0, sizeof(ph));
 		ph.p_type=PT_LOAD; ph.p_offset=off; ph.p_vaddr=v->vaddr; ph.p_paddr=v->vaddr;
-		ph.p_filesz=v->size; ph.p_memsz=v->size; ph.p_align=0x1000;
+		ph.p_filesz=ds; ph.p_memsz=v->size; ph.p_align=0x1000;
 		ph.p_flags=PF_R | ((v->flags & 0x2) ? PF_W : 0) | ((v->flags & 0x4) ? PF_X : 0);
 		if (core_write(fd, &ph, sizeof(ph))) goto done;
-		off += v->size;
+		off += ds;
 	}
 
 	if (core_write_notes(fd, proc, sig, tf)) goto done;

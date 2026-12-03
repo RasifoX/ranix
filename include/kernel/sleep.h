@@ -80,6 +80,7 @@ struct vfs_inode *rtc_sysfs_root(void);       /* /sys/class/rtc */
 /* the clock side (kernel/sys/syscall_proc.c) */
 void clock_sleep_resume(uint64_t mono_at_entry_ns, uint64_t slept_ns);
 void clock_boot_offset(int64_t *sec, int64_t *nsec);
+void clock_real_now(int64_t *sec, int64_t *nsec);   /* CLOCK_REALTIME, for the kernel's own use */
 int64_t timens_offset_ns(int clkid);                       /* the caller's time namespace offset for a clock */
 void clock_boottime_caller(int64_t *sec, int64_t *nsec);   /* CLOCK_BOOTTIME as the caller sees it */
 

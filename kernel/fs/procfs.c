@@ -769,6 +769,8 @@ typedef struct {
 #define PROC_F_P_COMM    14
 #define PROC_F_P_SMAPS   126   /* /proc/PID/smaps */
 #define PROC_F_P_SMAPS_ROLLUP 127   /* /proc/PID/smaps_rollup */
+#define PROC_F_P_COREFILTER   128   /* /proc/PID/coredump_filter */
+static int fill_proc_corefilter(char *buf, size_t sz, int pid);
 #define PROC_F_P_STATM   19
 #define PROC_F_P_SYSCALL 96
 #define PROC_F_P_AUXV    97
@@ -965,6 +967,7 @@ static const struct {
 	{ "mountinfo", PROC_F_P_MOUNTINFO },
 	{ "mounts",    PROC_F_MOUNTS },        /* what /proc/mounts shows */
 	{ "oom_score_adj", PROC_F_P_OOMADJ },
+	{ "coredump_filter", PROC_F_P_COREFILTER },
 	{ "oom_score", PROC_F_P_OOMSCORE },
 	{ "environ",   PROC_F_P_ENVIRON },     /* listed; the lookup makes its own inode */
 };
@@ -1168,6 +1171,7 @@ static int procfs_fill(procfs_inode_priv_t *pr, char *tmp, size_t sz)
 	case PROC_F_P_MAPS:   n = fill_proc_maps(tmp,    sz, pr->pid); break;
 	case PROC_F_P_SMAPS:  n = fill_proc_smaps(tmp,   sz, pr->pid, 0); break;
 	case PROC_F_P_SMAPS_ROLLUP: n = fill_proc_smaps(tmp, sz, pr->pid, 1); break;
+	case PROC_F_P_COREFILTER: n = fill_proc_corefilter(tmp, sz, pr->pid); break;
 	case PROC_F_P_COMM:   n = fill_proc_comm(tmp,    sz, pr->pid); break;
 	case PROC_F_NET_DEV:   n = fill_net_dev(tmp,   sz); break;
 	case PROC_F_NET_TCP:   n = fill_net_tcp(tmp,   sz); break;
@@ -1229,6 +1233,49 @@ static ssize_t procfs_file_read(vfs_file_t *f, void *buf, size_t len)
 
 /* oom_score_adj: -1000..1000; anyone may make themselves a likelier victim,
  * lowering takes root */
+/* /proc/PID/coredump_filter: which mappings a core dump holds, "%08x" as Linux */
+static int fill_proc_corefilter(char *buf, size_t sz, int pid)
+{
+	process_t *p = find_proc(pid);
+	if (!p) return 0;
+	unsigned v = proc_coredump_filter(p);
+	proc_put(p);
+	if (sz < 10) return 0;
+	for (int i = 7; i >= 0; i--) { buf[7 - i] = "0123456789abcdef"[(v >> (i * 4)) & 0xf]; }
+	buf[8] = '\n';
+	return 9;
+}
+
+/* Written as a number in any base strtoul takes (0x.., 0.., decimal), only
+ * its nine known bits kept; by whoever may trace the task (Linux's
+ * PTRACE_MODE_READ gate on the file) */
+static ssize_t corefilter_write(int pid, const void *buf, size_t len)
+{
+	char tmp[24];
+	size_t n = len < sizeof(tmp) - 1 ? len : sizeof(tmp) - 1;
+	if (copy_fop_from_user(tmp, buf, n) != 0) return -EFAULT;
+	tmp[n] = '\0';
+	int i = 0, base = 10;
+	while (tmp[i] == ' ' || tmp[i] == '\t') i++;
+	if (tmp[i] == '0' && (tmp[i + 1] == 'x' || tmp[i + 1] == 'X')) { base = 16; i += 2; }
+	else if (tmp[i] == '0') base = 8;
+	unsigned long v = 0;
+	int digits = 0;
+	for (;; i++, digits++) {
+		char c = tmp[i];
+		int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : 99;
+		if (d >= base) break;
+		v = v * (unsigned)base + (unsigned)d;
+	}
+	if (!digits && base != 8) return -EINVAL;
+	if (!proc_may_access(pid)) return -EACCES;
+	process_t *p = find_proc(pid);
+	if (!p) return -ESRCH;
+	p->coredump_filter_x = (uint16_t)((v & 0x1ff) ^ CORE_FILTER_DEFAULT);
+	proc_put(p);
+	return (ssize_t)len;
+}
+
 static ssize_t oom_adj_write(int pid, const void *buf, size_t len)
 {
 	char tmp[16];
@@ -1363,6 +1410,7 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 	if (!pr) return -1;
 
 	if (pr->type == PROC_F_P_OOMADJ) return oom_adj_write(pr->pid, buf, len);
+	if (pr->type == PROC_F_P_COREFILTER) return corefilter_write(pr->pid, buf, len);
 	if (pr->type == PROC_F_SYS_HOSTNAME) return hostname_write(buf, len);
 	if (pr->type == PROC_F_SYS_IPC_FIRST + 5) {   /* msgmni */
 		if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
@@ -1664,7 +1712,7 @@ static vfs_inode_t *procfs_inode_file(int pid, int type)
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
 	in->ino     = proc_file_ino(pid, type);
-	in->mode    = S_IFREG | (type == PROC_F_P_OOMADJ ? 0644 : 0444);
+	in->mode    = S_IFREG | (type == PROC_F_P_OOMADJ || type == PROC_F_P_COREFILTER ? 0644 : 0444);
 	in->nlink   = 1;
 	in->refcount= 1;
 	in->fops    = (type == PROC_F_MOUNTS || type == PROC_F_P_MOUNTINFO) ? &procfs_mounts_fops : &procfs_fops;

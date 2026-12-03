@@ -1237,8 +1237,13 @@ static long sys_madvise(uint64_t addr, size_t len, int advice)
 		             advice == MADV_DONTFORK || advice == MADV_WIPEONFORK);
 		return 0;
 	}
+	case MADV_DONTDUMP:
+	case MADV_DODUMP:   /* the core dump leaves the range out, or takes it back */
+		mm_set_vflag(p, addr, (len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1), VMA_DONTDUMP,
+		             advice == MADV_DONTDUMP);
+		return 0;
 	case MADV_NORMAL: case MADV_RANDOM: case MADV_SEQUENTIAL: case MADV_NOHUGEPAGE:
-	case MADV_DONTDUMP: case MADV_DODUMP: case MADV_POPULATE_READ: case MADV_POPULATE_WRITE:
+	case MADV_POPULATE_READ: case MADV_POPULATE_WRITE:
 	case MADV_COLLAPSE:
 		return 0;   /* advisory here, or not modelled: no effect */
 	default:

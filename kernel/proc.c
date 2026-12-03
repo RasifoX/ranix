@@ -450,6 +450,7 @@ static void copy_task_state(process_t *child, process_t *parent, uint64_t clone_
 		}
 	}
 	child->oom_score_adj = parent->oom_score_adj;
+	child->coredump_filter_x = parent->coredump_filter_x;
 	child->uname_linux   = parent->uname_linux;
 	child->ctty          = parent->ctty;
 	child->ctty_fops     = parent->ctty_fops;

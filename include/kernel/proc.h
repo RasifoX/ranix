@@ -152,6 +152,7 @@ typedef struct process {
 	uint64_t        dead_utime_ticks, dead_stime_ticks;   /* the group leader's: its ended threads' time */
 	int             nice;          /* -20..19, default 0 */
 	int             oom_score_adj; /* -1000 (never) .. 1000, /proc/PID/oom_score_adj; inherited */
+	uint16_t        coredump_filter_x; /* /proc/PID/coredump_filter XOR its default (0x33), so 0 is the default; inherited */
 	int             uname_linux;   /* uname says "Linux": Linux-only programs (Java checks os.name); inherited, kept on exec */
 	struct cpumask *cpu_affinity;  /* sched_setaffinity mask; NULL = all CPUs */
 	int             sched_policy;  /* SCHED_NORMAL/FIFO/RR/BATCH/IDLE (BATCH and IDLE run as NORMAL) */
@@ -452,6 +453,8 @@ void sig_post_exit_locked(process_t *t, process_t *c);           /* c's exit sig
 /* clone(2)/clone3(2): the low byte of the flags is the child's exit signal.
  * Kernel-internal forks (fork(2), vfork, spawns) do not set this bit and get
  * SIGCHLD. */
+#define CORE_FILTER_DEFAULT 0x33   /* Linux's: anonymous private and shared, ELF headers, hugetlb private */
+static inline unsigned proc_coredump_filter(const struct process *p) { return (unsigned)(p->coredump_filter_x ^ CORE_FILTER_DEFAULT); }
 #define CLONE_KEXITSIG (1ULL << 63)
 #define EXIT_SIG_NONE  0xff
 /* CLONE_PIDFD: an fd made before the child exists, bound to it after */

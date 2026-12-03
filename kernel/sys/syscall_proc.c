@@ -894,6 +894,8 @@ static void real_time(int64_t *sec, int64_t *nsec)
 	*sec = s; *nsec = n;
 }
 
+void clock_real_now(int64_t *sec, int64_t *nsec) { real_time(sec, nsec); }
+
 /* BOOTTIME - MONOTONIC: the time spent asleep (kernel/suspend.c). MONOTONIC stands
  * still while the machine sleeps, as on Linux; BOOTTIME and REALTIME move on. */
 static int64_t g_boot_off_sec  = 0;
