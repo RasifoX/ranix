@@ -1107,8 +1107,10 @@ static long sys_setgroups(int size, const gid_t *list) {
  * could raise its own soft limit (LTP pipe15 wants 2051 and stopped at TCONF). */
 #define NOFILE_HARD_DEFAULT (FD_MAX > 4096 ? FD_MAX : 4096)
 
-/* seed per-process rlimits on first use: infinite except NOFILE (FD_MAX soft,
- * NOFILE_HARD_DEFAULT hard) and the stack's soft limit (8 MB, as Linux) */
+/* seed per-process rlimits on first use, Linux's defaults: infinite except
+ * NOFILE (FD_MAX soft, NOFILE_HARD_DEFAULT hard), the stack's soft limit (8 MB),
+ * MEMLOCK (8 MB; root is not held to it) and NICE and RTPRIO (0: raising a
+ * priority takes CAP_SYS_NICE, as it always did here; the file said unlimited) */
 static void rlimit_seed(process_t *p)
 {
 	if (p->rlim_set) return;
@@ -1116,6 +1118,9 @@ static void rlimit_seed(process_t *p)
 	p->rlim_cur[RLIMIT_NOFILE] = FD_MAX;
 	p->rlim_max[RLIMIT_NOFILE] = NOFILE_HARD_DEFAULT;
 	p->rlim_cur[RLIMIT_STACK]  = RLIMIT_STACK_DEFAULT;
+	p->rlim_cur[RLIMIT_MEMLOCK] = p->rlim_max[RLIMIT_MEMLOCK] = RLIMIT_MEMLOCK_DEFAULT;
+	p->rlim_cur[RLIMIT_NICE]   = p->rlim_max[RLIMIT_NICE]   = 0;
+	p->rlim_cur[RLIMIT_RTPRIO] = p->rlim_max[RLIMIT_RTPRIO] = 0;
 	/* the queued-signal cap the kernel applies, shown as the limit it is */
 	p->rlim_cur[RLIMIT_SIGPENDING] = p->rlim_max[RLIMIT_SIGPENDING] = SIGQUEUE_MAX;
 	if (p->fds) p->rlim_cur[RLIMIT_NOFILE] = p->fds->rlim_nofile;
@@ -1129,6 +1134,21 @@ void rlimit_get(process_t *p, int res, uint64_t *cur, uint64_t *max)
 	rlimit_seed(p);
 	*cur = p->rlim_cur[res];
 	*max = p->rlim_max[res];
+}
+
+int rlimit_nice_ok(process_t *p, int nice)
+{
+	rlimit_seed(p);
+	return (uint64_t)(20 - nice) <= p->rlim_cur[RLIMIT_NICE];
+}
+
+int rlimit_rt_ok(process_t *p, int policy, int prio)
+{
+	rlimit_seed(p);
+	uint64_t rl = p->rlim_cur[RLIMIT_RTPRIO];
+	if (policy != p->sched_policy && !rl) return 0;
+	if (prio > p->rt_priority && (uint64_t)prio > rl) return 0;
+	return 1;
 }
 
 void ptimer_rlimit_kick(void);   /* sys/syscall_timer.c: it watches RLIMIT_CPU */
@@ -1371,7 +1391,7 @@ static long sys_setpriority(int which, int who, int prio)
 	if (!t) return err;
 	long r = 0;
 	if (t != cur && !task_may_control(t, CAP_SYS_NICE)) r = -1;                   /* EPERM */
-	else if (nice < t->nice && !capable_task(cur, CAP_SYS_NICE)) r = -13;          /* EACCES */
+	else if (nice < t->nice && !capable_task(cur, CAP_SYS_NICE) && !rlimit_nice_ok(t, nice)) r = -13;   /* EACCES */
 	else t->nice = nice;
 	if (t != cur) proc_put(t);
 	return r;

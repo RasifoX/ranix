@@ -507,7 +507,7 @@ int task_prio_many(process_t *s, int which, uint32_t key, int set, int nice,
 			continue;
 		}
 		if (!may_any && s->euid != t->uid && s->euid != t->euid) { err = -1; continue; }   /* EPERM */
-		if (nice < t->nice && !lower_ok) { err = -13; continue; }                        /* EACCES */
+		if (nice < t->nice && !lower_ok && !rlimit_nice_ok(t, nice)) { err = -13; continue; }   /* EACCES, unless its RLIMIT_NICE allows */
 		t->nice = nice;
 		if (err == -3) err = 0;   /* as Linux: a refusal met before stays the answer */
 	}

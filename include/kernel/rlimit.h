@@ -55,4 +55,16 @@ struct process;
 void rlimit_store_group(struct process *p);
 /* a task's limit as getrlimit would give it (seeded on first use): /proc/PID/limits */
 void rlimit_get(struct process *p, int res, uint64_t *cur, uint64_t *max);
+/* what the limits let a task do without CAP_SYS_NICE, as Linux: a nice down to
+ * 20 - RLIMIT_NICE (can_nice), and a real-time priority up to RLIMIT_RTPRIO,
+ * switching to a real-time policy only when that is not 0 (__sched_setscheduler) */
+int rlimit_nice_ok(struct process *p, int nice);
+int rlimit_rt_ok(struct process *p, int policy, int prio);
+#ifndef RLIMIT_NICE
+#define RLIMIT_NICE    13
+#endif
+#ifndef RLIMIT_RTPRIO
+#define RLIMIT_RTPRIO  14
+#endif
+#define RLIMIT_MEMLOCK_DEFAULT (8ULL << 20)   /* Linux MLOCK_LIMIT since 5.16 */
 #endif

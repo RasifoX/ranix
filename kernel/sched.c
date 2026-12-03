@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 #include <kernel/sleep.h>   /* clock_boottime_ns: a task's start (proc.c) */
+#include <kernel/rlimit.h>  /* rlimit_nice_ok: setpriority on a group (signal.c) */
 #include <kernel/board.h>
 #include <kernel/psi.h>
 #include <kernel/proc.h>
