@@ -436,6 +436,8 @@ int        task_kill_many(process_t *sender, pid_t pgrp, int sig);
 int        task_prio_many(process_t *s, int which, uint32_t key, int set, int nice,
                           int may_any, int lower_ok, long *out);   /* PRIO_PGRP / PRIO_USER */
 void       task_kill_session(struct asess *s);
+/* cgroup.kill: SIGKILL every task whose cgroup within() puts under cg */
+void       task_kill_cgroup(void *cg, int (*within)(const void *task_cg, const void *cg));
 /* The calling task as a signal to t names it: its thread group id in t's pid
  * namespace (0 if not visible there) and its real uid in t's user namespace. */
 void       signal_sender(process_t *t, pid_t *pid, uid_t *uid);

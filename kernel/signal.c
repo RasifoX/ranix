@@ -516,6 +516,22 @@ int task_prio_many(process_t *s, int which, uint32_t key, int set, int nice,
 	return err;
 }
 
+/* SIGKILL every task in cg or below it (cgroup.kill), each thread, under
+ * sched_lock: fork_publish refuses a parent with SIGKILL pending under the same
+ * lock, so no child slips out between the walk and its own birth. */
+void task_kill_cgroup(void *cg, int (*within)(const void *task_cg, const void *cg))
+{
+	uint64_t f = spin_lock_irq(&sched_lock);
+	process_t *sentinel = proctab[0];
+	for (process_t *t = sentinel->next; t && t != sentinel; t = t->next) {
+		if (t->state == PROC_DEAD || t->state == PROC_ZOMBIE || !t->cgroup) continue;
+		if (!within(t->cgroup, cg)) continue;
+		t->sig_pending |= SIG_BIT(SIGKILL);
+		sig_wake_locked(t);
+	}
+	spin_unlock_irq(&sched_lock, f);
+}
+
 /* SIGKILL every member of an agent session. */
 void task_kill_session(struct asess *s)
 {

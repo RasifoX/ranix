@@ -563,6 +563,13 @@ static pid_t fork_publish(process_t *child, process_t *parent, struct asess *ent
 {
 	pid_t ret;
 	uint64_t f = spin_lock_irq(&sched_lock);
+	/* a parent being killed makes no child (Linux copy_process: fatal signal
+	 * pending, ERESTARTNOINTR): cgroup.kill's walk holds this lock, and a child
+	 * published after it would outlive the kill */
+	if (parent->sig_pending & SIG_BIT(SIGKILL)) {
+		spin_unlock_irq(&sched_lock, f);
+		return -EINTR;
+	}
 	/* Charged under sched_lock, with the publish below: proc_move_cgroup
 	 * holds it too, so parent->cgroup cannot change between the two. */
 	if (asess_fork(child, parent, enter) != 0) {

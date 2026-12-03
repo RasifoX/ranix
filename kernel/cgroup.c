@@ -514,10 +514,21 @@ int cgroup_migrate(void *fromp, void *top, long n, vm_space_t *vm)
 /* ── cgroupfs ────────────────────────────────────────────────── */
 
 enum { CG_PROCS = 0, CG_PIDS_MAX, CG_PIDS_CURRENT, CG_CONTROLLERS, CG_MEM_MAX, CG_MEM_CUR,
-       CG_FREEZE, CG_CPU_WEIGHT, CG_SUBTREE, CG_NFILES };
+       CG_FREEZE, CG_CPU_WEIGHT, CG_SUBTREE, CG_KILL, CG_NFILES };
 static const char *cg_files[] = { "cgroup.procs", "pids.max", "pids.current", "cgroup.controllers",
                                   "memory.max", "memory.current", "cgroup.freeze", "cpu.weight",
-                                  "cgroup.subtree_control" };
+                                  "cgroup.subtree_control", "cgroup.kill" };
+
+/* cgroup.kill is not in the root, as Linux's (CFTYPE_NOT_ON_ROOT) */
+static int cg_file_shown(const cgroup_t *cg, int file) { return file != CG_KILL || cg->parent; }
+
+/* task_cg is cg or below it (cgroup.kill's walk, under sched_lock: the
+ * parents of a cgroup a task holds stay) */
+static int cg_within(const void *task_cg, const void *cg)
+{
+	for (const cgroup_t *c = task_cg; c; c = c->parent) if (c == cg) return 1;
+	return 0;
+}
 
 /* The controllers, as cgroup v2 names them. A cgroup offers its children those
  * its cgroup.subtree_control enables, and has itself those its parent enables
@@ -665,6 +676,11 @@ static ssize_t cg_file_write(vfs_file_t *f, const void *buf, size_t len)
 	kb[n] = '\0';
 
 	if (pr->file == CG_SUBTREE) return cg_subtree_write(pr->cg, kb, len);
+	if (pr->file == CG_KILL) {   /* "1": SIGKILL to every task in the subtree (Linux 5.14) */
+		if (strcmp(kb, "1") && strcmp(kb, "1\n")) return -EINVAL;
+		task_kill_cgroup(pr->cg, cg_within);
+		return (ssize_t)len;
+	}
 	if (pr->file == CG_PIDS_MAX) {
 		if (kb[0] == 'm') { pr->cg->pids_max = -1; }           /* "max" */
 		else { long v = 0; for (int i = 0; kb[i] >= '0' && kb[i] <= '9'; i++) v = v*10 + (kb[i]-'0'); pr->cg->pids_max = v; }
@@ -712,7 +728,7 @@ static vfs_inode_t *cg_file_inode(cgroup_t *cg, int file)
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
-	in->mode     = S_IFREG | (file == CG_PIDS_CURRENT || file == CG_CONTROLLERS ? 0444 : 0644);
+	in->mode     = S_IFREG | (file == CG_PIDS_CURRENT || file == CG_CONTROLLERS ? 0444 : file == CG_KILL ? 0200 : 0644);
 	in->nlink    = 1;
 	in->refcount = 1;
 	in->fops     = &cg_file_fops;
@@ -729,7 +745,7 @@ static vfs_inode_t *cg_lookup(vfs_inode_t *dir, const char *name)
 	cgroup_t *cg = dp->cg;
 	if (dp->gen != cg->gen) return NULL;
 	for (int i = 0; i < CG_NFILES; i++)
-		if (strcmp(name, cg_files[i]) == 0) return cg_file_inode(cg, i);
+		if (cg_file_shown(cg, i) && strcmp(name, cg_files[i]) == 0) return cg_file_inode(cg, i);
 	uint64_t f = spin_lock_irq(&cg_lock);
 	for (cgroup_t *c = cg->children; c; c = c->sibling)
 		if (!c->removed && strcmp(c->name, name) == 0) { spin_unlock_irq(&cg_lock, f); return cg_dir_inode(c); }
@@ -741,14 +757,15 @@ static int cg_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	cg_priv_t *dp = dir->priv;
 	if (dp->gen != dp->cg->gen) return -1;
-	if (idx < CG_NFILES) {
-		const char *nm = cg_files[idx];
+	uint32_t k = 0;
+	for (int i = 0; i < CG_NFILES; i++) {
+		if (!cg_file_shown(dp->cg, i) || k++ != idx) continue;
+		const char *nm = cg_files[i];
 		int l = 0; while (nm[l]) l++;
-		out->ino = 0; out->mode = S_IFREG | 0644; out->next_off = idx + 1;
+		out->ino = 0; out->mode = S_IFREG | (i == CG_KILL ? 0200 : 0644); out->next_off = idx + 1;
 		memcpy(out->name, nm, l); out->name[l] = '\0';
 		return 0;
 	}
-	uint32_t k = CG_NFILES;
 	uint64_t f = spin_lock_irq(&cg_lock);
 	for (cgroup_t *c = dp->cg->children; c; c = c->sibling) {
 		if (c->removed) continue;
