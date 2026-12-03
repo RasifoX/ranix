@@ -829,30 +829,34 @@ static long sys_semctl(int semid, int semnum, int cmd, uint64_t arg)
 
 /* ── SysV Message Queues ──────────────────────────────────── */
 
-#define MSGQ_MAX     16     /* queues per ipc namespace */
-#define MSGQ_NMSG    64     /* messages per queue */
-#define MSGQ_MSGSZ   1024   /* max mtext bytes per message */
-#define MSGMNB       16384  /* default bytes a queue holds */
+/* As Linux's ipc/msg.c: a message is kmalloc'd at its own size (up to
+ * kernel.msgmax, 8192 by default), a queue holds up to its msg_qbytes in bytes
+ * and in messages (kernel.msgmnb, 16384, for a new one), and there are up to
+ * kernel.msgmni queues (32000), the table growing as they come. Each queue has
+ * wait queues for its senders and receivers. Ranix kept 16 queues of 64 slots
+ * of 1 KB each (1 MB reserved, a 1 KB message cap) and one waiter of each kind
+ * per queue: a second sleeper was forgotten and never woken. A queue is
+ * allocated on its own and counted by its sleepers, so neither the table's
+ * growth nor IPC_RMID moves or frees it under one (it goes with the last). */
 #define MSG_NOERROR  010000
 #define MSG_EXCEPT   020000
 #define MSG_COPY     040000   /* a copy of the msgtyp-th message, left in place (checkpoint/restore) */
+#define MSG_TABLE_MIN 16
 
-typedef struct {
-    int      used;
-    uint64_t seq;          /* FIFO order within the queue */
+typedef struct sysv_msg {
+    struct sysv_msg *next;   /* oldest first */
     long     mtype;
-    size_t   len;          /* mtext length */
-    char     data[MSGQ_MSGSZ];
+    size_t   len;            /* mtext length */
+    char     data[];
 } sysv_msg_t;
 
 typedef struct {
     key_t      key;
-    int        valid;
-    int        count;
-    uint64_t   seq_next;
-    sysv_msg_t msgs[MSGQ_NMSG];
-    process_t *send_waiter;
-    process_t *recv_waiter;
+    int        removed;      /* IPC_RMID came: sleepers leave with EIDRM */
+    int        refs;         /* sleepers holding it past the lock */
+    long       count;
+    sysv_msg_t *head, *tail;
+    wait_queue_t snd_wait, rcv_wait;
     ipc_namespace_t *ipc_ns;
     uid_t      uid;
     gid_t      gid;
@@ -864,96 +868,167 @@ typedef struct {
     uint64_t   qbytes, cbytes;   /* the queue's byte limit, bytes in it */
 } msgq_t;
 
-static msgq_t     msg_queues[MSGQ_MAX];
-static uint64_t   msgmni_set = MSGQ_MAX;   /* /proc/sys/kernel/msgmni; at most MSGQ_MAX take effect */
+static msgq_t   **msg_tab;
+static int        msg_cap;
+static int        msg_ctlmni = 32000;   /* kernel.msgmni (MSGMNI) */
+static int        msg_ctlmax = 8192;    /* kernel.msgmax (MSGMAX) */
+static int        msg_ctlmnb = 16384;   /* kernel.msgmnb (MSGMNB) */
 static spinlock_t msgq_lock = SPINLOCK_INIT;
+
+/* the caller's namespace's queue msqid, msgq_lock held */
+static msgq_t *msgq_at(int msqid)
+{
+    if (msqid < 0 || msqid >= msg_cap || !msg_tab[msqid] || msg_tab[msqid]->ipc_ns != current_ipc()) return NULL;
+    return msg_tab[msqid];
+}
+
+static void msgq_free(msgq_t *q)
+{
+    for (sysv_msg_t *m = q->head, *n; m; m = n) { n = m->next; kfree(m); }
+    kfree(q);
+}
+
+/* A sleeper is back (msgq_lock held, then dropped): the queue it held is freed
+ * if it was removed and this was the last; 1 if it was removed. */
+static int msgq_unhold(msgq_t *q, uint64_t f)
+{
+    int gone = q->removed, last = --q->refs == 0;
+    spin_unlock_irq(&msgq_lock, f);
+    if (gone && last) msgq_free(q);
+    return gone;
+}
+
+static int msg_table_grow(void)
+{
+    uint64_t f = spin_lock_irq(&msgq_lock);
+    int cap = msg_cap;
+    spin_unlock_irq(&msgq_lock, f);
+    int ncap = cap ? cap * 2 : MSG_TABLE_MIN;
+    if (ncap > IPCMNI) ncap = IPCMNI;
+    if (ncap <= cap) return -1;
+    msgq_t **n = kmalloc((size_t)ncap * sizeof(*n));
+    if (!n) return -1;
+    memset(n, 0, (size_t)ncap * sizeof(*n));
+    f = spin_lock_irq(&msgq_lock);
+    if (msg_cap != cap) { spin_unlock_irq(&msgq_lock, f); kfree(n); return 0; }
+    msgq_t **old = msg_tab;
+    if (cap) memcpy(n, old, (size_t)cap * sizeof(*n));
+    msg_tab = n;
+    msg_cap = ncap;
+    spin_unlock_irq(&msgq_lock, f);
+    kfree(old);
+    return 0;
+}
 
 static int msgq_key_to_id(key_t key)
 {
     ipc_namespace_t *cur = current_ipc();
-    for (int i = 0; i < MSGQ_MAX; i++)
-        if (msg_queues[i].valid && msg_queues[i].key == key && msg_queues[i].ipc_ns == cur)
+    for (int i = 0; i < msg_cap; i++)
+        if (msg_tab[i] && msg_tab[i]->key == key && msg_tab[i]->ipc_ns == cur)
             return i;
     return -1;
 }
 
 static long sys_msgget(key_t key, int msgflg)
 {
+    msgq_t *fresh = kmalloc(sizeof(*fresh));   /* past the lock; dropped if not needed */
+    if (!fresh) return -ENOMEM;
+again:;
     uint64_t f = spin_lock_irq(&msgq_lock);
     if (key != IPC_PRIVATE) {
         int id = msgq_key_to_id(key);
         if (id >= 0) {
-            if ((msgflg & IPC_CREAT) && (msgflg & IPC_EXCL)) {
-                spin_unlock_irq(&msgq_lock, f); return -EEXIST;
-            }
-            msgq_t *q = &msg_queues[id];
-            int err = ipc_get_may(q->uid, q->gid, q->mode, msgflg) ? id : -EACCES;
-            spin_unlock_irq(&msgq_lock, f); return err;
+            msgq_t *q = msg_tab[id];
+            int err = (msgflg & IPC_CREAT) && (msgflg & IPC_EXCL) ? -EEXIST
+                    : ipc_get_may(q->uid, q->gid, q->mode, msgflg) ? id : -EACCES;
+            spin_unlock_irq(&msgq_lock, f);
+            kfree(fresh);
+            return err;
         }
-        if (!(msgflg & IPC_CREAT)) { spin_unlock_irq(&msgq_lock, f); return -ENOENT; }
+        if (!(msgflg & IPC_CREAT)) { spin_unlock_irq(&msgq_lock, f); kfree(fresh); return -ENOENT; }
     }
     int slot = -1, inuse = 0;
-    for (int i = 0; i < MSGQ_MAX; i++) {
-        if (!msg_queues[i].valid) { if (slot < 0) slot = i; }
-        else if (msg_queues[i].ipc_ns == current_ipc()) inuse++;
+    for (int i = 0; i < msg_cap; i++) {
+        if (!msg_tab[i]) { if (slot < 0) slot = i; }
+        else if (msg_tab[i]->ipc_ns == current_ipc()) inuse++;
     }
-    /* /proc/sys/kernel/msgmni, as Linux's: no more queues than it says */
-    if (slot < 0 || (uint64_t)inuse >= msgmni_set) { spin_unlock_irq(&msgq_lock, f); return -ENOSPC; }
-    msgq_t *q = &msg_queues[slot];
-    q->key = key; q->valid = 1; q->count = 0; q->seq_next = 1;
-    q->send_waiter = q->recv_waiter = NULL;
+    /* kernel.msgmni, as Linux's: no more queues than it says */
+    if (inuse >= msg_ctlmni) { spin_unlock_irq(&msgq_lock, f); kfree(fresh); return -ENOSPC; }
+    if (slot < 0) {
+        spin_unlock_irq(&msgq_lock, f);
+        if (msg_table_grow()) { kfree(fresh); return -ENOSPC; }
+        goto again;   /* the key may have been taken meanwhile */
+    }
+    msgq_t *q = fresh;
+    memset(q, 0, sizeof(*q));
+    wait_queue_init(&q->snd_wait);
+    wait_queue_init(&q->rcv_wait);
+    q->key = key;
     q->ipc_ns = current_ipc();
     q->uid = q->cuid = task_current()->euid; q->gid = q->cgid = task_current()->egid;
     q->mode = msgflg & 0777;
-    q->stime = q->rtime = 0; q->ctime = ipc_now();
-    q->lspid = q->lrpid = 0;
-    q->qbytes = MSGMNB; q->cbytes = 0;
-    for (int i = 0; i < MSGQ_NMSG; i++) q->msgs[i].used = 0;
+    q->ctime = ipc_now();
+    q->qbytes = (uint64_t)msg_ctlmnb;
+    msg_tab[slot] = q;
     spin_unlock_irq(&msgq_lock, f);
     return slot;
 }
 
 static long sys_msgsnd(int msqid, const void *msgp, size_t msgsz, int msgflg)
 {
-    if (msqid < 0 || msqid >= MSGQ_MAX || msgsz > MSGQ_MSGSZ) return -EINVAL;
+    if (msqid < 0 || (long)msgsz < 0 || msgsz > (size_t)__atomic_load_n(&msg_ctlmax, __ATOMIC_RELAXED)) return -EINVAL;
     long mtype;
     if (copy_from_user(&mtype, msgp, sizeof(long)) != 0) return -EFAULT;
     if (mtype < 1) return -EINVAL;
-    char tmp[MSGQ_MSGSZ];
-    if (msgsz && copy_from_user(tmp, (const char *)msgp + sizeof(long), msgsz) != 0) return -EFAULT;
+    sysv_msg_t *m = kmalloc(sizeof(*m) + msgsz);
+    if (!m) return -ENOMEM;
+    m->next = NULL; m->mtype = mtype; m->len = msgsz;
+    if (msgsz && copy_from_user(m->data, (const char *)msgp + sizeof(long), msgsz) != 0) { kfree(m); return -EFAULT; }
 
     while (1) {
         uint64_t f = spin_lock_irq(&msgq_lock);
-        if (!msg_queues[msqid].valid || msg_queues[msqid].ipc_ns != current_ipc()) {
-            spin_unlock_irq(&msgq_lock, f); return -EIDRM;
-        }
-        msgq_t *q = &msg_queues[msqid];
-        if (!ipc_may(q->uid, q->gid, q->mode, 2)) { spin_unlock_irq(&msgq_lock, f); return -EACCES; }
-        if (q->count < MSGQ_NMSG && q->cbytes + msgsz <= q->qbytes) {
-            int slot = -1;
-            for (int i = 0; i < MSGQ_NMSG; i++) if (!q->msgs[i].used) { slot = i; break; }
-            sysv_msg_t *m = &q->msgs[slot];
-            m->used = 1; m->seq = q->seq_next++; m->mtype = mtype; m->len = msgsz;
-            if (msgsz) memcpy(m->data, tmp, msgsz);
+        msgq_t *q = msgq_at(msqid);
+        if (!q) { spin_unlock_irq(&msgq_lock, f); kfree(m); return -EIDRM; }
+        if (!ipc_may(q->uid, q->gid, q->mode, 2)) { spin_unlock_irq(&msgq_lock, f); kfree(m); return -EACCES; }
+        /* room in bytes and in messages, both counted against msg_qbytes (Linux msg_fits) */
+        if (q->cbytes + msgsz <= q->qbytes && (uint64_t)q->count + 1 <= q->qbytes) {
+            if (q->tail) q->tail->next = m; else q->head = m;
+            q->tail = m;
             q->count++;
             q->cbytes += msgsz;
             q->stime = ipc_now();
             q->lspid = ipc_pid();
-            if (q->recv_waiter) { task_wake_no_resched(q->recv_waiter); q->recv_waiter = NULL; }
+            /* under the lock: past it an IPC_RMID with no sleeper frees q (the
+             * order msgq_lock, then the wait queue's, is sleep_on_locked's) */
+            wake_up(&q->rcv_wait);
             spin_unlock_irq(&msgq_lock, f);
             return 0;
         }
-        if (msgflg & IPC_NOWAIT) { spin_unlock_irq(&msgq_lock, f); return -EAGAIN; }
-        q->send_waiter = task_current();
-        task_sleep_unlock(&msgq_lock, f);
-        if (task_has_actionable_signal()) {
-            f = spin_lock_irq(&msgq_lock);
-            if (msg_queues[msqid].valid && msg_queues[msqid].send_waiter == task_current())
-                msg_queues[msqid].send_waiter = NULL;
-            spin_unlock_irq(&msgq_lock, f);
-            return -EINTR;
-        }
+        if (msgflg & IPC_NOWAIT) { spin_unlock_irq(&msgq_lock, f); kfree(m); return -EAGAIN; }
+        q->refs++;
+        sleep_on_locked(&q->snd_wait, &msgq_lock, f);
+        f = spin_lock_irq(&msgq_lock);
+        if (msgq_unhold(q, f)) { kfree(m); return -EIDRM; }
+        if (task_has_actionable_signal()) { kfree(m); return -EINTR; }
     }
+}
+
+/* the message msgrcv takes (msgq_lock held): msgtyp 0 the oldest, > 0 the
+ * oldest of that type (or of any other with MSG_EXCEPT), < 0 the oldest of the
+ * lowest type at most -msgtyp; with its predecessor, for unlinking */
+static sysv_msg_t *msgq_pick(msgq_t *q, long msgtyp, int msgflg, sysv_msg_t **prevp)
+{
+    sysv_msg_t *best = NULL, *bprev = NULL, *prev = NULL;
+    for (sysv_msg_t *m = q->head; m; prev = m, m = m->next) {
+        int match = msgtyp == 0 ? 1
+                  : msgtyp > 0 ? ((msgflg & MSG_EXCEPT) ? m->mtype != msgtyp : m->mtype == msgtyp)
+                  : m->mtype <= -msgtyp;
+        if (!match) continue;
+        if (msgtyp >= 0) { best = m; bprev = prev; break; }
+        if (!best || m->mtype < best->mtype) { best = m; bprev = prev; }
+    }
+    *prevp = bprev;
+    return best;
 }
 
 /* MSG_COPY, as Linux's (CRIU reads a queue without emptying it): msgtyp is
@@ -965,93 +1040,61 @@ static long msgrcv_copy(int msqid, void *msgp, size_t msgsz, long msgtyp, int ms
 {
     if (!(msgflg & IPC_NOWAIT) || (msgflg & MSG_EXCEPT)) return -EINVAL;
     uint64_t f = spin_lock_irq(&msgq_lock);
-    if (!msg_queues[msqid].valid || msg_queues[msqid].ipc_ns != current_ipc()) {
-        spin_unlock_irq(&msgq_lock, f); return -EIDRM;
-    }
-    msgq_t *q = &msg_queues[msqid];
+    msgq_t *q = msgq_at(msqid);
+    if (!q) { spin_unlock_irq(&msgq_lock, f); return -EIDRM; }
     if (!ipc_may(q->uid, q->gid, q->mode, 4)) { spin_unlock_irq(&msgq_lock, f); return -EACCES; }
-    int pick = -1;
-    if (msgtyp >= 0) {
-        /* the msgtyp-th oldest: count the used ones older than each */
-        for (int i = 0; i < MSGQ_NMSG && pick < 0; i++) {
-            if (!q->msgs[i].used) continue;
-            long older = 0;
-            for (int k = 0; k < MSGQ_NMSG; k++)
-                if (q->msgs[k].used && q->msgs[k].seq < q->msgs[i].seq) older++;
-            if (older == msgtyp) pick = i;
-        }
-    }
-    if (pick < 0) { spin_unlock_irq(&msgq_lock, f); return -ENOMSG; }
-    sysv_msg_t *m = &q->msgs[pick];
+    sysv_msg_t *m = q->head;
+    for (long i = 0; m && i < msgtyp; i++) m = m->next;
+    if (msgtyp < 0 || !m) { spin_unlock_irq(&msgq_lock, f); return -ENOMSG; }
     if (m->len > msgsz && !(msgflg & MSG_NOERROR)) { spin_unlock_irq(&msgq_lock, f); return -E2BIG; }
     size_t copy = m->len > msgsz ? msgsz : m->len;
-    long mtype = m->mtype;
-    char tmp[MSGQ_MSGSZ];
-    if (copy) memcpy(tmp, m->data, copy);
+    sysv_msg_t *c = kmalloc(sizeof(*c) + copy);   /* copied out past the lock */
+    if (!c) { spin_unlock_irq(&msgq_lock, f); return -ENOMEM; }
+    c->mtype = m->mtype;
+    if (copy) memcpy(c->data, m->data, copy);
     spin_unlock_irq(&msgq_lock, f);
-    if (copy_to_user(msgp, &mtype, sizeof(long)) != 0) return -EFAULT;
-    if (copy && copy_to_user((char *)msgp + sizeof(long), tmp, copy) != 0) return -EFAULT;
-    return (long)copy;
+    long r = (long)copy;
+    if (copy_to_user(msgp, &c->mtype, sizeof(long)) != 0 ||
+        (copy && copy_to_user((char *)msgp + sizeof(long), c->data, copy) != 0)) r = -EFAULT;
+    kfree(c);
+    return r;
 }
 
 static long sys_msgrcv(int msqid, void *msgp, size_t msgsz, long msgtyp, int msgflg)
 {
-    if (msqid < 0 || msqid >= MSGQ_MAX || msgsz > MSGQ_MSGSZ) return -EINVAL;
+    if (msqid < 0 || (long)msgsz < 0) return -EINVAL;
     if (msgflg & MSG_COPY) return msgrcv_copy(msqid, msgp, msgsz, msgtyp, msgflg);
 
     while (1) {
         uint64_t f = spin_lock_irq(&msgq_lock);
-        if (!msg_queues[msqid].valid || msg_queues[msqid].ipc_ns != current_ipc()) {
-            spin_unlock_irq(&msgq_lock, f); return -EIDRM;
-        }
-        msgq_t *q = &msg_queues[msqid];
+        msgq_t *q = msgq_at(msqid);
+        if (!q) { spin_unlock_irq(&msgq_lock, f); return -EIDRM; }
         if (!ipc_may(q->uid, q->gid, q->mode, 4)) { spin_unlock_irq(&msgq_lock, f); return -EACCES; }
-
-        int best = -1;
-        for (int i = 0; i < MSGQ_NMSG; i++) {
-            if (!q->msgs[i].used) continue;
-            long mt = q->msgs[i].mtype;
-            int match;
-            if (msgtyp == 0)      match = 1;
-            else if (msgtyp > 0)  match = (msgflg & MSG_EXCEPT) ? (mt != msgtyp) : (mt == msgtyp);
-            else                  match = (mt <= -msgtyp);
-            if (!match) continue;
-            if (best < 0)
-                best = i;
-            else if (msgtyp < 0 && q->msgs[i].mtype != q->msgs[best].mtype)
-                best = (q->msgs[i].mtype < q->msgs[best].mtype) ? i : best; /* lowest type */
-            else if (q->msgs[i].seq < q->msgs[best].seq)
-                best = i;                                                   /* oldest */
-        }
-        if (best >= 0) {
-            sysv_msg_t *m = &q->msgs[best];
-            if (m->len > msgsz && !(msgflg & MSG_NOERROR)) {
-                spin_unlock_irq(&msgq_lock, f); return -E2BIG;
-            }
-            size_t copy = m->len > msgsz ? msgsz : m->len;
-            long mtype = m->mtype;
-            char tmp[MSGQ_MSGSZ];
-            if (copy) memcpy(tmp, m->data, copy);
-            m->used = 0; q->count--;
+        sysv_msg_t *prev, *m = msgq_pick(q, msgtyp, msgflg, &prev);
+        if (m) {
+            if (m->len > msgsz && !(msgflg & MSG_NOERROR)) { spin_unlock_irq(&msgq_lock, f); return -E2BIG; }
+            if (prev) prev->next = m->next; else q->head = m->next;
+            if (q->tail == m) q->tail = prev;
+            q->count--;
             q->cbytes -= m->len;
             q->rtime = ipc_now();
             q->lrpid = ipc_pid();
-            if (q->send_waiter) { task_wake_no_resched(q->send_waiter); q->send_waiter = NULL; }
+            wake_up(&q->snd_wait);   /* under the lock, as msgsnd's */
             spin_unlock_irq(&msgq_lock, f);
-            if (copy_to_user(msgp, &mtype, sizeof(long)) != 0) return -EFAULT;
-            if (copy && copy_to_user((char *)msgp + sizeof(long), tmp, copy) != 0) return -EFAULT;
-            return (long)copy;
+            /* taken: a fault copying it out loses it, as Linux's */
+            size_t copy = m->len > msgsz ? msgsz : m->len;
+            long r = (long)copy;
+            if (copy_to_user(msgp, &m->mtype, sizeof(long)) != 0 ||
+                (copy && copy_to_user((char *)msgp + sizeof(long), m->data, copy) != 0)) r = -EFAULT;
+            kfree(m);
+            return r;
         }
         if (msgflg & IPC_NOWAIT) { spin_unlock_irq(&msgq_lock, f); return -ENOMSG; }
-        q->recv_waiter = task_current();
-        task_sleep_unlock(&msgq_lock, f);
-        if (task_has_actionable_signal()) {
-            f = spin_lock_irq(&msgq_lock);
-            if (msg_queues[msqid].valid && msg_queues[msqid].recv_waiter == task_current())
-                msg_queues[msqid].recv_waiter = NULL;
-            spin_unlock_irq(&msgq_lock, f);
-            return -EINTR;
-        }
+        q->refs++;
+        sleep_on_locked(&q->rcv_wait, &msgq_lock, f);
+        f = spin_lock_irq(&msgq_lock);
+        if (msgq_unhold(q, f)) return -EIDRM;
+        if (task_has_actionable_signal()) return -EINTR;
     }
 }
 
@@ -1062,20 +1105,22 @@ static long sys_msgrcv(int msqid, void *msgp, size_t msgsz, long msgtyp, int msg
 
 typedef struct { int msgpool, msgmap, msgmax, msgmnb, msgmni, msgssz, msgtql; uint16_t msgseg; } msginfo_t;
 
+/* IPC_INFO: the limits as Linux reports them (MSGPOOL, MSGMAP, MSGTQL from
+ * them); MSG_INFO: queues, messages and bytes in use where those were */
 static long msg_info(int cmd, void *buf)
 {
-    msginfo_t mi = { MSGQ_MAX * MSGQ_NMSG * MSGQ_MSGSZ / 1024, MSGQ_MAX * MSGQ_NMSG, MSGQ_MSGSZ, MSGMNB,
-                     MSGQ_MAX, 16, MSGQ_MAX * MSGQ_NMSG, MSGQ_MAX * MSGQ_NMSG };
-    int max = 0, used = 0, msgs = 0;
+    msginfo_t mi = { (int)((long)msg_ctlmni * msg_ctlmnb / 1024), msg_ctlmnb, msg_ctlmax, msg_ctlmnb,
+                     msg_ctlmni, 16, msg_ctlmnb, 0xffff };
+    int max = 0, used = 0;
+    long msgs = 0;
     uint64_t bytes = 0;
     uint64_t f = spin_lock_irq(&msgq_lock);
-    for (int i = 0; i < MSGQ_MAX; i++) {
-        if (!msg_queues[i].valid || msg_queues[i].ipc_ns != current_ipc()) continue;
-        max = i; used++; msgs += msg_queues[i].count; bytes += msg_queues[i].cbytes;
+    for (int i = 0; i < msg_cap; i++) {
+        if (!msg_tab[i] || msg_tab[i]->ipc_ns != current_ipc()) continue;
+        max = i; used++; msgs += msg_tab[i]->count; bytes += msg_tab[i]->cbytes;
     }
     spin_unlock_irq(&msgq_lock, f);
-    /* MSG_INFO: queues, messages and bytes in use where the limits were */
-    if (cmd == MSG_INFO) { mi.msgpool = used; mi.msgmap = msgs; mi.msgtql = (int)bytes; }
+    if (cmd == MSG_INFO) { mi.msgpool = used; mi.msgmap = (int)msgs; mi.msgtql = (int)bytes; }
     return copy_to_user(buf, &mi, sizeof(mi)) ? -EFAULT : max;
 }
 
@@ -1085,20 +1130,23 @@ static long sys_msgctl(int msqid, int cmd, void *buf)
     if (cmd == IPC_INFO || cmd == MSG_INFO) return msg_info(cmd, buf);
     msqid_ds_t ds;
     if (cmd == IPC_SET && arch_ipc_ds_in(SYSVIPC_MSG, &ds, buf) != 0) return -EFAULT;
-    if (msqid < 0 || msqid >= MSGQ_MAX) return -EINVAL;
+    if (msqid < 0) return -EINVAL;
     uint64_t f = spin_lock_irq(&msgq_lock);
-    if (!msg_queues[msqid].valid || msg_queues[msqid].ipc_ns != current_ipc()) {
-        spin_unlock_irq(&msgq_lock, f); return -EINVAL;
-    }
-    msgq_t *q = &msg_queues[msqid];
+    msgq_t *q = msgq_at(msqid);
+    if (!q) { spin_unlock_irq(&msgq_lock, f); return -EINVAL; }
     long ret = 0;
     switch (cmd) {
-    case IPC_RMID:
+    case IPC_RMID: {
         if (!ipc_owner(q->uid, q->cuid)) { ret = -EPERM; break; }
-        q->valid = 0;
-        if (q->send_waiter) { task_wake_no_resched(q->send_waiter); q->send_waiter = NULL; }
-        if (q->recv_waiter) { task_wake_no_resched(q->recv_waiter); q->recv_waiter = NULL; }
-        break;
+        msg_tab[msqid] = NULL;
+        q->removed = 1;
+        int held = q->refs;
+        wake_up(&q->snd_wait);   /* the sleepers leave with EIDRM; the last frees it */
+        wake_up(&q->rcv_wait);
+        spin_unlock_irq(&msgq_lock, f);
+        if (!held) msgq_free(q);
+        return 0;
+    }
     case IPC_STAT: case MSG_STAT: case MSG_STAT_ANY:
         if (cmd != MSG_STAT_ANY && !ipc_may(q->uid, q->gid, q->mode, 4)) { ret = -EACCES; break; }
         __builtin_memset(&ds, 0, sizeof(ds));
@@ -1116,14 +1164,16 @@ static long sys_msgctl(int msqid, int cmd, void *buf)
         return cmd == IPC_STAT ? 0 : msqid;
     case IPC_SET:
         if (!ipc_owner(q->uid, q->cuid)) { ret = -EPERM; break; }
-        /* raising the byte limit past the default takes root */
-        if (ds.msg_qbytes > MSGMNB && task_current()->euid != 0) { ret = -EPERM; break; }
+        /* past kernel.msgmnb takes CAP_SYS_RESOURCE, as Linux */
+        if (ds.msg_qbytes > (uint64_t)msg_ctlmnb && !capable_task(task_current(), CAP_SYS_RESOURCE)) { ret = -EPERM; break; }
         q->uid    = ds.msg_perm.uid;
         q->gid    = ds.msg_perm.gid;
         q->mode   = (q->mode & ~0777) | (int)(ds.msg_perm.mode & 0777);
         q->qbytes = ds.msg_qbytes;
         q->ctime  = ipc_now();
-        break;
+        wake_up(&q->snd_wait);   /* a larger limit may let a sender in */
+        spin_unlock_irq(&msgq_lock, f);
+        return 0;
     default:
         ret = -EINVAL;
     }
@@ -1135,7 +1185,8 @@ static long sys_msgctl(int msqid, int cmd, void *buf)
 
 int sysvipc_row(int kind, int idx, sysvipc_row_t *r)
 {
-    int n = kind == SYSVIPC_SHM ? __atomic_load_n(&shm_cap, __ATOMIC_RELAXED) : kind == SYSVIPC_SEM ? SEM_MAX : MSGQ_MAX;
+    int n = kind == SYSVIPC_SHM ? __atomic_load_n(&shm_cap, __ATOMIC_RELAXED) : kind == SYSVIPC_SEM ? SEM_MAX
+          : __atomic_load_n(&msg_cap, __ATOMIC_RELAXED);
     if (idx < 0 || idx >= n) return -1;
     __builtin_memset(r, 0, sizeof(*r));
     r->id = idx;
@@ -1166,8 +1217,8 @@ int sysvipc_row(int kind, int idx, sysvipc_row_t *r)
         spin_unlock_irq(&sem_lock, f);
     } else {
         f = spin_lock_irq(&msgq_lock);
-        msgq_t *q = &msg_queues[idx];
-        if ((got = q->valid && q->ipc_ns == current_ipc())) {
+        msgq_t *q = msgq_at(idx);
+        if ((got = q != NULL)) {
             r->key = q->key; r->mode = (uint32_t)q->mode; r->a = q->cbytes; r->b = (uint64_t)q->count;
             r->pid1 = q->lspid; r->pid2 = q->lrpid;
             r->uid = q->uid; r->gid = q->gid; r->cuid = q->cuid; r->cgid = q->cgid;
@@ -1178,8 +1229,6 @@ int sysvipc_row(int kind, int idx, sysvipc_row_t *r)
     return got;
 }
 
-/* A write to /proc/sys/kernel/msgmni (Linux's range 0..IPCMNI). It reads back
- * as written; beyond MSGQ_MAX the table's size is still the bound. */
 /* kernel.shmmax and kernel.shmall: any value, as Linux's unbounded
  * proc_doulongvec_minmax; a new segment is held to them */
 int sysvipc_set_shm(const char *name, uint64_t v)
@@ -1194,10 +1243,14 @@ int sysvipc_set_shm(const char *name, uint64_t v)
     return 0;
 }
 
-int sysvipc_set_msgmni(uint64_t v)
+/* kernel.msgmni (0..IPCMNI), msgmax and msgmnb (0..INT_MAX), as Linux's
+ * ranges: new queues and messages are held to them, a queue keeps its qbytes */
+int sysvipc_set_msg(const char *name, uint64_t v)
 {
-    if (v > 32768) return -EINVAL;
-    msgmni_set = v;
+    if (!strcmp(name, "msgmni")) { if (v > IPCMNI) return -EINVAL; msg_ctlmni = (int)v; }
+    else if (!strcmp(name, "msgmax")) { if (v > 0x7fffffff) return -EINVAL; __atomic_store_n(&msg_ctlmax, (int)v, __ATOMIC_RELAXED); }
+    else if (!strcmp(name, "msgmnb")) { if (v > 0x7fffffff) return -EINVAL; msg_ctlmnb = (int)v; }
+    else return -EINVAL;
     return 0;
 }
 
@@ -1206,9 +1259,9 @@ uint64_t sysvipc_limit(const char *name)
     if (!strcmp(name, "shmmax")) return shm_ctlmax;
     if (!strcmp(name, "shmmni")) return (uint64_t)shm_ctlmni;
     if (!strcmp(name, "shmall")) return shm_ctlall;
-    if (!strcmp(name, "msgmax")) return MSGQ_MSGSZ;
-    if (!strcmp(name, "msgmnb")) return MSGMNB;
-    if (!strcmp(name, "msgmni")) return msgmni_set;
+    if (!strcmp(name, "msgmax")) return (uint64_t)msg_ctlmax;
+    if (!strcmp(name, "msgmnb")) return (uint64_t)msg_ctlmnb;
+    if (!strcmp(name, "msgmni")) return (uint64_t)msg_ctlmni;
     if (!strcmp(name, "semmsl")) return SEM_NSEMS_MAX;
     if (!strcmp(name, "semmns")) return SEM_MAX * SEM_NSEMS_MAX;
     if (!strcmp(name, "semopm")) return SEMOPM;
@@ -1916,10 +1969,18 @@ static void ipc_ns_destroy(ipc_namespace_t *ns)
 
     mq_ns_drop(ns);
 
-    f = spin_lock_irq(&msgq_lock);
-    for (int i = 0; i < MSGQ_MAX; i++)
-        if (msg_queues[i].valid && msg_queues[i].ipc_ns == ns) msg_queues[i].valid = 0;
-    spin_unlock_irq(&msgq_lock, f);
+    /* each queue as IPC_RMID takes it: its sleepers leave, the last frees it */
+    for (;;) {
+        msgq_t *q = NULL;
+        f = spin_lock_irq(&msgq_lock);
+        for (int i = 0; i < msg_cap && !q; i++)
+            if (msg_tab[i] && msg_tab[i]->ipc_ns == ns) { q = msg_tab[i]; msg_tab[i] = NULL; q->removed = 1; }
+        int held = q ? q->refs : 0;
+        if (q) { wake_up(&q->snd_wait); wake_up(&q->rcv_wait); }
+        spin_unlock_irq(&msgq_lock, f);
+        if (!q) break;
+        if (!held) msgq_free(q);
+    }
 
     kfree(ns);
 }

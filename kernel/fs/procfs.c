@@ -1515,8 +1515,7 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 	if (pr->type == PROC_F_P_OOMADJ) return oom_adj_write(pr->pid, buf, len);
 	if (pr->type == PROC_F_P_COREFILTER) return corefilter_write(pr->pid, buf, len);
 	if (pr->type == PROC_F_SYS_HOSTNAME) return hostname_write(buf, len);
-	if (pr->type == PROC_F_SYS_IPC_FIRST + 5 || pr->type == PROC_F_SYS_IPC_FIRST + 0 ||
-	    pr->type == PROC_F_SYS_IPC_FIRST + 1 || pr->type == PROC_F_SYS_IPC_FIRST + 2) {   /* msgmni, shmmax, shmmni, shmall */
+	if (pr->type >= PROC_F_SYS_IPC_FIRST && pr->type <= PROC_F_SYS_IPC_FIRST + 5) {   /* the six SysV limits, as Linux */
 		if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
 		char tmp[24];
 		if (len == 0 || len >= sizeof tmp) return -EINVAL;
@@ -1528,9 +1527,9 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 			v = v * 10 + d;
 		}
 		if (k == 0 || (k < len && tmp[k] != '\n')) return -EINVAL;
-		if (pr->type != PROC_F_SYS_IPC_FIRST + 5 && v > (uint64_t)~0UL) return -EINVAL;   /* an unsigned long's */
-		int r = pr->type == PROC_F_SYS_IPC_FIRST + 5 ? sysvipc_set_msgmni(v)
-		      : sysvipc_set_shm(ipc_limit_names[pr->type - PROC_F_SYS_IPC_FIRST], v);
+		if (v > (uint64_t)~0UL) return -EINVAL;   /* an unsigned long's */
+		const char *nm = ipc_limit_names[pr->type - PROC_F_SYS_IPC_FIRST];
+		int r = nm[0] == 'm' ? sysvipc_set_msg(nm, v) : sysvipc_set_shm(nm, v);
 		return r ? r : (ssize_t)len;
 	}
 	if (pr->type == PROC_F_SYS_CORE_PATTERN) {
@@ -3687,12 +3686,12 @@ static procfs_sysfile_t sys_kernel_files[] = {
 	{ "ranix_deadline", PROC_F_SYS_RANIX_DEADLINE },
 	{ "ranix_splash",   PROC_F_SYS_RANIX_SPLASH },   /* the boot screen (kernel/tty/splash.c) */
 	{ "tainted",        PROC_F_SYS_TAINTED },   /* nothing taints this kernel: always 0 */
-	{ "shmmax",         PROC_F_SYS_IPC_FIRST + 0 },   /* SysV IPC limits; shmmax, shmall, msgmni writable */
+	{ "shmmax",         PROC_F_SYS_IPC_FIRST + 0 },   /* SysV IPC limits, writable as Linux's */
 	{ "shmmni",         PROC_F_SYS_IPC_FIRST + 1 },
 	{ "shmall",         PROC_F_SYS_IPC_FIRST + 2 },
 	{ "msgmax",         PROC_F_SYS_IPC_FIRST + 3 },
 	{ "msgmnb",         PROC_F_SYS_IPC_FIRST + 4 },
-	{ "msgmni",         PROC_F_SYS_IPC_FIRST + 5 },   /* writable, as Linux's */
+	{ "msgmni",         PROC_F_SYS_IPC_FIRST + 5 },
 	{ "sem",            PROC_F_SYS_SEM },
 };
 #define SYS_KERNEL_N ((int)(sizeof(sys_kernel_files) / sizeof(sys_kernel_files[0])))
@@ -3765,9 +3764,7 @@ static vfs_inode_t *procfs_sysfile_inode(int type)
 	           type == PROC_F_SYS_NR_OPEN ||
 	           type == PROC_F_SYS_RANIX_DEADLINE ||
 	           type == PROC_F_SYS_RANIX_SPLASH ||
-	           type == PROC_F_SYS_IPC_FIRST + 5 ||   /* msgmni */
-	           type == PROC_F_SYS_IPC_FIRST + 0 || type == PROC_F_SYS_IPC_FIRST + 1 ||
-	           type == PROC_F_SYS_IPC_FIRST + 2))   /* shmmax, shmmni, shmall */
+	           (type >= PROC_F_SYS_IPC_FIRST && type <= PROC_F_SYS_IPC_FIRST + 5)))   /* shm{max,mni,all}, msg{max,mnb,mni} */
 		in->mode = S_IFREG | 0644;
 	if (in && type == PROC_F_SYS_DROP_CACHES) in->mode = S_IFREG | 0200;   /* write-only, as Linux */
 	return in;
