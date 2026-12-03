@@ -200,7 +200,19 @@ void arch_kstack_free(uint8_t *ks, int order)
 	spin_unlock_irq(&ks_lock, f);
 }
 
-int arch_kaddr_unreadable(uint64_t addr) { return x86_kstack_guard_hit(addr); }
+/* An address in the stack window that reading would fault on: a guard page, or
+ * a slot whose pages went back (a task gone; ks_unmap clears the entries, the
+ * page tables stay, so the lookup reads no freed memory). A frame-pointer walk
+ * asks first: kfree's free-trace, walking up from task_exit entered through
+ * signal delivery, followed a link into a freed task's slot and faulted
+ * holding heap_lock (a kernel panic under fork and SIGKILL in the test boots). */
+int arch_kaddr_unreadable(uint64_t addr)
+{
+	if (x86_kstack_guard_hit(addr)) return 1;
+	if (!ks_slot_bytes || addr < KS_WIN_BASE || addr >= KS_WIN_BASE + KS_WIN_SIZE) return 0;
+	uint64_t *pte = ks_pte(addr & ~(uint64_t)(PAGE_SIZE - 1), 0);
+	return !pte || !(*pte & KS_PRESENT);
+}
 
 /* Is va a stack's guard page? For the double fault: a push there means that
  * stack ran off its base. */

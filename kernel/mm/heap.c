@@ -5,6 +5,7 @@
 #include <kernel/cmdline.h>
 #include <kernel/hal.h>
 #include <kernel/kprintf.h>
+#include <kernel/ksyms.h>
 #include <kernel/lib/string.h>
 #include <kernel/mm/buddy.h>
 #include <kernel/mm/heap.h>
@@ -73,6 +74,11 @@ static inline void heap_live_add(int64_t blocks, int64_t bytes)
     __atomic_add_fetch(&heap_live_bytes, bytes, __ATOMIC_RELAXED);
 }
 
+static void slab_link_check(slab_node_t *chunk, uint32_t cls);   /* below, by the free ring */
+/* the lowest and highest slab page made (heap_lock): a free chunk's link must
+ * fall between them before its page header is read */
+static uint64_t slab_lo = ~0ULL, slab_hi;
+
 static void *kmalloc_raw_once(size_t size) {
     /* user-derived sizes reach here: the header add and the order loop below
      * must not wrap */
@@ -88,6 +94,7 @@ static void *kmalloc_raw_once(size_t size) {
 
         if (free_lists[i]) {
             slab_node_t *node = free_lists[i];
+            slab_link_check(node, (uint32_t)i);
             free_lists[i] = node->next;
 
             slab_page_hdr_t *phdr = page_hdr_of(node);
@@ -116,6 +123,8 @@ static void *kmalloc_raw_once(size_t size) {
         uint8_t *p = (uint8_t *)PHYS_TO_VIRT(page_phys);
 
         slab_page_hdr_t *phdr = (slab_page_hdr_t *)p;
+        if ((uint64_t)phdr < slab_lo) slab_lo = (uint64_t)phdr;
+        if ((uint64_t)phdr + PAGE_SIZE > slab_hi) slab_hi = (uint64_t)phdr + PAGE_SIZE;
         phdr->page_magic  = SLAB_PAGE_MAGIC;
         phdr->class_idx   = (uint32_t)i;
         phdr->total_count = (uint32_t)usable;
@@ -209,6 +218,44 @@ void *kmalloc_buf(size_t size) {
 static struct { void *ptr, *by, *by1, *by2; } free_ring[FREE_RING];
 static uint32_t free_at;
 static int free_trace_deep;
+
+static void heap_say_sym(const char *pre, void *p)
+{
+	uint64_t off = 0;
+	const char *nm = p ? ksym_lookup((uint64_t)p, &off) : NULL;
+	if (nm) kprintf(KERN_ERR "%s%s+0x%lx", pre, nm, (unsigned long)off);
+	else    kprintf(KERN_ERR "%s%p", pre, p);
+}
+
+/* A free chunk's link, checked before it is followed (heap_lock held). A link
+ * that is not a chunk of the same class means the chunk was written after its
+ * free; following it faulted later, far from the culprit (a kfree in task_exit
+ * read a kernel stack address). Stop here and name the code that freed the
+ * chunk: the writer holds a pointer to what that code freed. */
+static void slab_link_check(slab_node_t *chunk, uint32_t cls)
+{
+	uint64_t v = (uint64_t)chunk->next;
+	if (!v) return;
+	int ok = (v & 7) == 0 && v >= slab_lo && v < slab_hi;
+	if (ok) {
+		slab_page_hdr_t *ph = page_hdr_of((void *)v);
+		ok = ph->page_magic == SLAB_PAGE_MAGIC && ph->class_idx == cls;
+	}
+	if (ok) return;
+	void *by[3] = {0};
+	for (uint32_t k = 1; k <= FREE_RING && k <= free_at; k++) {
+		uint32_t i = (free_at - k) % FREE_RING;
+		if (free_ring[i].ptr == (void *)((heap_header_t *)chunk + 1)) {
+			by[0] = free_ring[i].by; by[1] = free_ring[i].by1; by[2] = free_ring[i].by2;
+			break;
+		}
+	}
+	kprintf(KERN_ERR "heap: free chunk %p (class %u, %u bytes) links to %p: written after its free, which was by",
+	        (void *)chunk, cls, (unsigned)size_classes[cls], (void *)v);
+	heap_say_sym(" ", by[0]); heap_say_sym(" <- ", by[1]); heap_say_sym(" <- ", by[2]);
+	kprintf(KERN_ERR "\n");
+	kpanic("heap: a free chunk was written after its free");
+}
 
 void heap_trace_init(void)
 {
@@ -315,6 +362,7 @@ void kfree(void *ptr) {
                 uint64_t page_base = (uint64_t)phdr;
                 slab_node_t **prev = &free_lists[i];
                 while (*prev) {
+                    slab_link_check(*prev, i);
                     uint64_t addr = (uint64_t)*prev;
                     if ((addr & ~(uint64_t)(PAGE_SIZE - 1)) == page_base)
                         *prev = (*prev)->next;
