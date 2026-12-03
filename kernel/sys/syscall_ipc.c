@@ -543,7 +543,7 @@ void sem_undo_put(process_t *p)
 
 /* semop's wait-and-apply loop; *spare is an undo entry it may take */
 static long sem_op_run(int semid, const sembuf_t *sops, size_t nsops, int alter, int undo,
-                       process_t *me, sem_undo_t **spare)
+                       process_t *me, sem_undo_t **spare, uint64_t deadline)
 {
     uint32_t seq = 0;
     int first = 1;
@@ -606,12 +606,19 @@ static long sem_op_run(int semid, const sembuf_t *sops, size_t nsops, int alter,
             spin_unlock_irq(&sem_lock, f);
             return -EAGAIN;
         }
+        /* semtimedop: past its time it gives up, EAGAIN, as Linux */
+        if (deadline) {
+            int64_t ms, mn;
+            mono_time(&ms, &mn);
+            if ((uint64_t)ms * 1000000000ULL + (uint64_t)mn >= deadline) { spin_unlock_irq(&sem_lock, f); return -EAGAIN; }
+        }
         /* counted for GETNCNT/GETZCNT while asleep; queued before sem_lock
          * drops, so a change after this wakes us */
         sem_t *bs = &arr->sems[sops[blocked].sem_num];
         int forzero = sops[blocked].sem_op == 0;
         if (forzero) bs->zcnt++; else bs->ncnt++;
-        sleep_on_locked(&arr->wq, &sem_lock, f);
+        if (deadline) sleep_on_locked_until_ns(&arr->wq, &sem_lock, f, deadline);
+        else sleep_on_locked(&arr->wq, &sem_lock, f);
         f = spin_lock_irq(&sem_lock);
         if (arr->valid && arr->seq == seq) { if (forzero) bs->zcnt--; else bs->ncnt--; }
         spin_unlock_irq(&sem_lock, f);
@@ -619,7 +626,14 @@ static long sem_op_run(int semid, const sembuf_t *sops, size_t nsops, int alter,
     }
 }
 
+static long sem_timedop(int semid, const sembuf_t *usops, size_t nsops, uint64_t deadline);
+
 static long sys_semop(int semid, const sembuf_t *usops, size_t nsops)
+{
+    return sem_timedop(semid, usops, nsops, 0);
+}
+
+static long sem_timedop(int semid, const sembuf_t *usops, size_t nsops, uint64_t deadline)
 {
     if (semid < 0 || semid >= SEM_MAX) return -EINVAL;
     if (nsops == 0) return -EINVAL;
@@ -648,7 +662,7 @@ static long sys_semop(int semid, const sembuf_t *usops, size_t nsops)
     }
     sem_undo_t *spare = undo ? kmalloc(sizeof(*spare)) : NULL;
     if (undo && !spare) return -ENOMEM;
-    long r = sem_op_run(semid, sops, nsops, alter, undo, me, &spare);
+    long r = sem_op_run(semid, sops, nsops, alter, undo, me, &spare, deadline);
     if (spare) kfree(spare);
     return r;
 }
@@ -1287,6 +1301,27 @@ static int mq_ts_in(const void *uts, int ts32, mq_ts_t *k, const mq_ts_t **out)
     return 0;
 }
 
+/* semtimedop: semop with a relative timeout (a timespec of 64-bit fields on
+ * every ABI here: mips o32 has it as semtimedop_time64). It was not wired at
+ * all, so glibc's semop, made on it, failed with ENOSYS; the ipc() form took
+ * it and dropped the timeout. A bad timeout is EINVAL before anything else. */
+static long sys_semtimedop(int semid, const sembuf_t *usops, size_t nsops, const void *uts, int ts32)
+{
+    mq_ts_t k;
+    const mq_ts_t *ts;
+    long r = mq_ts_in(uts, ts32, &k, &ts);
+    if (r) return r;
+    uint64_t deadline = 0;
+    if (ts) {
+        if (ts->sec < 0 || ts->nsec < 0 || ts->nsec >= 1000000000LL) return -EINVAL;
+        int64_t ms, mn;
+        mono_time(&ms, &mn);
+        deadline = (uint64_t)ms * 1000000000ULL + (uint64_t)mn + (uint64_t)ts->sec * 1000000000ULL + (uint64_t)ts->nsec;
+        if (!deadline) deadline = 1;
+    }
+    return sem_timedop(semid, usops, nsops, deadline);
+}
+
 /* sleep on q under mq_lock until woken, the deadline, or a signal:
  * 0, -ETIMEDOUT or -EINTR; mq_lock is held again on return */
 static int mq_wait(wait_queue_t *q, uint64_t *f, uint64_t deadline)
@@ -1804,7 +1839,7 @@ void ipc_ns_put(ipc_namespace_t *ns)
 /* ipc(2), the one call SysV IPC goes through on ABIs that never had the
  * separate ones (mips o32 as musl uses it; i386 and arm32 have it too):
  * call's low half picks semop..shmctl, its high half a version. Linux's
- * ksys_ipc. semtimedop's timeout is not kept (as semop's). */
+ * ksys_ipc. */
 #define IPC_SEMOP       1
 #define IPC_SEMGET      2
 #define IPC_SEMCTL      3
@@ -1823,8 +1858,9 @@ static __attribute__((unused)) long sys_ipc(unsigned int call, long first, unsig
 {
     unsigned version = call >> 16;
     switch (call & 0xffff) {
-    case IPC_SEMOP:
-    case IPC_SEMTIMEDOP: return sys_semop((int)first, (const sembuf_t *)ptr, (size_t)second);
+    case IPC_SEMOP:      return sys_semop((int)first, (const sembuf_t *)ptr, (size_t)second);
+    /* the old ABI's timespec: 32-bit fields */
+    case IPC_SEMTIMEDOP: return sys_semtimedop((int)first, (const sembuf_t *)ptr, (size_t)second, (const void *)fifth, 1);
     case IPC_SEMGET:     return sys_semget((key_t)first, (int)second, (int)third);
     case IPC_SEMCTL: {   /* the union semun arrives by address */
         unsigned long arg = 0;

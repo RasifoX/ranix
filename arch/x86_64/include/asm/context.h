@@ -133,6 +133,7 @@ typedef struct {
 #define SYS_ARCH_UNAME             63
 #define SYS_ARCH_SEMGET            64
 #define SYS_ARCH_SEMOP             65
+#define SYS_ARCH_SEMTIMEDOP        220
 #define SYS_ARCH_SEMCTL            66
 #define SYS_ARCH_SHMDT             67
 #define SYS_ARCH_MSGGET            68

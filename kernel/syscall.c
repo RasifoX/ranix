@@ -409,6 +409,7 @@ static int syscall_restartable(long n)
 	case SYS_ARCH_RT_SIGSUSPEND:
 	case SYS_ARCH_RT_SIGTIMEDWAIT:
 	case SYS_ARCH_SEMOP:
+	case SYS_ARCH_SEMTIMEDOP:
 	case SYS_ARCH_MSGRCV:
 	case SYS_ARCH_MSGSND:
 		return 0;
@@ -1215,6 +1216,7 @@ static int syscall_events_ipc(long n, const long *a, long *ret)
 	case SYS_ARCH_SHMCTL:   *ret = sys_shmctl((int)a[0], (int)a[1], (void*)a[2]); break;
 	case SYS_ARCH_SEMGET:   *ret = sys_semget((key_t)a[0], (int)a[1], (int)a[2]); break;
 	case SYS_ARCH_SEMOP:    *ret = sys_semop((int)a[0], (const sembuf_t*)a[1], (size_t)a[2]); break;
+	case SYS_ARCH_SEMTIMEDOP: *ret = sys_semtimedop((int)a[0], (const sembuf_t*)a[1], (size_t)a[2], (const void *)a[3], 0); break;
 	case SYS_ARCH_SEMCTL:   *ret = sys_semctl((int)a[0], (int)a[1], (int)a[2], (uint64_t)a[3]); break;
 	case SYS_ARCH_MSGGET:   *ret = sys_msgget((key_t)a[0], (int)a[1]); break;
 	case SYS_ARCH_MSGSND:   *ret = sys_msgsnd((int)a[0], (const void*)a[1], (size_t)a[2], (int)a[3]); break;

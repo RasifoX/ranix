@@ -254,6 +254,7 @@ typedef struct {
 #define SYS_ARCH_SEMGET            190
 #define SYS_ARCH_SEMCTL            191
 #define SYS_ARCH_SEMOP             193
+#define SYS_ARCH_SEMTIMEDOP        192
 #define SYS_ARCH_SHMGET            194
 #define SYS_ARCH_SHMCTL            195
 #define SYS_ARCH_SHMAT             196

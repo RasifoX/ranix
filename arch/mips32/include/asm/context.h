@@ -351,6 +351,7 @@ void mips_syscall_ret(arch_context_t *ctx, long v);
 #define SYS_ARCH_PROCESS_MRELEASE           4448
 #define SYS_ARCH_FCHMODAT2                  4452
 #define SYS_ARCH_SEMOP                      4998   /* none on o32: a number no call has */
+#define SYS_ARCH_SEMTIMEDOP                 4420   /* semtimedop_time64: 64-bit time, as the kernel's structs */
 #define SYS_ARCH_VFORK                      4999   /* none on o32: a number no call has */
 
 /* The legacy calls o32 keeps, for kernel/asess.c's allow table */
