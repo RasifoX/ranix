@@ -2789,7 +2789,7 @@ static long sys_vfork(uint64_t newsp, uint64_t flags)
 
 static long sys_pipe2(int *pipefd, int flags)
 {
-	if (flags & ~(O_NONBLOCK | O_CLOEXEC)) return -EINVAL;
+	if (flags & ~(O_NONBLOCK | O_CLOEXEC | O_DIRECT)) return -EINVAL;
 	int kfds[2];
 	int pr = vfs_pipe(kfds);
 	if (pr != 0) return pr == -24 ? -24 : -12;
@@ -2803,6 +2803,13 @@ static long sys_pipe2(int *pipefd, int flags)
 	if (flags & O_CLOEXEC) {
 		fd_set_cloexec(p->fds, kfds[0], 1);
 		fd_set_cloexec(p->fds, kfds[1], 1);
+	}
+	/* O_DIRECT: a packet pipe (Linux 3.4). As Linux's create_pipe_files only the
+	 * write end carries the flag (F_GETFL shows it there, not on the read end) */
+	if (flags & O_DIRECT) {
+		vfs_pipe_set_packet(kfds[1]);
+		vfs_file_t *f = fd_get(p->fds, kfds[1]);
+		if (f) f->flags |= O_DIRECT;
 	}
 	if (copy_to_user(pipefd, kfds, sizeof(int) * 2) != 0) {
 		vfs_close(kfds[0]);

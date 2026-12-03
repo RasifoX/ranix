@@ -38,7 +38,15 @@ typedef struct {
     uint64_t      in_gen;      /* data arrived or the last writer left: an EPOLLIN edge */
     uint64_t      out_gen;     /* a page came free or the last reader left: an EPOLLOUT edge */
     uint8_t       polled;      /* poll, select or epoll has looked at it: readiness changes go to poll_wq */
+    /* pipe2(O_DIRECT), Linux's packet mode: each write of up to PIPE_BUF is one
+     * packet, a read takes one packet and drops what did not fit; at most
+     * PIPE_PKT_MAX packets wait, as Linux's 16 pipe buffers */
+    uint8_t       packet;
+    uint8_t       pk_head, pk_tail, pk_count;
+    uint16_t      pk_len[16];
 } pipe_t;
+
+#define PIPE_PKT_MAX 16
 
 /* Readiness changes reach poll_wq only for a pipe someone polls. poll_notify_key
  * walks every poller in the system under one IRQs-off lock; a pipe nobody polls
@@ -170,6 +178,11 @@ static ssize_t pipe_read(vfs_file_t *file, void *buf, size_t len)
             continue;
         }
         uint32_t n = avail < (len - read) ? avail : (uint32_t)(len - read);
+        uint32_t take = n;   /* bytes leaving the ring: a packet goes whole */
+        if (pipe->packet && pipe->pk_count) {
+            take = pipe->pk_len[pipe->pk_tail];
+            n = take < (len - read) ? take : (uint32_t)(len - read);
+        }
         uint32_t pos = pipe->tail;
         spin_unlock_irq(&pipe->lock, f);
 
@@ -180,8 +193,10 @@ static ssize_t pipe_read(vfs_file_t *file, void *buf, size_t len)
 
         f = spin_lock_irq(&pipe->lock);
         int was_writable = pipe_writable(pipe);
-        pipe->tail = (pipe->tail + n) & (pipe->size - 1);
-        pipe->count -= n;
+        int one_packet = pipe->packet && pipe->pk_count;
+        if (one_packet) { pipe->pk_tail = (uint8_t)((pipe->pk_tail + 1) % PIPE_PKT_MAX); pipe->pk_count--; }
+        pipe->tail = (pipe->tail + take) & (pipe->size - 1);
+        pipe->count -= take;
         /* the read that makes it writable again is the writer's edge */
         int now_writable = !was_writable && pipe_writable(pipe);
         if (now_writable) pipe->out_gen++;
@@ -189,6 +204,7 @@ static ssize_t pipe_read(vfs_file_t *file, void *buf, size_t len)
         pipe_wake(&pipe->wr_wait);
         if (now_writable) pipe_notify(pipe);   /* an epoll/poll writer waits on poll_wq, not wr_wait */
         read += n;
+        if (one_packet) break;   /* a packet read returns that packet alone */
     }
     mutex_unlock(&pipe->rd_mutex);
     return (ssize_t)read;
@@ -212,8 +228,13 @@ static ssize_t pipe_write(vfs_file_t *file, const void *buf, size_t len)
         }
         uint32_t free = pipe->size - pipe->count;
         /* POSIX: a write of up to PIPE_BUF goes in whole or waits, so writers
-         * sharing a pipe never interleave inside one record */
+         * sharing a pipe never interleave inside one record. A packet pipe
+         * takes each PIPE_BUF piece as a packet, which needs a packet slot too */
         uint32_t need = len <= PIPE_BUF_SIZE ? (uint32_t)(len - written) : 1;
+        if (pipe->packet) {
+            need = (len - written) < PIPE_BUF_SIZE ? (uint32_t)(len - written) : PIPE_BUF_SIZE;
+            if (pipe->pk_count >= PIPE_PKT_MAX) free = 0;
+        }
         if (free < need) {
             if (file->flags & O_NONBLOCK) {
                 spin_unlock_irq(&pipe->lock, f);
@@ -236,6 +257,7 @@ static ssize_t pipe_write(vfs_file_t *file, const void *buf, size_t len)
             continue;
         }
         uint32_t n = free < (len - written) ? free : (uint32_t)(len - written);
+        if (pipe->packet) n = need;
         uint32_t pos = pipe->head;
         spin_unlock_irq(&pipe->lock, f);
 
@@ -245,6 +267,11 @@ static ssize_t pipe_write(vfs_file_t *file, const void *buf, size_t len)
         }
 
         f = spin_lock_irq(&pipe->lock);
+        if (pipe->packet) {
+            pipe->pk_len[pipe->pk_head] = (uint16_t)n;
+            pipe->pk_head = (uint8_t)((pipe->pk_head + 1) % PIPE_PKT_MAX);
+            pipe->pk_count++;
+        }
         pipe->head = (pipe->head + n) & (pipe->size - 1);
         pipe->count += n;
         pipe->in_gen++;
@@ -477,6 +504,15 @@ void fifo_free_inode(vfs_inode_t *in)
     if (!pipe) return;
     pipe_buffer_undo(pipe);
     kfree(pipe);
+}
+
+/* pipe2(O_DIRECT): fd is either end; the pipe takes packets from now on */
+int vfs_pipe_set_packet(int fd)
+{
+    vfs_file_t *f = fd_get(task_current()->fds, fd);
+    if (!f || !f->inode || f->inode->fops != &pipe_fops) return -EBADF;
+    ((pipe_t *)f->inode->priv)->packet = 1;
+    return 0;
 }
 
 int vfs_pipe(int pipefd[2])

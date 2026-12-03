@@ -14,6 +14,7 @@
 #define O_EXCL      0x0400
 #define O_NOCTTY    0x0800
 #define O_DIRECTORY 0x10000
+#define O_DIRECT    0x8000
 #define O_NOFOLLOW  0x20000
 #define O_CLOEXEC   0x80000
 #define O_TMPFILE_FLAG 0x800000   /* Linux's __O_TMPFILE on mips */

@@ -58,6 +58,9 @@
 #ifndef O_NONBLOCK
 #define O_NONBLOCK  0x800
 #endif
+#ifndef O_DIRECT
+#define O_DIRECT    0x10000   /* the generic (aarch64) value; pipes: packet mode */
+#endif
 #ifndef O_DIRECTORY
 #define O_DIRECTORY 0x4000
 #endif
@@ -610,6 +613,7 @@ static inline void fd_set_cloexec(fd_table_t *t, int fd, int v)
 
 /* pipe IPC */
 int vfs_pipe(int pipefd[2]);
+int vfs_pipe_set_packet(int fd);   /* pipe2(O_DIRECT): the pipe of fd takes packets */
 long pipe_fcntl_size(vfs_file_t *file, int set, unsigned long arg);   /* F_GETPIPE_SZ/F_SETPIPE_SZ */
 /* A program's image, read from f as its pages are touched: from here no one may
  * open the file for writing or truncate it (ETXTBSY) until f is let go. 1 when
