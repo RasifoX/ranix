@@ -770,6 +770,8 @@ typedef struct {
 #define PROC_F_P_SMAPS   126   /* /proc/PID/smaps */
 #define PROC_F_P_SMAPS_ROLLUP 127   /* /proc/PID/smaps_rollup */
 #define PROC_F_P_COREFILTER   128   /* /proc/PID/coredump_filter */
+#define PROC_F_SYS_PIPE_USER_SOFT 129   /* /proc/sys/fs/pipe-user-pages-soft */
+#define PROC_F_SYS_PIPE_USER_HARD 130   /* /proc/sys/fs/pipe-user-pages-hard */
 static int fill_proc_corefilter(char *buf, size_t sz, int pid);
 #define PROC_F_P_STATM   19
 #define PROC_F_P_SYSCALL 96
@@ -1110,6 +1112,8 @@ static int fill_sysctl(char *tmp, size_t sz, int type)
 	case PROC_F_SYS_IPC_FIRST ... PROC_F_SYSVIPC_MSG:
 		n = fill_sysvipc_file(type, tmp, sz); break;
 	case PROC_F_SYS_PIPE_MAX: { pb_t b = {tmp,sz}; pb_u64(&b, pipe_max_size); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_PIPE_USER_SOFT: { pb_t b = {tmp,sz}; pb_u64(&b, pipe_user_pages_soft); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_PIPE_USER_HARD: { pb_t b = {tmp,sz}; pb_u64(&b, pipe_user_pages_hard); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_TAINTED: { pb_t b = {tmp,sz}; pb_str(&b, "0\n"); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_DMESG_RESTRICT: { pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)dmesg_restrict); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_MAX_MAP_COUNT:  { pb_t b = {tmp,sz}; pb_u64(&b, (uint64_t)vm_max_map_count); pb_char(&b, '\n'); n=(int)(sz-b.rem); } break;
@@ -1404,6 +1408,33 @@ static ssize_t vm_sysctl_write(int type, const void *buf, size_t len)
 	return e ? e : r;
 }
 
+/* fs.pipe-max-size (root or CAP_SYS_RESOURCE) and fs.pipe-user-pages-{soft,hard} (root) */
+static ssize_t pipe_sysctl_write(int type, const void *buf, size_t len)
+{
+	if (type == PROC_F_SYS_PIPE_USER_SOFT || type == PROC_F_SYS_PIPE_USER_HARD) {
+		int v = 0;
+		ssize_t r = sysctl_write_root_int(buf, len, 0x7fffffff, &v);
+		if (r < 0) return r;
+		if (type == PROC_F_SYS_PIPE_USER_SOFT) pipe_user_pages_soft = (unsigned long)v;
+		else pipe_user_pages_hard = (unsigned long)v;
+		return r;
+	}
+	if (type == PROC_F_SYS_PIPE_MAX) {
+		process_t *c = task_current();
+		if (c && c->euid != 0 && !capable_task(c, CAP_SYS_RESOURCE)) return -EPERM;
+		char tmp[24];
+		size_t n = len < sizeof(tmp) - 1 ? len : sizeof(tmp) - 1;
+		if (copy_fop_from_user(tmp, buf, n) != 0) return -EFAULT;
+		tmp[n] = '\0';
+		unsigned long v = 0;
+		for (char *q = tmp; *q >= '0' && *q <= '9'; q++) v = v * 10 + (unsigned long)(*q - '0');
+		if (v < PAGE_SIZE || v > (1UL << 31)) return -EINVAL;
+		pipe_max_size = v;
+		return (ssize_t)len;
+	}
+	return -EINVAL;
+}
+
 static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 {
 	procfs_inode_priv_t *pr = f->inode->priv;
@@ -1479,19 +1510,8 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 	if (pr->type >= PROC_F_SYS_INOTIFY_FIRST && pr->type <= PROC_F_SYS_INOTIFY_FIRST + 2)
 		return sysctl_write_inotify(pr->type, buf, len);
 	if (pr->type == PROC_F_SYS_IP_FORWARD) return sysctl_write_ip_forward(buf, len);
-	if (pr->type == PROC_F_SYS_PIPE_MAX) {
-		process_t *c = task_current();
-		if (c && c->euid != 0 && !capable_task(c, CAP_SYS_RESOURCE)) return -EPERM;
-		char tmp[24];
-		size_t n = len < sizeof(tmp) - 1 ? len : sizeof(tmp) - 1;
-		if (copy_fop_from_user(tmp, buf, n) != 0) return -EFAULT;
-		tmp[n] = '\0';
-		unsigned long v = 0;
-		for (char *q = tmp; *q >= '0' && *q <= '9'; q++) v = v * 10 + (unsigned long)(*q - '0');
-		if (v < PAGE_SIZE || v > (1UL << 31)) return -EINVAL;
-		pipe_max_size = v;
-		return (ssize_t)len;
-	}
+	if (pr->type == PROC_F_SYS_PIPE_USER_SOFT || pr->type == PROC_F_SYS_PIPE_USER_HARD ||
+	    pr->type == PROC_F_SYS_PIPE_MAX) return pipe_sysctl_write(pr->type, buf, len);
 	if (pr->type == PROC_F_SYS_SUID_DUMPABLE) {   /* fs.suid_dumpable: 0, 1 or 2, root */
 		process_t *c = task_current();
 		if (c && !capable_task(c, CAP_SYS_ADMIN)) return -EPERM;
@@ -3615,6 +3635,8 @@ static procfs_sysfile_t sys_net_core_files[] = {
 
 static procfs_sysfile_t sys_fs_files[] = {
 	{ "pipe-max-size", PROC_F_SYS_PIPE_MAX },
+	{ "pipe-user-pages-soft", PROC_F_SYS_PIPE_USER_SOFT },
+	{ "pipe-user-pages-hard", PROC_F_SYS_PIPE_USER_HARD },
 	{ "file-max",    PROC_F_SYS_FILE_MAX },
 	{ "file-nr",     PROC_F_SYS_NFILE    },
 	{ "dentry-state", PROC_F_SYS_DENTRY  },
@@ -3639,6 +3661,7 @@ static vfs_inode_t *procfs_sysfile_inode(int type)
 	           type == PROC_F_SYS_DMESG_RESTRICT ||
 	           type == PROC_F_SYS_PRINTK ||
 	           type == PROC_F_SYS_PIPE_MAX ||
+	           type == PROC_F_SYS_PIPE_USER_SOFT || type == PROC_F_SYS_PIPE_USER_HARD ||
 	           (type >= PROC_F_SYS_INOTIFY_FIRST && type <= PROC_F_SYS_INOTIFY_FIRST + 2) ||
 	           (type >= PROC_F_SYS_MQ_FIRST && type <= PROC_F_SYS_MQ_FIRST + 4) ||
 	           type == PROC_F_SYS_IP_FORWARD ||

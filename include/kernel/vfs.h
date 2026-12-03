@@ -629,6 +629,7 @@ void pipe_fcntl_async(vfs_file_t *file);                            /* O_ASYNC c
 void vfs_file_sigio(vfs_file_t *file);
 void vfs_dnotify_flush(vfs_file_t *f, void *owner_fds);   /* fd closed: end its F_NOTIFY watch */                              /* tell an O_ASYNC file's owner */
 extern unsigned long pipe_max_size;                                 /* /proc/sys/fs/pipe-max-size */
+extern unsigned long pipe_user_pages_soft, pipe_user_pages_hard;     /* /proc/sys/fs/pipe-user-pages-{soft,hard} */
 
 /* internal: dentry ops */
 /* The result of a path through no_cache directories is not in the dentry tree:

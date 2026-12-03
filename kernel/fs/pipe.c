@@ -41,6 +41,8 @@ typedef struct {
     /* pipe2(O_DIRECT), Linux's packet mode: each write of up to PIPE_BUF is one
      * packet, a read takes one packet and drops what did not fit; at most
      * PIPE_PKT_MAX packets wait, as Linux's 16 pipe buffers */
+    uid_t         acct_uid;    /* who pays the buffer's pages (pipe-user-pages-soft/hard) */
+    uint32_t      acct_pages;
     uint8_t       packet;
     uint8_t       pk_head, pk_tail, pk_count;
     uint16_t      pk_len[16];
@@ -73,6 +75,42 @@ unsigned long pipe_max_size = 1048576;
 /* A new pipe holds 64 KB, as on Linux; without CAP_SYS_RESOURCE no more than
  * pipe-max-size allows. If 64 KB of contiguous memory is not there, one page. */
 #define PIPE_DEF_ORDER 4
+
+/* fs.pipe-user-pages-soft/-hard, as Linux: the pages of pipe buffers one user
+ * (real uid) holds. Past the soft limit an unprivileged user's new pipe gets 2
+ * pages, past the hard one (0: none) it gets none (ENFILE); F_SETPIPE_SZ past
+ * either is EPERM. A user beyond the table's slots goes uncounted. */
+unsigned long pipe_user_pages_soft = 16384;
+unsigned long pipe_user_pages_hard = 0;
+#define PIPE_USERS 128
+static struct { uid_t uid; unsigned long pages; } pipe_users[PIPE_USERS];
+static spinlock_t pipe_users_lock = SPINLOCK_INIT;
+
+/* add delta to uid's pages: the new total (0 when the table has no room) */
+static unsigned long pipe_account(uid_t uid, long delta)
+{
+    unsigned long total = 0;
+    uint64_t f = spin_lock_irq(&pipe_users_lock);
+    int slot = -1, freeslot = -1;
+    for (int i = 0; i < PIPE_USERS; i++) {
+        if (pipe_users[i].pages && pipe_users[i].uid == uid) { slot = i; break; }
+        if (!pipe_users[i].pages && freeslot < 0) freeslot = i;
+    }
+    if (slot < 0 && delta > 0 && freeslot >= 0) { slot = freeslot; pipe_users[slot].uid = uid; }
+    if (slot >= 0) {
+        long v = (long)pipe_users[slot].pages + delta;
+        pipe_users[slot].pages = v > 0 ? (unsigned long)v : 0;
+        total = pipe_users[slot].pages;
+    }
+    spin_unlock_irq(&pipe_users_lock, f);
+    return total;
+}
+
+static int pipe_user_unprivileged(void)
+{
+    process_t *c = task_current();
+    return !capable_task(c, CAP_SYS_RESOURCE) && !capable_task(c, CAP_SYS_ADMIN);
+}
 /* writable for poll: a page free (Linux's page slots, POSIX's PIPE_BUF). Under pipe->lock. */
 static int pipe_writable(const pipe_t *pipe)
 {
@@ -115,14 +153,37 @@ static void *pipe_buffer_alloc(pipe_t *pipe)
     int order = PIPE_DEF_ORDER;
     if (!capable_task(task_current(), CAP_SYS_RESOURCE))
         while (order > 0 && ((unsigned long)PAGE_SIZE << order) > pipe_max_size) order--;
+    /* the user's pipe pages: past the hard limit nothing, past the soft 2 pages */
+    pipe->acct_uid = task_current()->uid;
+    unsigned long total = pipe_account(pipe->acct_uid, 1L << order);
+    /* as Linux alloc_pipe_info: the soft limit cuts the pipe to 2 pages first,
+     * then the hard limit is checked against what is left */
+    if (pipe_user_unprivileged()) {
+        if (pipe_user_pages_soft && total > pipe_user_pages_soft && order > 1) {
+            total = pipe_account(pipe->acct_uid, 2 - (1L << order));
+            order = 1;
+        }
+        if (pipe_user_pages_hard && total > pipe_user_pages_hard) {
+            pipe_account(pipe->acct_uid, -(1L << order));
+            return NULL;
+        }
+    }
+    pipe->acct_pages = 1u << order;
     for (;; order = 0) {
         uint32_t size = (uint32_t)PAGE_SIZE << order;
         if (cgroup_charge_file(&pipe->cg, 0, size) == 0) {
             void *p = buddy_alloc(order);
-            if (p) { pipe->size = size; pipe->order = order; return p; }
+            if (p) {
+                pipe->size = size; pipe->order = order;
+                if (pipe->acct_pages != (1u << order)) {   /* fell back to a smaller buffer */
+                    pipe_account(pipe->acct_uid, (long)(1u << order) - (long)pipe->acct_pages);
+                    pipe->acct_pages = 1u << order;
+                }
+                return p;
+            }
             cgroup_file_release(pipe->cg, size);
         }
-        if (order == 0) return NULL;
+        if (order == 0) { pipe_account(pipe->acct_uid, -(long)pipe->acct_pages); pipe->acct_pages = 0; return NULL; }
     }
 }
 
@@ -130,6 +191,8 @@ static void pipe_buffer_undo(pipe_t *pipe)
 {
     buddy_free(VIRT_TO_PHYS((uint64_t)pipe->buffer), pipe->order);
     cgroup_file_release(pipe->cg, pipe->size);
+    if (pipe->acct_pages) pipe_account(pipe->acct_uid, -(long)pipe->acct_pages);
+    pipe->acct_pages = 0;
 }
 
 /* Data goes straight between the ring and user memory, once each way (Linux
@@ -521,7 +584,7 @@ int vfs_pipe(int pipefd[2])
     if (!pipe) return -1;
     memset(pipe, 0, sizeof(*pipe));
     uint64_t buf_phys = (uint64_t)pipe_buffer_alloc(pipe);
-    if (!buf_phys) { kfree(pipe); return -1; }
+    if (!buf_phys) { kfree(pipe); return -ENFILE; }   /* as Linux: no pipe, ENFILE (the hard limit too) */
     pipe->buffer = (uint8_t *)PHYS_TO_VIRT(buf_phys);
     pipe->readers = 1;
     pipe->writers = 1;
@@ -651,10 +714,21 @@ long pipe_fcntl_size(vfs_file_t *file, int set, unsigned long arg)
     if (size > pipe_max_size && size > pipe->size && !capable_task(task_current(), CAP_SYS_RESOURCE))
         return -EPERM;
     if (order >= BUDDY_MAX_ORDER) return -ENOMEM;
+    /* the user's pipe pages may not pass either limit by growing (EPERM, Linux) */
+    long grow = (long)(1u << order) - (long)pipe->acct_pages;
+    if (grow > 0) {
+        unsigned long total = pipe_account(pipe->acct_uid, grow);
+        if (pipe_user_unprivileged() &&
+            ((pipe_user_pages_hard && total > pipe_user_pages_hard) ||
+             (pipe_user_pages_soft && total > pipe_user_pages_soft))) {
+            pipe_account(pipe->acct_uid, -grow);
+            return -EPERM;
+        }
+    }
     void *cg = pipe->cg;
-    if (cgroup_charge_file(&cg, 0, size) != 0) return -ENOMEM;
+    if (cgroup_charge_file(&cg, 0, size) != 0) { if (grow > 0) pipe_account(pipe->acct_uid, -grow); return -ENOMEM; }
     void *phys = buddy_alloc(order);
-    if (!phys) { cgroup_file_release(cg, size); return -ENOMEM; }
+    if (!phys) { cgroup_file_release(cg, size); if (grow > 0) pipe_account(pipe->acct_uid, -grow); return -ENOMEM; }
     uint8_t *nb = (uint8_t *)PHYS_TO_VIRT((uint64_t)phys);
 
     /* no copy may be running in the old ring (see pipe_read) */
@@ -667,6 +741,7 @@ long pipe_fcntl_size(vfs_file_t *file, int set, unsigned long arg)
         mutex_unlock(&pipe->wr_mutex);
         buddy_free((uint64_t)phys, order);
         cgroup_file_release(cg, size);
+        if (grow > 0) pipe_account(pipe->acct_uid, -grow);
         return -EBUSY;
     }
     ring_out(pipe, nb, pipe->count);
@@ -685,6 +760,8 @@ long pipe_fcntl_size(vfs_file_t *file, int set, unsigned long arg)
     mutex_unlock(&pipe->wr_mutex);
     buddy_free(VIRT_TO_PHYS((uint64_t)old), old_order);
     cgroup_file_release(cg, old_size);
+    if (grow < 0) pipe_account(pipe->acct_uid, grow);
+    pipe->acct_pages = 1u << order;
     poll_notify_key(pipe);
     return size;
 }

@@ -2792,7 +2792,7 @@ static long sys_pipe2(int *pipefd, int flags)
 	if (flags & ~(O_NONBLOCK | O_CLOEXEC | O_DIRECT)) return -EINVAL;
 	int kfds[2];
 	int pr = vfs_pipe(kfds);
-	if (pr != 0) return pr == -24 ? -24 : -12;
+	if (pr != 0) return pr == -24 ? -24 : pr == -ENFILE ? -ENFILE : -12;
 	process_t *p = task_current();
 	if (flags & O_NONBLOCK) {
 		for (int i = 0; i < 2; i++) {
