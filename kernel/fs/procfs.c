@@ -779,6 +779,8 @@ typedef struct {
 #define PROC_F_P_SMAPS_ROLLUP 127   /* /proc/PID/smaps_rollup */
 #define PROC_F_P_COREFILTER   128   /* /proc/PID/coredump_filter */
 #define PROC_F_P_LIMITS       131   /* /proc/PID/limits */
+#define PROC_F_SYS_SHM_NEXT_ID 132   /* /proc/sys/kernel/shm_next_id */
+#define PROC_F_SYS_MSG_NEXT_ID 133   /* /proc/sys/kernel/msg_next_id */
 #define PROC_F_SYS_PIPE_USER_SOFT 129   /* /proc/sys/fs/pipe-user-pages-soft */
 #define PROC_F_SYS_PIPE_USER_HARD 130   /* /proc/sys/fs/pipe-user-pages-hard */
 static int fill_proc_corefilter(char *buf, size_t sz, int pid);
@@ -1122,6 +1124,11 @@ static int fill_sysctl(char *tmp, size_t sz, int type)
 	case PROC_F_SYS_RANIX_DEADLINE: { pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)(wdog_deadline_left ? wdog_deadline_left() : 0)); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_IPC_FIRST ... PROC_F_SYSVIPC_MSG:
 		n = fill_sysvipc_file(type, tmp, sz); break;
+	case PROC_F_SYS_SHM_NEXT_ID: case PROC_F_SYS_MSG_NEXT_ID: {
+		pb_t b = {tmp,sz};
+		pb_i64(&b, sysvipc_next_id(type == PROC_F_SYS_SHM_NEXT_ID ? SYSVIPC_SHM : SYSVIPC_MSG));
+		pb_char(&b,'\n'); n=(int)(sz-b.rem);
+	} break;
 	case PROC_F_SYS_PIPE_MAX: { pb_t b = {tmp,sz}; pb_u64(&b, pipe_max_size); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_PIPE_USER_SOFT: { pb_t b = {tmp,sz}; pb_u64(&b, pipe_user_pages_soft); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_PIPE_USER_HARD: { pb_t b = {tmp,sz}; pb_u64(&b, pipe_user_pages_hard); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
@@ -1507,6 +1514,24 @@ static ssize_t pipe_sysctl_write(int type, const void *buf, size_t len)
 	return -EINVAL;
 }
 
+/* kernel.shm_next_id / msg_next_id: -1 or an id (CRIU), CAP_SYS_ADMIN */
+static ssize_t next_id_write(int type, const void *buf, size_t len)
+{
+	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
+	char tmp[24];
+	if (len == 0 || len >= sizeof tmp) return -EINVAL;
+	if (copy_fop_from_user(tmp, buf, len) != 0) return -EFAULT;
+	size_t k = 0;
+	int neg = tmp[0] == '-';
+	if (neg) k++;
+	long v = 0;
+	size_t d0 = k;
+	for (; k < len && tmp[k] >= '0' && tmp[k] <= '9' && v < 0x7fffffff; k++) v = v * 10 + (tmp[k] - '0');
+	if (k == d0 || (k < len && tmp[k] != '\n')) return -EINVAL;
+	int r = sysvipc_set_next_id(type == PROC_F_SYS_SHM_NEXT_ID ? SYSVIPC_SHM : SYSVIPC_MSG, neg ? -v : v);
+	return r ? r : (ssize_t)len;
+}
+
 static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 {
 	procfs_inode_priv_t *pr = f->inode->priv;
@@ -1515,6 +1540,8 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 	if (pr->type == PROC_F_P_OOMADJ) return oom_adj_write(pr->pid, buf, len);
 	if (pr->type == PROC_F_P_COREFILTER) return corefilter_write(pr->pid, buf, len);
 	if (pr->type == PROC_F_SYS_HOSTNAME) return hostname_write(buf, len);
+	if (pr->type == PROC_F_SYS_SHM_NEXT_ID || pr->type == PROC_F_SYS_MSG_NEXT_ID)
+		return next_id_write(pr->type, buf, len);
 	if (pr->type >= PROC_F_SYS_IPC_FIRST && pr->type <= PROC_F_SYS_IPC_FIRST + 5) {   /* the six SysV limits, as Linux */
 		if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
 		char tmp[24];
@@ -3692,6 +3719,8 @@ static procfs_sysfile_t sys_kernel_files[] = {
 	{ "msgmax",         PROC_F_SYS_IPC_FIRST + 3 },
 	{ "msgmnb",         PROC_F_SYS_IPC_FIRST + 4 },
 	{ "msgmni",         PROC_F_SYS_IPC_FIRST + 5 },
+	{ "shm_next_id",    PROC_F_SYS_SHM_NEXT_ID },
+	{ "msg_next_id",    PROC_F_SYS_MSG_NEXT_ID },
 	{ "sem",            PROC_F_SYS_SEM },
 };
 #define SYS_KERNEL_N ((int)(sizeof(sys_kernel_files) / sizeof(sys_kernel_files[0])))
@@ -3764,6 +3793,7 @@ static vfs_inode_t *procfs_sysfile_inode(int type)
 	           type == PROC_F_SYS_NR_OPEN ||
 	           type == PROC_F_SYS_RANIX_DEADLINE ||
 	           type == PROC_F_SYS_RANIX_SPLASH ||
+	           type == PROC_F_SYS_SHM_NEXT_ID || type == PROC_F_SYS_MSG_NEXT_ID ||
 	           (type >= PROC_F_SYS_IPC_FIRST && type <= PROC_F_SYS_IPC_FIRST + 5)))   /* shm{max,mni,all}, msg{max,mnb,mni} */
 		in->mode = S_IFREG | 0644;
 	if (in && type == PROC_F_SYS_DROP_CACHES) in->mode = S_IFREG | 0200;   /* write-only, as Linux */

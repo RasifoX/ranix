@@ -53,6 +53,7 @@ typedef struct {
 static shm_seg_t *shm_segs;
 static int shm_cap;
 static int shm_ctlmni = 4096;
+static int shm_next_id = -1;   /* kernel.shm_next_id: the id the next segment gets (CRIU), then -1 */
 static spinlock_t shm_lock = SPINLOCK_INIT;
 
 /* Double the table (allocated past the lock); 0 grown or grown by another, -1 not */
@@ -153,10 +154,11 @@ again:;
     }
 
     /* shmmni segments in all, as Linux ipc_addid; past the table, it grows */
-    int slot = -1, used = 0;
+    /* from kernel.shm_next_id when set: that id, or the first free one above it (Linux idr_alloc) */
+    int slot = -1, used = 0, from = shm_next_id >= 0 ? shm_next_id : 0;
     for (int i = 0; i < shm_cap; i++) {
         if (shm_segs[i].valid) used++;
-        else if (slot < 0) slot = i;
+        else if (slot < 0 && i >= from) slot = i;
     }
     if (used >= shm_ctlmni) { spin_unlock_irq(&shm_lock, f); return -ENOSPC; }
     if (slot < 0) {
@@ -197,6 +199,7 @@ again:;
     shm_segs[slot].file   = file;
     shm_segs[slot].valid  = 1;
     shm_segs[slot].ipc_ns = current_ipc();
+    shm_next_id = -1;   /* used once, as Linux */
     spin_unlock_irq(&shm_lock, f);
     return slot;
 }
@@ -873,6 +876,7 @@ static int        msg_cap;
 static int        msg_ctlmni = 32000;   /* kernel.msgmni (MSGMNI) */
 static int        msg_ctlmax = 8192;    /* kernel.msgmax (MSGMAX) */
 static int        msg_ctlmnb = 16384;   /* kernel.msgmnb (MSGMNB) */
+static int        msg_next_id = -1;     /* kernel.msg_next_id, as shm_next_id */
 static spinlock_t msgq_lock = SPINLOCK_INIT;
 
 /* the caller's namespace's queue msqid, msgq_lock held */
@@ -947,9 +951,9 @@ again:;
         }
         if (!(msgflg & IPC_CREAT)) { spin_unlock_irq(&msgq_lock, f); kfree(fresh); return -ENOENT; }
     }
-    int slot = -1, inuse = 0;
+    int slot = -1, inuse = 0, from = msg_next_id >= 0 ? msg_next_id : 0;
     for (int i = 0; i < msg_cap; i++) {
-        if (!msg_tab[i]) { if (slot < 0) slot = i; }
+        if (!msg_tab[i]) { if (slot < 0 && i >= from) slot = i; }
         else if (msg_tab[i]->ipc_ns == current_ipc()) inuse++;
     }
     /* kernel.msgmni, as Linux's: no more queues than it says */
@@ -970,6 +974,7 @@ again:;
     q->ctime = ipc_now();
     q->qbytes = (uint64_t)msg_ctlmnb;
     msg_tab[slot] = q;
+    msg_next_id = -1;
     spin_unlock_irq(&msgq_lock, f);
     return slot;
 }
@@ -1240,6 +1245,25 @@ int sysvipc_set_shm(const char *name, uint64_t v)
         shm_ctlmni = (int)v;
     }
     else return -EINVAL;
+    return 0;
+}
+
+/* kernel.shm_next_id and msg_next_id (kind SYSVIPC_SHM or SYSVIPC_MSG): -1,
+ * or the id the next object made gets (the first free one above it if taken),
+ * after which it is -1 again, as Linux's (CRIU restores ids this way). Ranix's
+ * ids are table indexes: past IPCMNI, where Linux's carry a sequence number, a
+ * value is EINVAL rather than an id the caller did not ask for. */
+int sysvipc_next_id(int kind)
+{
+    return kind == SYSVIPC_SHM ? __atomic_load_n(&shm_next_id, __ATOMIC_RELAXED)
+                               : __atomic_load_n(&msg_next_id, __ATOMIC_RELAXED);
+}
+
+int sysvipc_set_next_id(int kind, long v)
+{
+    if (v < -1 || v >= IPCMNI) return -EINVAL;
+    if (kind == SYSVIPC_SHM) { uint64_t f = spin_lock_irq(&shm_lock); shm_next_id = (int)v; spin_unlock_irq(&shm_lock, f); }
+    else { uint64_t f = spin_lock_irq(&msgq_lock); msg_next_id = (int)v; spin_unlock_irq(&msgq_lock, f); }
     return 0;
 }
 
