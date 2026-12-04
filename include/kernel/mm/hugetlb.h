@@ -41,4 +41,9 @@ long     huge2m_nr_set(long n);         /* set nr_hugepages (pre-reserve/shrink)
 long     huge2m_nr_total(void);
 long     huge2m_nr_free(void);
 
+/* memfd_create(MFD_HUGETLB): a nameless hugetlbfs file, gone with its last
+ * close (kernel/fs/hugetlbfs.c) */
+struct vfs_inode;
+struct vfs_inode *hugetlbfs_create_anon(void);
+
 #endif

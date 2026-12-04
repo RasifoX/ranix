@@ -455,14 +455,17 @@ static long sys_memfd_create(const char *uname, unsigned int flags)
     if (flags & ~(0x1fu | (0x3fu << 26))) return -EINVAL;
     if (huge && !(flags & 4)) return -EINVAL;
     if ((flags & 0x18) == 0x18) return -EINVAL;
-    if (flags & 4) return -EINVAL;   /* hugetlb memfd: not here yet (no hugetlbfs memfd) */
+    /* MFD_HUGETLB: a hugetlbfs file of 2 MB pages, the one size there is
+     * (the default, or MFD_HUGE_2MB); another is ENODEV, as Linux with no such
+     * hstate (LTP memfd_create03/04 were EINVAL for every size) */
+    if ((flags & 4) && huge && huge != 21) return -ENODEV;
     char kname[251];
     long nl = strncpy_from_user(kname, uname, sizeof(kname));
     if (nl < 0) return -EFAULT;
     if (nl > 249) return -EINVAL;
     /* Create an anonymous tmpfs file backed by ramfs */
     /* Use ramfs to allocate an inode; return an fd */
-    vfs_inode_t *in = ramfs_create_anon();
+    vfs_inode_t *in = (flags & 4) ? hugetlbfs_create_anon() : ramfs_create_anon();
     if (!in) return -ENOMEM;
 
     vfs_file_t *f = kmalloc(sizeof(*f));

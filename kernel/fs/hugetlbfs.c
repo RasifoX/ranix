@@ -242,6 +242,22 @@ static int hugetlbfs_create(vfs_inode_t *dir, const char *name, mode_t mode)
 	return 0;
 }
 
+/* memfd_create(MFD_HUGETLB): a file of huge pages with no name, gone with its
+ * last close (as ramfs_create_anon for a plain memfd) */
+vfs_inode_t *hugetlbfs_create_anon(void)
+{
+	vfs_inode_t *in = hugetlbfs_inode_alloc(S_IFREG | 0600);
+	if (!in) return NULL;
+	hugetlbfs_file_t *hf = kmalloc(sizeof(*hf));
+	if (!hf) { kfree(in); return NULL; }
+	memset(hf, 0, sizeof(*hf));
+	in->priv = hf;
+	in->fops = &hugetlbfs_fops;
+	in->nlink = 0;
+	in->deferred_unlink = 1;
+	return in;
+}
+
 static int hugetlbfs_mkdir(vfs_inode_t *dir, const char *name, mode_t mode)
 {
 	hugetlbfs_dir_t *hd = dir->priv;
