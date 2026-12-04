@@ -53,13 +53,15 @@
         uint32_t ec  = (uint32_t)(esr >> 26) & 0x3F;
         uint32_t iss = (uint32_t)(esr & 0x1FFFFFF);
 
+        int fault_bus = 0;   /* past a regular file's end: SIGBUS, as x86 (c1232) */
         if (ec == 0x20 || ec == 0x24 || ec == 0x25) {
             int is_write = (iss & (1 << 6)) != 0;
             uint32_t dfsc = iss & 0x3F;
             /* Translation fault (0x04-0x07) or Permission fault (0x0C-0x0F) */
             if ((dfsc >= 0x04 && dfsc <= 0x07) || (dfsc >= 0x0C && dfsc <= 0x0F)) {
-                if (vm_handle_fault_irq(far, is_write, (tf->spsr & 0x80) == 0) == 0)   /* PSTATE.I */
-                    return;
+                int fr = vm_handle_fault_irq(far, is_write, (tf->spsr & 0x80) == 0);   /* PSTATE.I */
+                if (fr == 0) return;
+                fault_bus = fr == VM_FAULT_SIGBUS;
             }
         }
 
@@ -105,6 +107,7 @@
                 if (ec == 0x20 || ec == 0x24) {
                     uint32_t dfsc = iss & 0x3F;
                     code = (dfsc >= 0x0C && dfsc <= 0x0F) ? 2 /* SEGV_ACCERR */ : 1 /* SEGV_MAPERR */;
+                    if (fault_bus) { sig = SIGBUS; code = 2 /* BUS_ADRERR */; }
                 } else if (ec == 0x22 || ec == 0x26) {
                     sig = SIGBUS;  code = 1 /* BUS_ADRALN */;
                 } else if (ec == 0x00 || ec == 0x0E) {

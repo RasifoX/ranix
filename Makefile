@@ -433,6 +433,11 @@ USER_TEST_BINS = userspace/bench $(patsubst %.c,%,$(wildcard userspace/test_*.c)
 
 initramfs: $(BUILD_DIR)/initramfs.cpio
 
+# The machine the cross builds run on, named for config.guess's sake: it knows
+# uname's sysname only as Linux, so on Ranix ("Ranix") dropbear, bash and curl
+# stopped at "cannot guess build type". The tools here are Linux-ABI ones.
+CONFIGURE_BUILD := $(shell uname -m)-pc-linux-gnu
+
 CACHE_DIR          = .cache
 BUSYBOX_APK_CACHED = $(CACHE_DIR)/busybox-$(ARCH).apk
 BUSYBOX_EXTRACT    = $(CACHE_DIR)/busybox-$(ARCH)
@@ -482,7 +487,7 @@ $(DROPBEAR_BIN):
 	@rm -rf "$(DROPBEAR_DIR)"; mkdir -p "$(DROPBEAR_DIR)"
 	@tar xjf "$(DROPBEAR_TAR)" -C "$(DROPBEAR_DIR)" --strip-components=1
 	@echo "Building dropbear (static multi) for $(ARCH)..."
-	@cd "$(DROPBEAR_DIR)" && CC="$(MUSL_CC)" ./configure --host=$(ARCH)-linux-musl \
+	@cd "$(DROPBEAR_DIR)" && CC="$(MUSL_CC)" ./configure --host=$(ARCH)-linux-musl --build=$(CONFIGURE_BUILD) \
 		--disable-zlib --disable-syslog --disable-lastlog --disable-utmp --disable-utmpx --disable-wtmp >/dev/null 2>&1
 	@cd "$(DROPBEAR_DIR)" && $(MAKE) CC="$(MUSL_CC)" MULTI=1 STATIC=1 \
 		PROGRAMS="dropbear dbclient dropbearkey scp" -j$$(nproc) >/dev/null 2>&1
@@ -505,7 +510,7 @@ $(BASH_CACHED):
 	@cd "$(CACHE_DIR)/bash-build-$(ARCH)" && \
 	    CC="$(MUSL_CC)" \
 	    CFLAGS="-O2" \
-	    ./configure --host=$(ARCH)-linux-musl \
+	    ./configure --host=$(ARCH)-linux-musl --build=$(CONFIGURE_BUILD) \
 	                --without-bash-malloc \
 	                --disable-nls \
 	                > /dev/null 2>&1 && \
@@ -840,7 +845,7 @@ $(CURL_BIN): $(MBEDTLS_A)
 	    CPPFLAGS="-I$(CURDIR)/$(MBEDTLS_DIR)/include" \
 	    LDFLAGS="-L$(CURDIR)/$(MBEDTLS_DIR)/library" \
 	    LIBS="-lmbedtls -lmbedx509 -lmbedcrypto" \
-	    ./configure --host=$(ARCH)-linux-musl \
+	    ./configure --host=$(ARCH)-linux-musl --build=$(CONFIGURE_BUILD) \
 	                --with-mbedtls \
 	                --disable-shared --enable-static \
 	                --without-libpsl --without-zlib --without-nghttp2 --disable-ldap \
@@ -893,7 +898,7 @@ $(PYTHON_BIN): $(if $(BUILD_PYTHON),,$(PYTHON_HOST)) scripts/python-static-modul
 	@cd "$(CACHE_DIR)/python-$(ARCH)" && \
 	    CC="$(MUSL_CC)" CONFIG_SITE=/dev/null \
 	    PKG_CONFIG_LIBDIR=/nonexistent PKG_CONFIG_PATH= \
-	    ./configure --host=$(ARCH)-linux-musl --build=$$(uname -m)-linux-gnu \
+	    ./configure --host=$(ARCH)-linux-musl --build=$(CONFIGURE_BUILD) \
 	                --with-build-python=$(or $(BUILD_PYTHON),$(CURDIR)/$(PYTHON_HOST)) \
 	                --disable-test-modules --without-ensurepip \
 	                --disable-shared --disable-ipv6 --prefix=/usr \

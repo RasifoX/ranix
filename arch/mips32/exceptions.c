@@ -51,9 +51,12 @@ static int emulate_rdhwr(arch_context_t *tf, process_t *p)
 static void mips_fault(arch_context_t *tf, uint32_t exc, int user)
 {
 	uint32_t va = tf->badvaddr;
+	int fault_bus = 0;   /* past a regular file's end: SIGBUS, as x86 (c1232) */
 	if (exc == EXC_MOD || exc == EXC_TLBL || exc == EXC_TLBS) {
 		int irqs_on = (tf->status & ST_IE) != 0;
-		if (vm_handle_fault_irq(va, exc != EXC_TLBL, irqs_on) == 0) return;
+		int fr = vm_handle_fault_irq(va, exc != EXC_TLBL, irqs_on);
+		if (fr == 0) return;
+		fault_bus = fr == VM_FAULT_SIGBUS;
 	}
 	process_t *p = task_current();
 	if (user) {
@@ -68,6 +71,7 @@ static void mips_fault(arch_context_t *tf, uint32_t exc, int user)
 		case EXC_OV:   sig = SIGFPE; code = 1; addr = tf->epc; break;   /* FPE_INTOVF */
 		case EXC_TR:   sig = SIGTRAP; code = 2; addr = tf->epc; break;
 		}
+		if (fault_bus) { sig = SIGBUS; code = 2; }   /* BUS_ADRERR */
 		kprintf(KERN_WARN "fault: %s pid=%d (%s) epc=0x%x badvaddr=0x%x ra=0x%x sp=0x%x\n",
 		        exc_name(exc), p ? (int)p->pid : -1, p ? p->name : "?", tf->epc, va,
 		        tf->regs[31], tf->regs[29]);
