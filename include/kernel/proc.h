@@ -258,6 +258,9 @@ typedef struct process {
 
 	/* ── vfork ───────────────────────────────── */
 	int             reaped;        /* 1 if waitpid has already returned this child */
+	uint8_t         autoreap;      /* its parent ignores SIGCHLD (SIG_IGN, SA_NOCLDWAIT): no
+	                                * wait sees it, the parent frees it (proc_reap_auto) */
+	int             autoreap_zombies;   /* such children of this process gone to zombie */
 
 	/* ── arch TLS base (FS_BASE on x86_64, TPIDR_EL0 on AArch64) ── */
 	uint64_t        tls_base;
@@ -564,6 +567,7 @@ process_t *proc_other_threads_locked(process_t *p, int (*fn)(process_t *t, void 
 void       proc_wait(pid_t pid);
 int        proc_root_under(const void *top);
 void       proc_reap(process_t *child);
+void       proc_reap_auto(process_t *leader);   /* its ignored children, gone to zombie */
 void       proc_wake_waiters(pid_t tgid);
 void       proc_wake_frozen(void);
 void       proc_wake_tracer(process_t *p);

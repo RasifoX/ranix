@@ -850,6 +850,36 @@ static void reap_dead_threads(void)
 	}
 }
 
+/* c's parent p is dying with c still to be freed by it: the reaper waits for c
+ * instead. sched_lock held. */
+static void reparent_autoreap(process_t *p, process_t *c)
+{
+	c->autoreap = 0;
+	if (p->autoreap_zombies > 0 && c->state == PROC_ZOMBIE) p->autoreap_zombies--;
+}
+
+/* Free p's children that ended while it ignored SIGCHLD (task_exit marked them
+ * autoreap; sched_retire_dead counted them once off their CPU). Called on p's
+ * way back to user mode, so the zombie is gone by the time the parent looks:
+ * Linux frees it in the child's exit. Their time is not the parent's. */
+void proc_reap_auto(process_t *p)
+{
+	while (p->autoreap_zombies > 0) {
+		process_t *z = NULL;
+		uint64_t f = spin_lock_irq(&sched_lock);
+		for (process_t *c = proctab[0]->next; c && c != proctab[0]; c = c->next)
+			if (c->autoreap && c->ppid == (pid_t)p->tgid && c->state == PROC_ZOMBIE && !c->reaped) {
+				z = c;
+				break;
+			}
+		if (z) { z->reaped = 1; p->autoreap_zombies--; }
+		else p->autoreap_zombies = 0;
+		spin_unlock_irq(&sched_lock, f);
+		if (!z) return;
+		proc_reap(z);
+	}
+}
+
 /* clone(CLONE_VM) without CLONE_THREAD: a process of its own that shares the
  * memory, the way a thread does, but has its own id group and its parent waits
  * for it. Set for the one clone in progress (the caller's syscall). */
@@ -1539,8 +1569,21 @@ static void exit_notify(process_t *p, int group_left)
 				if (!parent->on_cpu) runqueue_add(parent);
 				arch_get_cpu_ctx()->need_resched = 1;
 			}
-			/* the process's end sends its exit signal; a traced thread's, SIGCHLD */
-			if (!group_left) sig_post_exit_locked(parent, p);
+			/* the process's end sends its exit signal; a traced thread's, SIGCHLD.
+			 * A parent that ignores SIGCHLD, or asks SA_NOCLDWAIT, leaves no zombie
+			 * to wait for, as Linux's do_notify_parent (SIG_IGN: no signal either).
+			 * Ranix kept it, and a parent that polled for it to go waited for ever
+			 * (LTP getrusage03). */
+			int auto_ = 0;
+			if (!group_left && !p->tracer && p->exit_signal == 0 && parent->sighand) {
+				sigaction_t *sa = &parent->sighand->actions[SIGCHLD - 1];
+				int ign = (uintptr_t)sa->sa_handler == 1;   /* SIG_IGN */
+				auto_ = ign || (sa->sa_flags & 2 /* SA_NOCLDWAIT */);
+				p->autoreap = (uint8_t)auto_;
+				if (ign) auto_ = 2;
+			}
+			if (auto_ == 2) ;   /* ignored: nothing to post */
+			else if (!group_left) sig_post_exit_locked(parent, p);
 			else sig_post_chld_locked(parent, p);
 		}
 		wake_group_waiters(p->ppid);
@@ -1685,6 +1728,7 @@ void task_exit(void)
 			                  ? cns->reaper : init_proc;
 			c->ppid = reaper ? (pid_t)reaper->pid : 0;
 			c->exit_signal = 0;   /* the reaper hears SIGCHLD (Linux reparent_leader) */
+			if (c->autoreap) reparent_autoreap(p, c);
 			if (c->pdeathsig > 0 && c->pdeathsig <= NSIG) {
 				c->sig_pending |= SIG_BIT(c->pdeathsig);
 				if (c->state == PROC_SLEEPING) {
@@ -1736,7 +1780,7 @@ process_t *proc_find_child(pid_t ppid, pid_namespace_t *ns, int nr)
 }
 
 /* A thread is not a child: wait(-1) must neither return one nor block on one. */
-#define WAITABLE(c) ((c)->pid == (c)->tgid || (c)->tracer)
+#define WAITABLE(c) (((c)->pid == (c)->tgid || (c)->tracer) && !(c)->autoreap)
 
 /* A leader gone by pthread_exit: its process lives on until the last thread ends,
  * and wait sees none of it before that. sched_lock held. */
@@ -1913,7 +1957,7 @@ void proc_reap(process_t *child)
 	 * up into the parent's cutime/cstime. */
 	pid_t up = child->pid == child->tgid ? child->ppid : child->tgid;   /* a thread's time is its group's */
 	process_t *par = (up >= 0 && up < proc_cnt) ? proctab[up] : NULL;
-	if (par) {
+	if (par && !child->autoreap) {   /* an ignored child's time is nobody's (Linux) */
 		/* times(2): a thread's time is its group's own (the leader keeps it),
 		 * a child process's (its threads' and its reaped children's included)
 		 * the parent's cutime/cstime */

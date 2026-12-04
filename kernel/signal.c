@@ -1060,6 +1060,10 @@ static void signal_dispatch_one(arch_context_t *tf)
 	ptrace_apply_singlestep(tf);
 
 	if (p->group_exiting) task_exit();
+	{   /* children the process ignored, gone: the count is on its leader */
+		process_t *ldr = (p->tgid > 0 && (int)p->tgid < proc_cnt) ? proctab[p->tgid] : NULL;
+		if (ldr && ldr->autoreap_zombies) proc_reap_auto(ldr);
+	}
 
 	sigqueue_t si;
 	int sig = sig_take_next(p, &si);
