@@ -6,7 +6,8 @@
  * system calls on an O_PATH descriptor are EBADF (open13 fails under musl,
  * whose fchmod retries through /proc/self/fd); the xattr calls give
  * the path's own error, EFAULT for a bad pointer and ENAMETOOLONG for a long
- * name (lgetxattr02, listxattr02: ENOENT). Runs unprivileged (drops to
+ * name (lgetxattr02, listxattr02: ENOENT); fstatat with an unknown flag is
+ * EINVAL (fstatat01: taken). Runs unprivileged (drops to
  * nobody when root). OK. */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -51,6 +52,9 @@ static int run(void)
 	WANT(lgetxattr((const char *)8, "user.x", v, sizeof v), EFAULT, "lgetxattr with a bad path pointer");
 	WANT(listxattr(longname, v, sizeof v), ENAMETOOLONG, "listxattr of a too long name");
 	WANT(getxattr("/tmp/errorder.none", "user.x", v, sizeof v), ENOENT, "getxattr of a missing file");
+
+	struct stat sb;
+	WANT(fstatat(AT_FDCWD, d, &sb, 9999), EINVAL, "fstatat with flags 9999");
 
 	unlink(f);
 	rmdir(d);

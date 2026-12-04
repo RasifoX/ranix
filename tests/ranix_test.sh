@@ -34,6 +34,7 @@ check "c-termio"            "OK"                 "$(timeout 30 /bin/test_termio 
 check "c-ptsmode"           "OK"                 "$(timeout 30 /bin/test_ptsmode 2>&1 | tail -1)"
 check "c-loadavg"           "OK"                 "$(timeout 30 /bin/test_loadavg 2>&1 | tail -1)"
 check "c-autoreap"          "OK"                 "$(timeout 30 /bin/test_autoreap 2>&1 | tail -1)"
+check "c-vforkvm"           "OK"                 "$(timeout 30 /bin/test_vforkvm 2>&1 | tail -1)"
 check "echo-basic"     "hello"         "$(echo hello)"
 check "echo-n"         "ab"            "$(echo -n a; echo -n b)"
 check "printf-str"     "hello world"   "$(printf '%s %s' hello world)"

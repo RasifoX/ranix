@@ -967,7 +967,8 @@ static pid_t thread_publish(process_t *child, process_t *parent, int as_process,
 	child->pid  = pid;
 	child->tgid = as_process ? pid : parent->tgid;
 	if (as_process) child->ppid = parent->tgid;
-	child->vfork_waiter  = 0;
+	/* clone(CLONE_VM | CLONE_VFORK) on its own stack: the parent waits for it (sys_vfork) */
+	child->vfork_waiter  = (as_process && parent->vfork_pending) ? parent->pid : 0;
 	child->vfork_pending = 0;
 	if (parent->group_exiting) {   /* created behind task_group_exit's walk */
 		child->group_exiting = 1;

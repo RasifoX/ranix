@@ -2787,8 +2787,14 @@ static long sys_vfork(uint64_t newsp, uint64_t flags)
 	 * Programs count on it, and a chain of vforks that did not wait multiplies. */
 	process_t *p = task_current();
 	p->vfork_pending = 1;
-	/* Chromium shares its root; namespace flags make them as fork does */
-	long pid = (long)proc_fork(flags & (CLONE_FS | CLONE_NEW_ANY), newsp);
+	/* clone(CLONE_VM | CLONE_VFORK) with a stack of its own (posix_spawn, LTP
+	 * clone05) shares the memory as Linux does: the child's stack is its own and
+	 * the parent sleeps, so nothing is shared that both use. As a fork, a write
+	 * the child made was lost to the parent (clone05: child_exited stayed 0). */
+	long pid = ((flags & 0x100 /* CLONE_VM */) && newsp && !(flags & CLONE_NEW_ANY))
+	         ? (long)proc_clone_thread_ex(newsp, 0, NULL, NULL, NULL, (int)((flags & 0xC00) | 1), (flags & CLONE_FS) != 0)
+	         /* Chromium shares its root; namespace flags make them as fork does */
+	         : (long)proc_fork(flags & (CLONE_FS | CLONE_NEW_ANY), newsp);
 	if (pid < 0) { p->vfork_pending = 0; return pid; }
 	while (!task_has_actionable_signal()) {
 		/* checked under the lock task_wake takes, so the release cannot slip

@@ -337,6 +337,8 @@ static long sys_lstat_path(const char *path, linux_stat_t *st)
 
 static long sys_newfstatat(int dirfd, const char *path, linux_stat_t *st, int flags)
 {
+	/* as vfs_statx: an unknown flag is EINVAL (LTP fstatat01: 9999 was taken) */
+	if (flags & ~(AT_SYMLINK_NOFOLLOW | 0x800 /* NO_AUTOMOUNT */ | AT_EMPTY_PATH | 0x6000 /* sync type */)) return -EINVAL;
 	if (!st) return -EFAULT;
 	PATHBUF(kp);
 	if (!kp) return -ENOMEM;
