@@ -597,6 +597,7 @@ static long sys_ptrace(long request, pid_t pid, uint64_t addr, uint64_t data)
 	process_t *p = task_current();
 
 	if (request == PTRACE_TRACEME) {
+		if (p->tracer) return -EPERM;   /* traced already, as Linux's ptrace_traceme (LTP ptrace03) */
 		p->tracer    = p->ppid;
 		p->ptrace_opts = 0;
 		p->ptrace_options = 0;

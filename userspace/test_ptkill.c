@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: EUPL-1.2
 /* PTRACE_KILL, as Linux: the tracer's request kills its tracee with SIGKILL,
  * from a signal-delivery stop and while it runs; a task it does not trace is
- * ESRCH. Ranix answered ENOSYS (LTP ptrace01). OK. */
+ * ESRCH. Ranix answered ENOSYS (LTP ptrace01). A second PTRACE_TRACEME is
+ * EPERM (LTP ptrace03: it succeeded). OK. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <signal.h>
@@ -33,6 +34,14 @@ int main(void)
 	usleep(20000);
 	if (ptrace(PTRACE_KILL, c, 0, 0)) FAIL("PTRACE_KILL on a running tracee: %s", strerror(errno));
 	if (waitpid(c, &st, 0) != c || !WIFSIGNALED(st) || WTERMSIG(st) != SIGKILL) FAIL("running tracee: status %#x", st);
+
+	c = fork();
+	if (c == 0) {
+		if (ptrace(PTRACE_TRACEME, 0, 0, 0)) _exit(2);
+		errno = 0;
+		_exit(ptrace(PTRACE_TRACEME, 0, 0, 0) == -1 && errno == EPERM ? 0 : 3);
+	}
+	if (waitpid(c, &st, 0) != c || !WIFEXITED(st) || WEXITSTATUS(st)) FAIL("second PTRACE_TRACEME: status %#x, Linux EPERM", st);
 
 	c = fork();
 	if (c == 0) { pause(); _exit(0); }

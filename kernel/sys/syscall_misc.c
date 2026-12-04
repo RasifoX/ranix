@@ -229,10 +229,14 @@ static int xattr_ns(const char *name)
 /* The inode a path names; with nofollow (the l*xattr calls) a final symlink is
  * the link itself, as on Linux. *own is set when the inode is a private copy the
  * caller must free (xattr_put). */
+/* NULL with *own the walk's error (EFAULT, ENAMETOOLONG, ELOOP...: LTP
+ * lgetxattr02 and listxattr02 got ENOENT for all of them) */
 static vfs_inode_t *xattr_resolve(const char *upath, char *kpath, int nofollow, int *ro, int *own)
 {
+	*own = -ENOENT;
+	int pr = resolve_path(kpath, AT_FDCWD, upath);
+	if (pr) { *own = pr < 0 ? pr : -ENOENT; return NULL; }
 	*own = 0;
-	if (resolve_path(kpath, AT_FDCWD, upath)) return NULL;
 	if (nofollow) {
 		int r = 0;
 		vfs_inode_t *in = vfs_lresolve(kpath, &r);
@@ -265,7 +269,7 @@ static long xattr_set(const char *upath, const char *uname, const void *uval,
 	if (size > XATTR_VALUE_MAX) return -E2BIG;
 	int ro = 0, own;
 	vfs_inode_t *in = xattr_resolve(upath, kpath, nofollow, &ro, &own);
-	if (!in) return -ENOENT;
+	if (!in) return own ? own : -ENOENT;
 	long r;
 	void *kv = NULL;
 	if (ro) { r = -EROFS; goto out; }
@@ -302,7 +306,7 @@ static long xattr_get(const char *upath, const char *uname, void *uval, size_t s
 	{ long ne = xattr_name_in(kname, sizeof(kname), uname); if (ne) return ne; }
 	int own;
 	vfs_inode_t *in = xattr_resolve(upath, kpath, nofollow, NULL, &own);
-	if (!in) return -ENOENT;
+	if (!in) return own ? own : -ENOENT;
 	long r = (xattr_ns(kname) == 1 && !xattr_user_ok(in)) ? -ENODATA
 	       : xattr_get_inode(in, kname, uval, size);
 	xattr_put(in, own);
@@ -315,7 +319,7 @@ static long xattr_list(const char *upath, char *ulist, size_t size, int nofollow
 	if (!kpath) return -ENOMEM;
 	int own;
 	vfs_inode_t *in = xattr_resolve(upath, kpath, nofollow, NULL, &own);
-	if (!in) return -ENOENT;
+	if (!in) return own ? own : -ENOENT;
 	long r;
 	if (size == 0) { r = vfs_inode_listxattr(in, NULL, 0); goto out; }
 	if (size > XATTR_VALUE_MAX) size = XATTR_VALUE_MAX;
@@ -343,7 +347,7 @@ static long xattr_remove(const char *p, const char *n, int nofollow)
 	{ long ne = xattr_name_in(kname, sizeof(kname), n); if (ne) return ne; }
 	int ro = 0, own;
 	vfs_inode_t *in = xattr_resolve(p, kpath, nofollow, &ro, &own);
-	if (!in) return -ENOENT;
+	if (!in) return own ? own : -ENOENT;
 	long r;
 	if (ro) r = -EROFS;
 	else if (xattr_ns(kname) == 1 && !xattr_user_ok(in)) r = -EPERM;

@@ -991,7 +991,6 @@ static long sys_chroot(const char *path)
 	process_t *p = task_current();
 	/* in the caller's own user namespace, as Linux: a rootless sandbox may
 	 * chroot (its paths stay under the old root; setuid there is inert) */
-	if (!capable_own_ns((struct process *)p, CAP_SYS_CHROOT)) return -EPERM;
 	PATHBUF(kp);
 	if (!kp) return -ENOMEM;
 	int r = resolve_path(kp, -100 /*AT_FDCWD*/, path);
@@ -999,6 +998,10 @@ static long sys_chroot(const char *path)
 	vfs_dentry_t *d = vfs_dentry_resolve(kp);
 	if (!d || !d->inode) return -ENOENT;
 	if (!S_ISDIR(d->inode->mode)) return -ENOTDIR;
+	/* the path, then search permission on it, then the capability, as Linux's
+	 * ksys_chroot (LTP chroot04: EPERM before EACCES) */
+	if (access_check(kp, 1, AT_EACCESS)) return -EACCES;
+	if (!capable_own_ns((struct process *)p, CAP_SYS_CHROOT)) return -EPERM;
 	/* a generated directory has no dentry to hold: an empty root stands in */
 	if (vfs_dentry_is_volatile(d)) d = vfs_empty_root();
 	if (!vfs_root_get(d)) return -ENOENT;   /* removed meanwhile */
