@@ -939,6 +939,11 @@ int arch_kvm_exits_fill(char *buf, size_t sz)
 		if (!c) continue;
 		kout_u(&o, (uint64_t)r); kout_c(&o, ' '); kout_u(&o, c); kout_c(&o, '\n');
 	}
+	static const char *const ic[KVM_IC_N] = { "irqfd", "irqfd_noroute", "msi", "msi_badaddr", "msi_noapic", "signal_msi" };
+	for (int i = 0; i < KVM_IC_N; i++) {
+		kout_s(&o, ic[i]); kout_c(&o, ' ');
+		kout_u(&o, __atomic_load_n(&kvm_irq_counts[i], __ATOMIC_RELAXED)); kout_c(&o, '\n');
+	}
 	return (int)o.len;
 }
 

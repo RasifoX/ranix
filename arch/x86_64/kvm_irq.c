@@ -56,7 +56,7 @@ static int gsi_raise(kvm_vm_t *vm, uint32_t gsi)
 	uint64_t f = spin_lock_irq(&vm->irq_lock);
 	int r = route_msi(vm, gsi, &addr, &data);
 	spin_unlock_irq(&vm->irq_lock, f);
-	if (r) return 0;
+	if (r) { KVM_IC_INC(KVM_IC_NOROUTE); return 0; }
 	kvm_msi_deliver(vm, addr, data);
 	return 1;
 }
@@ -93,6 +93,7 @@ int kvm_signal_msi(kvm_vm_t *vm, const struct kvm_msi *m)
 {
 	if (!vm->split_irqchip) return -ENXIO;
 	if (m->flags) return -EINVAL;
+	KVM_IC_INC(KVM_IC_SIGNAL_MSI);
 	kvm_msi_deliver(vm, ((uint64_t)m->address_hi << 32) | m->address_lo, m->data);
 	return 1;
 }
@@ -100,6 +101,7 @@ int kvm_signal_msi(kvm_vm_t *vm, const struct kvm_msi *m)
 static int irqfd_fire(void *arg)
 {
 	kvm_irqfd_ent_t *e = arg;
+	KVM_IC_INC(KVM_IC_IRQFD);
 	gsi_raise(e->vm, e->gsi);
 	return 1;   /* the signal is the VM's: the eventfd reads empty */
 }

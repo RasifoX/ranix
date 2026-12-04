@@ -199,6 +199,7 @@ static void deliver(kvm_vm_t *vm, kvm_vcpu_t *src, uint32_t dest, int logical, i
                     int mode, int vec, int level, int x2)
 {
 	uint64_t f = spin_lock_irq(&vm->irq_lock);
+	int hits = 0;
 	for (int i = 0; i < KVM_MAX_VCPUS; i++) {
 		kvm_vcpu_t *v = vm->vcpus[i];
 		if (!v || !v->apic) continue;
@@ -206,6 +207,7 @@ static void deliver(kvm_vm_t *vm, kvm_vcpu_t *src, uint32_t dest, int logical, i
 		          shorthand == 2 ? 1 :
 		          shorthand == 3 ? v != src : matches(v, dest, logical, x2);
 		if (!hit) continue;
+		hits++;
 		switch (mode) {
 		case DM_FIXED:
 		case DM_LOWEST:
@@ -233,13 +235,17 @@ static void deliver(kvm_vm_t *vm, kvm_vcpu_t *src, uint32_t dest, int logical, i
 		if (mode == DM_LOWEST && !shorthand) break;   /* one of them takes it */
 	}
 	spin_unlock_irq(&vm->irq_lock, f);
+	if (!src && !hits) KVM_IC_INC(KVM_IC_MSI_NOAPIC);   /* an MSI no APIC matched */
 }
 
 /* An MSI write (SDM 10.11): address bits 19:12 the destination, bit 2 logical;
  * data bits 7:0 vector, 10:8 delivery mode, 15 level-triggered. */
+uint64_t kvm_irq_counts[KVM_IC_N];
+
 void kvm_msi_deliver(kvm_vm_t *vm, uint64_t addr, uint32_t data)
 {
-	if ((addr & 0xFFF00000ULL) != 0xFEE00000ULL) return;
+	if ((addr & 0xFFF00000ULL) != 0xFEE00000ULL) { KVM_IC_INC(KVM_IC_MSI_BADADDR); return; }
+	KVM_IC_INC(KVM_IC_MSI);
 	kvm_lapic_deliver(vm, NULL, (uint32_t)(addr >> 12) & 0xFF, (addr >> 2) & 1, 0,
 	                  (data >> 8) & 7, data & 0xFF, (data >> 15) & 1);
 }

@@ -242,6 +242,10 @@ void kvm_lapic_deliver(kvm_vm_t *vm, kvm_vcpu_t *src, uint32_t dest, int logical
 void kvm_msi_deliver(kvm_vm_t *vm, uint64_t addr, uint32_t data);
 void kvm_lapic_timer_check(kvm_vcpu_t *v, uint64_t now);
 int  kvm_lapic_pending(kvm_vcpu_t *v);
+/* interrupt delivery counters since boot, all VMs (/proc/kvm_exits, by name) */
+enum { KVM_IC_IRQFD, KVM_IC_NOROUTE, KVM_IC_MSI, KVM_IC_MSI_BADADDR, KVM_IC_MSI_NOAPIC, KVM_IC_SIGNAL_MSI, KVM_IC_N };
+extern uint64_t kvm_irq_counts[KVM_IC_N];
+#define KVM_IC_INC(i) __atomic_fetch_add(&kvm_irq_counts[i], 1, __ATOMIC_RELAXED)
 void kvm_lapic_ack(kvm_vcpu_t *v, int vec);
 int  kvm_lapic_accepts_pic(kvm_vcpu_t *v);
 uint32_t kvm_lapic_read(kvm_vcpu_t *v, uint32_t off);
