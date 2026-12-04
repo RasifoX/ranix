@@ -28,6 +28,7 @@ check "c-pipecgref"        "OK"                 "$(timeout 60 /bin/test_pipecgre
 check "c-hwbreak"          "OK"                 "$(timeout 30 /bin/test_hwbreak 2>&1 | tail -1)"
 check "c-ltpquick1"        "OK"                 "$(timeout 30 /bin/test_ltpquick1 2>&1 | tail -1)"
 check "c-mntatime"          "OK"                 "$(timeout 30 /bin/test_mntatime 2>&1 | tail -1)"
+check "c-ptkill"            "OK"                 "$(timeout 30 /bin/test_ptkill 2>&1 | tail -1)"
 check "echo-basic"     "hello"         "$(echo hello)"
 check "echo-n"         "ab"            "$(echo -n a; echo -n b)"
 check "printf-str"     "hello world"   "$(printf '%s %s' hello world)"

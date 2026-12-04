@@ -8,6 +8,7 @@
 #define PTRACE_PEEKDATA   2
 #define PTRACE_POKEDATA   5
 #define PTRACE_CONT       7
+#define PTRACE_KILL       8
 #define PTRACE_SINGLESTEP 9
 #define PTRACE_GETREGS   12
 #define PTRACE_SETREGS   13
@@ -224,6 +225,10 @@ int ptrace_signal_stop(arch_context_t *tf, int sig, sigqueue_t *si)
 	p->ptrace_stop_reported = 0;
 	p->ptrace_stop_sig      = 0;
 	p->ctx = tf;                 /* sleeping saved a deeper frame there */
+	/* a kill that ended the stop (PTRACE_KILL, SIGKILL) is taken now, as Linux's
+	 * get_signal goes on to it; returning to user mode first let the tracee run
+	 * on and exit by itself */
+	if (p->sig_pending & SIG_BIT(SIGKILL)) return SIGKILL;
 	ptrace_signal_info(p, p->ptrace_inject, si);
 	return p->ptrace_inject;
 }
@@ -485,6 +490,12 @@ static long ptrace_run_req(process_t *p, process_t *tracee, long request, uint64
 		}
 		return 0;
 
+	case PTRACE_KILL:   /* as Linux: SIGKILL to the tracee, stopped or not (LTP ptrace01: ENOSYS) */
+		if (tracee->tracer != (pid_t)p->pid)
+			return -ESRCH;
+		task_signal(tracee, SIGKILL);
+		data = 0;
+		/* fall through: out of its stop, it dies of the kill */
 	case PTRACE_CONT:
 	case PTRACE_SYSCALL:
 	case PTRACE_SINGLESTEP:
@@ -565,6 +576,7 @@ static long ptrace_req(process_t *p, process_t *tracee, long request, uint64_t a
 	case PTRACE_CONT:
 	case PTRACE_SYSCALL:
 	case PTRACE_SINGLESTEP:
+	case PTRACE_KILL:
 		return ptrace_run_req(p, tracee, request, addr, data);
 
 	case PTRACE_PEEKTEXT:
