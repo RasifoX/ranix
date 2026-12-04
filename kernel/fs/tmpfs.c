@@ -19,6 +19,7 @@
 #include <asm/mmu.h>
 #include <kernel/fs/devfs.h>
 #include <kernel/errno.h>
+#include <kernel/lib/namedir.h>
 
 /*
  * tmpfs — in-memory filesystem with size accounting and mount options.
@@ -42,15 +43,17 @@ typedef struct {
 } tmpfs_sb_t;
 
 typedef struct tmpfs_entry {
+	namedir_node_t       node;    /* first: a node is its entry */
 	char                 name[256];
 	vfs_inode_t         *inode;
-	struct tmpfs_entry  *next;
 } tmpfs_entry_t;
 
+/* a directory's names: list in readdir order, hashed once large (namedir) */
 typedef struct {
-	tmpfs_entry_t *entries;
-	uint32_t       count;
+	namedir_t nd;
 } tmpfs_dir_t;
+
+#define TENT(n) ((tmpfs_entry_t *)(n))
 
 static uint64_t   next_ino = 1;
 static spinlock_t ino_lock = SPINLOCK_INIT;
@@ -152,17 +155,15 @@ static vfs_inode_t *tmpfs_lookup(vfs_inode_t *dir, const char *name)
 	if (!rd) return NULL;
 	vfs_inode_t *in = NULL;
 	uint64_t f = spin_lock_irq(&dir_lock);
-	for (tmpfs_entry_t *e = rd->entries; e; e = e->next)
-		if (strcmp(e->name, name) == 0) { in = e->inode; break; }
+	tmpfs_entry_t *e = TENT(namedir_find(&rd->nd, name));
+	if (e) in = e->inode;
 	spin_unlock_irq(&dir_lock, f);
 	return in;
 }
 
 static tmpfs_entry_t *tmpfs_lookup_locked(tmpfs_dir_t *rd, const char *name)
 {
-	for (tmpfs_entry_t *e = rd->entries; e; e = e->next)
-		if (strcmp(e->name, name) == 0) return e;
-	return NULL;
+	return TENT(namedir_find(&rd->nd, name));
 }
 
 /* a name longer than NAME_MAX (255) is refused, as on Linux; it used to be
@@ -181,9 +182,7 @@ static tmpfs_entry_t *dir_new_entry(tmpfs_dir_t *rd, const char *name, vfs_inode
 	int nlen = 0; while (name[nlen] && nlen < 255) nlen++;
 	memcpy(ent->name, name, nlen); ent->name[nlen] = '\0';
 	ent->inode  = in;
-	ent->next   = rd->entries;
-	rd->entries = ent;
-	rd->count++;
+	namedir_insert(&rd->nd, &ent->node, ent->name);
 	return ent;
 }
 
@@ -192,8 +191,7 @@ static int tmpfs_create_locked(vfs_inode_t *dir, const char *name, mode_t mode)
 	if (name_too_long(name)) return -ENAMETOOLONG;
 	tmpfs_dir_t *rd = dir->priv;
 	if (!rd) return -1;
-	for (tmpfs_entry_t *e = rd->entries; e; e = e->next)
-		if (strcmp(e->name, name) == 0) return -EEXIST;
+	if (tmpfs_lookup_locked(rd, name)) return -EEXIST;
 
 	vfs_inode_t *in = tmpfs_inode_alloc(dir->i_sb, dir, mode | S_IFREG);
 	if (!in) return -ENOSPC;   /* out of inodes */
@@ -231,8 +229,7 @@ static int tmpfs_mknod_locked(vfs_inode_t *dir, const char *name, mode_t mode, d
 	int type = mode & 0xF000;
 	/* S_IFSOCK: the name an AF_UNIX bind leaves, so stat and its mode work */
 	if (type != S_IFIFO && type != S_IFCHR && type != S_IFBLK && type != 0140000) return -1;
-	for (tmpfs_entry_t *e = rd->entries; e; e = e->next)
-		if (strcmp(e->name, name) == 0) return -EEXIST;
+	if (tmpfs_lookup_locked(rd, name)) return -EEXIST;
 	vfs_inode_t *in = tmpfs_inode_alloc(dir->i_sb, dir, mode);
 	if (!in) return -ENOSPC;
 	in->iops = &tmpfs_iops;
@@ -253,8 +250,7 @@ static int tmpfs_mkdir_locked(vfs_inode_t *dir, const char *name, mode_t mode)
 	if (name_too_long(name)) return -ENAMETOOLONG;
 	tmpfs_dir_t *rd = dir->priv;
 	if (!rd) return -1;
-	for (tmpfs_entry_t *e = rd->entries; e; e = e->next)
-		if (strcmp(e->name, name) == 0) return -EEXIST;
+	if (tmpfs_lookup_locked(rd, name)) return -EEXIST;
 
 	vfs_inode_t *in = tmpfs_inode_alloc(dir->i_sb, dir, mode | S_IFDIR);
 	if (!in) return -ENOSPC;
@@ -277,6 +273,7 @@ static void tmpfs_evict(vfs_inode_t *in)
 	if (S_ISREG(in->mode) && in->priv) {
 		pagefile_evict(in->priv);
 	} else if (S_ISLNK(in->mode) || S_ISDIR(in->mode)) {
+		if (S_ISDIR(in->mode) && in->priv) namedir_free(&((tmpfs_dir_t *)in->priv)->nd);
 		kfree(in->priv);   /* symlink target string, or the directory's list head */
 	} else if (S_ISFIFO(in->mode)) {
 		fifo_free_inode(in);
@@ -304,22 +301,15 @@ static int tmpfs_unlink_locked(vfs_inode_t *dir, const char *name)
 {
 	tmpfs_dir_t *rd = dir->priv;
 	if (!rd) return -1;
-	tmpfs_entry_t **pp = &rd->entries;
-	while (*pp) {
-		if (strcmp((*pp)->name, name) == 0) {
-			tmpfs_entry_t *e = *pp;
-			vfs_inode_t *in = e->inode;
-			if (S_ISDIR(in->mode) && ((tmpfs_dir_t *)in->priv)->count) return -ENOTEMPTY;
-			*pp = e->next;
-			rd->count--;
-			if (S_ISDIR(in->mode)) dir->nlink--;
-			tmpfs_drop_name(in);
-			kfree(e);
-			return 0;
-		}
-		pp = &(*pp)->next;
-	}
-	return -1;
+	tmpfs_entry_t *e = tmpfs_lookup_locked(rd, name);
+	if (!e) return -1;
+	vfs_inode_t *in = e->inode;
+	if (S_ISDIR(in->mode) && ((tmpfs_dir_t *)in->priv)->nd.count) return -ENOTEMPTY;
+	namedir_remove(&rd->nd, &e->node);
+	if (S_ISDIR(in->mode)) dir->nlink--;
+	tmpfs_drop_name(in);
+	kfree(e);
+	return 0;
 }
 
 static int tmpfs_readdir_locked(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
@@ -335,8 +325,7 @@ static int tmpfs_readdir_locked(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *ou
 		out->name[2]  = '\0';
 		return 0;
 	}
-	tmpfs_entry_t *e = rd->entries;
-	for (uint32_t i = 0; i < idx - 2 && e; i++) e = e->next;
+	tmpfs_entry_t *e = TENT(namedir_at(&rd->nd, idx - 2));
 	if (!e) return -1;
 	out->ino      = e->inode->ino;
 	out->mode     = e->inode->mode;
@@ -356,19 +345,14 @@ static int tmpfs_rename_locked(vfs_inode_t *old_dir, const char *old_name,
 	if (tmpfs_unlink_locked(new_dir, new_name) == -39) return -ENOTEMPTY;
 
 	/* found again: the unlink may have changed this very list */
-	tmpfs_entry_t **pp = &rd->entries;
-	while (strcmp((*pp)->name, old_name) != 0) pp = &(*pp)->next;
-	tmpfs_entry_t *e = *pp;
+	tmpfs_entry_t *e = tmpfs_lookup_locked(rd, old_name);
+	if (!e) return 0;   /* the same name: the unlink took it */
+	if (old_dir != new_dir) namedir_remove(&rd->nd, &e->node);
 	int nlen = 0; while (new_name[nlen] && nlen < 255) nlen++;
 	memcpy(e->name, new_name, nlen); e->name[nlen] = '\0';
-	if (old_dir != new_dir) {
-		*pp = e->next;
-		rd->count--;
-		e->next = nrd->entries;
-		nrd->entries = e;
-		nrd->count++;
-		if (S_ISDIR(e->inode->mode)) { old_dir->nlink--; new_dir->nlink++; }
-	}
+	if (old_dir == new_dir) { namedir_renamed(&rd->nd, &e->node); return 0; }   /* keeps its place */
+	namedir_insert(&nrd->nd, &e->node, e->name);
+	if (S_ISDIR(e->inode->mode)) { old_dir->nlink--; new_dir->nlink++; }
 	return 0;
 }
 
@@ -403,8 +387,7 @@ static int tmpfs_symlink_locked(vfs_inode_t *dir, const char *name, const char *
 	if (name_too_long(name)) return -ENAMETOOLONG;
 	tmpfs_dir_t *rd = dir->priv;
 	if (!rd) return -1;
-	for (tmpfs_entry_t *e = rd->entries; e; e = e->next)
-		if (strcmp(e->name, name) == 0) return -EEXIST;
+	if (tmpfs_lookup_locked(rd, name)) return -EEXIST;
 
 	vfs_inode_t *in = tmpfs_inode_alloc(dir->i_sb, dir, S_IFLNK | 0777);
 	if (!in) return -ENOSPC;
@@ -428,8 +411,7 @@ static int tmpfs_link_locked(vfs_inode_t *dir, const char *name, vfs_inode_t *ta
 	if ((!target->nlink || target->deferred_unlink) && !target->linkable) return -ENOENT;
 	tmpfs_dir_t *rd = dir->priv;
 	if (!rd) return -1;
-	for (tmpfs_entry_t *e = rd->entries; e; e = e->next)
-		if (strcmp(e->name, name) == 0) return -EEXIST;
+	if (tmpfs_lookup_locked(rd, name)) return -EEXIST;
 	if (!dir_new_entry(rd, name, target)) return -ENOMEM;
 	if (target->linkable && !target->nlink) vfs_inode_unorphan(target);   /* named now: it stays */
 	target->nlink++;
@@ -483,8 +465,8 @@ static int tmpfs_rename2_locked(vfs_inode_t *od, const char *on, vfs_inode_t *nd
 	tmpfs_dir_t *a = od->priv, *b = nd->priv;
 	if (!a || !b) return -ENOENT;
 	tmpfs_entry_t *e1 = NULL, *e2 = NULL;
-	for (tmpfs_entry_t *e = a->entries; e; e = e->next) if (!strcmp(e->name, on)) { e1 = e; break; }
-	for (tmpfs_entry_t *e = b->entries; e; e = e->next) if (!strcmp(e->name, nn)) { e2 = e; break; }
+	e1 = tmpfs_lookup_locked(a, on);
+	e2 = tmpfs_lookup_locked(b, nn);
 	if (!e1) return -ENOENT;
 	if (!(flags & VFS_RENAME_EXCHANGE)) return e2 ? -EEXIST : tmpfs_rename_locked(od, on, nd, nn);
 	if (!e2) return -ENOENT;
@@ -589,22 +571,23 @@ static void tmpfs_kill_sb(void *priv)
 	sb->dead = 1;
 	spin_unlock_irq(&sb->lock, f);
 	tmpfs_dir_t *rd = root->priv;
-	while (rd->entries) {
-		tmpfs_entry_t *e = rd->entries;
-		rd->entries = e->next;
+	while (rd->nd.head) {
+		tmpfs_entry_t *e = TENT(rd->nd.head);
+		namedir_remove(&rd->nd, &e->node);
 		vfs_inode_t *in = e->inode;
-		if (S_ISDIR(in->mode)) {
+		if (S_ISDIR(in->mode)) {   /* its names move to root's list */
 			tmpfs_dir_t *sub = in->priv;
-			tmpfs_entry_t *tail = sub->entries;
-			while (tail && tail->next) tail = tail->next;
-			if (tail) { tail->next = rd->entries; rd->entries = sub->entries; }
-			sub->entries = NULL;
-			sub->count = 0;
+			while (sub->nd.head) {
+				namedir_node_t *x = sub->nd.head;
+				namedir_remove(&sub->nd, x);
+				namedir_insert(&rd->nd, x, TENT(x)->name);
+			}
+			namedir_free(&sub->nd);
 		}
 		tmpfs_drop_name(in);
 		kfree(e);
 	}
-	rd->count = 0;
+	namedir_free(&rd->nd);
 	tmpfs_drop_name(root);
 }
 

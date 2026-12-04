@@ -18,6 +18,7 @@
 #include <asm/mmu.h>
 #include <kernel/fs/devfs.h>
 #include <kernel/errno.h>
+#include <kernel/lib/namedir.h>
 
 /*
  * ramfs — volatile in-memory filesystem.
@@ -50,15 +51,41 @@ static void ramfs_uncharge(void *ctx, uint64_t n) { (void)ctx; (void)n; }
 static const pagefile_limit_t ramfs_limit = { ramfs_charge, ramfs_uncharge };
 
 typedef struct ramfs_entry {
+	namedir_node_t      node;    /* first: a node is its entry */
 	char                name[256];
 	vfs_inode_t        *inode;
-	struct ramfs_entry *next;
 } ramfs_entry_t;
 
+/* a directory's names: list in readdir order, hashed once large (namedir) */
 typedef struct {
-	ramfs_entry_t *entries;
-	uint32_t       count;
+	namedir_t nd;
 } ramfs_dir_t;
+
+#define RENT(n) ((ramfs_entry_t *)(n))
+
+static ramfs_entry_t *rd_find(ramfs_dir_t *rd, const char *name) { return RENT(namedir_find(&rd->nd, name)); }
+
+/* a new entry name -> in, at the head of rd's list; NULL without memory */
+static ramfs_entry_t *rd_add(ramfs_dir_t *rd, const char *name, vfs_inode_t *in)
+{
+	ramfs_entry_t *ent = kmalloc(sizeof(*ent));
+	if (!ent) return NULL;
+	int nlen = 0;
+	while (name[nlen] && nlen < 255) nlen++;
+	memcpy(ent->name, name, nlen);
+	ent->name[nlen] = '\0';
+	ent->inode = in;
+	namedir_insert(&rd->nd, &ent->node, ent->name);
+	return ent;
+}
+
+static void rd_set_name(ramfs_entry_t *e, const char *name)
+{
+	int nlen = 0;
+	while (name[nlen] && nlen < 255) nlen++;
+	memcpy(e->name, name, nlen);
+	e->name[nlen] = '\0';
+}
 
 static uint64_t    next_ino   = 1;
 static spinlock_t  ino_lock   = SPINLOCK_INIT;
@@ -112,8 +139,8 @@ static vfs_inode_t *ramfs_lookup(vfs_inode_t *dir, const char *name)
 	if (!rd) return NULL;
 	vfs_inode_t *in = NULL;
 	uint64_t f = spin_lock_irq(&dir_lock);
-	for (ramfs_entry_t *e = rd->entries; e; e = e->next)
-		if (strcmp(e->name, name) == 0) { in = e->inode; break; }
+	ramfs_entry_t *e = rd_find(rd, name);
+	if (e) in = e->inode;
 	spin_unlock_irq(&dir_lock, f);
 	return in;
 }
@@ -123,9 +150,7 @@ static int ramfs_create_locked(vfs_inode_t *dir, const char *name, mode_t mode)
 	ramfs_dir_t *rd = dir->priv;
 	if (!rd) return -1;
 
-	/* check for duplicate */
-	for (ramfs_entry_t *e = rd->entries; e; e = e->next)
-		if (strcmp(e->name, name) == 0) return -EEXIST;
+	if (rd_find(rd, name)) return -EEXIST;
 
 	vfs_inode_t *in = ramfs_inode_alloc(dir, mode | S_IFREG);
 	if (!in) return -1;
@@ -136,15 +161,7 @@ static int ramfs_create_locked(vfs_inode_t *dir, const char *name, mode_t mode)
 	in->fops = &ramfs_fops;
 	in->iops = &ramfs_iops;
 
-	ramfs_entry_t *ent = kmalloc(sizeof(*ent));
-	if (!ent) { pagefile_evict(pf); kfree(in); return -1; }
-	int nlen = 0;
-	while (name[nlen] && nlen < 255) nlen++;
-	memcpy(ent->name, name, nlen); ent->name[nlen] = '\0';
-	ent->inode    = in;
-	ent->next     = rd->entries;
-	rd->entries   = ent;
-	rd->count++;
+	if (!rd_add(rd, name, in)) { pagefile_evict(pf); kfree(in); return -1; }
 	return 0;
 }
 
@@ -155,8 +172,7 @@ static int ramfs_mknod_locked(vfs_inode_t *dir, const char *name, mode_t mode, d
 	int type = mode & 0xF000;
 	if (type != S_IFIFO && type != S_IFCHR && type != S_IFBLK && type != 0140000 /* S_IFSOCK */)
 		return -1; /* unsupported node type */
-	for (ramfs_entry_t *e = rd->entries; e; e = e->next)
-		if (strcmp(e->name, name) == 0) return -EEXIST;
+	if (rd_find(rd, name)) return -EEXIST;
 	vfs_inode_t *in = ramfs_inode_alloc(dir, mode);
 	if (!in) return -1;
 	in->iops = &ramfs_iops;
@@ -168,11 +184,7 @@ static int ramfs_mknod_locked(vfs_inode_t *dir, const char *name, mode_t mode, d
 		in->fops = devfs_fops_for_rdev(dev, &dpriv);  /* NULL → open fails (no driver) */
 		in->priv = dpriv;
 	}
-	ramfs_entry_t *ent = kmalloc(sizeof(*ent));
-	if (!ent) { kfree(in); return -1; }
-	int nlen = 0; while (name[nlen] && nlen < 255) nlen++;
-	memcpy(ent->name, name, nlen); ent->name[nlen] = '\0';
-	ent->inode = in; ent->next = rd->entries; rd->entries = ent; rd->count++;
+	if (!rd_add(rd, name, in)) { kfree(in); return -1; }
 	return 0;
 }
 
@@ -181,8 +193,7 @@ static int ramfs_mkdir_locked(vfs_inode_t *dir, const char *name, mode_t mode)
 	ramfs_dir_t *rd = dir->priv;
 	if (!rd) return -1;
 
-	for (ramfs_entry_t *e = rd->entries; e; e = e->next)
-		if (strcmp(e->name, name) == 0) return -1;
+	if (rd_find(rd, name)) return -1;
 
 	vfs_inode_t *in = ramfs_inode_alloc(dir, mode | S_IFDIR);
 	if (!in) return -1;
@@ -194,15 +205,7 @@ static int ramfs_mkdir_locked(vfs_inode_t *dir, const char *name, mode_t mode)
 	in->iops = &ramfs_iops;
 	in->fops = &ramfs_dir_fops;
 
-	ramfs_entry_t *ent = kmalloc(sizeof(*ent));
-	if (!ent) { kfree(nrd); kfree(in); return -1; }
-	int nlen = 0;
-	while (name[nlen] && nlen < 255) nlen++;
-	memcpy(ent->name, name, nlen); ent->name[nlen] = '\0';
-	ent->inode    = in;
-	ent->next     = rd->entries;
-	rd->entries   = ent;
-	rd->count++;
+	if (!rd_add(rd, name, in)) { kfree(nrd); kfree(in); return -1; }
 	dir->nlink++;
 	return 0;
 }
@@ -213,6 +216,7 @@ static void ramfs_evict(vfs_inode_t *in)
 	if (S_ISREG(in->mode) && in->priv) {
 		pagefile_evict(in->priv);
 	} else if (S_ISLNK(in->mode) || S_ISDIR(in->mode)) {
+		if (S_ISDIR(in->mode) && in->priv) namedir_free(&((ramfs_dir_t *)in->priv)->nd);
 		kfree(in->priv);
 	} else if (S_ISFIFO(in->mode)) {
 		fifo_free_inode(in);
@@ -233,24 +237,17 @@ static int ramfs_unlink_locked(vfs_inode_t *dir, const char *name)
 {
 	ramfs_dir_t   *rd   = dir->priv;
 	if (!rd) return -1;
-	ramfs_entry_t **pp = &rd->entries;
-	while (*pp) {
-		if (strcmp((*pp)->name, name) == 0) {
-			ramfs_entry_t *e = *pp;
-			vfs_inode_t *in = e->inode;
-			if (S_ISDIR(in->mode) && ((ramfs_dir_t *)in->priv)->count) return -ENOTEMPTY;
-			*pp = e->next;
-			rd->count--;
-			/* Removing a subdirectory drops the parent's '..' backlink; removing
-			 * a file drops one of that file's hard links. */
-			if (S_ISDIR(in->mode)) dir->nlink--;
-			ramfs_drop_name(in);
-			kfree(e);
-			return 0;
-		}
-		pp = &(*pp)->next;
-	}
-	return -1;
+	ramfs_entry_t *e = rd_find(rd, name);
+	if (!e) return -1;
+	vfs_inode_t *in = e->inode;
+	if (S_ISDIR(in->mode) && ((ramfs_dir_t *)in->priv)->nd.count) return -ENOTEMPTY;
+	namedir_remove(&rd->nd, &e->node);
+	/* Removing a subdirectory drops the parent's '..' backlink; removing
+	 * a file drops one of that file's hard links. */
+	if (S_ISDIR(in->mode)) dir->nlink--;
+	ramfs_drop_name(in);
+	kfree(e);
+	return 0;
 }
 
 static int ramfs_readdir_locked(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
@@ -270,8 +267,7 @@ static int ramfs_readdir_locked(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *ou
 		out->name[2]  = '\0';
 		return 0;
 	}
-	ramfs_entry_t *e = rd->entries;
-	for (uint32_t i = 0; i < idx - 2 && e; i++) e = e->next;
+	ramfs_entry_t *e = RENT(namedir_at(&rd->nd, idx - 2));
 	if (!e) return -1;
 	out->ino      = e->inode->ino;
 	out->mode     = e->inode->mode;
@@ -289,42 +285,27 @@ static int ramfs_rename_locked(vfs_inode_t *old_dir, const char *old_name,
 	ramfs_dir_t *nd = new_dir->priv;
 	if (!od || !nd) return -ENOENT;
 
-	ramfs_entry_t **pp = &od->entries;
-	while (*pp && strcmp((*pp)->name, old_name) != 0) pp = &(*pp)->next;
-	if (!*pp) return -ENOENT;
-	ramfs_entry_t *e = *pp;
+	ramfs_entry_t *e = rd_find(od, old_name);
+	if (!e) return -ENOENT;
 
 	if (old_dir == new_dir) {
 		if (ramfs_unlink_locked(new_dir, new_name) == -39) return -ENOTEMPTY;
 		/* unlink may have unlinked the source if old_name==new_name; re-find */
-		pp = &od->entries;
-		while (*pp && strcmp((*pp)->name, old_name) != 0) pp = &(*pp)->next;
-		if (!*pp) return 0;
-		e = *pp;
-		int nlen = 0;
-		while (new_name[nlen] && nlen < 255) nlen++;
-		memcpy(e->name, new_name, nlen);
-		e->name[nlen] = '\0';
+		e = rd_find(od, old_name);
+		if (!e) return 0;
+		rd_set_name(e, new_name);
+		namedir_renamed(&od->nd, &e->node);
 		return 0;
 	}
 
-	/* cross-directory: unlink any existing target, then splice the entry out
-	 * of the old list and into the new one, fixing parent dir link counts. */
+	/* cross-directory: unlink any existing target, then move the entry from
+	 * the old list to the new one, fixing parent dir link counts. */
 	if (ramfs_unlink_locked(new_dir, new_name) == -39) return -ENOTEMPTY;
-	pp = &od->entries;
-	while (*pp && *pp != e) pp = &(*pp)->next;
-	if (!*pp) return -ENOENT;
-	*pp = e->next;
-	od->count--;
+	if (!e->node.pprev) return -ENOENT;
+	namedir_remove(&od->nd, &e->node);
 	if (S_ISDIR(e->inode->mode)) old_dir->nlink--;
-
-	int nlen = 0;
-	while (new_name[nlen] && nlen < 255) nlen++;
-	memcpy(e->name, new_name, nlen);
-	e->name[nlen] = '\0';
-	e->next = nd->entries;
-	nd->entries = e;
-	nd->count++;
+	rd_set_name(e, new_name);
+	namedir_insert(&nd->nd, &e->node, e->name);
 	if (S_ISDIR(e->inode->mode)) new_dir->nlink++;
 	return 0;
 }
@@ -360,8 +341,7 @@ static int ramfs_symlink_locked(vfs_inode_t *dir, const char *name, const char *
 	ramfs_dir_t *rd = dir->priv;
 	if (!rd) return -1;
 
-	for (ramfs_entry_t *e = rd->entries; e; e = e->next)
-		if (strcmp(e->name, name) == 0) return -1;
+	if (rd_find(rd, name)) return -1;
 
 	vfs_inode_t *in = ramfs_inode_alloc(dir, S_IFLNK | 0777);
 	if (!in) return -1;
@@ -374,14 +354,7 @@ static int ramfs_symlink_locked(vfs_inode_t *dir, const char *name, const char *
 	in->size = tlen;
 	in->iops = &ramfs_iops;
 
-	ramfs_entry_t *ent = kmalloc(sizeof(*ent));
-	if (!ent) { kfree(t); kfree(in); return -1; }
-	int nlen = 0; while (name[nlen] && nlen < 255) nlen++;
-	memcpy(ent->name, name, nlen); ent->name[nlen] = '\0';
-	ent->inode  = in;
-	ent->next   = rd->entries;
-	rd->entries = ent;
-	rd->count++;
+	if (!rd_add(rd, name, in)) { kfree(t); kfree(in); return -1; }
 	return 0;
 }
 
@@ -391,17 +364,8 @@ static int ramfs_link_locked(vfs_inode_t *dir, const char *name, vfs_inode_t *ta
 	if (!target->nlink || target->deferred_unlink) return -ENOENT;   /* no name left to add to */
 	ramfs_dir_t *rd = dir->priv;
 	if (!rd) return -1;
-	for (ramfs_entry_t *e = rd->entries; e; e = e->next)
-		if (strcmp(e->name, name) == 0) return -EEXIST;
-	ramfs_entry_t *ent = kmalloc(sizeof(*ent));
-	if (!ent) return -ENOMEM;
-	int nlen = 0;
-	while (name[nlen] && nlen < 255) nlen++;
-	memcpy(ent->name, name, nlen); ent->name[nlen] = '\0';
-	ent->inode = target;
-	ent->next  = rd->entries;
-	rd->entries = ent;
-	rd->count++;
+	if (rd_find(rd, name)) return -EEXIST;
+	if (!rd_add(rd, name, target)) return -ENOMEM;
 	target->nlink++;
 	return 0;
 }
@@ -435,8 +399,8 @@ static int ramfs_rename2_locked(vfs_inode_t *od, const char *on, vfs_inode_t *nd
 	ramfs_dir_t *a = od->priv, *b = nd->priv;
 	if (!a || !b) return -ENOENT;
 	ramfs_entry_t *e1 = NULL, *e2 = NULL;
-	for (ramfs_entry_t *e = a->entries; e; e = e->next) if (!strcmp(e->name, on)) { e1 = e; break; }
-	for (ramfs_entry_t *e = b->entries; e; e = e->next) if (!strcmp(e->name, nn)) { e2 = e; break; }
+	e1 = rd_find(a, on);
+	e2 = rd_find(b, nn);
 	if (!e1) return -ENOENT;
 	if (!(flags & VFS_RENAME_EXCHANGE)) return e2 ? -EEXIST : ramfs_rename_locked(od, on, nd, nn);
 	if (!e2) return -ENOENT;
@@ -482,22 +446,23 @@ static vfs_iops_t ramfs_iops = {
 static void ramfs_release(vfs_inode_t *root)
 {
 	ramfs_dir_t *rd = root->priv;
-	while (rd->entries) {
-		ramfs_entry_t *e = rd->entries;
-		rd->entries = e->next;
+	while (rd->nd.head) {
+		ramfs_entry_t *e = RENT(rd->nd.head);
+		namedir_remove(&rd->nd, &e->node);
 		vfs_inode_t *in = e->inode;
-		if (S_ISDIR(in->mode)) {
+		if (S_ISDIR(in->mode)) {   /* its names move to root's list */
 			ramfs_dir_t *sub = in->priv;
-			ramfs_entry_t *tail = sub->entries;
-			while (tail && tail->next) tail = tail->next;
-			if (tail) { tail->next = rd->entries; rd->entries = sub->entries; }
-			sub->entries = NULL;
-			sub->count = 0;
+			while (sub->nd.head) {
+				namedir_node_t *x = sub->nd.head;
+				namedir_remove(&sub->nd, x);
+				namedir_insert(&rd->nd, x, RENT(x)->name);
+			}
+			namedir_free(&sub->nd);
 		}
 		ramfs_drop_name(in);
 		kfree(e);
 	}
-	rd->count = 0;
+	namedir_free(&rd->nd);
 	ramfs_drop_name(root);
 }
 

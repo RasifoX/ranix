@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 RasifoX
 // SPDX-License-Identifier: EUPL-1.2
-/* A large directory stays exact and fast (ext2's in-memory name hash).
+/* A large directory stays exact and fast (ext2's dirhash; tmpfs and ramfs
+ * namedir, where 16000 subdirectories took 15.9 s).
  * Usage: test_ext2bigdir DIR. In DIR/bigdir.PID: 20000 random creates, unlinks,
  * renames (to a new name and over an existing one), mkdir/rmdir and links,
  * names of 1 to 200 bytes, each checked against a model of what must be there;
