@@ -383,6 +383,7 @@ static long sys_shmctl(int shmid, int cmd, void *buf)
         vfs_file_t *file = seg->file;
         seg->file  = NULL;
         seg->valid = 0;
+        file->inode->sysv_shm = 2;   /* removed: no new mapping of it (remap_file_pages) */
         spin_unlock_irq(&shm_lock, f);
         fput(file);
         return 0;

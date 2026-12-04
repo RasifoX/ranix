@@ -3,7 +3,8 @@
 /* remap_file_pages, as Linux emulates it: a page of a shared file mapping shows
  * another page of the file afterwards, and writes through it reach that page;
  * a non-zero prot, a private mapping or an address outside any mapping is
- * EINVAL. Ranix had no such call (LTP remap_file_pages01/02: ENOSYS). OK. */
+ * EINVAL. Ranix had no such call (LTP remap_file_pages01/02: ENOSYS). On a
+ * SysV segment IPC_RMID removed it is EIDRM (LTP shmctl05 remapped for ever). OK. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -11,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/shm.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -44,6 +46,16 @@ int main(void)
 	munmap(m, 4 * ps);
 	errno = 0;
 	if (rfp(m, ps, 0, 1, 0) != -1 || errno != EINVAL) FAIL("an unmapped address: %s, Linux EINVAL", strerror(errno));
+	int id = shmget(IPC_PRIVATE, ps, IPC_CREAT | 0600);
+	if (id < 0) FAIL("shmget: %s", strerror(errno));
+	char *sm = shmat(id, NULL, 0);
+	if (sm == (void *)-1) FAIL("shmat: %s", strerror(errno));
+	if (rfp(sm, ps, 0, 0, 0)) FAIL("remap of a live segment: %s", strerror(errno));
+	shmctl(id, IPC_RMID, NULL);
+	errno = 0;
+	long r = rfp(sm, ps, 0, 0, 0);
+	if (r != -1 || (errno != EIDRM && errno != EINVAL)) FAIL("remap of a removed segment: %s, Linux EIDRM", r ? strerror(errno) : "taken");
+	shmdt(sm);
 	puts("OK");
 	return 0;
 }

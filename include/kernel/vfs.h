@@ -290,7 +290,8 @@ typedef struct vfs_inode {
     uint32_t     priv_static; /* 1: priv borrows static/caller-owned data — do not kfree it */
     uint32_t     seals;     /* memfd: F_SEAL_* (fcntl F_ADD_SEALS); 0 elsewhere */
     uint8_t      memfd;     /* made by memfd_create: sealable */
-    uint8_t      sysv_shm;  /* a SysV shared memory segment's file: shmdt detaches its mappings */
+    uint8_t      sysv_shm;  /* a SysV shared memory segment's file: shmdt detaches its mappings;
+                             * 2 once IPC_RMID removed it (a new mapping of it is EIDRM) */
     uint8_t      rmdir_own; /* a directory rmdir does not test for emptiness: its filesystem's unlink
                              * decides (cgroupfs, whose control files are always there, as kernfs) */
     uint32_t     swapfile;  /* an active swap area (Linux S_SWAPFILE): swap writes its blocks

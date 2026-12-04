@@ -712,6 +712,9 @@ static long sys_remap_file_pages(uint64_t start, size_t size, int prot, uint64_t
 	}
 	spin_unlock_irq(&p->vm->fault_lock, cf);
 	if (!f) return -EINVAL;
+	/* a SysV segment IPC_RMID removed maps no more, as Linux's shm_mmap: EIDRM
+	 * (LTP shmctl05 remaps until that comes; it went on for ever) */
+	if (f->inode && f->inode->sysv_shm == 2) { fput(f); return -EIDRM; }
 	int fd = fd_alloc(p->fds, f);
 	fput(f);
 	if (fd < 0) return fd == -1 ? -ENOMEM : fd;
