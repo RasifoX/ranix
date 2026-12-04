@@ -555,6 +555,24 @@ static uint32_t run_recent_now(const process_t *p)
 	return n >= 32 ? 0 : p->run_recent >> n;
 }
 
+/* A tick's charge by nice, as CFS scales vruntime by the task's weight
+ * (sched_prio_to_weight: each step about 10% of the CPU, nice 0 = 1024): 16 at
+ * nice 0, less for a lower nice, more for a higher. It was 16 for every nice, so
+ * nice told only the slice length (±2.5% a step) and two loops a step apart
+ * shared the CPU almost evenly (LTP nice05; Linux gives about 1.25 to 1). */
+static const uint32_t nice_weight[40] = {
+	88761, 71755, 56483, 46273, 36291, 29154, 23254, 18705, 14949, 11916,
+	 9548,  7620,  6100,  4904,  3906,  3121,  2501,  1991,  1586,  1277,
+	 1024,   820,   655,   526,   423,   335,   272,   215,   172,   137,
+	  110,    87,    70,    56,    45,    36,    29,    23,    18,    15,
+};
+static uint32_t run_tick_charge(const process_t *p)
+{
+	int n = p->nice < -20 ? -20 : p->nice > 19 ? 19 : p->nice;
+	uint32_t c = (16u * 1024u * 16u / nice_weight[n + 20] + 8) / 16;   /* rounded */
+	return c ? c : 1;
+}
+
 static void run_charge(process_t *p)
 {
 	uint64_t n = (kernel_ticks - p->run_recent_at) / RUN_HALF;
@@ -562,7 +580,7 @@ static void run_charge(process_t *p)
 		p->run_recent = n >= 32 ? 0 : p->run_recent >> n;
 		p->run_recent_at += n * RUN_HALF;
 	}
-	p->run_recent += 16;
+	p->run_recent += run_tick_charge(p);
 }
 
 /* fork and clone: the child starts with its parent's recent use (Linux places a

@@ -36,6 +36,7 @@ check "c-loadavg"           "OK"                 "$(timeout 30 /bin/test_loadavg
 check "c-autoreap"          "OK"                 "$(timeout 30 /bin/test_autoreap 2>&1 | tail -1)"
 check "c-vforkvm"           "OK"                 "$(timeout 30 /bin/test_vforkvm 2>&1 | tail -1)"
 check "c-memfdhuge"         "OK"                 "$(timeout 30 /bin/test_memfdhuge 2>&1 | tail -1)"
+check "c-niceshare"         "OK"                 "$(timeout 30 /bin/test_niceshare 2>&1 | tail -1)"
 check "echo-basic"     "hello"         "$(echo hello)"
 check "echo-n"         "ab"            "$(echo -n a; echo -n b)"
 check "printf-str"     "hello world"   "$(printf '%s %s' hello world)"
