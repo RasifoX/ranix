@@ -701,6 +701,20 @@ static vfs_fops_t pts_fops = {
 
 vfs_fops_t *pts_fops_ptr(void) { return &pts_fops; }
 
+/* stat of /dev/pts/N, as devpts mounted gid=5,mode=620 (every distribution's):
+ * the master's opener owns it, 0620 group tty. The node was 0666 root, which
+ * grantpt's checks refuse (LTP pty01, ptem01). A free slot reads 0600 root. */
+static void pts_attr(dev_t rdev, vfs_stat_t *out)
+{
+	int idx = (int)(rdev & 0xFF);
+	if (idx < 0 || idx >= PTY_MAX) return;
+	pty_t *p = &ptys[idx];
+	int used = p->in_use;
+	out->mode = S_IFCHR | (used ? 0620 : 0600);
+	out->uid  = used ? p->owner : 0;
+	out->gid  = used ? 5 : 0;
+}
+
 void pty_init(void)
 {
 	devfs_register_device("ptmx", S_IFCHR | 0666, (5 << 8) | 2, &ptmx_fops);
@@ -714,4 +728,5 @@ void pty_init(void)
 		/* 0666: pts_open lets only the master's owner (and root) in */
 		devfs_register_device(names[i], S_IFCHR | 0666, (136 << 8) | i, &pts_fops);
 	}
+	devfs_set_major_attr(136, pts_attr);
 }

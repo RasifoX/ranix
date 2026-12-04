@@ -489,6 +489,11 @@ vfs_fops_t *devfs_fops_for_rdev(dev_t rdev, void **priv_out)
 static uint64_t   dev_ino_next = 0xd000;
 static spinlock_t dev_ino_lock = SPINLOCK_INIT;
 
+static vfs_iops_t devfs_node_iops;   /* a device node's: stat only */
+static unsigned attr_major;
+static void (*attr_fn)(dev_t rdev, vfs_stat_t *out);
+static int attr_major_of(dev_t rdev) { return attr_fn && (unsigned)(rdev >> 8) == attr_major; }
+
 static vfs_inode_t *devfs_inode_for(const devfs_entry_t *e)
 {
 	vfs_inode_t *in = kmalloc(sizeof(*in));
@@ -505,6 +510,7 @@ static vfs_inode_t *devfs_inode_for(const devfs_entry_t *e)
 	in->fops    = e->fops;
 	in->priv    = e->priv;
 	in->priv_static = 1; /* e->priv is caller/driver-owned, not this inode's to free */
+	if (attr_major_of(e->rdev)) in->iops = &devfs_node_iops;   /* its owner is live (pts) */
 	return in;
 }
 
@@ -692,6 +698,13 @@ static int devfs_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 	return -1;
 }
 
+static vfs_iops_t devfs_node_iops = { .stat = devfs_stat };
+void devfs_set_major_attr(unsigned major, void (*attr)(dev_t rdev, vfs_stat_t *out))
+{
+	attr_major = major;
+	attr_fn = attr;
+}
+
 static int devfs_stat(vfs_inode_t *in, vfs_stat_t *out)
 {
 	out->ino   = in->ino;
@@ -701,6 +714,7 @@ static int devfs_stat(vfs_inode_t *in, vfs_stat_t *out)
 	out->gid   = in->gid;
 	out->rdev  = in->rdev;
 	out->size  = 0;
+	if (S_ISCHR(in->mode) && attr_major_of(in->rdev)) attr_fn(in->rdev, out);
 	return 0;
 }
 

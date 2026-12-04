@@ -25,6 +25,9 @@ void devfs_register_device_gid_priv(const char *name, mode_t mode, gid_t gid, de
 /* A node whose hardware is gone: hidden from lookups and listings, kept registered
  * (devfs has no unregister) until the driver shows it again. name as registered. */
 void devfs_set_hidden(const char *name, int hidden);
+/* stat of the nodes of a major asks attr for their owner and mode (a pty's
+ * slave: whoever opened its master, 0620 group tty, as devpts) */
+void devfs_set_major_attr(unsigned major, void (*attr)(dev_t rdev, vfs_stat_t *out));
 vfs_fops_t *devfs_fops_for_rdev(dev_t rdev, void **priv_out);
 int  devfs_mount(vfs_mount_t *mnt, void *data);
 
