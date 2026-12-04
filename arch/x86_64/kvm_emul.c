@@ -245,9 +245,13 @@ static int decode(kvm_vcpu_t *v, const uint8_t *b, int n, kvm_mmio_t *d)
  * down; the instruction runs again (RIP stays) until CX is 0, so each further
  * element that is device memory exits here and one that is RAM the CPU does
  * itself (Linux's KVM repeats the instruction the same way). A MOVS whose
- * source is device memory is refused. 1: an MMIO write is in run; 2: nothing
- * to store (REP with CX 0), back to the guest; 3: map v->prefault and run it
- * again; 0: not one of these. */
+ * source is device memory (Linux's VGA console scrolling its text buffer with
+ * rep movsb, both ends in VGA memory: Debian's 6.1 kernel stopped there with an
+ * emulation failure) loads the element as an MMIO read; kvm_mmio_finish stores
+ * it to the destination, guest RAM or device memory by one more exit. 1: an
+ * MMIO write is in run; 4: an MMIO read is in run; 2: nothing to store (REP
+ * with CX 0), back to the guest; 3: map v->prefault and run it again; 0: not
+ * one of these. */
 static int mmio_string(kvm_vcpu_t *v, const uint8_t *b, int n, uint64_t gpa)
 {
 	uint32_t cs_ar = (uint32_t)vmread(GUEST_ES_AR + 2 * SEG_CS);
@@ -280,20 +284,27 @@ static int mmio_string(kvm_vcpu_t *v, const uint8_t *b, int n, uint64_t gpa)
 		return 2;
 	}
 	uint64_t val = v->g.r[R_AX];
+	int from_dev = 0;
+	uint64_t dgpa = 0, sgpa = 0;
 	if (movs) {
-		/* the fault must be the destination; the source is read from guest RAM */
-		uint64_t dla = (long64 ? 0 : vmread(GUEST_ES_BASE)) + (v->g.r[R_DI] & amask), dgpa, sgpa;
+		uint64_t dla = (long64 ? 0 : vmread(GUEST_ES_BASE)) + (v->g.r[R_DI] & amask);
 		uint64_t sbase = long64 && seg != SEG_FS && seg != SEG_GS ? 0 : vmread(GUEST_ES_BASE + 2 * seg);
 		int r = walk(v, dla, &dgpa);
 		if (r == -EAGAIN) return 3;
-		if (r || (dgpa >> 12) != (gpa >> 12)) return 0;   /* the source is the device: refused */
+		if (r) return 0;
 		r = walk(v, sbase + (v->g.r[R_SI] & amask), &sgpa);
 		if (r == -EAGAIN) return 3;
-		if (r || kvm_slot_present(v->vm, sgpa) != 1) return 0;
-		val = 0;
-		r = kvm_gpa_read(v->vm, sgpa, &val, (size_t)size, &v->prefault);
-		if (r == -EAGAIN) return 3;
 		if (r) return 0;
+		if ((sgpa >> 12) == (gpa >> 12) && kvm_slot_present(v->vm, sgpa) != 1) {
+			from_dev = 1;   /* the source faulted: device memory, read by an exit */
+		} else {
+			/* the fault is the destination; the source is read from guest RAM */
+			if ((dgpa >> 12) != (gpa >> 12) || kvm_slot_present(v->vm, sgpa) != 1) return 0;
+			val = 0;
+			r = kvm_gpa_read(v->vm, sgpa, &val, (size_t)size, &v->prefault);
+			if (r == -EAGAIN) return 3;
+			if (r) return 0;
+		}
 	}
 	int down = (vmread(GUEST_RFLAGS) >> 10) & 1;   /* DF */
 	uint64_t step = down ? -(uint64_t)size : (uint64_t)size;
@@ -309,8 +320,15 @@ static int mmio_string(kvm_vcpu_t *v, const uint8_t *b, int n, uint64_t gpa)
 	run->exit_reason = KVM_EXIT_MMIO;
 	run->mmio.phys_addr = gpa;
 	run->mmio.len = (uint32_t)size;
-	run->mmio.is_write = 1;
+	run->mmio.is_write = !from_dev;
 	memset(run->mmio.data, 0, sizeof(run->mmio.data));
+	if (from_dev) {   /* the store follows userspace's answer */
+		v->movs_pending = 1;
+		v->movs_dgpa = dgpa;
+		v->movs_size = (uint8_t)size;
+		v->movs_dram = kvm_slot_present(v->vm, dgpa) == 1;
+		return 4;
+	}
 	memcpy(run->mmio.data, &val, (size_t)size);
 	return 1;
 }
@@ -335,6 +353,7 @@ int kvm_mmio_exit(kvm_vcpu_t *v, uint64_t gpa)
 	int st = r ? 0 : mmio_string(v, b, n, gpa);
 	if (st == 2) return KVM_MMIO_GUEST;
 	if (st == 3) return KVM_MMIO_RETRY;
+	if (st == 4) return KVM_MMIO_USER;
 	if (st == 1) {
 		uint64_t val = 0;
 		memcpy(&val, run->mmio.data, run->mmio.len);
@@ -382,6 +401,22 @@ static uint64_t alu_op(int op, uint64_t a, uint64_t b, int size, uint64_t *flags
 /* KVM_RUN after a load: put userspace's data in the register */
 void kvm_mmio_finish(kvm_vcpu_t *v)
 {
+	if (v->movs_pending) {   /* a MOVS from device memory: its store now */
+		v->movs_pending = 0;
+		uint64_t val = 0, missing = 0;
+		memcpy(&val, v->run->mmio.data, v->movs_size);
+		if (v->movs_dram) {
+			int r = kvm_gpa_write(v->vm, v->movs_dgpa, &val, v->movs_size, &missing);
+			if (r == -EAGAIN && kvm_ept_fault(v->vm, missing, 1) > 0)
+				kvm_gpa_write(v->vm, v->movs_dgpa, &val, v->movs_size, &missing);
+		} else {   /* device memory too: kvm_mmio_rmw_store sends the write */
+			v->rmw_gpa = v->movs_dgpa;
+			v->rmw_val = val;
+			v->mmio.size = v->movs_size;
+			v->rmw_store = 1;
+		}
+		return;
+	}
 	if (!v->mmio_pending) return;
 	v->mmio_pending = 0;
 	uint64_t val = 0;

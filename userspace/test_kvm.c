@@ -772,6 +772,91 @@ out:
 	munmap(mem, MEM_SIZE);
 }
 
+/* MOVS from device memory, as Linux's VGA console scrolls its text buffer
+ * (rep movsb within 0xb8000..0xbffff; Debian's 6.1 kernel stopped there with
+ * an emulation failure): DS = ES = 0x2000 (no slot), two bytes from 0x20040
+ * to 0x20050, each a load then a store; then ES = 0 and one byte from
+ * 0x20060 to RAM at 0x5100, a load the kernel stores itself. */
+extern const unsigned char guestm_start[], guestm_end[];
+__asm__(
+	".pushsection .rodata\n"
+	".globl guestm_start, guestm_end\n"
+	"guestm_start:\n"
+	".code16\n"
+	"	mov $0x2000, %ax\n"
+	"	mov %ax, %ds\n"
+	"	mov %ax, %es\n"
+	"	mov $0x40, %si\n"
+	"	mov $0x50, %di\n"
+	"	mov $2, %cx\n"
+	"	cld\n"
+	"	rep movsb\n"
+	"	xor %ax, %ax\n"
+	"	mov %ax, %es\n"
+	"	mov $0x60, %si\n"
+	"	mov $0x5100, %di\n"
+	"	mov $1, %cx\n"
+	"	rep movsb\n"
+	"	hlt\n"
+	".code64\n"
+	"guestm_end:\n"
+	".popsection\n");
+
+static void test_movs_dev(int kvm)
+{
+	int vm = ioctl(kvm, KVM_CREATE_VM, 0);
+	if (vm < 0) { FAIL("movs: KVM_CREATE_VM: %s", strerror(errno)); return; }
+	uint8_t *mem = mmap(NULL, MEM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (mem == MAP_FAILED) { FAIL("movs: mmap"); close(vm); return; }
+	memcpy(mem + 0x1000, guestm_start, (size_t)(guestm_end - guestm_start));
+	if (set_slot(vm, 0, 0, MEM_SIZE, mem) != 0) { FAIL("movs: slot: %s", strerror(errno)); goto out; }
+	int vcpu = ioctl(vm, KVM_CREATE_VCPU, 0);
+	int msz = ioctl(kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
+	struct kvm_run *run = vcpu < 0 ? MAP_FAILED : mmap(NULL, (size_t)msz, PROT_READ | PROT_WRITE, MAP_SHARED, vcpu, 0);
+	if (run == MAP_FAILED) { FAIL("movs: vcpu"); goto out; }
+	struct kvm_sregs sregs;
+	ioctl(vcpu, KVM_GET_SREGS, &sregs);
+	sregs.cs.selector = 0; sregs.cs.base = 0;
+	ioctl(vcpu, KVM_SET_SREGS, &sregs);
+	struct kvm_regs regs; memset(&regs, 0, sizeof(regs));
+	regs.rip = 0x1000; regs.rflags = 0x2;
+	ioctl(vcpu, KVM_SET_REGS, &regs);
+	/* device memory answers each load with 0x30 plus the low address byte */
+	static const struct { uint64_t addr; int write; uint8_t val; } want[] = {
+		{ 0x20040, 0, 0 }, { 0x20050, 1, 0x30 + 0x40 },
+		{ 0x20041, 0, 0 }, { 0x20051, 1, 0x30 + 0x41 },
+		{ 0x20060, 0, 0 },
+	};
+	unsigned got = 0;
+	int halted = 0;
+	for (int i = 0; i < 30; i++) {
+		if (ioctl(vcpu, KVM_RUN, 0) != 0) { FAIL("movs: KVM_RUN: %s", strerror(errno)); break; }
+		if (run->exit_reason == KVM_EXIT_HLT) { halted = 1; break; }
+		if (run->exit_reason != KVM_EXIT_MMIO || run->mmio.len != 1) {
+			FAIL("movs: exit %u (internal %llx %llx)", run->exit_reason,
+			     (unsigned long long)run->internal.data[0], (unsigned long long)run->internal.data[1]);
+			break;
+		}
+		if (got >= 5 || run->mmio.phys_addr != want[got].addr || run->mmio.is_write != want[got].write ||
+		    (want[got].write && run->mmio.data[0] != want[got].val))
+			FAIL("movs: access %u: addr %llx write %d val %x", got,
+			     (unsigned long long)run->mmio.phys_addr, run->mmio.is_write, run->mmio.data[0]);
+		if (!run->mmio.is_write) run->mmio.data[0] = (uint8_t)(0x30 + (run->mmio.phys_addr & 0xFF));
+		got++;
+	}
+	if (!halted || got != 5) FAIL("movs: %u device accesses, halted %d (want 5, 1)", got, halted);
+	if (mem[0x5100] != 0x30 + 0x60) FAIL("movs: RAM at 0x5100 holds %x, want %x", mem[0x5100], 0x30 + 0x60);
+	ioctl(vcpu, KVM_GET_REGS, &regs);
+	if ((regs.rsi & 0xFFFF) != 0x61 || (regs.rdi & 0xFFFF) != 0x5101 || (regs.rcx & 0xFFFF) != 0)
+		FAIL("movs: si %llx di %llx cx %llx, want 61 5101 0", (unsigned long long)regs.rsi,
+		     (unsigned long long)regs.rdi, (unsigned long long)regs.rcx);
+	munmap(run, (size_t)msz);
+	close(vcpu);
+out:
+	close(vm);
+	munmap(mem, MEM_SIZE);
+}
+
 /* The kvm-clock guest, at 0x1000: pvclock page at 0x3000, on; then HLT. */
 extern const unsigned char guestc_start[], guestc_end[];
 __asm__(
@@ -1461,6 +1546,7 @@ int main(void)
 	test_dirty_log(kvm);
 	test_romem(kvm);
 	test_stos(kvm);
+	test_movs_dev(kvm);
 	test_kvmclock(kvm);
 	test_pic_window(kvm);
 	test_fork_ram(kvm, 0);

@@ -132,6 +132,11 @@ typedef struct kvm_vcpu {
 	uint32_t    ins_bytes;   /* 0: none */
 	uint8_t     ins_size, ins_down;
 	uint8_t     mmio_pending;
+	/* a MOVS whose source is device memory: the load went out, and the value
+	 * goes to movs_dgpa (guest RAM, or device memory by one more exit) at the
+	 * next KVM_RUN (kvm_mmio_finish) */
+	uint64_t    movs_dgpa;
+	uint8_t     movs_pending, movs_size, movs_dram;
 	int         irq_pending; /* KVM_INTERRUPT vector not yet delivered, or -1 */
 	uint8_t     nmi_pending; /* KVM_NMI not yet delivered */
 	uint32_t    cpu_ctl;     /* primary controls as last written (interrupt/NMI windows) */
