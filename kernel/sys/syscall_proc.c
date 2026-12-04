@@ -2721,12 +2721,37 @@ static long sys_fork(void)
  * space, walking the local/remote iovecs in lockstep. Same vm-switch + bounce
  * mechanism as /proc/<pid>/mem (a remote page is read under the target's root,
  * then copied out under ours). */
+/* One iovec of a process_vm call's array, read where it is needed: Linux takes
+ * up to UIO_MAXIOV (1024) of them, and copying them all would not fit the stack. */
+static int pvm_iov(const iovec_t *u, unsigned long i, iovec_t *out)
+{
+	return copy_from_user(out, u + i, sizeof *out) ? -EFAULT : 0;
+}
+
+/* Linux's import_iovec: a count past UIO_MAXIOV is EINVAL, an unreadable array
+ * EFAULT, a length with the sign bit set (iov_len -1) EINVAL. Ranix took
+ * iov_len -1 as a huge length and copied past the caller's buffer (LTP
+ * process_vm_readv01: 6672 bytes written over its heap, then SIGSEGV), and
+ * refused more than 16 iovecs. */
+static long pvm_check(const iovec_t *u, unsigned long n)
+{
+	if (n > 1024) return -EINVAL;
+	for (unsigned long i = 0; i < n; i++) {
+		iovec_t v;
+		if (pvm_iov(u, i, &v)) return -EFAULT;
+		if ((int64_t)v.iov_len < 0) return -EINVAL;
+	}
+	return 0;
+}
+
 static long sys_process_vm(pid_t pid, const iovec_t *uliov, unsigned long lcnt,
                            const iovec_t *uriov, unsigned long rcnt,
                            unsigned long flags, int write)
 {
 	if (flags) return -EINVAL;
-	if (lcnt > 16 || rcnt > 16) return -EINVAL;   /* (we cap at 16 iovecs) */
+	long e = pvm_check(uliov, lcnt);
+	if (!e) e = pvm_check(uriov, rcnt);
+	if (e) return e;
 	process_t *target = proc_get_user(pid);
 	vm_space_t *tvm = target ? proc_get_vm((pid_t)target->pid) : NULL;   /* pinned; vm_destroy to release */
 	/* Linux PTRACE_MODE_ATTACH_REALCREDS, as ptrace and /proc/<pid>/mem: every
@@ -2744,37 +2769,37 @@ static long sys_process_vm(pid_t pid, const iovec_t *uliov, unsigned long lcnt,
 	if (!may) {
 		ret = -1;                                      /* EPERM */
 	} else {
-		iovec_t liov[16], riov[16];
-		if (copy_from_user(liov, uliov, lcnt * sizeof(iovec_t)) != 0 ||
-		    copy_from_user(riov, uriov, rcnt * sizeof(iovec_t)) != 0) {
-			ret = -14;
-		} else {
-			char tmp[256];
-			long total = 0;
-			unsigned long li = 0, ri = 0;
-			size_t lo = 0, ro = 0;
-			while (li < lcnt && ri < rcnt) {
-				if (lo >= liov[li].iov_len) { li++; lo = 0; continue; }
-				if (ro >= riov[ri].iov_len) { ri++; ro = 0; continue; }
-				size_t n = liov[li].iov_len - lo;
-				size_t rrem = riov[ri].iov_len - ro;
-				if (rrem < n) n = rrem;
-				if (n > sizeof(tmp)) n = sizeof(tmp);
-				uint64_t lva = (uint64_t)liov[li].iov_base + lo;
-				uint64_t rva = (uint64_t)riov[ri].iov_base + ro;
-				size_t got;
-				if (write) {
-					if (copy_from_user(tmp, (void *)lva, n) != 0) break;
-					got = vm_access_remote(tvm, rva, tmp, n, 1);
-				} else {
-					got = vm_access_remote(tvm, rva, tmp, n, 0);
-					if (got && copy_to_user((void *)lva, tmp, got) != 0) break;
-				}
-				lo += got; ro += got; total += (long)got;
-				if (got < n) break;
+		char tmp[256];
+		long total = 0;
+		unsigned long li = 0, ri = 0;
+		size_t lo = 0, ro = 0;
+		iovec_t lv = {0}, rv = {0};
+		int faulted = 0;
+		unsigned steps = 0;
+		int lok = lcnt && !pvm_iov(uliov, 0, &lv), rok = rcnt && !pvm_iov(uriov, 0, &rv);
+		while (lok && rok) {
+			if (lo >= lv.iov_len) { lo = 0; lok = ++li < lcnt && !pvm_iov(uliov, li, &lv); continue; }
+			if (ro >= rv.iov_len) { ro = 0; rok = ++ri < rcnt && !pvm_iov(uriov, ri, &rv); continue; }
+			size_t n = lv.iov_len - lo;
+			size_t rrem = rv.iov_len - ro;
+			if (rrem < n) n = rrem;
+			if (n > sizeof(tmp)) n = sizeof(tmp);
+			uint64_t lva = (uint64_t)lv.iov_base + lo;
+			uint64_t rva = (uint64_t)rv.iov_base + ro;
+			size_t got;
+			if (write) {
+				if (copy_from_user(tmp, (void *)lva, n) != 0) { faulted = 1; break; }
+				got = vm_access_remote(tvm, rva, tmp, n, 1);
+			} else {
+				got = vm_access_remote(tvm, rva, tmp, n, 0);
+				if (got && copy_to_user((void *)lva, tmp, got) != 0) { faulted = 1; break; }
 			}
-			ret = total ? total : ((lcnt && rcnt) ? -14 : 0);
+			lo += got; ro += got; total += (long)got;
+			if (got < n) { faulted = 1; break; }
+			if ((++steps & 255) == 0) cond_resched();   /* a big copy yields */
 		}
+		/* what was copied, else EFAULT if a page could not be; nothing to copy is 0 */
+		ret = total ? total : (faulted ? -EFAULT : 0);
 	}
 	vm_destroy(tvm);
 	return ret;

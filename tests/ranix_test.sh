@@ -39,6 +39,7 @@ check "c-memfdhuge"         "OK"                 "$(timeout 30 /bin/test_memfdhu
 check "c-niceshare"         "OK"                 "$(timeout 30 /bin/test_niceshare 2>&1 | tail -1)"
 check "c-msmove"            "OK"                 "$(timeout 30 /bin/test_msmove 2>&1 | tail -1)"
 check "c-remapfp"           "OK"                 "$(timeout 30 /bin/test_remapfp 2>&1 | tail -1)"
+check "c-processvm"         "OK"                 "$(timeout 30 /bin/test_processvm 2>&1 | tail -1)"
 check "echo-basic"     "hello"         "$(echo hello)"
 check "echo-n"         "ab"            "$(echo -n a; echo -n b)"
 check "printf-str"     "hello world"   "$(printf '%s %s' hello world)"
