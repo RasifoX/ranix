@@ -355,7 +355,7 @@ pid_t proc_exec_argv(const char *name, const void *elf_data, size_t elf_len, con
 	 * instead of getting its private copy. */
 	vma_add(p, ARCH_USER_STACK_TOP - (uint64_t)ARCH_USER_STACK_PAGES * PAGE_SIZE,
 	        (uint64_t)ARCH_USER_STACK_PAGES * PAGE_SIZE, VMA_USER | VMA_READ | VMA_WRITE);
-	vma_add(p, ei.load_bias, ei.load_end - ei.load_bias,
+	vma_add(p, ei.load_start, ei.load_end - ei.load_start,   /* the image, not from load_bias (0 for ET_EXEC) */
 	        VMA_USER | VMA_READ | VMA_WRITE | VMA_EXEC);
 	if (interp_hi > interp_lo)
 		vma_add(p, interp_lo, interp_hi - interp_lo,
@@ -470,18 +470,17 @@ static void copy_task_state(process_t *child, process_t *parent, uint64_t clone_
 static int fork_copy_vmas(process_t *child, process_t *parent)
 {
 	uint64_t vlf = spin_lock_irq(&parent->vm->fault_lock);
-	vma_t **dst = &child->vm->vmas;
 	for (vma_t *v = parent->vm->vmas; v; v = v->next) {
 		if (v->flags & VMA_DONTFORK) continue;   /* MADV_DONTFORK: not the child's (vm_copy left it out) */
 		vma_t *nv = kmalloc(sizeof(*nv));
 		if (!nv) { spin_unlock_irq(&parent->vm->fault_lock, vlf); return -1; }
-		*nv = *v; nv->next = NULL;
+		*nv = *v;
 		/* the child's copy of a private anonymous region shares its pages'
 		 * origin with the parent's: as Linux (find_mergeable_anon_vma, LTP
 		 * vma01), a region the child maps beside it stays apart */
 		if ((nv->flags & VMA_ANON) && !(nv->flags & VMA_SHARED)) nv->flags |= VMA_NOMERGE;
 		if (nv->file) atomic_fetch_add32((volatile uint32_t *)&nv->file->refcount, 1);
-		*dst = nv; dst = &nv->next;
+		vma_link_locked(child->vm, nv);   /* the child's space is not yet shared: no lock of its own needed */
 		child->vm->map_count++;
 	}
 	spin_unlock_irq(&parent->vm->fault_lock, vlf);

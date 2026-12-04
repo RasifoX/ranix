@@ -60,6 +60,7 @@ typedef struct {
 	uint64_t load_end;
 	uint64_t phdr_va;    /* AT_PHDR: virtual address of program headers */
 	uint64_t load_bias;  /* 0 for ET_EXEC; base for ET_DYN */
+	uint64_t load_start; /* the lowest segment's first page: the image starts here, not at load_bias */
 	uint16_t phnum;
 	uint16_t phentsize;
 	char     interp[128]; /* PT_INTERP path, "" if statically linked */

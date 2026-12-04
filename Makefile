@@ -1191,6 +1191,7 @@ hostpowertest:
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_sleep.c kernel/lib/sleep_math.c -o $(BUILD_DIR)/host/sleep && $(BUILD_DIR)/host/sleep $(CASPER_DSDT)
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_power.c drivers/platform/casper_bat.c kernel/lib/ps_format.c -o $(BUILD_DIR)/host/power && $(BUILD_DIR)/host/power
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_idlist.c kernel/lib/idlist.c -o $(BUILD_DIR)/host/idlist && $(BUILD_DIR)/host/idlist
+	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_avl.c kernel/lib/avl.c -o $(BUILD_DIR)/host/avl && $(BUILD_DIR)/host/avl
 	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/sysnum_audit.sh
 	sh tests/sigbit_audit.sh
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_synaptics.c drivers/input/ps2/synaptics.c -o $(BUILD_DIR)/host/synaptics && $(BUILD_DIR)/host/synaptics

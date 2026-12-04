@@ -54,9 +54,7 @@ static uint64_t brk_set(process_t *p, uint64_t addr)
 	if (new_brk > cur) {
 		if ((new_brk - cur) / PAGE_SIZE > buddy_total_pages()) return was;
 		uint64_t cf = spin_lock_irq(&vm->fault_lock);
-		int hit = 0;
-		for (vma_t *v = vm->vmas; v && !hit; v = v->next)
-			hit = v->vaddr < new_brk && v->vaddr + v->size > cur;
+		int hit = vma_overlaps_locked(vm, cur, new_brk);
 		spin_unlock_irq(&vm->fault_lock, cf);
 		if (hit) return was;
 	}
@@ -241,8 +239,7 @@ static long mmap_noreplace_check(process_t *p, uint64_t addr, size_t len)
 	uint64_t end = addr + ((len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1));
 	int hit = arch_vm_get_paddr(p->vm->root, addr) != 0 || swap_pte_at(p->vm, addr);   /* the heap has no VMA */
 	uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
-	for (vma_t *v = p->vm->vmas; v && !hit; v = v->next)
-		hit = v->vaddr < end && v->vaddr + v->size > addr;
+	if (!hit) hit = vma_overlaps_locked(p->vm, addr, end);
 	spin_unlock_irq(&p->vm->fault_lock, cf);
 	if (hit) return -EEXIST;
 	return 0;
@@ -363,9 +360,7 @@ static int page_in_use_locked(process_t *p, uint64_t a)
 /* The VMA holding a, or NULL. Caller holds fault_lock. */
 static vma_t *vma_at_locked(process_t *p, uint64_t a)
 {
-	for (vma_t *v = p->vm->vmas; v; v = v->next)
-		if (v->size && a >= v->vaddr && a < v->vaddr + v->size) return v;
-	return NULL;
+	return vma_find_locked(p->vm, a);
 }
 
 /* A free len-byte range for a kernel-chosen mapping, va == off modulo the
@@ -861,8 +856,7 @@ static int mprotect_pte(process_t *p, uint64_t va, uint32_t fl)
 	if (pa) {
 		page_t *pg = (fl & VM_WRITE) ? paddr_to_page(pa) : NULL;
 		if (pg && pg->refcount > 1) {
-			vma_t *m = p->vm->vmas;
-			while (m && !(va >= m->vaddr && va < m->vaddr + m->size)) m = m->next;
+			vma_t *m = vma_find_locked(p->vm, va);   /* fault_lock held */
 			if (m && !(m->flags & VMA_SHARED)) fl &= ~(uint32_t)VM_WRITE;
 		}
 		vm_map(p->vm, va, pa, fl);
@@ -897,8 +891,7 @@ static long mprotect_refused_locked(process_t *p, uint64_t addr, size_t len, int
 {
 	uint32_t never = ((prot & PROT_WRITE) ? VMA_NOWRITE : 0) | ((prot & PROT_EXEC) ? VMA_NOEXEC : 0);
 	int full = p->vm->map_count >= (uint32_t)vm_max_map_count;
-	for (vma_t *v = p->vm->vmas; v; v = v->next) {
-		if (v->vaddr >= addr + len || v->vaddr + v->size <= addr) continue;
+	for (vma_t *v = vma_first_after_locked(p->vm, addr); v && v->vaddr < addr + len; v = v->next) {
 		if (v->flags & never) return -EACCES;
 		if (full && (v->vaddr < addr || v->vaddr + v->size > addr + len)) return -ENOMEM;
 	}
@@ -942,24 +935,18 @@ static long sys_mprotect(uint64_t addr, size_t len, int prot)
 	uint64_t vf = spin_lock_irq(&p->vm->fault_lock);
 	long refuse = mprotect_refused_locked(p, addr, len, prot);
 	if (refuse) { spin_unlock_irq(&p->vm->fault_lock, vf); return refuse; }
-	for (vma_t *v = p->vm->vmas; v; v = v->next) {
+	/* the VMAs in the range, in address order from the first ending past addr
+	 * (a split's right piece starts at the range's end and stops the walk) */
+	for (vma_t *v = vma_first_after_locked(p->vm, addr); v && v->vaddr < addr + len; v = v->next) {
 		uint64_t vstart = v->vaddr, vend = v->vaddr + v->size;
-		if (vend <= addr || vstart >= addr + len) continue; /* no overlap */
 		uint64_t lo = addr > vstart ? addr : vstart;
 		uint64_t hi = (addr + len) < vend ? (addr + len) : vend;
 		/* only the protection changes: mlock, MADV_DONTFORK/WIPEONFORK/DONTDUMP
 		 * and the rest stay (they were dropped, so an mlocked range was
 		 * unlocked by an mprotect) */
 		uint32_t newf = vmaflags | (v->flags & ~(uint32_t)(VMA_READ | VMA_WRITE | VMA_EXEC));
-		if (vstart == lo && vend == hi) {
-			v->flags = newf;                       /* whole VMA */
-		} else {
-			uint32_t oldf = v->flags;              /* carve out the middle */
-			if (vstart < lo) vma_add_like_locked(p->vm, v, vstart, lo - vstart, oldf);
-			if (hi < vend)   vma_add_like_locked(p->vm, v, hi, vend - hi, oldf);
-			if (v->file) v->pgoff += lo - vstart;
-			v->vaddr = lo; v->size = hi - lo; v->flags = newf;
-		}
+		if (vstart == lo && vend == hi) v->flags = newf;      /* whole VMA */
+		else vma_split_locked(p->vm, v, lo, hi, newf);        /* carve out the middle */
 	}
 	vma_merge_locked(p->vm, addr, addr + len);   /* back to alike neighbours: one again */
 	spin_unlock_irq(&p->vm->fault_lock, vf);
@@ -976,21 +963,28 @@ static long sys_mprotect(uint64_t addr, size_t len, int prot)
 		{
 			/* An untouched anonymous page faults in with the VMA's new
 			 * protection, so skip the rest of that VMA instead of filling it. */
-			vma_t *m = p->vm->vmas;
-			while (m && !(va >= m->vaddr && va < m->vaddr + m->size)) m = m->next;
+			/* the VMA here, found in the tree under fault_lock and copied out (the
+			 * list was walked from its head, unlocked: a sibling's munmap could
+			 * free what it read, and 20000 mappings made each call 0.1 ms) */
+			uint64_t mf = spin_lock_irq(&p->vm->fault_lock);
+			vma_t *mv = vma_find_locked(p->vm, va);
+			uint64_t m_end = mv ? mv->vaddr + mv->size : 0;
+			uint32_t m_flags = mv ? mv->flags : 0;
+			int m_file = mv && mv->file;
+			spin_unlock_irq(&p->vm->fault_lock, mf);
 			/* nothing there: refuse, or this fills all of an address range with pages */
-			if (!m) { arch_tlb_flush_range(p->vm, addr, addr + len); return -ENOMEM; }
+			if (!mv) { arch_tlb_flush_range(p->vm, addr, addr + len); return -ENOMEM; }
 			if (prot == 0) continue;
 			/* A file's page refaults from the file with the new protection
 			 * (fault_file). A zero page here hid the file's data: LTP mremap06
 			 * read 0 from a page mprotect had made read-only. */
-			if (m->file && !(m->flags & VMA_ANON)) {
-				uint64_t end = m->vaddr + m->size;
+			if (m_file && !(m_flags & VMA_ANON)) {
+				uint64_t end = m_end;
 				va = (end < addr + len ? end : addr + len) - PAGE_SIZE;
 				continue;
 			}
-			if (m && (m->flags & VMA_ANON) && !(m->flags & VMA_SHARED) && (m->flags & VMA_READ)) {
-				uint64_t end = m->vaddr + m->size;
+			if ((m_flags & VMA_ANON) && !(m_flags & VMA_SHARED) && (m_flags & VMA_READ)) {
+				uint64_t end = m_end;
 				for (uint64_t x = va; x < end && x < addr + len; x += PAGE_SIZE) {
 					if ((end - x) > (1UL << 30)) break;   /* huge reservation: assume untouched */
 					mprotect_pte(p, x, vmflags);
@@ -1392,22 +1386,14 @@ static void mm_set_vflag(process_t *p, uint64_t addr, size_t len, uint32_t flag,
 	uint64_t end = (addr + len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
 	addr &= ~(uint64_t)(PAGE_SIZE - 1);
 	uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
-	for (vma_t *v = p->vm->vmas; v; v = v->next) {
+	for (vma_t *v = vma_first_after_locked(p->vm, addr); v && v->vaddr < end; v = v->next) {
 		uint64_t vstart = v->vaddr, vend = v->vaddr + v->size;
-		if (vend <= addr || vstart >= end) continue;
 		uint64_t lo = addr > vstart ? addr : vstart;
 		uint64_t hi = end < vend ? end : vend;
 		uint32_t newf = on ? (v->flags | flag) : (v->flags & ~flag);
 		if (newf == v->flags) continue;
-		if (vstart == lo && vend == hi) {
-			v->flags = newf;
-		} else {
-			uint32_t oldf = v->flags;
-			if (vstart < lo) vma_add_like_locked(p->vm, v, vstart, lo - vstart, oldf);
-			if (hi < vend)   vma_add_like_locked(p->vm, v, hi, vend - hi, oldf);
-			if (v->file) v->pgoff += lo - vstart;
-			v->vaddr = lo; v->size = hi - lo; v->flags = newf;
-		}
+		if (vstart == lo && vend == hi) v->flags = newf;
+		else vma_split_locked(p->vm, v, lo, hi, newf);
 	}
 	vma_merge_locked(p->vm, addr, end);
 	spin_unlock_irq(&p->vm->fault_lock, cf);

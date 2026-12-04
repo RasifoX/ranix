@@ -110,6 +110,60 @@ static long sys_fstat(int fd, linux_stat_t *st);
  * munmap on another CPU can't corrupt it mid-scan. The *_locked helpers assume
  * the caller holds it; the public entry points take it. A thread that lacks a
  * vm only during teardown has no regions to track. */
+/* v, not yet in the space, into its tree and list at v->vaddr. fault_lock held. */
+void vma_link_locked(vm_space_t *vs, vma_t *v)
+{
+	struct avl_node *parent = NULL, *c = vs->vma_tree.node;
+	int dir = 0;
+	while (c) {
+		parent = c;
+		dir = v->vaddr >= avl_entry(c, vma_t, node)->vaddr;
+		c = dir ? c->right : c->left;
+	}
+	avl_link(&vs->vma_tree, &v->node, parent, dir, NULL);
+	struct avl_node *pn = avl_prev(&v->node), *nn = avl_next(&v->node);
+	v->prev = pn ? avl_entry(pn, vma_t, node) : NULL;
+	v->next = nn ? avl_entry(nn, vma_t, node) : NULL;
+	if (v->prev) v->prev->next = v; else vs->vmas = v;
+	if (v->next) v->next->prev = v;
+}
+
+/* v out of its space's tree and list; v->next is then free for vma_gone. */
+void vma_unlink_locked(vm_space_t *vs, vma_t *v)
+{
+	avl_erase(&vs->vma_tree, &v->node, NULL);
+	if (v->prev) v->prev->next = v->next; else vs->vmas = v->next;
+	if (v->next) v->next->prev = v->prev;
+	v->prev = v->next = NULL;
+}
+
+/* The VMA holding addr, or NULL. fault_lock held. */
+vma_t *vma_find_locked(vm_space_t *vs, uint64_t addr)
+{
+	vma_t *v = vma_first_after_locked(vs, addr);
+	return v && v->vaddr <= addr ? v : NULL;
+}
+
+/* The first VMA ending past addr (the one holding it, else the next above it),
+ * or NULL: Linux's find_vma. fault_lock held. */
+vma_t *vma_first_after_locked(vm_space_t *vs, uint64_t addr)
+{
+	vma_t *best = NULL;
+	for (struct avl_node *c = vs->vma_tree.node; c; ) {
+		vma_t *v = avl_entry(c, vma_t, node);
+		if (v->vaddr + v->size > addr) { best = v; c = c->left; }
+		else c = c->right;
+	}
+	return best;
+}
+
+/* Does a VMA overlap [lo, hi)? fault_lock held. */
+static int vma_overlaps_locked(vm_space_t *vs, uint64_t lo, uint64_t hi)
+{
+	vma_t *v = vma_first_after_locked(vs, lo);
+	return v && v->vaddr < hi;
+}
+
 static vma_t *vma_add_locked(vm_space_t *vs, uint64_t vaddr, uint64_t size, uint32_t flags)
 {
 	vma_t *v = kmalloc(sizeof(*v));
@@ -119,8 +173,7 @@ static vma_t *vma_add_locked(vm_space_t *vs, uint64_t vaddr, uint64_t size, uint
 	v->flags = flags;
 	v->file  = NULL;
 	v->pgoff = 0;
-	v->next  = vs->vmas;
-	vs->vmas = v;
+	vma_link_locked(vs, v);
 	vs->map_count++;
 	return v;
 }
@@ -135,6 +188,21 @@ static void vma_add_like_locked(vm_space_t *vs, const vma_t *src, uint64_t vaddr
 	atomic_fetch_add32((volatile uint32_t *)&src->file->refcount, 1);
 	v->file  = src->file;
 	v->pgoff = src->pgoff + (vaddr - src->vaddr);
+}
+
+/* v narrowed to [lo, hi), which lies in it, with flags f; what it leaves on
+ * either side becomes a VMA of its own, like it (mprotect, madvise, mlock). v is
+ * narrowed first: a piece linked while v still started at its old address
+ * would sort after it and break the order. fault_lock held. */
+void vma_split_locked(vm_space_t *vs, vma_t *v, uint64_t lo, uint64_t hi, uint32_t f)
+{
+	uint64_t vstart = v->vaddr, vend = v->vaddr + v->size;
+	uint32_t oldf = v->flags;
+	vma_t old = *v;   /* the pieces take the file and offsets from the old geometry */
+	if (v->file) v->pgoff += lo - vstart;
+	v->vaddr = lo; v->size = hi - lo; v->flags = f;
+	if (vstart < lo) vma_add_like_locked(vs, &old, vstart, lo - vstart, oldf);
+	if (hi < vend)   vma_add_like_locked(vs, &old, hi, vend - hi, oldf);
 }
 
 /* A removed VMA: one with a file waits on vma_gone, as putting the file may
@@ -167,8 +235,10 @@ static void vma_merge_locked(vm_space_t *vs, uint64_t lo, uint64_t hi)
 	for (;;) {
 		vma_t *near[16];
 		int n = 0;
-		for (vma_t *v = vs->vmas; v && n < 16; v = v->next)
-			if (v->vaddr <= hi && v->vaddr + v->size >= lo) near[n++] = v;
+		/* the VMAs touching [lo, hi], edges included: from the one ending at or
+		 * past lo (first_after(lo - 1)) up the address-ordered list */
+		for (vma_t *v = vma_first_after_locked(vs, lo ? lo - 1 : 0); v && n < 16 && v->vaddr <= hi; v = v->next)
+			near[n++] = v;
 		vma_t *a = NULL, *b = NULL;
 		for (int i = 0; i < n && !a; i++)
 			for (int j = 0; j < n; j++)
@@ -178,8 +248,7 @@ static void vma_merge_locked(vm_space_t *vs, uint64_t lo, uint64_t hi)
 				}
 		if (!a) return;
 		a->size += b->size;   /* a takes b's pages: anonymous, nothing else to move */
-		for (vma_t **pp = &vs->vmas; *pp; pp = &(*pp)->next)
-			if (*pp == b) { *pp = b->next; break; }
+		vma_unlink_locked(vs, b);
 		kfree(b);
 		vs->map_count--;
 	}
@@ -214,14 +283,12 @@ static void vma_clip_locked(vm_space_t *vs, uint64_t va, uint64_t len)
 	int changed = 1;
 	while (changed) {
 		changed = 0;
-		vma_t **pp = &vs->vmas;
-		for (vma_t *v = *pp; v; pp = &v->next, v = v->next) {
+		for (vma_t *v = vma_first_after_locked(vs, va); v && v->vaddr < end; v = v->next) {
 			uint64_t vend = v->vaddr + v->size;
-			if (v->vaddr >= end || vend <= va) continue;   /* disjoint */
 			uint64_t lv = v->vaddr, ls = (va > v->vaddr) ? va - v->vaddr : 0;
 			uint64_t rv = end,      rs = (vend > end)    ? vend - end    : 0;
 			uint32_t fl = v->flags;
-			*pp = v->next;
+			vma_unlink_locked(vs, v);
 			if (ls) vma_add_like_locked(vs, v, lv, ls, fl);
 			if (rs) vma_add_like_locked(vs, v, rv, rs, fl);
 			vma_drop_locked(vs, v);
@@ -331,6 +398,7 @@ void vma_free_space(vm_space_t *vs)
 		v = next;
 	}
 	vs->vmas = NULL;
+	vs->vma_tree.node = NULL;
 	vs->map_count = 0;
 	vma_reap(vs);
 }

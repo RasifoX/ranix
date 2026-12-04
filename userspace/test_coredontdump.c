@@ -9,6 +9,7 @@
  * specifiers are expanded: "core.%p.%s" names the file by pid and signal (Ranix
  * wrote it as it stood; madvise08 uses dump-%p). OK. */
 #define _GNU_SOURCE
+#include <stdlib.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -65,11 +66,14 @@ int main(void)
 		char *drop = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 		char *shrd = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
 		if (keep == MAP_FAILED || drop == MAP_FAILED || shrd == MAP_FAILED) _exit(43);
-		/* built at run time: the literal pieces in the binary's own pages (an
-		 * ELF header page may hold them) never read as the whole marker */
-		snprintf(keep, 64, "%s%s", "KEEP-PA", "GE-5e1d");
-		snprintf(drop, 64, "%s%s", "DROP-PA", "GE-5e1d");
-		snprintf(shrd, 64, "%s%s", "SHRD-PA", "GE-5e1d");
+		/* built in place from two pieces: the binary's own pages (an ELF
+		 * header page may hold the literals) never read as the whole marker,
+		 * and no formatting leaves a copy on the stack, which the core holds
+		 * (it did: musl's snprintf, and the shared page's marker turned up
+		 * in the stack's dump) */
+		memcpy(keep, "KEEP-PA", 7); memcpy(keep + 7, "GE-5e1d", 8);
+		memcpy(drop, "DROP-PA", 7); memcpy(drop + 7, "GE-5e1d", 8);
+		memcpy(shrd, "SHRD-PA", 7); memcpy(shrd + 7, "GE-5e1d", 8);
 		if (madvise(drop, 4096, MADV_DONTDUMP)) _exit(44);
 		*(volatile int *)0 = 1;
 		_exit(45);
@@ -88,8 +92,7 @@ int main(void)
 	long n = 0, r;
 	while (n < (long)sizeof buf && (r = read(fd, buf + n, sizeof buf - n)) > 0) n += r;
 	close(fd);
-	unlink(path);
-	rmdir(dir);
+	if (getenv("CDD_KEEP")) printf("core kept: %s\n", path); else { unlink(path); rmdir(dir); }
 	char k[32], d[32], h[32];
 	snprintf(k, sizeof k, "%s%s", "KEEP-PA", "GE-5e1d");
 	snprintf(d, sizeof d, "%s%s", "DROP-PA", "GE-5e1d");

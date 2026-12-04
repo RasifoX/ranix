@@ -274,15 +274,30 @@ static uint64_t core_vma_size(process_t *proc, vma_t *v)
 	return 0;
 }
 
+/* What of v goes in the core, with *acc the bytes already given to VMAs before
+ * it: its dump size while the core stays within CORE_MAX_BYTES, else none.
+ * Every VMA keeps its PT_LOAD (as Linux lists them all); one that would pass
+ * the bound is left out whole and the ones after it still go in. The three
+ * walks below (count, headers, bodies) ask this in the same order, so they
+ * agree. It stopped at the first VMA past the bound: in address order a large
+ * low mapping then left out everything above it, the test's own pages too. */
+static uint64_t core_take(process_t *proc, vma_t *v, uint64_t *acc)
+{
+	uint64_t ds = core_vma_size(proc, v);
+	if (*acc + ds > CORE_MAX_BYTES) return 0;
+	*acc += ds;
+	return ds;
+}
+
 /* One PT_LOAD body per VMA, page by page: zeros where nothing is mapped. */
-static void core_write_memory(int fd, process_t *proc, uint64_t total)
+static void core_write_memory(int fd, process_t *proc)
 {
 	static uint8_t zero[4096];
-	uint64_t written = 0;
-	for (vma_t *v = proc->vm->vmas; v && written < total; v = v->next) {
-		uint64_t ds = core_vma_size(proc, v);
+	uint64_t acc = 0;
+	for (vma_t *v = proc->vm->vmas; v; v = v->next) {
+		if (v->size == 0) continue;
+		uint64_t ds = core_take(proc, v, &acc);
 		if (ds == 0) continue;
-		if (written + ds > total) break;
 		for (uint64_t a = 0; a < ds; a += 4096) {
 			void *uaddr = (void *)(v->vaddr + a);
 			size_t chunk = (ds - a) < 4096 ? (size_t)(ds - a) : 4096;
@@ -291,7 +306,6 @@ static void core_write_memory(int fd, process_t *proc, uint64_t total)
 			else
 				core_write(fd, zero, chunk);
 		}
-		written += ds;
 	}
 }
 
@@ -316,9 +330,8 @@ int coredump(process_t *proc, int sig, arch_context_t *tf)
 	uint64_t total = 0;
 	for (vma_t *v = proc->vm->vmas; v; v = v->next) {
 		if (v->size == 0) continue;
-		uint64_t ds = core_vma_size(proc, v);
-		if (total + ds > CORE_MAX_BYTES) break;
-		total += ds; nv++;
+		core_take(proc, v, &total);
+		nv++;
 	}
 
 	char path[256];
@@ -365,11 +378,11 @@ int coredump(process_t *proc, int sig, arch_context_t *tf)
 	if (core_write(fd, &ph, sizeof(ph))) goto done;
 
 	/* PT_LOAD phdrs */
-	uint64_t off = load_off;
+	uint64_t off = load_off, acc = 0;
 	int left = nv;
 	for (vma_t *v = proc->vm->vmas; v && left; v = v->next) {
 		if (v->size == 0) continue;
-		uint64_t ds = core_vma_size(proc, v);
+		uint64_t ds = core_take(proc, v, &acc);
 		left--;
 		memset(&ph, 0, sizeof(ph));
 		ph.p_type=PT_LOAD; ph.p_offset=off; ph.p_vaddr=v->vaddr; ph.p_paddr=v->vaddr;
@@ -381,7 +394,7 @@ int coredump(process_t *proc, int sig, arch_context_t *tf)
 
 	if (core_write_notes(fd, proc, sig, tf)) goto done;
 
-	core_write_memory(fd, proc, total);
+	core_write_memory(fd, proc);
 
 done:
 	vfs_close(fd);

@@ -396,6 +396,7 @@ typedef struct {
 } fd_table_t;
 
 /* ── VMA (virtual memory area) ───────────────────────────── */
+#include <kernel/lib/avl.h>
 #define VMA_READ   0x1
 #define VMA_WRITE  0x2
 #define VMA_EXEC   0x4
@@ -413,11 +414,20 @@ typedef struct {
 #define VMA_GROWSDOWN  0x8000 /* MAP_GROWSDOWN: a fault just below grows it down, a guard gap from the region under it */
 #define VMA_NOMERGE    0x4000 /* a fork's copy of a private anonymous region: never merged with a new one (Linux: its anon_vma is shared with the parent's) */
 
+/* An address space's VMAs are a list in address order (next, prev) and an AVL
+ * tree by address (node) over the same objects, both changed only by
+ * vma_link_locked / vma_unlink_locked (kernel/syscall.c): walks go by the list,
+ * lookups by the tree, in O(log n). The list was unsorted and every lookup
+ * walked it: a process with 20000 mappings took seconds where Linux takes
+ * milliseconds. A VMA's vaddr may change in place only within the gap its
+ * neighbours leave, so the order holds. */
 typedef struct vma {
     uint64_t    vaddr;
     uint64_t    size;
     uint32_t    flags;
     struct vma *next;
+    struct vma *prev;
+    struct avl_node node;
     /* A file mapping filled lazily (mm/vm.c, fault_file): the file, held by one
      * reference of this VMA, and its byte offset at vaddr. NULL: anonymous, or
      * a mapping whose pages were all put in at mmap time. */

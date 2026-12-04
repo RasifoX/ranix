@@ -319,6 +319,7 @@ static int elf_load_src(vm_space_t *vm, const elf_src_t *src,
 	out->entry     = load_bias + hdr->entry;
 	out->load_end  = load_end;
 	out->load_bias = load_bias;
+	out->load_start = load_start & ~(uint64_t)(PAGE_SIZE - 1);
 	out->phdr_va   = phdr_va;
 	out->phnum     = hdr->phnum;
 	out->phentsize = hdr->phentsize ? hdr->phentsize : (hdr->class == ELF_CLASS64 ? sizeof(elf64_phdr_t) : sizeof(elf32_phdr_t));

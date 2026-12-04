@@ -136,10 +136,9 @@ static int stack_may_grow(process_t *p, uint64_t vaddr)
 	uint64_t lim = p->rlim_set ? p->rlim_cur[RLIMIT_STACK] : RLIMIT_STACK_DEFAULT;
 	if (vaddr >= USER_STACK_TOP || (lim < USER_STACK_TOP && vaddr < USER_STACK_TOP - lim)) return 0;
 	uint64_t lo = vaddr > STACK_GUARD_GAP ? vaddr - STACK_GUARD_GAP : 0;
-	for (vma_t *v = p->vm->vmas; v; v = v->next) {
-		if (v->vaddr >= USER_STACK_TOP - MAX_STACK_SIZE) continue;   /* the stack's own */
-		if (v->vaddr < vaddr + PAGE_SIZE && v->vaddr + v->size > lo) return 0;
-	}
+	/* any region in [lo, vaddr + PAGE_SIZE) other than the stack's own */
+	for (vma_t *v = vma_first_after_locked(p->vm, lo); v && v->vaddr < vaddr + PAGE_SIZE; v = v->next)
+		if (v->vaddr < USER_STACK_TOP - MAX_STACK_SIZE) return 0;
 	return 1;
 }
 
@@ -150,17 +149,11 @@ static int stack_may_grow(process_t *p, uint64_t vaddr)
  * stack mapped MAP_GROWSDOWN (LTP mmap18) faulted with SIGSEGV. */
 static vma_t *growsdown_expand(process_t *p, uint64_t vaddr)
 {
-	vma_t *g = NULL;
-	uint64_t below = 0;   /* the end of the highest region under vaddr */
-	for (vma_t *v = p->vm->vmas; v; v = v->next) {
-		uint64_t end = v->vaddr + v->size;
-		if (vaddr >= v->vaddr && vaddr < end) return NULL;   /* in a region: not ours to grow */
-		if (v->vaddr > vaddr && (v->flags & VMA_GROWSDOWN) && (!g || v->vaddr < g->vaddr)) g = v;
-		if (end <= vaddr && end > below) below = end;
-	}
-	if (!g) return NULL;
-	for (vma_t *v = p->vm->vmas; v; v = v->next)   /* nothing between vaddr and g */
-		if (v != g && v->vaddr > vaddr && v->vaddr < g->vaddr) return NULL;
+	/* the first region above vaddr, which must be the one to grow; the one
+	 * before it in the list is the highest under vaddr */
+	vma_t *g = vma_first_after_locked(p->vm, vaddr);
+	if (!g || g->vaddr <= vaddr || !(g->flags & VMA_GROWSDOWN)) return NULL;   /* in a region, or none to grow */
+	uint64_t below = g->prev ? g->prev->vaddr + g->prev->size : 0;
 	if (below && vaddr - below < STACK_GUARD_GAP) return NULL;
 	uint64_t lim = p->rlim_set ? p->rlim_cur[RLIMIT_STACK] : RLIMIT_STACK_DEFAULT;
 	if (g->vaddr + g->size - vaddr > lim) return NULL;
@@ -178,14 +171,12 @@ static inline int fault_not_present(process_t *p, uint64_t vaddr, int may_kill)
 	    stack_may_grow(p, vaddr)) {
 		mf = VM_USER | VM_READ | VM_WRITE;
 	} else {
-		for (vma_t *v = p->vm->vmas; v; v = v->next) {
-			if (vaddr < v->vaddr || vaddr >= v->vaddr + v->size) continue;
-			if (!(v->flags & VMA_ANON) || !vma_mappable(v)) break;
+		vma_t *v = vma_find_locked(p->vm, vaddr);
+		if (v && (v->flags & VMA_ANON) && vma_mappable(v)) {
 			mf = VM_USER | VM_READ;
 			if (v->flags & VMA_WRITE) mf |= VM_WRITE;
 			if (v->flags & VMA_EXEC)  mf |= VM_EXEC;
 			anon = !(v->flags & VMA_SHARED);
-			break;
 		}
 		if (!mf) {
 			vma_t *g = growsdown_expand(p, vaddr);
@@ -278,8 +269,8 @@ void vm_fault_quiet(int on) { fault_quiet = on; }
 static int fault_swapped(process_t *p, uint64_t vaddr, uint64_t e, int is_write, uint64_t lf, int may_sleep)
 {
 	int readable = may_sleep;
-	for (vma_t *v = p->vm->vmas; v; v = v->next)
-		if (vaddr >= v->vaddr && vaddr < v->vaddr + v->size) { readable &= vma_mappable(v); break; }
+	vma_t *v = vma_find_locked(p->vm, vaddr);
+	if (v) readable &= vma_mappable(v);
 	spin_unlock_irq(&p->vm->fault_lock, lf);
 	if (!readable) return -1;
 	int r = swap_fault(p->vm, vaddr, e, is_write);
@@ -292,9 +283,8 @@ static int fault_swapped(process_t *p, uint64_t vaddr, uint64_t e, int is_write,
 /* The lazily filled file VMA covering vaddr, else NULL (fault_lock held). */
 static vma_t *file_vma_at(vm_space_t *vs, uint64_t vaddr)
 {
-	for (vma_t *v = vs->vmas; v; v = v->next)
-		if (vaddr >= v->vaddr && vaddr < v->vaddr + v->size) return v->file ? v : NULL;
-	return NULL;
+	vma_t *v = vma_find_locked(vs, vaddr);
+	return v && v->file ? v : NULL;
 }
 
 /* A fresh page holding the file's bytes at off (zeros past its end): a private
@@ -453,22 +443,20 @@ static int fault_resolve(process_t *p, uint64_t vaddr, int is_write, int may_kil
 	 * fall through to the COW path below. */
 	uint32_t cow_exec = 0;   /* preserve executability across the COW remap */
 	int in_vma = 0;
-	for (vma_t *v = p->vm->vmas; v; v = v->next) {
-		if (vaddr >= v->vaddr && vaddr < v->vaddr + v->size) {
-			if (v->flags & VMA_EXEC) cow_exec = VM_EXEC;
-			if (v->flags & VMA_HUGE_1G) {
-				ret = fault_huge_1g(p, v, vaddr, paddr);
-				goto out;
-			}
-			if (v->flags & VMA_SHARED) {
-				if (!(v->flags & VMA_WRITE)) goto out;   /* read-only shared: real protection fault */
-				ret = vm_map(p->vm, vaddr, paddr, VM_USER | VM_READ | VM_WRITE | cow_exec);
-				goto out;
-			}
-			if (!(v->flags & VMA_WRITE)) goto out;
-			in_vma = 1;
-			break;
+	vma_t *v = vma_find_locked(p->vm, vaddr);
+	if (v) {
+		if (v->flags & VMA_EXEC) cow_exec = VM_EXEC;
+		if (v->flags & VMA_HUGE_1G) {
+			ret = fault_huge_1g(p, v, vaddr, paddr);
+			goto out;
 		}
+		if (v->flags & VMA_SHARED) {
+			if (!(v->flags & VMA_WRITE)) goto out;   /* read-only shared: real protection fault */
+			ret = vm_map(p->vm, vaddr, paddr, VM_USER | VM_READ | VM_WRITE | cow_exec);
+			goto out;
+		}
+		if (!(v->flags & VMA_WRITE)) goto out;
+		in_vma = 1;
 	}
 
 	/* Permission fault on a mapped page — COW */

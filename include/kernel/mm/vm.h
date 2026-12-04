@@ -7,6 +7,7 @@
 
 #include <uapi/types.h>
 #include <kernel/sync.h>
+#include <kernel/lib/avl.h>
 #include <asm/mmu.h>   /* the user layout (HUGE1G window, VA end) is per arch */
 
 #define VM_READ   (1 << 0)
@@ -37,7 +38,8 @@ typedef struct {
 	uint32_t   refcount;   /* number of processes/threads sharing this space */
 	uint32_t   asid;       /* aarch64 TLB tag (1..255; 0 = flush-on-switch); unused on x86 */
 	spinlock_t fault_lock; /* serializes fault resolution + the cursors below among shared threads */
-	struct vma *vmas;      /* mapped-region list; shared by all threads of this space */
+	struct vma *vmas;      /* mapped regions in address order; shared by all threads of this space */
+	struct avl_root vma_tree; /* the same regions by address (vma_find_locked) */
 	struct vma *vma_gone;  /* removed file VMAs whose file is put after fault_lock is dropped */
 	uint32_t   map_count;  /* VMAs in the list (under fault_lock): vm.max_map_count's count */
 	uint64_t   mmap_next;  /* bump cursor for anon/file mmap placement (shared by all threads) */
@@ -153,6 +155,17 @@ uint64_t  arch_pte_page(uint64_t e);
 #define MMAP_MIN_ADDR 65536UL
 /* vm.max_map_count: the most VMAs a space may hold (mmap, and a split by munmap
  * or mprotect, is ENOMEM past it) */
+/* the space's VMAs (kernel/syscall.c), fault_lock held: link and unlink keep
+ * the address-ordered list and the tree together; find gives the VMA holding
+ * addr, first_after the first ending past it (Linux find_vma); split narrows
+ * v to [lo, hi) with flags f and links the pieces left beside it. */
+struct vma;
+void        vma_link_locked(vm_space_t *vs, struct vma *v);
+void        vma_unlink_locked(vm_space_t *vs, struct vma *v);
+struct vma *vma_find_locked(vm_space_t *vs, uint64_t addr);
+struct vma *vma_first_after_locked(vm_space_t *vs, uint64_t addr);
+void        vma_split_locked(vm_space_t *vs, struct vma *v, uint64_t lo, uint64_t hi, uint32_t f);
+
 extern int vm_max_map_count;
 void vma_free_space(vm_space_t *vs);
 

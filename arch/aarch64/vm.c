@@ -115,6 +115,7 @@ vm_space_t *vm_create(void)
 	memset(vs, 0, sizeof(*vs));
 	vs->root = NULL;
 	vs->vmas = NULL;
+	vs->vma_tree.node = NULL;
 	vs->vma_gone = NULL;
 	vs->rss_hiwater = 0;
 	vs->mem_cg = NULL;
@@ -613,6 +614,7 @@ vm_space_t *vm_copy(vm_space_t *vs)
 	memset(new_vs, 0, sizeof(*new_vs));
 	new_vs->root = NULL;
 	new_vs->vmas = NULL;
+	new_vs->vma_tree.node = NULL;
 	new_vs->vma_gone = NULL;
 	new_vs->rss_hiwater = 0;
 	new_vs->mem_cg = NULL;
