@@ -363,6 +363,7 @@ static int ovl_setattr(vfs_inode_t *in, const vfs_iattr_t *a)
 {
 	ovl_inode_t *oi = in->priv;
 	vfs_iattr_apply(in, a);
+	if (!oi->upper && a->valid == ATTR_ATIME) return 0;   /* a read's atime does not copy up, as Linux's ovl_update_time */
 	if (!oi->upper) {
 		int r = S_ISDIR(in->mode) ? dir_copy_up(oi) : S_ISREG(in->mode) ? copy_up_file(oi) : 0;
 		if (r) return -ENOSPC;

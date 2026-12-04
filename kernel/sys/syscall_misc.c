@@ -72,6 +72,16 @@ __attribute__((weak)) long arch_statfs_out(void *ubuf, unsigned long want, const
 	return copy_to_user(ubuf, st, sizeof(*st)) ? -EFAULT : 0;
 }
 
+/* f_flags, as Linux's calculate_f_flags: ST_VALID and the mount's flags as ST_*
+ * (Ranix left it 0: statvfs never said read-only; LTP mount03) */
+static long statfs_flags(unsigned long m)
+{
+	long r = 0x20 /* ST_VALID */ | (long)(m & (MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOATIME | MS_NODIRATIME));
+	if (!(m & (MS_NOATIME | MS_STRICTATIME))) r |= 0x1000;   /* ST_RELATIME */
+	if (m & MS_NOSYMFOLLOW) r |= 0x2000;   /* ST_NOSYMFOLLOW */
+	return r;
+}
+
 static long sys_statfs(const char *path, unsigned long want, void *buf)
 {
 	if (!buf) return -EFAULT;
@@ -88,6 +98,7 @@ static long sys_statfs(const char *path, unsigned long want, void *buf)
 	vfs_statfs_t vs;
 	if (vfs_statfs_path(kp, &vs) == 0) apply_fs_statfs(&st, &vs);
 	if (task_current()->walk_denied) return -ENOENT;
+	st.f_flags = statfs_flags(vfs_path_mnt_flags(kp));
 	return arch_statfs_out(buf, want, &st);
 }
 
@@ -104,6 +115,7 @@ static long sys_fstatfs(int fd, unsigned long want, void *buf)
 		vfs_statfs_t vs;
 		if (vfs_statfs_inode(f->inode, &vs) == 0) apply_fs_statfs(&st, &vs);
 	}
+	st.f_flags = statfs_flags(f->mnt_flags);
 	fput(f);
 	return arch_statfs_out(buf, want, &st);
 }
@@ -935,7 +947,7 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 	}
 
 	if (flags & MS_REMOUNT)
-		return vfs_remount(ktarget, flags) == 0 ? 0 : -22;
+		return vfs_remount(ktarget, flags) == 0 ? 0 : -22;   /* the atime flags are kept unless given */
 
 	/* mount --bind DIR TARGET: the same tree seen at a second place, as chroots and
 	 * containers build their /dev, /home and sockets. Submounts are not carried
@@ -949,12 +961,12 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 		if (!mp || !mp->inode || vfs_dentry_is_volatile(mp)) return -ENOENT;
 		if (!S_ISDIR(src->inode->mode)) return -EINVAL;
 		if (!S_ISDIR(mp->inode->mode)) return -ENOTDIR;
-		unsigned long bf = flags & (MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC);
+		unsigned long bf = mnt_flags_of(flags);
 		return vfs_bind(current_mnt_ns(), mp, src, ktarget, bf);
 	}
 
 	if (strncpy_from_user(kfstype, fstype, sizeof(kfstype)) < 0) return -EFAULT;
-	unsigned long mflags = flags & (MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC);
+	unsigned long mflags = mnt_flags_of(flags);
 
 	/* sysfs/cgroup/devtmpfs etc. → accept silently */
 	const char *fsname = kfstype;

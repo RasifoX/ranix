@@ -552,6 +552,7 @@ static long sys_getdents64(int fd, void *buf, size_t bufsize)
 
 	f->pos = (off_t)idx;
 	if (total > 0 && copy_to_user(buf, kbuf, offset) != 0) total = -14;
+	if (total >= 0) vfs_file_accessed(f);   /* as Linux's iterate_dir */
 	kfree(kbuf);
 	fput(f);
 	return total;

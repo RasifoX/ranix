@@ -103,6 +103,20 @@
 #define MS_NODEV   0x0004
 #define MS_NOEXEC  0x0008
 #define MS_REMOUNT 0x0020
+#define MS_NOSYMFOLLOW 0x0100   /* a symlink on it is not followed: ELOOP */
+#define MS_NOATIME     0x0400
+#define MS_NODIRATIME  0x0800
+#define MS_RELATIME    (1UL << 21)
+#define MS_STRICTATIME (1UL << 24)
+#define MS_ATIME_MASK  (MS_NOATIME | MS_NODIRATIME | MS_RELATIME | MS_STRICTATIME)
+/* what a mount keeps of mount(2)'s flags, as Linux's mnt_flags: relatime
+ * unless noatime or strictatime is asked for (a mount made inside the kernel,
+ * with neither, is relatime too: see vfs_file_accessed) */
+#define MS_KEPT (MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOSYMFOLLOW | MS_NOATIME | MS_NODIRATIME | MS_STRICTATIME)
+static inline unsigned long mnt_flags_of(unsigned long flags)
+{
+	return (flags & MS_KEPT) | ((flags & (MS_NOATIME | MS_STRICTATIME)) ? 0 : MS_RELATIME);
+}
 #define MS_SILENT  0x8000
 #define MS_REC     0x4000
 #define MS_UNBINDABLE (1UL << 17)
@@ -415,6 +429,7 @@ void       vfs_init(void);
 int        vfs_mount(const char *path, const char *fstype, void *data);
 int        vfs_mount_flags(const char *path, const char *fstype, void *data, unsigned long flags);
 int        vfs_remount(const char *path, unsigned long flags);
+void vfs_file_accessed(struct vfs_file *f);   /* a read moves its atime (relatime etc.) */
 unsigned long vfs_path_mnt_flags(const char *path);   /* MS_* of the mount covering path */
 unsigned long vfs_parent_mnt_flags(const char *path);   /* the mount holding path's last name */
 const char *vfs_fstype_name(int idx);

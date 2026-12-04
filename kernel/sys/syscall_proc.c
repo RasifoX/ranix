@@ -2570,10 +2570,9 @@ static long do_execve(char *kpath, char * const argv[], char * const envp[])
 	/* read file from VFS */
 	vfs_stat_t st = {0};
 	if (vfs_stat(kpath, &st) != 0) { EXEC_STAGE_FREE(); return -ENOENT; }
-	if (st.size == 0)              { EXEC_STAGE_FREE(); return -ENOEXEC; } /* ENOEXEC */
-
-	unsigned long mnt_flags = vfs_path_mnt_flags(kpath);
+	unsigned long mnt_flags = vfs_path_mnt_flags(kpath);   /* noexec first, as do_open_execat (LTP mount03) */
 	if (mnt_flags & MS_NOEXEC) { EXEC_STAGE_FREE(); return -EACCES; } /* EACCES */
+	if (st.size == 0)              { EXEC_STAGE_FREE(); return -ENOEXEC; } /* ENOEXEC */
 
 	/* AT_SECURE/env-scrub kick in only on an id change */
 	uid_t new_euid;

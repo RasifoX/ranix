@@ -1435,6 +1435,11 @@ static int walk_symlink(walk_t *w, vfs_dentry_t *child, char *work, const char *
 		walk_fail(ELOOP);
 		return -1;
 	}
+	if (dentry_mnt_flags(w->d) & MS_NOSYMFOLLOW) {   /* a link on a nosymfollow mount (LTP mount07) */
+		spin_unlock_irq(&vfs_lock, w->f);
+		walk_fail(ELOOP);
+		return -1;
+	}
 	if (!child->inode->iops || !child->inode->iops->readlink) {
 		spin_unlock_irq(&vfs_lock, w->f);
 		return -1;
@@ -2374,7 +2379,10 @@ int vfs_remount(const char *path, unsigned long flags)
 	if (!path || path[0] != '/') return -EINVAL;
 	uint64_t f = spin_lock_irq(&vfs_lock);
 	vfs_mount_t *m = mount_for_path(path);
-	if (m) m->flags = (flags & ~MS_REMOUNT) | (m->ro_lock ? MS_RDONLY : 0);
+	/* as Linux do_remount: what the mount keeps of the flags, the atime ones
+	 * left as they were when none is given */
+	if (m) m->flags = (flags & MS_ATIME_MASK ? mnt_flags_of(flags) : (flags & MS_KEPT & ~MS_ATIME_MASK) | (m->flags & MS_ATIME_MASK))
+	                | (m->ro_lock ? MS_RDONLY : 0);
 	spin_unlock_irq(&vfs_lock, f);
 	return m ? 0 : -22;
 }
@@ -3616,6 +3624,33 @@ int vfs_close(int fd)
 	return 0;
 }
 
+/* A read moves the file's atime, as Linux's touch_atime: never on a noatime or
+ * read-only mount or for O_NOATIME, not for a directory on a nodiratime one;
+ * on strictatime at every read, else (relatime, the default) only when the
+ * atime is not past the mtime or ctime, or is a day old. Ranix never moved it
+ * (LTP mount03: a read under relatime left it). Regular files and directories. */
+static int ts_ge(int64_t s1, uint32_t n1, int64_t s2, uint32_t n2) { return s1 > s2 || (s1 == s2 && n1 >= n2); }
+void vfs_file_accessed(vfs_file_t *f)
+{
+	vfs_inode_t *in = f ? f->inode : NULL;
+	unsigned long m = f ? f->mnt_flags : 0;
+	if (!in || (f->flags & O_NOATIME) || (m & (MS_NOATIME | MS_RDONLY))) return;
+	if (!S_ISREG(in->mode) && !S_ISDIR(in->mode)) return;
+	if (S_ISDIR(in->mode) && (m & MS_NODIRATIME)) return;
+	int64_t s, ns;
+	ranix_walltime(&s, &ns);
+	if (!(m & MS_STRICTATIME) && !ts_ge(in->mtime, in->mtime_nsec, in->atime, in->atime_nsec) &&
+	    !ts_ge(in->ctime, in->ctime_nsec, in->atime, in->atime_nsec) && s - in->atime < 24 * 3600)
+		return;
+	if (in->atime == s && in->atime_nsec == (uint32_t)ns) return;
+	vfs_iattr_t a;
+	memset(&a, 0, sizeof a);
+	a.valid = ATTR_ATIME;
+	a.atime = s;
+	a.atime_nsec = (uint32_t)ns;
+	vfs_inode_setattr(in, &a);
+}
+
 ssize_t vfs_read(int fd, void *buf, size_t len)
 {
 	process_t  *p = task_current();
@@ -3633,6 +3668,7 @@ ssize_t vfs_read(int fd, void *buf, size_t len)
 		r = (f->inode->fops && f->inode->fops->read)
 		  ? f->inode->fops->read(f, buf, len) : -22; /* EINVAL */
 	if (r > 0) notify_file(f, IN_ACCESS);
+	if (r >= 0 && len) vfs_file_accessed(f);   /* also a read at the end, as filemap_read (LTP mount03) */
 	fput(f);
 	return r;
 }
@@ -3750,6 +3786,7 @@ static ssize_t vfs_pio(int fd, void *buf, size_t len, off_t off, int write)
 		if (!r) r = write ? f->inode->fops->write(&c, buf, len) : f->inode->fops->read(&c, buf, len);
 	}
 	if (r > 0) notify_file(f, write ? IN_MODIFY : IN_ACCESS);
+	if (r >= 0 && len && !write) vfs_file_accessed(f);
 	fput(f);
 	return r;
 }
