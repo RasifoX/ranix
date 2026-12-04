@@ -855,6 +855,7 @@ static int fill_proc_limits(char *buf, size_t sz, int pid);
 #define PROC_F_SYS_MMAP_MIN       62
 #define PROC_F_SYS_SUID_DUMPABLE  63
 #define PROC_F_P_ENVIRON          64
+#define PROC_F_P_PAGEMAP          65
 #define PROC_F_SYSVIPC_SHM        58   /* 58..60: /proc/sysvipc/{shm,sem,msg} */
 #define PROC_F_SYSVIPC_MSG        60
 static const char *const ipc_limit_names[] = { "shmmax", "shmmni", "shmall", "msgmax", "msgmnb", "msgmni" };
@@ -990,6 +991,7 @@ static const struct {
 	{ "limits",          PROC_F_P_LIMITS },
 	{ "oom_score", PROC_F_P_OOMSCORE },
 	{ "environ",   PROC_F_P_ENVIRON },     /* listed; the lookup makes its own inode */
+	{ "pagemap",   PROC_F_P_PAGEMAP },     /* listed; the lookup makes its own inode */
 };
 #define PID_FILES_N ((int)(sizeof(pid_files) / sizeof(pid_files[0])))
 
@@ -1878,6 +1880,110 @@ static vfs_inode_t *procfs_environ_inode(int pid)
 	memset(pr, 0, sizeof(*pr));
 	pr->pid = pid;
 	pr->type = PROC_F_P_ENVIRON;
+	in->priv = pr;
+	return in;
+}
+
+/* /proc/<pid>/pagemap: one 64-bit entry for each page of the task's address
+ * space, at offset (address / PAGE_SIZE) * 8, as Linux lays it out
+ * (Documentation/admin-guide/mm/pagemap.rst): bit 63 present, 62 on swap,
+ * 61 a file's or a shared page, 56 mapped only here; bits 0-54 the frame
+ * number, or for a swapped page the area (bits 0-4) and slot (5-54). Frame
+ * and slot are shown only to an opener with CAP_SYS_ADMIN (Linux 4.2: they
+ * locate memory for Rowhammer), else 0. Soft-dirty (bit 55) is not tracked. */
+#define PM_PRESENT   (1ULL << 63)
+#define PM_SWAP      (1ULL << 62)
+#define PM_FILE      (1ULL << 61)
+#define PM_EXCLUSIVE (1ULL << 56)
+#define PM_FRAME     ((1ULL << 55) - 1)
+
+/* the entry for va (vm->fault_lock held), v the VMA there or NULL */
+static uint64_t pagemap_entry(vm_space_t *vm, const vma_t *v, uint64_t va, int show_pfn)
+{
+	if (!v) return 0;
+	uint64_t pa = arch_vm_get_paddr(vm->root, va);
+	if (pa) {
+		uint64_t e = PM_PRESENT;
+		if (show_pfn) e |= (pa >> 12) & PM_FRAME;
+		if ((v->file && !(v->flags & VMA_ANON)) || (v->flags & VMA_SHARED)) e |= PM_FILE;
+		page_t *pg = paddr_to_page(pa & ~(uint64_t)(PAGE_SIZE - 1));
+		if (pg && pg->refcount == 1) e |= PM_EXCLUSIVE;
+		return e;
+	}
+	uint64_t *pte = arch_pte_find(vm, va);
+	if (pte && swp_pte_is(*pte)) {
+		uint64_t e = PM_SWAP;
+		if (show_pfn) e |= (swp_area(*pte) | (swp_slot(*pte) << 5)) & PM_FRAME;
+		return e;
+	}
+	return 0;
+}
+
+static ssize_t procfs_pagemap_read(vfs_file_t *f, void *ubuf, size_t len)
+{
+	procfs_inode_priv_t *pr = (procfs_inode_priv_t *)f->inode->priv;
+	/* whole entries only (Linux pagemap_read) */
+	if (f->pos < 0 || (f->pos & 7) || (len & 7)) return -EINVAL;
+	if (!proc_may_access(pr->pid)) return -EPERM;
+	int show_pfn = f->priv != NULL;   /* decided at open, by the opener */
+	/* the page index first: the address of a far offset overflows 64 bits */
+	if ((uint64_t)f->pos / 8 >= ARCH_USER_VA_END / PAGE_SIZE) return 0;
+	uint64_t va = ((uint64_t)f->pos / 8) * PAGE_SIZE;
+	uint64_t pages = (ARCH_USER_VA_END - va) / PAGE_SIZE;
+	if (len / 8 < pages) pages = len / 8;
+	vm_space_t *vm = proc_get_vm(pr->pid);   /* pinned; vm_destroy to release */
+	if (!vm) return 0;   /* exited, or a kernel thread: no pages */
+	uint64_t ent[64];
+	size_t done = 0;
+	while (pages) {
+		unsigned n = pages < 64 ? (unsigned)pages : 64;
+		/* under fault_lock, a chunk at a time: the tree finds each page's VMA,
+		 * so a read across a hole does not walk page tables */
+		uint64_t lf = spin_lock_irq(&vm->fault_lock);
+		vma_t *v = vma_first_after_locked(vm, va);
+		for (unsigned i = 0; i < n; i++) {
+			uint64_t a = va + (uint64_t)i * PAGE_SIZE;
+			while (v && v->vaddr + v->size <= a) v = v->next;
+			ent[i] = pagemap_entry(vm, v && v->vaddr <= a ? v : NULL, a, show_pfn);
+		}
+		spin_unlock_irq(&vm->fault_lock, lf);
+		if (copy_to_user((char *)ubuf + done, ent, (size_t)n * 8) != 0) {
+			vm_destroy(vm);
+			return done ? (ssize_t)done : -EFAULT;
+		}
+		done += (size_t)n * 8;
+		va += (uint64_t)n * PAGE_SIZE;
+		pages -= n;
+	}
+	vm_destroy(vm);
+	f->pos += (off_t)done;
+	return (ssize_t)done;
+}
+
+static int procfs_pagemap_open(vfs_inode_t *in, vfs_file_t *f, int flags)
+{
+	int r = procfs_mem_open(in, f, flags);
+	if (r) return r;
+	f->priv = capable_task(task_current(), CAP_SYS_ADMIN) ? (void *)1 : NULL;
+	return 0;
+}
+
+static vfs_fops_t procfs_pagemap_fops = { .open = procfs_pagemap_open, .read = procfs_pagemap_read };
+
+static vfs_inode_t *procfs_pagemap_inode(int pid)
+{
+	vfs_inode_t *in = kmalloc(sizeof(*in));
+	if (!in) return NULL;
+	memset(in, 0, sizeof(*in));
+	in->ino = proc_file_ino(pid, PROC_F_P_PAGEMAP);
+	in->mode = S_IFREG | 0400;
+	in->nlink = 1; in->refcount = 1;
+	in->fops = &procfs_pagemap_fops;
+	procfs_inode_priv_t *pr = kmalloc(sizeof(*pr));
+	if (!pr) { kfree(in); return NULL; }
+	memset(pr, 0, sizeof(*pr));
+	pr->pid = pid;
+	pr->type = PROC_F_P_PAGEMAP;
 	in->priv = pr;
 	return in;
 }
@@ -3169,6 +3275,8 @@ static vfs_inode_t *procfs_piddir_entry(int pid, const char *name, int thread)
 		return procfs_mem_inode(pid);
 	if (strcmp(name, "environ") == 0)
 		return procfs_environ_inode(pid);
+	if (strcmp(name, "pagemap") == 0)
+		return procfs_pagemap_inode(pid);
 	if (strcmp(name, "asess") == 0) {
 		process_t *t = pid ? proc_get((pid_t)pid) : task_current();
 		uint64_t id = t ? asess_id_of(t) : 0;

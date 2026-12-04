@@ -41,6 +41,7 @@ check "c-msmove"            "OK"                 "$(timeout 30 /bin/test_msmove 
 check "c-remapfp"           "OK"                 "$(timeout 30 /bin/test_remapfp 2>&1 | tail -1)"
 check "c-processvm"         "OK"                 "$(timeout 30 /bin/test_processvm 2>&1 | tail -1)"
 check "c-vmascale"          "OK"                 "$(timeout 60 /bin/test_vmascale 2>&1 | tail -1)"
+check "c-pagemap"           "OK"                 "$(timeout 30 /bin/test_pagemap 2>&1 | tail -1)"
 check "echo-basic"     "hello"         "$(echo hello)"
 check "echo-n"         "ab"            "$(echo -n a; echo -n b)"
 check "printf-str"     "hello world"   "$(printf '%s %s' hello world)"
