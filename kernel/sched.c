@@ -1138,8 +1138,9 @@ static inline void sched_retire_dead(process_t *prev, cpu_context_t *cpu)
 		prev->kstack = NULL;
 		prev->state  = PROC_ZOMBIE;
 		if (prev->pid != prev->tgid && !prev->tracer) dead_threads++;
-		if (prev->autoreap && prev->ppid > 0 && (int)prev->ppid < proc_cnt && proctab[prev->ppid])
-			proctab[prev->ppid]->autoreap_zombies++;   /* the parent frees it (proc_reap_auto) */
+		if (prev->autoreap && prev->ppid > 0 && (int)prev->ppid < proc_cnt && proctab[prev->ppid] &&
+		    proctab[prev->ppid]->sighand)
+			proctab[prev->ppid]->sighand->autoreap_zombies++;   /* the parent frees it (proc_reap_auto) */
 		if ((prev->pid == prev->tgid || prev->tracer) && prev->ppid > 0 && (int)prev->ppid < proc_cnt) {
 			process_t *pp = proctab[prev->ppid];
 			if (pp && pp->state == PROC_SLEEPING) {

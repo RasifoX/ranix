@@ -951,7 +951,13 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 	}
 
 	if (flags & MS_REMOUNT)
-		return vfs_remount(ktarget, flags) == 0 ? 0 : -22;   /* the atime flags are kept unless given */
+		return vfs_remount(ktarget, flags) == 0 ? 0 : -22;
+
+	if (flags & 0x2000 /* MS_MOVE */) {
+		int sr = resolve_path(ksrc, AT_FDCWD, source);
+		if (sr) return sr;
+		return vfs_move_mount(ksrc, ktarget);
+	}   /* the atime flags are kept unless given */
 
 	/* mount --bind DIR TARGET: the same tree seen at a second place, as chroots and
 	 * containers build their /dev, /home and sockets. Submounts are not carried

@@ -2320,7 +2320,11 @@ static void exec_reset_signals(process_t *p)
 	memset(p->hwbp, 0, sizeof p->hwbp);   /* and its breakpoints, as Linux flush_ptrace_hw_breakpoint */
 	if (p->sighand->refcount > 1) {
 		sighand_t *priv = sighand_alloc(p->sighand);
-		if (priv) { sighand_put(p->sighand); p->sighand = priv; }
+		if (priv) {
+			priv->autoreap_zombies = p->sighand->autoreap_zombies;   /* its children still to free */
+			sighand_put(p->sighand);
+			p->sighand = priv;
+		}
 	}
 	for (int i = 0; i < NSIG; i++) {
 		if (p->sighand->actions[i].sa_handler != (void (*)(int))1 /* SIG_IGN */)

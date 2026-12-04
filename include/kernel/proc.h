@@ -58,6 +58,9 @@ typedef struct {
 typedef struct sighand {
 	sigaction_t actions[NSIG];
 	int         refcount;
+	int         autoreap_zombies;   /* children the process ignored, gone to zombie: it
+	                                 * frees them (proc_reap_auto). Here, not on the leader's
+	                                 * PCB, so a thread reads it without the pid table. */
 } sighand_t;
 
 sighand_t *sighand_alloc(sighand_t *copy_from);   /* refcount 1; NULL src → zeroed */
@@ -260,7 +263,6 @@ typedef struct process {
 	int             reaped;        /* 1 if waitpid has already returned this child */
 	uint8_t         autoreap;      /* its parent ignores SIGCHLD (SIG_IGN, SA_NOCLDWAIT): no
 	                                * wait sees it, the parent frees it (proc_reap_auto) */
-	int             autoreap_zombies;   /* such children of this process gone to zombie */
 
 	/* ── arch TLS base (FS_BASE on x86_64, TPIDR_EL0 on AArch64) ── */
 	uint64_t        tls_base;
@@ -567,7 +569,7 @@ process_t *proc_other_threads_locked(process_t *p, int (*fn)(process_t *t, void 
 void       proc_wait(pid_t pid);
 int        proc_root_under(const void *top);
 void       proc_reap(process_t *child);
-void       proc_reap_auto(process_t *leader);   /* its ignored children, gone to zombie */
+void       proc_reap_auto(process_t *p);   /* its process's ignored children, gone to zombie */
 void       proc_wake_waiters(pid_t tgid);
 void       proc_wake_frozen(void);
 void       proc_wake_tracer(process_t *p);

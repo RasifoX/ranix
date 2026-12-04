@@ -2059,6 +2059,52 @@ int vfs_bind(mnt_namespace_t *ns, vfs_dentry_t *mp, vfs_dentry_t *dir, const cha
 	return 0;
 }
 
+/* mount(MS_MOVE): the mount whose root src names goes to target, its mounts
+ * below with it (their paths renamed). Linux's do_move_mount without peer
+ * groups: src must be a mount point, not the root (EINVAL), and target not
+ * inside the tree being moved (ELOOP). Ranix took MS_MOVE and did nothing (LTP mount06). */
+int vfs_move_mount(const char *src, const char *target)
+{
+	vfs_dentry_t *root = vfs_dentry_resolve(src);
+	vfs_dentry_t *mp = vfs_dentry_resolve(target);
+	if (!root || !mp || !mp->inode) return -ENOENT;
+	if (!S_ISDIR(mp->inode->mode)) return -ENOTDIR;
+	mnt_namespace_t *ns = current_mnt_ns();
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	vfs_mount_t *prev = NULL, *m = ns->mounts;
+	while (m && !(m->root == root && m->mountpoint)) { prev = m; m = m->next; }
+	int bad = m ? 0 : -EINVAL;
+	for (vfs_dentry_t *d = mp; d && !bad; d = d->parent)
+		if (d == root) bad = -ELOOP;   /* into its own tree */
+	if (bad) { spin_unlock_irq(&vfs_lock, f); return bad; }
+	char old[256];
+	size_t ol = strlen(m->mnt_path);
+	memcpy(old, m->mnt_path, ol + 1);
+	size_t tl = strlen(target);
+	for (vfs_mount_t *n = ns->mounts; n; n = n->next) {   /* the mounts below go with it */
+		if (n == m || strncmp(n->mnt_path, old, ol) != 0 || n->mnt_path[ol] != '/') continue;
+		size_t rest = strlen(n->mnt_path + ol);
+		if (tl + rest >= sizeof n->mnt_path) continue;
+		memmove(n->mnt_path + tl, n->mnt_path + ol, rest + 1);
+		memcpy(n->mnt_path, target, tl);
+	}
+	size_t i = 0;
+	for (; target[i] && i < sizeof m->mnt_path - 1; i++) m->mnt_path[i] = target[i];
+	m->mnt_path[i] = 0;
+	m->mountpoint->pins--;
+	m->mountpoint = mp;
+	m->orig_inode = mp->inode;
+	mp->pins++;
+	if (prev) {   /* on top of whatever is mounted there already: first in the table */
+		prev->next = m->next;
+		m->next = ns->mounts;
+		ns->mounts = m;
+	}
+	spin_unlock_irq(&vfs_lock, f);
+	vfs_mounts_changed();
+	return 0;
+}
+
 vfs_dentry_t *vfs_follow_in(mnt_namespace_t *ns, vfs_dentry_t *d)
 {
 	uint64_t f = spin_lock_irq(&vfs_lock);

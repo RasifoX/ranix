@@ -59,6 +59,7 @@ sighand_t *sighand_alloc(sighand_t *copy_from)
 	if (copy_from) memcpy(sh->actions, copy_from->actions, sizeof(sh->actions));
 	else           memset(sh->actions, 0, sizeof(sh->actions));
 	sh->refcount = 1;
+	sh->autoreap_zombies = 0;
 	return sh;
 }
 
@@ -855,7 +856,7 @@ static void reap_dead_threads(void)
 static void reparent_autoreap(process_t *p, process_t *c)
 {
 	c->autoreap = 0;
-	if (p->autoreap_zombies > 0 && c->state == PROC_ZOMBIE) p->autoreap_zombies--;
+	if (p->sighand && p->sighand->autoreap_zombies > 0 && c->state == PROC_ZOMBIE) p->sighand->autoreap_zombies--;
 }
 
 /* Free p's children that ended while it ignored SIGCHLD (task_exit marked them
@@ -864,7 +865,8 @@ static void reparent_autoreap(process_t *p, process_t *c)
  * Linux frees it in the child's exit. Their time is not the parent's. */
 void proc_reap_auto(process_t *p)
 {
-	while (p->autoreap_zombies > 0) {
+	sighand_t *sh = p->sighand;
+	while (sh && sh->autoreap_zombies > 0) {
 		process_t *z = NULL;
 		uint64_t f = spin_lock_irq(&sched_lock);
 		for (process_t *c = proctab[0]->next; c && c != proctab[0]; c = c->next)
@@ -872,8 +874,8 @@ void proc_reap_auto(process_t *p)
 				z = c;
 				break;
 			}
-		if (z) { z->reaped = 1; p->autoreap_zombies--; }
-		else p->autoreap_zombies = 0;
+		if (z) { z->reaped = 1; sh->autoreap_zombies--; }
+		else sh->autoreap_zombies = 0;
 		spin_unlock_irq(&sched_lock, f);
 		if (!z) return;
 		proc_reap(z);

@@ -1060,10 +1060,10 @@ static void signal_dispatch_one(arch_context_t *tf)
 	ptrace_apply_singlestep(tf);
 
 	if (p->group_exiting) task_exit();
-	{   /* children the process ignored, gone: the count is on its leader */
-		process_t *ldr = (p->tgid > 0 && (int)p->tgid < proc_cnt) ? proctab[p->tgid] : NULL;
-		if (ldr && ldr->autoreap_zombies) proc_reap_auto(ldr);
-	}
+	/* children the process ignored, gone. The count is on its sighand: read
+	 * proctab without sched_lock here and a pid table being grown was read
+	 * after its free (c1331: a general protection fault in the suite). */
+	if (p->sighand && p->sighand->autoreap_zombies) proc_reap_auto(p);
 
 	sigqueue_t si;
 	int sig = sig_take_next(p, &si);

@@ -452,6 +452,7 @@ vfs_mount_t     *vfs_mount_at(mnt_namespace_t *ns, vfs_dentry_t *mp, const char 
                               const char *fstype, void *data, unsigned long flags);
 struct vfs_file;
 mnt_namespace_t *nsfile_to_mnt(struct vfs_file *f);
+int              vfs_move_mount(const char *src, const char *target);   /* MS_MOVE */
 int              vfs_bind(mnt_namespace_t *ns, vfs_dentry_t *mp, vfs_dentry_t *dir,
                           const char *path, unsigned long flags);
 vfs_dentry_t    *vfs_follow_in(mnt_namespace_t *ns, vfs_dentry_t *d);
