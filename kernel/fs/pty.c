@@ -370,6 +370,11 @@ static int pty_common_ioctl(pty_t *p, int master, uint32_t cmd, uint64_t arg)
 		int n = pty_inq(p, master);
 		return copy_to_user((void *)(uintptr_t)arg, &n, sizeof(n)) ? -14 : 0;
 	}
+	case TIOCGETD: case TIOCSETD: {
+		int lr = 0;
+		tty_ldisc_ioctl(cmd, arg, &lr);
+		return lr;
+	}
 	case TIOCOUTQ: {   /* nothing is held between the ends (Linux pty: 0) */
 		int n = 0;
 		return copy_to_user((void *)(uintptr_t)arg, &n, sizeof(n)) ? -14 : 0;

@@ -334,6 +334,20 @@ static int tty_poll(vfs_file_t *f)
 
 static pid_t kd_owner;     /* who asked for KD_GRAPHICS, 0 when nobody did */
 
+int tty_ldisc_ioctl(uint32_t cmd, uint64_t arg, int *ret)
+{
+    int d;
+    if (cmd == TIOCGETD) {
+        d = 0;   /* N_TTY */
+        *ret = copy_to_user((void *)(uintptr_t)arg, &d, sizeof d) ? -EFAULT : 0;
+        return 1;
+    }
+    if (cmd != TIOCSETD) return 0;
+    if (copy_from_user(&d, (const void *)(uintptr_t)arg, sizeof d)) *ret = -EFAULT;
+    else *ret = d == 0 ? 0 : -EINVAL;   /* LTP pty05: ENOTTY broke it; EINVAL is its TCONF */
+    return 1;
+}
+
 /* the console's termios from the packed kernel layout */
 static int tty_termios_set(tty_t *t, const uint8_t *termios)
 {
@@ -373,6 +387,8 @@ static int tty_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
         if (termios_from_user(termios, (const void *)(uintptr_t)arg, 0)) return -EFAULT;
         return tty_termios_set(t, termios);
     }
+    int lr;
+    if (tty_ldisc_ioctl(cmd, arg, &lr)) return lr;
     if (cmd == TIOCGWINSZ) {
         int cols = 80, rows = 24;
         fb_tty_get_size(&cols, &rows);

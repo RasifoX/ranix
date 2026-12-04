@@ -4,7 +4,8 @@
  * bits of the termios flags, c_line and the first eight control characters;
  * TCSETA changes just those (the high flag bits stay); a NULL or bad address
  * is EFAULT and a regular file ENOTTY. Ranix answered ENOTTY on the pty (LTP
- * ioctl01). OK. */
+ * ioctl01). The line discipline: TIOCGETD N_TTY, TIOCSETD N_TTY taken and one
+ * out of range EINVAL (ENOTTY broke LTP pty05). OK. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -48,6 +49,13 @@ int main(void)
 	if (ioctl(s, TCGETA, NULL) != -1 || errno != EFAULT) FAIL("TCGETA NULL: %s, Linux EFAULT", errno ? strerror(errno) : "taken");
 	errno = 0;
 	if (ioctl(s, TCSETA, NULL) != -1 || errno != EFAULT) FAIL("TCSETA NULL: %s, Linux EFAULT", errno ? strerror(errno) : "taken");
+	int ld = -1;
+	if (ioctl(s, TIOCGETD, &ld) || ld != 0) FAIL("TIOCGETD: %d (%s), Linux N_TTY", ld, strerror(errno));
+	ld = 0;
+	if (ioctl(m, TIOCSETD, &ld)) FAIL("TIOCSETD N_TTY: %s", strerror(errno));
+	ld = 99;
+	errno = 0;
+	if (ioctl(m, TIOCSETD, &ld) != -1 || errno != EINVAL) FAIL("TIOCSETD 99: %s, Linux EINVAL", errno ? strerror(errno) : "taken");
 	char path[] = "/tmp/termioXXXXXX";
 	int r = mkstemp(path);
 	if (r < 0) FAIL("mkstemp");

@@ -25,6 +25,12 @@ int termios_from_user(uint8_t *k, const void *u, int two);
  * flag, c_line and the first eight control characters. 0, or -EFAULT. */
 int termio_to_user(void *u, const uint8_t *k);
 int termio_from_user(uint8_t *k, const void *u);
+/* TIOCGETD/TIOCSETD: the line discipline. Only N_TTY (0) is there; another
+ * in range is EINVAL, as Linux when its module cannot be loaded. 1 if cmd was
+ * one of them (*ret its result), else 0. (tty_core.c) */
+#define TIOCSETD 0x5423
+#define TIOCGETD 0x5424
+int tty_ldisc_ioctl(uint32_t cmd, uint64_t arg, int *ret);
 #define TCGETA  0x5405
 #define TCSETA  0x5406
 #define TCSETAW 0x5407
