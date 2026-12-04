@@ -1502,6 +1502,9 @@ static long sys_sysinfo(void *info)
 	si.totalswap = (unsigned long)(tswap / unit);
 	si.freeswap  = (unsigned long)(fswap / unit);
 	si.procs     = (unsigned short)task_count();
+	/* the load averages, in 1/65536ths (SI_LOAD_SHIFT); Ranix keeps 1/1024ths.
+	 * They were left 0 (LTP sysinfo01: 0.00 against /proc/loadavg's 0.12) */
+	for (int i = 0; i < 3; i++) si.loads[i] = (unsigned long)(load_avg[i] << 6);
 	si.mem_unit  = unit;
 	return copy_to_user(info, &si, sizeof(si)) ? -14 : 0;
 }

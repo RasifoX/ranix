@@ -242,7 +242,7 @@ static int fill_loadavg(char *buf, size_t sz)
 {
 	pb_t b = {buf, sz};
 	for (int i = 0; i < 3; i++) {
-		uint64_t v = load_avg[i] * 100 / 1024;
+		uint64_t v = (load_avg[i] + 1024 / 200) * 100 / 1024;   /* rounded, as Linux's FIXED_1/200 */
 		pb_u64(&b, v / 100);
 		pb_char(&b, '.');
 		pb_char(&b, (char)('0' + v / 10 % 10));
