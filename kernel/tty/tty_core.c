@@ -334,12 +334,27 @@ static int tty_poll(vfs_file_t *f)
 
 static pid_t kd_owner;     /* who asked for KD_GRAPHICS, 0 when nobody did */
 
+/* the console's termios from the packed kernel layout */
+static int tty_termios_set(tty_t *t, const uint8_t *termios)
+{
+    uint64_t flags = spin_lock_irq(&t->lock);
+    t->c_iflag = ((const uint32_t *)termios)[0];
+    t->c_oflag = ((const uint32_t *)termios)[1];
+    t->c_cflag = ((const uint32_t *)termios)[2];
+    t->c_lflag = ((const uint32_t *)termios)[3];
+    t->c_line  = termios[16];
+    memcpy(t->c_cc, termios + 17, NCCS);
+    spin_unlock_irq(&t->lock, flags);
+    return 0;
+}
+
 static int tty_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
 {
     (void)f;
     tty_t *t = &tty0;
 
-    if (cmd == TCGETS) {
+    /* TCGETA/TCSETA*: the old struct termio, through the termios (LTP ioctl01: ENOTTY) */
+    if (cmd == TCGETS || cmd == TCGETA || cmd == TCSETA || cmd == TCSETAW || cmd == TCSETAF) {
         uint8_t termios[TERMIOS_K_SIZE];
         memset(termios, 0, sizeof(termios));
         ((uint32_t *)termios)[0] = t->c_iflag;
@@ -348,20 +363,15 @@ static int tty_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
         ((uint32_t *)termios)[3] = t->c_lflag;
         termios[16] = t->c_line;
         memcpy(termios + 17, t->c_cc, NCCS);
-        return termios_to_user((void *)(uintptr_t)arg, termios, 0);
+        if (cmd == TCGETS) return termios_to_user((void *)(uintptr_t)arg, termios, 0);
+        if (cmd == TCGETA) return termio_to_user((void *)(uintptr_t)arg, termios);   /* struct termio */
+        if (termio_from_user(termios, (const void *)(uintptr_t)arg)) return -EFAULT;
+        return tty_termios_set(t, termios);
     }
     if (cmd == TCSETS || cmd == TCSETSW || cmd == TCSETSF) {
         uint8_t termios[TERMIOS_K_SIZE];
         if (termios_from_user(termios, (const void *)(uintptr_t)arg, 0)) return -EFAULT;
-        uint64_t flags = spin_lock_irq(&t->lock);
-        t->c_iflag = ((uint32_t *)termios)[0];
-        t->c_oflag = ((uint32_t *)termios)[1];
-        t->c_cflag = ((uint32_t *)termios)[2];
-        t->c_lflag = ((uint32_t *)termios)[3];
-        t->c_line  = termios[16];
-        memcpy(t->c_cc, termios + 17, NCCS);
-        spin_unlock_irq(&t->lock, flags);
-        return 0;
+        return tty_termios_set(t, termios);
     }
     if (cmd == TIOCGWINSZ) {
         int cols = 80, rows = 24;

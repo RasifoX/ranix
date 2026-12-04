@@ -275,3 +275,39 @@ int termios_from_user(uint8_t *k, const void *u, int two)
 	if (two) memcpy(k + TERMIOS_K_SIZE, m + M_TERMIOS, 8);
 	return 0;
 }
+
+/* struct termio here: the same 16-bit flags (lflag on mips's bits), c_line,
+ * c_cc[8] in mips's order (VMIN 4, VTIME 5) */
+int termio_to_user(void *u, const uint8_t *k)
+{
+	uint8_t t[17];
+	memset(t, 0, sizeof t);
+	for (int i = 0; i < 4; i++) {
+		uint32_t v; memcpy(&v, k + 4 * i, 4);
+		if (i == 3) v = lflag_conv(v, 1);
+		uint16_t h = (uint16_t)v; memcpy(t + 2 * i, &h, 2);
+	}
+	t[8] = k[16];
+	for (unsigned g = 0; g < sizeof cc_to_mips; g++)
+		if (cc_to_mips[g] < 8) t[9 + cc_to_mips[g]] = k[17 + g];
+	return copy_to_user(u, t, sizeof t) ? -EFAULT : 0;
+}
+
+int termio_from_user(uint8_t *k, const void *u)
+{
+	uint8_t t[17];
+	if (copy_from_user(t, u, sizeof t)) return -EFAULT;
+	for (int i = 0; i < 4; i++) {
+		uint32_t v; uint16_t h;
+		memcpy(&v, k + 4 * i, 4); memcpy(&h, t + 2 * i, 2);
+		if (i == 3) {   /* merge on mips's bits, then back */
+			v = lflag_conv(v, 1);
+			v = lflag_conv((v & 0xffff0000u) | h, 0);
+		} else v = (v & 0xffff0000u) | h;
+		memcpy(k + 4 * i, &v, 4);
+	}
+	k[16] = t[8];
+	for (unsigned g = 0; g < sizeof cc_to_mips; g++)
+		if (cc_to_mips[g] < 8) k[17 + g] = t[9 + cc_to_mips[g]];
+	return 0;
+}

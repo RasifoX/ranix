@@ -381,6 +381,20 @@ static int pty_common_ioctl(pty_t *p, int master, uint32_t cmd, uint64_t arg)
 		termios_pack(p, t);
 		return termios_to_user((void *)(uintptr_t)arg, t, 0);
 	}
+	case TCGETA: {   /* the old struct termio (LTP ioctl01: ENOTTY) */
+		uint8_t t[36];
+		termios_pack(p, t);
+		return termio_to_user((void *)(uintptr_t)arg, t);
+	}
+	case TCSETA: case TCSETAW: case TCSETAF: {
+		uint8_t t[36];
+		termios_pack(p, t);
+		if (termio_from_user(t, (const void *)(uintptr_t)arg)) return -EFAULT;
+		uint64_t f = spin_lock_irq(&p->lock);
+		termios_unpack(p, t);
+		spin_unlock_irq(&p->lock, f);
+		return 0;
+	}
 	case TCSETS: case TCSETSW: case TCSETSF: {
 		uint8_t t[36];
 		if (termios_from_user(t, (const void *)(uintptr_t)arg, 0)) return -EFAULT;

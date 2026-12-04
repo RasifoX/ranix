@@ -17,6 +17,7 @@
 #include <kernel/mm/buddy.h>
 #include <kernel/sysvipc.h>
 #include <kernel/errno.h>
+#include <kernel/lib/string.h>
 #include <kernel/proc.h>
 #include <kernel/termios_abi.h>
 #include <asm/mmu.h>
@@ -142,6 +143,30 @@ WEAK int termios_from_user(uint8_t *k, const void *u, int two)
 	return copy_from_user(k, u, two ? TERMIOS2_K_SIZE : TERMIOS_K_SIZE) ? -EFAULT : 0;
 }
 WEAK uint32_t arch_ioctl_cmd(uint32_t cmd) { return cmd; }
+
+/* struct termio in the generic layout: 17 bytes written (the 18th is padding) */
+WEAK int termio_to_user(void *u, const uint8_t *k)
+{
+	uint8_t t[17];
+	for (int i = 0; i < 4; i++) { uint32_t v; memcpy(&v, k + 4 * i, 4); uint16_t s = (uint16_t)v; memcpy(t + 2 * i, &s, 2); }
+	t[8] = k[16];
+	memcpy(t + 9, k + 17, 8);
+	return copy_to_user(u, t, sizeof t) ? -EFAULT : 0;
+}
+WEAK int termio_from_user(uint8_t *k, const void *u)
+{
+	uint8_t t[17];
+	if (copy_from_user(t, u, sizeof t)) return -EFAULT;
+	for (int i = 0; i < 4; i++) {
+		uint32_t v; uint16_t s;
+		memcpy(&v, k + 4 * i, 4); memcpy(&s, t + 2 * i, 2);
+		v = (v & 0xffff0000u) | s;
+		memcpy(k + 4 * i, &v, 4);
+	}
+	k[16] = t[8];
+	memcpy(k + 17, t + 9, 8);
+	return 0;
+}
 
 /* errno values are the generic ones (asm: mips renumbers them) */
 WEAK int arch_errno_value(int e) { return e; }

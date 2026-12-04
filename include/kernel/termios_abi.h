@@ -19,6 +19,17 @@
 int termios_to_user(void *u, const uint8_t *k, int two);
 int termios_from_user(uint8_t *k, const void *u, int two);
 
+/* struct termio (TCGETA/TCSETA*): four 16-bit flags, c_line, c_cc[8], in the
+ * ABI's order. to_user fills it from k; from_user changes k (the current
+ * termios) as Linux's user_termio_to_kernel_termios: the low 16 bits of each
+ * flag, c_line and the first eight control characters. 0, or -EFAULT. */
+int termio_to_user(void *u, const uint8_t *k);
+int termio_from_user(uint8_t *k, const void *u);
+#define TCGETA  0x5405
+#define TCSETA  0x5406
+#define TCSETAW 0x5407
+#define TCSETAF 0x5408
+
 /* The ABI's ioctl number for cmd, as the drivers know it (sys_ioctl calls it
  * first). Generic ABIs: cmd itself. */
 uint32_t arch_ioctl_cmd(uint32_t cmd);

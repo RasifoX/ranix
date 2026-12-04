@@ -30,6 +30,7 @@ check "c-ltpquick1"        "OK"                 "$(timeout 30 /bin/test_ltpquick
 check "c-mntatime"          "OK"                 "$(timeout 30 /bin/test_mntatime 2>&1 | tail -1)"
 check "c-ptkill"            "OK"                 "$(timeout 30 /bin/test_ptkill 2>&1 | tail -1)"
 check "c-errorder"          "OK"                 "$(timeout 30 /bin/test_errorder 2>&1 | tail -1)"
+check "c-termio"            "OK"                 "$(timeout 30 /bin/test_termio 2>&1 | tail -1)"
 check "echo-basic"     "hello"         "$(echo hello)"
 check "echo-n"         "ab"            "$(echo -n a; echo -n b)"
 check "printf-str"     "hello world"   "$(printf '%s %s' hello world)"
