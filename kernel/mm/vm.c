@@ -157,6 +157,7 @@ static vma_t *growsdown_expand(process_t *p, uint64_t vaddr)
 	if (below && vaddr - below < STACK_GUARD_GAP) return NULL;
 	uint64_t lim = p->rlim_set ? p->rlim_cur[RLIMIT_STACK] : RLIMIT_STACK_DEFAULT;
 	if (g->vaddr + g->size - vaddr > lim) return NULL;
+	p->vm->mapped += g->vaddr - vaddr;
 	g->size += g->vaddr - vaddr;
 	g->vaddr = vaddr;
 	return g;

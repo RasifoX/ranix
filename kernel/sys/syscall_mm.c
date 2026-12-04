@@ -150,9 +150,8 @@ static uint32_t vma_prot(int prot)
 /* bytes the space maps (its VMAs), for RLIMIT_AS and mlockall */
 static uint64_t mapped_bytes(process_t *p)
 {
-	uint64_t used = 0;
 	uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
-	for (vma_t *v = p->vm->vmas; v; v = v->next) used += v->size;
+	uint64_t used = p->vm->mapped;   /* kept with the VMAs: walking them made each mmap O(n) */
 	spin_unlock_irq(&p->vm->fault_lock, cf);
 	return used;
 }

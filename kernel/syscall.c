@@ -121,6 +121,7 @@ void vma_link_locked(vm_space_t *vs, vma_t *v)
 		c = dir ? c->right : c->left;
 	}
 	avl_link(&vs->vma_tree, &v->node, parent, dir, NULL);
+	vs->mapped += v->size;
 	struct avl_node *pn = avl_prev(&v->node), *nn = avl_next(&v->node);
 	v->prev = pn ? avl_entry(pn, vma_t, node) : NULL;
 	v->next = nn ? avl_entry(nn, vma_t, node) : NULL;
@@ -132,6 +133,7 @@ void vma_link_locked(vm_space_t *vs, vma_t *v)
 void vma_unlink_locked(vm_space_t *vs, vma_t *v)
 {
 	avl_erase(&vs->vma_tree, &v->node, NULL);
+	vs->mapped -= v->size;
 	if (v->prev) v->prev->next = v->next; else vs->vmas = v->next;
 	if (v->next) v->next->prev = v->prev;
 	v->prev = v->next = NULL;
@@ -200,6 +202,7 @@ void vma_split_locked(vm_space_t *vs, vma_t *v, uint64_t lo, uint64_t hi, uint32
 	uint32_t oldf = v->flags;
 	vma_t old = *v;   /* the pieces take the file and offsets from the old geometry */
 	if (v->file) v->pgoff += lo - vstart;
+	vs->mapped -= v->size - (hi - lo);   /* the pieces' links add theirs back */
 	v->vaddr = lo; v->size = hi - lo; v->flags = f;
 	if (vstart < lo) vma_add_like_locked(vs, &old, vstart, lo - vstart, oldf);
 	if (hi < vend)   vma_add_like_locked(vs, &old, hi, vend - hi, oldf);
@@ -247,8 +250,9 @@ static void vma_merge_locked(vm_space_t *vs, uint64_t lo, uint64_t hi)
 					break;
 				}
 		if (!a) return;
-		a->size += b->size;   /* a takes b's pages: anonymous, nothing else to move */
-		vma_unlink_locked(vs, b);
+		vma_unlink_locked(vs, b);   /* takes b's size out of vs->mapped ... */
+		a->size += b->size;         /* ... a takes b's pages: anonymous, nothing else to move */
+		vs->mapped += b->size;
 		kfree(b);
 		vs->map_count--;
 	}
@@ -400,6 +404,7 @@ void vma_free_space(vm_space_t *vs)
 	vs->vmas = NULL;
 	vs->vma_tree.node = NULL;
 	vs->map_count = 0;
+	vs->mapped = 0;
 	vma_reap(vs);
 }
 
