@@ -55,17 +55,24 @@ static int         proc_cnt  = 0;
 
 #define PROCTAB_INIT_CAP 64
 
+/* The table doubles under sched_lock, but some readers look a pid up without
+ * it (a stale-by-a-tick hint is all they need). Freeing the old array at once
+ * let such a read land in freed memory (c1331's return path: a general
+ * protection fault). The array it replaces is kept until the next doubling,
+ * long after any lockless reader of it is done, and the new one is published
+ * before proc_cnt can pass the old size. */
+static process_t **proctab_prev;
+
 static int proctab_grow(void)
 {
 	int new_cap = proc_cap ? proc_cap * 2 : PROCTAB_INIT_CAP;
 	process_t **nb = kmalloc((size_t)new_cap * sizeof(process_t *));
 	if (!nb) return -1;
-	if (proctab) {
-		memcpy(nb, proctab, (size_t)proc_cap * sizeof(process_t *));
-		kfree(proctab);
-	}
+	if (proctab) memcpy(nb, proctab, (size_t)proc_cap * sizeof(process_t *));
 	memset(nb + proc_cap, 0, (size_t)(new_cap - proc_cap) * sizeof(process_t *));
-	proctab = nb;
+	kfree(proctab_prev);
+	proctab_prev = proctab;
+	__atomic_store_n(&proctab, nb, __ATOMIC_RELEASE);
 	proc_cap = new_cap;
 	return 0;
 }
