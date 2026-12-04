@@ -1152,6 +1152,7 @@ static int syscall_time_net(long n, const long *a, long *ret)
 	case SYS_ARCH_PREAD64:     *ret = sys_pread64((int)a[0], (void*)a[1], (size_t)a[2], (off_t)a[3]); break;
 	case SYS_ARCH_PWRITE64:    *ret = sys_pwrite64((int)a[0], (void*)a[1], (size_t)a[2], (off_t)a[3]); break;
 	case SYS_ARCH_MREMAP:      *ret = sys_mremap((uint64_t)a[0], (size_t)a[1], (size_t)a[2], (int)a[3], (uint64_t)a[4]); break;
+	case SYS_ARCH_REMAP_FILE_PAGES: *ret = sys_remap_file_pages((uint64_t)a[0], (size_t)a[1], (int)a[2], (uint64_t)a[3], (int)a[4]); break;
 	case SYS_ARCH_FLOCK:       *ret = sys_flock((int)a[0], (int)a[1]); break;
 	case SYS_ARCH_FSYNC:       *ret = sys_fsync((int)a[0]); break;
 	case SYS_ARCH_FDATASYNC:   *ret = sys_fdatasync((int)a[0]); break;

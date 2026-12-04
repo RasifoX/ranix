@@ -684,6 +684,42 @@ static long sys_mmap(uint64_t addr, size_t len, int prot, int flags, int fd, uin
 	return mmap_generic(addr, len, prot, arch_mmap_flags(flags), fd, off);   /* the ABI's numbering to the generic one */
 }
 
+/* remap_file_pages(2), as Linux has emulated it since 4.0: the part of a shared
+ * file mapping at start is mapped again, MAP_FIXED, to the file's page pgoff,
+ * with the mapping's protection. prot must be 0 and flags MAP_NONBLOCK at most;
+ * the range must lie in one shared file mapping (EINVAL). Ranix had no such
+ * call (LTP remap_file_pages01/02: ENOSYS). The file goes through a moment's
+ * fd so the mapping takes mmap's own path and checks. */
+static long sys_remap_file_pages(uint64_t start, size_t size, int prot, uint64_t pgoff, int flags)
+{
+	if (prot || (flags & ~0x10000 /* MAP_NONBLOCK */)) return -EINVAL;
+	start &= ~(uint64_t)(PAGE_SIZE - 1);
+	size &= ~(size_t)(PAGE_SIZE - 1);
+	if (!size || start + size <= start || pgoff > (~(uint64_t)0 >> 12) - (size >> 12)) return -EINVAL;
+	process_t *p = task_current();
+	vfs_file_t *f = NULL;
+	int vprot = 0;
+	uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
+	for (vma_t *v = p->vm->vmas; v; v = v->next) {
+		if (start < v->vaddr || start >= v->vaddr + v->size) continue;
+		if (v->file && (v->flags & VMA_SHARED) && start + size <= v->vaddr + v->size) {
+			f = v->file;
+			atomic_fetch_add32((volatile uint32_t *)&f->refcount, 1);
+			vprot = ((v->flags & VMA_READ) ? PROT_READ : 0) | ((v->flags & VMA_WRITE) ? PROT_WRITE : 0) |
+			        ((v->flags & VMA_EXEC) ? PROT_EXEC : 0);
+		}
+		break;
+	}
+	spin_unlock_irq(&p->vm->fault_lock, cf);
+	if (!f) return -EINVAL;
+	int fd = fd_alloc(p->fds, f);
+	fput(f);
+	if (fd < 0) return fd == -1 ? -ENOMEM : fd;
+	long r = mmap_generic(start, size, vprot, MAP_SHARED | MAP_FIXED, fd, pgoff << 12);
+	vfs_close(fd);
+	return r < 0 ? r : 0;
+}
+
 static long mmap_generic(uint64_t addr, size_t len, int prot, int flags, int fd, uint64_t off)
 {
 	if ((off & (PAGE_SIZE - 1)) || (int64_t)off < 0) return -EINVAL;

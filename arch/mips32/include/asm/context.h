@@ -157,6 +157,7 @@ void mips_syscall_ret(arch_context_t *ctx, long v);
 #define SYS_ARCH_SCHED_RR_GET_INTERVAL      4423   /* sched_rr_get_interval_time64: 64-bit time, as the kernel's structs */
 #define SYS_ARCH_NANOSLEEP                  4901   /* o32 has only the time32 form: asm/syscall_legacy.h */
 #define SYS_ARCH_MREMAP                     4167
+#define SYS_ARCH_REMAP_FILE_PAGES         4251
 #define SYS_ARCH_ACCEPT                     4168
 #define SYS_ARCH_BIND                       4169
 #define SYS_ARCH_CONNECT                    4170

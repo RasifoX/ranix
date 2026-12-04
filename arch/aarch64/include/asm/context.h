@@ -279,6 +279,7 @@ typedef struct {
 #define SYS_ARCH_BRK               214
 #define SYS_ARCH_MUNMAP            215
 #define SYS_ARCH_MREMAP            216
+#define SYS_ARCH_REMAP_FILE_PAGES 234
 #define SYS_ARCH_CLONE             220
 #define SYS_ARCH_EXECVE            221
 #define SYS_ARCH_MMAP              222

@@ -89,6 +89,7 @@ typedef struct {
 #define SYS_ARCH_SELECT            23
 #define SYS_ARCH_SCHED_YIELD       24
 #define SYS_ARCH_MREMAP            25
+#define SYS_ARCH_REMAP_FILE_PAGES 216
 #define SYS_ARCH_MSYNC             26
 #define SYS_ARCH_MADVISE           28
 #define SYS_ARCH_FADVISE64         221
