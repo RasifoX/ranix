@@ -1504,7 +1504,7 @@ static long sys_reboot(int magic1, int magic2, int cmd, void *arg)
 static long sys_syslog(int type, char *buf, int len)
 {
 	if (type < 0 || type > 10) return -EINVAL;
-	if (type >= 2 && type <= 4 && len < 0) return -EINVAL;
+	if (type >= 2 && type <= 4 && (len < 0 || !buf)) return -EINVAL;   /* Linux do_syslog: no buffer to read into (LTP syslog12) */
 	/* same gate as /dev/kmsg; everything but the size query touches the log */
 	if (type != 10 && dmesg_restrict && !capable_task(task_current(), CAP_SYSLOG))
 		return -EPERM;
@@ -1552,6 +1552,7 @@ static long do_utimensat(int dirfd, const char *path, const void *times, int fla
 	PATHBUF(lpath);
 	if (!lpath) return -ENOMEM;
 	int nofollow = path && (flags & 0x100 /* AT_SYMLINK_NOFOLLOW */);
+	if (!path && dirfd == AT_FDCWD) return -EFAULT;   /* no name and no fd: Linux's user_path_at (LTP utimes01) */
 	if (!path) {                                   /* futimens: dirfd is the fd */
 		process_t *p = task_current();
 		vfs_file_t *f = (p && p->fds) ? fd_get(p->fds, dirfd) : NULL;

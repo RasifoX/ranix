@@ -781,6 +781,8 @@ typedef struct {
 #define PROC_F_P_LIMITS       131   /* /proc/PID/limits */
 #define PROC_F_SYS_SHM_NEXT_ID 132   /* /proc/sys/kernel/shm_next_id */
 #define PROC_F_SYS_MSG_NEXT_ID 133   /* /proc/sys/kernel/msg_next_id */
+#define PROC_F_SYS_OSRELEASE   134   /* /proc/sys/kernel/osrelease: uname's release */
+#define PROC_F_SYS_KVERSION    135   /* /proc/sys/kernel/version: uname's version */
 #define PROC_F_SYS_PIPE_USER_SOFT 129   /* /proc/sys/fs/pipe-user-pages-soft */
 #define PROC_F_SYS_PIPE_USER_HARD 130   /* /proc/sys/fs/pipe-user-pages-hard */
 static int fill_proc_corefilter(char *buf, size_t sz, int pid);
@@ -1090,6 +1092,12 @@ static int fill_sysctl(char *tmp, size_t sz, int type)
 	case PROC_F_SYS_HZ:           { pb_t b = {tmp,sz}; pb_str(&b,"100\n"); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_PRINTK: { pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)klog_level_to_linux(klog_get_console_level())); pb_str(&b,"\t4\t1\t7\n"); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_OSTYPE:       { pb_t b = {tmp,sz}; pb_str(&b, task_current()->uname_linux ? "Linux" : "Ranix"); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_OSRELEASE: case PROC_F_SYS_KVERSION: {   /* what uname says (LTP newuname01) */
+		char ver[65];
+		if (type == PROC_F_SYS_KVERSION) ranix_uts_version(ver, sizeof ver);
+		pb_t b = {tmp,sz};
+		pb_str(&b, type == PROC_F_SYS_OSRELEASE ? ranix_uts_release() : ver); pb_char(&b,'\n'); n=(int)(sz-b.rem);
+	} break;
 	case PROC_F_SYS_HOSTNAME:     { pb_t b = {tmp,sz}; pb_str(&b,current_uts()->nodename); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_DOMAINNAME:   { pb_t b = {tmp,sz}; pb_str(&b,current_uts()->domainname); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_OVERCOMMIT:   { pb_t b = {tmp,sz}; pb_str(&b,"0\n"); n=(int)(sz-b.rem); } break;
@@ -3700,6 +3708,8 @@ typedef struct { const char *name; int type; } procfs_sysfile_t;
 
 static procfs_sysfile_t sys_kernel_files[] = {
 	{ "ostype",        PROC_F_SYS_OSTYPE      }, /* uname's sysname, as on Linux */
+	{ "osrelease",     PROC_F_SYS_OSRELEASE   },
+	{ "version",       PROC_F_SYS_KVERSION    },
 	{ "printk",        PROC_F_SYS_PRINTK      }, /* the console's log level (dmesg -n) */
 	{ "hostname",      PROC_F_SYS_HOSTNAME    },
 	{ "domainname",    PROC_F_SYS_DOMAINNAME  },

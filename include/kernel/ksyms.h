@@ -18,5 +18,6 @@ extern const char ranix_arch[];
 
 /* uname -r: the Linux ABI release ("6.6.0-ranix", or ranix.linux_release=) */
 const char *ranix_uts_release(void);
+void ranix_uts_version(char *out, size_t sz);   /* uname's version: "#1 SMP Ranix ..." (syscall_proc.c) */
 
 #endif

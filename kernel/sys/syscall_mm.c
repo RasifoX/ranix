@@ -40,28 +40,32 @@ static void *mm_alloc_page_oom(uint64_t va)
 static uint64_t brk_set(process_t *p, uint64_t addr)
 {
 	vm_space_t *vm = p->vm;
-	uint64_t cur = vm->brk;
-	if (addr == 0 || !access_ok((void *)addr, 1)) return cur;   /* rejects kernel-range brk */
+	/* brk is the address asked for, as Linux keeps mm->brk (LTP brk01: an
+	 * unaligned break read back rounded up); the heap is mapped to the page
+	 * that holds it */
+	uint64_t was = vm->brk;
+	uint64_t cur = (was + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+	if (addr == 0 || !access_ok((void *)addr, 1)) return was;   /* rejects kernel-range brk */
 
 	uint64_t new_brk = (addr + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
 
 	/* Pages are mapped eagerly here: a request past all of RAM would only run the
 	 * OOM killer over other tasks, and one reaching a mapping would replace it. */
 	if (new_brk > cur) {
-		if ((new_brk - cur) / PAGE_SIZE > buddy_total_pages()) return cur;
+		if ((new_brk - cur) / PAGE_SIZE > buddy_total_pages()) return was;
 		uint64_t cf = spin_lock_irq(&vm->fault_lock);
 		int hit = 0;
 		for (vma_t *v = vm->vmas; v && !hit; v = v->next)
 			hit = v->vaddr < new_brk && v->vaddr + v->size > cur;
 		spin_unlock_irq(&vm->fault_lock, cf);
-		if (hit) return cur;
+		if (hit) return was;
 	}
 
 	if (new_brk < cur) {
 		/* Shrink: free pages above new_brk */
 		vm_unmap_range(vm, new_brk, cur);
-		vm->brk = new_brk;
-		return new_brk;
+		vm->brk = addr;
+		return addr;
 	}
 
 	for (uint64_t va = cur; va < new_brk; va += PAGE_SIZE) {
@@ -72,7 +76,7 @@ static uint64_t brk_set(process_t *p, uint64_t addr)
 		}
 		if (!page) {
 			vm_unmap_range(vm, cur, va);
-			return cur;
+			return was;
 		}
 		memset((void *)PHYS_TO_VIRT(page), 0, PAGE_SIZE);
 		anon_page_mark((uint64_t)page);
@@ -80,11 +84,11 @@ static uint64_t brk_set(process_t *p, uint64_t addr)
 		/* a heap as large as RAM is a long loop: yield, and let SIGKILL end it */
 		if (((va - cur) / PAGE_SIZE & 511) == 511) {
 			cond_resched();
-			if (fatal_signal_pending(p)) { vm_unmap_range(vm, cur, va + PAGE_SIZE); return cur; }
+			if (fatal_signal_pending(p)) { vm_unmap_range(vm, cur, va + PAGE_SIZE); return was; }
 		}
 	}
-	vm->brk = new_brk;
-	return new_brk;
+	vm->brk = addr;
+	return addr;
 }
 
 static long sys_brk(uint64_t addr)

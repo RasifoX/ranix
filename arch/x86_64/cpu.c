@@ -544,6 +544,15 @@ long sys_arch_prctl(int code, uint64_t addr)
 		arch_tls_set(me->tls_base, me->user_gs_base);
 		return 0;
 	}
+	/* the bases back, as Linux; CPUID is always allowed here (GET 1), and
+	 * turning it off needs CPUID faulting, which Ranix does not use: ENODEV,
+	 * as Linux without X86_FEATURE_CPUID_FAULT (LTP arch_prctl01) */
+	if (code == 0x1003 /* ARCH_GET_FS */ || code == 0x1004 /* ARCH_GET_GS */) {
+		uint64_t v = code == 0x1003 ? me->tls_base : me->user_gs_base;
+		return copy_to_user((void *)addr, &v, sizeof v) ? -EFAULT : 0;
+	}
+	if (code == 0x1011 /* ARCH_GET_CPUID */) return 1;
+	if (code == 0x1012 /* ARCH_SET_CPUID */) return -ENODEV;
 	return -EINVAL;
 }
 

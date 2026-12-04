@@ -28,7 +28,7 @@ typedef struct {
 /* uname's version: Linux's "#1 SMP" start (tools read it), then what this
  * kernel is, "Ranix 0.9.1 (commit) date": the release field stays the Linux
  * ABI it keeps to (ranix_uts_release), this one names Ranix itself */
-static void ranix_uts_version(char *out, size_t sz)
+void ranix_uts_version(char *out, size_t sz)
 {
 	const char *parts[] = { "#1 SMP Ranix ", ranix_version, " (", ranix_gitrev, ") ", ranix_builddate };
 	size_t n = 0;
