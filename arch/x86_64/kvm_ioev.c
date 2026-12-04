@@ -80,6 +80,7 @@ int kvm_ioeventfd_hit(kvm_vm_t *vm, int pio, uint64_t addr, uint32_t len, uint64
 		if (!f || e->addr != addr || !(e->flags & KVM_IOEVENTFD_FLAG_PIO) != !pio) continue;
 		if (e->len && e->len != len) continue;
 		if ((e->flags & KVM_IOEVENTFD_FLAG_DATAMATCH) && e->datamatch != (data & mask)) continue;
+		KVM_IC_INC(KVM_IC_IOEVENTFD);
 		eventfd_signal_file(f, 1);
 		return 1;
 	}
