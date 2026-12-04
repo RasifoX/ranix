@@ -254,6 +254,7 @@ struct ext2_fs;
 typedef struct { uint64_t start; uint32_t len; } ext2_pend_t;
 
 struct ext2_vnode;
+struct ext2_dirhash;
 
 /* The in-core inode. A file has one of these however many vfs_inodes reach it
  * (hard links, volatile dentries), so size and block pointers cannot diverge.
@@ -274,6 +275,7 @@ typedef struct ext2_inode_priv {
 	 * every operation through it is ENOENT (its number and blocks may belong to
 	 * a new file already). On fs->idead, under vn_lock. */
 	int             dead;
+	struct ext2_dirhash *dh;  /* a large directory's names by hash, or NULL (fs->lock) */
 } ext2_inode_priv_t;
 
 /* A vfs_inode of ours: the VFS frees it with kfree, so it comes first. */
@@ -329,6 +331,7 @@ typedef struct ext2_fs {
 	ext2_inode_priv_t *ihash[EXT2_IHASH_SIZE];
 	ext2_inode_priv_t *ifree;
 	ext2_inode_priv_t *idead;   /* freed inodes copies still point at; under vn_lock */
+	struct ext2_dirhash *dh_lru;  /* directory hashes, most recently used first (fs->lock) */
 	uint8_t        *ra_buf;     /* one multi-block transfer, NULL if unavailable */
 	int             ra_order;
 	uint8_t        *jrun;       /* the log's own multi-block transfer (jcommit, under fs->lock) */
@@ -1316,8 +1319,12 @@ static ext2_inode_priv_t *iget(ext2_fs_t *fs, uint32_t ino)
 	return p;
 }
 
+static void dh_drop(ext2_fs_t *fs, ext2_inode_priv_t *p);
+static void dh_free_mem(struct ext2_dirhash *dh);
+
 static void iforget(ext2_fs_t *fs, ext2_inode_priv_t *p)
 {
+	dh_drop(fs, p);   /* its names, if it was a large directory */
 	ext2_inode_priv_t **pp = &fs->ihash[p->ino % EXT2_IHASH_SIZE];
 	while (*pp != p) pp = &(*pp)->hnext;
 	*pp = p->hnext;
@@ -1993,26 +2000,323 @@ static uint64_t ext2_mmap_page(vfs_file_t *f, off_t off, int shared_write)
 	return pa;
 }
 
-/* Add a dirent to a directory. Modifies dir_in in memory; caller writes inode. */
+/* ── directory hash ─────────────────────────────────────────────
+ * ext2 keeps a directory as a list of records, so finding a name, or room for a
+ * new one, reads the whole directory, and a path walk, a stat, an mkdir and an
+ * unlink each did, some more than once: 16000 subdirectories took Ranix 83 s to
+ * make, stat and remove where Linux's ext2 (the same lists, behind its dentry
+ * and page caches) took 0.84 s, and LTP rename11/renameat01 ran out of time
+ * filling a directory. A large directory gets an index in memory, built on its
+ * first look-up as FreeBSD's ufs_dirhash does: each name's hash and the byte
+ * position of its record, and per block the largest record a new name could
+ * take. The only writers of records keep it exact: dir_add_entry and
+ * dir_remove_entry (dir_retarget and dir_set_dotdot change an inode number, not
+ * a name or a position). It lives under fs->lock and may be dropped at any time,
+ * the next look-up builds it again. Small directories, and any once the memory
+ * bound is reached, are read whole as before. A look-up that finds a name has
+ * read its record, so a hit is always true; test kernels (ranix.test_hooks)
+ * read the directory whole after every miss and say so if the index was wrong. */
+#define DH_MIN_BLOCKS 4            /* below this a directory is read whole */
+#define DH_EMPTY 0xFFFFFFFFu       /* slot never used: a probe stops here */
+#define DH_GONE  0xFFFFFFFEu       /* slot whose name was removed: probes go past */
+
+typedef struct ext2_dirhash {
+	uint32_t *hv, *pos;            /* per slot: name hash, byte position of its record */
+	uint32_t  nslots, live, gone;  /* nslots: a power of two, at most 3/4 used */
+	uint16_t *room;                /* per block: the largest record a new name fits in */
+	uint32_t  nblocks, blkcap;
+	size_t    bytes;               /* what dh_total counts for it */
+	struct ext2_dirhash *prev, *next;   /* fs->dh_lru */
+	ext2_inode_priv_t *owner;
+} ext2_dirhash_t;
+
+static size_t dh_total;            /* bytes held by every directory hash (atomic) */
+static int    dh_check = -1;       /* test kernels: every miss checked by a whole read */
+
+/* at most 1/128 of RAM (512 KB on a 64 MB modem), at least 256 KB */
+static size_t dh_cap(void)
+{
+	size_t c = (size_t)buddy_total_pages() * 4096 / 128;
+	return c < 256 * 1024 ? 256 * 1024 : c;
+}
+
+static uint32_t dh_name_hash(const char *name, uint32_t len)
+{
+	uint32_t h = 2166136261u;      /* FNV-1a */
+	for (uint32_t i = 0; i < len; i++) { h ^= (uint8_t)name[i]; h *= 16777619u; }
+	return h;
+}
+
+/* the record a name of len bytes needs: an 8-byte header, 4-byte aligned */
+static uint16_t dirent_need(uint32_t len) { return (uint16_t)((8u + len + 3u) & ~3u); }
+
+/* The largest record a new name could take in a directory block: what
+ * dir_add_entry's walk of the block would find, stopping where it stops. */
+static uint16_t dh_block_room(ext2_fs_t *fs, const uint8_t *buf)
+{
+	uint16_t best = 0;
+	for (uint32_t off = 0; off + 8 <= fs->block_size; ) {
+		const ext2_dirent_t *de = (const ext2_dirent_t *)(buf + off);
+		if (de->rec_len < 8 || off + de->rec_len > fs->block_size) break;
+		uint16_t used = de->inode ? dirent_need(de->name_len) : 0;
+		if (used > de->rec_len) break;
+		if ((uint16_t)(de->rec_len - used) > best) best = (uint16_t)(de->rec_len - used);
+		off += de->rec_len;
+	}
+	return best;
+}
+
+static void dh_unlink(ext2_fs_t *fs, ext2_dirhash_t *dh)
+{
+	if (dh->prev) dh->prev->next = dh->next; else fs->dh_lru = dh->next;
+	if (dh->next) dh->next->prev = dh->prev;
+	dh->prev = dh->next = NULL;
+}
+
+static void dh_front(ext2_fs_t *fs, ext2_dirhash_t *dh)
+{
+	dh->prev = NULL;
+	dh->next = fs->dh_lru;
+	if (fs->dh_lru) fs->dh_lru->prev = dh;
+	fs->dh_lru = dh;
+}
+
+static void dh_free_mem(ext2_dirhash_t *dh)
+{
+	__atomic_sub_fetch(&dh_total, dh->bytes, __ATOMIC_RELAXED);
+	kfree(dh->hv);
+	kfree(dh->pos);
+	kfree(dh->room);
+	kfree(dh);
+}
+
+/* p's hash, if it has one, goes; reads are whole again until it is rebuilt */
+static void dh_drop(ext2_fs_t *fs, ext2_inode_priv_t *p)
+{
+	ext2_dirhash_t *dh = p->dh;
+	if (!dh) return;
+	dh_unlink(fs, dh);
+	p->dh = NULL;
+	dh_free_mem(dh);
+}
+
+/* want more bytes for dh: the least recently used other hashes of this
+ * filesystem go first while the bound would be passed; -1 if it still would */
+static int dh_charge(ext2_fs_t *fs, ext2_dirhash_t *dh, size_t want)
+{
+	size_t cap = dh_cap();
+	while (__atomic_load_n(&dh_total, __ATOMIC_RELAXED) + want > cap) {
+		ext2_dirhash_t *v = fs->dh_lru;
+		while (v && v->next) v = v->next;
+		while (v && v == dh) v = v->prev;
+		if (!v) return -1;
+		dh_drop(fs, v->owner);
+	}
+	__atomic_add_fetch(&dh_total, want, __ATOMIC_RELAXED);
+	dh->bytes += want;
+	return 0;
+}
+
+static void dh_uncharge(ext2_dirhash_t *dh, size_t n)
+{
+	__atomic_sub_fetch(&dh_total, n, __ATOMIC_RELAXED);
+	dh->bytes -= n;
+}
+
+static void dh_put(ext2_dirhash_t *dh, uint32_t hv, uint32_t pos)
+{
+	uint32_t m = dh->nslots - 1;
+	for (uint32_t i = hv & m; ; i = (i + 1) & m)
+		if (dh->pos[i] == DH_EMPTY || dh->pos[i] == DH_GONE) {
+			if (dh->pos[i] == DH_GONE) dh->gone--;
+			dh->hv[i] = hv;
+			dh->pos[i] = pos;
+			dh->live++;
+			return;
+		}
+}
+
+/* a table of n slots with the live names; the removed ones are left behind */
+static int dh_resize(ext2_fs_t *fs, ext2_dirhash_t *dh, uint32_t n)
+{
+	size_t nb = (size_t)n * 8, ob = (size_t)dh->nslots * 8;
+	if (nb > ob && dh_charge(fs, dh, nb - ob)) return -1;
+	uint32_t *hv = kmalloc_buf((size_t)n * 4), *pos = kmalloc_buf((size_t)n * 4);
+	if (!hv || !pos) {
+		kfree(hv);
+		kfree(pos);
+		if (nb > ob) dh_uncharge(dh, nb - ob);
+		return -1;
+	}
+	memset(pos, 0xFF, (size_t)n * 4);
+	uint32_t *ohv = dh->hv, *opos = dh->pos, on = dh->nslots;
+	dh->hv = hv;
+	dh->pos = pos;
+	dh->nslots = n;
+	dh->live = dh->gone = 0;
+	for (uint32_t i = 0; i < on; i++)
+		if (opos[i] != DH_EMPTY && opos[i] != DH_GONE) dh_put(dh, ohv[i], opos[i]);
+	kfree(ohv);
+	kfree(opos);
+	if (nb < ob) dh_uncharge(dh, ob - nb);
+	return 0;
+}
+
+static int dh_insert(ext2_fs_t *fs, ext2_dirhash_t *dh, uint32_t hv, uint32_t pos)
+{
+	if ((dh->live + dh->gone + 1) * 4 > dh->nslots * 3) {
+		uint32_t n = 64;
+		while (n < (dh->live + 1) * 2) n <<= 1;
+		if (dh_resize(fs, dh, n)) return -1;
+	}
+	dh_put(dh, hv, pos);
+	return 0;
+}
+
+static void dh_delete(ext2_dirhash_t *dh, uint32_t hv, uint32_t pos)
+{
+	uint32_t m = dh->nslots - 1;
+	for (uint32_t i = hv & m; dh->pos[i] != DH_EMPTY; i = (i + 1) & m)
+		if (dh->pos[i] == pos && dh->hv[i] == hv) {
+			dh->pos[i] = DH_GONE;
+			dh->live--;
+			dh->gone++;
+			return;
+		}
+}
+
+/* block lbn's room, the array grown to hold it */
+static int dh_set_room(ext2_fs_t *fs, ext2_dirhash_t *dh, uint32_t lbn, uint16_t room)
+{
+	if (lbn >= dh->blkcap) {
+		uint32_t cap = dh->blkcap ? dh->blkcap : 16;
+		while (cap <= lbn) cap *= 2;
+		if (dh_charge(fs, dh, (size_t)(cap - dh->blkcap) * 2)) return -1;
+		uint16_t *r = kmalloc((size_t)cap * 2);
+		if (!r) { dh_uncharge(dh, (size_t)(cap - dh->blkcap) * 2); return -1; }
+		if (dh->room) memcpy(r, dh->room, (size_t)dh->nblocks * 2);
+		kfree(dh->room);
+		dh->room = r;
+		dh->blkcap = cap;
+	}
+	dh->room[lbn] = room;
+	if (lbn >= dh->nblocks) dh->nblocks = lbn + 1;
+	return 0;
+}
+
+/* name's record by the hash: 1 and its position, inode and type; 0 if the
+ * directory has no such name; -1 if a block could not be read (read it whole) */
+static int dh_lookup(ext2_fs_t *fs, ext2_dirhash_t *dh, ext2_inode_t *dir, const char *name,
+                     uint32_t nlen, uint32_t *pos_out, uint32_t *ino_out, uint8_t *ft_out)
+{
+	uint32_t hv = dh_name_hash(name, nlen), m = dh->nslots - 1, best = DH_EMPTY, ino = 0;
+	uint8_t ft = 0;
+	for (uint32_t i = hv & m; dh->pos[i] != DH_EMPTY; i = (i + 1) & m) {
+		uint32_t pos = dh->pos[i];
+		if (pos == DH_GONE || dh->hv[i] != hv || pos >= best) continue;
+		uint32_t off = pos % fs->block_size;
+		uint64_t phys = inode_map_block(fs, dir, pos / fs->block_size);
+		if (!phys) continue;
+		bc_ent_t *e = bget(fs, phys);
+		if (!e) return -1;
+		ext2_dirent_t *de = (ext2_dirent_t *)(e->buf + off);
+		if (off + 8 <= fs->block_size && de->inode && off + 8u + de->name_len <= fs->block_size &&
+		    de->name_len == nlen && memcmp(de->name, name, nlen) == 0) {
+			best = pos;   /* the first, should a damaged directory hold it twice */
+			ino = de->inode;
+			ft = de->file_type;
+		}
+		bput(fs, e);
+	}
+	if (best == DH_EMPTY) return 0;
+	*pos_out = best;
+	*ino_out = ino;
+	if (ft_out) *ft_out = ft;
+	return 1;
+}
+
+/* p's hash, built if p is a large directory and memory allows, else NULL */
+static ext2_dirhash_t *dh_get(ext2_fs_t *fs, ext2_inode_priv_t *p)
+{
+	if (p->dh) {
+		dh_unlink(fs, p->dh);
+		dh_front(fs, p->dh);
+		return p->dh;
+	}
+	uint64_t size = ino_size(&p->raw);
+	uint32_t bs = fs->block_size;
+	if (p->dead || !S_ISDIR(p->raw.i_mode) || size < (uint64_t)DH_MIN_BLOCKS * bs || size >= DH_GONE)
+		return NULL;
+	ext2_dirhash_t *dh = kmalloc(sizeof *dh);
+	if (!dh) return NULL;
+	dh->owner = p;
+	p->dh = dh;
+	dh_front(fs, dh);
+	if (dh_charge(fs, dh, sizeof *dh)) { dh_drop(fs, p); return NULL; }
+	uint32_t nblk = (uint32_t)((size + bs - 1) / bs);
+	for (uint32_t lbn = 0; lbn < nblk; lbn++) {
+		uint64_t phys = inode_map_block(fs, &p->raw, lbn);
+		bc_ent_t *e = phys ? bget(fs, phys) : NULL;
+		if (phys && !e) { dh_drop(fs, p); return NULL; }
+		if (dh_set_room(fs, dh, lbn, e ? dh_block_room(fs, e->buf) : 0)) { if (e) bput(fs, e); dh_drop(fs, p); return NULL; }
+		if (!e) continue;   /* a hole: dir_add_entry passes it too */
+		/* the records dir_find would match, as it walks them */
+		for (uint32_t off = 0; off + 8 <= bs; ) {
+			ext2_dirent_t *de = (ext2_dirent_t *)(e->buf + off);
+			if (de->rec_len < 8 || off + de->rec_len > bs) break;
+			if (de->inode && off + 8u + de->name_len <= bs &&
+			    dh_insert(fs, dh, dh_name_hash(de->name, de->name_len), lbn * bs + off)) {
+				bput(fs, e);
+				dh_drop(fs, p);
+				return NULL;
+			}
+			off += de->rec_len;
+		}
+		bput(fs, e);
+	}
+	return dh;
+}
+
+static int dh_checking(void)
+{
+	if (dh_check < 0) dh_check = cmdline_has("ranix.test_hooks") ? 1 : 0;
+	return dh_check;
+}
+
+static uint32_t dir_find_whole(ext2_fs_t *fs, ext2_inode_t *dir, const char *name, uint8_t *ftype);
+
+/* Add a dirent to a directory. Modifies dir_in in memory; caller writes inode.
+ * With a hash, the first block with room is known and only it is read. */
 static int dir_add_entry(ext2_fs_t *fs, uint32_t dir_ino, ext2_inode_t *dir_in,
                          uint32_t ino, const char *name, uint8_t ftype)
 {
 	uint8_t nlen = 0; while (name[nlen]) nlen++;
-	uint16_t need = (uint16_t)(((uint32_t)8 + nlen + 3u) & ~3u);
+	uint16_t need = dirent_need(nlen);
 	uint8_t *blk = ext2_alloc_page();
 	if (!blk) return -ENOMEM;
 
 	uint64_t dsz = (uint64_t)dir_in->i_size_lo | ((uint64_t)dir_in->i_size_high << 32);
 	uint32_t nblk = (uint32_t)((dsz + fs->block_size - 1) / fs->block_size);
+	ext2_inode_priv_t *dp = (ext2_inode_priv_t *)((char *)dir_in - __builtin_offsetof(ext2_inode_priv_t, raw));
+	ext2_dirhash_t *dh = dp->dh;
+	uint32_t from = 0;
+	if (dh) {   /* the first block with room, or past the last */
+		while (from < dh->nblocks && dh->room[from] < need) from++;
+		if (dh->nblocks != nblk) { dh_drop(fs, dp); dh = NULL; from = 0; }
+	}
 
-	for (uint32_t lbn = 0; lbn < nblk; lbn++) {
+	for (uint32_t lbn = from; lbn < nblk; lbn++) {
 		uint64_t phys = inode_map_block(fs, dir_in, lbn);
-		if (!phys || read_block(fs, phys, blk) != 0) continue;
+		if (!phys || read_block(fs, phys, blk) != 0) {
+			/* it said this block had room: wrong, so drop it and read it all */
+			if (dh) { dh_drop(fs, dp); dh = NULL; lbn = (uint32_t)-1; }
+			continue;
+		}
 		uint32_t off = 0;
 		while (off + 8 <= fs->block_size) {
 			ext2_dirent_t *de = (ext2_dirent_t *)(blk + off);
 			if (de->rec_len < 8 || off + de->rec_len > fs->block_size) break;
-			uint16_t used = de->inode ? (uint16_t)(((uint32_t)8 + de->name_len + 3u) & ~3u) : 0;
+			uint16_t used = de->inode ? dirent_need(de->name_len) : 0;
 			if (used > de->rec_len) break;
 			uint16_t avail = de->rec_len - used;
 			if (avail >= need) {
@@ -2022,11 +2326,15 @@ static int dir_add_entry(ext2_fs_t *fs, uint32_t dir_ino, ext2_inode_t *dir_in,
 				de->file_type = ftype;
 				memcpy(de->name, name, nlen);
 				write_block(fs, phys, blk);
+				if (dh && (dh_insert(fs, dh, dh_name_hash(name, nlen), lbn * fs->block_size + off) ||
+				           dh_set_room(fs, dh, lbn, dh_block_room(fs, blk))))
+					dh_drop(fs, dp);
 				ext2_free_page(blk);
 				return 0;
 			}
 			off += de->rec_len;
 		}
+		if (dh) { dh_drop(fs, dp); dh = NULL; lbn = (uint32_t)-1; }   /* the same */
 	}
 
 	/* Allocate new block for directory */
@@ -2043,6 +2351,9 @@ static int dir_add_entry(ext2_fs_t *fs, uint32_t dir_ino, ext2_inode_t *dir_in,
 	write_block(fs, phys, blk);
 
 	dir_in->i_size_lo = (uint32_t)(dsz + fs->block_size);
+	if (dh && (dh_set_room(fs, dh, nblk, (uint16_t)(fs->block_size - need)) ||
+	           dh_insert(fs, dh, dh_name_hash(name, nlen), nblk * fs->block_size)))
+		dh_drop(fs, dp);
 	ext2_free_page(blk);
 	return 0;
 }
@@ -2056,10 +2367,23 @@ static uint32_t dir_remove_entry(ext2_fs_t *fs, ext2_inode_t *dir_in, const char
 
 	uint64_t dsz = (uint64_t)dir_in->i_size_lo | ((uint64_t)dir_in->i_size_high << 32);
 	uint32_t nblk = (uint32_t)((dsz + fs->block_size - 1) / fs->block_size);
+	ext2_inode_priv_t *dp = (ext2_inode_priv_t *)((char *)dir_in - __builtin_offsetof(ext2_inode_priv_t, raw));
+	ext2_dirhash_t *dh = dp->dh;
+	uint32_t from = 0, only = 0;
+	if (dh) {   /* with a hash only the name's block is read */
+		uint32_t pos, ino;
+		int r = dh_lookup(fs, dh, dir_in, name, nlen, &pos, &ino, NULL);
+		if (r == 1) { from = pos / fs->block_size; only = 1; }
+		else if (r == 0 && !dh_checking()) { ext2_free_page(blk); return 0; }
+		else if (r < 0) { dh_drop(fs, dp); dh = NULL; }
+	}
 
-	for (uint32_t lbn = 0; lbn < nblk; lbn++) {
+	for (uint32_t lbn = from; lbn < nblk; lbn++) {
 		uint64_t phys = inode_map_block(fs, dir_in, lbn);
-		if (!phys || read_block(fs, phys, blk) != 0) continue;
+		if (!phys || read_block(fs, phys, blk) != 0) {
+			if (only) { dh_drop(fs, dp); dh = NULL; only = 0; lbn = (uint32_t)-1; }   /* read it all */
+			continue;
+		}
 		uint32_t off = 0;
 		ext2_dirent_t *prev = NULL;
 		while (off + 8 <= fs->block_size) {
@@ -2073,12 +2397,21 @@ static uint32_t dir_remove_entry(ext2_fs_t *fs, ext2_inode_t *dir_in, const char
 					de->inode = 0; /* mark as deleted */
 				}
 				write_block(fs, phys, blk);
+				if (dh && !only) {   /* the hash said there was no such name */
+					kprintf(KERN_ERR "ext2: directory %u: hash missed '%s' on removal\n", dp->ino, name);
+					dh_drop(fs, dp);
+				} else if (dh) {
+					dh_delete(dh, dh_name_hash(name, nlen), lbn * fs->block_size + off);
+					if (dh_set_room(fs, dh, lbn, dh_block_room(fs, blk))) dh_drop(fs, dp);
+				}
 				ext2_free_page(blk);
 				return found_ino;
 			}
 			prev = de;
 			off += de->rec_len;
 		}
+		/* the hash put the name in this block and it is not there */
+		if (only) { dh_drop(fs, dp); dh = NULL; only = 0; lbn = (uint32_t)-1; }
 	}
 	ext2_free_page(blk);
 	return 0;
@@ -2286,7 +2619,34 @@ static int ext2_truncate(vfs_inode_t *vi, off_t len)
 	return r;
 }
 
+/* name's inode in dir (type in *ftype), or 0: by the hash of a large
+ * directory, else by reading it whole */
 static uint32_t dir_find(ext2_fs_t *fs, ext2_inode_t *dir, const char *name, uint8_t *ftype)
+{
+	size_t len = strlen(name);
+	if (len > 255) return 0;
+	ext2_inode_priv_t *p = (ext2_inode_priv_t *)((char *)dir - __builtin_offsetof(ext2_inode_priv_t, raw));
+	ext2_dirhash_t *dh = dh_get(fs, p);
+	if (dh) {
+		uint32_t pos, ino;
+		uint8_t ft;
+		int r = dh_lookup(fs, dh, dir, name, (uint32_t)len, &pos, &ino, &ft);
+		if (r == 1) { if (ftype) *ftype = ft; return ino; }
+		if (r == 0) {
+			if (!dh_checking()) return 0;
+			uint32_t w = dir_find_whole(fs, dir, name, ftype);
+			if (w) {
+				kprintf(KERN_ERR "ext2: directory %u: hash missed '%s'\n", p->ino, name);
+				dh_drop(fs, p);
+			}
+			return w;
+		}
+		dh_drop(fs, p);   /* a block could not be read: read it whole */
+	}
+	return dir_find_whole(fs, dir, name, ftype);
+}
+
+static uint32_t dir_find_whole(ext2_fs_t *fs, ext2_inode_t *dir, const char *name, uint8_t *ftype)
 {
 	size_t len = strlen(name);
 	uint8_t nlen = (uint8_t)len;
@@ -3262,6 +3622,7 @@ static void ext2_free(ext2_fs_t *fs)
 		while (fs->ihash[i]) {
 			ext2_inode_priv_t *p = fs->ihash[i];
 			fs->ihash[i] = p->hnext;
+			if (p->dh) dh_free_mem(p->dh);
 			kfree(p);
 		}
 	while (fs->ifree) {

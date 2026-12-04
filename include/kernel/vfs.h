@@ -356,6 +356,9 @@ typedef struct vfs_dentry {
                                   * after the last one closes; under grave_lock */
     uint32_t           unlinking;   /* removes of a child name in flight: no lookup
                                      * caches a child meanwhile; under vfs_lock */
+    struct vfs_dentry *hnext, **hpprev;   /* the (parent, name) hash chain, while in a
+                                           * child list; under vfs_lock */
+    uint32_t           hval;
 } vfs_dentry_t;
 
 /* ── mount ───────────────────────────────────────────────── */
