@@ -1371,8 +1371,11 @@ static int syscall_events_ipc(long n, const long *a, long *ret)
 /* The syscall entry from both arches: gate, dispatch by number, then the
  * bookkeeping every return to user mode needs. */
 /* The calls only this arch's ABI still has (open, stat, pipe...): each one
- * the same kernel function its generic successor reaches (asm/syscall_legacy.h) */
-static int syscall_legacy(long n, const long *a, long *ret)
+ * the same kernel function its generic successor reaches (asm/syscall_legacy.h).
+ * ctx is the call's own frame: task->ctx is not, once the call has slept (on
+ * mips it then names the frame the task yielded from, and pipe's second fd,
+ * written there, never reached v1: LTP-style tests hung on a pipe never closed). */
+static int syscall_legacy(arch_context_t *ctx, long n, const long *a, long *ret)
 {
 	switch (n) {
 	ARCH_SYSCALL_LEGACY
@@ -1425,7 +1428,7 @@ void syscall_handle(arch_context_t *ctx)
 	}
 	if (!sec_skip && !syscall_files(n, sargs, &ret) && !syscall_process(ctx, n, sargs, &ret) &&
 	    !syscall_time_net(n, sargs, &ret) && !syscall_events_ipc(n, sargs, &ret) &&
-	    !syscall_legacy(n, sargs, &ret)) {
+	    !syscall_legacy(ctx, n, sargs, &ret)) {
 		if (n >= 428 && n <= 433) {
 			/* The new mount API (open_tree, move_mount, fsopen, fsconfig, fsmount,
 			 * fspick; one number on every arch). Ranix has only mount(2), and

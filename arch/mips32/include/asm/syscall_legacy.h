@@ -8,7 +8,8 @@
 #include <asm/cpu.h>   /* mips_cache_sync_all, for cacheflush */
 
 /* The calls o32 keeps from before the *at forms: each the same kernel function
- * its successor reaches (kernel/syscall.c's dispatch; a, ret are its) */
+ * its successor reaches (kernel/syscall.c's dispatch; ctx, a, ret are its:
+ * ctx is the call's own frame, task->ctx is stale once it has slept) */
 /* a 64-bit value from its two 32-bit halves */
 #define O32_LL(hi, lo) (((uint64_t)(uint32_t)(hi) << 32) | (uint32_t)(lo))
 
@@ -17,7 +18,7 @@
 		int fds_[2] = { -1, -1 }; \
 		*ret = sys_pipe2((int*)a[0], 0); \
 		if (*ret == 0 && copy_from_user(fds_, (const void *)a[0], sizeof fds_) == 0) { \
-			*ret = fds_[0]; task_current()->ctx->regs[3] = (uint32_t)fds_[1]; \
+			*ret = fds_[0]; ctx->regs[3] = (uint32_t)fds_[1]; \
 		} \
 		break; } \
 	case SYS_ARCH_OPEN:    *ret = sys_open((const char*)a[0], (int)a[1], (mode_t)a[2]); break; \
@@ -87,7 +88,7 @@
 	case O32_FALLOCATE:   *ret = sys_fallocate((int)a[0], (int)a[1], (off_t)O32_LL(a[2], a[3]), (off_t)O32_LL(a[4], a[5])); break; \
 	case O32_SYNC_FILE_RANGE: { /* fd, pad, offset (a2:a3), nbytes (stack 16:20), flags (stack 24) */ \
 		uint32_t fl_ = 0; \
-		if (copy_from_user(&fl_, (const void *)(uintptr_t)(task_current()->ctx->regs[29] + 24), sizeof fl_)) { *ret = -EFAULT; break; } \
+		if (copy_from_user(&fl_, (const void *)(uintptr_t)(ctx->regs[29] + 24), sizeof fl_)) { *ret = -EFAULT; break; } \
 		*ret = sys_sync_file_range((int)a[0], (off_t)O32_LL(a[2], a[3]), (off_t)O32_LL(a[4], a[5]), fl_); \
 		break; } \
 	case O32_PREADV:      *ret = sys_preadv((int)a[0], (const iovec_t *)a[1], (int)a[2], (off_t)O32_LL(a[4], a[3])); break; \

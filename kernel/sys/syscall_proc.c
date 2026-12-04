@@ -2742,7 +2742,9 @@ static long pvm_check(const iovec_t *u, unsigned long n)
 	for (unsigned long i = 0; i < n; i++) {
 		iovec_t v;
 		if (pvm_iov(u, i, &v)) return -EFAULT;
-		if ((int64_t)v.iov_len < 0) return -EINVAL;
+		/* the sign bit of the ABI's own size_t: widening a 32-bit one to
+		 * int64_t first made iov_len -1 a huge positive length on mips o32 */
+		if (v.iov_len > ((size_t)-1 >> 1)) return -EINVAL;
 	}
 	return 0;
 }
