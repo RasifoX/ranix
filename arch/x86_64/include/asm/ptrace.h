@@ -19,6 +19,8 @@ typedef struct {
 
 /* x86_64 keeps the user-area requests (PEEKUSER, POKEUSER, GETFPREGS) */
 #define ARCH_PTRACE_USER_AREA  1
+/* struct user's u_debugreg[8], as PEEKUSER/POKEUSER address it */
+#define ARCH_PTRACE_DEBUGREG_OFF 848
 
 struct process;
 /* the tracee's saved user context read into / written from user_regs_struct;
@@ -30,5 +32,8 @@ void arch_ptrace_single_step(arch_context_t *c, int on);
 /* the FP register image a tracer sees, and its size; NULL when there is none */
 void *arch_ptrace_fpregs(struct process *t, arch_context_t *c, size_t *len);
 void  arch_ptrace_fpregs_written(struct process *t, arch_context_t *c);   /* after a tracer wrote it */
+/* u_debugreg[n] read (write 0) or written (1), as Linux ptrace_get/set_debugreg */
+long  arch_ptrace_debugreg(struct process *t, unsigned n, uint64_t *val, int write);
+
 
 #endif

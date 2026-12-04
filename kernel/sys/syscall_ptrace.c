@@ -382,7 +382,13 @@ static long ptrace_regs_req(process_t *p, process_t *tracee, long request, uint6
 			int r = ptrace_get_regs(tracee, &ur);
 			if (r) return r;
 			val = ((uint64_t *)&ur)[addr / 8];
-		}                            /* past the registers: debug registers, unused */
+		}
+#ifdef ARCH_PTRACE_DEBUGREG_OFF
+		else if (addr >= ARCH_PTRACE_DEBUGREG_OFF && addr < ARCH_PTRACE_DEBUGREG_OFF + 64) {
+			long r = arch_ptrace_debugreg(tracee, (unsigned)((addr - ARCH_PTRACE_DEBUGREG_OFF) / 8), &val, 0);
+			if (r) return r;
+		}
+#endif
 		return copy_to_user((void *)data, &val, sizeof(val)) ? -14 : 0;
 	}
 
@@ -399,6 +405,12 @@ static long ptrace_regs_req(process_t *p, process_t *tracee, long request, uint6
 		if (tracee->tracer != (pid_t)p->pid) return -ESRCH;
 		ptrace_regs_t ur;
 		if (addr & 7) return -EIO;
+#ifdef ARCH_PTRACE_DEBUGREG_OFF
+		if (addr >= ARCH_PTRACE_DEBUGREG_OFF && addr < ARCH_PTRACE_DEBUGREG_OFF + 64) {
+			uint64_t v = data;
+			return arch_ptrace_debugreg(tracee, (unsigned)((addr - ARCH_PTRACE_DEBUGREG_OFF) / 8), &v, 1);
+		}
+#endif
 		if (addr >= sizeof(ur)) return 0;
 		int r = ptrace_get_regs(tracee, &ur);
 		if (r) return r;

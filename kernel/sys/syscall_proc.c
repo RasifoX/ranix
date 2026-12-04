@@ -2314,6 +2314,7 @@ static void exec_close_cloexec(process_t *p)
 static void exec_reset_signals(process_t *p)
 {
 	p->altstack = (stack_t){0};   /* the old image's stack is gone */
+	memset(p->hwbp, 0, sizeof p->hwbp);   /* and its breakpoints, as Linux flush_ptrace_hw_breakpoint */
 	if (p->sighand->refcount > 1) {
 		sighand_t *priv = sighand_alloc(p->sighand);
 		if (priv) { sighand_put(p->sighand); p->sighand = priv; }

@@ -133,10 +133,13 @@ int vmx_probe(void)
 	               CPU_SECONDARY, CPU_USE_MSR_BITMAPS, &vmx.cpu) ||
 	    ctl_adjust(MSR_IA32_VMX_PROCBASED2, CPU2_EPT | CPU2_UNRESTRICTED_GUEST, 0, &vmx.cpu2) ||
 	    ctl_adjust(tru ? MSR_IA32_VMX_TRUE_EXIT : MSR_IA32_VMX_EXIT,
-	               EXIT_HOST_ADDR64 | EXIT_SAVE_EFER | EXIT_LOAD_EFER | EXIT_SAVE_PAT | EXIT_LOAD_PAT,
+	               EXIT_HOST_ADDR64 | EXIT_SAVE_EFER | EXIT_LOAD_EFER | EXIT_SAVE_PAT | EXIT_LOAD_PAT |
+	               EXIT_SAVE_DEBUG,
 	               0, &vmx.exit) ||
 	    ctl_adjust(tru ? MSR_IA32_VMX_TRUE_ENTRY : MSR_IA32_VMX_ENTRY,
-	               ENTRY_LOAD_EFER | ENTRY_LOAD_PAT, 0, &vmx.entry)) {
+	               /* the guest's DR7 (and IA32_DEBUGCTL) from the VMCS at each entry: the
+	                * TRUE controls let this be 0, and the guest's breakpoints never armed */
+	               ENTRY_LOAD_EFER | ENTRY_LOAD_PAT | ENTRY_LOAD_DEBUG, 0, &vmx.entry)) {
 		kprintf(KERN_INFO "kvm: VT-x lacks a control this KVM needs (EPT, unrestricted guest, virtual NMIs, EFER/PAT switch)\n");
 		return -ENODEV;
 	}
@@ -761,10 +764,24 @@ static int exit_msr(kvm_vcpu_t *v, int write)
 	return v->pvclock_due ? RUN_OUTER : RUN_GUEST;
 }
 
-/* MOV to or from a debug register. The guest's DR0-3 and DR6 are only kept
- * here, never loaded: they are the host's registers too, and guest hardware
- * breakpoints are not worth switching them. DR7 is a VMCS field, so the host's
- * comes back on every exit. DR4/DR5 alias DR6/DR7 while CR4.DE is clear. */
+/* MOV to or from a debug register. The guest's DR0-3 and DR6 are kept here and
+ * loaded into the CPU before an entry while its DR7 enables any breakpoint
+ * (vmx_dr_enter); DR7 is a VMCS field, and an exit puts the host's (0x400)
+ * back. They were never loaded: a guest's breakpoints compared against the
+ * host's registers and never fired (Ranix's own hardware breakpoint test in a
+ * guest; on bare metal it passed). DR4/DR5 alias DR6/DR7 while CR4.DE is clear. */
+/* the guest's breakpoint registers into the CPU when its DR7 arms any: 1 if so */
+static int vmx_dr_enter(const kvm_vcpu_t *v)
+{
+	if (!(vmread(GUEST_DR7) & 0xFF)) return 0;
+	__asm__ volatile("mov %0, %%dr0" :: "r"(v->dr[0]));
+	__asm__ volatile("mov %0, %%dr1" :: "r"(v->dr[1]));
+	__asm__ volatile("mov %0, %%dr2" :: "r"(v->dr[2]));
+	__asm__ volatile("mov %0, %%dr3" :: "r"(v->dr[3]));
+	__asm__ volatile("mov %0, %%dr6" :: "r"(v->dr6));
+	return 1;
+}
+
 static int exit_dr(kvm_vcpu_t *v)
 {
 	uint64_t q = vmread(EXIT_QUALIFICATION);
@@ -1039,8 +1056,14 @@ static int run_loaded(kvm_vcpu_t *v)
 		}
 		inject_events(v);
 		if (v->xcr0 != 7 && avx_on) xsetbv(v->xcr0);
+		int dr_armed = vmx_dr_enter(v);
 		int bad = vmx_enter(&v->g, launched);
 		if (v->xcr0 != 7 && avx_on) xsetbv(7);
+		if (dr_armed) {   /* what a guest #DB left in DR6 is the guest's */
+			uint64_t d6;
+			__asm__ volatile("mov %%dr6, %0" : "=r"(d6));
+			v->dr6 = d6;
+		}
 		if (bad) {
 			ret = fail_entry(v, vmread(VM_INSTRUCTION_ERROR), cpu);
 			break;
