@@ -35,8 +35,21 @@ struct sock_fprog { unsigned short len; struct sock_filter *filter; };
 #define ERRNO(e)       (0x00050000u | (e))
 #define ALLOW          0x7fff0000u
 
+/* seccomp_data's args are 64-bit in the CPU's byte order: the lo word comes
+ * first on a little-endian one, second on a big-endian one (mips o32) */
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define ARG_LO(n) (20 + 8 * (n))
+#define ARG_HI(n) (16 + 8 * (n))
+#else
 #define ARG_LO(n) (16 + 8 * (n))
 #define ARG_HI(n) (20 + 8 * (n))
+#endif
+/* the call libc's mmap makes: mmap2 where the ABI has it (32-bit) */
+#ifdef SYS_mmap2
+#define MMAP_NR SYS_mmap2
+#else
+#define MMAP_NR SYS_mmap
+#endif
 
 static int install(struct sock_filter *f, unsigned short n)
 {
@@ -45,6 +58,7 @@ static int install(struct sock_filter *f, unsigned short n)
 	return prctl(PR_SET_SECCOMP, 2, &p, 0, 0);
 }
 
+#if defined(__x86_64__)
 /* getpriority with six known 64-bit values; returns where the call came from */
 extern char after_call[];
 __attribute__((noinline)) static long call6(long *ret)
@@ -98,6 +112,10 @@ static const char *args_and_ip(void)
 		snprintf(why, sizeof why, "getpriority returned %ld", r);
 	return why;
 }
+#else
+/* the six registers of a raw call are written for x86_64 only */
+static const char *args_and_ip(void) { return NULL; }
+#endif
 
 /* Chromium baseline: socketpair only AF_UNIX (a 32-bit argument: hi word 0 or
  * ~0), mmap flags only within the allowed mask; anything else is refused. */
@@ -112,7 +130,7 @@ static const char *chromium_rules(void)
 		JEQ(0xffffffffu, 0, 8),
 		LD(ARG_LO(0)),
 		JEQ(AF_UNIX, 7, 6),            /* -> allow : refuse */
-		JEQ(SYS_mmap, 0, 6),
+		JEQ(MMAP_NR, 0, 6),
 		LD(ARG_HI(3)),
 		JEQ(0, 0, 3),
 		LD(ARG_LO(3)),

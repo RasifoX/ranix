@@ -43,6 +43,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/prctl.h>
+#include "new_sysnr.h"
 
 #define CALLS_PER_BATCH 2000
 #define NFDS            24
@@ -54,7 +55,10 @@
 static const int excluded[] = {
 	SYS_exit, SYS_exit_group, SYS_kill, SYS_tkill, SYS_tgkill,
 	SYS_rt_sigqueueinfo, SYS_rt_tgsigqueueinfo, SYS_pidfd_send_signal,
-	SYS_fork, SYS_vfork, SYS_clone, SYS_clone3,
+	SYS_fork, SYS_clone, SYS_clone3,
+#ifdef SYS_vfork
+	SYS_vfork,
+#endif
 	SYS_pause, SYS_rt_sigsuspend, SYS_rt_sigtimedwait,   /* would swallow the alarm */
 };
 
@@ -177,7 +181,11 @@ static const shape_t shapes[] = {
 	{ SYS_execve, "spp" }, { SYS_execveat, "fsppi" }, { SYS_wait4, "ipip" }, { SYS_waitid, "iipip" },
 	{ SYS_rt_sigaction, "ippi" }, { SYS_rt_sigprocmask, "ippi" }, { SYS_sigaltstack, "pp" },
 	{ SYS_futex, "piippi" }, { SYS_set_robust_list, "pi" }, { SYS_get_robust_list, "ipp" },
-	{ SYS_set_tid_address, "p" }, { SYS_arch_prctl, "ii" }, { SYS_prctl, "iiiii" },
+	{ SYS_set_tid_address, "p" },
+#ifdef SYS_arch_prctl   /* x86_64's; the order is kept: the seed picks by index */
+	{ SYS_arch_prctl, "ii" },
+#endif
+	{ SYS_prctl, "iiiii" },
 	{ SYS_process_vm_readv, "ipipii" }, { SYS_process_vm_writev, "ipipii" }, { SYS_ptrace, "iipp" },
 	{ SYS_getxattr, "sspi" }, { SYS_setxattr, "sspii" }, { SYS_listxattr, "spi" },
 	{ SYS_removexattr, "ss" }, { SYS_fgetxattr, "fspi" }, { SYS_utimensat, "fspi" },
@@ -185,7 +193,10 @@ static const shape_t shapes[] = {
 	{ SYS_timerfd_settime, "fipp" }, { SYS_timerfd_gettime, "fp" }, { SYS_memfd_create, "si" },
 	{ SYS_mq_open, "siip" }, { SYS_mq_timedsend, "fpiip" }, { SYS_mq_timedreceive, "fpipp" },
 	{ SYS_mq_getsetattr, "fpp" }, { SYS_shmat, "ipi" }, { SYS_shmdt, "p" }, { SYS_shmctl, "iip" },
-	{ SYS_semop, "ipi" }, { SYS_semctl, "iiia" }, { SYS_msgsnd, "ipii" }, { SYS_msgrcv, "ipiii" },
+#ifdef SYS_semop   /* mips o32: semtimedop only */
+	{ SYS_semop, "ipi" },
+#endif
+	{ SYS_semctl, "iiia" }, { SYS_msgsnd, "ipii" }, { SYS_msgrcv, "ipiii" },
 	{ SYS_msgctl, "iip" }, { SYS_io_uring_setup, "ip" }, { SYS_io_uring_enter, "fiiipi" },
 	{ SYS_io_uring_register, "fipi" }, { SYS_seccomp, "iip" }, { SYS_getrandom, "pii" },
 	{ SYS_sched_setaffinity, "iip" }, { SYS_sched_getaffinity, "iip" }, { SYS_prlimit64, "iipp" },

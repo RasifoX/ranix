@@ -50,6 +50,8 @@ static void skip(int s, siginfo_t *si, void *ucv)
 	uc->uc_mcontext.gregs[REG_RIP] += 2;
 	got_sig = -1;
 }
+#elif defined(__mips__)
+#define UD() __asm__ volatile(".word 0xec000000")   /* opcode 59: reserved in MIPS32 r1/r2 */
 #else
 #define UD() __asm__ volatile(".inst 0x00000000")
 #endif

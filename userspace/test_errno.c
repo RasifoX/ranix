@@ -27,6 +27,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "new_sysnr.h"
 
 #define BAD ((void *)0x10000ULL)
 #define ERR(e, x) do { errno = 0; long r_ = (long)(x); if (r_ != -1 || errno != (e)) { \

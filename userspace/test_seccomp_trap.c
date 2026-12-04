@@ -54,9 +54,13 @@ static void on_sys(int sig, siginfo_t *si, void *uc)
 	call = (uintptr_t)si->si_call_addr;
 	/* as Linux (syscall_rollback): the context holds the call as it was made,
 	 * rax the syscall number and rip si_call_addr (Chromium checks both) */
+#if defined(__x86_64__)
 	rax = ((ucontext_t *)uc)->uc_mcontext.gregs[REG_RAX];
 	rip = ((ucontext_t *)uc)->uc_mcontext.gregs[REG_RIP];
 	((ucontext_t *)uc)->uc_mcontext.gregs[REG_RAX] = 4242;
+#else
+	(void)uc;
+#endif
 }
 
 static int install(struct sock_filter *f, unsigned short n)
@@ -95,15 +99,25 @@ static const char *trap_child(void)
 
 	long r = syscall(SYS_getppid);
 	if (got != SIGSYS) return "TRAP: no SIGSYS";
-	if (r != 4242) return "TRAP: rax from the handler is not the result";
 	if (code != 1) return "TRAP: si_code is not SYS_SECCOMP";
 	if (err != 0x42) return "TRAP: si_errno is not the filter's data";
 	if (nr != SYS_getppid) return "TRAP: si_syscall";
+#if defined(__x86_64__)
+	if (r != 4242) return "TRAP: rax from the handler is not the result";
 	if (arch != 0xc000003eu) return "TRAP: si_arch";
 	if (rax != SYS_getppid) return "TRAP: rax in the context is not the syscall number";
 	if (rip != call) return "TRAP: rip in the context is not si_call_addr";
 	if (!call || ((unsigned char *)call)[-2] != 0x0f || ((unsigned char *)call)[-1] != 0x05)
 		return "TRAP: si_call_addr is not just past a syscall instruction";
+#elif defined(__mips__)
+	(void)r;
+	if (arch != 0x00000008u) return "TRAP: si_arch (AUDIT_ARCH_MIPS)";
+	/* the 'syscall' instruction (SPECIAL, function 0x0c) just before it */
+	if (!call || (((uint32_t *)call)[-1] & 0xfc00003fu) != 0x0000000cu)
+		return "TRAP: si_call_addr is not just past a syscall instruction";
+#else
+	(void)r;
+#endif
 	got = 0;
 	syscall(SYS_unlink, path);
 	if (got != SIGSYS || err != 7) return "TRAP on unlink: no SIGSYS";

@@ -42,6 +42,7 @@ static int t_syscalls(void)
 		WANT(waitpid(-1, &st, __WALL) == c);
 		if (WIFEXITED(st)) break;
 		WANT(WIFSTOPPED(st) && WSTOPSIG(st) == (SIGTRAP | 0x80));
+#if defined(__x86_64__)
 		struct user_regs_struct r;
 		struct iovec iov = { &r, sizeof r };
 		WANT(ptrace(PTRACE_GETREGSET, c, NT_PRSTATUS, &iov) == 0 && iov.iov_len == sizeof r);
@@ -50,6 +51,15 @@ static int t_syscalls(void)
 			long pk = ptrace(PTRACE_PEEKUSER, c, offsetof(struct user, regs.orig_rax), 0);
 			WANT(pk == SYS_getppid);
 		}
+#elif defined(__mips__)
+		/* v0 (user-area register 2) holds the number at the entry stop and
+		 * the result at the exit stop; stops alternate entry, exit */
+		long v0 = ptrace(PTRACE_PEEKUSER, c, (void *)2, 0);
+		if (stops % 2 == 0 && v0 == SYS_getppid) seen++;
+		else if (stops % 2 == 1 && seen == 1) { WANT(v0 == getpid()); seen++; }
+#else
+		seen = 2;   /* no register check written for this arch */
+#endif
 		stops++;
 	}
 	WANT(seen == 2 && stops >= 2);

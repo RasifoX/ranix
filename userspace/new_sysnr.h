@@ -36,4 +36,41 @@
 #define SYS_futex_ts SYS_futex
 #endif
 
+/* The time calls on a 32-bit ABI with 64-bit time (musl 1.2: mips o32, i386,
+ * arm32): libc's struct timespec is the *_time64 call's, and the headers name
+ * only those (the old ones as *_time32). The tests write the plain name. */
+#if !defined(SYS_clock_gettime) && defined(SYS_clock_gettime64)
+#define SYS_clock_gettime SYS_clock_gettime64
+#endif
+#if !defined(SYS_clock_getres) && defined(SYS_clock_getres_time64)
+#define SYS_clock_getres SYS_clock_getres_time64
+#endif
+#if !defined(SYS_clock_nanosleep) && defined(SYS_clock_nanosleep_time64)
+#define SYS_clock_nanosleep SYS_clock_nanosleep_time64
+#endif
+#if !defined(SYS_timer_settime) && defined(SYS_timer_settime64)
+#define SYS_timer_settime SYS_timer_settime64
+#endif
+#if !defined(SYS_timerfd_settime) && defined(SYS_timerfd_settime64)
+#define SYS_timerfd_settime SYS_timerfd_settime64
+#endif
+#if !defined(SYS_timerfd_gettime) && defined(SYS_timerfd_gettime64)
+#define SYS_timerfd_gettime SYS_timerfd_gettime64
+#endif
+/* gettimeofday has no 64-bit-time call: the *_time32 one (its timezone, the
+ * second argument, is the same struct) */
+#if !defined(SYS_gettimeofday) && defined(SYS_gettimeofday_time32)
+#define SYS_gettimeofday SYS_gettimeofday_time32
+#endif
+#if !defined(SYS_settimeofday) && defined(SYS_settimeofday_time32)
+#define SYS_settimeofday SYS_settimeofday_time32
+#endif
+/* the same calls under an ABI's older names (mips o32) */
+#if !defined(SYS_newfstatat) && defined(SYS_fstatat64)
+#define SYS_newfstatat SYS_fstatat64
+#endif
+#if !defined(SYS_select) && defined(SYS__newselect)
+#define SYS_select SYS__newselect
+#endif
+
 #endif

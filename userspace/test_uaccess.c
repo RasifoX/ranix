@@ -123,14 +123,17 @@ static void t_counts(void)
 
 static void t_arch(void)
 {
+#ifdef SYS_arch_prctl   /* x86_64's */
 	errno = 0; CHECK(syscall(SYS_arch_prctl, 0x1002 /*SET_FS*/, 0x8000000000000000ULL) == -1 && errno == EPERM);
 	errno = 0; CHECK(syscall(SYS_arch_prctl, 0x1001 /*SET_GS*/, 0xdead000000000000ULL) == -1 && errno == EPERM);
+#endif
 	char *st = malloc(65536);
 	(void)st;
 	errno = 0; CHECK(syscall(SYS_clone, CLONE_VM | CLONE_THREAD | CLONE_SIGHAND | CLONE_SETTLS, st + 65536, 0, 0, 0xdead000000000000ULL) == -1);
 	errno = 0; CHECK(syscall(SYS_clone, CLONE_VM | CLONE_THREAD | CLONE_SIGHAND, 0xdead000000000000ULL, 0, 0, 0) == -1);
 }
 
+#if defined(__x86_64__)   /* hand-made x86_64 frames and entry instructions */
 /* rt_sigreturn with sp in the kernel, then in a hole: SIGSEGV, not a panic or a
  * dump of kernel memory into the registers */
 static void t_sigret_k(void)
@@ -181,6 +184,8 @@ static void t_entry_flags(void)
 	__asm__ volatile("movq %0, %%rsp; movq $15, %%rax; syscall" :: "r"(fr) : "rax", "rcx", "r11", "memory");
 }
 
+#endif
+
 /* A syscall that reschedules can resume a kernel task; it must not do so on a GS
  * base chosen here. The base is the fuzzer's own 0x40: on low RAM a per-CPU read
  * through it returns BIOS vectors. */
@@ -188,7 +193,9 @@ static void t_user_gs(void)
 {
 	pid_t p = fork();
 	if (p == 0) { alarm(40); for (;;) sched_yield(); }   /* outlives us if our alarm fires */
+#ifdef SYS_arch_prctl
 	CHECK(syscall(SYS_arch_prctl, 0x1001 /*SET_GS*/, 0x40UL) == 0);
+#endif
 	time_t end = time(NULL) + 10;   /* slow under emulation, and our alarm is 30 s */
 	for (int i = 0; i < 200000 && time(NULL) < end; i++) sched_yield();
 	for (int i = 0; i < 200; i++) usleep(1000);
@@ -206,6 +213,7 @@ static void t_handler_rip(void)
 	raise(SIGUSR1);
 }
 
+#if defined(__x86_64__)
 /* the frame goes on a read-only stack: mapped, so the old check passed it */
 static void t_ro_stack(void)
 {
@@ -222,6 +230,7 @@ static void t_ro_stack(void)
 	register long rsi __asm__("rsi") = SIGUSR1;
 	__asm__ volatile("movq %1, %%rsp; syscall" : "+r"(rax) : "r"(ro + 8000), "r"(rdi), "r"(rsi) : "rcx", "r11", "memory");
 }
+#endif
 
 static void t_remote(void)
 {
@@ -381,14 +390,18 @@ int main(void)
 	in_child("longpath", t_longpath, 0);
 	in_child("counts", t_counts, 0);
 	in_child("arch", t_arch, 0);
+#if defined(__x86_64__)
 	in_child("sigret-k", t_sigret_k, SIGSEGV);
 	in_child("sigret-b", t_sigret_b, SIGSEGV);
 	in_child("sigret-rip", t_sigret_rip, SIGSEGV);
 	in_child("sigret-fx", t_sigret_fx, 0);
 	in_child("entry-flags", t_entry_flags, 0);
+#endif
 	in_child("user-gs", t_user_gs, 0);
 	in_child("handler-rip", t_handler_rip, SIGSEGV);
+#if defined(__x86_64__)
 	in_child("ro-stack", t_ro_stack, SIGSEGV);
+#endif
 	in_child("remote", t_remote, 0);
 	in_child("ptrace", t_ptrace, 0);
 	in_child("mq", t_mq, 0);

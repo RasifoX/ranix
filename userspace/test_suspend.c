@@ -44,6 +44,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "../include/uapi/vdso.h"   /* struct vdso_vvar, VVAR_VADDR */
+#include "new_sysnr.h"
 
 static int64_t ns_of(struct timespec t) { return (int64_t)t.tv_sec * 1000000000LL + t.tv_nsec; }
 

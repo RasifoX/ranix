@@ -13,6 +13,10 @@
 #include <string.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#ifndef SEEK_DATA   /* musl before 1.2.4 does not name them (Linux 3.1 values) */
+#define SEEK_DATA 3
+#define SEEK_HOLE 4
+#endif
 
 #define FAIL(...) do { printf("FAIL " __VA_ARGS__); putchar('\n'); return 1; } while (0)
 #define PG 4096

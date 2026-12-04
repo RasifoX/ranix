@@ -23,6 +23,7 @@
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+#include "new_sysnr.h"
 
 static int fails;
 #define WANT(call, err, what) do { errno = 0; long _r = (long)(call); \
