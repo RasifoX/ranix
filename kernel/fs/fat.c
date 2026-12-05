@@ -1598,6 +1598,7 @@ static int fat_stat(vfs_inode_t *vi, vfs_stat_t *out)
 		out->blocks = (n->size + cb - 1) / cb * fs->sec_per_clus;
 	}
 	out->blocks_known = 1;
+	out->blksize = (uint32_t)cb;   /* Linux fat/exfat getattr: the cluster */
 	mutex_unlock(&fs->lock);
 	return 0;
 }

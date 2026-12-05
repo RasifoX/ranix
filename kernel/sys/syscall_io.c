@@ -1312,7 +1312,7 @@ static long sys_fstat(int fd, linux_stat_t *st)
 	ks.st_nlink   = vfs_stat_nlink(&vs);
 	ks.st_uid     = vs.uid;
 	ks.st_gid     = vs.gid;
-	ks.st_blksize = 4096;
+	ks.st_blksize = vfs_stat_blksize(&vs);
 	ks.st_blocks  = vfs_stat_blocks(&vs);
 	return copy_to_user(st, &ks, sizeof(ks)) ? -14 : 0;
 }

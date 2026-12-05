@@ -28,7 +28,9 @@ typedef struct block_device {
     /* Write protection. Every disk starts read-only unless ranix.disk.rw names it. */
     volatile int ro;
     volatile int ro_user;                     /* ro was set by BLKROSET on a writable disk: BLKROSET 0 may clear it */
-    uint64_t    ro_denied;                   /* writes refused since boot */
+    unsigned long ra_pages;                   /* BLKRASET readahead, in pages; valid when ra_set */
+    int         ra_set;                       /* else the Linux default (VM_READAHEAD_PAGES) */
+    uint64_t    ro_denied;                  /* writes refused since boot */
     struct block_device *parent;              /* the disk of a partition, else NULL */
     uint32_t     lba_size;                    /* device logical block, 0 meaning 512 */
     char         serial[48];                  /* drive serial, empty if unknown */

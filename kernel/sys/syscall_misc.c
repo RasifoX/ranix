@@ -588,6 +588,10 @@ static long sys_alarm(unsigned int seconds)
 	 * (a nested tick on aarch64, or a cross-CPU tick) and report/leave a torn value. */
 	uint64_t sf = spin_lock_irq(&sched_lock);
 	unsigned int remaining = (unsigned int)(p->itimer_value / TIMER_HZ);
+	/* Linux alarm_setitimer (do_getitimer's it_value): round to the nearest
+	 * second, but never report 0 while time remains */
+	uint64_t usec = (p->itimer_value % TIMER_HZ) * 1000000ULL / TIMER_HZ;
+	if ((!remaining && usec) || usec >= 500000) remaining++;
 	uint64_t nv = (uint64_t)seconds * TIMER_HZ;
 	sched_itimer_account(p->itimer_value, nv);
 	p->itimer_value    = nv;
@@ -993,12 +997,22 @@ static long sys_sync(void)
  * they made this the largest frame in the kernel (8.3 KB of a 16 KB stack); a
  * disk mount runs deep (ext2 log start, NVMe read) and a timer interrupt on top
  * ran the stack off its end (c-umountbusy, 11-26). */
+/* Linux path_mount looks the mount point up first: nothing there is ENOENT
+ * whatever else is wrong with the call (LTP mount02) */
+static vfs_dentry_t *mount_point_lookup(const char *ktarget)
+{
+	vfs_dentry_t *d = vfs_dentry_resolve(ktarget);
+	return d && d->inode ? d : NULL;
+}
+
 static long sys_mount_in(const char *source, const char *target, const char *fstype,
                          unsigned long flags, const void *data, char *ktarget, char *ksrc)
 {
 	char kfstype[64];
 	int tr = resolve_path(ktarget, AT_FDCWD, target);
 	if (tr) return tr;
+	vfs_dentry_t *mpd = mount_point_lookup(ktarget);
+	if (!mpd) return task_current()->walk_denied ? -EACCES : -ENOENT;
 
 	/* mount --make-{private,slave,unbindable,shared}[r]: source and fstype
 	 * are ignored and may be NULL (unshare -m, systemd, container runtimes).
@@ -1096,6 +1110,10 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 			bd = block_partition_add(bd, lba, bd->size_blocks - lba, ++slices, NULL);
 			if (!bd) return -ENOMEM;
 		}
+		/* Linux do_add_mount: a directory root needs a directory mount point */
+		if (!S_ISDIR(mpd->inode->mode)) return -ENOTDIR;
+		/* ... and the same filesystem on the same mount point is EBUSY */
+		if (vfs_mounted_here(ktarget, bd)) return -EBUSY;
 		return vfs_mount_flags(ktarget, fsname, bd, mflags) == 0 ? 0 : -22;
 	}
 
@@ -1131,13 +1149,16 @@ static long sys_umount2(const char *target, int flags)
 	 * MNT_FORCE asks filesystems that can abort pending I/O, none here does */
 	if (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW)) return -EINVAL;
 	if ((flags & MNT_EXPIRE) && (flags & (MNT_FORCE | MNT_DETACH))) return -EINVAL;
-	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
 	PATHBUF(kpath);
 	if (!kpath) return -ENOMEM;
 	int r = resolve_path(kpath, AT_FDCWD, target);
 	if (r) return r;
-	r = vfs_umount(kpath, flags & MNT_DETACH);
-	return r == 0 || r == -16 ? r : -22;
+	/* Linux ksys_umount: the lookup (ENOENT, ENAMETOOLONG, ...) comes before
+	 * can_umount's may_mount (EPERM) and its EINVAL for a non-mountpoint */
+	if (!vfs_dentry_resolve(kpath)) return task_current()->walk_denied ? -EACCES : -ENOENT;
+	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
+	r = (flags & MNT_EXPIRE) ? vfs_umount_expire(kpath) : vfs_umount(kpath, flags & MNT_DETACH);
+	return r == 0 || r == -EBUSY || r == -EAGAIN || r == -ENOENT ? r : -EINVAL;
 }
 
 static long sys_sethostname(const char *name, size_t len)
@@ -2308,7 +2329,7 @@ fill:;
 	linux_statx_t sx;
 	memset(&sx, 0, sizeof(sx));
 	sx.stx_mask       = 0x7FF;
-	sx.stx_blksize    = 4096;
+	sx.stx_blksize    = vfs_stat_blksize(&ks);
 	sx.stx_nlink      = vfs_stat_nlink(&ks);
 	sx.stx_uid        = ks.uid;
 	sx.stx_gid        = ks.gid;

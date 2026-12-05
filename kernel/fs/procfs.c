@@ -190,6 +190,7 @@ static int fill_mounts(char *buf, size_t sz)
 #include <kernel/board.h>
 #include <kernel/fs/procfs.h>
 #include <kernel/errno.h>
+#include <kernel/csprng.h>
 #include <kernel/tty/splash.h>
 
 /* the reader's CLOCK_BOOTTIME, as Linux: suspend and its time namespace counted
@@ -787,6 +788,22 @@ typedef struct {
 #define PROC_F_SYS_MSG_NEXT_ID 133   /* /proc/sys/kernel/msg_next_id */
 #define PROC_F_SYS_OSRELEASE   134   /* /proc/sys/kernel/osrelease: uname's release */
 #define PROC_F_SYS_KVERSION    135   /* /proc/sys/kernel/version: uname's version */
+#define PROC_F_SYS_KEYS_FIRST  136   /* 136..141: /proc/sys/kernel/keys/{maxkeys,maxbytes,root_maxkeys,root_maxbytes,gc_delay,persistent_keyring_expiry} */
+#define SYS_KEYS_N             6
+
+/* Linux security/keys/key.c and persistent.c defaults. There is no key store to
+ * apply them to; they are kept so the tunables read and write as on Linux. */
+static const char *const sys_keys_names[SYS_KEYS_N] = {
+	"maxkeys", "maxbytes", "root_maxkeys", "root_maxbytes", "gc_delay", "persistent_keyring_expiry",
+};
+static int sys_keys_val[SYS_KEYS_N] = { 200, 20000, 1000000, 25000000, 300, 3 * 24 * 3600 };
+#define PROC_F_SYS_RANDOM_FIRST 150   /* 150..155: /proc/sys/kernel/random/... */
+#define SYS_RANDOM_N            6
+/* Linux drivers/char/random.c (5.18+): the pool is a fixed 256 bits and always
+ * counted full once seeded; boot_id is one uuid per boot, uuid a new one per read. */
+static const char *const sys_random_names[SYS_RANDOM_N] = {
+	"entropy_avail", "poolsize", "boot_id", "uuid", "urandom_min_reseed_secs", "write_wakeup_threshold",
+};
 #define PROC_F_SYS_PIPE_USER_SOFT 129   /* /proc/sys/fs/pipe-user-pages-soft */
 #define PROC_F_SYS_PIPE_USER_HARD 130   /* /proc/sys/fs/pipe-user-pages-hard */
 static int fill_proc_corefilter(char *buf, size_t sz, int pid);
@@ -1092,6 +1109,42 @@ static int fill_proc_oom(char *tmp, int type, int pid)
 }
 
 /* The /proc/sys files that print one fixed or global value; 0 for any other type. */
+/* a version 4 uuid in Linux's text form, as random.c proc_do_uuid */
+static int put_uuid(char *tmp, size_t sz, uint8_t u[16])
+{
+	static const char hex[] = "0123456789abcdef";
+	u[6] = (u[6] & 0x0f) | 0x40;
+	u[8] = (u[8] & 0x3f) | 0x80;
+	int n = 0;
+	for (int i = 0; i < 16 && (size_t)n + 3 < sz; i++) {
+		if (i == 4 || i == 6 || i == 8 || i == 10) tmp[n++] = '-';
+		tmp[n++] = hex[u[i] >> 4];
+		tmp[n++] = hex[u[i] & 15];
+	}
+	tmp[n++] = '\n';
+	return n;
+}
+
+static int fill_sys_random(char *tmp, size_t sz, int k)
+{
+	static uint8_t boot_id[16];
+	static int boot_id_set;
+	uint8_t u[16];
+	pb_t b = { tmp, sz };
+	switch (k) {
+	case 0: case 1: pb_u64(&b, 256); break;
+	case 2:
+		if (!boot_id_set) { csprng_bytes(boot_id, sizeof(boot_id)); boot_id_set = 1; }
+		memcpy(u, boot_id, sizeof(u));
+		return put_uuid(tmp, sz, u);
+	case 3: csprng_bytes(u, sizeof(u)); return put_uuid(tmp, sz, u);
+	case 4: pb_u64(&b, 60); break;
+	default: pb_u64(&b, 896); break;
+	}
+	pb_char(&b, '\n');
+	return (int)(sz - b.rem);
+}
+
 static int fill_sysctl(char *tmp, size_t sz, int type)
 {
 	int n = 0;
@@ -1160,6 +1213,10 @@ static int fill_sysctl(char *tmp, size_t sz, int type)
 	case PROC_F_SYS_SUID_DUMPABLE:  { pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)suid_dumpable); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_LEASE_BREAK:    { pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)vfs_lease_break_time); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_NR_OPEN:        { pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)fs_nr_open); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_KEYS_FIRST ... PROC_F_SYS_KEYS_FIRST + SYS_KEYS_N - 1:
+		{ pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)sys_keys_val[type - PROC_F_SYS_KEYS_FIRST]); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_RANDOM_FIRST ... PROC_F_SYS_RANDOM_FIRST + SYS_RANDOM_N - 1:
+		n = fill_sys_random(tmp, sz, type - PROC_F_SYS_RANDOM_FIRST); break;
 	default: n = 0; break;
 	}
 	return n;
@@ -1505,6 +1562,19 @@ static ssize_t sysctl_write_inotify(int type, const void *buf, size_t len)
 	return (ssize_t)len;
 }
 
+static ssize_t sysctl_write_root_int(const char *buf, size_t len, long max, int *out);
+
+/* kernel.keys.*: Linux security/keys/sysctl.c, proc_dointvec_minmax: quotas from 1, root only */
+static ssize_t sysctl_write_keys(int k, const void *buf, size_t len)
+{
+	int v = sys_keys_val[k];
+	ssize_t r = sysctl_write_root_int(buf, len, 0x7fffffff, &v);
+	if (r < 0) return r;
+	if (v < (k < 4 ? 1 : 0)) return -EINVAL;
+	sys_keys_val[k] = v;
+	return r;
+}
+
 /* A root-only number 0..max (vm.swappiness, vm.swap_drain): a shell's newline,
  * written apart, is taken as nothing. */
 static ssize_t sysctl_write_root_int(const char *buf, size_t len, long max, int *out)
@@ -1669,8 +1739,8 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 		*m->v = v;
 		return r;
 	}
-	if (pr->type >= PROC_F_SYS_INOTIFY_FIRST && pr->type <= PROC_F_SYS_INOTIFY_FIRST + 2)
-		return sysctl_write_inotify(pr->type, buf, len);
+	if (pr->type >= PROC_F_SYS_INOTIFY_FIRST && pr->type <= PROC_F_SYS_INOTIFY_FIRST + 2) return sysctl_write_inotify(pr->type, buf, len);
+	if ((unsigned)(pr->type - PROC_F_SYS_KEYS_FIRST) < SYS_KEYS_N) return sysctl_write_keys(pr->type - PROC_F_SYS_KEYS_FIRST, buf, len);
 	if (pr->type == PROC_F_SYS_IP_FORWARD) return sysctl_write_ip_forward(buf, len);
 	if (pr->type == PROC_F_SYS_PID_MAX) {   /* kernel.pid_max: root, 301..PID_MAX_LIMIT (Linux EINVAL outside) */
 		int v = 0;
@@ -3950,6 +4020,7 @@ static vfs_inode_t *procfs_sysfile_inode(int type)
 	           type == PROC_F_SYS_PIPE_USER_SOFT || type == PROC_F_SYS_PIPE_USER_HARD ||
 	           (type >= PROC_F_SYS_INOTIFY_FIRST && type <= PROC_F_SYS_INOTIFY_FIRST + 2) ||
 	           (type >= PROC_F_SYS_MQ_FIRST && type <= PROC_F_SYS_MQ_FIRST + 4) ||
+	           (type >= PROC_F_SYS_KEYS_FIRST && type < PROC_F_SYS_KEYS_FIRST + SYS_KEYS_N) ||
 	           type == PROC_F_SYS_IP_FORWARD ||
 	           type == PROC_F_SYS_PID_MAX ||
 	           type == PROC_F_SYS_SUID_DUMPABLE ||
@@ -3971,6 +4042,75 @@ static vfs_inode_t *procfs_sysfile_inode(int type)
 	return in;
 }
 
+/* /proc/sys/kernel/keys */
+static vfs_inode_t *procfs_syskeysdir_lookup(vfs_inode_t *dir, const char *name)
+{
+	(void)dir;
+	for (int i = 0; i < SYS_KEYS_N; i++)
+		if (strcmp(sys_keys_names[i], name) == 0)
+			return procfs_sysfile_inode(PROC_F_SYS_KEYS_FIRST + i);
+	return NULL;
+}
+static int procfs_syskeysdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	(void)dir;
+	if (idx >= SYS_KEYS_N) return -1;
+	out->ino = proc_file_ino(-1, PROC_F_SYS_KEYS_FIRST + (int)idx); out->mode = S_IFREG | 0644; out->next_off = idx + 1;
+	size_t nlen = strlen(sys_keys_names[idx]);
+	memcpy(out->name, sys_keys_names[idx], nlen + 1);
+	return 0;
+}
+static int procfs_syssubdir_stat(vfs_inode_t *in, vfs_stat_t *out);
+static vfs_iops_t procfs_syskeysdir_iops = {
+	.lookup  = procfs_syskeysdir_lookup,
+	.readdir = procfs_syskeysdir_readdir,
+	.stat    = procfs_syssubdir_stat,
+};
+static vfs_inode_t *procfs_syskeysdir_inode(void)
+{
+	static vfs_inode_t d; static int init = 0;
+	if (!init) {
+		memset(&d, 0, sizeof(d)); d.ino = 0xa110; d.mode = S_IFDIR | 0555;
+		d.nlink = 2; d.refcount = 1; d.iops = &procfs_syskeysdir_iops;
+		d.fops = &procfs_dir_fops; d.cached = 1; init = 1;
+	}
+	return &d;
+}
+
+/* /proc/sys/kernel/random: read-only here (Linux lets root write the two numbers; nothing uses them) */
+static vfs_inode_t *procfs_sysrandomdir_lookup(vfs_inode_t *dir, const char *name)
+{
+	(void)dir;
+	for (int i = 0; i < SYS_RANDOM_N; i++)
+		if (strcmp(sys_random_names[i], name) == 0)
+			return procfs_sysfile_inode(PROC_F_SYS_RANDOM_FIRST + i);
+	return NULL;
+}
+static int procfs_sysrandomdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	(void)dir;
+	if (idx >= SYS_RANDOM_N) return -1;
+	out->ino = proc_file_ino(-1, PROC_F_SYS_RANDOM_FIRST + (int)idx); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
+	size_t nlen = strlen(sys_random_names[idx]);
+	memcpy(out->name, sys_random_names[idx], nlen + 1);
+	return 0;
+}
+static vfs_iops_t procfs_sysrandomdir_iops = {
+	.lookup  = procfs_sysrandomdir_lookup,
+	.readdir = procfs_sysrandomdir_readdir,
+	.stat    = procfs_syssubdir_stat,
+};
+static vfs_inode_t *procfs_sysrandomdir_inode(void)
+{
+	static vfs_inode_t d; static int init = 0;
+	if (!init) {
+		memset(&d, 0, sizeof(d)); d.ino = 0xa111; d.mode = S_IFDIR | 0555;
+		d.nlink = 2; d.refcount = 1; d.iops = &procfs_sysrandomdir_iops;
+		d.fops = &procfs_dir_fops; d.cached = 1; init = 1;
+	}
+	return &d;
+}
+
 /* /proc/sys/kernel */
 static vfs_inode_t *procfs_syskerneldir_lookup(vfs_inode_t *dir, const char *name)
 {
@@ -3978,12 +4118,20 @@ static vfs_inode_t *procfs_syskerneldir_lookup(vfs_inode_t *dir, const char *nam
 	for (int i = 0; i < SYS_KERNEL_N; i++)
 		if (strcmp(sys_kernel_files[i].name, name) == 0)
 			return procfs_sysfile_inode(sys_kernel_files[i].type);
+	if (strcmp(name, "keys") == 0) return procfs_syskeysdir_inode();
+	if (strcmp(name, "random") == 0) return procfs_sysrandomdir_inode();
 	return NULL;
 }
 static int procfs_syskerneldir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	(void)dir;
-	if (idx >= (uint32_t)SYS_KERNEL_N) return -1;
+	if (idx == (uint32_t)SYS_KERNEL_N || idx == (uint32_t)SYS_KERNEL_N + 1) {
+		int r = idx != (uint32_t)SYS_KERNEL_N;
+		out->ino = r ? 0xa111 : 0xa110; out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+		memcpy(out->name, r ? "random" : "keys", r ? 7 : 5);
+		return 0;
+	}
+	if (idx > (uint32_t)SYS_KERNEL_N + 1) return -1;
 	out->ino = proc_file_ino(-1, sys_kernel_files[idx].type); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
 	const char *n = sys_kernel_files[idx].name;
 	int nlen = 0; while (n[nlen]) nlen++;

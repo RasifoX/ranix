@@ -186,9 +186,51 @@ static ssize_t urandom_read(vfs_file_t *f, void *buf, size_t len)
 	return (ssize_t)done;
 }
 
+/* Linux random_ioctl (drivers/char/random.c, 5.18+: the entropy count is 256
+ * once the pool is initialised, which the generator is by the time userspace
+ * runs). RNDGETPOOL is gone there too. */
+#define RNDGETENTCNT    0x80045200u
+#define RNDADDTOENTCNT  0x40045201u
+#define RNDADDENTROPY   0x40085203u
+#define RNDZAPENTCNT    0x5204u
+#define RNDCLEARPOOL    0x5206u
+#define RNDRESEEDCRNG   0x5207u
+
+static int urandom_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
+{
+	(void)f;
+	void *ua = (void *)(uintptr_t)arg;
+	if (cmd == RNDGETENTCNT) {
+		int v = 256;
+		return copy_to_user(ua, &v, sizeof(v)) ? -EFAULT : 0;
+	}
+	if (cmd != RNDADDTOENTCNT && cmd != RNDADDENTROPY && cmd != RNDZAPENTCNT &&
+	    cmd != RNDCLEARPOOL && cmd != RNDRESEEDCRNG)
+		return -ENOTTY;
+	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
+	if (cmd == RNDADDTOENTCNT) {
+		int v;
+		return copy_from_user(&v, ua, sizeof(v)) ? -EFAULT : 0;
+	}
+	if (cmd == RNDADDENTROPY) {
+		int hdr[2];   /* entropy_count, buf_size; the bytes follow */
+		if (copy_from_user(hdr, ua, sizeof(hdr))) return -EFAULT;
+		if (hdr[1] < 0) return -EINVAL;
+		uint8_t tmp[256];
+		for (int done = 0; done < hdr[1]; ) {
+			int n = hdr[1] - done < (int)sizeof(tmp) ? hdr[1] - done : (int)sizeof(tmp);
+			if (copy_from_user(tmp, (uint8_t *)ua + sizeof(hdr) + done, (size_t)n)) return -EFAULT;
+			csprng_add_entropy(tmp, (size_t)n);
+			done += n;
+		}
+	}
+	return 0;   /* zap/clear are no-ops, the reseed is continuous here */
+}
+
 static vfs_fops_t urandom_fops = {
 	.read  = urandom_read,
 	.write = null_write,
+	.ioctl = urandom_ioctl,
 };
 
 /* ── /dev/kmsg ───────────────────────────────────────────────── */

@@ -157,6 +157,7 @@ typedef struct {
     uint8_t  blocks_known;   /* else st_blocks is derived from the size (vfs_stat_blocks) */
     uint8_t  unlinked;       /* no name left (open after unlink, O_TMPFILE): st_nlink is 0 */
     uint8_t  rmdir_own;      /* a directory whose filesystem decides if rmdir may take it (inode's) */
+    uint32_t blksize;        /* st_blksize: the filesystem's block (Linux i_blkbits); 0: 4096 */
 } vfs_stat_t;
 
 /* ── filesystem statistics (statfs) ──────────────────────── */
@@ -396,6 +397,7 @@ typedef struct vfs_mount {
     uint32_t           sdev;          /* st_dev of everything on it (major 0); a bind shares its source's */
     uint32_t           files;         /* open files opened through this entry: umount is EBUSY */
     int                gone;          /* out of its table; the last of files frees it */
+    int                expire_mark;   /* MNT_EXPIRE seen once (Linux mnt_expiry_mark) */
     struct vfs_mount  *next;
 } vfs_mount_t;
 
@@ -488,6 +490,8 @@ int              vfs_bind(mnt_namespace_t *ns, vfs_dentry_t *mp, vfs_dentry_t *d
                           const char *path, unsigned long flags);
 vfs_dentry_t    *vfs_follow_in(mnt_namespace_t *ns, vfs_dentry_t *d);
 int        vfs_umount(const char *path, int detach);   /* detach: MNT_DETACH, users keep what they hold */
+int        vfs_umount_expire(const char *path);        /* MNT_EXPIRE: -EAGAIN on the first call, then as vfs_umount */
+int        vfs_mounted_here(const char *path, void *bdev);   /* 1: bdev is already mounted at path */
 /* the mount table changed (mount, umount): /proc/<pid>/mounts and mountinfo
  * pollers see EPOLLPRI; vfs_mounts_event counts the changes */
 void       vfs_mounts_changed(void);
@@ -583,6 +587,7 @@ void       vfs_inode_unorphan(vfs_inode_t *in);                  /* an O_TMPFILE
 int        vfs_fsync_inode(vfs_inode_t *in);                       /* fsync(2)'s write-back of one file */
 int        vfs_inode_getattr(vfs_inode_t *in, vfs_stat_t *out);   /* zeroed, then the filesystem's stat (or the inode's fields) */
 uint64_t   vfs_stat_blocks(const vfs_stat_t *vs);                 /* st_blocks */
+static inline uint32_t vfs_stat_blksize(const vfs_stat_t *vs) { return vs->blksize ? vs->blksize : 4096; }
 uint32_t   vfs_stat_nlink(const vfs_stat_t *vs);                  /* st_nlink */
 int        vfs_lstat(const char *path, vfs_stat_t *out);
 uint32_t vfs_path_sdev(const char *path);   /* st_dev minor of the filesystem path is on */

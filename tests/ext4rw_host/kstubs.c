@@ -14,6 +14,7 @@
 #include <kernel/sync.h>
 #include <kernel/proc.h>
 #include <kernel/fscred.h>
+#include <kernel/capabilities.h>
 #include <kernel/time.h>
 #include <kernel/hal.h>
 #include <kernel/cmdline.h>
@@ -145,3 +146,9 @@ int vfs_iattr_apply(vfs_inode_t *in, const vfs_iattr_t *a)
 	if (a->valid & ATTR_CTIME) { in->ctime = a->ctime; in->ctime_nsec = a->ctime_nsec; }
 	return 0;
 }
+
+/* the inode-flag ioctls (ext2_ioctl): the scenario runs as root on host memory */
+long copy_from_user(void *dst, const void *src, size_t n) { memcpy(dst, src, n); return 0; }
+long copy_to_user(void *dst, const void *src, size_t n) { memcpy(dst, src, n); return 0; }
+int capable_task(struct process *p, int cap) { (void)p; (void)cap; return 1; }
+int fs_owner_or_capable(uid_t iuid, gid_t igid) { (void)iuid; (void)igid; return 1; }

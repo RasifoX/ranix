@@ -2025,6 +2025,7 @@ static vfs_mount_t *mount_alloc(const char *path, const char *fstype, void *data
 	mnt->root       = NULL;
 	mnt->next       = NULL;
 	mnt->bdev       = NULL;
+	mnt->expire_mark = 0;
 	mnt->sdev       = __atomic_add_fetch(&sdev_next, 1, __ATOMIC_SEQ_CST);
 
 	if (fill(mnt, data) != 0) { kfree(mnt); return NULL; }
@@ -2558,7 +2559,7 @@ uint32_t vfs_mounts_event(void) { return mounts_event; }
  * last close frees the entry (the filesystems already outlive kill_sb while an
  * inode is open). A tree still pinned (a cwd, a mount below) stays EBUSY even so:
  * Linux would detach it whole. */
-int vfs_umount(const char *path, int detach)
+static int umount_one(const char *path, int detach, int expire)
 {
 	if (!path || path[0] != '/') return -EINVAL;
 
@@ -2587,6 +2588,13 @@ int vfs_umount(const char *path, int detach)
 	 * other entries show the same filesystem */
 	if (!busy && !detach && mnt->files && root != root_dentry) busy = 1;
 	if (busy) { spin_unlock_irq(&vfs_lock, f); return -EBUSY; } /* EBUSY */
+	/* Linux do_umount MNT_EXPIRE: the first call on an unused mount only marks
+	 * it (xchg of mnt_expiry_mark) and says EAGAIN; the next one goes through */
+	if (expire && !mnt->expire_mark) {
+		mnt->expire_mark = 1;
+		spin_unlock_irq(&vfs_lock, f);
+		return -EAGAIN;
+	}
 
 	if (prev) prev->next = mnt->next;
 	else      mns->mounts = mnt->next;
@@ -2601,6 +2609,25 @@ int vfs_umount(const char *path, int detach)
 	if (kill_sb) kill_sb(priv);
 	mount_free(mnt);
 	return 0;
+}
+
+int vfs_umount(const char *path, int detach) { return umount_one(path, detach, 0); }
+int vfs_umount_expire(const char *path)      { return umount_one(path, 0, 1); }
+
+/* Linux do_add_mount: "Refuse the same filesystem on the same mount point"
+ * (EBUSY). A device is one superblock here, so a mount of bdev at path whose
+ * root is what path resolves to is that case. */
+int vfs_mounted_here(const char *path, void *bdev)
+{
+	vfs_dentry_t *top = vfs_dentry_resolve(path);   /* follows the mount */
+	if (!top || !bdev) return 0;
+	mnt_namespace_t *mns = current_mnt_ns();
+	int hit = 0;
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	for (vfs_mount_t *m = mns->mounts; m; m = m->next)
+		if (m->root == top && m->bdev == bdev) { hit = 1; break; }
+	spin_unlock_irq(&vfs_lock, f);
+	return hit;
 }
 
 /* ── fd_table ────────────────────────────────────────────── */
@@ -4113,7 +4140,13 @@ int vfs_unlink(const char *path)
 	}
 	vfs_dentry_t *detached = names_detach(parent, fname);
 	int r = parent->inode->iops->unlink(parent->inode, fname);
-	if (r == -1) r = -2;   /* a filesystem's "no such name"; -1 above is EPERM */
+	if (r == -1) {
+		/* -1 is both a filesystem's "no such name" and its EPERM (an immutable or
+		 * append-only file, Linux may_delete): a name still there tells them apart */
+		vfs_inode_t *vi = parent->inode->iops->lookup ? parent->inode->iops->lookup(parent->inode, fname) : NULL;
+		r = vi ? -EPERM : -ENOENT;
+		if (vi && !vi->cached) vfs_inode_free(vi);
+	}
 	names_settle(parent, fname, detached, r == 0);
 	if (r == 0 && vfs_inotify_hook) {
 		/* a file's link count changed (IN_ATTRIB), its name went, then the file */

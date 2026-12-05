@@ -183,6 +183,12 @@ static ssize_t blkdev_write(vfs_file_t *f, const void *buf, size_t len)
  * out, which `fjord disk allow` does. */
 #define BLKROSET       0x125D
 #define BLKROGET       0x125E
+#define BLKRASET       0x1262
+#define BLKRAGET       0x1263
+#define BLKFRASET      0x1264
+#define BLKFRAGET      0x1265
+#define BLK_RA_PAGE    4096UL
+#define BLK_RA_DEFAULT_PAGES 32UL   /* Linux VM_READAHEAD_PAGES: 128 KiB */
 #define BLKGETSIZE     0x1260
 #define BLKSSZGET      0x1268
 #define BLKGETSIZE64   0x80081272u
@@ -200,6 +206,23 @@ static int blkdev_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
     case BLKROGET: {
         int v = bd->ro ? 1 : 0;
         return copy_to_user(ua, &v, sizeof(v)) ? -14 : 0;
+    }
+    /* Linux blkdev_common_ioctl: readahead in 512-byte sectors, kept in pages on
+     * the disk (a partition shares its disk's); setting needs CAP_SYS_ADMIN (EACCES) */
+    case BLKRAGET: case BLKFRAGET: {
+        if (!arg) return -EINVAL;
+        block_device_t *rd = bd;
+        while (rd->parent) rd = rd->parent;
+        long v = (long)((rd->ra_set ? rd->ra_pages : BLK_RA_DEFAULT_PAGES) * BLK_RA_PAGE / 512);
+        return copy_to_user(ua, &v, sizeof(v)) ? -14 : 0;
+    }
+    case BLKRASET: case BLKFRASET: {
+        if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EACCES;
+        block_device_t *rd = bd;
+        while (rd->parent) rd = rd->parent;
+        rd->ra_pages = (unsigned long)((arg * 512) / BLK_RA_PAGE);
+        rd->ra_set = 1;
+        return 0;
     }
     case BLKGETSIZE: {
         unsigned long v = (unsigned long)bd->size_blocks;
