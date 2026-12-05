@@ -20,6 +20,8 @@ int  ext2_sync_inode_fs(vfs_inode_t *in);
 extern uint64_t host_writes;
 extern volatile uint64_t kernel_ticks;
 int  host_crash_after(void);
+int  ext4rw_ext_stage(uint64_t sectors);   /* extents.c */
+int  host_noext(void);                     /* EXT4RW_NOEXT: a filesystem without extents */
 
 static int fails;
 static uint8_t buf[80000], rbuf[80000];
@@ -138,6 +140,7 @@ int ext4rw_scenario(uint64_t sectors, int mode)
 {
 	static block_device_t dev;
 	static vfs_mount_t mnt;
+	if (mode == 6) return ext4rw_ext_stage(sectors);   /* extent files: extents.c */
 	memcpy(dev.name, "image", 6);
 	dev.size_blocks = sectors;
 	if (ext2_mount(&mnt, &dev)) { host_say("FAIL: mount\n"); return 1; }
@@ -156,7 +159,10 @@ int ext4rw_scenario(uint64_t sectors, int mode)
 	if (mode == 4) {   /* what the log held is replayed at mount; this commits once more */
 		/* lost+found: empty and roomy, unlike a root a crashed run filled */
 		vfs_inode_t *LF = look(R, "lost+found");
-		int cr = LF ? LF->iops->create(LF, nm("after-replay-", (int)(host_writes % 1000)), 0644) : -2;
+		int cr = -2;
+		/* the name comes from the write count, which two runs can share: the next one then */
+		for (int k = 0; LF && k < 50; k++)
+			if ((cr = LF->iops->create(LF, nm("after-replay-", (int)((host_writes + k) % 1000)), 0644)) != -EEXIST) break;
 		EXPECT(cr == 0, "create after replay", cr);
 		mnt.kill_sb(mnt.priv);
 		host_say(fails ? "ext4rw: FAILED\n" : "ext4rw: OK\n");
@@ -229,8 +235,13 @@ int ext4rw_scenario(uint64_t sectors, int mode)
 	if (f14) {
 		uint64_t size0 = f14->size;
 		EXPECT(f14->fops->fallocate != NULL, "an fallocate op that says why not", 0);
-		for (int m = 0; m <= 1; m++)
-			EXPECT(f14->fops->fallocate(f14, m, 0, 3000000) == -EOPNOTSUPP, "fallocate on a block-mapped file", m);
+		if (host_noext()) {
+			for (int m = 0; m <= 1; m++)
+				EXPECT(f14->fops->fallocate(f14, m, 0, 3000000) == -EOPNOTSUPP, "fallocate on a block-mapped file", m);
+		} else {   /* new files of an extents filesystem are extent files: KEEP_SIZE allocates, the truncate frees it */
+			EXPECT(f14->fops->fallocate(f14, 1, 0, 3000000) == 0, "fallocate on a new extent file", 0);
+			EXPECT(f14->iops->truncate(f14, (off_t)size0) == 0, "truncate to the size frees it", 0);
+		}
 		EXPECT(f14->size == size0, "fallocate leaves the size", f14->size);
 	}
 
@@ -238,13 +249,14 @@ int ext4rw_scenario(uint64_t sectors, int mode)
 	vfs_inode_t *L = look(R, "linux");
 	EXPECT(L != NULL || mode == 3, "lookup linux", 0);
 	if (L) {
-		/* an extent file: Linux would add unwritten extents; this driver cannot
-		 * modify a regular file's extent tree, so EOPNOTSUPP and no change */
+		/* an extent file: fallocate adds unwritten extents (extents.c holds it to
+		 * the details), and the size grows as it asks */
 		vfs_inode_t *xf = look(L, "file");
 		if (xf) {
-			uint64_t size0 = xf->size;
-			EXPECT(xf->fops->fallocate && xf->fops->fallocate(xf, 0, 0, 1000000) == -EOPNOTSUPP, "fallocate on an extent file", 0);
-			EXPECT(xf->size == size0, "an extent file keeps its size", xf->size);
+			uint64_t size0 = xf->size, want = host_noext() ? size0 : size0 + 1000000;
+			int fr = xf->fops->fallocate ? xf->fops->fallocate(xf, 0, 0, size0 + 1000000) : -1;
+			EXPECT(fr == (host_noext() ? -EOPNOTSUPP : 0), "fallocate on a Linux file", fr);
+			EXPECT(xf->size == want, "a Linux file's size after fallocate", xf->size);
 		}
 		EXPECT(L->iops->unlink(L, "file") == 0, "unlink an extent file with an xattr block", 0);
 		EXPECT(L->iops->unlink(L, "slow") == 0, "unlink a slow symlink", 0);

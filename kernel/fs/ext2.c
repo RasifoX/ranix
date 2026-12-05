@@ -27,12 +27,15 @@
 
 /*
  * ext2 / ext4 VFS driver. ext2 reads and writes; on ext4 a file with extents is
- * read-only, new files are ext2-style. A filesystem with an internal jbd2 journal
+ * read, written, truncated and fallocated, and a new file gets an extent tree
+ * (see "extent trees: map, insert, remove"). A filesystem with an internal jbd2 journal
  * (ext3) commits metadata through it, in ordered mode, and is recovered at mount.
  *
  * ext4 additions handled:
- *   - Extent tree (EXT4_EXTENTS_FL) for inode block mapping; a directory with
- *     extents grows at its end, and a file's tree is freed with the file
+ *   - Extent tree (EXT4_EXTENTS_FL) for inode block mapping: a regular file's
+ *     tree grows to any depth, is cut by truncate and punch hole and holds
+ *     unwritten extents (fallocate); a directory with extents grows at its
+ *     end (new directories are still block-mapped)
  *   - 64-bit file sizes (i_size_high)
  *   - metadata_csum: superblock, group descriptors, bitmaps, inodes, directory
  *     leaf tails, extent and xattr blocks are written with Linux's checksums,
@@ -317,6 +320,7 @@ typedef struct ext2_fs {
 	 * filesystem's seed. Uninitialised groups (BLOCK_UNINIT, INODE_UNINIT,
 	 * bg_itable_unused) exist only with csum set. */
 	int             csum;
+	int             huge_file;   /* RO_COMPAT_HUGE_FILE: i_blocks has a high half */
 	uint32_t        csum_seed;
 	ext4_geom_t     geom;
 	/* block cache; cache_lock is never held across I/O */
@@ -1292,8 +1296,12 @@ static uint64_t ext4_extent_lookup(ext2_fs_t *fs, uint32_t *tree, uint32_t logic
 			ext4_extent_t *ext = (ext4_extent_t *)(buf + sizeof(ext4_eh_t));
 			for (int i = 0; i < n; i++) {
 				uint32_t start = ext[i].ee_block;
-				uint32_t len   = ext[i].ee_len & 0x7FFF;
+				/* ee_len above 32768 marks an unwritten extent of ee_len - 32768
+				 * blocks; 32768 itself is a written one of that length */
+				int uw = ext[i].ee_len > 32768;
+				uint32_t len = uw ? ext[i].ee_len - 32768u : ext[i].ee_len;
 				if (logical_blk >= start && logical_blk < start + len) {
+					if (uw) return 0;   /* unwritten reads as a hole: zeros, nothing on disk to read */
 					uint64_t phys = ((uint64_t)ext[i].ee_start_hi << 32) | ext[i].ee_start_lo;
 					return phys + (logical_blk - start);
 				}
@@ -2210,8 +2218,9 @@ static void ext_block_dirty(ext2_fs_t *fs, uint32_t ino, const ext2_inode_t *in,
  * new block: the last extent grows when the block follows it on disk, else a new
  * extent goes in the last leaf. A full root (in the inode) moves down to a leaf
  * block of its own, as Linux's ext4_ext_grow_indepth; a full leaf block gets a
- * new sibling while its parent has room. Directories grow this way; a regular
- * file's tree is never written. Modifies *in; caller writes the inode. 0 if no
+ * new sibling while its parent has room. Directories grow this way (their
+ * blocks always come past the end); a regular file's tree is changed by
+ * ext_map_write and the functions below it. Modifies *in; caller writes the inode. 0 if no
  * block, no room, or a tree this cannot follow. Caller holds fs->lock. */
 static uint64_t ext_append(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *in, uint32_t lbn)
 {
@@ -2323,6 +2332,611 @@ static void ext_free_tree(ext2_fs_t *fs, ext2_inode_t *in, const ext4_eh_t *h, u
 	}
 }
 
+/* ── extent trees: map, insert, remove ───────────────────────────
+ * What Linux's fs/ext4/extents.c does for a regular file, in the pieces this
+ * driver needs. ext_map_write follows ext4_ext_map_blocks (allocate in a hole,
+ * convert an unwritten extent), ext_make_room ext4_ext_create_new_leaf with
+ * ext4_ext_split and ext4_ext_grow_indepth, ext_merge_right
+ * ext4_ext_try_to_merge_right, ext_remove_range ext4_ext_remove_space (with the
+ * depth collapse of ext4_ext_try_to_merge_up), ext_fallocate the unwritten
+ * extents of ext4_fallocate (EXT4_GET_BLOCKS_CREATE_UNWRIT_EXT).
+ * Everything runs under fs->lock. A change of the root is a change of the inode,
+ * which the caller writes; a changed tree block gets its checksum here. */
+
+#define EXT_INIT_MAX_LEN   32768u   /* the longest written extent; ee_len above it marks an unwritten one */
+#define EXT_UNWRIT_MAX_LEN 32767u   /* the longest unwritten extent (ee_len = len + 32768) */
+#define EXT_DEPTH_MAX      4
+
+/* The way down to the leaf that holds (or would hold) a logical block */
+typedef struct {
+	bc_ent_t  *e[EXT_DEPTH_MAX + 1];   /* block of each level; the root (level 0) is in the inode */
+	ext4_eh_t *h[EXT_DEPTH_MAX + 1];
+	int        pos[EXT_DEPTH_MAX + 1]; /* index: the child taken; leaf: last extent starting at or before the block, -1 if none */
+	int        depth;
+} ext_path_t;
+
+static inline ext4_extent_t *ext_at(ext4_eh_t *h, int i) { return (ext4_extent_t *)(h + 1) + i; }
+static inline ext4_extent_idx_t *idx_at(ext4_eh_t *h, int i) { return (ext4_extent_idx_t *)(h + 1) + i; }
+static inline uint64_t idx_leaf(const ext4_extent_idx_t *ix) { return (uint64_t)ix->ei_leaf_hi << 32 | ix->ei_leaf_lo; }
+static inline int ext_is_unwritten(const ext4_extent_t *x) { return x->ee_len > EXT_INIT_MAX_LEN; }
+static inline uint32_t ext_blk_max(const ext2_fs_t *fs) { return (fs->block_size - sizeof(ext4_eh_t)) / sizeof(ext4_extent_t); }
+
+static void ext_set(ext4_extent_t *x, uint64_t lbn, uint32_t len, uint64_t pb, int unwritten)
+{
+	x->ee_block    = (uint32_t)lbn;
+	x->ee_len      = (uint16_t)(len + (unwritten ? EXT_INIT_MAX_LEN : 0));
+	x->ee_start_hi = (uint16_t)(pb >> 32);
+	x->ee_start_lo = (uint32_t)pb;
+}
+
+/* A node read from disk is trusted only after its header is checked: a forged
+ * eh_max or depth must not walk the entries off the page. */
+static int ext_node_ok(const ext4_eh_t *h, int depth, uint32_t cap)
+{
+	return h->eh_magic == EXT4_EXT_MAGIC && h->eh_depth == depth && h->eh_max <= cap &&
+	       h->eh_entries <= h->eh_max;
+}
+
+static void ext_path_put(ext2_fs_t *fs, ext_path_t *p)
+{
+	for (int d = 1; d <= EXT_DEPTH_MAX; d++)
+		if (p->e[d]) { bput(fs, p->e[d]); p->e[d] = NULL; }
+}
+
+/* Linux ext4_find_extent: at each level the last index entry starting at or
+ * before lbn (the first if there is none), then in the leaf the last extent
+ * starting at or before it. The blocks stay held until ext_path_put. */
+static int ext_path_find(ext2_fs_t *fs, ext2_inode_t *in, uint32_t lbn, ext_path_t *p)
+{
+	ext4_eh_t *h = (ext4_eh_t *)in->i_block;
+	memset(p, 0, sizeof *p);
+	if (h->eh_depth > EXT_DEPTH_MAX || !ext_node_ok(h, h->eh_depth, 4)) return -EIO;
+	p->depth = h->eh_depth;
+	p->h[0] = h;
+	for (int d = 0; d < p->depth; d++) {
+		h = p->h[d];
+		if (!h->eh_entries) goto bad;
+		int i = 0;
+		while (i + 1 < h->eh_entries && idx_at(h, i + 1)->ei_block <= lbn) i++;
+		p->pos[d] = i;
+		bc_ent_t *e = bget(fs, idx_leaf(idx_at(h, i)));
+		if (!e) goto bad;
+		p->e[d + 1] = e;
+		p->h[d + 1] = (ext4_eh_t *)e->buf;
+		if (!ext_node_ok(p->h[d + 1], p->depth - d - 1, ext_blk_max(fs))) goto bad;
+	}
+	h = p->h[p->depth];
+	int i = -1;
+	while (i + 1 < h->eh_entries && ext_at(h, i + 1)->ee_block <= lbn) i++;
+	p->pos[p->depth] = i;
+	return 0;
+bad:
+	ext_path_put(fs, p);
+	return -EIO;
+}
+
+/* The first block of the extent after the path's position, or the end of the
+ * block space if there is none: where a hole at the path ends. */
+static uint64_t ext_next_start(ext_path_t *p)
+{
+	ext4_eh_t *h = p->h[p->depth];
+	if (p->pos[p->depth] + 1 < h->eh_entries) return ext_at(h, p->pos[p->depth] + 1)->ee_block;
+	for (int d = p->depth - 1; d >= 0; d--)
+		if (p->pos[d] + 1 < p->h[d]->eh_entries) return idx_at(p->h[d], p->pos[d] + 1)->ei_block;
+	return 0x100000000ull;
+}
+
+/* Linux ext4_ext_correct_indexes: an index entry holds the first block of its
+ * child, so a changed first entry is carried up for as long as it is the first
+ * of its own node. */
+static void ext_sync_keys(ext2_fs_t *fs, uint32_t ino, const ext2_inode_t *in, ext_path_t *p)
+{
+	for (int d = p->depth; d >= 1; d--) {
+		ext4_eh_t *h = p->h[d];
+		if (!h->eh_entries) break;
+		uint32_t key = d == p->depth ? ext_at(h, 0)->ee_block : idx_at(h, 0)->ei_block;
+		ext4_extent_idx_t *ix = idx_at(p->h[d - 1], p->pos[d - 1]);
+		if (ix->ei_block == key) break;
+		ix->ei_block = key;
+		if (d - 1 > 0) ext_block_dirty(fs, ino, in, p->e[d - 1]);
+		if (p->pos[d - 1] != 0) break;
+	}
+}
+
+/* Extents i and i+1 of a leaf that continue each other, logically and on disk
+ * and in the same state, become one (Linux ext4_ext_try_to_merge_right). */
+static void ext_merge_right(ext4_eh_t *h, int i)
+{
+	if (i < 0 || i + 1 >= h->eh_entries) return;
+	ext4_extent_t *a = ext_at(h, i), *b = ext_at(h, i + 1);
+	uint32_t la = ext_len(a), lb = ext_len(b);
+	int uw = ext_is_unwritten(a);
+	if (uw != ext_is_unwritten(b) || (uint64_t)a->ee_block + la != b->ee_block ||
+	    ext_start(a) + la != ext_start(b) || la + lb > (uw ? EXT_UNWRIT_MAX_LEN : EXT_INIT_MAX_LEN))
+		return;
+	a->ee_len = (uint16_t)(la + lb + (uw ? EXT_INIT_MAX_LEN : 0));
+	memmove(b, b + 1, (size_t)(h->eh_entries - i - 2) * sizeof *b);
+	h->eh_entries--;
+	memset(ext_at(h, h->eh_entries), 0, sizeof *b);
+}
+
+static void ext_leaf_insert(ext4_eh_t *h, int at, uint64_t lbn, uint32_t len, uint64_t pb, int uw)
+{
+	ext4_extent_t *x = ext_at(h, at);
+	memmove(x + 1, x, (size_t)(h->eh_entries - at) * sizeof *x);
+	ext_set(x, lbn, len, pb, uw);
+	h->eh_entries++;
+}
+
+/* A new tree block: zeroed, with the header of an empty node of that depth */
+static bc_ent_t *ext_new_node(ext2_fs_t *fs, uint32_t ino, int depth, uint64_t *nb)
+{
+	*nb = alloc_block(fs, (ino - 1) / fs->inodes_per_group);
+	if (!*nb) return NULL;
+	bc_ent_t *e = bnew(fs, *nb);
+	if (!e) { free_block(fs, *nb); return NULL; }
+	memset(e->buf, 0, fs->block_size);
+	ext4_eh_t *h = (ext4_eh_t *)e->buf;
+	h->eh_magic = EXT4_EXT_MAGIC;
+	h->eh_max   = (uint16_t)ext_blk_max(fs);
+	h->eh_depth = (uint16_t)depth;
+	return e;
+}
+
+static void ext_idx_set(ext4_extent_idx_t *ix, uint32_t key, uint64_t blk)
+{
+	memset(ix, 0, sizeof *ix);
+	ix->ei_block   = key;
+	ix->ei_leaf_lo = (uint32_t)blk;
+	ix->ei_leaf_hi = (uint16_t)(blk >> 32);
+}
+
+/* A full root moves down into a block of its own and indexes it (Linux
+ * ext4_ext_grow_indepth): the tree is one level deeper. */
+static int ext_grow(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *in)
+{
+	ext4_eh_t *root = (ext4_eh_t *)in->i_block;
+	uint64_t nb;
+	if (root->eh_depth >= EXT_DEPTH_MAX) return -ENOSPC;
+	bc_ent_t *e = ext_new_node(fs, ino, root->eh_depth, &nb);
+	if (!e) return -ENOSPC;
+	ext4_eh_t *nh = (ext4_eh_t *)e->buf;
+	uint32_t key = !root->eh_entries ? 0 : root->eh_depth ? idx_at(root, 0)->ei_block : ext_at(root, 0)->ee_block;
+	nh->eh_entries = root->eh_entries;
+	memcpy(nh + 1, root + 1, (size_t)root->eh_entries * sizeof(ext4_extent_t));
+	ext_block_dirty(fs, ino, in, e);
+	bput(fs, e);
+	memset(root + 1, 0, 4 * sizeof(ext4_extent_t));
+	ext_idx_set(idx_at(root, 0), key, nb);
+	root->eh_entries = 1;
+	root->eh_depth++;
+	in->i_blocks_lo += fs->sectors_per_block;
+	return 0;
+}
+
+/* The upper half of the full block at level k goes to a new sibling, indexed in
+ * the parent, which has room (Linux ext4_ext_split, which moves what follows the
+ * insertion point; half and half is simpler and leaves both nodes non-empty, so
+ * a failure later never leaves an empty node behind). */
+static int ext_split(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *in, ext_path_t *p, int k)
+{
+	ext4_eh_t *h = p->h[k], *par = p->h[k - 1];
+	int n = h->eh_entries, half = n / 2;
+	uint64_t nb;
+	if (n < 2) return -EIO;
+	bc_ent_t *e = ext_new_node(fs, ino, h->eh_depth, &nb);
+	if (!e) return -ENOSPC;
+	ext4_eh_t *nh = (ext4_eh_t *)e->buf;
+	nh->eh_entries = (uint16_t)(n - half);
+	memcpy(nh + 1, ext_at(h, half), (size_t)(n - half) * sizeof(ext4_extent_t));
+	uint32_t key = h->eh_depth ? idx_at(nh, 0)->ei_block : ext_at(nh, 0)->ee_block;
+	memset(ext_at(h, half), 0, (size_t)(n - half) * sizeof(ext4_extent_t));
+	h->eh_entries = (uint16_t)half;
+	int at = p->pos[k - 1] + 1;
+	memmove(idx_at(par, at + 1), idx_at(par, at), (size_t)(par->eh_entries - at) * sizeof(ext4_extent_idx_t));
+	ext_idx_set(idx_at(par, at), key, nb);
+	par->eh_entries++;
+	ext_block_dirty(fs, ino, in, e);
+	bput(fs, e);
+	ext_block_dirty(fs, ino, in, p->e[k]);
+	if (k - 1 > 0) ext_block_dirty(fs, ino, in, p->e[k - 1]);
+	in->i_blocks_lo += fs->sectors_per_block;
+	return 0;
+}
+
+/* The leaf for lbn gets room for `need` more extents: split, and its parents as
+ * far up as they are full, or the tree deepened. Returns with the path of lbn
+ * held. Only the tree's shape has changed, so a failure here (ENOSPC for a tree
+ * block) leaves the file as it was. */
+static int ext_make_room(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *in, uint32_t lbn, int need, ext_path_t *p)
+{
+	for (int tries = 0; tries < 2 * EXT_DEPTH_MAX + 4; tries++) {
+		int r = ext_path_find(fs, in, lbn, p);
+		if (r) return r;
+		ext4_eh_t *leaf = p->h[p->depth];
+		if (leaf->eh_max - leaf->eh_entries >= need) return 0;
+		int k = p->depth;   /* the highest of the full nodes standing one on another from the leaf */
+		while (k > 0 && p->h[k - 1]->eh_entries >= p->h[k - 1]->eh_max) k--;
+		r = k == 0 ? ext_grow(fs, ino, in) : ext_split(fs, ino, in, p, k);
+		ext_path_put(fs, p);
+		if (r) return r;
+	}
+	return -EIO;
+}
+
+static int ext_same_state(const ext4_extent_t *x, int uw) { return ext_is_unwritten(x) == !!uw; }
+
+/* Blocks pb.. (len of them) hold file blocks lbn.. in a hole of the file: they
+ * extend the extent before or the one after when they continue it, else become
+ * an extent of their own. Counts the blocks in i_blocks. */
+static int ext_insert_run(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *in, uint32_t lbn, uint64_t pb,
+                          uint32_t len, int uw)
+{
+	ext_path_t p;
+	int r = ext_make_room(fs, ino, in, lbn, 1, &p);
+	if (r) return r;
+	ext4_eh_t *h = p.h[p.depth];
+	int i = p.pos[p.depth];
+	ext4_extent_t *x = i >= 0 ? ext_at(h, i) : NULL;
+	ext4_extent_t *nx = i + 1 < h->eh_entries ? ext_at(h, i + 1) : NULL;
+	uint32_t max = uw ? EXT_UNWRIT_MAX_LEN : EXT_INIT_MAX_LEN;
+	if (x && ext_same_state(x, uw) && (uint64_t)x->ee_block + ext_len(x) == lbn &&
+	    ext_start(x) + ext_len(x) == pb && ext_len(x) + len <= max) {
+		x->ee_len += (uint16_t)len;
+		ext_merge_right(h, i);
+	} else if (nx && ext_same_state(nx, uw) && (uint64_t)lbn + len == nx->ee_block &&
+	           pb + len == ext_start(nx) && ext_len(nx) + len <= max) {
+		ext_set(nx, lbn, ext_len(nx) + len, pb, uw);
+	} else {
+		ext_leaf_insert(h, i + 1, lbn, len, pb, uw);
+		ext_merge_right(h, i + 1);
+		ext_merge_right(h, i);
+	}
+	ext_sync_keys(fs, ino, in, &p);
+	if (p.depth) ext_block_dirty(fs, ino, in, p.e[p.depth]);
+	ext_path_put(fs, &p);
+	in->i_blocks_lo += len * fs->sectors_per_block;
+	return 0;
+}
+
+/* The written extent before / after a block split off an unwritten one, when
+ * the block continues it */
+static int ext_joins_prev(const ext4_extent_t *pv, uint32_t lbn, uint64_t pb)
+{
+	return pv && !ext_is_unwritten(pv) && (uint64_t)pv->ee_block + ext_len(pv) == lbn &&
+	       ext_start(pv) + ext_len(pv) == pb && ext_len(pv) < EXT_INIT_MAX_LEN;
+}
+
+static int ext_joins_next(const ext4_extent_t *nx, uint32_t lbn, uint64_t pb)
+{
+	return nx && !ext_is_unwritten(nx) && nx->ee_block == lbn + 1 && ext_start(nx) == pb + 1 &&
+	       ext_len(nx) < EXT_INIT_MAX_LEN;
+}
+
+/* File block lbn lies in an unwritten extent and is about to be written: that
+ * one block becomes written, the extent splitting around it (Linux
+ * ext4_ext_convert_to_initialized, for one block; the caller zeroes the block,
+ * so a partial write leaves zeros in the rest, not what the disk held). Room for
+ * the pieces is made first, so a full disk fails before anything changes. */
+static int ext_convert(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *in, uint32_t lbn)
+{
+	ext_path_t p;
+	int r = ext_path_find(fs, in, lbn, &p);
+	if (r) return r;
+	ext4_extent_t *x = ext_at(p.h[p.depth], p.pos[p.depth]);
+	uint32_t len = ext_len(x), s = x->ee_block;
+	ext_path_put(fs, &p);
+	if ((r = ext_make_room(fs, ino, in, lbn, len == 1 ? 0 : (lbn == s || lbn == s + len - 1) ? 1 : 2, &p)))
+		return r;
+	ext4_eh_t *h = p.h[p.depth];
+	int i = p.pos[p.depth];
+	x = ext_at(h, i);
+	uint64_t p0 = ext_start(x), pb = p0 + (lbn - s);
+	if (len == 1) {
+		x->ee_len = 1;
+	} else if (lbn == s) {
+		ext_set(x, s + 1, len - 1, p0 + 1, 1);
+		if (ext_joins_prev(i > 0 ? ext_at(h, i - 1) : NULL, lbn, pb)) ext_at(h, i - 1)->ee_len++;
+		else ext_leaf_insert(h, i, lbn, 1, pb, 0);
+	} else if (lbn == s + len - 1) {
+		ext_set(x, s, len - 1, p0, 1);
+		ext4_extent_t *nx = i + 1 < h->eh_entries ? ext_at(h, i + 1) : NULL;
+		if (ext_joins_next(nx, lbn, pb)) ext_set(nx, lbn, ext_len(nx) + 1, pb, 0);
+		else ext_leaf_insert(h, i + 1, lbn, 1, pb, 0);
+	} else {
+		ext_set(x, s, lbn - s, p0, 1);
+		ext_leaf_insert(h, i + 1, lbn, 1, pb, 0);
+		ext_leaf_insert(h, i + 2, (uint64_t)lbn + 1, s + len - lbn - 1, pb + 1, 1);
+	}
+	for (int k = 0; k < h->eh_entries; k++) ext_merge_right(h, k);   /* pieces that now touch their neighbours */
+	ext_sync_keys(fs, ino, in, &p);
+	if (p.depth) ext_block_dirty(fs, ino, in, p.e[p.depth]);
+	ext_path_put(fs, &p);
+	return 0;
+}
+
+/* The block for a write of file block lbn (Linux ext4_ext_map_blocks with
+ * EXT4_GET_BLOCKS_CREATE): the one mapped, a new one in a hole, or the block of
+ * an unwritten extent made written. *fresh: its contents are not the file's
+ * yet, the caller zeroes it. An error other than -EIO leaves the file as it was. */
+static int ext_map_write(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *in, uint32_t lbn, uint64_t *phys, int *fresh)
+{
+	ext_path_t p;
+	int r = ext_path_find(fs, in, lbn, &p);
+	*fresh = 0;
+	if (r) return r;
+	int i = p.pos[p.depth];
+	ext4_extent_t *x = i >= 0 ? ext_at(p.h[p.depth], i) : NULL;
+	if (x && (uint64_t)lbn - x->ee_block < ext_len(x)) {
+		*phys = ext_start(x) + (lbn - x->ee_block);
+		int uw = ext_is_unwritten(x);
+		ext_path_put(fs, &p);
+		if (!uw) return 0;
+		*fresh = 1;
+		return ext_convert(fs, ino, in, lbn);
+	}
+	if (x) fs->goal = ext_start(x) + ext_len(x);   /* the block after the extent before it, as Linux's goal */
+	ext_path_put(fs, &p);
+	uint64_t b = alloc_block(fs, (ino - 1) / fs->inodes_per_group);
+	if (!b) return -ENOSPC;
+	if ((r = ext_insert_run(fs, ino, in, lbn, b, 1, 0))) {
+		free_block(fs, b);
+		return r;
+	}
+	*phys = b;
+	*fresh = 1;
+	return 0;
+}
+
+/* ── removing blocks from a tree ── */
+
+typedef struct {
+	ext2_fs_t    *fs;
+	uint32_t      ino;
+	ext2_inode_t *in;
+	uint64_t      a, b;   /* the file blocks [a, b) go */
+} ext_rm_t;
+
+static void ext_free_run(ext_rm_t *c, uint64_t pb, uint64_t n)
+{
+	for (uint64_t k = 0; k < n; k++) {
+		free_block(c->fs, pb + k);
+		if (c->in->i_blocks_lo >= c->fs->sectors_per_block) c->in->i_blocks_lo -= c->fs->sectors_per_block;
+	}
+}
+
+/* One leaf: an extent inside the range goes, one crossing an end of it is cut
+ * there, and one holding the whole range splits in two (the caller made room). */
+static int ext_rm_leaf(ext_rm_t *c, ext4_eh_t *h)
+{
+	for (int i = 0; i < h->eh_entries; ) {
+		ext4_extent_t *x = ext_at(h, i);
+		uint64_t s = x->ee_block, len = ext_len(x), end = s + len;
+		if (end <= c->a || s >= c->b) { i++; continue; }
+		int uw = ext_is_unwritten(x);
+		uint64_t rs = s > c->a ? s : c->a, re = end < c->b ? end : c->b, p0 = ext_start(x);
+		if (rs > s && re < end && h->eh_entries >= h->eh_max) return -ENOSPC;
+		ext_free_run(c, p0 + (rs - s), re - rs);
+		if (rs == s && re == end) {
+			memmove(x, x + 1, (size_t)(h->eh_entries - i - 1) * sizeof *x);
+			h->eh_entries--;
+			memset(ext_at(h, h->eh_entries), 0, sizeof *x);
+			continue;
+		}
+		if (rs == s) {
+			ext_set(x, re, end - re, p0 + (re - s), uw);
+		} else if (re == end) {
+			ext_set(x, s, rs - s, p0, uw);
+		} else {
+			ext_set(x, s, rs - s, p0, uw);
+			ext_leaf_insert(h, i + 1, re, end - re, p0 + (re - s), uw);
+			i++;
+		}
+		i++;
+	}
+	return 0;
+}
+
+/* A node and below it: the empty children go back with their index entries, the
+ * first block of a child that lost its front is kept in its entry. */
+static int ext_rm_node(ext_rm_t *c, ext4_eh_t *h, bc_ent_t *self)
+{
+	ext2_fs_t *fs = c->fs;
+	int r = 0;
+	if (h->eh_depth == 0) {
+		r = ext_rm_leaf(c, h);
+	} else {
+		for (int i = 0; i < h->eh_entries && !r; ) {
+			ext4_extent_idx_t *ix = idx_at(h, i);
+			uint64_t cend = i + 1 < h->eh_entries ? idx_at(h, i + 1)->ei_block : 0x100000000ull;
+			if (cend <= c->a || ix->ei_block >= c->b) { i++; continue; }
+			uint64_t blk = idx_leaf(ix);
+			bc_ent_t *e = bget(fs, blk);
+			ext4_eh_t *ch = e ? (ext4_eh_t *)e->buf : NULL;
+			if (!e || !ext_node_ok(ch, h->eh_depth - 1, ext_blk_max(fs))) {
+				if (e) bput(fs, e);
+				return -EIO;
+			}
+			if (!(r = ext_rm_node(c, ch, e))) {
+				if (!ch->eh_entries) {
+					bput(fs, e);
+					free_block(fs, blk);
+					if (c->in->i_blocks_lo >= fs->sectors_per_block) c->in->i_blocks_lo -= fs->sectors_per_block;
+					memmove(ix, ix + 1, (size_t)(h->eh_entries - i - 1) * sizeof *ix);
+					h->eh_entries--;
+					memset(idx_at(h, h->eh_entries), 0, sizeof *ix);
+					continue;
+				}
+				ix->ei_block = ch->eh_depth ? idx_at(ch, 0)->ei_block : ext_at(ch, 0)->ee_block;
+			}
+			bput(fs, e);
+			i++;
+		}
+	}
+	if (self) ext_block_dirty(fs, c->ino, c->in, self);
+	return r;
+}
+
+/* A root with one index entry whose node fits in the root takes the node's
+ * entries itself and the tree is a level shallower; an empty root is a leaf
+ * (Linux ext4_ext_try_to_merge_up and the end of ext4_ext_remove_space). */
+static void ext_collapse(ext2_fs_t *fs, ext2_inode_t *in)
+{
+	ext4_eh_t *root = (ext4_eh_t *)in->i_block;
+	while (root->eh_depth) {
+		if (!root->eh_entries) { root->eh_depth = 0; return; }
+		if (root->eh_entries != 1) return;
+		uint64_t blk = idx_leaf(idx_at(root, 0));
+		bc_ent_t *e = bget(fs, blk);
+		if (!e) return;
+		ext4_eh_t *ch = (ext4_eh_t *)e->buf;
+		if (!ext_node_ok(ch, root->eh_depth - 1, ext_blk_max(fs)) || ch->eh_entries > root->eh_max) {
+			bput(fs, e);
+			return;
+		}
+		memset(root + 1, 0, 4 * sizeof(ext4_extent_t));
+		memcpy(root + 1, ch + 1, (size_t)ch->eh_entries * sizeof(ext4_extent_t));
+		root->eh_entries = ch->eh_entries;
+		root->eh_depth   = ch->eh_depth;
+		bput(fs, e);
+		free_block(fs, blk);
+		if (in->i_blocks_lo >= fs->sectors_per_block) in->i_blocks_lo -= fs->sectors_per_block;
+	}
+}
+
+/* The file blocks [a, b) lose their blocks (Linux ext4_ext_remove_space; ext4's
+ * truncate and punch hole are this). A range inside one extent splits it, which
+ * needs a slot: made first, so ENOSPC leaves the file as it was. The blocks go
+ * to the pending list (free_block), with the tree blocks that end up empty. */
+static int ext_remove_range(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *in, uint64_t a, uint64_t b)
+{
+	if (a >= b || a > 0xFFFFFFFFull) return 0;
+	if (b > 0x100000000ull) b = 0x100000000ull;
+	ext_path_t p;
+	int r = ext_path_find(fs, in, (uint32_t)a, &p);
+	if (r) return r;
+	int i = p.pos[p.depth];
+	ext4_extent_t *x = i >= 0 ? ext_at(p.h[p.depth], i) : NULL;
+	int inside = x && x->ee_block < a && (uint64_t)x->ee_block + ext_len(x) > b;
+	ext_path_put(fs, &p);
+	if (inside) {
+		if ((r = ext_make_room(fs, ino, in, (uint32_t)a, 1, &p))) return r;
+		ext_path_put(fs, &p);
+	}
+	ext_rm_t c = { fs, ino, in, a, b };
+	r = ext_rm_node(&c, (ext4_eh_t *)in->i_block, NULL);
+	ext_collapse(fs, in);
+	return r;
+}
+
+/* ── fallocate: unwritten extents ── */
+
+typedef struct { uint32_t lbn, len; } ext_run_t;
+typedef struct { ext_run_t *v; uint32_t n, cap; } ext_runs_t;
+
+/* What this call allocated, so a failure can give it back. Neighbours are one run. */
+static int runs_add(ext_runs_t *r, uint32_t lbn, uint32_t len)
+{
+	if (r->n && r->v[r->n - 1].lbn + r->v[r->n - 1].len == lbn) { r->v[r->n - 1].len += len; return 0; }
+	if (r->n == r->cap) {
+		uint32_t cap = r->cap ? r->cap * 2 : 64;
+		ext_run_t *v = kmalloc((size_t)cap * sizeof *v);
+		if (!v) return -ENOMEM;
+		if (r->n) memcpy(v, r->v, (size_t)r->n * sizeof *v);
+		kfree(r->v);
+		r->v = v;
+		r->cap = cap;
+	}
+	r->v[r->n++] = (ext_run_t){ lbn, len };
+	return 0;
+}
+
+/* One run of blocks goes into the tree as an unwritten extent and is noted; on
+ * failure its blocks are given back and the tree is as it was. */
+static int ext_flush_run(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *in, uint32_t lbn, uint64_t pb, uint32_t len,
+                         ext_runs_t *runs)
+{
+	int r = ext_insert_run(fs, ino, in, lbn, pb, len, 1);
+	if (r) {
+		for (uint32_t k = 0; k < len; k++) free_block(fs, pb + k);
+		return r;
+	}
+	if ((r = runs_add(runs, lbn, len))) {   /* in the tree but not noted: out again, blocks freed */
+		ext_rm_t c = { fs, ino, in, lbn, (uint64_t)lbn + len };
+		ext_rm_node(&c, (ext4_eh_t *)in->i_block, NULL);
+		ext_collapse(fs, in);
+	}
+	return r;
+}
+
+/* Blocks for the hole [from, to), taken one by one and entered as unwritten
+ * extents wherever they stop being contiguous on disk. */
+static int ext_alloc_hole(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *in, uint32_t from, uint32_t to,
+                          ext_runs_t *runs)
+{
+	uint32_t pg = (ino - 1) / fs->inodes_per_group, lbn = from, rl = 0, rn = 0;
+	uint64_t rp = 0;
+	int r = 0;
+	while (lbn < to) {
+		uint64_t b = alloc_block(fs, pg);
+		if (!b) { r = -ENOSPC; break; }
+		if (rn && (b != rp + rn || rn >= EXT_UNWRIT_MAX_LEN)) {
+			r = ext_flush_run(fs, ino, in, rl, rp, rn, runs);
+			rn = 0;
+			if (r) { free_block(fs, b); break; }
+		}
+		if (!rn) { rl = lbn; rp = b; }
+		rn++;
+		lbn++;
+	}
+	if (rn && r) {
+		for (uint32_t k = 0; k < rn; k++) free_block(fs, rp + k);
+	} else if (rn) {
+		r = ext_flush_run(fs, ino, in, rl, rp, rn, runs);
+	}
+	return r;
+}
+
+/* Every hole in the file blocks [first, end) gets unwritten blocks, the mapped
+ * stretches are skipped (Linux ext4_ext_map_blocks, called once per hole). */
+static int ext_fallocate(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *in, uint64_t first, uint64_t end,
+                         ext_runs_t *runs)
+{
+	uint64_t cur = first;
+	while (cur < end) {
+		ext_path_t p;
+		int r = ext_path_find(fs, in, (uint32_t)cur, &p);
+		if (r) return r;
+		int i = p.pos[p.depth];
+		ext4_extent_t *x = i >= 0 ? ext_at(p.h[p.depth], i) : NULL;
+		if (x && cur < (uint64_t)x->ee_block + ext_len(x)) {   /* mapped: on to its end */
+			cur = (uint64_t)x->ee_block + ext_len(x);
+			ext_path_put(fs, &p);
+			continue;
+		}
+		uint64_t he = ext_next_start(&p);
+		if (x) fs->goal = ext_start(x) + ext_len(x);
+		ext_path_put(fs, &p);
+		if (he > end) he = end;
+		if ((r = ext_alloc_hole(fs, ino, in, (uint32_t)cur, (uint32_t)he, runs))) return r;
+		cur = he;
+	}
+	return 0;
+}
+
+/* A new regular file on a filesystem with extents is extent-mapped, as Linux
+ * does (ext4_ext_tree_init): the root in i_block, empty, room for 4 extents. */
+#define EXT4_INCOMPAT_EXTENTS 0x40
+
+static void ext_tree_init(ext2_inode_t *in)
+{
+	ext4_eh_t *root = (ext4_eh_t *)in->i_block;
+	in->i_flags |= EXT4_EXTENTS_FL;
+	memset(in->i_block, 0, sizeof in->i_block);
+	root->eh_magic = EXT4_EXT_MAGIC;
+	root->eh_max   = 4;
+}
+
 /* The inode's extended attribute block loses a user: freed with its last, else
  * written with one reference less (Linux's ext4_xattr_release_block). */
 static uint64_t ino_file_acl(ext2_fs_t *fs, const ext2_inode_t *in)
@@ -2359,13 +2973,49 @@ static void xattr_release(ext2_fs_t *fs, ext2_inode_t *in)
 	bput(fs, e);
 }
 
+/* The block a write of file block lbn goes to, allocated if the file has none
+ * there (an unwritten extent's block is made written). *created: the block's
+ * contents are not on the disk yet, the caller zeroes it, and the inode is to be
+ * written, which it also is after a failure that may have changed the map.
+ * Block-mapped files: as ever; extent files: ext_map_write. Caller holds fs->lock. */
+static int ino_block_for_write(ext2_fs_t *fs, ext2_inode_priv_t *priv, uint32_t lbn, uint64_t *phys, int *created)
+{
+	ext2_inode_t *in = &priv->raw;
+	if (in->i_flags & EXT4_EXTENTS_FL) {
+		int r = ext_map_write(fs, priv->ino, in, lbn, phys, created);
+		if (r) { *phys = 0; *created = 1; }
+		return r;
+	}
+	*phys = inode_map_block(fs, in, lbn);
+	*created = !*phys;
+	if (!*created) return 0;
+	if (lbn) {
+		uint64_t prev = inode_map_block(fs, in, lbn - 1);
+		if (prev) fs->goal = prev + 1;
+	}
+	*phys = inode_alloc_block(fs, in, priv->ino, lbn);
+	return *phys ? 0 : -ENOSPC;
+}
+
+/* A block whose contents the file does not have yet: all zeros, dirty together
+ * with the pointer that makes it the file's. A cached copy of an earlier life of
+ * the block is zeroed too. NULL if the cache has no entry. */
+static bc_ent_t *ino_zero_block(ext2_fs_t *fs, uint64_t phys, uint32_t lbn)
+{
+	bc_ent_t *e = bnew_key(fs, phys, lbn);
+	if (!e) return NULL;
+	memset(e->buf, 0, fs->block_size);
+	e->data = 1;
+	bdirty(fs, e);
+	return e;
+}
+
 static ssize_t ext2_write(vfs_file_t *f, const void *buf, size_t len)
 {
 	if (!len) return 0;
 	ext2_inode_priv_t *priv = f->inode->priv;
 	ext2_fs_t  *fs  = priv->fs;
 	ext2_inode_t *in = &priv->raw;
-	if (in->i_flags & EXT4_EXTENTS_FL) return -1;
 
 	const uint8_t *src = buf;
 	uint64_t pos = (uint64_t)f->pos;
@@ -2383,20 +3033,15 @@ static ssize_t ext2_write(vfs_file_t *f, const void *buf, size_t len)
 
 		bc_ent_t *e = NULL;
 		mutex_lock(&fs->lock);
-		uint64_t phys = inode_map_block(fs, in, lbn);
-		int created = !phys;
+		uint64_t phys;
+		int created;
+		int er = ino_block_for_write(fs, priv, lbn, &phys, &created);
 		if (created) {
-			if (lbn) {
-				uint64_t prev = inode_map_block(fs, in, lbn - 1);
-				if (prev) fs->goal = prev + 1;
-			}
-			phys = inode_alloc_block(fs, in, priv->ino, lbn);
 			if (phys) {
 				/* All one transaction, as a commit can fall anywhere in this loop:
 				 * the pointer, a size reaching it (fsck rejects blocks past EOF)
 				 * and zeros for the block, or the log would expose old contents. */
-				e = bnew_key(fs, phys, lbn);
-				if (e) { e->data = 1; bdirty(fs, e); }
+				e = ino_zero_block(fs, phys, lbn);
 				if (ino_size(in) < (uint64_t)lbn * fs->block_size) {
 					uint64_t sz = (uint64_t)lbn * fs->block_size;
 					in->i_size_lo   = (uint32_t)sz;
@@ -2404,10 +3049,10 @@ static ssize_t ext2_write(vfs_file_t *f, const void *buf, size_t len)
 					f->inode->size  = (off_t)sz;
 				}
 			}
-			ino_write(fs, priv);   /* a failed alloc may have linked indirects */
+			ino_write(fs, priv);   /* a failed alloc may have linked indirects or split the tree */
 		}
 		mutex_unlock(&fs->lock);
-		if (!phys) { err = -28; break; }
+		if (!phys) { err = er ? er : -ENOSPC; break; }
 
 		if (!e) e = chunk == fs->block_size ? bnew_key(fs, phys, lbn) : bget_key(fs, phys, lbn);
 		if (!e) { err = -5; break; }
@@ -2421,7 +3066,9 @@ static ssize_t ext2_write(vfs_file_t *f, const void *buf, size_t len)
 	}
 
 	mutex_lock(&fs->lock);
-	if (pos > ino_size(in)) {
+	/* only a write that wrote something moves the end: one that failed at its
+	 * first block (ENOSPC) must not leave a hole up to its start behind */
+	if (done && pos > ino_size(in)) {
 		in->i_size_lo   = (uint32_t)pos;
 		in->i_size_high = (uint32_t)(pos >> 32);
 		f->inode->size  = (off_t)pos;
@@ -2474,18 +3121,11 @@ static uint64_t ext2_mmap_page(vfs_file_t *f, off_t off, int shared_write)
 	int inside = (uint64_t)off < size, created = 0;
 	if (inside) phys = inode_map_block(fs, in, lbn);
 	if (inside && !phys && shared_write) {
-		if (in->i_flags & EXT4_EXTENTS_FL) return 0;
 		mutex_lock(&fs->lock);
-		phys = inode_map_block(fs, in, lbn);
-		if (!phys) {
-			phys = inode_alloc_block(fs, in, priv->ino, lbn);
-			created = 1;
-		}
-		if (phys) {
-			if (created) {   /* with the pointer, as in ext2_write */
-				bc_ent_t *z = bnew_key(fs, phys, lbn);
-				if (z) { z->data = 1; bdirty(fs, z); bput(fs, z); }
-			}
+		ino_block_for_write(fs, priv, lbn, &phys, &created);
+		if (created) {   /* with the pointer, as in ext2_write */
+			bc_ent_t *z = phys ? ino_zero_block(fs, phys, lbn) : NULL;
+			if (z) bput(fs, z);
 			ino_write(fs, priv);
 		}
 		mutex_unlock(&fs->lock);
@@ -3020,7 +3660,7 @@ static void trunc_tree(ext2_fs_t *fs, ext2_inode_t *in, uint32_t *slot, int dept
 static void inode_free_blocks(ext2_fs_t *fs, ext2_inode_t *in, uint64_t keep)
 {
 	if (in->i_flags & EXT4_EXTENTS_FL) {
-		/* only all of it: a tree is not cut short here (truncate is EROFS) */
+		/* all of it goes with the file; a cut short is do_truncate's ext_remove_range */
 		if (keep) return;
 		ext4_eh_t *root = (ext4_eh_t *)in->i_block;
 		ext_free_tree(fs, in, root, 4, root->eh_depth);
@@ -3045,12 +3685,20 @@ static void inode_free_blocks(ext2_fs_t *fs, ext2_inode_t *in, uint64_t keep)
 static int do_truncate(ext2_fs_t *fs, ext2_inode_priv_t *priv, vfs_inode_t *vi, uint64_t len)
 {
 	ext2_inode_t *in = &priv->raw;
-	if (in->i_flags & EXT4_EXTENTS_FL) return -EROFS;
+	int ext = (in->i_flags & EXT4_EXTENTS_FL) != 0;
 	if (len > ino_max_blocks(fs) * fs->block_size) return -EFBIG;
 	uint64_t old = ino_size(in);
-	if (len < old) {
+	/* an extent file also loses what fallocate KEEP_SIZE put past its end, when
+	 * truncated to the size it has (Linux ext4_truncate frees from the new end) */
+	if (len < old || (ext && len == old)) {
 		uint32_t tail = (uint32_t)(len % fs->block_size);
-		inode_free_blocks(fs, in, (len + fs->block_size - 1) / fs->block_size);
+		uint64_t keep = (len + fs->block_size - 1) / fs->block_size;
+		if (ext) {
+			int r = ext_remove_range(fs, priv->ino, in, keep, 0x100000000ull);
+			if (r) { ino_write(fs, priv); return r; }   /* the tree may have been changed */
+		} else {
+			inode_free_blocks(fs, in, keep);
+		}
 		if (tail) {   /* what a later extension must read as zeros */
 			uint64_t phys = inode_map_block(fs, in, (uint32_t)(len / fs->block_size));
 			bc_ent_t *e = phys ? bget(fs, phys) : NULL;
@@ -3307,6 +3955,7 @@ static int ext2_create(vfs_inode_t *dir, const char *name, mode_t mode)
 	if (dir_find(fs, &dpriv->raw, name, NULL)) { r = -17; goto out; }
 	ext2_inode_priv_t *p = ino_new(fs, dpriv, (uint16_t)(S_IFREG | (mode & 0xFFF)), 1);
 	if (!p) { r = -28; goto out; }
+	if (fs->geom.incompat & EXT4_INCOMPAT_EXTENTS) ext_tree_init(&p->raw);
 	if (ino_write(fs, p) != 0 ||
 	    (r = dir_add_entry(fs, dpriv->ino, &dpriv->raw, p->ino, name, 1 /*EXT2_FT_REG_FILE*/)) != 0) {
 		p->raw.i_links_count = 0;
@@ -3889,20 +4538,137 @@ static int ext2_extents(vfs_file_t *f, uint64_t start, uint64_t len, vfs_extent_
 	return total;
 }
 
-/* fallocate is EOPNOTSUPP on every file here, as on Linux: ext2 and ext3 have no
- * ->fallocate, and ext4_fallocate turns away a block-mapped (indirect) file for
- * every mode, since only extents can hold blocks past i_size or be marked
- * unwritten. A file with extents would be Linux's unwritten-extent case, but
- * this driver never modifies a regular file's extent tree (write gives -1,
- * truncate -EROFS), so it cannot honestly allocate there either. Growing the
- * file with truncate instead would claim space that was never reserved. */
+/* The file's next allocated run at or after logical block lb (an extent file
+ * from its tree, a block-mapped one from its map below nb blocks): 1 found.
+ * pg is a scratch page for the tree root; fs->lock held. */
+static int fm_next(ext2_fs_t *fs, ext2_inode_t *in, uint8_t *pg, uint64_t lb, uint64_t nb, fm_run_t *r)
+{
+	if (!pg) return fm_map_next(fs, in, lb, nb, r);
+	memset(pg, 0, fs->block_size);
+	memcpy(pg, in->i_block, 15 * sizeof(uint32_t));
+	return fm_ext_next(fs, pg, lb, r, 0);
+}
+
+/* lseek SEEK_DATA / SEEK_HOLE (Linux ext4_llseek -> iomap_seek_data/hole with
+ * ext4_iomap_report_ops): data is a written block, a hole is a block with no
+ * block behind it or an unwritten (preallocated) one, which reads as zeros;
+ * EOF is a hole and an offset at or past it is ENXIO. Block granular, so a
+ * position inside a data block is returned as it is. */
+static off_t ext2_seek_data(vfs_inode_t *vi, off_t off, int hole)
+{
+	ext2_inode_priv_t *priv = vi->priv;
+	ext2_fs_t *fs = priv->fs;
+	ext2_inode_t *in = &priv->raw;
+	uint64_t size = vi->size, bs = fs->block_size;
+	if (off < 0 || (uint64_t)off >= size) return -ENXIO;
+	uint64_t nb = (size + bs - 1) / bs, pos = (uint64_t)off / bs;
+	int tree = (in->i_flags & EXT4_EXTENTS_FL) != 0;
+	uint8_t *pg = tree ? ext2_alloc_page() : NULL;
+	if (tree && !pg) return -ENOMEM;
+	fm_run_t r;
+	mutex_lock(&fs->lock);
+	if (hole) {
+		/* walk the written runs that cover pos, one after another */
+		while (pos < nb && fm_next(fs, in, pg, pos, nb, &r) && !r.unwritten && r.lb <= pos)
+			pos = r.lb + r.len;
+	} else {
+		/* the first written run at or after pos; unwritten ones are skipped */
+		for (;;) {
+			if (pos >= nb || !fm_next(fs, in, pg, pos, nb, &r)) { pos = nb; break; }
+			if (!r.unwritten) { if (r.lb > pos) pos = r.lb; break; }
+			pos = r.lb + r.len;
+		}
+	}
+	mutex_unlock(&fs->lock);
+	if (pg) ext2_free_page(pg);
+	if (!hole && pos >= nb) return -ENXIO;
+	uint64_t at = pos * bs;
+	if (at < (uint64_t)off) at = (uint64_t)off;
+	return (off_t)(at < size ? at : size);
+}
+
+/* fallocate (Linux ext4_fallocate, modes 0 and KEEP_SIZE; the syscall layer
+ * turns the other modes away): the holes of the range get real, unwritten blocks
+ * that read as zeros, and the size grows unless KEEP_SIZE. A block-mapped file is
+ * EOPNOTSUPP in every mode, as ext2/ext3 have no ->fallocate and ext4_fallocate
+ * refuses an indirect file (only extents can mark blocks unwritten or sit past
+ * i_size). A disk that fills up midway gives back what this call took: ENOSPC and
+ * the file as it was. */
 static int ext2_fallocate(vfs_inode_t *vi, int mode, uint64_t off, uint64_t len)
 {
-	(void)vi; (void)mode; (void)off; (void)len;
-	return -EOPNOTSUPP;
+	ext2_inode_priv_t *priv = vi->priv;
+	ext2_fs_t *fs = priv->fs;
+	ext2_inode_t *in = &priv->raw;
+	if (!(in->i_flags & EXT4_EXTENTS_FL) || (mode & ~1)) return -EOPNOTSUPP;
+	uint64_t end = off + len;
+	if (!len) return -EINVAL;
+	if (end < off || end > ino_max_blocks(fs) * fs->block_size) return -EFBIG;
+	ext_runs_t runs = { NULL, 0, 0 };
+	mutex_lock(&fs->lock);
+	int r = priv->dead ? -ENOENT : ext_fallocate(fs, priv->ino, in, off / fs->block_size,
+	                                             (end + fs->block_size - 1) / fs->block_size, &runs);
+	if (r) {
+		for (uint32_t k = runs.n; k-- > 0; )
+			if (ext_remove_range(fs, priv->ino, in, runs.v[k].lbn, (uint64_t)runs.v[k].lbn + runs.v[k].len))
+				kprintf(KERN_ERR "ext2: fallocate could not give back blocks of inode %u, run e2fsck\n", priv->ino);
+	} else if (!(mode & 1) && end > ino_size(in)) {
+		in->i_size_lo   = (uint32_t)end;
+		in->i_size_high = (uint32_t)(end >> 32);
+		vi->size        = (off_t)end;
+	}
+	if (!r) ino_stamp(fs, in, vi, 1);
+	if (ino_write(fs, priv) && !r) r = -EIO;
+	mutex_unlock(&fs->lock);
+	kfree(runs.v);
+	return r;
+}
+
+/* Zero the bytes [from, to) of file block lbn if it is written; a hole or an
+ * unwritten block already reads as zeros. */
+static void ino_zero_range(ext2_fs_t *fs, ext2_inode_t *in, uint32_t lbn, uint32_t from, uint32_t to)
+{
+	uint64_t phys = inode_map_block(fs, in, lbn);
+	bc_ent_t *e = phys && from < to ? bget_key(fs, phys, lbn) : NULL;
+	if (!e) return;
+	memset(e->buf + from, 0, to - from);
+	e->data = 1;
+	bdirty(fs, e);
+	bput(fs, e);
+}
+
+/* PUNCH_HOLE (Linux ext4_punch_hole for extent files; the size stays): whole
+ * blocks in the range go back to the disk, the partial blocks at its ends are
+ * zeroed. Past the end of the file nothing is punched. Block-mapped files:
+ * EOPNOTSUPP, as Linux ext2/3 and ext4 on indirect files. */
+static int ext2_punch_hole(vfs_inode_t *vi, uint64_t off, uint64_t len)
+{
+	ext2_inode_priv_t *priv = vi->priv;
+	ext2_fs_t *fs = priv->fs;
+	ext2_inode_t *in = &priv->raw;
+	uint32_t bs = fs->block_size;
+	if (!(in->i_flags & EXT4_EXTENTS_FL)) return -EOPNOTSUPP;
+	mutex_lock(&fs->lock);
+	int r = priv->dead ? -ENOENT : 0;
+	uint64_t size = ino_size(in);
+	if (!r && off < size && len) {
+		if (len > size - off) len = size - off;
+		uint64_t end = off + len, first = (off + bs - 1) / bs, last = end / bs;
+		r = ext_remove_range(fs, priv->ino, in, first, last);
+		if (first > last) {   /* inside one block */
+			ino_zero_range(fs, in, (uint32_t)(off / bs), (uint32_t)(off % bs), (uint32_t)(end % bs));
+		} else if (!r) {
+			if (off % bs) ino_zero_range(fs, in, (uint32_t)(first - 1), (uint32_t)(off % bs), bs);
+			if (end % bs) ino_zero_range(fs, in, (uint32_t)last, 0, (uint32_t)(end % bs));
+		}
+		ino_stamp(fs, in, vi, 1);
+		if (ino_write(fs, priv) && !r) r = -EIO;
+	}
+	mutex_unlock(&fs->lock);
+	return r;
 }
 
 static vfs_fops_t ext2_fops = {
+	.seek_data = ext2_seek_data,
 	.extents = ext2_extents,
 	.open  = ext2_open,
 	.close = ext2_close,
@@ -3911,6 +4677,7 @@ static vfs_fops_t ext2_fops = {
 	.seek  = ext2_seek,
 	.bmap  = ext2_bmap,
 	.fallocate = ext2_fallocate,
+	.punch_hole = ext2_punch_hole,
 };
 
 /* the rest is the VFS's: read gives EISDIR, getdents goes through iops */
@@ -3921,6 +4688,7 @@ static vfs_fops_t ext2_dir_fops = {
 
 /* Pages are blocks, so mapping needs no copy. */
 static vfs_fops_t ext2_fops_paged = {
+	.seek_data = ext2_seek_data,
 	.open  = ext2_open,
 	.close = ext2_close,
 	.read  = ext2_read,
@@ -3931,6 +4699,7 @@ static vfs_fops_t ext2_fops_paged = {
 	.bmap  = ext2_bmap,
 	.extents = ext2_extents,
 	.fallocate = ext2_fallocate,
+	.punch_hole = ext2_punch_hole,
 };
 
 /* ── ext2 iops ───────────────────────────────────────────────── */
@@ -4005,6 +4774,18 @@ static int ext2_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 	return -1;
 }
 
+/* st_blocks, 512-byte units, as Linux ext4_inode_blocks: i_blocks_lo, with
+ * huge_file its high half (l_i_blocks_high, osd2 bytes 0-1) and, for an inode
+ * with EXT4_HUGE_FILE_FL, counted in filesystem blocks */
+static uint64_t ino_blocks512(const ext2_fs_t *fs, const ext2_inode_t *in)
+{
+	uint64_t b = in->i_blocks_lo;
+	if (!fs->huge_file) return b;
+	b |= (uint64_t)(in->i_osd2[0] | in->i_osd2[1] << 8) << 32;
+	if (in->i_flags & 0x40000) b *= fs->block_size / 512;
+	return b;
+}
+
 static int ext2_stat(vfs_inode_t *vi, vfs_stat_t *out)
 {
 	ext2_inode_priv_t *priv = vi->priv;
@@ -4019,6 +4800,8 @@ static int ext2_stat(vfs_inode_t *vi, vfs_stat_t *out)
 	out->size  = ino_size(in);
 	out->rdev  = vi->rdev;
 	out->blksize = fs->block_size;   /* Linux: i_blkbits = the fs block (lstat03) */
+	out->blocks  = ino_blocks512(fs, in);   /* what the file holds: holes count nothing */
+	out->blocks_known = 1;
 	out->atime = in->i_atime; out->atime_nsec = ns ? in->i_atime_extra >> 2 : 0;
 	out->mtime = in->i_mtime; out->mtime_nsec = ns ? in->i_mtime_extra >> 2 : 0;
 	out->ctime = in->i_ctime; out->ctime_nsec = ns ? in->i_ctime_extra >> 2 : 0;
@@ -4697,6 +5480,7 @@ static ext2_fs_t *ext2_fs_new(block_device_t *bdev, const ext2_super_t *sb, uint
 	fs->num_groups        = fs->geom.num_groups;
 	fs->desc_size         = (uint16_t)fs->geom.desc_size;
 	fs->csum              = !!(sb->s_feature_ro_compat & EXT4_RO_COMPAT_METADATA_CSUM);
+	fs->huge_file         = !!(sb->s_feature_ro_compat & 0x8);
 	if (fs->csum) fs->csum_seed = ext4_csum_seed((const uint8_t *)sb);
 	fs->free_blocks       = sb->s_free_blocks_count_lo;
 	fs->reserved_blocks   = sb->s_r_blocks_count_lo;

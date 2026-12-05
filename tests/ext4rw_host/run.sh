@@ -19,7 +19,8 @@ case $(uname -m) in
 	*) echo "ext4rw: SKIP (no kernel headers for $(uname -m))"; exit 0 ;;
 esac
 O=$(mktemp -d)
-trap 'rm -rf "$O"' EXIT
+[ "$1" = keep ] && EXT4RW_KEEP=1   # sh run.sh keep: for looking at a failing image
+if [ -n "$EXT4RW_KEEP" ]; then echo "ext4rw: images kept in $O"; else trap 'rm -rf "$O"' EXIT; fi
 CC=${CC:-cc}
 # EXT4RW_ASAN=1: everything under AddressSanitizer (ASAN_OPTIONS=detect_leaks=0:
 # the harness never frees what a mount allocated)
@@ -30,11 +31,11 @@ if [ -n "$EXT4RW_ASAN" ]; then SAN="-fsanitize=address -fno-omit-frame-pointer";
 # the driver as the kernel builds it: its own headers, freestanding
 sh "$T/scripts/genconfig.sh" "$T/defconfig" "$O/inc/generated/autoconf.h" "$O/auto.conf"
 K="-std=gnu11 -ffreestanding -nostdinc -O1 -g -fno-strict-aliasing -w -I$T/include -I$T/drivers -I$T -I$T/arch/$A/include -I$O/inc"
-for f in kernel/fs/ext2.c kernel/fs/ext4_csum.c kernel/lib/crc32c.c tests/ext4rw_host/kstubs.c tests/ext4rw_host/scenario.c; do
+for f in kernel/fs/ext2.c kernel/fs/ext4_csum.c kernel/lib/crc32c.c tests/ext4rw_host/kstubs.c tests/ext4rw_host/scenario.c tests/ext4rw_host/extents.c; do
 	$CC $K $SAN -c "$T/$f" -o "$O/$(basename "$f" .c).o"
 done
 $CC -std=gnu11 -O1 -g -Wall $SAN -c "$D/hostio.c" -o "$O/hostio.o"
-$CC $SAN "$O"/ext2.o "$O"/ext4_csum.o "$O"/crc32c.o "$O"/kstubs.o "$O"/scenario.o "$O"/hostio.o -o "$O/ext4rw"
+$CC $SAN "$O"/ext2.o "$O"/ext4_csum.o "$O"/crc32c.o "$O"/kstubs.o "$O"/scenario.o "$O"/extents.o "$O"/hostio.o -o "$O/ext4rw"
 $CC -std=gnu11 -O2 -Wall -DHOST_TEST -I"$T" -I"$T/include" "$T/tests/host_ext4csum.c" "$T/kernel/fs/ext4_csum.c" \
 	"$T/kernel/lib/crc32c.c" -o "$O/ext4csum"
 $CC -std=gnu11 -O2 -Wall -DHOST_TEST -I"$T" -I"$T/include" "$T/tests/host_jbd2csum.c" "$T/kernel/lib/crc32c.c" -o "$O/jbd2csum"
@@ -77,7 +78,10 @@ variant() {   # name mode mkfs-command...
 	e2fsck -fyD "$img" >/dev/null 2>&1 || [ $? -eq 1 ]
 	fsck_clean "$img" "$name before" || return 0
 	echo "[$name]"
+	# ext3 has no extents: new files stay block-mapped and fallocate refuses
+	if [ "$name" = ext3 ]; then export EXT4RW_NOEXT=1; else unset EXT4RW_NOEXT; fi
 	if ! "$O/ext4rw" "$img" "$mode"; then fails=$((fails + 1)); return 0; fi
+	unset EXT4RW_NOEXT
 	fsck_clean "$img" "$name after the driver" || return 0
 	if [ "$mode" != ro ] && dumpe2fs -h "$img" 2>/dev/null | grep -q metadata_csum; then
 		"$O/ext4csum" "$img" | tail -n 1 | grep -q "^ext4csum: OK" || { "$O/ext4csum" "$img"; fails=$((fails + 1)); return 0; }
@@ -275,6 +279,11 @@ jcrash() {   # name n source-image-or-mkfs-args...
 		mode=csum
 	fi
 	echo "[$name]"
+	if [ -n "$XCRASH" ]; then   # extent stages first, the crash in the last (estage is below)
+		MD="$O/models-$name"; rm -rf "$MD"; mkdir -p "$MD"; export EXT4RW_MODELDIR="$MD"
+		estage "$img" "$name" $XSTAGES || return 0
+		mode=ext:$XCRASH
+	fi
 	ver=$(dumpe2fs -h "$img" 2>/dev/null | sed -n 's/.*journal_checksum_v\([23]\).*/\1/p')
 	[ -n "$ver" ] || { echo "[$name] skipped: no checksummed log"; return 0; }
 	EXT4RW_CRASH=$n drv "$img" $mode 2 || return 0
@@ -307,6 +316,124 @@ jcrash crash-linux-1k 3 - linux-ext4-1024.img
 jcrash crash-linux-4k 5 - linux-ext4-4096.img
 jcrash crash-mkfs-1k  4 -b 1024
 jcrash crash-mkfs-4k  6 -b 4096
+
+# ---- extent files (extents.c): stages run in turn on one image. After each:
+# e2fsck -fn clean, every checksum matching, and every file the harness holds a
+# model of equal, byte for byte, to what debugfs (libext2fs, Linux's reading of
+# the extents) dumps from the image. The driver compares the models itself too,
+# warm and after a remount.
+
+edepth() {   # img path: levels of the extent tree below the inode, by debugfs
+	debugfs -R "ex $2" "$1" 2>/dev/null | awk '$1 ~ /^[0-9]+\/$/ { split($1, a, "/"); if (a[1] + 0 > m) m = a[1] + 0 } END { print m + 0 }'
+}
+
+estage() {   # img name stage...
+	img=$1 name=$2; shift 2
+	for st in "$@"; do
+		if ! "$O/ext4rw" "$img" "ext:$st" > "$O/drv.out" 2>&1; then
+			echo "FAIL: [$name] stage $st:"; sed 's/^/  /' "$O/drv.out" | head -20; fails=$((fails + 1)); return 1
+		fi
+		fsck_clean "$img" "$name after $st" || return 1
+		if dumpe2fs -h "$img" 2>/dev/null | grep -q metadata_csum; then
+			"$O/ext4csum" "$img" | tail -n 1 | grep -q "^ext4csum: OK" || { "$O/ext4csum" "$img" | tail -n 5; echo "FAIL: [$name] $st: checksums"; fails=$((fails + 1)); return 1; }
+		fi
+		if dumpe2fs -h "$img" 2>/dev/null | grep -q "journal_checksum_v"; then
+			jcheck "$img" "$name $st" > "$O/jc.out" || { cat "$O/jc.out"; return 1; }   # host_jbd2csum
+		fi
+		nm=0
+		for m in "$MD"/*; do
+			[ -f "$m" ] || continue
+			p=$(basename "$m" | tr % /)
+			rm -f "$O/dump.bin"
+			debugfs -R "dump /$p $O/dump.bin" "$img" >/dev/null 2>&1
+			cmp -s "$m" "$O/dump.bin" || { echo "FAIL: [$name] $st: /$p differs from the model (debugfs dump)"; fails=$((fails + 1)); return 1; }
+			nm=$((nm + 1))
+		done
+		echo "  $st: e2fsck clean, checksums match, $nm files equal their model in debugfs"
+	done
+}
+
+want_depth() {   # img name path min [max]
+	d=$(edepth "$1" "$3")
+	if [ "$d" -lt "$4" ] || [ "$d" -gt "${5:-9}" ]; then echo "FAIL: [$2] extent depth of $3 is $d, wanted $4..${5:-9}"; fails=$((fails + 1)); return 1; fi
+	echo "  extent tree of $3: depth $d"
+}
+
+estages() {   # name mkfs-args size: the stages, with the depth the tree must have between them
+	name=$1 size=$2; shift 2
+	img="$O/x-$name.img"
+	"$@" "$img" "$size" >/dev/null 2>&1 || { echo "[$name] skipped: $* not supported here"; return 0; }
+	MD="$O/models-$name"; rm -rf "$MD"; mkdir -p "$MD"; export EXT4RW_MODELDIR="$MD"
+	BSZ=$(dumpe2fs -h "$img" 2>/dev/null | awk '/^Block size:/ { print $3 }')
+	echo "[$name]"
+	case $name in ext3*) export EXT4RW_NOEXT=1 ;; *) unset EXT4RW_NOEXT ;; esac
+	estage "$img" "$name" new || return 0
+	if [ -z "$EXT4RW_NOEXT" ]; then
+		fl=extent
+		debugfs -R "stat /e_5k" "$img" 2>/dev/null | grep -q "Flags: 0x80000" || fl=none
+		[ $fl = extent ] && echo "  a new file has EXTENTS_FL" || { echo "FAIL: [$name] a new file has no EXTENTS_FL"; fails=$((fails + 1)); }
+	else
+		debugfs -R "stat /e_5k" "$img" 2>/dev/null | grep -q "Flags: 0x0" && echo "  a new file on ext3 stays block-mapped" ||
+			{ echo "FAIL: [$name] ext3 file got flags"; fails=$((fails + 1)); }
+	fi
+	estage "$img" "$name" interleave || return 0
+	if [ -z "$EXT4RW_NOEXT" ]; then
+		if [ "$BSZ" = 1024 ]; then want_depth "$img" "$name" /e_ia 2 || return 0; else want_depth "$img" "$name" /e_ia 1 || return 0; fi
+	fi
+	estage "$img" "$name" random overwrite trunc1 trunc2 trunc3 || return 0
+	estage "$img" "$name" trunc4 || return 0
+	[ -z "$EXT4RW_NOEXT" ] && { want_depth "$img" "$name" /e_ia 0 0 || return 0; }
+	estage "$img" "$name" trunc5 falloc falloc_write falloc_punch || return 0
+	unset EXT4RW_MODELDIR EXT4RW_NOEXT
+}
+
+# a nearly full disk: fallocate that cannot finish gives everything back; writes
+# stop short without losing what was written; unwritten blocks that need a tree
+# block to be split off fail cleanly
+efull() {   # name mkfs-args
+	name=$1; shift
+	img="$O/x-$name.img"
+	"$@" "$img" 8M >/dev/null 2>&1 || { echo "[$name] skipped"; return 0; }
+	MD="$O/models-$name"; rm -rf "$MD"; mkdir -p "$MD"; export EXT4RW_MODELDIR="$MD"
+	echo "[$name]"
+	estage "$img" "$name" fill falloc_full write_full
+	unset EXT4RW_MODELDIR
+}
+
+# files Linux made: adopted into the model, then written over, grown, cut
+elinux() {   # name image
+	src="$JV/$2"; img="$O/x-$1.img"
+	[ -f "$src" ] || { echo "[$1] skipped: no $src"; return 0; }
+	cp "$src" "$img"
+	MD="$O/models-$1"; rm -rf "$MD"; mkdir -p "$MD"; export EXT4RW_MODELDIR="$MD"
+	echo "[$1]"
+	estage "$img" "$1" adopt linuxw1 linuxw2 linuxw3
+	unset EXT4RW_MODELDIR
+}
+
+estages ext4x-1k       64M mkfs.ext4 -q -F -b 1024
+estages ext4x-4k       64M mkfs.ext4 -q -F -b 4096
+estages ext4x-seed-1k  64M mkfs.ext4 -q -F -b 1024 -O metadata_csum_seed
+estages ext4x-nocsum   64M mkfs.ext4 -q -F -b 1024 -O ^metadata_csum,^uninit_bg
+estages ext3x-1k       64M mkfs.ext3 -q -F -b 1024
+efull ext4-full-1k mkfs.ext4 -q -F -b 1024
+efull ext4-full-4k mkfs.ext4 -q -F -b 4096
+# a crash in the middle of extent writes, truncates and fallocates: the log that is
+# left must replay to a clean filesystem (e2fsck -fy, then Ranix's own mount)
+XSTAGES="new interleave"; XCRASH=random
+jcrash crash-ext-1k 2 -b 1024
+jcrash crash-ext-4k 3 -b 4096
+XSTAGES="new interleave random trunc1"; XCRASH=trunc2
+jcrash crash-trunc-1k 2 -b 1024
+XSTAGES="new interleave random trunc1 trunc2"; XCRASH=trunc3
+jcrash crash-trunc3-1k 1 -b 1024
+XSTAGES="new interleave random trunc1"; XCRASH=falloc
+jcrash crash-falloc-1k 2 -b 1024
+XSTAGES="new interleave falloc"; XCRASH=falloc_write
+jcrash crash-falloc-write-1k 1 -b 1024
+XCRASH=; unset EXT4RW_MODELDIR
+elinux linux-x-1k linux-ext4-1024.img
+elinux linux-x-4k linux-ext4-4096.img
 
 if [ $fails -ne 0 ]; then echo "ext4rw: $fails FAILED"; exit 1; fi
 echo "ext4rw: OK"

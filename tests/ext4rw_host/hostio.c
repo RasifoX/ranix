@@ -71,10 +71,46 @@ int host_crash_after(void)
 	return e ? atoi(e) : 0;
 }
 
+/* ---- extents.c: the stage, and the models of the files between stages ---- */
+static const char *stage_name = "";
+
+const char *host_stage(void) { return stage_name; }
+int host_noext(void) { return getenv("EXT4RW_NOEXT") != NULL; }
+
+/* EXT4RW_MODELDIR/name: -1 if there is none, else the size and the bytes */
+long host_model_load(const char *name, void **data)
+{
+	const char *dir = getenv("EXT4RW_MODELDIR");
+	char path[512];
+	if (!dir) return -1;
+	snprintf(path, sizeof path, "%s/%s", dir, name);
+	int fd = open(path, O_RDONLY);
+	if (fd < 0) return -1;
+	off_t n = lseek(fd, 0, SEEK_END);
+	void *p = malloc(n ? (size_t)n : 1);
+	if (!p || pread(fd, p, (size_t)n, 0) != n) { close(fd); free(p); return -1; }
+	close(fd);
+	*data = p;
+	return (long)n;
+}
+
+int host_model_save(const char *name, const void *data, size_t size)
+{
+	const char *dir = getenv("EXT4RW_MODELDIR");
+	char path[512];
+	if (!dir) return 0;
+	snprintf(path, sizeof path, "%s/%s", dir, name);
+	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0) return -1;
+	int r = (size && write(fd, data, size) != (ssize_t)size) ? -1 : 0;
+	return close(fd) || r ? -1 : 0;
+}
+
 int main(int argc, char **argv)
 {
-	if (argc != 3) { fprintf(stderr, "usage: %s IMAGE csum|plain|ro|linux|mountonly\n", argv[0]); return 2; }
-	int mode = !strcmp(argv[2], "csum") ? 0 : !strcmp(argv[2], "plain") ? 1 : !strcmp(argv[2], "ro") ? 2 :
+	if (argc != 3) { fprintf(stderr, "usage: %s IMAGE csum|plain|ro|linux|mountonly|ext:STAGE\n", argv[0]); return 2; }
+	if (!strncmp(argv[2], "ext:", 4)) { stage_name = argv[2] + 4; argv[2] = "ext"; }
+	int mode = !strcmp(argv[2], "ext") ? 6 :!strcmp(argv[2], "csum") ? 0 : !strcmp(argv[2], "plain") ? 1 : !strcmp(argv[2], "ro") ? 2 :
 	           !strcmp(argv[2], "linux") ? 3 : !strcmp(argv[2], "mountonly") ? 4 : !strcmp(argv[2], "badlog") ? 5 : -1;
 	if (mode < 0) { fprintf(stderr, "ext4rw: mode %s?\n", argv[2]); return 2; }
 	img_fd = open(argv[1], O_RDWR);
