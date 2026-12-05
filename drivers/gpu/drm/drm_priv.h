@@ -227,7 +227,7 @@ int drm_ioctl_wait_vblank(drm_filep_t *fp, void *d);       /* called without drm
 int drm_ioctl_crtc_get_sequence(drm_filep_t *fp, void *d);
 int drm_ioctl_crtc_queue_sequence(drm_filep_t *fp, void *d);
 
-/* drm_sysfs_root ("dev" or "class/drm") is declared in kernel/vfs.h, the boot
+/* drm_sysfs_root ("dev/char" or "class/drm") is declared in kernel/vfs.h, the boot
  * framebuffer in kernel/fb.h, kernel_ticks and mono_ns in kernel/time.h */
 int drm_is_ready(void);
 

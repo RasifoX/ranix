@@ -47,7 +47,7 @@
 #pragma weak syn_options
 
 enum { SF_OSTYPE = 1, SF_OSRELEASE, SF_HOSTNAME, SF_NET_ADDR, SF_NET_MTU, SF_NET_STATE,
-       SF_BLK_SIZE, SF_BLK_STAT, SF_BLK_RO, SF_BLK_RO_DENIED, SF_BLK_ID, SF_CPU_ONLINE, SF_CPU_POSSIBLE,
+       SF_BLK_SIZE, SF_BLK_STAT, SF_BLK_RO, SF_BLK_RO_DENIED, SF_BLK_ID, SF_BLK_DEV, SF_CPU_ONLINE, SF_CPU_POSSIBLE,
        SF_CGROUP_CTRL, SF_CGROUP_PROCS, SF_THP_ENABLED,
        SF_PCI_VENDOR, SF_PCI_DEVICE, SF_PCI_CAPS,
        SF_NR_HUGEPAGES, SF_FREE_HUGEPAGES, SF_KEYMAP, SF_VOLUME, SF_TOUCHPAD, SF_BACKLIGHT, SF_CSTATE, SF_LID,
@@ -75,7 +75,8 @@ static vfs_iops_t sysfs_root_iops, sysfs_kernel_iops, sysfs_class_iops,
                   sysfs_cpu_iops, sysfs_fs_iops, sysfs_cgroup_iops, sysfs_bus_iops,
                   sysfs_pci_iops, sysfs_pcidev_iops, sysfs_pcidev_entry_iops,
                   sysfs_mm_iops, sysfs_thp_iops, sysfs_hugepages_iops,
-                  sysfs_hugepages2m_iops, sysfs_pstore_iops, sysfs_loopdir_iops;
+                  sysfs_hugepages2m_iops, sysfs_pstore_iops, sysfs_loopdir_iops,
+                  sysfs_devroot_iops, sysfs_devblock_iops, sysfs_devlink_iops;
 static vfs_fops_t sysfs_file_fops;
 static vfs_fops_t sysfs_dir_fops = { 0 };
 
@@ -221,6 +222,16 @@ static int sysfs_blk_fill(int type, int dev, char *tmp)
 		if (b) n = block_device_ids(b, tmp, 4096);
 		break;
 	}
+	case SF_BLK_DEV: {   /* "MAJ:MIN", as Linux's disk_devt attribute */
+		block_device_t *b = block_device_get(dev);
+		if (b && b->devno) {
+			n = put_u64(tmp, b->devno >> 8);
+			tmp[n++] = ':';
+			n += put_u64(tmp + n, b->devno & 0xff);
+			tmp[n++] = '\n';
+		}
+		break;
+	}
 	case SF_BLK_SIZE: {
 		block_device_t *b = block_device_get(dev);
 		if (b) { n = put_u64(tmp, b->size_blocks); tmp[n++] = '\n'; }
@@ -276,7 +287,7 @@ static ssize_t sysfs_file_read(vfs_file_t *f, void *buf, size_t len)
 	case SF_OSTYPE:    n = put_str(tmp, "Ranix\n");  break;
 	case SF_OSRELEASE: n = put_str(tmp, ranix_uts_release()); n += put_str(tmp + n, "\n"); break;
 	case SF_HOSTNAME:  n = put_str(tmp, current_uts()->nodename); tmp[n++] = '\n'; break;
-	case SF_BLK_RO: case SF_BLK_RO_DENIED: case SF_BLK_ID: case SF_BLK_SIZE: case SF_BLK_STAT:
+	case SF_BLK_RO: case SF_BLK_RO_DENIED: case SF_BLK_ID: case SF_BLK_SIZE: case SF_BLK_STAT: case SF_BLK_DEV:
 		n = sysfs_blk_fill(pr->type, pr->dev, tmp);
 		break;
 	case SF_LOOP0 ... SF_LOOP0 + SF_LOOP_N - 1:
@@ -443,7 +454,7 @@ static vfs_inode_t *sysfs_root_lookup(vfs_inode_t *dir, const char *name)
 	if (strcmp(name, "devices") == 0) return sysfs_dir(&sysfs_devices_iops, -1);
 	if (strcmp(name, "fs")      == 0) return sysfs_dir(&sysfs_fs_iops, -1);
 	if (strcmp(name, "bus")     == 0) return sysfs_dir(&sysfs_bus_iops, -1);
-	if (strcmp(name, "dev")     == 0) return drm_sysfs_root("dev");
+	if (strcmp(name, "dev")     == 0) return sysfs_dir(&sysfs_devroot_iops, -1);
 	if (strcmp(name, "power")   == 0) return power_sysfs_root();
 	return NULL;
 }
@@ -849,6 +860,8 @@ static vfs_inode_t *sysfs_blockdev_lookup(vfs_inode_t *dir, const char *name)
 	if (strcmp(name, "ro") == 0) return sysfs_file(SF_BLK_RO, d);
 	if (strcmp(name, "ro_denied") == 0) return sysfs_file(SF_BLK_RO_DENIED, d);
 	if (strcmp(name, "id") == 0) return sysfs_file(SF_BLK_ID, d);
+	if (strcmp(name, "dev") == 0 && block_device_get(d) && block_device_get(d)->devno)
+		return sysfs_file(SF_BLK_DEV, d);
 	if (strcmp(name, "loop") == 0 && loop_dir_present(d)) return sysfs_dir(&sysfs_loopdir_iops, d);
 	if (zram_owns(block_device_get(d))) {    /* Linux's zram knobs; disksize is root's */
 		if (strcmp(name, "disksize") == 0) return sysfs_file_rw(SF_ZRAM_DISKSIZE, d);
@@ -856,13 +869,95 @@ static vfs_inode_t *sysfs_blockdev_lookup(vfs_inode_t *dir, const char *name)
 	}
 	return NULL;
 }
-static const char *blockdev_files[] = { "size", "stat", "ro", "ro_denied", "id" };
+/* what a listing shows, Linux's names first; ro_denied and id are Ranix's own */
+static const char *blockdev_files[] = { "size", "stat", "ro", "dev", "loop", "ro_denied", "id" };
+#define BLOCKDEV_NFILES (sizeof(blockdev_files) / sizeof(blockdev_files[0]))
 static int sysfs_blockdev_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
+	sysfs_priv_t *pr = dir->priv;
+	int d = pr ? pr->dev : 0;
+	block_device_t *b = block_device_get(d);
+	for (; idx < BLOCKDEV_NFILES; idx++) {   /* skip what this device has not */
+		const char *nm = blockdev_files[idx];
+		if (!strcmp(nm, "dev") && !(b && b->devno)) continue;
+		if (!strcmp(nm, "loop") && !loop_dir_present(d)) continue;
+		out->ino = sys_ino_alloc();
+		out->mode = strcmp(nm, "loop") ? S_IFREG | 0444 : S_IFDIR | 0555;
+		out->next_off = idx + 1;
+		put_str(out->name, nm); out->name[strlen(nm)] = '\0';
+		return 0;
+	}
+	return -1;
+}
+
+/* ── /sys/dev: block/MAJ:MIN links to /sys/block/NAME, char from DRM ──
+ * Linux's /sys/dev/block (drivers/base/core.c, device_create_sys_dev_entry):
+ * util-linux (losetup -a, lsblk), udev and libblkid find a device's sysfs
+ * directory from its st_rdev here. */
+static vfs_inode_t *sysfs_devroot_lookup(vfs_inode_t *dir, const char *name)
+{
 	(void)dir;
+	if (strcmp(name, "block") == 0) return sysfs_dir(&sysfs_devblock_iops, -1);
+	if (strcmp(name, "char") == 0) return drm_sysfs_root("dev/char");
+	return NULL;
+}
+static int sysfs_devroot_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	(void)dir;
+	static const char *const names[] = { "block", "char" };
 	if (idx >= 2) return -1;
-	out->ino = sys_ino_alloc(); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
-	put_str(out->name, blockdev_files[idx]); out->name[strlen(blockdev_files[idx])] = '\0';
+	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+	put_str(out->name, names[idx]); out->name[strlen(names[idx])] = '\0';
+	return 0;
+}
+
+/* "MAJ:MIN" of block device i, or 0 when it has no number (kernel only) */
+static int devblock_name(int i, char *o)
+{
+	block_device_t *b = block_device_get(i);
+	if (!b || !b->devno) return 0;
+	int n = put_u64(o, b->devno >> 8);
+	o[n++] = ':';
+	n += put_u64(o + n, b->devno & 0xff);
+	o[n] = '\0';
+	return n;
+}
+static vfs_inode_t *sysfs_devblock_lookup(vfs_inode_t *dir, const char *name)
+{
+	(void)dir;
+	char t[24];
+	int cnt = block_device_count();
+	for (int i = 0; i < cnt; i++) {
+		if (!devblock_name(i, t) || strcmp(t, name)) continue;
+		vfs_inode_t *in = sysfs_file(0, i);
+		if (!in) return NULL;
+		in->mode = S_IFLNK | 0777;
+		in->iops = &sysfs_devlink_iops;
+		in->fops = NULL;
+		return in;
+	}
+	return NULL;
+}
+static int sysfs_devblock_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	(void)dir;
+	for (; (int)idx < block_device_count(); idx++) {
+		if (!devblock_name((int)idx, out->name)) continue;
+		out->ino = sys_ino_alloc(); out->mode = S_IFLNK | 0777; out->next_off = idx + 1;
+		return 0;
+	}
+	return -1;
+}
+static int sysfs_devlink_readlink(vfs_inode_t *in, char *buf, size_t sz)
+{
+	sysfs_priv_t *pr = in->priv;
+	block_device_t *b = pr ? block_device_get(pr->dev) : NULL;
+	if (!b || !sz) return -ENOENT;
+	static const char pre[] = "../../block/";
+	size_t l = sizeof(pre) - 1, m = strlen(b->name);
+	if (l + m >= sz) return -ENAMETOOLONG;
+	memcpy(buf, pre, l);
+	memcpy(buf + l, b->name, m + 1);
 	return 0;
 }
 
@@ -946,6 +1041,9 @@ static vfs_iops_t sysfs_netdev_iops   = { .lookup = sysfs_netdev_lookup,   .read
 static vfs_iops_t sysfs_block_iops    = { .lookup = sysfs_block_lookup,    .readdir = sysfs_block_readdir    };
 static vfs_iops_t sysfs_loopdir_iops  = { .lookup = sysfs_loopdir_lookup,  .readdir = sysfs_loopdir_readdir  };
 static vfs_iops_t sysfs_blockdev_iops = { .lookup = sysfs_blockdev_lookup, .readdir = sysfs_blockdev_readdir };
+static vfs_iops_t sysfs_devroot_iops  = { .lookup = sysfs_devroot_lookup,  .readdir = sysfs_devroot_readdir  };
+static vfs_iops_t sysfs_devblock_iops = { .lookup = sysfs_devblock_lookup, .readdir = sysfs_devblock_readdir };
+static vfs_iops_t sysfs_devlink_iops  = { .readlink = sysfs_devlink_readlink };
 static vfs_iops_t sysfs_devices_iops  = { .lookup = sysfs_devices_lookup,  .readdir = sysfs_devices_readdir  };
 static vfs_iops_t sysfs_system_iops   = { .lookup = sysfs_system_lookup,   .readdir = sysfs_system_readdir   };
 static vfs_iops_t sysfs_cpu_iops      = { .lookup = sysfs_cpu_lookup,      .readdir = sysfs_cpu_readdir      };

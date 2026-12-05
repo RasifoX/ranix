@@ -479,10 +479,12 @@ int block_device_register(block_device_t *dev)
     dev->lock     = (mutex_t)MUTEX_INIT;
     dev->nr_reads = dev->nr_read_secs = dev->nr_writes = dev->nr_write_secs = dev->read_ns = dev->write_ns = 0;
 
+    /* the number is the device's from here on: its node, st_rdev and
+     * /sys/block/NAME/dev, /sys/dev/block/MAJ:MIN all say the same */
+    if (!dev->kernel_only && !dev->devno)
+        dev->devno = (uint32_t)((8 << 8) | (blkdev_minor++ & 0xff));
     if (!dev->kernel_only)
-        devfs_register_device_priv(dev->name, S_IFBLK | 0660,
-                                   dev->devno ? (dev_t)dev->devno
-                                              : (dev_t)((8 << 8) | (blkdev_minor++ & 0xff)),
+        devfs_register_device_priv(dev->name, S_IFBLK | 0660, (dev_t)dev->devno,
                                    &blkdev_fops, dev);
 
     uint64_t f = spin_lock_irq(&block_lock);

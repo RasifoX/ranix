@@ -217,6 +217,7 @@ static spinlock_t grave_lock = SPINLOCK_INIT;
  * cache does not keep (procfs /proc/PID) has no dentry: it keeps instead the
  * dentry its f->path starts from (held too), the root it was opened under. */
 #define WALK_MNT_MAX 16
+#define WALK_VSTACK  16   /* volatile directories a walk keeps above it */
 typedef struct { vfs_dentry_t *root, *mp; } walk_mnt_t;
 typedef struct { int n; vfs_dentry_t *start; walk_mnt_t mnt[WALK_MNT_MAX]; } walk_mnts_t;
 struct vfs_dirpos {
@@ -1289,6 +1290,12 @@ typedef struct {
 	int           d_is_volatile;
 	vfs_inode_t  *prev_volatile;
 	vfs_dentry_t  volatile_dentry;
+	/* The uncached directories above the volatile slot, nearest last, kept
+	 * so that ".." and a relative symlink met below them go back the way the
+	 * walk came (Linux has a dentry for each); deeper chains forget the
+	 * farthest and fall back to dotdot_lookup or the real parent. */
+	vfs_inode_t  *vstack[WALK_VSTACK];
+	int           nv;
 	char         *rp;
 	int           rl;
 	uint64_t      f;
@@ -1302,6 +1309,38 @@ typedef struct {
 	int           outside;     /* started above proc_root, at the held directory's top */
 	vfs_dentry_t *start;       /* where rp starts: that top, or proc_root */
 } walk_t;
+
+/* Keep dir, the volatile directory the walk is leaving downwards */
+static void walk_vpush(walk_t *w, vfs_inode_t *dir)
+{
+	if (w->nv == WALK_VSTACK) {
+		vfs_inode_free(w->vstack[0]);
+		memmove(&w->vstack[0], &w->vstack[1], sizeof(w->vstack[0]) * (WALK_VSTACK - 1));
+		w->nv--;
+	}
+	w->vstack[w->nv++] = dir;
+}
+
+/* Put the nearest kept directory back in the volatile slot, letting go of
+ * what stood there. 0: none kept. */
+static int walk_vpop(walk_t *w)
+{
+	if (!w->nv) return 0;
+	if (w->prev_volatile) vfs_inode_free(w->prev_volatile);
+	vfs_inode_t *in = w->vstack[--w->nv];
+	w->volatile_dentry.inode = in;
+	w->volatile_dentry.child = NULL;
+	w->volatile_dentry.next  = NULL;
+	w->prev_volatile = in;
+	w->d_is_volatile = 1;
+	w->d = &w->volatile_dentry;
+	return 1;
+}
+
+static void walk_vstack_free(walk_t *w)
+{
+	while (w->nv) vfs_inode_free(w->vstack[--w->nv]);
+}
 
 /* Step from d into whatever is mounted on it, as follow_mounts does, and note
  * each mount entered. Deeper than the stack, the oldest entry goes: a mount's
@@ -1327,6 +1366,10 @@ static vfs_dentry_t *walk_enter_mounts(walk_t *w, vfs_dentry_t *d)
 /* Step w to "..". Caller holds vfs_lock; this may drop and retake it. */
 static void walk_dotdot(walk_t *w)
 {
+	if (w->d_is_volatile && walk_vpop(w)) {
+		rp_pop(w->rp, &w->rl);
+		return;
+	}
 	if (w->d_is_volatile && w->d->inode && w->d->inode->dotdot_lookup) {
 		/* below a no_cache directory the real parent can be many hops up */
 		vfs_inode_t *dir = w->d->inode;
@@ -1393,8 +1436,12 @@ again:;
 	spin_unlock_irq(&vfs_lock, w->f);
 	/* dir_inode may equal prev_volatile — do NOT free until after lookup */
 	vfs_inode_t *in = dir_inode->iops->lookup(dir_inode, name);
-	/* Now free the parent volatile inode (lookup is done with it) */
-	if (w->prev_volatile) { vfs_inode_free(w->prev_volatile); w->prev_volatile = NULL; }
+	/* The parent's volatile inode: kept for "..", else let go (lookup is done with it) */
+	if (w->prev_volatile) {
+		if (parent_was_volatile && w->prev_volatile == dir_inode) walk_vpush(w, dir_inode);
+		else vfs_inode_free(w->prev_volatile);
+		w->prev_volatile = NULL;
+	}
 	w->f = spin_lock_irq(&vfs_lock);
 	if (in && cacheable && (seq != dentry_names_seq || d->unlinking)) {
 		/* an unlink or rename ran meanwhile: the answer may name a file
@@ -1590,11 +1637,17 @@ static int walk_symlink(walk_t *w, vfs_dentry_t *child, char *work, const char *
 		w->d_is_volatile = 0;
 		/* Absolute symlink restart — free any volatile context */
 		if (w->prev_volatile) { vfs_inode_free(w->prev_volatile); w->prev_volatile = NULL; }
+		walk_vstack_free(w);
 	} else {
 		*pp = work;
 		/* The walk goes on in the link's directory. A link that was not
-		 * cached stood in the volatile slot, and its directory is real. */
+		 * cached stood in the volatile slot: its directory is real, or, when
+		 * that was volatile too, the one kept last. */
 		if (w->d != &w->volatile_dentry) {
+			w->d_is_volatile = 0;
+			if (w->prev_volatile) { vfs_inode_free(w->prev_volatile); w->prev_volatile = NULL; }
+		} else if (!walk_vpop(w)) {
+			w->d = w->volatile_dentry.parent;
 			w->d_is_volatile = 0;
 			if (w->prev_volatile) { vfs_inode_free(w->prev_volatile); w->prev_volatile = NULL; }
 		}
@@ -1642,6 +1695,7 @@ static int walk_init(walk_t *w, const char *path, char *rp, char **workp)
 	w->start = top ? top : w->proc_root;
 	w->d_is_volatile = 0;
 	w->prev_volatile = NULL;
+	w->nv = 0;
 	w->nmnt = 0;
 	*workp = work;
 	return 0;
@@ -1768,6 +1822,7 @@ static vfs_dentry_t *resolve_walk_ms(const char *path, unsigned long *mflags, ch
 	/* prev_volatile (if set) is the FINAL component's inode — freed by vfs_close */
 	spin_unlock_irq(&vfs_lock, w.f);
 out:
+	walk_vstack_free(&w);   /* the final inode is prev_volatile's, kept apart */
 	pathbuf_release(work);
 	if (ms) {
 		ms->n = w.d ? w.nmnt : 0;

@@ -29,7 +29,7 @@
 
 
 enum {
-	N_NONE, N_DEV, N_DEVCHAR, N_CLASS, N_NODE0, N_NODE1, N_PCI, N_PCIDRM, N_CONN,
+	N_NONE, N_DEVCHAR, N_CLASS, N_NODE0, N_NODE1, N_PCI, N_PCIDRM, N_CONN,
 	F_FIRST,
 	F_DEV0 = F_FIRST, F_DEV1, F_UEV0, F_UEV1, F_VERSION,
 	F_PVENDOR, F_PDEVICE, F_PSVENDOR, F_PSDEVICE, F_PREV, F_PCLASS, F_PUEVENT, F_PCONFIG, F_PBOOTVGA,
@@ -40,7 +40,6 @@ enum {
 
 typedef struct { const char *name; int node; } child_t;
 
-static const child_t ch_dev[]     = { { "char", N_DEVCHAR } };
 static const child_t ch_devchar[] = { { "226:0", N_NODE0 }, { "226:128", N_NODE1 } };
 static const child_t ch_class[]   = { { "card0", N_NODE0 }, { "renderD128", N_NODE1 }, { "card0-X-1", N_CONN },
                                       { "version", F_VERSION }, { "ranix_flip", F_FLIP },
@@ -77,7 +76,6 @@ static const child_t *children(int node, int *n)
 #define C(a) do { *n = (int)(sizeof(a) / sizeof(a[0])); return a; } while (0)
 	int ready = drm_is_ready();
 	switch (node) {
-	case N_DEV:     C(ch_dev);
 	case N_DEVCHAR: if (!ready) break; C(ch_devchar);
 	case N_CLASS:   if (!ready) { *n = 1; return &ch_class[3]; } C(ch_class);
 	case N_NODE0:   C(ch_node0);
@@ -383,8 +381,8 @@ static vfs_iops_t link_iops = { .readlink = link_readlink };
 static vfs_fops_t file_fops = { .read = file_read, .write = file_write };
 static vfs_fops_t dir_fops  = { 0 };
 
-/* the two roots sysfs.c hands out: /sys/dev and /sys/class/drm */
+/* the two directories sysfs.c hands out: /sys/dev/char and /sys/class/drm */
 vfs_inode_t *drm_sysfs_root(const char *which)
 {
-	return mk(strcmp(which, "dev") == 0 ? N_DEV : N_CLASS);
+	return mk(strcmp(which, "dev/char") == 0 ? N_DEVCHAR : N_CLASS);
 }
