@@ -30,6 +30,7 @@ int   host_io(int write, uint64_t off, void *buf, uint64_t len);
 void  host_vlog(const char *fmt, __builtin_va_list ap);
 void  host_now(int64_t *s, int64_t *ns);
 void  host_die(const char *why);
+int   host_crash_after(void);
 
 volatile uint64_t kernel_ticks;
 uint64_t host_writes;   /* sectors written: a read-only mount must leave it 0 */
@@ -49,7 +50,13 @@ int block_write(block_device_t *dev, uint64_t lba, const void *buf, uint64_t cou
 }
 
 int block_flush_all(void) { return 0; }
-void board_reset(void) { host_die("board_reset"); }
+/* EXT4RW_CRASH=n: the n-th commit that reaches its in-place writes ends the
+ * program there, as the ranix.fscrash test does a machine: logged, half home. */
+void board_reset(void)
+{
+	static int calls;
+	if (++calls >= host_crash_after()) host_die("board_reset (the crash asked for)");
+}
 
 /* "physical" addresses are host pointers seen through the direct map */
 void *buddy_alloc(int order)
@@ -85,7 +92,11 @@ void kprintf(const char *fmt, ...)
 }
 
 /* the directory hash checks itself against whole reads, as on test kernels */
-const char *cmdline_get(const char *key, char *buf, size_t bufsz) { (void)key; (void)buf; (void)bufsz; return NULL; }
+const char *cmdline_get(const char *key, char *buf, size_t bufsz)
+{
+	if (host_crash_after() && !strcmp(key, "ranix.fscrash") && bufsz > 1) { buf[0] = '1'; buf[1] = 0; return buf; }
+	return NULL;
+}
 int cmdline_has(const char *flag) { return strcmp(flag, "ranix.test_hooks") == 0; }
 
 void cond_resched(void) {}

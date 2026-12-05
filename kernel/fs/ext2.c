@@ -21,6 +21,7 @@
 #include <kernel/fs/devfs.h>
 #include <kernel/fs/ext2.h>
 #include <kernel/fs/ext4_csum.h>
+#include <kernel/lib/crc32c.h>
 #include <kernel/errno.h>
 
 /*
@@ -338,6 +339,10 @@ typedef struct ext2_fs {
 	uint8_t        *jsb, *jbuf;
 	uint32_t        jlen, jfirst, jhead, jseq;
 	uint32_t        jtag;        /* bytes in a descriptor tag */
+	uint32_t        jcsum;       /* 0, or 2/3: the log's checksum version */
+	uint32_t        jseed;       /* crc32c of the log's uuid, the seed of every block checksum */
+	int             j64;         /* tags carry the high half of the block number */
+	uint64_t        jctime;      /* last commit time written or replayed, never goes back */
 	uint8_t         juuid[16];
 	/* namespace, allocation and inode metadata */
 	mutex_t         lock;
@@ -759,6 +764,14 @@ static void bbitmap_dirty(ext2_fs_t *fs, uint32_t g, ext2_bgd_t *bgd, bc_ent_t *
 #define JBD_FLAG_LAST    8
 #define JBD_IN_REVOKE    1
 #define JBD_IN_64BIT     2
+#define JBD_IN_CSUM_V2   8
+#define JBD_IN_CSUM_V3   0x10
+#define JBD_CRC32C       4
+#define JSB_CSUM_TYPE    0x50
+#define JSB_CSUM         0xFC
+#define JSB_CSUM_LEN     1024   /* sizeof(journal_superblock_t), not the block */
+#define JC_CSUM          16     /* commit block: h_chksum[0] */
+#define JC_SEC           48     /* h_commit_sec, then h_commit_nsec */
 #define JSB_SEQUENCE     0x18
 #define JSB_START        0x1C
 
@@ -788,11 +801,61 @@ static int jread(ext2_fs_t *fs, uint32_t pos, void *buf)
 	return block_read(fs->bdev, fs->jmap[pos] * fs->sectors_per_block, buf, fs->sectors_per_block);
 }
 
+/* jbd2 checksums are crc32c_le with no inversion, as Linux's jbd2_chksum. */
+static uint32_t jsb_csum(const uint8_t *j)
+{
+	static const uint8_t zero[4];
+	uint32_t c = crc32c_update(~0u, j, JSB_CSUM);
+	c = crc32c_update(c, zero, 4);
+	return crc32c_update(c, j + JSB_CSUM + 4, JSB_CSUM_LEN - JSB_CSUM - 4);
+}
+
+/* A block of the log checksummed over all of it with the 4 bytes at off read as
+ * zero: the tail of a descriptor or revoke block, h_chksum[0] of a commit. */
+static uint32_t jblk_csum(const ext2_fs_t *fs, const uint8_t *b, uint32_t off)
+{
+	static const uint8_t zero[4];
+	uint32_t c = crc32c_update(fs->jseed, b, off);
+	c = crc32c_update(c, zero, 4);
+	return crc32c_update(c, b + off + 4, fs->block_size - off - 4);
+}
+
+static void jblk_csum_set(const ext2_fs_t *fs, uint8_t *b, uint32_t off)
+{
+	put_be32(b + off, jblk_csum(fs, b, off));
+}
+
+static int jblk_csum_ok(const ext2_fs_t *fs, const uint8_t *b, uint32_t off)
+{
+	return be32(b + off) == jblk_csum(fs, b, off);
+}
+
+/* A data block's tag checksum: the sequence, then the block as it lies in the
+ * log (an escaped block has its magic zeroed there). */
+static uint32_t jtag_csum(const ext2_fs_t *fs, uint32_t seq, const uint8_t *data, int escaped)
+{
+	static const uint8_t zero[4];
+	uint8_t sq[4];
+	put_be32(sq, seq);
+	uint32_t c = crc32c_update(fs->jseed, sq, 4);
+	if (!escaped) return crc32c_update(c, data, fs->block_size);
+	c = crc32c_update(c, zero, 4);
+	return crc32c_update(c, data + 4, fs->block_size - 4);
+}
+
 static int jsb_store(ext2_fs_t *fs, uint32_t start, uint32_t seq)
 {
 	put_be32(fs->jsb + JSB_START, start);
 	put_be32(fs->jsb + JSB_SEQUENCE, seq);
+	if (fs->jcsum) put_be32(fs->jsb + JSB_CSUM, jsb_csum(fs->jsb));
 	return jwrite(fs, 0, fs->jsb);
+}
+
+/* Tags a descriptor block holds: its first tag is followed by the log's uuid,
+ * and v2/v3 keep the last 4 bytes for the block's checksum. */
+static uint32_t jper(const ext2_fs_t *fs)
+{
+	return (fs->block_size - 12 - 16 - (fs->jcsum ? 4 : 0)) / fs->jtag;
 }
 
 /* m[0..n) reach the log, durably, as one transaction. Returns 0, 1 if they cannot
@@ -830,7 +893,7 @@ static int jrun_put(jrun_t *r, uint32_t pos, const void *buf)
 /* Whether a commit of n blocks fits the log at all (jcommit's 1 otherwise). */
 static int jfits(ext2_fs_t *fs, uint32_t n)
 {
-	uint32_t per = (fs->block_size - 12 - 16) / fs->jtag;
+	uint32_t per = jper(fs);
 	return (n + per - 1) / per + n + 1 <= fs->jlen - fs->jfirst;
 }
 
@@ -839,7 +902,7 @@ static int jfits(ext2_fs_t *fs, uint32_t n)
 static int jcommit(ext2_fs_t *fs, bc_ent_t **m, uint32_t n, const uint8_t *copy)
 {
 	uint32_t bs = fs->block_size;
-	uint32_t per = (bs - 12 - 16) / fs->jtag;
+	uint32_t per = jper(fs);
 	uint32_t need = (n + per - 1) / per + n + 1;
 	if (!jfits(fs, n)) return 1;
 	if (fs->jhead + need > fs->jlen) {
@@ -860,14 +923,23 @@ static int jcommit(ext2_fs_t *fs, bc_ent_t **m, uint32_t n, const uint8_t *copy)
 			bc_ent_t *e = m[i + k];
 			const uint8_t *eb = copy ? copy + (size_t)(i + k) * bs : e->buf;
 			uint32_t fl = (k ? JBD_FLAG_SAME : 0) | (k == c - 1 ? JBD_FLAG_LAST : 0);
-			if (be32(eb) == JBD_MAGIC) fl |= JBD_FLAG_ESCAPE;
+			int esc = be32(eb) == JBD_MAGIC;
+			if (esc) fl |= JBD_FLAG_ESCAPE;
 			put_be32(d + off, (uint32_t)e->blkno);
 			d[off + 6] = (uint8_t)(fl >> 8);
 			d[off + 7] = (uint8_t)fl;
-			if (fs->jtag == 12) put_be32(d + off + 8, (uint32_t)(e->blkno >> 32));
+			if (fs->j64) put_be32(d + off + 8, (uint32_t)(e->blkno >> 32));
+			if (fs->jcsum == 3) {
+				put_be32(d + off + 12, jtag_csum(fs, fs->jseq, eb, esc));
+			} else if (fs->jcsum == 2) {   /* v2 keeps the low 16 bits */
+				uint32_t c = jtag_csum(fs, fs->jseq, eb, esc);
+				d[off + 4] = (uint8_t)(c >> 8);
+				d[off + 5] = (uint8_t)c;
+			}
 			off += fs->jtag;
 			if (!k) { memcpy(d + off, fs->juuid, 16); off += 16; }
 		}
+		if (fs->jcsum) jblk_csum_set(fs, d, bs - 4);
 		if (jrun_put(&jr, pos++, d)) return -EIO;
 		for (uint32_t k = 0; k < c; k++, i++) {
 			const uint8_t *eb = copy ? copy + (size_t)i * bs : m[i]->buf;
@@ -886,6 +958,15 @@ static int jcommit(ext2_fs_t *fs, bc_ent_t **m, uint32_t n, const uint8_t *copy)
 	put_be32(d, JBD_MAGIC);
 	put_be32(d + 4, JBD_COMMIT);
 	put_be32(d + 8, fs->jseq);
+	/* the commit time never goes back: recovery tells a stale block from a
+	 * damaged one by it. Linux writes it with or without checksums. */
+	int64_t sec, nsec;
+	ranix_walltime(&sec, &nsec);
+	if ((uint64_t)sec > fs->jctime) fs->jctime = (uint64_t)sec;
+	put_be32(d + JC_SEC, (uint32_t)(fs->jctime >> 32));
+	put_be32(d + JC_SEC + 4, (uint32_t)fs->jctime);
+	put_be32(d + JC_SEC + 8, (uint32_t)nsec);
+	if (fs->jcsum) jblk_csum_set(fs, d, JC_CSUM);   /* h_chksum_type and size stay 0 */
 	if (jwrite(fs, pos++, d) || block_flush_all()) return -EIO;
 	fs->jhead = pos;
 	fs->jseq++;
@@ -4254,6 +4335,33 @@ static int ext2_busy(void *priv)
 	return busy;
 }
 
+/* The log's feature bits: 0 if we can write and replay it. v2 and v3 are
+ * incompat bits (v3: 16-byte tags, v2: 16-bit tag checksums), v1 is compat 0x1
+ * (a crc in each commit block); async commit and fast commit need more than a
+ * mount of ours may guess. */
+static int jload_csum(ext2_fs_t *fs, uint32_t incompat)
+{
+	const uint8_t *j = fs->jsb;
+	uint32_t bad = incompat & ~(JBD_IN_REVOKE | JBD_IN_64BIT | JBD_IN_CSUM_V2 | JBD_IN_CSUM_V3);
+	if (bad) {
+		kprintf(KERN_WARN "ext2: log feature 0x%x not supported (async or fast commit), read-only\n", bad);
+		return 1;
+	}
+	if (be32(j + 0x24) & 0x1) {
+		kprintf(KERN_WARN "ext2: log uses the v1 commit block checksum, read-only\n");
+		return 1;
+	}
+	if ((incompat & JBD_IN_CSUM_V2) && (incompat & JBD_IN_CSUM_V3)) return 1;
+	if (!(incompat & (JBD_IN_CSUM_V2 | JBD_IN_CSUM_V3))) return 0;
+	if (j[JSB_CSUM_TYPE] != JBD_CRC32C || be32(j + JSB_CSUM) != jsb_csum(j)) {
+		kprintf(KERN_WARN "ext2: log superblock checksum is wrong, read-only\n");
+		return 1;
+	}
+	fs->jcsum = incompat & JBD_IN_CSUM_V3 ? 3 : 2;
+	fs->jseed = crc32c_update(~0u, j + 0x30, 16);
+	return 0;
+}
+
 /* Find the log. Returns 0 with fs->jmap set, 1 if there is none we can use. */
 static int jload(ext2_fs_t *fs, uint32_t inum)
 {
@@ -4275,16 +4383,15 @@ static int jload(ext2_fs_t *fs, uint32_t inum)
 	if (be32(j + 0xC) != fs->block_size) return 1;
 	if (type == JBD_SB_V2) {
 		incompat = be32(j + 0x28);
-		/* checksummed log formats: not something we can write (v2/v3 are
-		 * incompat bits, v1 is compat 0x1, a crc in each commit block) */
-		if (incompat & ~(JBD_IN_REVOKE | JBD_IN_64BIT)) return 1;
-		if (be32(j + 0x24) & 0x1) return 1;
+		if (jload_csum(fs, incompat)) return 1;
 		memcpy(fs->juuid, j + 0x30, 16);
 	}
 	fs->jlen   = be32(j + 0x10);
 	fs->jfirst = be32(j + 0x14);
 	if (fs->jlen > blocks || !fs->jfirst || fs->jfirst >= fs->jlen) return 1;
-	fs->jtag   = incompat & JBD_IN_64BIT ? 12 : 8;
+	fs->j64    = !!(incompat & JBD_IN_64BIT);
+	/* Linux's journal_tag_bytes */
+	fs->jtag   = fs->jcsum == 3 ? 16 : (12 + (fs->jcsum == 2 ? 2 : 0) - (fs->j64 ? 0 : 4));
 	fs->jseq   = be32(j + JSB_SEQUENCE);
 	fs->jhead  = fs->jfirst;
 	return 0;
@@ -4296,25 +4403,96 @@ static inline uint32_t jnext(ext2_fs_t *fs, uint32_t pos, uint32_t n)
 	return pos >= fs->jlen ? pos - fs->jlen + fs->jfirst : pos;
 }
 
-/* Blocks a descriptor maps; with apply, write them home too. */
-static int jdesc(ext2_fs_t *fs, const uint8_t *d, uint32_t pos, int apply, uint8_t *tmp)
+/* Whether the tag at t matches the block as read from the log. */
+static int jtag_ok(const ext2_fs_t *fs, const uint8_t *t, uint32_t seq, const uint8_t *data, int esc)
 {
-	uint32_t off = 12, n = 0, bs = fs->block_size;
-	while (off + fs->jtag <= bs) {
-		uint32_t fl = (uint32_t)d[off + 6] << 8 | d[off + 7];
-		uint64_t blk = be32(d + off);
-		if (fs->jtag == 12) blk |= (uint64_t)be32(d + off + 8) << 32;
+	uint32_t c = jtag_csum(fs, seq, data, esc);
+	if (fs->jcsum == 3) return be32(t + 12) == c;
+	return ((uint32_t)t[4] << 8 | t[5]) == (c & 0xFFFF);
+}
+
+/* Blocks a descriptor maps; with apply, write them home too. A block whose tag
+ * checksum is wrong is skipped and counted in *bad, as Linux does: the others
+ * still go home, and the replay fails in the end. */
+static int jdesc(ext2_fs_t *fs, const uint8_t *d, uint32_t pos, int apply, uint8_t *tmp, uint32_t *bad)
+{
+	uint32_t off = 12, n = 0, bs = fs->block_size, seq = be32(d + 8);
+	while (off + fs->jtag <= bs - (fs->jcsum ? 4 : 0)) {
+		const uint8_t *t = d + off;
+		uint32_t fl = (uint32_t)t[6] << 8 | t[7];
+		uint64_t blk = be32(t);
+		if (fs->j64) blk |= (uint64_t)be32(t + 8) << 32;
 		off += fs->jtag;
 		if (!(fl & JBD_FLAG_SAME)) off += 16;
 		n++;
 		if (apply) {
 			if (jread(fs, jnext(fs, pos, n), tmp)) return -1;
-			if (fl & JBD_FLAG_ESCAPE) put_be32(tmp, JBD_MAGIC);
-			if (write_block(fs, blk, tmp)) return -1;
+			if (fs->jcsum && !jtag_ok(fs, t, seq, tmp, !!(fl & JBD_FLAG_ESCAPE))) {
+				kprintf(KERN_ERR "ext2: log: bad checksum on the copy of block %lu, skipped\n",
+				        (unsigned long)blk);
+				(*bad)++;
+			} else {
+				if (fl & JBD_FLAG_ESCAPE) put_be32(tmp, JBD_MAGIC);
+				if (write_block(fs, blk, tmp)) return -1;
+			}
 		}
 		if (fl & JBD_FLAG_LAST) break;
 	}
 	return (int)n;
+}
+
+/* One walk of the log from start. Without apply (Linux's PASS_SCAN) it finds
+ * where the committed transactions end, as do_one_pass does: a commit block with
+ * a wrong checksum ends the log before its transaction, unless its time is
+ * older than the last good commit's (then it is a leftover of an older log and
+ * the log simply ends there); a descriptor with a wrong checksum is a leftover
+ * too if its commit's time is older, corruption if not. With apply, it writes
+ * the transactions before *end home. -1 on failure. */
+static int jwalk(ext2_fs_t *fs, uint32_t start, uint32_t seq, int apply, uint32_t *end,
+                 uint32_t *nblk, uint32_t *bad, uint8_t *tmp)
+{
+	uint8_t *d = fs->jbuf;
+	uint32_t pos = start, s = seq;
+	uint64_t last_ct = 0;
+	int stale_desc = 0;
+	for (uint32_t steps = 0; steps < fs->jlen && (apply ? s != *end : 1); steps++) {
+		if (jread(fs, pos, d)) return -1;
+		if (be32(d) != JBD_MAGIC || be32(d + 8) != s) break;
+		uint32_t type = be32(d + 4);
+		if (type == JBD_DESCRIPTOR) {
+			if (fs->jcsum && !jblk_csum_ok(fs, d, fs->block_size - 4)) {
+				if (apply) return -1;
+				stale_desc = 1;
+			}
+			int c = jdesc(fs, d, pos, apply, tmp, bad);
+			if (c < 0 || (uint32_t)c >= fs->jlen - fs->jfirst) return -1;
+			pos = jnext(fs, pos, (uint32_t)c + 1);
+			if (apply) *nblk += (uint32_t)c;
+		} else if (type == JBD_COMMIT) {
+			uint64_t ct = (uint64_t)be32(d + JC_SEC) << 32 | be32(d + JC_SEC + 4);
+			if (!apply && (stale_desc || (fs->jcsum && !jblk_csum_ok(fs, d, JC_CSUM)))) {
+				if (stale_desc && ct >= last_ct) {
+					kprintf(KERN_ERR "ext2: log: transaction %u has a descriptor with a wrong checksum\n", s);
+					return -1;
+				}
+				break;   /* damaged commit, or a block of an older log */
+			}
+			if (!apply) last_ct = ct;
+			pos = jnext(fs, pos, 1);
+			s++;
+			if (!apply) *end = s;
+		} else if (type == JBD_REVOKE) {
+			if (fs->jcsum && !jblk_csum_ok(fs, d, fs->block_size - 4))
+				kprintf(KERN_ERR "ext2: log: revoke block with a wrong checksum\n");
+			else
+				kprintf(KERN_ERR "ext2: log holds revoke records, run e2fsck\n");
+			return -1;
+		} else {
+			break;
+		}
+	}
+	if (!apply) fs->jctime = fs->jctime > last_ct ? fs->jctime : last_ct;
+	return 0;
 }
 
 /* Bring the metadata to the last transaction that committed. Our own commits
@@ -4322,48 +4500,30 @@ static int jdesc(ext2_fs_t *fs, const uint8_t *d, uint32_t pos, int apply, uint8
 static int jrecover(ext2_fs_t *fs)
 {
 	uint32_t start = be32(fs->jsb + JSB_START), seq = be32(fs->jsb + JSB_SEQUENCE);
-	uint32_t end = seq, n = 0;
+	uint32_t end = seq, n = 0, bad = 0;
 	if (!start) return 0;
 	if (start < fs->jfirst || start >= fs->jlen) return -1;
-	uint8_t *d = fs->jbuf, *tmp = ext2_alloc_page();
+	uint8_t *tmp = ext2_alloc_page();
 	if (!tmp) return -1;
-	for (int apply = 0; apply < 2; apply++) {
-		uint32_t pos = start, s = seq;
-		for (uint32_t steps = 0; steps < fs->jlen && (apply ? s != end : 1); steps++) {
-			if (jread(fs, pos, d)) goto bad;
-			if (be32(d) != JBD_MAGIC || be32(d + 8) != s) break;
-			uint32_t type = be32(d + 4);
-			if (type == JBD_DESCRIPTOR) {
-				int c = jdesc(fs, d, pos, apply, tmp);
-				if (c < 0 || (uint32_t)c >= fs->jlen - fs->jfirst) goto bad;
-				pos = jnext(fs, pos, (uint32_t)c + 1);
-				if (apply) n += (uint32_t)c;
-			} else if (type == JBD_COMMIT) {
-				pos = jnext(fs, pos, 1);
-				s++;
-				if (!apply) end = s;
-			} else if (type == JBD_REVOKE) {
-				kprintf(KERN_ERR "ext2: log holds revoke records, run e2fsck\n");
-				goto bad;
-			} else {
-				break;
-			}
-		}
-	}
+	int r = jwalk(fs, start, seq, 0, &end, &n, &bad, tmp);
+	if (!r) r = jwalk(fs, start, seq, 1, &end, &n, &bad, tmp);
 	ext2_free_page(tmp);
+	if (r) return -1;
 	uint64_t *jm = fs->jmap;
 	fs->jmap = NULL;           /* straight home, not into the log being replayed */
 	ext2_flush(fs);
 	fs->jmap = jm;
 	if (block_flush_all()) return -1;
+	if (bad) {
+		/* Linux fails the recovery too, and leaves the log for e2fsck */
+		kprintf(KERN_ERR "ext2: log replay skipped %u blocks with a wrong checksum\n", bad);
+		return -1;
+	}
 	/* the next commits must not be mistaken for what was just replayed */
 	fs->jseq = end + 1;
 	if (jsb_store(fs, 0, fs->jseq) || block_flush_all()) return -1;
 	kprintf(KERN_INFO "ext2: log replayed, %u blocks in %u transactions\n", n, end - seq);
 	return 0;
-bad:
-	ext2_free_page(tmp);
-	return -1;
 }
 
 /* The superblock on disk after recovery; in-core counts come from it. */

@@ -17,6 +17,8 @@ void host_say(const char *msg);
 int  ext2_sync_all(void);
 int  ext2_sync_inode_fs(vfs_inode_t *in);
 extern uint64_t host_writes;
+extern volatile uint64_t kernel_ticks;
+int  host_crash_after(void);
 
 static int fails;
 static uint8_t buf[80000], rbuf[80000];
@@ -100,7 +102,37 @@ static int count_names(vfs_inode_t *dir)
 
 static size_t size_of(int i) { return i % 7 ? 0 : (size_t)(i * 997 % 70000) + 1; }
 
-/* mode 0: metadata_csum, mode 1: no checksums, mode 2: must come up read-only */
+/* What a Linux mount left in the images of img/: /big, a file of extents, and
+ * /d with files f1... Read the first, remove both. */
+static void linux_files(vfs_inode_t *R)
+{
+	static char names[600][16];
+	vfs_inode_t *big = look(R, "big");
+	EXPECT(big && !(big->mode & 040000), "/big is a file", 0);
+	if (big) {
+		vfs_file_t f;
+		memset(&f, 0, sizeof f);
+		f.inode = big;
+		EXPECT(big->fops->open(big, &f, 0) == 0 && big->fops->read(&f, rbuf, sizeof rbuf) == (ssize_t)sizeof rbuf,
+		       "read /big", 0);
+		big->fops->close(&f);
+		EXPECT(R->iops->unlink(R, "big") == 0, "unlink /big", 0);
+	}
+	vfs_inode_t *D = look(R, "d");
+	EXPECT(D != NULL, "lookup /d", 0);
+	if (!D) return;
+	vfs_dirent_t de;
+	int n = 0;
+	for (uint32_t off = 0; D->iops->readdir(D, off, &de) == 0 && n < 600; off = de.next_off)
+		if (strcmp(de.name, ".") && strcmp(de.name, "..") && strlen(de.name) < 16) strcpy(names[n++], de.name);
+	for (int i = 0; i < n; i++) EXPECT(D->iops->unlink(D, names[i]) == 0, "unlink in /d", i);
+	EXPECT(R->iops->unlink(R, "d") == 0, "rmdir /d", 0);
+	EXPECT(R->iops->create(R, "after-linux", 0644) == 0 && write_file(R, "after-linux", 3, 20000, 0) == 0,
+	       "new file in the root", 0);
+}
+
+/* mode 0: metadata_csum, 1: no checksums, 2: must come up read-only, 3: as 0 on
+ * an image Linux has mounted (no /linux), 4: mount, change one name, unmount */
 int ext4rw_scenario(uint64_t sectors, int mode)
 {
 	static block_device_t dev;
@@ -109,16 +141,26 @@ int ext4rw_scenario(uint64_t sectors, int mode)
 	dev.size_blocks = sectors;
 	if (ext2_mount(&mnt, &dev)) { host_say("FAIL: mount\n"); return 1; }
 	vfs_inode_t *R = mnt.root->inode;
+	if (host_crash_after()) kernel_ticks = 1000000;   /* ranix.fscrash is due: see kstubs.c */
 	int ro = !!(mnt.flags & MS_RDONLY);
-	EXPECT(ro == (mode == 2), "read-only as expected", ro);
+	EXPECT(ro == (mode == 2 || mode == 5), "read-only as expected", ro);
 	if (ro) {
 		EXPECT(count_names(R) > 0, "the root lists", 0);
 		mnt.kill_sb(mnt.priv);
-		EXPECT(host_writes == 0, "a read-only mount writes nothing", host_writes);
+		if (mode == 2) EXPECT(host_writes == 0, "a read-only mount writes nothing", host_writes);
 		host_say(fails ? "ext4rw: FAILED\n" : "ext4rw: read-only mount OK\n");
 		return fails != 0;
 	}
 
+	if (mode == 4) {   /* what the log held is replayed at mount; this commits once more */
+		/* lost+found: empty and roomy, unlike a root a crashed run filled */
+		vfs_inode_t *LF = look(R, "lost+found");
+		int cr = LF ? LF->iops->create(LF, nm("after-replay-", (int)(host_writes % 1000)), 0644) : -2;
+		EXPECT(cr == 0, "create after replay", cr);
+		mnt.kill_sb(mnt.priv);
+		host_say(fails ? "ext4rw: FAILED\n" : "ext4rw: OK\n");
+		return fails != 0;
+	}
 	EXPECT(R->iops->mkdir(R, "t", 0755) == 0, "mkdir t", 0);
 	vfs_inode_t *T = look(R, "t");
 	if (!T) { host_say("FAIL: lookup t\n"); return 1; }
@@ -183,7 +225,7 @@ int ext4rw_scenario(uint64_t sectors, int mode)
 
 	/* Linux's files: extent trees, an xattr block, symlinks, a directory */
 	vfs_inode_t *L = look(R, "linux");
-	EXPECT(L != NULL, "lookup linux", 0);
+	EXPECT(L != NULL || mode == 3, "lookup linux", 0);
 	if (L) {
 		EXPECT(L->iops->unlink(L, "file") == 0, "unlink an extent file with an xattr block", 0);
 		EXPECT(L->iops->unlink(L, "slow") == 0, "unlink a slow symlink", 0);
@@ -197,7 +239,8 @@ int ext4rw_scenario(uint64_t sectors, int mode)
 	/* an htree: a name is added only where the index can go (no checksums) */
 	vfs_inode_t *BIG = look(R, "big");
 	EXPECT(BIG != NULL, "lookup big", 0);
-	if (BIG) {
+	if (mode == 3) linux_files(R);
+	if (BIG && mode != 3) {
 		int r = BIG->iops->create(BIG, "newcomer", 0644);
 		EXPECT(mode == 0 ? r == -30 : r == 0, "create in an htree", r);
 		for (int i = 0; i < 50; i++)

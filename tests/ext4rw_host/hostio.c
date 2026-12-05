@@ -5,7 +5,10 @@
 /* The host half of the ext2.c harness: the image file, memory, the clock, the
  * log. kstubs.c calls these; scenario.c holds main's work.
  *   ext4rw IMAGE MODE   MODE: csum (expects rw, htree names refused),
- *                       plain (expects rw, htree index dropped), ro (expects ro) */
+ *                       plain (expects rw, htree index dropped), ro (expects ro),
+ *                       linux (as csum, on a disk Linux mounted), mountonly (a
+ *                       mount that must replay the log, one change, unmount)
+ *   EXT4RW_CRASH=n      end the run at the n-th commit, half written home */
 #define _GNU_SOURCE
 #include <stdarg.h>
 #include <stdint.h>
@@ -61,10 +64,18 @@ void host_die(const char *why)
 
 void host_say(const char *msg) { fputs(msg, stdout); fflush(stdout); }
 
+/* EXT4RW_CRASH=n: stop at the n-th commit's in-place writes (0: never) */
+int host_crash_after(void)
+{
+	const char *e = getenv("EXT4RW_CRASH");
+	return e ? atoi(e) : 0;
+}
+
 int main(int argc, char **argv)
 {
-	if (argc != 3) { fprintf(stderr, "usage: %s IMAGE csum|plain|ro\n", argv[0]); return 2; }
-	int mode = !strcmp(argv[2], "csum") ? 0 : !strcmp(argv[2], "plain") ? 1 : !strcmp(argv[2], "ro") ? 2 : -1;
+	if (argc != 3) { fprintf(stderr, "usage: %s IMAGE csum|plain|ro|linux|mountonly\n", argv[0]); return 2; }
+	int mode = !strcmp(argv[2], "csum") ? 0 : !strcmp(argv[2], "plain") ? 1 : !strcmp(argv[2], "ro") ? 2 :
+	           !strcmp(argv[2], "linux") ? 3 : !strcmp(argv[2], "mountonly") ? 4 : !strcmp(argv[2], "badlog") ? 5 : -1;
 	if (mode < 0) { fprintf(stderr, "ext4rw: mode %s?\n", argv[2]); return 2; }
 	img_fd = open(argv[1], O_RDWR);
 	if (img_fd < 0) { perror(argv[1]); return 2; }
