@@ -1009,6 +1009,9 @@ static int fat_readdir(vfs_inode_t *dirv, uint32_t idx, vfs_dirent_t *out)
 	fat_node_t *dir = dirv->priv;
 	fat_fs_t *fs = dir->fs;
 	if (!dir->is_dir) return -1;
+	/* removed: its clusters may be another file's now. ENOENT, not the end,
+	 * as Linux's IS_DEADDIR (getdents02); ext2_readdir does the same */
+	if (dir->dead) return -ENOENT;
 	fat_ent_t *e = kmalloc(sizeof(*e));
 	if (!e) return -1;
 	mutex_lock(&fs->lock);
