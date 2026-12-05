@@ -1202,6 +1202,7 @@ hostpowertest:
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_crc32c.c kernel/lib/crc32c.c -o $(BUILD_DIR)/host/crc32c && $(BUILD_DIR)/host/crc32c
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_ext4csum.c kernel/fs/ext4_csum.c kernel/lib/crc32c.c -o $(BUILD_DIR)/host/ext4csum && TMPDIR=$(abspath $(BUILD_DIR))/host $(BUILD_DIR)/host/ext4csum
 	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/ext4rw_host/run.sh
+	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/fatrw_host/run.sh
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_namedir.c kernel/lib/namedir.c -o $(BUILD_DIR)/host/namedir && $(BUILD_DIR)/host/namedir
 	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/sysnum_audit.sh
 	sh tests/sigbit_audit.sh

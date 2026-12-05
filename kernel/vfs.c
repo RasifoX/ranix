@@ -4165,7 +4165,7 @@ int vfs_symlink(const char *target, const char *linkpath)
 	kfree(dir_path);
 	if (!parent || !parent->inode || !parent->inode->iops) return -1;
 	if (not_dir(parent)) return -ENOTDIR;
-	if (!parent->inode->iops->symlink) return -ENOSYS;
+	if (!parent->inode->iops->symlink) return -EPERM;   /* a filesystem without symlinks (vfat): EPERM, as Linux */
 	if (vfs_dentry_readonly(parent)) return -EROFS;
 	int pr = may_change(parent->inode);
 	if (pr) return pr;
