@@ -101,6 +101,23 @@
 #define SEEK_HOLE  4
 
 /* ── mount flags (subset of the Linux MS_* ABI) ──────────── */
+/* A filesystem's device number inside the kernel, as Linux's MKDEV (20 bits
+ * of minor): a disk-backed one has its disk's major and minor, any other
+ * major 0 and a minor of its own. sdev_encode is the dev_t userspace sees
+ * (new_encode_dev): st_dev, ustat, LOOP_GET_STATUS64's lo_device. */
+#define SDEV_MKDEV(ma, mi) (((uint32_t)(ma) << 20) | ((uint32_t)(mi) & 0xfffff))
+static inline uint32_t sdev_major(uint32_t s) { return s >> 20; }
+static inline uint32_t sdev_minor(uint32_t s) { return s & 0xfffff; }
+static inline uint64_t sdev_encode(uint32_t s)
+{
+	uint64_t ma = sdev_major(s), mi = sdev_minor(s);
+	return (mi & 0xff) | (ma << 8) | ((mi & ~0xffULL) << 12);
+}
+static inline uint32_t sdev_decode(uint64_t dev)   /* new_decode_dev */
+{
+	return SDEV_MKDEV((dev & 0xfff00) >> 8, (dev & 0xff) | ((dev >> 12) & 0xfff00));
+}
+
 #define MS_RDONLY  0x0001
 #define MS_NOSUID  0x0002
 #define MS_NODEV   0x0004
@@ -153,7 +170,7 @@ typedef struct {
     dev_t    rdev;
     int64_t  atime, mtime, ctime;
     uint32_t atime_nsec, mtime_nsec, ctime_nsec;
-    uint32_t sdev;           /* the filesystem it is on (minor of major 0), set by the VFS; 0 unknown */
+    uint32_t sdev;           /* the filesystem it is on (SDEV_MKDEV form), set by the VFS; 0 unknown */
     uint64_t blocks;         /* 512-byte units the file holds, when blocks_known */
     uint8_t  blocks_known;   /* else st_blocks is derived from the size (vfs_stat_blocks) */
     uint8_t  unlinked;       /* no name left (open after unlink, O_TMPFILE): st_nlink is 0 */
@@ -440,7 +457,11 @@ typedef struct vfs_mount {
     int                ro_lock;       /* read-only for good: no remount may lift it */
     char               mnt_path[256]; /* absolute mountpoint path, for flag/fstype lookup */
     void              *bdev;          /* block device under it, counted in its users; else NULL */
-    uint32_t           sdev;          /* st_dev of everything on it (major 0); a bind shares its source's */
+    uint32_t           sdev;          /* st_dev of everything on it, SDEV_MKDEV form: its disk's number,
+                                       * else major 0; a bind shares its source's */
+    uint32_t           mnt_id;        /* mountinfo's mount ID, fixed for the entry's life */
+    char               source[128];   /* what mount(2) was given (Linux mnt_devname): "/dev/sda3",
+                                       * "tmpfs", "none"; a bind keeps its source's */
     uint32_t           files;         /* open files opened through this entry: umount is EBUSY */
     int                gone;          /* out of its table; the last of files frees it */
     int                expire_mark;   /* MNT_EXPIRE seen once (Linux mnt_expiry_mark) */
@@ -505,6 +526,8 @@ typedef struct vma {
 void       vfs_init(void);
 int        vfs_mount(const char *path, const char *fstype, void *data);
 int        vfs_mount_flags(const char *path, const char *fstype, void *data, unsigned long flags);
+int        vfs_mount_src(const char *path, const char *fstype, void *data, unsigned long flags,
+                         const char *source);   /* source: what /proc/mounts shows, NULL: default */
 int        vfs_remount(const char *path, unsigned long flags);
 void vfs_file_accessed(struct vfs_file *f);   /* a read moves its atime (relatime etc.) */
 unsigned long vfs_path_mnt_flags(const char *path);   /* MS_* of the mount covering path */
@@ -579,7 +602,7 @@ void       vfs_dentry_free_tree(vfs_dentry_t *root, int free_inodes);
 int        vfs_simple_sb(vfs_mount_t *mnt, void (*release)(vfs_inode_t *root));
 size_t     vfs_proc_mounts(char *buf, size_t sz);
 const char *vfs_path_fstype(const char *path);
-int        vfs_statfs_sdev(uint32_t sdev, vfs_statfs_t *out);   /* by st_dev minor; -EINVAL if no mount */
+int        vfs_statfs_sdev(uint32_t sdev, vfs_statfs_t *out);   /* by sdev (SDEV_MKDEV); -EINVAL if no mount */
 int        vfs_statfs_path(const char *path, vfs_statfs_t *out);   /* per-fs statfs op; <0 if none */
 int        vfs_statfs_inode(vfs_inode_t *in, vfs_statfs_t *out);
 size_t     vfs_proc_mountinfo(char *buf, size_t sz);
@@ -637,7 +660,7 @@ uint64_t   vfs_stat_blocks(const vfs_stat_t *vs);                 /* st_blocks *
 static inline uint32_t vfs_stat_blksize(const vfs_stat_t *vs) { return vs->blksize ? vs->blksize : 4096; }
 uint32_t   vfs_stat_nlink(const vfs_stat_t *vs);                  /* st_nlink */
 int        vfs_lstat(const char *path, vfs_stat_t *out);
-uint32_t vfs_path_sdev(const char *path);   /* st_dev minor of the filesystem path is on */
+uint32_t vfs_path_sdev(const char *path);   /* sdev of the filesystem path is on */
 int        vfs_readdir(const char *path, uint32_t idx, vfs_dirent_t *out);
 int        vfs_rename(const char *old_path, const char *new_path);
 #define VFS_RENAME_NOREPLACE 1   /* renameat2's RENAME_NOREPLACE */

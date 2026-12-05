@@ -1307,7 +1307,7 @@ static long sys_fstat(int fd, linux_stat_t *st)
 	ks.st_atime_sec = vs.atime; ks.st_atime_nsec = vs.atime_nsec;
 	ks.st_mtime_sec = vs.mtime; ks.st_mtime_nsec = vs.mtime_nsec;
 	ks.st_ctime_sec = vs.ctime; ks.st_ctime_nsec = vs.ctime_nsec;
-	ks.st_dev     = f_sdev ? ((f_sdev & 0xff) | ((uint64_t)(f_sdev & ~0xffu) << 12)) : 1;
+	ks.st_dev     = f_sdev ? sdev_encode(f_sdev) : 1;
 	ks.st_rdev    = vs.rdev;
 	ks.st_mode    = vs.mode;
 	ks.st_ino     = vs.ino;

@@ -259,7 +259,7 @@ static long sys_rmdir(const char *path)
 static void fill_linux_stat(linux_stat_t *st, const vfs_stat_t *vs)
 {
 	memset(st, 0, sizeof(*st));
-	st->st_dev     = vs->sdev ? ((vs->sdev & 0xff) | ((uint64_t)(vs->sdev & ~0xffu) << 12)) : 1;
+	st->st_dev     = vs->sdev ? sdev_encode(vs->sdev) : 1;
 	st->st_mode    = vs->mode;
 	st->st_ino     = vs->ino;
 	st->st_size    = (int64_t)vs->size;

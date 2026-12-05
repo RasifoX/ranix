@@ -1171,6 +1171,7 @@ static void *dentry_bdev_get(vfs_dentry_t *d)
  * namespace copy keep their source's, so find -xdev, du -x and tools reading
  * /proc/self/mountinfo see mount points. */
 static uint32_t sdev_next = 16;
+static uint32_t mnt_id_next = 20;   /* mountinfo IDs, as Linux's mnt_id_ida hands them out */
 
 static uint32_t dentry_sdev(vfs_dentry_t *d)
 {
@@ -2087,8 +2088,23 @@ int vfs_mount(const char *path, const char *fstype, void *data)
 	return vfs_mount_flags(path, fstype, data, 0);
 }
 
+/* What /proc/mounts names as the source: what mount(2) was given, else the
+ * disk under it as a path, else the type (the kernel's own mounts: "proc") */
+static void mount_set_source(vfs_mount_t *m, const char *source, void *data)
+{
+	const char *pre = "", *name = source;
+	if (!name && data && block_is_device(data)) { pre = "/dev/"; name = ((block_device_t *)data)->name; }
+	if (!name) name = m->fstype_name;
+	size_t a = strlen(pre), b = strlen(name);
+	if (a + b >= sizeof(m->source)) b = sizeof(m->source) - 1 - a;
+	memcpy(m->source, pre, a);
+	memcpy(m->source + a, name, b);
+	m->source[a + b] = '\0';
+}
+
 /* A filled mount of fstype with no place in any tree yet; NULL on failure. */
-static vfs_mount_t *mount_alloc(const char *path, const char *fstype, void *data, unsigned long flags)
+static vfs_mount_t *mount_alloc(const char *path, const char *fstype, void *data, unsigned long flags,
+                                const char *source)
 {
 	uint64_t f = spin_lock_irq(&vfs_lock);
 
@@ -2122,7 +2138,19 @@ static vfs_mount_t *mount_alloc(const char *path, const char *fstype, void *data
 	mnt->next       = NULL;
 	mnt->bdev       = NULL;
 	mnt->expire_mark = 0;
-	mnt->sdev       = __atomic_add_fetch(&sdev_next, 1, __ATOMIC_SEQ_CST);
+	mnt->files      = 0;
+	mnt->gone       = 0;
+	mnt->mnt_id     = __atomic_add_fetch(&mnt_id_next, 1, __ATOMIC_SEQ_CST);
+	/* a disk's filesystem goes by the disk's number, as on Linux (st_dev 8:3),
+	 * which lsblk and findmnt match the mount table against; a second mount
+	 * of it shares it, the filesystem's fill may say so too (ext2) */
+	if (data && block_is_device(data) && ((block_device_t *)data)->devno) {
+		uint32_t dn = ((block_device_t *)data)->devno;
+		mnt->sdev = SDEV_MKDEV(dn >> 8, dn & 0xff);
+	} else {
+		mnt->sdev = __atomic_add_fetch(&sdev_next, 1, __ATOMIC_SEQ_CST);
+	}
+	mount_set_source(mnt, source, data);
 
 	if (fill(mnt, data) != 0) { kfree(mnt); return NULL; }
 	if (data && block_is_device(data)) {
@@ -2134,7 +2162,14 @@ static vfs_mount_t *mount_alloc(const char *path, const char *fstype, void *data
 
 int vfs_mount_flags(const char *path, const char *fstype, void *data, unsigned long flags)
 {
-	vfs_mount_t *mnt = mount_alloc(path, fstype, data, flags);
+	return vfs_mount_src(path, fstype, data, flags, NULL);
+}
+
+/* vfs_mount_flags, naming the source /proc/mounts shows (NULL: the default) */
+int vfs_mount_src(const char *path, const char *fstype, void *data, unsigned long flags,
+                  const char *source)
+{
+	vfs_mount_t *mnt = mount_alloc(path, fstype, data, flags, source);
 	if (!mnt) return -1;
 
 	mnt_namespace_t *mns = current_mnt_ns();
@@ -2169,7 +2204,7 @@ int vfs_mount_flags(const char *path, const char *fstype, void *data, unsigned l
 vfs_mount_t *vfs_mount_at(mnt_namespace_t *ns, vfs_dentry_t *mp, const char *path,
                           const char *fstype, void *data, unsigned long flags)
 {
-	vfs_mount_t *mnt = mount_alloc(path, fstype, data, flags);
+	vfs_mount_t *mnt = mount_alloc(path, fstype, data, flags, NULL);
 	if (!mnt) return NULL;
 	uint64_t f = spin_lock_irq(&vfs_lock);
 	mnt->mountpoint = mp;
@@ -2204,6 +2239,9 @@ static void mount_hold_tree(vfs_mount_t *m, vfs_dentry_t *d)
 		m->get_sb(m->priv);
 	}
 	m->sdev = src ? src->sdev : __atomic_add_fetch(&sdev_next, 1, __ATOMIC_SEQ_CST);
+	m->mnt_id = __atomic_add_fetch(&mnt_id_next, 1, __ATOMIC_SEQ_CST);
+	if (src) memcpy(m->source, src->source, sizeof(m->source));   /* Linux: a bind shows its source's device */
+	else mount_set_source(m, NULL, NULL);
 	if (src && src->bdev) {                /* a bind keeps the disk in use as well */
 		m->bdev = src->bdev;
 		block_get(m->bdev);
@@ -2476,61 +2514,123 @@ int vfs_file_dirpath(vfs_file_t *f, char *out, vfs_dentry_t **top)
 	return 0;
 }
 
-size_t vfs_proc_mounts(char *buf, size_t sz)
+/* ── /proc/mounts and mountinfo ── */
+
+static size_t vfs_proc_mtab(char *buf, size_t sz, int info);
+
+typedef struct { char *buf; size_t sz, pos; } mtab_out_t;
+
+static void mt_put(mtab_out_t *o, const char *s)
 {
-	mnt_namespace_t *mns = current_mnt_ns();
-	uint64_t f = spin_lock_irq(&vfs_lock);
-	size_t pos = 0;
-	for (vfs_mount_t *m = mns->mounts; m; m = m->next) {
-		if (m->root == root_dentry && my_root() != root_dentry) continue;   /* outside this root */
-		if (!mount_reachable(m)) continue;
-		char path[256];
-		if (m->root == my_root() || (m->mountpoint && m->mountpoint == my_root())) { path[0] = '/'; path[1] = '\0'; }   /* what pivot_root made the root */
-		else if (!m->mountpoint) memcpy(path, m->mnt_path, sizeof(path));
-		else                dentry_abspath(m->mountpoint, path, sizeof(path));
-		if (path[0] == '/' && path[1] == '/') continue;   /* hangs from a root left behind */
-		const char *fs = m->fstype ? m->fstype : "none";
-		const char *cols[] = { fs, " ", path, " ", fs, m->flags & MS_RDONLY ? " ro 0 0\n" : " rw 0 0\n" };
-		for (int ci = 0; ci < 6; ci++)
-			for (const char *s = cols[ci]; *s && pos + 1 < sz; s++) buf[pos++] = *s;
+	for (; *s && o->pos + 1 < o->sz; s++) o->buf[o->pos++] = *s;
+}
+/* a name as Linux's mangle() writes it: space, tab, newline and backslash
+ * as three octal digits, so a field never splits */
+static void mt_put_esc(mtab_out_t *o, const char *s)
+{
+	for (; *s && o->pos + 4 < o->sz; s++) {
+		char c = *s;
+		if (c == ' ' || c == '\t' || c == '\n' || c == '\\') {
+			o->buf[o->pos++] = '\\';
+			o->buf[o->pos++] = (char)('0' + ((c >> 6) & 7));
+			o->buf[o->pos++] = (char)('0' + ((c >> 3) & 7));
+			o->buf[o->pos++] = (char)('0' + (c & 7));
+		} else {
+			o->buf[o->pos++] = c;
+		}
 	}
-	spin_unlock_irq(&vfs_lock, f);
-	return pos;
+}
+static void mt_put_u(mtab_out_t *o, uint64_t v)
+{
+	char t[24];
+	int n = 0;
+	do { t[n++] = (char)('0' + v % 10); v /= 10; } while (v);
+	while (n && o->pos + 1 < o->sz) o->buf[o->pos++] = t[--n];
+}
+/* the per-mount options, as Linux's show_mnt_opts with show_type's atime
+ * default: ro|rw, then nosuid, nodev, noexec, the atime mode */
+static void mt_put_opts(mtab_out_t *o, unsigned long fl)
+{
+	mt_put(o, fl & MS_RDONLY ? "ro" : "rw");
+	if (fl & MS_NOSUID) mt_put(o, ",nosuid");
+	if (fl & MS_NODEV)  mt_put(o, ",nodev");
+	if (fl & MS_NOEXEC) mt_put(o, ",noexec");
+	if (fl & MS_NOSYMFOLLOW) mt_put(o, ",nosymfollow");
+	if (fl & MS_NOATIME) mt_put(o, ",noatime");
+	else if (!(fl & MS_STRICTATIME)) mt_put(o, ",relatime");
+	if (fl & MS_NODIRATIME) mt_put(o, ",nodiratime");
 }
 
-/* /proc/PID/mountinfo: the richer per-mount format libmount/findmnt parse —
- * "id parent major:minor root mountpoint opts - fstype source super_opts". */
+/* Where m appears to this task, in path (256); 0: not shown here. Caller
+ * holds vfs_lock. */
+static int mount_shown_at(vfs_mount_t *m, char *path)
+{
+	if (m->root == root_dentry && my_root() != root_dentry) return 0;   /* outside this root */
+	if (!mount_reachable(m)) return 0;
+	if (m->root == my_root() || (m->mountpoint && m->mountpoint == my_root())) { path[0] = '/'; path[1] = '\0'; }   /* what pivot_root made the root */
+	else if (!m->mountpoint) memcpy(path, m->mnt_path, 256);
+	else                dentry_abspath(m->mountpoint, path, 256);
+	return !(path[0] == '/' && path[1] == '/');   /* hangs from a root left behind */
+}
+
+/* the mount whose tree holds m's mountpoint (its own ID for the root) */
+static uint32_t mount_parent_id(mnt_namespace_t *ns, vfs_mount_t *m)
+{
+	for (vfs_dentry_t *d = m->mountpoint; d; d = d->parent == d ? NULL : d->parent)
+		for (vfs_mount_t *i = ns->mounts; i; i = i->next)
+			if (i != m && i->root == d) return i->mnt_id;
+	return m->mnt_id;
+}
+
+/* /proc/mounts: "source mountpoint type options 0 0", oldest first as Linux
+ * lists them (the table keeps the newest first) */
+size_t vfs_proc_mounts(char *buf, size_t sz)
+{
+	return vfs_proc_mtab(buf, sz, 0);
+}
+
+/* /proc/PID/mountinfo (Documentation/filesystems/proc.rst 3.5): "ID parent
+ * MAJ:MIN root mountpoint options - type source superoptions" */
 size_t vfs_proc_mountinfo(char *buf, size_t sz)
 {
+	return vfs_proc_mtab(buf, sz, 1);
+}
+
+static size_t vfs_proc_mtab(char *buf, size_t sz, int info)
+{
 	mnt_namespace_t *mns = current_mnt_ns();
+	mtab_out_t o = { buf, sz, 0 };
 	uint64_t f = spin_lock_irq(&vfs_lock);
-	size_t pos = 0;
-	int id = 36;
-	for (vfs_mount_t *m = mns->mounts; m; m = m->next, id++) {
-		if (m->root == root_dentry && my_root() != root_dentry) continue;   /* outside this root */
-		if (!mount_reachable(m)) continue;
+	int n = 0;
+	for (vfs_mount_t *m = mns->mounts; m; m = m->next) n++;
+	/* oldest first: the n-th from the end each time (tables are short) */
+	for (int k = n - 1; k >= 0; k--) {
+		vfs_mount_t *m = mns->mounts;
+		for (int j = 0; j < k; j++) m = m->next;
 		char path[256];
-		if (m->root == my_root() || (m->mountpoint && m->mountpoint == my_root())) { path[0] = '/'; path[1] = '\0'; }   /* what pivot_root made the root */
-		else if (!m->mountpoint) memcpy(path, m->mnt_path, sizeof(path));
-		else                dentry_abspath(m->mountpoint, path, sizeof(path));
-		if (path[0] == '/' && path[1] == '/') continue;   /* hangs from a root left behind */
+		if (!mount_shown_at(m, path)) continue;
 		const char *fs = m->fstype ? m->fstype : "none";
-		char idbuf[12]; int n = 0; int v = id;
-		char tmp[12]; int t = 0;
-		do { tmp[t++] = '0' + v % 10; v /= 10; } while (v);
-		while (t) idbuf[n++] = tmp[--t];
-		idbuf[n] = '\0';
-		char devbuf[12]; n = 0; v = (int)m->sdev; t = 0;
-		do { tmp[t++] = '0' + v % 10; v /= 10; } while (v);
-		while (t) devbuf[n++] = tmp[--t];
-		devbuf[n] = '\0';
-		/* "<id> 1 0:<dev> / <path> rw - <fs> <fs> rw\n": the dev is the one stat reports */
-		const char *cols[] = { idbuf, " 1 0:", devbuf, " / ", path, " rw - ", fs, " ", fs, " rw\n" };
-		for (int ci = 0; ci < (int)(sizeof(cols) / sizeof(cols[0])); ci++)
-			for (const char *s = cols[ci]; *s && pos + 1 < sz; s++) buf[pos++] = *s;
+		const char *src = m->source[0] ? m->source : fs;
+		if (info) {
+			mt_put_u(&o, m->mnt_id); mt_put(&o, " ");
+			mt_put_u(&o, mount_parent_id(mns, m)); mt_put(&o, " ");
+			mt_put_u(&o, sdev_major(m->sdev)); mt_put(&o, ":");
+			mt_put_u(&o, sdev_minor(m->sdev)); mt_put(&o, " / ");
+			mt_put_esc(&o, path); mt_put(&o, " ");
+			mt_put_opts(&o, m->flags);
+			mt_put(&o, " - "); mt_put(&o, fs); mt_put(&o, " ");
+			mt_put_esc(&o, src);
+			mt_put(&o, m->flags & MS_RDONLY ? " ro\n" : " rw\n");
+		} else {
+			mt_put_esc(&o, src); mt_put(&o, " ");
+			mt_put_esc(&o, path); mt_put(&o, " ");
+			mt_put(&o, fs); mt_put(&o, " ");
+			mt_put_opts(&o, m->flags);
+			mt_put(&o, " 0 0\n");
+		}
 	}
 	spin_unlock_irq(&vfs_lock, f);
-	return pos;
+	return o.pos;
 }
 
 /* fstype of the mount covering an absolute path — the mount whose mountpoint is

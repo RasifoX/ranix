@@ -123,7 +123,7 @@ static long sys_fstatfs(int fd, unsigned long want, void *buf)
 /* ustat(2): the free counts of the filesystem whose st_dev is dev. The struct is
  * Linux's own per arch (x86_64 pads after f_tfree; o32 is 20 bytes), so the
  * native types lay it out right. dev is decoded as the stat encoding in
- * syscall_io.c encodes it: major 0, minor the mount's number. */
+ * syscall_io.c encodes it (sdev_encode). */
 struct kernel_ustat {
 	int32_t       f_tfree;     /* free blocks, in the filesystem's block size */
 	unsigned long f_tinode;    /* free inodes */
@@ -133,11 +133,8 @@ struct kernel_ustat {
 
 static __attribute__((unused)) long sys_ustat(unsigned int dev, void *ubuf)
 {
-	unsigned int major = (dev & 0xfff00) >> 8;
-	unsigned int minor = (dev & 0xff) | ((dev >> 12) & 0xfff00);
-	if (major != 0) return -EINVAL;
 	vfs_statfs_t vs;
-	long r = vfs_statfs_sdev(minor, &vs);
+	long r = vfs_statfs_sdev(sdev_decode(dev), &vs);
 	if (r) return r;
 	if (!vs.blocks && !vs.files) { vs.bfree = 512; vs.ffree = 512; }   /* no statfs op: the nominal counts of statfs(2) */
 	struct kernel_ustat u;
@@ -1005,6 +1002,52 @@ static vfs_dentry_t *mount_point_lookup(const char *ktarget)
 	return d && d->inode ? d : NULL;
 }
 
+/* mount(2) of a disk filesystem: source names the block device ("/dev/usb0"),
+ * which becomes the fill data, and what /proc/mounts shows as the source */
+static long mount_block_fs(const char *source, const char *ktarget, const char *fsname,
+                           unsigned long mflags, const void *data, vfs_dentry_t *mpd)
+{
+	char ksrc[256];
+	if (!source || strncpy_from_user(ksrc, source, sizeof(ksrc)) < 0) return -EFAULT;
+	const char *name = ksrc;
+	for (const char *p = ksrc; *p; p++)
+		if (*p == '/') name = p + 1;
+	block_device_t *bd = block_device_find(name);
+	if (bd && bd->kernel_only) bd = NULL;
+	if (!bd) {
+		/* why not, as Linux's lookup_bdev says it: no such path (ENOENT),
+		 * not a block device (ENOTBLK), a device with no driver here
+		 * (ENXIO). It said ENODEV, which means "no such filesystem type":
+		 * LTP probes a type by mounting /dev/zero and took ext2, ext4,
+		 * vfat, exfat and ntfs for missing, skipping every test on them. */
+		vfs_stat_t st;
+		if (vfs_stat(ksrc, &st) != 0) return -ENOENT;
+		return S_ISBLK(st.mode) ? -ENXIO : -ENOTBLK;
+	}
+	/* Linux mount_bdev/get_tree_bdev: a read-write mount of a device set
+	 * read-only (BLKROSET) is EACCES. Ranix's own protection keeps mounting
+	 * the disk read-only instead. */
+	if (bd->ro_user && !(mflags & MS_RDONLY)) return -EACCES;
+	/* -o offset=BYTES: a filesystem further into the device, as losetup -o
+	 * would give. A device of its own, so the bytes before it stay out of reach. */
+	char kopt[32];
+	if (data && strncpy_from_user(kopt, data, sizeof(kopt)) >= 0 &&
+	    strncmp(kopt, "offset=", 7) == 0) {
+		static int slices;
+		uint64_t off = 0;
+		for (const char *p = kopt + 7; *p >= '0' && *p <= '9'; p++) off = off * 10 + (uint64_t)(*p - '0');
+		uint64_t lba = off / BLOCK_SIZE;
+		if (!off || (off % BLOCK_SIZE) || lba >= bd->size_blocks || slices >= 99) return -EINVAL;
+		bd = block_partition_add(bd, lba, bd->size_blocks - lba, ++slices, NULL);
+		if (!bd) return -ENOMEM;
+	}
+	/* Linux do_add_mount: a directory root needs a directory mount point */
+	if (!S_ISDIR(mpd->inode->mode)) return -ENOTDIR;
+	/* ... and the same filesystem on the same mount point is EBUSY */
+	if (vfs_mounted_here(ktarget, bd)) return -EBUSY;
+	return vfs_mount_src(ktarget, fsname, bd, mflags, ksrc) == 0 ? 0 : -22;
+}
+
 static long sys_mount_in(const char *source, const char *target, const char *fstype,
                          unsigned long flags, const void *data, char *ktarget, char *ksrc)
 {
@@ -1076,45 +1119,7 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 	    strcmp(fsname, "vfat") == 0 || strcmp(fsname, "fat") == 0 || strcmp(fsname, "msdos") == 0 ||
 	    strcmp(fsname, "exfat") == 0 || strcmp(fsname, "iso9660") == 0 || strcmp(fsname, "iso") == 0 ||
 	    strcmp(fsname, "ntfs") == 0) {
-		char ksrc[256];
-		if (!source || strncpy_from_user(ksrc, source, sizeof(ksrc)) < 0) return -EFAULT;
-		const char *name = ksrc;
-		for (const char *p = ksrc; *p; p++)
-			if (*p == '/') name = p + 1;
-		block_device_t *bd = block_device_find(name);
-		if (bd && bd->kernel_only) bd = NULL;
-		if (!bd) {
-			/* why not, as Linux's lookup_bdev says it: no such path (ENOENT),
-			 * not a block device (ENOTBLK), a device with no driver here
-			 * (ENXIO). It said ENODEV, which means "no such filesystem type":
-			 * LTP probes a type by mounting /dev/zero and took ext2, ext4,
-			 * vfat, exfat and ntfs for missing, skipping every test on them. */
-			vfs_stat_t st;
-			if (vfs_stat(ksrc, &st) != 0) return -ENOENT;
-			return S_ISBLK(st.mode) ? -ENXIO : -ENOTBLK;
-		}
-		/* Linux mount_bdev/get_tree_bdev: a read-write mount of a device set
-		 * read-only (BLKROSET) is EACCES. Ranix's own protection keeps mounting
-		 * the disk read-only instead. */
-		if (bd->ro_user && !(mflags & MS_RDONLY)) return -EACCES;
-		/* -o offset=BYTES: a filesystem further into the device, as losetup -o
-		 * would give. A device of its own, so the bytes before it stay out of reach. */
-		char kopt[32];
-		if (data && strncpy_from_user(kopt, data, sizeof(kopt)) >= 0 &&
-		    strncmp(kopt, "offset=", 7) == 0) {
-			static int slices;
-			uint64_t off = 0;
-			for (const char *p = kopt + 7; *p >= '0' && *p <= '9'; p++) off = off * 10 + (uint64_t)(*p - '0');
-			uint64_t lba = off / BLOCK_SIZE;
-			if (!off || (off % BLOCK_SIZE) || lba >= bd->size_blocks || slices >= 99) return -EINVAL;
-			bd = block_partition_add(bd, lba, bd->size_blocks - lba, ++slices, NULL);
-			if (!bd) return -ENOMEM;
-		}
-		/* Linux do_add_mount: a directory root needs a directory mount point */
-		if (!S_ISDIR(mpd->inode->mode)) return -ENOTDIR;
-		/* ... and the same filesystem on the same mount point is EBUSY */
-		if (vfs_mounted_here(ktarget, bd)) return -EBUSY;
-		return vfs_mount_flags(ktarget, fsname, bd, mflags) == 0 ? 0 : -22;
+		return mount_block_fs(source, ktarget, fsname, mflags, data, mpd);
 	}
 
 	/* mount options string (tmpfs size=, overlay lowerdir/upperdir/workdir).
@@ -1123,7 +1128,11 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 	const char *kdp = NULL;
 	if (data && strncpy_from_user(kdata, data, sizeof(kdata)) >= 0) kdp = kdata;
 
-	int r = vfs_mount_flags(ktarget, fsname, (void *)kdp, mflags);
+	/* the source as given, Linux's mnt_devname: "tmpfs", "overlay"; none given is "none" */
+	char kname[128] = "none";
+	if (source && strncpy_from_user(kname, source, sizeof(kname)) < 0) return -EFAULT;
+	kname[sizeof(kname) - 1] = '\0';
+	int r = vfs_mount_src(ktarget, fsname, (void *)kdp, mflags, kname);
 	return r == 0 ? 0 : -22;
 }
 
@@ -2348,8 +2357,8 @@ fill:;
 	sx.stx_ino        = ks.ino;
 	sx.stx_size       = (uint64_t)ks.size;
 	sx.stx_blocks     = vfs_stat_blocks(&ks);
-	sx.stx_dev_major  = 0;
-	sx.stx_dev_minor  = ks.sdev ? ks.sdev : 1;
+	sx.stx_dev_major  = sdev_major(ks.sdev);
+	sx.stx_dev_minor  = ks.sdev ? sdev_minor(ks.sdev) : 1;
 	sx.stx_rdev_major = (uint32_t)(ks.rdev >> 8);
 	sx.stx_rdev_minor = (uint32_t)(ks.rdev & 0xFF);
 	sx.stx_atime_sec = ks.atime; sx.stx_atime_nsec = ks.atime_nsec;

@@ -192,7 +192,7 @@ static void info64_get(loop_t *lo, struct loop_info64 *i)
 {
 	memset(i, 0, sizeof(*i));
 	vfs_inode_t *in = lo->file->inode;
-	i->lo_device    = lo->file->sdev;
+	i->lo_device    = sdev_encode(lo->file->sdev);
 	i->lo_inode     = in->ino;
 	i->lo_rdevice   = lo->bd.devno;
 	i->lo_offset    = lo->offset;
