@@ -770,6 +770,26 @@ static void dcache_evict(int want, vfs_dentry_t *except)
 
 #define DCACHE_EVICT_BATCH 64
 
+/* The dentry cache's shrinker (Linux prune_dcache_sb under memory pressure):
+ * drop up to want of the oldest dentries nothing holds, with the inode copies
+ * they cache. The cache is capped by count (vfs_dentry_max), and on ext2 a
+ * dentry with its inode is several KB: a 1.7 GB machine had 1.1 GB in it and
+ * nothing could take it back, so sessions were refused ENOMEM. Returns how
+ * many went; their memory follows once the walks of the moment have ended. */
+int vfs_dcache_shrink(int want)
+{
+	/* tried, never waited for: an allocation made under vfs_lock (a dentry's
+	 * own) can come here through OOM, and would wait on itself */
+	uint64_t f;
+	if (!spin_trylock_irq(&vfs_lock, &f)) return 0;
+	int before = dentry_count;
+	dcache_evict(want, NULL);
+	int got = before - dentry_count;
+	spin_unlock_irq(&vfs_lock, f);
+	if (got) grave_advance();
+	return got;
+}
+
 static vfs_dentry_t *_dentry_create(vfs_dentry_t *parent, const char *name, vfs_inode_t *inode)
 {
 	/* The lookup that returned inode ran unlocked, so unlink may have overtaken

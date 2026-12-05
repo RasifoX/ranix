@@ -962,6 +962,8 @@ check "c-wronlymap"       "OK"                 "$(timeout 30 /bin/test_wronlymap
 check "c-nodeattr"        "OK"                 "$(timeout 30 /bin/test_nodeattr /mnt2 /dev/nvme0n1 /mnt2 2>&1 | tail -1)"
 # one cached entry per name: a name made and removed while others look it up is
 # gone afterwards (11-24 Casper: a second entry outlived rm -rf build)
+# a FIFO opened and removed on ext2 gives its 64 KB pipe buffer back
+check "c-fifoleak-ext2"   "OK"                 "$(timeout 60 /bin/test_fifoleak /mnt2 2>&1 | tail -1)"
 check "c-dentrydup-ext2"  "OK"                 "$(timeout 60 /bin/test_dentrydup /mnt2 3 2>&1 | tail -1)"
 check "c-dentrydup-tmp"   "OK"                 "$(timeout 60 /bin/test_dentrydup /tmp 2 2>&1 | tail -1)"
 # fsync, rename and overwrite promises under four writers; /mnt also commits through its jbd2 log

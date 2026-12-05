@@ -1544,9 +1544,13 @@ static vfs_inode_t *ext2_vfs_inode(ext2_fs_t *fs, ext2_inode_priv_t *priv)
 		vi->priv_static = 1;
 		vi->iops = &ext2_dev_iops;
 	}
+	/* The disk keeps the file: the dcache may drop any copy, and a removed or
+	 * dropped name's copy is freed with it (dentry_copy_to_grave). A FIFO's or
+	 * device node's copy was not marked, so nothing ever freed it: a FIFO opened
+	 * and removed kept its inode and its 64 KB pipe buffer for good. */
+	vi->lookup_copy = 1;
 	/* FIFOs and device nodes keep no tie to priv, so they are not on the list */
 	if (vi->iops == &ext2_iops) {
-		vi->lookup_copy = 1;   /* the disk keeps the file: the dcache may drop this copy */
 		uint64_t f = spin_lock_irq(&fs->vn_lock);
 		vn->next = priv->vnodes;
 		priv->vnodes = vn;
@@ -4112,9 +4116,19 @@ static int ext2_node_setattr(vfs_inode_t *vi, const vfs_iattr_t *a)
 	return r;
 }
 
+/* A FIFO's priv is its pipe: its buffer pages go with it (fifo_free_inode, as
+ * tmpfs and ramfs do). vfs_inode_free only kfree'd the pipe struct, so every
+ * FIFO opened and dropped on ext2 left its 64 KB of buffer behind: 1.2 GB on
+ * Casper in 20000 rounds, and the suite's sessions refused for memory. */
+static void ext2_fifo_release(vfs_inode_t *vi)
+{
+	fifo_free_inode(vi);
+}
+
 static vfs_iops_t ext2_fifo_iops = {
 	.stat = ext2_fifo_stat,
 	.setattr = ext2_node_setattr,
+	.release = ext2_fifo_release,
 };
 
 static int ext2_dev_stat(vfs_inode_t *vi, vfs_stat_t *out)

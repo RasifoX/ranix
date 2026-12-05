@@ -27,6 +27,7 @@
 #include <kernel/cmdline.h>
 #include <kernel/errno.h>
 #include <kernel/lib/string.h>
+#include <kernel/vfs.h>
 #include <asm/mmu.h>
 
 int vm_swappiness = 60;
@@ -81,11 +82,17 @@ int vm_set_min_free_kbytes(uint64_t kb)
 }
 
 /* /proc/sys/vm/drop_caches: 1 (and 3) drops the clean ext2 cache, as Linux's
- * drop_pagecache_sb; dirty blocks stay (sync first). 2 (dentries, inodes) has
- * nothing more to drop here. Returns the pages freed. */
+ * drop_pagecache_sb; dirty blocks stay (sync first). 2 (and 3) drops the dentries
+ * nothing holds with their inodes, as drop_slab. Returns the pages freed. */
 uint64_t vm_drop_caches(int what)
 {
 	uint64_t total = 0;
+	if (what & 2) {
+		uint64_t before = buddy_free_pages();
+		while (vfs_dcache_shrink(1024) > 0 && !task_has_actionable_signal()) cond_resched();
+		uint64_t after = buddy_free_pages();
+		if (after > before) total += after - before;
+	}
 #if IS_ENABLED(CONFIG_FS_EXT2)
 	/* in batches, the CPU given back between them: one sweep of everything
 	 * would hold ext2's locks with interrupts off for all of it */
@@ -205,6 +212,14 @@ long swap_reclaim(long want, int flags)
 	uint64_t after = buddy_free_pages();
 	if (after > before) got += (long)(after - before);
 #endif
+	/* cached dentries and their inodes, as Linux's shrinkers run beside page
+	 * reclaim: a few per page wanted (an ext2 one is several KB) */
+	if (got < want) {
+		uint64_t b2 = buddy_free_pages();
+		vfs_dcache_shrink((int)((want - got) * 4 < 65536 ? (want - got) * 4 : 65536));
+		uint64_t a2 = buddy_free_pages();
+		if (a2 > b2) got += (long)(a2 - b2);
+	}
 	if (anon && got < want) got += reclaim_anon(want - got);
 	return got;
 }

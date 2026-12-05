@@ -23,6 +23,7 @@ int oom_kill_alloc_ex(int can_sleep)
 #if IS_ENABLED(CONFIG_FS_EXT2)
 	if (ext2_shrink(1024)) return OOM_KILLED_OTHER;   /* clean cached blocks go first */
 #endif
+	if (vfs_dcache_shrink(4096)) return OOM_KILLED_OTHER;   /* then cached dentries, before a task */
 	process_t *cur = task_current();
 	long charged = 0;
 	{

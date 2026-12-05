@@ -119,6 +119,7 @@ long copy_fop_from_user(void *dst, const void *src, size_t n) { memcpy(dst, src,
 
 vfs_fops_t *devfs_fops_for_rdev(dev_t rdev, void **priv_out) { (void)rdev; *priv_out = NULL; return NULL; }
 void fifo_init_inode(vfs_inode_t *in) { (void)in; }
+void fifo_free_inode(vfs_inode_t *in) { in->priv = NULL; }
 void vfs_defer(vfs_deferred_t *d) { d->fn(d); }   /* no walk can be in flight here */
 void vfs_register_fs(const char *name, int (*mount)(vfs_mount_t *, void *)) { (void)name; (void)mount; }
 void vm_unmap_file_beyond(struct vfs_inode *in, uint64_t len) { (void)in; (void)len; }

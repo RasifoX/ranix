@@ -12,6 +12,7 @@
 #include <kernel/mm/mmu.h>
 #include <kernel/sync.h>
 #include <kernel/vfs.h>
+#include <kernel/mm/swap.h>
 #include <kernel/errno.h>
 
 /*
@@ -532,6 +533,12 @@ static int budget_build(asess_t *s, const struct asess_attr *a)
 
 	char name[24];
 	put_decimal(name, (unsigned)s->id);
+	/* Free memory is what sessions may share, but caches count as used until
+	 * reclaim takes them: with the dentry cache full, a session was refused
+	 * with most of RAM reclaimable. Take caches back (never anonymous memory)
+	 * until a session's budget fits beside the reserve, then measure. */
+	long avail = (long)(buddy_free_pages() * PAGE_SIZE);
+	if (avail < mem + reserve) swap_reclaim((mem + reserve - avail) / PAGE_SIZE + 1, 0);
 	s->cg = cgroup_session_create(name, mem, s->max_tasks,
 	                              (long)(buddy_free_pages() * PAGE_SIZE), reserve);
 	return s->cg ? 0 : -12;

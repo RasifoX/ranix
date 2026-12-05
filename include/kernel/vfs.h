@@ -612,6 +612,7 @@ int        ext2_sync_all(void);                 /* the write-back cache reaches 
 int        ext2_sync_inode_fs(vfs_inode_t *in); /* fsync: in's filesystem only; 1 when in is not ext2's */
 void       ext2_shutdown_all(void);             /* last flush; the disks read as unmounted */
 uint64_t   ext2_shrink(uint64_t want);          /* drop clean blocks; never sleeps */
+int        vfs_dcache_shrink(int want);         /* drop up to want unheld dentries; how many went */
 uint64_t   ext2_try_shrink(uint64_t want);      /* the same, taking no lock that is not free */
 int        procfs_dir_pid(const vfs_inode_t *in); /* a /proc/<pid> directory's pid, else 0 */
 void       ext2_cache_stats(uint64_t *pages, uint64_t *dirty);   /* block cache, for /proc/meminfo */
