@@ -4290,6 +4290,16 @@ int vfs_inode_getattr(vfs_inode_t *in, vfs_stat_t *out)
 		out->blocks = (in->fops->alloc_bytes(in) + 511) / 512;
 		out->blocks_known = 1;
 	}
+	/* statx attributes from the inode flags, as ext4_getattr and shmem_getattr:
+	 * compressed, immutable, append and nodump share their bits with FS_*_FL */
+	if (in->iops && in->iops->fileattr_get) {
+		vfs_fileattr_t fa = { 0 };
+		if (in->iops->fileattr_get(in, &fa) == 0) {
+			const uint32_t statx_fl = 0x04 | 0x10 | 0x20 | 0x40;
+			out->attributes = fa.flags & statx_fl;
+			out->attributes_mask = fa.mask & statx_fl;
+		}
+	}
 	return rc;
 }
 

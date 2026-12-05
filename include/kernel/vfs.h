@@ -159,6 +159,8 @@ typedef struct {
     uint8_t  unlinked;       /* no name left (open after unlink, O_TMPFILE): st_nlink is 0 */
     uint8_t  rmdir_own;      /* a directory whose filesystem decides if rmdir may take it (inode's) */
     uint32_t blksize;        /* st_blksize: the filesystem's block (Linux i_blkbits); 0: 4096 */
+    uint64_t attributes;     /* statx STATX_ATTR_* the file has, and those its filesystem can report */
+    uint64_t attributes_mask;
 } vfs_stat_t;
 
 /* ── filesystem statistics (statfs) ──────────────────────── */

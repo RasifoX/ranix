@@ -1673,6 +1673,10 @@ static long do_utimensat(int dirfd, const char *path, const void *times, int fla
 	PATHBUF(lpath);
 	if (!lpath) return -ENOMEM;
 	int nofollow = path && (flags & 0x100 /* AT_SYMLINK_NOFOLLOW */);
+	if (flags & ~(0x100 | 0x1000)) return -EINVAL;   /* AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH (do_utimes) */
+	/* no name means the fd itself, which no link-following flag applies to
+	 * (Linux do_utimes_fd: EINVAL; LTP utimensat01 case 32) */
+	if (!path && (flags & 0x100) && !kernel_times) return -EINVAL;
 	if (!path && dirfd == AT_FDCWD) return -EFAULT;   /* no name and no fd: Linux's user_path_at (LTP utimes01) */
 	if (!path) {                                   /* futimens: dirfd is the fd */
 		process_t *p = task_current();
@@ -1710,6 +1714,10 @@ static long do_utimensat(int dirfd, const char *path, const void *times, int fla
 		else if (ts[0].nsec != 0x3FFFFFFF) { at_s = ts[0].sec; at_n = (uint32_t)ts[0].nsec; explicit_times = 1; }
 		if (ts[1].nsec == 0x3FFFFFFE) set_mt = 0;
 		else if (ts[1].nsec != 0x3FFFFFFF) { mt_s = ts[1].sec; mt_n = (uint32_t)ts[1].nsec; explicit_times = 1; }
+		/* Linux vfs_utimes: times given and not both UTIME_NOW is an explicit
+		 * update (ATTR_TIMES_SET), an OMIT/NOW mix too: owner only, and EPERM
+		 * on an immutable or append-only file (LTP utimensat01) */
+		if (!(ts[0].nsec == 0x3FFFFFFF && ts[1].nsec == 0x3FFFFFFF) && (set_at || set_mt)) explicit_times = 1;
 	}
 	vfs_iattr_t a = { .atime = at_s, .atime_nsec = at_n, .mtime = mt_s, .mtime_nsec = mt_n };
 	if (set_at) a.valid |= ATTR_ATIME;
@@ -2331,6 +2339,8 @@ fill:;
 	memset(&sx, 0, sizeof(sx));
 	sx.stx_mask       = 0x7FF;
 	sx.stx_blksize    = vfs_stat_blksize(&ks);
+	sx.stx_attributes = ks.attributes;
+	sx.stx_attributes_mask = ks.attributes_mask;
 	sx.stx_nlink      = vfs_stat_nlink(&ks);
 	sx.stx_uid        = ks.uid;
 	sx.stx_gid        = ks.gid;
