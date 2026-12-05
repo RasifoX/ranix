@@ -36,8 +36,9 @@ int block_read(block_device_t *dev, uint64_t lba, void *buf, uint64_t count)
     if (!block_in_range(dev, lba, count)) return -EIO;
     unsigned psi = psi_enter(PSI_IO);
     mutex_lock(&dev->lock);
+    uint64_t t0 = arch_mono_ns();
     int r = dev->read(dev, lba, buf, count);
-    if (r == 0) { dev->nr_reads++; dev->nr_read_secs += count; }
+    if (r == 0) { dev->nr_reads++; dev->nr_read_secs += count; dev->read_ns += arch_mono_ns() - t0; }
     mutex_unlock(&dev->lock);
     psi_leave(psi);
     return r;
@@ -49,8 +50,12 @@ static int block_write_through(block_device_t *dev, uint64_t lba, const void *bu
     if (!block_in_range(dev, lba, count)) return -EIO;
     unsigned psi = psi_enter(PSI_IO);
     mutex_lock(&dev->lock);
+    uint64_t t0 = arch_mono_ns();
     int r = dev->drv_write(dev, lba, buf, count);
-    if (r == 0) dev->dirty = 1;
+    if (r == 0) {
+        dev->dirty = 1; dev->nr_writes++; dev->nr_write_secs += count;
+        dev->write_ns += arch_mono_ns() - t0;
+    }
     mutex_unlock(&dev->lock);
     psi_leave(psi);
     return r;
@@ -433,7 +438,7 @@ int block_device_register(block_device_t *dev)
         kprintf(KERN_INFO "block: %s read-only until allowed\n", dev->name);
 
     dev->lock     = (mutex_t)MUTEX_INIT;
-    dev->nr_reads = dev->nr_read_secs = 0;
+    dev->nr_reads = dev->nr_read_secs = dev->nr_writes = dev->nr_write_secs = dev->read_ns = dev->write_ns = 0;
 
     if (!dev->kernel_only)
         devfs_register_device_priv(dev->name, S_IFBLK | 0660,
@@ -512,7 +517,7 @@ block_device_t *block_partition_add(block_device_t *parent, uint64_t start_lba,
         }
         pd->ro = parent->ro && !rw_allowed(pd);
         pd->dirty = 0;
-        pd->nr_reads = pd->nr_read_secs = 0;
+        pd->nr_reads = pd->nr_read_secs = pd->nr_writes = pd->nr_write_secs = pd->read_ns = pd->write_ns = 0;
         pd->size_blocks = nr_sectors;          /* last: until here it read as empty */
         spin_unlock_irq(&block_lock, f);
         return pd;
@@ -578,7 +583,7 @@ void block_device_rebind(block_device_t *dev)
     dev->gpt_disk[0] = '\0';
     dev->part_uuid[0] = '\0';
     dev->dirty = 0;
-    dev->nr_reads = dev->nr_read_secs = 0;
+    dev->nr_reads = dev->nr_read_secs = dev->nr_writes = dev->nr_write_secs = dev->read_ns = dev->write_ns = 0;
     dev->ro = !rw_allowed(dev);
     spin_unlock_irq(&block_lock, f);
 }

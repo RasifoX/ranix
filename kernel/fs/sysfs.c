@@ -225,12 +225,22 @@ static int sysfs_blk_fill(int type, int dev, char *tmp)
 		break;
 	}
 	case SF_BLK_STAT: {
-		/* "<read-transfers> <sectors-read>": sequential readahead shows up as
-		 * far fewer transfers than sectors. */
+		/* Linux's 17 fields (Documentation/block/stat.rst): reads, merges,
+		 * sectors, ms; the same for writes; in flight, busy ms, weighted ms;
+		 * then discard and flush, not tracked (0). Times round up so any
+		 * transfer shows: LTP tst_dev_bytes_written takes io_ticks == 0 as a
+		 * broken stat file. */
 		block_device_t *b = block_device_get(dev);
 		if (b) {
-			n  = put_u64(tmp, b->nr_reads);     tmp[n++] = ' ';
-			n += put_u64(tmp + n, b->nr_read_secs); tmp[n++] = '\n';
+			uint64_t rms = (b->read_ns + 999999) / 1000000, wms = (b->write_ns + 999999) / 1000000;
+			uint64_t busy = (b->read_ns + b->write_ns + 999999) / 1000000;
+			const uint64_t f[17] = { b->nr_reads, 0, b->nr_read_secs, rms,
+			                         b->nr_writes, 0, b->nr_write_secs, wms,
+			                         0, busy, rms + wms };
+			for (int i = 0; i < 17; i++) {
+				n += put_u64(tmp + n, f[i]);
+				tmp[n++] = i == 16 ? '\n' : ' ';
+			}
 		}
 		break;
 	}

@@ -48,6 +48,10 @@ typedef struct block_device {
     mutex_t    lock;
     uint64_t   nr_reads;     /* device read transfers issued */
     uint64_t   nr_read_secs; /* sectors moved by those transfers */
+    uint64_t   nr_writes;     /* device write transfers issued */
+    uint64_t   nr_write_secs; /* sectors written by those transfers */
+    uint64_t   read_ns, write_ns; /* time spent in the driver; the device lock
+                                   * serializes transfers, so their sum is busy time */
 
     /* Mounts and open device nodes. A partition counts on its disk too, so a disk
      * at zero has nothing of it in use: a hot-plug driver may then give the

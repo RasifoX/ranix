@@ -21,11 +21,11 @@ static int read_stat(const char *dev, unsigned long long *reads, unsigned long l
 	snprintf(path, sizeof(path), "/sys/block/%s/stat", dev);
 	int fd = open(path, O_RDONLY);
 	if (fd < 0) return -1;
-	char buf[64] = {0};
+	char buf[256] = {0};
 	int n = read(fd, buf, sizeof(buf) - 1);
 	close(fd);
 	if (n <= 0) return -1;
-	return sscanf(buf, "%llu %llu", reads, secs) == 2 ? 0 : -1;
+	return sscanf(buf, "%llu %*u %llu", reads, secs) == 2 ? 0 : -1;
 }
 
 int main(void)
