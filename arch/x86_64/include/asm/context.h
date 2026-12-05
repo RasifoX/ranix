@@ -207,6 +207,9 @@ typedef struct {
 #define SYS_ARCH_MKNODAT           259
 #define SYS_ARCH_STATFS            137
 #define SYS_ARCH_FSTATFS           138
+#define SYS_ARCH_USTAT             136
+#define SYS_ARCH_SYSFS             139
+#define SYS_ARCH_VHANGUP           153
 #define SYS_ARCH_GETPRIORITY       140
 #define SYS_ARCH_SETPRIORITY       141
 #define SYS_ARCH_MLOCK             149

@@ -1638,6 +1638,24 @@ static void init_exit_check(const process_t *p)
 	kpanic(msg);
 }
 
+/* The nearest live ancestor of p in c's pid ns marked PR_SET_CHILD_SUBREAPER,
+ * which adopts the orphan c instead of the ns's reaper (Linux find_new_reaper),
+ * or NULL. sched_lock held: it guards the ppid links and the flag. An exiting
+ * ancestor has left its ns (pid_ns NULL) or is DEAD/ZOMBIE: skipped. */
+static process_t *subreaper_of(process_t *p, process_t *c, pid_namespace_t *cns,
+                               process_t *sentinel, int hops_max)
+{
+	process_t *a = cns ? task_peek_locked((int)p->ppid) : NULL;
+	for (int hops = 0; a && a != sentinel && a != c && hops < hops_max; hops++) {
+		if (a->pid_ns && a->pid_ns != cns) break;   /* above c's ns */
+		if (a->pid_ns && a->state != PROC_DEAD && a->state != PROC_ZOMBIE && a->child_subreaper)
+			return a;
+		if (a == cns->reaper || a->ppid <= 0) break;   /* ns init: nothing above it counts */
+		a = task_peek_locked((int)a->ppid);
+	}
+	return NULL;
+}
+
 void task_exit(void)
 {
 	process_t *p = task_current();
@@ -1728,6 +1746,8 @@ void task_exit(void)
 			process_t *reaper = (cns && cns != &init_pid_ns && cns->reaper && cns->reaper != c &&
 			                     cns->reaper != p)
 			                  ? cns->reaper : init_proc;
+			process_t *sub = subreaper_of(p, c, cns, sentinel2, walk_max);
+			if (sub) reaper = sub;
 			c->ppid = reaper ? (pid_t)reaper->pid : 0;
 			c->exit_signal = 0;   /* the reaper hears SIGCHLD (Linux reparent_leader) */
 			if (c->autoreap) reparent_autoreap(p, c);

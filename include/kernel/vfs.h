@@ -450,6 +450,8 @@ void vfs_file_accessed(struct vfs_file *f);   /* a read moves its atime (relatim
 unsigned long vfs_path_mnt_flags(const char *path);   /* MS_* of the mount covering path */
 unsigned long vfs_parent_mnt_flags(const char *path);   /* the mount holding path's last name */
 const char *vfs_fstype_name(int idx);
+int vfs_fstype_index(const char *name);   /* position in that list, or -1 */
+int vfs_fstype_count(void);
 
 /* mount namespace — each holds a private list of mounts; processes following
  * different namespaces see different mount trees. */
@@ -514,6 +516,7 @@ void       vfs_dentry_free_tree(vfs_dentry_t *root, int free_inodes);
 int        vfs_simple_sb(vfs_mount_t *mnt, void (*release)(vfs_inode_t *root));
 size_t     vfs_proc_mounts(char *buf, size_t sz);
 const char *vfs_path_fstype(const char *path);
+int        vfs_statfs_sdev(uint32_t sdev, vfs_statfs_t *out);   /* by st_dev minor; -EINVAL if no mount */
 int        vfs_statfs_path(const char *path, vfs_statfs_t *out);   /* per-fs statfs op; <0 if none */
 int        vfs_statfs_inode(vfs_inode_t *in, vfs_statfs_t *out);
 size_t     vfs_proc_mountinfo(char *buf, size_t sz);

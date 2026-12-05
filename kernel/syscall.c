@@ -1328,6 +1328,11 @@ static int syscall_events_ipc(long n, const long *a, long *ret)
 	case SYS_ARCH_RENAMEAT2:   *ret = sys_renameat2((int)a[0], (const char*)a[1], (int)a[2], (const char*)a[3], (unsigned int)a[4]); break;
 	case SYS_ARCH_STATFS:    *ret = sys_statfs((const char*)a[0], 0, (void*)a[1]); break;
 	case SYS_ARCH_FSTATFS:   *ret = sys_fstatfs((int)a[0], 0, (void*)a[1]); break;
+#ifdef SYS_ARCH_USTAT
+	case SYS_ARCH_USTAT:     *ret = sys_ustat((unsigned int)a[0], (void*)a[1]); break;
+	case SYS_ARCH_SYSFS:     *ret = sys_sysfs((int)a[0], (uint64_t)a[1], (uint64_t)a[2]); break;
+	case SYS_ARCH_VHANGUP:   *ret = sys_vhangup(); break;
+#endif
 #ifdef SYS_ARCH_STATFS64
 	case SYS_ARCH_STATFS64:  *ret = sys_statfs((const char*)a[0], (unsigned long)a[1], (void*)a[2]); break;
 	case SYS_ARCH_FSTATFS64: *ret = sys_fstatfs((int)a[0], (unsigned long)a[1], (void*)a[2]); break;

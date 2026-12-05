@@ -1853,6 +1853,27 @@ const char *vfs_fstype_name(int idx)
 	return ft ? ft->name : NULL;
 }
 
+/* Position of name in the list vfs_fstype_name walks (what /proc/filesystems
+ * shows, in the same order), or -1. For sysfs(2). */
+int vfs_fstype_index(const char *name)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	int idx = -1, i = 0;
+	for (vfs_fstype_t *ft = fstype_list; ft; ft = ft->next, i++)
+		if (strcmp(ft->name, name) == 0) { idx = i; break; }
+	spin_unlock_irq(&vfs_lock, f);
+	return idx;
+}
+
+int vfs_fstype_count(void)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	int n = 0;
+	for (vfs_fstype_t *ft = fstype_list; ft; ft = ft->next) n++;
+	spin_unlock_irq(&vfs_lock, f);
+	return n;
+}
+
 /* ── mount namespaces ──────────────────────────────────────── */
 
 mnt_namespace_t init_mnt_ns = { .refcount = 1, .inum = 0xF0000004UL, .mounts = NULL };
@@ -2508,6 +2529,24 @@ int vfs_statfs_path(const char *path, vfs_statfs_t *out)
 	vfs_dentry_t *d = vfs_dentry_resolve(path);
 	if (!d || !d->inode) return -ENOENT;
 	return vfs_statfs_inode(d->inode, out);
+}
+
+/* statfs of the filesystem a mount of this namespace numbers sdev (the st_dev
+ * minor). -EINVAL: no mount has it. A filesystem with no statfs op leaves out
+ * zeroed and the call still succeeds. */
+int vfs_statfs_sdev(uint32_t sdev, vfs_statfs_t *out)
+{
+	mnt_namespace_t *ns = current_mnt_ns();
+	vfs_mount_t *hit = NULL;
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	for (vfs_mount_t *m = ns->mounts; m; m = m->next)
+		if (m->sdev == sdev) { hit = m; m->files++; break; }   /* held: umount is EBUSY meanwhile */
+	spin_unlock_irq(&vfs_lock, f);
+	if (!hit) return -EINVAL;
+	memset(out, 0, sizeof(*out));
+	if (hit->root && hit->root->inode) vfs_statfs_inode(hit->root->inode, out);
+	mount_unhold(hit);
+	return 0;
 }
 
 static volatile uint32_t mounts_event;

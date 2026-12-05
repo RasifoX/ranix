@@ -120,6 +120,70 @@ static long sys_fstatfs(int fd, unsigned long want, void *buf)
 	return arch_statfs_out(buf, want, &st);
 }
 
+/* ustat(2): the free counts of the filesystem whose st_dev is dev. The struct is
+ * Linux's own per arch (x86_64 pads after f_tfree; o32 is 20 bytes), so the
+ * native types lay it out right. dev is decoded as the stat encoding in
+ * syscall_io.c encodes it: major 0, minor the mount's number. */
+struct kernel_ustat {
+	int32_t       f_tfree;     /* free blocks, in the filesystem's block size */
+	unsigned long f_tinode;    /* free inodes */
+	char          f_fname[6];
+	char          f_fpack[6];
+};
+
+static __attribute__((unused)) long sys_ustat(unsigned int dev, void *ubuf)
+{
+	unsigned int major = (dev & 0xfff00) >> 8;
+	unsigned int minor = (dev & 0xff) | ((dev >> 12) & 0xfff00);
+	if (major != 0) return -EINVAL;
+	vfs_statfs_t vs;
+	long r = vfs_statfs_sdev(minor, &vs);
+	if (r) return r;
+	if (!vs.blocks && !vs.files) { vs.bfree = 512; vs.ffree = 512; }   /* no statfs op: the nominal counts of statfs(2) */
+	struct kernel_ustat u;
+	memset(&u, 0, sizeof(u));
+	u.f_tfree  = vs.bfree > 0x7fffffffULL ? 0x7fffffff : (int32_t)vs.bfree;
+	u.f_tinode = (unsigned long)vs.ffree;
+	return copy_to_user(ubuf, &u, sizeof(u)) ? -EFAULT : 0;
+}
+
+/* sysfs(2): 1 name -> index, 2 index -> name, 3 count; the list is the one
+ * /proc/filesystems prints (vfs_fstype_name order). */
+static __attribute__((unused)) long sys_sysfs(int option, uint64_t a1, uint64_t a2)
+{
+	switch (option) {
+	case 1: {
+		char name[33];
+		if (strncpy_from_user(name, (const void *)(uintptr_t)a1, sizeof(name)) < 0) return -EFAULT;
+		name[32] = '\0';
+		int i = vfs_fstype_index(name);
+		return i < 0 ? -EINVAL : i;
+	}
+	case 2: {
+		if (a1 > 0x7fffffffULL) return -EINVAL;
+		const char *name = vfs_fstype_name((int)a1);
+		if (!name) return -EINVAL;
+		return copy_to_user((void *)(uintptr_t)a2, name, strlen(name) + 1) ? -EFAULT : 0;
+	}
+	case 3:
+		return vfs_fstype_count();
+	default:
+		return -EINVAL;
+	}
+}
+
+/* vhangup(2): needs CAP_SYS_TTY_CONFIG. Detaches the caller's controlling tty
+ * from every process holding it (tty_hangup). The SIGHUP/SIGCONT to the
+ * foreground group is not sent: that pgrp lives in the tty driver, not
+ * reachable from here, so only the detach half of a hangup is done. */
+static __attribute__((unused)) long sys_vhangup(void)
+{
+	process_t *p = task_current();
+	if (!capable_task(p, CAP_SYS_TTY_CONFIG)) return -EPERM;
+	if (p->ctty) tty_hangup(p->ctty, 0);
+	return 0;
+}
+
 /* ── capabilities (root always has all) ─────────────────── */
 
 #define CAP_V1_ 0x19980330   /* one 32-bit set */
@@ -2107,6 +2171,22 @@ static long sys_prctl(int option, uint64_t arg2, uint64_t arg3, uint64_t arg4, u
 		if (!capable_task(p, CAP_SETPCAP)) return -EPERM;
 		p->cap_bset_dropped |= 1ULL << arg2;
 		return 0;
+	case 36: { /* PR_SET_CHILD_SUBREAPER: the flag is the thread group's, kept on its leader */
+		uint64_t sf = spin_lock_irq(&sched_lock);
+		process_t *lead = task_peek_locked((int)p->tgid);
+		if (!lead) lead = p;
+		lead->child_subreaper = arg2 != 0;
+		spin_unlock_irq(&sched_lock, sf);
+		return 0;
+	}
+	case 37: { /* PR_GET_CHILD_SUBREAPER */
+		uint64_t sf = spin_lock_irq(&sched_lock);
+		process_t *lead = task_peek_locked((int)p->tgid);
+		if (!lead) lead = p;
+		int v = lead->child_subreaper;
+		spin_unlock_irq(&sched_lock, sf);
+		return copy_to_user((void *)(uintptr_t)arg2, &v, sizeof(int)) ? -EFAULT : 0;
+	}
 	case PR_GET_SECUREBITS:
 		return 0;
 	case PR_SET_SECUREBITS:
