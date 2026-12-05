@@ -143,6 +143,7 @@ int gpt_probe(block_device_t *dev)
 		block_device_t *pd = block_partition_add(dev, first * scale, (last - first + 1) * scale,
 		                                         found, &info);
 		if (!pd) break;
+		pd->part_no = (int)i + 1;   /* Linux numbers by table slot */
 		kprintf(KERN_INFO "gpt: %s start=%lu size=%lu label=%s%s\n",
 		        pd->name, (unsigned long)first, (unsigned long)(last - first + 1),
 		        label, info.kernel_only ? " kernel-only" : "");

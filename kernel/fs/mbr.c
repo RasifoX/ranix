@@ -79,6 +79,7 @@ int mbr_probe(block_device_t *dev)
 		}
 		block_device_t *pd = block_partition_add(dev, start, size, found, NULL);
 		if (!pd) break;
+		pd->part_no = i + 1;   /* Linux numbers by table slot: sda1..sda4 */
 		kprintf(KERN_INFO "mbr: %s type=0x%02x start=%u size=%u\n",
 		        pd->name, e->type, e->lba_start, e->lba_size);
 		found++;

@@ -45,7 +45,7 @@ int main(int argc, char **argv)
 
 	/* its own identity, the one `fjord disk allow` would give */
 	char p[128], id[128] = "";
-	snprintf(p, sizeof p, "/sys/block/%s/id", name);
+	snprintf(p, sizeof p, "/sys/class/block/%s/id", name);   /* disks and partitions alike */
 	FILE *f = fopen(p, "r");
 	if (f) { if (fscanf(f, "%127s", id) != 1) id[0] = 0; fclose(f); }
 	check(id[0] != 0, "the disk has an identity to name");

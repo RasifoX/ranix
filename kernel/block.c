@@ -546,6 +546,7 @@ block_device_t *block_partition_add(block_device_t *parent, uint64_t start_lba,
     if (pd) {
         part_priv_t *op = pd->priv;
         op->start = start_lba;
+        pd->part_start = start_lba;
         memset(pd->part_name, 0, sizeof(pd->part_name));
         memset(pd->part_type, 0, sizeof(pd->part_type));
         pd->part_uuid[0] = '\0';
@@ -580,6 +581,8 @@ block_device_t *block_partition_add(block_device_t *parent, uint64_t start_lba,
     pd->write       = part_write;
     pd->priv        = pp;
     pd->parent      = parent;
+    pd->part_no     = idx + 1;            /* sata0p0 is the disk's first */
+    pd->part_start  = start_lba;
     pd->lba_size    = parent->lba_size;
     memcpy(pd->gpt_disk, parent->gpt_disk, sizeof(pd->gpt_disk));
     if (info) {

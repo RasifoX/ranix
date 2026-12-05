@@ -8,11 +8,15 @@
  * "losetup /dev/loop0" said ENOENT. A bound loop device's backing_file is
  * reached through the link too. Following the link needs ".." to climb one
  * uncached sysfs directory at a time, and a relative link met in one to go on
- * from its own directory; the walk lost both. Prints OK or FAIL lines. */
+ * from its own directory; the walk lost both. Partitions sit inside their
+ * disk's directory (sda/sda1, with "partition" and "start"), not in
+ * /sys/block itself, and /sys/class/block links every device: lsblk builds its
+ * tree from that. Prints OK or FAIL lines. */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/loop.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -64,11 +68,12 @@ static int check_dev(const char *name)
 	char mm[24];
 	snprintf(mm, sizeof mm, "%u:%u", ma, mi);
 	snprintf(p, sizeof p, "/sys/dev/block/%s", mm);
-	ssize_t n = readlink(p, link, sizeof link - 1);
-	if (n >= 0) link[n] = 0;
-	char want[96];
-	snprintf(want, sizeof want, "../../block/%s", name);
-	CHECK(n >= 0 && !strcmp(link, want), "%s: %s -> '%s' (errno %d)", name, p, n >= 0 ? link : "", errno);
+	/* where the link leads, not its text: Linux's goes into /sys/devices */
+	char rl[PATH_MAX], rd[PATH_MAX], dir[96];
+	snprintf(dir, sizeof dir, "/sys/block/%s", name);
+	CHECK(realpath(p, rl) && realpath(dir, rd) && !strcmp(rl, rd), "%s: %s leads to '%s', %s is '%s' (errno %d)",
+	      name, p, rl, dir, rd, errno);
+	(void)link;
 	CHECK(lstat(p, &st) == 0 && S_ISLNK(st.st_mode), "%s: %s not a link", name, p);
 	CHECK(listed("/sys/dev/block", mm), "%s: %s not listed in /sys/dev/block", name, mm);
 	snprintf(p, sizeof p, "/sys/dev/block/%s/size", mm);
@@ -106,6 +111,51 @@ out:
 	unlink(img);
 }
 
+/* /sys/class/block: each name a link to its directory, a partition's inside
+ * its disk's; the same place /sys/dev/block names. Returns partitions seen. */
+static int check_class(void)
+{
+	DIR *d = opendir("/sys/class/block");
+	if (!d) { CHECK(0, "no /sys/class/block"); return 0; }
+	struct dirent *e;
+	int parts = 0;
+	while ((e = readdir(d))) {
+		if (e->d_name[0] == '.') continue;
+		char p[PATH_MAX + 16], t[PATH_MAX], t2[PATH_MAX], v[64];
+		snprintf(p, sizeof p, "/sys/class/block/%s", e->d_name);
+		struct stat ls;
+		CHECK(lstat(p, &ls) == 0 && S_ISLNK(ls.st_mode), "%s is not a link", p);
+		if (!realpath(p, t)) { CHECK(0, "%s leads nowhere", p); continue; }
+		const char *base = strrchr(t, '/') + 1;
+		CHECK(!strcmp(base, e->d_name), "%s leads to %s: not its own name", p, t);
+		char devf[PATH_MAX + 8];
+		snprintf(devf, sizeof devf, "%s/dev", t);
+		if (slurp(devf, v, sizeof v) > 0) {   /* numbered: /sys/dev/block leads to the same place */
+			v[strcspn(v, "\n")] = 0;
+			snprintf(p, sizeof p, "/sys/dev/block/%s", v);
+			CHECK(realpath(p, t2) && !strcmp(t, t2), "%s leads to %s, /sys/class/block/%s to %s", p, t2, e->d_name, t);
+		}
+		snprintf(p, sizeof p, "%s/partition", t);
+		int isp = slurp(p, v, sizeof v) > 0;
+		if (!isp) { CHECK(listed("/sys/block", e->d_name), "disk %s not in /sys/block", e->d_name); continue; }
+		parts++;
+		/* a partition: inside its disk's directory, which /sys/block lists */
+		char diskdir[PATH_MAX], rdisk[PATH_MAX];
+		snprintf(diskdir, sizeof diskdir, "%.*s", (int)(base - 1 - t), t);
+		const char *disk = strrchr(diskdir, '/') + 1;
+		snprintf(p, sizeof p, "/sys/block/%s", disk);
+		CHECK(realpath(p, rdisk) && !strcmp(rdisk, diskdir), "partition %s: its directory is in %s, /sys/block/%s is %s",
+		      e->d_name, diskdir, disk, rdisk);
+		CHECK(atoi(v) >= 1, "%s: partition '%s'", e->d_name, v);
+		CHECK(!listed("/sys/block", e->d_name), "partition %s listed in /sys/block", e->d_name);
+		CHECK(listed(p, e->d_name), "partition %s not listed in %s", e->d_name, p);
+		snprintf(p, sizeof p, "%s/start", t);
+		CHECK(slurp(p, v, sizeof v) > 0, "%s missing", p);
+	}
+	closedir(d);
+	return parts;
+}
+
 int main(void)
 {
 	DIR *d = opendir("/sys/block");
@@ -126,6 +176,8 @@ int main(void)
 	CHECK(listed("/sys/dev/block/..", "char") && !listed("/sys/dev/block/..", "kernel"), "/sys/dev/block/.. is not /sys/dev");
 	CHECK(stat("/sys/dev/block/../../block", &st) == 0 && S_ISDIR(st.st_mode), "/sys/dev/block/../../block");
 	CHECK(listed("/sys/class/net/../../dev/block/../char/..", "block"), "a chain of .. through uncached directories");
+	/* the test disks carry a GPT partition from sector 2048 (Makefile gpt-test.img) */
+	CHECK(check_class() > 0, "no partition in /sys/class/block");
 	check_loop();
 	if (!fails) puts("OK");
 	return fails ? 1 : 0;

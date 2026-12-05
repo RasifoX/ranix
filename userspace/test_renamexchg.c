@@ -61,7 +61,7 @@ int main(int argc, char **argv)
 	struct stat st;
 	if (stat(P("a"), &st) || !S_ISDIR(st.st_mode) || stat(P("d"), &st) || !S_ISREG(st.st_mode)) FAIL("file and dir did not trade kinds");
 	/* across parents */
-	if (mkdir(P("p1"), 0755) || mkdir(P("p2"), 0755) || mkdir(P("p1/x"), 0755) || mkdir(P("p2/y"), 0755)) FAIL("mkdir parents");
+	if (mkdir(P("p1"), 0755) || mkdir(P("p2"), 0755) || mkdir(P("p1/x"), 0755) || mkdir(P("p2/y"), 0755)) FAIL("mkdir parents: errno %d", errno);
 	put(P("p2/y/inner"), "I");
 	put(P("p1/f"), "F");
 	long n1 = nl(P("p1")), n2 = nl(P("p2"));

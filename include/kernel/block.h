@@ -32,6 +32,9 @@ typedef struct block_device {
     int         ra_set;                       /* else the Linux default (VM_READAHEAD_PAGES) */
     uint64_t    ro_denied;                  /* writes refused since boot */
     struct block_device *parent;              /* the disk of a partition, else NULL */
+    int         part_no;                      /* a partition's number from 1 (Linux "partition": its
+                                               * table slot), else 0 */
+    uint64_t    part_start;                   /* a partition's first block on its disk */
     uint32_t     lba_size;                    /* device logical block, 0 meaning 512 */
     char         serial[48];                  /* drive serial, empty if unknown */
     char         gpt_disk[37];                /* GPT disk GUID, lower case */

@@ -11,8 +11,8 @@ echo NT-HASH-START
 time fjord disk hash /mnt/w
 echo NT-HASH-END rc=$?
 fjord disk unmount /mnt/w
-echo "denied=$(cat /sys/block/usb0p2/ro_denied)"
+echo "denied=$(cat /sys/class/block/usb0p2/ro_denied)"
 time dd if=/dev/usb0 of=/dev/null bs=128k count=2000
-cat /sys/block/usb0/stat
+cat /sys/class/block/usb0/stat
 echo NT-END
 poweroff -f

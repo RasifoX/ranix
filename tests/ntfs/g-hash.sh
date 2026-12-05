@@ -10,7 +10,7 @@ echo NT-HASH-START
 fjord disk hash /mnt/w
 echo NT-HASH-END rc=$?
 fjord disk unmount /mnt/w
-echo "denied=$(cat /sys/block/$D/ro_denied)"
+echo "denied=$(cat /sys/class/block/$D/ro_denied)"
 dmesg | grep -ciE "panic|oops"
 echo NT-END
 poweroff -f
