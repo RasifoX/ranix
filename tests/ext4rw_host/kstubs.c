@@ -1,0 +1,136 @@
+/*
+ * SPDX-FileCopyrightText: 2026 RasifoX
+ * SPDX-License-Identifier: EUPL-1.2
+ */
+/* The kernel services kernel/fs/ext2.c calls, for running it as a host program
+ * (tests/ext4rw_host/run.sh). Built with the kernel's headers, freestanding, as
+ * ext2.c is; what needs the host's C library is in hostio.c, behind host_*.
+ * One thread: locks are no-ops, a block is valid the moment it is read. */
+#include <kernel/vfs.h>
+#include <kernel/block.h>
+#include <kernel/mm/heap.h>
+#include <kernel/mm/buddy.h>
+#include <kernel/mm/pmm.h>
+#include <kernel/sync.h>
+#include <kernel/proc.h>
+#include <kernel/fscred.h>
+#include <kernel/time.h>
+#include <kernel/hal.h>
+#include <kernel/cmdline.h>
+#include <kernel/board.h>
+#include <kernel/kprintf.h>
+#include <kernel/fs/devfs.h>
+#include <kernel/mm/vm.h>
+#include <kernel/lib/string.h>
+#include <asm/mmu.h>
+
+void *host_alloc(uint64_t bytes, uint64_t align);
+void  host_free(void *p);
+int   host_io(int write, uint64_t off, void *buf, uint64_t len);
+void  host_vlog(const char *fmt, __builtin_va_list ap);
+void  host_now(int64_t *s, int64_t *ns);
+void  host_die(const char *why);
+
+volatile uint64_t kernel_ticks;
+uint64_t host_writes;   /* sectors written: a read-only mount must leave it 0 */
+
+int block_read(block_device_t *dev, uint64_t lba, void *buf, uint64_t count)
+{
+	if (lba + count > dev->size_blocks) return -5;
+	return host_io(0, lba * 512, buf, count * 512);
+}
+
+int block_write(block_device_t *dev, uint64_t lba, const void *buf, uint64_t count)
+{
+	if (dev->ro) return -30;
+	if (lba + count > dev->size_blocks) return -5;
+	host_writes += count;
+	return host_io(1, lba * 512, (void *)buf, count * 512);
+}
+
+int block_flush_all(void) { return 0; }
+void board_reset(void) { host_die("board_reset"); }
+
+/* "physical" addresses are host pointers seen through the direct map */
+void *buddy_alloc(int order)
+{
+	void *p = host_alloc(4096ULL << order, 4096);
+	return p ? (void *)VIRT_TO_PHYS((uint64_t)p) : NULL;
+}
+void buddy_free(uint64_t addr, int order) { (void)order; host_free((void *)PHYS_TO_VIRT(addr)); }
+uint64_t buddy_free_pages(void) { return 1u << 18; }
+uint64_t buddy_total_pages(void) { return 1u << 18; }
+void *pmm_alloc_colour(uint64_t key) { (void)key; return buddy_alloc(0); }
+int pmm_free(void *page) { buddy_free((uint64_t)page, 0); return 1; }
+void pmm_hold(void *page) { (void)page; }
+page_t *paddr_to_page(uint64_t paddr) { (void)paddr; return NULL; }
+
+/* zeroed, as the kernel's kmalloc is (kernel/mm/heap.c) */
+void *kmalloc(size_t size)
+{
+	void *p = host_alloc(size ? size : 1, 16);
+	if (p) __builtin_memset(p, 0, size ? size : 1);
+	return p;
+}
+void *kmalloc_buf(size_t size) { return kmalloc(size); }
+void kfree(void *p) { if (p) host_free(p); }
+
+void kprintf(const char *fmt, ...)
+{
+	__builtin_va_list ap;
+	__builtin_va_start(ap, fmt);
+	if (fmt[0] == KLOG_TAG && fmt[1]) fmt += 2;   /* the level tag */
+	host_vlog(fmt, ap);
+	__builtin_va_end(ap);
+}
+
+/* the directory hash checks itself against whole reads, as on test kernels */
+const char *cmdline_get(const char *key, char *buf, size_t bufsz) { (void)key; (void)buf; (void)bufsz; return NULL; }
+int cmdline_has(const char *flag) { return strcmp(flag, "ranix.test_hooks") == 0; }
+
+void cond_resched(void) {}
+void yield(void) {}
+void task_sleep_until(uint64_t deadline) { (void)deadline; }
+pid_t proc_create(const char *name, void (*fn)(void)) { (void)name; (void)fn; return 1; }
+process_t *task_current(void) { return NULL; }
+uid_t task_fsuid(const struct process *p) { (void)p; return 0; }
+void ranix_walltime(int64_t *sec, int64_t *nsec) { host_now(sec, nsec); }
+
+uint64_t spin_lock_irq(spinlock_t *l) { (void)l; return 0; }
+int spin_trylock_irq(spinlock_t *l, uint64_t *flags) { (void)l; *flags = 0; return 1; }
+void spin_unlock_irq(spinlock_t *l, uint64_t flags) { (void)l; (void)flags; }
+void mutex_lock(mutex_t *m) { (void)m; }
+void mutex_unlock(mutex_t *m) { (void)m; }
+
+long copy_fop_to_user(void *dst, const void *src, size_t n) { memcpy(dst, src, n); return 0; }
+long copy_fop_from_user(void *dst, const void *src, size_t n) { memcpy(dst, src, n); return 0; }
+
+vfs_fops_t *devfs_fops_for_rdev(dev_t rdev, void **priv_out) { (void)rdev; *priv_out = NULL; return NULL; }
+void fifo_init_inode(vfs_inode_t *in) { (void)in; }
+void vfs_defer(vfs_deferred_t *d) { d->fn(d); }   /* no walk can be in flight here */
+void vfs_register_fs(const char *name, int (*mount)(vfs_mount_t *, void *)) { (void)name; (void)mount; }
+void vm_unmap_file_beyond(struct vfs_inode *in, uint64_t len) { (void)in; (void)len; }
+gid_t vfs_new_inode_gid(mode_t dmode, gid_t dgid, mode_t *mode) { (void)dmode; (void)mode; return dgid; }
+
+vfs_dentry_t *vfs_dentry_create(vfs_dentry_t *parent, const char *name, vfs_inode_t *inode)
+{
+	vfs_dentry_t *d = kmalloc(sizeof *d);
+	if (!d) return NULL;
+	memset(d, 0, sizeof *d);
+	d->parent = parent;
+	d->inode = inode;
+	size_t n = strlen(name);
+	memcpy(d->name, name, n < sizeof d->name ? n + 1 : sizeof d->name - 1);
+	return d;
+}
+
+int vfs_iattr_apply(vfs_inode_t *in, const vfs_iattr_t *a)
+{
+	if (a->valid & ATTR_MODE) in->mode = (in->mode & 0170000) | (a->mode & 07777);
+	if (a->valid & ATTR_UID) in->uid = a->uid;
+	if (a->valid & ATTR_GID) in->gid = a->gid;
+	if (a->valid & ATTR_ATIME) { in->atime = a->atime; in->atime_nsec = a->atime_nsec; }
+	if (a->valid & ATTR_MTIME) { in->mtime = a->mtime; in->mtime_nsec = a->mtime_nsec; }
+	if (a->valid & ATTR_CTIME) { in->ctime = a->ctime; in->ctime_nsec = a->ctime_nsec; }
+	return 0;
+}

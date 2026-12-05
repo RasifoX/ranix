@@ -1,0 +1,227 @@
+/*
+ * SPDX-FileCopyrightText: 2026 RasifoX
+ * SPDX-License-Identifier: EUPL-1.2
+ */
+/* What the harness does to an image through kernel/fs/ext2.c, by the VFS's own
+ * entry points: mount, a few thousand namespace and data operations, fsyncs,
+ * read back, unmount. run.sh then holds the image to e2fsck -fn and to
+ * host_ext4csum. The image comes with Linux-made parts (run.sh, debugfs):
+ * /linux (an extent file with an xattr block, symlinks, a directory with
+ * extents) and /big (an htree directory, with a subdirectory /big/sub). */
+#include <kernel/vfs.h>
+#include <kernel/block.h>
+#include <kernel/fs/ext2.h>
+#include <kernel/lib/string.h>
+
+void host_say(const char *msg);
+int  ext2_sync_all(void);
+int  ext2_sync_inode_fs(vfs_inode_t *in);
+extern uint64_t host_writes;
+
+static int fails;
+static uint8_t buf[80000], rbuf[80000];
+
+static void say_num(long v)
+{
+	char s[24];
+	int n = 0, neg = v < 0;
+	unsigned long u = neg ? (unsigned long)-v : (unsigned long)v;
+	do { s[n++] = (char)('0' + u % 10); u /= 10; } while (u);
+	if (neg) s[n++] = '-';
+	char o[24];
+	for (int i = 0; i < n; i++) o[i] = s[n - 1 - i];
+	o[n] = 0;
+	host_say(o);
+}
+
+#define EXPECT(cond, what, val) do { if (!(cond)) { host_say("FAIL: " what " ("); say_num((long)(val)); \
+                                     host_say(")\n"); fails++; } } while (0)
+
+/* pre followed by i in three digits */
+static const char *nm(const char *pre, int i)
+{
+	static char s[2][96];
+	static int w;
+	char *o = s[w ^= 1];
+	size_t n = strlen(pre);
+	memcpy(o, pre, n);
+	o[n] = (char)('0' + i / 100 % 10);
+	o[n + 1] = (char)('0' + i / 10 % 10);
+	o[n + 2] = (char)('0' + i % 10);
+	o[n + 3] = 0;
+	return o;
+}
+
+static vfs_inode_t *look(vfs_inode_t *dir, const char *name) { return dir->iops->lookup(dir, name); }
+
+static void fill(int seed, size_t len)
+{
+	for (size_t k = 0; k < len; k++) buf[k] = (uint8_t)(seed * 31 + k * 7 + (k >> 9));
+}
+
+static int write_file(vfs_inode_t *dir, const char *name, int seed, size_t len, int flags)
+{
+	vfs_inode_t *vi = look(dir, name);
+	if (!vi) return -2;
+	vfs_file_t f;
+	memset(&f, 0, sizeof f);
+	f.inode = vi;
+	int r = vi->fops->open(vi, &f, O_RDWR | flags);
+	if (r) return r;
+	fill(seed, len);
+	ssize_t w = len ? vi->fops->write(&f, buf, len) : 0;
+	vi->fops->close(&f);
+	return w == (ssize_t)len ? 0 : -5;
+}
+
+static int check_file(vfs_inode_t *dir, const char *name, int seed, size_t len)
+{
+	vfs_inode_t *vi = look(dir, name);
+	if (!vi) return -2;
+	if (vi->size != len) return -22;
+	vfs_file_t f;
+	memset(&f, 0, sizeof f);
+	f.inode = vi;
+	if (vi->fops->open(vi, &f, 0)) return -5;
+	ssize_t r = vi->fops->read(&f, rbuf, sizeof rbuf);
+	vi->fops->close(&f);
+	fill(seed, len);
+	return r == (ssize_t)len && !memcmp(buf, rbuf, len) ? 0 : -5;
+}
+
+static int count_names(vfs_inode_t *dir)
+{
+	vfs_dirent_t de;
+	int n = 0;
+	for (uint32_t off = 0; dir->iops->readdir(dir, off, &de) == 0; off = de.next_off)
+		if (strcmp(de.name, ".") && strcmp(de.name, "..")) n++;
+	return n;
+}
+
+static size_t size_of(int i) { return i % 7 ? 0 : (size_t)(i * 997 % 70000) + 1; }
+
+/* mode 0: metadata_csum, mode 1: no checksums, mode 2: must come up read-only */
+int ext4rw_scenario(uint64_t sectors, int mode)
+{
+	static block_device_t dev;
+	static vfs_mount_t mnt;
+	memcpy(dev.name, "image", 6);
+	dev.size_blocks = sectors;
+	if (ext2_mount(&mnt, &dev)) { host_say("FAIL: mount\n"); return 1; }
+	vfs_inode_t *R = mnt.root->inode;
+	int ro = !!(mnt.flags & MS_RDONLY);
+	EXPECT(ro == (mode == 2), "read-only as expected", ro);
+	if (ro) {
+		EXPECT(count_names(R) > 0, "the root lists", 0);
+		mnt.kill_sb(mnt.priv);
+		EXPECT(host_writes == 0, "a read-only mount writes nothing", host_writes);
+		host_say(fails ? "ext4rw: FAILED\n" : "ext4rw: read-only mount OK\n");
+		return fails != 0;
+	}
+
+	EXPECT(R->iops->mkdir(R, "t", 0755) == 0, "mkdir t", 0);
+	vfs_inode_t *T = look(R, "t");
+	if (!T) { host_say("FAIL: lookup t\n"); return 1; }
+	int names = 0;
+
+	/* 300 files, a seventh with data; the root (extents on mkfs.ext4) grows
+	 * by 200 long names meanwhile, its new blocks between file blocks */
+	for (int i = 0; i < 300; i++) {
+		EXPECT(T->iops->create(T, nm("f", i), 0644) == 0, "create", i);
+		names++;
+		if (size_of(i)) EXPECT(write_file(T, nm("f", i), i, size_of(i), 0) == 0, "write", i);
+		if (i < 200) EXPECT(R->iops->create(R, nm("root-entry-with-a-long-name-", i), 0600) == 0, "root create", i);
+		if (i % 50 == 49) EXPECT(ext2_sync_inode_fs(T) == 0, "fsync", i);
+	}
+	for (int i = 0; i < 300; i += 3) EXPECT(T->iops->rename(T, nm("f", i), T, nm("r", i)) == 0, "rename", i);
+	EXPECT(T->iops->rename2(T, "f001", T, "f002", VFS_RENAME_EXCHANGE) == 0, "exchange", 0);
+	vfs_inode_t *f4 = look(T, "f004");
+	EXPECT(f4 && T->iops->link(T, "hard004", f4) == 0, "link", 0);
+	names++;
+	EXPECT(T->iops->symlink(T, "sfast", "short") == 0, "fast symlink", 0);
+	EXPECT(T->iops->symlink(T, "sslow", "/a/target/long/enough/for/a/block/of/its/own/and/then/some/more/padding/here") == 0,
+	       "slow symlink", 0);
+	EXPECT(T->iops->mknod(T, "fifo", 0010644, 0) == 0, "mknod", 0);
+	names += 3;
+	for (int i = 1; i < 300; i += 3) {
+		EXPECT(T->iops->unlink(T, nm("f", i)) == 0, "unlink", i);
+		names--;
+	}
+	for (int i = 0; i < 200; i++) EXPECT(T->iops->mkdir(T, nm("d", i), 0755) == 0, "mkdir", i);
+	for (int i = 0; i < 200; i += 2) EXPECT(T->iops->unlink(T, nm("d", i)) == 0, "rmdir", i);
+	names += 100;
+	for (int i = 1; i < 200; i += 2) {
+		vfs_inode_t *d = look(T, nm("d", i));
+		EXPECT(d && d->iops->create(d, "inside", 0644) == 0, "create in subdir", i);
+	}
+	/* a directory changes parent: its .. and both link counts */
+	EXPECT(T->iops->mkdir(T, "a", 0755) == 0 && T->iops->mkdir(T, "b", 0755) == 0, "mkdir a b", 0);
+	vfs_inode_t *A = look(T, "a"), *B = look(T, "b");
+	EXPECT(A && B && A->iops->mkdir(A, "x", 0755) == 0 && A->iops->rename(A, "x", B, "x") == 0, "move x", 0);
+	names += 2;
+	/* unlinked while open: on the orphan list until the last close */
+	EXPECT(T->iops->create(T, "orphan", 0644) == 0, "create orphan", 0);
+	vfs_inode_t *o = look(T, "orphan");
+	vfs_file_t of;
+	memset(&of, 0, sizeof of);
+	of.inode = o;
+	EXPECT(o && o->fops->open(o, &of, O_RDWR) == 0, "open orphan", 0);
+	fill(7, 5000);
+	EXPECT(o->fops->write(&of, buf, 5000) == 5000, "write orphan", 0);
+	EXPECT(T->iops->unlink(T, "orphan") == 0, "unlink orphan", 0);
+	EXPECT(ext2_sync_all() == 0, "sync with an orphan", 0);
+	o->fops->close(&of);
+	/* truncation (f035 and f014 hold data and keep their names), attributes */
+	EXPECT(write_file(T, "f035", 35, 0, O_TRUNC) == 0, "O_TRUNC", 0);
+	vfs_inode_t *f14 = look(T, "f014");
+	EXPECT(f14 && f14->iops->truncate(f14, 10) == 0, "truncate", 0);
+	vfs_iattr_t ia;
+	memset(&ia, 0, sizeof ia);
+	ia.valid = ATTR_MODE;
+	ia.mode = 0600;
+	EXPECT(f14 && f14->iops->setattr(f14, &ia) == 0, "chmod", 0);
+
+	/* Linux's files: extent trees, an xattr block, symlinks, a directory */
+	vfs_inode_t *L = look(R, "linux");
+	EXPECT(L != NULL, "lookup linux", 0);
+	if (L) {
+		EXPECT(L->iops->unlink(L, "file") == 0, "unlink an extent file with an xattr block", 0);
+		EXPECT(L->iops->unlink(L, "slow") == 0, "unlink a slow symlink", 0);
+		EXPECT(L->iops->unlink(L, "fast") == 0, "unlink a fast symlink", 0);
+		vfs_inode_t *LD = look(L, "dir");
+		EXPECT(LD != NULL, "lookup linux/dir", 0);
+		for (int i = 0; LD && i < 20; i++) EXPECT(LD->iops->unlink(LD, nm("g", i)) == 0, "unlink in linux/dir", i);
+		EXPECT(L->iops->unlink(L, "dir") == 0, "rmdir a directory with extents", 0);
+		EXPECT(L->iops->create(L, "after", 0644) == 0 && write_file(L, "after", 9, 3000, 0) == 0, "new file in linux", 0);
+	}
+	/* an htree: a name is added only where the index can go (no checksums) */
+	vfs_inode_t *BIG = look(R, "big");
+	EXPECT(BIG != NULL, "lookup big", 0);
+	if (BIG) {
+		int r = BIG->iops->create(BIG, "newcomer", 0644);
+		EXPECT(mode == 0 ? r == -30 : r == 0, "create in an htree", r);
+		for (int i = 0; i < 50; i++)
+			EXPECT(BIG->iops->unlink(BIG, nm("entry-with-a-longish-name-0", i)) == 0, "unlink in htree", i);
+		EXPECT(BIG->iops->rename(BIG, "sub", T, "fromhtree") == 0, "move a directory out of an htree", 0);
+		names++;
+		EXPECT(look(T, "fromhtree") && T->iops->rename(T, "fromhtree", T, "fromhtree2") == 0, "rename it again", 0);
+	}
+	EXPECT(ext2_sync_all() == 0, "sync", 0);
+
+	/* read back */
+	for (int i = 0; i < 300; i++) {
+		if (i % 3 == 1 || !size_of(i) || i == 14 || i == 35) continue;
+		EXPECT(check_file(T, nm(i % 3 == 0 ? "r" : "f", i), i, size_of(i)) == 0, "read back", i);
+	}
+	EXPECT(check_file(T, "f035", 35, 0) == 0, "truncated to 0", 0);
+	EXPECT(look(T, "f014") && look(T, "f014")->size == 10, "truncated to 10", 0);
+	EXPECT(count_names(T) == names, "names in t", count_names(T));
+	EXPECT(count_names(R) >= 200, "names in the root", count_names(R));
+	vfs_inode_t *X = B ? look(B, "x") : NULL;
+	EXPECT(X && look(X, "..") && look(X, "..")->ino == B->ino, "x/.. is b", 0);
+	EXPECT(!look(T, "orphan"), "orphan gone", 0);
+
+	mnt.kill_sb(mnt.priv);   /* the last mount: flushed and marked clean */
+	host_say(fails ? "ext4rw: FAILED\n" : "ext4rw: OK\n");
+	return fails != 0;
+}

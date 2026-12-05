@@ -274,7 +274,7 @@ SRCS_NET = $(wildcard kernel/net/*.c)
 # kernel still links). Anything not listed here is always built.
 FS_GATED_OFF =
 ifneq ($(CONFIG_FS_EXT2),y)
-    FS_GATED_OFF += kernel/fs/ext2.c
+    FS_GATED_OFF += kernel/fs/ext2.c kernel/fs/ext4_csum.c
 endif
 ifneq ($(CONFIG_FS_FAT),y)
     FS_GATED_OFF += kernel/fs/fat.c
@@ -1006,14 +1006,16 @@ ranix-disk.img:
 	@echo "[OK] ranix-disk.img ready"
 
 # GPT-partitioned disk with an ext4 partition holding /hello.txt — used by the
-# test suite to exercise GPT parsing + ext4 read end to end (x86_64 only, where
-# virtio-blk is available).
-$(BUILD_DIR)/gpt-test.img:
+# test suite to exercise GPT parsing + ext4 read and write end to end (x86_64
+# only, where virtio-blk is available). mkfs.ext4's default features
+# (metadata_csum, extents, flex_bg, ...) as a user's disk has them; the recipe
+# file is a prerequisite so a change here rebuilds the image.
+$(BUILD_DIR)/gpt-test.img: Makefile
 	@mkdir -p $(BUILD_DIR)/diskseed
 	@printf 'ranix-gpt-ok' > $(BUILD_DIR)/diskseed/hello.txt
 	@yes ranixreadaheaddata | head -c 262144 > $(BUILD_DIR)/diskseed/seq.dat
 	dd if=/dev/zero of=$(BUILD_DIR)/part.img bs=1M count=32 2>/dev/null
-	mkfs.ext4 -F -q -O has_journal,^metadata_csum,64bit -b 1024 \
+	mkfs.ext4 -F -q -b 1024 \
 	    -d $(BUILD_DIR)/diskseed $(BUILD_DIR)/part.img >/dev/null 2>&1
 	dd if=/dev/zero of=$@ bs=1M count=40 2>/dev/null
 	sgdisk -n 1:2048:+32M -t 1:8300 $@ >/dev/null 2>&1
@@ -1197,6 +1199,9 @@ hostpowertest:
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_power.c drivers/platform/casper_bat.c kernel/lib/ps_format.c -o $(BUILD_DIR)/host/power && $(BUILD_DIR)/host/power
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_idlist.c kernel/lib/idlist.c -o $(BUILD_DIR)/host/idlist && $(BUILD_DIR)/host/idlist
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_avl.c kernel/lib/avl.c -o $(BUILD_DIR)/host/avl && $(BUILD_DIR)/host/avl
+	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_crc32c.c kernel/lib/crc32c.c -o $(BUILD_DIR)/host/crc32c && $(BUILD_DIR)/host/crc32c
+	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_ext4csum.c kernel/fs/ext4_csum.c kernel/lib/crc32c.c -o $(BUILD_DIR)/host/ext4csum && TMPDIR=$(abspath $(BUILD_DIR))/host $(BUILD_DIR)/host/ext4csum
+	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/ext4rw_host/run.sh
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_namedir.c kernel/lib/namedir.c -o $(BUILD_DIR)/host/namedir && $(BUILD_DIR)/host/namedir
 	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/sysnum_audit.sh
 	sh tests/sigbit_audit.sh

@@ -762,6 +762,8 @@ rm -rf /mnt/sl
 # statfs reports the real on-disk geometry (block size, total/free counts);
 # proves iops->statfs reads the live superblock instead of nominal counts.
 check "ext4-statfs"  "OK"           "$(timeout 10 /bin/test_ext4fs 2>/dev/null)"
+# create/write/fsync/rename/unlink/mkdir on the metadata_csum ext4 at /mnt
+check "c-ext4rw"     "OK"           "$(timeout 120 /bin/test_ext4rw /mnt 2>&1 | tail -1)"
 # sequential reads coalesce into multi-block device transfers via readahead:
 # sectors moved far outnumber transfers issued (see /sys/block/<dev>/stat).
 check "c-readahead"  "OK"           "$(timeout 15 /bin/test_readahead 2>/dev/null)"
