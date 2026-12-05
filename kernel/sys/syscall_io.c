@@ -488,6 +488,7 @@ static long sys_epoll_create1(int flags)
 	if (!f) { kfree(ep); kfree(in); return -ENOMEM; }
 	memset(f, 0, sizeof(*f));
 	f->inode    = in;
+	f->flags    = anon_file_flags(0);
 	f->refcount = 0;   /* fd_alloc takes the +1; a single close() then frees */
 
 	process_t *p = task_current();

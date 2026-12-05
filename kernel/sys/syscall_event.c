@@ -212,7 +212,7 @@ static long sys_eventfd2(unsigned int initval, int flags)
     if (!f) { kfree(in); kfree(efd); return -ENOMEM; }
     memset(f, 0, sizeof(*f));
     f->inode    = in;
-    f->flags    = (flags & EFD_NONBLOCK) ? O_NONBLOCK : 0;
+    f->flags    = anon_file_flags(flags);
     f->refcount = 0;   /* fd_alloc takes the +1; a single close() then frees */
 
     process_t *p = task_current();
@@ -374,7 +374,7 @@ static long sys_timerfd_create(int clockid, int flags)
     if (!f) { kfree(in); kfree(t); return -ENOMEM; }
     memset(f, 0, sizeof(*f));
     f->inode    = in;
-    f->flags    = (flags & O_NONBLOCK) ? O_NONBLOCK : 0;
+    f->flags    = anon_file_flags(flags);
     f->refcount = 0;   /* fd_alloc takes the +1; a single close() then frees */
 
     /* Before the fd exists: a sibling closing it first would free t, and the
@@ -936,7 +936,7 @@ static long sys_inotify_init1(int flags)
     in->refcount = 1;
     f->inode    = in;
     f->refcount = 0;   /* fd_alloc takes the +1; close() frees */
-    f->flags    = flags & O_NONBLOCK;
+    f->flags    = O_RDONLY | (flags & O_NONBLOCK);   /* Linux opens inotify read-only */
 
     int fd = fd_alloc(p->fds, f);
     if (fd < 0) {
@@ -1168,7 +1168,7 @@ static long sys_signalfd4(int fd, const uint64_t *umask, size_t sigsetsize, int 
     __builtin_memset(f, 0, sizeof(*f));
     f->inode    = in;
     f->refcount = 0;   /* fd_alloc takes the +1; a single close() then frees */
-    if (flags & O_NONBLOCK) f->flags = O_NONBLOCK;
+    f->flags = anon_file_flags(flags);
 
     int newfd = fd_alloc(p->fds, f);
     if (newfd < 0) { kfree(f); kfree(sfd); kfree(in); return newfd == -1 ? -12 : newfd; }

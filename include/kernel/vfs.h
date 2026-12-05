@@ -73,6 +73,9 @@
 #ifndef O_CLOEXEC
 #define O_CLOEXEC   0x80000
 #endif
+/* f_flags of an anonymous-inode file (eventfd, timerfd, signalfd, epoll,
+ * inotify): Linux opens them O_RDWR, plus O_NONBLOCK if asked. */
+#define anon_file_flags(fl) (O_RDWR | ((fl) & O_NONBLOCK))
 #ifndef O_ASYNC
 #define O_ASYNC     0x2000     /* FASYNC: SIGIO when I/O is possible */
 #endif
