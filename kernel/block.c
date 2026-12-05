@@ -189,6 +189,8 @@ static ssize_t blkdev_write(vfs_file_t *f, const void *buf, size_t len)
 #define BLKRANIXALLOW  0x12F0
 #define BLK_ID_MAX     64
 
+static void ro_set_children(block_device_t *dev, int ro);
+
 static int blkdev_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
 {
     block_device_t *bd = f->inode ? f->inode->priv : NULL;
@@ -215,13 +217,26 @@ static int blkdev_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
         int v;
         if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -1;
         if (copy_from_user(&v, ua, sizeof(v))) return -EFAULT;
-        if (!v) return bd->ro ? -1 : 0;        /* EPERM to clear, see above; already clear: nothing */
+        if (!v) {
+            /* Linux blkdev_roset (block/ioctl.c): any CAP_SYS_ADMIN caller clears the flag.
+             * Here only a flag BLKROSET itself set on a writable disk goes; Ranix's own
+             * protection stays (EPERM, the nearest Linux has to "not allowed"). */
+            if (!bd->ro) return 0;
+            if (!bd->ro_user) return -1;
+            uint64_t fl = spin_lock_irq(&block_lock);
+            bd->ro = 0;
+            bd->ro_user = 0;
+            ro_set_children(bd, 0);
+            spin_unlock_irq(&block_lock, fl);
+            return 0;
+        }
         /* Setting what is already set changes nothing. Tools write back the value
          * they read (stress-ng, blockdev --setro on a protected disk), and a whole
          * disk that is protected would otherwise take its writable partitions,
          * the root among them, down with it. */
         if (bd->ro) return 0;
         block_protect(bd);
+        bd->ro_user = 1;
         return 0;
     }
     case BLKRANIXALLOW: {
@@ -405,6 +420,7 @@ int block_allow(block_device_t *dev, const char *id)
         if ((size_t)(e - p) == il && !memcmp(p, id, il)) {
             uint64_t f = spin_lock_irq(&block_lock);
             dev->ro = 0;
+            dev->ro_user = 0;
             ro_set_children(dev, 0);
             spin_unlock_irq(&block_lock, f);
             kprintf(KERN_WARN "block: %s made writable by explicit command (%s)\n", dev->name, id);

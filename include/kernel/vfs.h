@@ -211,6 +211,13 @@ typedef struct {
 #define ATTR_XATTR_SET    0x40
 #define ATTR_XATTR_REMOVE 0x80
 
+/* One run of a file's blocks on its device, for FS_IOC_FIEMAP (bytes; flags are
+ * Linux's FIEMAP_EXTENT_*) */
+typedef struct {
+    uint64_t logical, physical, length;
+    uint32_t flags;
+} vfs_extent_t;
+
 typedef struct vfs_iattr {
     uint32_t    valid;      /* ATTR_* */
     mode_t      mode;       /* permission bits only */
@@ -242,6 +249,7 @@ typedef struct {
     uint64_t (*mmap)(struct vfs_file *file, off_t off); /* returns physical address */
     int      mmap_keep_pages; /* kernel owns the pages: unmap must not free them */
     int mmap_wc;      /* map write-combining: a framebuffer */
+    int no_poll;      /* no poll method on Linux either: epoll_ctl ADD is EPERM (file_can_poll false) */
     int poll_keyed;   /* its readiness changes come through poll_notify_key(inode->priv) */
     int      mmap_cacheable; /* 1: mmap() backing is normal write-back RAM owned by the inode
                               *    (ramfs/tmpfs/hugetlbfs) — map cacheable + NOFREE so a per-mapping
@@ -266,6 +274,10 @@ typedef struct {
     /* Swap on a file (kernel/mm/swapon.c): the 512-byte sector holding byte pos
      * of the file, on the disk set in *bdev; 0 for a hole. */
     uint64_t (*bmap)(struct vfs_file *file, uint64_t pos, void **bdev);
+    /* FS_IOC_FIEMAP: the runs of the file touching bytes [start, start+len),
+     * merged where contiguous. Fills out[0..max) and returns how many there are
+     * in all; the last of the file carries FIEMAP_EXTENT_LAST. NULL: EOPNOTSUPP. */
+    int (*extents)(struct vfs_file *file, uint64_t start, uint64_t len, vfs_extent_t *out, uint32_t max);
     /* A file with no path (eventfd, epoll...): what /proc/<pid>/fd/<n> names it,
      * after "anon_inode:", as Linux does ("[eventfd]", "inotify"). */
     const char *anon_name;

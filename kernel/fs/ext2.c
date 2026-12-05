@@ -3613,7 +3613,121 @@ static uint64_t ext2_bmap(vfs_file_t *f, uint64_t pos, void **bdev)
 	return blk ? blk * fs->sectors_per_block + (pos % fs->block_size) / BLOCK_SIZE : 0;
 }
 
+/* ── FS_IOC_FIEMAP ───────────────────────────────────────────────
+ * Linux ext4_fiemap / ext2_fiemap (iomap_fiemap): the allocated runs of the
+ * file with their byte positions on the filesystem's device, runs that touch
+ * each other joined, FIEMAP_EXTENT_LAST on the file's final one. An extent
+ * file is read from its tree (the whole extent, even where it starts before the
+ * range), a block-mapped one from its block map. */
+#define FIEMAP_EXTENT_LAST      0x1
+#define FIEMAP_EXTENT_UNWRITTEN 0x800
+
+typedef struct { uint64_t lb, pb; uint32_t len; int unwritten; } fm_run_t;
+
+/* The first extent at or after logical block lb in a tree node: 1 found.
+ * Index nodes read their children into a page each, at most 5 levels down. */
+static int fm_ext_next(ext2_fs_t *fs, const uint8_t *node, uint64_t lb, fm_run_t *out, int depth)
+{
+	const ext4_eh_t *eh = (const ext4_eh_t *)node;
+	if (eh->eh_magic != EXT4_EXT_MAGIC || depth > 5) return 0;
+	int n = eh->eh_entries;
+	if (eh->eh_max && n > eh->eh_max) n = eh->eh_max;
+	int maxn = (int)((fs->block_size - sizeof(ext4_eh_t)) / sizeof(ext4_extent_t));
+	if (n > maxn) n = maxn;
+	if (eh->eh_depth == 0) {
+		const ext4_extent_t *x = (const ext4_extent_t *)(eh + 1);
+		for (int i = 0; i < n; i++) {
+			uint32_t len = ext_len(&x[i]);
+			if (!len || (uint64_t)x[i].ee_block + len <= lb) continue;
+			out->lb = x[i].ee_block; out->len = len; out->pb = ext_start(&x[i]);
+			out->unwritten = x[i].ee_len > 32768;
+			return 1;
+		}
+		return 0;
+	}
+	const ext4_extent_idx_t *ix = (const ext4_extent_idx_t *)(eh + 1);
+	uint8_t *pg = ext2_alloc_page();
+	if (!pg) return 0;
+	int found = 0;
+	for (int i = 0; i < n && !found; i++) {
+		if (i + 1 < n && ix[i + 1].ei_block <= lb) continue;   /* this child ends before lb */
+		uint64_t child = ((uint64_t)ix[i].ei_leaf_hi << 32) | ix[i].ei_leaf_lo;
+		if (read_block(fs, child, pg) == 0) found = fm_ext_next(fs, pg, lb, out, depth + 1);
+	}
+	ext2_free_page(pg);
+	return found;
+}
+
+/* The first run of a block-mapped file at or after lb (below nb blocks) */
+static int fm_map_next(ext2_fs_t *fs, ext2_inode_t *in, uint64_t lb, uint64_t nb, fm_run_t *out)
+{
+	for (; lb < nb; lb++) {
+		uint64_t pb = inode_map_block(fs, in, (uint32_t)lb);
+		if (!pb) continue;
+		uint32_t len = 1;
+		while (lb + len < nb && inode_map_block(fs, in, (uint32_t)(lb + len)) == pb + len) len++;
+		out->lb = lb; out->pb = pb; out->len = len; out->unwritten = 0;
+		return 1;
+	}
+	return 0;
+}
+
+static void fm_emit(vfs_extent_t *out, uint32_t max, int *total, const vfs_extent_t *e)
+{
+	if ((uint32_t)*total < max) out[*total] = *e;
+	(*total)++;
+}
+
+static int ext2_extents(vfs_file_t *f, uint64_t start, uint64_t len, vfs_extent_t *out, uint32_t max)
+{
+	ext2_inode_priv_t *priv = f->inode->priv;
+	ext2_fs_t *fs = priv->fs;
+	ext2_inode_t *in = &priv->raw;
+	uint64_t bs = fs->block_size;
+	uint64_t nb = ((uint64_t)f->inode->size + bs - 1) / bs;
+	uint64_t end = len > ~0ULL - start ? ~0ULL : start + len;
+	int tree = (in->i_flags & EXT4_EXTENTS_FL) != 0;
+	uint8_t *pg = tree ? ext2_alloc_page() : NULL;
+	if (tree && !pg) return -ENOMEM;
+
+	vfs_extent_t cur = {0};
+	int have = 0, total = 0, more = 0;
+	uint64_t lb = start / bs;
+	mutex_lock(&fs->lock);
+	while (lb <= 0xFFFFFFFFu) {
+		fm_run_t r;
+		int ok;
+		if (tree) {
+			memset(pg, 0, bs);
+			memcpy(pg, in->i_block, 15 * sizeof(uint32_t));
+			ok = fm_ext_next(fs, pg, lb, &r, 0);
+		} else {
+			ok = fm_map_next(fs, in, lb, nb, &r);
+		}
+		if (!ok) break;
+		if (r.lb * bs >= end) { more = 1; break; }
+		uint64_t rs = r.lb * bs, rl = (uint64_t)r.len * bs, rp = r.pb * bs;
+		uint32_t fl = r.unwritten ? FIEMAP_EXTENT_UNWRITTEN : 0;
+		if (have && cur.logical + cur.length == rs && cur.physical + cur.length == rp && cur.flags == fl) {
+			cur.length += rl;
+		} else {
+			if (have) fm_emit(out, max, &total, &cur);
+			cur.logical = rs; cur.physical = rp; cur.length = rl; cur.flags = fl;
+			have = 1;
+		}
+		lb = r.lb + r.len;
+	}
+	mutex_unlock(&fs->lock);
+	if (have) {
+		if (!more) cur.flags |= FIEMAP_EXTENT_LAST;
+		fm_emit(out, max, &total, &cur);
+	}
+	if (pg) ext2_free_page(pg);
+	return total;
+}
+
 static vfs_fops_t ext2_fops = {
+	.extents = ext2_extents,
 	.open  = ext2_open,
 	.close = ext2_close,
 	.read  = ext2_read,
@@ -3638,6 +3752,7 @@ static vfs_fops_t ext2_fops_paged = {
 	.mmap_page = ext2_mmap_page,
 	.page_cached = ext2_page_cached,
 	.bmap  = ext2_bmap,
+	.extents = ext2_extents,
 };
 
 /* ── ext2 iops ───────────────────────────────────────────────── */

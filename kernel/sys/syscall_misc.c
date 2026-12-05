@@ -1079,6 +1079,10 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 			if (vfs_stat(ksrc, &st) != 0) return -ENOENT;
 			return S_ISBLK(st.mode) ? -ENXIO : -ENOTBLK;
 		}
+		/* Linux mount_bdev/get_tree_bdev: a read-write mount of a device set
+		 * read-only (BLKROSET) is EACCES. Ranix's own protection keeps mounting
+		 * the disk read-only instead. */
+		if (bd->ro_user && !(mflags & MS_RDONLY)) return -EACCES;
 		/* -o offset=BYTES: a filesystem further into the device, as losetup -o
 		 * would give. A device of its own, so the bytes before it stay out of reach. */
 		char kopt[32];

@@ -51,7 +51,9 @@ enum { SF_OSTYPE = 1, SF_OSRELEASE, SF_HOSTNAME, SF_NET_ADDR, SF_NET_MTU, SF_NET
        SF_CGROUP_CTRL, SF_CGROUP_PROCS, SF_THP_ENABLED,
        SF_PCI_VENDOR, SF_PCI_DEVICE, SF_PCI_CAPS,
        SF_NR_HUGEPAGES, SF_FREE_HUGEPAGES, SF_KEYMAP, SF_VOLUME, SF_TOUCHPAD, SF_BACKLIGHT, SF_CSTATE, SF_LID,
-       SF_ZRAM_DISKSIZE, SF_ZRAM_MMSTAT, SF_PSTORE_LOG, SF_PSTORE_INFO };
+       SF_ZRAM_DISKSIZE, SF_ZRAM_MMSTAT, SF_PSTORE_LOG, SF_PSTORE_INFO,
+       SF_LOOP0 /* + LOOP_ATTR_*: the loop/ files */ };
+#define SF_LOOP_N 6   /* LOOP_ATTR_* count */
 
 static int put_u64(char *o, uint64_t v)
 {
@@ -73,7 +75,7 @@ static vfs_iops_t sysfs_root_iops, sysfs_kernel_iops, sysfs_class_iops,
                   sysfs_cpu_iops, sysfs_fs_iops, sysfs_cgroup_iops, sysfs_bus_iops,
                   sysfs_pci_iops, sysfs_pcidev_iops, sysfs_pcidev_entry_iops,
                   sysfs_mm_iops, sysfs_thp_iops, sysfs_hugepages_iops,
-                  sysfs_hugepages2m_iops, sysfs_pstore_iops;
+                  sysfs_hugepages2m_iops, sysfs_pstore_iops, sysfs_loopdir_iops;
 static vfs_fops_t sysfs_file_fops;
 static vfs_fops_t sysfs_dir_fops = { 0 };
 
@@ -276,6 +278,10 @@ static ssize_t sysfs_file_read(vfs_file_t *f, void *buf, size_t len)
 	case SF_HOSTNAME:  n = put_str(tmp, current_uts()->nodename); tmp[n++] = '\n'; break;
 	case SF_BLK_RO: case SF_BLK_RO_DENIED: case SF_BLK_ID: case SF_BLK_SIZE: case SF_BLK_STAT:
 		n = sysfs_blk_fill(pr->type, pr->dev, tmp);
+		break;
+	case SF_LOOP0 ... SF_LOOP0 + SF_LOOP_N - 1:
+		n = loop_attr(block_device_get(pr->dev), pr->type - SF_LOOP0, tmp, 4096);
+		if (n < 0) { buddy_free(phys, 0); return -ENODEV; }   /* unbound since the open */
 		break;
 	case SF_CPU_ONLINE:
 	case SF_CPU_POSSIBLE:
@@ -806,6 +812,34 @@ static int sysfs_block_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out
 	put_str(out->name, b->name); out->name[strlen(b->name)] = '\0';
 	return 0;
 }
+/* /sys/block/loopN/loop/: Linux's loop_attrs (drivers/block/loop.c), present
+ * only while a file is bound (loop_sysfs_init / loop_sysfs_exit) */
+static const char *loop_attr_names[SF_LOOP_N] = { "backing_file", "offset", "sizelimit",
+                                                  "autoclear", "partscan", "dio" };
+
+static int loop_dir_present(int d)
+{
+	char t[32];
+	return loop_attr(block_device_get(d), LOOP_ATTR_OFFSET, t, sizeof(t)) >= 0;
+}
+static vfs_inode_t *sysfs_loopdir_lookup(vfs_inode_t *dir, const char *name)
+{
+	sysfs_priv_t *pr = dir->priv;
+	int d = pr ? pr->dev : 0;
+	if (!loop_dir_present(d)) return NULL;
+	for (int i = 0; i < SF_LOOP_N; i++)
+		if (strcmp(name, loop_attr_names[i]) == 0) return sysfs_file(SF_LOOP0 + i, d);
+	return NULL;
+}
+static int sysfs_loopdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	sysfs_priv_t *pr = dir->priv;
+	if (idx >= SF_LOOP_N || !loop_dir_present(pr ? pr->dev : 0)) return -1;
+	out->ino = sys_ino_alloc(); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
+	put_str(out->name, loop_attr_names[idx]); out->name[strlen(loop_attr_names[idx])] = '\0';
+	return 0;
+}
+
 static vfs_inode_t *sysfs_blockdev_lookup(vfs_inode_t *dir, const char *name)
 {
 	sysfs_priv_t *pr = dir->priv;
@@ -815,6 +849,7 @@ static vfs_inode_t *sysfs_blockdev_lookup(vfs_inode_t *dir, const char *name)
 	if (strcmp(name, "ro") == 0) return sysfs_file(SF_BLK_RO, d);
 	if (strcmp(name, "ro_denied") == 0) return sysfs_file(SF_BLK_RO_DENIED, d);
 	if (strcmp(name, "id") == 0) return sysfs_file(SF_BLK_ID, d);
+	if (strcmp(name, "loop") == 0 && loop_dir_present(d)) return sysfs_dir(&sysfs_loopdir_iops, d);
 	if (zram_owns(block_device_get(d))) {    /* Linux's zram knobs; disksize is root's */
 		if (strcmp(name, "disksize") == 0) return sysfs_file_rw(SF_ZRAM_DISKSIZE, d);
 		if (strcmp(name, "mm_stat") == 0) return sysfs_file(SF_ZRAM_MMSTAT, d);
@@ -909,6 +944,7 @@ static vfs_iops_t sysfs_class_iops    = { .lookup = sysfs_class_lookup,    .read
 static vfs_iops_t sysfs_net_iops      = { .lookup = sysfs_net_lookup,      .readdir = sysfs_net_readdir      };
 static vfs_iops_t sysfs_netdev_iops   = { .lookup = sysfs_netdev_lookup,   .readdir = sysfs_netdev_readdir   };
 static vfs_iops_t sysfs_block_iops    = { .lookup = sysfs_block_lookup,    .readdir = sysfs_block_readdir    };
+static vfs_iops_t sysfs_loopdir_iops  = { .lookup = sysfs_loopdir_lookup,  .readdir = sysfs_loopdir_readdir  };
 static vfs_iops_t sysfs_blockdev_iops = { .lookup = sysfs_blockdev_lookup, .readdir = sysfs_blockdev_readdir };
 static vfs_iops_t sysfs_devices_iops  = { .lookup = sysfs_devices_lookup,  .readdir = sysfs_devices_readdir  };
 static vfs_iops_t sysfs_system_iops   = { .lookup = sysfs_system_lookup,   .readdir = sysfs_system_readdir   };

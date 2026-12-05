@@ -27,7 +27,8 @@ typedef struct block_device {
 
     /* Write protection. Every disk starts read-only unless ranix.disk.rw names it. */
     volatile int ro;
-    uint64_t     ro_denied;                   /* writes refused since boot */
+    volatile int ro_user;                     /* ro was set by BLKROSET on a writable disk: BLKROSET 0 may clear it */
+    uint64_t    ro_denied;                   /* writes refused since boot */
     struct block_device *parent;              /* the disk of a partition, else NULL */
     uint32_t     lba_size;                    /* device logical block, 0 meaning 512 */
     char         serial[48];                  /* drive serial, empty if unknown */
@@ -103,6 +104,9 @@ block_device_t *block_partition_add(block_device_t *parent, uint64_t start_lba,
 void loop_init(void);
 int  loop_owns(block_device_t *dev);
 int  loop_backing_file(block_device_t *dev, char *buf, size_t cap);   /* 0: not bound */
+enum { LOOP_ATTR_BACKING, LOOP_ATTR_OFFSET, LOOP_ATTR_SIZELIMIT, LOOP_ATTR_AUTOCLEAR,
+       LOOP_ATTR_PARTSCAN, LOOP_ATTR_DIO };
+int  loop_attr(block_device_t *dev, int which, char *buf, size_t cap);   /* length, -1: no such file */
 
 block_device_t *block_device_find(const char *name);
 block_device_t *block_device_find_part(const char *label);   /* by GPT label */

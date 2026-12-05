@@ -1903,6 +1903,8 @@ static long sys_execveat(int dirfd, const char *path, char * const argv[],
                          char * const envp[], int flags)
 {
 	char first = 0;
+	/* Linux do_execveat_common: other flag bits are EINVAL */
+	if (flags & ~(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW)) return -EINVAL;
 	if (path && get_user(first, path) != 0) return -EFAULT;
 	char *kp = kmalloc(PATH_MAX);
 	if (!kp) return -ENOMEM;
@@ -1917,6 +1919,11 @@ static long sys_execveat(int dirfd, const char *path, char * const argv[],
 	if (!path) { kfree(kp); return -EFAULT; }
 	int r = resolve_path(kp, dirfd, path);
 	if (r) { kfree(kp); return r; }
+	if (flags & AT_SYMLINK_NOFOLLOW) {
+		/* Linux do_open_execat: no LOOKUP_FOLLOW, so a final symlink is ELOOP */
+		vfs_stat_t ls;
+		if (vfs_lstat(kp, &ls) == 0 && S_ISLNK(ls.mode)) { kfree(kp); return -ELOOP; }
+	}
 	return do_execve(kp, argv, envp);
 }
 
@@ -2106,6 +2113,10 @@ static long exec_stage_try(exec_args_t *a, char **pre, int shebang_n,
 	if (user_argc < 0 || ucount_env < 0) { exec_args_free(a); return -EFAULT; }
 	int user_start = (user_skip && user_argc > 0) ? 1 : 0;
 	int argc = shebang_n + ((int)user_argc - user_start);
+	/* Linux >= 5.18 do_execveat_common: an empty argv gets "" as argv[0] so a
+	 * program never starts with argc == 0 (CVE-2021-4034 class) */
+	int empty_argv = (argc == 0);
+	if (empty_argv) argc = 1;
 	int envc = (int)ucount_env;
 
 	a->kargv = kmalloc((size_t)(argc + 1) * sizeof(char *));
@@ -2119,7 +2130,9 @@ static long exec_stage_try(exec_args_t *a, char **pre, int shebang_n,
 		 * and a sibling thread may change them under this second read. */
 		int at = koff;
 		long sr = -7;
-		if (i < shebang_n) {
+		if (empty_argv) {
+			if (koff + 1 <= cap) { kstrs[koff++] = 0; sr = 0; }
+		} else if (i < shebang_n) {
 			int n = strlen(pre[i]);
 			if (koff + n + 1 <= cap) {
 				memcpy(kstrs + koff, pre[i], (size_t)n + 1);

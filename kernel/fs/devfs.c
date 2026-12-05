@@ -61,6 +61,7 @@ static off_t mem_dev_seek(vfs_file_t *f, off_t off, int whence)
 }
 
 static vfs_fops_t null_fops = {
+	.no_poll = 1,
 	.read  = null_read,
 	.write = null_write,
 	.seek  = mem_dev_seek,
@@ -83,6 +84,7 @@ static ssize_t zero_read(vfs_file_t *f, void *buf, size_t len)
 }
 
 static vfs_fops_t zero_fops = {
+	.no_poll = 1,
 	.read  = zero_read,
 	.write = null_write,
 	.seek  = mem_dev_seek,
@@ -161,6 +163,7 @@ static ssize_t full_write(vfs_file_t *f, const void *buf, size_t len)
 }
 
 static vfs_fops_t full_fops = {
+	.no_poll = 1,
 	.read  = zero_read,
 	.write = full_write,
 	.seek  = mem_dev_seek,

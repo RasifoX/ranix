@@ -48,6 +48,7 @@
 #define LO_FLAGS_PARTSCAN   8
 #define LO_FLAGS_DIRECT_IO  16
 #define LO_SETTABLE         (LO_FLAGS_AUTOCLEAR | LO_FLAGS_PARTSCAN)
+#define LO_CLEARABLE        LO_FLAGS_AUTOCLEAR   /* partscan, once on, stays (Linux loop_set_status) */
 #define LO_NAME_SIZE        64
 
 struct loop_info64 {
@@ -156,6 +157,7 @@ static void loop_unbind(loop_t *lo)
 	lo->file_name[0] = '\0';
 	lo->bd.lba_size = 0;
 	lo->bd.ro = 0;
+	lo->bd.ro_user = 0;
 	mutex_unlock(&lo->bd.lock);
 	if (f) fput(f);
 }
@@ -180,6 +182,7 @@ static int loop_bind(loop_t *lo, int fd, uint32_t flags)
 	lo->file = f;
 	lo->flags = flags;
 	lo->bd.ro = (flags & LO_FLAGS_READ_ONLY) != 0;
+	lo->bd.ro_user = 0;
 	loop_set_size(lo);
 	mutex_unlock(&lo->bd.lock);
 	return 0;
@@ -207,7 +210,7 @@ static int info64_set(loop_t *lo, const struct loop_info64 *i)
 	mutex_lock(&lo->bd.lock);
 	lo->offset    = i->lo_offset;
 	lo->sizelimit = i->lo_sizelimit;
-	lo->flags     = (lo->flags & ~LO_SETTABLE) | (i->lo_flags & LO_SETTABLE);
+	lo->flags     = (lo->flags & ~LO_CLEARABLE) | (i->lo_flags & LO_SETTABLE);
 	memcpy(lo->file_name, i->lo_file_name, LO_NAME_SIZE);
 	lo->file_name[LO_NAME_SIZE - 1] = '\0';
 	loop_set_size(lo);
@@ -446,4 +449,44 @@ void loop_init(void)
 	for (int n = 0; n < LOOP_MIN_COUNT; n++) loop_add(n);
 	mutex_unlock(&loop_ctl);
 	devfs_register_device("loop-control", S_IFCHR | 0660, (dev_t)((10 << 8) | 237), &loopctl_fops);
+}
+
+/* One /sys/block/loopN/loop/ file, as Linux's loop_attr_show() (drivers/block/
+ * loop.c) prints it: the path, the two byte counts, or a 0/1 flag, newline
+ * ended. Linux makes the loop/ directory (loop_sysfs_init) only while a file is
+ * bound, so -1 means "no such file" (not a loop device, or unbound). */
+int loop_attr(block_device_t *bd, int which, char *buf, size_t cap)
+{
+	if (!loop_owns(bd) || cap < 32) return -1;
+	loop_t *lo = loop_of(bd);
+	int n = -1;
+	mutex_lock(&loop_ctl);
+	if (lo->file) {
+		uint64_t v = 0;
+		char t[20];
+		int k = 0;
+		switch (which) {
+		case LOOP_ATTR_BACKING: {
+			size_t l = strlen(lo->file->path);
+			if (l > cap - 2) l = cap - 2;
+			memcpy(buf, lo->file->path, l);
+			n = (int)l;
+			goto done;
+		}
+		case LOOP_ATTR_OFFSET:    v = lo->offset; break;
+		case LOOP_ATTR_SIZELIMIT: v = lo->sizelimit; break;
+		case LOOP_ATTR_AUTOCLEAR: v = (lo->flags & LO_FLAGS_AUTOCLEAR) != 0; break;
+		case LOOP_ATTR_PARTSCAN:  v = (lo->flags & LO_FLAGS_PARTSCAN) != 0; break;
+		case LOOP_ATTR_DIO:       v = (lo->flags & LO_FLAGS_DIRECT_IO) != 0; break;
+		default: goto out;
+		}
+		do { t[k++] = (char)('0' + v % 10); v /= 10; } while (v);
+		n = 0;
+		while (k) buf[n++] = t[--k];
+done:
+		buf[n++] = '\n';
+	}
+out:
+	mutex_unlock(&loop_ctl);
+	return n;
 }

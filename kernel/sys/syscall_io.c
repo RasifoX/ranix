@@ -25,6 +25,44 @@ static pid_t tty_fg_pgrp = 1;
 
 typedef struct { uint16_t ws_row, ws_col, ws_xpixel, ws_ypixel; } linux_winsize_t;
 
+/* FS_IOC_FIEMAP (<linux/fiemap.h>) */
+#define FS_IOC_FIEMAP    0xC020660BU
+#define FIEMAP_FLAG_SYNC 0x1
+#define FIEMAP_BATCH     1024   /* extents copied out per call */
+typedef struct { uint64_t start, length; uint32_t flags, mapped, count, reserved; } fiemap_hdr_t;
+typedef struct { uint64_t logical, physical, length, rsv64[2]; uint32_t flags, rsv[3]; } fiemap_ext_t;
+
+/* Linux ioctl_fiemap() + fiemap_prep() (fs/ioctl.c): the filesystem's runs of a
+ * file; with no room asked for (count 0) only how many there are. */
+static long ioctl_fiemap(vfs_file_t *f, void *ua)
+{
+	fiemap_hdr_t h;
+	if (copy_from_user(&h, ua, sizeof(h))) return -EFAULT;
+	if (!f->inode->fops->extents) return -EOPNOTSUPP;
+	if (h.length == 0) return -EINVAL;
+	if (h.flags & ~FIEMAP_FLAG_SYNC) return -EBADR;
+	uint32_t want = h.count < FIEMAP_BATCH ? h.count : FIEMAP_BATCH;
+	vfs_extent_t *ex = want ? kmalloc(want * sizeof(*ex)) : NULL;
+	if (want && !ex) return -ENOMEM;
+	if (h.flags & FIEMAP_FLAG_SYNC) vfs_fsync_inode(f->inode);
+	long total = f->inode->fops->extents(f, h.start, h.length, ex, want);
+	long r = total < 0 ? total : 0;
+	if (!r) {
+		uint32_t n = (uint32_t)total < want ? (uint32_t)total : want;
+		h.mapped = h.count ? n : (uint32_t)total;
+		for (uint32_t i = 0; i < n && !r; i++) {
+			fiemap_ext_t e;
+			memset(&e, 0, sizeof(e));
+			e.logical = ex[i].logical; e.physical = ex[i].physical;
+			e.length = ex[i].length;   e.flags = ex[i].flags;
+			if (copy_to_user((uint8_t *)ua + sizeof(h) + (size_t)i * sizeof(e), &e, sizeof(e))) r = -EFAULT;
+		}
+		if (!r && copy_to_user(ua, &h, sizeof(h))) r = -EFAULT;
+	}
+	kfree(ex);
+	return r;
+}
+
 static long sys_ioctl(int fd, uint32_t cmd, uint64_t arg)
 {
 	cmd = arch_ioctl_cmd(cmd);   /* the drivers know the generic numbers */
@@ -60,6 +98,10 @@ static long sys_ioctl(int fd, uint32_t cmd, uint64_t arg)
 			}
 			/* fall through */
 		default:
+			if (cmd == FS_IOC_FIEMAP && f->inode && f->inode->fops && f->inode->fops->extents) {
+				r = ioctl_fiemap(f, (void *)(uintptr_t)arg);
+				break;
+			}
 			r = (f->inode && f->inode->fops && f->inode->fops->ioctl)
 			  ? f->inode->fops->ioctl(f, cmd, arg)
 			  : -25; /* fd exists but has no ioctl (pipe, regular file…) */
@@ -584,7 +626,11 @@ static long sys_epoll_ctl(int epfd, int op, int fd, linux_epoll_event_t *uevent)
 		 * not watch it. Anonymous inodes (io_uring's) may say S_IFREG too. */
 		mode_t m = target->inode ? target->inode->mode : 0;
 		int pollable = target->inode && target->inode->fops && target->inode->fops->poll;
-		if ((S_ISREG(m) || S_ISDIR(m)) && !pollable && target->path[0] == '/') r = -EPERM;
+		/* Linux do_epoll_ctl: -EPERM unless file_can_poll(). memfd and the
+		 * null/zero/full devices have no poll method there either. */
+		if (target->inode && target->inode->memfd) r = -EPERM;
+		else if (!pollable && target->inode && target->inode->fops && target->inode->fops->no_poll) r = -EPERM;
+		else if ((S_ISREG(m) || S_ISDIR(m)) && !pollable && target->path[0] == '/') r = -EPERM;
 		else if (file_is_epoll(target)) r = epoll_check_nest(ep, (epoll_t *)target->inode->priv, 1);
 	}
 	if (!r) r = epoll_ctl_do(ep, op, fd, target, ev);
@@ -871,6 +917,8 @@ static int empty_path_attr(int d, const char *p, int flags, int chmod, mode_t m,
 static long sys_fchownat(int d, const char *p, uid_t u, gid_t g, int flags)
 {
 	long er;
+	/* Linux do_fchownat: unknown flag bits are EINVAL before anything else */
+	if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) return -EINVAL;
 	if (empty_path_attr(d, p, flags, 0, 0, u, g, &er)) return er;
 	PATHBUF(kp);
 	if (!kp) return -ENOMEM;

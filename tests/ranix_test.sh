@@ -42,6 +42,7 @@ check "c-remapfp"           "OK"                 "$(timeout 30 /bin/test_remapfp
 check "c-processvm"         "OK"                 "$(timeout 30 /bin/test_processvm 2>&1 | tail -1)"
 check "c-oldcalls"          "OK"                 "$(timeout 30 /bin/test_oldcalls 2>&1 | tail -1)"
 check "c-subreaper"         "OK"                 "$(timeout 30 /bin/test_subreaper 2>&1 | tail -1)"
+check "c-ltpsmall"          "OK"                 "$(timeout 60 /bin/test_ltpsmall 2>&1 | tail -1)"
 check "c-mountnotblk"       "OK"                 "$(timeout 30 /bin/test_mountnotblk 2>&1 | tail -1)"
 check "c-anonflags"         "OK"                 "$(timeout 30 /bin/test_anonflags 2>&1 | tail -1)"
 check "c-pidfdgetfd"        "OK"                 "$(timeout 30 /bin/test_pidfdgetfd 2>&1 | tail -1)"
