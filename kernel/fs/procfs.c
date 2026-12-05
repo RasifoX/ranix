@@ -7,6 +7,7 @@
 #include <kernel/smp.h>
 #include <kernel/fscred.h>
 #include <kernel/vfs.h>
+#include <kernel/eventfd.h>
 #include <kernel/sleep.h>
 #include <kernel/proc.h>
 #include <kernel/capabilities.h>
@@ -2256,7 +2257,7 @@ static int procfs_cat(char *b, const char *s)
 	return n;
 }
 
-static int procfs_fdinfo_format(int pid, int fd_n, char *b)
+static int procfs_fdinfo_format(int pid, int fd_n, char *b, size_t bsz)
 {
 	fd_table_t *fds = procfs_fds_get(pid);
 	if (!fds) return -1;
@@ -2273,6 +2274,7 @@ static int procfs_fdinfo_format(int pid, int fd_n, char *b)
 	n += procfs_cat(b + n, "\nmnt_id:\t0\nino:\t");
 	n += procfs_decimal(b + n, f->inode ? (uint64_t)f->inode->ino : 0);
 	b[n++] = '\n';
+	n += eventfd_fdinfo(f, b + n, bsz - (size_t)n);   /* 0 unless an eventfd */
 	fput(f);
 	return n;
 }
@@ -2281,8 +2283,8 @@ static ssize_t procfs_fdinfo_read(vfs_file_t *f, void *buf, size_t len)
 {
 	procfs_fdinfo_priv_t *pr = f->inode->priv;
 	if (!procfs_fds_visible(pr->pid)) return -EACCES;
-	char tmp[96];
-	int n = procfs_fdinfo_format(pr->pid, pr->fd_n, tmp);
+	char tmp[256];   /* generic lines (~80) plus an eventfd's three */
+	int n = procfs_fdinfo_format(pr->pid, pr->fd_n, tmp, sizeof(tmp));
 	if (n < 0) return -ENOENT;   /* closed since the lookup */
 	if (f->pos >= (off_t)n) return 0;
 	size_t avail = (size_t)(n - f->pos);

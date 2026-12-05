@@ -24,6 +24,9 @@ void eventfd_hook_del(vfs_file_t *f, eventfd_hook_t *h);
 
 /* 1 when f is an eventfd */
 int eventfd_is(vfs_file_t *f);
+/* Append the eventfd-* lines of /proc/<pid>/fdinfo to buf. Returns the bytes
+ * written, 0 when f is not an eventfd or sz is too small. */
+int eventfd_fdinfo(vfs_file_t *f, char *buf, size_t sz);
 /* Add n to the count, as write(2) would, waking readers. It never sleeps:
  * a count that would overflow stays where it is (the reader is far behind
  * anyway). Callable with interrupts off. */

@@ -11,11 +11,14 @@
 typedef struct {
     uint64_t   count;
     int        flags;
+    uint32_t   id;           /* stable number shown as fdinfo's eventfd-id */
     spinlock_t lock;
     wait_queue_t rd_wait;
     wait_queue_t wr_wait;
     eventfd_hook_t *hooks;   /* kernel listeners (eventfd_hook_add), under lock */
 } eventfd_t;
+
+static uint32_t eventfd_next_id;   /* last eventfd-id handed out */
 
 /* the count went up: kernel listeners first; one that takes it empties it.
  * Caller holds efd->lock. */
@@ -114,6 +117,45 @@ int eventfd_is(vfs_file_t *f)
     return f && f->inode && f->inode->fops == &eventfd_fops;
 }
 
+/* /proc/<pid>/fdinfo tail, as Linux's eventfd_show_fdinfo. Returns the bytes
+ * written (no NUL), 0 for a non-eventfd or when it does not fit. */
+int eventfd_fdinfo(vfs_file_t *f, char *buf, size_t sz)
+{
+    if (!eventfd_is(f)) return 0;
+    eventfd_t *efd = (eventfd_t *)f->inode->priv;
+    uint64_t fl = spin_lock_irq(&efd->lock);   /* count and flags as one snapshot */
+    uint64_t cnt = efd->count;
+    int sem = (efd->flags & EFD_SEMAPHORE) != 0;
+    spin_unlock_irq(&efd->lock, fl);
+
+    char num[24];
+    int nd = 0;
+    do { num[nd++] = "0123456789abcdef"[cnt & 15]; cnt >>= 4; } while (cnt);
+
+    char dec[12];
+    int dd = 0;
+    uint32_t id = efd->id;
+    do { dec[dd++] = (char)('0' + id % 10); id /= 10; } while (id);
+
+    static const char k1[] = "eventfd-count: ";
+    static const char k2[] = "\neventfd-id: ";
+    static const char k3[] = "\neventfd-semaphore: ";
+    size_t need = (sizeof(k1) - 1) + (nd < 16 ? 16 : (size_t)nd) + (sizeof(k2) - 1)
+                + (size_t)dd + (sizeof(k3) - 1) + 2;
+    if (need > sz) return 0;
+
+    size_t n = 0;
+    memcpy(buf + n, k1, sizeof(k1) - 1); n += sizeof(k1) - 1;
+    for (int i = nd; i < 16; i++) buf[n++] = ' ';   /* %16llx padding */
+    while (nd) buf[n++] = num[--nd];
+    memcpy(buf + n, k2, sizeof(k2) - 1); n += sizeof(k2) - 1;
+    while (dd) buf[n++] = dec[--dd];
+    memcpy(buf + n, k3, sizeof(k3) - 1); n += sizeof(k3) - 1;
+    buf[n++] = sem ? '1' : '0';
+    buf[n++] = '\n';
+    return (int)n;
+}
+
 void eventfd_signal_file(vfs_file_t *f, uint64_t n)
 {
     eventfd_t *efd = (eventfd_t *)f->inode->priv;
@@ -153,6 +195,7 @@ static long sys_eventfd2(unsigned int initval, int flags)
     if (!efd) return -ENOMEM;
     efd->count = initval;
     efd->flags = flags;
+    efd->id    = __atomic_add_fetch(&eventfd_next_id, 1, __ATOMIC_RELAXED);
     efd->hooks = NULL;
     efd->lock  = (spinlock_t)SPINLOCK_INIT;
     wait_queue_init(&efd->rd_wait);
