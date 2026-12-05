@@ -11,6 +11,7 @@
 #include <kernel/ksyms.h>
 #include <kernel/proc.h>
 #include <kernel/pstore.h>
+#include <kernel/net/netconsole.h>
 #include <kernel/tty/fb_tty.h>
 #include <kernel/tty/splash.h>
 #include <kernel/watchdog.h>
@@ -160,6 +161,7 @@ static void _emit(char c)
     if (log_len < LOG_BUF_SIZE) log_len++;
     log_total++;
     pstore_putc(c);
+    netconsole_putc(c, kprintf_unlocked);
 }
 
 static int suppress_ts = 0;   /* panic banner: no [   S.UUUUUU] prefix */
@@ -552,6 +554,7 @@ void panic_report(const char *msg, arch_context_t *ctx)
         kprintf("\n  state frozen -- please power-cycle the machine.   [ end of panic ]\n");
     if (fb_ready)
         fb_tty_flush();
+    netconsole_flush(1);
     panic_reset_finish();
     for (;;)
         arch_halt();

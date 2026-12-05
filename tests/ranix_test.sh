@@ -413,6 +413,7 @@ check "resolv-conf"       "1"  "$(grep -c nameserver /etc/resolv.conf 2>/dev/nul
 check "proc-mountinfo"    "1"  "$(grep -c ' /proc rw[^ ]* - proc proc rw$' /proc/self/mountinfo 2>/dev/null)"
 check "c-mountinfo"       "OK" "$(timeout 30 /bin/test_mountinfo 2>&1 | tail -1)"
 check "proc-uptime"       "1"  "$([ -f /proc/uptime ] && echo 1)"
+check "c-sysrq"           "OK" "$(timeout 30 /bin/test_sysrq 2>&1 | tail -1)"
 # busybox top in batch mode walks /proc/[pid]/stat + /proc/meminfo — exercises
 # the procfs process table end to end (a real "monitoring works" check).
 check "top-batch"         "1"  "$(top -bn1 2>/dev/null | grep -c '^ *PID')"

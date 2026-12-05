@@ -102,6 +102,11 @@ typedef struct netdev {
     int       (*tx)(struct netdev *, skb_t *);
     void      (*poll)(struct netdev *);   /* hardware poll, set by driver */
     int       (*link_check)(struct netdev *); /* 1=carrier up, 0=down; NULL=always up */
+    /* One whole frame onto the wire now, polled, for netconsole: no allocation,
+     * no sleep, no logging, callable with interrupts off. The driver's lock is
+     * only tried (busy: -1, the frame dropped); force (a panic) skips it.
+     * NULL: the driver cannot. */
+    int       (*poll_xmit)(struct netdev *, const void *frame, uint32_t len, int force);
     int         link_up;                  /* current carrier state (link watcher) */
     int         admin_down;               /* root set it down (`ip link set X down`) */
     uint64_t    renew_tick;               /* when to renew the DHCP lease, 0 = none */

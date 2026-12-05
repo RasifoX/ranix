@@ -604,17 +604,11 @@ static void rtl_abort(rtl_t *r)
 
 /* ── netdev operations ───────────────────────────────────── */
 
-static int rtl_tx(netdev_t *dev, skb_t *skb)
+/* The frame into the next TX slot and the chip told. Caller holds tx_lock (or
+ * is a panic). 1: the ring stayed full, nothing sent; quiet callers (netconsole)
+ * must not log from here, the log is what calls them. */
+static int rtl_tx_fill(rtl_t *r, const void *frame, uint32_t len, int quiet)
 {
-    rtl_t *r = (rtl_t *)dev->priv;
-    uint32_t len = skb->len;
-
-    if (r->dead || len == 0 || len > TX_MAX_FRAME) {
-        skb_free(skb);
-        return -1;
-    }
-
-    uint64_t f = spin_lock_irq(&r->tx_lock);
     uint32_t i = r->tx_cur;
     rtl_desc_t *d = &r->tx_ring[i];
 
@@ -624,18 +618,16 @@ static int rtl_tx(netdev_t *dev, skb_t *skb)
             for (int t = 0; t < TX_SLOT_TRIES && (d->opts1 & DESC_OWN); t++)
                 rtl_udelay(1);
         if (d->opts1 & DESC_OWN) {
-            if (!r->tx_stalled)
+            if (!r->tx_stalled && !quiet)
                 kprintf(KERN_WARN "rtl8168: tx ring full, dropping until it drains\n");
             r->tx_stalled = 1;
-            spin_unlock_irq(&r->tx_lock, f);
-            skb_free(skb);
-            return -1;
+            return 1;
         }
     }
     r->tx_stalled = 0;
 
     uint8_t *buf = r->tx_buf_mem.virt + (size_t)i * BUF_SIZE;
-    memcpy(buf, skb->data, len);
+    memcpy(buf, frame, len);
     if (len < ETH_MIN_FRAME) {
         memset(buf + len, 0, ETH_MIN_FRAME - len);  /* no stale frame on the wire */
         len = ETH_MIN_FRAME;
@@ -649,10 +641,38 @@ static int rtl_tx(netdev_t *dev, skb_t *skb)
     wr8(r, REG_TPPOLL, TPPOLL_NPQ);
 
     r->tx_cur = (i + 1) % TX_COUNT;
-    spin_unlock_irq(&r->tx_lock, f);
-
-    skb_free(skb);
     return 0;
+}
+
+static int rtl_tx(netdev_t *dev, skb_t *skb)
+{
+    rtl_t *r = (rtl_t *)dev->priv;
+    uint32_t len = skb->len;
+
+    if (r->dead || len == 0 || len > TX_MAX_FRAME) {
+        skb_free(skb);
+        return -1;
+    }
+
+    uint64_t f = spin_lock_irq(&r->tx_lock);
+    int full = rtl_tx_fill(r, skb->data, len, 0);
+    spin_unlock_irq(&r->tx_lock, f);
+    skb_free(skb);
+    return full ? -1 : 0;
+}
+
+/* netconsole's send (netdev_t.poll_xmit): the lock tried, never waited for;
+ * a panic (force) does without it */
+static int rtl_poll_xmit(netdev_t *dev, const void *frame, uint32_t len, int force)
+{
+    rtl_t *r = (rtl_t *)dev->priv;
+    if (!r || r->dead || len == 0 || len > TX_MAX_FRAME) return -1;
+    if (force) return rtl_tx_fill(r, frame, len, 1) ? -1 : 0;
+    uint64_t f;
+    if (!spin_trylock_irq(&r->tx_lock, &f)) return -1;
+    int full = rtl_tx_fill(r, frame, len, 1);
+    spin_unlock_irq(&r->tx_lock, f);
+    return full ? -1 : 0;
 }
 
 static void rtl_rx_frame(netdev_t *dev, rtl_t *r, uint32_t i, uint32_t st)
@@ -1028,6 +1048,7 @@ void rtl8168_init(void)
     memcpy(dev->name, "eth0", 5);
     dev->ip         = 0;    /* DHCP/SLAAC through the net_link watcher */
     dev->tx         = rtl_tx;
+    dev->poll_xmit  = rtl_poll_xmit;
     dev->poll       = rtl_poll;
     dev->link_check = rtl_link_check;
     dev->priv       = r;

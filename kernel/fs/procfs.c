@@ -24,6 +24,7 @@
 #include <kernel/sync.h>
 #include <kernel/net/socket.h>
 #include <kernel/net/net.h>
+#include <kernel/net/netconsole.h>
 #include <kernel/net/ipv6.h>
 #include <kernel/net/route.h>
 #include <kernel/block.h>
@@ -864,6 +865,8 @@ static int fill_proc_limits(char *buf, size_t sz, int pid);
 #define PROC_F_ASESS_DENIED       92
 #define PROC_F_HWDIAG             93
 #define PROC_F_SYS_RANIX_DEADLINE 94
+#define PROC_F_SYS_RANIX_NETCON  160   /* /proc/sys/kernel/ranix_netconsole */
+#define PROC_F_SYSRQ             161   /* /proc/sysrq-trigger */
 #define PROC_F_SYS_TAINTED        95
 #define PROC_F_SYS_RANIX_SPLASH   100
 #define PROC_F_PRESSURE           101  /* 101..103: /proc/pressure/{cpu,memory,io} */
@@ -984,6 +987,7 @@ static const struct {
 	{ "interrupts", PROC_F_INTERRUPTS },
 	{ "hwdiag",   PROC_F_HWDIAG   },
 	{ "kvm_exits", PROC_F_KVM_EXITS },
+	{ "sysrq-trigger", PROC_F_SYSRQ },   /* write-only, root */
 };
 #define ROOT_FILES_N ((int)(sizeof(root_files) / sizeof(root_files[0])))
 
@@ -1189,6 +1193,7 @@ static int fill_sysctl(char *tmp, size_t sz, int type)
 	case PROC_F_SYS_CORE_PATTERN: { pb_t b = {tmp,sz}; pb_str(&b,core_pattern); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_KPTR_RESTRICT:  { pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)kptr_restrict);  pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_RANIX_SPLASH: n = splash_ctl_read(tmp, sz); break;
+	case PROC_F_SYS_RANIX_NETCON: n = netconsole_show(tmp, (int)sz); break;
 	case PROC_F_SYS_RANIX_DEADLINE: { pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)(wdog_deadline_left ? wdog_deadline_left() : 0)); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_IPC_FIRST ... PROC_F_SYSVIPC_MSG:
 		n = fill_sysvipc_file(type, tmp, sz); break;
@@ -1659,6 +1664,58 @@ static ssize_t next_id_write(int type, const void *buf, size_t len)
 	return r ? r : (ssize_t)len;
 }
 
+/* /proc/sysrq-trigger, as Linux's (root, whatever kernel.sysrq says): 'c'
+ * crashes the kernel on purpose ("sysrq triggered crash"), which is how a
+ * crash path (netconsole, pstore, panic=N) is tried on a running machine.
+ * The other keys are not kept: said and ignored, as Linux does with unknown ones. */
+static ssize_t sysrq_write(const void *buf, size_t len)
+{
+	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
+	char k;
+	if (len == 0) return 0;
+	if (copy_fop_from_user(&k, buf, 1) != 0) return -EFAULT;
+	if (k == 'c') {
+		kprintf(KERN_ERR "sysrq: Trigger a crash\n");
+		kpanic("sysrq triggered crash");
+	}
+	kprintf(KERN_INFO "sysrq: key '%c' is not handled here (only c)\n", k);
+	return (ssize_t)len;
+}
+
+/* ranix_netconsole: the ranix.netconsole= text, or "off" (root) */
+static ssize_t sysctl_netcon_write(const void *buf, size_t len)
+{
+	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
+	char tmp[128];
+	if (len == 0 || len >= sizeof(tmp)) return -EINVAL;
+	if (copy_fop_from_user(tmp, buf, len) != 0) return -EFAULT;
+	size_t n = len;
+	if (tmp[n - 1] == '\n') n--;
+	tmp[n] = '\0';
+	int r = netconsole_configure(tmp);
+	return r ? r : (ssize_t)len;
+}
+
+/* ranix_deadline: seconds (root) */
+static ssize_t sysctl_deadline_write(const void *buf, size_t len)
+{
+	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
+	char tmp[16];
+	if (len == 0 || len >= sizeof(tmp)) return -EINVAL;
+	if (copy_fop_from_user(tmp, buf, len) != 0) return -EFAULT;
+	size_t n = len;
+	if (tmp[n-1] == '\n') n--;
+	if (n == 0 || n > 9) return -EINVAL;
+	unsigned v = 0;
+	for (size_t i = 0; i < n; i++) {
+		if (tmp[i] < '0' || tmp[i] > '9') return -EINVAL;
+		v = v * 10 + (unsigned)(tmp[i] - '0');
+	}
+	if (!wdog_deadline_set) return -ENOSYS;   /* no deadline on this arch */
+	int r = wdog_deadline_set(v);
+	return r ? r : (ssize_t)len;
+}
+
 static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 {
 	procfs_inode_priv_t *pr = f->inode->priv;
@@ -1705,23 +1762,9 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 		long r = splash_ctl_write(tmp, len);
 		return r ? (ssize_t)r : (ssize_t)len;
 	}
-	if (pr->type == PROC_F_SYS_RANIX_DEADLINE) {
-		if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
-		char tmp[16];
-		if (len == 0 || len >= sizeof(tmp)) return -EINVAL;
-		if (copy_fop_from_user(tmp, buf, len) != 0) return -EFAULT;
-		size_t n = len;
-		if (tmp[n-1] == '\n') n--;
-		if (n == 0 || n > 9) return -EINVAL;
-		unsigned v = 0;
-		for (size_t i = 0; i < n; i++) {
-			if (tmp[i] < '0' || tmp[i] > '9') return -EINVAL;
-			v = v * 10 + (unsigned)(tmp[i] - '0');
-		}
-		if (!wdog_deadline_set) return -ENOSYS;   /* no deadline on this arch */
-		int r = wdog_deadline_set(v);
-		return r ? r : (ssize_t)len;
-	}
+	if (pr->type == PROC_F_SYS_RANIX_NETCON) return sysctl_netcon_write(buf, len);
+	if (pr->type == PROC_F_SYSRQ) return sysrq_write(buf, len);
+	if (pr->type == PROC_F_SYS_RANIX_DEADLINE) return sysctl_deadline_write(buf, len);
 	if (pr->type == PROC_F_SYS_DROP_CACHES || pr->type == PROC_F_SYS_MIN_FREE ||
 	    pr->type == PROC_F_SYS_NR_HUGEPAGES) return vm_sysctl_write(pr->type, buf, len);
 	if (pr->type == PROC_F_SYS_SWAPPINESS) return sysctl_write_root_int(buf, len, 200, &vm_swappiness);
@@ -2082,7 +2125,8 @@ static vfs_inode_t *procfs_inode_file(int pid, int type)
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
 	in->ino     = proc_file_ino(pid, type);
-	in->mode    = S_IFREG | (type == PROC_F_P_OOMADJ || type == PROC_F_P_COREFILTER ? 0644 : 0444);
+	in->mode    = S_IFREG | (type == PROC_F_P_OOMADJ || type == PROC_F_P_COREFILTER ? 0644 :
+	                         type == PROC_F_SYSRQ ? 0200 : 0444);
 	in->nlink   = 1;
 	in->refcount= 1;
 	in->fops    = (type == PROC_F_MOUNTS || type == PROC_F_P_MOUNTINFO) ? &procfs_mounts_fops : &procfs_fops;
@@ -3952,6 +3996,7 @@ static procfs_sysfile_t sys_kernel_files[] = {
 	{ "kptr_restrict",  PROC_F_SYS_KPTR_RESTRICT  },
 	{ "dmesg_restrict", PROC_F_SYS_DMESG_RESTRICT },
 	{ "ranix_deadline", PROC_F_SYS_RANIX_DEADLINE },
+	{ "ranix_netconsole", PROC_F_SYS_RANIX_NETCON },   /* the log as UDP (kernel/net/netconsole.c) */
 	{ "ranix_splash",   PROC_F_SYS_RANIX_SPLASH },   /* the boot screen (kernel/tty/splash.c) */
 	{ "tainted",        PROC_F_SYS_TAINTED },   /* nothing taints this kernel: always 0 */
 	{ "shmmax",         PROC_F_SYS_IPC_FIRST + 0 },   /* SysV IPC limits, writable as Linux's */
@@ -4034,6 +4079,7 @@ static vfs_inode_t *procfs_sysfile_inode(int type)
 	           type == PROC_F_SYS_LEASE_BREAK ||
 	           type == PROC_F_SYS_NR_OPEN ||
 	           type == PROC_F_SYS_RANIX_DEADLINE ||
+	           type == PROC_F_SYS_RANIX_NETCON ||
 	           type == PROC_F_SYS_RANIX_SPLASH ||
 	           type == PROC_F_SYS_SHM_NEXT_ID || type == PROC_F_SYS_MSG_NEXT_ID ||
 	           (type >= PROC_F_SYS_IPC_FIRST && type <= PROC_F_SYS_IPC_FIRST + 5)))   /* shm{max,mni,all}, msg{max,mnb,mni} */
@@ -4658,7 +4704,7 @@ static int procfs_root_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out
 	/* static files first */
 	if (idx < ROOT_FILES_N) {
 		out->ino      = proc_file_ino(-1, root_files[idx].type);
-		out->mode     = S_IFREG | 0444;
+		out->mode     = S_IFREG | (root_files[idx].type == PROC_F_SYSRQ ? 0200 : 0444);
 		out->next_off = idx + 1;
 		const char *n = root_files[idx].name;
 		int nlen = 0; while (n[nlen]) nlen++;

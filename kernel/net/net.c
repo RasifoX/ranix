@@ -4,6 +4,7 @@
  */
 #include <kernel/board.h>
 #include <kernel/net/net.h>
+#include <kernel/net/netconsole.h>
 #include <kernel/net/arp.h>
 #include <kernel/net/socket.h>
 #include <kernel/net/eth.h>
@@ -224,6 +225,7 @@ void net_register(netdev_t *dev)
     devs[ndevs++] = dev;
     spin_unlock_irq(&devs_lock, df);
     route4_sync_dev(dev);   /* a driver's static address is routed at once */
+    netconsole_attach(dev);
     kprintf(KERN_INFO "net: registered %s ip=%u.%u.%u.%u mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
         dev->name,
         (dev->ip >> 24) & 0xff, (dev->ip >> 16) & 0xff,
