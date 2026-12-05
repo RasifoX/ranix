@@ -216,7 +216,21 @@ static ssize_t ovl_write(vfs_file_t *f, const void *buf, size_t len)
 	return r;
 }
 
-static vfs_fops_t ovl_fops = { .open = ovl_open, .close = ovl_close, .read = ovl_read, .write = ovl_write };
+/* as Linux's ovl_fallocate: the file is copied up and the layer below it does
+ * the allocating (or says it cannot) */
+static int ovl_fallocate(vfs_inode_t *inode, int mode, uint64_t off, uint64_t len)
+{
+	ovl_inode_t *oi = inode->priv;
+	if (!oi->upper && copy_up_file(oi) != 0) return -ENOSPC;
+	vfs_inode_t *real = oi->upper;
+	if (!real || !real->fops || !real->fops->fallocate) return -EOPNOTSUPP;
+	int r = real->fops->fallocate(real, mode, off, len);
+	if (r == 0) inode->size = real->size;
+	return r;
+}
+
+static vfs_fops_t ovl_fops = { .open = ovl_open, .close = ovl_close, .read = ovl_read, .write = ovl_write,
+                               .fallocate = ovl_fallocate };
 static vfs_fops_t ovl_dir_fops = { 0 };
 
 /* ── inode ops ───────────────────────────────────────────── */

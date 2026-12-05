@@ -192,7 +192,26 @@ static int hugetlbfs_mmap_extend(vfs_file_t *f, uint64_t end)
 	return 0;
 }
 
+/* fallocate: the huge pages come out of the pool when the file grows, so a pool
+ * that runs dry is ENOSPC and the file goes back to its size (file_resize keeps
+ * the blocks it got). KEEP_SIZE would put pages past the size, which this file
+ * layout cannot hold: EOPNOTSUPP. */
+static int hugetlbfs_fallocate(vfs_inode_t *inode, int mode, uint64_t off, uint64_t len)
+{
+	hugetlbfs_file_t *hf = inode->priv;
+	if (!hf) return -EINVAL;
+	if (mode) return -EOPNOTSUPP;
+	if (off + len < off) return -EFBIG;
+	if (off + len <= hf->size) return 0;
+	uint64_t old = hf->size;
+	int r = file_resize(hf, off + len);
+	if (r != 0) { file_resize(hf, old); return r; }
+	inode->size = hf->size;
+	return 0;
+}
+
 static vfs_fops_t hugetlbfs_fops = {
+	.fallocate = hugetlbfs_fallocate,
 	.read  = hugetlbfs_read,
 	.write = hugetlbfs_write,
 	.mmap_page = hugetlbfs_mmap_page,   /* RAM, mapped write-back as the direct map has it */
@@ -291,7 +310,7 @@ static void hugetlbfs_evict(vfs_inode_t *in)
 static int hugetlbfs_unlink(vfs_inode_t *dir, const char *name)
 {
 	hugetlbfs_dir_t *hd = dir->priv;
-	if (!hd) return -1;
+	if (!hd) return -ENOENT;
 	hugetlbfs_entry_t **pp = &hd->entries;
 	while (*pp) {
 		if (strcmp((*pp)->name, name) == 0) {

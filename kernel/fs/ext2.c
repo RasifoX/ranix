@@ -1474,6 +1474,7 @@ static void vn_fill(ext2_fs_t *fs, const ext2_inode_t *raw, vfs_inode_t *vi)
 	vi->gid   = ino_gid(raw);
 	vi->size  = ino_size(raw);
 	vi->nlink = raw->i_links_count;
+	vi->i_flags = vfs_iflags_from_fl(raw->i_flags);   /* Linux ext4_set_inode_flags */
 	vi->atime = raw->i_atime;
 	vi->mtime = raw->i_mtime;
 	vi->ctime = raw->i_ctime;
@@ -1580,112 +1581,80 @@ static void ino_stamp(ext2_fs_t *fs, ext2_inode_t *in, vfs_inode_t *vi, int mtim
 	}
 }
 
-/* ── inode flags (chattr): FS_IOC_GETFLAGS/SETFLAGS, immutable, append-only ──
- * The flags live in i_flags on disk. IMMUTABLE and APPEND are enforced where
- * Linux's VFS does (may_open, may_delete, may_create, setattr, xattr_permission,
- * generic_write_checks, do_truncate). */
-#define EXT4_IMMUTABLE_FL   0x00000010
-#define EXT4_APPEND_FL      0x00000020
+/* ── inode flags (chattr) ──
+ * The flags live in i_flags on disk. The VFS enforces IMMUTABLE and APPEND from
+ * vfs_inode.i_flags (set in vn_fill, as Linux ext4_set_inode_flags) and answers
+ * the ioctls (kernel/fileattr.c); this is only their storage, as Linux's
+ * ext4_fileattr_get and ext4_fileattr_set. */
 #define EXT4_DIRSYNC_FL     0x00010000
-#define EXT4_NODUMP_FL      0x00000040
-#define EXT4_NOATIME_FL     0x00000080
 #define EXT4_FL_USER_VISIBLE     0x705BDFFFu   /* Linux 6.1 fs/ext4/ext4.h */
 #define EXT4_FL_USER_MODIFIABLE  0x604BC0FFu
-
-static int ino_immutable(const ext2_inode_priv_t *p) { return (p->raw.i_flags & EXT4_IMMUTABLE_FL) != 0; }
-static int ino_append(const ext2_inode_priv_t *p)    { return (p->raw.i_flags & EXT4_APPEND_FL) != 0; }
-static int ino_frozen(const ext2_inode_priv_t *p)    { return (p->raw.i_flags & (EXT4_IMMUTABLE_FL | EXT4_APPEND_FL)) != 0; }
-
-/* Linux may_delete: neither the directory nor the victim immutable or append-only */
-static int may_delete_ino(const ext2_inode_priv_t *dir, const ext2_inode_priv_t *victim)
-{
-	return ino_frozen(dir) || (victim && ino_frozen(victim)) ? -EPERM : 0;
-}
-
-/* Linux may_create (inode_permission MAY_WRITE): an immutable directory takes no names */
-static int may_create_ino(const ext2_inode_priv_t *dir) { return ino_immutable(dir) ? -EPERM : 0; }
 
 /* Linux ext4_mask_flags */
 static uint32_t ext4_mask_flags(mode_t mode, uint32_t flags)
 {
 	if (S_ISDIR(mode)) return flags;
 	if (S_ISREG(mode)) return flags & ~(uint32_t)EXT4_DIRSYNC_FL;
-	return flags & (EXT4_NODUMP_FL | EXT4_NOATIME_FL);
+	return flags & (FS_NODUMP_FL | FS_NOATIME_FL);
 }
 
-/* Linux ext4_fileattr_set + ext4_ioctl_setflags (fileattr_set_prepare: owner or
- * CAP_FOWNER, and IMMUTABLE/APPEND only with CAP_LINUX_IMMUTABLE) */
-static int ext2_set_flags(vfs_file_t *f, uint32_t flags)
+static int ext2_fileattr_get(vfs_inode_t *vi, vfs_fileattr_t *fa)
 {
-	vfs_inode_t *vi = f->inode;
+	ext2_inode_priv_t *p = vi->priv;
+	fa->flags = p->raw.i_flags & EXT4_FL_USER_VISIBLE;
+	fa->mask = EXT4_FL_USER_VISIBLE;
+	return 0;
+}
+
+/* Linux may_delete's victim flags, read from the disk inode under fs->lock. No
+ * vfs_inode is made and nothing is added to the inode cache: a lookup per unlink
+ * did both, and the suite's c-dentrydup-ext2 left a gigabyte held. */
+static uint32_t dir_find(ext2_fs_t *fs, ext2_inode_t *dir, const char *name, uint8_t *ftype);
+
+static int ext2_may_delete(vfs_inode_t *dir, const char *name)
+{
+	ext2_inode_priv_t *dpriv = dir->priv;
+	ext2_fs_t *fs = dpriv->fs;
+	int r = 0;
+	mutex_lock(&fs->lock);
+	uint32_t ino = dpriv->dead ? 0 : dir_find(fs, &dpriv->raw, name, NULL);
+	if (ino) {
+		/* the cached copy if there is one; else the disk inode, read without
+		 * caching it (iget keeps every inode it loads until it is deleted) */
+		uint32_t fl = 0;
+		ext2_inode_priv_t *p = fs->ihash[ino % EXT2_IHASH_SIZE];
+		while (p && p->ino != ino) p = p->hnext;
+		if (p) fl = p->raw.i_flags;
+		else {
+			ext2_inode_t *raw = kmalloc(sizeof(*raw));
+			if (raw && read_inode(fs, ino, raw) == 0) fl = raw->i_flags;
+			kfree(raw);
+		}
+		if (vfs_iflags_from_fl(fl) & (S_IMMUTABLE | S_APPEND)) r = -EPERM;
+	}
+	mutex_unlock(&fs->lock);
+	return r;
+}
+
+static int ext2_fileattr_set(vfs_inode_t *vi, const vfs_fileattr_t *fa)
+{
 	ext2_inode_priv_t *p = vi->priv;
 	ext2_fs_t *fs = p->fs;
-	if (!fs_owner_or_capable(vi->uid, vi->gid)) return -EPERM;
-	if (flags & ~EXT4_FL_USER_VISIBLE) return -EOPNOTSUPP;
-	if (fs->rdonly || (f->mnt_flags & MS_RDONLY)) return -EROFS;
-	flags = ext4_mask_flags(vi->mode, flags);
+	if (fs->rdonly) return -EROFS;
+	uint32_t flags = ext4_mask_flags(vi->mode, fa->flags);
 	mutex_lock(&fs->lock);
 	int r = 0;
 	uint32_t old = p->raw.i_flags;
 	uint32_t keep = old & ~EXT4_FL_USER_MODIFIABLE;
 	keep |= old & EXT4_EXTENTS_FL;   /* the block map's format is not the user's to flip */
 	if (p->dead) r = -ENOENT;
-	else if (((flags ^ old) & (EXT4_APPEND_FL | EXT4_IMMUTABLE_FL)) &&
-	         !capable_task(task_current(), CAP_LINUX_IMMUTABLE)) r = -EPERM;
 	else {
 		p->raw.i_flags = keep | (flags & EXT4_FL_USER_MODIFIABLE & ~(uint32_t)EXT4_EXTENTS_FL);
 		ino_stamp(fs, &p->raw, vi, 0);
-		r = ino_write(fs, p) ? -EIO : 0;
+		r = ino_write(fs, p) ? -EIO : 0;   /* also refreshes every copy's i_flags */
 	}
 	mutex_unlock(&fs->lock);
 	return r;
-}
-
-/* struct fsxattr's xflags (FS_XFLAG_*) for the flags the inode has, and back */
-static const struct { uint32_t xf, fl; } xflag_map[] = {
-	{ 0x08, EXT4_IMMUTABLE_FL }, { 0x10, EXT4_APPEND_FL }, { 0x20, 0x8 /* SYNC */ },
-	{ 0x40, EXT4_NOATIME_FL }, { 0x80, EXT4_NODUMP_FL }, { 0x200, 0x20000000 /* PROJINHERIT */ },
-};
-
-static int ext2_fsxattr(vfs_file_t *f, uint64_t arg, int set)
-{
-	ext2_inode_priv_t *p = f->inode->priv;
-	uint32_t fsx[7] = {0};   /* xflags, extsize, nextents, projid, cowextsize, pad[8] */
-	uint32_t fl = p->raw.i_flags;
-	if (!set) {
-		for (unsigned i = 0; i < sizeof xflag_map / sizeof xflag_map[0]; i++)
-			if (fl & xflag_map[i].fl) fsx[0] |= xflag_map[i].xf;
-		return copy_to_user((void *)(uintptr_t)arg, fsx, sizeof fsx) ? -EFAULT : 0;
-	}
-	if (copy_from_user(fsx, (void *)(uintptr_t)arg, sizeof fsx)) return -EFAULT;
-	uint32_t known = 0, nf = fl;
-	for (unsigned i = 0; i < sizeof xflag_map / sizeof xflag_map[0]; i++) {
-		known |= xflag_map[i].xf;
-		nf = (fsx[0] & xflag_map[i].xf) ? nf | xflag_map[i].fl : nf & ~xflag_map[i].fl;
-	}
-	if ((fsx[0] & ~known) || fsx[1] || fsx[3] || fsx[4]) return -EOPNOTSUPP;
-	return ext2_set_flags(f, nf);
-}
-
-/* FS_IOC_GETFLAGS/SETFLAGS (and the 32-bit numbers: the argument is an int
- * either way, as in Linux ext4_ioctl) and FS_IOC_FSGETXATTR/FSSETXATTR */
-static int ext2_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
-{
-	ext2_inode_priv_t *p = f->inode->priv;
-	switch (cmd) {
-	case 0x80086601: case 0x80046601: {   /* GETFLAGS */
-		int v = (int)(p->raw.i_flags & EXT4_FL_USER_VISIBLE);
-		return copy_to_user((void *)(uintptr_t)arg, &v, sizeof v) ? -EFAULT : 0;
-	}
-	case 0x40086602: case 0x40046602: {   /* SETFLAGS */
-		int v;
-		if (copy_from_user(&v, (void *)(uintptr_t)arg, sizeof v)) return -EFAULT;
-		return ext2_set_flags(f, (uint32_t)v);
-	}
-	case 0x801C581F: return ext2_fsxattr(f, arg, 0);
-	case 0x401C5820: return ext2_fsxattr(f, arg, 1);
-	default: return -ENOTTY;
-	}
 }
 
 /* ── ext2 fops: read ─────────────────────────────────────────── */
@@ -2396,7 +2365,6 @@ static ssize_t ext2_write(vfs_file_t *f, const void *buf, size_t len)
 	ext2_inode_priv_t *priv = f->inode->priv;
 	ext2_fs_t  *fs  = priv->fs;
 	ext2_inode_t *in = &priv->raw;
-	if (ino_immutable(priv)) return -EPERM;   /* Linux generic_write_checks */
 	if (in->i_flags & EXT4_EXTENTS_FL) return -1;
 
 	const uint8_t *src = buf;
@@ -3166,10 +3134,6 @@ static int ext2_open(vfs_inode_t *vi, vfs_file_t *f, int flags)
 	ext2_inode_priv_t *priv = vi->priv;
 	ext2_fs_t *fs = priv->fs;
 	int r = 0;
-	/* Linux may_open: immutable takes no write or truncate; append-only takes
-	 * writes only with O_APPEND and no truncate */
-	if (((flags & 3) || (flags & O_TRUNC)) && ino_immutable(priv)) return -EPERM;
-	if (ino_append(priv) && (((flags & 3) && !(flags & O_APPEND)) || (flags & O_TRUNC))) return -EPERM;
 	if (ext2_hold(fs)) return -ENOENT;   /* unmounted since the walk found it */
 	mutex_lock(&fs->lock);
 	if (priv->dead) {               /* freed since the walk found it */
@@ -3225,7 +3189,6 @@ static int ext2_truncate(vfs_inode_t *vi, off_t len)
 	ext2_inode_priv_t *priv = vi->priv;
 	ext2_fs_t *fs = priv->fs;
 	if (len < 0) return -EINVAL;
-	if (ino_frozen(priv)) return -EPERM;   /* Linux do_truncate / do_sys_ftruncate */
 	mutex_lock(&fs->lock);
 	int r = priv->dead ? -ENOENT : do_truncate(fs, priv, vi, (uint64_t)len);
 	mutex_unlock(&fs->lock);
@@ -3342,7 +3305,6 @@ static int ext2_create(vfs_inode_t *dir, const char *name, mode_t mode)
 	mutex_lock(&fs->lock);
 	if (dpriv->dead) { r = -ENOENT; goto out; }   /* a removed directory takes no names */
 	if (dir_find(fs, &dpriv->raw, name, NULL)) { r = -17; goto out; }
-	if ((r = may_create_ino(dpriv))) goto out;
 	ext2_inode_priv_t *p = ino_new(fs, dpriv, (uint16_t)(S_IFREG | (mode & 0xFFF)), 1);
 	if (!p) { r = -28; goto out; }
 	if (ino_write(fs, p) != 0 ||
@@ -3370,7 +3332,6 @@ static int ext2_mkdir(vfs_inode_t *dir, const char *name, mode_t mode)
 	mutex_lock(&fs->lock);
 	if (dpriv->dead) { r = -ENOENT; goto out; }   /* a removed directory takes no names */
 	if (dir_find(fs, &dpriv->raw, name, NULL)) { r = -17; goto out; }
-	if ((r = may_create_ino(dpriv))) goto out;
 	if (dpriv->raw.i_links_count >= EXT2_LINK_MAX) { r = -31; goto out; }
 	ext2_inode_priv_t *p = ino_new(fs, dpriv, (uint16_t)(S_IFDIR | (mode & 0xFFF ? mode & 0xFFF : 0755)), 2);
 	if (!p) { r = -28; goto out; }
@@ -3502,7 +3463,6 @@ static int ext2_remove(ext2_fs_t *fs, ext2_inode_priv_t *dpriv, vfs_inode_t *dir
 	ext2_inode_priv_t *p = iget(fs, ino);
 	if (!p) return -EIO;
 	int isdir = S_ISDIR(p->raw.i_mode);
-	if (may_delete_ino(dpriv, p)) return -EPERM;
 	if (isdir && !dir_empty(fs, &p->raw)) return -ENOTEMPTY;
 
 	dir_remove_entry(fs, &dpriv->raw, name);
@@ -3554,7 +3514,6 @@ static int ext2_rename_locked(vfs_inode_t *odir, const char *oname, vfs_inode_t 
 	ext2_inode_priv_t *p = iget(fs, ino);
 	if (!p) { r = -5; goto out; }
 	int isdir = S_ISDIR(p->raw.i_mode);
-	if ((r = may_delete_ino(op, p))) goto out;
 	if (isdir && op != np && dir_under(fs, np, ino)) { r = -22; goto out; }
 
 	uint32_t tino = dir_find(fs, &np->raw, nname, NULL);
@@ -3567,7 +3526,6 @@ static int ext2_rename_locked(vfs_inode_t *odir, const char *oname, vfs_inode_t 
 	if (tino) {
 		ext2_inode_priv_t *t = iget(fs, tino);
 		if (!t) { r = -5; goto out; }
-		if ((r = may_delete_ino(np, t))) goto out;
 		int tdir = S_ISDIR(t->raw.i_mode);
 		if (isdir && !tdir) { r = -20; goto out; }
 		if (!isdir && tdir) { r = -21; goto out; }
@@ -3581,7 +3539,6 @@ static int ext2_rename_locked(vfs_inode_t *odir, const char *oname, vfs_inode_t 
 		}
 		drop_link(fs, t);
 	} else {
-		if ((r = may_create_ino(np))) goto out;
 		r = dir_add_entry(fs, np->ino, &np->raw, ino, nname, nft);
 		if (r) goto out;
 	}
@@ -3687,8 +3644,6 @@ static int ext2_link(vfs_inode_t *dir, const char *name, vfs_inode_t *target)
 	 * back in the tree, and its next unlink would release it twice */
 	int r = dpriv->dead || p->dead || p->raw.i_links_count == 0 || p->orphan ? -2
 	      : dir_find(fs, &dpriv->raw, name, NULL) ? -17
-	      : may_create_ino(dpriv) ? -EPERM
-	      : ino_frozen(p) ? -EPERM   /* Linux vfs_link */
 	      : p->raw.i_links_count >= EXT2_LINK_MAX ? -31
 	      : dir_add_entry(fs, dpriv->ino, &dpriv->raw, p->ino, name, mode_ftype(target->mode));
 	if (r == 0) {
@@ -3787,14 +3742,6 @@ out:
 
 static int ext2_setattr(vfs_inode_t *vi, const vfs_iattr_t *a)
 {
-	/* Linux notify_change and xattr_permission: no mode, owner or xattr change on
-	 * an immutable or append-only inode; utimes (the one that stamps ctime) not on
-	 * an immutable one */
-	ext2_inode_priv_t *fp = vi->priv;
-	if (ino_frozen(fp) && (a->valid & (ATTR_MODE | ATTR_UID | ATTR_GID | ATTR_XATTR_SET | ATTR_XATTR_REMOVE)))
-		return -EPERM;
-	if (ino_immutable(fp) && (a->valid & (ATTR_ATIME | ATTR_MTIME)) && (a->valid & ATTR_CTIME))
-		return -EPERM;
 	int r = vfs_iattr_apply(vi, a);
 	if (r || !(a->valid & (ATTR_MODE | ATTR_UID | ATTR_GID | ATTR_ATIME | ATTR_MTIME | ATTR_CTIME)))
 		return r;
@@ -3942,8 +3889,20 @@ static int ext2_extents(vfs_file_t *f, uint64_t start, uint64_t len, vfs_extent_
 	return total;
 }
 
+/* fallocate is EOPNOTSUPP on every file here, as on Linux: ext2 and ext3 have no
+ * ->fallocate, and ext4_fallocate turns away a block-mapped (indirect) file for
+ * every mode, since only extents can hold blocks past i_size or be marked
+ * unwritten. A file with extents would be Linux's unwritten-extent case, but
+ * this driver never modifies a regular file's extent tree (write gives -1,
+ * truncate -EROFS), so it cannot honestly allocate there either. Growing the
+ * file with truncate instead would claim space that was never reserved. */
+static int ext2_fallocate(vfs_inode_t *vi, int mode, uint64_t off, uint64_t len)
+{
+	(void)vi; (void)mode; (void)off; (void)len;
+	return -EOPNOTSUPP;
+}
+
 static vfs_fops_t ext2_fops = {
-	.ioctl = ext2_ioctl,
 	.extents = ext2_extents,
 	.open  = ext2_open,
 	.close = ext2_close,
@@ -3951,18 +3910,17 @@ static vfs_fops_t ext2_fops = {
 	.write = ext2_write,
 	.seek  = ext2_seek,
 	.bmap  = ext2_bmap,
+	.fallocate = ext2_fallocate,
 };
 
 /* the rest is the VFS's: read gives EISDIR, getdents goes through iops */
 static vfs_fops_t ext2_dir_fops = {
-	.ioctl = ext2_ioctl,
 	.open  = ext2_dir_open,
 	.close = ext2_dir_close,
 };
 
 /* Pages are blocks, so mapping needs no copy. */
 static vfs_fops_t ext2_fops_paged = {
-	.ioctl = ext2_ioctl,
 	.open  = ext2_open,
 	.close = ext2_close,
 	.read  = ext2_read,
@@ -3972,6 +3930,7 @@ static vfs_fops_t ext2_fops_paged = {
 	.page_cached = ext2_page_cached,
 	.bmap  = ext2_bmap,
 	.extents = ext2_extents,
+	.fallocate = ext2_fallocate,
 };
 
 /* ── ext2 iops ───────────────────────────────────────────────── */
@@ -4207,6 +4166,9 @@ static vfs_iops_t ext2_iops = {
 	.symlink  = ext2_symlink,
 	.truncate = ext2_truncate,
 	.setattr  = ext2_setattr,
+	.fileattr_get = ext2_fileattr_get,
+	.may_delete   = ext2_may_delete,
+	.fileattr_set = ext2_fileattr_set,
 	.release  = ext2_release,
 };
 

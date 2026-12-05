@@ -99,12 +99,14 @@ static void pf_uncharge(pagefile_t *pf, uint64_t n, uint64_t data)
 }
 
 /* a zeroed, charged page; 0 with *err set when it cannot be had. A data page
- * takes the cache colour of its index, where every mapping of it lands. */
+ * takes the cache colour of its index, where every mapping of it lands.
+ * is_data 2: a data page whose bytes the caller charged with the limit already
+ * (fallocate charges the whole range at once, so ENOSPC leaves nothing behind). */
 static uint64_t pf_new_page(pagefile_t *pf, int *err, int is_data, uint64_t idx)
 {
 	uint64_t data = is_data ? PAGE_SIZE : 0;
 	*err = -28; /* ENOSPC */
-	if (pf->limit && data && pf->limit->charge(pf->limit_ctx, data) != 0) return 0;
+	if (pf->limit && is_data == 1 && pf->limit->charge(pf->limit_ctx, data) != 0) return 0;
 	pf_data_add(pf, (int64_t)data);
 	if (cgroup_charge_file(&pf->cg, (long)pf->charged, PAGE_SIZE) != 0) {
 		pf_uncharge(pf, 0, data);
@@ -124,14 +126,15 @@ static void pf_publish(pagefile_t *pf, uint64_t *slot, uint64_t pa)
 	spin_unlock_irq(&pf->lock, f);
 }
 
-/* Index pages left behind by a failure stay in the tree and go with it. */
-static uint64_t pf_get_page(pagefile_t *pf, uint64_t idx, int *err)
+/* The slot that holds (or will hold) page idx, with the index pages down to it
+ * made. Index pages left behind by a failure stay in the tree and go with it. */
+static uint64_t *pf_slot(pagefile_t *pf, uint64_t idx, int *err)
 {
 	while (idx >> (FANOUT_BITS * pf->height)) {
 		uint64_t n = 0;
 		if (pf->root) {
 			n = pf_new_page(pf, err, 0, 0);
-			if (!n) return 0;
+			if (!n) return NULL;
 			slots(n)[0] = pf->root;
 		}
 		uint64_t f = spin_lock_irq(&pf->lock);
@@ -144,11 +147,18 @@ static uint64_t pf_get_page(pagefile_t *pf, uint64_t idx, int *err)
 	for (int l = pf->height; l > 0; l--) {
 		if (!*slot) {
 			uint64_t n = pf_new_page(pf, err, 0, 0);
-			if (!n) return 0;
+			if (!n) return NULL;
 			pf_publish(pf, slot, n);
 		}
 		slot = &slots(*slot)[(idx >> (FANOUT_BITS * (l - 1))) & (FANOUT - 1)];
 	}
+	return slot;
+}
+
+static uint64_t pf_get_page(pagefile_t *pf, uint64_t idx, int *err)
+{
+	uint64_t *slot = pf_slot(pf, idx, err);
+	if (!slot) return 0;
 	if (!*slot) {
 		uint64_t n = pf_new_page(pf, err, 1, idx);
 		if (!n) return 0;
@@ -365,7 +375,10 @@ static uint64_t pf_next(uint64_t e, int level, uint64_t base, uint64_t start, in
 {
 	uint64_t span = 1ULL << (FANOUT_BITS * level);   /* pages under this node */
 	if (!e) return want ? PF_NONE : (start > base ? start : base);
-	if (level == 0) return want ? (start > base ? start : base) : PF_NONE;
+	/* a leaf is exactly page base: a start past it is past this subtree (at the
+	 * root of a one-page file it read as data at every index, so fallocate
+	 * counted a whole range present and reserved nothing) */
+	if (level == 0) return start > base ? (want ? PF_NONE : start) : (want ? base : PF_NONE);
 	uint64_t cs = span >> FANOUT_BITS;
 	uint32_t i = start > base ? (uint32_t)((start - base) / cs) : 0;
 	for (; i < FANOUT; i++) {
@@ -390,6 +403,9 @@ off_t pagefile_seek_data(vfs_inode_t *in, off_t off, int hole)
 		idx = hole ? start : PF_NONE;
 	else
 		idx = pf_next(pf->root, pf->height, 0, start, !hole);
+	/* data up to the end of what the tree covers: the hole starts there */
+	if (hole && idx == PF_NONE && FANOUT_BITS * pf->height < 64)
+		idx = 1ULL << (FANOUT_BITS * pf->height);
 	spin_unlock_irq(&pf->lock, l);
 	if (hole) {
 		uint64_t at = idx == PF_NONE ? size : idx << PAGE_SHIFT;
@@ -432,6 +448,95 @@ int pagefile_punch(vfs_inode_t *in, uint64_t off, uint64_t len)
 	}
 	pf_leave(pf);
 	return 0;
+}
+
+/* Data pages of [first, last) already in the tree. Only the present pages are
+ * visited, so a huge sparse range costs what the file holds, not its length. */
+static uint64_t pf_count_present(pagefile_t *pf, uint64_t first, uint64_t last)
+{
+	uint64_t n = 0, idx = first;
+	unsigned shift = FANOUT_BITS * pf->height;
+	if (shift < 64) {
+		uint64_t cover = 1ULL << shift;   /* pages the tree spans; at height 0 the root is page 0 */
+		if (first >= cover) return 0;
+		if (last > cover) last = cover;   /* pf_next does not bound its index to the tree */
+	}
+	while (idx < last) {
+		uint64_t r = pf_next(pf->root, pf->height, 0, idx, 1);
+		if (r == PF_NONE || r >= last) break;
+		n++;
+		idx = r + 1;
+	}
+	return n;
+}
+
+/* Pages of a chain not yet in the tree go back, and with them the limit and
+ * cgroup charges taken for them. spare: pages charged to the limit but never
+ * allocated. */
+static void pf_chain_drop(pagefile_t *pf, uint64_t chain, uint64_t spare)
+{
+	while (chain) {
+		uint64_t next = *(uint64_t *)PHYS_TO_VIRT(chain);
+		pmm_free((void *)chain);
+		pf_uncharge(pf, PAGE_SIZE, PAGE_SIZE);
+		chain = next;
+	}
+	if (pf->limit && spare) pf->limit->uncharge(pf->limit_ctx, spare * PAGE_SIZE);
+}
+
+/* fallocate(mode 0 / KEEP_SIZE), as Linux's shmem_fallocate: every page of
+ * [off, off+len) that is a hole gets a zeroed page, charged against the limit
+ * (tmpfs size=), so a full filesystem is ENOSPC instead of a success that
+ * reserved nothing. All or nothing, which is what Linux's undo of its partial
+ * work comes to: the pages are first charged as one amount and taken into a
+ * chain nobody can see, and only when all of them exist are they put into the
+ * tree (the index pages that needs are made before the first one goes in, and
+ * an index page left over by a failure is harmless). KEEP_SIZE leaves i_size,
+ * the pages past it are dropped by the next shrinking truncate. */
+int pagefile_fallocate(vfs_inode_t *in, int mode, uint64_t off, uint64_t len)
+{
+	pagefile_t *pf = in->priv;
+	if (!pf) return -EINVAL;
+	if (off >= MAX_SIZE || len > MAX_SIZE - off) return -EFBIG;
+	uint64_t end = off + len, first = off >> PAGE_SHIFT, last = (end + PAGE_SIZE - 1) >> PAGE_SHIFT;
+	int err = -ENOSPC;
+
+	pf_enter(pf);
+	uint64_t missing = (last - first) - pf_count_present(pf, first, last), chain = 0, got = 0;
+	if (missing && pf->limit && pf->limit->charge(pf->limit_ctx, missing * PAGE_SIZE) != 0) goto out;
+
+	for (; got < missing; got++) {
+		uint64_t pa = pf_new_page(pf, &err, 2, first);
+		if (!pa) { pf_chain_drop(pf, chain, missing - got - 1); goto out; }
+		*(uint64_t *)PHYS_TO_VIRT(pa) = chain;
+		chain = pa;
+	}
+	for (uint64_t i = first; i < last; i++) {   /* the index pages, before anything is visible */
+		if (!pf_find(pf, i) && !pf_slot(pf, i, &err)) { pf_chain_drop(pf, chain, 0); goto out; }
+	}
+	if (end > in->size && !(mode & 1)) pf_clear_tail(pf, in->size);
+	for (uint64_t i = first; i < last && chain; i++) {
+		uint64_t *slot = pf_slot(pf, i, &err);
+		if (!slot || *slot) continue;
+		uint64_t pa = chain;
+		chain = *(uint64_t *)PHYS_TO_VIRT(pa);
+		*(uint64_t *)PHYS_TO_VIRT(pa) = 0;   /* the link was the only thing in the page */
+		pf_publish(pf, slot, pa);
+	}
+	err = 0;
+	if (missing || (end > in->size && !(mode & 1))) {
+		int64_t s, ns; ranix_walltime(&s, &ns);
+		in->mtime = in->ctime = s;
+		in->mtime_nsec = in->ctime_nsec = (uint32_t)ns;
+	}
+	if (end > in->size && !(mode & 1)) {
+		uint64_t l = spin_lock_irq(&pf->lock);
+		in->size = end;
+		spin_unlock_irq(&pf->lock, l);
+	}
+out:
+	pf_leave(pf);
+	return err;
 }
 
 int pagefile_truncate(vfs_inode_t *in, off_t len)

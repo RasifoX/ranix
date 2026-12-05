@@ -566,6 +566,25 @@ static int remount(void)
 	return !W || !D2;
 }
 
+/* fallocate: FAT has no holes, so mode 0 makes the file reach off+len with the new
+ * bytes zero; KEEP_SIZE is not offered (the chain would outrun the size) */
+static void phase_falloc(void)
+{
+	EXPECT(new_file(R, "fa", 4, 3000) == 0, "fallocate file", 0);
+	vfs_inode_t *vi = look(R, "fa");
+	if (!vi) { host_say("FAIL: fallocate file lookup\n"); fails++; return; }
+	EXPECT(vi->fops->fallocate(vi, 0, 0, 1000) == 0, "fallocate inside the size", 0);
+	EXPECT(vi->size == 3000, "inside the size changes nothing", vi->size);
+	EXPECT(vi->fops->fallocate(vi, 0, 2000, 50000) == 0, "fallocate grows", 0);
+	EXPECT(vi->size == 52000, "size after fallocate", vi->size);
+	EXPECT(vi->fops->fallocate(vi, 1, 0, 200000) == -EOPNOTSUPP, "KEEP_SIZE is EOPNOTSUPP", 0);
+	EXPECT(vi->fops->fallocate(vi, 0, 0xFFFFFF00u, 4096) == -EFBIG, "past 4 GiB is EFBIG", 0);
+	EXPECT(vi->size == 52000, "refused calls change nothing", vi->size);
+	put(vi);
+	EXPECT(check_file(R, "fa", 4, 52000, 3000) == 0, "old bytes kept, new bytes zero", 0);
+	EXPECT(R->iops->unlink(R, "fa") == 0, "remove the fallocate file", 0);
+}
+
 static void mode_full(void)
 {
 	char nm[112];
@@ -584,6 +603,9 @@ static void mode_full(void)
 	EXPECT(put_data(vi, O_RDWR, (off_t)total, buf, 100, 100) == -ENOSPC, "nothing more fits", 0);
 	EXPECT(vi->iops->truncate(vi, (off_t)(total + 5000000)) == -ENOSPC, "growing past the disk is ENOSPC", 0);
 	EXPECT(vi->size == total && bfree() == 0, "a failed grow changes nothing", vi->size);
+	EXPECT(vi->fops->fallocate(vi, 0, total, 5000000) == -ENOSPC, "fallocate past the disk is ENOSPC", 0);
+	EXPECT(vi->size == total && bfree() == 0, "a failed fallocate changes nothing", vi->size);
+	EXPECT(vi->fops->fallocate(vi, 0, 0, total) == 0, "fallocate over what is there needs no space", 0);
 	/* a directory that needs a cluster fails cleanly too */
 	int r = 0;
 	for (int i = 0; i < 40 && !r; i++) { cat(nm, "full-disk-name-long-enough-", i, ".txt"); r = R->iops->create(R, nm, 0644); }
@@ -618,6 +640,7 @@ int fatrw_scenario(uint64_t sectors, int mode)
 	verify_all("after create", 0);
 	phase_truncate();
 	verify_all("after truncate", 0);
+	phase_falloc();
 	phase_rename();
 	verify_all("after rename", 0);
 	phase_dirs_move();

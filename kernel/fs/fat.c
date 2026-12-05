@@ -1282,6 +1282,24 @@ static int fat_truncate(vfs_inode_t *vi, off_t len)
 	return r;
 }
 
+/* fallocate: FAT has no holes, so allocating is making the chain (and the size)
+ * reach off+len, with the new clusters zeroed; a full disk is ENOSPC and the file
+ * is cut back to what it was (fat_truncate_locked does both). KEEP_SIZE is
+ * EOPNOTSUPP: the clusters would sit past the size, a chain longer than the size
+ * needs, which fsck.fat reports as extra clusters and cuts off. */
+static int fat_fallocate(vfs_inode_t *vi, int mode, uint64_t off, uint64_t len)
+{
+	fat_node_t *n = vi->priv;
+	fat_fs_t *fs = n->fs;
+	if (mode) return -EOPNOTSUPP;
+	if (fs->ro) return -EROFS;
+	if (off > 0xFFFFFFFFu || len > 0xFFFFFFFFu - off) return -EFBIG;
+	mutex_lock(&fs->lock);
+	int r = off + len > n->size ? fat_truncate_locked(n, (off_t)(off + len)) : 0;
+	mutex_unlock(&fs->lock);
+	return r;
+}
+
 static int fat_open(vfs_inode_t *vi, vfs_file_t *f, int flags)
 {
 	fat_node_t *n = vi->priv;
@@ -1640,7 +1658,7 @@ static vfs_iops_t fat_iops = {
 	.release  = fat_release,
 	/* symlink, link and mknod stay unset: EPERM, as Linux's vfat */
 };
-static vfs_fops_t fat_file_fops = { .read = fat_read, .write = fat_write, .open = fat_open, .close = fat_close };
+static vfs_fops_t fat_file_fops = { .read = fat_read, .write = fat_write, .open = fat_open, .close = fat_close, .fallocate = fat_fallocate };
 
 /* ── mount ───────────────────────────────────────────────── */
 /* FAT32's FSInfo: the free count and hint, when its signatures are right and the

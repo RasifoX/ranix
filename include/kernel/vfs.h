@@ -129,6 +129,7 @@ static inline unsigned long mnt_flags_of(unsigned long flags)
 #define MS_PROPAGATION (MS_UNBINDABLE | MS_PRIVATE | MS_SLAVE | MS_SHARED)
 
 struct vfs_inode;
+struct vfs_fileattr;
 struct vfs_iattr;
 struct vfs_file;
 struct vfs_dentry;
@@ -196,6 +197,16 @@ typedef struct {
     int               (*statfs)(struct vfs_inode *inode, vfs_statfs_t *out);
     void              (*evict)(struct vfs_inode *inode); /* free a deferred-unlink inode at last close */
     int               (*setattr)(struct vfs_inode *in, const struct vfs_iattr *a);  /* NULL: in-core edit only */
+    /* chattr flags (Linux fileattr): get fills *fa (flags in FS_*_FL, mask = the bits this
+     * inode takes); set stores fa->flags, already checked against mask and permissions */
+    int               (*fileattr_get)(struct vfs_inode *in, struct vfs_fileattr *fa);
+    int               (*fileattr_set)(struct vfs_inode *in, const struct vfs_fileattr *fa);
+    /* EPERM if name in dir may not go (immutable, append-only, swap file; Linux
+     * may_delete), read under the filesystem's own lock: a filesystem whose lookup
+     * hands back its live inode unreferenced (tmpfs) must answer here, since a
+     * concurrent unlink can free that inode as soon as lookup returns. NULL: the
+     * VFS asks lookup, which is safe only for one that returns a copy (ext2). */
+    int               (*may_delete)(struct vfs_inode *dir, const char *name);
     void              (*release)(struct vfs_inode *in); /* this in-core copy is being freed; may run under vfs_lock */
     struct vfs_file  *(*link_file)(struct vfs_inode *link); /* a link to an open file (procfs fd/N):
                                                               * that file, pinned (fput), or NULL */
@@ -211,6 +222,36 @@ typedef struct {
 #define ATTR_CTIME        0x20
 #define ATTR_XATTR_SET    0x40
 #define ATTR_XATTR_REMOVE 0x80
+
+/* Linux inode->i_flags: what the VFS enforces for chattr +i / +a / +A */
+#define S_IMMUTABLE 0x08
+#define S_APPEND    0x10
+#define S_NOATIME   0x20
+#define IS_IMMUTABLE(in) (((in)->i_flags & S_IMMUTABLE) != 0)
+#define IS_APPEND(in)    (((in)->i_flags & S_APPEND) != 0)
+#define IS_NOATIME(in)   (((in)->i_flags & S_NOATIME) != 0)
+
+/* FS_IOC_GETFLAGS bits (uapi linux/fs.h) */
+#define FS_IMMUTABLE_FL    0x00000010
+#define FS_APPEND_FL       0x00000020
+#define FS_NODUMP_FL       0x00000040
+#define FS_NOATIME_FL      0x00000080
+
+typedef struct vfs_fileattr {
+    uint32_t flags;   /* FS_*_FL */
+    uint32_t mask;    /* get: the bits the filesystem supports (others: EOPNOTSUPP on set) */
+} vfs_fileattr_t;
+
+/* i_flags from a filesystem's FS_*_FL bits (Linux ext4_set_inode_flags) */
+static inline uint32_t vfs_iflags_from_fl(uint32_t fl)
+{
+    return ((fl & FS_IMMUTABLE_FL) ? S_IMMUTABLE : 0) | ((fl & FS_APPEND_FL) ? S_APPEND : 0) |
+           ((fl & FS_NOATIME_FL) ? S_NOATIME : 0);
+}
+
+/* FS_IOC_GETFLAGS/SETFLAGS and FS_IOC_FSGETXATTR/FSSETXATTR on a file whose
+ * filesystem has fileattr ops; -ENOTTY for any other command or filesystem */
+int vfs_fileattr_ioctl(struct vfs_file *f, uint32_t cmd, uint64_t arg);
 
 /* One run of a file's blocks on its device, for FS_IOC_FIEMAP (bytes; flags are
  * Linux's FIEMAP_EXTENT_*) */
@@ -245,6 +286,7 @@ typedef struct {
      * freed" for this file, so an edge comes only from its own direction */
     void    (*poll_gens)(struct vfs_file *file, uint64_t *in_gen, uint64_t *out_gen);
     int     (*punch_hole)(struct vfs_inode *in, uint64_t off, uint64_t len);   /* fallocate PUNCH_HOLE */
+    int     (*fallocate)(struct vfs_inode *in, int mode, uint64_t off, uint64_t len);   /* fallocate mode 0 / KEEP_SIZE: real space or an error; none: EOPNOTSUPP */
     off_t   (*seek_data)(struct vfs_inode *in, off_t off, int hole);   /* SEEK_DATA (0) / SEEK_HOLE (1); none: the whole file is data */
     uint64_t (*alloc_bytes)(struct vfs_inode *in);   /* bytes of storage the file holds (st_blocks); none: its size */
     uint64_t (*mmap)(struct vfs_file *file, off_t off); /* returns physical address */
@@ -292,6 +334,8 @@ typedef struct vfs_inode {
     gid_t        gid;
     uint64_t     size;
     uint32_t     nlink;
+    uint32_t     i_flags;   /* S_* below: the generic inode flags (Linux inode->i_flags), set by the filesystem */
+    uint32_t     fsflags;   /* FS_*_FL as a filesystem with no disk keeps them (tmpfs: shmem fsflags) */
     dev_t        rdev;
     vfs_iops_t  *iops;
     vfs_fops_t  *fops;
@@ -512,6 +556,7 @@ void       vfs_walk_done(struct process *p);
 void       fifo_free_inode(vfs_inode_t *in);
 int        vfs_may_write(vfs_inode_t *in);   /* 0, or -13: DAC for the current task */
 int        vfs_may_open(vfs_inode_t *in, int acc);   /* 0, or -13: may the current task open in with O_ACCMODE acc */
+int        vfs_open_iflags_refused(const vfs_inode_t *in, int flags);   /* 0, or -EPERM: Linux may_open on immutable / append-only */
 int        vfs_may_enter(vfs_inode_t *dir);  /* 0, or -13: search permission on dir */
 int        vfs_may_search(vfs_inode_t *dir); /* 1, or 0 and the syscall reports EACCES */
 void       vfs_walk_refuse(int err);         /* a lookup/readlink refusing a name it has: the syscall says err, not ENOENT */

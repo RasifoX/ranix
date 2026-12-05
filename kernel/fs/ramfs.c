@@ -123,6 +123,7 @@ static vfs_fops_t ramfs_fops = {
 	.mmap  = pagefile_mmap,
 	.mmap_page = pagefile_mmap_page,   /* mappings fault pages in, holding the file */
 	.punch_hole = pagefile_punch,
+	.fallocate = pagefile_fallocate,
 	.seek_data = pagefile_seek_data,
 	.alloc_bytes = pagefile_alloc_bytes,
 	.mmap_cacheable = 1,
@@ -236,9 +237,9 @@ static void ramfs_drop_name(vfs_inode_t *in)
 static int ramfs_unlink_locked(vfs_inode_t *dir, const char *name)
 {
 	ramfs_dir_t   *rd   = dir->priv;
-	if (!rd) return -1;
+	if (!rd) return -ENOENT;
 	ramfs_entry_t *e = rd_find(rd, name);
-	if (!e) return -1;
+	if (!e) return -ENOENT;
 	vfs_inode_t *in = e->inode;
 	if (S_ISDIR(in->mode) && ((ramfs_dir_t *)in->priv)->nd.count) return -ENOTEMPTY;
 	namedir_remove(&rd->nd, &e->node);

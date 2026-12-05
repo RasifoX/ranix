@@ -691,6 +691,9 @@ static void mode_full(int keep)
 	EXPECT(put_data(vi, O_RDWR, (off_t)total, buf, 100, 100) == -ENOSPC, "nothing more fits", 0);
 	EXPECT(vi->iops->truncate(vi, (off_t)(total + 5000000000LL)) == -ENOSPC, "growing past the disk is ENOSPC", 0);
 	EXPECT(vi->size == total && bfree() == 0, "a failed grow changes nothing", vi->size);
+	/* Linux 6.1 exfat has no ->fallocate: EOPNOTSUPP in every mode, full disk or
+	 * not, and no op here either (the syscall layer turns that into EOPNOTSUPP) */
+	EXPECT(vi->fops->fallocate == NULL, "exfat has no fallocate op", 0);
 	/* a directory that needs a cluster fails cleanly too */
 	int r = 0;
 	for (int i = 0; i < 400 && !r; i++) { cat(nm, "full-disk-name-long-enough-", i, ".txt"); r = R->iops->create(R, nm, 0644); }

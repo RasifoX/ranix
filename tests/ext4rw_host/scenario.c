@@ -12,6 +12,7 @@
 #include <kernel/block.h>
 #include <kernel/fs/ext2.h>
 #include <kernel/lib/string.h>
+#include <kernel/errno.h>
 
 void host_say(const char *msg);
 int  ext2_sync_all(void);
@@ -222,11 +223,29 @@ int ext4rw_scenario(uint64_t sectors, int mode)
 	ia.valid = ATTR_MODE;
 	ia.mode = 0600;
 	EXPECT(f14 && f14->iops->setattr(f14, &ia) == 0, "chmod", 0);
+	/* fallocate: Linux gives EOPNOTSUPP on a block-mapped file in every mode
+	 * (ext2/ext3 have no op, ext4_fallocate refuses indirect files), and nothing
+	 * may change, space included: the old fake grew the size and reserved nothing */
+	if (f14) {
+		uint64_t size0 = f14->size;
+		EXPECT(f14->fops->fallocate != NULL, "an fallocate op that says why not", 0);
+		for (int m = 0; m <= 1; m++)
+			EXPECT(f14->fops->fallocate(f14, m, 0, 3000000) == -EOPNOTSUPP, "fallocate on a block-mapped file", m);
+		EXPECT(f14->size == size0, "fallocate leaves the size", f14->size);
+	}
 
 	/* Linux's files: extent trees, an xattr block, symlinks, a directory */
 	vfs_inode_t *L = look(R, "linux");
 	EXPECT(L != NULL || mode == 3, "lookup linux", 0);
 	if (L) {
+		/* an extent file: Linux would add unwritten extents; this driver cannot
+		 * modify a regular file's extent tree, so EOPNOTSUPP and no change */
+		vfs_inode_t *xf = look(L, "file");
+		if (xf) {
+			uint64_t size0 = xf->size;
+			EXPECT(xf->fops->fallocate && xf->fops->fallocate(xf, 0, 0, 1000000) == -EOPNOTSUPP, "fallocate on an extent file", 0);
+			EXPECT(xf->size == size0, "an extent file keeps its size", xf->size);
+		}
 		EXPECT(L->iops->unlink(L, "file") == 0, "unlink an extent file with an xattr block", 0);
 		EXPECT(L->iops->unlink(L, "slow") == 0, "unlink a slow symlink", 0);
 		EXPECT(L->iops->unlink(L, "fast") == 0, "unlink a fast symlink", 0);

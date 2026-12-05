@@ -385,6 +385,7 @@ static int32_t sqe_execute(io_ring_t *r, const struct io_uring_sqe *s)
 		int32_t res;
 		if (sqe_badmode(f, O_RDONLY)) { res = -9; }   /* as write(2) */
 		else if (!f->inode->fops || !f->inode->fops->write) { res = -22; }
+		else if (IS_IMMUTABLE(f->inode)) { res = -EPERM; }   /* Linux generic_write_checks */
 		else {
 			vfs_file_t tmp = *f;
 			int positioned = s->opcode != IORING_OP_SEND;

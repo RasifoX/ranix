@@ -7,7 +7,7 @@
  * umount and mount errors (umount02, umount2_02, mount02), FS_IOC_GETFLAGS and
  * the immutable/append-only flags (setxattr03, unlink09), BLKRAGET/BLKRASET
  * (ioctl06), the random device's ioctls (ioctl07) and /proc/sys/kernel/keys
- * (keyctl02). Cases that need root, a block device or a feature the running
+&, a block device or a feature the running
  * kernel lacks print a NOTE and are skipped. Prints OK last. */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -101,6 +101,16 @@ static void test_mount(void)
 	rmdir(d);
 }
 
+/* a new name: create it (the directory cases) */
+static int create_one(const char *p)
+{
+	int fd = open(p, O_WRONLY | O_CREAT | O_EXCL, 0644);
+	if (fd < 0) return -1;
+	int r = write(fd, "x", 1);
+	close(fd);
+	return r;
+}
+
 static int write_all(const char *p, const char *s)
 {
 	int fd = open(p, O_WRONLY);
@@ -155,6 +165,50 @@ static void test_inode_flags(void)
 	CHECK(ioctl(fd, FS_IOC_SETFLAGS, &want) == 0, "clear flags: errno %d", errno);
 	CHECK(unlink(name) == 0, "unlink after clear: errno %d", errno);
 	close(fd);
+}
+
+/* the same flags on a directory: immutable takes no new name and drops none,
+ * append-only takes names but drops none (Linux may_create, may_delete) */
+static void test_dir_flags(void)
+{
+	char dname[] = "ltps2.dflags.XXXXXX";
+	if (geteuid() != 0 || !mkdtemp(dname)) return;
+	int dfd = open(dname, O_RDONLY | O_DIRECTORY);
+	char f1[64], f2[64];
+	snprintf(f1, sizeof f1, "%s/a", dname);
+	snprintf(f2, sizeof f2, "%s/b", dname);
+	int fl = FS_IMMUTABLE_FL;
+	CHECK(create_one(f1) == 1, "create in plain dir: errno %d", errno);
+	if (dfd < 0 || ioctl(dfd, FS_IOC_SETFLAGS, &fl) < 0) goto done;
+	CHECK(create_one(f2) < 0 && errno == EPERM, "create in immutable dir: errno %d", errno);
+	CHECK(mkdir(f2, 0755) < 0 && errno == EPERM, "mkdir in immutable dir: errno %d", errno);
+	CHECK(unlink(f1) < 0 && errno == EPERM, "unlink in immutable dir: errno %d", errno);
+	CHECK(rename(f1, f2) < 0 && errno == EPERM, "rename in immutable dir: errno %d", errno);
+	fl = FS_APPEND_FL;
+	CHECK(ioctl(dfd, FS_IOC_SETFLAGS, &fl) == 0, "immutable dir to append: errno %d", errno);
+	CHECK(unlink(f1) < 0 && errno == EPERM, "unlink in append-only dir: errno %d", errno);
+	CHECK(create_one(f2) == 1, "create in append-only dir: errno %d", errno);
+	fl = 0;
+	CHECK(ioctl(dfd, FS_IOC_SETFLAGS, &fl) == 0, "clear dir flags: errno %d", errno);
+	unlink(f2);
+done:
+	unlink(f1);
+	if (dfd >= 0) close(dfd);
+	rmdir(dname);
+}
+
+/* in dir (where the flags are tried), then back where it was */
+static void test_flags_in(const char *dir)
+{
+	int back = open(".", O_RDONLY | O_DIRECTORY);
+	if (chdir(dir) < 0) { printf("NOTE: no %s, flag tests skipped\n", dir); goto out; }
+	test_inode_flags();
+	test_dir_flags();
+out:
+	if (back >= 0) {
+		if (fchdir(back) < 0) puts("NOTE: cannot return to the start directory");
+		close(back);
+	}
 }
 
 static void test_blkra(void)
@@ -216,12 +270,12 @@ static void test_keys_sysctl(void)
 	}
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
 	test_alarm();
 	test_dot_search();
 	test_mount();
-	test_inode_flags();
+	test_flags_in(argc > 1 ? argv[1] : ".");
 	test_blkra();
 	test_random();
 	test_keys_sysctl();

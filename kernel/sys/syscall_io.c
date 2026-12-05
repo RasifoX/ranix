@@ -102,6 +102,8 @@ static long sys_ioctl(int fd, uint32_t cmd, uint64_t arg)
 				r = ioctl_fiemap(f, (void *)(uintptr_t)arg);
 				break;
 			}
+			r = vfs_fileattr_ioctl(f, cmd, arg);   /* chattr, where the filesystem keeps flags */
+			if (r != -ENOTTY) break;
 			r = (f->inode && f->inode->fops && f->inode->fops->ioctl)
 			  ? f->inode->fops->ioctl(f, cmd, arg)
 			  : -25; /* fd exists but has no ioctl (pipe, regular file…) */
@@ -1135,7 +1137,8 @@ static int reopen_check(vfs_file_t *of, int flags)
 	if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) return -EEXIST;
 	if (writes && (of->mnt_flags & MS_RDONLY)) return -EROFS;
 	if (writes && vfs_inode_write_busy(of->inode)) return -ETXTBSY;   /* swap's blocks, a running image */
-	return vfs_may_open(of->inode, (flags & O_TRUNC) && want == O_RDONLY ? O_RDWR : want);
+	int r = vfs_may_open(of->inode, (flags & O_TRUNC) && want == O_RDONLY ? O_RDWR : want);
+	return r ? r : vfs_open_iflags_refused(of->inode, flags);
 }
 
 /* /proc/self/fd/N opens the file itself, not a path to it: a memfd has none, an

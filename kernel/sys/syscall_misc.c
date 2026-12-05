@@ -1446,9 +1446,10 @@ static long sys_fallocate(int fd, int mode, off_t offset, off_t len)
 	vfs_inode_t *in = f->inode;
 	if (S_ISDIR(in->mode)) return -EISDIR;
 	if (!S_ISREG(in->mode)) return -EBADF;         /* ESPIPE-ish; Linux: EBADF/ENODEV */
+	/* Linux vfs_fallocate: immutable takes nothing; append-only only plain allocation */
+	if (IS_IMMUTABLE(in) || (IS_APPEND(in) && (mode & FALLOC_FL_PUNCH_HOLE))) return -EPERM;
 	if (vfs_inode_write_busy(in)) return -ETXTBSY;
-	if (!in->iops || !in->iops->truncate) return -EOPNOTSUPP;
-	/* an end past the largest file size is EFBIG for every mode, KEEP_SIZE
+	/* An end past the largest file size is EFBIG for every mode, KEEP_SIZE
 	 * and PUNCH_HOLE too (Linux's vfs_fallocate; LTP fallocate02) */
 	if ((uint64_t)offset + (uint64_t)len > 0x7fffffffffffffffULL) return -EFBIG;
 
@@ -1458,14 +1459,14 @@ static long sys_fallocate(int fd, int mode, off_t offset, off_t len)
 		uint64_t l = (uint64_t)offset + (uint64_t)len < (uint64_t)offset ? ~0ULL - (uint64_t)offset : (uint64_t)len;
 		return in->fops->punch_hole(in, (uint64_t)offset, l);
 	}
-	/* KEEP_SIZE only reserves blocks (no ramfs concept) → honest success. */
-	if (mode & FALLOC_FL_KEEP_SIZE) return 0;
-
+	/* Allocation is the filesystem's: it reserves real space or fails (ENOSPC),
+	 * and one that cannot is EOPNOTSUPP. Growing the file with truncate reserved
+	 * nothing, so on a full tmpfs fallocate went on succeeding (LTP fallocate05). */
+	if (!in->fops || !in->fops->fallocate) return -EOPNOTSUPP;
 	uint64_t need = (uint64_t)offset + (uint64_t)len;
-	if (need > 0x7fffffffffffffffUL) return -EFBIG;
-	if (need > in->size && vfs_seal_resize(in, need)) return -EPERM;   /* a memfd sealed against growing */
-	if (need <= in->size) return 0;                /* already covered */
-	return in->iops->truncate(in, (off_t)need);    /* grows + zero-fills */
+	if (!(mode & FALLOC_FL_KEEP_SIZE) && need > in->size && vfs_seal_resize(in, need))
+		return -EPERM;   /* a memfd sealed against growing */
+	return in->fops->fallocate(in, mode, (uint64_t)offset, (uint64_t)len);
 }
 
 #define RENAME_NOREPLACE 1

@@ -527,6 +527,9 @@ static int vfs_inode_drop_open(vfs_inode_t *in)
 static int vfs_check_perm(vfs_inode_t *inode, int accmode, uid_t uid, gid_t gid)
 {
 	if (!inode) return -EACCES;
+	/* Linux inode_permission: nobody, root included, gets write access to an
+	 * immutable inode; it comes before the mode bits and is EPERM, not EACCES */
+	if ((accmode & MAY_WRITE) && IS_IMMUTABLE(inode)) return -EPERM;
 	fs_cred_t c;
 	fs_cred_task(task_current(), &c);
 	c.uid = uid;
@@ -541,7 +544,8 @@ int vfs_may_open(vfs_inode_t *in, int acc)
 	process_t *p = task_current();
 	int mode = (acc == O_WRONLY ? 0 : MAY_READ) | (acc == O_RDONLY ? 0 : MAY_WRITE);
 	if (!p) return 0;
-	return vfs_check_perm(in, mode, task_fsuid(p), task_fsgid(p)) ? -EACCES : 0;
+	int r = vfs_check_perm(in, mode, task_fsuid(p), task_fsgid(p));
+	return r == -EPERM ? r : r ? -EACCES : 0;
 }
 
 /* May the current task look names up in dir? A task's first walks run before it
@@ -577,17 +581,34 @@ static int not_dir(vfs_dentry_t *parent)
 	return parent && parent->inode && !S_ISDIR(parent->inode->mode);
 }
 
-/* In a sticky directory a name goes only by its file's owner, the directory's,
- * or a holder of CAP_FOWNER over the file (Linux check_sticky). */
-static int sticky_denied(vfs_inode_t *dir, const char *name)
+/* Linux may_delete, past the directory's own write permission: a name goes
+ * neither from an append-only directory nor when its file is immutable,
+ * append-only or a swap file (EPERM), and in a sticky directory only by its
+ * file's owner, the directory's, or a holder of CAP_FOWNER over the file
+ * (check_sticky). A name that is not there is no refusal: the operation says
+ * ENOENT. */
+static int delete_denied(vfs_inode_t *dir, const char *name)
 {
 	process_t *p = task_current();
-	if (!(dir->mode & S_ISVTX) || !p || dir->uid == task_fsuid(p)) return 0;
+	if (IS_APPEND(dir)) return -EPERM;
+	if (!dir->iops) return 0;
+	if (dir->iops->may_delete) {
+		int r = dir->iops->may_delete(dir, name);
+		if (r) return r;
+	}
+	/* Look the victim up only when something depends on it: its flags on a
+	 * filesystem that keeps them without may_delete (ext2: lookup gives a copy),
+	 * or a sticky directory the caller does not own. Every unlink used to look
+	 * up, and a tmpfs inode freed by a racing unlink was read (rmdirrace crash). */
+	int sticky = (dir->mode & S_ISVTX) && p && dir->uid != task_fsuid(p);
+	int flags = !dir->iops->may_delete && dir->iops->fileattr_get;
+	if ((!sticky && !flags) || !dir->iops->lookup) return 0;
 	vfs_inode_t *in = dir->iops->lookup(dir, name);
 	if (!in) return 0;
-	int denied = !fs_owner_or_capable(in->uid, in->gid);
+	int denied = flags && (IS_APPEND(in) || IS_IMMUTABLE(in) || in->swapfile);
+	if (!denied && sticky) denied = !fs_owner_or_capable(in->uid, in->gid);
 	if (!in->cached) vfs_inode_free(in);
-	return denied;
+	return denied ? -EPERM : 0;
 }
 
 /* May the current task add or drop names in dir? */
@@ -3176,6 +3197,17 @@ static int open_nofollow_link(const char *path, int flags, int opath)
 	return vfs_lstat(path, &ls) == 0 && S_ISLNK(ls.mode) ? -ELOOP : 0;
 }
 
+/* Linux may_open's inode-flag rules for a file that is there: O_TRUNC is a write
+ * (immutable: EPERM; the plain write modes meet vfs_check_perm), and an append-only
+ * file takes writes only with O_APPEND and never a truncate */
+int vfs_open_iflags_refused(const vfs_inode_t *in, int flags)
+{
+	int tr = (flags & O_TRUNC) && S_ISREG(in->mode);
+	if (tr && IS_IMMUTABLE(in)) return -EPERM;
+	if (IS_APPEND(in) && (((flags & 3) != O_RDONLY && !(flags & O_APPEND)) || tr)) return -EPERM;
+	return 0;
+}
+
 /* vfs_open: what refuses a found inode before a file is made for it */
 static int open_refused(vfs_inode_t *inode, int flags, unsigned long mflags, int opath)
 {
@@ -3437,6 +3469,7 @@ again:;
 		if (acc == 0 || acc == 2) accmode |= MAY_READ;
 		if (acc == 1 || acc == 2) accmode |= MAY_WRITE;
 		int pr = vfs_check_perm(inode, accmode, uid, gid);
+		if (!pr) pr = vfs_open_iflags_refused(inode, flags);
 		if (pr) return pr;
 	}
 checked:
@@ -3827,7 +3860,7 @@ void vfs_file_accessed(vfs_file_t *f)
 {
 	vfs_inode_t *in = f ? f->inode : NULL;
 	unsigned long m = f ? f->mnt_flags : 0;
-	if (!in || (f->flags & O_NOATIME) || (m & (MS_NOATIME | MS_RDONLY))) return;
+	if (!in || (f->flags & O_NOATIME) || IS_NOATIME(in) || (m & (MS_NOATIME | MS_RDONLY))) return;
 	if (!S_ISREG(in->mode) && !S_ISDIR(in->mode)) return;
 	if (S_ISDIR(in->mode) && (m & MS_NODIRATIME)) return;
 	int64_t s, ns;
@@ -3926,7 +3959,8 @@ ssize_t vfs_write(int fd, const void *buf, size_t len)
 		/* O_APPEND: each write lands at end of file, regardless of the seek pos. */
 		if ((f->flags & O_APPEND) && S_ISREG(f->inode->mode))
 			f->pos = (off_t)f->inode->size;
-		r = vfs_fsize_check(f->inode, f->pos, &len);
+		r = IS_IMMUTABLE(f->inode) ? -EPERM : 0;   /* Linux generic_write_checks */
+		if (!r) r = vfs_fsize_check(f->inode, f->pos, &len);
 		if (!r) r = vfs_seal_write(f->inode, (uint64_t)f->pos, len);
 		if (!r) r = f->inode->fops->write(f, buf, len);
 	}
@@ -3974,6 +4008,7 @@ static ssize_t vfs_pio(int fd, void *buf, size_t len, off_t off, int write)
 			off_t at = f->inode->fops->seek(&c, off, SEEK_SET);
 			if (at < 0) r = at;
 		}
+		if (!r && write && IS_IMMUTABLE(f->inode)) r = -EPERM;   /* Linux generic_write_checks */
 		if (!r && write) r = vfs_fsize_check(f->inode, off, &len);
 		if (!r && write) r = vfs_seal_write(f->inode, (uint64_t)off, len);
 		if (!r) r = write ? f->inode->fops->write(&c, buf, len) : f->inode->fops->read(&c, buf, len);
@@ -4151,7 +4186,8 @@ int vfs_unlink(const char *path)
 	int pr = may_change(parent->inode);
 	if (pr) { kfree(dir_path); return pr; }
 	if (dentry_child_pinned(parent, fname)) { kfree(dir_path); return -EBUSY; } /* EBUSY */
-	if (sticky_denied(parent->inode, fname)) { kfree(dir_path); return -1; } /* EPERM */
+	pr = delete_denied(parent->inode, fname);
+	if (pr) { kfree(dir_path); return pr; }
 
 	uint32_t isdir = 0;
 	if (vfs_inotify_hook && vfs_inotify_users && parent->inode->iops->lookup) {
@@ -4160,13 +4196,9 @@ int vfs_unlink(const char *path)
 	}
 	vfs_dentry_t *detached = names_detach(parent, fname);
 	int r = parent->inode->iops->unlink(parent->inode, fname);
-	if (r == -1) {
-		/* -1 is both a filesystem's "no such name" and its EPERM (an immutable or
-		 * append-only file, Linux may_delete): a name still there tells them apart */
-		vfs_inode_t *vi = parent->inode->iops->lookup ? parent->inode->iops->lookup(parent->inode, fname) : NULL;
-		r = vi ? -EPERM : -ENOENT;
-		if (vi && !vi->cached) vfs_inode_free(vi);
-	}
+	/* Every filesystem names a missing name -ENOENT; -1 is EPERM. The VFS used to
+	 * guess (a name still there after the call: EPERM), and a name re-created by
+	 * a racing task turned a plain ENOENT into EPERM (rmdirrace on ramfs). */
 	names_settle(parent, fname, detached, r == 0);
 	if (r == 0 && vfs_inotify_hook) {
 		/* a file's link count changed (IN_ATTRIB), its name went, then the file */
@@ -4556,9 +4588,11 @@ int vfs_rename_flags(const char *old_path, const char *new_path, unsigned flags)
 		if (dentry_child_pinned(old_parent, old_name)) { ret = -EBUSY; goto out; }
 	}
 	if (dentry_child_pinned(new_parent, new_name)) { ret = -EBUSY; goto out; }
-	if (old_in->iops && new_in->iops &&
-	    (sticky_denied(old_in, old_name) || sticky_denied(new_in, new_name))) {
-		ret = -EPERM; goto out;
+	/* Linux vfs_rename: may_delete of the source and of a target that exists */
+	if (old_in->iops && new_in->iops) {
+		ret = delete_denied(old_in, old_name);
+		if (!ret) ret = delete_denied(new_in, new_name);
+		if (ret) goto out;
 	}
 
 	if (!old_in->iops || !old_in->iops->rename) { ret = -ENOSYS; goto out; }
@@ -4626,8 +4660,21 @@ int vfs_iattr_apply(vfs_inode_t *in, const vfs_iattr_t *a)
 	return 0;
 }
 
+/* Linux notify_change and xattr_permission: no mode, owner or xattr change on an
+ * immutable or append-only inode; a time change that stamps ctime (utimes, not
+ * the atime a read leaves) not on an immutable one */
+static int setattr_iflags_denied(const vfs_inode_t *in, const vfs_iattr_t *a)
+{
+	if (!(in->i_flags & (S_IMMUTABLE | S_APPEND))) return 0;
+	if (a->valid & (ATTR_MODE | ATTR_UID | ATTR_GID | ATTR_XATTR_SET | ATTR_XATTR_REMOVE)) return -EPERM;
+	if (IS_IMMUTABLE(in) && (a->valid & (ATTR_ATIME | ATTR_MTIME)) && (a->valid & ATTR_CTIME)) return -EPERM;
+	return 0;
+}
+
 int vfs_inode_setattr(vfs_inode_t *in, const vfs_iattr_t *a)
 {
+	int dr = setattr_iflags_denied(in, a);
+	if (dr) return dr;
 	if (in->iops && in->iops->setattr) return in->iops->setattr(in, a);
 	return vfs_iattr_apply(in, a);
 }
@@ -4672,10 +4719,13 @@ int vfs_chmod_inode(vfs_inode_t *in, mode_t mode)
 /* utimensat: naming a time takes ownership; setting "now" only write access */
 int vfs_utimes_inode(vfs_inode_t *in, vfs_iattr_t *a, int explicit_times)
 {
+	/* naming a time (ATTR_TIMES_SET) is no change for an append-only file either */
+	if (explicit_times && (IS_IMMUTABLE(in) || IS_APPEND(in))) return -EPERM;
 	if (!current_owns(in)) {
 		if (explicit_times) return -EPERM;
 		process_t *p = task_current();
-		if (vfs_check_perm(in, MAY_WRITE, task_fsuid(p), task_fsgid(p))) return -EACCES;
+		int wr = vfs_check_perm(in, MAY_WRITE, task_fsuid(p), task_fsgid(p));
+		if (wr) return wr == -EPERM ? wr : -EACCES;
 	}
 	iattr_stamp_ctime(a);
 	return vfs_inode_setattr(in, a);
@@ -4903,6 +4953,13 @@ static int vfs_link_inode(vfs_inode_t *old_in, vfs_dentry_t *old_mnt, const char
 	} else if (old_mnt != dentry_mnt_root(nd)) return -EXDEV;
 
 	if (dir_dead(nd->inode)) return -ENOENT;
+	/* Linux vfs_link: no new name for an immutable or append-only file (a name
+	 * already there is EEXIST first, as filename_create finds it) */
+	if (IS_IMMUTABLE(old_in) || IS_APPEND(old_in)) {
+		vfs_inode_t *ex = nd->inode->iops->lookup ? nd->inode->iops->lookup(nd->inode, new_name) : NULL;
+		if (ex && !ex->cached) vfs_inode_free(ex);
+		return ex ? -EEXIST : -EPERM;
+	}
 	return nd->inode->iops->link(nd->inode, new_name, old_in);
 }
 

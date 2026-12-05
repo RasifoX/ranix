@@ -121,6 +121,10 @@ static vfs_inode_t *tmpfs_inode_alloc(tmpfs_sb_t *sb, const vfs_inode_t *dir, mo
 	in->refcount = 1;
 	in->cached   = 1;   /* fs-owned: freed via unlink/evict, never by the VFS transient-free path */
 	in->i_sb     = sb;
+	if (dir) {   /* Linux SHMEM_FL_INHERITED: nodump and noatime pass down */
+		in->fsflags = dir->fsflags & (FS_NODUMP_FL | FS_NOATIME_FL);
+		in->i_flags = vfs_iflags_from_fl(in->fsflags);
+	}
 	process_t *p = task_current();
 	in->uid = task_fsuid(p);
 	in->gid = gid;
@@ -139,6 +143,7 @@ static vfs_fops_t tmpfs_fops = {
 	.mmap  = pagefile_mmap,
 	.mmap_page = pagefile_mmap_page,   /* mappings fault pages in, holding the file */
 	.punch_hole = pagefile_punch,
+	.fallocate = pagefile_fallocate,
 	.seek_data = pagefile_seek_data,
 	.alloc_bytes = pagefile_alloc_bytes,
 	.mmap_cacheable = 1,
@@ -297,12 +302,25 @@ static void tmpfs_drop_name(vfs_inode_t *in)
 	if (S_ISDIR(in->mode) || !in->nlink) vfs_inode_orphan(in);
 }
 
+/* Linux may_delete's victim checks, under dir_lock so the inode cannot be freed
+ * by a racing unlink while its flags are read */
+static int tmpfs_may_delete(vfs_inode_t *dir, const char *name)
+{
+	if (!S_ISDIR(dir->mode) || !dir->priv) return 0;
+	int r = 0;
+	uint64_t f = spin_lock_irq(&dir_lock);
+	tmpfs_entry_t *e = TENT(namedir_find(&((tmpfs_dir_t *)dir->priv)->nd, name));
+	if (e && (IS_APPEND(e->inode) || IS_IMMUTABLE(e->inode) || e->inode->swapfile)) r = -EPERM;
+	spin_unlock_irq(&dir_lock, f);
+	return r;
+}
+
 static int tmpfs_unlink_locked(vfs_inode_t *dir, const char *name)
 {
 	tmpfs_dir_t *rd = dir->priv;
-	if (!rd) return -1;
+	if (!rd) return -ENOENT;
 	tmpfs_entry_t *e = tmpfs_lookup_locked(rd, name);
-	if (!e) return -1;
+	if (!e) return -ENOENT;
 	vfs_inode_t *in = e->inode;
 	if (S_ISDIR(in->mode) && ((tmpfs_dir_t *)in->priv)->nd.count) return -ENOTEMPTY;
 	namedir_remove(&rd->nd, &e->node);
@@ -488,7 +506,31 @@ DIR_LOCKED(tmpfs_symlink, (vfs_inode_t *d, const char *n, const char *t), (d, n,
 DIR_LOCKED(tmpfs_link, (vfs_inode_t *d, const char *n, vfs_inode_t *t), (d, n, t))
 DIR_LOCKED(tmpfs_tmpfile, (vfs_inode_t *d, mode_t m, vfs_inode_t **o), (d, m, o))
 
+/* chattr bits tmpfs keeps, in memory only (Linux shmem_fileattr_set, 6.0+) */
+#define TMPFS_FL_USER_MODIFIABLE (FS_IMMUTABLE_FL | FS_APPEND_FL | FS_NODUMP_FL | FS_NOATIME_FL)
+
+static int tmpfs_fileattr_get(vfs_inode_t *in, vfs_fileattr_t *fa)
+{
+	fa->flags = in->fsflags;
+	fa->mask = TMPFS_FL_USER_MODIFIABLE;
+	return 0;
+}
+
+static int tmpfs_fileattr_set(vfs_inode_t *in, const vfs_fileattr_t *fa)
+{
+	int64_t s, ns;
+	in->fsflags = fa->flags & TMPFS_FL_USER_MODIFIABLE;
+	in->i_flags = vfs_iflags_from_fl(in->fsflags);
+	ranix_walltime(&s, &ns);   /* inode_set_ctime_current */
+	in->ctime = s;
+	in->ctime_nsec = (uint32_t)ns;
+	return 0;
+}
+
 static vfs_iops_t tmpfs_iops = {
+	.fileattr_get = tmpfs_fileattr_get,
+	.may_delete   = tmpfs_may_delete,
+	.fileattr_set = tmpfs_fileattr_set,
 	.lookup   = tmpfs_lookup,
 	.create   = tmpfs_create,
 	.mkdir    = tmpfs_mkdir,
