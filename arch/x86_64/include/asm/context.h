@@ -360,6 +360,7 @@ typedef struct {
 #define SYS_ARCH_SECCOMP           317
 #define SYS_ARCH_PIDFD_SEND_SIGNAL 424
 #define SYS_ARCH_PIDFD_OPEN        434
+#define SYS_ARCH_PIDFD_GETFD       438
 #define SYS_ARCH_CLONE3            435
 #define SYS_ARCH_CLOSE_RANGE       436
 #define SYS_ARCH_IO_URING_SETUP    425

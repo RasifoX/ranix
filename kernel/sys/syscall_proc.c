@@ -1649,6 +1649,36 @@ static long sys_pidfd_send_signal(int pidfd, int sig, void *info, unsigned int f
 	return r;
 }
 
+/* As Linux's pidfd_getfd: a copy of the target's open file, if ptrace could
+ * attach to it; always close-on-exec. An O_PATH file may be taken too, so the
+ * raw lookup. */
+static long sys_pidfd_getfd(int pidfd, int targetfd, unsigned int flags)
+{
+	if (flags) return -EINVAL;
+	vfs_file_t *pf = fget(task_current()->fds, pidfd);
+	if (!pf) return -EBADF;
+	pid_t pid = (pf->inode && pf->inode->fops == &pidfd_fops)
+	          ? (pid_t)(uint64_t)pf->inode->priv : 0;
+	fput(pf);
+	if (pid <= 0) return -EBADF;
+	process_t *t = proc_get(pid);
+	if (!t || !task_pid_nr_ns(t, current_pid_ns())) { proc_put(t); return -ESRCH; }
+	int may = ptrace_may_access(t);
+	/* pin the table while t is held: it is gone once t is reaped */
+	fd_table_t *tfds = may ? proc_get_fds(pid) : NULL;
+	proc_put(t);
+	if (!may) return -EPERM;
+	if (!tfds) return -ESRCH;
+	vfs_file_t *f = fget_raw(tfds, targetfd);
+	fd_table_put(tfds);
+	if (!f) return -EBADF;
+	int fd = fd_alloc(task_current()->fds, f);   /* takes its own reference */
+	fput(f);
+	if (fd < 0) return fd == -1 ? -EMFILE : fd;
+	fd_set_cloexec(task_current()->fds, fd, 1);
+	return fd;
+}
+
 /* ── real-time scheduling policy (SCHED_FIFO/RR) ─────────────────────────────
  * Policy + priority stored per process; cpu_rq_add runs real-time tasks ahead
  * of SCHED_NORMAL ones. */

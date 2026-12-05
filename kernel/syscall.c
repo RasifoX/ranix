@@ -1149,6 +1149,7 @@ static int syscall_process(arch_context_t *ctx, long n, const long *a, long *ret
 	case SYS_ARCH_EXECVE: *ret = sys_execve((const char*)a[0], (char * const *)a[1], (char * const *)a[2]); break;
 	case SYS_ARCH_EXECVEAT: *ret = sys_execveat((int)a[0], (const char*)a[1], (char * const *)a[2], (char * const *)a[3], (int)a[4]); break;
 	case SYS_ARCH_PIDFD_OPEN: *ret = sys_pidfd_open((pid_t)a[0], (unsigned int)a[1]); break;
+	case SYS_ARCH_PIDFD_GETFD: *ret = sys_pidfd_getfd((int)a[0], (int)a[1], (unsigned int)a[2]); break;
 	case SYS_ARCH_PIDFD_SEND_SIGNAL: *ret = sys_pidfd_send_signal((int)a[0], (int)a[1], (void*)a[2], (unsigned int)a[3]); break;
 	case SYS_ARCH_CLOSE_RANGE: *ret = sys_close_range((unsigned int)a[0], (unsigned int)a[1], (unsigned int)a[2]); break;
 	case SYS_ARCH_SECCOMP: *ret = sys_seccomp((unsigned int)a[0], (unsigned int)a[1], (uint64_t)a[2]); break;

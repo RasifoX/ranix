@@ -344,6 +344,7 @@ void mips_syscall_ret(arch_context_t *ctx, long v);
 #define SYS_ARCH_IO_URING_ENTER             4426
 #define SYS_ARCH_IO_URING_REGISTER          4427
 #define SYS_ARCH_PIDFD_OPEN                 4434
+#define SYS_ARCH_PIDFD_GETFD                4438
 #define SYS_ARCH_CLONE3                     4435
 #define SYS_ARCH_CLOSE_RANGE                4436
 #define SYS_ARCH_OPENAT2                    4437
