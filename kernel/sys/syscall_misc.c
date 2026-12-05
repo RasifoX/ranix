@@ -1005,7 +1005,16 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 			if (*p == '/') name = p + 1;
 		block_device_t *bd = block_device_find(name);
 		if (bd && bd->kernel_only) bd = NULL;
-		if (!bd) return -ENODEV;
+		if (!bd) {
+			/* why not, as Linux's lookup_bdev says it: no such path (ENOENT),
+			 * not a block device (ENOTBLK), a device with no driver here
+			 * (ENXIO). It said ENODEV, which means "no such filesystem type":
+			 * LTP probes a type by mounting /dev/zero and took ext2, ext4,
+			 * vfat, exfat and ntfs for missing, skipping every test on them. */
+			vfs_stat_t st;
+			if (vfs_stat(ksrc, &st) != 0) return -ENOENT;
+			return S_ISBLK(st.mode) ? -ENXIO : -ENOTBLK;
+		}
 		/* -o offset=BYTES: a filesystem further into the device, as losetup -o
 		 * would give. A device of its own, so the bytes before it stay out of reach. */
 		char kopt[32];
