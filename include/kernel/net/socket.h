@@ -197,6 +197,7 @@ typedef struct socket {
     int32_t   pk_ifindex;       /* AF_PACKET: bound interface, 0 = any */
     uint8_t   pk_version;       /* AF_PACKET: TPACKET_V1 (0) or V2 (1) */
     uint32_t  pk_reserve;       /* AF_PACKET: PACKET_RESERVE, room before each frame's data */
+    uint8_t   pk_vnet_hdr;      /* AF_PACKET SOCK_RAW: PACKET_VNET_HDR, a virtio_net_hdr before each frame */
     uint32_t  pk_packets, pk_drops;   /* AF_PACKET: PACKET_STATISTICS since last read */
     struct pk_ring *pk_ring;    /* AF_PACKET: PACKET_RX_RING (kernel/net/packet.c) */
     struct sk_filter *filter;   /* SO_ATTACH_FILTER (classic BPF), under recv_lock; packet sockets run it */

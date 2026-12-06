@@ -464,6 +464,10 @@ static void packet_queue(socket_t *s, netdev_t *dev, int ifindex, const uint8_t 
     if (!keep) return;   /* the filter said no: not counted, as Linux */
     if (packet_ring_put(s, dev, ifindex, frame, len, pkttype, keep)) return;
     if (keep < (uint32_t)(len - skip)) len = (uint16_t)(skip + keep);   /* the filter's length */
+    /* PACKET_VNET_HDR: a zeroed struct virtio_net_hdr first (no offloads, the
+     * checksum not checked), as Linux's packet_rcv_vnet for a plain frame */
+    uint16_t vh = s->pk_vnet_hdr ? 10 : 0;
+    if (len - skip + vh > SKB_DATA_MAX) return;
     f = spin_lock_irq(&s->recv_lock);
     int n = 0;
     for (skb_t *q = s->recv_head; q && n < PK_QUEUE_MAX; q = q->next) n++;
@@ -473,8 +477,9 @@ static void packet_queue(socket_t *s, netdev_t *dev, int ifindex, const uint8_t 
     if (n >= PK_QUEUE_MAX) return;
     skb_t *skb = skb_alloc();
     if (!skb) return;
-    memcpy(skb->data, frame + skip, len - skip);
-    skb->len = (uint16_t)(len - skip);
+    memset(skb->data, 0, vh);
+    memcpy(skb->data + vh, frame + skip, len - skip);
+    skb->len = (uint16_t)(len - skip + vh);
     memcpy(&skb->ll_proto, frame + 12, 2);
     memcpy(skb->ll_src, frame + 6, 6);
     skb->ll_ifindex = ifindex;

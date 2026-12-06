@@ -35,6 +35,8 @@
 #define PACKET_VERSION        10
 #define PACKET_HDRLEN         11
 #define PACKET_RESERVE        12
+#define PACKET_VNET_HDR       15
+#define VNET_HDR_LEN          10   /* struct virtio_net_hdr */
 #define PACKET_IGNORE_OUTGOING 23
 
 #define TPACKET_V1 0
@@ -205,6 +207,15 @@ int packet_ring_put(socket_t *s, netdev_t *dev, int ifindex, const uint8_t *fram
 	 * header, the sockaddr_ll and at least 16 bytes for the link header */
 	uint32_t maclen = s->type == SOCK_RAW ? 14 : 0;
 	uint32_t netoff = TPACKET_ALIGN(TPACKET2_HDRLEN + (maclen < 16 ? 16 : maclen)) + s->pk_reserve;
+	if (s->pk_vnet_hdr) netoff += VNET_HDR_LEN;
+	/* tp_net is 16 bits: a reserve that pushes the network header past it
+	 * is dropped, as Linux since acf69c946233 (CVE-2020-14386: the header
+	 * written from a truncated offset landed outside the frame) */
+	if (netoff > 0xffff) {
+		s->pk_drops++;
+		spin_unlock_irq(&s->recv_lock, f);
+		return 1;
+	}
 	uint32_t macoff = netoff - maclen;
 	const uint8_t *data = frame + (14 - maclen);
 	uint32_t dlen = len - (14 - maclen);
@@ -213,6 +224,10 @@ int packet_ring_put(socket_t *s, netdev_t *dev, int ifindex, const uint8_t *fram
 
 	uint64_t base = frame_off(r, idx);
 	ring_copy(r, base + macoff, data, snap);
+	if (s->pk_vnet_hdr) {   /* before the frame: no offloads, the checksum not checked */
+		static const uint8_t vnet0[VNET_HDR_LEN];
+		ring_copy(r, base + macoff - VNET_HDR_LEN, vnet0, VNET_HDR_LEN);
+	}
 	struct sockaddr_ll_k ll;
 	memset(&ll, 0, sizeof(ll));
 	ll.sll_family = AF_PACKET;
@@ -273,11 +288,17 @@ long packet_setsockopt(socket_t *s, int opt, const void *uval, uint32_t len)
 		if (v != TPACKET_V1 && v != TPACKET_V2) return -EINVAL;   /* V3: libpcap takes V2 */
 		s->pk_version = (uint8_t)v;
 		return 0;
-	case PACKET_RESERVE:
+	case PACKET_RESERVE:   /* up to INT_MAX, as Linux; the ring checks the frame size */
 		if ((r = get_int(uval, len, &v))) return r;
 		if (s->pk_ring) return -EBUSY;
-		if (v < 0 || v > 4096) return -EINVAL;
+		if (v < 0) return -EINVAL;
 		s->pk_reserve = (uint32_t)v;
+		return 0;
+	case PACKET_VNET_HDR:   /* Linux: raw sockets only, fixed once a ring is there */
+		if ((r = get_int(uval, len, &v))) return r;
+		if (s->type != SOCK_RAW) return -EINVAL;
+		if (s->pk_ring) return -EBUSY;
+		s->pk_vnet_hdr = v != 0;
 		return 0;
 	case PACKET_AUXDATA:
 	case PACKET_IGNORE_OUTGOING:
@@ -295,6 +316,7 @@ long packet_getsockopt(socket_t *s, int opt, void *uval, uint32_t *ulenp, uint32
 	switch (opt) {
 	case PACKET_VERSION: v = s->pk_version; memcpy(out, &v, 4); break;
 	case PACKET_RESERVE: v = (int)s->pk_reserve; memcpy(out, &v, 4); break;
+	case PACKET_VNET_HDR: v = s->pk_vnet_hdr; memcpy(out, &v, 4); break;
 	case PACKET_HDRLEN:
 		if (ulen < sizeof(int)) return -EINVAL;
 		if (copy_from_user(&v, uval, sizeof(int))) return -EFAULT;

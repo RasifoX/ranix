@@ -1139,6 +1139,24 @@ static netdev_t *packet_dev(socket_t *s, int ifindex)
     return ifindex > 0 ? net_dev_in(s->net_ns, ifindex - 1) : NULL;
 }
 
+/* PACKET_VNET_HDR on send (Linux packet_snd_vnet_parse): a struct
+ * virtio_net_hdr comes before the frame and is taken off. Offloads are not
+ * done here: a segmentation (gso_type) or a checksum asked of the kernel
+ * (flags) is EINVAL, as Linux 6.8 answers such a header on a plain frame. */
+typedef struct {
+    uint8_t  flags, gso_type;
+    uint16_t hdr_len, gso_size, csum_start, csum_offset;
+} __attribute__((packed)) vnet_hdr_t;
+
+static long packet_vnet_take(const void *buf, size_t len, int fop)
+{
+    vnet_hdr_t vh;
+    if (len < sizeof(vh)) return -EINVAL;
+    if ((fop ? copy_fop_from_user(&vh, buf, sizeof(vh)) : copy_from_user(&vh, buf, sizeof(vh))) != 0) return -EFAULT;
+    if (vh.gso_type != 0 /* VIRTIO_NET_HDR_GSO_NONE */ || vh.flags) return -EINVAL;
+    return 0;
+}
+
 /* AF_PACKET send: SOCK_RAW passes a whole frame, SOCK_DGRAM gets an Ethernet
  * header for sll_addr and sll_protocol. The interface is the address's or the
  * bound one; a frame the device cannot carry is EMSGSIZE. */
@@ -1153,6 +1171,13 @@ static long packet_sendto(socket_t *s, const void *buf, size_t len, const uint8_
     }
     netdev_t *dev = packet_dev(s, a.sll_ifindex ? a.sll_ifindex : s->pk_ifindex);
     if (!dev) return ka && a.sll_ifindex ? -ENODEV : -ENXIO;
+    size_t vlen = s->pk_vnet_hdr ? sizeof(vnet_hdr_t) : 0;
+    if (vlen) {
+        long vr = packet_vnet_take(buf, len, fop);
+        if (vr) return vr;
+        buf = (const uint8_t *)buf + vlen;
+        len -= vlen;
+    }
     size_t hdr = s->type == SOCK_DGRAM ? 14 : 0;
     if (s->type == SOCK_RAW && len < 14) return -EINVAL;
     if (len + hdr > netdev_mtu(dev) + 14 || len + hdr > SKB_DATA_MAX) return -EMSGSIZE;
@@ -1171,7 +1196,7 @@ static long packet_sendto(socket_t *s, const void *buf, size_t len, const uint8_
         skb->len = (uint16_t)len;
     }
     int r = netdev_tx(dev, skb);
-    return r < 0 ? r : (long)len;
+    return r < 0 ? r : (long)(len + vlen);
 }
 
 /* An INET protocol this socket type carries (Linux inet_create): a stream is
