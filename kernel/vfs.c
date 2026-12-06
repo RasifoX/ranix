@@ -878,6 +878,46 @@ vfs_dentry_t *vfs_dentry_create(vfs_dentry_t *parent, const char *name, vfs_inod
 	return d;
 }
 
+/* Test kernels only (PR_RANIX_TEST_HOOK bit 8): 200 ms between a create's
+ * filesystem answer and caching the new name, so a remove lands there for certain. */
+static void create_test_pause(void)
+{
+	process_t *c = task_current();
+	if (!c || !c->vm || !(c->vm->test_hook & 8)) return;
+	uint64_t end = mono_ns() + 200000000ULL;
+	while (mono_ns() < end) task_sleep_until_ns(end);
+}
+
+/* dentry_names_seq before a create asks the filesystem: what dentry_cache_new
+ * compares against */
+static uint32_t names_seq_now(void)
+{
+	return __atomic_load_n(&dentry_names_seq, __ATOMIC_ACQUIRE);
+}
+
+/* Cache a name a create just made, as walk_lookup caches one it found: only if
+ * no name in the cache was removed or renamed since seq was read before the
+ * create, and no remove is under way in parent. Otherwise the name may be gone
+ * already (an unlink or rmdir of the same name, racing between the create and
+ * here: rmdir takes whatever the name holds by then), and a dentry made now
+ * would outlive it, naming the freed inode to every later walk (rmdirrace on
+ * Casper: a file evicted under a cached name, then thousands of frees of its
+ * memory and a panic in fput). NULL: not cached; the next lookup asks the
+ * filesystem again. */
+static vfs_dentry_t *dentry_cache_new(vfs_dentry_t *parent, const char *name, vfs_inode_t *in, uint32_t seq)
+{
+	create_test_pause();
+	if (!parent || vfs_dentry_is_volatile(parent)) return NULL;
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	vfs_dentry_t *d = NULL;
+	if (seq == dentry_names_seq && !parent->unlinking) {
+		d = dentry_child_find(parent, name);   /* one dentry per name, as vfs_dentry_create */
+		if (!d) d = _dentry_create(parent, name, in);
+	}
+	spin_unlock_irq(&vfs_lock, f);
+	return d;
+}
+
 /* A name left the directory: every dentry under it goes (vfs_dentry_create
  * keeps one per name; were there two, one left would name a gone file).
  * Caller holds vfs_lock. */
@@ -952,11 +992,12 @@ static void names_settle(vfs_dentry_t *parent, const char *name, vfs_dentry_t *l
 	spin_unlock_irq(&vfs_lock, f);
 }
 
-/* Cache a name just made; in is let go unless the cache took it. */
-static void dentry_adopt(vfs_dentry_t *parent, const char *name, vfs_inode_t *in)
+/* Cache a name just made (seq: names_seq_now() before the create); in is let
+ * go unless the cache took it. */
+static void dentry_adopt(vfs_dentry_t *parent, const char *name, vfs_inode_t *in, uint32_t seq)
 {
 	if (!in) return;
-	vfs_dentry_create(parent, name, in);
+	dentry_cache_new(parent, name, in, seq);
 	if (!in->cached) vfs_inode_free(in);
 }
 
@@ -3403,6 +3444,7 @@ static int open_create(const char *path, uid_t uid, gid_t gid, mode_t umask, mod
 	mode_t cmode = prepare_mode(parent->inode, mode, umask);
 	/* /proc, /sys and friends have no create */
 	if (!parent->inode->iops->create) { kfree(dir_path); return -EACCES; }
+	uint32_t seq = names_seq_now();
 	int cr = dir_dead(parent->inode) ? -ENOENT : parent->inode->iops->create(parent->inode, fname, cmode);
 	if (cr != 0) {
 		kfree(dir_path);
@@ -3417,7 +3459,11 @@ static int open_create(const char *path, uid_t uid, gid_t gid, mode_t umask, mod
 	/* if a walk cached the new name first, the cache keeps its own copy and the
 	 * file this one (uncached: the file lets it go on close). The cached copy is
 	 * held by nothing here, so an unlink could free it under the file. */
-	*dp = vfs_dentry_create(parent, fname, inode);
+	*dp = dentry_cache_new(parent, fname, inode, seq);
+	/* not cached (a remove raced the create): the file still opens, as on Linux
+	 * a file unlinked before open returns; its mount, device and flags are the
+	 * parent's, the directory it was made in */
+	if (!*dp) *dp = parent;
 	if (vfs_inotify_hook) vfs_inotify_hook(dir_path, 0x00000100 /*IN_CREATE*/, fname);
 	kfree(dir_path);
 	return 0;
@@ -4243,11 +4289,12 @@ int vfs_mkdir(const char *path, mode_t mode)
 	if (!parent->inode->iops->mkdir) { kfree(dir_path); return -1; }   /* EPERM, as Linux */
 
 	mode_t cmode = mode & ~fs_umask_of((struct process *)p);
+	uint32_t seq = names_seq_now();
 	int mr = dir_dead(parent->inode) ? -ENOENT : parent->inode->iops->mkdir(parent->inode, dname, cmode);
 	if (mr != 0) { kfree(dir_path); return mr < -1 ? mr : -1; }   /* a racing mkdir -p needs EEXIST */
 
 	vfs_inode_t *in = parent->inode->iops->lookup(parent->inode, dname);
-	dentry_adopt(parent, dname, in);
+	dentry_adopt(parent, dname, in, seq);
 	if (vfs_inotify_hook && vfs_inotify_users)
 		vfs_inotify_hook(dir_path, 0x00000100 /*IN_CREATE*/ | IN_ISDIR, dname);
 	kfree(dir_path);
@@ -4274,10 +4321,11 @@ int vfs_mkfifo(const char *path, mode_t mode)
 	if (pr) { kfree(dir_path); return pr; }
 
 	mode_t cmode = (prepare_mode(parent->inode, mode & 07777, fs_umask_of((struct process *)p)) & 07777) | S_IFIFO;
+	uint32_t seq = names_seq_now();
 	int r = dir_dead(parent->inode) ? -ENOENT : parent->inode->iops->mknod(parent->inode, fname, cmode, 0);
 	if (r != 0) { kfree(dir_path); return r; }
 	vfs_inode_t *in = parent->inode->iops->lookup(parent->inode, fname);
-	dentry_adopt(parent, fname, in);
+	dentry_adopt(parent, fname, in, seq);
 	kfree(dir_path);
 	return 0;
 }
@@ -4308,10 +4356,11 @@ int vfs_mknod(const char *path, mode_t mode, dev_t dev)
 	int pr = vfs_check_perm(parent->inode, MAY_WRITE, task_fsuid(p), task_fsgid(p));
 	if (pr) { kfree(dir_path); return pr; }
 
+	uint32_t seq = names_seq_now();
 	int r = dir_dead(parent->inode) ? -ENOENT : parent->inode->iops->mknod(parent->inode, fname, mode, dev);
 	if (r != 0) { kfree(dir_path); return r; }
 	vfs_inode_t *in = parent->inode->iops->lookup(parent->inode, fname);
-	dentry_adopt(parent, fname, in);
+	dentry_adopt(parent, fname, in, seq);
 	kfree(dir_path);
 	return 0;
 }
@@ -4412,11 +4461,12 @@ int vfs_symlink(const char *target, const char *linkpath)
 
 	vfs_stat_t ls = {0};
 	if (vfs_lstat(linkpath, &ls) == 0) return -EEXIST;   /* filesystems report it as a bare -1 */
+	uint32_t seq = names_seq_now();
 	int sr = dir_dead(parent->inode) ? -ENOENT : parent->inode->iops->symlink(parent->inode, fname, target);
 	if (sr) return sr < -1 ? sr : -5;
 
 	vfs_inode_t *in = parent->inode->iops->lookup(parent->inode, fname);
-	dentry_adopt(parent, fname, in);
+	dentry_adopt(parent, fname, in, seq);
 	return 0;
 }
 

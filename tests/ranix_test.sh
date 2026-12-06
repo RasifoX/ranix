@@ -537,6 +537,8 @@ rm -f /tmp/c-renameloop.out
 check "c-namerace"    "OK"            "$(timeout 120 /bin/test_namerace 2>&1 | tail -1)"
 # the same race made certain: a rename paused between the filesystem and the cache
 check "c-renamehook"      "OK"                 "$(timeout 30 /bin/test_renamehook 2>&1 | tail -1)"
+check "c-createhook-shm"  "OK"                 "$(timeout 30 /bin/test_createhook /dev/shm 2>&1 | tail -1)"
+check "c-createhook-ext2" "OK"                 "$(timeout 30 /bin/test_createhook /mnt 2>&1 | tail -1)"
 check "c-chrootrm"    "OK"            "$(timeout 120 /bin/test_chrootrm 2>&1 | tail -1)"
 check "c-loopdev"     "OK"            "$(timeout 60 /bin/test_loopdev 2>&1 | tail -1)"
 check "c-sysdevblk"   "OK"            "$(timeout 60 /bin/test_sysdevblk 2>&1 | tail -1)"

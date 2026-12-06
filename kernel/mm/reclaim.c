@@ -378,11 +378,12 @@ static void kswapd(void)
  * it. Without the boot flag the prctl is EINVAL and the hook never fires.
  * arg2 is a bit set: 1 this swap race, 2 a pause inside a pty master's close
  * (kernel/fs/pty.c), 4 a pause in rename between the filesystem's answer and
- * the dentry update (kernel/vfs.c), 0 none. */
+ * the dentry update (kernel/vfs.c), 8 the same between a create's answer and
+ * caching the new name (kernel/vfs.c), 0 none. */
 long swap_test_hook_set(uint64_t on)
 {
 	process_t *p = task_current();
-	if (!cmdline_has("ranix.test_hooks") || on > 7 || !p || !p->vm) return -EINVAL;
+	if (!cmdline_has("ranix.test_hooks") || on > 15 || !p || !p->vm) return -EINVAL;
 	p->vm->test_hook = (uint32_t)on;
 	return 0;
 }
