@@ -63,6 +63,32 @@ static long ioctl_fiemap(vfs_file_t *f, void *ua)
 	return r;
 }
 
+/* FIBMAP and FIGETBSZ (<linux/fs.h>: _IO(0x00, 1), _IO(0x00, 2)) */
+#define FIBMAP   1u
+#define FIGETBSZ 2u
+
+/* Linux ioctl_fibmap (fs/ioctl.c): the filesystem block behind logical block
+ * *ua, 0 for a hole; CAP_SYS_RAWIO, and EINVAL where the filesystem maps no
+ * blocks (bmap). Blocks are the filesystem's own (st_blksize), and bmap's
+ * 512-byte sectors are on the filesystem's device. */
+static long ioctl_fibmap(vfs_file_t *f, int *ua)
+{
+	if (!capable_task(task_current(), CAP_SYS_RAWIO)) return -EPERM;
+	int blk;
+	if (copy_from_user(&blk, ua, sizeof(blk))) return -EFAULT;
+	if (blk < 0) return -EINVAL;
+	if (!f->inode->fops || !f->inode->fops->bmap) return -EINVAL;
+	vfs_stat_t vs;
+	if (vfs_inode_getattr(f->inode, &vs)) return -EINVAL;
+	uint64_t bs = vfs_stat_blksize(&vs);
+	void *dev = NULL;
+	uint64_t sec = f->inode->fops->bmap(f, (uint64_t)blk * bs, &dev);
+	uint64_t phys = sec * 512 / bs;
+	if (phys > 0x7fffffff) return -ERANGE;
+	int out = (int)phys;
+	return copy_to_user(ua, &out, sizeof(out)) ? -EFAULT : 0;
+}
+
 static long sys_ioctl(int fd, uint32_t cmd, uint64_t arg)
 {
 	cmd = arch_ioctl_cmd(cmd);   /* the drivers know the generic numbers */
@@ -98,8 +124,18 @@ static long sys_ioctl(int fd, uint32_t cmd, uint64_t arg)
 			}
 			/* fall through */
 		default:
-			if (cmd == FS_IOC_FIEMAP && f->inode && f->inode->fops && f->inode->fops->extents) {
-				r = ioctl_fiemap(f, (void *)(uintptr_t)arg);
+			if (cmd == FS_IOC_FIEMAP && f->inode) {   /* no fiemap here: EOPNOTSUPP, as Linux */
+				r = f->inode->fops && f->inode->fops->extents ? ioctl_fiemap(f, (void *)(uintptr_t)arg) : -EOPNOTSUPP;
+				break;
+			}
+			if (cmd == FIBMAP && f->inode && S_ISREG(f->inode->mode)) {
+				r = ioctl_fibmap(f, (int *)(uintptr_t)arg);
+				break;
+			}
+			if (cmd == FIGETBSZ && f->inode && (S_ISREG(f->inode->mode) || S_ISDIR(f->inode->mode))) {
+				vfs_stat_t vs;   /* the filesystem's block size, as Linux's i_sb->s_blocksize */
+				int bs = vfs_inode_getattr(f->inode, &vs) ? 4096 : (int)vfs_stat_blksize(&vs);
+				r = copy_to_user((void *)(uintptr_t)arg, &bs, sizeof(bs)) ? -EFAULT : 0;
 				break;
 			}
 			r = vfs_fileattr_ioctl(f, cmd, arg);   /* chattr, where the filesystem keeps flags */

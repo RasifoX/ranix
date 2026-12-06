@@ -32,6 +32,9 @@
 
 #define SWAP_FLAG_PREFER     0x8000
 #define SWAP_FLAG_PRIO_MASK  0x7fff
+/* Linux SWAP_FLAGS_VALID: the priority, its prefer bit and the three discard
+ * bits (taken, not acted on: no disk here discards). Anything else is EINVAL. */
+#define SWAP_FLAGS_VALID     (SWAP_FLAG_PRIO_MASK | SWAP_FLAG_PREFER | 0x10000 | 0x20000 | 0x40000)
 #define HDR_VERSION   1024      /* offsets in page 0 (Linux union swap_header) */
 #define HDR_LAST_PAGE 1028
 #define HDR_NR_BAD    1032
@@ -185,6 +188,7 @@ static vfs_file_t *open_kernel(const char *kpath, long *err)
 
 long swap_on(const char *kpath, int flags)
 {
+	if ((unsigned)flags & ~(unsigned)SWAP_FLAGS_VALID) return -EINVAL;   /* before the capability, as Linux */
 	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
 	long r = 0;
 	vfs_file_t *f = open_kernel(kpath, &r);

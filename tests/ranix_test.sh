@@ -542,6 +542,7 @@ check "c-createhook-shm"  "OK"                 "$(timeout 30 /bin/test_createhoo
 check "c-createhook-ext2" "OK"                 "$(timeout 30 /bin/test_createhook /mnt 2>&1 | tail -1)"
 check "c-removehook-shm"  "OK"                 "$(timeout 30 /bin/test_removehook /dev/shm 2>&1 | tail -1)"
 check "c-removehook-tmp"  "OK"                 "$(timeout 30 /bin/test_removehook /tmp 2>&1 | tail -1)"
+check "c-swapfile"        "OK"                 "$(timeout 60 /bin/test_swapfile /mnt /dev/shm 2>&1 | tail -1)"
 check "c-chrootrm"    "OK"            "$(timeout 120 /bin/test_chrootrm 2>&1 | tail -1)"
 check "c-loopdev"     "OK"            "$(timeout 60 /bin/test_loopdev 2>&1 | tail -1)"
 check "c-sysdevblk"   "OK"            "$(timeout 60 /bin/test_sysdevblk 2>&1 | tail -1)"

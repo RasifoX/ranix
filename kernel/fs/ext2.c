@@ -1273,7 +1273,8 @@ static uint32_t ino_seed(ext2_fs_t *fs, uint32_t ino, const ext2_inode_t *in)
 
 /* ── extent tree block mapping ───────────────────────────────── */
 
-static uint64_t ext4_extent_lookup(ext2_fs_t *fs, uint32_t *tree, uint32_t logical_blk)
+/* any: an unwritten (preallocated) block maps too; else it reads as a hole */
+static uint64_t ext4_extent_lookup(ext2_fs_t *fs, uint32_t *tree, uint32_t logical_blk, int any)
 {
 	uint8_t *buf = (uint8_t *)tree;
 
@@ -1301,7 +1302,7 @@ static uint64_t ext4_extent_lookup(ext2_fs_t *fs, uint32_t *tree, uint32_t logic
 				int uw = ext[i].ee_len > 32768;
 				uint32_t len = uw ? ext[i].ee_len - 32768u : ext[i].ee_len;
 				if (logical_blk >= start && logical_blk < start + len) {
-					if (uw) return 0;   /* unwritten reads as a hole: zeros, nothing on disk to read */
+					if (uw && !any) return 0;   /* unwritten reads as a hole: zeros, nothing on disk to read */
 					uint64_t phys = ((uint64_t)ext[i].ee_start_hi << 32) | ext[i].ee_start_lo;
 					return phys + (logical_blk - start);
 				}
@@ -1345,7 +1346,21 @@ static uint32_t ind_entry(ext2_fs_t *fs, uint32_t blk, uint32_t idx)
 /* Map logical block number → physical block number. 64-bit return so an ext4
    64BIT (>16 TB) filesystem's extent-mapped blocks are addressable; the legacy
    indirect-block path stays 32-bit on disk, which is inherent to its format. */
+static uint64_t inode_map_any(ext2_fs_t *fs, ext2_inode_t *in, uint32_t logical, int any);
+
 static uint64_t inode_map_block(ext2_fs_t *fs, ext2_inode_t *in, uint32_t logical)
+{
+	return inode_map_any(fs, in, logical, 0);
+}
+
+/* The block behind logical, an unwritten one too: what is allocated to the
+ * file, as swap needs it (Linux iomap_swapfile takes unwritten extents) */
+static uint64_t inode_map_alloc(ext2_fs_t *fs, ext2_inode_t *in, uint32_t logical)
+{
+	return inode_map_any(fs, in, logical, 1);
+}
+
+static uint64_t inode_map_any(ext2_fs_t *fs, ext2_inode_t *in, uint32_t logical, int any)
 {
 	/* ext4 extent tree — use heap buffer so extent traversal can overwrite
 	   it with a full block (1024 B) without corrupting the stack */
@@ -1353,7 +1368,7 @@ static uint64_t inode_map_block(ext2_fs_t *fs, ext2_inode_t *in, uint32_t logica
 		uint8_t *tree = ext2_alloc_page();
 		if (!tree) return 0;
 		memcpy(tree, in->i_block, 15 * sizeof(uint32_t)); /* 60 bytes inline */
-		uint64_t r = ext4_extent_lookup(fs, (uint32_t *)tree, logical);
+		uint64_t r = ext4_extent_lookup(fs, (uint32_t *)tree, logical, any);
 		ext2_free_page(tree);
 		return r;
 	}
@@ -4419,7 +4434,7 @@ static uint64_t ext2_bmap(vfs_file_t *f, uint64_t pos, void **bdev)
 	ext2_fs_t *fs = priv->fs;
 	if (pos / fs->block_size > 0xFFFFFFFFu) return 0;
 	mutex_lock(&fs->lock);
-	uint64_t blk = inode_map_block(fs, &priv->raw, (uint32_t)(pos / fs->block_size));
+	uint64_t blk = inode_map_alloc(fs, &priv->raw, (uint32_t)(pos / fs->block_size));   /* preallocated blocks too */
 	mutex_unlock(&fs->lock);
 	*bdev = fs->bdev;
 	return blk ? blk * fs->sectors_per_block + (pos % fs->block_size) / BLOCK_SIZE : 0;
