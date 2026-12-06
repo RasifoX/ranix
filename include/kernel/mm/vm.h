@@ -58,6 +58,8 @@ typedef struct {
 	                        * shared at fork is paid by one, freed by another */
 	uint64_t   swap_scan;  /* reclaim's clock hand: the next VA it looks at (kernel/mm/reclaim.c) */
 	uint32_t   locked_all; /* mlockall: no page of the space is swapped, heap and stack too */
+	uint32_t   membarrier_reg; /* MEMBARRIER_CMD_REGISTER_* bits this space asked for (Linux
+	                            * mm->membarrier_state): kept by fork, gone at exec */
 	uint32_t   test_hook;  /* PR_RANIX_TEST_HOOK, test kernels only (kernel/mm/reclaim.c) */
 	uint32_t   magic;      /* VM_SPACE_MAGIC; corruption/use-after-free tripwire */
 	long       fork_copied;/* vm_copy: pages copied for the child at once (pinned), to charge it */

@@ -2325,29 +2325,48 @@ static long sys_prctl(int option, uint64_t arg2, uint64_t arg3, uint64_t arg4, u
 
 /* membarrier(2). QUERY returns the supported-command bitmask; GLOBAL and the
  * PRIVATE/GLOBAL _EXPEDITED commands run a real cross-CPU full barrier via the
- * IPI broadcast. The REGISTER_* variants are no-op success (no per-process
- * registration state needed for our unconditional barrier). */
+ * IPI broadcast (an interrupt return serializes the core, so SYNC_CORE is the
+ * same barrier). As Linux, a PRIVATE_EXPEDITED command needs its REGISTER_ one
+ * first (EPERM otherwise; LTP membarrier01 case 3 got success), the
+ * registration belongs to the address space, and GET_REGISTRATIONS reads it. */
 #define MEMBARRIER_CMD_QUERY                       0
 #define MEMBARRIER_CMD_GLOBAL                      (1 << 0)
 #define MEMBARRIER_CMD_GLOBAL_EXPEDITED            (1 << 1)
 #define MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED   (1 << 2)
 #define MEMBARRIER_CMD_PRIVATE_EXPEDITED           (1 << 3)
 #define MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED  (1 << 4)
+#define MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE (1 << 5)
+#define MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE (1 << 6)
+#define MEMBARRIER_CMD_GET_REGISTRATIONS           (1 << 9)
 static long sys_membarrier(int cmd, unsigned int flags)
 {
 	if (flags) return -EINVAL;
+	vm_space_t *vs = task_current()->vm;
 	switch (cmd) {
 	case MEMBARRIER_CMD_QUERY:
 		return MEMBARRIER_CMD_GLOBAL | MEMBARRIER_CMD_GLOBAL_EXPEDITED |
 		       MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED |
 		       MEMBARRIER_CMD_PRIVATE_EXPEDITED |
-		       MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED;
+		       MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED |
+		       MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE |
+		       MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE |
+		       MEMBARRIER_CMD_GET_REGISTRATIONS;
 	case MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED:
 	case MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED:
+	case MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE:
+		__atomic_fetch_or(&vs->membarrier_reg, (uint32_t)cmd, __ATOMIC_SEQ_CST);
+		return 0;
+	case MEMBARRIER_CMD_GET_REGISTRATIONS:
+		return (long)__atomic_load_n(&vs->membarrier_reg, __ATOMIC_SEQ_CST);
+	case MEMBARRIER_CMD_PRIVATE_EXPEDITED:
+	case MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE:
+		/* the REGISTER_ command is the one bit above */
+		if (!(__atomic_load_n(&vs->membarrier_reg, __ATOMIC_SEQ_CST) & ((uint32_t)cmd << 1)))
+			return -EPERM;
+		smp_membarrier();
 		return 0;
 	case MEMBARRIER_CMD_GLOBAL:
 	case MEMBARRIER_CMD_GLOBAL_EXPEDITED:
-	case MEMBARRIER_CMD_PRIVATE_EXPEDITED:
 		smp_membarrier();
 		return 0;
 	default:

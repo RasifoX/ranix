@@ -693,6 +693,15 @@ static uint8_t fork_exit_signal(process_t *parent, uint64_t clone_flags)
 	return (es == 0 || es > NSIG) ? EXIT_SIG_NONE : es == SIGCHLD ? 0 : (uint8_t)es;
 }
 
+/* What a forked address space carries over besides its pages: they stay
+ * charged where they are, its page tables are new, and so are the copies
+ * vm_copy made of pinned pages; the membarrier registrations, as Linux's dup_mm. */
+static void fork_vm_carry(vm_space_t *child, const vm_space_t *parent)
+{
+	child->pt_charged = parent->pt_charged;
+	child->membarrier_reg = parent->membarrier_reg;
+}
+
 static pid_t do_fork(uint64_t clone_flags, uint64_t newsp, struct asess *enter, uint32_t *ctid)
 {
 	reap_dead_threads();
@@ -763,9 +772,7 @@ static pid_t do_fork(uint64_t clone_flags, uint64_t newsp, struct asess *enter, 
 	/* expensive ops: vm_copy (TLB flush), fd dup, VMA list — all outside sched_lock */
 	child->vm = vm_copy(parent->vm);
 	if (!child->vm) goto fail_early;
-	/* Its pages stay charged where they are; its page tables are new, and so
-	 * are the copies vm_copy made of pinned pages. */
-	child->vm->pt_charged = parent->vm->pt_charged;
+	fork_vm_carry(child->vm, parent->vm);
 	if (cgroup_charge_mem(child->vm, enter ? asess_cgroup(enter) : parent->cgroup,
 	                      child->vm->pt_charged + child->vm->fork_copied * (long)PAGE_SIZE) != 0) {
 		child->vm->pt_charged = 0;

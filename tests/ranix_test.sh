@@ -554,6 +554,7 @@ check "c-fsuidfork"       "OK"                 "$(timeout 30 /bin/test_fsuidfork
 check "c-mremapfile-ext"   "OK"                 "$(timeout 30 /bin/test_mremapfile /mnt 2>&1 | tail -1)"
 check "c-mremapfile-shm"   "OK"                 "$(timeout 30 /bin/test_mremapfile /dev/shm 2>&1 | tail -1)"
 check "c-inotifyumount"   "OK"                 "$(timeout 30 /bin/test_inotifyumount 2>&1 | tail -1)"
+check "c-membarreg"       "OK"                 "$(timeout 30 /bin/test_membarreg 2>&1 | tail -1)"
 check "c-chrootrm"    "OK"            "$(timeout 120 /bin/test_chrootrm 2>&1 | tail -1)"
 check "c-loopdev"     "OK"            "$(timeout 60 /bin/test_loopdev 2>&1 | tail -1)"
 check "c-sysdevblk"   "OK"            "$(timeout 60 /bin/test_sysdevblk 2>&1 | tail -1)"

@@ -21,6 +21,8 @@ int main(void)
 	long mask = membarrier(MEMBARRIER_CMD_QUERY, 0);
 	if (mask <= 0) { printf("membarrier-fail query=%ld\n", mask); return 0; }
 
+	/* as on Linux, the private command needs its registration first (EPERM) */
+	membarrier(MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0);
 	long r = membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0);
 	if (r != 0 && !(r == -1 && errno == ENOSYS)) {
 		printf("membarrier-fail private=%ld errno=%d\n", r, errno);
