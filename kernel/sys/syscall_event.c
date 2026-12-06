@@ -546,6 +546,7 @@ static long sys_memfd_create(const char *uname, unsigned int flags)
 #define IN_MOVED_TO      0x00000080u
 #define IN_DELETE_SELF   0x00000400u
 #define IN_MOVE_SELF     0x00000800u
+#define IN_UNMOUNT       0x00002000u
 #define IN_IGNORED       0x00008000u
 #define IN_ALL_EVENTS    0x00000ffffu
 
@@ -1000,6 +1001,32 @@ static long sys_inotify_add_watch(int ifd, const char *upath, uint32_t mask)
     spin_unlock_irq(&inst->lock, f);
     spin_unlock_irq(&inot_pool_lock, pl);
     return wd;
+}
+
+/* A filesystem went away from mp (canonical): every watch on it or below it
+ * ends with IN_UNMOUNT then IN_IGNORED, as Linux's fsnotify_unmount_inodes. A
+ * reader of such a watch waited for ever (LTP inotify03). */
+static void inotify_unmount(const char *mp)
+{
+    size_t ml = strlen(mp);
+    if (ml == 1) ml = 0;   /* "/": everything is below it */
+    uint64_t pl = spin_lock_irq(&inot_pool_lock);
+    for (inotify_t *inst = inot_list; inst; inst = inst->next) {
+        uint64_t f = spin_lock_irq(&inst->lock);
+        for (inot_watch_t **pp = &inst->watches; *pp; ) {
+            inot_watch_t *wt = *pp;
+            int on = strncmp(wt->path, mp, ml) == 0 && (wt->path[ml] == '\0' || wt->path[ml] == '/');
+            if (!on) { pp = &wt->next; continue; }
+            inot_queue(inst, wt->wd, IN_UNMOUNT, 0, NULL);
+            inot_queue(inst, wt->wd, IN_IGNORED, 0, NULL);
+            *pp = wt->next;
+            inst->nwatches--;
+            kfree(wt->path);
+            kfree(wt);
+        }
+        spin_unlock_irq(&inst->lock, f);
+    }
+    spin_unlock_irq(&inot_pool_lock, pl);
 }
 
 /* the watch ends with an IN_IGNORED, as on Linux */

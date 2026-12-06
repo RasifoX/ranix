@@ -1181,6 +1181,7 @@ static long sys_mount(const char *source, const char *target, const char *fstype
 #define UMOUNT_NOFOLLOW 8
 
 static long umount2_path(process_t *me, const char *kpath, int flags);
+static void umount_notify(const char *kpath);
 
 static long sys_umount2(const char *target, int flags)
 {
@@ -1209,7 +1210,20 @@ static long umount2_path(process_t *me, const char *kpath, int flags)
 	vfs_stat_t st;
 	if ((flags & UMOUNT_NOFOLLOW) && vfs_lstat(kpath, &st) == 0 && S_ISLNK(st.mode)) return -EINVAL;
 	int r = (flags & MNT_EXPIRE) ? vfs_umount_expire(kpath) : vfs_umount(kpath, flags & MNT_DETACH);
+	if (r == 0) umount_notify(kpath);
 	return r == 0 || r == -EBUSY || r == -EAGAIN || r == -ENOENT ? r : -EINVAL;
+}
+
+/* the watches on what was unmounted end (inotify_unmount), by canonical path */
+static void umount_notify(const char *kpath)
+{
+	char *c = kmalloc(PATH_MAX);
+	if (!c) return;
+	strncpy(c, kpath, PATH_MAX - 1);
+	c[PATH_MAX - 1] = '\0';
+	path_normalize(c);
+	inotify_unmount(c);
+	kfree(c);
 }
 
 static long sys_sethostname(const char *name, size_t len)
