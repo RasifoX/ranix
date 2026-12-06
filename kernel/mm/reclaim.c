@@ -379,11 +379,12 @@ static void kswapd(void)
  * arg2 is a bit set: 1 this swap race, 2 a pause inside a pty master's close
  * (kernel/fs/pty.c), 4 a pause in rename between the filesystem's answer and
  * the dentry update (kernel/vfs.c), 8 the same between a create's answer and
- * caching the new name (kernel/vfs.c), 0 none. */
+ * caching the new name (kernel/vfs.c), 16 the same in a remove between
+ * detaching the name's dentries and the filesystem's answer, 0 none. */
 long swap_test_hook_set(uint64_t on)
 {
 	process_t *p = task_current();
-	if (!cmdline_has("ranix.test_hooks") || on > 15 || !p || !p->vm) return -EINVAL;
+	if (!cmdline_has("ranix.test_hooks") || on > 31 || !p || !p->vm) return -EINVAL;
 	p->vm->test_hook = (uint32_t)on;
 	return 0;
 }
