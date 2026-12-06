@@ -618,6 +618,32 @@ static long mmap_file_copy(const mmap_file_t *m)
 	return (long)va;
 }
 
+/* mremap without MREMAP_MAYMOVE of a copied shared mapping (a file with no page
+ * cache: filecopy): the file's next pages copied in right after it, a mapping
+ * and a write-back entry of their own, as a grow of an anonymous one adds a
+ * VMA (LTP mmap16 on ext4 with 1 KiB blocks). The range is free: the caller
+ * looked. */
+static long mremap_grow_copy(process_t *p, uint64_t old_addr, size_t old_size, size_t new_size, uint32_t vf)
+{
+	uint64_t off;
+	vfs_file_t *f = filecopy_file_at(p->vm, old_addr + old_size - PAGE_SIZE, &off);
+	if (!f) return -ENOMEM;
+	long r = -ENOMEM;
+	if (!mmap_over_rlimit(p, new_size - old_size)) {
+		int prot = (vf & VMA_READ ? PROT_READ : 0) | (vf & VMA_WRITE ? PROT_WRITE : 0) |
+		           (vf & VMA_EXEC ? PROT_EXEC : 0);
+		uint32_t vmflags = VM_USER | (prot & PROT_READ ? VM_READ : 0) | (prot & PROT_WRITE ? VM_WRITE : 0) |
+		                   (prot & PROT_EXEC ? VM_EXEC : 0);
+		mmap_file_t m = { .p = p, .f = f, .va = old_addr + old_size, .off = off + PAGE_SIZE,
+		                  .len = new_size - old_size, .prot = prot, .flags = MAP_SHARED,
+		                  .ro_shared = (vf & VMA_NOWRITE) != 0, .vmflags = vmflags,
+		                  .noexec = (vf & VMA_NOEXEC) != 0 };
+		r = mmap_file_copy(&m);
+	}
+	fput(f);
+	return r < 0 ? r : (long)old_addr;
+}
+
 /* File-backed mmap at va: checks the open mode, then maps by the file's kind. */
 static long mmap_file(process_t *p, uint64_t va, size_t len, int prot, int flags, int fd, uint64_t off, uint32_t vmflags)
 {

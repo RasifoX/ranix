@@ -917,6 +917,10 @@ void copy_creds(process_t *child, const process_t *parent)
 	sched_fork(child, parent);   /* how it is scheduled, too */
 	child->uid  = parent->uid;  child->euid = parent->euid; child->suid = parent->suid;
 	child->gid  = parent->gid;  child->egid = parent->egid; child->sgid = parent->sgid;
+	/* the filesystem ids too, as Linux copies the whole cred: a child of a
+	 * setfsuid() caller opened files as its euid (LTP setfsuid04) */
+	child->fsuid = parent->fsuid; child->fs_uid_set = parent->fs_uid_set;
+	child->fsgid = parent->fsgid; child->fs_gid_set = parent->fs_gid_set;
 	child->ngroups = parent->ngroups;
 	memcpy(child->groups, parent->groups, sizeof child->groups);
 	child->cap_permitted   = parent->cap_permitted;

@@ -152,6 +152,21 @@ void filecopy_drop(vm_space_t *vs, uint64_t va, uint64_t len)
 	fc_range(vs, va, len, 1);
 }
 
+vfs_file_t *filecopy_file_at(vm_space_t *vs, uint64_t va, uint64_t *off)
+{
+	vfs_file_t *f = NULL;
+	mutex_lock(&fc_lock);
+	for (filecopy_t *e = fc_list; e; e = e->next)
+		if (e->vs == vs && va >= e->va && va < e->va + e->len) {
+			f = e->f;
+			*off = e->off + (va & ~(uint64_t)(PAGE_SIZE - 1)) - e->va;
+			atomic_fetch_add32((volatile uint32_t *)&f->refcount, 1);
+			break;
+		}
+	mutex_unlock(&fc_lock);
+	return f;
+}
+
 int filecopy_add(vm_space_t *vs, uint64_t va, uint64_t len, vfs_file_t *f, uint64_t off)
 {
 	uint64_t n = len / PAGE_SIZE;

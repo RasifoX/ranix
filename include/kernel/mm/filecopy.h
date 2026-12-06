@@ -22,5 +22,7 @@ int  filecopy_add(vm_space_t *vs, uint64_t va, uint64_t len, struct vfs_file *f,
 void filecopy_sync(vm_space_t *vs, uint64_t va, uint64_t len);
 /* Write back, then forget [va, va+len): it is being unmapped or replaced. */
 void filecopy_drop(vm_space_t *vs, uint64_t va, uint64_t len);
+/* The file behind the copied page at va, held (fput it), and its offset; or NULL */
+struct vfs_file *filecopy_file_at(vm_space_t *vs, uint64_t va, uint64_t *off);
 
 #endif

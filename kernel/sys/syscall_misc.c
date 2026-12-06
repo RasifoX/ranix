@@ -506,6 +506,32 @@ static long mremap_fixed(process_t *p, uint64_t old_addr, size_t old_size, size_
 	return (long)new_addr;
 }
 
+static int mmap_over_rlimit(process_t *p, size_t len);
+static long mremap_grow_copy(process_t *p, uint64_t old_addr, size_t old_size, size_t new_size, uint32_t vf);
+
+/* mremap without MREMAP_MAYMOVE of a file mapping, the range after it free:
+ * the VMA itself grows, its new pages the file's next ones, faulted in as any
+ * (Linux vma_expand). The file mapping said ENOMEM (LTP mmap16: a one-block
+ * shared mapping grown to two pages). Only the VMA's own end grows. */
+static long mremap_grow_file(process_t *p, uint64_t old_addr, size_t old_size, size_t new_size)
+{
+	if (mmap_over_rlimit(p, new_size - old_size)) return -ENOMEM;
+	vm_space_t *vs = p->vm;
+	uint64_t f = spin_lock_irq(&vs->fault_lock);
+	vma_t *v = vma_find_locked(vs, old_addr);
+	long r = -ENOMEM;
+	if (v && v->file && v->vaddr + v->size == old_addr + old_size) {
+		vma_t *n = vma_first_after_locked(vs, old_addr + old_size);   /* the range must still be free */
+		if (!n || n->vaddr >= old_addr + new_size) {
+			v->size += new_size - old_size;
+			vs->mapped += new_size - old_size;
+			r = (long)old_addr;
+		}
+	}
+	spin_unlock_irq(&vs->fault_lock, f);
+	return r;
+}
+
 static long sys_mremap(uint64_t old_addr, size_t old_size, size_t new_size,
                        int flags, uint64_t new_addr)
 {
@@ -552,6 +578,10 @@ static long sys_mremap(uint64_t old_addr, size_t old_size, size_t new_size,
 			for (vma_t *n = p->vm->vmas; n; n = n->next)
 				if (a >= n->vaddr && a < n->vaddr + n->size) return -ENOMEM;
 		}
+		if (v && v->file && !(v->flags & VMA_ANON)) return mremap_grow_file(p, old_addr, old_size, new_size);
+		if (v && !v->file && (v->flags & VMA_SHARED) && !(v->flags & VMA_ANON) &&
+		    v->vaddr + v->size == old_addr + old_size)
+			return mremap_grow_copy(p, old_addr, old_size, new_size, v->flags);
 		if (!v || !(v->flags & VMA_ANON) || (v->flags & VMA_SHARED)) return -ENOMEM;
 		int prot = (v->flags & VMA_READ ? PROT_READ : 0) | (v->flags & VMA_WRITE ? PROT_WRITE : 0) |
 		           (v->flags & VMA_EXEC ? PROT_EXEC : 0);
