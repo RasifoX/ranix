@@ -144,8 +144,9 @@ static long sys_unlink(const char *path)
 	vfs_stat_t vs = {0};
 	if (vfs_lstat(kp, &vs) != 0) return -ENOENT;
 	if (S_ISDIR(vs.mode)) return -EISDIR;
-	r = vfs_unlink(kp);
-	return r == -30 || r == -16 || r == -13 || r == -1 ? r : (r == 0 ? 0 : -2);
+	r = vfs_remove(kp, 0);
+	return r == -EROFS || r == -EBUSY || r == -EACCES || r == -EPERM || r == -ENOTDIR || r == -EISDIR || r == -ENOTEMPTY
+	       ? r : (r == 0 ? 0 : -ENOENT);
 }
 
 /* Linux do_rmdir: a last component "." is EINVAL and ".." is ENOTEMPTY, judged
@@ -186,8 +187,9 @@ static long sys_unlinkat(int dirfd, const char *path, int flags)
 	} else {
 		if (S_ISDIR(vs.mode)) return -EISDIR;
 	}
-	r = vfs_unlink(kp);
-	return r == -30 || r == -16 || r == -13 || r == -1 ? r : (r == 0 ? 0 : -2);
+	r = vfs_remove(kp, (flags & AT_REMOVEDIR) != 0);
+	return r == -EROFS || r == -EBUSY || r == -EACCES || r == -EPERM || r == -ENOTDIR || r == -EISDIR || r == -ENOTEMPTY
+	       ? r : (r == 0 ? 0 : -ENOENT);
 }
 
 /* rename takes two paths; stage them on the heap so the kernel-stack frame
@@ -250,8 +252,9 @@ static long sys_rmdir(const char *path)
 		}
 	}
 	if (!vs.rmdir_own) { int e = dir_is_empty(kp); if (e < 0) return e; if (!e) return -ENOTEMPTY; }
-	r = vfs_unlink(kp);
-	return r == -30 || r == -16 || r == -13 || r == -1 ? r : (r == 0 ? 0 : -2);
+	r = vfs_remove(kp, 1);
+	return r == -EROFS || r == -EBUSY || r == -EACCES || r == -EPERM || r == -ENOTDIR || r == -EISDIR || r == -ENOTEMPTY
+	       ? r : (r == 0 ? 0 : -ENOENT);
 }
 
 /* ── stat syscalls ───────────────────────────────────────── */

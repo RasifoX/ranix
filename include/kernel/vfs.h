@@ -198,6 +198,11 @@ typedef struct {
     int               (*mkdir)(struct vfs_inode *dir, const char *name, mode_t mode);
     int               (*mknod)(struct vfs_inode *dir, const char *name, mode_t mode, dev_t dev);
     int               (*unlink)(struct vfs_inode *dir, const char *name);
+    /* unlink (want_dir 0) or rmdir (1) with the name's kind checked under the
+     * filesystem's own lock, as Linux's separate ops: a name that turned into a
+     * directory is EISDIR, into a file ENOTDIR, never removed. NULL: unlink,
+     * after the VFS's own (earlier, unlocked) check */
+    int               (*remove)(struct vfs_inode *dir, const char *name, int want_dir);
     int               (*readdir)(struct vfs_inode *dir, uint32_t idx, vfs_dirent_t *out);
     int               (*stat)(struct vfs_inode *inode, vfs_stat_t *out);
     int               (*rename)(struct vfs_inode *old_dir, const char *old_name,
@@ -648,6 +653,7 @@ int        vfs_is_anon_pipe(const vfs_inode_t *in);   /* pipe(2)'s, not a FIFO o
 void      *pipe_of(vfs_file_t *file);                 /* the pipe behind an end, or NULL */
 ssize_t    pipe_peek(vfs_file_t *file, void *kbuf, size_t len, int nonblock);   /* tee(2) */
 int        vfs_unlink(const char *path);
+int        vfs_remove(const char *path, int want_dir);   /* unlink (0) / rmdir (1), the kind checked by the fs where it can */
 int        vfs_kernel_install(const char *path, const void *data, size_t len);
 int        vfs_symlink(const char *target, const char *linkpath);
 

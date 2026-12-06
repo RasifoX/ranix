@@ -251,6 +251,20 @@ static int ramfs_unlink_locked(vfs_inode_t *dir, const char *name)
 	return 0;
 }
 
+/* rmdir (want_dir 1) or unlink (0): the kind the caller saw is checked again
+ * under dir_lock, where it cannot change */
+static int ramfs_remove_locked(vfs_inode_t *dir, const char *name, int want_dir)
+{
+	ramfs_dir_t *rd = dir->priv;
+	if (!rd) return -ENOENT;
+	ramfs_entry_t *e = rd_find(rd, name);
+	if (!e) return -ENOENT;
+	if (want_dir == 1 && !S_ISDIR(e->inode->mode)) return -ENOTDIR;
+	if (want_dir == 0 && S_ISDIR(e->inode->mode)) return -EISDIR;
+	return ramfs_unlink_locked(dir, name);
+}
+
+
 static int ramfs_readdir_locked(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	if (!S_ISDIR(dir->mode)) return -ENOTDIR;   /* a file's priv is its pages */
@@ -391,6 +405,7 @@ DIR_LOCKED(ramfs_create, (vfs_inode_t *d, const char *n, mode_t m), (d, n, m))
 DIR_LOCKED(ramfs_mknod, (vfs_inode_t *d, const char *n, mode_t m, dev_t v), (d, n, m, v))
 DIR_LOCKED(ramfs_mkdir, (vfs_inode_t *d, const char *n, mode_t m), (d, n, m))
 DIR_LOCKED(ramfs_unlink, (vfs_inode_t *d, const char *n), (d, n))
+DIR_LOCKED(ramfs_remove, (vfs_inode_t *d, const char *n, int w), (d, n, w))
 DIR_LOCKED(ramfs_readdir, (vfs_inode_t *d, uint32_t i, vfs_dirent_t *o), (d, i, o))
 /* renameat2's flags under dir_lock: NOREPLACE finds no target before it moves;
  * EXCHANGE trades the two entries' inodes, a directory that changes parent
@@ -428,6 +443,7 @@ static vfs_iops_t ramfs_iops = {
 	.mkdir    = ramfs_mkdir,
 	.mknod    = ramfs_mknod,
 	.unlink   = ramfs_unlink,
+	.remove   = ramfs_remove,
 	.readdir  = ramfs_readdir,
 	.rename   = ramfs_rename,
 	.rename2  = ramfs_rename2,

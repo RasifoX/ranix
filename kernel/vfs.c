@@ -4376,6 +4376,15 @@ static int dentry_child_pinned(vfs_dentry_t *dir, const char *name)
 
 int vfs_unlink(const char *path)
 {
+	return vfs_remove(path, -1);
+}
+
+/* want_dir: 1 rmdir, 0 unlink, -1 any (the kernel's own removes). A filesystem
+ * with ->remove checks the kind under its lock: the caller's lstat ran
+ * unlocked, and a name that turned into another kind since was removed anyway
+ * (rmdir took a file a racing creat had made). */
+int vfs_remove(const char *path, int want_dir)
+{
 	const char *fname;
 	char *dir_path = vfs_parent_alloc(path, &fname);
 	if (!dir_path) return -ENOMEM;
@@ -4399,7 +4408,9 @@ int vfs_unlink(const char *path)
 		if (vi) { isdir = S_ISDIR(vi->mode) ? IN_ISDIR : 0; if (!vi->cached) vfs_inode_free(vi); }
 	}
 	vfs_dentry_t *detached = names_detach(parent, fname);
-	int r = parent->inode->iops->unlink(parent->inode, fname);
+	int r = want_dir >= 0 && parent->inode->iops->remove
+	        ? parent->inode->iops->remove(parent->inode, fname, want_dir)
+	        : parent->inode->iops->unlink(parent->inode, fname);
 	/* Every filesystem names a missing name -ENOENT; -1 is EPERM. The VFS used to
 	 * guess (a name still there after the call: EPERM), and a name re-created by
 	 * a racing task turned a plain ENOENT into EPERM (rmdirrace on ramfs). */
