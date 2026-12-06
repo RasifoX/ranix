@@ -358,6 +358,7 @@ typedef struct process {
 
 	struct asess   *asess;         /* agent session; set before the task can run, cleared only at exit */
 	int             walk_denied;   /* this syscall's path walk stopped at a directory it may not search */
+	uint8_t         walk_keep_expire;   /* umount2's walks: entering a mount leaves its MNT_EXPIRE mark */
 	int             walk_err;      /* errno of its first walk that failed for another reason than a missing name */
 	int             walking;       /* this syscall has walked a path; see the deferred frees in vfs.c */
 	char           *walk_anchor[2]; /* this syscall's dirfd paths; see walk_anchored in vfs.c */

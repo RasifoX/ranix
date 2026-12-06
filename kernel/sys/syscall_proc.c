@@ -2059,8 +2059,8 @@ static long exec_resolve_shebang(process_t *p, char **kpathp, char **pre, int *p
 		if (vfs_stat(kpath, &st) != 0) SHEBANG_FAIL(-2);
 		if (!exec_permitted(&st, p)) SHEBANG_FAIL(-13);   /* EACCES */
 		char hdr[SHEBANG_LINE_MAX + 1];
-		int fd = vfs_open(kpath, O_RDONLY, 0);
-		if (fd < 0) SHEBANG_FAIL(-2);
+		int fd = vfs_open_exec(kpath);   /* the kernel's read, as open_exec: execute-only runs */
+		if (fd < 0) SHEBANG_FAIL(fd < -1 ? fd : -2);
 		long got = vfs_read(fd, hdr, sizeof(hdr) - 1);
 		vfs_close(fd);
 		if (got < 2 || hdr[0] != '#' || hdr[1] != '!') break;   /* not a script */
@@ -2288,7 +2288,7 @@ static long exec_load_interp(process_t *p, vm_space_t *new_vm, const elf_info_t 
 		ipath = iabs;
 	}
 	vfs_stat_t ist = {0};
-	int ifd = (vfs_stat(ipath, &ist) != 0 || ist.size == 0) ? -1 : vfs_open(ipath, O_RDONLY, 0);
+	int ifd = (vfs_stat(ipath, &ist) != 0 || ist.size == 0) ? -1 : vfs_open_exec(ipath);   /* PT_INTERP: open_exec too */
 	if (iabs) kfree(iabs);
 	if (ifd < 0) return -ENOEXEC;
 
@@ -2650,8 +2650,8 @@ static long do_execve(char *kpath, char * const argv[], char * const envp[])
 	int secure_exec = (new_euid != p->euid) || (new_egid != p->egid);
 	if (secure_exec) a.envc = exec_scrub_env(a.kenvp, a.envc);
 
-	int fd = vfs_open(kpath, O_RDONLY, 0);
-	if (fd < 0) { EXEC_STAGE_FREE(); return -ENOENT; }
+	int fd = vfs_open_exec(kpath);   /* an execute-only file runs (LTP prctl06) */
+	if (fd < 0) { EXEC_STAGE_FREE(); return fd < -1 ? fd : -ENOENT; }
 	if (exec_text_busy(p, fd)) { vfs_close(fd); EXEC_STAGE_FREE(); return -ETXTBSY; }
 	char exe_real[PROC_NAME_MAX];
 	exec_real_path(p, fd, exe_real);

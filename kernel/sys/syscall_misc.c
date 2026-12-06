@@ -1150,6 +1150,8 @@ static long sys_mount(const char *source, const char *target, const char *fstype
 #define MNT_EXPIRE      4
 #define UMOUNT_NOFOLLOW 8
 
+static long umount2_path(process_t *me, const char *kpath, int flags);
+
 static long sys_umount2(const char *target, int flags)
 {
 	/* as Linux: unknown bits, and MNT_EXPIRE with FORCE or DETACH, are EINVAL;
@@ -1162,9 +1164,21 @@ static long sys_umount2(const char *target, int flags)
 	if (r) return r;
 	/* Linux ksys_umount: the lookup (ENOENT, ENAMETOOLONG, ...) comes before
 	 * can_umount's may_mount (EPERM) and its EINVAL for a non-mountpoint */
-	if (!vfs_dentry_resolve(kpath)) return task_current()->walk_denied ? -EACCES : -ENOENT;
-	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
-	r = (flags & MNT_EXPIRE) ? vfs_umount_expire(kpath) : vfs_umount(kpath, flags & MNT_DETACH);
+	process_t *me = task_current();
+	me->walk_keep_expire = 1;
+	r = umount2_path(me, kpath, flags);
+	me->walk_keep_expire = 0;
+	return r;
+}
+
+static long umount2_path(process_t *me, const char *kpath, int flags)
+{
+	if (!vfs_dentry_resolve(kpath)) return me->walk_denied ? -EACCES : -ENOENT;
+	if (!capable_task(me, CAP_SYS_ADMIN)) return -EPERM;
+	/* UMOUNT_NOFOLLOW: a symlink names itself, never a mountpoint (LTP umount2_02) */
+	vfs_stat_t st;
+	if ((flags & UMOUNT_NOFOLLOW) && vfs_lstat(kpath, &st) == 0 && S_ISLNK(st.mode)) return -EINVAL;
+	int r = (flags & MNT_EXPIRE) ? vfs_umount_expire(kpath) : vfs_umount(kpath, flags & MNT_DETACH);
 	return r == 0 || r == -EBUSY || r == -EAGAIN || r == -ENOENT ? r : -EINVAL;
 }
 
@@ -1513,17 +1527,34 @@ static long sys_copy_file_range(int fd_in, off_t *off_in, int fd_out, off_t *off
 	process_t *p = task_current();
 	vfs_file_t *fi = fget(p->fds, fd_in);
 	vfs_file_t *fo = fget(p->fds, fd_out);
-	int bad = !fi || !fo || (fi->flags & 3) == O_WRONLY || (fo->flags & 3) == O_RDONLY ||
-	          (fo->flags & O_APPEND);
+	/* Linux order: a missing fd, then generic_file_rw_checks (directory EISDIR,
+	 * anything but a regular file EINVAL), then the open modes (EBADF) */
+	int nofd = !fi || !fo;
+	int bad = !nofd && ((fi->flags & 3) == O_WRONLY || (fo->flags & 3) == O_RDONLY ||
+	                    (fo->flags & O_APPEND));
 	int reg = fi && fo && fi->inode && fo->inode && S_ISREG(fi->inode->mode) && S_ISREG(fo->inode->mode);
 	int dir = fi && fo && fi->inode && fo->inode && (S_ISDIR(fi->inode->mode) || S_ISDIR(fo->inode->mode));
-	int same = reg && fi->inode == fo->inode;
+	/* one file: the same inode, or two copies of one (ext2 hands each open its
+	 * own vfs inode) on one filesystem */
+	vfs_stat_t si = {0}, so = {0};   /* as fstat sees them: a copy's own fields may lag */
+	if (reg) { vfs_inode_getattr(fi->inode, &si); vfs_inode_getattr(fo->inode, &so); }
+	int same = reg && (fi->inode == fo->inode || (fi->sdev && fi->sdev == fo->sdev && si.ino == so.ino));
+	uint64_t size_in = si.size;
+	/* generic_copy_file_checks, before a byte moves: swap owns its blocks
+	 * (ETXTBSY), an immutable target takes no write (EPERM). Found by the write
+	 * after the read, they left the source's position moved on (LTP
+	 * copy_file_range02's overlap case then saw no overlap). */
+	int swap = reg && (fi->inode->swapfile || fo->inode->swapfile);
+	int immut = reg && IS_IMMUTABLE(fo->inode);
 	off_t in_pos = fi ? fi->pos : 0, out_pos = fo ? fo->pos : 0;
 	if (fi) fput(fi);
 	if (fo) fput(fo);
-	if (bad) return -EBADF;
+	if (nofd) return -EBADF;
 	if (dir) return -EISDIR;
 	if (!reg) return -EINVAL;
+	if (bad) return -EBADF;
+	if (swap) return -ETXTBSY;
+	if (immut) return -EPERM;
 	KBUF(buf, 4096);
 	if (!buf) return -ENOMEM;
 	/* When an offset pointer is given, read/write at that offset (pread and
@@ -1535,8 +1566,15 @@ static long sys_copy_file_range(int fd_in, off_t *off_in, int fd_out, off_t *off
 	if (off_in  && copy_from_user(&in_off,  off_in,  sizeof(in_off))  != 0) return -EFAULT;
 	if (off_out && copy_from_user(&out_off, off_out, sizeof(out_off)) != 0) return -EFAULT;
 	if (in_off < 0 || out_off < 0) return -EINVAL;
-	/* the ranges of one file must not overlap (Linux generic_copy_file_checks) */
-	if (same && len && in_off < out_off + (off_t)len && out_off < in_off + (off_t)len) return -EINVAL;
+	/* Linux generic_copy_file_checks: offsets that would wrap are EOVERFLOW; the
+	 * count is cut at the source's end, then the ranges of one file must not
+	 * overlap (EINVAL) */
+	if ((uint64_t)in_off + len < (uint64_t)in_off || (uint64_t)out_off + len < (uint64_t)out_off)
+		return -EOVERFLOW;
+	uint64_t cnt = (uint64_t)in_off >= size_in ? 0 : len;
+	if (cnt > size_in - (uint64_t)in_off) cnt = size_in - (uint64_t)in_off;
+	if (same && cnt && (uint64_t)out_off + cnt > (uint64_t)in_off && (uint64_t)out_off < (uint64_t)in_off + cnt)
+		return -EINVAL;
 
 	size_t done = 0;
 	/* an endless source and sink must stay killable */
@@ -1548,7 +1586,11 @@ static long sys_copy_file_range(int fd_in, off_t *off_in, int fd_out, off_t *off
 		long r = off_in ? vfs_pread(fd_in, buf, chunk, in_off) : vfs_read(fd_in, buf, chunk);
 		if (r <= 0) { if (done == 0 && r < 0) return r; break; }
 		long w = off_out ? vfs_pwrite(fd_out, buf, (size_t)r, out_off) : vfs_write(fd_out, buf, (size_t)r);
-		if (w < 0) { if (done == 0) return w; break; }
+		if (w < 0) {
+			if (!off_in) vfs_seek(fd_in, in_off, SEEK_SET);   /* give back what was read */
+			if (done == 0) return w;
+			break;
+		}
 		if (w < r && !off_in) vfs_seek(fd_in, in_off + w, SEEK_SET);   /* give back what was read but not written */
 		in_off  += w;
 		out_off += w;

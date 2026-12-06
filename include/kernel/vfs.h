@@ -84,6 +84,8 @@
 #endif
 #ifndef O_PATH
 #define O_PATH      0x200000   /* 010000000: names a file, opens nothing (same on every Linux ABI) */
+#define O_KEXEC     0x40000000 /* kernel only (Linux __FMODE_EXEC): execve's open, checked for
+                                * execute, not read, so an execute-only file runs; vfs_open drops it */
 #endif
 
 /* *at() flags — arch-generic in the Linux uapi (asm-generic/fcntl.h) */
@@ -585,7 +587,8 @@ struct process;
 void       vfs_walk_done(struct process *p);
 void       fifo_free_inode(vfs_inode_t *in);
 int        vfs_may_write(vfs_inode_t *in);   /* 0, or -13: DAC for the current task */
-int        vfs_may_open(vfs_inode_t *in, int acc);   /* 0, or -13: may the current task open in with O_ACCMODE acc */
+int        vfs_may_open(vfs_inode_t *in, int acc);
+int        vfs_open_exec(const char *path);   /* execve's read-only open of the image, needing execute permission */   /* 0, or -13: may the current task open in with O_ACCMODE acc */
 int        vfs_open_iflags_refused(const vfs_inode_t *in, int flags);   /* 0, or -EPERM: Linux may_open on immutable / append-only */
 int        vfs_may_enter(vfs_inode_t *dir);  /* 0, or -13: search permission on dir */
 int        vfs_may_search(vfs_inode_t *dir); /* 1, or 0 and the syscall reports EACCES */

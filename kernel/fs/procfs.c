@@ -428,6 +428,9 @@ static int fill_proc_status(char *buf, size_t sz, int pid)
 	/* bounding set: caps 0-40, none is ever dropped (see PR_CAPBSET_DROP) */
 	pb_str(&b, "CapBnd:\t"); pb_hex16(&b, (1ULL << 41) - 1);  pb_char(&b, '\n');
 	pb_str(&b, "CapAmb:\t"); pb_hex16(&b, p->cap_ambient);     pb_char(&b, '\n');
+	/* Linux's next line: what prctl(PR_SET_NO_NEW_PRIVS) set (LTP prctl06) */
+	pb_str(&b, "NoNewPrivs:\t"); pb_u64(&b, p->no_new_privs ? 1 : 0); pb_char(&b, '\n');
+	pb_str(&b, "Seccomp:\t"); pb_u64(&b, (uint64_t)p->seccomp_mode); pb_char(&b, '\n');
 	proc_put(p);
 	return (int)(sz - b.rem);
 }

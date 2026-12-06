@@ -1438,6 +1438,9 @@ static vfs_dentry_t *walk_enter_mounts(walk_t *w, vfs_dentry_t *d)
 		w->mnt[w->nmnt].root = m->root;
 		w->mnt[w->nmnt].mp   = d;
 		w->nmnt++;
+		/* a use of the mount clears its MNT_EXPIRE mark, as Linux mntput;
+		 * umount's own lookup does not (mntput_no_expire) */
+		if (m->expire_mark && !task_current()->walk_keep_expire) m->expire_mark = 0;
 		d = m->root;
 	}
 	return d;
@@ -3308,7 +3311,16 @@ int vfs_open(const char *path, int flags, mode_t mode)
 {
 	process_t *p = task_current();
 	if (!p->fds) return -1;
+	flags &= ~O_KEXEC;   /* never from a caller's flags */
 	return vfs_open_fds(p->fds, task_fsuid(p), task_fsgid(p), fs_umask_of((struct process *)p), path, flags, mode);
+}
+
+int vfs_open_exec(const char *path)
+{
+	process_t *p = task_current();
+	if (!p->fds) return -1;
+	return vfs_open_fds(p->fds, task_fsuid(p), task_fsgid(p), fs_umask_of((struct process *)p),
+	                    path, O_RDONLY | O_KEXEC, 0);
 }
 
 /* lexical canonicalization of an absolute path (collapse "//", ".", "..").
@@ -3707,6 +3719,7 @@ again:;
 		int accmode = 0;
 		if (acc == 0 || acc == 2) accmode |= MAY_READ;
 		if (acc == 1 || acc == 2) accmode |= MAY_WRITE;
+		if (flags & O_KEXEC) accmode = MAY_EXEC;   /* Linux open_exec: MAY_EXEC | MAY_OPEN */
 		int pr = vfs_check_perm(inode, accmode, uid, gid);
 		if (!pr) pr = vfs_open_iflags_refused(inode, flags);
 		if (pr) return pr;
