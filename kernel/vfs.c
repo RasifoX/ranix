@@ -2885,12 +2885,20 @@ static int umount_one(const char *path, int detach, int expire)
 		mnt  = mnt->next;
 	}
 	if (!mnt) { spin_unlock_irq(&vfs_lock, f); return -EINVAL; }
-	/* a bind holds its own root pinned; that hold is not a user of the tree */
+	/* a bind holds its own root pinned, and a directory bound onto itself is
+	 * its own mount point too: neither hold is a user of the tree */
+	int self = mnt->mountpoint == root;
 	if (mnt->pin_root) root->pins--;
+	if (self) root->pins--;
 	int busy = dentry_tree_pinned(root);
 	if (mnt->pin_root) root->pins++;
-	/* open files and mapped pages; the boot root's state outlives its entry */
-	if (!busy && !detach && mnt->busy && root != root_dentry) busy = mnt->busy(mnt->priv);
+	if (self) root->pins++;
+	/* open files and mapped pages; the boot root's state outlives its entry.
+	 * Not for a bind (pin_root): what busy() counts is the whole filesystem's,
+	 * open through any entry; a bind is busy only through its own (files and
+	 * pins above), as Linux counts the vfsmount. A bind of the root disk could
+	 * never be unmounted (LTP mount06, fanotify21 left theirs behind). */
+	if (!busy && !detach && mnt->busy && !mnt->pin_root && root != root_dentry) busy = mnt->busy(mnt->priv);
 	/* a file opened through this entry (Linux: the vfsmount is held), whichever
 	 * other entries show the same filesystem */
 	if (!busy && !detach && mnt->files && root != root_dentry) busy = 1;

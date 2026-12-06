@@ -564,6 +564,8 @@ check "c-splicedir"       "OK"                 "$(timeout 30 /bin/test_splicedir
 check "c-ficlone"         "OK"                 "$(timeout 30 /bin/test_ficlone /mnt /dev/shm 2>&1 | tail -1)"
 check "c-ioperm"          "OK"                 "$(timeout 30 /bin/test_ioperm 2>&1 | tail -1)"
 check "c-ovlrel"          "OK"                 "$(timeout 30 /bin/test_ovlrel 2>&1 | tail -1)"
+check "c-bindumount-ext"  "OK"                 "$(timeout 30 /bin/test_bindumount /mnt 2>&1 | tail -1)"
+check "c-bindumount-tmp"  "OK"                 "$(timeout 30 /bin/test_bindumount /tmp 2>&1 | tail -1)"
 check "c-vnethdr"         "OK"                 "$(timeout 30 /bin/test_vnethdr 2>&1 | tail -1)"
 check "c-chrootrm"    "OK"            "$(timeout 120 /bin/test_chrootrm 2>&1 | tail -1)"
 check "c-loopdev"     "OK"            "$(timeout 60 /bin/test_loopdev 2>&1 | tail -1)"
