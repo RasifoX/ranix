@@ -1499,7 +1499,9 @@ static ssize_t oom_adj_write(int pid, const void *buf, size_t len)
 }
 
 /* kernel.hostname: CAP_SYS_ADMIN, or the same in a UTS namespace of its own */
-static ssize_t hostname_write(const void *buf, size_t len)
+/* hostname (dom 0) or domainname (1): the caller's UTS namespace, as Linux's
+ * proc_do_uts_string; domainname said EPERM to root (LTP splice06) */
+static ssize_t uts_name_write(const void *buf, size_t len, int dom)
 {
 	if (len == 0 || len >= 65) return -EINVAL;
 	char tmp[65];
@@ -1513,8 +1515,9 @@ static ssize_t hostname_write(const void *buf, size_t len)
 		return -EPERM;
 	if (n > 0) {
 		uts_namespace_t *ns = current_uts();
-		memcpy(ns->nodename, tmp, n);
-		ns->nodename[n] = '\0';
+		char *dst = dom ? ns->domainname : ns->nodename;
+		memcpy(dst, tmp, n);
+		dst[n] = '\0';
 	}
 	return (ssize_t)len;
 }
@@ -1723,7 +1726,8 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 
 	if (pr->type == PROC_F_P_OOMADJ) return oom_adj_write(pr->pid, buf, len);
 	if (pr->type == PROC_F_P_COREFILTER) return corefilter_write(pr->pid, buf, len);
-	if (pr->type == PROC_F_SYS_HOSTNAME) return hostname_write(buf, len);
+	if (pr->type == PROC_F_SYS_HOSTNAME) return uts_name_write(buf, len, 0);
+	if (pr->type == PROC_F_SYS_DOMAINNAME) return uts_name_write(buf, len, 1);
 	if (pr->type == PROC_F_SYS_SHM_NEXT_ID || pr->type == PROC_F_SYS_MSG_NEXT_ID)
 		return next_id_write(pr->type, buf, len);
 	if (pr->type >= PROC_F_SYS_IPC_FIRST && pr->type <= PROC_F_SYS_IPC_FIRST + 5) {   /* the six SysV limits, as Linux */
@@ -4058,6 +4062,7 @@ static vfs_inode_t *procfs_sysfile_inode(int type)
 {
 	vfs_inode_t *in = procfs_inode_file(-1, type);
 	if (in && (type == PROC_F_SYS_HOSTNAME ||
+	           type == PROC_F_SYS_DOMAINNAME ||
 	           type == PROC_F_SYS_KPTR_RESTRICT ||
 	           type == PROC_F_SYS_DMESG_RESTRICT ||
 	           type == PROC_F_SYS_PRINTK ||

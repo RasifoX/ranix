@@ -1423,8 +1423,17 @@ static long sys_setitimer(int which, const itimerval_t *new_v, itimerval_t *old_
     uint64_t hz = TIMER_HZ;
     if (old_v) {
         itimerval_t oval;
-        oval.it_value.tv_sec    = (int64_t)(*value / hz);
-        oval.it_value.tv_usec   = (int64_t)((*value % hz) * (1000000 / hz));
+        if (which == 0) {   /* ITIMER_REAL: what is left to its deadline, to the microsecond */
+            uint64_t sf = spin_lock_irq(&sched_lock);
+            uint64_t left = itimer_real_left_ns(p);
+            spin_unlock_irq(&sched_lock, sf);
+            oval.it_value.tv_sec  = (int64_t)(left / 1000000000ULL);
+            oval.it_value.tv_usec = (int64_t)((left % 1000000000ULL + 999) / 1000);
+            if (oval.it_value.tv_usec == 1000000) { oval.it_value.tv_sec++; oval.it_value.tv_usec = 0; }
+        } else {
+            oval.it_value.tv_sec  = (int64_t)(*value / hz);
+            oval.it_value.tv_usec = (int64_t)((*value % hz) * (1000000 / hz));
+        }
         oval.it_interval.tv_sec = (int64_t)(*interval / hz);
         oval.it_interval.tv_usec= (int64_t)((*interval % hz) * (1000000 / hz));
         if (copy_to_user(old_v, &oval, sizeof(oval)) != 0) return -EFAULT;
@@ -1445,9 +1454,8 @@ static long sys_setitimer(int which, const itimerval_t *new_v, itimerval_t *old_
         /* store both fields under sched_lock so a nested timer tick (aarch64) or
          * a cross-CPU sched_tick can't decrement against a half-updated pair. */
         uint64_t sf = spin_lock_irq(&sched_lock);
-        if (which == 0) sched_itimer_account(*value, nv);   /* ITIMER_REAL gate */
-        *value    = nv;
-        *interval = ni;
+        if (which == 0) itimer_real_set(p, nv, ni);   /* ITIMER_REAL: a deadline */
+        else { *value = nv; *interval = ni; }
         spin_unlock_irq(&sched_lock, sf);
     }
     return 0;
@@ -1519,6 +1527,14 @@ static long sys_sysinfo(void *info)
  * ───────────────────────────────────────────────────────────────────────── */
 static long sys_execve(const char *path, char * const argv[], char * const envp[]);
 static long do_execve(char *kpath, char * const argv[], char * const envp[]);
+
+/* Linux deny_write_access: a file someone has open for writing does not run
+ * (ETXTBSY, LTP execve04). Ranix read such an image in at once instead. */
+static int exec_text_busy(process_t *p, int fd)
+{
+	vfs_file_t *xf = fd_get(p->fds, fd);
+	return xf && xf->inode && __atomic_load_n(&xf->inode->write_refs, __ATOMIC_ACQUIRE) != 0;
+}
 
 /* ── pidfd (glibc 2.36+) ─────────────────────────────────────────────────────
  * A file descriptor referring to a process: the pid lives in the inode and
@@ -2636,6 +2652,7 @@ static long do_execve(char *kpath, char * const argv[], char * const envp[])
 
 	int fd = vfs_open(kpath, O_RDONLY, 0);
 	if (fd < 0) { EXEC_STAGE_FREE(); return -ENOENT; }
+	if (exec_text_busy(p, fd)) { vfs_close(fd); EXEC_STAGE_FREE(); return -ETXTBSY; }
 	char exe_real[PROC_NAME_MAX];
 	exec_real_path(p, fd, exe_real);
 

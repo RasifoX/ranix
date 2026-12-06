@@ -584,15 +584,13 @@ static long sys_alarm(unsigned int seconds)
 	/* read-and-replace under sched_lock so it can't race sched_tick's decrement
 	 * (a nested tick on aarch64, or a cross-CPU tick) and report/leave a torn value. */
 	uint64_t sf = spin_lock_irq(&sched_lock);
-	unsigned int remaining = (unsigned int)(p->itimer_value / TIMER_HZ);
+	uint64_t left = itimer_real_left_ns(p);
+	unsigned int remaining = (unsigned int)(left / 1000000000ULL);
 	/* Linux alarm_setitimer (do_getitimer's it_value): round to the nearest
 	 * second, but never report 0 while time remains */
-	uint64_t usec = (p->itimer_value % TIMER_HZ) * 1000000ULL / TIMER_HZ;
+	uint64_t usec = (left % 1000000000ULL) / 1000;
 	if ((!remaining && usec) || usec >= 500000) remaining++;
-	uint64_t nv = (uint64_t)seconds * TIMER_HZ;
-	sched_itimer_account(p->itimer_value, nv);
-	p->itimer_value    = nv;
-	p->itimer_interval = 0;
+	itimer_real_set(p, (uint64_t)seconds * TIMER_HZ, 0);
 	spin_unlock_irq(&sched_lock, sf);
 	return (long)remaining;
 }

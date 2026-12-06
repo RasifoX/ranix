@@ -544,6 +544,46 @@ void sched_itimer_account(uint64_t old_val, uint64_t new_val)
 	else if (old_val && !new_val) sched_itimer_armed--;
 }
 
+#define NS_PER_TICK (1000000000ULL / TIMER_HZ)
+
+void itimer_real_set(process_t *p, uint64_t value, uint64_t interval)
+{
+	sched_itimer_account(p->itimer_value, value);
+	p->itimer_value = value;
+	p->itimer_interval = interval;
+	p->itimer_deadline_ns = value ? mono_ns() + value * NS_PER_TICK : 0;
+}
+
+uint64_t itimer_real_left_ns(const process_t *p)
+{
+	if (!p->itimer_deadline_ns) return 0;
+	uint64_t now = mono_ns();
+	return p->itimer_deadline_ns > now ? p->itimer_deadline_ns - now : 1000;   /* due, not yet sent: Linux's 1 us */
+}
+
+/* The tick's part: fire a due ITIMER_REAL, reload an interval one from where it
+ * was due (skipping what it missed, one SIGALRM for them as Linux), else keep
+ * itimer_value (ticks left, rounded up) for whoever reads it. 1: fired.
+ * Under sched_lock. */
+static int itimer_real_tick(process_t *t, uint64_t now)
+{
+	if (now < t->itimer_deadline_ns) {
+		t->itimer_value = (t->itimer_deadline_ns - now + NS_PER_TICK - 1) / NS_PER_TICK;
+		return 0;
+	}
+	if (t->itimer_interval) {
+		uint64_t step = t->itimer_interval * NS_PER_TICK, d = t->itimer_deadline_ns + step;
+		if (d <= now) d += ((now - d) / step + 1) * step;
+		t->itimer_deadline_ns = d;
+		t->itimer_value = (d - now + NS_PER_TICK - 1) / NS_PER_TICK;
+	} else {
+		t->itimer_deadline_ns = 0;
+		t->itimer_value = 0;
+		sched_itimer_armed--;
+	}
+	return 1;
+}
+
 /* How much CPU a task has used lately: run_recent, +16 a tick it runs, halved
  * every RUN_HALF ticks. A CPU-bound loop sits between 512 and 1024, a task that
  * mostly sleeps near 0. It is the short form of Linux CFS's vruntime: normal
@@ -1015,13 +1055,12 @@ void sched_tick(void)
 	}
 	if (do_itimer || do_deadline) {
 		uint64_t next_wake = 0;   /* recompute the deadline gate while we walk */
+		uint64_t itimer_now = 0;   /* one clock read per tick, on the first armed timer */
 		process_t *sentinel = proctab[0];
 		for (process_t *t = sentinel->next; t && t != sentinel; t = t->next) {
-			if (do_itimer && t->itimer_value > 0) {
-				t->itimer_value--;
-				if (t->itimer_value == 0) {
-					t->itimer_value = t->itimer_interval;
-					if (!t->itimer_value) sched_itimer_armed--;
+			if (do_itimer && t->itimer_deadline_ns) {
+				if (!itimer_now) itimer_now = mono_ns();
+				if (itimer_real_tick(t, itimer_now)) {
 					t->sig_pending |= (1ULL << (14 - 1));
 					if (t->state == PROC_SLEEPING) {
 						t->state = PROC_READY;

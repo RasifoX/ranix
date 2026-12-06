@@ -179,7 +179,9 @@ typedef struct process {
 	sig_from_t      sig_from[SIGRTMIN - 1];
 
 	/* ── interval timers ───────────────────────── */
-	uint64_t        itimer_value;     /* ITIMER_REAL: ticks until next SIGALRM (0 = off) */
+	uint64_t        itimer_value;     /* ITIMER_REAL: ticks until next SIGALRM (0 = off), from
+	                                   * itimer_deadline_ns at the last tick: for readers only */
+	uint64_t        itimer_deadline_ns;   /* when it fires, on mono_ns (0 = off): the timer itself */
 	uint64_t        itimer_interval;  /* reload value (0 = one-shot) */
 	uint64_t        vtimer_value;     /* ITIMER_VIRTUAL: user-CPU ticks until SIGVTALRM */
 	uint64_t        vtimer_interval;
@@ -421,6 +423,12 @@ void       sched_note_wake_deadline(uint64_t deadline);
 /* Adjust the count of armed ITIMER_REAL timers when itimer_value transitions
  * between 0 and non-0. Caller holds sched_lock. */
 void       sched_itimer_account(uint64_t old_val, uint64_t new_val);
+/* ITIMER_REAL, held as a deadline on the monotonic clock as Linux's hrtimer:
+ * counted down by ticks it fell behind real time (ticks get lost) and fired
+ * late. Under sched_lock: arm (value 0 disarms) with value and interval in
+ * ticks, and what is left in ns (0: off; at least 1 us while armed). */
+void       itimer_real_set(process_t *p, uint64_t value, uint64_t interval);
+uint64_t   itimer_real_left_ns(const process_t *p);
 void       task_sleep_unlock(spinlock_t *lock, uint64_t lock_flags);
 void       task_wake(process_t *p);
 void       task_wake_no_resched(process_t *p);

@@ -1721,7 +1721,7 @@ void task_exit(void)
 		p->utime_ticks = p->stime_ticks = 0;
 	}
 	p->state = PROC_DEAD;
-	if (p->itimer_value) { sched_itimer_account(p->itimer_value, 0); p->itimer_value = 0; }
+	if (p->itimer_value || p->itimer_deadline_ns) itimer_real_set(p, 0, 0);
 
 	/* Reparent orphaned children to init (pid 1) */
 	process_t *init_proc = (proc_cnt > 1 && proctab[1]) ? proctab[1] : NULL;
