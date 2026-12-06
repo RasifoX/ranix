@@ -84,6 +84,8 @@ void arch_set_user_kstack(uint64_t kstack_top) { cpu0_ctx.kstack_top = (uint8_t 
 /* TLS is the rdhwr $29 value the RI handler hands back: p->tls_base itself */
 void arch_save_tls(process_t *p)    { (void)p; }
 void arch_restore_tls(process_t *p) { (void)p; }
+void arch_task_fork(process_t *child, const process_t *parent) { (void)child; (void)parent; }
+void arch_task_release(process_t *p) { (void)p; }
 void arch_reset_tls(process_t *p)   { p->tls_base = 0; }
 
 void arch_core_regs(uint64_t *r, const arch_context_t *c)

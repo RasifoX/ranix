@@ -646,6 +646,7 @@ static void fork_undo(process_t *child)
 	fs_put(child->fs);
 	cpu_affinity_free(child);
 	proc_cmdline_free(child);
+	arch_task_release(child);
 	if (child->vm)     vm_destroy(child->vm);
 	if (child->fds)    fd_table_destroy(child->fds);
 	sighand_put(child->sighand);
@@ -937,6 +938,7 @@ void copy_creds(process_t *child, const process_t *parent)
 	child->cap_bset_dropped = parent->cap_bset_dropped;
 	child->keepcaps        = parent->keepcaps;
 	child->no_new_privs = parent->no_new_privs;   /* sticky */
+	arch_task_fork(child, parent);                /* x86_64: the ioperm bitmap, shared */
 	child->mdwe         = parent->mdwe;           /* irreversible */
 	child->dumpable     = parent->dumpable;
 	child->rlim_set     = parent->rlim_set;
@@ -1023,6 +1025,7 @@ static void thread_undo(process_t *child)
 	fs_put(child->fs);
 	cpu_affinity_free(child);
 	proc_cmdline_free(child);
+	arch_task_release(child);
 	if (child->vm) vm_destroy(child->vm);
 	if (child->fds) fd_table_put(child->fds);
 	sighand_put(child->sighand);
@@ -1192,6 +1195,7 @@ void proc_put(process_t *p)
 	if (free_now) {
 		cpu_affinity_free(p);
 		proc_cmdline_free(p);
+		arch_task_release(p);
 		p->magic = 0;
 		buddy_free(VIRT_TO_PHYS(p), PCB_ORDER);
 	}
@@ -2036,6 +2040,7 @@ void proc_reap(process_t *child)
 	if (free_now) {
 		cpu_affinity_free(child);
 		proc_cmdline_free(child);
+		arch_task_release(child);
 		child->magic = 0;   /* poison before free: trips a later use-after-free */
 		buddy_free(VIRT_TO_PHYS(child), PCB_ORDER);
 	}

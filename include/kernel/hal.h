@@ -100,6 +100,10 @@ void arch_set_user_kstack(uint64_t kstack_top);
 struct process;
 void arch_save_tls(struct process *p);
 void arch_restore_tls(struct process *p);
+/* The arch's own per-task state a new task takes from its parent, and lets go
+ * when its PCB is freed (x86_64: the ioperm bitmap; nothing elsewhere). */
+void arch_task_fork(struct process *child, const struct process *parent);
+void arch_task_release(struct process *p);
 void arch_reset_tls(struct process *p);   /* exec: no TLS base in the new image */
 
 /* One step up a chain of frame pointers: *fp, a frame, becomes its caller's and

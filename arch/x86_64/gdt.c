@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 #include <asm/gdt.h>
+#include <kernel/lib/string.h>
 #include <kernel/smp.h>
 #include <uapi/types.h>
 #include <kernel/mm/buddy.h>
@@ -43,7 +44,15 @@ struct tss64 {
 	uint64_t reserved2;
 	uint16_t reserved3;
 	uint16_t iopb;
+	/* The I/O permission bitmap (a set bit denies the port) and the byte of
+	 * ones the CPU reads past its end. In use only while iopb points at it:
+	 * a task with no ioperm/iopl access has iopb past the limit, so every
+	 * port faults whatever the bitmap holds. */
+	uint8_t  io_bitmap[TSS_IO_BITMAP_BYTES + 1];
 } __attribute__((packed));
+
+#define TSS_IOPB_VALID   ((uint16_t)__builtin_offsetof(struct tss64, io_bitmap))
+#define TSS_IOPB_INVALID ((uint16_t)0xffff)
 
 /* GDT layout: 5 regular + 1 TSS (16-byte) = 56 bytes */
 static struct {
@@ -94,6 +103,29 @@ void tss_set_rsp0(uint64_t rsp0)
 		cpu_tss[cpu_id].rsp0 = rsp0;
 }
 
+static int tss_cpu(void)
+{
+	uint64_t cpu_id;
+	__asm__ volatile("movq %%gs:32, %0" : "=r"(cpu_id));
+	return cpu_id < MAX_CPUS ? (int)cpu_id : -1;
+}
+
+/* This CPU's bitmap: the first bytes from bits (the rest of what was there
+ * before, up to was, back to ones), and iopb pointed at it; bits NULL with
+ * bytes 0 shuts every port. Interrupts off: a switch on this CPU in between
+ * would load another task's. */
+void tss_io_bitmap_load(const uint8_t *bits, uint32_t bytes, uint32_t was)
+{
+	int c = tss_cpu();
+	if (c < 0) return;
+	struct tss64 *t = &cpu_tss[c];
+	if (!bits) { t->iopb = TSS_IOPB_INVALID; return; }
+	if (bytes > TSS_IO_BITMAP_BYTES) bytes = TSS_IO_BITMAP_BYTES;
+	memcpy(t->io_bitmap, bits, bytes);
+	if (was > bytes) memset(t->io_bitmap + bytes, 0xff, was - bytes);
+	t->iopb = TSS_IOPB_VALID;
+}
+
 void gdt_init(int cpu_id)
 {
 	if ((unsigned)cpu_id >= MAX_CPUS) cpu_id = 0;
@@ -115,7 +147,8 @@ void gdt_init(int cpu_id)
 	cpu_gdt[cpu_id].tssd.base_upper = (base >> 32) & 0xFFFFFFFF;
 	cpu_gdt[cpu_id].tssd.reserved   = 0;
 
-	cpu_tss[cpu_id].iopb = sizeof(struct tss64);
+	cpu_tss[cpu_id].iopb = TSS_IOPB_INVALID;
+	memset(cpu_tss[cpu_id].io_bitmap, 0xff, sizeof(cpu_tss[cpu_id].io_bitmap));
 	if (!cpu_tss[cpu_id].ist[0])   /* once: gdt_init runs again on resume */
 		cpu_tss[cpu_id].ist[0] = df_stack_top(cpu_id);
 	if (!cpu_tss[cpu_id].ist[1])

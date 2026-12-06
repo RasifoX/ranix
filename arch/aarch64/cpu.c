@@ -87,6 +87,10 @@ void arch_save_tls(process_t *p)
 	__asm__ volatile("mrs %0, tpidr_el0" : "=r"(p->tls_base));
 }
 
+/* no per-task arch state beyond the TLS registers */
+void arch_task_fork(process_t *child, const process_t *parent) { (void)child; (void)parent; }
+void arch_task_release(process_t *p) { (void)p; }
+
 void arch_restore_tls(process_t *p)
 {
 	__asm__ volatile("msr tpidr_el0, %0" :: "r"(p->tls_base));

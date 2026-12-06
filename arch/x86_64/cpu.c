@@ -57,6 +57,7 @@ void arch_save_tls(process_t *p)
 void arch_restore_tls(process_t *p)
 {
 	arch_tls_set(p->tls_base, p->user_gs_base);
+	io_bitmap_switch(p);   /* arch/x86_64/ioperm.c: its ports, or none */
 }
 
 

@@ -19,4 +19,9 @@ void gdt_init(int cpu_id);
 
 void tss_set_rsp0(uint64_t rsp0);
 
+#define TSS_IO_BITMAP_BYTES 8192   /* 65536 ports */
+void tss_io_bitmap_load(const uint8_t *bits, uint32_t bytes, uint32_t was);   /* arch/x86_64/gdt.c */
+struct process;
+void io_bitmap_switch(struct process *p);   /* arch/x86_64/ioperm.c */
+
 #endif

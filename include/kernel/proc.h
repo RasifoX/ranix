@@ -277,6 +277,8 @@ typedef struct process {
 	 * switch tasks leaves them in place. */
 	uint8_t         fpu[ARCH_FPU_BYTES] __attribute__((aligned(16)));
 	uint64_t        hwbp[6];        /* hardware breakpoints a tracer set (x86: DR0-3, DR6, DR7), armed at switch */
+	void           *io_bitmap;      /* x86_64 ioperm: the task's port bitmap, shared on fork (arch/x86_64/ioperm.c) */
+	uint8_t         iopl_emul;      /* x86_64 iopl level; 3 opens every port, as Linux's emulation */
 
 	/* ── wait queue tracking ──────────────────── */
 	int             sleeping_on_queue; /* 1 when sleeping via sleep_on/sleep_on_locked */
