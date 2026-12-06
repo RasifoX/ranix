@@ -410,6 +410,7 @@ typedef struct vfs_file {
     uint8_t      lease;      /* F_SETLEASE: its type + 1, 0 none */
     uint8_t      lease_to;   /* being broken: the type + 1 it must come down to, 0 not */
     uint8_t      write_counted; /* counted in its inode's write_refs */
+    uint8_t      mnt_writer;    /* counted in its mount's writers */
     uint64_t     lease_deadline; /* mono ns: the break is forced then (lease-break-time) */
     struct vfs_file *lease_next; /* the inode's next leased file */
     unsigned long mnt_flags; /* MS_* of the mount it was opened through; 0 if no path */
@@ -470,6 +471,7 @@ typedef struct vfs_mount {
     char               source[128];   /* what mount(2) was given (Linux mnt_devname): "/dev/sda3",
                                        * "tmpfs", "none"; a bind keeps its source's */
     uint32_t           files;         /* open files opened through this entry: umount is EBUSY */
+    uint32_t           writers;       /* of those, open for writing: a read-only remount is EBUSY */
     int                gone;          /* out of its table; the last of files frees it */
     int                expire_mark;   /* MNT_EXPIRE seen once (Linux mnt_expiry_mark) */
     struct vfs_mount  *next;

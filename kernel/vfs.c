@@ -1304,10 +1304,27 @@ static void mount_unhold(vfs_mount_t *m)
 	if (last) mount_release(m);
 }
 
+/* A file open for writing counts in its mount's writers (Linux mnt_want_write
+ * held by an open file): sb_prepare_remount_readonly says EBUSY while any is. */
+static void mount_writer_take(vfs_file_t *f)
+{
+	if (!f->mnt || (f->flags & O_PATH) || !(f->flags & 3)) return;
+	atomic_fetch_add32((volatile uint32_t *)&f->mnt->writers, 1);
+	f->mnt_writer = 1;
+}
+
+static void mount_writer_drop(vfs_file_t *f)
+{
+	if (!f->mnt_writer) return;
+	atomic_sub_fetch32((volatile uint32_t *)&f->mnt->writers, 1);
+	f->mnt_writer = 0;
+}
+
 static void file_free(vfs_file_t *f)
 {
 	if (f->at) { dentry_unhold(f->at->d ? f->at->d : f->at->start); kfree(f->at); }
 	if (f->bdev) block_put(f->bdev);
+	mount_writer_drop(f);
 	mount_unhold(f->mnt);
 	kfree(f->lpath);
 	kfree(f);
@@ -2784,8 +2801,20 @@ unsigned long vfs_parent_mnt_flags(const char *path)
 int vfs_remount(const char *path, unsigned long flags)
 {
 	if (!path || path[0] != '/') return -EINVAL;
+	vfs_dentry_t *top = vfs_dentry_resolve(path);   /* follows the mount */
 	uint64_t f = spin_lock_irq(&vfs_lock);
 	vfs_mount_t *m = mount_for_path(path);
+	/* Linux do_remount: the path must be a mount's root, not a directory
+	 * inside one (LTP mount02 remounted a plain folder) */
+	if (m && m->root != top) m = NULL;
+	/* Linux sb_prepare_remount_readonly: not while a file of that filesystem is
+	 * open for writing, through this entry or another showing it (LTP mount02) */
+	if (m && (flags & MS_RDONLY) && !(m->flags & MS_RDONLY)) {
+		uint32_t w = 0;
+		for (vfs_mount_t *o = current_mnt_ns()->mounts; o; o = o->next)
+			if (o == m || (m->sdev && o->sdev == m->sdev)) w += __atomic_load_n(&o->writers, __ATOMIC_ACQUIRE);
+		if (w) { spin_unlock_irq(&vfs_lock, f); return -EBUSY; }
+	}
 	/* as Linux do_remount: what the mount keeps of the flags, the atime ones
 	 * left as they were when none is given */
 	if (m) m->flags = (flags & MS_ATIME_MASK ? mnt_flags_of(flags) : (flags & MS_KEPT & ~MS_ATIME_MASK) | (m->flags & MS_ATIME_MASK))
@@ -3235,12 +3264,14 @@ vfs_file_t *vfs_file_reopen(vfs_file_t *of, int flags)
 	if (f->bdev) block_get(f->bdev);
 	f->mnt = of->mnt;
 	mount_rehold(f->mnt);
+	mount_writer_take(f);
 	f->refcount = 1;
 	atomic_fetch_add32((volatile uint32_t *)&f->inode->open_refs, 1);
 	vfs_fops_t *ops = f->inode->fops;
 	if (ops && ops->open && ops->open(f->inode, f, f->flags) != 0) {
 		vfs_inode_drop_open(f->inode);
 		if (f->bdev) block_put(f->bdev);
+		mount_writer_drop(f);
 		mount_unhold(f->mnt);
 		kfree(f);
 		return NULL;
@@ -3605,6 +3636,7 @@ static int open_install(fd_table_t *fds, vfs_dentry_t *d, vfs_inode_t *inode, in
 	f->bdev     = d ? dentry_bdev_get(d) : NULL;
 	f->sdev     = d ? dentry_sdev(d) : 0;
 	f->mnt      = d ? dentry_mount_hold(d) : NULL;
+	mount_writer_take(f);
 	if (tmpfile) file_set_tmpfile_path(f, path, inode->ino);
 	else file_set_path(f, path, rp);
 	if (d && S_ISDIR(inode->mode)) f->at = dirpos_new(d, msp);

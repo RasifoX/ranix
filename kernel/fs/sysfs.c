@@ -47,7 +47,7 @@
 #pragma weak syn_options
 
 enum { SF_OSTYPE = 1, SF_OSRELEASE, SF_HOSTNAME, SF_NET_ADDR, SF_NET_MTU, SF_NET_STATE,
-       SF_BLK_SIZE, SF_BLK_STAT, SF_BLK_RO, SF_BLK_RO_DENIED, SF_BLK_ID, SF_BLK_DEV, SF_BLK_PARTNO, SF_BLK_START, SF_CPU_ONLINE, SF_CPU_POSSIBLE,
+       SF_BLK_SIZE, SF_BLK_STAT, SF_BLK_RO, SF_BLK_RO_DENIED, SF_BLK_ID, SF_BLK_DEV, SF_BLK_UEVENT, SF_BLK_PARTNO, SF_BLK_START, SF_CPU_ONLINE, SF_CPU_POSSIBLE,
        SF_CGROUP_CTRL, SF_CGROUP_PROCS, SF_THP_ENABLED,
        SF_PCI_VENDOR, SF_PCI_DEVICE, SF_PCI_CAPS,
        SF_NR_HUGEPAGES, SF_FREE_HUGEPAGES, SF_KEYMAP, SF_VOLUME, SF_TOUCHPAD, SF_BACKLIGHT, SF_CSTATE, SF_LID,
@@ -234,6 +234,19 @@ static int sysfs_blk_fill(int type, int dev, char *tmp)
 		}
 		break;
 	}
+	case SF_BLK_UEVENT: {   /* Linux's uevent: the numbers, the /dev name, disk or partition */
+		block_device_t *b = block_device_get(dev);
+		if (!b) break;
+		if (b->devno) {
+			n = put_str(tmp, "MAJOR="); n += put_u64(tmp + n, b->devno >> 8);
+			n += put_str(tmp + n, "\nMINOR="); n += put_u64(tmp + n, b->devno & 0xff);
+			tmp[n++] = '\n';
+		}
+		n += put_str(tmp + n, "DEVNAME="); n += put_str(tmp + n, b->name);
+		n += put_str(tmp + n, b->parent ? "\nDEVTYPE=partition\nPARTN=" : "\nDEVTYPE=disk\n");
+		if (b->parent) { n += put_u64(tmp + n, (uint64_t)b->part_no); tmp[n++] = '\n'; }
+		break;
+	}
 	case SF_BLK_PARTNO: case SF_BLK_START: {   /* a partition's number, its first block */
 		block_device_t *b = block_device_get(dev);
 		if (b && b->parent) { n = put_u64(tmp, type == SF_BLK_PARTNO ? (uint64_t)b->part_no : b->part_start); tmp[n++] = '\n'; }
@@ -295,7 +308,7 @@ static ssize_t sysfs_file_read(vfs_file_t *f, void *buf, size_t len)
 	case SF_OSRELEASE: n = put_str(tmp, ranix_uts_release()); n += put_str(tmp + n, "\n"); break;
 	case SF_HOSTNAME:  n = put_str(tmp, current_uts()->nodename); tmp[n++] = '\n'; break;
 	case SF_BLK_RO: case SF_BLK_RO_DENIED: case SF_BLK_ID: case SF_BLK_SIZE: case SF_BLK_STAT: case SF_BLK_DEV:
-	case SF_BLK_PARTNO: case SF_BLK_START:
+	case SF_BLK_UEVENT: case SF_BLK_PARTNO: case SF_BLK_START:
 		n = sysfs_blk_fill(pr->type, pr->dev, tmp);
 		break;
 	case SF_LOOP0 ... SF_LOOP0 + SF_LOOP_N - 1:
@@ -888,6 +901,7 @@ static vfs_inode_t *sysfs_blockdev_lookup(vfs_inode_t *dir, const char *name)
 	if (strcmp(name, "id") == 0) return sysfs_file(SF_BLK_ID, d);
 	if (strcmp(name, "dev") == 0 && block_device_get(d) && block_device_get(d)->devno)
 		return sysfs_file(SF_BLK_DEV, d);
+	if (strcmp(name, "uevent") == 0 && block_device_get(d)) return sysfs_file(SF_BLK_UEVENT, d);
 	block_device_t *self = block_device_get(d);
 	if (self && self->parent && strcmp(name, "partition") == 0) return sysfs_file(SF_BLK_PARTNO, d);
 	if (self && self->parent && strcmp(name, "start") == 0) return sysfs_file(SF_BLK_START, d);
@@ -903,7 +917,7 @@ static vfs_inode_t *sysfs_blockdev_lookup(vfs_inode_t *dir, const char *name)
 	return NULL;
 }
 /* what a listing shows, Linux's names first; ro_denied and id are Ranix's own */
-static const char *blockdev_files[] = { "size", "stat", "ro", "dev", "loop", "partition", "start",
+static const char *blockdev_files[] = { "size", "stat", "ro", "dev", "uevent", "loop", "partition", "start",
                                         "ro_denied", "id" };
 #define BLOCKDEV_NFILES (sizeof(blockdev_files) / sizeof(blockdev_files[0]))
 static int sysfs_blockdev_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)

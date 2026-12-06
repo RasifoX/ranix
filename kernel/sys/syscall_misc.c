@@ -1036,7 +1036,8 @@ static long mount_block_fs(const char *source, const char *ktarget, const char *
                            unsigned long mflags, const void *data, vfs_dentry_t *mpd)
 {
 	char ksrc[256];
-	if (!source || strncpy_from_user(ksrc, source, sizeof(ksrc)) < 0) return -EFAULT;
+	if (!source) return -EINVAL;   /* no source given (Linux: EINVAL); a bad pointer is EFAULT */
+	if (strncpy_from_user(ksrc, source, sizeof(ksrc)) < 0) return -EFAULT;
 	const char *name = ksrc;
 	for (const char *p = ksrc; *p; p++)
 		if (*p == '/') name = p + 1;
@@ -1049,7 +1050,11 @@ static long mount_block_fs(const char *source, const char *ktarget, const char *
 		 * LTP probes a type by mounting /dev/zero and took ext2, ext4,
 		 * vfat, exfat and ntfs for missing, skipping every test on them. */
 		vfs_stat_t st;
-		if (vfs_stat(ksrc, &st) != 0) return -ENOENT;
+		PATHBUF(abs);   /* a relative source is from the cwd (it said ENOENT for one) */
+		if (!abs) return -ENOMEM;
+		int ar = resolve_path(abs, AT_FDCWD, source);
+		if (ar) return ar;
+		if (vfs_stat(abs, &st) != 0) return -ENOENT;
 		return S_ISBLK(st.mode) ? -ENXIO : -ENOTBLK;
 	}
 	/* Linux mount_bdev/get_tree_bdev: a read-write mount of a device set
@@ -1100,7 +1105,7 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 	}
 
 	if (flags & MS_REMOUNT)
-		return vfs_remount(ktarget, flags) == 0 ? 0 : -22;
+		{ int rr = vfs_remount(ktarget, flags); return rr == -EBUSY ? rr : rr == 0 ? 0 : -22; }
 
 	if (flags & 0x2000 /* MS_MOVE */) {
 		int sr = resolve_path(ksrc, AT_FDCWD, source);
@@ -1124,6 +1129,7 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 		return vfs_bind(current_mnt_ns(), mp, src, ktarget, bf);
 	}
 
+	if (!fstype) return -EINVAL;   /* a new mount names its type (Linux do_new_mount) */
 	if (strncpy_from_user(kfstype, fstype, sizeof(kfstype)) < 0) return -EFAULT;
 	unsigned long mflags = mnt_flags_of(flags);
 
@@ -1383,10 +1389,13 @@ static long sys_splice(int fd_in, off_t *off_in, int fd_out, off_t *off_out,
 	/* as Linux, not into a file opened O_APPEND: splice writes at a position
 	 * (LTP splice03 wanted EINVAL, Ranix wrote) */
 	int append = fo && !pout && (fo->flags & O_APPEND);
+	/* a directory has no splice_read or splice_write: EINVAL, as Linux (it
+	 * reached read and said EISDIR; LTP splice07) */
+	int dir = (fi && fi->inode && S_ISDIR(fi->inode->mode)) || (fo && fo->inode && S_ISDIR(fo->inode->mode));
 	if (fi) fput(fi);
 	if (fo) fput(fo);
 	if (bad) return -EBADF;
-	if ((!pin && !pout) || append) return -EINVAL;
+	if ((!pin && !pout) || append || dir) return -EINVAL;
 	if ((pin && off_in) || (pout && off_out)) return -ESPIPE;
 	if (off_in  && copy_from_user(&oin,  off_in,  sizeof(oin))  != 0) return -EFAULT;
 	if (off_out && copy_from_user(&oout, off_out, sizeof(oout)) != 0) return -EFAULT;
