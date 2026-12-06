@@ -66,6 +66,32 @@ static long ioctl_fiemap(vfs_file_t *f, void *ua)
 /* FIBMAP and FIGETBSZ (<linux/fs.h>: _IO(0x00, 1), _IO(0x00, 2)) */
 #define FIBMAP   1u
 #define FIGETBSZ 2u
+#define FICLONE      0x40049409u   /* _IOW(0x94, 9, int) */
+#define FICLONERANGE 0x4020940du   /* _IOW(0x94, 13, struct file_clone_range) */
+
+/* FICLONE/FICLONERANGE, as Linux's ioctl_file_clone and do_clone_file_range up
+ * to the filesystem's remap_file_range, which none here has: the source fd
+ * (EBADF), one mount (EXDEV), regular files (EISDIR, EINVAL), the open modes
+ * (EBADF), then EOPNOTSUPP. It was ENOTTY (LTP ioctl_ficlone02); cp --reflink=auto
+ * falls back to copying on EOPNOTSUPP, which ENOTTY also gave, but tools that
+ * tell "no reflink here" from "not a file" read the errno. */
+static long ioctl_file_clone(vfs_file_t *dst, unsigned long cmd, unsigned long arg)
+{
+	int64_t sfd;
+	if (cmd == FICLONE) sfd = (int64_t)(int)arg;
+	else if (copy_from_user(&sfd, (void *)(uintptr_t)arg, sizeof(sfd)) != 0) return -EFAULT;
+	if (sfd < 0 || sfd > 0x7fffffff) return -EBADF;
+	vfs_file_t *src = fget(task_current()->fds, (int)sfd);
+	if (!src) return -EBADF;
+	long r = -EOPNOTSUPP;
+	if (src->mnt != dst->mnt) r = -EXDEV;
+	else if (!src->inode || !dst->inode) r = -EINVAL;
+	else if (S_ISDIR(src->inode->mode) || S_ISDIR(dst->inode->mode)) r = -EISDIR;
+	else if (!S_ISREG(src->inode->mode) || !S_ISREG(dst->inode->mode)) r = -EINVAL;
+	else if ((src->flags & 3) == O_WRONLY || !(dst->flags & 3) || (dst->flags & O_APPEND)) r = -EBADF;
+	fput(src);
+	return r;
+}
 
 /* Linux ioctl_fibmap (fs/ioctl.c): the filesystem block behind logical block
  * *ua, 0 for a hole; CAP_SYS_RAWIO, and EINVAL where the filesystem maps no
@@ -126,6 +152,10 @@ static long sys_ioctl(int fd, uint32_t cmd, uint64_t arg)
 		default:
 			if (cmd == FS_IOC_FIEMAP && f->inode) {   /* no fiemap here: EOPNOTSUPP, as Linux */
 				r = f->inode->fops && f->inode->fops->extents ? ioctl_fiemap(f, (void *)(uintptr_t)arg) : -EOPNOTSUPP;
+				break;
+			}
+			if (cmd == FICLONE || cmd == FICLONERANGE) {
+				r = ioctl_file_clone(f, cmd, arg);
 				break;
 			}
 			if (cmd == FIBMAP && f->inode && S_ISREG(f->inode->mode)) {
