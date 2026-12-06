@@ -10,6 +10,7 @@
 #include <kernel/kprintf.h>
 #include <kernel/sync.h>
 #include <kernel/errno.h>
+#include <kernel/fs_struct.h>
 
 /*
  * overlayfs — read-through union of a read-only lower and a writable upper.
@@ -442,12 +443,33 @@ static void ovl_kill_sb(void *priv)
 	kfree(sb);
 }
 
+/* A layer named relative to the mounter's cwd, as Linux's kern_path on the
+ * option: made absolute here (LTP gives "lowerdir=mntpoint/lower" and every
+ * overlay test it has broke with EINVAL). 0, or -1 when it does not fit. */
+static int ovl_abs(char *path, size_t sz)
+{
+	if (path[0] == '/') return 0;
+	fs_path_t *cwd = fs_cwd_get(task_current()->fs);
+	size_t cl = strlen(cwd->s), pl = strlen(path);
+	int r = -1;
+	if (cl + 1 + pl < sz) {
+		memmove(path + cl + 1, path, pl + 1);
+		memcpy(path, cwd->s, cl);
+		path[cl] = '/';
+		if (cl == 1) memmove(path + 1, path + 2, pl + 1);   /* the cwd is "/" */
+		r = 0;
+	}
+	fs_path_put(cwd);
+	return r;
+}
+
 int overlay_mount(vfs_mount_t *mnt, void *data)
 {
 	char lower[192], upper[192], work[192];
 	if (get_opt((const char *)data, "lowerdir", lower, sizeof(lower)) != 0) return -1;
 	int have_upper = (get_opt((const char *)data, "upperdir", upper, sizeof(upper)) == 0);
 	(void)get_opt((const char *)data, "workdir", work, sizeof(work));   /* parsed; unused (no rename-exchange yet) */
+	if (ovl_abs(lower, sizeof(lower)) || (have_upper && ovl_abs(upper, sizeof(upper)))) return -1;
 
 	vfs_dentry_t *ld = vfs_dentry_resolve(lower);
 	if (!ld || !ld->inode || !S_ISDIR(ld->inode->mode)) return -1;
