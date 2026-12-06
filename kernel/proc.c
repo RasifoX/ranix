@@ -1556,6 +1556,11 @@ static void exit_release(process_t *p)
 	if (dying_fds) fd_table_put(dying_fds);
 	if (dying_vm) {
 		arch_get_cpu_ctx()->wd_where = "exit:vmdestroy";
+		/* stores through shared copies of files reach them now, before the
+		 * parent hears of the exit: the last reference, which writes them
+		 * back, may be a /proc reader's or a sibling's, after the wait has
+		 * returned (a linker's output read back before it was written) */
+		filecopy_sync(dying_vm, 0, (uint64_t)-1);
 		vm_activate();
 		vm_destroy(dying_vm);
 	}

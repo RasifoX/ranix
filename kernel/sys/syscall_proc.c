@@ -2576,7 +2576,10 @@ static void exec_switch_vm(process_t *p, vm_space_t *new_vm, const elf_info_t *e
 	ptrace_exec_done(p);
 	vfork_release(p);
 	arch_vm_switch((uint64_t)new_vm->root, new_vm->asid);
-	if (old_vm) vm_destroy(old_vm);
+	if (old_vm) {
+		filecopy_sync(old_vm, 0, (uint64_t)-1);   /* written before anyone waits on the exec: see exit */
+		vm_destroy(old_vm);
+	}
 
 	/* record initial VMAs */
 	vma_add(p, USER_STACK_TOP_ - USER_STACK_PAGES_ * PAGE_SIZE,

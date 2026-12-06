@@ -315,21 +315,50 @@ static process_t *find_proc(int pid)
 /* Address-space size in bytes: sum of mapped VMA extents. With no per-page
  * present accounting this is our best VmSize/RSS proxy (Linux RSS counts
  * resident pages; here everything mapped is treated resident). */
+/* What procfs reports of a task's address space, read with the space pinned
+ * (proc_get_vm: an exiting task's p->vm turns NULL and its space may be freed
+ * meanwhile) and its VMA list walked under fault_lock. Reading p->vm in place
+ * panicked the kernel when a /proc/PID/maps read met the exit. */
+typedef struct {
+	uint64_t vm, rss, lck, swap, brk, grow_scans, grow_kb;
+	int      has;   /* the task had an address space */
+} proc_vmst_t;
+
+static void proc_vm_stats(process_t *p, proc_vmst_t *s, int want_swap)
+{
+	memset(s, 0, sizeof(*s));
+	vm_space_t *vs = p ? proc_get_vm(p->pid) : NULL;
+	if (!vs) return;
+	s->has = 1;
+	uint64_t lf = spin_lock_irq(&vs->fault_lock);
+	for (vma_t *v = vs->vmas; v; v = v->next) {
+		s->vm += v->size;
+		if (v->flags & VMA_LOCKED) s->lck += v->size;
+	}
+	long n = vs->rss - vs->pt_charged;   /* resident: what it was charged for, less its page tables */
+	s->rss = n > 0 ? (uint64_t)n : 0;
+	s->brk = vs->brk;
+	s->grow_scans = vs->leak_streak;   /* Ranix leak scan: scans in a row it grew at, and by how much */
+	s->grow_kb = vs->leak_streak && vs->leak_last > vs->leak_from ? (uint64_t)(vs->leak_last - vs->leak_from) >> 10 : 0;
+	spin_unlock_irq(&vs->fault_lock, lf);
+	if (want_swap) s->swap = swap_vm_bytes(vs);   /* takes fault_lock itself */
+	vm_destroy(vs);
+}
+
 static uint64_t proc_vm_bytes(process_t *p)
 {
-	uint64_t total = 0;
-	if (!p->vm) return 0;
-	for (vma_t *v = p->vm->vmas; v; v = v->next) total += v->size;
-	return total;
+	proc_vmst_t s;
+	proc_vm_stats(p, &s, 0);
+	return s.vm;
 }
 
 /* Resident: what the space was charged for (pages faulted in or allocated up front),
  * less its page tables. Reserved but untouched ranges cost nothing and count nothing. */
 static uint64_t proc_rss_bytes(process_t *p)
 {
-	if (!p->vm) return 0;
-	long n = p->vm->rss - p->vm->pt_charged;
-	return n > 0 ? (uint64_t)n : 0;
+	proc_vmst_t s;
+	proc_vm_stats(p, &s, 0);
+	return s.rss;
 }
 
 /* "NStgid:" / "NSpid:" lines (Linux): the task's number in each pid namespace
@@ -391,25 +420,21 @@ static int fill_proc_status(char *buf, size_t sz, int pid)
 		pb_char(&b, ' ');
 	}
 	pb_char(&b, '\n');
-	uint64_t vm_kb = proc_vm_bytes(p) / 1024;
-	uint64_t swap_b = p->vm ? swap_vm_bytes(p->vm) : 0;   /* swapped pages stay charged */
-	uint64_t rss_b = proc_rss_bytes(p);
+	proc_vmst_t vst;
+	proc_vm_stats(p, &vst, 1);
+	uint64_t vm_kb = vst.vm / 1024;
+	uint64_t swap_b = vst.swap;   /* swapped pages stay charged */
+	uint64_t rss_b = vst.rss;
 	uint64_t rss_kb = (rss_b > swap_b ? rss_b - swap_b : 0) / 1024;
 	pb_str(&b, "VmPeak:\t"); pb_u64(&b, vm_kb); pb_str(&b, " kB\n");
 	pb_str(&b, "VmSize:\t"); pb_u64(&b, vm_kb); pb_str(&b, " kB\n");
 	pb_str(&b, "VmHWM:\t");  pb_u64(&b, rss_kb); pb_str(&b, " kB\n");
 	pb_str(&b, "VmRSS:\t");  pb_u64(&b, rss_kb); pb_str(&b, " kB\n");
-	if (p->vm) {   /* Ranix leak scan: scans in a row it grew at, and by how much */
-		vm_space_t *lv = p->vm;
-		pb_str(&b, "VmGrowthScans:\t"); pb_u64(&b, lv->leak_streak); pb_char(&b, '\n');
-		pb_str(&b, "VmGrowthKB:\t");
-		pb_u64(&b, lv->leak_streak && lv->leak_last > lv->leak_from ? (uint64_t)(lv->leak_last - lv->leak_from) >> 10 : 0);
-		pb_char(&b, '\n');
+	if (vst.has) {   /* Ranix leak scan: scans in a row it grew at, and by how much */
+		pb_str(&b, "VmGrowthScans:\t"); pb_u64(&b, vst.grow_scans); pb_char(&b, '\n');
+		pb_str(&b, "VmGrowthKB:\t"); pb_u64(&b, vst.grow_kb); pb_char(&b, '\n');
 	}
-	uint64_t lck = 0;
-	for (vma_t *v = p->vm ? p->vm->vmas : NULL; v; v = v->next)
-		if (v->flags & VMA_LOCKED) lck += v->size;
-	pb_str(&b, "VmLck:\t");  pb_u64(&b, lck / 1024); pb_str(&b, " kB\n");
+	pb_str(&b, "VmLck:\t");  pb_u64(&b, vst.lck / 1024); pb_str(&b, " kB\n");
 	pb_str(&b, "VmSwap:\t"); pb_u64(&b, swap_b / 1024); pb_str(&b, " kB\n");
 	pb_str(&b, "Threads:\t"); pb_u64(&b, (uint64_t)proc_thread_count(p->tgid)); pb_char(&b, '\n');
 	uint64_t sigign = 0, sigcgt = 0;
@@ -526,11 +551,13 @@ static int fill_proc_statm(char *buf, size_t sz, int pid)
 {
 	process_t *p = find_proc(pid);
 	pb_t b = {buf, sz};
-	uint64_t vmpg = p ? proc_vm_bytes(p) / PAGE_SIZE : 0;
-	uint64_t size = vmpg ? vmpg : (p && p->vm && p->vm->brk ? p->vm->brk / PAGE_SIZE : 64);
+	proc_vmst_t vst;
+	proc_vm_stats(p, &vst, 0);
+	uint64_t vmpg = vst.vm / PAGE_SIZE;
+	uint64_t size = vmpg ? vmpg : (vst.brk ? vst.brk / PAGE_SIZE : 64);
 	/* resident: the pages this space was charged for, not what it reserved; a
 	 * browser reserving terabytes for its sandbox is not using them */
-	uint64_t res  = p ? proc_rss_bytes(p) / PAGE_SIZE : size;
+	uint64_t res  = p ? vst.rss / PAGE_SIZE : size;
 	pb_u64(&b, size);                  pb_char(&b, ' ');   /* size     */
 	pb_u64(&b, res);                   pb_str(&b, " 0 1 0 ");/* resident shared text lib */
 	pb_u64(&b, size > 1 ? size - 1 : 0); pb_str(&b, " 0\n"); /* data dt */
@@ -620,12 +647,14 @@ static int fill_proc_maps(char *buf, size_t sz, int pid)
 	pb_t b = {buf, sz};
 	if (!proc_may_access(pid)) return (int)(sz - b.rem);   /* ptrace gate; empty on denial */
 	process_t *p = find_proc(pid);
-	if (!p || !p->vm) { if (p) proc_put(p); return (int)(sz - b.rem); }
+	vm_space_t *vs = p ? proc_get_vm(p->pid) : NULL;   /* pinned: see proc_vm_stats */
+	if (p) proc_put(p);
+	if (!vs) return (int)(sz - b.rem);
 	/* under the space's fault_lock: a sibling's munmap frees what it walks */
-	uint64_t lf = spin_lock_irq(&p->vm->fault_lock);
-	for (vma_t *v = p->vm->vmas; v && b.rem; v = v->next) pb_maps_line(&b, v);
-	spin_unlock_irq(&p->vm->fault_lock, lf);
-	proc_put(p);
+	uint64_t lf = spin_lock_irq(&vs->fault_lock);
+	for (vma_t *v = vs->vmas; v && b.rem; v = v->next) pb_maps_line(&b, v);
+	spin_unlock_irq(&vs->fault_lock, lf);
+	vm_destroy(vs);
 	return (int)(sz - b.rem);
 }
 
@@ -673,8 +702,8 @@ static int fill_proc_smaps(char *buf, size_t sz, int pid, int rollup)
 	pb_t b = {buf, sz};
 	if (!proc_may_access(pid)) return (int)(sz - b.rem);
 	process_t *p = find_proc(pid);
-	if (!p || !p->vm) { if (p) proc_put(p); return (int)(sz - b.rem); }
-	vm_space_t *vs = p->vm;
+	vm_space_t *vs = p ? proc_get_vm(p->pid) : NULL;   /* pinned: see proc_vm_stats */
+	if (!vs) { if (p) proc_put(p); return (int)(sz - b.rem); }
 	uint64_t t_size = 0, t_rss = 0, t_anon = 0, t_swap = 0, t_lck = 0, t_sh = 0, t_pd = 0, t_pc = 0, lo = 0, hi = 0;
 	uint64_t lf = spin_lock_irq(&vs->fault_lock);
 	for (vma_t *v = vs->vmas; v; v = v->next) {
@@ -751,6 +780,7 @@ static int fill_proc_smaps(char *buf, size_t sz, int pid, int rollup)
 		pb_kb(&b, "Locked:", t_lck);
 	}
 	(void)t_size;
+	vm_destroy(vs);
 	proc_put(p);
 	return (int)(sz - b.rem);
 }

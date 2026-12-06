@@ -33,6 +33,7 @@
 #include <kernel/vfs.h>
 #include <kernel/lib/string.h>
 #include <kernel/mm/mmu.h>
+#include <kernel/kprintf.h>
 #include <asm/mmu.h>
 
 typedef struct filecopy {
@@ -46,6 +47,11 @@ typedef struct filecopy {
 
 static filecopy_t *fc_list;
 static mutex_t     fc_lock = MUTEX_INIT;
+/* Write-back's page buffer, under fc_lock. It was kmalloc'd per call, and when
+ * that failed (a busy, short machine) every page of the range was skipped and,
+ * on munmap, forgotten: the file kept what it had before, a link's output
+ * left with zeroed pages that passed for written. */
+static uint8_t     fc_buf[PAGE_SIZE] __attribute__((aligned(64)));
 
 /* Copy the page mapped at va in vs into buf. 0 if nothing is mapped there. */
 static int fc_read_page(vm_space_t *vs, uint64_t va, uint8_t *buf)
@@ -74,14 +80,17 @@ static void fc_write_page(filecopy_t *e, uint64_t i, uint8_t *buf)
 		while (k < n && buf[k] != old[k]) k++;
 		vfs_file_t tmp = *e->f;   /* own position; O_APPEND is the VFS's, not the fop's */
 		tmp.pos = (off_t)(pos + j);
-		if (e->f->inode->fops->write(&tmp, buf + j, k - j) == (ssize_t)(k - j))
-			memcpy(old + j, buf + j, k - j);
+		ssize_t w = e->f->inode->fops->write(&tmp, buf + j, k - j);
+		if (w == (ssize_t)(k - j)) memcpy(old + j, buf + j, k - j);
+		else kprintf(KERN_ERR "filecopy: write-back of %zu bytes at %llu of inode %llu failed (%lld)\n",
+		             k - j, (unsigned long long)(pos + j), (unsigned long long)e->f->inode->ino, (long long)w);
 		j = k;
 	}
 }
 
 /* Pages [a, b) of e as an entry of their own, with its own file reference.
- * NULL when out of memory: those pages are then freed and no longer written. */
+ * NULL when out of memory: those pages are written back now (what is stored in
+ * them later is not), then freed. fc_lock held. */
 static filecopy_t *fc_part(const filecopy_t *e, uint64_t a, uint64_t b)
 {
 	filecopy_t *p = kmalloc(sizeof(*p));
@@ -89,6 +98,10 @@ static filecopy_t *fc_part(const filecopy_t *e, uint64_t a, uint64_t b)
 	if (!p || !o) {
 		kfree(p);
 		kfree(o);
+		kprintf(KERN_ERR "filecopy: out of memory splitting a shared mapping of inode %llu: "
+		        "later stores to %llu pages are not written back\n",
+		        (unsigned long long)e->f->inode->ino, (unsigned long long)(b - a));
+		for (uint64_t i = a; i < b; i++) fc_write_page((filecopy_t *)e, i, fc_buf);
 		for (uint64_t i = a; i < b; i++) buddy_free(e->orig[i], 0);
 		return NULL;
 	}
@@ -124,8 +137,8 @@ static void fc_range(vm_space_t *vs, uint64_t va, uint64_t len, int drop)
 {
 	if (!fc_list) return;
 	uint64_t end = va + len < va ? (uint64_t)-1 : va + len;
-	uint8_t *buf = kmalloc(PAGE_SIZE);   /* none: no write-back, but drop still forgets */
 	mutex_lock(&fc_lock);
+	uint8_t *buf = fc_buf;
 	filecopy_t **pp = &fc_list;
 	while (*pp) {
 		filecopy_t *e = *pp;
@@ -133,13 +146,12 @@ static void fc_range(vm_space_t *vs, uint64_t va, uint64_t len, int drop)
 		uint64_t hi = e->va + e->len < end ? e->va + e->len : end;
 		if (e->vs != vs || lo >= hi) { pp = &e->next; continue; }
 		uint64_t first = (lo - e->va) / PAGE_SIZE, last = (hi - e->va) / PAGE_SIZE;
-		for (uint64_t i = first; buf && i < last; i++) fc_write_page(e, i, buf);
+		for (uint64_t i = first; i < last; i++) fc_write_page(e, i, buf);
 		if (!drop) { pp = &e->next; continue; }
 		*pp = e->next;
 		fc_cut(e, first, last, pp);
 	}
 	mutex_unlock(&fc_lock);
-	kfree(buf);
 }
 
 void filecopy_sync(vm_space_t *vs, uint64_t va, uint64_t len)

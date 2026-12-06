@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/mm/filecopy.h>
 #include <kernel/sleep.h>   /* clock_boottime_ns: a task's start (proc.c) */
 #include <kernel/rlimit.h>  /* rlimit_nice_ok: setpriority on a group (signal.c) */
 #include <kernel/board.h>
