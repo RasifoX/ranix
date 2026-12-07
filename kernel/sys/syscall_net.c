@@ -1635,9 +1635,28 @@ static long sys_connect(int fd, const void *uaddr, uint32_t addrlen)
 
     if (s->domain == AF_NETLINK)
         return connect_netlink(s, uaddr, addrlen);
+    /* Linux __inet_stream_connect, before the address is looked at: a TCP
+     * socket that is not closed is connected or on its way (EISCONN), one
+     * still handshaking says EALREADY, and the first connect after a
+     * nonblocking one went through says 0. Ranix took the new address over the
+     * connected socket's peer and waited on a handshake that never came
+     * (LTP connect01 timed out on a connected socket whose peer had closed). */
+    if (s->type == SOCK_STREAM && (s->domain == AF_INET || s->domain == AF_INET6) &&
+        s->tcp_state != TCP_CLOSED) {
+        if (s->tcp_state == TCP_SYN_SENT || s->tcp_state == TCP_SYN_RECV) return -EALREADY;
+        if (s->connect_inprog && s->tcp_state == TCP_ESTABLISHED) { s->connect_inprog = 0; return 0; }
+        return -EISCONN;
+    }
     /* the two branches below store into different halves of socket_t */
     if ((family == AF_UNIX) != (s->domain == AF_UNIX)) return -EAFNOSUPPORT;
     if (family == AF_INET6 && s->domain != AF_INET6) return -EAFNOSUPPORT;
+    /* Linux tcp_v4_connect/ip4_datagram_connect and tcp_v6_connect: an inet
+     * socket takes its own family (AF_UNSPEC, 0, disconnects); UDPv6 also
+     * takes AF_INET. Ranix read any family as an IPv4 address and a TCP socket
+     * then waited on a SYN to nowhere (LTP connect01, family 47). */
+    if ((s->domain == AF_INET || s->domain == AF_INET6) && family != 0 && family != s->domain &&
+        !(s->domain == AF_INET6 && s->type == SOCK_DGRAM && family == AF_INET))
+        return -EAFNOSUPPORT;
 
     if (family == AF_UNIX)
         return connect_unix(s, uaddr, addrlen);
