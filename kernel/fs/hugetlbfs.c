@@ -40,7 +40,7 @@
 #define HPAGES_PER_BLOCK  (HUGE_2M_SIZE / PAGE_SIZE)   /* 512 */
 
 typedef struct {
-	uint64_t *blocks;   /* physical base of each 2 MB block */
+	uint64_t *blocks;   /* physical base of each 2 MB block; 0: a hole (PUNCH_HOLE) */
 	uint64_t  nblocks;  /* allocated blocks */
 	uint64_t  size;     /* logical size in bytes */
 } hugetlbfs_file_t;
@@ -103,10 +103,25 @@ static int file_resize(hugetlbfs_file_t *hf, uint64_t bytes)
 		}
 	} else if (want < hf->nblocks) {
 		while (hf->nblocks > want)
-			huge2m_free(hf->blocks[--hf->nblocks]);
+			huge2m_free(hf->blocks[--hf->nblocks]);   /* a hole's 0: nothing */
 	}
 	hf->size = bytes;
 	return 0;
+}
+
+/* Block i of the file, a hole filled from the pool first (zeroed); 0 when the
+ * pool is dry. As Linux, a page comes back where it was punched out once it is
+ * written or touched through a mapping. */
+static uint64_t file_block(hugetlbfs_file_t *hf, uint64_t i)
+{
+	if (i >= hf->nblocks) return 0;
+	if (!hf->blocks[i]) {
+		uint64_t blk = huge2m_alloc();
+		if (!blk) return 0;
+		memset((void *)PHYS_TO_VIRT(blk), 0, HUGE_2M_SIZE);
+		hf->blocks[i] = blk;
+	}
+	return hf->blocks[i];
 }
 
 static void file_free(hugetlbfs_file_t *hf)
@@ -130,7 +145,17 @@ static ssize_t hugetlbfs_read(vfs_file_t *f, void *buf, size_t len)
 		uint64_t blk = pos / HUGE_2M_SIZE, boff = pos % HUGE_2M_SIZE;
 		uint64_t n = HUGE_2M_SIZE - boff;
 		if (n > len - done) n = len - done;
-		if (copy_fop_to_user((uint8_t *)buf + done, (void *)(PHYS_TO_VIRT(hf->blocks[blk]) + boff), (size_t)n) != 0) break;
+		if (hf->blocks[blk]) {
+			if (copy_fop_to_user((uint8_t *)buf + done, (void *)(PHYS_TO_VIRT(hf->blocks[blk]) + boff), (size_t)n) != 0) break;
+		} else {   /* a hole reads zeros and stays a hole */
+			static const uint8_t zeros[512];
+			uint64_t z = 0;
+			for (; z < n; z += sizeof(zeros)) {
+				size_t k = n - z < sizeof(zeros) ? (size_t)(n - z) : sizeof(zeros);
+				if (copy_fop_to_user((uint8_t *)buf + done + z, zeros, k) != 0) break;
+			}
+			if (z < n) break;
+		}
 		pos += n; done += n;
 	}
 	f->pos += (off_t)done;
@@ -151,7 +176,9 @@ static ssize_t hugetlbfs_write(vfs_file_t *f, const void *buf, size_t len)
 		uint64_t blk = pos / HUGE_2M_SIZE, boff = pos % HUGE_2M_SIZE;
 		uint64_t n = HUGE_2M_SIZE - boff;
 		if (n > len - done) n = len - done;
-		if (copy_fop_from_user((void *)(PHYS_TO_VIRT(hf->blocks[blk]) + boff), (const uint8_t *)buf + done, (size_t)n) != 0) break;
+		uint64_t pa = file_block(hf, blk);
+		if (!pa) { if (!done) return -ENOSPC; break; }
+		if (copy_fop_from_user((void *)(PHYS_TO_VIRT(pa) + boff), (const uint8_t *)buf + done, (size_t)n) != 0) break;
 		pos += n; done += n;
 	}
 	f->pos += (off_t)done;
@@ -172,9 +199,9 @@ static uint64_t hugetlbfs_mmap_page(vfs_file_t *f, off_t off, int shared_write)
 	(void)shared_write;   /* the blocks are allocated: a store needs nothing more */
 	hugetlbfs_file_t *hf = f->inode->priv;
 	if (!hf || off < 0) return 0;
-	uint64_t blk = (uint64_t)off / HUGE_2M_SIZE;
-	if (blk >= hf->nblocks) return 0;
-	uint64_t pa = hf->blocks[blk] + ((uint64_t)off % HUGE_2M_SIZE);
+	uint64_t base = file_block(hf, (uint64_t)off / HUGE_2M_SIZE);   /* a hole: a new page, none left: SIGBUS */
+	if (!base) return 0;
+	uint64_t pa = base + ((uint64_t)off % HUGE_2M_SIZE);
 	pmm_hold((void *)pa);
 	return pa;
 }
@@ -194,14 +221,18 @@ static int hugetlbfs_mmap_extend(vfs_file_t *f, uint64_t end)
 
 /* fallocate: the huge pages come out of the pool when the file grows, so a pool
  * that runs dry is ENOSPC and the file goes back to its size (file_resize keeps
- * the blocks it got). KEEP_SIZE would put pages past the size, which this file
- * layout cannot hold: EOPNOTSUPP. */
+ * the blocks it got); holes punched inside the range are filled again, as
+ * Linux's hugetlbfs_fallocate. KEEP_SIZE would put pages past the size, which
+ * this file layout cannot hold: EOPNOTSUPP. */
 static int hugetlbfs_fallocate(vfs_inode_t *inode, int mode, uint64_t off, uint64_t len)
 {
 	hugetlbfs_file_t *hf = inode->priv;
 	if (!hf) return -EINVAL;
 	if (mode) return -EOPNOTSUPP;
 	if (off + len < off) return -EFBIG;
+	uint64_t end = off + len < hf->size ? off + len : hf->size;
+	for (uint64_t i = off / HUGE_2M_SIZE; i * HUGE_2M_SIZE < end; i++)
+		if (!file_block(hf, i)) return -ENOSPC;
 	if (off + len <= hf->size) return 0;
 	uint64_t old = hf->size;
 	int r = file_resize(hf, off + len);
@@ -210,8 +241,30 @@ static int hugetlbfs_fallocate(vfs_inode_t *inode, int mode, uint64_t off, uint6
 	return 0;
 }
 
+/* PUNCH_HOLE, as Linux's hugetlbfs_punch_hole: only the huge pages wholly
+ * inside the range go back to the pool (the start rounded up, the end down);
+ * the size stays. LTP hugefallocate01/02. As tmpfs here, a page still mapped
+ * keeps its mappings until they go (Linux unmaps it from them first). */
+static int hugetlbfs_punch_hole(vfs_inode_t *inode, uint64_t off, uint64_t len)
+{
+	hugetlbfs_file_t *hf = inode->priv;
+	if (!hf) return -EINVAL;
+	uint64_t first = (off + HUGE_2M_SIZE - 1) / HUGE_2M_SIZE;
+	uint64_t last = (len > ~0ULL - off ? ~0ULL : off + len) / HUGE_2M_SIZE;
+	if (last > hf->nblocks) last = hf->nblocks;
+	for (uint64_t i = first; i < last; i++) {
+		huge2m_free(hf->blocks[i]);
+		hf->blocks[i] = 0;
+	}
+	int64_t s, ns; ranix_walltime(&s, &ns);
+	inode->mtime = inode->ctime = s;
+	inode->mtime_nsec = inode->ctime_nsec = (uint32_t)ns;
+	return 0;
+}
+
 static vfs_fops_t hugetlbfs_fops = {
 	.fallocate = hugetlbfs_fallocate,
+	.punch_hole = hugetlbfs_punch_hole,
 	.read  = hugetlbfs_read,
 	.write = hugetlbfs_write,
 	.mmap_page = hugetlbfs_mmap_page,   /* RAM, mapped write-back as the direct map has it */
