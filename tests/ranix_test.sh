@@ -570,6 +570,7 @@ check "c-mmapthreads-ext" "OK"                 "$(timeout 120 /bin/test_mmapthre
 check "c-mmapthreads-shm" "OK"                 "$(timeout 120 /bin/test_mmapthreads /dev/shm 10 2>&1 | tail -1)"
 check "c-staleblock"      "OK"                 "$(timeout 180 /bin/test_staleblock /mnt 3 2>&1 | tail -1)"
 check "c-tcpisconn"       "OK"                 "$(timeout 60 /bin/test_tcpisconn 2>&1 | tail -1)"
+check "c-addrform"        "OK"                 "$(timeout 60 /bin/test_addrform 2>&1 | tail -1)"
 check "c-vnethdr"         "OK"                 "$(timeout 30 /bin/test_vnethdr 2>&1 | tail -1)"
 check "c-chrootrm"    "OK"            "$(timeout 120 /bin/test_chrootrm 2>&1 | tail -1)"
 check "c-loopdev"     "OK"            "$(timeout 60 /bin/test_loopdev 2>&1 | tail -1)"

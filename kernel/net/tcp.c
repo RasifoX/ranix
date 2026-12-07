@@ -1037,6 +1037,7 @@ static void tcp_no_socket(netdev_t *dev, skb_t *skb, const tcp_rxkey_t *key, tcp
         else    { ns->local_ip  = key->dst4; ns->remote_ip  = src_ip;    }
         ns->local_port  = dst_port;
         ns->remote_port = src_port;
+        ns->port_locked = ls->port_locked;   /* as Linux's clone keeps sk_userlocks */
         if (!v6 && (ls->domain == AF_INET6 || ls->v4mapped)) ns->v4mapped = 1;
         ns->rcv_nxt     = seq + 1;
         ns->snd_nxt     = tcp_isn();
@@ -1515,6 +1516,46 @@ int tcp_orphan(socket_t *s)
     s->rcv_buffered = 0;
     spin_unlock_irq(&s->recv_lock, f);
     while (skb) { skb_t *n = skb->next; skb_free(skb); skb = n; }
+    return 0;
+}
+
+/* connect(AF_UNSPEC) on TCP, as Linux's tcp_disconnect: a connection goes
+ * with a RST, a listener's queue with RSTs, what was queued to read is dropped,
+ * and the socket is closed and unconnected again; its port stays only if bind
+ * asked for it (SOCK_BINDPORT_LOCK). It may then bind, listen or connect anew
+ * (LTP connect02: IPV6_ADDRFORM, disconnect, bind, listen). */
+int tcp_disconnect(socket_t *s)
+{
+    if (s->tcp_state == TCP_LISTEN) {
+        uint64_t tl = spin_lock_irq(&tcp_lock);
+        s->tcp_state = TCP_CLOSED;
+        spin_unlock_irq(&tcp_lock, tl);
+        tcp_listener_abort(s);
+    } else {
+        uint64_t tl = spin_lock_irq(&tcp_lock);
+        int st = s->tcp_state;
+        if (st == TCP_ESTABLISHED || st == TCP_CLOSE_WAIT || st == TCP_FIN_WAIT1 ||
+            st == TCP_FIN_WAIT2 || st == TCP_SYN_RECV)
+            tcp_tx_seg(s, TCP_RST | TCP_ACK, s->snd_nxt, s->rcv_nxt, NULL, 0);
+        if (st != TCP_CLOSED) tcp_closed(s, 0);
+        spin_unlock_irq(&tcp_lock, tl);
+    }
+    uint64_t f = spin_lock_irq(&s->recv_lock);
+    skb_t *skb = s->recv_head;
+    s->recv_head = s->recv_tail = NULL;
+    s->rcv_buffered = 0;
+    spin_unlock_irq(&s->recv_lock, f);
+    while (skb) { skb_t *n = skb->next; skb_free(skb); skb = n; }
+    s->remote_ip = 0;
+    memset(&s->remote_ip6, 0, sizeof(s->remote_ip6));
+    s->remote_port = 0;
+    s->so_error = 0;
+    s->connect_inprog = 0;
+    if (!s->port_locked) {
+        s->local_port = 0;
+        s->local_ip = 0;
+        memset(&s->local_ip6, 0, sizeof(s->local_ip6));
+    }
     return 0;
 }
 

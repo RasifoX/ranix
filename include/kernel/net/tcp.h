@@ -44,6 +44,7 @@ void tcp6_rx(netdev_t *dev, skb_t *skb, ipv6_hdr_t *ip6);
 
 /* Called by connect() — send SYN, move to SYN_SENT */
 int tcp_connect(socket_t *s);
+int tcp_disconnect(socket_t *s);   /* connect(AF_UNSPEC): reset to a fresh, closed socket */
 
 /* Called by send() — send data segment */
 int tcp_send(socket_t *s, const void *data, uint16_t len);

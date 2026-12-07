@@ -1397,6 +1397,7 @@ static long sys_bind(int fd, const void *uaddr, uint32_t addrlen)
         if (in6_v4mapped(&sa6.sin6_addr, &v4)) {        /* an IPv4 address after all */
             if (s->v6only) return -EADDRNOTAVAIL;
             if (port && port < 1024 && !capable_task(task_current(), CAP_NET_BIND_SERVICE)) return -EACCES;
+            s->port_locked = port != 0;   /* a port asked for stays through a disconnect */
             if (!port && !(port = free_port(s, AF_INET))) return -EADDRINUSE;
             if (ip_port_taken(s, AF_INET, s->type, port)) return -EADDRINUSE;
             s->domain     = AF_INET;
@@ -1407,6 +1408,7 @@ static long sys_bind(int fd, const void *uaddr, uint32_t addrlen)
             return 0;
         }
         if (port && port < 1024 && !capable_task(task_current(), CAP_NET_BIND_SERVICE)) return -EACCES;
+        s->port_locked = port != 0;
         if (!port && !(port = free_port(s, AF_INET6))) return -EADDRINUSE;   /* then listen() and getsockname() have one */
         if (ip_port_taken(s, AF_INET6, s->type, port)) return -EADDRINUSE;
         s->local_ip6  = sa6.sin6_addr;
@@ -1421,6 +1423,7 @@ static long sys_bind(int fd, const void *uaddr, uint32_t addrlen)
     if (!s->ip_freebind && !ipv4_bindable(ntohl(sa.sin_addr))) return -EADDRNOTAVAIL;   /* first, as Linux */
     uint16_t port = ntohs(sa.sin_port);
     if (port && port < 1024 && !capable_task(task_current(), CAP_NET_BIND_SERVICE)) return -EACCES;
+    s->port_locked = port != 0;
     if (!port && !(port = free_port(s, AF_INET))) return -EADDRINUSE;
     if (ip_port_taken(s, AF_INET, s->type, port)) return -EADDRINUSE;
     s->local_ip   = ntohl(sa.sin_addr);
@@ -1641,6 +1644,9 @@ static long sys_connect(int fd, const void *uaddr, uint32_t addrlen)
      * nonblocking one went through says 0. Ranix took the new address over the
      * connected socket's peer and waited on a handshake that never came
      * (LTP connect01 timed out on a connected socket whose peer had closed). */
+    /* AF_UNSPEC on TCP disconnects, whatever the state (Linux checks it first) */
+    if (family == 0 && s->type == SOCK_STREAM && (s->domain == AF_INET || s->domain == AF_INET6))
+        return tcp_disconnect(s);
     if (s->type == SOCK_STREAM && (s->domain == AF_INET || s->domain == AF_INET6) &&
         s->tcp_state != TCP_CLOSED) {
         if (s->tcp_state == TCP_SYN_SENT || s->tcp_state == TCP_SYN_RECV) return -EALREADY;
@@ -2879,9 +2885,28 @@ static int sockopt_strict(socket_t *s)
 static int sockopt_level_ok(socket_t *s, int lv)
 {
 	if (lv == SO_SOL_SOCKET || lv == 0 /* IPPROTO_IP */) return 1;
-	if (lv == 41 /* IPPROTO_IPV6 */) return s->domain == AF_INET6;
+	if (lv == 41 /* IPPROTO_IPV6 */) return s->domain == AF_INET6 || s->v4mapped;   /* an IPv6 socket on IPv4 still */
 	if (lv == SO_IPPROTO_TCP) return s->type == SOCK_STREAM;
 	if (lv == 17 /* IPPROTO_UDP */) return s->type == SOCK_DGRAM;
+	return 0;
+}
+
+/* IPV6_ADDRFORM, as Linux: an IPv6 TCP or UDP socket connected to an IPv4
+ * peer (v4-mapped) becomes an AF_INET socket, its names reported as
+ * sockaddr_in from then on. Only to AF_INET (EINVAL), not a raw socket
+ * (ENOPROTOOPT), one already IPv4 is EBUSY, unconnected ENOTCONN, a peer that
+ * is not IPv4 or a v6only socket EADDRNOTAVAIL. It was ENOPROTOOPT (LTP
+ * connect02). */
+static long sock_ipv6_addrform(socket_t *s, int v)
+{
+	if (v != AF_INET) return -EINVAL;
+	if (s->type != SOCK_STREAM && s->type != SOCK_DGRAM) return -ENOPROTOOPT;
+	if (s->domain == AF_INET && !s->v4mapped) return -EBUSY;
+	int connected = s->type == SOCK_STREAM ? s->tcp_state == TCP_ESTABLISHED : s->remote_port != 0;
+	if (!connected) return -ENOTCONN;
+	if (s->v6only || !s->v4mapped) return -EADDRNOTAVAIL;
+	s->domain = AF_INET;
+	s->v4mapped = 0;
 	return 0;
 }
 
@@ -3024,6 +3049,8 @@ static long sys_setsockopt(int fd, int lv, int opt, const void *val, uint32_t le
 		s->ip_freebind = iv ? 1 : 0;
 		return 0;
 	}
+	if (lv == 41 /* IPPROTO_IPV6 */ && opt == 1 /* IPV6_ADDRFORM */)
+		return sock_ipv6_addrform(s, iv);
 	if (lv == 41 /* IPPROTO_IPV6 */ && opt == 26 /* IPV6_V6ONLY */) {
 		if (s->domain != AF_INET6) return -EINVAL;
 		s->v6only = iv ? 1 : 0;

@@ -102,6 +102,7 @@ typedef struct socket {
 
     /* TCP */
     int         tcp_state;
+    uint8_t     port_locked;   /* bind asked for its port (Linux SOCK_BINDPORT_LOCK): a disconnect keeps it */
     uint32_t    snd_nxt;
     uint32_t    rcv_nxt;
     uint32_t    snd_una;
