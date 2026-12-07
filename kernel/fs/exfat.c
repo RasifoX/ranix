@@ -1472,7 +1472,23 @@ static vfs_iops_t exfat_iops = {
 	.release  = exfat_release,
 	/* symlink, link and mknod stay unset: EPERM, as Linux's exfat */
 };
-static vfs_fops_t exfat_file_fops = { .read = exfat_read, .write = exfat_write, .open = exfat_open, .close = exfat_close };
+/* FIBMAP and swap: the device sector holding byte pos, 0 past the file, as
+ * Linux's exfat_aop_bmap. LTP checks a swap file through FIBMAP first; without
+ * it the exfat runs of swapon/swapoff broke on a FIEMAP exfat has not either. */
+static uint64_t exfat_bmap(vfs_file_t *f, uint64_t pos, void **bdev)
+{
+	exfat_node_t *n = f->inode->priv;
+	exfat_fs_t *fs = n->fs;
+	uint32_t cb = clus_bytes(fs);
+	mutex_lock(&fs->lock);
+	uint32_t c = pos < n->size ? nth_clus(n, pos / cb) : 0;
+	mutex_unlock(&fs->lock);
+	*bdev = fs->bdev;
+	return c ? clus_lba(fs, c) + (pos % cb) / 512 : 0;
+}
+
+static vfs_fops_t exfat_file_fops = { .read = exfat_read, .write = exfat_write, .open = exfat_open, .close = exfat_close,
+                                      .bmap = exfat_bmap };
 
 /* ── mount ───────────────────────────────────────────────────────────────── */
 /* VolumeFlags' dirty bit and PercentInUse, in the boot sector only (the backup is

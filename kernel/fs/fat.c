@@ -1658,7 +1658,58 @@ static vfs_iops_t fat_iops = {
 	.release  = fat_release,
 	/* symlink, link and mknod stay unset: EPERM, as Linux's vfat */
 };
-static vfs_fops_t fat_file_fops = { .read = fat_read, .write = fat_write, .open = fat_open, .close = fat_close, .fallocate = fat_fallocate };
+/* FIBMAP and swap: the device sector holding byte pos of the file, 0 past its
+ * chain. As Linux's fat_bmap. */
+static uint64_t fat_bmap(vfs_file_t *f, uint64_t pos, void **bdev)
+{
+	fat_node_t *pv = f->inode->priv;
+	fat_fs_t *fs = pv->fs;
+	uint32_t cb = fs->sec_per_clus * 512;
+	mutex_lock(&fs->lock);
+	uint32_t clus = pos < pv->size ? fat_clus_at(pv, pos) : 0;
+	mutex_unlock(&fs->lock);
+	*bdev = fs->bdev;
+	return clus ? clus_to_lba(fs, clus) + (pos % cb) / 512 : 0;
+}
+
+/* FS_IOC_FIEMAP, as Linux's fat_fiemap: the file's cluster chain as runs of
+ * clusters that follow each other on the disk, in bytes on the filesystem's
+ * device, FIEMAP_EXTENT_LAST on the final one. Swap files on vfat need it (LTP
+ * swapon/swapoff's vfat runs were EOPNOTSUPP). */
+static int fat_extents(vfs_file_t *f, uint64_t start, uint64_t len, vfs_extent_t *out, uint32_t max)
+{
+	fat_node_t *pv = f->inode->priv;
+	fat_fs_t *fs = pv->fs;
+	uint64_t cb = (uint64_t)fs->sec_per_clus * 512;
+	uint64_t end = len > ~0ULL - start ? ~0ULL : start + len;
+	uint64_t nclus = (pv->size + cb - 1) / cb;
+	vfs_extent_t cur = {0};
+	int have = 0, total = 0, more = 0;
+	mutex_lock(&fs->lock);
+	uint32_t c = pv->first_clus;
+	for (uint64_t i = 0; i < nclus && fat_c_ok(fs, c); i++, c = fat_next(fs, c)) {
+		uint64_t lo = i * cb, ph = clus_to_lba(fs, c) * 512;
+		if (lo + cb <= start) continue;
+		if (lo >= end) { more = 1; break; }
+		if (have && cur.logical + cur.length == lo && cur.physical + cur.length == ph) {
+			cur.length += cb;
+			continue;
+		}
+		if (have) { if ((uint32_t)total < max) out[total] = cur; total++; }
+		cur.logical = lo; cur.physical = ph; cur.length = cb; cur.flags = 0;
+		have = 1;
+	}
+	mutex_unlock(&fs->lock);
+	if (have) {
+		if (!more) cur.flags |= 0x1;   /* FIEMAP_EXTENT_LAST */
+		if ((uint32_t)total < max) out[total] = cur;
+		total++;
+	}
+	return total;
+}
+
+static vfs_fops_t fat_file_fops = { .read = fat_read, .write = fat_write, .open = fat_open, .close = fat_close, .fallocate = fat_fallocate,
+                                    .bmap = fat_bmap, .extents = fat_extents };
 
 /* ── mount ───────────────────────────────────────────────── */
 /* FAT32's FSInfo: the free count and hint, when its signatures are right and the
