@@ -3145,14 +3145,24 @@ static int ext2_page_cached(vfs_file_t *f, off_t off)
 {
 	ext2_inode_priv_t *priv = f->inode->priv;
 	ext2_fs_t *fs = priv->fs;
-	if (off < 0 || fs->block_size != PAGE_SIZE || (uint64_t)off >= ino_size(&priv->raw)) return 0;
-	uint64_t phys = inode_map_block(fs, &priv->raw, (uint32_t)((uint64_t)off / PAGE_SIZE));
-	if (!phys) return 1;
-	uint64_t fl = spin_lock_irq(&fs->cache_lock);
-	bc_ent_t *e = bc_find(fs, phys);
-	int r = e && e->valid;
-	spin_unlock_irq(&fs->cache_lock, fl);
-	return r;
+	uint64_t size = ino_size(&priv->raw);
+	if (off < 0 || fs->block_size > PAGE_SIZE || (uint64_t)off >= size) return 0;
+	/* smaller blocks (1 and 2 KB, as mkfs makes a small disk): every block of
+	 * the page that holds file data must be there (RWF_NOWAIT asks on those) */
+	uint64_t first = ((uint64_t)off & ~(uint64_t)(PAGE_SIZE - 1)) / fs->block_size;
+	uint64_t last = first + PAGE_SIZE / fs->block_size;
+	uint64_t eof = (size + fs->block_size - 1) / fs->block_size;
+	if (last > eof) last = eof;
+	for (uint64_t b = first; b < last && b <= 0xFFFFFFFFu; b++) {
+		uint64_t phys = inode_map_block(fs, &priv->raw, (uint32_t)b);
+		if (!phys) continue;   /* a hole */
+		uint64_t fl = spin_lock_irq(&fs->cache_lock);
+		bc_ent_t *e = bc_find(fs, phys);
+		int r = e && e->valid;
+		spin_unlock_irq(&fs->cache_lock, fl);
+		if (!r) return 0;
+	}
+	return 1;
 }
 
 static uint64_t ext2_mmap_page(vfs_file_t *f, off_t off, int shared_write)
@@ -4735,6 +4745,7 @@ static vfs_fops_t ext2_fops = {
 	.write = ext2_write,
 	.seek  = ext2_seek,
 	.bmap  = ext2_bmap,
+	.page_cached = ext2_page_cached,   /* 1-2 KB blocks too: mincore, RWF_NOWAIT */
 	.fallocate = ext2_fallocate,
 	.punch_hole = ext2_punch_hole,
 };

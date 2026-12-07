@@ -569,6 +569,7 @@ check "c-bindumount-tmp"  "OK"                 "$(timeout 30 /bin/test_bindumoun
 check "c-mmapthreads-ext" "OK"                 "$(timeout 120 /bin/test_mmapthreads /mnt 10 2>&1 | tail -1)"
 check "c-mmapthreads-shm" "OK"                 "$(timeout 120 /bin/test_mmapthreads /dev/shm 10 2>&1 | tail -1)"
 check "c-staleblock"      "OK"                 "$(timeout 180 /bin/test_staleblock /mnt 3 2>&1 | tail -1)"
+check "c-rwfnowait"       "OK"                 "$(timeout 60 /bin/test_rwfnowait /mnt 2>&1 | tail -1)"
 check "c-tcpisconn"       "OK"                 "$(timeout 60 /bin/test_tcpisconn 2>&1 | tail -1)"
 check "c-addrform"        "OK"                 "$(timeout 60 /bin/test_addrform 2>&1 | tail -1)"
 check "c-execfd"          "OK"                 "$(timeout 60 /bin/test_execfd /tmp 2>&1 | tail -1)"

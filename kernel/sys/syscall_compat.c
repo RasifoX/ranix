@@ -9,16 +9,18 @@
 
 typedef struct { int64_t tv_sec, tv_usec; } ktv_t;
 
-static long iov_at(int fd, const iovec_t *iov, int cnt, off_t pos, int write)
+/* At most limit bytes (~0: all) of the vector at pos. */
+static long iov_at_upto(int fd, const iovec_t *iov, int cnt, off_t pos, int write, size_t limit)
 {
 	if (pos < 0) return -EINVAL;
 	long bad = iov_check(iov, cnt);   /* syscall_io.c */
 	if (bad) return bad;
 	long total = 0;
-	for (int i = 0; i < cnt; i++) {
+	for (int i = 0; i < cnt && (size_t)total < limit; i++) {
 		iovec_t v;
 		if (copy_from_user(&v, &iov[i], sizeof(v)) != 0) return total ? total : -14;
 		if (!v.iov_base || v.iov_len == 0) continue;
+		if (v.iov_len > limit - (size_t)total) v.iov_len = limit - (size_t)total;
 		long r = write ? sys_pwrite64(fd, v.iov_base, v.iov_len, pos + total)
 		               : sys_pread64(fd, v.iov_base, v.iov_len, pos + total);
 		if (r < 0) return total ? total : r;
@@ -28,16 +30,69 @@ static long iov_at(int fd, const iovec_t *iov, int cnt, off_t pos, int write)
 	return total;
 }
 
+static long iov_at(int fd, const iovec_t *iov, int cnt, off_t pos, int write)
+{
+	return iov_at_upto(fd, iov, cnt, pos, write, ~(size_t)0);
+}
+
 static long sys_preadv(int fd, const iovec_t *iov, int cnt, off_t pos)  { return iov_at(fd, iov, cnt, pos, 0); }
 static long sys_pwritev(int fd, const iovec_t *iov, int cnt, off_t pos) { return iov_at(fd, iov, cnt, pos, 1); }
 
 /* offset -1 means the file position. The RWF_ flags Linux knows (HIPRI..ATOMIC)
  * are hints here; any other bit is EOPNOTSUPP, as on Linux. */
-#define RWF_KNOWN 0x7f
+#define RWF_KNOWN  0x7f
+#define RWF_NOWAIT 0x08
+
+/* RWF_NOWAIT on a read, as Linux's IOCB_NOWAIT: of want bytes at pos, how many
+ * the file has in memory already (its pages cached, holes too), up to the first
+ * page that would need the disk; past the end counts as there (the read stops
+ * there by itself). A file with no page_cached fop is all in memory (tmpfs,
+ * ramfs) or not a disk's (a pipe, a socket): no limit. LTP preadv203: a
+ * cache-cold read must come back short or EAGAIN, not wait. */
+static vfs_file_t *fd_file(int fd);
+
+static size_t nowait_span(int fd, off_t pos, size_t want)
+{
+	vfs_file_t *f = fd_file(fd);
+	if (!f || !S_ISREG(f->inode->mode) || !f->inode->fops || !f->inode->fops->page_cached || pos < 0)
+		return want;
+	uint64_t at = (uint64_t)pos, end = want > ~0ULL - at ? ~0ULL : at + want;
+	while (at < end) {
+		if (at >= (uint64_t)f->inode->size) return want;
+		if (!f->inode->fops->page_cached(f, (off_t)(at & ~(uint64_t)(PAGE_SIZE - 1)))) break;
+		at = (at | (PAGE_SIZE - 1)) + 1;
+	}
+	return at >= end ? want : (size_t)(at - (uint64_t)pos);
+}
+
+static size_t iov_bytes(const iovec_t *iov, int cnt)
+{
+	size_t n = 0;
+	for (int i = 0; i < cnt; i++) {
+		iovec_t v;
+		if (copy_from_user(&v, &iov[i], sizeof(v)) != 0) break;
+		n += v.iov_len;
+	}
+	return n;
+}
+
 static long sys_preadv2(int fd, const iovec_t *iov, int cnt, off_t pos, int flags)
 {
 	if (flags & ~RWF_KNOWN) return -EOPNOTSUPP;
-	return pos == -1 ? sys_readv(fd, iov, cnt) : iov_at(fd, iov, cnt, pos, 0);
+	if (!(flags & RWF_NOWAIT)) return pos == -1 ? sys_readv(fd, iov, cnt) : iov_at(fd, iov, cnt, pos, 0);
+	long bad = iov_check(iov, cnt);
+	if (bad) return bad;
+	vfs_file_t *f = fd_file(fd);
+	if (!f) return -EBADF;
+	off_t at = pos == -1 ? f->pos : pos;
+	size_t want = iov_bytes(iov, cnt);
+	size_t span = want ? nowait_span(fd, at, want) : 0;
+	if (want && !span) return -EAGAIN;
+	if (span == want) return pos == -1 ? sys_readv(fd, iov, cnt) : iov_at(fd, iov, cnt, pos, 0);   /* all there, or not a cached file (a pipe) */
+	if (pos != -1) return iov_at_upto(fd, iov, cnt, pos, 0, span);
+	long r = iov_at_upto(fd, iov, cnt, at, 0, span);
+	if (r > 0) f->pos = at + r;
+	return r;
 }
 static long sys_pwritev2(int fd, const iovec_t *iov, int cnt, off_t pos, int flags)
 {
