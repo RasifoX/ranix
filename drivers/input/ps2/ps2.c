@@ -348,7 +348,13 @@ static spinlock_t aux_lock = SPINLOCK_INIT;
 static int aux_absolute;
 static uint8_t syn_pkt[6];
 static int syn_n;
+static uint64_t syn_last_ms;            /* when the pad's last byte came */
 static syn_t syn;
+/* What software writes into /dev/input/mice in absolute mode: framed and tracked
+ * apart from the pad (see mice_write) */
+static uint8_t inj_pkt[6];
+static int inj_pn;
+static syn_t syn_inj;
 
 /* The last raw packets, 8 bytes each: milliseconds, then the six as received.
  * /dev/input/rawpad gives them to whoever tunes the pointer against a real finger. */
@@ -396,10 +402,17 @@ static void syn_scroll(int v120, int h120, int stop)   /* aux_lock held */
     }
 }
 
-/* Header bits fix bytes 0 and 3 of the six: 10xx0xxx and 11xx0xxx */
+/* Header bits fix bytes 0 and 3 of the six: 10xx0xxx and 11xx0xxx. A packet's
+ * bytes come within a couple of milliseconds; a gap longer than SYN_GAP_MS means
+ * the rest was lost, and what is held is dropped instead of glued to the next
+ * packet's head (Linux psmouse resyncs the same way). */
+#define SYN_GAP_MS 50
 static void syn_byte(uint8_t b)
 {
     uint64_t f = spin_lock_irq(&aux_lock);
+    uint64_t now_ms = kernel_ticks * (1000 / TIMER_HZ);
+    if (syn_n && now_ms - syn_last_ms > SYN_GAP_MS) { aux_resync++; syn_n = 0; }
+    syn_last_ms = now_ms;
     if ((syn_n == 0 && (b & 0xC8) != 0x80) || (syn_n == 3 && (b & 0xC8) != 0xC0)) {
         aux_resync++;
         syn_n = 0;
@@ -752,9 +765,39 @@ static int mice_poll(vfs_file_t *file)
     return aux_head != aux_tail;
 }
 
-/* Self-test path, root only: each byte written goes to the controller's
- * "write aux output buffer" command (0xD3) and comes back through IRQ12 as
- * if the device had sent it. Real i8042 parts and QEMU both have it. */
+/* Absolute mode: the written six-byte packets go straight to a finger state of
+ * their own, marked injected. Sent through the controller they shared the IRQ12
+ * byte stream with the real pad: with a finger on the pad the two interleaved
+ * byte by byte, a mixed six passed the header check and the pointer leapt across
+ * the screen and back (Casper, 12-07: rawpad held such packets), and the two
+ * fingers shared one state, so a person's touch broke the written stroke. */
+static void inj_abs_bytes(const uint8_t *b, size_t n)
+{
+    uint64_t now = kernel_ticks * (1000 / TIMER_HZ);
+    uint64_t f = spin_lock_irq(&aux_lock);
+    int was = input_get_source();
+    input_set_source(INPUT_SRC_INJECTED);
+    for (size_t i = 0; i < n; i++) {
+        if ((inj_pn == 0 && (b[i] & 0xC8) != 0x80) || (inj_pn == 3 && (b[i] & 0xC8) != 0xC0)) {
+            inj_pn = 0;
+            continue;
+        }
+        inj_pkt[inj_pn++] = b[i];
+        if (inj_pn == 6) {
+            inj_pn = 0;
+            syn_inj.scroll = syn_scroll;
+            syn_packet(&syn_inj, inj_pkt, now, syn_emit);
+        }
+    }
+    input_set_source(was);
+    spin_unlock_irq(&aux_lock, f);
+    poll_notify();
+}
+
+/* Self-test path, root only: in relative mode each byte written goes to the
+ * controller's "write aux output buffer" command (0xD3) and comes back through
+ * IRQ12 as if the device had sent it. Real i8042 parts and QEMU both have it.
+ * In absolute mode (a Synaptics pad) the packets take inj_abs_bytes instead. */
 static ssize_t mice_write(vfs_file_t *file, const void *buf, size_t len)
 {
     (void)file;
@@ -762,6 +805,7 @@ static ssize_t mice_write(vfs_file_t *file, const void *buf, size_t len)
     uint8_t tmp[24];
     if (len > sizeof tmp) len = sizeof tmp;
     if (copy_fop_from_user(tmp, buf, len)) return -14;
+    if (aux_absolute) { inj_abs_bytes(tmp, len); return (ssize_t)len; }
     for (size_t i = 0; i < len; i++) {
         if (!ctl_cmd(0xD3) || !wait_write()) return i ? (ssize_t)i : -5;
         inj_expect(1);

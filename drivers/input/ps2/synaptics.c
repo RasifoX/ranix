@@ -11,7 +11,12 @@
 #define SETTLE    2       /* packets after a landing whose position is still moving */
 #define JITTER    2       /* pad units of noise on a finger at rest */
 #define TAP_MS    220
-#define DRAG_MS   250     /* second touch this soon after a tap carries the button */
+/* A second touch this soon after a tap carries the button (tap, then touch and
+ * hold to drag). It was 250 ms: on Casper the person's second touch came 260 to
+ * 460 ms after the tap's lift (rawpad, 12-07), so no drag ever started. 500 ms is
+ * the double-click time Windows and macOS give the same gesture. A quick second
+ * tap is still a click: the drag it starts ends at once. */
+#define DRAG_MS   500
 #define TAP_MOVE  120     /* pad units; more is a stroke, not a tap */
 #define SCROLL    70      /* pad units per wheel step */
 #define CLICK_MS  90      /* a finger rocks as the pad is pressed: hold the pointer */
