@@ -460,6 +460,7 @@ static long sys_truncate(const char *path, off_t len)
 	uint64_t was = in->size;
 	r = in->iops->truncate(in, len);
 	if (!r && S_ISREG(in->mode) && (uint64_t)len < was) vm_unmap_file_beyond(in, (uint64_t)len);
+	if (!r && S_ISREG(in->mode) && (uint64_t)len > was) filecopy_isize_extended(in, was);
 	return r;
 }
 
@@ -489,6 +490,7 @@ static long sys_ftruncate(int fd, off_t len)
 		r = in->iops->truncate(in, len);
 		/* what is mapped past the new end goes, as Linux (unmap_mapping_range) */
 		if (!r && S_ISREG(in->mode) && (uint64_t)len < was) vm_unmap_file_beyond(in, (uint64_t)len);
+		if (!r && S_ISREG(in->mode) && (uint64_t)len > was) filecopy_isize_extended(in, was);
 	}
 	fput(f);
 	return r;

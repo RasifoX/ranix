@@ -585,6 +585,11 @@ static long mmap_file_copy(const mmap_file_t *m)
 	}
 	if (len / PAGE_SIZE > buddy_total_pages()) return -ENOMEM;      /* copied eagerly */
 	if (cgroup_charge_mem(p->vm, p->cgroup, (long)len) != 0) return -ENOMEM;
+	/* a shared writable copy of a file that can give blocks at the first store
+	 * (fops->mkwrite): its pages start read-only, the fault asks the file */
+	int mkwrite = (m->flags & MAP_SHARED) && !m->ro_shared &&   /* PROT_READ too: mprotect may add write */
+	              S_ISREG(f->inode->mode) && f->inode->fops->write && f->inode->fops->mkwrite;
+	uint32_t pteflags = mkwrite ? m->vmflags & ~(uint32_t)VM_WRITE : m->vmflags;
 
 	uint64_t file_off = m->off;
 	for (uint64_t v = va; v < va + len; v += PAGE_SIZE) {
@@ -601,11 +606,12 @@ static long mmap_file_copy(const mmap_file_t *m)
 		file_off += PAGE_SIZE;
 
 		if (!(m->flags & MAP_SHARED)) anon_page_mark((uint64_t)pg);   /* a private copy */
-		vm_map(p->vm, v, (uint64_t)pg, m->vmflags);
+		vm_map(p->vm, v, (uint64_t)pg, pteflags);
 		if (m->prot & PROT_EXEC) mmap_sync_icache((uint64_t)pg, v);
 	}
 	uint32_t vf = VMA_USER | vma_prot(m->prot);
 	if (m->flags & MAP_SHARED) vf |= VMA_SHARED;
+	if (mkwrite) vf |= VMA_MKWRITE;
 	if (m->ro_shared) vf |= VMA_NOWRITE;
 	if (m->noexec) vf |= VMA_NOEXEC;
 	vma_replace(p, va, len, vf);
@@ -883,6 +889,10 @@ static int mprotect_pte(process_t *p, uint64_t va, uint32_t fl)
 		if (pg && pg->refcount > 1) {
 			vma_t *m = vma_find_locked(p->vm, va);   /* fault_lock held */
 			if (m && !(m->flags & VMA_SHARED)) fl &= ~(uint32_t)VM_WRITE;
+		}
+		if (fl & VM_WRITE) {   /* a shared copy's page goes writable through its first store */
+			vma_t *m = vma_find_locked(p->vm, va);
+			if (m && (m->flags & VMA_MKWRITE)) fl &= ~(uint32_t)VM_WRITE;
 		}
 		vm_map(p->vm, va, pa, fl);
 	} else {

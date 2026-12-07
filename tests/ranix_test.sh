@@ -1052,6 +1052,8 @@ ES=$(timeout 60 /bin/test_ext2_mmap_shared /dev/nvme0n1 /mnt5 10485760 2048 2>&1
 check "c-ext2-mmap-shared-2k" "OK"             "$(echo "$ES" | tail -1)"
 ES=$(timeout 60 /bin/test_ext2_mmap_shared /dev/nvme0n1 /mnt5 11534336 1024 2>&1); echo "$ES" | grep -v "^OK$" | sed 's/^/  ext2-mmap-shared-1k: /'
 check "c-ext2-mmap-shared-1k" "OK"             "$(echo "$ES" | tail -1)"
+MW=$(timeout 60 /bin/test_mkwrite /dev/nvme0n1 /mnt5 11534336 2>&1); echo "$MW" | grep -v "^OK$" | sed 's/^/  mkwrite-1k: /'
+check "c-mkwrite-1k"      "OK"                 "$(echo "$MW" | tail -1)"
 OV=$(timeout 30 /bin/test_ovl_lower_close /dev/nvme0n1 11534336 /mnt6 2>&1); echo "$OV" | grep -v "^OK" | sed 's/^/  ovl-lower-close: /'
 check "c-ovl-lower-close" "OK"                 "$(echo "$OV" | tail -1)"
 fi

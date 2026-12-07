@@ -24,5 +24,8 @@ void filecopy_sync(vm_space_t *vs, uint64_t va, uint64_t len);
 void filecopy_drop(vm_space_t *vs, uint64_t va, uint64_t len);
 /* The file behind the copied page at va, held (fput it), and its offset; or NULL */
 struct vfs_file *filecopy_file_at(vm_space_t *vs, uint64_t va, uint64_t *off);
+int  filecopy_mkwrite(vm_space_t *vs, uint64_t va, uint64_t pa);
+struct vfs_inode;
+void filecopy_isize_extended(struct vfs_inode *in, uint64_t was);   /* the file grew from was */   /* a first store: the file's blocks for that page, or the error */
 
 #endif

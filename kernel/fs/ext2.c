@@ -3165,6 +3165,35 @@ static int ext2_page_cached(vfs_file_t *f, off_t off)
 	return 1;
 }
 
+/* fops->mkwrite: the blocks a shared copy's store will need, inside the size,
+ * allocated and zeroed now as ext2_write would (ENOSPC: the storer's SIGBUS,
+ * as Linux's ext4_page_mkwrite). A block there already, written or not, is
+ * left as it is; times are not touched (the store is not a write yet). */
+static int ext2_mkwrite(vfs_inode_t *vi, uint64_t off, uint64_t len)
+{
+	ext2_inode_priv_t *priv = vi->priv;
+	ext2_fs_t *fs = priv->fs;
+	int r = 0;
+	mutex_lock(&fs->lock);
+	uint64_t size = ino_size(&priv->raw);
+	uint64_t end = len > size - off || off > size ? size : off + len;
+	for (uint64_t lbn = off / fs->block_size; !priv->dead && lbn * fs->block_size < end && lbn <= 0xFFFFFFFFu; lbn++) {
+		uint64_t phys = 0;
+		int created = 0;
+		int er = ino_block_for_write(fs, priv, (uint32_t)lbn, &phys, &created);
+		if (created) {
+			if (phys) {
+				bc_ent_t *e = ino_zero_block(fs, phys, (uint32_t)lbn);
+				if (e) bput(fs, e);
+			}
+			ino_write(fs, priv);   /* a failed alloc may have linked indirects or split the tree */
+		}
+		if (!phys) { r = er ? er : -ENOSPC; break; }
+	}
+	mutex_unlock(&fs->lock);
+	return r;
+}
+
 static uint64_t ext2_mmap_page(vfs_file_t *f, off_t off, int shared_write)
 {
 	ext2_inode_priv_t *priv = f->inode->priv;
@@ -4773,6 +4802,7 @@ static vfs_fops_t ext2_fops = {
 	.seek  = ext2_seek,
 	.bmap  = ext2_bmap,
 	.page_cached = ext2_page_cached,   /* 1-2 KB blocks too: mincore, RWF_NOWAIT */
+	.mkwrite = ext2_mkwrite,           /* shared mappings here are copies (filecopy) */
 	.fallocate = ext2_fallocate,
 	.punch_hole = ext2_punch_hole,
 };

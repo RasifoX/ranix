@@ -179,6 +179,62 @@ vfs_file_t *filecopy_file_at(vm_space_t *vs, uint64_t va, uint64_t *off)
 	return f;
 }
 
+/* The first store to a page of a shared copy (VMA_MKWRITE): the file gives the
+ * page's range the blocks its write-back will take, as Linux's page_mkwrite.
+ * An error (ENOSPC) is the storer's SIGBUS. A forked child has no entry of its
+ * own: its page (pa) is its parent's, whose entry writes it back, so that
+ * entry is the one, found as the space mapping the same page at va. None (the
+ * parent gone) or no fop: nothing to do. */
+int filecopy_mkwrite(vm_space_t *vs, uint64_t va, uint64_t pa)
+{
+	uint64_t off = 0;
+	vfs_file_t *f = filecopy_file_at(vs, va, &off);
+	if (!f && pa) {
+		uint64_t page = va & ~(uint64_t)(PAGE_SIZE - 1);
+		mutex_lock(&fc_lock);
+		for (filecopy_t *e = fc_list; e && !f; e = e->next) {
+			if (e->vs == vs || page < e->va || page >= e->va + e->len) continue;
+			uint64_t lf = spin_lock_irq(&e->vs->fault_lock);
+			int same = arch_vm_get_paddr(e->vs->root, page) == (pa & ~(uint64_t)(PAGE_SIZE - 1));
+			spin_unlock_irq(&e->vs->fault_lock, lf);
+			if (!same) continue;
+			f = e->f;
+			off = e->off + page - e->va;
+			atomic_fetch_add32((volatile uint32_t *)&f->refcount, 1);
+		}
+		mutex_unlock(&fc_lock);
+	}
+	if (!f) return 0;
+	int r = f->inode && f->inode->fops && f->inode->fops->mkwrite ? f->inode->fops->mkwrite(f->inode, off, PAGE_SIZE) : 0;
+	fput(f);
+	return r;
+}
+
+/* The file grew from was (truncate up, a write past its end): in each shared
+ * copy of it, the page that held the old end goes read-only again, so a store
+ * past that end asks the file for blocks first, as Linux's
+ * pagecache_isize_extended. That page went writable when only its first
+ * blocks were inside the file (LTP mmap16: a store there after ftruncate up
+ * on a full disk was lost at write-back instead of SIGBUS). */
+void filecopy_isize_extended(vfs_inode_t *in, uint64_t was)
+{
+	if (!__atomic_load_n(&fc_list, __ATOMIC_ACQUIRE) || !(was & (PAGE_SIZE - 1))) return;
+	uint64_t pg = was & ~(uint64_t)(PAGE_SIZE - 1);
+	mutex_lock(&fc_lock);
+	for (filecopy_t *e = fc_list; e; e = e->next) {
+		if (e->f->inode != in || pg < e->off || pg >= e->off + e->len) continue;
+		uint64_t va = e->va + (pg - e->off);
+		uint64_t lf = spin_lock_irq(&e->vs->fault_lock);
+		uint64_t pa = arch_vm_get_paddr(e->vs->root, va);
+		vma_t *v = vma_find_locked(e->vs, va);
+		int done = pa && v && (v->flags & VMA_MKWRITE);
+		if (done) vm_map(e->vs, va, pa, VM_USER | VM_READ | ((v->flags & VMA_EXEC) ? VM_EXEC : 0));
+		spin_unlock_irq(&e->vs->fault_lock, lf);
+		if (done) arch_tlb_flush_range(e->vs, va, va + PAGE_SIZE);   /* other CPUs drop the writable entry */
+	}
+	mutex_unlock(&fc_lock);
+}
+
 int filecopy_add(vm_space_t *vs, uint64_t va, uint64_t len, vfs_file_t *f, uint64_t off)
 {
 	uint64_t n = len / PAGE_SIZE;

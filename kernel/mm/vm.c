@@ -21,6 +21,7 @@
 #include <kernel/vfs.h>
 #include <kernel/cgroup.h>
 #include <kernel/rlimit.h>
+#include <kernel/mm/filecopy.h>
 #include <asm/mmu.h>
 
 /* Buddy retries under memory pressure: 0 → kill the biggest user process so its
@@ -453,6 +454,18 @@ static int fault_resolve(process_t *p, uint64_t vaddr, int is_write, int may_kil
 		}
 		if (v->flags & VMA_SHARED) {
 			if (!(v->flags & VMA_WRITE)) goto out;   /* read-only shared: real protection fault */
+			if (v->flags & VMA_MKWRITE) {
+				/* a shared copy of a file: its blocks first (they may need the
+				 * disk, so not under fault_lock); none left is SIGBUS, as Linux */
+				if (!may_sleep) goto out;
+				spin_unlock_irq(&p->vm->fault_lock, lf);
+				if (filecopy_mkwrite(p->vm, vaddr, paddr)) return VM_FAULT_SIGBUS;
+				lf = spin_lock_irq(&p->vm->fault_lock);
+				paddr = arch_vm_get_paddr(p->vm->root, vaddr);
+				v = vma_find_locked(p->vm, vaddr);
+				/* gone or changed meanwhile: the access runs again and faults anew */
+				if (!paddr || !v || !(v->flags & VMA_SHARED) || !(v->flags & VMA_WRITE)) { ret = 0; goto out; }
+			}
 			ret = vm_map(p->vm, vaddr, paddr, VM_USER | VM_READ | VM_WRITE | cow_exec);
 			goto out;
 		}

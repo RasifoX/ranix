@@ -27,6 +27,7 @@
 #include <kernel/capabilities.h>
 #include <kernel/time.h>
 #include <kernel/rlimit.h>
+#include <kernel/mm/filecopy.h>
 
 static vfs_dentry_t *root_dentry = NULL;
 static vfs_dentry_t *follow_mounts(vfs_dentry_t *d);
@@ -4275,7 +4276,9 @@ ssize_t vfs_write(int fd, const void *buf, size_t len)
 		r = IS_IMMUTABLE(f->inode) ? -EPERM : 0;   /* Linux generic_write_checks */
 		if (!r) r = vfs_fsize_check(f->inode, f->pos, &len);
 		if (!r) r = vfs_seal_write(f->inode, (uint64_t)f->pos, len);
+		uint64_t was = (uint64_t)f->inode->size;
 		if (!r) r = f->inode->fops->write(f, buf, len);
+		if (r > 0 && S_ISREG(m) && (uint64_t)f->inode->size > was) filecopy_isize_extended(f->inode, was);
 	}
 	if (r > 0) notify_file(f, IN_MODIFY);
 	fput(f);
@@ -4324,7 +4327,9 @@ static ssize_t vfs_pio(int fd, void *buf, size_t len, off_t off, int write)
 		if (!r && write && IS_IMMUTABLE(f->inode)) r = -EPERM;   /* Linux generic_write_checks */
 		if (!r && write) r = vfs_fsize_check(f->inode, off, &len);
 		if (!r && write) r = vfs_seal_write(f->inode, (uint64_t)off, len);
+		uint64_t was = (uint64_t)f->inode->size;
 		if (!r) r = write ? f->inode->fops->write(&c, buf, len) : f->inode->fops->read(&c, buf, len);
+		if (r > 0 && write && S_ISREG(f->inode->mode) && (uint64_t)f->inode->size > was) filecopy_isize_extended(f->inode, was);
 	}
 	if (r > 0) notify_file(f, write ? IN_MODIFY : IN_ACCESS);
 	if (r >= 0 && len && !write) vfs_file_accessed(f);

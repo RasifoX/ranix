@@ -352,6 +352,12 @@ typedef struct {
     /* Is the page of the file at off in memory now (mincore on a mapping that has
      * not touched it)? Never reads; NULL: say no. */
     int (*page_cached)(struct vfs_file *file, off_t off);
+    /* A store is about to land in [off, off + len) through a shared mapping
+     * that holds a copy of the file (mm/filecopy.c): give the range, inside the
+     * file's size, the blocks its write-back will need, so a full disk is the
+     * storing process's SIGBUS now, as Linux's page_mkwrite, not a write-back
+     * that loses the data later. 0 or -ENOSPC/-EIO. */
+    int (*mkwrite)(struct vfs_inode *in, uint64_t off, uint64_t len);
     /* Swap on a file (kernel/mm/swapon.c): the 512-byte sector holding byte pos
      * of the file, on the disk set in *bdev; 0 for a hole. */
     uint64_t (*bmap)(struct vfs_file *file, uint64_t pos, void **bdev);
@@ -521,6 +527,7 @@ typedef struct {
 #define VMA_WIPEONFORK 0x1000 /* MADV_WIPEONFORK: a forked child gets it zero-filled */
 #define VMA_DONTDUMP   0x2000 /* MADV_DONTDUMP: left out of a core dump (Linux VM_DONTDUMP) */
 #define VMA_GROWSDOWN  0x8000 /* MAP_GROWSDOWN: a fault just below grows it down, a guard gap from the region under it */
+#define VMA_MKWRITE    0x10000 /* a shared copy of a file (filecopy): pages read-only until a store asks the file for blocks (Linux page_mkwrite) */
 #define VMA_NOMERGE    0x4000 /* a fork's copy of a private anonymous region: never merged with a new one (Linux: its anon_vma is shared with the parent's) */
 
 /* An address space's VMAs are a list in address order (next, prev) and an AVL
