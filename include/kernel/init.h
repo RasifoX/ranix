@@ -25,6 +25,10 @@ void ec_keys_init(void);                         /* Fn keys that are EC events (
 void rescue_init(void);                          /* udp rescue channel + /dev/rescue */
 void claim_init(void);                           /* /dev/claim: visible resource claims */
 void pty_init(void);
+/* kernel.pty.{max,nr}, for /proc/sys/kernel/pty (kernel/fs/pty.c) */
+int  pty_sysctl_max(void);
+int  pty_sysctl_nr(void);
+int  pty_sysctl_set_max(int v);
 
 /* platform drivers, started from board_drivers_register() */
 void virtio_net_pci_init(void);

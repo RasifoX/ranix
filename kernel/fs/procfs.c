@@ -193,6 +193,7 @@ static int fill_mounts(char *buf, size_t sz)
 #include <kernel/errno.h>
 #include <kernel/csprng.h>
 #include <kernel/tty/splash.h>
+#include <kernel/init.h>
 
 /* the reader's CLOCK_BOOTTIME, as Linux: suspend and its time namespace counted
  * (it was the tick count, behind both; LTP sysinfo03 compares the two) */
@@ -898,6 +899,8 @@ static int fill_proc_limits(char *buf, size_t sz, int pid);
 #define PROC_F_ASESS_DENIED       92
 #define PROC_F_HWDIAG             93
 #define PROC_F_SYS_RANIX_DEADLINE 94
+#define PROC_F_SYS_PTY_MAX     162   /* /proc/sys/kernel/pty/max */
+#define PROC_F_SYS_PTY_NR      163   /* /proc/sys/kernel/pty/nr */
 #define PROC_F_SYS_RANIX_NETCON  160   /* /proc/sys/kernel/ranix_netconsole */
 #define PROC_F_SYSRQ             161   /* /proc/sysrq-trigger */
 #define PROC_F_SYS_TAINTED        95
@@ -1251,6 +1254,8 @@ static int fill_sysctl(char *tmp, size_t sz, int type)
 	case PROC_F_SYS_SUID_DUMPABLE:  { pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)suid_dumpable); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_LEASE_BREAK:    { pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)vfs_lease_break_time); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_NR_OPEN:        { pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)fs_nr_open); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_PTY_MAX: case PROC_F_SYS_PTY_NR:
+		{ pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)(type == PROC_F_SYS_PTY_MAX ? pty_sysctl_max() : pty_sysctl_nr())); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_KEYS_FIRST ... PROC_F_SYS_KEYS_FIRST + SYS_KEYS_N - 1:
 		{ pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)sys_keys_val[type - PROC_F_SYS_KEYS_FIRST]); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_RANDOM_FIRST ... PROC_F_SYS_RANDOM_FIRST + SYS_RANDOM_N - 1:
@@ -1823,6 +1828,12 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 	}
 	if (pr->type >= PROC_F_SYS_INOTIFY_FIRST && pr->type <= PROC_F_SYS_INOTIFY_FIRST + 2) return sysctl_write_inotify(pr->type, buf, len);
 	if ((unsigned)(pr->type - PROC_F_SYS_KEYS_FIRST) < SYS_KEYS_N) return sysctl_write_keys(pr->type - PROC_F_SYS_KEYS_FIRST, buf, len);
+	if (pr->type == PROC_F_SYS_PTY_MAX) {   /* kernel.pty.max: root, 0..the build's limit */
+		int v = pty_sysctl_max();
+		ssize_t r = sysctl_write_root_int(buf, len, 0x7fffffff, &v);
+		if (r < 0) return r;
+		return pty_sysctl_set_max(v) == 0 ? r : -EINVAL;
+	}
 	if (pr->type == PROC_F_SYS_IP_FORWARD) return sysctl_write_ip_forward(buf, len);
 	if (pr->type == PROC_F_SYS_PID_MAX) {   /* kernel.pid_max: root, 301..PID_MAX_LIMIT (Linux EINVAL outside) */
 		int v = 0;
@@ -4107,6 +4118,7 @@ static vfs_inode_t *procfs_sysfile_inode(int type)
 	           (type >= PROC_F_SYS_MQ_FIRST && type <= PROC_F_SYS_MQ_FIRST + 4) ||
 	           (type >= PROC_F_SYS_KEYS_FIRST && type < PROC_F_SYS_KEYS_FIRST + SYS_KEYS_N) ||
 	           type == PROC_F_SYS_IP_FORWARD ||
+	           type == PROC_F_SYS_PTY_MAX ||
 	           type == PROC_F_SYS_PID_MAX ||
 	           type == PROC_F_SYS_SUID_DUMPABLE ||
 	           type == PROC_F_SYS_CORE_PATTERN ||
@@ -4163,6 +4175,41 @@ static vfs_inode_t *procfs_syskeysdir_inode(void)
 	return &d;
 }
 
+/* /proc/sys/kernel/pty: max (root may lower or raise it up to the build's limit), nr */
+static const char *const sys_pty_names[2] = { "max", "nr" };
+static vfs_inode_t *procfs_sysptydir_lookup(vfs_inode_t *dir, const char *name)
+{
+	(void)dir;
+	for (int i = 0; i < 2; i++)
+		if (strcmp(sys_pty_names[i], name) == 0) return procfs_sysfile_inode(PROC_F_SYS_PTY_MAX + i);
+	return NULL;
+}
+static int procfs_sysptydir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	(void)dir;
+	if (idx >= 2) return -1;
+	out->ino = proc_file_ino(-1, PROC_F_SYS_PTY_MAX + (int)idx);
+	out->mode = S_IFREG | (idx ? 0444 : 0644); out->next_off = idx + 1;
+	size_t nlen = strlen(sys_pty_names[idx]);
+	memcpy(out->name, sys_pty_names[idx], nlen + 1);
+	return 0;
+}
+static vfs_iops_t procfs_sysptydir_iops = {
+	.lookup  = procfs_sysptydir_lookup,
+	.readdir = procfs_sysptydir_readdir,
+	.stat    = procfs_syssubdir_stat,
+};
+static vfs_inode_t *procfs_sysptydir_inode(void)
+{
+	static vfs_inode_t d; static int init = 0;
+	if (!init) {
+		memset(&d, 0, sizeof(d)); d.ino = 0xa112; d.mode = S_IFDIR | 0555;
+		d.nlink = 2; d.refcount = 1; d.iops = &procfs_sysptydir_iops;
+		d.fops = &procfs_dir_fops; d.cached = 1; init = 1;
+	}
+	return &d;
+}
+
 /* /proc/sys/kernel/random: read-only here (Linux lets root write the two numbers; nothing uses them) */
 static vfs_inode_t *procfs_sysrandomdir_lookup(vfs_inode_t *dir, const char *name)
 {
@@ -4206,18 +4253,21 @@ static vfs_inode_t *procfs_syskerneldir_lookup(vfs_inode_t *dir, const char *nam
 			return procfs_sysfile_inode(sys_kernel_files[i].type);
 	if (strcmp(name, "keys") == 0) return procfs_syskeysdir_inode();
 	if (strcmp(name, "random") == 0) return procfs_sysrandomdir_inode();
+	if (strcmp(name, "pty") == 0) return procfs_sysptydir_inode();
 	return NULL;
 }
 static int procfs_syskerneldir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	(void)dir;
-	if (idx == (uint32_t)SYS_KERNEL_N || idx == (uint32_t)SYS_KERNEL_N + 1) {
-		int r = idx != (uint32_t)SYS_KERNEL_N;
-		out->ino = r ? 0xa111 : 0xa110; out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
-		memcpy(out->name, r ? "random" : "keys", r ? 7 : 5);
+	if (idx >= (uint32_t)SYS_KERNEL_N && idx <= (uint32_t)SYS_KERNEL_N + 2) {
+		static const char *const sub[3] = { "keys", "random", "pty" };
+		static const uint64_t sub_ino[3] = { 0xa110, 0xa111, 0xa112 };
+		uint32_t k = idx - (uint32_t)SYS_KERNEL_N;
+		out->ino = sub_ino[k]; out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+		memcpy(out->name, sub[k], strlen(sub[k]) + 1);
 		return 0;
 	}
-	if (idx > (uint32_t)SYS_KERNEL_N + 1) return -1;
+	if (idx > (uint32_t)SYS_KERNEL_N + 2) return -1;
 	out->ino = proc_file_ino(-1, sys_kernel_files[idx].type); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
 	const char *n = sys_kernel_files[idx].name;
 	int nlen = 0; while (n[nlen]) nlen++;

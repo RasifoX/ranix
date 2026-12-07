@@ -67,7 +67,7 @@ config FUTEX_SLOTS
 
 config PTY_MAX
 	int "Max pseudo-terminal pairs"
-	default 8
+	default 4096
 
 config GSOCK_INIT_CAP
 	int "Initial global socket table capacity"

@@ -30,7 +30,14 @@
 vfs_fops_t *pts_fops_ptr(void);   /* the slave ops, defined below */
 static void pty_test_gap(void);    /* test kernels: PR_RANIX_TEST_HOOK bit 2 */
 
-#define PTY_MAX   CONFIG_PTY_MAX
+/* The most pairs there may be (Linux's kernel.pty.max default is 4096); the
+ * sysctl /proc/sys/kernel/pty/max lowers it. A pair is made the first time its
+ * number is needed and is kept for reuse, never freed: a /dev/tty read or a
+ * controlling-terminal pointer may still reach a pair a moment after its last
+ * close, and memory that stays a pty can never be something else then. The
+ * cost is the busiest moment's pairs, about 12 KB each. */
+#define PTY_LIMIT CONFIG_PTY_MAX
+#define PTS_MAJOR 136
 #define PTY_BUF   4096
 #define NCCS      19
 
@@ -102,8 +109,39 @@ typedef struct {
 	uid_t        owner;      /* who opened the master: only they (or root) open the slave */
 } pty_t;
 
-static pty_t      ptys[PTY_MAX];
+static pty_t     *ptys[PTY_LIMIT];     /* made on first use, kept (see PTY_LIMIT) */
+static void      *pts_nodes[PTY_LIMIT]; /* the /dev/pts/N entry of each, shown while in use */
+static int        pty_max = PTY_LIMIT;  /* /proc/sys/kernel/pty/max */
+static int        pty_nr;               /* /proc/sys/kernel/pty/nr: pairs in use */
 static spinlock_t pool_lock = SPINLOCK_INIT;
+static mutex_t    ptmx_mutex = MUTEX_INIT;   /* one ptmx open at a time makes a new pair */
+
+/* /dev/pts/N's number as Linux encodes it: minor N of major 136, the minor's high
+ * bits above the major (new_encode_dev), so pts/300 is 136:300 */
+static dev_t pts_rdev(int i)
+{
+	return (dev_t)(((uint32_t)i & 0xff) | (PTS_MAJOR << 8) | (((uint32_t)i & ~0xffu) << 12));
+}
+static int pts_index(dev_t r)
+{
+	if ((((uint32_t)r & 0xfff00) >> 8) != PTS_MAJOR) return -1;
+	int i = (int)(((uint32_t)r & 0xff) | (((uint32_t)r >> 12) & 0xfff00));
+	return i < PTY_LIMIT ? i : -1;
+}
+static pty_t *pty_at(int i)
+{
+	return i < 0 || i >= PTY_LIMIT ? NULL : __atomic_load_n(&ptys[i], __ATOMIC_ACQUIRE);
+}
+
+int pty_sysctl_max(void) { return pty_max; }
+int pty_sysctl_nr(void) { return __atomic_load_n(&pty_nr, __ATOMIC_RELAXED); }
+/* 0..PTY_LIMIT; pairs already open beyond a lowered max stay open, as on Linux */
+int pty_sysctl_set_max(int v)
+{
+	if (v < 0 || v > PTY_LIMIT) return -EINVAL;
+	__atomic_store_n(&pty_max, v, __ATOMIC_RELAXED);
+	return 0;
+}
 static vfs_fops_t pts_fops;
 
 static uint32_t r_avail(uint32_t h, uint32_t t) { return (h - t) % PTY_BUF; }
@@ -462,36 +500,93 @@ static int pty_common_ioctl(pty_t *p, int master, uint32_t cmd, uint64_t arg)
 
 /* ── master (/dev/ptmx) ──────────────────────────────────────── */
 
+/* A new pair's state as Linux's: cooked, echoing, 24x80, owned by the opener. */
+static void pty_reset(pty_t *p, int index)
+{
+	p->in_use = 1; p->master_open = 1; p->slave_open = 0;
+	p->m2s_h = p->m2s_t = p->s2m_h = p->s2m_t = 0;
+	p->index = index;
+	p->fg_pgrp = 0;
+	p->owner = task_current() ? task_current()->euid : 0;
+	p->line_len = 0; p->eof = 0;
+	p->c_iflag = ICRNL;
+	p->c_oflag = OPOST | ONLCR;
+	p->c_cflag = 0x04BF;
+	p->c_lflag = ISIG | ICANON | ECHO | ECHOE | ECHOK;
+	p->c_line  = 0;
+	static const uint8_t def_cc[NCCS] = {
+		0x03, 0x1C, 0x7F, 0x15, 0x04, 0x00, 0x01, 0x00, 0x11, 0x13,
+		0x1A, 0x00, 0x12, 0x0F, 0x17, 0x16, 0x00, 0x00, 0x00 };
+	memcpy(p->c_cc, def_cc, NCCS);
+	p->win[0] = 24; p->win[1] = 80; p->win[2] = p->win[3] = 0;
+}
+
+/* Called under pool_lock: the pair is free again, and its node goes from /dev/pts. */
+static void pty_release_locked(pty_t *p)
+{
+	p->in_use = 0;
+	pty_nr--;
+	if (pts_nodes[p->index]) devfs_node_set_hidden(pts_nodes[p->index], 1);
+}
+
+/* The lowest free number, as Linux's devpts gives it; a number never used before
+ * gets its pair and its /dev/pts node here, outside the spinlock. ENOSPC past
+ * kernel.pty.max, as Linux. */
 static int ptmx_open(vfs_inode_t *inode, vfs_file_t *file, int flags)
 {
 	(void)inode; (void)flags;
+	mutex_lock(&ptmx_mutex);
 	uint64_t f = spin_lock_irq(&pool_lock);
-	for (int i = 0; i < PTY_MAX; i++) {
-		if (!ptys[i].in_use) {
-			pty_t *p = &ptys[i];
-			p->in_use = 1; p->master_open = 1; p->slave_open = 0;
-			p->m2s_h = p->m2s_t = p->s2m_h = p->s2m_t = 0;
-			p->index = i;
-			p->fg_pgrp = 0;
-			p->owner = task_current() ? task_current()->euid : 0;
-			p->line_len = 0; p->eof = 0;
-			p->c_iflag = ICRNL;
-			p->c_oflag = OPOST | ONLCR;
-			p->c_cflag = 0x04BF;
-			p->c_lflag = ISIG | ICANON | ECHO | ECHOE | ECHOK;
-			p->c_line  = 0;
-			static const uint8_t def_cc[NCCS] = {
-				0x03, 0x1C, 0x7F, 0x15, 0x04, 0x00, 0x01, 0x00, 0x11, 0x13,
-				0x1A, 0x00, 0x12, 0x0F, 0x17, 0x16, 0x00, 0x00, 0x00 };
-			memcpy(p->c_cc, def_cc, NCCS);
-			p->win[0] = 24; p->win[1] = 80; p->win[2] = p->win[3] = 0;
-			spin_unlock_irq(&pool_lock, f);
-			file->priv = p;
-			return 0;
-		}
+	int i, lim = pty_max;
+	for (i = 0; i < lim; i++)
+		if (!ptys[i] || !ptys[i]->in_use) break;
+	if (i >= lim) {
+		spin_unlock_irq(&pool_lock, f);
+		mutex_unlock(&ptmx_mutex);
+		return -ENOSPC;
 	}
+	pty_t *p = ptys[i];
+	if (!p) {
+		/* a number never used: only this open makes pairs (ptmx_mutex), so it
+		 * is still free once the pair and its node exist */
+		spin_unlock_irq(&pool_lock, f);
+		p = kmalloc(sizeof(*p));
+		if (!p) { mutex_unlock(&ptmx_mutex); return -ENOMEM; }
+		memset(p, 0, sizeof(*p));
+		wait_queue_init(&p->m2s_wait);
+		wait_queue_init(&p->s2m_wait);
+		p->lock = (spinlock_t)SPINLOCK_INIT;
+		p->index = i;
+		char *name = kmalloc(12);
+		void *node = NULL;
+		if (name) {
+			int n = 0;
+			char d[8];
+			int v = i, k = 0;
+			do { d[k++] = (char)('0' + v % 10); v /= 10; } while (v);
+			name[n++] = 'p'; name[n++] = 't'; name[n++] = 's'; name[n++] = '/';
+			while (k) name[n++] = d[--k];
+			name[n] = '\0';
+			/* 0666: pts_open lets only the master's owner (and root) in */
+			node = devfs_node_add(name, S_IFCHR | 0666, pts_rdev(i), &pts_fops);
+		}
+		if (!node) {
+			kfree(name);
+			kfree(p);
+			mutex_unlock(&ptmx_mutex);
+			return -ENOMEM;
+		}
+		f = spin_lock_irq(&pool_lock);
+		pts_nodes[i] = node;
+		__atomic_store_n(&ptys[i], p, __ATOMIC_RELEASE);
+	}
+	pty_reset(p, i);
+	pty_nr++;
+	devfs_node_set_hidden(pts_nodes[i], 0);
 	spin_unlock_irq(&pool_lock, f);
-	return -EMFILE;   /* pty pool exhausted */
+	mutex_unlock(&ptmx_mutex);
+	file->priv = p;
+	return 0;
 }
 
 /* The line discipline works under p->lock with interrupts off, where user memory
@@ -576,7 +671,7 @@ static int master_close(vfs_file_t *file)
 	pid_t fg = p->fg_pgrp;
 	int both_closed = !p->slave_open;
 	spin_unlock_irq(&p->lock, f);
-	if (both_closed) p->in_use = 0;
+	if (both_closed) pty_release_locked(p);
 	spin_unlock_irq(&pool_lock, pf);
 	/* Terminal hangup: SIGHUP+SIGCONT the foreground group and detach the ctty
 	 * from every process that had this pty as its controlling terminal. The
@@ -593,9 +688,8 @@ static int master_close(vfs_file_t *file)
 
 static int pts_open(vfs_inode_t *inode, vfs_file_t *file, int flags)
 {
-	int idx = (int)(inode->rdev & 0xFF);
-	if (idx < 0 || idx >= PTY_MAX) return -ENXIO;
-	pty_t *p = &ptys[idx];
+	pty_t *p = pty_at(pts_index(inode->rdev));
+	if (!p) return -ENXIO;
 	/* Check in_use and mark the slave attached under pool_lock so a concurrent
 	 * master_close + ptmx_open can't free and reuse the slot underneath us. */
 	uint64_t pf = spin_lock_irq(&pool_lock);
@@ -679,7 +773,7 @@ static int slave_close(vfs_file_t *file)
 	int last = p->slave_open == 0;
 	int both_closed = last && !p->master_open;
 	spin_unlock_irq(&p->lock, f);
-	if (both_closed) p->in_use = 0;
+	if (both_closed) pty_release_locked(p);
 	spin_unlock_irq(&pool_lock, pf);
 	if (last) wake_up(&p->s2m_wait);   /* master readers see EOF */
 	return 0;
@@ -712,10 +806,8 @@ vfs_fops_t *pts_fops_ptr(void) { return &pts_fops; }
  * grantpt's checks refuse (LTP pty01, ptem01). A free slot reads 0600 root. */
 static void pts_attr(dev_t rdev, vfs_stat_t *out)
 {
-	int idx = (int)(rdev & 0xFF);
-	if (idx < 0 || idx >= PTY_MAX) return;
-	pty_t *p = &ptys[idx];
-	int used = p->in_use;
+	pty_t *p = pty_at(pts_index(rdev));
+	int used = p && p->in_use;
 	out->mode = S_IFCHR | (used ? 0620 : 0600);
 	out->uid  = used ? p->owner : 0;
 	out->gid  = used ? 5 : 0;
@@ -724,15 +816,5 @@ static void pts_attr(dev_t rdev, vfs_stat_t *out)
 void pty_init(void)
 {
 	devfs_register_device("ptmx", S_IFCHR | 0666, (5 << 8) | 2, &ptmx_fops);
-	static char names[PTY_MAX][8];
-	for (int i = 0; i < PTY_MAX; i++) {
-		wait_queue_init(&ptys[i].m2s_wait);
-		wait_queue_init(&ptys[i].s2m_wait);
-		ptys[i].lock = (spinlock_t)SPINLOCK_INIT;
-		names[i][0] = 'p'; names[i][1] = 't'; names[i][2] = 's'; names[i][3] = '/';
-		names[i][4] = (char)('0' + i); names[i][5] = '\0';
-		/* 0666: pts_open lets only the master's owner (and root) in */
-		devfs_register_device(names[i], S_IFCHR | 0666, (136 << 8) | i, &pts_fops);
-	}
-	devfs_set_major_attr(136, pts_attr);
+	devfs_set_major_attr(PTS_MAJOR, pts_attr);   /* the pts/N nodes come with their pairs */
 }

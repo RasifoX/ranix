@@ -440,6 +440,7 @@ typedef struct devfs_entry {
 	void               *priv;
 	gid_t               gid;     /* owning group; uid is always root */
 	int                 hidden;  /* hardware gone: not looked up, not listed */
+	uint64_t            ino;     /* given once (devfs_entry_ino), the same in lookup and readdir */
 } devfs_entry_t;
 
 
@@ -463,6 +464,9 @@ static devfs_symlink_t devfs_symlinks[] = {
  * Linux. Each devfs mount has its own, so a chroot's devtmpfs offers an empty
  * shm for its own tmpfs (a symlink to /run/shm led a chroot outside itself). */
 #define DEVFS_SHM_INO 0xdf00
+/* pts, always there as on Linux (devpts is mounted at boot): its nodes come and go with
+ * their pty pairs, and with none open the directory was missing (12-07) */
+#define DEVFS_PTS_INO 0xdf01
 
 static devfs_entry_t devfs_builtins[] = {
 	{ "null",    S_IFCHR | 0666, &null_fops,    0x0103, &devfs_builtins[1] },
@@ -473,6 +477,7 @@ static devfs_entry_t devfs_builtins[] = {
 	{ "mem",     S_IFCHR | 0640, &mem_fops,     0x0101, NULL               },   /* 1:1, as Linux; root only */
 };
 static devfs_entry_t *devfs_list = devfs_builtins;
+static spinlock_t     devfs_add_lock = SPINLOCK_INIT;   /* devfs_node_add's writers */
 
 void devfs_register_device_priv(const char *name, mode_t mode, dev_t rdev,
                                 vfs_fops_t *fops, void *priv)
@@ -506,6 +511,32 @@ void devfs_register_device_gid(const char *name, mode_t mode, gid_t gid, dev_t r
 	devfs_register_device_gid_priv(name, mode, gid, rdev, fops, NULL);
 }
 
+/* A node added while the system runs (a pty pair's /dev/pts/N), returned so its
+ * owner can show and hide it without a walk by name. Published whole, then linked:
+ * lookups walk the list without a lock. Added nodes are never removed. */
+void *devfs_node_add(const char *name, mode_t mode, dev_t rdev, vfs_fops_t *fops)
+{
+	devfs_entry_t *e = kmalloc(sizeof(*e));
+	if (!e) return NULL;
+	e->name = name;
+	e->mode = mode;
+	e->rdev = rdev;
+	e->fops = fops;
+	e->priv = NULL;
+	e->gid  = 0;
+	e->hidden = 1;
+	uint64_t f = spin_lock_irq(&devfs_add_lock);
+	e->next = devfs_list;
+	__atomic_store_n(&devfs_list, e, __ATOMIC_RELEASE);
+	spin_unlock_irq(&devfs_add_lock, f);
+	return e;
+}
+
+void devfs_node_set_hidden(void *node, int hidden)
+{
+	__atomic_store_n(&((devfs_entry_t *)node)->hidden, hidden, __ATOMIC_RELEASE);
+}
+
 void devfs_set_hidden(const char *name, int hidden)
 {
 	for (devfs_entry_t *e = devfs_list; e; e = e->next)
@@ -531,22 +562,38 @@ vfs_fops_t *devfs_fops_for_rdev(dev_t rdev, void **priv_out)
 
 /* ── iops ────────────────────────────────────────────────────── */
 
-static uint64_t   dev_ino_next = 0xd000;
+/* past the fixed numbers below 0x10000 (0xd800 links, 0xde00 subdirectories, 0xdf00
+ * shm, 0xdf01 pts): thousands of pty nodes would have reached them from 0xd000 */
+static uint64_t   dev_ino_next = 0x10000;
 static spinlock_t dev_ino_lock = SPINLOCK_INIT;
 
 static vfs_iops_t devfs_node_iops;   /* a device node's: stat only */
 static unsigned attr_major;
 static void (*attr_fn)(dev_t rdev, vfs_stat_t *out);
-static int attr_major_of(dev_t rdev) { return attr_fn && (unsigned)(rdev >> 8) == attr_major; }
+/* the major as new_encode_dev lays it out: a minor past 255 keeps its high bits
+ * above the major (pts/300 is 136:300) */
+static int attr_major_of(dev_t rdev) { return attr_fn && (((unsigned)rdev & 0xfff00) >> 8) == attr_major; }
 
-static vfs_inode_t *devfs_inode_for(const devfs_entry_t *e)
+/* A node's inode number, the same for every lookup and in readdir, as Linux's: a
+ * fresh one per lookup made fstat(fd) and stat(path) disagree once a directory
+ * was not cached, and ttyname() (which compares them) lost the terminal (ssh, 12-07). */
+static uint64_t devfs_entry_ino(devfs_entry_t *e)
+{
+	uint64_t v = __atomic_load_n(&e->ino, __ATOMIC_ACQUIRE);
+	if (v) return v;
+	uint64_t f = spin_lock_irq(&dev_ino_lock);
+	if (!e->ino) __atomic_store_n(&e->ino, dev_ino_next++, __ATOMIC_RELEASE);
+	v = e->ino;
+	spin_unlock_irq(&dev_ino_lock, f);
+	return v;
+}
+
+static vfs_inode_t *devfs_inode_for(devfs_entry_t *e)
 {
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
-	uint64_t f = spin_lock_irq(&dev_ino_lock);
-	in->ino = dev_ino_next++;
-	spin_unlock_irq(&dev_ino_lock, f);
+	in->ino = devfs_entry_ino(e);
 	in->mode    = e->mode;
 	in->gid     = e->gid;
 	in->nlink   = 1;
@@ -578,6 +625,10 @@ static vfs_inode_t *devfs_subdir_make(const char *subdir_name)
 	in->fops     = &devfs_dir_fops;
 	in->priv     = (void *)subdir_name;
 	in->priv_static = 1; /* borrows the static subdir name string */
+	/* Asked every time, never from the dentry cache: a node here can be hidden
+	 * (a pty pair closed, hardware gone), and a cached name went on resolving
+	 * after it was (/dev/pts/1 stat'ed after its pair closed, 12-07). */
+	in->no_cache = 1;
 	return in;
 }
 
@@ -598,13 +649,12 @@ static int devfs_subdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *ou
 	const char *ref = (const char *)dir->priv;
 	int plen = 0; while (ref[plen] && ref[plen] != '/') plen++;
 	uint32_t count = 0;
-	uint64_t ino = 0xd100;
-	for (devfs_entry_t *e = devfs_list; e; e = e->next, ino++) {
+	for (devfs_entry_t *e = devfs_list; e; e = e->next) {
 		if (e->hidden) continue;
 		if (strncmp(e->name, ref, (size_t)plen) == 0 && e->name[plen] == '/') {
 			if (count == idx) {
 				const char *shortname = e->name + plen + 1;
-				out->ino      = ino;
+				out->ino      = devfs_entry_ino(e);
 				out->mode     = e->mode;
 				out->next_off = idx + 1;
 				int nlen = 0; while (shortname[nlen]) nlen++;
@@ -630,9 +680,7 @@ static vfs_inode_t *devfs_symlink_inode(const devfs_symlink_t *sl)
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
-	uint64_t f = spin_lock_irq(&dev_ino_lock);
-	in->ino = dev_ino_next++;
-	spin_unlock_irq(&dev_ino_lock, f);
+	in->ino = 0xd800 + (uint64_t)(sl - devfs_symlinks);   /* as readdir lists it */
 	in->mode     = S_IFLNK | 0777;
 	in->nlink    = 1;
 	in->refcount = 1;
@@ -671,6 +719,11 @@ static vfs_inode_t *devfs_lookup(vfs_inode_t *dir, const char *name)
 		if (in) { in->mode = S_IFDIR | 01777; in->ino = DEVFS_SHM_INO; }
 		return in;
 	}
+	if (strcmp(name, "pts") == 0) {
+		vfs_inode_t *in = devfs_subdir_make("pts/");
+		if (in) in->ino = DEVFS_PTS_INO;
+		return in;
+	}
 	int nlen = 0; while (name[nlen]) nlen++;
 	for (devfs_entry_t *e = devfs_list; e; e = e->next) {
 		if (strncmp(e->name, name, (size_t)nlen) == 0 && e->name[nlen] == '/')
@@ -707,12 +760,19 @@ static int devfs_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 		memcpy(out->name, "shm", 4);
 		return 0;
 	}
+	if (count++ == idx) {
+		out->ino      = DEVFS_PTS_INO;
+		out->mode     = S_IFDIR | 0755;
+		out->next_off = idx + 1;
+		memcpy(out->name, "pts", 4);
+		return 0;
+	}
 
-	uint64_t ino = 0xd000;
-	for (devfs_entry_t *e = devfs_list; e; e = e->next, ino++) {
+	for (devfs_entry_t *e = devfs_list; e; e = e->next) {
 		int slash = -1;
 		for (int j = 0; e->name[j]; j++) if (e->name[j] == '/') { slash = j; break; }
 		if (slash < 0 && e->hidden) continue;   /* hidden: not listed (a directory still is) */
+		if (slash == 3 && strncmp(e->name, "pts", 3) == 0) continue;   /* listed above */
 		if (slash >= 0) {
 			/* Only emit subdir entry for the first device under that prefix */
 			int is_first = 1;
@@ -730,7 +790,7 @@ static int devfs_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 			}
 		} else {
 			if (count == idx) {
-				out->ino      = ino;
+				out->ino      = devfs_entry_ino(e);
 				out->mode     = e->mode;
 				out->next_off = idx + 1;
 				int nlen = 0; while (e->name[nlen]) nlen++;
