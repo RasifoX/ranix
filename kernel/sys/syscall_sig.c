@@ -188,11 +188,14 @@ static long sys_rt_sigtimedwait(const uint64_t *uset, void *uinfo, const linux_t
 	process_t *p = task_current();
 	uint64_t blocked = p->sig_mask;
 	long ret;
+	/* unblocked before the first look, as Linux's do_sigtimedwait sets
+	 * real_blocked before it dequeues: a signal sent from here on is one the
+	 * sleep below sees pending */
+	p->sig_mask = blocked & ~set;
 	for (;;) {
 		sigqueue_t si;
 		int have = 0, sig = 0;
 		sig = task_dequeue_signal(p, set, &si, &have);
-		p->sig_mask = blocked & ~set;
 		if (sig) {
 			ret = sig;
 			if (uinfo) {   /* in the ABI's siginfo_t (sig_put_siginfo) */
@@ -207,8 +210,8 @@ static long sys_rt_sigtimedwait(const uint64_t *uset, void *uinfo, const linux_t
 		}
 		if (task_has_actionable_signal()) { ret = -4; break; }
 		if (uto && mono_ns() >= end) { ret = -11; break; }
-		if (uto) task_sleep_until_ns(end);
-		else     task_sleep_until((uint64_t)-1 / 2);
+		/* one of set posted between the look above and here is seen there */
+		task_sleep_unless_sigs_until_ns(set, uto ? end : 0);
 	}
 	p->sig_mask = blocked;
 	return ret;

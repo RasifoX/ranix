@@ -409,6 +409,8 @@ void       task_sleep_interruptible(void);
  * The flag is tested under sched_lock: a waker that sets it and then
  * task_wake()s this task is never lost between the test and the sleep. */
 void       task_sleep_flag_until_ns(volatile int *flag, uint64_t end);
+/* sleep to end (0: none) unless one of sigs is pending or a signal is actionable, checked under sched_lock */
+void       task_sleep_unless_sigs_until_ns(uint64_t sigs, uint64_t end);
 /* Sleep once if cond still holds, tested under sched_lock with interrupts off.
  * Whoever makes it false and then wakes the task cannot fall between the test and
  * the sleep, as with an unlocked check before task_sleep_interruptible(). cond must

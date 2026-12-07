@@ -902,6 +902,7 @@ check "c-tmpfile"          "OK"                 "$(timeout 30 /bin/test_tmpfile 
 check "c-appendpos"        "OK"                 "$(timeout 30 /bin/test_appendpos 2>&1 | tail -1)"
 check "c-pipefd"           "OK"                 "$(timeout 60 /bin/test_pipefd 2>&1 | tail -1)"
 check "c-pidfdinfo"        "OK"                 "$(timeout 30 /bin/test_pidfdinfo 2>&1 | tail -1)"
+check "c-sigwaitrace"      "OK"                 "$(timeout 300 /bin/test_sigwaitrace 2>&1 | tail -1)"
 check "c-pidfdopen"        "OK"                 "$(timeout 30 /bin/test_pidfdopen 2>&1 | tail -1)"
 check "c-timensclk"        "OK"                 "$(timeout 30 /bin/test_timensclk 2>&1 | tail -1)"
 check "c-vmsysctl"         "OK"                 "$(timeout 30 /bin/test_vmsysctl 2>&1 | tail -1)"
