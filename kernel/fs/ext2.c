@@ -2043,8 +2043,28 @@ static void free_inode(ext2_fs_t *fs, uint32_t ino, int isdir)
 
 /* Allocate and link a physical block at logical position lbn in inode.
  * Modifies *in in memory; caller must write_inode afterwards. */
+static bc_ent_t *ino_zero_block(ext2_fs_t *fs, uint64_t phys, uint32_t lbn);
+
+/* A file's data block: allocated and, for file contents (data), its cache page
+ * zeroed and dirty BEFORE any pointer to it is stored. Readers walk the block
+ * map without fs->lock: with the pointer first, one reading the hole meanwhile
+ * missed the cache and read the block's old contents from the disk, another
+ * file's deleted data (shown on Casper: a reader of a sparse file being filled
+ * saw a removed file's bytes). Directory and other metadata blocks (data 0)
+ * are set up by their callers through the journal and are not touched here. */
+static uint32_t leaf_alloc(ext2_fs_t *fs, uint32_t pg, uint32_t key, int data)
+{
+	uint32_t b = alloc_block(fs, pg);
+	if (b && data) {
+		bc_ent_t *z = ino_zero_block(fs, b, key);
+		if (z) bput(fs, z);
+	}
+	return b;
+}
+
 /* Single indirect: i_block[12] points to one block of ppp pointers. */
-static uint32_t inode_alloc_ind1(ext2_fs_t *fs, ext2_inode_t *in, uint32_t pg, uint32_t ppp, uint32_t lbn)
+static uint32_t inode_alloc_ind1(ext2_fs_t *fs, ext2_inode_t *in, uint32_t pg, uint32_t ppp, uint32_t lbn,
+                                 uint32_t key, int data)
 {
 	uint8_t *tmp = ext2_alloc_page();
 	if (!tmp) return 0;
@@ -2060,7 +2080,7 @@ static uint32_t inode_alloc_ind1(ext2_fs_t *fs, ext2_inode_t *in, uint32_t pg, u
 	}
 	uint32_t *ptrs = (uint32_t *)tmp;
 	if (!ptrs[lbn]) {
-		uint32_t b = alloc_block(fs, pg);
+		uint32_t b = leaf_alloc(fs, pg, key, data);
 		if (!b) { ext2_free_page(tmp); return 0; }
 		ptrs[lbn] = b;
 		in->i_blocks_lo += (uint32_t)fs->sectors_per_block;
@@ -2072,7 +2092,8 @@ static uint32_t inode_alloc_ind1(ext2_fs_t *fs, ext2_inode_t *in, uint32_t pg, u
 }
 
 /* Double indirect: i_block[13] -> block of pointers -> block of pointers. */
-static uint32_t inode_alloc_ind2(ext2_fs_t *fs, ext2_inode_t *in, uint32_t pg, uint32_t ppp, uint32_t lbn)
+static uint32_t inode_alloc_ind2(ext2_fs_t *fs, ext2_inode_t *in, uint32_t pg, uint32_t ppp, uint32_t lbn,
+                                 uint32_t key, int data)
 {
 	uint8_t *t1 = ext2_alloc_page(), *t2 = ext2_alloc_page();
 	if (!t1 || !t2) { ext2_free_page(t1); ext2_free_page(t2); return 0; }
@@ -2101,7 +2122,7 @@ static uint32_t inode_alloc_ind2(ext2_fs_t *fs, ext2_inode_t *in, uint32_t pg, u
 	}
 	uint32_t *l2 = (uint32_t *)t2;
 	if (!l2[l2i]) {
-		uint32_t b = alloc_block(fs, pg);
+		uint32_t b = leaf_alloc(fs, pg, key, data);
 		if (!b) { ext2_free_page(t1); ext2_free_page(t2); return 0; }
 		l2[l2i] = b;
 		in->i_blocks_lo += (uint32_t)fs->sectors_per_block;
@@ -2113,7 +2134,8 @@ static uint32_t inode_alloc_ind2(ext2_fs_t *fs, ext2_inode_t *in, uint32_t pg, u
 }
 
 /* Triple indirect: i_block[14], three levels of pointer blocks. */
-static uint32_t inode_alloc_ind3(ext2_fs_t *fs, ext2_inode_t *in, uint32_t pg, uint32_t ppp, uint32_t lbn)
+static uint32_t inode_alloc_ind3(ext2_fs_t *fs, ext2_inode_t *in, uint32_t pg, uint32_t ppp, uint32_t lbn,
+                                 uint32_t key, int data)
 {
 	uint8_t *t1 = ext2_alloc_page(), *t2 = ext2_alloc_page(), *t3 = ext2_alloc_page();
 	if (!t1 || !t2 || !t3) {
@@ -2158,7 +2180,7 @@ static uint32_t inode_alloc_ind3(ext2_fs_t *fs, ext2_inode_t *in, uint32_t pg, u
 	}
 	uint32_t *l3 = (uint32_t *)t3;
 	if (!l3[l3i]) {
-		uint32_t b = alloc_block(fs, pg);
+		uint32_t b = leaf_alloc(fs, pg, key, data);
 		if (!b) { ext2_free_page(t1); ext2_free_page(t2); ext2_free_page(t3); return 0; }
 		l3[l3i] = b;
 		in->i_blocks_lo += (uint32_t)fs->sectors_per_block;
@@ -2169,16 +2191,16 @@ static uint32_t inode_alloc_ind3(ext2_fs_t *fs, ext2_inode_t *in, uint32_t pg, u
 	return r;
 }
 
-static uint32_t inode_alloc_block(ext2_fs_t *fs, ext2_inode_t *in,
-                                   uint32_t ino, uint32_t lbn)
+static uint32_t inode_alloc_block_how(ext2_fs_t *fs, ext2_inode_t *in, uint32_t ino, uint32_t lbn, int data)
 {
+	uint32_t key = lbn;
 	uint32_t pg = (ino - 1) / fs->inodes_per_group;
 	uint32_t ppp = fs->block_size / 4; /* pointers per block */
 
 	/* Direct */
 	if (lbn < 12) {
 		if (in->i_block[lbn]) return in->i_block[lbn];
-		uint32_t b = alloc_block(fs, pg);
+		uint32_t b = leaf_alloc(fs, pg, key, data);
 		if (!b) return 0;
 		in->i_block[lbn] = b;
 		in->i_blocks_lo += (uint32_t)fs->sectors_per_block;
@@ -2188,16 +2210,21 @@ static uint32_t inode_alloc_block(ext2_fs_t *fs, ext2_inode_t *in,
 
 	/* Single indirect */
 	if (lbn < ppp)
-		return inode_alloc_ind1(fs, in, pg, ppp, lbn);
+		return inode_alloc_ind1(fs, in, pg, ppp, lbn, key, data);
 	lbn -= ppp;
 
 	/* Double indirect */
 	if (lbn < ppp * ppp)
-		return inode_alloc_ind2(fs, in, pg, ppp, lbn);
+		return inode_alloc_ind2(fs, in, pg, ppp, lbn, key, data);
 	lbn -= ppp * ppp;
 
 	/* Triple indirect */
-	return inode_alloc_ind3(fs, in, pg, ppp, lbn);
+	return inode_alloc_ind3(fs, in, pg, ppp, lbn, key, data);
+}
+
+static uint32_t inode_alloc_block(ext2_fs_t *fs, ext2_inode_t *in, uint32_t ino, uint32_t lbn)
+{
+	return inode_alloc_block_how(fs, in, ino, lbn, 0);
 }
 
 /* ── extent trees: append and free ───────────────────────────── */
@@ -2674,6 +2701,12 @@ static int ext_convert(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *in, uint32_t l
  * EXT4_GET_BLOCKS_CREATE): the one mapped, a new one in a hole, or the block of
  * an unwritten extent made written. *fresh: its contents are not the file's
  * yet, the caller zeroes it. An error other than -EIO leaves the file as it was. */
+static void ext_prezero(ext2_fs_t *fs, uint64_t b, uint32_t lbn)
+{
+	bc_ent_t *z = ino_zero_block(fs, b, lbn);
+	if (z) bput(fs, z);
+}
+
 static int ext_map_write(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *in, uint32_t lbn, uint64_t *phys, int *fresh)
 {
 	ext_path_t p;
@@ -2688,12 +2721,14 @@ static int ext_map_write(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *in, uint32_t
 		ext_path_put(fs, &p);
 		if (!uw) return 0;
 		*fresh = 1;
+		ext_prezero(fs, *phys, lbn);   /* an unwritten block holds old contents: zero before it reads as written */
 		return ext_convert(fs, ino, in, lbn);
 	}
 	if (x) fs->goal = ext_start(x) + ext_len(x);   /* the block after the extent before it, as Linux's goal */
 	ext_path_put(fs, &p);
 	uint64_t b = alloc_block(fs, (ino - 1) / fs->inodes_per_group);
 	if (!b) return -ENOSPC;
+	ext_prezero(fs, b, lbn);   /* zeroed before the extent links it, see leaf_alloc */
 	if ((r = ext_insert_run(fs, ino, in, lbn, b, 1, 0))) {
 		free_block(fs, b);
 		return r;
@@ -3008,7 +3043,7 @@ static int ino_block_for_write(ext2_fs_t *fs, ext2_inode_priv_t *priv, uint32_t 
 		uint64_t prev = inode_map_block(fs, in, lbn - 1);
 		if (prev) fs->goal = prev + 1;
 	}
-	*phys = inode_alloc_block(fs, in, priv->ino, lbn);
+	*phys = inode_alloc_block_how(fs, in, priv->ino, lbn, 1);   /* zeroed before it is linked */
 	return *phys ? 0 : -ENOSPC;
 }
 
