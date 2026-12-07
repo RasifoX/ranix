@@ -4010,7 +4010,9 @@ static ext2_inode_priv_t *ino_new(ext2_fs_t *fs, ext2_inode_priv_t *dp, uint16_t
 	return p;
 }
 
-static int ext2_create(vfs_inode_t *dir, const char *name, mode_t mode)
+/* create, and with out set hand back the new file held as one open (its
+ * unlink before the opener's own open then orphans it; create_release lets go) */
+static int ext2_create_held(vfs_inode_t *dir, const char *name, mode_t mode, vfs_inode_t **out)
 {
 	ext2_inode_priv_t *dpriv = dir->priv;
 	ext2_fs_t *fs = dpriv->fs;
@@ -4033,9 +4035,34 @@ static int ext2_create(vfs_inode_t *dir, const char *name, mode_t mode)
 	ino_write(fs, dpriv);
 	dir->size = dpriv->raw.i_size_lo;
 	r = 0;
+	if (out && (*out = ext2_vfs_inode(fs, p)) != NULL) p->opens++;
 out:
 	mutex_unlock(&fs->lock);
 	return r;
+}
+
+static int ext2_create(vfs_inode_t *dir, const char *name, mode_t mode)
+{
+	return ext2_create_held(dir, name, mode, NULL);
+}
+
+static int ext2_create_open(vfs_inode_t *dir, const char *name, mode_t mode, vfs_inode_t **out)
+{
+	*out = NULL;
+	return ext2_create_held(dir, name, mode, out);   /* no vnode (no memory): the VFS looks it up */
+}
+
+/* create_open's hold goes: the last one on a removed file frees it, as a close */
+static void ext2_create_release(vfs_inode_t *vi)
+{
+	ext2_inode_priv_t *priv = vi->priv;
+	ext2_fs_t *fs = priv->fs;
+	mutex_lock(&fs->lock);
+	if (priv->opens && --priv->opens == 0 && priv->orphan) {
+		orphan_unlink(fs, priv);
+		ino_release(fs, priv);
+	}
+	mutex_unlock(&fs->lock);
 }
 
 static int ext2_mkdir(vfs_inode_t *dir, const char *name, mode_t mode)
@@ -4867,6 +4894,9 @@ static int ext2_stat(vfs_inode_t *vi, vfs_stat_t *out)
 	out->ino   = vi->ino;
 	out->mode  = in->i_mode;
 	out->nlink = in->i_links_count;
+	/* a removed file still open says 0 links, as Linux; the VFS shows a bare 0
+	 * as 1 (filesystems with no link count), so it is said so */
+	if (!in->i_links_count && !S_ISDIR(in->i_mode)) out->unlinked = 1;
 	out->uid   = ino_uid(in);
 	out->gid   = ino_gid(in);
 	out->size  = ino_size(in);
@@ -5011,6 +5041,8 @@ static vfs_iops_t ext2_iops = {
 	.stat     = ext2_stat,
 	.readlink = ext2_readlink,
 	.create   = ext2_create,
+	.create_open    = ext2_create_open,
+	.create_release = ext2_create_release,
 	.mkdir    = ext2_mkdir,
 	.mknod    = ext2_mknod,
 	.unlink   = ext2_unlink,

@@ -9,10 +9,10 @@
  * of the name freed it again until the kernel faulted in fput). Done for
  * open(O_CREAT), mkdir, mknod (FIFO) and symlink, in the directory given as
  * argv[1] (tmpfs at /dev/shm and ext2 in the suite). The open still gets its file, as on
- * Linux for a file unlinked before open returns; on ext2 Ranix frees an
- * unopened file at its unlink and the open says ENOENT (ext2_open: "freed
- * since the walk found it"), a known difference queued in KUYRUK. Prints OK
- * or FAIL lines. */
+ * Linux for a file unlinked before open returns: ext2 hands the new file back
+ * held (iops->create_open), so the unlink orphans it; before, ext2 freed the
+ * unopened file at its unlink and the open said ENOENT. Prints OK or FAIL
+ * lines. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -22,7 +22,6 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
-#include <sys/vfs.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -35,7 +34,7 @@ static int fails;
 
 enum { K_OPEN, K_MKDIR, K_MKNOD, K_SYMLINK };
 static const char *kname[] = { "open O_CREAT", "mkdir", "mknod", "symlink" };
-static int kind, made_fd = -1, made_err, on_ext2;
+static int kind, made_fd = -1, made_err;
 
 static void *maker(void *a)
 {
@@ -61,8 +60,7 @@ static void one(int k)
 	int r = k == K_MKDIR ? rmdir(name) : unlink(name);
 	int e = r ? errno : 0;
 	pthread_join(t, NULL);
-	int known = k == K_OPEN && on_ext2 && made_err == ENOENT;   /* see the top */
-	CHECK(made_err == 0 || known, "%s: %s", kname[k], strerror(made_err));
+	CHECK(made_err == 0, "%s: %s", kname[k], strerror(made_err));
 	CHECK(r == 0, "%s: the remove during the create: %s", kname[k], strerror(e));
 	struct stat st;
 	CHECK(lstat(name, &st) == -1 && errno == ENOENT, "%s: the removed name is still found (a dentry cached after the remove)", kname[k]);
@@ -82,8 +80,6 @@ int main(int argc, char **argv)
 	snprintf(base, sizeof base, "%s/createhook.%d", argc > 1 ? argv[1] : "/tmp", getpid());
 	if (mkdir(base, 0755)) { printf("FAIL mkdir %s: %s\n", base, strerror(errno)); return 1; }
 	snprintf(name, sizeof name, "%s/x", base);
-	struct statfs sf;
-	on_ext2 = statfs(base, &sf) == 0 && sf.f_type == 0xEF53;
 	if (prctl(PR_RANIX_TEST_HOOK, HOOK_CREATE_PAUSE, 0, 0, 0) != 0) {
 		printf("SKIP: no test hooks (boot with ranix.test_hooks)\n");
 		rmdir(base);

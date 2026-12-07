@@ -3510,7 +3510,7 @@ static int open_refused(vfs_inode_t *inode, int flags, unsigned long mflags, int
 }
 
 static int open_create(const char *path, uid_t uid, gid_t gid, mode_t umask, mode_t mode,
-                       char *rp, int raced, vfs_dentry_t **dp, vfs_inode_t **inp)
+                       char *rp, int raced, vfs_dentry_t **dp, vfs_inode_t **inp, vfs_inode_t **held)
 {
 	/* find parent directory */
 	const char *fname;
@@ -3536,7 +3536,11 @@ static int open_create(const char *path, uid_t uid, gid_t gid, mode_t umask, mod
 	/* /proc, /sys and friends have no create */
 	if (!parent->inode->iops->create) { kfree(dir_path); return -EACCES; }
 	uint32_t seq = names_seq_now();
-	int cr = dir_dead(parent->inode) ? -ENOENT : parent->inode->iops->create(parent->inode, fname, cmode);
+	vfs_inode_t *inode = NULL;
+	const vfs_iops_t *dio = parent->inode->iops;
+	int cr = dir_dead(parent->inode) ? -ENOENT
+	       : dio->create_open && dio->create_release ? dio->create_open(parent->inode, fname, cmode, &inode)
+	       : dio->create(parent->inode, fname, cmode);
 	if (cr != 0) {
 		kfree(dir_path);
 		/* someone created it since the walk: this is then a plain open */
@@ -3544,7 +3548,8 @@ static int open_create(const char *path, uid_t uid, gid_t gid, mode_t umask, mod
 		return cr < -1 ? cr : -5;   /* -1 is a filesystem's bare failure, not EPERM */
 	}
 
-	vfs_inode_t *inode = parent->inode->iops->lookup(parent->inode, fname);
+	if (inode) *held = inode;   /* the caller lets go once the open is done */
+	else inode = parent->inode->iops->lookup(parent->inode, fname);
 	if (!inode) { kfree(dir_path); return -EIO; }
 	*inp = inode;
 	/* if a walk cached the new name first, the cache keeps its own copy and the
@@ -3558,6 +3563,11 @@ static int open_create(const char *path, uid_t uid, gid_t gid, mode_t umask, mod
 	if (vfs_inotify_hook) vfs_inotify_hook(dir_path, 0x00000100 /*IN_CREATE*/, fname);
 	kfree(dir_path);
 	return 0;
+}
+
+static void create_unhold(vfs_inode_t *in)
+{
+	if (in && in->iops && in->iops->create_release) in->iops->create_release(in);
 }
 
 /* f->path: where the walk went (rp), else path made canonical. */
@@ -3688,6 +3698,7 @@ static int vfs_open_fds_rp(fd_table_t *fds, uid_t uid, gid_t gid, mode_t umask,
                            const char *path, int flags, mode_t mode, char *rp)
 {
 	vfs_inode_t  *inode = NULL;
+	vfs_inode_t  *held = NULL;   /* create_open's hold on a file this call made */
 	walk_mnts_t ms;
 	int raced = 0;
 	/* O_PATH names a file and opens nothing: the other flags do not apply */
@@ -3734,7 +3745,7 @@ again:;
 		 * (LTP creat06) */
 		if (!(flags & O_EXCL) && task_current()->walk_err == ELOOP) return -ELOOP;
 
-		int cr = open_create(path, uid, gid, umask, mode, rp, raced, &d, &inode);
+		int cr = open_create(path, uid, gid, umask, mode, rp, raced, &d, &inode, &held);
 		if (cr == 1) { raced = 1; goto again; }
 		if (cr && (flags & O_EXCL)) {
 			/* the name is there, a link the walk could not follow (dangling, or
@@ -3773,9 +3784,11 @@ again:;
 	}
 checked:
 
-	{ int rf = open_refused(inode, flags, mflags, opath); if (rf) return rf; }
-make_file:
-	return open_install(fds, d, inode, flags, mflags, opath, tmpfile, path, rp, &ms);
+	{ int rf = open_refused(inode, flags, mflags, opath); if (rf) { create_unhold(held); return rf; } }
+make_file:;
+	int ir = open_install(fds, d, inode, flags, mflags, opath, tmpfile, path, rp, &ms);
+	create_unhold(held);   /* installed, the file holds it now; failed, it goes (orphaned: freed) */
+	return ir;
 }
 
 /* ── File leases: fcntl F_SETLEASE ──
