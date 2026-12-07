@@ -3134,17 +3134,23 @@ static uint64_t ext2_mmap_page(vfs_file_t *f, off_t off, int shared_write)
 	uint64_t phys = 0;
 	uint32_t lbn = (uint32_t)((uint64_t)off / PAGE_SIZE);
 	int inside = (uint64_t)off < size, created = 0;
+	/* A shared write takes the block's cache page under fs->lock from look-up
+	 * to pin. The block pointer is on the inode before ino_zero_block clears
+	 * the new block's page: a sibling thread faulting the same hole without the
+	 * lock saw the pointer, mapped that page and stored into it, and the zeroing
+	 * then wiped what it stored. Threads writing parts of one page of a fresh
+	 * file (a linker's output) lost a part at random: ranix.elf came out with
+	 * .multiboot2 zeroed. Holding the lock, the sibling waits for the zeroing. */
+	if (shared_write && inside) mutex_lock(&fs->lock);
 	if (inside) phys = inode_map_block(fs, in, lbn);
 	if (inside && !phys && shared_write) {
-		mutex_lock(&fs->lock);
 		ino_block_for_write(fs, priv, lbn, &phys, &created);
 		if (created) {   /* with the pointer, as in ext2_write */
 			bc_ent_t *z = phys ? ino_zero_block(fs, phys, lbn) : NULL;
 			if (z) bput(fs, z);
 			ino_write(fs, priv);
 		}
-		mutex_unlock(&fs->lock);
-		if (!phys) return 0;
+		if (!phys) { mutex_unlock(&fs->lock); return 0; }
 	}
 	if (!phys) {
 		uint8_t *pg = ext2_alloc_page_key(lbn);
@@ -3155,6 +3161,7 @@ static uint64_t ext2_mmap_page(vfs_file_t *f, off_t off, int shared_write)
 	/* a block just allocated holds whatever was there, and must not be read */
 	bc_ent_t *e = created ? bnew_key(fs, phys, lbn)
 	                      : bget_file(fs, in, lbn, phys, (size - 1 - (uint64_t)off) / PAGE_SIZE);
+	if (shared_write && inside) mutex_unlock(&fs->lock);
 	if (!e) return 0;
 	uint64_t pa = VIRT_TO_PHYS((uint64_t)e->buf);
 	pmm_hold((void *)pa);
