@@ -51,6 +51,12 @@ static int sock_at_eof(const socket_t *s)
  * once; a plain EOF is 0. */
 static long sock_eof_rc(socket_t *s)
 {
+    /* a unix stream or seqpacket socket that was never connected (no peer ever:
+     * pc_set comes with connect, accept and socketpair) has no stream to end:
+     * Linux says EINVAL for a stream, ENOTCONN for seqpacket. Ranix read 0, and
+     * splice from it to a pipe "succeeded" (LTP splice07). */
+    if (s->domain == AF_UNIX && !s->unix_peer && !s->pc_set && !s->unix_rd_eof)
+        return s->unix_seqpacket ? -ENOTCONN : s->type == SOCK_STREAM ? -EINVAL : 0;
     if (s->domain == AF_UNIX || !s->so_error) return 0;
     long e = s->so_error;
     s->so_error = 0;
@@ -3339,6 +3345,12 @@ static long sys_shutdown(int fd, int how)
     socket_t *s = fd_to_sock(fd);
     if (!s) return sock_fd_err(fd);
     if (how < 0 || how > 2) return -EINVAL;
+    /* as Linux's inet_shutdown: a socket in TCP_CLOSE (a stream not connected
+     * or done, a datagram one never connect()ed) is ENOTCONN (LTP shutdown02;
+     * Ranix said 0). Unix sockets take a shutdown connected or not, as Linux. */
+    if ((s->domain == AF_INET || s->domain == AF_INET6) &&
+        (s->type == SOCK_STREAM ? s->tcp_state == TCP_CLOSED : s->type == SOCK_DGRAM && s->remote_port == 0))
+        return -ENOTCONN;
     if (s && s->domain == AF_UNIX) {
         socket_t *peer = s->unix_peer;
         if (how != 1 /* SHUT_WR */) {

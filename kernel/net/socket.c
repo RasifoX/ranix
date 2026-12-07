@@ -225,6 +225,9 @@ int unix_can_send(socket_t *s)
 int unix_send(socket_t *s, const void *data, uint16_t len)
 {
     socket_t *peer = s->unix_peer;
+    /* never connected: ENOTCONN, no SIGPIPE (Linux unix_stream_sendmsg); a
+     * peer that went, or a shutdown, is the broken pipe */
+    if (!peer && !s->pc_set && !s->unix_wr_shut) return -ENOTCONN;
     if (!peer || s->unix_wr_shut) return -EPIPE;
     return unix_send_to(s, peer, data, len);
 }
