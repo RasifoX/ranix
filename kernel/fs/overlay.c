@@ -177,6 +177,38 @@ static int ovl_open(vfs_inode_t *inode, vfs_file_t *file, int flags)
 	return 0;
 }
 
+/* O_PATH: the real file's own hold (ext2's keeps a removed file), so the
+ * overlay file outlives its name as on Linux (LTP execveat03) */
+static int ovl_path_hold(vfs_inode_t *inode, vfs_file_t *file, int flags)
+{
+	ovl_inode_t *oi = inode->priv;
+	vfs_inode_t *real = active_inode(oi);
+	if (!real || !real->fops || !real->fops->path_hold) return 0;
+	ovl_file_t *of = kmalloc(sizeof(*of));
+	if (!of) return -ENOMEM;
+	of->real = real; of->real_priv = NULL; of->opened = 0;
+	vfs_file_t tmp = *file; tmp.inode = real; tmp.priv = NULL;
+	int r = real->fops->path_hold(real, &tmp, flags);
+	if (r) { kfree(of); return r; }
+	of->real_priv = tmp.priv;
+	of->opened = 1;
+	file->priv = of;
+	return 0;
+}
+
+static int ovl_path_release(vfs_file_t *f)
+{
+	ovl_file_t *of = f->priv;
+	if (!of) return 0;
+	if (of->opened && of->real->fops && of->real->fops->path_release) {
+		vfs_file_t tmp = *f; tmp.inode = of->real; tmp.priv = of->real_priv;
+		of->real->fops->path_release(&tmp);
+	}
+	kfree(of);
+	f->priv = NULL;
+	return 0;
+}
+
 static int ovl_close(vfs_file_t *f)
 {
 	ovl_file_t *of = f->priv;
@@ -230,7 +262,8 @@ static int ovl_fallocate(vfs_inode_t *inode, int mode, uint64_t off, uint64_t le
 	return r;
 }
 
-static vfs_fops_t ovl_fops = { .open = ovl_open, .close = ovl_close, .read = ovl_read, .write = ovl_write,
+static vfs_fops_t ovl_fops = { .open = ovl_open, .close = ovl_close,
+	.path_hold = ovl_path_hold, .path_release = ovl_path_release, .read = ovl_read, .write = ovl_write,
                                .fallocate = ovl_fallocate };
 static vfs_fops_t ovl_dir_fops = { 0 };
 

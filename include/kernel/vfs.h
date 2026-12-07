@@ -307,6 +307,12 @@ typedef struct {
     int     (*ioctl)(struct vfs_file *file, uint32_t cmd, uint64_t arg);
     off_t   (*seek)(struct vfs_file *file, off_t off, int whence);
     int     (*close)(struct vfs_file *file);
+    /* An O_PATH open of a regular file, which open/close never see: a
+     * filesystem that frees a removed file at its last open counts it here,
+     * so the file outlives its name while the descriptor lives (Linux's
+     * O_PATH holds the inode: fexecve/execveat of it). Optional. */
+    int     (*path_hold)(struct vfs_inode *inode, struct vfs_file *file, int flags);
+    int     (*path_release)(struct vfs_file *file);
     int     (*poll)(struct vfs_file *file); /* 1=readable, 0=not */
     /* optional, for edge-triggered epoll: counters of "data arrived" and "space
      * freed" for this file, so an edge comes only from its own direction */
@@ -410,6 +416,7 @@ typedef struct vfs_file {
     uint8_t      lease;      /* F_SETLEASE: its type + 1, 0 none */
     uint8_t      lease_to;   /* being broken: the type + 1 it must come down to, 0 not */
     uint8_t      write_counted; /* counted in its inode's write_refs */
+    uint8_t      path_held;     /* O_PATH, counted by its filesystem's path_hold */
     uint8_t      mnt_writer;    /* counted in its mount's writers */
     uint64_t     lease_deadline; /* mono ns: the break is forced then (lease-break-time) */
     struct vfs_file *lease_next; /* the inode's next leased file */

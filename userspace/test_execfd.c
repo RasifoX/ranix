@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: EUPL-1.2
 /* An image run from a descriptor no path leads to, as Linux: fexecve of a
  * memfd (writable or sealed, as runc copies itself), fexecve of a descriptor
- * whose file was removed, a file whose path still
+ * whose file was removed, an O_PATH descriptor that alone keeps a removed
+ * file (LTP execveat03), a file whose path still
  * names it, and a #! script in a memfd (its interpreter reads /dev/fd/N; a
  * close-on-exec descriptor does not live that long: ENOENT). Ranix ran the
  * descriptor's path again: EBADF for a memfd, ENOENT for a removed file (LTP
@@ -73,6 +74,14 @@ int main(int argc, char **argv)
 	r = run_fd(keep, 0);
 	CHECK(r == 7, "fexecve of a removed file's descriptor: %d", r);
 	close(keep);
+	f = open(p, O_CREAT | O_TRUNC | O_WRONLY, 0755);
+	copy_self(f);
+	close(f);
+	int op = open(p, O_PATH);   /* the only hold on the file once its name goes */
+	unlink(p);
+	r = run_fd(op, 1);
+	CHECK(r == 7, "execveat of a removed file's O_PATH descriptor: %d", r);
+	close(op);
 
 	int sc = memfd_create("script", 0);
 	const char *body = "#!/bin/sh\nexit 9\n";

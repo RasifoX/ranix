@@ -3245,6 +3245,7 @@ void fput(vfs_file_t *f)
 		if (f->inode && f->inode->fops && f->inode->fops->close)
 			f->inode->fops->close(f);
 	}
+	else if (f->path_held && f->inode->fops->path_release) f->inode->fops->path_release(f);
 	deny_write_end(f);
 	if (vfs_inode_drop_open(f->inode))
 		vfs_inode_free(f->inode);
@@ -3659,6 +3660,10 @@ static int open_install(fd_table_t *fds, vfs_dentry_t *d, vfs_inode_t *inode, in
 	{ int lb = open_lease_break(inode, flags, opath); if (lb) { open_fail(inode, f); return lb; } }
 
 	int orc = (!opath && inode->fops && inode->fops->open) ? inode->fops->open(inode, f, flags) : 0;
+	if (opath && S_ISREG(inode->mode) && inode->fops && inode->fops->path_hold) {
+		orc = inode->fops->path_hold(inode, f, flags);
+		if (!orc) f->path_held = 1;
+	}
 	if (orc != 0) {
 		vfs_inode_drop_open(inode);
 		file_free(f);
@@ -3670,6 +3675,7 @@ static int open_install(fd_table_t *fds, vfs_dentry_t *d, vfs_inode_t *inode, in
 	if (fd < 0) {
 		/* open ran, so its state (a pty pair, a fifo end) needs close */
 		if (!opath && inode->fops && inode->fops->close) inode->fops->close(f);
+		if (f->path_held && inode->fops->path_release) inode->fops->path_release(f);
 		open_fail(inode, f);
 		return fd;
 	}
@@ -4125,6 +4131,7 @@ void vfs_file_put(vfs_file_t *f)
 			if (f->inode && f->inode->fops && f->inode->fops->close)
 				f->inode->fops->close(f);
 		}
+		else if (f->path_held && f->inode->fops->path_release) f->inode->fops->path_release(f);
 		deny_write_end(f);
 		if (vfs_inode_drop_open(f->inode))
 			vfs_inode_free(f->inode);
