@@ -121,13 +121,17 @@ static void vdso_refresh(void)
 	 * can say what the clock was at that count: read again, anything between
 	 * the two (an SMI, ~16 us) stayed in this whole period's clock */
 	uint64_t ns = cnt_valid ? arch_counter_ns(cnt) : 0;
-	if (ns)
-		ranix_times_at(ns, &ms, &mn, &rs, &rn);
-	else
-	{
+	if (!ns) {
+		/* No counter: the clock now. Only readers without side effects under this
+		 * lock: ranix_walltime applies a due leap second, and a leap second
+		 * refreshes the vDSO, so it came back here for the lock this CPU held
+		 * (panic on a CPU without an invariant TSC, QEMU Penryn, c-ntp). The leap
+		 * itself is applied by the realtime readers and the timer service, and
+		 * refreshes the vDSO from there. */
 		ranix_monotime(&ms, &mn);
-		ranix_walltime(&rs, &rn);
+		ns = (uint64_t)ms * 1000000000ULL + (uint64_t)mn;
 	}
+	ranix_times_at(ns, &ms, &mn, &rs, &rn);
 
 	vvar_k->seq++;                       /* → odd */
 	__asm__ volatile("" ::: "memory");
