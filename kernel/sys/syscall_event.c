@@ -515,6 +515,9 @@ static long sys_memfd_create(const char *uname, unsigned int flags)
     if (!f) { in->iops->evict(in); return -ENOMEM; }
     memset(f, 0, sizeof(*f));
     in->memfd   = 1;
+    /* Linux's memfd is 0777 (0666 with MFD_NOEXEC_SEAL): fexecve of one runs
+     * (runc copies itself into a memfd); 0600 failed exec for want of an x bit */
+    in->mode    = S_IFREG | ((flags & 8) ? 0666 : 0777);
     /* without MFD_ALLOW_SEALING the memfd is sealed against seals (Linux) */
     in->seals   = (flags & 2) ? ((flags & 8) ? 0x20 /* F_SEAL_EXEC */ : 0) : 0x0001 /* F_SEAL_SEAL */;
     f->inode    = in;

@@ -1527,6 +1527,8 @@ static long sys_sysinfo(void *info)
  * ───────────────────────────────────────────────────────────────────────── */
 static long sys_execve(const char *path, char * const argv[], char * const envp[]);
 static long do_execve(char *kpath, char * const argv[], char * const envp[]);
+static long do_execve_src(char *kpath, char * const argv[], char * const envp[], vfs_file_t *src, int src_fd);
+static int exec_src_fd(process_t *p, vfs_file_t *src);
 
 /* Linux deny_write_access: a file someone has open for writing does not run
  * (ETXTBSY, LTP execve04). Ranix read such an image in at once instead. */
@@ -1915,6 +1917,28 @@ static long sys_sched_get_priority_min(int policy)
 
 /* execveat(dirfd, path, argv, envp, flags): resolve the dirfd-relative (or
  * AT_EMPTY_PATH) path to an absolute one, then run the normal execve. */
+/* Does f's path still lead to f's file? A memfd has none, a removed or
+ * replaced file one that leads elsewhere or nowhere. */
+static int exec_path_is_file(vfs_file_t *f)
+{
+	if (!f->path[0] || f->path[0] != '/' || !f->inode) return 0;
+	vfs_stat_t ps, fs;
+	if (vfs_stat(f->path, &ps) != 0 || vfs_inode_getattr(f->inode, &fs) != 0) return 0;
+	return ps.ino == fs.ino && (!ps.sdev || !f->sdev || ps.sdev == f->sdev);
+}
+
+/* "/dev/fd/N", the name Linux gives an image run from descriptor N */
+static void exec_fd_name(char *kp, int fd)
+{
+	char d[12];
+	int n = 0;
+	unsigned v = (unsigned)fd;
+	do { d[n++] = (char)('0' + v % 10); v /= 10; } while (v);
+	memcpy(kp, "/dev/fd/", 8);
+	for (int i = 0; i < n; i++) kp[8 + i] = d[n - 1 - i];
+	kp[8 + n] = '\0';
+}
+
 static long sys_execveat(int dirfd, const char *path, char * const argv[],
                          char * const envp[], int flags)
 {
@@ -1927,10 +1951,17 @@ static long sys_execveat(int dirfd, const char *path, char * const argv[],
 	if ((flags & AT_EMPTY_PATH) && !first) {
 		vfs_file_t *f = fget_raw(task_current()->fds, dirfd);
 		if (!f) { kfree(kp); return -EBADF; }
-		if (!f->path[0]) { fput(f); kfree(kp); return -EBADF; }
-		memcpy(kp, f->path, strlen(f->path) + 1);
+		if (exec_path_is_file(f)) {   /* its path still names it: as before */
+			memcpy(kp, f->path, strlen(f->path) + 1);
+			fput(f);
+			return do_execve(kp, argv, envp);
+		}
+		/* a memfd, a removed or replaced file: the image is the file itself,
+		 * named /dev/fd/N as Linux names it (fexecve, runc's memfd copy) */
+		exec_fd_name(kp, dirfd);
+		long r = do_execve_src(kp, argv, envp, f, dirfd);
 		fput(f);
-		return do_execve(kp, argv, envp);
+		return r;
 	}
 	if (!path) { kfree(kp); return -EFAULT; }
 	int r = resolve_path(kp, dirfd, path);
@@ -2047,7 +2078,8 @@ static int exec_make_absolute(process_t *p, char *kpath)
  * dropped. The shebang line is truncated at 127 bytes; nested up to
  * SHEBANG_MAX_DEPTH levels. pre[] entries are kmalloc'd kernel strings. On
  * success *kpathp is the image to load; on failure everything is freed. */
-static long exec_resolve_shebang(process_t *p, char **kpathp, char **pre, int *pre_n)
+static long exec_resolve_shebang(process_t *p, char **kpathp, char **pre, int *pre_n,
+                                 vfs_file_t **srcp, int src_fd)
 {
 	char *kpath = *kpathp;
 	int shebang_n = 0;
@@ -2056,14 +2088,19 @@ static long exec_resolve_shebang(process_t *p, char **kpathp, char **pre, int *p
 		kfree(kpath); return (code); } while (0)
 	for (int depth = 0; ; depth++) {
 		vfs_stat_t st = {0};
-		if (vfs_stat(kpath, &st) != 0) SHEBANG_FAIL(-2);
+		vfs_file_t *src = depth == 0 ? *srcp : NULL;   /* the image as an open file, not a path */
+		if (src ? vfs_inode_getattr(src->inode, &st) != 0 : vfs_stat(kpath, &st) != 0) SHEBANG_FAIL(-2);
 		if (!exec_permitted(&st, p)) SHEBANG_FAIL(-13);   /* EACCES */
 		char hdr[SHEBANG_LINE_MAX + 1];
-		int fd = vfs_open_exec(kpath);   /* the kernel's read, as open_exec: execute-only runs */
+		int fd = src ? exec_src_fd(p, src) : vfs_open_exec(kpath);   /* the kernel's read, as open_exec: execute-only runs */
 		if (fd < 0) SHEBANG_FAIL(fd < -1 ? fd : -2);
 		long got = vfs_read(fd, hdr, sizeof(hdr) - 1);
 		vfs_close(fd);
 		if (got < 2 || hdr[0] != '#' || hdr[1] != '!') break;   /* not a script */
+		/* a script run from a file: the interpreter reads it as /dev/fd/N, which
+		 * a close-on-exec descriptor does not outlive (Linux: ENOENT) */
+		if (src && fd_is_cloexec(p->fds, src_fd)) SHEBANG_FAIL(-2);
+		if (src) *srcp = NULL;   /* from here on the interpreter is a path */
 		if (depth + 1 >= SHEBANG_MAX_DEPTH) SHEBANG_FAIL(-40);   /* ELOOP */
 
 		int hn = (int)got;
@@ -2622,12 +2659,30 @@ static uint8_t *exec_stack_buf(int top, uint8_t **kwin)
 /* kpath: a kmalloc'd PATH_MAX kernel buffer, consumed. argv and envp are user. */
 static long do_execve(char *kpath, char * const argv[], char * const envp[])
 {
+	return do_execve_src(kpath, argv, envp, NULL, -1);
+}
+
+/* An open file as the image (src, at the caller's src_fd): a new read of it
+ * for execute, in a descriptor of this process for the loader. */
+static int exec_src_fd(process_t *p, vfs_file_t *src)
+{
+	vfs_file_t *f = vfs_file_reopen(src, O_RDONLY | O_KEXEC);
+	if (!f) return -EACCES;
+	int fd = fd_alloc(p->fds, f);
+	fput(f);   /* the table holds it now */
+	return fd;
+}
+
+/* kpath is the image's path, or with src the file itself (kpath its /dev/fd
+ * name, for the names it gets). */
+static long do_execve_src(char *kpath, char * const argv[], char * const envp[], vfs_file_t *src, int src_fd)
+{
 	process_t *p = task_current();
 	if (exec_make_absolute(p, kpath)) { kfree(kpath); return -ENAMETOOLONG; }
 
 	char *shebang_pre[SHEBANG_MAX_DEPTH * 3];
 	int   shebang_n = 0;
-	long r = exec_resolve_shebang(p, &kpath, shebang_pre, &shebang_n);
+	long r = exec_resolve_shebang(p, &kpath, shebang_pre, &shebang_n, &src, src_fd);
 	if (r) return r;
 
 	exec_args_t a;
@@ -2641,8 +2696,8 @@ static long do_execve(char *kpath, char * const argv[], char * const envp[])
 
 	/* read file from VFS */
 	vfs_stat_t st = {0};
-	if (vfs_stat(kpath, &st) != 0) { EXEC_STAGE_FREE(); return -ENOENT; }
-	unsigned long mnt_flags = vfs_path_mnt_flags(kpath);   /* noexec first, as do_open_execat (LTP mount03) */
+	if (src ? vfs_inode_getattr(src->inode, &st) != 0 : vfs_stat(kpath, &st) != 0) { EXEC_STAGE_FREE(); return -ENOENT; }
+	unsigned long mnt_flags = src ? src->mnt_flags : vfs_path_mnt_flags(kpath);   /* noexec first, as do_open_execat (LTP mount03) */
 	if (mnt_flags & MS_NOEXEC) { EXEC_STAGE_FREE(); return -EACCES; } /* EACCES */
 	if (st.size == 0)              { EXEC_STAGE_FREE(); return -ENOEXEC; } /* ENOEXEC */
 
@@ -2653,7 +2708,7 @@ static long do_execve(char *kpath, char * const argv[], char * const envp[])
 	int secure_exec = (new_euid != p->euid) || (new_egid != p->egid);
 	if (secure_exec) a.envc = exec_scrub_env(a.kenvp, a.envc);
 
-	int fd = vfs_open_exec(kpath);   /* an execute-only file runs (LTP prctl06) */
+	int fd = src ? exec_src_fd(p, src) : vfs_open_exec(kpath);   /* an execute-only file runs (LTP prctl06) */
 	if (fd < 0) { EXEC_STAGE_FREE(); return fd < -1 ? fd : -ENOENT; }
 	if (exec_text_busy(p, fd)) { vfs_close(fd); EXEC_STAGE_FREE(); return -ETXTBSY; }
 	char exe_real[PROC_NAME_MAX];

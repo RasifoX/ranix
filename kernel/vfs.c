@@ -3262,6 +3262,7 @@ vfs_file_t *vfs_file_reopen(vfs_file_t *of, int flags)
 	if ((flags & 3) && vfs_inode_write_busy(of->inode)) return NULL;   /* a running image */
 	vfs_file_t *f = kmalloc(sizeof(*f));
 	if (!f) return NULL;
+	memset(f, 0, sizeof(*f));   /* pos, lpath, at, the counted flags: none of of's */
 	f->inode       = of->inode;
 	f->flags       = flags & ~(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC);
 	f->mnt_flags   = of->mnt_flags;
