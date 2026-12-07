@@ -26,6 +26,7 @@
 #include "ranix_i915_uapi.h"
 #include "ranix_gt.h"
 #include "ranix_vm.h"
+#include <kernel/capabilities.h>
 
 #define VA_48B   (1ULL << 48)
 #define VA_LOW   0x100000ULL               /* first address handed out below 4 GiB */
@@ -525,7 +526,7 @@ static int ioc_reset_stats(drm_filep_t *fp, void *d)
 	if (r->flags) return -EINVAL_;
 	int e = ctx_get(fp, r->ctx_id, &c);
 	if (e) return e;
-	r->reset_count = task_current()->euid == 0 ? gt_reset_count() : 0;
+	r->reset_count = capable_task(task_current(), CAP_SYS_ADMIN) ? gt_reset_count() : 0;
 	r->batch_active = r->batch_pending = 0;
 	return 0;
 }
@@ -712,7 +713,7 @@ static int ioc_execbuffer2(drm_filep_t *fp, void *d)
 	struct drm_i915_gem_execbuffer2 *eb = d;
 	if (eb->flags & ~I915_EXEC_KNOWN_FLAGS) return -EINVAL_;
 	if (eb->flags & (I915_EXEC_USE_EXTENSIONS | I915_EXEC_FENCE_SUBMIT)) return -EINVAL_;
-	if ((eb->flags & I915_EXEC_SECURE) && task_current()->euid != 0) return -EPERM_;
+	if ((eb->flags & I915_EXEC_SECURE) && !capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM_;
 	if (!eb->buffer_count || eb->buffer_count > 4096) return -EINVAL_;
 	if (eb->batch_start_offset & 7) return -EINVAL_;
 

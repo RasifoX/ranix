@@ -1029,7 +1029,7 @@ static long sys_chroot(const char *path)
 static long sys_pivot_root(const char *new_root, const char *put_old)
 {
 	process_t *p = task_current();
-	if (p->euid != 0) return -EPERM;
+	if (!capable_own_ns(p, CAP_SYS_ADMIN)) return -EPERM;   /* Linux: CAP_SYS_ADMIN, not uid 0 */
 	char *knew = kmalloc(PATH_MAX);
 	if (!knew) return -ENOMEM;
 	char *kold = kmalloc(PATH_MAX);
@@ -1105,7 +1105,11 @@ static long sys_getgroups(int size, gid_t *list) {
 
 static long sys_setgroups(int size, const gid_t *list) {
 	process_t *p = task_current();
-	if (p->euid != 0) return -EPERM;   /* only root */
+	/* CAP_SETGID in the caller's user namespace, as Linux's may_setgroups; it
+	 * asked euid == 0, so a root that dropped the capability kept the right and
+	 * a process holding it under another uid (setpriv --reuid, --clear-groups)
+	 * was refused */
+	if (!capable_own_ns(p, CAP_SETGID)) return -EPERM;
 	if (p->user_ns && p->user_ns->setgroups_denied) return -EPERM;   /* /proc/<pid>/setgroups "deny" */
 	if (size < 0 || size > 32) return -EINVAL;
 	if (size > 0 && !access_ok(list, (size_t)size * sizeof(gid_t))) return -EFAULT;
@@ -1181,7 +1185,7 @@ static long do_setrlimit(process_t *p, int res, uint64_t cur, uint64_t max)
 	/* raising the hard limit needs privilege; RLIM_INFINITY is the top value, so
 	 * lowering from it is always allowed. The caller's, not the target's, for
 	 * prlimit on another task. */
-	if (max > p->rlim_max[res] && task_current()->euid != 0)
+	if (max > p->rlim_max[res] && !capable_task(task_current(), CAP_SYS_RESOURCE))   /* raising the hard limit */
 		return -EPERM;
 	p->rlim_cur[res] = cur;
 	p->rlim_max[res] = max;

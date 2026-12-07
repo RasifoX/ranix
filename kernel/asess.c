@@ -296,7 +296,7 @@ static int asess_visible(const asess_t *s)
 {
 	process_t *c = task_current();
 	if (c->asess) return c->asess == s;
-	return c->euid == 0 || c->euid == s->owner;
+	return c->euid == s->owner || capable_task(c, CAP_SYS_ADMIN);   /* a root that dropped its capabilities manages no one else's session */
 }
 
 static int asess_state(const asess_t *s)

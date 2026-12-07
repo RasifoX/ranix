@@ -281,6 +281,7 @@ static int gen(int node, char *o)
  * offline decoding with ACPICA's tools. Diagnostic only; nothing is evaluated. */
 #ifdef __x86_64__
 #include <asm/mmu.h>
+#include <kernel/capabilities.h>
 uint64_t mb2_get_rsdp(void);
 static int acpi_table_list(uint64_t *pa, uint32_t *ln, int max)
 {
@@ -318,7 +319,7 @@ static int acpi_table_list(uint64_t *pa, uint32_t *ln, int max)
 }
 static ssize_t acpi_read(vfs_file_t *f, void *buf, size_t len)
 {
-	if (task_current()->euid != 0) return -EPERM_;
+	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM_;
 	uint64_t pa[64]; uint32_t ln[64];
 	int n = acpi_table_list(pa, ln, 64);
 	uint64_t pos = (uint64_t)f->pos, base = 0;
@@ -338,7 +339,7 @@ static ssize_t acpi_read(vfs_file_t *f, void *buf, size_t len)
 
 static ssize_t file_read(vfs_file_t *f, void *buf, size_t len)
 {
-	if (!(node_mode((int)(uintptr_t)f->inode->priv) & 0004) && task_current()->euid != 0) return -EACCES_;
+	if (!(node_mode((int)(uintptr_t)f->inode->priv) & 0004) && !capable_task(task_current(), CAP_DAC_OVERRIDE)) return -EACCES_;
 #ifdef __x86_64__
 	if ((int)(uintptr_t)f->inode->priv == F_ACPI) return acpi_read(f, buf, len);
 #endif
@@ -357,7 +358,7 @@ static ssize_t file_write(vfs_file_t *f, const void *buf, size_t len)
 {
 	int node = (int)(uintptr_t)f->inode->priv;
 	if (node != F_FLIP && node != F_GT) return -EACCES_;
-	if (task_current()->euid != 0) return -EPERM_;
+	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM_;
 	if (node == F_GT) {
 		char cmd[16];
 		size_t n = len < sizeof(cmd) ? len : sizeof(cmd);

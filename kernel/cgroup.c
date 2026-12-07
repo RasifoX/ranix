@@ -644,7 +644,7 @@ static int cg_file_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 	cg_priv_t *pr = in->priv;
 	if (pr && pr->file == 0 /* CG_PROCS */) {
 		process_t *me = task_current();
-		int root = me->euid == 0 || capable_task(me, CAP_DAC_OVERRIDE);
+		int root = capable_task(me, CAP_DAC_OVERRIDE);   /* the capability, not uid 0 */
 		f->priv = (void *)(uintptr_t)(1u | (root ? 2u : 0u) | ((uintptr_t)me->euid << 2));
 	}
 	return 0;
@@ -998,7 +998,7 @@ void *cgroup_fork_target(vfs_file_t *f, int *err)
 	if (!f || !f->inode || f->inode->iops != &cg_dir_iops) return NULL;
 	cg_priv_t *pr = f->inode->priv;
 	process_t *me = task_current();
-	if (me->euid != 0 && !capable_task(me, CAP_DAC_OVERRIDE)) { *err = -EACCES; return NULL; }
+	if (!capable_task(me, CAP_DAC_OVERRIDE)) { *err = -EACCES; return NULL; }
 	uint64_t fl = spin_lock_irq(&cg_lock);
 	cgroup_t *cg = pr->cg;
 	if (pr->gen != cg->gen || cg->removed) { spin_unlock_irq(&cg_lock, fl); *err = -ENOENT; return NULL; }

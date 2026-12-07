@@ -1525,7 +1525,9 @@ static ssize_t oom_adj_write(int pid, const void *buf, size_t len)
 	process_t *p = find_proc(pid);
 	if (!p) return -ESRCH;
 	process_t *me = task_current();
-	int ok = (me->euid == 0) || ((me->euid == p->uid) && v >= p->oom_score_adj);
+	/* lowering it takes CAP_SYS_RESOURCE (Linux __set_oom_adj); another user's
+	 * process takes the capability too */
+	int ok = capable_task(me, CAP_SYS_RESOURCE) || ((me->euid == p->uid) && v >= p->oom_score_adj);
 	if (ok) p->oom_score_adj = v;
 	proc_put(p);
 	return ok ? (ssize_t)len : -13;
@@ -1559,7 +1561,7 @@ static ssize_t uts_name_write(const void *buf, size_t len, int dom)
 static ssize_t printk_sysctl_write(const void *buf, size_t len)
 {
 	process_t *c = task_current();
-	if (c && c->euid != 0 && !capable_task(c, CAP_SYS_ADMIN)) return -EPERM;
+	if (c && !capable_task(c, CAP_SYS_ADMIN)) return -EPERM;   /* uid 0 without the capability is no exception */
 	char tmp[16];
 	size_t n = len < sizeof(tmp) - 1 ? len : sizeof(tmp) - 1;
 	if (copy_fop_from_user(tmp, buf, n) != 0) return -EFAULT;
@@ -1668,7 +1670,7 @@ static ssize_t pipe_sysctl_write(int type, const void *buf, size_t len)
 	}
 	if (type == PROC_F_SYS_PIPE_MAX) {
 		process_t *c = task_current();
-		if (c && c->euid != 0 && !capable_task(c, CAP_SYS_RESOURCE)) return -EPERM;
+		if (c && !capable_task(c, CAP_SYS_RESOURCE)) return -EPERM;   /* uid 0 without the capability is no exception */
 		char tmp[24];
 		size_t n = len < sizeof(tmp) - 1 ? len : sizeof(tmp) - 1;
 		if (copy_fop_from_user(tmp, buf, n) != 0) return -EFAULT;
@@ -1848,7 +1850,7 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 	if (pr->type == PROC_F_SYS_PRINTK) return printk_sysctl_write(buf, len);
 	if (pr->type == PROC_F_SYS_KPTR_RESTRICT || pr->type == PROC_F_SYS_DMESG_RESTRICT) {
 		process_t *c = task_current();
-		if (c && c->euid != 0 && !capable_task(c, CAP_SYS_ADMIN)) return -EPERM;
+		if (c && !capable_task(c, CAP_SYS_ADMIN)) return -EPERM;   /* uid 0 without the capability is no exception */
 		char tmp[16];
 		size_t n = len < sizeof(tmp) - 1 ? len : sizeof(tmp) - 1;
 		if (copy_fop_from_user(tmp, buf, n) != 0) return -EFAULT;

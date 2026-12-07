@@ -1979,7 +1979,9 @@ static int exec_permitted(const vfs_stat_t *st, process_t *p)
 {
 	if (!S_ISREG(st->mode)) return 0;
 	mode_t m = st->mode;
-	if (p->euid == 0) return (m & 0111) != 0;   /* root: any x bit suffices */
+	/* CAP_DAC_OVERRIDE: any x bit suffices (Linux generic_permission); a root
+	 * that dropped it goes by the bits like anyone */
+	if (capable_task(p, CAP_DAC_OVERRIDE)) return (m & 0111) != 0;
 	if (st->uid == p->euid) return (m & 0100) != 0;
 	if (st->gid == p->egid) return (m & 0010) != 0;
 	return (m & 0001) != 0;
@@ -2446,10 +2448,15 @@ static void exec_apply_creds(process_t *p, uid_t new_euid, gid_t new_egid)
 	 * P'(inheritable) = P(inheritable)  (unchanged)
 	 * Root gets full caps, others keep only inherited subset */
 	if (new_euid == 0) {   /* as Linux: P' = P(inheritable) | bounding set */
-		p->cap_permitted   = p->cap_inheritable | ~p->cap_bset_dropped;
+		p->cap_permitted   = (p->cap_inheritable | ~p->cap_bset_dropped) & CAP_FULL;   /* only the capabilities there are */
 		p->cap_effective   = p->cap_permitted;
 	} else {
-		p->cap_permitted   = p->cap_inheritable | p->cap_ambient;
+		/* Linux with no file capabilities: P' = (P(inheritable) & F(inheritable)) |
+		 * (F(permitted) & bounding) | P'(ambient) = the ambient set alone. The
+		 * inheritable set passed whole, so a process that kept it across a drop to
+		 * another uid (init's was all-ones) had every capability back at its next
+		 * exec, as that user. */
+		p->cap_permitted   = p->cap_ambient & CAP_FULL;
 		p->cap_effective   = p->cap_permitted;
 	}
 }

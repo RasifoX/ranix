@@ -248,7 +248,7 @@ static ssize_t kmsg_read(vfs_file_t *f, void *buf, size_t len)
 {
 	if (dmesg_restrict) {
 		process_t *c = task_current();
-		if (c && c->euid != 0 && !capable_task(c, CAP_SYS_ADMIN))
+		if (c && !capable_task(c, CAP_SYS_ADMIN))
 			return -EPERM;
 	}
 	char text[KMSG_TEXT_MAX];

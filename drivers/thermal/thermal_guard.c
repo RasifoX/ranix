@@ -70,6 +70,7 @@ static struct {
 
 #ifdef __x86_64__
 #include <asm/cpuid.h>
+#include <kernel/capabilities.h>
 static uint64_t rdmsr_(uint32_t m)
 {
 	uint32_t lo, hi;
@@ -167,7 +168,7 @@ static int putu(char *o, int n, const char *k, uint32_t v)
 
 static ssize_t thermal_read(vfs_file_t *f, void *buf, size_t len)
 {
-	if (task_current()->euid != 0) return -13;     /* EACCES: root only */
+	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -13;     /* EACCES: CAP_SYS_ADMIN only */
 	char o[256];
 	int n = 0;
 	if (!T.on) {

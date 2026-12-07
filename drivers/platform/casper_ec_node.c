@@ -15,10 +15,11 @@
 #include <kernel/hal.h>
 #include <kernel/errno.h>
 #include "casper_ec.h"
+#include <kernel/capabilities.h>
 
 static ssize_t ec_node_read(vfs_file_t *f, void *buf, size_t len)
 {
-	if (task_current()->euid != 0) return -EACCES;
+	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EACCES;
 	char o[512];
 	int n = casper_ec_status(o, sizeof(o));
 	if (f->pos >= n) return 0;
@@ -32,7 +33,7 @@ static ssize_t ec_node_read(vfs_file_t *f, void *buf, size_t len)
 static ssize_t ec_node_write(vfs_file_t *f, const void *buf, size_t len)
 {
 	(void)f;
-	if (task_current()->euid != 0) return -EPERM;
+	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
 	char cmd[8];
 	if (!len || len > sizeof(cmd)) return -EINVAL;
 	if (copy_fop_from_user(cmd, buf, len) != 0) return -EFAULT;

@@ -21,6 +21,7 @@
 #define CAP_NET_BIND_SERVICE 10
 #define CAP_NET_RAW          13
 #define CAP_IPC_LOCK         14
+#define CAP_IPC_OWNER        15   /* SysV IPC objects past their permissions */
 #define CAP_SYS_RAWIO        17
 #define CAP_SYSLOG           34
 #define CAP_NET_ADMIN        12
@@ -37,7 +38,9 @@
 #define CAP_SETFCAP          31
 #define CAP_MAC_OVERRIDE     32
 
-#define CAP_FULL  (~0ULL)  /* all capabilities */
+/* every capability Linux defines (CAP_LAST_CAP 40, CAP_CHECKPOINT_RESTORE): Linux's
+ * CAP_VALID_MASK. It was ~0, so capget showed bits 41-63 set, which no kernel has. */
+#define CAP_FULL  ((1ULL << 41) - 1)
 #define CAP_NONE  (0ULL)
 
 #define cap_has(set, cap)  (!!((set) & (1ULL << (cap))))

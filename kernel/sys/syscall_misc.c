@@ -326,7 +326,7 @@ static long xattr_set(const char *upath, const char *uname, const void *uval,
 	int ns = xattr_ns(kname);
 	if (!ns) return -EOPNOTSUPP;
 	process_t *cp = task_current();
-	if (ns == 2 && (!cp || cp->euid != 0)) return -EPERM;
+	if (ns == 2 && (!cp || !capable_task(cp, CAP_SYS_ADMIN))) return -EPERM;   /* trusted.*: CAP_SYS_ADMIN, as Linux */
 	if (size > XATTR_VALUE_MAX) return -E2BIG;
 	int ro = 0, own;
 	vfs_inode_t *in = xattr_resolve(upath, kpath, nofollow, &ro, &own);

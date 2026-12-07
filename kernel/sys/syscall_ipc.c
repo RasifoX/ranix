@@ -89,26 +89,34 @@ static vfs_file_t *shmem_file_new(size_t len);                                  
 static long shmem_file_map(process_t *p, uint64_t va, size_t len, int prot, int rdonly, vfs_file_t *f); /* syscall_mm.c */
 
 /* The caller's right to a SysV object. want: 4 read, 2 write. */
-static int ipc_may(uid_t uid, gid_t gid, int mode, int want)
+/* As Linux's ipcperms: the owner or the creator gets the owner bits, the owner's
+ * or the creator's group the group bits; CAP_IPC_OWNER passes. The creator was
+ * left out, so a creator that handed the object on (IPC_SET) lost its rights. */
+static int ipc_may_c(uid_t uid, gid_t gid, uid_t cuid, gid_t cgid, int mode, int want)
 {
     process_t *p = task_current();
-    if (p->euid == 0) return 1;
-    int shift = p->euid == uid ? 6 : (p->egid == gid ? 3 : 0);
+    if (capable_task(p, CAP_IPC_OWNER)) return 1;   /* the capability, not uid 0 */
+    int shift = (p->euid == uid || p->euid == cuid) ? 6 : (p->egid == gid || p->egid == cgid) ? 3 : 0;
     return ((mode >> shift) & want) == want;
+}
+
+static int ipc_may(uid_t uid, gid_t gid, int mode, int want)   /* an object with no separate creator */
+{
+    return ipc_may_c(uid, gid, uid, gid, mode, want);
 }
 
 /* An existing object's get asks for the rw bits in flg's mode: each of them must
  * be granted (Linux ipcperms), else EACCES. */
-static int ipc_get_may(uid_t uid, gid_t gid, int mode, int flg)
+static int ipc_get_may(uid_t uid, gid_t gid, uid_t cuid, gid_t cgid, int mode, int flg)
 {
-    return ipc_may(uid, gid, mode, (flg >> 6 | flg >> 3 | flg) & 6);
+    return ipc_may_c(uid, gid, cuid, cgid, mode, (flg >> 6 | flg >> 3 | flg) & 6);
 }
 
 /* Only the owner, its creator, or root, may remove or reconfigure one. */
 static int ipc_owner(uid_t uid, uid_t cuid)
 {
     process_t *p = task_current();
-    return p->euid == 0 || p->euid == uid || p->euid == cuid;
+    return p->euid == uid || p->euid == cuid || capable_task(p, CAP_SYS_ADMIN);   /* Linux ipcctl_obtain_check */
 }
 
 static int64_t ipc_now(void)
@@ -143,7 +151,7 @@ again:;
             }
             shm_seg_t *seg = &shm_segs[id];
             int err = size > seg->segsz ? -EINVAL
-                    : !ipc_get_may(seg->uid, seg->gid, seg->mode, shmflg) ? -EACCES : id;
+                    : !ipc_get_may(seg->uid, seg->gid, seg->cuid, seg->cgid, seg->mode, shmflg) ? -EACCES : id;
             spin_unlock_irq(&shm_lock, f);
             return err;
         }
@@ -233,7 +241,7 @@ static long sys_shmat(int shmid, const void *shmaddr, int shmflg)
         return -EINVAL;
     }
     shm_seg_t *seg = &shm_segs[shmid];
-    if (!ipc_may(seg->uid, seg->gid, seg->mode, (rdonly ? 4 : 6) | (exec ? 1 : 0))) {
+    if (!ipc_may_c(seg->uid, seg->gid, seg->cuid, seg->cgid, seg->mode, (rdonly ? 4 : 6) | (exec ? 1 : 0))) {
         spin_unlock_irq(&shm_lock, f);
         return -EACCES;
     }
@@ -389,7 +397,7 @@ static long sys_shmctl(int shmid, int cmd, void *buf)
         return 0;
     }
     case IPC_STAT: case SHM_STAT: case SHM_STAT_ANY: {
-        if (cmd != SHM_STAT_ANY && !ipc_may(seg->uid, seg->gid, seg->mode, 4)) { ret = -EACCES; break; }
+        if (cmd != SHM_STAT_ANY && !ipc_may_c(seg->uid, seg->gid, seg->cuid, seg->cgid, seg->mode, 4)) { ret = -EACCES; break; }
         shm_seg_t snap = *seg;   /* counted past the lock: the count takes others */
         atomic_fetch_add32((volatile uint32_t *)&snap.file->refcount, 1);
         spin_unlock_irq(&shm_lock, f);
@@ -459,7 +467,7 @@ static long sys_semget(key_t key, int nsems, int semflg)
                 }
                 sem_arr_t *a = &sem_arrs[i];
                 int err = nsems > a->nsems ? -EINVAL
-                        : !ipc_get_may(a->uid, a->gid, a->mode, semflg) ? -EACCES : i;
+                        : !ipc_get_may(a->uid, a->gid, a->cuid, a->cgid, a->mode, semflg) ? -EACCES : i;
                 spin_unlock_irq(&sem_lock, f);
                 return err;
             }
@@ -601,7 +609,7 @@ static long sem_op_run(int semid, const sembuf_t *sops, size_t nsops, int alter,
         }
         if (first) seq = arr->seq;
         first = 0;
-        if (!ipc_may(arr->uid, arr->gid, arr->mode, alter ? 2 : 4)) {
+        if (!ipc_may_c(arr->uid, arr->gid, arr->cuid, arr->cgid, arr->mode, alter ? 2 : 4)) {
             spin_unlock_irq(&sem_lock, f); return -EACCES;
         }
 
@@ -758,7 +766,7 @@ static long sys_semctl(int semid, int semnum, int cmd, uint64_t arg)
     int need = (cmd == GETVAL || cmd == GETALL || cmd == GETPID || cmd == GETNCNT ||
                 cmd == GETZCNT || cmd == IPC_STAT || cmd == SEM_STAT) ? 4
              : (cmd == SETVAL || cmd == SETALL) ? 2 : 0;
-    if (need && !ipc_may(arr->uid, arr->gid, arr->mode, need)) {
+    if (need && !ipc_may_c(arr->uid, arr->gid, arr->cuid, arr->cgid, arr->mode, need)) {
         spin_unlock_irq(&sem_lock, f);
         return -EACCES;
     }
@@ -945,7 +953,7 @@ again:;
         if (id >= 0) {
             msgq_t *q = msg_tab[id];
             int err = (msgflg & IPC_CREAT) && (msgflg & IPC_EXCL) ? -EEXIST
-                    : ipc_get_may(q->uid, q->gid, q->mode, msgflg) ? id : -EACCES;
+                    : ipc_get_may(q->uid, q->gid, q->cuid, q->cgid, q->mode, msgflg) ? id : -EACCES;
             spin_unlock_irq(&msgq_lock, f);
             kfree(fresh);
             return err;
@@ -995,7 +1003,7 @@ static long sys_msgsnd(int msqid, const void *msgp, size_t msgsz, int msgflg)
         uint64_t f = spin_lock_irq(&msgq_lock);
         msgq_t *q = msgq_at(msqid);
         if (!q) { spin_unlock_irq(&msgq_lock, f); kfree(m); return -EIDRM; }
-        if (!ipc_may(q->uid, q->gid, q->mode, 2)) { spin_unlock_irq(&msgq_lock, f); kfree(m); return -EACCES; }
+        if (!ipc_may_c(q->uid, q->gid, q->cuid, q->cgid, q->mode, 2)) { spin_unlock_irq(&msgq_lock, f); kfree(m); return -EACCES; }
         /* room in bytes and in messages, both counted against msg_qbytes (Linux msg_fits) */
         if (q->cbytes + msgsz <= q->qbytes && (uint64_t)q->count + 1 <= q->qbytes) {
             if (q->tail) q->tail->next = m; else q->head = m;
@@ -1048,7 +1056,7 @@ static long msgrcv_copy(int msqid, void *msgp, size_t msgsz, long msgtyp, int ms
     uint64_t f = spin_lock_irq(&msgq_lock);
     msgq_t *q = msgq_at(msqid);
     if (!q) { spin_unlock_irq(&msgq_lock, f); return -EIDRM; }
-    if (!ipc_may(q->uid, q->gid, q->mode, 4)) { spin_unlock_irq(&msgq_lock, f); return -EACCES; }
+    if (!ipc_may_c(q->uid, q->gid, q->cuid, q->cgid, q->mode, 4)) { spin_unlock_irq(&msgq_lock, f); return -EACCES; }
     sysv_msg_t *m = q->head;
     for (long i = 0; m && i < msgtyp; i++) m = m->next;
     if (msgtyp < 0 || !m) { spin_unlock_irq(&msgq_lock, f); return -ENOMSG; }
@@ -1075,7 +1083,7 @@ static long sys_msgrcv(int msqid, void *msgp, size_t msgsz, long msgtyp, int msg
         uint64_t f = spin_lock_irq(&msgq_lock);
         msgq_t *q = msgq_at(msqid);
         if (!q) { spin_unlock_irq(&msgq_lock, f); return -EIDRM; }
-        if (!ipc_may(q->uid, q->gid, q->mode, 4)) { spin_unlock_irq(&msgq_lock, f); return -EACCES; }
+        if (!ipc_may_c(q->uid, q->gid, q->cuid, q->cgid, q->mode, 4)) { spin_unlock_irq(&msgq_lock, f); return -EACCES; }
         sysv_msg_t *prev, *m = msgq_pick(q, msgtyp, msgflg, &prev);
         if (m) {
             if (m->len > msgsz && !(msgflg & MSG_NOERROR)) { spin_unlock_irq(&msgq_lock, f); return -E2BIG; }
@@ -1154,7 +1162,7 @@ static long sys_msgctl(int msqid, int cmd, void *buf)
         return 0;
     }
     case IPC_STAT: case MSG_STAT: case MSG_STAT_ANY:
-        if (cmd != MSG_STAT_ANY && !ipc_may(q->uid, q->gid, q->mode, 4)) { ret = -EACCES; break; }
+        if (cmd != MSG_STAT_ANY && !ipc_may_c(q->uid, q->gid, q->cuid, q->cgid, q->mode, 4)) { ret = -EACCES; break; }
         __builtin_memset(&ds, 0, sizeof(ds));
         ipc_fill_perm(&ds.msg_perm, q->key, q->uid, q->gid, q->cuid, q->cgid, q->mode);
         ds.msg_stime  = q->stime;

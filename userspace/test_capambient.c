@@ -8,6 +8,7 @@
  * set is gone. Root only. Prints OK. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <sys/syscall.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,6 +54,15 @@ int main(int argc, char **argv)
 	prctl(PR_SET_KEEPCAPS, 0, 0, 0, 0);
 
 	if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0)) FAIL("ambient clear_all");
+	/* a raise needs the capability inheritable too (root's inheritable set is
+	 * empty, as Linux): put NET_ADMIN there first, as capsh --addamb does */
+	{
+		struct { unsigned v; int pid; } h = { 0x20080522, 0 };
+		struct { unsigned e, p, i; } d[2];
+		if (syscall(SYS_capget, &h, d)) FAIL("capget");
+		d[0].i |= 1u << 12;
+		if (syscall(SYS_capset, &h, d)) FAIL("capset inheritable NET_ADMIN");
+	}
 	if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, 12 /* NET_ADMIN */, 0, 0)) FAIL("ambient raise");
 	if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, 12, 0, 0) != 1) FAIL("ambient is_set after raise");
 	if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_LOWER, 12, 0, 0)) FAIL("ambient lower");

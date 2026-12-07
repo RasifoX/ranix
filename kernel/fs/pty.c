@@ -15,6 +15,7 @@
 #include <kernel/errno.h>
 #include <kernel/time.h>
 #include <kernel/mm/vm.h>
+#include <kernel/capabilities.h>
 
 /*
  * Unix98 pseudo-terminals. Opening /dev/ptmx allocates a master/slave pair and
@@ -603,7 +604,7 @@ static int pts_open(vfs_inode_t *inode, vfs_file_t *file, int flags)
 	 * itself is 0666 so a non-root terminal (the desktop as its user) gets here;
 	 * this is the gate, not the mode bits. */
 	process_t *me = task_current();
-	if (me && me->euid != 0 && me->euid != p->owner) { spin_unlock_irq(&pool_lock, pf); return -EACCES; }
+	if (me && me->euid != p->owner && !capable_task(me, CAP_DAC_OVERRIDE)) { spin_unlock_irq(&pool_lock, pf); return -EACCES; }
 	uint64_t f = spin_lock_irq(&p->lock);
 	p->slave_open++;
 	spin_unlock_irq(&p->lock, f);

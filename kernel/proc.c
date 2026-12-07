@@ -152,10 +152,10 @@ static void init_creds(process_t *p, const process_t *current)
 	p->egid = current->egid;
 	p->sgid = current->egid;
 	/* init (PID 1) runs as root with full capabilities */
-	if (p->euid == 0) {
-		p->cap_permitted   = ~0ULL;
-		p->cap_effective   = ~0ULL;
-		p->cap_inheritable = ~0ULL;
+	if (p->euid == 0) {   /* as Linux's init: inheritable empty, the rest whole */
+		p->cap_permitted   = CAP_FULL;
+		p->cap_effective   = CAP_FULL;
+		p->cap_inheritable = 0;
 	}
 }
 
@@ -722,7 +722,8 @@ static pid_t do_fork(uint64_t clone_flags, uint64_t newsp, struct asess *enter, 
 	/* RLIMIT_NPROC: a non-root caller may not exceed its soft cap on live
 	 * processes owned by its real uid. Only enforced once the limit is set
 	 * (rlim_set), so the default stays unbounded; root is exempt. */
-	if (parent->euid != 0 && parent->rlim_set) {
+	if (parent->uid != 0 && parent->rlim_set &&   /* Linux: root's real uid, or the capabilities */
+	    !capable_task(parent, CAP_SYS_RESOURCE) && !capable_task(parent, CAP_SYS_ADMIN)) {
 		uint64_t cap = parent->rlim_cur[RLIMIT_NPROC];
 		if (cap != (uint64_t)-1 && (uint64_t)proc_count_uid(parent->uid) >= cap)
 			return -EAGAIN;
@@ -1228,12 +1229,10 @@ void cred_setxuid_fixup(process_t *p, int was_priv, uid_t old_euid)
 {
 	int has_root = (p->uid == 0 || p->euid == 0 || p->suid == 0);
 	if (was_priv && !has_root) {
-		/* with PR_SET_KEEPCAPS the permitted set survives (Linux keeps the
-		 * inheritable set either way; Ranix clears it unless keepcaps) */
-		if (!p->keepcaps) {
-			p->cap_permitted   = 0;
-			p->cap_inheritable = 0;
-		}
+		/* with PR_SET_KEEPCAPS the permitted set survives; the inheritable set
+		 * always does, as Linux (an exec passes only the ambient set on, so it
+		 * gives nothing back by itself) */
+		if (!p->keepcaps) p->cap_permitted = 0;
 		p->cap_effective = 0;
 		p->cap_ambient   = 0;
 	} else if (old_euid == 0 && p->euid != 0) {

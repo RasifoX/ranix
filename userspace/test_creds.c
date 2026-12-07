@@ -83,11 +83,12 @@ int main(void)
     cap_data dat[2] = {{0}};
     int cret = capget(&hdr, dat);
     check("capget-ok",      cret == 0);
-    /* root: all caps set in both halves */
+    /* root, as Linux: every capability there is (0-40) effective and permitted,
+     * none past 40, the inheritable set empty */
     check("capeff-low-full",  dat[0].effective   == 0xffffffff);
     check("capprm-low-full",  dat[0].permitted   == 0xffffffff);
-    check("capinh-low-full",  dat[0].inheritable == 0xffffffff);
-    check("capeff-hi-full",   dat[1].effective   == 0xffffffff);
+    check("capinh-low-empty", dat[0].inheritable == 0 && dat[1].inheritable == 0);
+    check("capeff-hi-0-40",   dat[1].effective   == 0x1ff);
 
     /* ── getrandom quality ─────────────────────────────────── */
     unsigned char a[16], b[16];

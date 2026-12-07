@@ -37,6 +37,7 @@
 #include <kernel/init.h>
 #include <kernel/claim.h>
 #include <kernel/errno.h>
+#include <kernel/capabilities.h>
 
 
 
@@ -317,7 +318,7 @@ static int do_take(vfs_file_t *file, struct claim_req *q)
 static int may_manage(const struct claim *c)
 {
 	process_t *me = task_current();
-	return me->euid == 0 || me->euid == c->uid;
+	return me->euid == c->uid || capable_task(me, CAP_SYS_ADMIN);   /* the capability, not uid 0 */
 }
 
 /* The process taken as stop_pid, if it is still that process (not a reused pid). */
