@@ -20,7 +20,10 @@
  * speculatively (Intel L1TF) finds nothing there, as Linux arranges too. */
 #define SWP_PTE_MARK  (1UL << 1)
 #define SWP_SLOT_MASK 0xFFFFFFFFFFUL
-#define SWAP_AREAS    8
+/* As Linux x86_64's MAX_SWAPFILES (32 types less device, migration, hwpoison
+ * and marker entries): 23. The entry has room for 32 (bits 2-6). It was 8,
+ * and LTP swapon03 wants more than 15 before the EPERM. */
+#define SWAP_AREAS    23
 
 static inline int      swp_pte_is(uint64_t e)   { return (e & 3) == SWP_PTE_MARK; }
 static inline unsigned swp_area(uint64_t e)     { return (unsigned)(e >> 2) & 0x1F; }
