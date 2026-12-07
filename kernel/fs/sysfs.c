@@ -52,8 +52,10 @@ enum { SF_OSTYPE = 1, SF_OSRELEASE, SF_HOSTNAME, SF_NET_ADDR, SF_NET_MTU, SF_NET
        SF_PCI_VENDOR, SF_PCI_DEVICE, SF_PCI_CAPS,
        SF_NR_HUGEPAGES, SF_FREE_HUGEPAGES, SF_KEYMAP, SF_VOLUME, SF_TOUCHPAD, SF_BACKLIGHT, SF_CSTATE, SF_LID,
        SF_ZRAM_DISKSIZE, SF_ZRAM_MMSTAT, SF_PSTORE_LOG, SF_PSTORE_INFO,
-       SF_LOOP0 /* + LOOP_ATTR_*: the loop/ files */ };
+       SF_BLKQ0 /* + BLKQ_*: a disk's queue/ files */,
+       SF_LOOP0 = SF_BLKQ0 + 6 /* + LOOP_ATTR_*: the loop/ files */ };
 #define SF_LOOP_N 6   /* LOOP_ATTR_* count */
+#define SF_BLKQ_N 6   /* queue/ files, in blkq_names order */
 
 static int put_u64(char *o, uint64_t v)
 {
@@ -75,7 +77,7 @@ static vfs_iops_t sysfs_root_iops, sysfs_kernel_iops, sysfs_class_iops,
                   sysfs_cpu_iops, sysfs_fs_iops, sysfs_cgroup_iops, sysfs_bus_iops,
                   sysfs_pci_iops, sysfs_pcidev_iops, sysfs_pcidev_entry_iops,
                   sysfs_mm_iops, sysfs_thp_iops, sysfs_hugepages_iops,
-                  sysfs_hugepages2m_iops, sysfs_pstore_iops, sysfs_loopdir_iops,
+                  sysfs_hugepages2m_iops, sysfs_pstore_iops, sysfs_loopdir_iops, sysfs_queuedir_iops,
                   sysfs_devroot_iops, sysfs_devblock_iops, sysfs_devlink_iops,
                   sysfs_classblock_iops;
 static vfs_fops_t sysfs_file_fops;
@@ -204,6 +206,24 @@ static ssize_t pstore_log_read(vfs_file_t *f, void *buf, size_t len)
 	return (ssize_t)done;
 }
 
+/* /sys/block/DISK/queue: what a disk takes per transfer, as Linux's
+ * block/blk-sysfs.c gives it. The logical block is the device's (lba_size, 512
+ * when unset); Ranix's drivers do not tell a larger physical block or a preferred
+ * size, so those are the logical block and 0, as Linux says for such a device.
+ * dma_alignment is Linux's default mask, 511: a buffer on a 512-byte boundary. */
+static const char *const blkq_names[SF_BLKQ_N] = { "logical_block_size", "physical_block_size",
+	"hw_sector_size", "minimum_io_size", "optimal_io_size", "dma_alignment" };
+static int sysfs_blkq_fill(int which, int dev, char *tmp)
+{
+	block_device_t *b = block_device_get(dev);
+	if (!b) return 0;
+	uint64_t lb = b->lba_size ? b->lba_size : 512;
+	uint64_t v = which == 4 ? 0 : which == 5 ? 511 : lb;
+	int n = put_u64(tmp, v);
+	tmp[n++] = '\n';
+	return n;
+}
+
 /* /sys/block/NAME files: read-only flag, refused writes, ids, size, transfers. */
 static int sysfs_blk_fill(int type, int dev, char *tmp)
 {
@@ -310,6 +330,9 @@ static ssize_t sysfs_file_read(vfs_file_t *f, void *buf, size_t len)
 	case SF_BLK_RO: case SF_BLK_RO_DENIED: case SF_BLK_ID: case SF_BLK_SIZE: case SF_BLK_STAT: case SF_BLK_DEV:
 	case SF_BLK_UEVENT: case SF_BLK_PARTNO: case SF_BLK_START:
 		n = sysfs_blk_fill(pr->type, pr->dev, tmp);
+		break;
+	case SF_BLKQ0 ... SF_BLKQ0 + SF_BLKQ_N - 1:
+		n = sysfs_blkq_fill(pr->type - SF_BLKQ0, pr->dev, tmp);
 		break;
 	case SF_LOOP0 ... SF_LOOP0 + SF_LOOP_N - 1:
 		n = loop_attr(block_device_get(pr->dev), pr->type - SF_LOOP0, tmp, 4096);
@@ -890,6 +913,23 @@ static int sysfs_loopdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *o
 	return 0;
 }
 
+static vfs_inode_t *sysfs_queuedir_lookup(vfs_inode_t *dir, const char *name)
+{
+	sysfs_priv_t *pr = dir->priv;
+	int d = pr ? pr->dev : 0;
+	for (int i = 0; i < SF_BLKQ_N; i++)
+		if (strcmp(name, blkq_names[i]) == 0) return sysfs_file(SF_BLKQ0 + i, d);
+	return NULL;
+}
+static int sysfs_queuedir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	(void)dir;
+	if (idx >= SF_BLKQ_N) return -1;
+	out->ino = sys_ino_alloc(); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
+	put_str(out->name, blkq_names[idx]); out->name[strlen(blkq_names[idx])] = '\0';
+	return 0;
+}
+
 static vfs_inode_t *sysfs_blockdev_lookup(vfs_inode_t *dir, const char *name)
 {
 	sysfs_priv_t *pr = dir->priv;
@@ -910,6 +950,8 @@ static vfs_inode_t *sysfs_blockdev_lookup(vfs_inode_t *dir, const char *name)
 		if (c >= 0) return sysfs_dir(&sysfs_blockdev_iops, c);
 	}
 	if (strcmp(name, "loop") == 0 && loop_dir_present(d)) return sysfs_dir(&sysfs_loopdir_iops, d);
+	/* a disk's queue, not a partition's, as Linux */
+	if (strcmp(name, "queue") == 0 && self && !self->parent) return sysfs_dir(&sysfs_queuedir_iops, d);
 	if (zram_owns(block_device_get(d))) {    /* Linux's zram knobs; disksize is root's */
 		if (strcmp(name, "disksize") == 0) return sysfs_file_rw(SF_ZRAM_DISKSIZE, d);
 		if (strcmp(name, "mm_stat") == 0) return sysfs_file(SF_ZRAM_MMSTAT, d);
@@ -917,8 +959,8 @@ static vfs_inode_t *sysfs_blockdev_lookup(vfs_inode_t *dir, const char *name)
 	return NULL;
 }
 /* what a listing shows, Linux's names first; ro_denied and id are Ranix's own */
-static const char *blockdev_files[] = { "size", "stat", "ro", "dev", "uevent", "loop", "partition", "start",
-                                        "ro_denied", "id" };
+static const char *blockdev_files[] = { "size", "stat", "ro", "dev", "uevent", "loop", "queue", "partition",
+                                        "start", "ro_denied", "id" };
 #define BLOCKDEV_NFILES (sizeof(blockdev_files) / sizeof(blockdev_files[0]))
 static int sysfs_blockdev_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
@@ -929,9 +971,10 @@ static int sysfs_blockdev_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *
 		const char *nm = blockdev_files[idx];
 		if (!strcmp(nm, "dev") && !(b && b->devno)) continue;
 		if (!strcmp(nm, "loop") && !loop_dir_present(d)) continue;
+		if (!strcmp(nm, "queue") && !(b && !b->parent)) continue;
 		if ((!strcmp(nm, "partition") || !strcmp(nm, "start")) && !(b && b->parent)) continue;
 		out->ino = sys_ino_alloc();
-		out->mode = strcmp(nm, "loop") ? S_IFREG | 0444 : S_IFDIR | 0555;
+		out->mode = strcmp(nm, "loop") && strcmp(nm, "queue") ? S_IFREG | 0444 : S_IFDIR | 0555;
 		out->next_off = idx + 1;
 		put_str(out->name, nm); out->name[strlen(nm)] = '\0';
 		return 0;
@@ -1126,6 +1169,7 @@ static vfs_iops_t sysfs_net_iops      = { .lookup = sysfs_net_lookup,      .read
 static vfs_iops_t sysfs_netdev_iops   = { .lookup = sysfs_netdev_lookup,   .readdir = sysfs_netdev_readdir   };
 static vfs_iops_t sysfs_block_iops    = { .lookup = sysfs_block_lookup,    .readdir = sysfs_block_readdir    };
 static vfs_iops_t sysfs_loopdir_iops  = { .lookup = sysfs_loopdir_lookup,  .readdir = sysfs_loopdir_readdir  };
+static vfs_iops_t sysfs_queuedir_iops = { .lookup = sysfs_queuedir_lookup, .readdir = sysfs_queuedir_readdir };
 static vfs_iops_t sysfs_blockdev_iops = { .lookup = sysfs_blockdev_lookup, .readdir = sysfs_blockdev_readdir };
 static vfs_iops_t sysfs_devroot_iops  = { .lookup = sysfs_devroot_lookup,  .readdir = sysfs_devroot_readdir  };
 static vfs_iops_t sysfs_devblock_iops = { .lookup = sysfs_devblock_lookup, .readdir = sysfs_devblock_readdir };

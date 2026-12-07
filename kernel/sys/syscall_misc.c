@@ -2427,7 +2427,28 @@ typedef struct {
 	uint32_t stx_rdev_minor;
 	uint32_t stx_dev_major;
 	uint32_t stx_dev_minor;
-} linux_statx_t;
+	uint64_t stx_mnt_id;            /* 0x90 */
+	uint32_t stx_dio_mem_align;
+	uint32_t stx_dio_offset_align;
+	uint8_t  stx_spare[0x100 - 0xa0];   /* subvol, atomic writes, spare: zero */
+} linux_statx_t;   /* Linux's whole struct statx, 256 bytes, all written as Linux writes it */
+
+#define STATX_DIOALIGN 0x2000
+
+/* A block device's direct-I/O alignment for statx, as Linux's bdev_statx: memory
+ * to dma_alignment + 1 (512), offsets to the logical block. 0: not a known disk. */
+static int bdev_dio_align(uint64_t rdev, uint32_t *mem, uint32_t *off)
+{
+	int n = block_device_count();
+	for (int i = 0; i < n; i++) {
+		block_device_t *b = block_device_get(i);
+		if (!b || !b->devno || b->devno != (uint32_t)rdev) continue;
+		*mem = 512;
+		*off = b->lba_size ? b->lba_size : 512;
+		return 1;
+	}
+	return 0;
+}
 
 static long sys_statx(int dirfd, const char *path, int flags, unsigned int mask, linux_statx_t *buf)
 {
@@ -2478,8 +2499,13 @@ fill:;
 	sx.stx_blocks     = vfs_stat_blocks(&ks);
 	sx.stx_dev_major  = sdev_major(ks.sdev);
 	sx.stx_dev_minor  = ks.sdev ? sdev_minor(ks.sdev) : 1;
-	sx.stx_rdev_major = (uint32_t)(ks.rdev >> 8);
-	sx.stx_rdev_minor = (uint32_t)(ks.rdev & 0xFF);
+	/* the device number as new_encode_dev lays it out: a minor past 255
+	 * (/dev/pts/300) keeps its high bits above the major */
+	sx.stx_rdev_major = (uint32_t)(((uint64_t)ks.rdev & 0xfff00) >> 8);
+	sx.stx_rdev_minor = (uint32_t)(((uint64_t)ks.rdev & 0xff) | (((uint64_t)ks.rdev >> 12) & 0xfff00));
+	if ((mask & STATX_DIOALIGN) && S_ISBLK(ks.mode) &&
+	    bdev_dio_align(ks.rdev, &sx.stx_dio_mem_align, &sx.stx_dio_offset_align))
+		sx.stx_mask |= STATX_DIOALIGN;
 	sx.stx_atime_sec = ks.atime; sx.stx_atime_nsec = ks.atime_nsec;
 	sx.stx_mtime_sec = ks.mtime; sx.stx_mtime_nsec = ks.mtime_nsec;
 	sx.stx_ctime_sec = ks.ctime; sx.stx_ctime_nsec = ks.ctime_nsec;

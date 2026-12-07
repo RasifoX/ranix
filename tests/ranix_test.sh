@@ -1505,6 +1505,7 @@ check "c-ptyreopen" "OK" "$(timeout 8 /bin/test_ptyreopen 2>/dev/null | tail -1)
 # EIO from a master whose slave is gone, EPERM for setsid by a group leader: Linux's.
 check "c-ptyhuprace"  "OK" "$(timeout 15 /bin/test_ptyhuprace 2>/dev/null | tail -1)"
 check "c-ptyeio"      "OK" "$(timeout 8 /bin/test_ptyeio 2>/dev/null | tail -1)"
+check "c-blkqueue"    "OK" "$(timeout 30 /bin/test_blkqueue 2>&1 | tail -1)"
 check "c-ptymany"     "OK" "$(timeout 30 /bin/test_ptymany 2>&1 | tail -1)"
 check "c-setsidlead"  "OK" "$(timeout 8 /bin/test_setsid_leader 2>/dev/null | tail -1)"
 dropbear -F -s -g -r /etc/dropbear/dropbear_ed25519_host_key -p 2223 2>/dev/null &
