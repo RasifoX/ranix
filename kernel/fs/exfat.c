@@ -1423,6 +1423,7 @@ static int exfat_stat(vfs_inode_t *vi, vfs_stat_t *out)
 	out->atime = vi->atime; out->mtime = vi->mtime; out->ctime = vi->ctime;
 	out->atime_nsec = vi->atime_nsec; out->mtime_nsec = vi->mtime_nsec; out->ctime_nsec = vi->ctime_nsec;
 	out->nlink = n->dead ? 0 : 1;
+	if (n->dead && !n->is_dir) out->unlinked = 1;   /* removed, still open: 0, as Linux (fat_stat) */
 	out->size = n->size;
 	if (n->is_dir && !n->dead) {
 		uint32_t subs = 0, i = 0;

@@ -173,6 +173,8 @@ int main(int argc, char **argv)
 	fd = open(p, O_RDWR);
 	CHECK(fd >= 0 && unlink(p) == 0, "unlink an open file");
 	CHECK(!exists("open.bin"), "no name left");
+	struct stat ost;
+	CHECK(fstat(fd, &ost) == 0 && ost.st_nlink == 0, "the open file has %lu links after its unlink", (unsigned long)ost.st_nlink);
 	unsigned char *b = malloc(30000);
 	CHECK(pread(fd, b, 30000, 0) == 30000, "read after unlink");
 	for (long k = 0; k < 30000; k++) CHECK(b[k] == pat(9, k), "data after unlink at %ld", k);

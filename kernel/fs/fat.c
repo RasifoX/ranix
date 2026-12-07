@@ -1603,6 +1603,9 @@ static int fat_stat(vfs_inode_t *vi, vfs_stat_t *out)
 	out->ino = vi->ino; out->mode = vi->mode; out->uid = vi->uid; out->gid = vi->gid;
 	out->atime = vi->atime; out->mtime = vi->mtime; out->ctime = vi->ctime;
 	out->nlink = n->dead ? 0 : 1;
+	/* removed, still open: 0 links, as Linux (clear_nlink); the VFS shows a
+	 * bare 0 as 1, so it is told */
+	if (n->dead && !n->is_dir) out->unlinked = 1;
 	if (n->is_dir) {
 		uint32_t subs = 0;
 		fat_ent_t *e = kmalloc(sizeof(*e));
