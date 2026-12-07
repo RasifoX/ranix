@@ -74,8 +74,22 @@
          * EL0 fault → the process's signal (task_force_fault); EL1 → fall through
          * to panic_report. */
         if ((tf->spsr & 0xF) == 0) {
-            kprintf(KERN_WARN "fault: segfault pid=%d (%s) elr=0x%llx far=0x%llx ec=0x%x iss=0x%x\n",
-                    (int)p->pid, p->name, elr, far, ec, iss);
+            /* the signal first: the log names it */
+            int sig = SIGSEGV, code = 0x80;   /* SI_KERNEL */
+            uint64_t addr = far;
+            if (ec == 0x20 || ec == 0x24) {
+                uint32_t dfsc = iss & 0x3F;
+                code = (dfsc >= 0x0C && dfsc <= 0x0F) ? 2 /* SEGV_ACCERR */ : 1 /* SEGV_MAPERR */;
+                if (fault_bus) { sig = SIGBUS; code = 2 /* BUS_ADRERR */; }
+            } else if (ec == 0x22 || ec == 0x26) {
+                sig = SIGBUS;  code = 1 /* BUS_ADRALN */;
+            } else if (ec == 0x00 || ec == 0x0E) {
+                sig = SIGILL;  code = 1 /* ILL_ILLOPC */;  addr = elr;
+            } else if (ec == 0x3C) {
+                sig = SIGTRAP; code = 1 /* TRAP_BRKPT */;  addr = elr;
+            }
+            kprintf(KERN_WARN "fault: %s pid=%d (%s) elr=0x%llx far=0x%llx ec=0x%x iss=0x%x\n",
+                    sig_fault_label(sig), (int)p->pid, p->name, elr, far, ec, iss);
             kprintf(KERN_WARN "fault: x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx\n",
                     tf->regs[0], tf->regs[1], tf->regs[2], tf->regs[3]);
             kprintf(KERN_WARN "fault: x20=0x%llx x21=0x%llx fp=0x%llx lr=0x%llx sp=0x%llx\n",
@@ -101,23 +115,8 @@
                 if (!saved_fp || saved_fp == fp) break;
                 fp = saved_fp;
             }
-            {
-                int sig = SIGSEGV, code = 0x80;   /* SI_KERNEL */
-                uint64_t addr = far;
-                if (ec == 0x20 || ec == 0x24) {
-                    uint32_t dfsc = iss & 0x3F;
-                    code = (dfsc >= 0x0C && dfsc <= 0x0F) ? 2 /* SEGV_ACCERR */ : 1 /* SEGV_MAPERR */;
-                    if (fault_bus) { sig = SIGBUS; code = 2 /* BUS_ADRERR */; }
-                } else if (ec == 0x22 || ec == 0x26) {
-                    sig = SIGBUS;  code = 1 /* BUS_ADRALN */;
-                } else if (ec == 0x00 || ec == 0x0E) {
-                    sig = SIGILL;  code = 1 /* ILL_ILLOPC */;  addr = elr;
-                } else if (ec == 0x3C) {
-                    sig = SIGTRAP; code = 1 /* TRAP_BRKPT */;  addr = elr;
-                }
-                task_force_fault(tf, sig, code, addr, esr, ec);
-                return;
-            }
+            task_force_fault(tf, sig, code, addr, esr, ec);
+            return;
         }
 
         unsigned long fixup = search_extable(elr);

@@ -857,6 +857,20 @@ void task_force_fault(arch_context_t *tf, int sig, int code, uint64_t addr, uint
 	signal_dispatch(tf);
 }
 
+/* The fault log names what the process gets: a SIGBUS (a store past a file's
+ * end, a full disk under a shared mapping) logged as "segfault" sent a reader
+ * after the wrong cause. */
+const char *sig_fault_label(int sig)
+{
+	switch (sig) {
+	case SIGBUS:  return "bus error";
+	case SIGFPE:  return "arithmetic fault";
+	case SIGILL:  return "illegal instruction";
+	case SIGTRAP: return "trap";
+	default:      return "segfault";
+	}
+}
+
 /* Would this fault end the process? Then its diagnostics are worth logging. */
 int task_fault_fatal(int sig)
 {

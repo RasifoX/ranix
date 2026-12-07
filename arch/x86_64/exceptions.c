@@ -117,8 +117,8 @@ void exc_dispatch(arch_context_t *ctx)
 		default: break;
 		}
 		if (task_fault_fatal(sig)) {
-			kprintf(KERN_WARN "fault: segfault pid=%d (%s) rip=0x%llx vec=%d err=0x%llx\n",
-			        (int)p->pid, p->name, ctx->rip, (int)ctx->vector, ctx->error_code);
+			kprintf(KERN_WARN "fault: %s pid=%d (%s) rip=0x%llx vec=%d err=0x%llx\n",
+			        sig_fault_label(sig), (int)p->pid, p->name, ctx->rip, (int)ctx->vector, ctx->error_code);
 			if (ctx->vector == 14)
 				kprintf(KERN_WARN "fault: cr2=0x%llx\n", addr);
 			kprintf(KERN_WARN "fault: rax=0x%llx rbx=0x%llx rbp=0x%llx rsp=0x%llx\n",

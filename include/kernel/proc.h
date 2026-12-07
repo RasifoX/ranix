@@ -510,6 +510,7 @@ void       signal_dispatch(arch_context_t *tf);
 void       task_force_fault(arch_context_t *tf, int sig, int code, uint64_t addr, uint64_t err, uint64_t trap);
 void       task_force_seccomp(uint64_t call_addr, int nr, uint32_t arch, int data);
 int        task_fault_fatal(int sig);
+const char *sig_fault_label(int sig);   /* "segfault", "bus error"...: the fault log's word for sig */
 int        task_dequeue_signal(process_t *p, uint64_t set, sigqueue_t *si, int *have);
 void       task_exit(void);
 /* getrusage counters of p (thread_only) or of its thread group (live threads,
