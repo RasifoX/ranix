@@ -1,0 +1,41 @@
+# The ISO's boot menu (the Makefile "iso" target fills in the kernel command line). Shown for
+# five seconds: the Turkish keyboard entry is there to be picked.
+# - A machine whose firmware or boot loader (Ventoy's normal mode) cannot set the
+#   graphics mode the kernel asks for stops the first entry with "no suitable
+#   video mode found": GRUB then falls back to the second, which keeps the text
+#   mode (the kernel draws its console either way).
+# - A 32-bit CPU (no long mode: Pentium M, Core Duo, Atom N270) used to hang at
+#   "Booting 'Ranix'" with nothing on screen: it gets a line saying why instead.
+insmod all_video
+# the menu and its messages on a serial console too (servers, and the boot test)
+serial --unit=0 --speed=115200
+terminal_input console serial
+terminal_output console serial
+set default=0
+set fallback=1
+set timeout=5
+if cpuid -l; then
+  menuentry "Ranix" {
+    multiboot2 /boot/ranix.elf @CMDLINE@
+    module2 /boot/initramfs.cpio
+  }
+  menuentry "Ranix (text mode, when the screen mode cannot be set)" {
+    set gfxpayload=text
+    multiboot2 /boot/ranix.elf @CMDLINE@
+    module2 /boot/initramfs.cpio
+  }
+  menuentry "Ranix - Turkce Q klavye (Turkish keyboard)" {
+    multiboot2 /boot/ranix.elf @CMDLINE@ ranix.kbd=tr
+    module2 /boot/initramfs.cpio
+  }
+else
+  set timeout=-1
+  echo "This CPU is 32-bit. Ranix for x86_64 needs a 64-bit CPU (long mode)."
+  echo "Bu islemci 32 bit. Ranix x86_64 icin 64 bit islemci (long mode) gerekir."
+  menuentry "This CPU is 32-bit: Ranix x86_64 needs a 64-bit CPU. Power off." {
+    halt
+  }
+  menuentry "Bu islemci 32 bit: Ranix x86_64 icin 64 bit islemci gerekir. Kapat." {
+    halt
+  }
+fi

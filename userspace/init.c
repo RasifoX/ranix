@@ -13,6 +13,7 @@
 #include <sys/syscall.h>
 #include <string.h>
 #include <signal.h>
+#include <time.h>
 
 #define TIOCSPGRP 0x5410
 
@@ -70,19 +71,54 @@ static void do_poweroff(void)
     _exit(0);
 }
 
+/* Shut down as BusyBox's init does when its halt, poweroff and reboot ask
+ * (without -f they only signal pid 1: SIGUSR1 halt, SIGUSR2 poweroff, SIGTERM
+ * reboot; SIGINT is Ctrl-Alt-Del). Ranix's init had no handler, so "poweroff"
+ * at the try ISO's shell did nothing and testers held the power button.
+ * Everything else gets SIGTERM, a moment to finish, then SIGKILL; the disks are
+ * synced before and after. Only system calls: this runs in a signal handler. */
+static void shut_down(int cmd, const char *what)
+{
+    static const char m1[] = "\ninit: ";
+    if (write(2, m1, sizeof m1 - 1) < 0) { }
+    if (write(2, what, strlen(what)) < 0) { }
+    if (write(2, "\n", 1) < 0) { }
+    sync();
+    kill(-1, SIGTERM);
+    struct timespec ts = { 1, 0 };
+    nanosleep(&ts, NULL);
+    kill(-1, SIGKILL);
+    sync();
+    reboot(cmd);
+    _exit(0);
+}
+
+static void on_shutdown_signal(int sig)
+{
+    if (sig == SIGUSR2) shut_down(RB_POWER_OFF, "poweroff");
+    else if (sig == SIGUSR1) shut_down(RB_HALT_SYSTEM, "halt");
+    else shut_down(RB_AUTOBOOT, "reboot");   /* SIGTERM, SIGINT (Ctrl-Alt-Del) */
+}
+
 /* The power button (the kernel sends SIGPWR): a test machine says so and goes
- * on; tests/acpievents.py looks for the line. Without a handler pid 1 would die. */
+ * on (tests/acpievents.py looks for the line); a person's machine (no /test.sh)
+ * powers off, as a desktop's does. Without a handler pid 1 would die. */
 static void on_sigpwr(int sig)
 {
     (void)sig;
     static const char m[] = "init: SIGPWR (power button)\n";
     if (write(2, m, sizeof m - 1) < 0) { }
+    if (access("/test.sh", F_OK) != 0) shut_down(RB_POWER_OFF, "power button: poweroff");
 }
 
 int main(void)
 {
     maybe_switch_root();   /* may not return (re-execs from the disk root) */
     signal(SIGPWR, on_sigpwr);
+    signal(SIGUSR1, on_shutdown_signal);
+    signal(SIGUSR2, on_shutdown_signal);
+    signal(SIGTERM, on_shutdown_signal);
+    signal(SIGINT, on_shutdown_signal);
 
     close(0); close(1); close(2);
     int tfd = open("/dev/console", O_RDWR);
@@ -132,13 +168,16 @@ int main(void)
                            "PYTHONHOME=/usr", "PYTHONPATH=/usr/lib/python312.zip", NULL };
     {
         /* only what this image has: a demo built without the Arch tree has no pacman */
-        char hello[320];
+        char hello[480];
         int n = snprintf(hello, sizeof hello,
             "\nRanix: a shell on the kernel itself, no Linux underneath.\n"
             "  Try: uname -a | cat /proc/cpuinfo | python3 | apk.static --version%s%s\n"
-            "  Leave: poweroff -f\n\n",
+            "%s"
+            "  Leave: poweroff (or reboot)\n\n",
             access("/usr/bin/apt-get", X_OK) == 0 ? " | apt-get update" : "",
-            access("/opt/arch", F_OK) == 0 ? " | pacman -Sy" : "");
+            access("/opt/arch", F_OK) == 0 ? " | pacman -Sy" : "",
+            access("/sys/kernel/keymap", W_OK) == 0
+                ? "  Turkce Q klavye / Turkish keyboard: echo tr > /sys/kernel/keymap\n" : "");
         int c = open("/dev/console", O_WRONLY);
         if (c >= 0 && n > 0) { write(c, hello, (size_t)n); close(c); }
     }

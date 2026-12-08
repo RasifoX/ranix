@@ -1020,7 +1020,7 @@ iso: initramfs $(TARGET)
 	@mkdir -p iso/boot/grub
 	@cp $(TARGET) iso/boot/ranix.elf
 	@cp $(BUILD_DIR)/initramfs.cpio iso/boot/initramfs.cpio
-	@printf 'set timeout=0\nset default=0\nmenuentry "Ranix" {\n  multiboot2 /boot/ranix.elf $(ISO_CMDLINE)\n  module2 /boot/initramfs.cpio\n}\n' > iso/boot/grub/grub.cfg
+	@sed 's|@CMDLINE@|$(ISO_CMDLINE)|' scripts/iso-grub.cfg.in > iso/boot/grub/grub.cfg
 	grub-mkrescue -o ranix.iso iso/ 2>/dev/null
 	@echo "[OK] ranix.iso ready"
 
