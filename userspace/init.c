@@ -168,14 +168,16 @@ int main(void)
                            "PYTHONHOME=/usr", "PYTHONPATH=/usr/lib/python312.zip", NULL };
     {
         /* only what this image has: a demo built without the Arch tree has no pacman */
-        char hello[480];
+        char hello[640];
         int n = snprintf(hello, sizeof hello,
             "\nRanix: a shell on the kernel itself, no Linux underneath.\n"
-            "  Try: uname -a | cat /proc/cpuinfo | python3 | apk.static --version%s%s\n"
-            "%s"
+            "  Try: uname -a | cat /proc/cpuinfo | python3 | strace ls | apk.static --version%s%s\n"
+            "%s%s"
             "  Leave: poweroff (or reboot)\n\n",
             access("/usr/bin/apt-get", X_OK) == 0 ? " | apt-get update" : "",
             access("/opt/arch", F_OK) == 0 ? " | pacman -Sy" : "",
+            access("/srv/repo", F_OK) == 0
+                ? "  apt-get sees a small local demo repository only; packages from the network: apk.static\n" : "",
             access("/sys/kernel/keymap", W_OK) == 0
                 ? "  Turkce Q klavye / Turkish keyboard: echo tr > /sys/kernel/keymap\n" : "");
         int c = open("/dev/console", O_WRONLY);

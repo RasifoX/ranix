@@ -385,6 +385,12 @@ BASH_SRC_URL       = https://ftp.gnu.org/gnu/bash/bash-$(BASH_VER).tar.gz
 
 CURL_VER           = 8.11.1
 CURL_SRC_URL       = https://curl.se/download/curl-$(CURL_VER).tar.gz
+# strace, so the try image can show what a program asks of the kernel. The
+# tarball is pinned: its maintainer's signature (Dmitry V. Levin, key
+# A8041FA839E16E36) was checked once when the hash was taken.
+STRACE_VER         = 6.12
+STRACE_SRC_URL     = https://strace.io/files/$(STRACE_VER)/strace-$(STRACE_VER).tar.xz
+STRACE_SHA256      = c47da93be45b6055f4dc741d7f20efaf50ca10160a5b100c109b294fd9c0bdfe
 
 PY_VER             = 3.12.3
 PY_XY              = 3.12
@@ -452,6 +458,8 @@ APK_KEYS_DIR       = $(APK_DIR)/keys
 APK_CACERTS        = $(APK_DIR)/ca-certificates.crt
 BASH_CACHED        = $(CACHE_DIR)/bash-dynamic-$(ARCH)
 CURL_BIN           = $(CACHE_DIR)/curl-$(ARCH)/src/curl
+STRACE_BIN         = $(CACHE_DIR)/strace-$(ARCH)/src/strace
+STRACE_DEP         = $(if $(filter x86_64,$(ARCH)),$(STRACE_BIN))   # x86_64 images only, for now
 SSL_SERVER_BIN     = $(CACHE_DIR)/mbedtls-$(ARCH)/ssl_server
 PYTHON_HOST        = $(CACHE_DIR)/python-host/python
 PYTHON_BIN         = $(CACHE_DIR)/python-$(ARCH)/python
@@ -670,7 +678,7 @@ $(INITRAMFS_MODE):
 	@rm -f $(BUILD_DIR)/initramfs-*.mode
 	@touch $@
 
-$(BUILD_DIR)/initramfs.cpio: $(USER_CORE_BINS) $(USER_TEST_BINS) $(BASH_CACHED) $(DROPBEAR_BIN) $(CURL_BIN) $(SSL_SERVER_BIN) $(PYTHON_BIN) $(APK_STATIC_BIN) $(APK_KEYS_DIR) $(APK_CACERTS) $(LDSO_SRC) $(GLIBC_TEST_DEP) $(DEB_DEP) $(ARCH_DEP) $(wildcard $(TEST_SCRIPT)) $(INITRAMFS_MODE)
+$(BUILD_DIR)/initramfs.cpio: $(USER_CORE_BINS) $(USER_TEST_BINS) $(BASH_CACHED) $(DROPBEAR_BIN) $(CURL_BIN) $(STRACE_DEP) $(SSL_SERVER_BIN) $(PYTHON_BIN) $(APK_STATIC_BIN) $(APK_KEYS_DIR) $(APK_CACERTS) $(LDSO_SRC) $(GLIBC_TEST_DEP) $(DEB_DEP) $(ARCH_DEP) $(wildcard $(TEST_SCRIPT)) $(INITRAMFS_MODE)
 	@rm -rf $(BUILD_DIR)/initramfs
 	@mkdir -p $(BUILD_DIR)/initramfs/bin $(BUILD_DIR)/initramfs/etc \
 	           $(BUILD_DIR)/initramfs/home/test $(CACHE_DIR)
@@ -708,6 +716,7 @@ $(BUILD_DIR)/initramfs.cpio: $(USER_CORE_BINS) $(USER_TEST_BINS) $(BASH_CACHED) 
 	@cp "$(BASH_CACHED)" $(BUILD_DIR)/initramfs/bin/bash
 	@chmod +x $(BUILD_DIR)/initramfs/bin/bash
 	@cp "$(CURL_BIN)" $(BUILD_DIR)/initramfs/bin/curl
+	@if [ -n "$(STRACE_DEP)" ]; then mkdir -p $(BUILD_DIR)/initramfs/usr/bin && cp "$(STRACE_BIN)" $(BUILD_DIR)/initramfs/usr/bin/strace; fi
 	@chmod +x $(BUILD_DIR)/initramfs/bin/curl
 	@if [ -z "$(DEMO)" ]; then cp "$(SSL_SERVER_BIN)" $(BUILD_DIR)/initramfs/bin/ssl_server; \
 		chmod +x $(BUILD_DIR)/initramfs/bin/ssl_server; fi    # the curl test's, with mbedTLS's public test key
@@ -884,6 +893,32 @@ $(CURL_BIN): $(MBEDTLS_A)
 	    $(MAKE) -j$$(nproc) > /dev/null 2>&1
 	@llvm-strip "$@" 2>/dev/null || strip "$@" 2>/dev/null || true
 	@echo "[OK] curl $(CURL_VER) for $(ARCH) ready ($$(du -h $@ | cut -f1))"
+
+# strace — static, against musl. mpers off: one personality is all an image
+# runs (the 32-bit compat decoders need a 32-bit toolchain).
+strace: $(STRACE_BIN)
+$(STRACE_BIN):
+	@mkdir -p $(CACHE_DIR)
+	@if [ ! -f "$(CACHE_DIR)/strace-$(STRACE_VER).tar.xz" ]; then \
+		echo "Downloading strace $(STRACE_VER) source..."; \
+		wget -q "$(STRACE_SRC_URL)" -O "$(CACHE_DIR)/strace-$(STRACE_VER).tar.xz.part" || \
+		    { rm -f "$(CACHE_DIR)/strace-$(STRACE_VER).tar.xz.part"; echo "ERROR: strace download failed"; exit 1; }; \
+		echo "$(STRACE_SHA256)  $(CACHE_DIR)/strace-$(STRACE_VER).tar.xz.part" | sha256sum -c >/dev/null || \
+		    { rm -f "$(CACHE_DIR)/strace-$(STRACE_VER).tar.xz.part"; echo "ERROR: strace tarball hash mismatch"; exit 1; }; \
+		mv "$(CACHE_DIR)/strace-$(STRACE_VER).tar.xz.part" "$(CACHE_DIR)/strace-$(STRACE_VER).tar.xz"; \
+	fi
+	@echo "Building strace for $(ARCH)..."
+	@rm -rf "$(CACHE_DIR)/strace-$(ARCH)"
+	@mkdir -p "$(CACHE_DIR)/strace-$(ARCH)"
+	@tar xJf "$(CACHE_DIR)/strace-$(STRACE_VER).tar.xz" -C "$(CACHE_DIR)/strace-$(ARCH)" --strip-components=1
+	@cd "$(CACHE_DIR)/strace-$(ARCH)" && \
+	    CC="$(MUSL_CC)" LDFLAGS="-static" \
+	    ./configure --host=$(ARCH)-linux-musl --build=$(CONFIGURE_BUILD) \
+	                --enable-mpers=no --disable-gcc-Werror --without-libunwind --without-libdw \
+	                > /dev/null 2>&1 && \
+	    $(MAKE) -j$$(nproc) -C src > /dev/null 2>&1
+	@llvm-strip "$@" 2>/dev/null || strip "$@" 2>/dev/null || true
+	@echo "[OK] strace $(STRACE_VER) for $(ARCH) ready ($$(du -h $@ | cut -f1))"
 
 # CPython — a real Python 3 interpreter. The cross-build needs a host
 # interpreter of the same version (major.minor) to freeze modules. The one

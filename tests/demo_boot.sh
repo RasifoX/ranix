@@ -22,8 +22,10 @@ run poweroff "poweroff" 15
 grep -q "Leave: poweroff" "$W/poweroff.log" && ! grep -q STILL-HERE "$W/poweroff.log"; ck "poweroff (no -f) powers off" $?
 run reboot "reboot" 15
 ! grep -q STILL-HERE "$W/reboot.log"; ck "reboot (no -f) reboots" $?
-run kbd "echo tr > /sys/kernel/keymap; cat /sys/kernel/keymap; poweroff -f" 10
+run kbd "echo tr > /sys/kernel/keymap; cat /sys/kernel/keymap; strace -f -o /tmp/st sh -c true && grep -c execve /tmp/st; poweroff -f" 10
 grep -q "Turkish keyboard" "$W/kbd.log" && grep -qx "tr" "$(tr -d '\r' < "$W/kbd.log" > "$W/kbd.txt"; echo "$W/kbd.txt")"; ck "Turkish keyboard: offered and one command away" $?
+grep -q "local demo repository only" "$W/kbd.log"; ck "the welcome text says what apt-get sees" $?
+tr -d '\r' < "$W/kbd.log" | grep -qx "[1-9]"; ck "strace runs and traces an exec" $?
 # a CPU without long mode (TCG pentium3): GRUB says why instead of hanging
 timeout 60 qemu-system-x86_64 -cpu pentium3 -m 512M -display none -no-reboot -serial stdio -cdrom "$ISO" > "$W/cpu32.log" 2>&1
 grep -q "needs a 64-bit CPU" "$W/cpu32.log"; ck "32-bit CPU gets a message" $?
