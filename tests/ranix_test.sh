@@ -1279,6 +1279,8 @@ check "c-compat"      "OK" "$(timeout 20 /bin/test_compat 2>&1 | tail -1)"
 check "c-ptrace2"     "OK" "$(timeout 40 /bin/test_ptrace2 2>&1 | tail -1)"
 mkdir -p /tmp/sysm; mount -t sysfs s /tmp/sysm
 check "mount-sysfs"   "ok" "$(test -f /tmp/sysm/kernel/keymap && echo ok)"
+# /sys/firmware exists; efi/ under it only on a UEFI boot (the suite boots BIOS)
+check "sys-firmware-bios"  "ok"  "$([ -d /sys/firmware ] && [ ! -e /sys/firmware/efi ] && echo ok)"
 umount /tmp/sysm
 echo tr > /sys/kernel/keymap
 check "sys-keymap"    "tr" "$(cat /sys/kernel/keymap)"

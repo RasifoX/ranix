@@ -64,6 +64,10 @@ static uint32_t _mmap_entry_sz = 0;
 static uint32_t _mmap_count = 0;
 
 static int _mb2_efi;   /* the loader said EFI */
+static int _mb2_efi_bits;   /* 32 or 64: which EFI system table tag came */
+/* /sys/firmware/efi: 0 for BIOS, else the firmware's word size (a 64-bit CPU
+ * can boot from 32-bit UEFI; GRUB then hands over the EFI32 table, tag 11) */
+int firmware_booted_efi(void) { return _mb2_efi ? (_mb2_efi_bits ? _mb2_efi_bits : 64) : 0; }
 
 int mb2_get_fb(fb_info_t *out)
 {
@@ -112,6 +116,8 @@ void multiboot2_parse(uint64_t ptr, uint64_t *mem_size_out)
          * BIOS data area means nothing */
         if (tag->type == 11 || tag->type == 12 || (tag->type >= 17 && tag->type <= 20))
             _mb2_efi = 1;
+        if (tag->type == 11) _mb2_efi_bits = 32;
+        if (tag->type == 12) _mb2_efi_bits = 64;
         if (tag->type == MB2_TAG_TYPE_CMDLINE) {
             /* cmdline string starts right after the 8-byte tag header */
             const char *cl = (const char *)(p + 8);

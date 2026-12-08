@@ -45,13 +45,16 @@
 #pragma weak ps2_aux_report
 #pragma weak syn_option
 #pragma weak syn_options
+/* 0 for BIOS, 32 or 64 for UEFI of that word size: x86's multiboot2 knows, others say 0 */
+#pragma weak firmware_booted_efi
+int firmware_booted_efi(void);
 
 enum { SF_OSTYPE = 1, SF_OSRELEASE, SF_HOSTNAME, SF_NET_ADDR, SF_NET_MTU, SF_NET_STATE,
        SF_BLK_SIZE, SF_BLK_STAT, SF_BLK_RO, SF_BLK_RO_DENIED, SF_BLK_ID, SF_BLK_DEV, SF_BLK_UEVENT, SF_BLK_PARTNO, SF_BLK_START, SF_CPU_ONLINE, SF_CPU_POSSIBLE,
        SF_CGROUP_CTRL, SF_CGROUP_PROCS, SF_THP_ENABLED,
        SF_PCI_VENDOR, SF_PCI_DEVICE, SF_PCI_CAPS,
        SF_NR_HUGEPAGES, SF_FREE_HUGEPAGES, SF_KEYMAP, SF_VOLUME, SF_TOUCHPAD, SF_BACKLIGHT, SF_CSTATE, SF_LID,
-       SF_ZRAM_DISKSIZE, SF_ZRAM_MMSTAT, SF_PSTORE_LOG, SF_PSTORE_INFO,
+       SF_ZRAM_DISKSIZE, SF_ZRAM_MMSTAT, SF_PSTORE_LOG, SF_PSTORE_INFO, SF_EFI_PLATSIZE,
        SF_BLKQ0 /* + BLKQ_*: a disk's queue/ files */,
        SF_LOOP0 = SF_BLKQ0 + 6 /* + LOOP_ATTR_*: the loop/ files */ };
 #define SF_LOOP_N 6   /* LOOP_ATTR_* count */
@@ -79,7 +82,7 @@ static vfs_iops_t sysfs_root_iops, sysfs_kernel_iops, sysfs_class_iops,
                   sysfs_mm_iops, sysfs_thp_iops, sysfs_hugepages_iops,
                   sysfs_hugepages2m_iops, sysfs_pstore_iops, sysfs_loopdir_iops, sysfs_queuedir_iops,
                   sysfs_devroot_iops, sysfs_devblock_iops, sysfs_devlink_iops,
-                  sysfs_classblock_iops;
+                  sysfs_classblock_iops, sysfs_firmware_iops, sysfs_efi_iops, sysfs_empty_iops;
 static vfs_fops_t sysfs_file_fops;
 static vfs_inode_t *sysfs_blocklink(int i);
 static vfs_fops_t sysfs_dir_fops = { 0 };
@@ -325,6 +328,7 @@ static ssize_t sysfs_file_read(vfs_file_t *f, void *buf, size_t len)
 		n = sysfs_pci_fill(pr->type, pr->dev, tmp);
 		break;
 	case SF_OSTYPE:    n = put_str(tmp, "Ranix\n");  break;
+	case SF_EFI_PLATSIZE: n = put_u64(tmp, (uint64_t)firmware_booted_efi()); tmp[n++] = '\n'; break;
 	case SF_OSRELEASE: n = put_str(tmp, ranix_uts_release()); n += put_str(tmp + n, "\n"); break;
 	case SF_HOSTNAME:  n = put_str(tmp, current_uts()->nodename); tmp[n++] = '\n'; break;
 	case SF_BLK_RO: case SF_BLK_RO_DENIED: case SF_BLK_ID: case SF_BLK_SIZE: case SF_BLK_STAT: case SF_BLK_DEV:
@@ -500,17 +504,58 @@ static vfs_inode_t *sysfs_root_lookup(vfs_inode_t *dir, const char *name)
 	if (strcmp(name, "bus")     == 0) return sysfs_dir(&sysfs_bus_iops, -1);
 	if (strcmp(name, "dev")     == 0) return sysfs_dir(&sysfs_devroot_iops, -1);
 	if (strcmp(name, "power")   == 0) return power_sysfs_root();
+	if (strcmp(name, "firmware") == 0) return sysfs_dir(&sysfs_firmware_iops, -1);
 	return NULL;
 }
 static int sysfs_root_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	(void)dir;
-	const char *names[] = { "kernel", "class", "block", "devices", "fs", "bus", "dev", "power" };
-	if (idx >= 8) return -1;
+	const char *names[] = { "kernel", "class", "block", "devices", "fs", "bus", "dev", "power", "firmware" };
+	if (idx >= 9) return -1;
 	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
 	put_str(out->name, names[idx]); out->name[strlen(names[idx])] = '\0';
 	return 0;
 }
+
+/* ── /sys/firmware/efi ───────────────────────────────────────── */
+/* Present only when the machine booted through UEFI, as on Linux: installers,
+ * efibootmgr and bootctl test for this directory to tell UEFI from BIOS, read
+ * fw_platform_size for the firmware's word size, and mount efivarfs on efivars
+ * (kept empty: Ranix runs no EFI runtime services, so there are no variables). */
+static int booted_efi(void) { return firmware_booted_efi && firmware_booted_efi(); }
+static vfs_inode_t *sysfs_firmware_lookup(vfs_inode_t *dir, const char *name)
+{
+	(void)dir;
+	if (booted_efi() && strcmp(name, "efi") == 0) return sysfs_dir(&sysfs_efi_iops, -1);
+	return NULL;
+}
+static int sysfs_firmware_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	(void)dir;
+	if (idx != 0 || !booted_efi()) return -1;
+	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = 1;
+	put_str(out->name, "efi"); out->name[3] = '\0';
+	return 0;
+}
+static vfs_inode_t *sysfs_efi_lookup(vfs_inode_t *dir, const char *name)
+{
+	(void)dir;
+	if (strcmp(name, "fw_platform_size") == 0) return sysfs_file(SF_EFI_PLATSIZE, -1);
+	if (strcmp(name, "efivars") == 0)          return sysfs_dir(&sysfs_empty_iops, -1);
+	return NULL;
+}
+static int sysfs_efi_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	(void)dir;
+	if (idx >= 2) return -1;
+	out->ino = sys_ino_alloc(); out->next_off = idx + 1;
+	const char *nm = idx == 0 ? "fw_platform_size" : "efivars";
+	out->mode = idx == 0 ? (S_IFREG | 0444) : (S_IFDIR | 0555);
+	put_str(out->name, nm); out->name[strlen(nm)] = '\0';
+	return 0;
+}
+static vfs_inode_t *sysfs_empty_lookup(vfs_inode_t *dir, const char *name) { (void)dir; (void)name; return NULL; }
+static int sysfs_empty_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out) { (void)dir; (void)idx; (void)out; return -1; }
 
 /* ── /sys/kernel ─────────────────────────────────────────────── */
 static const struct { const char *name; int type; } kernel_files[] = {
@@ -1186,6 +1231,9 @@ static vfs_iops_t sysfs_pci_iops      = { .lookup = sysfs_pci_lookup,      .read
 static vfs_iops_t sysfs_pcidev_iops   = { .lookup = sysfs_pcidev_lookup,   .readdir = sysfs_pcidev_readdir   };
 static vfs_iops_t sysfs_pcidev_entry_iops = { .lookup = sysfs_pcidev_entry_lookup, .readdir = sysfs_pcidev_entry_readdir };
 static vfs_iops_t sysfs_mm_iops       = { .lookup = sysfs_mm_lookup,       .readdir = sysfs_mm_readdir       };
+static vfs_iops_t sysfs_firmware_iops = { .lookup = sysfs_firmware_lookup, .readdir = sysfs_firmware_readdir };
+static vfs_iops_t sysfs_efi_iops      = { .lookup = sysfs_efi_lookup,      .readdir = sysfs_efi_readdir      };
+static vfs_iops_t sysfs_empty_iops    = { .lookup = sysfs_empty_lookup,    .readdir = sysfs_empty_readdir    };
 static vfs_iops_t sysfs_thp_iops      = { .lookup = sysfs_thp_lookup,      .readdir = sysfs_thp_readdir      };
 static vfs_iops_t sysfs_hugepages_iops   = { .lookup = sysfs_hugepages_lookup,   .readdir = sysfs_hugepages_readdir   };
 static vfs_iops_t sysfs_hugepages2m_iops = { .lookup = sysfs_hugepages2m_lookup, .readdir = sysfs_hugepages2m_readdir };
