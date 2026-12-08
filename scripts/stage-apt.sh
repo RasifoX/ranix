@@ -32,14 +32,12 @@ for d in "$DEBDIR"/*.deb; do
 done
 
 # Local file repo: flat layout (pool/ + Packages + Release) holding the target
-# package. `dpkg-scanpackages` builds the index; `[trusted=yes]` in sources.list
+# package. deb-repo-index.py builds the index (no dpkg-dev needed on the host); `[trusted=yes]` in sources.list
 # lets apt accept it without a signed Release.
 REPO="$ROOTFS/srv/repo"
 rm -rf "$REPO"; mkdir -p "$REPO/pool"
 cp "$DEBDIR/$TARGET"_*.deb "$REPO/pool/"
-( cd "$REPO" && dpkg-scanpackages pool /dev/null > Packages 2>/dev/null \
-    && gzip -kf Packages \
-    && apt-ftparchive release . > Release 2>/dev/null )
+python3 "$(dirname "$0")/deb-repo-index.py" "$REPO"
 
 # apt config + state. The install root is the live root (/), so apt unpacks tree
 # straight into /usr/bin like dpkg-install does. The status db is the same one

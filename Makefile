@@ -459,11 +459,15 @@ PYTHON_ZIP         = $(CACHE_DIR)/python-$(ARCH)/python$(subst .,,$(PY_XY)).zip
 # ready to copy straight into the initramfs; the marker file gates the rule.
 DEB_DIR            = $(CACHE_DIR)/deb-amd64
 DEB_ROOTFS         = $(CACHE_DIR)/deb-rootfs-amd64
-DEB_STAMP          = $(DEB_ROOTFS)/.stamp
+# A staged rootfs is rebuilt when the script that stages it changes. The stamp's
+# name carries the script's content hash, not its mtime: trees are unpacked with
+# fresh mtimes and share .cache, so an mtime rule would restage every build, and
+# no rule at all kept a pacman wrapper fixed in stage-arch.sh out of every image.
+DEB_STAMP          = $(DEB_ROOTFS)/.stamp-$(shell cat scripts/fetch-deb.sh scripts/stage-apt.sh scripts/deb-repo-index.py | sha256sum | cut -c1-12)
 # Arch pacman staging (x86_64 only): ARCH_ROOTFS holds the /opt/arch prefix +
 # pacman wrapper + local file repo, ready to copy into the initramfs.
 ARCH_ROOTFS        = $(CACHE_DIR)/arch-rootfs-x86_64
-ARCH_STAMP         = $(ARCH_ROOTFS)/.stamp
+ARCH_STAMP         = $(ARCH_ROOTFS)/.stamp-$(shell cat scripts/stage-arch.sh scripts/fetch-arch.sh | sha256sum | cut -c1-12)
 
 # mbedTLS — userspace TLS/HTTPS, cross-built static like bash/busybox
 MBEDTLS_VER    = 3.6.2
@@ -729,7 +733,7 @@ $(BUILD_DIR)/initramfs.cpio: $(USER_CORE_BINS) $(USER_TEST_BINS) $(BASH_CACHED) 
 		fi; \
 	fi
 	@if [ "$(ARCH)" = "x86_64" ] && [ -f "$(DEB_STAMP)" ]; then \
-		(cd "$(DEB_ROOTFS)" && find . -path ./hello.deb -prune -o -print | cpio -pdu --quiet "$(CURDIR)/$(BUILD_DIR)/initramfs" 2>/dev/null); \
+		(cd "$(DEB_ROOTFS)" && find . \( -path ./hello.deb -o -name '.stamp*' \) -prune -o -print | cpio -pdu --quiet "$(CURDIR)/$(BUILD_DIR)/initramfs" 2>/dev/null); \
 		mkdir -p $(BUILD_DIR)/initramfs/var/cache; \
 		cp "$(DEB_ROOTFS)/hello.deb" $(BUILD_DIR)/initramfs/var/cache/hello.deb; \
 		[ -f "$(DEB_ROOTFS)/hello-gz.deb" ] && cp "$(DEB_ROOTFS)/hello-gz.deb" $(BUILD_DIR)/initramfs/var/cache/hello-gz.deb; \
@@ -737,7 +741,7 @@ $(BUILD_DIR)/initramfs.cpio: $(USER_CORE_BINS) $(USER_TEST_BINS) $(BASH_CACHED) 
 	@if [ "$(ARCH)" = "x86_64" ] && [ -f "$(ARCH_STAMP)" ]; then \
 		rm -rf $(BUILD_DIR)/initramfs/opt/arch $(BUILD_DIR)/initramfs/srv/pacmanrepo \
 		       $(BUILD_DIR)/initramfs/var/cache/pacman; \
-		(cd "$(ARCH_ROOTFS)" && find . -path ./.stamp -prune -o -print | cpio -pdu --quiet "$(CURDIR)/$(BUILD_DIR)/initramfs" 2>/dev/null); \
+		(cd "$(ARCH_ROOTFS)" && find . -name '.stamp*' -prune -o -print | cpio -pdu --quiet "$(CURDIR)/$(BUILD_DIR)/initramfs" 2>/dev/null); \
 	fi
 	@if [ -x "$(APK_STATIC_BIN)" ]; then \
 		cp "$(APK_STATIC_BIN)" $(BUILD_DIR)/initramfs/bin/apk.static; \

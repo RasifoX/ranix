@@ -64,9 +64,22 @@ find "$PREFIX/usr/bin" -maxdepth 1 -type f ! -name 'pacman*' -delete 2>/dev/null
 # (glibc included) resolves under /opt/arch/usr/lib, independent of the host
 # glibc the Debian binaries use.
 mkdir -p "$ROOT/usr/bin"
+# Someone typing plain "pacman" gets the prefix's config, database and cache:
+# pacman's built-in /etc/pacman.conf and /var/lib/pacman do not exist here, so
+# "pacman -Sy" stopped at "config file /etc/pacman.conf could not be read".
+# Whatever the caller names (--config, --root, --dbpath, as the suite does) wins.
 cat > "$ROOT/usr/bin/pacman" <<'EOF'
 #!/bin/sh
 P=/opt/arch
+conf=1 db=1
+for a in "$@"; do
+	case "$a" in
+	--config|--config=*) conf=0 ;;
+	-r|--root|--root=*|-b|--dbpath|--dbpath=*) db=0 ;;
+	esac
+done
+[ $db = 1 ] && set -- --dbpath "$P/var/lib/pacman/" --cachedir "$P/var/cache/pacman/pkg/" "$@"
+[ $conf = 1 ] && set -- --config "$P/etc/pacman.conf" "$@"
 exec "$P/usr/lib/ld-linux-x86-64.so.2" --library-path "$P/usr/lib" \
      "$P/usr/bin/pacman" "$@"
 EOF
