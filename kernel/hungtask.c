@@ -109,16 +109,26 @@ static uint64_t hung_eval(process_t *p, uint64_t now, uint64_t to)
 	return 0;
 }
 
+/* A real stall is a warning. The boot self-test drives the same report on a
+ * made-up task; at warning level its lines reached every console, "quiet"
+ * included, and read like a hang ("hung: task pid=32343 (hungtest) SLEEPING
+ * for 20 s") on a machine that had none. While it runs they are info. */
+static int hung_selftesting;
+#define HLOG(fmt, ...) do {                                         \
+	if (hung_selftesting) kprintf(KERN_INFO fmt, ##__VA_ARGS__);   \
+	else                  kprintf(KERN_WARN fmt, ##__VA_ARGS__);   \
+} while (0)
+
 void hung_backtrace(process_t *p)
 {
 	uint64_t pcs[17];
 	int n = task_backtrace(p, pcs, 17);
-	if (!n && p->on_cpu) kprintf(KERN_WARN "hung:   (running on a cpu: no saved frame)\n");
+	if (!n && p->on_cpu) HLOG("hung:   (running on a cpu: no saved frame)\n");
 	for (int i = 0; i < n; i++) {
 		uint64_t off = 0;
 		const char *s = ksym_lookup(pcs[i], &off);
-		if (s) kprintf(KERN_WARN "hung:   %s+0x%llx (0x%016llx)\n", s, off, pcs[i]);
-		else   kprintf(KERN_WARN "hung:   0x%016llx\n", pcs[i]);
+		if (s) HLOG("hung:   %s+0x%llx (0x%016llx)\n", s, off, pcs[i]);
+		else   HLOG("hung:   0x%016llx\n", pcs[i]);
 	}
 }
 
@@ -177,7 +187,7 @@ static void hung_snap_put(int n)
 static void hung_report(process_t *p, uint64_t stalled_ticks)
 {
 	hung_task_count++;
-	kprintf(KERN_WARN "hung: task pid=%d (%s) %s for %llu s, last_syscall=%d\n",
+	HLOG("hung: task pid=%d (%s) %s for %llu s, last_syscall=%d\n",
 	        (int)p->pid, p->name, hung_state_name(p->state),
 	        stalled_ticks / TIMER_HZ, p->last_syscall);
 	if (p->state == PROC_READY) {     /* runnable and not run: is it on a queue at all? */
@@ -186,25 +196,25 @@ static void hung_report(process_t *p, uint64_t stalled_ticks)
 		if (dump) last_dump = kernel_ticks;
 		int where, cur;
 		int n = hung_snapshot(p, &where, &cur, dump);
-		kprintf(KERN_WARN "hung: in_rq=%d on_cpu=%d queued_on=%d current_on=%d\n",
+		HLOG("hung: in_rq=%d on_cpu=%d queued_on=%d current_on=%d\n",
 		        (int)p->in_rq, (int)p->on_cpu, where, cur);
 		for (int i = 0; i < n; i++) {
 			struct hung_cpu_snap *s = &hung_snap[i];
 			if (!all_cpus[i]) continue;
-			kprintf(KERN_WARN "hung: cpu%d current pid=%d (%s) state=%d syscall=%d rq=%d slow=%d resched=%d wd=%lu\n", i,
+			HLOG("hung: cpu%d current pid=%d (%s) state=%d syscall=%d rq=%d slow=%d resched=%d wd=%lu\n", i,
 			        s->pid, s->cur ? s->cur->name : "-", s->state,
 			        s->sys, s->rq, s->slow, s->resched, (unsigned long)s->wd);
 			/* a running task's saved frame is stale and its stack is live */
 			if (s->cur && s->pid) {
-				if (s->on_cpu) kprintf(KERN_WARN "hung:   (running on a cpu: no saved frame)\n");
+				if (s->on_cpu) HLOG("hung:   (running on a cpu: no saved frame)\n");
 				else hung_backtrace(s->cur);
 			}
 		}
 		hung_snap_put(n);
 	}
-	kprintf(KERN_WARN "hung: call trace\n");
+	HLOG("hung: call trace\n");
 	hung_backtrace(p);
-	kprintf(KERN_WARN "hung: end pid=%d\n", (int)p->pid);
+	HLOG("hung: end pid=%d\n", (int)p->pid);
 }
 
 /* Once, on the first sweep (early in boot: most CPUs are still in their idle
@@ -305,7 +315,9 @@ void hung_task_selftest(void)
 	uint64_t before = hung_task_count;
 	uint64_t stalled = hung_eval(&t, now, to);
 	if (!stalled) kpanic("hungtask: stale block not flagged");
+	hung_selftesting = 1;
 	hung_report(&t, stalled);
+	hung_selftesting = 0;
 	if (hung_task_count != before + 1) kpanic("hungtask: detector did not fire");
 
 	/* (2) the same task, but it ran since the baseline → no report, window clears. */

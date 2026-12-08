@@ -994,7 +994,10 @@ qemu: $(TARGET) initramfs
 
 # Disks are read-only until named in ranix.disk.rw. The test VMs write to throwaway
 # images, so those boots allow all; a shipped image leaves it empty.
-ISO_CMDLINE ?=
+# A DEMO ISO is someone's first look: only warnings on the console, so the
+# kernel's info lines (link up, DHCP, SLAAC) do not land on the shell prompt;
+# no splash, so the shell is on screen in a QEMU window as well as on serial.
+ISO_CMDLINE ?= $(if $(DEMO),quiet ranix.splash=0,)
 qemu-disk: ISO_CMDLINE = ranix.disk.rw=all ranix.hugepages1g=1
 # ranix.test_hooks: test kernels only, lets a test make a race certain (PR_RANIX_TEST_HOOK)
 test: ISO_CMDLINE = ranix.disk.rw=all ranix.hugepages1g=1 ranix.test_hooks
