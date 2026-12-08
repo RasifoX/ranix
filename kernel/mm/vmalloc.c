@@ -73,6 +73,17 @@ void vfree(void *ptr)
     spin_unlock_irq(&vmalloc_lock, f);
 }
 
+/* Bytes vmalloc holds: /proc/meminfo VmallocUsed */
+uint64_t vmalloc_used_bytes(void)
+{
+    uint64_t n = 0;
+    uint64_t f = spin_lock_irq(&vmalloc_lock);
+    for (int i = 0; i < VMALLOC_SLOTS; i++)
+        if (vmalloc_table[i].ptr) n += (uint64_t)PAGE_SIZE << vmalloc_table[i].order;
+    spin_unlock_irq(&vmalloc_lock, f);
+    return n;
+}
+
 void *vzalloc(size_t size)
 {
     return vmalloc(size); /* vmalloc already zeroes */

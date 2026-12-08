@@ -10,6 +10,7 @@
 #include <kernel/eventfd.h>
 #include <kernel/sleep.h>
 #include <kernel/proc.h>
+#include <kernel/mm/vmalloc.h>
 #include <kernel/capabilities.h>
 #include <kernel/cmdline.h>
 #include <kernel/mm/buddy.h>
@@ -171,6 +172,18 @@ static int fill_meminfo(char *buf, size_t sz)
 	pb_str(&b, "SwapFree:       "); pb_u64kib(&b, sf);
 	pb_str(&b, "Dirty:          "); pb_u64kib(&b, bc_dirty * PAGE_SIZE);
 	pb_str(&b, "Shmem:          "); pb_u64kib(&b, shmem);
+	/* the kernel's own memory, as Linux lists it: a leak shows here first.
+	 * Slab is kmalloc's live bytes (its slab classes and large blocks alike);
+	 * none of it is counted reclaimable, as nothing gives it back on demand
+	 * by itself */
+	{
+		uint64_t slab = heap_live_bytes > 0 ? (uint64_t)heap_live_bytes : 0;
+		pb_str(&b, "Slab:           "); pb_u64kib(&b, slab);
+		pb_str(&b, "SReclaimable:   "); pb_u64kib(&b, 0);
+		pb_str(&b, "SUnreclaim:     "); pb_u64kib(&b, slab);
+		pb_str(&b, "KernelStack:    "); pb_u64kib(&b, kstack_bytes > 0 ? (uint64_t)kstack_bytes : 0);
+		pb_str(&b, "VmallocUsed:    "); pb_u64kib(&b, vmalloc_used_bytes());
+	}
 	pb_str(&b, "AnonHugePages:  "); pb_u64kib(&b, huge2m_kb() * 1024);
 	/* the 2 MB hugetlb pool (nr_hugepages), as Linux lists it: programs and
 	 * LTP's tst_hugepage read Hugepagesize and HugePages_* from here */

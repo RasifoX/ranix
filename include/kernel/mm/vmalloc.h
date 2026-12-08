@@ -8,6 +8,7 @@
 #include <uapi/types.h>
 
 void *vmalloc(size_t size);
+uint64_t vmalloc_used_bytes(void);   /* /proc/meminfo VmallocUsed */
 void *vzalloc(size_t size);
 void  vfree(void *ptr);
 

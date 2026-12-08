@@ -611,6 +611,7 @@ int  sched_running_now(void);
 extern uint64_t load_avg[3];
 void kstack_check(void);
 void kstack_free(uint8_t *ks);               /* a stack from kstack_alloc */
+extern int64_t kstack_bytes;                 /* task kernel stacks given out: /proc/meminfo KernelStack */
 /* the arch's stack memory: x86_64 a guarded window (arch/x86_64/kstack.c),
  * elsewhere 2^order pages of the direct map (kernel/optional.c) */
 uint8_t *arch_kstack_alloc(int order);

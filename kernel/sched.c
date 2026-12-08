@@ -164,17 +164,23 @@ void proc_wake_waiters(pid_t tgid)
 static int kstack_size_val  = KSTACK_SIZE;
 static int kstack_order_val = 2; /* buddy order; 2 = 4 pages = 16384 bytes */
 
+/* Bytes of task kernel stacks given out: /proc/meminfo KernelStack */
+int64_t kstack_bytes;
+
 static uint8_t *kstack_alloc(void)
 {
 	uint8_t *ks = arch_kstack_alloc(kstack_order_val);
 	if (!ks) return NULL;
+	__atomic_add_fetch(&kstack_bytes, (int64_t)PAGE_SIZE << kstack_order_val, __ATOMIC_RELAXED);
 	*(uint64_t *)ks = KSTACK_CANARY;
 	return ks;
 }
 
 void kstack_free(uint8_t *ks)
 {
-	if (ks) arch_kstack_free(ks, kstack_order_val);
+	if (!ks) return;
+	arch_kstack_free(ks, kstack_order_val);
+	__atomic_sub_fetch(&kstack_bytes, (int64_t)PAGE_SIZE << kstack_order_val, __ATOMIC_RELAXED);
 }
 
 /* The return addresses of a task that is not running, from its saved frame,
@@ -1103,6 +1109,7 @@ void sched_free_dying_kstack(void)
 
 	if (cpu->dying_kstack) {
 		arch_kstack_free(cpu->dying_kstack, cpu->dying_kstack_order);
+		__atomic_sub_fetch(&kstack_bytes, (int64_t)PAGE_SIZE << cpu->dying_kstack_order, __ATOMIC_RELAXED);
 		cpu->dying_kstack = NULL;
 	}
 }
