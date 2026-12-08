@@ -181,13 +181,28 @@ void tty_input_str(const char *s)
     while (*s) tty_input_char(*s++);
 }
 
+static spinlock_t rx_drain = SPINLOCK_INIT;
+
+int tty_rx_begin(uint64_t *flags)
+{
+    return spin_trylock_irq(&rx_drain, flags);
+}
+
+void tty_rx_end(uint64_t flags)
+{
+    spin_unlock_irq(&rx_drain, flags);
+}
+
 static void tty_poll_uart(void)
 {
     int got = 0;
+    uint64_t rf;
+    if (!tty_rx_begin(&rf)) return;
     while (uart_has_data()) {
         tty_input_char(uart_getc());
         got = 1;
     }
+    tty_rx_end(rf);
     if (got) fb_tty_flush();
 }
 

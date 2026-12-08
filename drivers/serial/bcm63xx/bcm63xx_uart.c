@@ -45,7 +45,10 @@ char uart_getc(void)
 
 void bcm63xx_uart_poll(void)
 {
+	uint64_t rf;
+	if (!tty_rx_begin(&rf)) return;   /* the holder empties the FIFO */
 	while (uart_has_data()) tty_input_char((char)(rd(UART_FIFO) & 0xff));
+	tty_rx_end(rf);
 }
 
 static int drv_write(const void *buf, size_t len)

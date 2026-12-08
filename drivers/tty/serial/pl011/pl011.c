@@ -90,9 +90,13 @@ void pl011_register(void)
 
 static void pl011_irq_handler(void)
 {
+    uint64_t rf;
     ICR = RXI | RTI;
+    if (!tty_rx_begin(&rf))           /* the holder empties the FIFO */
+        return;
     while (!(FR & RXFE))
         tty_input_char((char)DR);
+    tty_rx_end(rf);
 }
 
 void pl011_irq_init(void)

@@ -195,8 +195,12 @@ void uart16550_register(void)
 static void uart16550_irq_handler(void)
 {
 	for (int k = 0; k < 8; k++) {
-		while (inb(LSR) & LSR_RX_READY)
-			tty_input_char((char)inb(RBR));
+		uint64_t rf;
+		if (tty_rx_begin(&rf)) {          /* else the holder empties the FIFO */
+			while (inb(LSR) & LSR_RX_READY)
+				tty_input_char((char)inb(RBR));
+			tty_rx_end(rf);
+		}
 		if (tx_irq) {
 			uint64_t f = spin_lock_irq(&tx_lock);
 			tx_feed();
