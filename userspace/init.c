@@ -91,18 +91,6 @@ int main(void)
 
     mount_all();   /* process /etc/fstab */
 
-    /* start echo_server in background */
-    {
-        pid_t spid = fork();
-        if (spid == 0) {
-            setsid();
-            char *argv[] = { "/bin/echo_server", NULL };
-            char *envp[] = { NULL };
-            execve("/bin/echo_server", argv, envp);
-            _exit(1);
-        }
-    }
-
     char *envp[] = { "PATH=/bin:/mnt/usr/bin:/mnt/bin", "HOME=/root", "PWD=/", "TERM=vt100", NULL };
 
     /* if /test.sh exists, run it once and poweroff */
@@ -110,6 +98,16 @@ int main(void)
         int fd = open("/test.sh", O_RDONLY);
         if (fd >= 0) {
             close(fd);
+            /* the suite's network tests talk to echo_server: only for them, not
+             * for a person trying Ranix at its shell */
+            pid_t spid = fork();
+            if (spid == 0) {
+                setsid();
+                char *argv[] = { "/bin/echo_server", NULL };
+                char *senv[] = { NULL };
+                execve("/bin/echo_server", argv, senv);
+                _exit(1);
+            }
             pid_t pid = fork();
             if (pid == 0) {
                 setsid();
@@ -122,6 +120,22 @@ int main(void)
             if (pid > 0) wait_for(pid);
             do_poweroff();
         }
+    }
+
+    /* A person at the shell: the whole PATH (pacman, python and the Debian tools
+     * live under /usr), and a word on what to try. The suite's PATH above stays
+     * as it was: which of two programs of one name a test runs must not change. */
+    char *shell_envp[] = { "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/mnt/usr/bin:/mnt/bin",
+                           "HOME=/root", "PWD=/", "TERM=vt100",
+                           /* the image's CPython keeps its library in one zip (as the suite runs it) */
+                           "PYTHONHOME=/usr", "PYTHONPATH=/usr/lib/python312.zip", NULL };
+    {
+        static const char hello[] =
+            "\nRanix: a shell on the kernel itself, no Linux underneath.\n"
+            "  Try: uname -a | cat /proc/cpuinfo | python3 | apk.static --version | ls /opt/arch\n"
+            "  Leave: poweroff -f\n\n";
+        int c = open("/dev/console", O_WRONLY);
+        if (c >= 0) { write(c, hello, sizeof(hello) - 1); close(c); }
     }
 
     while (1) {
@@ -137,9 +151,9 @@ int main(void)
             ioctl(0, TIOCSPGRP, &mypid);
 
             char *bash_argv[] = { "/bin/bash", "--norc", "--noprofile", NULL };
-            execve("/bin/bash", bash_argv, envp);
+            execve("/bin/bash", bash_argv, shell_envp);
             char *sh_argv[] = { "/bin/sh", NULL };
-            execve("/bin/sh", sh_argv, envp);
+            execve("/bin/sh", sh_argv, shell_envp);
             _exit(127);
         }
         if (pid < 0) { sleep(1); continue; }

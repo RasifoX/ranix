@@ -1,5 +1,12 @@
 # Ranix release notes
 
+## 0.9.2 (2026-12-07)
+
+The same code as 0.9.1. Ranix is now developed under Staz Labs: the licence,
+notice and contribution files name it, and the project history was rewritten
+so that they always have (every commit keeps its date and is signed again).
+0.9.1 is withdrawn in its favour. The licensor is still RasifoX.
+
 ## 0.9.1 (2026-11-17)
 
 Replaces 0.9.0, which was withdrawn: its source tree carried a developer's
