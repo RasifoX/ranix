@@ -763,14 +763,15 @@ $(BUILD_DIR)/initramfs.cpio: $(USER_CORE_BINS) $(USER_TEST_BINS) $(BASH_CACHED) 
 	@for c in dropbear dbclient dropbearkey scp ssh; do ln -sf dropbearmulti $(BUILD_DIR)/initramfs/bin/$$c; done
 	@mkdir -p $(BUILD_DIR)/initramfs/etc/dropbear $(BUILD_DIR)/initramfs/root/.ssh
 	@if [ -z "$(DEMO)" ] && [ -f $(TEST_SCRIPT) ]; then cp $(TEST_SCRIPT) $(BUILD_DIR)/initramfs/test.sh; fi
-	@printf 'root:x:0:0:root:/root:/bin/bash\ntest:x:1000:1000:Test User:/home/test:/bin/sh\n' \
+	@# _apt: apt drops to it for downloads ("No sandbox user '_apt'" otherwise), as on Debian
+	@printf 'root:x:0:0:root:/root:/bin/bash\ntest:x:1000:1000:Test User:/home/test:/bin/sh\n_apt:x:42:65534::/nonexistent:/usr/sbin/nologin\n' \
 	    > $(BUILD_DIR)/initramfs/etc/passwd
 	@printf '/bin/sh\n/bin/bash\n' > $(BUILD_DIR)/initramfs/etc/shells
 	@rm -f $(BUILD_DIR)/initramfs/etc/shadow
 	@printf 'root:$$6$$ranixsalt$$.hGbivmRHVhZxfxORfv1MD0sy40LgabzFqZTIyXG4KhrIN/YF.rMrSGyJrMMXSi8loXADZl.uX7/8UWcfZA2q1:19900:0:99999:7:::\ntest:$$6$$testsalt1$$lXcMUCMFONojgODTdrEnx7EPsgOI/v0k3TnAx/ahXxEkWgqhD/FFSAdlwaBXL3Ofgj/mPWy5.k8RlqZTAGA1T1:19900:0:99999:7:::\n' \
 	    > $(BUILD_DIR)/initramfs/etc/shadow
 	@chmod 640 $(BUILD_DIR)/initramfs/etc/shadow
-	@printf 'root:x:0:\ntest:x:1000:\n' > $(BUILD_DIR)/initramfs/etc/group
+	@printf 'root:x:0:\ntest:x:1000:\nnogroup:x:65534:\n' > $(BUILD_DIR)/initramfs/etc/group
 	@mkdir -p $(BUILD_DIR)/initramfs/fstabtmp
 	@printf 'tmpfs /fstabtmp tmpfs defaults 0 0\nproc /proc proc defaults 0 0\n' > $(BUILD_DIR)/initramfs/etc/fstab
 	@printf 'nameserver 10.0.2.3\nsearch localdomain\noptions ndots:1 timeout:2 attempts:2\n' > $(BUILD_DIR)/initramfs/etc/resolv.conf
