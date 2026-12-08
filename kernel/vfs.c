@@ -58,6 +58,16 @@ static int dentry_max_val = DENTRY_MAX;
 
 int vfs_dentry_count(void) { return dentry_count; }
 
+/* The dentry cache's share of the heap, /proc/meminfo SReclaimable: each
+ * cached dentry with the inode it names, as Linux counts its dentry and inode
+ * slabs (a reclaimable cache whether or not an entry is in use). An estimate
+ * in that a hard link shares an inode and a negative dentry has none; what
+ * drop_caches=2 gives back is this, less the entries still held. */
+uint64_t vfs_dcache_bytes(void)
+{
+	return (uint64_t)dentry_count * (kmalloc_footprint(sizeof(vfs_dentry_t)) + kmalloc_footprint(sizeof(vfs_inode_t)));
+}
+
 /* ── extended attributes (generic per-inode key/value list) ── */
 
 typedef struct vfs_xattr {

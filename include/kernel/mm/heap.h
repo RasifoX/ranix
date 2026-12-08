@@ -12,6 +12,7 @@ void heap_trace_init(void);   /* after the command line: ranix.test_hooks or ran
 void *kmalloc(size_t size);
 void *kmalloc_buf(size_t size);   /* not zeroed: a buffer filled before it is read (paths) */
 void kfree(void *ptr);
+size_t kmalloc_footprint(size_t size);   /* heap bytes one kmalloc(size) takes (its class or pages) */
 int  kmem_is_block(const void *ptr);              /* a live block of this heap */
 int  kmem_last_free(const void *ptr, void *by[3]);  /* who freed it last (3 frames), 0: unknown */
 extern uint64_t heap_bad_frees;

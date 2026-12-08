@@ -74,6 +74,18 @@ static inline void heap_live_add(int64_t blocks, int64_t bytes)
     __atomic_add_fetch(&heap_live_bytes, bytes, __ATOMIC_RELAXED);
 }
 
+/* What kmalloc(size) takes from the heap, as heap_live_bytes counts it: its
+ * slab class's chunk, or the large block's pages. */
+size_t kmalloc_footprint(size_t size)
+{
+    size_t total = size + sizeof(heap_header_t);
+    for (int i = 0; i < NUM_CLASSES; i++)
+        if (total <= size_classes[i]) return size_classes[i];
+    size_t b = PAGE_SIZE;
+    while (b < total) b <<= 1;
+    return b;
+}
+
 static void slab_link_check(slab_node_t *chunk, uint32_t cls);   /* below, by the free ring */
 /* the lowest and highest slab page made (heap_lock): a free chunk's link must
  * fall between them before its page header is read */

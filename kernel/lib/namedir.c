@@ -25,12 +25,13 @@ static uint32_t name_hash(const char *s)
 
 void namedir_init(namedir_t *nd)
 {
-	nd->head = NULL;
+	nd->head = nd->tail = NULL;
 	nd->count = 0;
+	nd->next_pos = 0;
 	nd->hash = NULL;
 	nd->hsize = 0;
 	nd->cur = NULL;
-	nd->cur_idx = 0;
+	nd->cur_bound = 0;
 }
 
 static void hash_put(namedir_t *nd, namedir_node_t *n)
@@ -73,16 +74,27 @@ namedir_node_t *namedir_find(namedir_t *nd, const char *name)
 	return NULL;
 }
 
+/* 4 billion inserts into one directory: number the names again from 0. A
+ * listing open across this may see a name twice; nothing else changes. */
+static void renumber(namedir_t *nd)
+{
+	uint32_t p = 0;
+	for (namedir_node_t *x = nd->head; x; x = x->next) x->pos = p++;
+	nd->next_pos = p;
+	nd->cur = NULL;
+}
+
 void namedir_insert(namedir_t *nd, namedir_node_t *n, const char *name)
 {
 	n->name = name;
 	n->hval = name_hash(name);
-	n->next = nd->head;
-	if (n->next) n->next->pprev = &n->next;
-	nd->head = n;
-	n->pprev = &nd->head;
+	if (nd->next_pos == 0xffffffffu) renumber(nd);
+	n->pos = nd->next_pos++;
+	n->next = NULL;
+	n->pprev = nd->tail ? &nd->tail->next : &nd->head;
+	*n->pprev = n;
+	nd->tail = n;
 	nd->count++;
-	nd->cur = NULL;   /* every position moved by one */
 	n->hnext = NULL;
 	if (nd->count >= NAMEDIR_HASH_FROM && (!nd->hash || nd->count > nd->hsize)) {
 		uint32_t old = nd->hsize, size = old ? old * 2 : 64;
@@ -98,12 +110,14 @@ void namedir_remove(namedir_t *nd, namedir_node_t *n)
 {
 	if (!n->pprev) return;
 	hash_drop(nd, n);
+	if (nd->tail == n)   /* the node before n: pprev points at its next field */
+		nd->tail = n->pprev == &nd->head ? NULL : (namedir_node_t *)((char *)n->pprev - __builtin_offsetof(namedir_node_t, next));
+	if (nd->cur == n) nd->cur = n->next;   /* what is before it still has pos < cur_bound */
 	*n->pprev = n->next;
 	if (n->next) n->next->pprev = n->pprev;
 	n->pprev = NULL;
 	n->next = NULL;
 	nd->count--;
-	nd->cur = NULL;
 }
 
 void namedir_renamed(namedir_t *nd, namedir_node_t *n)
@@ -113,15 +127,15 @@ void namedir_renamed(namedir_t *nd, namedir_node_t *n)
 	if (nd->hash) hash_put(nd, n);
 }
 
-/* The node at idx in list order. A listing asks for 0, 1, 2...: the cursor
- * makes each step one move instead of a walk from the head. */
-namedir_node_t *namedir_at(namedir_t *nd, uint32_t idx)
+/* The first node whose pos is pos or more. A listing asks for its last answer's
+ * pos + 1 each time: the cursor makes each step one move instead of a walk from
+ * the head, removals included (the cursor steps past a node going away). */
+namedir_node_t *namedir_at(namedir_t *nd, uint32_t pos)
 {
 	namedir_node_t *n = nd->head;
-	uint32_t i = 0;
-	if (nd->cur && nd->cur_idx <= idx) { n = nd->cur; i = nd->cur_idx; }
-	for (; n && i < idx; i++) n = n->next;
-	if (n) { nd->cur = n; nd->cur_idx = idx; }
+	if (nd->cur && nd->cur_bound <= pos) n = nd->cur;
+	while (n && n->pos < pos) n = n->next;
+	if (n) { nd->cur = n; nd->cur_bound = n->pos; }
 	return n;
 }
 

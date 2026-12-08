@@ -324,6 +324,11 @@ for i in $(seq 1 200); do /bin/true & done; wait; sleep 1
 KS1=$(awk '/^KernelStack:/{print $2}' /proc/meminfo); PT1=$(awk '/^PageTables:/{print $2}' /proc/meminfo)
 check "meminfo-kstack-back"  "ok"  "$([ $((KS1 - KS0)) -lt 256 ] && echo ok || echo "$KS0 -> $KS1 kB")"
 check "meminfo-pt-back"      "ok"  "$([ $((PT1 - PT0)) -lt 256 ] && echo ok || echo "$PT0 -> $PT1 kB")"
+# SReclaimable is the dentry cache: 3000 new names raise it, removing them brings it back down
+SR0=$(awk '/^SReclaimable:/{print $2}' /proc/meminfo); mkdir -p /tmp/srec && (cd /tmp/srec && i=0; while [ $i -lt 3000 ]; do : > f$i; i=$((i+1)); done)
+SR1=$(awk '/^SReclaimable:/{print $2}' /proc/meminfo); rm -rf /tmp/srec
+SR2=$(awk '/^SReclaimable:/{print $2}' /proc/meminfo)
+check "meminfo-sreclaim"     "ok"  "$([ $((SR1 - SR0)) -ge 600 ] && [ $((SR1 - SR2)) -ge 600 ] && awk '/^Slab:/{s=$2} /^SReclaimable:/{r=$2} END{exit !(r<=s)}' /proc/meminfo && echo ok || echo "$SR0 -> $SR1 -> $SR2 kB")"
 check "c-nss"        "OK"            "$(timeout 8 /bin/test_nss 2>/dev/null)"
 check "c-statx"      "OK"            "$(timeout 8 /bin/test_statx 2>/dev/null)"
 check "c-utimensnf"   "OK" "$(timeout 8 /bin/test_utimensnf 2>&1 | tail -1)"
@@ -892,6 +897,7 @@ check "c-lockfair"        "OK"                 "$(timeout 30 /bin/test_lockfair 
 check "c-fsyncscope"      "OK"                 "$(timeout 30 /bin/test_fsyncscope /mnt2 2>&1 | tail -1)"
 check "c-truncmap"         "OK"                 "$(timeout 30 /bin/test_truncmap /mnt2 2>&1 | tail -1)"
 check "c-procleak"         "OK"                 "$(timeout 60 /bin/test_procleak 2>&1 | tail -1)"
+check "c-rmlist"           "OK"                 "$(mkdir -p /root/rmlist && timeout 120 /bin/test_rmlist /tmp /dev/shm /root/rmlist /mnt 2>&1 | tail -3 | tr '\n' ' ' | sed 's/ *$//;s/.* OK$/OK/'; rmdir /root/rmlist 2>/dev/null)"
 check "c-ext2bigdir"        "OK"                 "$(timeout 120 /bin/test_ext2bigdir /mnt2 2>&1 | tail -1)"
 check "c-tmpbigdir"         "OK"                 "$(timeout 120 /bin/test_ext2bigdir /tmp 2>&1 | tail -1)"
 check "c-linksym"         "OK"                 "$(timeout 30 /bin/test_linksym /tmp /mnt2 2>&1 | tail -1)"

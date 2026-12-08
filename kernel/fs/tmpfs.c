@@ -357,11 +357,11 @@ static int tmpfs_readdir_locked(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *ou
 		out->name[2]  = '\0';
 		return 0;
 	}
-	tmpfs_entry_t *e = TENT(namedir_at(&rd->nd, idx - 2));
+	tmpfs_entry_t *e = TENT(namedir_at(&rd->nd, idx - 2));   /* the first name at that position or after */
 	if (!e) return -1;
 	out->ino      = e->inode->ino;
 	out->mode     = e->inode->mode;
-	out->next_off = idx + 1;
+	out->next_off = e->node.pos + 3;   /* stable: removals and creates do not move it */
 	int nlen = 0; while (e->name[nlen] && nlen < 255) nlen++;
 	memcpy(out->name, e->name, nlen); out->name[nlen] = '\0';
 	return 0;

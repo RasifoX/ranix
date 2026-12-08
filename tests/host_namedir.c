@@ -3,8 +3,10 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 /* kernel/lib/namedir.c against a model: random inserts, removes, renames and
- * look-ups across the size where the hash starts, readdir order by index with
- * and without the cursor, and 20000 names found in constant time. */
+ * look-ups across the size where the hash starts, readdir by position with and
+ * without the cursor, a listing that removes (rm -r) or creates as it goes
+ * seeing every name that stayed exactly once, and 20000 names found in
+ * constant time. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,11 +44,16 @@ int main(void)
 		char other[32]; snprintf(other, sizeof other, "absent%d", op);
 		T(!namedir_find(&nd, other), "absent found");
 		T(nd.count == (uint32_t)live, "count %u, model %d", nd.count, live);
-		if (op % 5000 == 0) {   /* the list by index equals the list by links */
-			uint32_t k = 0;
-			for (namedir_node_t *n = nd.head; n; n = n->next, k++) T(namedir_at(&nd, k) == n, "at %u", k);
-			T(!namedir_at(&nd, k), "past the end");
-			T(namedir_at(&nd, 3) == (nd.count > 3 ? nd.head->next->next->next : NULL), "cursor back");
+		if (op % 5000 == 0) {   /* a listing by position equals the list by links */
+			uint32_t pos = 0;
+			for (namedir_node_t *n = nd.head; n; n = n->next) {
+				namedir_node_t *g = namedir_at(&nd, pos);
+				T(g == n, "at %u", pos);
+				if (!g) break;
+				pos = g->pos + 1;
+			}
+			T(!namedir_at(&nd, pos), "past the end");
+			T(namedir_at(&nd, 0) == nd.head, "cursor back");
 		}
 	}
 	/* scale: 20000 names, then look each up */
@@ -56,9 +63,56 @@ int main(void)
 	clock_t c0 = clock();
 	for (int i = 0; i < 20000; i++) { snprintf(b[i].name, sizeof b[i].name, "d%06d", i); namedir_insert(&big, &b[i].node, b[i].name); }
 	for (int i = 0; i < 20000; i++) { char nm[32]; snprintf(nm, sizeof nm, "d%06d", i); T(namedir_find(&big, nm) == &b[i].node, "big find %d", i); }
-	for (uint32_t i = 0; i < 20000; i++) T(namedir_at(&big, i) == &b[19999 - i].node, "big at %u", i);
+	{   /* oldest first */
+		uint32_t pos = 0;
+		for (int i = 0; i < 20000; i++) {
+			namedir_node_t *g = namedir_at(&big, pos);
+			T(g == &b[i].node, "big at %d", i);
+			if (!g) break;
+			pos = g->pos + 1;
+		}
+	}
 	double secs = (double)(clock() - c0) / CLOCKS_PER_SEC;
 	T(secs < 0.5, "20000 names took %.2f s", secs);
+	/* rm -r: read a batch of names, remove them, read on from the last
+	 * answer's pos + 1, as getdents and unlink do; nothing may be left */
+	{
+		namedir_t d;
+		namedir_init(&d);
+		static ent_t r[3000];
+		for (int i = 0; i < 3000; i++) { snprintf(r[i].name, sizeof r[i].name, "f%d", i); namedir_insert(&d, &r[i].node, r[i].name); }
+		uint32_t pos = 0;
+		for (;;) {
+			namedir_node_t *batch[64];
+			int nb = 0;
+			namedir_node_t *g;
+			while (nb < 64 && (g = namedir_at(&d, pos))) { batch[nb++] = g; pos = g->pos + 1; }
+			if (!nb) break;
+			for (int k = 0; k < nb; k++) namedir_remove(&d, batch[k]);
+		}
+		T(d.count == 0 && !d.head && !d.tail, "rm -r left %u names", d.count);
+		/* names created while a listing runs: the old ones each once */
+		static int seen[6000];
+		for (int i = 0; i < 3000; i++) namedir_insert(&d, &r[i].node, r[i].name);
+		static ent_t extra[3000];
+		pos = 0;
+		int k = 0;
+		namedir_node_t *g;
+		while ((g = namedir_at(&d, pos))) {
+			pos = g->pos + 1;
+			ent_t *x = (ent_t *)g;
+			if (x >= r && x < r + 3000) seen[x - r]++;
+			if (k < 3000) { snprintf(extra[k].name, sizeof extra[k].name, "x%d", k); namedir_insert(&d, &extra[k].node, extra[k].name); k++; }
+			if (k % 7 == 0 && k / 7 < 3000) {   /* and one of the old ones goes, ahead of the listing */
+				int v = 2999 - k / 7;
+				if (r[v].node.pprev && v > (int)(x - r)) { namedir_remove(&d, &r[v].node); seen[v] = 1; }
+			}
+		}
+		int bad = 0;
+		for (int i = 0; i < 3000; i++) if (seen[i] != 1) bad++;
+		T(!bad, "%d old names not seen exactly once while names were created", bad);
+		namedir_free(&d);
+	}
 	namedir_free(&nd);
 	namedir_free(&big);
 	if (!fails) printf("host_namedir: OK\n");

@@ -153,6 +153,12 @@ static int fill_meminfo(char *buf, size_t sz)
 	int64_t avail = (int64_t)free - (int64_t)low;
 	uint64_t keep = filecache / 2 < low ? filecache / 2 : low;
 	avail += (int64_t)(filecache - keep);
+	{	/* and the reclaimable slab, less the same reserve (si_mem_available) */
+		uint64_t rs = vfs_dcache_bytes(), hl = heap_live_bytes > 0 ? (uint64_t)heap_live_bytes : 0;
+		if (rs > hl) rs = hl;
+		uint64_t rk = rs / 2 < low ? rs / 2 : low;
+		avail += (int64_t)(rs - rk);
+	}
 	if (avail < 0) avail = 0;
 	if ((uint64_t)avail > total) avail = (int64_t)total;
 	uint64_t used = total - free;
@@ -174,13 +180,15 @@ static int fill_meminfo(char *buf, size_t sz)
 	pb_str(&b, "Shmem:          "); pb_u64kib(&b, shmem);
 	/* the kernel's own memory, as Linux lists it: a leak shows here first.
 	 * Slab is kmalloc's live bytes (its slab classes and large blocks alike);
-	 * none of it is counted reclaimable, as nothing gives it back on demand
-	 * by itself */
+	 * SReclaimable the dentry cache's part of it, which the shrinker (and
+	 * drop_caches=2) gives back */
 	{
 		uint64_t slab = heap_live_bytes > 0 ? (uint64_t)heap_live_bytes : 0;
+		uint64_t recl = vfs_dcache_bytes();
+		if (recl > slab) recl = slab;
 		pb_str(&b, "Slab:           "); pb_u64kib(&b, slab);
-		pb_str(&b, "SReclaimable:   "); pb_u64kib(&b, 0);
-		pb_str(&b, "SUnreclaim:     "); pb_u64kib(&b, slab);
+		pb_str(&b, "SReclaimable:   "); pb_u64kib(&b, recl);
+		pb_str(&b, "SUnreclaim:     "); pb_u64kib(&b, slab - recl);
 		pb_str(&b, "KernelStack:    "); pb_u64kib(&b, kstack_bytes > 0 ? (uint64_t)kstack_bytes : 0);
 		pb_str(&b, "PageTables:     "); pb_u64kib(&b, pt_pages > 0 ? (uint64_t)pt_pages * PAGE_SIZE : 0);
 		pb_str(&b, "VmallocUsed:    "); pb_u64kib(&b, vmalloc_used_bytes());

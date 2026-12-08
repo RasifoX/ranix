@@ -801,6 +801,7 @@ vfs_dentry_t *vfs_dentry_child(vfs_dentry_t *dir, const char *name);
 int        vfs_dentry_readonly(vfs_dentry_t *d);
 int           vfs_dentry_is_volatile(const vfs_dentry_t *d);
 int           vfs_dentry_count(void);
+uint64_t      vfs_dcache_bytes(void);   /* dentries + their inodes on the heap: SReclaimable */
 vfs_dentry_t *vfs_dentry_create(vfs_dentry_t *parent, const char *name, vfs_inode_t *inode);
 
 /* extended attributes — generic per-inode key/value store */
