@@ -63,6 +63,27 @@ static long sock_eof_rc(socket_t *s)
     return -e;
 }
 
+/* A socket call's iovecs as they arrive from the caller, checked once before
+ * any of them is summed or copied, as Linux's import_iovec: a length negative
+ * as the ABI's ssize_t is EINVAL, and the lengths are cut so that their sum
+ * stays within MAX_RW_COUNT (INT_MAX rounded down to a page). Every sum of
+ * iov lengths below is then at most that and cannot wrap. Before this, on
+ * 32-bit mips three iovecs of 0x60000000, 0x60000000 and 0x40000010 bytes
+ * (each passing access_ok under the 2 GB user limit) summed to 0x10:
+ * sendmsg_gather allocated 16 bytes and copied the first iovec into them. */
+#define MAX_RW_COUNT ((size_t)0x7FFFF000)
+static long sock_iov_import(k_iovec *iov, uint64_t niov)
+{
+    size_t total = 0;
+    for (uint64_t i = 0; i < niov; i++) {
+        size_t len = (size_t)iov[i].len;
+        if (len > ((size_t)-1 >> 1)) return -EINVAL;
+        if (len > MAX_RW_COUNT - total) { len = MAX_RW_COUNT - total; iov[i].len = len; }
+        total += len;
+    }
+    return 0;
+}
+
 /* One netlink datagram: the whole iovec is one request, never one per iovec. */
 static long nl_sendv(socket_t *s, const k_iovec *iov, uint64_t niov,
                      const void *uaddr, uint32_t addrlen)
@@ -2443,6 +2464,7 @@ static long sendmsg_impl(int fd, const void *umsg, int flags)
     }
     k_iovec iov[64];
     if (copy_from_user(iov, m.msg_iov, (size_t)m.msg_iovlen * sizeof(k_iovec)) != 0) return -EFAULT;
+    { long bad = sock_iov_import(iov, m.msg_iovlen); if (bad) return bad; }
     /* before any path below: the netlink one copies through the kernel-or-user
      * fop helpers, which would read a kernel address as kernel memory */
     for (uint64_t i = 0; i < m.msg_iovlen; i++)
@@ -2710,6 +2732,7 @@ static long sys_recvmsg(int fd, void *umsg, int flags)
     k_iovec iov[64];
     if (m.msg_iovlen &&
         copy_from_user(iov, m.msg_iov, (size_t)m.msg_iovlen * sizeof(k_iovec)) != 0) return -EFAULT;
+    { long bad = sock_iov_import(iov, m.msg_iovlen); if (bad) return bad; }
     /* netlink_recv writes through the kernel-or-user fop helper: a kernel address
      * here would be a write into the kernel */
     for (uint64_t i = 0; i < m.msg_iovlen; i++)
