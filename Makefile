@@ -768,7 +768,10 @@ $(BUILD_DIR)/initramfs.cpio: $(USER_CORE_BINS) $(USER_TEST_BINS) $(BASH_CACHED) 
 	    > $(BUILD_DIR)/initramfs/etc/passwd
 	@printf '/bin/sh\n/bin/bash\n' > $(BUILD_DIR)/initramfs/etc/shells
 	@rm -f $(BUILD_DIR)/initramfs/etc/shadow
-	@printf 'root:$$6$$ranixsalt$$.hGbivmRHVhZxfxORfv1MD0sy40LgabzFqZTIyXG4KhrIN/YF.rMrSGyJrMMXSi8loXADZl.uX7/8UWcfZA2q1:19900:0:99999:7:::\ntest:$$6$$testsalt1$$lXcMUCMFONojgODTdrEnx7EPsgOI/v0k3TnAx/ahXxEkWgqhD/FFSAdlwaBXL3Ofgj/mPWy5.k8RlqZTAGA1T1:19900:0:99999:7:::\n' \
+	@# the suite logs in with these known passwords (c-login, su); a DEMO image someone
+	@# downloads has both accounts locked, its shell is root already
+	@if [ -n "$(DEMO)" ]; then printf 'root:!:19900:0:99999:7:::\ntest:!:19900:0:99999:7:::\n'; \
+	else printf 'root:$$6$$ranixsalt$$.hGbivmRHVhZxfxORfv1MD0sy40LgabzFqZTIyXG4KhrIN/YF.rMrSGyJrMMXSi8loXADZl.uX7/8UWcfZA2q1:19900:0:99999:7:::\ntest:$$6$$testsalt1$$lXcMUCMFONojgODTdrEnx7EPsgOI/v0k3TnAx/ahXxEkWgqhD/FFSAdlwaBXL3Ofgj/mPWy5.k8RlqZTAGA1T1:19900:0:99999:7:::\n'; fi \
 	    > $(BUILD_DIR)/initramfs/etc/shadow
 	@chmod 640 $(BUILD_DIR)/initramfs/etc/shadow
 	@printf 'root:x:0:\ntest:x:1000:\nnogroup:x:65534:\n' > $(BUILD_DIR)/initramfs/etc/group
