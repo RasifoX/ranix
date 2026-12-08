@@ -24,6 +24,7 @@
 #include <kernel/hal.h>
 #include <kernel/pci.h>
 #include <kernel/proc.h>
+#include <kernel/capabilities.h>
 #include "drm_priv.h"
 #include "i915/ranix_gt.h"
 
@@ -281,7 +282,6 @@ static int gen(int node, char *o)
  * offline decoding with ACPICA's tools. Diagnostic only; nothing is evaluated. */
 #ifdef __x86_64__
 #include <asm/mmu.h>
-#include <kernel/capabilities.h>
 uint64_t mb2_get_rsdp(void);
 static int acpi_table_list(uint64_t *pa, uint32_t *ln, int max)
 {

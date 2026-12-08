@@ -32,6 +32,7 @@
 #include <kernel/tick.h>
 #include <kernel/hal.h>
 #include <kernel/proc.h>
+#include <kernel/capabilities.h>
 
 #define T_STEP_C   78
 #define T_EMERG_C  92
@@ -70,7 +71,6 @@ static struct {
 
 #ifdef __x86_64__
 #include <asm/cpuid.h>
-#include <kernel/capabilities.h>
 static uint64_t rdmsr_(uint32_t m)
 {
 	uint32_t lo, hi;
