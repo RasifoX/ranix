@@ -227,6 +227,7 @@ typedef struct process {
 	int             ngroups;
 	int             dumpable;  /* 1 dumpable (default), 0 not, 2 "as root" (suid_dumpable 2) */
 	int             no_new_privs; /* prctl(PR_SET_NO_NEW_PRIVS): sticky, inherited */
+	struct ll_layer *landlock;    /* Landlock domain, newest layer first; shared with fork's children */
 	uint8_t         mdwe;              /* PR_SET_MDWE: refuse W+X mappings; inherited, irreversible */
 	int             pdeathsig;    /* prctl(PR_SET_PDEATHSIG): signal on parent death */
 	uint8_t         exit_signal;  /* sent to the parent at exit: 0 SIGCHLD, EXIT_SIG_NONE none, else the clone's choice */

@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/landlock.h>
 #include <kernel/kexec.h>
 #include <kernel/pathbuf.h>
 #include <kernel/syscall.h>
@@ -1127,6 +1128,9 @@ static int syscall_process(arch_context_t *ctx, long n, const long *a, long *ret
 	case SYS_ARCH_TGKILL:     *ret = sys_tgkill((pid_t)a[0], (pid_t)a[1], (int)a[2]); break;
 	case SYS_ARCH_RT_SIGQUEUEINFO:   *ret = sys_rt_sigqueueinfo((pid_t)a[0], (int)a[1], (const void*)a[2]); break;
 	case SYS_ARCH_RT_TGSIGQUEUEINFO: *ret = sys_rt_tgsigqueueinfo((pid_t)a[0], (pid_t)a[1], (int)a[2], (const void*)a[3]); break;
+	case SYS_ARCH_LANDLOCK_CREATE_RULESET: *ret = sys_landlock(0, a[0], a[1], a[2], 0); break;
+	case SYS_ARCH_LANDLOCK_ADD_RULE:       *ret = sys_landlock(1, a[0], a[1], a[2], a[3]); break;
+	case SYS_ARCH_LANDLOCK_RESTRICT_SELF:  *ret = sys_landlock(2, a[0], a[1], 0, 0); break;
 	case SYS_ARCH_FUTEX_WAITV: *ret = sys_futex_waitv((const struct futex_waitv_u *)a[0], (unsigned)a[1], (unsigned)a[2], (const linux_timespec_t *)a[3], (int)a[4]); break;
 	case SYS_ARCH_FUTEX:      *ret = sys_futex((uint32_t*)a[0], (int)a[1], (uint32_t)a[2], (linux_timespec_t*)a[3], (uint32_t*)a[4], (uint32_t)a[5]); break;
 	case SYS_ARCH_SCHED_YIELD: *ret = sys_sched_yield(); break;

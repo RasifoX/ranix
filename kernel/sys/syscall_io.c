@@ -1204,7 +1204,14 @@ static int reopen_check(vfs_file_t *of, int flags)
 	if (writes && (of->mnt_flags & MS_RDONLY)) return -EROFS;
 	if (writes && vfs_inode_write_busy(of->inode)) return -ETXTBSY;   /* swap's blocks, a running image */
 	int r = vfs_may_open(of->inode, (flags & O_TRUNC) && want == O_RDONLY ? O_RDWR : want);
-	return r ? r : vfs_open_iflags_refused(of->inode, flags);
+	if (!r) r = vfs_open_iflags_refused(of->inode, flags);
+	if (!r) {   /* Landlock: the rights the open asks, on the file's own path */
+		uint64_t ll = (want != O_WRONLY ? LANDLOCK_ACCESS_FS_READ_FILE : 0) |
+		              (want != O_RDONLY ? LANDLOCK_ACCESS_FS_WRITE_FILE : 0) |
+		              ((flags & O_TRUNC) ? LANDLOCK_ACCESS_FS_TRUNCATE : 0);
+		r = vfs_ll_check_file(of, ll);
+	}
+	return r;
 }
 
 /* /proc/self/fd/N opens the file itself, not a path to it: a memfd has none, an

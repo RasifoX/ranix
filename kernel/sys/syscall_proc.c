@@ -2329,6 +2329,9 @@ static long exec_load_interp(process_t *p, vm_space_t *new_vm, const elf_info_t 
 	vfs_stat_t ist = {0};
 	int ifd = (vfs_stat(ipath, &ist) != 0 || ist.size == 0) ? -1 : vfs_open_exec(ipath);   /* PT_INTERP: open_exec too */
 	if (iabs) kfree(iabs);
+	/* a refused interpreter is the refusal (Landlock without EXECUTE on the
+	 * loader, a 0644 loader), as Linux's open_exec of it: EACCES, not ENOEXEC */
+	if (ifd == -EACCES || ifd == -EPERM) return ifd;
 	if (ifd < 0) return -ENOEXEC;
 
 	elf_info_t ii = {0};

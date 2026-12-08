@@ -223,6 +223,9 @@ void mips_syscall_ret(arch_context_t *ctx, long v);
 #define SYS_ARCH_SENDFILE                   4237
 #define SYS_ARCH_FUTEX                      4422   /* futex_time64: 64-bit time, as the kernel's structs */
 #define SYS_ARCH_FUTEX_WAITV                4449
+#define SYS_ARCH_LANDLOCK_CREATE_RULESET 4444
+#define SYS_ARCH_LANDLOCK_ADD_RULE       4445
+#define SYS_ARCH_LANDLOCK_RESTRICT_SELF  4446
 #define SYS_ARCH_SCHED_SETAFFINITY          4239
 #define SYS_ARCH_SCHED_GETAFFINITY          4240
 #define SYS_ARCH_EXIT_GROUP                 4246

@@ -643,6 +643,8 @@ int proc_group_set_semundo(process_t *p, struct sem_undo_list *l)
 
 static void fork_undo(process_t *child)
 {
+	landlock_put(child->landlock);   /* copy_creds took a reference */
+	child->landlock = NULL;
 	fs_put(child->fs);
 	cpu_affinity_free(child);
 	proc_cmdline_free(child);
@@ -939,6 +941,8 @@ void copy_creds(process_t *child, const process_t *parent)
 	child->cap_bset_dropped = parent->cap_bset_dropped;
 	child->keepcaps        = parent->keepcaps;
 	child->no_new_privs = parent->no_new_privs;   /* sticky */
+	child->landlock = parent->landlock;           /* a domain only ever narrows */
+	landlock_get(child->landlock);
 	arch_task_fork(child, parent);                /* x86_64: the ioperm bitmap, shared */
 	child->mdwe         = parent->mdwe;           /* irreversible */
 	child->dumpable     = parent->dumpable;
@@ -1023,6 +1027,8 @@ static pid_t thread_publish(process_t *child, process_t *parent, int as_process,
 /* Release what a half-made thread holds (not the PCB). */
 static void thread_undo(process_t *child)
 {
+	landlock_put(child->landlock);   /* copy_creds took a reference */
+	child->landlock = NULL;
 	fs_put(child->fs);
 	cpu_affinity_free(child);
 	proc_cmdline_free(child);
@@ -1506,6 +1512,8 @@ static void exit_user_state(process_t *p)
 	p->robust_list = NULL;
 	seccomp_put(p->seccomp_filter);
 	p->seccomp_filter = NULL;
+	landlock_put(p->landlock);
+	p->landlock = NULL;
 }
 
 /* Controlling-terminal hangup: when a session leader exits, SIGHUP+SIGCONT

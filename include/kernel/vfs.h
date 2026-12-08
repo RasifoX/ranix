@@ -17,6 +17,7 @@
 #define S_IFBLK  0x6000
 #define S_IFIFO  0x1000
 #define S_IFLNK  0xA000
+#define S_IFSOCK 0xC000
 #define S_ISUID  04000
 #define S_ISGID  02000
 #define S_ISVTX  01000
@@ -27,6 +28,7 @@
 #define S_ISBLK(m)  (((m) & 0xF000) == S_IFBLK)
 #define S_ISFIFO(m) (((m) & 0xF000) == S_IFIFO)
 #define S_ISLNK(m)  (((m) & 0xF000) == S_IFLNK)
+#define S_ISSOCK(m) (((m) & 0xF000) == S_IFSOCK)
 
 /* open(2) flags: the arch's ABI values (asm/fcntl.h) where they differ from
  * the generic ones below (Linux asm-generic/fcntl.h) */
@@ -428,6 +430,7 @@ typedef struct vfs_file {
     uint8_t      lease;      /* F_SETLEASE: its type + 1, 0 none */
     uint8_t      lease_to;   /* being broken: the type + 1 it must come down to, 0 not */
     uint8_t      write_counted; /* counted in its inode's write_refs */
+    uint8_t      ll_notrunc;    /* Landlock: opened without TRUNCATE, so ftruncate is refused */
     uint8_t      path_held;     /* O_PATH, counted by its filesystem's path_hold */
     uint8_t      mnt_writer;    /* counted in its mount's writers */
     uint64_t     lease_deadline; /* mono ns: the break is forced then (lease-break-time) */
@@ -608,7 +611,10 @@ int        vfs_dir_dead(const vfs_inode_t *dir);   /* its name is gone (rmdir): 
 struct process;
 void       vfs_walk_done(struct process *p);
 void       vfs_volatile_release(struct process *p);
-void       vfs_task_exit(struct process *p);        /* both, as a task ends */   /* syscall/task exit: the walks' unopened volatile inodes go */
+void       vfs_task_exit(struct process *p);
+int        vfs_ll_check_file(vfs_file_t *f, uint64_t want);   /* Landlock on an open file, by its path */
+int        vfs_ll_check_dentry(vfs_dentry_t *d, uint64_t want);
+int        vfs_mkreg(const char *path, mode_t mode);   /* mknod(S_IFREG): made, not opened */        /* both, as a task ends */   /* syscall/task exit: the walks' unopened volatile inodes go */
 void       fifo_free_inode(vfs_inode_t *in);
 int        vfs_may_write(vfs_inode_t *in);   /* 0, or -13: DAC for the current task */
 int        vfs_may_open(vfs_inode_t *in, int acc);

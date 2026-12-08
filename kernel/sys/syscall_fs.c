@@ -450,6 +450,7 @@ static long sys_truncate(const char *path, off_t len)
 	vfs_inode_t *in = de->inode;
 	if (S_ISDIR(in->mode)) return -EISDIR;
 	r = vfs_may_write(in);
+	if (!r) r = vfs_ll_check_dentry(de, LANDLOCK_ACCESS_FS_TRUNCATE);
 	if (r) return r;
 	if (IS_APPEND(in)) return -EPERM;   /* Linux do_sys_truncate (immutable: vfs_may_write) */
 	if (vfs_inode_write_busy(in)) return -ETXTBSY;   /* swap's blocks, a running image */
@@ -471,6 +472,7 @@ static long sys_ftruncate(int fd, off_t len)
 	vfs_file_t *f = fget(p->fds, fd);   /* pinned: a truncate can block on the disk */
 	if (!f) return -EBADF;
 	vfs_inode_t *in = f->inode;
+	if (f->ll_notrunc) { fput(f); return -EACCES; }   /* Landlock: opened without TRUNCATE */
 	int busy = vfs_inode_write_busy(in);
 	long r = busy ? -ETXTBSY : -22;
 	if (!busy && (f->flags & 3) != O_RDONLY && S_ISREG(in->mode) && (IS_IMMUTABLE(in) || IS_APPEND(in))) {
@@ -1030,6 +1032,7 @@ static long sys_pivot_root(const char *new_root, const char *put_old)
 {
 	process_t *p = task_current();
 	if (!capable_own_ns(p, CAP_SYS_ADMIN)) return -EPERM;   /* Linux: CAP_SYS_ADMIN, not uid 0 */
+	if (p->landlock) return -EPERM;   /* Landlock: as mount */
 	char *knew = kmalloc(PATH_MAX);
 	if (!knew) return -ENOMEM;
 	char *kold = kmalloc(PATH_MAX);

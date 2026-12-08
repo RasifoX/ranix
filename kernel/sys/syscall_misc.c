@@ -982,12 +982,7 @@ static long do_mknod(const char *kp, mode_t mode, uint64_t dev)
 	if (type == 0x2000 /* S_IFCHR */ || type == 0x6000 /* S_IFBLK */)
 		return vfs_mknod(kp, (mode_t)type | perm, (dev_t)dev);
 	if (type == 0xC000 /* S_IFSOCK */) return vfs_mknod(kp, (mode_t)type | perm, 0);
-	if (type == 0 || type == 0x8000 /* S_IFREG */) {
-		int fd = vfs_open(kp, O_CREAT | O_WRONLY, mode & 0777);
-		if (fd < 0) return fd;
-		vfs_close(fd);
-		return 0;
-	}
+	if (type == 0 || type == 0x8000 /* S_IFREG */) return vfs_mkreg(kp, mode & 07777);
 	return -EINVAL; /* not a node type */
 }
 
@@ -1174,6 +1169,9 @@ static long sys_mount(const char *source, const char *target, const char *fstype
                       unsigned long flags, const void *data)
 {
 	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
+	/* Landlock: a confined task changes no mount (one over an allowed path
+	 * would bring any tree there), as Linux's hook_sb_mount */
+	if (task_current()->landlock) return -EPERM;
 	char *buf = kmalloc(2 * PATH_MAX);
 	if (!buf) return -ENOMEM;
 	long r = sys_mount_in(source, target, fstype, flags, data, buf, buf + PATH_MAX);
@@ -1195,6 +1193,7 @@ static long sys_umount2(const char *target, int flags)
 	 * MNT_FORCE asks filesystems that can abort pending I/O, none here does */
 	if (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW)) return -EINVAL;
 	if ((flags & MNT_EXPIRE) && (flags & (MNT_FORCE | MNT_DETACH))) return -EINVAL;
+	if (task_current()->landlock) return -EPERM;   /* Landlock: as mount */
 	PATHBUF(kpath);
 	if (!kpath) return -ENOMEM;
 	int r = resolve_path(kpath, AT_FDCWD, target);

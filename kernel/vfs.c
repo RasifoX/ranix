@@ -10,6 +10,7 @@
 #include <kernel/cmdline.h>
 #include <kernel/mm/buddy.h>
 #include <kernel/mm/heap.h>
+#include <kernel/landlock.h>
 #include <kernel/sync.h>
 #include <kernel/lib/string.h>
 #include <kernel/kprintf.h>
@@ -585,6 +586,15 @@ static void walk_fail(int err)
 void vfs_walk_refuse(int err)
 {
 	walk_fail(err);
+}
+
+/* A new name longer than NAME_MAX: ENAMETOOLONG, as Linux, before any other
+ * check. The walk refuses such a name on the way (walk_fail), but the calls
+ * below make the last name themselves from the parent: a 4 KB name went to
+ * ramfs as a file (test_uaccess longpath). */
+static int new_name_too_long(const char *fname)
+{
+	return strlen(fname) > 255;
 }
 
 /* A name is made, found or removed only in a directory. A filesystem's
@@ -1275,6 +1285,114 @@ static uint32_t dentry_sdev(vfs_dentry_t *d)
 			if (m->root == d) { found = 1; dev = m->sdev; break; }
 	spin_unlock_irq(&vfs_lock, f);
 	return dev;
+}
+
+/* Landlock: d and every directory above it, each as (st_dev, inode number),
+ * up to the namespace's root, from a filesystem's root on at the mountpoint it
+ * covers (the mountpoint counts too: a rule may be on it). A dentry's st_dev
+ * is its mount's, known once the walk reaches that mount's root. */
+#define LL_LINEAGE_MAX 64   /* deeper than this finds no rule above: refused, the safe side */
+static int dentry_lineage(vfs_dentry_t *d, vfs_objid_t *out, int max)
+{
+	mnt_namespace_t *ns = current_mnt_ns();
+	int n = 0, from = 0;
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	for (vfs_dentry_t *c = d; c && n < max;) {
+		out[n].ino = c->inode ? c->inode->ino : 0;
+		out[n].sdev = 0;
+		n++;
+		vfs_mount_t *m = NULL;
+		for (vfs_mount_t *x = ns->mounts; x; x = x->next)
+			if (x->root == c) { m = x; break; }
+		if (m) {
+			for (int i = from; i < n; i++) out[i].sdev = m->sdev;
+			from = n;
+			if (!m->mountpoint || m->mountpoint == c) break;   /* the namespace's root */
+			c = m->mountpoint;
+			continue;
+		}
+		if (!c->parent || c->parent == c) break;
+		c = c->parent;
+	}
+	spin_unlock_irq(&vfs_lock, f);
+	return n;
+}
+
+/* 0, or -EACCES when the task's Landlock domain refuses want on d */
+static __attribute__((noinline)) int ll_check(vfs_dentry_t *d, uint64_t want)
+{
+	process_t *p = task_current();
+	if (!p || !p->landlock || !d) return 0;
+	vfs_objid_t lin[LL_LINEAGE_MAX];
+	int n = dentry_lineage(d, lin, LL_LINEAGE_MAX);
+	return landlock_denied(p->landlock, lin, n, want) ? -EACCES : 0;
+}
+
+/* The Landlock rights an open asks for: EXECUTE for exec, READ_DIR for a
+ * directory, READ_FILE and WRITE_FILE by the access mode, TRUNCATE for O_TRUNC
+ * of a file that was there (a new one is not truncated) */
+static uint64_t ll_open_rights(vfs_inode_t *in, int flags, int existed)
+{
+	int acc = flags & 3;
+	if (flags & O_KEXEC) return LANDLOCK_ACCESS_FS_EXECUTE;
+	if (S_ISDIR(in->mode)) return LANDLOCK_ACCESS_FS_READ_DIR;
+	uint64_t r = 0;
+	if (acc == 0 || acc == 2) r |= LANDLOCK_ACCESS_FS_READ_FILE;
+	if (acc == 1 || acc == 2) r |= LANDLOCK_ACCESS_FS_WRITE_FILE;
+	if ((flags & O_TRUNC) && existed && S_ISREG(in->mode)) r |= LANDLOCK_ACCESS_FS_TRUNCATE;
+	return r;
+}
+
+/* Landlock on a dentry a caller outside vfs.c resolved (truncate) */
+int vfs_ll_check_dentry(vfs_dentry_t *d, uint64_t want)
+{
+	return ll_check(d, want);
+}
+
+/* An open file and Landlock, where no walk came by (/proc/self/fd reopen,
+ * ftruncate): the file's own path must still name that file, and the rights
+ * are checked there; a file whose path no longer leads to it is refused under
+ * a domain (the safe side: Linux checks the name the file still has). */
+int vfs_ll_check_file(vfs_file_t *f, uint64_t want)
+{
+	process_t *p = task_current();
+	if (!p || !p->landlock || !want) return 0;
+	if (!f || !f->inode || f->path[0] != '/') return -EACCES;
+	vfs_dentry_t *d = vfs_dentry_resolve(f->path);
+	if (!d || d->inode != f->inode) {
+		if (!d || !d->inode || d->inode->ino != f->inode->ino || dentry_sdev(d) != f->sdev) return -EACCES;
+	}
+	return ll_check(d, want);
+}
+
+/* a file moved or linked from directory from into to: 0, or -EXDEV (Landlock REFER) */
+static __attribute__((noinline)) int ll_refer(vfs_dentry_t *from, vfs_dentry_t *to)
+{
+	process_t *p = task_current();
+	if (!p || !p->landlock || !from || !to || from == to) return 0;
+	vfs_objid_t a[LL_LINEAGE_MAX / 2], b[LL_LINEAGE_MAX / 2];
+	int na = dentry_lineage(from, a, LL_LINEAGE_MAX / 2), nb = dentry_lineage(to, b, LL_LINEAGE_MAX / 2);
+	return landlock_refer_denied(p->landlock, a, na, b, nb);
+}
+
+/* the REMOVE_* right for a file of this type */
+static uint64_t ll_remove_right(mode_t mode)
+{
+	return S_ISDIR(mode) ? LANDLOCK_ACCESS_FS_REMOVE_DIR : LANDLOCK_ACCESS_FS_REMOVE_FILE;
+}
+
+/* the MAKE_* right for a new file of this type */
+static uint64_t ll_make_right(mode_t mode)
+{
+	switch (mode & 0xF000) {
+	case S_IFDIR:  return LANDLOCK_ACCESS_FS_MAKE_DIR;
+	case S_IFLNK:  return LANDLOCK_ACCESS_FS_MAKE_SYM;
+	case S_IFIFO:  return LANDLOCK_ACCESS_FS_MAKE_FIFO;
+	case S_IFSOCK: return LANDLOCK_ACCESS_FS_MAKE_SOCK;
+	case S_IFCHR:  return LANDLOCK_ACCESS_FS_MAKE_CHAR;
+	case S_IFBLK:  return LANDLOCK_ACCESS_FS_MAKE_BLOCK;
+	default:       return LANDLOCK_ACCESS_FS_MAKE_REG;
+	}
 }
 
 uint32_t vfs_path_sdev(const char *path)
@@ -3590,6 +3708,7 @@ static int open_create(const char *path, uid_t uid, gid_t gid, mode_t umask, mod
 	if (vfs_dentry_readonly(parent)) { kfree(dir_path); return -EROFS; } /* EROFS */
 
 	int pr = vfs_check_perm(parent->inode, MAY_WRITE | MAY_EXEC, uid, gid);
+	if (!pr) pr = ll_check(parent, LANDLOCK_ACCESS_FS_MAKE_REG);
 	if (pr) { kfree(dir_path); return pr; }
 
 	mode_t cmode = prepare_mode(parent->inode, mode, umask);
@@ -3669,6 +3788,7 @@ static int open_tmpfile(vfs_dentry_t *d, uid_t uid, gid_t gid, mode_t umask, mod
 	if (!S_ISDIR(dir->mode)) return -ENOTDIR;
 	if (vfs_dentry_readonly(d)) return -EROFS;
 	int pr = vfs_check_perm(dir, MAY_WRITE | MAY_EXEC, uid, gid);
+	if (!pr) pr = ll_check(d, LANDLOCK_ACCESS_FS_MAKE_REG);   /* a file with no name yet is still made here */
 	if (pr) return pr;
 	if (dir_dead(dir)) return -ENOENT;
 	if (!dir->iops || !dir->iops->tmpfile) return -EOPNOTSUPP;
@@ -3761,6 +3881,7 @@ static int vfs_open_fds_rp(fd_table_t *fds, uid_t uid, gid_t gid, mode_t umask,
 	vfs_inode_t  *held = NULL;   /* create_open's hold on a file this call made */
 	walk_mnts_t ms;
 	int raced = 0;
+	int existed = 0, ll_notrunc = 0;   /* Landlock: the file was there; ftruncate refused later */
 	/* O_PATH names a file and opens nothing: the other flags do not apply */
 	int opath = (flags & O_PATH) != 0;
 	int tmpfile = (flags & O_TMPFILE_FLAG) != 0;   /* the path names the directory */
@@ -3788,6 +3909,15 @@ again:;
 		}
 	}
 	if (tmpfile) {
+		/* Landlock: the nameless file is opened beneath d, by its access mode
+		 * (MAKE_REG is open_tmpfile's own check) */
+		if (task_current() && task_current()->landlock && d) {
+			uint64_t want = ((flags & 3) != O_WRONLY ? LANDLOCK_ACCESS_FS_READ_FILE : 0) |
+			                ((flags & 3) != O_RDONLY ? LANDLOCK_ACCESS_FS_WRITE_FILE : 0);
+			int lr = ll_check(d, want);
+			if (lr) return lr;
+			ll_notrunc = ll_check(d, LANDLOCK_ACCESS_FS_TRUNCATE) != 0;
+		}
 		int tr = open_tmpfile(d, uid, gid, umask, mode, &flags, &inode);
 		if (tr) return tr;
 		goto make_file;
@@ -3841,13 +3971,25 @@ again:;
 		int pr = vfs_check_perm(inode, accmode, uid, gid);
 		if (!pr) pr = vfs_open_iflags_refused(inode, flags);
 		if (pr) return pr;
+		existed = 1;
 	}
 checked:
+	/* Landlock, on the file the walk (or the create) ended at; O_PATH asks for no access */
+	if (!opath && task_current() && task_current()->landlock) {
+		int lr = ll_check(d, ll_open_rights(inode, flags, existed));
+		if (lr) { create_unhold(held); return lr; }
+		/* ftruncate later is allowed only if this open could truncate (Linux ABI 3) */
+		ll_notrunc = S_ISREG(inode->mode) && ll_check(d, LANDLOCK_ACCESS_FS_TRUNCATE) != 0;
+	}
 
 	{ int rf = open_refused(inode, flags, mflags, opath); if (rf) { create_unhold(held); return rf; } }
 make_file:;
 	int ir = open_install(fds, d, inode, flags, mflags, opath, tmpfile, path, rp, &ms);
 	create_unhold(held);   /* installed, the file holds it now; failed, it goes (orphaned: freed) */
+	if (ir >= 0 && ll_notrunc) {
+		vfs_file_t *nf = fd_get(fds, ir);
+		if (nf) nf->ll_notrunc = 1;
+	}
 	return ir;
 }
 
@@ -4453,6 +4595,7 @@ int vfs_mkdir(const char *path, mode_t mode)
 	const char *dname;
 	char *dir_path = vfs_parent_alloc(path, &dname);
 	if (!dir_path) return -ENOMEM;
+	if (new_name_too_long(dname)) { kfree(dir_path); return -ENAMETOOLONG; }
 
 	vfs_dentry_t *parent = vfs_dentry_resolve(dir_path);
 	if (!parent || !parent->inode || !parent->inode->iops) { kfree(dir_path); return -ENOENT; }   /* mkdirp callers go by ENOENT */
@@ -4461,6 +4604,7 @@ int vfs_mkdir(const char *path, mode_t mode)
 
 	process_t *p = task_current();
 	int pr = may_change(parent->inode);
+	if (!pr) pr = ll_check(parent, LANDLOCK_ACCESS_FS_MAKE_DIR);
 	if (pr) { kfree(dir_path); return pr; }
 	if (!parent->inode->iops->mkdir) { kfree(dir_path); return -1; }   /* EPERM, as Linux */
 
@@ -4486,6 +4630,7 @@ int vfs_mkfifo(const char *path, mode_t mode)
 	const char *fname;
 	char *dir_path = vfs_parent_alloc(path, &fname);
 	if (!dir_path) return -ENOMEM;
+	if (new_name_too_long(fname)) { kfree(dir_path); return -ENAMETOOLONG; }
 
 	vfs_dentry_t *parent = vfs_dentry_resolve(dir_path);
 	if (!parent || !parent->inode || !parent->inode->iops) { kfree(dir_path); return -ENOENT; }
@@ -4494,6 +4639,7 @@ int vfs_mkfifo(const char *path, mode_t mode)
 	if (!parent->inode->iops->mknod) { kfree(dir_path); return -1; } /* fs doesn't support mknod */
 	process_t *p = task_current();
 	int pr = may_change(parent->inode);
+	if (!pr) pr = ll_check(parent, LANDLOCK_ACCESS_FS_MAKE_FIFO);
 	if (pr) { kfree(dir_path); return pr; }
 
 	mode_t cmode = (prepare_mode(parent->inode, mode & 07777, fs_umask_of((struct process *)p)) & 07777) | S_IFIFO;
@@ -4502,6 +4648,43 @@ int vfs_mkfifo(const char *path, mode_t mode)
 	if (r != 0) { kfree(dir_path); return r; }
 	vfs_inode_t *in = parent->inode->iops->lookup(parent->inode, fname);
 	dentry_adopt(parent, fname, in, seq);
+	kfree(dir_path);
+	return 0;
+}
+
+/* mknod(S_IFREG): a regular file made and not opened, as Linux's vfs_create
+ * from mknod. It went through open(O_CREAT | O_WRONLY): an existing name was
+ * no error (Linux: EEXIST), and under Landlock the open asked for WRITE_FILE,
+ * which a sandbox granted MAKE_REG alone does not have (LTP landlock04). */
+int vfs_mkreg(const char *path, mode_t mode)
+{
+	if (vfs_dentry_resolve(path)) return -EEXIST;
+	if (vfs_path_mnt_flags(path) & MS_RDONLY) return -EROFS;
+	const char *fname;
+	char *dir_path = vfs_parent_alloc(path, &fname);
+	if (!dir_path) return -ENOMEM;
+	if (new_name_too_long(fname)) { kfree(dir_path); return -ENAMETOOLONG; }
+	vfs_dentry_t *parent = vfs_dentry_resolve(dir_path);
+	if (!parent || !parent->inode || !parent->inode->iops) { kfree(dir_path); return -ENOENT; }
+	if (not_dir(parent)) { kfree(dir_path); return -ENOTDIR; }
+	if (vfs_dentry_readonly(parent)) { kfree(dir_path); return -EROFS; }
+	const vfs_iops_t *dio = parent->inode->iops;
+	if (!dio->create && !(dio->create_open && dio->create_release)) { kfree(dir_path); return -EACCES; }   /* /proc and the like */
+	process_t *p = task_current();
+	int pr = may_change(parent->inode);
+	if (!pr) pr = ll_check(parent, LANDLOCK_ACCESS_FS_MAKE_REG);
+	if (pr) { kfree(dir_path); return pr; }
+	mode_t cmode = prepare_mode(parent->inode, mode & 07777, fs_umask_of((struct process *)p));
+	uint32_t seq = names_seq_now();
+	vfs_inode_t *held = NULL;
+	int r = dir_dead(parent->inode) ? -ENOENT
+	      : dio->create_open && dio->create_release ? dio->create_open(parent->inode, fname, cmode, &held)
+	      : dio->create(parent->inode, fname, cmode);
+	if (r != 0) { kfree(dir_path); return r < -1 ? r : -EIO; }
+	vfs_inode_t *in = parent->inode->iops->lookup(parent->inode, fname);
+	dentry_adopt(parent, fname, in, seq);
+	if (held) create_unhold(held);
+	if (vfs_inotify_hook) vfs_inotify_hook(dir_path, 0x00000100 /*IN_CREATE*/, fname);
 	kfree(dir_path);
 	return 0;
 }
@@ -4517,6 +4700,7 @@ int vfs_mknod(const char *path, mode_t mode, dev_t dev)
 	const char *fname;
 	char *dir_path = vfs_parent_alloc(path, &fname);
 	if (!dir_path) return -ENOMEM;
+	if (new_name_too_long(fname)) { kfree(dir_path); return -ENAMETOOLONG; }
 
 	vfs_dentry_t *parent = vfs_dentry_resolve(dir_path);
 	if (!parent || !parent->inode || !parent->inode->iops) { kfree(dir_path); return -ENOENT; }
@@ -4530,6 +4714,7 @@ int vfs_mknod(const char *path, mode_t mode, dev_t dev)
 		return -EPERM;
 	}
 	int pr = vfs_check_perm(parent->inode, MAY_WRITE, task_fsuid(p), task_fsgid(p));
+	if (!pr) pr = ll_check(parent, ll_make_right(mode));   /* a unix socket's bind comes here too */
 	if (pr) { kfree(dir_path); return pr; }
 
 	uint32_t seq = names_seq_now();
@@ -4573,6 +4758,16 @@ int vfs_remove(const char *path, int want_dir)
 	}
 
 	int pr = may_change(parent->inode);
+	if (!pr && task_current() && task_current()->landlock) {
+		/* rmdir needs REMOVE_DIR, unlink REMOVE_FILE; the kernel's own removes
+		 * go by what the name is */
+		uint64_t right = want_dir == 1 ? LANDLOCK_ACCESS_FS_REMOVE_DIR : LANDLOCK_ACCESS_FS_REMOVE_FILE;
+		if (want_dir < 0 && parent->inode->iops->lookup) {
+			vfs_inode_t *vi = parent->inode->iops->lookup(parent->inode, fname);
+			if (vi) { right = ll_remove_right(vi->mode); if (!vi->cached) vfs_inode_free(vi); }
+		}
+		pr = ll_check(parent, right);
+	}
 	if (pr) { kfree(dir_path); return pr; }
 	if (dentry_child_pinned(parent, fname)) { kfree(dir_path); return -EBUSY; } /* EBUSY */
 	pr = delete_denied(parent->inode, fname);
@@ -4637,6 +4832,7 @@ int vfs_symlink(const char *target, const char *linkpath)
 	const char *fname;
 	char *dir_path = vfs_parent_alloc(linkpath, &fname);
 	if (!dir_path) return -ENOMEM;
+	if (new_name_too_long(fname)) { kfree(dir_path); return -ENAMETOOLONG; }
 
 	vfs_dentry_t *parent = vfs_dentry_resolve(dir_path);
 	kfree(dir_path);
@@ -4645,6 +4841,7 @@ int vfs_symlink(const char *target, const char *linkpath)
 	if (!parent->inode->iops->symlink) return -EPERM;   /* a filesystem without symlinks (vfat): EPERM, as Linux */
 	if (vfs_dentry_readonly(parent)) return -EROFS;
 	int pr = may_change(parent->inode);
+	if (!pr) pr = ll_check(parent, LANDLOCK_ACCESS_FS_MAKE_SYM);
 	if (pr) return pr;
 
 	vfs_stat_t ls = {0};
@@ -4974,6 +5171,12 @@ int vfs_rename_flags(const char *old_path, const char *new_path, unsigned flags)
 	if (!old_parent || !old_parent->inode) { ret = -ENOENT; goto out; }
 	if (not_dir(old_parent)) { ret = -ENOTDIR; goto out; }
 	old_in = old_parent->inode;   /* the next resolve may reuse a volatile dentry */
+	/* Landlock on the source's side, while old_parent is still its own: the
+	 * name goes from it (an exchange also brings the target in) */
+	process_t *llp = task_current();
+	int ll_on = llp && llp->landlock && old_ok;
+	int llr = ll_on ? ll_check(old_parent, ll_remove_right(mst.mode)) : 0;
+	if (!llr && ll_on && xchg && new_ok) llr = ll_check(old_parent, ll_make_right(tst.mode));
 	int ro = vfs_dentry_readonly(old_parent);
 	vfs_dentry_t *old_mnt = dentry_mnt_root(old_parent);
 	/* two uncached directories both come back in the task's one volatile slot:
@@ -4989,6 +5192,13 @@ int vfs_rename_flags(const char *old_path, const char *new_path, unsigned flags)
 	if (!ret) ret = may_change(new_in);
 	if (ret) goto out;
 	int same_dir = !old_vol && old_parent == new_parent;
+	if (ll_on) {   /* the destination's side: the name arrives, a target goes; a move between directories is REFER */
+		ret = llr;
+		if (!ret) ret = ll_check(new_parent, ll_make_right(mst.mode));
+		if (!ret && new_ok) ret = ll_check(new_parent, ll_remove_right(tst.mode));
+		if (!ret && !same_dir) ret = old_vol ? -EXDEV : ll_refer(old_parent, new_parent);
+		if (ret) goto out;
+	}
 	if (same_dir && strcmp(old_name, new_name) == 0) goto out;
 	/* a directory moved under itself would detach a cycle from the tree */
 	size_t ol = strlen(old_path);
@@ -5285,7 +5495,7 @@ int vfs_lchmod(const char *path, mode_t mode)
 /* oldpath's own inode, a final symlink not followed, and the root of its mount:
  * what link(2) without AT_SYMLINK_FOLLOW names. *put: the inode is a lookup's
  * uncached copy, for the caller to free. */
-static int vfs_link_inode(vfs_inode_t *old_in, vfs_dentry_t *old_mnt, const char *newpath);
+static int vfs_link_inode(vfs_inode_t *old_in, vfs_dentry_t *old_mnt, vfs_dentry_t *old_dir, const char *newpath);
 
 /* linkat(fd, "", ..., AT_EMPTY_PATH) of an O_TMPFILE file: the file itself */
 int vfs_link_file(vfs_file_t *f, const char *newpath)
@@ -5293,10 +5503,10 @@ int vfs_link_file(vfs_file_t *f, const char *newpath)
 	if (!f || !f->inode) return -EBADF;
 	if (vfs_path_mnt_flags(newpath) & MS_RDONLY) return -EROFS;
 	if (!f->inode->linkable) return -ENOENT;
-	return vfs_link_inode(f->inode, NULL, newpath);
+	return vfs_link_inode(f->inode, NULL, NULL, newpath);   /* no directory it comes from */
 }
 
-static vfs_inode_t *link_source_nofollow(const char *oldpath, vfs_dentry_t **mnt, int *put)
+static vfs_inode_t *link_source_nofollow(const char *oldpath, vfs_dentry_t **mnt, vfs_dentry_t **dir, int *put)
 {
 	*put = 0;
 	const char *fname;
@@ -5311,6 +5521,7 @@ static vfs_inode_t *link_source_nofollow(const char *oldpath, vfs_dentry_t **mnt
 	vfs_dentry_t *c = vfs_dentry_is_volatile(parent) ? NULL : vfs_dentry_child(parent, fname);
 	if (c && c->inode && !S_ISLNK(c->inode->mode)) return NULL;   /* not a link: the usual path */
 	*mnt = dentry_mnt_root(parent);
+	*dir = parent;
 	if (c) return c->inode;
 	vfs_inode_t *in = pin->iops->lookup(pin, fname);
 	if (in && !S_ISLNK(in->mode)) { if (!in->cached) vfs_inode_free(in); return NULL; }
@@ -5325,22 +5536,30 @@ int vfs_link(const char *oldpath, const char *newpath, int follow)
 {
 	if (vfs_path_mnt_flags(newpath) & MS_RDONLY) return -EROFS;
 	vfs_inode_t *old_in = NULL;
-	vfs_dentry_t *old_mnt = NULL;
+	vfs_dentry_t *old_mnt = NULL, *old_dir = NULL;
 	int put = 0;
-	if (!follow) old_in = link_source_nofollow(oldpath, &old_mnt, &put);
+	if (!follow) old_in = link_source_nofollow(oldpath, &old_mnt, &old_dir, &put);
 	if (!old_in) {
 		vfs_dentry_t *od = vfs_dentry_resolve(oldpath);
 		if (!od || !od->inode) return -ENOENT;
 		if (S_ISDIR(od->inode->mode)) return -EPERM;   /* Linux: no hard links to directories */
 		old_in = od->inode;   /* the next resolve may reuse a volatile dentry */
 		old_mnt = dentry_mnt_root(od);
+		old_dir = vfs_dentry_is_volatile(od) ? NULL : od->parent;
 	}
-	int r = vfs_link_inode(old_in, old_mnt, newpath);
+	/* Landlock compares the two directories: one the next resolve may reuse
+	 * (an uncached /proc one) cannot be compared, and the link is refused */
+	if (old_dir && vfs_dentry_is_volatile(old_dir)) old_dir = NULL;
+	if (!old_dir && task_current() && task_current()->landlock) {
+		if (put) vfs_inode_free(old_in);
+		return -EXDEV;
+	}
+	int r = vfs_link_inode(old_in, old_mnt, old_dir, newpath);
 	if (put) vfs_inode_free(old_in);
 	return r;
 }
 
-static int vfs_link_inode(vfs_inode_t *old_in, vfs_dentry_t *old_mnt, const char *newpath)
+static int vfs_link_inode(vfs_inode_t *old_in, vfs_dentry_t *old_mnt, vfs_dentry_t *old_dir, const char *newpath)
 {
 	if (old_in->nlink == 0 && old_in->deferred_unlink && !old_in->linkable) return -ENOENT;
 	if (old_in->iops == &snapshot_iops) return -EXDEV;   /* a copy, not the file */
@@ -5356,6 +5575,8 @@ static int vfs_link_inode(vfs_inode_t *old_in, vfs_dentry_t *old_mnt, const char
 	if (!nd->inode->iops || !nd->inode->iops->link) return -1;
 	if (vfs_dentry_readonly(nd)) return -EROFS;
 	int pr = may_change(nd->inode);
+	if (!pr) pr = ll_check(nd, ll_make_right(old_in->mode));
+	if (!pr && old_dir) pr = ll_refer(old_dir, nd);   /* the same directory needs no REFER */
 	if (pr) return pr;
 	/* The new name's mount would decide the flags for the old inode: a link out
 	 * of a read-only tree would turn it writable. An O_TMPFILE file has no mount
