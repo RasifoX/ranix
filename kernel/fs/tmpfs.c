@@ -588,18 +588,22 @@ static uint64_t parse_size_opt(const char *opts)
 	return v;
 }
 
-/* "mode=1777": the root directory's permission bits, octal (rootsw mounts /tmp
- * 1777 and /run 0755). Without it the root is 0755: closed unless asked. */
+/* "mode=0755": the root directory's permission bits, octal (rootsw mounts /run
+ * 0755). Without it the root is 1777, as Linux's tmpfs (shmem_parse_options:
+ * S_IRWXUGO | S_ISVTX): a plain "mount -t tmpfs tmpfs /tmp" is a /tmp every user
+ * writes to and nobody's files are removed by another; it was 0755, and a user
+ * could not write the /tmp a test (or a container script) had just mounted. */
+#define TMPFS_ROOT_MODE 01777
 static mode_t parse_mode_opt(const char *opts)
 {
-	if (!opts) return 0755;
+	if (!opts) return TMPFS_ROOT_MODE;
 	const char *p = strstr(opts, "mode=");
-	if (!p || (p != opts && p[-1] != ',')) return 0755;
+	if (!p || (p != opts && p[-1] != ',')) return TMPFS_ROOT_MODE;
 	p += 5;
 	mode_t v = 0;
 	int digits = 0;
 	while (*p >= '0' && *p <= '7' && digits < 5) { v = (mode_t)(v * 8 + (mode_t)(*p - '0')); p++; digits++; }
-	return digits ? (v & 07777) : 0755;
+	return digits ? (v & 07777) : TMPFS_ROOT_MODE;
 }
 
 static void tmpfs_get_sb(void *priv)

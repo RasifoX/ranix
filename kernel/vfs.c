@@ -4766,9 +4766,19 @@ int vfs_lstat(const char *path, vfs_stat_t *out)
 
 	int rc = vfs_inode_getattr(in, out);
 	/* a symlink is on its directory's filesystem; anything else may be a mount
-	 * point, whose stat is the mounted root's */
-	out->sdev = S_ISLNK(out->mode) ? psdev : vfs_path_sdev(path);
-	if (!out->sdev) out->sdev = psdev;
+	 * point, whose stat is the mounted root's, mode, owner and inode number
+	 * included: the lookup above gave the directory under the mount, and
+	 * "ls -ld /tmp" after "mount -t tmpfs tmpfs /tmp" showed that one's 0755
+	 * while the mounted root was 1777 */
+	if (S_ISLNK(out->mode)) {
+		out->sdev = psdev;
+	} else {
+		vfs_dentry_t *d = vfs_dentry_resolve(path);
+		uint32_t dsdev = d ? dentry_sdev(d) : 0;
+		if (d && d->inode && d->inode != in && (d->inode->ino != in->ino || (dsdev && dsdev != psdev)))
+			rc = vfs_inode_getattr(d->inode, out);
+		out->sdev = dsdev ? dsdev : psdev;
+	}
 	if (!in->cached) vfs_inode_free(in);
 	return rc;
 }

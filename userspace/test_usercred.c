@@ -165,18 +165,19 @@ int main(void)
 		printf("FAIL volume mode %o gid %d\n", k.st_mode & 0777, (int)k.st_gid);
 		return 0;
 	}
-	/* tmpfs honours mode=: /tmp is 1777, a plain mount stays closed (0755) */
+	/* tmpfs honours mode= (0750 here), and a plain mount is 1777, as Linux's
+	 * (shmem: S_IRWXUGO | S_ISVTX; Docker's --tmpfs and a bare mount count on it) */
 	char dir[] = "/tmp/ucmntXXXXXX", in[40];
 	if (mkdtemp(dir)) {
 		struct stat t;
 		snprintf(in, sizeof in, "%s/.", dir);   /* the mounted root, not the dir under it */
 		int bad = 0;
-		if (mount("tmpfs", dir, "tmpfs", 0, "mode=1777") == 0) {
-			bad = stat(in, &t) != 0 || (t.st_mode & 07777) != 01777;
+		if (mount("tmpfs", dir, "tmpfs", 0, "mode=0750") == 0) {
+			bad = stat(in, &t) != 0 || (t.st_mode & 07777) != 0750;
 			umount(dir);
 		}
 		if (!bad && mount("tmpfs", dir, "tmpfs", 0, NULL) == 0) {
-			bad = stat(in, &t) != 0 || (t.st_mode & 07777) != 0755;
+			bad = stat(in, &t) != 0 || (t.st_mode & 07777) != 01777;
 			umount(dir);
 		}
 		rmdir(dir);

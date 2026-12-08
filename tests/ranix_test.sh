@@ -309,6 +309,10 @@ check "c-tmpmode"     "OK" "$(timeout 10 /bin/test_tmpmode 2>/dev/null)"   # boo
 
 # ── 23. mount ─────────────────────────────────────────────────
 check "mount-tmpfs"  "ok"  "$(mount -t tmpfs tmpfs /tmp && echo ok)"
+# a tmpfs mounted without mode= is 1777, as Linux's; mode= still sets it
+check "tmpfs-mode-default" "1777"  "$(stat -c %a /tmp 2>/dev/null)"
+check "stat-mountpoint"    "1777|1777" "$(stat -c %a /tmp)|$(ls -ld /tmp | cut -c1-10 | grep -q drwxrwxrwt && echo 1777)"
+check "tmpfs-mode-opt"     "755"   "$(mkdir -p /tmpm && mount -t tmpfs -o mode=0755 tmpfs /tmpm && stat -c %a /tmpm; umount /tmpm 2>/dev/null; rmdir /tmpm 2>/dev/null)"
 check "mount-write"  "hi"  "$(echo hi > /tmp/x && cat /tmp/x)"
 
 # ── 24. /etc files ────────────────────────────────────────────
