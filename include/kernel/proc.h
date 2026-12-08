@@ -350,6 +350,10 @@ typedef struct process {
 	int                   pid_levels;
 	struct user_namespace *user_ns;
 	vfs_dentry_t    resolved;      /* volatile result of the last path resolve */
+	/* Every volatile (uncached, e.g. /proc/PID) inode a walk of this syscall
+	 * handed out: freed at syscall exit unless an open took it (vfs.c) */
+	struct vfs_inode *vol_pending[32];
+	uint8_t         nvol;
 	int             exiting;       /* in task_exit: a pending SIGKILL has done its job */
 	struct net_namespace  *net_ns;
 

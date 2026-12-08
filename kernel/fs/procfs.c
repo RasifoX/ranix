@@ -915,6 +915,7 @@ static int fill_proc_limits(char *buf, size_t sz, int pid);
 #define PROC_F_SYS_RANIX_DEADLINE 94
 #define PROC_F_SYS_PTY_MAX     162   /* /proc/sys/kernel/pty/max */
 #define PROC_F_SYS_PTY_NR      163   /* /proc/sys/kernel/pty/nr */
+#define PROC_F_KMSITES           164  /* /proc/kmalloc_sites (ranix.kmtrack), root and CAP_SYSLOG only */
 #define PROC_F_SYS_RANIX_NETCON  160   /* /proc/sys/kernel/ranix_netconsole */
 #define PROC_F_SYSRQ             161   /* /proc/sysrq-trigger */
 #define PROC_F_SYS_TAINTED        95
@@ -1022,6 +1023,7 @@ static const struct {
 	{ "version",  PROC_F_VERSION  },
 	{ "cpuinfo",  PROC_F_CPUINFO  },
 	{ "meminfo",  PROC_F_MEMINFO  },
+	{ "kmalloc_sites", PROC_F_KMSITES },
 	{ "mounts",   PROC_F_MOUNTS   },
 	{ "uptime",   PROC_F_UPTIME   },
 	{ "stat",     PROC_F_STAT     },
@@ -1289,6 +1291,9 @@ static int procfs_fill(procfs_inode_priv_t *pr, char *tmp, size_t sz)
 	case PROC_F_VERSION:  n = fill_version(tmp,  sz); break;
 	case PROC_F_CPUINFO:  n = fill_cpuinfo(tmp,  sz); break;
 	case PROC_F_MEMINFO:  n = fill_meminfo(tmp,  sz); break;
+	case PROC_F_KMSITES:  /* code addresses: the kernel's layout, as /proc/kallsyms */
+		n = capable_task(task_current(), CAP_SYSLOG) ? kmt_report(tmp, sz) : 0;
+		break;
 	case PROC_F_MOUNTS:   n = fill_mounts(tmp,   sz); break;
 	case PROC_F_UPTIME:   n = fill_uptime(tmp,   sz); break;
 	case PROC_F_STAT:     n = fill_stat(tmp,     sz); break;
@@ -2190,7 +2195,7 @@ static vfs_inode_t *procfs_inode_file(int pid, int type)
 	memset(in, 0, sizeof(*in));
 	in->ino     = proc_file_ino(pid, type);
 	in->mode    = S_IFREG | (type == PROC_F_P_OOMADJ || type == PROC_F_P_COREFILTER ? 0644 :
-	                         type == PROC_F_SYSRQ ? 0200 : 0444);
+	                         type == PROC_F_SYSRQ ? 0200 : type == PROC_F_KMSITES ? 0400 : 0444);
 	in->nlink   = 1;
 	in->refcount= 1;
 	in->fops    = (type == PROC_F_MOUNTS || type == PROC_F_P_MOUNTINFO) ? &procfs_mounts_fops : &procfs_fops;

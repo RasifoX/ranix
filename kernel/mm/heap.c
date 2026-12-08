@@ -191,12 +191,153 @@ static void *kmalloc_raw(size_t size) {
     return p;
 }
 
+/* ── live-block tracker (ranix.kmtrack) ──────────────────────────────────
+ * Off unless the kernel is booted with ranix.kmtrack: then every live block is
+ * kept in a table with its size and the two code addresses that asked for it,
+ * and /proc/kmalloc_sites sums the live blocks by those addresses. A leak shows
+ * as one site whose count only grows (kmemleak's question, answered by counts:
+ * run the load, drop caches, read twice). Open addressing, linear probing,
+ * deletion by backward shift; its own lock, never taken under heap_lock. */
+typedef struct { void *ptr; void *by[4]; uint64_t size; } kmt_ent_t;   /* 48 bytes */
+static kmt_ent_t *kmt_tab;
+static uint64_t   kmt_mask, kmt_used, kmt_dropped;
+static spinlock_t kmt_lock = SPINLOCK_INIT;
+
+static inline uint64_t kmt_hash(const void *p) { return ((uint64_t)p >> 4) * 0x9E3779B97F4A7C15ULL; }
+
+/* the four return addresses above kmalloc: who asked, and the path to it */
+static void kmt_callers(void *by[4])
+{
+    uintptr_t f = (uintptr_t)__builtin_frame_address(0), ret;
+    by[0] = by[1] = by[2] = by[3] = NULL;
+    for (int step = 1; step <= 5 && arch_frame_step(&f, &ret); step++)
+        if (step >= 2) by[step - 2] = (void *)ret;
+}
+
+static void kmt_add(void *p, size_t size)
+{
+    void *by[4];
+    kmt_callers(by);
+    uint64_t f = spin_lock_irq(&kmt_lock);
+    if (kmt_used * 4 >= (kmt_mask + 1) * 3) { kmt_dropped++; spin_unlock_irq(&kmt_lock, f); return; }
+    uint64_t i = (kmt_hash(p) >> 20) & kmt_mask;
+    while (kmt_tab[i].ptr) i = (i + 1) & kmt_mask;
+    kmt_tab[i] = (kmt_ent_t){ p, { by[0], by[1], by[2], by[3] }, size };
+    kmt_used++;
+    spin_unlock_irq(&kmt_lock, f);
+}
+
+static void kmt_del(void *p)
+{
+    uint64_t f = spin_lock_irq(&kmt_lock);
+    uint64_t i = (kmt_hash(p) >> 20) & kmt_mask;
+    while (kmt_tab[i].ptr && kmt_tab[i].ptr != p) i = (i + 1) & kmt_mask;
+    if (kmt_tab[i].ptr == p) {
+        kmt_used--;
+        /* backward shift: pull later entries of the run into the gap */
+        for (uint64_t j = i;;) {
+            kmt_tab[i].ptr = NULL;
+            for (;;) {
+                j = (j + 1) & kmt_mask;
+                if (!kmt_tab[j].ptr) { spin_unlock_irq(&kmt_lock, f); return; }
+                uint64_t h = (kmt_hash(kmt_tab[j].ptr) >> 20) & kmt_mask;
+                /* entry j may move to i if its home h is not in (i, j] cyclically */
+                if (i <= j ? (h <= i || h > j) : (h <= i && h > j)) break;
+            }
+            kmt_tab[i] = kmt_tab[j];
+            i = j;
+        }
+    }
+    spin_unlock_irq(&kmt_lock, f);
+}
+
+static void kmt_init(void)
+{
+    if (!cmdline_has("ranix.kmtrack")) return;
+    for (int ord = BUDDY_MAX_ORDER - 1; ord >= 8; ord--) {
+        void *phys = buddy_alloc(ord);
+        if (!phys) continue;
+        kmt_tab = (kmt_ent_t *)PHYS_TO_VIRT(phys);
+        memset(kmt_tab, 0, (size_t)PAGE_SIZE << ord);
+        uint64_t n = 1; while (n * 2 * sizeof(kmt_ent_t) <= ((uint64_t)PAGE_SIZE << ord)) n *= 2;
+        kmt_mask = n - 1;
+        kprintf(KERN_INFO "heap: kmtrack on, %llu slots (%llu KB)\n", (unsigned long long)n,
+                (unsigned long long)((PAGE_SIZE << ord) / 1024));
+        return;
+    }
+    kprintf(KERN_WARN "heap: kmtrack asked for, no memory for its table\n");
+}
+
+/* /proc/kmalloc_sites: live blocks summed by their four callers, the
+ * largest counts first. Sites past the summary table's size go to "other". */
+#define KMT_SITES 4096
+typedef struct { char *p; size_t rem; } kmt_buf_t;   /* the kernel has no snprintf */
+static void kb_s(kmt_buf_t *b, const char *s) { while (*s && b->rem > 1) { *b->p++ = *s++; b->rem--; } }
+static void kb_u(kmt_buf_t *b, uint64_t v, int width)
+{
+    char t[24]; int n = 0;
+    do { t[n++] = (char)('0' + v % 10); v /= 10; } while (v);
+    for (int i = n; i < width; i++) kb_s(b, " ");
+    while (n) { char c[2] = { t[--n], 0 }; kb_s(b, c); }
+}
+static void kb_x(kmt_buf_t *b, uint64_t v)
+{
+    char t[20]; int n = 0;
+    do { t[n++] = "0123456789abcdef"[v & 15]; v >>= 4; } while (v);
+    kb_s(b, "0x");
+    while (n) { char c[2] = { t[--n], 0 }; kb_s(b, c); }
+}
+static void kb_sym(kmt_buf_t *b, void *a)
+{
+    uint64_t off = 0;
+    const char *nm = a ? ksym_lookup((uint64_t)a, &off) : NULL;
+    if (nm) { kb_s(b, nm); kb_s(b, "+"); kb_x(b, off); }
+    else kb_x(b, (uint64_t)a);
+}
+static struct { void *by[4]; uint64_t n, bytes; } kmt_site[KMT_SITES];
+int kmt_report(char *buf, size_t sz)
+{
+    kmt_buf_t b = { buf, sz };
+    if (!kmt_tab) { kb_s(&b, "kmtrack off (boot with ranix.kmtrack)\n"); return (int)(sz - b.rem); }
+    uint64_t other = 0, nsite = 0;
+    uint64_t f = spin_lock_irq(&kmt_lock);
+    memset(kmt_site, 0, sizeof kmt_site);
+    for (uint64_t i = 0; i <= kmt_mask; i++) {
+        kmt_ent_t *e = &kmt_tab[i];
+        if (!e->ptr) continue;
+        uint64_t h = (((uint64_t)e->by[0] ^ ((uint64_t)e->by[1] << 1) ^ ((uint64_t)e->by[2] << 2) ^ ((uint64_t)e->by[3] << 3))
+                      * 0x9E3779B97F4A7C15ULL >> 40) % KMT_SITES, k;
+        for (k = 0; k < KMT_SITES; k++, h = (h + 1) % KMT_SITES)
+            if (!kmt_site[h].n || !memcmp(kmt_site[h].by, e->by, sizeof e->by)) break;
+        if (k == KMT_SITES) { other++; continue; }
+        if (!kmt_site[h].n) { memcpy(kmt_site[h].by, e->by, sizeof e->by); nsite++; }
+        kmt_site[h].n++;
+        kmt_site[h].bytes += e->size;
+    }
+    uint64_t used = kmt_used, dropped = kmt_dropped;
+    spin_unlock_irq(&kmt_lock, f);
+    kb_s(&b, "live "); kb_u(&b, used, 0); kb_s(&b, " sites "); kb_u(&b, nsite, 0);
+    kb_s(&b, " other "); kb_u(&b, other, 0); kb_s(&b, " dropped "); kb_u(&b, dropped, 0); kb_s(&b, "\n");
+    for (int line = 0; line < 60 && b.rem > 200; line++) {     /* the 60 largest, by count */
+        int best = -1;
+        for (int s = 0; s < KMT_SITES; s++)
+            if (kmt_site[s].n && (best < 0 || kmt_site[s].n > kmt_site[best].n)) best = s;
+        if (best < 0) break;
+        kb_u(&b, kmt_site[best].n, 8); kb_s(&b, " "); kb_u(&b, kmt_site[best].bytes, 10); kb_s(&b, "  ");
+        for (int k = 0; k < 4; k++) { if (k) kb_s(&b, " <- "); kb_sym(&b, kmt_site[best].by[k]); }
+        kb_s(&b, "\n");
+        kmt_site[best].n = 0;
+    }
+    return (int)(sz - b.rem);
+}
+
 /* Zeroed, always. Structures here reach user space field by field, and freed
  * blocks hold the last owner's data: a field a path forgets is a leak or a wild
  * pointer. One memset closes that whole class. */
 void *kmalloc(size_t size) {
     void *p = kmalloc_raw(size);
     if (p) memset(p, 0, size);
+    if (p && kmt_tab) kmt_add(p, size);
     return p;
 }
 
@@ -206,6 +347,7 @@ void *kmalloc(size_t size) {
 void *kmalloc_buf(size_t size) {
     char *p = kmalloc_raw(size);
     if (p) p[0] = '\0';
+    if (p && kmt_tab) kmt_add(p, size);
     return p;
 }
 
@@ -260,6 +402,7 @@ static void slab_link_check(slab_node_t *chunk, uint32_t cls)
 void heap_trace_init(void)
 {
     free_trace_deep = cmdline_has("ranix.test_hooks") || cmdline_has("ranix.kfree_trace");
+    kmt_init();
 }
 uint64_t heap_bad_frees;   /* /proc/vmstat kfree_bad: the suite fails on any */
 
@@ -309,6 +452,7 @@ int kmem_last_free(const void *ptr, void *by[3])
 
 void kfree(void *ptr) {
     if (!ptr) return;
+    if (kmt_tab) kmt_del(ptr);
 
     heap_header_t *hdr = (heap_header_t *)ptr - 1;
     uint64_t f = spin_lock_irq(&heap_lock);

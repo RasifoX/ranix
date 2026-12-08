@@ -891,6 +891,7 @@ check "c-ext2rw-4k"       "OK"                 "$(timeout 40 /bin/test_ext2rw /m
 check "c-lockfair"        "OK"                 "$(timeout 30 /bin/test_lockfair /mnt2 2>&1 | tail -1)"
 check "c-fsyncscope"      "OK"                 "$(timeout 30 /bin/test_fsyncscope /mnt2 2>&1 | tail -1)"
 check "c-truncmap"         "OK"                 "$(timeout 30 /bin/test_truncmap /mnt2 2>&1 | tail -1)"
+check "c-procleak"         "OK"                 "$(timeout 60 /bin/test_procleak 2>&1 | tail -1)"
 check "c-ext2bigdir"        "OK"                 "$(timeout 120 /bin/test_ext2bigdir /mnt2 2>&1 | tail -1)"
 check "c-tmpbigdir"         "OK"                 "$(timeout 120 /bin/test_ext2bigdir /tmp 2>&1 | tail -1)"
 check "c-linksym"         "OK"                 "$(timeout 30 /bin/test_linksym /tmp /mnt2 2>&1 | tail -1)"

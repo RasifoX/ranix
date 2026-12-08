@@ -180,9 +180,11 @@ int vfs_inode_removexattr(vfs_inode_t *in, const char *name)
 /* Free an in-core inode no dentry, pipe or static table owns. A filesystem
  * that tracks its copies hears of it through iops->release, so this is the one
  * way to free a lookup's result. */
+static void volatile_forget(vfs_inode_t *in);
 void vfs_inode_free(vfs_inode_t *in)
 {
 	if (!in || in->cached) return; /* cached=1: owned by dentry tree, pipe, or static */
+	volatile_forget(in);           /* freed by hand: not again at syscall exit */
 	/* An inode whose own private pointer is no heap block, though it says it
 	 * owns it: in is not an inode any more (freed, its memory someone else's).
 	 * Report who freed it and leave it alone rather than free foreign memory. */
@@ -1340,6 +1342,52 @@ static vfs_dentry_t *volatile_slot(void)
 	return p ? &p->resolved : &boot_volatile;
 }
 
+/* Who frees a walk's volatile result. Callers used to: an open keeps it, a few
+ * error paths freed it by hand, and every other caller (symlink, readlink,
+ * unlink, stat of a /proc path, two walks in one call overwriting the slot)
+ * dropped it, so each /proc/PID lookup that did not end in an open leaked its
+ * inode (fuzz: ~5000 procfs inodes in 500 batches, found with ranix.kmtrack).
+ * Now the walk notes each one here, and the syscall's end frees every one no
+ * open took (open_refs) and nobody freed meanwhile (vfs_inode_free takes it
+ * off the list), as the grave decides for a dropped dentry's inode. */
+static void volatile_pending(vfs_inode_t *in)
+{
+	process_t *p = task_current();
+	if (!p || !in) return;
+	for (int i = 0; i < p->nvol; i++) if (p->vol_pending[i] == in) return;
+	if (p->nvol < (int)(sizeof p->vol_pending / sizeof p->vol_pending[0])) p->vol_pending[p->nvol++] = in;
+	/* full (a syscall of 32+ walks): the rest stay the caller's, as before */
+}
+
+static void volatile_forget(vfs_inode_t *in)
+{
+	process_t *p = task_current();
+	if (!p) return;
+	for (int i = 0; i < p->nvol; i++)
+		if (p->vol_pending[i] == in) { p->vol_pending[i] = p->vol_pending[--p->nvol]; return; }
+}
+
+/* At syscall exit and task exit (not at vfs_walk_done's other calls: an open
+ * that may block leaves the walk early while its syscall still uses what it
+ * resolved). */
+void vfs_task_exit(process_t *p)
+{
+	vfs_walk_done(p);
+	vfs_volatile_release(p);
+}
+
+void vfs_volatile_release(process_t *p)
+{
+	while (p->nvol) {
+		vfs_inode_t *in = p->vol_pending[--p->nvol];
+		uint64_t f = spin_lock_irq(&grave_lock);
+		int keep = in->open_refs != 0 || in->cached || in->in_grave;
+		spin_unlock_irq(&grave_lock, f);
+		if (p->resolved.inode == in) p->resolved.inode = NULL;
+		if (!keep) vfs_inode_free(in);
+	}
+}
+
 int vfs_dentry_is_volatile(const vfs_dentry_t *d)
 {
 	return d && d == volatile_slot();
@@ -1817,6 +1865,7 @@ static vfs_dentry_t *walk_finish(walk_t *w, vfs_dentry_t *reached, unsigned long
 	}
 	/* volatile_dentry dies with this frame; callers keep reading d->inode */
 	if (w->d == &w->volatile_dentry) {
+		volatile_pending(w->volatile_dentry.inode);
 		vfs_dentry_t *slot = volatile_slot();
 		slot->inode  = w->volatile_dentry.inode;
 		slot->parent = w->volatile_dentry.parent;

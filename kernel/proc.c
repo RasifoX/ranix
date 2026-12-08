@@ -1750,7 +1750,7 @@ void task_exit(void)
 
 	/* Cleanup done — now mark dead and wake parent. */
 	arch_get_cpu_ctx()->wd_where = "exit:reparent";
-	vfs_walk_done(p);
+	vfs_task_exit(p);
 	uint64_t f = spin_lock_irq(&sched_lock);
 	if (p->pid != p->tgid && p->tgid > 0 && p->tgid < proc_cnt && proctab[p->tgid]) {
 		/* a thread's CPU time is its process's: kept by the leader apart from its

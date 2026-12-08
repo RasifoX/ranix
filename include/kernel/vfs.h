@@ -607,6 +607,8 @@ void       vfs_inode_orphan(vfs_inode_t *in);
 int        vfs_dir_dead(const vfs_inode_t *dir);   /* its name is gone (rmdir): no new names, no listing */  /* last name gone: iops->evict follows, in time */
 struct process;
 void       vfs_walk_done(struct process *p);
+void       vfs_volatile_release(struct process *p);
+void       vfs_task_exit(struct process *p);        /* both, as a task ends */   /* syscall/task exit: the walks' unopened volatile inodes go */
 void       fifo_free_inode(vfs_inode_t *in);
 int        vfs_may_write(vfs_inode_t *in);   /* 0, or -13: DAC for the current task */
 int        vfs_may_open(vfs_inode_t *in, int acc);
