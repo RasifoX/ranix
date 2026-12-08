@@ -550,6 +550,9 @@ pid_t      proc_fork_settid(uint64_t clone_flags, uint64_t newsp, uint32_t *ctid
 pid_t      proc_fork_asess(struct asess *s);   /* fork with the child inside s; see asess_spawn */
 int        fs_shared_outside_group(process_t *p);   /* setuid exec must not raise ids */
 pid_t      proc_clone_thread(uint64_t newsp, uint64_t tls, uint32_t *ctid, uint32_t *ptid, uint32_t *set_tid);
+/* a clone(CLONE_VM) process (as_process set) with CLONE_NEW* namespaces of its own */
+pid_t      proc_clone_vm_ns(uint64_t newsp, uint64_t tls, uint32_t *ctid, uint32_t *ptid, uint32_t *set_tid,
+                            int as_process, int share_fs, uint64_t ns_flags);
 pid_t      proc_clone_thread_ex(uint64_t newsp, uint64_t tls, uint32_t *ctid, uint32_t *ptid, uint32_t *set_tid,
                                 int as_process, int share_fs);
 int        proc_move_cgroup(process_t *t, void *cg);  /* 0, -1 at pids.max, -3 no live thread */

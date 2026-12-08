@@ -4330,15 +4330,194 @@ static vfs_inode_t *procfs_sysnetcoredir_inode(void)
 	return &d;
 }
 
+/* /proc/sys/net/ipv4/conf: all, default and one directory per device of the
+ * reader's network namespace, as Linux's devinet sysctls. Only what Ranix acts on
+ * or what has no effect on Linux either is here: tag (a label) everywhere, and
+ * all/forwarding, which is net.ipv4.ip_forward. A value Ranix would only keep and
+ * never apply (rp_filter, accept_redirects...) is not offered as if it worked.
+ * Read and written in the namespace of the task doing it (LTP clone09: a child in
+ * a new namespace sees its own lo/tag, started from that namespace's default). */
+#define CONF_ALL     (-1)
+#define CONF_DEFAULT (-2)
+#define CONF_TAG     0
+#define CONF_FWD     1
+typedef struct { int which; int attr; } procfs_conf_priv_t;   /* which: ifindex, ALL or DEFAULT */
+
+static netdev_t *conf_dev(net_namespace_t *ns, int ifindex)
+{
+	for (int i = 0; ; i++) {
+		netdev_t *d = net_dev_in(ns, i);
+		if (!d) return NULL;
+		if (net_ifindex(d) == ifindex) return d;
+	}
+}
+static int *conf_value(int which, int attr)
+{
+	net_namespace_t *ns = current_net_ns();
+	if (attr == CONF_FWD) return which == CONF_ALL ? &ns->ip_forward : NULL;
+	if (which == CONF_ALL) return &ns->conf_all_tag;
+	if (which == CONF_DEFAULT) return &ns->conf_default_tag;
+	netdev_t *d = conf_dev(ns, which);
+	return d ? &d->conf_tag : NULL;
+}
+static ssize_t procfs_conf_read(vfs_file_t *f, void *buf, size_t len)
+{
+	procfs_conf_priv_t *pv = f->inode->priv;
+	int *v = conf_value(pv->which, pv->attr);
+	if (!v) return -ENODEV;                       /* the device went away */
+	char t[24];
+	pb_t b = { t, sizeof(t) };
+	long x = *v;
+	if (x < 0) { pb_char(&b, '-'); x = -x; }
+	pb_u64(&b, (uint64_t)x); pb_char(&b, '\n');
+	size_t n = sizeof(t) - b.rem;
+	if ((uint64_t)f->pos >= n) return 0;
+	size_t k = n - (size_t)f->pos < len ? n - (size_t)f->pos : len;
+	if (copy_fop_to_user(buf, t + f->pos, k) != 0) return -EFAULT;
+	f->pos += (off_t)k;
+	return (ssize_t)k;
+}
+/* an int, as proc_dointvec; the namespace's CAP_NET_ADMIN, as Linux's net sysctls */
+static ssize_t procfs_conf_write(vfs_file_t *f, const void *buf, size_t len)
+{
+	procfs_conf_priv_t *pv = f->inode->priv;
+	process_t *c = task_current();
+	if (c && !capable_task(c, CAP_NET_ADMIN)) return -EPERM;
+	char t[24];
+	size_t n = len < sizeof(t) - 1 ? len : sizeof(t) - 1;
+	if (copy_fop_from_user(t, buf, n) != 0) return -EFAULT;
+	t[n] = '\0';
+	char *q = t;
+	while (*q == ' ' || *q == '\t') q++;
+	int neg = *q == '-';
+	if (neg) q++;
+	if (*q < '0' || *q > '9') return -EINVAL;
+	long x = 0;
+	while (*q >= '0' && *q <= '9') { x = x * 10 + (*q++ - '0'); if (x > 0x80000000L) return -EINVAL; }
+	if (*q && *q != '\n' && *q != ' ') return -EINVAL;
+	if (neg) x = -x;
+	if (x > 0x7fffffffL) return -EINVAL;
+	if (pv->attr == CONF_FWD && x != 0 && x != 1) x = 1;   /* Linux takes any true as 1 */
+	int *v = conf_value(pv->which, pv->attr);
+	if (!v) return -ENODEV;
+	*v = (int)x;
+	return (ssize_t)len;
+}
+static int procfs_conf_stat(vfs_inode_t *in, vfs_stat_t *out)
+{
+	out->ino = in->ino; out->mode = in->mode; out->nlink = 1; out->size = 0;
+	return 0;
+}
+static vfs_iops_t procfs_conf_file_iops = { .stat = procfs_conf_stat };
+static vfs_fops_t procfs_conf_file_fops = { .read = procfs_conf_read, .write = procfs_conf_write };
+
+static vfs_inode_t *procfs_conf_file(int which, int attr)
+{
+	vfs_inode_t *in = kmalloc(sizeof(*in));
+	procfs_conf_priv_t *pv = kmalloc(sizeof(*pv));
+	if (!in || !pv) { kfree(in); kfree(pv); return NULL; }
+	memset(in, 0, sizeof(*in));
+	pv->which = which; pv->attr = attr;
+	in->ino = 0xa2300000ULL + ((uint64_t)(uint32_t)(which + 8) << 4) + (uint64_t)attr;
+	in->mode = S_IFREG | 0644; in->nlink = 1; in->refcount = 1;
+	in->priv = pv; in->iops = &procfs_conf_file_iops; in->fops = &procfs_conf_file_fops;
+	return in;
+}
+
+static const char *const conf_attr_names[2] = { "tag", "forwarding" };
+static int conf_nattrs(int which) { return which == CONF_ALL ? 2 : 1; }
+
+static vfs_inode_t *procfs_confdev_lookup(vfs_inode_t *dir, const char *name)
+{
+	int which = *(int *)dir->priv;
+	for (int i = 0; i < conf_nattrs(which); i++)
+		if (strcmp(name, conf_attr_names[i]) == 0) return procfs_conf_file(which, i);
+	return NULL;
+}
+static int procfs_confdev_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	int which = *(int *)dir->priv;
+	if ((int)idx >= conf_nattrs(which)) return -1;
+	out->ino = 0xa2300000ULL + ((uint64_t)(uint32_t)(which + 8) << 4) + idx;
+	out->mode = S_IFREG | 0644; out->next_off = idx + 1;
+	memcpy(out->name, conf_attr_names[idx], strlen(conf_attr_names[idx]) + 1);
+	return 0;
+}
+static vfs_iops_t procfs_confdev_iops = {
+	.lookup = procfs_confdev_lookup, .readdir = procfs_confdev_readdir, .stat = procfs_syssubdir_stat,
+};
+static vfs_inode_t *procfs_confdev_dir(int which)
+{
+	vfs_inode_t *in = kmalloc(sizeof(*in));
+	int *pv = kmalloc(sizeof(int));
+	if (!in || !pv) { kfree(in); kfree(pv); return NULL; }
+	memset(in, 0, sizeof(*in));
+	*pv = which;
+	in->ino = 0xa2310000ULL + (uint64_t)(uint32_t)(which + 8);
+	in->mode = S_IFDIR | 0555; in->nlink = 2; in->refcount = 1;
+	in->priv = pv; in->iops = &procfs_confdev_iops; in->fops = &procfs_dir_fops;
+	in->no_cache = 1;   /* per namespace: another reader's names */
+	return in;
+}
+static vfs_inode_t *procfs_confdir_lookup(vfs_inode_t *dir, const char *name)
+{
+	(void)dir;
+	if (strcmp(name, "all") == 0) return procfs_confdev_dir(CONF_ALL);
+	if (strcmp(name, "default") == 0) return procfs_confdev_dir(CONF_DEFAULT);
+	net_namespace_t *ns = current_net_ns();
+	for (int i = 0; ; i++) {
+		netdev_t *d = net_dev_in(ns, i);
+		if (!d) return NULL;
+		if (strcmp(d->name, name) == 0) return procfs_confdev_dir(net_ifindex(d));
+	}
+}
+static int procfs_confdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	(void)dir;
+	const char *nm;
+	int which;
+	if (idx == 0) { nm = "all"; which = CONF_ALL; }
+	else if (idx == 1) { nm = "default"; which = CONF_DEFAULT; }
+	else {
+		netdev_t *d = net_dev_in(current_net_ns(), (int)idx - 2);
+		if (!d) return -1;
+		nm = d->name; which = net_ifindex(d);
+	}
+	out->ino = 0xa2310000ULL + (uint64_t)(uint32_t)(which + 8);
+	out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+	size_t n = strlen(nm);
+	memcpy(out->name, nm, n + 1);
+	return 0;
+}
+static vfs_iops_t procfs_confdir_iops = {
+	.lookup = procfs_confdir_lookup, .readdir = procfs_confdir_readdir, .stat = procfs_syssubdir_stat,
+};
+static vfs_inode_t *procfs_confdir_inode(void)
+{
+	static vfs_inode_t d; static int init = 0;
+	if (!init) {
+		memset(&d, 0, sizeof(d)); d.ino = 0xa221; d.mode = S_IFDIR | 0555;
+		d.nlink = 2; d.refcount = 1; d.iops = &procfs_confdir_iops;
+		d.fops = &procfs_dir_fops; d.no_cache = 1; d.cached = 1; init = 1;
+	}
+	return &d;
+}
+
 /* /proc/sys/net/ipv4: ip_forward */
 static vfs_inode_t *procfs_sysnetipv4dir_lookup(vfs_inode_t *dir, const char *name)
 {
 	(void)dir;
+	if (strcmp(name, "conf") == 0) return procfs_confdir_inode();
 	return strcmp(name, "ip_forward") == 0 ? procfs_sysfile_inode(PROC_F_SYS_IP_FORWARD) : NULL;
 }
 static int procfs_sysnetipv4dir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	(void)dir;
+	if (idx == 1) {
+		out->ino = 0xa221; out->mode = S_IFDIR | 0555; out->next_off = 2;
+		memcpy(out->name, "conf", 5);
+		return 0;
+	}
 	if (idx != 0) return -1;
 	out->ino = proc_file_ino(-1, PROC_F_SYS_IP_FORWARD); out->mode = S_IFREG | 0644; out->next_off = 1;
 	memcpy(out->name, "ip_forward", 11);

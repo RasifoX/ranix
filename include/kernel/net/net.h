@@ -130,6 +130,7 @@ typedef struct netdev {
 
     struct net_namespace *net_ns;     /* owning network namespace */
     uint16_t    mtu;                  /* SIOCSIFMTU; 0 = the default, 1500 */
+    int         conf_tag;             /* net.ipv4.conf.NAME.tag: a label, as Linux's (no effect) */
 } netdev_t;
 
 /* the device's IPv4 MTU: 1280..1500 (no device here carries more) */
@@ -151,6 +152,8 @@ typedef struct net_namespace {
     struct net_namespace *dying_next; /* net_ns_put to net_poll */
     struct user_namespace *owner;     /* its creator's user ns: whose CAP_NET_ADMIN counts (NULL: init) */
     int           ip_forward;         /* net.ipv4.ip_forward: route packets not for this machine */
+    int           conf_all_tag;       /* net.ipv4.conf.all.tag */
+    int           conf_default_tag;   /* net.ipv4.conf.default.tag: a new device's */
 } net_namespace_t;
 
 extern net_namespace_t init_net_ns;

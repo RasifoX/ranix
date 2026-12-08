@@ -1040,8 +1040,10 @@ static void thread_undo(process_t *child)
 	if (child->cgroup_ns) cgroup_ns_put(child->cgroup_ns);
 }
 
-pid_t proc_clone_thread_ex(uint64_t newsp, uint64_t tls, uint32_t *ctid, uint32_t *ptid, uint32_t *set_tid,
-                           int as_process, int share_fs)
+/* ns_flags: CLONE_NEW* for a clone(CLONE_VM) process (never a thread), made as
+ * fork makes them; 0 shares the parent's. */
+static pid_t proc_clone_task(uint64_t newsp, uint64_t tls, uint32_t *ctid, uint32_t *ptid, uint32_t *set_tid,
+                             int as_process, int share_fs, uint64_t ns_flags)
 {
 	reap_dead_threads();
 	process_t *parent = task_current();
@@ -1095,13 +1097,19 @@ pid_t proc_clone_thread_ex(uint64_t newsp, uint64_t tls, uint32_t *ctid, uint32_
 
 	child->tls_base = tls ? tls : parent->tls_base;
 	child->user_gs_base = parent->user_gs_base;
-	child->uts_ns   = uts_ns_get(parent->uts_ns);
-	child->ipc_ns   = ipc_ns_get(parent->ipc_ns);
-	child->time_ns  = time_ns_get(parent->time_ns);
-	child->mnt_ns   = mnt_ns_get(parent->mnt_ns);
-	child->user_ns  = user_ns_get(parent->user_ns);
-	child->net_ns   = net_ns_get(parent->net_ns);
-	child->cgroup_ns = cgroup_ns_get(parent->cgroup_ns);
+	if (ns_flags && as_process) {
+		/* a process of its own sharing the memory: its namespaces as fork makes
+		 * them (LTP clone09, CLONE_NEWNET | CLONE_VM) */
+		if (fork_namespaces(child, parent, ns_flags)) goto fail;
+	} else {
+		child->uts_ns   = uts_ns_get(parent->uts_ns);
+		child->ipc_ns   = ipc_ns_get(parent->ipc_ns);
+		child->time_ns  = time_ns_get(parent->time_ns);
+		child->mnt_ns   = mnt_ns_get(parent->mnt_ns);
+		child->user_ns  = user_ns_get(parent->user_ns);
+		child->net_ns   = net_ns_get(parent->net_ns);
+		child->cgroup_ns = cgroup_ns_get(parent->cgroup_ns);
+	}
 
 	child->clear_child_tid = ctid;
 	child->ticks_remaining = sched_quantum_val;
@@ -1115,6 +1123,18 @@ fail:
 	thread_undo(child);
 	buddy_free(VIRT_TO_PHYS(child), PCB_ORDER);
 	return err;
+}
+
+pid_t proc_clone_thread_ex(uint64_t newsp, uint64_t tls, uint32_t *ctid, uint32_t *ptid, uint32_t *set_tid,
+                           int as_process, int share_fs)
+{
+	return proc_clone_task(newsp, tls, ctid, ptid, set_tid, as_process, share_fs, 0);
+}
+
+pid_t proc_clone_vm_ns(uint64_t newsp, uint64_t tls, uint32_t *ctid, uint32_t *ptid, uint32_t *set_tid,
+                       int as_process, int share_fs, uint64_t ns_flags)
+{
+	return proc_clone_task(newsp, tls, ctid, ptid, set_tid, as_process, share_fs, ns_flags);
 }
 
 /* Threads of a group share one cgroup: sched_lock keeps a clone or an exit from

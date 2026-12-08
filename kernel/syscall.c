@@ -882,7 +882,13 @@ static long syscall_clone_go(const void *arg)
 		return sys_vfork((uint64_t)a[1], flags);   /* a[1] = child stack, if any */
 	/* a task sharing the address space gets no namespaces of its own here:
 	 * refuse rather than make a child that silently keeps the parent's */
-	if ((flags & CLONE_VM) && (flags & CLONE_NEW_ANY)) return -EINVAL;
+	/* namespaces for a process that shares the memory, as Linux allows
+	 * (clone09: CLONE_NEWNET | CLONE_VM); not for a thread, and a pid
+	 * namespace only through fork's path, so those stay EINVAL here; and
+	 * Linux's own: a new mount or user namespace may not share CLONE_FS */
+	if ((flags & CLONE_VM) && (flags & CLONE_NEW_ANY) &&
+	    ((flags & CLONE_THREAD) || (flags & CLONE_NEWPID))) return -EINVAL;
+	if ((flags & (CLONE_NEWNS | CLONE_NEWUSER)) && (flags & CLONE_FS)) return -EINVAL;
 	if (flags & CLONE_VM) {
 		/* Thread: share address space */
 		uint64_t newsp  = (uint64_t)a[1];
@@ -896,7 +902,7 @@ static long syscall_clone_go(const void *arg)
 		 * distinct flags sharing the one ctid argument. */
 		uint32_t *clear_tid = (flags & CLONE_CTID)    ? ctid_arg : NULL;
 		uint32_t *set_tid   = (flags & CLONE_CSETTID) ? ctid_arg : NULL;
-		return (long)proc_clone_thread_ex(newsp, tls, clear_tid, ptid, set_tid, (flags & CLONE_THREAD) ? 0 : (int)((flags & 0xC00) | 1), (flags & CLONE_FS) != 0);
+		return (long)proc_clone_vm_ns(newsp, tls, clear_tid, ptid, set_tid, (flags & CLONE_THREAD) ? 0 : (int)((flags & 0xC00) | 1), (flags & CLONE_FS) != 0, flags & CLONE_NEW_ANY);
 	}
 	uint32_t *ctid = (flags & CLONE_CSETTID) ? (uint32_t *)a[ARCH_CLONE_ARG_CTID] : NULL;
 	/* its own stack, if it gave one; the low byte is the exit signal */
@@ -985,13 +991,19 @@ static long syscall_clone3_go(const void *arg)
 		 * without it is a spawn, so give it a private (COW) space + that stack. */
 		return sys_vfork(newsp, flags);
 	}
-	if ((flags & CLONE_VM) && (flags & CLONE_NEW_ANY)) return -EINVAL;
+	/* namespaces for a process that shares the memory, as Linux allows
+	 * (clone09: CLONE_NEWNET | CLONE_VM); not for a thread, and a pid
+	 * namespace only through fork's path, so those stay EINVAL here; and
+	 * Linux's own: a new mount or user namespace may not share CLONE_FS */
+	if ((flags & CLONE_VM) && (flags & CLONE_NEW_ANY) &&
+	    ((flags & CLONE_THREAD) || (flags & CLONE_NEWPID))) return -EINVAL;
+	if ((flags & (CLONE_NEWNS | CLONE_NEWUSER)) && (flags & CLONE_FS)) return -EINVAL;
 	if (flags & CLONE_VM) {
 		uint32_t *ptid = (flags & CLONE_PTID) ? (uint32_t*)ca.parent_tid : NULL;
 		uint64_t tls   = (flags & CLONE_SETTLS) ? ca.tls : 0;
 		uint32_t *clear_tid = (flags & CLONE_CTID)    ? (uint32_t*)ca.child_tid : NULL;
 		uint32_t *set_tid   = (flags & CLONE_CSETTID) ? (uint32_t*)ca.child_tid : NULL;
-		return (long)proc_clone_thread_ex(newsp, tls, clear_tid, ptid, set_tid, (flags & CLONE_THREAD) ? 0 : (int)((flags & 0xC00) | 1), (flags & CLONE_FS) != 0);
+		return (long)proc_clone_vm_ns(newsp, tls, clear_tid, ptid, set_tid, (flags & CLONE_THREAD) ? 0 : (int)((flags & 0xC00) | 1), (flags & CLONE_FS) != 0, flags & CLONE_NEW_ANY);
 	}
 	return (long)proc_fork_settid(flags | CLONE_KEXITSIG | (ca.exit_signal & 0xff), ca.stack ? newsp : 0,
 	                              (flags & CLONE_CSETTID) ? (uint32_t *)ca.child_tid : NULL);

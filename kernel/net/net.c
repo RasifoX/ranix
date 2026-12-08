@@ -194,6 +194,11 @@ net_namespace_t *net_ns_create(void)
     ns->refcount = 1;
     ns->inum     = ns_inum_alloc();
     ns->owner = user_ns_get(current_user_ns());   /* unshare(USER|NET): the new user ns */
+    /* IPv4's all/default settings are inherited from the first namespace, as
+     * Linux does with net.core.devconf_inherit_init_net at 0 (LTP clone09) */
+    ns->conf_all_tag     = init_net_ns.conf_all_tag;
+    ns->conf_default_tag = init_net_ns.conf_default_tag;
+    ns->lo.conf_tag      = ns->conf_default_tag;
     memcpy(ns->lo.name, "lo", 3);
     ns->lo.ip      = 0x7f000001;       /* 127.0.0.1, isolated to this ns */
     ns->lo.mask    = 0xff000000;
@@ -222,6 +227,7 @@ void net_register(netdev_t *dev)
         devs = nb; devs_cap = nc;
     }
     if (!dev->net_ns) dev->net_ns = current_net_ns();
+    if (dev != &dev->net_ns->lo) dev->conf_tag = dev->net_ns->conf_default_tag;   /* a new device: its namespace's default */
     devs[ndevs++] = dev;
     spin_unlock_irq(&devs_lock, df);
     route4_sync_dev(dev);   /* a driver's static address is routed at once */
