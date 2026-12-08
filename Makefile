@@ -664,7 +664,7 @@ endif
 # the test one) is a prerequisite: a DEMO ISO built after a suite run kept every
 # test binary still sitting in build/initramfs (352 MB instead of 186) and, with
 # no file newer, could even be the test image itself with /test.sh in it.
-INITRAMFS_MODE = $(BUILD_DIR)/initramfs-$(if $(DEMO),demo,full).mode
+INITRAMFS_MODE = $(BUILD_DIR)/initramfs-$(if $(DEMO),demo,full)$(if $(NO_ARCH_TREE),-noarch,).mode
 $(INITRAMFS_MODE):
 	@mkdir -p $(BUILD_DIR)
 	@rm -f $(BUILD_DIR)/initramfs-*.mode
@@ -740,7 +740,9 @@ $(BUILD_DIR)/initramfs.cpio: $(USER_CORE_BINS) $(USER_TEST_BINS) $(BASH_CACHED) 
 		cp "$(DEB_ROOTFS)/hello.deb" $(BUILD_DIR)/initramfs/var/cache/hello.deb; \
 		[ -f "$(DEB_ROOTFS)/hello-gz.deb" ] && cp "$(DEB_ROOTFS)/hello-gz.deb" $(BUILD_DIR)/initramfs/var/cache/hello-gz.deb; \
 	fi
-	@if [ "$(ARCH)" = "x86_64" ] && [ -f "$(ARCH_STAMP)" ]; then \
+	@# NO_ARCH_TREE=1: an image without the Arch userland (pacman), e.g. one
+	@# published with its third-party sources alongside, whose Arch part has none
+	@if [ "$(ARCH)" = "x86_64" ] && [ -f "$(ARCH_STAMP)" ] && [ -z "$(NO_ARCH_TREE)" ]; then \
 		rm -rf $(BUILD_DIR)/initramfs/opt/arch $(BUILD_DIR)/initramfs/srv/pacmanrepo \
 		       $(BUILD_DIR)/initramfs/var/cache/pacman; \
 		(cd "$(ARCH_ROOTFS)" && find . -name '.stamp*' -prune -o -print | cpio -pdu --quiet "$(CURDIR)/$(BUILD_DIR)/initramfs" 2>/dev/null); \

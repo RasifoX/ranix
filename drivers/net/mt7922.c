@@ -209,7 +209,7 @@ static uint8_t *mt_read_file(const char *path, size_t *len)
  * polled). Left as it was, with bus mastering on, the WFDMA engines running and
  * the firmware producing events, the card was free to write host memory; Nitro
  * froze a few seconds after "firmware stage up" every time and ran with
- * mt7922.off (12-02, a tester). Quiet it: host interrupts masked, both WFDMA
+ * mt7922.off (12-02). Quiet it: host interrupts masked, both WFDMA
  * engines stopped and idle, bus mastering off, until a data path takes the
  * card. mt7922.keepdma on the command line leaves it running (for that work). */
 static void mt_quiesce(void)

@@ -182,6 +182,7 @@ static int fill_meminfo(char *buf, size_t sz)
 		pb_str(&b, "SReclaimable:   "); pb_u64kib(&b, 0);
 		pb_str(&b, "SUnreclaim:     "); pb_u64kib(&b, slab);
 		pb_str(&b, "KernelStack:    "); pb_u64kib(&b, kstack_bytes > 0 ? (uint64_t)kstack_bytes : 0);
+		pb_str(&b, "PageTables:     "); pb_u64kib(&b, pt_pages > 0 ? (uint64_t)pt_pages * PAGE_SIZE : 0);
 		pb_str(&b, "VmallocUsed:    "); pb_u64kib(&b, vmalloc_used_bytes());
 	}
 	pb_str(&b, "AnonHugePages:  "); pb_u64kib(&b, huge2m_kb() * 1024);

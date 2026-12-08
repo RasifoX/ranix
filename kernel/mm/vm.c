@@ -51,6 +51,8 @@ static void *vm_alloc_page_oom(uint64_t va, int may_kill)
 	return pg;
 }
 
+int64_t pt_pages;   /* see pt_pages_add (vm.h) */
+
 static uint64_t kernel_pt_phys;
 static vm_space_t _kernel_vm_space;
 vm_space_t *kernel_vm_space = &_kernel_vm_space;

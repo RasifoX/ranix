@@ -56,7 +56,14 @@ static uint64_t alloc_table(void)
 	void *p = buddy_alloc(0);
 	if (!p) return 0;
 	memset((void *)PHYS_TO_VIRT(p), 0, PAGE_SIZE);
+	pt_pages_add(1);
 	return (uint64_t)p;
+}
+
+static void free_table(uint64_t phys)
+{
+	buddy_free(phys, 0);
+	pt_pages_add(-1);
 }
 
 /* The PML4 the CPU reaches for user VA. In 5-level it lives under pml5[0], so
@@ -108,7 +115,7 @@ vm_space_t *vm_create(void)
 		/* User PML4 is purely user (empty); kernel mappings come from the
 		 * shared boot PML4 via pml5[504]/[511]. */
 		uint64_t pml5_phys = alloc_table();
-		if (!pml5_phys) { buddy_free(pml4_phys, 0); buddy_free(VIRT_TO_PHYS(vs), 0); return NULL; }
+		if (!pml5_phys) { free_table(pml4_phys); buddy_free(VIRT_TO_PHYS(vs), 0); return NULL; }
 		uint64_t *pml5 = (uint64_t *)PHYS_TO_VIRT(pml5_phys);
 		pml5[0]          = pml4_phys      | PTE_P | PTE_W | PTE_U;
 		pml5[PML5_DMAP]  = (uint64_t)pml4 | PTE_P | PTE_W;
@@ -192,18 +199,18 @@ void vm_destroy(vm_space_t *vs)
 						freed += PAGE_SIZE * anon_page_put(l1[l] & PA_MASK);
 					}
 				}
-				buddy_free(l1_phys, 0);
+				free_table(l1_phys);
 			}
-			buddy_free(l2_phys, 0);
+			free_table(l2_phys);
 		}
-		buddy_free(l3_phys, 0);
+		free_table(l3_phys);
 	}
 
 	cgroup_uncharge_mem(vs, freed);
 	cgroup_vm_release(vs);
 
-	buddy_free(l4_phys, 0);                                  /* user PML4 */
-	if (la57) buddy_free((uint64_t)vs->root, 0);     /* PML5 */
+	free_table(l4_phys);                                     /* user PML4 */
+	if (la57) free_table((uint64_t)vs->root);        /* PML5 */
 	vs->magic = 0;                                   /* poison before free: trips a later use-after-free */
 	buddy_free(VIRT_TO_PHYS(vs), 0);
 }
@@ -292,7 +299,7 @@ int vm_map_huge(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 	pd[(vaddr >> 21) & 0x1FF] = entry;
 	/* replacing a 4K leaf table (THP collapse): reclaim the now-orphaned table */
 	if ((old & PTE_P) && !(old & PTE_PS)) {
-		buddy_free(old & ~0xFFFUL, 0);
+		free_table(old & ~0xFFFUL);
 		cgroup_uncharge_mem(vs, PAGE_SIZE);
 		vs->pt_charged -= PAGE_SIZE;
 	}
@@ -601,7 +608,7 @@ vm_space_t *vm_copy(vm_space_t *vs)
 
 	if (la57) {
 		uint64_t pml5_phys = alloc_table();
-		if (!pml5_phys) { buddy_free(root_phys, 0); goto oom; }
+		if (!pml5_phys) { free_table(root_phys); goto oom; }
 		uint64_t *pml5 = (uint64_t *)PHYS_TO_VIRT(pml5_phys);
 		pml5[0]          = root_phys      | PTE_P | PTE_W | PTE_U;
 		pml5[PML5_DMAP]  = (uint64_t)pml4 | PTE_P | PTE_W;

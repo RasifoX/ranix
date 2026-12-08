@@ -4,6 +4,7 @@
  */
 #include <errno.h>
 #include <unistd.h>
+#include <stdio.h>
 #include <sys/wait.h>
 #include <sys/ioctl.h>
 #include <fcntl.h>
@@ -130,12 +131,16 @@ int main(void)
                            /* the image's CPython keeps its library in one zip (as the suite runs it) */
                            "PYTHONHOME=/usr", "PYTHONPATH=/usr/lib/python312.zip", NULL };
     {
-        static const char hello[] =
+        /* only what this image has: a demo built without the Arch tree has no pacman */
+        char hello[320];
+        int n = snprintf(hello, sizeof hello,
             "\nRanix: a shell on the kernel itself, no Linux underneath.\n"
-            "  Try: uname -a | cat /proc/cpuinfo | python3 | apk.static --version | ls /opt/arch\n"
-            "  Leave: poweroff -f\n\n";
+            "  Try: uname -a | cat /proc/cpuinfo | python3 | apk.static --version%s%s\n"
+            "  Leave: poweroff -f\n\n",
+            access("/usr/bin/apt-get", X_OK) == 0 ? " | apt-get update" : "",
+            access("/opt/arch", F_OK) == 0 ? " | pacman -Sy" : "");
         int c = open("/dev/console", O_WRONLY);
-        if (c >= 0) { write(c, hello, sizeof(hello) - 1); close(c); }
+        if (c >= 0 && n > 0) { write(c, hello, (size_t)n); close(c); }
     }
 
     while (1) {

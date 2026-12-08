@@ -104,10 +104,11 @@ static uint64_t *alloc_pt(void)
 	if (!p) return NULL;
 	uint64_t *t = (uint64_t *)(uintptr_t)PHYS_TO_VIRT((uint64_t)(uintptr_t)p);
 	memset(t, 0, PAGE_SIZE);
+	pt_pages_add(1);
 	return t;
 }
 
-static void free_pt(uint64_t *t) { buddy_free(VIRT_TO_PHYS((uint64_t)(uintptr_t)t), 0); }
+static void free_pt(uint64_t *t) { buddy_free(VIRT_TO_PHYS((uint64_t)(uintptr_t)t), 0); pt_pages_add(-1); }
 
 static void pgd_fill(uint32_t *pgd)
 {
@@ -154,6 +155,7 @@ vm_space_t *vm_create(void)
 	vs->fault_lock = (spinlock_t)SPINLOCK_INIT;
 	void *pgd = buddy_alloc(1);                /* 8 KB */
 	if (!pgd) { buddy_free((uint64_t)(uintptr_t)vs_phys, 0); return NULL; }
+	pt_pages_add(2);                           /* the 8 KB pgd is a table too */
 	pgd_fill((uint32_t *)(uintptr_t)PHYS_TO_VIRT((uint64_t)(uintptr_t)pgd));
 	vs->root = (uint64_t *)pgd;
 	vs->refcount = 1;
@@ -196,6 +198,7 @@ void vm_destroy(vm_space_t *vs)
 	cgroup_vm_release(vs);
 	tlb_flush_all();
 	buddy_free((uint64_t)(uintptr_t)vs->root, 1);
+	pt_pages_add(-2);
 	vs->magic = 0;
 	buddy_free(VIRT_TO_PHYS((uint64_t)(uintptr_t)vs), 0);
 }

@@ -316,13 +316,14 @@ check "etc-hosts"    "localhost"     "$(grep localhost /etc/hosts | awk '{print 
 check "etc-resolv"   "nameserver"    "$(awk 'NR==1{print $1}' /etc/resolv.conf)"
 check "etc-passwd"   "root"          "$(awk -F: 'NR==1{print $1}' /etc/passwd)"
 # the kernel's own memory in /proc/meminfo, as free and leak hunts read it
-MI=$(awk '/^(Slab|SUnreclaim|KernelStack):/ && $2>0 {n++} /^(SReclaimable|VmallocUsed):/ {n++} END{print n+0}' /proc/meminfo)
-check "meminfo-kernel"  "5"  "$MI"
-# KernelStack follows tasks: 200 that came and went leave it where it was
-KS0=$(awk '/^KernelStack:/{print $2}' /proc/meminfo)
+MI=$(awk '/^(Slab|SUnreclaim|KernelStack|PageTables):/ && $2>0 {n++} /^(SReclaimable|VmallocUsed):/ {n++} END{print n+0}' /proc/meminfo)
+check "meminfo-kernel"  "6"  "$MI"
+# KernelStack and PageTables follow tasks: 200 that came and went leave them where they were
+KS0=$(awk '/^KernelStack:/{print $2}' /proc/meminfo); PT0=$(awk '/^PageTables:/{print $2}' /proc/meminfo)
 for i in $(seq 1 200); do /bin/true & done; wait; sleep 1
-KS1=$(awk '/^KernelStack:/{print $2}' /proc/meminfo)
+KS1=$(awk '/^KernelStack:/{print $2}' /proc/meminfo); PT1=$(awk '/^PageTables:/{print $2}' /proc/meminfo)
 check "meminfo-kstack-back"  "ok"  "$([ $((KS1 - KS0)) -lt 256 ] && echo ok || echo "$KS0 -> $KS1 kB")"
+check "meminfo-pt-back"      "ok"  "$([ $((PT1 - PT0)) -lt 256 ] && echo ok || echo "$PT0 -> $PT1 kB")"
 check "c-nss"        "OK"            "$(timeout 8 /bin/test_nss 2>/dev/null)"
 check "c-statx"      "OK"            "$(timeout 8 /bin/test_statx 2>/dev/null)"
 check "c-utimensnf"   "OK" "$(timeout 8 /bin/test_utimensnf 2>&1 | tail -1)"

@@ -1,5 +1,67 @@
 # Ranix release notes
 
+## 0.9.3 (2026-12-08)
+
+Three weeks of work since 0.9.1 (0.9.2 was the same code under a new
+licence notice). Still experimental: x86_64 is the main target, aarch64 and
+32-bit MIPS are in the tree; do not run it on a machine whose data you cannot
+afford to lose. A bootable image to try it in QEMU is published separately,
+with the source of everything inside it.
+
+### Filesystems
+
+- ext4: read-write with `metadata_csum` (the `mkfs.ext4` defaults),
+  extent-mapped files (write, truncate, fallocate, punch hole,
+  SEEK_DATA/SEEK_HOLE), and jbd2 checksum v2/v3 journals written and
+  replayed, so an ext4 Linux has mounted is safe to use.
+- FAT12/16/32 with VFAT long names and exFAT: full read-write, FIBMAP and
+  FIEMAP, swap files on them.
+- Large directories in constant time (ext2/4, tmpfs, ramfs); `rename` with
+  RENAME_EXCHANGE and RENAME_NOREPLACE in one step; O_PATH and O_CREAT keep
+  a file that is removed before its open finishes.
+- Mount flags, `/proc/mounts`, mountinfo and `statfs` as Linux writes them;
+  bind and move mounts; read-only remount waits for writers.
+
+### Memory and cgroups
+
+- A cgroup at `memory.max` swaps its own pages instead of dying, with
+  `memory.swap.current`; cgroup v2 `subtree_control`, delegation,
+  `cgroup.kill`, `memory.stat` and CLONE_INTO_CGROUP.
+- Swap: zram and swap files (also on preallocated ext4 blocks), 23 areas,
+  pages come back by themselves when memory is plentiful again.
+- VMAs in an address-ordered tree, region merging, MAP_GROWSDOWN,
+  `remap_file_pages`, `/proc/PID/smaps`, `smaps_rollup` and `pagemap`.
+- `/proc/meminfo` shows the kernel's own memory (Slab, KernelStack,
+  PageTables, VmallocUsed).
+
+### Processes, signals, IPC
+
+- Privilege is a capability, not uid 0; `exec` passes only the ambient set.
+- clone/clone3 exit signals, CLONE_PIDFD, CLONE_VM namespaces;
+  `pidfd_getfd`; SysV semaphores with SEM_UNDO and `semtimedop`; message
+  queues and shared memory sized as Linux.
+- `sigwaitinfo`/`sigtimedwait` no longer miss a signal sent as they sleep;
+  nice values weight the CPU share as CFS does.
+
+### Network and drivers
+
+- Intel e1000 (QEMU's and VirtualBox's default card), DHCP and IPv6 SLAAC
+  on every card; netconsole; `/proc/sys/net/ipv4/conf` per namespace.
+- Serial console input keeps its order with several CPUs (a pasted line
+  came out shuffled).
+- Up to 4096 pseudo-terminals made on demand; `/sys/block/*/queue`,
+  STATX_DIOALIGN; `/sys/firmware/efi` on a UEFI boot.
+
+### Robustness
+
+- Found and fixed by an unprivileged syscall fuzzer running on real
+  hardware, and by LTP: an unprivileged pipe loop that reset the machine,
+  stale stack reads in backtraces, a vDSO deadlock at a leap second, and
+  many smaller ones; every fix comes with a test (1,050 in the suite).
+- Incremental builds rebuild assembly when its headers change and relink
+  when the linker script does.
+- `THANKS.md` lists people whose bug reports get fixed.
+
 ## 0.9.2 (2026-12-07)
 
 The same code as 0.9.1. Ranix is now developed under Staz Labs: the licence,

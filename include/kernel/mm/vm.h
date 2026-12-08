@@ -174,6 +174,11 @@ void        vma_split_locked(vm_space_t *vs, struct vma *v, uint64_t lo, uint64_
 extern int vm_max_map_count;
 void vma_free_space(vm_space_t *vs);
 
+/* Page-table pages in use, kernel and user: /proc/meminfo PageTables. Each
+ * architecture's table allocator and every place that frees a table call it. */
+extern int64_t pt_pages;
+static inline void pt_pages_add(long n) { __atomic_add_fetch(&pt_pages, n, __ATOMIC_RELAXED); }
+
 /* vm_handle_fault: the page is past the end of the file it maps (SIGBUS, BUS_ADRERR) */
 /* What a fault resolver returns besides 0 (done) and -1 (SIGSEGV). One list,
  * so no two codes can share a value: FAULT_MEMCG once took -3, the value of

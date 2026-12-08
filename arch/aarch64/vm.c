@@ -41,7 +41,14 @@ static uint64_t alloc_table(void)
 	void *p = buddy_alloc(0);
 	if (!p) return 0;
 	memset((void *)PHYS_TO_VIRT(p), 0, PAGE_SIZE);
+	pt_pages_add(1);
 	return (uint64_t)p;
+}
+
+static void free_table(uint64_t phys)
+{
+	buddy_free(phys, 0);
+	pt_pages_add(-1);
 }
 
 /* 48-bit VA / 4-level: vs->root is the L0 table. User VA sits under L0[0];
@@ -133,8 +140,8 @@ vm_space_t *vm_create(void)
 	uint64_t l0_phys = alloc_table();
 	uint64_t l1_phys = alloc_table();
 	if (!l0_phys || !l1_phys) {
-		if (l0_phys) buddy_free(l0_phys, 0);
-		if (l1_phys) buddy_free(l1_phys, 0);
+		if (l0_phys) free_table(l0_phys);
+		if (l1_phys) free_table(l1_phys);
 		buddy_free(VIRT_TO_PHYS(vs), 0);
 		return NULL;
 	}
@@ -217,16 +224,16 @@ void vm_destroy(vm_space_t *vs)
 			}
 			/* Don't free kernel-inherited L3 tables (e.g. framebuffer split).
 			 * They are shared via the private L2 copy and must not be recycled. */
-			if (is_user_l3) buddy_free(l3_phys, 0);
+			if (is_user_l3) free_table(l3_phys);
 		}
-		buddy_free(l2_phys, 0);
+		free_table(l2_phys);
 	}
 
 	cgroup_uncharge_mem(vs, freed);
 	cgroup_vm_release(vs);
 
-	buddy_free(l1_phys, 0);            /* user L1 */
-	buddy_free((uint64_t)vs->root, 0); /* L0 */
+	free_table(l1_phys);               /* user L1 */
+	free_table((uint64_t)vs->root);    /* L0 */
 	vs->magic = 0;                     /* poison before free: trips a later use-after-free */
 	buddy_free(VIRT_TO_PHYS(vs), 0);
 }
@@ -346,7 +353,7 @@ int vm_map_huge(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 	__asm__ volatile("dsb ishst; tlbi vaae1is, %0; dsb ish; isb"
 	                 :: "r"((vaddr & ~0x1FFFFFUL) >> 12) : "memory");
 	/* replacing a 4K leaf table (THP collapse): reclaim the orphaned table */
-	if ((old & PTE_VALID) && (old & 3) == 3) buddy_free(old & ~0xFFFUL, 0);
+	if ((old & PTE_VALID) && (old & 3) == 3) free_table(old & ~0xFFFUL);
 	if (flags & VM_USER) huge2m_account(1);
 	return 0;
 }
@@ -639,8 +646,8 @@ vm_space_t *vm_copy(vm_space_t *vs)
 	uint64_t l0_phys     = alloc_table();   /* new L0 */
 	uint64_t l1_new_root = alloc_table();   /* new user L1 */
 	if (!l0_phys || !l1_new_root) {
-		if (l0_phys) buddy_free(l0_phys, 0);
-		if (l1_new_root) buddy_free(l1_new_root, 0);
+		if (l0_phys) free_table(l0_phys);
+		if (l1_new_root) free_table(l1_new_root);
 		goto oom;
 	}
 	((uint64_t *)PHYS_TO_VIRT(l0_phys))[0] = l1_new_root | L12_TABLE;
