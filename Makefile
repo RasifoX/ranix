@@ -653,7 +653,18 @@ DEB_DEP = $(DEB_STAMP)
 ARCH_DEP = $(ARCH_STAMP)
 endif
 
-$(BUILD_DIR)/initramfs.cpio: $(USER_CORE_BINS) $(USER_TEST_BINS) $(BASH_CACHED) $(DROPBEAR_BIN) $(CURL_BIN) $(SSL_SERVER_BIN) $(PYTHON_BIN) $(APK_STATIC_BIN) $(APK_KEYS_DIR) $(APK_CACERTS) $(LDSO_SRC) $(GLIBC_TEST_DEP) $(DEB_DEP) $(ARCH_DEP) $(wildcard $(TEST_SCRIPT))
+# The staging tree starts empty every time, and which kind it is (DEMO=1 or
+# the test one) is a prerequisite: a DEMO ISO built after a suite run kept every
+# test binary still sitting in build/initramfs (352 MB instead of 186) and, with
+# no file newer, could even be the test image itself with /test.sh in it.
+INITRAMFS_MODE = $(BUILD_DIR)/initramfs-$(if $(DEMO),demo,full).mode
+$(INITRAMFS_MODE):
+	@mkdir -p $(BUILD_DIR)
+	@rm -f $(BUILD_DIR)/initramfs-*.mode
+	@touch $@
+
+$(BUILD_DIR)/initramfs.cpio: $(USER_CORE_BINS) $(USER_TEST_BINS) $(BASH_CACHED) $(DROPBEAR_BIN) $(CURL_BIN) $(SSL_SERVER_BIN) $(PYTHON_BIN) $(APK_STATIC_BIN) $(APK_KEYS_DIR) $(APK_CACERTS) $(LDSO_SRC) $(GLIBC_TEST_DEP) $(DEB_DEP) $(ARCH_DEP) $(wildcard $(TEST_SCRIPT)) $(INITRAMFS_MODE)
+	@rm -rf $(BUILD_DIR)/initramfs
 	@mkdir -p $(BUILD_DIR)/initramfs/bin $(BUILD_DIR)/initramfs/etc \
 	           $(BUILD_DIR)/initramfs/home/test $(CACHE_DIR)
 	@cp $(USER_CORE_BINS) $(BUILD_DIR)/initramfs/bin/
@@ -691,8 +702,8 @@ $(BUILD_DIR)/initramfs.cpio: $(USER_CORE_BINS) $(USER_TEST_BINS) $(BASH_CACHED) 
 	@chmod +x $(BUILD_DIR)/initramfs/bin/bash
 	@cp "$(CURL_BIN)" $(BUILD_DIR)/initramfs/bin/curl
 	@chmod +x $(BUILD_DIR)/initramfs/bin/curl
-	@cp "$(SSL_SERVER_BIN)" $(BUILD_DIR)/initramfs/bin/ssl_server
-	@chmod +x $(BUILD_DIR)/initramfs/bin/ssl_server
+	@if [ -z "$(DEMO)" ]; then cp "$(SSL_SERVER_BIN)" $(BUILD_DIR)/initramfs/bin/ssl_server; \
+		chmod +x $(BUILD_DIR)/initramfs/bin/ssl_server; fi    # the curl test's, with mbedTLS's public test key
 	@if [ -x "$(PYTHON_BIN)" ]; then \
 		cp "$(PYTHON_BIN)" $(BUILD_DIR)/initramfs/bin/python3; \
 		chmod +x $(BUILD_DIR)/initramfs/bin/python3; \
