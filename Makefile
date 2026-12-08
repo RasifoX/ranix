@@ -335,7 +335,9 @@ $(BUILD_DIR)/ikconfig.gz: kernel/linux.config Makefile
 	{ cat kernel/linux.config; echo "CONFIG_$(IKCONFIG_ARCH)=y"; } | gzip -9n > $@
 $(BUILD_DIR)/kernel/ikconfig.o: $(BUILD_DIR)/ikconfig.gz
 OBJS += $(SRCS_ASM:%.S=$(BUILD_DIR)/%.o)
-DEPS  = $(SRCS_C:%.c=$(BUILD_DIR)/%.d)
+# The .S files are built with -MMD too: their headers (asm/sleep.h offsets in
+# wakeup.S, autoconf) count, or a stale object links against a changed layout.
+DEPS  = $(SRCS_C:%.c=$(BUILD_DIR)/%.d) $(SRCS_ASM:%.S=$(BUILD_DIR)/%.d)
 -include $(DEPS)
 
 BUSYBOX_APK_aarch64 = https://dl-cdn.alpinelinux.org/alpine/v3.21/main/aarch64/busybox-static-1.37.0-r14.apk
@@ -970,7 +972,9 @@ userspace/test_tls: userspace/test_tls.c $(MBEDTLS_A)
 # Two-pass link for in-kernel panic symbolization: stage1 fixes .text addresses,
 # gen_ksyms emits the symbol table + build identity into .rodata (after .text,
 # so addresses stay valid), and the final link folds it in.
-$(BUILD_DIR)/ranix.stage1.elf: $(OBJS)
+# Both links follow the linker script: a changed layout with the old image
+# left in place booted to nothing, as an incremental build once did (KUYRUK 12-06).
+$(BUILD_DIR)/ranix.stage1.elf: $(OBJS) $(LINKER)
 	@mkdir -p $(dir $@)
 	$(LD) $(LDFLAGS) -T $(LINKER) $(OBJS) -o $@
 
@@ -978,7 +982,7 @@ $(BUILD_DIR)/ksyms.o: $(BUILD_DIR)/ranix.stage1.elf scripts/gen_ksyms.sh
 	sh scripts/gen_ksyms.sh $< $(ARCH) > $(BUILD_DIR)/ksyms_gen.c
 	$(CC) $(CFLAGS) -c $(BUILD_DIR)/ksyms_gen.c -o $@
 
-$(TARGET): $(OBJS) $(BUILD_DIR)/ksyms.o
+$(TARGET): $(OBJS) $(BUILD_DIR)/ksyms.o $(LINKER)
 	@mkdir -p $(dir $@)
 	$(LD) $(LDFLAGS) -T $(LINKER) $(OBJS) $(BUILD_DIR)/ksyms.o -o $@
 	@if [ "$(ARCH)" = "aarch64" ] && [ "$(BOARD)" != "raspi4" ]; then \
