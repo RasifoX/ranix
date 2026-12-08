@@ -83,6 +83,7 @@ void board_drivers_register(void)
 	nvme_init();
 	virtio_net_pci_init();
 	rtl8168_init();
+	e1000_init();               /* Intel 8254x: QEMU's and VirtualBox's default NIC */
 	hda_init();
 	nv_probe_init();           /* NVIDIA GPU: identify, BARs, MSI vector; nothing more yet */
 	rtw8723_init();

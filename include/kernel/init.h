@@ -36,6 +36,7 @@ void ahci_init(void);
 void nvme_init(void);
 void xhci_init(void);
 void rtl8168_init(void);
+void e1000_init(void);
 void rtw8723_init(void);
 void mt7922_init(void);           /* MediaTek MT7922 Wi-Fi: probe and register bring-up */
 void bcmgenet_init(void);                        /* Pi 4 built-in gigabit ethernet */

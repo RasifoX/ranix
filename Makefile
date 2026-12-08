@@ -257,6 +257,7 @@ else ifeq ($(ARCH),x86_64)
         drivers/net/virtio_net.c \
         drivers/virtio/virtio_pci.c \
         drivers/net/rtl8168.c \
+        drivers/net/e1000.c \
         drivers/net/rtw8723.c \
         drivers/net/mt7922.c \
         drivers/net/mt7922_hw.c \
@@ -387,7 +388,7 @@ PY_VER             = 3.12.3
 PY_XY              = 3.12
 PY_SRC_URL         = https://www.python.org/ftp/python/$(PY_VER)/Python-$(PY_VER).tgz
 
-.PHONY: all clean qemu image initramfs bash-static curl python apk-static test persisttest oomboottest dfboottest kcanaryboottest kdeepboottest irqdeepboottest reclaimboottest slowusbboottest kmutexboottest scriptinitboottest oldcpuboottest bootscreentest acpieventstest suspendtest hostpowertest hostnvtest hostwifitest safeboottest flakehunt vdso defconfig tinyconfig
+.PHONY: all clean qemu image initramfs bash-static curl python apk-static test persisttest oomboottest dfboottest kcanaryboottest kdeepboottest irqdeepboottest reclaimboottest slowusbboottest kmutexboottest scriptinitboottest oldcpuboottest e1000boottest bootscreentest acpieventstest suspendtest hostpowertest hostnvtest hostwifitest safeboottest flakehunt vdso defconfig tinyconfig
 
 # Switch the active .config to a committed preset and drop the stale generated
 # files so the next build regenerates them. defconfig = full build; tinyconfig =
@@ -1188,6 +1189,9 @@ scriptinitboottest:
 
 oldcpuboottest:
 	@bash tests/oldcpuboot.sh
+
+e1000boottest:
+	@bash tests/e1000boot.sh
 # The screen while booting and shutting down (quiet boot screen, Esc, errors,
 # the first message on the classic console): four short QEMU boots.
 bootscreentest: iso
