@@ -433,7 +433,7 @@ USER_CORE_BINS = userspace/init userspace/hello userspace/echo_server userspace/
 # Auto-discovered: the bench harness plus every userspace/test_*.c. Adding a
 # test_*.c is enough — no hand-editing this list (and no more merge conflicts
 # from everyone appending to it).
-USER_TEST_BINS = userspace/bench $(patsubst %.c,%,$(wildcard userspace/test_*.c))
+USER_TEST_BINS = userspace/bench $(patsubst %.c,%,$(wildcard userspace/test_*.c)) userspace/test_wximagedyn
 
 initramfs: $(BUILD_DIR)/initramfs.cpio
 
@@ -823,6 +823,10 @@ userspace/ranix-sess: userspace/ranix-sess.c $(BUILD_DIR)/sysnames.h
 userspace/test_dynamic: userspace/test_dynamic.c
 	@mkdir -p $(UDEP)
 	$(MUSL_CC) $(UDEPFLAGS) -O2 -o $@ $<
+# test_wximage, dynamically linked: the loader's segments and the program's under it
+userspace/test_wximagedyn: userspace/test_wximage.c
+	@mkdir -p $(UDEP)
+	$(MUSL_CC) -O2 -o $@ $<
 userspace/test_asess_dynprobe: userspace/test_asess_dynprobe.c
 	@mkdir -p $(UDEP)
 	$(MUSL_CC) $(UDEPFLAGS) -O2 -o $@ $<

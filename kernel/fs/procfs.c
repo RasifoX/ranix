@@ -662,7 +662,38 @@ static void pb_maps_line(pb_t *b, const vma_t *v)
 	pb_char(b, (v->flags & VMA_WRITE) ? 'w' : '-');
 	pb_char(b, (v->flags & VMA_EXEC)  ? 'x' : '-');
 	pb_char(b, (v->flags & VMA_SHARED) ? 's' : 'p');
-	pb_str(b, " 00000000 00:00 0\n");
+	/* a file's region names the file, as Linux: offset, device, inode, path
+	 * (the path from column 74). Tools find a program's and a library's
+	 * pages this way: gdb, perf, sanitizers, LTP landlock04's ".so" rules.
+	 * Every line used to say "00000000 00:00 0". */
+	const vfs_file_t *f = v->file;
+	if (!f || !f->inode) { pb_str(b, " 00000000 00:00 0\n"); return; }
+	char hex[17]; int hi = 16; uint64_t off = v->pgoff;
+	hex[16] = '\0';
+	do { hex[--hi] = "0123456789abcdef"[off & 0xf]; off >>= 4; } while (off || hi > 8);
+	pb_char(b, ' '); pb_str(b, hex + hi);
+	pb_str(b, " 00:");
+	pb_char(b, "0123456789abcdef"[(f->sdev >> 4) & 0xf]);
+	pb_char(b, "0123456789abcdef"[f->sdev & 0xf]);
+	pb_char(b, ' ');
+	char num[24]; int ni = 23; uint64_t ino = f->inode->ino;
+	num[23] = '\0';
+	do { num[--ni] = (char)('0' + ino % 10); ino /= 10; } while (ino);
+	pb_str(b, num + ni);
+	if (f->path[0]) {
+		/* Linux pads the line to 73 characters before the path */
+		int used = 0;
+		for (uint64_t x = v->vaddr; x; x >>= 4) used++;
+		if (used < 8) used = 8;
+		int used2 = 0;
+		for (uint64_t x = v->vaddr + v->size; x; x >>= 4) used2++;
+		if (used2 < 8) used2 = 8;
+		int col = used + 1 + used2 + 1 + 4 + 1 + (16 - hi) + 1 + 5 + 1 + (23 - ni);
+		for (; col < 73; col++) pb_char(b, ' ');
+		pb_char(b, ' ');
+		pb_str(b, f->path);
+	}
+	pb_char(b, '\n');
 }
 
 static int fill_proc_maps(char *buf, size_t sz, int pid)

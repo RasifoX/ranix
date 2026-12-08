@@ -226,6 +226,41 @@ static int elf_lazy_spans(vm_space_t *vm, vfs_file_t *lf, const elf64_hdr_t *hdr
 	return 0;
 }
 
+/* Each loaded segment as VMAs with its own permissions, and its present pages
+ * with the same: code r-x, read-only data r--, data rw-. A page two segments
+ * share is the later one's, as Linux gives it (each PT_LOAD is its own mmap,
+ * the later replacing the shared page), so it is never writable and
+ * executable at once. The lazy file spans are VMAs already; the rest of the
+ * segment (the eager pages, the bss) becomes anonymous VMAs. Holes between
+ * segments stay unmapped. Exec used to cover the whole image with one rwx VMA:
+ * a program could write its own code, and fault rwx memory into the holes. */
+static void elf_register_segments(vm_space_t *vm, const elf64_hdr_t *hdr,
+                                  const elf64_phdr_t *phdrs, uint64_t load_bias)
+{
+	const uint64_t pm = PAGE_SIZE - 1;
+	for (uint16_t i = 0; i < hdr->phnum; i++) {
+		const elf64_phdr_t *ph = &phdrs[i];
+		if (ph->type != PT_LOAD || ph->memsz == 0) continue;
+		uint64_t vbase = load_bias + ph->vaddr;
+		uint64_t s = vbase & ~pm, e = (vbase + ph->memsz + pm) & ~pm;
+		for (uint16_t j = 0; j < hdr->phnum; j++) {   /* the next segment's first page is its own */
+			const elf64_phdr_t *pj = &phdrs[j];
+			if (j == i || pj->type != PT_LOAD || pj->memsz == 0) continue;
+			uint64_t jb = load_bias + pj->vaddr, js = jb & ~pm;
+			if (jb > vbase && js < e) e = js > s ? js : s;
+		}
+		if (e <= s) continue;
+		uint32_t vmf = VM_USER | VM_READ, vaf = VMA_USER | VMA_READ;
+		if (ph->flags & ELF_PF_W) { vmf |= VM_WRITE; vaf |= VMA_WRITE; }
+		if (ph->flags & ELF_PF_X) { vmf |= VM_EXEC;  vaf |= VMA_EXEC; }
+		for (uint64_t va = s; va < e; va += PAGE_SIZE) {
+			uint64_t pa = arch_vm_get_paddr(vm->root, va);
+			if (pa) vm_map(vm, va, pa, vmf);   /* pass 1 gave a shared page the union */
+		}
+		vma_add_gaps_space(vm, s, e, vaf);
+	}
+}
+
 /* The file behind src when its image may be read lazily, held; else NULL */
 static vfs_file_t *elf_lazy_file(const elf_src_t *src)
 {
@@ -310,6 +345,7 @@ static int elf_load_src(vm_space_t *vm, const elf_src_t *src,
 	}
 
 	if (elf_copy_segments(vm, src, hdr, phdrs, load_bias, lazy) != 0) goto fail;
+	elf_register_segments(vm, hdr, phdrs, load_bias);
 
 	elf_sync_icache(vm, load_start, load_end);
 

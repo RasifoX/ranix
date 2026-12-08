@@ -903,6 +903,8 @@ check "c-truncmap"         "OK"                 "$(timeout 30 /bin/test_truncmap
 check "c-procleak"         "OK"                 "$(timeout 60 /bin/test_procleak 2>&1 | tail -1)"
 check "c-rmlist"           "OK"                 "$(mkdir -p /root/rmlist && timeout 120 /bin/test_rmlist /tmp /dev/shm /root/rmlist /mnt 2>&1 | tail -3 | tr '\n' ' ' | sed 's/ *$//;s/.* OK$/OK/'; rmdir /root/rmlist 2>/dev/null)"
 check "c-errleak"          "OK"                 "$(timeout 120 /bin/test_errleak 2>&1 | tail -1)"
+check "c-wximage"          "OK"                 "$(timeout 30 /bin/test_wximage 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+check "c-wximage-dynamic"  "OK"                 "$(timeout 30 /bin/test_wximagedyn dynamic 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-landlock"         "OK"                 "$(timeout 120 /bin/test_landlock 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//;s/^OK$/OK/')"
 check "c-landlock-user"    "OK"                 "$(timeout 120 su test -s /bin/sh -c /bin/test_landlock 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//;s/^OK$/OK/')"
 check "c-ext2bigdir"        "OK"                 "$(timeout 120 /bin/test_ext2bigdir /mnt2 2>&1 | tail -1)"

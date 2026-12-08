@@ -352,23 +352,29 @@ static int vma_replace_file(process_t *p, uint64_t va, uint64_t len, uint32_t fl
 
 /* VMAs over the parts of [lo, hi) no VMA covers yet: exec's record of the
  * image's eagerly loaded pages, around the file regions the loader made. */
-void vma_add_gaps(process_t *p, uint64_t lo, uint64_t hi, uint32_t flags)
+/* The parts of [lo, hi) no VMA covers become anonymous VMAs with flags; the
+ * space need not be any task's yet (exec builds the new image's first). */
+void vma_add_gaps_space(vm_space_t *vs, uint64_t lo, uint64_t hi, uint32_t flags)
 {
-	if (!p->vm) return;
-	uint64_t f = spin_lock_irq(&p->vm->fault_lock);
+	uint64_t f = spin_lock_irq(&vs->fault_lock);
 	while (lo < hi) {
 		uint64_t next = hi;   /* start of the first VMA at or above lo, or its end if lo is in it */
 		int inside = 0;
-		for (vma_t *v = p->vm->vmas; v; v = v->next) {
+		for (vma_t *v = vs->vmas; v; v = v->next) {
 			uint64_t ve = v->vaddr + v->size;
 			if (lo >= v->vaddr && lo < ve) { inside = 1; next = ve; break; }
 			if (v->vaddr > lo && v->vaddr < next) next = v->vaddr;
 		}
 		if (next > hi) next = hi;
-		if (!inside && !vma_add_locked(p->vm, lo, next - lo, flags)) break;
+		if (!inside && !vma_add_locked(vs, lo, next - lo, flags)) break;
 		lo = next;
 	}
-	spin_unlock_irq(&p->vm->fault_lock, f);
+	spin_unlock_irq(&vs->fault_lock, f);
+}
+
+void vma_add_gaps(process_t *p, uint64_t lo, uint64_t hi, uint32_t flags)
+{
+	if (p->vm) vma_add_gaps_space(p->vm, lo, hi, flags);
 }
 
 /* A file region, filled at the fault, in a space no task runs yet (exec builds
