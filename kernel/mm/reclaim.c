@@ -21,6 +21,7 @@
 #include <kernel/mm/pmm.h>
 #include <kernel/mm/buddy.h>
 #include <kernel/proc.h>
+#include <kernel/cgroup.h>
 #include <kernel/board.h>
 #include <kernel/config.h>
 #include <kernel/kprintf.h>
@@ -194,6 +195,32 @@ static long reclaim_anon(long want)
 		got += reclaim_space(vs, want - got, &full);
 		vm_destroy(vs);                  /* the pin */
 		if (full) break;
+	}
+	mutex_unlock(&reclaim_lock);
+	return got;
+}
+
+/* A cgroup at memory.max: send its own spaces' pages out, not anyone else's,
+ * and count what left its memory.current (a page moves its charge as its entry
+ * goes out, before the write). Linux's try_to_free_mem_cgroup_pages. */
+long swap_reclaim_cg(void *cg, long want)
+{
+	long got = 0;
+	if (!swap_active()) return 0;
+	mutex_lock(&reclaim_lock);
+	swap_writeback_pending();
+	int n = task_count();
+	for (int i = 0; i < n && got < want; i++) {
+		vm_space_t *vs = proc_get_vm(i);
+		if (!vs) continue;
+		if (cgroup_vm_within(vs, cg)) {
+			long before = vs->swap_charged;
+			int full = 0;
+			reclaim_space(vs, want - got, &full);
+			got += (vs->swap_charged - before) / PAGE_SIZE;
+			if (full) { vm_destroy(vs); break; }
+		}
+		vm_destroy(vs);                  /* the pin */
 	}
 	mutex_unlock(&reclaim_lock);
 	return got;

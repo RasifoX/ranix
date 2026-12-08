@@ -38,6 +38,13 @@ int  cgroup_charge_to(void *owner, long n, int force);
 void cgroup_file_uncharge(void *owner, long n);   /* pages gone, file stays */
 void cgroup_file_release(void *owner, long n);   /* the pages freed with the file; owner may be NULL */
 void cgroup_vm_release(vm_space_t *vm);     /* last reference gone */
+/* memory.swap.current: a page of vm's that goes out moves its charge to swap
+ * and back when it comes in, so a cgroup at memory.max makes room by swapping */
+void cgroup_swap_out(vm_space_t *vm, long n);
+void cgroup_swap_in(vm_space_t *vm, long n);
+int  cgroup_uncharge_swap(vm_space_t *vm, long n);  /* 1: it was charged as swap */
+void *cgroup_mem_over(vm_space_t *vm, void *cg, long n);   /* the cgroup a charge of n would exceed, or NULL */
+int  cgroup_vm_within(vm_space_t *vm, void *cg);          /* vm is charged inside cg's subtree */
 void *cgroup_session_create(const char *name, long mem_max, long pids_max, long avail, long reserve);
 void cgroup_put(void *cg);
 void cgroup_mem_usage(void *cg, long *cur, long *max);

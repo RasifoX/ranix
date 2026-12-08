@@ -52,6 +52,7 @@ typedef struct {
 	void      *mem_cg;     /* cgroup holding mem_charged, set by the first charge */
 	long       mem_charged;/* bytes this space asked for; the OOM killer's score */
 	long       pt_charged; /* of which page tables, freed with the space */
+	long       swap_charged;/* bytes of its pages out on swap: memory.swap.current, off memory.current */
 	long       rss_hiwater;/* peak of rss - pt_charged: getrusage ru_maxrss */
 	long       rss;        /* bytes mapped here (shared ones too) plus page tables: VmRSS, the
 	                        * OOM score. mem_charged counts what this space paid for; a page
@@ -174,6 +175,14 @@ extern int vm_max_map_count;
 void vma_free_space(vm_space_t *vs);
 
 /* vm_handle_fault: the page is past the end of the file it maps (SIGBUS, BUS_ADRERR) */
-#define VM_FAULT_SIGBUS (-3)
+/* What a fault resolver returns besides 0 (done) and -1 (SIGSEGV). One list,
+ * so no two codes can share a value: FAULT_MEMCG once took -3, the value of
+ * VM_FAULT_SIGBUS, and a file page past EOF then sent vm_handle_fault round
+ * its reclaim loop for good (test_truncmap, a CPU stuck in the kernel). */
+enum {
+	FAULT_NOMEM     = -2,   /* the allocation failed: reclaim, then try again (vm.c) */
+	VM_FAULT_SIGBUS = -3,   /* past the end of the file behind a mapping */
+	FAULT_MEMCG     = -4,   /* the cgroup's memory.max refused: reclaim the cgroup, try again (vm.c) */
+};
 
 #endif

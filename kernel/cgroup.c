@@ -47,6 +47,7 @@ typedef struct cgroup {
 	long            nr_procs;   /* processes in this subtree */
 	long            mem_max;    /* memory.max bytes, -1 = unlimited */
 	long            mem_cur;    /* memory.current bytes in this subtree */
+	long            swap_cur;   /* memory.swap.current: its pages out on swap */
 	int             frozen;     /* cgroup.freeze: 1 = this subtree is frozen */
 	int             cpu_weight; /* cpu.weight: 1..10000, default 100 */
 	uint8_t         subtree;    /* cgroup.subtree_control: CG_C_* its children get */
@@ -71,6 +72,14 @@ static void cg_mem_add(cgroup_t *cg, long n)
 	for (cgroup_t *c = cg; c; c = c->parent) {
 		c->mem_cur += n;
 		if (c->mem_cur < 0) c->mem_cur = 0;
+	}
+}
+
+static void cg_swap_add(cgroup_t *cg, long n)
+{
+	for (cgroup_t *c = cg; c; c = c->parent) {
+		c->swap_cur += n;
+		if (c->swap_cur < 0) c->swap_cur = 0;
 	}
 }
 
@@ -338,9 +347,76 @@ void cgroup_note_mapped(vm_space_t *vm, long n)
 	spin_unlock_irq(&cg_lock, f);
 }
 
+/* Swap, as cgroup v2 counts it: memory.current is what is in RAM, and a page
+ * that goes out moves its charge to memory.swap.current until it comes back or
+ * its slot is freed. Without that, swapping freed no room under memory.max and
+ * a cgroup at its limit was killed with swap free (LTP swapon01: SIGSEGV).
+ * Only a page that was this space's alone moves (the caller checks): the charge
+ * of a page shared after fork stays where it is, as cgroup_unmap_mem's does. */
+void cgroup_swap_out(vm_space_t *vm, long n)
+{
+	uint64_t f = spin_lock_irq(&cg_lock);
+	if (vm->mem_cg && vm->mem_charged - vm->pt_charged >= n) {
+		vm->mem_charged -= n;
+		cg_mem_add(vm->mem_cg, -n);
+		vm->swap_charged += n;
+		cg_swap_add(vm->mem_cg, n);
+	}
+	spin_unlock_irq(&cg_lock, f);
+}
+
+/* Back in RAM. It may take the cgroup a page over memory.max, as a page table
+ * does; the next fault there makes room again. */
+void cgroup_swap_in(vm_space_t *vm, long n)
+{
+	uint64_t f = spin_lock_irq(&cg_lock);
+	if (vm->mem_cg && vm->swap_charged >= n) {
+		vm->swap_charged -= n;
+		cg_swap_add(vm->mem_cg, -n);
+		vm->mem_charged += n;
+		cg_mem_add(vm->mem_cg, n);
+	}
+	spin_unlock_irq(&cg_lock, f);
+}
+
+int cgroup_uncharge_swap(vm_space_t *vm, long n)
+{
+	int took = 0;
+	uint64_t f = spin_lock_irq(&cg_lock);
+	if (vm->mem_cg && vm->swap_charged >= n) {
+		vm->swap_charged -= n;
+		cg_swap_add(vm->mem_cg, -n);
+		took = 1;
+	}
+	spin_unlock_irq(&cg_lock, f);
+	return took;
+}
+
+/* The nearest cgroup, from vm's own up, that a charge of n would take over its
+ * memory.max: the one whose subtree must make room. */
+void *cgroup_mem_over(vm_space_t *vm, void *cgp, long n)
+{
+	uint64_t f = spin_lock_irq(&cg_lock);
+	cgroup_t *cg = vm->mem_cg ? vm->mem_cg : cgp ? (cgroup_t *)cgp : &cgroup_root, *over = NULL;
+	for (cgroup_t *c = cg; c && !over; c = c->parent)
+		if (c->mem_max >= 0 && c->mem_cur + n > c->mem_max) over = c;
+	spin_unlock_irq(&cg_lock, f);
+	return over;
+}
+
+int cgroup_vm_within(vm_space_t *vm, void *cgp)
+{
+	int in = 0;
+	uint64_t f = spin_lock_irq(&cg_lock);
+	for (cgroup_t *c = vm->mem_cg; c && !in; c = c->parent) in = c == cgp;
+	spin_unlock_irq(&cg_lock, f);
+	return in;
+}
+
 /* The space is gone, its pages uncharged as they went: what is left is its tables. */
 void cgroup_vm_release(vm_space_t *vm)
 {
+	if (vm->swap_charged) cgroup_uncharge_swap(vm, vm->swap_charged);   /* a slot a fork relative still holds */
 	cgroup_uncharge_mem(vm, vm->pt_charged);
 	if (vm->mem_cg) cgroup_put(vm->mem_cg);
 	vm->mem_cg = NULL;
@@ -510,6 +586,10 @@ int cgroup_migrate(void *fromp, void *top, long n, vm_space_t *vm)
 			for (cgroup_t *c = vm->mem_cg; c; c = c->parent) c->mem_cur -= vm->mem_charged;
 			for (cgroup_t *c = to; c; c = c->parent) c->mem_cur += vm->mem_charged;
 		}
+		if (vm->swap_charged) {
+			if (vm->mem_cg) cg_swap_add(vm->mem_cg, -vm->swap_charged);
+			cg_swap_add(to, vm->swap_charged);
+		}
 		to->refs++;
 		if (vm->mem_cg) cg_put_locked(vm->mem_cg);
 		vm->mem_cg = to;
@@ -521,10 +601,11 @@ int cgroup_migrate(void *fromp, void *top, long n, vm_space_t *vm)
 /* ── cgroupfs ────────────────────────────────────────────────── */
 
 enum { CG_PROCS = 0, CG_PIDS_MAX, CG_PIDS_CURRENT, CG_CONTROLLERS, CG_MEM_MAX, CG_MEM_CUR,
-       CG_FREEZE, CG_CPU_WEIGHT, CG_SUBTREE, CG_KILL, CG_MEM_STAT, CG_NFILES };
+       CG_FREEZE, CG_CPU_WEIGHT, CG_SUBTREE, CG_KILL, CG_MEM_STAT, CG_SWAP_CUR, CG_NFILES };
 static const char *cg_files[] = { "cgroup.procs", "pids.max", "pids.current", "cgroup.controllers",
                                   "memory.max", "memory.current", "cgroup.freeze", "cpu.weight",
-                                  "cgroup.subtree_control", "cgroup.kill", "memory.stat" };
+                                  "cgroup.subtree_control", "cgroup.kill", "memory.stat",
+                                  "memory.swap.current" };
 
 /* cgroup.kill is not in the root, as Linux's (CFTYPE_NOT_ON_ROOT) */
 static int cg_file_shown(const cgroup_t *cg, int file) { return file != CG_KILL || cg->parent; }
@@ -796,6 +877,9 @@ static ssize_t cg_file_read(vfs_file_t *f, void *buf, size_t len)
 	case CG_MEM_CUR:
 		n = cg_putlong(tmp, pr->cg->mem_cur); tmp[n++] = '\n';
 		break;
+	case CG_SWAP_CUR:
+		n = cg_putlong(tmp, pr->cg->swap_cur); tmp[n++] = '\n';
+		break;
 	case CG_FREEZE:
 		tmp[n++] = pr->cg->frozen ? '1' : '0'; tmp[n++] = '\n';
 		break;
@@ -893,7 +977,7 @@ static vfs_inode_t *cg_file_inode(cgroup_t *cg, int file)
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
-	in->mode     = S_IFREG | (file == CG_PIDS_CURRENT || file == CG_CONTROLLERS || file == CG_MEM_STAT ? 0444 : file == CG_KILL ? 0200 : 0644);
+	in->mode     = S_IFREG | (file == CG_PIDS_CURRENT || file == CG_CONTROLLERS || file == CG_MEM_STAT || file == CG_SWAP_CUR ? 0444 : file == CG_KILL ? 0200 : 0644);
 	in->nlink    = 1;
 	in->refcount = 1;
 	in->fops     = &cg_file_fops;

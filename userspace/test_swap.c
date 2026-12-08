@@ -23,6 +23,8 @@
  *   busy     an active swap file or device refuses write/truncate/fallocate (ETXTBSY)
  *   lockall  mlockall keeps heap and stack in RAM
  *   protnone PROT_NONE pages out keep their contents; swapoff says EBUSY
+ *   memcg    a cgroup with memory.max 8 MB writes 32 MB: it swaps instead of dying,
+ *            memory.current stays near the limit, memory.swap.current holds the rest
  *   drain    (Ranix) with RAM to spare, pages left out come back by themselves
  *            once nothing has gone out for vm.swap_drain seconds; 0 turns it off
  * Prints FAIL lines, then OK or FAIL. Runs as root. */
@@ -38,6 +40,7 @@
 #include <unistd.h>
 #include <sys/klog.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -351,6 +354,51 @@ static void t_prot(void)
 	madvise(p, pages * PG, MADV_PAGEOUT);
 	CHECK(munmap(p, pages * PG) == 0 && munmap(q, pages * PG) == 0, "munmap");
 	CHECK(swap_free_kb() == free0, "SwapFree %ld after munmap, was %ld", swap_free_kb(), free0);
+	zram_down();
+}
+
+/* LTP swapon01's shape: a cgroup at memory.max with swap on makes room by
+ * sending its own pages out, the process lives, its data comes back intact. */
+static void t_memcg(void)
+{
+	const size_t pages = 8192;               /* 32 MB, four times the limit */
+	const long max = 8L << 20;
+	if (zram_up(64)) return;
+	mkdir("/cgroup/swapcg", 0755);
+	char b[64];
+	snprintf(b, sizeof b, "%ld", max);
+	CHECK(put_file("/cgroup/swapcg/memory.max", b) == 0, "memory.max");
+	int pfd[2];
+	CHECK(pipe(pfd) == 0, "pipe");
+	pid_t pid = fork();
+	if (pid == 0) {
+		snprintf(b, sizeof b, "%d", (int)getpid());
+		if (put_file("/cgroup/swapcg/cgroup.procs", b) != 0) _exit(3);
+		uint8_t *p = anon(pages * PG);
+		if (!p) _exit(4);
+		fill(p, pages, 11);
+		int cur = read_int("/cgroup/swapcg/memory.current");
+		int sw = read_int("/cgroup/swapcg/memory.swap.current");
+		size_t bad = bad_pages(p, pages, 11);   /* reading back swaps in, and out again */
+		dprintf(pfd[1], "%d %d %zu\n", cur, sw, bad);
+		_exit(0);
+	}
+	close(pfd[1]);
+	int st = 0;
+	waitpid(pid, &st, 0);
+	CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "child status %#x (signal %d): killed at memory.max with swap free",
+	      st, WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+	char line[96] = { 0 };
+	ssize_t n = read(pfd[0], line, sizeof line - 1);
+	close(pfd[0]);
+	int cur = -1, sw = -1; size_t bad = 1;
+	if (n > 0) sscanf(line, "%d %d %zu", &cur, &sw, &bad);
+	CHECK(cur >= 0 && cur <= max + (2L << 20), "memory.current %d after 32 MB, limit %ld", cur, max);
+	CHECK(sw >= 16L << 20, "memory.swap.current %d, want most of the 32 MB", sw);
+	CHECK(bad == 0, "%zu pages came back wrong", bad);
+	CHECK(read_int("/cgroup/swapcg/memory.swap.current") == 0, "memory.swap.current %d after exit",
+	      read_int("/cgroup/swapcg/memory.swap.current"));
+	CHECK(rmdir("/cgroup/swapcg") == 0, "rmdir cgroup");
 	zram_down();
 }
 
@@ -748,6 +796,7 @@ int main(int argc, char **argv)
 		{ "off", t_off }, { "perm", t_perm }, { "file", t_file }, { "frag", t_frag }, { "hog", t_hog }, { "hogz", t_hogz }, { "oom", t_oom },
 		{ "race", t_race }, { "signal", t_signal }, { "futex", t_futex }, { "busy", t_busy },
 		{ "lockall", t_lockall }, { "protnone", t_protnone }, { "racehook", t_racehook }, { "drain", t_drain },
+		{ "memcg", t_memcg },
 	};
 	const char *m = argc > 1 ? argv[1] : "zram";
 	int found = 0;

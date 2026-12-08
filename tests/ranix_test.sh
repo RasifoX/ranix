@@ -1384,6 +1384,9 @@ check "c-swap-prot" "OK" "$(echo "$CR" | tail -1)"
 # swap empties by itself once memory is plentiful (vm.swap_drain, Ranix)
 CR=$(timeout 90 /bin/test_swap drain 2>&1); echo "$CR" | grep -v "^OK$" | sed 's/^/  swap-drain: /'
 check "c-swap-drain" "OK" "$(echo "$CR" | tail -1)"
+# a cgroup at memory.max swaps its own pages instead of dying (LTP swapon01)
+CR=$(timeout 90 /bin/test_swap memcg 2>&1); echo "$CR" | grep -v "^OK$" | sed 's/^/  swap-memcg: /'
+check "c-swap-memcg" "OK" "$(echo "$CR" | tail -1)"
 CR=$(timeout 90 /bin/test_swap off 2>&1); echo "$CR" | grep -v "^OK$" | sed 's/^/  swap-off: /'
 check "c-swap-off" "OK" "$(echo "$CR" | tail -1)"
 CR=$(timeout 90 /bin/test_swap perm 2>&1); echo "$CR" | grep -v "^OK$" | sed 's/^/  swap-perm: /'

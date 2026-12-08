@@ -14,9 +14,10 @@
  * tables point at it. When no page table points at a slot any more, the slot
  * and its cache entry go.
  *
- * A swapped page stays charged to its cgroup, as Linux counts swap in the OOM
- * score; the charge goes when the last reference to the page, in RAM or on
- * swap, goes. Locks: vs->fault_lock, then swap_lock, then pmm_lock. No I/O
+ * A page that was one space's alone moves its charge from memory.current to
+ * memory.swap.current when its entry goes out and back when it comes in
+ * (cgroup_swap_out/in); the charge goes when the last reference to the page, in
+ * RAM or on swap, goes. Locks: vs->fault_lock, then swap_lock, then pmm_lock. No I/O
  * is done under a spinlock. */
 #include "swap_area.h"
 #include <kernel/hal.h>
@@ -187,8 +188,12 @@ void user_page_unmapped(vm_space_t *vs, uint64_t pa)
 /* The same for a swap slot an entry in vs's tables pointed at. */
 void swap_entry_unmapped(vm_space_t *vs, uint64_t e)
 {
-	if (swap_pte_free(e)) cgroup_uncharge_mem(vs, PAGE_SIZE);
-	else cgroup_unmap_mem(vs, PAGE_SIZE);
+	if (swap_pte_free(e)) {
+		if (!cgroup_uncharge_swap(vs, PAGE_SIZE)) cgroup_uncharge_mem(vs, PAGE_SIZE);
+		else cgroup_unmap_mem(vs, PAGE_SIZE);   /* the resident size still counted the entry */
+	} else {
+		cgroup_unmap_mem(vs, PAGE_SIZE);
+	}
 }
 
 long swap_writeback_pending(void)
@@ -230,8 +235,11 @@ int swap_out_pte(vm_space_t *vs, uint64_t va, uint64_t *pte, uint64_t *wb)
 	a->count[swp_slot(e)]++;
 	arch_pte_set(vs, va, pte, e);
 	pmm_free((void *)pa);                     /* the entry's; the cache keeps the page */
+	/* no other mapping, and no entry but this one beside the cache's own count */
+	int alone = pg->refcount == 1 && a->count[swp_slot(e)] == 2;
 	if (pg->refcount == 1) *wb = pa;
 	spin_unlock_irq(&swap_lock, f);
+	if (alone) cgroup_swap_out(vs, PAGE_SIZE);
 	return 1;
 }
 
@@ -387,6 +395,7 @@ static int swap_install(vm_space_t *vs, uint64_t va, uint64_t e, uint64_t pa)
 	/* a page others still hold is read-only: a write takes the COW path */
 	if ((vf & VMA_WRITE) && paddr_to_page(pa)->refcount == 1) mf |= VM_WRITE;
 	vm_map(vs, va, pa, mf);
+	cgroup_swap_in(vs, PAGE_SIZE);            /* if it went out charged as swap */
 	return 1;
 }
 

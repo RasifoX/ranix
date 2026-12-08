@@ -35,7 +35,9 @@
 /* With swap on, a fault that finds no free page first gives up the lock and
  * swaps pages out (FAULT_NOMEM back to vm_handle_fault); only a fault that may
  * kill runs the OOM killer. */
-#define FAULT_NOMEM   (-2)
+/* FAULT_MEMCG (vm.h): the cgroup's memory.max refused the charge, and
+ * vm_handle_fault sends that cgroup's pages to swap outside fault_lock and
+ * tries again. On the last try (no swap, or the passes spent) it fails as before. */
 #define RECLAIM_PASSES 4
 
 /* a page for a user address: at its colour (pmm_alloc_colour) */
@@ -190,7 +192,8 @@ static inline int fault_not_present(process_t *p, uint64_t vaddr, int may_kill)
 		}
 	}
 	if (mf) {
-		if (cgroup_charge_mem(p->vm, p->cgroup, PAGE_SIZE) != 0) return ret; /* over memory.max */
+		if (cgroup_charge_mem(p->vm, p->cgroup, PAGE_SIZE) != 0)   /* over memory.max */
+			return may_kill ? ret : FAULT_MEMCG;
 		void *pg = vm_alloc_page_oom(vaddr, may_kill);
 		if (pg) {
 			memset((void *)PHYS_TO_VIRT(pg), 0, PAGE_SIZE);
@@ -239,7 +242,8 @@ static inline int fault_cow_copy(process_t *p, uint64_t vaddr, uint64_t paddr, u
                                  uint64_t *cow_old, int may_kill)
 {
 	int ret = -1;
-	if (cgroup_charge_mem(p->vm, p->cgroup, PAGE_SIZE) != 0) return ret; /* over memory.max */
+	if (cgroup_charge_mem(p->vm, p->cgroup, PAGE_SIZE) != 0)   /* over memory.max */
+		return may_kill ? ret : FAULT_MEMCG;
 	void *new_p = vm_alloc_page_oom(vaddr, may_kill);
 	if (!new_p) { cgroup_uncharge_mem(p->vm, PAGE_SIZE); return may_kill ? ret : FAULT_NOMEM; }
 	memcpy((void *)PHYS_TO_VIRT(new_p), (void *)PHYS_TO_VIRT(paddr), PAGE_SIZE);
@@ -584,9 +588,14 @@ int vm_handle_fault_irq(uint64_t vaddr, int is_write, int irqs_on)
 	for (int pass = 0; ; pass++) {
 		int last = !may_sleep || !swap_active() || pass >= RECLAIM_PASSES;
 		ret = fault_resolve(p, vaddr, is_write, last, may_sleep);
-		if (ret != FAULT_NOMEM) break;
+		if (last || (ret != FAULT_NOMEM && ret != FAULT_MEMCG)) break;
 		unsigned psi = psi_enter(PSI_MEM);   /* a fault that waits for reclaim */
-		swap_reclaim(32, RECLAIM_ANON);
+		if (ret == FAULT_MEMCG) {
+			void *over = cgroup_mem_over(p->vm, p->cgroup, PAGE_SIZE);
+			if (over) swap_reclaim_cg(over, 64);   /* none: someone else's uncharge made room */
+		} else {
+			swap_reclaim(32, RECLAIM_ANON);
+		}
 		psi_leave(psi);
 	}
 	if (ret == 0 && p->maj_flt == maj) p->min_flt++;

@@ -49,6 +49,7 @@ int  swap_user_retry(uint64_t uaddr, size_t len);  /* a user access with IRQs of
 #define RECLAIM_ANON  1   /* may swap anonymous pages (else only caches) */
 int  swap_active(void);                      /* some swap area is on */
 long swap_reclaim(long want, int flags);     /* pages freed */
+long swap_reclaim_cg(void *cg, long want);  /* pages a cgroup at memory.max sent out */
 void swap_memory_check(void);                /* fault entry: wake kswapd, reclaim directly when low */
 long swap_pageout(vm_space_t *vs, uint64_t start, uint64_t end);   /* MADV_PAGEOUT; pages swapped */
 extern int vm_swappiness;                    /* /proc/sys/vm/swappiness, 0..200 */
