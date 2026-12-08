@@ -14,7 +14,8 @@ Please include: the kernel commit, the architecture, a minimal reproducer
 ## What we do
 - Acknowledge within 7 days, give a first assessment within 14.
 - Fix in private, add a regression test, then publish the fix with a
-  short advisory crediting the reporter (unless they prefer not).
+  short advisory crediting the reporter (unless they prefer not), and the
+  reporter is listed in `THANKS.md` with their consent.
 - Default disclosure deadline: 90 days from the report, earlier if the
   bug is being exploited.
 

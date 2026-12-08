@@ -11,6 +11,10 @@ Staz Labs umbrella). You keep the copyright in your own changes; the
 project's notice reads "Copyright (c) 2026 RasifoX" and contributors are
 recorded in the Git history through their sign-off.
 
+Found a bug? Report it as an issue (security bugs as `SECURITY.md` says).
+When a reported bug is fixed, the reporter is thanked by name or handle in
+`THANKS.md`, if they agree.
+
 ## Ground rules
 - Original code only. Do not copy, paste, translate or "port" code from
   GPL or other copyleft projects. Reading other systems' code to learn
