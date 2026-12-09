@@ -50,8 +50,10 @@ int main(int argc, char **argv)
 	munmap(m, GB);
 	munmap(m + 2 * GB, SZ - 2 * GB);
 
-	/* private: a write stays in the copy */
-	char *pv = mmap(NULL, SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+	/* private: a write stays in the copy. MAP_NORESERVE: a private writable
+	 * mapping past RAM and swap is ENOMEM under overcommit_memory 0, on Linux
+	 * as here; this is about pages coming in lazily, not about that */
+	char *pv = mmap(NULL, SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_NORESERVE, fd, 0);
 	if (pv == MAP_FAILED) { bad = "private mmap"; goto out; }
 	memcpy(pv + 4 * GB, "PRIV", 4);
 	char b[4] = {0};

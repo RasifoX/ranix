@@ -152,6 +152,7 @@ vm_space_t *vm_create(void)
 	vs->mmap_next = ARCH_USER_MMAP_BASE;
 	vs->huge1g_next = HUGE1G_VA_BASE;
 	vs->brk_lock = (mutex_t)MUTEX_INIT;
+	vs->map_lock = (mutex_t)MUTEX_INIT;
 	vs->fault_lock = (spinlock_t)SPINLOCK_INIT;
 	void *pgd = buddy_alloc(1);                /* 8 KB */
 	if (!pgd) { buddy_free((uint64_t)(uintptr_t)vs_phys, 0); return NULL; }

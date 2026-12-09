@@ -135,6 +135,7 @@ vm_space_t *vm_create(void)
 	vs->locked_all = 0;
 	vs->test_hook = 0;
 	vs->brk_lock = (mutex_t)MUTEX_INIT;
+	vs->map_lock = (mutex_t)MUTEX_INIT;
 	vs->fault_lock = (spinlock_t)SPINLOCK_INIT;
 
 	uint64_t l0_phys = alloc_table();
@@ -635,6 +636,7 @@ vm_space_t *vm_copy(vm_space_t *vs)
 	new_vs->locked_all = 0;   /* as Linux: mlockall is not inherited */
 	new_vs->test_hook = 0;
 	new_vs->brk_lock = (mutex_t)MUTEX_INIT;
+	new_vs->map_lock = (mutex_t)MUTEX_INIT;
 	new_vs->refcount = 1;
 	new_vs->asid = asid_alloc();
 	new_vs->fault_lock = (spinlock_t)SPINLOCK_INIT;

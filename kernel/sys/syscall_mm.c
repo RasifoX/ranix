@@ -102,6 +102,26 @@ static long sys_brk(uint64_t addr)
  * demand here; file-backed pages are read in a page at a time. The resulting
  * region is recorded as a VMA carrying the requested protection. */
 #define MAP_POPULATE_ 0x8000
+#define MAP_NORESERVE_ 0x4000
+
+/* vm.overcommit_memory 0, Linux's heuristic (__vm_enough_memory with
+ * OVERCOMMIT_GUESS): one mapping that would need more than all of RAM and swap
+ * together is ENOMEM. It is what /proc/sys/vm/overcommit_memory has always
+ * said; without it a malloc loop growing until NULL (LTP mallocstress) filled
+ * the 94 TB mmap window with untouched reservations and ran for ten minutes.
+ * Accounted as Linux: private writable mappings and shared anonymous ones, not
+ * MAP_NORESERVE, PROT_NONE or hugetlb (a runtime's big reservation is one of
+ * those). */
+static int overcommit_refuses(size_t len, int prot, int flags)
+{
+	if (flags & (MAP_NORESERVE_ | MAP_HUGETLB)) return 0;
+	int acct = ((prot & PROT_WRITE) && !(flags & MAP_SHARED)) ||
+	           ((flags & MAP_ANONYMOUS) && (flags & MAP_SHARED) && prot != 0);
+	if (!acct) return 0;
+	uint64_t st = 0, sf = 0, sc = 0;
+	swap_totals(&st, &sf, &sc);
+	return len / PAGE_SIZE > buddy_total_pages() + st / PAGE_SIZE;
+}
 
 /* Remove whatever a MAP_FIXED mapping lands on. Past a gigabyte the range is
  * walked through the VMAs, since the per-page walk would take seconds. */
@@ -389,7 +409,17 @@ static long vm_pick_area_locked(process_t *p, size_t len, uint64_t cmask, uint64
 		uint64_t past;
 		if (v) past = v->vaddr + v->size;
 		else if (page_in_use_locked(p, a)) past = a + PAGE_SIZE;
-		else { a += PAGE_SIZE; continue; }
+		else {
+			/* no page here: on past what has no page table at all, up to the
+			 * next VMA (one may have no page yet). Page by page a hole of
+			 * terabytes held fault_lock, IRQs off, for seconds: mallocstress
+			 * deadlocked the other CPUs waiting for it. */
+			uint64_t nx = vm_skip_empty(p->vm, a);
+			vma_t *up = vma_first_after_locked(p->vm, a);
+			if (up && nx > up->vaddr) nx = up->vaddr;
+			a = nx > a ? nx : a + PAGE_SIZE;
+			continue;
+		}
 		c = (past + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
 		c += (off - c) & cmask;
 		a = c;
@@ -701,6 +731,8 @@ out:
  * (mremap). sys_mmap takes the ABI's: mremap passing 0x22 (generic ANONYMOUS|
  * PRIVATE) through it read, on mips, as a file mapping of fd -1: EBADF. */
 static long mmap_generic(uint64_t addr, size_t len, int prot, int flags, int fd, uint64_t off);
+static long mmap_place(process_t *p, uint64_t addr, size_t len, int prot, int flags, int fd,
+                       uint64_t off, uint64_t align, uint32_t vmflags);
 int vm_max_map_count = 65530;   /* /proc/sys/vm/max_map_count: Linux's default */
 static void mm_prefault(process_t *p, uint64_t addr, size_t len);
 static void mm_set_locked(process_t *p, uint64_t addr, size_t len, int on);
@@ -814,6 +846,21 @@ static long mmap_generic(uint64_t addr, size_t len, int prot, int flags, int fd,
 		return mmap_huge_2m(p, addr, len, prot, flags, vmflags);
 
 	len = (len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+	/* A range the kernel picks is free until it is mapped: held from the pick
+	 * to the mapping, so two threads past the cursor (LTP mallocstress fills the
+	 * window) do not get the same hole and unmap each other's memory. */
+	if (overcommit_refuses(len, prot, flags)) return -ENOMEM;
+	int picks = !((flags & MAP_FIXED) && addr);
+	if (picks) mutex_lock(&p->vm->map_lock);
+	long r = mmap_place(p, addr, len, prot, flags, fd, off, align, vmflags);
+	if (picks) mutex_unlock(&p->vm->map_lock);
+	return r;
+}
+
+/* mmap_generic's placing and mapping, past its checks */
+static long mmap_place(process_t *p, uint64_t addr, size_t len, int prot, int flags, int fd,
+                       uint64_t off, uint64_t align, uint32_t vmflags)
+{
 	uint64_t va;
 	long pr = mmap_pick_va(p, addr, len, flags, off, align, &va);
 	if (pr) return pr;

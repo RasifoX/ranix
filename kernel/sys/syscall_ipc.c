@@ -43,6 +43,9 @@ typedef struct {
     int64_t  atime, dtime, ctime;
     int      cpid, lpid;
     uint32_t seq;     /* the id is seq * IPCMNI + slot: a removed segment's id is not the next one's */
+    int      attaching; /* shmat calls past the lookup, their mapping not made yet: a
+                          * SHM_DEST segment stays for them (Linux counts shm_nattch
+                          * up front, under the segment's lock, for the same reason) */
 } shm_seg_t;
 
 /* The segments: shm_cap slots, grown by doubling as segments are made, up to
@@ -55,6 +58,7 @@ static shm_seg_t *shm_segs;
 static int shm_cap;
 static int shm_ctlmni = 4096;
 static int shm_next_id = -1;   /* kernel.shm_next_id: the id the next segment gets (CRIU), then -1 */
+#define SHM_DEST     01000   /* IPC_RMID came while attached: it goes with the last */
 static uint32_t shm_seq;       /* the next segment's sequence number (Linux ipc_ids.seq) */
 
 /* A segment's id as Linux makes it (ipc_buildid): its slot plus a sequence
@@ -227,6 +231,7 @@ again:;
     shm_segs[slot].key    = key;
     shm_segs[slot].size   = size;
     shm_segs[slot].file   = file;
+    shm_segs[slot].attaching = 0;
     shm_segs[slot].valid  = 1;
     shm_segs[slot].ipc_ns = current_ipc();
     if (shm_next_id >= 0) {
@@ -281,9 +286,13 @@ static long sys_shmat(int shmid, const void *shmaddr, int shmflg)
     atomic_fetch_add32((volatile uint32_t *)&file->refcount, 1);   /* past the lock: an IPC_RMID may come */
     seg->atime = ipc_now();
     seg->lpid  = ipc_pid();
+    seg->attaching++;
+    uint32_t seq = seg->seq;
     spin_unlock_irq(&shm_lock, f);
 
     long r = 0;
+    int picks = !va;
+    if (picks) mutex_lock(&p->vm->map_lock);   /* from the pick to the mapping, as mmap */
     if (va) {
         if (!access_ok((void *)va, size)) r = -EINVAL;
         else if (!(shmflg & 040000 /* SHM_REMAP */) && mmap_noreplace_check(p, va, size)) r = -EINVAL;
@@ -295,6 +304,17 @@ static long sys_shmat(int shmid, const void *shmaddr, int shmflg)
         spin_unlock_irq(&p->vm->fault_lock, cf);
     }
     if (!r) r = shmem_file_map(p, va, size, PROT_READ | (rdonly ? 0 : PROT_WRITE) | (exec ? PROT_EXEC : 0), rdonly, file);
+    if (picks) mutex_unlock(&p->vm->map_lock);
+    f = spin_lock_irq(&shm_lock);
+    int dest = 0;
+    if (shm_segs[slot].valid && shm_segs[slot].file == file && shm_segs[slot].seq == seq) {
+        shm_segs[slot].attaching--;
+        dest = (shm_segs[slot].mode & SHM_DEST) != 0;
+    }
+    spin_unlock_irq(&shm_lock, f);
+    /* a last detach while this attached saw it attaching and left it: if the
+     * mapping failed, nothing holds it now */
+    if (dest) shm_mapping_gone(file->inode);
     fput(file);
     return r < 0 ? r : (long)va;
 }
@@ -346,7 +366,6 @@ static long sys_shmdt(const void *shmaddr)
 #define SHM_STAT     13
 #define SHM_INFO     14
 #define SHM_STAT_ANY 15
-#define SHM_DEST     01000
 #define SHM_LOCKED   02000
 
 
@@ -373,7 +392,7 @@ void shm_mapping_gone(struct vfs_inode *in)
     if (shm_nattch(file) == 0) {
         f = spin_lock_irq(&shm_lock);
         shm_seg_t *s = &shm_segs[slot];
-        if (s->valid && s->file == file && s->seq == seq) {   /* not taken by a racing call */
+        if (s->valid && s->file == file && s->seq == seq && !s->attaching) {   /* not taken by a racing call, none attaching */
             s->valid = 0;
             s->file  = NULL;
             file->inode->sysv_shm = 2;   /* removed: no new mapping of it (remap_file_pages) */

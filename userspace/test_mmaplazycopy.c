@@ -32,7 +32,9 @@ int main(int argc, char **argv)
 	const char *bad = NULL;
 	char *m = MAP_FAILED;
 	if (pwrite(fd, "HEAD", 4, 0) != 4 || pwrite(fd, "TAIL", 4, SZ - 4) != 4) { bad = "pwrite"; goto out; }
-	m = mmap(NULL, SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+	/* MAP_NORESERVE: past RAM and swap a private writable mapping is ENOMEM
+	 * under overcommit_memory 0 (Linux too); laziness is what is tested */
+	m = mmap(NULL, SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_NORESERVE, fd, 0);
 	if (m == MAP_FAILED) { printf("FAIL private mmap 3 GB: %s\n", strerror(errno)); unlink(path); return 1; }
 	if (memcmp(m, "HEAD", 4) || memcmp(m + SZ - 4, "TAIL", 4)) { bad = "head or tail wrong"; goto out; }
 	if (m[GB + 4096] != 0) { bad = "a hole not zero"; goto out; }

@@ -49,6 +49,9 @@ typedef struct {
 	uint64_t   mmap32_next;/* MAP_32BIT's cursor where the arch has that window (0: its start) */
 	uint64_t   brk;        /* program break: one per address space, not per task */
 	mutex_t    brk_lock;   /* serializes brk; it allocates, so it cannot hold fault_lock */
+	mutex_t    map_lock;   /* held from picking a free range to mapping it (mmap, shmat
+	                        * without an address), as Linux's mmap_lock: past the cursor a
+	                        * hole is found, and two threads must not both get it */
 	void      *mem_cg;     /* cgroup holding mem_charged, set by the first charge */
 	long       mem_charged;/* bytes this space asked for; the OOM killer's score */
 	long       pt_charged; /* of which page tables, freed with the space */
