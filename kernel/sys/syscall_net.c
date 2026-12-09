@@ -137,7 +137,10 @@ static int sock_close_vfs(vfs_file_t *file)
     vfs_inode_t *in = file->inode;
 
     if (s->domain == AF_UNIX) {
-        if (s->unix_path_len > 0) unix_reg_remove(s);
+        if (s->unix_path_len > 0) {
+            unix_reg_remove(s);
+            poll_notify();   /* a sender waiting for room in this one looks again */
+        }
         socket_t *peer = s->unix_peer;
         s->unix_peer = NULL;
         if (peer && peer->unix_peer == s) {
@@ -1097,13 +1100,25 @@ static long unix_dgram_user(socket_t *s, const void *buf, size_t len, int nonblo
     long r = err;
     if (t) {
         for (;;) {   /* its queue full: wait for room, as unix_send_wait */
+            poll_arm();   /* before the try: a close between them is not missed */
             r = unix_send_to(s, t, kb, (uint16_t)len);
             if (r != -11 || nonblock) break;
             if (task_has_actionable_signal()) { r = -4; break; }
-            poll_arm();
             poll_block((uint64_t)-1);
+            /* The receiver may have gone while this waited, its queue never
+             * to drain (LTP sendmsg02's clients waited for ever). As Linux's
+             * restart: by name, look the name up again (a socket bound there
+             * since takes it, none is ECONNREFUSED); connect()ed, a peer gone
+             * is ECONNREFUSED. */
+            int e2 = 0;
+            socket_t *now = unix_dgram_target(s, path, pathlen, &e2);
+            if (now == t) { sock_put(now); continue; }
+            sock_put(t);
+            t = ka ? now : NULL;
+            if (!ka && now) sock_put(now);
+            if (!t) { r = ka ? e2 : -ECONNREFUSED; break; }
         }
-        sock_put(t);
+        if (t) sock_put(t);
     }
     kfree(kb);
     return r;
