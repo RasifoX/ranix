@@ -88,6 +88,15 @@ static void pb_hex16(pb_t *b, uint64_t v)
 		pb_char(b, hx[(v >> (i * 4)) & 0xf]);
 }
 
+/* hex without leading zeros (at least one digit) */
+static void pb_hexmin(pb_t *b, uint64_t v)
+{
+	static const char hx[] = "0123456789abcdef";
+	int i = 15;
+	while (i > 0 && !((v >> (i * 4)) & 0xf)) i--;
+	for (; i >= 0; i--) pb_char(b, hx[(v >> (i * 4)) & 0xf]);
+}
+
 /* ── fill callbacks ──────────────────────────────────────────── */
 
 static int fill_version(char *buf, size_t sz)
@@ -570,6 +579,28 @@ static int fill_proc_syscall(char *buf, size_t sz, int pid)
 	return (int)(sz - b.rem);
 }
 
+/* /proc/PID/stack: where the task is in the kernel, a return address a line,
+ * as Linux's "[<0>] name+off/size" (the address itself hidden as there; the
+ * size is not kept here, so 0). Only a task off its CPU has a saved frame: a
+ * running one shows nothing, as Linux shows no more than it can trust. */
+static int fill_proc_stack(char *buf, size_t sz, int pid)
+{
+	process_t *p = find_proc(pid);
+	pb_t b = {buf, sz};
+	if (!p) return 0;
+	uint64_t pcs[32];
+	int n = task_backtrace(p, pcs, 32);
+	for (int i = 0; i < n; i++) {
+		uint64_t off = 0;
+		const char *s = ksym_lookup(pcs[i], &off);
+		pb_str(&b, "[<0>] ");
+		if (s) { pb_str(&b, s); pb_str(&b, "+0x"); pb_hexmin(&b, off); pb_str(&b, "/0x0\n"); }
+		else   { pb_str(&b, "0x"); pb_hexmin(&b, pcs[i]); pb_char(&b, '\n'); }
+	}
+	proc_put(p);
+	return (int)(sz - b.rem);
+}
+
 static int fill_proc_statm(char *buf, size_t sz, int pid)
 {
 	process_t *p = find_proc(pid);
@@ -898,6 +929,7 @@ static int fill_proc_corefilter(char *buf, size_t sz, int pid);
 static int fill_proc_limits(char *buf, size_t sz, int pid);
 #define PROC_F_P_STATM   19
 #define PROC_F_P_SYSCALL 96
+#define PROC_F_P_STACK   165   /* /proc/PID/stack and task/TID/stack */
 #define PROC_F_P_AUXV    97
 #define PROC_F_P_MOUNTINFO 25
 #define PROC_F_P_OOMADJ  98
@@ -1096,6 +1128,7 @@ static const struct {
 	{ "comm",    PROC_F_P_COMM    },
 	{ "statm",   PROC_F_P_STATM   },
 	{ "syscall", PROC_F_P_SYSCALL },
+	{ "stack",   PROC_F_P_STACK   },
 	{ "auxv",    PROC_F_P_AUXV    },
 	{ "mountinfo", PROC_F_P_MOUNTINFO },
 	{ "mounts",    PROC_F_MOUNTS },        /* what /proc/mounts shows */
@@ -1360,6 +1393,7 @@ static int procfs_fill(procfs_inode_priv_t *pr, char *tmp, size_t sz)
 	case PROC_F_P_OOMADJ:
 	case PROC_F_P_OOMSCORE: n = fill_proc_oom(tmp, pr->type, pr->pid); break;
 	case PROC_F_P_SYSCALL: n = fill_proc_syscall(tmp, sz, pr->pid); break;
+	case PROC_F_P_STACK:   n = fill_proc_stack(tmp, sz, pr->pid); break;
 	case PROC_F_P_AUXV:   n = fill_proc_auxv(tmp, sz, pr->pid); break;
 	case PROC_F_P_MOUNTINFO: n = (int)vfs_proc_mountinfo(tmp, sz); break;
 	case PROC_F_P_CMDLINE:n = fill_proc_cmdline(tmp, sz, pr->pid); break;
@@ -1425,6 +1459,9 @@ static ssize_t procfs_file_read(vfs_file_t *f, void *buf, size_t len)
 	}
 	/* what a task is doing in the kernel: only to who may trace it (Linux lock_trace) */
 	if (pr->type == PROC_F_P_SYSCALL && !procfs_fds_visible(pr->pid)) return -EPERM;
+	/* kernel addresses: CAP_SYS_ADMIN too, as Linux proc_pid_stack */
+	if (pr->type == PROC_F_P_STACK &&
+	    (!procfs_fds_visible(pr->pid) || !capable_task(task_current(), CAP_SYS_ADMIN))) return -EACCES;
 
 	/* The file is rendered when it is read from its start and kept with the
 	 * open file; later reads go on from the copy, as Linux's seq_file keeps its
@@ -3456,7 +3493,7 @@ static vfs_inode_t *procfs_piddir_lookup(vfs_inode_t *dir, const char *name)
 	if (!pp) return NULL;
 	vfs_inode_t *in = procfs_piddir_entry(pp->pid, name, pp->thread);
 	if (!in || strcmp(name, "asess") == 0) return in;
-	if (strcmp(name, "syscall") == 0 || strcmp(name, "auxv") == 0)
+	if (strcmp(name, "syscall") == 0 || strcmp(name, "auxv") == 0 || strcmp(name, "stack") == 0)
 		in->mode = S_IFREG | 0400;
 	procfs_owner(in, pp->pid);
 	/* a task's own fds stay open to it, dumpable or not (Linux
