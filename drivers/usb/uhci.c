@@ -59,6 +59,8 @@
 #define CMD_CF    0x0040
 #define CMD_MAXP  0x0080
 #define STS_HCH   0x0020
+#define STS_HSE   0x0008          /* host system error: a PCI fault (DMA, master abort) */
+#define STS_HCPE  0x0010          /* host controller process error: a bad schedule */
 #define P_CCS     0x0001
 #define P_CSC     0x0002
 #define P_PE      0x0004
@@ -602,12 +604,12 @@ static int hc_start(uhci_hc_t *h)
 
 	if (!(h->frames = dma32_page(&h->frames_phys)) || !(h->pool = dma32_page(&h->pool_phys)) ||
 	    !(h->dbuf = dma32_page(&h->dbuf_phys)))
-		return -1;
+		return -2;
 	h->anchor = (qh_t *)h->pool;
 	h->ctrl   = (qh_t *)(h->pool + 32);
 	h->ctd    = (td_t *)(h->pool + 64);                  /* CTD_MAX x 16 bytes, to 1088 */
 	h->bulk   = (qh_t *)(h->pool + 1088);                /* after the control TDs */
-	if (!(h->btd = dma32_page(&h->btd_phys))) return -1;
+	if (!(h->btd = dma32_page(&h->btd_phys))) return -2;
 	h->bulk->head = L_T;
 	h->bulk->elem = L_T;
 	h->ctrl->head = pool_phys(h, h->bulk) | L_Q;        /* control, then bulk, each frame */
@@ -635,7 +637,7 @@ static int hc_start(uhci_hc_t *h)
 	outw((uint16_t)(h->io + R_STS), 0xFFFF);
 	outw((uint16_t)(h->io + R_CMD), CMD_RS | CMD_CF | CMD_MAXP);
 	uhci_delay_ms(2);
-	return (inw((uint16_t)(h->io + R_STS)) & STS_HCH) ? -1 : 0;
+	return (inw((uint16_t)(h->io + R_STS)) & STS_HCH) ? -3 : 0;
 }
 
 static void hc_ports(uhci_hc_t *h, int boot)
@@ -737,8 +739,16 @@ void uhci_init(void)
 		if (!(bar & 1)) continue;                         /* UHCI's registers are I/O ports */
 		h->io = (uint16_t)(bar & 0xFFE0);
 		pci_write16(bus, dev, fn, PCI_COMMAND, (uint16_t)(pci_read16(bus, dev, fn, PCI_COMMAND) | 0x5));
-		if (hc_start(h) != 0) {
-			kprintf(KERN_ERR "uhci: %02x:%02x.%u did not start\n", bus, dev, fn);
+		int why = hc_start(h);
+		if (why != 0) {
+			/* which step, and what the controller said: a tester's screen is all
+			 * there is of a board we do not have (P55: every UHCI "did not start") */
+			uint16_t cmd = inw((uint16_t)(h->io + R_CMD)), sts = inw((uint16_t)(h->io + R_STS));
+			kprintf(KERN_ERR "uhci: %02x:%02x.%u [%04x:%04x] did not start: %s (cmd %04x sts %04x%s%s, pci status %04x, legsup %04x)\n",
+			        bus, dev, fn, pci_read16(bus, dev, fn, 0x00), pci_read16(bus, dev, fn, 0x02),
+			        why == -1 ? "reset bit stuck" : why == -2 ? "no DMA memory below 4 GB" : "halted at run",
+			        cmd, sts, (sts & STS_HSE) ? " host-system-error" : "", (sts & STS_HCPE) ? " process-error" : "",
+			        pci_read16(bus, dev, fn, 0x06), pci_read16(bus, dev, fn, PCI_LEGSUP));
 			continue;
 		}
 		kprintf(KERN_INFO "uhci%u: %02x:%02x.%u at io 0x%x, %u ports\n", h->idx, bus, dev, fn, h->io, h->nports);

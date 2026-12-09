@@ -322,7 +322,7 @@ SRCS_ASM = $(SRCS_ARCH_ASM)
 # A kernel stack is 16 KB and an interrupt runs on top of whatever task it
 # lands on: no function may take more than 2.25 KB of it (c-umountbusy ran off
 # the end, 11-27: sys_mount 8.3 KB + a timer interrupt at 4.8 KB). The goal is 2 KB.
-CFLAGS = -ffreestanding -nostdlib -nostdinc -O2 -fno-strict-aliasing -Wall -fno-omit-frame-pointer -Wframe-larger-than=2304 -Werror=frame-larger-than $(ARCH_CFLAGS) $(INCLUDES) -MMD -MP
+CFLAGS = -ffreestanding -nostdlib -nostdinc -O2 -fno-strict-aliasing -Wall -Wformat=2 -Werror=format -Werror=format-nonliteral -fno-omit-frame-pointer -Wframe-larger-than=2304 -Werror=frame-larger-than $(ARCH_CFLAGS) $(INCLUDES) -MMD -MP
 LDFLAGS = -nostdlib $(LDFLAGS_ARCH)
 
 OBJS  = $(SRCS_C:%.c=$(BUILD_DIR)/%.o)
@@ -709,7 +709,7 @@ $(BUILD_DIR)/initramfs.cpio: $(USER_CORE_BINS) $(USER_TEST_BINS) $(BASH_CACHED) 
 	            env tee seq sleep date id whoami hostname \
 	            true false dirname basename pwd uptime nproc \
 	            timeout test expr yes which readlink ping nc wget ip \
-	            su login passwd mkswap swapon swapoff; do \
+	            su login passwd mkswap swapon swapoff clear; do \
 		ln -sf busybox $(BUILD_DIR)/initramfs/bin/$$cmd; \
 	done
 	@chmod u+s $(BUILD_DIR)/initramfs/bin/su

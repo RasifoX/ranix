@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 /* The kernel log: a call site that keeps firing is cut off after a burst, the rest
- * is summed up in one line when its window ends, and a debug line lands in the ring
+ * is summed up in one line, showing the last such line, when its window ends, and a debug line lands in the ring
  * even though it never reaches the console. First failure or OK. */
 #define _GNU_SOURCE
 #include <fcntl.h>
@@ -42,8 +42,10 @@ int main(void)
 	if (got < 1 || got > BURST) { printf("FAIL %d lines through\n", got); return 1; }
 	sleep(6);
 	syscall(NOSYS);
-	int sum = count("similar lines suppressed: syscall: unimplemented");
-	if (sum < 1) { puts("FAIL no summary"); return 1; }
+	/* the summary shows the last line printed, formatted: the format itself
+	 * ("%s", "%lu") once reached a tester's screen */
+	int sum = count("similar lines suppressed, like: syscall: unimplemented 4000");
+	if (sum < 1) { puts("FAIL no summary with the line's text"); return 1; }
 	puts("OK");
 	return 0;
 }

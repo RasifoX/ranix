@@ -311,7 +311,6 @@ static int kmsg_level(const char *kb, size_t n)
 static ssize_t kmsg_write(vfs_file_t *f, const void *buf, size_t len)
 {
 	(void)f;
-	static const char *const lvfmt[] = { "", KERN_ERR "%c", KERN_WARN "%c", KERN_INFO "%c", KERN_DEBUG "%c" };
 	char kb[256], last = 0;
 	size_t done = 0;
 	int bol = 1;                                 /* at the start of a line */
@@ -328,7 +327,13 @@ static ssize_t kmsg_write(vfs_file_t *f, const void *buf, size_t len)
 				i += 3;
 				/* opens the line at its level; a bare prefix is an empty line */
 				last = i < n ? kb[i] : '\n';
-				kprintf(lvfmt[lv], last);
+				/* each format a literal: the compiler checks every one (-Wformat=2) */
+				switch (lv) {
+				case 1:  kprintf(KERN_ERR "%c", last); break;
+				case 2:  kprintf(KERN_WARN "%c", last); break;
+				case 3:  kprintf(KERN_INFO "%c", last); break;
+				default: kprintf(KERN_DEBUG "%c", last); break;
+				}
 				if (i >= n) { bol = 1; continue; }
 			} else {
 				last = kb[i];

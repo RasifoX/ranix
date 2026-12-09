@@ -138,7 +138,14 @@ int klog_level_to_linux(int level)
 void klog_setup(void)
 {
     char b[8];
-    if (cmdline_has("quiet") && !cmdline_has("ranix.verbose")) console_level = KLOG_WARN;
+    /* quiet is Linux's console_loglevel 4: errors on the console, the rest in
+     * the ring (dmesg). It kept warnings, and a NIC's "link down", DHCP retries
+     * and a suppression summary landed in the middle of the try ISO's shell
+     * after its prompt, where Linux shows nothing. */
+    if (cmdline_has("quiet") && !cmdline_has("ranix.verbose")) console_level = klog_level_from_linux(4);
+    /* loglevel=N as Linux's: what is below N reaches the console */
+    if (cmdline_get("loglevel", b, sizeof(b)) && b[0] >= '0' && b[0] <= '9' && !b[1])
+        console_level = klog_level_from_linux(b[0] - '0');
     if (cmdline_get("ranix.loglevel", b, sizeof(b)) && b[0] >= '0' && b[0] <= '9' && !b[1])
         console_level = b[0] - '0';
 }
@@ -165,6 +172,12 @@ static void _emit(char c)
 }
 
 static int suppress_ts = 0;   /* panic banner: no [   S.UUUUUU] prefix */
+
+/* The rate limiter's slot whose line is being printed (kprintf_lock held), its
+ * text kept for the summary: -1 when none */
+#define RL_LAST 80
+static int  cap_slot = -1, cap_len;
+static char *cap_buf;
 
 static void _putc(char c)
 {
@@ -195,6 +208,8 @@ static void _putc(char c)
     }
     if (c == '\n')
         at_line_start = 1;
+    else if (cap_slot >= 0 && cap_len < RL_LAST - 1)
+        cap_buf[cap_len++] = c;
     _emit(c);
 }
 
@@ -234,6 +249,7 @@ static struct {
     const char *fmt;
     uint64_t    start;
     uint32_t    seen, dropped;
+    char        last[RL_LAST];   /* the last line of it that was printed */
 } rl[RL_SLOTS];
 
 static void rl_summary(int i)
@@ -244,15 +260,16 @@ static void rl_summary(int i)
     if (!at_line_start) _putc('\n');
     _puts("log: ");
     fmt_uint(rl[i].dropped, 10, 0, ' ', 0);
-    _puts(" similar lines suppressed: ");
-    for (const char *f = rl[i].fmt; *f && *f != '\n'; f++) _putc(*f);
+    /* the last of them printed, as text: the format itself showed "%s" */
+    _puts(" similar lines suppressed, like: ");
+    for (const char *f = rl[i].last; *f; f++) _putc(*f);
     _putc('\n');
     rl[i].dropped = 0;
     line_level = saved_level;
     console_on = saved_on;
 }
 
-static int rl_drop(const char *fmt)
+static int rl_drop(const char *fmt, int *slot)
 {
     uint64_t now = kernel_ticks;
     for (int i = 0; i < RL_SLOTS; i++)
@@ -265,6 +282,7 @@ static int rl_drop(const char *fmt)
         rl[i].start = now;
         rl[i].seen = 0;
     }
+    *slot = i;
     if (++rl[i].seen <= RL_BURST) return 0;
     rl[i].dropped++;
     return 1;
@@ -284,11 +302,13 @@ void kprintf(const char *fmt, ...)
     va_list args;
     va_start(args, fmt);
 
-    if (locked && !cont && kernel_ticks && rl_drop(fmt)) {
+    int slot = -1;
+    if (locked && !cont && kernel_ticks && rl_drop(fmt, &slot)) {
         va_end(args);
         spin_unlock_irq(&kprintf_lock, flags);
         return;
     }
+    if (slot >= 0) { cap_slot = slot; cap_len = 0; cap_buf = rl[slot].last; }
     if (!cont || at_line_start) {
         line_level = level;
         if (level <= KLOG_ERR) splash_error_line();   /* an error is never hidden */
@@ -356,6 +376,7 @@ void kprintf(const char *fmt, ...)
     }
 
     va_end(args);
+    if (cap_slot >= 0) { cap_buf[cap_len] = '\0'; cap_slot = -1; }
     pstore_commit();
     if (locked) spin_unlock_irq(&kprintf_lock, flags);
 }

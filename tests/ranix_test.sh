@@ -908,6 +908,10 @@ check "c-mmaprace"         "OK"                 "$(timeout 120 /bin/test_mmaprac
 check "c-overcommit"       "OK"                 "$(timeout 60 /bin/test_overcommit 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-unixdgwake"       "OK"                 "$(timeout 60 /bin/test_unixdgwake /tmp 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-writemapfault"    "OK"                 "$(timeout 90 /bin/test_writemapfault /mnt2 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+# a rate-limited line's summary shows the text, not its format ("%s" reached a tester's screen)
+for i in $(seq 1 15); do echo x > /proc/sysrq-trigger; done; sleep 6; echo y > /proc/sysrq-trigger
+check "klog-suppressed-text"  "ok"             "$(dmesg | grep 'similar lines suppressed' | tail -1 | grep -q "like: sysrq: key 'x'" && echo ok)"
+check "clear"              "ok"                 "$(clear | grep -q "$(printf '\033\[J')" && echo ok)"
 check "c-iovsum"           "OK"                 "$(timeout 30 /bin/test_iovsum 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-errleak"          "OK"                 "$(timeout 120 /bin/test_errleak 2>&1 | tail -1)"
 check "c-wximage"          "OK"                 "$(timeout 30 /bin/test_wximage 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"

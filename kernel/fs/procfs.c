@@ -1775,6 +1775,7 @@ static ssize_t sysrq_write(const void *buf, size_t len)
 	char k;
 	if (len == 0) return 0;
 	if (copy_fop_from_user(&k, buf, 1) != 0) return -EFAULT;
+	if (k == '\n') return (ssize_t)len;   /* echo's newline, written apart: no key */
 	if (k == 'c') {
 		kprintf(KERN_ERR "sysrq: Trigger a crash\n");
 		kpanic("sysrq triggered crash");
