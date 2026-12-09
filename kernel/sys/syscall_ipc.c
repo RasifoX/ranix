@@ -346,6 +346,7 @@ static long sys_shmdt(const void *shmaddr)
 #define SHM_STAT     13
 #define SHM_INFO     14
 #define SHM_STAT_ANY 15
+#define SHM_DEST     01000
 #define SHM_LOCKED   02000
 
 
@@ -356,6 +357,33 @@ static long sys_shmdt(const void *shmaddr)
 static uint64_t shm_nattch(vfs_file_t *file)
 {
     return file ? (uint64_t)vm_file_vma_count(file->inode, 0, 0) : 0;
+}
+
+void shm_mapping_gone(struct vfs_inode *in)
+{
+    uint64_t f = spin_lock_irq(&shm_lock);
+    int slot = -1;
+    for (int i = 0; i < shm_cap && slot < 0; i++)
+        if (shm_segs[i].valid && (shm_segs[i].mode & SHM_DEST) && shm_segs[i].file->inode == in) slot = i;
+    if (slot < 0) { spin_unlock_irq(&shm_lock, f); return; }
+    vfs_file_t *file = shm_segs[slot].file;   /* the segment's reference keeps it */
+    uint32_t seq = shm_segs[slot].seq;
+    atomic_fetch_add32((volatile uint32_t *)&file->refcount, 1);
+    spin_unlock_irq(&shm_lock, f);
+    if (shm_nattch(file) == 0) {
+        f = spin_lock_irq(&shm_lock);
+        shm_seg_t *s = &shm_segs[slot];
+        if (s->valid && s->file == file && s->seq == seq) {   /* not taken by a racing call */
+            s->valid = 0;
+            s->file  = NULL;
+            file->inode->sysv_shm = 2;   /* removed: no new mapping of it (remap_file_pages) */
+            spin_unlock_irq(&shm_lock, f);
+            fput(file);   /* the segment's */
+        } else {
+            spin_unlock_irq(&shm_lock, f);
+        }
+    }
+    fput(file);
 }
 
 static void ipc_fill_perm(ipc_perm_t *pm, key_t key, uid_t uid, gid_t gid, uid_t cuid, gid_t cgid, int mode)
@@ -422,13 +450,19 @@ static long sys_shmctl(int shmid, int cmd, void *buf)
     switch (cmd) {
     case IPC_RMID: {
         if (!ipc_owner(seg->uid, seg->cuid)) { ret = -EPERM; break; }
-        /* the slot goes now; each attachment holds the file, and its pages go with the last */
+        /* As Linux do_shm_rmid: an attached segment is marked SHM_DEST, its key
+         * becomes IPC_PRIVATE (a shmget of the key makes a new one) and its id
+         * stays good until the last attachment goes; IPC_RMID of it again is 0.
+         * Ranix freed the slot at once: another thread's IPC_RMID of the same
+         * segment (LTP shm_test's threads share keys) was EINVAL. Marked first,
+         * then counted: a last detach racing this finds the mark or is counted. */
         vfs_file_t *file = seg->file;
-        seg->file  = NULL;
-        seg->valid = 0;
-        file->inode->sysv_shm = 2;   /* removed: no new mapping of it (remap_file_pages) */
+        seg->mode |= SHM_DEST;
+        seg->key   = 0;   /* IPC_PRIVATE */
+        file->inode->sysv_shm = 3;
+        seg->ctime = ipc_now();
         spin_unlock_irq(&shm_lock, f);
-        fput(file);
+        shm_mapping_gone(file->inode);   /* not attached: it goes now */
         return 0;
     }
     case IPC_STAT: case SHM_STAT: case SHM_STAT_ANY: {
@@ -2022,6 +2056,7 @@ static void ipc_ns_destroy(ipc_namespace_t *ns)
         for (int i = 0; i < shm_cap && !gone; i++) {
             if (shm_segs[i].valid && shm_segs[i].ipc_ns == ns) {
                 gone = shm_segs[i].file;
+                gone->inode->sysv_shm = 2;   /* removed, attached or not */
                 shm_segs[i].file  = NULL;
                 shm_segs[i].valid = 0;
             }

@@ -16,6 +16,7 @@
 #include <kernel/cgroup.h>
 #include <kernel/elf.h>
 #include <kernel/vfs.h>
+#include <kernel/sysvipc.h>
 #include <kernel/cmdline.h>
 #include <kernel/hal.h>
 #include <kernel/kprintf.h>
@@ -259,6 +260,17 @@ static void vma_merge_locked(vm_space_t *vs, uint64_t lo, uint64_t hi)
 	}
 }
 
+/* A gone VMA's file, put holding no lock; the last mapping of a SysV segment
+ * removed while attached takes the segment with it (Linux shm_close). */
+static void vma_put_file(vma_t *v)
+{
+	if (!v->file) return;
+	vfs_inode_t *in = v->file->inode;
+	int dest = in && in->sysv_shm == 3;
+	fput(v->file);
+	if (dest) shm_mapping_gone(in);
+}
+
 /* After fault_lock is dropped: put the files of the VMAs removed under it. */
 static void vma_reap(vm_space_t *vs)
 {
@@ -268,7 +280,7 @@ static void vma_reap(vm_space_t *vs)
 	spin_unlock_irq(&vs->fault_lock, f);
 	while (v) {
 		vma_t *next = v->next;
-		fput(v->file);
+		vma_put_file(v);
 		kfree(v);
 		v = next;
 	}
@@ -404,7 +416,7 @@ void vma_free_space(vm_space_t *vs)
 	vma_t *v = vs->vmas;
 	while (v) {
 		vma_t *next = v->next;
-		if (v->file) fput(v->file);
+		vma_put_file(v);
 		kfree(v);
 		v = next;
 	}

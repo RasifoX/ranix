@@ -7,6 +7,8 @@
 
 #include <uapi/types.h>
 
+struct vfs_inode;
+
 /* SysV IPC objects as procfs shows them (/proc/sysvipc/{shm,sem,msg}) and the
  * limits under /proc/sys/kernel. kernel/sys/syscall_ipc.c */
 enum { SYSVIPC_SHM, SYSVIPC_SEM, SYSVIPC_MSG };
@@ -71,6 +73,10 @@ long arch_ipc_ds_in(int kind, void *kds, const void *ubuf);
 
 /* Slot idx of kind in the caller's IPC namespace: 1 filled in, 0 empty, -1 past the last */
 int sysvipc_row(int kind, int idx, sysvipc_row_t *r);
+/* A mapping of a SysV segment's file marked SHM_DEST is gone (munmap, shmdt,
+ * exit): the segment goes if it was the last. Call holding no lock; in is only
+ * compared, never read, so it may already be freed. */
+void shm_mapping_gone(struct vfs_inode *in);
 
 /* /proc/sys/kernel/<name>: shmmax shmmni shmall msgmax msgmnb msgmni, and sem's four */
 uint64_t sysvipc_limit(const char *name);
