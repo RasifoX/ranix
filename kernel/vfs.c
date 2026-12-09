@@ -260,7 +260,11 @@ static void grave_free(grave_t g)
 		spin_unlock_irq(&grave_lock, f);
 		if (!opened) {
 			in->in_grave = 7;        /* poison: a later retire of freed memory shows */
-			
+			/* the filesystem frees it (kfree, not vfs_inode_free): off any
+			 * task's syscall-end list first, or that list keeps a pointer to
+			 * memory the next allocation reuses (a tmpfs name's inode, then a
+			 * socket's, freed at the walker's syscall end: LTP sendmsg02) */
+			volatile_forget(in);
 			in->iops->evict(in);
 		}
 	}
@@ -1478,21 +1482,42 @@ static vfs_dentry_t *volatile_slot(void)
  * Now the walk notes each one here, and the syscall's end frees every one no
  * open took (open_refs) and nobody freed meanwhile (vfs_inode_free takes it
  * off the list), as the grave decides for a dropped dentry's inode. */
+/* The lists and each inode's vol_task change only under vol_lock. An inode on
+ * one task's list can be freed by another task: a walk's inode is the
+ * filesystem's, and an unlink elsewhere drops it. The free took it off only
+ * its own task's list, so the walker's kept a stale pointer, and at its
+ * syscall's end freed whatever had been made at that address since: a socket's
+ * inode in use (LTP sendmsg02: a client's sendto waited on a full queue while
+ * the server unlinked and re-made the name; "kfree bad ptr ... by fput"). */
+static spinlock_t vol_lock = SPINLOCK_INIT;
+
+static void vol_remove_locked(process_t *p, vfs_inode_t *in)
+{
+	for (int i = 0; i < p->nvol; i++)
+		if (p->vol_pending[i] == in) { p->vol_pending[i] = p->vol_pending[--p->nvol]; break; }
+	in->vol_task = NULL;
+}
+
 static void volatile_pending(vfs_inode_t *in)
 {
 	process_t *p = task_current();
 	if (!p || !in) return;
-	for (int i = 0; i < p->nvol; i++) if (p->vol_pending[i] == in) return;
-	if (p->nvol < (int)(sizeof p->vol_pending / sizeof p->vol_pending[0])) p->vol_pending[p->nvol++] = in;
-	/* full (a syscall of 32+ walks): the rest stay the caller's, as before */
+	uint64_t f = spin_lock_irq(&vol_lock);
+	if (in->vol_task == NULL && p->nvol < (int)(sizeof p->vol_pending / sizeof p->vol_pending[0])) {
+		p->vol_pending[p->nvol++] = in;
+		in->vol_task = p;
+	}
+	/* already on a list (this task's, or another's that will free it), or the
+	 * list full (a syscall of 32+ walks): the rest stay the caller's, as before */
+	spin_unlock_irq(&vol_lock, f);
 }
 
+/* in is being freed: off whichever task's list holds it */
 static void volatile_forget(vfs_inode_t *in)
 {
-	process_t *p = task_current();
-	if (!p) return;
-	for (int i = 0; i < p->nvol; i++)
-		if (p->vol_pending[i] == in) { p->vol_pending[i] = p->vol_pending[--p->nvol]; return; }
+	uint64_t f = spin_lock_irq(&vol_lock);
+	if (in->vol_task) vol_remove_locked(in->vol_task, in);
+	spin_unlock_irq(&vol_lock, f);
 }
 
 /* At syscall exit and task exit (not at vfs_walk_done's other calls: an open
@@ -1500,14 +1525,22 @@ static void volatile_forget(vfs_inode_t *in)
  * resolved). */
 void vfs_task_exit(process_t *p)
 {
-	vfs_walk_done(p);
+	/* the list first: while p still counts as walking, the grave frees none
+	 * of what is on it */
 	vfs_volatile_release(p);
+	vfs_walk_done(p);
 }
 
 void vfs_volatile_release(process_t *p)
 {
-	while (p->nvol) {
-		vfs_inode_t *in = p->vol_pending[--p->nvol];
+	for (;;) {
+		/* taken off the list under the lock: from then on no other free finds
+		 * it there, and one still on it has not been freed by anyone */
+		uint64_t vf = spin_lock_irq(&vol_lock);
+		if (!p->nvol) { spin_unlock_irq(&vol_lock, vf); break; }
+		vfs_inode_t *in = p->vol_pending[p->nvol - 1];
+		vol_remove_locked(p, in);
+		spin_unlock_irq(&vol_lock, vf);   /* not held with grave_lock: vfs_inode_free takes vol_lock */
 		uint64_t f = spin_lock_irq(&grave_lock);
 		int keep = in->open_refs != 0 || in->cached || in->in_grave;
 		spin_unlock_irq(&grave_lock, f);
@@ -3408,9 +3441,28 @@ static void open_fail(vfs_inode_t *in, vfs_file_t *f)
 	file_free(f);
 }
 
+/* A put of a file already freed, or of one whose count is already 0: a
+ * reference dropped twice somewhere. Said with who put it and who freed it
+ * before, and nothing freed again (LTP sendmsg02's close storm freed a socket
+ * file twice, "kfree bad ptr ... by fput"). */
+__attribute__((noinline)) static void fput_bad(vfs_file_t *f, int freed)
+{
+	static uint32_t told;
+	if (told++ >= 8) return;
+	void *by[3] = { 0, 0, 0 };
+	int known = freed && kmem_last_free(f, by);
+	kprintf(KERN_ERR "vfs: fput of a %s file %p from %p %p %p",
+	        freed ? "freed" : "zero-count", (void *)f,
+	        ARCH_RETURN_ADDRESS(0), ARCH_RETURN_ADDRESS(1), ARCH_RETURN_ADDRESS(2));
+	if (known) kprintf(KERN_CONT "; freed before by %p %p %p", by[0], by[1], by[2]);
+	kprintf(KERN_CONT "\n");
+}
+
 void fput(vfs_file_t *f)
 {
 	if (!f) return;
+	if (!kmem_is_block(f)) { fput_bad(f, 1); return; }
+	if (__atomic_load_n(&f->refcount, __ATOMIC_ACQUIRE) == 0) { fput_bad(f, 0); return; }
 	if (atomic_sub_fetch32((volatile uint32_t *)&f->refcount, 1) != 0) return;
 	if (__atomic_load_n(&f->epoll_refs, __ATOMIC_ACQUIRE)) epoll_file_release(f);
 	lease_release(f);

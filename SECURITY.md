@@ -4,9 +4,9 @@ Status: draft. Ranix is experimental and has had no external audit.
 Do not use it where a compromise would hurt.
 
 ## Reporting
-Report suspected vulnerabilities privately to the maintainers. A contact
-address will be published here before the first public release; until
-then do not open a public issue for a security bug.
+Report suspected vulnerabilities privately through GitHub's private
+vulnerability reporting: the repository's Security tab, "Report a
+vulnerability". Do not open a public issue for a security bug.
 
 Please include: the kernel commit, the architecture, a minimal reproducer
 (a `userspace/test_*.c` style program is ideal) and what you observed.

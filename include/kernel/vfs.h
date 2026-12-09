@@ -389,6 +389,8 @@ typedef struct vfs_inode {
     void        *i_sb;      /* per-mount superblock (tmpfs/overlay); NULL otherwise */
     uint32_t     refcount;
     uint32_t     open_refs;       /* live open file descriptions referencing this inode */
+    struct process *vol_task;     /* whose syscall-end list holds it (vol_lock), or NULL:
+                                   * a free by any task takes it off that list */
     uint32_t     deferred_unlink; /* no name left; evict once out of every file and walk */
     uint8_t      linkable;  /* an O_TMPFILE file opened without O_EXCL: linkat may give it a name (Linux I_LINKABLE) */
     uint32_t     no_cache;  /* 1: VFS must not cache children of this dir */

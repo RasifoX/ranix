@@ -139,8 +139,9 @@ else:
     print('gate: note   overwrite check skipped: set GATE_BASE=<tree before the change>')
 
 # lang: the source tree is English (docs/CODING-STYLE.md). Turkish letters are
-# allowed only in test data that needs them on purpose.
-LANG_DATA = ('tests/ntfs/',)
+# allowed only in test data that needs them on purpose, and in THANKS.md,
+# where people are named as they ask to be written, letters and all.
+LANG_DATA = ('tests/ntfs/', 'THANKS.md')
 lang_bad = []
 for dp, dn, fn in os.walk('.'):
     dn[:] = sorted(d for d in dn if not (dp == '.' and d in ('build', '.git', '.cache')))

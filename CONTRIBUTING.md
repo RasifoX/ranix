@@ -1,5 +1,25 @@
 # Contributing to Ranix
 
+## For now: no code contributions to the main tree, forks welcome
+
+Ranix does not take code into its main tree from outside the project yet,
+while its licensing and sign-off chain are being settled. Pull requests
+are read and thanked, but not merged.
+
+Forking is welcome. The EUPL v1.2 lets you fork, change and share Ranix
+under its terms: keep the licence and the notices, and share your changes
+under the EUPL (or a licence it lists as compatible). Build what you like
+in your fork; tell us about it.
+
+What helps most from outside:
+- Bug reports as issues, with the machine, the image version and what you saw.
+- Security bugs privately, as `SECURITY.md` says, never as a public issue.
+- Reports of Ranix running on your hardware or with your software: with
+  your consent they are listed in `THANKS.md`.
+
+The rules below are how code is written for Ranix; they are the ones a
+fork that wants to stay close to Ranix should follow.
+
 Ranix is licensed under the EUPL v1.2 (`LICENSE`, summary in
 `LICENSING.md`). By contributing you agree that your contribution is
 licensed under the same licence ("inbound = outbound"). There is no
