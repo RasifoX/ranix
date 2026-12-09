@@ -450,6 +450,8 @@ APK_STATIC_BIN     = $(APK_DIR)/apk.static
 APK_PKGS           = $(APK_DIR)/musl.apk $(APK_DIR)/tree.apk
 APK_KEYS_DIR       = $(APK_DIR)/keys
 APK_CACERTS        = $(APK_DIR)/ca-certificates.crt
+DPM_BIN            = $(CACHE_DIR)/dpm-x86_64-unknown-linux-musl
+DPM_URL            = https://github.com/droothe/droothe-package-manager/releases/latest/download/dpm-x86_64-unknown-linux-musl
 BASH_CACHED        = $(CACHE_DIR)/bash-dynamic-$(ARCH)
 CURL_BIN           = $(CACHE_DIR)/curl-$(ARCH)/src/curl
 SSL_SERVER_BIN     = $(CACHE_DIR)/mbedtls-$(ARCH)/ssl_server
@@ -658,7 +660,19 @@ GLIBC_TEST_DEP = $(GLIBC_TEST_BIN) $(GLIBC_SPAWN_BIN)
 ifeq ($(ARCH),x86_64)
 DEB_DEP = $(DEB_STAMP)
 ARCH_DEP = $(ARCH_STAMP)
+DPM_DEP = $(DPM_BIN)
 endif
+
+$(DPM_BIN):
+	@mkdir -p "$(CACHE_DIR)"
+	@echo "Downloading dpm (Droothe Package Manager)..."
+	@if wget -q "$(DPM_URL)" -O "$@.tmp" && [ -s "$@.tmp" ]; then \
+		chmod +x "$@.tmp"; mv "$@.tmp" "$@"; \
+		echo "[OK] dpm cached ($$(du -h $@ | cut -f1))"; \
+	else \
+		rm -f "$@.tmp"; \
+		echo "[skip] dpm: download unavailable; continuing without it"; \
+	fi
 
 # The staging tree starts empty every time, and which kind it is (DEMO=1 or
 # the test one) is a prerequisite: a DEMO ISO built after a suite run kept every
@@ -670,7 +684,7 @@ $(INITRAMFS_MODE):
 	@rm -f $(BUILD_DIR)/initramfs-*.mode
 	@touch $@
 
-$(BUILD_DIR)/initramfs.cpio: $(USER_CORE_BINS) $(USER_TEST_BINS) $(BASH_CACHED) $(DROPBEAR_BIN) $(CURL_BIN) $(SSL_SERVER_BIN) $(PYTHON_BIN) $(APK_STATIC_BIN) $(APK_KEYS_DIR) $(APK_CACERTS) $(LDSO_SRC) $(GLIBC_TEST_DEP) $(DEB_DEP) $(ARCH_DEP) $(wildcard $(TEST_SCRIPT)) $(INITRAMFS_MODE)
+$(BUILD_DIR)/initramfs.cpio: $(USER_CORE_BINS) $(USER_TEST_BINS) $(BASH_CACHED) $(DROPBEAR_BIN) $(CURL_BIN) $(SSL_SERVER_BIN) $(PYTHON_BIN) $(APK_STATIC_BIN) $(APK_KEYS_DIR) $(APK_CACERTS) $(LDSO_SRC) $(GLIBC_TEST_DEP) $(DEB_DEP) $(ARCH_DEP) $(DPM_DEP) $(wildcard $(TEST_SCRIPT)) $(INITRAMFS_MODE)
 	@rm -rf $(BUILD_DIR)/initramfs
 	@mkdir -p $(BUILD_DIR)/initramfs/bin $(BUILD_DIR)/initramfs/etc \
 	           $(BUILD_DIR)/initramfs/home/test $(CACHE_DIR)
@@ -761,6 +775,11 @@ $(BUILD_DIR)/initramfs.cpio: $(USER_CORE_BINS) $(USER_TEST_BINS) $(BASH_CACHED) 
 			cp "$(APK_CACERTS)" $(BUILD_DIR)/initramfs/etc/ssl/certs/ca-certificates.crt; \
 			cp "$(APK_CACERTS)" $(BUILD_DIR)/initramfs/etc/ssl/cert.pem; \
 		fi; \
+	fi
+	@if [ "$(ARCH)" = "x86_64" ] && [ -f "$(DPM_BIN)" ]; then \
+		mkdir -p $(BUILD_DIR)/initramfs/usr/bin; \
+		cp "$(DPM_BIN)" $(BUILD_DIR)/initramfs/usr/bin/dpm; \
+		chmod +x $(BUILD_DIR)/initramfs/usr/bin/dpm; \
 	fi
 	@cp "$(DROPBEAR_BIN)" $(BUILD_DIR)/initramfs/bin/dropbearmulti
 	@chmod +x $(BUILD_DIR)/initramfs/bin/dropbearmulti

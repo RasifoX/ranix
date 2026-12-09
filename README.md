@@ -25,6 +25,17 @@ Output: `build/ranix.elf` (kernel), `build/initramfs.cpio`, `ranix.iso`.
 
 Quit QEMU with `Ctrl-A` then `X`.
 
+## Userspace package management
+
+The x86_64 initramfs includes [dpm](https://github.com/droothe/droothe-package-manager),
+a static Rust Debian package manager by Yavuz Selim Aydın / Droothe Design:
+
+    dpm update
+    dpm search <pkg>
+    dpm install <pkg>
+    dpm remove <pkg>
+    dpm about
+
 ## More
 
 - Documentation: https://ranix.org/docs/ (building, running in QEMU, hardware)

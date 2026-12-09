@@ -135,10 +135,11 @@ int main(void)
         char hello[320];
         int n = snprintf(hello, sizeof hello,
             "\nRanix: a shell on the kernel itself, no Linux underneath.\n"
-            "  Try: uname -a | cat /proc/cpuinfo | python3 | apk.static --version%s%s\n"
+            "  Try: uname -a | cat /proc/cpuinfo | python3 | apk.static --version%s%s%s\n"
             "  Leave: poweroff -f\n\n",
             access("/usr/bin/apt-get", X_OK) == 0 ? " | apt-get update" : "",
-            access("/opt/arch", F_OK) == 0 ? " | pacman -Sy" : "");
+            access("/opt/arch", F_OK) == 0 ? " | pacman -Sy" : "",
+            access("/usr/bin/dpm", X_OK) == 0 ? " | dpm about" : "");
         int c = open("/dev/console", O_WRONLY);
         if (c >= 0 && n > 0) { write(c, hello, (size_t)n); close(c); }
     }
