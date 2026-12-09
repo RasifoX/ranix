@@ -192,11 +192,13 @@ static void shm_tests(void)
 	shmctl(id, SHM_UNLOCK, NULL);
 	struct shminfo si;
 	int hi = shmctl(id, IPC_INFO, (struct shmid_ds *)&si);
-	CHECK(hi >= id && si.shmmin == 1, "shm IPC_INFO %d shmmin %lu", hi, (unsigned long)si.shmmin);
+	/* IPC_INFO answers the highest slot in use; an id is a slot plus a sequence
+	 * number times IPCMNI (32768), as Linux */
+	CHECK(hi >= id % 32768 && si.shmmin == 1, "shm IPC_INFO %d shmmin %lu", hi, (unsigned long)si.shmmin);
 	CHECK(proc_long("/proc/sys/kernel/shmmax") == si.shmmax &&
 	      proc_long("/proc/sys/kernel/shmmni") == si.shmmni &&
 	      proc_long("/proc/sys/kernel/shmall") == si.shmall, "shm limits in /proc differ");
-	CHECK(shmctl(id, SHM_STAT, &d) == id, "SHM_STAT of index %d", id);
+	CHECK(shmctl(id % 32768, SHM_STAT, &d) == id, "SHM_STAT of index %d gives id %d", id % 32768, id);   /* SHM_STAT takes the slot */
 	CHECK(in_sysvipc("shm", key), "/proc/sysvipc/shm lacks the segment");
 	shmctl(id, IPC_RMID, NULL);
 }

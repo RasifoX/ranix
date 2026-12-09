@@ -42,6 +42,7 @@ typedef struct {
     size_t   segsz;   /* the size asked for; size is that in whole pages */
     int64_t  atime, dtime, ctime;
     int      cpid, lpid;
+    uint32_t seq;     /* the id is seq * IPCMNI + slot: a removed segment's id is not the next one's */
 } shm_seg_t;
 
 /* The segments: shm_cap slots, grown by doubling as segments are made, up to
@@ -54,6 +55,27 @@ static shm_seg_t *shm_segs;
 static int shm_cap;
 static int shm_ctlmni = 4096;
 static int shm_next_id = -1;   /* kernel.shm_next_id: the id the next segment gets (CRIU), then -1 */
+static uint32_t shm_seq;       /* the next segment's sequence number (Linux ipc_ids.seq) */
+
+/* A segment's id as Linux makes it (ipc_buildid): its slot plus a sequence
+ * number times IPCMNI. The id was the bare slot, so a segment removed and a
+ * new one made at once had the same id, and a call with the old one acted on
+ * the new segment: LTP shm_test's threads each removed "their" segment 0 and
+ * one found it gone ("faild to rm id"). The sequence keeps a stale id from
+ * naming anything (EINVAL, as Linux's ipc_checkid). */
+#define SHM_SEQ_MAX (0x7FFFFFFF / IPCMNI)
+static int shm_id_of(int slot) { return (int)(shm_segs[slot].seq * IPCMNI + (uint32_t)slot); }
+
+/* the slot an id names in the caller's namespace, or -1 (shm_lock held) */
+static int shm_slot_of(int id)
+{
+    if (id < 0) return -1;
+    int slot = id % IPCMNI;
+    if (slot >= shm_cap || !shm_segs[slot].valid || shm_segs[slot].ipc_ns != current_ipc() ||
+        shm_segs[slot].seq != (uint32_t)(id / IPCMNI))
+        return -1;
+    return slot;
+}
 static spinlock_t shm_lock = SPINLOCK_INIT;
 
 /* Double the table (allocated past the lock); 0 grown or grown by another, -1 not */
@@ -151,7 +173,7 @@ again:;
             }
             shm_seg_t *seg = &shm_segs[id];
             int err = size > seg->segsz ? -EINVAL
-                    : !ipc_get_may(seg->uid, seg->gid, seg->cuid, seg->cgid, seg->mode, shmflg) ? -EACCES : id;
+                    : !ipc_get_may(seg->uid, seg->gid, seg->cuid, seg->cgid, seg->mode, shmflg) ? -EACCES : shm_id_of(id);
             spin_unlock_irq(&shm_lock, f);
             return err;
         }
@@ -163,7 +185,7 @@ again:;
 
     /* shmmni segments in all, as Linux ipc_addid; past the table, it grows */
     /* from kernel.shm_next_id when set: that id, or the first free one above it (Linux idr_alloc) */
-    int slot = -1, used = 0, from = shm_next_id >= 0 ? shm_next_id : 0;
+    int slot = -1, used = 0, from = shm_next_id >= 0 ? shm_next_id % IPCMNI : 0;
     for (int i = 0; i < shm_cap; i++) {
         if (shm_segs[i].valid) used++;
         else if (slot < 0 && i >= from) slot = i;
@@ -207,9 +229,18 @@ again:;
     shm_segs[slot].file   = file;
     shm_segs[slot].valid  = 1;
     shm_segs[slot].ipc_ns = current_ipc();
+    if (shm_next_id >= 0) {
+        /* the id asked for (CRIU): its sequence, at its slot or the first free
+         * one above it, as Linux ipc_idr_alloc */
+        shm_segs[slot].seq = (uint32_t)(shm_next_id / IPCMNI);
+    } else {
+        shm_segs[slot].seq = shm_seq;
+        shm_seq = (shm_seq + 1) % (SHM_SEQ_MAX + 1);
+    }
     shm_next_id = -1;   /* used once, as Linux */
+    int id = shm_id_of(slot);
     spin_unlock_irq(&shm_lock, f);
-    return slot;
+    return id;
 }
 
 static long vm_pick_area_locked(process_t *p, size_t len, uint64_t cmask, uint64_t off, uint64_t *vap);   /* syscall_mm.c */
@@ -235,12 +266,12 @@ static long sys_shmat(int shmid, const void *shmaddr, int shmflg)
         va &= ~cmask;
     }
     uint64_t f = spin_lock_irq(&shm_lock);
-    if (shmid < 0 || shmid >= shm_cap || !shm_segs[shmid].valid ||
-        shm_segs[shmid].ipc_ns != current_ipc()) {
+    int slot = shm_slot_of(shmid);
+    if (slot < 0) {
         spin_unlock_irq(&shm_lock, f);
         return -EINVAL;
     }
-    shm_seg_t *seg = &shm_segs[shmid];
+    shm_seg_t *seg = &shm_segs[slot];
     if (!ipc_may_c(seg->uid, seg->gid, seg->cuid, seg->cgid, seg->mode, (rdonly ? 4 : 6) | (exec ? 1 : 0))) {
         spin_unlock_irq(&shm_lock, f);
         return -EACCES;
@@ -379,10 +410,14 @@ static long sys_shmctl(int shmid, int cmd, void *buf)
     if (cmd == IPC_SET && arch_ipc_ds_in(SYSVIPC_SHM, &ds, buf) != 0) return -EFAULT;
     if (shmid < 0) return -EINVAL;
     uint64_t f = spin_lock_irq(&shm_lock);
-    if (shmid >= shm_cap || !shm_segs[shmid].valid || shm_segs[shmid].ipc_ns != current_ipc()) {
-        spin_unlock_irq(&shm_lock, f); return -EINVAL;
-    }
-    shm_seg_t *seg = &shm_segs[shmid];
+    /* SHM_STAT names a slot (an index, 0..IPC_INFO's highest), every other
+     * command an id */
+    int slot = cmd == SHM_STAT || cmd == SHM_STAT_ANY
+             ? (shmid < shm_cap && shm_segs[shmid].valid && shm_segs[shmid].ipc_ns == current_ipc() ? shmid : -1)
+             : shm_slot_of(shmid);
+    if (slot < 0) { spin_unlock_irq(&shm_lock, f); return -EINVAL; }
+    shm_seg_t *seg = &shm_segs[slot];
+    int id = shm_id_of(slot);
     long ret = 0;
     switch (cmd) {
     case IPC_RMID: {
@@ -404,7 +439,7 @@ static long sys_shmctl(int shmid, int cmd, void *buf)
         shm_fill(&ds, &snap, shm_nattch(snap.file));
         fput(snap.file);
         if (arch_ipc_ds_out(SYSVIPC_SHM, buf, &ds) != 0) return -EFAULT;
-        return cmd == IPC_STAT ? 0 : shmid;
+        return cmd == IPC_STAT ? 0 : id;
     }
     case IPC_SET:
         if (!ipc_owner(seg->uid, seg->cuid)) { ret = -EPERM; break; }
@@ -1211,6 +1246,7 @@ int sysvipc_row(int kind, int idx, sysvipc_row_t *r)
         shm_seg_t *s = &shm_segs[idx];
         vfs_file_t *file = NULL;
         if ((got = s->valid && s->ipc_ns == current_ipc())) {
+            r->id = shm_id_of(idx);   /* the id the calls take, not the slot */
             r->key = s->key; r->mode = (uint32_t)s->mode; r->a = s->segsz;
             r->pid1 = s->cpid; r->pid2 = s->lpid;
             r->uid = s->uid; r->gid = s->gid; r->cuid = s->cuid; r->cgid = s->cgid;
