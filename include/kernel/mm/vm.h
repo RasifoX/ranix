@@ -168,7 +168,11 @@ uint64_t  arch_pte_page(uint64_t e);
  * addr, first_after the first ending past it (Linux find_vma); split narrows
  * v to [lo, hi) with flags f and links the pieces left beside it. */
 struct vma;
+struct vfs_file;
 void        vma_link_locked(vm_space_t *vs, struct vma *v);
+/* v maps f: takes a reference on f and counts the mapping on its inode (every
+ * VMA that gets a file goes through here; vma_put_file undoes it) */
+void        vma_file_attach(struct vma *v, struct vfs_file *f);
 void        vma_unlink_locked(vm_space_t *vs, struct vma *v);
 struct vma *vma_find_locked(vm_space_t *vs, uint64_t addr);
 struct vma *vma_first_after_locked(vm_space_t *vs, uint64_t addr);

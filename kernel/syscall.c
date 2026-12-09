@@ -189,8 +189,7 @@ static void vma_add_like_locked(vm_space_t *vs, const vma_t *src, uint64_t vaddr
 {
 	vma_t *v = vma_add_locked(vs, vaddr, size, flags);
 	if (!v || !src->file) return;
-	atomic_fetch_add32((volatile uint32_t *)&src->file->refcount, 1);
-	v->file  = src->file;
+	vma_file_attach(v, src->file);
 	v->pgoff = src->pgoff + (vaddr - src->vaddr);
 }
 
@@ -262,11 +261,19 @@ static void vma_merge_locked(vm_space_t *vs, uint64_t lo, uint64_t hi)
 
 /* A gone VMA's file, put holding no lock; the last mapping of a SysV segment
  * removed while attached takes the segment with it (Linux shm_close). */
+void vma_file_attach(vma_t *v, vfs_file_t *f)
+{
+	atomic_fetch_add32((volatile uint32_t *)&f->refcount, 1);
+	if (f->inode) atomic_fetch_add32((volatile uint32_t *)&f->inode->vma_maps, 1);
+	v->file = f;
+}
+
 static void vma_put_file(vma_t *v)
 {
 	if (!v->file) return;
 	vfs_inode_t *in = v->file->inode;
 	int dest = in && in->sysv_shm == 3;
+	if (in) atomic_sub_fetch32((volatile uint32_t *)&in->vma_maps, 1);   /* before the put: the file holds in */
 	fput(v->file);
 	if (dest) shm_mapping_gone(in);
 }
@@ -353,8 +360,7 @@ static int vma_replace_file(process_t *p, uint64_t va, uint64_t len, uint32_t fl
 	vma_clip_locked(p->vm, va, len);
 	vma_t *v = vma_add_locked(p->vm, va, len, flags);
 	if (v) {
-		atomic_fetch_add32((volatile uint32_t *)&file->refcount, 1);
-		v->file  = file;
+		vma_file_attach(v, file);
 		v->pgoff = pgoff;
 	}
 	spin_unlock_irq(&p->vm->fault_lock, f);
@@ -398,8 +404,7 @@ int vma_add_file_space(vm_space_t *vs, uint64_t va, uint64_t len, uint32_t flags
 	vma_clip_locked(vs, va, len);
 	vma_t *v = vma_add_locked(vs, va, len, flags);
 	if (v) {
-		atomic_fetch_add32((volatile uint32_t *)&file->refcount, 1);
-		v->file  = file;
+		vma_file_attach(v, file);
 		v->pgoff = pgoff;
 	}
 	spin_unlock_irq(&vs->fault_lock, f);

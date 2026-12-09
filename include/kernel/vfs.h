@@ -396,6 +396,9 @@ typedef struct vfs_inode {
     uint32_t     priv_static; /* 1: priv borrows static/caller-owned data — do not kfree it */
     uint32_t     seals;     /* memfd: F_SEAL_* (fcntl F_ADD_SEALS); 0 elsewhere */
     uint8_t      memfd;     /* made by memfd_create: sealable */
+    uint32_t     vma_maps;  /* VMAs mapping this inode, in every space (vma_file_attach /
+                             * vma_put_file): truncate skips the walk of every
+                             * address space when none does (Linux mapping_mapped) */
     uint8_t      sysv_shm;  /* a SysV shared memory segment's file: shmdt detaches its mappings;
                              * 3 once IPC_RMID marked it SHM_DEST while attached (it goes
                              * with its last mapping: shm_mapping_gone), 2 once removed

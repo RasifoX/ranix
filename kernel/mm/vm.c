@@ -775,6 +775,10 @@ void vm_activate(void)
 void vm_unmap_file_beyond(vfs_inode_t *in, uint64_t len)
 {
 	uint64_t cut = (len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+	/* mapped nowhere: nothing to walk (each O_TRUNC open of an unmapped file
+	 * walked every address space, IRQs off a space at a time: 150 us an open,
+	 * LTP writev03 ran each filesystem to its time limit) */
+	if (!__atomic_load_n(&in->vma_maps, __ATOMIC_ACQUIRE)) return;
 	int n = task_count();
 	pid_t *pids = n > 0 ? kmalloc((size_t)n * sizeof *pids) : NULL;
 	if (!pids) return;
@@ -812,6 +816,7 @@ void vm_unmap_file_beyond(vfs_inode_t *in, uint64_t len)
  * (shm_nattch) is this, as Linux counts a VMA per attachment. */
 int vm_file_vma_count(vfs_inode_t *in, int writable, int stop_at)
 {
+	if (!__atomic_load_n(&in->vma_maps, __ATOMIC_ACQUIRE)) return 0;
 	int n = task_count(), found = 0;
 	pid_t *pids = n > 0 ? kmalloc((size_t)n * sizeof *pids) : NULL;
 	if (!pids) return 0;

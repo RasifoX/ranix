@@ -477,8 +477,7 @@ static long mremap_fixed(process_t *p, uint64_t old_addr, size_t old_size, size_
 		vma_t *n = (v && v->file && old_addr + old_size <= v->vaddr + v->size)
 		           ? vma_add_locked(vs, new_addr, new_size, v->flags) : NULL;
 		if (n) {
-			atomic_fetch_add32((volatile uint32_t *)&v->file->refcount, 1);
-			n->file  = v->file;
+			vma_file_attach(n, v->file);
 			n->pgoff = v->pgoff + (old_addr - v->vaddr);
 		}
 		spin_unlock_irq(&vs->fault_lock, f);

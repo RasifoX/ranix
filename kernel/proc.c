@@ -475,11 +475,12 @@ static int fork_copy_vmas(process_t *child, process_t *parent)
 		vma_t *nv = kmalloc(sizeof(*nv));
 		if (!nv) { spin_unlock_irq(&parent->vm->fault_lock, vlf); return -1; }
 		*nv = *v;
+		nv->file = NULL;
 		/* the child's copy of a private anonymous region shares its pages'
 		 * origin with the parent's: as Linux (find_mergeable_anon_vma, LTP
 		 * vma01), a region the child maps beside it stays apart */
 		if ((nv->flags & VMA_ANON) && !(nv->flags & VMA_SHARED)) nv->flags |= VMA_NOMERGE;
-		if (nv->file) atomic_fetch_add32((volatile uint32_t *)&nv->file->refcount, 1);
+		if (v->file) vma_file_attach(nv, v->file);
 		vma_link_locked(child->vm, nv);   /* the child's space is not yet shared: no lock of its own needed */
 		child->vm->map_count++;
 	}
