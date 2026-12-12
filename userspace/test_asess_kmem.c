@@ -183,11 +183,15 @@ static void udp(void)
 	struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(4242) };
 	a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 	CHECK(bind(s, (struct sockaddr *)&a, sizeof(a)) == 0, "bind");
+	/* the queue stops at SO_RCVBUF, as Linux's (rmem_max caps the request):
+	 * the biggest one, so what is charged stands out from the noise */
+	int big = 1 << 30;
+	setsockopt(s, SOL_SOCKET, SO_RCVBUF, &big, sizeof(big));
 	int c = socket(AF_INET, SOCK_DGRAM, 0);
 	static char d[512];
 	for (long i = 0; i < 20000; i++) sendto(c, d, sizeof(d), 0, (struct sockaddr *)&a, sizeof(a));
 	long held = used();
-	CHECK(held > base + 2 * MIB, "queued datagrams are charged");
+	CHECK(held > base + 256 * 1024, "queued datagrams are charged");
 	CHECK(held <= LIMIT, "datagrams stop at the budget");
 	close(s);
 	close(c);

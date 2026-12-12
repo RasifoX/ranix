@@ -451,6 +451,8 @@ typedef struct vfs_file {
     int          owner;      /* F_SETOWN: a global pid (a tid for F_OWNER_TID), -pgrp, 0 none */
     int          owner_type; /* F_OWNER_TID 0, F_OWNER_PID 1, F_OWNER_PGRP 2 */
     int          owner_sig;  /* F_SETSIG: what O_ASYNC sends; 0 is SIGIO */
+    uid_t        owner_uid, owner_euid; /* who set owner: it hears only what they may send */
+    const void  *owner_asess;           /* and their asess, compared only */
     int          deny_write; /* counted in its inode's exec_files (vfs_deny_write) */
     struct vfs_mount *mnt;   /* the mount entry it was opened through, counted in its files */
     uint32_t     epoll_refs; /* epoll watches on it: its last fput takes them out (epoll_file_release) */
@@ -626,6 +628,7 @@ void       fifo_free_inode(vfs_inode_t *in);
 int        vfs_may_write(vfs_inode_t *in);   /* 0, or -13: DAC for the current task */
 int        vfs_may_open(vfs_inode_t *in, int acc);
 int        vfs_open_exec(const char *path);   /* execve's read-only open of the image, needing execute permission */   /* 0, or -13: may the current task open in with O_ACCMODE acc */
+void       vfs_remove_privs(vfs_inode_t *in);   /* a write by one without CAP_FSETID: S_ISUID/S_ISGID go, as Linux file_remove_privs */
 int        vfs_open_iflags_refused(const vfs_inode_t *in, int flags);   /* 0, or -EPERM: Linux may_open on immutable / append-only */
 int        vfs_may_enter(vfs_inode_t *dir);  /* 0, or -13: search permission on dir */
 int        vfs_may_search(vfs_inode_t *dir); /* 1, or 0 and the syscall reports EACCES */
@@ -674,6 +677,7 @@ int        vfs_lease_get(vfs_file_t *f);
 int        vfs_lease_break(vfs_inode_t *in, int for_write, int nonblock);
 int        vfs_lease_break_truncate(vfs_inode_t *in);   /* truncate(2) by name */
 void       vfs_file_signal_owner(vfs_file_t *f); /* kernel/sys/syscall_sig.c */
+void       vfs_file_set_owner(vfs_file_t *f, int owner, int type); /* records the caller's uids */
 int        vfs_posix_setlk(void *inode, long pid, int type, int64_t start, int64_t end);
 void       vfs_posix_unlock(void *inode, long pid, int64_t start, int64_t end);
 int        vfs_posix_getlk(void *inode, long pid, int *type, int64_t *start, int64_t *end, int *holder_pid);
@@ -682,6 +686,7 @@ void       vfs_posix_drop_pid_inode(void *inode, int pid);
 void       vfs_posix_drop_ofd(vfs_file_t *f);
 ssize_t    vfs_read(int fd, void *buf, size_t len);
 ssize_t    vfs_write(int fd, const void *buf, size_t len);
+ssize_t    vfs_file_write(vfs_file_t *f, const void *buf, size_t len, off_t *pos);   /* write(2)'s checks; pos NULL: f->pos */
 off_t      vfs_seek(int fd, off_t off, int whence);
 ssize_t vfs_pread(int fd, void *buf, size_t len, off_t off);          /* the shared position untouched */
 ssize_t vfs_pwrite(int fd, const void *buf, size_t len, off_t off);

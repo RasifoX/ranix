@@ -50,11 +50,11 @@ static long sys_pwritev(int fd, const iovec_t *iov, int cnt, off_t pos) { return
  * ramfs) or not a disk's (a pipe, a socket): no limit. LTP preadv203: a
  * cache-cold read must come back short or EAGAIN, not wait. */
 static vfs_file_t *fd_file(int fd);
+static vfs_file_t *fd_file_get(int fd);
 
-static size_t nowait_span(int fd, off_t pos, size_t want)
+static size_t nowait_span(vfs_file_t *f, off_t pos, size_t want)
 {
-	vfs_file_t *f = fd_file(fd);
-	if (!f || !S_ISREG(f->inode->mode) || !f->inode->fops || !f->inode->fops->page_cached || pos < 0)
+	if (!S_ISREG(f->inode->mode) || !f->inode->fops || !f->inode->fops->page_cached || pos < 0)
 		return want;
 	uint64_t at = (uint64_t)pos, end = want > ~0ULL - at ? ~0ULL : at + want;
 	while (at < end) {
@@ -82,16 +82,20 @@ static long sys_preadv2(int fd, const iovec_t *iov, int cnt, off_t pos, int flag
 	if (!(flags & RWF_NOWAIT)) return pos == -1 ? sys_readv(fd, iov, cnt) : iov_at(fd, iov, cnt, pos, 0);
 	long bad = iov_check(iov, cnt);
 	if (bad) return bad;
-	vfs_file_t *f = fd_file(fd);
+	vfs_file_t *f = fd_file_get(fd);   /* held: the reads below copy to user memory */
 	if (!f) return -EBADF;
 	off_t at = pos == -1 ? f->pos : pos;
 	size_t want = iov_bytes(iov, cnt);
-	size_t span = want ? nowait_span(fd, at, want) : 0;
-	if (want && !span) return -EAGAIN;
-	if (span == want) return pos == -1 ? sys_readv(fd, iov, cnt) : iov_at(fd, iov, cnt, pos, 0);   /* all there, or not a cached file (a pipe) */
-	if (pos != -1) return iov_at_upto(fd, iov, cnt, pos, 0, span);
-	long r = iov_at_upto(fd, iov, cnt, at, 0, span);
-	if (r > 0) f->pos = at + r;
+	size_t span = want ? nowait_span(f, at, want) : 0;
+	long r;
+	if (want && !span) r = -EAGAIN;
+	else if (span == want) r = pos == -1 ? sys_readv(fd, iov, cnt) : iov_at(fd, iov, cnt, pos, 0);   /* all there, or not a cached file (a pipe) */
+	else if (pos != -1) r = iov_at_upto(fd, iov, cnt, pos, 0, span);
+	else {
+		r = iov_at_upto(fd, iov, cnt, at, 0, span);
+		if (r > 0) f->pos = at + r;
+	}
+	fput(f);
 	return r;
 }
 static long sys_pwritev2(int fd, const iovec_t *iov, int cnt, off_t pos, int flags)
@@ -169,6 +173,17 @@ static vfs_file_t *fd_file(int fd)
 	return (f && f->inode) ? f : NULL;
 }
 
+/* fd_file with a reference, released with fput: a call that copies from or to
+ * user memory (which may fault and sleep) keeps its file while a sibling
+ * thread closes the fd, as Linux's fdget */
+static vfs_file_t *fd_file_get(int fd)
+{
+	process_t *p = task_current();
+	vfs_file_t *f = (p && p->fds) ? fget(p->fds, fd) : NULL;
+	if (f && !f->inode) { fput(f); f = NULL; }
+	return f;
+}
+
 /* Ranix reads ahead on its own; the call only says whether it could, as
  * Linux's ksys_readahead: EBADF for no file or one not open for reading,
  * EINVAL for anything but a regular file or a block device (a directory, a
@@ -198,14 +213,16 @@ static long sys_syncfs(int fd)
 	return r ? r : b;
 }
 
-static long sys_fsetxattr(int fd, const char *n, const void *v, size_t s, int flags)
+static long fsetxattr_file(vfs_file_t *f, const char *n, const void *v, size_t s, int flags)
 {
-	vfs_file_t *f = fd_file(fd);
-	if (!f) return -EBADF;
-	if (f->mnt_flags & MS_RDONLY) return -EROFS;
+	if (flags & ~(1 | 2)) return -EINVAL;   /* only XATTR_CREATE, XATTR_REPLACE */
 	char kname[XATTR_NAME_MAX_LEN + 1];
-	if (strncpy_from_user(kname, n, sizeof(kname)) < 0) return -EFAULT;
+	{ long ne = xattr_name_in(kname, sizeof(kname), n); if (ne) return ne; }
+	if (!xattr_ns(kname)) return -EOPNOTSUPP;
 	if (s > XATTR_VALUE_MAX) return -E2BIG;
+	if (f->mnt_flags & MS_RDONLY) return -EROFS;
+	/* as the path form (xattr_set): the fd's open mode does not matter */
+	{ int pr = xattr_permission(f->inode, kname, 1); if (pr) return pr; }
 	void *kv = NULL;
 	if (s) {
 		kv = kmalloc(s);
@@ -218,28 +235,49 @@ static long sys_fsetxattr(int fd, const char *n, const void *v, size_t s, int fl
 	return r;
 }
 
+static long sys_fsetxattr(int fd, const char *n, const void *v, size_t s, int flags)
+{
+	vfs_file_t *f = fd_file_get(fd);
+	if (!f) return -EBADF;
+	long r = fsetxattr_file(f, n, v, s, flags);
+	fput(f);
+	return r;
+}
+
 static long sys_fremovexattr(int fd, const char *n)
 {
-	vfs_file_t *f = fd_file(fd);
+	vfs_file_t *f = fd_file_get(fd);   /* held across the copy and the set */
 	if (!f) return -EBADF;
-	if (f->mnt_flags & MS_RDONLY) return -EROFS;
 	char kname[XATTR_NAME_MAX_LEN + 1];
-	if (strncpy_from_user(kname, n, sizeof(kname)) < 0) return -EFAULT;
-	vfs_iattr_t a = { .valid = ATTR_XATTR_REMOVE, .xname = kname };
-	return vfs_inode_setattr(f->inode, &a);
+	long r = xattr_name_in(kname, sizeof(kname), n);
+	if (!r && !xattr_ns(kname)) r = -EOPNOTSUPP;
+	if (!r && (f->mnt_flags & MS_RDONLY)) r = -EROFS;
+	if (!r) r = xattr_permission(f->inode, kname, 1);
+	if (!r) {
+		vfs_iattr_t a = { .valid = ATTR_XATTR_REMOVE, .xname = kname };
+		r = vfs_inode_setattr(f->inode, &a);
+	}
+	fput(f);
+	return r;
 }
 
 static long sys_flistxattr(int fd, char *ulist, size_t size)
 {
-	vfs_file_t *f = fd_file(fd);
+	vfs_file_t *f = fd_file_get(fd);
 	if (!f) return -EBADF;
-	if (size == 0) return vfs_inode_listxattr(f->inode, NULL, 0);
-	if (size > XATTR_VALUE_MAX) size = XATTR_VALUE_MAX;
-	char *kl = kmalloc(size);
-	if (!kl) return -ENOMEM;
-	ssize_t r = vfs_inode_listxattr(f->inode, kl, size);
-	if (r >= 0 && copy_to_user(ulist, kl, (size_t)r) != 0) r = -14;
-	kfree(kl);
+	ssize_t r;
+	if (size == 0) r = vfs_inode_listxattr(f->inode, NULL, 0);
+	else {
+		if (size > XATTR_VALUE_MAX) size = XATTR_VALUE_MAX;
+		char *kl = kmalloc(size);
+		if (!kl) r = -ENOMEM;
+		else {
+			r = vfs_inode_listxattr(f->inode, kl, size);
+			if (r >= 0 && copy_to_user(ulist, kl, (size_t)r) != 0) r = -14;
+			kfree(kl);
+		}
+	}
+	fput(f);
 	return r;
 }
 
@@ -259,10 +297,7 @@ static long sys_sched_rr_get_interval(pid_t pid, int64_t *uts)
 static long sys_setdomainname(const char *name, size_t len)
 {
 	uts_namespace_t *ns = current_uts();
-	process_t *cur = task_current();
-	if (!capable_task(cur, CAP_SYS_ADMIN) &&
-	    !(cap_has(cur->cap_effective, CAP_SYS_ADMIN) && cur->uts_ns && cur->uts_ns != &init_uts_ns))
-		return -1;
+	if (!uts_ns_may_set()) return -EPERM;   /* CAP_SYS_ADMIN over the namespace's owner */
 	if (len >= sizeof(ns->domainname)) return -EINVAL;
 	if (copy_from_user(ns->domainname, name, len) != 0) return -EFAULT;
 	ns->domainname[len] = '\0';

@@ -4,7 +4,8 @@
  */
 /* A user may map its own id in a user namespace it made (rootless sandboxes:
  * Chromium, unshare -r), and nothing else: not root's id, not a range, not
- * another task's namespace from outside without the capability. Runs the user
+ * another task's namespace from outside without the capability. Its own gid
+ * only after "deny" in /proc/self/setgroups, as Linux. Runs the user
  * part as nobody. Prints OK, or FAIL with what was wrong. */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -48,6 +49,8 @@ static int own_ns(void)
 	if (!put("/proc/self/gid_map", "0 0 1\n")) { puts("FAIL nobody mapped root's gid"); return 1; }
 	int r = put("/proc/self/uid_map", "0 65534 1\n");
 	if (r) { printf("FAIL own uid map refused %d\n", r); return 1; }
+	if (!put("/proc/self/gid_map", "0 65534 1\n")) { puts("FAIL own gid map taken before setgroups deny"); return 1; }
+	if (put("/proc/self/setgroups", "deny")) { puts("FAIL setgroups deny"); return 1; }
 	r = put("/proc/self/gid_map", "0 65534 1\n");
 	if (r) { printf("FAIL own gid map refused %d\n", r); return 1; }
 	get("/proc/self/uid_map", b, sizeof b);

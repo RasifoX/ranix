@@ -780,6 +780,8 @@ typedef struct {
 
 /* ── main RX path ────────────────────────────────────────── */
 
+#define TCP_MAX_WSCALE 14
+
 /* Scan a SYN segment's options for the window-scale shift (RFC 1323).
  * Returns the shift, or -1 if the peer offered no window scaling. */
 static int tcp_opt_wscale(const tcp_hdr_t *th, uint8_t hlen)
@@ -790,7 +792,8 @@ static int tcp_opt_wscale(const tcp_hdr_t *th, uint8_t hlen)
         if (o[0] == 0) break;                 /* end of options */
         if (o[0] == 1) { o++; continue; }      /* NOP */
         if (o + 1 >= end || o[1] < 2 || o + o[1] > end) break;
-        if (o[0] == 3 && o[1] == 3) return o[2];   /* window scale */
+        if (o[0] == 3 && o[1] == 3)                /* window scale: at most 14 */
+            return o[2] > TCP_MAX_WSCALE ? TCP_MAX_WSCALE : o[2];   /* (RFC 7323 2.3, Linux) */
         o += o[1];
     }
     return -1;

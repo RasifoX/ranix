@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/errno.h>
 #include <kernel/elf.h>
 #include <kernel/mm/buddy.h>
 #include <kernel/mm/mmu.h>
@@ -50,6 +51,8 @@ static int elf_check_header(const elf64_hdr_t *hdr)
 	if (hdr->machine != ARCH_ELF_MACHINE) return -1;
 
 	if (hdr->phoff == 0 || hdr->phnum == 0) return -1;
+	/* each program header the size of the class's (Linux load_elf_phdrs) */
+	if (hdr->phentsize != (hdr->class == ELF_CLASS64 ? 56 : 32)) return -1;
 	return 0;
 }
 
@@ -110,11 +113,14 @@ static int elf_copy_segments(vm_space_t *vm, const elf_src_t *src, const elf64_h
 				off = lazy[2 * i + 1] - vbase;
 				continue;
 			}
-			uint64_t pa       = arch_vm_get_paddr(vm->root, va);
-			if (!pa) return -1;
 			uint64_t page_off = va & (PAGE_SIZE - 1);
 			uint64_t n        = PAGE_SIZE - page_off;
 			if (n > ph->filesz - off) n = ph->filesz - off;
+			/* only ever into user pages: the tables above user space are the
+			 * kernel's, shared by every address space */
+			if (!access_ok((void *)va, n)) return -1;
+			uint64_t pa       = arch_vm_get_paddr(vm->root, va);
+			if (!pa) return -1;
 			if (src_read(src, ph->offset + off,
 			             (uint8_t *)PHYS_TO_VIRT(pa) + page_off, n) != 0)
 				return -1;
@@ -316,6 +322,19 @@ static int elf_load_src(vm_space_t *vm, const elf_src_t *src,
 	 * page must not be re-allocated per segment or the earlier segment's bytes
 	 * in that page would be lost and the old page leaked. The lazy spans are
 	 * left out: their pages come at the fault. */
+	/* Every PT_LOAD, before anything is mapped, as Linux load_elf_binary: no
+	 * more file than memory, memory inside user space, segments of memsz 0
+	 * included. W+X under the caller's MDWE (PR_SET_MDWE, kept across exec)
+	 * is refused, as Linux refuses that mapping. */
+	for (uint16_t i = 0; i < hdr->phnum; i++) {
+		const elf64_phdr_t *ph = &phdrs[i];
+		if (ph->type != PT_LOAD) continue;
+		uint64_t vb = load_bias + ph->vaddr;
+		if (ph->filesz > ph->memsz || ph->memsz > ARCH_USER_VA_END || vb < ph->vaddr ||
+		    vb > ARCH_USER_VA_END - ph->memsz)
+			goto fail;
+		if (cur && cur->mdwe && (ph->flags & ELF_PF_W) && (ph->flags & ELF_PF_X)) { err = -EACCES; goto fail; }
+	}
 	lf = elf_lazy_file(src);
 	if (elf_lazy_spans(vm, lf, hdr, phdrs, load_bias, lazy) != 0) goto fail;
 	for (uint16_t i = 0; i < hdr->phnum; i++) {

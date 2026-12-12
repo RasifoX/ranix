@@ -97,11 +97,28 @@ void vfs_file_signal_owner(vfs_file_t *f)
 {
 	if (!f || !f->owner) return;
 	int sig = f->owner_sig ? f->owner_sig : SIGIO;
+	/* as Linux sigio_perm: each target only if whoever set the owner may
+	 * signal it (uid rule of kill, euid 0 any), not whoever caused the event */
+	struct sig_creds c = { f->owner_uid, f->owner_euid, f->owner_asess, f->owner_euid == 0 };
 	if (f->owner > 0) {
 		process_t *p = proc_get(f->owner);
-		if (p) { task_signal(p, sig); proc_put(p); }
+		if (p) { if (sig_creds_may_send(&c, p)) task_signal(p, sig); proc_put(p); }
 	} else {
-		task_kill_many(task_current(), -f->owner, sig);
+		task_signal_pgrp_as(&c, -f->owner, sig);
+	}
+}
+
+/* F_SETOWN and the kernel's own __f_setown: the owner, and the caller's uids
+ * that later decide what it may be sent (Linux f_modown) */
+void vfs_file_set_owner(vfs_file_t *f, int owner, int type)
+{
+	process_t *me = task_current();
+	f->owner_type = type;
+	f->owner = owner;
+	if (owner && me) {
+		f->owner_uid = me->uid;
+		f->owner_euid = me->euid;
+		f->owner_asess = me->asess;
 	}
 }
 

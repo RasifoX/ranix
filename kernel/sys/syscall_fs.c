@@ -458,6 +458,7 @@ static long sys_truncate(const char *path, off_t len)
 	r = vfs_lease_break_truncate(in);   /* as an open for writing would */
 	if (r) return r;
 	if (len > 0) { size_t one = 1; if (vfs_fsize_check(in, len - 1, &one)) return -EFBIG; }   /* RLIMIT_FSIZE */
+	vfs_remove_privs(in);   /* a truncate is a write */
 	uint64_t was = in->size;
 	r = in->iops->truncate(in, len);
 	if (!r && S_ISREG(in->mode) && (uint64_t)len < was) vm_unmap_file_beyond(in, (uint64_t)len);
@@ -488,6 +489,7 @@ static long sys_ftruncate(int fd, off_t len)
 		return -EPERM;   /* a memfd sealed against it */
 	}
 	if (!busy && (f->flags & 3) != O_RDONLY && !S_ISDIR(in->mode) && in->iops && in->iops->truncate) {
+		vfs_remove_privs(in);   /* a truncate is a write */
 		uint64_t was = in->size;
 		r = in->iops->truncate(in, len);
 		/* what is mapped past the new end goes, as Linux (unmap_mapping_range) */
@@ -756,18 +758,15 @@ struct f_owner_ex { int type; int pid; };
 
 /* Who an O_ASYNC file signals, and with what. Kept as global pids; read back as
  * the caller's namespace numbers them. */
-static long fcntl_owner(int fd, int cmd, uint64_t arg)
+static long fcntl_owner_file(vfs_file_t *f, int cmd, uint64_t arg)
 {
-	vfs_file_t *f = fd_get(task_current()->fds, fd);
-	if (!f) return -EBADF;
 	switch (cmd) {
 	case F_SETOWN: {
 		int v = (int)arg;
 		if (v == 0) { f->owner = 0; return 0; }
 		pid_t g = pid_from_user(v < 0 ? -v : v);
 		if (!g) return -ESRCH;
-		f->owner = v < 0 ? -g : g;
-		f->owner_type = v < 0 ? F_OWNER_PGRP : F_OWNER_PID;
+		vfs_file_set_owner(f, v < 0 ? -g : g, v < 0 ? F_OWNER_PGRP : F_OWNER_PID);
 		return 0;
 	}
 	case F_GETOWN:
@@ -786,8 +785,7 @@ static long fcntl_owner(int fd, int cmd, uint64_t arg)
 		if (ex.pid == 0) { f->owner = 0; f->owner_type = ex.type; return 0; }
 		pid_t g = pid_from_user(ex.pid < 0 ? -ex.pid : ex.pid);
 		if (!g || ex.pid < 0) return -ESRCH;
-		f->owner = ex.type == F_OWNER_PGRP ? -g : g;
-		f->owner_type = ex.type;
+		vfs_file_set_owner(f, ex.type == F_OWNER_PGRP ? -g : g, ex.type);
 		return 0;
 	}
 	case F_GETOWN_EX: {
@@ -797,6 +795,15 @@ static long fcntl_owner(int fd, int cmd, uint64_t arg)
 	}
 	}
 	return -EINVAL;
+}
+
+static long fcntl_owner(int fd, int cmd, uint64_t arg)
+{
+	vfs_file_t *f = fget(task_current()->fds, fd);   /* held across the copies */
+	if (!f) return -EBADF;
+	long r = fcntl_owner_file(f, cmd, arg);
+	fput(f);
+	return r;
 }
 
 /* F_SETLEASE / F_GETLEASE (kernel/vfs.c keeps and breaks them). Taking one
@@ -1100,7 +1107,7 @@ static long sys_getgroups(int size, gid_t *list) {
 	if (size < n) return -EINVAL;
 	if (!access_ok(list, (size_t)n * sizeof(gid_t))) return -EFAULT;
 	for (int i = 0; i < n; i++) {
-		gid_t g = p->groups[i];
+		gid_t g = from_kgid(current_user_ns(), p->groups[i]);   /* stored as kgids */
 		if (copy_to_user(list + i, &g, sizeof(g))) return -EFAULT;
 	}
 	return n;
@@ -1111,16 +1118,21 @@ static long sys_setgroups(int size, const gid_t *list) {
 	/* CAP_SETGID in the caller's user namespace, as Linux's may_setgroups; it
 	 * asked euid == 0, so a root that dropped the capability kept the right and
 	 * a process holding it under another uid (setpriv --reuid, --clear-groups)
-	 * was refused */
-	if (!capable_own_ns(p, CAP_SETGID)) return -EPERM;
-	if (p->user_ns && p->user_ns->setgroups_denied) return -EPERM;   /* /proc/<pid>/setgroups "deny" */
+	 * was refused. In a user namespace the gid_map must be written and
+	 * setgroups not denied, and each gid is stored as the kgid it maps to
+	 * (EINVAL if it maps to none), as Linux's userns_may_setgroups and
+	 * make_kgid: the groups count in permission checks as kgids. */
+	if (!user_ns_may_setgroups(p)) return -EPERM;
 	if (size < 0 || size > 32) return -EINVAL;
 	if (size > 0 && !access_ok(list, (size_t)size * sizeof(gid_t))) return -EFAULT;
+	gid_t kg[32];
 	for (int i = 0; i < size; i++) {
 		gid_t g;
 		if (copy_from_user(&g, list + i, sizeof(g))) return -EFAULT;
-		p->groups[i] = g;
+		kg[i] = make_kgid(current_user_ns(), g);
+		if (kg[i] == (gid_t)-1) return -EINVAL;
 	}
+	for (int i = 0; i < size; i++) p->groups[i] = kg[i];
 	p->ngroups = size;
 	return 0;
 }

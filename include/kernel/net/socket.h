@@ -22,6 +22,10 @@ typedef struct process process_t;
 #define SOCK_STREAM 1
 #define SOCK_DGRAM  2
 #define SOCK_RAW    3
+/* receive buffer: Linux's net.core.rmem_default, and the most SO_RCVBUF
+ * gives without CAP_NET_ADMIN (twice net.core.rmem_max, as Linux doubles it) */
+#define SOCK_RCVBUF_DEFAULT 212992u
+#define SOCK_RCVBUF_MAX     425984u
 #define SOCK_NONBLOCK 0x800    /* == O_NONBLOCK; OR'd into type / accept4 flags */
 #define SOCK_CLOEXEC  0x80000  /* == O_CLOEXEC */
 #define SOCK_TYPE_MASK 0xff    /* low bits select the socket type */
@@ -174,7 +178,7 @@ typedef struct socket {
     uint8_t  *tcp_hold;         /* TCP MSG_MORE: bytes held for the next send (TCP_HOLD_MAX, kmalloc) */
     uint32_t  tcp_hold_len;
     uint64_t  tcp_hold_deadline;   /* tick by which held bytes go out anyway (200 ms) */
-    uint32_t  so_rcvbuf;        /* advisory receive buffer size (bytes) */
+    uint32_t  so_rcvbuf;        /* receive buffer size (bytes): bounds a datagram queue */
     uint32_t  so_sndbuf;        /* advisory send buffer size (bytes) */
     uint32_t  rcv_timeo;        /* SO_RCVTIMEO in ticks, 0 = block forever */
     uint32_t  snd_timeo;        /* SO_SNDTIMEO in ticks, 0 = block forever */

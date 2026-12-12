@@ -271,11 +271,16 @@ static long mmap_huge_1g(process_t *p, uint64_t addr, size_t len, int prot, int 
 	if (len > (size_t)-1 - (HUGE_1G_SIZE - 1)) return -ENOMEM;   /* rounding would wrap */
 	len = (len + HUGE_1G_SIZE - 1) & HUGE_1G_MASK;
 	uint64_t va;
-	if ((flags & MAP_FIXED) && addr) va = addr & HUGE_1G_MASK;
-	else {
+	/* The window ends below the stack's top, inside user space, and a
+	 * fixed address must be user space too. */
+	uint64_t ceil = (uint64_t)ARCH_USER_STACK_TOP & HUGE_1G_MASK;   /* no wrap on 32-bit arches */
+	if ((flags & MAP_FIXED) && addr) {
+		va = addr & HUGE_1G_MASK;
+		if (va + len < va || va + len > ARCH_USER_VA_END) return -ENOMEM;
+	} else {
 		uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
 		uint64_t next = (p->vm->huge1g_next + HUGE_1G_SIZE - 1) & HUGE_1G_MASK;
-		if (next + len < next) { spin_unlock_irq(&p->vm->fault_lock, cf); return -ENOMEM; }   /* cursor overflow */
+		if (next + len < next || next + len > ceil) { spin_unlock_irq(&p->vm->fault_lock, cf); return -ENOMEM; }
 		va = next; p->vm->huge1g_next = next + len;
 		spin_unlock_irq(&p->vm->fault_lock, cf);
 	}
@@ -941,6 +946,9 @@ static int mprotect_pte(process_t *p, uint64_t va, uint32_t fl)
 		if (fl & VM_WRITE) {   /* a shared copy's page goes writable through its first store */
 			vma_t *m = vma_find_locked(p->vm, va);
 			if (m && (m->flags & VMA_MKWRITE)) fl &= ~(uint32_t)VM_WRITE;
+			/* the kernel's own page (vDSO) is never made writable in place */
+			if (!(m && (m->flags & VMA_SHARED)) && vm_leaf_kernel_shared(p->vm, va))
+				fl &= ~(uint32_t)VM_WRITE;
 		}
 		vm_map(p->vm, va, pa, fl);
 	} else {
@@ -974,6 +982,10 @@ static long mprotect_refused_locked(process_t *p, uint64_t addr, size_t len, int
 {
 	uint32_t never = ((prot & PROT_WRITE) ? VMA_NOWRITE : 0) | ((prot & PROT_EXEC) ? VMA_NOEXEC : 0);
 	int full = p->vm->map_count >= (uint32_t)vm_max_map_count;
+	/* the vvar page can never be writable (Linux: no VM_MAYWRITE) */
+	if ((prot & PROT_WRITE) && addr < VVAR_VADDR + PAGE_SIZE && addr + len > VVAR_VADDR &&
+	    vdso_vvar_page(arch_vm_get_paddr(p->vm->root, VVAR_VADDR)))
+		return -EACCES;
 	for (vma_t *v = vma_first_after_locked(p->vm, addr); v && v->vaddr < addr + len; v = v->next) {
 		if (v->flags & never) return -EACCES;
 		if (full && (v->vaddr < addr || v->vaddr + v->size > addr + len)) return -ENOMEM;
@@ -1122,14 +1134,23 @@ static long sys_mprotect(uint64_t addr, size_t len, int prot)
  * present anonymous 4K pages into one 2 MB block, preserving contents. Shared
  * (post-fork) or partly-unmapped spans are skipped. Reuses the 2 MB block
  * machinery, so the result COW-splits/unmaps/frees like any hugepage. */
+/* The span [va, va + 2 MB) lies in one private, writable, anonymous mapping.
+ * fault_lock held: the mapping and its protection are as they are now. */
+static int thp_span_ok_locked(process_t *p, uint64_t va)
+{
+	vma_t *v = vma_find_locked(p->vm, va);
+	return v && va + HUGE_PAGE_SIZE <= v->vaddr + v->size &&
+	       (v->flags & VMA_ANON) && (v->flags & VMA_WRITE) && !(v->flags & VMA_SHARED);
+}
+
 static void thp_collapse(process_t *p, uint64_t va)
 {
-	vma_t *vma = NULL;
-	for (vma_t *v = p->vm->vmas; v; v = v->next)
-		if (va >= v->vaddr && va + HUGE_PAGE_SIZE <= v->vaddr + v->size) { vma = v; break; }
-	if (!vma) return;
-	if (!(vma->flags & VMA_ANON) || !(vma->flags & VMA_WRITE) || (vma->flags & VMA_SHARED))
-		return;
+	{
+		uint64_t lf = spin_lock_irq(&p->vm->fault_lock);
+		int span = thp_span_ok_locked(p, va);
+		spin_unlock_irq(&p->vm->fault_lock, lf);
+		if (!span) return;
+	}
 
 	/* Check, copy and replace under fault_lock: reclaim may turn any of these
 	 * entries into a swap entry in between, and a page read without the lock
@@ -1141,6 +1162,9 @@ static void thp_collapse(process_t *p, uint64_t va)
 	int ok = blk != NULL;
 	swap_test_race(p->vm, va);   /* test kernels: reclaim strikes here (PR_RANIX_TEST_HOOK) */
 	uint64_t lf = spin_lock_irq(&p->vm->fault_lock);
+	/* again under the lock: a sibling may have unmapped or write-protected the
+	 * span while the block was allocated */
+	ok = ok && thp_span_ok_locked(p, va);
 	for (int j = 0; ok && j < 512; j++) {
 		uint64_t pa = arch_vm_get_paddr(p->vm->root, va + (uint64_t)j * PAGE_SIZE);
 		page_t *pg = pa ? paddr_to_page(pa) : NULL;

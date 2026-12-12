@@ -1633,7 +1633,7 @@ static ssize_t oom_adj_write(int pid, const void *buf, size_t len)
 	return ok ? (ssize_t)len : -13;
 }
 
-/* kernel.hostname: CAP_SYS_ADMIN, or the same in a UTS namespace of its own */
+/* kernel.hostname: CAP_SYS_ADMIN over the UTS namespace's owner */
 /* hostname (dom 0) or domainname (1): the caller's UTS namespace, as Linux's
  * proc_do_uts_string; domainname said EPERM to root (LTP splice06) */
 static ssize_t uts_name_write(const void *buf, size_t len, int dom)
@@ -1644,10 +1644,7 @@ static ssize_t uts_name_write(const void *buf, size_t len, int dom)
 	size_t n = len;
 	if (n > 0 && tmp[n-1] == '\n') n--;
 	if (n >= 65) return -EINVAL;
-	process_t *wr = task_current();
-	if (!capable_task(wr, CAP_SYS_ADMIN) &&
-	    !(cap_has(wr->cap_effective, CAP_SYS_ADMIN) && wr->uts_ns && wr->uts_ns != &init_uts_ns))
-		return -EPERM;
+	if (!uts_ns_may_set()) return -EPERM;   /* CAP_SYS_ADMIN over the namespace's owner */
 	if (n > 0) {
 		uts_namespace_t *ns = current_uts();
 		char *dst = dom ? ns->domainname : ns->nodename;
@@ -2053,9 +2050,9 @@ static uint64_t proc_file_ino(int pid, int type)
 static ssize_t procfs_mem_rw(vfs_file_t *f, void *ubuf, size_t len, int write)
 {
 	procfs_inode_priv_t *pr = (procfs_inode_priv_t *)f->inode->priv;
-	if (!proc_may_access(pr->pid)) return -EPERM;   /* ptrace gate */
-	vm_space_t *vm = proc_get_vm(pr->pid);   /* pinned; vm_destroy to release */
-	if (!vm) return -ESRCH;
+	int err = 0;
+	vm_space_t *vm = proc_access_vm(pr->pid, &err);   /* ptrace gate; pinned, vm_destroy to release */
+	if (!vm) return err;
 	uint64_t vaddr = (uint64_t)f->pos;
 	char tmp[256];
 	size_t done = 0;
@@ -3235,9 +3232,9 @@ static ssize_t procfs_uidmap_write(vfs_file_t *f, const void *buf, size_t len)
 	if (copy_from_user(kb, buf, n) != 0) { if (pr->pid) proc_put(p); return -EFAULT; }
 	kb[n] = '\0';
 	int rc = user_ns_map_permitted(task_current(), p->user_ns, kb, pr->is_gid)
-	         ? user_ns_set_map(p->user_ns, kb, pr->is_gid) : -1;
+	         ? user_ns_set_map(p->user_ns, kb, pr->is_gid) : -EPERM;
 	if (pr->pid) proc_put(p);
-	return rc != 0 ? -1 : (ssize_t)len;
+	return rc != 0 ? rc : (ssize_t)len;
 }
 
 static vfs_fops_t procfs_uidmap_fops = { .read = procfs_uidmap_read, .write = procfs_uidmap_write };

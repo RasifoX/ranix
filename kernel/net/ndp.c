@@ -58,19 +58,30 @@ static int ndp_cache_get(const in6_addr_t *ip, uint8_t *mac_out)
 #define ND_OPT_TLLA  2   /* target link-layer address */
 #define ND_OPT_PREFIX 3
 
-/* Find an option of the given type in [opts, opts+len); return its data (after
- * the 2-byte type/length header) or NULL. */
-static const uint8_t *nd_find_opt(const uint8_t *opts, uint16_t len, uint8_t want)
+/* The next option of the given type at or after *pos in [opts, opts+len)
+ * that is at least minlen bytes long (header included); return its data
+ * (after the 2-byte type/length header) or NULL. A shorter one is skipped, as
+ * Linux's addrconf_prefix_rcv ignores a Prefix option under 32 bytes. */
+static const uint8_t *nd_next_opt(const uint8_t *opts, uint16_t len, uint8_t want,
+                                  uint16_t minlen, uint16_t *pos)
 {
-    uint16_t off = 0;
+    uint16_t off = *pos;
     while (off + 2 <= len) {
         uint8_t t = opts[off];
         uint16_t olen = (uint16_t)opts[off + 1] * 8;   /* length in 8-byte units */
         if (olen == 0 || off + olen > len) break;
-        if (t == want) return opts + off + 2;
         off += olen;
+        if (t == want && olen >= minlen) { *pos = off; return opts + off - olen + 2; }
     }
+    *pos = len;
     return NULL;
+}
+
+/* A link-layer address option: 2-byte header + 6-byte MAC. */
+static const uint8_t *nd_find_opt(const uint8_t *opts, uint16_t len, uint8_t want)
+{
+    uint16_t pos = 0;
+    return nd_next_opt(opts, len, want, 8, &pos);
 }
 
 /* ── solicitation / advertisement TX ─────────────────────── */
@@ -202,17 +213,23 @@ void ndp_rx_ra(netdev_t *dev, ipv6_hdr_t *ip6, const void *msg, uint16_t len)
     const uint8_t *opts = m + 16;
     uint16_t       olen = (uint16_t)(len - 16);
 
-    /* SLAAC: form a global address from the advertised /64 prefix + EUI-64 */
-    const uint8_t *pfx = nd_find_opt(opts, olen, ND_OPT_PREFIX);
-    if (pfx) {
-        /* pfx[0]=prefix_len, pfx[14..29]=prefix (after the 2-byte opt header the
-         * prefix option body is: prefix_len, flags, valid(4), preferred(4),
-         * reserved(4), prefix(16)) */
+    /* SLAAC: form a global address from an advertised /64 prefix + EUI-64.
+     * After the 2-byte option header the Prefix option body (32 bytes in all)
+     * is: prefix_len, flags, valid(4), preferred(4), reserved(4), prefix(16).
+     * As Linux's addrconf_prefix_rcv: only with the A flag, a /64, preferred
+     * no longer than valid, and never a link-local or multicast prefix. */
+    uint16_t pos = 0;
+    const uint8_t *pfx;
+    while ((pfx = nd_next_opt(opts, olen, ND_OPT_PREFIX, 32, &pos)) != NULL) {
+        uint32_t valid = (uint32_t)pfx[2] << 24 | (uint32_t)pfx[3] << 16 | (uint32_t)pfx[4] << 8 | pfx[5];
+        uint32_t pref  = (uint32_t)pfx[6] << 24 | (uint32_t)pfx[7] << 16 | (uint32_t)pfx[8] << 8 | pfx[9];
+        const uint8_t *p = pfx + 14;
+        if (pfx[0] != 64 || !(pfx[1] & 0x40) || pref > valid) continue;
+        if (p[0] == 0xff || (p[0] == 0xfe && (p[1] & 0xc0) == 0x80)) continue;
         in6_addr_t ll = dev->ip6_ll;        /* already EUI-64 from the MAC */
         in6_addr_t g;
-        memcpy(g.s6, pfx + 14, 8);          /* high 64 bits: the prefix */
+        memcpy(g.s6, p, 8);                 /* high 64 bits: the prefix */
         memcpy(g.s6 + 8, ll.s6 + 8, 8);     /* low 64 bits: our EUI-64 */
-        uint32_t valid = (uint32_t)pfx[2] << 24 | (uint32_t)pfx[3] << 16 | (uint32_t)pfx[4] << 8 | pfx[5];
         if (valid) {
             dev->ip6 = g;
             dev->ip6_valid_until = lifetime_until(valid);
@@ -220,6 +237,7 @@ void ndp_rx_ra(netdev_t *dev, ipv6_hdr_t *ip6, const void *msg, uint16_t len)
             memset(&dev->ip6, 0, sizeof(dev->ip6));
             dev->ip6_valid_until = 0;
         }
+        break;   /* one global address: the first usable prefix gives it */
     }
 
     /* default router: the advertisement's source (a link-local address) */

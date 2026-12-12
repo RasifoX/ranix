@@ -33,4 +33,25 @@ int  ip_tx(netdev_t *dev, skb_t *skb, uint32_t dst, uint8_t proto);
 void ip_forward(netdev_t *in, skb_t *skb);
 void icmp_send_error(netdev_t *in, const ip_hdr_t *iph, uint32_t len, uint8_t type, uint8_t code, uint16_t mtu);
 
+/* One datagram being reassembled (IPv4 and IPv6 share the rules, as Linux's
+ * inet_frag_queue_insert): bmap has a byte per 8-byte block, marking which
+ * blocks arrived and where each fragment starts and ends. */
+typedef struct {
+    uint32_t got;        /* distinct 8-byte blocks received */
+    int      have_last;  /* the final fragment arrived */
+    uint32_t len;        /* end of the furthest fragment: the length once have_last */
+    uint8_t *buf;        /* the datagram's bytes, 65535 of them */
+    uint8_t *bmap;
+} ip_fragq_t;
+
+enum { IP_FRAGQ_MORE, IP_FRAGQ_DONE, IP_FRAGQ_DUP, IP_FRAGQ_KILL };
+
+/* Add the fragment [off, off+flen) to q. off is a multiple of 8, and so is
+ * off+flen unless it is the final fragment. Returns IP_FRAGQ_DONE once every
+ * byte of the datagram is there, IP_FRAGQ_DUP for an exact repeat of a fragment
+ * already held (ignored), IP_FRAGQ_KILL when the fragment overlaps another or
+ * disagrees about the datagram's end: the whole datagram is then dropped. */
+int ip_fragq_add(ip_fragq_t *q, const uint8_t *frag, uint32_t off, uint32_t flen, int more);
+void ip_fragq_reset(ip_fragq_t *q);
+
 #endif

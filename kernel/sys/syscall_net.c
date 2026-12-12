@@ -3060,7 +3060,10 @@ static long sys_setsockopt(int fd, int lv, int opt, const void *val, uint32_t le
 		case SO_REUSEPORT:  s->so_reuseport = iv ? 1 : 0; return 0;
 		case SO_KEEPALIVE:  s->so_keepalive = iv ? 1 : 0; return 0;
 		case SO_NO_CHECK:   s->so_no_check = iv ? 1 : 0; return 0;   /* UDP goes without a checksum here anyway */
-		case SO_RCVBUF:     s->so_rcvbuf = (uint32_t)(iv < 0 ? 0 : iv); return 0;
+		case SO_RCVBUF:     /* past the limit only with SO_RCVBUFFORCE (Linux) */
+			s->so_rcvbuf = (uint32_t)(iv < 0 ? 0 : iv);
+			if (s->so_rcvbuf > SOCK_RCVBUF_MAX) s->so_rcvbuf = SOCK_RCVBUF_MAX;
+			return 0;
 		case SO_SNDBUF:     s->so_sndbuf = (uint32_t)(iv < 0 ? 0 : iv); return 0;
 		case 32: case 33:   /* SO_SNDBUFFORCE, SO_RCVBUFFORCE: past the limits, for the admin */
 			if (!capable_task(task_current(), CAP_NET_ADMIN)) return -EPERM;

@@ -393,13 +393,18 @@ static long sys_timerfd_create(int clockid, int flags)
 }
 
 /* fd's timerfd, as Linux timerfd_fget: *err is EBADF when fd is not open and
- * EINVAL when it is open on something else (LTP timerfd_settime01/gettime01) */
-static timerfd_t *fd_to_timerfd(int fd, long *err)
+ * EINVAL when it is open on something else (LTP timerfd_settime01/gettime01).
+ * The file comes back held in *held (fput it): the callers copy to user memory,
+ * which may sleep while a sibling thread closes the fd. */
+static timerfd_t *fd_to_timerfd(int fd, vfs_file_t **held, long *err)
 {
     process_t  *p = task_current();
-    vfs_file_t *f = fd_get(p->fds, fd);
+    vfs_file_t *f = fget(p->fds, fd);
+    *held = NULL;
     *err = f ? -EINVAL : -EBADF;
-    if (!f || !f->inode || f->inode->fops != &timerfd_fops) return NULL;
+    if (!f) return NULL;
+    if (!f->inode || f->inode->fops != &timerfd_fops) { fput(f); return NULL; }
+    *held = f;
     return (timerfd_t *)f->inode->priv;
 }
 
@@ -415,7 +420,8 @@ static long sys_timerfd_settime(int fd, int flags,
         (uint64_t)kn.it_value.tv_nsec >= 1000000000UL ||
         (uint64_t)kn.it_interval.tv_nsec >= 1000000000UL) return -EINVAL;
     long terr;
-    timerfd_t *t = fd_to_timerfd(fd, &terr);
+    vfs_file_t *tf;
+    timerfd_t *t = fd_to_timerfd(fd, &tf, &terr);
     if (!t) return terr;
 
 
@@ -434,7 +440,7 @@ static long sys_timerfd_settime(int fd, int flags,
         }
         ko.it_interval.tv_sec  = (int64_t)(t->interval_ns / 1000000000UL);
         ko.it_interval.tv_nsec = (int64_t)(t->interval_ns % 1000000000UL);
-        if (copy_to_user(uold, &ko, sizeof(ko)) != 0) return -EFAULT;
+        if (copy_to_user(uold, &ko, sizeof(ko)) != 0) { fput(tf); return -EFAULT; }
     }
 
     uint64_t lf = spin_lock_irq(&t->lock);
@@ -463,6 +469,7 @@ static long sys_timerfd_settime(int fd, int flags,
     }
     int armed = t->expire_ns != 0;
     spin_unlock_irq(&t->lock, lf);
+    fput(tf);
     if (armed) ptimer_service_kick();
     return 0;
 }
@@ -470,7 +477,8 @@ static long sys_timerfd_settime(int fd, int flags,
 static long sys_timerfd_gettime(int fd, linux_itimerspec_t *ucur)
 {
     long terr;
-    timerfd_t *t = fd_to_timerfd(fd, &terr);
+    vfs_file_t *tf;
+    timerfd_t *t = fd_to_timerfd(fd, &tf, &terr);
     if (!t) return terr;
 
     linux_itimerspec_t ko = {{0,0},{0,0}};
@@ -484,6 +492,7 @@ static long sys_timerfd_gettime(int fd, linux_itimerspec_t *ucur)
     ko.it_interval.tv_sec  = (int64_t)(t->interval_ns / 1000000000UL);
     ko.it_interval.tv_nsec = (int64_t)(t->interval_ns % 1000000000UL);
     spin_unlock_irq(&t->lock, lf);
+    fput(tf);   /* ko is a copy: the file may go now */
     return copy_to_user(ucur, &ko, sizeof(ko)) ? -14 : 0;
 }
 
@@ -757,8 +766,7 @@ static long dnotify_fcntl(vfs_file_t *f, unsigned long arg)
     path[PATH_MAX - 1] = '\0';
     path_normalize(path);
     /* the caller's process hears it, as Linux's __f_setown in fcntl_dirnotify */
-    f->owner = (int)cur->tgid;
-    f->owner_type = F_OWNER_PID;
+    vfs_file_set_owner(f, (int)cur->tgid, F_OWNER_PID);
     if (!vfs_inotify_hook) vfs_inotify_hook = inotify_deliver_event;
     uint64_t fl = spin_lock_irq(&dn_lock);
     dnotify_t *slot = NULL;
@@ -953,13 +961,21 @@ static long sys_inotify_init1(int flags)
     return fd;
 }
 
+static long inotify_add_watch_inst(inotify_t *inst, const char *upath, uint32_t mask);
+
 static long sys_inotify_add_watch(int ifd, const char *upath, uint32_t mask)
 {
     process_t  *p = task_current();
-    vfs_file_t *ff = fd_get(p->fds, ifd);
-    if (!ff || !ff->inode || ff->inode->fops != &inotify_fops) return -EBADF;
-    inotify_t *inst = (inotify_t *)ff->inode->priv;
-    if (!inst) return -EBADF;
+    vfs_file_t *ff = fget(p->fds, ifd);   /* held: the path is copied in from user memory */
+    long r = -EBADF;
+    if (ff && ff->inode && ff->inode->fops == &inotify_fops && ff->inode->priv)
+        r = inotify_add_watch_inst((inotify_t *)ff->inode->priv, upath, mask);
+    if (ff) fput(ff);
+    return r;
+}
+
+static long inotify_add_watch_inst(inotify_t *inst, const char *upath, uint32_t mask)
+{
 
     if (!(mask & 0x00000fffu)) return -EINVAL;   /* no event requested */
     if ((mask & IN_MASK_ADD) && (mask & IN_MASK_CREATE)) return -EINVAL;

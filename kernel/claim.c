@@ -68,7 +68,7 @@ static struct claim tab[NCLAIM];
 static spinlock_t   cl_lock = SPINLOCK_INIT;
 static volatile uint64_t cl_gen = 1;
 static uint64_t     cl_next_id = 1;
-static struct { pid_t pid; uint64_t start, at; } kill_later[NKILL];
+static struct { pid_t pid; uint64_t start, at; struct sig_creds by; } kill_later[NKILL];
 
 struct cfile { uint64_t snap_gen; char *snap; size_t snap_len; };
 
@@ -330,7 +330,8 @@ static process_t *same_process(pid_t pid, uint64_t start)
 }
 
 /* SIGTERM to the holder's group, each member as the stopper may signal it;
- * SIGKILL 5 s later by claimd if it is still the same process. */
+ * SIGKILL 5 s later by claimd if it is still the same process, again only to
+ * those the stopper may signal then (as kill(2) at delivery). */
 static void stop_holder(pid_t pid, uint64_t start)
 {
 	process_t *me = task_current(), *p = same_process(pid, start);
@@ -341,10 +342,12 @@ static void stop_holder(pid_t pid, uint64_t start)
 	task_kill_many(me, pid, 15);
 	if (signal_may_send(me, p, SIGTERM)) task_signal_group(p, SIGTERM);
 	proc_put(p);
+	struct sig_creds by = { me->uid, me->euid, me->asess, capable_task(me, CAP_KILL) };
 	uint64_t f = spin_lock_irq(&cl_lock);
 	for (int i = 0; i < NKILL; i++)
 		if (!kill_later[i].pid) {
 			kill_later[i].pid = pid; kill_later[i].start = start; kill_later[i].at = kernel_ticks + 5 * TIMER_HZ;
+			kill_later[i].by = by;
 			break;
 		}
 	spin_unlock_irq(&cl_lock, f);
@@ -477,19 +480,20 @@ static void claim_thread(void)
 {
 	for (;;) {
 		task_sleep_until(kernel_ticks + TIMER_HZ);
-		pid_t kill_now[NKILL]; uint64_t kill_start[NKILL]; int nk = 0;
+		pid_t kill_now[NKILL]; uint64_t kill_start[NKILL]; struct sig_creds kill_by[NKILL]; int nk = 0;
 		uint64_t f = spin_lock_irq(&cl_lock);
 		int swept = sweep_locked();
 		for (int i = 0; i < NKILL; i++)
 			if (kill_later[i].pid && kernel_ticks >= kill_later[i].at) {
-				kill_now[nk] = kill_later[i].pid; kill_start[nk++] = kill_later[i].start; kill_later[i].pid = 0;
+				kill_now[nk] = kill_later[i].pid; kill_start[nk] = kill_later[i].start;
+				kill_by[nk++] = kill_later[i].by; kill_later[i].pid = 0;
 			}
 		spin_unlock_irq(&cl_lock, f);
-		for (int i = 0; i < nk; i++) {                 /* allowed at STOP; still the same process? */
+		for (int i = 0; i < nk; i++) {                 /* still the same process, still the stopper's to kill? */
 			process_t *p = same_process(kill_now[i], kill_start[i]);
 			if (!p) continue;
-			task_signal_pgrp(kill_now[i], SIGKILL);
-			task_signal_group(p, SIGKILL);
+			task_signal_pgrp_as(&kill_by[i], kill_now[i], SIGKILL);
+			if (sig_creds_may_send(&kill_by[i], p)) task_signal_group(p, SIGKILL);
 			proc_put(p);
 		}
 		if (swept) changed();

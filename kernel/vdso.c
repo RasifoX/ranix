@@ -87,6 +87,8 @@ void vdso_map(vm_space_t *vm)
 		       VM_USER | VM_READ | VM_EXEC | VM_NOFREE);
 }
 
+int vdso_vvar_page(uint64_t pa) { return vvar_phys && pa == vvar_phys; }
+
 static inline uint64_t hw_counter(void) { return arch_counter(); }
 
 /* Push a fresh vvar immediately — called when the kernel steps the clock

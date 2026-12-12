@@ -150,22 +150,28 @@ ssize_t vfs_inode_getxattr(vfs_inode_t *in, const char *name, void *val, size_t 
 	return -ENODATA;
 }
 
+/* trusted.* names are listed only to CAP_SYS_ADMIN, as Linux simple_xattr_list */
 ssize_t vfs_inode_listxattr(vfs_inode_t *in, char *list, size_t size)
 {
 	if (!in) return -EINVAL;
+	process_t *p = task_current();
+	int trusted = !p || capable_task(p, CAP_SYS_ADMIN);
+#define XATTR_HIDDEN(x) (!trusted && !strncmp((x)->name, "trusted.", 8))
 	uint64_t f = spin_lock_irq(&xattr_lock);
 	size_t total = 0;
-	for (vfs_xattr_t *x = in->xattrs; x; x = x->next) total += strlen(x->name) + 1;
+	for (vfs_xattr_t *x = in->xattrs; x; x = x->next) if (!XATTR_HIDDEN(x)) total += strlen(x->name) + 1;
 	if (size == 0) { spin_unlock_irq(&xattr_lock, f); return (ssize_t)total; }
 	if (size < total) { spin_unlock_irq(&xattr_lock, f); return -ERANGE; }
 	size_t off = 0;
 	for (vfs_xattr_t *x = in->xattrs; x; x = x->next) {
+		if (XATTR_HIDDEN(x)) continue;
 		size_t l = strlen(x->name) + 1;
 		memcpy(list + off, x->name, l);
 		off += l;
 	}
 	spin_unlock_irq(&xattr_lock, f);
 	return (ssize_t)total;
+#undef XATTR_HIDDEN
 }
 
 int vfs_inode_removexattr(vfs_inode_t *in, const char *name)
@@ -4011,14 +4017,16 @@ again:;
 		int acc = flags & 3; /* O_ACCMODE */
 		if ((acc != 0 || (flags & O_TRUNC)) && vfs_dentry_readonly(d)) return -EROFS;
 		if ((acc != 0 || (flags & O_TRUNC)) && inode->swapfile) return -ETXTBSY;   /* swap owns its blocks */
-		if (S_ISDIR(inode->mode) && (acc == 1 || acc == 2)) return -EISDIR;
+		/* O_TRUNC is a write, even with O_RDONLY (Linux build_open_flags, may_open) */
+		int trunc = (flags & O_TRUNC) != 0;
+		if (S_ISDIR(inode->mode) && (acc == 1 || acc == 2 || trunc)) return -EISDIR;
 		/* O_CREAT names a file: a directory there, or a link to one, is EISDIR
 		 * even for reading (Linux, LTP open11) */
 		if (S_ISDIR(inode->mode) && (flags & O_CREAT)) return -EISDIR;
 		/* check read/write permission on existing file */
 		int accmode = 0;
 		if (acc == 0 || acc == 2) accmode |= MAY_READ;
-		if (acc == 1 || acc == 2) accmode |= MAY_WRITE;
+		if (acc == 1 || acc == 2 || trunc) accmode |= MAY_WRITE;
 		if (flags & O_KEXEC) accmode = MAY_EXEC;   /* Linux open_exec: MAY_EXEC | MAY_OPEN */
 		int pr = vfs_check_perm(inode, accmode, uid, gid);
 		if (!pr) pr = vfs_open_iflags_refused(inode, flags);
@@ -4037,6 +4045,7 @@ checked:
 	{ int rf = open_refused(inode, flags, mflags, opath); if (rf) { create_unhold(held); return rf; } }
 make_file:;
 	int ir = open_install(fds, d, inode, flags, mflags, opath, tmpfile, path, rp, &ms);
+	if (ir >= 0 && existed && (flags & O_TRUNC)) vfs_remove_privs(inode);   /* a write */
 	create_unhold(held);   /* installed, the file holds it now; failed, it goes (orphaned: freed) */
 	if (ir >= 0 && ll_notrunc) {
 		vfs_file_t *nf = fd_get(fds, ir);
@@ -4114,8 +4123,7 @@ long vfs_lease_set(vfs_file_t *f, int type)
 	spin_unlock_irq(&lease_lock, fl);
 	if (!r && type != 2 && !f->owner) {   /* who the break signals, if F_SETOWN named none */
 		process_t *p = task_current();
-		f->owner = p->tgid ? p->tgid : p->pid;
-		f->owner_type = 1;   /* F_OWNER_PID */
+		vfs_file_set_owner(f, p->tgid ? p->tgid : p->pid, 1);   /* F_OWNER_PID */
 	}
 	return r;
 }
@@ -4210,6 +4218,31 @@ static int sgid_strip(mode_t dmode, gid_t dgid, mode_t mode)
 	fs_cred_t c;
 	fs_cred_task(p, &c);
 	return !fs_in_group(&c, dgid) && !capable_task(p, CAP_FSETID);
+}
+
+/* Linux file_remove_privs (setattr_should_drop_suidgid): a write, truncate or
+ * fallocate on a regular file by a task without CAP_FSETID takes S_ISUID away,
+ * and S_ISGID when it means set-group-ID (group execute set) or the writer is
+ * outside the file's group. It is done as
+ * notify_change with ATTR_FORCE: no permission check, append-only too. */
+static void iattr_stamp_ctime(vfs_iattr_t *a);
+void vfs_remove_privs(vfs_inode_t *in)
+{
+	if (!in || !S_ISREG(in->mode) || !(in->mode & (S_ISUID | S_ISGID))) return;
+	process_t *p = task_current();
+	if (!p || capable_task(p, CAP_FSETID)) return;
+	mode_t m = in->mode & 07777 & ~(mode_t)S_ISUID;
+	if (m & S_ISGID) {
+		/* without group execute it marks mandatory locking: kept for a member */
+		fs_cred_t c;
+		fs_cred_task(p, &c);
+		if ((m & 0010) || !fs_in_group(&c, in->gid)) m &= ~(mode_t)S_ISGID;
+	}
+	if (m == (in->mode & 07777)) return;
+	vfs_iattr_t a = { .valid = ATTR_MODE, .mode = m };
+	iattr_stamp_ctime(&a);
+	if (in->iops && in->iops->setattr) in->iops->setattr(in, &a);
+	else vfs_iattr_apply(in, &a);
 }
 
 /* Linux vfs_prepare_mode: S_ISGID is judged before the umask, which may take
@@ -4509,11 +4542,17 @@ int vfs_seal_resize(vfs_inode_t *in, uint64_t len)
 	return 0;
 }
 
-ssize_t vfs_write(int fd, const void *buf, size_t len)
+/* write(2) on an open file: the access mode, O_APPEND, an immutable or swap
+ * file, RLIMIT_FSIZE and memfd seals, as Linux's vfs_write and
+ * generic_write_checks; then the write. pos NULL: at the file's position,
+ * which moves, as write(2). Else at *pos through a copy of the file that
+ * leaves the shared position alone, as pwrite(2), and *pos ends past what was
+ * written. write(2), writev(2) and io_uring's writes all come through here,
+ * so none of them can miss a check the others make. */
+ssize_t vfs_file_write(vfs_file_t *f, const void *buf, size_t len, off_t *pos)
 {
-	process_t  *p = task_current();
-	vfs_file_t *f = fget(p->fds, fd);
-	if (!f) return -EBADF;
+	vfs_file_t c, *w = f;
+	if (pos) { memcpy(&c, f, sizeof c); c.pos = *pos; w = &c; }
 	ssize_t r;
 	mode_t m = f->inode->mode;
 	if ((S_ISREG(m) || S_ISBLK(m) || S_ISCHR(m) || S_ISFIFO(m)) && (f->flags & 3) == O_RDONLY) {
@@ -4525,15 +4564,26 @@ ssize_t vfs_write(int fd, const void *buf, size_t len)
 	} else {
 		/* O_APPEND: each write lands at end of file, regardless of the seek pos. */
 		if ((f->flags & O_APPEND) && S_ISREG(f->inode->mode))
-			f->pos = (off_t)f->inode->size;
+			w->pos = (off_t)f->inode->size;
 		r = IS_IMMUTABLE(f->inode) ? -EPERM : 0;   /* Linux generic_write_checks */
-		if (!r) r = vfs_fsize_check(f->inode, f->pos, &len);
-		if (!r) r = vfs_seal_write(f->inode, (uint64_t)f->pos, len);
+		if (!r) r = vfs_fsize_check(f->inode, w->pos, &len);
+		if (!r) r = vfs_seal_write(f->inode, (uint64_t)w->pos, len);
+		if (!r && len) vfs_remove_privs(f->inode);
 		uint64_t was = (uint64_t)f->inode->size;
-		if (!r) r = f->inode->fops->write(f, buf, len);
+		if (!r) r = f->inode->fops->write(w, buf, len);
 		if (r > 0 && S_ISREG(m) && (uint64_t)f->inode->size > was) filecopy_isize_extended(f->inode, was);
 	}
 	if (r > 0) notify_file(f, IN_MODIFY);
+	if (pos) *pos = c.pos;
+	return r;
+}
+
+ssize_t vfs_write(int fd, const void *buf, size_t len)
+{
+	process_t  *p = task_current();
+	vfs_file_t *f = fget(p->fds, fd);
+	if (!f) return -EBADF;
+	ssize_t r = vfs_file_write(f, buf, len, NULL);
 	fput(f);
 	return r;
 }
@@ -4580,6 +4630,7 @@ static ssize_t vfs_pio(int fd, void *buf, size_t len, off_t off, int write)
 		if (!r && write && IS_IMMUTABLE(f->inode)) r = -EPERM;   /* Linux generic_write_checks */
 		if (!r && write) r = vfs_fsize_check(f->inode, off, &len);
 		if (!r && write) r = vfs_seal_write(f->inode, (uint64_t)off, len);
+		if (!r && write && len) vfs_remove_privs(f->inode);
 		uint64_t was = (uint64_t)f->inode->size;
 		if (!r) r = write ? f->inode->fops->write(&c, buf, len) : f->inode->fops->read(&c, buf, len);
 		if (r > 0 && write && S_ISREG(f->inode->mode) && (uint64_t)f->inode->size > was) filecopy_isize_extended(f->inode, was);

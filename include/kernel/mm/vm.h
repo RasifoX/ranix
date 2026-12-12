@@ -114,6 +114,10 @@ size_t      vm_access_remote(vm_space_t *vs, uint64_t va, void *kbuf, size_t n, 
 /* A page of the caller's space held for a device that reaches it by physical
  * address (KVM guest memory): physical address or 0. Unpin with the same space. */
 uint64_t    vm_pin_user_page(uint64_t va, int write);
+/* the present page at va is one the kernel shares with every space (VM_NOFREE:
+ * the vDSO, the vvar page): outside a shared mapping it is never made writable
+ * in place, only copied or refused. fault_lock held. */
+int         vm_leaf_kernel_shared(vm_space_t *vs, uint64_t va);
 
 /* fork (vm_copy): what the child gets of the page at va. FORK_SHARE a
  * copy-on-write share; FORK_SKIP nothing (MADV_DONTFORK, and the parent's page

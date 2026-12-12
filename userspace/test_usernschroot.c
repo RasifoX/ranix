@@ -78,7 +78,8 @@ static int nobody_userns(void)
 {
 	if (setgid(NOBODY) || setuid(NOBODY) || prctl(PR_SET_DUMPABLE, 1, 0, 0, 0)) return 2;
 	if (unshare(CLONE_NEWUSER)) return 3;
-	if (put("/proc/self/uid_map", "0 65534 1\n") || put("/proc/self/gid_map", "0 65534 1\n")) return 4;
+	if (put("/proc/self/uid_map", "0 65534 1\n") || put("/proc/self/setgroups", "deny") ||
+	    put("/proc/self/gid_map", "0 65534 1\n")) return 4;
 	if (chdir(JAIL "/d1/d2")) return 5;
 	if (chroot(JAIL)) return 6;
 	if (!seen("/inside")) return 7;                       /* the jail is the root */

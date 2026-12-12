@@ -32,9 +32,12 @@
 /* shared global allocator for namespace identities (/proc/<pid>/ns/*) */
 unsigned long ns_inum_alloc(void);
 
+struct user_namespace;
+
 typedef struct uts_namespace {
 	int           refcount;
 	unsigned long inum;          /* unique identity, exposed via /proc/<pid>/ns/uts */
+	struct user_namespace *user_ns;   /* owner, held: who may rename it (NULL: the initial one) */
 	char          nodename[65];  /* hostname */
 	char          domainname[65];
 } uts_namespace_t;
@@ -48,8 +51,13 @@ uts_namespace_t *current_uts(void);
 uts_namespace_t *uts_ns_get(uts_namespace_t *ns);
 void             uts_ns_put(uts_namespace_t *ns);
 
-/* allocate a private copy of `old` with refcount 1 (NULL on OOM) */
-uts_namespace_t *uts_ns_clone(uts_namespace_t *old);
+/* allocate a private copy of `old` with refcount 1, owned by user namespace
+ * `owner` (NULL on OOM) */
+uts_namespace_t *uts_ns_clone(uts_namespace_t *old, struct user_namespace *owner);
+
+/* may the caller change its UTS namespace's names? CAP_SYS_ADMIN over the user
+ * namespace that owns it (Linux ns_capable(uts_ns->user_ns)) */
+int uts_ns_may_set(void);
 
 /* the UTS namespace an open /proc/<pid>/ns/uts fd refers to (NULL if the fd
  * is not such a namespace file); used by setns(2) */

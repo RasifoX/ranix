@@ -387,6 +387,34 @@ void task_group_exit(process_t *p, int code, int by_sig)
 	spin_unlock_irq(&sched_lock, f);
 }
 
+/* exec's half of Linux de_thread: SIGKILL every other thread of p's group and
+ * report how many are still alive (0: p is alone), or -1 when p itself must die
+ * (another thread's exec or exit_group got there first). The victims leave no
+ * status of their own: a leader among them waits as a zombie for the new image's. */
+int task_exec_kill_others(process_t *p)
+{
+	int live = 0;
+	uint64_t f = spin_lock_irq(&sched_lock);
+	if (p->group_exiting || (p->sig_pending & SIG_BIT(SIGKILL))) {
+		spin_unlock_irq(&sched_lock, f);
+		return -1;
+	}
+	process_t *head = proctab[0];
+	for (process_t *t = head->next; t && t != head; t = t->next) {
+		if (t == p || t->tgid != p->tgid || t->state == PROC_DEAD || t->state == PROC_ZOMBIE)
+			continue;
+		live++;
+		if (t->group_exiting) continue;
+		t->exit_code     = 0;
+		t->killed_by_sig = 0;
+		t->group_exiting = 1;
+		t->sig_pending  |= SIG_BIT(SIGKILL);
+		sig_wake_locked(t);
+	}
+	spin_unlock_irq(&sched_lock, f);
+	return live;
+}
+
 void task_signal_pgrp(pid_t pgrp, int sig)
 {
 	uint64_t f = spin_lock_irq(&sched_lock);
@@ -448,6 +476,32 @@ int signal_may_send(process_t *s, process_t *t, int sig)
 		return 1;
 	if (capable_task(s, CAP_KILL)) return 1;
 	return sig == SIGCONT && s->sid == t->sid;
+}
+
+/* kill(2)'s uid rule from saved credentials (see struct sig_creds): the saver's
+ * uid or euid is t's uid or saved uid, or it could signal anyone, and an asess
+ * reaches only its own members. Linux sigio_perm for F_SETOWN. */
+int sig_creds_may_send(const struct sig_creds *c, process_t *t)
+{
+	if (c->asess && c->asess != (const void *)t->asess) return 0;
+	if (c->kill_any) return 1;
+	return c->euid == t->uid || c->euid == t->suid || c->uid == t->uid || c->uid == t->suid;
+}
+
+/* task_signal_pgrp, each member only as c may signal it */
+void task_signal_pgrp_as(const struct sig_creds *c, pid_t pgrp, int sig)
+{
+	if (sig <= 0 || sig > NSIG) return;
+	uint64_t f = spin_lock_irq(&sched_lock);
+	process_t *sentinel = proctab[0];
+	for (process_t *t = sentinel->next; t && t != sentinel; t = t->next) {
+		if (t->pgrp != pgrp || t->state == PROC_DEAD || t->state == PROC_ZOMBIE) continue;
+		if (!sig_creds_may_send(c, t) || init_refuses_locked(task_current(), t, sig)) continue;
+		t->sig_pending |= SIG_BIT(sig);
+		sig_cont_stop_locked(t, sig);
+		sig_wake_locked(t);
+	}
+	spin_unlock_irq(&sched_lock, f);
 }
 
 /* kill(2) to process group pgrp, or with pgrp == 0 to every process except the

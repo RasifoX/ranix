@@ -21,6 +21,7 @@
  * rootless containers (uid 0 inside, an unprivileged kuid outside).
  */
 #define UIDMAP_MAX_EXTENTS 5
+#define USERNS_MAX_LEVEL 32   /* a parent deeper than this makes no child (Linux) */
 #define OVERFLOW_UID 65534u
 
 typedef struct { uint32_t first; uint32_t lower_first; uint32_t count; } uid_extent_t;
@@ -44,6 +45,7 @@ user_namespace_t *current_user_ns(void);
 user_namespace_t *user_ns_get(user_namespace_t *ns);
 void              user_ns_put(user_namespace_t *ns);
 user_namespace_t *user_ns_create_child(user_namespace_t *parent, uint32_t owner_uid);
+int user_ns_may_nest(user_namespace_t *parent);   /* 0: too deep, ENOSPC */
 
 /* kuid <-> namespace-local id translation */
 uint32_t from_kuid(user_namespace_t *ns, uint32_t kuid);   /* kuid -> ns-local (OVERFLOW_UID if unmapped) */
@@ -53,13 +55,20 @@ uint32_t make_kgid(user_namespace_t *ns, uint32_t gid);
 int kuid_has_mapping(user_namespace_t *ns, uint32_t kuid);
 int kgid_has_mapping(user_namespace_t *ns, uint32_t kgid);
 
-/* parse+install a uid_map/gid_map line ("inside outside count"); is_gid selects */
+/* parse+install a uid_map/gid_map ("inside outside count" lines); is_gid
+ * selects; 0 or -errno (EINVAL malformed or overlapping, EPERM written or
+ * not mapped in the parent) */
 int user_ns_set_map(user_namespace_t *ns, const char *buf, int is_gid);
 int user_ns_format_map(user_namespace_t *ns, char *buf, int sz, int is_gid);
 /* may this task write that map? (root anything; others one line, their own id) */
 int user_ns_map_permitted(struct process *writer, user_namespace_t *ns, const char *buf, int is_gid);
 /* /proc/<pid>/setgroups: "allow" or "deny" (Linux proc_setgroups_write); 0 or -errno */
 int user_ns_set_setgroups(struct process *writer, user_namespace_t *ns, const char *buf);
+
+/* setgroups(2) allowed: CAP_SETGID in its ns, gid_map written, not denied */
+int user_ns_may_setgroups(struct process *p);
+/* does p hold cap over ns (Linux ns_capable)? */
+int ns_capable_task(struct process *p, user_namespace_t *ns, int cap);
 
 struct vfs_file;
 user_namespace_t *nsfile_to_user(struct vfs_file *f);

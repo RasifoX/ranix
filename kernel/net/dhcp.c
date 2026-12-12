@@ -98,7 +98,12 @@ static int dhcp_parse(skb_t *skb, uint32_t xid, uint32_t *yiaddr,
 	if (ntohs(eh->type) != ETH_P_IP) return 0;
 	ip_hdr_t *iph = (ip_hdr_t *)(eh + 1);
 	if (iph->proto != IP_PROTO_UDP) return 0;
+	/* the headers and the fixed BOOTP part must lie inside the IP datagram,
+	 * and that inside the frame (as Linux's ic_bootp_recv) */
 	int ihl = (iph->ver_ihl & 0x0f) * 4;
+	int end = (int)sizeof(eth_hdr_t) + ntohs(iph->tot_len);
+	if (end > (int)skb->len) return 0;
+	if (ihl < 20 || (int)sizeof(eth_hdr_t) + ihl + (int)sizeof(udp_hdr_t) + 240 > end) return 0;
 	udp_hdr_t *uh = (udp_hdr_t *)((uint8_t *)iph + ihl);
 	if (ntohs(uh->dst_port) != 68 || ntohs(uh->src_port) != 67) return 0;
 	dhcp_pkt_t *p = (dhcp_pkt_t *)(uh + 1);
@@ -107,14 +112,17 @@ static int dhcp_parse(skb_t *skb, uint32_t xid, uint32_t *yiaddr,
 	*yiaddr = ntohl(p->yiaddr);
 	int msgtype = 0;
 	uint8_t *o = p->options;
-	int max = (int)skb->len - (int)((uint8_t *)o - skb->data);
+	int max = end - (int)((uint8_t *)o - skb->data);
 	for (int i = 0; i < max && o[i] != 255; ) {
 		if (o[i] == 0) { i++; continue; }
+		/* an option is read only when all of it is there (ic_do_bootp_ext) */
+		if (i + 1 >= max || i + 2 + o[i + 1] > max) break;
 		int t = o[i], l = o[i + 1];
 		uint8_t *v = &o[i + 2];
+		if (t == 53 && l >= 1) msgtype = v[0];
+		if (l < 4) { i += 2 + l; continue; }   /* too short for an address or a lease */
 		uint32_t val = ((uint32_t)v[0] << 24) | ((uint32_t)v[1] << 16) | ((uint32_t)v[2] << 8) | v[3];
-		if (t == 53) msgtype = v[0];
-		else if (t == 1)  *mask = val;
+		if (t == 1)       *mask = val;
 		else if (t == 3)  *gw = val;
 		else if (t == 6)  *dns = val;
 		else if (t == 54) *serverid = val;

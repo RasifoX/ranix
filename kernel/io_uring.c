@@ -32,6 +32,12 @@
 #include <kernel/errno.h>
 
 #define IORING_MAX_ENTRIES 4096
+#define UIO_MAXIOV   1024         /* Linux's vector limit */
+#define MAX_RW_COUNT 0x7ffff000   /* Linux's: INT_MAX & PAGE_MASK, one I/O's most */
+
+/* A transfer is cut to MAX_RW_COUNT, as Linux's rw_verify_area: a CQE's res
+ * is an int32, and a u32 length past it came back negative. */
+static size_t rw_count(uint32_t len) { return len < MAX_RW_COUNT ? len : MAX_RW_COUNT; }
 
 /* One ordered struct per ring fd. The three regions are laid out so the SQ and
  * CQ rings can share a page (FEAT_SINGLE_MMAP); the SQE array is its own page. */
@@ -50,7 +56,6 @@ typedef struct io_ring {
 	struct io_uring_sqe *sqes; /* direct-map address of sqes_phys */
 
 	/* pointers into *ring (the layout userspace sees via the offsets struct) */
-	int mapped;   /* userspace has mmapped the ring */
 	volatile uint32_t *sq_head, *sq_tail, *sq_dropped, *sq_array, *sq_flags;
 	volatile uint32_t *cq_head, *cq_tail, *cq_overflow, *cq_flags;
 	struct io_uring_cqe *cqes;
@@ -118,12 +123,11 @@ static void io_ring_free(io_ring_t *r)
 	if (!r) return;
 	reg_drop_files(r);
 	reg_drop_bufs(r);
-	/* A live user mapping may outlast the fd and there is no unmap hook, so a
-	 * mapped ring stays allocated: a small leak, never a use-after-free. */
-	if (!r->mapped) {
-		if (r->ring_phys) buddy_free((uint64_t)r->ring_phys, r->ring_order);
-		if (r->sqes_phys) buddy_free((uint64_t)r->sqes_phys, r->sqes_order);
-	}
+	/* The ring holds one reference on each of its pages and every user
+	 * mapping one more (io_ring_mmap), as Linux's ring pages: a page goes back
+	 * when the ring and the last mapping of it are both gone. */
+	if (r->ring_phys) pmm_free_block((uint64_t)r->ring_phys, (int)r->ring_order);
+	if (r->sqes_phys) pmm_free_block((uint64_t)r->sqes_phys, (int)r->sqes_order);
 	kfree(r);
 }
 
@@ -135,24 +139,30 @@ static int io_ring_close(vfs_file_t *f)
 }
 
 /* mmap fop: hand back the physical page backing the requested ring offset so
- * sys_mmap can map it into userspace. */
+ * sys_mmap can map it into userspace, with a reference that is the mapping's:
+ * unmap and exit drop it. */
+static uint64_t io_ring_page(uint64_t pa)
+{
+	pmm_hold((void *)pa);
+	return pa;
+}
+
 static uint64_t io_ring_mmap(vfs_file_t *f, off_t off)
 {
 	io_ring_t *r = (io_ring_t *)f->priv;
 	if (!r) return 0;
-	r->mapped = 1;
 	uint64_t o = (uint64_t)off;
 	if (o >= IORING_OFF_SQES) {
 		uint64_t d = o - IORING_OFF_SQES;
 		if (d >= ((uint64_t)1 << (r->sqes_order + PAGE_SHIFT))) return 0;
-		return (uint64_t)r->sqes_phys + d;
+		return io_ring_page((uint64_t)r->sqes_phys + d);
 	}
 	/* SQ and CQ rings live in the same block; CQ just sits at a higher offset
 	 * inside it but userspace addresses it via IORING_OFF_CQ_RING. Both map to
 	 * the start of ring_phys (single-mmap), offset applied by the cq_off. */
 	uint64_t d = (o >= IORING_OFF_CQ_RING) ? (o - IORING_OFF_CQ_RING) : o;
 	if (d >= ((uint64_t)1 << (r->ring_order + PAGE_SHIFT))) return 0;
-	return (uint64_t)r->ring_phys + d;
+	return io_ring_page((uint64_t)r->ring_phys + d);
 }
 
 static vfs_fops_t io_ring_fops = {
@@ -160,7 +170,6 @@ static vfs_fops_t io_ring_fops = {
 	.close = io_ring_close,
 	.mmap  = io_ring_mmap,
 	.mmap_cacheable  = 1,
-	.mmap_keep_pages = 1,
 };
 
 static vfs_iops_t io_ring_iops = { 0 };
@@ -368,7 +377,7 @@ static int32_t sqe_execute(io_ring_t *r, const struct io_uring_sqe *s)
 			/* off==-1 means "use the file's current position" (Linux) */
 			int positioned = s->opcode != IORING_OP_RECV;
 			if (positioned && s->off != (uint64_t)-1) tmp.pos = (off_t)s->off;
-			res = (int32_t)f->inode->fops->read(&tmp, buf, s->len);
+			res = (int32_t)f->inode->fops->read(&tmp, buf, rw_count(s->len));
 			if (positioned && s->off == (uint64_t)-1 && res > 0) f->pos = tmp.pos;
 		}
 		fput(f);
@@ -382,17 +391,11 @@ static int32_t sqe_execute(io_ring_t *r, const struct io_uring_sqe *s)
 		if (!access_ok(buf, s->len)) return -EFAULT;
 		vfs_file_t *f = sqe_file(r, s);
 		if (!f) return -EBADF;
-		int32_t res;
-		if (sqe_badmode(f, O_RDONLY)) { res = -9; }   /* as write(2) */
-		else if (!f->inode->fops || !f->inode->fops->write) { res = -22; }
-		else if (IS_IMMUTABLE(f->inode)) { res = -EPERM; }   /* Linux generic_write_checks */
-		else {
-			vfs_file_t tmp = *f;
-			int positioned = s->opcode != IORING_OP_SEND;
-			if (positioned && s->off != (uint64_t)-1) tmp.pos = (off_t)s->off;
-			res = (int32_t)f->inode->fops->write(&tmp, buf, s->len);
-			if (positioned && s->off == (uint64_t)-1 && res > 0) f->pos = tmp.pos;
-		}
+		/* write(2)'s checks, as Linux's io_write (rw_verify_area and
+		 * generic_write_checks): at the file's position for off -1 or a SEND */
+		off_t at = (off_t)s->off;
+		int here = s->opcode == IORING_OP_SEND || s->off == (uint64_t)-1;
+		int32_t res = (int32_t)vfs_file_write(f, buf, rw_count(s->len), here ? NULL : &at);
 		fput(f);
 		return res;
 	}
@@ -401,6 +404,9 @@ static int32_t sqe_execute(io_ring_t *r, const struct io_uring_sqe *s)
 	case IORING_OP_WRITEV: {
 		const struct { void *base; size_t len; } *uiov =
 			(const void *)(uintptr_t)s->addr;
+		/* at most UIO_MAXIOV vectors, as Linux's import_iovec (EINVAL); a
+		 * u32 count times the vector size also wrapped on 32-bit */
+		if (s->len > UIO_MAXIOV) return -EINVAL;
 		if (!access_ok(uiov, (size_t)s->len * sizeof(*uiov))) return -EFAULT;
 		vfs_file_t *f = sqe_file(r, s);
 		if (!f) return -EBADF;
@@ -410,20 +416,25 @@ static int32_t sqe_execute(io_ring_t *r, const struct io_uring_sqe *s)
 		if (!fo || (is_write ? !fo->write : !fo->read)) { fput(f); return -EINVAL; }
 		if (sqe_badmode(f, is_write ? O_RDONLY : O_WRONLY)) { fput(f); return -EBADF; }
 		vfs_file_t tmp = *f;
-		if (s->off != (uint64_t)-1) tmp.pos = (off_t)s->off;
+		int here = s->off == (uint64_t)-1;   /* at and moving the file's position */
+		off_t at = here ? f->pos : (off_t)s->off;
+		tmp.pos = at;
 		for (uint32_t i = 0; i < s->len; i++) {
 			struct { void *base; size_t len; } iov;
 			if (copy_from_user(&iov, &uiov[i], sizeof(iov)) != 0) { res = -14; break; }
-			if (!iov.len) continue;
-			if (!access_ok(iov.base, iov.len)) { res = -14; break; }
-			ssize_t r = is_write ? fo->write(&tmp, iov.base, iov.len)
-			                     : fo->read(&tmp, iov.base, iov.len);
+			if (iov.len > ((size_t)-1 >> 1)) { res = -22; break; }   /* a negative ssize_t: EINVAL */
+			size_t n = iov.len < (size_t)(MAX_RW_COUNT - total) ? iov.len : (size_t)(MAX_RW_COUNT - total);
+			if (!n) { if (iov.len) break; continue; }
+			if (!access_ok(iov.base, n)) { res = -14; break; }
+			ssize_t r = is_write ? vfs_file_write(f, iov.base, n, here ? NULL : &at)
+			                     : fo->read(&tmp, iov.base, n);
 			if (r < 0) { res = (int32_t)r; break; }
 			total += (int32_t)r;
 			if (r == 0 || (size_t)r < iov.len) break;
 		}
+		if (!is_write && here && total > 0) f->pos = tmp.pos;
 		fput(f);
-		return res < 0 ? res : total;
+		return total ? total : res;
 	}
 
 	case IORING_OP_SENDMSG:
@@ -460,12 +471,19 @@ static uint32_t submit_sqes(io_ring_t *r, uint32_t to_submit)
 	 * flag); IO_HARDLINK does not break on failure. Ops run one after another
 	 * in submission order, so IO_DRAIN and ASYNC hold as they are. */
 	int cancel = 0;
-	if (to_submit > r->sq_entries) to_submit = r->sq_entries;
-	while (submitted < to_submit && r->sq_local_head != tail) {
+	/* At most sq_entries slots a call, as Linux's io_submit_sqes and
+	 * io_sqring_entries: the tail is the user's to write, and one far ahead of
+	 * the head over slots of invalid indices had this loop spin up to 2^32
+	 * times with interrupts off. An invalid index is dropped (sq_dropped) and
+	 * ends the call, as Linux's io_get_sqe; its slot is consumed. */
+	uint32_t nr = tail - r->sq_local_head;
+	if (nr > r->sq_entries) nr = r->sq_entries;
+	if (nr > to_submit) nr = to_submit;
+	for (uint32_t n = 0; n < nr; n++) {
 		uint32_t idx = r->sq_array[r->sq_local_head & r->sq_mask];
-		if (idx >= r->sq_entries) { (*r->sq_dropped)++; r->sq_local_head++; continue; }
-		struct io_uring_sqe s = r->sqes[idx];   /* snapshot out of the shared page */
 		r->sq_local_head++;
+		if (idx >= r->sq_entries) { (*r->sq_dropped)++; break; }
+		struct io_uring_sqe s = r->sqes[idx];   /* snapshot out of the shared page */
 		submitted++;
 		int chained = (s.flags & (IOSQE_IO_LINK | IOSQE_IO_HARDLINK)) != 0;
 		int32_t res;

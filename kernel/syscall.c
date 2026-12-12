@@ -9,6 +9,7 @@
 #include <kernel/psi.h>
 #include <kernel/eventfd.h>
 #include <uapi/vdso.h>
+#include <kernel/vdso.h>
 #include <kernel/capabilities.h>
 #include <kernel/proc.h>
 #include <kernel/tick.h>

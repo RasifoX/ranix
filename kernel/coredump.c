@@ -16,6 +16,8 @@
 #include <kernel/rlimit.h>
 #include <kernel/mm/heap.h>
 #include <kernel/mm/swap.h>
+#include <kernel/mm/vm.h>
+#include <kernel/mm/vmalloc.h>
 #include <kernel/lib/string.h>
 #include <kernel/hal.h>
 #include <asm/context.h>
@@ -245,13 +247,22 @@ static int core_write_notes(int fd, process_t *proc, int sig, arch_context_t *tf
 	return 0;
 }
 
+/* A VMA as the core sees it: copied out of the list under fault_lock, as
+ * Linux's dump_vma_snapshot, so the three walks (count, headers, bodies) agree
+ * and none follows a VMA a sibling thread's munmap has freed meanwhile. */
+typedef struct {
+	uint64_t vaddr, size, pgoff, dump;
+	uint32_t flags;
+	uint8_t  file, memfd;
+} core_vma_t;
+
 /* How much of a VMA the core holds, as Linux vma_dump_size: none for
  * MADV_DONTDUMP; else by the task's coredump_filter bits: 0 anonymous private,
  * 1 anonymous shared, 2 file private, 3 file shared, 4 an ELF file's first page,
  * 5/6 hugetlb private/shared. A written private file mapping (Ranix cannot see
  * its copied pages apart) counts as anonymous private, as Linux's anon_vma test
  * makes it. The PT_LOAD stays, with a smaller p_filesz. */
-static uint64_t core_vma_size(process_t *proc, vma_t *v)
+static uint64_t core_vma_size(process_t *proc, const core_vma_t *v)
 {
 	unsigned flt = proc_coredump_filter(proc);
 	if (v->size == 0 || (v->flags & VMA_DONTDUMP)) return 0;
@@ -260,53 +271,82 @@ static uint64_t core_vma_size(process_t *proc, vma_t *v)
 	if (v->flags & VMA_ANON) return (flt & (shared ? 0x02 : 0x01)) ? v->size : 0;
 	/* shared anonymous memory and a memfd: a shmem file without links, which
 	 * Linux files as anonymous shared (vma_dump_size) */
-	if (v->file && v->file->inode && v->file->inode->memfd) return (flt & (shared ? 0x02 : 0x01)) ? v->size : 0;
+	if (v->memfd) return (flt & (shared ? 0x02 : 0x01)) ? v->size : 0;
 	if (shared) return (flt & 0x08) ? v->size : 0;
 	if ((v->flags & VMA_WRITE) && (flt & 0x01)) return v->size;
 	if (flt & 0x04) return v->size;
 	if ((flt & 0x10) && v->pgoff == 0 && (v->flags & VMA_READ)) {   /* an ELF's header page */
 		uint8_t m[4];
-		if (user_pages_mapped((void *)v->vaddr, 4) &&
-		    copy_from_user(m, (const void *)v->vaddr, 4) == 0 &&
+		if (vm_access_remote(proc->vm, v->vaddr, m, 4, 0) == 4 &&
 		    m[0] == 0x7f && m[1] == 'E' && m[2] == 'L' && m[3] == 'F')
 			return v->size < 4096 ? v->size : 4096;
 	}
 	return 0;
 }
 
-/* What of v goes in the core, with *acc the bytes already given to VMAs before
- * it: its dump size while the core stays within CORE_MAX_BYTES, else none.
+/* The task's VMAs (those of nonzero size), each with what of it goes in the
+ * core: its dump size while the core stays within CORE_MAX_BYTES, else none.
  * Every VMA keeps its PT_LOAD (as Linux lists them all); one that would pass
- * the bound is left out whole and the ones after it still go in. The three
- * walks below (count, headers, bodies) ask this in the same order, so they
- * agree. It stopped at the first VMA past the bound: in address order a large
- * low mapping then left out everything above it, the test's own pages too. */
-static uint64_t core_take(process_t *proc, vma_t *v, uint64_t *acc)
+ * the bound is left out whole and the ones after it still go in. It stopped at
+ * the first VMA past the bound: in address order a large low mapping then left
+ * out everything above it, the test's own pages too. NULL with no memory. */
+static core_vma_t *core_snapshot(process_t *proc, int *count)
 {
-	uint64_t ds = core_vma_size(proc, v);
-	if (*acc + ds > CORE_MAX_BYTES) return 0;
-	*acc += ds;
-	return ds;
+	vm_space_t *vs = proc->vm;
+	core_vma_t *snap = NULL;
+	int n = 0;
+	for (int tries = 0; tries < 4 && !snap; tries++) {
+		uint64_t lf = spin_lock_irq(&vs->fault_lock);
+		uint32_t want = vs->map_count;
+		spin_unlock_irq(&vs->fault_lock, lf);
+		core_vma_t *s = vmalloc(((size_t)want + 1) * sizeof *s);
+		if (!s) return NULL;
+		lf = spin_lock_irq(&vs->fault_lock);
+		n = 0;
+		int fits = 1;
+		for (vma_t *v = vs->vmas; v; v = v->next) {
+			if (v->size == 0) continue;
+			if ((uint32_t)n > want) { fits = 0; break; }
+			core_vma_t *c = &s[n++];
+			c->vaddr = v->vaddr; c->size = v->size; c->pgoff = v->pgoff;
+			c->flags = v->flags; c->file = v->file != NULL;
+			c->memfd = v->file && v->file->inode && v->file->inode->memfd;
+			c->dump = 0;
+		}
+		spin_unlock_irq(&vs->fault_lock, lf);
+		if (fits) snap = s;
+		else vfree(s);   /* it grew meanwhile: again */
+	}
+	if (!snap) return NULL;
+	uint64_t acc = 0;
+	for (int i = 0; i < n; i++) {
+		uint64_t ds = core_vma_size(proc, &snap[i]);
+		if (acc + ds > CORE_MAX_BYTES) ds = 0;
+		acc += ds;
+		snap[i].dump = ds;
+	}
+	*count = n;
+	return snap;
 }
 
-/* One PT_LOAD body per VMA, page by page: zeros where nothing is mapped. */
-static void core_write_memory(int fd, process_t *proc)
+/* One PT_LOAD body per VMA, page by page: zeros where nothing is mapped. The
+ * pages are read through the kernel's view of the space into a buffer of its
+ * own (as Linux's get_dump_page), never by user address: a sibling thread can
+ * unmap a page while the write before it sleeps. */
+static void core_write_memory(int fd, process_t *proc, const core_vma_t *snap, int n)
 {
-	static uint8_t zero[4096];
-	uint64_t acc = 0;
-	for (vma_t *v = proc->vm->vmas; v; v = v->next) {
-		if (v->size == 0) continue;
-		uint64_t ds = core_take(proc, v, &acc);
-		if (ds == 0) continue;
+	uint8_t *buf = kmalloc_buf(4096);
+	if (!buf) return;
+	for (int i = 0; i < n; i++) {
+		uint64_t ds = snap[i].dump;
 		for (uint64_t a = 0; a < ds; a += 4096) {
-			void *uaddr = (void *)(v->vaddr + a);
 			size_t chunk = (ds - a) < 4096 ? (size_t)(ds - a) : 4096;
-			if (user_pages_mapped(uaddr, chunk) || swap_pte_at(proc->vm, (uint64_t)uaddr))
-				core_write(fd, uaddr, chunk);
-			else
-				core_write(fd, zero, chunk);
+			size_t got = vm_access_remote(proc->vm, snap[i].vaddr + a, buf, chunk, 0);
+			if (got < chunk) memset(buf + got, 0, chunk - got);
+			if (core_write(fd, buf, chunk)) { kfree(buf); return; }
 		}
 	}
+	kfree(buf);
 }
 
 int coredump(process_t *proc, int sig, arch_context_t *tf)
@@ -325,17 +365,12 @@ int coredump(process_t *proc, int sig, arch_context_t *tf)
 	int as_root = proc->dumpable == 2;
 	if (as_root && core_pattern[0] != '/') return 0;
 
-	/* count + total of dumpable VMAs (capped) */
-	int nv = 0;
-	uint64_t total = 0;
-	for (vma_t *v = proc->vm->vmas; v; v = v->next) {
-		if (v->size == 0) continue;
-		core_take(proc, v, &total);
-		nv++;
-	}
-
 	char path[256];
 	if (!core_path(proc, sig, path, sizeof(path))) return 0;
+
+	int nv = 0;
+	core_vma_t *snap = core_snapshot(proc, &nv);
+	if (!snap) return 0;
 
 	int fd;
 	if (as_root) {   /* Linux: only the fsuid becomes root's, for the open */
@@ -348,7 +383,7 @@ int coredump(process_t *proc, int sig, arch_context_t *tf)
 	} else {
 		fd = vfs_open(path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
 	}
-	if (fd < 0) return 0;
+	if (fd < 0) { vfree(snap); return 0; }
 
 	int phnum = 1 + nv;  /* PT_NOTE + PT_LOADs */
 	uint64_t phoff = sizeof(Elf_Ehdr);
@@ -378,12 +413,10 @@ int coredump(process_t *proc, int sig, arch_context_t *tf)
 	if (core_write(fd, &ph, sizeof(ph))) goto done;
 
 	/* PT_LOAD phdrs */
-	uint64_t off = load_off, acc = 0;
-	int left = nv;
-	for (vma_t *v = proc->vm->vmas; v && left; v = v->next) {
-		if (v->size == 0) continue;
-		uint64_t ds = core_take(proc, v, &acc);
-		left--;
+	uint64_t off = load_off;
+	for (int i = 0; i < nv; i++) {
+		const core_vma_t *v = &snap[i];
+		uint64_t ds = v->dump;
 		memset(&ph, 0, sizeof(ph));
 		ph.p_type=PT_LOAD; ph.p_offset=off; ph.p_vaddr=v->vaddr; ph.p_paddr=v->vaddr;
 		ph.p_filesz=ds; ph.p_memsz=v->size; ph.p_align=0x1000;
@@ -394,9 +427,10 @@ int coredump(process_t *proc, int sig, arch_context_t *tf)
 
 	if (core_write_notes(fd, proc, sig, tf)) goto done;
 
-	core_write_memory(fd, proc);
+	core_write_memory(fd, proc, snap, nv);
 
 done:
 	vfs_close(fd);
+	vfree(snap);
 	return 1;
 }

@@ -263,7 +263,7 @@ static long sys_capset(void *hdrp, const void *datap)
 
 /* ── xattr — generic per-inode key/value store (vfs_inode_*xattr) ──
  * Namespaces follow Linux: only user./trusted./security./system. are valid;
- * the privileged namespaces need euid 0. Symlink (l*) variants currently
+ * who may read or change which is xattr_permission's. Symlink (l*) variants currently
  * resolve like the plain ones — user.* xattrs are not allowed on symlinks
  * anyway, so this only differs for the rarely-used privileged namespaces. */
 #define XATTR_NAME_MAX_LEN 255
@@ -312,9 +312,32 @@ static vfs_inode_t *xattr_resolve(const char *upath, char *kpath, int nofollow, 
 
 static void xattr_put(vfs_inode_t *in, int own) { if (own) vfs_inode_free(in); }
 
-/* Linux xattr_permission: user.* lives only on regular files and directories;
- * anywhere else writing it is EPERM and reading finds nothing. */
-static int xattr_user_ok(vfs_inode_t *in) { return S_ISREG(in->mode) || S_ISDIR(in->mode); }
+/* May the current task read (wr 0) or change (wr 1) the attribute name of in?
+ * Linux xattr_permission, with the rules its capability module adds:
+ *   - no change on an immutable or append-only inode (EPERM);
+ *   - security.*: anyone reads; a change needs CAP_SETFCAP for
+ *     security.capability, CAP_SYS_ADMIN for the rest (EPERM);
+ *   - system.*: anyone reads; a change needs CAP_SYS_ADMIN (no ACLs here);
+ *   - trusted.*: CAP_SYS_ADMIN, without it a change is EPERM and a read finds
+ *     nothing (ENODATA);
+ *   - user.*: only on regular files and directories (elsewhere EPERM, ENODATA);
+ *     in a sticky directory a change by the owner or CAP_FOWNER only; then the
+ *     file's own read or write permission (EACCES). */
+static int xattr_permission(vfs_inode_t *in, const char *name, int wr)
+{
+	process_t *cp = task_current();
+	if (wr && (IS_IMMUTABLE(in) || IS_APPEND(in))) return -EPERM;
+	if (!strncmp(name, "security.", 9) || !strncmp(name, "system.", 7)) {
+		int cap = !strcmp(name, "security.capability") ? CAP_SETFCAP : CAP_SYS_ADMIN;
+		return !wr || !cp || capable_task(cp, cap) ? 0 : -EPERM;
+	}
+	if (!strncmp(name, "trusted.", 8))
+		return !cp || capable_task(cp, CAP_SYS_ADMIN) ? 0 : wr ? -EPERM : -ENODATA;
+	if (!S_ISREG(in->mode) && !S_ISDIR(in->mode)) return wr ? -EPERM : -ENODATA;
+	if (wr && S_ISDIR(in->mode) && (in->mode & S_ISVTX) && !fs_owner_or_capable(in->uid, in->gid))
+		return -EPERM;
+	return vfs_may_open(in, wr ? O_WRONLY : O_RDONLY);
+}
 
 static long xattr_set(const char *upath, const char *uname, const void *uval,
                       size_t size, int flags, int nofollow)
@@ -323,10 +346,7 @@ static long xattr_set(const char *upath, const char *uname, const void *uval,
 	if (!kpath) return -ENOMEM;
 	if (flags & ~(1 | 2)) return -EINVAL;   /* only XATTR_CREATE, XATTR_REPLACE; first, as Linux */
 	{ long ne = xattr_name_in(kname, sizeof(kname), uname); if (ne) return ne; }
-	int ns = xattr_ns(kname);
-	if (!ns) return -EOPNOTSUPP;
-	process_t *cp = task_current();
-	if (ns == 2 && (!cp || !capable_task(cp, CAP_SYS_ADMIN))) return -EPERM;   /* trusted.*: CAP_SYS_ADMIN, as Linux */
+	if (!xattr_ns(kname)) return -EOPNOTSUPP;
 	if (size > XATTR_VALUE_MAX) return -E2BIG;
 	int ro = 0, own;
 	vfs_inode_t *in = xattr_resolve(upath, kpath, nofollow, &ro, &own);
@@ -334,7 +354,7 @@ static long xattr_set(const char *upath, const char *uname, const void *uval,
 	long r;
 	void *kv = NULL;
 	if (ro) { r = -EROFS; goto out; }
-	if (ns == 1 && !xattr_user_ok(in)) { r = -EPERM; goto out; }
+	if ((r = xattr_permission(in, kname, 1))) goto out;
 	if (size) {
 		kv = kmalloc(size);
 		if (!kv) { r = -ENOMEM; goto out; }
@@ -368,8 +388,8 @@ static long xattr_get(const char *upath, const char *uname, void *uval, size_t s
 	int own;
 	vfs_inode_t *in = xattr_resolve(upath, kpath, nofollow, NULL, &own);
 	if (!in) return own ? own : -ENOENT;
-	long r = (xattr_ns(kname) == 1 && !xattr_user_ok(in)) ? -ENODATA
-	       : xattr_get_inode(in, kname, uval, size);
+	long r = xattr_permission(in, kname, 0);
+	if (!r) r = xattr_get_inode(in, kname, uval, size);
 	xattr_put(in, own);
 	return r;
 }
@@ -406,13 +426,12 @@ static long xattr_remove(const char *p, const char *n, int nofollow)
 	char kname[XATTR_NAME_MAX_LEN + 1]; PATHBUF(kpath);
 	if (!kpath) return -ENOMEM;
 	{ long ne = xattr_name_in(kname, sizeof(kname), n); if (ne) return ne; }
+	if (!xattr_ns(kname)) return -EOPNOTSUPP;
 	int ro = 0, own;
 	vfs_inode_t *in = xattr_resolve(p, kpath, nofollow, &ro, &own);
 	if (!in) return own ? own : -ENOENT;
-	long r;
-	if (ro) r = -EROFS;
-	else if (xattr_ns(kname) == 1 && !xattr_user_ok(in)) r = -EPERM;
-	else {
+	long r = ro ? -EROFS : xattr_permission(in, kname, 1);
+	if (!r) {
 		vfs_iattr_t a = { .valid = ATTR_XATTR_REMOVE, .xname = kname };
 		r = vfs_inode_setattr(in, &a);
 	}
@@ -426,11 +445,14 @@ static long sys_lremovexattr(const char *p, const char *n) { return xattr_remove
 static long sys_fgetxattr(int fd, const char *n, void *v, size_t s)
 {
 	process_t *cp = task_current();
-	vfs_file_t *f = (cp && cp->fds) ? fd_get(cp->fds, fd) : NULL;
-	if (!f || !f->inode) return -EBADF;
+	vfs_file_t *f = (cp && cp->fds) ? fget(cp->fds, fd) : NULL;   /* held across the copies */
+	if (!f || !f->inode) { if (f) fput(f); return -EBADF; }
 	char kname[XATTR_NAME_MAX_LEN + 1];
-	{ long ne = xattr_name_in(kname, sizeof(kname), n); if (ne) return ne; }
-	return xattr_get_inode(f->inode, kname, v, s);
+	long r = xattr_name_in(kname, sizeof(kname), n);
+	if (!r) r = xattr_permission(f->inode, kname, 0);
+	if (!r) r = xattr_get_inode(f->inode, kname, v, s);
+	fput(f);
+	return r;
 }
 
 /* ── batch: missing syscalls ─────────────────────────────── */
@@ -545,18 +567,21 @@ static long sys_mremap(uint64_t old_addr, size_t old_size, size_t new_size,
 	 * EINVAL (LTP mremap03: one PROT_NONE page, an old size of several). The
 	 * heap has no VMA here, so a page there counts as mapped. */
 	{
-		vma_t *v = p->vm->vmas;
-		while (v && !(old_addr >= v->vaddr && old_addr < v->vaddr + v->size)) v = v->next;
-		if (!v && !arch_vm_get_paddr(p->vm->root, old_addr) && !swap_pte_at(p->vm, old_addr)) return -EFAULT;
+		/* the mappings are read under fault_lock: a sibling's munmap frees them */
+		uint64_t lf = spin_lock_irq(&p->vm->fault_lock);
+		vma_t *v = vma_find_locked(p->vm, old_addr);
+		int have = v != NULL, gap = 0;
 		/* Linux merges neighbouring anonymous mappings into one; Ranix keeps
 		 * them apart (a grow in place adds one), so the old range may run on
 		 * through mappings that touch: only a gap in it is EFAULT. */
 		for (uint64_t at = v ? v->vaddr + v->size : 0; v && at < old_addr + old_size; ) {
-			vma_t *n = p->vm->vmas;
-			while (n && n->vaddr != at) n = n->next;
-			if (!n) return -EFAULT;
+			vma_t *n = vma_find_locked(p->vm, at);
+			if (!n || n->vaddr != at) { gap = 1; break; }
 			at = n->vaddr + n->size;
 		}
+		spin_unlock_irq(&p->vm->fault_lock, lf);
+		if (!have && !arch_vm_get_paddr(p->vm->root, old_addr) && !swap_pte_at(p->vm, old_addr)) return -EFAULT;
+		if (gap) return -EFAULT;
 	}
 	if (flags & 2) return mremap_fixed(p, old_addr, old_size, new_size, flags, new_addr);
 	if (new_size == old_size) return (long)old_addr;
@@ -569,21 +594,27 @@ static long sys_mremap(uint64_t old_addr, size_t old_size, size_t new_size,
 	if (!(flags & 1)) {
 		/* the probe below walks page by page and cannot be interrupted */
 		if (new_size - old_size > (1UL << 30)) return -ENOMEM;
-		vma_t *v = p->vm->vmas;
-		while (v && !(old_addr >= v->vaddr && old_addr < v->vaddr + v->size)) v = v->next;
-		if (!v && !arch_vm_get_paddr(p->vm->root, old_addr) && !swap_pte_at(p->vm, old_addr)) return -EFAULT;
-		for (uint64_t a = old_addr + old_size; a < old_addr + new_size; a += PAGE_SIZE) {
+		/* what is needed of the mapping, copied out under fault_lock; a mapping
+		 * anywhere in the range it would grow into is ENOMEM */
+		uint64_t lf = spin_lock_irq(&p->vm->fault_lock);
+		vma_t *v = vma_find_locked(p->vm, old_addr);
+		int have = v != NULL, vfile = v && v->file;
+		uint32_t vfl = v ? v->flags : 0;
+		uint64_t vend = v ? v->vaddr + v->size : 0;
+		vma_t *nx = vma_first_after_locked(p->vm, old_addr + old_size);
+		int taken = nx && nx->vaddr < old_addr + new_size;
+		spin_unlock_irq(&p->vm->fault_lock, lf);
+		if (!have && !arch_vm_get_paddr(p->vm->root, old_addr) && !swap_pte_at(p->vm, old_addr)) return -EFAULT;
+		if (taken) return -ENOMEM;
+		for (uint64_t a = old_addr + old_size; a < old_addr + new_size; a += PAGE_SIZE)
 			if (arch_vm_get_paddr(p->vm->root, a) || swap_pte_at(p->vm, a)) return -ENOMEM;
-			for (vma_t *n = p->vm->vmas; n; n = n->next)
-				if (a >= n->vaddr && a < n->vaddr + n->size) return -ENOMEM;
-		}
-		if (v && v->file && !(v->flags & VMA_ANON)) return mremap_grow_file(p, old_addr, old_size, new_size);
-		if (v && !v->file && (v->flags & VMA_SHARED) && !(v->flags & VMA_ANON) &&
-		    v->vaddr + v->size == old_addr + old_size)
-			return mremap_grow_copy(p, old_addr, old_size, new_size, v->flags);
-		if (!v || !(v->flags & VMA_ANON) || (v->flags & VMA_SHARED)) return -ENOMEM;
-		int prot = (v->flags & VMA_READ ? PROT_READ : 0) | (v->flags & VMA_WRITE ? PROT_WRITE : 0) |
-		           (v->flags & VMA_EXEC ? PROT_EXEC : 0);
+		if (vfile && !(vfl & VMA_ANON)) return mremap_grow_file(p, old_addr, old_size, new_size);
+		if (have && !vfile && (vfl & VMA_SHARED) && !(vfl & VMA_ANON) &&
+		    vend == old_addr + old_size)
+			return mremap_grow_copy(p, old_addr, old_size, new_size, vfl);
+		if (!have || !(vfl & VMA_ANON) || (vfl & VMA_SHARED)) return -ENOMEM;
+		int prot = (vfl & VMA_READ ? PROT_READ : 0) | (vfl & VMA_WRITE ? PROT_WRITE : 0) |
+		           (vfl & VMA_EXEC ? PROT_EXEC : 0);
 		long r = mmap_generic(old_addr + old_size, new_size - old_size, prot,
 		                      MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED, -1, 0);
 		return r < 0 ? r : (long)old_addr;
@@ -1233,12 +1264,10 @@ static void umount_notify(const char *kpath)
 static long sys_sethostname(const char *name, size_t len)
 {
 	uts_namespace_t *ns = current_uts();
-	/* The name belongs to the caller's UTS namespace: a private one needs only
-	 * the namespace-local capability. */
-	process_t *cur = task_current();
-	if (!capable_task(cur, CAP_SYS_ADMIN) &&
-	    !(cap_has(cur->cap_effective, CAP_SYS_ADMIN) && cur->uts_ns && cur->uts_ns != &init_uts_ns))
-		return -EPERM;
+	/* The name belongs to the caller's UTS namespace: CAP_SYS_ADMIN over the
+	 * user namespace that owns it, as Linux. A user namespace made inside a
+	 * shared UTS namespace does not own it. */
+	if (!uts_ns_may_set()) return -EPERM;   /* CAP_SYS_ADMIN over the namespace's owner */
 	if (len >= sizeof(ns->nodename)) return -EINVAL;
 	if (!access_ok(name, len)) return -EFAULT;
 	if (copy_from_user(ns->nodename, name, len) != 0) return -EFAULT;
@@ -1536,6 +1565,7 @@ static long sys_fallocate(int fd, int mode, off_t offset, off_t len)
 		if (in->seals & 0x18) return -EPERM;   /* a memfd sealed against writes */
 		if (!in->fops || !in->fops->punch_hole) return -EOPNOTSUPP;
 		uint64_t l = (uint64_t)offset + (uint64_t)len < (uint64_t)offset ? ~0ULL - (uint64_t)offset : (uint64_t)len;
+		vfs_remove_privs(in);   /* Linux file_modified: a change of contents */
 		return in->fops->punch_hole(in, (uint64_t)offset, l);
 	}
 	/* Allocation is the filesystem's: it reserves real space or fails (ENOSPC),
@@ -1545,6 +1575,7 @@ static long sys_fallocate(int fd, int mode, off_t offset, off_t len)
 	uint64_t need = (uint64_t)offset + (uint64_t)len;
 	if (!(mode & FALLOC_FL_KEEP_SIZE) && need > in->size && vfs_seal_resize(in, need))
 		return -EPERM;   /* a memfd sealed against growing */
+	vfs_remove_privs(in);   /* Linux file_modified: an allocation is a write */
 	return in->fops->fallocate(in, mode, (uint64_t)offset, (uint64_t)len);
 }
 
@@ -1785,27 +1816,8 @@ static long do_utimensat(int dirfd, const char *path, const void *times, int fla
 	 * (Linux do_utimes_fd: EINVAL; LTP utimensat01 case 32) */
 	if (!path && (flags & 0x100) && !kernel_times) return -EINVAL;
 	if (!path && dirfd == AT_FDCWD) return -EFAULT;   /* no name and no fd: Linux's user_path_at (LTP utimes01) */
-	if (!path) {                                   /* futimens: dirfd is the fd */
-		process_t *p = task_current();
-		vfs_file_t *f = (p && p->fds) ? fd_get(p->fds, dirfd) : NULL;
-		if (!f || !f->inode) return -EBADF;
-		if (f->mnt_flags & MS_RDONLY) return -EROFS;
-		in = f->inode;
-	} else if (nofollow) {                         /* the link itself; tar sets it dangling */
-		int r = resolve_path(lpath, dirfd, path);
-		if (r) return r;
-	} else {
-		PATHBUF(kp);
-		if (!kp) return -ENOMEM;
-		int r = resolve_path(kp, dirfd, path);
-		if (r) return r;
-		if (vfs_path_mnt_flags(kp) & MS_RDONLY) return -EROFS;
-		vfs_dentry_t *d = vfs_dentry_resolve(kp);
-		if (!d || !d->inode) return -ENOENT;
-		if (vfs_dentry_readonly(d)) return -EROFS;
-		in = d->inode;
-	}
-
+	/* the times are read and checked before the file is looked up, as Linux's
+	 * utimensat copies them in before do_utimes */
 	int64_t now_s, now_ns; ranix_walltime(&now_s, &now_ns);
 	int64_t at_s = now_s, mt_s = now_s;
 	uint32_t at_n = (uint32_t)now_ns, mt_n = (uint32_t)now_ns;
@@ -1826,10 +1838,36 @@ static long do_utimensat(int dirfd, const char *path, const void *times, int fla
 		 * on an immutable or append-only file (LTP utimensat01) */
 		if (!(ts[0].nsec == 0x3FFFFFFF && ts[1].nsec == 0x3FFFFFFF) && (set_at || set_mt)) explicit_times = 1;
 	}
+	vfs_file_t *held = NULL;
+	if (!path) {                                   /* futimens: dirfd is the fd */
+		process_t *p = task_current();
+		/* held: the times were copied in already, but the update itself may
+		 * sleep while a sibling closes the fd (Linux do_utimes_fd's fdget) */
+		held = (p && p->fds) ? fget(p->fds, dirfd) : NULL;
+		if (!held || !held->inode) { if (held) fput(held); return -EBADF; }
+		if (held->mnt_flags & MS_RDONLY) { fput(held); return -EROFS; }
+		in = held->inode;
+	} else if (nofollow) {                         /* the link itself; tar sets it dangling */
+		int r = resolve_path(lpath, dirfd, path);
+		if (r) return r;
+	} else {
+		PATHBUF(kp);
+		if (!kp) return -ENOMEM;
+		int r = resolve_path(kp, dirfd, path);
+		if (r) return r;
+		if (vfs_path_mnt_flags(kp) & MS_RDONLY) return -EROFS;
+		vfs_dentry_t *d = vfs_dentry_resolve(kp);
+		if (!d || !d->inode) return -ENOENT;
+		if (vfs_dentry_readonly(d)) return -EROFS;
+		in = d->inode;
+	}
+
 	vfs_iattr_t a = { .atime = at_s, .atime_nsec = at_n, .mtime = mt_s, .mtime_nsec = mt_n };
 	if (set_at) a.valid |= ATTR_ATIME;
 	if (set_mt) a.valid |= ATTR_MTIME;
-	return nofollow ? vfs_lutimes(lpath, &a, explicit_times) : vfs_utimes_inode(in, &a, explicit_times);
+	long r = nofollow ? vfs_lutimes(lpath, &a, explicit_times) : vfs_utimes_inode(in, &a, explicit_times);
+	if (held) fput(held);
+	return r;
 }
 
 static long sys_utimensat(int dirfd, const char *path, const void *times, int flags)
@@ -2465,10 +2503,11 @@ static long sys_statx(int dirfd, const char *path, int flags, unsigned int mask,
 		char tmp[2];
 		if (strncpy_from_user(tmp, path, 2) >= 0 && tmp[0] == '\0') {
 			process_t *p = task_current();
-			vfs_file_t *f = (p && p->fds) ? fd_get_raw(p->fds, dirfd) : NULL;
-			if (!f || !f->inode) return -EBADF;
+			vfs_file_t *f = (p && p->fds) ? fget_raw(p->fds, dirfd) : NULL;   /* held, as fstat */
+			if (!f || !f->inode) { if (f) fput(f); return -EBADF; }
 			vfs_inode_getattr(f->inode, &ks);   /* as fstat: the filesystem's times too */
 			ks.sdev = f->sdev;
+			fput(f);
 			goto fill;
 		}
 	}

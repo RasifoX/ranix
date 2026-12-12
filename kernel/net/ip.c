@@ -29,12 +29,58 @@ static uint16_t ip_id;
 
 /* ── reassembly ──────────────────────────────────────────────
  * A small bounded table of in-progress datagrams keyed by (src,dst,id,proto).
- * Each holds a fixed 64KB scratch and a bytemap of which 8-byte blocks arrived;
- * a datagram completes when every block up to the final (MF=0) fragment is
- * present. Incomplete entries are reaped after IP_REASM_TIMEOUT ticks. */
+ * Each holds a fixed 64KB scratch and a map of which 8-byte blocks arrived;
+ * a datagram completes when every byte up to the final (MF=0) fragment is
+ * present. Incomplete entries are reaped after IP_REASM_TIMEOUT ticks, and
+ * when the table is full the oldest one makes room (Linux evicts the oldest
+ * queues past its memory limit rather than refusing new datagrams). */
 #define IP_REASM_SLOTS    8
 #define IP_REASM_MAX      65535u
 #define IP_REASM_TIMEOUT  (30u * TIMER_HZ)   /* 30s reassembly timeout */
+
+#define FQ_HAVE   1   /* the block arrived */
+#define FQ_START  2   /* a fragment starts in it */
+#define FQ_END    4   /* a fragment ends in it */
+
+void ip_fragq_reset(ip_fragq_t *q)
+{
+    q->got = 0; q->have_last = 0; q->len = 0;
+    if (q->bmap) memset(q->bmap, 0, IP_REASM_MAX / 8 + 1);
+}
+
+int ip_fragq_add(ip_fragq_t *q, const uint8_t *frag, uint32_t off, uint32_t flen, int more)
+{
+    uint32_t end = off + flen;
+    if (end == off || end > IP_REASM_MAX) return IP_FRAGQ_KILL;
+    if (!more) {
+        /* bytes already past this end, or a second, different end */
+        if (end < q->len || (q->have_last && end != q->len)) return IP_FRAGQ_KILL;
+    } else if (end > q->len && q->have_last) {
+        return IP_FRAGQ_KILL;                 /* data past the final fragment */
+    }
+
+    uint32_t b0 = off / 8, b1 = (end - 1) / 8, have = 0;
+    for (uint32_t b = b0; b <= b1; b++)
+        if (q->bmap[b]) have++;
+    if (have) {
+        /* only an exact repeat of one held fragment is harmless (Linux
+         * IPFRAG_DUP); any other overlap drops the datagram (RFC 5722) */
+        int dup = have == b1 - b0 + 1 && (q->bmap[b0] & FQ_START) && (q->bmap[b1] & FQ_END);
+        for (uint32_t b = b0; dup && b <= b1; b++)
+            if ((b != b0 && (q->bmap[b] & FQ_START)) || (b != b1 && (q->bmap[b] & FQ_END)))
+                dup = 0;
+        return dup ? IP_FRAGQ_DUP : IP_FRAGQ_KILL;
+    }
+
+    if (!more) q->have_last = 1;
+    if (end > q->len) q->len = end;
+    memcpy(q->buf + off, frag, flen);
+    for (uint32_t b = b0; b <= b1; b++) q->bmap[b] = FQ_HAVE;
+    q->bmap[b0] |= FQ_START;
+    q->bmap[b1] |= FQ_END;
+    q->got += b1 - b0 + 1;
+    return (q->have_last && q->got == (q->len + 7) / 8) ? IP_FRAGQ_DONE : IP_FRAGQ_MORE;
+}
 
 typedef struct {
     int      used;
@@ -42,11 +88,7 @@ typedef struct {
     uint16_t id;
     uint8_t  proto;
     uint64_t deadline;
-    uint32_t got;        /* distinct 8-byte blocks received */
-    int      have_last;  /* the MF=0 fragment arrived */
-    uint32_t total;      /* total length once have_last (offset+len of last) */
-    uint8_t *buf;        /* IP_REASM_MAX scratch, lazily allocated */
-    uint8_t *bmap;       /* received-block bitmap, 1 byte per 8-byte block */
+    ip_fragq_t q;
 } ip_reasm_t;
 
 static ip_reasm_t reasm[IP_REASM_SLOTS];
@@ -55,29 +97,29 @@ static spinlock_t reasm_lock = SPINLOCK_INIT;
 static void reasm_release(ip_reasm_t *r)
 {
     r->used = 0;
-    r->got = 0; r->have_last = 0; r->total = 0;
-    if (r->bmap) memset(r->bmap, 0, IP_REASM_MAX / 8 + 1);
+    ip_fragq_reset(&r->q);
 }
 
 static ip_reasm_t *reasm_find(uint32_t src, uint32_t dst, uint16_t id, uint8_t proto, int alloc)
 {
     uint64_t now = kernel_ticks;
-    ip_reasm_t *free_slot = NULL;
+    ip_reasm_t *free_slot = NULL, *oldest = NULL;
     for (int i = 0; i < IP_REASM_SLOTS; i++) {
         ip_reasm_t *r = &reasm[i];
         if (r->used && now > r->deadline) reasm_release(r);   /* reap stale */
         if (r->used && r->src == src && r->dst == dst && r->id == id && r->proto == proto)
             return r;
         if (!r->used && !free_slot) free_slot = r;
+        if (r->used && (!oldest || r->deadline < oldest->deadline)) oldest = r;
     }
-    if (!alloc || !free_slot) return NULL;
+    if (!alloc) return NULL;
+    if (!free_slot) { free_slot = oldest; reasm_release(oldest); }
     ip_reasm_t *r = free_slot;
-    if (!r->buf)  r->buf  = kmalloc(IP_REASM_MAX);
-    if (!r->bmap) r->bmap = kmalloc(IP_REASM_MAX / 8 + 1);
-    if (!r->buf || !r->bmap) return NULL;
-    memset(r->bmap, 0, IP_REASM_MAX / 8 + 1);
+    if (!r->q.buf)  r->q.buf  = kmalloc(IP_REASM_MAX);
+    if (!r->q.bmap) r->q.bmap = kmalloc(IP_REASM_MAX / 8 + 1);
+    if (!r->q.buf || !r->q.bmap) return NULL;
+    ip_fragq_reset(&r->q);
     r->used = 1; r->src = src; r->dst = dst; r->id = id; r->proto = proto;
-    r->got = 0; r->have_last = 0; r->total = 0;
     r->deadline = now + IP_REASM_TIMEOUT;
     return r;
 }
@@ -106,24 +148,21 @@ static void ip_reasm_add(netdev_t *dev, ip_hdr_t *iph, const uint8_t *frag,
                          uint32_t off, uint32_t flen, int more, int looped)
 {
     if (off + flen > IP_REASM_MAX) return;   /* malformed/oversized */
+    if (more) flen = (off + flen) / 8 * 8 - off;   /* a non-final fragment counts whole
+                                                    * 8-byte blocks only (Linux ip_frag_queue) */
 
     uint64_t f = spin_lock_irq(&reasm_lock);
     ip_reasm_t *r = reasm_find(ntohl(iph->src), ntohl(iph->dst), ntohs(iph->id), iph->proto, 1);
     if (!r) { spin_unlock_irq(&reasm_lock, f); return; }
 
-    memcpy(r->buf + off, frag, flen);
-    for (uint32_t b = off / 8; b < (off + flen + 7) / 8; b++)
-        if (!r->bmap[b]) { r->bmap[b] = 1; r->got++; }
-    if (!more) { r->have_last = 1; r->total = off + flen; }
+    int st = ip_fragq_add(&r->q, frag, off, flen, more);
+    if (st == IP_FRAGQ_KILL) reasm_release(r);
+    if (st != IP_FRAGQ_DONE) { spin_unlock_irq(&reasm_lock, f); return; }
 
-    if (!r->have_last || r->got != (r->total + 7) / 8) {
-        spin_unlock_irq(&reasm_lock, f); return;
-    }
-
-    uint32_t total = r->total;
+    uint32_t total = r->q.len;
     ip_hdr_t hdr = *iph;
-    uint8_t *buf = r->buf;
-    r->buf = NULL;            /* hand the scratch to the delivery path */
+    uint8_t *buf = r->q.buf;
+    r->q.buf = NULL;          /* hand the scratch to the delivery path */
     reasm_release(r);
     spin_unlock_irq(&reasm_lock, f);
 

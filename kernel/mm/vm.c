@@ -22,6 +22,7 @@
 #include <kernel/cgroup.h>
 #include <kernel/rlimit.h>
 #include <kernel/mm/filecopy.h>
+#include <kernel/vdso.h>
 #include <asm/mmu.h>
 
 /* Buddy retries under memory pressure: 0 → kill the biggest user process so its
@@ -236,6 +237,12 @@ static inline int fault_huge_1g(process_t *p, vma_t *v, uint64_t vaddr, uint64_t
 		ret = vm_map_huge_1g(p->vm, va1g, base, VM_USER | VM_READ | VM_WRITE);
 	}
 	return ret;
+}
+
+int vm_leaf_kernel_shared(vm_space_t *vs, uint64_t va)
+{
+	uint64_t *pte = arch_pte_find(vs, va);
+	return pte && !swp_pte_is(*pte) && !arch_pte_page(*pte);
 }
 
 /* Write to a page shared after fork: copy it, map the copy writable, and hand
@@ -488,6 +495,15 @@ static int fault_resolve(process_t *p, uint64_t vaddr, int is_write, int may_kil
 		goto out;
 	}
 
+	/* The kernel's own page (vDSO, vvar) never goes writable in place: a
+	 * writable private mapping gets its own copy and the page stays where it
+	 * is; with no mapping that allows the write, it is SIGSEGV, as Linux. */
+	if (vm_leaf_kernel_shared(p->vm, vaddr)) {
+		if (in_vma) ret = fault_cow_copy(p, vaddr, paddr, cow_exec, &cow_old, may_kill);
+		cow_old = 0;
+		goto out;
+	}
+
 	if (pg->refcount > 1) {
 		ret = fault_cow_copy(p, vaddr, paddr, cow_exec, &cow_old, may_kill);
 	} else {
@@ -575,6 +591,10 @@ int vm_handle_fault(uint64_t vaddr, int is_write)
 int vm_handle_fault_irq(uint64_t vaddr, int is_write, int irqs_on)
 {
 	vaddr &= PAGE_MASK;
+	/* Only user addresses are resolved here: nothing above user space is
+	 * ever demand-mapped for a process, from either mode, and the page
+	 * tables there are the kernel's, shared by every address space. */
+	if (vaddr >= ARCH_USER_VA_END) return -1;
 	process_t *p = task_current();
 	if (!p || !p->vm) {
 		if (!fault_quiet) kprintf(KERN_ERR "mm: fault with no vm pid=%d\n", p ? (int)p->pid : -1);
@@ -634,8 +654,20 @@ size_t vm_access_remote(vm_space_t *vs, uint64_t va, void *kbuf, size_t n, int w
 			uint32_t vf = 0;
 			for (vma_t *v = vs->vmas; v; v = v->next)
 				if (pgva >= v->vaddr && pgva < v->vaddr + v->size) { vf = v->flags; break; }
-			if (vf & VMA_HUGE_1G) { spin_unlock_irq(&vs->fault_lock, lf); break; }
-			if (!(vf & VMA_SHARED) && pg->refcount > 1) {
+			/* A forced write (ptrace, /proc/<pid>/mem) to a mapping without
+			 * write permission must copy the page, which only a private
+			 * mapping may do: a shared one would reach the file (or the
+			 * shared memory) itself, so it is refused, as Linux's
+			 * check_vma_flags refuses FOLL_FORCE on a non-COW mapping. */
+			if ((vf & VMA_HUGE_1G) || ((vf & VMA_SHARED) && !(vf & VMA_WRITE))) {
+				spin_unlock_irq(&vs->fault_lock, lf);
+				break;
+			}
+			/* the kernel's own page: the vDSO is copied for this space alone (a
+			 * debugger's breakpoint), the vvar page is never written, as Linux */
+			int kpage = !(vf & VMA_SHARED) && vm_leaf_kernel_shared(vs, pgva);
+			if (kpage && vdso_vvar_page(pa)) { spin_unlock_irq(&vs->fault_lock, lf); break; }
+			if (!(vf & VMA_SHARED) && (pg->refcount > 1 || kpage)) {
 				void *np = NULL;
 				if (cgroup_charge_mem(vs, cur->cgroup, PAGE_SIZE) == 0) {
 					np = vm_alloc_page_oom(pgva, 1);
@@ -652,7 +684,7 @@ size_t vm_access_remote(vm_space_t *vs, uint64_t va, void *kbuf, size_t n, int w
 					spin_unlock_irq(&vs->fault_lock, lf);
 					break;
 				}
-				cow_old = pa;
+				cow_old = kpage ? 0 : pa;   /* the kernel's page stays its own */
 				pa = (uint64_t)np;
 			}
 			memcpy((uint8_t *)PHYS_TO_VIRT(pa) + off, (uint8_t *)kbuf + done, chunk);

@@ -464,13 +464,19 @@ static long ptrace_run_req(process_t *p, process_t *tracee, long request, uint64
 	switch (request) {
 	case PTRACE_ATTACH:
 		if (tracee->tgid == p->tgid) return -EPERM;   /* no thread can trace its own group */
-		if (!ptrace_may_access(tracee))
+		/* the check and the attach under the tracee's cred_guard, as Linux
+		 * ptrace_attach: an exec in progress decides its ids and installs them
+		 * either before or after, never around it; and two attachers take
+		 * turns, so only one becomes the tracer */
+		if (mutex_lock_killable(&tracee->cred_guard)) return -EINTR;
+		if (!ptrace_may_access(tracee) || tracee->tracer != 0) {
+			mutex_unlock(&tracee->cred_guard);
 			return -EPERM;
-		if (tracee->tracer != 0)
-			return -EPERM;
+		}
 		tracee->tracer      = p->pid;
 		tracee->ptrace_opts = 0;
 		tracee->ptrace_options = 0;
+		mutex_unlock(&tracee->cred_guard);
 		task_signal(tracee, SIGSTOP);
 		return 0;
 

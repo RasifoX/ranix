@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 #include <kernel/net/ipv6.h>
+#include <kernel/net/ip.h>
 #include <kernel/net/icmpv6.h>
 #include <kernel/net/ndp.h>
 #include <kernel/net/udp.h>
@@ -99,7 +100,9 @@ static void ipv6_deliver(netdev_t *dev, ipv6_hdr_t *ip6, uint8_t nh, skb_t *skb)
     }
 }
 
-/* ── reassembly ──────────────────────────────────────────── */
+/* ── reassembly ──────────────────────────────────────────
+ * Same rules as IPv4 (ip_fragq_add): an overlapping fragment drops the whole
+ * datagram (RFC 5722), and a full table makes room by dropping its oldest. */
 #define IP6_REASM_SLOTS   8
 #define IP6_REASM_MAX     65535u
 #define IP6_REASM_TIMEOUT (30u * TIMER_HZ)
@@ -110,11 +113,7 @@ typedef struct {
     uint32_t   id;
     uint8_t    nh;       /* upper-layer protocol from the first fragment */
     uint64_t   deadline;
-    uint32_t   got;
-    int        have_last;
-    uint32_t   total;
-    uint8_t   *buf;
-    uint8_t   *bmap;
+    ip_fragq_t q;
 } ip6_reasm_t;
 
 static ip6_reasm_t reasm6[IP6_REASM_SLOTS];
@@ -122,29 +121,30 @@ static spinlock_t  reasm6_lock = SPINLOCK_INIT;
 
 static void reasm6_release(ip6_reasm_t *r)
 {
-    r->used = 0; r->got = 0; r->have_last = 0; r->total = 0;
-    if (r->bmap) memset(r->bmap, 0, IP6_REASM_MAX / 8 + 1);
+    r->used = 0;
+    ip_fragq_reset(&r->q);
 }
 
 static ip6_reasm_t *reasm6_find(const in6_addr_t *src, const in6_addr_t *dst,
                                 uint32_t id, int alloc)
 {
     uint64_t now = kernel_ticks;
-    ip6_reasm_t *fs = NULL;
+    ip6_reasm_t *fs = NULL, *oldest = NULL;
     for (int i = 0; i < IP6_REASM_SLOTS; i++) {
         ip6_reasm_t *r = &reasm6[i];
         if (r->used && now > r->deadline) reasm6_release(r);
         if (r->used && r->id == id && in6_eq(&r->src, src) && in6_eq(&r->dst, dst))
             return r;
         if (!r->used && !fs) fs = r;
+        if (r->used && (!oldest || r->deadline < oldest->deadline)) oldest = r;
     }
-    if (!alloc || !fs) return NULL;
-    if (!fs->buf)  fs->buf  = kmalloc(IP6_REASM_MAX);
-    if (!fs->bmap) fs->bmap = kmalloc(IP6_REASM_MAX / 8 + 1);
-    if (!fs->buf || !fs->bmap) return NULL;
-    memset(fs->bmap, 0, IP6_REASM_MAX / 8 + 1);
+    if (!alloc) return NULL;
+    if (!fs) { fs = oldest; reasm6_release(oldest); }
+    if (!fs->q.buf)  fs->q.buf  = kmalloc(IP6_REASM_MAX);
+    if (!fs->q.bmap) fs->q.bmap = kmalloc(IP6_REASM_MAX / 8 + 1);
+    if (!fs->q.buf || !fs->q.bmap) return NULL;
+    ip_fragq_reset(&fs->q);
     fs->used = 1; fs->src = *src; fs->dst = *dst; fs->id = id;
-    fs->got = 0; fs->have_last = 0; fs->total = 0;
     fs->deadline = now + IP6_REASM_TIMEOUT;
     return fs;
 }
@@ -154,26 +154,22 @@ static void ip6_reasm_add6(netdev_t *dev, ipv6_hdr_t *ip6, uint8_t nh, uint32_t 
                            int looped)
 {
     if (off + flen > IP6_REASM_MAX) return;
+    if (more && (flen & 7)) return;   /* a non-final fragment is whole 8-byte blocks (RFC 8200 4.5) */
 
     uint64_t f = spin_lock_irq(&reasm6_lock);
     ip6_reasm_t *r = reasm6_find(&ip6->src, &ip6->dst, id, 1);
     if (!r) { spin_unlock_irq(&reasm6_lock, f); return; }
 
-    memcpy(r->buf + off, frag, flen);
-    for (uint32_t b = off / 8; b < (off + flen + 7) / 8; b++)
-        if (!r->bmap[b]) { r->bmap[b] = 1; r->got++; }
-    if (off == 0) r->nh = nh;
-    if (!more) { r->have_last = 1; r->total = off + flen; }
+    int st = ip_fragq_add(&r->q, frag, off, flen, more);
+    if (st == IP_FRAGQ_KILL) reasm6_release(r);
+    if ((st == IP_FRAGQ_MORE || st == IP_FRAGQ_DONE) && off == 0) r->nh = nh;
+    if (st != IP_FRAGQ_DONE) { spin_unlock_irq(&reasm6_lock, f); return; }
 
-    if (!r->have_last || r->got != (r->total + 7) / 8) {
-        spin_unlock_irq(&reasm6_lock, f); return;
-    }
-
-    uint32_t total = r->total;
+    uint32_t total = r->q.len;
     uint8_t  dnh   = r->nh;
     ipv6_hdr_t hdr = *ip6;
-    uint8_t *buf = r->buf;
-    r->buf = NULL;
+    uint8_t *buf = r->q.buf;
+    r->q.buf = NULL;
     reasm6_release(r);
     spin_unlock_irq(&reasm6_lock, f);
 

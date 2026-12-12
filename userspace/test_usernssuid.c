@@ -76,6 +76,7 @@ static int map_self(const char *uidline, const char *gidline)
 {
 	if (unshare(CLONE_NEWUSER)) return 1;
 	if (put("/proc/self/uid_map", uidline)) return 2;
+	put("/proc/self/setgroups", "deny");   /* a gid map of one's own needs it first */
 	if (put("/proc/self/gid_map", gidline)) return 3;
 	return 0;
 }

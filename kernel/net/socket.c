@@ -90,7 +90,7 @@ socket_t *sock_alloc(int domain, int type, int proto)
     s->tcp_state = TCP_CLOSED;
     s->recv_lock = (spinlock_t)SPINLOCK_INIT;
     s->net_ns    = net_ns_get(current_net_ns());   /* the fd may outlive every process in it */
-    s->so_rcvbuf = 65536;
+    s->so_rcvbuf = SOCK_RCVBUF_DEFAULT;
     s->so_sndbuf = 65536;
     return s;
 }
@@ -166,6 +166,33 @@ void sock_queue_skb(socket_t *s, skb_t *skb)
     spin_unlock_irq(&s->recv_lock, f);
     if (w) task_wake(w);
     sock_notify(s);
+}
+
+/* A datagram socket (UDP, ping, raw ICMP) queues only what fits in its
+ * receive buffer, each skb counted at its full size, as Linux's
+ * __udp_enqueue_schedule_skb: while what is queued is over so_rcvbuf a new
+ * datagram is dropped. Frees skb and returns -1 when it is dropped. */
+static int sock_queue_dgram(socket_t *s, skb_t *skb)
+{
+    uint64_t f = spin_lock_irq(&s->recv_lock);
+    long held = 0;
+    for (skb_t *q = s->recv_head; q && held <= (long)s->so_rcvbuf; q = q->next)
+        held += SKB_TRUESIZE(q);
+    if (held > (long)s->so_rcvbuf) {
+        spin_unlock_irq(&s->recv_lock, f);
+        skb_free(skb);
+        return -1;
+    }
+    skb->next = NULL;
+    if (s->recv_tail) s->recv_tail->next = skb;
+    else              s->recv_head = skb;
+    s->recv_tail = skb;
+    process_t *w = s->recv_waiter;
+    s->recv_waiter = NULL;
+    spin_unlock_irq(&s->recv_lock, f);
+    if (w) task_wake(w);
+    sock_notify(s);
+    return 0;
 }
 
 /* ── AF_UNIX send ────────────────────────────────────────── */
@@ -549,7 +576,7 @@ static void icmp_queue(socket_t *s, uint32_t src_ip, const void *data, uint16_t 
     }
     skb->len = total;
     if (sock_charge_skb(s, skb) != 0) { skb_free(skb); return; }
-    sock_queue_skb(s, skb);
+    sock_queue_dgram(s, skb);
 }
 
 /* An echo reply, as Linux hands it out: a copy to every raw ICMP socket, and
@@ -603,18 +630,7 @@ void sock_icmp6_deliver(struct net_namespace *ns, const in6_addr_t *src,
     skb->src_ip6 = *src;
 
     if (sock_charge_skb(found, skb) != 0) { skb_free(skb); sock_put(found); return; }
-
-    uint64_t sf = spin_lock_irq(&found->recv_lock);
-    skb->next = NULL;
-    if (found->recv_tail) found->recv_tail->next = skb;
-    else                  found->recv_head = skb;
-    found->recv_tail = skb;
-    process_t *waiter = found->recv_waiter;
-    found->recv_waiter = NULL;
-    spin_unlock_irq(&found->recv_lock, sf);
-
-    if (waiter) task_wake(waiter);
-    sock_notify(found);
+    sock_queue_dgram(found, skb);
     sock_put(found);
 }
 
@@ -646,18 +662,7 @@ void sock_udp6_deliver(struct net_namespace *ns, const in6_addr_t *src, uint16_t
     skb->src_port = src_port;
 
     if (sock_charge_skb(found, skb) != 0) { skb_free(skb); sock_put(found); return; }
-
-    uint64_t sf = spin_lock_irq(&found->recv_lock);
-    skb->next = NULL;
-    if (found->recv_tail) found->recv_tail->next = skb;
-    else                  found->recv_head = skb;
-    found->recv_tail = skb;
-    process_t *waiter = found->recv_waiter;
-    found->recv_waiter = NULL;
-    spin_unlock_irq(&found->recv_lock, sf);
-
-    if (waiter) task_wake(waiter);
-    sock_notify(found);
+    sock_queue_dgram(found, skb);
     sock_put(found);
 }
 
@@ -688,17 +693,6 @@ void sock_udp_deliver(struct net_namespace *ns, uint32_t src_ip, uint16_t src_po
     skb->src_port = src_port;
 
     if (sock_charge_skb(found, skb) != 0) { skb_free(skb); sock_put(found); return; }
-
-    uint64_t sf = spin_lock_irq(&found->recv_lock);
-    skb->next = NULL;
-    if (found->recv_tail) found->recv_tail->next = skb;
-    else                  found->recv_head = skb;
-    found->recv_tail = skb;
-    process_t *waiter = found->recv_waiter;
-    found->recv_waiter = NULL;
-    spin_unlock_irq(&found->recv_lock, sf);
-
-    if (waiter) task_wake(waiter);
-    sock_notify(found);
+    sock_queue_dgram(found, skb);
     sock_put(found);
 }

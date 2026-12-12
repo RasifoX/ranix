@@ -88,6 +88,7 @@ pid_t proc_create(const char *name, void (*fn)(void))
 	if (!pcb_phys) return -1;
 	process_t *p = (process_t *)PHYS_TO_VIRT(pcb_phys);
 	memset(p, 0, sizeof(*p));
+	p->cred_guard = (mutex_t)MUTEX_INIT;
 	p->sighand = sighand_alloc(NULL);
 	if (!p->sighand) { buddy_free(VIRT_TO_PHYS(p), PCB_ORDER); return -1; }
 	p->magic = PROC_MAGIC;
@@ -306,6 +307,7 @@ pid_t proc_exec_argv(const char *name, const void *elf_data, size_t elf_len, con
 	if (!pcb_phys) return -1;
 	process_t *p = (process_t *)PHYS_TO_VIRT(pcb_phys);
 	memset(p, 0, sizeof(*p));
+	p->cred_guard = (mutex_t)MUTEX_INIT;
 	p->magic = PROC_MAGIC;
 	p->start_tick = kernel_ticks;
 	p->start_boot_ns = clock_boottime_ns();
@@ -512,8 +514,16 @@ static void new_task_ctx(process_t *child, process_t *parent, uint64_t newsp)
  * parent's. -1: out of memory (the caller releases what was taken). */
 static int fork_namespaces(process_t *child, process_t *parent, uint64_t clone_flags)
 {
+	/* the user namespace first: the others made with it belong to it */
+	if (clone_flags & CLONE_NEWUSER) {
+		child->user_ns = user_ns_create_child(parent->user_ns ? parent->user_ns : &init_user_ns, parent->euid);
+		if (!child->user_ns) return -1;
+		child->cap_effective = child->cap_permitted = CAP_FULL;
+	} else {
+		child->user_ns = user_ns_get(parent->user_ns);
+	}
 	if (clone_flags & CLONE_NEWUTS) {
-		child->uts_ns = uts_ns_clone(parent->uts_ns);
+		child->uts_ns = uts_ns_clone(parent->uts_ns, child->user_ns);
 		if (!child->uts_ns) return -1;
 	} else {
 		child->uts_ns = uts_ns_get(parent->uts_ns);
@@ -534,13 +544,6 @@ static int fork_namespaces(process_t *child, process_t *parent, uint64_t clone_f
 		if (!child->mnt_ns) return -1;
 	} else {
 		child->mnt_ns = mnt_ns_get(parent->mnt_ns);
-	}
-	if (clone_flags & CLONE_NEWUSER) {
-		child->user_ns = user_ns_create_child(parent->user_ns ? parent->user_ns : &init_user_ns, parent->euid);
-		if (!child->user_ns) return -1;
-		child->cap_effective = child->cap_permitted = CAP_FULL;
-	} else {
-		child->user_ns = user_ns_get(parent->user_ns);
 	}
 	if (clone_flags & CLONE_NEWNET) {
 		child->net_ns = net_ns_create();
@@ -706,20 +709,29 @@ static void fork_vm_carry(vm_space_t *child, const vm_space_t *parent)
 	child->membarrier_reg = parent->membarrier_reg;
 }
 
-static pid_t do_fork(uint64_t clone_flags, uint64_t newsp, struct asess *enter, uint32_t *ctid)
+/* The clone flags a caller may not use: 0, or the error. Checked in do_fork,
+ * not in the syscall gate: clone3 passes its flags in user memory, which
+ * another thread can change after a gate has read them. */
+static long fork_flags_refused(process_t *parent, uint64_t clone_flags, struct asess *enter)
 {
-	reap_dead_threads();
-	process_t *parent = task_current();
-	long err = -12;   /* out of memory, not the EPERM a bare -1 would read as */
-	/* Checked here, not in the syscall gate: clone3 passes its flags in user
-	 * memory, which another thread can change after a gate has read them. */
 	if (parent->asess && (clone_flags & ASESS_CLONE_DENIED)) return -EPERM;
 	/* the low byte of clone flags is the exit signal, not CLONE_NEWTIME */
 	if (!enter && !may_create_ns(parent, clone_flags & ~0xffUL)) return -EPERM;
+	if ((clone_flags & CLONE_NEWUSER) && !user_ns_may_nest(parent->user_ns)) return -ENOSPC;
 	/* a shared root and cwd would reach across the new mount namespace (Linux EINVAL) */
 	if ((clone_flags & (CLONE_NEWNS | CLONE_FS)) == (CLONE_NEWNS | CLONE_FS)) return -EINVAL;
 	/* init has no parent to give a sibling to (Linux EINVAL) */
 	if ((clone_flags & CLONE_PARENT) && parent->tgid == 1) return -EINVAL;
+	return 0;
+}
+
+static pid_t do_fork(uint64_t clone_flags, uint64_t newsp, struct asess *enter, uint32_t *ctid)
+{
+	reap_dead_threads();
+	process_t *parent = task_current();
+	long err = fork_flags_refused(parent, clone_flags, enter);
+	if (err) return (pid_t)err;
+	err = -12;   /* out of memory, not the EPERM a bare -1 would read as */
 	arch_save_tls(parent);
 
 	/* RLIMIT_NPROC: a non-root caller may not exceed its soft cap on live
@@ -736,6 +748,7 @@ static pid_t do_fork(uint64_t clone_flags, uint64_t newsp, struct asess *enter, 
 	if (!pcb_phys) return -ENOMEM;
 	process_t *child = (process_t *)PHYS_TO_VIRT(pcb_phys);
 	memset(child, 0, sizeof(*child));
+	child->cred_guard = (mutex_t)MUTEX_INIT;
 	child->magic = PROC_MAGIC;
 	child->start_tick = kernel_ticks;
 	child->start_boot_ns = clock_boottime_ns();
@@ -1059,6 +1072,7 @@ static pid_t proc_clone_task(uint64_t newsp, uint64_t tls, uint32_t *ctid, uint3
 	if (!pcb_phys) return -ENOMEM;
 	process_t *child  = (process_t *)PHYS_TO_VIRT(pcb_phys);
 	memset(child, 0, sizeof(*child));
+	child->cred_guard = (mutex_t)MUTEX_INIT;
 	child->magic = PROC_MAGIC;
 	child->start_tick = kernel_ticks;
 	child->start_boot_ns = clock_boottime_ns();
@@ -1281,6 +1295,26 @@ int proc_may_access(pid_t pid)
 	int ok = ptrace_may_access(t);
 	proc_put(t);
 	return ok;
+}
+
+/* The address space of pid for a caller that may trace it, pinned (release
+ * with vm_destroy), or NULL with *err set. The check and the pin are made under
+ * the target's cred_guard, as Linux mm_access under exec_update_lock: an exec
+ * cannot install new ids and a new image between them. */
+vm_space_t *proc_access_vm(pid_t pid, int *err)
+{
+	process_t *t = proc_get(pid);
+	if (!t) { *err = -EPERM; return NULL; }
+	vm_space_t *vm = NULL;
+	if (mutex_lock_killable(&t->cred_guard)) {
+		*err = -EINTR;
+	} else {
+		if (!ptrace_may_access(t)) *err = -EPERM;
+		else if (!(vm = proc_get_vm((pid_t)t->pid))) *err = -ESRCH;
+		mutex_unlock(&t->cred_guard);
+	}
+	proc_put(t);
+	return vm;
 }
 
 /*

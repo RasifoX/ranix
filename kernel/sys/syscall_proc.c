@@ -91,6 +91,7 @@ static long sys_unshare(unsigned long flags)
 	if ((flags & (UNSHARE_SIGHAND | UNSHARE_VM)) && p->sighand && p->sighand->refcount > 1)
 		return -EINVAL;
 	if (!may_create_ns(p, flags)) return -EPERM;
+	if ((flags & CLONE_NEWUSER) && !user_ns_may_nest(p->user_ns)) return -ENOSPC;
 	/* SYSVSEM, as Linux exit_sem: the SEM_UNDO list is let go (applied if this
 	 * was its last holder) and the task starts with none */
 	if (flags & UNSHARE_SYSVSEM) sem_undo_put(p);
@@ -105,8 +106,19 @@ static long sys_unshare(unsigned long flags)
 		fs_put(p->fs);
 		p->fs = fs;
 	}
+	if (flags & CLONE_NEWUSER) {
+		/* moves the caller into a new user namespace and makes it all-powerful
+		 * there (rootless-container basis); uid_map is written afterwards. It comes
+		 * first, as Linux create_new_namespaces: the other namespaces made
+		 * with it belong to it. */
+		user_namespace_t *ns = user_ns_create_child(p->user_ns ? p->user_ns : &init_user_ns, p->euid);
+		if (!ns) return -ENOMEM;
+		user_ns_put(p->user_ns);
+		p->user_ns = ns;
+		p->cap_effective = p->cap_permitted = CAP_FULL;
+	}
 	if (flags & CLONE_NEWUTS) {
-		uts_namespace_t *ns = uts_ns_clone(p->uts_ns);
+		uts_namespace_t *ns = uts_ns_clone(p->uts_ns, p->user_ns);
 		if (!ns) return -ENOMEM;
 		uts_ns_put(p->uts_ns);
 		p->uts_ns = ns;
@@ -131,15 +143,6 @@ static long sys_unshare(unsigned long flags)
 		if (!ns) return -ENOMEM;
 		mnt_ns_put(p->mnt_ns);
 		p->mnt_ns = ns;
-	}
-	if (flags & CLONE_NEWUSER) {
-		/* moves the caller into a new user namespace and makes it all-powerful
-		 * there (rootless-container basis); uid_map is written afterwards */
-		user_namespace_t *ns = user_ns_create_child(p->user_ns ? p->user_ns : &init_user_ns, p->euid);
-		if (!ns) return -ENOMEM;
-		user_ns_put(p->user_ns);
-		p->user_ns = ns;
-		p->cap_effective = p->cap_permitted = CAP_FULL;
 	}
 	if (flags & CLONE_NEWNET) {
 		/* moves the caller into a new network namespace (only loopback) */
@@ -379,10 +382,12 @@ static int futex_key(process_t *self, int op, uint32_t *uaddr, void **mm, uint32
 	uint32_t cur;
 	if (copy_from_user(&cur, uaddr, sizeof(cur)) != 0) return -EFAULT;   /* faults the page in */
 	uint64_t va = (uint64_t)uaddr;
-	vma_t *v = self->vm->vmas;
-	while (v && !(va >= v->vaddr && va < v->vaddr + v->size)) v = v->next;
-	if (!v || !(v->flags & VMA_SHARED)) return 0;
-	uint64_t pa = arch_vm_get_paddr(self->vm->root, va);   /* a huge page's comes with the offset */
+	/* the mapping looked up under fault_lock: a sibling's munmap frees it */
+	uint64_t lf = spin_lock_irq(&self->vm->fault_lock);
+	vma_t *v = vma_find_locked(self->vm, va);
+	uint64_t pa = (v && (v->flags & VMA_SHARED))
+	            ? arch_vm_get_paddr(self->vm->root, va) : 0;   /* a huge page's comes with the offset */
+	spin_unlock_irq(&self->vm->fault_lock, lf);
 	if (!pa) return 0;
 	*mm = NULL;
 	*key = (uint32_t *)((pa & ~(uint64_t)(PAGE_SIZE - 1)) | (va & (PAGE_SIZE - 1)));
@@ -2681,11 +2686,39 @@ static int exec_src_fd(process_t *p, vfs_file_t *src)
 	return fd;
 }
 
+/* Linux de_thread: the new image runs alone. Every other thread of the group
+ * is killed and gone (its syscall over, its references dropped) before the
+ * image gets its ids; one left behind would share the thread group, and with it
+ * ptrace_may_access to the new image. A sibling's exec or exit_group that came
+ * first wins, and this exec ends in its SIGKILL. */
+static long exec_end_threads(process_t *p)
+{
+	int live;
+	while ((live = task_exec_kill_others(p)) > 0) yield();
+	return live < 0 ? -EAGAIN : 0;
+}
+
+static long exec_image(process_t *p, char *kpath, char * const argv[], char * const envp[],
+                       vfs_file_t *src, int src_fd);
+
 /* kpath is the image's path, or with src the file itself (kpath its /dev/fd
- * name, for the names it gets). */
+ * name, for the names it gets). The task's cred_guard is held from deciding
+ * the new ids until they and the address space are in place, as Linux holds
+ * cred_guard_mutex: a ptrace attach waits for it, so a tracer either came
+ * first (and the exec raises no ids) or attaches to the new image with its
+ * new ids. */
 static long do_execve_src(char *kpath, char * const argv[], char * const envp[], vfs_file_t *src, int src_fd)
 {
 	process_t *p = task_current();
+	if (mutex_lock_killable(&p->cred_guard)) { kfree(kpath); return -EINTR; }
+	long r = exec_image(p, kpath, argv, envp, src, src_fd);
+	mutex_unlock(&p->cred_guard);
+	return r;
+}
+
+static long exec_image(process_t *p, char *kpath, char * const argv[], char * const envp[],
+                       vfs_file_t *src, int src_fd)
+{
 	if (exec_make_absolute(p, kpath)) { kfree(kpath); return -ENAMETOOLONG; }
 
 	char *shebang_pre[SHEBANG_MAX_DEPTH * 3];
@@ -2766,6 +2799,7 @@ static long do_execve_src(char *kpath, char * const argv[], char * const envp[],
 	}
 
 	vdso_map(new_vm);   /* REALTIME/gettimeofday fast path (AT_SYSINFO_EHDR below) */
+	if ((r = exec_end_threads(p)) != 0) { vm_destroy(new_vm); EXEC_STAGE_FREE(); return r; }   /* their fd refs go with them */
 	/* a table shared with another process (CLONE_FILES) becomes this one's
 	 * before close-on-exec runs, or the new image would close the other's
 	 * descriptors; before the point of no return, so no memory fails the exec */

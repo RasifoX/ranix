@@ -124,7 +124,8 @@ static int chromium_pattern(void)
 	if (c == 0) {
 		if (setgid(NOBODY) || setuid(NOBODY) || prctl(PR_SET_DUMPABLE, 1, 0, 0, 0)) _exit(10);
 		if (unshare(CLONE_NEWUSER)) _exit(11);
-		if (put("/proc/self/uid_map", "65534 65534 1\n") || put("/proc/self/gid_map", "65534 65534 1\n")) _exit(12);
+		if (put("/proc/self/uid_map", "65534 65534 1\n") || put("/proc/self/setgroups", "deny") ||
+		    put("/proc/self/gid_map", "65534 65534 1\n")) _exit(12);
 		int r = clone_run(child_fdinfo, CLONE_FS | CLONE_VM | CLONE_VFORK, NULL);
 		if (r) _exit(20 + r);
 		if (seen("/proc")) _exit(13);          /* Credentials::HasFileSystemAccess */

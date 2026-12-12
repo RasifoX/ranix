@@ -7,6 +7,8 @@
 #include <kernel/mm/heap.h>
 #include <kernel/sync.h>
 #include <kernel/lib/string.h>
+#include <kernel/user_namespace.h>
+#include <kernel/capabilities.h>
 
 uts_namespace_t init_uts_ns = {
 	.refcount   = 1,
@@ -49,10 +51,13 @@ void uts_ns_put(uts_namespace_t *ns)
 	uint64_t f = spin_lock_irq(&ns_lock);
 	int last = (--ns->refcount == 0);
 	spin_unlock_irq(&ns_lock, f);
-	if (last) kfree(ns);
+	if (last) {
+		user_ns_put(ns->user_ns);
+		kfree(ns);
+	}
 }
 
-uts_namespace_t *uts_ns_clone(uts_namespace_t *old)
+uts_namespace_t *uts_ns_clone(uts_namespace_t *old, struct user_namespace *owner)
 {
 	if (!old) old = &init_uts_ns;
 	uts_namespace_t *ns = kmalloc(sizeof(*ns));
@@ -60,7 +65,14 @@ uts_namespace_t *uts_ns_clone(uts_namespace_t *old)
 	memcpy(ns, old, sizeof(*ns));
 	ns->refcount = 1;
 	ns->inum = ns_inum_alloc();
+	ns->user_ns = user_ns_get(owner);
 	return ns;
+}
+
+int uts_ns_may_set(void)
+{
+	uts_namespace_t *ns = current_uts();
+	return ns_capable_task(task_current(), ns->user_ns, CAP_SYS_ADMIN);
 }
 
 /* ── time namespace ───────────────────────────────────────── */

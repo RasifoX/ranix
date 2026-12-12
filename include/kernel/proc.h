@@ -308,6 +308,7 @@ typedef struct process {
 
 	/* ── ptrace ──────────────────────────────── */
 	pid_t           tracer;
+	mutex_t         cred_guard;     /* held by exec from deciding its ids to the switch; ptrace attach takes it (Linux cred_guard_mutex) */
 	pid_t           plock_wait;     /* F_SETLKW: the process whose POSIX lock this one waits for, 0 none */
 	int             ptrace_opts;          /* 0=none, 1=trace syscalls */
 	int             ptrace_stop;          /* 0=running, 1=entry stop, 2=exit stop */
@@ -453,10 +454,17 @@ int        kloop_should_stop(void);
 void       task_signal(process_t *p, int sig);
 void       task_signal_group(process_t *leader, int sig);
 void       task_group_exit(process_t *p, int code, int by_sig);
+int        task_exec_kill_others(process_t *p);   /* exec: end the group's other threads */
 void       task_signal_pgrp(pid_t pgrp, int sig);
 int        task_pgrp_in_session(pid_t pgrp, pid_t sid);
 int        task_pgrp_exists(pid_t pgrp);   /* setsid: is the caller a group leader */
 int        signal_may_send(process_t *sender, process_t *t, int sig);
+/* Who a signal the kernel sends later goes out for, saved when it was asked
+ * for: F_SETOWN's setter (Linux f_owner uid/euid), a claim STOP's stopper.
+ * asess is only compared, never followed. kill_any: may signal any uid. */
+struct sig_creds { uid_t uid, euid; const void *asess; int kill_any; };
+int        sig_creds_may_send(const struct sig_creds *c, process_t *t);
+void       task_signal_pgrp_as(const struct sig_creds *c, pid_t pgrp, int sig);
 int        task_in_group(process_t *p, gid_t g);   /* egid or a supplementary group */
 int        task_kill_many(process_t *sender, pid_t pgrp, int sig);
 int        task_prio_many(process_t *s, int which, uint32_t key, int set, int nice,
@@ -577,6 +585,7 @@ vm_space_t *proc_get_vm(pid_t pid);        /* pin a target's address space (/pro
 fd_table_t *proc_get_fds(pid_t pid);       /* pin a target's fd table (/proc/<pid>/fd); release with fd_table_put */
 int        ptrace_may_access(process_t *t);/* Linux ptrace_may_access: euid==all-target-ids+dumpable, or CAP_SYS_PTRACE */
 int        proc_may_access(pid_t pid);     /* ptrace_may_access by pid (pins the target) — cross-process /proc gate */
+vm_space_t *proc_access_vm(pid_t pid, int *err);   /* pinned address space of a target the caller may trace */
 void       cred_setxuid_fixup(process_t *p, int was_priv, uid_t old_euid); /* drop caps when last uid 0 leaves the {r,e,s}uid set */
 
 /* namespace kinds for proc_get_ns (matches procfs ns-link ordering) */
