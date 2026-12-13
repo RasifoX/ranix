@@ -15,6 +15,8 @@
  * and others tell "not in a container" by /proc/self/ns/pid being
  * 0xEFFFFFFC. With Ranix's own numbers systemd took every boot for a container
  * ("Running in a pid namespace") and started console-getty beside getty@tty1. */
+volatile uint32_t uts_proc_event;
+
 uts_namespace_t init_uts_ns = {
 	.refcount   = 1,
 	.inum       = 0xEFFFFFFEUL,   /* PROC_UTS_INIT_INO */

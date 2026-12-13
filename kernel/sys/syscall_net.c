@@ -8,6 +8,7 @@ static void unix_reg_remove(socket_t *s); /* forward */
 
 #define MSG_TRUNC_   0x20   /* in: return a datagram's real length; out: it was cut short */
 #define MSG_DONTWAIT 0x40
+#define MSG_PEEK_    0x02   /* look at the queue, leave it as it is */
 
 /* A nonblocking fd must not sleep in recv* any more than in read(). */
 static int sock_nonblocking(int fd, int flags)
@@ -2227,18 +2228,59 @@ static int iov_put(const k_iovec *iov, uint64_t niov, size_t off, const void *sr
  * (handled below). */
 /* ts (may be NULL): set to the arrival time of the last skb taken, as Linux
  * reports for TCP (SO_TIMESTAMP) */
+/* MSG_PEEK: what a receive would take, copied while it stays queued: a
+ * stream's bytes across its queued pieces, or the first datagram (*full: its
+ * whole length). Copied under the queue's lock into kb (cap bytes), so a
+ * sibling's receive cannot free a piece midway; *hdr gets the first piece's
+ * header for its sender's name and time. 0: the queue is empty. Linux's
+ * receives all peek this way; Ranix consumed the data instead, and systemd
+ * 262's PID 1, which peeks each varlink request first, lost every one. */
+#define PEEK_MAX 65536
+static long sock_peek_copy(socket_t *s, uint8_t *kb, size_t cap, int stream, size_t *full, skb_t *hdr)
+{
+    uint64_t f = spin_lock_irq(&s->recv_lock);
+    skb_t *skb = s->recv_head;
+    if (!skb) { spin_unlock_irq(&s->recv_lock, f); return 0; }
+    *hdr = *skb;
+    *full = skb->len;
+    size_t n = 0;
+    for (; skb && n < cap; skb = stream ? skb->next : NULL) {
+        size_t c = skb->len < cap - n ? skb->len : cap - n;
+        memcpy(kb + n, skb->data, c);
+        n += c;
+        if (stream && skb->scm_nfiles && skb != s->recv_head) break;   /* a read stops at passed files */
+    }
+    spin_unlock_irq(&s->recv_lock, f);
+    return (long)n ? (long)n : (stream ? 0 : -1);   /* -1: an empty datagram */
+}
+
 static long recvfrom_stream(socket_t *s, const k_iovec *iov, uint64_t niov, int nonblock,
-                            void *uaddr, uint32_t *klen, uint64_t rcv_deadline, skb_tstamp_t *ts)
+                            void *uaddr, uint32_t *klen, uint64_t rcv_deadline, skb_tstamp_t *ts,
+                            int peek)
 {
     size_t len = iov_total(iov, niov);
     /* nothing asked for: 0 at once, the data left queued (Linux). The copy
      * loop below takes nothing for 0, and the "data came in" check after it
      * would send it round again for good. */
     if (len == 0) return 0;
+    uint8_t *pk __attribute__((cleanup(kptr_put))) = NULL;
+    skb_t *hdr __attribute__((cleanup(kptr_put))) = NULL;   /* skb_t is too big for the stack */
+    size_t pcap = len < PEEK_MAX ? len : PEEK_MAX;
+    if (peek && (!(pk = kmalloc(pcap)) || !(hdr = kmalloc(sizeof *hdr)))) return -ENOMEM;
     while (1) {
         size_t total = 0;
         int got_addr = 0;
-        while (total < len) {
+        if (peek) {
+            size_t full;
+            long n = sock_peek_copy(s, pk, pcap, 1, &full, hdr);
+            if (n > 0) {
+                if (iov_put(iov, niov, 0, pk, (size_t)n) != 0) return -14;
+                if (uaddr && klen) recv_stream_name(s, hdr, uaddr, klen);
+                if (ts) { ts->sec = hdr->tstamp_sec; ts->nsec = hdr->tstamp_nsec; ts->set = 1; }
+                return n;
+            }
+        }
+        while (!peek && total < len) {
             uint64_t f = spin_lock_irq(&s->recv_lock);
             skb_t *skb = s->recv_head;
             if (!skb) { spin_unlock_irq(&s->recv_lock, f); break; }
@@ -2358,9 +2400,26 @@ static long recvfrom_dgram(socket_t *s, const k_iovec *iov, uint64_t niov, int n
                            void *uaddr, uint32_t *klen, uint64_t rcv_deadline, skb_tstamp_t *ts)
 {
     size_t len = iov_total(iov, niov);
+    uint8_t *pk __attribute__((cleanup(kptr_put))) = NULL;
+    skb_t *hdr __attribute__((cleanup(kptr_put))) = NULL;   /* skb_t is too big for the stack */
+    size_t pcap = len < PEEK_MAX ? len : PEEK_MAX;
+    if ((flags & MSG_PEEK_) && (!(pk = kmalloc(pcap ? pcap : 1)) || !(hdr = kmalloc(sizeof *hdr)))) return -ENOMEM;
     while (1) {
+        if (flags & MSG_PEEK_) {   /* the first datagram, left queued */
+            size_t full = 0;
+            long n = sock_peek_copy(s, pk, pcap, 0, &full, hdr);
+            if (n != 0) {
+                if (n < 0) n = 0;   /* an empty datagram */
+                if (n && iov_put(iov, niov, 0, pk, (size_t)n) != 0) return -EFAULT;
+                recv_dgram_name(s, hdr, uaddr, klen);
+                if (ts) { ts->sec = hdr->tstamp_sec; ts->nsec = hdr->tstamp_nsec; ts->set = 1; }
+                if (full > (size_t)n && mflags) *mflags |= MSG_TRUNC_;
+                return (long)((flags & MSG_TRUNC_) ? full : (size_t)n);
+            }
+        }
         uint64_t f = spin_lock_irq(&s->recv_lock);
         skb_t *skb = s->recv_head;
+        if (skb && (flags & MSG_PEEK_)) { spin_unlock_irq(&s->recv_lock, f); continue; }   /* arrived meanwhile: peek again */
         if (skb) {
             s->recv_head = skb->next;
             if (!s->recv_head) s->recv_tail = NULL;
@@ -2422,7 +2481,7 @@ static long do_recviov(int fd, const k_iovec *iov, uint64_t niov, int flags, int
     uint64_t rcv_deadline = s->rcv_timeo ? kernel_ticks + s->rcv_timeo : 0;
 
     if (s->type == SOCK_STREAM) {
-        return recvfrom_stream(s, iov, niov, nonblock, uaddr, klen, rcv_deadline, ts);
+        return recvfrom_stream(s, iov, niov, nonblock, uaddr, klen, rcv_deadline, ts, flags & MSG_PEEK_);
     }
 
     return recvfrom_dgram(s, iov, niov, nonblock, flags, mflags, uaddr, klen, rcv_deadline, ts);
@@ -2778,6 +2837,16 @@ static void recvmsg_unix_cmsg(socket_t *s, void *umsg, k_msghdr m,
 static long recvmsg_unix(socket_t *s, int fd, int flags, void *umsg, k_msghdr m, k_iovec *iov)
 {
     int nonblock = sock_nonblocking(fd, flags);
+    if (flags & MSG_PEEK_) {
+        /* the bytes (or the first datagram) left queued; passed descriptors and
+         * credentials come with the read that takes them */
+        int mf = 0;
+        long r = s->type == SOCK_STREAM
+               ? recvfrom_stream(s, iov, m.msg_iovlen, nonblock, NULL, NULL, 0, NULL, 1)
+               : recvfrom_dgram(s, iov, m.msg_iovlen, nonblock, flags, &mf, NULL, NULL, 0, NULL);
+        if (r >= 0 && mf && copy_to_user((char *)umsg + MSG_FLAGS_OFF, &mf, sizeof mf) != 0) return -EFAULT;
+        return r;
+    }
     size_t cap = 0;
     for (uint64_t i = 0; i < m.msg_iovlen; i++) cap += (size_t)iov[i].len;
     size_t total = 0; uint64_t iidx = 0; size_t ioff = 0;

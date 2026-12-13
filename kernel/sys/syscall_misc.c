@@ -1284,6 +1284,7 @@ static long sys_sethostname(const char *name, size_t len)
 	if (!access_ok(name, len)) return -EFAULT;
 	if (copy_from_user(ns->nodename, name, len) != 0) return -EFAULT;
 	ns->nodename[len] = '\0';
+	uts_proc_notify();
 	return 0;
 }
 

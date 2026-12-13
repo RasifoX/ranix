@@ -5,6 +5,8 @@
 #ifndef NSPROXY_H
 #define NSPROXY_H
 
+#include <uapi/types.h>
+
 /*
  * Namespaces isolate a global system resource so that processes in
  * different namespaces see independent instances of it. This is the UTS
@@ -43,6 +45,10 @@ typedef struct uts_namespace {
 } uts_namespace_t;
 
 extern uts_namespace_t init_uts_ns;
+/* bumped on every hostname or domain name change: a poller of
+ * /proc/sys/kernel/hostname hears it (POLLPRI), as Linux's uts_proc_notify */
+extern volatile uint32_t uts_proc_event;
+static inline void uts_proc_notify(void) { __atomic_add_fetch(&uts_proc_event, 1, __ATOMIC_SEQ_CST); }
 
 /* the UTS namespace of the calling process (init_uts_ns if unset) */
 uts_namespace_t *current_uts(void);

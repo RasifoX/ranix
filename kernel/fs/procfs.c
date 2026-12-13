@@ -1653,6 +1653,7 @@ static ssize_t uts_name_write(const void *buf, size_t len, int dom)
 		char *dst = dom ? ns->domainname : ns->nodename;
 		memcpy(dst, tmp, n);
 		dst[n] = '\0';
+		uts_proc_notify();
 	}
 	return (ssize_t)len;
 }
@@ -1983,11 +1984,52 @@ static int procfs_file_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 	return 0;
 }
 
+/* /proc files can be watched, as Linux's proc_reg_poll and proc_sys_poll:
+ * always readable and writable; /proc/sys/kernel/hostname and domainname add
+ * POLLPRI | POLLERR once after a change. systemd-journald watches hostname so,
+ * and would not start when epoll refused the file (EPERM). */
+static procfs_snap_t *procfs_snap(vfs_file_t *f);
+static int procfs_sysctl_poll(vfs_file_t *f);
 static vfs_fops_t procfs_fops = {
 	.open  = procfs_file_open,
 	.read  = procfs_file_read,
 	.write = procfs_sysctl_write,
 	.close = procfs_file_close,
+	.poll  = procfs_sysctl_poll,
+};
+
+static int procfs_sys_is_uts(vfs_file_t *f)
+{
+	procfs_inode_priv_t *pr = f->inode ? f->inode->priv : NULL;
+	return pr && (pr->type == PROC_F_SYS_HOSTNAME || pr->type == PROC_F_SYS_DOMAINNAME);
+}
+static int procfs_sysctl_open(vfs_inode_t *in, vfs_file_t *f, int flags)
+{
+	int r = procfs_file_open(in, f, flags);
+	if (r) return r;
+	if (procfs_sys_is_uts(f)) {
+		procfs_snap_t *sn = procfs_snap(f);
+		if (!sn) return -ENOMEM;
+		sn->event = __atomic_load_n(&uts_proc_event, __ATOMIC_ACQUIRE);
+	}
+	return 0;
+}
+static int procfs_sysctl_poll(vfs_file_t *f)
+{
+	int bits = 0x0145;   /* IN|OUT|RDNORM|WRNORM */
+	if (procfs_sys_is_uts(f) && f->priv) {
+		procfs_snap_t *sn = f->priv;
+		uint32_t now = __atomic_load_n(&uts_proc_event, __ATOMIC_ACQUIRE);
+		if (sn->event != now) { sn->event = now; bits |= 0x0002 | 0x0008; }   /* PRI|ERR */
+	}
+	return bits;
+}
+static vfs_fops_t procfs_sysctl_fops = {
+	.open  = procfs_sysctl_open,
+	.read  = procfs_file_read,
+	.write = procfs_sysctl_write,
+	.close = procfs_file_close,
+	.poll  = procfs_sysctl_poll,
 };
 
 /* /proc/<pid>/mounts and mountinfo: readable always, and POLLPRI | POLLERR
@@ -4226,6 +4268,7 @@ static vfs_inode_t *procfs_sysvmdir_inode(void);
 static vfs_inode_t *procfs_sysfile_inode(int type)
 {
 	vfs_inode_t *in = procfs_inode_file(-1, type);
+	if (in) in->fops = &procfs_sysctl_fops;
 	if (in && (type == PROC_F_SYS_HOSTNAME ||
 	           type == PROC_F_SYS_DOMAINNAME ||
 	           type == PROC_F_SYS_KPTR_RESTRICT ||

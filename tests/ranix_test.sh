@@ -281,7 +281,8 @@ check "proc-ino-unique"  "0"       "$(ls -i /proc /proc/net /proc/1 /proc/sys/ke
 check "dmesg-works"      "yes"     "$(dmesg 2>/dev/null | head -1 | grep -q . && echo yes)"
 check "dmesg-format"     "0"       "$(dmesg 2>/dev/null | grep -v -c -E '^\[ *[0-9]+\.[0-9]{6}\] [a-z%][a-z0-9_-]{1,15}: [ -~]+$')"
 check "c-klog"           "OK"      "$(timeout 20 /bin/test_klog 2>/dev/null | tail -1)"
-check "c-newmount"       "OK"      "$(timeout 20 /bin/test_newmount 2>/dev/null | tail -1)"
+# the new mount API (fsopen/fsconfig/fsmount/move_mount/open_tree/mount_setattr): systemd 258+ credentials
+check "c-newmount"       "OK"      "$(timeout 20 /bin/test_newmount 2>&1 | grep -E '^(FAIL|OK)' | tail -5 | tr '\n' ' ' | sed 's/ *$//')"
 # hung-task detector (khungtaskd): the boot self-test drives it against a
 # synthetic blocked task and emits a marker. Prove DETECTION works (the loud
 # report fired) without any task actually wedging the kernel.
@@ -1020,6 +1021,12 @@ check "proc-cgroups"       "#subsys_name hierarchy num_cgroups enabled pids 0" "
 check "c-writecred"        "OK"                 "$(timeout 10 /bin/test_writecred 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # statx answers STATX_MNT_ID by path and on any descriptor (systemd 258+ unit loading)
 check "c-statxmntid"       "OK"                 "$(timeout 10 /bin/test_statxmntid 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+# /proc/sys files can be watched (systemd-journald watches hostname); /proc/meminfo cannot
+check "c-procsyspoll"      "OK"                 "$(timeout 10 /bin/test_procsyspoll 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+# unix stream: MSG_PEEK leaves the bytes, the recvmsg after reads them (systemd 262 PID 1 varlink)
+check "c-unixpeekmsg"      "OK"                 "$(timeout 10 /bin/test_unixpeekmsg 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+# level-triggered epoll reports data queued before ADD/MOD (sd-event varlink connections)
+check "c-epollmodready"    "OK"                 "$(timeout 10 /bin/test_epollmodready 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-iovsum"           "OK"                 "$(timeout 30 /bin/test_iovsum 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-errleak"          "OK"                 "$(timeout 120 /bin/test_errleak 2>&1 | tail -1)"
 check "c-wximage"          "OK"                 "$(timeout 30 /bin/test_wximage 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"

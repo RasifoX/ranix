@@ -301,6 +301,7 @@ static long sys_setdomainname(const char *name, size_t len)
 	if (len >= sizeof(ns->domainname)) return -EINVAL;
 	if (copy_from_user(ns->domainname, name, len) != 0) return -EFAULT;
 	ns->domainname[len] = '\0';
+	uts_proc_notify();
 	return 0;
 }
 

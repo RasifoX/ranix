@@ -1229,13 +1229,28 @@ int vfs_simple_sb(vfs_mount_t *mnt, void (*release)(vfs_inode_t *root))
 
 /* Flags of the mount whose tree holds d: a mount root is the first dentry above d
  * that any mount in this namespace claims. Caller holds vfs_lock. */
+/* The detached mounts (fsmount, open_tree), linked by next as a table's
+ * are: a walk through one's fd starts at its root, which no table holds, and
+ * still answers to its flags (a read-only one refuses writes) and its ID.
+ * Under vfs_lock. */
+static vfs_mount_t *detached_mounts;
+
+static vfs_mount_t *detached_rooted_at(vfs_dentry_t *d)
+{
+	for (; d; d = d->parent)
+		for (vfs_mount_t *m = detached_mounts; m; m = m->next)
+			if (m->root == d) return m;
+	return NULL;
+}
+
 static unsigned long dentry_mnt_flags(vfs_dentry_t *d)
 {
 	mnt_namespace_t *ns = current_mnt_ns();
-	for (; d; d = d->parent)
+	for (vfs_dentry_t *c = d; c; c = c->parent)
 		for (vfs_mount_t *m = ns->mounts; m; m = m->next)
-			if (m->root == d) return m->flags;
-	return 0;
+			if (m->root == c) return m->flags;
+	vfs_mount_t *dm = detached_rooted_at(d);
+	return dm ? dm->flags : 0;
 }
 
 /* The vfs_path_mnt_flags checks ahead of each write run on an earlier walk than
@@ -1437,9 +1452,10 @@ static vfs_mount_t *dentry_mount_hold(vfs_dentry_t *d)
 	mnt_namespace_t *ns = current_mnt_ns();
 	vfs_mount_t *hit = NULL;
 	uint64_t f = spin_lock_irq(&vfs_lock);
-	for (; d && !hit; d = d->parent)
+	for (vfs_dentry_t *c = d; c && !hit; c = c->parent)
 		for (vfs_mount_t *m = ns->mounts; m; m = m->next)
-			if (m->root == d) { hit = m; m->files++; break; }
+			if (m->root == c) { hit = m; m->files++; break; }
+	if (!hit && (hit = detached_rooted_at(d))) hit->files++;   /* inside a detached mount */
 	spin_unlock_irq(&vfs_lock, f);
 	return hit;
 }
@@ -1453,14 +1469,17 @@ static void mount_rehold(vfs_mount_t *m)
 }
 
 static void mount_release(vfs_mount_t *m);
+static void mount_detached_drop(vfs_mount_t *m);
 
 static void mount_unhold(vfs_mount_t *m)
 {
 	if (!m) return;
 	uint64_t f = spin_lock_irq(&vfs_lock);
 	int last = --m->files == 0 && m->gone;
+	int lost = !last && m->files == 0 && m->detached;   /* never attached: it goes now */
 	spin_unlock_irq(&vfs_lock, f);
 	if (last) mount_release(m);
+	if (lost) mount_detached_drop(m);
 }
 
 /* A file open for writing counts in its mount's writers (Linux mnt_want_write
@@ -2721,6 +2740,199 @@ int vfs_move_mount(const char *src, const char *target)
 	spin_unlock_irq(&vfs_lock, f);
 	fs_move_cwds(fs_root_of(task_current()), ns, old, target);   /* the cwds inside go with it */
 	vfs_mounts_changed_in(ns);
+	return 0;
+}
+
+/* ── detached mounts: the new mount API (fsmount, open_tree, move_mount) ──
+ * A mount made by fsmount() or cloned by open_tree() belongs to no table: the
+ * files that name it (the fd fsmount returns, the fs context that made it)
+ * keep it, and a lookup through such an fd starts at its root (the root has no
+ * parent, so vfs_file_dirpath makes it the walk's top). move_mount() puts it
+ * in the caller's table; if its last holder goes first, the filesystem goes
+ * with it, as Linux's dissolve_on_fput. */
+static vfs_mount_t *mount_rooted_on(const char *path, vfs_dentry_t *top);
+static int open_install(fd_table_t *fds, vfs_dentry_t *d, vfs_inode_t *inode, int flags,
+                        unsigned long mflags, int opath, int tmpfile, const char *path,
+                        const char *rp, walk_mnts_t *msp);
+
+static void detached_link(vfs_mount_t *m)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	m->detached = 1;
+	m->next = detached_mounts;
+	detached_mounts = m;
+	spin_unlock_irq(&vfs_lock, f);
+}
+
+/* off the detached list (vfs_lock held) */
+static void detached_unlink(vfs_mount_t *m)
+{
+	for (vfs_mount_t **pp = &detached_mounts; *pp; pp = &(*pp)->next)
+		if (*pp == m) { *pp = m->next; break; }
+	m->next = NULL;
+	m->detached = 0;
+}
+
+vfs_mount_t *vfs_mount_new_detached(const char *fstype, void *data, unsigned long flags,
+                                    const char *source)
+{
+	vfs_mount_t *m = mount_alloc("", fstype, data, flags, source);
+	if (!m) return NULL;
+	if (!m->root) { mount_release(m); return NULL; }
+	detached_link(m);
+	return m;
+}
+
+/* open_tree(OPEN_TREE_CLONE): the tree at path as a detached bind. Mounts are
+ * kept per dentry, so those below it show through it, recursive or not (as
+ * mount --bind here). */
+vfs_mount_t *vfs_mount_clone_detached(const char *path, unsigned long flags)
+{
+	vfs_dentry_t *d = vfs_dentry_resolve(path);
+	if (!d || !d->inode || vfs_dentry_is_volatile(d)) return NULL;
+	return vfs_mount_clone_detached_at(d, flags);
+}
+
+vfs_mount_t *vfs_mount_clone_detached_at(vfs_dentry_t *d, unsigned long flags)
+{
+	vfs_mount_t *m = kmalloc(sizeof(*m));
+	if (!m) return NULL;
+	memset(m, 0, sizeof(*m));
+	memcpy(m->fstype_name, "bind", 5);
+	m->fstype = m->fstype_name;
+	m->flags = flags;
+	mount_hold_tree(m, d);
+	detached_link(m);
+	return m;
+}
+
+void vfs_mount_hold(vfs_mount_t *m)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	m->files++;
+	spin_unlock_irq(&vfs_lock, f);
+}
+
+void vfs_mount_put(vfs_mount_t *m)
+{
+	mount_unhold(m);
+}
+
+/* the last holder of a mount never attached: its filesystem goes, as umount */
+static void mount_detached_drop(vfs_mount_t *m)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	if (!m->detached || m->files) { spin_unlock_irq(&vfs_lock, f); return; }   /* attached meanwhile */
+	detached_unlink(m);
+	if (m->pin_root && m->root) m->root->pins--;   /* the clone's hold on its tree */
+	void (*kill_sb)(void *) = m->kill_sb;
+	void *priv = m->priv;
+	spin_unlock_irq(&vfs_lock, f);
+	if (kill_sb) kill_sb(priv);
+	mount_free(m);
+}
+
+/* An O_PATH directory fd on m's root, holding m (fsmount's and open_tree's result) */
+int vfs_mount_fd(vfs_mount_t *m, int cloexec)
+{
+	process_t *p = task_current();
+	if (!p || !p->fds || !m->root || !m->root->inode) return -EINVAL;
+	walk_mnts_t ms;
+	memset(&ms, 0, sizeof ms);
+	int flags = O_PATH | (S_ISDIR(m->root->inode->mode) ? O_DIRECTORY : 0);
+	int fd = open_install(p->fds, m->root, m->root->inode, flags, m->flags, 1, 0, "/", NULL, &ms);
+	if (fd < 0) return fd;
+	vfs_file_t *f = fd_get(p->fds, fd);
+	if (f) {
+		uint64_t fl = spin_lock_irq(&vfs_lock);
+		vfs_mount_t *old = f->mnt;
+		f->mnt = m;
+		m->files++;
+		f->sdev = m->sdev;
+		spin_unlock_irq(&vfs_lock, fl);
+		if (old) mount_unhold(old);
+	}
+	fd_set_cloexec(p->fds, fd, cloexec ? 1 : 0);
+	return fd;
+}
+
+/* move_mount() of a detached mount onto target (an absolute, resolved path):
+ * into the caller's table, as mount(2) would have put it. */
+int vfs_mount_attach(vfs_mount_t *m, const char *target)
+{
+	vfs_dentry_t *mp = vfs_dentry_resolve(target);
+	if (!mp || !mp->inode) return -ENOENT;
+	if (vfs_dentry_is_volatile(mp)) return -EINVAL;
+	if (S_ISDIR(m->root->inode->mode) != S_ISDIR(mp->inode->mode)) return -ENOTDIR;
+	mnt_namespace_t *ns = current_mnt_ns();
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	if (!m->detached) { spin_unlock_irq(&vfs_lock, f); return -EINVAL; }   /* attached already */
+	detached_unlink(m);
+	m->mountpoint = mp;
+	m->orig_inode = mp->inode;
+	mp->pins++;
+	if (!m->pin_root) m->root->parent = mp->parent;   /* ".." crosses back out, as vfs_mount_src */
+	size_t i = 0;
+	for (; target[i] && i < sizeof m->mnt_path - 1; i++) m->mnt_path[i] = target[i];
+	m->mnt_path[i] = 0;
+	m->path_root = my_root();
+	m->next = ns->mounts;
+	ns->mounts = m;
+	spin_unlock_irq(&vfs_lock, f);
+	vfs_mounts_changed_in(ns);
+	return 0;
+}
+
+/* The mount whose root path is in the caller's namespace, held (vfs_mount_put) */
+vfs_mount_t *vfs_mount_rooted(const char *path)
+{
+	vfs_dentry_t *top = vfs_dentry_resolve(path);
+	if (!top) return NULL;
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	vfs_mount_t *m = mount_rooted_on(path, top);
+	if (m) m->files++;
+	spin_unlock_irq(&vfs_lock, f);
+	return m;
+}
+
+/* mount_setattr / fsconfig(RECONFIGURE): the mount flags set and cleared, as a
+ * remount: read-only is EBUSY while a file through it is open for writing,
+ * and a mount locked read-only stays so. */
+int vfs_mount_set_flags(vfs_mount_t *m, unsigned long set, unsigned long clr)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	if ((set & MS_RDONLY) && !(m->flags & MS_RDONLY) && __atomic_load_n(&m->writers, __ATOMIC_ACQUIRE)) {
+		spin_unlock_irq(&vfs_lock, f);
+		return -EBUSY;
+	}
+	m->flags = (m->flags & ~clr) | set | (m->ro_lock ? MS_RDONLY : 0);
+	spin_unlock_irq(&vfs_lock, f);
+	return 0;
+}
+
+/* mount_setattr(AT_RECURSIVE): m and every mount of the caller's namespace
+ * below it, all or none (a read-only one with a writer is EBUSY first) */
+int vfs_mount_set_flags_below(vfs_mount_t *m, unsigned long set, unsigned long clr)
+{
+	mnt_namespace_t *ns = current_mnt_ns();
+	size_t l = strlen(m->mnt_path);
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	for (int pass = 0; pass < 2; pass++) {
+		for (vfs_mount_t *o = ns->mounts; o; o = o->next) {
+			int below = o == m || (l && strncmp(o->mnt_path, m->mnt_path, l) == 0 &&
+			                       (o->mnt_path[l] == '/' || (l == 1 && m->mnt_path[0] == '/')));
+			if (!below) continue;
+			if (pass == 0) {
+				if ((set & MS_RDONLY) && !(o->flags & MS_RDONLY) && __atomic_load_n(&o->writers, __ATOMIC_ACQUIRE)) {
+					spin_unlock_irq(&vfs_lock, f);
+					return -EBUSY;
+				}
+			} else {
+				o->flags = (o->flags & ~clr) | set | (o->ro_lock ? MS_RDONLY : 0);
+			}
+		}
+	}
+	spin_unlock_irq(&vfs_lock, f);
 	return 0;
 }
 
