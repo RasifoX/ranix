@@ -333,6 +333,8 @@ typedef struct {
     uint64_t (*mmap)(struct vfs_file *file, off_t off); /* returns physical address */
     int      mmap_keep_pages; /* kernel owns the pages: unmap must not free them */
     int mmap_wc;      /* map write-combining: a framebuffer */
+    int write_record; /* one write is one record (/dev/kmsg): writev hands it all
+                       * the pieces at once, as Linux's write_iter, not one each */
     int no_poll;      /* no poll method on Linux either: epoll_ctl ADD is EPERM (file_can_poll false) */
     int poll_keyed;   /* its readiness changes come through poll_notify_key(inode->priv) */
     int      mmap_cacheable; /* 1: mmap() backing is normal write-back RAM owned by the inode

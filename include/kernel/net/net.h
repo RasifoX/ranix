@@ -147,7 +147,10 @@ static inline unsigned netdev_mtu(const netdev_t *d) { return d->mtu ? d->mtu : 
  * namespaces are isolated network stacks. */
 /* One table per namespace, so names cannot cross and neither can a full table. */
 #define UNIX_REG_MAX 64
-typedef struct { char path[108]; int pathlen; struct socket *sock; } unix_bind_t;
+/* a bound name: the abstract name's bytes or the path as bound, and for a
+ * path the socket file itself (filesystem, inode), which is what Linux looks a
+ * pathname socket up by: any path to that file reaches it (/var/run -> /run) */
+typedef struct { char path[108]; int pathlen; struct socket *sock; uint32_t sdev; uint64_t ino; } unix_bind_t;
 
 typedef struct net_namespace {
     int           refcount;

@@ -1000,6 +1000,18 @@ check "sys-class-tty"      "tty0 tty1 4:1"      "$(cat /sys/class/tty/console/ac
 check "init-ns-numbers"    "pid:[4026531836] uts:[4026531838] ipc:[4026531839] user:[4026531837] cgroup:[4026531835]" "$(for n in pid uts ipc user cgroup; do readlink /proc/1/ns/$n; done | tr '\n' ' ' | sed 's/ *$//')"
 # a sysfs attribute can be watched with epoll (systemd-logind: tty0/active)
 check "c-sysfspoll"        "OK"                 "$(timeout 10 /bin/test_sysfspoll 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+# systemd up to v253 moves its staged root onto "/" (MS_MOVE + chroot): Debian 10-12 services
+check "c-moveroot"         "OK"                 "$(timeout 20 /bin/test_moveroot 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+# a unix datagram is one message even with no iovec: EAGAIN when empty, a lone fd comes back (systemd PrivateNetwork=)
+check "c-dgramempty"       "OK"                 "$(timeout 10 /bin/test_dgramempty 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+# the sysfs layout udev's subsystem scan walks (/sys/module, a bus's drivers/), as Linux
+check "sys-module-drivers" "ok"                 "$(test -d /sys/module && test -d /sys/bus/pci/drivers && ls /sys | grep -qx module && ls /sys/bus/pci | grep -qx drivers && echo ok)"
+# a pathname unix socket is found by its file, through any path (dbus: /var/run -> /run)
+check "c-unixlink"         "OK"                 "$(timeout 10 /bin/test_unixlink 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+# access() with a trailing slash on a non-directory is ENOTDIR (systemd's $PATH search)
+check "c-accessslash"      "OK"                 "$(timeout 10 /bin/test_accessslash 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+# writev to /dev/kmsg is one record (systemd's journal-to-kmsg lines)
+check "c-kmsgwritev"       "OK"                 "$(timeout 10 /bin/test_kmsgwritev 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-iovsum"           "OK"                 "$(timeout 30 /bin/test_iovsum 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-errleak"          "OK"                 "$(timeout 120 /bin/test_errleak 2>&1 | tail -1)"
 check "c-wximage"          "OK"                 "$(timeout 30 /bin/test_wximage 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"

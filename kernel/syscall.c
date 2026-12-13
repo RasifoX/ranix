@@ -92,6 +92,7 @@ typedef struct {
 
 static int resolve_path(char *out, int dirfd, const char *upath);
 static int resolve_path_slash(char *out, int dirfd, const char *upath, int *slash);
+static int resolve_path_existing(char *out, int dirfd, const char *upath);
 
 /* read/write/open/stat syscalls → sys/syscall_io.c */
 static long sys_write(int fd, const void *buf, size_t len);

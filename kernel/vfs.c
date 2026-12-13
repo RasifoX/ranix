@@ -2688,13 +2688,16 @@ int vfs_move_mount(const char *src, const char *target)
 	vfs_mount_t *prev = NULL, *m = ns->mounts;
 	while (m && !(m->root == root && m->mountpoint)) { prev = m; m = m->next; }
 	int bad = m ? 0 : -EINVAL;
-	for (vfs_dentry_t *d = mp; d && !bad; d = d->parent)
-		if (d == root) bad = -ELOOP;   /* into its own tree */
-	if (bad) { spin_unlock_irq(&vfs_lock, f); return bad; }
 	char old[256];
-	size_t ol = strlen(m->mnt_path);
-	memcpy(old, m->mnt_path, ol + 1);
+	size_t ol = m ? strlen(m->mnt_path) : 0;
+	if (m) memcpy(old, m->mnt_path, ol + 1);
 	size_t tl = strlen(target);
+	/* into its own tree (ELOOP), judged by the mount tree as Linux does, not
+	 * by dentries: a bind of "/" shares "/"'s dentries, and moving it onto
+	 * "/" (systemd's mount_move_root up to v253) is no loop */
+	if (!bad && strncmp(target, old, ol) == 0 && (target[ol] == '\0' || target[ol] == '/' || (ol == 1 && old[0] == '/')))
+		bad = -ELOOP;
+	if (bad) { spin_unlock_irq(&vfs_lock, f); return bad; }
 	for (vfs_mount_t *n = ns->mounts; n; n = n->next) {   /* the mounts below go with it */
 		if (n == m || strncmp(n->mnt_path, old, ol) != 0 || n->mnt_path[ol] != '/') continue;
 		size_t rest = strlen(n->mnt_path + ol);
@@ -2716,6 +2719,7 @@ int vfs_move_mount(const char *src, const char *target)
 		ns->mounts = m;
 	}
 	spin_unlock_irq(&vfs_lock, f);
+	fs_move_cwds(fs_root_of(task_current()), ns, old, target);   /* the cwds inside go with it */
 	vfs_mounts_changed_in(ns);
 	return 0;
 }

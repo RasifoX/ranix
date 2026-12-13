@@ -100,6 +100,21 @@ static int resolve_path(char *out, int dirfd, const char *upath)
 	return resolve_path_slash(out, dirfd, upath, NULL);
 }
 
+/* For the calls that act on a file that is there (access, chmod, chown,
+ * truncate): a trailing slash says "a directory", so "file/" is ENOTDIR before
+ * anything else, as Linux's LOOKUP_DIRECTORY. Each call checked it on its own
+ * (open, stat) or not at all: access("sh/") said yes, and systemd v247's $PATH
+ * search, which counts on ENOTDIR there, found no command. */
+static int resolve_path_existing(char *out, int dirfd, const char *upath)
+{
+	int slash = 0;
+	int r = resolve_path_slash(out, dirfd, upath, &slash);
+	if (r || !slash) return r;
+	vfs_stat_t vs = {0};
+	if (vfs_stat(out, &vs) == 0 && !S_ISDIR(vs.mode)) return -ENOTDIR;
+	return 0;
+}
+
 /* ── fs syscalls ─────────────────────────────────────────── */
 
 static long sys_mkdir(const char *path, mode_t mode)
@@ -417,7 +432,7 @@ static long sys_access(const char *path, int mode)
 {
 	PATHBUF(kp);
 	if (!kp) return -ENOMEM;
-	int r = resolve_path(kp, AT_FDCWD, path);
+	int r = resolve_path_existing(kp, AT_FDCWD, path);
 	if (r) return r;
 	return access_check(kp, mode, 0);
 }
@@ -431,7 +446,7 @@ static long sys_faccessat(int dirfd, const char *path, int mode, int flags)
 	if (flags & AT_EMPTY_PATH) {
 		if (strncpy_from_user(kp, path, 2) >= 0 && kp[0] == '\0') return access_fd(dirfd, mode, flags);
 	}
-	int r = resolve_path(kp, dirfd, path);
+	int r = resolve_path_existing(kp, dirfd, path);
 	if (r) return r;
 	return access_check(kp, mode, flags);
 }
@@ -441,7 +456,7 @@ static long sys_truncate(const char *path, off_t len)
 	if (len < 0) return -EINVAL;
 	PATHBUF(kp);
 	if (!kp) return -ENOMEM;
-	int r = resolve_path(kp, AT_FDCWD, path);
+	int r = resolve_path_existing(kp, AT_FDCWD, path);
 	if (r) return r;
 	if (vfs_path_mnt_flags(kp) & MS_RDONLY) return -EROFS;
 	vfs_dentry_t *de = vfs_dentry_resolve(kp);

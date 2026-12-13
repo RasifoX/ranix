@@ -947,7 +947,7 @@ static long sys_chmod(const char *p, mode_t m)
 {
 	PATHBUF(kp);
 	if (!kp) return -ENOMEM;
-	int r = resolve_path(kp, AT_FDCWD, p);
+	int r = resolve_path_existing(kp, AT_FDCWD, p);
 	if (r) return r;
 	return vfs_chmod(kp, m);
 }
@@ -965,7 +965,7 @@ static long sys_fchmodat(int d, const char *p, mode_t m)
 {
 	PATHBUF(kp);
 	if (!kp) return -ENOMEM;
-	int r = resolve_path(kp, d, p);
+	int r = resolve_path_existing(kp, d, p);
 	if (r) return r;
 	return vfs_chmod(kp, m);
 }
@@ -973,7 +973,7 @@ static long sys_chown(const char *p, uid_t u, gid_t g)
 {
 	PATHBUF(kp);
 	if (!kp) return -ENOMEM;
-	int r = resolve_path(kp, AT_FDCWD, p);
+	int r = resolve_path_existing(kp, AT_FDCWD, p);
 	if (r) return r;
 	return vfs_chown(kp, u, g);
 }
@@ -1016,7 +1016,7 @@ static long sys_fchownat(int d, const char *p, uid_t u, gid_t g, int flags)
 	if (empty_path_attr(d, p, flags, 0, 0, u, g, &er)) return er;
 	PATHBUF(kp);
 	if (!kp) return -ENOMEM;
-	int r = resolve_path(kp, d, p);
+	int r = resolve_path_existing(kp, d, p);
 	if (r) return r;
 	return (flags & AT_SYMLINK_NOFOLLOW) ? vfs_lchown(kp, u, g) : vfs_chown(kp, u, g);
 }
@@ -1094,6 +1094,45 @@ static long iov_check(const iovec_t *iov, int cnt)
 	return 0;
 }
 
+/* A file whose writes are records (fops->write_record): the pieces gathered
+ * and written once, as Linux passes the whole iov_iter to write_iter. Written
+ * piece by piece, each piece of systemd's "<30>systemd[1]: text" line became
+ * its own kmsg record, and four console lines. Up to 64 KiB (a record file
+ * refuses more anyway). Returns 1 when it handled the call (*ret set). */
+#define WRITEV_RECORD_MAX 65536
+static int writev_record(int fd, const iovec_t *iov, int cnt, long *ret)
+{
+	vfs_file_t *f = fget(task_current()->fds, fd);
+	if (!f) return 0;
+	int rec = f->inode && f->inode->fops && f->inode->fops->write_record;
+	fput(f);
+	if (!rec || cnt < 2) return 0;
+	size_t total = 0;
+	for (int i = 0; i < cnt; i++) {
+		iovec_t v;
+		if (copy_from_user(&v, &iov[i], sizeof(v)) != 0) { *ret = -EFAULT; return 1; }
+		if (v.iov_len > WRITEV_RECORD_MAX - total) { *ret = -EINVAL; return 1; }
+		total += v.iov_len;
+	}
+	if (total == 0) { *ret = 0; return 1; }
+	uint8_t *kbuf = kmalloc(total);
+	if (!kbuf) { *ret = -ENOMEM; return 1; }
+	size_t off = 0;
+	for (int i = 0; i < cnt; i++) {
+		iovec_t v;
+		if (copy_from_user(&v, &iov[i], sizeof(v)) != 0 ||
+		    (v.iov_len && (v.iov_len > total - off || copy_from_user(kbuf + off, v.iov_base, v.iov_len) != 0))) {
+			kfree(kbuf);
+			*ret = -EFAULT;
+			return 1;
+		}
+		off += v.iov_len;
+	}
+	*ret = vfs_write(fd, kbuf, off);
+	kfree(kbuf);
+	return 1;
+}
+
 static long sys_writev(int fd, const iovec_t *iov, int cnt)
 {
 	long bad = iov_check(iov, cnt);
@@ -1101,6 +1140,7 @@ static long sys_writev(int fd, const iovec_t *iov, int cnt)
 
 	long total = 0;
 	if (writev_pipe_atomic(fd, iov, cnt, &total)) return total;
+	if (writev_record(fd, iov, cnt, &total)) return total;
 	if (fd_is_socket(fd)) return sock_writev(fd, iov, cnt);   /* one message, not one per piece */
 	for (int i = 0; i < cnt; i++) {
 		iovec_t v;

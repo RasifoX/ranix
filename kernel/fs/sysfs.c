@@ -624,13 +624,16 @@ static vfs_inode_t *sysfs_root_lookup(vfs_inode_t *dir, const char *name)
 	if (strcmp(name, "dev")     == 0) return sysfs_dir(&sysfs_devroot_iops, -1);
 	if (strcmp(name, "power")   == 0) return power_sysfs_root();
 	if (strcmp(name, "firmware") == 0) return sysfs_dir(&sysfs_firmware_iops, -1);
+	/* modules: Ranix has none to load, but the directory is always there on
+	 * Linux and udev up to v241 failed its subsystem scan without it */
+	if (strcmp(name, "module")  == 0) return sysfs_dir(&sysfs_empty_iops, -1);
 	return NULL;
 }
 static int sysfs_root_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	(void)dir;
-	const char *names[] = { "kernel", "class", "block", "devices", "fs", "bus", "dev", "power", "firmware" };
-	if (idx >= 9) return -1;
+	const char *names[] = { "kernel", "class", "block", "devices", "fs", "bus", "dev", "power", "firmware", "module" };
+	if (idx >= 10) return -1;
 	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
 	put_str(out->name, names[idx]); out->name[strlen(names[idx])] = '\0';
 	return 0;
@@ -881,14 +884,18 @@ static vfs_inode_t *sysfs_pci_lookup(vfs_inode_t *dir, const char *name)
 {
 	(void)dir;
 	if (strcmp(name, "devices") == 0) return sysfs_dir(&sysfs_pcidev_iops, -1);
+	/* the bus's drivers, as Linux lays a bus out: none are bound through it
+	 * here, and udev's subsystem scan (up to v241) failed when it was missing */
+	if (strcmp(name, "drivers") == 0) return sysfs_dir(&sysfs_empty_iops, -1);
 	return NULL;
 }
 static int sysfs_pci_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	(void)dir;
-	if (idx != 0) return -1;
-	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = 1;
-	put_str(out->name, "devices"); out->name[7] = '\0';
+	static const char *const names[] = { "devices", "drivers" };
+	if (idx >= 2) return -1;
+	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+	put_str(out->name, names[idx]); out->name[strlen(names[idx])] = '\0';
 	return 0;
 }
 /* one entry per present PCI function, named 0000:BB:DD.F */

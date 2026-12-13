@@ -364,6 +364,7 @@ static int kmsg_poll(vfs_file_t *f)
 static vfs_fops_t kmsg_fops = {
 	.read  = kmsg_read,
 	.write = kmsg_write,
+	.write_record = 1,   /* systemd writev()s "<30>", "systemd", "[1]: ", text: one line */
 	.poll  = kmsg_poll,
 };
 

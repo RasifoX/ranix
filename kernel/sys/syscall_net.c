@@ -1002,21 +1002,43 @@ static int unix_path_key(sockaddr_un_t *su)
     return slen + 1;
 }
 
-static socket_t *unix_reg_find_locked(net_namespace_t *ns, const char *path, int pathlen)
+/* What a lookup matches: a pathname socket by its file, as Linux's
+ * unix_find_bsd (the path may go through symlinks or another mount of the same
+ * directory); an abstract name, or a path whose file cannot be read, by bytes. */
+typedef struct { const char *path; int pathlen; uint32_t sdev; uint64_t ino; } unix_key_t;
+
+static unix_key_t unix_key(const char *path, int pathlen)
+{
+    unix_key_t k = { path, pathlen, 0, 0 };
+    vfs_stat_t vs = {0};
+    if (path[0] && vfs_stat(path, &vs) == 0 && (vs.mode & 0170000) == 0140000) {
+        k.sdev = vs.sdev;
+        k.ino = vs.ino;
+    }
+    return k;
+}
+
+static socket_t *unix_reg_find_locked(net_namespace_t *ns, const unix_key_t *k)
 {
     unix_bind_t *unix_reg = ns->unix_reg;
     for (int i = 0; i < UNIX_REG_MAX; i++) {
-        if (unix_reg[i].sock && unix_reg[i].pathlen == pathlen &&
-            memcmp(unix_reg[i].path, path, (size_t)pathlen) == 0)
-            return unix_reg[i].sock;
+        unix_bind_t *b = &unix_reg[i];
+        if (!b->sock || !b->pathlen) continue;
+        if (k->ino && b->ino) {
+            if (b->ino == k->ino && b->sdev == k->sdev) return b->sock;
+            continue;
+        }
+        if (b->pathlen == k->pathlen && memcmp(b->path, k->path, (size_t)k->pathlen) == 0)
+            return b->sock;
     }
     return NULL;
 }
 
 static socket_t *unix_reg_find(net_namespace_t *ns, const char *path, int pathlen)
 {
+    unix_key_t k = unix_key(path, pathlen);
     uint64_t f = spin_lock_irq(&unix_reg_lock);
-    socket_t *found = unix_reg_find_locked(ns, path, pathlen);
+    socket_t *found = unix_reg_find_locked(ns, &k);
     spin_unlock_irq(&unix_reg_lock, f);
     return found;
 }
@@ -1026,8 +1048,9 @@ static socket_t *unix_reg_find(net_namespace_t *ns, const char *path, int pathle
  * ECONNREFUSED on an abstract name (Linux looks those up by type). */
 static socket_t *unix_dgram_target(socket_t *s, const char *path, int pathlen, int *err)
 {
+    unix_key_t k = unix_key(path, pathlen);
     uint64_t rf = spin_lock_irq(&unix_reg_lock);
-    socket_t *t = unix_reg_find_locked(s->net_ns, path, pathlen);
+    socket_t *t = unix_reg_find_locked(s->net_ns, &k);
     if (!t) *err = -ECONNREFUSED;
     else if (t->type != SOCK_DGRAM || t->unix_seqpacket) { *err = path[0] ? -EPROTOTYPE : -ECONNREFUSED; t = NULL; }
     else sock_hold(t);
@@ -1131,6 +1154,7 @@ static long unix_dgram_user(socket_t *s, const void *buf, size_t len, int nonblo
 static int unix_reg_add(const char *path, int pathlen, socket_t *s)
 {
     unix_bind_t *unix_reg = s->net_ns->unix_reg;
+    unix_key_t k = unix_key(path, pathlen);   /* the socket file just made */
     uint64_t f = spin_lock_irq(&unix_reg_lock);
     int slot = -1;
     for (int i = 0; i < UNIX_REG_MAX; i++) {
@@ -1140,6 +1164,8 @@ static int unix_reg_add(const char *path, int pathlen, socket_t *s)
         memcpy(unix_reg[slot].path, path, (size_t)pathlen);
         unix_reg[slot].pathlen = pathlen;
         unix_reg[slot].sock    = s;
+        unix_reg[slot].sdev    = k.sdev;
+        unix_reg[slot].ino     = k.ino;
     }
     spin_unlock_irq(&unix_reg_lock, f);
     return slot >= 0 ? 0 : -28; /* ENOSPC */
@@ -1150,9 +1176,12 @@ static int unix_reg_add(const char *path, int pathlen, socket_t *s)
 static void unix_reg_unname(net_namespace_t *ns, const char *path, int pathlen)
 {
     uint64_t f = spin_lock_irq(&unix_reg_lock);
-    for (socket_t *old; (old = unix_reg_find_locked(ns, path, pathlen)); ) {
-        for (int i = 0; i < UNIX_REG_MAX; i++)
-            if (ns->unix_reg[i].sock == old) ns->unix_reg[i].pathlen = 0;
+    for (int i = 0; i < UNIX_REG_MAX; i++) {   /* by the name: their file is gone */
+        unix_bind_t *b = &ns->unix_reg[i];
+        if (b->sock && b->pathlen == pathlen && memcmp(b->path, path, (size_t)pathlen) == 0) {
+            b->pathlen = 0;
+            b->ino = 0;
+        }
     }
     spin_unlock_irq(&unix_reg_lock, f);
 }
@@ -1165,6 +1194,7 @@ static void unix_reg_remove(socket_t *s)
         if (unix_reg[i].sock == s) {
             unix_reg[i].sock    = NULL;
             unix_reg[i].pathlen = 0;
+            unix_reg[i].ino     = 0;
             break;
         }
     }
@@ -1526,8 +1556,9 @@ static long connect_unix(socket_t *s, const void *uaddr, uint32_t addrlen)
 
     /* The listener stays valid only while the registry lock is held: its
      * close unregisters under this lock before freeing it. */
+    unix_key_t lk = unix_key(su.sun_path, pathlen);
     uint64_t rf = spin_lock_irq(&unix_reg_lock);
-    socket_t *ls = unix_reg_find_locked(s->net_ns, su.sun_path, pathlen);
+    socket_t *ls = unix_reg_find_locked(s->net_ns, &lk);
     if (!ls || ls->tcp_state != TCP_LISTEN) {
         spin_unlock_irq(&unix_reg_lock, rf);
         sock_free(peer);
@@ -2506,8 +2537,11 @@ static long sendmsg_kmsg(int fd, k_msghdr m, int flags)
 {
     /* the fd first: an empty message to a bad fd is EBADF, not a send of
      * nothing (LTP sendmmsg02 got 1 for fd -1) */
-    if (!fd_to_sock(fd)) return sock_fd_err(fd);
-    if (m.msg_iovlen == 0) return 0;
+    socket_t *s0 = fd_to_sock(fd);
+    if (!s0) return sock_fd_err(fd);
+    /* no data: nothing to send on a stream; a unix datagram is still one
+     * message, empty, and may carry descriptors (systemd's send_one_fd) */
+    if (m.msg_iovlen == 0 && !(s0->domain == AF_UNIX && s0->type != SOCK_STREAM)) return 0;
     /* Linux: a name of length 0 is no name, a longer one is cut to the maximum */
     if (m.msg_namelen == 0) m.msg_name = NULL;
     if (m.msg_iovlen > 1024 || (int)m.msg_namelen < 0) return m.msg_iovlen > 1024 ? -EMSGSIZE : -EINVAL;   /* Linux UIO_MAXIOV; a negative name length */
@@ -2752,7 +2786,9 @@ static long recvmsg_unix(socket_t *s, int fd, int flags, void *umsg, k_msghdr m,
     int msg_trunc = 0;
     size_t full = 0;   /* a cut datagram's real length */
 
-    while (total < cap) {
+    /* a datagram socket takes one message even into no room: it waits for one
+     * (or EAGAIN), as Linux, and an empty one is how descriptors travel alone */
+    while (total < cap || (s->type != SOCK_STREAM && !have_cred)) {
         uint64_t f = spin_lock_irq(&s->recv_lock);
         skb_t *skb = s->recv_head;
         if (!skb) {
@@ -2858,7 +2894,7 @@ static long sys_recvmsg(int fd, void *umsg, int flags)
         return recvmsg_netlink(s, fd, flags, umsg, m, iov);
     }
     if (s && s->domain == AF_UNIX) {
-        if (m.msg_iovlen == 0) return 0;
+        if (m.msg_iovlen == 0 && s->type == SOCK_STREAM) return 0;
         return recvmsg_unix(s, fd, flags, umsg, m, iov);
     }
 

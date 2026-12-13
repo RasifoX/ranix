@@ -129,6 +129,7 @@ static void fs_rename_one(fs_struct_t *fs, const char *old, size_t on, const cha
 	const char *s = c->s;
 	if (strncmp(s, old, on) != 0 || (s[on] != '\0' && s[on] != '/')) { fs_path_put(c); return; }
 	size_t nn = strlen(new), rest = strlen(s + on);
+	if (nn == 1 && new[0] == '/' && rest) nn = 0;   /* under "/": no doubled slash */
 	char *buf = nn + rest + 1 <= PATH_MAX ? kmalloc(nn + rest + 1) : NULL;
 	fs_path_t *nc = NULL;
 	if (buf) {
@@ -152,7 +153,7 @@ static void fs_rename_one(fs_struct_t *fs, const char *old, size_t on, const cha
  * (both as tasks under root see them) a task at or under old is moved along,
  * as it would be on Linux, where the cwd is the directory itself. Tasks with
  * another root name these directories differently and are left alone. */
-void fs_rename_cwds(void *root, const char *old, const char *new)
+static void fs_move_cwds_in(void *root, const void *mnt_ns, const char *old, const char *new)
 {
 	size_t on = strlen(old);
 	if (on <= 1) return;               /* "/" is never renamed */
@@ -161,10 +162,26 @@ void fs_rename_cwds(void *root, const char *old, const char *new)
 		process_t *t = task_get(i);
 		process_t *p = t ? proc_get(t->pid) : NULL;
 		if (!p) continue;
-		fs_struct_t *fs = fs_of_task(p);
+		int ours = !mnt_ns || (p->mnt_ns ? (const void *)p->mnt_ns : (const void *)&init_mnt_ns) == mnt_ns;
+		fs_struct_t *fs = ours ? fs_of_task(p) : NULL;
 		proc_put(p);
 		if (!fs) continue;
 		if (fs->root == root) fs_rename_one(fs, old, on, new);
 		fs_put(fs);
 	}
+}
+
+void fs_rename_cwds(void *root, const char *old, const char *new)
+{
+	fs_move_cwds_in(root, NULL, old, new);
+}
+
+/* mount(MS_MOVE): on Linux a cwd inside the moved mount is that mount's
+ * directory and goes with it. Here the cwd is a path, so the tasks of that
+ * mount namespace at or under the old place are renamed to the new one, as
+ * after a directory rename. systemd up to v253 relies on it: chdir into its
+ * staged root, move that onto "/", chroot("."). */
+void fs_move_cwds(void *root, const void *mnt_ns, const char *old, const char *new)
+{
+	fs_move_cwds_in(root, mnt_ns, old, new);
 }
