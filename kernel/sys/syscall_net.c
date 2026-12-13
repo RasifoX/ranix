@@ -1026,7 +1026,7 @@ static unix_key_t unix_key(const char *path, int pathlen)
 static socket_t *unix_reg_find_locked(net_namespace_t *ns, const unix_key_t *k)
 {
     unix_bind_t *unix_reg = ns->unix_reg;
-    for (int i = 0; i < UNIX_REG_MAX; i++) {
+    for (int i = 0; i < ns->unix_reg_cap; i++) {
         unix_bind_t *b = &unix_reg[i];
         if (!b->sock || !b->pathlen) continue;
         if (k->ino && b->ino) {
@@ -1156,24 +1156,54 @@ static long unix_dgram_user(socket_t *s, const void *buf, size_t len, int nonblo
     return r;
 }
 
+/* A free entry of ns's table, the table doubled when there is none (the new
+ * one allocated with the lock dropped, swapped in under it). -1 only when
+ * memory runs out. Caller holds unix_reg_lock, *f its flags. */
+static int unix_reg_slot_locked(net_namespace_t *ns, uint64_t *f)
+{
+    for (;;) {
+        for (int i = 0; i < ns->unix_reg_cap; i++)
+            if (!ns->unix_reg[i].sock) return i;
+        int cap = ns->unix_reg_cap;
+        spin_unlock_irq(&unix_reg_lock, *f);
+        unix_bind_t *bigger = kmalloc((size_t)cap * 2 * sizeof(unix_bind_t));
+        *f = spin_lock_irq(&unix_reg_lock);
+        if (!bigger) return -1;
+        if (ns->unix_reg_cap != cap) {   /* another bind grew it meanwhile */
+            spin_unlock_irq(&unix_reg_lock, *f);
+            kfree(bigger);
+            *f = spin_lock_irq(&unix_reg_lock);
+            continue;
+        }
+        memcpy(bigger, ns->unix_reg, (size_t)cap * sizeof(unix_bind_t));
+        memset(bigger + cap, 0, (size_t)cap * sizeof(unix_bind_t));
+        unix_bind_t *old = ns->unix_reg;
+        ns->unix_reg = bigger;
+        ns->unix_reg_cap = cap * 2;
+        if (old != init_unix_reg) {   /* the first namespace's first table is static */
+            spin_unlock_irq(&unix_reg_lock, *f);
+            kfree(old);
+            *f = spin_lock_irq(&unix_reg_lock);
+        }
+    }
+}
+
 static int unix_reg_add(const char *path, int pathlen, socket_t *s)
 {
-    unix_bind_t *unix_reg = s->net_ns->unix_reg;
+    net_namespace_t *ns = s->net_ns;
     unix_key_t k = unix_key(path, pathlen);   /* the socket file just made */
     uint64_t f = spin_lock_irq(&unix_reg_lock);
-    int slot = -1;
-    for (int i = 0; i < UNIX_REG_MAX; i++) {
-        if (!unix_reg[i].sock) { slot = i; break; }
-    }
+    int slot = unix_reg_slot_locked(ns, &f);
     if (slot >= 0) {
-        memcpy(unix_reg[slot].path, path, (size_t)pathlen);
-        unix_reg[slot].pathlen = pathlen;
-        unix_reg[slot].sock    = s;
-        unix_reg[slot].sdev    = k.sdev;
-        unix_reg[slot].ino     = k.ino;
+        unix_bind_t *b = &ns->unix_reg[slot];
+        memcpy(b->path, path, (size_t)pathlen);
+        b->pathlen = pathlen;
+        b->sock    = s;
+        b->sdev    = k.sdev;
+        b->ino     = k.ino;
     }
     spin_unlock_irq(&unix_reg_lock, f);
-    return slot >= 0 ? 0 : -28; /* ENOSPC */
+    return slot >= 0 ? 0 : -12; /* ENOMEM: there is no limit, only memory */
 }
 
 /* Sockets registered under path keep their slot (their close frees it) but
@@ -1181,7 +1211,7 @@ static int unix_reg_add(const char *path, int pathlen, socket_t *s)
 static void unix_reg_unname(net_namespace_t *ns, const char *path, int pathlen)
 {
     uint64_t f = spin_lock_irq(&unix_reg_lock);
-    for (int i = 0; i < UNIX_REG_MAX; i++) {   /* by the name: their file is gone */
+    for (int i = 0; i < ns->unix_reg_cap; i++) {   /* by the name: their file is gone */
         unix_bind_t *b = &ns->unix_reg[i];
         if (b->sock && b->pathlen == pathlen && memcmp(b->path, path, (size_t)pathlen) == 0) {
             b->pathlen = 0;
@@ -1193,9 +1223,9 @@ static void unix_reg_unname(net_namespace_t *ns, const char *path, int pathlen)
 
 static void unix_reg_remove(socket_t *s)
 {
-    unix_bind_t *unix_reg = s->net_ns->unix_reg;
     uint64_t f = spin_lock_irq(&unix_reg_lock);
-    for (int i = 0; i < UNIX_REG_MAX; i++) {
+    unix_bind_t *unix_reg = s->net_ns->unix_reg;   /* under the lock: a bind may grow it */
+    for (int i = 0; i < s->net_ns->unix_reg_cap; i++) {
         if (unix_reg[i].sock == s) {
             unix_reg[i].sock    = NULL;
             unix_reg[i].pathlen = 0;
@@ -3416,6 +3446,22 @@ static long netlink_list_memberships(const socket_t *s, void *val, uint32_t *len
 	return copy_to_user(len, &need, sizeof need) ? -EFAULT : 0;
 }
 
+/* SO_COOKIE: made on first ask, never 0, never reused (one counter) */
+static long sock_cookie_get(socket_t *s, void *val, uint32_t *len, uint32_t ulen)
+{
+	static uint64_t cookie_next;
+	if (ulen < sizeof(uint64_t)) return -EINVAL;
+	uint64_t c = __atomic_load_n(&s->cookie, __ATOMIC_ACQUIRE);
+	if (!c) {
+		uint64_t mine = __atomic_add_fetch(&cookie_next, 1, __ATOMIC_ACQ_REL);
+		uint64_t zero = 0;
+		c = __atomic_compare_exchange_n(&s->cookie, &zero, mine, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? mine : zero;
+	}
+	uint32_t n = sizeof(c);
+	if (copy_to_user(val, &c, n) != 0 || copy_to_user(len, &n, sizeof(n)) != 0) return -EFAULT;
+	return 0;
+}
+
 static long sys_getsockopt(int fd, int lv, int opt, void *val, uint32_t *len)
 {
 	socket_t *s = fd_to_sock(fd);
@@ -3477,6 +3523,12 @@ static long sys_getsockopt(int fd, int lv, int opt, void *val, uint32_t *len)
 		if (copy_to_user(len, &rl, sizeof(rl)) != 0) return -EFAULT;
 		return 0;
 	}
+
+	/* SO_COOKIE (57): the socket's 64-bit identity, as Linux's sock_gen_cookie
+	 * (made on first use, unique for the boot). systemd 262 asks it of every
+	 * connected stream (journald, varlink services such as nsresourced) and
+	 * stopped at ENOPROTOOPT ("Failed to get cookie of connected stream"). */
+	if (lv == SO_SOL_SOCKET && opt == 57) return sock_cookie_get(s, val, len, ulen);
 
 	if (lv == SO_SOL_SOCKET && opt == SO_BINDTODEVICE) {
 		const char *name = s->bound_dev ? s->bound_dev->name : "";

@@ -145,8 +145,11 @@ static inline unsigned netdev_mtu(const netdev_t *d) { return d->mtu ? d->mtu : 
  * Each holds its own set of devices (a fresh ns has only its private
  * loopback); sockets and device lookups are scoped to a namespace so two
  * namespaces are isolated network stacks. */
-/* One table per namespace, so names cannot cross and neither can a full table. */
-#define UNIX_REG_MAX 64
+/* One table per namespace, so names cannot cross and neither can a full table.
+ * It starts at UNIX_REG_FIRST entries and doubles when full: Linux has no
+ * limit, and 64 was too few for Arch's systemd 262 with its services
+ * (systemctl's bus socket got ENOSPC on bind). */
+#define UNIX_REG_FIRST 64
 /* a bound name: the abstract name's bytes or the path as bound, and for a
  * path the socket file itself (filesystem, inode), which is what Linux looks a
  * pathname socket up by: any path to that file reaches it (/var/run -> /run) */
@@ -156,7 +159,8 @@ typedef struct net_namespace {
     int           refcount;
     unsigned long inum;
     netdev_t      lo;                 /* this namespace's private loopback */
-    unix_bind_t   unix_reg[UNIX_REG_MAX];
+    unix_bind_t  *unix_reg;           /* unix_reg_cap entries, under syscall_net.c's unix_reg_lock */
+    int           unix_reg_cap;
     struct net_namespace *dying_next; /* net_ns_put to net_poll */
     struct user_namespace *owner;     /* its creator's user ns: whose CAP_NET_ADMIN counts (NULL: init) */
     int           ip_forward;         /* net.ipv4.ip_forward: route packets not for this machine */
@@ -165,6 +169,7 @@ typedef struct net_namespace {
 } net_namespace_t;
 
 extern net_namespace_t init_net_ns;
+extern unix_bind_t init_unix_reg[UNIX_REG_FIRST];
 net_namespace_t *current_net_ns(void);
 net_namespace_t *net_ns_get(net_namespace_t *ns);
 void             net_ns_put(net_namespace_t *ns);

@@ -119,7 +119,9 @@ static int lo_tx(netdev_t *dev, skb_t *skb);   /* defined below */
 
 /* ── network namespaces ──────────────────────────────────── */
 
-net_namespace_t init_net_ns = { .refcount = 1, .inum = 0xF0000007UL };
+unix_bind_t init_unix_reg[UNIX_REG_FIRST];   /* init_net_ns's first table, never freed */
+net_namespace_t init_net_ns = { .refcount = 1, .inum = 0xF0000007UL,
+                                .unix_reg = init_unix_reg, .unix_reg_cap = UNIX_REG_FIRST };
 static spinlock_t netns_lock = SPINLOCK_INIT;
 
 net_namespace_t *current_net_ns(void)
@@ -186,6 +188,7 @@ static void net_ns_reap(void)
         skb_t *skb;
         while ((skb = netdev_rx_dequeue(&ns->lo)) != NULL) skb_free(skb);
         if (ns->owner) user_ns_put(ns->owner);
+        kfree(ns->unix_reg);
         kfree(ns);
         ns = next;
     }
@@ -196,6 +199,10 @@ net_namespace_t *net_ns_create(void)
     net_namespace_t *ns = kmalloc(sizeof(*ns));
     if (!ns) return NULL;
     memset(ns, 0, sizeof(*ns));
+    ns->unix_reg = kmalloc(UNIX_REG_FIRST * sizeof(unix_bind_t));
+    if (!ns->unix_reg) { kfree(ns); return NULL; }
+    memset(ns->unix_reg, 0, UNIX_REG_FIRST * sizeof(unix_bind_t));
+    ns->unix_reg_cap = UNIX_REG_FIRST;
     ns->refcount = 1;
     ns->inum     = ns_inum_alloc();
     ns->owner = user_ns_get(current_user_ns());   /* unshare(USER|NET): the new user ns */

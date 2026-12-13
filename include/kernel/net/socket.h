@@ -247,6 +247,7 @@ typedef struct socket {
     uint8_t        gc_state;
     struct socket *gc_next, *gc_prev;
     void          *gc_file;
+    uint64_t       cookie;            /* SO_COOKIE: given on first ask, never 0, never reused */
 } socket_t;
 
 /* Per-process socket table — max 16 sockets per process for now */

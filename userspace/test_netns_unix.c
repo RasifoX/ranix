@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 /* AF_UNIX names are per network namespace: abstract and path binds do not reach
- * across, abstract names do not collide, a namespace filling its table leaves the
- * others alone, and a socket keeps its namespace alive after the last process in
+ * across, abstract names do not collide, a namespace binding names until its
+ * file limit (EMFILE, as Linux: there is no table to fill) leaves the others alone, and a socket keeps its namespace alive after the last process in
  * it is gone. A path name is also a file: another namespace that shares the file
  * system cannot bind a name that exists (EADDRINUSE). */
 #define _GNU_SOURCE
@@ -81,7 +81,7 @@ static int quota(int to_host)
 		if (bind(s, (void *)&a, l)) { err = errno; close(s); break; }
 		if (n > 4096) return 2;
 	}
-	if (err != ENOSPC) { printf("quota stopped at %d errno=%d\n", n, err); return 3; }
+	if (err != EMFILE) { printf("quota stopped at %d errno=%d\n", n, err); return 3; }
 	printf("namespace quota %d\n", n);
 	char b;
 	write(to_host, "x", 1);
