@@ -2554,7 +2554,13 @@ static long sys_statx(int dirfd, const char *path, int flags, unsigned int mask,
 		if (sr < 0) return -ENOENT;
 		if (slash && !S_ISDIR(ks.mode)) return -ENOTDIR;
 		/* a link not followed is no mount's root; its mount is its directory's */
-		if (!S_ISLNK(ks.mode)) mnt_root = vfs_path_mount_root(kp, &mnt_id) == 1;
+		if (!S_ISLNK(ks.mode)) {
+			mnt_root = vfs_path_mount_root(kp, &mnt_id) == 1;
+		} else {
+			char *cut = strrchr(kp, '/');
+			if (cut == kp) { vfs_path_mount_root("/", &mnt_id); }
+			else if (cut) { *cut = '\0'; vfs_path_mount_root(kp, &mnt_id); *cut = '/'; }
+		}
 	}
 fill:;
 

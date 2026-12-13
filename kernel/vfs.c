@@ -3882,6 +3882,22 @@ static vfs_inode_t *lookup_last_nofollow(const char *path)
 	return in;
 }
 
+/* An O_PATH link's file stands in its directory, on that directory's mount:
+ * it takes the mount, st_dev and read-only state from there, as a Linux O_PATH
+ * link's path does. With none, statx() gave no STATX_MNT_ID, and systemd 258+
+ * (which opens each .wants/ link so) took that for an old kernel and loaded
+ * no units at all (EUNATCH). NULL when the directory is gone. */
+static char *vfs_parent_alloc(const char *path, const char **name);
+static vfs_dentry_t *opath_link_dir(const char *path)
+{
+	const char *lname;
+	char *dir = vfs_parent_alloc(path, &lname);
+	if (!dir) return NULL;
+	vfs_dentry_t *d = vfs_dentry_resolve(dir);
+	kfree(dir);
+	return d;
+}
+
 /* O_PATH | O_NOFOLLOW on a symlink: the link's own inode, else NULL */
 static vfs_inode_t *opath_link(const char *path, int flags)
 {
@@ -4145,6 +4161,7 @@ again:;
 		if (flags & O_DIRECTORY) { if (!inode->cached) vfs_inode_free(inode); return -ENOTDIR; }
 		memset(&ms, 0, sizeof ms);
 		rp = NULL;                          /* the link's own name, not where it points */
+		d = opath_link_dir(path);
 		goto make_file;
 	}
 	if (mflags & MS_RDONLY) {
