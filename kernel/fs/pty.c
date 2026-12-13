@@ -54,6 +54,12 @@ static void pty_test_gap(void);    /* test kernels: PR_RANIX_TEST_HOOK bit 2 */
 #define TIOCSWINSZ 0x5414
 #define TIOCGPTN   0x80045430
 #define TIOCSPTLCK 0x40045431
+#define TIOCGPTPEER 0x5441
+#define TIOCPKT     0x5420
+#define TIOCGPKT    0x80045438
+#define TIOCPKT_DATA       0x00
+#define TIOCPKT_FLUSHREAD  0x01
+#define TIOCPKT_FLUSHWRITE 0x02   /* _IO('T', 0x41): open the peer, as Linux 4.13+ */
 #define TIOCNOTTY  0x5422
 #define TIOCOUTQ   0x5411
 #define FIONREAD   0x541B   /* = TIOCINQ */
@@ -107,6 +113,8 @@ typedef struct {
 	uint16_t     win[4];     /* rows, cols, xpix, ypix */
 	pid_t        fg_pgrp;    /* foreground process group (job control) */
 	uid_t        owner;      /* who opened the master: only they (or root) open the slave */
+	int          pkt;        /* TIOCPKT: master reads start with a control byte */
+	uint8_t      pkt_ctrl;   /* TIOCPKT_* status not yet read by the master */
 } pty_t;
 
 static pty_t     *ptys[PTY_LIMIT];     /* made on first use, kept (see PTY_LIMIT) */
@@ -388,6 +396,15 @@ static int pty_inq(pty_t *p, int master)
 static int pty_flush(pty_t *p, int master, uint64_t arg)
 {
 	if (arg != TCIFLUSH && arg != TCOFLUSH && arg != TCIOFLUSH) return -EINVAL;
+	/* a packet-mode master hears of the slave's flushes, as Linux names them:
+	 * the terminal's read queue (FLUSHREAD), its write queue (FLUSHWRITE) */
+	if (!master && p->pkt) {
+		uint64_t pf = spin_lock_irq(&p->lock);
+		if (arg != TCOFLUSH) p->pkt_ctrl |= TIOCPKT_FLUSHREAD;
+		if (arg != TCIFLUSH) p->pkt_ctrl |= TIOCPKT_FLUSHWRITE;
+		spin_unlock_irq(&p->lock, pf);
+		wake_up(&p->s2m_wait);
+	}
 	if (arg == TCOFLUSH) return 0;
 	uint64_t f = spin_lock_irq(&p->lock);
 	if (master) {
@@ -507,6 +524,8 @@ static void pty_reset(pty_t *p, int index)
 	p->m2s_h = p->m2s_t = p->s2m_h = p->s2m_t = 0;
 	p->index = index;
 	p->fg_pgrp = 0;
+	p->pkt = 0;          /* a reused pair starts out of packet mode */
+	p->pkt_ctrl = 0;
 	p->owner = task_current() ? task_current()->euid : 0;
 	p->line_len = 0; p->eof = 0;
 	p->c_iflag = ICRNL;
@@ -613,9 +632,38 @@ static ssize_t copy_read_out(void *buf, const uint8_t *kb, ssize_t r)
 	return r;
 }
 
+/* Packet mode (TIOCPKT), as Linux: a pending status (TIOCPKT_FLUSHREAD,
+ * TIOCPKT_FLUSHWRITE) is read alone as one byte; otherwise the data comes
+ * after a TIOCPKT_DATA byte. Terminal emulators built on VTE turn it on before
+ * they start the shell, and stopped there when Ranix refused it (ENOTTY). */
+static ssize_t master_read_pkt(vfs_file_t *file, pty_t *p, void *buf, size_t len)
+{
+	if (!len) return 0;
+	uint64_t f = spin_lock_irq(&p->lock);
+	uint8_t ctrl = p->pkt_ctrl;
+	p->pkt_ctrl = 0;
+	spin_unlock_irq(&p->lock, f);
+	if (ctrl) return copy_fop_to_user(buf, &ctrl, 1) ? -EFAULT : 1;
+	size_t n = len - 1 < PTY_BOUNCE - 1 ? len - 1 : PTY_BOUNCE - 1;
+	uint8_t *kb = kmalloc(n + 1);
+	if (!kb) return -ENOMEM;
+	kb[0] = TIOCPKT_DATA;
+	ssize_t r = n ? ring_read(p, p->s2m, &p->s2m_h, &p->s2m_t, &p->s2m_wait, &p->slave_open, kb + 1, n,
+	                          file->flags & O_NONBLOCK) : 0;
+	if (r > 0) {
+		if (copy_fop_to_user(buf, kb, (size_t)r + 1)) r = -EFAULT;
+		else { wake_up(&p->s2m_wait); r += 1; }
+	} else if (r == 0 && n > 0 && !p->slave_open) {
+		r = -EIO;
+	}
+	kfree(kb);
+	return r;
+}
+
 static ssize_t master_read(vfs_file_t *file, void *buf, size_t len)
 {
 	pty_t *p = file->priv;
+	if (p->pkt) return master_read_pkt(file, p, buf, len);
 	size_t n = len < PTY_BOUNCE ? len : PTY_BOUNCE;
 	uint8_t *kb = kmalloc(n ? n : 1);
 	if (!kb) return -ENOMEM;
@@ -632,6 +680,32 @@ static ssize_t master_write(vfs_file_t *file, const void *buf, size_t len)
 	pty_t *p = file->priv;
 	return ldisc_from_user(p, ldisc_input, buf, len);
 }
+/* TIOCGPTPEER: open this master's slave and return its descriptor, as Linux's
+ * ptm_open_peer. The slave is the one beside the master's own ptmx: in the
+ * devpts it came from (pts/ptmx), or pts/ beside a /dev/ptmx, so a chroot or a
+ * container gets its own. Of the flags, the access mode, O_NOCTTY, O_NONBLOCK
+ * and O_CLOEXEC count; Linux checks no others (5.15 measured), nor does this.
+ * GNOME's and XFCE's terminals (VTE) open
+ * their shell's terminal this way: unanswered, no terminal window ever got a
+ * shell. */
+static int master_open_peer(vfs_file_t *file, pty_t *p, uint64_t flags)
+{
+	flags &= (uint64_t)(3 | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+	char path[256];
+	size_t l = strlen(file->path);
+	if (l < 5 || l >= sizeof(path) - 16 || strcmp(file->path + l - 4, "ptmx") != 0) return -EINVAL;
+	memcpy(path, file->path, l - 4);
+	size_t n = l - 4;
+	int in_pts = n >= 4 && memcmp(path + n - 4, "pts/", 4) == 0;
+	if (!in_pts) { memcpy(path + n, "pts/", 4); n += 4; }
+	char num[12]; int k = 0; unsigned v = (unsigned)p->index;
+	do { num[k++] = (char)('0' + v % 10); v /= 10; } while (v);
+	while (k) path[n++] = num[--k];
+	path[n] = '\0';
+	int fd = vfs_open(path, (int)flags, 0);
+	return fd < 0 ? (fd == -1 ? -EIO : fd) : fd;
+}
+
 static int master_ioctl(vfs_file_t *file, uint32_t cmd, uint64_t arg)
 {
 	pty_t *p = file->priv;
@@ -640,6 +714,20 @@ static int master_ioctl(vfs_file_t *file, uint32_t cmd, uint64_t arg)
 		return copy_to_user((void *)(uintptr_t)arg, &n, sizeof(n)) ? -14 : 0;
 	}
 	if (cmd == TIOCSPTLCK) return 0;   /* we don't lock slaves */
+	if (cmd == TIOCGPTPEER) return master_open_peer(file, p, arg);
+	if (cmd == TIOCPKT) {
+		int on;
+		if (copy_from_user(&on, (const void *)(uintptr_t)arg, sizeof(on))) return -EFAULT;
+		uint64_t f = spin_lock_irq(&p->lock);
+		p->pkt = on != 0;
+		p->pkt_ctrl = 0;
+		spin_unlock_irq(&p->lock, f);
+		return 0;
+	}
+	if (cmd == TIOCGPKT) {
+		int on = p->pkt;
+		return copy_to_user((void *)(uintptr_t)arg, &on, sizeof(on)) ? -EFAULT : 0;
+	}
 	return pty_common_ioctl(p, 1, cmd, arg);
 }
 #define PTY_POLLIN  0x0001
@@ -655,6 +743,7 @@ static int master_poll(vfs_file_t *file)
 	pty_t *p = file->priv;
 	int r = 0;
 	if (r_avail(p->s2m_h, p->s2m_t) > 0) r |= PTY_POLLIN;
+	if (p->pkt && p->pkt_ctrl) r |= PTY_POLLIN | 0x0002;   /* a status to read: POLLPRI too, as Linux */
 	if (!p->slave_open) r |= PTY_POLLIN | PTY_POLLHUP;
 	else r |= PTY_POLLOUT;
 	return r;

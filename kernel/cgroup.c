@@ -445,7 +445,7 @@ struct cgroup_namespace {
 	cgroup_t     *root;     /* the cgroup that appears as "/" in this ns */
 };
 
-struct cgroup_namespace init_cgroup_ns = { .refcount = 1, .inum = 0xF0000008UL, .root = &cgroup_root };
+struct cgroup_namespace init_cgroup_ns = { .refcount = 1, .inum = 0xEFFFFFFBUL /* PROC_CGROUP_INIT_INO */, .root = &cgroup_root };
 static spinlock_t cgns_lock = SPINLOCK_INIT;
 
 struct cgroup_namespace *current_cgroup_ns(void)

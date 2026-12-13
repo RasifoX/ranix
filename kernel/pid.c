@@ -20,7 +20,7 @@
 
 
 pid_namespace_t init_pid_ns = {
-	.refcount = 1, .inum = 0xF0000005UL, .parent = NULL, .level = 0,
+	.refcount = 1, .inum = 0xEFFFFFFCUL /* PROC_PID_INIT_INO */, .parent = NULL, .level = 0,
 };
 static spinlock_t pidns_lock = SPINLOCK_INIT;
 

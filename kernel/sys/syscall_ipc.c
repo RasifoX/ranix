@@ -2035,7 +2035,7 @@ static void mq_ns_drop(ipc_namespace_t *ns)
  * tagged by owner, and are reclaimed when the namespace's last reference
  * drops. */
 
-ipc_namespace_t init_ipc_ns = { .refcount = 1, .inum = 0xF0000001UL };
+ipc_namespace_t init_ipc_ns = { .refcount = 1, .inum = 0xEFFFFFFFUL };   /* PROC_IPC_INIT_INO */
 static spinlock_t ipc_ns_lock = SPINLOCK_INIT;
 
 ipc_namespace_t *current_ipc(void)

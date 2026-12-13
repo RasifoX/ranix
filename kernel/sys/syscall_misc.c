@@ -108,7 +108,9 @@ static long sys_fstatfs(int fd, unsigned long want, void *buf)
 	const char *fs = "ramfs";
 	vfs_file_t *f = fget_raw(task_current()->fds, fd);
 	if (!f) return -EBADF;
-	if (f->path[0] == '/') fs = vfs_path_fstype(f->path);
+	const char *mfs = vfs_file_fstype(f);   /* the mount it came through, as Linux */
+	if (mfs) fs = mfs;
+	else if (f->path[0] == '/') fs = vfs_path_fstype(f->path);
 	kernel_statfs_t st;
 	fill_statfs(&st, fs);
 	if (f->inode) {

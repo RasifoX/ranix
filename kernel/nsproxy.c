@@ -10,9 +10,14 @@
 #include <kernel/user_namespace.h>
 #include <kernel/capabilities.h>
 
+/* The initial namespaces carry Linux's fixed inode numbers (proc_ns.h:
+ * PROC_IPC_INIT_INO 0xEFFFFFFF down to PROC_TIME_INIT_INO 0xEFFFFFFA): systemd
+ * and others tell "not in a container" by /proc/self/ns/pid being
+ * 0xEFFFFFFC. With Ranix's own numbers systemd took every boot for a container
+ * ("Running in a pid namespace") and started console-getty beside getty@tty1. */
 uts_namespace_t init_uts_ns = {
 	.refcount   = 1,
-	.inum       = 0xF0000000UL,
+	.inum       = 0xEFFFFFFEUL,   /* PROC_UTS_INIT_INO */
 	.nodename   = "(none)",   /* Linux's default; the system's own init names the machine */
 	.domainname = "(none)",
 };
@@ -77,7 +82,7 @@ int uts_ns_may_set(void)
 
 /* ── time namespace ───────────────────────────────────────── */
 
-time_namespace_t init_time_ns = { .refcount = 1, .inum = 0xF0000003UL };
+time_namespace_t init_time_ns = { .refcount = 1, .inum = 0xEFFFFFFAUL };   /* PROC_TIME_INIT_INO */
 
 time_namespace_t *current_time_ns(void)
 {

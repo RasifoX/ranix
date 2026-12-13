@@ -13,7 +13,7 @@
 
 
 /* init ns: identity map (n_uid/n_gid == 0 means 1:1) */
-user_namespace_t init_user_ns = { .refcount = 1, .inum = 0xF0000006UL, .level = 0 };
+user_namespace_t init_user_ns = { .refcount = 1, .inum = 0xEFFFFFFDUL /* PROC_USER_INIT_INO */, .level = 0 };
 static spinlock_t userns_lock = SPINLOCK_INIT;
 
 user_namespace_t *current_user_ns(void)

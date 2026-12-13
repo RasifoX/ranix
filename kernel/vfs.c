@@ -3071,9 +3071,9 @@ static size_t vfs_proc_mtab(char *buf, size_t sz, int info)
 	return o.pos;
 }
 
-/* fstype of the mount covering an absolute path — the mount whose mountpoint is
- * the longest prefix of path (statfs(2)). Defaults to the root fs. */
-const char *vfs_path_fstype(const char *path)
+/* The mount covering path by its text: the one whose mountpoint is the
+ * longest prefix. Only for a path no walk reaches. */
+static const char *path_fstype_by_prefix(const char *path)
 {
 	if (!path || path[0] != '/') return "ramfs";
 	mnt_namespace_t *mns = current_mnt_ns();
@@ -3094,6 +3094,47 @@ const char *vfs_path_fstype(const char *path)
 	}
 	spin_unlock_irq(&vfs_lock, f);
 	return best;
+}
+
+/* The fstype of the mount d's tree belongs to: the mount whose root is d or
+ * the nearest ancestor of d, in the caller's namespace. Caller holds vfs_lock. */
+static const char *dentry_fstype_locked(vfs_dentry_t *d)
+{
+	mnt_namespace_t *ns = current_mnt_ns();
+	for (; d; d = d->parent)
+		for (vfs_mount_t *m = ns->mounts; m; m = m->next)
+			if (m->root == d) return m->fstype ? m->fstype : "ramfs";
+	return NULL;
+}
+
+/* fstype of the mount an absolute path's walk ends in (statfs(2)), as Linux
+ * takes it from path->mnt. Matching mountpoints against the path's text broke
+ * where those texts no longer match the walk: in systemd's sandbox (a bind of
+ * "/" and pivot_root) every /sys path read as the root's ext4, and udev, which
+ * checks that a device is on sysfs, refused every input device, so Xorg got no
+ * keyboard or mouse. */
+const char *vfs_path_fstype(const char *path)
+{
+	if (!path || path[0] != '/') return "ramfs";
+	vfs_dentry_t *d = vfs_dentry_resolve(path);
+	const char *fs = NULL;
+	if (d) {
+		uint64_t f = spin_lock_irq(&vfs_lock);
+		fs = dentry_fstype_locked(d);
+		spin_unlock_irq(&vfs_lock, f);
+	}
+	return fs ? fs : path_fstype_by_prefix(path);
+}
+
+/* fstype of the mount a file was opened through (fstatfs(2), Linux's
+ * file->f_path.mnt); NULL when it was opened through none */
+const char *vfs_file_fstype(vfs_file_t *f)
+{
+	if (!f || !f->mnt) return NULL;
+	uint64_t fl = spin_lock_irq(&vfs_lock);
+	const char *fs = f->mnt->fstype ? f->mnt->fstype : "ramfs";
+	spin_unlock_irq(&vfs_lock, fl);
+	return fs;
 }
 
 /* The mount whose root path's walk ended on (top): of those, the one mounted
@@ -4776,6 +4817,9 @@ static ssize_t vfs_pio(int fd, void *buf, size_t len, off_t off, int write)
 		if (!r && write && len) vfs_remove_privs(f->inode);
 		uint64_t was = (uint64_t)f->inode->size;
 		if (!r) r = write ? f->inode->fops->write(&c, buf, len) : f->inode->fops->read(&c, buf, len);
+		/* the copy only moves the offset: per-open state the read or write
+		 * set (sysfs's "read since open" for POLLPRI) belongs to the file */
+		if (c.priv != f->priv) f->priv = c.priv;
 		if (r > 0 && write && S_ISREG(f->inode->mode) && (uint64_t)f->inode->size > was) filecopy_isize_extended(f->inode, was);
 	}
 	if (r > 0) notify_file(f, write ? IN_MODIFY : IN_ACCESS);

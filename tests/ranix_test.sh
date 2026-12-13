@@ -988,6 +988,18 @@ check "c-fbwrite"          "OK"                 "$(timeout 30 /bin/test_fbwrite 
 check "c-attachstopped"    "OK"                 "$(timeout 30 /bin/test_attachstopped 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 # the kernel hands over to init quickly: the bus is read once, not once per driver (it took 7-14 s under KVM)
 check "boot-to-init-fast"  "fast"               "$(dmesg | awk -F'[][]' '/init: starting/ { t=$2+0; print (t < 3.0) ? "fast" : "slow " t; exit }')"
+# statfs names the mount a path is on after a systemd-style pivot (udev's sysfs check)
+check "c-statfspivot"      "OK"                 "$(timeout 20 /bin/test_statfspivot 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+# TIOCGPTPEER opens a pty's peer (VTE terminals give their shell a terminal this way)
+check "c-ptmxpeer"         "OK"                 "$(timeout 10 /bin/test_ptmxpeer 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+# pty packet mode, as Linux (VTE turns it on before it starts the shell)
+check "c-ptypkt"           "OK"                 "$(timeout 10 /bin/test_ptypkt 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+# /sys/class/tty as Linux names it: systemd's getty generator reads console/active
+check "sys-class-tty"      "tty0 tty1 4:1"      "$(cat /sys/class/tty/console/active /sys/class/tty/tty0/active /sys/class/tty/tty1/dev 2>&1 | tr '\n' ' ' | sed 's/ *$//')"
+# the initial namespaces carry Linux's fixed numbers (systemd tells "no container" by pid:[4026531836])
+check "init-ns-numbers"    "pid:[4026531836] uts:[4026531838] ipc:[4026531839] user:[4026531837] cgroup:[4026531835]" "$(for n in pid uts ipc user cgroup; do readlink /proc/1/ns/$n; done | tr '\n' ' ' | sed 's/ *$//')"
+# a sysfs attribute can be watched with epoll (systemd-logind: tty0/active)
+check "c-sysfspoll"        "OK"                 "$(timeout 10 /bin/test_sysfspoll 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-iovsum"           "OK"                 "$(timeout 30 /bin/test_iovsum 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-errleak"          "OK"                 "$(timeout 120 /bin/test_errleak 2>&1 | tail -1)"
 check "c-wximage"          "OK"                 "$(timeout 30 /bin/test_wximage 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"

@@ -57,7 +57,7 @@ enum { SF_OSTYPE = 1, SF_OSRELEASE, SF_HOSTNAME, SF_NET_ADDR, SF_NET_MTU, SF_NET
        SF_PCI_VENDOR, SF_PCI_DEVICE, SF_PCI_CAPS,
        SF_NR_HUGEPAGES, SF_FREE_HUGEPAGES, SF_KEYMAP, SF_VOLUME, SF_TOUCHPAD, SF_BACKLIGHT, SF_CSTATE, SF_LID,
        SF_ZRAM_DISKSIZE, SF_ZRAM_MMSTAT, SF_PSTORE_LOG, SF_PSTORE_INFO, SF_EFI_PLATSIZE,
-       SF_NET_UEVENT, SF_NET_IFINDEX, SF_UEVENT_SEQNUM,
+       SF_NET_UEVENT, SF_NET_IFINDEX, SF_UEVENT_SEQNUM, SF_TTY_DEV, SF_TTY_UEVENT, SF_TTY_ACTIVE,
        SF_BLKQ0 /* + BLKQ_*: a disk's queue/ files */,
        SF_LOOP0 = SF_BLKQ0 + 6 /* + LOOP_ATTR_*: the loop/ files */ };
 #define SF_LOOP_N 6   /* LOOP_ATTR_* count */
@@ -86,9 +86,16 @@ static vfs_iops_t sysfs_root_iops, sysfs_kernel_iops, sysfs_class_iops,
                   sysfs_hugepages2m_iops, sysfs_pstore_iops, sysfs_loopdir_iops, sysfs_queuedir_iops,
                   sysfs_devroot_iops, sysfs_devblock_iops, sysfs_devlink_iops,
                   sysfs_classblock_iops, sysfs_firmware_iops, sysfs_efi_iops, sysfs_empty_iops,
-                  sysfs_sublink_iops;
+                  sysfs_sublink_iops, sysfs_ttyclass_iops, sysfs_ttydev_iops;
 static vfs_fops_t sysfs_file_fops;
 static vfs_inode_t *sysfs_blocklink(int i);
+static const struct { const char *name; uint8_t maj, min; } sysfs_ttys[] = {
+	{ "console", 5, 1 }, { "tty", 5, 0 }, { "ptmx", 5, 2 }, { "tty0", 4, 0 },
+	{ "tty1", 4, 1 }, { "tty2", 4, 2 }, { "tty3", 4, 3 }, { "tty4", 4, 4 }, { "tty5", 4, 5 }, { "tty6", 4, 6 },
+};
+#define SYSFS_NTTYS (int)(sizeof sysfs_ttys / sizeof sysfs_ttys[0])
+static int sysfs_tty_fill(int type, int i, char *tmp);
+#define SYSFS_SEEN ((void *)1)   /* vfs_file_t.priv of a sysfs file read since open */
 enum { SUBLINK_BLOCK_DISK, SUBLINK_BLOCK_PART, SUBLINK_NET };   /* a "subsystem" link's target */
 static vfs_inode_t *sysfs_sublink(int which);
 static vfs_fops_t sysfs_dir_fops = { 0 };
@@ -355,6 +362,7 @@ static ssize_t sysfs_file_read(vfs_file_t *f, void *buf, size_t len)
 {
 	sysfs_priv_t *pr = f->inode->priv;
 	if (!pr) return -1;
+	f->priv = SYSFS_SEEN;   /* sysfs_file_poll: read since open */
 	if (pr->type == SF_PSTORE_LOG || pr->type == SF_PSTORE_INFO) {
 		/* the last boot's kernel log: the kernel's own words, as dmesg is (CAP_SYSLOG) */
 		process_t *me = task_current();
@@ -372,6 +380,7 @@ static ssize_t sysfs_file_read(vfs_file_t *f, void *buf, size_t len)
 		n = sysfs_net_fill(pr->type, pr->dev, tmp);
 		break;
 	case SF_UEVENT_SEQNUM: n = put_u64(tmp, uevent_seqnum()); tmp[n++] = '\n'; break;
+	case SF_TTY_DEV: case SF_TTY_UEVENT: case SF_TTY_ACTIVE: n = sysfs_tty_fill(pr->type, pr->dev, tmp); break;
 	case SF_PCI_VENDOR: case SF_PCI_DEVICE: case SF_PCI_CAPS:
 		n = sysfs_pci_fill(pr->type, pr->dev, tmp);
 		break;
@@ -483,6 +492,13 @@ static ssize_t sysfs_uevent_write(sysfs_priv_t *pr, const void *buf, size_t len)
 		n = blk_uevent_env(b, env);
 		blk_devpath(b, path);
 		subsys = "block";
+	} else if (pr->type == SF_TTY_UEVENT) {
+		n = sysfs_tty_fill(SF_TTY_UEVENT, pr->dev, env);
+		if (n <= 0) return -ENODEV;
+		int k = put_str(path, "/devices/virtual/tty/");
+		k += put_str(path + k, sysfs_ttys[pr->dev].name);
+		path[k] = '\0';
+		subsys = "tty";
 	} else {
 		netdev_t *d = net_dev(pr->dev);
 		if (!d) return -ENODEV;
@@ -498,7 +514,7 @@ static ssize_t sysfs_uevent_write(sysfs_priv_t *pr, const void *buf, size_t len)
 static ssize_t sysfs_file_write(vfs_file_t *f, const void *buf, size_t len)
 {
 	sysfs_priv_t *pr = f->inode->priv;
-	if (pr && (pr->type == SF_BLK_UEVENT || pr->type == SF_NET_UEVENT))
+	if (pr && (pr->type == SF_BLK_UEVENT || pr->type == SF_NET_UEVENT || pr->type == SF_TTY_UEVENT))
 		return sysfs_uevent_write(pr, buf, len);
 	if (!pr || (pr->type != SF_BACKLIGHT && pr->type != SF_CSTATE && pr->type != SF_NR_HUGEPAGES && pr->type != SF_KEYMAP && pr->type != SF_VOLUME && pr->type != SF_TOUCHPAD && pr->type != SF_ZRAM_DISKSIZE)) return -EINVAL;
 	char kbuf[32];
@@ -557,7 +573,19 @@ static ssize_t sysfs_file_write(vfs_file_t *f, const void *buf, size_t len)
 	return (ssize_t)len;
 }
 
-static vfs_fops_t sysfs_file_fops = { .read = sysfs_file_read, .write = sysfs_file_write };
+/* sysfs attributes can be watched, as Linux's kernfs: always readable and
+ * writable, plus POLLPRI|POLLERR until this open has read the attribute
+ * (afterwards a change would report it: sysfs_notify, none here yet, as one VT
+ * never changes). systemd-logind watches tty0/active this way and would not
+ * start when epoll refused the file (EPERM). The per-open "read since" mark is
+ * f->priv, which sysfs files do not otherwise use. */
+static int sysfs_file_poll(vfs_file_t *f)
+{
+	int bits = 0x0145;   /* IN|OUT|RDNORM|WRNORM */
+	if (f->priv != SYSFS_SEEN) bits |= 0x0002 | 0x0008;   /* PRI|ERR */
+	return bits;
+}
+static vfs_fops_t sysfs_file_fops = { .read = sysfs_file_read, .write = sysfs_file_write, .poll = sysfs_file_poll };
 
 /* nr_hugepages is writable; other sysfs files are read-only. */
 static vfs_inode_t *sysfs_file_rw(int type, int dev)
@@ -931,15 +959,80 @@ static vfs_inode_t *sysfs_class_lookup(vfs_inode_t *dir, const char *name)
 	if (strcmp(name, "rtc") == 0) return rtc_sysfs_root();
 	if (strcmp(name, "block") == 0) return sysfs_dir(&sysfs_classblock_iops, -1);
 	if (strcmp(name, "input") == 0) return input_sysfs_root("class/input");
+	if (strcmp(name, "tty") == 0) return sysfs_dir(&sysfs_ttyclass_iops, -1);
 	return NULL;
 }
 static int sysfs_class_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	(void)dir;
-	const char *names[] = { "net", "drm", "power_supply", "rtc", "block", "input" };
-	if (idx >= 6) return -1;
+	const char *names[] = { "net", "drm", "power_supply", "rtc", "block", "input", "tty" };
+	if (idx >= 7) return -1;
 	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
 	put_str(out->name, names[idx]); out->name[strlen(names[idx])] = '\0';
+	return 0;
+}
+
+/* ── /sys/class/tty: the console's terminals, as Linux names them ─
+ * console (5:1), tty (5:0), tty0 (4:0, the foreground VT), tty1..tty6 (4:N),
+ * ptmx (5:2). console/active says which terminals the kernel's console is on,
+ * "tty0" on a PC without console=, and tty0/active the foreground VT. systemd's
+ * getty generator reads console/active: unreadable, it took the machine for a
+ * container and started console-getty beside getty@tty1, two logins reading
+ * one terminal, each getting half the keys. */
+
+static int sysfs_tty_fill(int type, int i, char *tmp)
+{
+	if (i < 0 || i >= SYSFS_NTTYS) return 0;
+	int n = 0;
+	if (type == SF_TTY_DEV) {
+		n = put_u64(tmp, sysfs_ttys[i].maj); tmp[n++] = ':';
+		n += put_u64(tmp + n, sysfs_ttys[i].min); tmp[n++] = '\n';
+	} else if (type == SF_TTY_UEVENT) {
+		n = put_str(tmp, "MAJOR="); n += put_u64(tmp + n, sysfs_ttys[i].maj);
+		n += put_str(tmp + n, "\nMINOR="); n += put_u64(tmp + n, sysfs_ttys[i].min);
+		n += put_str(tmp + n, "\nDEVNAME="); n += put_str(tmp + n, sysfs_ttys[i].name);
+		tmp[n++] = '\n';
+	} else if (type == SF_TTY_ACTIVE) {
+		/* one VT today: the console is on tty0, and tty1 is in front */
+		n = put_str(tmp, strcmp(sysfs_ttys[i].name, "console") == 0 ? "tty0\n" : "tty1\n");
+	}
+	return n;
+}
+static vfs_inode_t *sysfs_ttyclass_lookup(vfs_inode_t *dir, const char *name)
+{
+	(void)dir;
+	for (int i = 0; i < SYSFS_NTTYS; i++)
+		if (strcmp(name, sysfs_ttys[i].name) == 0) return sysfs_dir(&sysfs_ttydev_iops, i);
+	return NULL;
+}
+static int sysfs_ttyclass_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	(void)dir;
+	if (idx >= (uint32_t)SYSFS_NTTYS) return -1;
+	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+	put_str(out->name, sysfs_ttys[idx].name); out->name[strlen(sysfs_ttys[idx].name)] = '\0';
+	return 0;
+}
+static int tty_has_active(int i) { return i == 0 || strcmp(sysfs_ttys[i].name, "tty0") == 0; }
+static vfs_inode_t *sysfs_ttydev_lookup(vfs_inode_t *dir, const char *name)
+{
+	sysfs_priv_t *pr = dir->priv;
+	int i = pr ? pr->dev : -1;
+	if (i < 0 || i >= SYSFS_NTTYS) return NULL;
+	if (strcmp(name, "dev") == 0) return sysfs_file(SF_TTY_DEV, i);
+	if (strcmp(name, "uevent") == 0) return sysfs_file_rw(SF_TTY_UEVENT, i);   /* udevadm trigger writes it */
+	if (strcmp(name, "active") == 0 && tty_has_active(i)) return sysfs_file(SF_TTY_ACTIVE, i);
+	return NULL;
+}
+static int sysfs_ttydev_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	sysfs_priv_t *pr = dir->priv;
+	int i = pr ? pr->dev : -1;
+	static const char *const files[] = { "dev", "uevent", "active" };
+	uint32_t nf = (i >= 0 && i < SYSFS_NTTYS && tty_has_active(i)) ? 3 : 2;
+	if (idx >= nf) return -1;
+	out->ino = sys_ino_alloc(); out->mode = idx == 1 ? S_IFREG | 0644 : S_IFREG | 0444; out->next_off = idx + 1;
+	put_str(out->name, files[idx]); out->name[strlen(files[idx])] = '\0';
 	return 0;
 }
 
@@ -1342,6 +1435,8 @@ static int sysfs_cpu_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 static vfs_iops_t sysfs_root_iops     = { .lookup = sysfs_root_lookup,     .readdir = sysfs_root_readdir     };
 static vfs_iops_t sysfs_kernel_iops   = { .lookup = sysfs_kernel_lookup,   .readdir = sysfs_kernel_readdir   };
 static vfs_iops_t sysfs_class_iops    = { .lookup = sysfs_class_lookup,    .readdir = sysfs_class_readdir    };
+static vfs_iops_t sysfs_ttyclass_iops = { .lookup = sysfs_ttyclass_lookup, .readdir = sysfs_ttyclass_readdir };
+static vfs_iops_t sysfs_ttydev_iops   = { .lookup = sysfs_ttydev_lookup,   .readdir = sysfs_ttydev_readdir   };
 static vfs_iops_t sysfs_net_iops      = { .lookup = sysfs_net_lookup,      .readdir = sysfs_net_readdir      };
 static vfs_iops_t sysfs_netdev_iops   = { .lookup = sysfs_netdev_lookup,   .readdir = sysfs_netdev_readdir   };
 static vfs_iops_t sysfs_block_iops    = { .lookup = sysfs_block_lookup,    .readdir = sysfs_block_readdir    };
