@@ -109,6 +109,7 @@ static void lid_read(void)
 {
 	int v = casper_ec_pin(4, 6);
 	if (v < 0) return;                       /* stays as it was */
+	input_lid_switch_add(!v);                /* its device, once, in the state it is in */
 	if (v != P.lid) {
 		kprintf(KERN_INFO "casper_power: lid %s\n", v ? "open" : "closed");
 		input_report_switch(SW_LID, !v);         /* SW_LID 1 = shut, as on Linux */

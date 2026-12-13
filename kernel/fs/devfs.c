@@ -16,6 +16,7 @@
 #include <kernel/asess.h>
 #include <kernel/csprng.h>
 #include <kernel/fs/devfs.h>
+#include <kernel/fs/ramfs.h>
 #include <kernel/errno.h>
 #include <kernel/cmdline.h>
 #include <kernel/time.h>
@@ -235,7 +236,11 @@ static vfs_fops_t urandom_fops = {
 
 /* ── /dev/kmsg ───────────────────────────────────────────────── */
 /* Each read returns one log line as one record, "level,seq,usec,flags;text\n"
- * (util-linux dmesg parses this), then EOF until more is logged. The file
+ * (util-linux dmesg parses this). Past the last record an O_NONBLOCK reader
+ * gets EAGAIN and poll reports nothing until more is logged, as on Linux;
+ * journald reads it that way, and with EOF and a poll that was always
+ * readable it spun on the kmsg event and never reached its sd_notify. A
+ * blocking reader gets EOF there (Linux waits for the next record). The file
  * position counts bytes ever logged (kprintf_read_line), so it survives the
  * ring wrapping; a reader the ring overtook gets EPIPE once and goes on from
  * the oldest line, as on Linux. A buffer too small for the record is EINVAL
@@ -254,7 +259,7 @@ static ssize_t kmsg_read(vfs_file_t *f, void *buf, size_t len)
 	char text[KMSG_TEXT_MAX];
 	uint64_t pos = (uint64_t)f->pos;
 	long ll = kprintf_read_line(&pos, text, sizeof(text));
-	if (ll == -EAGAIN) return 0;
+	if (ll == -EAGAIN) return (f->flags & O_NONBLOCK) ? -EAGAIN : 0;
 	if (ll < 0) { f->pos = (off_t)pos; return ll; }   /* EPIPE: moved on */
 	const char *l = text;
 	uint64_t us = 0;
@@ -347,9 +352,19 @@ static ssize_t kmsg_write(vfs_file_t *f, const void *buf, size_t len)
 	return (ssize_t)done;
 }
 
+/* POLLIN|POLLRDNORM while a record waits, POLLERR|POLLPRI as well once the
+ * ring has overtaken the reader, nothing otherwise (Linux devkmsg_poll; no
+ * POLLOUT there either). Not woken by the log: the poll backstop re-checks. */
+static int kmsg_poll(vfs_file_t *f)
+{
+	int r = kprintf_line_ready((uint64_t)f->pos);
+	return r == 2 ? 0x0001 | 0x0040 | 0x0008 | 0x0002 : r ? 0x0001 | 0x0040 : 0;
+}
+
 static vfs_fops_t kmsg_fops = {
 	.read  = kmsg_read,
 	.write = kmsg_write,
+	.poll  = kmsg_poll,
 };
 
 /* ── /dev/rtc0 ───────────────────────────────────────────────── */
@@ -830,10 +845,113 @@ static int devfs_stat(vfs_inode_t *in, vfs_stat_t *out)
 
 static vfs_fops_t devfs_dir_fops = { 0 };
 
+/* ── what root makes in /dev ─────────────────────────────────
+ * Linux's devtmpfs is a tmpfs: udev makes /dev/disk/by-uuid/..., /dev/block/
+ * MAJ:MIN and /dev/char links, systemd /dev/log and /dev/initctl. Those names
+ * live in one ramfs directory shared by every devfs mount, as devtmpfs is one
+ * instance; the kernel's own names above stay as they are and cannot be
+ * replaced or removed (EEXIST, EPERM). Directories made here are plain ramfs
+ * ones, so everything below them is ramfs's. */
+static vfs_inode_t *devfs_upper;
+static spinlock_t   devfs_upper_lock = SPINLOCK_INIT;
+
+static vfs_iops_t devfs_root_iops;
+
+/* one of the kernel's names (the lookup's copy is dropped again) */
+static int devfs_static_has(vfs_inode_t *dir, const char *name)
+{
+	vfs_inode_t *in = devfs_lookup(dir, name);
+	if (!in) return 0;
+	kfree(in);   /* a fresh copy whose priv the inode does not own */
+	return 1;
+}
+
+static vfs_inode_t *upper_of(vfs_inode_t *dir)
+{
+	return dir && dir->iops == &devfs_root_iops ? devfs_upper : dir;
+}
+
+static vfs_inode_t *devfs_root_lookup(vfs_inode_t *dir, const char *name)
+{
+	vfs_inode_t *in = devfs_lookup(dir, name);
+	if (in || !devfs_upper) return in;
+	return devfs_upper->iops->lookup(devfs_upper, name);
+}
+
+static int devfs_root_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	if (devfs_readdir(dir, idx, out) == 0) return 0;
+	if (!devfs_upper) return -1;
+	uint32_t n = 0;   /* the kernel's names come first */
+	vfs_dirent_t tmp;
+	while (devfs_readdir(dir, n, &tmp) == 0) n++;
+	if (idx < n) return -1;
+	int r = devfs_upper->iops->readdir(devfs_upper, idx - n, out);
+	if (r == 0) out->next_off += n;
+	return r;
+}
+
+static int devfs_root_create(vfs_inode_t *dir, const char *name, mode_t mode)
+{
+	if (devfs_static_has(dir, name)) return -EEXIST;
+	return devfs_upper->iops->create(devfs_upper, name, mode);
+}
+static int devfs_root_mkdir(vfs_inode_t *dir, const char *name, mode_t mode)
+{
+	if (devfs_static_has(dir, name)) return -EEXIST;
+	return devfs_upper->iops->mkdir(devfs_upper, name, mode);
+}
+static int devfs_root_mknod(vfs_inode_t *dir, const char *name, mode_t mode, dev_t dev)
+{
+	if (devfs_static_has(dir, name)) return -EEXIST;
+	return devfs_upper->iops->mknod(devfs_upper, name, mode, dev);
+}
+static int devfs_root_symlink(vfs_inode_t *dir, const char *name, const char *target)
+{
+	if (devfs_static_has(dir, name)) return -EEXIST;
+	return devfs_upper->iops->symlink(devfs_upper, name, target);
+}
+static int devfs_root_link(vfs_inode_t *dir, const char *name, vfs_inode_t *target)
+{
+	if (devfs_static_has(dir, name)) return -EEXIST;
+	return devfs_upper->iops->link(devfs_upper, name, target);
+}
+static int devfs_root_unlink(vfs_inode_t *dir, const char *name)
+{
+	if (devfs_static_has(dir, name)) return -EPERM;
+	return devfs_upper->iops->unlink(devfs_upper, name);
+}
+static int devfs_root_remove(vfs_inode_t *dir, const char *name, int want_dir)
+{
+	if (devfs_static_has(dir, name)) return -EPERM;
+	return devfs_upper->iops->remove(devfs_upper, name, want_dir);
+}
+static int devfs_root_rename2(vfs_inode_t *od, const char *on, vfs_inode_t *nd, const char *nn, unsigned fl)
+{
+	if ((od->iops == &devfs_root_iops && devfs_static_has(od, on)) ||
+	    (nd->iops == &devfs_root_iops && devfs_static_has(nd, nn)))
+		return -EPERM;
+	vfs_inode_t *a = upper_of(od), *b = upper_of(nd);
+	return fl ? devfs_upper->iops->rename2(a, on, b, nn, fl) : devfs_upper->iops->rename(a, on, b, nn);
+}
+static int devfs_root_rename(vfs_inode_t *od, const char *on, vfs_inode_t *nd, const char *nn)
+{
+	return devfs_root_rename2(od, on, nd, nn, 0);
+}
+
 static vfs_iops_t devfs_root_iops = {
-	.lookup  = devfs_lookup,
-	.readdir = devfs_readdir,
+	.lookup  = devfs_root_lookup,
+	.readdir = devfs_root_readdir,
 	.stat    = devfs_stat,
+	.create  = devfs_root_create,
+	.mkdir   = devfs_root_mkdir,
+	.mknod   = devfs_root_mknod,
+	.symlink = devfs_root_symlink,
+	.link    = devfs_root_link,
+	.unlink  = devfs_root_unlink,
+	.remove  = devfs_root_remove,
+	.rename  = devfs_root_rename,
+	.rename2 = devfs_root_rename2,
 };
 
 /* The /dev of an agent session. The list applies to the mount, not to the caller,
@@ -883,8 +1001,16 @@ int devfs_mount(vfs_mount_t *mnt, void *data)
 	root_inode->mode    = S_IFDIR | 0755;
 	root_inode->nlink   = 2;
 	root_inode->refcount= 1;
-	root_inode->iops    = data && strcmp(data, ASESS_MOUNT_OPT) == 0 ? &devfs_session_iops
-	                                                                  : &devfs_root_iops;
+	int session = data && strcmp(data, ASESS_MOUNT_OPT) == 0;
+	root_inode->iops    = session ? &devfs_session_iops : &devfs_root_iops;
+	if (!session) {   /* the shared directory of names root makes, once */
+		vfs_inode_t *up = devfs_upper ? NULL : ramfs_dir_new();
+		uint64_t f = spin_lock_irq(&devfs_upper_lock);
+		if (!devfs_upper) { devfs_upper = up; up = NULL; }
+		spin_unlock_irq(&devfs_upper_lock, f);
+		if (up) { kfree(up->priv); kfree(up); }
+		if (!devfs_upper) { kfree(root_inode); return -1; }
+	}
 	root_inode->fops    = &devfs_dir_fops;
 
 	vfs_dentry_t *root_dentry = vfs_dentry_create(NULL, "/", root_inode);

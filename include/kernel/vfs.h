@@ -127,6 +127,7 @@ static inline uint32_t sdev_decode(uint64_t dev)   /* new_decode_dev */
 #define MS_NODEV   0x0004
 #define MS_NOEXEC  0x0008
 #define MS_REMOUNT 0x0020
+#define MS_BIND    0x1000
 #define MS_NOSYMFOLLOW 0x0100   /* a symlink on it is not followed: ELOOP */
 #define MS_NOATIME     0x0400
 #define MS_NODIRATIME  0x0800
@@ -394,6 +395,11 @@ typedef struct vfs_inode {
     uint32_t     deferred_unlink; /* no name left; evict once out of every file and walk */
     uint8_t      linkable;  /* an O_TMPFILE file opened without O_EXCL: linkat may give it a name (Linux I_LINKABLE) */
     uint32_t     no_cache;  /* 1: VFS must not cache children of this dir */
+    uint8_t      static_inode; /* not from the heap (a filesystem's fixed directory, shared by
+                                * its mounts): never freed, cached stays set */
+    uint8_t      dcache_ok; /* a no_cache dir's child that is the same for every reader
+                             * (procfs's fixed names): cached all the same, so it has
+                             * one dentry and a mount can sit on it */
     uint32_t     cached;    /* 1: owned by dentry tree or pipe; 0: free when last fd closes */
     uint32_t     priv_static; /* 1: priv borrows static/caller-owned data — do not kfree it */
     uint32_t     seals;     /* memfd: F_SEAL_* (fcntl F_ADD_SEALS); 0 elsewhere */
@@ -495,6 +501,11 @@ typedef struct vfs_mount {
     int                pin_root;      /* root belongs to another mount's tree (session views) */
     int                ro_lock;       /* read-only for good: no remount may lift it */
     char               mnt_path[256]; /* absolute mountpoint path, for flag/fstype lookup */
+    const void        *path_root;     /* the root mnt_path was written from (mount(2), MS_MOVE,
+                                       * pivot_root): mountinfo shows mnt_path to the tasks with
+                                       * that root, so a mount made through a bind of a tree shows
+                                       * where it was made, not where its dentry first appears.
+                                       * Compared, never followed. NULL: by its dentry */
     void              *bdev;          /* block device under it, counted in its users; else NULL */
     uint32_t           sdev;          /* st_dev of everything on it, SDEV_MKDEV form: its disk's number,
                                        * else major 0; a bind shares its source's */
@@ -570,6 +581,8 @@ int        vfs_mount_flags(const char *path, const char *fstype, void *data, uns
 int        vfs_mount_src(const char *path, const char *fstype, void *data, unsigned long flags,
                          const char *source);   /* source: what /proc/mounts shows, NULL: default */
 int        vfs_remount(const char *path, unsigned long flags);
+int        vfs_mount_root(const char *fstype, void *data, unsigned long flags,
+                          const char *source);   /* root=: the disk becomes /, boot only */
 void vfs_file_accessed(struct vfs_file *f);   /* a read moves its atime (relatime etc.) */
 unsigned long vfs_path_mnt_flags(const char *path);   /* MS_* of the mount covering path */
 unsigned long vfs_parent_mnt_flags(const char *path);   /* the mount holding path's last name */
@@ -583,6 +596,7 @@ typedef struct mnt_namespace {
     int            refcount;
     unsigned long  inum;
     struct vfs_mount *mounts;
+    volatile uint32_t event;   /* mount table changes in this namespace (mountinfo poll) */
 } mnt_namespace_t;
 
 extern mnt_namespace_t init_mnt_ns;
@@ -596,6 +610,11 @@ vfs_mount_t     *vfs_mount_at(mnt_namespace_t *ns, vfs_dentry_t *mp, const char 
 struct vfs_file;
 mnt_namespace_t *nsfile_to_mnt(struct vfs_file *f);
 int              vfs_move_mount(const char *src, const char *target);   /* MS_MOVE */
+/* pivot_root moved the caller's root from old_root to new_root (at knew; put_old
+ * at kold, both from old_root; NULL old_root: the boot root): the mount paths
+ * shown from there follow */
+void             vfs_pivot_paths(const void *old_root, const void *new_root,
+                                 const char *knew, const char *kold);
 int              vfs_bind(mnt_namespace_t *ns, vfs_dentry_t *mp, vfs_dentry_t *dir,
                           const char *path, unsigned long flags);
 vfs_dentry_t    *vfs_follow_in(mnt_namespace_t *ns, vfs_dentry_t *d);
@@ -605,7 +624,9 @@ int        vfs_mounted_here(const char *path, void *bdev);   /* 1: bdev is alrea
 /* the mount table changed (mount, umount): /proc/<pid>/mounts and mountinfo
  * pollers see EPOLLPRI; vfs_mounts_event counts the changes */
 void       vfs_mounts_changed(void);
-uint32_t   vfs_mounts_event(void);
+uint32_t   vfs_mounts_event(void);          /* the caller's namespace's count */
+unsigned long vfs_mounts_ns_id(void);       /* the caller's namespace, for that count */
+void       vfs_mounts_changed_in(mnt_namespace_t *ns);
 void       vfs_inode_free(vfs_inode_t *in);    /* a lookup result no dentry took; no-op if cached */
 /* Something a path walk may still be reading. fn(d) runs once every syscall that
  * had walked a path when vfs_defer was called has finished, the caller's own
@@ -712,6 +733,7 @@ static inline uint32_t vfs_stat_blksize(const vfs_stat_t *vs) { return vs->blksi
 uint32_t   vfs_stat_nlink(const vfs_stat_t *vs);                  /* st_nlink */
 int        vfs_lstat(const char *path, vfs_stat_t *out);
 uint32_t vfs_path_sdev(const char *path);   /* sdev of the filesystem path is on */
+uint32_t vfs_path_mnt_id(const char *path); /* mountinfo ID of the mount holding it; 0 none */
 int        vfs_readdir(const char *path, uint32_t idx, vfs_dirent_t *out);
 int        vfs_rename(const char *old_path, const char *new_path);
 #define VFS_RENAME_NOREPLACE 1   /* renameat2's RENAME_NOREPLACE */
@@ -815,6 +837,11 @@ extern unsigned long pipe_user_pages_soft, pipe_user_pages_hard;     /* /proc/sy
  * it lives in a slot of the calling task until that task's next resolve. Only its
  * inode means anything, and a dentry kept past that must not be one. */
 vfs_dentry_t *vfs_dentry_resolve(const char *path);
+/* statx's STATX_ATTR_MOUNT_ROOT: 1 when what path names (links followed) or what
+ * f was opened on is the root of a mount, else 0; the mount's mountinfo ID in
+ * *mnt_id (0: none). -1: path names nothing. */
+int vfs_path_mount_root(const char *path, uint32_t *mnt_id);
+int vfs_file_mount_root(struct vfs_file *f, uint32_t *mnt_id);
 vfs_dentry_t *vfs_dentry_child(vfs_dentry_t *dir, const char *name);
 int        vfs_dentry_readonly(vfs_dentry_t *d);
 int           vfs_dentry_is_volatile(const vfs_dentry_t *d);
@@ -843,10 +870,16 @@ void exfat_register(void);
 void ntfs_register(void);
 void iso9660_register(void);
 void sysfs_register(void);
+void mqueue_fs_register(void);   /* kernel/sys/syscall_ipc.c */
 void hugetlbfs_register(void);
 
 /* sysfs subtrees that drivers provide */
 vfs_inode_t *drm_sysfs_root(const char *where);   /* drivers/gpu/drm/drm_sysfs.c */
+/* drivers/input/input_sysfs.c: "class/input" or "devices/virtual"; and the
+ * 13:M entries of /sys/dev/char, listed after DRM's */
+vfs_inode_t *input_sysfs_root(const char *which);
+vfs_inode_t *input_sysfs_devchar_lookup(const char *name);
+int input_sysfs_devchar_readdir(uint32_t idx, vfs_dirent_t *out);
 vfs_inode_t *thermal_sysfs_file(void);            /* drivers/thermal/thermal_guard.c */
 vfs_inode_t *casper_ec_sysfs_file(void);          /* drivers/platform/casper_ec_node.c */
 

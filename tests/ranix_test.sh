@@ -257,7 +257,7 @@ psi_cpu() {
 	[ -n "$a" ] && [ "$b" -gt "$a" ] && [ "$avg" != "0.00" ] && echo ok || echo "$a -> $b avg10=$avg"
 }
 psi_io() {
-	d=/dev/vblk0; [ -b $d ] || d=/dev/sata0; [ -b $d ] || { echo ok; return; }
+	d=/dev/vda; [ -b $d ] || d=/dev/sata0; [ -b $d ] || { echo ok; return; }
 	a=$(psi_total io some); dd if=$d of=/dev/null bs=64k count=256 2>/dev/null; b=$(psi_total io some)
 	[ -n "$a" ] && [ "$b" -gt "$a" ] && echo ok || echo "$a -> $b"
 }
@@ -313,6 +313,8 @@ check "mount-tmpfs"  "ok"  "$(mount -t tmpfs tmpfs /tmp && echo ok)"
 check "tmpfs-mode-default" "1777"  "$(stat -c %a /tmp 2>/dev/null)"
 check "stat-mountpoint"    "1777|1777" "$(stat -c %a /tmp)|$(ls -ld /tmp | cut -c1-10 | grep -q drwxrwxrwt && echo 1777)"
 check "tmpfs-mode-opt"     "755"   "$(mkdir -p /tmpm && mount -t tmpfs -o mode=0755 tmpfs /tmpm && stat -c %a /tmpm; umount /tmpm 2>/dev/null; rmdir /tmpm 2>/dev/null)"
+# size=N% is a share of RAM (systemd mounts /run with size=20%), not N bytes
+check "tmpfs-size-pct"     "ok"    "$(mkdir -p /tmpp && mount -t tmpfs -o mode=0755,size=20%,nr_inodes=800k tmpfs /tmpp && head -c 1048576 /dev/zero > /tmpp/f && echo ok; umount /tmpp 2>/dev/null; rmdir /tmpp 2>/dev/null)"
 check "mount-write"  "hi"  "$(echo hi > /tmp/x && cat /tmp/x)"
 
 # ── 24. /etc files ────────────────────────────────────────────
@@ -580,6 +582,7 @@ check "c-fcwb-shm"        "OK"                 "$(timeout 60 /bin/test_fcwb /dev
 check "c-procexitrace"    "OK"                 "$(timeout 60 /bin/test_procexitrace 5 2>&1 | tail -1)"
 check "c-remountro"       "OK"                 "$(timeout 30 /bin/test_remountro 2>&1 | tail -1)"
 check "c-blkuevent"       "OK"                 "$(timeout 30 /bin/test_blkuevent 2>&1 | tail -1)"
+check "c-uevent"          "OK"                 "$(timeout 60 /bin/test_uevent 2>&1 | tail -1)"
 check "c-splicedir"       "OK"                 "$(timeout 30 /bin/test_splicedir 2>&1 | tail -1)"
 check "c-spliceanon"       "OK"                 "$(timeout 30 /bin/test_spliceanon 2>&1 | tail -1)"
 check "c-capdrop"         "OK"                 "$(timeout 30 /bin/test_capdrop 2>&1 | tail -1)"
@@ -811,7 +814,7 @@ check "c-hugepunch"  "OK"  "$(timeout 20 /bin/test_hugepunch 2>&1 | tail -1)"
 check "c-pty"        "OK"  "$(timeout 8 /bin/test_pty 2>/dev/null)"
 check "c-jobctl"     "OK"  "$(timeout 25 /bin/test_jobctl 2>/dev/null | tail -1)"
 # GPT + ext4: only where a virtio-blk disk is attached (x86_64 test target)
-if ls /sys/block 2>/dev/null | grep -qE 'vblk|sata'; then
+if ls /sys/block 2>/dev/null | grep -qE 'vda|sata'; then
 check "gpt-ext4"     "ranix-gpt-ok" "$(cat /mnt/hello.txt 2>/dev/null)"
 check "ext4-write"   "ranix-w64"    "$(echo -n ranix-w64 > /mnt/wtest.txt 2>/dev/null; cat /mnt/wtest.txt 2>/dev/null)"
 check "c-compatfs"   "OK"           "$(timeout 20 /bin/test_compatfs /mnt 2>/dev/null | tail -1)"
@@ -844,8 +847,8 @@ else
 fi
 check "c-persist"    "ok"           "$([ -f /mnt/persist_marker ] && echo ok)"
 # devtmpfs: the disk shows up as a byte-addressable /dev block node
-check "devtmpfs-blknode" "b"        "$([ -b /dev/sata0 ] || [ -b /dev/vblk0 ] && echo b)"
-check "devtmpfs-blkread" "EFI PART" "$(dd if=/dev/sata0 bs=1 skip=512 count=8 2>/dev/null || dd if=/dev/vblk0 bs=1 skip=512 count=8 2>/dev/null)"
+check "devtmpfs-blknode" "b"        "$([ -b /dev/sata0 ] || [ -b /dev/vda ] && echo b)"
+check "devtmpfs-blkread" "EFI PART" "$(dd if=/dev/sata0 bs=1 skip=512 count=8 2>/dev/null || dd if=/dev/vda bs=1 skip=512 count=8 2>/dev/null)"
 check "devperm-eacces"  "OK"        "$(timeout 8 /bin/test_devperm 2>/dev/null)"
 fi
 # USB mass-storage over xHCI: usb0 enumerates and its sectors read/write over
@@ -931,6 +934,58 @@ check "c-coreunmap" "OK" "$(timeout 60 /bin/test_coreunmap 2>&1 | grep -E '^(FAI
 check "c-netrx_bounds" "OK" "$(timeout 60 /bin/test_netrx_bounds 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-sigioperm" "OK" "$(timeout 60 /bin/test_sigioperm 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-claimkillperm" "OK" "$(timeout 60 /bin/test_claimkillperm 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+# file systems mount on /sys's fixed directories, as systemd does first thing
+# (cgroup2, or tmpfs with its size options, on /sys/fs/cgroup); then unmounted
+sysmnt() {
+	mount -t tmpfs -o nosuid,nodev,noexec,mode=0755,size=4m,nr_inodes=1k tmpfs /sys/fs/cgroup || { echo tmpfs-refused; return; }
+	echo x > /sys/fs/cgroup/f && [ "$(cat /sys/fs/cgroup/f)" = x ] || echo tmpfs-unusable
+	umount /sys/fs/cgroup || echo tmpfs-stuck
+	mount -t cgroup2 -o nsdelegate cgroup2 /sys/fs/cgroup || { echo cgroup2-refused; return; }
+	[ "$(stat -f -c %T /sys/fs/cgroup 2>/dev/null)" = cgroup2fs ] || [ "$(stat -f -c %t /sys/fs/cgroup)" = 63677270 ] || echo cgroup2-magic
+	[ -f /sys/fs/cgroup/cgroup.controllers ] || echo cgroup2-empty
+	umount /sys/fs/cgroup || echo cgroup2-stuck
+	grep -q " /sys/fs/cgroup " /proc/mounts && echo left-mounted
+	echo sysmnt-ok
+}
+check "sys-fs-cgroup-mount" "sysmnt-ok" "$(sysmnt 2>&1 | tr '\n' ' ' | sed 's/ *$//')"
+# systemd starts services by exec of an O_PATH fd (/proc/self/fd/N, execveat, posix_spawn)
+check "spawn-opath-exec"    "OK"                 "$(timeout 20 /bin/test_spawnexec 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+# systemd starts each service by clone3 CLONE_INTO_CGROUP into its own cgroup
+check "spawn-into-cgroup"   "OK"                 "$(timeout 20 /bin/test_spawncg 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+# a pidfd's fdinfo names its process (Pid:/NSpid:), how systemd reads a pidfd_spawn pidfd
+check "pidfd-fdinfo"        "OK"                 "$(timeout 10 /bin/test_pidfdfdinfo 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+# the system says it is Ranix: uname's operating system and kernel name, os-release
+check "uname-os"          "Ranix"              "$(uname -o)"
+check "uname-sysname"     "Ranix"              "$(uname -s)"
+check "os-release-id"     "ranix"              "$(sed -n 's/^ID=//p' /etc/os-release)"
+# SO_TIMESTAMP*, SCM_TIMESTAMP* and MSG_CTRUNC as Linux; journald, its kmsg reader and /run sized "20%"
+check "so-timestamp"         "OK"                 "$(timeout 10 /bin/test_sotstamp 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+check "kmsg-nonblock-poll"   "OK"                 "$(timeout 10 /bin/test_kmsgpoll 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+check "tmpfs-size-percent"   "OK"                 "$(timeout 10 /bin/test_tmpfspct 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+# systemd's executor sandbox (ProtectHostname=, ProtectKernelTunables=, LoadCredential=):
+# file binds, binds on /proc/sys, MS_BIND|MS_REMOUNT through /proc/self/fd, statx mount root
+check "svc-sandbox-mounts"  "OK"                 "$(timeout 30 /bin/test_svcns 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+# a mountinfo watch wakes for its own namespace only (systemd PID 1 with sandboxed services)
+check "c-mntnsevent"       "OK"                 "$(timeout 20 /bin/test_mntnsevent 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+# edge-triggered epoll on mountinfo: one event per own change, none for others (libmount, systemd)
+check "c-mntetwake"        "OK"                 "$(timeout 30 /bin/test_mntetwake 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+# an epoll fd is readable only with an event to report (nested epoll, sd-event)
+check "c-epollfdready"     "OK"                 "$(timeout 10 /bin/test_epollfdready 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+# the mqueue file system is a real mount listing the queues (systemd's dev-mqueue.mount)
+check "c-mqueuefs"         "OK"                 "$(timeout 10 /bin/test_mqueuefs 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+# its inodes borrow the queue table: freeing one must not free the queue (kernel log stays clean)
+check "mqueuefs-no-badfree" "0"                 "$(dmesg | grep -c 'freed again')"
+# writev on a datagram socket is one datagram (systemd's user lookup, 217/USER)
+check "c-dgramwritev"      "OK"                 "$(timeout 10 /bin/test_dgramwritev 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+# prctl securebits as Linux (systemd sets KEEP_CAPS before a service's setresuid)
+check "c-securebits"       "OK"                 "$(timeout 10 /bin/test_securebits 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+# a missing PT_INTERP is ENOENT, not EPERM (a glibc program without glibc)
+check "c-execnointerp"     "OK"                 "$(timeout 10 /bin/test_execnointerp 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+check "c-evdev"            "OK"                 "$(timeout 30 /bin/test_evdev 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+check "c-vtkbd"            "OK"                 "$(timeout 30 /bin/test_vtkbd 2>&1 </dev/null | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+check "c-fbwrite"          "OK"                 "$(timeout 30 /bin/test_fbwrite 2>/dev/null </dev/null | tail -1)"
+# attaching to a task stopped by SIGSTOP reports a stop (no endless waitpid)
+check "c-attachstopped"    "OK"                 "$(timeout 30 /bin/test_attachstopped 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-iovsum"           "OK"                 "$(timeout 30 /bin/test_iovsum 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-errleak"          "OK"                 "$(timeout 120 /bin/test_errleak 2>&1 | tail -1)"
 check "c-wximage"          "OK"                 "$(timeout 30 /bin/test_wximage 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"

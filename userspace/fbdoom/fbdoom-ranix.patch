@@ -1,0 +1,192 @@
+fbDOOM changes for Ranix's try image.
+
+SPDX-License-Identifier: GPL-2.0-or-later
+This patch changes fbDOOM (https://github.com/maximevince/fbDOOM, commit
+e52885ff8a4cba99586c33b09339a9a56a69c041), which is Copyright (C) 1993-1996
+Id Software, Inc. and (C) 2005-2014 Simon Howard and others, under the GNU
+General Public License version 2 or later. The patch is under the same
+licence. It is not part of Ranix's EUPL-1.2 code; the Makefile applies it to
+the downloaded source when it builds the `doom` program for a DEMO image.
+
+What it changes, and why:
+ - m_config.c: settings and saves under $HOME/.fbdoom, not the Frosted OS
+   mount point /mnt.
+ - i_system.c: I_Quit and I_Error end the program. Upstream compiled the
+   exit out (ORIGCODE), so "Quit Game" returned to the game and an error,
+   among them the -timedemo result, spun forever after printing.
+ - i_video_fbdev.c: the console is put in KD_GRAPHICS while the game draws
+   and back in KD_TEXT at exit (its text and cursor drew over the game),
+   through /dev/tty or, without a controlling terminal, /dev/tty0; the
+   screen is cleared first (the console's text stayed around the game); and
+   rows are written at the framebuffer's line length (FBIOGET_FSCREENINFO)
+   instead of assuming xres * bytes per pixel.
+ - i_input_tty.c: the keyboard mode and termios are restored at any exit,
+   not only when Backspace is pressed; the stdin/stdout/stderr fallback
+   tested the wrong descriptor.
+
+diff -ruN a/fbdoom/i_input_tty.c b/fbdoom/i_input_tty.c
+--- a/fbdoom/i_input_tty.c
++++ b/fbdoom/i_input_tty.c
+@@ -274,6 +274,14 @@
+     exit(0);
+ }
+ 
++static void kbd_restore(void)
++{
++    if (old_mode != -1) {
++        ioctl(kb, KDSKBMODE, old_mode);
++        tcsetattr(kb, 0, &old_term);
++    }
++}
++
+ static int kbd_init(void)
+ {
+     struct termios new_term;
+@@ -305,7 +313,7 @@
+        might point to a console. This is not especially likely. */
+     if (files_to_try[i] == NULL) {
+         for (kb = 0; kb < 3; kb++) {
+-            if (tty_is_kbd(i)) {
++            if (tty_is_kbd(kb)) {
+                 found = 1;
+                 break;
+             }
+@@ -349,6 +357,8 @@
+         kbd_shutdown();
+     }
+ 
++    I_AtExit(kbd_restore, true);
++
+     /* Put in non-blocking mode */
+     flags = fcntl(kb, F_GETFL, 0);
+     fcntl(kb, F_SETFL, flags | O_NONBLOCK);
+diff -ruN a/fbdoom/i_system.c b/fbdoom/i_system.c
+--- a/fbdoom/i_system.c
++++ b/fbdoom/i_system.c
+@@ -259,9 +259,8 @@
+ 
+ #if ORIGCODE
+     SDL_Quit();
+-
+-    exit(0);
+ #endif
++    exit(0);
+ }
+ 
+ #if !defined(_WIN32) && !defined(__MACOSX__)
+@@ -457,13 +456,8 @@
+     // abort();
+ #if ORIGCODE
+     SDL_Quit();
+-
+-    exit(-1);
+-#else
+-    while (true)
+-    {
+-    }
+ #endif
++    exit(-1);
+ }
+ 
+ //
+diff -ruN a/fbdoom/i_video_fbdev.c b/fbdoom/i_video_fbdev.c
+--- a/fbdoom/i_video_fbdev.c
++++ b/fbdoom/i_video_fbdev.c
+@@ -46,11 +46,22 @@
+ #include <sys/types.h>
+ #include <sys/socket.h>
+ #include <linux/fb.h>
++#include <linux/kd.h>
+ #include <sys/ioctl.h>
++#include "i_system.h"
+ 
+ //#define CMAP256
+ 
+ struct fb_var_screeninfo fb = {};
++static struct fb_fix_screeninfo fb_fix;
++static int console_fd = -1;
++
++/* text back on the console when the game ends, however it ends */
++static void RestoreConsole(void)
++{
++    if (console_fd >= 0)
++        ioctl(console_fd, KDSETMODE, KD_TEXT);
++}
+ int fb_scaling = 1;
+ int usemouse = 0;
+ 
+@@ -172,6 +183,35 @@
+ 
+     /* fetch framebuffer info */
+     ioctl(fd_fb, FBIOGET_VSCREENINFO, &fb);
++    if (ioctl(fd_fb, FBIOGET_FSCREENINFO, &fb_fix) != 0 || fb_fix.line_length == 0)
++        fb_fix.line_length = fb.xres * (fb.bits_per_pixel / 8);
++
++    /* keep the console's text and cursor off the game's pixels */
++    /* the controlling terminal, or the console when there is none (a service,
++       a script started by init), in the order the keyboard code tries them */
++    for (i = 0; i < 2 && console_fd < 0; i++)
++    {
++        console_fd = open(i == 0 ? "/dev/tty" : "/dev/tty0", O_RDWR);
++        if (console_fd >= 0 && ioctl(console_fd, KDSETMODE, KD_GRAPHICS) != 0)
++        {
++            close(console_fd);
++            console_fd = -1;
++        }
++    }
++    I_AtExit(RestoreConsole, true);
++
++    /* start on a black screen: the console's last text is still in the
++       framebuffer around the game's picture */
++    {
++        size_t len = (size_t)fb_fix.line_length * fb.yres;
++        void *black = calloc(1, len);
++
++        if (black != NULL)
++        {
++            pwrite(fd_fb, black, len, 0);
++            free(black);
++        }
++    }
+     /* change params if needed */
+     //ioctl(fd_fb, FBIOPUT_VSCREENINFO, &fb);
+     printf("I_InitGraphics: framebuffer: x_res: %d, y_res: %d, x_virtual: %d, y_virtual: %d, bpp: %d, grayscale: %d\n",
+@@ -441,9 +481,22 @@
+         line_in += SCREENWIDTH;
+     }
+ 
+-    /* Start drawing from y-offset */
+-    lseek(fd_fb, y_offset * fb.xres, SEEK_SET);
+-    write(fd_fb, I_VideoBuffer_FB, (SCREENHEIGHT * fb_scaling * (fb.bits_per_pixel/8)) * fb.xres); /* draw only portion used by doom + x-offsets */
++    /* Start drawing from y-offset, a row at a time when rows are padded */
++    {
++        size_t row = fb.xres * (fb.bits_per_pixel / 8);
++        int rows = SCREENHEIGHT * fb_scaling;
++        off_t at = (off_t)((fb.yres - rows) / 2) * fb_fix.line_length;
++
++        if (fb_fix.line_length == row)
++        {
++            pwrite(fd_fb, I_VideoBuffer_FB, row * rows, at); /* draw only portion used by doom + x-offsets */
++        }
++        else
++        {
++            for (y = 0; y < rows; y++)
++                pwrite(fd_fb, I_VideoBuffer_FB + y * row, row, at + (off_t)y * fb_fix.line_length);
++        }
++    }
+ }
+ 
+ //
+diff -ruN a/fbdoom/m_config.c b/fbdoom/m_config.c
+--- a/fbdoom/m_config.c
++++ b/fbdoom/m_config.c
+@@ -2051,8 +2051,7 @@
+     char *homedir;
+     char *result;
+ 
+-    // frosted HACK - homedir = getenv("HOME");
+-    homedir = "/mnt";
++    homedir = getenv("HOME");
+ 
+     if (homedir != NULL)
+     {

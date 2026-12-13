@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 #include <kernel/input.h>
+#include <kernel/input_dev.h>
 #include <kernel/fs/devfs.h>
 #include <kernel/sync.h>
 #include <kernel/proc.h>
@@ -14,6 +15,7 @@
 #include <kernel/tty/splash.h>
 
 int input_keymap = KEYMAP_US;
+static struct input_dev *pwr_dev, *lid_dev;     /* the power button's and the lid's eventN */
 
 #define EV_BUF_SIZE 256
 
@@ -92,6 +94,10 @@ void input_report_switch(uint16_t code, int32_t value)
     ev_put(EV_SW, code, value);
     ev_put(EV_SYN, 0, 0);
     spin_unlock_irq(&ev_lock, f);
+    if (code == SW_LID) {
+        input_dev_report(lid_dev, EV_SW, code, value);
+        input_dev_sync(lid_dev);
+    }
     poll_notify();
 }
 
@@ -183,6 +189,12 @@ static int evdev_poll(vfs_file_t *file)
     return (ev_head != ev_tail) ? 1 : 0;
 }
 
+/* event0 is no device: the keys of every keyboard, the power key and the lid,
+ * merged, for the Ranix desk. It has no /sys entry, so udev and libinput leave it
+ * alone (the devices themselves are eventN, N >= 1). It still answers the
+ * identity ioctls as a device would, with what it carries: keys, the
+ * injected-input marks (EV_MSC) and the lid (EV_SW). */
+#define EV0_NAME "Ranix merged keyboard events"
 static int evdev_ioctl(vfs_file_t *file, uint32_t cmd, uint64_t arg)
 {
     (void)file;
@@ -191,20 +203,42 @@ static int evdev_ioctl(vfs_file_t *file, uint32_t cmd, uint64_t arg)
     int nr   = IOC_NR(cmd);
     int size = (int)IOC_SIZE(cmd);
     uint8_t *buf = (uint8_t *)(uintptr_t)arg;
+    uint64_t w[12];
+    int n = 8;
 
-    if (nr >= 0x20 && nr <= 0x3f) {
-        int ev_type = nr - 0x20;
-        if (!buf || size <= 0) return -22;
-        uint8_t kb[64];
-        if (size > (int)sizeof(kb)) size = (int)sizeof(kb);
-        memset(kb, 0, (size_t)size);
-        if (ev_type == 0 && size >= 1)
-            kb[0] = (1 << EV_SYN) | (1 << EV_KEY);
-        if (copy_to_user(buf, kb, (size_t)size)) return -14;
-        return 0;
+    switch (cmd) {
+    case 0x80044501: { int v = 0x010001; return copy_to_user(buf, &v, 4) ? -14 : 0; }    /* GVERSION */
+    case 0x80084502: {                                                                    /* GID: BUS_HOST */
+        uint16_t id[4] = { 0x19, 0, 0, 0 };
+        return copy_to_user(buf, id, 8) ? -14 : 0;
     }
-    if (nr == 0x90) return 0; /* EVIOCGRAB */
-    return -25;
+    case 0x40044590: return 0;                                                            /* GRAB */
+    case 0x400445a0: return 0;                                                            /* SCLOCKID */
+    }
+    if (!buf || (cmd >> 30) != 2) return -22;
+    memset(w, 0, sizeof w);
+    if (nr == 0x06) {                                                                     /* GNAME */
+        n = (int)sizeof EV0_NAME;
+        if (n > size) n = size;
+        return copy_to_user(buf, EV0_NAME, (size_t)n) ? -14 : n;
+    }
+    if (nr == 0x07 || nr == 0x08) return -2;                                              /* GPHYS, GUNIQ */
+    if (nr == 0x09 || nr == 0x19 || nr == 0x1a || nr == 0x1b) n = 8;                      /* GPROP, GLED, GSND, GSW */
+    else if (nr == 0x18) n = 96;                                                          /* GKEY */
+    else if (nr >= 0x20 && nr < 0x40) {
+        switch (nr - 0x20) {
+        case 0:      w[0] = 1u << EV_SYN | 1u << EV_KEY | 1u << EV_MSC | 1u << EV_SW; break;
+        case EV_KEY: for (int k = 1; k < 256; k++) w[k / 64] |= 1ULL << (k % 64); n = 96; break;
+        case EV_MSC: w[0] = 1u << MSC_RANIX_SOURCE; break;
+        case EV_SW:  w[0] = 1u << SW_LID; break;
+        case EV_REL: case EV_ABS: case 0x11: case 0x12: break;
+        case 0x15:   n = 16; break;
+        default:     return -22;
+        }
+    } else if (nr >= 0x40 && nr < 0x80) return -22;                                       /* GABS: no axes */
+    else return -22;
+    if (n > size) n = size;
+    return copy_to_user(buf, w, (size_t)n) ? -14 : n;
 }
 
 static vfs_fops_t evdev_fops = {
@@ -309,8 +343,50 @@ static vfs_fops_t src_fops = {
     .open = src_open, .close = src_close, .read = src_read, .write = src_write, .poll = src_poll,
 };
 
+/* ---- the power button and the lid: devices of their own, as Linux's ACPI
+ * button driver makes them ("Power Button", "Lid Switch"), besides event0 ---- */
+
+void input_power_button_add(void)
+{
+    if (pwr_dev) return;
+    static input_dev_info_t i;
+    memset(&i, 0, sizeof i);
+    strcpy(i.name, "Power Button");
+    strcpy(i.phys, "LNXPWRBN/button/input0");
+    i.bustype = INPUT_BUS_HOST;
+    i.product = 1;
+    input_dev_setkey(&i, KEY_POWER);
+    pwr_dev = input_dev_add(&i);
+}
+
+void input_power_button(int down)
+{
+    input_report_key(KEY_POWER, down);
+    input_sync();
+    input_dev_report(pwr_dev, EV_KEY, KEY_POWER, down);
+    input_dev_sync(pwr_dev);
+}
+
+void input_lid_switch_add(int shut)
+{
+    if (lid_dev) return;
+    static input_dev_info_t i;
+    memset(&i, 0, sizeof i);
+    strcpy(i.name, "Lid Switch");
+    strcpy(i.phys, "PNP0C0D/button/input0");
+    i.bustype = INPUT_BUS_HOST;
+    i.product = 5;
+    i.swbits = 1u << SW_LID;
+    lid_dev = input_dev_add(&i);
+    input_dev_report(lid_dev, EV_SW, SW_LID, shut);    /* the state it starts in */
+    input_dev_sync(lid_dev);
+}
+
 void input_core_init(void)
 {
-    devfs_register_device_gid("input/event0", S_IFCHR | 0660, DEVFS_GID_INPUT, 0x0D60, &evdev_fops);
-    devfs_register_device_gid("input/source", S_IFCHR | 0660, DEVFS_GID_INPUT, 0x0D61, &src_fops);
+    /* 13:64 is event0's number on Linux; source is Ranix's own, above the
+     * numbers Linux gives input nodes */
+    devfs_register_device_gid("input/event0", S_IFCHR | 0660, DEVFS_GID_INPUT, 0x0D40, &evdev_fops);
+    devfs_register_device_gid("input/source", S_IFCHR | 0660, DEVFS_GID_INPUT, 0x0DF0, &src_fops);
+    input_dev_uevents_start();
 }

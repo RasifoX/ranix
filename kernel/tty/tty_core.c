@@ -15,6 +15,7 @@
 #include <kernel/tick.h>
 #include <kernel/hal.h>
 #include <kernel/errno.h>
+#include <kernel/tty/keyboard.h>
 
 /* c_lflag bits */
 #define ISIG    0x00000001
@@ -101,7 +102,8 @@ static void buf_push(tty_t *t, char c)
     }
 }
 
-void tty_input_char(char c)
+/* raw: a scancode or keycode byte (K_RAW, K_MEDIUMRAW), not a character */
+static void tty_receive(char c, int raw)
 {
     tty_t *t = &tty0;
     uint64_t f = spin_lock_irq(&t->lock);
@@ -117,7 +119,7 @@ void tty_input_char(char c)
         }
     }
 
-    input_inject_ascii((uint8_t)c);
+    if (!raw) input_inject_ascii((uint8_t)c);
 
     if (!(t->c_lflag & ICANON)) {
         buf_push(t, c);
@@ -176,9 +178,35 @@ void tty_input_char(char c)
     spin_unlock_irq(&t->lock, f);
 }
 
+void tty_input_char(char c)
+{
+    tty_receive(c, 0);
+}
+
+void tty_input_raw(uint8_t b)
+{
+    tty_receive((char)b, 1);
+}
+
 void tty_input_str(const char *s)
 {
     while (*s) tty_input_char(*s++);
+}
+
+/* typed input nobody will read: what a dead raw-mode program left */
+void tty_flush_input(void)
+{
+    tty_t *t = &tty0;
+    uint64_t f = spin_lock_irq(&t->lock);
+    t->in_tail = t->in_head;
+    t->line_pos = 0;
+    t->esc_state = 0;
+    spin_unlock_irq(&t->lock, f);
+}
+
+void *tty_console_obj(void)
+{
+    return &tty0;
 }
 
 static spinlock_t rx_drain = SPINLOCK_INIT;
@@ -342,13 +370,6 @@ static int tty_poll(vfs_file_t *f)
 #define TIOCOUTQ   0x5411
 #define FIONREAD   0x541B   /* = TIOCINQ */
 #define TCFLSH     0x540B
-#define KDSETMODE  0x4B3A
-#define KDGETMODE  0x4B3B
-#define KD_TEXT     0
-#define KD_GRAPHICS 1
-
-static pid_t kd_owner;     /* who asked for KD_GRAPHICS, 0 when nobody did */
-
 int tty_ldisc_ioctl(uint32_t cmd, uint64_t arg, int *ret)
 {
     int d;
@@ -483,16 +504,8 @@ static int tty_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
     case 0x5425: case 0x5427: case 0x5428:   /* TCSBRKP, TIOCSBRK, TIOCCBRK */
         return 0;
     }
-    if (cmd == KDSETMODE) {
-        if (arg != KD_TEXT && arg != KD_GRAPHICS) return -EINVAL;
-        fb_tty_set_graphics(arg == KD_GRAPHICS);
-        kd_owner = arg == KD_GRAPHICS ? task_current()->pid : 0;
-        return 0;
-    }
-    if (cmd == KDGETMODE) {
-        int mode = fb_tty_get_graphics() ? KD_GRAPHICS : KD_TEXT;
-        return copy_to_user((void *)(uintptr_t)arg, &mode, sizeof(mode)) ? -14 : 0;
-    }
+    int vr;
+    if (vt_ioctl(cmd, arg, &vr)) return vr;   /* KD*, VT_*, TIOCLINUX: vt_ioctl.c */
     return -ENOTTY;
 }
 
@@ -586,13 +599,11 @@ static vfs_fops_t ctty_dev_fops = {
     .ioctl = ctty_ioctl,
 };
 
-/* A program killed in graphics mode must not leave an invisible console. */
+/* A program killed in graphics or raw keyboard mode must not leave an
+ * invisible or deaf console. */
 void tty_task_gone(pid_t pid)
 {
-    if (kd_owner && kd_owner == pid) {
-        kd_owner = 0;
-        fb_tty_set_graphics(0);
-    }
+    vt_task_gone(pid);
 }
 
 void tty_core_init(void)
@@ -608,5 +619,6 @@ void tty_core_init(void)
     static const char *vtn[] = { "tty1","tty2","tty3","tty4","tty5","tty6" };
     for (int i = 0; i < 6; i++)
         devfs_register_device(vtn[i], S_IFCHR | 0620, 0x0400 | (i + 1), &tty_fops);
+    vt_kbd_init();
     tick_register(tty_poll_uart);
 }

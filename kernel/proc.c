@@ -953,7 +953,7 @@ void copy_creds(process_t *child, const process_t *parent)
 	child->cap_inheritable = parent->cap_inheritable;
 	child->cap_ambient     = parent->cap_ambient;
 	child->cap_bset_dropped = parent->cap_bset_dropped;
-	child->keepcaps        = parent->keepcaps;
+	child->securebits      = parent->securebits;
 	child->no_new_privs = parent->no_new_privs;   /* sticky */
 	child->landlock = parent->landlock;           /* a domain only ever narrows */
 	landlock_get(child->landlock);
@@ -1268,12 +1268,13 @@ vm_space_t *proc_get_vm(pid_t pid)
  * silently retaining CAP_SYS_PTRACE et al. */
 void cred_setxuid_fixup(process_t *p, int was_priv, uid_t old_euid)
 {
+	if (p->securebits & SECBIT_NO_SETUID_FIXUP) return;   /* as Linux: the sets stay */
 	int has_root = (p->uid == 0 || p->euid == 0 || p->suid == 0);
 	if (was_priv && !has_root) {
 		/* with PR_SET_KEEPCAPS the permitted set survives; the inheritable set
 		 * always does, as Linux (an exec passes only the ambient set on, so it
 		 * gives nothing back by itself) */
-		if (!p->keepcaps) p->cap_permitted = 0;
+		if (!(p->securebits & SECBIT_KEEP_CAPS)) p->cap_permitted = 0;
 		p->cap_effective = 0;
 		p->cap_ambient   = 0;
 	} else if (old_euid == 0 && p->euid != 0) {

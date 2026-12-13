@@ -19,6 +19,7 @@ typedef struct process process_t;
 #define AF_NETLINK  16
 #define AF_PACKET   17
 #define NETLINK_ROUTE 0
+#define NETLINK_KOBJECT_UEVENT 15
 #define SOCK_STREAM 1
 #define SOCK_DGRAM  2
 #define SOCK_RAW    3
@@ -79,6 +80,13 @@ typedef struct {
 } sockaddr_nl_t;
 
 typedef struct { void *base; size_t len; } k_iovec;   /* the user's struct iovec */
+
+/* so_tstamp: SO_TIMESTAMP* as Linux's SOCK_RCVTSTAMP, SOCK_RCVTSTAMPNS and
+ * SOCK_TSTAMP_NEW flags. recvmsg then adds SCM_TIMESTAMP (a timeval),
+ * SCM_TIMESTAMPNS (a timespec) or their _NEW forms (two 64-bit fields). */
+#define SO_TS_ON  1
+#define SO_TS_NS  2
+#define SO_TS_NEW 4
 
 typedef struct socket {
     int       type;         /* SOCK_STREAM / SOCK_DGRAM */
@@ -185,6 +193,7 @@ typedef struct socket {
     int       so_error;         /* pending error, read-and-cleared by SO_ERROR */
     uint8_t   so_passcred;      /* SO_PASSCRED as set; read back by getsockopt (crashpad checks it) */
     uint8_t   so_oobinline, so_broadcast, so_dontroute;   /* set, read back, no effect here */
+    uint8_t   so_tstamp;        /* receive timestamps asked for: SO_TS_* bits */
     int       so_priority;
     int       so_linger_on, so_linger_secs;   /* SO_LINGER, as set */
     /* An AF_INET6 socket speaking IPv4 to ::ffff:a.b.c.d (RFC 4291 mapped):
@@ -227,7 +236,7 @@ typedef struct socket {
 
     /* AF_NETLINK */
     uint32_t  nl_pid;           /* bound port id, 0 until bind() or first send */
-    uint32_t  nl_groups;        /* joined multicast groups (nothing is sent to them) */
+    uint32_t  nl_groups;        /* joined multicast groups 1..32, as a bit mask */
 
     struct net_namespace *net_ns;   /* network namespace this socket lives in */
 
@@ -305,8 +314,17 @@ void sock_queue_skb(socket_t *s, skb_t *skb);
 int  netlink_bind(socket_t *s, uint32_t pid, uint32_t groups);
 int  netlink_request(socket_t *s, const void *buf, size_t len);
 int  netlink_post(socket_t *s, const void *data, uint32_t n);   /* raw datagram from the kernel */
+/* who sent the datagram netlink_recv returned: recvmsg's name and credentials */
+typedef struct { uint32_t portid, group; int32_t pid; uint32_t uid, gid; } nl_from_t;
 long netlink_recv(socket_t *s, const k_iovec *iov, uint64_t niov, int flags,
-                  int nonblock, int *out_flags);
+                  int nonblock, int *out_flags, nl_from_t *from);
+/* NETLINK_KOBJECT_UEVENT: a datagram from userspace to dst_pid and/or group
+ * (sockaddr_nl), and the kernel's own multicast to every listener of a group */
+long netlink_uevent_send(socket_t *s, const void *buf, uint32_t len,
+                         uint32_t dst_pid, uint32_t dst_groups);
+void netlink_kernel_multicast(int proto, uint32_t group, const void *data, uint32_t len);
+/* SOL_NETLINK options: group membership; 1 when opt is not handled here */
+long netlink_setsockopt(socket_t *s, int opt, int val);
 
 /* AF_UNIX send */
 int unix_send(socket_t *s, const void *data, uint16_t len);
@@ -325,5 +343,9 @@ static inline void sock_notify(socket_t *s)
     __atomic_add_fetch(&s->poll_events, 1, __ATOMIC_SEQ_CST);
     poll_notify_key(s);
 }
+
+/* readv/writev on a socket go the message path: one datagram for all pieces */
+int  fd_is_socket(int fd);
+long sock_writev(int fd, const void *uiov, int cnt);
 
 #endif

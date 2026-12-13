@@ -28,6 +28,7 @@
 #include <kernel/hwdiag.h>
 #include <kernel/init.h>
 #include <kernel/input.h>
+#include <kernel/input_dev.h>
 #include <kernel/kprintf.h>
 #include <kernel/lib/string.h>
 #include <kernel/proc.h>
@@ -51,10 +52,26 @@ static struct {
 	int sci;                         /* 1: woken by the SCI, else polling */
 } K;
 
+/* The hotkeys' own eventN, as Linux has a laptop's EC/WMI hotkeys apart from
+ * its keyboard: the sound keys as a keyboard's E0 keys, the brightness keys */
+static struct input_dev *ec_dev;
+
+static void ec_dev_add(void)
+{
+	static input_dev_info_t i;
+	memset(&i, 0, sizeof i);
+	strcpy(i.name, "Casper EC hotkeys");
+	strcpy(i.phys, "casper-ec/input0");
+	i.bustype = INPUT_BUS_HOST;
+	static const uint16_t keys[] = { 113, 114, 115, KEY_BRIGHTNESSDOWN, KEY_BRIGHTNESSUP };  /* MUTE, VOLUMEDOWN, VOLUMEUP */
+	for (unsigned k = 0; k < sizeof keys / sizeof keys[0]; k++) input_dev_setkey(&i, keys[k]);
+	ec_dev = input_dev_add(&i);
+}
+
 static void press_e0(uint16_t sc)
 {
-	input_usb_key((uint16_t)(0x100 | sc), 1);
-	input_usb_key((uint16_t)(0x100 | sc), 0);
+	input_usb_key(ec_dev, (uint16_t)(0x100 | sc), 1, 0);
+	input_usb_key(ec_dev, (uint16_t)(0x100 | sc), 0, 0);
 }
 
 static void brightness(int dir, uint16_t key)
@@ -65,6 +82,11 @@ static void brightness(int dir, uint16_t key)
 		backlight_set(v < 5 ? 5 : v > 100 ? 100 : v);
 	}
 	backlight_unblank();
+	input_dev_report(ec_dev, EV_KEY, key, 1);
+	input_dev_sync(ec_dev);
+	input_dev_report(ec_dev, EV_KEY, key, 0);
+	input_dev_sync(ec_dev);
+	if (input_dev_grabbed(ec_dev)) return;
 	input_report_key(key, 1);
 	input_sync();
 	input_report_key(key, 0);
@@ -150,6 +172,7 @@ void ec_keys_init(void)
 	         (cmdline_get("ranix.ec_keys", v, sizeof(v)) && !strcmp(v, "1"));
 	if (!on) return;                         /* off unless asked */
 	hwdiag_register(ec_keys_diag);
+	ec_dev_add();
 	proc_create("ec_keys", ec_keys_thread);
 	kprintf(KERN_INFO "ec_keys: Casper EC events (keys, adapter, battery, lid), %s\n",
 	        K.sci ? "woken by the SCI" : "asked every 100 ms");

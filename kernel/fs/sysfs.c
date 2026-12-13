@@ -16,6 +16,7 @@
 #include <kernel/vfs.h>
 #include <kernel/proc.h>
 #include <kernel/input.h>
+#include <kernel/tty/keyboard.h>
 #include <kernel/sound.h>
 #include <kernel/capabilities.h>
 #include <kernel/hal.h>
@@ -40,6 +41,7 @@
 #include <kernel/errno.h>
 #include <kernel/mm/swap.h>
 #include <kernel/sleep.h>
+#include <kernel/uevent.h>
 
 /* the PS/2 touchpad exists only on x86: weak, so NULL on arm */
 #pragma weak ps2_aux_report
@@ -55,6 +57,7 @@ enum { SF_OSTYPE = 1, SF_OSRELEASE, SF_HOSTNAME, SF_NET_ADDR, SF_NET_MTU, SF_NET
        SF_PCI_VENDOR, SF_PCI_DEVICE, SF_PCI_CAPS,
        SF_NR_HUGEPAGES, SF_FREE_HUGEPAGES, SF_KEYMAP, SF_VOLUME, SF_TOUCHPAD, SF_BACKLIGHT, SF_CSTATE, SF_LID,
        SF_ZRAM_DISKSIZE, SF_ZRAM_MMSTAT, SF_PSTORE_LOG, SF_PSTORE_INFO, SF_EFI_PLATSIZE,
+       SF_NET_UEVENT, SF_NET_IFINDEX, SF_UEVENT_SEQNUM,
        SF_BLKQ0 /* + BLKQ_*: a disk's queue/ files */,
        SF_LOOP0 = SF_BLKQ0 + 6 /* + LOOP_ATTR_*: the loop/ files */ };
 #define SF_LOOP_N 6   /* LOOP_ATTR_* count */
@@ -82,9 +85,12 @@ static vfs_iops_t sysfs_root_iops, sysfs_kernel_iops, sysfs_class_iops,
                   sysfs_mm_iops, sysfs_thp_iops, sysfs_hugepages_iops,
                   sysfs_hugepages2m_iops, sysfs_pstore_iops, sysfs_loopdir_iops, sysfs_queuedir_iops,
                   sysfs_devroot_iops, sysfs_devblock_iops, sysfs_devlink_iops,
-                  sysfs_classblock_iops, sysfs_firmware_iops, sysfs_efi_iops, sysfs_empty_iops;
+                  sysfs_classblock_iops, sysfs_firmware_iops, sysfs_efi_iops, sysfs_empty_iops,
+                  sysfs_sublink_iops;
 static vfs_fops_t sysfs_file_fops;
 static vfs_inode_t *sysfs_blocklink(int i);
+enum { SUBLINK_BLOCK_DISK, SUBLINK_BLOCK_PART, SUBLINK_NET };   /* a "subsystem" link's target */
+static vfs_inode_t *sysfs_sublink(int which);
 static vfs_fops_t sysfs_dir_fops = { 0 };
 
 static vfs_inode_t *sysfs_dir(vfs_iops_t *iops, int dev)
@@ -149,6 +155,16 @@ static int sysfs_net_fill(int type, int dev, char *tmp)
 		break;
 	}
 	case SF_NET_MTU:   n = put_str(tmp, "1500\n"); break;
+	case SF_NET_IFINDEX:
+		if (d) { n = put_u64(tmp, (uint64_t)net_ifindex(d)); tmp[n++] = '\n'; }
+		break;
+	case SF_NET_UEVENT:   /* Linux's net class keys */
+		if (d) {
+			n = put_str(tmp, "INTERFACE="); n += put_str(tmp + n, d->name);
+			n += put_str(tmp + n, "\nIFINDEX="); n += put_u64(tmp + n, (uint64_t)net_ifindex(d));
+			tmp[n++] = '\n';
+		}
+		break;
 	case SF_NET_STATE: {
 		n = put_str(tmp, d && !netdev_usable(d) ? "down\n" : "up\n");
 		break;
@@ -227,6 +243,45 @@ static int sysfs_blkq_fill(int which, int dev, char *tmp)
 	return n;
 }
 
+/* A block device's uevent keys, as its uevent file shows them: the numbers,
+ * the /dev name, disk or partition (with its number). Under 128 bytes. */
+static int blk_uevent_env(const block_device_t *b, char *tmp)
+{
+	int n = 0;
+	if (b->devno) {
+		n = put_str(tmp, "MAJOR="); n += put_u64(tmp + n, b->devno >> 8);
+		n += put_str(tmp + n, "\nMINOR="); n += put_u64(tmp + n, b->devno & 0xff);
+		tmp[n++] = '\n';
+	}
+	n += put_str(tmp + n, "DEVNAME="); n += put_str(tmp + n, b->name);
+	n += put_str(tmp + n, b->parent ? "\nDEVTYPE=partition\nPARTN=" : "\nDEVTYPE=disk\n");
+	if (b->parent) { n += put_u64(tmp + n, (uint64_t)b->part_no); tmp[n++] = '\n'; }
+	return n;
+}
+
+/* The device's sysfs directory below /sys: /block/DISK, /block/DISK/PART.
+ * This is the DEVPATH its events carry, and where /sys/class/block/NAME and
+ * /sys/dev/block/MAJ:MIN lead. */
+static int blk_devpath(const block_device_t *b, char *o)
+{
+	int n = put_str(o, "/block/");
+	if (b->parent) { n += put_str(o + n, b->parent->name); o[n++] = '/'; }
+	n += put_str(o + n, b->name);
+	o[n] = '\0';
+	return n;
+}
+
+/* An event for a block device that has a node (a kernel-only one has nothing
+ * for udev to make): called when one is registered */
+void sysfs_block_uevent(block_device_t *b, const char *action)
+{
+	char env[160], path[80];
+	if (!b || b->kernel_only) return;
+	int n = blk_uevent_env(b, env);
+	blk_devpath(b, path);
+	uevent_emit(action, path, "block", env, (size_t)n);
+}
+
 /* /sys/block/NAME files: read-only flag, refused writes, ids, size, transfers. */
 static int sysfs_blk_fill(int type, int dev, char *tmp)
 {
@@ -259,15 +314,7 @@ static int sysfs_blk_fill(int type, int dev, char *tmp)
 	}
 	case SF_BLK_UEVENT: {   /* Linux's uevent: the numbers, the /dev name, disk or partition */
 		block_device_t *b = block_device_get(dev);
-		if (!b) break;
-		if (b->devno) {
-			n = put_str(tmp, "MAJOR="); n += put_u64(tmp + n, b->devno >> 8);
-			n += put_str(tmp + n, "\nMINOR="); n += put_u64(tmp + n, b->devno & 0xff);
-			tmp[n++] = '\n';
-		}
-		n += put_str(tmp + n, "DEVNAME="); n += put_str(tmp + n, b->name);
-		n += put_str(tmp + n, b->parent ? "\nDEVTYPE=partition\nPARTN=" : "\nDEVTYPE=disk\n");
-		if (b->parent) { n += put_u64(tmp + n, (uint64_t)b->part_no); tmp[n++] = '\n'; }
+		if (b) n = blk_uevent_env(b, tmp);
 		break;
 	}
 	case SF_BLK_PARTNO: case SF_BLK_START: {   /* a partition's number, its first block */
@@ -321,9 +368,10 @@ static ssize_t sysfs_file_read(vfs_file_t *f, void *buf, size_t len)
 	int n = 0;
 
 	switch (pr->type) {
-	case SF_NET_ADDR: case SF_NET_MTU: case SF_NET_STATE:
+	case SF_NET_ADDR: case SF_NET_MTU: case SF_NET_STATE: case SF_NET_IFINDEX: case SF_NET_UEVENT:
 		n = sysfs_net_fill(pr->type, pr->dev, tmp);
 		break;
+	case SF_UEVENT_SEQNUM: n = put_u64(tmp, uevent_seqnum()); tmp[n++] = '\n'; break;
 	case SF_PCI_VENDOR: case SF_PCI_DEVICE: case SF_PCI_CAPS:
 		n = sysfs_pci_fill(pr->type, pr->dev, tmp);
 		break;
@@ -419,9 +467,39 @@ static int sysfs_may_turn(int type)
 	return 0;
 }
 
+/* A write to a device's uevent file sends its event again (udevadm trigger):
+ * the action and optional "UUID KEY=VALUE..." of Linux's synthetic uevents.
+ * The file is root's (0644), as on Linux. */
+static ssize_t sysfs_uevent_write(sysfs_priv_t *pr, const void *buf, size_t len)
+{
+	char kbuf[512], env[160], path[80];
+	if (len >= sizeof(kbuf)) return -EINVAL;
+	if (copy_fop_from_user(kbuf, buf, len) != 0) return -EFAULT;
+	const char *subsys;
+	int n;
+	if (pr->type == SF_BLK_UEVENT) {
+		block_device_t *b = block_device_get(pr->dev);
+		if (!b) return -ENODEV;
+		n = blk_uevent_env(b, env);
+		blk_devpath(b, path);
+		subsys = "block";
+	} else {
+		netdev_t *d = net_dev(pr->dev);
+		if (!d) return -ENODEV;
+		n = sysfs_net_fill(SF_NET_UEVENT, pr->dev, env);
+		int k = put_str(path, "/class/net/");
+		k += put_str(path + k, d->name);
+		path[k] = '\0';
+		subsys = "net";
+	}
+	return uevent_synth(kbuf, len, path, subsys, env, (size_t)n);
+}
+
 static ssize_t sysfs_file_write(vfs_file_t *f, const void *buf, size_t len)
 {
 	sysfs_priv_t *pr = f->inode->priv;
+	if (pr && (pr->type == SF_BLK_UEVENT || pr->type == SF_NET_UEVENT))
+		return sysfs_uevent_write(pr, buf, len);
 	if (!pr || (pr->type != SF_BACKLIGHT && pr->type != SF_CSTATE && pr->type != SF_NR_HUGEPAGES && pr->type != SF_KEYMAP && pr->type != SF_VOLUME && pr->type != SF_TOUCHPAD && pr->type != SF_ZRAM_DISKSIZE)) return -EINVAL;
 	char kbuf[32];
 	size_t n = len < sizeof(kbuf) ? len : sizeof(kbuf);
@@ -465,8 +543,9 @@ static ssize_t sysfs_file_write(vfs_file_t *f, const void *buf, size_t len)
 	}
 	if (pr->type == SF_KEYMAP) {
 		if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -1;
-		if (n >= 2 && kbuf[0] == 't' && kbuf[1] == 'r') input_keymap = KEYMAP_TR;
-		else if (n >= 2 && kbuf[0] == 'u' && kbuf[1] == 's') input_keymap = KEYMAP_US;
+		/* the console's keymaps (KDGKBENT shows them) become the built-in ones */
+		if (n >= 2 && kbuf[0] == 't' && kbuf[1] == 'r') vt_kbd_load_builtin(KEYMAP_TR);
+		else if (n >= 2 && kbuf[0] == 'u' && kbuf[1] == 's') vt_kbd_load_builtin(KEYMAP_US);
 		else return -EINVAL;
 		return (ssize_t)len;
 	}
@@ -492,15 +571,27 @@ static vfs_inode_t *sysfs_file_rw(int type, int dev)
 	return in;
 }
 
+/* The fixed skeleton where file systems are mounted: /sys itself, /sys/fs
+ * (cgroup, pstore, bpf) and /sys/kernel (debug, tracing, security, config).
+ * Its names never change, so their dentries are kept, which a mount needs: a
+ * mount point must be a real dentry, and below an uncached directory every
+ * dentry is a per-task slot. What these directories hold stays uncached. */
+static vfs_inode_t *sysfs_mountdir(vfs_iops_t *iops)
+{
+	vfs_inode_t *in = sysfs_dir(iops, -1);
+	if (in) in->no_cache = 0;
+	return in;
+}
+
 /* ── /sys (root): kernel/, class/ ────────────────────────────── */
 static vfs_inode_t *sysfs_root_lookup(vfs_inode_t *dir, const char *name)
 {
 	(void)dir;
-	if (strcmp(name, "kernel")  == 0) return sysfs_dir(&sysfs_kernel_iops, -1);
+	if (strcmp(name, "kernel")  == 0) return sysfs_mountdir(&sysfs_kernel_iops);
 	if (strcmp(name, "class")   == 0) return sysfs_dir(&sysfs_class_iops, -1);
 	if (strcmp(name, "block")   == 0) return sysfs_dir(&sysfs_block_iops, -1);
 	if (strcmp(name, "devices") == 0) return sysfs_dir(&sysfs_devices_iops, -1);
-	if (strcmp(name, "fs")      == 0) return sysfs_dir(&sysfs_fs_iops, -1);
+	if (strcmp(name, "fs")      == 0) return sysfs_mountdir(&sysfs_fs_iops);
 	if (strcmp(name, "bus")     == 0) return sysfs_dir(&sysfs_bus_iops, -1);
 	if (strcmp(name, "dev")     == 0) return sysfs_dir(&sysfs_devroot_iops, -1);
 	if (strcmp(name, "power")   == 0) return power_sysfs_root();
@@ -573,6 +664,7 @@ static vfs_inode_t *sysfs_kernel_lookup(vfs_inode_t *dir, const char *name)
 	if (strcmp(name, "lid") == 0) return sysfs_file(SF_LID, -1);   /* read only: open, closed, unknown */
 	if (strcmp(name, "ranix_thermal") == 0) return thermal_sysfs_file();
 	if (strcmp(name, "ranix_ec") == 0) return casper_ec_sysfs_file();
+	if (strcmp(name, "uevent_seqnum") == 0) return sysfs_file(SF_UEVENT_SEQNUM, -1);
 	for (unsigned i = 0; i < 3; i++)
 		if (strcmp(kernel_files[i].name, name) == 0)
 			return sysfs_file(kernel_files[i].type, -1);
@@ -581,8 +673,9 @@ static vfs_inode_t *sysfs_kernel_lookup(vfs_inode_t *dir, const char *name)
 static int sysfs_kernel_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	(void)dir;
-	if (idx > 5) return -1;
+	if (idx > 6) return -1;
 	out->ino = sys_ino_alloc(); out->next_off = idx + 1;
+	if (idx == 6) { out->mode = S_IFREG | 0444; put_str(out->name, "uevent_seqnum"); out->name[13] = '\0'; return 0; }
 	if (idx == 4) { out->mode = S_IFREG | 0644; put_str(out->name, "keymap"); out->name[6] = '\0'; return 0; }
 	if (idx == 5) { out->mode = S_IFREG | 0644; put_str(out->name, "volume"); out->name[6] = '\0'; return 0; }
 	if (idx == 3) { out->mode = S_IFDIR | 0555; put_str(out->name, "mm"); out->name[2] = '\0'; return 0; }
@@ -837,13 +930,14 @@ static vfs_inode_t *sysfs_class_lookup(vfs_inode_t *dir, const char *name)
 	if (strcmp(name, "power_supply") == 0) return power_supply_sysfs_root();
 	if (strcmp(name, "rtc") == 0) return rtc_sysfs_root();
 	if (strcmp(name, "block") == 0) return sysfs_dir(&sysfs_classblock_iops, -1);
+	if (strcmp(name, "input") == 0) return input_sysfs_root("class/input");
 	return NULL;
 }
 static int sysfs_class_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	(void)dir;
-	const char *names[] = { "net", "drm", "power_supply", "rtc", "block" };
-	if (idx >= 5) return -1;
+	const char *names[] = { "net", "drm", "power_supply", "rtc", "block", "input" };
+	if (idx >= 6) return -1;
 	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
 	put_str(out->name, names[idx]); out->name[strlen(names[idx])] = '\0';
 	return 0;
@@ -870,24 +964,30 @@ static int sysfs_net_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 	return 0;
 }
 
-/* ── /sys/class/net/<dev>: address, mtu, operstate ───────────── */
+/* ── /sys/class/net/<dev>: address, mtu, operstate, ifindex, uevent ── */
 static const struct { const char *name; int type; } netdev_files[] = {
 	{ "address", SF_NET_ADDR }, { "mtu", SF_NET_MTU }, { "operstate", SF_NET_STATE },
+	{ "ifindex", SF_NET_IFINDEX }, { "uevent", SF_NET_UEVENT }, { "subsystem", 0 },
 };
+#define NETDEV_NFILES (sizeof(netdev_files) / sizeof(netdev_files[0]))
 static vfs_inode_t *sysfs_netdev_lookup(vfs_inode_t *dir, const char *name)
 {
 	sysfs_priv_t *pr = dir->priv;
 	int dev = pr ? pr->dev : 0;
-	for (unsigned i = 0; i < 3; i++)
-		if (strcmp(netdev_files[i].name, name) == 0)
+	if (strcmp(name, "subsystem") == 0) return sysfs_sublink(SUBLINK_NET);
+	if (strcmp(name, "uevent") == 0) return sysfs_file_rw(SF_NET_UEVENT, dev);
+	for (unsigned i = 0; i < NETDEV_NFILES; i++)
+		if (netdev_files[i].type && strcmp(netdev_files[i].name, name) == 0)
 			return sysfs_file(netdev_files[i].type, dev);
 	return NULL;
 }
 static int sysfs_netdev_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	(void)dir;
-	if (idx >= 3) return -1;
-	out->ino = sys_ino_alloc(); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
+	if (idx >= NETDEV_NFILES) return -1;
+	int t = netdev_files[idx].type;
+	out->ino = sys_ino_alloc(); out->next_off = idx + 1;
+	out->mode = !t ? S_IFLNK | 0777 : t == SF_NET_UEVENT ? S_IFREG | 0644 : S_IFREG | 0444;
 	put_str(out->name, netdev_files[idx].name);
 	out->name[strlen(netdev_files[idx].name)] = '\0';
 	return 0;
@@ -986,8 +1086,10 @@ static vfs_inode_t *sysfs_blockdev_lookup(vfs_inode_t *dir, const char *name)
 	if (strcmp(name, "id") == 0) return sysfs_file(SF_BLK_ID, d);
 	if (strcmp(name, "dev") == 0 && block_device_get(d) && block_device_get(d)->devno)
 		return sysfs_file(SF_BLK_DEV, d);
-	if (strcmp(name, "uevent") == 0 && block_device_get(d)) return sysfs_file(SF_BLK_UEVENT, d);
 	block_device_t *self = block_device_get(d);
+	if (strcmp(name, "uevent") == 0 && self) return sysfs_file_rw(SF_BLK_UEVENT, d);
+	if (strcmp(name, "subsystem") == 0 && self)
+		return sysfs_sublink(self->parent ? SUBLINK_BLOCK_PART : SUBLINK_BLOCK_DISK);
 	if (self && self->parent && strcmp(name, "partition") == 0) return sysfs_file(SF_BLK_PARTNO, d);
 	if (self && self->parent && strcmp(name, "start") == 0) return sysfs_file(SF_BLK_START, d);
 	if (self && !self->parent) {   /* a disk's partitions */
@@ -1004,8 +1106,8 @@ static vfs_inode_t *sysfs_blockdev_lookup(vfs_inode_t *dir, const char *name)
 	return NULL;
 }
 /* what a listing shows, Linux's names first; ro_denied and id are Ranix's own */
-static const char *blockdev_files[] = { "size", "stat", "ro", "dev", "uevent", "loop", "queue", "partition",
-                                        "start", "ro_denied", "id" };
+static const char *blockdev_files[] = { "size", "stat", "ro", "dev", "uevent", "subsystem", "loop", "queue",
+                                        "partition", "start", "ro_denied", "id" };
 #define BLOCKDEV_NFILES (sizeof(blockdev_files) / sizeof(blockdev_files[0]))
 static int sysfs_blockdev_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
@@ -1019,7 +1121,9 @@ static int sysfs_blockdev_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *
 		if (!strcmp(nm, "queue") && !(b && !b->parent)) continue;
 		if ((!strcmp(nm, "partition") || !strcmp(nm, "start")) && !(b && b->parent)) continue;
 		out->ino = sys_ino_alloc();
-		out->mode = strcmp(nm, "loop") && strcmp(nm, "queue") ? S_IFREG | 0444 : S_IFDIR | 0555;
+		out->mode = !strcmp(nm, "loop") || !strcmp(nm, "queue") ? S_IFDIR | 0555
+		          : !strcmp(nm, "subsystem") ? S_IFLNK | 0777
+		          : !strcmp(nm, "uevent") ? S_IFREG | 0644 : S_IFREG | 0444;
 		out->next_off = idx + 1;
 		put_str(out->name, nm); out->name[strlen(nm)] = '\0';
 		return 0;
@@ -1104,6 +1208,32 @@ static int sysfs_devlink_readlink(vfs_inode_t *in, char *buf, size_t sz)
 	return 0;
 }
 
+/* A device directory's "subsystem" link: udev and libudev take the
+ * subsystem from the last part of its target */
+static const char *const sublink_target[] = {
+	"../../class/block",      /* /sys/block/DISK */
+	"../../../class/block",   /* /sys/block/DISK/PART */
+	"../../net",              /* /sys/class/net/DEV */
+};
+static int sysfs_sublink_readlink(vfs_inode_t *in, char *buf, size_t sz)
+{
+	sysfs_priv_t *pr = in->priv;
+	if (!pr || pr->type < 0 || pr->type > SUBLINK_NET) return -ENOENT;
+	size_t m = strlen(sublink_target[pr->type]);
+	if (m >= sz) return -ENAMETOOLONG;
+	memcpy(buf, sublink_target[pr->type], m + 1);
+	return 0;
+}
+static vfs_inode_t *sysfs_sublink(int which)
+{
+	vfs_inode_t *in = sysfs_file(which, -1);
+	if (!in) return NULL;
+	in->mode = S_IFLNK | 0777;
+	in->iops = &sysfs_sublink_iops;
+	in->fops = NULL;
+	return in;
+}
+
 static vfs_inode_t *sysfs_blocklink(int i)
 {
 	vfs_inode_t *in = sysfs_file(0, i);
@@ -1140,14 +1270,16 @@ static vfs_inode_t *sysfs_devices_lookup(vfs_inode_t *dir, const char *name)
 {
 	(void)dir;
 	if (strcmp(name, "system") == 0) return sysfs_dir(&sysfs_system_iops, -1);
+	if (strcmp(name, "virtual") == 0) return input_sysfs_root("devices/virtual");
 	return NULL;
 }
 static int sysfs_devices_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	(void)dir;
-	if (idx != 0) return -1;
-	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = 1;
-	put_str(out->name, "system"); out->name[6] = '\0';
+	static const char *const names[] = { "system", "virtual" };
+	if (idx >= 2) return -1;
+	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+	put_str(out->name, names[idx]); out->name[strlen(names[idx])] = '\0';
 	return 0;
 }
 static vfs_inode_t *sysfs_system_lookup(vfs_inode_t *dir, const char *name)
@@ -1219,6 +1351,7 @@ static vfs_iops_t sysfs_blockdev_iops = { .lookup = sysfs_blockdev_lookup, .read
 static vfs_iops_t sysfs_devroot_iops  = { .lookup = sysfs_devroot_lookup,  .readdir = sysfs_devroot_readdir  };
 static vfs_iops_t sysfs_devblock_iops = { .lookup = sysfs_devblock_lookup, .readdir = sysfs_devblock_readdir };
 static vfs_iops_t sysfs_devlink_iops  = { .readlink = sysfs_devlink_readlink };
+static vfs_iops_t sysfs_sublink_iops  = { .readlink = sysfs_sublink_readlink };
 static vfs_iops_t sysfs_classblock_iops = { .lookup = sysfs_classblock_lookup, .readdir = sysfs_classblock_readdir };
 static vfs_iops_t sysfs_devices_iops  = { .lookup = sysfs_devices_lookup,  .readdir = sysfs_devices_readdir  };
 static vfs_iops_t sysfs_system_iops   = { .lookup = sysfs_system_lookup,   .readdir = sysfs_system_readdir   };
@@ -1250,7 +1383,7 @@ int sysfs_mount(vfs_mount_t *mnt, void *data)
 	root->refcount = 1;
 	root->iops     = &sysfs_root_iops;
 	root->fops     = &sysfs_dir_fops;
-	root->no_cache = 1;
+	root->no_cache = 0;   /* top-level names are fixed: see sysfs_mountdir */
 
 	vfs_dentry_t *rd = vfs_dentry_create(NULL, "/", root);
 	if (!rd) { kfree(root); return -1; }

@@ -10,6 +10,7 @@
 #include <kernel/hal.h>
 #include <asm/cpu.h>
 #include <kernel/init.h>
+#include <kernel/errno.h>
 
 
 #define FBIOGET_VSCREENINFO 0x4600
@@ -109,7 +110,54 @@ static int fbdev_ioctl(vfs_file_t *file, uint32_t cmd, uint64_t arg)
 	return -25;
 }
 
+/* read(), write() and lseek() of the pixels, as Linux's fb_read/fb_write:
+ * fbDOOM, `cat shot > /dev/fb0` and fbcat use them instead of mmap. A write
+ * that starts past the end is EFBIG, one that runs over it is cut there
+ * and, when nothing more fits, ENOSPC. */
+static ssize_t fbdev_read(vfs_file_t *file, void *buf, size_t len)
+{
+	uint64_t total = global_fb.fb_size, p = (uint64_t)file->pos;
+	if (!global_fb.fb || p >= total) return 0;
+	if (len > total - p) len = (size_t)(total - p);
+	if (copy_fop_to_user(buf, (uint8_t *)global_fb.fb + p, len)) return -EFAULT;
+	file->pos += (off_t)len;
+	return (ssize_t)len;
+}
+
+static ssize_t fbdev_write(vfs_file_t *file, const void *buf, size_t len)
+{
+	uint64_t total = global_fb.fb_size, p = (uint64_t)file->pos;
+	int err = 0;
+	if (!global_fb.fb) return -ENODEV;
+	if (p > total) return -EFBIG;
+	if (len > total) { err = -EFBIG; len = (size_t)total; }
+	if (len + p > total) {
+		if (!err) err = -ENOSPC;
+		len = (size_t)(total - p);
+	}
+	if (len && copy_fop_from_user((uint8_t *)global_fb.fb + p, buf, len)) return -EFAULT;
+	file->pos += (off_t)len;
+	return len ? (ssize_t)len : err;
+}
+
+static off_t fbdev_seek(vfs_file_t *file, off_t off, int whence)
+{
+	off_t np;
+	switch (whence) {   /* default_llseek: the node's size is 0 */
+	case 0: np = off; break;
+	case 1: np = file->pos + off; break;
+	case 2: np = off; break;
+	default: return -EINVAL;
+	}
+	if (np < 0) return -EINVAL;
+	file->pos = np;
+	return np;
+}
+
 static vfs_fops_t fbdev_fops = {
+	.read  = fbdev_read,
+	.write = fbdev_write,
+	.seek  = fbdev_seek,
 	.mmap  = fbdev_mmap,
 	/* Device memory, not ours to refcount or free: shared across fork, and
 	 * never handed to the page allocator when a mapping goes away. */

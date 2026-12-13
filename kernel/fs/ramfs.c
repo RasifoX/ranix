@@ -296,6 +296,8 @@ static int ramfs_readdir_locked(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *ou
 static int ramfs_rename_locked(vfs_inode_t *old_dir, const char *old_name,
                         vfs_inode_t *new_dir, const char *new_name)
 {
+	/* both ends ramfs directories: devfs keeps its root's own names apart */
+	if (old_dir->iops != &ramfs_iops || new_dir->iops != &ramfs_iops) return -EXDEV;
 	ramfs_dir_t *od = old_dir->priv;
 	ramfs_dir_t *nd = new_dir->priv;
 	if (!od || !nd) return -ENOENT;
@@ -412,6 +414,7 @@ DIR_LOCKED(ramfs_readdir, (vfs_inode_t *d, uint32_t i, vfs_dirent_t *o), (d, i, 
  * moving one link from parent to parent (the parent counts its subdirs). */
 static int ramfs_rename2_locked(vfs_inode_t *od, const char *on, vfs_inode_t *nd, const char *nn, unsigned flags)
 {
+	if (od->iops != &ramfs_iops || nd->iops != &ramfs_iops) return -EXDEV;
 	ramfs_dir_t *a = od->priv, *b = nd->priv;
 	if (!a || !b) return -ENOENT;
 	ramfs_entry_t *e1 = NULL, *e2 = NULL;
@@ -507,6 +510,26 @@ int ramfs_mount(vfs_mount_t *mnt, void *data)
 void ramfs_register(void)
 {
 	vfs_register_fs("ramfs", ramfs_mount);
+}
+
+/* ── a directory with no mount of its own ────────────────── */
+
+/* An empty root-owned directory with ramfs's operations, for a filesystem that
+ * keeps the names userspace makes in it (devfs: /dev/disk, /dev/block, ...) */
+vfs_inode_t *ramfs_dir_new(void)
+{
+	vfs_inode_t *in = ramfs_inode_alloc(NULL, S_IFDIR | 0755);
+	if (!in) return NULL;
+	ramfs_dir_t *rd = kmalloc(sizeof(*rd));
+	if (!rd) { kfree(in); return NULL; }
+	memset(rd, 0, sizeof(*rd));
+	in->uid  = 0;
+	in->gid  = 0;
+	in->nlink = 2;
+	in->priv = rd;
+	in->iops = &ramfs_iops;
+	in->fops = &ramfs_dir_fops;
+	return in;
 }
 
 /* ── anonymous file for memfd_create ─────────────────────── */

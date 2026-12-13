@@ -16,7 +16,7 @@ B = "build/exfatread"
 QEMU = shlex.split(os.environ.get("QEMU_CMD", "qemu-system-x86_64 -enable-kvm -cpu host"))
 PIECES = 256            # 1 MB per file, 4 KB clusters
 GUEST = r'''#!/bin/bash
-for d in /dev/vblk0 /dev/vda /dev/vdb /dev/sda /dev/sdb; do [ -b $d ] && mount -t exfat $d /mnt 2>/dev/null && break; done
+for d in /dev/vda /dev/vdb /dev/sda /dev/sdb; do [ -b $d ] && mount -t exfat $d /mnt 2>/dev/null && break; done
 grep -q " /mnt " /proc/mounts || { echo "EXREAD mount yok: $(ls /dev | tr '\n' ' ')"; echo EXREAD-END; exit; }
 echo "EXREAD liste $(ls /mnt | tr '\n' ' ')"
 reads() { n=0; for b in /sys/block/*/stat; do n=$((n + $(cut -d' ' -f1 $b))); done; echo $n; }

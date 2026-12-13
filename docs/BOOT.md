@@ -1,0 +1,82 @@
+# Booting Ranix: the first program and the root file system
+
+Ranix follows Linux's boot protocol (Linux `init/main.c`, `init/do_mounts.c`),
+so a distribution's GRUB entry and initramfs work unchanged. The code is
+`start_init` in `kernel/main.c` and `kernel/rootfs.c`.
+
+## Order
+
+1. **Initramfs `/init`.** When the initramfs (the multiboot2 module) has
+   `rdinit=` (default `/init`), it runs as PID 1 and owns everything after:
+   finding the real root, `switch_root`. `root=` is not touched by the kernel.
+   If it exists but cannot run: `Failed to execute /init (error N)`, and the
+   kernel goes on below.
+2. **`root=`.** Without `/init` (or without an initramfs), `root=` names a
+   disk; it is mounted on `/` and init comes from it.
+3. **`init=`.** Runs from the root; if it cannot: a stop,
+   `Requested init X failed (error N).`
+4. **Defaults:** `/sbin/init`, `/etc/init`, `/bin/init`, `/bin/sh`, the first
+   that runs. None: `No working init found.`
+
+An init that starts with `#!` runs through its interpreter, as execve does.
+
+## root= and its companions
+
+| Parameter | Meaning |
+|---|---|
+| `root=/dev/vda1`, `/dev/sda2`, `/dev/nvme0n1p2`, `/dev/mmcblk0p2` | Linux's device names |
+| `root=/dev/vblk0p0` | Ranix's own names work as well |
+| `root=UUID=...`, `root=LABEL=...` | the file system's UUID or label (ext2/3/4, vfat, exfat UUID, ntfs UUID, iso9660) |
+| `root=PARTUUID=...`, `root=PARTLABEL=...` | GPT partition GUID or name; MBR `SSSSSSSS-PP` |
+| `root=8:1`, `root=0801` | device number |
+| `rootfstype=ext4[,vfat]` | types to try; else the one found on the device |
+| `rootflags=noatime,...` | generic mount options (`nosuid`, `nodev`, `noexec`, atime ones); others are ignored with a warning |
+| `ro` (default) / `rw` | how `/` is mounted; the later one wins |
+| `rootwait`, `rootwait=N` | poll until the device appears (for ever, or N seconds) |
+| `rootdelay=N` | wait N seconds first |
+
+Linux names map as Linux probes: virtio disks `vda`, `vdb`...; SATA, IDE and
+USB disks `sda`, `sdb`... in the order Ranix found them; NVMe keeps
+`nvme0n1`; the Pi's SD card is `mmcblk0`. A partition is the disk's name plus
+its number (`p` between when the name ends in a digit).
+
+After the mount the kernel prints `VFS: Mounted root (ext4 filesystem)
+readonly on device 8:1.`, mounts devtmpfs on the new root's `/dev` (the root
+needs an empty `/dev` directory, else init has no console), and runs init.
+`/proc`, `/sys` and the rest are init's to mount, as on Linux. The disk is not
+also automounted on `/mnt` when `root=` is given.
+
+A device that is not found, or a file system that cannot be mounted, stops
+the boot with Linux's words and the list of devices to choose from:
+
+    VFS: Cannot open root device "vdz" or unknown-block(0,0): error -6
+    Please append a correct "root=" boot option; here are the available partitions:
+    0800      32768 vda (vblk0) ext4 UUID=5b0e3c1a-...
+    Kernel panic: VFS: Unable to mount root fs on unknown-block(0,0)
+
+## Write protection
+
+Every disk starts read-only unless `ranix.disk.rw` names it (by serial, GPT
+disk GUID or partition UUID). The device `root=` names is the system disk,
+and the command line that names it is the owner's decision as `ranix.disk.rw`
+is, so **the root device takes writes** (`block: X writable as the root
+device`). Only that device: the rest of its disk keeps its protection, so a
+second OS beside it stays untouched.
+
+With `ro` (the default) the file system is opened writable underneath and the
+mount is marked read-only; `mount -o remount,rw /`, what every distribution's
+boot does, then makes it writable. A journal left by a crash is replayed at
+boot, as Linux does for a read-only root on a writable disk.
+
+Known limit: Ranix's ext4 has the log armed while `/` is still read-only, so
+an `fsck` of the live root at boot (fstab pass 1) sees a file system in use.
+Give `/` pass 0 in `/etc/fstab` until the driver can switch between read-only
+and read-write.
+
+## Testing
+
+`make rootboottest` (`tests/rootboot.sh`, x86_64, several short QEMU boots):
+an ext4 disk by name, UUID, PARTUUID and LABEL, ro then remount rw, rw, an
+initramfs `/init` that goes first, and a wrong `root=` stopping the boot.
+`make hostpowertest` includes `tests/host_rootspec.c` (the `root=` parser,
+Linux names, file system UUIDs and labels against mkfs images).

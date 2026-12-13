@@ -1065,6 +1065,7 @@ static long sys_pivot_root(const char *new_root, const char *put_old)
 	 * the new root without global mount-tree surgery (initramfs→disk switch). */
 	if (!vfs_root_get(dn)) { ret = -2; goto pr_out; }   /* removed meanwhile */
 	vfs_dentry_t *old_root = p->fs->root;
+	vfs_pivot_paths(old_root, dn, knew, kold);
 	p->fs->root = dn;
 	vfs_root_put(old_root);
 	ret = fs_set_cwd(p->fs, "/");

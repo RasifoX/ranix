@@ -2172,3 +2172,143 @@ static __attribute__((unused)) long sys_ipc(unsigned int call, long first, unsig
     }
 }
 
+
+/* ── mqueue: the file system the queues are named in, as Linux's ────────────
+ * Mounted at /dev/mqueue (systemd does it at boot and checks the mount took).
+ * Its root lists the caller's IPC namespace's named queues; reading one gives
+ * Linux's line "QSIZE:%-10lu NOTIFY:%-5d SIGNO:%-5d NOTIFY_PID:%-6d", and
+ * removing one is mq_unlink. "mqueue" mounts used to succeed with nothing
+ * mounted, and systemd failed dev-mqueue.mount on the missing table entry. */
+static vfs_iops_t mqfs_dir_iops;
+static vfs_fops_t mqfs_dir_fops = { 0 };
+static vfs_fops_t mqfs_file_fops;
+static uint64_t   mqfs_ino_next = 0x7a000;
+
+static int mqfs_pad(char *o, const char *key, long v, int width)
+{
+    int n = 0;
+    while (*key) o[n++] = *key++;
+    char t[24]; int k = 0, neg = v < 0;
+    unsigned long u = neg ? (unsigned long)-v : (unsigned long)v;
+    do { t[k++] = (char)('0' + u % 10); u /= 10; } while (u);
+    int len = k + neg;
+    if (neg) o[n++] = '-';
+    while (k) o[n++] = t[--k];
+    while (len++ < width) o[n++] = ' ';
+    return n;
+}
+
+static vfs_inode_t *mqfs_inode(int dir, mq_t *mq)
+{
+    vfs_inode_t *in = kmalloc(sizeof(*in));
+    if (!in) return NULL;
+    memset(in, 0, sizeof(*in));
+    in->ino      = __atomic_add_fetch(&mqfs_ino_next, 1, __ATOMIC_RELAXED);
+    in->refcount = 1;
+    if (dir) {
+        in->mode = S_IFDIR | 01777;
+        in->nlink = 2;
+        in->iops = &mqfs_dir_iops;
+        in->fops = &mqfs_dir_fops;
+        in->no_cache = 1;   /* the queues come and go with mq_open and mq_unlink */
+    } else {
+        in->mode = S_IFREG | (mode_t)(mq->mode & 0777);
+        in->nlink = 1;
+        in->uid = mq->uid;
+        in->gid = mq->gid;
+        in->size = 80;
+        in->fops = &mqfs_file_fops;
+        in->priv = mq;          /* a slot of mq_table: the inode borrows it */
+        in->priv_static = 1;
+    }
+    return in;
+}
+
+static vfs_inode_t *mqfs_lookup(vfs_inode_t *dir, const char *name)
+{
+    (void)dir;
+    uint64_t f = spin_lock_irq(&mq_lock);
+    mq_t *mq = mq_lookup_locked(current_ipc(), name);
+    spin_unlock_irq(&mq_lock, f);
+    return mq ? mqfs_inode(0, mq) : NULL;
+}
+
+static int mqfs_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+    (void)dir;
+    ipc_namespace_t *ns = current_ipc();
+    uint64_t f = spin_lock_irq(&mq_lock);
+    for (uint32_t i = idx; i < MQ_MAX; i++) {
+        mq_t *q = &mq_table[i];
+        if (!q->valid || q->ipc_ns != ns) continue;
+        size_t l = strlen(q->name);
+        memcpy(out->name, q->name, l + 1);
+        out->ino = 0x7a000 + i;
+        out->mode = S_IFREG | (mode_t)(q->mode & 0777);
+        out->next_off = i + 1;
+        spin_unlock_irq(&mq_lock, f);
+        return 0;
+    }
+    spin_unlock_irq(&mq_lock, f);
+    return -1;
+}
+
+static int mqfs_unlink(vfs_inode_t *dir, const char *name)
+{
+    (void)dir;
+    mq_msg_t *freeq = NULL;
+    int r = 0;
+    uint64_t f = spin_lock_irq(&mq_lock);
+    mq_t *mq = mq_lookup_locked(current_ipc(), name);
+    if (!mq) r = -ENOENT;
+    else if (!ipc_owner(mq->uid, mq->uid)) r = -EACCES;
+    else { mq->valid = 0; mq_release_locked(mq, &freeq); }
+    spin_unlock_irq(&mq_lock, f);
+    mq_free_list(freeq);
+    return r;
+}
+
+static ssize_t mqfs_file_read(vfs_file_t *fl, void *buf, size_t len)
+{
+    mq_t *mq = fl->inode ? fl->inode->priv : NULL;
+    if (!mq) return -EIO;
+    char tmp[96];
+    uint64_t f = spin_lock_irq(&mq_lock);
+    if (!mq->valid) { spin_unlock_irq(&mq_lock, f); return -ENOENT; }   /* unlinked since the lookup */
+    long qsize = 0;
+    for (mq_msg_t *m = mq->msgs; m; m = m->next) qsize += (long)m->len;
+    int how = mq->notify_owner ? mq->notify_how : 0;
+    int sig = mq->notify_owner && mq->notify_how == 0 ? mq->notify_sig : 0;
+    long owner = mq->notify_owner;
+    spin_unlock_irq(&mq_lock, f);
+    int n = mqfs_pad(tmp, "QSIZE:", qsize, 10);
+    tmp[n++] = ' '; n += mqfs_pad(tmp + n, "NOTIFY:", how, 5);
+    tmp[n++] = ' '; n += mqfs_pad(tmp + n, "SIGNO:", sig, 5);
+    tmp[n++] = ' '; n += mqfs_pad(tmp + n, "NOTIFY_PID:", owner, 6);
+    tmp[n++] = '\n';
+    if (fl->pos >= (off_t)n) return 0;
+    size_t avail = (size_t)n - (size_t)fl->pos;
+    if (len > avail) len = avail;
+    if (copy_fop_to_user(buf, tmp + fl->pos, len) != 0) return -EFAULT;
+    fl->pos += (off_t)len;
+    return (ssize_t)len;
+}
+
+static vfs_iops_t mqfs_dir_iops  = { .lookup = mqfs_lookup, .readdir = mqfs_readdir, .unlink = mqfs_unlink };
+static vfs_fops_t mqfs_file_fops = { .read = mqfs_file_read };
+
+static int mqfs_mount(vfs_mount_t *mnt, void *data)
+{
+    (void)data;
+    vfs_inode_t *root = mqfs_inode(1, NULL);
+    if (!root) return -1;
+    vfs_dentry_t *rd = vfs_dentry_create(NULL, "/", root);
+    if (!rd) { kfree(root); return -1; }
+    mnt->root = rd;
+    return 0;
+}
+
+void mqueue_fs_register(void)
+{
+    vfs_register_fs("mqueue", mqfs_mount);
+}

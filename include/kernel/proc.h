@@ -245,7 +245,7 @@ typedef struct process {
 	uint64_t        cap_inheritable;
 	uint64_t        cap_ambient;     /* PR_CAP_AMBIENT: kept across a non-setuid exec; always within permitted & inheritable */
 	uint64_t        cap_bset_dropped; /* the bounding set, inverted (PR_CAPBSET_DROP): 0 = all, so a zeroed task has the full set */
-	uint8_t         keepcaps;        /* PR_SET_KEEPCAPS: a setuid away from root keeps the permitted set; cleared by exec */
+	uint32_t        securebits;      /* SECBIT_* (PR_SET_SECUREBITS); KEEP_CAPS is PR_SET_KEEPCAPS, cleared by exec */
 	uint8_t         child_subreaper; /* PR_SET_CHILD_SUBREAPER (set on the group leader): adopts orphaned descendants; not inherited, kept across exec */
 	int             exit_code;
 	int             killed_by_sig; /* non-zero if exited due to signal */
@@ -503,6 +503,7 @@ static inline unsigned proc_coredump_filter(const struct process *p) { return (u
 #define EXIT_SIG_NONE  0xff
 /* CLONE_PIDFD: an fd made before the child exists, bound to it after */
 int  pidfd_reserve(unsigned int flags);
+int  pidfd_fdinfo(vfs_file_t *f, char *buf, size_t sz);   /* fdinfo Pid:/NSpid: lines; 0 if not a pidfd */
 void pidfd_bind(int fd, pid_t pid);    /* pid as the caller numbers it */
 void pidfd_unreserve(int fd);
 int  sig_info_take_locked(process_t *t, int sig, sigqueue_t *si);  /* a standard signal's sender record */

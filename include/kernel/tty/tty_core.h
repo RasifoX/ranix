@@ -20,5 +20,11 @@ void tty_input_char(char c);
 int  tty_rx_begin(uint64_t *flags);
 void tty_rx_end(uint64_t flags);
 void tty_input_str(const char *s);
+void tty_input_raw(uint8_t b);   /* a K_RAW/K_MEDIUMRAW byte: no evdev echo */
+void tty_flush_input(void);
+void *tty_console_obj(void);     /* the console's tty, as process->ctty holds it */
+/* KD*, VT_* and TIOCLINUX on the console (vt_ioctl.c): 1 when cmd is one */
+int  vt_ioctl(uint32_t cmd, uint64_t arg, int *ret);
+void vt_task_gone(pid_t pid);
 
 #endif

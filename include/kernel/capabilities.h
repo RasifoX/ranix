@@ -71,4 +71,17 @@ typedef struct {
 
 #define _LINUX_CAPABILITY_VERSION_3 0x20080522
 
+/* securebits (Linux include/uapi/linux/securebits.h): each flag with its lock
+ * bit one above it */
+#define SECBIT_NOROOT                 (1u << 0)   /* root's exec gains no capabilities */
+#define SECBIT_NOROOT_LOCKED          (1u << 1)
+#define SECBIT_NO_SETUID_FIXUP        (1u << 2)   /* uid changes leave the capability sets alone */
+#define SECBIT_NO_SETUID_FIXUP_LOCKED (1u << 3)
+#define SECBIT_KEEP_CAPS              (1u << 4)   /* PR_SET_KEEPCAPS; cleared by exec */
+#define SECBIT_KEEP_CAPS_LOCKED       (1u << 5)
+#define SECBIT_NO_CAP_AMBIENT_RAISE   (1u << 6)   /* PR_CAP_AMBIENT_RAISE is EPERM */
+#define SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED (1u << 7)
+#define SECURE_ALL_BITS  (SECBIT_NOROOT | SECBIT_NO_SETUID_FIXUP | SECBIT_KEEP_CAPS | SECBIT_NO_CAP_AMBIENT_RAISE)
+#define SECURE_ALL_LOCKS (SECURE_ALL_BITS << 1)
+
 #endif

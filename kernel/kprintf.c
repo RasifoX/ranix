@@ -114,6 +114,24 @@ long kprintf_read_line(uint64_t *pos, char *dst, size_t max)
     return rc;
 }
 
+/* What a /dev/kmsg reader at *pos may read now, for poll: 1 when a whole
+ * line follows, 2 when the ring has overwritten pos (the next read is EPIPE),
+ * 0 when nothing does yet. */
+int kprintf_line_ready(uint64_t pos)
+{
+    uint64_t flags = spin_lock_irq(&kprintf_lock);
+    int r = 0;
+    if (pos && pos < log_total - log_len) {
+        r = 2;
+    } else {
+        if (pos < log_total - log_len) pos = log_total - log_len;
+        for (uint64_t p = pos; p < log_total; p++)
+            if (log_buf[p % LOG_BUF_SIZE] == '\n') { r = 1; break; }
+    }
+    spin_unlock_irq(&kprintf_lock, flags);
+    return r;
+}
+
 static int console_level = KLOG_INFO;
 static int line_level    = KLOG_INFO;   /* of the line being written */
 static int console_on    = 1;           /* that line goes to the console too */

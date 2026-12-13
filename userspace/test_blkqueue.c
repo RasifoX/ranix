@@ -96,7 +96,9 @@ int main(void)
 		check("dio_mem_align is dma_alignment + 1", s.dio_mem_align == 512);
 		int zero = 1;
 		for (unsigned i = 0; i < sizeof(s.spare); i++) if (s.spare[i]) zero = 0;
-		check("statx writes its whole struct (tail zero)", zero && s.mnt_id == 0);
+		check("statx writes its whole struct (tail zero)", zero);
+		/* the mount ID is answered, as Linux 5.8 on: STATX_MNT_ID (0x1000) with it */
+		check("stx_mnt_id with STATX_MNT_ID", (s.mask & 0x1000) ? s.mnt_id != 0 : s.mnt_id == 0);
 		/* a partition of it: no queue */
 		snprintf(q, sizeof(q), "/sys/block/%s", e->d_name);
 		DIR *pd = opendir(q);

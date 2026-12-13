@@ -11,7 +11,11 @@ arch="$2"
 # (export-subst fills it in); a tree from neither says unknown. "+" marks
 # uncommitted changes, which only git can tell.
 here=$(dirname "$0")
-if git rev-parse --short HEAD >/dev/null 2>&1; then
+# a release built from a tree with neither names its commit in RANIX_GITREV
+if [ -n "${RANIX_GITREV:-}" ]; then
+	git=$RANIX_GITREV
+	dirty=
+elif git rev-parse --short HEAD >/dev/null 2>&1; then
 	git=$(git rev-parse --short HEAD)
 	dirty=$(git diff --quiet 2>/dev/null || echo +)
 else

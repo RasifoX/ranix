@@ -5,9 +5,10 @@
 /*
  * USB keyboards and mice (HID boot and report protocol), joysticks and gamepads
  * (HID report protocol, and Xbox 360 style XInput pads), fed from interrupt
- * endpoints that stay queued all the time. Keyboards and mice feed the system's
- * input (event0, mice); a joystick or gamepad gets its own /dev/input/eventN and
- * jsN (drivers/input/input_dev.c), its reports read by drivers/input/hidjoy.c.
+ * endpoints that stay queued all the time. Each gets its own /dev/input/eventN
+ * (drivers/input/input_dev.c), named as Linux's HID driver names it; keyboards
+ * and mice also feed the console, event0 and /dev/input/mice (ps2.c), and a
+ * joystick or gamepad also gets jsN, its reports read by drivers/input/hidjoy.c.
  *
  * Part of the xHCI driver: compiled inside drivers/usb/xhci.c (a textual include,
  * like kernel/sys/syscall_*.c), so it shares that file's static types and state
@@ -20,7 +21,7 @@
 /* boot keyboard reports: drivers/usb/hid_kbd.c, shared with UHCI */
 static void kbd_report(hid_ep_t *h, const uint8_t *r)
 {
-	hid_kbd_report(h->prev, r);
+	hid_kbd_report(h->idev, h->prev, r);
 }
 
 static int32_t get_bits(const uint8_t *r, uint32_t len, uint32_t off, uint32_t size)
@@ -32,6 +33,30 @@ static int32_t get_bits(const uint8_t *r, uint32_t len, uint32_t off, uint32_t s
 	}
 	if (size && size < 32 && (v >> (size - 1) & 1)) v |= ~0u << size;
 	return (int32_t)v;
+}
+
+/* A tablet's report as Linux's hid-input passes it: ABS_X and ABS_Y as the
+ * report holds them, the buttons, the wheel. The console's pointer and
+ * /dev/input/mice do not follow it (Linux's mousedev would scale it to the
+ * screen; Ranix's desk reads relative motion). */
+static int32_t field(const uint8_t *r, uint32_t len, uint32_t off, uint32_t size, int32_t min)
+{
+	int32_t v = get_bits(r, len, off, size);
+	if (min >= 0 && size && size < 32) v &= (int32_t)((1u << size) - 1);   /* unsigned */
+	return v;
+}
+
+static void tablet_report(hid_ep_t *h, const uint8_t *r, uint32_t len, int b)
+{
+	mouse_map_t *m = &h->map;
+	struct input_dev *d = h->idev;
+	input_dev_report(d, EV_KEY, INPUT_BTN_LEFT, b & 1);
+	input_dev_report(d, EV_KEY, INPUT_BTN_RIGHT, b >> 1 & 1);
+	input_dev_report(d, EV_KEY, INPUT_BTN_MIDDLE, b >> 2 & 1);
+	input_dev_report(d, EV_ABS, 0, field(r, len, m->x, m->xs, m->xmin));
+	input_dev_report(d, EV_ABS, 1, field(r, len, m->y, m->ys, m->ymin));
+	if (m->ws) input_dev_report(d, INPUT_EV_REL, INPUT_REL_WHEEL, get_bits(r, len, m->w, m->ws));
+	input_dev_sync(d);
 }
 
 static void mouse_report(hid_ep_t *h, const uint8_t *r, uint32_t len)
@@ -60,10 +85,15 @@ static void mouse_report(hid_ep_t *h, const uint8_t *r, uint32_t len)
 	int b = 0;
 	for (int i = 0; i < m->nbtn && i < 3; i++)
 		b |= (get_bits(r, len, m->btn + (uint32_t)i, 1) & 1) << i;
+	if (m->abs) {                /* a tablet: its own eventN only */
+		h->buttons = (uint8_t)b;
+		tablet_report(h, r, len, b);
+		return;
+	}
 	int dx = get_bits(r, len, m->x, m->xs), dy = get_bits(r, len, m->y, m->ys);
 	int w = m->ws ? get_bits(r, len, m->w, m->ws) : 0;
 	h->buttons = (uint8_t)b;
-	input_usb_mouse(dx, -dy, w, b);
+	input_usb_mouse(h->idev, dx, -dy, w, b);
 }
 
 static const char *hid_kind_name(int kind)
@@ -91,6 +121,51 @@ static void usb_string(usb_dev_t *d, uint8_t index, char *out, uint32_t max)
 	out[o] = 0;
 }
 
+/* Linux's HID name: the maker's string and the product's, or the one there is */
+static void hid_name(usb_dev_t *d, char *out, uint32_t max, const char *none)
+{
+	char m[64], p[64];
+	usb_string(d, d->imanufacturer, m, sizeof m);
+	usb_string(d, d->iproduct, p, sizeof p);
+	uint32_t n = 0;
+	for (const char *s = m; *s && n + 1 < max; s++) out[n++] = *s;
+	if (m[0] && p[0] && n + 1 < max) out[n++] = ' ';
+	for (const char *s = p; *s && n + 1 < max; s++) out[n++] = *s;
+	if (!n) for (const char *s = none; *s && n + 1 < max; s++) out[n++] = *s;
+	out[n] = 0;
+}
+
+/* A keyboard's or a mouse's evdev node (h->map known for a mouse) */
+static void kbd_mouse_node(usb_dev_t *d, hid_ep_t *h)
+{
+	static input_dev_info_t info;          /* the controller lock is held */
+	memset(&info, 0, sizeof info);
+	hid_name(d, info.name, sizeof info.name, h->kind == HID_KBD ? "USB Keyboard" : "USB Mouse");
+	char *ph = info.phys;                  /* usb-xhci-<port>/input<interface> */
+	const char *pre = "usb-xhci-";
+	while (*pre) *ph++ = *pre++;
+	if (d->port + 1 >= 10) *ph++ = (char)('0' + (d->port + 1) / 10);
+	*ph++ = (char)('0' + (d->port + 1) % 10);
+	pre = "/input";
+	while (*pre) *ph++ = *pre++;
+	*ph++ = (char)('0' + h->iface % 10);
+	*ph = 0;
+	info.bustype = INPUT_BUS_USB;
+	info.vendor = d->vid;
+	info.product = d->pid;
+	info.version = d->bcd;
+	if (h->kind == HID_MOUSE && h->map.abs) {      /* a tablet: hid-input's absolute pointer */
+		for (unsigned k = 0; k < 3 && k < h->map.nbtn; k++) input_dev_setkey(&info, INPUT_BTN_LEFT + k);
+		info.absbits = 3;
+		info.absmin[0] = h->map.xmin; info.absmax[0] = h->map.xmax;
+		info.absmin[1] = h->map.ymin; info.absmax[1] = h->map.ymax;
+		if (h->map.ws) info.relbits = 1u << INPUT_REL_WHEEL;
+		h->idev = input_dev_add(&info);
+		return;
+	}
+	h->idev = h->kind == HID_KBD ? input_kbd_dev_add(&info) : input_mouse_dev_add(&info, h->map.ws != 0);
+}
+
 static void joy_emit(void *ctx, uint16_t type, uint16_t code, int32_t value)
 {
 	input_dev_report(ctx, type, code, value);
@@ -105,8 +180,7 @@ static int joy_node(usb_dev_t *d, hid_ep_t *h)
 	else if (h->kind == HID_GIP) hj_gip_caps(&c);
 	else hj_caps(h->joy, &c);
 	memset(&info, 0, sizeof info);
-	usb_string(d, d->iproduct, info.name, sizeof info.name);
-	if (!info.name[0]) memcpy(info.name, "USB gamepad", 12);
+	hid_name(d, info.name, sizeof info.name, "USB gamepad");
 	info.bustype = 0x03;                   /* BUS_USB */
 	info.vendor = d->vid;
 	info.product = d->pid;
@@ -179,11 +253,18 @@ static void hid_event(usb_dev_t *d, hid_ep_t *h, uint32_t status)
 	hid_queue(d, h);
 }
 
+static int32_t sext(uint32_t v, uint32_t bytes)
+{
+	if (bytes == 1) return (int8_t)v;
+	if (bytes == 2) return (int16_t)v;
+	return (int32_t)v;
+}
+
 /* A mouse's report descriptor: walk the items to where X, Y, the wheel and the buttons
  * sit. Only input fields under a Mouse application collection count. 1 when found. */
 static int mouse_parse(const uint8_t *p, uint32_t n, mouse_map_t *m)
 {
-	uint32_t page = 0, rsize = 0, rcount = 0, id = 0, off[16] = {0};
+	uint32_t page = 0, rsize = 0, rcount = 0, id = 0, off[16] = {0}, lmin_raw = 0, lmax_raw = 0, lmin_sz = 0, lmax_sz = 0;
 	uint32_t usage[8], nu = 0, umin = 0, umax = 0;
 	int depth = 0, mouse_at = -1, have_x = 0;
 	memset(m, 0, sizeof(*m));
@@ -201,6 +282,8 @@ static int mouse_parse(const uint8_t *p, uint32_t n, mouse_map_t *m)
 		uint8_t type = (it >> 2) & 3, tag = it >> 4;
 		if (type == 1) {               /* global */
 			if (tag == 0) page = v;
+			else if (tag == 1) { lmin_raw = v; lmin_sz = sz; }
+			else if (tag == 2) { lmax_raw = v; lmax_sz = sz; }
 			else if (tag == 7) rsize = v;
 			else if (tag == 8) id = v;
 			else if (tag == 9) rcount = v;
@@ -228,14 +311,22 @@ static int mouse_parse(const uint8_t *p, uint32_t n, mouse_map_t *m)
 						m->btn = (uint16_t)base;
 						m->nbtn = (uint8_t)(rcount > 8 ? 8 : rcount);
 						m->id = (uint8_t)id;
-					} else if (page == 1 && rel) {
+					} else if (page == 1) {
+						/* logical minimum and maximum are signed items of their size */
+						int32_t lo = sext(lmin_raw, lmin_sz), hi = sext(lmax_raw, lmax_sz);
+						if (lo >= 0 && lmax_sz && hi < 0) hi = (int32_t)lmax_raw;   /* 0..0xFF written in one byte */
 						for (uint32_t k = 0; k < rcount; k++) {
 							uint32_t u = k < nu ? usage[k] :
 							             (umin && umin + k <= umax ? umin + k : 0);
 							uint32_t at = base + k * rsize;
-							if (u == 0x30) { m->x = (uint16_t)at; m->xs = (uint8_t)rsize; have_x = 1; m->id = (uint8_t)id; }
-							else if (u == 0x31) { m->y = (uint16_t)at; m->ys = (uint8_t)rsize; }
-							else if (u == 0x38) { m->w = (uint16_t)at; m->ws = (uint8_t)rsize; }
+							if (u == 0x38 && rel) { m->w = (uint16_t)at; m->ws = (uint8_t)rsize; continue; }
+							if (u != 0x30 && u != 0x31) continue;
+							if (u == 0x30) {
+								m->x = (uint16_t)at; m->xs = (uint8_t)rsize; have_x = 1; m->id = (uint8_t)id;
+								m->abs = (uint8_t)!rel; m->xmin = lo; m->xmax = hi;
+							} else {
+								m->y = (uint16_t)at; m->ys = (uint8_t)rsize; m->ymin = lo; m->ymax = hi;
+							}
 						}
 					}
 				}
@@ -392,6 +483,7 @@ static int hid_attach(usb_dev_t *d, uint32_t speed)
 			}
 			ctrl_xfer(d, 0x21, 0x0A, 0, src.iface, 0, 0);
 		}
+		if (src.kind == HID_KBD || src.kind == HID_MOUSE) kbd_mouse_node(d, &src);
 		src.buf = d->dma + 2048 + (uint32_t)keep * 512;
 		src.buf_phys = d->dma_phys + 2048 + (uint32_t)keep * 512;
 		src.len = src.mps > 512 ? 512 : src.mps;

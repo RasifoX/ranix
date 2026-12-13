@@ -1,0 +1,29 @@
+#!/bin/sh
+# SPDX-License-Identifier: EUPL-1.2
+# loadkeys [-q] [-d] NAME: switch the console keyboard to the keymap NAME, as
+# kbd's loadkeys does it: every entry through the KDSKBENT ioctl (busybox
+# loadkmap, from the binary maps in /usr/share/keymaps that scripts/mkbmap.c
+# makes from the kernel's own tables).
+#   loadkeys tr    Turkish Q (also: trq, tr_q)
+#   loadkeys us    US (also: -d, en, en-us, defkeymap)
+# Other kbd map names are not shipped in this image: it says so and fails.
+DIR=/usr/share/keymaps
+quiet=
+name=
+for a in "$@"; do
+	case "$a" in
+	-q|--quiet) quiet=1 ;;
+	-d|--default) name=us ;;
+	-h|--help) sed -n '3,9s/^# \{0,1\}//p' "$0"; exit 0 ;;
+	-*) echo "loadkeys: option $a is not supported here" >&2; exit 1 ;;
+	*) name=$a ;;
+	esac
+done
+case "$name" in
+	tr|trq|tr_q|tr.map|trq.map|tr.bmap) map=tr ;;
+	us|en|en-us|en_us|us.map|us.bmap|defkeymap) map=us ;;
+	"") echo "usage: loadkeys [-q] tr|us" >&2; exit 1 ;;
+	*) echo "loadkeys: cannot find keymap \"$name\" (this image has: tr, us)" >&2; exit 1 ;;
+esac
+busybox loadkmap < "$DIR/$map.bmap" || exit 1
+[ -n "$quiet" ] || echo "Loading $DIR/$map.bmap"

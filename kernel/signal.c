@@ -620,8 +620,13 @@ static void job_stop_self(int sig)
 	if (par) task_wake(par);
 	proc_wake_waiters(p->ppid);
 	arch_get_cpu_ctx()->wd_where = "sig:stop";
-	while (p->job_stopped && !(p->sig_pending & SIG_BIT(SIGKILL)))
-		task_sleep_if(p->job_stopped && !(p->sig_pending & SIG_BIT(SIGKILL)));
+	/* A tracer attaching to the stopped task ends the job-control stop: the
+	 * SIGSTOP the attach queues is then taken as a ptrace stop and reported,
+	 * as Linux's ptrace_attach re-traps a stopped task (JOBCTL_TRAP_STOP).
+	 * Asleep here, an attached task never reported a stop and the tracer's
+	 * waitpid waited for ever (attach racing a SIGCONT after a detach). */
+	while (p->job_stopped && !p->tracer && !(p->sig_pending & SIG_BIT(SIGKILL)))
+		task_sleep_if(p->job_stopped && !p->tracer && !(p->sig_pending & SIG_BIT(SIGKILL)));
 	p->job_stopped = 0;
 }
 

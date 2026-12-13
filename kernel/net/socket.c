@@ -114,9 +114,9 @@ void sock_put(socket_t *s)
     if (s->type == SOCK_STREAM) { tcp_sock_free(s); }
     if (s->domain == AF_PACKET) {
         packet_ring_free(s);
-        kfree(s->filter);
         __atomic_fetch_sub(&packet_socks, 1, __ATOMIC_RELAXED);
     }
+    kfree(s->filter);   /* packet and netlink sockets take one */
     kfree(s->udp_cork);
     kfree(s->tcp_hold);
     net_ns_put(s->net_ns);

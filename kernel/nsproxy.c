@@ -13,7 +13,7 @@
 uts_namespace_t init_uts_ns = {
 	.refcount   = 1,
 	.inum       = 0xF0000000UL,
-	.nodename   = "ranix",
+	.nodename   = "(none)",   /* Linux's default; the system's own init names the machine */
 	.domainname = "(none)",
 };
 

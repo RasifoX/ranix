@@ -9,8 +9,10 @@
 #define DRIVERS_USB_HID_KBD_H
 #include <uapi/types.h>
 
-/* r: the new 8-byte boot report; prev: the last one, updated */
-void hid_kbd_report(uint8_t prev[8], const uint8_t *r);
+/* r: the new 8-byte boot report; prev: the last one, updated; d: the
+ * keyboard's evdev device (input_kbd_dev_add), or NULL */
+struct input_dev;
+void hid_kbd_report(struct input_dev *d, uint8_t prev[8], const uint8_t *r);
 /* a held key's next repeat is due (from a tick) */
 int  hid_kbd_repeat_due(void);
 /* send it if due; the host controller's thread calls this */

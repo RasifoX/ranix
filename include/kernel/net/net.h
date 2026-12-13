@@ -48,6 +48,8 @@ typedef struct skb {
     in6_addr_t  src_ip6;    /* IPv6 datagram source */
     uint16_t    src_port;
     uint8_t     looped;     /* came back from this machine (loopback, own address) */
+    int32_t     tstamp_nsec;    /* CLOCK_REALTIME when it was made: arrival for a */
+    int64_t     tstamp_sec;     /* received packet, the send for AF_UNIX (SO_TIMESTAMP) */
     struct skb *next;
     /* SCM_RIGHTS: in-flight passed files (AF_UNIX fd-passing) */
 #define SKB_SCM_MAX CONFIG_SKB_SCM_MAX
@@ -57,6 +59,9 @@ typedef struct skb {
     /* AF_UNIX sender, for SCM_CREDENTIALS when the receiver set SO_PASSCRED */
     int32_t     cred_pid;
     uint32_t    cred_uid, cred_gid;
+    /* AF_NETLINK: the sending port (0: the kernel) and the multicast group it
+     * went to (0: unicast), for recvmsg's sockaddr_nl */
+    uint32_t    nl_portid, nl_group;
     /* AF_UNIX datagram: the sender's bound name, for recvfrom (0: unbound) */
     uint8_t     unix_src_len;
     char        unix_src[108];

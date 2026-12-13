@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/net/socket.h>
 #include <kernel/block.h>
 #include <kernel/pathbuf.h>
 #include <kernel/termios_abi.h>
@@ -536,7 +537,8 @@ static int epoll_close(vfs_file_t *file)
 	return 0;
 }
 
-static vfs_fops_t epoll_fops = { .close = epoll_close, .anon_name = "[eventpoll]" };
+static int epoll_poll(vfs_file_t *f);
+static vfs_fops_t epoll_fops = { .close = epoll_close, .poll = epoll_poll, .anon_name = "[eventpoll]" };
 
 /* Pins the epoll file: epoll_close frees the watch table, and a sibling thread
  * can close epfd during a wait. Release with fput(*held). */
@@ -716,8 +718,10 @@ static int file_poll_bits(vfs_file_t *f)
 }
 
 /* One watch looked at: the events to report (0 for none). ep->lock is not
- * held across the poll fop, which may block or take other locks. */
-static uint32_t epitem_scan(epoll_t *ep, int i, uint64_t *data)
+ * held across the poll fop, which may block or take other locks. With consume
+ * 0 nothing is recorded: the edge state and EPOLLONESHOT stay for the next
+ * epoll_wait (an epoll fd polled from another poll or epoll only peeks). */
+static uint32_t epitem_eval(epoll_t *ep, int i, uint64_t *data, int consume)
 {
 	uint64_t l = spin_lock_irq(&ep->lock);
 	if (i >= ep->n || !ep->items[i].file || !ep->items[i].ev) { spin_unlock_irq(&ep->lock, l); return 0; }
@@ -750,21 +754,43 @@ static uint32_t epitem_scan(epoll_t *ep, int i, uint64_t *data)
 				rep |= ((r & EPOLLIN) && gin != it->seen_in) || ((r & EPOLLOUT) && gout != it->seen_out);
 			else
 				rep |= r && gen != it->seen;
-			it->last_ready = r;
-			if (rep) { it->seen = gen; it->seen_in = gin; it->seen_out = gout; }
+			if (consume) {
+				it->last_ready = r;
+				if (rep) { it->seen = gen; it->seen_in = gin; it->seen_out = gout; }
+			}
 		} else {
 			rep = r != 0;   /* level-trigger: report whenever ready */
-			it->last_ready = 0;
+			if (consume) it->last_ready = 0;
 		}
 		if (rep) {
 			report = r;
 			*data = it->data;
-			if (it->ev & EPOLLONESHOT) it->ev = 0;   /* disarm until re-armed with MOD */
+			if (consume && (it->ev & EPOLLONESHOT)) it->ev = 0;   /* disarm until re-armed with MOD */
 		}
 	}
 	spin_unlock_irq(&ep->lock, l);
 	fput(f);   /* outside ep->lock: a last fput takes it again (epoll_file_release) */
 	return report;
+}
+
+static uint32_t epitem_scan(epoll_t *ep, int i, uint64_t *data) { return epitem_eval(ep, i, data, 1); }
+
+/* An epoll fd is readable when one of its watches has an event to report, as
+ * Linux's ep_eventpoll_poll: an edge-triggered watch already reported counts
+ * no more. Without this it read as always ready, and a loop that watches an
+ * epoll fd (sd-event over libmount's monitor, systemd's PID 1) never slept. */
+static int epoll_poll(vfs_file_t *f)
+{
+	epoll_t *ep = f->inode ? (epoll_t *)f->inode->priv : NULL;
+	if (!ep) return 0;
+	uint64_t l = spin_lock_irq(&ep->lock);
+	int n = ep->n;
+	spin_unlock_irq(&ep->lock, l);
+	for (int i = 0; i < n; i++) {
+		uint64_t d;
+		if (epitem_eval(ep, i, &d, 0)) return 0x0001 | 0x0040;   /* POLLIN | POLLRDNORM */
+	}
+	return 0;
 }
 
 /* Linux's EP_MAX_EVENTS: more than fit in an int's worth of bytes is EINVAL */
@@ -1075,6 +1101,7 @@ static long sys_writev(int fd, const iovec_t *iov, int cnt)
 
 	long total = 0;
 	if (writev_pipe_atomic(fd, iov, cnt, &total)) return total;
+	if (fd_is_socket(fd)) return sock_writev(fd, iov, cnt);   /* one message, not one per piece */
 	for (int i = 0; i < cnt; i++) {
 		iovec_t v;
 		if (copy_from_user(&v, &iov[i], sizeof(v)) != 0) return -EFAULT;

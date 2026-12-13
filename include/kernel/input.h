@@ -36,6 +36,11 @@ void input_sync(void);
 #define SW_LID  0x00
 #define KEY_POWER 116
 void input_report_switch(uint16_t code, int32_t value);   /* EV_SW and a SYN: the lid */
+/* The ACPI power button and the lid, each also a device of its own (eventN,
+ * "Power Button" and "Lid Switch" as on Linux): added by their drivers */
+void input_power_button_add(void);
+void input_power_button(int down);                        /* KEY_POWER on event0 and the button */
+void input_lid_switch_add(int shut);
 void input_inject_ascii(uint8_t c);
 
 /* Where input came from.

@@ -99,9 +99,13 @@ $(DOTCONFIG):
 $(AUTOCONF_H) $(AUTOCONF_MK) &: $(DOTCONFIG) scripts/genconfig.sh
 	@sh scripts/genconfig.sh $(DOTCONFIG) $(AUTOCONF_H) $(AUTOCONF_MK)
 
-# Housekeeping/preset goals must not pull in (and thus regenerate) the config.
+# Housekeeping/preset goals must not pull in (and thus regenerate) the config,
+# nor may a run made only of goals that build nothing (help, install, ...).
+CONFIG_FREE_GOALS = help install headers_install kernelrelease
 ifeq ($(filter clean defconfig tinyconfig,$(MAKECMDGOALS)),)
+ifneq ($(if $(MAKECMDGOALS),$(filter-out $(CONFIG_FREE_GOALS),$(MAKECMDGOALS)),default),)
 -include $(AUTOCONF_MK)
+endif
 endif
 
 INCLUDES = -Iinclude -Idrivers -I. -Iarch/$(ARCH)/include -I$(BUILD_DIR)
@@ -308,6 +312,7 @@ SRCS_KERNEL = $(filter-out kernel/proc.c kernel/signal.c,$(wildcard kernel/*.c))
     $(wildcard drivers/gpu/drm/*.c drivers/gpu/drm/i915/*.c drivers/gpu/drm/virtio/*.c drivers/thermal/*.c drivers/platform/*.c) \
     drivers/input/input_core.c \
     drivers/input/input_dev.c \
+    drivers/input/input_sysfs.c \
     drivers/input/hidjoy.c
 
 SRCS_C   = $(SRCS_KERNEL) $(SRCS_NET) $(SRCS_ARCH) $(SRCS_DRIVERS)
@@ -396,7 +401,7 @@ PY_VER             = 3.12.3
 PY_XY              = 3.12
 PY_SRC_URL         = https://www.python.org/ftp/python/$(PY_VER)/Python-$(PY_VER).tgz
 
-.PHONY: all clean qemu image initramfs bash-static curl python apk-static test persisttest oomboottest dfboottest kcanaryboottest kdeepboottest irqdeepboottest reclaimboottest slowusbboottest kmutexboottest scriptinitboottest oldcpuboottest e1000boottest bootscreentest acpieventstest suspendtest hostpowertest hostnvtest hostwifitest safeboottest flakehunt vdso defconfig tinyconfig
+.PHONY: all clean qemu image initramfs bash-static curl python apk-static test persisttest oomboottest dfboottest kcanaryboottest kdeepboottest irqdeepboottest reclaimboottest slowusbboottest kmutexboottest scriptinitboottest rootboottest oldcpuboottest e1000boottest bootscreentest acpieventstest suspendtest hostpowertest hostnvtest hostwifitest safeboottest flakehunt vdso defconfig tinyconfig
 
 # Switch the active .config to a committed preset and drop the stale generated
 # files so the next build regenerates them. defconfig = full build; tinyconfig =
@@ -416,13 +421,19 @@ flakehunt:
 # mapping + vvar updater + AT_SYSINFO_EHDR — lands separately.)
 VDSO_SO = $(BUILD_DIR)/vdso-$(ARCH).so
 vdso: $(VDSO_SO)
+# The vDSO is a user-mode shared object, so it needs a compiler that links one:
+# the musl cross compiler when it is installed, else clang and ld.lld for the
+# Linux target, so that `make kernel` needs no musl toolchain.
+VDSO_HAVE_MUSL = $(shell command -v $(MUSL_CC) 2>/dev/null)
+VDSO_CC = $(if $(VDSO_HAVE_MUSL),$(MUSL_CC),clang --target=$(CLANG_TARGET)-linux-gnu -fuse-ld=lld)
+VDSO_NM = $(if $(VDSO_HAVE_MUSL),$(MUSL_CC:gcc=nm),llvm-nm)
 $(VDSO_SO): vdso/vdso.c vdso/vdso_$(ARCH).lds vdso/vdso_layout.lds include/uapi/vdso.h
 	@mkdir -p $(BUILD_DIR)
-	$(MUSL_CC) -shared -fPIC -fno-stack-protector -nostdlib -O2 -Iinclude \
+	$(VDSO_CC) -shared -fPIC -fno-stack-protector -nostdlib -O2 -Iinclude \
 	    -Wl,--version-script=vdso/vdso_$(ARCH).lds -Wl,-T,vdso/vdso_layout.lds \
 	    -Wl,-soname,linux-vdso.so.1 -Wl,--hash-style=both -Wl,-Bsymbolic \
 	    -Wl,-z,max-page-size=4096 -o $@ vdso/vdso.c
-	@echo "[OK] $@ ($$($(MUSL_CC:gcc=nm) -D $@ 2>/dev/null | grep -c @@) vDSO symbols, no relocs)"
+	@echo "[OK] $@ ($$($(VDSO_NM) -D $@ 2>/dev/null | grep -c @@) vDSO symbols, no relocs)"
 
 # Embed the vDSO image as a byte array for the kernel to map.
 $(BUILD_DIR)/vdso_image.h: $(VDSO_SO)
@@ -435,7 +446,7 @@ $(BUILD_DIR)/kernel/vdso.o: $(BUILD_DIR)/vdso_image.h
 all: initramfs $(TARGET)
 
 # Userspace programs in the initramfs. Core always ships; tests ship unless DEMO=1.
-USER_CORE_BINS = userspace/init userspace/hello userspace/echo_server userspace/httpd_test userspace/ranix-sess userspace/ranix-agent userspace/slot
+USER_CORE_BINS = userspace/init userspace/hello userspace/echo_server userspace/httpd_test userspace/ranix-sess userspace/ranix-agent userspace/slot userspace/uname
 # Auto-discovered: the bench harness plus every userspace/test_*.c. Adding a
 # test_*.c is enough — no hand-editing this list (and no more merge conflicts
 # from everyone appending to it).
@@ -509,6 +520,79 @@ $(DROPBEAR_BIN):
 		PROGRAMS="dropbear dbclient dropbearkey scp" -j$$(nproc) >/dev/null 2>&1
 	@llvm-strip "$@" 2>/dev/null || true
 	@echo "[OK] dropbear $(DROPBEAR_VER) for $(ARCH) ($$(du -h $@ | cut -f1))"
+
+# doom — the try image's game (DEMO=1, x86_64): fbDOOM, a Chocolate Doom port
+# that draws on /dev/fb0 and reads the console keyboard in K_MEDIUMRAW, with
+# Freedoom Phase 1 as its game data. Both are third-party and keep their
+# licences (fbDOOM GPL-2.0-or-later, Freedoom BSD-3-Clause): their sources are
+# fetched pinned by hash, and `make doom-sources` puts them, the patch and the
+# licence texts in build/doom-sources/ for the release's third-party sources
+# set. The tree holds only userspace/fbdoom/: the patch (GPL, like fbDOOM) and
+# the `doom` wrapper. id's shareware DOOM1.WAD is not used: its README asks for
+# distribution but grants no licence to bundle it into another product.
+# DOOM_CACHE: where the downloads are kept (a shared CACHE_DIR stays untouched).
+DOOM_CACHE     ?= $(CACHE_DIR)
+FBDOOM_REV      = e52885ff8a4cba99586c33b09339a9a56a69c041
+FBDOOM_URL      = https://codeload.github.com/maximevince/fbDOOM/tar.gz/$(FBDOOM_REV)
+FBDOOM_SHA256   = 216901bd4afeb0d37fd0100e986c909d8b4300d9c4eb9feeabe569b1e8b0551e
+FBDOOM_TAR      = $(DOOM_CACHE)/fbDOOM-$(FBDOOM_REV).tar.gz
+FBDOOM_DIR      = $(BUILD_DIR)/fbdoom
+FBDOOM_BIN      = $(FBDOOM_DIR)/fbdoom/fbdoom
+FREEDOOM_VER    = 0.13.0
+FREEDOOM_URL    = https://github.com/freedoom/freedoom/releases/download/v$(FREEDOOM_VER)/freedoom-$(FREEDOOM_VER).zip
+FREEDOOM_SHA256 = 3f9b264f3e3ce503b4fb7f6bdcb1f419d93c7b546f4df3e874dd878db9688f59
+FREEDOOM_ZIP    = $(DOOM_CACHE)/freedoom-$(FREEDOOM_VER).zip
+FREEDOOM_DIR    = $(BUILD_DIR)/freedoom
+GPL2_URL        = https://raw.githubusercontent.com/spdx/license-list-data/v3.25.0/text/GPL-2.0-or-later.txt
+GPL2_SHA256     = aaf135472f81c5b4a0dca9367e5bb5e9750032b5bebe5442b36e4c0a47430df3
+GPL2_TXT        = $(DOOM_CACHE)/GPL-2.0-or-later.txt
+DOOM_DEP        = $(if $(and $(DEMO),$(filter x86_64,$(ARCH))),$(FBDOOM_BIN) $(FREEDOOM_DIR)/.stamp)
+
+# doom_fetch URL FILE SHA256: download once, refuse a file whose hash differs
+define doom_fetch
+	@mkdir -p $(DOOM_CACHE)
+	@if [ ! -s "$(2)" ]; then echo "Downloading $(notdir $(2))..."; \
+		wget -q "$(1)" -O "$(2).part" && mv "$(2).part" "$(2)" || { rm -f "$(2).part"; echo "ERROR: $(1) download failed"; exit 1; }; fi
+	@echo "$(3)  $(2)" | sha256sum -c --quiet - || { echo "ERROR: $(2): sha256 is not $(3)"; exit 1; }
+endef
+
+$(FBDOOM_TAR):
+	$(call doom_fetch,$(FBDOOM_URL),$@,$(FBDOOM_SHA256))
+$(FREEDOOM_ZIP):
+	$(call doom_fetch,$(FREEDOOM_URL),$@,$(FREEDOOM_SHA256))
+$(GPL2_TXT):
+	$(call doom_fetch,$(GPL2_URL),$@,$(GPL2_SHA256))
+
+$(FBDOOM_BIN): $(FBDOOM_TAR) userspace/fbdoom/fbdoom-ranix.patch
+	@rm -rf "$(FBDOOM_DIR)"; mkdir -p "$(FBDOOM_DIR)"
+	@tar xzf "$(FBDOOM_TAR)" -C "$(FBDOOM_DIR)" --strip-components=1
+	@cd "$(FBDOOM_DIR)" && patch -s -p1 < "$(CURDIR)/userspace/fbdoom/fbdoom-ranix.patch"
+	@echo "Building fbDOOM for $(ARCH)..."
+	@$(MAKE) -C "$(FBDOOM_DIR)/fbdoom" NOSDL=1 CC="$(MUSL_CC)" CROSS_COMPILE= \
+		CFLAGS="-O2 -Wall -DNORMALUNIX -DLINUX -DSNDSERV" LDFLAGS="-static -Wl,--gc-sections" \
+		-j$$(nproc) >$(FBDOOM_DIR)/build.log 2>&1; [ -x "$@" ] || { tail -20 $(FBDOOM_DIR)/build.log; exit 1; }
+	@llvm-strip "$@" 2>/dev/null || strip "$@" 2>/dev/null || true
+	@echo "[OK] fbDOOM for $(ARCH) ($$(du -h $@ | cut -f1))"
+
+# freedoom1.wad gzip'ed without a timestamp; the doom wrapper unpacks it once
+$(FREEDOOM_DIR)/.stamp: $(FREEDOOM_ZIP) $(GPL2_TXT)
+	@rm -rf "$(FREEDOOM_DIR)"; mkdir -p "$(FREEDOOM_DIR)"
+	@python3 -I -c 'import sys, zipfile; z = zipfile.ZipFile(sys.argv[1]); \
+		[open(sys.argv[2] + "/" + n.split("/")[-1], "wb").write(z.read(n)) for n in z.namelist() \
+		 if n.split("/")[-1] in ("freedoom1.wad", "COPYING.txt", "CREDITS.txt")]' "$(FREEDOOM_ZIP)" "$(FREEDOOM_DIR)"
+	@gzip -9n "$(FREEDOOM_DIR)/freedoom1.wad"
+	@touch $@
+
+.PHONY: doom doom-sources
+doom: $(FBDOOM_BIN) $(FREEDOOM_DIR)/.stamp
+
+# The corresponding sources of what a DEMO image's doom is made of
+doom-sources: $(FBDOOM_TAR) $(FREEDOOM_ZIP) $(GPL2_TXT)
+	@rm -rf $(BUILD_DIR)/doom-sources; mkdir -p $(BUILD_DIR)/doom-sources
+	@cp $(FBDOOM_TAR) $(FREEDOOM_ZIP) $(GPL2_TXT) userspace/fbdoom/fbdoom-ranix.patch $(BUILD_DIR)/doom-sources/
+	@printf 'fbDOOM %s (GPL-2.0-or-later) %s\nFreedoom %s (BSD-3-Clause) %s\npatch: fbdoom-ranix.patch\n' \
+		$(FBDOOM_REV) $(FBDOOM_URL) $(FREEDOOM_VER) $(FREEDOOM_URL) > $(BUILD_DIR)/doom-sources/SOURCES
+	@echo "[OK] build/doom-sources"
 
 bash-static: $(BASH_CACHED)
 
@@ -678,7 +762,19 @@ $(INITRAMFS_MODE):
 	@rm -f $(BUILD_DIR)/initramfs-*.mode
 	@touch $@
 
-$(BUILD_DIR)/initramfs.cpio: $(USER_CORE_BINS) $(USER_TEST_BINS) $(BASH_CACHED) $(DROPBEAR_BIN) $(CURL_BIN) $(STRACE_DEP) $(SSL_SERVER_BIN) $(PYTHON_BIN) $(APK_STATIC_BIN) $(APK_KEYS_DIR) $(APK_CACERTS) $(LDSO_SRC) $(GLIBC_TEST_DEP) $(DEB_DEP) $(ARCH_DEP) $(wildcard $(TEST_SCRIPT)) $(INITRAMFS_MODE)
+# The console keymaps the image's loadkeys loads through busybox loadkmap
+# (KDSKBENT): scripts/mkbmap.c writes them from the kernel's own tables.
+KEYMAP_BMAPS = $(BUILD_DIR)/keymaps/us.bmap $(BUILD_DIR)/keymaps/tr.bmap
+
+$(BUILD_DIR)/host/mkbmap: scripts/mkbmap.c kernel/tty/keymaps.c include/kernel/tty/keymaps.h
+	@mkdir -p $(dir $@)
+	@cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude scripts/mkbmap.c kernel/tty/keymaps.c -o $@
+
+$(BUILD_DIR)/keymaps/%.bmap: $(BUILD_DIR)/host/mkbmap
+	@mkdir -p $(dir $@)
+	@$< $* > $@.part && mv $@.part $@
+
+$(BUILD_DIR)/initramfs.cpio: $(USER_CORE_BINS) $(USER_TEST_BINS) $(DOOM_DEP) $(KEYMAP_BMAPS) userspace/loadkeys $(BASH_CACHED) $(DROPBEAR_BIN) $(CURL_BIN) $(STRACE_DEP) $(SSL_SERVER_BIN) $(PYTHON_BIN) $(APK_STATIC_BIN) $(APK_KEYS_DIR) $(APK_CACERTS) $(LDSO_SRC) $(GLIBC_TEST_DEP) $(DEB_DEP) $(ARCH_DEP) $(wildcard $(TEST_SCRIPT)) $(INITRAMFS_MODE)
 	@rm -rf $(BUILD_DIR)/initramfs
 	@mkdir -p $(BUILD_DIR)/initramfs/bin $(BUILD_DIR)/initramfs/etc \
 	           $(BUILD_DIR)/initramfs/home/test $(CACHE_DIR)
@@ -703,7 +799,7 @@ $(BUILD_DIR)/initramfs.cpio: $(USER_CORE_BINS) $(USER_TEST_BINS) $(BASH_CACHED) 
 	@cp "$(BUSYBOX_EXTRACT)/bin/busybox.static" $(BUILD_DIR)/initramfs/bin/busybox
 	@chmod +x $(BUILD_DIR)/initramfs/bin/busybox
 	@for cmd in sh ls cat touch mkdir rmdir rm cp mv ln chmod grep sed find \
-	            ps kill df free top uname head tail wc echo printf vi \
+	            ps kill df free top head tail wc echo printf vi \
 	            reboot poweroff halt mount umount dmesg \
 	            awk sort uniq cut tr rev xargs dd stat du diff \
 	            env tee seq sleep date id whoami hostname \
@@ -713,6 +809,10 @@ $(BUILD_DIR)/initramfs.cpio: $(USER_CORE_BINS) $(USER_TEST_BINS) $(BASH_CACHED) 
 		ln -sf busybox $(BUILD_DIR)/initramfs/bin/$$cmd; \
 	done
 	@chmod u+s $(BUILD_DIR)/initramfs/bin/su
+	@for cmd in loadkmap dumpkmap kbd_mode showkey; do ln -sf busybox $(BUILD_DIR)/initramfs/bin/$$cmd; done
+	@mkdir -p $(BUILD_DIR)/initramfs/usr/share/keymaps
+	@cp $(KEYMAP_BMAPS) $(BUILD_DIR)/initramfs/usr/share/keymaps/
+	@install -m 755 userspace/loadkeys $(BUILD_DIR)/initramfs/bin/loadkeys
 	@cp "$(BASH_CACHED)" $(BUILD_DIR)/initramfs/bin/bash
 	@chmod +x $(BUILD_DIR)/initramfs/bin/bash
 	@cp "$(CURL_BIN)" $(BUILD_DIR)/initramfs/bin/curl
@@ -771,6 +871,18 @@ $(BUILD_DIR)/initramfs.cpio: $(USER_CORE_BINS) $(USER_TEST_BINS) $(BASH_CACHED) 
 			cp "$(APK_CACERTS)" $(BUILD_DIR)/initramfs/etc/ssl/cert.pem; \
 		fi; \
 	fi
+	@if [ -n "$(DOOM_DEP)" ]; then \
+		mkdir -p $(BUILD_DIR)/initramfs/usr/games $(BUILD_DIR)/initramfs/usr/share/games/doom \
+		         $(BUILD_DIR)/initramfs/usr/share/doc/fbdoom $(BUILD_DIR)/initramfs/usr/share/doc/freedoom; \
+		cp "$(FBDOOM_BIN)" $(BUILD_DIR)/initramfs/usr/games/fbdoom; \
+		cp "$(FREEDOOM_DIR)/freedoom1.wad.gz" $(BUILD_DIR)/initramfs/usr/share/games/doom/; \
+		cp userspace/fbdoom/doom $(BUILD_DIR)/initramfs/bin/doom; chmod 755 $(BUILD_DIR)/initramfs/bin/doom; \
+		cp "$(GPL2_TXT)" $(BUILD_DIR)/initramfs/usr/share/doc/fbdoom/COPYING; \
+		cp userspace/fbdoom/fbdoom-ranix.patch $(BUILD_DIR)/initramfs/usr/share/doc/fbdoom/; \
+		printf 'fbDOOM %s, https://github.com/maximevince/fbDOOM\nGPL-2.0-or-later (COPYING), changed for Ranix (fbdoom-ranix.patch)\n' \
+			$(FBDOOM_REV) > $(BUILD_DIR)/initramfs/usr/share/doc/fbdoom/README; \
+		cp "$(FREEDOOM_DIR)/COPYING.txt" "$(FREEDOOM_DIR)/CREDITS.txt" $(BUILD_DIR)/initramfs/usr/share/doc/freedoom/; \
+	fi
 	@cp "$(DROPBEAR_BIN)" $(BUILD_DIR)/initramfs/bin/dropbearmulti
 	@chmod +x $(BUILD_DIR)/initramfs/bin/dropbearmulti
 	@for c in dropbear dbclient dropbearkey scp ssh; do ln -sf dropbearmulti $(BUILD_DIR)/initramfs/bin/$$c; done
@@ -780,6 +892,8 @@ $(BUILD_DIR)/initramfs.cpio: $(USER_CORE_BINS) $(USER_TEST_BINS) $(BASH_CACHED) 
 	@printf 'root:x:0:0:root:/root:/bin/bash\ntest:x:1000:1000:Test User:/home/test:/bin/sh\n_apt:x:42:65534::/nonexistent:/usr/sbin/nologin\n' \
 	    > $(BUILD_DIR)/initramfs/etc/passwd
 	@printf '/bin/sh\n/bin/bash\n' > $(BUILD_DIR)/initramfs/etc/shells
+	@# what fastfetch, neofetch and scripts read for the system's name; the version from gen_ksyms.sh, its one place
+	@sh scripts/os-release.sh > $(BUILD_DIR)/initramfs/etc/os-release
 	@rm -f $(BUILD_DIR)/initramfs/etc/shadow
 	@# the suite logs in with these known passwords (c-login, su); a DEMO image someone
 	@# downloads has both accounts locked, its shell is root already
@@ -1039,6 +1153,57 @@ $(BUILD_DIR)/%.o: %.S $(AUTOCONF_H)
 	@mkdir -p $(dir $@)
 	$(AS) $(CFLAGS) -c $< -o $@
 
+# ── building and installing like a Linux kernel (docs/BUILDING.md) ─────────
+# `make kernel` is the kernel image alone: no initramfs, no downloads. `make
+# install` and `make headers_install` copy what is built and run nothing else.
+# the release the kernel reports (scripts/gen_ksyms.sh holds it)
+KERNELRELEASE := $(shell sed -n 's/.*ranix_version\[\][^0-9]*\([0-9][0-9.]*\).*/\1/p' scripts/gen_ksyms.sh)
+INSTALL_PATH     ?= /boot
+INSTALL_HDR_PATH ?= ./usr
+.PHONY: kernel kernelrelease install headers_install help
+
+kernel: $(TARGET)
+
+kernelrelease:
+	@echo $(KERNELRELEASE)
+
+# /boot/ranix-VERSION and, when an nm can read the image, its symbol table as
+# /boot/System.map-ranix-VERSION (the format of Linux's System.map).
+install:
+	@test -n "$(KERNELRELEASE)" || { echo "make install: no release found in scripts/gen_ksyms.sh" >&2; exit 1; }
+	@test -f $(TARGET) || { echo "make install: $(TARGET) is not built; run 'make ARCH=... kernel' first" >&2; exit 1; }
+	install -d $(DESTDIR)$(INSTALL_PATH)
+	install -m 0644 $(TARGET) $(DESTDIR)$(INSTALL_PATH)/ranix-$(KERNELRELEASE)
+	@map=$(DESTDIR)$(INSTALL_PATH)/System.map-ranix-$(KERNELRELEASE); \
+	nm=$$(command -v llvm-nm || command -v nm); \
+	if [ -n "$$nm" ] && $$nm -n $(TARGET) > $$map.tmp 2>/dev/null; then \
+		chmod 0644 $$map.tmp && mv $$map.tmp $$map && echo "  INSTALL $$map"; \
+	else rm -f $$map.tmp; echo "  SKIP    System.map (no nm that reads this image)"; fi
+	@echo "  INSTALL $(DESTDIR)$(INSTALL_PATH)/ranix-$(KERNELRELEASE)"
+
+# Ranix's own user ABI headers as <ranix/*.h>. A libc is built against the
+# Linux 6.6 UAPI headers, which Ranix keeps (docs/BUILDING.md).
+headers_install:
+	sh scripts/headers_install.sh include/uapi $(INSTALL_HDR_PATH)/include/ranix
+
+help:
+	@echo 'Ranix build targets (set ARCH=x86_64|aarch64|mips32; default ARCH=$(ARCH)):'
+	@echo '  kernel           - the kernel image, $(TARGET) (offline: clang, ld.lld)'
+	@echo '  initramfs        - $(BUILD_DIR)/initramfs.cpio, the test userland (downloads on first run)'
+	@echo '  all              - initramfs + kernel'
+	@echo '  install          - copy the kernel to $$(DESTDIR)$$(INSTALL_PATH)/ranix-$(KERNELRELEASE)'
+	@echo '                     and its System.map (INSTALL_PATH=$(INSTALL_PATH))'
+	@echo '  headers_install  - Ranix UAPI headers to $$(INSTALL_HDR_PATH)/include/ranix'
+	@echo '                     (INSTALL_HDR_PATH=$(INSTALL_HDR_PATH))'
+	@echo '  kernelrelease    - print the release ($(KERNELRELEASE))'
+	@echo '  defconfig        - .config <- defconfig (full build)'
+	@echo '  tinyconfig       - .config <- tinyconfig (minimal core)'
+	@echo '  iso              - ranix.iso, GRUB + kernel + initramfs (x86_64)'
+	@echo '  qemu, qemu-iso   - boot in QEMU on this terminal'
+	@echo '  test             - build the ISO and run the test suite in QEMU'
+	@echo '  clean            - remove build outputs'
+	@echo 'See docs/BUILDING.md and docs/DISTRO.md.'
+
 clean:
 	rm -rf $(BUILD_DIR) include/generated ranix.iso ranix-disk.img $(USER_CORE_BINS) $(USER_TEST_BINS) userspace/sh userspace/*_elf.h userspace/libfoo.so
 
@@ -1243,6 +1408,11 @@ kmutexboottest:
 scriptinitboottest:
 	@bash tests/scriptinitboot.sh
 
+# root= without an initramfs /init: an ext4 disk mounted as / by UUID and by
+# name, and an initramfs /init run first (rdinit). Several short KVM boots.
+rootboottest:
+	@bash tests/rootboot.sh
+
 oldcpuboottest:
 	@bash tests/oldcpuboot.sh
 
@@ -1277,10 +1447,12 @@ hostpowertest:
 	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/fatrw_host/run.sh
 	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/exfatrw_host/run.sh
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_namedir.c kernel/lib/namedir.c -o $(BUILD_DIR)/host/namedir && $(BUILD_DIR)/host/namedir
+	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_rootspec.c kernel/lib/rootspec.c -o $(BUILD_DIR)/host/rootspec && PATH="$$PATH:/sbin:/usr/sbin" TMPDIR=$(abspath $(BUILD_DIR))/host $(BUILD_DIR)/host/rootspec
 	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/sysnum_audit.sh
 	sh tests/sigbit_audit.sh
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_synaptics.c drivers/input/ps2/synaptics.c -o $(BUILD_DIR)/host/synaptics && $(BUILD_DIR)/host/synaptics
 	cc -std=gnu11 -Wall -Wextra -I. tests/host_ec_hotkey.c drivers/input/ec_hotkey.c -o $(BUILD_DIR)/host/ec_hotkey && $(BUILD_DIR)/host/ec_hotkey
+	cc -std=gnu11 -Wall -Wextra -I. -Itests/host_input_dev tests/host_input_dev.c drivers/input/input_dev.c -o $(BUILD_DIR)/host/input_dev && $(BUILD_DIR)/host/input_dev
 	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/casper_ec_host/run.sh
 
 # Host test of the NVIDIA probe (drivers/gpu/nvidia): PCI/MMIO model of the Casper's

@@ -8,16 +8,22 @@
  * IPv4 routes (`ip route add|del|replace|change`) and a link's up/down state
  * (`ip link set X up|down`); every other change is refused as unsupported.
  * A request is answered in full during the send, so "dump state" is just
- * datagrams on the socket's receive queue. There are no notifications:
- * multicast groups can be joined but nothing is sent.
+ * datagrams on the socket's receive queue. There are no rtnetlink
+ * notifications: its multicast groups can be joined but nothing is sent.
  * Replies come from the socket's namespace, not the caller's: an fd that crossed
  * setns() keeps describing the namespace it was opened in.
+ *
+ * NETLINK_KOBJECT_UEVENT (below, "uevents") carries device events: the kernel
+ * multicasts "ACTION@DEVPATH\0KEY=VALUE\0..." to group 1 (kernel/uevent.c),
+ * and udevd passes processed devices on between its own sockets, to group 2
+ * and to single ports, as on Linux.
  * ───────────────────────────────────────────────────────────────────────── */
 
 #include <kernel/net/socket.h>
 #include <kernel/net/net.h>
 #include <kernel/net/ipv6.h>
 #include <kernel/net/route.h>
+#include <kernel/net/bpf.h>
 #include <kernel/capabilities.h>
 #include <kernel/hal.h>
 #include <kernel/lib/string.h>
@@ -123,11 +129,12 @@ typedef struct {
 
 /* ── port ids ────────────────────────────────────────────────────────────── */
 
+/* port ids are per protocol and namespace, as on Linux */
 static int nl_pid_taken(socket_t *self, uint32_t pid)   /* gsock_lock held */
 {
     for (int i = 0; i < gsock_cap; i++) {
         socket_t *o = gsock[i];
-        if (o && o != self && o->domain == AF_NETLINK &&
+        if (o && o != self && o->domain == AF_NETLINK && o->proto == self->proto &&
             o->net_ns == self->net_ns && o->nl_pid == pid)
             return 1;
     }
@@ -157,15 +164,41 @@ int netlink_bind(socket_t *s, uint32_t pid, uint32_t groups)
 
 /* ── building replies ────────────────────────────────────────────────────── */
 
-static void nl_flush(nl_out_t *o)
-{
-    skb_t *skb = o->skb;
-    socket_t *s = o->s;
-    if (!skb) return;
-    o->skb = NULL;
-    if (sock_charge_skb(s, skb) != 0) { skb_free(skb); o->err = -105; return; } /* ENOBUFS */
+/* Receive-queue bound for datagrams nobody asked for (multicast, another
+ * port's sends): the socket's SO_RCVBUF within these limits. Past it a
+ * datagram is dropped and the next receive says ENOBUFS, as Linux's overrun. */
+#define NL_RCVBUF_MIN  (64 * 1024)
+#define NL_RCVBUF_MAX  (1024 * 1024)
 
+/* Queue one datagram on s, through its socket filter. 0 when queued or
+ * filtered out; -ENOBUFS when it did not fit (bounded: the overrun case).
+ * The skb is the queue's or freed either way. */
+static int nl_queue(socket_t *s, skb_t *skb, int bounded)
+{
+    if (sock_charge_skb(s, skb) != 0) {
+        skb_free(skb);
+        if (bounded) { s->so_error = ENOBUFS; sock_notify(s); }
+        return -ENOBUFS;
+    }
     uint64_t f = spin_lock_irq(&s->recv_lock);
+    if (s->filter) {
+        bpf_ctx_t c = { .mac = skb->data, .net = skb->data };
+        uint32_t keep = bpf_run(s->filter, skb->data, skb->len, &c);
+        if (keep == 0) { spin_unlock_irq(&s->recv_lock, f); skb_free(skb); return 0; }
+        if (keep < skb->len) skb->len = (uint16_t)keep;
+    }
+    if (bounded) {
+        uint32_t lim = s->so_rcvbuf;
+        if (lim < NL_RCVBUF_MIN) lim = NL_RCVBUF_MIN;
+        if (lim > NL_RCVBUF_MAX) lim = NL_RCVBUF_MAX;
+        if (s->rcv_buffered + skb->len > lim) {
+            s->so_error = ENOBUFS;
+            spin_unlock_irq(&s->recv_lock, f);
+            skb_free(skb);
+            sock_notify(s);
+            return -ENOBUFS;
+        }
+    }
     skb->next = NULL;
     if (s->recv_tail) s->recv_tail->next = skb;
     else              s->recv_head = skb;
@@ -175,7 +208,16 @@ static void nl_flush(nl_out_t *o)
     s->recv_waiter = NULL;
     spin_unlock_irq(&s->recv_lock, f);
     if (w) task_wake(w);
-    poll_notify();
+    sock_notify(s);
+    return 0;
+}
+
+static void nl_flush(nl_out_t *o)
+{
+    skb_t *skb = o->skb;
+    if (!skb) return;
+    o->skb = NULL;
+    if (nl_queue(o->s, skb, 0) != 0) o->err = -105; /* ENOBUFS */
 }
 
 /* appended 4-byte padded, as every netlink object is */
@@ -687,7 +729,7 @@ int netlink_post(socket_t *s, const void *data, uint32_t n)
 }
 
 long netlink_recv(socket_t *s, const k_iovec *iov, uint64_t niov, int flags,
-                  int nonblock, int *out_flags)
+                  int nonblock, int *out_flags, nl_from_t *from)
 {
     uint64_t deadline = s->rcv_timeo ? kernel_ticks + s->rcv_timeo : 0;
     int peek = flags & MSG_PEEK_;
@@ -701,9 +743,22 @@ long netlink_recv(socket_t *s, const k_iovec *iov, uint64_t niov, int flags,
     long ret;
     for (;;) {
         uint64_t f = spin_lock_irq(&s->recv_lock);
+        if (s->so_error) {   /* datagrams were dropped: said once, as Linux */
+            ret = -s->so_error;
+            s->so_error = 0;
+            spin_unlock_irq(&s->recv_lock, f);
+            goto out;
+        }
         skb = s->recv_head;
         if (skb) {
             total = skb->len;
+            if (from) {
+                from->portid = skb->nl_portid;
+                from->group  = skb->nl_group;
+                from->pid    = skb->cred_pid;
+                from->uid    = skb->cred_uid;
+                from->gid    = skb->cred_gid;
+            }
             if (peek) {
                 memcpy(peeked, skb->data, total);
                 skb = NULL;
@@ -740,4 +795,120 @@ out:
     if (peek) kfree(peeked);
     else      skb_free(skb);
     return ret;
+}
+
+/* ── NETLINK_KOBJECT_UEVENT ──────────────────────────────────────────────── */
+
+#define NL_GROUPS 32   /* groups a socket can join: Linux's minimum per protocol */
+
+/* one copy of data onto s, marked with its sender for recvmsg */
+static int nl_deliver(socket_t *s, const void *data, uint32_t n, uint32_t portid,
+                      uint32_t group, int32_t pid, uint32_t uid, uint32_t gid)
+{
+    skb_t *skb = skb_alloc_big(n);
+    if (!skb) return -ENOMEM;
+    memcpy(skb->data, data, n);
+    skb->len       = (uint16_t)n;
+    skb->nl_portid = portid;
+    skb->nl_group  = group;
+    skb->cred_pid  = pid;
+    skb->cred_uid  = uid;
+    skb->cred_gid  = gid;
+    return nl_queue(s, skb, 1);
+}
+
+#define NL_BATCH 16
+
+/* To every socket of proto that joined group, but the sender's own: from
+ * names the sending socket (NULL: the kernel, whose events reach listeners in
+ * every network namespace, as Linux's untagged uevents do). A full receiver
+ * loses the datagram; the others still get it. */
+static void nl_multicast(socket_t *from, int proto, uint32_t group, const void *data, uint32_t n,
+                         int32_t pid, uint32_t uid, uint32_t gid)
+{
+    uint32_t mask = 1u << (group - 1);
+    uint32_t portid = from ? from->nl_pid : 0;
+    int next = 0;
+    for (;;) {
+        socket_t *m[NL_BATCH];
+        int k = 0, i;
+        uint64_t f = spin_lock_irq(&gsock_lock);
+        for (i = next; i < gsock_cap && k < NL_BATCH; i++) {
+            socket_t *o = gsock[i];
+            if (!o || o == from || o->domain != AF_NETLINK || o->proto != proto) continue;
+            if (!(o->nl_groups & mask)) continue;
+            if (from && o->net_ns != from->net_ns) continue;
+            sock_hold(o);
+            m[k++] = o;
+        }
+        int end = i >= gsock_cap;
+        spin_unlock_irq(&gsock_lock, f);
+        next = i;
+        for (int j = 0; j < k; j++) {
+            nl_deliver(m[j], data, n, portid, group, pid, uid, gid);
+            sock_put(m[j]);
+        }
+        if (end) return;
+    }
+}
+
+void netlink_kernel_multicast(int proto, uint32_t group, const void *data, uint32_t len)
+{
+    if (group == 0 || group > NL_GROUPS || len > NETLINK_SEND_MAX) return;
+    nl_multicast(NULL, proto, group, data, len, 0, 0, 0);
+}
+
+/* A send on a uevent socket. To a group: root only (CAP_NET_ADMIN), as Linux
+ * allows only the kernel and the admin to speak on these groups, and only the
+ * lowest group named. To a port: that socket, ECONNREFUSED if no socket of
+ * this protocol has it. To the kernel (port 0): taken and dropped. */
+long netlink_uevent_send(socket_t *s, const void *buf, uint32_t len,
+                         uint32_t dst_pid, uint32_t dst_groups)
+{
+    int r = netlink_bind(s, 0, s->nl_groups);
+    if (r) return r;
+    if (dst_groups && !capable_task(task_current(), CAP_NET_ADMIN)) return -EPERM;
+    process_t *p = task_current();
+    int32_t pid = p ? (int32_t)p->tgid : 0;
+    uint32_t uid = p ? p->uid : 0, gid = p ? p->gid : 0;
+
+    if (dst_groups) {
+        uint32_t g = 1;
+        while (!(dst_groups & 1)) { dst_groups >>= 1; g++; }
+        nl_multicast(s, s->proto, g, buf, len, pid, uid, gid);
+    }
+    if (!dst_pid) return (long)len;
+
+    socket_t *to = NULL;
+    uint64_t f = spin_lock_irq(&gsock_lock);
+    for (int i = 0; i < gsock_cap; i++) {
+        socket_t *o = gsock[i];
+        if (o && o->domain == AF_NETLINK && o->proto == s->proto &&
+            o->net_ns == s->net_ns && o->nl_pid == dst_pid) {
+            to = o;
+            sock_hold(o);
+            break;
+        }
+    }
+    spin_unlock_irq(&gsock_lock, f);
+    if (!to) return -ECONNREFUSED;
+    r = nl_deliver(to, buf, len, s->nl_pid, 0, pid, uid, gid);
+    sock_put(to);
+    if (r == -ENOBUFS) return -EAGAIN;   /* the receiver is full */
+    return r < 0 ? r : (long)len;
+}
+
+/* SOL_NETLINK: NETLINK_ADD_MEMBERSHIP (1) and NETLINK_DROP_MEMBERSHIP (2) of
+ * groups 1..32; the other options are accepted with no effect (1). */
+long netlink_setsockopt(socket_t *s, int opt, int val)
+{
+    if (opt != 1 && opt != 2) return 1;
+    if (val <= 0 || val > NL_GROUPS) return -EINVAL;
+    int r = netlink_bind(s, 0, s->nl_groups);   /* joining binds, as Linux */
+    if (r) return r;
+    uint64_t f = spin_lock_irq(&gsock_lock);
+    if (opt == 1) s->nl_groups |= 1u << (val - 1);
+    else          s->nl_groups &= ~(1u << (val - 1));
+    spin_unlock_irq(&gsock_lock, f);
+    return 0;
 }

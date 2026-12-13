@@ -94,17 +94,19 @@ static long nl_sendv(socket_t *s, const k_iovec *iov, uint64_t niov,
             return -EMSGSIZE;
         total += (size_t)iov[i].len;
     }
+    sockaddr_nl_t a = { .nl_family = AF_NETLINK };
     if (uaddr && addrlen) {
-        sockaddr_nl_t a;
         if (addrlen < sizeof(a)) return -EINVAL;
         if (copy_from_user(&a, uaddr, sizeof(a)) != 0) return -EFAULT;
         if (a.nl_family != AF_NETLINK) return -EINVAL;
-        if (a.nl_pid) return -ECONNREFUSED;   /* only the kernel listens here */
-        if (a.nl_groups) return -EOPNOTSUPP;   /* no multicast */
+        if (s->proto == NETLINK_ROUTE) {
+            if (a.nl_pid) return -ECONNREFUSED;   /* only the kernel listens here */
+            if (a.nl_groups) return -EOPNOTSUPP;   /* no multicast */
+        }
     }
-    if (total == 0) return 0;
+    if (total == 0 && s->proto == NETLINK_ROUTE) return 0;
 
-    uint8_t *kb = kmalloc(total);
+    uint8_t *kb = kmalloc(total ? total : 1);
     if (!kb) return -ENOMEM;
     size_t off = 0;
     for (uint64_t i = 0; i < niov; i++) {
@@ -114,7 +116,9 @@ static long nl_sendv(socket_t *s, const k_iovec *iov, uint64_t niov,
         }
         off += (size_t)iov[i].len;
     }
-    int r = netlink_request(s, kb, total);
+    long r = s->proto == NETLINK_KOBJECT_UEVENT
+           ? netlink_uevent_send(s, kb, (uint32_t)total, a.nl_pid, a.nl_groups)
+           : netlink_request(s, kb, total);
     kfree(kb);
     return r < 0 ? r : (long)total;
 }
@@ -299,7 +303,7 @@ static ssize_t sock_read_vfs(vfs_file_t *file, void *buf, size_t len)
     if (s->domain == AF_NETLINK) {
         k_iovec v = { buf, len };
         int mflags;
-        return netlink_recv(s, &v, 1, 0, file->flags & O_NONBLOCK, &mflags);
+        return netlink_recv(s, &v, 1, 0, file->flags & O_NONBLOCK, &mflags, NULL);
     }
     /* blocking read: wait for data in recv queue */
     while (1) {
@@ -1284,7 +1288,7 @@ static long sys_socket(int domain, int type, int proto)
     if (type != SOCK_DGRAM && type != SOCK_STREAM && type != SOCK_RAW) return -EINVAL;
     if (domain == AF_NETLINK) {
         if (type == SOCK_STREAM) return -ESOCKTNOSUPPORT;
-        if (proto != NETLINK_ROUTE) return -EPROTONOSUPPORT;
+        if (proto != NETLINK_ROUTE && proto != NETLINK_KOBJECT_UEVENT) return -EPROTONOSUPPORT;
     }
     if (domain == AF_UNIX && type == SOCK_RAW) return -ESOCKTNOSUPPORT;
     /* the protocol must be one this type carries, checked before any permission,
@@ -2111,16 +2115,26 @@ static long sys_sendto(int fd, const void *buf, size_t len, int flags,
 }
 
 /* klen: kernel copy of the caller's name length, NULL when no name is wanted */
-/* recv on a netlink socket; the sender is always the kernel. */
+/* the sender's address as recvfrom/recvmsg report it: its port, and the
+ * group as a mask (Linux's netlink_group_mask) */
+static sockaddr_nl_t nl_from_name(const nl_from_t *from)
+{
+    sockaddr_nl_t a = { .nl_family = AF_NETLINK, .nl_pid = from->portid,
+                        .nl_groups = from->group ? 1u << (from->group - 1) : 0 };
+    return a;
+}
+
+/* recv on a netlink socket */
 static long recvfrom_netlink(socket_t *s, void *buf, size_t len, int flags, int nonblock,
                              void *uaddr, uint32_t *klen)
 {
     k_iovec v = { buf, len };
     int mflags;
-    long r = netlink_recv(s, &v, 1, flags, nonblock, &mflags);
+    nl_from_t from = { 0 };
+    long r = netlink_recv(s, &v, 1, flags, nonblock, &mflags, &from);
     if (r >= 0 && uaddr && klen) {
-        sockaddr_nl_t kernel = { .nl_family = AF_NETLINK };
-        if (sock_name_put(uaddr, &kernel, sizeof(kernel), klen) != 0) return -EFAULT;
+        sockaddr_nl_t a = nl_from_name(&from);
+        if (sock_name_put(uaddr, &a, sizeof(a), klen) != 0) return -EFAULT;
     }
     return r;
 }
@@ -2145,6 +2159,9 @@ static void recv_stream_name(socket_t *s, skb_t *skb, void *uaddr, uint32_t *kle
         sock_name_put(uaddr, &sa, sizeof(sa), klen);
     }
 }
+
+/* when a received skb was made (CLOCK_REALTIME), for SO_TIMESTAMP */
+typedef struct { int64_t sec; int32_t nsec; int set; } skb_tstamp_t;
 
 /* The bytes the caller's iovecs hold together. */
 static size_t iov_total(const k_iovec *iov, uint64_t niov)
@@ -2173,8 +2190,10 @@ static int iov_put(const k_iovec *iov, uint64_t niov, size_t off, const void *sr
  * bytes as fit in the iovecs, coalescing across writes. Applies
  * to TCP and unix stream alike. DGRAM/RAW preserve per-datagram boundaries
  * (handled below). */
+/* ts (may be NULL): set to the arrival time of the last skb taken, as Linux
+ * reports for TCP (SO_TIMESTAMP) */
 static long recvfrom_stream(socket_t *s, const k_iovec *iov, uint64_t niov, int nonblock,
-                            void *uaddr, uint32_t *klen, uint64_t rcv_deadline)
+                            void *uaddr, uint32_t *klen, uint64_t rcv_deadline, skb_tstamp_t *ts)
 {
     size_t len = iov_total(iov, niov);
     /* nothing asked for: 0 at once, the data left queued (Linux). The copy
@@ -2202,6 +2221,7 @@ static long recvfrom_stream(socket_t *s, const k_iovec *iov, uint64_t niov, int 
                 recv_stream_name(s, skb, uaddr, klen);
                 got_addr = 1;
             }
+            if (ts) { ts->sec = skb->tstamp_sec; ts->nsec = skb->tstamp_nsec; ts->set = 1; }
             total += n;
             if (n < skb->len) {                     /* buf full: requeue remainder */
                 skb->data += n; skb->len -= (uint16_t)n;
@@ -2300,7 +2320,7 @@ static void recv_dgram_name(socket_t *s, skb_t *skb, void *uaddr, uint32_t *klen
  * MSG_TRUNC in flags the call returns the packet's real length (Linux). */
 static long recvfrom_dgram(socket_t *s, const k_iovec *iov, uint64_t niov, int nonblock,
                            int flags, int *mflags,
-                           void *uaddr, uint32_t *klen, uint64_t rcv_deadline)
+                           void *uaddr, uint32_t *klen, uint64_t rcv_deadline, skb_tstamp_t *ts)
 {
     size_t len = iov_total(iov, niov);
     while (1) {
@@ -2317,6 +2337,7 @@ static long recvfrom_dgram(socket_t *s, const k_iovec *iov, uint64_t niov, int n
                 return -EFAULT;
             }
             recv_dgram_name(s, skb, uaddr, klen);
+            if (ts) { ts->sec = skb->tstamp_sec; ts->nsec = skb->tstamp_nsec; ts->set = 1; }
             size_t full = skb->len;
             skb_free(skb);   /* a datagram: what did not fit is dropped */
             if (full > n && mflags) *mflags |= MSG_TRUNC_;
@@ -2356,7 +2377,7 @@ static long recv_flags_refused(const socket_t *s, int flags)
 }
 
 static long do_recviov(int fd, const k_iovec *iov, uint64_t niov, int flags, int *mflags,
-                       void *uaddr, uint32_t *klen)
+                       void *uaddr, uint32_t *klen, skb_tstamp_t *ts)
 {
     int nonblock = sock_nonblocking(fd, flags);
     socket_t *s = fd_to_sock(fd);
@@ -2366,10 +2387,10 @@ static long do_recviov(int fd, const k_iovec *iov, uint64_t niov, int flags, int
     uint64_t rcv_deadline = s->rcv_timeo ? kernel_ticks + s->rcv_timeo : 0;
 
     if (s->type == SOCK_STREAM) {
-        return recvfrom_stream(s, iov, niov, nonblock, uaddr, klen, rcv_deadline);
+        return recvfrom_stream(s, iov, niov, nonblock, uaddr, klen, rcv_deadline, ts);
     }
 
-    return recvfrom_dgram(s, iov, niov, nonblock, flags, mflags, uaddr, klen, rcv_deadline);
+    return recvfrom_dgram(s, iov, niov, nonblock, flags, mflags, uaddr, klen, rcv_deadline, ts);
 }
 
 static long do_recvfrom(int fd, void *buf, size_t len, int flags, void *uaddr, uint32_t *klen)
@@ -2382,7 +2403,7 @@ static long do_recvfrom(int fd, void *buf, size_t len, int flags, void *uaddr, u
         return recvfrom_netlink(s, buf, len, flags, sock_nonblocking(fd, flags), uaddr, klen);
     }
     k_iovec v = { buf, len };
-    return do_recviov(fd, &v, 1, flags, NULL, uaddr, klen);
+    return do_recviov(fd, &v, 1, flags, NULL, uaddr, klen, NULL);
 }
 
 static long sys_recvfrom(int fd, void *buf, size_t len, int flags,
@@ -2458,10 +2479,31 @@ static long sys_sendmsg(int fd, const void *umsg, int flags)
     return sock_epipe(sendmsg_impl(fd, umsg, flags), flags);
 }
 
+static long sendmsg_kmsg(int fd, k_msghdr m, int flags);
+
 static long sendmsg_impl(int fd, const void *umsg, int flags)
 {
     k_msghdr m;
     if (copy_from_user(&m, umsg, sizeof(m)) != 0) return -EFAULT;
+    return sendmsg_kmsg(fd, m, flags);
+}
+
+/* writev on a socket: one message of all the pieces, as Linux's
+ * sock_write_iter does through sendmsg. Written piece by piece, a datagram
+ * socket sent one datagram per piece: systemd's executor reports a resolved
+ * user as writev(uid, gid, unit) and PID 1 took the 4-byte first datagram for
+ * a short message, so every User= service failed with 217/USER. */
+long sock_writev(int fd, const void *uiov, int cnt)
+{
+    k_msghdr m;
+    memset(&m, 0, sizeof(m));
+    m.msg_iov = (void *)uiov;
+    m.msg_iovlen = (uint64_t)cnt;
+    return sock_epipe(sendmsg_kmsg(fd, m, 0), 0);
+}
+
+static long sendmsg_kmsg(int fd, k_msghdr m, int flags)
+{
     /* the fd first: an empty message to a bad fd is EBADF, not a send of
      * nothing (LTP sendmmsg02 got 1 for fd -1) */
     if (!fd_to_sock(fd)) return sock_fd_err(fd);
@@ -2573,46 +2615,113 @@ static long sendmsg_impl(int fd, const void *umsg, int flags)
 static long recvmsg_netlink(socket_t *s, int fd, int flags, void *umsg, k_msghdr m, k_iovec *iov)
 {
     int mflags = 0;
-    long r = netlink_recv(s, iov, m.msg_iovlen, flags, sock_nonblocking(fd, flags), &mflags);
+    nl_from_t from = { 0 };
+    long r = netlink_recv(s, iov, m.msg_iovlen, flags, sock_nonblocking(fd, flags), &mflags, &from);
     if (r < 0) return r;
     if (m.msg_name) {
-        sockaddr_nl_t kernel = { .nl_family = AF_NETLINK };
-        uint32_t have = m.msg_namelen < sizeof(kernel) ? m.msg_namelen : sizeof(kernel);
-        uint32_t full = sizeof(kernel);
-        copy_to_user(m.msg_name, &kernel, have);
+        sockaddr_nl_t a = nl_from_name(&from);
+        uint32_t have = m.msg_namelen < sizeof(a) ? m.msg_namelen : sizeof(a);
+        uint32_t full = sizeof(a);
+        copy_to_user(m.msg_name, &a, have);
         copy_to_user((char *)umsg + MSG_NAMELEN_OFF, &full, sizeof(full)); /* msg_namelen */
     }
-    copy_to_user((char *)umsg + MSG_FLAGS_OFF, &mflags, sizeof(mflags));
-    return r;
-}
-
-/* Unix recvmsg control data: SCM_CREDENTIALS, then the passed files as new
- * fds (SCM_RIGHTS), then the control length and truncation flags. */
-static void recvmsg_unix_cmsg(socket_t *s, void *umsg, k_msghdr m,
-                              int have_cred, int32_t cr_pid, uint32_t cr_uid, uint32_t cr_gid,
-                              void **cfiles, int ncf, int truncated, int msg_trunc)
-{
-    /* SCM_CREDENTIALS first, as Linux orders them: the sender's pid, uid, gid,
-     * when this socket asked with SO_PASSCRED */
-    uint64_t cused = 0;
-    if (s->so_passcred && have_cred && m.msg_control) {
-        /* CMSG_SPACE(sizeof(struct ucred)): 32 bytes on 64-bit, 24 on 32-bit */
+    /* SCM_CREDENTIALS with SO_PASSCRED, as Linux's netlink always gives them:
+     * the kernel's are all 0; udev drops a datagram that comes without them */
+    size_t cused = 0;
+    if (s->so_passcred && m.msg_control) {
         uint8_t cc[CMSG_ALIGN_(sizeof(k_cmsghdr) + 12)];
         k_cmsghdr h = { sizeof(k_cmsghdr) + 12, SOL_SOCKET_, 2 /* SCM_CREDENTIALS */ };
-        uint32_t cred[3] = { (uint32_t)cr_pid, cr_uid, cr_gid };
+        uint32_t cred[3] = { from.pid ? (uint32_t)pid_to_user(from.pid) : 0, from.uid, from.gid };
         memset(cc, 0, sizeof(cc));
         memcpy(cc, &h, sizeof(h));
         memcpy(cc + sizeof(h), cred, sizeof(cred));
         if (m.msg_controllen >= sizeof(cc)) {
             if (copy_to_user(m.msg_control, cc, sizeof(cc)) == 0) cused = sizeof(cc);
         } else {
-            truncated = 1;
+            mflags |= 0x08;   /* MSG_CTRUNC */
         }
+    }
+    copy_to_user((char *)umsg + MSG_CONTROLLEN_OFF, &cused, sizeof(cused));
+    copy_to_user((char *)umsg + MSG_FLAGS_OFF, &mflags, sizeof(mflags));
+    return r;
+}
+
+/* recvmsg's control buffer, filled as Linux's put_cmsg fills it: a message
+ * that does not fit is cut to the room left (its cmsg_len says so) and sets
+ * MSG_CTRUNC; with no buffer, or less room than a header, nothing is written
+ * and MSG_CTRUNC is set. */
+typedef struct { char *ctl; size_t room, used; int trunc; } cmsg_out_t;
+
+static void cmsg_out_init(cmsg_out_t *o, const k_msghdr *m)
+{
+    o->ctl = m->msg_control;
+    o->room = m->msg_control ? (size_t)m->msg_controllen : 0;
+    o->used = 0;
+    o->trunc = 0;
+}
+
+static void cmsg_put(cmsg_out_t *o, int type, const void *data, size_t dlen)
+{
+    if (!o->ctl || o->room < sizeof(k_cmsghdr)) { o->trunc = 1; return; }
+    size_t full = sizeof(k_cmsghdr) + dlen, cl = full;
+    if (cl > o->room) { o->trunc = 1; cl = o->room; }
+    k_cmsghdr h = { cl, SOL_SOCKET_, type };
+    char *dst = o->ctl + o->used;
+    if (copy_to_user(dst, &h, sizeof(h)) != 0 ||
+        (cl > sizeof(h) && copy_to_user(dst + sizeof(h), data, cl - sizeof(h)) != 0)) {
+        o->room = 0;                                     /* unwritable: no more */
+        return;
+    }
+    size_t space = CMSG_ALIGN_(full);
+    if (space > o->room) space = o->room;
+    o->used += space; o->room -= space;
+}
+
+/* SO_TIMESTAMP's control message for a skb made at sec.nsec: SCM_TIMESTAMP
+ * (29) with the arch's struct timeval, SCM_TIMESTAMPNS (35) with its struct
+ * timespec, or with SO_TS_NEW SCM_TIMESTAMP_NEW (63) / SCM_TIMESTAMPNS_NEW
+ * (64) with two 64-bit fields, which a 32-bit libc with a 64-bit time_t asks for. */
+static void cmsg_put_tstamp(cmsg_out_t *o, const socket_t *s, int64_t sec, int32_t nsec)
+{
+    if (!(s->so_tstamp & SO_TS_ON)) return;
+    int ns = (s->so_tstamp & SO_TS_NS) != 0;
+    int64_t frac = ns ? nsec : nsec / 1000;
+    if (s->so_tstamp & SO_TS_NEW) {
+        int64_t v[2] = { sec, frac };
+        cmsg_put(o, ns ? 64 : 63, v, sizeof(v));
+    } else {
+        long v[2] = { (long)sec, (long)frac };
+        cmsg_put(o, ns ? 35 : 29, v, sizeof(v));
+    }
+}
+
+/* Writes back msg_controllen and msg_flags (MSG_CTRUNC, MSG_TRUNC). */
+static void cmsg_out_done(const cmsg_out_t *o, void *umsg, int mflags)
+{
+    if (o->used) { size_t cl = o->used; copy_to_user((char *)umsg + MSG_CONTROLLEN_OFF, &cl, sizeof(cl)); }
+    if (o->trunc) mflags |= MSG_CTRUNC_;
+    if (mflags) copy_to_user((char *)umsg + MSG_FLAGS_OFF, &mflags, sizeof(mflags));
+}
+
+/* Unix recvmsg control data in Linux's order: the timestamp (datagrams only;
+ * Linux gives none on a stream), SCM_CREDENTIALS when this socket asked with
+ * SO_PASSCRED, then the passed files as new fds (SCM_RIGHTS). */
+static void recvmsg_unix_cmsg(socket_t *s, void *umsg, k_msghdr m,
+                              int have_cred, int32_t cr_pid, uint32_t cr_uid, uint32_t cr_gid,
+                              const skb_tstamp_t *ts,
+                              void **cfiles, int ncf, int truncated, int msg_trunc)
+{
+    cmsg_out_t o;
+    cmsg_out_init(&o, &m);
+    if (ts->set && s->type != SOCK_STREAM) cmsg_put_tstamp(&o, s, ts->sec, ts->nsec);
+    if (s->so_passcred && have_cred) {
+        uint32_t cred[3] = { (uint32_t)cr_pid, cr_uid, cr_gid };   /* struct ucred */
+        cmsg_put(&o, 2 /* SCM_CREDENTIALS */, cred, sizeof(cred));
     }
     if (ncf > 0) {                                       /* install fds + build cmsg */
         process_t *p = task_current();
-        int maxfds = (m.msg_control && m.msg_controllen >= cused + sizeof(k_cmsghdr))
-                   ? (int)((m.msg_controllen - cused - sizeof(k_cmsghdr)) / sizeof(int)) : 0;
+        int maxfds = (o.ctl && o.room >= sizeof(k_cmsghdr))
+                   ? (int)((o.room - sizeof(k_cmsghdr)) / sizeof(int)) : 0;
         int newfds[SKB_SCM_MAX]; int nf = 0;
         for (int i = 0; i < ncf; i++) {
             vfs_file_t *vf = (vfs_file_t *)cfiles[i];
@@ -2620,23 +2729,10 @@ static void recvmsg_unix_cmsg(socket_t *s, void *umsg, k_msghdr m,
             else if (nf < maxfds) { int nfd = fd_alloc(p->fds, vf); if (nfd >= 0) newfds[nf++] = nfd; vfs_file_put(vf); }
             else { vfs_file_put(vf); truncated = 1; }
         }
-        if (nf > 0) {
-            uint8_t cb[sizeof(k_cmsghdr) + SKB_SCM_MAX * sizeof(int)];
-            k_cmsghdr *ch = (k_cmsghdr *)cb;
-            ch->cmsg_len = sizeof(k_cmsghdr) + (uint64_t)nf * sizeof(int);
-            ch->cmsg_level = SOL_SOCKET_; ch->cmsg_type = SCM_RIGHTS_;
-            memcpy(cb + sizeof(k_cmsghdr), newfds, (size_t)nf * sizeof(int));
-            copy_to_user((char *)m.msg_control + cused, cb, ch->cmsg_len);
-            /* Linux counts CMSG_SPACE, the padded size, up to what the buffer had */
-            size_t space = CMSG_ALIGN_(ch->cmsg_len);
-            cused += space < m.msg_controllen - cused ? space : m.msg_controllen - cused;
-        }
+        if (nf > 0) cmsg_put(&o, SCM_RIGHTS_, newfds, (size_t)nf * sizeof(int));
     }
-    if (cused) { size_t cl = (size_t)cused; copy_to_user((char *)umsg + MSG_CONTROLLEN_OFF, &cl, sizeof(cl)); }
-    if (truncated || msg_trunc) {
-        int fl = (truncated ? MSG_CTRUNC_ : 0) | (msg_trunc ? MSG_TRUNC_ : 0);
-        copy_to_user((char *)umsg + MSG_FLAGS_OFF, &fl, sizeof(fl));
-    }
+    if (truncated) o.trunc = 1;
+    cmsg_out_done(&o, umsg, msg_trunc ? MSG_TRUNC_ : 0);
 }
 
 /* AF_UNIX: dequeue ourselves so we can coalesce stream data AND pick up any
@@ -2652,6 +2748,7 @@ static long recvmsg_unix(socket_t *s, int fd, int flags, void *umsg, k_msghdr m,
     void **cfiles __attribute__((cleanup(kptr_put))) = NULL;
     int ncf = 0, truncated = 0, fault = 0;
     int have_cred = 0; int32_t cr_pid = 0; uint32_t cr_uid = 0, cr_gid = 0;
+    skb_tstamp_t ts = { 0, 0, 0 };
     int msg_trunc = 0;
     size_t full = 0;   /* a cut datagram's real length */
 
@@ -2684,6 +2781,7 @@ static long recvmsg_unix(socket_t *s, int fd, int flags, void *umsg, k_msghdr m,
         if (!have_cred) {
             have_cred = 1;
             cr_pid = skb->cred_pid; cr_uid = skb->cred_uid; cr_gid = skb->cred_gid;
+            ts.sec = skb->tstamp_sec; ts.nsec = skb->tstamp_nsec; ts.set = 1;
         }
 
         size_t off = 0;                                  /* scatter into iovecs */
@@ -2725,7 +2823,7 @@ static long recvmsg_unix(socket_t *s, int fd, int flags, void *umsg, k_msghdr m,
             break;
     }
 
-    recvmsg_unix_cmsg(s, umsg, m, have_cred, cr_pid, cr_uid, cr_gid,
+    recvmsg_unix_cmsg(s, umsg, m, have_cred, cr_pid, cr_uid, cr_gid, &ts,
                       cfiles, ncf, truncated, msg_trunc);
     if (fault && !total) return -EFAULT;
     return (long)((msg_trunc && (flags & MSG_TRUNC_)) ? full : total);
@@ -2769,9 +2867,15 @@ static long sys_recvmsg(int fd, void *umsg, int flags)
     if (iov_total(iov, m.msg_iovlen) == 0 && (!s || s->type == SOCK_STREAM)) return 0;
     uint32_t nl = m.msg_namelen;
     int mflags = 0;
-    long r = do_recviov(fd, iov, m.msg_iovlen, flags, &mflags, m.msg_name, m.msg_name ? &nl : (uint32_t *)0);
+    skb_tstamp_t ts = { 0, 0, 0 };
+    long r = do_recviov(fd, iov, m.msg_iovlen, flags, &mflags, m.msg_name, m.msg_name ? &nl : (uint32_t *)0, &ts);
     if (r >= 0 && m.msg_name) copy_to_user((char *)umsg + MSG_NAMELEN_OFF, &nl, sizeof(nl));
-    if (r >= 0 && mflags) copy_to_user((char *)umsg + MSG_FLAGS_OFF, &mflags, sizeof(mflags));
+    if (r >= 0) {
+        cmsg_out_t o;
+        cmsg_out_init(&o, &m);
+        if (ts.set && s) cmsg_put_tstamp(&o, s, ts.sec, ts.nsec);   /* UDP, TCP, raw, packet */
+        cmsg_out_done(&o, umsg, mflags);
+    }
     return r;
 }
 
@@ -2885,6 +2989,36 @@ static long sys_getpeername(int fd, void *uaddr, uint32_t *addrlen)
 #define SO_PRIORITY    12
 #define SO_BSDCOMPAT   14
 #define SO_OOBINLINE   10
+/* receive timestamps: the _OLD numbers carry the arch's timeval/timespec,
+ * the _NEW ones two 64-bit fields (same numbers on every arch here) */
+#define SO_TIMESTAMP_OLD    29
+#define SO_TIMESTAMPNS_OLD  35
+#define SO_TIMESTAMP_NEW    63
+#define SO_TIMESTAMPNS_NEW  64
+
+/* As Linux's sock_set_timestamp: on, SO_TIMESTAMP* chooses the timeval form
+ * and SO_TIMESTAMPNS* the timespec one, _NEW the 64-bit layout; off, any of
+ * the four clears them all. */
+static void sock_set_tstamp(socket_t *s, int opt, int on)
+{
+	if (!on) { s->so_tstamp = 0; return; }
+	int ns = opt == SO_TIMESTAMPNS_OLD || opt == SO_TIMESTAMPNS_NEW;
+	int nw = opt == SO_TIMESTAMP_NEW || opt == SO_TIMESTAMPNS_NEW;
+	s->so_tstamp = (uint8_t)(SO_TS_ON | (ns ? SO_TS_NS : 0) | (nw ? SO_TS_NEW : 0));
+}
+
+/* As Linux's sock_getsockopt: each name answers 1 only for its own form */
+static int sock_get_tstamp(const socket_t *s, int opt)
+{
+	int on = (s->so_tstamp & SO_TS_ON) != 0, ns = (s->so_tstamp & SO_TS_NS) != 0;
+	int nw = (s->so_tstamp & SO_TS_NEW) != 0;
+	switch (opt) {
+	case SO_TIMESTAMP_OLD:   return on && !nw && !ns;
+	case SO_TIMESTAMPNS_OLD: return ns && !nw;
+	case SO_TIMESTAMP_NEW:   return on && nw;
+	default:                 return ns && nw;   /* SO_TIMESTAMPNS_NEW */
+	}
+}
 
 /* Ranix-native firewall control: a setsockopt level whose option value is one
  * filter command line ("drop tcp dport 9999", "flush"); getsockopt renders the
@@ -2991,6 +3125,17 @@ static long sock_bind_to_device(socket_t *s, const void *val, uint32_t len)
 	return 0;
 }
 
+/* SOL_NETLINK options take an int; those netlink.c does not handle are
+ * accepted with no effect */
+static long sockopt_netlink(socket_t *s, int opt, const void *val, uint32_t len)
+{
+	int v = 0;
+	if (len < sizeof(int)) return -EINVAL;
+	if (!val || copy_from_user(&v, val, sizeof(int)) != 0) return -EFAULT;
+	long r = netlink_setsockopt(s, opt, v);
+	return r == 1 ? 0 : r;
+}
+
 static long sys_setsockopt(int fd, int lv, int opt, const void *val, uint32_t len)
 {
 	socket_t *s = fd_to_sock(fd);
@@ -3012,6 +3157,9 @@ static long sys_setsockopt(int fd, int lv, int opt, const void *val, uint32_t le
 	/* classic BPF socket filters: packet sockets run them (kernel/net/packet.c) */
 	if (lv == SO_SOL_SOCKET && (opt == 26 || opt == 27 || opt == 44))
 		return sock_filter_setopt(s, opt, val, len);
+
+	/* SOL_NETLINK: multicast group membership (kernel/net/netlink.c) */
+	if (s->domain == AF_NETLINK && lv == 270 /* SOL_NETLINK */) return sockopt_netlink(s, opt, val, len);
 
 	/* SOL_PACKET: versions, the TPACKET_V2 ring, memberships (kernel/net/packet.c) */
 	if (s->domain == AF_PACKET && lv == 263 /* SOL_PACKET */)
@@ -3061,9 +3209,7 @@ static long sys_setsockopt(int fd, int lv, int opt, const void *val, uint32_t le
 		case SO_KEEPALIVE:  s->so_keepalive = iv ? 1 : 0; return 0;
 		case SO_NO_CHECK:   s->so_no_check = iv ? 1 : 0; return 0;   /* UDP goes without a checksum here anyway */
 		case SO_RCVBUF:     /* past the limit only with SO_RCVBUFFORCE (Linux) */
-			s->so_rcvbuf = (uint32_t)(iv < 0 ? 0 : iv);
-			if (s->so_rcvbuf > SOCK_RCVBUF_MAX) s->so_rcvbuf = SOCK_RCVBUF_MAX;
-			return 0;
+			s->so_rcvbuf = (uint32_t)(iv < 0 ? 0 : iv > (int)SOCK_RCVBUF_MAX ? (int)SOCK_RCVBUF_MAX : iv); return 0;
 		case SO_SNDBUF:     s->so_sndbuf = (uint32_t)(iv < 0 ? 0 : iv); return 0;
 		case 32: case 33:   /* SO_SNDBUFFORCE, SO_RCVBUFFORCE: past the limits, for the admin */
 			if (!capable_task(task_current(), CAP_NET_ADMIN)) return -EPERM;
@@ -3073,6 +3219,9 @@ static long sys_setsockopt(int fd, int lv, int opt, const void *val, uint32_t le
 		case SO_ERROR: case SO_TYPE: case SO_ACCEPTCONN: case SO_PROTOCOL: case SO_DOMAIN:
 			return -ENOPROTOOPT;   /* read-only */
 		case SO_PASSCRED:   s->so_passcred = iv ? 1 : 0; return 0;
+		case SO_TIMESTAMP_OLD: case SO_TIMESTAMPNS_OLD:
+		case SO_TIMESTAMP_NEW: case SO_TIMESTAMPNS_NEW:
+			sock_set_tstamp(s, opt, iv != 0); return 0;
 		case SO_OOBINLINE:  s->so_oobinline = iv ? 1 : 0; return 0;   /* kept, no effect here */
 		case SO_BROADCAST:  s->so_broadcast = iv ? 1 : 0; return 0;
 		case SO_DONTROUTE:  s->so_dontroute = iv ? 1 : 0; return 0;
@@ -3234,6 +3383,9 @@ static long sys_getsockopt(int fd, int lv, int opt, void *val, uint32_t *len)
 		case SO_KEEPALIVE:  out = s->so_keepalive; break;
 		case SO_NO_CHECK:   out = s->so_no_check; break;
 		case SO_PASSCRED:   out = s->so_passcred; break;
+		case SO_TIMESTAMP_OLD: case SO_TIMESTAMPNS_OLD:
+		case SO_TIMESTAMP_NEW: case SO_TIMESTAMPNS_NEW:
+		                    out = sock_get_tstamp(s, opt); break;
 		case SO_OOBINLINE:  out = s->so_oobinline; break;
 		case SO_BROADCAST:  out = s->so_broadcast; break;
 		case SO_DONTROUTE:  out = s->so_dontroute; break;
@@ -3503,3 +3655,6 @@ out:
  * inheriting them does on Linux (CVE-2020-29373: io_uring past a chroot) */
 long net_sendmsg_fd(int fd, const void *umsg, int flags) { return sys_sendmsg(fd, umsg, flags); }
 long net_recvmsg_fd(int fd, void *umsg, int flags)       { return sys_recvmsg(fd, umsg, flags); }
+
+/* the fd is a socket: readv/writev take the message path (kernel/sys/syscall_io.c) */
+int fd_is_socket(int fd) { return fd_to_sock(fd) != NULL; }

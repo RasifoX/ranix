@@ -1570,6 +1570,43 @@ static int pidfd_poll(vfs_file_t *f)
 static vfs_fops_t pidfd_fops = { .close = pidfd_close_vfs, .poll = pidfd_poll, .poll_keyed = 1,
                                  .anon_name = "[pidfd]" };
 
+/* The "Pid:" and "NSpid:" lines of a pidfd's /proc/<pid>/fdinfo, as Linux's
+ * pidfd_show_fdinfo: the process's number in the reader's pid namespace (0
+ * when it is not visible there), then one per namespace from there down to its
+ * own; -1 once it is gone. systemd reads Pid: to learn whom a pidfd from
+ * pidfd_spawn names, and treats a pidfd without it as no pidfd (ENOTTY), so no
+ * service started. 0 for any other file. */
+int pidfd_fdinfo(vfs_file_t *f, char *buf, size_t sz)
+{
+	if (!f || !f->inode || f->inode->fops != &pidfd_fops || sz < 64) return 0;
+	pid_t pid = (pid_t)(uint64_t)f->inode->priv;
+	process_t *t = pid > 0 ? proc_get(pid) : NULL;
+	if (t && t->start_tick > f->inode->ino) { proc_put(t); t = NULL; }   /* the pid was taken again */
+	size_t n = 0;
+	#define PUT(s) do { for (const char *q_ = (s); *q_ && n + 1 < sz; q_++) buf[n++] = *q_; } while (0)
+	#define NUM(v) do { char d_[24]; int k_ = 0; uint64_t x_ = (v); \
+		do { d_[k_++] = (char)('0' + x_ % 10); x_ /= 10; } while (x_); \
+		while (k_ && n + 1 < sz) buf[n++] = d_[--k_]; } while (0)
+	if (!t) { PUT("Pid:\t-1\nNSpid:\t-1\n"); buf[n] = 0; return (int)n; }
+	pid_namespace_t *mine = current_pid_ns();
+	int from = -1;
+	for (int i = 0; i < t->pid_levels; i++)
+		if (t->pidnrs[i].ns == mine) { from = i; break; }
+	if (t->pid_levels == 0) { PUT("Pid:\t"); NUM((uint64_t)t->pid); PUT("\nNSpid:\t"); NUM((uint64_t)t->pid); }
+	else if (from < 0) PUT("Pid:\t0\nNSpid:\t0");
+	else {
+		PUT("Pid:\t"); NUM((uint64_t)t->pidnrs[from].nr);
+		PUT("\nNSpid:");
+		for (int i = from; i < t->pid_levels; i++) { PUT("\t"); NUM((uint64_t)t->pidnrs[i].nr); }
+	}
+	PUT("\n");
+	#undef PUT
+	#undef NUM
+	proc_put(t);
+	buf[n] = 0;
+	return (int)n;
+}
+
 /* As Linux's pidfd_open: PIDFD_NONBLOCK is O_NONBLOCK (0x80 on mips, so not a
  * fixed 0x800), the fd is always close-on-exec and opened O_RDWR (LTP
  * pidfd_open01, 04). */
@@ -2332,11 +2369,17 @@ static long exec_load_interp(process_t *p, vm_space_t *new_vm, const elf_info_t 
 		ipath = iabs;
 	}
 	vfs_stat_t ist = {0};
-	int ifd = (vfs_stat(ipath, &ist) != 0 || ist.size == 0) ? -1 : vfs_open_exec(ipath);   /* PT_INTERP: open_exec too */
+	/* a missing interpreter is ENOENT, as Linux's open_exec of it (a glibc
+	 * program on a system without glibc); an empty one has no header to read,
+	 * EIO (Linux 5.15 measured). The bare -1 used for both read as -EPERM:
+	 * "Operation not permitted". */
+	int ifd = vfs_stat(ipath, &ist) != 0 ? -ENOENT
+	        : ist.size == 0              ? -EIO
+	        : vfs_open_exec(ipath);   /* PT_INTERP: open_exec too */
 	if (iabs) kfree(iabs);
 	/* a refused interpreter is the refusal (Landlock without EXECUTE on the
 	 * loader, a 0644 loader), as Linux's open_exec of it: EACCES, not ENOEXEC */
-	if (ifd == -EACCES || ifd == -EPERM) return ifd;
+	if (ifd == -EACCES || ifd == -EPERM || ifd == -ENOENT || ifd == -EIO) return ifd;
 	if (ifd < 0) return -ENOEXEC;
 
 	elf_info_t ii = {0};
@@ -2445,7 +2488,7 @@ static void exec_apply_creds(process_t *p, uid_t new_euid, gid_t new_egid)
 	/* a setuid/setgid exec drops the ambient set, as on Linux; every exec
 	 * clears keepcaps */
 	if (new_euid != p->uid || new_egid != p->gid) p->cap_ambient = 0;
-	p->keepcaps = 0;
+	p->securebits &= ~SECBIT_KEEP_CAPS;
 	p->euid = new_euid; p->suid = new_euid;
 	p->egid = new_egid; p->sgid = new_egid;
 	p->fs_uid_set = p->fs_gid_set = 0;   /* fsuid/fsgid = the new euid/egid */
@@ -2455,7 +2498,7 @@ static void exec_apply_creds(process_t *p, uid_t new_euid, gid_t new_egid)
 	 * P'(effective)   = P'(permitted)   (if new euid == 0, keep all)
 	 * P'(inheritable) = P(inheritable)  (unchanged)
 	 * Root gets full caps, others keep only inherited subset */
-	if (new_euid == 0) {   /* as Linux: P' = P(inheritable) | bounding set */
+	if (new_euid == 0 && !(p->securebits & SECBIT_NOROOT)) {   /* as Linux: P' = P(inheritable) | bounding set */
 		p->cap_permitted   = (p->cap_inheritable | ~p->cap_bset_dropped) & CAP_FULL;   /* only the capabilities there are */
 		p->cap_effective   = p->cap_permitted;
 	} else {

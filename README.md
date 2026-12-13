@@ -27,6 +27,8 @@ Quit QEMU with `Ctrl-A` then `X`.
 
 ## More
 
+- Building the kernel alone, `make install`, headers: `docs/BUILDING.md`
+- Putting a distribution on Ranix: `docs/DISTRO.md`
 - Documentation: https://ranix.org/docs/ (building, running in QEMU, hardware)
 - Releases and signed tarballs: https://ranix.org/releases/
 - Bugs and questions: https://github.com/RasifoX/ranix/issues

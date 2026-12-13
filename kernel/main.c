@@ -29,6 +29,8 @@
 #include <kernel/tty/fb_tty.h>
 #include <kernel/tty/splash.h>
 #include <kernel/vfs.h>
+#include <kernel/rootfs.h>
+#include <kernel/errno.h>
 #include <kernel/init.h>
 #include <kernel/sync.h>
 #include <kernel/hungtask.h>
@@ -374,6 +376,9 @@ static void mount_first_disk(void)
 	int total = block_device_count();
 	/* Booting beside another OS: leave its filesystems alone. */
 	if (cmdline_has("ranix.noautomount") || cmdline_has("ranix.safe")) total = 0;
+	/* root= names the system's disk: init mounts the rest from its fstab, as
+	 * on Linux, and the root device is not taken for /mnt first */
+	if (rootfs_wanted()) total = 0;
 	int mounted = 0;
 	for (int pass = 0; pass < 2 && !mounted; pass++)
 	for (int bi = 0; bi < total; bi++) {
@@ -456,8 +461,9 @@ static uint8_t *read_whole(const char *path, size_t *len)
 /* init as a script: "#!INTERPRETER [ONE ARGUMENT]" on its first line, run as
  * INTERPRETER [ARGUMENT] SCRIPT, as execve does for any program and Linux's
  * kernel_init for init. Before, only an ELF init ran and a script one stopped
- * the boot with "elf_load failed" (a busybox initramfs's /init, the modem). */
-static void start_init_script(const char *path, const uint8_t *buf, size_t len)
+ * the boot with "elf_load failed" (a busybox initramfs's /init, the modem).
+ * 0 when it started, else a negative errno. */
+static int start_init_script(const char *path, const uint8_t *buf, size_t len)
 {
 	char line[128];
 	size_t n = 0;
@@ -469,64 +475,89 @@ static void start_init_script(const char *path, const uint8_t *buf, size_t len)
 	while (*arg && *arg != ' ' && *arg != '\t') arg++;
 	if (*arg) { *arg++ = 0; while (*arg == ' ' || *arg == '\t') arg++; }
 	for (char *e = arg + strlen(arg); e > arg && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r'); ) *--e = 0;
-	if (!*interp) { kprintf(KERN_ERR "init: %s: #! with no interpreter\n", path); return; }
+	if (!*interp) { kprintf(KERN_ERR "init: %s: #! with no interpreter\n", path); return -ENOEXEC; }
 	size_t ilen;
 	uint8_t *ibuf = read_whole(interp, &ilen);
-	if (!ibuf) { kprintf(KERN_ERR "init: %s: interpreter %s cannot be read\n", path, interp); return; }
+	if (!ibuf) { kprintf(KERN_ERR "init: %s: interpreter %s cannot be read\n", path, interp); return -ENOENT; }
 	const char *argv[4] = { interp, *arg ? arg : path, *arg ? path : NULL, NULL };
 	if (!cmdline_has("quiet"))
 		kprintf(KERN_INFO "init: starting %s through %s\n", path, interp);
-	proc_exec_argv(interp, ibuf, ilen, argv);
+	pid_t pid = proc_exec_argv(interp, ibuf, ilen, argv);
 	kfree(ibuf);
+	return pid < 0 ? -ENOEXEC : 0;
 }
 
-/* Start init (PID 1) as the primary task */
+/* Linux's run_init_process: 0 when path runs as PID 1, else a negative errno
+ * (-ENOENT: no such file, the caller tries the next) */
+static int run_init(const char *path)
+{
+	vfs_stat_t st = {0};
+	if (vfs_stat(path, &st) != 0) return -ENOENT;
+	if (S_ISDIR(st.mode)) return -EACCES;
+	size_t len;
+	uint8_t *buf = read_whole(path, &len);
+	if (!buf) return -EIO;
+	int r;
+	if (len > 2 && buf[0] == '#' && buf[1] == '!') {
+		r = start_init_script(path, buf, len);
+	} else {
+		if (!cmdline_has("quiet"))
+			kprintf(KERN_INFO "init: starting %s\n", path);
+		r = proc_exec(path, buf, len) < 0 ? -ENOEXEC : 0;
+	}
+	kfree(buf);
+	return r;
+}
+
+/* Start init (PID 1), in Linux's order (init/main.c kernel_init):
+ *  1. rdinit= (default /init) when the initramfs has it: an initramfs that
+ *     finds and mounts the real root itself;
+ *  2. else root= (kernel/rootfs.c): the disk is mounted on / and init comes
+ *     from it;
+ *  3. init= if given, a stop if it cannot run;
+ *  4. /sbin/init, /etc/init, /bin/init, /bin/sh, the first that runs. */
 static void start_init(void)
 {
-	static const char *init_candidates[] = {
-		NULL, /* filled from cmdline init= */
-		"/sbin/init",
-		"/etc/init",
-		"/bin/init",
-		"/bin/sh",
-		NULL
-	};
-	char cmdline_init_buf[256] = {0};
-	if (cmdline_get("init", cmdline_init_buf, sizeof(cmdline_init_buf)))
-		init_candidates[0] = cmdline_init_buf;
-
-	vfs_stat_t st = {0};
-	const char *init_path = NULL;
-	for (int i = 0; i < 5; i++) {
-		if (!init_candidates[i]) continue;
-		if (vfs_stat(init_candidates[i], &st) == 0 && st.size > 0) {
-			init_path = init_candidates[i];
-			break;
-		}
+	static const char *const defaults[] = { "/sbin/init", "/etc/init", "/bin/init", "/bin/sh" };
+	static char msg[300];
+	char path[256];
+	if (!cmdline_get("rdinit", path, sizeof path) || !path[0])
+		memcpy(path, "/init", 6);
+	vfs_stat_t st;
+	if (vfs_stat(path, &st) == 0) {
+		int r = run_init(path);
+		if (r == 0) return;
+		kprintf(KERN_ERR "Failed to execute %s (error %d)\n", path, r);
+	} else if (rootfs_wanted()) {
+		rootfs_mount();
 	}
 
-	if (init_path) {
-		uint8_t *buf = kmalloc(st.size);
-		if (buf) {
-			int fd = vfs_open(init_path, O_RDONLY, 0);
-			if (fd >= 0) {
-				vfs_read(fd, buf, st.size);
-				vfs_close(fd);
-				if (st.size > 2 && buf[0] == '#' && buf[1] == '!') {
-					start_init_script(init_path, buf, st.size);
-				} else {
-					if (!cmdline_has("quiet"))
-						kprintf(KERN_INFO "init: starting %s\n", init_path);
-					proc_exec(init_path, buf, st.size);
-				}
-			} else {
-				kprintf(KERN_ERR "init: vfs_open %s failed\n", init_path);
-			}
-			kfree(buf);
-		}
-	} else {
-		kpanic("init: no init binary found");
+	if (cmdline_get("init", path, sizeof path) && path[0]) {
+		int r = run_init(path);
+		if (r == 0) return;
+		const char *pre = "Requested init ", *post = " failed (error ";
+		size_t n = 0, l;
+		l = strlen(pre);  memcpy(msg + n, pre, l);  n += l;
+		l = strlen(path); memcpy(msg + n, path, l); n += l;
+		l = strlen(post); memcpy(msg + n, post, l); n += l;
+		char num[8];
+		int k = 0, v = -r;
+		do { num[k++] = (char)('0' + v % 10); v /= 10; } while (v && k < 7);
+		msg[n++] = '-';
+		while (k) msg[n++] = num[--k];
+		msg[n++] = ')';
+		msg[n++] = '.';
+		msg[n] = '\0';
+		kpanic(msg);
 	}
+	for (size_t i = 0; i < sizeof defaults / sizeof defaults[0]; i++) {
+		int r = run_init(defaults[i]);
+		if (r == 0) return;
+		if (r != -ENOENT)
+			kprintf(KERN_ERR "Starting init: %s exists but couldn't execute it (error %d)\n", defaults[i], r);
+	}
+	kpanic("No working init found.  Try passing init= option to kernel. "
+	       "See Linux Documentation/admin-guide/init.rst for guidance.");
 }
 
 /* cpu0 after boot: run woken tasks, poll the network, sleep when idle. A task

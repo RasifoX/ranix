@@ -7,14 +7,16 @@
 #include <uapi/types.h>
 #include <drivers/usb/hid_kbd.h>
 #include <drivers/input/ps2.h>
+#include <kernel/input_dev.h>
 #include <kernel/time.h>
 #include <kernel/board.h>
 
-/* Key repeat: PS/2 keyboards do it themselves, USB ones leave it to the host. */
+/* Key repeat: PS/2 keyboards do it themselves, USB ones leave it to the host,
+ * at the delay and period of the keyboard's evdev device (EVIOCSREP sets them,
+ * Linux's 250 ms and 33 ms until then). One key repeats at a time. */
 static volatile uint16_t rep_code;
+static struct input_dev *volatile rep_dev;
 static volatile uint64_t rep_at;
-#define REP_DELAY_MS 400u
-#define REP_EVERY_MS 33u
 
 #define E0 0x100
 /* HID usage 0x04.. to scancode set 1, E0 for the extended ones */
@@ -40,12 +42,16 @@ static uint16_t usage_code(uint8_t u)
 	return hid_sc[u - 4];
 }
 
-static void key_change(uint16_t code, int down)
+static void key_change(struct input_dev *d, uint8_t usage, int down)
 {
+	uint16_t code = usage_code(usage);
 	if (!code) return;
-	input_usb_key(code, down);
+	input_usb_key(d, code, down, 0x70000u | usage);
 	if (down) {
-		rep_at = kernel_ticks + REP_DELAY_MS * TIMER_HZ / 1000;
+		int delay, period;
+		input_dev_rep(d, &delay, &period);
+		rep_at = kernel_ticks + (uint64_t)delay * TIMER_HZ / 1000;
+		rep_dev = d;
 		rep_code = code;
 	} else if (rep_code == code) {
 		rep_code = 0;
@@ -59,18 +65,18 @@ static int in_report(const uint8_t *r, uint8_t u)
 	return 0;
 }
 
-void hid_kbd_report(uint8_t prev[8], const uint8_t *r)
+void hid_kbd_report(struct input_dev *d, uint8_t prev[8], const uint8_t *r)
 {
 	if (r[2] == 1) return;                 /* too many keys held: nothing is known */
-	for (int i = 0; i < 8; i++)
+	for (int i = 0; i < 8; i++)            /* the modifiers: usages E0..E7 */
 		if ((r[0] ^ prev[0]) & (1u << i))
-			input_usb_key(hid_mod[i], (r[0] >> i) & 1);
+			input_usb_key(d, hid_mod[i], (r[0] >> i) & 1, 0x700E0u + (uint32_t)i);
 	for (int i = 2; i < 8; i++)
 		if (prev[i] && !in_report(r, prev[i]))
-			key_change(usage_code(prev[i]), 0);
+			key_change(d, prev[i], 0);
 	for (int i = 2; i < 8; i++)
 		if (r[i] && !in_report(prev, r[i]))
-			key_change(usage_code(r[i]), 1);
+			key_change(d, r[i], 1);
 	for (int i = 0; i < 8; i++) prev[i] = r[i];
 }
 
@@ -83,7 +89,9 @@ void hid_kbd_repeat_run(void)
 {
 	uint16_t c = rep_code;
 	if (c && (int64_t)(kernel_ticks - rep_at) >= 0) {
-		rep_at = kernel_ticks + REP_EVERY_MS * TIMER_HZ / 1000;
-		input_usb_key(c, 1);
+		int delay, period;
+		input_dev_rep(rep_dev, &delay, &period);
+		rep_at = kernel_ticks + (uint64_t)(period > 0 ? period : 33) * TIMER_HZ / 1000;
+		input_usb_key(rep_dev, c, 1, 0);   /* as Linux's autorepeat: the key alone, value 2 */
 	}
 }

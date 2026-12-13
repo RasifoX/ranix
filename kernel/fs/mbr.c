@@ -35,6 +35,22 @@ typedef struct __attribute__((packed)) {
 	uint16_t  signature;
 } mbr_t;
 
+/* Linux's PARTUUID of an MBR partition: the disk signature (bytes 440..443) and
+ * the table slot, "SSSSSSSS-PP" in lower case. None when the signature is 0. */
+static void mbr_part_uuid(block_device_t *pd, const uint8_t *sector, int slot)
+{
+	static const char hx[] = "0123456789abcdef";
+	uint32_t sig = (uint32_t)sector[440] | ((uint32_t)sector[441] << 8) |
+	               ((uint32_t)sector[442] << 16) | ((uint32_t)sector[443] << 24);
+	if (!sig) return;
+	char *u = pd->part_uuid;
+	for (int k = 0; k < 8; k++) u[k] = hx[(sig >> (28 - 4 * k)) & 15];
+	u[8] = '-';
+	u[9] = hx[(slot >> 4) & 15];
+	u[10] = hx[slot & 15];
+	u[11] = '\0';
+}
+
 int mbr_probe(block_device_t *dev)
 {
 	uint64_t sec_phys = (uint64_t)buddy_alloc(0);
@@ -80,6 +96,7 @@ int mbr_probe(block_device_t *dev)
 		block_device_t *pd = block_partition_add(dev, start, size, found, NULL);
 		if (!pd) break;
 		pd->part_no = i + 1;   /* Linux numbers by table slot: sda1..sda4 */
+		mbr_part_uuid(pd, sector, i + 1);
 		kprintf(KERN_INFO "mbr: %s type=0x%02x start=%u size=%u\n",
 		        pd->name, e->type, e->lba_start, e->lba_size);
 		found++;

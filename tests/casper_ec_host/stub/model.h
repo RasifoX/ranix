@@ -42,5 +42,6 @@ void        hw_kv(hw_out_t *o, const char *key, uint64_t v);
 void        hw_end(hw_out_t *o);
 #define SW_LID 0x00
 void        input_report_switch(uint16_t code, int32_t value);
+void        input_lid_switch_add(int shut);
 void        backlight_unblank(void);
 #endif

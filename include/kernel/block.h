@@ -113,7 +113,14 @@ enum { LOOP_ATTR_BACKING, LOOP_ATTR_OFFSET, LOOP_ATTR_SIZELIMIT, LOOP_ATTR_AUTOC
        LOOP_ATTR_PARTSCAN, LOOP_ATTR_DIO };
 int  loop_attr(block_device_t *dev, int which, char *buf, size_t cap);   /* length, -1: no such file */
 
+/* A device event (uevent) for b, e.g. "add" when it is registered; kernel/fs/sysfs.c */
+void sysfs_block_uevent(block_device_t *b, const char *action);
+
 block_device_t *block_device_find(const char *name);
+/* Linux's name for dev ("vda1", "sda", "nvme0n1p2"), as root= and fstab say it */
+void block_linux_name(const block_device_t *dev, char *out, size_t cap);
+/* The root device takes writes (kernel/rootfs.c; root= named it) */
+void block_root_writable(block_device_t *dev);
 block_device_t *block_device_find_part(const char *label);   /* by GPT label */
 int  block_device_count(void);
 block_device_t *block_device_get(int index);

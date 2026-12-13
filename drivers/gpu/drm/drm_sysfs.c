@@ -5,7 +5,8 @@
 /*
  * The /sys entries libdrm and Mesa's loader read to find a DRM device and its bus:
  *
- *   /sys/dev/char/226:{0,128}/{dev,uevent,subsystem@,device/}
+ *   /sys/dev/char/226:{0,128}/{dev,uevent,subsystem@,device/}  (and the input
+ *   nodes' 13:M links, from drivers/input/input_sysfs.c)
  *   /sys/class/drm/{card0,renderD128}/   (the same node directories)
  *   /sys/class/drm/card0-<conn>-1/{status,enabled,dpms,modes}
  *   /sys/class/drm/version
@@ -25,6 +26,7 @@
 #include <kernel/pci.h>
 #include <kernel/proc.h>
 #include <kernel/capabilities.h>
+#include <kernel/uevent.h>
 #include "drm_priv.h"
 #include "i915/ranix_gt.h"
 
@@ -60,7 +62,7 @@ static const child_t ch_conn[]    = { { "status", F_CSTATUS }, { "enabled", F_CE
 
 /* Closed by default: what libdrm and Mesa need to find the device is world-readable,
  * as on Linux; Ranix's own control and diagnostic files are root's alone, and only
- * ranix_flip and ranix_gt take writes. */
+ * ranix_flip, ranix_gt and the nodes' uevent files take writes. */
 static uint32_t node_mode(int node)
 {
 	if (node < F_FIRST) return S_IFDIR | 0555;
@@ -68,6 +70,7 @@ static uint32_t node_mode(int node)
 	switch (node) {
 	case F_FLIP: case F_GT:     return S_IFREG | 0600;
 	case F_POWER: case F_ACPI:  return S_IFREG | 0400;
+	case F_UEV0: case F_UEV1:   return S_IFREG | 0644;   /* a write sends the event again */
 	default:                    return S_IFREG | 0444;
 	}
 }
@@ -130,6 +133,7 @@ static vfs_inode_t *dir_lookup(vfs_inode_t *dir, const char *name)
 	const child_t *c = children((int)(uintptr_t)dir->priv, &n);
 	for (int i = 0; i < n; i++)
 		if (strcmp(child_name(&c[i]), name) == 0) return mk(c[i].node);
+	if ((int)(uintptr_t)dir->priv == N_DEVCHAR) return input_sysfs_devchar_lookup(name);   /* 13:M */
 	return NULL;
 }
 
@@ -137,6 +141,11 @@ static int dir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	int n;
 	const child_t *c = children((int)(uintptr_t)dir->priv, &n);
+	if ((int)idx >= n && (int)(uintptr_t)dir->priv == N_DEVCHAR) {   /* then the input nodes */
+		if (input_sysfs_devchar_readdir(idx - (uint32_t)n, out) != 0) return -1;
+		out->next_off = idx + 1;
+		return 0;
+	}
 	if ((int)idx >= n) return -1;
 	const char *nm = child_name(&c[idx]);
 	int node = c[idx].node;
@@ -357,6 +366,14 @@ static ssize_t file_read(vfs_file_t *f, void *buf, size_t len)
 static ssize_t file_write(vfs_file_t *f, const void *buf, size_t len)
 {
 	int node = (int)(uintptr_t)f->inode->priv;
+	if (node == F_UEV0 || node == F_UEV1) {   /* udevadm trigger: the node's event again */
+		char text[512], env[128];
+		if (len >= sizeof(text)) return -EINVAL_;
+		if (copy_fop_from_user(text, buf, len) != 0) return -EFAULT_;
+		int n = gen(node, env);
+		return uevent_synth(text, len, node == F_UEV0 ? "/class/drm/card0" : "/class/drm/renderD128",
+		                    "drm", env, (size_t)n);
+	}
 	if (node != F_FLIP && node != F_GT) return -EACCES_;
 	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM_;
 	if (node == F_GT) {

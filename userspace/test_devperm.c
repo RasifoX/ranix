@@ -15,7 +15,7 @@
 
 int main(void)
 {
-	const char *paths[] = { "/dev/sata0", "/dev/vblk0", NULL };
+	const char *paths[] = { "/dev/sata0", "/dev/vda", NULL };
 	const char *disk = NULL;
 	for (int i = 0; paths[i]; i++) {
 		struct stat st;

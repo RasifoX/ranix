@@ -1,0 +1,82 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 RasifoX
+# SPDX-License-Identifier: EUPL-1.2
+# grub-mkconfig helper: one "Ranix VERSION" menu entry for every
+# /boot/ranix-VERSION that `make install` put there (x86_64, multiboot2).
+# Install as /etc/grub.d/40_ranix (mode 0755), then run update-grub or
+# grub-mkconfig -o /boot/grub/grub.cfg. See docs/DISTRO.md.
+#
+# The root= line is written as Linux distributions write theirs: root=UUID=
+# of the filesystem grub-mkconfig found mounted on / (GRUB_DEVICE_UUID, from
+# grub-probe), else root=PARTUUID=, else the device name.
+# Optional, in /etc/default/grub:
+#   GRUB_CMDLINE_RANIX="..."      more Ranix command line options
+#   GRUB_RANIX_ROOT_RW=false      do not open the root partition for writing
+# Ranix keeps every disk read-only unless ranix.disk.rw names it, so by default
+# the entry names the root partition there (GPT partitions only: the kernel
+# knows a partition by its GPT partition GUID).
+# An initramfs is added as module2 when /boot/initramfs-ranix-VERSION.cpio
+# (or .img) exists.
+set -e
+
+prefix="/usr"
+exec_prefix="/usr"
+datarootdir="/usr/share"
+: "${pkgdatadir:=${datarootdir}/grub}"
+. "$pkgdatadir/grub-mkconfig_lib"
+
+# where `make install` put the kernels; a test may point it elsewhere
+bootdir="${GRUB_RANIX_BOOT_DIR:-/boot}"
+
+case "$(uname -m)" in
+x86_64|i?86) ;;
+*) exit 0 ;;   # multiboot2 is the x86 boot path
+esac
+
+# grub-probe finds no partition GUID on some hosts (on Ranix itself: it reads
+# /proc/devices); blkid reads it from the partition table.
+if [ -z "${GRUB_DEVICE_PARTUUID}" ] && [ -b "${GRUB_DEVICE}" ] && command -v blkid >/dev/null 2>&1; then
+	GRUB_DEVICE_PARTUUID=$(blkid -s PARTUUID -o value "${GRUB_DEVICE}" 2>/dev/null || true)
+fi
+
+if [ -n "${GRUB_DEVICE_UUID}" ] && [ "${GRUB_DISABLE_LINUX_UUID}" != "true" ]; then
+	root_arg="root=UUID=${GRUB_DEVICE_UUID}"
+elif [ -n "${GRUB_DEVICE_PARTUUID}" ]; then
+	root_arg="root=PARTUUID=${GRUB_DEVICE_PARTUUID}"
+else
+	root_arg="root=${GRUB_DEVICE}"
+fi
+
+rw_arg=
+if [ "${GRUB_RANIX_ROOT_RW:-true}" = "true" ]; then
+	case "${GRUB_DEVICE_PARTUUID}" in
+	????????-????-????-????-????????????) rw_arg="ranix.disk.rw=partuuid:${GRUB_DEVICE_PARTUUID}" ;;
+	*) gettext_printf "40_ranix: the root is not on a GPT partition; it stays read-only under Ranix\n" >&2 ;;
+	esac
+fi
+
+for kernel in $(ls -1 "$bootdir"/ranix-* 2>/dev/null | sort -r -V); do
+	[ -f "$kernel" ] || continue
+	base=$(basename "$kernel")
+	version=${base#ranix-}
+	gettext_printf "Found Ranix image: %s\n" "$kernel" >&2
+
+	rel_dir=$(make_system_path_relative_to_its_root "$bootdir")
+	initrd=
+	for i in "initramfs-ranix-${version}.cpio" "initramfs-ranix-${version}.img"; do
+		if [ -f "$bootdir/$i" ]; then initrd=$i; break; fi
+	done
+	[ -n "$initrd" ] && gettext_printf "Found Ranix initramfs: %s\n" "$bootdir/$initrd" >&2
+
+	echo "menuentry 'Ranix ${version}' --class ranix --class os \$menuentry_id_option 'ranix-${version}' {"
+	if [ -n "${GRUB_DEVICE_BOOT}" ]; then
+		prepare_grub_to_access_device "${GRUB_DEVICE_BOOT}" | grub_add_tab
+	fi
+	echo "	echo	'Loading Ranix ${version} ...'"
+	args="${root_arg} ro${rw_arg:+ $rw_arg}${GRUB_CMDLINE_RANIX:+ $GRUB_CMDLINE_RANIX}"
+	echo "	multiboot2	${rel_dir}/${base} ${args}"
+	if [ -n "$initrd" ]; then
+		echo "	module2	${rel_dir}/${initrd}"
+	fi
+	echo "}"
+done

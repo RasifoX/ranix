@@ -16,6 +16,7 @@
 #include <kernel/capabilities.h>
 #include <kernel/proc.h>
 #include <kernel/errno.h>
+#include <kernel/lib/rootspec.h>
 
 #define BLKDEV_INIT_CAP 8
 /* Largest single block_read/write from the device node. A polled driver keeps
@@ -501,6 +502,7 @@ int block_device_register(block_device_t *dev)
     }
     devices[dev_cnt++] = dev;
     spin_unlock_irq(&block_lock, f);
+    sysfs_block_uevent(dev, "add");   /* udevd, if it listens, makes its links */
     return 0;
 }
 
@@ -529,12 +531,19 @@ block_device_t *block_partition_add(block_device_t *parent, uint64_t start_lba,
                                     uint64_t nr_sectors, int idx,
                                     const block_part_info_t *info)
 {
+    /* Ranix's disks (sata0, nvme0...) count partitions from 0 after a 'p':
+     * sata0p0. A disk with a Linux name not ending in a digit (vda) takes
+     * Linux's partition names, from 1 with no 'p' (vda1), which udev's
+     * persistent-storage rules and fstabs expect. */
     char nm[32];
     int n = 0;
     while (parent->name[n] && n < 28) { nm[n] = parent->name[n]; n++; }
-    nm[n++] = 'p';
-    if (idx >= 10) nm[n++] = (char)('0' + idx / 10);
-    nm[n++] = (char)('0' + idx % 10);
+    int linux_style = n > 0 && (nm[n - 1] < '0' || nm[n - 1] > '9');
+    int num = linux_style ? idx + 1 : idx;
+    if (!linux_style) nm[n++] = 'p';
+    if (num >= 100) nm[n++] = (char)('0' + num / 100 % 10);
+    if (num >= 10)  nm[n++] = (char)('0' + num / 10 % 10);
+    nm[n++] = (char)('0' + num % 10);
     nm[n]   = '\0';
 
     /* Probed again (a hot-plug disk given new media): the same name keeps its
@@ -665,4 +674,36 @@ block_device_t *block_device_get(int index)
 {
     if (index < 0 || index >= dev_cnt) return NULL;
     return devices[index];
+}
+
+/* Linux's name for dev: "vda", "sdb2", "nvme0n1p1", "mmcblk0p2". A whole disk
+ * is lettered by its place among the disks of its family, in the order they
+ * were found, as Linux names them in probe order. */
+void block_linux_name(const block_device_t *dev, char *out, size_t cap)
+{
+    const block_device_t *disk = dev->parent ? dev->parent : dev;
+    int cls = rootspec_disk_class(disk->name), index = 0;
+    uint64_t f = spin_lock_irq(&block_lock);
+    for (int i = 0; i < dev_cnt && devices[i] != disk; i++)
+        if (!devices[i]->parent && rootspec_disk_class(devices[i]->name) == cls) index++;
+    spin_unlock_irq(&block_lock, f);
+    char dn[32];
+    rootspec_linux_disk(disk->name, index, dn, sizeof dn);
+    if (dev->parent) rootspec_linux_part(dn, dev->part_no, out, cap);
+    else rootspec_linux_disk(disk->name, index, out, cap);
+}
+
+/* The device root= named holds the system: the command line that names it is
+ * the owner's decision, as ranix.disk.rw is, so it takes writes whether it is
+ * mounted ro or rw (a distribution mounts / read-only, checks it and remounts
+ * it read-write). Only this device: its disk and the disk's other partitions
+ * keep their protection. */
+void block_root_writable(block_device_t *dev)
+{
+    if (!dev->ro || !dev->drv_write) return;
+    uint64_t f = spin_lock_irq(&block_lock);
+    dev->ro = 0;
+    dev->ro_user = 0;
+    spin_unlock_irq(&block_lock, f);
+    kprintf(KERN_INFO "block: %s writable as the root device (root=)\n", dev->name);
 }

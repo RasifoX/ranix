@@ -27,6 +27,7 @@
 #define EBUSY 16
 #define ENODEV 19
 #define EINVAL 22
+#define ENOSYS 38
 
 struct input_event { struct { int64_t tv_sec, tv_usec; } time; uint16_t type, code; int32_t value; };
 typedef struct vfs_inode { void *priv; } vfs_inode_t;
@@ -37,6 +38,7 @@ typedef struct {
 	int     (*ioctl)(vfs_file_t *, uint32_t, uint64_t);
 	int     (*close)(vfs_file_t *);
 	int     (*poll)(vfs_file_t *);
+	ssize_t (*write)(vfs_file_t *, const void *, size_t);
 } vfs_fops_t;
 typedef int spinlock_t;
 #define SPINLOCK_INIT 0
@@ -59,8 +61,18 @@ static inline int task_has_actionable_signal(void) { return stub_sleeps > 0; }  
 static inline long copy_to_user(void *d, const void *s, size_t n) { memcpy(d, s, n); return 0; }
 static inline long copy_from_user(void *d, const void *s, size_t n) { memcpy(d, s, n); return 0; }
 static inline long copy_fop_to_user(void *d, const void *s, size_t n) { memcpy(d, s, n); return 0; }
+static inline long copy_fop_from_user(void *d, const void *s, size_t n) { memcpy(d, s, n); return 0; }
 static inline void *kmalloc(size_t n) { return malloc(n); }
 static inline void kfree(void *p) { free(p); }
+/* the clocks: monotonic 5 s, realtime 1000 s on, boottime 2 s on */
+static inline uint64_t mono_ns(void) { return 5000000000ULL + 250000; }
+static inline void ranix_times_at(uint64_t ns, int64_t *ms, int64_t *mn, int64_t *rs, int64_t *rn)
+{ *ms = (int64_t)(ns / 1000000000ULL); *mn = (int64_t)(ns % 1000000000ULL); *rs = *ms + 1000; *rn = *mn; }
+static inline void clock_boot_offset(int64_t *s, int64_t *n) { *s = 2; *n = 0; }
+/* the uevents sent, kept for the test */
+extern int stub_nuevents;
+extern char stub_uevents[64][1600];
+void uevent_emit(const char *action, const char *devpath, const char *subsystem, const char *env, size_t envlen);
 void devfs_register_device_gid_priv(const char *name, mode_t mode, gid_t gid, dev_t rdev, vfs_fops_t *fops, void *priv);
 void devfs_set_hidden(const char *name, int hidden);
 #endif

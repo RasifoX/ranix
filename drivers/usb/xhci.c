@@ -121,6 +121,8 @@ typedef struct {
 	uint16_t btn;
 	uint16_t x, y, w;          /* offsets */
 	uint8_t  xs, ys, ws;       /* sizes, ws 0 for no wheel */
+	uint8_t  abs;              /* X and Y absolute: a tablet (QEMU's usb-tablet, a touchscreen pointer) */
+	int32_t  xmin, xmax, ymin, ymax;   /* their logical ranges */
 } mouse_map_t;
 
 /* One interrupt IN endpoint of an interface. */
@@ -135,7 +137,7 @@ typedef struct {
 	uint64_t buf_phys;
 	mouse_map_t map;
 	hidjoy_t *joy;             /* HID_JOY: where its values sit */
-	struct input_dev *idev;    /* HID_JOY, HID_XPAD, HID_GIP: its evdev node */
+	struct input_dev *idev;    /* its evdev node: keyboards, mice, joysticks, pads */
 	uint8_t  out_addr, gip_seq; /* HID_GIP: its interrupt OUT endpoint, message number */
 	uint16_t out_mps;
 	uint8_t  prev[8];          /* keyboard: last report */
@@ -186,6 +188,7 @@ typedef struct usb_dev {
 	uint8_t   net_reset, net_resets;
 	uint16_t  vid, pid, bcd;   /* from the device descriptor */
 	uint8_t   iproduct;        /* its product string's index */
+	uint8_t   imanufacturer;   /* and its maker's */
 	uint32_t  hub_tried;
 	volatile uint32_t hub_change;
 } usb_dev_t;

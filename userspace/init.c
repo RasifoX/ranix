@@ -114,6 +114,12 @@ static void on_sigpwr(int sig)
 int main(void)
 {
     maybe_switch_root();   /* may not return (re-execs from the disk root) */
+    /* the machine's name, as a distribution's init sets it (the kernel says
+     * "(none)", as Linux): the try image is ranix-try, the test image ranix */
+    {
+        const char *hn = access("/test.sh", F_OK) == 0 ? "ranix" : "ranix-try";
+        syscall(SYS_sethostname, hn, strlen(hn));
+    }
     signal(SIGPWR, on_sigpwr);
     signal(SIGUSR1, on_shutdown_signal);
     signal(SIGUSR2, on_shutdown_signal);
@@ -172,14 +178,18 @@ int main(void)
         int n = snprintf(hello, sizeof hello,
             "\nRanix: a shell on the kernel itself, no Linux underneath.\n"
             "  Try: uname -a | cat /proc/cpuinfo | python3 | strace ls | apk.static --version%s%s\n"
-            "%s%s"
+            "%s%s%s"
             "  Leave: poweroff (or reboot)\n\n",
             access("/usr/bin/apt-get", X_OK) == 0 ? " | apt-get update" : "",
             access("/opt/arch", F_OK) == 0 ? " | pacman -Sy" : "",
             access("/srv/repo", F_OK) == 0
                 ? "  apt-get sees a small local demo repository only; packages from the network: apk.static\n" : "",
-            access("/sys/kernel/keymap", W_OK) == 0
-                ? "  Turkce Q klavye / Turkish keyboard: echo tr > /sys/kernel/keymap\n" : "");
+            access("/bin/loadkeys", X_OK) == 0
+                ? "  Turkce Q klavye / Turkish keyboard: loadkeys tr\n"
+                : access("/sys/kernel/keymap", W_OK) == 0
+                ? "  Turkce Q klavye / Turkish keyboard: echo tr > /sys/kernel/keymap\n" : "",
+            access("/bin/doom", X_OK) == 0
+                ? "  Play: doom (Freedoom; arrows move, Ctrl fires, Space opens, Esc menu)\n" : "");
         int c = open("/dev/console", O_WRONLY);
         if (c >= 0 && n > 0) { write(c, hello, (size_t)n); close(c); }
     }

@@ -21,6 +21,7 @@
 #include <kernel/nsproxy.h>
 #include <kernel/cgroup.h>
 #include <kernel/time.h>
+#include <kernel/sleep.h>
 #include <kernel/cmdline.h>
 #include <kernel/vfs.h>
 
@@ -30,9 +31,12 @@ skb_t *skb_alloc(void)
 {
     skb_t *s = kmalloc(sizeof(*s));
     if (!s) return NULL;
+    int64_t ns;
     s->data = s->buf + SKB_HEADROOM;
     s->len  = 0;
     s->looped = 0;
+    clock_real_now(&s->tstamp_sec, &ns);
+    s->tstamp_nsec = (int32_t)ns;
     s->next = NULL;
     s->scm_nfiles = 0;
     s->ext = NULL;
@@ -40,6 +44,7 @@ skb_t *skb_alloc(void)
     s->cg = NULL;
     s->cred_pid = 0;
     s->cred_uid = s->cred_gid = 0;
+    s->nl_portid = s->nl_group = 0;
     s->unix_src_len = 0;
     return s;
 }

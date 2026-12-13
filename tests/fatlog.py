@@ -29,7 +29,7 @@ head -c 100 /dev/zero | tr '\0' 'Z' | dd of=$f bs=1 seek=%(end)d conv=notrunc 2>
 echo "FATLOG boyut $(stat -c %%s $f)"
 echo "FATLOG liste $(ls /mnt | tr '\n' ' ')"
 # reading the whole file in small pieces walks its cluster chain once, not once per read
-# every disk's read count (/sys/block names it vblk0, not after /dev/vda)
+# every disk's read count, summed over /sys/block
 reads() { n=0; for b in /sys/block/*/stat; do n=$((n + $(cut -d' ' -f1 $b))); done; echo $n; }
 r0=$(reads); dd if=$f of=/dev/null bs=4096 2>/dev/null; r1=$(reads)
 echo "FATLOG reads $((r1 - r0))"

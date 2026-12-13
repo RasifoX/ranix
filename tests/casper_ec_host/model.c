@@ -156,6 +156,7 @@ void hw_begin(hw_out_t *o, const char *cls, const char *name) { (void)o; (void)c
 void hw_kv(hw_out_t *o, const char *key, uint64_t v) { (void)o; (void)key; (void)v; }
 void hw_end(hw_out_t *o) { (void)o; }
 void input_report_switch(uint16_t code, int32_t value) { (void)code; (void)value; }
+void input_lid_switch_add(int shut) { (void)shut; }
 void backlight_unblank(void) {}
 
 const char *cmdline_get(const char *key, char *buf, size_t bufsz)

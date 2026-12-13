@@ -260,6 +260,7 @@ static int enumerate(xhci_t *x, int port, usb_dev_t *parent, int hub_port, uint3
 	d->pid = pid;
 	d->bcd = (uint16_t)(dd[12] | dd[13] << 8);
 	d->iproduct = dd[15];
+	d->imanufacturer = dd[14];
 	kprintf(KERN_INFO "xhci: port %d device %04x:%04x class %u\n", port + 1, vid, pid, dd[4]);
 	if (port < MAX_PORTS && !parent) {
 		x->pinfo[port].vid = vid;

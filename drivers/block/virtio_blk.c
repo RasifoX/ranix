@@ -309,7 +309,7 @@ void virtio_blk_init(void)
 	g_priv.last_used_idx = 0;
 
 	memset(&g_dev, 0, sizeof(g_dev));
-	memcpy(g_dev.name, "vblk0", 6);
+	memcpy(g_dev.name, "vda", 4);   /* Linux's virtio_blk name: udev's disk rules match vd* */
 	g_dev.size_blocks = capacity;
 	g_dev.read        = vblk_read;
 	g_dev.write       = vblk_write;

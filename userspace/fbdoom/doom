@@ -1,0 +1,24 @@
+#!/bin/sh
+# SPDX-License-Identifier: EUPL-1.2
+# doom: Freedoom Phase 1 on fbDOOM, full screen on the framebuffer, played
+# from the console keyboard. Arrows move, Ctrl fires, Space opens, Esc is the
+# menu, Backspace quits at once. `doom -timedemo demo1` plays the first demo
+# as fast as it can and prints "timed N gametics in M realtics".
+#
+# fbDOOM is GPL-2.0-or-later and Freedoom BSD-3-Clause: their licences are in
+# /usr/share/doc/fbdoom and /usr/share/doc/freedoom.
+#
+# The game data ships compressed (10 MB instead of 29) and is unpacked into
+# memory the first time.
+WADGZ=/usr/share/games/doom/freedoom1.wad.gz
+WAD=${TMPDIR:-/tmp}/freedoom1.wad
+if [ ! -s "$WAD" ]; then
+	busybox gzip -dc "$WADGZ" > "$WAD.part" && mv "$WAD.part" "$WAD" || {
+		rm -f "$WAD.part"
+		echo "doom: cannot unpack $WADGZ" >&2
+		exit 1
+	}
+fi
+[ -n "$HOME" ] || HOME=/root
+export HOME
+exec /usr/games/fbdoom -iwad "$WAD" -nogui "$@"

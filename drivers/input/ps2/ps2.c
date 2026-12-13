@@ -8,6 +8,7 @@
 #include <kernel/irq.h>
 #include <asm/io.h>
 #include <kernel/input.h>
+#include <kernel/input_dev.h>
 #include <kernel/cmdline.h>
 #include "synaptics.h"
 #include <kernel/board.h>
@@ -15,6 +16,7 @@
 #include <kernel/lib/string.h>
 
 #include <kernel/tty/tty_core.h>
+#include <kernel/tty/keyboard.h>
 #include <kernel/fs/devfs.h>
 #include <kernel/sync.h>
 #include <kernel/proc.h>
@@ -33,8 +35,10 @@
 #define ST_AUX     0x20        /* the waiting byte came from the aux port */
 
 static int shift_pressed = 0;
-static int ctrl_pressed  = 0;
-static int alt_pressed   = 0;
+static int ctrl_pressed  = 0;   /* either Ctrl */
+static int lctrl_pressed, rctrl_pressed;
+static int alt_pressed   = 0;   /* left Alt or AltGr */
+static int lalt_pressed;
 static int caps_lock     = 0;
 static int num_lock      = 0;   /* at boot: as the BIOS left it (ps2_kbd_init) */
 static int scroll_lock   = 0;
@@ -72,6 +76,7 @@ static void ps2_led_send(uint8_t b)
 static void leds_changed(void)
 {
     led_gen++;
+    input_dev_set_leds(input_kbd_leds());   /* EV_LED on every keyboard's eventN */
     if (!kbd_port) return;
     if (led_step && kernel_ticks - led_at < TIMER_HZ / 10) return;   /* the running one sends again */
     led_step = 1;
@@ -97,55 +102,31 @@ static int led_answer(uint8_t sc)
 static int e0_prefix     = 0;
 static int altgr_pressed = 0;
 
-static const char map_lower[] = {
-    0,   27,  '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', '\b',
-    '\t','q',  'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', '\n',
-    0,   'a',  's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'','`',  0,  '\\',
-    'z', 'x',  'c', 'v', 'b', 'n', 'm', ',', '.', '/', 0,   '*', 0,   ' '
-};
-
-static const char map_upper[] = {
-    0,   27,  '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+', '\b',
-    '\t','Q',  'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', '\n',
-    0,   'A',  'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '"', '~',  0,  '|',
-    'Z', 'X',  'C', 'V', 'B', 'N', 'M', '<', '>', '?', 0,   '*', 0,   ' '
-};
-
-/* Turkish Q, as printed on the keys. Keys not listed stay as in the map above. */
-static const struct { uint8_t key, letter; const char *lo, *up, *alt; } tr_keys[] = {
-    {0x02, 0, "1", "!", ">"},  {0x03, 0, "2", "'", "\xC2\xA3"}, {0x04, 0, "3", "^", "#"},
-    {0x05, 0, "4", "+", "$"},  {0x06, 0, "5", "%", "\xC2\xBD"}, {0x07, 0, "6", "&", NULL},
-    {0x08, 0, "7", "/", "{"},  {0x09, 0, "8", "(", "["},  {0x0A, 0, "9", ")", "]"},
-    {0x0B, 0, "0", "=", "}"},  {0x0C, 0, "*", "?", "\\"}, {0x0D, 0, "-", "_", "|"},
-    {0x10, 1, "q", "Q", "@"},  {0x12, 1, "e", "E", "\xE2\x82\xAC"},
-    {0x17, 1, "\xC4\xB1", "I", NULL},
-    {0x1A, 1, "\xC4\x9F", "\xC4\x9E", NULL},
-    {0x1B, 1, "\xC3\xBC", "\xC3\x9C", "~"},
-    {0x27, 1, "\xC5\x9F", "\xC5\x9E", NULL},
-    {0x28, 1, "i", "\xC4\xB0", NULL},
-    {0x29, 0, "\"", "\xC3\xA9", "<"},
-    {0x2B, 0, ",", ";", "`"},
-    {0x33, 1, "\xC3\xB6", "\xC3\x96", NULL},
-    {0x34, 1, "\xC3\xA7", "\xC3\x87", NULL},
-    {0x35, 0, ".", ":", NULL},
-    {0x56, 0, "<", ">", "|"},
-};
-
-/* Returns 1 when the Turkish table had the key. */
-static int tr_key(uint8_t key)
+/* The modifiers as the keymaps are picked by (KG_SHIFT, KG_ALTGR, KG_CTRL, KG_ALT) */
+static unsigned kbd_shift_bits(void)
 {
-    for (unsigned i = 0; i < sizeof(tr_keys) / sizeof(tr_keys[0]); i++) {
-        if (tr_keys[i].key != key) continue;
-        const char *out;
-        if (altgr_pressed) out = tr_keys[i].alt;
-        else out = (tr_keys[i].letter ? shift_pressed ^ caps_lock : shift_pressed)
-                   ? tr_keys[i].up : tr_keys[i].lo;
-        if (out) tty_input_str(out);
-        return 1;
-    }
-    return 0;
+    return (unsigned)(shift_pressed << KG_SHIFT | altgr_pressed << KG_ALTGR |
+                      ctrl_pressed << KG_CTRL | lalt_pressed << KG_ALT);
 }
 
+static void kbd_shift_changed(void)
+{
+    vt_kbd_set_shift(kbd_shift_bits());
+}
+
+/* KDGKBLED's lock flags: LED_SCR 1, LED_NUM 2, LED_CAP 4 */
+uint8_t input_kbd_lockflags(void)
+{
+    return leds_ps2();
+}
+
+void input_kbd_set_lockflags(uint8_t f)
+{
+    scroll_lock = f & 1;
+    num_lock = (f >> 1) & 1;
+    caps_lock = (f >> 2) & 1;
+    leds_changed();
+}
 
 /* The Windows key pressed and let go with nothing else in between: the desk takes it
  * to switch between Home and the desktop. As a key-up so Super+key stays free.
@@ -159,7 +140,10 @@ static void super_track(uint8_t sc)
     if (is_super) {
         super_down = !(sc & 0x80);
         if (!(sc & 0x80)) super_alone = 1;
-        else if (super_alone) { super_alone = 0; tty_input_str("\033[57444u"); }
+        else if (super_alone) {
+            super_alone = 0;
+            if (vt_kbd_translating()) tty_input_str("\033[57444u");
+        }
     } else if (!(sc & 0x80)) {
         super_alone = 0;
     }
@@ -203,25 +187,34 @@ static void kbd_e0(uint8_t sc)
             [0x5E] = 116 /* KEY_POWER */, [0x5F] = 142 /* KEY_SLEEP */, [0x63] = 143 /* KEY_WAKEUP */};
         uint8_t code = E0[sc & 0x7F];
         input_report_key(code ? code : sc & 0x7F, pressed);
+        vt_kbd_keycode(code ? code : sc & 0x7F, pressed);
     }
     input_sync();
+    if ((sc & 0x7F) == 0x1D) { rctrl_pressed = pressed; ctrl_pressed = lctrl_pressed | rctrl_pressed; kbd_shift_changed(); }
+    if ((sc & 0x7F) == 0x38) { alt_pressed = pressed || lalt_pressed; altgr_pressed = pressed; kbd_shift_changed(); }
+    int xl = vt_kbd_translating();
     if (pressed) {
         switch (sc & 0x7F) {
-        case 0x1C: tty_input_char('\n'); break;   /* keypad Enter: Enter */
-        case 0x35: tty_input_char('/'); break;    /* keypad / */
-        case 0x48: tty_input_str("\033[A"); break;
-        case 0x50: tty_input_str("\033[B"); break;
-        case 0x4D: tty_input_str("\033[C"); break;
-        case 0x4B: tty_input_str("\033[D"); break;
-        case 0x47: tty_input_str("\033[H"); break;
-        case 0x4F: tty_input_str("\033[F"); break;
-        case 0x49: tty_input_str("\033[5~"); break;
-        case 0x51: tty_input_str("\033[6~"); break;
-        case 0x53: tty_input_str("\033[3~"); break;
+        /* the editing keys send the function strings (KDGKBSENT) 20-25 */
+        case 0x1C: if (xl) tty_input_char('\n'); break;   /* keypad Enter: Enter */
+        case 0x35: if (xl) tty_input_char('/'); break;    /* keypad / */
+        case 0x48: if (xl) tty_input_str("\033[A"); break;
+        case 0x50: if (xl) tty_input_str("\033[B"); break;
+        case 0x4D: if (xl) tty_input_str("\033[C"); break;
+        case 0x4B: if (xl) tty_input_str("\033[D"); break;
+        case 0x47: if (xl) vt_kbd_func(20); break;          /* Home: Find */
+        case 0x4F: if (xl) vt_kbd_func(23); break;          /* End: Select */
+        case 0x49: if (xl) vt_kbd_func(24); break;          /* Page Up: Prior */
+        case 0x51: if (xl) vt_kbd_func(25); break;          /* Page Down: Next */
+        case 0x53: if (xl) vt_kbd_func(22); break;          /* Delete: Remove */
         case 0x37:                                       /* Print Screen: the desk takes it */
-            tty_input_str(alt_pressed ? "\033[32;3~" : shift_pressed ? "\033[32;2~" : "\033[32~");
+            if (xl) tty_input_str(alt_pressed ? "\033[32;3~" : shift_pressed ? "\033[32;2~" : "\033[32~");
             break;
-        case 0x52: tty_input_str(shift_pressed ? "\033[2;2~" : "\033[2~"); break;   /* Insert */
+        case 0x52:                                       /* Insert */
+            if (!xl) break;
+            if (shift_pressed) tty_input_str("\033[2;2~");
+            else vt_kbd_func(21);
+            break;
         /* the laptop's own sound keys */
         case 0x20: { static int muted_at;
             if (sound_volume()) { muted_at = sound_volume(); sound_set_volume(0); }
@@ -229,23 +222,131 @@ static void kbd_e0(uint8_t sc)
             break; }
         case 0x2E: sound_set_volume(sound_volume() > 5 ? sound_volume() - 5 : 0); break;
         case 0x30: sound_set_volume(sound_volume() < 95 ? sound_volume() + 5 : 100); break;
-        case 0x38: alt_pressed = 1; altgr_pressed = 1; break;
         }
-    } else {
-        if ((sc & 0x7F) == 0x38) { alt_pressed = 0; altgr_pressed = 0; }
     }
 }
 
+/* ---- keyboards as evdev devices ----
+ * What Linux's atkbd reports for each byte a translating i8042 hands over:
+ * the index is the set 1 code, 0x80 more after an E0 (and for Pause, which
+ * comes after E1 1D), the value the key's code. Read from a Linux 5.15 AT
+ * keyboard with EVIOCGKEYCODE. 0: no key (atkbd warns, reports only the
+ * scancode); 255: not a key (the shifts a keyboard fakes around the arrows).
+ * USB keyboards come through the same table: hid_kbd.c turns their usages into
+ * these codes, and what comes out is what Linux's HID driver reports. */
+static const uint8_t atkbd_keycode[256] = {
+	  0,   1,   2,   3,   4,   5,   6,   7,   8,   9,  10,  11,  12,  13,  14,  15,
+	 16,  17,  18,  19,  20,  21,  22,  23,  24,  25,  26,  27,  28,  29,  30,  31,
+	 32,  33,  34,  35,  36,  37,  38,  39,  40,  41,  42,  43,  44,  45,  46,  47,
+	 48,  49,  50,  51,  52,  53,  54,  55,  56,  57,  58,  59,  60,  61,  62,  63,
+	 64,  65,  66,  67,  68,  69,  70,  71,  72,  73,  74,  75,  76,  77,  78,  79,
+	 80,  81,  82,  83,  99,   0,  86,  87,  88, 117,   0,   0,  95, 183, 184, 185,
+	  0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0, 193,   0,
+	 93,   0,   0,  89,   0,   0,  85,  91,  90,  92,   0,  94,   0, 124, 121,   0,
+	  0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+	165,   0,   0,   0,   0,   0,   0,   0,   0, 163,   0,   0,  96,  97,   0,   0,
+	113, 140, 164,   0, 166,   0,   0,   0,   0,   0, 255,   0,   0,   0, 114,   0,
+	115,   0, 172,   0,   0,  98, 255,  99, 100,   0,   0,   0,   0,   0,   0,   0,
+	  0,   0,   0,   0,   0, 119, 119, 102, 103, 104,   0, 105, 112, 106, 118, 107,
+	108, 109, 110, 111,   0,   0,   0,   0,   0,   0,   0, 125, 126, 127, 116, 142,
+	  0,   0,   0, 143,   0, 217, 156, 173, 128, 159, 158, 157, 155, 226,   0, 112,
+	  0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+};
+#define KEY_HANGEUL 122                 /* bytes F2 and F1 of a Korean keyboard, no release */
+#define KEY_HANJA   123
+
+static void kbd_caps(input_dev_info_t *i)
+{
+    for (int k = 0; k < 256; k++)
+        if (atkbd_keycode[k] && atkbd_keycode[k] != 255) input_dev_setkey(i, atkbd_keycode[k]);
+    input_dev_setkey(i, KEY_HANGEUL);
+    input_dev_setkey(i, KEY_HANJA);
+    i->mscbits = 1u << INPUT_MSC_SCAN;
+    i->ledbits = 1u << INPUT_LED_NUML | 1u << INPUT_LED_CAPSL | 1u << INPUT_LED_SCROLLL;
+    i->rep = 1;
+}
+
+struct input_dev *input_kbd_dev_add(input_dev_info_t *i)
+{
+    kbd_caps(i);
+    struct input_dev *d = input_dev_add(i);
+    if (d) {                                /* the lights as they stand */
+        uint8_t l = input_kbd_leds();
+        for (uint16_t k = 0; k < 3; k++) input_dev_report(d, INPUT_EV_LED, k, l >> k & 1);
+        input_dev_sync(d);
+    }
+    return d;
+}
+
+/* One key on a keyboard's device: index as atkbd_keycode, scan the EV_MSC
+ * MSC_SCAN value that goes before it (0: none) */
+static void kbd_dev_key(struct input_dev *d, unsigned idx, int release, uint32_t scan)
+{
+    if (!d) return;
+    uint8_t code = atkbd_keycode[idx & 0xff];
+    if (code == 255) return;
+    if (scan) input_dev_report(d, INPUT_EV_MSC, INPUT_MSC_SCAN, (int32_t)scan);
+    /* atkbd's value: 0 up, 1 down, 2 for a key already down (the keyboard's
+     * typematic; and for USB the host's repeat, hid_kbd.c) */
+    if (code) input_dev_report(d, EV_KEY, code, release ? 0 : 1 + input_dev_key_held(d, code));
+    input_dev_sync(d);
+}
+
+/* The PS/2 keyboard's own reading of its bytes, kept apart from the console's
+ * (kbd_legacy) so a USB key never lands between an E0 and its key. */
+static struct input_dev *ps2_kbd_dev, *ps2_aux_dev;
+static struct { int e0, e1; } kx;
+
+static void ps2_kbd_evdev(uint8_t b)
+{
+    struct input_dev *d = ps2_kbd_dev;
+    if (b == 0xE0) { kx.e0 = 1; return; }
+    if (b == 0xE1) { kx.e1 = 2; return; }
+    if ((b == 0xF1 || b == 0xF2) && !kx.e0 && !kx.e1) {   /* Hanja, Hangeul: one byte, a press and a release */
+        uint16_t k = b == 0xF1 ? KEY_HANJA : KEY_HANGEUL;
+        input_dev_report(d, EV_KEY, k, 1);
+        input_dev_sync(d);
+        input_dev_report(d, EV_KEY, k, 0);
+        input_dev_sync(d);
+        return;
+    }
+    unsigned idx = b & 0x7F;
+    if (kx.e1) {                            /* Pause: E1 1D 45, the 45 counts, as E0 45 */
+        if (--kx.e1) return;
+        idx |= 0x80;
+    } else if (kx.e0) {
+        idx |= 0x80;
+    }
+    kx.e0 = 0;
+    kbd_dev_key(d, idx, b >> 7, idx);
+}
+
+static void kbd_legacy(uint8_t sc);
+
+/* A byte from the PS/2 keyboard: its device first; then, unless a reader
+ * grabbed the device (EVIOCGRAB: an X server, a compositor), the console and
+ * event0. */
 static void kbd_byte(uint8_t sc)
 {
     if (led_answer(sc)) return;
     backlight_unblank();
+    ps2_kbd_evdev(sc);
+    if (input_dev_grabbed(ps2_kbd_dev)) {
+        if (sc != 0xE0 && sc != 0xE1) input_activity(input_get_source(), 0);
+        return;
+    }
+    vt_kbd_rawbyte(sc);          /* K_RAW: every byte as it came, prefixes too */
+    kbd_legacy(sc);
+}
 
+/* The console's and event0's reading of keyboard bytes, PS/2 and USB alike */
+static void kbd_legacy(uint8_t sc)
+{
     if (sc == 0xE0) { e0_prefix = 1; return; }
     /* Pause is E1 1D 45 E1 9D C5: two bytes after each E1 are part of it, not
-     * a Ctrl and a NumLock */
-    static int e1_skip;
-    if (sc == 0xE1) { e1_skip = 2; return; }
+     * a Ctrl and a NumLock. In K_MEDIUMRAW it is KEY_PAUSE (119) down, then up. */
+    static int e1_skip, e1_half;
+    if (sc == 0xE1) { e1_skip = 2; vt_kbd_keycode(119, !e1_half); e1_half ^= 1; return; }
     if (e1_skip) { e1_skip--; return; }
 
     super_track(sc);
@@ -262,40 +363,36 @@ static void kbd_byte(uint8_t sc)
     /* Alt+Print Screen comes as SysRq (0x54, no E0): the same key to programs */
     input_report_key(key == 0x54 ? 99 : key, pressed);
     input_sync();
+    vt_kbd_keycode(key == 0x54 ? 99 : key, pressed);
 
+    /* the locks change in the translating modes only, as on Linux: a game in
+     * raw mode, or a compositor reading evdev (K_OFF), owns them then */
+    int xl = vt_kbd_translating();
     switch (key) {
-    case 0x2A: case 0x36: shift_pressed = pressed; return;
-    case 0x1D:            ctrl_pressed  = pressed; return;
-    case 0x38:            alt_pressed   = pressed; return;
+    case 0x2A: case 0x36: shift_pressed = pressed; kbd_shift_changed(); return;
+    case 0x1D: lctrl_pressed = pressed; ctrl_pressed = lctrl_pressed | rctrl_pressed; kbd_shift_changed(); return;
+    case 0x38: lalt_pressed = pressed; alt_pressed = pressed || altgr_pressed; kbd_shift_changed(); return;
     case 0x3A:
-        if (pressed) { caps_lock ^= 1; leds_changed(); }
+        if (pressed && xl) { caps_lock ^= 1; leds_changed(); }
         return;
     case 0x45:
-        if (pressed) { num_lock ^= 1; leds_changed(); }
+        if (pressed && xl) { num_lock ^= 1; leds_changed(); }
         return;
     case 0x46:
-        if (pressed) { scroll_lock ^= 1; leds_changed(); }
+        if (pressed && xl) { scroll_lock ^= 1; leds_changed(); }
         return;
     }
 
-    if (!pressed) return;
+    if (!pressed || !xl) return;
 
     if (super_down && key == 0x26) { tty_input_str("\033[108;9u"); return; }   /* Super+L */
 
-    switch (key) {                      /* function keys, as xterm spells them */
+    /* the desk's own chords; F1-F12 are the keymap's (function strings) */
+    switch (key) {
     case 0x54: tty_input_str("\033[32;3~"); return;   /* Alt+Print Screen: the window, to the desk */
-    case 0x3B: tty_input_str("\033OP"); return;
-    case 0x3C: tty_input_str("\033OQ"); return;
-    case 0x3D: tty_input_str("\033OR"); return;
-    case 0x3E: tty_input_str(alt_pressed ? "\033[1;3S" : "\033OS"); return;
-    case 0x3F: tty_input_str("\033[15~"); return;
-    case 0x40: tty_input_str("\033[17~"); return;
-    case 0x41: tty_input_str("\033[18~"); return;
-    case 0x42: tty_input_str("\033[19~"); return;
-    case 0x43: tty_input_str("\033[20~"); return;
-    case 0x44: tty_input_str("\033[21~"); return;
-    case 0x57: tty_input_str("\033[23~"); return;
-    case 0x58: tty_input_str("\033[24~"); return;
+    case 0x3E:                                      /* Alt+F4: close the window */
+        if (lalt_pressed && !ctrl_pressed) { tty_input_str("\033[1;3S"); return; }
+        break;
     case 0x0F:
         if (alt_pressed) { tty_input_str("\033\t"); return; }
         break;
@@ -308,19 +405,7 @@ static void kbd_byte(uint8_t sc)
     }
 
     if (keypad_key(key)) return;
-    if (input_keymap == KEYMAP_TR && !ctrl_pressed && tr_key(key)) return;
-
-    if (key < sizeof(map_lower)) {
-        char c;
-        if (ctrl_pressed) {
-            char base = map_lower[key];
-            c = (base >= 'a' && base <= 'z') ? (char)(base - 'a' + 1) : 0;
-        } else {
-            int upper = shift_pressed ^ caps_lock;
-            c = upper ? map_upper[key] : map_lower[key];
-        }
-        if (c) tty_input_char(c);
-    }
+    vt_kbd_key(key, kbd_shift_bits(), caps_lock);
 }
 
 /* ---- aux port: mouse or touchpad ----
@@ -355,6 +440,97 @@ static syn_t syn;
 static uint8_t inj_pkt[6];
 static int inj_pn;
 static syn_t syn_inj;
+static uint32_t aux_caps[2];
+static void mouse_dev_report(struct input_dev *d, int dx, int dy, int wheel, int buttons);
+
+/* ---- the touchpad as an evdev device ----
+ * What Linux's synaptics driver reports for a pad it does not drive in
+ * multitouch: ABS_X, ABS_Y (y up turned to y down over the nominal range),
+ * ABS_PRESSURE, ABS_TOOL_WIDTH, BTN_TOUCH with its 30/25 hysteresis, the finger
+ * count as BTN_TOOL_FINGER/DOUBLETAP/TRIPLETAP and the buttons. libinput does
+ * the pointer, taps and scrolling from these; synaptics.c keeps doing them for
+ * /dev/input/mice. */
+#define SYN_XMIN 1472
+#define SYN_XMAX 5472
+#define SYN_YMIN 1408
+#define SYN_YMAX 4448
+#define SYN_CAP_EXTENDED(c)    ((c) >> 23 & 1)
+#define SYN_CAP_MIDDLE(c)      ((c) >> 18 & 1)
+#define SYN_CAP_MULTIFINGER(c) ((c) >> 1 & 1)
+#define SYN_CAP_PALMDETECT(c)  ((c) & 1)
+#define SYN_CAP_CLICKPAD(e)    ((e) >> 20 & 1)
+#define SYN_CAP_CLICKPAD2(e)   ((e) >> 8 & 1)
+#define ABS_X_ 0x00
+#define ABS_Y_ 0x01
+#define ABS_PRESSURE_   0x18
+#define ABS_TOOL_WIDTH_ 0x1c
+
+static int syn_clickpad(void) { return SYN_CAP_CLICKPAD(aux_caps[1]) || SYN_CAP_CLICKPAD2(aux_caps[1]); }
+
+static void syn_caps(input_dev_info_t *i)
+{
+    uint32_t c = aux_caps[0];
+    input_dev_setkey(i, INPUT_BTN_LEFT);
+    if (!syn_clickpad()) input_dev_setkey(i, INPUT_BTN_RIGHT);
+    if (SYN_CAP_MIDDLE(c) && !syn_clickpad()) input_dev_setkey(i, INPUT_BTN_MIDDLE);
+    input_dev_setkey(i, INPUT_BTN_TOUCH);
+    input_dev_setkey(i, INPUT_BTN_TOOL_FINGER);
+    if (SYN_CAP_EXTENDED(c) && SYN_CAP_MULTIFINGER(c)) {
+        input_dev_setkey(i, INPUT_BTN_TOOL_DOUBLETAP);
+        input_dev_setkey(i, INPUT_BTN_TOOL_TRIPLETAP);
+    }
+    i->absbits = 1ULL << ABS_X_ | 1ULL << ABS_Y_ | 1ULL << ABS_PRESSURE_;
+    i->absmin[ABS_X_] = SYN_XMIN; i->absmax[ABS_X_] = SYN_XMAX;
+    i->absmin[ABS_Y_] = SYN_YMIN; i->absmax[ABS_Y_] = SYN_YMAX;
+    i->absmax[ABS_PRESSURE_] = 255;
+    if (SYN_CAP_EXTENDED(c) && SYN_CAP_PALMDETECT(c)) {
+        i->absbits |= 1ULL << ABS_TOOL_WIDTH_;
+        i->absmax[ABS_TOOL_WIDTH_] = 15;
+    }
+    i->propbits = 1u << INPUT_PROP_POINTER | (syn_clickpad() ? 1u << INPUT_PROP_BUTTONPAD : 0);
+}
+
+static int syn_touch;
+
+static void syn_evdev(const uint8_t *p)
+{
+    struct input_dev *d = ps2_aux_dev;
+    if (!d) return;
+    uint32_t c = aux_caps[0];
+    int w = ((p[3] >> 2) & 1) | ((p[0] >> 1) & 2) | ((p[0] >> 2) & 4) | ((p[0] >> 2) & 8);
+    if (w == 2 && SYN_CAP_EXTENDED(c)) return;       /* an extended packet: not a finger */
+    int x = ((p[3] & 0x10) << 8) | ((p[1] & 0x0F) << 8) | p[4];
+    int y = ((p[3] & 0x20) << 7) | ((p[1] & 0xF0) << 4) | p[5];
+    int z = p[2], fingers = 0, width = 0;
+    if (z > 0 && x > 1) {
+        fingers = 1;
+        width = 5;
+        if (SYN_CAP_EXTENDED(c)) {
+            if (w <= 1 && SYN_CAP_MULTIFINGER(c)) fingers = w + 2;
+            else if (w >= 4 && SYN_CAP_PALMDETECT(c)) width = w;
+        }
+    }
+    if (z > 0) {
+        input_dev_report(d, EV_ABS, ABS_X_, x);
+        input_dev_report(d, EV_ABS, ABS_Y_, SYN_YMAX + SYN_YMIN - y);
+    }
+    input_dev_report(d, EV_ABS, ABS_PRESSURE_, z);
+    input_dev_report(d, EV_ABS, ABS_TOOL_WIDTH_, width);
+    if (z > 30) syn_touch = 1;
+    if (z < 25) syn_touch = 0;
+    input_dev_report(d, EV_KEY, INPUT_BTN_TOUCH, syn_touch);
+    input_dev_report(d, EV_KEY, INPUT_BTN_TOOL_FINGER, fingers == 1);
+    input_dev_report(d, EV_KEY, INPUT_BTN_TOOL_DOUBLETAP, fingers == 2);
+    input_dev_report(d, EV_KEY, INPUT_BTN_TOOL_TRIPLETAP, fingers == 3);
+    if (syn_clickpad()) {
+        input_dev_report(d, EV_KEY, INPUT_BTN_LEFT, (p[0] ^ p[3]) & 1);
+    } else {
+        input_dev_report(d, EV_KEY, INPUT_BTN_LEFT, p[0] & 1);
+        input_dev_report(d, EV_KEY, INPUT_BTN_RIGHT, p[0] >> 1 & 1);
+        if (SYN_CAP_MIDDLE(c)) input_dev_report(d, EV_KEY, INPUT_BTN_MIDDLE, (p[0] ^ p[3]) & 1);
+    }
+    input_dev_sync(d);
+}
 
 /* The last raw packets, 8 bytes each: milliseconds, then the six as received.
  * /dev/input/rawpad gives them to whoever tunes the pointer against a real finger. */
@@ -420,25 +596,32 @@ static void syn_byte(uint8_t b)
         return;
     }
     syn_pkt[syn_n++] = b;
-    if (syn_n == 6) {
+    uint8_t pk[6];
+    int whole = syn_n == 6;
+    if (whole) {
         syn_n = 0;
+        memcpy(pk, syn_pkt, 6);
         {
             uint8_t *r = rawlog + (rawlog_n++ % RAW_N) * 8;
             uint32_t now = (uint32_t)(kernel_ticks * (1000 / TIMER_HZ));
             r[0] = (uint8_t)now; r[1] = (uint8_t)(now >> 8);
             memcpy(r + 2, syn_pkt, 6);
         }
-        syn.scroll = syn_scroll;
-        syn_packet(&syn, syn_pkt, kernel_ticks * (1000 / TIMER_HZ), syn_emit);
+        if (!input_dev_grabbed(ps2_aux_dev)) {
+            syn.scroll = syn_scroll;
+            syn_packet(&syn, syn_pkt, kernel_ticks * (1000 / TIMER_HZ), syn_emit);
+        } else {
+            input_activity(input_get_source(), 1);
+        }
     }
     spin_unlock_irq(&aux_lock, f);
+    if (whole) syn_evdev(pk);
     poll_notify();                      /* or a poller sees it at its 100 ms backstop */
 }
 
 uint32_t ps2_aux_bytes;
 uint8_t  ps2_aux_last[8];
 static uint8_t aux_modeback, aux_up, aux_cfg;
-static uint32_t aux_caps[2];
 
 /* For /sys/kernel/touchpad: what the pad has really said */
 int ps2_aux_report(char *out, int cap)
@@ -473,11 +656,20 @@ static void aux_byte(uint8_t b)
         return;
     }
     aux_pkt[aux_n++] = b;
-    if (aux_n == 3) {
+    uint8_t pk[3];
+    int whole = aux_n == 3;
+    if (whole) {
         aux_n = 0;
-        aux_put(aux_pkt[0], aux_pkt[1], aux_pkt[2]);
+        memcpy(pk, aux_pkt, 3);
+        if (!input_dev_grabbed(ps2_aux_dev)) aux_put(aux_pkt[0], aux_pkt[1], aux_pkt[2]);
+        else input_activity(input_get_source(), 1);
     }
     spin_unlock_irq(&aux_lock, f);
+    if (whole && ps2_aux_dev) {         /* psmouse's bare PS/2: 9-bit signed motion, y down */
+        int dx = pk[1] ? (int)pk[1] - (int)((pk[0] << 4) & 0x100) : 0;
+        int dy = pk[2] ? (int)((pk[0] << 3) & 0x100) - (int)pk[2] : 0;
+        mouse_dev_report(ps2_aux_dev, dx, dy, 0, pk[0] & 7);
+    }
     poll_notify();
 }
 
@@ -711,6 +903,36 @@ static void aux_init(void)
         kprintf(KERN_INFO "ps2: aux id %u, mouse protocol\n", aux_id);
 }
 
+/* The keyboard and the aux device as Linux's atkbd and psmouse name them */
+static void ps2_devices(void)
+{
+    static input_dev_info_t i;
+    if (kbd_port) {
+        memset(&i, 0, sizeof i);
+        strcpy(i.name, "AT Translated Set 2 keyboard");
+        strcpy(i.phys, "isa0060/serio0/input0");
+        i.bustype = INPUT_BUS_I8042; i.vendor = 0x0001; i.product = 0x0001; i.version = 0xab41;
+        ps2_kbd_dev = input_kbd_dev_add(&i);
+    }
+    if (!aux_present) return;
+    memset(&i, 0, sizeof i);
+    strcpy(i.phys, "isa0060/serio1/input0");
+    i.bustype = INPUT_BUS_I8042;
+    i.vendor = 0x0002;
+    if (aux_absolute) {
+        strcpy(i.name, "SynPS/2 Synaptics TouchPad");
+        i.product = 0x0007;                 /* PSMOUSE_SYNAPTICS */
+        i.version = (uint16_t)((syn_info[2] & 0x0F) << 8 | syn_info[0]);
+        syn_caps(&i);
+        ps2_aux_dev = input_dev_add(&i);
+    } else {
+        strcpy(i.name, "PS/2 Generic Mouse");
+        i.product = 0x0001;                 /* PSMOUSE_PS2 */
+        i.propbits = 1u << INPUT_PROP_POINTER;   /* psmouse_apply_defaults; USB HID mice have none */
+        ps2_aux_dev = input_mouse_dev_add(&i, 0);
+    }
+}
+
 void ps2_kbd_init(void)
 {
     /* No i8042 on the bus (a legacy-free PC, QEMU's i8042=off): its status
@@ -724,15 +946,18 @@ void ps2_kbd_init(void)
         inb(PS2_DATA);
 
     aux_init();
+    ps2_devices();
     irq_register(0x21, kbd_irq_handler);
     irqchip_enable_irq(0x21);
+    /* every mouse's packets, PS/2 and USB alike: there even with no PS/2 mouse */
+    devfs_register_device_gid("input/mice", S_IFCHR | 0660, DEVFS_GID_INPUT, 0x0D3F, &mice_fops);
     if (aux_present) {
         irq_register(0x2C, aux_irq_handler);
         irqchip_enable_irq(0x2C);
         aux_ready = 1;
-        devfs_register_device_gid("input/mice", S_IFCHR | 0660, DEVFS_GID_INPUT, 0x0D3F, &mice_fops);
-        devfs_register_device_gid("input/rawpad", S_IFCHR | 0660, DEVFS_GID_INPUT, 0x0D40, &rawpad_fops);
-        devfs_register_device("input/rawkbd", S_IFCHR | 0600, 0x0D41, &rawkbd_fops);
+        /* Ranix's own nodes: numbers above those Linux gives input devices */
+        devfs_register_device_gid("input/rawpad", S_IFCHR | 0660, DEVFS_GID_INPUT, 0x0DF1, &rawpad_fops);
+        devfs_register_device("input/rawkbd", S_IFCHR | 0600, 0x0DF2, &rawkbd_fops);
     }
     tick_register(ps2_poll_tick);
 }
@@ -859,19 +1084,53 @@ static vfs_fops_t mice_fops = {
  * evdev and /dev/input/mice do not know the difference. */
 static spinlock_t usb_key_lock = SPINLOCK_INIT;
 
-void input_usb_key(uint16_t code, int down)
+void input_usb_key(struct input_dev *d, uint16_t code, int down, uint32_t scan)
 {
     backlight_unblank();
     uint64_t f = spin_lock_irq(&usb_key_lock);
-    if (code & 0x100)
-        kbd_byte(0xE0);
-    kbd_byte((uint8_t)((code & 0x7F) | (down ? 0 : 0x80)));
+    kbd_dev_key(d, (code & 0x100 ? 0x80u : 0) | (code & 0x7F), !down, scan);
+    if (input_dev_grabbed(d)) {
+        input_activity(input_get_source(), 0);
+    } else {
+        if (code & 0x100)
+            kbd_legacy(0xE0);
+        kbd_legacy((uint8_t)((code & 0x7F) | (down ? 0 : 0x80)));
+    }
     spin_unlock_irq(&usb_key_lock, f);
 }
 
-void input_usb_mouse(int dx, int dy, int wheel, int buttons)
+/* A mouse's eventN: buttons and motion as Linux's drivers report them, y down */
+struct input_dev *input_mouse_dev_add(input_dev_info_t *i, int wheel)
+{
+    input_dev_setkey(i, INPUT_BTN_LEFT);
+    input_dev_setkey(i, INPUT_BTN_RIGHT);
+    input_dev_setkey(i, INPUT_BTN_MIDDLE);
+    i->relbits = 1u << INPUT_REL_X | 1u << INPUT_REL_Y;
+    if (wheel) i->relbits |= 1u << INPUT_REL_WHEEL;
+    return input_dev_add(i);
+}
+
+static void mouse_dev_report(struct input_dev *d, int dx, int dy, int wheel, int buttons)
+{
+    input_dev_report(d, EV_KEY, INPUT_BTN_LEFT, buttons & 1);
+    input_dev_report(d, EV_KEY, INPUT_BTN_RIGHT, buttons >> 1 & 1);
+    input_dev_report(d, EV_KEY, INPUT_BTN_MIDDLE, buttons >> 2 & 1);
+    input_dev_report(d, INPUT_EV_REL, INPUT_REL_X, dx);
+    input_dev_report(d, INPUT_EV_REL, INPUT_REL_Y, dy);
+    input_dev_report(d, INPUT_EV_REL, INPUT_REL_WHEEL, wheel);
+    input_dev_sync(d);
+}
+
+/* dy and wheel as the USB report has them, up positive: the device gets
+ * Linux's direction (REL_Y down), /dev/input/mice PS/2's (up) */
+void input_usb_mouse(struct input_dev *d, int dx, int dy, int wheel, int buttons)
 {
     backlight_unblank();
+    mouse_dev_report(d, dx, -dy, wheel, buttons);
+    if (input_dev_grabbed(d)) {
+        input_activity(input_get_source(), 1);
+        return;
+    }
     uint64_t f = spin_lock_irq(&aux_lock);
     if (wheel) {          /* its own mark: "natural" scrolling is about fingers, not wheels */
         wheel = wheel > 127 ? 127 : wheel < -127 ? -127 : wheel;

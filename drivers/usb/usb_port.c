@@ -54,10 +54,14 @@ static void dev_unplug(usb_dev_t *d)
 		if (h->kind == HID_KBD) {      /* nothing may stay held down */
 			static const uint8_t none[8];
 			kbd_report(h, none);
+			input_dev_gone(h->idev);
+			h->idev = 0;
 		} else if (h->kind == HID_JOY || h->kind == HID_XPAD || h->kind == HID_GIP) {
 			joy_release(h);            /* its nodes hidden, readers told */
-		} else if (h->buttons) {
-			input_usb_mouse(0, 0, 0, 0);
+		} else {
+			if (h->buttons) input_usb_mouse(h->idev, 0, 0, 0, 0);
+			input_dev_gone(h->idev);
+			h->idev = 0;
 		}
 	}
 	if (d->ser) ser_unplug(d);         /* the name stays, hidden */

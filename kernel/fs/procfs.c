@@ -1419,7 +1419,7 @@ static int procfs_fill(procfs_inode_priv_t *pr, char *tmp, size_t sz)
 
 /* What an open /proc file keeps (f->priv): the rendered text read so far
  * (procfs_file_read), and for mounts the change count it has seen. */
-typedef struct { uint64_t phys; int order; int len; uint32_t event; } procfs_snap_t;
+typedef struct { uint64_t phys; int order; int len; uint32_t event; unsigned long ns; } procfs_snap_t;
 
 static procfs_snap_t *procfs_snap(vfs_file_t *f)
 {
@@ -1996,25 +1996,40 @@ static int procfs_mounts_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 	procfs_snap_t *sn = procfs_snap(f);
 	if (!sn) return -ENOMEM;
 	sn->event = vfs_mounts_event();
+	sn->ns = vfs_mounts_ns_id();
 	return 0;
 }
 
 static int procfs_mounts_poll(vfs_file_t *f)
 {
 	uint32_t now = vfs_mounts_event();
+	unsigned long ns = vfs_mounts_ns_id();
 	int r = 0x0001;   /* POLLIN */
 	procfs_snap_t *sn = f->priv;
-	if (sn && sn->event != now) {
+	if (sn && (sn->event != now || sn->ns != ns)) {   /* a setns since: another table */
 		sn->event = now;
+		sn->ns = ns;
 		r |= 0x0002 | 0x0008;   /* POLLPRI | POLLERR */
 	}
 	return r;
+}
+
+/* The EPOLLET edge of a mounts file is a change to its namespace's table, as
+ * Linux wakes only ns->poll then: the file reads as always readable, so with
+ * any wakeup counted as an edge libmount's watch (systemd's) woke for every
+ * change in every other namespace. */
+static void procfs_mounts_poll_gens(vfs_file_t *f, uint64_t *in_gen, uint64_t *out_gen)
+{
+	(void)f;
+	*in_gen = ((uint64_t)vfs_mounts_ns_id() << 32) ^ vfs_mounts_event();
+	*out_gen = 0;
 }
 
 static vfs_fops_t procfs_mounts_fops = {
 	.open  = procfs_mounts_open,
 	.read  = procfs_file_read,
 	.poll  = procfs_mounts_poll,
+	.poll_gens = procfs_mounts_poll_gens,
 	.close = procfs_file_close,
 };
 
@@ -2528,10 +2543,17 @@ static int procfs_fdinfo_format(int pid, int fd_n, char *b, size_t bsz)
 	n += procfs_decimal(b + n, (uint64_t)(f->pos < 0 ? 0 : f->pos));
 	n += procfs_cat(b + n, "\nflags:\t");
 	n += procfs_octal(b + n, flags);
-	n += procfs_cat(b + n, "\nmnt_id:\t0\nino:\t");
+	n += procfs_cat(b + n, "\nmnt_id:\t");
+	{
+		uint32_t id;
+		vfs_file_mount_root(f, &id);   /* the mountinfo ID of the mount it was opened through */
+		n += procfs_decimal(b + n, id);
+	}
+	n += procfs_cat(b + n, "\nino:\t");
 	n += procfs_decimal(b + n, f->inode ? (uint64_t)f->inode->ino : 0);
 	b[n++] = '\n';
 	n += eventfd_fdinfo(f, b + n, bsz - (size_t)n);   /* 0 unless an eventfd */
+	n += pidfd_fdinfo(f, b + n, bsz - (size_t)n);     /* 0 unless a pidfd */
 	fput(f);
 	return n;
 }
@@ -3474,7 +3496,7 @@ static vfs_inode_t *procfs_asessroot_inode(void)
 	if (!d.ino) {
 		d.ino = 0xb000; d.mode = S_IFDIR | 0555; d.nlink = 2; d.refcount = 1;
 		d.iops = &procfs_asessroot_iops; d.fops = &procfs_dir_fops;
-		d.no_cache = 1; d.cached = 1;
+		d.no_cache = 1; d.cached = 1; d.static_inode = 1;
 	}
 	return &d;
 }
@@ -4115,6 +4137,7 @@ static vfs_inode_t *procfs_netdir_inode(void)
 		ndir.iops     = &procfs_netdir_iops;
 		ndir.fops     = &procfs_dir_fops;
 		ndir.cached   = 1;
+		ndir.static_inode = 1;
 		init = 1;
 	}
 	return &ndir;
@@ -4230,6 +4253,9 @@ static vfs_inode_t *procfs_sysfile_inode(int type)
 	           (type >= PROC_F_SYS_IPC_FIRST && type <= PROC_F_SYS_IPC_FIRST + 5)))   /* shm{max,mni,all}, msg{max,mnb,mni} */
 		in->mode = S_IFREG | 0644;
 	if (in && type == PROC_F_SYS_DROP_CACHES) in->mode = S_IFREG | 0200;   /* write-only, as Linux */
+	/* /proc/sys is cached below "sys" (dcache_ok): the cache may drop it and
+	 * the next lookup makes it again */
+	if (in) in->lookup_copy = 1;
 	return in;
 }
 
@@ -4263,7 +4289,7 @@ static vfs_inode_t *procfs_syskeysdir_inode(void)
 	if (!init) {
 		memset(&d, 0, sizeof(d)); d.ino = 0xa110; d.mode = S_IFDIR | 0555;
 		d.nlink = 2; d.refcount = 1; d.iops = &procfs_syskeysdir_iops;
-		d.fops = &procfs_dir_fops; d.cached = 1; init = 1;
+		d.fops = &procfs_dir_fops; d.cached = 1; d.static_inode = 1; init = 1;
 	}
 	return &d;
 }
@@ -4298,7 +4324,7 @@ static vfs_inode_t *procfs_sysptydir_inode(void)
 	if (!init) {
 		memset(&d, 0, sizeof(d)); d.ino = 0xa112; d.mode = S_IFDIR | 0555;
 		d.nlink = 2; d.refcount = 1; d.iops = &procfs_sysptydir_iops;
-		d.fops = &procfs_dir_fops; d.cached = 1; init = 1;
+		d.fops = &procfs_dir_fops; d.cached = 1; d.static_inode = 1; init = 1;
 	}
 	return &d;
 }
@@ -4332,7 +4358,7 @@ static vfs_inode_t *procfs_sysrandomdir_inode(void)
 	if (!init) {
 		memset(&d, 0, sizeof(d)); d.ino = 0xa111; d.mode = S_IFDIR | 0555;
 		d.nlink = 2; d.refcount = 1; d.iops = &procfs_sysrandomdir_iops;
-		d.fops = &procfs_dir_fops; d.cached = 1; init = 1;
+		d.fops = &procfs_dir_fops; d.cached = 1; d.static_inode = 1; init = 1;
 	}
 	return &d;
 }
@@ -4383,7 +4409,7 @@ static vfs_inode_t *procfs_syskerneldir_inode(void)
 	if (!init) {
 		memset(&d, 0, sizeof(d)); d.ino = 0xa100; d.mode = S_IFDIR | 0555;
 		d.nlink = 2; d.refcount = 1; d.iops = &procfs_syskerneldir_iops;
-		d.fops = &procfs_dir_fops; d.cached = 1; init = 1;
+		d.fops = &procfs_dir_fops; d.cached = 1; d.static_inode = 1; init = 1;
 	}
 	return &d;
 }
@@ -4418,7 +4444,7 @@ static vfs_inode_t *procfs_sysnetcoredir_inode(void)
 	if (!init) {
 		memset(&d, 0, sizeof(d)); d.ino = 0xa200; d.mode = S_IFDIR | 0555;
 		d.nlink = 2; d.refcount = 1; d.iops = &procfs_sysnetcoredir_iops;
-		d.fops = &procfs_dir_fops; d.cached = 1; init = 1;
+		d.fops = &procfs_dir_fops; d.cached = 1; d.static_inode = 1; init = 1;
 	}
 	return &d;
 }
@@ -4591,7 +4617,7 @@ static vfs_inode_t *procfs_confdir_inode(void)
 	if (!init) {
 		memset(&d, 0, sizeof(d)); d.ino = 0xa221; d.mode = S_IFDIR | 0555;
 		d.nlink = 2; d.refcount = 1; d.iops = &procfs_confdir_iops;
-		d.fops = &procfs_dir_fops; d.no_cache = 1; d.cached = 1; init = 1;
+		d.fops = &procfs_dir_fops; d.no_cache = 1; d.cached = 1; d.static_inode = 1; init = 1;
 	}
 	return &d;
 }
@@ -4627,7 +4653,7 @@ static vfs_inode_t *procfs_sysnetipv4dir_inode(void)
 	if (!init) {
 		memset(&d, 0, sizeof(d)); d.ino = 0xa220; d.mode = S_IFDIR | 0555;
 		d.nlink = 2; d.refcount = 1; d.iops = &procfs_sysnetipv4dir_iops;
-		d.fops = &procfs_dir_fops; d.cached = 1; init = 1;
+		d.fops = &procfs_dir_fops; d.cached = 1; d.static_inode = 1; init = 1;
 	}
 	return &d;
 }
@@ -4659,7 +4685,7 @@ static vfs_inode_t *procfs_sysnetdir_inode(void)
 	if (!init) {
 		memset(&d, 0, sizeof(d)); d.ino = 0xa210; d.mode = S_IFDIR | 0555;
 		d.nlink = 2; d.refcount = 1; d.iops = &procfs_sysnetdir_iops;
-		d.fops = &procfs_dir_fops; d.cached = 1; init = 1;
+		d.fops = &procfs_dir_fops; d.cached = 1; d.static_inode = 1; init = 1;
 	}
 	return &d;
 }
@@ -4695,7 +4721,7 @@ static vfs_inode_t *procfs_sysinotifydir_inode(void)
 	if (!init) {
 		memset(&d, 0, sizeof(d)); d.ino = 0xa310; d.mode = S_IFDIR | 0555;
 		d.nlink = 2; d.refcount = 1; d.iops = &procfs_sysinotifydir_iops;
-		d.fops = &procfs_dir_fops; d.cached = 1; init = 1;
+		d.fops = &procfs_dir_fops; d.cached = 1; d.static_inode = 1; init = 1;
 	}
 	return &d;
 }
@@ -4729,7 +4755,7 @@ static vfs_inode_t *procfs_sysmqdir_inode(void)
 	if (!init) {
 		memset(&d, 0, sizeof(d)); d.ino = 0xa320; d.mode = S_IFDIR | 0555;
 		d.nlink = 2; d.refcount = 1; d.iops = &procfs_sysmqdir_iops;
-		d.fops = &procfs_dir_fops; d.cached = 1; init = 1;
+		d.fops = &procfs_dir_fops; d.cached = 1; d.static_inode = 1; init = 1;
 	}
 	return &d;
 }
@@ -4776,7 +4802,7 @@ static vfs_inode_t *procfs_sysfsdir_inode(void)
 	if (!init) {
 		memset(&d, 0, sizeof(d)); d.ino = 0xa300; d.mode = S_IFDIR | 0555;
 		d.nlink = 2; d.refcount = 1; d.iops = &procfs_sysfsdir_iops;
-		d.fops = &procfs_dir_fops; d.cached = 1; init = 1;
+		d.fops = &procfs_dir_fops; d.cached = 1; d.static_inode = 1; init = 1;
 	}
 	return &d;
 }
@@ -4811,7 +4837,7 @@ static vfs_inode_t *procfs_sysvmdir_inode(void)
 	if (!init) {
 		memset(&d, 0, sizeof(d)); d.ino = 0xa400; d.mode = S_IFDIR | 0555;
 		d.nlink = 2; d.refcount = 1; d.iops = &procfs_sysvmdir_iops;
-		d.fops = &procfs_dir_fops; d.cached = 1; init = 1;
+		d.fops = &procfs_dir_fops; d.cached = 1; d.static_inode = 1; init = 1;
 	}
 	return &d;
 }
@@ -4845,7 +4871,7 @@ static vfs_inode_t *procfs_sysvipcdir_inode(void)
 	if (!init) {
 		memset(&d, 0, sizeof(d)); d.ino = 0xa500; d.mode = S_IFDIR | 0555;
 		d.nlink = 2; d.refcount = 1; d.iops = &procfs_sysvipcdir_iops;
-		d.fops = &procfs_dir_fops; d.cached = 1; init = 1;
+		d.fops = &procfs_dir_fops; d.cached = 1; d.static_inode = 1; init = 1;
 	}
 	return &d;
 }
@@ -4880,7 +4906,7 @@ static vfs_inode_t *procfs_pressuredir_inode(void)
 	if (!init) {
 		memset(&d, 0, sizeof(d)); d.ino = 0xa600; d.mode = S_IFDIR | 0555;
 		d.nlink = 2; d.refcount = 1; d.iops = &procfs_pressuredir_iops;
-		d.fops = &procfs_dir_fops; d.cached = 1; init = 1;
+		d.fops = &procfs_dir_fops; d.cached = 1; d.static_inode = 1; init = 1;
 	}
 	return &d;
 }
@@ -4922,7 +4948,7 @@ static vfs_inode_t *procfs_sysdir_inode(void)
 	if (!init) {
 		memset(&d, 0, sizeof(d)); d.ino = 0xa000; d.mode = S_IFDIR | 0555;
 		d.nlink = 5; d.refcount = 1; d.iops = &procfs_sysdir_iops;
-		d.fops = &procfs_dir_fops; d.cached = 1; init = 1;
+		d.fops = &procfs_dir_fops; d.cached = 1; d.static_inode = 1; d.dcache_ok = 1; init = 1;
 	}
 	return &d;
 }
@@ -4993,6 +5019,7 @@ static vfs_inode_t *procfs_thread_self_inode(void)
 		ts.refcount = 1;
 		ts.iops     = &procfs_thread_self_iops;
 		ts.cached   = 1;   /* static: never freed */
+		ts.static_inode = 1;
 		init = 1;
 	}
 	return &ts;
@@ -5010,6 +5037,7 @@ static vfs_inode_t *procfs_self_inode(void)
 		self_inode.refcount= 1;
 		self_inode.iops    = &procfs_self_iops;
 		self_inode.cached  = 1; /* static — must not be freed by vfs_inode_free */
+		self_inode.static_inode = 1;
 		init = 1;
 	}
 	return &self_inode;
@@ -5029,7 +5057,7 @@ static vfs_inode_t *procfs_root_lookup(vfs_inode_t *dir, const char *name)
 	if (strcmp(name, "net") == 0)
 		return procfs_netdir_inode();
 
-	/* "sys" subdirectory */
+	/* "sys" subdirectory: the same for every reader, cached (dcache_ok) */
 	if (strcmp(name, "sys") == 0)
 		return procfs_sysdir_inode();
 	if (strcmp(name, "sysvipc") == 0)
@@ -5042,8 +5070,12 @@ static vfs_inode_t *procfs_root_lookup(vfs_inode_t *dir, const char *name)
 
 	/* static files */
 	for (int i = 0; i < ROOT_FILES_N; i++)
-		if (strcmp(root_files[i].name, name) == 0)
-			return procfs_inode_file(-1, root_files[i].type);
+		if (strcmp(root_files[i].name, name) == 0) {
+			vfs_inode_t *in = procfs_inode_file(-1, root_files[i].type);
+			/* one dentry, which the cache may drop and remake (lookup_copy) */
+			if (in) { in->dcache_ok = 1; in->lookup_copy = 1; }
+			return in;
+		}
 
 	/* numeric PID dirs: the name is a pid as seen in the caller's pid namespace;
 	 * translate it to the global task (and reject pids not visible in this ns). */

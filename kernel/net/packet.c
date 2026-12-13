@@ -343,9 +343,10 @@ long packet_getsockopt(socket_t *s, int opt, void *uval, uint32_t *ulenp, uint32
 }
 
 /* ── socket filters (SO_ATTACH_FILTER) ─────────────────────────────────────
- * Packet sockets run them (packet_queue), as libpcap and DHCP clients expect;
- * other sockets still say ENOPROTOOPT rather than take a filter they would
- * not apply. struct sock_fprog_abi: include/kernel/net/bpf.h. */
+ * Packet sockets run them (packet_queue), as libpcap and DHCP clients expect,
+ * and netlink sockets on each datagram (udev's monitors filter by subsystem
+ * and tag); other sockets still say ENOPROTOOPT rather than take a filter
+ * they would not apply. struct sock_fprog_abi: include/kernel/net/bpf.h. */
 
 #define SO_ATTACH_FILTER 26
 #define SO_DETACH_FILTER 27
@@ -353,7 +354,7 @@ long packet_getsockopt(socket_t *s, int opt, void *uval, uint32_t *ulenp, uint32
 
 long sock_filter_setopt(socket_t *s, int opt, const void *uval, uint32_t len)
 {
-	if (s->domain != AF_PACKET) return -ENOPROTOOPT;
+	if (s->domain != AF_PACKET && s->domain != AF_NETLINK) return -ENOPROTOOPT;
 	if (len < sizeof(int)) return -EINVAL;   /* Linux, for every one of the three */
 	if (opt == SO_LOCK_FILTER) {
 		int v;
@@ -389,7 +390,7 @@ long sock_filter_setopt(socket_t *s, int opt, const void *uval, uint32_t len)
 
 long sock_filter_getopt(socket_t *s, void *uval, uint32_t *ulenp, uint32_t ulen)
 {
-	if (s->domain != AF_PACKET) return -ENOPROTOOPT;
+	if (s->domain != AF_PACKET && s->domain != AF_NETLINK) return -ENOPROTOOPT;
 	uint64_t f = spin_lock_irq(&s->recv_lock);
 	sk_filter_t *flt = s->filter;
 	uint32_t n = flt ? flt->len : 0;

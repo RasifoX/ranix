@@ -1041,6 +1041,7 @@ static void tcp_no_socket(netdev_t *dev, skb_t *skb, const tcp_rxkey_t *key, tcp
         ns->local_port  = dst_port;
         ns->remote_port = src_port;
         ns->port_locked = ls->port_locked;   /* as Linux's clone keeps sk_userlocks */
+        ns->so_tstamp   = ls->so_tstamp;     /* and the socket flags */
         if (!v6 && (ls->domain == AF_INET6 || ls->v4mapped)) ns->v4mapped = 1;
         ns->rcv_nxt     = seq + 1;
         ns->snd_nxt     = tcp_isn();

@@ -1114,6 +1114,14 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 	if (tr) return tr;
 	vfs_dentry_t *mpd = mount_point_lookup(ktarget);
 	if (!mpd) return task_current()->walk_denied ? -EACCES : -ENOENT;
+	/* The target by the path its walk took, links resolved, as Linux records
+	 * the mount point: systemd mounts on /proc/self/fd/N (mount_nofollow) and
+	 * then finds the mount in mountinfo, and a remount or umount by the
+	 * real path must find it too (mnt_path). */
+	{
+		PATHBUF(real);
+		if (real && vfs_real_path(ktarget, real) == 0) memcpy(ktarget, real, strlen(real) + 1);
+	}
 
 	/* mount --make-{private,slave,unbindable,shared}[r]: source and fstype
 	 * are ignored and may be NULL (unshare -m, systemd, container runtimes).
@@ -1139,8 +1147,12 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 	}   /* the atime flags are kept unless given */
 
 	/* mount --bind DIR TARGET: the same tree seen at a second place, as chroots and
-	 * containers build their /dev, /home and sockets. Submounts are not carried
-	 * (MS_REC is taken as plain), and a single file cannot be bound yet. */
+	 * containers build their /dev, /home and sockets. Mounts are kept per
+	 * dentry, so the mounts below the source show at the target either way
+	 * (MS_REC or not). A file binds onto a file (systemd's ProtectHostname=
+	 * binds /proc/sys/kernel/hostname onto itself, InaccessiblePaths= an empty
+	 * node over a file); a directory onto a file or the reverse is ENOTDIR,
+	 * as Linux's graft_tree. */
 	if (flags & 0x1000 /* MS_BIND */) {
 		int sr = resolve_path(ksrc, AT_FDCWD, source);
 		if (sr) return sr;
@@ -1148,8 +1160,7 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 		if (!src || !src->inode || vfs_dentry_is_volatile(src)) return -ENOENT;
 		vfs_dentry_t *mp = vfs_dentry_resolve(ktarget);
 		if (!mp || !mp->inode || vfs_dentry_is_volatile(mp)) return -ENOENT;
-		if (!S_ISDIR(src->inode->mode)) return -EINVAL;
-		if (!S_ISDIR(mp->inode->mode)) return -ENOTDIR;
+		if (S_ISDIR(src->inode->mode) != S_ISDIR(mp->inode->mode)) return -ENOTDIR;
 		unsigned long bf = mnt_flags_of(flags);
 		return vfs_bind(current_mnt_ns(), mp, src, ktarget, bf);
 	}
@@ -1161,7 +1172,6 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 	/* sysfs/cgroup/devtmpfs etc. → accept silently */
 	const char *fsname = kfstype;
 	if (strcmp(kfstype, "cgroup") == 0)  return 0;
-	if (strcmp(kfstype, "mqueue") == 0)  return 0;
 	if (strcmp(kfstype, "binfmt_misc") == 0) return 0;
 	if (strcmp(kfstype, "pstore") == 0)  return 0;
 	if (strcmp(kfstype, "efivarfs") == 0) return 0;
@@ -1816,6 +1826,14 @@ static long do_utimensat(int dirfd, const char *path, const void *times, int fla
 	 * (Linux do_utimes_fd: EINVAL; LTP utimensat01 case 32) */
 	if (!path && (flags & 0x100) && !kernel_times) return -EINVAL;
 	if (!path && dirfd == AT_FDCWD) return -EFAULT;   /* no name and no fd: Linux's user_path_at (LTP utimes01) */
+	/* AT_EMPTY_PATH with "": the fd itself, an O_PATH one too (Linux 5.8+;
+	 * systemd's futimens_opath and udev's node timestamps go this way) */
+	int empty_path = 0;
+	if (path && (flags & 0x1000) && !kernel_times) {
+		char c;
+		if (copy_from_user(&c, path, 1) != 0) return -EFAULT;
+		if (c == '\0' && dirfd != AT_FDCWD) { path = NULL; nofollow = 0; empty_path = 1; }
+	}
 	/* the times are read and checked before the file is looked up, as Linux's
 	 * utimensat copies them in before do_utimes */
 	int64_t now_s, now_ns; ranix_walltime(&now_s, &now_ns);
@@ -1843,7 +1861,8 @@ static long do_utimensat(int dirfd, const char *path, const void *times, int fla
 		process_t *p = task_current();
 		/* held: the times were copied in already, but the update itself may
 		 * sleep while a sibling closes the fd (Linux do_utimes_fd's fdget) */
-		held = (p && p->fds) ? fget(p->fds, dirfd) : NULL;
+		/* an O_PATH fd names a file for AT_EMPTY_PATH, not for futimens (EBADF) */
+		held = (p && p->fds) ? (empty_path ? fget_raw(p->fds, dirfd) : fget(p->fds, dirfd)) : NULL;
 		if (!held || !held->inode) { if (held) fput(held); return -EBADF; }
 		if (held->mnt_flags & MS_RDONLY) { fput(held); return -EROFS; }
 		in = held->inode;
@@ -2255,6 +2274,7 @@ static long prctl_cap_ambient(process_t *p, uint64_t op, uint64_t cap, uint64_t 
 	switch (op) {
 	case 1: return (p->cap_ambient & bit) ? 1 : 0;
 	case 2:
+		if (p->securebits & SECBIT_NO_CAP_AMBIENT_RAISE) return -EPERM;
 		if (!(p->cap_permitted & bit) || !(p->cap_inheritable & bit)) return -EPERM;
 		p->cap_ambient |= bit;
 		return 0;
@@ -2333,13 +2353,13 @@ static long sys_prctl(int option, uint64_t arg2, uint64_t arg3, uint64_t arg4, u
 		uint64_t v = p->timer_slack ? p->timer_slack : p->timer_slack_default;
 		return (long)(v ? v : 50000);
 	}
-	/* No bounding set is kept and none is ever narrowed: every capability is in
-	 * it. Changing it, or the securebits, takes CAP_SETPCAP, and is not done. */
 	case PR_GET_KEEPCAPS:
-		return p->keepcaps;
-	case PR_SET_KEEPCAPS:
+		return (p->securebits & SECBIT_KEEP_CAPS) != 0;
+	case PR_SET_KEEPCAPS:   /* the KEEP_CAPS securebit, unless it is locked */
 		if (arg2 > 1) return -EINVAL;
-		p->keepcaps = (uint8_t)arg2;
+		if (p->securebits & SECBIT_KEEP_CAPS_LOCKED) return -EPERM;
+		if (arg2) p->securebits |= SECBIT_KEEP_CAPS;
+		else      p->securebits &= ~SECBIT_KEEP_CAPS;
 		return 0;
 	case PR_CAP_AMBIENT:
 		return prctl_cap_ambient(p, arg2, arg3, arg4, arg5);
@@ -2367,9 +2387,17 @@ static long sys_prctl(int option, uint64_t arg2, uint64_t arg3, uint64_t arg4, u
 		return copy_to_user((void *)(uintptr_t)arg2, &v, sizeof(int)) ? -EFAULT : 0;
 	}
 	case PR_GET_SECUREBITS:
+		return (long)p->securebits;
+	case PR_SET_SECUREBITS: {   /* as Linux cap_task_prctl: every refusal is EPERM */
+		uint32_t old = p->securebits;
+		if ((((old & SECURE_ALL_LOCKS) >> 1) & (old ^ (uint32_t)arg2)) ||   /* a locked flag changes */
+		    (old & SECURE_ALL_LOCKS & ~(uint32_t)arg2) ||                   /* a lock is released */
+		    (arg2 & ~(unsigned long)(SECURE_ALL_LOCKS | SECURE_ALL_BITS)) ||
+		    !capable_task(p, CAP_SETPCAP))
+			return -EPERM;
+		p->securebits = (uint32_t)arg2;
 		return 0;
-	case PR_SET_SECUREBITS:
-		return capable_task(p, CAP_SETPCAP) ? -EINVAL : -EPERM;
+	}
 	default:
 		return -EINVAL;   /* unhandled option (do not claim success) */
 	}
@@ -2470,6 +2498,8 @@ typedef struct {
 } linux_statx_t;   /* Linux's whole struct statx, 256 bytes, all written as Linux writes it */
 
 #define STATX_DIOALIGN 0x2000
+#define STATX_MNT_ID   0x1000   /* the mount, by mountinfo ID */
+#define STATX_ATTR_MOUNT_ROOT 0x2000
 
 /* A block device's direct-I/O alignment for statx, as Linux's bdev_statx: memory
  * to dma_alignment + 1 (512), offsets to the logical block. 0: not a known disk. */
@@ -2498,6 +2528,8 @@ static long sys_statx(int dirfd, const char *path, int flags, unsigned int mask,
 	PATHBUF(kp);
 	if (!kp) return -ENOMEM;
 	vfs_stat_t ks = {0};   /* a filesystem need not fill all of it; it reaches sx */
+	int mnt_root = 0;      /* STATX_ATTR_MOUNT_ROOT */
+	uint32_t mnt_id = 0;   /* stx_mnt_id: the mountinfo ID; systemd tells mounts apart by it */
 
 	if (flags & AT_EMPTY_PATH) {
 		char tmp[2];
@@ -2507,6 +2539,7 @@ static long sys_statx(int dirfd, const char *path, int flags, unsigned int mask,
 			if (!f || !f->inode) { if (f) fput(f); return -EBADF; }
 			vfs_inode_getattr(f->inode, &ks);   /* as fstat: the filesystem's times too */
 			ks.sdev = f->sdev;
+			mnt_root = vfs_file_mount_root(f, &mnt_id);
 			fput(f);
 			goto fill;
 		}
@@ -2518,6 +2551,8 @@ static long sys_statx(int dirfd, const char *path, int flags, unsigned int mask,
 		int sr = ((flags & AT_SYMLINK_NOFOLLOW) && !slash) ? vfs_lstat(kp, &ks) : vfs_stat(kp, &ks);
 		if (sr < 0) return -ENOENT;
 		if (slash && !S_ISDIR(ks.mode)) return -ENOTDIR;
+		/* a link not followed is no mount's root; its mount is its directory's */
+		if (!S_ISLNK(ks.mode)) mnt_root = vfs_path_mount_root(kp, &mnt_id) == 1;
 	}
 fill:;
 
@@ -2525,8 +2560,13 @@ fill:;
 	memset(&sx, 0, sizeof(sx));
 	sx.stx_mask       = 0x7FF;
 	sx.stx_blksize    = vfs_stat_blksize(&ks);
-	sx.stx_attributes = ks.attributes;
-	sx.stx_attributes_mask = ks.attributes_mask;
+	/* STATX_ATTR_MOUNT_ROOT (Linux 5.8): systemd asks it whether a path is a
+	 * mount point before it mounts a private /run or /tmp there; without it
+	 * the fallbacks found /run under a bind of "/" no mount point and covered
+	 * the real /run, the staging directory inside it with it */
+	sx.stx_attributes = ks.attributes | (mnt_root ? STATX_ATTR_MOUNT_ROOT : 0);
+	sx.stx_attributes_mask = ks.attributes_mask | STATX_ATTR_MOUNT_ROOT;
+	if (mnt_id) { sx.stx_mask |= STATX_MNT_ID; sx.stx_mnt_id = mnt_id; }
 	sx.stx_nlink      = vfs_stat_nlink(&ks);
 	sx.stx_uid        = ks.uid;
 	sx.stx_gid        = ks.gid;

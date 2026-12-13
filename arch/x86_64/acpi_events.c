@@ -83,10 +83,8 @@ static void power_pressed(void)
 {
 	presses++;
 	kprintf(KERN_INFO "acpi: power button\n");
-	input_report_key(KEY_POWER, 1);
-	input_sync();
-	input_report_key(KEY_POWER, 0);
-	input_sync();
+	input_power_button(1);
+	input_power_button(0);
 	process_t *init = proc_get(1);
 	if (init) {
 		task_signal(init, SIGPWR);
@@ -286,6 +284,7 @@ void acpi_button_start(void)
 {
 	char v[4];
 	if (acpi_events_info(&A)) return;
+	input_power_button_add();
 	outw_p(A.pm1a_evt, PM1_PWRBTN);       /* a press from before does not count */
 	/* PWRBTN_EN as Linux sets it: some chipsets (QEMU's PIIX4) set the status bit
 	 * only when it is enabled. Polled, the SCI line stays masked at the 8259. */

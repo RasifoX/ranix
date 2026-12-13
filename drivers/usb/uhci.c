@@ -38,6 +38,7 @@
 #include <asm/arch.h>
 #include <asm/mmu.h>
 #include <drivers/input/ps2.h>
+#include <kernel/input_dev.h>
 #include <drivers/usb/usb_time.h>
 #include <drivers/usb/hid_kbd.h>
 #include <drivers/usb/uhci.h>
@@ -106,6 +107,7 @@ typedef struct {
 	td_t    *td;  uint32_t td_phys;
 	uint8_t *buf; uint32_t buf_phys;
 	uint8_t  prev[8];
+	struct input_dev *idev;          /* its eventN */
 	uint32_t reports, errors;
 	uint8_t  raw[8][8], rawlen[8];   /* the last reports as they came, for /proc/hwdiag */
 	uint8_t  rawpos;
@@ -300,6 +302,16 @@ static int ep_add(uhci_hc_t *h, int port, uint8_t addr, int ls, uint8_t kind, ui
 		ep_arm(e);
 		relink(h);
 		if (kind == KIND_KBD) kbd_leds(e);      /* show the locks as they stand */
+		static input_dev_info_t info;
+		memset(&info, 0, sizeof info);
+		strcpy(info.name, kind == KIND_KBD ? "USB Keyboard" : "USB Mouse");
+		strcpy(info.phys, "usb-uhci-0/input0");
+		info.phys[9] = (char)('0' + port % 10);
+		info.phys[16] = (char)('0' + iface % 10);
+		info.bustype = INPUT_BUS_USB;
+		info.vendor = h->port[port].vid;
+		info.product = h->port[port].pid;
+		e->idev = kind == KIND_KBD ? input_kbd_dev_add(&info) : input_mouse_dev_add(&info, e->mps >= 4);
 		return 0;
 	}
 	return -1;
@@ -313,6 +325,14 @@ static void port_drop(uhci_hc_t *h, int port)
 		if (g_ep[i].used && g_ep[i].hc == h && g_ep[i].port == port) {
 			g_ep[i].qh->elem = L_T;
 			g_ep[i].used = 0;
+			if (g_ep[i].kind == KIND_KBD) {      /* nothing may stay held down */
+				static const uint8_t none[8];
+				hid_kbd_report(g_ep[i].idev, g_ep[i].prev, none);
+			} else if (g_ep[i].kind == KIND_MOUSE) {
+				input_usb_mouse(g_ep[i].idev, 0, 0, 0, 0);
+			}
+			input_dev_gone(g_ep[i].idev);
+			g_ep[i].idev = 0;
 		}
 	relink(h);
 	msc_drop(h, port);
@@ -568,11 +588,11 @@ static void ep_report(uhci_ep_t *e, uint32_t len)
 		memcpy(e->raw[k], e->buf, e->rawlen[k]);
 	}
 	if (e->kind == KIND_KBD) {
-		if (len >= 8) hid_kbd_report(e->prev, e->buf);
+		if (len >= 8) hid_kbd_report(e->idev, e->prev, e->buf);
 	} else if (len >= 3) {
 		int dx = (int8_t)e->buf[1], dy = (int8_t)e->buf[2];
 		int w = len >= 4 ? (int8_t)e->buf[3] : 0;
-		input_usb_mouse(dx, -dy, w, e->buf[0] & 7);
+		input_usb_mouse(e->idev, dx, -dy, w, e->buf[0] & 7);
 	}
 }
 

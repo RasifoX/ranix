@@ -567,22 +567,28 @@ static vfs_iops_t tmpfs_iops = {
 
 /* ── mount ───────────────────────────────────────────────── */
 
-/* parse "size=" from a comma-separated option string; K/M/G suffix supported.
- * Returns bytes, or 0 if absent/unparseable (caller substitutes the default). */
-static uint64_t parse_size_opt(const char *opts)
+/* parse "size=" from a comma-separated option string, as Linux's tmpfs: a
+ * byte count with an optional K/M/G/T suffix, or a percentage of RAM
+ * ("size=20%", how systemd mounts /run and Debian /tmp). Returns bytes, or 0
+ * if absent/unparseable (caller substitutes the default). A percentage was
+ * read as that many bytes: /run held 20 bytes and journald stopped at
+ * "Failed to map main seqnum file: No space left on device". */
+static uint64_t parse_size_opt(const char *opts, uint64_t ram)
 {
 	if (!opts) return 0;
 	const char *p = strstr(opts, "size=");
-	if (!p) return 0;
+	if (!p || (p != opts && p[-1] != ',')) return 0;
 	p += 5;
 	uint64_t v = 0;
 	int digits = 0;
-	while (*p >= '0' && *p <= '9') { v = v * 10 + (uint64_t)(*p - '0'); p++; digits++; }
+	while (*p >= '0' && *p <= '9' && digits < 19) { v = v * 10 + (uint64_t)(*p - '0'); p++; digits++; }
 	if (!digits) return 0;
 	switch (*p) {
 	case 'k': case 'K': v *= 1024ULL; break;
 	case 'm': case 'M': v *= 1024ULL * 1024; break;
 	case 'g': case 'G': v *= 1024ULL * 1024 * 1024; break;
+	case 't': case 'T': v *= 1024ULL * 1024 * 1024 * 1024; break;
+	case '%':           v = v > 100 ? ram : ram / 100 * v; break;
 	default: break;
 	}
 	return v;
@@ -662,7 +668,7 @@ int tmpfs_mount(vfs_mount_t *mnt, void *data)
 	sb->refcount = 1;
 
 	uint64_t ram = buddy_total_pages() * (uint64_t)PAGE_SIZE;
-	uint64_t want = parse_size_opt((const char *)data);
+	uint64_t want = parse_size_opt((const char *)data, ram);
 	sb->max_bytes  = want ? want : (ram / 2);
 	if (sb->max_bytes > ram) sb->max_bytes = ram;          /* never promise more than RAM */
 	sb->max_inodes = sb->max_bytes / PAGE_SIZE + 16;       /* one per data page, plus headroom */
