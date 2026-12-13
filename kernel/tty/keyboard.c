@@ -281,8 +281,12 @@ void vt_kbd_key(uint8_t keycode, unsigned shift, int caps)
 		if (meta_mode == K_ESCPREFIX) { tty_input_char('\033'); tty_input_char((char)val); }
 		else tty_input_char((char)(val | 0x80));
 		break;
-	/* KT_CONS: there is one console, already in front. KT_SHIFT, KT_LOCK,
-	 * KT_SLOCK: the driver keeps the modifiers. KT_ASCII, KT_BRL: not done. */
+	case KT_CONS:
+		/* Alt+F1..F6: that VT in front (not over a program's graphics) */
+		vt_switch(val + 1);
+		break;
+	/* KT_SHIFT, KT_LOCK, KT_SLOCK: the driver keeps the modifiers.
+	 * KT_ASCII, KT_BRL: not done. */
 	default:
 		break;
 	}

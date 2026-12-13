@@ -67,4 +67,6 @@ int  cgroup_proc_path(struct process *p, char *buf, int sz);
 struct vfs_file;
 struct cgroup_namespace *nsfile_to_cgroup(struct vfs_file *f);
 
+int cgroup_proc_cgroups(char *buf, size_t sz);   /* /proc/cgroups */
+
 #endif

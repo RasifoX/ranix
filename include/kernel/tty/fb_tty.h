@@ -28,4 +28,13 @@ void fb_tty_set_cover(int on);            /* the boot screen owns the pixels (sp
 int  fb_tty_get_cover(void);
 const u8 *fb_tty_glyph(u32 cp);           /* 8x16 bitmap, one byte a row */
 
+/* Virtual terminals tty1..FB_TTY_VTS: each has its own screen; the one in
+ * front is drawn. The calls above act on the one in front. */
+#define FB_TTY_VTS 6
+int  fb_tty_active(void);                        /* 1..FB_TTY_VTS */
+int  fb_tty_vt_ready(int n);                     /* make VT n's screen: 0, -ENXIO, -ENOMEM */
+int  fb_tty_switch(int n);                       /* bring VT n in front */
+void fb_tty_write_vt(int n, const char *buf, size_t len);   /* n 0: the one in front */
+void fb_tty_get_cursor_vt(int n, int *col, int *row);
+
 #endif

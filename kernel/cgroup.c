@@ -640,6 +640,37 @@ static int cg_put_ctrls(char *b, int mask)
 	return n;
 }
 
+/* /proc/cgroups, as Linux lays it out: each controller, its v1 hierarchy (0:
+ * Ranix has only the unified one), the cgroups there are, and enabled. Void's
+ * runit boot reads it to set up cgroups and stopped with it missing. */
+static int cg_putlong(char *b, long v);
+static int cg_count(const cgroup_t *cg)
+{
+	int n = 1;
+	for (const cgroup_t *c = cg->children; c; c = c->sibling) n += cg_count(c);
+	return n;
+}
+
+int cgroup_proc_cgroups(char *buf, size_t sz)
+{
+	uint64_t f = spin_lock_irq(&cg_lock);
+	int total = cg_count(&cgroup_root);
+	spin_unlock_irq(&cg_lock, f);
+	size_t n = 0;
+	const char *head = "#subsys_name\thierarchy\tnum_cgroups\tenabled\n";
+	for (const char *s = head; *s && n + 1 < sz; s++) buf[n++] = *s;
+	for (int i = 0; i < 3; i++) {
+		char line[64];
+		int k = 0;
+		for (const char *s = cg_ctrl_names[i]; *s; s++) line[k++] = *s;
+		line[k++] = '\t'; line[k++] = '0'; line[k++] = '\t';
+		k += cg_putlong(line + k, total);
+		line[k++] = '\t'; line[k++] = '1'; line[k++] = '\n';
+		for (int j = 0; j < k && n + 1 < sz; j++) buf[n++] = line[j];
+	}
+	return (int)n;
+}
+
 /* a task of its own, not of a child (cg_lock not needed: a racing move only
  * makes the answer as stale as the caller's view) */
 static int cg_has_own_tasks(const cgroup_t *cg)

@@ -26,6 +26,7 @@
 #define KDSETMODE 0x4B3A
 #define KD_TEXT 0
 #define VT_ACTIVATE 0x5606
+#define VT_WAITACTIVE 0x5607
 
 /* the errno of opening path, 0 when it opened */
 static int try_open(const char *path, int fl)
@@ -116,10 +117,12 @@ int main(void)
 	if (r1) printf("FAIL root without a terminal (%d)\n", r1);
 	if (r2) printf("FAIL another user without a terminal (%d)\n", r2);
 	if (r3) printf("FAIL a user with a pty (%d)\n", r3);
-	/* VT switching: one console here, no VTs; asked of the console it is refused, never a switch */
+	/* VT switching, as root on the console: VT 2 comes in front and VT 1 back
+	 * (tty1 to tty6 are real VTs now; a later test reads keys on VT 1) */
 	int fd = open("/dev/tty0", O_RDWR | O_NOCTTY | O_CLOEXEC);
 	if (fd >= 0) {
-		if (ioctl(fd, VT_ACTIVATE, 2L) == 0) { puts("FAIL VT_ACTIVATE taken"); r1 = 1; }
+		if (ioctl(fd, VT_ACTIVATE, 2L) || ioctl(fd, VT_WAITACTIVE, 2L)) { puts("FAIL VT_ACTIVATE 2 refused"); r1 = 1; }
+		if (ioctl(fd, VT_ACTIVATE, 1L) || ioctl(fd, VT_WAITACTIVE, 1L)) { puts("FAIL VT_ACTIVATE 1 refused"); r1 = 1; }
 		close(fd);
 	}
 	puts(r1 || r2 || r3 ? "FAIL" : "OK");

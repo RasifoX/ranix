@@ -17,6 +17,7 @@
 #include <kernel/proc.h>
 #include <kernel/input.h>
 #include <kernel/tty/keyboard.h>
+#include <kernel/tty/fb_tty.h>
 #include <kernel/sound.h>
 #include <kernel/capabilities.h>
 #include <kernel/hal.h>
@@ -1000,8 +1001,9 @@ static int sysfs_tty_fill(int type, int i, char *tmp)
 		n += put_str(tmp + n, "\nDEVNAME="); n += put_str(tmp + n, sysfs_ttys[i].name);
 		tmp[n++] = '\n';
 	} else if (type == SF_TTY_ACTIVE) {
-		/* one VT today: the console is on tty0, and tty1 is in front */
-		n = put_str(tmp, strcmp(sysfs_ttys[i].name, "console") == 0 ? "tty0\n" : "tty1\n");
+		/* the console is on tty0; tty0/active names the VT in front */
+		if (strcmp(sysfs_ttys[i].name, "console") == 0) n = put_str(tmp, "tty0\n");
+		else { n = put_str(tmp, "tty"); n += put_u64(tmp + n, (uint64_t)fb_tty_active()); tmp[n++] = '\n'; }
 	}
 	return n;
 }

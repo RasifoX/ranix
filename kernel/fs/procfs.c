@@ -891,6 +891,7 @@ typedef struct {
 #define PROC_F_FILESYSTEMS 8
 #define PROC_F_MODULES   9
 #define PROC_F_SWAPS     15
+#define PROC_F_CGROUPS   166   /* /proc/cgroups: kernel/cgroup.c */
 #define PROC_F_VMSTAT    16
 #define PROC_F_PARTITIONS 17
 #define PROC_F_DISKSTATS 18
@@ -1104,6 +1105,7 @@ static const struct {
 	{ "filesystems", PROC_F_FILESYSTEMS },
 	{ "modules",  PROC_F_MODULES  },
 	{ "swaps",    PROC_F_SWAPS    },
+	{ "cgroups",  PROC_F_CGROUPS  },
 	{ "vmstat",   PROC_F_VMSTAT   },
 	{ "partitions", PROC_F_PARTITIONS },
 	{ "diskstats", PROC_F_DISKSTATS },
@@ -1384,6 +1386,7 @@ static int procfs_fill(procfs_inode_priv_t *pr, char *tmp, size_t sz)
 	case PROC_F_FILESYSTEMS: n = fill_proc_filesystems(tmp, sz); break;
 	case PROC_F_MODULES:  n = fill_modules(tmp,  sz); break;
 	case PROC_F_SWAPS:    n = fill_swaps(tmp,    sz); break;
+	case PROC_F_CGROUPS:  n = cgroup_proc_cgroups(tmp, sz); break;
 	case PROC_F_VMSTAT:   n = fill_vmstat(tmp,   sz); break;
 	case PROC_F_PARTITIONS: n = fill_partitions(tmp, sz); break;
 	case PROC_F_DISKSTATS: n = fill_diskstats(tmp, sz); break;

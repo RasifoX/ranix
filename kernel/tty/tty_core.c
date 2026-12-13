@@ -16,6 +16,7 @@
 #include <kernel/hal.h>
 #include <kernel/errno.h>
 #include <kernel/tty/keyboard.h>
+#include <kernel/mm/heap.h>
 
 /* c_lflag bits */
 #define ISIG    0x00000001
@@ -56,8 +57,13 @@ typedef struct {
     pid_t    fg_pgrp;
     uint16_t ws_row, ws_col;   /* TIOCSWINSZ override; 0 = use the framebuffer size */
     spinlock_t lock;
+    int      vt;               /* 1..FB_TTY_VTS */
 } tty_t;
 
+/* VT 1's line discipline, from boot; tty2..tty6 get theirs on first open
+ * (as Linux's vc_allocate), each with its own input, termios and foreground
+ * group. Keys go to the one in front. One shared line before this: Alpine's
+ * six gettys (inittab tty1..tty6) read the same keys, each a few of them. */
 static tty_t tty0 = {
     .c_iflag = 0x0500,
     .c_oflag = 0x0005,
@@ -69,11 +75,57 @@ static tty_t tty0 = {
                  0x16, 0x00, 0x00, 0x00 },
     .fg_pgrp = 1,
     .lock    = SPINLOCK_INIT,
+    .vt      = 1,
 };
+static tty_t *vts[FB_TTY_VTS + 1] = { [1] = &tty0 };
+static spinlock_t vts_lock = SPINLOCK_INIT;
 
-/* may_sleep: from a program's write (not an interrupt's echo) */
-static void tty_out(const char *s, int len, int may_sleep)
+/* VT n's line discipline (1..FB_TTY_VTS), made on first use; NULL: no room */
+static tty_t *vt_tty(int n)
 {
+    if (n < 1 || n > FB_TTY_VTS) n = 1;
+    if (vts[n]) return vts[n];
+    tty_t *t = kmalloc(sizeof *t);
+    if (!t) return NULL;
+    memset(t, 0, sizeof *t);
+    t->c_iflag = tty0.c_iflag; t->c_oflag = tty0.c_oflag; t->c_cflag = tty0.c_cflag;
+    t->c_lflag = ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | IEXTEN;
+    static const uint8_t cc[NCCS] = { 0x03, 0x1C, 0x7F, 0x15, 0x04, 0x00, 0x01, 0x00, 0x11, 0x13,
+                                      0x1A, 0x00, 0x12, 0x0F, 0x17, 0x16, 0x00, 0x00, 0x00 };
+    memcpy(t->c_cc, cc, NCCS);
+    static const spinlock_t unlocked = SPINLOCK_INIT;
+    t->lock = unlocked;
+    t->vt = n;
+    uint64_t f = spin_lock_irq(&vts_lock);
+    tty_t *had = vts[n];
+    if (!had) vts[n] = t;
+    spin_unlock_irq(&vts_lock, f);
+    if (had) { kfree(t); return had; }
+    return t;
+}
+
+/* the VT in front: where the keys go, what /dev/tty0 and /dev/console open */
+static tty_t *front_tty(void)
+{
+    tty_t *t = vts[fb_tty_active()];
+    return t ? t : &tty0;
+}
+
+/* the line discipline a console file was opened on */
+static tty_t *file_tty(vfs_file_t *f)
+{
+    return f && f->priv ? (tty_t *)f->priv : front_tty();
+}
+
+/* may_sleep: from a program's write (not an interrupt's echo). A VT behind
+ * only keeps the text on its own screen; the serial line mirrors the one in
+ * front, as it did the single console. */
+static void tty_out(tty_t *t, const char *s, int len, int may_sleep)
+{
+    if (t->vt != fb_tty_active()) {
+        fb_tty_write_vt(t->vt, s, (size_t)len);
+        return;
+    }
     fb_tty_console_write(s, len);
     /* on the screen now: a keystroke's echo waited in the dirty region until
      * the next write (the serial input path flushed, the keyboard's did not) */
@@ -83,8 +135,7 @@ static void tty_out(const char *s, int len, int may_sleep)
 
 static void tty_echo_str(tty_t *t, const char *s, int len)
 {
-    (void)t;
-    tty_out(s, len, 0);
+    tty_out(t, s, len, 0);
 }
 
 static void tty_echo_char(tty_t *t, char c)
@@ -105,7 +156,7 @@ static void buf_push(tty_t *t, char c)
 /* raw: a scancode or keycode byte (K_RAW, K_MEDIUMRAW), not a character */
 static void tty_receive(char c, int raw)
 {
-    tty_t *t = &tty0;
+    tty_t *t = front_tty();
     uint64_t f = spin_lock_irq(&t->lock);
 
     if (t->c_lflag & ISIG) {
@@ -196,7 +247,7 @@ void tty_input_str(const char *s)
 /* typed input nobody will read: what a dead raw-mode program left */
 void tty_flush_input(void)
 {
-    tty_t *t = &tty0;
+    tty_t *t = front_tty();
     uint64_t f = spin_lock_irq(&t->lock);
     t->in_tail = t->in_head;
     t->line_pos = 0;
@@ -206,7 +257,32 @@ void tty_flush_input(void)
 
 void *tty_console_obj(void)
 {
-    return &tty0;
+    return front_tty();
+}
+
+/* VT_OPENQRY: the first VT nobody has opened yet, -1 when all are in use */
+int tty_vt_unused(void)
+{
+    for (int i = 1; i <= FB_TTY_VTS; i++)
+        if (!vts[i]) return i;
+    return -1;
+}
+
+/* VT_GETSTATE's v_state: bit n for each VT in use */
+int tty_vt_used_mask(void)
+{
+    int m = 0;
+    for (int i = 1; i <= FB_TTY_VTS; i++)
+        if (vts[i]) m |= 1 << i;
+    return m;
+}
+
+/* is obj one of the VTs' line disciplines (a controlling terminal on the console)? */
+int tty_is_vt(const void *obj)
+{
+    for (int i = 1; i <= FB_TTY_VTS; i++)
+        if (obj && vts[i] == obj) return 1;
+    return 0;
 }
 
 static spinlock_t rx_drain = SPINLOCK_INIT;
@@ -238,8 +314,7 @@ static vfs_fops_t tty_fops;
 
 static ssize_t tty_read(vfs_file_t *f, void *buf, size_t len)
 {
-    (void)f;
-    tty_t *t = &tty0;
+    tty_t *t = file_tty(f);
     char *b = buf;
     size_t copied = 0;
 
@@ -290,8 +365,7 @@ static void tty_inject_uint(tty_t *t, unsigned int v)
 
 static ssize_t tty_write(vfs_file_t *f, const void *buf, size_t len)
 {
-    (void)f;
-    tty_t *t = &tty0;
+    tty_t *t = file_tty(f);
 
     if (t->c_lflag & TOSTOP) {
         for (;;) {
@@ -320,7 +394,7 @@ static ssize_t tty_write(vfs_file_t *f, const void *buf, size_t len)
         for (size_t i = 0; i + 3 < total; i++) {
             if (p[i] == '\033' && p[i+1] == '[' && p[i+2] == '6' && p[i+3] == 'n') {
                 int col = 1, row = 1;
-                fb_tty_get_cursor(&col, &row);
+                fb_tty_get_cursor_vt(t->vt, &col, &row);
                 uint64_t flags = spin_lock_irq(&t->lock);
                 const char *pre = "\033[";
                 for (const char *s = pre; *s; s++) buf_push(t, *s);
@@ -341,7 +415,7 @@ static ssize_t tty_write(vfs_file_t *f, const void *buf, size_t len)
             for (size_t i = 0; i < 3; i++) carry[i] = p[emit + i];
             carry_n = 3;
         }
-        tty_out(p, (int)emit, 1);
+        tty_out(t, p, (int)emit, 1);
         off += want;
     }
     fb_tty_flush();
@@ -350,9 +424,8 @@ static ssize_t tty_write(vfs_file_t *f, const void *buf, size_t len)
 
 static int tty_poll(vfs_file_t *f)
 {
-    (void)f;
     tty_poll_uart();
-    tty_t *t = &tty0;
+    tty_t *t = file_tty(f);
     return (t->in_head != t->in_tail) ? 1 : 0;
 }
 
@@ -400,8 +473,7 @@ static int tty_termios_set(tty_t *t, const uint8_t *termios)
 
 static int tty_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
 {
-    (void)f;
-    tty_t *t = &tty0;
+    tty_t *t = file_tty(f);
 
     /* TCGETA/TCSETA*: the old struct termio, through the termios (LTP ioctl01: ENOTTY) */
     if (cmd == TCGETS || cmd == TCGETA || cmd == TCSETA || cmd == TCSETAW || cmd == TCSETAF) {
@@ -505,7 +577,7 @@ static int tty_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
         return 0;
     }
     int vr;
-    if (vt_ioctl(cmd, arg, &vr)) return vr;   /* KD*, VT_*, TIOCLINUX: vt_ioctl.c */
+    if (vt_ioctl(t->vt, cmd, arg, &vr)) return vr;   /* KD*, VT_*, TIOCLINUX: vt_ioctl.c */
     return -ENOTTY;
 }
 
@@ -516,11 +588,19 @@ static int tty_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
  * foreground group, and took no input. */
 static int tty_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 {
-    (void)f;
+    /* ttyN (4:N) is VT N; tty0 and console are the one in front at open, as
+     * Linux's tty0 and its console redirect */
+    int n = in && (in->rdev & 0xFF00) == 0x0400 && (in->rdev & 0xFF) ? (int)(in->rdev & 0xFF) : fb_tty_active();
+    if (n > FB_TTY_VTS) return -ENXIO;
+    int r = fb_tty_vt_ready(n);
+    if (r) return r;
+    tty_t *t = vt_tty(n);
+    if (!t) return -ENOMEM;
+    if (f) f->priv = t;
     if ((flags & O_NOCTTY) || (in && in->rdev == 0x0501)) return 0;
     process_t *cur = task_current();
-    if (cur && tty_acquire(&tty0, &tty_fops, 0) == 0 && cur->pgrp > 0)
-        tty0.fg_pgrp = cur->pgrp;
+    if (cur && tty_acquire(t, &tty_fops, 0) == 0 && cur->pgrp > 0)
+        t->fg_pgrp = cur->pgrp;
     return 0;
 }
 
@@ -539,7 +619,7 @@ static vfs_fops_t *ctty_fops(void **obj)
 {
     process_t *cur = task_current();
     if (cur && cur->ctty && cur->ctty_fops) { *obj = cur->ctty; return cur->ctty_fops; }
-    *obj = &tty0;
+    *obj = front_tty();
     return &tty_fops;
 }
 
@@ -612,12 +692,9 @@ void tty_core_init(void)
     devfs_register_device("console", S_IFCHR | 0600, 0x0501, &tty_fops);
     /* tty0 is the console itself (its keystrokes, its screen): root only, like tty1-6 */
     devfs_register_device("tty0",    S_IFCHR | 0620, 0x0400, &tty_fops);
-    /* /dev/tty1..tty6 — the virtual-console nodes Linux exposes (getty/login,
-     * `openvt`, container consoles expect them). We have a single physical
-     * console, so they share its line discipline; the nodes exist for ABI
-     * compatibility rather than independent VTs. */
+    /* /dev/tty1..tty6: the virtual terminals, each its own screen and line */
     static const char *vtn[] = { "tty1","tty2","tty3","tty4","tty5","tty6" };
-    for (int i = 0; i < 6; i++)
+    for (int i = 0; i < FB_TTY_VTS; i++)
         devfs_register_device(vtn[i], S_IFCHR | 0620, 0x0400 | (i + 1), &tty_fops);
     vt_kbd_init();
     tick_register(tty_poll_uart);

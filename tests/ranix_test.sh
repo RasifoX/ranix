@@ -1012,6 +1012,12 @@ check "c-unixlink"         "OK"                 "$(timeout 10 /bin/test_unixlink
 check "c-accessslash"      "OK"                 "$(timeout 10 /bin/test_accessslash 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # writev to /dev/kmsg is one record (systemd's journal-to-kmsg lines)
 check "c-kmsgwritev"       "OK"                 "$(timeout 10 /bin/test_kmsgwritev 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+# virtual terminals: separate lines, VT_ACTIVATE/VT_WAITACTIVE, sysfs tty0/active (Alpine's six gettys)
+check "c-vtswitch"         "OK"                 "$(timeout 20 /bin/test_vtswitch 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+# /proc/cgroups as Linux lays it out (Void's runit reads it at boot)
+check "proc-cgroups"       "#subsys_name hierarchy num_cgroups enabled pids 0" "$( (head -1 /proc/cgroups; grep '^pids' /proc/cgroups | cut -f1,2) | tr '\t\n' '  ' | sed 's/ *$//')"
+# write()/send() on a unix datagram pair carry SCM_CREDENTIALS (eudev's worker reports)
+check "c-writecred"        "OK"                 "$(timeout 10 /bin/test_writecred 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-iovsum"           "OK"                 "$(timeout 30 /bin/test_iovsum 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-errleak"          "OK"                 "$(timeout 120 /bin/test_errleak 2>&1 | tail -1)"
 check "c-wximage"          "OK"                 "$(timeout 30 /bin/test_wximage 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"

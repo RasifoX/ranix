@@ -165,13 +165,14 @@ int main(void)
 	memset(&s, 0x55, sizeof s); s.f = 255;
 	if (ioctl(tty, KDGKBSENT, &s) || s.s[0]) { printf("FAIL: KDGKBSENT 255\n"); fails++; }
 
-	/* the VT: one, in front */
+	/* VT 1 in front (a test before this one brought it back) */
 	struct vt_stat st = { 9, 9, 0 };
 	if (ioctl(tty, VT_GETSTATE, &st) || st.active != 1 || st.signal || (st.state & 3) != 3) {
 		printf("FAIL: VT_GETSTATE %d %d %#x\n", st.active, st.signal, st.state); fails++;
 	}
 	m = 0;
-	if (ioctl(tty, VT_OPENQRY, &m) || m != 1) { printf("FAIL: VT_OPENQRY %d\n", m); fails++; }
+	/* the first VT nobody has opened: not VT 1 (this test holds it), 2 to 6 or -1 */
+	if (ioctl(tty, VT_OPENQRY, &m) || m == 0 || m == 1 || m > 6 || m < -1) { printf("FAIL: VT_OPENQRY %d\n", m); fails++; }
 	struct vt_mode vm;
 	memset(&vm, 0x55, sizeof vm);
 	if (ioctl(tty, VT_GETMODE, &vm) || vm.mode != 0 || vm.relsig || vm.acqsig) { printf("FAIL: VT_GETMODE\n"); fails++; }

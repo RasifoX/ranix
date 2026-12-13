@@ -24,6 +24,7 @@
 #include <kernel/errno.h>
 #include <kernel/capabilities.h>
 #include <kernel/sync.h>
+#include <kernel/time.h>
 
 #define KIOCSOUND        0x4B2F
 #define KDMKTONE         0x4B30
@@ -98,7 +99,7 @@ static int tioclinux(uint64_t arg)
 		kmsg_redirect = sub[1];
 		return 0;
 	case TIOCL_GETFGCONSOLE:
-		return 0;                    /* fg_console counts from 0: VT 1 */
+		return fb_tty_active() - 1;  /* fg_console counts from 0 */
 	case TIOCL_BLANKEDSCREEN:
 		return 0;
 	case TIOCL_GETKMSGREDIRECT:
@@ -109,11 +110,23 @@ static int tioclinux(uint64_t arg)
 }
 
 /* 1 when cmd is a VT/KD ioctl of the console; *ret its answer */
-int vt_ioctl(uint32_t cmd, uint64_t arg, int *ret)
+/* Bring VT n in front, as Linux's set_console under VT_AUTO. Refused while a
+ * program owns the pixels (KD_GRAPHICS): there is one graphics owner and no
+ * VT_PROCESS hand-over yet, so a switch would draw text over its screen. */
+int vt_switch(int n)
+{
+	if (n < 1 || n > FB_TTY_VTS) return -ENXIO;
+	if (n == fb_tty_active()) return 0;
+	if (fb_tty_get_graphics()) return -EBUSY;
+	return fb_tty_switch(n);
+}
+
+int vt_ioctl(int vt, uint32_t cmd, uint64_t arg, int *ret)
 {
 	process_t *cur = task_current();
-	/* Linux's "perm": the caller's controlling terminal, or CAP_SYS_TTY_CONFIG */
-	int perm = (cur && cur->ctty && cur->ctty == tty_console_obj()) ||
+	/* Linux's "perm": the caller's controlling terminal is this VT, or CAP_SYS_TTY_CONFIG */
+	(void)vt;
+	int perm = (cur && cur->ctty && tty_is_vt(cur->ctty)) ||
 	           capable_task(cur, CAP_SYS_TTY_CONFIG);
 	if (vt_kbd_ioctl(cmd, arg, perm, ret)) return 1;
 
@@ -137,13 +150,13 @@ int vt_ioctl(uint32_t cmd, uint64_t arg, int *ret)
 		*ret = perm ? 0 : -EPERM;
 		return 1;
 	case VT_OPENQRY: {
-		int n = 1;
+		int n = tty_vt_unused();     /* the first VT nobody has opened, -1 none */
 		*ret = put_bytes(arg, &n, sizeof n);
 		return 1;
 	}
 	case VT_GETSTATE: {
-		/* v_active, v_signal, v_state: bit 0 is tty0 (always open), bit n VT n */
-		uint16_t st[3] = { 1, 0, 1 | 1 << 1 };
+		/* v_active, v_signal, v_state: bit 0 is tty0 (always open), bit n VT n in use */
+		uint16_t st[3] = { (uint16_t)fb_tty_active(), 0, (uint16_t)(1 | tty_vt_used_mask()) };
 		*ret = put_bytes(arg, st, sizeof st);
 		return 1;
 	}
@@ -175,10 +188,19 @@ int vt_ioctl(uint32_t cmd, uint64_t arg, int *ret)
 		else *ret = arg == VT_ACKACQ ? 0 : -EINVAL;
 		return 1;
 	case VT_ACTIVATE:
-	case VT_WAITACTIVE:
 		if (!perm) *ret = -EPERM;
 		else if (arg == 0 || arg > MAX_NR_CONSOLES) *ret = -ENXIO;
-		else *ret = arg == 1 ? 0 : -ENXIO;   /* only VT 1 exists, and it is in front */
+		else *ret = vt_switch((int)arg);   /* above FB_TTY_VTS: ENXIO, none made */
+		return 1;
+	case VT_WAITACTIVE:
+		if (!perm) { *ret = -EPERM; return 1; }
+		if (arg == 0 || arg > MAX_NR_CONSOLES) { *ret = -ENXIO; return 1; }
+		/* until it is in front, or a signal (Linux: vt_waitactive) */
+		*ret = 0;
+		while (fb_tty_active() != (int)arg) {
+			if (task_has_actionable_signal()) { *ret = -EINTR; break; }
+			task_sleep_until_ns(mono_ns() + 10000000ull);
+		}
 		return 1;
 	case VT_DISALLOCATE:
 		/* 0 frees the unused ones (none); VT 1 is busy; Linux 5.15 says EBUSY for

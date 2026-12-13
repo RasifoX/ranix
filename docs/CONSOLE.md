@@ -40,30 +40,39 @@ screen in `KD_GRAPHICS`, or took `VT_PROCESS`, and then exits gives them back:
 Linux leaves a crashed game's keyboard dead and its screen blank until someone
 types `kbd_mode -u` blind; Ranix restores the console when the owner is gone.
 
-## Virtual terminals today: one
+## Virtual terminals: tty1 to tty6
 
-Ranix has one virtual terminal. `/dev/tty0`, `/dev/console` and
-`/dev/tty1` to `/dev/tty6` are all the same console (the tty1-6 nodes exist so
-getty, openvt and an X server find the names they open). The VT ioctls tell
-the truth about that:
+`/dev/tty1` to `/dev/tty6` are six terminals, each with its own screen (a
+shadow of the framebuffer, made on first use), cursor, colours, escape parser,
+input line, termios and foreground group. The one in front is drawn and gets
+the keys; a write to another only changes its own screen. `/dev/tty0` and
+`/dev/console` are the one in front when they are opened, as on Linux. The
+serial line mirrors the one in front. Alt+F1 to Alt+F6 switch.
 
 | ioctl | answer |
 |---|---|
-| `VT_OPENQRY` | 1 (Linux: the first VT nobody has open; here the shared one, so an X server or `openvt` that asks for a free VT gets the console instead of giving up) |
-| `VT_GETSTATE` | active 1, state bits 0 and 1 |
-| `VT_ACTIVATE` / `VT_WAITACTIVE` | 1 succeeds at once; 0 or above 63 `ENXIO`; 2-63 `ENXIO` (Linux would allocate that VT) |
-| `VT_GETMODE` / `VT_SETMODE` | kept per console, `VT_AUTO` or `VT_PROCESS` with its signals; no switch ever happens, so no signal is ever sent |
+| `VT_OPENQRY` | the first VT nobody has opened yet, -1 when all six are in use |
+| `VT_GETSTATE` | the VT in front; state bit 0 and a bit for each VT in use |
+| `VT_ACTIVATE` | 1-6 brings it in front; 0 or above 63 `ENXIO`; 7-63 `ENXIO` (Linux would make that VT) |
+| `VT_WAITACTIVE` | returns once that VT is in front, `EINTR` on a signal |
+| `VT_GETMODE` / `VT_SETMODE` | kept, `VT_AUTO` or `VT_PROCESS` with its signals; see the limit below |
 | `VT_RELDISP` | `VT_ACKACQ` accepted under `VT_PROCESS`; anything else `EINVAL` (nothing pending) |
 | `VT_DISALLOCATE` | 0 succeeds (frees nothing), 1 `EBUSY`, above 63 `ENXIO` |
 | `VT_GETHIFONTMASK` | 0 (256-glyph font) |
 | `KDSETMODE` / `KDGETMODE` | `KD_TEXT` / `KD_GRAPHICS`, as on Linux |
 | `KIOCSOUND` / `KDMKTONE` | 0: no speaker, as Linux without a beeping input device |
-| `TIOCLINUX` | 6 shift state, 7 mouse reporting (0), 10 VESA blank, 11/17 kernel-message console, 12 foreground console (0), 15 blanked (0); selection and scrolling `EINVAL` |
+| `TIOCLINUX` | 6 shift state, 7 mouse reporting (0), 10 VESA blank, 11/17 kernel-message console, 12 the VT in front (from 0), 15 blanked (0); selection and scrolling `EINVAL` |
 
-So one full-screen program at a time works: a getty on tty1, a game, an X
-server or a compositor; Alt+F2 does not open a second login.
+`/sys/class/tty/tty0/active` names the VT in front, `console/active` says
+`tty0`.
 
-## The plan for real VTs (tty1 to tty6)
+The limit: while a program owns the pixels (`KD_GRAPHICS`: an X server, a
+compositor), switching to another VT is refused (`EBUSY`, and Alt+Fn does
+nothing). There is one graphics owner and no `VT_PROCESS` hand-over yet, so a
+switch would draw text over its screen. The rest of the plan below (steps 3's
+`VT_PROCESS` release and acquire, per-VT keyboard modes) is what lifts it.
+
+## What is left of the VT plan
 
 1. **A `vc` structure per VT.** Split today's single `tty0` in
    `tty_core.c` into `struct vc[MAX_NR_CONSOLES]` allocated on first open

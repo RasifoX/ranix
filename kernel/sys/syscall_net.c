@@ -383,7 +383,9 @@ static long unix_send_wait(socket_t *s, const uint8_t *kb, size_t len, int nonbl
     /* a datagram goes whole or not at all: Chromium's zygote sends 2 KB requests
      * over SOCK_SEQPACKET, and a cut one was a launch that silently failed */
     if (s->type != SOCK_STREAM && len > UNIX_DGRAM_MAX) return -EMSGSIZE;
-    while (done < len) {
+    int once = s->type != SOCK_STREAM;   /* an empty datagram is still sent */
+    while (done < len || once) {
+        once = 0;
         size_t n = s->type != SOCK_STREAM ? len - done
                  : (len - done < SKB_DATA_MAX ? len - done : SKB_DATA_MAX);
         int r = unix_send(s, kb + done, (uint16_t)n);
@@ -423,7 +425,9 @@ static long unix_send_user(socket_t *s, const void *buf, size_t len, int nonbloc
     size_t cap = len < UNIX_COPY_MAX ? len : UNIX_COPY_MAX;
     uint8_t *kb = kmalloc(cap ? cap : 1);
     if (!kb) return -ENOMEM;
-    while (done < len) {
+    int once = s->type != SOCK_STREAM;   /* a datagram goes even when empty */
+    while (done < len || once) {
+        once = 0;
         size_t n = len - done < cap ? len - done : cap;
         int bad = fop ? copy_fop_from_user(kb, (const uint8_t *)buf + done, n)
                       : copy_from_user(kb, (const uint8_t *)buf + done, n);

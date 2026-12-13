@@ -30,13 +30,48 @@ static fb_info_t *_fb;
 static fb_info_t *_hw;
 static fb_info_t  _virt;
 static u32  _cols, _rows;
-static u32  _cur_col, _cur_row;
-static u8  *shadow;
-/* The shadow's text rows are a ring: a scroll moves _top (pixel rows, a
+
+/* ANSI escape state */
+#define ESC_NONE  0
+#define ESC_ESC   1
+#define ESC_CSI   2
+#define ESC_OSC   3
+#define MAX_PARAMS 8
+
+/* One virtual terminal's screen (tty1 to tty6): its text in a shadow of the
+ * screen's size, cursor, colours and escape parser. Only the active one is
+ * drawn; a write to another updates its shadow, and a switch shows it whole.
+ * The shadow's text rows are a ring: a scroll moves top (pixel rows, a
  * multiple of FONT_H) and blanks one row, where it copied the whole shadow up
  * (1.2 MB per line at 640x480, with interrupts off). Pixel rows below the last
- * whole text row are not in the ring. */
-static u32  _top;
+ * whole text row are not in the ring. VT 1's shadow is made at boot, the
+ * others on first use. */
+typedef struct {
+    u8  *pix;                 /* the shadow */
+    u32  top, cur_col, cur_row;
+    int  cursor_visible;
+    u32  cur_fg, cur_bg;
+    int  bold;
+    int  esc_state, csi_params[MAX_PARAMS], csi_n, csi_private;
+    u32  u8_state, u8_cp;
+} vc_t;
+static vc_t vcs[FB_TTY_VTS + 1];
+static vc_t *A = &vcs[1];   /* on the screen */
+static vc_t *V = &vcs[1];   /* being written (LOCK HELD); A outside a write */
+#define shadow          (V->pix)
+#define _top            (V->top)
+#define _cur_col        (V->cur_col)
+#define _cur_row        (V->cur_row)
+#define _cursor_visible (V->cursor_visible)
+#define _cur_fg         (V->cur_fg)
+#define _cur_bg         (V->cur_bg)
+#define _bold           (V->bold)
+#define _esc_state      (V->esc_state)
+#define _csi_params     (V->csi_params)
+#define _csi_n          (V->csi_n)
+#define _csi_private    (V->csi_private)
+#define utf8_state      (V->u8_state)
+#define utf8_cp         (V->u8_cp)
 
 /* LOCK HELD: logical pixel row y of the shadow */
 static inline u8 *srow(u32 y)
@@ -49,8 +84,7 @@ static u32  _dirty_y0, _dirty_y1;
 
 static spinlock_t fb_tty_lock = SPINLOCK_INIT;
 
-/* cursor state — drawn directly on fb, not in shadow */
-static int           _cursor_visible  = 0;
+/* cursor state — drawn directly on fb, not in shadow (the active VT's) */
 static u32           _cursor_fb_col   = 0;
 static u32           _cursor_fb_row   = 0;
 static int           _cursor_on_fb    = 0;
@@ -66,12 +100,9 @@ static int           _graphics        = 0;
  * shadow as always and shows when the cover is lifted (Esc, an error). */
 static int           _covered         = 0;
 
-/* color state */
+/* default colours (each VT has its own current ones) */
 static u32 _def_fg = 0xFFFFFFFF;
 static u32 _def_bg = 0xFF000000;
-static u32 _cur_fg = 0xFFFFFFFF;
-static u32 _cur_bg = 0xFF000000;
-static int _bold   = 0;
 
 static inline u32 make_px(u8 r, u8 g, u8 b)
 {
@@ -84,17 +115,6 @@ static inline u32 make_px(u8 r, u8 g, u8 b)
 
 static u32 _ansi16[16]; /* populated in fb_tty_init after _fb is set */
 
-/* ANSI escape state */
-#define ESC_NONE  0
-#define ESC_ESC   1
-#define ESC_CSI   2
-#define ESC_OSC   3
-#define MAX_PARAMS 8
-
-static int _esc_state   = ESC_NONE;
-static int _csi_params[MAX_PARAMS];
-static int _csi_n;
-static int _csi_private;
 
 
 /* one 32-bit console pixel (0xAARRGGBB in _virt's layout) as the screen wants it */
@@ -153,7 +173,7 @@ static void flush_all(void)
 /* LOCK HELD */
 static void cursor_erase_from_fb(void)
 {
-    if (!_cursor_on_fb || !_fb || _graphics || _covered) return;
+    if (!_cursor_on_fb || !_fb || _graphics || _covered || V != A) return;
     u32 px = _cursor_fb_col * FONT_W;
     u32 py = _cursor_fb_row * FONT_H;
     for (u32 y = 0; y < FONT_H && py + y < _fb->height; y++) {
@@ -168,7 +188,7 @@ static void cursor_erase_from_fb(void)
 /* LOCK HELD */
 static void cursor_draw_on_fb(void)
 {
-    if (!_cursor_visible || !_fb || !_blink_state || _graphics || _covered) return;
+    if (!_cursor_visible || !_fb || !_blink_state || _graphics || _covered || V != A) return;
     u32 px = _cur_col * FONT_W;
     u32 py = _cur_row * FONT_H;
     for (u32 y = 0; y < FONT_H && py + y < _fb->height; y++) {
@@ -210,8 +230,7 @@ static void scroll_up(void)
     u32 count = row_bytes / 8;
     for (u32 i = 0; i < count; i++) last[i] = bg;
     /* dirty region covers entire screen after a scroll */
-    _dirty_y0 = 0;
-    _dirty_y1 = _fb->height;
+    if (V == A) { _dirty_y0 = 0; _dirty_y1 = _fb->height; }
 }
 
 /* LOCK HELD */
@@ -226,6 +245,7 @@ static void draw_glyph(u32 col, u32 row, u32 cp)
         for (u32 x = 0; x < FONT_W; x++)
             line[px + x] = (bits & (0x80 >> (x / _scale))) ? _cur_fg : _cur_bg;
     }
+    if (V != A) return;   /* a background VT: only its shadow */
     if (py < _dirty_y0) _dirty_y0 = py;
     if (py + FONT_H > _dirty_y1) _dirty_y1 = py + FONT_H;
 }
@@ -367,7 +387,7 @@ static void execute_csi(char cmd)
             u64 *ptr = (u64 *)shadow;
             for (u32 i = 0; i < shadow_size / 8; i++) ptr[i] = bg;
             _top = 0;
-            _dirty_y0 = 0; _dirty_y1 = _fb->height;
+            if (V == A) { _dirty_y0 = 0; _dirty_y1 = _fb->height; }
             _cur_col = 0; _cur_row = 0;
         } else if (p0 == 0) {
             for (u32 c = _cur_col; c < _cols; c++) draw_glyph(c, _cur_row, ' ');
@@ -479,8 +499,6 @@ void fb_tty_flush(void)
     spin_unlock_irq(&fb_tty_lock, f);
 }
 
-static u32  utf8_state = 0;
-static u32  utf8_cp = 0;
 
 /* LOCK HELD */
 static void _putchar_locked(unsigned char u)
@@ -570,6 +588,98 @@ void fb_tty_write(const char *buf, size_t len)
     for (size_t i = 0; i < len; i++)
         _putchar_locked((unsigned char)buf[i]);
     spin_unlock_irq(&fb_tty_lock, f);
+}
+
+/* ── virtual terminals ─────────────────────────────────────── */
+
+/* LOCK HELD: a fresh VT's state around a blank shadow sh */
+static void vc_setup(vc_t *v, u8 *sh)
+{
+    v->pix = sh;
+    v->top = 0; v->cur_col = 0; v->cur_row = 0;
+    v->cursor_visible = 1;
+    v->cur_fg = _def_fg; v->cur_bg = _def_bg; v->bold = 0;
+    v->esc_state = ESC_NONE; v->csi_n = 0; v->csi_private = 0;
+    v->u8_state = 0; v->u8_cp = 0;
+    u64 bg = (u64)_def_bg | ((u64)_def_bg << 32);
+    u64 *p = (u64 *)sh;
+    for (u32 i = 0; i < _fb->pitch * _fb->height / 8; i++) p[i] = bg;
+}
+
+/* VT n's shadow, made on first use (outside the lock: it may sleep). 0, or
+ * -ENOMEM when there is no room for one more screen. */
+static int vc_ensure(int n)
+{
+    if (!_fb) return 0;
+    if (vcs[n].pix) return 0;
+    u8 *sh = kmalloc(_fb->pitch * _fb->height);
+    if (!sh) return -12;
+    uint64_t f = spin_lock_irq(&fb_tty_lock);
+    int used = vcs[n].pix == 0;
+    if (used) vc_setup(&vcs[n], sh);
+    spin_unlock_irq(&fb_tty_lock, f);
+    if (!used) kfree(sh);
+    return 0;
+}
+
+int fb_tty_vt_ready(int n)
+{
+    if (n < 1 || n > FB_TTY_VTS) return -6;   /* ENXIO */
+    return vc_ensure(n);
+}
+
+int fb_tty_active(void) { return (int)(A - vcs); }
+
+/* Text for VT n (0: the one in front). Behind, it only changes that VT's
+ * shadow; in front it shows as any console write. */
+void fb_tty_write_vt(int n, const char *buf, size_t len)
+{
+    if (!_fb) return;
+    if (n < 0 || n > FB_TTY_VTS) return;
+    if (n && vc_ensure(n)) return;            /* no room: that VT shows nothing */
+    uint64_t f = spin_lock_irq(&fb_tty_lock);
+    vc_t *v = n ? &vcs[n] : A;
+    if (v->pix) {
+        V = v;
+        for (size_t i = 0; i < len; i++)
+            _putchar_locked((unsigned char)buf[i]);
+        V = A;
+    }
+    spin_unlock_irq(&fb_tty_lock, f);
+}
+
+void fb_tty_get_cursor_vt(int n, int *col, int *row)
+{
+    vc_t *v = (n >= 1 && n <= FB_TTY_VTS) ? &vcs[n] : A;
+    if (col) *col = (int)v->cur_col;
+    if (row) *row = (int)v->cur_row;
+}
+
+/* Bring VT n in front: its whole shadow to the screen. Not while a program
+ * owns the pixels (KD_GRAPHICS) or the boot screen covers them: the switch
+ * still happens, and shows when text comes back. 0, or -ENXIO / -ENOMEM. */
+int fb_tty_switch(int n)
+{
+    if (n < 1 || n > FB_TTY_VTS) return -6;
+    if (!_fb) return 0;
+    int r = vc_ensure(n);
+    if (r) return r;
+    uint64_t f = spin_lock_irq(&fb_tty_lock);
+    if (&vcs[n] != A) {
+        cursor_erase_from_fb();
+        A = V = &vcs[n];
+        _cursor_on_fb = 0;
+        _blink_state = 1;
+        _blink_ticks = 0;
+        if (!_graphics && !_covered) {
+            flush_all();
+            _dirty_y0 = _fb->height;
+            _dirty_y1 = 0;
+            cursor_draw_on_fb();
+        }
+    }
+    spin_unlock_irq(&fb_tty_lock, f);
+    return 0;
 }
 
 /* What programs wrote to the console (prompts, fsck questions), the newest
