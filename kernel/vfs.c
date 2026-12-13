@@ -2364,6 +2364,20 @@ int vfs_fstype_count(void)
 /* ── mount namespaces ──────────────────────────────────────── */
 
 mnt_namespace_t init_mnt_ns = { .refcount = 1, .inum = 0xF0000004UL, .mounts = NULL };
+
+/* every table, for umount_one: a dentry's pins come from all of them. Caller
+ * holds vfs_lock. */
+static void mnt_ns_link(mnt_namespace_t *ns)
+{
+	ns->ns_next = init_mnt_ns.ns_next;
+	init_mnt_ns.ns_next = ns;
+}
+
+static void mnt_ns_unlink(mnt_namespace_t *ns)
+{
+	for (mnt_namespace_t **pp = &init_mnt_ns.ns_next; *pp; pp = &(*pp)->ns_next)
+		if (*pp == ns) { *pp = ns->ns_next; return; }
+}
 static spinlock_t mntns_lock = SPINLOCK_INIT;
 
 mnt_namespace_t *current_mnt_ns(void)
@@ -2409,6 +2423,7 @@ mnt_namespace_t *mnt_ns_clone(mnt_namespace_t *old)
 		*tail    = nm;
 		tail     = &nm->next;
 	}
+	mnt_ns_link(ns);
 	spin_unlock_irq(&vfs_lock, f);
 	return ns;
 }
@@ -2438,6 +2453,9 @@ void mnt_ns_put(mnt_namespace_t *ns)
 	int last = (--ns->refcount == 0);
 	spin_unlock_irq(&mntns_lock, f);
 	if (!last) return;
+	f = spin_lock_irq(&vfs_lock);
+	mnt_ns_unlink(ns);
+	spin_unlock_irq(&vfs_lock, f);
 	/* Unpin the whole table first: a mount here may sit on a dentry of another. */
 	for (vfs_mount_t *m = ns->mounts; m; m = m->next) {
 		if (m->mountpoint) vfs_dentry_unpin(m->mountpoint);
@@ -2992,6 +3010,10 @@ mnt_namespace_t *mnt_ns_rooted(vfs_dentry_t *root, unsigned long flags)
 	ns->refcount = 1;
 	ns->inum     = ns_inum_alloc();
 	ns->mounts   = m;
+	ns->event    = 0;
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	mnt_ns_link(ns);
+	spin_unlock_irq(&vfs_lock, f);
 	return ns;
 }
 
@@ -3468,6 +3490,26 @@ void vfs_mounts_changed(void) { vfs_mounts_changed_in(current_mnt_ns()); }
 uint32_t vfs_mounts_event(void) { mnt_namespace_t *ns = current_mnt_ns(); return ns ? ns->event : 0; }
 unsigned long vfs_mounts_ns_id(void) { mnt_namespace_t *ns = current_mnt_ns(); return ns ? ns->inum : 0; }
 
+/* Add d (1 or -1) to the pins that other tables' copies of this table's
+ * mounts hold (the same root on the same mountpoint, as unshare and clone
+ * copy them), for a moment under vfs_lock. A mount only another table has,
+ * such as a sealed session's view (asess) built on a directory here, counts:
+ * the host may not pull the tree from under it. */
+static void others_hold(mnt_namespace_t *mine, int d)
+{
+	for (mnt_namespace_t *ns = &init_mnt_ns; ns; ns = ns->ns_next) {
+		if (ns == mine) continue;
+		for (vfs_mount_t *o = ns->mounts; o; o = o->next) {
+			int copy = 0;
+			for (vfs_mount_t *m = mine->mounts; m && !copy; m = m->next)
+				copy = m->root == o->root && m->mountpoint == o->mountpoint;
+			if (!copy) continue;
+			if (o->mountpoint) o->mountpoint->pins += (uint32_t)d;
+			if (o->pin_root && o->root) o->root->pins += (uint32_t)d;
+		}
+	}
+}
+
 /* detach (umount -l, MNT_DETACH): the entry leaves the table though files are
  * open through it or the filesystem is in use; they keep what they hold and the
  * last close frees the entry (the filesystems already outlive kill_sb while an
@@ -3506,8 +3548,14 @@ static int umount_one(const char *path, int detach, int expire)
 	int self = mnt->mountpoint == root;
 	if (mnt->pin_root) root->pins--;
 	if (self) root->pins--;
-	/* the mounts and cwds in a tree another entry shows stay with that entry */
+	/* the mounts and cwds in a tree another entry shows stay with that entry,
+	 * and another namespace's copies are that namespace's own mounts (Linux
+	 * counts each vfsmount): its copies of this table's binds and mounts do
+	 * not hold this table's entry. systemd-machine-id-commit unmounts the
+	 * /etc/machine-id bind in a namespace of its own and got EBUSY. */
+	others_hold(mns, -1);
 	int busy = shown < 2 && dentry_tree_pinned(root);
+	others_hold(mns, 1);
 	if (mnt->pin_root) root->pins++;
 	if (self) root->pins++;
 	/* open files and mapped pages; the boot root's state outlives its entry.

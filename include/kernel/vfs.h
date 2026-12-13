@@ -605,6 +605,7 @@ typedef struct mnt_namespace {
     unsigned long  inum;
     struct vfs_mount *mounts;
     volatile uint32_t event;   /* mount table changes in this namespace (mountinfo poll) */
+    struct mnt_namespace *ns_next;   /* every table, from init_mnt_ns (vfs_lock) */
 } mnt_namespace_t;
 
 extern mnt_namespace_t init_mnt_ns;
