@@ -30,7 +30,7 @@ void task_wake(process_t *p);
 #define TCP_DELACK_TICKS  ((TIMER_HZ * 40 + 999) / 1000)
 #define TCP_QUICKACKS     16u
 #define TCP_MSS6       1440u
-#define TCP_OPT_TS     12u    /* the timestamp option on every data segment */
+#include "tcp_mss.h"   /* TCP_OPT_TS, tcp_mss_calc */
 #define TCP_FIN_LINGER (30u * TIMER_HZ)  /* orphan in FIN_WAIT2: the peer may never close */
 #define TCP_TIME_WAIT_TICKS (5u * TIMER_HZ)  /* well short of 2MSL: gsock[] is scanned per packet */
 
@@ -79,6 +79,13 @@ static int tcp_tx_seg(socket_t *s, uint8_t flags,
                       uint32_t seq, uint32_t ack,
                       const void *data, uint16_t dlen)
 {
+    /* a segment is one packet buffer: more payload than that is a bug in the
+     * caller's sizing, refused here rather than copied past the buffer */
+    if (dlen > SKB_DATA_MAX) {
+        static int said;
+        if (!said++) kprintf(KERN_WARN "tcp: %u-byte segment refused (buffer %u)\n", dlen, SKB_DATA_MAX);
+        return -EMSGSIZE;
+    }
     skb_t *skb = skb_alloc();
     if (!skb) return -ENOMEM;
     if (flags & TCP_ACK) { s->delack_deadline = 0; s->delack_bytes = 0; }   /* this one carries it */
@@ -814,13 +821,12 @@ static uint32_t tcp_opt_mss(const tcp_hdr_t *th, uint8_t hlen)
     return 536;
 }
 
-/* Payload of a full segment on this connection, once ts_ok is settled. */
+/* Payload of a full segment on this connection, once ts_ok is settled
+ * (tcp_mss.h: the peer's MSS is not trusted) */
 static void tcp_set_mss(socket_t *s, uint32_t peer_mss)
 {
     uint32_t ours = s->domain == AF_INET6 ? TCP_MSS6 : TCP_MSS;
-    uint32_t mss = peer_mss < ours ? peer_mss : ours;
-    if (s->ts_ok) mss -= TCP_OPT_TS;
-    s->snd_mss = mss < 64 ? 64 : mss;
+    s->snd_mss = tcp_mss_calc(peer_mss, ours, s->ts_ok, SKB_DATA_MAX);
 }
 
 /* Did this SYN carry the SACK-permitted option (RFC 2018)? */
