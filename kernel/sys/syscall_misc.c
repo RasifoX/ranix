@@ -285,7 +285,10 @@ static int xattr_ns(const char *name)
 	if (!strncmp(name, "user.", 5))     return 1;
 	if (!strncmp(name, "trusted.", 8))  return 2;
 	if (!strncmp(name, "security.", 9)) return 2;
-	if (!strncmp(name, "system.", 7))   return 2;
+	/* system.* (POSIX ACLs): Ranix has no ACLs, so no filesystem takes them,
+	 * as on Linux mounted noacl: EOPNOTSUPP for everyone. cp -p reads that
+	 * as "no ACL" and uses chmod; the EPERM it got made apt-key, as _apt,
+	 * fail to copy the archive keyrings, and apt update reject Debian. */
 	return 0; /* unknown namespace → EOPNOTSUPP */
 }
 
@@ -319,7 +322,7 @@ static void xattr_put(vfs_inode_t *in, int own) { if (own) vfs_inode_free(in); }
  *   - no change on an immutable or append-only inode (EPERM);
  *   - security.*: anyone reads; a change needs CAP_SETFCAP for
  *     security.capability, CAP_SYS_ADMIN for the rest (EPERM);
- *   - system.*: anyone reads; a change needs CAP_SYS_ADMIN (no ACLs here);
+ *   - system.*: not here at all (no ACLs): EOPNOTSUPP, see xattr_ns;
  *   - trusted.*: CAP_SYS_ADMIN, without it a change is EPERM and a read finds
  *     nothing (ENODATA);
  *   - user.*: only on regular files and directories (elsewhere EPERM, ENODATA);
@@ -328,8 +331,9 @@ static void xattr_put(vfs_inode_t *in, int own) { if (own) vfs_inode_free(in); }
 static int xattr_permission(vfs_inode_t *in, const char *name, int wr)
 {
 	process_t *cp = task_current();
+	if (!xattr_ns(name)) return -EOPNOTSUPP;   /* system.*, unknown */
 	if (wr && (IS_IMMUTABLE(in) || IS_APPEND(in))) return -EPERM;
-	if (!strncmp(name, "security.", 9) || !strncmp(name, "system.", 7)) {
+	if (!strncmp(name, "security.", 9)) {
 		int cap = !strcmp(name, "security.capability") ? CAP_SETFCAP : CAP_SYS_ADMIN;
 		return !wr || !cp || capable_task(cp, cap) ? 0 : -EPERM;
 	}

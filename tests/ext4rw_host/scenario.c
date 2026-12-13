@@ -267,13 +267,17 @@ int ext4rw_scenario(uint64_t sectors, int mode)
 		EXPECT(L->iops->unlink(L, "dir") == 0, "rmdir a directory with extents", 0);
 		EXPECT(L->iops->create(L, "after", 0644) == 0 && write_file(L, "after", 9, 3000, 0) == 0, "new file in linux", 0);
 	}
-	/* an htree: a name is added only where the index can go (no checksums) */
+	/* an htree: a name is added in every mode; with checksums the index is
+	 * first rewritten as linear blocks with leaf tails (dir_drop_index), and
+	 * the driver's e2fsck reads the result as valid */
 	vfs_inode_t *BIG = look(R, "big");
 	EXPECT(BIG != NULL, "lookup big", 0);
 	if (mode == 3) linux_files(R);
 	if (BIG && mode != 3) {
 		int r = BIG->iops->create(BIG, "newcomer", 0644);
-		EXPECT(mode == 0 ? r == -30 : r == 0, "create in an htree", r);
+		EXPECT(r == 0, "create in an htree", r);
+		EXPECT(look(BIG, "newcomer") != NULL, "the new name in the htree is found", 0);
+		EXPECT(look(BIG, nm("entry-with-a-longish-name-0", 60)) != NULL, "an old name in the htree is still found", 0);
 		for (int i = 0; i < 50; i++)
 			EXPECT(BIG->iops->unlink(BIG, nm("entry-with-a-longish-name-0", i)) == 0, "unlink in htree", i);
 		EXPECT(BIG->iops->rename(BIG, "sub", T, "fromhtree") == 0, "move a directory out of an htree", 0);

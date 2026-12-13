@@ -34,6 +34,7 @@
  * someone types kbd_mode -u blind; KDSETMODE already behaved so here. */
 #include <kernel/tty/keyboard.h>
 #include <kernel/tty/tty_core.h>
+#include <kernel/tty/fb_tty.h>
 #include <kernel/input.h>
 #include <kernel/sync.h>
 #include <kernel/proc.h>
@@ -84,10 +85,16 @@ static uint16_t *key_maps[MAX_NR_KEYMAPS];
  * creates is allocated (K_ALLOCATED at [0]) */
 static uint16_t builtin_maps[KEYMAPS_NBUILTIN][NR_KEYS];
 
-static int kbd_mode = K_UNICODE;
+/* Each VT has its own mode, as Linux's kbd_struct: X's VT is K_OFF while the
+ * text VT beside it translates. Keys go by the front VT's (kbd_mode). */
+static int kbd_modes[FB_TTY_VTS + 1] = { [0 ... FB_TTY_VTS] = K_UNICODE };
+#define kbd_mode (kbd_modes[fb_tty_active()])
 static int meta_mode = K_ESCPREFIX;
-static pid_t mode_owner;          /* set a grabbing mode; 0 none */
-static int mode_before;           /* what it was before that */
+static pid_t mode_owner[FB_TTY_VTS + 1];   /* set a grabbing mode; 0 none */
+static int mode_before[FB_TTY_VTS + 1];    /* what it was before that */
+
+/* the VT an ioctl is about: the file's, or the front one for tty0 and console */
+static int kvt(int vt) { return vt >= 1 && vt <= FB_TTY_VTS ? vt : fb_tty_active(); }
 static unsigned cur_shift;        /* the driver's modifiers (KG_* bits) */
 static uint8_t default_leds;      /* KDSKBLED's high nibble */
 
@@ -418,15 +425,16 @@ static int put_byte(uint64_t arg, uint8_t v)
 	return copy_to_user((void *)(uintptr_t)arg, &v, 1) ? -EFAULT : 0;
 }
 
-int vt_kbd_ioctl(uint32_t cmd, uint64_t arg, int perm, int *ret)
+int vt_kbd_ioctl(int vt, uint32_t cmd, uint64_t arg, int perm, int *ret)
 {
+	int v = kvt(vt);
 	int tty_cfg = capable_task(task_current(), CAP_SYS_TTY_CONFIG);
 	switch (cmd) {
 	case KDGKBTYPE:
 		*ret = put_byte(arg, KB_101);
 		return 1;
 	case KDGKBMODE:
-		*ret = put_int(arg, kbd_mode);
+		*ret = put_int(arg, kbd_modes[v]);
 		return 1;
 	case KDSKBMODE: {
 		if (!perm) { *ret = -EPERM; return 1; }
@@ -436,13 +444,13 @@ int vt_kbd_ioctl(uint32_t cmd, uint64_t arg, int perm, int *ret)
 		}
 		int grab = arg == K_RAW || arg == K_MEDIUMRAW || arg == K_OFF;
 		uint64_t f = spin_lock_irq(&kbd_lock);
-		if (grab && vt_kbd_translating()) {
-			mode_before = kbd_mode;
-			mode_owner = (pid_t)task_current()->pid;
+		if (grab && (kbd_modes[v] == K_XLATE || kbd_modes[v] == K_UNICODE)) {
+			mode_before[v] = kbd_modes[v];
+			mode_owner[v] = (pid_t)task_current()->pid;
 		} else if (!grab) {
-			mode_owner = 0;
+			mode_owner[v] = 0;
 		}
-		kbd_mode = (int)arg;
+		kbd_modes[v] = (int)arg;
 		diacr = 0;
 		spin_unlock_irq(&kbd_lock, f);
 		*ret = 0;
@@ -521,13 +529,14 @@ int vt_kbd_ioctl(uint32_t cmd, uint64_t arg, int perm, int *ret)
 
 void vt_kbd_task_gone(pid_t pid)
 {
-	if (!mode_owner || mode_owner != pid) return;
+	int back = 0;
 	uint64_t f = spin_lock_irq(&kbd_lock);
-	int back = mode_owner == pid;
-	if (back) {
-		kbd_mode = mode_before;
-		mode_owner = 0;
-	}
+	for (int v = 1; v <= FB_TTY_VTS; v++)
+		if (mode_owner[v] && mode_owner[v] == pid) {
+			kbd_modes[v] = mode_before[v];
+			mode_owner[v] = 0;
+			back = 1;
+		}
 	spin_unlock_irq(&kbd_lock, f);
 	if (back) tty_flush_input();   /* scancodes nobody will read, not keys for the shell */
 }

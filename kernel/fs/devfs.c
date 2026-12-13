@@ -94,8 +94,10 @@ static vfs_fops_t zero_fops = {
 /* ── /dev/mem ────────────────────────────────────────────────── */
 /* Physical memory, as Linux's with STRICT_DEVMEM: root (CAP_SYS_RAWIO) maps a
  * device's registers (busybox devmem, bring-up of a board), uncached; RAM is
- * never mapped, and only what the board names as a register window is
- * (arch_devmem_allowed). read and write are not offered: devmem maps. */
+ * not mapped, but for what the arch allows (arch_devmem_allowed 2: a PC's
+ * first megabyte, where Xorg's vesa driver reads the interrupt table and the
+ * VGA BIOS; mapping it failed and the driver went on with a NULL pointer).
+ * read and write are not offered: devmem maps. */
 struct devmem_probe { uint64_t pa; int ram; };
 
 static void devmem_ram_cb(uint64_t base, uint64_t size, void *ud)
@@ -109,7 +111,8 @@ static int devmem_page_ok(uint64_t pa)
 	struct devmem_probe p = { pa & ~(uint64_t)(PAGE_SIZE - 1), 0 };
 	/* the board's window first: a board without one (x86_64) never reaches the
 	 * memory map, which there is the boot loader's and gone after boot */
-	if (!arch_devmem_allowed(p.pa)) return 0;
+	int a = arch_devmem_allowed(p.pa);
+	if (a != 1) return a == 2;
 	board_foreach_mem_region(devmem_ram_cb, &p);
 	return !p.ram;
 }
@@ -120,11 +123,13 @@ static int devmem_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 	return capable_task(task_current(), CAP_SYS_RAWIO) ? 0 : -EPERM;
 }
 
-static uint64_t devmem_mmap(vfs_file_t *f, off_t off)
+static int devmem_mmap(vfs_file_t *f, off_t off, uint64_t *pa)
 {
 	(void)f;
-	if (off < 0 || !devmem_page_ok((uint64_t)off)) return 0;   /* the mmap fails */
-	return (uint64_t)off;
+	if (off < 0) return -EINVAL;
+	if (!devmem_page_ok((uint64_t)off)) return -EPERM;   /* Linux's range_is_allowed */
+	*pa = (uint64_t)off;
+	return 0;
 }
 
 static ssize_t devmem_rw(vfs_file_t *f, void *buf, size_t len)
@@ -152,7 +157,9 @@ static vfs_fops_t mem_fops = {
 	.read  = devmem_rw,
 	.write = devmem_w,
 	.seek  = devmem_seek,
-	.mmap  = devmem_mmap,   /* mmap_cacheable 0: uncached, as registers want */
+	.mmap_pa = devmem_mmap,   /* mmap_cacheable 0: uncached, as registers want */
+	.mmap_keep_pages = 1,     /* the machine's pages, not the process's: an unmap
+	                           * must not hand the BIOS's tables to the allocator */
 };
 
 /* ── /dev/full ───────────────────────────────────────────────── */

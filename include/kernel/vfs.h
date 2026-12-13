@@ -331,6 +331,9 @@ typedef struct {
     off_t   (*seek_data)(struct vfs_inode *in, off_t off, int hole);   /* SEEK_DATA (0) / SEEK_HOLE (1); none: the whole file is data */
     uint64_t (*alloc_bytes)(struct vfs_inode *in);   /* bytes of storage the file holds (st_blocks); none: its size */
     uint64_t (*mmap)(struct vfs_file *file, off_t off); /* returns physical address */
+    /* the same with room for page 0 and a reason: 0 and *pa, or -errno
+     * (/dev/mem: the interrupt table is at 0, a refusal is EPERM) */
+    int      (*mmap_pa)(struct vfs_file *file, off_t off, uint64_t *pa);
     int      mmap_keep_pages; /* kernel owns the pages: unmap must not free them */
     int mmap_wc;      /* map write-combining: a framebuffer */
     int write_record; /* one write is one record (/dev/kmsg): writev hands it all

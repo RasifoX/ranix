@@ -5,6 +5,7 @@
 #include <kernel/pci.h>
 #include <kernel/kprintf.h>
 #include <asm/arch.h>
+#include <kernel/irq.h>
 
 /* Configuration space as the platform reaches it (port I/O on a PC, ECAM
  * elsewhere): arch_pci_cfg_* in the arch or board code, the no-PCI answers of
@@ -45,10 +46,85 @@ void pci_write8(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg, uint8_t v)
  * for their device spent about 7 s of the boot doing it. Only ids and class
  * are kept; a driver reads everything else live. */
 #define PCI_MAX_FUNCS 512
-typedef struct { uint8_t b, d, f; uint32_t id, cls; } pci_func_t;
+typedef struct { uint64_t start, size; uint32_t flags; } pci_res_t;
+typedef struct { uint8_t b, d, f; uint32_t id, cls; pci_res_t res[PCI_NUM_RES]; } pci_func_t;
 static pci_func_t pci_funcs[PCI_MAX_FUNCS];
 static int pci_nfuncs;
 static volatile int pci_state;   /* 0 not read, 1 being read, 2 read */
+
+/* the expansion ROM's register: 0x30 for a device, 0x38 for a bridge */
+static uint8_t pci_rom_reg(const pci_func_t *p)
+{
+	return ((pci_read32(p->b, p->d, p->f, 0x0C) >> 16) & 0x7F) == 1 ? 0x38 : 0x30;
+}
+
+/* A BAR's size: all ones written, what reads back says which address bits the
+ * device decodes; then the old value back. Linux's __pci_read_base, also once
+ * at enumeration: decode is off meanwhile (a write through a half-sized BAR
+ * would land elsewhere) and so are interrupts on this CPU, and a host bridge,
+ * which decodes for the whole machine, is not touched (mmio_always_on). */
+static uint64_t pci_bar_probe(const pci_func_t *p, uint8_t reg, uint32_t mask, int is64)
+{
+	uint32_t lo = pci_read32(p->b, p->d, p->f, reg), hi = 0, slo, shi = 0xFFFFFFFFu;
+	pci_write32(p->b, p->d, p->f, reg, mask);
+	slo = pci_read32(p->b, p->d, p->f, reg);
+	pci_write32(p->b, p->d, p->f, reg, lo);
+	if (is64) {
+		hi = pci_read32(p->b, p->d, p->f, (uint8_t)(reg + 4));
+		pci_write32(p->b, p->d, p->f, (uint8_t)(reg + 4), 0xFFFFFFFFu);
+		shi = pci_read32(p->b, p->d, p->f, (uint8_t)(reg + 4));
+		pci_write32(p->b, p->d, p->f, (uint8_t)(reg + 4), hi);
+	}
+	(void)hi;
+	uint32_t keep = reg == pci_rom_reg(p) ? 0xFFFFF800u : (lo & 1) ? 0xFFFFFFFCu : 0xFFFFFFF0u;
+	uint64_t bits = ((uint64_t)shi << 32) | (slo & keep);
+	if (!(lo & 1) || reg == pci_rom_reg(p)) { if (!is64) bits |= 0xFFFFFFFF00000000ull; }
+	else bits = (bits & 0xFFFFu) | 0xFFFFFFFFFFFF0000ull;   /* I/O: 16 address bits */
+	if (!(slo & keep)) return 0;
+	return ~bits + 1;
+}
+
+static void pci_size_bars(pci_func_t *p)
+{
+	uint8_t hdr = (uint8_t)(pci_read32(p->b, p->d, p->f, 0x0C) >> 16) & 0x7F;
+	if (hdr > 1 || (p->cls >> 16) == 0x0600) return;   /* cardbus, host bridge */
+	int nbar = hdr == 0 ? 6 : 2;
+	uint64_t fl = irq_save();
+	uint16_t cmd = pci_read16(p->b, p->d, p->f, PCI_COMMAND);
+	if (cmd & (PCI_CMD_IO | PCI_CMD_MEM))
+		pci_write16(p->b, p->d, p->f, PCI_COMMAND, (uint16_t)(cmd & ~(PCI_CMD_IO | PCI_CMD_MEM)));
+	for (int i = 0; i < nbar; i++) {
+		uint8_t reg = (uint8_t)(PCI_BAR0 + 4 * i);
+		uint32_t v = pci_read32(p->b, p->d, p->f, reg);
+		int is64 = !(v & 1) && ((v >> 1) & 3) == 2 && i + 1 < nbar;
+		uint64_t sz = pci_bar_probe(p, reg, 0xFFFFFFFFu, is64);
+		if (sz) {
+			uint64_t base = (v & 1) ? (v & 0xFFFFFFFCu) : (v & 0xFFFFFFF0u);
+			if (is64) base |= (uint64_t)pci_read32(p->b, p->d, p->f, (uint8_t)(reg + 4)) << 32;
+			p->res[i].start = base; p->res[i].size = sz;
+			p->res[i].flags = (v & 1) ? PCI_RES_IO
+			                : PCI_RES_MEM | ((v & 8) ? PCI_RES_PREFETCH : 0) | (is64 ? PCI_RES_MEM64 : 0);
+		}
+		if (is64) i++;
+	}
+	uint8_t rom = pci_rom_reg(p);
+	uint32_t rv = pci_read32(p->b, p->d, p->f, rom);
+	uint64_t rsz = pci_bar_probe(p, rom, 0xFFFFF800u, 0);
+	if (rsz && (rv & 0xFFFFF800u)) {
+		p->res[PCI_RES_ROM].start = rv & 0xFFFFF800u; p->res[PCI_RES_ROM].size = rsz;
+		p->res[PCI_RES_ROM].flags = PCI_RES_MEM | PCI_RES_READONLY;
+	}
+	if (cmd & (PCI_CMD_IO | PCI_CMD_MEM)) pci_write16(p->b, p->d, p->f, PCI_COMMAND, cmd);
+	irq_restore(fl);
+	/* An IDE controller in compatibility mode decodes the ISA addresses, not
+	 * its BARs: those are its regions, fixed (Linux's pci_setup_device) */
+	if ((p->cls >> 16) == 0x0101)
+		for (int ch = 0; ch < 2; ch++)
+			if (!((p->cls >> 8) & (1u << (2 * ch)))) {
+				p->res[2 * ch]     = (pci_res_t){ ch ? 0x170 : 0x1f0, 8, PCI_RES_IO | PCI_RES_FIXED };
+				p->res[2 * ch + 1] = (pci_res_t){ ch ? 0x376 : 0x3f6, 1, PCI_RES_IO | PCI_RES_FIXED };
+			}
+}
 
 static void pci_scan(void)
 {
@@ -70,6 +146,7 @@ static void pci_scan(void)
 				pci_funcs[n].b = (uint8_t)b; pci_funcs[n].d = (uint8_t)d; pci_funcs[n].f = (uint8_t)f;
 				pci_funcs[n].id = id;
 				pci_funcs[n].cls = pci_read32((uint8_t)b, (uint8_t)d, (uint8_t)f, 0x08);
+				pci_size_bars(&pci_funcs[n]);
 				n++;
 			}
 		}
@@ -89,6 +166,22 @@ static void pci_ensure(void)
 }
 
 int pci_func_count(void) { pci_ensure(); return pci_nfuncs; }
+
+int pci_func_index(uint8_t b, uint8_t d, uint8_t f)
+{
+	pci_ensure();
+	for (int i = 0; i < pci_nfuncs; i++)
+		if (pci_funcs[i].b == b && pci_funcs[i].d == d && pci_funcs[i].f == f) return i;
+	return -1;
+}
+
+int pci_func_resource(int i, int r, uint64_t *start, uint64_t *size, uint32_t *flags)
+{
+	pci_ensure();
+	if (i < 0 || i >= pci_nfuncs || r < 0 || r >= PCI_NUM_RES) return -1;
+	*start = pci_funcs[i].res[r].start; *size = pci_funcs[i].res[r].size; *flags = pci_funcs[i].res[r].flags;
+	return 0;
+}
 
 int pci_func_at(int i, uint8_t *b, uint8_t *d, uint8_t *f, uint32_t *id, uint32_t *cls)
 {

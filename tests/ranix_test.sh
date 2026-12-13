@@ -1033,6 +1033,19 @@ check "c-sdnetlink"        "OK"                 "$(timeout 10 /bin/test_sdnetlin
 check "c-unixexiteof"      "OK"                 "$(timeout 10 /bin/test_unixexiteof 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # termios2 (TCGETS2/TCSETS2): glibc 2.42's tcgetattr (Arch getty)
 check "c-termios2"         "OK"                 "$(timeout 10 /bin/test_termios2 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+# /sys/bus/pci/devices/<addr>/: class, config, resource, modalias, uevent, boot_vga
+# as Linux (Xorg's vesa probe crashed through libpciaccess without them)
+check "c-pcisysfs"         "OK"                 "$(timeout 10 /bin/test_pcisysfs 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+# /dev/mem: a PC's first megabyte (page 0 too) maps, RAM above is EPERM (Xorg vesa)
+check "c-devmem-pc"        "OK"                 "$(timeout 10 /bin/test_devmem_pc 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+# /proc/ioports and /proc/iomem as Linux: PCI windows, BARs, zeros for a user (Xorg read a NULL FILE)
+check "c-ioports"          "OK"                 "$(timeout 10 /bin/test_ioports 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+# VT_PROCESS: release and acquire signals around a switch, per-VT display and keyboard modes (X's Ctrl+Alt+F2)
+check "c-vtprocess"        "OK"                 "$(timeout 30 /bin/test_vtprocess 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+# /sys/class/tty/tty0/active polls POLLPRI after a VT switch (logind starts autovt@ttyN there)
+check "c-vtactive"         "OK"                 "$(timeout 20 /bin/test_vtactive 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+# an owner's POSIX ACL write is set or EOPNOTSUPP, never EPERM (cp -p as _apt: Debian apt update)
+check "c-xattracl"         "OK"                 "$(timeout 10 /bin/test_xattracl 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-iovsum"           "OK"                 "$(timeout 30 /bin/test_iovsum 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-errleak"          "OK"                 "$(timeout 120 /bin/test_errleak 2>&1 | tail -1)"
 check "c-wximage"          "OK"                 "$(timeout 30 /bin/test_wximage 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"

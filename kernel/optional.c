@@ -113,6 +113,11 @@ WEAK void arch_wdog_delay_us(void) { for (volatile int i = 0; i < 200; i++) cpu_
 /* data caches that do not alias: one colour (include/kernel/mm/pmm.h) */
 WEAK uint32_t arch_cache_colours(void) { return 1; }
 
+WEAK void arch_ioports_each(void (*cb)(uint32_t, uint32_t, const char *, int, void *), void *ud)
+{
+	(void)cb; (void)ud;   /* no port I/O space */
+}
+
 WEAK int arch_devmem_allowed(uint64_t pa)
 {
 	(void)pa;

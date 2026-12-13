@@ -3,18 +3,16 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 /* The virtual-terminal ioctls, as Linux's drivers/tty/vt/vt_ioctl.c answers
- * them, for a machine with one virtual terminal.
+ * them, for VTs 1..FB_TTY_VTS.
  *
- * Ranix has one console: /dev/tty0, /dev/console and /dev/tty1-tty6 are all
- * it (the tty1-6 nodes exist for getty and openvt). So VT 1 is the only VT
- * and it is always in front: VT_OPENQRY answers 1 (Linux answers the first
- * VT nobody has open; here that is the shared one, and an X server or openvt
- * that asks for a free VT gets the console instead of giving up), VT_ACTIVATE
- * and VT_WAITACTIVE take 1 and say ENXIO for any other (Linux would allocate
- * that VT, which does not exist here). VT_SETMODE keeps the mode and the
- * signals; with nothing to switch to no release or acquire is ever asked for.
- * Real VTs are planned in docs/CONSOLE.md.
- *
+ * Each VT has its own display mode (KDSETMODE), switching mode (VT_SETMODE)
+ * and keyboard mode (keyboard.c). Switching (Linux's change_console): away
+ * from a VT_PROCESS VT its owner is sent relsig and the switch waits for its
+ * VT_RELDISP (1 go, 0 refuse); onto one its owner is sent acqsig and answers
+ * VT_ACKACQ. This is how an X server gives the screen back for Ctrl+Alt+F2
+ * and takes it again. Away from a VT_AUTO VT in KD_GRAPHICS no switch is
+ * made (nobody would redraw it), and an owner that died gives its VT back.
+ * The screen shows the front VT's mode: its text, or the owner's pixels.
  * Numbers and answers measured on Linux 5.15 (tty1, as root). */
 #include <kernel/tty/keyboard.h>
 #include <kernel/tty/tty_core.h>
@@ -64,9 +62,59 @@ struct vt_mode {
 };
 
 static spinlock_t vt_lock = SPINLOCK_INIT;
-static struct vt_mode vt_mode;    /* VT 1's */
-static pid_t vt_mode_owner;       /* set VT_PROCESS; 0 none */
-static pid_t kd_owner;            /* asked for KD_GRAPHICS; 0 none */
+static struct vt_mode vt_modes[FB_TTY_VTS + 1];
+static pid_t vt_mode_owner[FB_TTY_VTS + 1];   /* set VT_PROCESS; 0 none */
+static uint8_t kd_mode[FB_TTY_VTS + 1];       /* KD_TEXT or KD_GRAPHICS */
+static pid_t kd_owner[FB_TTY_VTS + 1];        /* asked for KD_GRAPHICS; 0 none */
+static int vt_want;                            /* a switch waiting for VT_RELDISP; 0 none */
+static uint32_t vt_switches;                   /* switches made: tty0/active's change count */
+
+uint32_t vt_switch_gen(void) { return __atomic_load_n(&vt_switches, __ATOMIC_ACQUIRE); }
+
+/* the VT an ioctl is about: the file's, or the front one for tty0 and console */
+static int vt_of(int vt) { return vt >= 1 && vt <= FB_TTY_VTS ? vt : fb_tty_active(); }
+
+/* sig to pid; 0 if it is gone (Linux's kill_pid failing) */
+static int vt_signal(pid_t pid, int sig)
+{
+	process_t *p = proc_get(pid);
+	if (!p) return 0;
+	if (sig > 0) task_signal(p, sig);
+	proc_put(p);
+	return 1;
+}
+
+static void vt_reset(int v)   /* Linux's reset_vc: back to VT_AUTO */
+{
+	uint64_t f = spin_lock_irq(&vt_lock);
+	vt_modes[v].mode = VT_AUTO;
+	vt_modes[v].waitv = 0;
+	vt_modes[v].relsig = vt_modes[v].acqsig = vt_modes[v].frsig = 0;
+	vt_mode_owner[v] = 0;
+	spin_unlock_irq(&vt_lock, f);
+}
+
+/* Linux's complete_change_console: VT n in front, its mode on the screen,
+ * and a VT_PROCESS owner told it has the screen again */
+static int vt_complete(int n)
+{
+	int r;
+	vt_want = 0;
+	if (kd_mode[n] == KD_GRAPHICS) {   /* its pixels: no text drawn first */
+		fb_tty_set_graphics(1);
+		r = fb_tty_switch(n);
+	} else {
+		r = fb_tty_switch(n);
+		fb_tty_set_graphics(0);
+	}
+	if (!r && vt_modes[n].mode == VT_PROCESS && !vt_signal(vt_mode_owner[n], vt_modes[n].acqsig))
+		vt_reset(n);
+	if (!r) {   /* /sys/class/tty/tty0/active changed: logind starts a getty there */
+		__atomic_add_fetch(&vt_switches, 1, __ATOMIC_RELEASE);
+		poll_notify();
+	}
+	return r;
+}
 static uint8_t kmsg_redirect;     /* TIOCL_SETKMSGREDIRECT: kept, the kernel log stays on the console */
 static uint8_t vesa_blank;
 
@@ -109,38 +157,47 @@ static int tioclinux(uint64_t arg)
 	return -EINVAL;
 }
 
-/* 1 when cmd is a VT/KD ioctl of the console; *ret its answer */
-/* Bring VT n in front, as Linux's set_console under VT_AUTO. Refused while a
- * program owns the pixels (KD_GRAPHICS): there is one graphics owner and no
- * VT_PROCESS hand-over yet, so a switch would draw text over its screen. */
+/* Bring VT n in front (Linux's change_console): from a VT_PROCESS VT only
+ * after its owner releases it, never from a VT_AUTO one in KD_GRAPHICS. */
 int vt_switch(int n)
 {
 	if (n < 1 || n > FB_TTY_VTS) return -ENXIO;
-	if (n == fb_tty_active()) return 0;
-	if (fb_tty_get_graphics()) return -EBUSY;
-	return fb_tty_switch(n);
+	int cur = fb_tty_active();
+	if (n == cur) return 0;
+	if (vt_modes[cur].mode == VT_PROCESS) {
+		if (vt_signal(vt_mode_owner[cur], vt_modes[cur].relsig)) {
+			vt_want = n;            /* VT_RELDISP decides */
+			return 0;
+		}
+		vt_reset(cur);              /* its owner is gone */
+	} else if (kd_mode[cur] == KD_GRAPHICS) {
+		return -EBUSY;
+	}
+	return vt_complete(n);
 }
 
+/* 1 when cmd is a VT/KD ioctl of the console; *ret its answer */
 int vt_ioctl(int vt, uint32_t cmd, uint64_t arg, int *ret)
 {
 	process_t *cur = task_current();
 	/* Linux's "perm": the caller's controlling terminal is this VT, or CAP_SYS_TTY_CONFIG */
-	(void)vt;
+	int v = vt_of(vt);
 	int perm = (cur && cur->ctty && tty_is_vt(cur->ctty)) ||
 	           capable_task(cur, CAP_SYS_TTY_CONFIG);
-	if (vt_kbd_ioctl(cmd, arg, perm, ret)) return 1;
+	if (vt_kbd_ioctl(vt, cmd, arg, perm, ret)) return 1;
 
 	switch (cmd) {
 	case KDSETMODE:
 		if (!perm) { *ret = -EPERM; return 1; }
 		if (arg == KD_TEXT0 || arg == KD_TEXT1) arg = KD_TEXT;
 		if (arg != KD_TEXT && arg != KD_GRAPHICS) { *ret = -EINVAL; return 1; }
-		fb_tty_set_graphics(arg == KD_GRAPHICS);
-		kd_owner = arg == KD_GRAPHICS ? (pid_t)cur->pid : 0;
+		kd_mode[v] = (uint8_t)arg;
+		kd_owner[v] = arg == KD_GRAPHICS ? (pid_t)cur->pid : 0;
+		if (v == fb_tty_active()) fb_tty_set_graphics(arg == KD_GRAPHICS);
 		*ret = 0;
 		return 1;
 	case KDGETMODE: {
-		int mode = fb_tty_get_graphics() ? KD_GRAPHICS : KD_TEXT;
+		int mode = kd_mode[v];
 		*ret = put_bytes(arg, &mode, sizeof mode);
 		return 1;
 	}
@@ -163,7 +220,7 @@ int vt_ioctl(int vt, uint32_t cmd, uint64_t arg, int *ret)
 	case VT_GETMODE: {
 		struct vt_mode m;
 		uint64_t f = spin_lock_irq(&vt_lock);
-		m = vt_mode;
+		m = vt_modes[v];
 		spin_unlock_irq(&vt_lock, f);
 		*ret = put_bytes(arg, &m, sizeof m);
 		return 1;
@@ -175,17 +232,22 @@ int vt_ioctl(int vt, uint32_t cmd, uint64_t arg, int *ret)
 		if (m.mode != VT_AUTO && m.mode != VT_PROCESS) { *ret = -EINVAL; return 1; }
 		m.frsig = 0;
 		uint64_t f = spin_lock_irq(&vt_lock);
-		vt_mode = m;
-		vt_mode_owner = (pid_t)cur->pid;
+		vt_modes[v] = m;
+		vt_mode_owner[v] = (pid_t)cur->pid;
 		spin_unlock_irq(&vt_lock, f);
 		*ret = 0;
 		return 1;
 	}
 	case VT_RELDISP:
-		/* no switch is ever pending: only the acquire acknowledgement is taken */
+		/* a release asked for: 1 lets the switch go on, 0 refuses it; none
+		 * asked: only the acquire acknowledgement is taken */
 		if (!perm) *ret = -EPERM;
-		else if (vt_mode.mode != VT_PROCESS) *ret = -EINVAL;
-		else *ret = arg == VT_ACKACQ ? 0 : -EINVAL;
+		else if (vt_modes[v].mode != VT_PROCESS) *ret = -EINVAL;
+		else if (vt_want && v == fb_tty_active()) {
+			int to = vt_want;
+			vt_want = 0;
+			*ret = arg ? vt_complete(to) : 0;
+		} else *ret = arg == VT_ACKACQ ? 0 : -EINVAL;
 		return 1;
 	case VT_ACTIVATE:
 		if (!perm) *ret = -EPERM;
@@ -224,19 +286,17 @@ int vt_ioctl(int vt, uint32_t cmd, uint64_t arg, int *ret)
  * gives them back: the console must not stay invisible or deaf. */
 void vt_task_gone(pid_t pid)
 {
-	if (kd_owner && kd_owner == pid) {
-		kd_owner = 0;
-		fb_tty_set_graphics(0);
+	for (int v = 1; v <= FB_TTY_VTS; v++) {
+		if (kd_owner[v] && kd_owner[v] == pid) {
+			kd_owner[v] = 0;
+			kd_mode[v] = KD_TEXT;
+			if (v == fb_tty_active()) fb_tty_set_graphics(0);
+		}
+		if (vt_mode_owner[v] && vt_mode_owner[v] == pid) {
+			vt_reset(v);
+			/* a switch away it never answered goes on */
+			if (vt_want && v == fb_tty_active()) vt_complete(vt_want);
+		}
 	}
 	vt_kbd_task_gone(pid);
-	if (vt_mode_owner && vt_mode_owner == pid) {
-		uint64_t f = spin_lock_irq(&vt_lock);
-		if (vt_mode_owner == pid) {
-			vt_mode.mode = VT_AUTO;
-			vt_mode.waitv = 0;
-			vt_mode.relsig = vt_mode.acqsig = vt_mode.frsig = 0;
-			vt_mode_owner = 0;
-		}
-		spin_unlock_irq(&vt_lock, f);
-	}
 }

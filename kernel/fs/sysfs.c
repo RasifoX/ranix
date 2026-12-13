@@ -29,6 +29,7 @@
 #include <kernel/power_supply.h>
 #include <kernel/block.h>
 #include <kernel/pci.h>
+#include <kernel/tty/tty_core.h>
 #include <kernel/mm/hugetlb.h>
 #include <kernel/kprintf.h>
 #include <kernel/pstore.h>
@@ -55,7 +56,8 @@ int firmware_booted_efi(void);
 enum { SF_OSTYPE = 1, SF_OSRELEASE, SF_HOSTNAME, SF_NET_ADDR, SF_NET_MTU, SF_NET_STATE,
        SF_BLK_SIZE, SF_BLK_STAT, SF_BLK_RO, SF_BLK_RO_DENIED, SF_BLK_ID, SF_BLK_DEV, SF_BLK_UEVENT, SF_BLK_PARTNO, SF_BLK_START, SF_CPU_ONLINE, SF_CPU_POSSIBLE,
        SF_CGROUP_CTRL, SF_CGROUP_PROCS, SF_THP_ENABLED,
-       SF_PCI_VENDOR, SF_PCI_DEVICE, SF_PCI_CAPS,
+       SF_PCI_VENDOR, SF_PCI_DEVICE, SF_PCI_CAPS, SF_PCI_CLASS, SF_PCI_REV, SF_PCI_SVENDOR, SF_PCI_SDEVICE,
+       SF_PCI_CONFIG, SF_PCI_RESOURCE, SF_PCI_IRQ, SF_PCI_ENABLE, SF_PCI_BOOTVGA, SF_PCI_MODALIAS, SF_PCI_UEVENT,
        SF_NR_HUGEPAGES, SF_FREE_HUGEPAGES, SF_KEYMAP, SF_VOLUME, SF_TOUCHPAD, SF_BACKLIGHT, SF_CSTATE, SF_LID,
        SF_ZRAM_DISKSIZE, SF_ZRAM_MMSTAT, SF_PSTORE_LOG, SF_PSTORE_INFO, SF_EFI_PLATSIZE,
        SF_NET_UEVENT, SF_NET_IFINDEX, SF_UEVENT_SEQNUM, SF_TTY_DEV, SF_TTY_UEVENT, SF_TTY_ACTIVE,
@@ -175,6 +177,92 @@ static int sysfs_net_fill(int type, int dev, char *tmp)
 		break;
 	case SF_NET_STATE: {
 		n = put_str(tmp, d && !netdev_usable(d) ? "down\n" : "up\n");
+		break;
+	}
+	}
+	return n;
+}
+
+static int put_hex(char *o, uint64_t v, int digits, int upper)
+{
+	const char *h = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+	for (int k = digits - 1; k >= 0; k--) *o++ = h[(v >> (k * 4)) & 15];
+	return digits;
+}
+
+/* "0x" and the value in its width, as Linux's PCI id files print it */
+static int put_0x(char *o, uint64_t v, int digits)
+{
+	o[0] = '0'; o[1] = 'x';
+	return 2 + put_hex(o + 2, v, digits, 0);
+}
+
+/* The rest of a PCI function's directory, as Linux's pci-sysfs.c fills it:
+ * libpciaccess (Xorg's driver probe), pciutils and udev read these. config is
+ * the first 64 bytes for anyone and all 256 for CAP_SYS_ADMIN, as on Linux
+ * (the rest of a header can have read side effects); resource is one line per
+ * region (BARs 0-5, ROM) with start, end and flags, sized at enumeration. */
+static int sysfs_pci_more(int type, int bdf, char *tmp)
+{
+	uint8_t b = (uint8_t)((bdf >> 8) & 0xff), d = (uint8_t)((bdf >> 3) & 0x1f), f = (uint8_t)(bdf & 7);
+	uint32_t id = pci_read32(b, d, f, 0x00), cls = pci_read32(b, d, f, 0x08) >> 8;
+	uint32_t sub = pci_read32(b, d, f, 0x2c);
+	uint8_t rev = (uint8_t)pci_read32(b, d, f, 0x08);
+	int n = 0;
+	switch (type) {
+	case SF_PCI_CLASS:   n = put_0x(tmp, cls, 6); tmp[n++] = '\n'; break;
+	case SF_PCI_REV:     n = put_0x(tmp, rev, 2); tmp[n++] = '\n'; break;
+	case SF_PCI_SVENDOR: n = put_0x(tmp, sub & 0xffff, 4); tmp[n++] = '\n'; break;
+	case SF_PCI_SDEVICE: n = put_0x(tmp, sub >> 16, 4); tmp[n++] = '\n'; break;
+	case SF_PCI_IRQ:     n = put_u64(tmp, pci_read32(b, d, f, PCI_INT_LINE) & 0xff); tmp[n++] = '\n'; break;
+	case SF_PCI_ENABLE:  n = put_str(tmp, (pci_read16(b, d, f, PCI_COMMAND) & (PCI_CMD_IO | PCI_CMD_MEM)) ? "1\n" : "0\n"); break;
+	case SF_PCI_BOOTVGA: {
+		uint8_t vb, vd, vf;   /* the first display on the bus: the one the firmware drew on */
+		int first = pci_find_class(0x03, 0x00, 0x00, &vb, &vd, &vf) == 0 && vb == b && vd == d && vf == f;
+		n = put_str(tmp, first ? "1\n" : "0\n");
+		break;
+	}
+	case SF_PCI_CONFIG: {
+		process_t *me = task_current();
+		int len = capable_task(me, CAP_SYS_ADMIN) ? 256 : 64;
+		for (int r = 0; r < len; r += 4) { uint32_t v = pci_read32(b, d, f, (uint8_t)r); memcpy(tmp + r, &v, 4); }
+		n = len;
+		break;
+	}
+	case SF_PCI_RESOURCE: {
+		/* 13 lines for a device, 17 for a bridge: Linux's count with its SR-IOV
+		 * and bridge-window slots, here always empty */
+		int i = pci_func_index(b, d, f);
+		int lines = ((pci_read32(b, d, f, 0x0C) >> 16) & 0x7F) == 1 ? 17 : 13;
+		for (int r = 0; r < lines; r++) {
+			uint64_t st = 0, sz = 0; uint32_t fl = 0;
+			if (i >= 0 && r < PCI_NUM_RES) pci_func_resource(i, r, &st, &sz, &fl);
+			n += put_0x(tmp + n, sz ? st : 0, 16); tmp[n++] = ' ';
+			n += put_0x(tmp + n, sz ? st + sz - 1 : 0, 16); tmp[n++] = ' ';
+			n += put_0x(tmp + n, sz ? fl : 0, 16); tmp[n++] = '\n';
+		}
+		break;
+	}
+	case SF_PCI_MODALIAS: case SF_PCI_UEVENT: {
+		char *o = tmp;
+		if (type == SF_PCI_UEVENT) {
+			n += put_str(o + n, "PCI_CLASS="); n += put_hex(o + n, cls, 6, 1);
+			n += put_str(o + n, "\nPCI_ID="); n += put_hex(o + n, id & 0xffff, 4, 1); o[n++] = ':';
+			n += put_hex(o + n, id >> 16, 4, 1);
+			n += put_str(o + n, "\nPCI_SUBSYS_ID="); n += put_hex(o + n, sub & 0xffff, 4, 1); o[n++] = ':';
+			n += put_hex(o + n, sub >> 16, 4, 1);
+			n += put_str(o + n, "\nPCI_SLOT_NAME=0000:"); n += put_hex(o + n, b, 2, 0); o[n++] = ':';
+			n += put_hex(o + n, d, 2, 0); o[n++] = '.'; o[n++] = (char)('0' + f);
+			n += put_str(o + n, "\nMODALIAS=");
+		}
+		n += put_str(o + n, "pci:v"); n += put_hex(o + n, id & 0xffff, 8, 1);
+		n += put_str(o + n, "d"); n += put_hex(o + n, id >> 16, 8, 1);
+		n += put_str(o + n, "sv"); n += put_hex(o + n, sub & 0xffff, 8, 1);
+		n += put_str(o + n, "sd"); n += put_hex(o + n, sub >> 16, 8, 1);
+		n += put_str(o + n, "bc"); n += put_hex(o + n, cls >> 16, 2, 1);
+		n += put_str(o + n, "sc"); n += put_hex(o + n, (cls >> 8) & 0xff, 2, 1);
+		n += put_str(o + n, "i"); n += put_hex(o + n, cls & 0xff, 2, 1);
+		o[n++] = '\n';
 		break;
 	}
 	}
@@ -363,7 +451,8 @@ static ssize_t sysfs_file_read(vfs_file_t *f, void *buf, size_t len)
 {
 	sysfs_priv_t *pr = f->inode->priv;
 	if (!pr) return -1;
-	f->priv = SYSFS_SEEN;   /* sysfs_file_poll: read since open */
+	/* sysfs_file_poll: read since open, and for tty0/active which switch it saw */
+	f->priv = pr->type == SF_TTY_ACTIVE ? (void *)(uintptr_t)((uint64_t)vt_switch_gen() + 2) : SYSFS_SEEN;
 	if (pr->type == SF_PSTORE_LOG || pr->type == SF_PSTORE_INFO) {
 		/* the last boot's kernel log: the kernel's own words, as dmesg is (CAP_SYSLOG) */
 		process_t *me = task_current();
@@ -384,6 +473,9 @@ static ssize_t sysfs_file_read(vfs_file_t *f, void *buf, size_t len)
 	case SF_TTY_DEV: case SF_TTY_UEVENT: case SF_TTY_ACTIVE: n = sysfs_tty_fill(pr->type, pr->dev, tmp); break;
 	case SF_PCI_VENDOR: case SF_PCI_DEVICE: case SF_PCI_CAPS:
 		n = sysfs_pci_fill(pr->type, pr->dev, tmp);
+		break;
+	case SF_PCI_CLASS ... SF_PCI_UEVENT:
+		n = sysfs_pci_more(pr->type, pr->dev, tmp);
 		break;
 	case SF_OSTYPE:    n = put_str(tmp, "Ranix\n");  break;
 	case SF_EFI_PLATSIZE: n = put_u64(tmp, (uint64_t)firmware_booted_efi()); tmp[n++] = '\n'; break;
@@ -575,15 +667,20 @@ static ssize_t sysfs_file_write(vfs_file_t *f, const void *buf, size_t len)
 }
 
 /* sysfs attributes can be watched, as Linux's kernfs: always readable and
- * writable, plus POLLPRI|POLLERR until this open has read the attribute
- * (afterwards a change would report it: sysfs_notify, none here yet, as one VT
- * never changes). systemd-logind watches tty0/active this way and would not
- * start when epoll refused the file (EPERM). The per-open "read since" mark is
- * f->priv, which sysfs files do not otherwise use. */
+ * writable, plus POLLPRI|POLLERR until this open has read the attribute, and
+ * again after a change it has not read (sysfs_notify): tty0/active changes
+ * with each VT switch. systemd-logind watches it this way to start a getty on
+ * the VT brought in front (autovt@), and would not start at all when epoll
+ * refused the file (EPERM). The per-open mark is f->priv, which sysfs files
+ * do not otherwise use: SYSFS_SEEN, or for tty0/active the switch count it
+ * read plus 2. */
 static int sysfs_file_poll(vfs_file_t *f)
 {
 	int bits = 0x0145;   /* IN|OUT|RDNORM|WRNORM */
-	if (f->priv != SYSFS_SEEN) bits |= 0x0002 | 0x0008;   /* PRI|ERR */
+	sysfs_priv_t *pr = f->inode ? f->inode->priv : NULL;
+	int changed = pr && pr->type == SF_TTY_ACTIVE && f->priv &&
+	              (uintptr_t)f->priv != (uintptr_t)((uint64_t)vt_switch_gen() + 2);
+	if (!f->priv || changed) bits |= 0x0002 | 0x0008;   /* PRI|ERR */
 	return bits;
 }
 static vfs_fops_t sysfs_file_fops = { .read = sysfs_file_read, .write = sysfs_file_write, .poll = sysfs_file_poll };
@@ -855,17 +952,10 @@ static int sysfs_cgroup_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *ou
 }
 
 /* ── /sys/bus/pci/devices ────────────────────────────────────── */
+/* the functions the PCI layer found (every bus, multifunction as Linux reads it) */
 static int pci_nth_device(uint32_t idx, uint8_t *bus, uint8_t *dev, uint8_t *fn)
 {
-	uint32_t seen = 0;
-	for (uint16_t b = 0; b < 4; b++)        /* QEMU/most boards: a few buses */
-		for (uint8_t d = 0; d < 32; d++)
-			for (uint8_t f = 0; f < 8; f++)
-				if (pci_read16((uint8_t)b, d, f, PCI_VENDOR_ID) != 0xffff) {
-					if (seen++ == idx) { *bus = (uint8_t)b; *dev = d; *fn = f; return 0; }
-					if (f == 0 && !(pci_read16((uint8_t)b, d, 0, 0x0e) & 0x80)) break; /* not multifunction */
-				}
-	return -1;
+	return pci_func_at((int)idx, bus, dev, fn, NULL, NULL);
 }
 static vfs_inode_t *sysfs_bus_lookup(vfs_inode_t *dir, const char *name)
 {
@@ -935,22 +1025,37 @@ static vfs_inode_t *sysfs_pcidev_lookup(vfs_inode_t *dir, const char *name)
 }
 static const struct { const char *name; int type; } pcidev_files[] = {
 	{ "vendor", SF_PCI_VENDOR }, { "device", SF_PCI_DEVICE },
-	{ "capabilities", SF_PCI_CAPS },
+	{ "capabilities", SF_PCI_CAPS }, { "class", SF_PCI_CLASS }, { "revision", SF_PCI_REV },
+	{ "subsystem_vendor", SF_PCI_SVENDOR }, { "subsystem_device", SF_PCI_SDEVICE },
+	{ "config", SF_PCI_CONFIG }, { "resource", SF_PCI_RESOURCE }, { "irq", SF_PCI_IRQ },
+	{ "enable", SF_PCI_ENABLE }, { "modalias", SF_PCI_MODALIAS }, { "uevent", SF_PCI_UEVENT },
+	{ "boot_vga", SF_PCI_BOOTVGA },   /* last: a display's only (pcidev_nfiles) */
 };
+
+/* how many of pcidev_files a function has: boot_vga only on a VGA display, as on Linux */
+static unsigned pcidev_nfiles(int bdf)
+{
+	unsigned nf = sizeof(pcidev_files) / sizeof(pcidev_files[0]);
+	uint32_t cls = pci_read32((uint8_t)((bdf >> 8) & 0xff), (uint8_t)((bdf >> 3) & 0x1f), (uint8_t)(bdf & 7), 0x08) >> 8;
+	return cls == 0x030000 ? nf : nf - 1;
+}
 static vfs_inode_t *sysfs_pcidev_entry_lookup(vfs_inode_t *dir, const char *name)
 {
 	sysfs_priv_t *pr = dir->priv;
 	int bdf = pr ? pr->dev : 0;
-	unsigned nf = sizeof(pcidev_files) / sizeof(pcidev_files[0]);
+	unsigned nf = pcidev_nfiles(bdf);
 	for (unsigned i = 0; i < nf; i++)
-		if (strcmp(pcidev_files[i].name, name) == 0)
-			return sysfs_file(pcidev_files[i].type, bdf);
+		if (strcmp(pcidev_files[i].name, name) == 0) {
+			vfs_inode_t *in = sysfs_file(pcidev_files[i].type, bdf);
+			if (in && pcidev_files[i].type == SF_PCI_CONFIG) in->size = 256;   /* stat says how much, as Linux does */
+			return in;
+		}
 	return NULL;
 }
 static int sysfs_pcidev_entry_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
-	(void)dir;
-	if (idx >= sizeof(pcidev_files) / sizeof(pcidev_files[0])) return -1;
+	sysfs_priv_t *pr = dir->priv;
+	if (idx >= pcidev_nfiles(pr ? pr->dev : 0)) return -1;
 	out->ino = sys_ino_alloc(); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
 	put_str(out->name, pcidev_files[idx].name);
 	out->name[strlen(pcidev_files[idx].name)] = '\0';

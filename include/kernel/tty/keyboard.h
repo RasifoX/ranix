@@ -33,7 +33,7 @@ void vt_kbd_load_builtin(int which);
 void vt_kbd_init(void);
 
 /* the K* keyboard ioctls; 1 when cmd was one of them, *ret the result */
-int  vt_kbd_ioctl(uint32_t cmd, uint64_t arg, int perm, int *ret);
+int  vt_kbd_ioctl(int vt, uint32_t cmd, uint64_t arg, int perm, int *ret);   /* vt: the file's, 0 the front one */
 void vt_kbd_task_gone(pid_t pid);
 unsigned vt_kbd_shift_state(void);
 

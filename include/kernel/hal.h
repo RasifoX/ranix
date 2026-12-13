@@ -138,8 +138,16 @@ int  user_pages_mapped(const void *addr, size_t n);
 long copy_from_user(void *dst, const void *src, size_t n);
 long copy_to_user(void *dst, const void *src, size_t n);
 long strncpy_from_user(char *dst, const char *src, size_t n);
-/* /dev/mem: may root map the physical page at pa (a board register window, never RAM) */
+/* /dev/mem: may root map the physical page at pa. 0 no; 1 yes unless it is RAM
+ * (a board's register window, a PC's devices); 2 yes, RAM too (a PC's first
+ * megabyte: the BIOS's tables and the VGA ROM, as Linux's devmem_is_allowed) */
 int  arch_devmem_allowed(uint64_t pa);
+
+/* The platform's own I/O port ranges for /proc/ioports, in address order:
+ * cb(start, end, name, depth, ud), depth 0 for a bus window, 1 inside one.
+ * A PC has its legacy devices (DMA, PIC, timer, keyboard, RTC, VGA, serial)
+ * and the two PCI windows around the configuration ports; elsewhere none. */
+void arch_ioports_each(void (*cb)(uint32_t start, uint32_t end, const char *name, int depth, void *ud), void *ud);
 
 /* Single-scalar accessors built on the same extable-protected primitive as
  * copy_*_user. Return 0 on success, -1 on bad address/fault. */

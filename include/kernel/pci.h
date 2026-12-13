@@ -26,6 +26,19 @@ void     pci_write8(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg, uint8_t v
 /* the functions found when the bus was read (once, on first use), by index */
 int pci_func_count(void);
 int pci_func_at(int i, uint8_t *bus, uint8_t *devn, uint8_t *fn, uint32_t *id, uint32_t *cls);
+/* A function's index in that list, or -1; and its regions as sized then (BARs
+ * 0-5, the expansion ROM as PCI_RES_ROM): Linux's resource flag bits, size 0
+ * for none. For /sys/bus/pci/devices/<addr>/resource and the like. */
+#define PCI_NUM_RES      7
+#define PCI_RES_ROM      6
+#define PCI_RES_FIXED    0x00000010u   /* not movable: legacy IDE ports */
+#define PCI_RES_IO       0x00000100u
+#define PCI_RES_MEM      0x00000200u
+#define PCI_RES_PREFETCH 0x00002000u
+#define PCI_RES_READONLY 0x00004000u
+#define PCI_RES_MEM64    0x00100000u
+int pci_func_index(uint8_t bus, uint8_t devn, uint8_t fn);
+int pci_func_resource(int i, int r, uint64_t *start, uint64_t *size, uint32_t *flags);
 int pci_find(uint16_t vendor, uint16_t device, uint8_t *bus, uint8_t *devn, uint8_t *fn);
 int pci_find_nth(uint16_t vendor, uint16_t device, int n, uint8_t *bus, uint8_t *devn, uint8_t *fn);
 int pci_find_class(uint8_t cls, uint8_t sub, uint8_t prog, uint8_t *bus, uint8_t *devn, uint8_t *fn);

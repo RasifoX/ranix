@@ -260,11 +260,24 @@ void *tty_console_obj(void)
     return front_tty();
 }
 
-/* VT_OPENQRY: the first VT nobody has opened yet, -1 when all are in use */
+/* Files open on each VT (Linux's tty->count): "in use" is open now, not
+ * opened once. systemd-logind opens VTs 1-6 at start to allocate them and
+ * closes them again; counted as used for ever, every VT looked busy and it
+ * started no getty on the one Ctrl+Alt+F2 brought in front (vt_is_busy). */
+static uint32_t vt_opens[FB_TTY_VTS + 1];
+
+static int vt_index(const tty_t *t)
+{
+    for (int i = 1; i <= FB_TTY_VTS; i++)
+        if (t && vts[i] == t) return i;
+    return 0;
+}
+
+/* VT_OPENQRY: the first VT nobody has open, -1 when all are in use */
 int tty_vt_unused(void)
 {
     for (int i = 1; i <= FB_TTY_VTS; i++)
-        if (!vts[i]) return i;
+        if (!__atomic_load_n(&vt_opens[i], __ATOMIC_ACQUIRE)) return i;
     return -1;
 }
 
@@ -273,7 +286,7 @@ int tty_vt_used_mask(void)
 {
     int m = 0;
     for (int i = 1; i <= FB_TTY_VTS; i++)
-        if (vts[i]) m |= 1 << i;
+        if (__atomic_load_n(&vt_opens[i], __ATOMIC_ACQUIRE)) m |= 1 << i;
     return m;
 }
 
@@ -612,7 +625,10 @@ static int tty_open(vfs_inode_t *in, vfs_file_t *f, int flags)
     if (r) return r;
     tty_t *t = vt_tty(n);
     if (!t) return -ENOMEM;
-    if (f) f->priv = t;
+    if (f) {
+        f->priv = t;
+        __atomic_add_fetch(&vt_opens[n], 1, __ATOMIC_RELEASE);   /* tty_close takes it back */
+    }
     if ((flags & O_NOCTTY) || (in && in->rdev == 0x0501)) return 0;
     process_t *cur = task_current();
     if (cur && tty_acquire(t, &tty_fops, 0) == 0 && cur->pgrp > 0)
@@ -620,8 +636,17 @@ static int tty_open(vfs_inode_t *in, vfs_file_t *f, int flags)
     return 0;
 }
 
+static int tty_close(vfs_file_t *f)
+{
+    int n = vt_index(f ? f->priv : NULL);
+    if (n && __atomic_load_n(&vt_opens[n], __ATOMIC_ACQUIRE))
+        __atomic_sub_fetch(&vt_opens[n], 1, __ATOMIC_RELEASE);
+    return 0;
+}
+
 static vfs_fops_t tty_fops = {
     .open  = tty_open,
+    .close = tty_close,
     .read  = tty_read,
     .write = tty_write,
     .poll  = tty_poll,

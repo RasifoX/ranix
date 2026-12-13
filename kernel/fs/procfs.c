@@ -220,6 +220,7 @@ static int fill_mounts(char *buf, size_t sz)
 }
 
 #include <kernel/board.h>
+#include <kernel/pci.h>
 #include <kernel/fs/procfs.h>
 #include <kernel/errno.h>
 #include <kernel/csprng.h>
@@ -658,6 +659,84 @@ static int fill_proc_comm(char *buf, size_t sz, int pid)
 	return (int)(sz - b.rem);
 }
 
+/* /proc/ioports and /proc/iomem: the platform's ranges (arch_ioports_each, the
+ * RAM map) and every PCI function's BARs, by address, a BAR inside a window
+ * one level in, "start-end : name" as Linux prints a resource tree (4 hex
+ * digits for ports, 8 at least for memory). Addresses are 0 for anyone but
+ * CAP_SYS_ADMIN, as Linux since 4.19 (they place the kernel and the devices). */
+#define RES_MAX 160
+typedef struct { uint64_t s, e; char name[20]; int depth, window; } res_ent_t;
+typedef struct { res_ent_t *v; int n; } res_list_t;
+
+static void res_add(res_list_t *l, uint64_t s, uint64_t e, const char *name, int depth, int window)
+{
+	if (l->n >= RES_MAX) return;
+	res_ent_t *r = &l->v[l->n++];
+	r->s = s; r->e = e; r->depth = depth; r->window = window;
+	size_t k = 0;
+	while (name[k] && k < sizeof r->name - 1) { r->name[k] = name[k]; k++; }
+	r->name[k] = 0;
+}
+
+static void res_port_cb(uint32_t s, uint32_t e, const char *name, int depth, void *ud)
+{
+	res_add(ud, s, e, name, depth, depth == 0 && !strncmp(name, "PCI Bus", 7));
+}
+
+static void res_ram_cb(uint64_t base, uint64_t size, void *ud)
+{
+	res_add(ud, base, base + size - 1, "System RAM", 0, 0);
+}
+
+static int fill_resources(char *buf, size_t sz, int ports)
+{
+	res_list_t l = { kmalloc(RES_MAX * sizeof(res_ent_t)), 0 };
+	if (!l.v) return 0;
+	if (ports) arch_ioports_each(res_port_cb, &l);
+	else board_foreach_mem_region(res_ram_cb, &l);
+	for (int i = 0; i < pci_func_count(); i++) {
+		uint8_t pb, pd, pf;
+		if (pci_func_at(i, &pb, &pd, &pf, NULL, NULL)) break;
+		char nm[13] = "0000:00:00.0";
+		const char *h = "0123456789abcdef";
+		nm[5] = h[pb >> 4]; nm[6] = h[pb & 15]; nm[8] = h[pd >> 4]; nm[9] = h[pd & 15]; nm[11] = (char)('0' + pf);
+		for (int r = 0; r < PCI_NUM_RES; r++) {
+			uint64_t st, size; uint32_t fl;
+			if (pci_func_resource(i, r, &st, &size, &fl) || !size) continue;
+			if (!!(fl & PCI_RES_IO) != ports) continue;
+			int depth = 0;
+			for (int w = 0; w < l.n; w++)
+				if (l.v[w].window && st >= l.v[w].s && st + size - 1 <= l.v[w].e) depth = 1;
+			res_add(&l, st, st + size - 1, nm, depth, 0);
+		}
+	}
+	/* by start, a window before what is in it */
+	for (int i = 1; i < l.n; i++)
+		for (int j = i; j > 0 && (l.v[j - 1].s > l.v[j].s ||
+		                          (l.v[j - 1].s == l.v[j].s && l.v[j - 1].depth > l.v[j].depth)); j--) {
+			res_ent_t t = l.v[j]; l.v[j] = l.v[j - 1]; l.v[j - 1] = t;
+		}
+	int show = capable_task(task_current(), CAP_SYS_ADMIN);
+	pb_t b = { buf, sz };
+	for (int i = 0; i < l.n; i++) {
+		char hex[17];
+		for (int d = 0; d < l.v[i].depth; d++) pb_str(&b, "  ");
+		for (int k = 0; k < 2; k++) {
+			uint64_t x = show ? (k ? l.v[i].e : l.v[i].s) : 0;
+			int min = ports ? 4 : 8, hi = 16;
+			hex[16] = 0;
+			do { hex[--hi] = "0123456789abcdef"[x & 15]; x >>= 4; } while (x || hi > 16 - min);
+			pb_str(&b, hex + hi);
+			if (!k) pb_char(&b, '-');
+		}
+		pb_str(&b, " : ");
+		pb_str(&b, l.v[i].name);
+		pb_char(&b, '\n');
+	}
+	kfree(l.v);
+	return (int)(sz - b.rem);
+}
+
 static int fill_proc_filesystems(char *buf, size_t sz)
 {
 	pb_t b = {buf, sz};
@@ -984,6 +1063,8 @@ static int fill_proc_limits(char *buf, size_t sz, int pid);
 #define PROC_F_ASESS_TASKS        91
 #define PROC_F_ASESS_DENIED       92
 #define PROC_F_HWDIAG             93
+#define PROC_F_IOPORTS           167   /* /proc/ioports */
+#define PROC_F_IOMEM             168   /* /proc/iomem */
 #define PROC_F_SYS_RANIX_DEADLINE 94
 #define PROC_F_SYS_PTY_MAX     162   /* /proc/sys/kernel/pty/max */
 #define PROC_F_SYS_PTY_NR      163   /* /proc/sys/kernel/pty/nr */
@@ -1111,6 +1192,8 @@ static const struct {
 	{ "diskstats", PROC_F_DISKSTATS },
 	{ "interrupts", PROC_F_INTERRUPTS },
 	{ "hwdiag",   PROC_F_HWDIAG   },
+	{ "ioports",  PROC_F_IOPORTS  },
+	{ "iomem",    PROC_F_IOMEM    },
 	{ "kvm_exits", PROC_F_KVM_EXITS },
 	{ "sysrq-trigger", PROC_F_SYSRQ },   /* write-only, root */
 };
@@ -1378,6 +1461,8 @@ static int procfs_fill(procfs_inode_priv_t *pr, char *tmp, size_t sz)
 		n = psi_show(pr->type - PROC_F_PRESSURE, tmp, sz); break;
 	case PROC_F_INTERRUPTS: n = fill_interrupts(tmp, sz); break;
 	case PROC_F_HWDIAG:   n = hwdiag_fill(tmp,   sz); break;
+	case PROC_F_IOPORTS:  n = fill_resources(tmp, sz, 1); break;
+	case PROC_F_IOMEM:    n = fill_resources(tmp, sz, 0); break;
 	case PROC_F_KVM_EXITS: n = arch_kvm_exits_fill(tmp, sz); break;
 	case PROC_F_ASESS_STATUS: n = fill_asess_status((uint64_t)pr->pid, tmp, sz); break;
 	case PROC_F_ASESS_TASKS:  n = fill_asess_tasks((uint64_t)pr->pid, tmp, sz); break;

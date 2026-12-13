@@ -585,10 +585,13 @@ static long mmap_file_fop(const mmap_file_t *m)
 	if (f->inode->fops->mmap_wc) pte_flags = (pte_flags & ~(uint32_t)VM_NOCACHE) | VM_WC;
 	if (f->inode->fops->mmap_keep_pages) pte_flags |= VM_NOFREE;
 	for (uint64_t v = va; v < va + len; v += PAGE_SIZE) {
-		uint64_t phys = f->inode->fops->mmap(f, (off_t)file_off);
-		if (!phys) {
+		uint64_t phys = 0;
+		int err = 0;
+		if (f->inode->fops->mmap_pa) err = f->inode->fops->mmap_pa(f, (off_t)file_off, &phys);
+		else if (!(phys = f->inode->fops->mmap(f, (off_t)file_off))) err = -EINVAL;   /* offset past backing */
+		if (err) {
 			for (uint64_t u = va; u < v; u += PAGE_SIZE) vm_unmap(p->vm, u);
-			return -EINVAL;   /* offset past backing */
+			return err;
 		}
 		vm_map(p->vm, v, phys, pte_flags);
 		file_off += PAGE_SIZE;
@@ -718,7 +721,7 @@ static long mmap_file(process_t *p, uint64_t va, size_t len, int prot, int flags
 	if (ops && ops->mmap_extend && (prot & PROT_WRITE) && (r = ops->mmap_extend(f, off + len)) < 0) goto out;
 	if (ops && ops->mmap_page)
 		r = mmap_file_pages(&m);
-	else if (ops && ops->mmap && (!ops->mmap_cacheable || (flags & MAP_SHARED)))
+	else if (ops && (ops->mmap || ops->mmap_pa) && (!ops->mmap_cacheable || (flags & MAP_SHARED)))
 		r = mmap_file_fop(&m);
 	else
 		r = mmap_file_copy(&m);

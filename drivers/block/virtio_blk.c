@@ -110,134 +110,77 @@ static uint8_t  vio_inb(uint16_t b,  uint8_t r)  { (void)b;(void)r; return 0; }
 static uint16_t vio_inw(uint16_t b,  uint8_t r)  { (void)b;(void)r; return 0; }
 #endif
 
-/* ── read implementation ─────────────────────────────────────── */
+/* ── read and write ────────────────────────────────────────────
+ * One request carries up to VBLK_MAX_SECT sectors through a contiguous bounce
+ * buffer: header, data, status, as Linux's virtio_blk queues a whole bio. It
+ * sent one 512-byte sector per request and waited for each, so a page was
+ * eight round trips to the host and dpkg's fsyncs held a CPU for seconds
+ * (softlockup reports during apt install). Polled, one request in flight. */
+#define VBLK_MAX_SECT 128   /* 64 KB a request: within QEMU's seg_max / size_max */
+static uint8_t vblk_data[VBLK_MAX_SECT * 512] __attribute__((aligned(4096)));
 
-static int vblk_read(block_device_t *dev, uint64_t lba, void *buf, uint64_t count)
+static int vblk_xfer(vblk_priv_t *p, int write, uint64_t lba, uint8_t *buf, uint64_t count)
 {
-	vblk_priv_t *p = dev->priv;
-	uint8_t *dst = buf;
-
-	for (uint64_t i = 0; i < count; i++) {
-		/* layout req_page: [virtio_blk_req_t (16B)] [sector data (512B)] [status (1B)] */
+	while (count) {
+		uint32_t n = count < VBLK_MAX_SECT ? (uint32_t)count : VBLK_MAX_SECT;
 		virtio_blk_req_t *hdr  = (virtio_blk_req_t *)p->req_page;
-		uint8_t          *data = p->req_page + 16;
-		uint8_t          *stat = p->req_page + 16 + 512;
-
-		hdr->type    = VIRTIO_BLK_T_IN;
-		hdr->ioprio  = 0;
-		hdr->sector  = lba + i;
-		*stat        = 0xFF;
+		uint8_t          *stat = p->req_page + 16;
+		hdr->type   = write ? VIRTIO_BLK_T_OUT : VIRTIO_BLK_T_IN;
+		hdr->ioprio = 0;
+		hdr->sector = lba;
+		*stat       = 0xFF;
+		if (write) memcpy(vblk_data, buf, (size_t)n * 512);
 
 		uint64_t phys_req  = VIRT_TO_PHYS((uint64_t)p->req_page);
+		uint64_t phys_data = VIRT_TO_PHYS((uint64_t)vblk_data);
+		p->desc[0].addr  = phys_req;               /* header: the device reads it */
+		p->desc[0].len   = 16;
+		p->desc[0].flags = VRING_DESC_F_NEXT;
+		p->desc[0].next  = 1;
+		p->desc[1].addr  = phys_data;              /* data: read by the device on a write */
+		p->desc[1].len   = n * 512;
+		p->desc[1].flags = VRING_DESC_F_NEXT | (write ? 0 : VRING_DESC_F_WRITE);
+		p->desc[1].next  = 2;
+		p->desc[2].addr  = phys_req + 16;          /* status: the device writes it */
+		p->desc[2].len   = 1;
+		p->desc[2].flags = VRING_DESC_F_WRITE;
+		p->desc[2].next  = 0;
 
-		uint16_t d0 = 0, d1 = 1, d2 = 2;
-
-		/* descriptor 0: header (device reads) */
-		p->desc[d0].addr  = phys_req;
-		p->desc[d0].len   = 16;
-		p->desc[d0].flags = VRING_DESC_F_NEXT;
-		p->desc[d0].next  = d1;
-
-		/* descriptor 1: data buffer (device writes) */
-		p->desc[d1].addr  = phys_req + 16;
-		p->desc[d1].len   = 512;
-		p->desc[d1].flags = VRING_DESC_F_WRITE | VRING_DESC_F_NEXT;
-		p->desc[d1].next  = d2;
-
-		/* descriptor 2: status byte (device writes) */
-		p->desc[d2].addr  = phys_req + 16 + 512;
-		p->desc[d2].len   = 1;
-		p->desc[d2].flags = VRING_DESC_F_WRITE;
-		p->desc[d2].next  = 0;
-
-		/* put descriptor chain in avail ring */
 		uint16_t avail_idx = p->avail->idx;
-		p->avail->ring[avail_idx % VRING_Q] = d0;
-		__asm__ volatile("" ::: "memory");   /* compiler barrier */
+		p->avail->ring[avail_idx % VRING_Q] = 0;
+		__asm__ volatile("" ::: "memory");
 		p->avail->idx = (uint16_t)(avail_idx + 1);
 		__asm__ volatile("" ::: "memory");
-
 		vio_outw(p->iobase, VIRTIO_QUEUE_NOTIFY, 0);
 
-		/* poll used ring */
 		uint32_t spin = 0;
 		while (p->used->idx == p->last_used_idx) {
 			cpu_relax();
-			if (++spin > 10000000) {
-				kprintf(KERN_ERR "virtio_blk: timeout lba=%llu\n", lba + i);
+			if (++spin > 100000000) {
+				kprintf(KERN_ERR "virtio_blk: timeout lba=%llu\n", lba);
 				return -1;
 			}
 		}
 		p->last_used_idx = p->used->idx;
-
+		__asm__ volatile("" ::: "memory");
 		if (*stat != 0) {
-			kprintf(KERN_ERR "virtio_blk: read error lba=%llu status=%u\n", lba + i, *stat);
+			kprintf(KERN_ERR "virtio_blk: %s error lba=%llu status=%u\n", write ? "write" : "read", lba, *stat);
 			return -1;
 		}
-
-		memcpy(dst + i * 512, data, 512);
+		if (!write) memcpy(buf, vblk_data, (size_t)n * 512);
+		lba += n; buf += (size_t)n * 512; count -= n;
 	}
 	return 0;
 }
 
+static int vblk_read(block_device_t *dev, uint64_t lba, void *buf, uint64_t count)
+{
+	return vblk_xfer(dev->priv, 0, lba, buf, count);
+}
+
 static int vblk_write(block_device_t *dev, uint64_t lba, const void *buf, uint64_t count)
 {
-	vblk_priv_t    *p   = dev->priv;
-	const uint8_t  *src = buf;
-
-	for (uint64_t i = 0; i < count; i++) {
-		virtio_blk_req_t *hdr  = (virtio_blk_req_t *)p->req_page;
-		uint8_t          *data = p->req_page + 16;
-		uint8_t          *stat = p->req_page + 16 + 512;
-
-		hdr->type   = VIRTIO_BLK_T_OUT;
-		hdr->ioprio = 0;
-		hdr->sector = lba + i;
-		*stat       = 0xFF;
-		memcpy(data, src + i * 512, 512);
-
-		uint64_t phys_req = VIRT_TO_PHYS((uint64_t)p->req_page);
-		uint16_t d0 = 0, d1 = 1, d2 = 2;
-
-		p->desc[d0].addr  = phys_req;
-		p->desc[d0].len   = 16;
-		p->desc[d0].flags = VRING_DESC_F_NEXT;
-		p->desc[d0].next  = d1;
-
-		p->desc[d1].addr  = phys_req + 16;
-		p->desc[d1].len   = 512;
-		p->desc[d1].flags = VRING_DESC_F_NEXT;   /* device reads, no WRITE flag */
-		p->desc[d1].next  = d2;
-
-		p->desc[d2].addr  = phys_req + 16 + 512;
-		p->desc[d2].len   = 1;
-		p->desc[d2].flags = VRING_DESC_F_WRITE;
-		p->desc[d2].next  = 0;
-
-		uint16_t avail_idx = p->avail->idx;
-		p->avail->ring[avail_idx % VRING_Q] = d0;
-		__asm__ volatile("" ::: "memory");
-		p->avail->idx = (uint16_t)(avail_idx + 1);
-		__asm__ volatile("" ::: "memory");
-
-		vio_outw(p->iobase, VIRTIO_QUEUE_NOTIFY, 0);
-
-		uint32_t spin = 0;
-		while (p->used->idx == p->last_used_idx) {
-			cpu_relax();
-			if (++spin > 10000000) {
-				kprintf(KERN_ERR "virtio_blk: write timeout lba=%llu\n", lba + i);
-				return -1;
-			}
-		}
-		p->last_used_idx = p->used->idx;
-
-		if (*stat != 0) {
-			kprintf(KERN_ERR "virtio_blk: write error lba=%llu status=%u\n", lba + i, *stat);
-			return -1;
-		}
-	}
-	return 0;
+	return vblk_xfer(dev->priv, 1, lba, (uint8_t *)buf, count);
 }
 
 /* ── init ────────────────────────────────────────────────────── */

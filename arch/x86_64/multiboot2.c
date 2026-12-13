@@ -62,6 +62,11 @@ static int mb2_fb_valid = 0;
 static uint64_t _mmap_base = 0;
 static uint32_t _mmap_entry_sz = 0;
 static uint32_t _mmap_count = 0;
+/* the RAM ranges, kept: the boot loader's map is not mapped once the kernel
+ * runs, and /dev/mem asks after boot which pages are RAM */
+#define MB2_RAM_MAX 128
+static uint64_t _ram[MB2_RAM_MAX][2];
+static uint32_t _ram_n;
 
 static int _mb2_efi;   /* the loader said EFI */
 static int _mb2_efi_bits;   /* 32 or 64: which EFI system table tag came */
@@ -134,6 +139,11 @@ void multiboot2_parse(uint64_t ptr, uint64_t *mem_size_out)
                 mb2_mmap_entry_t *entry = (mb2_mmap_entry_t *)(_mmap_base + (uint64_t)i * entry_size);
                 if (entry->type == 1 && entry->addr + entry->len > max_ram)
                     max_ram = entry->addr + entry->len;
+                if (entry->type == 1 && entry->len > 0 && _ram_n < MB2_RAM_MAX) {
+                    _ram[_ram_n][0] = entry->addr;
+                    _ram[_ram_n][1] = entry->len;
+                    _ram_n++;
+                }
             }
         } else if (tag->type == MB2_TAG_TYPE_MODULE) {
             mb2_module_t *mod = (mb2_module_t *)(p + 8);
@@ -178,9 +188,6 @@ void multiboot2_parse(uint64_t ptr, uint64_t *mem_size_out)
 
 void mb2_foreach_mem_region(void (*cb)(uint64_t, uint64_t, void *), void *ud)
 {
-    for (uint32_t i = 0; i < _mmap_count; i++) {
-        mb2_mmap_entry_t *e = (mb2_mmap_entry_t *)(_mmap_base + (uint64_t)i * _mmap_entry_sz);
-        if (e->type == 1 && e->len > 0)
-            cb(e->addr, e->len, ud);
-    }
+    for (uint32_t i = 0; i < _ram_n; i++)
+        cb(_ram[i][0], _ram[i][1], ud);
 }

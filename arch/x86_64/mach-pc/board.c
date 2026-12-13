@@ -122,6 +122,14 @@ void board_foreach_mem_region(void (*cb)(uint64_t, uint64_t, void *), void *ud)
     mb2_foreach_mem_region(cb, ud);
 }
 
+/* /dev/mem on a PC, as Linux x86's devmem_is_allowed: the first megabyte (the
+ * interrupt table, BIOS data area, VGA memory and ROMs) whatever it is, above
+ * it anything that is not RAM (a PCI device's BARs); devfs checks the RAM. */
+int arch_devmem_allowed(uint64_t pa)
+{
+    return pa < 0x100000 ? 2 : 1;
+}
+
 void board_get_reserved(uint64_t *base, uint32_t *size)
 {
     mb2_get_reserved(base, size);

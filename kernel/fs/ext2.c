@@ -41,10 +41,11 @@
  *     leaf tails, extent and xattr blocks are written with Linux's checksums,
  *     and uninitialised groups (BLOCK_UNINIT, INODE_UNINIT, bg_itable_unused)
  *     are set up as Linux does on first use
- * Not supported: inline data, meta_bg, bigalloc, quota, htree writes. A name is
- * added to an htree directory only without metadata_csum, which drops the index
- * as Linux's ext2 does; with checksums the index cannot be dropped, so that is
- * EROFS (Linux ext4 calls such a directory corrupt rather than unindex it).
+ * Not supported: inline data, meta_bg, bigalloc, quota, htree writes. A name
+ * added to an htree directory drops the index (Ranix looks names up through
+ * its own hash): without metadata_csum as Linux's ext2 does, with it after
+ * rewriting the root and the index nodes as linear blocks with leaf tails
+ * (dir_drop_index), so Linux's ext4 and e2fsck still read a valid directory.
  */
 
 /* ── on-disk structures ──────────────────────────────────────── */
@@ -3562,6 +3563,51 @@ static int dh_checking(void)
 
 static uint32_t dir_find_whole(ext2_fs_t *fs, ext2_inode_t *dir, const char *name, uint8_t *ftype);
 
+/* metadata_csum htree -> linear: block 0 (the dx root: "." and a ".." whose
+ * record holds the index) keeps "." and ".." with ".." running up to a leaf
+ * tail; every index node (one empty record over the whole block) becomes one
+ * empty record up to a leaf tail; leaves are already linear blocks with tails.
+ * Each rewritten block gets its leaf checksum. The caller clears
+ * EXT4_INDEX_FL and writes the inode. -EIO when a block is not what an htree
+ * has there (nothing is changed then). */
+static int dir_drop_index(ext2_fs_t *fs, uint32_t dino, ext2_inode_t *dir)
+{
+	uint32_t bs = fs->block_size, tail_end = bs - EXT4_DIRENT_TAIL_SIZE;
+	uint64_t dsz = (uint64_t)dir->i_size_lo | ((uint64_t)dir->i_size_high << 32);
+	uint32_t nblk = (uint32_t)((dsz + bs - 1) / bs);
+	uint8_t *blk = ext2_alloc_page();
+	if (!blk) return -ENOMEM;
+	uint64_t phys0 = inode_map_block(fs, dir, 0);
+	const ext2_dirent_t *d0 = (const ext2_dirent_t *)blk, *dd0 = (const ext2_dirent_t *)(blk + 12);
+	if (!phys0 || read_block(fs, phys0, blk) != 0 || d0->rec_len != 12 || d0->name_len != 1 ||
+	    dd0->name_len != 2 || dd0->rec_len != bs - 12) {
+		ext2_free_page(blk);
+		return -EIO;   /* not a dx root: leave the directory as it is */
+	}
+	uint32_t was = dir->i_flags;
+	dir->i_flags &= ~EXT4_INDEX_FL;   /* the blocks below are summed as leaves */
+	for (uint32_t lbn = 0; lbn < nblk; lbn++) {
+		uint64_t phys = lbn ? inode_map_block(fs, dir, lbn) : phys0;
+		if (!phys || read_block(fs, phys, blk) != 0) { dir->i_flags = was; ext2_free_page(blk); return -EIO; }
+		ext2_dirent_t *de = (ext2_dirent_t *)blk;
+		if (lbn == 0) {
+			ext2_dirent_t *dd = (ext2_dirent_t *)(blk + 12);
+			memset(blk + 24, 0, bs - 24);         /* the dx root info and entries */
+			dd->rec_len = (uint16_t)(tail_end - 12);
+		} else if (!de->inode && de->rec_len == bs) {
+			memset(blk, 0, bs);                   /* an index node */
+			de->rec_len = (uint16_t)tail_end;
+		} else {
+			continue;                             /* a leaf */
+		}
+		ext4_dirent_tail_init(blk, bs);
+		dir_block_csum(fs, dino, dir, lbn, blk);
+		write_block(fs, phys, blk);
+	}
+	ext2_free_page(blk);
+	return 0;
+}
+
 /* Add a dirent to a directory. Modifies dir_in in memory; caller writes inode.
  * With a hash, the first block with room is known and only it is read. */
 static int dir_add_entry(ext2_fs_t *fs, uint32_t dir_ino, ext2_inode_t *dir_in,
@@ -3570,18 +3616,16 @@ static int dir_add_entry(ext2_fs_t *fs, uint32_t dir_ino, ext2_inode_t *dir_in,
 	uint8_t nlen = 0; while (name[nlen]) nlen++;
 	uint16_t need = dirent_need(nlen);
 	if (dir_in->i_flags & EXT4_INDEX_FL) {
-		/* An htree we cannot keep. Without checksums its nodes read as empty
-		 * records, so dropping the index leaves a valid linear directory, as
-		 * Linux's ext2 does on every change. With them a node has no leaf tail,
-		 * and Linux's ext4 never drops an index there (it calls the directory
-		 * corrupt): this directory takes no new names here. */
-		if (fs->csum) {
-			static int said;
-			if (!said++)
-				kprintf(KERN_WARN "ext2: directory %u is an htree: new names need Linux "
-				        "(no htree writes with metadata_csum)\n", dir_ino);
-			return -EROFS;
-		}
+		/* An htree we do not keep (Ranix finds names through its own hash,
+		 * dh_*). Without checksums its nodes read as empty records, so dropping
+		 * the index leaves a valid linear directory, as Linux's ext2 does on
+		 * every change. With them the root and the nodes are rewritten as
+		 * linear blocks with a leaf tail first (dir_drop_index), so the
+		 * directory stays one Linux's ext4 and e2fsck read as valid. It took
+		 * no new names before: dpkg's /var/lib/dpkg/info is an htree, and
+		 * apt could install a few packages, never a desktop. */
+		int dr = fs->csum ? dir_drop_index(fs, dir_ino, dir_in) : 0;
+		if (dr) return dr;
 		dir_in->i_flags &= ~EXT4_INDEX_FL;
 	}
 	uint8_t *blk = ext2_alloc_page();
