@@ -474,6 +474,7 @@ typedef struct {
 	vfs_file_t *file;               /* NULL: a free slot */
 	int         fd;
 	uint32_t    ev;
+	uint8_t     disarmed;           /* EPOLLONESHOT fired: nothing, not even ERR/HUP, until MOD */
 	uint64_t    data;
 	uint32_t    last_ready;         /* for EPOLLET edge tracking */
 	uint64_t    seen;               /* poll_gen when last reported */
@@ -672,6 +673,7 @@ static long epoll_ctl_do(epoll_t *ep, int op, int fd, vfs_file_t *file, linux_ep
 		__atomic_sub_fetch(&file->epoll_refs, 1, __ATOMIC_ACQ_REL);
 	} else {   /* EPOLL_CTL_MOD: re-arm clears edge state */
 		ep->items[i].ev = ev.events;
+		ep->items[i].disarmed = 0;
 		ep->items[i].data = ev.data;
 		ep->items[i].last_ready = 0;
 	}
@@ -724,7 +726,11 @@ static int file_poll_bits(vfs_file_t *f)
 static uint32_t epitem_eval(epoll_t *ep, int i, uint64_t *data, int consume)
 {
 	uint64_t l = spin_lock_irq(&ep->lock);
-	if (i >= ep->n || !ep->items[i].file || !ep->items[i].ev) { spin_unlock_irq(&ep->lock, l); return 0; }
+	/* a watch with no events still reports EPOLLERR and EPOLLHUP, as Linux:
+	 * systemd-logind watches tty0/active so (events 0) and a VT switch is the
+	 * error its sysfs_notify raises; read as "disarmed", it never started a
+	 * getty on the VT brought in front */
+	if (i >= ep->n || !ep->items[i].file || ep->items[i].disarmed) { spin_unlock_irq(&ep->lock, l); return 0; }
 	vfs_file_t *f = epitem_pin(&ep->items[i]);
 	uint32_t want = ep->items[i].ev;
 	spin_unlock_irq(&ep->lock, l);
@@ -765,7 +771,7 @@ static uint32_t epitem_eval(epoll_t *ep, int i, uint64_t *data, int consume)
 		if (rep) {
 			report = r;
 			*data = it->data;
-			if (consume && (it->ev & EPOLLONESHOT)) it->ev = 0;   /* disarm until re-armed with MOD */
+			if (consume && (it->ev & EPOLLONESHOT)) it->disarmed = 1;   /* until re-armed with MOD */
 		}
 	}
 	spin_unlock_irq(&ep->lock, l);

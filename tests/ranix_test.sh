@@ -1046,6 +1046,8 @@ check "c-vtprocess"        "OK"                 "$(timeout 30 /bin/test_vtproces
 check "c-vtactive"         "OK"                 "$(timeout 20 /bin/test_vtactive 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # a bind copied into a new mount namespace unmounts there (systemd-machine-id-commit)
 check "c-umountns"         "OK"                 "$(timeout 20 /bin/test_umountns 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+# an epoll watch with no events reports ERR/HUP; a fired ONESHOT stays silent (logind's tty0/active)
+check "c-epollzero"        "OK"                 "$(timeout 20 /bin/test_epollzero 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # an owner's POSIX ACL write is set or EOPNOTSUPP, never EPERM (cp -p as _apt: Debian apt update)
 check "c-xattracl"         "OK"                 "$(timeout 10 /bin/test_xattracl 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-iovsum"           "OK"                 "$(timeout 30 /bin/test_iovsum 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
