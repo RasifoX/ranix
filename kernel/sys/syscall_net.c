@@ -3404,6 +3404,18 @@ static long sockopt_get_struct(socket_t *s, int lv, int opt, void *val, uint32_t
 	return 1;
 }
 
+/* NETLINK_LIST_MEMBERSHIPS: the joined groups as a bit array of u32s, as many
+ * as fit; the length written back is the whole array's (Ranix has 32 groups: 4
+ * bytes; none before any is joined, as Linux allocates the array on the
+ * first), so a length of 0 and no buffer ask for the size. systemd-networkd
+ * and resolved ask so and stopped at EFAULT. */
+static long netlink_list_memberships(const socket_t *s, void *val, uint32_t *len, uint32_t ulen)
+{
+	uint32_t g = s->nl_groups, need = g ? sizeof(uint32_t) : 0;
+	if (need && ulen >= need && (!val || copy_to_user(val, &g, need) != 0)) return -EFAULT;
+	return copy_to_user(len, &need, sizeof need) ? -EFAULT : 0;
+}
+
 static long sys_getsockopt(int fd, int lv, int opt, void *val, uint32_t *len)
 {
 	socket_t *s = fd_to_sock(fd);
@@ -3415,6 +3427,8 @@ static long sys_getsockopt(int fd, int lv, int opt, void *val, uint32_t *len)
 	/* SO_GET_FILTER with a length of 0 asks only for the count: no buffer then */
 	if (s->domain == AF_PACKET && lv == SO_SOL_SOCKET && opt == 26)
 		return sock_filter_getopt(s, val, len, ulen);
+	if (s->domain == AF_NETLINK && lv == 270 /* SOL_NETLINK */ && opt == 9)
+		return netlink_list_memberships(s, val, len, ulen);
 	if (!val) return -EFAULT;
 	if ((int32_t)ulen < 0) return -EINVAL;
 	if (s->domain == AF_PACKET && lv == 263 /* SOL_PACKET */)

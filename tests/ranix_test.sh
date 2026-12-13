@@ -1027,6 +1027,8 @@ check "c-procsyspoll"      "OK"                 "$(timeout 10 /bin/test_procsysp
 check "c-unixpeekmsg"      "OK"                 "$(timeout 10 /bin/test_unixpeekmsg 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # level-triggered epoll reports data queued before ADD/MOD (sd-event varlink connections)
 check "c-epollmodready"    "OK"                 "$(timeout 10 /bin/test_epollmodready 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+# rtnetlink the way sd-netlink uses it (networkd, resolved, udev link lookups)
+check "c-sdnetlink"        "OK"                 "$(timeout 10 /bin/test_sdnetlink 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-iovsum"           "OK"                 "$(timeout 30 /bin/test_iovsum 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-errleak"          "OK"                 "$(timeout 120 /bin/test_errleak 2>&1 | tail -1)"
 check "c-wximage"          "OK"                 "$(timeout 30 /bin/test_wximage 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
