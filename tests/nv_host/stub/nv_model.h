@@ -28,6 +28,8 @@ uint16_t pci_read16(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg);
 void     pci_write32(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg, uint32_t v);
 void     pci_write16(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg, uint16_t v);
 uint8_t  pci_find_cap(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t cap_id);
+int      pci_func_count(void);
+int      pci_func_at(int i, uint8_t *bus, uint8_t *dev, uint8_t *fn, uint32_t *id, uint32_t *cls);
 
 typedef void (*irq_handler_t)(void);
 int pci_msi_attach(uint8_t bus, uint8_t dev, uint8_t fn, irq_handler_t h);

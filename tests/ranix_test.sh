@@ -986,6 +986,8 @@ check "c-vtkbd"            "OK"                 "$(timeout 30 /bin/test_vtkbd 2>
 check "c-fbwrite"          "OK"                 "$(timeout 30 /bin/test_fbwrite 2>/dev/null </dev/null | tail -1)"
 # attaching to a task stopped by SIGSTOP reports a stop (no endless waitpid)
 check "c-attachstopped"    "OK"                 "$(timeout 30 /bin/test_attachstopped 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+# the kernel hands over to init quickly: the bus is read once, not once per driver (it took 7-14 s under KVM)
+check "boot-to-init-fast"  "fast"               "$(dmesg | awk -F'[][]' '/init: starting/ { t=$2+0; print (t < 3.0) ? "fast" : "slow " t; exit }')"
 check "c-iovsum"           "OK"                 "$(timeout 30 /bin/test_iovsum 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-errleak"          "OK"                 "$(timeout 120 /bin/test_errleak 2>&1 | tail -1)"
 check "c-wximage"          "OK"                 "$(timeout 30 /bin/test_wximage 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"

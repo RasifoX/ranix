@@ -427,23 +427,21 @@ void arch_sleep_init(void)
 	uint32_t seen = 0;
 	const unsigned nk = sizeof powered_off / sizeof powered_off[0];
 	int n = 0;
-	for (int bus = 0; bus < 256; bus++)
-		for (int d = 0; d < 32; d++)
-			for (int fn = 0; fn < 8; fn++) {
-				uint32_t id = pci_read32((uint8_t)bus, (uint8_t)d, (uint8_t)fn, 0x00);
-				if ((id & 0xFFFF) == 0xFFFF) { if (fn == 0) break; continue; }
-				uint32_t c = pci_read32((uint8_t)bus, (uint8_t)d, (uint8_t)fn, 0x08);
-				for (unsigned i = 0; i <= nk; i++) {
-					int hit = i < nk ? (c >> 24) == powered_off[i].cls && ((c >> 16) & 0xFF) == powered_off[i].sub &&
-					                   ((c >> 8) & 0xFF) == powered_off[i].prog
-					                 : (id & 0xFFFF) == 0x1AF4;
-					if (!hit || (seen & (1u << i))) continue;
-					seen |= 1u << i;
-					blockers[n].name = i < nk ? powered_off[i].name : "virtio";
-					blockers[n].powers_off = 1;
-					pm_register(&blockers[n++]);
-				}
-			}
+	for (int k = 0; k < pci_func_count(); k++) {
+		uint8_t bus, d, fn;
+		uint32_t id, c;
+		if (pci_func_at(k, &bus, &d, &fn, &id, &c)) break;
+		for (unsigned i = 0; i <= nk; i++) {
+			int hit = i < nk ? (c >> 24) == powered_off[i].cls && ((c >> 16) & 0xFF) == powered_off[i].sub &&
+			                   ((c >> 8) & 0xFF) == powered_off[i].prog
+			                 : (id & 0xFFFF) == 0x1AF4;
+			if (!hit || (seen & (1u << i))) continue;
+			seen |= 1u << i;
+			blockers[n].name = i < nk ? powered_off[i].name : "virtio";
+			blockers[n].powers_off = 1;
+			pm_register(&blockers[n++]);
+		}
+	}
 	hwdiag_register(sleep_diag);
 	/* now, at boot: the probe walks the boot loader's memory map, which a system
 	 * call (the first read of /sys/power/mem_sleep) can no longer reach -- it

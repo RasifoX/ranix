@@ -90,20 +90,18 @@ static void nv_diag(hw_out_t *o)
  * function 0, its HD audio function 1, which is not a GPU). */
 static int nv_find(nv_gpu_t *g)
 {
-	for (int b = 0; b < 256; b++)
-		for (int d = 0; d < 32; d++)
-			for (int f = 0; f < 8; f++) {
-				uint32_t id = pci_read32((uint8_t)b, (uint8_t)d, (uint8_t)f, PCI_VENDOR_ID);
-				if ((id & 0xFFFF) == 0xFFFF) { if (f == 0) break; continue; }
-				uint32_t cr = pci_read32((uint8_t)b, (uint8_t)d, (uint8_t)f, PCI_REV_CLASS);
-				if (!nv_pci_is_gpu(id, cr)) continue;
-				g->bus = (uint8_t)b; g->dev = (uint8_t)d; g->fn = (uint8_t)f;
-				g->device = (uint16_t)(id >> 16);
-				g->pci_class = (uint8_t)(cr >> 24);
-				g->pci_sub = (uint8_t)(cr >> 16);
-				g->pci_rev = (uint8_t)cr;
-				return 0;
-			}
+	for (int i = 0; i < pci_func_count(); i++) {
+		uint8_t b, d, f;
+		uint32_t id, cr;
+		if (pci_func_at(i, &b, &d, &f, &id, &cr)) break;
+		if (!nv_pci_is_gpu(id, cr)) continue;
+		g->bus = b; g->dev = d; g->fn = f;
+		g->device = (uint16_t)(id >> 16);
+		g->pci_class = (uint8_t)(cr >> 24);
+		g->pci_sub = (uint8_t)(cr >> 16);
+		g->pci_rev = (uint8_t)cr;
+		return 0;
+	}
 	return -1;
 }
 

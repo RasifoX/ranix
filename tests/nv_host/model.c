@@ -85,6 +85,38 @@ uint32_t pci_read32(uint8_t b, uint8_t d, uint8_t f, uint8_t r)
 	return cfg32(x, r);
 }
 
+/* the kernel's list of functions (kernel/pci.c), read from the model each time:
+ * a case may add or remove a function */
+static int func_walk(int want, uint8_t *rb, uint8_t *rd, uint8_t *rf, uint32_t *rid, uint32_t *rcls)
+{
+	int n = 0;
+	for (int b = 0; b < 256; b++)
+		for (int d = 0; d < 32; d++) {
+			uint32_t id0 = pci_read32((uint8_t)b, (uint8_t)d, 0, 0);
+			if ((id0 & 0xFFFF) == 0xFFFF) continue;
+			int nf = (pci_read32((uint8_t)b, (uint8_t)d, 0, 0x0C) >> 16) & 0x80 ? 8 : 1;
+			for (int f = 0; f < nf; f++) {
+				uint32_t id = pci_read32((uint8_t)b, (uint8_t)d, (uint8_t)f, 0);
+				if ((id & 0xFFFF) == 0xFFFF) continue;
+				if (n == want) {
+					*rb = (uint8_t)b; *rd = (uint8_t)d; *rf = (uint8_t)f;
+					if (rid) *rid = id;
+					if (rcls) *rcls = pci_read32((uint8_t)b, (uint8_t)d, (uint8_t)f, 0x08);
+					return 0;
+				}
+				n++;
+			}
+		}
+	return want < 0 ? n : -1;
+}
+
+int pci_func_count(void) { uint8_t b, d, f; return func_walk(-1, &b, &d, &f, 0, 0); }
+
+int pci_func_at(int i, uint8_t *b, uint8_t *d, uint8_t *f, uint32_t *id, uint32_t *cls)
+{
+	return i < 0 ? -1 : func_walk(i, b, d, f, id, cls);
+}
+
 uint16_t pci_read16(uint8_t b, uint8_t d, uint8_t f, uint8_t r)
 {
 	fnm_t *x = fnm(b, d, f);

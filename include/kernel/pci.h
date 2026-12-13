@@ -23,6 +23,9 @@ void     pci_write16(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg, uint16_t
 void     pci_write8(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg, uint8_t v);
 
 // Returns 0 on success, fills *bus/*dev/*fn
+/* the functions found when the bus was read (once, on first use), by index */
+int pci_func_count(void);
+int pci_func_at(int i, uint8_t *bus, uint8_t *devn, uint8_t *fn, uint32_t *id, uint32_t *cls);
 int pci_find(uint16_t vendor, uint16_t device, uint8_t *bus, uint8_t *devn, uint8_t *fn);
 int pci_find_nth(uint16_t vendor, uint16_t device, int n, uint8_t *bus, uint8_t *devn, uint8_t *fn);
 int pci_find_class(uint8_t cls, uint8_t sub, uint8_t prog, uint8_t *bus, uint8_t *devn, uint8_t *fn);

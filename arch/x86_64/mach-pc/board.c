@@ -2,6 +2,9 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/time.h>
+#include <kernel/cmdline.h>
+#include <kernel/kprintf.h>
 #include <drivers/usb/ehci_route.h>
 #include <drivers/usb/uhci.h>
 #include <drivers/serial/uart16550/uart16550.h>
@@ -11,6 +14,7 @@
 #include <asm/idt.h>
 #include <kernel/board.h>
 #include <kernel/cmdline.h>
+#include <kernel/kprintf.h>
 #include <kernel/irq.h>
 #include <kernel/lib/string.h>
 #include <kernel/pstore.h>
@@ -70,30 +74,45 @@ void board_secondary_irq_init(void)
 
 void ata_init(void);
 
+/* Each driver's start, timed as Linux's initcall_debug: with
+ * ranix.initcall_debug on the command line every one is logged with how long
+ * it took, so a boot that waits shows where. */
+static int initcall_debug = -1;
+static void initcall(const char *name, void (*fn)(void))
+{
+	if (initcall_debug < 0) initcall_debug = cmdline_has("ranix.initcall_debug");
+	uint64_t t0 = initcall_debug ? mono_ns() : 0;
+	fn();
+	if (initcall_debug)
+		kprintf(KERN_INFO "initcall %s returned after %lu usecs\n", name,
+		        (unsigned long)((mono_ns() - t0) / 1000));
+}
+#define INITCALL(fn) initcall(#fn, fn)
+
 void board_drivers_register(void)
 {
-	uart16550_register();
-	pit_register();
-	virtio_blk_init();
-	ahci_init();
-	ata_init();                /* IDE-mode controllers (ICH/PIIX), read-only */
-	xhci_init();
-	ehci_route_init();         /* EHCI ports to the companions, before they are probed */
-	uhci_init();               /* USB 1.1 keyboards and mice (ICH, PIIX, VIA) */
-	nvme_init();
-	virtio_net_pci_init();
-	rtl8168_init();
-	e1000_init();               /* Intel 8254x: QEMU's and VirtualBox's default NIC */
-	hda_init();
-	nv_probe_init();           /* NVIDIA GPU: identify, BARs, MSI vector; nothing more yet */
-	rtw8723_init();
-	mt7922_init();             /* MediaTek MT7922 Wi-Fi (Nitro): registers only so far */
-	casper_ec_init();          /* one laptop's EC: the one way into it */
-	casper_power_init();       /* its adapter and battery (EC RAM); needs casper_ec_init */
-	acpi_button_start();       /* power button; the SCI (ranix.sci=1) needs the EC's board known */
-	arch_sleep_init();         /* suspend: what blocks S3, /proc/hwdiag power sleep */
-	ec_keys_init();            /* its events (keys, power, lid); off unless asked for */
-	kvm_init();                /* /dev/kvm when the CPU has VT-x with EPT */
+	INITCALL(uart16550_register);
+	INITCALL(pit_register);
+	INITCALL(virtio_blk_init);
+	INITCALL(ahci_init);
+	INITCALL(ata_init);            /* IDE-mode controllers (ICH/PIIX), read-only */
+	INITCALL(xhci_init);
+	INITCALL(ehci_route_init);     /* EHCI ports to the companions, before they are probed */
+	INITCALL(uhci_init);           /* USB 1.1 keyboards and mice (ICH, PIIX, VIA) */
+	INITCALL(nvme_init);
+	INITCALL(virtio_net_pci_init);
+	INITCALL(rtl8168_init);
+	INITCALL(e1000_init);          /* Intel 8254x: QEMU's and VirtualBox's default NIC */
+	INITCALL(hda_init);
+	INITCALL(nv_probe_init);       /* NVIDIA GPU: identify, BARs, MSI vector; nothing more yet */
+	INITCALL(rtw8723_init);
+	INITCALL(mt7922_init);         /* MediaTek MT7922 Wi-Fi (Nitro): registers only so far */
+	INITCALL(casper_ec_init);      /* one laptop's EC: the one way into it */
+	INITCALL(casper_power_init);   /* its adapter and battery (EC RAM); needs casper_ec_init */
+	INITCALL(acpi_button_start);   /* power button; the SCI (ranix.sci=1) needs the EC's board known */
+	INITCALL(arch_sleep_init);     /* suspend: what blocks S3, /proc/hwdiag power sleep */
+	INITCALL(ec_keys_init);        /* its events (keys, power, lid); off unless asked for */
+	INITCALL(kvm_init);            /* /dev/kvm when the CPU has VT-x with EPT */
 }
 
 board_config_t *board_get_config(void) { return &config; }
