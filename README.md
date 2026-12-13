@@ -1,9 +1,8 @@
 # Ranix
 
-Ranix is a small kernel written from scratch in C. It runs Linux userspace
-programs (static and dynamic binaries, BusyBox, bash, Node.js) on x86_64. An
-aarch64 port exists in the tree but is not working yet. It is not Linux and not
-a Linux fork.
+Ranix is a Unix-like kernel. It runs on x86_64 and on 32-bit MIPS; an aarch64
+port is in the tree but not working yet. Debian, Alpine and Void userlands run
+on it as their distributions ship them (docs/DISTRO.md).
 
 Status: experimental. Expect bugs. Do not put it on a machine whose data you
 cannot afford to lose.
