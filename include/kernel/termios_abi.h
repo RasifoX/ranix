@@ -15,6 +15,27 @@
 #define TERMIOS_K_SIZE  36
 #define TERMIOS2_K_SIZE 44
 
+/* termios2's ioctls, the generic numbers (an ABI with others maps them) */
+#define TCGETS2  0x802C542A
+#define TCSETS2  0x402C542B
+#define TCSETSW2 0x402C542C
+#define TCSETSF2 0x402C542D
+#define TERMIOS_CBAUD  0x100F
+#define TERMIOS_BOTHER 0x1000
+
+/* The baud rate a CBAUD value names (B38400 -> 38400), as Linux's
+ * baud_table; BOTHER and anything unknown: 0 (the caller keeps its own). */
+static inline uint32_t termios_cbaud_speed(uint32_t cflag)
+{
+	static const uint32_t lo[16] = { 0, 50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800,
+	                                 2400, 4800, 9600, 19200, 38400 };
+	static const uint32_t hi[16] = { 0, 57600, 115200, 230400, 460800, 500000, 576000, 921600,
+	                                 1000000, 1152000, 1500000, 2000000, 2500000, 3000000,
+	                                 3500000, 4000000 };
+	uint32_t b = cflag & TERMIOS_CBAUD;
+	return (b & TERMIOS_BOTHER) ? hi[b & 0xF] : lo[b & 0xF];
+}
+
 /* two: termios2. 0, or -EFAULT. */
 int termios_to_user(void *u, const uint8_t *k, int two);
 int termios_from_user(uint8_t *k, const void *u, int two);

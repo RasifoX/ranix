@@ -112,6 +112,7 @@ typedef struct {
 
 	uint16_t     win[4];     /* rows, cols, xpix, ypix */
 	pid_t        fg_pgrp;    /* foreground process group (job control) */
+	uint32_t     ispeed, ospeed;   /* termios2's, kept for a BOTHER speed */
 	uid_t        owner;      /* who opened the master: only they (or root) open the slave */
 	int          pkt;        /* TIOCPKT: master reads start with a control byte */
 	uint8_t      pkt_ctrl;   /* TIOCPKT_* status not yet read by the master */
@@ -464,6 +465,29 @@ static int pty_common_ioctl(pty_t *p, int master, uint32_t cmd, uint64_t arg)
 		spin_unlock_irq(&p->lock, f);
 		return 0;
 	}
+	/* termios2: the speeds after the termios. A pty keeps what it is given, a
+	 * BOTHER speed too, as Linux; otherwise they follow CBAUD. glibc 2.42
+	 * does tcgetattr/tcsetattr through these. */
+	case TCGETS2: {
+		uint8_t t[TERMIOS2_K_SIZE];
+		termios_pack(p, t);
+		uint32_t sp = termios_cbaud_speed(p->c_cflag);
+		uint32_t sp2[2] = { sp ? sp : p->ispeed, sp ? sp : p->ospeed };
+		memcpy(t + TERMIOS_K_SIZE, sp2, sizeof sp2);
+		return termios_to_user((void *)(uintptr_t)arg, t, 1);
+	}
+	case TCSETS2: case TCSETSW2: case TCSETSF2: {
+		uint8_t t[TERMIOS2_K_SIZE];
+		if (termios_from_user(t, (const void *)(uintptr_t)arg, 1)) return -EFAULT;
+		uint32_t sp2[2];
+		memcpy(sp2, t + TERMIOS_K_SIZE, sizeof sp2);
+		uint64_t f = spin_lock_irq(&p->lock);
+		termios_unpack(p, t);
+		p->ispeed = sp2[0];
+		p->ospeed = sp2[1];
+		spin_unlock_irq(&p->lock, f);
+		return 0;
+	}
 	case TIOCGWINSZ:
 		return copy_to_user((void *)(uintptr_t)arg, p->win, sizeof(p->win)) ? -14 : 0;
 	case TIOCSWINSZ:
@@ -531,6 +555,7 @@ static void pty_reset(pty_t *p, int index)
 	p->c_iflag = ICRNL;
 	p->c_oflag = OPOST | ONLCR;
 	p->c_cflag = 0x04BF;
+	p->ispeed = p->ospeed = 38400;   /* B38400's */
 	p->c_lflag = ISIG | ICANON | ECHO | ECHOE | ECHOK;
 	p->c_line  = 0;
 	static const uint8_t def_cc[NCCS] = {

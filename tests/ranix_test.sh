@@ -1029,6 +1029,10 @@ check "c-unixpeekmsg"      "OK"                 "$(timeout 10 /bin/test_unixpeek
 check "c-epollmodready"    "OK"                 "$(timeout 10 /bin/test_epollmodready 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # rtnetlink the way sd-netlink uses it (networkd, resolved, udev link lookups)
 check "c-sdnetlink"        "OK"                 "$(timeout 10 /bin/test_sdnetlink 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+# a unix stream whose server end goes with its process reads EOF / HUP at the client
+check "c-unixexiteof"      "OK"                 "$(timeout 10 /bin/test_unixexiteof 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+# termios2 (TCGETS2/TCSETS2): glibc 2.42's tcgetattr (Arch getty)
+check "c-termios2"         "OK"                 "$(timeout 10 /bin/test_termios2 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-iovsum"           "OK"                 "$(timeout 30 /bin/test_iovsum 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-errleak"          "OK"                 "$(timeout 120 /bin/test_errleak 2>&1 | tail -1)"
 check "c-wximage"          "OK"                 "$(timeout 30 /bin/test_wximage 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"

@@ -463,7 +463,8 @@ static int tty_termios_set(tty_t *t, const uint8_t *termios)
     uint64_t flags = spin_lock_irq(&t->lock);
     t->c_iflag = ((const uint32_t *)termios)[0];
     t->c_oflag = ((const uint32_t *)termios)[1];
-    t->c_cflag = ((const uint32_t *)termios)[2];
+    /* a VT has no line speed: its baud bits stay as they are (Linux: B38400) */
+    t->c_cflag = (((const uint32_t *)termios)[2] & ~TERMIOS_CBAUD) | (t->c_cflag & TERMIOS_CBAUD);
     t->c_lflag = ((const uint32_t *)termios)[3];
     t->c_line  = termios[16];
     memcpy(t->c_cc, termios + 17, NCCS);
@@ -471,30 +472,45 @@ static int tty_termios_set(tty_t *t, const uint8_t *termios)
     return 0;
 }
 
+/* TCGETS/TCSETS*, the old termio (TCGETA/TCSETA*) and termios2
+ * (TCGETS2/TCSETS*2): 1 when cmd is one of them, its result in *ret */
+static int tty_termios_ioctl(tty_t *t, uint32_t cmd, uint64_t arg, int *ret)
+{
+    uint8_t termios[TERMIOS2_K_SIZE];
+    memset(termios, 0, sizeof(termios));
+    ((uint32_t *)termios)[0] = t->c_iflag;
+    ((uint32_t *)termios)[1] = t->c_oflag;
+    ((uint32_t *)termios)[2] = t->c_cflag;
+    ((uint32_t *)termios)[3] = t->c_lflag;
+    termios[16] = t->c_line;
+    memcpy(termios + 17, t->c_cc, NCCS);
+    /* termios2's speeds: a VT has no line speed, so they are its CBAUD's and a
+     * new one is not taken (tty_termios_set), as Linux's VTs keep B38400 */
+    uint32_t sp = termios_cbaud_speed(t->c_cflag), sp2[2] = { sp, sp };
+    memcpy(termios + TERMIOS_K_SIZE, sp2, sizeof sp2);
+    switch (cmd) {
+    case TCGETS:  *ret = termios_to_user((void *)(uintptr_t)arg, termios, 0); return 1;
+    case TCGETS2: *ret = termios_to_user((void *)(uintptr_t)arg, termios, 1); return 1;   /* glibc 2.42's tcgetattr */
+    case TCGETA:  *ret = termio_to_user((void *)(uintptr_t)arg, termios); return 1;      /* struct termio (LTP ioctl01) */
+    case TCSETA: case TCSETAW: case TCSETAF:
+        *ret = termio_from_user(termios, (const void *)(uintptr_t)arg) ? -EFAULT : tty_termios_set(t, termios);
+        return 1;
+    case TCSETS: case TCSETSW: case TCSETSF:
+        *ret = termios_from_user(termios, (const void *)(uintptr_t)arg, 0) ? -EFAULT : tty_termios_set(t, termios);
+        return 1;
+    case TCSETS2: case TCSETSW2: case TCSETSF2:
+        *ret = termios_from_user(termios, (const void *)(uintptr_t)arg, 1) ? -EFAULT : tty_termios_set(t, termios);
+        return 1;
+    }
+    return 0;
+}
+
 static int tty_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
 {
     tty_t *t = file_tty(f);
 
-    /* TCGETA/TCSETA*: the old struct termio, through the termios (LTP ioctl01: ENOTTY) */
-    if (cmd == TCGETS || cmd == TCGETA || cmd == TCSETA || cmd == TCSETAW || cmd == TCSETAF) {
-        uint8_t termios[TERMIOS_K_SIZE];
-        memset(termios, 0, sizeof(termios));
-        ((uint32_t *)termios)[0] = t->c_iflag;
-        ((uint32_t *)termios)[1] = t->c_oflag;
-        ((uint32_t *)termios)[2] = t->c_cflag;
-        ((uint32_t *)termios)[3] = t->c_lflag;
-        termios[16] = t->c_line;
-        memcpy(termios + 17, t->c_cc, NCCS);
-        if (cmd == TCGETS) return termios_to_user((void *)(uintptr_t)arg, termios, 0);
-        if (cmd == TCGETA) return termio_to_user((void *)(uintptr_t)arg, termios);   /* struct termio */
-        if (termio_from_user(termios, (const void *)(uintptr_t)arg)) return -EFAULT;
-        return tty_termios_set(t, termios);
-    }
-    if (cmd == TCSETS || cmd == TCSETSW || cmd == TCSETSF) {
-        uint8_t termios[TERMIOS_K_SIZE];
-        if (termios_from_user(termios, (const void *)(uintptr_t)arg, 0)) return -EFAULT;
-        return tty_termios_set(t, termios);
-    }
+    int tr;
+    if (tty_termios_ioctl(t, cmd, arg, &tr)) return tr;
     int lr;
     if (tty_ldisc_ioctl(cmd, arg, &lr)) return lr;
     if (cmd == TIOCGWINSZ) {
