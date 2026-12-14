@@ -14,6 +14,7 @@
 #include <kernel/vfs.h>
 #include <kernel/mm/swap.h>
 #include <kernel/errno.h>
+#include <kernel/termios_abi.h>
 
 /*
  * Agent sessions: a process tree confined from its first instruction. The only
@@ -70,7 +71,7 @@ enum { GATE_DENY = 0, GATE_ALLOW, GATE_ARGS };
 #define A(name) [SYS_ARCH_##name] = GATE_ALLOW
 static const uint8_t gate[ARCH_SYSCALL_NR_MAX + 1] = {   /* indexed by the ABI's numbers */
 	A(READ), A(WRITE), A(READV), A(WRITEV), A(PREAD64), A(PWRITE64), A(CLOSE),
-	A(CLOSE_RANGE), A(LSEEK), A(IOCTL), A(DUP), A(DUP3), A(FCNTL), A(PIPE2), A(FLOCK),
+	A(CLOSE_RANGE), A(LSEEK), A(DUP), A(DUP3), A(FCNTL), A(PIPE2), A(FLOCK),
 	A(SENDFILE), A(SPLICE), A(COPY_FILE_RANGE), A(FSYNC), A(FDATASYNC), A(SYNC),
 	A(SYNC_FILE_RANGE), A(FALLOCATE), A(FTRUNCATE), A(FADVISE64),
 	A(EPOLL_CREATE1), A(EPOLL_CTL), A(EPOLL_PWAIT), A(PSELECT6), A(PPOLL),
@@ -118,6 +119,7 @@ static const uint8_t gate[ARCH_SYSCALL_NR_MAX + 1] = {   /* indexed by the ABI's
 
 	[SYS_ARCH_SOCKET]  = GATE_ARGS,
 	[SYS_ARCH_MKNODAT] = GATE_ARGS,
+	[SYS_ARCH_IOCTL]   = GATE_ARGS,   /* by command: ioctl_cmd_ok */
 	/* the calls only this arch's ABI still has (open, stat, fork...), as safe
 	 * here as their *at/generic forms above; mknod gated like mknodat */
 	ARCH_ASESS_LEGACY(A, GATE_ARGS)
@@ -133,9 +135,37 @@ static int mknod_mode_ok(mode_t mode)
 	return (mode & S_IFMT_) == 0 || S_ISREG(mode) || S_ISFIFO(mode);
 }
 
+/* The ioctls a session may send, by command (the register, so no race with a
+ * sibling thread): a terminal's settings and size, how much is queued,
+ * blocking and close-on-exec, and an interface's name, flags, address and
+ * index read back. Default deny as the gate itself: a session keeps the
+ * terminal it was started from (fds 0-2), and a command added to the tty layer
+ * later (TIOCSTI, TIOCLINUX paste, KD and VT ones) must not reach it. Numbers
+ * are the generic ones, after the ABI's own are mapped (arch_ioctl_cmd). */
+static int ioctl_cmd_ok(uint32_t cmd)
+{
+	static const uint32_t ok[] = {
+		0x5401, 0x5402, 0x5403, 0x5404,       /* TCGETS, TCSETS, TCSETSW, TCSETSF */
+		TCGETS2, TCSETS2, TCSETSW2, TCSETSF2,
+		0x5409, 0x540A, 0x540B, 0x5425,       /* TCSBRK, TCXONC, TCFLSH, TCSBRKP */
+		0x5413, 0x5414,                       /* TIOCGWINSZ, TIOCSWINSZ */
+		0x540F, 0x5429,                       /* TIOCGPGRP, TIOCGSID */
+		0x5411, 0x541B,                       /* TIOCOUTQ (SIOCOUTQ), FIONREAD (SIOCINQ) */
+		0x5421, 0x5450, 0x5451,               /* FIONBIO, FIONCLEX, FIOCLEX */
+		0x8905, 0x8906, 0x8907,               /* SIOCATMARK, SIOCGSTAMP, SIOCGSTAMPNS */
+		0x8910, 0x8912, 0x8913, 0x8915,       /* SIOCGIFNAME, SIOCGIFCONF, SIOCGIFFLAGS, SIOCGIFADDR */
+		0x8921, 0x8927, 0x8933,               /* SIOCGIFMTU, SIOCGIFHWADDR, SIOCGIFINDEX */
+	};
+	for (unsigned i = 0; i < sizeof ok / sizeof ok[0]; i++)
+		if (cmd == ok[i]) return 1;
+	return 0;
+}
+
 static int gate_args(long nr, long a0, long a1, long a2)
 {
 	switch (nr) {
+	case SYS_ARCH_IOCTL:
+		return ioctl_cmd_ok(arch_ioctl_cmd((uint32_t)a1));
 	case SYS_ARCH_SOCKET:
 		/* netlink is always SOCK_RAW; its writes need CAP_NET_ADMIN */
 		return (a1 & 0xf) != SOCK_RAW_ || a0 == AF_NETLINK_;
