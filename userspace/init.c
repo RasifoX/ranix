@@ -176,7 +176,7 @@ int main(void)
         /* only what this image has: a demo built without the Arch tree has no pacman */
         char hello[640];
         int n = snprintf(hello, sizeof hello,
-            "\nRanix: a shell on the kernel itself, no Linux underneath.\n"
+            "\nRanix try image: a shell on the Ranix kernel.\n"
             "  Try: uname -a | cat /proc/cpuinfo | python3 | strace ls | apk.static --version%s%s\n"
             "%s%s%s"
             "  Leave: poweroff (or reboot)\n\n",
