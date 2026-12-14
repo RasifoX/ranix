@@ -13,6 +13,10 @@
  *   - a KERN_ERR line is logged (an error is never hidden),
  *   - "log" is written to /proc/sys/kernel/ranix_splash,
  *   - the boot or the shutdown stalls: nothing new for STALL_S seconds.
+ * The text console also comes back, as it is, the moment a program waits for
+ * a key on a VT (a getty's login prompt, a shell, a password question):
+ * distributions that never write "done" (Debian, Arch, Alpine) still show
+ * their prompt.
  * No boot screen with fjord.rescue (a shell on the console at once); a panic
  * turns it off for good. The reveal puts what programs last wrote to the
  * console (a prompt, an fsck question) back under the log.
@@ -319,6 +323,19 @@ void splash_display_back(void)
 	} else if (state == SPL_LOG && replay_pending) {
 		replay_pending = 0;
 		replay_log();
+	}
+	spin_unlock_irq(&splash_lock, f);
+}
+
+/* tty_core: a program reads (or polls) a VT, waiting for the user: a prompt
+ * is up and the boot screen must not sit over it */
+void splash_console_read(void)
+{
+	if (state != SPL_BOOT) return;
+	uint64_t f = spin_lock_irq(&splash_lock);
+	if (state == SPL_BOOT) {
+		state = SPL_OFF;             /* the text console, as it is, like "done" with no desktop */
+		fb_tty_set_cover(0);
 	}
 	spin_unlock_irq(&splash_lock, f);
 }

@@ -5,6 +5,7 @@
 #include <kernel/termios_abi.h>
 #include <kernel/tty/tty_core.h>
 #include <kernel/tty/fb_tty.h>
+#include <kernel/tty/splash.h>
 #include <kernel/kprintf.h>
 #include <drivers/serial/uart.h>
 #include <kernel/fs/devfs.h>
@@ -330,6 +331,7 @@ static ssize_t tty_read(vfs_file_t *f, void *buf, size_t len)
     tty_t *t = file_tty(f);
     char *b = buf;
     size_t copied = 0;
+    if (t->vt) splash_console_read();   /* a prompt is up: the boot screen goes */
 
     for (;;) {
         int jc = tty_jobctl_check(t, &tty_fops, t->fg_pgrp, SIGTTIN);
@@ -439,6 +441,7 @@ static int tty_poll(vfs_file_t *f)
 {
     tty_poll_uart();
     tty_t *t = file_tty(f);
+    if (t->vt) splash_console_read();
     return (t->in_head != t->in_tail) ? 1 : 0;
 }
 
