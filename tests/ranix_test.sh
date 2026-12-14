@@ -1446,6 +1446,8 @@ check "c-binddotdot" "OK" "$(echo "$BD" | tail -1)"
 check "asess-bind"    "OK" "$(timeout 20 /bin/test_asess_bind 2>&1 | tail -1)"
 # ioctl in a session: allowlist by command; TIOCSTI/TIOCLINUX/KD*/unknown are EPERM
 check "asess-ioctl"   "OK" "$(timeout 20 /bin/test_asess_ioctl 2>&1 | tail -1)"
+# asess: a memory limit past a long is no limit of its own, not none; an over-long root path is ENAMETOOLONG
+check "asess-limits"  "OK" "$(timeout 20 /bin/test_asess_limits 2>&1 | tail -1)"
 check "c-roeexist"    "OK" "$(/bin/test_roeexist 2>&1 | tail -1)"
 check "c-mempolicy"   "OK" "$(/bin/test_mempolicy 2>&1 | tail -1)"
 check "c-onstack"     "OK" "$(/bin/test_onstack 2>&1 | tail -1)"

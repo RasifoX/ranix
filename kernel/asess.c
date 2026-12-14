@@ -558,7 +558,10 @@ static int budget_build(asess_t *s, const struct asess_attr *a)
 	long mem = ram / 2 < ram - gib ? ram / 2 : ram - gib;
 	if (mem < floor) mem = floor < ram / 2 ? floor : ram / 2;
 	if (mem <= 0) return -ENOMEM;
-	if (a->mem_max) mem = (long)a->mem_max;
+	/* a limit past what a long holds (2^63 on 64-bit, 2 GiB on 32-bit) means "no
+	 * limit of its own", as a huge memory.max does on Linux: the largest long,
+	 * never a negative or zero one (cg_over reads a negative limit as none) */
+	if (a->mem_max) mem = a->mem_max > (unsigned long long)((~0UL) >> 1) ? (long)((~0UL) >> 1) : (long)a->mem_max;
 	long reserve = gib < ram / 4 ? gib : ram / 4;
 
 	char name[24];
@@ -593,8 +596,12 @@ static char *path_in(uint64_t upath, long *err)
 	*err = -12;
 	if (!path) return NULL;
 	*err = -14;
-	if (strncpy_from_user(path, (const char *)(uintptr_t)upath, PATH_MAX) < 0) { kfree(path); return NULL; }
-	path[PATH_MAX - 1] = '\0';
+	long n = strncpy_from_user(path, (const char *)(uintptr_t)upath, PATH_MAX);
+	if (n < 0) { kfree(path); return NULL; }
+	/* no NUL within PATH_MAX: refused, as Linux's getname does, never cut short
+	 * into a different directory */
+	*err = -ENAMETOOLONG;
+	if (n >= PATH_MAX) { kfree(path); return NULL; }
 	*err = -22;
 	if (path[0] != '/') { kfree(path); return NULL; }
 	return path;
