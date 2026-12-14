@@ -240,7 +240,9 @@ static spinlock_t grave_lock = SPINLOCK_INIT;
  * dentry its f->path starts from (held too), the root it was opened under. */
 #define WALK_MNT_MAX 16
 #define WALK_VSTACK  16   /* volatile directories a walk keeps above it */
-typedef struct { vfs_dentry_t *root, *mp; } walk_mnt_t;
+/* id: the mount's mnt_id. ctx: a bind of a tree into another place (not onto
+ * itself): mounts made through it belong to it (vfs_mount_t.under_id). */
+typedef struct { vfs_dentry_t *root, *mp; uint32_t id; int ctx; } walk_mnt_t;
 typedef struct { int n; vfs_dentry_t *start; walk_mnt_t mnt[WALK_MNT_MAX]; } walk_mnts_t;
 struct vfs_dirpos {
 	vfs_dentry_t *d;         /* NULL: not cached, see start */
@@ -1660,6 +1662,8 @@ typedef struct {
 	vfs_dentry_t *start;       /* where rp starts: that top, or proc_root */
 	int           fd_end;      /* ended on an fd link's open file: its mount's flags are fd_mflags */
 	unsigned long fd_mflags;
+	uint32_t      base[4];     /* mnt_ids of the mounts on the walk's root, which mnt[] does not keep */
+	int           nbase;
 } walk_t;
 
 /* Keep dir, the volatile directory the walk is leaving downwards */
@@ -1694,6 +1698,54 @@ static void walk_vstack_free(walk_t *w)
 	while (w->nv) vfs_inode_free(w->vstack[--w->nv]);
 }
 
+/* A mount made through a bind (under_id) is seen only by walks that came in
+ * through that bind: dentries are shared between a tree and its binds, and
+ * Linux keys a mount by (parent mount, dentry). systemd mounts a private tmpfs
+ * on <bind of />/run/credentials and must still reach /run/credentials. */
+static int walk_sees(const walk_t *w, const vfs_mount_t *m)
+{
+	if (!m->under_id) return 1;
+	for (int i = 0; i < w->nmnt; i++)
+		if (w->mnt[i].id == m->under_id) return 1;
+	for (int i = 0; i < w->nbase; i++)
+		if (w->base[i] == m->under_id) return 1;
+	return 0;
+}
+
+/* The newest mount on d this walk sees. Caller holds vfs_lock. */
+static vfs_mount_t *walk_mount_on(const walk_t *w, mnt_namespace_t *ns, vfs_dentry_t *d)
+{
+	for (vfs_mount_t *m = ns->mounts; m; m = m->next)
+		if (m->mountpoint == d && walk_sees(w, m)) return m;
+	return NULL;
+}
+
+/* A root chrooted into at a bind's root (systemd moves its copy of "/" onto "/"
+ * and chroots into it) stands inside that bind: what was mounted through it is
+ * seen from there. Caller holds vfs_lock. */
+static void walk_root_binds(walk_t *w)
+{
+	if (w->proc_root == root_dentry) return;
+	for (vfs_mount_t *m = current_mnt_ns()->mounts; m; m = m->next)
+		if (m->pin_root && m->mountpoint && m->root == w->proc_root &&
+		    w->nbase < (int)(sizeof w->base / sizeof w->base[0]))
+			w->base[w->nbase++] = m->mnt_id;
+}
+
+/* follow_mounts for the walk's start (its root, or the held top), noting the
+ * mounts it passes in base. Caller holds vfs_lock. */
+static vfs_dentry_t *walk_follow_base(walk_t *w, vfs_dentry_t *d)
+{
+	mnt_namespace_t *ns = current_mnt_ns();
+	vfs_mount_t *m;
+	for (int guard = 0; guard < 64 && (m = walk_mount_on(w, ns, d)); guard++) {
+		if (w->nbase < (int)(sizeof w->base / sizeof w->base[0])) w->base[w->nbase++] = m->mnt_id;
+		if (m->root == d) break;
+		d = m->root;
+	}
+	return d;
+}
+
 /* Step from d into whatever is mounted on it, as follow_mounts does, and note
  * each mount entered. Deeper than the stack, the oldest entry goes: a mount's
  * root still leads out through its ->parent, only a bind so far down would be
@@ -1702,13 +1754,15 @@ static vfs_dentry_t *walk_enter_mounts(walk_t *w, vfs_dentry_t *d)
 {
 	mnt_namespace_t *ns = current_mnt_ns();
 	vfs_mount_t *m;
-	for (int guard = 0; guard < 64 && (m = mount_on(ns, d)); guard++) {
+	for (int guard = 0; guard < 64 && (m = walk_mount_on(w, ns, d)); guard++) {
 		if (w->nmnt == WALK_MNT_MAX) {
 			memmove(&w->mnt[0], &w->mnt[1], sizeof(w->mnt[0]) * (WALK_MNT_MAX - 1));
 			w->nmnt--;
 		}
 		w->mnt[w->nmnt].root = m->root;
 		w->mnt[w->nmnt].mp   = d;
+		w->mnt[w->nmnt].id   = m->mnt_id;
+		w->mnt[w->nmnt].ctx  = m->pin_root && m->root != d;
 		w->nmnt++;
 		/* a use of the mount clears its MNT_EXPIRE mark, as Linux mntput;
 		 * umount's own lookup does not (mntput_no_expire) */
@@ -2055,10 +2109,13 @@ static int walk_init(walk_t *w, const char *path, char *rp, char **workp)
 
 	/* a mount's root has ->parent set to outside the mount, so a process root that
 	 * is a mountpoint is left through this dentry, not through proc_root */
-	w->root_top = follow_mounts(w->proc_root);
+	w->nbase = 0;
+	w->nmnt = 0;
+	walk_root_binds(w);
+	w->root_top = walk_follow_base(w, w->proc_root);
 	vfs_dentry_t *top = walk_top_for(_cur, path);
 	w->outside = top != NULL;
-	w->d = top ? follow_mounts(top) : w->root_top;
+	w->d = top ? walk_follow_base(w, top) : w->root_top;
 	w->start = top ? top : w->proc_root;
 	w->d_is_volatile = 0;
 	w->prev_volatile = NULL;
@@ -2363,7 +2420,9 @@ int vfs_fstype_count(void)
 
 /* ── mount namespaces ──────────────────────────────────────── */
 
-mnt_namespace_t init_mnt_ns = { .refcount = 1, .inum = 0xF0000004UL, .mounts = NULL };
+/* MNT_NS_INIT_INO (Linux 6.18 nsfs.h): systemd 262 tells the initial mount
+ * namespace by it, and machine-id-commit's switch back failed with EUCLEAN */
+mnt_namespace_t init_mnt_ns = { .refcount = 1, .inum = 0xEFFFFFF8UL, .mounts = NULL };
 
 /* every table, for umount_one: a dentry's pins come from all of them. Caller
  * holds vfs_lock. */
@@ -2552,6 +2611,7 @@ static vfs_mount_t *mount_alloc(const char *path, const char *fstype, void *data
 	mnt->files      = 0;
 	mnt->gone       = 0;
 	mnt->mnt_id     = __atomic_add_fetch(&mnt_id_next, 1, __ATOMIC_SEQ_CST);
+	mnt->under_id   = 0;
 	/* a disk's filesystem goes by the disk's number, as on Linux (st_dev 8:3),
 	 * which lsblk and findmnt match the mount table against; a second mount
 	 * of it shares it, the filesystem's fill may say so too (ext2) */
@@ -2569,6 +2629,22 @@ static vfs_mount_t *mount_alloc(const char *path, const char *fstype, void *data
 		block_get(data);
 	}
 	return mnt;
+}
+
+/* path's dentry, as vfs_dentry_resolve, and in *ctx the innermost bind the walk
+ * came in through (its mnt_id, 0 if none): a mount made there is that bind's
+ * (vfs_mount_t.under_id) */
+static vfs_dentry_t *resolve_ctx(const char *path, uint32_t *ctx)
+{
+	walk_mnts_t *ms = kmalloc(sizeof(*ms));
+	*ctx = 0;
+	if (!ms) return NULL;
+	ms->n = 0;
+	vfs_dentry_t *d = resolve_walk_ms(path, NULL, NULL, ms);
+	for (int i = d ? ms->n - 1 : -1; i >= 0; i--)
+		if (ms->mnt[i].ctx) { *ctx = ms->mnt[i].id; break; }
+	kfree(ms);
+	return d;
 }
 
 int vfs_mount_flags(const char *path, const char *fstype, void *data, unsigned long flags)
@@ -2589,8 +2665,10 @@ int vfs_mount_src(const char *path, const char *fstype, void *data, unsigned lon
 		root_dentry = mnt->root;
 	} else {
 		spin_unlock_irq(&vfs_lock, f);
-		vfs_dentry_t *mp = vfs_dentry_resolve(path);
+		uint32_t ctx;
+		vfs_dentry_t *mp = resolve_ctx(path, &ctx);
 		f = spin_lock_irq(&vfs_lock);
+		mnt->under_id = ctx;
 		if (!mp || vfs_dentry_is_volatile(mp)) {
 			spin_unlock_irq(&vfs_lock, f);
 			mount_free(mnt);
@@ -2696,6 +2774,7 @@ int vfs_bind(mnt_namespace_t *ns, vfs_dentry_t *mp, vfs_dentry_t *dir, const cha
 	m->flags  = flags;
 	int l = 0;
 	while (path[l] && l < 255) { m->mnt_path[l] = path[l]; l++; }
+	if (mp && ns == current_mnt_ns() && path[0] == '/') resolve_ctx(path, &m->under_id);
 	mount_hold_tree(m, dir);
 	uint64_t f = spin_lock_irq(&vfs_lock);
 	if (mp) {
@@ -2717,7 +2796,8 @@ int vfs_bind(mnt_namespace_t *ns, vfs_dentry_t *mp, vfs_dentry_t *dir, const cha
 int vfs_move_mount(const char *src, const char *target)
 {
 	vfs_dentry_t *root = vfs_dentry_resolve(src);
-	vfs_dentry_t *mp = vfs_dentry_resolve(target);
+	uint32_t ctx;
+	vfs_dentry_t *mp = resolve_ctx(target, &ctx);
 	if (!root || !mp || !mp->inode) return -ENOENT;
 	if (!S_ISDIR(mp->inode->mode)) return -ENOTDIR;
 	mnt_namespace_t *ns = current_mnt_ns();
@@ -2750,6 +2830,7 @@ int vfs_move_mount(const char *src, const char *target)
 	m->orig_inode = mp->inode;
 	mp->pins++;
 	m->path_root = my_root();
+	m->under_id = ctx == m->mnt_id ? 0 : ctx;
 	if (prev) {   /* on top of whatever is mounted there already: first in the table */
 		prev->next = m->next;
 		m->next = ns->mounts;
@@ -2878,7 +2959,8 @@ int vfs_mount_fd(vfs_mount_t *m, int cloexec)
  * into the caller's table, as mount(2) would have put it. */
 int vfs_mount_attach(vfs_mount_t *m, const char *target)
 {
-	vfs_dentry_t *mp = vfs_dentry_resolve(target);
+	uint32_t ctx;
+	vfs_dentry_t *mp = resolve_ctx(target, &ctx);
 	if (!mp || !mp->inode) return -ENOENT;
 	if (vfs_dentry_is_volatile(mp)) return -EINVAL;
 	if (S_ISDIR(m->root->inode->mode) != S_ISDIR(mp->inode->mode)) return -ENOTDIR;
@@ -2886,6 +2968,7 @@ int vfs_mount_attach(vfs_mount_t *m, const char *target)
 	uint64_t f = spin_lock_irq(&vfs_lock);
 	if (!m->detached) { spin_unlock_irq(&vfs_lock, f); return -EINVAL; }   /* attached already */
 	detached_unlink(m);
+	m->under_id = ctx;
 	m->mountpoint = mp;
 	m->orig_inode = mp->inode;
 	mp->pins++;

@@ -1353,7 +1353,8 @@ static long sys_socket(int domain, int type, int proto)
     if (type != SOCK_DGRAM && type != SOCK_STREAM && type != SOCK_RAW) return -EINVAL;
     if (domain == AF_NETLINK) {
         if (type == SOCK_STREAM) return -ESOCKTNOSUPPORT;
-        if (proto != NETLINK_ROUTE && proto != NETLINK_KOBJECT_UEVENT) return -EPROTONOSUPPORT;
+        if (proto != NETLINK_ROUTE && proto != NETLINK_KOBJECT_UEVENT && proto != 16 /* NETLINK_GENERIC */)
+            return -EPROTONOSUPPORT;
     }
     if (domain == AF_UNIX && type == SOCK_RAW) return -ESOCKTNOSUPPORT;
     /* the protocol must be one this type carries, checked before any permission,
@@ -1621,11 +1622,9 @@ static long connect_unix(socket_t *s, const void *uaddr, uint32_t addrlen)
     else                  ls->accept_tail->accept_head = peer;
     ls->accept_tail = peer;
     peer->accept_head = NULL;
-    process_t *w = ls->accept_waiter;
-    ls->accept_waiter = NULL;
     spin_unlock_irq(&ls->recv_lock, f);
     spin_unlock_irq(&unix_reg_lock, rf);
-    if (w) task_wake(w);
+    wake_up(&ls->accept_wq);
     return 0;
 }
 
@@ -3116,6 +3115,7 @@ static long sys_getpeername(int fd, void *uaddr, uint32_t *addrlen)
 #define SO_PROTOCOL    38
 #define SO_DOMAIN      39
 #define SO_BINDTODEVICE 25
+#define SO_BINDTOIFINDEX 62
 #define SO_IPPROTO_TCP  6
 #define SO_TCP_NODELAY  1
 #define SO_TCP_INFO    11
@@ -3242,26 +3242,45 @@ static int sockopt_known(socket_t *s, int lv, int opt)
 	return 0;
 }
 
-/* SO_BINDTODEVICE: the socket sends only through the named device, choosing
- * among that device's routes (`ping -I wlan0`); "" unbinds. Root only
- * (CAP_NET_RAW): it steers traffic past the routing table. Linux since 5.7 lets
- * anyone bind a socket once; Ranix keeps it closed, as Linux did before.
- * Received packets are not filtered by device. */
+/* SO_BINDTODEVICE / SO_BINDTOIFINDEX: the socket sends only through that
+ * device, choosing among the device's routes (`ping -I wlan0`); "" or 0
+ * unbinds. As Linux since 5.7: anyone may bind a socket that is not bound yet
+ * (it only narrows its own sending; systemd-resolved binds its stub to lo as
+ * an unprivileged user), changing a binding takes CAP_NET_RAW. Received
+ * packets are not filtered by device. */
+static long sock_bind_dev(socket_t *s, netdev_t *d)
+{
+	if (s->bound_dev && !net_cap_ok(CAP_NET_RAW)) return -EPERM;   /* over this network namespace */
+	s->bound_dev = d;
+	if (d) s->dev = d;
+	return 0;
+}
+
+static long sock_bind_to_index(socket_t *s, const void *val, uint32_t len)
+{
+	int idx = 0;
+	if (len < sizeof(int)) return -EINVAL;
+	if (copy_from_user(&idx, val, sizeof(int)) != 0) return -EFAULT;
+	if (idx < 0) return -EINVAL;
+	if (!idx) return sock_bind_dev(s, NULL);
+	netdev_t *d;
+	for (int i = 0; (d = net_dev(i)); i++)
+		if (net_ifindex(d) == idx) return sock_bind_dev(s, d);
+	return -ENODEV;
+}
+
 static long sock_bind_to_device(socket_t *s, const void *val, uint32_t len)
 {
-	if (!net_cap_ok(CAP_NET_RAW)) return -EPERM;   /* over this network namespace */
 	char name[IFNAMSIZ];
 	memset(name, 0, sizeof(name));
 	if (len > IFNAMSIZ - 1) len = IFNAMSIZ - 1;
 	if (len && copy_from_user(name, val, len) != 0) return -EFAULT;
-	if (!name[0]) { s->bound_dev = NULL; return 0; }
+	if (!name[0]) return sock_bind_dev(s, NULL);
 	netdev_t *d;
 	for (int i = 0; (d = net_dev(i)); i++)
 		if (strcmp(d->name, name) == 0) break;
 	if (!d) return -ENODEV;
-	s->bound_dev = d;
-	s->dev = d;
-	return 0;
+	return sock_bind_dev(s, d);
 }
 
 /* SOL_NETLINK options take an int; those netlink.c does not handle are
@@ -3290,8 +3309,8 @@ static long sys_setsockopt(int fd, int lv, int opt, const void *val, uint32_t le
 	}
 
 	/* a device name, not an int: before the level and int checks below */
-	if (lv == SO_SOL_SOCKET && opt == SO_BINDTODEVICE)
-		return sock_bind_to_device(s, val, len);
+	if (lv == SO_SOL_SOCKET && (opt == SO_BINDTODEVICE || opt == SO_BINDTOIFINDEX))
+		return opt == SO_BINDTODEVICE ? sock_bind_to_device(s, val, len) : sock_bind_to_index(s, val, len);
 
 	/* classic BPF socket filters: packet sockets run them (kernel/net/packet.c) */
 	if (lv == SO_SOL_SOCKET && (opt == 26 || opt == 27 || opt == 44))
@@ -3616,19 +3635,15 @@ static long sys_accept4(int fd, void *ua, uint32_t *al, int fl)
     if (ls->tcp_state != TCP_LISTEN) return -EINVAL;
     int nonblock = (lf->flags & O_NONBLOCK) ? 1 : 0;
 
-    /* wait for a completed connection — tcp_input enqueues it then wakes
-     * accept_waiter under recv_lock, so this register + re-check is atomic. */
+    /* wait for a completed connection: the enqueue (tcp_input, unix connect)
+     * happens under recv_lock and wakes accept_wq after, and sleep_on_locked
+     * joins the queue before dropping recv_lock, so no wakeup is lost. Every
+     * waiter wakes; the ones that find the queue empty again sleep again. */
     uint64_t af = spin_lock_irq(&ls->recv_lock);
     while (!ls->accept_head) {
         if (nonblock) { spin_unlock_irq(&ls->recv_lock, af); return -EAGAIN; }
-        ls->accept_waiter = task_current();
-        task_sleep_unlock(&ls->recv_lock, af);
-        if (task_has_actionable_signal()) {
-            af = spin_lock_irq(&ls->recv_lock);
-            ls->accept_waiter = NULL;
-            spin_unlock_irq(&ls->recv_lock, af);
-            return -EINTR;
-        }
+        sleep_on_locked(&ls->accept_wq, &ls->recv_lock, af);
+        if (task_has_actionable_signal()) return -EINTR;
         af = spin_lock_irq(&ls->recv_lock);
     }
     /* dequeue under the lock — the net RX thread enqueues under it concurrently */

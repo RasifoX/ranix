@@ -120,7 +120,7 @@ static int lo_tx(netdev_t *dev, skb_t *skb);   /* defined below */
 /* ── network namespaces ──────────────────────────────────── */
 
 unix_bind_t init_unix_reg[UNIX_REG_FIRST];   /* init_net_ns's first table, never freed */
-net_namespace_t init_net_ns = { .refcount = 1, .inum = 0xF0000007UL,
+net_namespace_t init_net_ns = { .refcount = 1, .inum = 0xEFFFFFF9UL,   /* NET_NS_INIT_INO (Linux 6.18) */
                                 .unix_reg = init_unix_reg, .unix_reg_cap = UNIX_REG_FIRST };
 static spinlock_t netns_lock = SPINLOCK_INIT;
 

@@ -11,7 +11,7 @@
 #include <kernel/capabilities.h>
 
 /* The initial namespaces carry Linux's fixed inode numbers (proc_ns.h:
- * PROC_IPC_INIT_INO 0xEFFFFFFF down to PROC_TIME_INIT_INO 0xEFFFFFFA): systemd
+ * PROC_IPC_INIT_INO 0xEFFFFFFF down to MNT_NS_INIT_INO 0xEFFFFFF8): systemd
  * and others tell "not in a container" by /proc/self/ns/pid being
  * 0xEFFFFFFC. With Ranix's own numbers systemd took every boot for a container
  * ("Running in a pid namespace") and started console-getty beside getty@tty1. */

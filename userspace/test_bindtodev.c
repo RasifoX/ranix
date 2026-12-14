@@ -18,6 +18,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#ifndef SO_BINDTOIFINDEX
+#define SO_BINDTOIFINDEX 62
+#endif
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -100,11 +103,22 @@ static int t_set_get(void)
 	return 0;
 }
 
+/* as Linux since 5.7: a user may bind a socket that is not bound yet, by name
+ * or by index (systemd-resolved binds its stub to lo); changing it is EPERM */
 static int t_nonroot(void)
 {
 	if (setuid(1000) != 0) return 1;
 	int s = socket(AF_INET, SOCK_DGRAM, 0);
-	if (bind_dev(s, "eth1") != -EPERM) return 2;
+	if (bind_dev(s, "eth1") != 0) return 2;
+	if (bind_dev(s, "eth0") != -EPERM) return 3;
+	int t = socket(AF_INET, SOCK_DGRAM, 0);
+	int idx = (int)if_nametoindex("lo");
+	if (setsockopt(t, SOL_SOCKET, SO_BINDTOIFINDEX, &idx, sizeof idx)) return 4;
+	char name[IFNAMSIZ] = "";
+	socklen_t l = sizeof name;
+	if (getsockopt(t, SOL_SOCKET, SO_BINDTODEVICE, name, &l) || strcmp(name, "lo")) return 5;
+	idx = 0;
+	if (setsockopt(t, SOL_SOCKET, SO_BINDTOIFINDEX, &idx, sizeof idx) != -1 || errno != EPERM) return 6;
 	return 0;
 }
 

@@ -116,6 +116,9 @@ static long sys_fstatfs(int fd, unsigned long want, void *buf)
 	if (f->inode) {
 		vfs_statfs_t vs;
 		if (vfs_statfs_inode(f->inode, &vs) == 0) apply_fs_statfs(&st, &vs);
+		/* a namespace file is nsfs's, as Linux (systemd 262's machine-id-commit
+		 * checks the namespace fd it returns to and failed with EUCLEAN) */
+		if (f->inode->nsfs) st.f_type = 0x6e736673;   /* NSFS_MAGIC */
 	}
 	st.f_flags = statfs_flags(f->mnt_flags);
 	fput(f);
@@ -339,7 +342,12 @@ static int xattr_permission(vfs_inode_t *in, const char *name, int wr)
 	}
 	if (!strncmp(name, "trusted.", 8))
 		return !cp || capable_task(cp, CAP_SYS_ADMIN) ? 0 : wr ? -EPERM : -ENODATA;
-	if (!S_ISREG(in->mode) && !S_ISDIR(in->mode)) return wr ? -EPERM : -ENODATA;
+	/* user.*: files, directories and, since Linux 7.1, sockets (a varlink
+	 * service marks its socket file; systemd 262's userdb clients read
+	 * user.userdb.* there to skip services that cannot know a name, and
+	 * without them every early-boot lookup waited out its timeout on a
+	 * service not started yet). FIFOs, devices and symlinks stay closed. */
+	if (!S_ISREG(in->mode) && !S_ISDIR(in->mode) && !S_ISSOCK(in->mode)) return wr ? -EPERM : -ENODATA;
 	if (wr && S_ISDIR(in->mode) && (in->mode & S_ISVTX) && !fs_owner_or_capable(in->uid, in->gid))
 		return -EPERM;
 	return vfs_may_open(in, wr ? O_WRONLY : O_RDONLY);

@@ -138,7 +138,8 @@ typedef struct socket {
     int         backlog;
     struct socket *accept_head; /* completed connections (ESTABLISHED) */
     struct socket *accept_tail;
-    process_t  *accept_waiter;  /* blocking accept() */
+    wait_queue_t accept_wq;     /* blocking accept()s: every one is woken (several processes
+                                 * may wait on one listener, systemd's userdb workers do) */
 
     /* TCP send window: queue of unacked segments (sliding window + retransmit) */
     struct tcp_seg *unacked_head;

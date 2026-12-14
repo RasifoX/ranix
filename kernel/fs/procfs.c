@@ -2854,6 +2854,7 @@ static const char *ns_kinds[] = { "uts", "ipc", "time", "mnt", "pid", "user", "n
 #define NS_KINDS_N ((int)(sizeof(ns_kinds) / sizeof(ns_kinds[0])))
 
 typedef struct { int pid; int kind; } procfs_nslink_priv_t;
+static int procfs_ns_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg);   /* nsfs ioctls, below */
 
 /* Identity of pid's namespace of this kind (pid 0 = caller); 0 if gone. */
 static unsigned long nslink_inum(int pid, int kind, const char **prefix_out)
@@ -2949,6 +2950,7 @@ static int procfs_utsns_close(vfs_file_t *f)
 }
 
 static vfs_fops_t procfs_utsns_fops = {
+	.ioctl = procfs_ns_ioctl,
 	.open  = procfs_utsns_open,
 	.close = procfs_utsns_close,
 };
@@ -2972,6 +2974,7 @@ static int procfs_ipcns_close(vfs_file_t *f)
 }
 
 static vfs_fops_t procfs_ipcns_fops = {
+	.ioctl = procfs_ns_ioctl,
 	.open  = procfs_ipcns_open,
 	.close = procfs_ipcns_close,
 };
@@ -2997,6 +3000,7 @@ static int procfs_timens_close(vfs_file_t *f)
 }
 
 static vfs_fops_t procfs_timens_fops = {
+	.ioctl = procfs_ns_ioctl,
 	.open  = procfs_timens_open,
 	.close = procfs_timens_close,
 };
@@ -3012,6 +3016,34 @@ static int procfs_mntns_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 	return 0;
 }
 
+/* The nsfs ioctls on a /proc/<pid>/ns/<kind> file, as Linux's nsfs:
+ * NS_GET_NSTYPE gives the CLONE_NEW* flag of its kind; NS_GET_ID (6.18) and
+ * NS_GET_MNTNS_ID (mount namespaces only) a 64-bit id, the initial
+ * namespaces' fixed ones (nsfs.h: IPC 1 ... MNT 8), others their inode
+ * number. systemd 262 asks NS_GET_NSTYPE of the namespace fd it switches
+ * back to; ENOTTY failed machine-id-commit on Arch. Anything else ENOTTY. */
+#define NS_GET_NSTYPE    0xb703u
+#define NS_GET_MNTNS_ID  0x8008b705u
+#define NS_GET_ID        0x8008b70du
+static int procfs_ns_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
+{
+	procfs_nslink_priv_t *pp = f && f->inode ? f->inode->priv : NULL;
+	if (!pp) return -ENOTTY;
+	static const uint32_t type[] = {
+		[NS_UTS] = 0x04000000, [NS_IPC] = 0x08000000, [NS_TIME] = 0x00000080, [NS_MNT] = 0x00020000,
+		[NS_PID] = 0x20000000, [NS_USER] = 0x10000000, [NS_NET] = 0x40000000, [NS_CGROUP] = 0x02000000,
+		[NS_TIME_CHILDREN] = 0x00000080,
+	};
+	if (cmd == NS_GET_NSTYPE) return (int)type[pp->kind];
+	if (cmd == NS_GET_ID || cmd == NS_GET_MNTNS_ID) {
+		if (cmd == NS_GET_MNTNS_ID && pp->kind != NS_MNT) return -EINVAL;
+		uint64_t ino = f->inode->ino, id = ino;
+		if (ino >= 0xEFFFFFF8ull && ino <= 0xEFFFFFFFull) id = 0xF0000000ull - ino;   /* 0xEFFFFFFF -> 1 ... 0xEFFFFFF8 -> 8 */
+		return copy_to_user((void *)(uintptr_t)arg, &id, sizeof(id)) ? -EFAULT : 0;
+	}
+	return -ENOTTY;
+}
+
 static int procfs_mntns_close(vfs_file_t *f)
 {
 	mnt_ns_put((mnt_namespace_t *)f->priv);
@@ -3020,6 +3052,7 @@ static int procfs_mntns_close(vfs_file_t *f)
 }
 
 static vfs_fops_t procfs_mntns_fops = {
+	.ioctl = procfs_ns_ioctl,
 	.open  = procfs_mntns_open,
 	.close = procfs_mntns_close,
 };
@@ -3043,6 +3076,7 @@ static int procfs_pidns_close(vfs_file_t *f)
 }
 
 static vfs_fops_t procfs_pidns_fops = {
+	.ioctl = procfs_ns_ioctl,
 	.open  = procfs_pidns_open,
 	.close = procfs_pidns_close,
 };
@@ -3066,6 +3100,7 @@ static int procfs_userns_close(vfs_file_t *f)
 }
 
 static vfs_fops_t procfs_userns_fops = {
+	.ioctl = procfs_ns_ioctl,
 	.open  = procfs_userns_open,
 	.close = procfs_userns_close,
 };
@@ -3089,6 +3124,7 @@ static int procfs_netns_close(vfs_file_t *f)
 }
 
 static vfs_fops_t procfs_netns_fops = {
+	.ioctl = procfs_ns_ioctl,
 	.open  = procfs_netns_open,
 	.close = procfs_netns_close,
 };
@@ -3112,6 +3148,7 @@ static int procfs_cgroupns_close(vfs_file_t *f)
 }
 
 static vfs_fops_t procfs_cgroupns_fops = {
+	.ioctl = procfs_ns_ioctl,
 	.open  = procfs_cgroupns_open,
 	.close = procfs_cgroupns_close,
 };
@@ -3179,6 +3216,7 @@ static vfs_inode_t *procfs_nslink_inode(int pid, int kind)
 	in->nlink    = 1;
 	in->refcount = 1;
 	in->iops     = &procfs_nslink_iops;
+	in->nsfs     = 1;   /* systemd 262 checks fstatfs of a namespace fd for NSFS_MAGIC */
 	in->fops     = (kind == NS_IPC)  ? &procfs_ipcns_fops  :
 	               (kind == NS_TIME || kind == NS_TIME_CHILDREN) ? &procfs_timens_fops :
 	               (kind == NS_MNT)  ? &procfs_mntns_fops  :

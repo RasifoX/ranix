@@ -1113,10 +1113,8 @@ static int tcp_to_accept_queue(socket_t *s)
         if (!ls->accept_head) ls->accept_head = s;
         else                  ls->accept_tail->accept_head = s;
         ls->accept_tail = s;
-        process_t *aw = ls->accept_waiter;
-        ls->accept_waiter = NULL;
         spin_unlock_irq(&ls->recv_lock, af);
-        if (aw) task_wake(aw);
+        wake_up(&ls->accept_wq);
         sock_notify(ls);
     } else {                    /* the listener went away during the handshake */
         tcp_tx_seg(s, TCP_RST | TCP_ACK, s->snd_nxt, s->rcv_nxt, NULL, 0);

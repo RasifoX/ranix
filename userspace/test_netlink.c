@@ -514,8 +514,8 @@ static int t_unsupported(void)
 {
 	int fd = nl_open(SOCK_RAW);
 	unsigned seq;
-	if (ask(fd, RTM_GETNEIGH, NLM_F_DUMP, AF_UNSPEC, &seq)) return 1;
-	if (read_ack(fd, seq, 0) != -EOPNOTSUPP) return 2;
+	/* a dump of a table Linux keeps (neighbours, rules) ends in NLMSG_DONE even
+	 * when empty: test_genl. A single-address get has no meaning: */
 	if (ask(fd, RTM_GETADDR, 0, AF_INET, &seq)) return 3;
 	if (read_ack(fd, seq, 0) != -EOPNOTSUPP) return 4;
 	return 0;

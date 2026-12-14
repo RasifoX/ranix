@@ -407,6 +407,7 @@ typedef struct vfs_inode {
                              * one dentry and a mount can sit on it */
     uint32_t     cached;    /* 1: owned by dentry tree or pipe; 0: free when last fd closes */
     uint32_t     priv_static; /* 1: priv borrows static/caller-owned data — do not kfree it */
+    uint8_t      nsfs;        /* a namespace file (/proc/<pid>/ns/<kind>): nsfs on Linux, fstatfs says NSFS_MAGIC */
     uint32_t     seals;     /* memfd: F_SEAL_* (fcntl F_ADD_SEALS); 0 elsewhere */
     uint8_t      memfd;     /* made by memfd_create: sealable */
     uint32_t     vma_maps;  /* VMAs mapping this inode, in every space (vma_file_attach /
@@ -515,6 +516,10 @@ typedef struct vfs_mount {
     uint32_t           sdev;          /* st_dev of everything on it, SDEV_MKDEV form: its disk's number,
                                        * else major 0; a bind shares its source's */
     uint32_t           mnt_id;        /* mountinfo's mount ID, fixed for the entry's life */
+    uint32_t           under_id;      /* made through a bind of a tree into another place: that
+                                       * bind's mnt_id, and only walks that came in through it see
+                                       * this mount (Linux keys mounts by parent mount and dentry;
+                                       * here the dentries are the tree's own). 0: every walk */
     char               source[128];   /* what mount(2) was given (Linux mnt_devname): "/dev/sda3",
                                        * "tmpfs", "none"; a bind keeps its source's */
     uint32_t           files;         /* open files opened through this entry: umount is EBUSY */

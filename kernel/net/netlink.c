@@ -54,7 +54,8 @@ typedef struct {
 
 #define NLT_ERROR     2
 #define NLT_DONE      3
-#define NLT_RT_FIRST  16        /* below this is netlink control, never rtnetlink */
+#define NLT_RT_FIRST  16
+#define NETLINK_GENERIC_ 16        /* below this is netlink control, never rtnetlink */
 
 #define RTM_NEWLINK   16
 #define RTM_GETLINK   18
@@ -79,6 +80,8 @@ typedef struct {
 #define IFA_LOCAL     2
 #define IFA_LABEL     3
 #define IFA_BROADCAST 4
+#define IFA_CACHEINFO 6
+#define IFA_FLAGS     8   /* every address message carries it (systemd-resolved needs it) */
 
 #define RTA_DST      1
 #define RTA_OIF      4
@@ -318,6 +321,15 @@ static void nl_link(nl_out_t *o, netdev_t *d, int ifindex, uint16_t flags)
     nl_end(o);
 }
 
+/* What Linux puts at the end of every address: its flags in full (the header's
+ * byte holds only the low eight) and its lifetimes, forever for ours */
+static void nl_addr_tail(nl_out_t *o)
+{
+    const uint32_t ci[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0, 0 };   /* preferred, valid, cstamp, tstamp */
+    nl_attr(o, IFA_CACHEINFO, ci, sizeof ci);
+    nl_attr_u32(o, IFA_FLAGS, IFA_F_PERMANENT_);
+}
+
 static void nl_addr4(nl_out_t *o, netdev_t *d, int ifindex)
 {
     nl_addr_t m = { AF_INET, mask_prefix(d->mask), IFA_F_PERMANENT_, SCOPE_UNIVERSE,
@@ -329,6 +341,7 @@ static void nl_addr4(nl_out_t *o, netdev_t *d, int ifindex)
     nl_attr_ip(o, IFA_LOCAL, d->ip);
     if (!dev_is_lo(d)) nl_attr_ip(o, IFA_BROADCAST, d->ip | ~d->mask);
     nl_attr(o, IFA_LABEL, d->name, (uint16_t)(strlen(d->name) + 1));
+    nl_addr_tail(o);
     nl_end(o);
 }
 
@@ -338,6 +351,7 @@ static void nl_addr6(nl_out_t *o, const in6_addr_t *a, uint8_t prefix, uint8_t s
     nl_begin(o, RTM_NEWADDR, NLF_MULTI);
     nl_put(o, &m, sizeof(m));
     nl_attr(o, IFA_ADDRESS, a, 16);
+    nl_addr_tail(o);
     nl_end(o);
 }
 
@@ -650,9 +664,79 @@ static void nl_dump(nl_out_t *o, uint16_t type, int family)
     nl_done(o);
 }
 
+/* ── NETLINK_GENERIC ─────────────────────────────────────────────────────
+ * Only the controller (nlctrl, id 0x10), which names the families: none other
+ * is registered yet, so a lookup by name is ENOENT, as Linux answers for a
+ * family whose module is absent (networkd then leaves nl80211 and wireguard
+ * alone). */
+#define GENL_ID_CTRL          0x10
+#define CTRL_CMD_NEWFAMILY    1
+#define CTRL_CMD_GETFAMILY    3
+#define CTRL_ATTR_FAMILY_ID   1
+#define CTRL_ATTR_FAMILY_NAME 2
+#define CTRL_ATTR_VERSION     3
+#define CTRL_ATTR_HDRSIZE     4
+#define CTRL_ATTR_MAXATTR     5
+
+static void nl_genl_ctrl_family(nl_out_t *o, uint16_t flags)
+{
+    const uint8_t gh[4] = { CTRL_CMD_NEWFAMILY, 2, 0, 0 };   /* cmd, version, reserved */
+    const uint16_t id = GENL_ID_CTRL;
+    nl_begin(o, GENL_ID_CTRL, flags);
+    nl_put(o, gh, sizeof gh);
+    nl_attr(o, CTRL_ATTR_FAMILY_ID, &id, sizeof id);
+    nl_attr(o, CTRL_ATTR_FAMILY_NAME, "nlctrl", 7);
+    nl_attr_u32(o, CTRL_ATTR_VERSION, 2);
+    nl_attr_u32(o, CTRL_ATTR_HDRSIZE, 0);
+    nl_attr_u32(o, CTRL_ATTR_MAXATTR, 10);
+    nl_end(o);
+}
+
+static void nl_genl(nl_out_t *o, const nl_hdr_t *h, const uint8_t *body, size_t blen)
+{
+    int err = -2;   /* ENOENT: no such family */
+    if (!(h->flags & NLF_REQUEST)) return;
+    if (h->type != GENL_ID_CTRL) {
+        err = -2;
+    } else if (blen < 4 || body[0] != CTRL_CMD_GETFAMILY) {
+        err = -95;  /* EOPNOTSUPP: the controller's other commands */
+    } else if ((h->flags & NLF_DUMP) == NLF_DUMP) {
+        nl_genl_ctrl_family(o, NLF_MULTI);
+        nl_done(o);
+        return;
+    } else {
+        uint16_t n = 0;
+        const char *name = nl_find(body + 4, blen - 4, CTRL_ATTR_FAMILY_NAME, &n);
+        if (name && (n > 16 || !n || name[n - 1])) {
+            err = -22;  /* EINVAL: the name is a NUL-ended string of at most 15 (GENL_NAMSIZ) */
+        } else if (name && n == 7 && memcmp(name, "nlctrl", 7) == 0) {
+            nl_genl_ctrl_family(o, 0);
+            err = 0;
+        }
+    }
+    if (err || (h->flags & NLF_ACK)) {
+        nl_flush(o);
+        nl_ack(o, h, err);
+    }
+}
+
+/* rtnetlink tables Linux always registers that Ranix does not fill yet:
+ * neighbours (30), rules (34), qdiscs (38), classes (42), filters (46),
+ * netconf (82), nexthops (106). systemd-networkd dumps them all at start and
+ * gives up on EOPNOTSUPP; Linux answers an empty table with NLMSG_DONE. */
+static int nl_kind_known(uint16_t type)
+{
+    static const uint16_t gets[] = { 30, 34, 38, 42, 46, 82, 106 };
+    for (unsigned i = 0; i < sizeof gets / sizeof gets[0]; i++)
+        if (type == gets[i]) return 1;
+    return 0;
+}
+
 static void nl_handle(nl_out_t *o, const nl_hdr_t *h, const uint8_t *body, size_t blen)
 {
     int err = 0;
+
+    if (o->s->proto == NETLINK_GENERIC_) { nl_genl(o, h, body, blen); return; }
 
     if ((h->flags & NLF_REQUEST) && h->type >= NLT_RT_FIRST) {
         if (((h->type - NLT_RT_FIRST) & 3) != RTM_KIND_GET) {
@@ -665,6 +749,10 @@ static void nl_handle(nl_out_t *o, const nl_hdr_t *h, const uint8_t *body, size_
                 err = nl_set_link(o, h, body, blen);
             else err = -EOPNOTSUPP;   /* deleting links: not here */
         } else if (h->type != RTM_GETLINK && h->type != RTM_GETADDR && h->type != RTM_GETROUTE) {
+            if ((h->flags & NLF_DUMP) == NLF_DUMP && nl_kind_known(h->type)) {
+                nl_done(o);   /* a table Linux has and we keep empty: an empty dump */
+                return;
+            }
             err = -95; /* EOPNOTSUPP */
         } else if ((h->flags & NLF_DUMP) == NLF_DUMP) {
             /* the first byte of every request body is the address family */

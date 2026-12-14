@@ -1052,6 +1052,18 @@ check "c-epollzero"        "OK"                 "$(timeout 20 /bin/test_epollzer
 check "c-unixmany"         "OK"                 "$(timeout 30 /bin/test_unixmany 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # SO_COOKIE: a 64-bit socket identity, never 0, unique (systemd 262's varlink and journald streams)
 check "c-socookie"         "OK"                 "$(timeout 10 /bin/test_socookie 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+# user.* xattrs on a Unix socket file (Linux 7.1; systemd 262 varlink/userdb marks)
+check "c-sockxattr"        "OK"                 "$(timeout 10 /bin/test_sockxattr 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+# namespace files are nsfs (fstatfs NSFS_MAGIC); initial mnt/net ns inodes as Linux 6.18
+check "c-nsfsmagic"        "OK"                 "$(timeout 10 /bin/test_nsfsmagic init 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+# nsfs ioctls: NS_GET_NSTYPE, NS_GET_ID and NS_GET_MNTNS_ID (initial ids 1..8) (systemd 262 machine-id-commit)
+check "c-nsioctl"          "OK"                 "$(timeout 10 /bin/test_nsioctl 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+# a mount made inside a recursive bind covers the copy only (systemd service sandbox)
+check "c-bindctx"          "OK"                 "$(timeout 20 /bin/test_bindctx 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+# generic netlink controller (nlctrl, ENOENT for absent families) and IFA_FLAGS on every address
+check "c-genl"             "OK"                 "$(timeout 10 /bin/test_genl 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+# several processes blocked in accept() on one listener: every connection is taken (userdbd workers)
+check "c-acceptmany"       "OK"                 "$(timeout 20 /bin/test_acceptmany 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # an owner's POSIX ACL write is set or EOPNOTSUPP, never EPERM (cp -p as _apt: Debian apt update)
 check "c-xattracl"         "OK"                 "$(timeout 10 /bin/test_xattracl 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-iovsum"           "OK"                 "$(timeout 30 /bin/test_iovsum 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
