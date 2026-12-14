@@ -1043,6 +1043,9 @@ static int fill_proc_limits(char *buf, size_t sz, int pid);
 #define PROC_F_SYS_DOMAINNAME    32
 #define PROC_F_SYS_OVERCOMMIT    33
 #define PROC_F_SYS_NGROUPS_MAX   34
+#define PROC_F_SYS_OVERFLOWUID  169   /* kernel.overflowuid, overflowgid: the id an unmapped one shows as */
+#define PROC_F_SYS_OVERFLOWGID  170
+#define PROC_F_SYS_CAP_LAST_CAP 171   /* kernel.cap_last_cap */
 #define PROC_F_SYS_PID_MAX       35
 #define PROC_F_SYS_FILE_MAX      36
 #define PROC_F_SYS_SOMAXCONN     37
@@ -1375,6 +1378,9 @@ static int fill_sysctl(char *tmp, size_t sz, int type)
 	case PROC_F_SYS_DOMAINNAME:   { pb_t b = {tmp,sz}; pb_str(&b,current_uts()->domainname); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_OVERCOMMIT:   { pb_t b = {tmp,sz}; pb_str(&b,"0\n"); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_NGROUPS_MAX:  { pb_t b = {tmp,sz}; pb_str(&b,"65536\n"); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_OVERFLOWUID: case PROC_F_SYS_OVERFLOWGID:   /* nobody, as unmapped ids read */
+		{ pb_t b = {tmp,sz}; pb_str(&b,"65534\n"); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_CAP_LAST_CAP: { pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)CAP_LAST_CAP); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_PID_MAX:      { pb_t b = {tmp,sz}; pb_u64(&b, (uint64_t)pid_max); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	/* as many tasks as there are pids (kernel/sched.c PID_MAX) */
 	case PROC_F_SYS_THREADS_MAX:  { pb_t b = {tmp,sz}; pb_str(&b,"32768\n"); n=(int)(sz-b.rem); } break;
@@ -4323,6 +4329,9 @@ static procfs_sysfile_t sys_kernel_files[] = {
 	{ "hostname",      PROC_F_SYS_HOSTNAME    },
 	{ "domainname",    PROC_F_SYS_DOMAINNAME  },
 	{ "ngroups_max",   PROC_F_SYS_NGROUPS_MAX },
+	{ "overflowuid",   PROC_F_SYS_OVERFLOWUID },   /* bubblewrap reads both before it maps ids */
+	{ "overflowgid",   PROC_F_SYS_OVERFLOWGID },
+	{ "cap_last_cap",  PROC_F_SYS_CAP_LAST_CAP },
 	{ "pid_max",       PROC_F_SYS_PID_MAX     },
 	{ "threads-max",   PROC_F_SYS_THREADS_MAX },
 	{ "randomize_va_space", PROC_F_SYS_RANDOMIZE_VA },

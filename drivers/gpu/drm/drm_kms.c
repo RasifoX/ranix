@@ -66,6 +66,7 @@ static struct {
 	uint8_t *fbmem;            /* firmware framebuffer, write-combining */
 	uint32_t fbpitch;
 	int      fb_bgr;           /* firmware fb stores R in the low byte */
+	int      fb_packed;        /* firmware fb is 24-bit (3 bytes a pixel): rows are packed on the way */
 	uint32_t *row;             /* one composed scanline */
 	struct drm_mode_modeinfo mode;
 	uint32_t conn_type, enc_type, mm_w, mm_h;
@@ -342,7 +343,15 @@ static void present(int x1, int y1, int x2, int y2)
 				uint32_t v = K.row[x];
 				K.row[x] = (v & 0xFF00FF00u) | ((v >> 16) & 0xFF) | ((v & 0xFF) << 16);
 			}
-		memcpy(K.fbmem + (uint64_t)y * K.fbpitch + (uint64_t)x1 * 4, K.row + x1, (size_t)(x2 - x1) * 4);
+		if (K.fb_packed) {
+			uint8_t *d = K.fbmem + (uint64_t)y * K.fbpitch + (uint64_t)x1 * 3;
+			for (int x = x1; x < x2; x++, d += 3) {
+				uint32_t v = K.row[x];
+				d[0] = (uint8_t)v; d[1] = (uint8_t)(v >> 8); d[2] = (uint8_t)(v >> 16);
+			}
+		} else {
+			memcpy(K.fbmem + (uint64_t)y * K.fbpitch + (uint64_t)x1 * 4, K.row + x1, (size_t)(x2 - x1) * 4);
+		}
 	}
 	if (K.hw && K.hw->damage) K.hw->damage(NULL, x1, y1, x2, y2);
 }
@@ -551,6 +560,7 @@ static int mode_switch(uint32_t w, uint32_t h)
 	kfree(K.row);
 	K.row = row;
 	K.w = fw.w; K.h = fw.h; K.fbpitch = fw.pitch; K.fbmem = fw.mem;
+	K.fb_packed = 0;                               /* a back end's own buffer is 32-bit */
 	K.hw_scan = 0;
 	struct drm_mode_modeinfo ml[MAX_MODES];       /* GETCRTC reports the listed mode */
 	uint32_t n = mode_list(ml);
@@ -1290,8 +1300,12 @@ void drm_kms_file_close(drm_filep_t *fp)
  * it drives that display. */
 static int fw_init(drm_fw_fb_t *fw)
 {
-	if (!global_fb_phys || global_fb.depth != 32 || !global_fb.width || !global_fb.height) return -1;
+	/* 32 bits, or 24 packed (what GRUB picks on BIOS for QEMU's and VirtualBox's
+	 * VGA when the kernel asks for no size): programs still get XRGB8888 */
+	if (!global_fb_phys || (global_fb.depth != 32 && global_fb.depth != 24) ||
+	    !global_fb.width || !global_fb.height) return -1;
 	K.fb_bgr = global_fb.red_shift == 0 && global_fb.blue_shift == 16;
+	K.fb_packed = global_fb.depth == 24;
 	/* a write-combining view of the firmware's framebuffer where the CPU allows
 	 * a second mapping with other cache attributes (x86 PAT; VM_DEVICE would make
 	 * it UC); elsewhere (aarch64 forbids mismatched aliases) the boot mapping */
@@ -1302,7 +1316,8 @@ static int fw_init(drm_fw_fb_t *fw)
 	*fw = (drm_fw_fb_t){ global_fb.width, global_fb.height, global_fb.pitch, mem, global_fb.fb_size };
 	K.mode.hdisplay = (uint16_t)fw->w;
 	K.mode.vdisplay = (uint16_t)fw->h;
-	K.hw = intel_display_probe(fw, &K.mode, &K.frame_ns, &K.hwflip);
+	/* the Intel back end scans 32-bit buffers; a 24-bit firmware mode stays the firmware's */
+	K.hw = K.fb_packed ? NULL : intel_display_probe(fw, &K.mode, &K.frame_ns, &K.hwflip);
 	return 0;
 }
 

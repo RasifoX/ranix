@@ -1062,6 +1062,8 @@ check "c-nsioctl"          "OK"                 "$(timeout 10 /bin/test_nsioctl 
 check "c-bindctx"          "OK"                 "$(timeout 20 /bin/test_bindctx 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # generic netlink controller (nlctrl, ENOENT for absent families) and IFA_FLAGS on every address
 check "c-genl"             "OK"                 "$(timeout 10 /bin/test_genl 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+# kernel.overflowuid/overflowgid (bubblewrap) and kernel.cap_last_cap (systemd)
+check "c-sysctlids"        "OK"                 "$(timeout 10 /bin/test_sysctlids 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # several processes blocked in accept() on one listener: every connection is taken (userdbd workers)
 check "c-acceptmany"       "OK"                 "$(timeout 20 /bin/test_acceptmany 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # an owner's POSIX ACL write is set or EOPNOTSUPP, never EPERM (cp -p as _apt: Debian apt update)

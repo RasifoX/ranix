@@ -40,7 +40,8 @@
 
 /* every capability Linux defines (CAP_LAST_CAP 40, CAP_CHECKPOINT_RESTORE): Linux's
  * CAP_VALID_MASK. It was ~0, so capget showed bits 41-63 set, which no kernel has. */
-#define CAP_FULL  ((1ULL << 41) - 1)
+#define CAP_LAST_CAP 40
+#define CAP_FULL  ((1ULL << (CAP_LAST_CAP + 1)) - 1)
 #define CAP_NONE  (0ULL)
 
 #define cap_has(set, cap)  (!!((set) & (1ULL << (cap))))
