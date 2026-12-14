@@ -52,7 +52,7 @@ typedef struct {
     int  cursor_visible;
     u32  cur_fg, cur_bg;
     int  bold;
-    int  esc_state, csi_params[MAX_PARAMS], csi_n, csi_private;
+    int  esc_state, csi_params[MAX_PARAMS], csi_n, csi_private, csi_colon;
     u32  u8_state, u8_cp;
 } vc_t;
 static vc_t vcs[FB_TTY_VTS + 1];
@@ -70,6 +70,7 @@ static vc_t *V = &vcs[1];   /* being written (LOCK HELD); A outside a write */
 #define _csi_params     (V->csi_params)
 #define _csi_n          (V->csi_n)
 #define _csi_private    (V->csi_private)
+#define _csi_colon      (V->csi_colon)
 #define utf8_state      (V->u8_state)
 #define utf8_cp         (V->u8_cp)
 
@@ -324,6 +325,8 @@ static void handle_sgr(void)
         case 38:
             if (i + 1 < _csi_n && _csi_params[i] == 5) {
                 _cur_fg = ansi256(_csi_params[i + 1]); i += 2;
+            } else if (_csi_colon && i + 4 < _csi_n && _csi_params[i] == 2) {   /* 2:colourspace:r:g:b */
+                _cur_fg = RGB(_csi_params[i+2], _csi_params[i+3], _csi_params[i+4]); i += 5;
             } else if (i + 3 < _csi_n && _csi_params[i] == 2) {
                 _cur_fg = RGB(_csi_params[i+1], _csi_params[i+2], _csi_params[i+3]); i += 4;
             }
@@ -331,6 +334,8 @@ static void handle_sgr(void)
         case 48:
             if (i + 1 < _csi_n && _csi_params[i] == 5) {
                 _cur_bg = ansi256(_csi_params[i + 1]); i += 2;
+            } else if (_csi_colon && i + 4 < _csi_n && _csi_params[i] == 2) {   /* 2:colourspace:r:g:b */
+                _cur_bg = RGB(_csi_params[i+2], _csi_params[i+3], _csi_params[i+4]); i += 5;
             } else if (i + 3 < _csi_n && _csi_params[i] == 2) {
                 _cur_bg = RGB(_csi_params[i+1], _csi_params[i+2], _csi_params[i+3]); i += 4;
             }
@@ -506,7 +511,7 @@ static void _putchar_locked(unsigned char u)
     if (_esc_state == ESC_ESC) {
         if (u == '[') {
             _esc_state = ESC_CSI;
-            _csi_n = 0; _csi_private = 0;
+            _csi_n = 0; _csi_private = 0; _csi_colon = 0;
             for (int i = 0; i < MAX_PARAMS; i++) _csi_params[i] = 0;
         } else if (u == ']') {
             _esc_state = ESC_OSC;
@@ -516,18 +521,24 @@ static void _putchar_locked(unsigned char u)
         return;
     }
 
+    /* ECMA-48: parameter bytes 0x30-0x3F, then intermediate bytes 0x20-0x2F,
+     * then one final byte 0x40-0x7E. ':' separates sub-parameters (ITU T.416,
+     * "38:5:n", "38:2::r:g:b"), kept here as parameters of their own; '<' '='
+     * '>' '?' mark a private sequence. Anything else ends the sequence. */
     if (_esc_state == ESC_CSI) {
-        if (u == '?') { _csi_private = 1; return; }
+        if (u >= '<' && u <= '?') { _csi_private = 1; return; }
         if (u >= '0' && u <= '9') {
             if (_csi_n == 0) _csi_n = 1;
             _csi_params[_csi_n - 1] = _csi_params[_csi_n - 1] * 10 + (u - '0');
             return;
         }
-        if (u == ';') {
+        if (u == ';' || u == ':') {
+            if (u == ':') _csi_colon = 1;
             if (_csi_n == 0) _csi_n = 1;
             if (_csi_n < MAX_PARAMS) { _csi_n++; _csi_params[_csi_n - 1] = 0; }
             return;
         }
+        if (u >= 0x20 && u <= 0x2F) { _csi_private = 1; return; }   /* intermediates: DECSCUSR "2 q" etc., not ours */
         if (u >= 0x40 && u <= 0x7E) execute_csi((char)u);
         _esc_state = ESC_NONE;
         return;
