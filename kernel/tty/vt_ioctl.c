@@ -23,6 +23,7 @@
 #include <kernel/capabilities.h>
 #include <kernel/sync.h>
 #include <kernel/time.h>
+#include <kernel/syscall.h>
 
 #define KIOCSOUND        0x4B2F
 #define KDMKTONE         0x4B30
@@ -180,9 +181,10 @@ int vt_switch(int n)
 int vt_ioctl(int vt, uint32_t cmd, uint64_t arg, int *ret)
 {
 	process_t *cur = task_current();
-	/* Linux's "perm": the caller's controlling terminal is this VT, or CAP_SYS_TTY_CONFIG */
+	/* Linux's "perm": the caller's controlling terminal is this VT (another
+	 * VT is not enough), or CAP_SYS_TTY_CONFIG */
 	int v = vt_of(vt);
-	int perm = (cur && cur->ctty && tty_is_vt(cur->ctty)) ||
+	int perm = (cur && cur->ctty && tty_vt_of(cur->ctty) == v) ||
 	           capable_task(cur, CAP_SYS_TTY_CONFIG);
 	if (vt_kbd_ioctl(vt, cmd, arg, perm, ret)) return 1;
 
@@ -212,9 +214,11 @@ int vt_ioctl(int vt, uint32_t cmd, uint64_t arg, int *ret)
 		return 1;
 	}
 	case VT_GETSTATE: {
-		/* v_active, v_signal, v_state: bit 0 is tty0 (always open), bit n VT n in use */
-		uint16_t st[3] = { (uint16_t)fb_tty_active(), 0, (uint16_t)(1 | tty_vt_used_mask()) };
-		*ret = put_bytes(arg, st, sizeof st);
+		/* v_active and v_state (bit 0 is tty0, always open; bit n VT n in
+		 * use); as Linux, v_signal between them is not written */
+		uint16_t active = (uint16_t)fb_tty_active(), state = (uint16_t)(1 | tty_vt_used_mask());
+		*ret = put_bytes(arg, &active, sizeof active);
+		if (!*ret) *ret = put_bytes(arg + 4, &state, sizeof state);
 		return 1;
 	}
 	case VT_GETMODE: {
@@ -252,15 +256,22 @@ int vt_ioctl(int vt, uint32_t cmd, uint64_t arg, int *ret)
 	case VT_ACTIVATE:
 		if (!perm) *ret = -EPERM;
 		else if (arg == 0 || arg > MAX_NR_CONSOLES) *ret = -ENXIO;
-		else *ret = vt_switch((int)arg);   /* above FB_TTY_VTS: ENXIO, none made */
+		else {
+			/* above FB_TTY_VTS: ENXIO, none made. A switch the front VT
+			 * does not allow (VT_AUTO in KD_GRAPHICS) is not made, and as
+			 * Linux's set_console that is still 0 to the caller. */
+			int r = vt_switch((int)arg);
+			*ret = r == -EBUSY ? 0 : r;
+		}
 		return 1;
 	case VT_WAITACTIVE:
 		if (!perm) { *ret = -EPERM; return 1; }
 		if (arg == 0 || arg > MAX_NR_CONSOLES) { *ret = -ENXIO; return 1; }
-		/* until it is in front, or a signal (Linux: vt_waitactive) */
+		/* until it is in front, or a signal (Linux: vt_waitactive). That
+		 * EINTR is final: Linux does not restart it under SA_RESTART. */
 		*ret = 0;
 		while (fb_tty_active() != (int)arg) {
-			if (task_has_actionable_signal()) { *ret = -EINTR; break; }
+			if (task_has_actionable_signal()) { *ret = -EINTR; syscall_eintr_final(); break; }
 			task_sleep_until_ns(mono_ns() + 10000000ull);
 		}
 		return 1;

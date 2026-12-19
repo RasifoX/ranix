@@ -453,6 +453,7 @@ int vt_kbd_ioctl(int vt, uint32_t cmd, uint64_t arg, int perm, int *ret)
 		kbd_modes[v] = (int)arg;
 		diacr = 0;
 		spin_unlock_irq(&kbd_lock, f);
+		tty_vt_flush_input(v);   /* as Linux, typed input from before the change is gone */
 		*ret = 0;
 		return 1;
 	}

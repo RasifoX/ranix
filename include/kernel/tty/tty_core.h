@@ -27,6 +27,8 @@ void *tty_console_obj(void);     /* the console's tty, as process->ctty holds it
 int  vt_ioctl(int vt, uint32_t cmd, uint64_t arg, int *ret);   /* vt: the VT the file is on */
 uint32_t vt_switch_gen(void);   /* how many VT switches were made: sysfs tty0/active's change mark */
 int  tty_is_vt(const void *obj);
+int  tty_vt_of(const void *obj);   /* the VT obj is the line discipline of, 0 none */
+void tty_vt_flush_input(int n);    /* drop VT n's unread input (KDSKBMODE) */
 int  tty_vt_unused(void);         /* VT_OPENQRY: first VT nobody has open, -1 none */
 int  tty_vt_used_mask(void);      /* bit n: VT n open now */
 int  vt_switch(int n);            /* bring VT n in front (VT_ACTIVATE, Alt+Fn) */  /* one of the VTs' ttys (a controlling terminal on the console) */

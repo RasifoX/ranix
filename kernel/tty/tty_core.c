@@ -283,6 +283,19 @@ void tty_flush_input(void)
     spin_unlock_irq(&t->lock, f);
 }
 
+/* KDSKBMODE: what was typed in the old keyboard mode is not read in the new
+ * one (Linux flushes the line discipline). VT n only, if it has one yet. */
+void tty_vt_flush_input(int n)
+{
+    tty_t *t = n >= 1 && n <= FB_TTY_VTS ? vts[n] : NULL;
+    if (!t) return;
+    uint64_t f = spin_lock_irq(&t->lock);
+    t->in_tail = t->in_head;
+    t->line_pos = 0;
+    t->esc_state = 0;
+    spin_unlock_irq(&t->lock, f);
+}
+
 void *tty_console_obj(void)
 {
     return front_tty();
@@ -321,9 +334,13 @@ int tty_vt_used_mask(void)
 /* is obj one of the VTs' line disciplines (a controlling terminal on the console)? */
 int tty_is_vt(const void *obj)
 {
-    for (int i = 1; i <= FB_TTY_VTS; i++)
-        if (obj && vts[i] == obj) return 1;
-    return 0;
+    return vt_index(obj) != 0;
+}
+
+/* the VT whose line discipline obj is, 0 when none */
+int tty_vt_of(const void *obj)
+{
+    return vt_index(obj);
 }
 
 static spinlock_t rx_drain = SPINLOCK_INIT;

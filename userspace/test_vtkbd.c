@@ -166,8 +166,9 @@ int main(void)
 	if (ioctl(tty, KDGKBSENT, &s) || s.s[0]) { printf("FAIL: KDGKBSENT 255\n"); fails++; }
 
 	/* VT 1 in front (a test before this one brought it back) */
+	/* v_signal is not written (Linux): it keeps the 9 put there */
 	struct vt_stat st = { 9, 9, 0 };
-	if (ioctl(tty, VT_GETSTATE, &st) || st.active != 1 || st.signal || (st.state & 3) != 3) {
+	if (ioctl(tty, VT_GETSTATE, &st) || st.active != 1 || st.signal != 9 || (st.state & 3) != 3) {
 		printf("FAIL: VT_GETSTATE %d %d %#x\n", st.active, st.signal, st.state); fails++;
 	}
 	m = 0;

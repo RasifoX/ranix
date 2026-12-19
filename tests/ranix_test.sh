@@ -1084,6 +1084,8 @@ check "c-vtactive"         "OK"                 "$(timeout 20 /bin/test_vtactive
 check "c-vtintr"          "OK"                 "$(timeout 40 /bin/test_vtintr 5 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # a kernel line on the VT in front starts on a line of its own, plain text inside a half-written escape sequence
 check "c-vtkline"         "OK"                 "$(timeout 20 /bin/test_vtkline 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+# VT_GETSTATE leaves v_signal, VT_ACTIVATE/VT_WAITACTIVE/KDSKBMODE need this very VT as the controlling terminal, KDSKBMODE flushes input
+check "c-vtstate"         "OK"                 "$(timeout 30 /bin/test_vtstate 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # a bind copied into a new mount namespace unmounts there (systemd-machine-id-commit)
 check "c-umountns"         "OK"                 "$(timeout 20 /bin/test_umountns 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # an epoll watch with no events reports ERR/HUP; a fired ONESHOT stays silent (logind's tty0/active)
