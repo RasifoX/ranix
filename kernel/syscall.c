@@ -499,6 +499,7 @@ static long sys_rt_tgsigqueueinfo(pid_t tgid, pid_t tid, int sig, const void *ui
 #include "sys/syscall_fs.c"
 #include "sys/syscall_proc.c"
 #include "sys/syscall_futex_pi.c"
+#include "sys/syscall_futex2.c"   /* futex_wake, futex_wait, futex_requeue */
 #include "sys/syscall_timer.c"
 #include "sys/syscall_io.c"
 #include "sys/syscall_event.c"
@@ -794,7 +795,7 @@ static int slowsys_waits(long n)
 {
 	switch (n) {
 	case SYS_ARCH_NANOSLEEP: case SYS_ARCH_CLOCK_NANOSLEEP: case SYS_ARCH_WAIT4:
-	case SYS_ARCH_WAITID: case SYS_ARCH_FUTEX: case SYS_ARCH_FUTEX_WAITV: case SYS_ARCH_PSELECT6: case SYS_ARCH_PPOLL:
+	case SYS_ARCH_WAITID: case SYS_ARCH_FUTEX: case SYS_ARCH_FUTEX_WAITV: case SYS_ARCH_FUTEX_WAIT2: case SYS_ARCH_PSELECT6: case SYS_ARCH_PPOLL:
 	case SYS_ARCH_EPOLL_PWAIT: case SYS_ARCH_EPOLL_PWAIT2:
 	ARCH_SYSCALL_LEGACY_WAIT_CASES
 		return 1;
@@ -1500,7 +1501,7 @@ void syscall_handle(arch_context_t *ctx)
 	if (!sec_skip && !syscall_files(n, sargs, &ret) && !syscall_process(ctx, n, sargs, &ret) &&
 	    !syscall_time_net(n, sargs, &ret) && !syscall_events_ipc(n, sargs, &ret) &&
 	    !syscall_legacy(ctx, n, sargs, &ret) && !syscall_mountapi(n, sargs, &ret) &&
-	    !syscall_numa(n, sargs, &ret)) {
+	    !syscall_numa(n, sargs, &ret) && !syscall_futex2(n, sargs, &ret)) {
 		kprintf(KERN_WARN "syscall: unimplemented %ld (pid=%llu)\n",
 		        n, task_current()->pid);
 		ret = -ENOSYS;

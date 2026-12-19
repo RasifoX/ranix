@@ -250,6 +250,9 @@ typedef struct {
 #define SYS_ARCH_TIME_SYSCALL      201
 #define SYS_ARCH_FUTEX             202
 #define SYS_ARCH_FUTEX_WAITV       449
+#define SYS_ARCH_FUTEX_WAKE            454
+#define SYS_ARCH_FUTEX_WAIT2           455
+#define SYS_ARCH_FUTEX_REQUEUE         456
 #define SYS_ARCH_LANDLOCK_CREATE_RULESET 444
 #define SYS_ARCH_LANDLOCK_ADD_RULE       445
 #define SYS_ARCH_LANDLOCK_RESTRICT_SELF  446
