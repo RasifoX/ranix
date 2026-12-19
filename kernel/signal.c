@@ -942,6 +942,23 @@ void task_force_seccomp(uint64_t call_addr, int nr, uint32_t arch, int data)
 	spin_unlock_irq(&sched_lock, f);
 }
 
+void task_force_sig(int sig, int to_default)
+{
+	process_t *p = task_current();
+	uint64_t f = spin_lock_irq(&sched_lock);
+	if (to_default) p->sighand->actions[sig - 1].sa_handler = 0;
+	force_unblock(p, sig);
+	p->fault_sig   = sig;
+	p->fault_code  = 0x80;   /* SI_KERNEL */
+	p->fault_addr  = 0;
+	p->fault_err   = 0;
+	p->fault_trap  = 0;
+	p->fault_value = 0;
+	p->fault_errno = 0;
+	p->sig_pending |= SIG_BIT(sig);
+	spin_unlock_irq(&sched_lock, f);
+}
+
 void task_force_fault(arch_context_t *tf, int sig, int code, uint64_t addr, uint64_t err, uint64_t trap)
 {
 	process_t *p = task_current();
@@ -986,8 +1003,9 @@ void signal_dispatch(arch_context_t *tf)
 {
 	signal_dispatch_one(tf);
 	process_t *p = task_current();
-	/* rseq: after a switch away (here too, if a stop slept above) */
-	if (p && CTX_FROM_USER(tf)) rseq_user_return(tf, p);
+	/* rseq: after a switch away (here too, if a stop slept above). A bad area
+	 * leaves a forced SIGSEGV, which goes out now, before user mode, as on Linux */
+	if (p && CTX_FROM_USER(tf) && rseq_user_return(tf, p)) signal_dispatch_one(tf);
 	/* interrupted by a signal that ran no handler: nobody should see the EINTR */
 	if (p && p->sys_intr) {
 		p->sys_intr = 0;
@@ -1207,6 +1225,14 @@ static void signal_dispatch_one(arch_context_t *tf)
 		if (always || (sa->sa_flags & SA_RESTART)) syscall_rewind(tf, p);
 	}
 
+	/* an interrupted rseq critical section restarts: the frame saves abort_ip.
+	 * A bad area is Linux's force_sigsegv, before the handler's mask applies: a
+	 * SIGSEGV pending (its handler back to default when it is the one being
+	 * delivered), sent at once below unless the handler's mask holds it back,
+	 * so the handler still runs and the SIGSEGV ends the task after it. */
+	int rseq_bad = rseq_signal_deliver(tf, p);
+	if (rseq_bad) task_force_sig(SIGSEGV, sig == SIGSEGV);
+
 	/* Deliver to user handler: redirect the trap frame */
 	/* Block this signal during handler execution; save old mask for restore */
 	uint64_t old_mask = p->sig_mask_saved ? p->sig_saved_mask : p->sig_mask;
@@ -1218,9 +1244,6 @@ static void signal_dispatch_one(arch_context_t *tf)
 	 * again for ever, and no SIGTERM ends the process */
 	if (sa->sa_flags & SA_RESETHAND) sa->sa_handler = NULL;
 
-	/* an interrupted rseq critical section restarts: the frame saves abort_ip.
-	 * Linux: a bad rseq area here ends the task with SIGSEGV. */
-	if (rseq_signal_deliver(tf, p)) sig_kill_badframe(p);
-
 	arch_sig_setup_frame(tf, p, sig, handler, sa, &si, old_mask);
+	if (rseq_bad) signal_dispatch_one(tf);
 }

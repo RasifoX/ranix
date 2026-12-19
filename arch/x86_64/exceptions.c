@@ -83,8 +83,9 @@ void exc_dispatch(arch_context_t *ctx)
 			if (fr == 0) {
 				ptrace_apply_singlestep(ctx);
 				/* a fault that slept (disk, swap) switched the task out: an rseq
-				 * critical section it was in restarts, as Linux does */
-				if ((ctx->cs & 3) == 3) rseq_user_return(ctx, task_current());
+				 * critical section it was in restarts, as Linux does; a bad area's
+				 * forced SIGSEGV goes out before user mode */
+				if ((ctx->cs & 3) == 3 && rseq_user_return(ctx, task_current())) signal_dispatch(ctx);
 				return;
 			}
 		}

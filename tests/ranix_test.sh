@@ -729,6 +729,7 @@ check "c-initsig"     "OK"            "$(timeout 10 /bin/test_initsig 2>/dev/nul
 check "c-rtsig"       "OK"            "$(timeout 12 /bin/test_rtsig 2>/dev/null)"
 check "c-membarrier"  "OK"            "$(timeout 10 /bin/test_membarrier 2>/dev/null)"
 check "c-rseq"        "OK"            "$(timeout 30 /bin/test_rseq 2>&1 | tail -1)"
+check "c-rseqcid"     "OK"            "$(timeout 30 /bin/test_rseqcid 2>&1 | tail -1)"
 check "c-itimer"      "OK"            "$(timeout 18 /bin/test_itimer 2>/dev/null)"
 check "c-times"       "OK"            "$(timeout 15 /bin/test_times 2>/dev/null)"
 check "c-vdso"        "OK"            "$(timeout 10 /bin/test_vdso 2>/dev/null)"

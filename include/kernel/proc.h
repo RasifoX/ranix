@@ -542,6 +542,10 @@ long       tty_check_fg(void *tty, int need_ctty, pid_t nr, pid_t *out);
 void       signal_dispatch(arch_context_t *tf);
 void       task_force_fault(arch_context_t *tf, int sig, int code, uint64_t addr, uint64_t err, uint64_t trap);
 void       task_force_seccomp(uint64_t call_addr, int nr, uint32_t arch, int data);
+/* Linux force_sig (to_default 0) and force_sigsegv (1): post sig to the current
+ * task with si_code SI_KERNEL; blocked or ignored it takes the default action,
+ * and to_default drops a handler too. Delivered on this return to user mode. */
+void       task_force_sig(int sig, int to_default);
 int        task_fault_fatal(int sig);
 const char *sig_fault_label(int sig);   /* "segfault", "bus error"...: the fault log's word for sig */
 int        task_dequeue_signal(process_t *p, uint64_t set, sigqueue_t *si, int *have);

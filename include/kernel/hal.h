@@ -74,6 +74,10 @@ typedef struct cpu_context {
 	int      tls_cached;
 	uint64_t fs_cached, kgs_cached;
 	int      no_reclaim;   /* > 0: an allocation failing here must not reclaim (the heap holds its lock) */
+	/* rseq mm_cid: the address space whose concurrency id the task running here
+	 * holds, and the id; NULL when it holds none (kernel/rseq.c) */
+	void    *cid_vm;
+	uint32_t cid;
 } cpu_context_t;
 
 /* Get the current CPU's context structure. Implemented in arch/ */

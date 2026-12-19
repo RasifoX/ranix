@@ -18,10 +18,15 @@
  * signal_dispatch on returns from system calls and interrupts, and after a page
  * fault that slept), and before a signal frame is built (rseq_signal_deliver),
  * so the frame saves abort_ip and the handler returns there. A context switch only marks the task (rseq_switch_out).
+ * A bad area or descriptor is a forced SIGSEGV (Linux force_sig), not an end.
  *
- * mm_cid: Linux hands out small per-process ids, at most the number of CPUs or
- * threads. Ranix writes the CPU number there: it is just as unique among the
- * threads running at one moment and below the number of CPUs.
+ * mm_cid: Linux hands each running thread of a process a small concurrency id,
+ * unique among the threads of that process running at the same moment and
+ * below both their number and the number of CPUs, so per-thread data indexed by
+ * it stays compact. Ranix keeps the id per CPU: the CPU a thread runs on holds
+ * (address space, id) from the thread's way back to user mode until it is
+ * switched out, and a thread takes the smallest id no other CPU holds for its
+ * address space. A process with one thread always sees 0.
  * ─────────────────────────────────────────────────────────────────────────── */
 
 #include <kernel/rseq.h>
@@ -29,7 +34,9 @@
 #include <kernel/hal.h>
 #include <kernel/errno.h>
 #include <kernel/lib/string.h>
-#include <kernel/sigframe.h>   /* sig_kill_badframe */
+#include <kernel/smp.h>        /* all_cpus, smp_ncpus */
+#include <kernel/sync.h>
+#include <asm/signal.h>
 
 /* the user ABI: struct rseq is 32-byte aligned; the original size is 32, and the
  * fields Ranix fills end at byte 28 (AT_RSEQ_FEATURE_SIZE) */
@@ -114,22 +121,59 @@ static int rseq_fixup(arch_context_t *tf, process_t *p)
 	return 0;
 }
 
+/* One lock for the ids: taken only by a registered thread on its way back to
+ * user mode after a switch, for a walk over the online CPUs. */
+static spinlock_t cid_lock = SPINLOCK_INIT;
+
+/* The concurrency id for the task about to return to user mode on this CPU:
+ * the one this CPU holds for its address space already, else the smallest no
+ * other CPU holds for it. A CPU gives its id back when its task is switched
+ * out (rseq_switch_out), with a plain store: a walk that still sees it only
+ * skips that id. */
+static uint32_t rseq_cid_get(process_t *p)
+{
+	cpu_context_t *me = arch_get_cpu_ctx();
+	void *vm = p->vm;
+	if (__atomic_load_n(&me->cid_vm, __ATOMIC_ACQUIRE) == vm) return me->cid;
+	uint64_t f = spin_lock_irq(&cid_lock);
+	uint32_t cid = 0;
+	for (int again = 1; again; ) {
+		again = 0;
+		for (int i = 0; i < smp_ncpus; i++) {
+			cpu_context_t *c = all_cpus[i];
+			if (!c || c == me || __atomic_load_n(&c->cid_vm, __ATOMIC_ACQUIRE) != vm) continue;
+			if (c->cid == cid) { cid++; again = 1; }
+		}
+	}
+	me->cid = cid;
+	__atomic_store_n(&me->cid_vm, vm, __ATOMIC_RELEASE);
+	spin_unlock_irq(&cid_lock, f);
+	return cid;
+}
+
+static void rseq_cid_put(void)
+{
+	__atomic_store_n(&arch_get_cpu_ctx()->cid_vm, NULL, __ATOMIC_RELEASE);
+}
+
 /* The fixup, then the ids of the CPU the task returns on. -1 on a bad area. */
 static int rseq_resume(arch_context_t *tf, process_t *p)
 {
 	p->rseq_resume = 0;
 	if (rseq_fixup(tf, p)) return -1;
 	uint32_t cpu = (uint32_t)arch_get_cpu_ctx()->cpu_id;
-	return rseq_write_ids(p, cpu, 0, cpu);   /* one NUMA node: 0, as getcpu says */
+	return rseq_write_ids(p, cpu, 0, rseq_cid_get(p));   /* one NUMA node: 0, as getcpu says */
 }
 
-/* Linux sends SIGSEGV; here the task ends with it, as for a signal frame that
- * cannot be written (sig_kill_badframe): a handler for it would return to user
- * mode through the same broken area. */
-void rseq_user_return(arch_context_t *tf, process_t *p)
+/* A bad area or descriptor: Linux force_sig(SIGSEGV), a signal the task may
+ * catch (a tracer sees it first and may repair the area), not an outright end.
+ * Blocked or ignored, it takes the default action. */
+int rseq_user_return(arch_context_t *tf, process_t *p)
 {
-	if (!p->rseq || !p->rseq_resume || p->exiting) return;
-	if (rseq_resume(tf, p)) sig_kill_badframe(p);
+	if (!p->rseq || !p->rseq_resume || p->exiting) return 0;
+	if (!rseq_resume(tf, p)) return 0;
+	task_force_sig(SIGSEGV, 0);
+	return 1;
 }
 
 int rseq_signal_deliver(arch_context_t *tf, process_t *p)
@@ -157,6 +201,7 @@ long sys_rseq(void *rseq, uint32_t rseq_len, int flags, uint32_t sig)
 		p->rseq = NULL;
 		p->rseq_len = p->rseq_sig = 0;
 		p->rseq_resume = p->rseq_event = 0;
+		rseq_cid_put();
 		return 0;
 	}
 	if (flags) return -EINVAL;
@@ -167,6 +212,9 @@ long sys_rseq(void *rseq, uint32_t rseq_len, int flags, uint32_t sig)
 	}
 	if (rseq_len < RSEQ_ORIG_SIZE || ((uintptr_t)rseq & (RSEQ_ALIGN - 1))) return -EINVAL;
 	if (!access_ok(rseq, rseq_len)) return -EFAULT;
+	/* a critical section left over in the area is not the new owner's: Linux
+	 * clears it at registration, so a stale or junk pointer costs no SIGSEGV */
+	if (put_user((uint64_t)0, &((struct rseq_area *)rseq)->rseq_cs)) return -EFAULT;
 	p->rseq = rseq;
 	p->rseq_len = rseq_len;
 	p->rseq_sig = sig;
@@ -187,6 +235,7 @@ void rseq_fork(process_t *child, const process_t *parent, uint64_t clone_flags)
 
 void rseq_exec(process_t *p)
 {
+	if (p->rseq) rseq_cid_put();
 	p->rseq = NULL;   /* an address of the image that goes away */
 	p->rseq_len = p->rseq_sig = 0;
 	p->rseq_resume = p->rseq_event = 0;
