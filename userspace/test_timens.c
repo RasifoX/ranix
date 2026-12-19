@@ -11,6 +11,9 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sched.h>
+#ifndef CLONE_NEWTIME
+#define CLONE_NEWTIME 0x00000080   /* Linux 5.6; older glibc headers lack it */
+#endif
 #include <time.h>
 #include <sys/wait.h>
 
