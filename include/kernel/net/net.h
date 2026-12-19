@@ -135,6 +135,7 @@ typedef struct netdev {
 
     struct net_namespace *net_ns;     /* owning network namespace */
     uint16_t    mtu;                  /* SIOCSIFMTU; 0 = the default, 1500 */
+    uint8_t     addr_gen_mode;        /* IPv6 IFLA_INET6_ADDR_GEN_MODE, as set over rtnetlink (0 eui64) */
     int         conf_tag;             /* net.ipv4.conf.NAME.tag: a label, as Linux's (no effect) */
 } netdev_t;
 

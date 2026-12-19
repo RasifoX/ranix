@@ -612,6 +612,27 @@ static mode_t parse_mode_opt(const char *opts)
 	return digits ? (v & 07777) : TMPFS_ROOT_MODE;
 }
 
+/* "uid=1000" / "gid=1000": the root directory's owner, decimal, as Linux's
+ * shmem_parse_one. systemd-logind mounts each /run/user/UID with
+ * "mode=0700,uid=UID,gid=GID": owned by root it was the user's runtime
+ * directory nobody but root could use, and the user's systemd, D-Bus and
+ * PipeWire failed to start (Casper KDE, 12-15). -1: not given. */
+static long parse_id_opt(const char *opts, const char *key)
+{
+	if (!opts) return -1;
+	size_t kl = strlen(key);
+	for (const char *p = opts; (p = strstr(p, key)); p += kl) {
+		if (p != opts && p[-1] != ',') continue;
+		const char *q = p + kl;
+		long v = 0;
+		int digits = 0;
+		while (*q >= '0' && *q <= '9' && digits < 10) { v = v * 10 + (*q - '0'); q++; digits++; }
+		if (digits && (*q == ',' || !*q) && v <= 0xFFFFFFFEL) return v;
+		return -1;
+	}
+	return -1;
+}
+
 static void tmpfs_get_sb(void *priv)
 {
 	tmpfs_sb_t *sb = priv;
@@ -676,6 +697,9 @@ int tmpfs_mount(vfs_mount_t *mnt, void *data)
 
 	vfs_inode_t *root_inode = tmpfs_inode_alloc(sb, NULL, S_IFDIR | parse_mode_opt((const char *)data));
 	if (!root_inode) { kfree(sb); return -1; }
+	long ou = parse_id_opt((const char *)data, "uid="), og = parse_id_opt((const char *)data, "gid=");
+	if (ou >= 0) root_inode->uid = (uid_t)ou;
+	if (og >= 0) root_inode->gid = (gid_t)og;
 	tmpfs_dir_t *rd = kmalloc(sizeof(*rd));
 	if (!rd) { kfree(root_inode); kfree(sb); return -1; }
 	memset(rd, 0, sizeof(*rd));

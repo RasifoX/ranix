@@ -45,6 +45,20 @@ int main(void)
 	fd = open(M "/b/cgroup.procs", O_WRONLY);
 	if (fd < 0 || (e = put_fd(fd, "0"))) FAIL("root's own fd: %s", strerror(fd < 0 ? errno : -e));
 	close(fd); fd = -1;
+	/* a cgroup nobody makes under the directory delegated to it is nobody's,
+	 * directory and files, as Linux cgroup_kn_set_ugid (systemd --user scopes) */
+	if (chown(M "/a", 65534, 65534)) FAIL("chown a: %s", strerror(errno));
+	if (setegid(65534) || seteuid(65534)) FAIL("seteuid nobody (2)");
+	oe = mkdir(M "/a/u", 0750) ? errno : 0;
+	if (seteuid(0) || setegid(0)) FAIL("seteuid back (2)");
+	if (oe) FAIL("nobody making a cgroup in the one it was delegated: %s", strerror(oe));
+	if (stat(M "/a/u", &st) || st.st_uid != 65534 || st.st_gid != 65534 || (st.st_mode & 07777) != 0750)
+		FAIL("the new cgroup is %u:%u %o, Linux 65534:65534 750", (unsigned)st.st_uid, (unsigned)st.st_gid, (unsigned)(st.st_mode & 07777));
+	if (stat(M "/a/u/cgroup.procs", &st) || st.st_uid != 65534 || (st.st_mode & 0777) != 0644)
+		FAIL("its cgroup.procs is uid %u %o, Linux 65534 644", (unsigned)st.st_uid, (unsigned)(st.st_mode & 0777));
+	if (mkdir(M "/b/r", 0755) || stat(M "/b/r/cgroup.procs", &st) || st.st_uid != 0) FAIL("root's own new cgroup is not root's");
+	rmdir(M "/b/r");
+	rmdir(M "/a/u");
 	rc = 0;
 	puts("OK");
 out:

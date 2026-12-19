@@ -606,7 +606,50 @@ static int nl_del_route(nl_out_t *o, const uint8_t *body, size_t blen)
     return route4_del(o->s->net_ns, &r);
 }
 
-/* RTM_NEWLINK/RTM_SETLINK on an existing device: only IFF_UP changes. A new
+#define IFLA_TXQLEN    13
+#define IFLA_AF_SPEC   26
+#define IFLA_GROUP     27
+#define IFLA_INET_CONF          1
+#define IFLA_INET6_TOKEN        7
+#define IFLA_INET6_ADDR_GEN_MODE 8
+
+/* IFLA_AF_SPEC of a link change: per family, the settings we keep. IPv6's
+ * address generation mode (eui64, none, stable-privacy, random: 0-3) is kept
+ * on the device; IPv4's conf values are taken as they are, none of them
+ * changes how this stack behaves yet. */
+static int nl_link_af_spec(netdev_t *d, const uint8_t *p, size_t n)
+{
+    while (n >= sizeof(nl_attr_t)) {
+        nl_attr_t f;
+        memcpy(&f, p, sizeof(f));
+        if (f.len < sizeof(f) || f.len > n) return -EINVAL;
+        const uint8_t *q = p + sizeof(f);
+        size_t ql = f.len - sizeof(f);
+        int fam = f.type & 0x3fff;
+        if (fam != AF_INET && fam != AF_INET6) return -EAFNOSUPPORT;
+        while (ql >= sizeof(nl_attr_t)) {
+            nl_attr_t g;
+            memcpy(&g, q, sizeof(g));
+            if (g.len < sizeof(g) || g.len > ql) return -EINVAL;
+            int t = g.type & 0x3fff;
+            if (fam == AF_INET6 && t == IFLA_INET6_ADDR_GEN_MODE) {
+                if (g.len < sizeof(g) + 1 || q[sizeof(g)] > 3) return -EINVAL;
+                d->addr_gen_mode = q[sizeof(g)];
+            } else if (!(fam == AF_INET && t == IFLA_INET_CONF) && !(fam == AF_INET6 && t == IFLA_INET6_TOKEN)) {
+                return -EOPNOTSUPP;
+            }
+            uint32_t adv = (g.len + 3u) & ~3u;
+            if (adv >= ql) break;
+            q += adv; ql -= adv;
+        }
+        uint32_t adv = (f.len + 3u) & ~3u;
+        if (adv >= n) break;
+        p += adv; n -= adv;
+    }
+    return 0;
+}
+
+/* RTM_NEWLINK/RTM_SETLINK on an existing device: IFF_UP, the MTU, IFLA_AF_SPEC. A new
  * device (NEWLINK + CREATE for a name we lack) cannot be made here. */
 static int nl_set_link(nl_out_t *o, const nl_hdr_t *h, const uint8_t *body, size_t blen)
 {
@@ -631,16 +674,39 @@ static int nl_set_link(nl_out_t *o, const nl_hdr_t *h, const uint8_t *body, size
     }
     if (!d) return (h->type == RTM_NEWLINK && (h->flags & NLF_CREATE)) ? -EOPNOTSUPP : -ENODEV;
 
-    /* any attribute but the name would ask for a change we do not make */
+    /* The attributes NetworkManager and systemd-networkd send with every link
+     * they take over: the MTU, the queue length and group, and in IFLA_AF_SPEC
+     * IPv6's address generation mode (NM sets "none" and makes its own) and
+     * IPv4's conf. Each was EOPNOTSUPP, and NM warned "do-change-link failure
+     * 95" for every device at every start (Casper, 12-15). Checked first, so a
+     * request is applied whole or not at all; anything else stays EOPNOTSUPP. */
+    uint32_t mtu = 0;
     while (alen >= sizeof(nl_attr_t)) {
         nl_attr_t a;
         memcpy(&a, at, sizeof(a));
         if (a.len < sizeof(a) || a.len > alen) return -EINVAL;
-        if (a.type != IFLA_IFNAME) return -EOPNOTSUPP;
+        const uint8_t *v = at + sizeof(a);
+        size_t vl = a.len - sizeof(a);
+        switch (a.type & 0x3fff) {   /* NLA_F_NESTED, NLA_F_NET_BYTEORDER */
+        case IFLA_IFNAME: break;
+        case IFLA_MTU:
+            if (vl < 4) return -EINVAL;
+            memcpy(&mtu, v, 4);
+            if (mtu < 1280 || mtu > 1500) return -EINVAL;   /* as SIOCSIFMTU here */
+            break;
+        case IFLA_TXQLEN: case IFLA_GROUP: break;          /* no queue, no groups to keep */
+        case IFLA_AF_SPEC: {
+            int r = nl_link_af_spec(d, v, vl);
+            if (r) return r;
+            break;
+        }
+        default: return -EOPNOTSUPP;
+        }
         uint32_t adv = (a.len + 3u) & ~3u;
         if (adv >= alen) break;
         at += adv; alen -= adv;
     }
+    if (mtu) d->mtu = (uint16_t)mtu;
     if (!req.flags && !req.change) return 0;
     /* change == 0 means "all of flags", as on Linux */
     if (req.change && !(req.change & IF_UP)) return 0;

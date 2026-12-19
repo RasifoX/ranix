@@ -36,6 +36,9 @@ static u32  _cols, _rows;
 #define ESC_ESC   1
 #define ESC_CSI   2
 #define ESC_OSC   3
+#define ESC_SCS0  4   /* ESC ( : the next byte names G0's set */
+#define ESC_SCS1  5   /* ESC ) : G1's */
+#define ESC_HASH  6   /* ESC # : one byte, ignored (DECALN) */
 #define MAX_PARAMS 8
 
 /* One virtual terminal's screen (tty1 to tty6): its text in a shadow of the
@@ -54,6 +57,15 @@ typedef struct {
     int  bold;
     int  esc_state, csi_params[MAX_PARAMS], csi_n, csi_private, csi_colon;
     u32  u8_state, u8_cp;
+    /* What full-screen programs (whiptail, dialog, mc, vim, htop) lean on, as
+     * Linux's vt: a scroll region (0 bottom: the last row), the cursor saved by
+     * ESC 7 / CSI s, G0 and G1 with SO/SI (1: DEC line drawing), the deferred
+     * wrap of the last column, reverse video. */
+    u32  scr_top, scr_bot;
+    u32  sv_col, sv_row, sv_fg, sv_bg;
+    int  sv_bold, sv_rev, sv_gl;
+    u8   g[2], gl;
+    int  wrap_pending, reverse;
 } vc_t;
 static vc_t vcs[FB_TTY_VTS + 1];
 static vc_t *A = &vcs[1];   /* on the screen */
@@ -238,25 +250,126 @@ static void scroll_up(void)
 static void draw_glyph(u32 col, u32 row, u32 cp)
 {
     const u8 *glyph = spleen_lookup(cp);
+    u32 fg = V->reverse ? _cur_bg : _cur_fg, bg = V->reverse ? _cur_fg : _cur_bg;
     u32 px = col * FONT_W;
     u32 py = row * FONT_H;
     for (u32 y = 0; y < FONT_H; y++) {
         u32 *line = (u32 *)srow(py + y);
         u8 bits = glyph[y / _scale];
         for (u32 x = 0; x < FONT_W; x++)
-            line[px + x] = (bits & (0x80 >> (x / _scale))) ? _cur_fg : _cur_bg;
+            line[px + x] = (bits & (0x80 >> (x / _scale))) ? fg : bg;
     }
     if (V != A) return;   /* a background VT: only its shadow */
     if (py < _dirty_y0) _dirty_y0 = py;
     if (py + FONT_H > _dirty_y1) _dirty_y1 = py + FONT_H;
 }
 
+/* ── rows and cells, moved in the shadow ── LOCK HELD */
+static u32 reg_bot(void) { return V->scr_bot && V->scr_bot < _rows ? V->scr_bot : _rows - 1; }
+static u32 reg_top(void) { return V->scr_top < reg_bot() ? V->scr_top : 0; }
+
+static void rows_dirty(u32 r0, u32 r1)   /* text rows r0..r1 */
+{
+    if (V != A) return;
+    if (r0 * FONT_H < _dirty_y0) _dirty_y0 = r0 * FONT_H;
+    if ((r1 + 1) * FONT_H > _dirty_y1) _dirty_y1 = (r1 + 1) * FONT_H;
+}
+
+static void row_copy(u32 dst, u32 src)
+{
+    for (u32 y = 0; y < FONT_H; y++)
+        memcpy(srow(dst * FONT_H + y), srow(src * FONT_H + y), (size_t)_cols * FONT_W * 4);
+}
+
+/* cells c0..c1-1 of row r to the background, as an erase leaves them */
+static void cells_blank(u32 r, u32 c0, u32 c1)
+{
+    if (c1 > _cols) c1 = _cols;
+    for (u32 y = 0; y < FONT_H; y++) {
+        u32 *line = (u32 *)srow(r * FONT_H + y);
+        for (u32 x = c0 * FONT_W; x < c1 * FONT_W; x++) line[x] = _cur_bg;
+    }
+    rows_dirty(r, r);
+}
+
+/* the region's rows top..bot up by n, n blank rows at its bottom */
+static void region_up(u32 top, u32 bot, u32 n)
+{
+    if (n > bot - top + 1) n = bot - top + 1;
+    if (top == 0 && bot == _rows - 1) { while (n--) scroll_up(); return; }   /* the ring */
+    for (u32 r = top; r + n <= bot; r++) row_copy(r, r + n);
+    for (u32 r = bot + 1 - n; r <= bot; r++) cells_blank(r, 0, _cols);
+    rows_dirty(top, bot);
+}
+
+static void region_down(u32 top, u32 bot, u32 n)
+{
+    if (n > bot - top + 1) n = bot - top + 1;
+    for (u32 r = bot; r >= top + n; r--) row_copy(r, r - n);
+    for (u32 r = top; r < top + n; r++) cells_blank(r, 0, _cols);
+    rows_dirty(top, bot);
+}
+
+/* line feed: down a row, at the region's bottom the region scrolls */
+static void do_index(void)
+{
+    if (_cur_row == reg_bot()) region_up(reg_top(), reg_bot(), 1);
+    else if (_cur_row < _rows - 1) _cur_row++;
+}
+
+static void do_rindex(void)
+{
+    if (_cur_row == reg_top()) region_down(reg_top(), reg_bot(), 1);
+    else if (_cur_row > 0) _cur_row--;
+}
+
+/* the cells of the cursor's row from col on, right by n (insert) or left (delete) */
+static void cells_shift(int right, u32 n)
+{
+    u32 c = _cur_col;
+    if (n > _cols - c) n = _cols - c;
+    for (u32 y = 0; y < FONT_H; y++) {
+        u32 *line = (u32 *)srow(_cur_row * FONT_H + y);
+        if (right) memmove(line + (c + n) * FONT_W, line + c * FONT_W, (size_t)(_cols - c - n) * FONT_W * 4);
+        else       memmove(line + c * FONT_W, line + (c + n) * FONT_W, (size_t)(_cols - c - n) * FONT_W * 4);
+    }
+    if (right) cells_blank(_cur_row, c, c + n);
+    else       cells_blank(_cur_row, _cols - n, _cols);
+}
+
+/* DEC Special Graphics, 0x5f-0x7e: what ESC ( 0 makes of them (Linux's vt
+ * GRAF_MAP, xterm's) */
+static const u16 dec_graphics[32] = {
+    0x0020, 0x25C6, 0x2592, 0x2409, 0x240C, 0x240D, 0x240A, 0x00B0,
+    0x00B1, 0x2424, 0x240B, 0x2518, 0x2510, 0x250C, 0x2514, 0x253C,
+    0x23BA, 0x23BB, 0x2500, 0x23BC, 0x23BD, 0x251C, 0x2524, 0x2534,
+    0x252C, 0x2502, 0x2264, 0x2265, 0x03C0, 0x2260, 0x00A3, 0x00B7,
+};
+
+static void save_cursor(void)
+{
+    V->sv_col = _cur_col; V->sv_row = _cur_row; V->sv_fg = _cur_fg; V->sv_bg = _cur_bg;
+    V->sv_bold = _bold; V->sv_rev = V->reverse; V->sv_gl = V->gl;
+}
+
+static void restore_cursor(void)
+{
+    _cur_col = V->sv_col < _cols ? V->sv_col : _cols - 1;
+    _cur_row = V->sv_row < _rows ? V->sv_row : _rows - 1;
+    if (V->sv_fg || V->sv_bg) { _cur_fg = V->sv_fg; _cur_bg = V->sv_bg; }
+    _bold = V->sv_bold; V->reverse = V->sv_rev; V->gl = (u8)V->sv_gl;
+    V->wrap_pending = 0;
+}
+
 /* LOCK HELD */
 static void put_codepoint(u32 cp)
 {
     if (!_fb) return;
-    if (cp == '\n') {
-        _cur_col = 0; _cur_row++;
+    if ((cp < 0x20 || cp == 0x7F) && cp != 0x0E && cp != 0x0F) V->wrap_pending = 0;   /* a glyph keeps it */
+    if (cp == '\n' || cp == 0x0B || cp == 0x0C) {
+        _cur_col = 0; do_index();
+    } else if (cp == 0x0E || cp == 0x0F) {
+        V->gl = cp == 0x0E;   /* SO: G1, SI: G0 */
     } else if (cp == '\r') {
         _cur_col = 0;
     } else if (cp == '\b') {
@@ -267,17 +380,23 @@ static void put_codepoint(u32 cp)
          * the serial side stayed correct. */
         if (_cur_col > 0) _cur_col--;
     } else if (cp == '\t') {
-        _cur_col = (_cur_col + 8) & ~7u;
-        if (_cur_col >= _cols) { _cur_col = 0; _cur_row++; }
+        _cur_col = (_cur_col + 8) & ~7u;   /* stops at the last column, as Linux */
+        if (_cur_col >= _cols) _cur_col = _cols - 1;
     } else if (cp < 0x20 || cp == 0x7F) {
         /* other C0 controls (BEL, NUL, ...) and DEL print nothing — they must
          * not advance the cursor the way a glyph would (a serial terminal just
          * beeps/ignores them; the framebuffer must match). */
     } else {
+        if (V->g[V->gl] && cp >= 0x5F && cp <= 0x7E) cp = dec_graphics[cp - 0x5F];
+        /* The last column wraps at the next glyph, not at this one: a program
+         * that writes the bottom right cell (every whiptail and dialog box) must
+         * not scroll the screen up a line under it. */
+        if (V->wrap_pending) { V->wrap_pending = 0; _cur_col = 0; do_index(); }
         draw_glyph(_cur_col, _cur_row, cp);
-        if (++_cur_col >= _cols) { _cur_col = 0; _cur_row++; }
+        if (_cur_col + 1 >= _cols) V->wrap_pending = 1;
+        else _cur_col++;
     }
-    if (_cur_row >= _rows) { scroll_up(); _cur_row = _rows - 1; }
+    if (_cur_row >= _rows) _cur_row = _rows - 1;
     _blink_state = 1;
     _blink_ticks = 0;
 }
@@ -300,14 +419,16 @@ static u32 ansi256(int n)
 /* LOCK HELD — process SGR params accumulated in _csi_params[0.._csi_n-1] */
 static void handle_sgr(void)
 {
-    if (_csi_n == 0) { _cur_fg = _def_fg; _cur_bg = _def_bg; _bold = 0; return; }
+    if (_csi_n == 0) { _cur_fg = _def_fg; _cur_bg = _def_bg; _bold = 0; V->reverse = 0; return; }
     int i = 0;
     while (i < _csi_n) {
         int p = _csi_params[i++];
         switch (p) {
-        case 0:  _cur_fg = _def_fg; _cur_bg = _def_bg; _bold = 0; break;
+        case 0:  _cur_fg = _def_fg; _cur_bg = _def_bg; _bold = 0; V->reverse = 0; break;
         case 1:  _bold = 1; break;
         case 22: _bold = 0; break;
+        case 7:  V->reverse = 1; break;
+        case 27: V->reverse = 0; break;
         case 39: _cur_fg = _def_fg; break;
         case 49: _cur_bg = _def_bg; break;
         case 30: case 31: case 32: case 33:
@@ -357,6 +478,7 @@ static void execute_csi(char cmd)
         return;
     }
 
+    V->wrap_pending = 0;   /* a cursor motion or an edit ends it */
     switch (cmd) {
     case 'A': {
         u32 n = p0 ? (u32)p0 : 1u;
@@ -413,8 +535,48 @@ static void execute_csi(char cmd)
         for (u32 c = from; c < to; c++) draw_glyph(c, _cur_row, ' ');
         break;
     }
-    case 'm': handle_sgr(); break;
+    case 'm': handle_sgr(); return;   /* keeps a pending wrap */
     case 'n': break;  /* DSR ignored — busybox uses TIOCGWINSZ */
+    case 'G': case '`': {   /* column, absolute */
+        u32 col = p0 ? (u32)(p0 - 1) : 0u;
+        _cur_col = col >= _cols ? _cols - 1 : col;
+        break;
+    }
+    case 'd': {             /* row, absolute */
+        u32 row = p0 ? (u32)(p0 - 1) : 0u;
+        _cur_row = row >= _rows ? _rows - 1 : row;
+        break;
+    }
+    case 'E': case 'F': {   /* next / previous line, column 0 */
+        u32 n = p0 ? (u32)p0 : 1u;
+        if (cmd == 'E') _cur_row = _cur_row + n >= _rows ? _rows - 1 : _cur_row + n;
+        else            _cur_row = n > _cur_row ? 0 : _cur_row - n;
+        _cur_col = 0;
+        break;
+    }
+    case 'r': {             /* DECSTBM: the scroll region, then home */
+        u32 t = p0 ? (u32)(p0 - 1) : 0u, b = p1 ? (u32)(p1 - 1) : _rows - 1;
+        if (b >= _rows) b = _rows - 1;
+        if (t < b) { V->scr_top = t; V->scr_bot = b == _rows - 1 ? 0 : b; }
+        _cur_row = 0; _cur_col = 0;
+        break;
+    }
+    case 'L': case 'M': {   /* insert / delete lines at the cursor, inside the region */
+        u32 n = p0 ? (u32)p0 : 1u;
+        if (_cur_row >= reg_top() && _cur_row <= reg_bot()) {
+            if (cmd == 'L') region_down(_cur_row, reg_bot(), n);
+            else            region_up(_cur_row, reg_bot(), n);
+        }
+        _cur_col = 0;
+        break;
+    }
+    case 'S': region_up(reg_top(), reg_bot(), p0 ? (u32)p0 : 1u); break;
+    case 'T': region_down(reg_top(), reg_bot(), p0 ? (u32)p0 : 1u); break;
+    case '@': cells_shift(1, p0 ? (u32)p0 : 1u); break;   /* insert blanks */
+    case 'P': cells_shift(0, p0 ? (u32)p0 : 1u); break;   /* delete characters */
+    case 'X': cells_blank(_cur_row, _cur_col, _cur_col + (p0 ? (u32)p0 : 1u)); break;
+    case 's': save_cursor(); break;
+    case 'u': restore_cursor(); break;
     default: break;
     }
 }
@@ -515,11 +677,35 @@ static void _putchar_locked(unsigned char u)
             for (int i = 0; i < MAX_PARAMS; i++) _csi_params[i] = 0;
         } else if (u == ']') {
             _esc_state = ESC_OSC;
+        } else if (u == '(' || u == ')') {
+            _esc_state = u == '(' ? ESC_SCS0 : ESC_SCS1;
+        } else if (u == '#') {
+            _esc_state = ESC_HASH;
         } else {
             _esc_state = ESC_NONE;
+            switch (u) {
+            case '7': save_cursor(); break;
+            case '8': restore_cursor(); break;
+            case 'M': V->wrap_pending = 0; do_rindex(); break;              /* reverse index */
+            case 'D': V->wrap_pending = 0; do_index(); break;               /* index */
+            case 'E': V->wrap_pending = 0; _cur_col = 0; do_index(); break; /* next line */
+            case 'c':                                                       /* reset */
+                V->scr_top = V->scr_bot = 0; V->g[0] = V->g[1] = 0; V->gl = 0;
+                V->reverse = 0; V->wrap_pending = 0; _bold = 0;
+                _cur_fg = _def_fg; _cur_bg = _def_bg;
+                _csi_n = 1; _csi_params[0] = 2; _csi_private = 0; execute_csi('J');
+                break;
+            default: break;
+            }
         }
         return;
     }
+    if (_esc_state == ESC_SCS0 || _esc_state == ESC_SCS1) {
+        V->g[_esc_state == ESC_SCS1] = u == '0';   /* '0' line drawing; 'B', 'U', anything else text */
+        _esc_state = ESC_NONE;
+        return;
+    }
+    if (_esc_state == ESC_HASH) { _esc_state = ESC_NONE; return; }
 
     /* ECMA-48: parameter bytes 0x30-0x3F, then intermediate bytes 0x20-0x2F,
      * then one final byte 0x40-0x7E. ':' separates sub-parameters (ITU T.416,

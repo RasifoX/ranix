@@ -2585,7 +2585,13 @@ static long sendmsg_gather(socket_t *ns, int fd, int flags, const k_msghdr *m, c
     long r;
     if (unix_peer) {
         vfs_file_t *sf = fd_get(task_current()->fds, fd);
-        r = unix_send_wait(ns, kb, dl, sock_nonblocking(fd, flags) || (sf && (sf->flags & O_NONBLOCK)));
+        int nb = sock_nonblocking(fd, flags) || (sf && (sf->flags & O_NONBLOCK));
+        /* A datagram socket connect()ed to a name has no peer object: glibc's
+         * syslog and logger send header and text as two pieces to /dev/log,
+         * and took ENOTCONN, so every syslog line was lost or (LOG_CONS) went
+         * to the console. The gathered message goes by the name, as send() does. */
+        r = unix_by_name(ns) ? unix_dgram_user(ns, kb, dl, nb, 1, NULL, 0)
+                             : unix_send_wait(ns, kb, dl, nb);
     } else if (!tcp_more_hold(ns, kb, dl, flags, 1, &r)) {
         r = sock_sendto(ns, sock_nonblocking(fd, flags), kb, dl, m->msg_name, m->msg_namelen, 1);   /* fop: kernel data */
     }

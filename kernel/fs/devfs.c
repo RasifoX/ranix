@@ -466,7 +466,8 @@ typedef struct devfs_entry {
 	dev_t               rdev;
 	struct devfs_entry *next;
 	void               *priv;
-	gid_t               gid;     /* owning group; uid is always root */
+	gid_t               gid;     /* owning group */
+	uid_t               uid;     /* root unless chown'd (udev, logind's seat ACLs) */
 	int                 hidden;  /* hardware gone: not looked up, not listed */
 	uint64_t            ino;     /* given once (devfs_entry_ino), the same in lookup and readdir */
 } devfs_entry_t;
@@ -520,6 +521,7 @@ void devfs_register_device_priv(const char *name, mode_t mode, dev_t rdev,
 	e->fops = fops;
 	e->priv = priv;
 	e->gid  = 0;
+	e->uid  = 0;
 	e->hidden = 0;
 	e->next = devfs_list;
 	devfs_list = e;
@@ -552,6 +554,7 @@ void *devfs_node_add(const char *name, mode_t mode, dev_t rdev, vfs_fops_t *fops
 	e->fops = fops;
 	e->priv = NULL;
 	e->gid  = 0;
+	e->uid  = 0;
 	e->hidden = 1;
 	uint64_t f = spin_lock_irq(&devfs_add_lock);
 	e->next = devfs_list;
@@ -596,6 +599,7 @@ static uint64_t   dev_ino_next = 0x10000;
 static spinlock_t dev_ino_lock = SPINLOCK_INIT;
 
 static vfs_iops_t devfs_node_iops;   /* a device node's: stat only */
+static vfs_iops_t devfs_plain_iops;  /* any other node: chown and chmod kept */
 static unsigned attr_major;
 static void (*attr_fn)(dev_t rdev, vfs_stat_t *out);
 /* the major as new_encode_dev lays it out: a minor past 255 keeps its high bits
@@ -624,13 +628,15 @@ static vfs_inode_t *devfs_inode_for(devfs_entry_t *e)
 	in->ino = devfs_entry_ino(e);
 	in->mode    = e->mode;
 	in->gid     = e->gid;
+	in->uid     = e->uid;
 	in->nlink   = 1;
 	in->rdev    = e->rdev;
 	in->refcount= 1;
 	in->fops    = e->fops;
 	in->priv    = e->priv;
 	in->priv_static = 1; /* e->priv is caller/driver-owned, not this inode's to free */
-	if (attr_major_of(e->rdev)) in->iops = &devfs_node_iops;   /* its owner is live (pts) */
+	in->iops = attr_major_of(e->rdev) ? &devfs_node_iops   /* its owner is live (pts) */
+	                                  : &devfs_plain_iops;
 	return in;
 }
 
@@ -832,6 +838,28 @@ static int devfs_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 }
 
 static vfs_iops_t devfs_node_iops = { .stat = devfs_stat };
+
+/* chown, chmod of a node (the VFS checked who may): kept on its entry, since
+ * its inode is made afresh at each lookup. udev gives /dev/input/event* group
+ * input, /dev/kvm group kvm, /dev/dri/card* group video, by the names in the
+ * distribution's /etc/group; the change was lost, and with it the desktop's
+ * access to the keyboard and the GPU (Casper Debian, 12-15). */
+static int devfs_node_setattr(vfs_inode_t *in, const vfs_iattr_t *a)
+{
+	int r = vfs_iattr_apply(in, a);
+	if (r || !(a->valid & (ATTR_MODE | ATTR_UID | ATTR_GID))) return r;
+	uint64_t f = spin_lock_irq(&devfs_add_lock);
+	for (devfs_entry_t *e = devfs_list; e; e = e->next)
+		if (e->ino == in->ino) {
+			e->uid = in->uid;
+			e->gid = in->gid;
+			e->mode = (e->mode & 0xF000) | (in->mode & 07777);
+			break;
+		}
+	spin_unlock_irq(&devfs_add_lock, f);
+	return 0;
+}
+static vfs_iops_t devfs_plain_iops = { .setattr = devfs_node_setattr };
 void devfs_set_major_attr(unsigned major, void (*attr)(dev_t rdev, vfs_stat_t *out))
 {
 	attr_major = major;

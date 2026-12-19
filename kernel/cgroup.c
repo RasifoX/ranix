@@ -27,6 +27,7 @@
 #include <kernel/proc.h>
 #include <kernel/cgroup.h>
 #include <kernel/capabilities.h>
+#include <kernel/fscred.h>
 #include <kernel/pid_namespace.h>
 #include <kernel/hal.h>
 #include <kernel/mm/heap.h>
@@ -1003,12 +1004,18 @@ static ssize_t cg_file_write(vfs_file_t *f, const void *buf, size_t len)
 static vfs_iops_t cg_file_iops = { .setattr = cg_setattr };
 static vfs_fops_t cg_file_fops = { .open = cg_file_open, .read = cg_file_read, .write = cg_file_write };
 
+static uint16_t cg_file_mode(int file)
+{
+	return file == CG_PIDS_CURRENT || file == CG_CONTROLLERS || file == CG_MEM_STAT || file == CG_SWAP_CUR ? 0444
+	     : file == CG_KILL ? 0200 : 0644;
+}
+
 static vfs_inode_t *cg_file_inode(cgroup_t *cg, int file)
 {
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
-	in->mode     = S_IFREG | (file == CG_PIDS_CURRENT || file == CG_CONTROLLERS || file == CG_MEM_STAT || file == CG_SWAP_CUR ? 0444 : file == CG_KILL ? 0200 : 0644);
+	in->mode     = S_IFREG | cg_file_mode(file);
 	in->nlink    = 1;
 	in->refcount = 1;
 	in->fops     = &cg_file_fops;
@@ -1063,9 +1070,27 @@ static int cg_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 	return -1;
 }
 
+/* A cgroup made by someone other than root is theirs, its directory and every
+ * file in it, as Linux's cgroup_kn_set_ugid: systemd --user makes app-*.scope
+ * and session cgroups under the user@UID.service it was delegated, and moves
+ * its processes into them. Root-owned, they took EACCES, and KDE's apps came up
+ * outside their scopes (Casper, 12-15). The directory takes mkdir's mode. */
+static void cg_own_creator(cgroup_t *c, mode_t mode)
+{
+	process_t *me = task_current();
+	uid_t u = task_fsuid(me);
+	gid_t g = task_fsgid(me);
+	if (u == 0 && g == 0) return;
+	uint64_t f = spin_lock_irq(&cg_lock);
+	for (int i = 0; i < CG_NFILES; i++) { c->own_uid[i] = u; c->own_gid[i] = g; c->own_mode[i] = cg_file_mode(i); c->own_set |= 1u << i; }
+	c->own_uid[CG_OWN_DIR] = u; c->own_gid[CG_OWN_DIR] = g;
+	c->own_mode[CG_OWN_DIR] = (uint16_t)(mode & 07777);
+	c->own_set |= 1u << CG_OWN_DIR;
+	spin_unlock_irq(&cg_lock, f);
+}
+
 static int cg_mkdir(vfs_inode_t *dir, const char *name, mode_t mode)
 {
-	(void)mode;
 	cg_priv_t *dp = dir->priv;
 	if (dp->gen != dp->cg->gen) return -ENOENT;
 	for (int i = 0; i < CG_NFILES; i++) if (!strcmp(name, cg_files[i])) return -EEXIST;
@@ -1073,7 +1098,10 @@ static int cg_mkdir(vfs_inode_t *dir, const char *name, mode_t mode)
 	for (cgroup_t *c = dp->cg->children; c; c = c->sibling)
 		if (!c->removed && !strcmp(c->name, name)) { spin_unlock_irq(&cg_lock, f); return -EEXIST; }
 	spin_unlock_irq(&cg_lock, f);
-	return cg_alloc(dp->cg, name, -1, -1) ? 0 : -12;
+	cgroup_t *c = cg_alloc(dp->cg, name, -1, -1);
+	if (!c) return -12;
+	cg_own_creator(c, mode);
+	return 0;
 }
 
 /* rmdir of a cgroup, as Linux cgroup_rmdir: EBUSY while it has tasks in its
