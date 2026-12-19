@@ -4223,11 +4223,9 @@ static int fill_net_if_inet6(char *buf, size_t sz)
 			pb_if6(&b, &dev->ip6_ll, ifindex, 64, 0x20, dev->name);  /* link scope */
 		if (!lo && !in6_is_unspec(&dev->ip6))
 			pb_if6(&b, &dev->ip6, ifindex, 64, 0x00, dev->name);     /* global scope */
-		for (int k = 0; k < NET_ADDR6_CONF; k++) {   /* added by root (RTM_NEWADDR) */
-			const netaddr6_t *c = &dev->ip6_conf[k];
-			if (c->used)
-				pb_if6(&b, &c->addr, ifindex, c->plen, in6_is_ll(&c->addr) ? 0x20 : 0x00, dev->name);
-		}
+		netaddr6_t c;   /* added by root (RTM_NEWADDR) */
+		for (uint32_t k = 0; ipv6_conf_get(dev, k, &c) == 0; k++)
+			pb_if6(&b, &c.addr, ifindex, c.plen, in6_is_ll(&c.addr) ? 0x20 : 0x00, dev->name);
 	}
 	return (int)(sz - b.rem);
 }

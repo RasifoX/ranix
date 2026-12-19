@@ -94,11 +94,10 @@ struct netdev;
 
 /* An IPv6 address root gave a device over rtnetlink (`ip -6 addr add`), next
  * to the link-local and SLAAC ones the kernel forms itself. Linux keeps any
- * number; a device here holds NET_ADDR6_CONF. */
-#define NET_ADDR6_CONF 8
+ * number, and so does a device here: the table grows as addresses come and
+ * is freed when the last one goes (ipv6.c). */
 typedef struct {
     in6_addr_t  addr;
-    uint8_t     used;
     uint8_t     plen;          /* prefix length, 0..128 */
     uint32_t    flags;         /* IFA_F_* as given: NODAD, NOPREFIXROUTE, ... */
     uint64_t    valid_until;   /* kernel_ticks it lapses at, 0 = forever */
@@ -118,7 +117,12 @@ typedef struct netdev {
     int         ip6_has_router;
     uint64_t    ip6_valid_until;  /* kernel_ticks the SLAAC address lapses at, 0 = never */
     uint64_t    ip6_router_until; /* kernel_ticks the default router lapses at */
-    netaddr6_t  ip6_conf[NET_ADDR6_CONF]; /* root's own addresses (RTM_NEWADDR) */
+    /* root's own addresses (RTM_NEWADDR): ip6_conf_n of ip6_conf_cap entries in
+     * the order added, found by ip6_conf_hash (2 * cap slots, each an index + 1
+     * into ip6_conf, 0 empty). ipv6.c owns all four, under its lock. */
+    netaddr6_t *ip6_conf;
+    uint32_t    ip6_conf_n, ip6_conf_cap;
+    uint32_t   *ip6_conf_hash;
 
     int       (*tx)(struct netdev *, skb_t *);
     void      (*poll)(struct netdev *);   /* hardware poll, set by driver */

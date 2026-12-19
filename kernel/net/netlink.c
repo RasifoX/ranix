@@ -404,8 +404,9 @@ static void nl_dump_addrs(nl_out_t *o, netdev_t *d, int ifindex, int family)
             nl_addr6(o, &d->ip6, 64, SCOPE_UNIVERSE, ifindex);
         nl_addr6(o, &d->ip6_ll, 64, SCOPE_LINK, ifindex);
     }
-    for (int i = 0; i < NET_ADDR6_CONF; i++)
-        if (d->ip6_conf[i].used) nl_addr6_conf(o, &d->ip6_conf[i], ifindex);
+    netaddr6_t c;
+    for (uint32_t i = 0; !o->err && ipv6_conf_get(d, i, &c) == 0; i++)
+        nl_addr6_conf(o, &c, ifindex);
 }
 
 static void nl_route4(nl_out_t *o, uint16_t flags, nl_route_t m, int ifindex,
@@ -458,15 +459,15 @@ static void nl_dump_routes6(nl_out_t *o, netdev_t *d, int ifindex)
 {
     in6_addr_t net;
     /* root's addresses: each prefix's route, unless it said noprefixroute */
-    for (int i = 0; i < NET_ADDR6_CONF; i++) {
-        const netaddr6_t *c = &d->ip6_conf[i];
-        if (!c->used || (c->flags & IN6_IFA_F_NOPREFIXROUTE)) continue;
+    netaddr6_t c;
+    for (uint32_t i = 0; !o->err && ipv6_conf_get(d, i, &c) == 0; i++) {
+        if (c.flags & IN6_IFA_F_NOPREFIXROUTE) continue;
         memset(&net, 0, sizeof(net));
         for (unsigned b = 0; b < 16; b++) {
-            unsigned keep = c->plen > b * 8 ? c->plen - b * 8 : 0;
-            net.s6[b] = keep >= 8 ? c->addr.s6[b] : (uint8_t)(c->addr.s6[b] & (0xff00 >> keep));
+            unsigned keep = c.plen > b * 8 ? c.plen - b * 8 : 0;
+            net.s6[b] = keep >= 8 ? c.addr.s6[b] : (uint8_t)(c.addr.s6[b] & (0xff00 >> keep));
         }
-        nl_route6(o, c->plen, &net, NULL, ifindex);
+        nl_route6(o, c.plen, &net, NULL, ifindex);
     }
     if (dev_is_lo(d)) {
         nl_route6(o, 128, &d->ip6, NULL, ifindex);

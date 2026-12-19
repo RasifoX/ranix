@@ -81,6 +81,11 @@ netdev_t  *ipv6_addr_dev(net_namespace_t *ns, const in6_addr_t *a);
 #define IN6_IFA_F_MANAGETEMPADDR 0x100
 #define IN6_IFA_F_NOPREFIXROUTE  0x200
 #define IN6_IFA_F_MCAUTOJOIN     0x400
+/* a copy of root's address number i on dev (0 up, in the order added):
+ * 0, or -1 past the last one */
+int        ipv6_conf_get(netdev_t *dev, uint32_t i, netaddr6_t *out);
+/* drop all of them and their table (a device going away) */
+void       ipv6_conf_free(netdev_t *dev);
 int        ipv6_addr_add(netdev_t *dev, const in6_addr_t *a, uint8_t plen, uint32_t flags,
                          uint32_t valid, uint32_t pref, int replace);
 int        ipv6_addr_del(netdev_t *dev, const in6_addr_t *a, uint8_t plen);

@@ -54,8 +54,13 @@ uint16_t ipv6_pseudo_cksum(const in6_addr_t *src, const in6_addr_t *dst,
 /* ── addresses root adds (RTM_NEWADDR) ───────────────────────
  * Linux keeps a device's IPv6 addresses in one list, the kernel's own
  * (link-local, SLAAC, loopback's ::1) beside the ones `ip -6 addr add` and
- * systemd give. Here the kernel's own keep their fields on the device and
- * root's go in a small table next to them (dev->ip6_conf). */
+ * systemd give, with no bound but memory. Here the kernel's own keep their
+ * fields on the device and root's go in a table next to them
+ * (dev->ip6_conf) that doubles when full and goes when emptied. An open
+ * hash over it keeps the per-packet "is this ours" question one probe or
+ * two however many there are. */
+
+static spinlock_t ip6_conf_lock = SPINLOCK_INIT;
 
 static int in6_prefix_eq(const in6_addr_t *a, const in6_addr_t *b, unsigned plen)
 {
@@ -66,19 +71,113 @@ static int in6_prefix_eq(const in6_addr_t *a, const in6_addr_t *b, unsigned plen
     return (a->s6[bytes] & m) == (b->s6[bytes] & m);
 }
 
+/* FNV-1a over the 16 bytes; the table has 2 * cap slots, a power of two */
+static uint32_t ip6_conf_slot(const in6_addr_t *a, uint32_t nslots)
+{
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < 16; i++) h = (h ^ a->s6[i]) * 16777619u;
+    return h & (nslots - 1);
+}
+
+static void ip6_conf_hash_put(netdev_t *dev, uint32_t idx)
+{
+    uint32_t ns = dev->ip6_conf_cap * 2;
+    uint32_t s = ip6_conf_slot(&dev->ip6_conf[idx].addr, ns);
+    while (dev->ip6_conf_hash[s]) s = (s + 1) & (ns - 1);
+    dev->ip6_conf_hash[s] = idx + 1;
+}
+
+static void ip6_conf_rehash(netdev_t *dev)
+{
+    memset(dev->ip6_conf_hash, 0, dev->ip6_conf_cap * 2 * sizeof(uint32_t));
+    for (uint32_t i = 0; i < dev->ip6_conf_n; i++) ip6_conf_hash_put(dev, i);
+}
+
+/* under ip6_conf_lock */
 static netaddr6_t *ipv6_conf_find(netdev_t *dev, const in6_addr_t *a)
 {
-    for (int i = 0; i < NET_ADDR6_CONF; i++)
-        if (dev->ip6_conf[i].used && in6_eq(&dev->ip6_conf[i].addr, a))
-            return &dev->ip6_conf[i];
+    if (!dev->ip6_conf_n) return NULL;
+    uint32_t ns = dev->ip6_conf_cap * 2;
+    for (uint32_t s = ip6_conf_slot(a, ns); dev->ip6_conf_hash[s]; s = (s + 1) & (ns - 1)) {
+        netaddr6_t *c = &dev->ip6_conf[dev->ip6_conf_hash[s] - 1];
+        if (in6_eq(&c->addr, a)) return c;
+    }
     return NULL;
+}
+
+/* under ip6_conf_lock: entry c leaves, the later ones move up a place so the
+ * order added stays, as `ip -6 addr` shows it */
+static void ipv6_conf_remove(netdev_t *dev, netaddr6_t *c)
+{
+    uint32_t i = (uint32_t)(c - dev->ip6_conf);
+    memmove(c, c + 1, (dev->ip6_conf_n - i - 1) * sizeof(*c));
+    dev->ip6_conf_n--;
+    ip6_conf_rehash(dev);
+}
+
+int ipv6_conf_get(netdev_t *dev, uint32_t i, netaddr6_t *out)
+{
+    uint64_t f = spin_lock_irq(&ip6_conf_lock);
+    int r = i < dev->ip6_conf_n ? 0 : -1;
+    if (!r) *out = dev->ip6_conf[i];
+    spin_unlock_irq(&ip6_conf_lock, f);
+    return r;
+}
+
+/* the table goes; only_empty: only if no address came in meanwhile */
+static void ipv6_conf_drop(netdev_t *dev, int only_empty)
+{
+    uint64_t f = spin_lock_irq(&ip6_conf_lock);
+    if (only_empty && dev->ip6_conf_n) { spin_unlock_irq(&ip6_conf_lock, f); return; }
+    netaddr6_t *t = dev->ip6_conf;
+    uint32_t *h = dev->ip6_conf_hash;
+    dev->ip6_conf = NULL;
+    dev->ip6_conf_hash = NULL;
+    dev->ip6_conf_n = dev->ip6_conf_cap = 0;
+    spin_unlock_irq(&ip6_conf_lock, f);
+    kfree(t);
+    kfree(h);
+}
+
+void ipv6_conf_free(netdev_t *dev) { ipv6_conf_drop(dev, 0); }
+
+/* Make room for one more: a table twice the size, filled from the old one.
+ * The allocation happens outside the lock, so another caller may have grown
+ * it meanwhile; then the new one is simply dropped. 0, or -ENOMEM. */
+static int ipv6_conf_grow(netdev_t *dev, uint32_t had)
+{
+    uint32_t cap = had ? had * 2 : 4;
+    if (cap < had) return -ENOMEM;
+    netaddr6_t *t = kmalloc(cap * sizeof(*t));
+    uint32_t *h = kmalloc(cap * 2 * sizeof(*h));
+    if (!t || !h) { kfree(t); kfree(h); return -ENOMEM; }
+    uint64_t f = spin_lock_irq(&ip6_conf_lock);
+    if (dev->ip6_conf_cap == had) {
+        if (dev->ip6_conf_n) memcpy(t, dev->ip6_conf, dev->ip6_conf_n * sizeof(*t));
+        netaddr6_t *ot = dev->ip6_conf;
+        uint32_t *oh = dev->ip6_conf_hash;
+        dev->ip6_conf = t;
+        dev->ip6_conf_hash = h;
+        dev->ip6_conf_cap = cap;
+        ip6_conf_rehash(dev);
+        t = ot;
+        h = oh;
+    }
+    spin_unlock_irq(&ip6_conf_lock, f);
+    kfree(t);
+    kfree(h);
+    return 0;
 }
 
 int ipv6_addr_owned(netdev_t *dev, const in6_addr_t *a)
 {
     if (in6_is_unspec(a)) return 0;
     if (in6_eq(a, &dev->ip6_ll) || in6_eq(a, &dev->ip6)) return 1;   /* ::1 is lo's ip6 */
-    return ipv6_conf_find(dev, a) != NULL;
+    if (!dev->ip6_conf_n) return 0;
+    uint64_t f = spin_lock_irq(&ip6_conf_lock);
+    int r = ipv6_conf_find(dev, a) != NULL;
+    spin_unlock_irq(&ip6_conf_lock, f);
+    return r;
 }
 
 netdev_t *ipv6_addr_dev(net_namespace_t *ns, const in6_addr_t *a)
@@ -89,12 +188,22 @@ netdev_t *ipv6_addr_dev(net_namespace_t *ns, const in6_addr_t *a)
     return NULL;
 }
 
+/* under ip6_conf_lock: the lifetimes and flags a new or replaced entry takes */
+static void ipv6_conf_set(netaddr6_t *c, uint8_t plen, uint32_t flags, uint32_t valid, uint32_t pref)
+{
+    c->plen        = plen;
+    c->flags       = flags;
+    c->valid_until = valid == 0xffffffffu ? 0 : kernel_ticks + (uint64_t)valid * TIMER_HZ + 1;
+    c->pref_until  = pref  == 0xffffffffu ? 0 : kernel_ticks + (uint64_t)pref  * TIMER_HZ + 1;
+}
+
 /* Linux's inet6_rtm_newaddr: an address already on the device is EEXIST
  * unless the request says replace (and not exclusive), which updates its
  * prefix length, flags and lifetimes. A valid lifetime of 0, or a preferred
  * one longer than the valid one, is EINVAL. The kernel's own addresses
  * (::1, the link-local, SLAAC's) are not root's to change: replacing one is
- * taken as done. Flags outside what Linux takes from userspace are dropped. */
+ * taken as done. Flags outside what Linux takes from userspace are dropped.
+ * There is no count limit, as on Linux: only memory running out (ENOMEM). */
 int ipv6_addr_add(netdev_t *dev, const in6_addr_t *a, uint8_t plen, uint32_t flags,
                   uint32_t valid, uint32_t pref, int replace)
 {
@@ -102,38 +211,45 @@ int ipv6_addr_add(netdev_t *dev, const in6_addr_t *a, uint8_t plen, uint32_t fla
     if (!valid || pref > valid) return -EINVAL;
     flags &= IN6_IFA_F_NODAD | IN6_IFA_F_OPTIMISTIC | IN6_IFA_F_HOMEADDRESS |
              IN6_IFA_F_MANAGETEMPADDR | IN6_IFA_F_NOPREFIXROUTE | IN6_IFA_F_MCAUTOJOIN;
+    if (in6_eq(a, &dev->ip6_ll) || in6_eq(a, &dev->ip6)) return replace ? 0 : -EEXIST;
 
-    netaddr6_t *c = ipv6_conf_find(dev, a);
-    if (!c && ipv6_addr_owned(dev, a)) return replace ? 0 : -EEXIST;
-    if (c && !replace) return -EEXIST;
-    if (!c) {
-        for (int i = 0; i < NET_ADDR6_CONF && !c; i++)
-            if (!dev->ip6_conf[i].used) c = &dev->ip6_conf[i];
-        if (!c) return -ENOSPC;
-        memset(c, 0, sizeof(*c));
-        c->addr   = *a;
-        c->cstamp = kernel_ticks;
+    for (;;) {
+        uint64_t f = spin_lock_irq(&ip6_conf_lock);
+        netaddr6_t *c = ipv6_conf_find(dev, a);
+        if (c && !replace) { spin_unlock_irq(&ip6_conf_lock, f); return -EEXIST; }
+        if (!c && dev->ip6_conf_n < dev->ip6_conf_cap) {
+            c = &dev->ip6_conf[dev->ip6_conf_n];
+            memset(c, 0, sizeof(*c));
+            c->addr   = *a;
+            c->cstamp = kernel_ticks;
+            ip6_conf_hash_put(dev, dev->ip6_conf_n++);
+        }
+        if (c) {
+            ipv6_conf_set(c, plen, flags, valid, pref);
+            spin_unlock_irq(&ip6_conf_lock, f);
+            return 0;
+        }
+        uint32_t had = dev->ip6_conf_cap;
+        spin_unlock_irq(&ip6_conf_lock, f);
+        int r = ipv6_conf_grow(dev, had);
+        if (r) return r;
     }
-    c->plen        = plen;
-    c->flags       = flags;
-    c->valid_until = valid == 0xffffffffu ? 0 : kernel_ticks + (uint64_t)valid * TIMER_HZ + 1;
-    c->pref_until  = pref  == 0xffffffffu ? 0 : kernel_ticks + (uint64_t)pref  * TIMER_HZ + 1;
-    c->used        = 1;
-    return 0;
 }
 
 /* Linux's inet6_addr_del: the address and its prefix length must both match,
  * else EADDRNOTAVAIL. SLAAC's address may go as well (it comes back with the
  * next Router Advertisement); loopback's ::1 and the link-local are part of
- * the device here and stay. */
+ * the device here and stay. The last of root's takes its table along. */
 int ipv6_addr_del(netdev_t *dev, const in6_addr_t *a, uint8_t plen)
 {
+    uint64_t f = spin_lock_irq(&ip6_conf_lock);
     netaddr6_t *c = ipv6_conf_find(dev, a);
-    if (c) {
-        if (c->plen != plen) return -EADDRNOTAVAIL;
-        memset(c, 0, sizeof(*c));
-        return 0;
-    }
+    int r = !c ? 1 : c->plen != plen ? -EADDRNOTAVAIL : 0;
+    if (!r) ipv6_conf_remove(dev, c);
+    int empty = !r && !dev->ip6_conf_n;
+    spin_unlock_irq(&ip6_conf_lock, f);
+    if (empty) ipv6_conf_drop(dev, 1);
+    if (r <= 0) return r;
     if (dev != &dev->net_ns->lo && !in6_is_unspec(&dev->ip6) && in6_eq(a, &dev->ip6)) {
         if (plen != 64) return -EADDRNOTAVAIL;
         memset(&dev->ip6, 0, sizeof(dev->ip6));
@@ -146,11 +262,20 @@ int ipv6_addr_del(netdev_t *dev, const in6_addr_t *a, uint8_t plen)
 
 void ipv6_addr_expire(netdev_t *dev)
 {
-    for (int i = 0; i < NET_ADDR6_CONF; i++) {
+    if (!dev->ip6_conf_n) return;
+    uint64_t f = spin_lock_irq(&ip6_conf_lock);
+    uint32_t keep = 0;
+    for (uint32_t i = 0; i < dev->ip6_conf_n; i++) {
         netaddr6_t *c = &dev->ip6_conf[i];
-        if (c->used && c->valid_until && kernel_ticks >= c->valid_until)
-            memset(c, 0, sizeof(*c));
+        if (c->valid_until && kernel_ticks >= c->valid_until) continue;
+        if (keep != i) dev->ip6_conf[keep] = *c;
+        keep++;
     }
+    int changed = keep != dev->ip6_conf_n;
+    dev->ip6_conf_n = keep;
+    if (changed) ip6_conf_rehash(dev);
+    spin_unlock_irq(&ip6_conf_lock, f);
+    if (changed && !keep) ipv6_conf_drop(dev, 1);
 }
 
 /* Source address: the destination itself when it is ours, then by scope as
@@ -162,13 +287,18 @@ in6_addr_t ipv6_src_for(netdev_t *dev, const in6_addr_t *dst)
     if (ipv6_addr_owned(dev, dst))           return *dst;
     if (in6_is_ll(dst) || in6_is_mcast(dst)) return dev->ip6_ll;
     if (!in6_is_unspec(&dev->ip6))           return dev->ip6;   /* SLAAC global */
-    for (int i = 0; i < NET_ADDR6_CONF; i++) {
+    in6_addr_t src = dev->ip6_ll;
+    uint64_t f = spin_lock_irq(&ip6_conf_lock);
+    for (uint32_t i = 0; i < dev->ip6_conf_n; i++) {
         netaddr6_t *c = &dev->ip6_conf[i];
-        if (c->used && !in6_is_ll(&c->addr) && !in6_eq(&c->addr, &in6addr_loopback) &&
-            !(c->pref_until && kernel_ticks >= c->pref_until))
-            return c->addr;
+        if (!in6_is_ll(&c->addr) && !in6_eq(&c->addr, &in6addr_loopback) &&
+            !(c->pref_until && kernel_ticks >= c->pref_until)) {
+            src = c->addr;
+            break;
+        }
     }
-    return dev->ip6_ll;
+    spin_unlock_irq(&ip6_conf_lock, f);
+    return src;
 }
 
 /* dst on one of our links: SLAAC's /64, or the prefix of an address root
@@ -176,12 +306,15 @@ in6_addr_t ipv6_src_for(netdev_t *dev, const in6_addr_t *dst)
 static int ipv6_on_link(netdev_t *dev, const in6_addr_t *dst)
 {
     if (!in6_is_unspec(&dev->ip6) && memcmp(dst->s6, dev->ip6.s6, 8) == 0) return 1;
-    for (int i = 0; i < NET_ADDR6_CONF; i++) {
+    if (!dev->ip6_conf_n) return 0;
+    int r = 0;
+    uint64_t f = spin_lock_irq(&ip6_conf_lock);
+    for (uint32_t i = 0; i < dev->ip6_conf_n && !r; i++) {
         netaddr6_t *c = &dev->ip6_conf[i];
-        if (c->used && !(c->flags & IN6_IFA_F_NOPREFIXROUTE) && in6_prefix_eq(dst, &c->addr, c->plen))
-            return 1;
+        r = !(c->flags & IN6_IFA_F_NOPREFIXROUTE) && in6_prefix_eq(dst, &c->addr, c->plen);
     }
-    return 0;
+    spin_unlock_irq(&ip6_conf_lock, f);
+    return r;
 }
 
 /* Can we reach dst at all? Loopback, link-local, multicast and on-link globals

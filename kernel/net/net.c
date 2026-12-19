@@ -189,6 +189,7 @@ static void net_ns_reap(void)
         skb_t *skb;
         while ((skb = netdev_rx_dequeue(&ns->lo)) != NULL) skb_free(skb);
         if (ns->owner) user_ns_put(ns->owner);
+        ipv6_conf_free(&ns->lo);
         kfree(ns->unix_reg);
         kfree(ns);
         ns = next;
