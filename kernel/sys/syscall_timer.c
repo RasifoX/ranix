@@ -25,7 +25,8 @@ typedef struct {
 	pid_t    tgid, tid;       /* tid: SIGEV_THREAD_ID's target, else 0 */
 	int      sig, notify, clock;
 	uint64_t value;           /* si_value */
-	pid_t    cpu_tid;         /* CLOCK_THREAD_CPUTIME_ID: the thread whose time counts */
+	pid_t    cpu_tid;         /* a CPU-time timer: the thread (clock 3) or process (2) whose time counts */
+	uint8_t  cpu_user;        /* CPUCLOCK_VIRT: user time only */
 	uint64_t next_ns;         /* on the timer's clock (monotonic, or CPU time); 0 = disarmed */
 	uint64_t interval_ns;
 	int      overrun;         /* timer_getoverrun: the count its last delivered signal carried */
@@ -60,10 +61,10 @@ static uint64_t ptimer_now(void)
  * where Linux looks at each tick. Read without ptimer_lock: sched_lock. */
 static int ptimer_is_cpu(int clock) { return clock == 2 || clock == 3; }
 
-static uint64_t ptimer_cpu_now(int clock, pid_t tgid, pid_t tid)
+static uint64_t ptimer_cpu_now(int clock, pid_t who, int user)
 {
-	process_t *p = proc_get(clock == 3 ? tid : tgid);
-	uint64_t ticks = p && p->tgid == tgid ? cpu_ticks_of(p, clock == 2, 0) : 0;
+	process_t *p = proc_get(who);
+	uint64_t ticks = p ? cpu_ticks_of(p, clock == 2, user) : 0;
 	proc_put(p);
 	return ticks * (NS / TIMER_HZ);
 }
@@ -74,9 +75,10 @@ static uint64_t ptimer_clock_now(int id)
 	uint64_t f = spin_lock_irq(&ptimer_lock);
 	ptimer_t *t = ptimer_find(id);
 	int clock = t ? t->clock : 1;
-	pid_t tgid = t ? t->tgid : 0, tid = t ? t->cpu_tid : 0;
+	pid_t who = t ? t->cpu_tid : 0;
+	int user = t ? t->cpu_user : 0;
 	spin_unlock_irq(&ptimer_lock, f);
-	return ptimer_is_cpu(clock) ? ptimer_cpu_now(clock, tgid, tid) : ptimer_now();
+	return ptimer_is_cpu(clock) ? ptimer_cpu_now(clock, who, user) : ptimer_now();
 }
 
 /* The timer service: POSIX timers and timerfds expire here, the thread sleeping
@@ -162,7 +164,7 @@ static void ptimer_thread(void)
 			spin_unlock_irq(&ptimer_lock, f);
 			if (!c.used || !c.next_ns) continue;
 			/* a CPU-time timer's now, read outside ptimer_lock */
-			uint64_t tnow = ptimer_is_cpu(c.clock) ? ptimer_cpu_now(c.clock, c.tgid, c.cpu_tid) : now;
+			uint64_t tnow = ptimer_is_cpu(c.clock) ? ptimer_cpu_now(c.clock, c.cpu_tid, c.cpu_user) : now;
 			f = spin_lock_irq(&ptimer_lock);
 			int fire = 0;
 			if (!t->used || t->id != c.id) { spin_unlock_irq(&ptimer_lock, f); continue; }
@@ -247,8 +249,33 @@ static ptimer_t *ptimer_find(int id)
 
 static long sys_timer_delete(int id);
 
+/* Linux's encoded CPU clock (clock_getcpuclockid, pthread_getcpuclockid; glibc's
+ * timer_create also passes CLOCK_PROCESS_CPUTIME_ID as -6 and the thread one as
+ * -2): ~pid << 3, 4 for a thread, then PROF 0, VIRT 1 or SCHED 2. Pid 0 is the
+ * caller. Becomes clock 2 or 3 and the global pid whose time counts. */
+static int ptimer_cpu_clock(int clk, process_t *me, pid_t *who, uint8_t *user)
+{
+	if ((clk & 3) == 3) return -EINVAL;
+	int thread = (clk & 4) != 0;
+	pid_t nr = (pid_t)~(clk >> 3);
+	*user = (clk & 3) == 1;
+	if (!nr) { *who = thread ? (pid_t)me->pid : me->tgid; return thread ? 3 : 2; }
+	process_t *t = proc_get_user(nr);
+	if (!t) return -EINVAL;
+	int ok = thread ? t->tgid == me->tgid : (pid_t)t->pid == t->tgid;
+	*who = (pid_t)t->pid;
+	proc_put(t);
+	return ok ? (thread ? 3 : 2) : -EINVAL;
+}
+
 static long sys_timer_create(int clk, const void *usev, int *uid)
 {
+	pid_t cpu_who = 0;
+	uint8_t cpu_user = 0;
+	if (clk < 0) {
+		clk = ptimer_cpu_clock(clk, task_current(), &cpu_who, &cpu_user);
+		if (clk < 0) return clk;
+	}
 	if (clk != CLOCK_REALTIME && clk != CLOCK_MONOTONIC && clk != CLOCK_BOOTTIME && !ptimer_is_cpu(clk))
 		return -EINVAL;
 	/* struct sigevent: union sigval is a pointer wide, so signo sits at 4 on a
@@ -283,7 +310,9 @@ static long sys_timer_create(int clk, const void *usev, int *uid)
 	if (ptimer_next_id < 0) ptimer_next_id = 1;
 	t->tgid = p->tgid;
 	t->clock = clk;
-	t->cpu_tid = (pid_t)p->pid;   /* the creating thread: CLOCK_THREAD_CPUTIME_ID's */
+	/* the creating thread or its process, unless the clock named another */
+	t->cpu_tid = cpu_who ? cpu_who : (clk == 3 ? (pid_t)p->pid : p->tgid);
+	t->cpu_user = cpu_user;
 	t->notify = usev ? ev.notify : SIGEV_SIGNAL_;
 	t->sig = usev ? ev.sig : SIGALRM;
 	t->value = usev ? (uint64_t)(uintptr_t)ev.value.p : (uint64_t)t->id;

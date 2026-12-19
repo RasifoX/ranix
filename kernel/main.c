@@ -371,7 +371,7 @@ static void mount_first_disk(void)
 			mbr_probe(bd);
 	}
 	/* Try mounting the first filesystem at /mnt. Partition slices
-	 * (named "<disk>pN" by gpt/mbr) are preferred over whole-disk
+	 * (sda1, nvme0n1p1) are preferred over whole-disk
 	 * devices so a partitioned boot disk wins /mnt over a bare
 	 * secondary disk that also carries a filesystem. */
 	int total = block_device_count();
@@ -387,8 +387,8 @@ static void mount_first_disk(void)
 		/* A protected disk is not mounted at boot in any mode: mounting one is
 		 * a decision for its owner, not a default. */
 		if (!bd || bd->kernel_only || bd->ro) continue;
-		int is_part = 0;
-		for (const char *p = bd->name; *p; p++) if (*p == 'p') { is_part = 1; break; }
+		/* a slice has a parent disk; its name says nothing since sda1 (no 'p') */
+		int is_part = bd->parent != NULL;
 		if ((pass == 0) != (is_part != 0)) continue;
 
 		/* probe for ext2 magic before attempting mount */

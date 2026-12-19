@@ -22,6 +22,7 @@
 #include <sys/wait.h>
 #include <sys/ptrace.h>
 #include <sys/syscall.h>
+#include <stdlib.h>
 
 #ifndef SYS_rseq
 #define SYS_rseq 334
@@ -167,8 +168,20 @@ static void test_bad_area(void)
 	if (!WIFEXITED(st) || WEXITSTATUS(st) != 42) fail("handler after the repair", st);
 }
 
-int main(void)
+/* glibc 2.35 and later registers its own area for every thread, so ours would
+ * be EINVAL; run again with glibc's registration turned off (musl has none) */
+extern const unsigned int __rseq_size __attribute__((weak));
+
+int main(int argc, char **argv)
 {
+	(void)argc;
+	if (&__rseq_size && __rseq_size && !getenv("RANIX_RSEQ_OWN")) {
+		setenv("GLIBC_TUNABLES", "glibc.pthread.rseq=0", 1);
+		setenv("RANIX_RSEQ_OWN", "1", 1);
+		execv("/proc/self/exe", argv);
+		fail("re-exec without glibc's area", errno);
+		return 1;
+	}
 	setvbuf(stdout, NULL, _IONBF, 0);
 	test_bad_area();
 	test_cid();

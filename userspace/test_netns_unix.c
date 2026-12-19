@@ -2,8 +2,9 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
-/* AF_UNIX names are per network namespace: abstract and path binds do not reach
- * across, abstract names do not collide, a namespace binding names until its
+/* AF_UNIX abstract names are per network namespace: they do not reach across or
+ * collide; a path name is a file, reached from any namespace that sees the file,
+ * as Linux's unix_find_bsd (systemd's PrivateNetwork=yes units reach D-Bus so); a namespace binding names until its
  * file limit (EMFILE, as Linux: there is no table to fill) leaves the others alone, and a socket keeps its namespace alive after the last process in
  * it is gone. A path name is also a file: another namespace that shares the file
  * system cannot bind a name that exists (EADDRINUSE). */
@@ -58,7 +59,7 @@ static int inside(void)
 {
 	if (unshare(CLONE_NEWNET)) return 1;
 	if (dial(ABS) != ECONNREFUSED) return 2;
-	if (dial(PATHNAME) != ECONNREFUSED) return 3;
+	if (dial(PATHNAME) != 0) return 3;   /* a path reaches across, as on Linux */
 	if (listener(PATHNAME) >= 0 || errno != EADDRINUSE) return 6;
 	int a = listener(ABS), b = listener(PATHIN);
 	if (a < 0 || b < 0) return 4;
