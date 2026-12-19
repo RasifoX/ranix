@@ -234,6 +234,10 @@ void mips_syscall_ret(arch_context_t *ctx, long v);
 #define SYS_ARCH_CACHESTAT             4451
 #define SYS_ARCH_STATMOUNT             4457
 #define SYS_ARCH_LISTMOUNT             4458
+#define SYS_ARCH_LSM_GET_SELF_ATTR     4459
+#define SYS_ARCH_LSM_SET_SELF_ATTR     4460
+#define SYS_ARCH_LSM_LIST_MODULES      4461
+#define SYS_ARCH_SET_MEMPOLICY_HOME_NODE 4450
 #define SYS_ARCH_LANDLOCK_CREATE_RULESET 4444
 #define SYS_ARCH_LANDLOCK_ADD_RULE       4445
 #define SYS_ARCH_LANDLOCK_RESTRICT_SELF  4446

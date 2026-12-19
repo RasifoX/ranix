@@ -131,8 +131,22 @@ static long sys_migrate_pages(pid_t pid, unsigned long maxnode,
 	return 0;   /* every page is on node 0 already: none left behind */
 }
 
-/* The memory-policy and page-placement calls, process_madvise, memfd_secret
- * and mseal. 1: n was one of them and *ret holds its result. */
+/* set_mempolicy_home_node(start, len, home_node, flags), Linux 5.17: the node
+ * a range's MPOL_BIND or MPOL_PREFERRED_MANY policy allocates from first. As
+ * Linux checks: start page-aligned, flags 0 and an online node (Ranix has node
+ * 0 alone), else EINVAL, and a range that wraps EINVAL. Linux passes mappings
+ * with no policy of their own by; mbind keeps none here (one node leaves
+ * nothing to choose), so every range is such and the answer is 0. */
+static long sys_set_mempolicy_home_node(uint64_t start, uint64_t len, uint64_t node, uint64_t flags)
+{
+	if ((start & (PAGE_SIZE - 1)) || flags || node != 0) return -EINVAL;
+	uint64_t span = (len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+	if ((len && !span) || start + span < start) return -EINVAL;
+	return 0;
+}
+
+/* The memory-policy and page-placement calls, process_madvise, memfd_secret,
+ * mseal and map_shadow_stack. 1: n was one of them and *ret holds its result. */
 static int syscall_numa(long n, const long *a, long *ret)
 {
 	switch (n) {
@@ -146,6 +160,15 @@ static int syscall_numa(long n, const long *a, long *ret)
 #endif
 #ifdef SYS_ARCH_MSEAL
 	case SYS_ARCH_MSEAL:          *ret = sys_mseal((uint64_t)a[0], (size_t)a[1], (unsigned long)a[2]); break;
+#endif
+	case SYS_ARCH_SET_MEMPOLICY_HOME_NODE:
+		*ret = sys_set_mempolicy_home_node((unsigned long)a[0], (unsigned long)a[1], (unsigned long)a[2], (unsigned long)a[3]);
+		break;
+#ifdef SYS_ARCH_MAP_SHADOW_STACK
+	/* map_shadow_stack (Linux 6.6, x86 CET; arm64 GCS from 6.13): Ranix gives
+	 * user space no shadow stacks, so the call answers EOPNOTSUPP as Linux does
+	 * on a CPU without them, and glibc runs without one */
+	case SYS_ARCH_MAP_SHADOW_STACK: *ret = -EOPNOTSUPP; break;
 #endif
 	case SYS_ARCH_PROCESS_MADVISE: *ret = sys_process_madvise((int)a[0], (const iovec_t *)a[1], (unsigned long)a[2], (int)a[3], (unsigned int)a[4]); break;
 	default:

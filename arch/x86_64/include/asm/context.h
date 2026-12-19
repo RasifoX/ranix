@@ -256,6 +256,11 @@ typedef struct {
 #define SYS_ARCH_CACHESTAT             451
 #define SYS_ARCH_STATMOUNT             457
 #define SYS_ARCH_LISTMOUNT             458
+#define SYS_ARCH_LSM_GET_SELF_ATTR     459
+#define SYS_ARCH_LSM_SET_SELF_ATTR     460
+#define SYS_ARCH_LSM_LIST_MODULES      461
+#define SYS_ARCH_SET_MEMPOLICY_HOME_NODE 450
+#define SYS_ARCH_MAP_SHADOW_STACK      453
 #define SYS_ARCH_MSEAL                 462
 #define SYS_ARCH_LANDLOCK_CREATE_RULESET 444
 #define SYS_ARCH_LANDLOCK_ADD_RULE       445

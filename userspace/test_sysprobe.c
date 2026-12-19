@@ -170,11 +170,8 @@ static const int frozen[] = { 206, 207, 208, 209, 210, 300, 301, 323, 333,
 	425, 426, 427 };
 
 /* Not written yet: init_module, delete_module,
- * perf_event_open, finit_module, bpf and the
- * calls from 450 on not written yet (set_mempolicy_home_node,
- * map_shadow_stack, the lsm calls) */
-static const int todo[] = { 175, 176, 298, 313, 321,
-	450, 453, 459, 460, 461 };
+ * perf_event_open, finit_module and bpf */
+static const int todo[] = { 175, 176, 298, 313, 321 };
 
 static int in(const int *set, size_t n, int nr)
 {
