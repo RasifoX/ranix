@@ -498,6 +498,8 @@ static long sys_timerfd_gettime(int fd, linux_itimerspec_t *ucur)
 
 /* ── memfd_create ────────────────────────────────────────── */
 
+static long anon_file_install(vfs_inode_t *in, vfs_file_t *f, int cloexec);
+
 static long sys_memfd_create(const char *uname, unsigned int flags)
 {
     /* As Linux: CLOEXEC, ALLOW_SEALING, HUGETLB (with a page size in bits 26-31
@@ -529,6 +531,12 @@ static long sys_memfd_create(const char *uname, unsigned int flags)
     in->mode    = S_IFREG | ((flags & 8) ? 0666 : 0777);
     /* without MFD_ALLOW_SEALING the memfd is sealed against seals (Linux) */
     in->seals   = (flags & 2) ? ((flags & 8) ? 0x20 /* F_SEAL_EXEC */ : 0) : 0x0001 /* F_SEAL_SEAL */;
+    return anon_file_install(in, f, flags & 1 /* MFD_CLOEXEC */);
+}
+
+/* A new nameless file's fd, read-write: f (zeroed, from the heap) on in. */
+static long anon_file_install(vfs_inode_t *in, vfs_file_t *f, int cloexec)
+{
     f->inode    = in;
     f->flags    = O_RDWR;
     f->refcount = 0;   /* fd_alloc takes the +1; close() frees */
@@ -543,8 +551,30 @@ static long sys_memfd_create(const char *uname, unsigned int flags)
         kfree(f);
         return fd == -1 ? -12 : fd;
     }
-    if (flags & 1) fd_set_cloexec(p->fds, fd, 1);   /* MFD_CLOEXEC */
+    if (cloexec) fd_set_cloexec(p->fds, fd, 1);
     return fd;
+}
+
+/* ── memfd_secret ──────────────────────────────────────────
+ * Linux's secret memory: an fd whose pages only its mappings reach. Only
+ * O_CLOEXEC is a flag (EINVAL else). The file cannot be read or written, only
+ * sized with ftruncate and mapped MAP_SHARED (EINVAL for a private mapping);
+ * a mapping is locked (RLIMIT_MEMLOCK, EAGAIN past it), never swapped and
+ * left out of core dumps; no other process reads it, through ptrace,
+ * /proc/<pid>/mem or process_vm_readv (VMA_SECRET). Linux also takes the pages
+ * out of the kernel's direct map; Ranix maps all RAM there in large pages, so
+ * they stay in it, reached only by the kernel's own code. A forked child shares
+ * the mapping, as on Linux. */
+static long sys_memfd_secret(unsigned int flags)
+{
+    if (flags & ~(unsigned)O_CLOEXEC) return -EINVAL;
+    vfs_inode_t *in = ramfs_create_secret();
+    if (!in) return -ENOMEM;
+    vfs_file_t *f = kmalloc(sizeof(*f));
+    if (!f) { in->iops->evict(in); return -ENOMEM; }
+    memset(f, 0, sizeof(*f));
+    in->mode = S_IFREG | 0600;   /* Linux: an anonymous inode, 0600 */
+    return anon_file_install(in, f, (flags & O_CLOEXEC) != 0);
 }
 
 /* ── inotify ─────────────────────────────────────────────── */

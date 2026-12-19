@@ -548,3 +548,24 @@ vfs_inode_t *ramfs_create_anon(void)
 	in->deferred_unlink = 1;
 	return in;
 }
+
+/* memfd_secret's file: its pages are reached only through a shared mapping, as
+ * Linux's secretmem_fops has only mmap. read and write find no op (EINVAL);
+ * fallocate and hole punching none either (EOPNOTSUPP). The pages stay in the
+ * file's own memory, which is never swapped. */
+static vfs_fops_t ramfs_secret_fops = {
+	.open  = pagefile_open,
+	.mmap  = pagefile_mmap,
+	.mmap_page = pagefile_mmap_page,
+	.alloc_bytes = pagefile_alloc_bytes,
+	.mmap_cacheable = 1,
+};
+
+vfs_inode_t *ramfs_create_secret(void)
+{
+	vfs_inode_t *in = ramfs_create_anon();
+	if (!in) return NULL;
+	in->fops = &ramfs_secret_fops;
+	in->secretmem = 1;
+	return in;
+}

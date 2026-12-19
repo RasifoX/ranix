@@ -365,6 +365,7 @@ typedef struct {
 #define SYS_ARCH_MOVE_PAGES         279
 #define SYS_ARCH_MIGRATE_PAGES      256
 #define SYS_ARCH_PROCESS_MADVISE    440
+#define SYS_ARCH_MEMFD_SECRET       447
 #define SYS_ARCH_MLOCK2            325
 #define SYS_ARCH_COPY_FILE_RANGE   326
 #define SYS_ARCH_STATX             332

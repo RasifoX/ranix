@@ -744,6 +744,7 @@ static long mmap_place(process_t *p, uint64_t addr, size_t len, int prot, int fl
 int vm_max_map_count = 65530;   /* /proc/sys/vm/max_map_count: Linux's default */
 static void mm_prefault(process_t *p, uint64_t addr, size_t len);
 static void mm_set_locked(process_t *p, uint64_t addr, size_t len, int on);
+static void mm_set_vflag(process_t *p, uint64_t addr, size_t len, uint32_t flag, int on);
 
 static long sys_mmap(uint64_t addr, size_t len, int prot, int flags, int fd, uint64_t off)
 {
@@ -795,14 +796,20 @@ static long mmap_generic(uint64_t addr, size_t len, int prot, int flags, int fd,
 	if ((off & (PAGE_SIZE - 1)) || (int64_t)off < 0) return -EINVAL;
 	/* Linux looks the file up before any other check (ksys_mmap_pgoff) */
 	uint64_t align = 0;
+	int secret = 0;
 	if (!(flags & MAP_ANONYMOUS)) {
 		vfs_file_t *f = fget(task_current()->fds, fd);
 		if (!f) return -EBADF;
 		if (f->inode->fops) align = f->inode->fops->mmap_align;
+		secret = f->inode->secretmem;
 		fput(f);
 	}
 	if (len == 0 || off + len < off) return -EINVAL;
 	if (!(flags & (MAP_SHARED | MAP_PRIVATE))) return -EINVAL;
+	/* memfd_secret's file, as Linux's secretmem_mmap: shared only, and locked
+	 * (the memlock limit is checked below, as for MAP_LOCKED) */
+	if (secret && !(flags & MAP_SHARED)) return -EINVAL;
+	if (secret) flags |= MAP_LOCKED;
 	/* MAP_SHARED_VALIDATE is MAP_SHARED that refuses a flag it does not know */
 	if ((flags & (MAP_SHARED | MAP_PRIVATE)) == (MAP_SHARED | MAP_PRIVATE)) {
 		if ((unsigned)flags & ~MAP_KNOWN_FLAGS) return -EOPNOTSUPP;
@@ -862,6 +869,7 @@ static long mmap_generic(uint64_t addr, size_t len, int prot, int flags, int fd,
 	if (picks) mutex_lock(&p->vm->map_lock);
 	long r = mmap_place(p, addr, len, prot, flags, fd, off, align, vmflags);
 	if (picks) mutex_unlock(&p->vm->map_lock);
+	if (r >= 0 && secret) mm_set_vflag(p, (uint64_t)r, len, VMA_SECRET | VMA_DONTDUMP, 1);
 	return r;
 }
 

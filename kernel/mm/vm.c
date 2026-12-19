@@ -662,6 +662,12 @@ size_t vm_access_remote(vm_space_t *vs, uint64_t va, void *kbuf, size_t n, int w
 		uint64_t lf = spin_lock_irq(&vs->fault_lock);
 		uint64_t pa = arch_vm_get_paddr(vs->root, pgva);
 		page_t *pg = pa ? paddr_to_page(pa) : NULL;
+		vma_t *hv = vma_find_locked(vs, pgva);
+		uint32_t vf = hv ? hv->flags : 0;
+		/* memfd_secret's pages: only their own mappings reach them (Linux
+		 * refuses get_user_pages on secretmem), so no ptrace, /proc/<pid>/mem
+		 * or process_vm_readv, not even of oneself */
+		if (vf & VMA_SECRET) { spin_unlock_irq(&vs->fault_lock, lf); break; }
 		if (!pg) {
 			spin_unlock_irq(&vs->fault_lock, lf);
 			if (!pa && swap_fault_at(vs, pgva) == 1) continue;   /* was out on swap: read in, again */
@@ -669,9 +675,6 @@ size_t vm_access_remote(vm_space_t *vs, uint64_t va, void *kbuf, size_t n, int w
 			break;
 		}
 		if (write) {
-			uint32_t vf = 0;
-			for (vma_t *v = vs->vmas; v; v = v->next)
-				if (pgva >= v->vaddr && pgva < v->vaddr + v->size) { vf = v->flags; break; }
 			/* A forced write (ptrace, /proc/<pid>/mem) to a mapping without
 			 * write permission must copy the page, which only a private
 			 * mapping may do: a shared one would reach the file (or the

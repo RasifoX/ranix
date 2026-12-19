@@ -412,6 +412,8 @@ typedef struct vfs_inode {
     uint8_t      nsfs;        /* a namespace file (/proc/<pid>/ns/<kind>): nsfs on Linux, fstatfs says NSFS_MAGIC */
     uint32_t     seals;     /* memfd: F_SEAL_* (fcntl F_ADD_SEALS); 0 elsewhere */
     uint8_t      memfd;     /* made by memfd_create: sealable */
+    uint8_t      secretmem; /* made by memfd_secret: mapped shared and locked only, never
+                             * dumped, never read by another process (vm_access_remote) */
     uint32_t     vma_maps;  /* VMAs mapping this inode, in every space (vma_file_attach /
                              * vma_put_file): truncate skips the walk of every
                              * address space when none does (Linux mapping_mapped) */
@@ -565,6 +567,7 @@ typedef struct {
 #define VMA_WIPEONFORK 0x1000 /* MADV_WIPEONFORK: a forked child gets it zero-filled */
 #define VMA_DONTDUMP   0x2000 /* MADV_DONTDUMP: left out of a core dump (Linux VM_DONTDUMP) */
 #define VMA_GROWSDOWN  0x8000 /* MAP_GROWSDOWN: a fault just below grows it down, a guard gap from the region under it */
+#define VMA_SECRET     0x20000 /* memfd_secret's pages: no other process reads them (ptrace, /proc/<pid>/mem, process_vm_readv), as Linux refuses GUP */
 #define VMA_MKWRITE    0x10000 /* a shared copy of a file (filecopy): pages read-only until a store asks the file for blocks (Linux page_mkwrite) */
 #define VMA_NOMERGE    0x4000 /* a fork's copy of a private anonymous region: never merged with a new one (Linux: its anon_vma is shared with the parent's) */
 
