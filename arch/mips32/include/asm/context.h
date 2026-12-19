@@ -334,6 +334,8 @@ void mips_syscall_ret(arch_context_t *ctx, long v);
 #define SYS_ARCH_PKEY_ALLOC                 4364
 #define SYS_ARCH_PKEY_FREE                  4365
 #define SYS_ARCH_STATX                      4366
+#define SYS_ARCH_NAME_TO_HANDLE_AT          4339
+#define SYS_ARCH_OPEN_BY_HANDLE_AT          4340
 #define SYS_ARCH_RSEQ                       4367
 #define SYS_ARCH_SEMGET                     4393
 #define SYS_ARCH_SEMCTL                     4394

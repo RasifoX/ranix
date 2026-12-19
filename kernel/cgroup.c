@@ -70,11 +70,14 @@ typedef struct cgroup {
 	uint16_t        own_mode[32];
 	uint32_t        refs;       /* holders; a child, a task, a space, a file count one each */
 	uint32_t        gen;        /* bumped when the struct is parked */
+	uint64_t        id;         /* the cgroup ID, never reused: its directory's inode number and
+	                             * its file handle, as Linux's kernfs node id (root 1) */
 } cgroup_t;
 
 static cgroup_t cgroup_root = { .name = "", .pids_max = -1, .nr_procs = 0, .mem_max = -1,
                                 .swap_max = -1, .mem_high = -1, .zswap_max = -1, .zswap_wb = 1,
-                                .cpu_weight = 100, .refs = 1 };
+                                .cpu_weight = 100, .refs = 1, .id = 1 };
+static uint64_t cg_next_id = 2;   /* under cg_lock */
 static cgroup_t *cg_parked;   /* released structs, linked through ->sibling */
 static spinlock_t cg_lock = SPINLOCK_INIT;
 
@@ -140,6 +143,7 @@ static cgroup_t *cg_alloc(cgroup_t *parent, const char *name, long mem_max, long
 	cg->refs       = 1;
 	cg->gen        = gen;
 	f = spin_lock_irq(&cg_lock);
+	cg->id = cg_next_id++;
 	parent->refs++;
 	cg->sibling = parent->children;
 	parent->children = cg;
@@ -1300,7 +1304,7 @@ static int cg_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 		if (c->removed) continue;
 		if (k++ == idx) {
 			int l = 0; while (c->name[l]) l++;
-			out->ino = 0; out->mode = S_IFDIR | 0755; out->next_off = idx + 1;
+			out->ino = c->id; out->mode = S_IFDIR | 0755; out->next_off = idx + 1;
 			memcpy(out->name, c->name, l); out->name[l] = '\0';
 			spin_unlock_irq(&cg_lock, f);
 			return 0;
@@ -1412,6 +1416,7 @@ static vfs_inode_t *cg_dir_inode(cgroup_t *cg)
 	if (!pr) { kfree(in); return NULL; }
 	pr->cg = cg; pr->gen = cg->gen; pr->file = -1;
 	in->priv = pr;
+	in->ino = cg->id;   /* stat's st_ino is the cgroup ID, as Linux's: name_to_handle_at's handle */
 	cg_own_apply(cg, CG_OWN_DIR, in);
 	return in;
 }
@@ -1421,7 +1426,6 @@ int cgroup_mount(vfs_mount_t *mnt, void *data)
 	(void)data;
 	vfs_inode_t *root = cg_dir_inode(&cgroup_root);
 	if (!root) return -1;
-	root->ino = 1;
 	vfs_dentry_t *rd = vfs_dentry_create(NULL, "/", root);
 	if (!rd) { kfree(root); return -1; }
 	mnt->root = rd;

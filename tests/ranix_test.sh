@@ -1042,6 +1042,7 @@ check "proc-cgroups"       "#subsys_name hierarchy num_cgroups enabled pids 0" "
 check "c-writecred"        "OK"                 "$(timeout 10 /bin/test_writecred 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # statx answers STATX_MNT_ID by path and on any descriptor (systemd 258+ unit loading)
 check "c-statxmntid"       "OK"                 "$(timeout 10 /bin/test_statxmntid 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+check "c-fhandle"          "OK"                 "$(timeout 30 /bin/test_fhandle /tmp 2>&1 | tail -1)"
 # /proc/sys files can be watched (systemd-journald watches hostname); /proc/meminfo cannot
 check "c-procsyspoll"      "OK"                 "$(timeout 10 /bin/test_procsyspoll 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # unix stream: MSG_PEEK leaves the bytes, the recvmsg after reads them (systemd 262 PID 1 varlink)

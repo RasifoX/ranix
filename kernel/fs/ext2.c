@@ -24,6 +24,7 @@
 #include <kernel/fs/ext4_csum.h>
 #include <kernel/lib/crc32c.h>
 #include <kernel/errno.h>
+#include <kernel/csprng.h>
 
 /*
  * ext2 / ext4 VFS driver. ext2 reads and writes; on ext4 a file with extents is
@@ -4147,6 +4148,9 @@ static ext2_inode_priv_t *ino_new(ext2_fs_t *fs, ext2_inode_priv_t *dp, uint16_t
 	ino_set_uid(&p->raw, task_fsuid(t));
 	ino_set_gid(&p->raw, gid);
 	if (fs->inode_size >= sizeof(ext2_inode_t)) p->raw.i_extra_isize = 32;
+	/* a fresh generation, as Linux's ext4 gives each new inode: a file handle
+	 * taken of the file that had this number before no longer opens this one */
+	csprng_bytes(&p->raw.i_generation, sizeof(p->raw.i_generation));
 	ino_stamp(fs, &p->raw, NULL, 1);
 	p->raw.i_atime = p->raw.i_mtime;
 	p->raw.i_atime_extra = p->raw.i_mtime_extra;
@@ -5051,6 +5055,7 @@ static int ext2_stat(vfs_inode_t *vi, vfs_stat_t *out)
 	out->atime = in->i_atime; out->atime_nsec = ns ? in->i_atime_extra >> 2 : 0;
 	out->mtime = in->i_mtime; out->mtime_nsec = ns ? in->i_mtime_extra >> 2 : 0;
 	out->ctime = in->i_ctime; out->ctime_nsec = ns ? in->i_ctime_extra >> 2 : 0;
+	out->generation = in->i_generation;
 	return 0;
 }
 

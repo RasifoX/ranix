@@ -502,6 +502,7 @@ static long sys_rt_tgsigqueueinfo(pid_t tgid, pid_t tid, int sig, const void *ui
 #include "sys/syscall_event.c"
 #include "sys/syscall_net.c"
 #include "sys/syscall_misc.c"
+#include "sys/syscall_fhandle.c"   /* name_to_handle_at, open_by_handle_at */
 #include "sys/syscall_mountapi.c"
 #include "sys/syscall_ptrace.c"
 #include "sys/syscall_ipc.c"
@@ -1177,6 +1178,8 @@ static int syscall_process(arch_context_t *ctx, long n, const long *a, long *ret
 	case SYS_ARCH_PRCTL:      *ret = sys_prctl((int)a[0], (uint64_t)a[1], (uint64_t)a[2], (uint64_t)a[3], (uint64_t)a[4]); break;
 	case SYS_ARCH_GETRANDOM:  *ret = sys_getrandom((void*)a[0], (size_t)a[1], (unsigned int)a[2]); break;
 	case SYS_ARCH_STATX:      *ret = sys_statx((int)a[0], (const char*)a[1], (int)a[2], (unsigned int)a[3], (linux_statx_t*)a[4]); break;
+	case SYS_ARCH_NAME_TO_HANDLE_AT: *ret = sys_name_to_handle_at((int)a[0], (const char*)a[1], (void*)a[2], (int*)a[3], (int)a[4]); break;
+	case SYS_ARCH_OPEN_BY_HANDLE_AT: *ret = sys_open_by_handle_at((int)a[0], (const void*)a[1], (int)a[2]); break;
 	case SYS_ARCH_MEMBARRIER: *ret = sys_membarrier((int)a[0], (unsigned int)a[1]); break;
 	case SYS_ARCH_RSEQ:       *ret = sys_rseq((void*)a[0], (uint32_t)a[1], (int)a[2], (uint32_t)a[3]); break;
 	case SYS_ARCH_SET_ROBUST_LIST: *ret = sys_set_robust_list((void*)a[0], (size_t)a[1]); break;

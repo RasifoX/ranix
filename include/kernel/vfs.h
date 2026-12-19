@@ -183,6 +183,8 @@ typedef struct {
     uint32_t blksize;        /* st_blksize: the filesystem's block (Linux i_blkbits); 0: 4096 */
     uint64_t attributes;     /* statx STATX_ATTR_* the file has, and those its filesystem can report */
     uint64_t attributes_mask;
+    uint32_t generation;     /* the inode's generation (ext4 i_generation): a file handle names
+                              * ino and generation, so a reused inode number is not the old file */
 } vfs_stat_t;
 
 /* ── filesystem statistics (statfs) ──────────────────────── */

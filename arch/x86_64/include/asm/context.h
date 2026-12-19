@@ -361,6 +361,8 @@ typedef struct {
 #define SYS_ARCH_MLOCK2            325
 #define SYS_ARCH_COPY_FILE_RANGE   326
 #define SYS_ARCH_STATX             332
+#define SYS_ARCH_NAME_TO_HANDLE_AT 303
+#define SYS_ARCH_OPEN_BY_HANDLE_AT 304
 #define SYS_ARCH_RSEQ              334
 #define SYS_ARCH_FACCESSAT2        439
 #define SYS_ARCH_EPOLL_PWAIT2      441
