@@ -12,6 +12,9 @@
 #include <kernel/hwdiag.h>
 #include <asm/mmu.h>
 #include <kernel/init.h>
+#include <kernel/irq.h>
+#include <kernel/proc.h>
+#include <kernel/time.h>
 
 /*
  * Minimal AHCI (SATA) block driver — polling, one SATA disk. Registers as a
@@ -65,7 +68,16 @@ typedef struct {
 	uint32_t  serr_bits;       /* every PxSERR bit seen since boot */
 	int       smart_ok;        /* IDENTIFY: SMART supported and enabled */
 	char      model[41];
+
+	/* Completion by interrupt: the issuer sleeps on wq and the MSI handler
+	 * wakes it. msi < 0: no MSI, every command is polled as before. */
+	int          msi;
+	spinlock_t   wlock;
+	wait_queue_t wq;
+	uint64_t     n_irq, n_sleep;
 } ahci_t;
+
+static int irq_was_on(void);
 
 static ahci_t g_ahci;
 
@@ -128,10 +140,26 @@ static int ahci_cmd_f(ahci_t *a, uint8_t cmd, uint8_t feature, uint8_t devbits,
 	p[0x10 / 4] = p[0x10 / 4];              /* PxIS is write-1-to-clear: drop stale errors */
 	p[0x38 / 4] = 1;                        /* PxCI: slot 0 */
 
+	/* Completion. A cached read is back in microseconds, so a short spin
+	 * first; then, with the interrupt, the issuer sleeps and the CPU is free.
+	 * It spun the whole time with interrupts off: dpkg on Casper spent 94% of
+	 * its samples in this loop, the other CPUs waited on the lock, and a ^C
+	 * was not taken until the disk was done (12-19). */
 	g = 0;
+	int sleepy = a->msi >= 0 && sched_running_now() && irq_was_on();
+	uint64_t end = sleepy ? mono_ns() + 10000000000ULL : 0;
 	while (p[0x38 / 4] & 1) {
 		if (p[0x10 / 4] & (1u << 30)) { a->n_err++; return -1; }   /* PxIS TFES: task file error */
-		if (++g > AHCI_POLL_MAX) { a->n_timeout++; kprintf(KERN_ERR "ahci: timeout lba=%lu\n", (unsigned long)lba); return -1; }
+		if (sleepy && ++g > 2000) {
+			uint64_t f = spin_lock_irq(&a->wlock);
+			if (!(p[0x38 / 4] & 1)) { spin_unlock_irq(&a->wlock, f); break; }
+			a->n_sleep++;
+			/* 2 ms at most: a lost interrupt costs no more than that */
+			sleep_on_locked_until_ns(&a->wq, &a->wlock, f, mono_ns() + 2000000ULL);
+			if (mono_ns() > end) { a->n_timeout++; kprintf(KERN_ERR "ahci: timeout lba=%lu\n", (unsigned long)lba); return -1; }
+			continue;
+		}
+		if (!sleepy && ++g > AHCI_POLL_MAX) { a->n_timeout++; kprintf(KERN_ERR "ahci: timeout lba=%lu\n", (unsigned long)lba); return -1; }
 	}
 	if (p[0x20 / 4] & 0x01) { a->n_err++; return -1; }      /* PxTFD ERR */
 	return 0;
@@ -142,8 +170,18 @@ static int ahci_cmd(ahci_t *a, uint8_t cmd, uint64_t lba, uint32_t count, int wr
 	return ahci_cmd_f(a, cmd, 0, 0x40, lba, count, write);
 }
 
-/* One command slot and one bounce buffer: only one transfer at a time. */
-static spinlock_t ahci_lock = SPINLOCK_INIT;
+/* One command slot and one bounce buffer: only one transfer at a time. A
+ * mutex, as the issuer may sleep for its completion; the block layer calls in
+ * process context (each device behind its own dev->lock mutex). */
+static mutex_t ahci_lock = MUTEX_INIT;
+
+/* interrupts were on where the command was issued: sleeping is allowed */
+static int irq_was_on(void)
+{
+	uint64_t f = irq_save();
+	irq_restore(f);
+	return (f & 0x200) != 0;   /* RFLAGS.IF */
+}
 
 static int ahci_read(block_device_t *dev, uint64_t lba, void *buf, uint64_t count)
 {
@@ -151,10 +189,10 @@ static int ahci_read(block_device_t *dev, uint64_t lba, void *buf, uint64_t coun
 	uint8_t *out = buf;
 	while (count) {
 		uint32_t n = count > (BOUNCE_BYTES / 512) ? (BOUNCE_BYTES / 512) : (uint32_t)count;
-		uint64_t f = spin_lock_irq(&ahci_lock);
+		mutex_lock(&ahci_lock);
 		int rc = ahci_cmd(a, ATA_READ_DMA, lba, n, 0);
 		if (rc == 0) memcpy(out, a->bounce, n * 512u);
-		spin_unlock_irq(&ahci_lock, f);
+		mutex_unlock(&ahci_lock);
 		if (rc != 0) return -1;
 		out += n * 512u; lba += n; count -= n;
 	}
@@ -167,10 +205,10 @@ static int ahci_write(block_device_t *dev, uint64_t lba, const void *buf, uint64
 	const uint8_t *in = buf;
 	while (count) {
 		uint32_t n = count > (BOUNCE_BYTES / 512) ? (BOUNCE_BYTES / 512) : (uint32_t)count;
-		uint64_t f = spin_lock_irq(&ahci_lock);
+		mutex_lock(&ahci_lock);
 		memcpy(a->bounce, in, n * 512u);
 		int rc = ahci_cmd(a, ATA_WRITE_DMA, lba, n, 1);
-		spin_unlock_irq(&ahci_lock, f);
+		mutex_unlock(&ahci_lock);
 		if (rc != 0) return -1;
 		in += n * 512u; lba += n; count -= n;
 	}
@@ -180,9 +218,9 @@ static int ahci_write(block_device_t *dev, uint64_t lba, const void *buf, uint64
 static int ahci_flush(block_device_t *dev)
 {
 	ahci_t *a = dev->priv;
-	uint64_t f = spin_lock_irq(&ahci_lock);
+	mutex_lock(&ahci_lock);
 	int rc = ahci_cmd(a, ATA_FLUSH_EXT, 0, 0, 0);
-	spin_unlock_irq(&ahci_lock, f);
+	mutex_unlock(&ahci_lock);
 	return rc;
 }
 
@@ -208,12 +246,14 @@ static void ahci_diag(hw_out_t *o)
 	hw_kv(o, "timeouts", a->n_timeout);
 	hw_kv(o, "busy", a->n_busy);
 	hw_kv(o, "retries", 0);
+	hw_kv(o, "irq", a->n_irq);
+	hw_kv(o, "sleeps", a->n_sleep);
 	hw_kv(o, "link_err_cmds", a->n_serr);
 	hw_kv(o, "serr_bits", a->serr_bits);
 	hw_kv(o, "smart", a->smart_ok);
 	if (a->smart_ok) {
 		static uint8_t d[512];      /* under ahci_lock */
-		uint64_t f = spin_lock_irq(&ahci_lock);
+		mutex_lock(&ahci_lock);
 		uint64_t keep_err = a->n_err;   /* a refused SMART command is not a media error */
 		int st = ahci_cmd_f(a, ATA_SMART, SMART_STATUS, 0, SMART_LBA, 0, 0);
 		/* D2H register FIS at FB + 0x40: LBA mid/high become 0xF4/0x2C when a
@@ -223,7 +263,7 @@ static void ahci_diag(hw_out_t *o)
 		int rd = ahci_cmd_f(a, ATA_SMART, SMART_READ_DATA, 0, SMART_LBA, 1, 0);
 		if (rd == 0) memcpy(d, a->bounce, sizeof d);
 		a->n_err = keep_err;
-		spin_unlock_irq(&ahci_lock, f);
+		mutex_unlock(&ahci_lock);
 		hw_ks(o, "smart_health", st != 0 ? "unknown" :
 		      (mid == 0x4F && hi == 0xC2) ? "ok" : (mid == 0xF4 && hi == 0x2C) ? "fail" : "unknown");
 		hw_kv(o, "smart_read", rd == 0);
@@ -244,8 +284,22 @@ static void ahci_diag(hw_out_t *o)
 	hw_end(o);
 }
 
+static void ahci_irq(void)
+{
+	ahci_t *a = &g_ahci;
+	volatile uint32_t *p = port_reg(a);
+	uint32_t is = p[0x10 / 4];
+	p[0x10 / 4] = is & ~(1u << 30);              /* the issuer reads TFES itself */
+	a->abar[0x08 / 4] = 1u << a->port;           /* IS: this port's */
+	a->n_irq++;
+	uint64_t f = spin_lock_irq(&a->wlock);
+	wake_up(&a->wq);
+	spin_unlock_irq(&a->wlock, f);
+}
+
 void ahci_init(void)
 {
+	g_ahci.msi = -1;   /* polled until the interrupt is set up below */
 #if defined(__x86_64__)
 	uint8_t bus, dev, fn;
 	if (pci_find_class(0x01, 0x06, 0x01, &bus, &dev, &fn) != 0) {
@@ -327,6 +381,20 @@ void ahci_init(void)
 				g_ahci.model[i] = '_';
 		g_ahci.smart_ok = (id[82] & 1) && (id[85] & 1) && id[82] != 0xFFFF;
 	}
+
+	/* Completion by MSI from here on: D2H register FIS, PIO setup, DMA setup,
+	 * set device bits, task file error. */
+	g_ahci.wlock = (spinlock_t)SPINLOCK_INIT;
+	wait_queue_init(&g_ahci.wq);
+	int vec = pci_msi_attach(bus, dev, fn, ahci_irq);
+	if (vec >= 0) {
+		p[0x10 / 4] = (uint32_t)-1;
+		g_ahci.abar[0x08 / 4] = (uint32_t)-1;
+		p[0x14 / 4] = 0x0Fu | (1u << 30);           /* PxIE: DHRE PSE DSE SDBE TFEE */
+		g_ahci.abar[0x04 / 4] |= 1u << 1;           /* GHC.IE */
+		g_ahci.msi = vec;
+	}
+	kprintf(KERN_INFO "ahci: completion by %s\n", g_ahci.msi >= 0 ? "MSI" : "polling");
 
 	block_sd_name(g_dev.name, sizeof g_dev.name);   /* sda: udev's disk rules match sd* only */
 	memcpy(g_dev.alias, "sata0", 6);
