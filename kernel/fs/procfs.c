@@ -920,6 +920,7 @@ static int fill_proc_smaps(char *buf, size_t sz, int pid, int rollup)
 		if (v->flags & VMA_DONTFORK) pb_str(&b, " dc");
 		if (v->flags & VMA_WIPEONFORK) pb_str(&b, " wf");
 		if (v->flags & (VMA_HUGE | VMA_HUGE_1G)) pb_str(&b, " ht");
+		if (v->flags & VMA_SEALED) pb_str(&b, " sl");
 		pb_char(&b, '\n');
 	}
 	spin_unlock_irq(&vs->fault_lock, lf);

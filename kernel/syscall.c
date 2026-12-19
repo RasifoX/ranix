@@ -173,6 +173,19 @@ static int vma_overlaps_locked(vm_space_t *vs, uint64_t lo, uint64_t hi)
 	return v && v->vaddr < hi;
 }
 
+/* Is a sealed VMA (mseal) in [lo, hi)? Every call that would unmap, move or
+ * reprotect the range asks first and answers EPERM, as Linux's can_modify_mm. */
+static int vma_range_sealed(vm_space_t *vs, uint64_t lo, uint64_t hi)
+{
+	if (!vs || hi <= lo) return 0;
+	int sealed = 0;
+	uint64_t f = spin_lock_irq(&vs->fault_lock);
+	for (vma_t *v = vma_first_after_locked(vs, lo); v && v->vaddr < hi && !sealed; v = v->next)
+		sealed = (v->flags & VMA_SEALED) != 0;
+	spin_unlock_irq(&vs->fault_lock, f);
+	return sealed;
+}
+
 static vma_t *vma_add_locked(vm_space_t *vs, uint64_t vaddr, uint64_t size, uint32_t flags)
 {
 	vma_t *v = kmalloc(sizeof(*v));

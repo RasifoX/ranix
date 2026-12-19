@@ -843,6 +843,10 @@ static long mmap_generic(uint64_t addr, size_t len, int prot, int flags, int fd,
 	/* MAP_FIXED maps at a user-chosen address; reject a kernel-range target so it
 	 * cannot write a PTE over the (shared) kernel half of the page tables. */
 	if ((flags & MAP_FIXED) && addr && !access_ok((void *)addr, len)) return -EINVAL;
+	/* nor replace a sealed mapping (mseal) */
+	if ((flags & MAP_FIXED) && addr &&
+	    vma_range_sealed(p->vm, addr, addr + ((len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1))))
+		return -EPERM;
 
 	/* JITs (V8, the JVM, LuaJIT) need W+X by default, as on Linux. A process
 	 * that wants W^X opts in with prctl(PR_SET_MDWE) and keeps it across exec. */
@@ -923,6 +927,7 @@ static long sys_munmap(uint64_t addr, size_t len)
 	if (len >= USER_SPAN) return -EINVAL;
 	len           = (len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
 	if (!access_ok((void *)addr, len)) return -EINVAL;   /* user range only */
+	if (vma_range_sealed(p->vm, addr, addr + len)) return -EPERM;   /* mseal */
 	/* a hole punched in the middle of one region makes two of it: at the
 	 * vm.max_map_count limit that is ENOMEM and nothing is unmapped (Linux
 	 * do_vmi_align_munmap; LTP munmap04) */
@@ -997,6 +1002,8 @@ static long mprotect_refused_locked(process_t *p, uint64_t addr, size_t len, int
 	if ((prot & PROT_WRITE) && addr < VVAR_VADDR + PAGE_SIZE && addr + len > VVAR_VADDR &&
 	    vdso_vvar_page(arch_vm_get_paddr(p->vm->root, VVAR_VADDR)))
 		return -EACCES;
+	for (vma_t *v = vma_first_after_locked(p->vm, addr); v && v->vaddr < addr + len; v = v->next)
+		if (v->flags & VMA_SEALED) return -EPERM;   /* mseal, before anything else (Linux) */
 	for (vma_t *v = vma_first_after_locked(p->vm, addr); v && v->vaddr < addr + len; v = v->next) {
 		if (v->flags & never) return -EACCES;
 		if (full && (v->vaddr < addr || v->vaddr + v->size > addr + len)) return -ENOMEM;
@@ -1427,6 +1434,71 @@ static long madv_remove(process_t *p, uint64_t addr, uint64_t end)
 	return 0;
 }
 
+/* mseal(2), Linux 6.10: seal [addr, addr + len) so that its mappings can no
+ * longer be unmapped, moved, resized, reprotected or replaced (munmap,
+ * mremap, mprotect, pkey_mprotect, mmap MAP_FIXED: EPERM), nor their read-only
+ * private contents discarded by madvise. A seal lasts as long as the mapping,
+ * is kept across fork and goes with exec. flags is reserved (EINVAL); addr must
+ * be page-aligned (EINVAL) and the whole range mapped, without gaps (ENOMEM);
+ * nothing is sealed then. Sealing what is sealed already is no error. The heap
+ * (brk) is no mapping of its own in Ranix and cannot be sealed: ENOMEM. */
+#ifdef SYS_ARCH_MSEAL   /* 64-bit only, as Linux: a 32-bit task has no mseal */
+static long sys_mseal(uint64_t addr, size_t len, unsigned long flags)
+{
+	if (flags || (addr & (PAGE_SIZE - 1))) return -EINVAL;
+	uint64_t span = ((uint64_t)len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+	if (len && !span) return -EINVAL;
+	if (addr + span < addr) return -EINVAL;
+	if (!span) return 0;
+	if (!access_ok((void *)addr, span)) return -ENOMEM;
+	process_t *p = task_current();
+	uint64_t end = addr + span;
+	uint64_t f = spin_lock_irq(&p->vm->fault_lock);
+	/* covered from addr to end without a gap; a piece split off at either end
+	 * counts against vm.max_map_count */
+	uint64_t at = addr;
+	int splits = 0;
+	for (vma_t *v = vma_first_after_locked(p->vm, addr); v && v->vaddr < end && at < end; v = v->next) {
+		if (v->vaddr > at) break;
+		if (!(v->flags & VMA_SEALED)) splits += (v->vaddr < addr) + (v->vaddr + v->size > end);
+		at = v->vaddr + v->size;
+	}
+	long r = at < end ? -ENOMEM :
+	         p->vm->map_count + (uint32_t)splits > (uint32_t)vm_max_map_count ? -ENOMEM : 0;
+	for (vma_t *v = vma_first_after_locked(p->vm, addr); !r && v && v->vaddr < end; v = v->next) {
+		if (v->flags & VMA_SEALED) continue;
+		uint64_t lo = addr > v->vaddr ? addr : v->vaddr;
+		uint64_t hi = end < v->vaddr + v->size ? end : v->vaddr + v->size;
+		if (lo == v->vaddr && hi == v->vaddr + v->size) v->flags |= VMA_SEALED;
+		else vma_split_locked(p->vm, v, lo, hi, v->flags | VMA_SEALED);
+	}
+	if (!r) vma_merge_locked(p->vm, addr, end);
+	spin_unlock_irq(&p->vm->fault_lock, f);
+	return r;
+}
+#endif
+
+/* An advice that throws away the contents of sealed read-only private memory
+ * (a sealed read-only anonymous page would come back zero) is EPERM, as Linux
+ * 6.12's can_modify_vma_madv: writable or shared memory may still be
+ * discarded, since a store could change it anyway. */
+static int madv_sealed_discard(vm_space_t *vs, uint64_t lo, uint64_t hi, int advice)
+{
+	switch (advice) {
+	case MADV_DONTNEED: case MADV_FREE: case MADV_DONTNEED_LOCKED: case MADV_REMOVE:
+	case MADV_DONTFORK: case MADV_WIPEONFORK:
+		break;
+	default:
+		return 0;
+	}
+	int refuse = 0;
+	uint64_t f = spin_lock_irq(&vs->fault_lock);
+	for (vma_t *v = vma_first_after_locked(vs, lo); v && v->vaddr < hi && !refuse; v = v->next)
+		refuse = (v->flags & VMA_SEALED) && !(v->flags & (VMA_WRITE | VMA_SHARED));
+	spin_unlock_irq(&vs->fault_lock, f);
+	return refuse;
+}
+
 static long sys_madvise(uint64_t addr, size_t len, int advice)
 {
 	process_t *p = task_current();
@@ -1446,6 +1518,7 @@ static long sys_madvise(uint64_t addr, size_t len, int advice)
 	if (end == addr) return 0;
 	/* a hole in the range is ENOMEM (Linux's madvise_walk_vmas) */
 	if (!range_mapped(p->vm, addr, end)) return -ENOMEM;
+	if (madv_sealed_discard(p->vm, addr, end, advice)) return -EPERM;
 	long chk = madv_vma_check(p, addr, end, advice);
 	if (chk) return chk;
 	switch (advice) {

@@ -131,8 +131,8 @@ static long sys_migrate_pages(pid_t pid, unsigned long maxnode,
 	return 0;   /* every page is on node 0 already: none left behind */
 }
 
-/* The memory-policy and page-placement calls, process_madvise and
- * memfd_secret. 1: n was one of them and *ret holds its result. */
+/* The memory-policy and page-placement calls, process_madvise, memfd_secret
+ * and mseal. 1: n was one of them and *ret holds its result. */
 static int syscall_numa(long n, const long *a, long *ret)
 {
 	switch (n) {
@@ -143,6 +143,9 @@ static int syscall_numa(long n, const long *a, long *ret)
 	case SYS_ARCH_MIGRATE_PAGES: *ret = sys_migrate_pages((pid_t)a[0], (unsigned long)a[1], (const unsigned long *)a[2], (const unsigned long *)a[3]); break;
 #ifdef SYS_ARCH_MEMFD_SECRET   /* not on mips: Linux gives it no number there */
 	case SYS_ARCH_MEMFD_SECRET:   *ret = sys_memfd_secret((unsigned int)a[0]); break;
+#endif
+#ifdef SYS_ARCH_MSEAL
+	case SYS_ARCH_MSEAL:          *ret = sys_mseal((uint64_t)a[0], (size_t)a[1], (unsigned long)a[2]); break;
 #endif
 	case SYS_ARCH_PROCESS_MADVISE: *ret = sys_process_madvise((int)a[0], (const iovec_t *)a[1], (unsigned long)a[2], (int)a[3], (unsigned int)a[4]); break;
 	default:

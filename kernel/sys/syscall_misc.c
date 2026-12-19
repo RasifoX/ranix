@@ -598,6 +598,10 @@ static long sys_mremap(uint64_t old_addr, size_t old_size, size_t new_size,
 		if (!have && !arch_vm_get_paddr(p->vm->root, old_addr) && !swap_pte_at(p->vm, old_addr)) return -EFAULT;
 		if (gap) return -EFAULT;
 	}
+	/* a sealed mapping (mseal) neither moves, shrinks nor grows, and a move
+	 * cannot land on one */
+	if (vma_range_sealed(p->vm, old_addr, old_addr + old_size)) return -EPERM;
+	if ((flags & 2) && vma_range_sealed(p->vm, new_addr, new_addr + new_size)) return -EPERM;
 	if (flags & 2) return mremap_fixed(p, old_addr, old_size, new_size, flags, new_addr);
 	if (new_size == old_size) return (long)old_addr;
 	if (new_size < old_size) {
