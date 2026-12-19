@@ -89,6 +89,7 @@ static vfs_iops_t sysfs_root_iops, sysfs_kernel_iops, sysfs_class_iops,
                   sysfs_hugepages2m_iops, sysfs_pstore_iops, sysfs_loopdir_iops, sysfs_queuedir_iops,
                   sysfs_devroot_iops, sysfs_devblock_iops, sysfs_blkpath_iops, sysfs_vblock_iops, sysfs_netgrp_iops,
                   sysfs_classblock_iops, sysfs_firmware_iops, sysfs_efi_iops, sysfs_empty_iops,
+                  sysfs_module_iops,
                   sysfs_ttyclass_iops, sysfs_ttydev_iops,
                   sysfs_pcidrivers_iops, sysfs_pcidrv_iops, sysfs_pciroot_iops;
 static vfs_fops_t sysfs_file_fops;
@@ -761,8 +762,9 @@ static vfs_inode_t *sysfs_root_lookup(vfs_inode_t *dir, const char *name)
 	if (strcmp(name, "power")   == 0) return power_sysfs_root();
 	if (strcmp(name, "firmware") == 0) return sysfs_dir(&sysfs_firmware_iops, -1);
 	/* modules: Ranix has none to load, but the directory is always there on
-	 * Linux and udev up to v241 failed its subsystem scan without it */
-	if (strcmp(name, "module")  == 0) return sysfs_dir(&sysfs_empty_iops, -1);
+	 * Linux (udev up to v241 failed its subsystem scan without it), with one
+	 * directory per built-in module */
+	if (strcmp(name, "module")  == 0) return sysfs_dir(&sysfs_module_iops, -1);
 	return NULL;
 }
 static int sysfs_root_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
@@ -814,6 +816,99 @@ static int sysfs_efi_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 }
 static vfs_inode_t *sysfs_empty_lookup(vfs_inode_t *dir, const char *name) { (void)dir; (void)name; return NULL; }
 static int sysfs_empty_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out) { (void)dir; (void)idx; (void)out; return -1; }
+
+/* ── /sys/module: the Linux modules whose work Ranix does built in ──────────
+ * Linux shows a directory here for every loaded module and for built-in ones
+ * (with parameters or a version); kmod reads a directory without an
+ * initstate file as a built-in module, and scripts and units test
+ * /sys/module/NAME to see whether a driver is there. Each entry below names
+ * the Linux module and stands for Ranix code that does its job on that arch;
+ * a filesystem's entry goes with its CONFIG_FS_ option. The same list is the
+ * image's /lib/modules/$(uname -r)/modules.builtin (tools/modules-builtin.sh),
+ * so modprobe and systemd-modules-load call these built in instead of
+ * failing to find them. One entry per line: the tool reads them. */
+#define MOD_X86  1
+#define MOD_ARM  2
+#define MOD_MIPS 4
+#define MOD_ALL  (MOD_X86 | MOD_ARM | MOD_MIPS)
+#if defined(__x86_64__)
+#define MOD_HERE MOD_X86
+#elif defined(__aarch64__)
+#define MOD_HERE MOD_ARM
+#else
+#define MOD_HERE MOD_MIPS
+#endif
+static const struct { const char *name; uint8_t arch, on; } builtin_modules[] = {
+	{ "ahci",          MOD_X86, 1 },   /* drivers/block/ahci.c */
+	{ "libahci",       MOD_X86, 1 },
+	{ "libata",        MOD_X86, 1 },   /* drivers/block/ata.c */
+	{ "nvme",          MOD_X86, 1 },   /* drivers/block/nvme.c */
+	{ "nvme_core",     MOD_X86, 1 },
+	{ "virtio_blk",    MOD_X86 | MOD_ARM, 1 },
+	{ "loop",          MOD_ALL, 1 },   /* drivers/block/loop.c */
+	{ "zram",          MOD_ALL, 1 },   /* drivers/block/zram.c */
+	{ "xhci_hcd",      MOD_X86, 1 },   /* drivers/usb/xhci.c */
+	{ "xhci_pci",      MOD_X86, 1 },
+	{ "uhci_hcd",      MOD_X86, 1 },   /* drivers/usb/uhci.c */
+	{ "usbhid",        MOD_X86, 1 },   /* drivers/usb/hid_kbd.c */
+	{ "hid_generic",   MOD_X86, 1 },
+	{ "usb_storage",   MOD_X86, 1 },   /* drivers/usb/usb_bot.c */
+	{ "virtio_pci",    MOD_X86, 1 },   /* drivers/virtio/virtio_pci.c */
+	{ "virtio_net",    MOD_X86 | MOD_ARM, 1 },
+	{ "e1000",         MOD_X86, 1 },   /* drivers/net/e1000.c */
+	{ "r8169",         MOD_X86, 1 },   /* drivers/net/rtl8168.c */
+	{ "mt7921e",       MOD_X86, 1 },   /* drivers/net/mt7922.c */
+	{ "genet",         MOD_ARM, 1 },   /* drivers/net/bcmgenet.c */
+	{ "snd_hda_intel", MOD_X86, 1 },   /* drivers/sound/hda.c */
+	{ "iTCO_wdt",      MOD_X86, 1 },   /* drivers/watchdog/itco.c */
+	{ "i8042",         MOD_X86, 1 },   /* drivers/input/ps2 */
+	{ "atkbd",         MOD_X86, 1 },
+	{ "psmouse",       MOD_X86, 1 },
+	{ "evdev",         MOD_ALL, 1 },   /* drivers/input/input_dev.c */
+	{ "i915",          MOD_X86, 1 },   /* drivers/gpu/drm/i915 */
+	{ "virtio_gpu",    MOD_X86, 1 },   /* drivers/gpu/drm/virtio */
+	{ "kvm",           MOD_X86, 1 },   /* arch/x86_64/kvm*.c, vmx.c */
+	{ "kvm_intel",     MOD_X86, 1 },
+	{ "af_packet",     MOD_ALL, 1 },   /* kernel/net/socket.c */
+	{ "ipv6",          MOD_ALL, 1 },   /* kernel/net/ipv6.c */
+	{ "ext4",          MOD_ALL, IS_ENABLED(CONFIG_FS_EXT2) },   /* kernel/fs/ext2.c */
+	{ "ext2",          MOD_ALL, IS_ENABLED(CONFIG_FS_EXT2) },
+	{ "fat",           MOD_ALL, IS_ENABLED(CONFIG_FS_FAT) },    /* kernel/fs/fat.c */
+	{ "vfat",          MOD_ALL, IS_ENABLED(CONFIG_FS_FAT) },
+	{ "msdos",         MOD_ALL, IS_ENABLED(CONFIG_FS_FAT) },
+	{ "isofs",         MOD_ALL, IS_ENABLED(CONFIG_FS_ISO9660) },   /* kernel/fs/iso9660.c */
+	{ "overlay",       MOD_ALL, IS_ENABLED(CONFIG_FS_OVERLAY) },   /* kernel/fs/overlay.c */
+	{ "exfat",         MOD_ALL, 1 },   /* kernel/fs/exfat.c */
+	{ "ntfs3",         MOD_ALL, 1 },   /* kernel/fs/ntfs.c */
+};
+#define BUILTIN_MODULES (sizeof builtin_modules / sizeof builtin_modules[0])
+
+static int builtin_module_here(size_t i)
+{
+	return (builtin_modules[i].arch & MOD_HERE) && builtin_modules[i].on;
+}
+
+static vfs_inode_t *sysfs_module_lookup(vfs_inode_t *dir, const char *name)
+{
+	(void)dir;
+	for (size_t i = 0; i < BUILTIN_MODULES; i++)
+		if (builtin_module_here(i) && !strcmp(name, builtin_modules[i].name))
+			return sysfs_dir(&sysfs_empty_iops, -1);
+	return NULL;
+}
+
+static int sysfs_module_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	(void)dir;
+	for (size_t i = idx; i < BUILTIN_MODULES; i++) {
+		if (!builtin_module_here(i)) continue;
+		out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = (uint32_t)i + 1;
+		put_str(out->name, builtin_modules[i].name);
+		out->name[strlen(builtin_modules[i].name)] = '\0';
+		return 0;
+	}
+	return -1;
+}
 
 /* ── /sys/kernel ─────────────────────────────────────────────── */
 static const struct { const char *name; int type; } kernel_files[] = {
@@ -2042,6 +2137,7 @@ static vfs_iops_t sysfs_mm_iops       = { .lookup = sysfs_mm_lookup,       .read
 static vfs_iops_t sysfs_firmware_iops = { .lookup = sysfs_firmware_lookup, .readdir = sysfs_firmware_readdir };
 static vfs_iops_t sysfs_efi_iops      = { .lookup = sysfs_efi_lookup,      .readdir = sysfs_efi_readdir      };
 static vfs_iops_t sysfs_empty_iops    = { .lookup = sysfs_empty_lookup,    .readdir = sysfs_empty_readdir    };
+static vfs_iops_t sysfs_module_iops   = { .lookup = sysfs_module_lookup,   .readdir = sysfs_module_readdir   };
 static vfs_iops_t sysfs_thp_iops      = { .lookup = sysfs_thp_lookup,      .readdir = sysfs_thp_readdir      };
 static vfs_iops_t sysfs_hugepages_iops   = { .lookup = sysfs_hugepages_lookup,   .readdir = sysfs_hugepages_readdir   };
 static vfs_iops_t sysfs_hugepages2m_iops = { .lookup = sysfs_hugepages2m_lookup, .readdir = sysfs_hugepages2m_readdir };

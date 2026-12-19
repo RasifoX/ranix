@@ -22,10 +22,22 @@ in the tree shows the answer, it says unknown.
 4. Optionally an initramfs, given to GRUB with `module2`.
 
 There are no kernel modules: drivers are built in (`.config`). A distribution
-does not need `/lib/modules/VERSION`, `modprobe` finds nothing to load.
+needs no `.ko` files under `/lib/modules/VERSION`.
 The module calls answer as Linux does for a module it cannot load:
 `init_module` and `finit_module` say ENOEXEC ("Invalid module format"),
 `delete_module` ENOENT, and all three EPERM without CAP_SYS_MODULE.
+
+For `modprobe` and `systemd-modules-load` to call a module whose work Ranix
+does built in "builtin" rather than "not found" (a `modules-load.d` entry
+such as `loop`), install the list of those modules for the release `uname -r` reports, into
+the image's root:
+
+    make ARCH=x86_64 modules_install DESTDIR=/path/to/root
+
+This writes `lib/modules/6.6.0-ranix/modules.builtin` and runs `depmod` when
+it is there (else run `depmod 6.6.0-ranix` in the image). A release changed
+with `ranix.linux_release=` needs the same directory under its name.
+The same names appear as directories in `/sys/module`.
 
 ## Boot with GRUB
 
@@ -156,7 +168,7 @@ Unknown, being measured:
 - Block devices are not named as on Linux (a SATA disk's partition is
   `sata0p3`, not `sda3`). Refer to filesystems by UUID, PARTUUID or label,
   not by device name.
-- No loadable modules, no `/lib/modules`.
+- No loadable modules; `/lib/modules/VERSION` holds only the built-in list.
 - x86_64 needs a 64-bit CPU; aarch64 and mips32 are in the tree, but no
   distribution has been put on them.
 

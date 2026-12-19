@@ -1183,6 +1183,18 @@ install:
 	else rm -f $$map.tmp; echo "  SKIP    System.map (no nm that reads this image)"; fi
 	@echo "  INSTALL $(DESTDIR)$(INSTALL_PATH)/ranix-$(KERNELRELEASE)"
 
+# The Linux modules whose work Ranix does built in, as modules.builtin under
+# the release uname -r reports, the way Linux's modules_install leaves it: kmod
+# then calls them built in (docs/DISTRO.md). The list is /sys/module's.
+UTS_RELEASE := $(shell sed -n 's/^\#define RANIX_LINUX_RELEASE "\(.*\)"/\1/p' kernel/ksyms.c)
+modules_install:
+	@test -n "$(UTS_RELEASE)" || { echo "modules_install: no release found in kernel/ksyms.c" >&2; exit 1; }
+	install -d $(DESTDIR)/lib/modules/$(UTS_RELEASE)
+	sh tools/modules-builtin.sh $(ARCH) $(DOTCONFIG) > $(DESTDIR)/lib/modules/$(UTS_RELEASE)/modules.builtin
+	touch $(DESTDIR)/lib/modules/$(UTS_RELEASE)/modules.order
+	@if command -v depmod >/dev/null 2>&1; then depmod -b $(or $(DESTDIR),/) $(UTS_RELEASE); \
+	else echo "  SKIP    depmod (not found): run depmod $(UTS_RELEASE) on the target"; fi
+
 # Ranix's own user ABI headers as <ranix/*.h>. A libc is built against the
 # Linux 6.6 UAPI headers, which Ranix keeps (docs/BUILDING.md).
 headers_install:
@@ -1195,6 +1207,8 @@ help:
 	@echo '  all              - initramfs + kernel'
 	@echo '  install          - copy the kernel to $$(DESTDIR)$$(INSTALL_PATH)/ranix-$(KERNELRELEASE)'
 	@echo '                     and its System.map (INSTALL_PATH=$(INSTALL_PATH))'
+	@echo '  modules_install  - modules.builtin (the built-in Linux module names) to'
+	@echo '                     $$(DESTDIR)/lib/modules/$(UTS_RELEASE), then depmod'
 	@echo '  headers_install  - Ranix UAPI headers to $$(INSTALL_HDR_PATH)/include/ranix'
 	@echo '                     (INSTALL_HDR_PATH=$(INSTALL_HDR_PATH))'
 	@echo '  kernelrelease    - print the release ($(KERNELRELEASE))'
