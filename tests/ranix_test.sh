@@ -1350,6 +1350,7 @@ check "c-bigdir"     "OK"  "$(timeout 15 /bin/test_bigdir 2>/dev/null | tail -1)
 check "c-ramchurn"   "OK"  "$(timeout 120 /bin/test_ramchurn 2>/dev/null | tail -1)"
 check "c-ptysweep"   "OK"  "$(timeout 10 /bin/test_ptysweep 2>/dev/null | tail -1)"
 check "c-ptyfull"    "OK"  "$(timeout 15 /bin/test_ptyfull 2>/dev/null | tail -1)"
+check "c-contwrite"   "OK"  "$(timeout 30 /bin/test_contwrite 2>&1 | tail -1)"
 check "c-envsweep"   "OK"  "$(timeout 10 /bin/test_envsweep 2>/dev/null | tail -1)"
 check "c-siguncatch" "OK"  "$(timeout 8 /bin/test_siguncatch 2>/dev/null | tail -1)"
 check "c-tcp"        "OK"  "$(timeout 10 /bin/test_tcp 2>/dev/null)"

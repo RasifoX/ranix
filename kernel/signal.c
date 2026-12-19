@@ -814,7 +814,12 @@ int task_has_actionable_signal(void)
 		int sig = __builtin_ctzll(mask) + 1;
 		mask &= mask - 1;
 		void (*handler)(int) = p->sighand->actions[sig - 1].sa_handler;
-		if (sig == SIGCONT) return 1;   /* always resumes a stopped task */
+		/* SIGCONT resumed a stopped task when it was sent (sig_cont_stop_locked).
+		 * Left at SIG_DFL or SIG_IGN it has nothing more to do, and Linux drops
+		 * it unless a tracer wants to see it: a blocked write or read goes on
+		 * waiting. systemd sends SIGTERM then SIGCONT, and a daemon's write to a
+		 * busy terminal came back short. Only a handler makes it count. */
+		if (sig == SIGCONT && !p->tracer && (!handler || (uintptr_t)handler == 1)) continue;
 		if ((uintptr_t)handler == 1) continue;   /* SIG_IGN */
 		if (!handler && sig_default_stop(sig)) return 1;
 		if (!handler && !sig_default_kill(sig)) continue; /* SIG_DFL non-fatal */
