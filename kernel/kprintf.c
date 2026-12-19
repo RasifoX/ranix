@@ -99,6 +99,7 @@ size_t kprintf_read_log(char *dst, size_t max)
 }
 
 size_t kprintf_log_len(void) { return log_len; }
+uint64_t kprintf_log_total(void) { return log_total; }   /* /dev/kmsg SEEK_END */
 
 /* One whole line of the log, for /dev/kmsg. *pos counts bytes ever logged, so
  * it means the same line however often the ring has wrapped since. The line

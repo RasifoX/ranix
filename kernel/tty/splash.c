@@ -234,12 +234,16 @@ static void replay_log(void)
 	fb_tty_flush();
 }
 
-/* LOCK HELD. The log replaces the boot screen; from now on every line shows. */
-static void reveal_locked(void)
+/* LOCK HELD. The log replaces the boot screen. Asked for (Esc, "log"): from
+ * now on every line shows. Lifted by an error or a stall: the console keeps
+ * the level the command line set, as Linux's quiet does after a failed unit;
+ * it was raised for good, and the login prompt drowned in every later
+ * service's start and stop (Casper, 12-19). */
+static void reveal_locked(int asked)
 {
 	if (state == SPL_OFF || state == SPL_LOG) return;
 	state = SPL_LOG;
-	klog_set_console_level(KLOG_INFO);
+	if (asked) klog_set_console_level(KLOG_INFO);
 	if (fb_tty_get_graphics()) { replay_pending = 1; return; }
 	replay_log();
 }
@@ -253,13 +257,13 @@ static void splash_tick(void)
 	uint64_t f = spin_lock_irq(&splash_lock);
 	int visible = fb_tty_get_cover() && !fb_tty_get_graphics();
 	if (err_flag || (esc_flag && visible)) {
-		reveal_locked();
+		reveal_locked(esc_flag && visible);
 	} else if (state == SPL_BOOT && done_at && kernel_ticks - done_at > (uint64_t)DONE_S * TIMER_HZ) {
 		state = SPL_OFF;                     /* no desktop came: the text console, as it is */
 		fb_tty_set_cover(0);
 	} else if (kernel_ticks - last_change > (uint64_t)stall_s * TIMER_HZ) {   /* a boot or a shutdown that hangs */
 		kprintf(KERN_WARN "splash: %s stalled for %u s, showing the log\n", state == SPL_BOOT ? "boot" : "shutdown", stall_s);
-		reveal_locked();
+		reveal_locked(0);
 	}
 	esc_flag = err_flag = 0;
 	spin_unlock_irq(&splash_lock, f);
@@ -371,7 +375,7 @@ long splash_ctl_write(const char *w, size_t n)
 	if (!fb) return 0;                       /* no boot screen on this boot: nothing to do */
 	uint64_t f = spin_lock_irq(&splash_lock);
 	if (word_is(w, n, "log")) {
-		reveal_locked();
+		reveal_locked(1);
 	} else if (word_is(w, n, "done")) {
 		if (state == SPL_BOOT) {
 			percent = 100;

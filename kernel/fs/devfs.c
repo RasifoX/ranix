@@ -326,47 +326,47 @@ static int kmsg_level(const char *kb, size_t n, size_t *plen)
 }
 
 /* Every line of a write may start with its own "<N>"; a line with only the
- * prefix logs an empty line at that level. */
+ * prefix logs an empty line at that level, a line with none logs at info. */
 #define KMSG_RECORD_MAX 1024
+
+/* one whole line at its level: the console decides once for the line. It was
+ * printed a character at a time, the first at the line's level and the rest
+ * as continuations, and under quiet the console dropped the first character
+ * and showed the rest ("ystemd[1]: ..."), every info line of every service. */
+static void kmsg_emit(int lv, char *t, size_t n)
+{
+	char keep = t[n];
+	t[n] = '\0';   /* kprintf has no precision: the line ends here for the call */
+	switch (lv) {
+	case 1:  kprintf(KERN_ERR "%s\n", t); break;
+	case 2:  kprintf(KERN_WARN "%s\n", t); break;
+	case 4:  kprintf(KERN_DEBUG "%s\n", t); break;
+	default: kprintf(KERN_INFO "%s\n", t); break;
+	}
+	t[n] = keep;
+}
 
 static ssize_t kmsg_write(vfs_file_t *f, const void *buf, size_t len)
 {
 	(void)f;
-	char kb[256], last = 0;
-	size_t done = 0;
-	int bol = 1;                                 /* at the start of a line */
-	/* one write is one record, at most 1024 bytes (Linux PRINTKRB_RECORD_MAX):
-	 * a longer one went to the console a character at a time, a CPU held for
-	 * as long as it took */
+	/* one write is one record, at most 1024 bytes (Linux PRINTKRB_RECORD_MAX) */
 	if (len > KMSG_RECORD_MAX) return -EINVAL;
-	while (done < len) {
-		size_t n = len - done < sizeof(kb) ? len - done : sizeof(kb);
-		if (copy_fop_from_user(kb, (const uint8_t *)buf + done, n) != 0) break;
-		for (size_t i = 0; i < n; i++) {
-			size_t pl = 0;
-			int lv = bol ? kmsg_level(kb + i, n - i, &pl) : -1;
-			if (lv > 0) {
-				i += pl;
-				/* opens the line at its level; a bare prefix is an empty line */
-				last = i < n ? kb[i] : '\n';
-				/* each format a literal: the compiler checks every one (-Wformat=2) */
-				switch (lv) {
-				case 1:  kprintf(KERN_ERR "%c", last); break;
-				case 2:  kprintf(KERN_WARN "%c", last); break;
-				case 3:  kprintf(KERN_INFO "%c", last); break;
-				default: kprintf(KERN_DEBUG "%c", last); break;
-				}
-				if (i >= n) { bol = 1; continue; }
-			} else {
-				last = kb[i];
-				kprintf(KERN_CONT "%c", last);
-			}
-			bol = kb[i] == '\n';
-		}
-		done += n;
+	static char kb[KMSG_RECORD_MAX + 1];
+	static mutex_t kmsg_wlock = MUTEX_INIT;   /* for kb */
+	mutex_lock(&kmsg_wlock);
+	if (copy_fop_from_user(kb, buf, len) != 0) { mutex_unlock(&kmsg_wlock); return -EFAULT; }
+	size_t i = 0;
+	while (i < len) {
+		size_t pl = 0;
+		int lv = kmsg_level(kb + i, len - i, &pl);
+		if (lv > 0) i += pl;
+		size_t e = i;
+		while (e < len && kb[e] != '\n') e++;
+		if (lv > 0 || e > i) kmsg_emit(lv > 0 ? lv : 3, kb + i, e - i);
+		i = e + 1;
 	}
-	if (done && last != '\n') kprintf(KERN_CONT "\n");   /* a write is one line */
-	return (ssize_t)done;
+	mutex_unlock(&kmsg_wlock);
+	return (ssize_t)len;
 }
 
 /* POLLIN|POLLRDNORM while a record waits, POLLERR|POLLPRI as well once the
@@ -378,8 +378,20 @@ static int kmsg_poll(vfs_file_t *f)
 	return r == 2 ? 0x0001 | 0x0040 | 0x0008 | 0x0002 : r ? 0x0001 | 0x0040 : 0;
 }
 
+/* Linux's devkmsg_llseek: SEEK_SET 0 the oldest record, SEEK_END (and
+ * SEEK_DATA) past the newest, so a reader takes only what comes next
+ * (journald, dmesg -w); any other offset EINVAL, SEEK_CUR ESPIPE. */
+static off_t kmsg_seek(vfs_file_t *f, off_t off, int whence)
+{
+	if (off) return -EINVAL;
+	if (whence == 0) { f->pos = 0; return 0; }
+	if (whence == 2 || whence == 3) { f->pos = (off_t)kprintf_log_total(); return 0; }
+	return -ESPIPE;
+}
+
 static vfs_fops_t kmsg_fops = {
 	.read  = kmsg_read,
+	.seek  = kmsg_seek,
 	.write = kmsg_write,
 	.write_record = 1,   /* systemd writev()s "<30>", "systemd", "[1]: ", text: one line */
 	.poll  = kmsg_poll,

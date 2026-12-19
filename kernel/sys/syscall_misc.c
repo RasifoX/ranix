@@ -6,6 +6,7 @@
 #include <kernel/pathbuf.h>
 #include <kernel/pid_namespace.h>
 #include <kernel/capabilities.h>
+#include <kernel/user_namespace.h>
 #include <kernel/block.h>
 #include <kernel/cpumask.h>
 #include <kernel/mm/vm.h>
@@ -2379,7 +2380,8 @@ static long sys_prctl(int option, uint64_t arg2, uint64_t arg3, uint64_t arg4, u
 		return arg2 > CAP_LAST_CAP_NR ? -EINVAL : !(p->cap_bset_dropped & (1ULL << arg2));
 	case PR_CAPBSET_DROP:   /* the bounding set: what an exec as root may gain (LTP capset02) */
 		if (arg2 > CAP_LAST_CAP_NR) return -EINVAL;
-		if (!capable_task(p, CAP_SETPCAP)) return -EPERM;
+		/* in its own user namespace, as Linux (PrivateUsers=yes units) */
+		if (!ns_capable_task(p, p->user_ns, CAP_SETPCAP)) return -EPERM;
 		p->cap_bset_dropped |= 1ULL << arg2;
 		return 0;
 	case 36: { /* PR_SET_CHILD_SUBREAPER: the flag is the thread group's, kept on its leader */
@@ -2405,7 +2407,7 @@ static long sys_prctl(int option, uint64_t arg2, uint64_t arg3, uint64_t arg4, u
 		if ((((old & SECURE_ALL_LOCKS) >> 1) & (old ^ (uint32_t)arg2)) ||   /* a locked flag changes */
 		    (old & SECURE_ALL_LOCKS & ~(uint32_t)arg2) ||                   /* a lock is released */
 		    (arg2 & ~(unsigned long)(SECURE_ALL_LOCKS | SECURE_ALL_BITS)) ||
-		    !capable_task(p, CAP_SETPCAP))
+		    !ns_capable_task(p, p->user_ns, CAP_SETPCAP))   /* its own namespace's, as Linux */
 			return -EPERM;
 		p->securebits = (uint32_t)arg2;
 		return 0;

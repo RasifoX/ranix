@@ -863,6 +863,7 @@ check "devtmpfs-blknode" "b"        "$([ -b /dev/sda ] || [ -b /dev/vda ] && ech
 check "devtmpfs-blkread" "EFI PART" "$(dd if=/dev/sda bs=1 skip=512 count=8 2>/dev/null || dd if=/dev/vda bs=1 skip=512 count=8 2>/dev/null)"
 check "c-sdname"         "OK"       "$(timeout 10 /bin/test_sdname 2>&1 | tail -1)"
 check "c-kmsgseq"        "OK"       "$(timeout 10 /bin/test_kmsgseq 2>&1 | tail -1)"
+check "c-capbsetns"       "OK"       "$(timeout 10 /bin/test_capbsetns 2>&1 | tail -1)"
 check "c-unixnetns"       "OK"       "$(timeout 10 /bin/test_unixnetns 2>&1 | tail -1)"
 check "c-inotifyfionread" "OK"     "$(timeout 10 /bin/test_inotifyfionread /tmp 2>&1 | tail -1)"
 check "devperm-eacces"  "OK"        "$(timeout 8 /bin/test_devperm 2>/dev/null)"
