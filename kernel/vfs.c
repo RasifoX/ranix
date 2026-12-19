@@ -2424,6 +2424,29 @@ int vfs_fstype_count(void)
  * namespace by it, and machine-id-commit's switch back failed with EUCLEAN */
 mnt_namespace_t init_mnt_ns = { .refcount = 1, .inum = 0xEFFFFFF8UL, .mounts = NULL };
 
+/* Where a filesystem type is mounted, in every mount namespace: the paths, each
+ * once, NUL-separated in out (cap bytes); their count. For a filesystem that
+ * announces changes to inotify by path (cgroup.events), as Linux's fsnotify
+ * reaches a watch whichever mount it was made through. */
+int vfs_mount_paths_of(const char *fstype, char *out, int cap)
+{
+	int used = 0, n = 0;
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	for (mnt_namespace_t *ns = &init_mnt_ns; ns; ns = ns->ns_next)
+		for (vfs_mount_t *m = ns->mounts; m; m = m->next) {
+			if (!m->fstype || strcmp(m->fstype, fstype) || !m->mnt_path[0]) continue;
+			int dup = 0;
+			for (int p = 0; p < used && !dup; p += (int)strlen(out + p) + 1) dup = !strcmp(out + p, m->mnt_path);
+			int l = (int)strlen(m->mnt_path);
+			if (dup || used + l + 1 > cap) continue;
+			memcpy(out + used, m->mnt_path, (size_t)l + 1);
+			used += l + 1;
+			n++;
+		}
+	spin_unlock_irq(&vfs_lock, f);
+	return n;
+}
+
 /* every table, for umount_one: a dentry's pins come from all of them. Caller
  * holds vfs_lock. */
 static void mnt_ns_link(mnt_namespace_t *ns)

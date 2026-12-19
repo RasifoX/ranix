@@ -876,6 +876,7 @@ check "c-kmsgseq"        "OK"       "$(timeout 10 /bin/test_kmsgseq 2>&1 | tail 
 check "c-capbsetns"       "OK"       "$(timeout 10 /bin/test_capbsetns 2>&1 | tail -1)"
 check "c-ptracekill"      "OK"       "$(timeout 10 /bin/test_ptracekill 2>&1 | tail -1)"
 check "c-bindstatfs"      "OK"       "$(timeout 10 /bin/test_bindstatfs 2>&1 | tail -1)"
+check "c-cgevents"        "OK"       "$(timeout 20 /bin/test_cgevents 2>&1 | tail -1)"
 check "c-shmpressure"     "OK"       "$(timeout 120 /bin/test_shmpressure /mnt 2>&1 | tail -1)"
 check "c-waitsig"         "OK"       "$(timeout 20 /bin/test_waitsig 2>&1 | tail -1)"
 check "c-unixnetns"       "OK"       "$(timeout 10 /bin/test_unixnetns 2>&1 | tail -1)"

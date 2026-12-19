@@ -619,6 +619,7 @@ typedef struct mnt_namespace {
 } mnt_namespace_t;
 
 extern mnt_namespace_t init_mnt_ns;
+int vfs_mount_paths_of(const char *fstype, char *out, int cap);
 mnt_namespace_t *current_mnt_ns(void);
 mnt_namespace_t *mnt_ns_get(mnt_namespace_t *ns);
 void             mnt_ns_put(mnt_namespace_t *ns);

@@ -19,6 +19,7 @@
 #include <kernel/mm/vm.h>
 #include <kernel/mm/hugetlb.h>
 #include <kernel/proc.h>
+#include <kernel/cgroup.h>
 #include <kernel/lib/string.h>
 #include <kernel/pstore.h>
 #include <kernel/watchdog.h>
@@ -672,6 +673,7 @@ void kernel_main(void)
 	thermal_guard_init();           /* package temperature limit until ACPI drives the fan */
 	rescue_init();                  /* udp rescue channel + /dev/rescue (kernel/rescue.c) */
 	claim_init();                   /* /dev/claim: visible resource claims (kernel/claim.c) */
+	cgroup_events_init();           /* cgroup.events: populated changes reach inotify (kernel/cgroup.c) */
 	swap_kswapd_start();            /* the memory keeper: swap drain, leak scan; reclaim once swap is on */
 	mm_reclaim_ready = 1;           /* per-CPU areas exist: a failed allocation may reclaim (buddy.c) */
 	heap_trace_init();              /* kfree's deep trail on test and trace kernels (heap.c) */

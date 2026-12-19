@@ -22,6 +22,7 @@ void *cgroup_fork_target(struct vfs_file *f, int *err);
 void cgroup_exit(struct process *p);
 
 void cgroup_register(void);
+void cgroup_events_init(void);
 int  cgroup_mount(struct vfs_mount *mnt, void *data);
 
 /* memory controller (cg = a process's ->cgroup, void to keep cgroup_t opaque).

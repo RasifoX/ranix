@@ -62,6 +62,9 @@ typedef struct cgroup {
 	int             cpu_weight; /* cpu.weight: 1..10000, default 100 */
 	uint8_t         subtree;    /* cgroup.subtree_control: CG_C_* its children get */
 	uint8_t         removed;    /* rmdir took it: gone from the tree, still held by what charges it */
+	uint8_t         populated;  /* cgroup.events' populated as last noted (nr_procs > 0) */
+	uint8_t         ev_pending; /* on cg_ev_list, its change not yet announced */
+	struct cgroup  *ev_next;
 	/* chown/chmod of its files (index CG_*) and its directory (CG_OWN_DIR), kept
 	 * here since their inodes are made afresh at each lookup: delegation */
 	uint32_t        own_set;
@@ -598,6 +601,72 @@ int cgroup_proc_path(process_t *p, char *buf, int sz)
 	return pos;
 }
 
+/* ── cgroup.events ───────────────────────────────────────────────
+ * systemd learns that a unit's cgroup emptied from cgroup.events' populated
+ * line, by inotify (IN_MODIFY): cgroup v2 has nothing else. Without the file a
+ * scope whose processes were gone stayed "abandoned", and every ssh login left
+ * a logind session closing for good. A count crossing zero is noted under
+ * cg_lock (the cgroup held), announced after it. */
+static cgroup_t *cg_ev_list;   /* under cg_lock */
+
+/* cg_lock held, and often sched_lock too (fork, exit, migrate): only noted here */
+static void cg_flip_note(cgroup_t *start)
+{
+	for (cgroup_t *c = start; c && c->parent; c = c->parent) {   /* the root has no cgroup.events */
+		uint8_t now = c->nr_procs > 0;
+		if (now == c->populated) continue;
+		c->populated = now;
+		if (c->ev_pending) continue;
+		c->ev_pending = 1;
+		c->refs++;
+		c->ev_next = cg_ev_list;
+		cg_ev_list = c;
+	}
+}
+
+/* Announces the noted changes with no lock held, a tenth of a second at most
+ * after them: inotify takes its own locks and allocates. */
+static void cg_events_thread(void)
+{
+	char *mnts = kmalloc(4096), *path = kmalloc(1024);
+	for (;;) {
+		task_sleep_until(kernel_ticks + (TIMER_HZ / 10 ? TIMER_HZ / 10 : 1));
+		if (!mnts || !path || !cg_ev_list) continue;
+		int nm = vfs_mount_paths_of("cgroup2", mnts, 4096);
+		for (;;) {
+			char rel[512];
+			const char *chain[16];
+			int k = 0, pos = 0, removed;
+			uint64_t f = spin_lock_irq(&cg_lock);
+			cgroup_t *c = cg_ev_list;
+			if (!c) { spin_unlock_irq(&cg_lock, f); break; }
+			cg_ev_list = c->ev_next;
+			c->ev_pending = 0;
+			for (cgroup_t *x = c; x && x->parent && k < 16; x = x->parent) chain[k++] = x->name;
+			for (int j = k - 1; j >= 0; j--) {
+				rel[pos++] = '/';
+				for (int q = 0; chain[j][q] && pos < 480; q++) rel[pos++] = chain[j][q];
+			}
+			rel[pos] = '\0';
+			removed = c->removed;
+			cg_put_locked(c);
+			spin_unlock_irq(&cg_lock, f);
+			if (removed || !vfs_inotify_hook) continue;
+			/* through every place cgroup2 is mounted: watches are kept by path */
+			for (int i = 0, o = 0; i < nm; i++, o += (int)strlen(mnts + o) + 1) {
+				int l = (int)strlen(mnts + o);
+				if (l + pos + 16 > 1024) continue;
+				memcpy(path, mnts + o, (size_t)l);
+				if (l == 1) l = 0;   /* mounted at "/" */
+				memcpy(path + l, rel, (size_t)pos + 1);
+				vfs_inotify_hook(path, 0x2 /* IN_MODIFY */, "cgroup.events");   /* the directory's watchers */
+				memcpy(path + l + pos, "/cgroup.events", 15);
+				vfs_inotify_hook(path, 0x2, NULL);                               /* the file's */
+			}
+		}
+	}
+}
+
 /* ── charge / uncharge (subtree counts, limit check) ─────────── */
 
 /* Reserve one pid in cg's subtree; fails if any ancestor is at its limit. */
@@ -611,6 +680,7 @@ static int cg_charge(cgroup_t *cg)
 		}
 	for (cgroup_t *c = cg; c; c = c->parent) c->nr_procs++;
 	cg->refs++;
+	cg_flip_note(cg);
 	spin_unlock_irq(&cg_lock, f);
 	return 0;
 }
@@ -620,6 +690,7 @@ static void cg_uncharge(cgroup_t *cg)
 	uint64_t f = spin_lock_irq(&cg_lock);
 	for (cgroup_t *c = cg; c; c = c->parent)
 		if (c->nr_procs > 0) c->nr_procs--;
+	cg_flip_note(cg);
 	cg_put_locked(cg);
 	spin_unlock_irq(&cg_lock, f);
 }
@@ -683,6 +754,8 @@ int cgroup_migrate(void *fromp, void *top, long n, vm_space_t *vm)
 		if (vm->mem_cg) cg_put_locked(vm->mem_cg);
 		vm->mem_cg = to;
 	}
+	cg_flip_note(from);
+	cg_flip_note(to);
 	spin_unlock_irq(&cg_lock, f);
 	return 0;
 }
@@ -692,14 +765,14 @@ int cgroup_migrate(void *fromp, void *top, long n, vm_space_t *vm)
 enum { CG_PROCS = 0, CG_PIDS_MAX, CG_PIDS_CURRENT, CG_CONTROLLERS, CG_MEM_MAX, CG_MEM_CUR,
        CG_FREEZE, CG_CPU_WEIGHT, CG_SUBTREE, CG_KILL, CG_MEM_STAT, CG_SWAP_CUR,
        CG_MEM_MIN, CG_MEM_LOW, CG_MEM_HIGH, CG_SWAP_MAX, CG_ZSWAP_MAX, CG_ZSWAP_WB, CG_OOM_GROUP,
-       CG_CPU_PRESSURE, CG_MEM_PRESSURE, CG_IO_PRESSURE, CG_NFILES };
+       CG_CPU_PRESSURE, CG_MEM_PRESSURE, CG_IO_PRESSURE, CG_EVENTS, CG_NFILES };
 static const char *cg_files[] = { "cgroup.procs", "pids.max", "pids.current", "cgroup.controllers",
                                   "memory.max", "memory.current", "cgroup.freeze", "cpu.weight",
                                   "cgroup.subtree_control", "cgroup.kill", "memory.stat",
                                   "memory.swap.current",
                                   "memory.min", "memory.low", "memory.high", "memory.swap.max",
                                   "memory.zswap.max", "memory.zswap.writeback", "memory.oom.group",
-                                  "cpu.pressure", "memory.pressure", "io.pressure" };
+                                  "cpu.pressure", "memory.pressure", "io.pressure", "cgroup.events" };
 _Static_assert(sizeof cg_files / sizeof *cg_files == CG_NFILES, "a name per cgroupfs file");
 
 /* cgroup.kill and the memory limits and protections are not in the root, as
@@ -713,7 +786,7 @@ static int cg_file_shown(const cgroup_t *cg, int file)
 	 * hostnamed and the rest failed at step NAMESPACE (Casper, c1507). Shown
 	 * again once such a bind works. */
 	if (cg->parent && file == CG_MEM_PRESSURE) return 0;
-	return cg->parent || (file != CG_KILL && (file < CG_MEM_MIN || file > CG_OOM_GROUP));
+	return cg->parent || (file != CG_KILL && file != CG_EVENTS && (file < CG_MEM_MIN || file > CG_OOM_GROUP));
 }
 
 /* task_cg is cg or below it (cgroup.kill's walk, under sched_lock: the
@@ -1061,6 +1134,12 @@ static ssize_t cg_file_read(vfs_file_t *f, void *buf, size_t len)
 	case CG_FREEZE:
 		tmp[n++] = pr->cg->frozen ? '1' : '0'; tmp[n++] = '\n';
 		break;
+	case CG_EVENTS:   /* Linux's: whether a task is in the subtree, whether it is frozen */
+		memcpy(tmp, "populated ", 10); n = 10;
+		tmp[n++] = pr->cg->nr_procs > 0 ? '1' : '0';
+		memcpy(tmp + n, "\nfrozen ", 8); n += 8;
+		tmp[n++] = pr->cg->frozen ? '1' : '0'; tmp[n++] = '\n';
+		break;
 	case CG_CPU_WEIGHT:
 		n = cg_putlong(tmp, pr->cg->cpu_weight ? pr->cg->cpu_weight : 100); tmp[n++] = '\n';
 		break;
@@ -1256,7 +1335,8 @@ static vfs_fops_t cg_file_fops = { .open = cg_file_open, .read = cg_file_read, .
 
 static uint16_t cg_file_mode(int file)
 {
-	return file == CG_PIDS_CURRENT || file == CG_CONTROLLERS || file == CG_MEM_STAT || file == CG_SWAP_CUR ? 0444
+	return file == CG_PIDS_CURRENT || file == CG_CONTROLLERS || file == CG_MEM_STAT || file == CG_SWAP_CUR ||
+	       file == CG_EVENTS ? 0444
 	     : file == CG_KILL ? 0200 : 0644;
 }
 
@@ -1436,6 +1516,12 @@ int cgroup_mount(vfs_mount_t *mnt, void *data)
 	if (!rd) { kfree(root); return -1; }
 	mnt->root = rd;
 	return 0;
+}
+
+/* the thread that announces cgroup.events changes (once threads can start) */
+void cgroup_events_init(void)
+{
+	proc_create("cgroup_events", cg_events_thread);
 }
 
 void cgroup_register(void)
