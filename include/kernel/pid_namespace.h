@@ -33,6 +33,7 @@ typedef struct pid_namespace {
 	struct process      **map;       /* nr -> process (NULL for init ns: uses proctab) */
 	int                   map_cap;
 	int                   dead;      /* reaper exited: ns is being torn down */
+	struct vfs_file      *acct;      /* acct(2)'s file for this ns, NULL: off (kernel/acct.c) */
 } pid_namespace_t;
 
 extern pid_namespace_t init_pid_ns;

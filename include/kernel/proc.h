@@ -141,6 +141,7 @@ typedef struct process {
 	uint8_t         preempted;      /* left the CPU still runnable (or is new), not asleep: queues without preempting */
 	uint8_t         yielding;       /* in arch_yield, a voluntary switch: gives the CPU up even to a busier task */
 	uint8_t         execed;         /* has run exec since its fork (Linux !PF_FORKNOEXEC): its parent's setpgid is EACCES */
+	uint8_t         acct_passed;    /* task_exit has asked whether it is its group's last task */
 	uint64_t        io_id;          /* its I/O context, for kcmp(KCMP_IO): 0 none yet; CLONE_IO shares one */
 	uint64_t        ticks;          /* total CPU ticks (utime + stime) */
 	uint64_t        utime_ticks;    /* ticks spent in user mode */

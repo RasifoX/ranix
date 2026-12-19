@@ -583,6 +583,7 @@ check "c-processmadvise"  "OK"                 "$(timeout 30 /bin/test_processma
 check "c-memfdsecret"     "OK"                 "$(timeout 30 /bin/test_memfdsecret 2>&1 | tail -1)"
 check "c-kexecfile"       "OK"                 "$(timeout 30 /bin/test_kexecfile /tmp 2>&1 | tail -1)"
 check "c-quotactl"        "OK"                 "$(timeout 30 /bin/test_quotactl / 2>&1 | tail -1)"
+check "c-acct"            "OK"                 "$(timeout 60 /bin/test_acct /tmp 2>&1 | tail -1)"
 check "c-sysprobe"        "OK"                 "$(timeout 120 /bin/test_sysprobe 2>&1 | tail -1)"
 check "c-execonly"        "OK"                 "$(timeout 30 /bin/test_execonly 2>&1 | tail -1)"
 check "c-cfrcheck-ext"     "OK"                 "$(timeout 30 /bin/test_cfrcheck /mnt 2>&1 | tail -1)"

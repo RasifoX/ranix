@@ -1525,8 +1525,26 @@ void vfork_release(process_t *c)
 	}
 }
 
+/* Is p the last task of its thread group to reach task_exit? Asked once per
+ * task under sched_lock, so when threads end together exactly one says yes
+ * (Linux: the group's live count reaching 0). */
+static int exit_group_last(process_t *p)
+{
+	int last = 1;
+	uint64_t f = spin_lock_irq(&sched_lock);
+	p->acct_passed = 1;
+	for (process_t *t = proctab[0]->next; t && t != proctab[0]; t = t->next)
+		if (t != p && t->tgid == p->tgid && !t->acct_passed && t->state != PROC_DEAD) {
+			last = 0;
+			break;
+		}
+	spin_unlock_irq(&sched_lock, f);
+	return last;
+}
+
 /* What the thread leaves in user memory, done while p->vm is still live and
- * outside sched_lock (futex before sched): clear_child_tid, robust futexes. */
+ * outside sched_lock (futex before sched): clear_child_tid, robust futexes,
+ * and the accounting record of a group's last task. */
 static void exit_user_state(process_t *p)
 {
 	uint32_t *cctid = p->clear_child_tid;
@@ -1563,6 +1581,8 @@ static void exit_user_state(process_t *p)
 	landlock_put(p->landlock);
 	p->landlock = NULL;
 	keys_release(p);
+	/* the process's accounting record, while its memory is mapped (its size goes in) */
+	if (exit_group_last(p) && !p->kthread) acct_group_exit(p);
 }
 
 /* Controlling-terminal hangup: when a session leader exits, SIGHUP+SIGCONT

@@ -48,6 +48,7 @@
 #include <kernel/tty/tty_core.h>
 #include <kernel/errno.h>
 #include <kernel/landlock.h>
+#include <kernel/acct.h>
 
 
 static process_t **proctab;

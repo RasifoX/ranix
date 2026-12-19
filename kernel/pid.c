@@ -17,6 +17,7 @@
 #include <kernel/sync.h>
 #include <kernel/lib/string.h>
 #include <kernel/nsproxy.h>
+#include <kernel/acct.h>
 
 
 pid_namespace_t init_pid_ns = {
@@ -50,6 +51,7 @@ void pid_ns_put(pid_namespace_t *ns)
 		if (!last) return;
 		pid_namespace_t *parent = ns->parent;   /* drop our ref to it next */
 		if (ns->map) kfree(ns->map);
+		acct_ns_release(ns);
 		kfree(ns);
 		ns = parent;                             /* tail-recurse without nesting the lock */
 	}

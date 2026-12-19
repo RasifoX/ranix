@@ -1046,6 +1046,31 @@ static long sys_mknodat(int dirfd, const char *path, mode_t mode, uint64_t dev)
 	return do_mknod(kp, mode, dev);
 }
 
+/* acct(2): name a file to append a record to for every process that ends in
+ * the caller's pid namespace (kernel/acct.c), or NULL to stop. As Linux:
+ * CAP_SYS_PACCT, else EPERM; the file is opened for appending, so the open's
+ * own errors come back (ENOENT, EACCES, EISDIR, EROFS); one that is no
+ * regular file is EACCES. A new file replaces the one before. */
+#define CAP_SYS_PACCT_ 20
+static long sys_acct(const char *upath)
+{
+	process_t *p = task_current();
+	if (!capable_task(p, CAP_SYS_PACCT_)) return -EPERM;
+	if (!upath) { acct_set(p, NULL); return 0; }
+	PATHBUF(kp);
+	if (!kp) return -ENOMEM;
+	long r = resolve_path(kp, -100 /* AT_FDCWD */, upath);
+	if (r) return r;
+	long fd = vfs_open(kp, O_WRONLY | O_APPEND, 0);
+	if (fd == -1 || fd == -2) return -ENOENT;
+	if (fd < 0) return fd;
+	vfs_file_t *f = fd_remove(p->fds, (int)fd);
+	if (!f) return -EBADF;
+	if (!S_ISREG(f->inode->mode)) { fput(f); return -EACCES; }
+	acct_set(p, f);
+	return 0;
+}
+
 static long sys_sync(void)
 {
 #if IS_ENABLED(CONFIG_FS_EXT2)

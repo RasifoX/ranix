@@ -169,10 +169,10 @@ static const int no_linux[] = { 134, 156, 174, 177, 178, 180, 181, 182, 183,
 static const int frozen[] = { 206, 207, 208, 209, 210, 300, 301, 323, 333,
 	425, 426, 427 };
 
-/* Not written yet: getdents, acct, init_module, delete_module,
+/* Not written yet: getdents, init_module, delete_module,
  * perf_event_open, finit_module, bpf and the
  * calls from 450 on (set_mempolicy_home_node .. mseal, but fchmodat2) */
-static const int todo[] = { 78, 163, 175, 176, 298, 313, 321,
+static const int todo[] = { 78, 175, 176, 298, 313, 321,
 	450, 451, 453, 454, 455, 456, 457, 458, 459, 460, 461, 462 };
 
 static int in(const int *set, size_t n, int nr)
