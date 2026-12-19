@@ -1023,8 +1023,19 @@ static unix_key_t unix_key(const char *path, int pathlen)
     return k;
 }
 
+/* Whose table holds a name: a pathname socket is a file, reached from any
+ * network namespace that sees the file, as Linux's unix_find_bsd; only an
+ * abstract name belongs to the namespace. Kept per namespace, a service with
+ * PrivateNetwork=yes could not reach /run/dbus/system_bus_socket: polkit,
+ * hostnamed and every unit so sandboxed failed (Casper, 12-19). */
+static net_namespace_t *unix_reg_ns(net_namespace_t *ns, const char *path)
+{
+    return path[0] ? &init_net_ns : ns;
+}
+
 static socket_t *unix_reg_find_locked(net_namespace_t *ns, const unix_key_t *k)
 {
+    ns = unix_reg_ns(ns, k->path);
     unix_bind_t *unix_reg = ns->unix_reg;
     for (int i = 0; i < ns->unix_reg_cap; i++) {
         unix_bind_t *b = &unix_reg[i];
@@ -1190,7 +1201,7 @@ static int unix_reg_slot_locked(net_namespace_t *ns, uint64_t *f)
 
 static int unix_reg_add(const char *path, int pathlen, socket_t *s)
 {
-    net_namespace_t *ns = s->net_ns;
+    net_namespace_t *ns = unix_reg_ns(s->net_ns, path);
     unix_key_t k = unix_key(path, pathlen);   /* the socket file just made */
     uint64_t f = spin_lock_irq(&unix_reg_lock);
     int slot = unix_reg_slot_locked(ns, &f);
@@ -1210,6 +1221,7 @@ static int unix_reg_add(const char *path, int pathlen, socket_t *s)
  * answer to no name any more. */
 static void unix_reg_unname(net_namespace_t *ns, const char *path, int pathlen)
 {
+    ns = unix_reg_ns(ns, path);
     uint64_t f = spin_lock_irq(&unix_reg_lock);
     for (int i = 0; i < ns->unix_reg_cap; i++) {   /* by the name: their file is gone */
         unix_bind_t *b = &ns->unix_reg[i];
@@ -1224,13 +1236,19 @@ static void unix_reg_unname(net_namespace_t *ns, const char *path, int pathlen)
 static void unix_reg_remove(socket_t *s)
 {
     uint64_t f = spin_lock_irq(&unix_reg_lock);
-    unix_bind_t *unix_reg = s->net_ns->unix_reg;   /* under the lock: a bind may grow it */
-    for (int i = 0; i < s->net_ns->unix_reg_cap; i++) {
-        if (unix_reg[i].sock == s) {
-            unix_reg[i].sock    = NULL;
-            unix_reg[i].pathlen = 0;
-            unix_reg[i].ino     = 0;
-            break;
+    /* its own namespace's table (an abstract name) or the shared one (a path) */
+    net_namespace_t *tabs[2] = { s->net_ns, &init_net_ns };
+    for (int t = 0; t < 2; t++) {
+        if (t && tabs[1] == tabs[0]) break;
+        unix_bind_t *unix_reg = tabs[t]->unix_reg;   /* under the lock: a bind may grow it */
+        for (int i = 0; i < tabs[t]->unix_reg_cap; i++) {
+            if (unix_reg[i].sock == s) {
+                unix_reg[i].sock    = NULL;
+                unix_reg[i].pathlen = 0;
+                unix_reg[i].ino     = 0;
+                spin_unlock_irq(&unix_reg_lock, f);
+                return;
+            }
         }
     }
     spin_unlock_irq(&unix_reg_lock, f);
