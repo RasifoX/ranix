@@ -2881,7 +2881,12 @@ static void recvmsg_unix_cmsg(socket_t *s, void *umsg, k_msghdr m,
     cmsg_out_init(&o, &m);
     if (ts->set && s->type != SOCK_STREAM) cmsg_put_tstamp(&o, s, ts->sec, ts->nsec);
     if (s->so_passcred && have_cred) {
-        uint32_t cred[3] = { (uint32_t)cr_pid, cr_uid, cr_gid };   /* struct ucred */
+        /* as the receiver sees the sender, as Linux's scm_recv: the pid in its
+         * pid namespace (0 when the sender is not visible there), the ids in
+         * its user namespace (the overflow id when unmapped) */
+        user_namespace_t *uns = current_user_ns();
+        uint32_t cred[3] = { (uint32_t)pid_to_user((pid_t)cr_pid),   /* struct ucred */
+                             from_kuid(uns, cr_uid), from_kgid(uns, cr_gid) };
         cmsg_put(&o, 2 /* SCM_CREDENTIALS */, cred, sizeof(cred));
     }
     /* SCM_PIDFD with SO_PASSPIDFD, after the credentials as in Linux: a new
@@ -3529,7 +3534,8 @@ static long sock_peercred_get(const socket_t *s, void *val, uint32_t *len, uint3
 	struct { int32_t pid; uint32_t uid, gid; } uc = { 0, 0xffffffffu, 0xffffffffu };
 	if (s->pc_set) {
 		uc.pid = (int32_t)pid_to_user((pid_t)s->pc.pid);
-		uc.uid = s->pc.uid; uc.gid = s->pc.gid;
+		uc.uid = from_kuid(current_user_ns(), s->pc.uid);
+		uc.gid = from_kgid(current_user_ns(), s->pc.gid);
 	}
 	uint32_t cp = ulen < sizeof(uc) ? ulen : sizeof(uc);
 	if (cp && copy_to_user(val, &uc, cp) != 0) return -EFAULT;
