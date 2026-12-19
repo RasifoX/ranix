@@ -87,12 +87,14 @@ static vfs_iops_t sysfs_root_iops, sysfs_kernel_iops, sysfs_class_iops,
                   sysfs_pci_iops, sysfs_pcidev_iops, sysfs_pcidev_entry_iops,
                   sysfs_mm_iops, sysfs_thp_iops, sysfs_hugepages_iops,
                   sysfs_hugepages2m_iops, sysfs_pstore_iops, sysfs_loopdir_iops, sysfs_queuedir_iops,
-                  sysfs_devroot_iops, sysfs_devblock_iops, sysfs_devlink_iops,
+                  sysfs_devroot_iops, sysfs_devblock_iops, sysfs_blkpath_iops, sysfs_vblock_iops, sysfs_netgrp_iops,
                   sysfs_classblock_iops, sysfs_firmware_iops, sysfs_efi_iops, sysfs_empty_iops,
-                  sysfs_sublink_iops, sysfs_ttyclass_iops, sysfs_ttydev_iops,
+                  sysfs_ttyclass_iops, sysfs_ttydev_iops,
                   sysfs_pcidrivers_iops, sysfs_pcidrv_iops, sysfs_pciroot_iops;
 static vfs_fops_t sysfs_file_fops;
-static vfs_inode_t *sysfs_blocklink(int i);
+static int net_on_pci(int pci1);
+static vfs_inode_t *blk_path_lookup(int pci1, const char *pre, int plen, const char *name);
+static int blk_path_readdir(int pci1, const char *pre, int plen, uint32_t k, vfs_dirent_t *out);
 static const struct { const char *name; uint8_t maj, min; } sysfs_ttys[] = {
 	{ "console", 5, 1 }, { "tty", 5, 0 }, { "ptmx", 5, 2 }, { "tty0", 4, 0 },
 	{ "tty1", 4, 1 }, { "tty2", 4, 2 }, { "tty3", 4, 3 }, { "tty4", 4, 4 }, { "tty5", 4, 5 }, { "tty6", 4, 6 },
@@ -100,8 +102,6 @@ static const struct { const char *name; uint8_t maj, min; } sysfs_ttys[] = {
 #define SYSFS_NTTYS (int)(sizeof sysfs_ttys / sizeof sysfs_ttys[0])
 static int sysfs_tty_fill(int type, int i, char *tmp);
 #define SYSFS_SEEN ((void *)1)   /* vfs_file_t.priv of a sysfs file read since open */
-enum { SUBLINK_BLOCK_DISK, SUBLINK_BLOCK_PART, SUBLINK_NET };   /* a "subsystem" link's target */
-static vfs_inode_t *sysfs_sublink(int which);
 static vfs_fops_t sysfs_dir_fops = { 0 };
 
 static vfs_inode_t *sysfs_dir(vfs_iops_t *iops, int dev)
@@ -358,14 +358,47 @@ static int blk_uevent_env(const block_device_t *b, char *tmp)
 	return n;
 }
 
-/* The device's sysfs directory below /sys: /block/DISK, /block/DISK/PART.
- * This is the DEVPATH its events carry, and where /sys/class/block/NAME and
- * /sys/dev/block/MAJ:MIN lead. */
-static int blk_devpath(const block_device_t *b, char *o)
+/* The device's directory below /sys, as Linux places it: below the device its
+ * driver says it sits on (the PCI function, then the driver's own directories:
+ * ".../0000:00:17.0/ata1/host0/target0:0:0/0:0:0:0/block/sda"), else
+ * /devices/virtual/block/NAME; a partition inside its disk's. This is the
+ * DEVPATH its events carry, and where /sys/block/NAME, /sys/class/block/NAME
+ * and /sys/dev/block/MAJ:MIN lead. Length, or -1 when it does not fit in cap. */
+static int blk_home(const block_device_t *b, char *o, int cap)
 {
-	int n = put_str(o, "/block/");
-	if (b->parent) { n += put_str(o + n, b->parent->name); o[n++] = '/'; }
+	int n;
+	if (b->parent) {
+		n = blk_home(b->parent, o, cap - 34);
+		if (n < 0) return -1;
+		o[n++] = '/';
+	} else if (b->sysfs_pci) {
+		n = sysfs_pci_devpath(b->sysfs_pci - 1, o, cap - 34 - (int)sizeof b->sysfs_dir);
+		if (n < 0) return -1;
+		if (b->sysfs_dir[0]) { o[n++] = '/'; n += put_str(o + n, b->sysfs_dir); }
+		o[n++] = '/';
+	} else {
+		if (cap < 24 + 34) return -1;
+		n = put_str(o, "/devices/virtual/block/");
+	}
 	n += put_str(o + n, b->name);
+	o[n] = '\0';
+	return n;
+}
+
+/* A network interface's directory: ADDR/net/NAME below its PCI function, else
+ * /devices/virtual/net/NAME (lo, tunnels, bridges) */
+static int net_home(const netdev_t *d, char *o, int cap)
+{
+	int n;
+	if (d->sysfs_pci) {
+		n = sysfs_pci_devpath(d->sysfs_pci - 1, o, cap - 16);
+		if (n < 0) return -1;
+		n += put_str(o + n, "/net/");
+	} else {
+		if (cap < 22 + 16) return -1;
+		n = put_str(o, "/devices/virtual/net/");
+	}
+	n += put_str(o + n, d->name);
 	o[n] = '\0';
 	return n;
 }
@@ -374,10 +407,10 @@ static int blk_devpath(const block_device_t *b, char *o)
  * for udev to make): called when one is registered */
 void sysfs_block_uevent(block_device_t *b, const char *action)
 {
-	char env[160], path[80];
+	char env[160], path[256];
 	if (!b || b->kernel_only) return;
 	int n = blk_uevent_env(b, env);
-	blk_devpath(b, path);
+	if (blk_home(b, path, sizeof path) < 0) return;
 	uevent_emit(action, path, "block", env, (size_t)n);
 }
 
@@ -586,7 +619,7 @@ static ssize_t sysfs_uevent_write(sysfs_priv_t *pr, const void *buf, size_t len)
 		block_device_t *b = block_device_get(pr->dev);
 		if (!b) return -ENODEV;
 		n = blk_uevent_env(b, env);
-		blk_devpath(b, path);
+		if (blk_home(b, path, sizeof path) < 0) return -ENODEV;
 		subsys = "block";
 	} else if (pr->type == SF_PCI_UEVENT) {
 		n = sysfs_pci_more(SF_PCI_UEVENT, pr->dev, env);
@@ -603,9 +636,7 @@ static ssize_t sysfs_uevent_write(sysfs_priv_t *pr, const void *buf, size_t len)
 		netdev_t *d = net_dev(pr->dev);
 		if (!d) return -ENODEV;
 		n = sysfs_net_fill(SF_NET_UEVENT, pr->dev, env);
-		int k = put_str(path, "/class/net/");
-		k += put_str(path + k, d->name);
-		path[k] = '\0';
+		if (net_home(d, path, sizeof path) < 0) return -ENODEV;
 		subsys = "net";
 	}
 	return uevent_synth(kbuf, len, path, subsys, env, (size_t)n);
@@ -1224,18 +1255,28 @@ static unsigned pcidev_nfiles(int bdf)
 #define PCIFN_SUBSYS 0
 #define PCIFN_DRIVER 1
 #define PCIFN_DRM    2
-#define PCIFN_KIDS   3
-static const char *pcifn_slot(int bdf, int k, uint32_t *mode, char *nbuf)
+#define PCIFN_NET    3
+#define PCIFN_KIDS   4   /* then a slot per function, then the disks' directories */
+static int pcifn_slot(int bdf, int k, uint32_t *mode, char *name)
 {
-	*mode = S_IFLNK | 0777;
-	if (k == PCIFN_SUBSYS) return "subsystem";
-	if (k == PCIFN_DRIVER) return pci_func_driver(pci_bdf_index(bdf)) ? "driver" : NULL;
-	*mode = S_IFDIR | 0555;
-	if (k == PCIFN_DRM) return drm_sysfs_pci_bdf() == bdf ? "drm" : NULL;
-	int j = k - PCIFN_KIDS, me = pci_bdf_index(bdf);
-	if (j < 0 || j >= pci_func_count() || me < 0 || pci_func_parent(j) != me) return NULL;
-	put_bdf(nbuf, pci_bdf_at(j));
-	return nbuf;
+	static const char *const fixed[] = { "subsystem", "driver", "drm", "net" };
+	int j = k - PCIFN_KIDS, me = pci_bdf_index(bdf), nf = pci_func_count();
+	*mode = k <= PCIFN_DRIVER ? S_IFLNK | 0777 : S_IFDIR | 0555;
+	if (k < PCIFN_KIDS) {
+		int has = k == PCIFN_SUBSYS || (k == PCIFN_DRIVER && pci_func_driver(me)) ||
+		          (k == PCIFN_DRM && drm_sysfs_pci_bdf() == bdf) || (k == PCIFN_NET && net_on_pci(bdf + 1));
+		if (has) { put_str(name, fixed[k]); name[strlen(fixed[k])] = '\0'; }
+		return has;
+	}
+	if (j < nf) {
+		if (me < 0 || pci_func_parent(j) != me) return 0;
+		put_bdf(name, pci_bdf_at(j));
+		return 1;
+	}
+	vfs_dirent_t de;
+	if (blk_path_readdir(bdf + 1, "", 0, (uint32_t)(j - nf), &de)) return -1;
+	memcpy(name, de.name, strlen(de.name) + 1);
+	return 1;
 }
 
 static vfs_inode_t *sysfs_pcidev_entry_lookup(vfs_inode_t *dir, const char *name)
@@ -1261,10 +1302,11 @@ static vfs_inode_t *sysfs_pcidev_entry_lookup(vfs_inode_t *dir, const char *name
 		return sysfs_link(me, to);
 	}
 	if (strcmp(name, "drm") == 0 && drm_sysfs_pci_bdf() == bdf) return drm_sysfs_root("pci/drm");
+	if (strcmp(name, "net") == 0 && net_on_pci(bdf + 1)) return sysfs_dir(&sysfs_netgrp_iops, bdf + 1);
 	int kid = parse_bdf(name);
 	if (kid >= 0 && pci_func_parent(pci_bdf_index(kid)) == pci_bdf_index(bdf))
 		return sysfs_dir(&sysfs_pcidev_entry_iops, kid);
-	return NULL;
+	return blk_path_lookup(bdf + 1, "", 0, name);   /* the way down to its disks */
 }
 static int sysfs_pcidev_entry_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
@@ -1278,15 +1320,14 @@ static int sysfs_pcidev_entry_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent
 		out->name[strlen(pcidev_files[idx].name)] = '\0';
 		return 0;
 	}
-	for (uint32_t k = idx - nf; (int)k < PCIFN_KIDS + pci_func_count(); k++) {
+	for (uint32_t k = idx - nf; ; k++) {
 		uint32_t mode;
-		const char *nm = pcifn_slot(bdf, (int)k, &mode, out->name);
-		if (!nm) continue;
-		if (nm != out->name) { put_str(out->name, nm); out->name[strlen(nm)] = '\0'; }
+		int r = pcifn_slot(bdf, (int)k, &mode, out->name);
+		if (r < 0) return -1;
+		if (!r) continue;
 		out->ino = sys_ino_alloc(); out->mode = mode; out->next_off = nf + k + 1;
 		return 0;
 	}
-	return -1;
 }
 
 /* /sys/devices/pci0000:BB: the functions on root bus BB (dev = BB) */
@@ -1415,14 +1456,20 @@ static int sysfs_ttydev_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *ou
 	return 0;
 }
 
-/* ── /sys/class/net: one dir per netdev ──────────────────────── */
+/* ── /sys/class/net: a link per netdev into /sys/devices ─────── */
+static vfs_inode_t *net_link(const char *from, int i)
+{
+	char to[256];
+	netdev_t *d = net_dev(i);
+	return d && net_home(d, to, sizeof to) >= 0 ? sysfs_link(from, to) : NULL;
+}
 static vfs_inode_t *sysfs_net_lookup(vfs_inode_t *dir, const char *name)
 {
 	(void)dir;
 	for (int i = 0; ; i++) {
 		netdev_t *d = net_dev(i);
 		if (!d) break;
-		if (strcmp(d->name, name) == 0) return sysfs_dir(&sysfs_netdev_iops, i);
+		if (strcmp(d->name, name) == 0) return net_link("/class/net", i);
 	}
 	return NULL;
 }
@@ -1431,22 +1478,57 @@ static int sysfs_net_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 	(void)dir;
 	netdev_t *d = net_dev((int)idx);
 	if (!d) return -1;
-	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+	out->ino = sys_ino_alloc(); out->mode = S_IFLNK | 0777; out->next_off = idx + 1;
 	put_str(out->name, d->name); out->name[strlen(d->name)] = '\0';
 	return 0;
 }
 
-/* ── /sys/class/net/<dev>: address, mtu, operstate, ifindex, uevent ── */
+/* The netdevs with their directory in a net/ directory: those of PCI function
+ * pci1 - 1, or with pci1 0 the virtual ones (/sys/devices/virtual/net) */
+static vfs_inode_t *sysfs_netgrp_lookup(vfs_inode_t *dir, const char *name)
+{
+	sysfs_priv_t *pr = dir->priv;
+	for (int i = 0; pr; i++) {
+		netdev_t *d = net_dev(i);
+		if (!d) break;
+		if (d->sysfs_pci == pr->dev && strcmp(d->name, name) == 0) return sysfs_dir(&sysfs_netdev_iops, i);
+	}
+	return NULL;
+}
+static int sysfs_netgrp_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	sysfs_priv_t *pr = dir->priv;
+	for (netdev_t *d; pr && (d = net_dev((int)idx)); idx++) {
+		if (d->sysfs_pci != pr->dev) continue;
+		out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+		put_str(out->name, d->name); out->name[strlen(d->name)] = '\0';
+		return 0;
+	}
+	return -1;
+}
+static int net_on_pci(int pci1)
+{
+	for (int i = 0; net_dev(i); i++) if (net_dev(i)->sysfs_pci == pci1) return 1;
+	return 0;
+}
+
+/* ── a netdev's own directory: address, mtu, operstate, ifindex, uevent ── */
 static const struct { const char *name; int type; } netdev_files[] = {
 	{ "address", SF_NET_ADDR }, { "mtu", SF_NET_MTU }, { "operstate", SF_NET_STATE },
-	{ "ifindex", SF_NET_IFINDEX }, { "uevent", SF_NET_UEVENT }, { "subsystem", 0 },
+	{ "ifindex", SF_NET_IFINDEX }, { "uevent", SF_NET_UEVENT }, { "subsystem", 0 }, { "device", 0 },
 };
 #define NETDEV_NFILES (sizeof(netdev_files) / sizeof(netdev_files[0]))
 static vfs_inode_t *sysfs_netdev_lookup(vfs_inode_t *dir, const char *name)
 {
 	sysfs_priv_t *pr = dir->priv;
 	int dev = pr ? pr->dev : 0;
-	if (strcmp(name, "subsystem") == 0) return sysfs_sublink(SUBLINK_NET);
+	netdev_t *d = net_dev(dev);
+	char me[256], to[256];
+	if (!d || net_home(d, me, sizeof me) < 0) return NULL;
+	if (strcmp(name, "subsystem") == 0) return sysfs_link(me, "/class/net");
+	/* device: the PCI function it is, as Linux (a virtual one has none) */
+	if (strcmp(name, "device") == 0)
+		return d->sysfs_pci && sysfs_pci_devpath(d->sysfs_pci - 1, to, sizeof to) >= 0 ? sysfs_link(me, to) : NULL;
 	if (strcmp(name, "uevent") == 0) return sysfs_file_rw(SF_NET_UEVENT, dev);
 	for (unsigned i = 0; i < NETDEV_NFILES; i++)
 		if (netdev_files[i].type && strcmp(netdev_files[i].name, name) == 0)
@@ -1455,7 +1537,9 @@ static vfs_inode_t *sysfs_netdev_lookup(vfs_inode_t *dir, const char *name)
 }
 static int sysfs_netdev_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
-	(void)dir;
+	sysfs_priv_t *pr = dir->priv;
+	netdev_t *d = net_dev(pr ? pr->dev : -1);
+	if (idx == NETDEV_NFILES - 1 && !(d && d->sysfs_pci)) idx++;   /* device: on PCI only */
 	if (idx >= NETDEV_NFILES) return -1;
 	int t = netdev_files[idx].type;
 	out->ino = sys_ino_alloc(); out->next_off = idx + 1;
@@ -1465,9 +1549,9 @@ static int sysfs_netdev_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *ou
 	return 0;
 }
 
-/* ── /sys/block: one dir per block device ────────────────────── */
+/* ── /sys/block: a link per disk into /sys/devices ───────────── */
 /* /sys/block: the whole disks, as Linux's; a partition is a directory in its
- * disk's (sda/sda1) and in /sys/class/block, which lsblk walks for the tree */
+ * disk's (sda/sda1) and a link in /sys/class/block, which lsblk walks for the tree */
 static int block_index_of(block_device_t *parent, const char *name)
 {
 	int cnt = block_device_count();
@@ -1486,11 +1570,18 @@ static int block_next_child(block_device_t *parent, uint32_t *idx)
 	}
 	return -1;
 }
+/* a link in directory from to block device i's directory */
+static vfs_inode_t *blk_link(const char *from, int i)
+{
+	char to[256];
+	block_device_t *b = block_device_get(i);
+	return b && blk_home(b, to, sizeof to) >= 0 ? sysfs_link(from, to) : NULL;
+}
 static vfs_inode_t *sysfs_block_lookup(vfs_inode_t *dir, const char *name)
 {
 	(void)dir;
 	int i = block_index_of(NULL, name);
-	return i < 0 ? NULL : sysfs_dir(&sysfs_blockdev_iops, i);
+	return i < 0 ? NULL : blk_link("/block", i);
 }
 static int sysfs_block_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
@@ -1498,10 +1589,137 @@ static int sysfs_block_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out
 	int i = block_next_child(NULL, &idx);
 	if (i < 0) return -1;
 	block_device_t *b = block_device_get(i);
-	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+	out->ino = sys_ino_alloc(); out->mode = S_IFLNK | 0777; out->next_off = idx + 1;
 	put_str(out->name, b->name); out->name[strlen(b->name)] = '\0';
 	return 0;
 }
+/* ── the directories between a disk's PCI function and the disk ──
+ * A driver names them (block_device_t.sysfs_dir): for disk "sda" with
+ * "ata1/host0/target0:0:0/0:0:0:0/block" the function's directory holds ata1,
+ * that holds host0, and so on down to block/sda. A directory here is a prefix
+ * of some disk's sysfs_dir: dev is that disk, type the prefix's length. What it
+ * holds: the next name of each disk below it, and the disks whose sysfs_dir it
+ * is, each name once. */
+static int blk_on(const block_device_t *b, int pci1)
+{
+	return b && !b->parent && pci1 && b->sysfs_pci == pci1;
+}
+/* disk b against prefix pre (plen bytes): 2 its directory is pre, 1 below it
+ * (*nc, *nl: the next name), 0 elsewhere */
+static int blk_below(const block_device_t *b, const char *pre, int plen, const char **nc, int *nl)
+{
+	const char *d = b->sysfs_dir;
+	int dl = (int)strlen(d);
+	if (dl < plen || strncmp(d, pre, (size_t)plen)) return 0;
+	if (dl == plen) return 2;
+	if (plen && d[plen] != '/') return 0;
+	*nc = d + plen + (plen ? 1 : 0);
+	const char *e = strchr(*nc, '/');
+	*nl = e ? (int)(e - *nc) : (int)strlen(*nc);
+	return 1;
+}
+/* What disk i shows below the prefix: its next name or (*disk = 1) its own
+ * name. 0 when it shows nothing there. */
+static int blk_shows(int i, int pci1, const char *pre, int plen, const char **nm, int *nl, int *disk)
+{
+	block_device_t *b = block_device_get(i);
+	if (!blk_on(b, pci1)) return 0;
+	int w = blk_below(b, pre, plen, nm, nl);
+	if (w == 2) { *nm = b->name; *nl = (int)strlen(b->name); }
+	*disk = w == 2;
+	return w;
+}
+/* The k-th distinct name below the prefix (k from 0): the disk that shows it
+ * first, or -1 past the end. A name shown by an earlier disk is not counted again. */
+static int blk_nth(int pci1, const char *pre, int plen, uint32_t k, const char **nm, int *nl, int *disk)
+{
+	int cnt = block_device_count();
+	for (int i = 0; i < cnt; i++) {
+		if (!blk_shows(i, pci1, pre, plen, nm, nl, disk)) continue;
+		int seen = 0;
+		for (int j = 0; j < i && !seen; j++) {
+			const char *m; int ml, dk;
+			seen = blk_shows(j, pci1, pre, plen, &m, &ml, &dk) && ml == *nl && !strncmp(m, *nm, (size_t)ml);
+		}
+		if (!seen && k-- == 0) return i;
+	}
+	return -1;
+}
+/* name below the prefix: a disk's directory or a deeper one; NULL if none */
+static vfs_inode_t *blk_path_lookup(int pci1, const char *pre, int plen, const char *name)
+{
+	int cnt = block_device_count();
+	for (int i = 0; i < cnt; i++) {
+		const char *m; int ml, dk;
+		if (!blk_shows(i, pci1, pre, plen, &m, &ml, &dk) || (int)strlen(name) != ml || strncmp(m, name, (size_t)ml)) continue;
+		if (dk) return sysfs_dir(&sysfs_blockdev_iops, i);
+		vfs_inode_t *in = sysfs_dir(&sysfs_blkpath_iops, i);
+		if (in && in->priv) ((sysfs_priv_t *)in->priv)->type = (int)(m - block_device_get(i)->sysfs_dir) + ml;
+		return in;
+	}
+	return NULL;
+}
+static int blk_path_readdir(int pci1, const char *pre, int plen, uint32_t k, vfs_dirent_t *out)
+{
+	const char *m; int ml, dk;
+	if (blk_nth(pci1, pre, plen, k, &m, &ml, &dk) < 0) return -1;
+	memcpy(out->name, m, (size_t)ml); out->name[ml] = '\0';
+	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555;
+	return 0;
+}
+static vfs_inode_t *sysfs_blkpath_lookup(vfs_inode_t *dir, const char *name)
+{
+	sysfs_priv_t *pr = dir->priv;
+	block_device_t *b = pr ? block_device_get(pr->dev) : NULL;
+	return b ? blk_path_lookup(b->sysfs_pci, b->sysfs_dir, pr->type, name) : NULL;
+}
+static int sysfs_blkpath_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	sysfs_priv_t *pr = dir->priv;
+	block_device_t *b = pr ? block_device_get(pr->dev) : NULL;
+	if (!b || blk_path_readdir(b->sysfs_pci, b->sysfs_dir, pr->type, idx, out)) return -1;
+	out->next_off = idx + 1;
+	return 0;
+}
+
+/* /sys/devices/virtual/block: the disks no driver placed on a device (loop,
+ * zram, a RAM disk), as Linux keeps its virtual ones */
+static vfs_inode_t *sysfs_vblock_lookup(vfs_inode_t *dir, const char *name)
+{
+	(void)dir;
+	int i = block_index_of(NULL, name);
+	return i < 0 || block_device_get(i)->sysfs_pci ? NULL : sysfs_dir(&sysfs_blockdev_iops, i);
+}
+static int sysfs_vblock_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	(void)dir;
+	for (int i; (i = block_next_child(NULL, &idx)) >= 0; idx++) {
+		block_device_t *b = block_device_get(i);
+		if (b->sysfs_pci) continue;
+		out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+		put_str(out->name, b->name); out->name[strlen(b->name)] = '\0';
+		return 0;
+	}
+	return -1;
+}
+
+/* /sys/devices/virtual: Linux's devices on no bus; drivers/input/input_sysfs.c
+ * owns the directory and lists input/ first, then these */
+static const char *const virtual_names[] = { "block", "net" };
+vfs_inode_t *sysfs_virtual_lookup(const char *name)
+{
+	if (strcmp(name, "block") == 0) return sysfs_dir(&sysfs_vblock_iops, -1);
+	if (strcmp(name, "net") == 0)   return sysfs_dir(&sysfs_netgrp_iops, 0);
+	return NULL;
+}
+int sysfs_virtual_readdir(uint32_t idx, vfs_dirent_t *out)
+{
+	if (idx >= 2) return -1;
+	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555;
+	put_str(out->name, virtual_names[idx]); out->name[strlen(virtual_names[idx])] = '\0';
+	return 0;
+}
+
 /* /sys/block/loopN/loop/: Linux's loop_attrs (drivers/block/loop.c), present
  * only while a file is bound (loop_sysfs_init / loop_sysfs_exit) */
 static const char *loop_attr_names[SF_LOOP_N] = { "backing_file", "offset", "sizelimit",
@@ -1547,6 +1765,23 @@ static int sysfs_queuedir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *
 	return 0;
 }
 
+/* A disk's or partition's subsystem link (class/block), and a disk's device
+ * link: the device it hangs off, the directory above its own with the "block"
+ * Linux puts between a bus device and its disks left out (sda/device is
+ * .../0:0:0:0; nvme0n1/device is .../nvme/nvme0). A virtual disk has none. */
+static vfs_inode_t *blk_dev_link(const block_device_t *b, const char *name)
+{
+	char me[256], to[256];
+	if (blk_home(b, me, sizeof me) < 0) return NULL;
+	if (name[0] == 's') return sysfs_link(me, "/class/block");
+	if (b->parent || !b->sysfs_pci) return NULL;
+	memcpy(to, me, sizeof to);
+	*strrchr(to, '/') = '\0';
+	size_t l = strlen(to);
+	if (l > 6 && strcmp(to + l - 6, "/block") == 0 && b->sysfs_dir[0]) to[l - 6] = '\0';
+	return sysfs_link(me, to);
+}
+
 static vfs_inode_t *sysfs_blockdev_lookup(vfs_inode_t *dir, const char *name)
 {
 	sysfs_priv_t *pr = dir->priv;
@@ -1560,8 +1795,7 @@ static vfs_inode_t *sysfs_blockdev_lookup(vfs_inode_t *dir, const char *name)
 		return sysfs_file(SF_BLK_DEV, d);
 	block_device_t *self = block_device_get(d);
 	if (strcmp(name, "uevent") == 0 && self) return sysfs_file_rw(SF_BLK_UEVENT, d);
-	if (strcmp(name, "subsystem") == 0 && self)
-		return sysfs_sublink(self->parent ? SUBLINK_BLOCK_PART : SUBLINK_BLOCK_DISK);
+	if ((strcmp(name, "subsystem") == 0 || strcmp(name, "device") == 0) && self) return blk_dev_link(self, name);
 	if (self && self->parent && strcmp(name, "partition") == 0) return sysfs_file(SF_BLK_PARTNO, d);
 	if (self && self->parent && strcmp(name, "start") == 0) return sysfs_file(SF_BLK_START, d);
 	if (self && !self->parent) {   /* a disk's partitions */
@@ -1578,7 +1812,7 @@ static vfs_inode_t *sysfs_blockdev_lookup(vfs_inode_t *dir, const char *name)
 	return NULL;
 }
 /* what a listing shows, Linux's names first; ro_denied and id are Ranix's own */
-static const char *blockdev_files[] = { "size", "stat", "ro", "dev", "uevent", "subsystem", "loop", "queue",
+static const char *blockdev_files[] = { "size", "stat", "ro", "dev", "uevent", "subsystem", "device", "loop", "queue",
                                         "partition", "start", "ro_denied", "id" };
 #define BLOCKDEV_NFILES (sizeof(blockdev_files) / sizeof(blockdev_files[0]))
 static int sysfs_blockdev_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
@@ -1589,12 +1823,13 @@ static int sysfs_blockdev_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *
 	for (; idx < BLOCKDEV_NFILES; idx++) {   /* skip what this device has not */
 		const char *nm = blockdev_files[idx];
 		if (!strcmp(nm, "dev") && !(b && b->devno)) continue;
+		if (!strcmp(nm, "device") && !(b && !b->parent && b->sysfs_pci)) continue;
 		if (!strcmp(nm, "loop") && !loop_dir_present(d)) continue;
 		if (!strcmp(nm, "queue") && !(b && !b->parent)) continue;
 		if ((!strcmp(nm, "partition") || !strcmp(nm, "start")) && !(b && b->parent)) continue;
 		out->ino = sys_ino_alloc();
 		out->mode = !strcmp(nm, "loop") || !strcmp(nm, "queue") ? S_IFDIR | 0555
-		          : !strcmp(nm, "subsystem") ? S_IFLNK | 0777
+		          : !strcmp(nm, "subsystem") || !strcmp(nm, "device") ? S_IFLNK | 0777
 		          : !strcmp(nm, "uevent") ? S_IFREG | 0644 : S_IFREG | 0444;
 		out->next_off = idx + 1;
 		put_str(out->name, nm); out->name[strlen(nm)] = '\0';
@@ -1611,7 +1846,7 @@ static int sysfs_blockdev_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *
 	return 0;
 }
 
-/* ── /sys/dev: block/MAJ:MIN links to /sys/block/NAME, char from DRM ──
+/* ── /sys/dev: block/MAJ:MIN links into /sys/devices, char from DRM ──
  * Linux's /sys/dev/block (drivers/base/core.c, device_create_sys_dev_entry):
  * util-linux (losetup -a, lsblk), udev and libblkid find a device's sysfs
  * directory from its st_rdev here. */
@@ -1650,7 +1885,7 @@ static vfs_inode_t *sysfs_devblock_lookup(vfs_inode_t *dir, const char *name)
 	int cnt = block_device_count();
 	for (int i = 0; i < cnt; i++) {
 		if (!devblock_name(i, t) || strcmp(t, name)) continue;
-		return sysfs_blocklink(i);
+		return blk_link("/dev/block", i);
 	}
 	return NULL;
 }
@@ -1664,58 +1899,6 @@ static int sysfs_devblock_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *
 	}
 	return -1;
 }
-/* /sys/dev/block/MAJ:MIN and /sys/class/block/NAME, both two levels down:
- * ../../block/DISK, or ../../block/DISK/PART for a partition */
-static int sysfs_devlink_readlink(vfs_inode_t *in, char *buf, size_t sz)
-{
-	sysfs_priv_t *pr = in->priv;
-	block_device_t *b = pr ? block_device_get(pr->dev) : NULL;
-	if (!b || !sz) return -ENOENT;
-	static const char pre[] = "../../block/";
-	size_t l = sizeof(pre) - 1, m = strlen(b->name), pl = b->parent ? strlen(b->parent->name) + 1 : 0;
-	if (l + pl + m >= sz) return -ENAMETOOLONG;
-	memcpy(buf, pre, l);
-	if (pl) { memcpy(buf + l, b->parent->name, pl - 1); buf[l + pl - 1] = '/'; }
-	memcpy(buf + l + pl, b->name, m + 1);
-	return 0;
-}
-
-/* A device directory's "subsystem" link: udev and libudev take the
- * subsystem from the last part of its target */
-static const char *const sublink_target[] = {
-	"../../class/block",      /* /sys/block/DISK */
-	"../../../class/block",   /* /sys/block/DISK/PART */
-	"../../net",              /* /sys/class/net/DEV */
-};
-static int sysfs_sublink_readlink(vfs_inode_t *in, char *buf, size_t sz)
-{
-	sysfs_priv_t *pr = in->priv;
-	if (!pr || pr->type < 0 || pr->type > SUBLINK_NET) return -ENOENT;
-	size_t m = strlen(sublink_target[pr->type]);
-	if (m >= sz) return -ENAMETOOLONG;
-	memcpy(buf, sublink_target[pr->type], m + 1);
-	return 0;
-}
-static vfs_inode_t *sysfs_sublink(int which)
-{
-	vfs_inode_t *in = sysfs_file(which, -1);
-	if (!in) return NULL;
-	in->mode = S_IFLNK | 0777;
-	in->iops = &sysfs_sublink_iops;
-	in->fops = NULL;
-	return in;
-}
-
-static vfs_inode_t *sysfs_blocklink(int i)
-{
-	vfs_inode_t *in = sysfs_file(0, i);
-	if (!in) return NULL;
-	in->mode = S_IFLNK | 0777;
-	in->iops = &sysfs_devlink_iops;
-	in->fops = NULL;
-	return in;
-}
-
 /* /sys/class/block: every disk and partition by name */
 static vfs_inode_t *sysfs_classblock_lookup(vfs_inode_t *dir, const char *name)
 {
@@ -1723,7 +1906,7 @@ static vfs_inode_t *sysfs_classblock_lookup(vfs_inode_t *dir, const char *name)
 	int cnt = block_device_count();
 	for (int i = 0; i < cnt; i++) {
 		block_device_t *b = block_device_get(i);
-		if (b && strcmp(b->name, name) == 0) return sysfs_blocklink(i);
+		if (b && strcmp(b->name, name) == 0) return blk_link("/class/block", i);
 	}
 	return NULL;
 }
@@ -1838,8 +2021,9 @@ static vfs_iops_t sysfs_queuedir_iops = { .lookup = sysfs_queuedir_lookup, .read
 static vfs_iops_t sysfs_blockdev_iops = { .lookup = sysfs_blockdev_lookup, .readdir = sysfs_blockdev_readdir };
 static vfs_iops_t sysfs_devroot_iops  = { .lookup = sysfs_devroot_lookup,  .readdir = sysfs_devroot_readdir  };
 static vfs_iops_t sysfs_devblock_iops = { .lookup = sysfs_devblock_lookup, .readdir = sysfs_devblock_readdir };
-static vfs_iops_t sysfs_devlink_iops  = { .readlink = sysfs_devlink_readlink };
-static vfs_iops_t sysfs_sublink_iops  = { .readlink = sysfs_sublink_readlink };
+static vfs_iops_t sysfs_blkpath_iops  = { .lookup = sysfs_blkpath_lookup,  .readdir = sysfs_blkpath_readdir  };
+static vfs_iops_t sysfs_vblock_iops   = { .lookup = sysfs_vblock_lookup,   .readdir = sysfs_vblock_readdir   };
+static vfs_iops_t sysfs_netgrp_iops   = { .lookup = sysfs_netgrp_lookup,   .readdir = sysfs_netgrp_readdir   };
 static vfs_iops_t sysfs_classblock_iops = { .lookup = sysfs_classblock_lookup, .readdir = sysfs_classblock_readdir };
 static vfs_iops_t sysfs_devices_iops  = { .lookup = sysfs_devices_lookup,  .readdir = sysfs_devices_readdir  };
 static vfs_iops_t sysfs_system_iops   = { .lookup = sysfs_system_lookup,   .readdir = sysfs_system_readdir   };

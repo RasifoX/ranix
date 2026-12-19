@@ -138,6 +138,8 @@ typedef struct netdev {
     uint32_t    dns;                      /* the DNS server its last lease gave, 0 none
                                            * (/proc/net/pnp, host byte order) */
     void       *priv;
+    int         sysfs_pci;    /* 1 + (bus << 8 | dev << 3 | fn) of its PCI function, 0 none:
+                               * /sys/devices/.../ADDR/net/NAME, else /sys/devices/virtual/net */
 
     /* /proc/net/dev. Atomic: TX runs from syscalls, RX from any polling CPU. */
     volatile uint64_t rx_packets, rx_bytes, rx_dropped;

@@ -241,6 +241,7 @@ static vfs_inode_t *dir_lookup(vfs_inode_t *dir, const char *name)
 	char nm[32];
 	for (uint32_t i = 0; entry(p, i, nm, &cp) == 0; i++)
 		if (strcmp(nm, name) == 0) return mk(cp);
+	if (P_KIND(p) == K_VIRTUAL) return sysfs_virtual_lookup(name);   /* block, net */
 	return NULL;
 }
 
@@ -248,6 +249,11 @@ static int dir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	uint64_t p = (uint64_t)(uintptr_t)dir->priv, cp;
 	char nm[32];
+	if (P_KIND(p) == K_VIRTUAL && idx >= 1) {   /* after input/: sysfs.c's block, net */
+		if (sysfs_virtual_readdir(idx - 1, out) != 0) return -1;
+		out->next_off = idx + 1;
+		return 0;
+	}
 	if (entry(p, idx, nm, &cp) != 0) return -1;
 	out->ino = 0xd3f00000ULL + idx;
 	out->mode = kind_mode(P_KIND(cp));

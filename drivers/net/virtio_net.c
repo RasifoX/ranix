@@ -664,6 +664,7 @@ static void virtio_net_pci_one(int n, uint8_t bus, uint8_t devn, uint8_t fn)
     dev->priv = p;
     dev->rx_lock = (spinlock_t)SPINLOCK_INIT;
     g_pci_n = n + 1;             /* before the IRQ: the handler walks g_pci[0..n] */
+    dev->sysfs_pci = 1 + ((bus << 8) | (devn << 3) | fn);
     net_register(dev);
 
     uint8_t line = (uint8_t)pci_read16(bus, devn, fn, PCI_INT_LINE);

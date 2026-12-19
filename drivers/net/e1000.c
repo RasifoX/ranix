@@ -545,6 +545,7 @@ void e1000_init(void)
     dev->link_check = e1k_link_check;
     dev->priv       = e;
     dev->rx_lock    = (spinlock_t)SPINLOCK_INIT;
+    dev->sysfs_pci  = 1 + ((e->bus << 8) | (e->dev << 3) | e->fn);
     net_register(dev);
     pci_set_driver(e->bus, e->dev, e->fn, "e1000");
 

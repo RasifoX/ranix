@@ -4,6 +4,7 @@
  */
 #include <kernel/sync.h>
 #include <kernel/pci.h>
+#include <kernel/kout.h>
 #include <kernel/block.h>
 #include <kernel/scsi.h>
 #include <kernel/mm/vm.h>
@@ -378,6 +379,21 @@ static void ahci_irq(void)
 	spin_unlock_irq(&a->wlock, f);
 }
 
+#if defined(__x86_64__)
+/* The disk in /sys where Linux's libata puts it: port N is ataN+1, its own
+ * SCSI host N, the disk that host's target N:0:0 and device N:0:0:0 */
+static void ahci_sysfs_place(block_device_t *d, uint8_t bus, uint8_t dev, uint8_t fn, int port)
+{
+	kout_t o;
+	d->sysfs_pci = 1 + ((bus << 8) | (dev << 3) | fn);
+	kout_init(&o, d->sysfs_dir, sizeof d->sysfs_dir);
+	kout_s(&o, "ata"); kout_u(&o, (uint64_t)port + 1);
+	kout_s(&o, "/host"); kout_u(&o, (uint64_t)port);
+	kout_s(&o, "/target"); kout_u(&o, (uint64_t)port); kout_s(&o, ":0:0/");
+	kout_u(&o, (uint64_t)port); kout_s(&o, ":0:0:0/block");
+}
+#endif
+
 void ahci_init(void)
 {
 	g_ahci.msi = -1;   /* polled until the interrupt is set up below */
@@ -492,6 +508,7 @@ void ahci_init(void)
 	g_dev.scsi = ahci_scsi;
 	g_dev.scsi_max_bytes = BOUNCE_BYTES;
 	g_dev.scsi_hctl[0] = (uint8_t)port;
+	ahci_sysfs_place(&g_dev, bus, dev, fn, port);
 	block_device_register(&g_dev);
 	hwdiag_register(ahci_diag);
 	kprintf(KERN_INFO "ahci: %s port %d, %lu MB\n", g_dev.name, port, (unsigned long)(sectors / 2048));

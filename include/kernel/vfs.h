@@ -914,6 +914,9 @@ int drm_sysfs_platform(void);
  * directory of PCI function bdf (bus << 8 | dev << 3 | fn) in /sys/devices,
  * its length or -1 */
 vfs_inode_t *sysfs_link(const char *from, const char *to);
+/* kernel/fs/sysfs.c: /sys/devices/virtual's entries past input/ (block, net) */
+vfs_inode_t *sysfs_virtual_lookup(const char *name);
+int sysfs_virtual_readdir(uint32_t idx, vfs_dirent_t *out);
 int sysfs_pci_devpath(int bdf, char *o, int cap);
 /* drivers/input/input_sysfs.c: "class/input" or "devices/virtual"; and the
  * 13:M entries of /sys/dev/char, listed after DRM's */

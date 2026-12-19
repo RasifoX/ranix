@@ -19,7 +19,11 @@
  * is one) is a link into /sys/devices, its device link names a PCI function
  * whose subsystem is pci, its directory is DEVICE/drm/card0, walking up from it
  * finds the same function, and /sys/dev/char/226:0 resolves to the same place.
- * The same on Linux 5.15 (a VM with 43 functions, bridges and a card0).
+ * Block and net devices the same way: /sys/class/{block,net}/NAME, /sys/block/
+ * NAME and /sys/dev/block/MAJ:MIN lead into /sys/devices, with subsystem and a
+ * device link to the directory above (sda's is its SCSI device, eth0's its
+ * PCI function). The same on Linux 5.15 (a VM with 43 functions, bridges, a
+ * card0, a SCSI disk and loop devices).
  * FAIL lines, then OK or FAIL. */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -201,6 +205,52 @@ static void check_drm(void)
 	}
 }
 
+/* A class directory's entries (block, net): each a link into /sys/devices,
+ * subsystem naming the class, a device link (when there is one) to a
+ * directory above it, and for block the /sys/dev/block/MAJ:MIN link and
+ * /sys/block/NAME (a disk) leading to the same place. */
+static int class_checked;
+static void check_class(const char *cls)
+{
+	char dir[64], link[512], real[4096], b[512], p[4200], dv[4096], via[4096], devno[64];
+	snprintf(dir, sizeof dir, "/sys/class/%s", cls);
+	DIR *d = opendir(dir);
+	struct dirent *e;
+	while (d && (e = readdir(d))) {
+		if (e->d_name[0] == '.') continue;
+		snprintf(link, sizeof link, "%s/%s", dir, e->d_name);
+		if (!is_link(link)) { FAIL("%s is no link into /sys/devices", link); continue; }
+		if (resolve(link, real, sizeof real) != 0 || strncmp(real, "/sys/devices/", 13)) { FAIL("%s -> '%s'", link, real); continue; }
+		snprintf(p, sizeof p, "%s/subsystem", real);
+		if (strcmp(link_base(p, b, sizeof b), cls)) FAIL("%s/subsystem -> '%s'", real, b);
+		snprintf(p, sizeof p, "%s/device", real);
+		if (is_link(p)) {
+			if (resolve(p, dv, sizeof dv) != 0 || strncmp(real, dv, strlen(dv)) || real[strlen(dv)] != '/')
+				FAIL("%s/device -> '%s', not a directory above it", real, dv);
+		} else if (strncmp(real, "/sys/devices/virtual/", 21) && strcmp(cls, "block") == 0) {
+			/* a disk on a device has one; a partition (inside its disk) has not */
+			char up[4096];
+			snprintf(up, sizeof up, "%s", real);
+			*strrchr(up, '/') = 0;
+			snprintf(p, sizeof p, "%s/dev", up);
+			if (access(p, F_OK) != 0) FAIL("%s has no device link", real);
+		}
+		if (strcmp(cls, "block") == 0) {
+			snprintf(p, sizeof p, "%s/dev", real);
+			if (rdfile(p, devno, sizeof devno) > 0) {
+				devno[strcspn(devno, "\n")] = 0;
+				snprintf(p, sizeof p, "/sys/dev/block/%s", devno);
+				if (!is_link(p) || resolve(p, via, sizeof via) != 0 || strcmp(via, real))
+					FAIL("%s does not lead to %s", p, real);
+			}
+			snprintf(p, sizeof p, "/sys/block/%s", e->d_name);
+			if (is_link(p) && (resolve(p, via, sizeof via) != 0 || strcmp(via, real))) FAIL("%s does not lead to %s", p, real);
+		}
+		class_checked++;
+	}
+	if (d) closedir(d);
+}
+
 int main(void)
 {
 	DIR *d = opendir("/sys/bus/pci/devices");
@@ -216,7 +266,9 @@ int main(void)
 	if (r) closedir(r);
 	if (pci_checked && !roots) FAIL("/sys/devices lists no pci0000:BB");
 	check_drm();
-	printf("%d PCI functions\n", pci_checked);
+	check_class("block");
+	check_class("net");
+	printf("%d PCI functions, %d block and net devices\n", pci_checked, class_checked);
 	printf(bad ? "FAIL\n" : "OK\n");
 	return bad;
 }

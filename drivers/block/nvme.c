@@ -366,6 +366,9 @@ void nvme_init(void)
 	g_dev.write = nvme_write;
 	g_dev.flush = nvme_flush;
 	g_dev.priv  = n;
+	/* Linux's place for it: the controller nvme0 (class nvme) in its PCI function */
+	g_dev.sysfs_pci = 1 + ((bus << 8) | (dev << 3) | fn);
+	memcpy(g_dev.sysfs_dir, "nvme/nvme0", 11);
 	block_device_register(&g_dev);
 	kprintf(KERN_INFO "nvme: nvme0n1 %lu sectors (lba %u)\n",
 	        (unsigned long)sectors, lbsz);

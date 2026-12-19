@@ -1087,6 +1087,7 @@ void rtl8168_init(void)
     dev->link_check = rtl_link_check;
     dev->priv       = r;
     dev->rx_lock    = (spinlock_t)SPINLOCK_INIT;
+    dev->sysfs_pci  = 1 + ((r->bus << 8) | (r->dev << 3) | r->fn);
     net_register(dev);
     pci_set_driver(r->bus, r->dev, r->fn, "r8169");   /* Linux drives this family with r8169 */
     if (rtl_dma_alloc(&r->tally, 64) != 0)

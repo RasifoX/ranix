@@ -55,6 +55,13 @@ typedef struct block_device {
     int    (*scsi)(struct block_device *dev, struct scsi_req *rq);
     uint32_t scsi_max_bytes;                  /* largest data transfer the hook takes */
     uint8_t  scsi_hctl[4];                    /* host, channel, target, lun, as Linux numbers them */
+    /* Where the disk sits in /sys/devices, set by its driver: 1 + (bus << 8 |
+     * dev << 3 | fn) of the PCI function it is on (0: none, the disk is in
+     * /sys/devices/virtual/block), and the directories between that function and
+     * the disk's own, as Linux names them ("ata1/host0/target0:0:0/0:0:0:0/block",
+     * "nvme/nvme0"). */
+    int      sysfs_pci;
+    char     sysfs_dir[64];
 
     /* the drivers carry per-device scratch state and no internal locking, so all
      * access funnels through block_read/block_write which serialize on this.
