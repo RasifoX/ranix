@@ -402,14 +402,16 @@ static int cdev_ioctl(vfs_file_t *file, uint32_t cmd, uint64_t arg)
 {
 	if (cmd < CLAIM_IOC_TAKE || cmd > CLAIM_IOC_CHECK) return -ENOTTY;
 	struct claim_req q;
-	if (copy_fop_from_user(&q, (void *)arg, sizeof q)) return -EFAULT;
+	/* an ioctl argument is always the caller's: the fop funnel's kernel
+	 * fallback would let it name kernel memory to read and write */
+	if (copy_from_user(&q, (void *)arg, sizeof q)) return -EFAULT;
 	int r;
 	switch (cmd) {
 	case CLAIM_IOC_TAKE:  r = do_take(file, &q); break;
 	case CLAIM_IOC_CHECK: r = do_check(&q); break;
 	default:              r = do_by_id(&q, cmd); break;
 	}
-	if ((r == 0 || r == -16) && copy_fop_to_user((void *)arg, &q, sizeof q)) return -EFAULT;
+	if ((r == 0 || r == -16) && copy_to_user((void *)arg, &q, sizeof q)) return -EFAULT;
 	return r;
 }
 

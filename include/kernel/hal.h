@@ -162,7 +162,9 @@ long __put_user_n(void *dst, const void *src, size_t n);
  * (the read(2)/write(2) data path) OR a kernel pointer (vfs_kernel_install,
  * file-backed mmap page fill, overlay copy-up, io_uring). Route user addresses
  * through the extable-protected copy; fall back to memcpy for kernel addresses.
- * Behavior-preserving with SMAP/PAN off. Returns 0 on success, -1 on fault. */
+ * Behavior-preserving with SMAP/PAN off. Returns 0 on success, -1 on fault.
+ * Only for a buffer the syscall already checked (read/write: access_ok); never
+ * for an ioctl or other raw argument, which could then name kernel memory. */
 long copy_fop_to_user(void *dst, const void *src, size_t n);
 long copy_fop_from_user(void *dst, const void *src, size_t n);
 

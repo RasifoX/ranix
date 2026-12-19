@@ -122,8 +122,11 @@ static void ring_drop(pk_ring_t *r)
 
 void packet_ring_free(socket_t *s)
 {
-	ring_drop(s->pk_ring);
+	uint64_t f = spin_lock_irq(&s->recv_lock);
+	pk_ring_t *r = s->pk_ring;
 	s->pk_ring = NULL;
+	spin_unlock_irq(&s->recv_lock, f);
+	ring_drop(r);
 }
 
 static long ring_set(socket_t *s, const struct tpacket_req *q)
@@ -168,10 +171,17 @@ static long ring_set(socket_t *s, const struct tpacket_req *q)
 
 uint64_t packet_ring_mmap(socket_t *s, uint64_t off)
 {
+	/* under recv_lock, which a ring's removal takes: the page gets the
+	 * mapping's reference while the ring still holds its own, so a ring torn
+	 * down by another thread cannot be read freed */
+	uint64_t f = spin_lock_irq(&s->recv_lock);
 	pk_ring_t *r = s->pk_ring;
-	if (!r || off / PAGE_SIZE >= r->npages) return 0;
-	uint64_t pa = r->page[off / PAGE_SIZE];
-	pmm_hold((void *)pa);   /* the mapping's own: munmap lets it go */
+	uint64_t pa = 0;
+	if (r && off / PAGE_SIZE < r->npages) {
+		pa = r->page[off / PAGE_SIZE];
+		pmm_hold((void *)pa);   /* the mapping's own: munmap lets it go */
+	}
+	spin_unlock_irq(&s->recv_lock, f);
 	return pa;
 }
 
@@ -220,11 +230,20 @@ int packet_ring_put(socket_t *s, netdev_t *dev, int ifindex, const uint8_t *fram
 	const uint8_t *data = frame + (14 - maclen);
 	uint32_t dlen = len - (14 - maclen);
 	uint32_t snap = dlen < cap ? dlen : cap;   /* the filter's say */
-	if (macoff + snap > r->frame_size) snap = r->frame_size > macoff ? r->frame_size - macoff : 0;
+	/* The headers must fit the frame: ring_set only asks for TPACKET2_HDRLEN
+	 * plus the reserve, and the vnet header and the 16 bytes kept for the link
+	 * header come on top, so with a small frame the vnet header went past its
+	 * end, past the ring's last page at the last frame. As Linux tpacket_rcv:
+	 * no room, no data and no vnet header, the frame still reports the packet. */
+	int vnet = s->pk_vnet_hdr;
+	if (macoff + snap > r->frame_size) {
+		snap = r->frame_size > macoff ? r->frame_size - macoff : 0;
+		if (macoff > r->frame_size) vnet = 0;
+	}
 
 	uint64_t base = frame_off(r, idx);
 	ring_copy(r, base + macoff, data, snap);
-	if (s->pk_vnet_hdr) {   /* before the frame: no offloads, the checksum not checked */
+	if (vnet) {   /* before the frame: no offloads, the checksum not checked */
 		static const uint8_t vnet0[VNET_HDR_LEN];
 		ring_copy(r, base + macoff - VNET_HDR_LEN, vnet0, VNET_HDR_LEN);
 	}
