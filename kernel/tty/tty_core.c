@@ -18,6 +18,7 @@
 #include <kernel/errno.h>
 #include <kernel/tty/keyboard.h>
 #include <kernel/mm/heap.h>
+#include <kernel/capabilities.h>
 
 /* c_lflag bits */
 #define ISIG    0x00000001
@@ -28,6 +29,7 @@
 #define ECHOCTL 0x00000200
 #define ECHOKE  0x00000800
 #define TOSTOP  0x00000100
+#define NOFLSH  0x00000080
 #define IEXTEN  0x00008000
 
 /* c_cc indices (termios) */
@@ -154,29 +156,46 @@ static void buf_push(tty_t *t, char c)
     }
 }
 
-/* raw: a scancode or keycode byte (K_RAW, K_MEDIUMRAW), not a character */
-static void tty_receive(char c, int raw)
+/* With ISIG, the INTR, QUIT and SUSP characters are not input: as Linux's
+ * n_tty, the terminal's foreground group gets SIGINT, SIGQUIT or SIGTSTP
+ * (whether it reads or not), the input not read yet is dropped unless
+ * NOFLSH (what was typed before Ctrl-C is not run after it), and with ECHO
+ * and ECHOCTL "^C" is shown. Called with t->lock held; 1 when c was one. */
+static int ldisc_signal_char(tty_t *t, unsigned char uc, uint64_t f)
 {
-    tty_t *t = front_tty();
-    uint64_t f = spin_lock_irq(&t->lock);
-
-    if (t->c_lflag & ISIG) {
-        unsigned char uc = (unsigned char)c;
-        if (uc == t->c_cc[VINTR] || uc == t->c_cc[VQUIT] || uc == t->c_cc[VSUSP]) {
-            int sig = (uc == t->c_cc[VINTR]) ? SIGINT :
-                      (uc == t->c_cc[VQUIT]) ? SIGQUIT : SIGTSTP;
-            spin_unlock_irq(&t->lock, f);
-            task_signal_pgrp(t->fg_pgrp, sig);
-            return;
-        }
+    if (!(t->c_lflag & ISIG)) return 0;
+    int sig = uc == t->c_cc[VINTR] ? SIGINT :
+              uc == t->c_cc[VQUIT] ? SIGQUIT :
+              uc == t->c_cc[VSUSP] ? SIGTSTP : 0;
+    if (!sig) return 0;
+    if (!(t->c_lflag & NOFLSH)) {
+        t->in_tail = t->in_head;
+        t->line_pos = 0;
+        t->esc_state = 0;
     }
+    if ((t->c_lflag & (ECHO | ECHOCTL)) == (ECHO | ECHOCTL)) {
+        char e[2] = { '^', (char)(uc ^ 0x40) };
+        tty_echo_str(t, e, 2);
+    }
+    pid_t pg = t->fg_pgrp;
+    spin_unlock_irq(&t->lock, f);
+    if (pg > 0) task_signal_pgrp(pg, sig);
+    return 1;
+}
 
-    if (!raw) input_inject_ascii((uint8_t)c);
+/* One byte into t's line discipline, from the keyboard or TIOCSTI alike.
+ * raw: a scancode or keycode byte (K_RAW, K_MEDIUMRAW), not a character.
+ * 0, or 1 when it was a signal character (nothing else to do with it). */
+static int ldisc_receive(tty_t *t, char c, int raw)
+{
+    uint64_t f = spin_lock_irq(&t->lock);
+    (void)raw;
+    if (ldisc_signal_char(t, (unsigned char)c, f)) return 1;
 
     if (!(t->c_lflag & ICANON)) {
         buf_push(t, c);
         spin_unlock_irq(&t->lock, f);
-        return;
+        return 0;
     }
 
     /* Filter terminal escape responses (e.g. \033[row;colR) */
@@ -184,17 +203,17 @@ static void tty_receive(char c, int raw)
     if (t->esc_state == 1) {
         t->esc_state = (uc == '[' || uc == ']') ? 2 : 0;
         spin_unlock_irq(&t->lock, f);
-        return;
+        return 0;
     }
     if (t->esc_state == 2) {
         if ((uc >= 0x40 && uc <= 0x7E) || uc == 0x07) t->esc_state = 0;
         spin_unlock_irq(&t->lock, f);
-        return;
+        return 0;
     }
     if (uc == 0x1B) {
         t->esc_state = 1;
         spin_unlock_irq(&t->lock, f);
-        return;
+        return 0;
     }
 
     if (t->c_cc[VKILL] && c == t->c_cc[VKILL]) {
@@ -228,6 +247,14 @@ static void tty_receive(char c, int raw)
         }
     }
     spin_unlock_irq(&t->lock, f);
+    return 0;
+}
+
+/* a key (or a serial byte) for the VT in front; the desk's input device
+ * sees the characters that are not signals */
+static void tty_receive(char c, int raw)
+{
+    if (!ldisc_receive(front_tty(), c, raw) && !raw) input_inject_ascii((uint8_t)c);
 }
 
 void tty_input_char(char c)
@@ -456,6 +483,7 @@ static int tty_poll(vfs_file_t *f)
 #define TIOCSPGRP  0x5410
 #define TIOCSCTTY  0x540e
 #define TIOCNOTTY  0x5422
+#define TIOCSTI    0x5412
 #define TIOCOUTQ   0x5411
 #define FIONREAD   0x541B   /* = TIOCINQ */
 #define TCFLSH     0x540B
@@ -570,6 +598,16 @@ static int tty_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
         int r = tty_acquire(t, &tty_fops, arg == 1);
         if (r < 0) return r;
         if (r == 0 && cur->pgrp > 0) t->fg_pgrp = cur->pgrp;
+        return 0;
+    }
+    if (cmd == TIOCSTI) {
+        /* a byte into this terminal's input as if typed (Linux's tiocsti):
+         * its own session, or CAP_SYS_ADMIN for another's */
+        process_t *cur = task_current();
+        if ((!cur || cur->ctty != t) && !capable_task(cur, CAP_SYS_ADMIN)) return -EPERM;
+        char c;
+        if (copy_from_user(&c, (const void *)(uintptr_t)arg, 1)) return -EFAULT;
+        ldisc_receive(t, c, 0);
         return 0;
     }
     if (cmd == TIOCNOTTY) {

@@ -1077,6 +1077,8 @@ check "c-ioports"          "OK"                 "$(timeout 10 /bin/test_ioports 
 check "c-vtprocess"        "OK"                 "$(timeout 30 /bin/test_vtprocess 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # /sys/class/tty/tty0/active polls POLLPRI after a VT switch (logind starts autovt@ttyN there)
 check "c-vtactive"         "OK"                 "$(timeout 20 /bin/test_vtactive 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+# Ctrl-C, Ctrl-\ and Ctrl-Z on a VT reach its foreground group through ISIG (TIOCSTI and the keyboard), input flushed unless NOFLSH
+check "c-vtintr"          "OK"                 "$(timeout 40 /bin/test_vtintr 5 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # a bind copied into a new mount namespace unmounts there (systemd-machine-id-commit)
 check "c-umountns"         "OK"                 "$(timeout 20 /bin/test_umountns 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # an epoll watch with no events reports ERR/HUP; a fired ONESHOT stays silent (logind's tty0/active)

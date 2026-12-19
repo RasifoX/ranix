@@ -344,28 +344,59 @@ int task_signal_info(process_t *p, int sig, int si_code, pid_t si_pid,
  * Prefer the leader when it isn't blocking (the common single-threaded case, so
  * behaviour is unchanged there); otherwise hand it to the first eligible thread.
  * If every thread blocks it, leave it pending on the leader. */
+/* The thread of p's group to take a process-directed signal (bit): p when it
+ * does not block it, else the first live thread that does not, else p, where
+ * it stays pending. Caller holds sched_lock. */
+static process_t *group_pick_locked(process_t *p, uint64_t bit)
+{
+	if (p->state != PROC_DEAD && p->state != PROC_ZOMBIE && !(p->sig_mask & bit))
+		return p;
+	process_t *sentinel = proctab[0];
+	for (process_t *t = sentinel->next; t && t != sentinel; t = t->next)
+		if (t->tgid == p->tgid && t->state != PROC_DEAD && t->state != PROC_ZOMBIE
+		    && !(t->sig_mask & bit)) return t;
+	return p;
+}
+
 void task_signal_group(process_t *leader, int sig)
 {
 	if (!leader || sig <= 0 || sig > NSIG) return;
-	uint64_t bit = SIG_BIT(sig);
 	uint64_t f = spin_lock_irq(&sched_lock);
-
-	process_t *target = NULL;
-	if (leader->state != PROC_DEAD && leader->state != PROC_ZOMBIE && !(leader->sig_mask & bit))
-		target = leader;
-	if (!target) {
-		process_t *sentinel = proctab[0];
-		for (process_t *t = sentinel->next; t && t != sentinel; t = t->next) {
-			if (t->tgid == leader->tgid && t->state != PROC_DEAD && t->state != PROC_ZOMBIE
-			    && !(t->sig_mask & bit)) { target = t; break; }
-		}
-	}
-	if (!target) target = leader;   /* nobody can take it now → pend on the leader */
-
-	target->sig_pending |= bit;
+	process_t *target = group_pick_locked(leader, SIG_BIT(sig));
+	target->sig_pending |= SIG_BIT(sig);
 	sig_cont_stop_locked(target, sig);
 	sig_wake_locked(target);
 	spin_unlock_irq(&sched_lock, f);
+}
+
+/* A thread other than its group's leader speaks for the group only when the
+ * leader has exited (pthread_exit leaves it a zombie): then the first live
+ * thread does. Caller holds sched_lock. */
+static int stands_for_group_locked(process_t *t)
+{
+	process_t *sentinel = proctab[0];
+	for (process_t *o = sentinel->next; o && o != sentinel; o = o->next) {
+		if (o->tgid != t->tgid || o->state == PROC_DEAD) continue;
+		if ((pid_t)o->pid == t->tgid && o->state != PROC_ZOMBIE) return 0;
+	}
+	for (process_t *o = sentinel->next; o && o != sentinel; o = o->next)
+		if (o->tgid == t->tgid && o->state != PROC_DEAD && o->state != PROC_ZOMBIE)
+			return o == t;
+	return 0;
+}
+
+/* Who in a process group gets sig (kill to a group, a terminal's Ctrl-C):
+ * as Linux, each process once, through one of its threads, so a SIGINT
+ * handler runs once and not once per thread. Killing, stopping and
+ * continuing act on every thread here (a job stop is per thread), so those
+ * still go to each. Returns the task to post to for member t, or NULL when
+ * t is not the one that stands for its process. Caller holds sched_lock. */
+static process_t *pgrp_member_target_locked(process_t *t, int sig)
+{
+	if (t->state == PROC_DEAD || t->state == PROC_ZOMBIE) return NULL;
+	if (sig == SIGKILL || sig == SIGCONT || sig == SIGSTOP || sig_default_stop(sig)) return t;
+	if (t->tgid && t->tgid != (pid_t)t->pid && !stands_for_group_locked(t)) return NULL;
+	return group_pick_locked(t, SIG_BIT(sig));
 }
 
 /* exit_group and fatal signals end every thread, not just the caller. A survivor
@@ -421,15 +452,15 @@ void task_signal_pgrp(pid_t pgrp, int sig)
 	uint64_t f = spin_lock_irq(&sched_lock);
 	process_t *sentinel = proctab[0];
 	for (process_t *t = sentinel->next; t && t != sentinel; t = t->next) {
-		if (t->pgrp == pgrp && t->state != PROC_DEAD && t->state != PROC_ZOMBIE &&
-		    !init_refuses_locked(task_current(), t, sig)) {
-			t->sig_pending |= SIG_BIT(sig);
-			sig_cont_stop_locked(t, sig);
-			/* wake a blocked member so the signal is actually delivered — Ctrl-C/
-			 * Ctrl-Z to a foreground job stuck in a blocking syscall must fire.
-			 * (Linux: signal_wake_up.) */
-			sig_wake_locked(t);
-		}
+		if (t->pgrp != pgrp || init_refuses_locked(task_current(), t, sig)) continue;
+		process_t *x = pgrp_member_target_locked(t, sig);
+		if (!x) continue;
+		x->sig_pending |= SIG_BIT(sig);
+		sig_cont_stop_locked(x, sig);
+		/* wake a blocked member so the signal is actually delivered — Ctrl-C/
+		 * Ctrl-Z to a foreground job stuck in a blocking syscall must fire.
+		 * (Linux: signal_wake_up.) */
+		sig_wake_locked(x);
 	}
 	spin_unlock_irq(&sched_lock, f);
 }
@@ -496,11 +527,13 @@ void task_signal_pgrp_as(const struct sig_creds *c, pid_t pgrp, int sig)
 	uint64_t f = spin_lock_irq(&sched_lock);
 	process_t *sentinel = proctab[0];
 	for (process_t *t = sentinel->next; t && t != sentinel; t = t->next) {
-		if (t->pgrp != pgrp || t->state == PROC_DEAD || t->state == PROC_ZOMBIE) continue;
+		if (t->pgrp != pgrp) continue;
 		if (!sig_creds_may_send(c, t) || init_refuses_locked(task_current(), t, sig)) continue;
-		t->sig_pending |= SIG_BIT(sig);
-		sig_cont_stop_locked(t, sig);
-		sig_wake_locked(t);
+		process_t *x = pgrp_member_target_locked(t, sig);
+		if (!x) continue;
+		x->sig_pending |= SIG_BIT(sig);
+		sig_cont_stop_locked(x, sig);
+		sig_wake_locked(x);
 	}
 	spin_unlock_irq(&sched_lock, f);
 }
@@ -525,12 +558,13 @@ int task_kill_many(process_t *s, pid_t pgrp, int sig)
 		seen++;
 		if (!signal_may_send(s, t, sig)) continue;
 		sent++;
-		if (sig && !init_refuses_locked(s, t, sig)) {
-			sig_from_note_locked(t, sig, SI_USER, sig_sender_pid(who, t),
+		process_t *x = sig && !init_refuses_locked(s, t, sig) ? pgrp_member_target_locked(t, sig) : NULL;
+		if (x) {
+			sig_from_note_locked(x, sig, SI_USER, sig_sender_pid(who, t),
 			                     (uid_t)from_kuid(t->user_ns, s->uid), 0);
-			t->sig_pending |= SIG_BIT(sig);
-			sig_cont_stop_locked(t, sig);
-			sig_wake_locked(t);
+			x->sig_pending |= SIG_BIT(sig);
+			sig_cont_stop_locked(x, sig);
+			sig_wake_locked(x);
 		}
 	}
 	spin_unlock_irq(&sched_lock, f);
