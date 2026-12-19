@@ -5,6 +5,7 @@
 #include <kernel/psi.h>
 #include <kernel/mm/vm.h>
 #include <kernel/mm/buddy.h>
+#include <kernel/time.h>
 #include <kernel/mm/pmm.h>
 #include <kernel/mm/mmu.h>
 #include <kernel/mm/hugetlb.h>
@@ -327,6 +328,29 @@ static uint64_t file_read_page(vfs_file_t *f, uint64_t off, uint64_t uva)
  * A file with no mmap_page (tmpfs, ramfs, ext2 with small blocks; private
  * mappings only) is read into a page of the mapping's own, charged to it.
  * Not from a fault taken under a spinlock (may_sleep 0): it cannot read. */
+/* A file's page (tmpfs, a memfd, MAP_SHARED anonymous memory) could not be
+ * had. With memory short, the way out is what Linux does: the flusher writes
+ * dirty data back so its clean cache can be given up (the allocator does that
+ * on every try), and only then the OOM killer. QEMU's display buffer, a memfd,
+ * faulted on a laptop whose cache was full of a test image just written: the
+ * fault had no retry, and QEMU died of SIGSEGV (Casper, 12-19). With memory
+ * to spare the file itself said no (tmpfs size=): that is SIGBUS, not a wait. */
+#define FILE_PAGE_WAITS  100   /* 20 ms each: two flusher passes */
+static uint64_t fault_file_retry(vfs_file_t *f, uint64_t off, int swrite)
+{
+	uint64_t phys = 0;
+	for (int i = 0; !phys; i++) {
+		if (buddy_free_pages() > buddy_total_pages() / 64) break;   /* not memory: the file's limit */
+		if (i < FILE_PAGE_WAITS) {
+			task_sleep_until(kernel_ticks + (TIMER_HZ / 50 ? TIMER_HZ / 50 : 1));
+		} else if (i >= FILE_PAGE_WAITS + OOM_RETRIES || oom_kill_alloc_ex(1) != OOM_KILLED_OTHER) {
+			break;
+		}
+		phys = f->inode->fops->mmap_page(f, (off_t)off, swrite);
+	}
+	return phys;
+}
+
 static int fault_file(vm_space_t *vs, vma_t *v, uint64_t vaddr, int is_write, uint64_t lf, int may_sleep)
 {
 	uint64_t page = vaddr & ~(uint64_t)(PAGE_SIZE - 1);
@@ -380,6 +404,8 @@ static int fault_file(vm_space_t *vs, vma_t *v, uint64_t vaddr, int is_write, ui
 		}
 	} else {
 		phys = f->inode->fops->mmap_page(f, (off_t)off, swrite);
+		if (!phys && may_sleep) phys = fault_file_retry(f, off, swrite);
+		if (!phys) ret = VM_FAULT_SIGBUS;   /* no page for the file: SIGBUS as Linux's shmem, not SIGSEGV */
 	}
 	for (int i = 0; i < nn; i++) {
 		nphys[i] = phys ? f->inode->fops->mmap_page(f, (off_t)(off + (near[i] - page)), 0) : 0;
