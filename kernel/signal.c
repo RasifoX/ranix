@@ -573,15 +573,19 @@ int task_prio_many(process_t *s, int which, uint32_t key, int set, int nice,
 
 /* SIGKILL every task in cg or below it (cgroup.kill), each thread, under
  * sched_lock: fork_publish refuses a parent with SIGKILL pending under the same
- * lock, so no child slips out between the walk and its own birth. */
-void task_kill_cgroup(void *cg, int (*within)(const void *task_cg, const void *cg))
+ * lock, so no child slips out between the walk and its own birth. oom: an OOM
+ * kill of the whole cgroup (memory.oom.group), which spares a task whose
+ * oom_score_adj is -1000, as Linux's. */
+void task_kill_cgroup(void *cg, int (*within)(const void *task_cg, const void *cg), int oom)
 {
 	uint64_t f = spin_lock_irq(&sched_lock);
 	process_t *sentinel = proctab[0];
 	for (process_t *t = sentinel->next; t && t != sentinel; t = t->next) {
 		if (t->state == PROC_DEAD || t->state == PROC_ZOMBIE || !t->cgroup) continue;
 		if (!within(t->cgroup, cg)) continue;
+		if (oom && t->oom_score_adj == -1000) continue;
 		t->sig_pending |= SIG_BIT(SIGKILL);
+		if (oom) t->oom_victim = 1;
 		sig_wake_locked(t);
 	}
 	spin_unlock_irq(&sched_lock, f);

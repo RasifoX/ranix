@@ -219,6 +219,7 @@ int swap_out_pte(vm_space_t *vs, uint64_t va, uint64_t *pte, uint64_t *wb)
 	page_t *pg = pa ? paddr_to_page(pa) : NULL;
 	*wb = 0;
 	if (!pg || !(pg->flags & PG_ANON) || (pg->flags & PG_SWAPREAD)) return 0;
+	if (!cgroup_swap_room(vs, PAGE_SIZE)) return 0;   /* memory.swap.max: it stays in */
 	uint64_t f = spin_lock_irq(&swap_lock);
 	if (!(pg->flags & PG_SWAPCACHE)) {
 		uint64_t e;

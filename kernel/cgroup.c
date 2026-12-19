@@ -33,6 +33,8 @@
 #include <kernel/mm/heap.h>
 #include <kernel/mm/mmu.h>
 #include <kernel/mm/vm.h>
+#include <kernel/mm/swap.h>
+#include <kernel/psi.h>
 #include <kernel/sync.h>
 #include <kernel/lib/string.h>
 #include <kernel/nsproxy.h>
@@ -49,6 +51,13 @@ typedef struct cgroup {
 	long            mem_max;    /* memory.max bytes, -1 = unlimited */
 	long            mem_cur;    /* memory.current bytes in this subtree */
 	long            swap_cur;   /* memory.swap.current: its pages out on swap */
+	long            swap_max;   /* memory.swap.max bytes, -1 = unlimited */
+	long            mem_high;   /* memory.high bytes, -1 = none: reclaimed down to it */
+	long            mem_min;    /* memory.min bytes, -1 = max: kept from global reclaim */
+	long            mem_low;    /* memory.low bytes, -1 = max: kept while others have pages to give */
+	long            zswap_max;  /* memory.zswap.max: kept (Ranix has no zswap), -1 = max */
+	uint8_t         zswap_wb;   /* memory.zswap.writeback: kept, default 1 */
+	uint8_t         oom_group;  /* memory.oom.group: an OOM kill takes the whole cgroup */
 	int             frozen;     /* cgroup.freeze: 1 = this subtree is frozen */
 	int             cpu_weight; /* cpu.weight: 1..10000, default 100 */
 	uint8_t         subtree;    /* cgroup.subtree_control: CG_C_* its children get */
@@ -56,14 +65,15 @@ typedef struct cgroup {
 	/* chown/chmod of its files (index CG_*) and its directory (CG_OWN_DIR), kept
 	 * here since their inodes are made afresh at each lookup: delegation */
 	uint32_t        own_set;
-	uid_t           own_uid[16];
-	gid_t           own_gid[16];
-	uint16_t        own_mode[16];
+	uid_t           own_uid[32];
+	gid_t           own_gid[32];
+	uint16_t        own_mode[32];
 	uint32_t        refs;       /* holders; a child, a task, a space, a file count one each */
 	uint32_t        gen;        /* bumped when the struct is parked */
 } cgroup_t;
 
 static cgroup_t cgroup_root = { .name = "", .pids_max = -1, .nr_procs = 0, .mem_max = -1,
+                                .swap_max = -1, .mem_high = -1, .zswap_max = -1, .zswap_wb = 1,
                                 .cpu_weight = 100, .refs = 1 };
 static cgroup_t *cg_parked;   /* released structs, linked through ->sibling */
 static spinlock_t cg_lock = SPINLOCK_INIT;
@@ -121,6 +131,10 @@ static cgroup_t *cg_alloc(cgroup_t *parent, const char *name, long mem_max, long
 	cg->name[l] = '\0';
 	cg->pids_max   = pids_max;
 	cg->mem_max    = mem_max;
+	cg->swap_max   = -1;
+	cg->mem_high   = -1;
+	cg->zswap_max  = -1;
+	cg->zswap_wb   = 1;
 	cg->cpu_weight = 100;
 	cg->parent     = parent;
 	cg->refs       = 1;
@@ -414,6 +428,76 @@ int cgroup_vm_within(vm_space_t *vm, void *cgp)
 	return in;
 }
 
+static int cg_within(const void *task_cg, const void *cg);
+
+/* The checks below walk from a space's cgroup up without cg_lock: the space
+ * holds its cgroup and every cgroup holds its parent, so the walk stays on live
+ * structs, and a number read a moment stale moves the decision by a page. */
+
+/* memory.high: the nearest cgroup, from vm's own up, whose memory.current is
+ * above its memory.high, and by how many bytes. Linux reclaims such a cgroup
+ * down to memory.high before the task goes back to user space, and throttles
+ * it when reclaim cannot keep up; Ranix reclaims (vm_handle_fault, with swap
+ * on) and does not throttle, so without swap memory.high is only advice. */
+void *cgroup_mem_high_over(vm_space_t *vm, long *excess)
+{
+	for (cgroup_t *c = vm->mem_cg; c; c = c->parent) {
+		long high = c->mem_high, cur = c->mem_cur;
+		if (high >= 0 && cur > high) { *excess = cur - high; return c; }
+	}
+	return NULL;
+}
+
+/* memory.swap.max: may n more bytes of vm's pages go out to swap? Linux keeps
+ * a page in memory when its cgroup, or one above it, is at memory.swap.max. */
+int cgroup_swap_room(vm_space_t *vm, long n)
+{
+	for (cgroup_t *c = vm->mem_cg; c; c = c->parent)
+		if (c->swap_max >= 0 && c->swap_cur + n > c->swap_max) return 0;
+	return 1;
+}
+
+/* memory.min and memory.low, for reclaim that is not a cgroup's own: vm's
+ * pages are protected when its cgroup and each ancestor below the root use no
+ * more than they ask to keep (min; with low set, the larger of min and low).
+ * Linux shares a parent's protection out among its children (effective
+ * protection); this is the conservative form of it, which protects only where
+ * every level grants it. Reclaim passes over low-protected spaces first and
+ * takes from them only when nothing else is left; min-protected ones it never
+ * takes from. */
+int cgroup_vm_protected(vm_space_t *vm, int low)
+{
+	cgroup_t *c = vm->mem_cg;
+	if (!c || !c->parent) return 0;
+	for (; c && c->parent; c = c->parent) {
+		long min = c->mem_min, lw = c->mem_low;   /* -1: "max", all of it */
+		if (min < 0 || (low && lw < 0)) continue;
+		long keep = low && lw > min ? lw : min;
+		if (keep <= 0 || c->mem_cur > keep) return 0;
+	}
+	return 1;
+}
+
+/* memory.oom.group: when a charge over over_cg's memory.max ends in an OOM kill
+ * of a task in task_cg, the highest cgroup from task_cg up to over_cg with
+ * memory.oom.group set is killed whole, as Linux mem_cgroup_get_oom_group:
+ * every task in it but those with oom_score_adj -1000. 1 if there was one. */
+int cgroup_oom_group_kill(void *task_cgp, void *over_cgp)
+{
+	cgroup_t *grp = NULL;
+	uint64_t f = spin_lock_irq(&cg_lock);
+	for (cgroup_t *c = task_cgp ? (cgroup_t *)task_cgp : &cgroup_root; c; c = c->parent) {
+		if (c->oom_group) grp = c;
+		if (c == over_cgp) break;
+	}
+	if (grp) grp->refs++;
+	spin_unlock_irq(&cg_lock, f);
+	if (!grp) return 0;
+	task_kill_cgroup(grp, cg_within, 1);
+	cgroup_put(grp);
+	return 1;
+}
+
 /* The space is gone, its pages uncharged as they went: what is left is its tables. */
 void cgroup_vm_release(vm_space_t *vm)
 {
@@ -602,14 +686,25 @@ int cgroup_migrate(void *fromp, void *top, long n, vm_space_t *vm)
 /* ── cgroupfs ────────────────────────────────────────────────── */
 
 enum { CG_PROCS = 0, CG_PIDS_MAX, CG_PIDS_CURRENT, CG_CONTROLLERS, CG_MEM_MAX, CG_MEM_CUR,
-       CG_FREEZE, CG_CPU_WEIGHT, CG_SUBTREE, CG_KILL, CG_MEM_STAT, CG_SWAP_CUR, CG_NFILES };
+       CG_FREEZE, CG_CPU_WEIGHT, CG_SUBTREE, CG_KILL, CG_MEM_STAT, CG_SWAP_CUR,
+       CG_MEM_MIN, CG_MEM_LOW, CG_MEM_HIGH, CG_SWAP_MAX, CG_ZSWAP_MAX, CG_ZSWAP_WB, CG_OOM_GROUP,
+       CG_CPU_PRESSURE, CG_MEM_PRESSURE, CG_IO_PRESSURE, CG_NFILES };
 static const char *cg_files[] = { "cgroup.procs", "pids.max", "pids.current", "cgroup.controllers",
                                   "memory.max", "memory.current", "cgroup.freeze", "cpu.weight",
                                   "cgroup.subtree_control", "cgroup.kill", "memory.stat",
-                                  "memory.swap.current" };
+                                  "memory.swap.current",
+                                  "memory.min", "memory.low", "memory.high", "memory.swap.max",
+                                  "memory.zswap.max", "memory.zswap.writeback", "memory.oom.group",
+                                  "cpu.pressure", "memory.pressure", "io.pressure" };
+_Static_assert(sizeof cg_files / sizeof *cg_files == CG_NFILES, "a name per cgroupfs file");
 
-/* cgroup.kill is not in the root, as Linux's (CFTYPE_NOT_ON_ROOT) */
-static int cg_file_shown(const cgroup_t *cg, int file) { return file != CG_KILL || cg->parent; }
+/* cgroup.kill and the memory limits and protections are not in the root, as
+ * Linux's (CFTYPE_NOT_ON_ROOT): the root's memory is the machine's. The
+ * pressure files are, as Linux's. */
+static int cg_file_shown(const cgroup_t *cg, int file)
+{
+	return cg->parent || (file != CG_KILL && (file < CG_MEM_MIN || file > CG_OOM_GROUP));
+}
 
 /* task_cg is cg or below it (cgroup.kill's walk, under sched_lock: the
  * parents of a cgroup a task holds stay) */
@@ -718,7 +813,7 @@ static ssize_t cg_subtree_write(cgroup_t *cg, const char *kb, size_t len)
 }
 
 typedef struct { cgroup_t *cg; uint32_t gen; int file; } cg_priv_t;   /* file=-1 → directory */
-#define CG_OWN_DIR 15   /* own_* index of the directory itself */
+#define CG_OWN_DIR 31   /* own_* index of the directory itself */
 _Static_assert(CG_NFILES <= CG_OWN_DIR, "own_* has a slot per cgroupfs file and one for the directory");
 
 /* the ownership chown/chmod gave a file (or the directory), else root's */
@@ -874,10 +969,9 @@ static int cg_mem_stat(cgroup_t *cg, char *b)
 	return n;
 }
 
-static ssize_t cg_stat_read(vfs_file_t *f, cgroup_t *cg, void *buf, size_t len)
+/* the part of a file's text (tmp, n bytes) at f->pos */
+static ssize_t cg_text_read(vfs_file_t *f, const char *tmp, int n, void *buf, size_t len)
 {
-	char tmp[768];
-	int n = cg_mem_stat(cg, tmp);
 	if (f->pos >= (off_t)n) return 0;
 	size_t avail = (size_t)(n - f->pos);
 	if (len > avail) len = avail;
@@ -886,12 +980,51 @@ static ssize_t cg_stat_read(vfs_file_t *f, cgroup_t *cg, void *buf, size_t len)
 	return (ssize_t)len;
 }
 
+/* cpu.pressure, memory.pressure, io.pressure in /proc/pressure's format. Ranix
+ * counts stalls for the whole machine only (kernel/psi.c), so the root shows
+ * those numbers, as Linux's root shows the machine's, and a cgroup below it
+ * shows zeros: no stall is attributed to it. */
+static ssize_t cg_pressure_read(vfs_file_t *f, cgroup_t *cg, int res, void *buf, size_t len)
+{
+	char tmp[256];
+	int n;
+	if (!cg->parent) n = psi_show(res, tmp, sizeof tmp);
+	else {
+		static const char zero[] = "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
+		                           "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
+		n = (int)sizeof zero - 1;
+		memcpy(tmp, zero, (size_t)n);
+	}
+	return cg_text_read(f, tmp, n, buf, len);
+}
+
+static ssize_t cg_stat_read(vfs_file_t *f, cgroup_t *cg, void *buf, size_t len)
+{
+	char tmp[768];
+	int n = cg_mem_stat(cg, tmp);
+	return cg_text_read(f, tmp, n, buf, len);
+}
+
+/* "max" for -1, else the number */
+static int cg_put_max(char *b, long v)
+{
+	int n = 0;
+	if (v < 0) { b[n++] = 'm'; b[n++] = 'a'; b[n++] = 'x'; }
+	else n = cg_putlong(b, v);
+	b[n++] = '\n';
+	return n;
+}
+
 static ssize_t cg_file_read(vfs_file_t *f, void *buf, size_t len)
 {
 	cg_priv_t *pr = f->inode->priv;
 	char tmp[96]; int n = 0;
 	if (pr->gen != pr->cg->gen) return -ENODEV;
 	if (pr->file == CG_MEM_STAT) return cg_stat_read(f, pr->cg, buf, len);
+	if (pr->file >= CG_CPU_PRESSURE && pr->file <= CG_IO_PRESSURE) {
+		static const int res[] = { PSI_RES_CPU, PSI_RES_MEM, PSI_RES_IO };
+		return cg_pressure_read(f, pr->cg, res[pr->file - CG_CPU_PRESSURE], buf, len);
+	}
 	switch (pr->file) {
 	case CG_PIDS_MAX:
 		if (pr->cg->pids_max < 0) { tmp[n++]='m';tmp[n++]='a';tmp[n++]='x'; }
@@ -901,11 +1034,14 @@ static ssize_t cg_file_read(vfs_file_t *f, void *buf, size_t len)
 	case CG_PIDS_CURRENT:
 		n = cg_putlong(tmp, pr->cg->nr_procs); tmp[n++] = '\n';
 		break;
-	case CG_MEM_MAX:
-		if (pr->cg->mem_max < 0) { tmp[n++]='m';tmp[n++]='a';tmp[n++]='x'; }
-		else n += cg_putlong(tmp, pr->cg->mem_max);
-		tmp[n++] = '\n';
-		break;
+	case CG_MEM_MAX:    n = cg_put_max(tmp, pr->cg->mem_max); break;
+	case CG_MEM_HIGH:   n = cg_put_max(tmp, pr->cg->mem_high); break;
+	case CG_SWAP_MAX:   n = cg_put_max(tmp, pr->cg->swap_max); break;
+	case CG_ZSWAP_MAX:  n = cg_put_max(tmp, pr->cg->zswap_max); break;
+	case CG_MEM_MIN:    n = cg_put_max(tmp, pr->cg->mem_min); break;
+	case CG_MEM_LOW:    n = cg_put_max(tmp, pr->cg->mem_low); break;
+	case CG_ZSWAP_WB:   n = cg_put_max(tmp, pr->cg->zswap_wb); break;
+	case CG_OOM_GROUP:  n = cg_put_max(tmp, pr->cg->oom_group); break;
 	case CG_MEM_CUR:
 		n = cg_putlong(tmp, pr->cg->mem_cur); tmp[n++] = '\n';
 		break;
@@ -943,6 +1079,89 @@ static ssize_t cg_file_read(vfs_file_t *f, void *buf, size_t len)
 	return (ssize_t)len;
 }
 
+/* A memory size as Linux's page_counter_memparse takes it: "max", or a number
+ * (decimal, 0x hex or 0 octal, as memparse) with an optional K, M, G, T, P or E
+ * suffix; space around it is ignored and anything else is EINVAL. The value
+ * goes down to whole pages, as Linux counts them; -1 is max. */
+static long cg_strip(char *kb)
+{
+	long n = (long)strlen(kb);
+	while (n > 0 && (kb[n - 1] == ' ' || kb[n - 1] == '\n' || kb[n - 1] == '\t')) kb[--n] = '\0';
+	long i = 0;
+	while (kb[i] == ' ' || kb[i] == '\t' || kb[i] == '\n') i++;
+	return i;
+}
+
+static int cg_parse_ull(const char **sp, unsigned long long *out)
+{
+	const char *s = *sp;
+	unsigned base = 10;
+	if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) { base = 16; s += 2; }
+	else if (s[0] == '0') base = 8;
+	const char *start = s;
+	unsigned long long v = 0;
+	for (;; s++) {
+		unsigned d;
+		if (*s >= '0' && *s <= '9') d = (unsigned)(*s - '0');
+		else if (*s >= 'a' && *s <= 'f') d = (unsigned)(*s - 'a' + 10);
+		else if (*s >= 'A' && *s <= 'F') d = (unsigned)(*s - 'A' + 10);
+		else break;
+		if (d >= base) break;
+		v = v * base + d;
+	}
+	if (s == start && base != 8) return -EINVAL;   /* "0x" alone, or no digit */
+	*sp = s;
+	*out = v;
+	return 0;
+}
+
+static int cg_parse_mem(char *kb, long *out)
+{
+	const char *s = kb + cg_strip(kb);
+	if (!strcmp(s, "max")) { *out = -1; return 0; }
+	unsigned long long v = 0;
+	if (*s && cg_parse_ull(&s, &v)) return -EINVAL;
+	int shift = 0;
+	switch (*s) {
+	case 'E': case 'e': shift += 10; /* fall through */
+	case 'P': case 'p': shift += 10; /* fall through */
+	case 'T': case 't': shift += 10; /* fall through */
+	case 'G': case 'g': shift += 10; /* fall through */
+	case 'M': case 'm': shift += 10; /* fall through */
+	case 'K': case 'k': shift += 10; s++; break;
+	default: break;
+	}
+	if (*s) return -EINVAL;
+	if (shift && v > (~0ULL >> shift)) v = ~0ULL;
+	else v <<= shift;
+	/* past what any machine has: the same as max, as Linux's PAGE_COUNTER_MAX */
+	*out = v >= (1ULL << 62) ? -1 : (long)(v & ~(unsigned long long)(PAGE_SIZE - 1));
+	return 0;
+}
+
+/* memory.oom.group and memory.zswap.writeback: 0 or 1, else EINVAL */
+static int cg_parse_bool(char *kb, uint8_t *out)
+{
+	const char *s = kb + cg_strip(kb);
+	unsigned long long v;
+	if (*s == '+') s++;
+	if (cg_parse_ull(&s, &v) || *s || v > 1) return -EINVAL;
+	*out = (uint8_t)v;
+	return 0;
+}
+
+/* Setting memory.high under what the cgroup uses reclaims down to it at once,
+ * as Linux's memory_high_write, a few passes and only while the writer has no
+ * fatal signal. With no swap on there is nothing to send out. */
+static void cg_reclaim_high(cgroup_t *cg)
+{
+	for (int pass = 0; pass < 8 && swap_active() && !task_has_actionable_signal(); pass++) {
+		long high = cg->mem_high, cur = cg->mem_cur;
+		if (high < 0 || cur <= high) break;
+		if (swap_reclaim_cg(cg, (cur - high + PAGE_SIZE - 1) / PAGE_SIZE) <= 0) break;
+	}
+}
+
 static ssize_t cg_file_write(vfs_file_t *f, const void *buf, size_t len)
 {
 	cg_priv_t *pr = f->inode->priv;
@@ -955,7 +1174,7 @@ static ssize_t cg_file_write(vfs_file_t *f, const void *buf, size_t len)
 	if (pr->file == CG_SUBTREE) return cg_subtree_write(pr->cg, kb, len);
 	if (pr->file == CG_KILL) {   /* "1": SIGKILL to every task in the subtree (Linux 5.14) */
 		if (strcmp(kb, "1") && strcmp(kb, "1\n")) return -EINVAL;
-		task_kill_cgroup(pr->cg, cg_within);
+		task_kill_cgroup(pr->cg, cg_within, 0);
 		return (ssize_t)len;
 	}
 	if (pr->file == CG_PIDS_MAX) {
@@ -963,11 +1182,32 @@ static ssize_t cg_file_write(vfs_file_t *f, const void *buf, size_t len)
 		else { long v = 0; for (int i = 0; kb[i] >= '0' && kb[i] <= '9'; i++) v = v*10 + (kb[i]-'0'); pr->cg->pids_max = v; }
 		return (ssize_t)len;
 	}
-	if (pr->file == CG_MEM_MAX) {
-		if (kb[0] == 'm') { pr->cg->mem_max = -1; }             /* "max" */
-		else { long v = 0; for (int i = 0; kb[i] >= '0' && kb[i] <= '9'; i++) v = v*10 + (kb[i]-'0'); pr->cg->mem_max = v; }
+	if (pr->file == CG_MEM_MAX || pr->file == CG_MEM_HIGH || pr->file == CG_MEM_MIN || pr->file == CG_MEM_LOW
+	    || pr->file == CG_SWAP_MAX || pr->file == CG_ZSWAP_MAX) {
+		long v;
+		if (cg_parse_mem(kb, &v)) return -EINVAL;
+		uint64_t fl = spin_lock_irq(&cg_lock);
+		switch (pr->file) {
+		case CG_MEM_MAX:   pr->cg->mem_max = v; break;
+		case CG_MEM_HIGH:  pr->cg->mem_high = v; break;
+		case CG_MEM_MIN:   pr->cg->mem_min = v; break;
+		case CG_MEM_LOW:   pr->cg->mem_low = v; break;
+		case CG_SWAP_MAX:  pr->cg->swap_max = v; break;
+		default:           pr->cg->zswap_max = v; break;   /* kept: Ranix has no zswap */
+		}
+		spin_unlock_irq(&cg_lock, fl);
+		if (pr->file == CG_MEM_HIGH) cg_reclaim_high(pr->cg);
 		return (ssize_t)len;
 	}
+	if (pr->file == CG_OOM_GROUP || pr->file == CG_ZSWAP_WB) {
+		uint8_t v;
+		if (cg_parse_bool(kb, &v)) return -EINVAL;
+		if (pr->file == CG_OOM_GROUP) pr->cg->oom_group = v;
+		else pr->cg->zswap_wb = v;   /* kept: Ranix has no zswap */
+		return (ssize_t)len;
+	}
+	/* pressure triggers (a "some 150000 1000000" written to poll on) are not kept */
+	if (pr->file >= CG_CPU_PRESSURE && pr->file <= CG_IO_PRESSURE) return -EOPNOTSUPP;
 	if (pr->file == CG_FREEZE) {
 		pr->cg->frozen = (kb[0] == '1');
 		if (!pr->cg->frozen) proc_wake_frozen();
@@ -1051,7 +1291,7 @@ static int cg_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 		if (!cg_file_shown(dp->cg, i) || k++ != idx) continue;
 		const char *nm = cg_files[i];
 		int l = 0; while (nm[l]) l++;
-		out->ino = 0; out->mode = S_IFREG | (i == CG_KILL ? 0200 : 0644); out->next_off = idx + 1;
+		out->ino = 0; out->mode = S_IFREG | cg_file_mode(i); out->next_off = idx + 1;
 		memcpy(out->name, nm, l); out->name[l] = '\0';
 		return 0;
 	}

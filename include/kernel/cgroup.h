@@ -45,6 +45,10 @@ void cgroup_swap_in(vm_space_t *vm, long n);
 int  cgroup_uncharge_swap(vm_space_t *vm, long n);  /* 1: it was charged as swap */
 void *cgroup_mem_over(vm_space_t *vm, void *cg, long n);   /* the cgroup a charge of n would exceed, or NULL */
 int  cgroup_vm_within(vm_space_t *vm, void *cg);          /* vm is charged inside cg's subtree */
+void *cgroup_mem_high_over(vm_space_t *vm, long *excess); /* the cgroup over its memory.high, or NULL */
+int  cgroup_swap_room(vm_space_t *vm, long n);            /* 0: memory.swap.max keeps n more bytes in */
+int  cgroup_vm_protected(vm_space_t *vm, int low);        /* memory.min (low: or memory.low) keeps vm's pages */
+int  cgroup_oom_group_kill(void *task_cg, void *over_cg); /* memory.oom.group: 1 if a whole cgroup was killed */
 void *cgroup_session_create(const char *name, long mem_max, long pids_max, long avail, long reserve);
 void cgroup_put(void *cg);
 void cgroup_mem_usage(void *cg, long *cur, long *max);

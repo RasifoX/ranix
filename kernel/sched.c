@@ -1751,13 +1751,16 @@ void cgroup_oom_kill(void *over_cg)
 	 * one over the limit — kill it (Linux's behaviour for a memcg charge that
 	 * can't be satisfied). SIGKILL is set directly in sig_pending rather than via
 	 * task_signal: it's the current task, so it dies on the way out of this
-	 * syscall, and we avoid the proctab walk / cross-CPU wake that deadlocked. */
-	(void)over_cg;
+	 * syscall, and we avoid the proctab walk / cross-CPU wake that deadlocked.
+	 * over_cg is the cgroup whose memory.max refused: with memory.oom.group set
+	 * from the task's cgroup up to it, the rest of that cgroup goes too. The
+	 * callers hold no lock here, so that walk is safe where this one was not. */
 	process_t *cur = task_current();
 	if (!cur || cur->pid <= 1) return;
 	uint64_t f = spin_lock_irq(&sched_lock);
 	cur->sig_pending |= SIG_BIT(SIGKILL);
 	spin_unlock_irq(&sched_lock, f);
+	cgroup_oom_group_kill(cur->cgroup, over_cg);
 }
 
 void task_wake_no_resched(process_t *p)

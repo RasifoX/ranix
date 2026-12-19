@@ -285,7 +285,7 @@ static long mmap_huge_1g(process_t *p, uint64_t addr, size_t len, int prot, int 
 		spin_unlock_irq(&p->vm->fault_lock, cf);
 	}
 	if ((flags & MAP_FIXED) && addr) drop_old_pages(p, va, len);
-	if (cgroup_charge_mem(p->vm, p->cgroup, (long)len) != 0) { cgroup_oom_kill(p->cgroup); return -ENOMEM; }
+	if (cgroup_charge_mem(p->vm, p->cgroup, (long)len) != 0) { cgroup_oom_kill(cgroup_mem_over(p->vm, p->cgroup, (long)len)); return -ENOMEM; }
 	for (uint64_t v = va; v < va + len; v += HUGE_1G_SIZE) {
 		uint64_t blk = huge1g_alloc();
 		if (!blk || vm_map_huge_1g(p->vm, v, blk, vmflags) != 0) {
@@ -322,7 +322,7 @@ static long mmap_huge_2m(process_t *p, uint64_t addr, size_t len, int prot, int 
 		spin_unlock_irq(&p->vm->fault_lock, cf);
 	}
 	if ((flags & MAP_FIXED) && addr) drop_old_pages(p, va, len);
-	if (cgroup_charge_mem(p->vm, p->cgroup, (long)len) != 0) { cgroup_oom_kill(p->cgroup); return -ENOMEM; }
+	if (cgroup_charge_mem(p->vm, p->cgroup, (long)len) != 0) { cgroup_oom_kill(cgroup_mem_over(p->vm, p->cgroup, (long)len)); return -ENOMEM; }
 	for (uint64_t v = va; v < va + len; v += HUGE_PAGE_SIZE) {
 		void *blk = buddy_alloc(9);   /* 2 MB = 512 pages */
 		if (!blk || vm_map_huge(p->vm, v, (uint64_t)blk, vmflags) != 0) {
@@ -468,7 +468,7 @@ static long mmap_anon(process_t *p, uint64_t va, size_t len, int prot, int flags
 	if (prot != 0 && !lazy) {
 		/* eager: past all of RAM this only OOM-kills other tasks before failing */
 		if (len / PAGE_SIZE > buddy_total_pages()) return -ENOMEM;
-		if (cgroup_charge_mem(p->vm, p->cgroup, (long)len) != 0) { cgroup_oom_kill(p->cgroup); return -ENOMEM; } /* over memory.max */
+		if (cgroup_charge_mem(p->vm, p->cgroup, (long)len) != 0) { cgroup_oom_kill(cgroup_mem_over(p->vm, p->cgroup, (long)len)); return -ENOMEM; } /* over memory.max */
 		for (uint64_t v = va; v < va + len; v += PAGE_SIZE) {
 			void *pg = mm_alloc_page_oom(v);
 			if (!pg) { map_undo(p, va, v, len); kprintf(KERN_WARN "mm: mmap out of memory pid=%llu va=0x%llx len=%zu free=%llu\n", p->pid, va, len, pmm_free_pages()); return -ENOMEM; }

@@ -38,7 +38,8 @@
  * kill runs the OOM killer. */
 /* FAULT_MEMCG (vm.h): the cgroup's memory.max refused the charge, and
  * vm_handle_fault sends that cgroup's pages to swap outside fault_lock and
- * tries again. On the last try (no swap, or the passes spent) it fails as before. */
+ * tries again. On the last try (no swap, or the passes spent) the fault fails,
+ * and with memory.oom.group set the rest of the cgroup is killed with it. */
 #define RECLAIM_PASSES 4
 
 /* a page for a user address: at its colour (pmm_alloc_colour) */
@@ -196,7 +197,7 @@ static inline int fault_not_present(process_t *p, uint64_t vaddr, int may_kill)
 	}
 	if (mf) {
 		if (cgroup_charge_mem(p->vm, p->cgroup, PAGE_SIZE) != 0)   /* over memory.max */
-			return may_kill ? ret : FAULT_MEMCG;
+			return FAULT_MEMCG;
 		void *pg = vm_alloc_page_oom(vaddr, may_kill);
 		if (pg) {
 			memset((void *)PHYS_TO_VIRT(pg), 0, PAGE_SIZE);
@@ -252,7 +253,7 @@ static inline int fault_cow_copy(process_t *p, uint64_t vaddr, uint64_t paddr, u
 {
 	int ret = -1;
 	if (cgroup_charge_mem(p->vm, p->cgroup, PAGE_SIZE) != 0)   /* over memory.max */
-		return may_kill ? ret : FAULT_MEMCG;
+		return FAULT_MEMCG;
 	void *new_p = vm_alloc_page_oom(vaddr, may_kill);
 	if (!new_p) { cgroup_uncharge_mem(p->vm, PAGE_SIZE); return may_kill ? ret : FAULT_NOMEM; }
 	memcpy((void *)PHYS_TO_VIRT(new_p), (void *)PHYS_TO_VIRT(paddr), PAGE_SIZE);
@@ -618,6 +619,23 @@ int vm_handle_fault_irq(uint64_t vaddr, int is_write, int irqs_on)
 		} else {
 			swap_reclaim(32, RECLAIM_ANON);
 		}
+		psi_leave(psi);
+	}
+	if (ret == FAULT_MEMCG) {
+		/* the cgroup could not make room: an OOM in it, as Linux's memcg OOM.
+		 * The group kill walks the task list: only with no lock held. */
+		void *over = may_sleep ? cgroup_mem_over(p->vm, p->cgroup, PAGE_SIZE) : NULL;
+		if (over) cgroup_oom_group_kill(p->cgroup, over);
+		ret = -1;
+	}
+	/* memory.high: a cgroup above it gives pages back before the task goes on,
+	 * as Linux's mem_cgroup_handle_over_high, a batch per fault */
+	long excess;
+	void *high;
+	if (ret == 0 && may_sleep && swap_active() && (high = cgroup_mem_high_over(p->vm, &excess))) {
+		long want = (excess + PAGE_SIZE - 1) / PAGE_SIZE;
+		unsigned psi = psi_enter(PSI_MEM);
+		swap_reclaim_cg(high, want < 32 ? want : 32);
 		psi_leave(psi);
 	}
 	if (ret == 0 && p->maj_flt == maj) p->min_flt++;

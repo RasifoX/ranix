@@ -166,6 +166,7 @@ static long reclaim_space(vm_space_t *vs, long want, int *full)
 {
 	long freed = 0, out = 0;
 	if (vs->locked_all) return 0;     /* mlockall: heap and stack have no VMA to carry the lock */
+	if (!cgroup_swap_room(vs, PAGE_SIZE)) return 0;   /* its cgroup is at memory.swap.max */
 	for (int turns = 0; freed < want && out < 4 * want + BATCH && turns < 2; ) {
 		scan_t s = { .nwb = 0 };
 		uint64_t lf = spin_lock_irq(&vs->fault_lock);
@@ -181,20 +182,25 @@ static long reclaim_space(vm_space_t *vs, long want, int *full)
 	return freed;
 }
 
+/* Two rounds, as Linux's memory.low: the first passes over spaces whose
+ * cgroups keep their pages with memory.min or memory.low, the second takes
+ * from low-protected ones too when the first came up short. Min-protected
+ * spaces give nothing (cgroup_vm_protected). */
 static long reclaim_anon(long want)
 {
 	long got = 0;
 	mutex_lock(&reclaim_lock);
 	got += swap_writeback_pending();   /* cache pages whose last mapper let go */
-	int n = task_count();
-	for (int i = 0; i < n && got < want; i++) {
-		int slot = (int)(clock_proc++ % (unsigned)(n ? n : 1));
-		vm_space_t *vs = proc_get_vm(slot);
-		if (!vs) continue;
-		int full = 0;
-		got += reclaim_space(vs, want - got, &full);
-		vm_destroy(vs);                  /* the pin */
-		if (full) break;
+	int n = task_count(), full = 0;
+	for (int low = 1; low >= 0 && got < want && !full; low--) {
+		for (int i = 0; i < n && got < want; i++) {
+			int slot = (int)(clock_proc++ % (unsigned)(n ? n : 1));
+			vm_space_t *vs = proc_get_vm(slot);
+			if (!vs) continue;
+			if (!cgroup_vm_protected(vs, low)) got += reclaim_space(vs, want - got, &full);
+			vm_destroy(vs);                  /* the pin */
+			if (full) break;
+		}
 	}
 	mutex_unlock(&reclaim_lock);
 	return got;
