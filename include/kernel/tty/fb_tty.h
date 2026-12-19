@@ -11,6 +11,7 @@ void fb_tty_init(fb_info_t *fb);
 void fb_tty_putchar(char c);
 void fb_tty_puts(const char *s);
 void fb_tty_write(const char *buf, size_t len);
+void fb_tty_kernel_write(const char *buf, size_t len, int new_line);   /* a kernel line, from its start when new_line */
 void fb_tty_console_write(const char *buf, size_t len);   /* programs' console output: kept for a reveal */
 size_t fb_tty_console_tail(char *out, size_t cap);
 void fb_tty_flush(void);

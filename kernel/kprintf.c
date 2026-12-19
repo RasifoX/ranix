@@ -189,14 +189,32 @@ void klog_setup(void)
         console_level = b[0] - '0';
 }
 
+/* The VT's share of a kernel line goes to it in one piece, so a program
+ * writing the same VT cannot land inside it (Linux holds the console lock
+ * while it prints a record). A full buffer goes early and the rest follows;
+ * it is a staging area, not a limit on a line. */
+static char   con_line[256];
+static size_t con_line_len;
+static int    con_line_new;   /* what it holds begins a kernel line */
+
+static void con_line_flush(void)
+{
+    if (!con_line_len) return;
+    fb_tty_kernel_write(con_line, con_line_len, con_line_new);
+    con_line_len = 0;
+    con_line_new = 0;
+}
+
 static void _emit(char c)
 {
     if (console_on) {
         if (c == '\n')
             uart_putc('\r');
         uart_putc(c);
-        if (fb_ready)
-            fb_tty_putchar(c);
+        if (fb_ready) {
+            con_line[con_line_len++] = c;
+            if (c == '\n' || con_line_len == sizeof(con_line)) con_line_flush();
+        }
         else if (early_con_len < EARLY_CON_SIZE)
             early_con[early_con_len++] = c;
         else
@@ -221,7 +239,14 @@ static char *cap_buf;
 
 static void _putc(char c)
 {
-    if (at_line_start && c != '\n' && !suppress_ts) {
+    int stamp = 0;
+    if (at_line_start && c != '\n') {
+        con_line_flush();
+        con_line_new = console_on;
+        stamp = !suppress_ts;
+        at_line_start = 0;
+    }
+    if (stamp) {
         /* prepend [    S.UUUUUU] timestamp: the monotonic clock, as Linux's
          * local_clock, so the log and /proc/uptime agree; the tick count
          * falls behind it where ticks are lost (4.4 s in 234 s in a KVM guest) */
@@ -244,7 +269,6 @@ static void _putc(char c)
         while (i < 6) ubuf[i++] = '0';
         while (i--) _emit(ubuf[i]);
         _emit(']'); _emit(' ');
-        at_line_start = 0;
     }
     if (c == '\n')
         at_line_start = 1;
@@ -345,6 +369,7 @@ void kprintf(const char *fmt, ...)
     int slot = -1;
     if (locked && !cont && kernel_ticks && rl_drop(fmt, &slot)) {
         va_end(args);
+        con_line_flush();
         spin_unlock_irq(&kprintf_lock, flags);
         return;
     }
@@ -417,6 +442,7 @@ void kprintf(const char *fmt, ...)
 
     va_end(args);
     if (cap_slot >= 0) { cap_buf[cap_len] = '\0'; cap_slot = -1; }
+    con_line_flush();
     pstore_commit();
     if (locked) spin_unlock_irq(&kprintf_lock, flags);
 }

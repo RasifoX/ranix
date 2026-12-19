@@ -787,6 +787,30 @@ void fb_tty_write(const char *buf, size_t len)
     spin_unlock_irq(&fb_tty_lock, f);
 }
 
+/* A kernel line for the VT in front. new_line: buf begins a kernel line,
+ * which then starts at the left margin: when a program left the cursor
+ * mid-line (a prompt, a progress bar, an echoed ^C) that line is ended
+ * first, so neither text is cut into the other. The kernel's text is plain:
+ * an escape sequence or UTF-8 character the program left half written does
+ * not swallow it, and goes on after it. */
+void fb_tty_kernel_write(const char *buf, size_t len, int new_line)
+{
+    if (!_fb) return;
+    uint64_t f = spin_lock_irq(&fb_tty_lock);
+    int esc = _esc_state;
+    u32 u8s = utf8_state, u8cp = utf8_cp;
+    _esc_state = ESC_NONE;
+    utf8_state = 0;
+    if (new_line && (_cur_col || V->wrap_pending)) put_codepoint('\n');
+    for (size_t i = 0; i < len; i++)
+        _putchar_locked((unsigned char)buf[i]);
+    _esc_state = esc;
+    utf8_state = u8s;
+    utf8_cp = u8cp;
+    if (len && buf[len - 1] == '\n') dirty_flush_locked();
+    spin_unlock_irq(&fb_tty_lock, f);
+}
+
 /* ── virtual terminals ─────────────────────────────────────── */
 
 /* LOCK HELD: a fresh VT's state around a blank shadow sh */
