@@ -5,6 +5,7 @@
 /* A failed syscall must say why. A bare -1 from the kernel reads as EPERM, which
  * npm and friends treat as fatal. First failure or OK. */
 #define _GNU_SOURCE
+#include <grp.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>

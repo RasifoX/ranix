@@ -72,6 +72,9 @@ uint64_t arch_counter_ns(uint64_t cnt);
 /* Copy n bytes between kernel and user memory; a fault on the user side ends
  * it through __ex_table. Returns the bytes NOT copied (0 on success). */
 unsigned long arch_copy_user(void *dst, const void *src, unsigned long n);
+/* Atomically replace a user word that still holds old with new; *seen is what it
+ * held. 0, or -1 when the access faulted (through __ex_table, as above). */
+int arch_cas_user(uint32_t *uaddr, uint32_t old, uint32_t new, uint32_t *seen);
 
 /* ERMS: one rep movsb / rep stosb beats a C loop from ~64 bytes, aligned or
  * not. 1 when done, 0 to leave it to the generic loop. */

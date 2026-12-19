@@ -151,6 +151,27 @@ unsigned long arch_copy_user(void *dst, const void *src, unsigned long n)
 	return n;
 }
 
+int arch_cas_user(uint32_t *uaddr, uint32_t old, uint32_t new, uint32_t *seen)
+{
+	int rc = -1;
+	uint32_t cur = 0, fail;
+	__asm__ volatile(
+	"1:	ldaxr	%w[cur], [%[p]]\n"
+	"	cmp	%w[cur], %w[old]\n"
+	"	b.ne	3f\n"
+	"2:	stlxr	%w[fail], %w[new], [%[p]]\n"
+	"	cbnz	%w[fail], 1b\n"
+	"	dmb	ish\n"
+	"3:	mov	%w[rc], #0\n"
+	"4:\n"
+	_ASM_EXTABLE("1b", "4b")
+	_ASM_EXTABLE("2b", "4b")
+	: [rc] "+r"(rc), [cur] "+&r"(cur), [fail] "=&r"(fail)
+	: [p] "r"(uaddr), [old] "r"(old), [new] "r"(new) : "memory", "cc");
+	*seen = cur;
+	return rc;
+}
+
 /* /proc/cpuinfo after "processor": the Cortex-A72 the boards carry, Linux's
  * arm64 field names */
 void arch_cpuinfo(arch_text_t *t, int cpu)

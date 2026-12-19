@@ -495,6 +495,7 @@ static long sys_rt_tgsigqueueinfo(pid_t tgid, pid_t tid, int sig, const void *ui
 
 #include "sys/syscall_fs.c"
 #include "sys/syscall_proc.c"
+#include "sys/syscall_futex_pi.c"
 #include "sys/syscall_timer.c"
 #include "sys/syscall_io.c"
 #include "sys/syscall_event.c"
@@ -1502,10 +1503,11 @@ void syscall_handle(arch_context_t *ctx)
 	task_current()->ctx = ctx;
 	if (ret == -EINTR && syscall_restartable(n) && !task_current()->sys_eintr_final) {
 		process_t *cur = task_current();
-		cur->sys_intr = 1;
+		cur->sys_intr = cur->sys_nointr ? 2 : 1;
 		cur->sys_arg0 = (uint64_t)arg0;
 	}
 	task_current()->sys_eintr_final = 0;
+	task_current()->sys_nointr = 0;
 	syscall_freeze_wait();
 	task_current()->in_syscall = 0;
 	ptrace_stop_check(ctx, 1);

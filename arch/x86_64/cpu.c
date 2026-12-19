@@ -378,6 +378,20 @@ unsigned long arch_copy_user(void *dst, const void *src, unsigned long n)
 	return n;
 }
 
+int arch_cas_user(uint32_t *uaddr, uint32_t old, uint32_t new, uint32_t *seen)
+{
+	int rc = -1;
+	__asm__ volatile(
+	"1:	lock cmpxchgl %[new], %[mem]\n"
+	"	xorl %[rc], %[rc]\n"
+	"2:\n"
+	_ASM_EXTABLE("1b", "2b")
+	: [rc] "+r"(rc), [mem] "+m"(*uaddr), "+a"(old)
+	: [new] "r"(new) : "memory", "cc");
+	*seen = old;
+	return rc;
+}
+
 /* CPUID feature bits under Linux's /proc/cpuinfo names (arch/x86 cpufeatures);
  * NULL: not printed. One table per (leaf, subleaf, register). */
 static const char *const cpuflag_1_edx[32] = {

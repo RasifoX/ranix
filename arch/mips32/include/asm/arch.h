@@ -37,6 +37,9 @@ uint64_t arch_counter(void);
 static inline int arch_hw_random64(uint64_t *out) { (void)out; return 0; }
 
 unsigned long arch_copy_user(void *dst, const void *src, unsigned long n);
+/* Atomically replace a user word that still holds old with new; *seen is what it
+ * held. 0, or -1 when the access faulted (through __ex_table, as above). */
+int arch_cas_user(uint32_t *uaddr, uint32_t old, uint32_t new, uint32_t *seen);
 static inline int arch_memcpy_fast(void *dst, const void *src, size_t n) { (void)dst; (void)src; (void)n; return 0; }
 static inline int arch_memset_fast(void *dst, int c, size_t n) { (void)dst; (void)c; (void)n; return 0; }
 

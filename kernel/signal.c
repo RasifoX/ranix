@@ -1156,8 +1156,9 @@ static void signal_dispatch_one(arch_context_t *tf)
 	arch_get_cpu_ctx()->wd_where = "sig:frame";
 
 	if (p->sys_intr) {
+		int always = p->sys_intr == 2;
 		p->sys_intr = 0;
-		if (sa->sa_flags & SA_RESTART) syscall_rewind(tf, p);
+		if (always || (sa->sa_flags & SA_RESTART)) syscall_rewind(tf, p);
 	}
 
 	/* Deliver to user handler: redirect the trap frame */

@@ -648,7 +648,14 @@ static void sched_fork_share(process_t *child, process_t *parent)
 	child->preempted     = 1;
 }
 
-static inline int is_rt(const process_t *p) { return p->sched_policy == SCHED_FIFO || p->sched_policy == SCHED_RR; }
+/* The real-time priority p runs at: its own (FIFO, RR) or, if higher, the one it
+ * inherits while it holds a PI futex (pi_prio). 0 for a normal task. */
+int sched_rt_prio(const process_t *p)
+{
+	int own = p->sched_policy == SCHED_FIFO || p->sched_policy == SCHED_RR ? p->rt_priority : 0;
+	return own > p->pi_prio ? own : p->pi_prio;
+}
+static inline int is_rt(const process_t *p) { return sched_rt_prio(p) > 0; }
 
 /* Per-CPU runqueue helpers — caller must hold sched_lock */
 
@@ -669,7 +676,7 @@ static void cpu_rq_add(cpu_context_t *cpu, process_t *p)
 	p->sched_next = NULL;
 	process_t *prev = NULL, *q = cpu->rq_head;
 	if (is_rt(p)) {
-		while (q && is_rt(q) && q->rt_priority >= p->rt_priority) { prev = q; q = q->sched_next; }
+		while (q && sched_rt_prio(q) >= sched_rt_prio(p)) { prev = q; q = q->sched_next; }
 	} else {
 		uint32_t r = run_recent_now(p);
 		while (q && (is_rt(q) || run_recent_now(q) <= r)) { prev = q; q = q->sched_next; }
@@ -741,6 +748,20 @@ static process_t *cpu_rq_steal(cpu_context_t *cpu, int self_id)
 	return NULL;
 }
 
+/* take p out of cpu's queue: 1 if it was there */
+static int cpu_rq_take(cpu_context_t *cpu, process_t *p)
+{
+	process_t *prev = NULL, *q = cpu->rq_head;
+	while (q && q != p) { prev = q; q = q->sched_next; }
+	if (!q) return 0;
+	if (prev) prev->sched_next = p->sched_next; else cpu->rq_head = p->sched_next;
+	if (cpu->rq_tail == p) cpu->rq_tail = prev;
+	p->sched_next = NULL;
+	p->in_rq = 0;
+	cpu->rq_n--;
+	return 1;
+}
+
 /* Count processes in a CPU's runqueue */
 static int cpu_rq_len(cpu_context_t *cpu)
 {
@@ -752,7 +773,7 @@ static int cpu_rq_len(cpu_context_t *cpu)
  * a normal task that used clearly more CPU lately (wakeup preemption). */
 static int wake_preempts(const process_t *p, const process_t *cur)
 {
-	if (is_rt(p)) return !is_rt(cur) || p->rt_priority > cur->rt_priority;
+	if (is_rt(p)) return sched_rt_prio(p) > sched_rt_prio(cur);
 	if (is_rt(cur) || p->preempted) return 0;
 	return run_recent_now(p) + WAKE_GRAN < run_recent_now(cur);
 }
@@ -804,6 +825,30 @@ static void runqueue_add(process_t *p)
 		smp_ipi_resched(cid);
 		__asm__ volatile("" ::: "memory");
 	}
+}
+
+/* p inherits real-time priority prio (0: no more) from the waiters of its PI
+ * futexes. Queued, it moves to its new place, and interrupts the CPU if it now
+ * goes first; running, a lower priority gives way at the next reschedule. */
+void sched_set_pi_prio(process_t *p, int prio)
+{
+	uint64_t f = spin_lock_irq(&sched_lock);
+	int was = sched_rt_prio(p);
+	p->pi_prio = prio;
+	if (sched_rt_prio(p) != was) {
+		for (int i = 0; i < smp_ncpus; i++) {
+			cpu_context_t *cpu = all_cpus[i];
+			if (!cpu) continue;
+			int moved = p->in_rq && cpu_rq_take(cpu, p);
+			if (moved) cpu_rq_add(cpu, p);
+			process_t *cur = cpu->current;
+			if (!(moved && cur && (!cur->pid || wake_preempts(p, cur))) &&
+			    !(cur == p && sched_rt_prio(p) < was)) continue;
+			cpu->need_resched = 1;
+			if (cpu != arch_get_cpu_ctx()) smp_ipi_resched((int)cpu->cpu_id);
+		}
+	}
+	spin_unlock_irq(&sched_lock, f);
 }
 
 /* Pop from current CPU; if empty, try work-stealing */
@@ -1235,8 +1280,9 @@ static int sched_keep_prev(process_t *prev, cpu_context_t *cpu)
 	if (!cpu_allowed(prev, (int)cpu->cpu_id) || cgroup_frozen(prev->cgroup)) return 0;
 	process_t *h = cpu->rq_head;
 	if (is_rt(prev)) {
-		if (!h || !is_rt(h) || h->rt_priority < prev->rt_priority) return 1;
-		if (h->rt_priority > prev->rt_priority) return 0;
+		int next = h ? sched_rt_prio(h) : 0, own = sched_rt_prio(prev);
+		if (next < own) return 1;
+		if (next > own) return 0;
 		return prev->sched_policy == SCHED_FIFO || prev->ticks_remaining > 0;
 	}
 	if (!h) {

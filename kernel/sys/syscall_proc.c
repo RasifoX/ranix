@@ -282,6 +282,15 @@ typedef struct { int64_t tv_sec; int64_t tv_usec; } linux_timeval_t;
 #define FUTEX_WAKE         1
 #define FUTEX_WAKE_OP      5
 #define FUTEX_REQUEUE      3
+#define FUTEX_LOCK_PI      6
+#define FUTEX_UNLOCK_PI    7
+#define FUTEX_TRYLOCK_PI   8
+#define FUTEX_WAIT_REQUEUE_PI 11
+#define FUTEX_CMP_REQUEUE_PI  12
+#define FUTEX_LOCK_PI2     13
+#define FUTEX_WAITERS      0x80000000u   /* in the word of a robust or PI futex */
+#define FUTEX_OWNER_DIED   0x40000000u
+#define FUTEX_TID_MASK     0x3fffffffu
 #define FUTEX_PRIVATE_FLAG    128
 #define FUTEX_CLOCK_REALTIME  256
 #define FUTEX_CMD_MASK        (~(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME))
@@ -303,6 +312,13 @@ typedef struct futex_q {
 	void           *mm;
 	int             woken;
 	struct futex_q *next;
+	/* a PI futex's waiter (syscall_futex_pi.c); 0 for a plain one */
+	int             pi;
+	uint64_t        seq;       /* arrival order */
+	struct process *owner;     /* who holds the lock; NULL: died holding it */
+	struct futex_q *onext;     /* in owner->pi_waiters */
+	uint32_t       *uaddr2;    /* WAIT_REQUEUE_PI: the key of the lock it will move to */
+	void           *mm2;
 } futex_q_t;
 
 #define FUTEX_BUCKETS 64
@@ -325,7 +341,8 @@ static int futex_unlink(futex_q_t *q)
 
 /* caller holds futex_lock; wake up to max waiters on (mm,uaddr), requeue up to
  * max_req of the remainder onto uaddr2. returns number woken; *nreq, if given,
- * the number requeued. */
+ * the number requeued. -EINVAL at a PI futex's waiter, as Linux: only an unlock
+ * ends its wait. */
 static int futex_do_wake_rq(void *mm, uint32_t *uaddr, int max,
                             void *mm2, uint32_t *uaddr2, int max_req, int *nreq)
 {
@@ -334,6 +351,7 @@ static int futex_do_wake_rq(void *mm, uint32_t *uaddr, int max,
 	while (*pp) {
 		futex_q_t *q = *pp;
 		if (q->mm != mm || q->uaddr != uaddr) { pp = &q->next; continue; }
+		if (q->pi && (woken < max || (uaddr2 && requeued < max_req))) { if (nreq) *nreq = 0; return -EINVAL; }
 		if (woken < max) {
 			*pp = q->next; q->next = NULL;
 			q->woken = 1;
@@ -450,7 +468,7 @@ static long futex_wait(process_t *self, void *mm, uint32_t *key, uint32_t *uaddr
 	long err = futex_deadline(op, cmd, timeout, &end_ns, &timed);
 	if (err) return err;
 	if (task_has_actionable_signal()) return -EINTR;   /* the first sleep would not see it */
-	futex_q_t q = { self, key, mm, 0, NULL };
+	futex_q_t q = { .task = self, .uaddr = key, .mm = mm };
 	/* Fault the word in before taking the lock: the fault path can sleep and
 	 * allocate, which it must not do under an IRQ-off spinlock. */
 	uint32_t cur;
@@ -538,7 +556,7 @@ static long futex_waitv_in(process_t *self, const struct futex_waitv_u *uw, unsi
 		void *mm; uint32_t *key;
 		long r = futex_key(self, (w[i].flags & FUTEX2_PRIVATE_) ? FUTEX_PRIVATE_FLAG : 0, ua, &mm, &key);
 		if (r) return r;
-		q[i] = (futex_q_t){ self, key, mm, 0, NULL };
+		q[i] = (futex_q_t){ .task = self, .uaddr = key, .mm = mm };
 	}
 	return 0;
 }
@@ -631,13 +649,16 @@ static long futex_wake_op(void *mm, uint32_t *key, uint32_t val, void *mm2, uint
 	if (op3 & 8) { oparg = 1u << (oparg & 31); op3 &= ~8u; }
 	uint32_t oldval = 0;
 	if (copy_from_user(&oldval, uaddr2, sizeof(oldval)) != 0) return -EFAULT;
-	uint32_t newval = oldval;
-	switch (op3) {
-	case 0: newval  = oparg; break; case 1: newval += oparg; break;
-	case 2: newval |= oparg; break; case 3: newval &= ~oparg; break;
-	case 4: newval ^= oparg; break;
+	for (uint32_t seen; ; oldval = seen) {   /* user space changes the word too: one atomic step */
+		uint32_t newval = oldval;
+		switch (op3) {
+		case 0: newval  = oparg; break; case 1: newval += oparg; break;
+		case 2: newval |= oparg; break; case 3: newval &= ~oparg; break;
+		case 4: newval ^= oparg; break;
+		}
+		if (user_cas32(uaddr2, oldval, newval, &seen) != 0) return -EFAULT;
+		if (seen == oldval) break;
 	}
-	if (copy_to_user(uaddr2, &newval, sizeof(newval)) != 0) return -EFAULT;
 	uint64_t f = spin_lock_irq(&futex_lock);
 	int woken = futex_do_wake(mm, key, (int)val, NULL, NULL, 0);
 	int do2 = 0;
@@ -648,20 +669,27 @@ static long futex_wake_op(void *mm, uint32_t *key, uint32_t val, void *mm2, uint
 	case 4: do2 = ((int32_t)oldval >  (int32_t)cmparg); break;
 	case 5: do2 = ((int32_t)oldval >= (int32_t)cmparg); break;
 	}
-	if (do2) woken += futex_do_wake(mm2, key2, (int)(uintptr_t)timeout, NULL, NULL, 0);
+	if (do2 && woken >= 0) {
+		int w2 = futex_do_wake(mm2, key2, (int)(uintptr_t)timeout, NULL, NULL, 0);
+		woken = w2 < 0 ? w2 : woken + w2;
+	}
 	spin_unlock_irq(&futex_lock, f);
 	return woken;
 }
+
+static long futex_pi_op(process_t *self, uint32_t *uaddr, int op, int cmd, uint32_t val,
+                        linux_timespec_t *timeout, uint32_t *uaddr2, uint32_t val3);
 
 static long sys_futex(uint32_t *uaddr, int op, uint32_t val,
                       linux_timespec_t *timeout, uint32_t *uaddr2, uint32_t val3)
 {
 	int cmd = op & FUTEX_CMD_MASK;
-	/* Priority inheritance is not here. EOPNOTSUPP is what libraries probe for and
-	 * fall back on; ENOSYS from a futex makes PulseAudio's client abort. */
-	if (cmd >= 6 && cmd <= 8)
-		return -EOPNOTSUPP;
 	process_t *self = task_current();
+	if ((cmd >= FUTEX_LOCK_PI && cmd <= FUTEX_TRYLOCK_PI) || (cmd >= FUTEX_WAIT_REQUEUE_PI && cmd <= FUTEX_LOCK_PI2)) {
+		/* as Linux: the clock is a choice only where the timeout has one */
+		if ((op & FUTEX_CLOCK_REALTIME) && cmd != FUTEX_WAIT_REQUEUE_PI && cmd != FUTEX_LOCK_PI2) return -ENOSYS;
+		return futex_pi_op(self, uaddr, op, cmd, val, timeout, uaddr2, val3);
+	}
 	void *mm, *mm2 = NULL;
 	uint32_t *key, *key2 = NULL;
 	int kr = futex_key(self, op, uaddr, &mm, &key);
@@ -704,6 +732,7 @@ static long sys_futex(uint32_t *uaddr, int op, uint32_t val,
 		int same = mm == mm2 && key == key2;
 		int requeued = 0;
 		int woken = futex_do_wake_rq(mm, key, nr_wake, mm2, same ? NULL : key2, nr_req, &requeued);
+		if (woken < 0) { spin_unlock_irq(&futex_lock, f); return woken; }
 		if (same)   /* requeued onto the word they wait on: they stay, and count, as Linux */
 			for (futex_q_t *q = futex_bucket[futex_hash(mm, key)]; q && requeued < nr_req; q = q->next)
 				if (q->mm == mm && q->uaddr == key) requeued++;
@@ -734,10 +763,7 @@ void futex_wake_addr(uint32_t *uaddr)
  * surviving thread can recover the lock. The list is in the dying thread's own
  * memory, so every access goes through copy_{from,to}_user: a garbage or
  * malicious list must not fault the kernel — the walk is length-bounded and
- * tolerates faults. PI is out of scope. */
-#define FUTEX_WAITERS     0x80000000u
-#define FUTEX_OWNER_DIED  0x40000000u
-#define FUTEX_TID_MASK    0x3fffffffu
+ * tolerates faults. */
 #define ROBUST_LIST_LIMIT 2048   /* bounds a cyclic/garbage list */
 
 struct robust_list_head {
@@ -748,20 +774,19 @@ struct robust_list_head {
 
 /* Set OWNER_DIED on a futex this dying thread still owns and wake one waiter so
  * a survivor can take over. uaddr is a user pointer derived from the list. */
-static void robust_handle_futex(process_t *self, void *mm, uint32_t *uaddr, uint32_t tid)
+static void robust_handle_futex(process_t *self, void *mm, void *node, long offset, uint32_t tid)
 {
-	uint32_t cur;
-	for (;;) {
-		if (copy_from_user(&cur, uaddr, sizeof(cur)) != 0) return;
+	/* bit 0 of a list entry marks a PI futex: its waiters are futex_exit_pi's */
+	int pi = (int)((uintptr_t)node & 1);
+	uint32_t *uaddr = (uint32_t *)(((uintptr_t)node & ~(uintptr_t)1) + (uintptr_t)offset);
+	uint32_t cur, seen;
+	if (copy_from_user(&cur, uaddr, sizeof(cur)) != 0) return;
+	for (;; cur = seen) {
 		if ((cur & FUTEX_TID_MASK) != tid) return;   /* not ours (or already handed off) */
-		uint32_t new = (cur & FUTEX_WAITERS) | FUTEX_OWNER_DIED;
-		/* No userspace CAS primitive here: re-read after the store and retry if
-		 * it changed, so a racing lock attempt does not get clobbered silently. */
-		if (copy_to_user(uaddr, &new, sizeof(new)) != 0) return;
-		uint32_t check;
-		if (copy_from_user(&check, uaddr, sizeof(check)) != 0) return;
-		if (check == new) break;
+		if (user_cas32(uaddr, cur, (cur & FUTEX_WAITERS) | FUTEX_OWNER_DIED, &seen) != 0) return;
+		if (seen == cur) break;
 	}
+	if (pi) return;
 	uint32_t *key = uaddr;
 	(void)futex_key(self, 0, uaddr, &mm, &key);   /* the word was just read: it is there */
 	uint64_t f = spin_lock_irq(&futex_lock);
@@ -783,14 +808,14 @@ void futex_exit_robust(process_t *p)
 	/* list_op_pending names a futex whose lock/unlock the thread was mid-way
 	 * through (so it may own it but it is not yet linked); handle it first. */
 	if (head.list_op_pending)
-		robust_handle_futex(p, mm, (uint32_t *)((char *)head.list_op_pending + head.futex_offset), tid);
+		robust_handle_futex(p, mm, head.list_op_pending, head.futex_offset, tid);
 
 	void *node = head.list;
 	for (int i = 0; node && node != p->robust_list && i < ROBUST_LIST_LIMIT; i++) {
 		if (node != head.list_op_pending)
-			robust_handle_futex(p, mm, (uint32_t *)((char *)node + head.futex_offset), tid);
+			robust_handle_futex(p, mm, node, head.futex_offset, tid);
 		void *next;
-		if (copy_from_user(&next, node, sizeof(next)) != 0) return;
+		if (copy_from_user(&next, (void *)((uintptr_t)node & ~(uintptr_t)1), sizeof(next)) != 0) return;
 		node = next;
 	}
 }
@@ -1782,7 +1807,7 @@ static long sys_sched_setscheduler(pid_t pid, int policy, const void *uparam)
 	if (ret == 0 && p->sched_reset_on_fork && !reset && !capable_task(task_current(), CAP_SYS_NICE)) ret = -1;
 	/* and so is leaving SCHED_IDLE (Linux: can_nice) */
 	if (ret == 0 && p->sched_policy == SCHED_IDLE && policy != SCHED_IDLE && !capable_task(task_current(), CAP_SYS_NICE) && !rlimit_nice_ok(p, p->nice)) ret = -1;
-	if (ret == 0) { p->sched_policy = policy; p->rt_priority = prio; p->sched_reset_on_fork = (uint8_t)reset; }
+	if (ret == 0) { p->sched_policy = policy; p->rt_priority = prio; p->sched_reset_on_fork = (uint8_t)reset; futex_pi_reprio(p); }
 	if (pid) proc_put(p);
 	return ret;
 }
@@ -1800,7 +1825,7 @@ static long sys_sched_setparam(pid_t pid, const void *uparam)
 	else if (!policy_rt(p->sched_policy)) { if (sp.sched_priority != 0) ret = -22; }
 	else if (sp.sched_priority < 1 || sp.sched_priority > 99) ret = -22;
 	else if (sp.sched_priority > p->rt_priority && !capable_task(task_current(), CAP_SYS_NICE) && !rlimit_rt_ok(p, p->sched_policy, sp.sched_priority)) ret = -1;
-	if (ret == 0) p->rt_priority = sp.sched_priority;
+	if (ret == 0) { p->rt_priority = sp.sched_priority; futex_pi_reprio(p); }
 	if (pid) proc_put(p);
 	return ret;
 }
@@ -1865,7 +1890,7 @@ static long sys_sched_setattr(pid_t pid, const void *uattr, unsigned int flags)
 		else if (nice < p->nice && !capable_task(task_current(), CAP_SYS_NICE) && !rlimit_nice_ok(p, nice)) r = -1;
 		else if (p->sched_reset_on_fork && !(a.flags & 1) && !capable_task(task_current(), CAP_SYS_NICE)) r = -1;
 		else if (p->sched_policy == SCHED_IDLE && policy != SCHED_IDLE && !capable_task(task_current(), CAP_SYS_NICE) && !rlimit_nice_ok(p, p->nice)) r = -1;
-		else { p->sched_policy = policy; p->rt_priority = 0; p->nice = nice; p->sched_reset_on_fork = (uint8_t)(a.flags & 1); }
+		else { p->sched_policy = policy; p->rt_priority = 0; p->nice = nice; p->sched_reset_on_fork = (uint8_t)(a.flags & 1); futex_pi_reprio(p); }
 		if (pid) proc_put(p);
 		return r;
 	}
@@ -1878,7 +1903,7 @@ static long sys_sched_setattr(pid_t pid, const void *uattr, unsigned int flags)
 	if (pid && !task_may_control(p, CAP_SYS_NICE)) r = -1;
 	else if (sp.sched_priority < 1 || sp.sched_priority > 99) r = -22;
 	else if (!capable_task(task_current(), CAP_SYS_NICE) && !rlimit_rt_ok(p, policy, sp.sched_priority)) r = -1;
-	else { p->sched_policy = policy; p->rt_priority = sp.sched_priority; p->sched_reset_on_fork = (uint8_t)(a.flags & 1); }
+	else { p->sched_policy = policy; p->rt_priority = sp.sched_priority; p->sched_reset_on_fork = (uint8_t)(a.flags & 1); futex_pi_reprio(p); }
 	if (pid) proc_put(p);
 	return r;
 }
@@ -2660,8 +2685,10 @@ static void exec_switch_vm(process_t *p, vm_space_t *new_vm, const elf_info_t *e
                            const exec_entry_t *en, int secure_exec)
 {
 	vm_space_t *old_vm = p->vm;
+	p->kthread = 0;   /* a program now (init, a kernel-started helper) */
 	if (old_vm && (uint64_t)old_vm->rss_hiwater / 1024 > p->maxrss_kb)   /* ru_maxrss outlives exec */
 		p->maxrss_kb = (uint64_t)old_vm->rss_hiwater / 1024;
+	futex_exec(p);   /* locks it holds in the memory it leaves */
 	p->vm        = new_vm;
 	p->vm->brk   = ei->load_end;
 	p->vm->mmap_next = en->mmap_base;

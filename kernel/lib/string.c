@@ -60,6 +60,15 @@ long copy_from_user(void *dst, const void *src, size_t n)
 	return __copy_user(dst, (void *)src, n) ? -1 : 0;
 }
 
+int user_cas32(uint32_t *uaddr, uint32_t old, uint32_t new, uint32_t *seen)
+{
+	if (((uintptr_t)uaddr & 3) || !access_ok(uaddr, sizeof(*uaddr))) return -1;
+	uaccess_begin();
+	int r = arch_cas_user(uaddr, old, new, seen);
+	uaccess_end();
+	return r;
+}
+
 long copy_to_user(void *dst, const void *src, size_t n)
 {
 	if (!access_ok(dst, n)) return -1;

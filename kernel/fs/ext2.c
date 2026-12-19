@@ -256,9 +256,13 @@ typedef struct bc_ent {
 	uint8_t         failed;
 	uint8_t         dirty;
 	uint8_t         ondirty;
-	uint8_t         shared;   /* mapped MAP_SHARED writable: stays dirty while mapped */
+	uint8_t         shared;   /* mapped MAP_SHARED writable: on fs->shared_head, see shared_scan */
+	uint8_t         summed;   /* sum is that of the contents last sent to the disk */
 	uint8_t         dead;     /* out of the cache, freed by the last unpin */
 	uint8_t         data;     /* file contents: bypasses the journal, reaches disk first */
+	uint32_t        sino;     /* shared: the file it belongs to */
+	uint64_t        sum;
+	struct bc_ent  *snext;
 } bc_ent_t;
 
 struct ext2_fs;
@@ -330,6 +334,7 @@ typedef struct ext2_fs {
 	bc_ent_t       *lru_head, *lru_tail;
 	bc_ent_t       *dirty_head;  /* metadata */
 	bc_ent_t       *data_head;
+	bc_ent_t       *shared_head;   /* pages a shared writable mapping may be storing into */
 	uint64_t        bc_pages, bc_max, bc_dirty, bc_meta;
 	ext2_pend_t    *pend;
 	uint32_t        npend;
@@ -681,15 +686,7 @@ static void flush_run(ext2_fs_t *fs, bc_ent_t **run, uint32_t n)
 		        (unsigned long)run[0]->blkno, n);
 		if (!fs->err) fs->err = -5;
 	}
-	for (uint32_t i = 0; i < n; i++) {
-		bc_ent_t *e = run[i];
-		if (e->shared) {
-			page_t *pg = paddr_to_page(VIRT_TO_PHYS((uint64_t)e->buf));
-			if (pg && pg->refcount > 1) bdirty(fs, e);
-			else e->shared = 0;
-		}
-		bput(fs, e);
-	}
+	for (uint32_t i = 0; i < n; i++) bput(fs, run[i]);
 }
 
 static void sb_store(ext2_fs_t *fs)
@@ -734,6 +731,87 @@ static void flush_list(ext2_fs_t *fs, bc_ent_t *l)
 		run[n++] = e;
 	}
 	if (n) flush_run(fs, run, n);
+}
+
+/* ── pages mapped MAP_SHARED and writable ─────────────────────────
+ * A store through a mapping tells nobody, so each write-back must find out which
+ * of these pages changed. They used to count as dirty for as long as they were
+ * mapped: a desktop's 108 MB of mapped databases and caches went to the disk
+ * every 5 s and again at every fsync, 2.7 TB a day on an idle laptop. Linux
+ * write-protects a page it has cleaned and takes a fault, and interrupts the
+ * other CPUs, at the next store. Here the page's 64-bit sum is compared with that
+ * of what was last written: no fault, no interrupt, a few hundred ns a page.
+ * The sum is taken before the write, so a store that lands in between differs
+ * from it and goes out with the next one. */
+
+#define SUM_P1 0x9E3779B185EBCA87ULL
+#define SUM_P2 0xC2B2AE3D27D4EB4FULL
+static inline uint64_t sum_rotl(uint64_t v, int r) { return v << r | v >> (64 - r); }
+static inline uint64_t sum_round(uint64_t a, uint64_t w) { return sum_rotl(a + w * SUM_P2, 31) * SUM_P1; }
+
+static uint64_t page_sum(const void *page)   /* the xxHash64 rounds, four lanes */
+{
+	const uint64_t *w = page;
+	uint64_t a = SUM_P1 + SUM_P2, b = SUM_P2, c = 0, d = -SUM_P1;
+	for (unsigned i = 0; i < PAGE_SIZE / 8; i += 4) {
+		a = sum_round(a, w[i]);     b = sum_round(b, w[i + 1]);
+		c = sum_round(c, w[i + 2]); d = sum_round(d, w[i + 3]);
+	}
+	uint64_t h = sum_rotl(a, 1) + sum_rotl(b, 7) + sum_rotl(c, 12) + sum_rotl(d, 18);
+	h = (h ^ sum_round(0, a)) * SUM_P1; h = (h ^ sum_round(0, b)) * SUM_P1;
+	h = (h ^ sum_round(0, c)) * SUM_P1; h = (h ^ sum_round(0, d)) * SUM_P1;
+	h ^= h >> 33; h *= SUM_P2; h ^= h >> 29;
+	return h;
+}
+
+/* the page of e is handed to a shared writable mapping (which holds it already) */
+static void shared_add(ext2_fs_t *fs, bc_ent_t *e, uint32_t ino)
+{
+	uint64_t f = spin_lock_irq(&fs->cache_lock);
+	if (!e->shared && !e->dead) {
+		e->shared = 1;
+		e->summed = 0;
+		e->sino   = ino;
+		e->pins++;
+		e->snext = fs->shared_head;
+		fs->shared_head = e;
+	}
+	spin_unlock_irq(&fs->cache_lock, f);
+}
+
+/* Queue the mapped pages that changed, those of file ino or (0) of every file.
+ * One whose last mapping is gone is looked at once more and leaves the list.
+ * Caller holds flush_lock. */
+static void shared_scan(ext2_fs_t *fs, uint32_t ino)
+{
+	uint64_t f = spin_lock_irq(&fs->cache_lock);
+	bc_ent_t *l = fs->shared_head, *keep = NULL, **tail = &keep;
+	fs->shared_head = NULL;
+	spin_unlock_irq(&fs->cache_lock, f);
+	while (l) {
+		bc_ent_t *e = l;
+		l = e->snext;
+		if (ino && e->sino != ino && !e->dead) { *tail = e; tail = &e->snext; continue; }
+		page_t *pg = paddr_to_page(VIRT_TO_PHYS((uint64_t)e->buf));
+		f = spin_lock_irq(&fs->cache_lock);   /* against shared_add: held first, then the flag */
+		int mapped = !e->dead && pg && pg->refcount > 1;
+		if (!mapped) e->shared = 0;
+		spin_unlock_irq(&fs->cache_lock, f);
+		if (!e->dead) {
+			uint64_t sum = page_sum(e->buf);
+			if (!e->summed || sum != e->sum) {
+				e->sum = sum;
+				e->summed = 1;
+				bdirty(fs, e);
+			}
+		}
+		if (mapped) { *tail = e; tail = &e->snext; }
+		else bput(fs, e);
+	}
+	f = spin_lock_irq(&fs->cache_lock);
+	*tail = fs->shared_head;
+	fs->shared_head = keep;
+	spin_unlock_irq(&fs->cache_lock, f);
 }
 
 static void flush_data(ext2_fs_t *fs)
@@ -1039,15 +1117,7 @@ static void home_write(ext2_fs_t *fs, uint32_t n, const uint8_t *c)
 		}
 		i += k;
 	}
-	for (uint32_t i = 0; i < n; i++) {
-		bc_ent_t *e = fs->jm[i];
-		if (!e->dead && e->shared) {
-			page_t *pg = paddr_to_page(VIRT_TO_PHYS((uint64_t)e->buf));
-			if (pg && pg->refcount > 1) bdirty(fs, e);
-			else e->shared = 0;
-		}
-		bput(fs, e);
-	}
+	for (uint32_t i = 0; i < n; i++) bput(fs, fs->jm[i]);
 }
 
 /* Metadata reaches the disk in place, journalled if there is a log. */
@@ -1137,11 +1207,14 @@ static void flush_meta(ext2_fs_t *fs, bc_ent_t *l)
 /* Ordered mode: file data first, without blocking the namespace for what may be
  * hundreds of megabytes, then under fs->lock what slipped in, and the metadata
  * that points at it. jcommit's device flush covers the data too. Without a log,
- * everything is durable once a following block_flush_all returns. */
-static void ext2_flush(ext2_fs_t *fs)
+ * everything is durable once a following block_flush_all returns.
+ * shared_of: whose shared mappings to look through, 0 all, a file's inode number
+ * (its fsync), -1 none. */
+static void ext2_flush(ext2_fs_t *fs, int64_t shared_of)
 {
 	mutex_lock(&fs->flush_lock);
 	if (fs->frozen || fs->aborted) { mutex_unlock(&fs->flush_lock); return; }
+	if (shared_of >= 0) shared_scan(fs, (uint32_t)shared_of);
 	flush_data(fs);
 	mutex_lock(&fs->lock);
 	pend_apply(fs);
@@ -3128,7 +3201,7 @@ static ssize_t ext2_write(vfs_file_t *f, const void *buf, size_t len)
 	ino_stamp(fs, in, f->inode, 1);
 	ino_write(fs, priv);
 	mutex_unlock(&fs->lock);
-	if (fs->bc_dirty > fs->bc_max / 4) ext2_flush(fs);
+	if (fs->bc_dirty > fs->bc_max / 4) ext2_flush(fs, -1);
 	return done ? (ssize_t)done : err;
 }
 
@@ -3241,10 +3314,7 @@ static uint64_t ext2_mmap_page(vfs_file_t *f, off_t off, int shared_write)
 	uint64_t pa = VIRT_TO_PHYS((uint64_t)e->buf);
 	pmm_hold((void *)pa);
 	e->data = 1;
-	if (shared_write) {
-		e->shared = 1;
-		bdirty(fs, e);
-	}
+	if (shared_write) shared_add(fs, e, priv->ino);
 	bput(fs, e);
 	return pa;
 }
@@ -5147,7 +5217,7 @@ int ext2_sync_all(void)
 	int r = 0;
 	mutex_lock(&ext2_all_lock);
 	for (ext2_fs_t *fs = ext2_all; fs; fs = fs->next) {
-		ext2_flush(fs);
+		ext2_flush(fs, 0);
 		if (fs->err) { if (!r) r = fs->err; fs->err = 0; }
 		if (fs->aborted && !r) r = -5;
 	}
@@ -5164,7 +5234,7 @@ int ext2_sync_inode_fs(vfs_inode_t *in)
 	ext2_fs_t *fs = ((ext2_inode_priv_t *)in->priv)->fs;
 	if (!fs) return 1;
 	int r = 0;
-	ext2_flush(fs);
+	ext2_flush(fs, ((ext2_inode_priv_t *)in->priv)->ino);
 	if (fs->err) { r = fs->err; fs->err = 0; }
 	if (fs->aborted && !r) r = -5;
 	return r;
@@ -5201,7 +5271,7 @@ static void sb_state(ext2_fs_t *fs, int clean)
 static void ext2_seal(ext2_fs_t *fs)
 {
 	if (fs->rdonly) return;
-	ext2_flush(fs);
+	ext2_flush(fs, 0);
 	mutex_lock(&fs->flush_lock);
 	if (!fs->frozen) {
 		fs->frozen = 1;
@@ -5266,7 +5336,7 @@ static void ext2_flushd(void)
 		int due = n % EXT2_FLUSH_SECS == 0;
 		mutex_lock(&ext2_all_lock);
 		for (ext2_fs_t *fs = ext2_all; fs; fs = fs->next)
-			if (due || (fs->jmap && fs->bc_meta > fs->jlen / 4)) ext2_flush(fs);
+			if (due || (fs->jmap && fs->bc_meta > fs->jlen / 4)) ext2_flush(fs, 0);
 		mutex_unlock(&ext2_all_lock);
 	}
 }
@@ -5583,7 +5653,7 @@ static int jrecover(ext2_fs_t *fs)
 	if (r) return -1;
 	uint64_t *jm = fs->jmap;
 	fs->jmap = NULL;           /* straight home, not into the log being replayed */
-	ext2_flush(fs);
+	ext2_flush(fs, 0);
 	fs->jmap = jm;
 	if (block_flush_all()) return -1;
 	if (bad) {

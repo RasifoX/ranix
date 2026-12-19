@@ -283,6 +283,31 @@ unsigned long arch_copy_user(void *dst, const void *src, unsigned long n)
 	return n;
 }
 
+int arch_cas_user(uint32_t *uaddr, uint32_t old, uint32_t new, uint32_t *seen)
+{
+	int rc = -1;
+	uint32_t cur = 0, t;
+	__asm__ volatile(
+		"	.set push\n	.set noreorder\n"
+		"	sync\n"
+		"1:	ll	%[cur], 0(%[p])\n"
+		"	bne	%[cur], %[old], 3f\n"
+		"	move	%[t], %[new]\n"
+		"2:	sc	%[t], 0(%[p])\n"
+		"	beqz	%[t], 1b\n"
+		"	nop\n"
+		"	sync\n"
+		"3:	move	%[rc], $0\n"
+		"4:\n"
+		"	.set pop\n"
+		_ASM_EXTABLE("1b", "4b")
+		_ASM_EXTABLE("2b", "4b")
+		: [rc] "+r"(rc), [cur] "+&r"(cur), [t] "=&r"(t)
+		: [p] "r"(uaddr), [old] "r"(old), [new] "r"(new) : "memory");
+	*seen = cur;
+	return rc;
+}
+
 void arch_cpuinfo(arch_text_t *t, int cpu)
 {
 	(void)cpu;

@@ -509,7 +509,12 @@ static int fill_proc_stat(char *buf, size_t sz, int pid)
 	pb_u64(&b, p->ppid);           pb_char(&b, ' ');            /* 4: ppid */
 	pb_u64(&b, (uint64_t)p->pgrp); pb_char(&b, ' ');            /* 5: pgrp */
 	pb_u64(&b, (uint64_t)p->sid);  pb_char(&b, ' ');            /* 6: session */
-	pb_str(&b, "0 -1 0 ");                                      /* 7-9: tty_nr tpgid flags */
+	pb_str(&b, "0 -1 ");                                        /* 7-8: tty_nr tpgid */
+	/* 9: flags. PF_KTHREAD is how systemd (is_kernel_thread), ps and pkill
+	 * tell a kernel thread: without it systemd-shutdown sent SIGKILL to
+	 * net_rx, usbd, ext2_flush... and waited for them, and Casper never
+	 * powered off. */
+	pb_u64(&b, p->kthread ? 0x00200000u : 0); pb_char(&b, ' ');
 	uint64_t c[7];
 	proc_rusage_counts(p, 0, c);
 	/* 10-13: minflt cminflt majflt cmajflt, the thread group's (as Linux) */

@@ -101,6 +101,7 @@ pid_t proc_create(const char *name, void (*fn)(void))
 	p->uid   = current ? current->uid : 0;
 	p->gid   = current ? current->gid : 0;
 	p->entry = fn;
+	p->kthread = 1;   /* until an exec makes it a program (init) */
 	p->ticks_remaining = sched_quantum_val;
 
 	int nlen = 0;
@@ -1181,10 +1182,15 @@ int proc_move_cgroup(process_t *t, void *cg)
 	return r;
 }
 
+process_t *proc_find_locked(pid_t pid)
+{
+	return pid < 0 || pid >= proc_cnt ? NULL : proctab[pid];
+}
+
 process_t *proc_find(pid_t pid)
 {
 	uint64_t f = spin_lock_irq(&sched_lock);
-	process_t *p = (pid < 0 || pid >= proc_cnt) ? NULL : proctab[pid];
+	process_t *p = proc_find_locked(pid);
 	spin_unlock_irq(&sched_lock, f);
 	return p;
 }
@@ -1214,7 +1220,7 @@ int proc_group_exited(pid_t tgid)
 process_t *proc_get(pid_t pid)
 {
 	uint64_t f = spin_lock_irq(&sched_lock);
-	process_t *p = (pid < 0 || pid >= proc_cnt) ? NULL : proctab[pid];
+	process_t *p = proc_find_locked(pid);
 	if (p) p->refcount++;
 	spin_unlock_irq(&sched_lock, f);
 	return p;
@@ -1546,6 +1552,7 @@ static void exit_user_state(process_t *p)
 	arch_get_cpu_ctx()->wd_where = "exit:robust";
 	futex_exit_robust(p);
 	p->robust_list = NULL;
+	futex_exit_pi(p);
 	seccomp_put(p->seccomp_filter);
 	p->seccomp_filter = NULL;
 	landlock_put(p->landlock);

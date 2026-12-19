@@ -7,6 +7,7 @@
  * reaped child processes, never the process's own threads. SELF counted the
  * calling thread only, and an ended thread's time went to the children's.
  * Two threads spin 300 ms of CPU each and end. Prints OK. */
+#define _GNU_SOURCE
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>

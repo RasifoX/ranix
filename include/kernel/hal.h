@@ -136,6 +136,9 @@ static inline void uaccess_end(void)   { arch_user_access_end(); }
 int  access_ok(const void *addr, size_t n);
 int  user_pages_mapped(const void *addr, size_t n);
 long copy_from_user(void *dst, const void *src, size_t n);
+/* atomic compare-and-swap of a user word: 0 with the value found in *seen (the
+ * store happened if that is old), -1 for a bad or unwritable address */
+int  user_cas32(uint32_t *uaddr, uint32_t old, uint32_t new, uint32_t *seen);
 long copy_to_user(void *dst, const void *src, size_t n);
 long strncpy_from_user(char *dst, const char *src, size_t n);
 /* /dev/mem: may root map the physical page at pa. 0 no; 1 yes unless it is RAM

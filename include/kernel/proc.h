@@ -162,6 +162,7 @@ typedef struct process {
 	int             sched_policy;  /* SCHED_NORMAL/FIFO/RR/BATCH/IDLE (BATCH and IDLE run as NORMAL) */
 	uint8_t         sched_reset_on_fork;   /* SCHED_RESET_ON_FORK: children start normal, nice >= 0 */
 	int             rt_priority;   /* 1..99 for FIFO/RR, 0 for NORMAL */
+	int             pi_prio;       /* real-time priority lent by the tasks waiting for its PI futexes, 0 = none */
 	int             seccomp_mode;  /* 0 off, 1 strict, 2 filter */
 	struct seccomp_filter *seccomp_filter;  /* newest filter of the chain; holds a reference */
 
@@ -188,7 +189,9 @@ typedef struct process {
 	uint64_t        ptimer_value;     /* ITIMER_PROF: user+sys-CPU ticks until SIGPROF */
 	uint64_t        ptimer_interval;
 	int             in_syscall;       /* 1 while executing a syscall (kernel CPU time) */
-	uint8_t         sys_intr;             /* the syscall just ending returned EINTR, restartable */
+	uint8_t         kthread;          /* a kernel thread, never exec'd: PF_KTHREAD in /proc/PID/stat */
+	uint8_t         sys_intr;             /* the syscall just ending returned EINTR, restartable (2: restarts whatever SA_RESTART says) */
+	uint8_t         sys_nointr;           /* its EINTR restarts under any handler (Linux ERESTARTNOINTR) */
 	uint8_t         sys_eintr_final;      /* its EINTR is the answer, not a restart (syscall_eintr_final) */
 	uint64_t        sys_arg0;             /* its first argument, which aarch64's return overwrites */
 	int             fault_sig;            /* a synchronous fault's signal, until delivered */
@@ -323,6 +326,9 @@ typedef struct process {
 	int             single_step;          /* PTRACE_SINGLESTEP: trap after each insn (TF on user return) */
 	void           *uctx;                 /* last trap frame entered from ring3 (ptrace task_pt_regs) */
 	uint32_t       *clear_child_tid;
+	struct futex_q *pi_wait;              /* the PI futex it is blocked on (futex_lock) */
+	struct futex_q *pi_waiters;           /* the waiters of the PI futexes it owns */
+	uint8_t         pi_exited;            /* past futex_exit_pi: owns no futex any more */
 	void           *robust_list;          /* set_robust_list head (user ptr); walked on exit for OWNER_DIED handoff */
 
 	/* full path of the running image, for /proc/<pid>/exe */
@@ -571,6 +577,7 @@ pid_t      proc_clone_vm_ns(uint64_t newsp, uint64_t tls, uint32_t *ctid, uint32
 pid_t      proc_clone_thread_ex(uint64_t newsp, uint64_t tls, uint32_t *ctid, uint32_t *ptid, uint32_t *set_tid,
                                 int as_process, int share_fs);
 int        proc_move_cgroup(process_t *t, void *cg);  /* 0, -1 at pids.max, -3 no live thread */
+process_t *proc_find_locked(pid_t pid);    /* the same, for a caller that holds sched_lock */
 process_t *proc_find(pid_t pid);           /* lookup, no reference — safe only under sched_lock or for an existence check */
 process_t *proc_find_child(pid_t ppid, struct pid_namespace *ns, int nr);
 int        proc_group_exited(pid_t tgid);   /* no task of the group left alive */
@@ -661,6 +668,11 @@ int  proc_check_or_sleep(process_t *child, process_t *parent, int will_sleep, in
 /* futexes (sys/syscall_proc.c) and POSIX timers (sys/syscall_timer.c) */
 void futex_wake_addr(uint32_t *uaddr);
 void futex_exit_robust(process_t *p);
+void futex_exit_pi(process_t *p);      /* after it: the PI futexes it still owns go to their waiters */
+void futex_exec(process_t *p);         /* both, for the memory an exec leaves */
+void futex_pi_reprio(process_t *p);    /* its policy or priority changed: what it lends changes too */
+int  sched_rt_prio(const process_t *p);   /* 0, or 1..99 with what it inherited */
+void sched_set_pi_prio(process_t *p, int prio);
 void ptimer_drop(pid_t tgid);
 
 /* coredump.c */

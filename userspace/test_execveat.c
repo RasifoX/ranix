@@ -4,6 +4,7 @@
  */
 /* execveat(2): run a program both by dirfd-relative path and by an open fd
  * (AT_EMPTY_PATH). Both must exec busybox 'true' and exit 0. */
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <unistd.h>
 #include <sys/syscall.h>

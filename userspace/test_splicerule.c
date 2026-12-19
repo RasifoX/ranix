@@ -11,6 +11,7 @@
  * killer took bystanders). Every call runs in a child ended after 3 s, so a
  * hang is reported, not waited for. Prints OK or FAIL lines. */
 #define _GNU_SOURCE
+#include <sys/types.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
