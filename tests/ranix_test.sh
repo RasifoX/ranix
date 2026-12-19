@@ -1774,6 +1774,7 @@ check "c-sshpty-nested" "A B C" "$(grep -x '[ABC]' /tmp/d3 | tr '\n' ' ' | sed '
 check "c-sshpty-late"   "LATE"  "$(cat /tmp/sshpty-late 2>/dev/null)"
 check "c-sshpty-input"  "got:hello" "$(grep -x 'got:hello' /tmp/d4)"
 check "c-ptypollout"    "OK"   "$(timeout 8 /bin/test_ptypollout 2>/dev/null | tail -1)"
+check "c-ptydepth"      "OK"   "$(timeout 20 /bin/test_ptydepth 2>/dev/null | tail -1)"
 
 # ── CPython: real interpreter importing from the 9.4MB stdlib zip + file churn.
 # This is the load that GP-faulted the kernel: zipimport stat()s paths *into* the

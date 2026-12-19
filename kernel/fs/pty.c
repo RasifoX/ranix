@@ -39,6 +39,20 @@ static void pty_test_gap(void);    /* test kernels: PR_RANIX_TEST_HOOK bit 2 */
 #define PTY_LIMIT CONFIG_PTY_MAX
 #define PTS_MAJOR 136
 #define PTY_BUF   4096
+
+/* What one direction holds before a writer waits. Linux bounds this by its
+ * tty buffer memory, not by a ring, so its depth moves a little with the
+ * write sizes: a raw pty end took 13824 to 22048 bytes of output with nobody
+ * reading, 20480 in 1-byte writes (Linux 5.15, measured). A ring here starts
+ * at PTY_BUF inside the pair and moves to a larger heap buffer only while
+ * that much is waiting, back again once it is read. */
+#define PTY_PENDING_MAX 20480
+
+typedef struct {
+	uint8_t     *buf;            /* base, or a heap buffer while more waits */
+	uint32_t     size, h, t;     /* holds size - 1; h == t is empty */
+	uint8_t      base[PTY_BUF];
+} pty_ring_t;
 #define NCCS      19
 
 
@@ -93,8 +107,7 @@ static void pty_test_gap(void);    /* test kernels: PR_RANIX_TEST_HOOK bit 2 */
 #define VSUSP   10
 
 typedef struct {
-	uint8_t      m2s[PTY_BUF], s2m[PTY_BUF];   /* master→slave, slave→master */
-	uint32_t     m2s_h, m2s_t, s2m_h, s2m_t;
+	pty_ring_t   m2s, s2m;   /* master→slave, slave→master */
 	int          in_use, master_open;
 	int          slave_open;   /* open slave files: the hangup is the last one's close */
 	int          index;
@@ -153,26 +166,82 @@ int pty_sysctl_set_max(int v)
 }
 static vfs_fops_t pts_fops;
 
-static uint32_t r_avail(uint32_t h, uint32_t t) { return (h - t) % PTY_BUF; }
-static uint32_t r_free(uint32_t h, uint32_t t)  { return PTY_BUF - 1 - r_avail(h, t); }
+static uint32_t r_avail(const pty_ring_t *r) { return (r->h + r->size - r->t) % r->size; }
+static uint32_t r_free(const pty_ring_t *r)  { return r->size - 1 - r_avail(r); }
+/* room a writer may count on: what fits once the ring has grown all the way */
+static uint32_t r_room(const pty_ring_t *r)  { return PTY_PENDING_MAX - r_avail(r); }
 
-static void ring_put(uint8_t *ring, uint32_t *h, uint32_t t, uint8_t c)
+static void ring_put(pty_ring_t *r, uint8_t c)
 {
-	if (r_free(*h, t) == 0) return;
-	ring[*h] = c; *h = (*h + 1) % PTY_BUF;
+	if (r_free(r) == 0) return;
+	r->buf[r->h] = c; r->h = (r->h + 1) % r->size;
 }
 
+static uint8_t ring_get(pty_ring_t *r)
+{
+	uint8_t c = r->buf[r->t];
+	r->t = (r->t + 1) % r->size;
+	return c;
+}
 
-/* Read from ring [buf,h,t]; block on `wq` until data, EOF when `peer_open`==0,
+/* (Re)start r empty in its base; the heap buffer it had, for the caller to
+ * free once p->lock is dropped (NULL: none). */
+static void *ring_reset(pty_ring_t *r)
+{
+	void *old = r->buf != r->base ? r->buf : NULL;
+	r->buf = r->base;
+	r->size = PTY_BUF;
+	r->h = r->t = 0;
+	return old;
+}
+
+/* under p->lock: once a grown ring is read empty it goes back to its base */
+static void *ring_drained(pty_ring_t *r)
+{
+	return r->buf != r->base && r->h == r->t ? ring_reset(r) : NULL;
+}
+
+/* Make r hold `want` more bytes than wait in it now, up to PTY_PENDING_MAX
+ * in all. The buffer is allocated with p->lock dropped; if the ring changed
+ * meanwhile so that the new one is no longer needed, it is dropped instead.
+ * 0 when memory ran out (the writer then waits for a reader, as before). */
+static int ring_grow(pty_t *p, pty_ring_t *r, uint32_t want)
+{
+	uint64_t f = spin_lock_irq(&p->lock);
+	uint32_t need = r_avail(r) + want + 1, size = r->size;
+	spin_unlock_irq(&p->lock, f);
+	if (need <= size || size > PTY_PENDING_MAX) return 1;
+	uint32_t ns = size * 2 > need ? size * 2 : need;
+	if (ns > PTY_PENDING_MAX + 1) ns = PTY_PENDING_MAX + 1;
+	uint8_t *nb = kmalloc(ns), *old = NULL;
+	if (!nb) return 0;
+	f = spin_lock_irq(&p->lock);
+	if (r->size < ns && r_avail(r) < ns) {
+		uint32_t n = 0;
+		while (r->h != r->t) nb[n++] = ring_get(r);
+		old = r->buf != r->base ? r->buf : NULL;
+		r->buf = nb;
+		r->size = ns;
+		r->t = 0;
+		r->h = n;
+		nb = NULL;
+	}
+	spin_unlock_irq(&p->lock, f);
+	kfree(nb);
+	kfree(old);
+	return 1;
+}
+
+/* Read from ring r; block on `wq` until data, EOF when `peer_open`==0,
  * or interrupt on a pending signal (EINTR). */
-static ssize_t ring_read(pty_t *p, uint8_t *ring, uint32_t *h, uint32_t *t,
-                         wait_queue_t *wq, int *peer_open, void *dst, size_t len, int nb)
+static ssize_t ring_read(pty_t *p, pty_ring_t *r, wait_queue_t *wq, int *peer_open,
+                         void *dst, size_t len, int nb)
 {
 	uint8_t *out = dst;
 	size_t got = 0;
 	while (got < len) {
 		uint64_t f = spin_lock_irq(&p->lock);
-		uint32_t avail = r_avail(*h, *t);
+		uint32_t avail = r_avail(r);
 		if (avail == 0) {
 			if (!*peer_open) { spin_unlock_irq(&p->lock, f); break; }   /* EOF */
 			if (nb) { spin_unlock_irq(&p->lock, f); return got ? (ssize_t)got : -11; }
@@ -181,8 +250,10 @@ static ssize_t ring_read(pty_t *p, uint8_t *ring, uint32_t *h, uint32_t *t,
 			continue;
 		}
 		uint32_t n = avail < (len - got) ? avail : (len - got);
-		for (uint32_t i = 0; i < n; i++) { out[got++] = ring[*t]; *t = (*t + 1) % PTY_BUF; }
+		for (uint32_t i = 0; i < n; i++) out[got++] = ring_get(r);
+		void *old = ring_drained(r);
 		spin_unlock_irq(&p->lock, f);
+		kfree(old);
 		break;   /* return what we have (tty semantics: don't wait for full len) */
 	}
 	return (ssize_t)got;
@@ -193,14 +264,13 @@ static ssize_t ring_read(pty_t *p, uint8_t *ring, uint32_t *h, uint32_t *t,
 static ssize_t slave_cooked_read(pty_t *p, void *dst, size_t len, int nb)
 {
 	if (!(p->c_lflag & ICANON))
-		return ring_read(p, p->m2s, &p->m2s_h, &p->m2s_t, &p->m2s_wait,
-		                 &p->master_open, dst, len, nb);
+		return ring_read(p, &p->m2s, &p->m2s_wait, &p->master_open, dst, len, nb);
 
 	uint8_t *out = dst;
 	size_t got = 0;
 	while (got < len) {
 		uint64_t f = spin_lock_irq(&p->lock);
-		uint32_t avail = r_avail(p->m2s_h, p->m2s_t);
+		uint32_t avail = r_avail(&p->m2s);
 		if (avail == 0) {
 			if (p->eof) { p->eof = 0; spin_unlock_irq(&p->lock, f); break; }
 			if (!p->master_open) { spin_unlock_irq(&p->lock, f); break; }
@@ -209,10 +279,11 @@ static ssize_t slave_cooked_read(pty_t *p, void *dst, size_t len, int nb)
 			if (task_has_actionable_signal()) return got ? (ssize_t)got : -4;
 			continue;
 		}
-		uint8_t c = p->m2s[p->m2s_t];
-		p->m2s_t = (p->m2s_t + 1) % PTY_BUF;
+		uint8_t c = ring_get(&p->m2s);
 		out[got++] = c;
+		void *old = ring_drained(&p->m2s);
 		spin_unlock_irq(&p->lock, f);
+		kfree(old);
 		if (c == '\n') break;   /* one line per canonical read */
 	}
 	return (ssize_t)got;
@@ -221,15 +292,15 @@ static ssize_t slave_cooked_read(pty_t *p, void *dst, size_t len, int nb)
 /* echo a byte back toward the master (slave→master ring) */
 static void echo_byte(pty_t *p, uint8_t c)
 {
-	if (c == '\n') ring_put(p->s2m, &p->s2m_h, p->s2m_t, '\r');
-	ring_put(p->s2m, &p->s2m_h, p->s2m_t, c);
+	if (c == '\n') ring_put(&p->s2m, '\r');
+	ring_put(&p->s2m, c);
 }
 
 static void echo_erase(pty_t *p)
 {
-	ring_put(p->s2m, &p->s2m_h, p->s2m_t, '\b');
-	ring_put(p->s2m, &p->s2m_h, p->s2m_t, ' ');
-	ring_put(p->s2m, &p->s2m_h, p->s2m_t, '\b');
+	ring_put(&p->s2m, '\b');
+	ring_put(&p->s2m, ' ');
+	ring_put(&p->s2m, '\b');
 }
 
 /* Master write: feed bytes through the line discipline into the slave's m2s
@@ -266,7 +337,7 @@ static ssize_t ldisc_input(pty_t *p, const void *src, size_t len)
 		}
 
 		if (!(p->c_lflag & ICANON)) {
-			ring_put(p->m2s, &p->m2s_h, p->m2s_t, c); wake_slave = 1;
+			ring_put(&p->m2s, c); wake_slave = 1;
 			if (p->c_lflag & ECHO) { echo_byte(p, c); wake_master = 1; }
 			continue;
 		}
@@ -289,7 +360,7 @@ static ssize_t ldisc_input(pty_t *p, const void *src, size_t len)
 			if (p->line_len == 0) { p->eof = 1; wake_slave = 1; }
 			else {
 				for (uint32_t j = 0; j < p->line_len; j++)
-					ring_put(p->m2s, &p->m2s_h, p->m2s_t, p->line[j]);
+					ring_put(&p->m2s, p->line[j]);
 				p->line_len = 0; wake_slave = 1;
 			}
 			continue;
@@ -297,8 +368,8 @@ static ssize_t ldisc_input(pty_t *p, const void *src, size_t len)
 		if (c == '\n') {
 			if (p->c_lflag & ECHO) { echo_byte(p, '\n'); wake_master = 1; }
 			for (uint32_t j = 0; j < p->line_len; j++)
-				ring_put(p->m2s, &p->m2s_h, p->m2s_t, p->line[j]);
-			ring_put(p->m2s, &p->m2s_h, p->m2s_t, '\n');
+				ring_put(&p->m2s, p->line[j]);
+			ring_put(&p->m2s, '\n');
 			p->line_len = 0; wake_slave = 1;
 			continue;
 		}
@@ -323,6 +394,7 @@ static ssize_t ldisc_output(pty_t *p, const void *src, size_t len, int nb)
 {
 	const uint8_t *in = src;
 	size_t done = 0;
+	int no_mem = 0;
 	while (done < len) {
 		uint64_t f = spin_lock_irq(&p->lock);
 		if (!p->master_open) {
@@ -332,20 +404,28 @@ static ssize_t ldisc_output(pty_t *p, const void *src, size_t len, int nb)
 		int crlf = (p->c_oflag & OPOST) && (p->c_oflag & ONLCR);
 		size_t start = done;
 		while (done < len) {
-			uint32_t fr = r_free(p->s2m_h, p->s2m_t);
+			uint32_t fr = r_free(&p->s2m);
 			uint8_t c = in[done];
 			if (crlf && c == '\n') {
 				if (fr < 2) break;
-				ring_put(p->s2m, &p->s2m_h, p->s2m_t, '\r');
+				ring_put(&p->s2m, '\r');
 			} else if (fr < 1) {
 				break;
 			}
-			ring_put(p->s2m, &p->s2m_h, p->s2m_t, c);
+			ring_put(&p->s2m, c);
 			done++;
 		}
 		if (done > start || done == len) {
 			spin_unlock_irq(&p->lock, f);
 			wake_up(&p->s2m_wait);          /* master readers */
+			continue;
+		}
+		/* full, but not yet as far as Linux lets output wait: grow */
+		/* each byte may become two (CR LF), so ask room for both */
+		uint32_t want = (uint32_t)(len - done) * (crlf ? 2 : 1), room = r_room(&p->s2m);
+		if (!no_mem && (room >= 2 || (room >= 1 && !(crlf && in[done] == '\n')))) {
+			spin_unlock_irq(&p->lock, f);
+			no_mem = !ring_grow(p, &p->s2m, want < room ? want : room);
 			continue;
 		}
 		if (nb) {
@@ -386,7 +466,7 @@ static void termios_unpack(pty_t *p, const uint8_t t[36])
 static int pty_inq(pty_t *p, int master)
 {
 	uint64_t f = spin_lock_irq(&p->lock);
-	int n = master ? (int)r_avail(p->s2m_h, p->s2m_t) : (int)r_avail(p->m2s_h, p->m2s_t);
+	int n = (int)r_avail(master ? &p->s2m : &p->m2s);
 	spin_unlock_irq(&p->lock, f);
 	return n;
 }
@@ -408,14 +488,13 @@ static int pty_flush(pty_t *p, int master, uint64_t arg)
 	}
 	if (arg == TCOFLUSH) return 0;
 	uint64_t f = spin_lock_irq(&p->lock);
-	if (master) {
-		p->s2m_t = p->s2m_h;
-	} else {
-		p->m2s_t = p->m2s_h;
+	void *old = ring_reset(master ? &p->s2m : &p->m2s);
+	if (!master) {
 		p->line_len = 0;
 		p->eof = 0;
 	}
 	spin_unlock_irq(&p->lock, f);
+	kfree(old);
 	wake_up(master ? &p->s2m_wait : &p->m2s_wait);   /* writers waiting for room */
 	return 0;
 }
@@ -541,11 +620,14 @@ static int pty_common_ioctl(pty_t *p, int master, uint32_t cmd, uint64_t arg)
 
 /* ── master (/dev/ptmx) ──────────────────────────────────────── */
 
-/* A new pair's state as Linux's: cooked, echoing, 24x80, owned by the opener. */
-static void pty_reset(pty_t *p, int index)
+/* A new pair's state as Linux's: cooked, echoing, 24x80, owned by the opener.
+ * A reused pair's grown rings go back to their base; drop[] gets their heap
+ * buffers, freed by the caller outside its locks. */
+static void pty_reset(pty_t *p, int index, void *drop[2])
 {
 	p->in_use = 1; p->master_open = 1; p->slave_open = 0;
-	p->m2s_h = p->m2s_t = p->s2m_h = p->s2m_t = 0;
+	drop[0] = ring_reset(&p->m2s);
+	drop[1] = ring_reset(&p->s2m);
 	p->index = index;
 	p->fg_pgrp = 0;
 	p->pkt = 0;          /* a reused pair starts out of packet mode */
@@ -599,6 +681,8 @@ static int ptmx_open(vfs_inode_t *inode, vfs_file_t *file, int flags)
 		memset(p, 0, sizeof(*p));
 		wait_queue_init(&p->m2s_wait);
 		wait_queue_init(&p->s2m_wait);
+		ring_reset(&p->m2s);
+		ring_reset(&p->s2m);
 		p->lock = (spinlock_t)SPINLOCK_INIT;
 		p->index = i;
 		char *name = kmalloc(12);
@@ -624,11 +708,14 @@ static int ptmx_open(vfs_inode_t *inode, vfs_file_t *file, int flags)
 		pts_nodes[i] = node;
 		__atomic_store_n(&ptys[i], p, __ATOMIC_RELEASE);
 	}
-	pty_reset(p, i);
+	void *drop[2];
+	pty_reset(p, i, drop);
 	pty_nr++;
 	devfs_node_set_hidden(pts_nodes[i], 0);
 	spin_unlock_irq(&pool_lock, f);
 	mutex_unlock(&ptmx_mutex);
+	kfree(drop[0]);
+	kfree(drop[1]);
 	file->priv = p;
 	return 0;
 }
@@ -673,7 +760,7 @@ static ssize_t master_read_pkt(vfs_file_t *file, pty_t *p, void *buf, size_t len
 	uint8_t *kb = kmalloc(n + 1);
 	if (!kb) return -ENOMEM;
 	kb[0] = TIOCPKT_DATA;
-	ssize_t r = n ? ring_read(p, p->s2m, &p->s2m_h, &p->s2m_t, &p->s2m_wait, &p->slave_open, kb + 1, n,
+	ssize_t r = n ? ring_read(p, &p->s2m, &p->s2m_wait, &p->slave_open, kb + 1, n,
 	                          file->flags & O_NONBLOCK) : 0;
 	if (r > 0) {
 		if (copy_fop_to_user(buf, kb, (size_t)r + 1)) r = -EFAULT;
@@ -692,8 +779,8 @@ static ssize_t master_read(vfs_file_t *file, void *buf, size_t len)
 	size_t n = len < PTY_BOUNCE ? len : PTY_BOUNCE;
 	uint8_t *kb = kmalloc(n ? n : 1);
 	if (!kb) return -ENOMEM;
-	ssize_t r = copy_read_out(buf, kb, ring_read(p, p->s2m, &p->s2m_h, &p->s2m_t, &p->s2m_wait,
-	                                             &p->slave_open, kb, n, file->flags & O_NONBLOCK));
+	ssize_t r = copy_read_out(buf, kb, ring_read(p, &p->s2m, &p->s2m_wait, &p->slave_open,
+	                                             kb, n, file->flags & O_NONBLOCK));
 	kfree(kb);
 	/* drained, and no slave open: the terminal is gone, EIO as on Linux */
 	if (r == 0 && n > 0 && !p->slave_open) return -EIO;
@@ -703,6 +790,10 @@ static ssize_t master_read(vfs_file_t *file, void *buf, size_t len)
 static ssize_t master_write(vfs_file_t *file, const void *buf, size_t len)
 {
 	pty_t *p = file->priv;
+	/* room for this input (and a canonical line it may finish) before the
+	 * line discipline takes it under the lock, where nothing can grow */
+	uint32_t want = len < PTY_BOUNCE ? (uint32_t)len : (uint32_t)PTY_BOUNCE;
+	if (want) ring_grow(p, &p->m2s, want + ((p->c_lflag & ICANON) ? p->line_len + 1 : 0));
 	return ldisc_from_user(p, ldisc_input, buf, len);
 }
 /* TIOCGPTPEER: open this master's slave and return its descriptor, as Linux's
@@ -767,7 +858,7 @@ static int master_poll(vfs_file_t *file)
 {
 	pty_t *p = file->priv;
 	int r = 0;
-	if (r_avail(p->s2m_h, p->s2m_t) > 0) r |= PTY_POLLIN;
+	if (r_avail(&p->s2m) > 0) r |= PTY_POLLIN;
 	if (p->pkt && p->pkt_ctrl) r |= PTY_POLLIN | 0x0002;   /* a status to read: POLLPRI too, as Linux */
 	if (!p->slave_open) r |= PTY_POLLIN | PTY_POLLHUP;
 	else r |= PTY_POLLOUT;
@@ -868,10 +959,10 @@ static int slave_poll(vfs_file_t *file)
 {
 	pty_t *p = file->priv;
 	int r = 0;
-	if (r_avail(p->m2s_h, p->m2s_t) > 0 || ((p->c_lflag & ICANON) && p->eof))
+	if (r_avail(&p->m2s) > 0 || ((p->c_lflag & ICANON) && p->eof))
 		r |= PTY_POLLIN;
 	if (!p->master_open) r |= PTY_POLLIN | PTY_POLLHUP;
-	else if (r_free(p->s2m_h, p->s2m_t) >= 2) r |= PTY_POLLOUT;
+	else if (r_room(&p->s2m) >= 2) r |= PTY_POLLOUT;
 	return r;
 }
 static int slave_close(vfs_file_t *file)
