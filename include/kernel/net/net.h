@@ -92,6 +92,20 @@ static inline void *skb_pull(skb_t *skb, uint16_t n)
 
 struct netdev;
 
+/* An IPv6 address root gave a device over rtnetlink (`ip -6 addr add`), next
+ * to the link-local and SLAAC ones the kernel forms itself. Linux keeps any
+ * number; a device here holds NET_ADDR6_CONF. */
+#define NET_ADDR6_CONF 8
+typedef struct {
+    in6_addr_t  addr;
+    uint8_t     used;
+    uint8_t     plen;          /* prefix length, 0..128 */
+    uint32_t    flags;         /* IFA_F_* as given: NODAD, NOPREFIXROUTE, ... */
+    uint64_t    valid_until;   /* kernel_ticks it lapses at, 0 = forever */
+    uint64_t    pref_until;    /* kernel_ticks it turns deprecated at, 0 = never */
+    uint64_t    cstamp;        /* kernel_ticks it was added at */
+} netaddr6_t;
+
 typedef struct netdev {
     char        name[8];
     uint8_t     mac[6];
@@ -104,6 +118,7 @@ typedef struct netdev {
     int         ip6_has_router;
     uint64_t    ip6_valid_until;  /* kernel_ticks the SLAAC address lapses at, 0 = never */
     uint64_t    ip6_router_until; /* kernel_ticks the default router lapses at */
+    netaddr6_t  ip6_conf[NET_ADDR6_CONF]; /* root's own addresses (RTM_NEWADDR) */
 
     int       (*tx)(struct netdev *, skb_t *);
     void      (*poll)(struct netdev *);   /* hardware poll, set by driver */

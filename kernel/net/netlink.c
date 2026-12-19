@@ -321,13 +321,20 @@ static void nl_link(nl_out_t *o, netdev_t *d, int ifindex, uint16_t flags)
     nl_end(o);
 }
 
-/* What Linux puts at the end of every address: its flags in full (the header's
- * byte holds only the low eight) and its lifetimes, forever for ours */
+/* What Linux puts at the end of every address: its lifetimes (seconds left,
+ * all ones for forever; then when it was made and last changed, in hundredths
+ * of a second since boot) and its flags in full (the header's byte holds only
+ * the low eight) */
+static void nl_addr_tail_ci(nl_out_t *o, uint32_t flags, uint32_t pref, uint32_t valid, uint32_t stamp)
+{
+    const uint32_t ci[4] = { pref, valid, stamp, stamp };   /* preferred, valid, cstamp, tstamp */
+    nl_attr(o, IFA_CACHEINFO, ci, sizeof ci);
+    nl_attr_u32(o, IFA_FLAGS, flags);
+}
+
 static void nl_addr_tail(nl_out_t *o)
 {
-    const uint32_t ci[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0, 0 };   /* preferred, valid, cstamp, tstamp */
-    nl_attr(o, IFA_CACHEINFO, ci, sizeof ci);
-    nl_attr_u32(o, IFA_FLAGS, IFA_F_PERMANENT_);
+    nl_addr_tail_ci(o, IFA_F_PERMANENT_, 0xFFFFFFFFu, 0xFFFFFFFFu, 0);
 }
 
 static void nl_addr4(nl_out_t *o, netdev_t *d, int ifindex)
@@ -355,6 +362,35 @@ static void nl_addr6(nl_out_t *o, const in6_addr_t *a, uint8_t prefix, uint8_t s
     nl_end(o);
 }
 
+static uint8_t nl_scope6(const in6_addr_t *a)
+{
+    if (in6_eq(a, &in6addr_loopback)) return SCOPE_HOST;
+    return in6_is_ll(a) ? SCOPE_LINK : SCOPE_UNIVERSE;
+}
+
+/* seconds left until a kernel_ticks deadline, all ones for none (0) */
+static uint32_t nl_left(uint64_t until)
+{
+    if (!until) return 0xFFFFFFFFu;
+    return until > kernel_ticks ? (uint32_t)((until - kernel_ticks) / TIMER_HZ) : 0;
+}
+
+/* an address root added: permanent when its valid lifetime is forever, as on
+ * Linux; deprecated once its preferred one has run out */
+static void nl_addr6_conf(nl_out_t *o, const netaddr6_t *c, int ifindex)
+{
+    uint32_t flags = c->flags;
+    if (!c->valid_until) flags |= IFA_F_PERMANENT_;
+    if (c->pref_until && kernel_ticks >= c->pref_until) flags |= IN6_IFA_F_DEPRECATED;
+    nl_addr_t m = { AF_INET6, c->plen, (uint8_t)flags, nl_scope6(&c->addr), (uint32_t)ifindex };
+    nl_begin(o, RTM_NEWADDR, NLF_MULTI);
+    nl_put(o, &m, sizeof(m));
+    nl_attr(o, IFA_ADDRESS, &c->addr, 16);
+    nl_addr_tail_ci(o, flags, nl_left(c->pref_until), nl_left(c->valid_until),
+                    (uint32_t)(c->cstamp * 100 / TIMER_HZ));
+    nl_end(o);
+}
+
 static void nl_dump_addrs(nl_out_t *o, netdev_t *d, int ifindex, int family)
 {
     int lo = dev_is_lo(d);
@@ -363,11 +399,13 @@ static void nl_dump_addrs(nl_out_t *o, netdev_t *d, int ifindex, int family)
     if (family == AF_INET) return;
     if (lo) {
         nl_addr6(o, &d->ip6, 128, SCOPE_HOST, ifindex);
-        return;
+    } else {
+        if (!in6_is_unspec(&d->ip6))
+            nl_addr6(o, &d->ip6, 64, SCOPE_UNIVERSE, ifindex);
+        nl_addr6(o, &d->ip6_ll, 64, SCOPE_LINK, ifindex);
     }
-    if (!in6_is_unspec(&d->ip6))
-        nl_addr6(o, &d->ip6, 64, SCOPE_UNIVERSE, ifindex);
-    nl_addr6(o, &d->ip6_ll, 64, SCOPE_LINK, ifindex);
+    for (int i = 0; i < NET_ADDR6_CONF; i++)
+        if (d->ip6_conf[i].used) nl_addr6_conf(o, &d->ip6_conf[i], ifindex);
 }
 
 static void nl_route4(nl_out_t *o, uint16_t flags, nl_route_t m, int ifindex,
@@ -419,6 +457,17 @@ static void nl_dump_routes4(nl_out_t *o)
 static void nl_dump_routes6(nl_out_t *o, netdev_t *d, int ifindex)
 {
     in6_addr_t net;
+    /* root's addresses: each prefix's route, unless it said noprefixroute */
+    for (int i = 0; i < NET_ADDR6_CONF; i++) {
+        const netaddr6_t *c = &d->ip6_conf[i];
+        if (!c->used || (c->flags & IN6_IFA_F_NOPREFIXROUTE)) continue;
+        memset(&net, 0, sizeof(net));
+        for (unsigned b = 0; b < 16; b++) {
+            unsigned keep = c->plen > b * 8 ? c->plen - b * 8 : 0;
+            net.s6[b] = keep >= 8 ? c->addr.s6[b] : (uint8_t)(c->addr.s6[b] & (0xff00 >> keep));
+        }
+        nl_route6(o, c->plen, &net, NULL, ifindex);
+    }
     if (dev_is_lo(d)) {
         nl_route6(o, 128, &d->ip6, NULL, ifindex);
         return;
@@ -560,15 +609,48 @@ static int nl_new_route(nl_out_t *o, const nl_hdr_t *h, const uint8_t *body, siz
     return route4_add_user(ns, &r, onlink, mode);
 }
 
+/* AF_INET6 RTM_NEWADDR / RTM_DELADDR: `ip -6 addr add|replace|del`, and
+ * systemd giving a new namespace's lo its ::1. As Linux's inet6_rtm_newaddr:
+ * the address is IFA_LOCAL, else IFA_ADDRESS; the flags are the header's
+ * byte unless IFA_FLAGS gives all 32 bits; IFA_CACHEINFO carries the
+ * preferred and valid lifetimes (forever without it). ipv6.c keeps them. */
+static int nl_change_addr6(nl_out_t *o, const nl_hdr_t *h, const nl_addr_t *req,
+                           const uint8_t *at, size_t alen)
+{
+    if (req->prefixlen > 128) return -EINVAL;
+    netdev_t *d = req->index ? net_dev_in(o->s->net_ns, (int)req->index - 1) : NULL;
+    if (!d) return -ENODEV;
+    uint16_t n = 0;
+    const void *a = nl_find(at, alen, IFA_LOCAL, &n);
+    if (!a || n != 16) a = nl_find(at, alen, IFA_ADDRESS, &n);
+    if (!a || n != 16) return -EINVAL;
+    in6_addr_t addr;
+    memcpy(&addr, a, 16);
+    if (h->type == RTM_DELADDR) return ipv6_addr_del(d, &addr, req->prefixlen);
+
+    uint32_t flags = req->flags, pref = 0xFFFFFFFFu, valid = 0xFFFFFFFFu;
+    const void *f = nl_find(at, alen, IFA_FLAGS, &n);
+    if (f && n == 4) memcpy(&flags, f, 4);
+    const void *ci = nl_find(at, alen, IFA_CACHEINFO, &n);
+    if (ci && n >= 8) {
+        memcpy(&pref, ci, 4);
+        memcpy(&valid, (const uint8_t *)ci + 4, 4);
+    }
+    int replace = (h->flags & NLF_REPLACE) && !(h->flags & NLF_EXCL);
+    return ipv6_addr_add(d, &addr, req->prefixlen, flags, valid, pref, replace);
+}
+
 /* RTM_NEWADDR / RTM_DELADDR: `ip addr add|replace|del`. A Ranix device has one
  * IPv4 address: adding a second is refused (EOPNOTSUPP) rather than taken in
- * place of the first, unless the request says replace. IPv6 addresses are
- * SLAAC's, not set by hand. */
+ * place of the first, unless the request says replace. IPv6 goes to
+ * nl_change_addr6. */
 static int nl_change_addr(nl_out_t *o, const nl_hdr_t *h, const uint8_t *body, size_t blen)
 {
     nl_addr_t req;
     if (blen < sizeof(req)) return -EINVAL;
     memcpy(&req, body, sizeof(req));
+    if (req.family == AF_INET6)
+        return nl_change_addr6(o, h, &req, body + sizeof(req), blen - sizeof(req));
     if (req.family != AF_INET) return -EOPNOTSUPP;   /* Linux: no handler for the family */
     if (req.prefixlen > 32) return -EINVAL;
     netdev_t *d = req.index ? net_dev_in(o->s->net_ns, (int)req.index - 1) : NULL;

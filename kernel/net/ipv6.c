@@ -51,19 +51,137 @@ uint16_t ipv6_pseudo_cksum(const in6_addr_t *src, const in6_addr_t *dst,
     return inet_csum_fold(inet_csum_add(sum, seg, seg_len));
 }
 
+/* ── addresses root adds (RTM_NEWADDR) ───────────────────────
+ * Linux keeps a device's IPv6 addresses in one list, the kernel's own
+ * (link-local, SLAAC, loopback's ::1) beside the ones `ip -6 addr add` and
+ * systemd give. Here the kernel's own keep their fields on the device and
+ * root's go in a small table next to them (dev->ip6_conf). */
+
+static int in6_prefix_eq(const in6_addr_t *a, const in6_addr_t *b, unsigned plen)
+{
+    unsigned bytes = plen / 8, bits = plen % 8;
+    if (memcmp(a->s6, b->s6, bytes) != 0) return 0;
+    if (!bits) return 1;
+    uint8_t m = (uint8_t)(0xff << (8 - bits));
+    return (a->s6[bytes] & m) == (b->s6[bytes] & m);
+}
+
+static netaddr6_t *ipv6_conf_find(netdev_t *dev, const in6_addr_t *a)
+{
+    for (int i = 0; i < NET_ADDR6_CONF; i++)
+        if (dev->ip6_conf[i].used && in6_eq(&dev->ip6_conf[i].addr, a))
+            return &dev->ip6_conf[i];
+    return NULL;
+}
+
+int ipv6_addr_owned(netdev_t *dev, const in6_addr_t *a)
+{
+    if (in6_is_unspec(a)) return 0;
+    if (in6_eq(a, &dev->ip6_ll) || in6_eq(a, &dev->ip6)) return 1;   /* ::1 is lo's ip6 */
+    return ipv6_conf_find(dev, a) != NULL;
+}
+
+netdev_t *ipv6_addr_dev(net_namespace_t *ns, const in6_addr_t *a)
+{
+    netdev_t *d;
+    for (int i = 0; (d = net_dev_in(ns, i)) != NULL; i++)
+        if (ipv6_addr_owned(d, a)) return d;
+    return NULL;
+}
+
+/* Linux's inet6_rtm_newaddr: an address already on the device is EEXIST
+ * unless the request says replace (and not exclusive), which updates its
+ * prefix length, flags and lifetimes. A valid lifetime of 0, or a preferred
+ * one longer than the valid one, is EINVAL. The kernel's own addresses
+ * (::1, the link-local, SLAAC's) are not root's to change: replacing one is
+ * taken as done. Flags outside what Linux takes from userspace are dropped. */
+int ipv6_addr_add(netdev_t *dev, const in6_addr_t *a, uint8_t plen, uint32_t flags,
+                  uint32_t valid, uint32_t pref, int replace)
+{
+    if (plen > 128 || in6_is_unspec(a) || in6_is_mcast(a)) return -EINVAL;
+    if (!valid || pref > valid) return -EINVAL;
+    flags &= IN6_IFA_F_NODAD | IN6_IFA_F_OPTIMISTIC | IN6_IFA_F_HOMEADDRESS |
+             IN6_IFA_F_MANAGETEMPADDR | IN6_IFA_F_NOPREFIXROUTE | IN6_IFA_F_MCAUTOJOIN;
+
+    netaddr6_t *c = ipv6_conf_find(dev, a);
+    if (!c && ipv6_addr_owned(dev, a)) return replace ? 0 : -EEXIST;
+    if (c && !replace) return -EEXIST;
+    if (!c) {
+        for (int i = 0; i < NET_ADDR6_CONF && !c; i++)
+            if (!dev->ip6_conf[i].used) c = &dev->ip6_conf[i];
+        if (!c) return -ENOSPC;
+        memset(c, 0, sizeof(*c));
+        c->addr   = *a;
+        c->cstamp = kernel_ticks;
+    }
+    c->plen        = plen;
+    c->flags       = flags;
+    c->valid_until = valid == 0xffffffffu ? 0 : kernel_ticks + (uint64_t)valid * TIMER_HZ + 1;
+    c->pref_until  = pref  == 0xffffffffu ? 0 : kernel_ticks + (uint64_t)pref  * TIMER_HZ + 1;
+    c->used        = 1;
+    return 0;
+}
+
+/* Linux's inet6_addr_del: the address and its prefix length must both match,
+ * else EADDRNOTAVAIL. SLAAC's address may go as well (it comes back with the
+ * next Router Advertisement); loopback's ::1 and the link-local are part of
+ * the device here and stay. */
+int ipv6_addr_del(netdev_t *dev, const in6_addr_t *a, uint8_t plen)
+{
+    netaddr6_t *c = ipv6_conf_find(dev, a);
+    if (c) {
+        if (c->plen != plen) return -EADDRNOTAVAIL;
+        memset(c, 0, sizeof(*c));
+        return 0;
+    }
+    if (dev != &dev->net_ns->lo && !in6_is_unspec(&dev->ip6) && in6_eq(a, &dev->ip6)) {
+        if (plen != 64) return -EADDRNOTAVAIL;
+        memset(&dev->ip6, 0, sizeof(dev->ip6));
+        dev->ip6_valid_until = 0;
+        return 0;
+    }
+    if (ipv6_addr_owned(dev, a)) return -EOPNOTSUPP;
+    return -EADDRNOTAVAIL;
+}
+
+void ipv6_addr_expire(netdev_t *dev)
+{
+    for (int i = 0; i < NET_ADDR6_CONF; i++) {
+        netaddr6_t *c = &dev->ip6_conf[i];
+        if (c->used && c->valid_until && kernel_ticks >= c->valid_until)
+            memset(c, 0, sizeof(*c));
+    }
+}
+
+/* Source address: the destination itself when it is ours, then by scope as
+ * before, and root's first usable global when SLAAC gave none (Linux prefers
+ * a non-deprecated address of matching scope, RFC 6724). */
 in6_addr_t ipv6_src_for(netdev_t *dev, const in6_addr_t *dst)
 {
     if (in6_eq(dst, &in6addr_loopback))      return in6addr_loopback;
+    if (ipv6_addr_owned(dev, dst))           return *dst;
     if (in6_is_ll(dst) || in6_is_mcast(dst)) return dev->ip6_ll;
     if (!in6_is_unspec(&dev->ip6))           return dev->ip6;   /* SLAAC global */
+    for (int i = 0; i < NET_ADDR6_CONF; i++) {
+        netaddr6_t *c = &dev->ip6_conf[i];
+        if (c->used && !in6_is_ll(&c->addr) && !in6_eq(&c->addr, &in6addr_loopback) &&
+            !(c->pref_until && kernel_ticks >= c->pref_until))
+            return c->addr;
+    }
     return dev->ip6_ll;
 }
 
-/* dst shares our on-link /64 prefix (we have a configured global address)? */
+/* dst on one of our links: SLAAC's /64, or the prefix of an address root
+ * added (unless it said noprefixroute, as Linux then adds no route for it) */
 static int ipv6_on_link(netdev_t *dev, const in6_addr_t *dst)
 {
-    if (in6_is_unspec(&dev->ip6)) return 0;
-    return memcmp(dst->s6, dev->ip6.s6, 8) == 0;
+    if (!in6_is_unspec(&dev->ip6) && memcmp(dst->s6, dev->ip6.s6, 8) == 0) return 1;
+    for (int i = 0; i < NET_ADDR6_CONF; i++) {
+        netaddr6_t *c = &dev->ip6_conf[i];
+        if (c->used && !(c->flags & IN6_IFA_F_NOPREFIXROUTE) && in6_prefix_eq(dst, &c->addr, c->plen))
+            return 1;
+    }
+    return 0;
 }
 
 /* Can we reach dst at all? Loopback, link-local, multicast and on-link globals
@@ -75,15 +193,14 @@ int ipv6_reachable(netdev_t *dev, const in6_addr_t *dst)
     if (!dev) return 0;
     if (in6_eq(dst, &in6addr_loopback) || in6_is_ll(dst) || in6_is_mcast(dst))
         return 1;
-    if (ipv6_on_link(dev, dst)) return 1;
+    if (ipv6_addr_owned(dev, dst) || ipv6_on_link(dev, dst)) return 1;
     return dev->ip6_has_router;
 }
 
 static int ipv6_for_us(netdev_t *dev, const in6_addr_t *dst)
 {
     return in6_eq(dst, &in6addr_loopback) ||
-           in6_eq(dst, &dev->ip6_ll)      ||
-           in6_eq(dst, &dev->ip6)         ||
+           ipv6_addr_owned(dev, dst)      ||
            in6_is_mcast(dst);
 }
 
@@ -236,8 +353,7 @@ void ipv6_rx(netdev_t *dev, skb_t *skb)
 /* resolve next-hop link-layer address for an IPv6 header already built, ship it */
 static int ipv6_xmit(netdev_t *dev, skb_t *skb, const in6_addr_t *dst)
 {
-    if (in6_eq(dst, &in6addr_loopback) || in6_eq(dst, &dev->ip6_ll) ||
-        (!in6_is_unspec(&dev->ip6) && in6_eq(dst, &dev->ip6))) {
+    if (in6_eq(dst, &in6addr_loopback) || ipv6_addr_owned(dev, dst)) {
         eth_hdr_t *eh = (eth_hdr_t *)skb_push(skb, sizeof(eth_hdr_t));
         memcpy(eh->dst, dev->mac, 6);
         memcpy(eh->src, dev->mac, 6);

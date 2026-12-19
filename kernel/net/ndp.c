@@ -181,7 +181,7 @@ void ndp_rx_ns(netdev_t *dev, ipv6_hdr_t *ip6, const void *msg, uint16_t len)
     if (slla && !in6_is_unspec(&ip6->src)) ndp_cache_update(&ip6->src, slla);
 
     /* answer only if the solicitation targets one of our addresses */
-    if (in6_eq(&target, &dev->ip6_ll) || in6_eq(&target, &dev->ip6))
+    if (ipv6_addr_owned(dev, &target))
         ndp_send_na(dev, &target, &ip6->src);
 }
 

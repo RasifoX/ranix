@@ -65,4 +65,26 @@ in6_addr_t ipv6_src_for(netdev_t *dev, const in6_addr_t *dst);
 /* reachability gate for connect()/sendto() fast-fail (EHOSTUNREACH) */
 int        ipv6_reachable(netdev_t *dev, const in6_addr_t *dst);
 
+/* Is a one of dev's own addresses (loopback's ::1, the link-local, SLAAC's,
+ * or one root added)? */
+int        ipv6_addr_owned(netdev_t *dev, const in6_addr_t *a);
+/* the device of ns that holds a, or NULL */
+netdev_t  *ipv6_addr_dev(net_namespace_t *ns, const in6_addr_t *a);
+
+/* RTM_NEWADDR / RTM_DELADDR for AF_INET6. Lifetimes are in seconds, all ones
+ * for forever; replace is NLM_F_REPLACE without NLM_F_EXCL. */
+#define IN6_IFA_F_NODAD          0x02
+#define IN6_IFA_F_OPTIMISTIC     0x04
+#define IN6_IFA_F_HOMEADDRESS    0x10
+#define IN6_IFA_F_DEPRECATED     0x20
+#define IN6_IFA_F_PERMANENT      0x80
+#define IN6_IFA_F_MANAGETEMPADDR 0x100
+#define IN6_IFA_F_NOPREFIXROUTE  0x200
+#define IN6_IFA_F_MCAUTOJOIN     0x400
+int        ipv6_addr_add(netdev_t *dev, const in6_addr_t *a, uint8_t plen, uint32_t flags,
+                         uint32_t valid, uint32_t pref, int replace);
+int        ipv6_addr_del(netdev_t *dev, const in6_addr_t *a, uint8_t plen);
+/* drop root's addresses whose valid lifetime has ended */
+void       ipv6_addr_expire(netdev_t *dev);
+
 #endif

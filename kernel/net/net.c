@@ -566,6 +566,10 @@ netdev_t *net_route_dev6(const in6_addr_t *dst, netdev_t *oif)
 {
     if (in6_eq(dst, &in6addr_loopback)) return &current_net_ns()->lo;
     if (oif) return oif;
+    /* an address of ours: the device holding it loops it back (one root
+     * added to lo, or to a device that is not the default one) */
+    netdev_t *own = ipv6_addr_dev(current_net_ns(), dst);
+    if (own) return own;
     return net_default_dev();
 }
 
@@ -587,6 +591,7 @@ void ipv6_autoconf_forget(netdev_t *d, const char *why)
 
 void ipv6_autoconf_expire(netdev_t *d)
 {
+    ipv6_addr_expire(d);
     if (d->ip6_valid_until && kernel_ticks >= d->ip6_valid_until) {
         memset(&d->ip6, 0, sizeof(d->ip6));
         d->ip6_valid_until = 0;

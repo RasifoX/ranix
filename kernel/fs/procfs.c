@@ -4210,12 +4210,17 @@ static int fill_net_if_inet6(char *buf, size_t sz)
 	for (int i = 0; ; i++) {
 		netdev_t *dev = net_dev(i);
 		if (!dev) break;
-		if ((dev->ip >> 24) == 127) continue;   /* loopback: only ::1, above */
-		int ifindex = i + 2;
-		if (in6_is_ll(&dev->ip6_ll))
+		int lo = (dev->ip >> 24) == 127;   /* loopback: ::1 above, then root's */
+		int ifindex = lo ? 1 : i + 2;
+		if (!lo && in6_is_ll(&dev->ip6_ll))
 			pb_if6(&b, &dev->ip6_ll, ifindex, 64, 0x20, dev->name);  /* link scope */
-		if (!in6_is_unspec(&dev->ip6))
+		if (!lo && !in6_is_unspec(&dev->ip6))
 			pb_if6(&b, &dev->ip6, ifindex, 64, 0x00, dev->name);     /* global scope */
+		for (int k = 0; k < NET_ADDR6_CONF; k++) {   /* added by root (RTM_NEWADDR) */
+			const netaddr6_t *c = &dev->ip6_conf[k];
+			if (c->used)
+				pb_if6(&b, &c->addr, ifindex, c->plen, in6_is_ll(&c->addr) ? 0x20 : 0x00, dev->name);
+		}
 	}
 	return (int)(sz - b.rem);
 }
