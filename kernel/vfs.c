@@ -3553,6 +3553,65 @@ static size_t vfs_proc_mtab(char *buf, size_t sz, int info)
 	return o.pos;
 }
 
+static vfs_mount_t *mount_by_id_locked(mnt_namespace_t *ns, uint32_t id)
+{
+	for (vfs_mount_t *m = ns->mounts; m; m = m->next)
+		if (m->mnt_id == id) return m;
+	return NULL;
+}
+
+int vfs_mount_stat(uint32_t id, vfs_mount_stat_t *out)
+{
+	mnt_namespace_t *ns = current_mnt_ns();
+	memset(out, 0, sizeof *out);
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	vfs_mount_t *m = mount_by_id_locked(ns, id);
+	if (m) {
+		out->mnt_id = m->mnt_id;
+		out->parent_id = mount_parent_id(ns, m);
+		out->sdev = m->sdev;
+		out->flags = m->flags;
+		out->shown = mount_shown_at(m, out->point);
+		if (!out->shown) out->point[0] = '\0';
+		strncpy(out->fstype, m->fstype ? m->fstype : "none", sizeof out->fstype - 1);
+		strncpy(out->source, m->source[0] ? m->source : out->fstype, sizeof out->source - 1);
+	}
+	spin_unlock_irq(&vfs_lock, f);
+	return m ? 0 : -ENOENT;
+}
+
+/* Is m below the mount with ID top? Its parents are followed up to the root,
+ * at most once per mount of the table (a loop cannot hold the walk). */
+static int mount_below_locked(mnt_namespace_t *ns, vfs_mount_t *m, uint32_t top, int count)
+{
+	for (int hops = 0; m && hops < count; hops++) {
+		uint32_t up = mount_parent_id(ns, m);
+		if (up == m->mnt_id) return 0;   /* the root */
+		if (up == top) return 1;
+		m = mount_by_id_locked(ns, up);
+	}
+	return 0;
+}
+
+long vfs_mount_list(uint32_t top, uint32_t *ids, size_t cap)
+{
+	mnt_namespace_t *ns = current_mnt_ns();
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	if (top && !mount_by_id_locked(ns, top)) { spin_unlock_irq(&vfs_lock, f); return -ENOENT; }
+	int count = 0;
+	for (vfs_mount_t *m = ns->mounts; m; m = m->next) count++;
+	long n = 0;
+	for (vfs_mount_t *m = ns->mounts; m; m = m->next) {
+		char path[256];
+		if (top ? m->mnt_id == top || !mount_below_locked(ns, m, top, count) : !mount_shown_at(m, path))
+			continue;
+		if ((size_t)n < cap) ids[n] = m->mnt_id;
+		n++;
+	}
+	spin_unlock_irq(&vfs_lock, f);
+	return n;
+}
+
 /* The mount covering path by its text: the one whose mountpoint is the
  * longest prefix. Only for a path no walk reaches. */
 static const char *path_fstype_by_prefix(const char *path)

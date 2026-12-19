@@ -2544,6 +2544,7 @@ typedef struct {
 
 #define STATX_DIOALIGN 0x2000
 #define STATX_MNT_ID   0x1000   /* the mount, by mountinfo ID */
+#define STATX_MNT_ID_UNIQUE 0x4000   /* the mount, by the 64-bit ID statmount and listmount use */
 #define STATX_ATTR_MOUNT_ROOT 0x2000
 
 /* A block device's direct-I/O alignment for statx, as Linux's bdev_statx: memory
@@ -2617,7 +2618,11 @@ fill:;
 	 * the real /run, the staging directory inside it with it */
 	sx.stx_attributes = ks.attributes | (mnt_root ? STATX_ATTR_MOUNT_ROOT : 0);
 	sx.stx_attributes_mask = ks.attributes_mask | STATX_ATTR_MOUNT_ROOT;
-	if (mnt_id) { sx.stx_mask |= STATX_MNT_ID; sx.stx_mnt_id = mnt_id; }
+	/* asked for, the unique ID takes the field's place, as Linux */
+	if (mnt_id && (mask & STATX_MNT_ID_UNIQUE)) {
+		sx.stx_mask |= STATX_MNT_ID_UNIQUE;
+		sx.stx_mnt_id = MNT_UNIQUE_ID_OFFSET + mnt_id;
+	} else if (mnt_id) { sx.stx_mask |= STATX_MNT_ID; sx.stx_mnt_id = mnt_id; }
 	sx.stx_nlink      = vfs_stat_nlink(&ks);
 	sx.stx_uid        = ks.uid;
 	sx.stx_gid        = ks.gid;

@@ -1205,6 +1205,7 @@ check "c-futexwaitv"       "OK"                 "$(timeout 30 /bin/test_futexwai
 check "c-futex2"            "OK"                 "$(timeout 60 /bin/test_futex2 2>&1 | tail -1)"
 check "c-cachestat"         "OK"                 "$(timeout 60 /bin/test_cachestat /mnt2 2>&1 | tail -1)"
 check "c-mseal"             "OK"                 "$(timeout 60 /bin/test_mseal 2>&1 | tail -1)"
+check "c-statmount"         "OK"                 "$(timeout 60 /bin/test_statmount 2>&1 | tail -1)"
 check "c-getdentsold"       "OK"                 "$(timeout 30 /bin/test_getdentsold 2>&1 | tail -1)"
 check "c-sigbus"           "OK"                 "$(timeout 30 /bin/test_sigbus /mnt2 2>&1 | tail -1)"
 check "c-futexkey"         "OK"                 "$(timeout 30 /bin/test_futexkey 2>&1 | tail -1)"

@@ -232,6 +232,8 @@ void mips_syscall_ret(arch_context_t *ctx, long v);
 #define SYS_ARCH_FUTEX_WAIT2           4455
 #define SYS_ARCH_FUTEX_REQUEUE         4456
 #define SYS_ARCH_CACHESTAT             4451
+#define SYS_ARCH_STATMOUNT             4457
+#define SYS_ARCH_LISTMOUNT             4458
 #define SYS_ARCH_LANDLOCK_CREATE_RULESET 4444
 #define SYS_ARCH_LANDLOCK_ADD_RULE       4445
 #define SYS_ARCH_LANDLOCK_RESTRICT_SELF  4446

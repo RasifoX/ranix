@@ -715,6 +715,26 @@ int        vfs_sdev_fstype(uint32_t sdev, char *out, size_t n);  /* the disk fil
 int        vfs_statfs_path(const char *path, vfs_statfs_t *out);   /* per-fs statfs op; <0 if none */
 int        vfs_statfs_inode(vfs_inode_t *in, vfs_statfs_t *out);
 size_t     vfs_proc_mountinfo(char *buf, size_t sz);
+/* statmount and listmount (kernel/sys/syscall_mountapi.c). A mount's unique
+ * 64-bit ID is its mountinfo ID past MNT_UNIQUE_ID_OFFSET, as Linux numbers
+ * them: mountinfo IDs are never handed out twice here. */
+#define MNT_UNIQUE_ID_OFFSET (1ULL << 31)
+typedef struct vfs_mount_stat {
+    uint32_t      mnt_id, parent_id;   /* mountinfo IDs; the root is its own parent */
+    uint32_t      sdev;
+    unsigned long flags;               /* MS_RDONLY, MS_NOSUID ... */
+    int           shown;               /* the caller's root reaches it: point is where */
+    char          point[256];
+    char          fstype[32];
+    char          source[128];
+} vfs_mount_stat_t;
+/* The mount of the caller's namespace with mountinfo ID id: 0, or -ENOENT. */
+int        vfs_mount_stat(uint32_t id, vfs_mount_stat_t *out);
+/* The mountinfo IDs, in no order, of the mounts below the one with ID top
+ * (top itself left out), or with top 0 of every mount the caller's root
+ * reaches; at most cap of them in ids. The number found (it may be more than
+ * cap), or -ENOENT for a top not in the caller's namespace. */
+long       vfs_mount_list(uint32_t top, uint32_t *ids, size_t cap);
 int        vfs_open(const char *path, int flags, mode_t mode);
 int        vfs_open_fds(fd_table_t *fds, uid_t uid, gid_t gid, mode_t umask,
                         const char *path, int flags, mode_t mode);

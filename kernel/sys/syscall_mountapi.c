@@ -496,6 +496,208 @@ static long sys_mount_setattr(int dfd, const char *upath, unsigned int flags, co
 }
 
 /* the calls by number: one number on every arch */
+/* ── statmount, listmount (Linux 6.8) ─────────────────────────────────────
+ * Both name a mount by its unique 64-bit ID (statx STATX_MNT_ID_UNIQUE, and
+ * what listmount answers) in a struct mnt_id_req; only mounts of the caller's
+ * namespace are found (ENOENT), and one the caller's root does not reach needs
+ * CAP_SYS_ADMIN (EPERM). statmount fills the parts of struct statmount the
+ * request mask asks for that Ranix has, and says which in its mask:
+ * the superblock's device, magic and flags, the mount's IDs, attributes and
+ * propagation (always private here: Ranix keeps no peer groups), the strings
+ * fs type, mount root, mount point and source, and the supported mask. Mount
+ * options as text, the namespace ID, fs subtype, option arrays and ID maps are
+ * not there, so never set in mask. The strings follow the 512-byte struct;
+ * a buffer without room for them is EOVERFLOW, one shorter than the struct
+ * gets its start. listmount answers the IDs of the mounts below a mount
+ * (LSMT_ROOT: every mount the caller's root reaches, its own included) in
+ * ascending order after param (LISTMOUNT_REVERSE: descending, before it). */
+#define LSMT_ROOT              0xffffffffffffffffULL
+#define LISTMOUNT_REVERSE      0x1
+#define MNT_ID_REQ_SIZE_VER0   24
+#define MNT_ID_REQ_SIZE_VER1   32
+#define STATMOUNT_SB_BASIC        0x0001
+#define STATMOUNT_MNT_BASIC       0x0002
+#define STATMOUNT_PROPAGATE_FROM  0x0004
+#define STATMOUNT_MNT_ROOT        0x0008
+#define STATMOUNT_MNT_POINT       0x0010
+#define STATMOUNT_FS_TYPE         0x0020
+#define STATMOUNT_SB_SOURCE       0x0200
+#define STATMOUNT_SUPPORTED_MASK  0x1000
+#define STATMOUNT_HAVE (STATMOUNT_SB_BASIC | STATMOUNT_MNT_BASIC | STATMOUNT_PROPAGATE_FROM | \
+                        STATMOUNT_MNT_ROOT | STATMOUNT_MNT_POINT | STATMOUNT_FS_TYPE | \
+                        STATMOUNT_SB_SOURCE | STATMOUNT_SUPPORTED_MASK)
+
+struct mnt_id_req_k { uint32_t size, spare; uint64_t mnt_id, param, mnt_ns_id; };
+
+struct statmount_k {
+	uint32_t size, mnt_opts;
+	uint64_t mask;
+	uint32_t sb_dev_major, sb_dev_minor;
+	uint64_t sb_magic;
+	uint32_t sb_flags, fs_type;
+	uint64_t mnt_id, mnt_parent_id;
+	uint32_t mnt_id_old, mnt_parent_id_old;
+	uint64_t mnt_attr, mnt_propagation, mnt_peer_group, mnt_master, propagate_from;
+	uint32_t mnt_root, mnt_point;
+	uint64_t mnt_ns_id;
+	uint32_t fs_subtype, sb_source, opt_num, opt_array, opt_sec_num, opt_sec_array;
+	uint64_t supported_mask;
+	uint32_t mnt_uidmap_num, mnt_uidmap, mnt_gidmap_num, mnt_gidmap;
+	uint64_t spare2[43];
+};
+_Static_assert(sizeof(struct statmount_k) == 512, "Linux's struct statmount");
+
+/* the request, read as copy_struct_from_user; its mount's mountinfo ID in *id
+ * (0 for LSMT_ROOT when root_ok) */
+static long mnt_id_req_in(const void *ureq, struct mnt_id_req_k *r, int root_ok, uint32_t *id)
+{
+	uint32_t usize;
+	if (copy_from_user(&usize, ureq, sizeof usize)) return -EFAULT;
+	if (usize < MNT_ID_REQ_SIZE_VER0) return -EINVAL;
+	if (usize > PAGE_SIZE) return -E2BIG;
+	memset(r, 0, sizeof *r);
+	size_t have = usize < sizeof *r ? usize : sizeof *r;
+	if (copy_from_user(r, ureq, have)) return -EFAULT;
+	for (size_t i = sizeof *r; i < usize; i++) {   /* a newer struct's fields: only zeros */
+		uint8_t z;
+		if (copy_from_user(&z, (const uint8_t *)ureq + i, 1)) return -EFAULT;
+		if (z) return -E2BIG;
+	}
+	if (r->spare) return -EINVAL;
+	if (r->mnt_ns_id) return -ENOENT;   /* Ranix gives namespaces no IDs: none is found */
+	if (root_ok && r->mnt_id == LSMT_ROOT) { *id = 0; return 0; }
+	if (r->mnt_id <= MNT_UNIQUE_ID_OFFSET || r->mnt_id > MNT_UNIQUE_ID_OFFSET + 0xffffffffULL)
+		return r->mnt_id <= MNT_UNIQUE_ID_OFFSET ? -EINVAL : -ENOENT;
+	*id = (uint32_t)(r->mnt_id - MNT_UNIQUE_ID_OFFSET);
+	return 0;
+}
+
+/* a string field: at *off in str, NUL-ended; 0, or -EOVERFLOW past cap */
+static int statmount_str(char *str, size_t *len, size_t cap, uint32_t *off, const char *v)
+{
+	size_t n = strlen(v) + 1;
+	if (*len + n > cap) return -EOVERFLOW;
+	memcpy(str + *len, v, n);
+	*off = (uint32_t)*len;
+	*len += n;
+	return 0;
+}
+
+static void statmount_fill(struct statmount_k *sm, const vfs_mount_stat_t *ms, uint64_t want)
+{
+	unsigned long fl = ms->flags;
+	if (want & STATMOUNT_SB_BASIC) {
+		sm->sb_dev_major = sdev_major(ms->sdev);
+		sm->sb_dev_minor = sdev_minor(ms->sdev);
+		sm->sb_magic = (uint64_t)fstype_to_magic(ms->fstype);
+		sm->sb_flags = (fl & MS_RDONLY) ? 1 /* SB_RDONLY */ : 0;
+	}
+	if (want & STATMOUNT_MNT_BASIC) {
+		sm->mnt_id = MNT_UNIQUE_ID_OFFSET + ms->mnt_id;
+		sm->mnt_parent_id = MNT_UNIQUE_ID_OFFSET + ms->parent_id;
+		sm->mnt_id_old = ms->mnt_id;
+		sm->mnt_parent_id_old = ms->parent_id;
+		sm->mnt_attr = ((fl & MS_RDONLY) ? MOUNT_ATTR_RDONLY : 0) | ((fl & MS_NOSUID) ? MOUNT_ATTR_NOSUID : 0) |
+		               ((fl & MS_NODEV) ? MOUNT_ATTR_NODEV : 0) | ((fl & MS_NOEXEC) ? MOUNT_ATTR_NOEXEC : 0) |
+		               ((fl & MS_NOATIME) ? MOUNT_ATTR_NOATIME : (fl & MS_STRICTATIME) ? MOUNT_ATTR_STRICTATIME : 0) |
+		               ((fl & MS_NODIRATIME) ? MOUNT_ATTR_NODIRATIME : 0) |
+		               ((fl & MS_NOSYMFOLLOW) ? MOUNT_ATTR_NOSYMFOLLOW : 0);
+		sm->mnt_propagation = MS_PRIVATE;
+	}
+	if (want & STATMOUNT_SUPPORTED_MASK) sm->supported_mask = STATMOUNT_HAVE;
+	sm->mask = want & (STATMOUNT_SB_BASIC | STATMOUNT_MNT_BASIC | STATMOUNT_PROPAGATE_FROM |
+	                   STATMOUNT_SUPPORTED_MASK);
+}
+
+static long statmount_strings(struct statmount_k *sm, const vfs_mount_stat_t *ms, uint64_t want,
+                              char *str, size_t cap, size_t *len)
+{
+	static const struct { uint64_t bit; } order[] = {
+		{ STATMOUNT_FS_TYPE }, { STATMOUNT_MNT_ROOT }, { STATMOUNT_MNT_POINT }, { STATMOUNT_SB_SOURCE } };
+	for (size_t i = 0; i < sizeof order / sizeof order[0]; i++) {
+		uint64_t b = order[i].bit;
+		if (!(want & b) || (b == STATMOUNT_MNT_POINT && !ms->shown)) continue;
+		const char *v = b == STATMOUNT_FS_TYPE ? ms->fstype : b == STATMOUNT_MNT_ROOT ? "/" :
+		                b == STATMOUNT_MNT_POINT ? ms->point : ms->source;
+		uint32_t *off = b == STATMOUNT_FS_TYPE ? &sm->fs_type : b == STATMOUNT_MNT_ROOT ? &sm->mnt_root :
+		                b == STATMOUNT_MNT_POINT ? &sm->mnt_point : &sm->sb_source;
+		if (statmount_str(str, len, cap, off, v)) return -EOVERFLOW;
+		sm->mask |= b;
+	}
+	return 0;
+}
+
+static long sys_statmount(const void *ureq, void *ubuf, size_t bufsize, unsigned int flags)
+{
+	if (flags) return -EINVAL;
+	struct mnt_id_req_k r;
+	uint32_t id;
+	long e = mnt_id_req_in(ureq, &r, 0, &id);
+	if (e) return e;
+	if (!access_ok(ubuf, bufsize)) return -EFAULT;
+	struct { vfs_mount_stat_t ms; struct statmount_k sm; char str[512]; } *k = kmalloc(sizeof *k);
+	if (!k) return -ENOMEM;
+	memset(&k->sm, 0, sizeof k->sm);
+	e = vfs_mount_stat(id, &k->ms);
+	if (!e && !k->ms.shown && !capable_task(task_current(), CAP_SYS_ADMIN)) e = -EPERM;
+	size_t len = 0;
+	size_t cap = bufsize > sizeof k->sm ? bufsize - sizeof k->sm : 0;
+	if (cap > sizeof k->str) cap = sizeof k->str;
+	if (!e) {
+		statmount_fill(&k->sm, &k->ms, r.param);
+		e = statmount_strings(&k->sm, &k->ms, r.param, k->str, cap, &len);
+	}
+	size_t head = bufsize < sizeof k->sm ? bufsize : sizeof k->sm;
+	k->sm.size = (uint32_t)(head + len);
+	if (!e && len && copy_to_user((char *)ubuf + sizeof k->sm, k->str, len)) e = -EFAULT;
+	if (!e && copy_to_user(ubuf, &k->sm, head)) e = -EFAULT;
+	kfree(k);
+	return e;
+}
+
+static long sys_listmount(const void *ureq, uint64_t *uids, size_t nr, unsigned int flags)
+{
+	if (flags & ~(unsigned)LISTMOUNT_REVERSE) return -EINVAL;
+	struct mnt_id_req_k r;
+	uint32_t top;
+	long e = mnt_id_req_in(ureq, &r, 1, &top);
+	if (e) return e;
+	if (nr > (size_t)0x7fffffff / sizeof(uint64_t)) return -EOVERFLOW;
+	if (!access_ok(uids, nr * sizeof(uint64_t))) return -EFAULT;
+	if (top) {
+		vfs_mount_stat_t *ms = kmalloc(sizeof *ms);
+		if (!ms) return -ENOMEM;
+		e = vfs_mount_stat(top, ms);
+		if (!e && !ms->shown && !capable_task(task_current(), CAP_SYS_ADMIN)) e = -EPERM;
+		kfree(ms);
+		if (e) return e;
+	}
+	/* every ID first, the table read once; again if it grew in between */
+	uint32_t *ids = NULL;
+	long n = 0;
+	for (size_t cap = 64; ; cap = (size_t)n + 64) {
+		kfree(ids);
+		ids = kmalloc(cap * sizeof *ids);
+		if (!ids) return -ENOMEM;
+		n = vfs_mount_list(top, ids, cap);
+		if (n < 0) { kfree(ids); return n; }
+		if ((size_t)n <= cap) break;
+	}
+	/* in order, then the ones after param (before it, reversed) */
+	for (long i = 1; i < n; i++)
+		for (long j = i; j > 0 && ids[j - 1] > ids[j]; j--) { uint32_t t = ids[j]; ids[j] = ids[j - 1]; ids[j - 1] = t; }
+	int rev = flags & LISTMOUNT_REVERSE;
+	long out = 0;
+	for (long i = 0; i < n && (size_t)out < nr && !e; i++) {
+		uint64_t u = MNT_UNIQUE_ID_OFFSET + ids[rev ? n - 1 - i : i];
+		if (r.param && (rev ? u >= r.param : u <= r.param)) continue;
+		if (copy_to_user(uids + out, &u, sizeof u)) e = -EFAULT;
+		else out++;
+	}
+	kfree(ids);
+	return e ? e : out;
+}
+
 static int syscall_mountapi(long n, const long *a, long *ret)
 {
 	switch (n) {
@@ -506,6 +708,8 @@ static int syscall_mountapi(long n, const long *a, long *ret)
 	case 432: *ret = sys_fsmount((int)a[0], (unsigned int)a[1], (unsigned int)a[2]); return 1;
 	case 433: *ret = sys_fspick((int)a[0], (const char *)a[1], (unsigned int)a[2]); return 1;
 	case 442: *ret = sys_mount_setattr((int)a[0], (const char *)a[1], (unsigned int)a[2], (const void *)a[3], (size_t)a[4]); return 1;
+	case SYS_ARCH_STATMOUNT: *ret = sys_statmount((const void *)a[0], (void *)a[1], (size_t)a[2], (unsigned int)a[3]); return 1;
+	case SYS_ARCH_LISTMOUNT: *ret = sys_listmount((const void *)a[0], (uint64_t *)a[1], (size_t)a[2], (unsigned int)a[3]); return 1;
 	}
 	return 0;
 }
