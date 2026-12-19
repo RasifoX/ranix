@@ -226,6 +226,9 @@ void mips_syscall_ret(arch_context_t *ctx, long v);
 #define SYS_ARCH_LANDLOCK_CREATE_RULESET 4444
 #define SYS_ARCH_LANDLOCK_ADD_RULE       4445
 #define SYS_ARCH_LANDLOCK_RESTRICT_SELF  4446
+#define SYS_ARCH_ADD_KEY         4280
+#define SYS_ARCH_REQUEST_KEY     4281
+#define SYS_ARCH_KEYCTL          4282
 #define SYS_ARCH_SCHED_SETAFFINITY          4239
 #define SYS_ARCH_SCHED_GETAFFINITY          4240
 #define SYS_ARCH_EXIT_GROUP                 4246

@@ -7,6 +7,7 @@
 #include <kernel/rlimit.h>  /* rlimit_nice_ok: setpriority on a group (signal.c) */
 #include <kernel/board.h>
 #include <kernel/psi.h>
+#include <kernel/keys.h>   /* a task's keyrings across fork, exec and exit (proc.c) */
 #include <kernel/rseq.h>
 #include <kernel/proc.h>
 #include <kernel/nsproxy.h>

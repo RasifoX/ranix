@@ -650,6 +650,7 @@ static void fork_undo(process_t *child)
 {
 	landlock_put(child->landlock);   /* copy_creds took a reference */
 	child->landlock = NULL;
+	keys_release(child);
 	fs_put(child->fs);
 	cpu_affinity_free(child);
 	proc_cmdline_free(child);
@@ -774,6 +775,7 @@ static pid_t do_fork(uint64_t clone_flags, uint64_t newsp, struct asess *enter, 
 	child->sid       = parent->sid;
 	child->state     = PROC_READY;
 	copy_creds(child, parent);   /* pdeathsig is NOT inherited */
+	keys_fork(child, parent, 0);
 	child->exit_signal = fork_exit_signal(parent, clone_flags);
 	/* the child's slack, current and default, is the parent's current one */
 	child->timer_slack = child->timer_slack_default = parent->timer_slack ? parent->timer_slack
@@ -1045,6 +1047,7 @@ static void thread_undo(process_t *child)
 {
 	landlock_put(child->landlock);   /* copy_creds took a reference */
 	child->landlock = NULL;
+	keys_release(child);
 	fs_put(child->fs);
 	cpu_affinity_free(child);
 	proc_cmdline_free(child);
@@ -1084,6 +1087,7 @@ static pid_t proc_clone_task(uint64_t newsp, uint64_t tls, uint32_t *ctid, uint3
 	child->sid          = parent->sid;
 	child->state        = PROC_READY;
 	copy_creds(child, parent);   /* limits too: they are the group's */
+	keys_fork(child, parent, !as_process);   /* a thread shares the process keyring */
 	child->cpu_affinity = cpu_affinity_dup(parent->cpu_affinity);
 
 	int nlen = 0;
@@ -1558,6 +1562,7 @@ static void exit_user_state(process_t *p)
 	p->seccomp_filter = NULL;
 	landlock_put(p->landlock);
 	p->landlock = NULL;
+	keys_release(p);
 }
 
 /* Controlling-terminal hangup: when a session leader exits, SIGHUP+SIGCONT

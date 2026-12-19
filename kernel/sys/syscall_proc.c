@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 #include <kernel/ksyms.h>
+#include <kernel/keys.h>
 #include <kernel/rlimit.h>
 #include <kernel/board.h>
 #include <kernel/capabilities.h>
@@ -2707,6 +2708,7 @@ static void exec_switch_vm(process_t *p, vm_space_t *new_vm, const elf_info_t *e
 		p->maxrss_kb = (uint64_t)old_vm->rss_hiwater / 1024;
 	futex_exec(p);   /* locks it holds in the memory it leaves */
 	rseq_exec(p);    /* and its rseq area */
+	keys_exec(p);    /* the thread and process keyrings stay behind; the session one goes on */
 	p->vm        = new_vm;
 	p->vm->brk   = ei->load_end;
 	p->vm->mmap_next = en->mmap_base;

@@ -1102,6 +1102,7 @@ check "c-wximage"          "OK"                 "$(timeout 30 /bin/test_wximage 
 check "c-wximage-dynamic"  "OK"                 "$(timeout 30 /bin/test_wximagedyn dynamic 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-landlock"         "OK"                 "$(timeout 120 /bin/test_landlock 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//;s/^OK$/OK/')"
 check "c-landlock-user"    "OK"                 "$(timeout 120 su test -s /bin/sh -c /bin/test_landlock 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//;s/^OK$/OK/')"
+check "c-keyring"          "OK"                 "$(timeout 30 /bin/test_keyring 2>&1 | tail -1)"
 check "c-ext2bigdir"        "OK"                 "$(timeout 120 /bin/test_ext2bigdir /mnt2 2>&1 | tail -1)"
 check "c-tmpbigdir"         "OK"                 "$(timeout 120 /bin/test_ext2bigdir /tmp 2>&1 | tail -1)"
 check "c-linksym"         "OK"                 "$(timeout 30 /bin/test_linksym /tmp /mnt2 2>&1 | tail -1)"

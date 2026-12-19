@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 #include <kernel/landlock.h>
+#include <kernel/keys.h>
 #include <kernel/kexec.h>
 #include <kernel/pathbuf.h>
 #include <kernel/syscall.h>
@@ -1325,6 +1326,10 @@ static int syscall_time_net(long n, const long *a, long *ret)
 static int syscall_events_ipc(long n, const long *a, long *ret)
 {
 	switch (n) {
+	/* the kernel key retention service (kernel/keys.c) */
+	case SYS_ARCH_ADD_KEY:     *ret = sys_add_key((const char *)a[0], (const char *)a[1], (const void *)a[2], (size_t)a[3], (int32_t)a[4]); break;
+	case SYS_ARCH_REQUEST_KEY: *ret = sys_request_key((const char *)a[0], (const char *)a[1], (const char *)a[2], (int32_t)a[3]); break;
+	case SYS_ARCH_KEYCTL:      *ret = sys_keyctl((int)a[0], (unsigned long)a[1], (unsigned long)a[2], (unsigned long)a[3], (unsigned long)a[4]); break;
 	/* ── fd-based notifications ──────────────────────────────── */
 	case SYS_ARCH_EVENTFD2:    *ret = sys_eventfd2((unsigned int)a[0], (int)a[1]); break;
 	case SYS_ARCH_PREADV:     *ret = sys_preadv((int)a[0], (const iovec_t *)a[1], (int)a[2], (off_t)a[3]); break;

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 #include <kernel/kout.h>
+#include <kernel/keys.h>
 #include <kernel/config.h>
 #include <kernel/smp.h>
 #include <kernel/fscred.h>
@@ -995,12 +996,12 @@ typedef struct {
 #define PROC_F_SYS_KEYS_FIRST  136   /* 136..141: /proc/sys/kernel/keys/{maxkeys,maxbytes,root_maxkeys,root_maxbytes,gc_delay,persistent_keyring_expiry} */
 #define SYS_KEYS_N             6
 
-/* Linux security/keys/key.c and persistent.c defaults. There is no key store to
- * apply them to; they are kept so the tunables read and write as on Linux. */
+/* the key quotas and collector delay kernel/keys.c applies (keys_sysctl);
+ * persistent_keyring_expiry is kept for when persistent keyrings exist */
 static const char *const sys_keys_names[SYS_KEYS_N] = {
 	"maxkeys", "maxbytes", "root_maxkeys", "root_maxbytes", "gc_delay", "persistent_keyring_expiry",
 };
-static int sys_keys_val[SYS_KEYS_N] = { 200, 20000, 1000000, 25000000, 300, 3 * 24 * 3600 };
+_Static_assert(SYS_KEYS_N == KEYS_SYSCTL_N, "one /proc/sys/kernel/keys file per keys_sysctl value");
 #define PROC_F_SYS_RANDOM_FIRST 150   /* 150..155: /proc/sys/kernel/random/... */
 #define SYS_RANDOM_N            6
 /* Linux drivers/char/random.c (5.18+): the pool is a fixed 256 bits and always
@@ -1076,6 +1077,8 @@ static int fill_proc_limits(char *buf, size_t sz, int pid);
 #define PROC_F_SYS_RANIX_DEADLINE 94
 #define PROC_F_SYS_PTY_MAX     162   /* /proc/sys/kernel/pty/max */
 #define PROC_F_SYS_PTY_NR      163   /* /proc/sys/kernel/pty/nr */
+#define PROC_F_KEYS              172  /* /proc/keys: kernel/keys.c */
+#define PROC_F_KEY_USERS         173  /* /proc/key-users */
 #define PROC_F_KMSITES           164  /* /proc/kmalloc_sites (ranix.kmtrack), root and CAP_SYSLOG only */
 #define PROC_F_SYS_RANIX_NETCON  160   /* /proc/sys/kernel/ranix_netconsole */
 #define PROC_F_SYSRQ             161   /* /proc/sysrq-trigger */
@@ -1195,6 +1198,8 @@ static const struct {
 	{ "modules",  PROC_F_MODULES  },
 	{ "swaps",    PROC_F_SWAPS    },
 	{ "cgroups",  PROC_F_CGROUPS  },
+	{ "keys",     PROC_F_KEYS     },
+	{ "key-users", PROC_F_KEY_USERS },
 	{ "vmstat",   PROC_F_VMSTAT   },
 	{ "partitions", PROC_F_PARTITIONS },
 	{ "diskstats", PROC_F_DISKSTATS },
@@ -1441,7 +1446,7 @@ static int fill_sysctl(char *tmp, size_t sz, int type)
 	case PROC_F_SYS_PTY_MAX: case PROC_F_SYS_PTY_NR:
 		{ pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)(type == PROC_F_SYS_PTY_MAX ? pty_sysctl_max() : pty_sysctl_nr())); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_KEYS_FIRST ... PROC_F_SYS_KEYS_FIRST + SYS_KEYS_N - 1:
-		{ pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)sys_keys_val[type - PROC_F_SYS_KEYS_FIRST]); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
+		{ pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)keys_sysctl[type - PROC_F_SYS_KEYS_FIRST]); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_RANDOM_FIRST ... PROC_F_SYS_RANDOM_FIRST + SYS_RANDOM_N - 1:
 		n = fill_sys_random(tmp, sz, type - PROC_F_SYS_RANDOM_FIRST); break;
 	default: n = 0; break;
@@ -1483,6 +1488,8 @@ static int procfs_fill(procfs_inode_priv_t *pr, char *tmp, size_t sz)
 	case PROC_F_MODULES:  n = fill_modules(tmp,  sz); break;
 	case PROC_F_SWAPS:    n = fill_swaps(tmp,    sz); break;
 	case PROC_F_CGROUPS:  n = cgroup_proc_cgroups(tmp, sz); break;
+	case PROC_F_KEYS:     n = keys_proc_keys(tmp, sz); break;
+	case PROC_F_KEY_USERS: n = keys_proc_users(tmp, sz); break;
 	case PROC_F_VMSTAT:   n = fill_vmstat(tmp,   sz); break;
 	case PROC_F_PARTITIONS: n = fill_partitions(tmp, sz); break;
 	case PROC_F_DISKSTATS: n = fill_diskstats(tmp, sz); break;
@@ -1807,11 +1814,11 @@ static ssize_t sysctl_write_root_int(const char *buf, size_t len, long max, int 
 /* kernel.keys.*: Linux security/keys/sysctl.c, proc_dointvec_minmax: quotas from 1, root only */
 static ssize_t sysctl_write_keys(int k, const void *buf, size_t len)
 {
-	int v = sys_keys_val[k];
+	int v = keys_sysctl[k];
 	ssize_t r = sysctl_write_root_int(buf, len, 0x7fffffff, &v);
 	if (r < 0) return r;
 	if (v < (k < 4 ? 1 : 0)) return -EINVAL;
-	sys_keys_val[k] = v;
+	keys_sysctl[k] = v;
 	return r;
 }
 
