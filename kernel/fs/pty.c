@@ -51,6 +51,7 @@ static void pty_test_gap(void);    /* test kernels: PR_RANIX_TEST_HOOK bit 2 */
 typedef struct {
 	uint8_t     *buf;            /* base, or a heap buffer while more waits */
 	uint32_t     size, h, t;     /* holds size - 1; h == t is empty */
+	uint32_t     gen;            /* bumped whenever room appears: a byte taken, a reset */
 	uint8_t      base[PTY_BUF];
 } pty_ring_t;
 #define NCCS      19
@@ -114,6 +115,7 @@ typedef struct {
 	spinlock_t   lock;
 	wait_queue_t m2s_wait;   /* slave readers / master writers */
 	wait_queue_t s2m_wait;   /* master readers / slave writers */
+	uint8_t      m2s_blocked; /* a master writer or poller found m2s full: the slave's next read wakes it */
 
 	uint32_t     c_iflag, c_oflag, c_cflag, c_lflag;
 	uint8_t      c_line;
@@ -181,6 +183,7 @@ static uint8_t ring_get(pty_ring_t *r)
 {
 	uint8_t c = r->buf[r->t];
 	r->t = (r->t + 1) % r->size;
+	r->gen++;
 	return c;
 }
 
@@ -192,6 +195,7 @@ static void *ring_reset(pty_ring_t *r)
 	r->buf = r->base;
 	r->size = PTY_BUF;
 	r->h = r->t = 0;
+	r->gen++;
 	return old;
 }
 
@@ -304,15 +308,18 @@ static void echo_erase(pty_t *p)
 }
 
 /* Master write: feed bytes through the line discipline into the slave's m2s
- * stream. Returns bytes consumed (always len; a full m2s ring drops input,
- * see test_ptyfull). */
+ * stream. Returns the bytes taken: it stops before a byte that needs room m2s
+ * does not have (a raw byte, a canonical line's commit), as Linux's master
+ * write waits for the slave's tty buffers (test_ptym2s). With no slave open
+ * nobody can make room, and such bytes are dropped instead. */
 static ssize_t ldisc_input(pty_t *p, const void *src, size_t len)
 {
 	const uint8_t *in = src;
 	int wake_slave = 0, wake_master = 0;
 	uint64_t f = spin_lock_irq(&p->lock);
+	size_t i;
 
-	for (size_t i = 0; i < len; i++) {
+	for (i = 0; i < len; i++) {
 		uint8_t c = in[i];
 
 		if (c == '\r') {
@@ -321,6 +328,11 @@ static ssize_t ldisc_input(pty_t *p, const void *src, size_t len)
 		} else if (c == '\n' && (p->c_iflag & INLCR)) {
 			c = '\r';
 		}
+
+		uint32_t need = !(p->c_lflag & ICANON) ? 1 :
+		                c == '\n' ? p->line_len + 1 :
+		                c == p->c_cc[VEOF] ? p->line_len : 0;
+		if (need && r_free(&p->m2s) < need && p->slave_open) break;
 
 		if (p->c_lflag & ISIG) {
 			int sig = 0;
@@ -382,7 +394,7 @@ static ssize_t ldisc_input(pty_t *p, const void *src, size_t len)
 	spin_unlock_irq(&p->lock, f);
 	if (wake_slave)  wake_up(&p->m2s_wait);
 	if (wake_master) wake_up(&p->s2m_wait);
-	return (ssize_t)len;
+	return (ssize_t)i;
 }
 
 /* Slave write: OPOST/ONLCR cook on the way back to the master. A full ring
@@ -787,14 +799,38 @@ static ssize_t master_read(vfs_file_t *file, void *buf, size_t len)
 	if (r > 0) wake_up(&p->s2m_wait);    /* slave writers waiting for room */
 	return r;
 }
+/* A full m2s makes the writer wait for the slave to read, or EAGAIN with
+ * O_NONBLOCK when nothing was taken; a blocking write goes on until all of it
+ * is in, as Linux's tty write does. */
 static ssize_t master_write(vfs_file_t *file, const void *buf, size_t len)
 {
 	pty_t *p = file->priv;
-	/* room for this input (and a canonical line it may finish) before the
-	 * line discipline takes it under the lock, where nothing can grow */
-	uint32_t want = len < PTY_BOUNCE ? (uint32_t)len : (uint32_t)PTY_BOUNCE;
-	if (want) ring_grow(p, &p->m2s, want + ((p->c_lflag & ICANON) ? p->line_len + 1 : 0));
-	return ldisc_from_user(p, ldisc_input, buf, len);
+	int nb = file->flags & O_NONBLOCK;
+	size_t done = 0;
+	while (done < len) {
+		/* room for this input (and a canonical line it may finish) before the
+		 * line discipline takes it under the lock, where nothing can grow */
+		size_t left = len - done;
+		uint32_t want = left < PTY_BOUNCE ? (uint32_t)left : (uint32_t)PTY_BOUNCE;
+		ring_grow(p, &p->m2s, want + ((p->c_lflag & ICANON) ? p->line_len + 1 : 0));
+		uint64_t f = spin_lock_irq(&p->lock);
+		uint32_t gen = p->m2s.gen;
+		spin_unlock_irq(&p->lock, f);
+		ssize_t r = ldisc_from_user(p, ldisc_input, (const uint8_t *)buf + done, left);
+		if (r < 0) return done ? (ssize_t)done : r;
+		done += (size_t)r;
+		if (r > 0) {
+			if (done < len && task_has_actionable_signal()) break;
+			continue;
+		}
+		if (nb) return done ? (ssize_t)done : -EAGAIN;
+		f = spin_lock_irq(&p->lock);
+		if (p->m2s.gen != gen || !p->slave_open) { spin_unlock_irq(&p->lock, f); continue; }
+		p->m2s_blocked = 1;
+		sleep_on_locked(&p->m2s_wait, &p->lock, f);   /* slave_read wakes us */
+		if (task_has_actionable_signal()) return done ? (ssize_t)done : -EINTR;
+	}
+	return (ssize_t)done;
 }
 /* TIOCGPTPEER: open this master's slave and return its descriptor, as Linux's
  * ptm_open_peer. The slave is the one beside the master's own ptmx: in the
@@ -851,9 +887,9 @@ static int master_ioctl(vfs_file_t *file, uint32_t cmd, uint64_t arg)
 #define PTY_POLLHUP 0x0010
 
 /* Readable with output waiting; hung up (and readable: the read says EIO) with
- * no slave open. Writable while a slave is open: input is taken at once (the
- * line discipline drops what does not fit), so a write never blocks. sshd
- * waits for POLLOUT before it hands keystrokes on. */
+ * no slave open. Writable while a slave is open and the slave's input has
+ * room (sshd waits for POLLOUT before it hands keystrokes on); when it has
+ * none, the slave's next read tells the poller. */
 static int master_poll(vfs_file_t *file)
 {
 	pty_t *p = file->priv;
@@ -861,7 +897,8 @@ static int master_poll(vfs_file_t *file)
 	if (r_avail(&p->s2m) > 0) r |= PTY_POLLIN;
 	if (p->pkt && p->pkt_ctrl) r |= PTY_POLLIN | 0x0002;   /* a status to read: POLLPRI too, as Linux */
 	if (!p->slave_open) r |= PTY_POLLIN | PTY_POLLHUP;
-	else r |= PTY_POLLOUT;
+	else if (r_room(&p->m2s) > 0) r |= PTY_POLLOUT;
+	else p->m2s_blocked = 1;
 	return r;
 }
 static int master_close(vfs_file_t *file)
@@ -927,6 +964,11 @@ static ssize_t slave_read(vfs_file_t *file, void *buf, size_t len)
 	if (!kb) return -ENOMEM;
 	ssize_t r = copy_read_out(buf, kb, slave_cooked_read(p, kb, n, file->flags & O_NONBLOCK));
 	kfree(kb);
+	/* room again for a master writer or poller that found none */
+	if (r > 0 && __atomic_exchange_n(&p->m2s_blocked, 0, __ATOMIC_ACQ_REL)) {
+		wake_up(&p->m2s_wait);
+		poll_notify();
+	}
 	return r;
 }
 static ssize_t slave_write(vfs_file_t *file, const void *buf, size_t len)
@@ -981,6 +1023,7 @@ static int slave_close(vfs_file_t *file)
 	if (both_closed) pty_release_locked(p);
 	spin_unlock_irq(&pool_lock, pf);
 	if (last) wake_up(&p->s2m_wait);   /* master readers see EOF */
+	if (last) wake_up(&p->m2s_wait);   /* master writers stop waiting for a reader */
 	return 0;
 }
 
