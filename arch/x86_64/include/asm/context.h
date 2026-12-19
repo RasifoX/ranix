@@ -51,6 +51,9 @@ typedef struct {
 #define CTX_SYSCALL_IP(ctx)     ((ctx)->rip)   /* just past the syscall instruction */
 /* the return register as the call was made (Linux syscall_rollback): rax held the number */
 #define CTX_SYSCALL_ROLLBACK(nr, arg0)  (nr)
+/* the return register while the call runs: -ENOSYS (38), as Linux has it, so a
+ * tracer reads that at the entry stop and the number only in orig_rax */
+#define CTX_SYSCALL_ENTERED(ctx)  ((ctx)->rax = (uint64_t)-38L)
 #define ARCH_SYSCALL_INSN_LEN  2               /* syscall: 0f 05 */
 
 /* where a saved context was: program counter, stack, frame pointer, and

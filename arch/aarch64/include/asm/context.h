@@ -44,6 +44,8 @@ typedef struct {
 #define CTX_SYSCALL_IP(ctx)     ((ctx)->elr)   /* just past the svc instruction */
 /* the return register as the call was made (Linux syscall_rollback): x0 held arg0 */
 #define CTX_SYSCALL_ROLLBACK(nr, arg0)  (arg0)
+/* x0 keeps the first argument until the call returns */
+#define CTX_SYSCALL_ENTERED(ctx)  ((void)(ctx))
 #define ARCH_SYSCALL_INSN_LEN  4               /* svc #0 */
 
 /* where a saved context was: program counter, stack, frame pointer, and

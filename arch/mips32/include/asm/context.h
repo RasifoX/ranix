@@ -41,6 +41,8 @@ void mips_syscall_ret(arch_context_t *ctx, long v);
 #define CTX_SYSCALL_IP(ctx)     ((ctx)->epc)   /* just past the syscall instruction */
 /* the return register as the call was made: v0 held the number */
 #define CTX_SYSCALL_ROLLBACK(nr, arg0)  (nr)
+/* v0 keeps the number until the call returns */
+#define CTX_SYSCALL_ENTERED(ctx)  ((void)(ctx))
 #define ARCH_SYSCALL_INSN_LEN  4               /* syscall */
 
 #define CTX_PC(ctx)         ((ctx)->epc)

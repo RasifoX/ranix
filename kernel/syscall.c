@@ -1469,6 +1469,7 @@ void syscall_handle(arch_context_t *ctx)
 	task_current()->ctx = ctx;
 	task_current()->walk_denied = 0;
 	task_current()->walk_err = 0;
+	CTX_SYSCALL_ENTERED(ctx);
 	ptrace_stop_check(ctx, 0);
 
 #ifdef SYS_ARCH_INDIRECT
@@ -1485,8 +1486,14 @@ void syscall_handle(arch_context_t *ctx)
 
 	if (!sec_skip && n == SYS_ARCH_RT_SIGRETURN) {
 		/* returns directly (no ret value), but must still clear in_syscall or
-		 * CPU-time accounting stays stuck in "kernel" */
-		sys_rt_sigreturn(ctx); task_current()->in_syscall = 0; return;
+		 * CPU-time accounting stays stuck in "kernel". Its exit stop is a tracer's
+		 * like any other call's: strace pairs entry and exit stops by counting,
+		 * and one missing shifted every later result (wait4 = 61). The restored
+		 * frame is no call, so orig_rax reads -1 there, as Linux sets it. */
+		sys_rt_sigreturn(ctx); task_current()->in_syscall = 0;
+		task_current()->last_syscall = -1;
+		ptrace_stop_check(ctx, 1);
+		return;
 	}
 	if (!sec_skip && !syscall_files(n, sargs, &ret) && !syscall_process(ctx, n, sargs, &ret) &&
 	    !syscall_time_net(n, sargs, &ret) && !syscall_events_ipc(n, sargs, &ret) &&
