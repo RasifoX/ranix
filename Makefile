@@ -249,6 +249,7 @@ else ifeq ($(ARCH),x86_64)
         drivers/input/ec_keys.c \
         drivers/block/virtio_blk.c \
         drivers/block/ahci.c \
+        drivers/block/ata_sat.c \
         drivers/block/ata.c \
         drivers/block/nvme.c \
         drivers/usb/xhci.c \

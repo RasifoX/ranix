@@ -8,6 +8,8 @@
 #include <uapi/types.h>
 #include <kernel/sync.h>
 
+struct scsi_req;
+
 #define BLOCK_SIZE 512
 #define BLOCK_PART_NAME_MAX 36   /* GPT entry name, in UTF-16 code units */
 
@@ -48,6 +50,11 @@ typedef struct block_device {
     /* driver ioctls past the generic block ones (loop's LOOP_*); -ENOTTY if not its */
     int    (*ioctl)(struct block_device *dev, uint32_t cmd, uint64_t arg);
     void   (*last_close)(struct block_device *dev);   /* its last open node closed */
+    /* SCSI commands from SG_IO (kernel/scsi_sg.c); NULL: the disk takes none. A
+     * partition has no hook of its own: SG_IO there reaches its disk's. */
+    int    (*scsi)(struct block_device *dev, struct scsi_req *rq);
+    uint32_t scsi_max_bytes;                  /* largest data transfer the hook takes */
+    uint8_t  scsi_hctl[4];                    /* host, channel, target, lun, as Linux numbers them */
 
     /* the drivers carry per-device scratch state and no internal locking, so all
      * access funnels through block_read/block_write which serialize on this.

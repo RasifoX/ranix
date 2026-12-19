@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 #include <kernel/block.h>
+#include <kernel/scsi.h>
 #include <kernel/psi.h>
 #include <kernel/sync.h>
 #include <kernel/lib/string.h>
@@ -274,6 +275,8 @@ static int blkdev_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
         return block_allow(bd, id);
     }
     }
+    int r = scsi_block_ioctl(bd, (f->flags & 3) != O_RDONLY, cmd, arg);
+    if (r != -ENOTTY) return r;
     return bd->ioctl ? bd->ioctl(bd, cmd, arg) : -ENOTTY;
 }
 
@@ -502,6 +505,7 @@ int block_device_register(block_device_t *dev)
     }
     devices[dev_cnt++] = dev;
     spin_unlock_irq(&block_lock, f);
+    if (dev->scsi && !dev->parent && !dev->kernel_only) scsi_bsg_register(dev);
     sysfs_block_uevent(dev, "add");   /* udevd, if it listens, makes its links */
     return 0;
 }
