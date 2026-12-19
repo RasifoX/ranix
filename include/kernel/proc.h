@@ -514,6 +514,7 @@ static inline unsigned proc_coredump_filter(const struct process *p) { return (u
 #define EXIT_SIG_NONE  0xff
 /* CLONE_PIDFD: an fd made before the child exists, bound to it after */
 int  pidfd_reserve(unsigned int flags);
+int  pidfd_open_since(pid_t global, uint64_t since, unsigned int flags);   /* fd, or -ESRCH if it started after since */
 int  pidfd_fdinfo(vfs_file_t *f, char *buf, size_t sz);   /* fdinfo Pid:/NSpid: lines; 0 if not a pidfd */
 void pidfd_bind(int fd, pid_t pid);    /* pid as the caller numbers it */
 void pidfd_unreserve(int fd);

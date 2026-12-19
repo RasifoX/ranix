@@ -694,13 +694,10 @@ static long sys_socketpair(int domain, int type, int protocol, int *sv)
 
     s0->unix_peer = s1;
     s1->unix_peer = s0;
-    {   /* SO_PEERCRED: both ends belong to the caller */
-        process_t *me = task_current();
-        s0->pc_set = s1->pc_set = 1;
-        s0->pc_pid = s1->pc_pid = (int32_t)me->tgid;
-        s0->pc_uid = s1->pc_uid = me->euid;
-        s0->pc_gid = s1->pc_gid = me->egid;
-    }
+    /* SO_PEERCRED: both ends belong to the caller */
+    s0->pc_set = s1->pc_set = 1;
+    unix_cred_take(&s0->pc);
+    s1->pc = s0->pc;
     s0->unix_seqpacket = s1->unix_seqpacket = (uint8_t)seqpacket;
     s0->tcp_state = TCP_ESTABLISHED;
     s1->tcp_state = TCP_ESTABLISHED;

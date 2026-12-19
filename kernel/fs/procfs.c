@@ -4058,7 +4058,7 @@ static int fill_net_inet6(char *buf, size_t sz, int type)
 		pb_char(&b, hx[st >> 4]);
 		pb_char(&b, hx[st & 0xF]);
 		pb_str(&b, " 00000000:00000000 00:00000000 00000000 ");
-		pb_u64col(&b, s->own_uid, 5);
+		pb_u64col(&b, s->own.uid, 5);
 		pb_str(&b, "        0 ");
 		pb_u64(&b, (uint64_t)(0x10000 + i));
 		pb_str(&b, " 1 0000000000000000\n");
@@ -4094,7 +4094,7 @@ static int fill_net_tcp(char *buf, size_t sz)
 		pb_char(&b, hx[st >> 4]);
 		pb_char(&b, hx[st & 0xF]);
 		pb_str(&b, " 00000000:00000000 00:00000000 00000000 ");
-		pb_u64col(&b, s->own_uid, 5);       /* who opened it: a door has an owner */
+		pb_u64col(&b, s->own.uid, 5);       /* who opened it: a door has an owner */
 		pb_str(&b, "        0 ");
 		pb_u64(&b, (uint64_t)(0x10000 + i));
 		pb_str(&b, " 1 0000000000000000 100 0 0 10 0\n");

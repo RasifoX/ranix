@@ -1643,12 +1643,27 @@ static long sys_pidfd_open(pid_t pid, unsigned int flags)
 	if (!t) return -ESRCH;
 	pid_t global = (pid_t)t->pid;   /* the fd can reach another pid namespace */
 	proc_put(t);
+	return pidfd_open_since(global, kernel_ticks, flags);
+}
+
+/* A pidfd for the process with global pid `global`, which must have been
+ * running at tick `since`: one started later under the same pid is another
+ * process, and that is ESRCH, as Linux's pidfd_prepare for a struct pid with
+ * no task left. SO_PEERPIDFD and SCM_PIDFD use it with the tick the peer's
+ * credentials were taken at. */
+int pidfd_open_since(pid_t global, uint64_t since, unsigned int flags)
+{
+	process_t *t = global > 0 ? proc_get(global) : NULL;
+	if (!t) return -ESRCH;
+	int gone = t->start_tick > since;
+	proc_put(t);
+	if (gone) return -ESRCH;
 	vfs_inode_t *in = kmalloc(sizeof(*in));
 	if (!in) return -ENOMEM;
 	memset(in, 0, sizeof(*in));
 	in->fops     = &pidfd_fops;
 	in->priv     = (void *)(uint64_t)global;
-	in->ino      = kernel_ticks;   /* a process started after this is another one */
+	in->ino      = since;   /* a process started after this is another one */
 	in->refcount = 1;
 	vfs_file_t *f = kmalloc(sizeof(*f));
 	if (!f) { kfree(in); return -ENOMEM; }

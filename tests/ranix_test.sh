@@ -634,6 +634,7 @@ else
     check "c-kvm"     "OK"            "$(echo "$kvm_out" | tail -1)"
 fi
 check "c-peercred"    "OK"            "$(timeout 10 /bin/test_peercred 2>&1 | tail -1)"
+check "c-peergroups"  "OK"            "$(timeout 30 /bin/test_peergroups 2>&1 | tail -1)"
 check "c-inputsrc"     "OK"            "$(timeout 20 /bin/test_inputsrc 2>&1 </dev/null | tail -1)"
 check "c-keypad"       "OK"            "$(timeout 20 /bin/test_keypad 2>&1 </dev/null | tail -1)"
 check "c-cttyopen"     "OK"            "$(timeout 10 /bin/test_cttyopen 2>&1 </dev/null | tail -1)"

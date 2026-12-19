@@ -44,6 +44,7 @@ skb_t *skb_alloc(void)
     s->cg = NULL;
     s->cred_pid = 0;
     s->cred_uid = s->cred_gid = 0;
+    s->cred_tick = 0;
     s->nl_portid = s->nl_group = 0;
     s->unix_src_len = 0;
     return s;

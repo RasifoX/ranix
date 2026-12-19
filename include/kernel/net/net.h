@@ -59,6 +59,7 @@ typedef struct skb {
     /* AF_UNIX sender, for SCM_CREDENTIALS when the receiver set SO_PASSCRED */
     int32_t     cred_pid;
     uint32_t    cred_uid, cred_gid;
+    uint64_t    cred_tick;      /* when it was sent: SCM_PIDFD names no later process */
     /* AF_NETLINK: the sending port (0: the kernel) and the multicast group it
      * went to (0: unicast), for recvmsg's sockaddr_nl */
     uint32_t    nl_portid, nl_group;

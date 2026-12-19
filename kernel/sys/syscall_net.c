@@ -1574,6 +1574,23 @@ static long connect_netlink(socket_t *s, const void *uaddr, uint32_t addrlen)
     return netlink_bind(s, 0, s->nl_groups);
 }
 
+/* The caller's credentials as its AF_UNIX peer will see them, taken now
+ * (Linux's init_peercred): connect, listen and socketpair keep them, and they
+ * do not follow later setuid or setgroups calls. */
+_Static_assert(sizeof(((process_t *)0)->groups) / sizeof(((process_t *)0)->groups[0]) == SOCK_CRED_NGROUPS,
+               "sock_cred_t holds every supplementary group");
+static void unix_cred_take(sock_cred_t *c)
+{
+    process_t *me = task_current();
+    c->pid  = (int32_t)me->tgid;
+    c->uid  = me->euid;
+    c->gid  = me->egid;
+    c->tick = kernel_ticks;
+    int n = me->ngroups < 0 ? 0 : me->ngroups > SOCK_CRED_NGROUPS ? SOCK_CRED_NGROUPS : me->ngroups;
+    c->ngroups = (uint8_t)n;
+    for (int i = 0; i < n; i++) c->groups[i] = me->groups[i];
+}
+
 /* connect() on a unix socket: make the server-side peer and queue it on the listener. */
 static long connect_unix(socket_t *s, const void *uaddr, uint32_t addrlen)
 {
@@ -1626,11 +1643,9 @@ static long connect_unix(socket_t *s, const void *uaddr, uint32_t addrlen)
     peer->unix_seqpacket = s->unix_seqpacket;
     peer->unix_peer = s;
     s->unix_peer    = peer;
-    {   /* SO_PEERCRED both ways: the server side sees us, we see the listener */
-        process_t *me = task_current();
-        peer->pc_set = 1; peer->pc_pid = (int32_t)me->tgid; peer->pc_uid = me->euid; peer->pc_gid = me->egid;
-        s->pc_set = 1;    s->pc_pid = ls->own_pid;          s->pc_uid = ls->own_uid; s->pc_gid = ls->own_gid;
-    }
+    /* SO_PEERCRED both ways: the server side sees us, we see the listener */
+    peer->pc_set = 1; unix_cred_take(&peer->pc);
+    s->pc_set = 1;    s->pc = ls->own;
     peer->tcp_state = TCP_ESTABLISHED;
     s->tcp_state    = TCP_ESTABLISHED;
 
@@ -2858,6 +2873,7 @@ static void cmsg_out_done(const cmsg_out_t *o, void *umsg, int mflags)
  * SO_PASSCRED, then the passed files as new fds (SCM_RIGHTS). */
 static void recvmsg_unix_cmsg(socket_t *s, void *umsg, k_msghdr m,
                               int have_cred, int32_t cr_pid, uint32_t cr_uid, uint32_t cr_gid,
+                              uint64_t cr_tick,
                               const skb_tstamp_t *ts,
                               void **cfiles, int ncf, int truncated, int msg_trunc)
 {
@@ -2867,6 +2883,16 @@ static void recvmsg_unix_cmsg(socket_t *s, void *umsg, k_msghdr m,
     if (s->so_passcred && have_cred) {
         uint32_t cred[3] = { (uint32_t)cr_pid, cr_uid, cr_gid };   /* struct ucred */
         cmsg_put(&o, 2 /* SCM_CREDENTIALS */, cred, sizeof(cred));
+    }
+    /* SCM_PIDFD with SO_PASSPIDFD, after the credentials as in Linux: a new
+     * pidfd of the sender, or the negative errno when it is gone. The fd is
+     * made only when the whole message fits, so a cut one leaks no fd. */
+    if (s->so_passpidfd && have_cred) {
+        if (!o.ctl || o.room < sizeof(k_cmsghdr) + sizeof(int)) o.trunc = 1;
+        else {
+            int pfd = pidfd_open_since((pid_t)cr_pid, cr_tick, 0);
+            cmsg_put(&o, 4 /* SCM_PIDFD */, &pfd, sizeof(pfd));
+        }
     }
     if (ncf > 0) {                                       /* install fds + build cmsg */
         process_t *p = task_current();
@@ -2908,6 +2934,7 @@ static long recvmsg_unix(socket_t *s, int fd, int flags, void *umsg, k_msghdr m,
     void **cfiles __attribute__((cleanup(kptr_put))) = NULL;
     int ncf = 0, truncated = 0, fault = 0;
     int have_cred = 0; int32_t cr_pid = 0; uint32_t cr_uid = 0, cr_gid = 0;
+    uint64_t cr_tick = 0;
     skb_tstamp_t ts = { 0, 0, 0 };
     int msg_trunc = 0;
     size_t full = 0;   /* a cut datagram's real length */
@@ -2943,6 +2970,7 @@ static long recvmsg_unix(socket_t *s, int fd, int flags, void *umsg, k_msghdr m,
         if (!have_cred) {
             have_cred = 1;
             cr_pid = skb->cred_pid; cr_uid = skb->cred_uid; cr_gid = skb->cred_gid;
+            cr_tick = skb->cred_tick;
             ts.sec = skb->tstamp_sec; ts.nsec = skb->tstamp_nsec; ts.set = 1;
         }
 
@@ -2985,7 +3013,7 @@ static long recvmsg_unix(socket_t *s, int fd, int flags, void *umsg, k_msghdr m,
             break;
     }
 
-    recvmsg_unix_cmsg(s, umsg, m, have_cred, cr_pid, cr_uid, cr_gid, &ts,
+    recvmsg_unix_cmsg(s, umsg, m, have_cred, cr_pid, cr_uid, cr_gid, cr_tick, &ts,
                       cfiles, ncf, truncated, msg_trunc);
     if (fault && !total) return -EFAULT;
     return (long)((msg_trunc && (flags & MSG_TRUNC_)) ? full : total);
@@ -3149,6 +3177,9 @@ static long sys_getpeername(int fd, void *uaddr, uint32_t *addrlen)
 #define SO_BROADCAST    6
 #define SO_LINGER      13
 #define SO_PASSCRED    16
+#define SO_PEERGROUPS  59   /* the peer's supplementary groups (AF_UNIX) */
+#define SO_PASSPIDFD   76   /* recvmsg gives the sender as a pidfd (SCM_PIDFD) */
+#define SO_PEERPIDFD   77   /* a pidfd of the peer (AF_UNIX) */
 #define SO_PRIORITY    12
 #define SO_BSDCOMPAT   14
 #define SO_OOBINLINE   10
@@ -3401,6 +3432,7 @@ static long sys_setsockopt(int fd, int lv, int opt, const void *val, uint32_t le
 		case SO_ERROR: case SO_TYPE: case SO_ACCEPTCONN: case SO_PROTOCOL: case SO_DOMAIN:
 			return -ENOPROTOOPT;   /* read-only */
 		case SO_PASSCRED:   s->so_passcred = iv ? 1 : 0; return 0;
+		case SO_PASSPIDFD:  s->so_passpidfd = iv ? 1 : 0; return 0;
 		case SO_TIMESTAMP_OLD: case SO_TIMESTAMPNS_OLD:
 		case SO_TIMESTAMP_NEW: case SO_TIMESTAMPNS_NEW:
 			sock_set_tstamp(s, opt, iv != 0); return 0;
@@ -3489,6 +3521,58 @@ static long netlink_list_memberships(const socket_t *s, void *val, uint32_t *len
 	return copy_to_user(len, &need, sizeof need) ? -EFAULT : 0;
 }
 
+/* SO_PEERCRED: the peer's pid, uid and gid as of connect or socketpair */
+static long sock_peercred_get(const socket_t *s, void *val, uint32_t *len, uint32_t ulen)
+{
+	if (s->domain != AF_UNIX) return -ENOPROTOOPT;
+	/* unconnected: Linux answers pid 0, uid and gid -1, not an error */
+	struct { int32_t pid; uint32_t uid, gid; } uc = { 0, 0xffffffffu, 0xffffffffu };
+	if (s->pc_set) {
+		uc.pid = (int32_t)pid_to_user((pid_t)s->pc.pid);
+		uc.uid = s->pc.uid; uc.gid = s->pc.gid;
+	}
+	uint32_t cp = ulen < sizeof(uc) ? ulen : sizeof(uc);
+	if (cp && copy_to_user(val, &uc, cp) != 0) return -EFAULT;
+	uint32_t rl = sizeof(uc);
+	if (copy_to_user(len, &rl, sizeof(rl)) != 0) return -EFAULT;
+	return 0;
+}
+
+/* SO_PEERGROUPS: the peer's supplementary groups as they were when the
+ * connection was made, each as the reader's user namespace numbers it (Linux's
+ * groups_to_user). ENODATA with no peer (an unconnected or non-unix socket). A
+ * buffer too short for all of them gets nothing: ERANGE, with the length
+ * needed written back, which is how sd-bus and glib size theirs. */
+static long sock_peergroups_get(const socket_t *s, void *val, uint32_t *len, uint32_t ulen)
+{
+	if (s->domain != AF_UNIX || !s->pc_set) return -ENODATA;
+	uint32_t need = (uint32_t)s->pc.ngroups * sizeof(uint32_t);
+	if (ulen < need) return copy_to_user(len, &need, sizeof need) ? -EFAULT : -ERANGE;
+	user_namespace_t *ns = current_user_ns();
+	for (uint32_t i = 0; i < s->pc.ngroups; i++) {
+		uint32_t g = from_kgid(ns, s->pc.groups[i]);
+		if (copy_to_user((uint32_t *)val + i, &g, sizeof g) != 0) return -EFAULT;
+	}
+	return copy_to_user(len, &need, sizeof need) ? -EFAULT : 0;
+}
+
+/* SO_PEERPIDFD: a new pidfd of the peer process, as Linux 6.5. sd-bus asks
+ * it to know its peer for sure even after the pid is reused. ENODATA with no
+ * peer, ESRCH once the peer is gone. Linux copies at most an int and makes the
+ * fd whatever the length. */
+static long sock_peerpidfd_get(const socket_t *s, void *val, uint32_t *len, uint32_t ulen)
+{
+	if (s->domain != AF_UNIX || !s->pc_set) return -ENODATA;
+	int pfd = pidfd_open_since((pid_t)s->pc.pid, s->pc.tick, 0);
+	if (pfd < 0) return pfd;
+	uint32_t cp = ulen < sizeof(int) ? ulen : sizeof(int);
+	if ((cp && copy_to_user(val, &pfd, cp) != 0) || copy_to_user(len, &cp, sizeof(cp)) != 0) {
+		sys_close(pfd);
+		return -EFAULT;
+	}
+	return 0;
+}
+
 /* SO_COOKIE: made on first ask, never 0, never reused (one counter) */
 static long sock_cookie_get(socket_t *s, void *val, uint32_t *len, uint32_t ulen)
 {
@@ -3518,6 +3602,8 @@ static long sys_getsockopt(int fd, int lv, int opt, void *val, uint32_t *len)
 		return sock_filter_getopt(s, val, len, ulen);
 	if (s->domain == AF_NETLINK && lv == 270 /* SOL_NETLINK */ && opt == 9)
 		return netlink_list_memberships(s, val, len, ulen);
+	if (lv == SO_SOL_SOCKET && opt == SO_PEERGROUPS)   /* a short buffer, even NULL, learns the size */
+		return (int32_t)ulen < 0 ? -EINVAL : sock_peergroups_get(s, val, len, ulen);
 	if (!val) return -EFAULT;
 	if ((int32_t)ulen < 0) return -EINVAL;
 	if (s->domain == AF_PACKET && lv == 263 /* SOL_PACKET */)
@@ -3552,20 +3638,9 @@ static long sys_getsockopt(int fd, int lv, int opt, void *val, uint32_t *len)
 		return 0;
 	}
 
-	if (lv == SO_SOL_SOCKET && opt == 17 /* SO_PEERCRED */) {
-		if (s->domain != AF_UNIX) return -ENOPROTOOPT;
-		/* unconnected: Linux answers pid 0, uid and gid -1, not an error */
-		struct { int32_t pid; uint32_t uid, gid; } uc = { 0, 0xffffffffu, 0xffffffffu };
-		if (s->pc_set) {
-			uc.pid = (int32_t)pid_to_user((pid_t)s->pc_pid);
-			uc.uid = s->pc_uid; uc.gid = s->pc_gid;
-		}
-		uint32_t cp = ulen < sizeof(uc) ? ulen : sizeof(uc);
-		if (cp && copy_to_user(val, &uc, cp) != 0) return -EFAULT;
-		uint32_t rl = sizeof(uc);
-		if (copy_to_user(len, &rl, sizeof(rl)) != 0) return -EFAULT;
-		return 0;
-	}
+	if (lv == SO_SOL_SOCKET && opt == 17 /* SO_PEERCRED */) return sock_peercred_get(s, val, len, ulen);
+
+	if (lv == SO_SOL_SOCKET && opt == SO_PEERPIDFD) return sock_peerpidfd_get(s, val, len, ulen);
 
 	/* SO_COOKIE (57): the socket's 64-bit identity, as Linux's sock_gen_cookie
 	 * (made on first use, unique for the boot). systemd 262 asks it of every
@@ -3601,6 +3676,7 @@ static long sys_getsockopt(int fd, int lv, int opt, void *val, uint32_t *len)
 		case SO_KEEPALIVE:  out = s->so_keepalive; break;
 		case SO_NO_CHECK:   out = s->so_no_check; break;
 		case SO_PASSCRED:   out = s->so_passcred; break;
+		case SO_PASSPIDFD:  out = s->so_passpidfd; break;
 		case SO_TIMESTAMP_OLD: case SO_TIMESTAMPNS_OLD:
 		case SO_TIMESTAMP_NEW: case SO_TIMESTAMPNS_NEW:
 		                    out = sock_get_tstamp(s, opt); break;
@@ -3633,8 +3709,7 @@ static long sys_listen(int fd, int bl)
     if (s->type != SOCK_STREAM && !s->unix_seqpacket) return -EOPNOTSUPP;
     if (s->domain == AF_UNIX && s->unix_peer) return -EINVAL;   /* a connected socket cannot also accept */
     /* a listener is a door: remember whose (SO_PEERCRED, /proc/net/tcp uid) */
-    process_t *me = task_current();
-    s->own_pid = (int32_t)me->tgid; s->own_uid = me->euid; s->own_gid = me->egid;
+    unix_cred_take(&s->own);
     if (s->domain == AF_UNIX) {
         s->backlog   = bl;
         s->tcp_state = TCP_LISTEN;

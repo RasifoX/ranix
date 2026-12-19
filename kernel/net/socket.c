@@ -12,6 +12,7 @@
 #include <kernel/net/tcp.h>
 #include <kernel/errno.h>
 #include <kernel/vfs.h>
+#include <kernel/time.h>
 
 /* ── global socket table (dynamic) ──────────────────────── */
 
@@ -206,6 +207,7 @@ static void unix_skb_cred(skb_t *skb)
     skb->cred_pid = p ? (int32_t)p->tgid : 0;
     skb->cred_uid = p ? p->uid : 0;
     skb->cred_gid = p ? p->gid : 0;
+    skb->cred_tick = kernel_ticks;
 }
 
 /* The sender pays, not the receiver: a session must not be able to fill a host

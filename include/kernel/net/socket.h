@@ -88,6 +88,19 @@ typedef struct { void *base; size_t len; } k_iovec;   /* the user's struct iovec
 #define SO_TS_NS  2
 #define SO_TS_NEW 4
 
+/* A process's credentials as an AF_UNIX peer sees them (Linux's peer_cred):
+ * global tgid, effective ids and supplementary groups (kernel ids), and the
+ * tick they were taken at, so a later process that reuses the pid is not taken
+ * for the peer. SOCK_CRED_NGROUPS is process_t's groups[] size. */
+#define SOCK_CRED_NGROUPS 32
+typedef struct sock_cred {
+    int32_t   pid;
+    uint32_t  uid, gid;
+    uint64_t  tick;
+    uint8_t   ngroups;
+    uint32_t  groups[SOCK_CRED_NGROUPS];
+} sock_cred_t;
+
 typedef struct socket {
     int       type;         /* SOCK_STREAM / SOCK_DGRAM */
     int       domain;       /* AF_INET */
@@ -226,14 +239,14 @@ typedef struct socket {
     int            unix_wr_shut;  /* shutdown: sends fail */
     char           unix_path[108];  /* bound path; [0]=='\0' → abstract namespace */
     int            unix_path_len;   /* 0 = not bound, >0 = length of unix_path */
-    /* SO_PEERCRED: the peer's credentials, fixed when the connection was made
-     * (connect, socketpair), like Linux. own_*: this end's, set at listen() so a
-     * connecting client can be given the server's. */
+    /* SO_PEERCRED, SO_PEERGROUPS, SO_PEERPIDFD: the peer's credentials, fixed
+     * when the connection was made (connect, socketpair), like Linux. own:
+     * this end's, set at listen() so a connecting client can be given the
+     * server's. */
     uint8_t        pc_set;
-    int32_t        pc_pid;        /* global tgid */
-    uint32_t       pc_uid, pc_gid;
-    int32_t        own_pid;
-    uint32_t       own_uid, own_gid;
+    sock_cred_t    pc;
+    sock_cred_t    own;
+    uint8_t        so_passpidfd;  /* SO_PASSPIDFD: recvmsg gives the sender as a pidfd (SCM_PIDFD) */
 
     /* AF_NETLINK */
     uint32_t  nl_pid;           /* bound port id, 0 until bind() or first send */
