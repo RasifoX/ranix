@@ -11,6 +11,7 @@
 long sys_arch_prctl(int code, uint64_t addr);   /* arch/x86_64/cpu.c */
 long sys_ioperm(unsigned long from, unsigned long num, int turn_on);   /* arch/x86_64/ioperm.c */
 long sys_iopl(unsigned int level);
+long sys_modify_ldt(int func, void *ptr, unsigned long bytecount);   /* arch/x86_64/ldt.c */
 
 #define ARCH_SYSCALL_LEGACY \
 	case SYS_ARCH_PIPE:    *ret = sys_pipe2((int*)a[0], 0); break; \
@@ -34,6 +35,7 @@ long sys_iopl(unsigned int level);
 	case SYS_ARCH_ARCH_PRCTL: *ret = sys_arch_prctl((int)a[0], (uint64_t)a[1]); break; \
 	case SYS_ARCH_IOPL:       *ret = sys_iopl((unsigned int)a[0]); break; \
 	case SYS_ARCH_IOPERM:     *ret = sys_ioperm((unsigned long)a[0], (unsigned long)a[1], (int)a[2]); break; \
+	case SYS_ARCH_MODIFY_LDT: *ret = sys_modify_ldt((int)a[0], (void*)a[1], (unsigned long)a[2]); break; \
 	case SYS_ARCH_EPOLL_CREATE: *ret = (int)a[0] <= 0 ? -EINVAL : sys_epoll_create1(0); break; \
 	case SYS_ARCH_EPOLL_WAIT:   *ret = sys_epoll_pwait((int)a[0], (linux_epoll_event_t*)a[1], (int)a[2], (int)a[3], NULL, 0); break; \
 	case SYS_ARCH_GETPGRP:    *ret = sys_getpgrp(); break; \

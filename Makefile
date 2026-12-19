@@ -209,6 +209,7 @@ else ifeq ($(ARCH),x86_64)
         arch/x86_64/irq.c \
         arch/x86_64/gdt.c \
         arch/x86_64/ioperm.c \
+        arch/x86_64/ldt.c \
         arch/x86_64/idt.c \
         arch/x86_64/mmu.c \
         arch/x86_64/vm.c \

@@ -222,6 +222,7 @@ typedef struct {
 #define SYS_ARCH_ARCH_PRCTL        158
 #define SYS_ARCH_IOPL              172
 #define SYS_ARCH_IOPERM            173
+#define SYS_ARCH_MODIFY_LDT        154
 #define SYS_ARCH_SETRLIMIT         160
 #define SYS_ARCH_SYNC              162
 #define SYS_ARCH_MOUNT             165
