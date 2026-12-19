@@ -577,6 +577,7 @@ check "c-itimerreal"      "OK"                 "$(timeout 30 /bin/test_itimerrea
 check "c-execbusy"        "OK"                 "$(timeout 30 /bin/test_execbusy 2>&1 | tail -1)"
 check "c-domainname"      "OK"                 "$(timeout 30 /bin/test_domainname 2>&1 | tail -1)"
 check "c-modifyldt"       "OK"                 "$(timeout 30 /bin/test_modifyldt 2>&1 | tail -1)"
+check "c-movepages"       "OK"                 "$(timeout 30 /bin/test_movepages 2>&1 | tail -1)"
 check "c-execonly"        "OK"                 "$(timeout 30 /bin/test_execonly 2>&1 | tail -1)"
 check "c-cfrcheck-ext"     "OK"                 "$(timeout 30 /bin/test_cfrcheck /mnt 2>&1 | tail -1)"
 check "c-cfrcheck-shm"     "OK"                 "$(timeout 30 /bin/test_cfrcheck /dev/shm 2>&1 | tail -1)"

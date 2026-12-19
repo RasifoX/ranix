@@ -258,6 +258,8 @@ void mips_syscall_ret(arch_context_t *ctx, long v);
 #define SYS_ARCH_UTIMES                     4267
 #define SYS_ARCH_MBIND                      4268
 #define SYS_ARCH_GET_MEMPOLICY              4269
+#define SYS_ARCH_MOVE_PAGES                 4308
+#define SYS_ARCH_MIGRATE_PAGES              4287
 #define SYS_ARCH_SET_MEMPOLICY              4270
 #define SYS_ARCH_MQ_OPEN                    4271
 #define SYS_ARCH_MQ_UNLINK                  4272

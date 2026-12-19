@@ -508,6 +508,7 @@ static long sys_rt_tgsigqueueinfo(pid_t tgid, pid_t tid, int sig, const void *ui
 #include "sys/syscall_ptrace.c"
 #include "sys/syscall_ipc.c"
 #include "sys/syscall_mm.c"
+#include "sys/syscall_numa.c"   /* move_pages, migrate_pages */
 #include "sys/syscall_sig.c"
 #include "sys/syscall_compat.c"
 #include "sys/syscall_time32.c"
@@ -1114,9 +1115,6 @@ static int syscall_process(arch_context_t *ctx, long n, const long *a, long *ret
 #endif
 	case SYS_ARCH_MUNMAP:  *ret = sys_munmap((uint64_t)a[0], (size_t)a[1]); break;
 	case SYS_ARCH_MPROTECT: *ret = sys_mprotect((uint64_t)a[0], (size_t)a[1], (int)a[2]); break;
-	case SYS_ARCH_MBIND:         *ret = sys_mbind((int)a[2]); break;
-	case SYS_ARCH_SET_MEMPOLICY: *ret = sys_set_mempolicy((int)a[0]); break;
-	case SYS_ARCH_GET_MEMPOLICY: *ret = sys_get_mempolicy((int *)a[0], (unsigned long *)a[1], (unsigned long)a[2], (unsigned long)a[4]); break;
 	case SYS_ARCH_MADVISE: *ret = sys_madvise((uint64_t)a[0], (size_t)a[1], (int)a[2]); break;
 	case SYS_ARCH_MSYNC:   *ret = sys_msync((uint64_t)a[0], (size_t)a[1], (int)a[2]); break;
 	case SYS_ARCH_PRLIMIT64: *ret = sys_prlimit64((pid_t)a[0], (int)a[1], (void*)a[2], (void*)a[3]); break;
@@ -1486,7 +1484,8 @@ void syscall_handle(arch_context_t *ctx)
 	}
 	if (!sec_skip && !syscall_files(n, sargs, &ret) && !syscall_process(ctx, n, sargs, &ret) &&
 	    !syscall_time_net(n, sargs, &ret) && !syscall_events_ipc(n, sargs, &ret) &&
-	    !syscall_legacy(ctx, n, sargs, &ret) && !syscall_mountapi(n, sargs, &ret)) {
+	    !syscall_legacy(ctx, n, sargs, &ret) && !syscall_mountapi(n, sargs, &ret) &&
+	    !syscall_numa(n, sargs, &ret)) {
 		kprintf(KERN_WARN "syscall: unimplemented %ld (pid=%llu)\n",
 		        n, task_current()->pid);
 		ret = -ENOSYS;
