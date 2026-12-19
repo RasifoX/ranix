@@ -514,6 +514,7 @@ static long sys_rt_tgsigqueueinfo(pid_t tgid, pid_t tid, int sig, const void *ui
 #include "sys/syscall_futex_pi.c"
 #include "sys/syscall_futex2.c"   /* futex_wake, futex_wait, futex_requeue */
 #include "sys/syscall_lsm.c"      /* lsm_list_modules, lsm_get/set_self_attr */
+#include "sys/syscall_module.c"   /* init_module, finit_module, delete_module */
 #include "sys/syscall_timer.c"
 #include "sys/syscall_io.c"
 #include "sys/syscall_event.c"
@@ -1517,7 +1518,7 @@ void syscall_handle(arch_context_t *ctx)
 	    !syscall_time_net(n, sargs, &ret) && !syscall_events_ipc(n, sargs, &ret) &&
 	    !syscall_legacy(ctx, n, sargs, &ret) && !syscall_mountapi(n, sargs, &ret) &&
 	    !syscall_numa(n, sargs, &ret) && !syscall_futex2(n, sargs, &ret) &&
-	    !syscall_lsm(n, sargs, &ret)) {
+	    !syscall_lsm(n, sargs, &ret) && !syscall_module(n, sargs, &ret)) {
 		kprintf(KERN_WARN "syscall: unimplemented %ld (pid=%llu)\n",
 		        n, task_current()->pid);
 		ret = -ENOSYS;

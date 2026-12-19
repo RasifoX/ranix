@@ -169,9 +169,8 @@ static const int no_linux[] = { 134, 156, 174, 177, 178, 180, 181, 182, 183,
 static const int frozen[] = { 206, 207, 208, 209, 210, 300, 301, 323, 333,
 	425, 426, 427 };
 
-/* Not written yet: init_module, delete_module,
- * perf_event_open, finit_module and bpf */
-static const int todo[] = { 175, 176, 298, 313, 321 };
+/* Not written yet: perf_event_open and bpf */
+static const int todo[] = { 298, 321 };
 
 static int in(const int *set, size_t n, int nr)
 {

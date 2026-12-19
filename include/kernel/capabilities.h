@@ -22,6 +22,7 @@
 #define CAP_NET_RAW          13
 #define CAP_IPC_LOCK         14
 #define CAP_IPC_OWNER        15   /* SysV IPC objects past their permissions */
+#define CAP_SYS_MODULE       16
 #define CAP_SYS_RAWIO        17
 #define CAP_SYSLOG           34
 #define CAP_NET_ADMIN        12

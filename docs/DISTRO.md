@@ -23,6 +23,9 @@ in the tree shows the answer, it says unknown.
 
 There are no kernel modules: drivers are built in (`.config`). A distribution
 does not need `/lib/modules/VERSION`, `modprobe` finds nothing to load.
+The module calls answer as Linux does for a module it cannot load:
+`init_module` and `finit_module` say ENOEXEC ("Invalid module format"),
+`delete_module` ENOENT, and all three EPERM without CAP_SYS_MODULE.
 
 ## Boot with GRUB
 
