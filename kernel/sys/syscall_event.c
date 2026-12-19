@@ -908,10 +908,29 @@ static int inotify_close_vfs(vfs_file_t *file)
     return 0;
 }
 
+/* FIONREAD: the bytes a read would take now, every queued event with its
+ * padded name, as Linux's inotify_ioctl. Qt's file watcher (every KDE daemon)
+ * asks it each time poll says readable; ENOTTY sent it round again at once,
+ * and kactivitymanagerd, plasmashell and kwin spun a CPU each while idle
+ * (Casper, 12-15: 183,000 calls in 12 s). */
+static int inotify_ioctl_vfs(vfs_file_t *file, uint32_t cmd, uint64_t arg)
+{
+    if (cmd != 0x541B /* FIONREAD */) return -ENOTTY;
+    inotify_t *inst = (inotify_t *)file->inode->priv;
+    if (!inst) return -EBADF;
+    uint32_t n = 0;
+    uint64_t f = spin_lock_irq(&inst->lock);
+    for (inot_evt_t *e = inst->head; e; e = e->next) n += 16 + ((e->namelen + 3) & ~3u);
+    spin_unlock_irq(&inst->lock, f);
+    int v = (int)n;
+    return copy_to_user((void *)arg, &v, sizeof v) ? -EFAULT : 0;
+}
+
 static vfs_fops_t inotify_fops = {
     .anon_name = "inotify",
     .read  = inotify_read_vfs,
     .poll  = inotify_poll_vfs,
+    .ioctl = inotify_ioctl_vfs,
     .close = inotify_close_vfs,
 };
 
