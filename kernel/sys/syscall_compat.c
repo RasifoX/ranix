@@ -166,6 +166,64 @@ static long sys_mincore(uint64_t addr, size_t len, uint8_t *uvec)
 	return 0;
 }
 
+/* cachestat(2), as Linux 6.5: of the file's pages in [off, off + len) (len 0:
+ * to the end), how many are in memory and how many of those are dirty. A file
+ * with page_cached asks it (2: cached and dirty); a regular file without one
+ * lives in memory (tmpfs, ramfs), every page inside its size cached; anything
+ * else has no pages. Writes here are synchronous and evicted pages leave no
+ * record, so nr_writeback, nr_evicted and nr_recently_evicted are 0. flags is
+ * reserved (EINVAL), a hugetlbfs file EOPNOTSUPP, and as Linux 6.10 only a
+ * caller who could write the file (opened for writing, its owner, or write
+ * permission) may ask: EPERM, so a reader cannot watch another user's
+ * access pattern through the cache. */
+struct cachestat_range_u { uint64_t off, len; };
+struct cachestat_u { uint64_t nr_cache, nr_dirty, nr_writeback, nr_evicted, nr_recently_evicted; };
+
+static long cachestat_count(vfs_file_t *f, uint64_t first, uint64_t last, struct cachestat_u *cs)
+{
+	vfs_inode_t *in = f->inode;
+	if (!S_ISREG(in->mode) || !in->size) return 0;
+	uint64_t end = ((uint64_t)in->size - 1) / PAGE_SIZE;
+	if (last > end) last = end;
+	if (first > last) return 0;
+	if (!in->fops || !in->fops->page_cached) { cs->nr_cache = last - first + 1; return 0; }
+	for (uint64_t i = first; i <= last; i++) {
+		if (!((i - first + 1) & 1023) && task_has_actionable_signal()) return -EINTR;
+		int c = in->fops->page_cached(f, (off_t)(i * PAGE_SIZE));
+		if (c) cs->nr_cache++;
+		if (c == 2) cs->nr_dirty++;
+	}
+	return 0;
+}
+
+static int cachestat_allowed(vfs_file_t *f)
+{
+	vfs_inode_t *in = f->inode;
+	if ((f->flags & 3) != O_RDONLY || fs_owner_or_capable(in->uid, in->gid)) return 1;
+	fs_cred_t c;
+	fs_cred_task(task_current(), &c);
+	return fs_permission(&c, in->mode, in->uid, in->gid, FS_MAY_WRITE) == 0;
+}
+
+static long sys_cachestat(int fd, const struct cachestat_range_u *urange,
+                          struct cachestat_u *ucs, unsigned flags)
+{
+	struct cachestat_range_u r;
+	if (copy_from_user(&r, urange, sizeof r) != 0) return -EFAULT;
+	if (flags) return -EINVAL;
+	vfs_file_t *f = fd_file_get(fd);
+	if (!f) return -EBADF;
+	if (f->inode->fops && f->inode->fops->mmap_align > PAGE_SIZE) { fput(f); return -EOPNOTSUPP; }
+	if (!cachestat_allowed(f)) { fput(f); return -EPERM; }
+	uint64_t first = r.off / PAGE_SIZE;
+	uint64_t last = !r.len ? ~0ULL : r.len - 1 > ~0ULL - r.off ? ~0ULL : (r.off + r.len - 1) / PAGE_SIZE;
+	struct cachestat_u cs = { 0 };
+	long e = cachestat_count(f, first, last, &cs);
+	fput(f);
+	if (e) return e;
+	return copy_to_user(ucs, &cs, sizeof cs) != 0 ? -EFAULT : 0;
+}
+
 static vfs_file_t *fd_file(int fd)
 {
 	process_t *p = task_current();

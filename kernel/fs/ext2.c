@@ -3228,16 +3228,18 @@ static int ext2_page_cached(vfs_file_t *f, off_t off)
 	uint64_t last = first + PAGE_SIZE / fs->block_size;
 	uint64_t eof = (size + fs->block_size - 1) / fs->block_size;
 	if (last > eof) last = eof;
+	int dirty = 0;
 	for (uint64_t b = first; b < last && b <= 0xFFFFFFFFu; b++) {
 		uint64_t phys = inode_map_block(fs, &priv->raw, (uint32_t)b);
 		if (!phys) continue;   /* a hole */
 		uint64_t fl = spin_lock_irq(&fs->cache_lock);
 		bc_ent_t *e = bc_find(fs, phys);
 		int r = e && e->valid;
+		if (r && e->dirty) dirty = 1;
 		spin_unlock_irq(&fs->cache_lock, fl);
 		if (!r) return 0;
 	}
-	return 1;
+	return dirty ? 2 : 1;   /* 2: cachestat counts it dirty too */
 }
 
 /* fops->mkwrite: the blocks a shared copy's store will need, inside the size,

@@ -360,7 +360,8 @@ typedef struct {
      * shared_write: stores through the mapping must reach the file. */
     uint64_t (*mmap_page)(struct vfs_file *file, off_t off, int shared_write);
     /* Is the page of the file at off in memory now (mincore on a mapping that has
-     * not touched it)? Never reads; NULL: say no. */
+     * not touched it)? 1 yes, 2 yes and not written back yet (cachestat's
+     * nr_dirty), 0 no. Never reads; NULL: say no. */
     int (*page_cached)(struct vfs_file *file, off_t off);
     /* A store is about to land in [off, off + len) through a shared mapping
      * that holds a copy of the file (mm/filecopy.c): give the range, inside the

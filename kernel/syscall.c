@@ -1056,6 +1056,7 @@ static int syscall_files(long n, const long *a, long *ret)
 	case SYS_ARCH_READV:   *ret = sys_readv((int)a[0], (const iovec_t*)a[1], (int)a[2]); break;
 	case SYS_ARCH_WRITEV:  *ret = sys_writev((int)a[0], (const iovec_t*)a[1], (int)a[2]); break;
 	case SYS_ARCH_CLOSE:   *ret = sys_close((int)a[0]); break;
+	case SYS_ARCH_CACHESTAT: *ret = sys_cachestat((int)a[0], (const struct cachestat_range_u *)a[1], (struct cachestat_u *)a[2], (unsigned)a[3]); break;
 	case SYS_ARCH_QUOTACTL:    *ret = sys_quotactl((unsigned int)a[0], (const char*)a[1], (uint32_t)a[2], (void*)a[3]); break;
 	case SYS_ARCH_ACCT:        *ret = sys_acct((const char*)a[0]); break;
 	case SYS_ARCH_QUOTACTL_FD: *ret = sys_quotactl_fd((unsigned int)a[0], (unsigned int)a[1], (uint32_t)a[2], (void*)a[3]); break;
