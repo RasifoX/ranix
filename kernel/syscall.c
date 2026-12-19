@@ -7,6 +7,7 @@
 #include <kernel/pathbuf.h>
 #include <kernel/syscall.h>
 #include <kernel/psi.h>
+#include <kernel/rseq.h>
 #include <kernel/eventfd.h>
 #include <uapi/vdso.h>
 #include <kernel/vdso.h>
@@ -1177,7 +1178,7 @@ static int syscall_process(arch_context_t *ctx, long n, const long *a, long *ret
 	case SYS_ARCH_GETRANDOM:  *ret = sys_getrandom((void*)a[0], (size_t)a[1], (unsigned int)a[2]); break;
 	case SYS_ARCH_STATX:      *ret = sys_statx((int)a[0], (const char*)a[1], (int)a[2], (unsigned int)a[3], (linux_statx_t*)a[4]); break;
 	case SYS_ARCH_MEMBARRIER: *ret = sys_membarrier((int)a[0], (unsigned int)a[1]); break;
-	case SYS_ARCH_RSEQ:       *ret = -38; break;   /* ENOSYS: no rseq; glibc falls back */
+	case SYS_ARCH_RSEQ:       *ret = sys_rseq((void*)a[0], (uint32_t)a[1], (int)a[2], (uint32_t)a[3]); break;
 	case SYS_ARCH_SET_ROBUST_LIST: *ret = sys_set_robust_list((void*)a[0], (size_t)a[1]); break;
 	case SYS_ARCH_GET_ROBUST_LIST: *ret = sys_get_robust_list((pid_t)a[0], (void**)a[1], (size_t*)a[2]); break;
 	case SYS_ARCH_RT_SIGACTION: *ret = sys_rt_sigaction((int)a[0], (const sigaction_t*)a[1], (sigaction_t*)a[2], (size_t)a[3]); break;

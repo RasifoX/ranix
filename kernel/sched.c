@@ -7,6 +7,7 @@
 #include <kernel/rlimit.h>  /* rlimit_nice_ok: setpriority on a group (signal.c) */
 #include <kernel/board.h>
 #include <kernel/psi.h>
+#include <kernel/rseq.h>
 #include <kernel/proc.h>
 #include <kernel/nsproxy.h>
 #include <kernel/pid_namespace.h>
@@ -1360,6 +1361,9 @@ void schedule(void)
 		if (prev->preempted) prev->nivcsw++;
 		else if (prev->state == PROC_SLEEPING) prev->nvcsw++;
 	}
+	/* rseq: a task that leaves the CPU restarts its critical section and
+	 * learns its (maybe new) CPU on its way back to user mode */
+	if (next != prev) rseq_switch_out(prev);
 	next->state = PROC_RUNNING;
 	next->on_cpu = 1;
 	next->ticks_remaining = sched_slice(next);

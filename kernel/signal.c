@@ -5,6 +5,7 @@
 #include <kernel/sigframe.h>
 #include <asm/signal.h>
 #include <kernel/errno.h>
+#include <kernel/rseq.h>
 
 /* ── signal delivery ─────────────────────────────────────────────────────────
  * The kernel side of POSIX signals: posting a signal to a task (task_signal /
@@ -947,6 +948,8 @@ void signal_dispatch(arch_context_t *tf)
 {
 	signal_dispatch_one(tf);
 	process_t *p = task_current();
+	/* rseq: after a switch away (here too, if a stop slept above) */
+	if (p && CTX_FROM_USER(tf)) rseq_user_return(tf, p);
 	/* interrupted by a signal that ran no handler: nobody should see the EINTR */
 	if (p && p->sys_intr) {
 		p->sys_intr = 0;
@@ -1176,6 +1179,10 @@ static void signal_dispatch_one(arch_context_t *tf)
 	/* Node's SIGTERM handler resets stdio and re-raises: without the reset it runs
 	 * again for ever, and no SIGTERM ends the process */
 	if (sa->sa_flags & SA_RESETHAND) sa->sa_handler = NULL;
+
+	/* an interrupted rseq critical section restarts: the frame saves abort_ip.
+	 * Linux: a bad rseq area here ends the task with SIGSEGV. */
+	if (rseq_signal_deliver(tf, p)) sig_kill_badframe(p);
 
 	arch_sig_setup_frame(tf, p, sig, handler, sa, &si, old_mask);
 }

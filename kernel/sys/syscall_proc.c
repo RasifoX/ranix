@@ -2563,6 +2563,8 @@ static uint64_t exec_push_auxv(process_t *p, uint8_t *kbuf, uint64_t sp, const e
 	PUSH_AUX(31, at_execfn_addr);
 	PUSH_AUX(25, at_random_addr);
 	PUSH_AUX(23, secure_exec ? 1 : 0);   /* AT_SECURE */
+	PUSH_AUX(28, 32);  /* AT_RSEQ_ALIGN: struct rseq's alignment */
+	PUSH_AUX(27, 28);  /* AT_RSEQ_FEATURE_SIZE: the rseq fields the kernel fills */
 	PUSH_AUX(26, 0);   /* AT_HWCAP2 — no extra feature bits advertised */
 	PUSH_AUX(17, TIMER_HZ);
 	PUSH_AUX(16, ARCH_ELF_HWCAP);   /* AT_HWCAP */
@@ -2689,6 +2691,7 @@ static void exec_switch_vm(process_t *p, vm_space_t *new_vm, const elf_info_t *e
 	if (old_vm && (uint64_t)old_vm->rss_hiwater / 1024 > p->maxrss_kb)   /* ru_maxrss outlives exec */
 		p->maxrss_kb = (uint64_t)old_vm->rss_hiwater / 1024;
 	futex_exec(p);   /* locks it holds in the memory it leaves */
+	rseq_exec(p);    /* and its rseq area */
 	p->vm        = new_vm;
 	p->vm->brk   = ei->load_end;
 	p->vm->mmap_next = en->mmap_base;

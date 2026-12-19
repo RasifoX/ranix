@@ -11,6 +11,7 @@
 #include <kernel/kprintf.h>
 #include <kernel/mm/vm.h>
 #include <kernel/proc.h>
+#include <kernel/rseq.h>
 #include <kernel/extable.h>
 #include <kernel/ptrace.h>
 #include <kernel/syscall.h>
@@ -81,6 +82,9 @@ void exc_dispatch(arch_context_t *ctx)
 			if (ft0) { process_t *fc = task_current(); if (fc) { fc->ss_faults++; fc->ss_fault_ns += slowsys_ns() - ft0; } }
 			if (fr == 0) {
 				ptrace_apply_singlestep(ctx);
+				/* a fault that slept (disk, swap) switched the task out: an rseq
+				 * critical section it was in restarts, as Linux does */
+				if ((ctx->cs & 3) == 3) rseq_user_return(ctx, task_current());
 				return;
 			}
 		}

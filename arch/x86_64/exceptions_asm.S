@@ -322,6 +322,14 @@ syscall_entry:
 	movq %rax, %rsp
 	call sched_requeue_prev
 	call sched_free_dying_kstack
+	/* The task now current may have been preempted in user mode: its signals
+	 * and an rseq restart are handled on its frame, as the IRQ paths do. */
+	call sched_get_current_ctx
+	movq %rax, %rsp
+	movq %rsp, %rdi
+	call signal_dispatch
+	call sched_get_current_ctx
+	movq %rax, %rsp
 
 .syscall_ret:
 	restore_context

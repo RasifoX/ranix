@@ -133,11 +133,14 @@ long __vdso_time(long *tp)
 	return ts.tv_sec;
 }
 
+/* The CPU number is not in a place user mode can read (Linux puts it in
+ * TSC_AUX for rdpid), so ask the kernel: a constant 0 here made musl's
+ * sched_getcpu, and glibc's without rseq, say 0 on every CPU. */
 int __vdso_getcpu(unsigned *cpu, unsigned *node, void *unused)
 {
-	(void)unused;
-	if (cpu)  *cpu = 0;
-	if (node) *node = 0;
-	return 0;
+	long ret;
+	__asm__ volatile("syscall" : "=a"(ret) : "a"(309L), "D"(cpu), "S"(node), "d"(unused)
+	                 : "rcx", "r11", "memory");
+	return (int)ret;
 }
 #endif

@@ -330,6 +330,11 @@ typedef struct process {
 	struct futex_q *pi_waiters;           /* the waiters of the PI futexes it owns */
 	uint8_t         pi_exited;            /* past futex_exit_pi: owns no futex any more */
 	void           *robust_list;          /* set_robust_list head (user ptr); walked on exit for OWNER_DIED handoff */
+	void           *rseq;                 /* rseq(2) area of this thread (user ptr), NULL when none */
+	uint32_t        rseq_len;             /* its length and abort signature, as registered */
+	uint32_t        rseq_sig;
+	uint8_t         rseq_resume;          /* the area's cpu ids are to be written before user mode */
+	uint8_t         rseq_event;           /* switched out or signalled since: a critical section restarts */
 
 	/* full path of the running image, for /proc/<pid>/exe */
 	char            exe_path[PROC_NAME_MAX];

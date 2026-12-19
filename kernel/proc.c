@@ -811,6 +811,7 @@ static pid_t do_fork(uint64_t clone_flags, uint64_t newsp, struct asess *enter, 
 	if (!child->sighand) goto fail_early;
 	child->sig_mask = parent->sig_mask;
 	child->altstack = parent->altstack;   /* fork keeps it; a thread starts without one */
+	rseq_fork(child, parent, clone_flags);   /* so does the rseq area; a thread registers its own */
 
 	child->kstack = kstack_alloc();
 	if (!child->kstack) goto fail_early;
