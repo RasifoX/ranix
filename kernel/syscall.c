@@ -1123,6 +1123,9 @@ static int syscall_process(arch_context_t *ctx, long n, const long *a, long *ret
 	case SYS_ARCH_EXIT_GROUP:  *ret = sys_exit_group((int)a[0]); break;
 	case SYS_ARCH_REBOOT:      *ret = sys_reboot((int)a[0], (int)a[1], (int)a[2], (void*)a[3]); break;
 	case SYS_ARCH_KEXEC_LOAD:  *ret = sys_kexec_load((unsigned long)a[0], (unsigned long)a[1], (const void*)a[2], (unsigned long)a[3]); break;
+#ifdef SYS_ARCH_KEXEC_FILE_LOAD   /* Linux gives mips none */
+	case SYS_ARCH_KEXEC_FILE_LOAD: *ret = sys_kexec_file_load((int)a[0], (int)a[1], (unsigned long)a[2], (const char*)a[3], (unsigned long)a[4]); break;
+#endif
 	case SYS_ARCH_SYSLOG:      *ret = sys_syslog((int)a[0], (char*)a[1], (int)a[2]); break;
 	case SYS_ARCH_UTIMENSAT:   *ret = sys_utimensat((int)a[0], (const char*)a[1], (const void*)a[2], (int)a[3]); break;
 	case SYS_ARCH_GETPID:      *ret = sys_getpid(); break;

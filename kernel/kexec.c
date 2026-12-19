@@ -8,7 +8,7 @@
  * kexec_segment: buf, bufsz, mem, memsz) into pages of its own, zero past
  * bufsz. None of those pages lies inside any segment's destination, so the
  * arch can copy them into place in any order once this kernel is gone. nr 0
- * unloads. Root (CAP_SYS_BOOT) only; flags other than 0 are refused.
+ * unloads. Root (CAP_SYS_BOOT) only.
  *
  * reboot(LINUX_REBOOT_CMD_KEXEC) syncs the filesystems as a reboot does, runs
  * the quiesce hooks (DMA stopped) with IRQs off and hands the image to
@@ -25,6 +25,7 @@
 #include <kernel/mm/heap.h>
 #include <kernel/mm/mmu.h>
 #include <kernel/lib/string.h>
+#include <kernel/vfs.h>
 
 typedef struct {                 /* Linux's struct kexec_segment, native widths */
 	const void *buf;
@@ -120,11 +121,36 @@ static long load_segment(kexec_seg_t *s, const kexec_user_seg_t *u, const kexec_
 	return 0;
 }
 
+/* kexec_load's flags, as Linux's: the low bits ON_CRASH, PRESERVE_CONTEXT,
+ * UPDATE_ELFCOREHDR and CRASH_HOTPLUG_SUPPORT; the high 16 the image's arch,
+ * either 0 (the running one) or this kernel's own ELF machine number, which
+ * kexec-tools always passes. */
+#define KEXEC_ON_CRASH   0x1UL
+#define KEXEC_FLAGS      0xfUL
+#define KEXEC_ARCH_MASK  0xffff0000UL
+#if defined(__x86_64__)
+#define KEXEC_ARCH_SELF  (62UL << 16)    /* EM_X86_64 */
+#elif defined(__aarch64__)
+#define KEXEC_ARCH_SELF  (183UL << 16)   /* EM_AARCH64 */
+#elif defined(__mips__) && defined(__MIPSEL__)
+#define KEXEC_ARCH_SELF  (10UL << 16)    /* Linux's KEXEC_ARCH_MIPS_LE */
+#else
+#define KEXEC_ARCH_SELF  (8UL << 16)     /* EM_MIPS */
+#endif
+
 long sys_kexec_load(unsigned long entry, unsigned long nr, const void *segs, unsigned long flags)
 {
 	if (!capable_task(task_current(), CAP_SYS_BOOT)) return -EPERM;
-	if (flags) return -EINVAL;               /* KEXEC_ARCH_DEFAULT only; no crash kernels */
+	if ((flags & ~KEXEC_ARCH_MASK) & ~KEXEC_FLAGS) return -EINVAL;
 	if (nr > KEXEC_MAX_SEGMENTS) return -EINVAL;
+	unsigned long arch = flags & KEXEC_ARCH_MASK;
+	if (arch && arch != KEXEC_ARCH_SELF) return -EINVAL;
+	/* A crash kernel needs memory set aside at boot (Linux's crashkernel=),
+	 * which Ranix does not reserve: unloading the crash image is a
+	 * no-op, and an entry point cannot lie inside the empty region, which
+	 * Linux answers with EADDRNOTAVAIL. PRESERVE_CONTEXT is taken and has no
+	 * effect, as on a Linux built without KEXEC_JUMP. */
+	if (flags & KEXEC_ON_CRASH) return nr ? -EADDRNOTAVAIL : 0;
 	kexec_user_seg_t u[KEXEC_MAX_SEGMENTS];
 	if (nr && copy_from_user(u, segs, nr * sizeof(u[0]))) return -EFAULT;
 	long r = check_segments(u, nr);
@@ -159,4 +185,43 @@ long kexec_execute(void)
 	irq_disable();
 	for (int i = 0; i < g_nquiesce; i++) g_quiesce[i]();
 	arch_kexec_jump(&g_img);
+}
+
+/* kexec_file_load(kernel_fd, initrd_fd, cmdline_len, cmdline, flags): the
+ * kernel reads and lays out the image itself. As Linux: CAP_SYS_BOOT, else
+ * EPERM; flags past UNLOAD, ON_CRASH, NO_INITRAMFS and DEBUG are EINVAL;
+ * UNLOAD drops the loaded image (the crash one is never there). Else the
+ * kernel file must be open for reading (EBADF), a regular file (EINVAL) that
+ * nothing has open for writing (ETXTBSY) with something in it (EINVAL), as
+ * Linux's kernel_read_file asks. Then Linux asks
+ * each image loader of the arch whether it knows the file and, when none
+ * does, answers ENOEXEC; Ranix has no loader of that kind (kexec-tools lays
+ * images out itself and comes through kexec_load), so that is its answer
+ * for every image. */
+#define KEXEC_FILE_UNLOAD   0x1UL
+#define KEXEC_FILE_ON_CRASH 0x2UL
+#define KEXEC_FILE_FLAGS    0xfUL
+long sys_kexec_file_load(int kernel_fd, int initrd_fd, unsigned long cmdline_len,
+                         const char *cmdline, unsigned long flags)
+{
+	(void)initrd_fd; (void)cmdline_len; (void)cmdline;
+	if (!capable_task(task_current(), CAP_SYS_BOOT)) return -EPERM;
+	if (flags & ~KEXEC_FILE_FLAGS) return -EINVAL;
+	if (flags & KEXEC_FILE_UNLOAD) {
+		if (flags & KEXEC_FILE_ON_CRASH) return 0;
+		mutex_lock(&g_lock);
+		image_free(&g_img);
+		g_loaded = 0;
+		mutex_unlock(&g_lock);
+		return 0;
+	}
+	vfs_file_t *f = fget(task_current()->fds, kernel_fd);
+	if (!f) return -EBADF;
+	long r = -ENOEXEC;
+	if ((f->flags & 3) == O_WRONLY) r = -EBADF;
+	else if (!S_ISREG(f->inode->mode)) r = -EINVAL;
+	else if (__atomic_load_n(&f->inode->write_refs, __ATOMIC_ACQUIRE)) r = -ETXTBSY;
+	else if (f->inode->size == 0) r = -EINVAL;
+	fput(f);
+	return r;
 }

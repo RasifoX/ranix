@@ -26,6 +26,8 @@ typedef struct {
 } kexec_image_t;
 
 long sys_kexec_load(unsigned long entry, unsigned long nr, const void *segs, unsigned long flags);
+long sys_kexec_file_load(int kernel_fd, int initrd_fd, unsigned long cmdline_len,
+                         const char *cmdline, unsigned long flags);
 int  kexec_loaded(void);
 /* reboot(KEXEC): -EINVAL with nothing loaded, -ENOSYS where the arch cannot */
 long kexec_execute(void);

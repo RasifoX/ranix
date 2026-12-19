@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 RasifoX
 // SPDX-License-Identifier: EUPL-1.2
-/* kexec_load(2) as Linux defines it: root only; flags 0; segments page
- * aligned, not overlapping, bufsz <= memsz; a good image loads and nr 0
+/* kexec_load(2) as Linux defines it: root only; segments page
+ * aligned, not overlapping, bufsz <= memsz, no unknown flag (test_kexecfile
+ * has the rest); a good image loads and nr 0
  * unloads it. reboot(LINUX_REBOOT_CMD_KEXEC) with nothing loaded is EINVAL;
  * with an image where the arch cannot start kernels it is ENOSYS, and the
  * machine keeps running (nothing shut first). Ranix had no kexec_load: ENOSYS
@@ -45,7 +46,7 @@ int main(void)
 		{ data, 8192, (void *)0x200000, 8192 },
 	};
 	CHECK("reboot(KEXEC) with nothing loaded", kreboot(), -EINVAL);
-	CHECK("flags other than 0", kload(0x100000, 1, good, 1), -EINVAL);
+	CHECK("an unknown flag", kload(0x100000, 1, good, 0x10), -EINVAL);
 	CHECK("too many segments", kload(0x100000, 17, good, 0), -EINVAL);
 	struct seg odd = { data, 10, (void *)0x100800, 4096 };
 	CHECK("unaligned destination", kload(0x100000, 1, &odd, 0), -EINVAL);
