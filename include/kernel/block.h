@@ -13,6 +13,7 @@
 
 typedef struct block_device {
     char     name[32];
+    char     alias[16];   /* the name Ranix gave it before Linux's (sata0, ata1, usb0, sata0p2): root= still finds it */
     uint64_t size_blocks;
 
     int (*read)(struct block_device *dev, uint64_t block, void *buf, uint64_t count);
@@ -119,6 +120,9 @@ void sysfs_block_uevent(block_device_t *b, const char *action);
 block_device_t *block_device_find(const char *name);
 /* Linux's name for dev ("vda1", "sda", "nvme0n1p2"), as root= and fstab say it */
 void block_linux_name(const block_device_t *dev, char *out, size_t cap);
+/* The next SCSI-family disk name, as Linux's sd driver gives them in probe
+ * order to SATA, PATA and USB disks alike: "sda", "sdb", ..., "sdaa". */
+void block_sd_name(char *out, size_t cap);
 /* The root device takes writes (kernel/rootfs.c; root= named it) */
 void block_root_writable(block_device_t *dev);
 block_device_t *block_device_find_part(const char *label);   /* by GPT label */

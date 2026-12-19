@@ -82,6 +82,7 @@ int rootspec_disk_class(const char *r)
 {
 	if (prefix(r, "vblk")) return RS_CLASS_VD;
 	if (prefix(r, "sata") || prefix(r, "ata") || prefix(r, "usb")) return RS_CLASS_SD;
+	if (r[0] == 's' && r[1] == 'd' && r[2] >= 'a' && r[2] <= 'z') return RS_CLASS_SD;   /* Linux's own */
 	if (prefix(r, "nvme")) return RS_CLASS_NVME;
 	if (r[0] == 's' && r[1] == 'd' && r[2] >= '0' && r[2] <= '9') return RS_CLASS_MMC;
 	return RS_CLASS_OTHER;
@@ -113,13 +114,23 @@ static void put_letters(char *out, size_t cap, size_t *n, int index)
 	put(out, cap, n, t + i);
 }
 
+void rootspec_sd_letters(int index, char *out, size_t cap)
+{
+	size_t n = 0;
+	if (cap) out[0] = '\0';
+	put(out, cap, &n, "sd");
+	put_letters(out, cap, &n, index);
+}
+
 void rootspec_linux_disk(const char *r, int index, char *out, size_t cap)
 {
 	size_t n = 0;
 	if (cap) out[0] = '\0';
 	switch (rootspec_disk_class(r)) {
 	case RS_CLASS_VD: put(out, cap, &n, "vd"); put_letters(out, cap, &n, index); break;
-	case RS_CLASS_SD: put(out, cap, &n, "sd"); put_letters(out, cap, &n, index); break;
+	case RS_CLASS_SD:
+		if (r[0] == 's' && r[1] == 'd') { put(out, cap, &n, r); break; }   /* named so already */
+		put(out, cap, &n, "sd"); put_letters(out, cap, &n, index); break;
 	case RS_CLASS_MMC: put(out, cap, &n, "mmcblk"); put(out, cap, &n, r + 2); break;
 	default: put(out, cap, &n, r); break;   /* nvme0n1, zram0, loop0 are Linux's names already */
 	}

@@ -102,13 +102,13 @@ int main(void)
 		const char *need[][2] = { { "smart", "1" }, { "smart_read", "1" }, { "smart_health", "ok" },
 		                          { "errors", "0" }, { "timeouts", "0" }, { "retries", "0" } };
 		for (unsigned i = 0; i < sizeof need / sizeof need[0]; i++) {
-			if (!get("disk", "sata0", need[i][0], v, sizeof v) || strcmp(v, need[i][1])) {
+			if (!get("disk", "sda", need[i][0], v, sizeof v) || strcmp(v, need[i][1])) {
 				printf("hwdiag-fail pass%d disk %s=%s\n", pass, need[i][0],
-				       get("disk", "sata0", need[i][0], v, sizeof v) ? v : "(none)");
+				       get("disk", "sda", need[i][0], v, sizeof v) ? v : "(none)");
 				return 0;
 			}
 		}
-		if (!get("disk", "sata0", "power_on_h", v, sizeof v)) { printf("hwdiag-fail smart attrs\n"); return 0; }
+		if (!get("disk", "sda", "power_on_h", v, sizeof v)) { printf("hwdiag-fail smart attrs\n"); return 0; }
 		if (!get("usb", "xhci0", "connected", v, sizeof v) || atoi(v) < 1) {
 			printf("hwdiag-fail usb connected\n"); return 0;
 		}

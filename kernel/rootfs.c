@@ -78,6 +78,7 @@ static int root_matches(block_device_t *bd, const rootspec_t *rs)
 	switch (rs->kind) {
 	case ROOTSPEC_NAME:
 		if (!strcmp(bd->name, rs->value)) return 1;
+		if (bd->alias[0] && !strcmp(bd->alias, rs->value)) return 1;   /* root=/dev/sata0p2 of an older entry */
 		block_linux_name(bd, ln, sizeof ln);
 		return !strcmp(ln, rs->value);
 	case ROOTSPEC_DEVNO:

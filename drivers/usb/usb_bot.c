@@ -298,10 +298,11 @@ int usb_bot_attach(usb_bot_t *b)
 		if (bd->ro) kprintf(KERN_INFO "block: %s read-only until allowed\n", bd->name);
 	} else {
 		int n = 0;
-		bd->name[n++] = 'u'; bd->name[n++] = 's'; bd->name[n++] = 'b';
-		if (nr >= 10) bd->name[n++] = (char)('0' + nr / 10);
-		bd->name[n++] = (char)('0' + nr % 10);
-		bd->name[n] = '\0';
+		block_sd_name(bd->name, sizeof bd->name);   /* usb-storage disks are sd* on Linux */
+		bd->alias[n++] = 'u'; bd->alias[n++] = 's'; bd->alias[n++] = 'b';
+		if (nr >= 10) bd->alias[n++] = (char)('0' + nr / 10);
+		bd->alias[n++] = (char)('0' + nr % 10);
+		bd->alias[n] = '\0';
 		bd->read  = bot_read;
 		bd->write = bot_write;
 		bd->priv  = k;

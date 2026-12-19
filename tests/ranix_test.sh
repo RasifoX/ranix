@@ -257,7 +257,7 @@ psi_cpu() {
 	[ -n "$a" ] && [ "$b" -gt "$a" ] && [ "$avg" != "0.00" ] && echo ok || echo "$a -> $b avg10=$avg"
 }
 psi_io() {
-	d=/dev/vda; [ -b $d ] || d=/dev/sata0; [ -b $d ] || { echo ok; return; }
+	d=/dev/vda; [ -b $d ] || d=/dev/sda; [ -b $d ] || { echo ok; return; }
 	a=$(psi_total io some); dd if=$d of=/dev/null bs=64k count=256 2>/dev/null; b=$(psi_total io some)
 	[ -n "$a" ] && [ "$b" -gt "$a" ] && echo ok || echo "$a -> $b"
 }
@@ -854,19 +854,22 @@ else
 fi
 check "c-persist"    "ok"           "$([ -f /mnt/persist_marker ] && echo ok)"
 # devtmpfs: the disk shows up as a byte-addressable /dev block node
-check "devtmpfs-blknode" "b"        "$([ -b /dev/sata0 ] || [ -b /dev/vda ] && echo b)"
-check "devtmpfs-blkread" "EFI PART" "$(dd if=/dev/sata0 bs=1 skip=512 count=8 2>/dev/null || dd if=/dev/vda bs=1 skip=512 count=8 2>/dev/null)"
+check "devtmpfs-blknode" "b"        "$([ -b /dev/sda ] || [ -b /dev/vda ] && echo b)"
+check "devtmpfs-blkread" "EFI PART" "$(dd if=/dev/sda bs=1 skip=512 count=8 2>/dev/null || dd if=/dev/vda bs=1 skip=512 count=8 2>/dev/null)"
+check "c-sdname"         "OK"       "$(timeout 10 /bin/test_sdname 2>&1 | tail -1)"
 check "devperm-eacces"  "OK"        "$(timeout 8 /bin/test_devperm 2>/dev/null)"
 fi
-# USB mass-storage over xHCI: usb0 enumerates and its sectors read/write over
+# USB mass-storage over xHCI: its disk (an sd* like SATA's) enumerates and its sectors read/write over
 # the bulk-only SCSI READ(10)/WRITE(10) path (x86_64 test target, qemu-xhci).
-if [ -b /dev/usb0 ]; then
-check "usb-blknode"  "b"            "$([ -b /dev/usb0 ] && echo b)"
+# the USB disk is the sd* that holds its marker: SATA and USB share the sd letters, in probe order
+USBD=$(for d in /dev/sd?; do dd if=$d bs=512 skip=2 count=1 2>/dev/null | grep -q RANIX-USB-DISK-OK && echo $d; done | head -1)
+if [ -n "$USBD" ]; then
+check "usb-blknode"  "b"            "$([ -b $USBD ] && echo b)"
 # marker seeded at sector 2 reads back over the bulk-only READ(10) path
-check "usb-read"     "RANIX-USB-DISK-OK" "$(dd if=/dev/usb0 bs=512 skip=2 count=1 2>/dev/null | dd bs=1 count=17 2>/dev/null)"
+check "usb-read"     "RANIX-USB-DISK-OK" "$(dd if=$USBD bs=512 skip=2 count=1 2>/dev/null | dd bs=1 count=17 2>/dev/null)"
 # write a sector and read it back: round-trips WRITE(10)+READ(10) on the device
-printf RANIXUSBWRITE | dd of=/dev/usb0 bs=512 seek=4000 count=1 2>/dev/null
-check "usb-write"    "RANIXUSBWRITE" "$(dd if=/dev/usb0 bs=512 skip=4000 count=1 2>/dev/null | dd bs=1 count=13 2>/dev/null)"
+printf RANIXUSBWRITE | dd of=$USBD bs=512 seek=4000 count=1 2>/dev/null
+check "usb-write"    "RANIXUSBWRITE" "$(dd if=$USBD bs=512 skip=4000 count=1 2>/dev/null | dd bs=1 count=13 2>/dev/null)"
 fi
 # USB serial: QEMU's usb-serial (FTDI) on the xHCI bus is /dev/ttyUSB0, 0660 root:dialout;
 # its far end is a FIFO that loops every byte back (x86_64 test target, make test).

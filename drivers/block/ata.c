@@ -243,8 +243,9 @@ static void probe_drive(ata_channel_t *c, int slave)
 	char model[41];
 	ata_string(&id[27], 20, model, sizeof model);
 	ata_string(&id[10], 10, d->dev.serial, sizeof d->dev.serial);
-	d->dev.name[0] = 'a'; d->dev.name[1] = 't'; d->dev.name[2] = 'a';
-	d->dev.name[3] = (char)('0' + ndisks); d->dev.name[4] = 0;
+	block_sd_name(d->dev.name, sizeof d->dev.name);   /* libata names PATA disks sd* too */
+	d->dev.alias[0] = 'a'; d->dev.alias[1] = 't'; d->dev.alias[2] = 'a';
+	d->dev.alias[3] = (char)('0' + ndisks); d->dev.alias[4] = 0;
 	d->dev.size_blocks = sectors;
 	d->dev.read = ata_read;
 	d->dev.write = ata_write;

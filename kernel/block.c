@@ -531,10 +531,10 @@ block_device_t *block_partition_add(block_device_t *parent, uint64_t start_lba,
                                     uint64_t nr_sectors, int idx,
                                     const block_part_info_t *info)
 {
-    /* Ranix's disks (sata0, nvme0...) count partitions from 0 after a 'p':
-     * sata0p0. A disk with a Linux name not ending in a digit (vda) takes
-     * Linux's partition names, from 1 with no 'p' (vda1), which udev's
-     * persistent-storage rules and fstabs expect. */
+    /* A disk named as Linux names it and not ending in a digit (sda, vda)
+     * takes Linux's partition names, from 1 with no 'p' (sda1), which udev's
+     * persistent-storage rules and fstabs expect. One ending in a digit
+     * (nvme0n1, zram0) counts from 0 after a 'p', as Ranix always has. */
     char nm[32];
     int n = 0;
     while (parent->name[n] && n < 28) { nm[n] = parent->name[n]; n++; }
@@ -584,13 +584,21 @@ block_device_t *block_partition_add(block_device_t *parent, uint64_t start_lba,
 
     memset(pd, 0, sizeof(*pd));
     memcpy(pd->name, nm, sizeof(nm));
+    if (parent->alias[0]) {   /* sata0p0: the old name, counted from 0 */
+        int a = 0;
+        while (parent->alias[a] && a < 10) { pd->alias[a] = parent->alias[a]; a++; }
+        pd->alias[a++] = 'p';
+        if (idx >= 10) pd->alias[a++] = (char)('0' + idx / 10 % 10);
+        pd->alias[a++] = (char)('0' + idx % 10);
+        pd->alias[a] = '\0';
+    }
 
     pd->size_blocks = nr_sectors;
     pd->read        = part_read;
     pd->write       = part_write;
     pd->priv        = pp;
     pd->parent      = parent;
-    pd->part_no     = idx + 1;            /* sata0p0 is the disk's first */
+    pd->part_no     = idx + 1;            /* sda1 is the disk's first */
     pd->part_start  = start_lba;
     pd->lba_size    = parent->lba_size;
     memcpy(pd->gpt_disk, parent->gpt_disk, sizeof(pd->gpt_disk));
@@ -674,6 +682,16 @@ block_device_t *block_device_get(int index)
 {
     if (index < 0 || index >= dev_cnt) return NULL;
     return devices[index];
+}
+
+static int sd_next;   /* under block_lock: names are never given twice, a USB slot keeps its own */
+
+void block_sd_name(char *out, size_t cap)
+{
+    uint64_t f = spin_lock_irq(&block_lock);
+    int i = sd_next++;
+    spin_unlock_irq(&block_lock, f);
+    rootspec_sd_letters(i, out, cap);
 }
 
 /* Linux's name for dev: "vda", "sdb2", "nvme0n1p1", "mmcblk0p2". A whole disk

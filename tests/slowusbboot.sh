@@ -22,7 +22,7 @@ cp -a build/initramfs "$B/root"
 cat > "$B/root/etc/rcinit.sh" <<'RC'
 #!/bin/sh
 mkdir -p /mnt3
-mount -t ext2 /dev/usb0 /mnt3 && echo MOUNTED
+mount -t ext2 $(for d in /dev/sd?; do dd if=$d bs=512 skip=2 count=1 2>/dev/null | grep -q RANIX-USB-DISK-OK && echo $d; done | head -1) /mnt3 && echo MOUNTED
 for i in 1 2; do LOCKFAIR_STRICT=1 /bin/test_lockfair /mnt3 2>&1 | tail -2 | tr '\n' ' ' | sed "s/^/LOCKFAIR$i /"; echo; done
 /bin/test_fsyncscope /mnt3 2>&1 | tail -1 | sed "s/^/FSYNCSCOPE /"
 dmesg | grep -a "softlockup\|mutex: .*waited" | head -3

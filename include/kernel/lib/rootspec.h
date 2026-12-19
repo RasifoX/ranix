@@ -40,6 +40,8 @@ int  rootspec_disk_class(const char *ranix_name);
 /* Linux's name of a whole disk: index is its place among the disks of its
  * class, in the order they were found ("sata0" first of class SD -> "sda") */
 void rootspec_linux_disk(const char *ranix_name, int index, char *out, size_t cap);
+/* "sd" and the letters of index: 0 "sda", 25 "sdz", 26 "sdaa" */
+void rootspec_sd_letters(int index, char *out, size_t cap);
 /* Linux's name of partition part_no (from 1) of disk ("vda" 1 -> "vda1",
  * "nvme0n1" 2 -> "nvme0n1p2") */
 void rootspec_linux_part(const char *disk, int part_no, char *out, size_t cap);

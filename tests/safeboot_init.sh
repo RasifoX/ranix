@@ -7,7 +7,7 @@ mount -t proc proc /proc 2>/dev/null
 mount -t sysfs sysfs /sys 2>/dev/null
 sleep 2
 echo "SAFEBOOT:CMDLINE $(cat /proc/cmdline)"
-/bin/test_safemode /dev/sata0
-/bin/test_safemode /dev/sata0p0 | tail -1
+/bin/test_safemode /dev/sda
+/bin/test_safemode /dev/sda1 | tail -1
 sync
 poweroff -f 2>/dev/null || halt -f 2>/dev/null

@@ -328,7 +328,8 @@ void ahci_init(void)
 		g_ahci.smart_ok = (id[82] & 1) && (id[85] & 1) && id[82] != 0xFFFF;
 	}
 
-	memcpy(g_dev.name, "sata0", 6);
+	block_sd_name(g_dev.name, sizeof g_dev.name);   /* sda: udev's disk rules match sd* only */
+	memcpy(g_dev.alias, "sata0", 6);
 	g_dev.size_blocks = sectors;
 	g_dev.flush = ahci_flush;
 	g_dev.read  = ahci_read;
@@ -336,6 +337,6 @@ void ahci_init(void)
 	g_dev.priv  = &g_ahci;
 	block_device_register(&g_dev);
 	hwdiag_register(ahci_diag);
-	kprintf(KERN_INFO "ahci: sata0 port %d, %lu MB\n", port, (unsigned long)(sectors / 2048));
+	kprintf(KERN_INFO "ahci: %s port %d, %lu MB\n", g_dev.name, port, (unsigned long)(sectors / 2048));
 #endif
 }
