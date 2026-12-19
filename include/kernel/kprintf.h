@@ -43,7 +43,7 @@ void   kprintf_set_fb(void);
 void   kprintf_flush(void);
 size_t kprintf_read_log(char *dst, size_t max);
 size_t kprintf_log_len(void);
-long   kprintf_read_line(uint64_t *pos, char *dst, size_t max);   /* /dev/kmsg */
+long   kprintf_read_line(uint64_t *pos, char *dst, size_t max, uint64_t *seq);   /* /dev/kmsg; seq: the line's record number */
 int    kprintf_line_ready(uint64_t pos);   /* /dev/kmsg poll: 1 a line, 2 overrun, 0 none */
 
 /* /proc/sys/kernel/dmesg_restrict (procfs.c): when set, only a privileged task

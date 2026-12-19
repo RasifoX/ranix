@@ -265,7 +265,8 @@ static ssize_t kmsg_read(vfs_file_t *f, void *buf, size_t len)
 	}
 	char text[KMSG_TEXT_MAX];
 	uint64_t pos = (uint64_t)f->pos;
-	long ll = kprintf_read_line(&pos, text, sizeof(text));
+	uint64_t seq = 0;
+	long ll = kprintf_read_line(&pos, text, sizeof(text), &seq);
 	if (ll == -EAGAIN) return (f->flags & O_NONBLOCK) ? -EAGAIN : 0;
 	if (ll < 0) { f->pos = (off_t)pos; return ll; }   /* EPIPE: moved on */
 	const char *l = text;
@@ -288,7 +289,7 @@ static ssize_t kmsg_read(vfs_file_t *f, void *buf, size_t len)
 	head[h++] = '6'; head[h++] = ',';
 	char dig[24];
 	int nd;
-	uint64_t vals[2] = {pos, us};   /* seq: where the record ends, rising */
+	uint64_t vals[2] = {seq, us};   /* the record number, one more each line */
 	for (int k = 0; k < 2; k++) {
 		uint64_t v = vals[k];
 		nd = 0;
@@ -309,10 +310,18 @@ static ssize_t kmsg_read(vfs_file_t *f, void *buf, size_t len)
 /* "<N>" at the start of a write is its level, as on Linux: 0-3 an error,
  * 4 a warning, 5-6 info, 7 debug. The console level and the boot screen
  * treat the line like the kernel's own (an error shows on the screen). */
-static int kmsg_level(const char *kb, size_t n)
+/* "<N>" with up to 3 digits, facility * 8 + level as syslog writes it
+ * ("<38>": auth, info, what glibc's syslog sends here when /dev/log fails);
+ * *plen gets the prefix's length. -1: no prefix. */
+static int kmsg_level(const char *kb, size_t n, size_t *plen)
 {
-	if (n < 3 || kb[0] != '<' || kb[1] < '0' || kb[1] > '7' || kb[2] != '>') return -1;
-	int l = kb[1] - '0';
+	if (n < 3 || kb[0] != '<') return -1;
+	size_t i = 1;
+	int v = 0;
+	while (i < n && i < 4 && kb[i] >= '0' && kb[i] <= '9') v = v * 10 + (kb[i++] - '0');
+	if (i == 1 || i >= n || kb[i] != '>' || v > 191) return -1;
+	*plen = i + 1;
+	int l = v & 7;
 	return l <= 3 ? KLOG_ERR : l == 4 ? KLOG_WARN : l <= 6 ? KLOG_INFO : KLOG_DEBUG;
 }
 
@@ -334,9 +343,10 @@ static ssize_t kmsg_write(vfs_file_t *f, const void *buf, size_t len)
 		size_t n = len - done < sizeof(kb) ? len - done : sizeof(kb);
 		if (copy_fop_from_user(kb, (const uint8_t *)buf + done, n) != 0) break;
 		for (size_t i = 0; i < n; i++) {
-			int lv = bol ? kmsg_level(kb + i, n - i) : -1;
+			size_t pl = 0;
+			int lv = bol ? kmsg_level(kb + i, n - i, &pl) : -1;
 			if (lv > 0) {
-				i += 3;
+				i += pl;
 				/* opens the line at its level; a bare prefix is an empty line */
 				last = i < n ? kb[i] : '\n';
 				/* each format a literal: the compiler checks every one (-Wformat=2) */

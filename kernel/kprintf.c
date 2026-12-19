@@ -62,6 +62,25 @@ static char   log_buf[LOG_BUF_SIZE];
 static size_t log_head = 0;
 static size_t log_len  = 0;
 static uint64_t log_total = 0;   /* bytes ever logged: /dev/kmsg positions count these */
+/* The record number /dev/kmsg gives a line is its count since boot, as Linux's
+ * sequence number: journald reads a jump as lost records. Lines are found by
+ * the byte position of their '\n' in a ring of the newest LINE_RING of them. */
+#define LINE_RING 16384
+static uint64_t line_end_pos[LINE_RING];
+static uint64_t log_lines = 0;   /* '\n's ever logged */
+
+/* the record number of the line whose '\n' is at end (kprintf_lock held) */
+static uint64_t line_seq(uint64_t end)
+{
+    uint64_t lo = log_lines > LINE_RING ? log_lines - LINE_RING : 0, hi = log_lines;
+    while (lo < hi) {
+        uint64_t mid = lo + (hi - lo) / 2;
+        uint64_t v = line_end_pos[mid % LINE_RING];
+        if (v == end) return mid;
+        if (v < end) lo = mid + 1; else hi = mid;
+    }
+    return lo;   /* older than the index holds: the oldest it has */
+}
 
 /* The newest max bytes of the log, as syslog(2) READ_ALL gives them: a reader
  * with a small buffer wants what just happened, not the boot banner. */
@@ -88,7 +107,7 @@ size_t kprintf_log_len(void) { return log_len; }
  * or -EPIPE when the ring has overwritten *pos: *pos then moves to the oldest
  * whole line, so the next read goes on from there (a fresh reader, *pos 0,
  * just starts there). Only the one line is copied, under the log lock. */
-long kprintf_read_line(uint64_t *pos, char *dst, size_t max)
+long kprintf_read_line(uint64_t *pos, char *dst, size_t max, uint64_t *seq)
 {
     uint64_t flags = spin_lock_irq(&kprintf_lock);
     uint64_t oldest = log_total - log_len;
@@ -108,6 +127,7 @@ long kprintf_read_line(uint64_t *pos, char *dst, size_t max)
         for (uint64_t p = *pos; p < end && n < max; p++)
             dst[n++] = log_buf[p % LOG_BUF_SIZE];
         *pos = end + 1;
+        if (seq) *seq = line_seq(end);
         rc = (long)n;
     }
     spin_unlock_irq(&kprintf_lock, flags);
@@ -181,6 +201,7 @@ static void _emit(char c)
         else
             early_con_lost++;
     }
+    if (c == '\n') line_end_pos[log_lines++ % LINE_RING] = log_total;
     log_buf[log_head] = c;
     log_head = (log_head + 1) % LOG_BUF_SIZE;
     if (log_len < LOG_BUF_SIZE) log_len++;
