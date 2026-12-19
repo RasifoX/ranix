@@ -1193,13 +1193,15 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 	if (flags & 0x1000 /* MS_BIND */) {
 		int sr = resolve_path(ksrc, AT_FDCWD, source);
 		if (sr) return sr;
-		vfs_dentry_t *src = vfs_dentry_resolve(ksrc);
-		if (!src || !src->inode || vfs_dentry_is_volatile(src)) return -ENOENT;
-		vfs_dentry_t *mp = vfs_dentry_resolve(ktarget);
-		if (!mp || !mp->inode || vfs_dentry_is_volatile(mp)) return -ENOENT;
-		if (S_ISDIR(src->inode->mode) != S_ISDIR(mp->inode->mode)) return -ENOTDIR;
-		unsigned long bf = mnt_flags_of(flags);
-		return vfs_bind(current_mnt_ns(), mp, src, ktarget, bf);
+		/* kept: a cgroupfs or /proc/PID name gets a dentry the mount can hold */
+		vfs_dentry_t *src = vfs_dentry_resolve_kept(ksrc);
+		vfs_dentry_t *mp = src ? vfs_dentry_resolve_kept(ktarget) : NULL;
+		long br = !src || !mp || !src->inode || !mp->inode ? -ENOENT
+		        : S_ISDIR(src->inode->mode) != S_ISDIR(mp->inode->mode) ? -ENOTDIR
+		        : vfs_bind(current_mnt_ns(), mp, src, ktarget, mnt_flags_of(flags));
+		if (mp) vfs_dentry_unpin(mp);
+		if (src) vfs_dentry_unpin(src);
+		return br;
 	}
 
 	if (!fstype) return -EINVAL;   /* a new mount names its type (Linux do_new_mount) */

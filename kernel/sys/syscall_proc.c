@@ -171,95 +171,120 @@ static long sys_unshare(unsigned long flags)
 	return 0;
 }
 
-/*
- * setns(2) — join the namespace referred to by an open ns fd. Only the UTS
- * namespace is supported; nstype, if given, must match.
- */
-static long setns_file(process_t *p, vfs_file_t *f, int nstype)
+/* setns(2): join the namespace an open /proc/PID/ns file names, or, given a
+ * pidfd, those of the process it names that nstype lists (Linux 5.8; util-linux
+ * nsenter -t PID uses that form). nstype, for a namespace file, is 0 or its
+ * kind. The pidfd form joins all of them or none. */
+static const struct { int flag, kind; } setns_kinds[] = {
+	{ CLONE_NEWUSER, PROC_NS_USER }, { CLONE_NEWNS, PROC_NS_MNT }, { CLONE_NEWUTS, PROC_NS_UTS },
+	{ CLONE_NEWIPC, PROC_NS_IPC }, { CLONE_NEWPID, PROC_NS_PID }, { CLONE_NEWCGROUP, PROC_NS_CGROUP },
+	{ CLONE_NEWNET, PROC_NS_NET }, { CLONE_NEWTIME, PROC_NS_TIME },
+};
+#define SETNS_KINDS ((int)(sizeof setns_kinds / sizeof setns_kinds[0]))
+
+static vfs_fops_t pidfd_fops;
+
+static void setns_put(int kind, void *ns)
 {
-	uts_namespace_t *uts = nsfile_to_uts(f);
-	if (uts) {
-		if (nstype != 0 && nstype != CLONE_NEWUTS) return -EINVAL;
-		if (!capable_task(p, CAP_SYS_ADMIN)) return -EPERM;
-		uts_ns_get(uts);
-		uts_ns_put(p->uts_ns);
-		p->uts_ns = uts;
-		return 0;
+	switch (kind) {
+	case PROC_NS_UTS:    uts_ns_put(ns);    break;
+	case PROC_NS_IPC:    ipc_ns_put(ns);    break;
+	case PROC_NS_TIME:   time_ns_put(ns);   break;
+	case PROC_NS_MNT:    mnt_ns_put(ns);    break;
+	case PROC_NS_PID:    pid_ns_put(ns);    break;
+	case PROC_NS_USER:   user_ns_put(ns);   break;
+	case PROC_NS_NET:    net_ns_put(ns);    break;
+	case PROC_NS_CGROUP: cgroup_ns_put(ns); break;
 	}
+}
 
-	ipc_namespace_t *ipc = nsfile_to_ipc(f);
-	if (ipc) {
-		if (nstype != 0 && nstype != CLONE_NEWIPC) return -EINVAL;
-		if (!capable_task(p, CAP_SYS_ADMIN)) return -EPERM;
-		ipc_ns_get(ipc);
-		ipc_ns_put(p->ipc_ns);
-		p->ipc_ns = ipc;
-		return 0;
+/* The namespace an open namespace file names, held, and its kind; NULL for any
+ * other file */
+static void *nsfile_get(vfs_file_t *f, int *kind)
+{
+	void *ns;
+	if ((ns = nsfile_to_uts(f)))    { *kind = PROC_NS_UTS;    return uts_ns_get(ns); }
+	if ((ns = nsfile_to_ipc(f)))    { *kind = PROC_NS_IPC;    return ipc_ns_get(ns); }
+	if ((ns = nsfile_to_time(f)))   { *kind = PROC_NS_TIME;   return time_ns_get(ns); }
+	if ((ns = nsfile_to_mnt(f)))    { *kind = PROC_NS_MNT;    return mnt_ns_get(ns); }
+	if ((ns = nsfile_to_pid(f)))    { *kind = PROC_NS_PID;    return pid_ns_get(ns); }
+	if ((ns = nsfile_to_user(f)))   { *kind = PROC_NS_USER;   return user_ns_get(ns); }
+	if ((ns = nsfile_to_net(f)))    { *kind = PROC_NS_NET;    return net_ns_get(ns); }
+	if ((ns = nsfile_to_cgroup(f))) { *kind = PROC_NS_CGROUP; return cgroup_ns_get(ns); }
+	return NULL;
+}
+
+/* May p join a namespace of this kind: CAP_SYS_ADMIN. A mount namespace moves
+ * the caller's root and cwd to its root, as Linux's mntns_install: that takes
+ * CAP_SYS_CHROOT too, and a task whose root and cwd another shares (CLONE_FS,
+ * a thread) cannot move them for both, EINVAL. */
+static int setns_may(process_t *p, int kind)
+{
+	if (!capable_task(p, CAP_SYS_ADMIN)) return -EPERM;
+	if (kind != PROC_NS_MNT) return 0;
+	if (!capable_task(p, CAP_SYS_CHROOT)) return -EPERM;
+	return p->fs && p->fs->users > 1 ? -EINVAL : 0;
+}
+
+/* p joins ns (whose reference it takes) */
+static void setns_commit(process_t *p, int kind, void *ns)
+{
+	void *old = NULL;
+	switch (kind) {
+	case PROC_NS_UTS:    old = p->uts_ns;    p->uts_ns = ns;    break;
+	case PROC_NS_IPC:    old = p->ipc_ns;    p->ipc_ns = ns;    break;
+	case PROC_NS_TIME:   old = p->time_ns;   p->time_ns = ns;   break;
+	case PROC_NS_USER:   old = p->user_ns;   p->user_ns = ns;   break;
+	case PROC_NS_NET:    old = p->net_ns;    p->net_ns = ns;    break;
+	case PROC_NS_CGROUP: old = p->cgroup_ns; p->cgroup_ns = ns; break;
+	/* like unshare(CLONE_NEWPID): the caller's own pid ns is unchanged; the
+	 * joined ns becomes the ns for its future children */
+	case PROC_NS_PID:    old = p->pid_ns_new; p->pid_ns_new = ns; break;
+	case PROC_NS_MNT: {
+		old = p->mnt_ns;
+		p->mnt_ns = ns;
+		vfs_dentry_t *root = mnt_ns_root_get(ns), *was = p->fs->root;
+		p->fs->root = root;
+		vfs_root_put(was);
+		fs_set_cwd(p->fs, "/");
+		break;
 	}
-
-	time_namespace_t *tns = nsfile_to_time(f);
-	if (tns) {
-		if (nstype != 0 && nstype != CLONE_NEWTIME) return -EINVAL;
-		if (!capable_task(p, CAP_SYS_ADMIN)) return -EPERM;
-		time_ns_get(tns);
-		time_ns_put(p->time_ns);
-		p->time_ns = tns;
-		return 0;
 	}
+	if (old) setns_put(kind, old);
+}
 
-	mnt_namespace_t *mns = nsfile_to_mnt(f);
-	if (mns) {
-		if (nstype != 0 && nstype != CLONE_NEWNS) return -EINVAL;
-		if (!capable_task(p, CAP_SYS_ADMIN)) return -EPERM;
-		mnt_ns_get(mns);
-		mnt_ns_put(p->mnt_ns);
-		p->mnt_ns = mns;
-		return 0;
+static long setns_one(process_t *p, int kind, void *ns)
+{
+	int r = setns_may(p, kind);
+	if (r) { setns_put(kind, ns); return r; }
+	setns_commit(p, kind, ns);
+	return 0;
+}
+
+/* The pidfd form: every namespace nstype names, of the process f names */
+static long setns_pidfd(process_t *p, vfs_file_t *f, int nstype)
+{
+	int all = 0;
+	for (int i = 0; i < SETNS_KINDS; i++) all |= setns_kinds[i].flag;
+	if (!nstype || (nstype & ~all)) return -EINVAL;
+	pid_t pid = (pid_t)(uint64_t)f->inode->priv;
+	process_t *t = pid > 0 ? proc_get(pid) : NULL;
+	int gone = !t || t->start_tick > f->inode->ino || proc_group_exited(pid);
+	if (t) proc_put(t);
+	if (gone) return -ESRCH;
+	void *ns[SETNS_KINDS] = { 0 };
+	long r = 0;
+	for (int i = 0; i < SETNS_KINDS && !r; i++) {
+		if (!(nstype & setns_kinds[i].flag)) continue;
+		ns[i] = proc_get_ns(pid, setns_kinds[i].kind);
+		r = !ns[i] ? -ESRCH : setns_may(p, setns_kinds[i].kind);
 	}
-
-	pid_namespace_t *pns = nsfile_to_pid(f);
-	if (pns) {
-		if (nstype != 0 && nstype != CLONE_NEWPID) return -EINVAL;
-		if (!capable_task(p, CAP_SYS_ADMIN)) return -EPERM;
-		/* like unshare(CLONE_NEWPID): the caller's own pid ns is unchanged;
-		 * the joined ns becomes the ns for its future children */
-		pid_ns_get(pns);
-		if (p->pid_ns_new) pid_ns_put(p->pid_ns_new);
-		p->pid_ns_new = pns;
-		return 0;
+	for (int i = 0; i < SETNS_KINDS; i++) {
+		if (!ns[i]) continue;
+		if (r) setns_put(setns_kinds[i].kind, ns[i]);
+		else setns_commit(p, setns_kinds[i].kind, ns[i]);
 	}
-
-	user_namespace_t *uns = nsfile_to_user(f);
-	if (uns) {
-		if (nstype != 0 && nstype != CLONE_NEWUSER) return -EINVAL;
-		if (!capable_task(p, CAP_SYS_ADMIN)) return -EPERM;
-		user_ns_get(uns);
-		user_ns_put(p->user_ns);
-		p->user_ns = uns;
-		return 0;
-	}
-
-	net_namespace_t *nns = nsfile_to_net(f);
-	if (nns) {
-		if (nstype != 0 && nstype != CLONE_NEWNET) return -EINVAL;
-		if (!capable_task(p, CAP_SYS_ADMIN)) return -EPERM;
-		net_ns_get(nns);
-		net_ns_put(p->net_ns);
-		p->net_ns = nns;
-		return 0;
-	}
-
-	struct cgroup_namespace *cns = nsfile_to_cgroup(f);
-	if (cns) {
-		if (nstype != 0 && nstype != CLONE_NEWCGROUP) return -EINVAL;
-		if (!capable_task(p, CAP_SYS_ADMIN)) return -EPERM;
-		cgroup_ns_get(cns);
-		cgroup_ns_put(p->cgroup_ns);
-		p->cgroup_ns = cns;
-		return 0;
-	}
-
-	return -EINVAL;   /* not a namespace fd */
+	return r;
 }
 
 static long sys_setns(int fd, int nstype)
@@ -267,7 +292,17 @@ static long sys_setns(int fd, int nstype)
 	process_t *p = task_current();
 	vfs_file_t *f = fget(p->fds, fd);
 	if (!f) return -EBADF;
-	long r = setns_file(p, f, nstype);
+	long r = -EINVAL;   /* not a namespace file nor a pidfd */
+	int kind = -1;
+	void *ns = nsfile_get(f, &kind);
+	if (ns) {
+		int flag = 0;
+		for (int i = 0; i < SETNS_KINDS; i++) if (setns_kinds[i].kind == kind) flag = setns_kinds[i].flag;
+		if (nstype != 0 && nstype != flag) setns_put(kind, ns);
+		else r = setns_one(p, kind, ns);
+	} else if (f->inode && f->inode->fops == &pidfd_fops) {
+		r = setns_pidfd(p, f, nstype);
+	}
 	fput(f);
 	return r;
 }

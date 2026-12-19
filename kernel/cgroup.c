@@ -780,12 +780,6 @@ _Static_assert(sizeof cg_files / sizeof *cg_files == CG_NFILES, "a name per cgro
  * pressure files are, as Linux's. */
 static int cg_file_shown(const cgroup_t *cg, int file)
 {
-	/* memory.pressure stays hidden below the root for now: systemd binds it
-	 * into every sandboxed unit (MemoryPressureWatch), a bind of a cgroupfs
-	 * file fails here (its dentry is not kept), and logind, polkit,
-	 * hostnamed and the rest failed at step NAMESPACE (Casper, c1507). Shown
-	 * again once such a bind works. */
-	if (cg->parent && file == CG_MEM_PRESSURE) return 0;
 	return cg->parent || (file != CG_KILL && file != CG_EVENTS && (file < CG_MEM_MIN || file > CG_OOM_GROUP));
 }
 

@@ -1081,6 +1081,7 @@ static long sys_pivot_root(const char *new_root, const char *put_old)
 	if (!vfs_root_get(dn)) { ret = -2; goto pr_out; }   /* removed meanwhile */
 	vfs_dentry_t *old_root = p->fs->root;
 	vfs_pivot_paths(old_root, dn, knew, kold);
+	mnt_ns_set_root(current_mnt_ns(), dn);   /* where setns() into it puts a task */
 	p->fs->root = dn;
 	vfs_root_put(old_root);
 	ret = fs_set_cwd(p->fs, "/");

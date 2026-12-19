@@ -616,6 +616,8 @@ typedef struct mnt_namespace {
     struct vfs_mount *mounts;
     volatile uint32_t event;   /* mount table changes in this namespace (mountinfo poll) */
     struct mnt_namespace *ns_next;   /* every table, from init_mnt_ns (vfs_lock) */
+    struct vfs_dentry *root;   /* its "/" as pivot_root last made it (held, vfs_root_get);
+                                * NULL: the boot root. setns() moves a joiner there */
 } mnt_namespace_t;
 
 extern mnt_namespace_t init_mnt_ns;
@@ -625,6 +627,8 @@ mnt_namespace_t *mnt_ns_get(mnt_namespace_t *ns);
 void             mnt_ns_put(mnt_namespace_t *ns);
 mnt_namespace_t *mnt_ns_clone(mnt_namespace_t *old);
 mnt_namespace_t *mnt_ns_rooted(vfs_dentry_t *root, unsigned long flags);
+vfs_dentry_t    *mnt_ns_root_get(mnt_namespace_t *ns);   /* held for a task's root (vfs_root_put); NULL: the boot root */
+void             mnt_ns_set_root(mnt_namespace_t *ns, vfs_dentry_t *root);   /* pivot_root */
 vfs_mount_t     *vfs_mount_at(mnt_namespace_t *ns, vfs_dentry_t *mp, const char *path,
                               const char *fstype, void *data, unsigned long flags);
 struct vfs_file;
@@ -871,6 +875,7 @@ extern unsigned long pipe_user_pages_soft, pipe_user_pages_hard;     /* /proc/sy
  * it lives in a slot of the calling task until that task's next resolve. Only its
  * inode means anything, and a dentry kept past that must not be one. */
 vfs_dentry_t *vfs_dentry_resolve(const char *path);
+vfs_dentry_t *vfs_dentry_resolve_kept(const char *path);   /* pinned: vfs_dentry_unpin; for binds */
 /* statx's STATX_ATTR_MOUNT_ROOT: 1 when what path names (links followed) or what
  * f was opened on is the root of a mount, else 0; the mount's mountinfo ID in
  * *mnt_id (0: none). -1: path names nothing. */

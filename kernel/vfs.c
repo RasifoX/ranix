@@ -801,6 +801,26 @@ static void dentry_copy_to_grave(vfs_dentry_t *d)
 	spin_unlock_irq(&grave_lock, f);
 }
 
+/* d is leaving the cache: what is cached below it goes first, or a child
+ * would keep pointing at d once d is freed (the cache's eviction unlinks it
+ * through that pointer). Only a directory that caches nothing holds names
+ * below a removed directory: a cgroup's files kept for a bind (walk_kept),
+ * gone with its rmdir. One a mount still holds stays with the mount, out of
+ * the tree. Caller holds vfs_lock. */
+static void dentry_drop_below(vfs_dentry_t *d)
+{
+	for (;;) {
+		vfs_dentry_t *c = d;
+		while (c->child) c = c->child;
+		if (c == d) return;
+		dentry_unlink(c);
+		if (c->pins) { c->parent = NULL; continue; }
+		dentry_copy_to_grave(c);
+		dentry_retire(c);
+		dentry_count--;
+	}
+}
+
 static void dentry_evict(vfs_dentry_t *d)
 {
 	dentry_unlink(d);
@@ -967,6 +987,7 @@ static void dentry_drop_name(vfs_dentry_t *parent, const char *name)
 {
 	for (vfs_dentry_t *d; (d = dentry_child_find(parent, name)); ) {
 		dentry_unlink(d);
+		dentry_drop_below(d);
 		dentry_copy_to_grave(d);
 		dentry_retire(d);
 		dentry_count--;
@@ -1051,7 +1072,7 @@ static void names_settle_locked(vfs_dentry_t *parent, const char *name, vfs_dent
 		 * no such mark, and its file says ENOENT once freed (ext2 priv->dead). */
 		int keep = !gone && d->inode && !d->inode->deferred_unlink;
 		if (keep) dentry_link(vol ? d->parent : parent, d);
-		else { dentry_copy_to_grave(d); dentry_retire(d); dentry_count--; }
+		else { dentry_drop_below(d); dentry_copy_to_grave(d); dentry_retire(d); dentry_count--; }
 	}
 	/* gone: whatever is cached under the name now names nothing, a dentry the
 	 * real directory got while the caller held it volatile included */
@@ -1661,6 +1682,8 @@ typedef struct {
 	int           outside;     /* started above proc_root, at the held directory's top */
 	vfs_dentry_t *start;       /* where rp starts: that top, or proc_root */
 	int           fd_end;      /* ended on an fd link's open file: its mount's flags are fd_mflags */
+	int           keep;        /* a bind's walk: names in directories that cache nothing get
+	                            * a dentry all the same, and the last one a pin (resolve_kept) */
 	unsigned long fd_mflags;
 	uint32_t      base[4];     /* mnt_ids of the mounts on the walk's root, which mnt[] does not keep */
 	int           nbase;
@@ -1813,6 +1836,42 @@ static void walk_dotdot(walk_t *w)
 	}
 }
 
+/* A dentry kept for the same object: as the filesystem's fresh answer in says,
+ * the same kind of file with the same inode number (a cgroup's ID, a pid). */
+static int kept_same(const vfs_dentry_t *k, const vfs_inode_t *in)
+{
+	return k->inode && !k->retired && ((k->inode->mode ^ in->mode) & 0xF000) == 0 &&
+	       k->inode->ino == in->ino;
+}
+
+/* A directory that caches nothing (cgroupfs, /proc, a sysfs list) asks its
+ * filesystem at every walk, and the answer stands in the volatile slot. A
+ * mount cannot sit there: the next walk has another slot. So a name that a
+ * mount sits on, or a mount's root, or a name above one, keeps a dentry in that
+ * directory all the same (Linux keeps a dentry for every name; kernfs's stay
+ * while a mount holds them): a walk that finds the same object again takes the
+ * kept dentry, and the mount is found (systemd binds a unit's memory.pressure
+ * over itself, MemoryPressureWatch). A bind's walk (keep) makes them; the
+ * filesystem still answers first, so a name that went is gone at once. NULL:
+ * none for in, and a keeping walk may cache in afresh (a stale dentry there,
+ * which nothing holds, made way). Caller holds vfs_lock. */
+static vfs_dentry_t *walk_kept(walk_t *w, vfs_dentry_t *d, const char *name, vfs_inode_t *in)
+{
+	vfs_dentry_t *k = dentry_child_find(d, name);
+	if (!k) {
+		/* cached for the bind: the cache may drop it once no mount holds it */
+		if (w->keep && !in->static_inode && !in->cached) in->lookup_copy = 1;
+		return NULL;
+	}
+	int held = dentry_tree_pinned(k);
+	if (kept_same(k, in) && (held || w->keep)) { lru_touch(k); return k; }
+	if (w->keep && !held) {
+		dentry_drop_name(d, name);
+		if (!in->static_inode && !in->cached) in->lookup_copy = 1;
+	}
+	return NULL;
+}
+
 /* The child called name of the directory w stands in: from the dentry cache, or
  * looked up and cached, or, where the directory allows no caching, in the
  * volatile slot. Caller holds vfs_lock. NULL: no such name, and the lock is
@@ -1875,6 +1934,15 @@ again:;
 	 * dentry, so a bind mount on it (systemd's ProtectKernelTunables=,
 	 * ProtectHostname=) is found again. */
 	if (!cacheable && !parent_was_volatile && in->dcache_ok) cacheable = 1;
+	if (!cacheable && !parent_was_volatile) {
+		vfs_dentry_t *k = walk_kept(w, d, name, in);
+		if (k) {
+			vfs_inode_free(in);
+			w->d_is_volatile = 0;
+			return k;
+		}
+		cacheable = w->keep && !dentry_child_find(d, name);   /* not over one a mount holds */
+	}
 	/* Cache only if parent is real (in dentry tree) and caching is allowed */
 	/* Cached even past the limit: _dentry_create makes room by eviction, and
 	 * the volatile slot (where chroot, bind and a chain of first-time names
@@ -2152,10 +2220,10 @@ static vfs_dentry_t *walk_finish(walk_t *w, vfs_dentry_t *reached, unsigned long
 }
 
 static vfs_dentry_t *resolve_walk_ms(const char *path, unsigned long *mflags, char *rp,
-                                     walk_mnts_t *ms);
+                                     walk_mnts_t *ms, int keep);
 static vfs_dentry_t *resolve_walk_rp(const char *path, unsigned long *mflags, char *rp)
 {
-	return resolve_walk_ms(path, mflags, rp, NULL);
+	return resolve_walk_ms(path, mflags, rp, NULL, 0);
 }
 
 /* The path with every link resolved (PATH_MAX bytes in out), as the walk took
@@ -2167,14 +2235,16 @@ int vfs_real_path(const char *path, char *out)
 	return d && out[0] == '/' ? 0 : -1;
 }
 
-/* With ms set, also the mounts the walk ended inside (for vfs_dirpos). */
+/* With ms set, also the mounts the walk ended inside (for vfs_dirpos). With
+ * keep, see resolve_kept. */
 static vfs_dentry_t *resolve_walk_ms(const char *path, unsigned long *mflags, char *rp,
-                                     walk_mnts_t *ms)
+                                     walk_mnts_t *ms, int keep)
 {
 	walk_t w;
 	char *work;
 	if (ms) { ms->n = 0; ms->start = NULL; }
 	if (walk_init(&w, path, rp, &work)) return NULL;
+	w.keep = keep;
 	const char   *p = work + 1;   /* skip leading '/' */
 	int symlink_depth = 0;
 	vfs_dentry_t *reached = w.d;
@@ -2245,6 +2315,7 @@ static vfs_dentry_t *resolve_walk_ms(const char *path, unsigned long *mflags, ch
 	}
 
 	/* prev_volatile (if set) is the FINAL component's inode — freed by vfs_close */
+	if (keep && w.d && w.d != &w.volatile_dentry) w.d->pins++;   /* the caller's, until its mount pins it */
 	spin_unlock_irq(&vfs_lock, w.f);
 out:
 	walk_vstack_free(&w);   /* the final inode is prev_volatile's, kept apart */
@@ -2479,6 +2550,27 @@ mnt_namespace_t *mnt_ns_get(mnt_namespace_t *ns)
 	return ns;
 }
 
+/* ns's root, held for a task to stand in (setns) or a copy of the table */
+vfs_dentry_t *mnt_ns_root_get(mnt_namespace_t *ns)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	vfs_dentry_t *r = ns ? ns->root : NULL;
+	if (r) vfs_root_dup(r);   /* held by ns already: not retired for good */
+	spin_unlock_irq(&vfs_lock, f);
+	return r;
+}
+
+/* pivot_root made root the "/" of ns (root held by the caller as its own) */
+void mnt_ns_set_root(mnt_namespace_t *ns, vfs_dentry_t *root)
+{
+	if (root) vfs_root_dup(root);
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	vfs_dentry_t *was = ns->root;
+	ns->root = root;
+	spin_unlock_irq(&vfs_lock, f);
+	vfs_root_put(was);
+}
+
 mnt_namespace_t *mnt_ns_clone(mnt_namespace_t *old)
 {
 	if (!old) old = &init_mnt_ns;
@@ -2488,6 +2580,7 @@ mnt_namespace_t *mnt_ns_clone(mnt_namespace_t *old)
 	ns->inum     = ns_inum_alloc();
 	ns->mounts   = NULL;
 	ns->event    = 0;
+	ns->root     = mnt_ns_root_get(old);
 	/* copy the mount entries; the underlying filesystems stay shared. Order is
 	 * kept: stacked mounts resolve newest first, and teardown runs the same way. */
 	vfs_mount_t **tail = &ns->mounts;
@@ -2549,6 +2642,7 @@ void mnt_ns_put(mnt_namespace_t *ns)
 		if (m->get_sb && m->kill_sb) m->kill_sb(m->priv);
 		mount_free(m);
 	}
+	vfs_root_put(ns->root);
 	kfree(ns);
 }
 
@@ -2657,17 +2751,33 @@ static vfs_mount_t *mount_alloc(const char *path, const char *fstype, void *data
 /* path's dentry, as vfs_dentry_resolve, and in *ctx the innermost bind the walk
  * came in through (its mnt_id, 0 if none): a mount made there is that bind's
  * (vfs_mount_t.under_id) */
-static vfs_dentry_t *resolve_ctx(const char *path, uint32_t *ctx)
+static vfs_dentry_t *resolve_ctx_keep(const char *path, uint32_t *ctx, int keep)
 {
 	walk_mnts_t *ms = kmalloc(sizeof(*ms));
 	*ctx = 0;
 	if (!ms) return NULL;
 	ms->n = 0;
-	vfs_dentry_t *d = resolve_walk_ms(path, NULL, NULL, ms);
+	vfs_dentry_t *d = resolve_walk_ms(path, NULL, NULL, ms, keep);
 	for (int i = d ? ms->n - 1 : -1; i >= 0; i--)
 		if (ms->mnt[i].ctx) { *ctx = ms->mnt[i].id; break; }
 	kfree(ms);
+	if (keep && vfs_dentry_is_volatile(d)) d = NULL;   /* nothing to keep it in (a bare fd link) */
 	return d;
+}
+
+static vfs_dentry_t *resolve_ctx(const char *path, uint32_t *ctx)
+{
+	return resolve_ctx_keep(path, ctx, 0);
+}
+
+/* What a bind mounts or mounts on: path's dentry, made and kept in the cache
+ * where its directory caches nothing (walk_kept), and pinned for the caller,
+ * who lets go with vfs_dentry_unpin once its mount holds it. NULL: no such
+ * name, or one that has no dentry to keep. */
+vfs_dentry_t *vfs_dentry_resolve_kept(const char *path)
+{
+	uint32_t ctx;
+	return resolve_ctx_keep(path, &ctx, 1);
 }
 
 int vfs_mount_flags(const char *path, const char *fstype, void *data, unsigned long flags)
@@ -2927,9 +3037,11 @@ vfs_mount_t *vfs_mount_new_detached(const char *fstype, void *data, unsigned lon
  * mount --bind here). */
 vfs_mount_t *vfs_mount_clone_detached(const char *path, unsigned long flags)
 {
-	vfs_dentry_t *d = vfs_dentry_resolve(path);
-	if (!d || !d->inode || vfs_dentry_is_volatile(d)) return NULL;
-	return vfs_mount_clone_detached_at(d, flags);
+	vfs_dentry_t *d = vfs_dentry_resolve_kept(path);
+	if (!d) return NULL;
+	vfs_mount_t *m = d->inode ? vfs_mount_clone_detached_at(d, flags) : NULL;
+	vfs_dentry_unpin(d);
+	return m;
 }
 
 vfs_mount_t *vfs_mount_clone_detached_at(vfs_dentry_t *d, unsigned long flags)
@@ -2980,7 +3092,7 @@ int vfs_mount_fd(vfs_mount_t *m, int cloexec)
 	int flags = O_PATH | (S_ISDIR(m->root->inode->mode) ? O_DIRECTORY : 0);
 	int fd = open_install(p->fds, m->root, m->root->inode, flags, m->flags, 1, 0, "/", NULL, &ms);
 	if (fd < 0) return fd;
-	vfs_file_t *f = fd_get(p->fds, fd);
+	vfs_file_t *f = fd_get_raw(p->fds, fd);   /* O_PATH: fd_get would not give it */
 	if (f) {
 		uint64_t fl = spin_lock_irq(&vfs_lock);
 		vfs_mount_t *old = f->mnt;
@@ -2994,14 +3106,23 @@ int vfs_mount_fd(vfs_mount_t *m, int cloexec)
 	return fd;
 }
 
+static int vfs_mount_attach_at(vfs_mount_t *m, vfs_dentry_t *mp, uint32_t ctx, const char *target);
+
 /* move_mount() of a detached mount onto target (an absolute, resolved path):
  * into the caller's table, as mount(2) would have put it. */
 int vfs_mount_attach(vfs_mount_t *m, const char *target)
 {
 	uint32_t ctx;
-	vfs_dentry_t *mp = resolve_ctx(target, &ctx);
-	if (!mp || !mp->inode) return -ENOENT;
-	if (vfs_dentry_is_volatile(mp)) return -EINVAL;
+	vfs_dentry_t *mp = resolve_ctx_keep(target, &ctx, 1);
+	if (!mp) return -ENOENT;
+	int r = vfs_mount_attach_at(m, mp, ctx, target);
+	vfs_dentry_unpin(mp);
+	return r;
+}
+
+static int vfs_mount_attach_at(vfs_mount_t *m, vfs_dentry_t *mp, uint32_t ctx, const char *target)
+{
+	if (!mp->inode) return -ENOENT;
 	if (S_ISDIR(m->root->inode->mode) != S_ISDIR(mp->inode->mode)) return -ENOTDIR;
 	mnt_namespace_t *ns = current_mnt_ns();
 	uint64_t f = spin_lock_irq(&vfs_lock);
@@ -3133,6 +3254,7 @@ mnt_namespace_t *mnt_ns_rooted(vfs_dentry_t *root, unsigned long flags)
 	ns->inum     = ns_inum_alloc();
 	ns->mounts   = m;
 	ns->event    = 0;
+	ns->root     = vfs_root_get(root) ? root : NULL;
 	uint64_t f = spin_lock_irq(&vfs_lock);
 	mnt_ns_link(ns);
 	spin_unlock_irq(&vfs_lock, f);
@@ -4556,7 +4678,7 @@ again:;
 	/* the one walk gives the mount's flags too (a missing name: those of the
 	 * directory it would be made in) */
 	unsigned long mflags = 0;
-	vfs_dentry_t *d = as_link ? NULL : resolve_walk_ms(path, &mflags, rp, &ms);
+	vfs_dentry_t *d = as_link ? NULL : resolve_walk_ms(path, &mflags, rp, &ms, 0);
 	if (as_link) {
 		inode = as_link;
 		if (flags & O_DIRECTORY) { if (!inode->cached) vfs_inode_free(inode); return -ENOTDIR; }
@@ -5442,7 +5564,10 @@ static int dentry_child_pinned(vfs_dentry_t *dir, const char *name)
 {
 	uint64_t f = spin_lock_irq(&vfs_lock);
 	vfs_dentry_t *c = dentry_child_find(dir, name);
-	int pinned = c && c->pins;
+	/* in a directory that caches nothing, a name is kept only for a mount
+	 * (walk_kept): one on a file below a cgroup holds the cgroup's directory
+	 * too, which an rmdir would otherwise drop from under the mount */
+	int pinned = c && (c->pins || (dir->inode && dir->inode->no_cache && dentry_tree_pinned(c)));
 	spin_unlock_irq(&vfs_lock, f);
 	return pinned;
 }
@@ -5757,7 +5882,7 @@ static void rename_exchange_commit(vfs_dentry_t *op, const char *on, vfs_dentry_
 			memcpy(d->name, mv[k].name, n);
 			d->name[n] = '\0';
 			if (mv[k].to && !vfs_dentry_is_volatile(mv[k].to)) dentry_link(mv[k].to, d);
-			else { dentry_copy_to_grave(d); dentry_retire(d); dentry_count--; }
+			else { dentry_drop_below(d); dentry_copy_to_grave(d); dentry_retire(d); dentry_count--; }
 		}
 	}
 	names_settle_locked(op, on, NULL, 0);

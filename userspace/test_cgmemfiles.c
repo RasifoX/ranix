@@ -258,9 +258,8 @@ int main(void)
 	expect("memory.high", "max\n");
 	expect("memory.swap.max", "max\n");
 	expect("memory.oom.group", "0\n");
-	/* memory.pressure below the root is hidden until a bind of a cgroupfs file
-	 * works (see cg_file_shown): systemd binds it into every sandboxed unit */
 	pressure_ok(C, "cpu.pressure");
+	pressure_ok(C, "memory.pressure");
 	pressure_ok(C, "io.pressure");
 	if (has(C, "memory.zswap.max") != has(C, "memory.zswap.writeback")) FAIL("one zswap file without the other");
 	if (has(C, "memory.zswap.max")) {
