@@ -18,3 +18,4 @@ People outside the project who ran Ranix on their own and reported what worked.
 |---|---|
 | Musab Küçük (@musabkucuk) | Built his own compiled language, Rapid, to native ELF64 and ran it on the try image; a Rapid program linked statically with musl and libcurl made an HTTP GET from inside Ranix and got 200 with the page |
 | droothe | Wrote dpm, a static package manager in Rust for Debian packages, and ran its whole cycle on the try image: updated a 63,436-package index, installed `tree` and ran it; dpm is his own project |
+| @bilalynrr | Booted the 0.9.3 try image from USB on a Dell Vostro 1015 (Core 2 Duo T6570): both cores up, Python 3.12 ran, `poweroff -f` shut it down |
