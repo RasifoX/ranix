@@ -773,6 +773,7 @@ void uhci_init(void)
 		}
 		kprintf(KERN_INFO "uhci%u: %02x:%02x.%u at io 0x%x, %u ports\n", h->idx, bus, dev, fn, h->io, h->nports);
 		n_hc++;
+		pci_set_driver(bus, dev, fn, "uhci_hcd");
 		uhci_delay_ms(100);                               /* devices settle after the reset */
 		hc_ports(h, 1);
 	}

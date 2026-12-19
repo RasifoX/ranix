@@ -109,7 +109,9 @@ int virtio_pci_find(uint16_t type, virtio_pci_t *v)
 		}
 		cap = (uint8_t)((h >> 8) & 0xFC);
 	}
-	return v->common && v->device && v->notify ? 0 : -1;
+	if (!v->common || !v->device || !v->notify) return -1;
+	pci_set_driver(v->bus, v->dev, v->fn, "virtio-pci");   /* Linux's name for the transport */
+	return 0;
 }
 #else
 int virtio_pci_find(uint16_t type, virtio_pci_t *v) { (void)type; memset(v, 0, sizeof(*v)); return -1; }

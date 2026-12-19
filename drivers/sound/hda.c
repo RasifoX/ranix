@@ -893,6 +893,7 @@ void hda_init(void)
 		}
 		return;
 	}
+	pci_set_driver(b, d, fn, "snd_hda_intel");
 	uint32_t vendor = param(0, 0);
 
 	uint16_t gcap = R16(R_GCAP);

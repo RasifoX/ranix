@@ -3,21 +3,23 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 /*
- * The /sys entries libdrm and Mesa's loader read to find a DRM device and its bus:
+ * The /sys entries libdrm, Mesa's loader, udev and Xorg read to find a DRM device
+ * and its bus. As on Linux the device nodes live below the device that drives
+ * them, and the other names are links there:
  *
- *   /sys/dev/char/226:{0,128}/{dev,uevent,subsystem@,device/}  (and the input
- *   nodes' 13:M links, from drivers/input/input_sysfs.c)
- *   /sys/class/drm/{card0,renderD128}/   (the same node directories)
- *   /sys/class/drm/card0-<conn>-1/{status,enabled,dpms,modes}
+ *   /sys/devices/pci0000:00/0000:00:02.0/drm/card0/{dev,uevent,subsystem@,device@,card0-<conn>-1/}
+ *   /sys/devices/pci0000:00/0000:00:02.0/drm/renderD128/{dev,uevent,subsystem@,device@}
+ *       (the display's PCI function, from kernel/fs/sysfs.c's PCI tree; a
+ *       display on no PCI bus is /sys/devices/platform/simple-framebuffer.0)
+ *   /sys/class/drm/{card0,renderD128,card0-<conn>-1}@  /sys/dev/char/226:{0,128}@
+ *       (and the input nodes' 13:M links, from drivers/input/input_sysfs.c)
  *   /sys/class/drm/version
- *   .../device/ = the display's PCI function: vendor, device, subsystem_vendor,
- *       subsystem_device, revision, class, config, boot_vga, uevent (PCI_SLOT_NAME),
- *       subsystem@ -> bus/pci, driver@, drm/{card0,renderD128}/
  *
  * libdrm's drmGetDevices2: stat(".../device/drm") says "this is DRM", readlink of
  * ".../device/subsystem" names the bus, PCI_SLOT_NAME in ".../device/uevent" the
- * address, and the id files the device. The tree is generated on lookup, like
- * the rest of sysfs; symlinks only where libdrm reads one.
+ * address. udev walks card0's parents up the directories above it, which is how
+ * Xorg ties card0 to its PCI function and opens the card once. The tree is
+ * generated on lookup, like the rest of sysfs.
  */
 #include <kernel/vfs.h>
 #include <kernel/mm/heap.h>
@@ -32,33 +34,29 @@
 
 
 enum {
-	N_NONE, N_DEVCHAR, N_CLASS, N_NODE0, N_NODE1, N_PCI, N_PCIDRM, N_CONN,
+	N_NONE, N_DEVCHAR, N_CLASS, N_NODE0, N_NODE1, N_PLAT, N_PCIDRM, N_CONN, N_PLATROOT,
 	F_FIRST,
-	F_DEV0 = F_FIRST, F_DEV1, F_UEV0, F_UEV1, F_VERSION,
-	F_PVENDOR, F_PDEVICE, F_PSVENDOR, F_PSDEVICE, F_PREV, F_PCLASS, F_PUEVENT, F_PCONFIG, F_PBOOTVGA,
+	F_DEV0 = F_FIRST, F_DEV1, F_UEV0, F_UEV1, F_VERSION, F_PUEVENT,
 	F_CSTATUS, F_CENABLED, F_CDPMS, F_CMODES, F_FLIP, F_GT, F_POWER, F_ACPI,
 	L_FIRST,
-	L_SUBDRM = L_FIRST, L_SUBPCI, L_DRIVER,
+	L_SUBDRM = L_FIRST, L_SUBPLAT, L_DRIVER, L_DEVICE, L_CARD0, L_RENDER, L_CONNL,
 };
 
 typedef struct { const char *name; int node; } child_t;
 
-static const child_t ch_devchar[] = { { "226:0", N_NODE0 }, { "226:128", N_NODE1 } };
-static const child_t ch_class[]   = { { "card0", N_NODE0 }, { "renderD128", N_NODE1 }, { "card0-X-1", N_CONN },
+static const child_t ch_devchar[] = { { "226:0", L_CARD0 }, { "226:128", L_RENDER } };
+static const child_t ch_class[]   = { { "card0", L_CARD0 }, { "renderD128", L_RENDER }, { "card0-X-1", L_CONNL },
                                       { "version", F_VERSION }, { "ranix_flip", F_FLIP },
                                       { "ranix_gt", F_GT }, { "ranix_power", F_POWER },
                                       { "ranix_acpi_tables", F_ACPI } };
-static const child_t ch_node0[]   = { { "dev", F_DEV0 }, { "uevent", F_UEV0 }, { "subsystem", L_SUBDRM }, { "device", N_PCI } };
-static const child_t ch_node1[]   = { { "dev", F_DEV1 }, { "uevent", F_UEV1 }, { "subsystem", L_SUBDRM }, { "device", N_PCI } };
-static const child_t ch_pci[]     = {
-	{ "uevent", F_PUEVENT }, { "subsystem", L_SUBPCI }, { "driver", L_DRIVER }, { "drm", N_PCIDRM },
-	{ "vendor", F_PVENDOR }, { "device", F_PDEVICE }, { "subsystem_vendor", F_PSVENDOR },
-	{ "subsystem_device", F_PSDEVICE }, { "revision", F_PREV }, { "class", F_PCLASS },
-	{ "config", F_PCONFIG }, { "boot_vga", F_PBOOTVGA },
-};
+static const child_t ch_node0[]   = { { "dev", F_DEV0 }, { "uevent", F_UEV0 }, { "subsystem", L_SUBDRM },
+                                      { "device", L_DEVICE }, { "card0-X-1", N_CONN } };
+static const child_t ch_node1[]   = { { "dev", F_DEV1 }, { "uevent", F_UEV1 }, { "subsystem", L_SUBDRM }, { "device", L_DEVICE } };
+static const child_t ch_plat[]    = { { "uevent", F_PUEVENT }, { "subsystem", L_SUBPLAT }, { "driver", L_DRIVER }, { "drm", N_PCIDRM } };
 static const child_t ch_pcidrm[]  = { { "card0", N_NODE0 }, { "renderD128", N_NODE1 } };
 static const child_t ch_conn[]    = { { "status", F_CSTATUS }, { "enabled", F_CENABLED }, { "dpms", F_CDPMS },
-                                      { "modes", F_CMODES }, { "subsystem", L_SUBDRM } };
+                                      { "modes", F_CMODES }, { "subsystem", L_SUBDRM }, { "device", L_DEVICE } };
+static const child_t ch_platroot[] = { { "simple-framebuffer.0", N_PLAT } };
 
 /* Closed by default: what libdrm and Mesa need to find the device is world-readable,
  * as on Linux; Ranix's own control and diagnostic files are root's alone, and only
@@ -84,9 +82,10 @@ static const child_t *children(int node, int *n)
 	case N_CLASS:   if (!ready) { *n = 1; return &ch_class[3]; } C(ch_class);
 	case N_NODE0:   C(ch_node0);
 	case N_NODE1:   C(ch_node1);
-	case N_PCI:     if (!drm_pci_found) { *n = 4; return ch_pci; } C(ch_pci);   /* platform: no ids */
+	case N_PLAT:    C(ch_plat);
 	case N_PCIDRM:  C(ch_pcidrm);
 	case N_CONN:    C(ch_conn);
+	case N_PLATROOT: C(ch_platroot);
 	}
 #undef C
 	*n = 0;
@@ -100,10 +99,51 @@ static const char *conn_name(void)
 
 static const char *child_name(const child_t *c)
 {
-	return c->node == N_CONN ? conn_name() : c->name;
+	return c->node == N_CONN || c->node == L_CONNL ? conn_name() : c->name;
 }
 
-static vfs_iops_t dir_iops, link_iops;
+/* Where a directory of this tree is, from /sys: below the display's PCI
+ * function, or below its platform device when it has none. Length, or -1. */
+static int home(int node, char *o, int cap)
+{
+	int n;
+	if (node == N_DEVCHAR) { strcpy(o, "/dev/char"); return 9; }
+	if (node == N_CLASS)   { strcpy(o, "/class/drm"); return 10; }
+	if (drm_pci_found) n = sysfs_pci_devpath(drm_sysfs_pci_bdf(), o, cap - 48);
+	else { strcpy(o, "/devices/platform/simple-framebuffer.0"); n = 38; }
+	if (n < 0 || cap < n + 48) return -1;
+	if (node == N_PLATROOT) { n -= 21; o[n] = '\0'; return n; }
+	if (node == N_PLAT) return n;
+	strcpy(o + n, "/drm"); n += 4;
+	if (node == N_PCIDRM) return n;
+	strcpy(o + n, node == N_NODE1 ? "/renderD128" : "/card0"); n += node == N_NODE1 ? 11 : 6;
+	if (node == N_CONN) { o[n++] = '/'; strcpy(o + n, conn_name()); n += (int)strlen(conn_name()); }
+	return n;
+}
+
+/* the link named by node in directory dir, as Linux's relative link */
+static vfs_inode_t *mk_link(int dir, int node)
+{
+	char from[256], to[256];
+	if (home(dir, from, sizeof from) < 0) return NULL;
+	switch (node) {
+	case L_SUBDRM:  strcpy(to, "/class/drm"); break;
+	case L_SUBPLAT: strcpy(to, "/bus/platform"); break;
+	case L_DRIVER:
+		strcpy(to, "/bus/");
+		strcpy(to + 5, drm_display() ? drm_display()->sysfs_driver : "platform/drivers/simple-framebuffer");
+		break;
+	case L_DEVICE:  /* a node's device is the PCI or platform device; a connector's, its card */
+		if (home(dir == N_CONN ? N_NODE0 : N_PLAT, to, sizeof to) < 0) return NULL;
+		break;
+	default:
+		if (home(node == L_CARD0 ? N_NODE0 : node == L_RENDER ? N_NODE1 : N_CONN, to, sizeof to) < 0) return NULL;
+		break;
+	}
+	return sysfs_link(from, to);
+}
+
+static vfs_iops_t dir_iops;
 static vfs_fops_t file_fops, dir_fops;
 static uint64_t ino_next = 0xd2000000ULL;
 
@@ -118,22 +158,19 @@ static vfs_inode_t *mk(int node)
 	in->priv_static = 1;
 	if (node < F_FIRST) {
 		in->mode = S_IFDIR | 0555; in->nlink = 2; in->iops = &dir_iops; in->fops = &dir_fops; in->no_cache = 1;
-	} else if (node < L_FIRST) {
-		in->mode = node_mode(node); in->nlink = 1; in->fops = &file_fops;
-		in->size = node == F_PCONFIG ? 256 : 4096;
 	} else {
-		in->mode = S_IFLNK | 0777; in->nlink = 1; in->iops = &link_iops;
+		in->mode = node_mode(node); in->nlink = 1; in->fops = &file_fops; in->size = 4096;
 	}
 	return in;
 }
 
 static vfs_inode_t *dir_lookup(vfs_inode_t *dir, const char *name)
 {
-	int n;
-	const child_t *c = children((int)(uintptr_t)dir->priv, &n);
+	int n, d = (int)(uintptr_t)dir->priv;
+	const child_t *c = children(d, &n);
 	for (int i = 0; i < n; i++)
-		if (strcmp(child_name(&c[i]), name) == 0) return mk(c[i].node);
-	if ((int)(uintptr_t)dir->priv == N_DEVCHAR) return input_sysfs_devchar_lookup(name);   /* 13:M */
+		if (strcmp(child_name(&c[i]), name) == 0) return c[i].node >= L_FIRST ? mk_link(d, c[i].node) : mk(c[i].node);
+	if (d == N_DEVCHAR) return input_sysfs_devchar_lookup(name);   /* 13:M */
 	return NULL;
 }
 
@@ -157,25 +194,6 @@ static int dir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 	return 0;
 }
 
-static int link_readlink(vfs_inode_t *in, char *buf, size_t sz)
-{
-	const char *t, *drv = drm_display() ? drm_display()->sysfs_driver : "platform/drivers/simple-framebuffer";
-	switch ((int)(uintptr_t)in->priv) {
-	case L_SUBDRM: t = "../../../class/drm"; break;
-	case L_SUBPCI: t = drm_pci_found ? "../../../../bus/pci" : "../../../../bus/platform"; break;
-	default:       t = "../../../../bus/"; break;
-	}
-	char full[96];
-	size_t l = strlen(t), m = (int)(uintptr_t)in->priv == L_DRIVER ? strlen(drv) : 0;
-	memcpy(full, t, l);
-	memcpy(full + l, drv, m);
-	l += m;
-	if (l >= sz) l = sz - 1;
-	memcpy(buf, full, l);
-	buf[l] = 0;
-	return 0;
-}
-
 /* ── file contents ── */
 
 static int puts_(char *o, const char *s) { size_t l = strlen(s); memcpy(o, s, l); return (int)l; }
@@ -186,29 +204,6 @@ static int putdec(char *o, uint32_t v)
 	do { t[n++] = (char)('0' + v % 10); v /= 10; } while (v);
 	while (n) o[i++] = t[--n];
 	return i;
-}
-
-static int puthex(char *o, uint32_t v, int digits, int prefix)
-{
-	const char *h = "0123456789abcdef";
-	int i = 0;
-	if (prefix) { o[i++] = '0'; o[i++] = 'x'; }
-	for (int k = digits - 1; k >= 0; k--) o[i++] = h[(v >> (k * 4)) & 15];
-	return i;
-}
-
-static int puthexu(char *o, uint32_t v, int digits)       /* PCI_ID wants upper case */
-{
-	const char *h = "0123456789ABCDEF";
-	for (int k = digits - 1; k >= 0; k--) *o++ = h[(v >> (k * 4)) & 15];
-	return digits;
-}
-
-static uint32_t cfg(int reg, int bytes)
-{
-	uint32_t v = pci_read32(drm_pci_bus, drm_pci_dev, drm_pci_fn, (uint8_t)(reg & ~3));
-	v >>= (reg & 3) * 8;
-	return bytes == 4 ? v : v & ((1u << (bytes * 8)) - 1);
 }
 
 static int gen(int node, char *o)
@@ -227,33 +222,10 @@ static int gen(int node, char *o)
 		n += puts_(o + n, "DEVTYPE=drm_minor\n");
 		break;
 	case F_VERSION: n += puts_(o, "drm 1.1.0 20060810\n"); break;
-	case F_PVENDOR:   n += puthex(o, cfg(0x00, 2), 4, 1); o[n++] = '\n'; break;
-	case F_PDEVICE:   n += puthex(o, cfg(0x02, 2), 4, 1); o[n++] = '\n'; break;
-	case F_PSVENDOR:  n += puthex(o, cfg(0x2c, 2), 4, 1); o[n++] = '\n'; break;
-	case F_PSDEVICE:  n += puthex(o, cfg(0x2e, 2), 4, 1); o[n++] = '\n'; break;
-	case F_PREV:      n += puthex(o, cfg(0x08, 1), 2, 1); o[n++] = '\n'; break;
-	case F_PCLASS:    n += puthex(o, cfg(0x08, 4) >> 8, 6, 1); o[n++] = '\n'; break;
-	case F_PBOOTVGA:  n += puts_(o, "1\n"); break;
-	case F_PCONFIG:
-		for (int r = 0; r < 256; r += 4) { uint32_t v = cfg(r, 4); memcpy(o + r, &v, 4); }
-		n = 256;
-		break;
-	case F_PUEVENT:
+	case F_PUEVENT:   /* the platform device a display on no PCI bus stands on */
 		n += puts_(o + n, "DRIVER=");
 		n += puts_(o + n, drm_driver_name);
-		if (drm_pci_found) {
-			n += puts_(o + n, "\nPCI_CLASS=");
-			n += puthexu(o + n, cfg(0x08, 4) >> 8, 6);
-			n += puts_(o + n, "\nPCI_ID=");
-			n += puthexu(o + n, cfg(0x00, 2), 4); o[n++] = ':'; n += puthexu(o + n, cfg(0x02, 2), 4);
-			n += puts_(o + n, "\nPCI_SUBSYS_ID=");
-			n += puthexu(o + n, cfg(0x2c, 2), 4); o[n++] = ':'; n += puthexu(o + n, cfg(0x2e, 2), 4);
-			n += puts_(o + n, "\nPCI_SLOT_NAME=0000:");
-			n += puthex(o + n, drm_pci_bus, 2, 0); o[n++] = ':';
-			n += puthex(o + n, drm_pci_dev, 2, 0); o[n++] = '.';
-			o[n++] = (char)('0' + drm_pci_fn);
-		}
-		o[n++] = '\n';
+		n += puts_(o + n, "\nMODALIAS=platform:simple-framebuffer\n");
 		break;
 	case F_CSTATUS:  n += puts_(o, drm_kms_connector_status() ? "connected\n" : "disconnected\n"); break;
 	case F_CENABLED: n += puts_(o, "enabled\n"); break;
@@ -371,8 +343,9 @@ static ssize_t file_write(vfs_file_t *f, const void *buf, size_t len)
 		if (len >= sizeof(text)) return -EINVAL_;
 		if (copy_fop_from_user(text, buf, len) != 0) return -EFAULT_;
 		int n = gen(node, env);
-		return uevent_synth(text, len, node == F_UEV0 ? "/class/drm/card0" : "/class/drm/renderD128",
-		                    "drm", env, (size_t)n);
+		char path[256];
+		if (home(node == F_UEV0 ? N_NODE0 : N_NODE1, path, sizeof path) < 0) return -ENODEV_;
+		return uevent_synth(text, len, path, "drm", env, (size_t)n);
 	}
 	if (node != F_FLIP && node != F_GT) return -EACCES_;
 	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM_;
@@ -395,12 +368,23 @@ static ssize_t file_write(vfs_file_t *f, const void *buf, size_t len)
 }
 
 static vfs_iops_t dir_iops  = { .lookup = dir_lookup, .readdir = dir_readdir };
-static vfs_iops_t link_iops = { .readlink = link_readlink };
 static vfs_fops_t file_fops = { .read = file_read, .write = file_write };
 static vfs_fops_t dir_fops  = { 0 };
 
-/* the two directories sysfs.c hands out: /sys/dev/char and /sys/class/drm */
+/* The function the display is on, as bus << 8 | dev << 3 | fn, once its
+ * driver is up (Linux makes the drm directory when the driver binds); else -1 */
+int drm_sysfs_pci_bdf(void)
+{
+	return drm_pci_found && drm_is_ready() ? (drm_pci_bus << 8) | (drm_pci_dev << 3) | drm_pci_fn : -1;
+}
+
+/* the directories sysfs.c hands out: /sys/dev/char, /sys/class/drm, the drm
+ * directory in the display's PCI function, and /sys/devices/platform when
+ * the display is on no PCI bus */
+int drm_sysfs_platform(void) { return !drm_pci_found && drm_is_ready(); }
+
 vfs_inode_t *drm_sysfs_root(const char *which)
 {
-	return mk(strcmp(which, "dev/char") == 0 ? N_DEVCHAR : N_CLASS);
+	if (strcmp(which, "devices/platform") == 0) return drm_sysfs_platform() ? mk(N_PLATROOT) : NULL;
+	return mk(strcmp(which, "dev/char") == 0 ? N_DEVCHAR : strcmp(which, "pci/drm") == 0 ? N_PCIDRM : N_CLASS);
 }

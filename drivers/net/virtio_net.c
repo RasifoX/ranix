@@ -680,6 +680,7 @@ void virtio_net_pci_init(void)
     for (int n = 0; n < VNET_PCI_MAX; n++) {
         if (pci_find_nth(0x1AF4, 0x1000, n, &bus, &devn, &fn) != 0) break;
         virtio_net_pci_one(n, bus, devn, fn);
+        pci_set_driver(bus, devn, fn, "virtio-pci");
     }
     if (!g_pci_n) {
         kprintf(KERN_DEBUG "virtio_net: not found on pci\n");

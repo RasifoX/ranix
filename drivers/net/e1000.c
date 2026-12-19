@@ -546,6 +546,7 @@ void e1000_init(void)
     dev->priv       = e;
     dev->rx_lock    = (spinlock_t)SPINLOCK_INIT;
     net_register(dev);
+    pci_set_driver(e->bus, e->dev, e->fn, "e1000");
 
     kprintf(KERN_INFO "e1000: 8086:%04x at %02x:%02x.%u, polled\n",
             e->did, e->bus, e->dev, e->fn);

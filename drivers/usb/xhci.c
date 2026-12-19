@@ -539,7 +539,7 @@ void xhci_init(void)
 	uint8_t bus, dev, fn;
 	for (int k = 0; n_hc < MAX_HC && pci_find_class_nth(0x0C, 0x03, 0x30, k, &bus, &dev, &fn) == 0; k++) {
 		xhci_t *x = &g_hc[n_hc];
-		if (xhci_init_one(x, bus, dev, fn) == 0) n_hc++;
+		if (xhci_init_one(x, bus, dev, fn) == 0) { n_hc++; pci_set_driver(bus, dev, fn, "xhci_hcd"); }
 		else memset(x, 0, sizeof(*x));
 	}
 	if (!n_hc) return;   /* no xHCI controller */

@@ -392,6 +392,7 @@ void ahci_init(void)
 
 	uint64_t abar = pci_read32(bus, dev, fn, PCI_BAR5) & ~0xFUL;
 	if (!abar) return;
+	pci_set_driver(bus, dev, fn, "ahci");
 	g_ahci.abar = (volatile uint32_t *)ioremap(abar, 0x2000,
 	                                            VM_READ | VM_WRITE | VM_NOCACHE | VM_DEVICE);
 	/* Firmware need not leave these on, and without bus mastering DMA never runs. */

@@ -1077,6 +1077,9 @@ void drm_init(void)
 	if (hw) {
 		strcpy(drm_driver_name, hw->name);
 		if (hw->driver) drm_drv = hw->driver();   /* GEM/execbuffer ioctls; the GPU itself starts on first use */
+		/* a driver of the PCI function says so there (sysfs driver link, DRIVER=) */
+		if (drm_pci_found && hw->sysfs_driver && strncmp(hw->sysfs_driver, "pci/drivers/", 12) == 0)
+			pci_set_driver(b, dv, fn, hw->sysfs_driver + 12);
 	}
 	drm_ready = 1;
 	devfs_register_device_gid("dri/card0", S_IFCHR | 0660, DEVFS_GID_VIDEO, (DRM_MAJOR << 8) | 0, &drm_fops);

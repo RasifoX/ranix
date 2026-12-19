@@ -903,7 +903,18 @@ void mqueue_fs_register(void);   /* kernel/sys/syscall_ipc.c */
 void hugetlbfs_register(void);
 
 /* sysfs subtrees that drivers provide */
-vfs_inode_t *drm_sysfs_root(const char *where);   /* drivers/gpu/drm/drm_sysfs.c */
+/* drivers/gpu/drm/drm_sysfs.c: "dev/char", "class/drm", "pci/drm" (the drm
+ * directory of the display's PCI function, drm_sysfs_pci_bdf(); -1 for none),
+ * or "devices/platform" (there when drm_sysfs_platform(): a display on no PCI bus) */
+vfs_inode_t *drm_sysfs_root(const char *where);
+int drm_sysfs_pci_bdf(void);
+int drm_sysfs_platform(void);
+/* kernel/fs/sysfs.c: a symlink in sysfs directory from to to, both given from
+ * /sys ("/class/drm", "/devices/..."), in Linux's relative form; and the
+ * directory of PCI function bdf (bus << 8 | dev << 3 | fn) in /sys/devices,
+ * its length or -1 */
+vfs_inode_t *sysfs_link(const char *from, const char *to);
+int sysfs_pci_devpath(int bdf, char *o, int cap);
 /* drivers/input/input_sysfs.c: "class/input" or "devices/virtual"; and the
  * 13:M entries of /sys/dev/char, listed after DRM's */
 vfs_inode_t *input_sysfs_root(const char *which);

@@ -1088,6 +1088,7 @@ void rtl8168_init(void)
     dev->priv       = r;
     dev->rx_lock    = (spinlock_t)SPINLOCK_INIT;
     net_register(dev);
+    pci_set_driver(r->bus, r->dev, r->fn, "r8169");   /* Linux drives this family with r8169 */
     if (rtl_dma_alloc(&r->tally, 64) != 0)
         r->tally.virt = NULL;
     hwdiag_register(rtl_diag);

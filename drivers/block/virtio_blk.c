@@ -197,6 +197,7 @@ void virtio_blk_init(void)
 		return;
 	}
 
+	pci_set_driver(bus, devn, fn, "virtio-pci");
 	/* enable I/O + Bus Master */
 	uint16_t cmd = pci_read16(bus, devn, fn, PCI_COMMAND);
 	pci_write16(bus, devn, fn, PCI_COMMAND, cmd | PCI_CMD_IO | PCI_CMD_MASTER);

@@ -39,6 +39,13 @@ int pci_func_at(int i, uint8_t *bus, uint8_t *devn, uint8_t *fn, uint32_t *id, u
 #define PCI_RES_MEM64    0x00100000u
 int pci_func_index(uint8_t bus, uint8_t devn, uint8_t fn);
 int pci_func_resource(int i, int r, uint64_t *start, uint64_t *size, uint32_t *flags);
+/* The bridge function i sits behind (its index), or -1 on a root bus. */
+int pci_func_parent(int i);
+/* A driver that took a function names itself with Linux's name for that
+ * driver ("ahci", "i915"): /sys/bus/pci/drivers/NAME, the function's driver
+ * link and DRIVER= in its uevent. name must stay (a string constant). */
+void pci_set_driver(uint8_t bus, uint8_t devn, uint8_t fn, const char *name);
+const char *pci_func_driver(int i);
 int pci_find(uint16_t vendor, uint16_t device, uint8_t *bus, uint8_t *devn, uint8_t *fn);
 int pci_find_nth(uint16_t vendor, uint16_t device, int n, uint8_t *bus, uint8_t *devn, uint8_t *fn);
 int pci_find_class(uint8_t cls, uint8_t sub, uint8_t prog, uint8_t *bus, uint8_t *devn, uint8_t *fn);

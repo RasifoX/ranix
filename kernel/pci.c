@@ -47,7 +47,13 @@ void pci_write8(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg, uint8_t v)
  * are kept; a driver reads everything else live. */
 #define PCI_MAX_FUNCS 512
 typedef struct { uint64_t start, size; uint32_t flags; } pci_res_t;
-typedef struct { uint8_t b, d, f; uint32_t id, cls; pci_res_t res[PCI_NUM_RES]; } pci_func_t;
+/* up: the index of the bridge the function sits behind (its bus is that
+ * bridge's secondary bus), -1 on a root bus. driver: the Linux name of the
+ * driver that took it, NULL while none has. */
+typedef struct {
+	uint8_t b, d, f; uint32_t id, cls; pci_res_t res[PCI_NUM_RES];
+	int up, sec; const char *driver;
+} pci_func_t;
 static pci_func_t pci_funcs[PCI_MAX_FUNCS];
 static int pci_nfuncs;
 static volatile int pci_state;   /* 0 not read, 1 being read, 2 read */
@@ -126,6 +132,25 @@ static void pci_size_bars(pci_func_t *p)
 			}
 }
 
+/* Which bridge each function is behind, from the bus numbers the firmware gave
+ * the bridges: a PCI-to-PCI (header type 1) or CardBus (2) bridge forwards its
+ * secondary bus, so a function on that bus is its child, as Linux nests them
+ * in /sys/devices. A bus no bridge forwards is a root bus (a host bridge's). */
+static void pci_link_bridges(void)
+{
+	for (int j = 0; j < pci_nfuncs; j++) {
+		pci_func_t *p = &pci_funcs[j];
+		int hdr = (int)((pci_read32(p->b, p->d, p->f, 0x0C) >> 16) & 0x7F);
+		int s = (int)((pci_read32(p->b, p->d, p->f, 0x18) >> 8) & 0xFF);
+		p->sec = (hdr == 1 || hdr == 2) && s != p->b ? s : -1;
+	}
+	for (int i = 0; i < pci_nfuncs; i++) {
+		pci_funcs[i].up = -1;
+		for (int j = 0; j < pci_nfuncs; j++)
+			if (pci_funcs[j].sec == pci_funcs[i].b) { pci_funcs[i].up = j; break; }
+	}
+}
+
 static void pci_scan(void)
 {
 	int n = 0;
@@ -159,6 +184,7 @@ static void pci_ensure(void)
 	int zero = 0;
 	if (__atomic_compare_exchange_n(&pci_state, &zero, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 		pci_scan();
+		pci_link_bridges();
 		__atomic_store_n(&pci_state, 2, __ATOMIC_RELEASE);
 		return;
 	}
@@ -181,6 +207,24 @@ int pci_func_resource(int i, int r, uint64_t *start, uint64_t *size, uint32_t *f
 	if (i < 0 || i >= pci_nfuncs || r < 0 || r >= PCI_NUM_RES) return -1;
 	*start = pci_funcs[i].res[r].start; *size = pci_funcs[i].res[r].size; *flags = pci_funcs[i].res[r].flags;
 	return 0;
+}
+
+int pci_func_parent(int i)
+{
+	pci_ensure();
+	return i < 0 || i >= pci_nfuncs ? -1 : pci_funcs[i].up;
+}
+
+void pci_set_driver(uint8_t b, uint8_t d, uint8_t f, const char *name)
+{
+	int i = pci_func_index(b, d, f);
+	if (i >= 0) __atomic_store_n(&pci_funcs[i].driver, name, __ATOMIC_RELEASE);
+}
+
+const char *pci_func_driver(int i)
+{
+	pci_ensure();
+	return i < 0 || i >= pci_nfuncs ? NULL : __atomic_load_n(&pci_funcs[i].driver, __ATOMIC_ACQUIRE);
 }
 
 int pci_func_at(int i, uint8_t *b, uint8_t *d, uint8_t *f, uint32_t *id, uint32_t *cls)

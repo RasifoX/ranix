@@ -89,7 +89,8 @@ static vfs_iops_t sysfs_root_iops, sysfs_kernel_iops, sysfs_class_iops,
                   sysfs_hugepages2m_iops, sysfs_pstore_iops, sysfs_loopdir_iops, sysfs_queuedir_iops,
                   sysfs_devroot_iops, sysfs_devblock_iops, sysfs_devlink_iops,
                   sysfs_classblock_iops, sysfs_firmware_iops, sysfs_efi_iops, sysfs_empty_iops,
-                  sysfs_sublink_iops, sysfs_ttyclass_iops, sysfs_ttydev_iops;
+                  sysfs_sublink_iops, sysfs_ttyclass_iops, sysfs_ttydev_iops,
+                  sysfs_pcidrivers_iops, sysfs_pcidrv_iops, sysfs_pciroot_iops;
 static vfs_fops_t sysfs_file_fops;
 static vfs_inode_t *sysfs_blocklink(int i);
 static const struct { const char *name; uint8_t maj, min; } sysfs_ttys[] = {
@@ -246,6 +247,8 @@ static int sysfs_pci_more(int type, int bdf, char *tmp)
 	case SF_PCI_MODALIAS: case SF_PCI_UEVENT: {
 		char *o = tmp;
 		if (type == SF_PCI_UEVENT) {
+			const char *drv = pci_func_driver(pci_func_index(b, d, f));
+			if (drv) { n += put_str(o + n, "DRIVER="); n += put_str(o + n, drv); o[n++] = '\n'; }
 			n += put_str(o + n, "PCI_CLASS="); n += put_hex(o + n, cls, 6, 1);
 			n += put_str(o + n, "\nPCI_ID="); n += put_hex(o + n, id & 0xffff, 4, 1); o[n++] = ':';
 			n += put_hex(o + n, id >> 16, 4, 1);
@@ -574,7 +577,7 @@ static int sysfs_may_turn(int type)
  * The file is root's (0644), as on Linux. */
 static ssize_t sysfs_uevent_write(sysfs_priv_t *pr, const void *buf, size_t len)
 {
-	char kbuf[512], env[160], path[80];
+	char kbuf[512], env[320], path[256];
 	if (len >= sizeof(kbuf)) return -EINVAL;
 	if (copy_fop_from_user(kbuf, buf, len) != 0) return -EFAULT;
 	const char *subsys;
@@ -585,6 +588,10 @@ static ssize_t sysfs_uevent_write(sysfs_priv_t *pr, const void *buf, size_t len)
 		n = blk_uevent_env(b, env);
 		blk_devpath(b, path);
 		subsys = "block";
+	} else if (pr->type == SF_PCI_UEVENT) {
+		n = sysfs_pci_more(SF_PCI_UEVENT, pr->dev, env);
+		if (sysfs_pci_devpath(pr->dev, path, sizeof path) < 0) return -ENODEV;
+		subsys = "pci";
 	} else if (pr->type == SF_TTY_UEVENT) {
 		n = sysfs_tty_fill(SF_TTY_UEVENT, pr->dev, env);
 		if (n <= 0) return -ENODEV;
@@ -607,7 +614,7 @@ static ssize_t sysfs_uevent_write(sysfs_priv_t *pr, const void *buf, size_t len)
 static ssize_t sysfs_file_write(vfs_file_t *f, const void *buf, size_t len)
 {
 	sysfs_priv_t *pr = f->inode->priv;
-	if (pr && (pr->type == SF_BLK_UEVENT || pr->type == SF_NET_UEVENT || pr->type == SF_TTY_UEVENT))
+	if (pr && (pr->type == SF_BLK_UEVENT || pr->type == SF_NET_UEVENT || pr->type == SF_TTY_UEVENT || pr->type == SF_PCI_UEVENT))
 		return sysfs_uevent_write(pr, buf, len);
 	if (!pr || (pr->type != SF_BACKLIGHT && pr->type != SF_CSTATE && pr->type != SF_NR_HUGEPAGES && pr->type != SF_KEYMAP && pr->type != SF_VOLUME && pr->type != SF_TOUCHPAD && pr->type != SF_ZRAM_DISKSIZE)) return -EINVAL;
 	char kbuf[32];
@@ -951,12 +958,132 @@ static int sysfs_cgroup_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *ou
 	return 0;
 }
 
-/* ── /sys/bus/pci/devices ────────────────────────────────────── */
-/* the functions the PCI layer found (every bus, multifunction as Linux reads it) */
-static int pci_nth_device(uint32_t idx, uint8_t *bus, uint8_t *dev, uint8_t *fn)
+/* ── /sys/bus/pci and the PCI tree in /sys/devices ───────────────
+ * Linux lays PCI functions out as the hardware nests them: a root bus (a host
+ * bridge's) is /sys/devices/pci0000:BB, each function a directory named by its
+ * address under the bridge it sits behind, and /sys/bus/pci/devices/ADDR is a
+ * link into that tree. udev finds a device's parents by walking up the
+ * directories above it (ID_PATH, Xorg's matching of card0 to its PCI function
+ * so it opens the card once), so the class devices a function drives hang
+ * below it too (drm/card0). */
+static int pci_bdf_at(int i)
 {
-	return pci_func_at((int)idx, bus, dev, fn, NULL, NULL);
+	uint8_t b, d, f;
+	return pci_func_at(i, &b, &d, &f, NULL, NULL) ? -1 : (b << 8) | (d << 3) | f;
 }
+static int pci_bdf_index(int bdf)
+{
+	return pci_func_index((uint8_t)((bdf >> 8) & 0xff), (uint8_t)((bdf >> 3) & 0x1f), (uint8_t)(bdf & 7));
+}
+/* "0000:bb:dd.f", 12 characters */
+static int put_bdf(char *o, int bdf)
+{
+	int n = put_str(o, "0000:");
+	n += put_hex(o + n, (uint64_t)(bdf >> 8) & 0xff, 2, 0); o[n++] = ':';
+	n += put_hex(o + n, (uint64_t)(bdf >> 3) & 0x1f, 2, 0); o[n++] = '.';
+	o[n++] = (char)('0' + (bdf & 7));
+	o[n] = '\0';
+	return n;
+}
+static int sysfs_hexv(char c)
+{
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+	return -1;
+}
+/* the function a name "0000:bb:dd.f" stands for, if the bus has it; else -1 */
+static int parse_bdf(const char *s)
+{
+	if (strlen(s) != 12 || memcmp(s, "0000:", 5) || s[7] != ':' || s[10] != '.') return -1;
+	int b1 = sysfs_hexv(s[5]), b2 = sysfs_hexv(s[6]), d1 = sysfs_hexv(s[8]), d2 = sysfs_hexv(s[9]);
+	int f = s[11] - '0';
+	if (b1 < 0 || b2 < 0 || d1 < 0 || d2 < 0 || f < 0 || f > 7 || (d1 << 4 | d2) > 31) return -1;
+	int bdf = (b1 << 12) | (b2 << 8) | ((d1 << 4 | d2) << 3) | f;
+	return pci_bdf_index(bdf) < 0 ? -1 : bdf;
+}
+
+/* The function's directory below /sys: "/devices/pci0000:RR/<bridge>/.../<addr>",
+ * its bridges outermost first. A loop of bridges (bus numbers a firmware got
+ * wrong) is cut where it closes. Length, or -1 when it does not fit in cap. */
+int sysfs_pci_devpath(int bdf, char *o, int cap)
+{
+	int i = pci_bdf_index(bdf), nf = pci_func_count(), depth = 0;
+	if (i < 0) return -1;
+	for (int u = pci_func_parent(i); u >= 0 && depth < nf; u = pci_func_parent(u)) depth++;
+	int top = i;
+	for (int k = 0; k < depth; k++) top = pci_func_parent(top);
+	if (cap < 20 + 13 * (depth + 1)) return -1;
+	int n = put_str(o, "/devices/pci0000:");
+	n += put_hex(o + n, (uint64_t)(pci_bdf_at(top) >> 8) & 0xff, 2, 0);
+	for (int k = depth; k >= 0; k--) {   /* the function k levels below it, from the top down */
+		int at = i;
+		for (int s = 0; s < k; s++) at = pci_func_parent(at);
+		o[n++] = '/';
+		n += put_bdf(o + n, pci_bdf_at(at));
+	}
+	o[n] = '\0';
+	return n;
+}
+
+/* The link Linux's sysfs makes in directory from to to (both below /sys,
+ * "/a/b"): up to the nearest directory that holds both and lies above to,
+ * then down. So card0's device link is "../../../0000:00:02.0", not "../..":
+ * programs take the function's address from the link's last name. */
+static int sysfs_relpath(const char *from, const char *to, char *buf, size_t sz)
+{
+	int nf = 0, nt = 0, common = 0;
+	for (const char *p = from; *p; p++) nf += *p == '/';
+	for (const char *p = to; *p; p++) nt += *p == '/';
+	for (size_t i = 1; from[0] == '/' && to[0] == '/'; i++) {
+		char x = from[i], y = to[i];
+		int ex = x == '/' || !x, ey = y == '/' || !y;
+		if (ex && ey) { common++; if (!x || !y) break; continue; }
+		if (x != y || ex || ey) break;
+	}
+	if (common > nt - 1) common = nt - 1;
+	const char *rest = to;
+	for (int k = 0; k <= common; k++) rest = strchr(rest + (k ? 1 : 0), '/');
+	size_t n = 0, rl = strlen(rest + 1);
+	if ((size_t)(nf - common) * 3 + rl + 1 > sz) return -ENAMETOOLONG;
+	for (int k = 0; k < nf - common; k++) { memcpy(buf + n, "../", 3); n += 3; }
+	memcpy(buf + n, rest + 1, rl + 1);
+	if (!rl && n) buf[n - 1] = '\0';   /* the target is a directory above: no trailing slash */
+	return 0;
+}
+
+static int sysfs_pathlink_readlink(vfs_inode_t *in, char *buf, size_t sz)
+{
+	const char *t = in->priv;
+	size_t l = t ? strlen(t) : 0;
+	if (!t || !sz) return -ENOENT;
+	if (l >= sz) return -ENAMETOOLONG;
+	memcpy(buf, t, l + 1);
+	return 0;
+}
+static vfs_iops_t sysfs_pathlink_iops = { .readlink = sysfs_pathlink_readlink };
+
+/* A link in directory from to to, both paths below /sys: Linux's relative form */
+vfs_inode_t *sysfs_link(const char *from, const char *to)
+{
+	char t[256];
+	if (sysfs_relpath(from, to, t, sizeof t) != 0) return NULL;
+	size_t l = strlen(t);
+	char *s = kmalloc(l + 1);
+	vfs_inode_t *in = s ? kmalloc(sizeof(*in)) : NULL;
+	if (!in) { if (s) kfree(s); return NULL; }
+	memcpy(s, t, l + 1);
+	memset(in, 0, sizeof(*in));
+	in->ino      = sys_ino_alloc();
+	in->mode     = S_IFLNK | 0777;
+	in->nlink    = 1;
+	in->refcount = 1;
+	in->size     = l;
+	in->iops     = &sysfs_pathlink_iops;
+	in->priv     = s;
+	return in;
+}
+
 static vfs_inode_t *sysfs_bus_lookup(vfs_inode_t *dir, const char *name)
 {
 	(void)dir;
@@ -975,9 +1102,9 @@ static vfs_inode_t *sysfs_pci_lookup(vfs_inode_t *dir, const char *name)
 {
 	(void)dir;
 	if (strcmp(name, "devices") == 0) return sysfs_dir(&sysfs_pcidev_iops, -1);
-	/* the bus's drivers, as Linux lays a bus out: none are bound through it
-	 * here, and udev's subsystem scan (up to v241) failed when it was missing */
-	if (strcmp(name, "drivers") == 0) return sysfs_dir(&sysfs_empty_iops, -1);
+	/* the bus's drivers, as Linux lays a bus out (udev's subsystem scan up to
+	 * v241 failed when the directory was missing) */
+	if (strcmp(name, "drivers") == 0) return sysfs_dir(&sysfs_pcidrivers_iops, -1);
 	return NULL;
 }
 static int sysfs_pci_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
@@ -989,40 +1116,90 @@ static int sysfs_pci_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 	put_str(out->name, names[idx]); out->name[strlen(names[idx])] = '\0';
 	return 0;
 }
-/* one entry per present PCI function, named 0000:BB:DD.F */
+/* /sys/bus/pci/devices: a link per function into the tree, named 0000:BB:DD.F */
 static int sysfs_pcidev_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	(void)dir;
-	uint8_t b, d, f;
-	if (pci_nth_device(idx, &b, &d, &f) != 0) return -1;
-	const char *hx = "0123456789abcdef";
-	char *p = out->name;
-	*p++='0';*p++='0';*p++='0';*p++='0';*p++=':';
-	*p++=hx[b>>4];*p++=hx[b&15];*p++=':';
-	*p++=hx[d>>4];*p++=hx[d&15];*p++='.';
-	*p++=hx[f&7];*p='\0';
-	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+	int bdf = pci_bdf_at((int)idx);
+	if (bdf < 0) return -1;
+	put_bdf(out->name, bdf);
+	out->ino = sys_ino_alloc(); out->mode = S_IFLNK | 0777; out->next_off = idx + 1;
 	return 0;
 }
-/* /sys/bus/pci/devices/<addr>: vendor, device id files */
-static int sysfs_hexv(char c)
+/* a link from directory from to function bdf's directory */
+static vfs_inode_t *pci_link_to(const char *from, int bdf)
 {
-	if (c >= '0' && c <= '9') return c - '0';
-	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-	return -1;
+	char p[256];
+	return sysfs_pci_devpath(bdf, p, sizeof p) < 0 ? NULL : sysfs_link(from, p);
 }
 static vfs_inode_t *sysfs_pcidev_lookup(vfs_inode_t *dir, const char *name)
 {
 	(void)dir;
-	if (strlen(name) < 12) return NULL;                 /* 0000:bb:dd.f */
-	int bb = (sysfs_hexv(name[5]) << 4) | sysfs_hexv(name[6]);
-	int dd = (sysfs_hexv(name[8]) << 4) | sysfs_hexv(name[9]);
-	int f  = sysfs_hexv(name[11]);
-	if (bb < 0 || dd < 0 || f < 0) return NULL;
-	if (pci_read16((uint8_t)bb, (uint8_t)dd, (uint8_t)f, PCI_VENDOR_ID) == 0xffff) return NULL;
-	return sysfs_dir(&sysfs_pcidev_entry_iops, (bb << 8) | (dd << 3) | f);
+	int bdf = parse_bdf(name);
+	return bdf < 0 ? NULL : pci_link_to("/bus/pci/devices", bdf);
 }
+
+/* /sys/bus/pci/drivers/NAME: one directory per driver that took a function,
+ * holding a link to each function it took. The first function a name is seen
+ * on stands for it (dev = that function's index). */
+static int pci_driver_first(int i)
+{
+	const char *nm = pci_func_driver(i);
+	if (!nm) return 0;
+	for (int j = 0; j < i; j++) {
+		const char *o = pci_func_driver(j);
+		if (o && strcmp(o, nm) == 0) return 0;
+	}
+	return 1;
+}
+static vfs_inode_t *sysfs_pcidrivers_lookup(vfs_inode_t *dir, const char *name)
+{
+	(void)dir;
+	for (int i = 0; i < pci_func_count(); i++)
+		if (pci_driver_first(i) && strcmp(pci_func_driver(i), name) == 0) return sysfs_dir(&sysfs_pcidrv_iops, i);
+	return NULL;
+}
+static int sysfs_pcidrivers_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	(void)dir;
+	for (; (int)idx < pci_func_count(); idx++) {
+		if (!pci_driver_first((int)idx)) continue;
+		const char *nm = pci_func_driver((int)idx);
+		out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+		put_str(out->name, nm); out->name[strlen(nm)] = '\0';
+		return 0;
+	}
+	return -1;
+}
+static const char *pcidrv_name(vfs_inode_t *dir)
+{
+	sysfs_priv_t *pr = dir->priv;
+	return pr ? pci_func_driver(pr->dev) : NULL;
+}
+static vfs_inode_t *sysfs_pcidrv_lookup(vfs_inode_t *dir, const char *name)
+{
+	const char *nm = pcidrv_name(dir);
+	int bdf = parse_bdf(name);
+	const char *d = bdf < 0 ? NULL : pci_func_driver(pci_bdf_index(bdf));
+	if (!nm || !d || strcmp(d, nm)) return NULL;
+	char from[96];
+	int n = put_str(from, "/bus/pci/drivers/");
+	put_str(from + n, nm); from[n + strlen(nm)] = '\0';
+	return pci_link_to(from, bdf);
+}
+static int sysfs_pcidrv_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	const char *nm = pcidrv_name(dir);
+	for (; nm && (int)idx < pci_func_count(); idx++) {
+		const char *d = pci_func_driver((int)idx);
+		if (!d || strcmp(d, nm)) continue;
+		put_bdf(out->name, pci_bdf_at((int)idx));
+		out->ino = sys_ino_alloc(); out->mode = S_IFLNK | 0777; out->next_off = idx + 1;
+		return 0;
+	}
+	return -1;
+}
+
 static const struct { const char *name; int type; } pcidev_files[] = {
 	{ "vendor", SF_PCI_VENDOR }, { "device", SF_PCI_DEVICE },
 	{ "capabilities", SF_PCI_CAPS }, { "class", SF_PCI_CLASS }, { "revision", SF_PCI_REV },
@@ -1039,6 +1216,28 @@ static unsigned pcidev_nfiles(int bdf)
 	uint32_t cls = pci_read32((uint8_t)((bdf >> 8) & 0xff), (uint8_t)((bdf >> 3) & 0x1f), (uint8_t)(bdf & 7), 0x08) >> 8;
 	return cls == 0x030000 ? nf : nf - 1;
 }
+
+/* What else a function's directory holds after its files: the subsystem and
+ * driver links, the functions behind it when it is a bridge, and the class
+ * devices it drives. Slot k of these: its name (NULL when absent here), its
+ * mode, and for a function behind it that function. */
+#define PCIFN_SUBSYS 0
+#define PCIFN_DRIVER 1
+#define PCIFN_DRM    2
+#define PCIFN_KIDS   3
+static const char *pcifn_slot(int bdf, int k, uint32_t *mode, char *nbuf)
+{
+	*mode = S_IFLNK | 0777;
+	if (k == PCIFN_SUBSYS) return "subsystem";
+	if (k == PCIFN_DRIVER) return pci_func_driver(pci_bdf_index(bdf)) ? "driver" : NULL;
+	*mode = S_IFDIR | 0555;
+	if (k == PCIFN_DRM) return drm_sysfs_pci_bdf() == bdf ? "drm" : NULL;
+	int j = k - PCIFN_KIDS, me = pci_bdf_index(bdf);
+	if (j < 0 || j >= pci_func_count() || me < 0 || pci_func_parent(j) != me) return NULL;
+	put_bdf(nbuf, pci_bdf_at(j));
+	return nbuf;
+}
+
 static vfs_inode_t *sysfs_pcidev_entry_lookup(vfs_inode_t *dir, const char *name)
 {
 	sysfs_priv_t *pr = dir->priv;
@@ -1046,20 +1245,86 @@ static vfs_inode_t *sysfs_pcidev_entry_lookup(vfs_inode_t *dir, const char *name
 	unsigned nf = pcidev_nfiles(bdf);
 	for (unsigned i = 0; i < nf; i++)
 		if (strcmp(pcidev_files[i].name, name) == 0) {
-			vfs_inode_t *in = sysfs_file(pcidev_files[i].type, bdf);
+			vfs_inode_t *in = pcidev_files[i].type == SF_PCI_UEVENT ? sysfs_file_rw(SF_PCI_UEVENT, bdf)
+			                                                         : sysfs_file(pcidev_files[i].type, bdf);
 			if (in && pcidev_files[i].type == SF_PCI_CONFIG) in->size = 256;   /* stat says how much, as Linux does */
 			return in;
 		}
+	char me[256];
+	if (sysfs_pci_devpath(bdf, me, sizeof me) < 0) return NULL;
+	if (strcmp(name, "subsystem") == 0) return sysfs_link(me, "/bus/pci");
+	const char *drv = pci_func_driver(pci_bdf_index(bdf));
+	if (drv && strcmp(name, "driver") == 0) {
+		char to[96];
+		int n = put_str(to, "/bus/pci/drivers/");
+		put_str(to + n, drv); to[n + strlen(drv)] = '\0';
+		return sysfs_link(me, to);
+	}
+	if (strcmp(name, "drm") == 0 && drm_sysfs_pci_bdf() == bdf) return drm_sysfs_root("pci/drm");
+	int kid = parse_bdf(name);
+	if (kid >= 0 && pci_func_parent(pci_bdf_index(kid)) == pci_bdf_index(bdf))
+		return sysfs_dir(&sysfs_pcidev_entry_iops, kid);
 	return NULL;
 }
 static int sysfs_pcidev_entry_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	sysfs_priv_t *pr = dir->priv;
-	if (idx >= pcidev_nfiles(pr ? pr->dev : 0)) return -1;
-	out->ino = sys_ino_alloc(); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
-	put_str(out->name, pcidev_files[idx].name);
-	out->name[strlen(pcidev_files[idx].name)] = '\0';
-	return 0;
+	int bdf = pr ? pr->dev : 0;
+	unsigned nf = pcidev_nfiles(bdf);
+	if (idx < nf) {
+		out->ino = sys_ino_alloc(); out->next_off = idx + 1;
+		out->mode = pcidev_files[idx].type == SF_PCI_UEVENT ? S_IFREG | 0644 : S_IFREG | 0444;
+		put_str(out->name, pcidev_files[idx].name);
+		out->name[strlen(pcidev_files[idx].name)] = '\0';
+		return 0;
+	}
+	for (uint32_t k = idx - nf; (int)k < PCIFN_KIDS + pci_func_count(); k++) {
+		uint32_t mode;
+		const char *nm = pcifn_slot(bdf, (int)k, &mode, out->name);
+		if (!nm) continue;
+		if (nm != out->name) { put_str(out->name, nm); out->name[strlen(nm)] = '\0'; }
+		out->ino = sys_ino_alloc(); out->mode = mode; out->next_off = nf + k + 1;
+		return 0;
+	}
+	return -1;
+}
+
+/* /sys/devices/pci0000:BB: the functions on root bus BB (dev = BB) */
+static int pci_on_root(int i, int bus)
+{
+	return pci_func_parent(i) < 0 && (pci_bdf_at(i) >> 8) == bus;
+}
+static vfs_inode_t *sysfs_pciroot_lookup(vfs_inode_t *dir, const char *name)
+{
+	sysfs_priv_t *pr = dir->priv;
+	int bdf = parse_bdf(name);
+	if (strcmp(name, "uevent") == 0) return sysfs_file(0, -1);   /* empty, as Linux's */
+	if (!pr || bdf < 0 || !pci_on_root(pci_bdf_index(bdf), pr->dev)) return NULL;
+	return sysfs_dir(&sysfs_pcidev_entry_iops, bdf);
+}
+static int sysfs_pciroot_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	sysfs_priv_t *pr = dir->priv;
+	if (idx == 0) {
+		out->ino = sys_ino_alloc(); out->mode = S_IFREG | 0444; out->next_off = 1;
+		put_str(out->name, "uevent"); out->name[6] = '\0';
+		return 0;
+	}
+	for (; pr && (int)idx - 1 < pci_func_count(); idx++) {
+		if (!pci_on_root((int)idx - 1, pr->dev)) continue;
+		put_bdf(out->name, pci_bdf_at((int)idx - 1));
+		out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+		return 0;
+	}
+	return -1;
+}
+/* the root buses, each named by the first function found on it */
+static int pci_root_first(int i)
+{
+	if (pci_func_parent(i) >= 0) return 0;
+	for (int j = 0; j < i; j++)
+		if (pci_on_root(j, pci_bdf_at(i) >> 8)) return 0;
+	return 1;
 }
 
 /* ── /sys/class: net/ ────────────────────────────────────────── */
@@ -1478,16 +1743,30 @@ static vfs_inode_t *sysfs_devices_lookup(vfs_inode_t *dir, const char *name)
 	(void)dir;
 	if (strcmp(name, "system") == 0) return sysfs_dir(&sysfs_system_iops, -1);
 	if (strcmp(name, "virtual") == 0) return input_sysfs_root("devices/virtual");
+	if (strcmp(name, "platform") == 0) return drm_sysfs_root("devices/platform");
+	/* pci0000:BB, a root bus of the PCI tree */
+	if (strlen(name) == 10 && memcmp(name, "pci0000:", 8) == 0 && sysfs_hexv(name[8]) >= 0 && sysfs_hexv(name[9]) >= 0) {
+		int bus = sysfs_hexv(name[8]) << 4 | sysfs_hexv(name[9]);
+		for (int i = 0; i < pci_func_count(); i++)
+			if (pci_root_first(i) && pci_bdf_at(i) >> 8 == bus) return sysfs_dir(&sysfs_pciroot_iops, bus);
+	}
 	return NULL;
 }
 static int sysfs_devices_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	(void)dir;
-	static const char *const names[] = { "system", "virtual" };
-	if (idx >= 2) return -1;
+	static const char *const names[] = { "system", "virtual", "platform" };
 	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
-	put_str(out->name, names[idx]); out->name[strlen(names[idx])] = '\0';
-	return 0;
+	if (idx == 2 && !drm_sysfs_platform()) idx++;   /* platform: only a display stands there */
+	if (idx < 3) { put_str(out->name, names[idx]); out->name[strlen(names[idx])] = '\0'; out->next_off = idx + 1; return 0; }
+	for (; (int)idx - 3 < pci_func_count(); idx++) {   /* then the PCI root buses */
+		if (!pci_root_first((int)idx - 3)) continue;
+		int n = put_str(out->name, "pci0000:");
+		n += put_hex(out->name + n, (uint64_t)(pci_bdf_at((int)idx - 3) >> 8), 2, 0);
+		out->name[n] = '\0'; out->next_off = idx + 1;
+		return 0;
+	}
+	return -1;
 }
 static vfs_inode_t *sysfs_system_lookup(vfs_inode_t *dir, const char *name)
 {
@@ -1571,6 +1850,9 @@ static vfs_iops_t sysfs_pstore_iops   = { .lookup = sysfs_pstore_lookup,   .read
 static vfs_iops_t sysfs_bus_iops      = { .lookup = sysfs_bus_lookup,      .readdir = sysfs_bus_readdir      };
 static vfs_iops_t sysfs_pci_iops      = { .lookup = sysfs_pci_lookup,      .readdir = sysfs_pci_readdir      };
 static vfs_iops_t sysfs_pcidev_iops   = { .lookup = sysfs_pcidev_lookup,   .readdir = sysfs_pcidev_readdir   };
+static vfs_iops_t sysfs_pcidrivers_iops = { .lookup = sysfs_pcidrivers_lookup, .readdir = sysfs_pcidrivers_readdir };
+static vfs_iops_t sysfs_pcidrv_iops   = { .lookup = sysfs_pcidrv_lookup,   .readdir = sysfs_pcidrv_readdir   };
+static vfs_iops_t sysfs_pciroot_iops  = { .lookup = sysfs_pciroot_lookup,  .readdir = sysfs_pciroot_readdir  };
 static vfs_iops_t sysfs_pcidev_entry_iops = { .lookup = sysfs_pcidev_entry_lookup, .readdir = sysfs_pcidev_entry_readdir };
 static vfs_iops_t sysfs_mm_iops       = { .lookup = sysfs_mm_lookup,       .readdir = sysfs_mm_readdir       };
 static vfs_iops_t sysfs_firmware_iops = { .lookup = sysfs_firmware_lookup, .readdir = sysfs_firmware_readdir };

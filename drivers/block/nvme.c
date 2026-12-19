@@ -269,6 +269,7 @@ void nvme_init(void)
 	uint64_t barhi = pci_read32(bus, dev, fn, PCI_BAR1);
 	bar |= barhi << 32;
 	if (!bar) return;
+	pci_set_driver(bus, dev, fn, "nvme");
 
 	nvme_t *n = &g_nvme;
 	n->bar = ioremap(bar, 0x4000, VM_READ | VM_WRITE | VM_NOCACHE | VM_DEVICE);
