@@ -504,6 +504,7 @@ static long sys_rt_tgsigqueueinfo(pid_t tgid, pid_t tid, int sig, const void *ui
 #include "sys/syscall_net.c"
 #include "sys/syscall_misc.c"
 #include "sys/syscall_fhandle.c"   /* name_to_handle_at, open_by_handle_at */
+#include "sys/syscall_quota.c"     /* quotactl, quotactl_fd */
 #include "sys/syscall_mountapi.c"
 #include "sys/syscall_ptrace.c"
 #include "sys/syscall_ipc.c"
@@ -1053,6 +1054,8 @@ static int syscall_files(long n, const long *a, long *ret)
 	case SYS_ARCH_READV:   *ret = sys_readv((int)a[0], (const iovec_t*)a[1], (int)a[2]); break;
 	case SYS_ARCH_WRITEV:  *ret = sys_writev((int)a[0], (const iovec_t*)a[1], (int)a[2]); break;
 	case SYS_ARCH_CLOSE:   *ret = sys_close((int)a[0]); break;
+	case SYS_ARCH_QUOTACTL:    *ret = sys_quotactl((unsigned int)a[0], (const char*)a[1], (uint32_t)a[2], (void*)a[3]); break;
+	case SYS_ARCH_QUOTACTL_FD: *ret = sys_quotactl_fd((unsigned int)a[0], (unsigned int)a[1], (uint32_t)a[2], (void*)a[3]); break;
 	case SYS_ARCH_LSEEK:   *ret = sys_lseek((int)a[0], (off_t)a[1], (int)a[2]); break;
 	case SYS_ARCH_IOCTL:   *ret = sys_ioctl((int)a[0], (uint32_t)a[1], (uint64_t)a[2]); break;
 	case SYS_ARCH_DUP:     *ret = sys_dup((int)a[0]); break;

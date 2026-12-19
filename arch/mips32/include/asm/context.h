@@ -110,6 +110,9 @@ void mips_syscall_ret(arch_context_t *ctx, long v);
 #define SYS_ARCH_SYMLINK                    4083
 #define SYS_ARCH_READLINK                   4085
 #define SYS_ARCH_SWAPON                     4087
+#define SYS_ARCH_QUOTACTL                   4131
+#define SYS_ARCH_QUOTACTL_FD                4443
+#define SYS_ARCH_ACCT                       4051
 #define SYS_ARCH_REBOOT                     4088
 #define SYS_ARCH_KEXEC_LOAD               4311
 #define SYS_ARCH_MUNMAP                     4091

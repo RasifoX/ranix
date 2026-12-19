@@ -704,6 +704,7 @@ size_t     vfs_proc_mounts(char *buf, size_t sz);
 const char *vfs_path_fstype(const char *path);
 const char *vfs_file_fstype(vfs_file_t *f);   /* the mount it was opened through, NULL if none */
 int        vfs_statfs_sdev(uint32_t sdev, vfs_statfs_t *out);   /* by sdev (SDEV_MKDEV); -EINVAL if no mount */
+int        vfs_sdev_fstype(uint32_t sdev, char *out, size_t n);  /* the disk filesystem on block device sdev; -ENODEV */
 int        vfs_statfs_path(const char *path, vfs_statfs_t *out);   /* per-fs statfs op; <0 if none */
 int        vfs_statfs_inode(vfs_inode_t *in, vfs_statfs_t *out);
 size_t     vfs_proc_mountinfo(char *buf, size_t sz);

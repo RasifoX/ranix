@@ -297,6 +297,9 @@ typedef struct {
 #define SYS_ARCH_MLOCKALL          230
 #define SYS_ARCH_MUNLOCKALL        231
 #define SYS_ARCH_SWAPON            224
+#define SYS_ARCH_QUOTACTL          60
+#define SYS_ARCH_QUOTACTL_FD       443
+#define SYS_ARCH_ACCT              89
 #define SYS_ARCH_SWAPOFF           225
 #define SYS_ARCH_FADVISE64         223
 #define SYS_ARCH_MADVISE           233

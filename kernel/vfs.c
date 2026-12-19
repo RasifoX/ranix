@@ -3560,6 +3560,25 @@ int vfs_statfs_sdev(uint32_t sdev, vfs_statfs_t *out)
 	return 0;
 }
 
+/* The type of the disk-backed filesystem mounted from block device sdev
+ * (SDEV_MKDEV), copied to out: 0, or -ENODEV when none is (Linux
+ * user_get_super finds no superblock). */
+int vfs_sdev_fstype(uint32_t sdev, char *out, size_t n)
+{
+	mnt_namespace_t *ns = current_mnt_ns();
+	int r = -ENODEV;
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	for (vfs_mount_t *m = ns->mounts; m; m = m->next)
+		if (m->bdev && m->sdev == sdev) {
+			strncpy(out, m->fstype ? m->fstype : "", n - 1);
+			out[n - 1] = 0;
+			r = 0;
+			break;
+		}
+	spin_unlock_irq(&vfs_lock, f);
+	return r;
+}
+
 /* The change count is per mount namespace, as Linux's ns->event: a mount in
  * one namespace is no event for the others. With one count for all, every
  * service systemd started in its own namespace woke PID 1's mountinfo watch,
