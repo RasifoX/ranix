@@ -105,7 +105,8 @@ static int t_events(void)
 		pid_t g = fork();
 		if (g == 0) _exit(0);
 		waitpid(g, NULL, 0);
-		execl("/bin/true", "true", (char *)NULL);
+		/* itself, not /bin/true: a minimal image has no other program */
+		execl("/proc/self/exe", "test_ptrace2", "exit0", (char *)NULL);
 		_exit(9);
 	}
 	WANT(waitpid(c, &st, 0) == c && WSTOPSIG(st) == SIGSTOP);
@@ -158,8 +159,9 @@ static int t_attach(void)
 	return 0;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+	if (argc > 1 && !strcmp(argv[1], "exit0")) return 0;   /* the program t_events runs */
 	alarm(25);
 	if (t_syscalls() || t_signals() || t_events() || t_attach()) return 1;
 	puts("OK");
