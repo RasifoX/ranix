@@ -102,6 +102,13 @@ int cmdline_has(const char *flag) { return strcmp(flag, "ranix.test_hooks") == 0
 
 void cond_resched(void) {}
 void yield(void) {}
+/* inode generations (ext2 ino_new): any bytes do for the host model, the same each run */
+void csprng_bytes(void *out, size_t len)
+{
+	static uint32_t x = 0x2545F491u;
+	unsigned char *o = out;
+	for (size_t i = 0; i < len; i++) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; o[i] = (unsigned char)x; }
+}
 void task_sleep_until(uint64_t deadline) { (void)deadline; }
 pid_t proc_create(const char *name, void (*fn)(void)) { (void)name; (void)fn; return 1; }
 process_t *task_current(void) { return NULL; }
