@@ -6,6 +6,8 @@
 #include <asm/signal.h>
 #include <kernel/errno.h>
 #include <kernel/rseq.h>
+#include <kernel/cgroup.h>
+#include <kernel/irq.h>
 
 /* ── signal delivery ─────────────────────────────────────────────────────────
  * The kernel side of POSIX signals: posting a signal to a task (task_signal /
@@ -1001,8 +1003,17 @@ int task_fault_fatal(int sig)
 
 void signal_dispatch(arch_context_t *tf)
 {
-	signal_dispatch_one(tf);
 	process_t *p = task_current();
+	/* past a cgroup's memory.high in this syscall: give back and wait first,
+	 * as Linux's resume_user_mode_work runs mem_cgroup_handle_over_high */
+	if (p && p->mem_high_due && CTX_FROM_USER(tf) && spin_held_count() == 0) {
+		uint64_t irqf = irq_save();
+		irq_enable();
+		cgroup_handle_high();
+		irq_restore(irqf);
+	}
+	signal_dispatch_one(tf);
+	p = task_current();
 	/* rseq: after a switch away (here too, if a stop slept above). A bad area
 	 * leaves a forced SIGSEGV, which goes out now, before user mode, as on Linux */
 	if (p && CTX_FROM_USER(tf) && rseq_user_return(tf, p)) signal_dispatch_one(tf);

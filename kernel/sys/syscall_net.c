@@ -2791,12 +2791,17 @@ static long recvmsg_netlink(socket_t *s, int fd, int flags, void *umsg, k_msghdr
         copy_to_user((char *)umsg + MSG_NAMELEN_OFF, &full, sizeof(full)); /* msg_namelen */
     }
     /* SCM_CREDENTIALS with SO_PASSCRED, as Linux's netlink always gives them:
-     * the kernel's are all 0; udev drops a datagram that comes without them */
+     * the kernel's are all 0; udev drops a datagram that comes without them.
+     * The ids as the receiver's user namespace numbers them, as Linux's
+     * scm_recv: root outside reads as the overflow id in a namespace that
+     * does not map it. */
     size_t cused = 0;
     if (s->so_passcred && m.msg_control) {
         uint8_t cc[CMSG_ALIGN_(sizeof(k_cmsghdr) + 12)];
         k_cmsghdr h = { sizeof(k_cmsghdr) + 12, SOL_SOCKET_, 2 /* SCM_CREDENTIALS */ };
-        uint32_t cred[3] = { from.pid ? (uint32_t)pid_to_user(from.pid) : 0, from.uid, from.gid };
+        user_namespace_t *uns = current_user_ns();
+        uint32_t cred[3] = { from.pid ? (uint32_t)pid_to_user(from.pid) : 0,
+                             from_kuid(uns, from.uid), from_kgid(uns, from.gid) };
         memset(cc, 0, sizeof(cc));
         memcpy(cc, &h, sizeof(h));
         memcpy(cc + sizeof(h), cred, sizeof(cred));

@@ -340,6 +340,8 @@ typedef struct process {
 	uint32_t        rseq_sig;
 	uint8_t         rseq_resume;          /* the area's cpu ids are to be written before user mode */
 	uint8_t         rseq_event;           /* switched out or signalled since: a critical section restarts */
+	uint8_t         mem_high_due;         /* charged past a cgroup's memory.high: reclaim, then a pause, before user mode */
+	uint32_t        mem_high_pages;       /* pages charged over memory.high since that last ran: the pause grows with them */
 
 	/* full path of the running image, for /proc/<pid>/exe */
 	char            exe_path[PROC_NAME_MAX];

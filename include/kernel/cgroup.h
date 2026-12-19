@@ -46,7 +46,17 @@ void cgroup_swap_in(vm_space_t *vm, long n);
 int  cgroup_uncharge_swap(vm_space_t *vm, long n);  /* 1: it was charged as swap */
 void *cgroup_mem_over(vm_space_t *vm, void *cg, long n);   /* the cgroup a charge of n would exceed, or NULL */
 int  cgroup_vm_within(vm_space_t *vm, void *cg);          /* vm is charged inside cg's subtree */
-void *cgroup_mem_high_over(vm_space_t *vm, long *excess); /* the cgroup over its memory.high, or NULL */
+void cgroup_handle_high(void);   /* the current task over memory.high: reclaim, then throttle (may sleep) */
+/* the page cache: a page charged to the current task's cgroup, which is held
+ * (NULL: the root's, not counted); cgroup_file_release gives it back */
+void *cgroup_cache_charge(long n);
+void cgroup_cache_uncharge(void *cg, long n);
+void *cgroup_cache_over(void *cg, long *pages);
+int  cgroup_cache_room(void *cg);   /* a fault over cg's memory.max: its cache makes room, or a wait (may sleep) */   /* the cgroup whose limit the cache must give pages back to */
+/* memory.events: what happened in a cgroup's subtree, as Linux's memcg_memory_event */
+enum { CG_MEV_LOW, CG_MEV_HIGH, CG_MEV_MAX, CG_MEV_OOM, CG_MEV_OOM_KILL, CG_MEV_OOM_GROUP_KILL, CG_MEV_N };
+void cgroup_mem_event(void *cg, int ev);
+void cgroup_vm_low_event(vm_space_t *vm);   /* reclaim took from vm in spite of memory.low */
 int  cgroup_swap_room(vm_space_t *vm, long n);            /* 0: memory.swap.max keeps n more bytes in */
 int  cgroup_vm_protected(vm_space_t *vm, int low);        /* memory.min (low: or memory.low) keeps vm's pages */
 int  cgroup_oom_group_kill(void *task_cg, void *over_cg); /* memory.oom.group: 1 if a whole cgroup was killed */

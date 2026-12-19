@@ -25,6 +25,7 @@
 #include <kernel/lib/crc32c.h>
 #include <kernel/errno.h>
 #include <kernel/csprng.h>
+#include <kernel/cgroup.h>
 
 /*
  * ext2 / ext4 VFS driver. ext2 reads and writes; on ext4 a file with extents is
@@ -264,6 +265,7 @@ typedef struct bc_ent {
 	uint32_t        sino;     /* shared: the file it belongs to */
 	uint64_t        sum;
 	struct bc_ent  *snext;
+	void           *cg;       /* the cgroup its page is charged to (held), NULL: none */
 } bc_ent_t;
 
 struct ext2_fs;
@@ -440,12 +442,15 @@ static void bc_unhash(ext2_fs_t *fs, bc_ent_t *e)
 /* Drops the cache's reference: a page still mapped lives on with its mappers. */
 static void bc_release(bc_ent_t *e)
 {
+	cgroup_cache_uncharge(e->cg, PAGE_SIZE);
 	pmm_free((void *)VIRT_TO_PHYS((uint64_t)e->buf));
 	kfree(e);
 }
 
-/* try: only if cache_lock is free (direct reclaim, whose caller may hold it) */
-static uint64_t bc_evict_how(ext2_fs_t *fs, uint64_t want, int try)
+/* try: only if cache_lock is free (direct reclaim, whose caller may hold it).
+ * cg: only blocks charged to that cgroup or below it (its memory.high or
+ * memory.max); NULL: any. */
+static uint64_t bc_evict_how(ext2_fs_t *fs, uint64_t want, int try, void *cg)
 {
 	bc_ent_t *gone = NULL;
 	uint64_t scan = 0, got = 0;
@@ -463,6 +468,7 @@ static uint64_t bc_evict_how(ext2_fs_t *fs, uint64_t want, int try)
 		prev = e->lprev;
 		scan++;
 		if (e->pins || !e->valid) continue;
+		if (cg && (!e->cg || !cgroup_is_in_subtree(e->cg, cg))) continue;
 		page_t *pg = paddr_to_page(VIRT_TO_PHYS((uint64_t)e->buf));
 		if (pg && pg->refcount > 1) {   /* mapped, so in use */
 			lru_unlink(fs, e);
@@ -483,7 +489,7 @@ static uint64_t bc_evict_how(ext2_fs_t *fs, uint64_t want, int try)
 	return got;
 }
 
-static uint64_t bc_evict(ext2_fs_t *fs, uint64_t want) { return bc_evict_how(fs, want, 0); }
+static uint64_t bc_evict(ext2_fs_t *fs, uint64_t want) { return bc_evict_how(fs, want, 0, NULL); }
 
 /* The entry for blkno, pinned, or NULL with no memory. *fresh: the caller must
  * fill it and set valid. */
@@ -513,6 +519,7 @@ static bc_ent_t *bc_lookup(ext2_fs_t *fs, uint64_t blkno, int *fresh, uint64_t k
 	n->blkno = blkno;
 	n->buf   = pg;
 	n->pins  = 1;
+	n->cg    = cgroup_cache_charge(PAGE_SIZE);   /* whoever brings a block in pays for it */
 
 	f = spin_lock_irq(&fs->cache_lock);
 	e = bc_find(fs, blkno);
@@ -529,6 +536,11 @@ static bc_ent_t *bc_lookup(ext2_fs_t *fs, uint64_t blkno, int *fresh, uint64_t k
 	int over = ++fs->bc_pages > fs->bc_max;
 	spin_unlock_irq(&fs->cache_lock, f);
 	if (over) bc_evict(fs, 64);
+	/* past its cgroup's memory.max, or well past memory.high: the cgroup's
+	 * own clean blocks make the room, as Linux reclaims a memcg at a charge */
+	long pages;
+	void *cg = n->cg ? cgroup_cache_over(n->cg, &pages) : NULL;
+	if (cg) ext2_shrink_cg(cg, (uint64_t)pages, 1);
 	*fresh = 1;
 	return n;
 }
@@ -5319,7 +5331,21 @@ uint64_t ext2_try_shrink(uint64_t want)
 	uint64_t got = 0, f;
 	if (!spin_trylock_irq(&ext2_all_spin, &f)) return 0;
 	for (ext2_fs_t *fs = ext2_all; fs && got < want; fs = fs->next)
-		got += bc_evict_how(fs, want - got, 1);
+		got += bc_evict_how(fs, want - got, 1, NULL);
+	spin_unlock_irq(&ext2_all_spin, f);
+	return got;
+}
+
+/* A cgroup over a limit: give back clean, unmapped blocks charged in its
+ * subtree, from every filesystem. try: as ext2_try_shrink, for a caller that
+ * may hold a lock (a charge). */
+uint64_t ext2_shrink_cg(void *cg, uint64_t want, int try)
+{
+	uint64_t got = 0, f;
+	if (try) { if (!spin_trylock_irq(&ext2_all_spin, &f)) return 0; }
+	else f = spin_lock_irq(&ext2_all_spin);
+	for (ext2_fs_t *fs = ext2_all; fs && got < want; fs = fs->next)
+		got += bc_evict_how(fs, want - got, try, cg);
 	spin_unlock_irq(&ext2_all_spin, f);
 	return got;
 }

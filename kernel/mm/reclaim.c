@@ -197,7 +197,12 @@ static long reclaim_anon(long want)
 			int slot = (int)(clock_proc++ % (unsigned)(n ? n : 1));
 			vm_space_t *vs = proc_get_vm(slot);
 			if (!vs) continue;
-			if (!cgroup_vm_protected(vs, low)) got += reclaim_space(vs, want - got, &full);
+			if (!cgroup_vm_protected(vs, low)) {
+				long g = reclaim_space(vs, want - got, &full);
+				/* memory.events' low: taken in spite of memory.low */
+				if (g > 0 && !low && cgroup_vm_protected(vs, 1)) cgroup_vm_low_event(vs);
+				got += g;
+			}
 			vm_destroy(vs);                  /* the pin */
 			if (full) break;
 		}

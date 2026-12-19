@@ -42,6 +42,7 @@
  * tries again. On the last try (no swap, or the passes spent) the fault fails,
  * and with memory.oom.group set the rest of the cgroup is killed with it. */
 #define RECLAIM_PASSES 4
+#define CACHE_WAIT_PASSES 12   /* cgroup_cache_room waits 100 ms in one with only dirty cache */
 
 /* a page for a user address: at its colour (pmm_alloc_colour) */
 static void *vm_alloc_page_oom(uint64_t va, int may_kill)
@@ -647,23 +648,27 @@ int vm_handle_fault_irq(uint64_t vaddr, int is_write, int irqs_on)
 		}
 		psi_leave(psi);
 	}
+	/* without swap the cgroup's page cache is what can make room: its clean
+	 * blocks, then its dirty ones once the flusher has written them */
+	for (int pass = 0; ret == FAULT_MEMCG && may_sleep && !swap_active() && pass < CACHE_WAIT_PASSES; pass++) {
+		void *over = cgroup_mem_over(p->vm, p->cgroup, PAGE_SIZE);
+		if (over && !cgroup_cache_room(over)) break;
+		ret = fault_resolve(p, vaddr, is_write, 1, may_sleep);
+	}
 	if (ret == FAULT_MEMCG) {
 		/* the cgroup could not make room: an OOM in it, as Linux's memcg OOM.
 		 * The group kill walks the task list: only with no lock held. */
 		void *over = may_sleep ? cgroup_mem_over(p->vm, p->cgroup, PAGE_SIZE) : NULL;
-		if (over) cgroup_oom_group_kill(p->cgroup, over);
+		if (over) {
+			cgroup_mem_event(over, CG_MEV_OOM);           /* memory.events: this task goes */
+			cgroup_mem_event(p->cgroup, CG_MEV_OOM_KILL);
+			cgroup_oom_group_kill(p->cgroup, over);
+		}
 		ret = -1;
 	}
-	/* memory.high: a cgroup above it gives pages back before the task goes on,
-	 * as Linux's mem_cgroup_handle_over_high, a batch per fault */
-	long excess;
-	void *high;
-	if (ret == 0 && may_sleep && swap_active() && (high = cgroup_mem_high_over(p->vm, &excess))) {
-		long want = (excess + PAGE_SIZE - 1) / PAGE_SIZE;
-		unsigned psi = psi_enter(PSI_MEM);
-		swap_reclaim_cg(high, want < 32 ? want : 32);
-		psi_leave(psi);
-	}
+	/* memory.high: a cgroup above it gives pages back, and the task waits,
+	 * before it goes on, as Linux's mem_cgroup_handle_over_high */
+	if (ret == 0 && may_sleep && p->mem_high_due) cgroup_handle_high();
 	if (ret == 0 && p->maj_flt == maj) p->min_flt++;
 	irq_restore(irqf);
 	return ret;

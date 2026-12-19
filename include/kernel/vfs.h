@@ -817,6 +817,7 @@ void       ext2_shutdown_all(void);             /* last flush; the disks read as
 uint64_t   ext2_shrink(uint64_t want);          /* drop clean blocks; never sleeps */
 int        vfs_dcache_shrink(int want);         /* drop up to want unheld dentries; how many went */
 uint64_t   ext2_try_shrink(uint64_t want);      /* the same, taking no lock that is not free */
+uint64_t   ext2_shrink_cg(void *cg, uint64_t want, int try);   /* clean blocks charged in cg's subtree */
 int        procfs_dir_pid(const vfs_inode_t *in); /* a /proc/<pid> directory's pid, else 0 */
 void       ext2_cache_stats(uint64_t *pages, uint64_t *dirty);   /* block cache, for /proc/meminfo */
 uint64_t   tmpfs_used_total(void);              /* bytes in every tmpfs: Shmem */

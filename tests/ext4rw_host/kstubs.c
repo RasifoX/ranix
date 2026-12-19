@@ -110,6 +110,11 @@ void csprng_bytes(void *out, size_t len)
 	for (size_t i = 0; i < len; i++) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; o[i] = (unsigned char)x; }
 }
 void task_sleep_until(uint64_t deadline) { (void)deadline; }
+/* the page cache's cgroup charge (kernel/cgroup.c): the host model has no cgroups */
+void *cgroup_cache_charge(long n) { (void)n; return NULL; }
+void cgroup_cache_uncharge(void *cg, long n) { (void)cg; (void)n; }
+void *cgroup_cache_over(void *cg, long *pages) { (void)cg; (void)pages; return NULL; }
+int cgroup_is_in_subtree(void *cg, void *ancestor) { return cg == ancestor; }
 pid_t proc_create(const char *name, void (*fn)(void)) { (void)name; (void)fn; return 1; }
 process_t *task_current(void) { return NULL; }
 uid_t task_fsuid(const struct process *p) { (void)p; return 0; }

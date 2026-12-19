@@ -1758,10 +1758,12 @@ void cgroup_oom_kill(void *over_cg)
 	 * from the task's cgroup up to it, the rest of that cgroup goes too. The
 	 * callers hold no lock here, so that walk is safe where this one was not. */
 	process_t *cur = task_current();
+	cgroup_mem_event(over_cg, CG_MEV_OOM);   /* memory.events */
 	if (!cur || cur->pid <= 1) return;
 	uint64_t f = spin_lock_irq(&sched_lock);
 	cur->sig_pending |= SIG_BIT(SIGKILL);
 	spin_unlock_irq(&sched_lock, f);
+	cgroup_mem_event(cur->cgroup, CG_MEV_OOM_KILL);
 	cgroup_oom_group_kill(cur->cgroup, over_cg);
 }
 

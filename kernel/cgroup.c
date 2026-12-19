@@ -39,6 +39,8 @@
 #include <kernel/lib/string.h>
 #include <kernel/nsproxy.h>
 #include <kernel/errno.h>
+#include <kernel/config.h>
+#include <kernel/board.h>
 
 
 typedef struct cgroup {
@@ -51,6 +53,7 @@ typedef struct cgroup {
 	long            mem_max;    /* memory.max bytes, -1 = unlimited */
 	long            mem_cur;    /* memory.current bytes in this subtree */
 	long            swap_cur;   /* memory.swap.current: its pages out on swap */
+	long            cache_cur;  /* of mem_cur, the page cache of disk files (memory.stat's active_file) */
 	long            swap_max;   /* memory.swap.max bytes, -1 = unlimited */
 	long            mem_high;   /* memory.high bytes, -1 = none: reclaimed down to it */
 	long            mem_min;    /* memory.min bytes, -1 = max: kept from global reclaim */
@@ -64,6 +67,8 @@ typedef struct cgroup {
 	uint8_t         removed;    /* rmdir took it: gone from the tree, still held by what charges it */
 	uint8_t         populated;  /* cgroup.events' populated as last noted (nr_procs > 0) */
 	uint8_t         ev_pending; /* on cg_ev_list, its change not yet announced */
+	uint8_t         ev_files;   /* which of its files changed: CG_EVF_* */
+	uint64_t        mem_ev[CG_MEV_N];   /* memory.events: low, high, max, oom, oom_kill, oom_group_kill */
 	struct cgroup  *ev_next;
 	/* chown/chmod of its files (index CG_*) and its directory (CG_OWN_DIR), kept
 	 * here since their inodes are made afresh at each lookup: delegation */
@@ -207,19 +212,27 @@ static void cg_vm_add(vm_space_t *vm, cgroup_t *cg, long n)
 
 /* memory controller: charge n bytes to the space's cgroup and its ancestors; fail
  * if over memory.max */
+#define CG_CACHE_TRIES 4   /* a charge over memory.max retries after the cache gave some back */
+static int cg_room_from_cache(cgroup_t *cg, long n, int file);
+static void cg_note_high(cgroup_t *cg, long n);
+static void cg_mem_event_locked(cgroup_t *cg, int ev);
+
 int cgroup_charge_mem(vm_space_t *vm, void *cgp, long n)
 {
-	uint64_t f = spin_lock_irq(&cg_lock);
-	cgroup_t *cg = vm->mem_cg ? vm->mem_cg : cgp ? (cgroup_t *)cgp : &cgroup_root;
-	if (cg_over(cg, n)) {
+	for (int tries = 0; ; tries++) {
+		uint64_t f = spin_lock_irq(&cg_lock);
+		cgroup_t *cg = vm->mem_cg ? vm->mem_cg : cgp ? (cgroup_t *)cgp : &cgroup_root;
+		if (!cg_over(cg, n)) {
+			cg_vm_add(vm, cg, n);
+			if (vm->rss - vm->pt_charged > vm->rss_hiwater)
+				vm->rss_hiwater = vm->rss - vm->pt_charged;
+			cg_note_high(cg, n);
+			spin_unlock_irq(&cg_lock, f);
+			return 0;
+		}
 		spin_unlock_irq(&cg_lock, f);
-		return -1;
+		if (tries >= CG_CACHE_TRIES || !cg_room_from_cache(cg, n, 0)) return -1;
 	}
-	cg_vm_add(vm, cg, n);
-	if (vm->rss - vm->pt_charged > vm->rss_hiwater)
-		vm->rss_hiwater = vm->rss - vm->pt_charged;
-	spin_unlock_irq(&cg_lock, f);
-	return 0;
 }
 
 /* For a page table, which vm_map cannot refuse in time. It may overshoot the limit
@@ -232,6 +245,7 @@ void cgroup_charge_table(vm_space_t *vm)
 	cgroup_t *cg = vm->mem_cg ? vm->mem_cg : p && p->cgroup ? (cgroup_t *)p->cgroup : &cgroup_root;
 	cg_vm_add(vm, cg, PAGE_SIZE);
 	vm->pt_charged += PAGE_SIZE;
+	cg_note_high(cg, PAGE_SIZE);
 	spin_unlock_irq(&cg_lock, f);
 }
 
@@ -249,6 +263,208 @@ static int cg_over_file(cgroup_t *cg, long n)
 	return 0;
 }
 
+/* ── the page cache ──────────────────────────────────────────────
+ * A disk file's cached page is charged to the cgroup of the task that brought
+ * it in, as Linux charges the page cache: memory.current counts it, and the
+ * cgroup gives it back before anything is refused. Clean cache is the one
+ * thing a cgroup can always give back, swap or not. */
+static void cg_cache_add(cgroup_t *cg, long n)
+{
+	for (cgroup_t *c = cg; c; c = c->parent) {
+		c->cache_cur += n;
+		if (c->cache_cur < 0) c->cache_cur = 0;
+	}
+}
+
+/* cg_lock held: a charge of n that leaves cg or one above it over memory.high
+ * is the charging task's to pay back before user mode (cgroup_handle_high) */
+static void cg_note_high(cgroup_t *cg, long n)
+{
+	process_t *p = task_current();
+	if (!p || n <= 0) return;
+	for (cgroup_t *c = cg; c && c->parent; c = c->parent)
+		if (c->mem_high >= 0 && c->mem_cur > c->mem_high) {
+			uint32_t pages = (uint32_t)((n + PAGE_SIZE - 1) / PAGE_SIZE);
+			p->mem_high_due = 1;
+			p->mem_high_pages = p->mem_high_pages + pages < p->mem_high_pages ? ~0u : p->mem_high_pages + pages;
+			return;
+		}
+}
+
+/* cg_lock held: the nearest cgroup from cg up that a charge of n takes over
+ * memory.max (file: or into the headroom files leave), and by how many pages */
+static cgroup_t *cg_over_by(cgroup_t *cg, long n, int file, long *pages)
+{
+	for (cgroup_t *c = cg; c; c = c->parent) {
+		if (c->mem_max < 0) continue;
+		long room = !file ? 0 : c->mem_max / 16 < FILE_HEADROOM ? c->mem_max / 16 : FILE_HEADROOM;
+		long over = c->mem_cur + n + room - c->mem_max;
+		if (over > 0) { *pages = (over + PAGE_SIZE - 1) / PAGE_SIZE; return c; }
+	}
+	return NULL;
+}
+
+/* A charge of n would pass memory.max: the cgroup over it hears of it
+ * (memory.events' max) and gives back clean cache, as Linux reclaims a memcg
+ * before it fails a charge. Takes no lock that is busy, since the charge may
+ * come under one. 1: some came back, try again. */
+static int cg_room_from_cache(cgroup_t *cg, long n, int file)
+{
+	long pages = 0;
+	uint64_t f = spin_lock_irq(&cg_lock);
+	cgroup_t *over = cg_over_by(cg, n, file, &pages);
+	if (over) {
+		cg_mem_event_locked(over, CG_MEV_MAX);
+		over->refs++;
+	}
+	spin_unlock_irq(&cg_lock, f);
+	if (!over) return 1;   /* someone else's uncharge made the room */
+	uint64_t got = 0;
+#if IS_ENABLED(CONFIG_FS_EXT2)
+	if (over->cache_cur > 0) got = ext2_shrink_cg(over, (uint64_t)pages, 1);
+#endif
+	cgroup_put(over);
+	return got > 0;
+}
+
+void *cgroup_cache_charge(long n)
+{
+	process_t *p = task_current();
+	cgroup_t *cg = p && p->cgroup ? (cgroup_t *)p->cgroup : NULL;
+	if (!cg || !cg->parent) return NULL;   /* the root's pages are the machine's */
+	uint64_t f = spin_lock_irq(&cg_lock);
+	cg_mem_add(cg, n);
+	cg_cache_add(cg, n);
+	cg->refs++;
+	cg_note_high(cg, n);
+	spin_unlock_irq(&cg_lock, f);
+	return cg;
+}
+
+void cgroup_cache_uncharge(void *cgp, long n)
+{
+	if (!cgp) return;
+	uint64_t f = spin_lock_irq(&cg_lock);
+	cg_mem_add(cgp, -n);
+	cg_cache_add(cgp, -n);
+	cg_put_locked(cgp);
+	spin_unlock_irq(&cg_lock, f);
+}
+
+/* After a cache charge to cg: the cgroup whose memory.max it passed, or whose
+ * memory.high it passed by more than a batch (MEMCG_CHARGE_BATCH, 64 pages,
+ * where Linux stops waiting for the return to user mode), and the pages to
+ * give back to it now. NULL: nothing to do here. Lockless, as the checks below. */
+void *cgroup_cache_over(void *cgp, long *pages)
+{
+	process_t *p = task_current();
+	int batch = p && p->mem_high_pages > 64;
+	for (cgroup_t *c = cgp; c && c->parent; c = c->parent) {
+		long cur = c->mem_cur, lim;
+		if (c->mem_max >= 0 && cur > c->mem_max) {
+			lim = c->mem_max;
+			cgroup_mem_event(c, CG_MEV_MAX);
+		} else if (batch && c->mem_high >= 0 && cur > c->mem_high) {
+			lim = c->mem_high;
+		} else {
+			continue;
+		}
+		*pages = (cur - lim + PAGE_SIZE - 1) / PAGE_SIZE;
+		return c;
+	}
+	return NULL;
+}
+
+/* Reclaim cg's subtree down to target bytes: clean cache first, then pages
+ * out to swap when there is swap, a few passes, while the task has no signal
+ * to act on. */
+static void cg_reclaim_to(cgroup_t *cg, long target)
+{
+	for (int pass = 0; pass < 8 && !task_has_actionable_signal(); pass++) {
+		long over = cg->mem_cur - target;
+		if (over <= 0) break;
+		long want = (over + PAGE_SIZE - 1) / PAGE_SIZE, got = 0;
+#if IS_ENABLED(CONFIG_FS_EXT2)
+		if (cg->cache_cur > 0) got = (long)ext2_shrink_cg(cg, (uint64_t)want, 0);
+#endif
+		if (got < want && swap_active()) got += swap_reclaim_cg(cg, want - got);
+		if (got <= 0) break;
+	}
+}
+
+/* A fault over cg's memory.max, without swap: its clean cache goes; with
+ * only dirty cache left, a tenth of a second for the flusher to clean some.
+ * 0: the cgroup holds no cache, nothing to wait for. */
+int cgroup_cache_room(void *cgp)
+{
+	cgroup_t *cg = cgp;
+	long over = cg->mem_max >= 0 ? cg->mem_cur + PAGE_SIZE - cg->mem_max : PAGE_SIZE;
+	long want = (over > 0 ? over : PAGE_SIZE) / PAGE_SIZE + 32;
+	if (cg->cache_cur <= 0) return 0;
+	cgroup_mem_event(cg, CG_MEV_MAX);
+	uint64_t got = 0;
+#if IS_ENABLED(CONFIG_FS_EXT2)
+	got = ext2_shrink_cg(cg, (uint64_t)want, 0);
+#endif
+	if (!got) task_sleep_until(kernel_ticks + (TIMER_HZ / 10 ? TIMER_HZ / 10 : 1));
+	return 1;
+}
+
+/* The pause for pages charged over memory.high, as Linux's
+ * mem_cgroup_handle_over_high scales it: with the excess as a fraction f of
+ * memory.high, f squared seconds for each page, at most 2 seconds a time and
+ * nothing under 10 ms. A task that keeps allocating past memory.high slows
+ * down more the further it is past, and is never refused. q is f in 1/1024. */
+#define HIGH_DELAY_MAX (2 * TIMER_HZ)
+static uint64_t cg_high_delay(uint64_t q, uint64_t pages)
+{
+	if (q > 4096) q = 4096;          /* f 4: already past the cap below */
+	if (pages > 65536) pages = 65536;
+	uint64_t ticks = (uint64_t)TIMER_HZ * pages * q * q >> 20;
+	return ticks > HIGH_DELAY_MAX ? HIGH_DELAY_MAX : ticks;
+}
+
+/* Before user mode, for a task that charged past memory.high: each cgroup from
+ * its own up that is over gives back down to memory.high (memory.events'
+ * high counts it), then the task waits as long as the worst excess left
+ * says. No lock held; may sleep; a fatal signal ends the wait. */
+void cgroup_handle_high(void)
+{
+	process_t *p = task_current();
+	if (!p) return;
+	uint64_t pages = p->mem_high_pages;
+	p->mem_high_due = 0;
+	uint64_t f = spin_lock_irq(&cg_lock);
+	cgroup_t *cg = p->cgroup;
+	if (cg) cg->refs++;
+	spin_unlock_irq(&cg_lock, f);
+	if (!cg) return;
+	unsigned psi = psi_enter(PSI_MEM);
+	uint64_t worst = 0;
+	for (cgroup_t *c = cg; c && c->parent; c = c->parent) {
+		long high = c->mem_high;
+		if (high < 0 || c->mem_cur <= high) continue;
+		cgroup_mem_event(c, CG_MEV_HIGH);
+		cg_reclaim_to(c, high);
+		long cur = c->mem_cur, base = high > PAGE_SIZE ? high : PAGE_SIZE;
+		uint64_t q = cur > high ? (uint64_t)(cur - high) * 1024 / (uint64_t)base : 0;
+		if (q > worst) worst = q;
+	}
+	/* a pause too short to take stays owed: the pages count on into the next
+	 * one, as Linux's charge batch of 64 pages makes one pause of many */
+	uint64_t ticks = cg_high_delay(worst, pages);
+	if (!worst || ticks > TIMER_HZ / 100) p->mem_high_pages = 0;
+	if (ticks > TIMER_HZ / 100) {
+		uint64_t end = kernel_ticks + ticks;
+		while (kernel_ticks < end && !fatal_signal_pending(p)) {
+			uint64_t step = kernel_ticks + TIMER_HZ / 10;
+			task_sleep_until(step < end ? step : end);
+		}
+	}
+	psi_leave(psi);
+	cgroup_put(cg);
+}
+
 /* File data on tmpfs and ramfs, memfd and SysV shm is paid for by whoever last
  * grew it, whole, for as long as it lasts and wherever it lives. So a session
  * cannot grow a host file for free, and a file it leaves behind stops holding its
@@ -260,11 +476,16 @@ int cgroup_charge_file(void **owner, long have, long n)
 	cgroup_t *cg = p && p->cgroup ? (cgroup_t *)p->cgroup : &cgroup_root;
 	cgroup_t *old = *owner;
 	long want = old == cg ? n : have + n;
-	if (cg_over(cg, want) || cg_over_file(cg, want)) {
+	for (int tries = 0; cg_over(cg, want) || cg_over_file(cg, want); tries++) {
 		spin_unlock_irq(&cg_lock, f);
-		return -1;
+		if (tries >= CG_CACHE_TRIES || !cg_room_from_cache(cg, want, 1)) return -1;
+		f = spin_lock_irq(&cg_lock);
+		cg = p && p->cgroup ? (cgroup_t *)p->cgroup : &cgroup_root;
+		old = *owner;
+		want = old == cg ? n : have + n;
 	}
 	cg_mem_add(cg, want);
+	cg_note_high(cg, want);
 	if (old != cg) {
 		cg->refs++;
 		*owner = cg;
@@ -441,20 +662,6 @@ static int cg_within(const void *task_cg, const void *cg);
  * holds its cgroup and every cgroup holds its parent, so the walk stays on live
  * structs, and a number read a moment stale moves the decision by a page. */
 
-/* memory.high: the nearest cgroup, from vm's own up, whose memory.current is
- * above its memory.high, and by how many bytes. Linux reclaims such a cgroup
- * down to memory.high before the task goes back to user space, and throttles
- * it when reclaim cannot keep up; Ranix reclaims (vm_handle_fault, with swap
- * on) and does not throttle, so without swap memory.high is only advice. */
-void *cgroup_mem_high_over(vm_space_t *vm, long *excess)
-{
-	for (cgroup_t *c = vm->mem_cg; c; c = c->parent) {
-		long high = c->mem_high, cur = c->mem_cur;
-		if (high >= 0 && cur > high) { *excess = cur - high; return c; }
-	}
-	return NULL;
-}
-
 /* memory.swap.max: may n more bytes of vm's pages go out to swap? Linux keeps
  * a page in memory when its cgroup, or one above it, is at memory.swap.max. */
 int cgroup_swap_room(vm_space_t *vm, long n)
@@ -500,9 +707,15 @@ int cgroup_oom_group_kill(void *task_cgp, void *over_cgp)
 	if (grp) grp->refs++;
 	spin_unlock_irq(&cg_lock, f);
 	if (!grp) return 0;
+	cgroup_mem_event(grp, CG_MEV_OOM_GROUP_KILL);
 	task_kill_cgroup(grp, cg_within, 1);
 	cgroup_put(grp);
 	return 1;
+}
+
+void cgroup_vm_low_event(vm_space_t *vm)
+{
+	if (vm->mem_cg) cgroup_mem_event(vm->mem_cg, CG_MEV_LOW);
 }
 
 /* The space is gone, its pages uncharged as they went: what is left is its tables. */
@@ -609,6 +822,20 @@ int cgroup_proc_path(process_t *p, char *buf, int sz)
  * cg_lock (the cgroup held), announced after it. */
 static cgroup_t *cg_ev_list;   /* under cg_lock */
 
+/* the files whose change goes out: cgroup.events, memory.events */
+enum { CG_EVF_EVENTS = 1, CG_EVF_MEMORY = 2 };
+
+/* cg_lock held: c's file changed, to be announced by the thread below */
+static void cg_ev_queue(cgroup_t *c, uint8_t file)
+{
+	c->ev_files |= file;
+	if (c->ev_pending) return;
+	c->ev_pending = 1;
+	c->refs++;
+	c->ev_next = cg_ev_list;
+	cg_ev_list = c;
+}
+
 /* cg_lock held, and often sched_lock too (fork, exit, migrate): only noted here */
 static void cg_flip_note(cgroup_t *start)
 {
@@ -616,12 +843,39 @@ static void cg_flip_note(cgroup_t *start)
 		uint8_t now = c->nr_procs > 0;
 		if (now == c->populated) continue;
 		c->populated = now;
-		if (c->ev_pending) continue;
-		c->ev_pending = 1;
-		c->refs++;
-		c->ev_next = cg_ev_list;
-		cg_ev_list = c;
+		cg_ev_queue(c, CG_EVF_EVENTS);
 	}
+}
+
+/* memory.events, as Linux's memcg_memory_event: the count goes up in the
+ * cgroup and in each ancestor below the root (the file shows the subtree's
+ * events), and each one's watchers hear IN_MODIFY, as systemd waits for an
+ * oom_kill there. cg_lock held. */
+static void cg_mem_event_locked(cgroup_t *cg, int ev)
+{
+	for (cgroup_t *c = cg; c && c->parent; c = c->parent) {
+		c->mem_ev[ev]++;
+		cg_ev_queue(c, CG_EVF_MEMORY);
+	}
+}
+
+void cgroup_mem_event(void *cg, int ev)
+{
+	if (!cg || ev < 0 || ev >= CG_MEV_N) return;
+	uint64_t f = spin_lock_irq(&cg_lock);
+	cg_mem_event_locked(cg, ev);
+	spin_unlock_irq(&cg_lock, f);
+}
+
+/* IN_MODIFY of the file name in the cgroup at path[0..l) + rel, to the
+ * directory's watchers and the file's */
+static void cg_ev_announce(char *path, int l, const char *rel, int pos, const char *name)
+{
+	memcpy(path + l, rel, (size_t)pos + 1);
+	vfs_inotify_hook(path, 0x2 /* IN_MODIFY */, name);
+	path[l + pos] = '/';
+	memcpy(path + l + pos + 1, name, strlen(name) + 1);
+	vfs_inotify_hook(path, 0x2, NULL);
 }
 
 /* Announces the noted changes with no lock held, a tenth of a second at most
@@ -642,6 +896,8 @@ static void cg_events_thread(void)
 			if (!c) { spin_unlock_irq(&cg_lock, f); break; }
 			cg_ev_list = c->ev_next;
 			c->ev_pending = 0;
+			uint8_t files = c->ev_files;
+			c->ev_files = 0;
 			for (cgroup_t *x = c; x && x->parent && k < 16; x = x->parent) chain[k++] = x->name;
 			for (int j = k - 1; j >= 0; j--) {
 				rel[pos++] = '/';
@@ -658,10 +914,8 @@ static void cg_events_thread(void)
 				if (l + pos + 16 > 1024) continue;
 				memcpy(path, mnts + o, (size_t)l);
 				if (l == 1) l = 0;   /* mounted at "/" */
-				memcpy(path + l, rel, (size_t)pos + 1);
-				vfs_inotify_hook(path, 0x2 /* IN_MODIFY */, "cgroup.events");   /* the directory's watchers */
-				memcpy(path + l + pos, "/cgroup.events", 15);
-				vfs_inotify_hook(path, 0x2, NULL);                               /* the file's */
+				if (files & CG_EVF_EVENTS) cg_ev_announce(path, l, rel, pos, "cgroup.events");
+				if (files & CG_EVF_MEMORY) cg_ev_announce(path, l, rel, pos, "memory.events");
 			}
 		}
 	}
@@ -765,14 +1019,15 @@ int cgroup_migrate(void *fromp, void *top, long n, vm_space_t *vm)
 enum { CG_PROCS = 0, CG_PIDS_MAX, CG_PIDS_CURRENT, CG_CONTROLLERS, CG_MEM_MAX, CG_MEM_CUR,
        CG_FREEZE, CG_CPU_WEIGHT, CG_SUBTREE, CG_KILL, CG_MEM_STAT, CG_SWAP_CUR,
        CG_MEM_MIN, CG_MEM_LOW, CG_MEM_HIGH, CG_SWAP_MAX, CG_ZSWAP_MAX, CG_ZSWAP_WB, CG_OOM_GROUP,
-       CG_CPU_PRESSURE, CG_MEM_PRESSURE, CG_IO_PRESSURE, CG_EVENTS, CG_NFILES };
+       CG_CPU_PRESSURE, CG_MEM_PRESSURE, CG_IO_PRESSURE, CG_EVENTS, CG_MEM_EVENTS, CG_NFILES };
 static const char *cg_files[] = { "cgroup.procs", "pids.max", "pids.current", "cgroup.controllers",
                                   "memory.max", "memory.current", "cgroup.freeze", "cpu.weight",
                                   "cgroup.subtree_control", "cgroup.kill", "memory.stat",
                                   "memory.swap.current",
                                   "memory.min", "memory.low", "memory.high", "memory.swap.max",
                                   "memory.zswap.max", "memory.zswap.writeback", "memory.oom.group",
-                                  "cpu.pressure", "memory.pressure", "io.pressure", "cgroup.events" };
+                                  "cpu.pressure", "memory.pressure", "io.pressure", "cgroup.events",
+                                  "memory.events" };
 _Static_assert(sizeof cg_files / sizeof *cg_files == CG_NFILES, "a name per cgroupfs file");
 
 /* cgroup.kill and the memory limits and protections are not in the root, as
@@ -780,7 +1035,8 @@ _Static_assert(sizeof cg_files / sizeof *cg_files == CG_NFILES, "a name per cgro
  * pressure files are, as Linux's. */
 static int cg_file_shown(const cgroup_t *cg, int file)
 {
-	return cg->parent || (file != CG_KILL && file != CG_EVENTS && (file < CG_MEM_MIN || file > CG_OOM_GROUP));
+	return cg->parent || (file != CG_KILL && file != CG_EVENTS && file != CG_MEM_EVENTS &&
+	                      (file < CG_MEM_MIN || file > CG_OOM_GROUP));
 }
 
 /* task_cg is cg or below it (cgroup.kill's walk, under sched_lock: the
@@ -1022,6 +1278,7 @@ static int cg_mem_stat(cgroup_t *cg, char *b)
 {
 	long anon, pt, file;
 	cg_mem_split(cg, &anon, &pt, &file);
+	long cache = cg->cache_cur < file ? cg->cache_cur : file, shmem = file - cache;
 	static const char *const zero[] = { "sec_pagetables", "percpu", "sock", "vmalloc" };
 	int n = 0;
 	n += cg_stat_line(b + n, "anon", anon);
@@ -1030,15 +1287,15 @@ static int cg_mem_stat(cgroup_t *cg, char *b)
 	n += cg_stat_line(b + n, "kernel_stack", 0);
 	n += cg_stat_line(b + n, "pagetables", pt);
 	for (unsigned i = 0; i < sizeof zero / sizeof *zero; i++) n += cg_stat_line(b + n, zero[i], 0);
-	n += cg_stat_line(b + n, "shmem", file);
+	n += cg_stat_line(b + n, "shmem", shmem);
 	n += cg_stat_line(b + n, "file_mapped", 0);
 	n += cg_stat_line(b + n, "file_dirty", 0);
 	n += cg_stat_line(b + n, "file_writeback", 0);
 	n += cg_stat_line(b + n, "anon_thp", 0);
 	n += cg_stat_line(b + n, "inactive_anon", 0);
-	n += cg_stat_line(b + n, "active_anon", anon + file);   /* shmem lives on the anon lists, as Linux's */
+	n += cg_stat_line(b + n, "active_anon", anon + shmem);   /* shmem lives on the anon lists, as Linux's */
 	n += cg_stat_line(b + n, "inactive_file", 0);
-	n += cg_stat_line(b + n, "active_file", 0);
+	n += cg_stat_line(b + n, "active_file", cache);
 	n += cg_stat_line(b + n, "unevictable", 0);
 	n += cg_stat_line(b + n, "slab_reclaimable", 0);
 	n += cg_stat_line(b + n, "slab_unreclaimable", 0);
@@ -1082,6 +1339,16 @@ static ssize_t cg_stat_read(vfs_file_t *f, cgroup_t *cg, void *buf, size_t len)
 	return cg_text_read(f, tmp, n, buf, len);
 }
 
+/* memory.events in Linux's format: a name and a count a line */
+static ssize_t cg_mem_events_read(vfs_file_t *f, cgroup_t *cg, void *buf, size_t len)
+{
+	static const char *const name[CG_MEV_N] = { "low", "high", "max", "oom", "oom_kill", "oom_group_kill" };
+	char tmp[256];
+	int n = 0;
+	for (int i = 0; i < CG_MEV_N; i++) n += cg_stat_line(tmp + n, name[i], (long)cg->mem_ev[i]);
+	return cg_text_read(f, tmp, n, buf, len);
+}
+
 /* "max" for -1, else the number */
 static int cg_put_max(char *b, long v)
 {
@@ -1098,6 +1365,7 @@ static ssize_t cg_file_read(vfs_file_t *f, void *buf, size_t len)
 	char tmp[96]; int n = 0;
 	if (pr->gen != pr->cg->gen) return -ENODEV;
 	if (pr->file == CG_MEM_STAT) return cg_stat_read(f, pr->cg, buf, len);
+	if (pr->file == CG_MEM_EVENTS) return cg_mem_events_read(f, pr->cg, buf, len);
 	if (pr->file >= CG_CPU_PRESSURE && pr->file <= CG_IO_PRESSURE) {
 		static const int res[] = { PSI_RES_CPU, PSI_RES_MEM, PSI_RES_IO };
 		return cg_pressure_read(f, pr->cg, res[pr->file - CG_CPU_PRESSURE], buf, len);
@@ -1235,14 +1503,11 @@ static int cg_parse_bool(char *kb, uint8_t *out)
 
 /* Setting memory.high under what the cgroup uses reclaims down to it at once,
  * as Linux's memory_high_write, a few passes and only while the writer has no
- * fatal signal. With no swap on there is nothing to send out. */
+ * signal: clean cache, then swap when there is some. */
 static void cg_reclaim_high(cgroup_t *cg)
 {
-	for (int pass = 0; pass < 8 && swap_active() && !task_has_actionable_signal(); pass++) {
-		long high = cg->mem_high, cur = cg->mem_cur;
-		if (high < 0 || cur <= high) break;
-		if (swap_reclaim_cg(cg, (cur - high + PAGE_SIZE - 1) / PAGE_SIZE) <= 0) break;
-	}
+	long high = cg->mem_high;
+	if (high >= 0) cg_reclaim_to(cg, high);
 }
 
 static ssize_t cg_file_write(vfs_file_t *f, const void *buf, size_t len)
@@ -1330,7 +1595,7 @@ static vfs_fops_t cg_file_fops = { .open = cg_file_open, .read = cg_file_read, .
 static uint16_t cg_file_mode(int file)
 {
 	return file == CG_PIDS_CURRENT || file == CG_CONTROLLERS || file == CG_MEM_STAT || file == CG_SWAP_CUR ||
-	       file == CG_EVENTS ? 0444
+	       file == CG_EVENTS || file == CG_MEM_EVENTS ? 0444
 	     : file == CG_KILL ? 0200 : 0644;
 }
 
