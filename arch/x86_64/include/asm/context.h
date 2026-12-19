@@ -270,6 +270,7 @@ typedef struct {
 #define SYS_ARCH_SCHED_GETAFFINITY 204
 #define SYS_ARCH_EPOLL_CREATE      213
 #define SYS_ARCH_GETDENTS64        217
+#define SYS_ARCH_GETDENTS          78
 #define SYS_ARCH_SET_TID_ADDR      218
 #define SYS_ARCH_CLOCK_SETTIME     227
 #define SYS_ARCH_CLOCK_GETTIME     228

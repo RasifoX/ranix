@@ -525,7 +525,35 @@ static long sys_ftruncate(int fd, off_t len)
 #define DT_LNK  10
 #define DT_SOCK 12
 
-static long sys_getdents64(int fd, void *buf, size_t bufsize)
+static uint8_t dirent_type(mode_t m)
+{
+	return S_ISREG(m)  ? DT_REG  : S_ISDIR(m)  ? DT_DIR  : S_ISLNK(m) ? DT_LNK :
+	       S_ISCHR(m)  ? DT_CHR  : S_ISBLK(m)  ? DT_BLK  :
+	       S_ISFIFO(m) ? DT_FIFO : S_ISSOCK(m) ? DT_SOCK : 0;
+}
+
+/* One directory record in buf, reclen bytes, zeroed. getdents64's linux_dirent64
+ * is ino, off, reclen, type, name. The old getdents (x86_64 78) keeps the
+ * linux_dirent of before d_type: ino, off, reclen, name, and the type in the
+ * record's last byte, after the name's NUL and padding. Its d_ino is an
+ * unsigned long on 64-bit, so no inode number overflows it there. */
+static size_t dirent_reclen(int namelen, int old)
+{
+	return old ? (18 + namelen + 2 + 7) & ~7UL : (19 + namelen + 1 + 7) & ~7UL;
+}
+
+static void dirent_fill(uint8_t *e, size_t reclen, const vfs_dirent_t *vde, int namelen, int old)
+{
+	size_t name = old ? 18 : 19;
+	memset(e, 0, reclen);
+	*(uint64_t *)(e + 0)  = vde->ino;
+	*(int64_t  *)(e + 8)  = (int64_t)vde->next_off;
+	*(uint16_t *)(e + 16) = (uint16_t)reclen;
+	e[old ? reclen - 1 : 18] = dirent_type(vde->mode);
+	memcpy(e + name, vde->name, namelen);
+}
+
+static long getdents_common(int fd, void *buf, size_t bufsize, int old)
 {
 	if (!access_ok(buf, bufsize)) return -EFAULT;
 	process_t  *p = task_current();
@@ -557,25 +585,14 @@ static long sys_getdents64(int fd, void *buf, size_t bufsize)
 			break;
 		}
 		int namelen = strlen(vde.name);
-		size_t reclen = (19 + namelen + 1 + 7) & ~7UL;
+		size_t reclen = dirent_reclen(namelen, old);
 		if (offset + reclen > bufcap) {
 			/* 0 would read as end of directory */
 			if (!total) total = -22;
 			break;
 		}
 
-		uint8_t *e = kbuf + offset;
-		memset(e, 0, reclen);
-		*(uint64_t *)(e + 0)  = vde.ino;
-		*(int64_t  *)(e + 8)  = (int64_t)vde.next_off;
-		*(uint16_t *)(e + 16) = (uint16_t)reclen;
-		e[18] = S_ISREG(vde.mode)  ? DT_REG  :
-		        S_ISDIR(vde.mode)  ? DT_DIR  :
-		        S_ISLNK(vde.mode)  ? DT_LNK  :
-		        S_ISCHR(vde.mode)  ? DT_CHR  :
-		        S_ISFIFO(vde.mode) ? DT_FIFO : 0;
-		memcpy(e + 19, vde.name, namelen);
-		e[19 + namelen] = '\0';
+		dirent_fill(kbuf + offset, reclen, &vde, namelen, old);
 		offset += reclen;
 		total  += (long)reclen;
 		idx = vde.next_off;
@@ -588,6 +605,18 @@ static long sys_getdents64(int fd, void *buf, size_t bufsize)
 	fput(f);
 	return total;
 }
+
+static long sys_getdents64(int fd, void *buf, size_t bufsize)
+{
+	return getdents_common(fd, buf, bufsize, 0);
+}
+
+#ifdef SYS_ARCH_GETDENTS   /* x86_64's old call, from its legacy table */
+static long sys_getdents(int fd, void *buf, size_t bufsize)
+{
+	return getdents_common(fd, buf, bufsize, 1);
+}
+#endif
 
 /* ── dup / fcntl ─────────────────────────────────────────── */
 

@@ -1202,6 +1202,7 @@ check "c-truncmap-tmpfs"   "OK"                 "$(timeout 30 /bin/test_truncmap
 check "c-sigbus-tmpfs"     "OK"                 "$(timeout 30 /bin/test_sigbus /tmp 2>&1 | tail -1)"
 check "c-mremapfault"      "OK"                 "$(timeout 30 /bin/test_mremapfault 2>&1 | tail -1)"
 check "c-futexwaitv"       "OK"                 "$(timeout 30 /bin/test_futexwaitv 2>&1 | tail -1)"
+check "c-getdentsold"       "OK"                 "$(timeout 30 /bin/test_getdentsold 2>&1 | tail -1)"
 check "c-sigbus"           "OK"                 "$(timeout 30 /bin/test_sigbus /mnt2 2>&1 | tail -1)"
 check "c-futexkey"         "OK"                 "$(timeout 30 /bin/test_futexkey 2>&1 | tail -1)"
 check "c-futexrq"          "OK"                 "$(timeout 30 /bin/test_futexrq 2>&1 | tail -1)"
