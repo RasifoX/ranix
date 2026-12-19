@@ -2760,6 +2760,24 @@ static void mount_hold_tree(vfs_mount_t *m, vfs_dentry_t *d)
 	spin_unlock_irq(&vfs_lock, f);
 }
 
+static const char *dentry_fstype_locked(vfs_dentry_t *d);
+
+/* A bind mount is of the filesystem it shows, as Linux's (path->mnt's sb):
+ * statfs and mountinfo give that type. It was "bind", read as ramfs: systemd's
+ * sandbox binds /sys/fs/cgroup read-only, logind's statfs there saw no cgroup2,
+ * and every ReleaseSession failed with ENOMEDIUM, sessions piling up. */
+static void bind_type_from(vfs_mount_t *m, vfs_dentry_t *dir)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	const char *t = dentry_fstype_locked(dir);
+	int n = 0;
+	if (t) while (t[n] && n < (int)sizeof(m->fstype_name) - 1) { m->fstype_name[n] = t[n]; n++; }
+	else { memcpy(m->fstype_name, "bind", 5); n = 4; }
+	m->fstype_name[n] = '\0';
+	spin_unlock_irq(&vfs_lock, f);
+	m->fstype = m->fstype_name;
+}
+
 /* Mount the existing directory dir, from the caller's view, in ns. mp is where:
  * NULL when dir is already there, and the entry then only claims the subtree for
  * flags, as mnt_ns_rooted does for the whole view. */
@@ -2769,8 +2787,7 @@ int vfs_bind(mnt_namespace_t *ns, vfs_dentry_t *mp, vfs_dentry_t *dir, const cha
 	vfs_mount_t *m = kmalloc(sizeof(*m));
 	if (!m) return -ENOMEM;
 	memset(m, 0, sizeof(*m));
-	memcpy(m->fstype_name, "bind", 5);
-	m->fstype = m->fstype_name;
+	bind_type_from(m, dir);
 	m->flags  = flags;
 	int l = 0;
 	while (path[l] && l < 255) { m->mnt_path[l] = path[l]; l++; }
@@ -2897,8 +2914,7 @@ vfs_mount_t *vfs_mount_clone_detached_at(vfs_dentry_t *d, unsigned long flags)
 	vfs_mount_t *m = kmalloc(sizeof(*m));
 	if (!m) return NULL;
 	memset(m, 0, sizeof(*m));
-	memcpy(m->fstype_name, "bind", 5);
-	m->fstype = m->fstype_name;
+	bind_type_from(m, d);
 	m->flags = flags;
 	mount_hold_tree(m, d);
 	detached_link(m);
