@@ -220,20 +220,20 @@ static uint64_t locked_bytes(process_t *p, uint64_t start, uint64_t end, uint64_
  * the page tables hold it (present or swapped out): the heap (brk) and the
  * stack have no VMA here, and a hole check by VMAs alone called them holes
  * (madvise of the heap said ENOMEM where Linux says EINVAL for a locked one). */
-static int range_mapped(process_t *p, uint64_t start, uint64_t end)
+static int range_mapped(vm_space_t *vs, uint64_t start, uint64_t end)
 {
 	uint64_t cur = start;
-	uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
+	uint64_t cf = spin_lock_irq(&vs->fault_lock);
 	while (cur < end) {
 		int moved = 0;
-		for (vma_t *v = p->vm->vmas; v; v = v->next)
+		for (vma_t *v = vs->vmas; v; v = v->next)
 			if (cur >= v->vaddr && cur < v->vaddr + v->size) { cur = v->vaddr + v->size; moved = 1; }
 		if (moved) continue;
-		uint64_t *pte = arch_pte_find(p->vm, cur);
-		if (!arch_vm_get_paddr(p->vm->root, cur) && !(pte && swp_pte_is(*pte))) break;
+		uint64_t *pte = arch_pte_find(vs, cur);
+		if (!arch_vm_get_paddr(vs->root, cur) && !(pte && swp_pte_is(*pte))) break;
 		cur += PAGE_SIZE;
 	}
-	spin_unlock_irq(&p->vm->fault_lock, cf);
+	spin_unlock_irq(&vs->fault_lock, cf);
 	return cur >= end;
 }
 
@@ -1342,15 +1342,15 @@ static long sys_get_mempolicy(int *mode, unsigned long *nmask, unsigned long max
 
 /* MADV_COLD/MADV_PAGEOUT act on reclaimable memory: a locked or huge-page
  * VMA in the range is EINVAL, as Linux (can_madv_lru_vma). */
-static long mm_lru_check(process_t *p, uint64_t addr, size_t len)
+static long mm_lru_check(vm_space_t *vs, uint64_t addr, size_t len)
 {
-	long r = p->vm->locked_all ? -EINVAL : 0;
-	uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
-	for (vma_t *v = p->vm->vmas; v; v = v->next)
+	long r = vs->locked_all ? -EINVAL : 0;
+	uint64_t cf = spin_lock_irq(&vs->fault_lock);
+	for (vma_t *v = vs->vmas; v; v = v->next)
 		if (v->vaddr < addr + len && v->vaddr + v->size > addr &&
 		    (v->flags & (VMA_LOCKED | VMA_HUGE | VMA_HUGE_1G)))
 			r = -EINVAL;
-	spin_unlock_irq(&p->vm->fault_lock, cf);
+	spin_unlock_irq(&vs->fault_lock, cf);
 	return r;
 }
 
@@ -1437,7 +1437,7 @@ static long sys_madvise(uint64_t addr, size_t len, int advice)
 	uint64_t end = addr + ((len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1));
 	if (end == addr) return 0;
 	/* a hole in the range is ENOMEM (Linux's madvise_walk_vmas) */
-	if (!range_mapped(p, addr, end)) return -ENOMEM;
+	if (!range_mapped(p->vm, addr, end)) return -ENOMEM;
 	long chk = madv_vma_check(p, addr, end, advice);
 	if (chk) return chk;
 	switch (advice) {
@@ -1449,9 +1449,9 @@ static long sys_madvise(uint64_t addr, size_t len, int advice)
 		return 0;
 	}
 	case MADV_WILLNEED:        mm_prefault(p, addr, len); return 0;
-	case MADV_COLD:            return mm_lru_check(p, addr, len);   /* no LRU lists: a hint */
+	case MADV_COLD:            return mm_lru_check(p->vm, addr, len);   /* no LRU lists: a hint */
 	case MADV_PAGEOUT: {
-		long r = mm_lru_check(p, addr, len);
+		long r = mm_lru_check(p->vm, addr, len);
 		if (r == 0) swap_pageout(p->vm, addr, addr + ((len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1)));
 		return r;
 	}
@@ -1483,6 +1483,92 @@ static long sys_madvise(uint64_t addr, size_t len, int advice)
 	default:
 		return -EINVAL;   /* as Linux: advice it does not know */
 	}
+}
+
+/* ── process_madvise(pidfd, iovec, vlen, advice, flags) ──────────────────────
+ * Linux's madvise over a list of ranges, on the process a pidfd names: a
+ * memory manager (Android's lmkd, systemd-oomd helpers) tells another
+ * process's idle memory to go cold or out to swap. Linux's checks, in its
+ * order: flags EINVAL; the iovec array as import_iovec (EINVAL, EFAULT); the
+ * pidfd (EBADF, ESRCH once the process is gone); ptrace read access to the
+ * target (EACCES, mm_access's answer). Then, only when the target is another
+ * address space: just the advice that cannot harm it (COLD, PAGEOUT,
+ * WILLNEED, COLLAPSE), else EINVAL, and CAP_SYS_NICE, else EPERM. On the
+ * caller's own address space any madvise advice is taken. Returns the bytes
+ * advised before the first range that failed, or that range's error. */
+static int madv_remote_ok(int advice)
+{
+	return advice == MADV_COLD || advice == MADV_PAGEOUT || advice == MADV_WILLNEED ||
+	       advice == MADV_COLLAPSE;
+}
+
+/* One range of another process: what sys_madvise does for these four. Its
+ * WILLNEED reads back what is out on swap (Linux's swapin readahead); faulting
+ * fresh pages in belongs to the target's own faults. */
+static long madv_remote(vm_space_t *vs, uint64_t addr, size_t len, int advice)
+{
+	if (addr & (PAGE_SIZE - 1)) return -EINVAL;
+	if (len >= USER_SPAN || addr >= USER_SPAN - len) return -ENOMEM;
+	uint64_t end = addr + ((len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1));
+	if (end == addr) return 0;
+	if (!range_mapped(vs, addr, end)) return -ENOMEM;
+	long r = 0;
+	switch (advice) {
+	case MADV_COLD:     r = mm_lru_check(vs, addr, len); break;
+	case MADV_PAGEOUT:  r = mm_lru_check(vs, addr, len); if (!r) swap_pageout(vs, addr, end); break;
+	case MADV_WILLNEED:
+		for (uint64_t va = addr; va < end; va += PAGE_SIZE) swap_fault_at(vs, va);
+		break;
+	default:            break;   /* COLLAPSE: not modelled, as for the caller's own */
+	}
+	return r;
+}
+
+/* The process a pidfd names, held (proc_put); -EBADF for no pidfd, -ESRCH
+ * once it has exited or its pid names a later process */
+static process_t *pidfd_task(int pidfd, long *err)
+{
+	vfs_file_t *f = fget(task_current()->fds, pidfd);
+	if (!f) { *err = -EBADF; return NULL; }
+	process_t *t = NULL;
+	if (!f->inode || f->inode->fops != &pidfd_fops || !f->inode->priv) *err = -EBADF;
+	else {
+		t = proc_get((pid_t)(uint64_t)f->inode->priv);
+		if (t && (t->start_tick > f->inode->ino || t->state == PROC_ZOMBIE || t->state == PROC_DEAD)) {
+			proc_put(t);
+			t = NULL;
+		}
+		if (!t) *err = -ESRCH;
+	}
+	fput(f);
+	return t;
+}
+
+static long sys_process_madvise(int pidfd, const iovec_t *vec, unsigned long vlen, int advice, unsigned int flags)
+{
+	if (flags) return -EINVAL;
+	long err = pvm_check(vec, vlen);
+	if (err) return err;
+	process_t *t = pidfd_task(pidfd, &err);
+	if (!t) return err;
+	int may = ptrace_may_access(t);
+	vm_space_t *vs = may ? proc_get_vm((pid_t)t->pid) : NULL;
+	if (!vs) err = may ? -ESRCH : -EACCES;
+	proc_put(t);
+	if (!vs) return err;
+	int self = vs == task_current()->vm;
+	if (!self && !madv_remote_ok(advice)) err = -EINVAL;
+	else if (!self && !capable_task(task_current(), CAP_SYS_NICE)) err = -EPERM;
+	long done = 0;
+	for (unsigned long i = 0; i < vlen && !err; i++) {
+		iovec_t v;
+		if (pvm_iov(vec, i, &v)) { err = -EFAULT; break; }
+		err = self ? sys_madvise((uint64_t)v.iov_base, v.iov_len, advice)
+		           : madv_remote(vs, (uint64_t)v.iov_base, v.iov_len, advice);
+		if (!err) done += (long)v.iov_len;
+	}
+	vm_destroy(vs);
+	return done ? done : err;
 }
 
 /* Set or clear a VMA flag across [addr, addr+len), splitting any VMA the range
@@ -1519,7 +1605,7 @@ static void mm_set_locked(process_t *p, uint64_t addr, size_t len, int on)
 static long madv_fork_check(process_t *p, uint64_t addr, size_t len, int wipe)
 {
 	uint64_t end = addr + ((len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1));
-	if (!range_mapped(p, addr, end)) return -ENOMEM;
+	if (!range_mapped(p->vm, addr, end)) return -ENOMEM;
 	if (!wipe) return 0;
 	long r = 0;
 	uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
@@ -1536,7 +1622,7 @@ static long madv_fork_check(process_t *p, uint64_t addr, size_t len, int wipe)
 static long mlock_check(process_t *p, uint64_t start, size_t len)
 {
 	uint64_t end = start + ((len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1));
-	if (!range_mapped(p, start, end)) return -ENOMEM;
+	if (!range_mapped(p->vm, start, end)) return -ENOMEM;
 	uint64_t lim = memlock_limit(p);
 	if (lim == RLIM_INFINITY) return 0;
 	if (lim == 0) return -EPERM;
@@ -1566,7 +1652,7 @@ static long sys_munlock(uint64_t addr, size_t len)
 	uint64_t start = addr & ~(uint64_t)(PAGE_SIZE - 1);
 	len = (addr - start) + len;
 	if (!access_ok((void *)start, len)) return -ENOMEM;
-	if (!range_mapped(p, start, start + ((len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1))))
+	if (!range_mapped(p->vm, start, start + ((len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1))))
 		return -ENOMEM;
 	mm_set_locked(p, start, len, 0);
 	return 0;

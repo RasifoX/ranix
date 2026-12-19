@@ -313,6 +313,7 @@ typedef struct {
 #define SYS_ARCH_GET_MEMPOLICY      236
 #define SYS_ARCH_MOVE_PAGES         239
 #define SYS_ARCH_MIGRATE_PAGES      238
+#define SYS_ARCH_PROCESS_MADVISE    440
 #define SYS_ARCH_SET_MEMPOLICY      237
 #define SYS_ARCH_MLOCK2            284
 #define SYS_ARCH_COPY_FILE_RANGE   285

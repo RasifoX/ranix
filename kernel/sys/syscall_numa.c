@@ -131,8 +131,8 @@ static long sys_migrate_pages(pid_t pid, unsigned long maxnode,
 	return 0;   /* every page is on node 0 already: none left behind */
 }
 
-/* The memory-policy and page-placement calls. 1: n was one of them and *ret
- * holds its result. */
+/* The memory-policy and page-placement calls, and process_madvise. 1: n was
+ * one of them and *ret holds its result. */
 static int syscall_numa(long n, const long *a, long *ret)
 {
 	switch (n) {
@@ -141,6 +141,7 @@ static int syscall_numa(long n, const long *a, long *ret)
 	case SYS_ARCH_GET_MEMPOLICY: *ret = sys_get_mempolicy((int *)a[0], (unsigned long *)a[1], (unsigned long)a[2], (unsigned long)a[4]); break;
 	case SYS_ARCH_MOVE_PAGES:    *ret = sys_move_pages((pid_t)a[0], (unsigned long)a[1], (void *const *)a[2], (const int *)a[3], (int *)a[4], (int)a[5]); break;
 	case SYS_ARCH_MIGRATE_PAGES: *ret = sys_migrate_pages((pid_t)a[0], (unsigned long)a[1], (const unsigned long *)a[2], (const unsigned long *)a[3]); break;
+	case SYS_ARCH_PROCESS_MADVISE: *ret = sys_process_madvise((int)a[0], (const iovec_t *)a[1], (unsigned long)a[2], (int)a[3], (unsigned int)a[4]); break;
 	default:
 		return 0;
 	}
