@@ -473,6 +473,9 @@ void unix_gc(void)
  * PACKET_OUTGOING, as Linux's dev_queue_xmit_nit does (tcpdump shows both ways). */
 volatile uint32_t packet_socks;
 #define PK_QUEUE_MAX 256
+/* Matching sockets are gathered this many at a time under gsock_lock, then
+ * served with it dropped, batch after batch: every match gets the frame, however
+ * many there are (the 17th tcpdump or ping socket got nothing before). */
 #define PK_MATCH_MAX 16
 
 int net_dev_ifindex(struct netdev *dev)
@@ -530,21 +533,24 @@ static void packet_deliver(struct netdev *dev, const uint8_t *frame, uint16_t le
     uint16_t type;
     memcpy(&type, frame + 12, 2);
     socket_t *m[PK_MATCH_MAX];
-    int n = 0, ifindex = 0;
-    uint64_t f = spin_lock_irq(&gsock_lock);
-    for (int i = 0; i < gsock_cap && n < PK_MATCH_MAX; i++) {
-        socket_t *s = gsock[i];
-        if (!s || s->domain != AF_PACKET || s->net_ns != dev->net_ns) continue;
-        if (s->pk_proto != htons(0x0003) && (outgoing || s->pk_proto != type)) continue;
-        sock_hold(s);
-        m[n++] = s;
-    }
-    spin_unlock_irq(&gsock_lock, f);
-    if (n) ifindex = net_dev_ifindex(dev);
-    for (int i = 0; i < n; i++) {
-        if (!m[i]->pk_ifindex || m[i]->pk_ifindex == ifindex)
-            packet_queue(m[i], dev, ifindex, frame, len, outgoing);
-        sock_put(m[i]);
+    int ifindex = -1;
+    for (int next = 0, n = PK_MATCH_MAX; n == PK_MATCH_MAX; ) {
+        n = 0;
+        uint64_t f = spin_lock_irq(&gsock_lock);
+        for (; next < gsock_cap && n < PK_MATCH_MAX; next++) {
+            socket_t *s = gsock[next];
+            if (!s || s->domain != AF_PACKET || s->net_ns != dev->net_ns) continue;
+            if (s->pk_proto != htons(0x0003) && (outgoing || s->pk_proto != type)) continue;
+            sock_hold(s);
+            m[n++] = s;
+        }
+        spin_unlock_irq(&gsock_lock, f);
+        if (n && ifindex < 0) ifindex = net_dev_ifindex(dev);
+        for (int i = 0; i < n; i++) {
+            if (!m[i]->pk_ifindex || m[i]->pk_ifindex == ifindex)
+                packet_queue(m[i], dev, ifindex, frame, len, outgoing);
+            sock_put(m[i]);
+        }
     }
 }
 
@@ -591,20 +597,22 @@ void sock_icmp_deliver(struct net_namespace *ns, uint32_t src_ip, const void *da
     uint16_t id = 0;
     if (len >= 8) id = (uint16_t)(((const uint8_t *)data)[4] << 8 | ((const uint8_t *)data)[5]);
     socket_t *m[PK_MATCH_MAX];
-    int n = 0;
-    uint64_t f = spin_lock_irq(&gsock_lock);
-    for (int i = 0; i < gsock_cap && n < PK_MATCH_MAX; i++) {
-        socket_t *s = gsock[i];
-        if (!s || s->net_ns != ns || s->proto != 1 /* IPPROTO_ICMP */) continue;
-        if (s->domain != AF_INET) continue;
-        if (s->type == SOCK_DGRAM ? s->local_port != id : s->type != SOCK_RAW) continue;
-        sock_hold(s);
-        m[n++] = s;
-    }
-    spin_unlock_irq(&gsock_lock, f);
-    for (int i = 0; i < n; i++) {
-        icmp_queue(m[i], src_ip, data, len);
-        sock_put(m[i]);
+    for (int next = 0, n = PK_MATCH_MAX; n == PK_MATCH_MAX; ) {   /* in batches, as above */
+        n = 0;
+        uint64_t f = spin_lock_irq(&gsock_lock);
+        for (; next < gsock_cap && n < PK_MATCH_MAX; next++) {
+            socket_t *s = gsock[next];
+            if (!s || s->net_ns != ns || s->proto != 1 /* IPPROTO_ICMP */) continue;
+            if (s->domain != AF_INET) continue;
+            if (s->type == SOCK_DGRAM ? s->local_port != id : s->type != SOCK_RAW) continue;
+            sock_hold(s);
+            m[n++] = s;
+        }
+        spin_unlock_irq(&gsock_lock, f);
+        for (int i = 0; i < n; i++) {
+            icmp_queue(m[i], src_ip, data, len);
+            sock_put(m[i]);
+        }
     }
 }
 
