@@ -363,9 +363,18 @@ long packet_getsockopt(socket_t *s, int opt, void *uval, uint32_t *ulenp, uint32
 
 /* ── socket filters (SO_ATTACH_FILTER) ─────────────────────────────────────
  * Packet sockets run them (packet_queue), as libpcap and DHCP clients expect,
- * and netlink sockets on each datagram (udev's monitors filter by subsystem
- * and tag); other sockets still say ENOPROTOOPT rather than take a filter
- * they would not apply. struct sock_fprog_abi: include/kernel/net/bpf.h. */
+ * netlink sockets on each datagram (udev's monitors filter by subsystem and
+ * tag) and UDP sockets on each datagram from its UDP header, as Linux
+ * (udp_filter_run): NetworkManager's DHCP client filters the UDP socket it
+ * renews on, and the ENOPROTOOPT it got made it drop every lease it was given
+ * (Casper's Debian 12, 12-20). Other sockets still say ENOPROTOOPT rather than
+ * take a filter they would not apply. struct sock_fprog_abi: include/kernel/net/bpf.h. */
+
+static int filter_domain_ok(const socket_t *s)
+{
+	return s->domain == AF_PACKET || s->domain == AF_NETLINK ||
+	       (s->domain == AF_INET && s->type == SOCK_DGRAM);   /* IPv6 UDP: not yet run */
+}
 
 #define SO_ATTACH_FILTER 26
 #define SO_DETACH_FILTER 27
@@ -373,7 +382,7 @@ long packet_getsockopt(socket_t *s, int opt, void *uval, uint32_t *ulenp, uint32
 
 long sock_filter_setopt(socket_t *s, int opt, const void *uval, uint32_t len)
 {
-	if (s->domain != AF_PACKET && s->domain != AF_NETLINK) return -ENOPROTOOPT;
+	if (!filter_domain_ok(s)) return -ENOPROTOOPT;
 	if (len < sizeof(int)) return -EINVAL;   /* Linux, for every one of the three */
 	if (opt == SO_LOCK_FILTER) {
 		int v;
@@ -409,7 +418,7 @@ long sock_filter_setopt(socket_t *s, int opt, const void *uval, uint32_t len)
 
 long sock_filter_getopt(socket_t *s, void *uval, uint32_t *ulenp, uint32_t ulen)
 {
-	if (s->domain != AF_PACKET && s->domain != AF_NETLINK) return -ENOPROTOOPT;
+	if (!filter_domain_ok(s)) return -ENOPROTOOPT;
 	uint64_t f = spin_lock_irq(&s->recv_lock);
 	sk_filter_t *flt = s->filter;
 	uint32_t n = flt ? flt->len : 0;
@@ -421,6 +430,30 @@ long sock_filter_getopt(socket_t *s, void *uval, uint32_t *ulenp, uint32_t ulen)
 	spin_unlock_irq(&s->recv_lock, f);
 	if (give && copy_to_user(uval, copy, give * sizeof(bpf_insn_t))) return -EFAULT;
 	return copy_to_user(ulenp, &n, sizeof(n)) ? -EFAULT : 0;   /* the length is in blocks */
+}
+
+/* A UDP datagram for s: how many payload bytes its filter keeps (len with none),
+ * or UDP_FILTER_DROP. A filter that keeps the header or less delivers an empty
+ * datagram, as Linux trims to the header and drops only at 0. The filter sees the UDP header, then the payload, as on Linux; its
+ * network-header loads find nothing (the IP header is gone here), which a
+ * filter answers as a drop. Caller holds recv_lock. */
+uint32_t udp_filter_run(socket_t *s, uint16_t src_port, uint16_t dst_port, const uint8_t *data, uint16_t len)
+{
+	if (!s->filter) return len;
+	uint8_t *buf = kmalloc((size_t)len + 8);
+	if (!buf) return len;   /* no memory to run it: deliver, as an unfiltered socket */
+	uint16_t ulen = (uint16_t)(len + 8);
+	buf[0] = (uint8_t)(src_port >> 8); buf[1] = (uint8_t)src_port;
+	buf[2] = (uint8_t)(dst_port >> 8); buf[3] = (uint8_t)dst_port;
+	buf[4] = (uint8_t)(ulen >> 8);     buf[5] = (uint8_t)ulen;
+	buf[6] = buf[7] = 0;
+	memcpy(buf + 8, data, len);
+	bpf_ctx_t c = { .net = buf + ulen, .protocol = 0x0008 /* ETH_P_IP, network order */ };
+	uint32_t keep = bpf_run(s->filter, buf, ulen, &c);
+	kfree(buf);
+	if (!keep) return UDP_FILTER_DROP;
+	if (keep <= 8) return 0;
+	return keep - 8 < len ? keep - 8 : len;
 }
 
 /* How many bytes of a frame the socket's filter keeps: len with none, 0 drops.

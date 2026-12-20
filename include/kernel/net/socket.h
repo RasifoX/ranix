@@ -286,6 +286,8 @@ long     sock_filter_getopt(socket_t *s, void *uval, uint32_t *ulenp, uint32_t u
 long     packet_getsockopt(socket_t *s, int opt, void *uval, uint32_t *ulenp, uint32_t ulen);
 int      packet_ring_put(socket_t *s, struct netdev *dev, int ifindex, const uint8_t *frame,
                          uint16_t len, uint8_t pkttype, uint32_t cap);   /* 1: the ring took (or dropped) it */
+#define UDP_FILTER_DROP 0xFFFFFFFFu
+uint32_t udp_filter_run(socket_t *s, uint16_t src_port, uint16_t dst_port, const uint8_t *data, uint16_t len);
 uint32_t packet_filter_run(socket_t *s, struct netdev *dev, int ifindex, const uint8_t *frame,
                            uint16_t len, uint8_t pkttype);   /* bytes kept, 0 drops; under recv_lock */
 uint64_t packet_ring_mmap(socket_t *s, uint64_t off);     /* page of the ring, held for the map */

@@ -698,6 +698,13 @@ void sock_udp_deliver(struct net_namespace *ns, uint32_t src_ip, uint16_t src_po
 
     if (!found) return;
 
+    if (found->filter) {   /* SO_ATTACH_FILTER: kernel/net/packet.c */
+        uint64_t lf = spin_lock_irq(&found->recv_lock);
+        uint32_t keep = udp_filter_run(found, src_port, dst_port, (const uint8_t *)data, len);
+        spin_unlock_irq(&found->recv_lock, lf);
+        if (keep == UDP_FILTER_DROP) { sock_put(found); return; }
+        len = (uint16_t)keep;
+    }
     skb_t *skb = skb_alloc_big(len);
     if (!skb) { sock_put(found); return; }
     memcpy(skb->data, data, len);

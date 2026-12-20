@@ -22,6 +22,8 @@
 #include <kernel/cgroup.h>
 #include <kernel/time.h>
 #include <kernel/sleep.h>
+#include <kernel/rootfs.h>
+#include <kernel/cmdline.h>
 #include <kernel/cmdline.h>
 #include <kernel/vfs.h>
 
@@ -669,11 +671,37 @@ static void write_resolv_conf(uint32_t dns)
     vfs_kernel_install("/etc/resolv.conf", buf, n);
 }
 
+/* Who configures the NICs' addresses. Booted into a distribution's root (root=),
+ * its network manager does, as on Linux, where the kernel takes no address unless
+ * ip= asks: an address the kernel took first made NetworkManager call the device
+ * externally managed and never finish, so NetworkManager-wait-online held the
+ * boot for 60 s (Casper's Debian 12, 12-20). Without root= (Ranix's own
+ * initramfs) nobody else will, so the kernel does. ip=dhcp|on|any|both and
+ * ip=off|none say so either way. Decided once, at the first configuration. */
+static int net_autoconf = -1;
+
+static int net_kernel_configures(void)
+{
+    if (net_autoconf >= 0) return net_autoconf;
+    char v[16];
+    if (cmdline_get("ip", v, sizeof v)) {
+        net_autoconf = !(strcmp(v, "off") == 0 || strcmp(v, "none") == 0);
+        if (strcmp(v, "dhcp") && strcmp(v, "on") && strcmp(v, "any") && strcmp(v, "both") && net_autoconf)
+            kprintf(KERN_WARN "net: ip=%s: only dhcp, on, any, both, off and none are known; taking dhcp\n", v);
+    } else {
+        net_autoconf = !rootfs_wanted();
+    }
+    if (!net_autoconf)
+        kprintf(KERN_INFO "net: addresses left to the system's network manager (ip=dhcp to have the kernel take them)\n");
+    return net_autoconf;
+}
+
 /* Configure one NIC: DHCPv4 (falling back to its driver static IP) + IPv6
  * stateless autoconfig (RS → SLAAC). Reused by boot and the link watcher. */
 static void net_dhcp_one(netdev_t *d, int can_sleep)
 {
     if (!d || !d->poll || (d->ip >> 24) == 127) return;   /* skip loopback */
+    if (!net_kernel_configures()) return;
 
     uint32_t dns = 0;
     if (d->static_ip) {
