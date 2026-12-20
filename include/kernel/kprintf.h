@@ -30,6 +30,8 @@ int    klog_get_console_level(void);
 int    klog_level_from_linux(int n);     /* Linux console_loglevel (1-8) to a KLOG_ level */
 int    klog_level_to_linux(int level);
 void   kpanic(const char *msg) __attribute__((noreturn));
+/* a line for the next panic screen, below "stop" (a boot stop says what it looked for) */
+void   kpanic_note(const char *line);
 void   panic_report(const char *msg, arch_context_t *ctx) __attribute__((noreturn));
 /* The panic screen's arch parts (arch/<arch>/exceptions.c): keep the fault
  * registers, decode the fault, print the register file. */

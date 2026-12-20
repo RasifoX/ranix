@@ -10,6 +10,7 @@
 #include <kernel/init.h>
 #include <kernel/mm/pmm.h>
 #include <kernel/mm/buddy.h>
+#include <kernel/kout.h>
 
 uint64_t boot_initrd_start = 0;
 uint64_t boot_initrd_size  = 0;
@@ -61,6 +62,8 @@ static uint64_t initrd_reserve_pages(void)
 }
 
 static unsigned long skipped_files, skipped_bytes;
+static unsigned long initrd_files;            /* installed, for initrd_panic_note */
+static int initrd_bad_magic;
 
 static void install(const char *path, const uint8_t *data, unsigned int len,
                     uint32_t mode, uint32_t uid, uint32_t gid)
@@ -129,6 +132,7 @@ void initrd_init(void)
             hdr->c_magic[2] != '0' || hdr->c_magic[3] != '7' ||
             hdr->c_magic[4] != '0' || hdr->c_magic[5] != '1') {
             kprintf(KERN_ERR "initrd: bad cpio magic\n");
+            initrd_bad_magic = 1;
             break;
         }
 
@@ -166,6 +170,7 @@ void initrd_init(void)
         ptr = (ptr + 3) & ~3ULL;
     }
 
+    initrd_files = nfiles - skipped_files;
     kprintf(KERN_INFO "initrd: %lu files, %lu bytes\n", nfiles - skipped_files, nbytes - skipped_bytes);
     if (skipped_files)
         kprintf(KERN_ERR "initrd: out of memory: %lu files (%lu MB) left out, %llu MB kept for the kernel\n",
@@ -195,4 +200,33 @@ void initrd_init(void)
     vfs_mkdir("/var",  0755);
     vfs_mkdir("/usr",  0755);
     vfs_mkdir("/proc", 0555);
+}
+
+/* What the initramfs gave, as a line for the panic screen when no init runs:
+ * whether the boot loader passed one, how much of it was taken, and why not. */
+void initrd_panic_note(void)
+{
+    char line[160];
+    kout_t o;
+    kout_init(&o, line, sizeof line);
+    kout_s(&o, "initramfs ");
+    if (!boot_initrd_start || !boot_initrd_size) {
+        kout_s(&o, "none: the boot loader passed no module (GRUB module2 line?)");
+    } else {
+        kout_u(&o, boot_initrd_size >> 10);
+        kout_s(&o, " KB, ");
+        kout_u(&o, initrd_files);
+        kout_s(&o, " files");
+        if (initrd_bad_magic) kout_s(&o, ", not a newc cpio past this point");
+        if (skipped_files) {
+            kout_s(&o, ", ");
+            kout_u(&o, skipped_files);
+            kout_s(&o, " left out: ");
+            kout_u(&o, skipped_bytes >> 20);
+            kout_s(&o, " MB did not fit in ");
+            kout_u(&o, (buddy_total_pages() * PAGE_SIZE) >> 20);
+            kout_s(&o, " MB of memory");
+        }
+    }
+    kpanic_note(line);
 }

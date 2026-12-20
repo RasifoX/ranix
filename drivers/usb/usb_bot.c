@@ -21,8 +21,6 @@
 #include <kernel/block.h>
 #include <kernel/kprintf.h>
 #include <kernel/lib/string.h>
-#include <kernel/fs/gpt.h>
-#include <kernel/fs/mbr.h>
 #include <asm/arch.h>
 #include <drivers/usb/usb_bot.h>
 #include <drivers/usb/usb_time.h>
@@ -333,7 +331,7 @@ void usb_bot_probe(void)
 	for (int i = 0; i < MAX_DISKS; i++) {
 		usb_bot_disk_t *k = &g_disk[i];
 		if (!k->probe || !__atomic_exchange_n(&k->probe, 0, __ATOMIC_SEQ_CST)) continue;
-		if (gpt_probe(&k->bd) != 0) mbr_probe(&k->bd);
+		block_probe_partitions(&k->bd);
 	}
 }
 

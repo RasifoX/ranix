@@ -568,6 +568,38 @@ static void panic_call_trace(uint64_t pc, uint64_t fp)
         panic_sym(ret);
 }
 
+/* Lines a boot stop (no root device, no init) leaves for the panic screen:
+ * what was looked for and what was there. The screen is cleared for the
+ * panic, so the device list and the initramfs count printed before it were
+ * not on the photo a tester sends. Kept as text: nothing is read at panic time. */
+static char panic_notes[2048];
+static size_t panic_notes_len;
+
+void kpanic_note(const char *line)
+{
+    size_t n = strlen(line);
+    if (panic_notes_len + n + 2 > sizeof panic_notes) return;
+    memcpy(panic_notes + panic_notes_len, line, n);
+    panic_notes_len += n;
+    panic_notes[panic_notes_len++] = '\n';
+    panic_notes[panic_notes_len] = '\0';
+}
+
+static void panic_print_notes(void)
+{
+    for (const char *p = panic_notes; *p; ) {
+        char line[160];
+        size_t n = 0;
+        while (*p && *p != '\n') {
+            if (n < sizeof line - 1) line[n++] = *p;
+            p++;
+        }
+        line[n] = '\0';
+        kprintf("  %s\n", line);
+        if (*p) p++;
+    }
+}
+
 /* Branded panic screen — plain ASCII, no color and no timestamps, so it reads
  * identically on a monochrome framebuffer and a serial line. Rich enough that a
  * photo of the screen is sufficient to diagnose: symbolized fault site and call
@@ -626,12 +658,19 @@ void panic_report(const char *msg, arch_context_t *ctx)
     kprintf("  build   ranix %s [%s] %s  %s\n", ranix_version, ranix_gitrev, ranix_arch, ranix_builddate);
     kprintf("  uptime  %llu.%03llus\n", up_s, up_ms);
 
-    if (ctx) {
-        kprintf("  registers\n");
-        arch_panic_registers(ctx, tiny);
+    /* A boot stop's notes take the room of the register and stack dumps,
+     * which say nothing about a missing disk or init. */
+    if (panic_notes_len) {
+        kprintf("\n");
+        panic_print_notes();
+        kprintf("\n");
+    } else {
+        if (ctx) {
+            kprintf("  registers\n");
+            arch_panic_registers(ctx, tiny);
+        }
+        panic_code_and_stack(sym, pc, sp, compact);
     }
-
-    panic_code_and_stack(sym, pc, sp, compact);
 
     panic_call_trace(pc, fp);
 

@@ -11,7 +11,8 @@
  *   rootfstype=ext4[,vfat...]   the types to try, else the one found on the device
  *   rootflags=noatime,...       mount options (the generic ones; others are ignored)
  *   ro (the default) | rw       how / is mounted
- *   rootwait[=SECONDS]          poll until the device appears (USB, slow disks)
+ *   rootwait[=SECONDS]          poll until the device appears (USB, slow disks);
+ *                               without it the wait is ROOT_WAIT_DEFAULT_S
  *   rootdelay=SECONDS           wait this long first
  *
  * The device's write protection (ranix.disk.rw): root= names the system disk,
@@ -25,6 +26,7 @@
 #include <kernel/cmdline.h>
 #include <kernel/errno.h>
 #include <kernel/hal.h>
+#include <kernel/kout.h>
 #include <kernel/kprintf.h>
 #include <kernel/lib/rootspec.h>
 #include <kernel/lib/string.h>
@@ -35,6 +37,9 @@
 #include <kernel/vfs.h>
 #include <kernel/watchdog.h>
 #include <asm/cpu.h>
+
+/* How long root= is waited for when the command line has no rootwait */
+#define ROOT_WAIT_DEFAULT_S 15
 
 /* Boot context, before init: the boot CPU waits without sleeping (it is the
  * idle task), running whatever became runnable and keeping the network and
@@ -105,9 +110,34 @@ static block_device_t *root_find(const rootspec_t *rs)
 	return NULL;
 }
 
-/* Linux's printk_all_partitions, so a wrong root= shows what to write instead */
-static void root_list_devices(void)
+/* The same device as a short line for the panic screen, which is cleared
+ * and so hid the list above from a photo of it. */
+static void root_note_device(block_device_t *bd, const char *ln, const rootspec_fsid_t *id)
 {
+	char line[160];
+	kout_t o;
+	kout_init(&o, line, sizeof line);
+	kout_s(&o, bd->parent ? "    " : "  ");
+	kout_s(&o, ln);
+	kout_s(&o, " (");
+	kout_s(&o, bd->name);
+	kout_s(&o, ") ");
+	kout_u(&o, bd->size_blocks >> 11);
+	kout_s(&o, " MB");
+	if (id) {
+		kout_c(&o, ' ');
+		kout_s(&o, id->type);
+		if (id->label[0]) { kout_s(&o, " LABEL="); kout_s(&o, id->label); }
+		if (id->uuid[0]) { kout_s(&o, " UUID="); kout_s(&o, id->uuid); }
+	}
+	kpanic_note(line);
+}
+
+/* Linux's printk_all_partitions, so a wrong root= shows what to write instead.
+ * 1 when one of them is a Ventoy stick's own partition. */
+static int root_list_devices(void)
+{
+	int ventoy = 0, noted = 0;
 	for (int i = 0; i < block_device_count(); i++) {
 		block_device_t *bd = block_device_get(i);
 		if (!bd || bd->kernel_only || !bd->size_blocks) continue;
@@ -120,17 +150,37 @@ static void root_list_devices(void)
 		        ln, bd->name, bd->part_uuid[0] ? " PARTUUID=" : "", bd->part_uuid,
 		        known ? " " : "", known ? id.type : "",
 		        known && id.uuid[0] ? " UUID=" : "", known ? id.uuid : "");
+		if (known && (!strcmp(id.label, "VTOYEFI") || !strcmp(id.label, "Ventoy"))) ventoy = 1;
+		if (noted++ < 14) root_note_device(bd, ln, known ? &id : NULL);
 	}
+	if (!noted) kpanic_note("  (no disks found)");
+	return ventoy;
 }
 
 static void __attribute__((noreturn)) root_fail(const char *spec, block_device_t *bd, int err)
 {
 	unsigned maj = bd ? bd->devno >> 8 : 0, min = bd ? bd->devno & 0xff : 0;
+	const char *given = spec;                     /* as written, for the panic screen */
 	if (!strncmp(spec, "/dev/", 5)) spec += 5;   /* as Linux names it here */
 	kprintf(KERN_ERR "VFS: Cannot open root device \"%s\" or unknown-block(%u,%u): error %d\n",
 	        spec, maj, min, err);
 	kprintf(KERN_ERR "Please append a correct \"root=\" boot option; here are the available partitions:\n");
-	root_list_devices();
+	char line[160];
+	kout_t o;
+	kout_init(&o, line, sizeof line);
+	kout_s(&o, "root    root=");
+	kout_s(&o, given);
+	kout_s(&o, bd ? " found, but no file system mounted from it" : " not found; the disks seen:");
+	kpanic_note(line);
+	int ventoy = root_list_devices();
+	/* Ventoy hands its own loader the image as a file on its exFAT partition;
+	 * only a Linux initramfs that knows Ventoy finds the file system inside */
+	if (ventoy) {
+		kpanic_note("hint    this is a Ventoy stick: the image's root is a file inside it.");
+		kpanic_note("        Write the image to a stick directly (dd, Rufus DD mode).");
+	} else if (!bd) {
+		kpanic_note("hint    rootwait waits for a slow disk; root=/dev/sdXN or LABEL= pick another");
+	}
 	static char msg[96];
 	const char *pre = "VFS: Unable to mount root fs on unknown-block(";
 	size_t n = strlen(pre);
@@ -260,14 +310,30 @@ void rootfs_mount(void)
 		boot_wait_ms((uint64_t)s * 1000);
 	}
 	block_device_t *bd = bad ? NULL : root_find(&rs);
-	if (!bd && !bad && cmdline_get("rootwait", arg, sizeof arg)) {
-		/* rootwait waits for ever, rootwait=N for N seconds (Linux 6.5) */
-		uint64_t limit = 0;
-		for (char *p = arg; *p >= '0' && *p <= '9'; p++) limit = limit * 10 + (uint64_t)(*p - '0');
-		uint64_t end = limit ? arch_mono_ns() + limit * 1000000000ULL : 0;
-		kprintf(KERN_INFO "Waiting for root device %s...\n", spec);
+	if (!bd && !bad) {
+		/* rootwait waits for ever, rootwait=N for N seconds (Linux 6.5). Without
+		 * it the device still gets ROOT_WAIT_DEFAULT_S: a USB stick shows up only
+		 * once its controller has enumerated it and the stick says it is ready,
+		 * which can be seconds after this point; an image whose boot entry has no
+		 * rootwait stopped here on such a stick. Linux stops at once there. */
+		uint64_t limit = ROOT_WAIT_DEFAULT_S;
+		int asked = cmdline_get("rootwait", arg, sizeof arg) != NULL;
+		if (asked) {
+			limit = 0;
+			for (char *p = arg; *p >= '0' && *p <= '9'; p++) limit = limit * 10 + (uint64_t)(*p - '0');
+		}
+		uint64_t t0 = arch_mono_ns();
+		uint64_t end = limit ? t0 + limit * 1000000000ULL : 0;
+		if (asked)
+			kprintf(KERN_INFO "Waiting for root device %s...\n", spec);
+		else
+			kprintf(KERN_INFO "Waiting up to %u s for root device %s (rootwait waits for ever)...\n",
+			        (unsigned)limit, spec);
 		while (!(bd = root_find(&rs)) && (!end || arch_mono_ns() < end))
 			boot_wait_ms(5);
+		if (bd)
+			kprintf(KERN_INFO "root device %s appeared after %llu ms\n", bd->name,
+			        (unsigned long long)((arch_mono_ns() - t0) / 1000000));
 	}
 	if (!bd) root_fail(spec, NULL, -ENXIO);
 

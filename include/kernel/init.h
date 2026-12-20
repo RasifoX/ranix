@@ -17,6 +17,7 @@ extern uint64_t boot_initrd_start;               /* initramfs found by the boot 
 extern uint64_t boot_initrd_size;
 
 void initrd_init(void);
+void initrd_panic_note(void);                    /* the initramfs, in a line for the panic screen */
 void fbdev_init(void);                           /* /dev/fb0 */
 void drm_init(void);                             /* /dev/dri: KMS on the firmware's mode */
 void thermal_guard_init(void);                   /* package temperature limit */

@@ -18,6 +18,8 @@
 #include <kernel/proc.h>
 #include <kernel/errno.h>
 #include <kernel/lib/rootspec.h>
+#include <kernel/fs/gpt.h>
+#include <kernel/fs/mbr.h>
 
 #define BLKDEV_INIT_CAP 8
 /* Largest single block_read/write from the device node. A polled driver keeps
@@ -529,6 +531,20 @@ static int part_write(block_device_t *dev, uint64_t lba, const void *buf, uint64
     part_priv_t *p = dev->priv;
     if (lba >= dev->size_blocks || count > dev->size_blocks - lba) return -EIO;   /* the neighbour may be another OS */
     return block_write_through(p->parent, p->start + lba, buf, count);
+}
+
+/* The boot's scan of every disk and the USB driver's scan of a stick it had
+ * just attached met on the same stick: both found no sda1 yet and both
+ * registered one, so /dev had two and sda2 got the number 8:3. One scan at a
+ * time; the later one finds the slices by name and only refreshes them. */
+static mutex_t part_probe_lock = MUTEX_INIT;
+
+int block_probe_partitions(block_device_t *dev)
+{
+    mutex_lock(&part_probe_lock);
+    int r = gpt_probe(dev) == 0 ? 0 : mbr_probe(dev);
+    mutex_unlock(&part_probe_lock);
+    return r;
 }
 
 block_device_t *block_partition_add(block_device_t *parent, uint64_t start_lba,

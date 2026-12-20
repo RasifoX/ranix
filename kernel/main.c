@@ -24,8 +24,6 @@
 #include <kernel/pstore.h>
 #include <kernel/watchdog.h>
 #include <kernel/block.h>
-#include <kernel/fs/mbr.h>
-#include <kernel/fs/gpt.h>
 
 #include <kernel/tty/fb_tty.h>
 #include <kernel/tty/splash.h>
@@ -33,6 +31,7 @@
 #include <kernel/rootfs.h>
 #include <kernel/errno.h>
 #include <kernel/init.h>
+#include <kernel/kout.h>
 #include <kernel/sync.h>
 #include <kernel/hungtask.h>
 #include <kernel/csprng.h>
@@ -366,9 +365,7 @@ static void mount_first_disk(void)
 	for (int bi = 0; bi < ndev; bi++) {
 		block_device_t *bd = block_device_get(bi);
 		if (!bd) continue;
-		/* GPT first (a GPT disk has only a protective MBR); fall back to MBR */
-		if (gpt_probe(bd) != 0)
-			mbr_probe(bd);
+		block_probe_partitions(bd);   /* GPT first, else MBR */
 	}
 	/* Try mounting the first filesystem at /mnt. Partition slices
 	 * (sda1, nvme0n1p1) are preferred over whole-disk
@@ -510,6 +507,20 @@ static int run_init(const char *path)
 	return r;
 }
 
+/* One init path that did not run, as a line for the panic screen. */
+static void init_tried_note(const char *path, const char *where, int r)
+{
+	char line[160];
+	kout_t o;
+	kout_init(&o, line, sizeof line);
+	kout_s(&o, "tried   ");
+	kout_s(&o, path);
+	kout_s(&o, where);
+	kout_s(&o, r == -ENOENT ? ": not there" : r == -EACCES ? ": a directory" : ": cannot run, error ");
+	if (r != -ENOENT && r != -EACCES) kout_i(&o, r);
+	kpanic_note(line);
+}
+
 /* Start init (PID 1), in Linux's order (init/main.c kernel_init):
  *  1. rdinit= (default /init) when the initramfs has it: an initramfs that
  *     finds and mounts the real root itself;
@@ -529,8 +540,13 @@ static void start_init(void)
 		int r = run_init(path);
 		if (r == 0) return;
 		kprintf(KERN_ERR "Failed to execute %s (error %d)\n", path, r);
-	} else if (rootfs_wanted()) {
-		rootfs_mount();
+		init_tried_note(path, " (initramfs)", r);
+	} else {
+		init_tried_note(path, " (initramfs)", -ENOENT);
+		if (rootfs_wanted()) {
+			rootfs_mount();
+			kpanic_note("root    root= mounted on /, the paths below are on it");
+		}
 	}
 
 	if (cmdline_get("init", path, sizeof path) && path[0]) {
@@ -549,6 +565,7 @@ static void start_init(void)
 		msg[n++] = ')';
 		msg[n++] = '.';
 		msg[n] = '\0';
+		initrd_panic_note();
 		kpanic(msg);
 	}
 	for (size_t i = 0; i < sizeof defaults / sizeof defaults[0]; i++) {
@@ -556,9 +573,12 @@ static void start_init(void)
 		if (r == 0) return;
 		if (r != -ENOENT)
 			kprintf(KERN_ERR "Starting init: %s exists but couldn't execute it (error %d)\n", defaults[i], r);
+		init_tried_note(defaults[i], "", r);
 	}
-	kpanic("No working init found.  Try passing init= option to kernel. "
-	       "See Linux Documentation/admin-guide/init.rst for guidance.");
+	initrd_panic_note();
+	kpanic_note("hint    init=PATH picks the program on the root file system,");
+	kpanic_note("        rdinit=PATH the one in the initramfs");
+	kpanic("No working init found.");
 }
 
 /* cpu0 after boot: run woken tasks, poll the network, sleep when idle. A task

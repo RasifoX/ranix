@@ -120,6 +120,10 @@ block_device_t *block_partition_add(block_device_t *parent, uint64_t start_lba,
                                     uint64_t nr_sectors, int idx,
                                     const block_part_info_t *info);
 
+/* Read dev's partition table, GPT first (it wins over a protective or hybrid
+ * MBR), else the MBR. One scan at a time: 0 when partitions were found. */
+int block_probe_partitions(block_device_t *dev);
+
 /* Loop devices (drivers/block/loop.c) */
 void loop_init(void);
 int  loop_owns(block_device_t *dev);

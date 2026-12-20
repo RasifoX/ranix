@@ -76,7 +76,19 @@ int gpt_probe(block_device_t *dev)
 	uint32_t scale = dev->lba_size > BLOCK_SIZE ? dev->lba_size / BLOCK_SIZE : 1;
 	uint64_t dev_lbas = dev->size_blocks / scale;
 	int from_backup = 0;
-	if (read_valid_header(dev, 1, scale, sec) != 0) {
+	int primary = read_valid_header(dev, 1, scale, sec) == 0;
+	if (!primary && scale > 1 && read_valid_header(dev, 1, 1, sec) == 0) {
+		/* An image made with 512-byte sectors (every disk image a build
+		 * script makes) written to a stick with 4 KB ones: its table counts
+		 * 512-byte blocks, the header sits at byte 512 inside the first 4 KB
+		 * block. Read it in its own units. */
+		kprintf(KERN_INFO "gpt: %s: table in 512-byte sectors on a %u-byte sector disk\n",
+		        dev->name, dev->lba_size);
+		scale = 1;
+		dev_lbas = dev->size_blocks;
+		primary = 1;
+	}
+	if (!primary) {
 		uint64_t last = dev_lbas ? dev_lbas - 1 : 0;
 		if (!last || read_valid_header(dev, last, scale, sec) != 0) {
 			buddy_free(sec_phys, 0);

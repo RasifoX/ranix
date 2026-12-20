@@ -16,7 +16,11 @@ so a distribution's GRUB entry and initramfs work unchanged. The code is
 3. **`init=`.** Runs from the root; if it cannot: a stop,
    `Requested init X failed (error N).`
 4. **Defaults:** `/sbin/init`, `/etc/init`, `/bin/init`, `/bin/sh`, the first
-   that runs. None: `No working init found.`
+   that runs. None: `No working init found.`, and the panic screen lists
+   each path tried, what the initramfs held (or that the boot loader passed
+   none, or that part of it did not fit in memory) and the two options that
+   choose another program: `init=PATH` (root file system), `rdinit=PATH`
+   (initramfs).
 
 An init that starts with `#!` runs through its interpreter, as execve does.
 
@@ -32,7 +36,7 @@ An init that starts with `#!` runs through its interpreter, as execve does.
 | `rootfstype=ext4[,vfat]` | types to try; else the one found on the device |
 | `rootflags=noatime,...` | generic mount options (`nosuid`, `nodev`, `noexec`, atime ones); others are ignored with a warning |
 | `ro` (default) / `rw` | how `/` is mounted; the later one wins |
-| `rootwait`, `rootwait=N` | poll until the device appears (for ever, or N seconds) |
+| `rootwait`, `rootwait=N` | poll until the device appears (for ever, or N seconds); without it the kernel still waits up to 15 s, so a USB stick that enumerates late is found |
 | `rootdelay=N` | wait N seconds first |
 
 Linux names map as Linux probes: virtio disks `vda`, `vdb`...; SATA, IDE and
@@ -46,13 +50,28 @@ needs an empty `/dev` directory, else init has no console), and runs init.
 `/proc`, `/sys` and the rest are init's to mount, as on Linux. The disk is not
 also automounted on `/mnt` when `root=` is given.
 
-A device that is not found, or a file system that cannot be mounted, stops
-the boot with Linux's words and the list of devices to choose from:
+A device that is not found (after the wait above), or a file system that
+cannot be mounted, stops the boot with Linux's words and the list of devices
+to choose from. The panic screen repeats the list, since the panic clears
+what was printed before it; on a Ventoy stick it says that the image's root
+is a file inside the stick and that the image has to be written to a stick
+directly (dd, Rufus DD mode): Ventoy's image boot relies on a Linux initramfs
+hook that Ranix does not have.
 
     VFS: Cannot open root device "vdz" or unknown-block(0,0): error -6
     Please append a correct "root=" boot option; here are the available partitions:
     0800      32768 vda (vblk0) ext4 UUID=5b0e3c1a-...
     Kernel panic: VFS: Unable to mount root fs on unknown-block(0,0)
+
+## Partition tables
+
+GPT is read first and wins over any MBR on the same disk: a protective MBR
+(one 0xEE entry) and a hybrid MBR (0xEE beside real entries) both leave the
+partitions to the GPT, as Linux does. The entry array is read where the
+header says it is, not at a fixed LBA. A GPT made with 512-byte sectors (every
+image a build script makes) on a disk with 4 KB logical sectors is read in its
+own 512-byte units (`gpt: sda: table in 512-byte sectors on a 4096-byte
+sector disk`). Without a GPT, the MBR's four entries are used.
 
 ## Write protection
 
@@ -77,6 +96,9 @@ and read-write.
 
 `make rootboottest` (`tests/rootboot.sh`, x86_64, several short QEMU boots):
 an ext4 disk by name, UUID, PARTUUID and LABEL, ro then remount rw, rw, an
-initramfs `/init` that goes first, and a wrong `root=` stopping the boot.
+initramfs `/init` that goes first, a wrong `root=` stopping the boot, a USB
+stick (xHCI) with a hybrid-MBR GPT and a moved entry array, the same image on
+a 4 KB sector stick, a stick plugged in while the kernel waits, and the
+no-init stop.
 `make hostpowertest` includes `tests/host_rootspec.c` (the `root=` parser,
 Linux names, file system UUIDs and labels against mkfs images).

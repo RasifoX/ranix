@@ -13,10 +13,20 @@
 #   D  root=PARTUUID=SSSSSSSS-01  the same partition by its MBR PARTUUID
 #   E  root=LABEL=rbpart          the same partition by its file system label
 #   F  initramfs with /init       RDINIT-OK, root= left to it (not mounted)
-#   G  root=/dev/vdz              a clear stop: "VFS: Cannot open root device"
+#   G  root=/dev/vdz              a clear stop: "VFS: Cannot open root device",
+#                                 and the disks seen are on the panic screen
+#   H  root=UUID=... on a USB stick (xHCI) whose GPT has a hybrid MBR listing
+#                                 only the first partition and the entry array
+#                                 at LBA 64: GPT wins, no rootwait needed
+#   I  the same image on a stick with 4 KB logical sectors (the table counts
+#                                 512-byte ones, as every built image does)
+#   J  root=PARTLABEL=... on a stick plugged in after the kernel started
+#                                 looking, no rootwait: the default wait finds it
+#   K  an initramfs with no init and no root=: the stop says what was tried,
+#                                 what the initramfs held and init=/rdinit=
 #
-# Needs gcc (static), mkfs.ext4 with -d, sfdisk, grub-mkrescue, cpio, qemu (KVM
-# if present). Not part of tests/ranix_test.sh: each case is its own boot with
+# Needs gcc (static), mkfs.ext4 with -d, sfdisk, sgdisk, grub-mkrescue, cpio,
+# python3, qemu (KVM if present). Not part of tests/ranix_test.sh: each case is its own boot with
 # its own disk and no initramfs.
 #
 # Usage: bash tests/rootboot.sh [ELF]   (default build/ranix.elf)
@@ -81,13 +91,33 @@ printf 'label: dos\nlabel-id: 0x5eed1234\nstart=2048, type=83\n' | sfdisk -q "$B
 dd if="$B/part.fs" of="$B/part.img" bs=1M seek=1 conv=notrunc status=none
 rm -f "$B/part.fs"
 
+# a USB stick image: GPT, entry array at LBA 64, bios-boot then the root; a
+# hybrid MBR holds partition 1 only (what Ventoy-era tools and some image
+# writers leave), so a parser that believed the MBR would miss the root
+UUID2=7c1f4d2b-8e53-4f90-ab72-1d3e4f5a6b7c
+mkfs.ext4 -q -F -b 4096 -U $UUID2 -L rbusb -d "$B/root" "$B/usb.fs" 28M || exit 1
+truncate -s 32M "$B/usb.img"
+sgdisk -Z -j 64 -n1:2048:4095 -t1:EF02 -c1:bios-boot -n2:4096:0 -t2:8300 -c2:rbusbroot "$B/usb.img" >/dev/null || { echo "[rootboot] FAIL: sgdisk"; exit 1; }
+sgdisk -h 1 "$B/usb.img" >/dev/null || exit 1
+dd if="$B/usb.fs" of="$B/usb.img" bs=512 seek=4096 conv=notrunc status=none
+rm -f "$B/usb.fs"
+
+# an initramfs with a file but no init anywhere
+mkdir -p "$B/rdn/etc"; echo ranix > "$B/rdn/etc/hostname"
+(cd "$B/rdn" && find . -print0 | cpio --null -o -H newc --owner=0:0 > "$B/rdn.cpio" 2>/dev/null)
+
 # an initramfs whose /init says RDINIT-OK
 mkdir -p "$B/rd"; cp "$B/init-rd" "$B/rd/init"
 (cd "$B/rd" && find . -print0 | cpio --null -o -H newc --owner=0:0 > "$B/rd.cpio" 2>/dev/null)
 
 # boot NAME DISK "CMDLINE" [initramfs]
+# DEV= replaces the virtio disk with other -device arguments (DISK is then
+# drive "d0"); PLUG= is a monitor command sent once the kernel prints "Waiting".
 boot() {
 	local name=$1 disk=$2 cmd=$3 rd=${4:-}
+	local devs="-drive file=$disk,if=virtio,format=raw"
+	[ -n "${DEV:-}" ] && devs="-drive file=$disk,if=none,id=d0,format=raw $DEV"
+	[ -n "${PLUG:-}" ] && devs="$devs -monitor unix:$B/mon,server,nowait"
 	local I="$B/iso-$name"
 	mkdir -p "$I/boot/grub"
 	cp "$ELF" "$I/boot/ranix.elf"
@@ -101,9 +131,24 @@ boot() {
 	rm -rf "$I"
 	# a busy host can refuse qemu its threads: try again, then say so
 	for try in 1 2 3; do
-		rm -f "$B/$name.log"
+		rm -f "$B/$name.log" "$B/mon"
 		timeout "${QT:-90}" $QEMU $ACCEL -smp 2 -m 512M -display none -no-reboot -serial file:"$B/$name.log" \
-		    -boot d -cdrom "$B/$name.iso" -drive file="$disk",if=virtio,format=raw >"$B/$name.qemu" 2>&1
+		    -boot d -cdrom "$B/$name.iso" $devs >"$B/$name.qemu" 2>&1 &
+		local qp=$!
+		if [ -n "${PLUG:-}" ]; then
+			for i in $(seq 1 "${QT:-90}"); do
+				grep -aq "Waiting" "$B/$name.log" 2>/dev/null && break
+				kill -0 $qp 2>/dev/null || break
+				sleep 1
+			done
+			sleep 2   # past the moment a kernel without the wait gives up
+			python3 - "$B/mon" "$PLUG" <<'PY'
+import socket, sys, time
+s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); time.sleep(0.3)
+s.sendall(sys.argv[2].encode() + b"\n"); time.sleep(1)
+PY
+		fi
+		wait $qp
 		[ -s "$B/$name.log" ] && break
 		echo "[rootboot] $name: qemu did not start (try $try): $(head -1 "$B/$name.qemu")"
 		sleep 10
@@ -112,7 +157,7 @@ boot() {
 	rm -f "$B/$name.iso"
 	tr -d '\r' < "$B/$name.log" > "$B/$name.txt"
 	echo "--- $name: $cmd"
-	grep -a -E "VFS:|devtmpfs:|init: starting|Waiting for root|ROOTBOOT|RDINIT|block: .* root device|Please append|Kernel panic|PANIC|Unable to mount" "$B/$name.txt" | head -12
+	grep -a -E "VFS:|devtmpfs:|init: starting|Waiting|appeared after|ROOTBOOT|RDINIT|block: .* root device|Please append|Kernel panic|PANIC|Unable to mount|stop |tried |initramfs |hint |gpt: .*sector" "$B/$name.txt" | head -16
 }
 
 check() {   # check NAME DESCRIPTION PATTERN...
@@ -149,7 +194,34 @@ if grep -aq "VFS: Mounted root" "$B/F.txt"; then echo "[rootboot] FAIL F: root= 
 
 QT=40 boot G "$B/whole.img" "root=/dev/vdz"
 check G "a wrong root= stops the boot saying why" "VFS: Cannot open root device \"vdz\"" \
-	"Please append a correct \"root=\" boot option" "vda \(vblk0\)" "Unable to mount root fs"
+	"Please append a correct \"root=\" boot option" "vda \((vblk0|vda)\)" "Unable to mount root fs" \
+	"Waiting up to [0-9]+ s for root device" "root    root=/dev/vdz not found; the disks seen:" \
+	"    vda \((vblk0|vda)\) 32 MB ext4 LABEL=rbdisk UUID=$UUID" "hint    rootwait"
+
+XHCI="-device qemu-xhci,id=x"
+DEV="$XHCI -device usb-storage,bus=x.0,drive=d0" boot H "$B/usb.img" "root=UUID=$UUID2"
+# 8:2: the boot's scan and the USB driver's scan of the stick registered sda1
+# twice, and sda2 became 8:3
+check H "root=UUID= on a USB stick, hybrid MBR, GPT entries at LBA 64" \
+	"VFS: Mounted root \(ext4 filesystem\) readonly on device 8:2\." "ROOTBOOT-OK pid=1"
+
+# usb-storage keeps 512-byte blocks whatever it is told; usb-bot with a scsi-hd honours 4096
+DEV="$XHCI -device usb-bot,bus=x.0,id=bot -device scsi-hd,bus=bot.0,scsi-id=0,lun=0,drive=d0,logical_block_size=4096,physical_block_size=4096" \
+	boot I "$B/usb.img" "root=UUID=$UUID2"
+check I "the same image on a 4 KB sector stick" "gpt: sd[a-z]: table in 512-byte sectors on a 4096-byte sector disk" \
+	"VFS: Mounted root \(ext4 filesystem\) readonly" "ROOTBOOT-OK pid=1"
+
+DEV="$XHCI" PLUG="device_add usb-storage,bus=x.0,drive=d0,id=stick" \
+	boot J "$B/usb.img" "root=PARTLABEL=rbusbroot"
+check J "a stick that appears after root= was first looked for, no rootwait" \
+	"Waiting up to [0-9]+ s for root device PARTLABEL=rbusbroot" "root device sd[a-z]2 appeared after [0-9]+ ms" \
+	"VFS: Mounted root \(ext4 filesystem\) readonly" "ROOTBOOT-OK pid=1"
+
+QT=40 boot K "$B/whole.img" "ranix.noautomount" "$B/rdn.cpio"
+check K "no init anywhere: what was tried and how to choose" "No working init found\." \
+	"tried   /init \(initramfs\): not there" "tried   /sbin/init: not there" "tried   /bin/sh: not there" \
+	"initramfs [0-9]+ KB, [0-9]+ files" "hint    init=PATH" "rdinit=PATH"
+if grep -aq "Documentation/admin-guide" "$B/K.txt"; then echo "[rootboot] FAIL K: the old hint is still there"; FAIL=$((FAIL+1)); fi
 
 echo "[rootboot] $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
