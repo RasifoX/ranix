@@ -8,8 +8,10 @@
  * IPv4 routes (`ip route add|del|replace|change`) and a link's up/down state
  * (`ip link set X up|down`); every other change is refused as unsupported.
  * A request is answered in full during the send, so "dump state" is just
- * datagrams on the socket's receive queue. There are no rtnetlink
- * notifications: its multicast groups can be joined but nothing is sent.
+ * datagrams on the socket's receive queue. Of rtnetlink's notifications only
+ * IPv6 route changes root makes are sent (RTNLGRP_IPV6_ROUTE, which
+ * NetworkManager and `ip monitor` join); the other groups can be joined but
+ * nothing is sent on them yet.
  * Replies come from the socket's namespace, not the caller's: an fd that crossed
  * setns() keeps describing the namespace it was opened in.
  *
@@ -89,6 +91,10 @@ typedef struct {
 #define RTA_PRIORITY 6
 #define RTA_PREFSRC  7
 #define RTA_TABLE   15
+#define RTA_PREF    20
+
+#define RTNLGRP_IPV6_ROUTE 11
+#define ICMPV6_ROUTER_PREF_MEDIUM 0
 
 #define IF_UP        0x00001
 #define IF_BROADCAST 0x00002
@@ -425,22 +431,48 @@ static void nl_route4(nl_out_t *o, uint16_t flags, nl_route_t m, int ifindex,
     nl_end(o);
 }
 
-/* one IPv6 route, as Linux's rt6_fill_node puts it */
-static int nl_route6(const route6_t *r, void *arg)
+/* one IPv6 route, as Linux's rt6_fill_node puts it: every route has a
+ * router preference, medium here (`ip -6 route` prints "pref medium") */
+static void nl_route6_msg(nl_out_t *o, const route6_t *r, uint16_t type, uint16_t flags)
 {
-    nl_out_t *o = arg;
-    if (r->dev->admin_down) return 0;   /* set down: its routes are gone, as Linux */
     nl_route_t m = { .family = AF_INET6, .dst_len = r->plen, .table = TABLE_MAIN,
                      .protocol = r->proto, .scope = SCOPE_UNIVERSE, .type = RTN_UNICAST_ };
-    nl_begin(o, RTM_NEWROUTE, NLF_MULTI);
+    uint8_t pref = ICMPV6_ROUTER_PREF_MEDIUM;
+    nl_begin(o, type, flags);
     nl_put(o, &m, sizeof(m));
     nl_attr_u32(o, RTA_TABLE, m.table);
     if (r->plen)   nl_attr(o, RTA_DST, &r->dst, 16);
     nl_attr_u32(o, RTA_PRIORITY, r->metric);
     if (r->has_gw) nl_attr(o, RTA_GATEWAY, &r->gw, 16);
     nl_attr_u32(o, RTA_OIF, (uint32_t)net_ifindex(r->dev));
+    nl_attr(o, RTA_PREF, &pref, 1);
     nl_end(o);
+}
+
+static int nl_route6(const route6_t *r, void *arg)
+{
+    nl_out_t *o = arg;
+    if (r->dev->admin_down) return 0;   /* set down: its routes are gone, as Linux */
+    nl_route6_msg(o, r, RTM_NEWROUTE, NLF_MULTI);
     return o->err;
+}
+
+static void nl_multicast(net_namespace_t *ns, socket_t *skip, uint32_t portid, int proto,
+                         uint32_t group, const void *data, uint32_t n,
+                         int32_t pid, uint32_t uid, uint32_t gid);
+
+/* An IPv6 route root added or deleted through o's socket, told to every
+ * socket of the namespace that joined RTNLGRP_IPV6_ROUTE, the asking one
+ * too, as Linux's inet6_rt_notify: from the kernel (port 0), with the
+ * request's port and sequence number in the message. */
+static void nl_notify_route6(nl_out_t *o, const route6_t *r, uint16_t type)
+{
+    nl_out_t n = { .s = o->s, .seq = o->seq };
+    nl_route6_msg(&n, r, type, 0);
+    if (n.skb && !n.err)
+        nl_multicast(o->s->net_ns, NULL, 0, NETLINK_ROUTE, RTNLGRP_IPV6_ROUTE,
+                     n.skb->data, n.skb->len, 0, 0, 0);
+    if (n.skb) skb_free(n.skb);
 }
 
 /* The IPv4 table (route.c), then loopback's local 127/8 route */
@@ -637,7 +669,15 @@ static int nl_new_route6(nl_out_t *o, const nl_hdr_t *h, const uint8_t *body, si
     int mode = RT_ADD;
     if (h->flags & NLF_REPLACE) mode = (h->flags & NLF_CREATE) ? RT_REPLACE : RT_CHANGE;
     else if (!(h->flags & NLF_CREATE)) mode = RT_CHANGE;
-    return route6_add(ns, &r, mode);
+    int rc = route6_add(ns, &r, mode);
+    if (rc == 0) {   /* told as stored: the prefix masked to its length */
+        for (unsigned b = 0; b < 16; b++) {
+            unsigned keep = r.plen > b * 8 ? r.plen - b * 8 : 0;
+            if (keep < 8) r.dst.s6[b] &= (uint8_t)(0xff00 >> keep);
+        }
+        nl_notify_route6(o, &r, RTM_NEWROUTE);
+    }
+    return rc;
 }
 
 /* RTM_NEWROUTE: `ip route add|replace|change|append`. Only plain unicast
@@ -734,9 +774,11 @@ static int nl_change_addr(nl_out_t *o, const nl_hdr_t *h, const uint8_t *body, s
 static int nl_del_route(nl_out_t *o, const uint8_t *body, size_t blen)
 {
     if (blen >= sizeof(nl_route_t) && ((const nl_route_t *)body)->family == AF_INET6) {
-        route6_t r6;
+        route6_t r6, gone;
         int rc = nl_parse_route6(o, body, blen, &r6);
-        return rc < 0 ? rc : route6_del(o->s->net_ns, &r6);
+        if (rc >= 0) rc = route6_del(o->s->net_ns, &r6, &gone);
+        if (rc == 0) nl_notify_route6(o, &gone, RTM_DELROUTE);
+        return rc;
     }
     route4_t r;
     int rc = nl_parse_route(o, body, blen, &r);
@@ -1110,15 +1152,15 @@ static int nl_deliver(socket_t *s, const void *data, uint32_t n, uint32_t portid
 
 #define NL_BATCH 16
 
-/* To every socket of proto that joined group, but the sender's own: from
- * names the sending socket (NULL: the kernel, whose events reach listeners in
- * every network namespace, as Linux's untagged uevents do). A full receiver
- * loses the datagram; the others still get it. */
-static void nl_multicast(socket_t *from, int proto, uint32_t group, const void *data, uint32_t n,
+/* To every socket of proto that joined group, but skip: ns the namespace of
+ * the listeners (NULL: every one, as for the kernel's untagged uevents), portid
+ * the sender's port (0: the kernel). A full receiver loses the datagram; the
+ * others still get it. */
+static void nl_multicast(net_namespace_t *ns, socket_t *skip, uint32_t portid, int proto,
+                         uint32_t group, const void *data, uint32_t n,
                          int32_t pid, uint32_t uid, uint32_t gid)
 {
     uint32_t mask = 1u << (group - 1);
-    uint32_t portid = from ? from->nl_pid : 0;
     int next = 0;
     for (;;) {
         socket_t *m[NL_BATCH];
@@ -1126,9 +1168,9 @@ static void nl_multicast(socket_t *from, int proto, uint32_t group, const void *
         uint64_t f = spin_lock_irq(&gsock_lock);
         for (i = next; i < gsock_cap && k < NL_BATCH; i++) {
             socket_t *o = gsock[i];
-            if (!o || o == from || o->domain != AF_NETLINK || o->proto != proto) continue;
+            if (!o || o == skip || o->domain != AF_NETLINK || o->proto != proto) continue;
             if (!(o->nl_groups & mask)) continue;
-            if (from && o->net_ns != from->net_ns) continue;
+            if (ns && o->net_ns != ns) continue;
             sock_hold(o);
             m[k++] = o;
         }
@@ -1146,7 +1188,7 @@ static void nl_multicast(socket_t *from, int proto, uint32_t group, const void *
 void netlink_kernel_multicast(int proto, uint32_t group, const void *data, uint32_t len)
 {
     if (group == 0 || group > NL_GROUPS || len > NETLINK_SEND_MAX) return;
-    nl_multicast(NULL, proto, group, data, len, 0, 0, 0);
+    nl_multicast(NULL, NULL, 0, proto, group, data, len, 0, 0, 0);
 }
 
 /* A send on a uevent socket. To a group: root only (CAP_NET_ADMIN), as Linux
@@ -1166,7 +1208,7 @@ long netlink_uevent_send(socket_t *s, const void *buf, uint32_t len,
     if (dst_groups) {
         uint32_t g = 1;
         while (!(dst_groups & 1)) { dst_groups >>= 1; g++; }
-        nl_multicast(s, s->proto, g, buf, len, pid, uid, gid);
+        nl_multicast(s->net_ns, s, s->nl_pid, s->proto, g, buf, len, pid, uid, gid);
     }
     if (!dst_pid) return (long)len;
 

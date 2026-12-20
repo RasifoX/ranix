@@ -129,8 +129,9 @@ netdev_t  *route6_lookup(net_namespace_t *ns, const in6_addr_t *dst, netdev_t *o
 /* root's route: RT_ADD, RT_REPLACE or RT_CHANGE (route.h); the same route is
  * the same prefix, metric and device */
 int        route6_add(net_namespace_t *ns, const route6_t *r, int mode);
-/* the first route matching r's prefix and its non-zero fields; -ESRCH none */
-int        route6_del(net_namespace_t *ns, const route6_t *r);
+/* the first route matching r's prefix and its non-zero fields, in *gone
+ * when it is given; -ESRCH none */
+int        route6_del(net_namespace_t *ns, const route6_t *r, route6_t *gone);
 void       route6_flush_dev(netdev_t *dev);   /* root's routes through dev go */
 void       route6_free(net_namespace_t *ns);  /* the namespace goes */
 

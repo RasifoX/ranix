@@ -237,7 +237,7 @@ static int rt6_match(const route6_t *r, void *arg)
 /* Linux's ip6_route_del: the first route with this prefix that also matches
  * every field given (device, gateway, metric, protocol). The kernel's go as
  * the comment at the top says; lo's ::1 is the stack's own (EOPNOTSUPP). */
-int route6_del(net_namespace_t *ns, const route6_t *want)
+int route6_del(net_namespace_t *ns, const route6_t *want, route6_t *gone)
 {
     route6_t w = *want;
     in6_mask(&w.dst, w.plen);
@@ -245,6 +245,7 @@ int route6_del(net_namespace_t *ns, const route6_t *want)
     route6_walk(ns, rt6_match, &q);
     if (!q.found) return -ESRCH;
     netdev_t *d = q.hit.dev;
+    if (gone) *gone = q.hit;
     switch (q.hit.kind) {
     case RT6_K_LO:      return -EOPNOTSUPP;
     case RT6_K_CONF:    ipv6_conf_unroute(d, &q.hit.dst, q.hit.plen); return 0;
