@@ -19,6 +19,8 @@
 #   secret  an API key, token, private key, clear password, private path, home network address
 #           or private e-mail anywhere in the tree: nothing private is published
 #   merge   a merge conflict marker left in a file (a line opening with seven < or > and a space)
+#   stray   a patch or editor leftover (*.orig, *.rej, *.bak, *~, *.swp, .#*): a copy of a source
+#           that nobody builds or reads goes stale and gets published
 #   overwrite with GATE_BASE=<tree before the change>: a userspace/test_*.c that exists in both trees
 #           but lost more than 80% of its lines (another test written over it)
 # The baseline only shrinks: when you fix an exception, run --baseline and commit it.
@@ -200,6 +202,11 @@ def tree_files():
 tracked = [t for t in tree_files() if t]
 if not tracked:
     secret_bad.append('secret\t.   (no files to scan: neither git nor a walk found any)')
+import fnmatch
+STRAY = ('*.orig', '*.rej', '*.bak', '*~', '*.swp', '.#*')
+for q in sorted(t for t in tracked if not t.startswith('build/')):
+    if any(fnmatch.fnmatch(os.path.basename(q), pt) for pt in STRAY):
+        secret_bad.append(f'stray\t{q}   (patch or editor leftover: delete it)')
 for q in sorted(t for t in tracked if t and t != 'tools/gate.sh' and not t.startswith('build/')):   # this file names the patterns
     if True:
         try: txt = open(q, encoding='utf-8').read()
