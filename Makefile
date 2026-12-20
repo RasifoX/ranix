@@ -263,6 +263,7 @@ else ifeq ($(ARCH),x86_64)
         drivers/net/virtio_net.c \
         drivers/virtio/virtio_pci.c \
         drivers/net/rtl8168.c \
+        drivers/net/rtl8168_fam.c \
         drivers/net/e1000.c \
         drivers/net/rtw8723.c \
         drivers/net/mt7922.c \
@@ -1484,6 +1485,7 @@ hostnvtest:
 hostwifitest:
 	@mkdir -p $(BUILD_DIR)/host
 	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/mt7922_host/run.sh
+	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_rtl8168_fam.c drivers/net/rtl8168_fam.c -o $(BUILD_DIR)/host/rtl8168_fam && $(BUILD_DIR)/host/rtl8168_fam
 
 # ranix.safe beside a disk it must leave alone (tests/safeboot.sh)
 safeboottest:

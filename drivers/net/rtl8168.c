@@ -7,9 +7,10 @@
  * Status: runs on one real chip, DHCP on the Casper Nirvana; QEMU has no RTL8168
  * model, so nothing else exercises it. That machine's NIC: PCI 10ec:8168, rev
  * 0x15, XID 0x541 (8168H), PHY id 0x001cc800 (values read from Debian on it).
- * 8168G, 8168GU, 8168D and 8168E(-VL) follow the BSDs' flags for them
- * (rtl_families); testers' cards (8168D on a P55 board, 8168GU on an Asus
- * laptop) are the first hardware for them.
+ * The other families (rtl8168_fam.c: 8168G/GU, D, E(-VL), F, 8411 and the
+ * 10/100 810x line: 8101E, 8102E(L), 8105E, 8106E, 8402) follow the BSDs'
+ * flags for them; testers' cards (8168D on a P55 board, 8168GU on an Asus
+ * laptop, 8105E XID 0x43a on a Dell Inspiron N5110) are the first hardware.
  *
  * Provenance. Original code; no GPL source was read for it or copied into it (in
  * particular not Linux r8169). Register facts and bring-up order come from:
@@ -73,6 +74,7 @@
 #include <asm/io.h>
 #include <asm/idt.h>
 #include <kernel/init.h>
+#include "rtl8168_fam.h"
 
 /* ── MAC registers (BAR2, MMIO) ──────────────────────────── */
 #define REG_IDR0        0x00    /* station address, 6 bytes */
@@ -119,14 +121,6 @@
 
 #define TXCFG_QEMPTY    0x00000800u
 #define TXCFG_VALUE     0x03000700u  /* standard IFG, max DMA burst */
-#define TXCFG_HWREV     0x7C800000u  /* chip family bits */
-#define HWREV_8168H     0x54000000u
-#define HWREV_8168G     0x4C000000u  /* FreeBSD/OpenBSD rtl81x9reg.h */
-#define HWREV_8168GU    0x50800000u
-#define HWREV_8168D     0x28000000u
-#define HWREV_8168E     0x2C000000u
-#define HWREV_8168E_VL  0x2C800000u
-#define HWREV_8101E     0x34000000u  /* 10/100 PCIe, pre-8168G engine (FreeBSD if_rlreg.h) */
 
 /* FIFO threshold none, unlimited DMA, 64K: FreeBSD's RL_RXCFG_CONFIG, the same
  * for every family (the early-off bits it adds for 8168E-VL and 8168G+ lie
@@ -242,41 +236,10 @@ typedef struct {
     int      order;
 } rtl_dma_t;
 
-/* The chip families this driver knows, with the properties FreeBSD and OpenBSD
- * re(4) give each in their attach (rl_flags):
- *   g_plus   the RTL8168G-and-later engine: RXDV gate, MCU FIFO bits, TE/RE
- *            after configuration, MSI (RL_FLAG_8168G_PLUS);
- *   fast     a 10/100 PHY with no 1000BASE-T registers (RL_FLAG_FASTETHER);
- *   macstat  C+ with MAC statistics off, the "magic" bit 0 instead of the C+
- *            RX/TX enables (RL_FLAG_MACSTAT);
- *   cmdstop  a pre-8168G engine stopped with STOPREQ (RL_FLAG_CMDSTOP), and
- *            cmdstop_txq: then wait for its TX queue (RL_FLAG_CMDSTOP_WAIT_TXQ);
- *   pmch     bits set in PMCH to power the PHY (RL_FLAG_PHYWAKE_PM: 0x80;
- *            8168G and later: 0xC0), 0 for none.
- * BSD drives 8168G, 8168GU and 8168H through one path (OpenBSD: one case
- * label); 8168D and 8168E through the pre-8168G one with STOPREQ. Seen on
- * hardware: 8168H (Casper). The others are on the BSDs' word until a tester's
- * card says so (THANKS.md); their bring-up has bounded waits, so a wrong
- * guess costs the network, not the boot. */
-typedef struct {
-    uint32_t    hwrev;
-    const char *name;
-    uint8_t     g_plus, fast, macstat, cmdstop, cmdstop_txq, pmch;
-} rtl_family_t;
-
-static const rtl_family_t rtl_families[] = {
-    { HWREV_8168H,    "rtl8168h/8111h",     1, 0, 1, 0, 0, 0xC0 },
-    { HWREV_8168GU,   "rtl8168gu/8111gu",   1, 0, 1, 0, 0, 0xC0 },
-    { HWREV_8168G,    "rtl8168g/8111g",     1, 0, 1, 0, 0, 0xC0 },
-    { HWREV_8168E_VL, "rtl8168e-vl/8111e-vl", 0, 0, 1, 1, 1, 0 },
-    { HWREV_8168E,    "rtl8168e/8111e",     0, 0, 1, 1, 0, 0x80 },
-    { HWREV_8168D,    "rtl8168d/8111d",     0, 0, 1, 1, 0, 0x80 },
-    { HWREV_8101E,    "rtl8101e",           0, 1, 0, 0, 0, 0 },
-};
-
 typedef struct {
     volatile uint8_t *regs;
     uint8_t  bus, dev, fn;
+    rtl_family_t fam_buf;   /* rtl_family_lookup's answer */
     const rtl_family_t *fam;
 
     rtl_dma_t rx_ring_mem, tx_ring_mem, rx_buf_mem, tx_buf_mem;
@@ -820,8 +783,9 @@ static int rtl_phy_snapshot(rtl_t *r, rtl_phyregs_t *pr)
     if (rc == 0) rc = rtl_phy_read(r, MII_BMSR, &pr->bmsr);
     if (rc == 0) rc = rtl_phy_read(r, MII_ANAR, &pr->anar);
     if (rc == 0) rc = rtl_phy_read(r, MII_ANLPAR, &pr->anlpar);
-    if (rc == 0) rc = rtl_phy_read(r, MII_GBCR, &pr->gbcr);
-    if (rc == 0) rc = rtl_phy_read(r, MII_GBSR, &pr->gbsr);
+    pr->gbcr = pr->gbsr = 0;    /* a 10/100 PHY has no registers 9 and 10 */
+    if (rc == 0 && !r->fam->fast) rc = rtl_phy_read(r, MII_GBCR, &pr->gbcr);
+    if (rc == 0 && !r->fam->fast) rc = rtl_phy_read(r, MII_GBSR, &pr->gbsr);
     spin_unlock_irq(&r->diag_lock, f);
     return rc;
 }
@@ -903,6 +867,7 @@ static void rtl_diag(hw_out_t *o)
 
     hw_begin(o, "net", dev->name);
     hw_ks(o, "driver", "rtl8168");
+    hw_ks(o, "chip", r->fam->name);
     if (r->dead) {
         hw_kv(o, "available", 0);
         hw_ks(o, "reason", "device_not_responding");
@@ -1011,10 +976,12 @@ void rtl8168_init(void)
     /* 0x8161 is the same MAC family under another device id; so is 0x2600, the
      * "Killer E2600" of the Acer Nitro 16 (rev 0x21). The HWREV
      * check below still decides: another family is reported and left alone. */
-    if (pci_find(VENDOR_REALTEK, 0x8168, &r->bus, &r->dev, &r->fn) != 0 &&
-        pci_find(VENDOR_REALTEK, 0x8161, &r->bus, &r->dev, &r->fn) != 0 &&
-        pci_find(VENDOR_REALTEK, 0x2600, &r->bus, &r->dev, &r->fn) != 0 &&
-        pci_find(VENDOR_REALTEK, 0x8136, &r->bus, &r->dev, &r->fn) != 0)   /* 810x */
+    static const uint16_t ids[] = { 0x8168, 0x8161, 0x2600, RTL_DEVID_810X };
+    uint16_t devid = 0;
+    for (unsigned k = 0; k < sizeof ids / sizeof ids[0] && !devid; k++)
+        if (pci_find(VENDOR_REALTEK, ids[k], &r->bus, &r->dev, &r->fn) == 0)
+            devid = ids[k];
+    if (!devid)
         return;     /* no NIC: stay silent, this is the normal case in QEMU */
 
     rtl_pci_wake(r);
@@ -1038,20 +1005,23 @@ void rtl8168_init(void)
         return;
     }
 
-    /* Only the families in rtl_families, each with the BSDs' flags for it.
+    /* Only the families in rtl8168_fam.c, each with the BSDs' flags for it.
      * Anything else gets no reset and no bus mastering, only the D0 and memory
-     * decode needed to read this register. Add a family only from a BSD
-     * source, and say whether hardware has run it. */
+     * decode needed to read this register. */
     uint32_t txcfg = rd32(r, REG_TXCFG);
     uint8_t  rev   = (uint8_t)pci_read32(r->bus, r->dev, r->fn, PCI_REV_CLASS);
-    r->fam = NULL;
-    for (unsigned k = 0; k < sizeof rtl_families / sizeof rtl_families[0]; k++)
-        if ((txcfg & TXCFG_HWREV) == rtl_families[k].hwrev) r->fam = &rtl_families[k];
-    if (!r->fam) {
-        kprintf(KERN_WARN "rtl8168: unsupported chip at %02x:%02x.%u: rev 0x%02x TxConfig 0x%08x, leaving it alone\n",
-                r->bus, r->dev, r->fn, rev, txcfg);
+    if (txcfg == 0xFFFFFFFFu) {
+        kprintf(KERN_WARN "rtl8168: 10ec:%04x at %02x:%02x.%u reads all ones, leaving it alone\n",
+                devid, r->bus, r->dev, r->fn);
         return;
     }
+    if (rtl_family_lookup(txcfg, devid, &r->fam_buf) != 0) {
+        kprintf(KERN_WARN "rtl8168: unsupported chip 10ec:%04x at %02x:%02x.%u: XID 0x%03x "
+                "(rev 0x%02x TxConfig 0x%08x), not in the family table, leaving it alone\n",
+                devid, r->bus, r->dev, r->fn, rtl_xid(txcfg), rev, txcfg);
+        return;
+    }
+    r->fam = &r->fam_buf;
 
     rtl_pci_tune(r);
     rtl_quiesce(r);
@@ -1101,6 +1071,7 @@ void rtl8168_init(void)
         wr16(r, REG_IMR, IMR_RX);
     }
 
-    kprintf(KERN_INFO "rtl8168: %s at %02x:%02x.%u rev 0x%02x TxConfig 0x%08x, %s, no firmware patch\n",
-            r->fam->name, r->bus, r->dev, r->fn, rev, txcfg, msi ? "MSI" : "polled");
+    kprintf(KERN_INFO "rtl8168: %s at %02x:%02x.%u XID 0x%03x rev 0x%02x TxConfig 0x%08x, %s%s, no firmware patch\n",
+            r->fam->name, r->bus, r->dev, r->fn, rtl_xid(txcfg), rev, txcfg,
+            r->fam->fast ? "10/100, " : "", msi ? "MSI" : "polled");
 }
