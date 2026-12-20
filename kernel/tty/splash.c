@@ -21,7 +21,9 @@
  * turns it off for good. The reveal puts what programs last wrote to the
  * console (a prompt, an fsck question) back under the log.
  * ranix.verbose or ranix.splash=0 keeps the classic log; "quiet" alone then
- * only lowers the console level, as on Linux.
+ * only lowers the console level, as on Linux. A boot with root= (a
+ * distribution, which brings its own plymouth screen) gets no orca unless
+ * ranix.splash=1 asks for it: the kernel's screen is for Ranix's own images.
  *
  * /proc/sys/kernel/ranix_splash (write: root only)
  *   read   "<state> <percent>": off | boot | down | log
@@ -68,8 +70,17 @@ int splash_wanted(void)
 	if (wanted < 0) {
 		char b[4];
 		/* fjord.rescue starts a shell on the console at once: it must be seen */
-		wanted = cmdline_has("quiet") && !cmdline_has("ranix.verbose") && !cmdline_has("fjord.rescue") &&
-		         !(cmdline_get("ranix.splash", b, sizeof(b)) && b[0] == '0');
+		int asked = cmdline_get("ranix.splash", b, sizeof(b));
+		if (asked && b[0] == '1') {          /* ranix.splash=1: always, as asked */
+			wanted = !cmdline_has("fjord.rescue");
+			return wanted;
+		}
+		/* A distribution booted with root= draws its own boot screen (plymouth),
+		 * as on Linux: the kernel keeps to its text console, which "quiet" only
+		 * makes quieter. The orca is for Ranix's own images, which boot from an
+		 * initramfs without root=. */
+		wanted = cmdline_has("quiet") && !cmdline_has("root") && !cmdline_has("ranix.verbose") &&
+		         !cmdline_has("fjord.rescue") && !(asked && b[0] == '0');
 	}
 	return wanted;
 }

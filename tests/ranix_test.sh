@@ -1612,6 +1612,7 @@ check "c-ethtoolglink" "OK"  "$(timeout 5 /bin/test_ethtoolglink 2>/dev/null | t
 check "c-udp6pktinfo"  "OK"  "$(timeout 5 /bin/test_udp6pktinfo 2>/dev/null | tail -1)"
 check "c-linknotify"   "OK"  "$(timeout 10 /bin/test_linknotify 2>/dev/null | tail -1)"
 check "c-tioccons"     "OK"  "$(timeout 10 /bin/test_tioccons 2>/dev/null | tail -1)"
+check "c-splashpolicy" "OK"  "$(timeout 5 /bin/test_splashpolicy 2>/dev/null | tail -1)"
 check "c-unixpollhup"  "OK"  "$(timeout 10 /bin/test_unixpollhup 2>/dev/null | tail -1)"
 # set*id rights and filesystem ids (W's audit, AC's fixes): failures print their lines
 CR=$(timeout 15 /bin/test_setxid_caps 2>&1); echo "$CR" | grep -v "^OK$" | sed 's/^/  setxid-caps: /'
