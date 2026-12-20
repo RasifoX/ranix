@@ -331,7 +331,7 @@ SRCS_ASM = $(SRCS_ARCH_ASM)
 # A kernel stack is 16 KB and an interrupt runs on top of whatever task it
 # lands on: no function may take more than 2.25 KB of it (c-umountbusy ran off
 # the end, 11-27: sys_mount 8.3 KB + a timer interrupt at 4.8 KB). The goal is 2 KB.
-CFLAGS = -ffreestanding -nostdlib -nostdinc -O2 -fno-strict-aliasing -Wall -Wformat=2 -Werror=format -Werror=format-nonliteral -fno-omit-frame-pointer -Wframe-larger-than=2304 -Werror=frame-larger-than $(ARCH_CFLAGS) $(INCLUDES) -MMD -MP
+CFLAGS = -ffreestanding -nostdlib -nostdinc -O2 -fno-strict-aliasing -Wall -Wformat=2 -Werror=format -Werror=format-nonliteral -Werror=int-conversion -fno-omit-frame-pointer -Wframe-larger-than=2304 -Werror=frame-larger-than $(ARCH_CFLAGS) $(INCLUDES) -MMD -MP
 LDFLAGS = -nostdlib $(LDFLAGS_ARCH)
 
 OBJS  = $(SRCS_C:%.c=$(BUILD_DIR)/%.o)

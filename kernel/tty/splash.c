@@ -70,7 +70,7 @@ int splash_wanted(void)
 	if (wanted < 0) {
 		char b[4];
 		/* fjord.rescue starts a shell on the console at once: it must be seen */
-		int asked = cmdline_get("ranix.splash", b, sizeof(b));
+		const char *asked = cmdline_get("ranix.splash", b, sizeof(b));
 		if (asked && b[0] == '1') {          /* ranix.splash=1: always, as asked */
 			wanted = !cmdline_has("fjord.rescue");
 			return wanted;
