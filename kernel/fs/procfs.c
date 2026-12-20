@@ -136,32 +136,49 @@ static int fill_cpuinfo(char *buf, size_t sz)
 	return (int)(sz - b.rem);
 }
 
-uint64_t vm_wmark_low(void);   /* kernel/mm/reclaim.c */
+uint64_t vm_wmark_low(void), vm_wmark_high(void);   /* kernel/mm/reclaim.c */
 uint64_t vm_min_free_kbytes(void);
 int      vm_set_min_free_kbytes(uint64_t kb);
 uint64_t vm_drop_caches(int what);
 
 /* In Linux's order. Cached is the disk block cache plus file data held in RAM
- * (ramfs, tmpfs, memfd, shm: pagefile_data_total), Shmem the tmpfs part;
+ * (ramfs, tmpfs, memfd, shm: pagefile_data_total), Shmem all of those but ramfs;
  * MemAvailable is Linux's estimate (si_mem_available): free memory above the
- * low watermark, plus the file cache less what reclaim would leave behind. */
+ * reserve (the high watermark: Linux's totalreserve_pages, there being no
+ * zones and so no lowmem reserve), plus the file cache and the reclaimable
+ * slab, each less the smaller of its half and the low watermark. */
+/* The file data in memory, in bytes: the disk block cache (its dirty part) and
+ * the in-memory files (ramfs, tmpfs, memfd, shm; shmem all but ramfs, as Linux).
+ * meminfo's Cached and vmstat's nr_file_pages are their sum. */
+typedef struct { uint64_t blockcache, dirty, ramfiles, shmem; } file_mem_t;
+
+static void file_mem(file_mem_t *m)
+{
+	uint64_t bc_pages = 0, bc_dirty = 0;
+#if IS_ENABLED(CONFIG_FS_EXT2)
+	ext2_cache_stats(&bc_pages, &bc_dirty);
+#endif
+	m->blockcache = bc_pages * PAGE_SIZE;
+	m->dirty = bc_dirty * PAGE_SIZE;
+	m->shmem = pagefile_shmem_total();   /* memfd, shared anonymous, SysV: Linux's shmem files */
+#if IS_ENABLED(CONFIG_FS_TMPFS)
+	m->shmem += tmpfs_used_total();
+#endif
+	m->ramfiles = pagefile_data_total();   /* ramfs, tmpfs, memfd, shm */
+	if (m->ramfiles < m->shmem) m->ramfiles = m->shmem;
+}
+
 static int fill_meminfo(char *buf, size_t sz)
 {
 	uint64_t total = buddy_total_pages() * PAGE_SIZE;
 	uint64_t free  = pmm_free_pages()    * PAGE_SIZE;
-	uint64_t bc_pages = 0, bc_dirty = 0, shmem = 0;
-#if IS_ENABLED(CONFIG_FS_EXT2)
-	ext2_cache_stats(&bc_pages, &bc_dirty);
-#endif
-#if IS_ENABLED(CONFIG_FS_TMPFS)
-	shmem = tmpfs_used_total();
-#endif
-	uint64_t filecache = bc_pages * PAGE_SIZE;
-	uint64_t ramfiles = pagefile_data_total();   /* ramfs, tmpfs, memfd, shm */
-	uint64_t cached = filecache + (ramfiles > shmem ? ramfiles : shmem);
+	file_mem_t fm;
+	file_mem(&fm);
+	uint64_t filecache = fm.blockcache, shmem = fm.shmem;
+	uint64_t cached = fm.blockcache + fm.ramfiles;
 	if (cached > total - free) cached = total - free;
-	uint64_t low = vm_wmark_low() * PAGE_SIZE;
-	int64_t avail = (int64_t)free - (int64_t)low;
+	uint64_t low = vm_wmark_low() * PAGE_SIZE, reserve = vm_wmark_high() * PAGE_SIZE;
+	int64_t avail = (int64_t)free - (int64_t)reserve;
 	uint64_t keep = filecache / 2 < low ? filecache / 2 : low;
 	avail += (int64_t)(filecache - keep);
 	{	/* and the reclaimable slab, less the same reserve (si_mem_available) */
@@ -187,7 +204,7 @@ static int fill_meminfo(char *buf, size_t sz)
 	pb_str(&b, "Inactive:       "); pb_u64kib(&b, cached);
 	pb_str(&b, "SwapTotal:      "); pb_u64kib(&b, st);
 	pb_str(&b, "SwapFree:       "); pb_u64kib(&b, sf);
-	pb_str(&b, "Dirty:          "); pb_u64kib(&b, bc_dirty * PAGE_SIZE);
+	pb_str(&b, "Dirty:          "); pb_u64kib(&b, fm.dirty);
 	pb_str(&b, "Shmem:          "); pb_u64kib(&b, shmem);
 	/* the kernel's own memory, as Linux lists it: a leak shows here first.
 	 * Slab is kmalloc's live bytes (its slab classes and large blocks alike);
@@ -697,12 +714,28 @@ static void res_ram_cb(uint64_t base, uint64_t size, void *ud)
 	res_add(ud, base, base + size - 1, "System RAM", 0, 0);
 }
 
+/* the kernel image under System RAM, as Linux lists it: what MemTotal leaves out */
+static void res_kernel_image(res_list_t *l)
+{
+	const struct { const char *name; uint64_t s, e; } part[] = {
+		{ "Kernel code",   (uint64_t)(uintptr_t)&__kernel_phys_start,      (uint64_t)(uintptr_t)&__kernel_rodata_phys },
+		{ "Kernel rodata", (uint64_t)(uintptr_t)&__kernel_rodata_phys,     (uint64_t)(uintptr_t)&__kernel_rodata_phys_end },
+		{ "Kernel data",   (uint64_t)(uintptr_t)&__kernel_rodata_phys_end, (uint64_t)(uintptr_t)&__kernel_bss_phys },
+		{ "Kernel bss",    (uint64_t)(uintptr_t)&__kernel_bss_phys,        (uint64_t)(uintptr_t)&__kernel_phys_end },
+	};
+	for (unsigned i = 0; i < sizeof part / sizeof part[0]; i++)
+		if (part[i].e > part[i].s) res_add(l, part[i].s, part[i].e - 1, part[i].name, 1, 0);
+}
+
 static int fill_resources(char *buf, size_t sz, int ports)
 {
 	res_list_t l = { kmalloc(RES_MAX * sizeof(res_ent_t)), 0 };
 	if (!l.v) return 0;
 	if (ports) arch_ioports_each(res_port_cb, &l);
-	else board_foreach_mem_region(res_ram_cb, &l);
+	else {
+		board_foreach_mem_region(res_ram_cb, &l);
+		res_kernel_image(&l);
+	}
 	for (int i = 0; i < pci_func_count(); i++) {
 		uint8_t pb, pd, pf;
 		if (pci_func_at(i, &pb, &pd, &pf, NULL, NULL)) break;
@@ -1164,6 +1197,14 @@ static int fill_vmstat(char *buf, size_t sz)
 	pb_str(&b, "kfree_bad "); pb_u64(&b, heap_bad_frees); pb_char(&b, '\n');   /* Ranix: bad frees since boot */
 	pb_str(&b, "kmalloc_live "); pb_u64(&b, (uint64_t)heap_live_blocks); pb_char(&b, '\n');        /* Ranix */
 	pb_str(&b, "kmalloc_live_bytes "); pb_u64(&b, (uint64_t)heap_live_bytes); pb_char(&b, '\n');  /* Ranix */
+	{	/* file data, as meminfo's Cached and Shmem; Ranix: its two sources */
+		file_mem_t fm;
+		file_mem(&fm);
+		pb_str(&b, "nr_file_pages "); pb_u64(&b, (fm.blockcache + fm.ramfiles) / PAGE_SIZE); pb_char(&b, '\n');
+		pb_str(&b, "nr_shmem "); pb_u64(&b, fm.shmem / PAGE_SIZE); pb_char(&b, '\n');
+		pb_str(&b, "nr_blockcache_pages "); pb_u64(&b, fm.blockcache / PAGE_SIZE); pb_char(&b, '\n');   /* Ranix */
+		pb_str(&b, "nr_ramfile_pages "); pb_u64(&b, fm.ramfiles / PAGE_SIZE); pb_char(&b, '\n');        /* Ranix */
+	}
 	/* page tables as meminfo's PageTables counts them, and the rest (vm.h) */
 	pb_str(&b, "nr_page_table_pages "); pb_u64(&b, pt_pages > 0 ? (uint64_t)pt_pages : 0); pb_char(&b, '\n');
 	pb_str(&b, "nr_page_table_pages_other "); pb_u64(&b, pt_pages_other > 0 ? (uint64_t)pt_pages_other : 0); pb_char(&b, '\n');   /* Ranix */

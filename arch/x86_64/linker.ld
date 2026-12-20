@@ -13,6 +13,7 @@ VIRT_OFFSET = 0xFFFFFFFF80000000;
 SECTIONS
 {
     . = PHYS_BASE;
+    __kernel_phys_start = .;   /* /proc/iomem Kernel code, rodata, data, bss */
 
     .multiboot2 : {
         KEEP(*(.multiboot2))
@@ -49,9 +50,11 @@ SECTIONS
         *(.text*)
     }
 
+    __kernel_rodata_phys = ADDR(.rodata) - VIRT_OFFSET;
     .rodata : AT(ADDR(.rodata) - VIRT_OFFSET) {
         *(.rodata*)
     }
+    __kernel_rodata_phys_end = . - VIRT_OFFSET;
 
     . = ALIGN(8);
     __ex_table : AT(ADDR(__ex_table) - VIRT_OFFSET) {
@@ -78,5 +81,6 @@ SECTIONS
         __stack_top = .;
     }
 
+    __kernel_bss_phys = __bss_start - VIRT_OFFSET;
     __kernel_phys_end = __stack_top - VIRT_OFFSET;
 }

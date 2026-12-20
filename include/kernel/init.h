@@ -12,6 +12,9 @@
 #include <uapi/types.h>
 
 extern char     __kernel_phys_end;               /* linker script */
+/* the image's parts, physical (linker script): code from start, read-only data
+ * from rodata to rodata_end, data to bss, bss to __kernel_phys_end */
+extern char     __kernel_phys_start, __kernel_rodata_phys, __kernel_rodata_phys_end, __kernel_bss_phys;
 extern uint64_t _dtb_ptr;                        /* boot.S: device tree from firmware */
 extern uint64_t boot_initrd_start;               /* initramfs found by the boot code */
 extern uint64_t boot_initrd_size;

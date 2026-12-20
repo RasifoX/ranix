@@ -54,27 +54,54 @@ int swap_active(void)
 	return 0;
 }
 
-/* Watermarks in pages: min = RAM/256, at least 1 MB; low = 2*min; high = 3*min. */
-uint64_t vm_wmark_low(void);
+/* Watermarks in pages, as Linux's: min from vm.min_free_kbytes, whose default
+ * is sqrt(16 x RAM in KB) (init_per_zone_wmark_min: 1 MB at 64 MB, 4 MB at
+ * 1 GB, 11 MB at 8 GB, 128 KB to 256 MB); low and high a step above it, the
+ * step min/4 or 0.1% of RAM, whichever is more (watermark_scale_factor 10).
+ * kswapd wakes under low and swaps out until high; MemAvailable leaves high
+ * aside, as Linux's totalreserve_pages (there are no zones, so no lowmem
+ * reserve on top). It was RAM/256 with low 2x and high 3x: 32/64/96 MB on
+ * 8 GB, three times Linux's reserve, and MemAvailable left 64 MB of free
+ * memory out. */
+uint64_t vm_wmark_low(void), vm_wmark_high(void);
 /* vm.min_free_kbytes as root set it (min_free_set), else the default below */
 static int      min_free_set;
 static uint64_t min_free_kb;
 
+static uint64_t isqrt(uint64_t v)
+{
+	uint64_t r = 0;
+	for (uint64_t bit = 1ULL << 62; bit; bit >>= 2) {
+		if (v >= r + bit) { v -= r + bit; r = (r >> 1) + bit; }
+		else r >>= 1;
+	}
+	return r;
+}
+
+static uint64_t default_min_free_kb(void)
+{
+	uint64_t kb = isqrt(buddy_total_pages() * (PAGE_SIZE / 1024) * 16);
+	return kb < 128 ? 128 : kb > 262144 ? 262144 : kb;
+}
+
 static uint64_t wmark_min(void)
 {
-	if (min_free_set) {
-		uint64_t pages = min_free_kb / (PAGE_SIZE / 1024);
-		return pages ? pages : 1;   /* reclaim keeps at least a page */
-	}
-	uint64_t m = buddy_total_pages() / 256;
-	return m < 256 ? 256 : m;
+	uint64_t kb = min_free_set ? min_free_kb : default_min_free_kb();
+	uint64_t pages = kb / (PAGE_SIZE / 1024);
+	return pages ? pages : 1;   /* reclaim keeps at least a page */
+}
+
+static uint64_t wmark_step(void)
+{
+	uint64_t min = wmark_min(), scale = buddy_total_pages() * 10 / 10000;
+	return min / 4 > scale ? min / 4 : scale;
 }
 
 /* /proc/sys/vm/min_free_kbytes, as Linux's: the free memory reclaim keeps, in
  * KB; root sets any value from 0 (Linux's minimum) and reads it back as set;
  * more than a quarter of memory is refused here, where Linux would let it
  * starve every allocation */
-uint64_t vm_min_free_kbytes(void) { return min_free_set ? min_free_kb : wmark_min() * (PAGE_SIZE / 1024); }
+uint64_t vm_min_free_kbytes(void) { return min_free_set ? min_free_kb : default_min_free_kb(); }
 int vm_set_min_free_kbytes(uint64_t kb)
 {
 	if (kb / (PAGE_SIZE / 1024) > buddy_total_pages() / 4) return -EINVAL;
@@ -290,7 +317,7 @@ void swap_memory_check(void)
 {
 	if (!swap_active() || vm_swappiness == 0) return;
 	uint64_t free = buddy_free_pages(), min = wmark_min();
-	if (free < 2 * min) kswapd_wake();
+	if (free < vm_wmark_low()) kswapd_wake();
 	if (free < min) { unsigned psi = psi_enter(PSI_MEM); swap_reclaim(BATCH, RECLAIM_ANON); psi_leave(psi); }
 }
 
@@ -399,10 +426,9 @@ static void kswapd(void)
 	for (;;) {
 		uint64_t f = spin_lock_irq(&kswapd_lock);
 		sleep_on_locked_until(&kswapd_wq, &kswapd_lock, f, kernel_ticks + TIMER_HZ);
-		uint64_t min = wmark_min();
 		leak_scan_tick();
-		if (swap_active() && vm_swappiness && buddy_free_pages() < 2 * min) {
-			while (buddy_free_pages() < 3 * min && swap_active())
+		if (swap_active() && vm_swappiness && buddy_free_pages() < vm_wmark_low()) {
+			while (buddy_free_pages() < vm_wmark_high() && swap_active())
 				if (swap_reclaim(BATCH, RECLAIM_ANON) <= 0) break;
 			continue;
 		}
@@ -442,8 +468,9 @@ void swap_kswapd_start(void)
 	proc_create("kswapd", kswapd);
 }
 
-/* the low watermark, for MemAvailable */
-uint64_t vm_wmark_low(void) { return 2 * wmark_min(); }
+/* the low and high watermarks (pages): kswapd, MemAvailable */
+uint64_t vm_wmark_low(void)  { return wmark_min() + wmark_step(); }
+uint64_t vm_wmark_high(void) { return wmark_min() + 2 * wmark_step(); }
 
 /* An allocation found no free block: the clean ext2 cache goes first, as Linux's
  * direct reclaim does with the page cache. Only locks that are free are taken. */

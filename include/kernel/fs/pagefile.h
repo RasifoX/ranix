@@ -22,6 +22,9 @@ typedef struct pagefile pagefile_t;
 /* limit may be NULL. inode->priv must be the result. */
 pagefile_t *pagefile_new(const pagefile_limit_t *limit, void *ctx);
 void pagefile_evict(pagefile_t *pf);
+/* a memfd, shared anonymous memory or SysV segment: /proc/meminfo Shmem counts it */
+void pagefile_set_shmem(pagefile_t *pf);
+uint64_t pagefile_shmem_total(void);
 
 ssize_t  pagefile_read(vfs_file_t *f, void *buf, size_t len);
 ssize_t  pagefile_write(vfs_file_t *f, const void *buf, size_t len);

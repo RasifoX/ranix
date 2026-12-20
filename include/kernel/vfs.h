@@ -822,6 +822,7 @@ int        procfs_dir_pid(const vfs_inode_t *in); /* a /proc/<pid> directory's p
 void       ext2_cache_stats(uint64_t *pages, uint64_t *dirty);   /* block cache, for /proc/meminfo */
 uint64_t   tmpfs_used_total(void);              /* bytes in every tmpfs: Shmem */
 uint64_t   pagefile_data_total(void);
+uint64_t   pagefile_shmem_total(void);   /* the memfd, shared anonymous and SysV part */
 int        arch_kvm_exits_fill(char *buf, size_t sz);   /* /proc/kvm_exits: "reason count" lines */           /* file data in RAM (ramfs, tmpfs, memfd, shm): Cached */
 int        vfs_link(const char *oldpath, const char *newpath, int follow);   /* follow: AT_SYMLINK_FOLLOW */
 

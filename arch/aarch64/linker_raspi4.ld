@@ -27,6 +27,7 @@ SECTIONS
 {
     /* ---- identity-mapped part, runs before the MMU is enabled ---- */
     . = LOAD_ADDR;
+    __kernel_phys_start = .;   /* /proc/iomem Kernel code, rodata, data, bss */
 
     .text.boot : {
         KEEP(*boot.o(.text.boot))       /* _start must be the first byte */
@@ -62,9 +63,11 @@ SECTIONS
         *(.vectors)
     }
 
+    __kernel_rodata_phys = ADDR(.rodata) - VIRT_OFFSET;
     .rodata : AT(ADDR(.rodata) - VIRT_OFFSET) {
         *(.rodata .rodata.*)
     }
+    __kernel_rodata_phys_end = . - VIRT_OFFSET;
 
     . = ALIGN(8);
     __ex_table : AT(ADDR(__ex_table) - VIRT_OFFSET) {
@@ -87,6 +90,7 @@ SECTIONS
     }
 
     _end = .;
+    __kernel_bss_phys = __bss_start - VIRT_OFFSET;
     __kernel_phys_end = _end - VIRT_OFFSET;
 
     /* Not needed in a bare-metal image. */

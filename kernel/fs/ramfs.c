@@ -540,6 +540,7 @@ vfs_inode_t *ramfs_create_anon(void)
 	if (!in) return NULL;
 	pagefile_t *pf = pagefile_new(&ramfs_limit, NULL);
 	if (!pf) { kfree(in); return NULL; }
+	pagefile_set_shmem(pf);   /* memfd, shared anonymous memory, SysV shm: Linux's shmem */
 	in->priv = pf;
 	in->fops = &ramfs_fops;
 	in->iops = &ramfs_iops;

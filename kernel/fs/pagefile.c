@@ -33,6 +33,7 @@ struct pagefile {
 	int           busy;
 	uint64_t      charged;      /* with the cgroup */
 	uint64_t      data_bytes;   /* with limit */
+	int           shmem;        /* a shmem file: memfd, shared anonymous memory, SysV shm */
 	void         *cg;
 	const pagefile_limit_t *limit;
 	void         *limit_ctx;
@@ -79,14 +80,28 @@ static uint64_t pf_find(pagefile_t *pf, uint64_t idx)
  * counts them in Cached, as Linux counts ramfs and shmem pages. Only tmpfs
  * was counted (as Shmem), so the modem, whose root is a ramfs, showed Cached 0
  * for everything it held in files. */
-static volatile uint64_t pf_all_data;
+static volatile uint64_t pf_all_data, pf_shmem_data;
 
 uint64_t pagefile_data_total(void) { return __atomic_load_n(&pf_all_data, __ATOMIC_RELAXED); }
+/* the part in shmem files (pagefile_set_shmem): meminfo Shmem with tmpfs */
+uint64_t pagefile_shmem_total(void) { return __atomic_load_n(&pf_shmem_data, __ATOMIC_RELAXED); }
 
 static void pf_data_add(pagefile_t *pf, int64_t d)
 {
 	pf->data_bytes += (uint64_t)d;
 	__atomic_fetch_add(&pf_all_data, (uint64_t)d, __ATOMIC_RELAXED);
+	if (pf->shmem) __atomic_fetch_add(&pf_shmem_data, (uint64_t)d, __ATOMIC_RELAXED);
+}
+
+/* pf holds shmem as Linux counts it (Shmem): set before any data goes in */
+void pagefile_set_shmem(pagefile_t *pf)
+{
+	pf_enter(pf);
+	if (!pf->shmem) {
+		pf->shmem = 1;
+		__atomic_fetch_add(&pf_shmem_data, pf->data_bytes, __ATOMIC_RELAXED);
+	}
+	pf_leave(pf);
 }
 
 static void pf_uncharge(pagefile_t *pf, uint64_t n, uint64_t data)
