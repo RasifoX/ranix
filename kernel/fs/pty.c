@@ -4,6 +4,7 @@
  */
 #include <kernel/termios_abi.h>
 #include <kernel/vfs.h>
+#include <kernel/tty/tty_core.h>
 #include <kernel/mm/heap.h>
 #include <kernel/sync.h>
 #include <kernel/lib/string.h>
@@ -992,6 +993,7 @@ static ssize_t slave_write(vfs_file_t *file, const void *buf, size_t len)
 }
 static int slave_ioctl(vfs_file_t *file, uint32_t cmd, uint64_t arg)
 {
+	if (cmd == 0x541D) return tty_tioccons(file);   /* TIOCCONS: kernel/tty/tty_core.c */
 	return pty_common_ioctl(file->priv, 0, cmd, arg);
 }
 /* Readable once a full line (or EOF) is committed to m2s in canonical mode, any

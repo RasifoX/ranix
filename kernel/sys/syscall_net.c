@@ -230,7 +230,13 @@ static int sock_poll_vfs(vfs_file_t *file)
      * POLLRDHUP, as Linux gives for a stream socket */
     int eof = sock_at_eof(s);
     int rdhup = eof && s->type == SOCK_STREAM ? 0x2000 : 0;
-    return ((has_data || eof) ? 0x0001 : 0) | out | rdhup;
+    /* a unix stream or seqpacket socket without a peer (it closed, or there was
+     * never one) is hung up: POLLHUP, as Linux's unix_poll gives once the
+     * connection is in TCP_CLOSE. plymouth --wait watches for it to learn that
+     * plymouthd quit; without it the boot waited in plymouth-quit-wait forever. */
+    int hup = s->domain == AF_UNIX && (s->type == SOCK_STREAM || s->unix_seqpacket) &&
+              s->unix_peer == NULL ? 0x0010 : 0;
+    return ((has_data || eof) ? 0x0001 : 0) | out | rdhup | hup;
 }
 
 /* All of it on a blocking socket, as much as fits otherwise. A buffer the size of

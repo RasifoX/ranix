@@ -422,7 +422,70 @@ static void tty_inject_uint(tty_t *t, unsigned int v)
     for (int j = i - 1; j >= 0; j--) buf_push(t, tmp[j]);
 }
 
+/* TIOCCONS: what is written to /dev/console goes to another terminal
+ * instead, as Linux's tioccons/redirected_tty_write. plymouthd, started by
+ * systemd with --attach-to-session, sends console output into its own pty
+ * this way, and exited 69 (EX_UNAVAILABLE) when the ioctl was missing. Root
+ * (CAP_SYS_ADMIN) only. On /dev/console itself it undoes the redirect; on
+ * another terminal it sets one, EBUSY while one is set. The redirect holds a
+ * reference to the file until it is undone, as Linux. */
+static spinlock_t   cons_redirect_lock;
+static vfs_file_t  *cons_redirect;
+
+static int file_is_console(const vfs_file_t *f)
+{
+    return f->inode && f->inode->rdev == 0x0501;
+}
+
+int tty_tioccons(vfs_file_t *f)
+{
+    if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
+    vfs_file_t *old = NULL;
+    uint64_t fl = spin_lock_irq(&cons_redirect_lock);
+    if (file_is_console(f)) {
+        old = cons_redirect;
+        cons_redirect = NULL;
+    } else if ((f->flags & 3) == O_RDONLY) {
+        spin_unlock_irq(&cons_redirect_lock, fl);
+        return -EBADF;
+    } else if (cons_redirect) {
+        spin_unlock_irq(&cons_redirect_lock, fl);
+        return -EBUSY;
+    } else {
+        atomic_fetch_add32((volatile uint32_t *)&f->refcount, 1);
+        cons_redirect = f;
+    }
+    spin_unlock_irq(&cons_redirect_lock, fl);
+    if (old) fput(old);
+    return 0;
+}
+
+/* the redirect's file, with a reference the caller drops; NULL for none */
+static vfs_file_t *cons_redirect_get(void)
+{
+    uint64_t fl = spin_lock_irq(&cons_redirect_lock);
+    vfs_file_t *r = cons_redirect;
+    if (r) atomic_fetch_add32((volatile uint32_t *)&r->refcount, 1);
+    spin_unlock_irq(&cons_redirect_lock, fl);
+    return r;
+}
+
+static ssize_t tty_write_local(vfs_file_t *f, const void *buf, size_t len);
+
 static ssize_t tty_write(vfs_file_t *f, const void *buf, size_t len)
+{
+    if (file_is_console(f)) {
+        vfs_file_t *r = cons_redirect_get();
+        if (r) {
+            ssize_t n = vfs_file_write(r, buf, len, NULL);
+            fput(r);
+            return n;
+        }
+    }
+    return tty_write_local(f, buf, len);
+}
+
+static ssize_t tty_write_local(vfs_file_t *f, const void *buf, size_t len)
 {
     tty_t *t = file_tty(f);
 
@@ -499,6 +562,7 @@ static int tty_poll(vfs_file_t *f)
 #define TIOCGSID   0x5429
 #define TIOCSPGRP  0x5410
 #define TIOCSCTTY  0x540e
+#define TIOCCONS   0x541d
 #define TIOCNOTTY  0x5422
 #define TIOCSTI    0x5412
 #define TIOCOUTQ   0x5411
@@ -569,6 +633,7 @@ static int tty_termios_ioctl(tty_t *t, uint32_t cmd, uint64_t arg, int *ret)
 static int tty_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
 {
     tty_t *t = file_tty(f);
+    if (cmd == TIOCCONS) return tty_tioccons(f);
 
     int tr;
     if (tty_termios_ioctl(t, cmd, arg, &tr)) return tr;

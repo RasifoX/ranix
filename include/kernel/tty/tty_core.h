@@ -34,4 +34,7 @@ int  tty_vt_used_mask(void);      /* bit n: VT n open now */
 int  vt_switch(int n);            /* bring VT n in front (VT_ACTIVATE, Alt+Fn) */  /* one of the VTs' ttys (a controlling terminal on the console) */
 void vt_task_gone(pid_t pid);
 
+/* TIOCCONS on f: /dev/console undoes the redirect, another terminal takes it */
+int tty_tioccons(vfs_file_t *f);
+
 #endif
