@@ -1138,7 +1138,7 @@ $(BUILD_DIR)/ranix.stage1.elf: $(OBJS) $(LINKER)
 	$(LD) $(LDFLAGS) -T $(LINKER) $(OBJS) -o $@
 
 $(BUILD_DIR)/ksyms.o: $(BUILD_DIR)/ranix.stage1.elf scripts/gen_ksyms.sh
-	sh scripts/gen_ksyms.sh $< $(ARCH) > $(BUILD_DIR)/ksyms_gen.c
+	sh scripts/gen_ksyms.sh $< $(ARCH) > $(BUILD_DIR)/ksyms_gen.c.tmp && mv $(BUILD_DIR)/ksyms_gen.c.tmp $(BUILD_DIR)/ksyms_gen.c
 	$(CC) $(CFLAGS) -c $(BUILD_DIR)/ksyms_gen.c -o $@
 
 $(TARGET): $(OBJS) $(BUILD_DIR)/ksyms.o $(LINKER)

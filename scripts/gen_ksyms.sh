@@ -31,7 +31,14 @@ echo "const char ranix_gitrev[]    = \"${git}${dirty}\";"
 echo "const char ranix_builddate[] = \"${date}\";"
 echo "const char ranix_arch[]      = \"${arch}\";"
 
-llvm-nm -n "$elf" | awk '
+# A panic without names is hard to read, so a missing tool or an empty table
+# stops the build instead of linking a kernel that cannot name its own code.
+nm=${NM:-llvm-nm}
+command -v "$nm" >/dev/null 2>&1 || { echo "gen_ksyms.sh: $nm not found (set NM=)" >&2; exit 1; }
+syms=$("$nm" -n "$elf") || { echo "gen_ksyms.sh: $nm failed on $elf" >&2; exit 1; }
+printf '%s\n' "$syms" | grep -q ' [Tt] ' || { echo "gen_ksyms.sh: no text symbols in $elf" >&2; exit 1; }
+
+printf '%s\n' "$syms" | awk '
 	BEGIN { n = 0 }
 	NF == 3 && $1 ~ /^[0-9a-fA-F]+$/ && $2 ~ /^[Tt]$/ && $3 ~ /^[A-Za-z_]/ { addr[n]=$1; name[n]=$3; n++ }
 	END {
