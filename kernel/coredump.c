@@ -13,6 +13,7 @@
  */
 #include <kernel/proc.h>
 #include <kernel/vfs.h>
+#include <kernel/fscred.h>
 #include <kernel/rlimit.h>
 #include <kernel/mm/heap.h>
 #include <kernel/mm/swap.h>
@@ -215,6 +216,28 @@ static int core_path(process_t *proc, int sig, char *path, size_t size)
 	return 1;
 }
 
+/* A core file of the dying task's own, as Linux's do_coredump opens it: the
+ * old name is removed first (as the task's fsuid, so a sticky directory keeps
+ * another user's file), then a new file is made with O_EXCL and O_NOFOLLOW,
+ * so a symlink or a file someone else left under the name is never written
+ * through. What was opened must be a regular file of the task's fsuid with
+ * one link and mode 0600; anything else gets no core. */
+static int core_open_own(const char *path)
+{
+	process_t *me = task_current();
+	vfs_unlink(path);   /* a missing name is fine; any other refusal makes O_EXCL fail */
+	int fd = vfs_open(path, O_CREAT | O_WRONLY | O_EXCL | O_NOFOLLOW, 0600);
+	if (fd < 0) return fd;
+	vfs_file_t *f = fget(me->fds, fd);
+	vfs_stat_t vs;
+	int ok = f && f->inode && vfs_inode_getattr(f->inode, &vs) == 0 &&
+	         S_ISREG(vs.mode) && vs.uid == task_fsuid(me) &&
+	         vfs_stat_nlink(&vs) == 1 && (vs.mode & 0677) == 0600;
+	if (f) fput(f);
+	if (!ok) { vfs_close(fd); return -1; }
+	return fd;
+}
+
 /* The NOTE section: NT_PRSTATUS (signal, pid, registers) then NT_PRPSINFO
  * (name, pid), each under the name "CORE". Nonzero on a write error. */
 #define CORE_NOTE_HDR 20   /* namesz, descsz, type, "CORE\0" in 8 */
@@ -381,7 +404,7 @@ int coredump(process_t *proc, int sig, arch_context_t *tf)
 		fd = vfs_open(path, O_CREAT | O_WRONLY | O_EXCL | O_NOFOLLOW, 0600);
 		me->fs_uid_set = was_set; me->fsuid = was;
 	} else {
-		fd = vfs_open(path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+		fd = core_open_own(path);
 	}
 	if (fd < 0) { vfree(snap); return 0; }
 
