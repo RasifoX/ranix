@@ -12,6 +12,7 @@
 #include <kernel/mm/vm.h>
 #include <kernel/proc.h>
 #include <kernel/claim.h>
+#include <kernel/sysrq.h>
 #include <kernel/kprintf.h>
 #include <kernel/smp.h>
 #include <kernel/csprng.h>
@@ -1780,7 +1781,7 @@ static long sys_reboot(int magic1, int magic2, int cmd, void *arg)
 	{
 		pid_namespace_t *ns = current_pid_ns();
 		if (ns && ns != &init_pid_ns) {
-			if (cmd == 0 || (uint32_t)cmd == 0x89ABCDEFu) return 0;
+			/* Linux reboot_pid_ns: only the restarts and halts mean something here */
 			if ((uint32_t)cmd != 0x01234567u && (uint32_t)cmd != 0xCDEF0123u &&
 			    (uint32_t)cmd != 0x4321FEDCu) return -EINVAL;
 			process_t *init = ns->reaper;
@@ -1796,9 +1797,12 @@ static long sys_reboot(int magic1, int magic2, int cmd, void *arg)
 #if IS_ENABLED(CONFIG_FS_EXT2)
 	ext2_sync_all();
 #endif
-	/* Ctrl-Alt-Del policy: nothing here to turn on or off. init sets it at boot,
-	 * so it must not fall through to a reset. */
-	if (cmd == 0 || (uint32_t)cmd == 0x89ABCDEFu) return 0;
+	/* Ctrl-Alt-Del policy (kernel/sysrq.c): CAD_ON restarts at the keys,
+	 * CAD_OFF (what init sets at boot) sends SIGINT to init instead */
+	if (cmd == 0 || (uint32_t)cmd == 0x89ABCDEFu) {
+		__atomic_store_n(&sysctl_ctrl_alt_del, cmd != 0, __ATOMIC_RELAXED);
+		return 0;
+	}
 	if ((uint32_t)cmd != 0x01234567u && (uint32_t)cmd != 0xCDEF0123u &&
 	    (uint32_t)cmd != 0x4321FEDCu && !kexec) return -EINVAL;
 #if IS_ENABLED(CONFIG_FS_EXT2)

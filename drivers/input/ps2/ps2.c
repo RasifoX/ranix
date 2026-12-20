@@ -11,6 +11,7 @@
 #include <kernel/input_dev.h>
 #include <kernel/cmdline.h>
 #include "synaptics.h"
+#include "set1.h"
 #include <kernel/board.h>
 #include <kernel/tick.h>
 #include <kernel/lib/string.h>
@@ -34,11 +35,6 @@
 #define ST_IBF     0x02        /* input buffer full: controller busy */
 #define ST_AUX     0x20        /* the waiting byte came from the aux port */
 
-static int shift_pressed = 0;
-static int ctrl_pressed  = 0;   /* either Ctrl */
-static int lctrl_pressed, rctrl_pressed;
-static int alt_pressed   = 0;   /* left Alt or AltGr */
-static int lalt_pressed;
 static int caps_lock     = 0;
 static int num_lock      = 0;   /* at boot: as the BIOS left it (ps2_kbd_init) */
 static int scroll_lock   = 0;
@@ -99,21 +95,6 @@ static int led_answer(uint8_t sc)
     }
     return 1;
 }
-static int e0_prefix     = 0;
-static int altgr_pressed = 0;
-
-/* The modifiers as the keymaps are picked by (KG_SHIFT, KG_ALTGR, KG_CTRL, KG_ALT) */
-static unsigned kbd_shift_bits(void)
-{
-    return (unsigned)(shift_pressed << KG_SHIFT | altgr_pressed << KG_ALTGR |
-                      ctrl_pressed << KG_CTRL | lalt_pressed << KG_ALT);
-}
-
-static void kbd_shift_changed(void)
-{
-    vt_kbd_set_shift(kbd_shift_bits());
-}
-
 /* KDGKBLED's lock flags: LED_SCR 1, LED_NUM 2, LED_CAP 4 */
 uint8_t input_kbd_lockflags(void)
 {
@@ -128,130 +109,36 @@ void input_kbd_set_lockflags(uint8_t f)
     leds_changed();
 }
 
-/* The Windows key pressed and let go with nothing else in between: the desk takes it
- * to switch between Home and the desktop. As a key-up so Super+key stays free.
- * Super+L is the desk's lock, sent as the kitty keyboard protocol spells it
- * (CSI 108;9u: 'l' with the super modifier) instead of a plain 'l'. */
-static int super_alone, super_down;
-
-static void super_track(uint8_t sc)
+/* The laptop's own sound keys: what a key does outside the console, by keycode */
+static void vol_mute(void)
 {
-    int is_super = e0_prefix && ((sc & 0x7F) == 0x5B || (sc & 0x7F) == 0x5C);
-    if (is_super) {
-        super_down = !(sc & 0x80);
-        if (!(sc & 0x80)) super_alone = 1;
-        else if (super_alone) {
-            super_alone = 0;
-            if (vt_kbd_translating()) tty_input_str("\033[57444u");
-        }
-    } else if (!(sc & 0x80)) {
-        super_alone = 0;
-    }
+    static int muted_at;
+    if (sound_volume()) { muted_at = sound_volume(); sound_set_volume(0); }
+    else sound_set_volume(muted_at ? muted_at : 60);
 }
+static void vol_down(void) { sound_set_volume(sound_volume() > 5 ? sound_volume() - 5 : 0); }
+static void vol_up(void)   { sound_set_volume(sound_volume() < 95 ? sound_volume() + 5 : 100); }
+static const struct { uint16_t code; void (*fn)(void); } key_actions[] = {
+    { 113 /* KEY_MUTE */, vol_mute }, { 114 /* KEY_VOLUMEDOWN */, vol_down }, { 115 /* KEY_VOLUMEUP */, vol_up },
+};
 
-/* The keypad (scancodes 0x47-0x53): digits with NumLock on, the keys printed
- * under them with it off, as the Linux console has them. It typed nothing:
- * a USB keyboard whose embedded keypad was on (L sends keypad 3) wrote no
- * characters at all. */
-static int keypad_key(uint8_t key)
+/* One key for the console and event0, from any keyboard: what it types is the
+ * keymap's business (vt_kbd_event), not this driver's. */
+static void kbd_console_key(uint16_t code, int down)
 {
-    static const char digit[] = "789-456+1230.";
-    static const char *const nav[] = { "\033[H", "\033[A", "\033[5~", 0, "\033[D", 0, "\033[C", 0,
-                                        "\033[F", "\033[B", "\033[6~", "\033[2~", "\033[3~" };
-    if (key < 0x47 || key > 0x53) return 0;
-    char d = digit[key - 0x47];
-    if (num_lock || d == '-' || d == '+')
-        tty_input_char(d);
-    else if (nav[key - 0x47])
-        tty_input_str(nav[key - 0x47]);
-    return 1;
-}
-
-/* A key after the E0 prefix: arrows, the editing block, keypad Enter and /,
- * the right Ctrl and Alt, media and power keys. */
-static void kbd_e0(uint8_t sc)
-{
-    int pressed = !(sc & 0x80);
-    /* the shifts a keyboard fakes around Print Screen and the arrows: not keys */
-    if ((sc & 0x7F) == 0x2A || (sc & 0x7F) == 0x36) return;
-    {   /* extended keys have codes of their own, or an arrow reads as a keypad digit */
-        static const uint8_t E0[128] = {
-            [0x1C] = 96, [0x1D] = 97, [0x35] = 98, [0x38] = 100, [0x47] = 102, [0x48] = 103,
-            [0x49] = 104, [0x4B] = 105, [0x4D] = 106, [0x4F] = 107, [0x50] = 108, [0x51] = 109,
-            [0x52] = 110, [0x53] = 111, [0x5B] = 125, [0x5C] = 126, [0x5D] = 127,
-            [0x37] = 99 /* KEY_SYSRQ: Print Screen */,
-            /* media keys: their evdev names, or a program reads 'd', 'c', 'b' */
-            [0x20] = 113 /* KEY_MUTE */, [0x2E] = 114 /* KEY_VOLUMEDOWN */, [0x30] = 115 /* KEY_VOLUMEUP */,
-            [0x22] = 164 /* KEY_PLAYPAUSE */, [0x24] = 166 /* KEY_STOPCD */,
-            [0x19] = 163 /* KEY_NEXTSONG */, [0x10] = 165 /* KEY_PREVIOUSSONG */,
-            [0x5E] = 116 /* KEY_POWER */, [0x5F] = 142 /* KEY_SLEEP */, [0x63] = 143 /* KEY_WAKEUP */};
-        uint8_t code = E0[sc & 0x7F];
-        input_report_key(code ? code : sc & 0x7F, pressed);
-        vt_kbd_keycode(code ? code : sc & 0x7F, pressed);
-    }
+    input_report_key(code, down);
     input_sync();
-    if ((sc & 0x7F) == 0x1D) { rctrl_pressed = pressed; ctrl_pressed = lctrl_pressed | rctrl_pressed; kbd_shift_changed(); }
-    if ((sc & 0x7F) == 0x38) { alt_pressed = pressed || lalt_pressed; altgr_pressed = pressed; kbd_shift_changed(); }
-    int xl = vt_kbd_translating();
-    if (pressed) {
-        switch (sc & 0x7F) {
-        /* the editing keys send the function strings (KDGKBSENT) 20-25 */
-        case 0x1C: if (xl) tty_input_char('\n'); break;   /* keypad Enter: Enter */
-        case 0x35: if (xl) tty_input_char('/'); break;    /* keypad / */
-        case 0x48: if (xl) tty_input_str("\033[A"); break;
-        case 0x50: if (xl) tty_input_str("\033[B"); break;
-        case 0x4D: if (xl) tty_input_str("\033[C"); break;
-        case 0x4B: if (xl) tty_input_str("\033[D"); break;
-        case 0x47: if (xl) vt_kbd_func(20); break;          /* Home: Find */
-        case 0x4F: if (xl) vt_kbd_func(23); break;          /* End: Select */
-        case 0x49: if (xl) vt_kbd_func(24); break;          /* Page Up: Prior */
-        case 0x51: if (xl) vt_kbd_func(25); break;          /* Page Down: Next */
-        case 0x53: if (xl) vt_kbd_func(22); break;          /* Delete: Remove */
-        case 0x37:                                       /* Print Screen: the desk takes it */
-            if (xl) tty_input_str(alt_pressed ? "\033[32;3~" : shift_pressed ? "\033[32;2~" : "\033[32~");
-            break;
-        case 0x52:                                       /* Insert */
-            if (!xl) break;
-            if (shift_pressed) tty_input_str("\033[2;2~");
-            else vt_kbd_func(21);
-            break;
-        /* the laptop's own sound keys */
-        case 0x20: { static int muted_at;
-            if (sound_volume()) { muted_at = sound_volume(); sound_set_volume(0); }
-            else sound_set_volume(muted_at ? muted_at : 60);
-            break; }
-        case 0x2E: sound_set_volume(sound_volume() > 5 ? sound_volume() - 5 : 0); break;
-        case 0x30: sound_set_volume(sound_volume() < 95 ? sound_volume() + 5 : 100); break;
-        }
-    }
+    vt_kbd_keycode(code, down);          /* K_MEDIUMRAW */
+    if (down)
+        for (unsigned i = 0; i < sizeof key_actions / sizeof key_actions[0]; i++)
+            if (key_actions[i].code == code) key_actions[i].fn();
+    vt_kbd_event(code, down);
 }
 
 /* ---- keyboards as evdev devices ----
- * What Linux's atkbd reports for each byte a translating i8042 hands over:
- * the index is the set 1 code, 0x80 more after an E0 (and for Pause, which
- * comes after E1 1D), the value the key's code. Read from a Linux 5.15 AT
- * keyboard with EVIOCGKEYCODE. 0: no key (atkbd warns, reports only the
- * scancode); 255: not a key (the shifts a keyboard fakes around the arrows).
- * USB keyboards come through the same table: hid_kbd.c turns their usages into
- * these codes, and what comes out is what Linux's HID driver reports. */
-static const uint8_t atkbd_keycode[256] = {
-	  0,   1,   2,   3,   4,   5,   6,   7,   8,   9,  10,  11,  12,  13,  14,  15,
-	 16,  17,  18,  19,  20,  21,  22,  23,  24,  25,  26,  27,  28,  29,  30,  31,
-	 32,  33,  34,  35,  36,  37,  38,  39,  40,  41,  42,  43,  44,  45,  46,  47,
-	 48,  49,  50,  51,  52,  53,  54,  55,  56,  57,  58,  59,  60,  61,  62,  63,
-	 64,  65,  66,  67,  68,  69,  70,  71,  72,  73,  74,  75,  76,  77,  78,  79,
-	 80,  81,  82,  83,  99,   0,  86,  87,  88, 117,   0,   0,  95, 183, 184, 185,
-	  0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0, 193,   0,
-	 93,   0,   0,  89,   0,   0,  85,  91,  90,  92,   0,  94,   0, 124, 121,   0,
-	  0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
-	165,   0,   0,   0,   0,   0,   0,   0,   0, 163,   0,   0,  96,  97,   0,   0,
-	113, 140, 164,   0, 166,   0,   0,   0,   0,   0, 255,   0,   0,   0, 114,   0,
-	115,   0, 172,   0,   0,  98, 255,  99, 100,   0,   0,   0,   0,   0,   0,   0,
-	  0,   0,   0,   0,   0, 119, 119, 102, 103, 104,   0, 105, 112, 106, 118, 107,
-	108, 109, 110, 111,   0,   0,   0,   0,   0,   0,   0, 125, 126, 127, 116, 142,
-	  0,   0,   0, 143,   0, 217, 156, 173, 128, 159, 158, 157, 155, 226,   0, 112,
-	  0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
-};
+ * atkbd_keycode (set1.c): what Linux's atkbd reports for each set 1 byte;
+ * USB keyboards come through the same table (hid_kbd.c turns their usages
+ * into these codes). */
 #define KEY_HANGEUL 122                 /* bytes F2 and F1 of a Korean keyboard, no release */
 #define KEY_HANJA   123
 
@@ -339,73 +226,16 @@ static void kbd_byte(uint8_t sc)
     kbd_legacy(sc);
 }
 
-/* The console's and event0's reading of keyboard bytes, PS/2 and USB alike */
+/* The console's and event0's reading of the PS/2 keyboard's bytes: the same
+ * set 1 decoding as its evdev device (E0 and E1 prefixes, Pause as one key),
+ * then keycodes by atkbd_keycode */
+static struct set1_dec cx;
+
 static void kbd_legacy(uint8_t sc)
 {
-    if (sc == 0xE0) { e0_prefix = 1; return; }
-    /* Pause is E1 1D 45 E1 9D C5: two bytes after each E1 are part of it, not
-     * a Ctrl and a NumLock. In K_MEDIUMRAW it is KEY_PAUSE (119) down, then up. */
-    static int e1_skip, e1_half;
-    if (sc == 0xE1) { e1_skip = 2; vt_kbd_keycode(119, !e1_half); e1_half ^= 1; return; }
-    if (e1_skip) { e1_skip--; return; }
-
-    super_track(sc);
-
-    if (e0_prefix) {
-        e0_prefix = 0;
-        kbd_e0(sc);
-        return;
-    }
-
-    int pressed = !(sc & 0x80);
-    uint8_t key = sc & 0x7F;
-
-    /* Alt+Print Screen comes as SysRq (0x54, no E0): the same key to programs */
-    input_report_key(key == 0x54 ? 99 : key, pressed);
-    input_sync();
-    vt_kbd_keycode(key == 0x54 ? 99 : key, pressed);
-
-    /* the locks change in the translating modes only, as on Linux: a game in
-     * raw mode, or a compositor reading evdev (K_OFF), owns them then */
-    int xl = vt_kbd_translating();
-    switch (key) {
-    case 0x2A: case 0x36: shift_pressed = pressed; kbd_shift_changed(); return;
-    case 0x1D: lctrl_pressed = pressed; ctrl_pressed = lctrl_pressed | rctrl_pressed; kbd_shift_changed(); return;
-    case 0x38: lalt_pressed = pressed; alt_pressed = pressed || altgr_pressed; kbd_shift_changed(); return;
-    case 0x3A:
-        if (pressed && xl) { caps_lock ^= 1; leds_changed(); }
-        return;
-    case 0x45:
-        if (pressed && xl) { num_lock ^= 1; leds_changed(); }
-        return;
-    case 0x46:
-        if (pressed && xl) { scroll_lock ^= 1; leds_changed(); }
-        return;
-    }
-
-    if (!pressed || !xl) return;
-
-    if (super_down && key == 0x26) { tty_input_str("\033[108;9u"); return; }   /* Super+L */
-
-    /* the desk's own chords; F1-F12 are the keymap's (function strings) */
-    switch (key) {
-    case 0x54: tty_input_str("\033[32;3~"); return;   /* Alt+Print Screen: the window, to the desk */
-    case 0x3E:                                      /* Alt+F4: close the window */
-        if (lalt_pressed && !ctrl_pressed) { tty_input_str("\033[1;3S"); return; }
-        break;
-    case 0x0F:
-        if (alt_pressed) { tty_input_str("\033\t"); return; }
-        break;
-    case 0x2E:      /* Ctrl+Shift+C: copy */
-        if (ctrl_pressed && shift_pressed) { tty_input_str("\033[99;6u"); return; }
-        break;
-    case 0x2F:      /* Ctrl+Shift+V: paste, as terminals take it; plain Ctrl+V stays ^V */
-        if (ctrl_pressed && shift_pressed) { tty_input_str("\033[118;6u"); return; }
-        break;
-    }
-
-    if (keypad_key(key)) return;
-    vt_kbd_key(key, kbd_shift_bits(), caps_lock);
+    uint16_t code;
+    int down;
+    if (set1_decode(&cx, sc, &code, &down)) kbd_console_key(code, down);
 }
 
 /* ---- aux port: mouse or touchpad ----
@@ -1092,9 +922,8 @@ void input_usb_key(struct input_dev *d, uint16_t code, int down, uint32_t scan)
     if (input_dev_grabbed(d)) {
         input_activity(input_get_source(), 0);
     } else {
-        if (code & 0x100)
-            kbd_legacy(0xE0);
-        kbd_legacy((uint8_t)((code & 0x7F) | (down ? 0 : 0x80)));
+        uint8_t k = atkbd_keycode[(code & 0x100 ? 0x80u : 0) | (code & 0x7F)];
+        if (k && k != 255) kbd_console_key(k, down);
     }
     spin_unlock_irq(&usb_key_lock, f);
 }

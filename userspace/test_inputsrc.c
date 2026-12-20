@@ -93,8 +93,11 @@ int main(void)
 		;
 	if (snap(a, sizeof a)) return fail("snap", errno);
 
-	/* F13 (set 1 0x64): no character, nothing on the console */
-	unsigned char press = 0x64, rel = 0xE4;
+	/* F13 (set 1 0x5D, KEY_F13 183 as Linux's atkbd maps it): no character,
+	 * nothing on the console. The byte 0x64 used before is no key on Linux
+	 * (atkbd reports only its scancode); the console's old reading made it
+	 * keycode 100, Right Alt. */
+	unsigned char press = 0x5D, rel = 0xDD;
 	if (write(kfd, &press, 1) != 1 || write(kfd, &rel, 1) != 1) return fail("write rawkbd", errno);
 	msleep(150);
 	if (snap(b, sizeof b)) return fail("snap2", errno);
@@ -105,7 +108,7 @@ int main(void)
 	ssize_t got = read(efd, evs, sizeof evs);
 	int tagged = 0, keys = 0;
 	for (int i = 0; got > 0 && i < (int)(got / (ssize_t)sizeof evs[0]); i++)
-		if (evs[i].type == 1 && evs[i].code == 0x64) {
+		if (evs[i].type == 1 && evs[i].code == 183) {
 			keys++;
 			if (i > 0 && evs[i - 1].type == 4 && evs[i - 1].code == 6 && evs[i - 1].value == 1) tagged++;
 		}

@@ -245,6 +245,7 @@ else ifeq ($(ARCH),x86_64)
         drivers/watchdog/itco.c \
         drivers/watchdog/wdog_core.c \
         drivers/input/ps2/ps2.c \
+        drivers/input/ps2/set1.c \
         drivers/input/ps2/synaptics.c \
         drivers/input/ec_hotkey.c \
         drivers/input/ec_keys.c \
@@ -1473,6 +1474,7 @@ hostpowertest:
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_rootspec.c kernel/lib/rootspec.c -o $(BUILD_DIR)/host/rootspec && PATH="$$PATH:/sbin:/usr/sbin" TMPDIR=$(abspath $(BUILD_DIR))/host $(BUILD_DIR)/host/rootspec
 	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/sysnum_audit.sh
 	sh tests/sigbit_audit.sh
+	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_kbd_model.c kernel/tty/kbd_model.c kernel/tty/keymaps.c drivers/input/ps2/set1.c -o $(BUILD_DIR)/host/kbd_model && $(BUILD_DIR)/host/kbd_model
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_synaptics.c drivers/input/ps2/synaptics.c -o $(BUILD_DIR)/host/synaptics && $(BUILD_DIR)/host/synaptics
 	cc -std=gnu11 -Wall -Wextra -I. tests/host_ec_hotkey.c drivers/input/ec_hotkey.c -o $(BUILD_DIR)/host/ec_hotkey && $(BUILD_DIR)/host/ec_hotkey
 	cc -std=gnu11 -Wall -Wextra -I. -Itests/host_input_dev tests/host_input_dev.c drivers/input/input_dev.c -o $(BUILD_DIR)/host/input_dev && $(BUILD_DIR)/host/input_dev

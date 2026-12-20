@@ -23,6 +23,10 @@
 #define KG_ALTGR  1
 #define KG_CTRL   2
 #define KG_ALT    3
+/* Ranix: the Windows (Super) key holds bit 4, Linux's KG_SHIFTL, which the
+ * console's default keymaps leave unused; a keymap without Super entries
+ * (any of kbd's) never selects the maps with it. */
+#define KG_SUPER  4
 
 /* keysym types and values, as <linux/keyboard.h> */
 #define KT_LATIN  0
@@ -50,14 +54,41 @@
 #define K_CAPS       K(KT_SPEC, 7)
 #define K_NUM        K(KT_SPEC, 8)
 #define K_HOLD       K(KT_SPEC, 9)
+#define K_SCROLLFORW K(KT_SPEC, 10)
+#define K_SCROLLBACK K(KT_SPEC, 11)
+#define K_BOOT       K(KT_SPEC, 12)   /* Ctrl+Alt+Del: kernel ctrl_alt_del() */
+#define K_CAPSON     K(KT_SPEC, 13)
+#define K_COMPOSE    K(KT_SPEC, 14)
+#define K_DECRCONSOLE K(KT_SPEC, 16)
+#define K_INCRCONSOLE K(KT_SPEC, 17)
+#define K_BARENUMLOCK K(KT_SPEC, 19)
+#define K_LASTCONS   K(KT_SPEC, 6)
+
+/* Function strings past Linux's named ones (KDGKBSENT 0-29): the desk's
+ * chords, so they are keymap entries a loaded keymap can move or drop. */
+#define KFN_DESK_CLOSE   240   /* Alt+F4: close the window */
+#define KFN_DESK_COPY    241   /* Ctrl+Shift+C */
+#define KFN_DESK_PASTE   242   /* Ctrl+Shift+V */
+#define KFN_DESK_PRINT   243   /* Print Screen */
+#define KFN_DESK_SPRINT  244   /* Shift+Print Screen */
+#define KFN_DESK_APRINT  245   /* Alt+Print Screen: the window */
+#define KFN_DESK_SINSERT 246   /* Shift+Insert */
+#define KFN_DESK_LOCK    247   /* Super+L */
+#define KFN_DESK_HOME    248   /* Super tapped alone */
 
 #define KEYMAPS_NR_KEYS   256
-#define KEYMAPS_NBUILTIN  8
+#define KEYMAPS_NBUILTIN  10
 
 /* Which of Linux's 256 shift-state maps the built-in tables fill: plain,
- * Shift, AltGr, Shift+AltGr, Ctrl, Shift+Ctrl, Alt, Ctrl+Alt (the KG_* bits
- * Shift 1, AltGr 2, Ctrl 4, Alt 8), as Linux's defkeymap has them. */
+ * Shift, AltGr, Shift+AltGr, Ctrl, Shift+Ctrl, Ctrl+AltGr, Alt, Ctrl+Alt
+ * (the KG_* bits Shift 1, AltGr 2, Ctrl 4, Alt 8), as Linux's defkeymap has
+ * them, and Super (16). */
 extern const uint8_t keymaps_builtin_ids[KEYMAPS_NBUILTIN];
+
+/* A modifier key pressed and released with no other key between: the
+ * function string it sends then (0 none), by keycode. Not part of a keymap,
+ * so loading one keeps it. */
+extern const uint8_t keymaps_tap_func[KEYMAPS_NR_KEYS];
 
 /* Fills maps[j] (the map keymaps_builtin_ids[j]) in the kernel's form: a
  * value below 0xf000 a Unicode character, otherwise U(K(type, value)) with

@@ -23,6 +23,7 @@
 #include <kernel/mm/vm.h>
 #include <kernel/lib/string.h>
 #include <kernel/kprintf.h>
+#include <kernel/sysrq.h>
 #include <kernel/sync.h>
 #include <kernel/net/socket.h>
 #include <kernel/net/net.h>
@@ -1120,6 +1121,9 @@ static int fill_proc_limits(char *buf, size_t sz, int pid);
 #define PROC_F_KMSITES           164  /* /proc/kmalloc_sites (ranix.kmtrack), root and CAP_SYSLOG only */
 #define PROC_F_SYS_RANIX_NETCON  160   /* /proc/sys/kernel/ranix_netconsole */
 #define PROC_F_SYSRQ             161   /* /proc/sysrq-trigger */
+#define PROC_F_SYS_KINT_FIRST    175   /* 175..177: kernel.ctrl-alt-del, kernel.sysrq, kernel.cad_pid */
+static int kint_sysctl_get(int i);
+static int kint_sysctl_set(int i, int v);
 #define PROC_F_SYS_TAINTED        95
 #define PROC_F_SYS_RANIX_SPLASH   100
 #define PROC_F_PRESSURE           101  /* 101..103: /proc/pressure/{cpu,memory,io} */
@@ -1460,6 +1464,8 @@ static int fill_sysctl(char *tmp, size_t sz, int type)
 		                  inotify_max_queued_events;
 		pb_t b = {tmp,sz}; pb_u64(&b, v); pb_char(&b,'\n'); n=(int)(sz-b.rem);
 	} break;
+	case PROC_F_SYS_KINT_FIRST: case PROC_F_SYS_KINT_FIRST + 1: case PROC_F_SYS_KINT_FIRST + 2:
+		{ pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)(int64_t)kint_sysctl_get(type - PROC_F_SYS_KINT_FIRST)); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_MQ_FIRST: case PROC_F_SYS_MQ_FIRST + 1: case PROC_F_SYS_MQ_FIRST + 2:
 	case PROC_F_SYS_MQ_FIRST + 3: case PROC_F_SYS_MQ_FIRST + 4:
 		{ pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)*mq_sysctl[type - PROC_F_SYS_MQ_FIRST].v); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
@@ -1862,6 +1868,33 @@ static ssize_t sysctl_write_inotify(int type, const void *buf, size_t len)
 
 static ssize_t sysctl_write_root_int(const char *buf, size_t len, long max, int *out);
 
+/* kernel.ctrl-alt-del, kernel.sysrq (plain ints) and kernel.cad_pid (a pid
+ * as the reader's namespace numbers it; a write names a task that must
+ * exist, ESRCH otherwise, as Linux's proc_do_cad_pid) */
+static int kint_sysctl_get(int i)
+{
+	switch (i) {
+	case 0: return __atomic_load_n(&sysctl_ctrl_alt_del, __ATOMIC_RELAXED);
+	case 1: return __atomic_load_n(&sysctl_sysrq, __ATOMIC_RELAXED);
+	default: return (int)pid_to_user(__atomic_load_n(&cad_pid, __ATOMIC_RELAXED));
+	}
+}
+
+static int kint_sysctl_set(int i, int v)
+{
+	switch (i) {
+	case 0: __atomic_store_n(&sysctl_ctrl_alt_del, v, __ATOMIC_RELAXED); return 0;
+	case 1: __atomic_store_n(&sysctl_sysrq, v, __ATOMIC_RELAXED); return 0;
+	default: {
+		process_t *p = v > 0 ? proc_get_user(v) : NULL;   /* a task that exists, as the writer numbers it */
+		if (!p) return -ESRCH;
+		__atomic_store_n(&cad_pid, (pid_t)p->tgid, __ATOMIC_RELAXED);
+		proc_put(p);
+		return 0;
+	}
+	}
+}
+
 /* kernel.keys.*: Linux security/keys/sysctl.c, proc_dointvec_minmax: quotas from 1, root only */
 static ssize_t sysctl_write_keys(int k, const void *buf, size_t len)
 {
@@ -1957,10 +1990,8 @@ static ssize_t next_id_write(int type, const void *buf, size_t len)
 	return r ? r : (ssize_t)len;
 }
 
-/* /proc/sysrq-trigger, as Linux's (root, whatever kernel.sysrq says): 'c'
- * crashes the kernel on purpose ("sysrq triggered crash"), which is how a
- * crash path (netconsole, pstore, panic=N) is tried on a running machine.
- * The other keys are not kept: said and ignored, as Linux does with unknown ones. */
+/* /proc/sysrq-trigger, as Linux's: root, whatever kernel.sysrq says; the
+ * keys are kernel/sysrq.c's, the same the keyboard's Alt+SysRq reaches. */
 static ssize_t sysrq_write(const void *buf, size_t len)
 {
 	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
@@ -1968,11 +1999,7 @@ static ssize_t sysrq_write(const void *buf, size_t len)
 	if (len == 0) return 0;
 	if (copy_fop_from_user(&k, buf, 1) != 0) return -EFAULT;
 	if (k == '\n') return (ssize_t)len;   /* echo's newline, written apart: no key */
-	if (k == 'c') {
-		kprintf(KERN_ERR "sysrq: Trigger a crash\n");
-		kpanic("sysrq triggered crash");
-	}
-	kprintf(KERN_INFO "sysrq: key '%c' is not handled here (only c)\n", k);
+	sysrq_handle(k, 0);
 	return (ssize_t)len;
 }
 
@@ -2068,6 +2095,13 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 	if (pr->type == PROC_F_SYS_LEAK_SCAN) return sysctl_write_root_int(buf, len, 86400, &vm_leak_scan);
 	if (pr->type == PROC_F_SYS_LEASE_BREAK) return sysctl_write_root_int(buf, len, 86400, &vfs_lease_break_time);
 	if (pr->type == PROC_F_SYS_NR_OPEN) return sysctl_write_root_int(buf, len, 0x7FFFFFF8, &fs_nr_open);
+	if (pr->type >= PROC_F_SYS_KINT_FIRST && pr->type <= PROC_F_SYS_KINT_FIRST + 2) {
+		int v = 0;
+		ssize_t r = sysctl_write_root_int(buf, len, 0x7fffffff, &v);
+		if (r < 0) return r;
+		int e = kint_sysctl_set(pr->type - PROC_F_SYS_KINT_FIRST, v);
+		return e ? e : r;
+	}
 	if (pr->type >= PROC_F_SYS_MQ_FIRST && pr->type <= PROC_F_SYS_MQ_FIRST + 4) {
 		const mq_sysctl_t *m = &mq_sysctl[pr->type - PROC_F_SYS_MQ_FIRST];
 		int v = *m->v;
@@ -4447,7 +4481,10 @@ static procfs_sysfile_t sys_kernel_files[] = {
 	{ "ranix_deadline", PROC_F_SYS_RANIX_DEADLINE },
 	{ "ranix_netconsole", PROC_F_SYS_RANIX_NETCON },   /* the log as UDP (kernel/net/netconsole.c) */
 	{ "ranix_splash",   PROC_F_SYS_RANIX_SPLASH },   /* the boot screen (kernel/tty/splash.c) */
-	{ "tainted",        PROC_F_SYS_TAINTED },   /* nothing taints this kernel: always 0 */
+	{ "tainted",        PROC_F_SYS_TAINTED },
+	{ "ctrl-alt-del",   PROC_F_SYS_KINT_FIRST },       /* kernel/sysrq.c */
+	{ "sysrq",          PROC_F_SYS_KINT_FIRST + 1 },
+	{ "cad_pid",        PROC_F_SYS_KINT_FIRST + 2 },   /* nothing taints this kernel: always 0 */
 	{ "shmmax",         PROC_F_SYS_IPC_FIRST + 0 },   /* SysV IPC limits, writable as Linux's */
 	{ "shmmni",         PROC_F_SYS_IPC_FIRST + 1 },
 	{ "shmall",         PROC_F_SYS_IPC_FIRST + 2 },
@@ -4537,6 +4574,8 @@ static vfs_inode_t *procfs_sysfile_inode(int type)
 	           (type >= PROC_F_SYS_IPC_FIRST && type <= PROC_F_SYS_IPC_FIRST + 5)))   /* shm{max,mni,all}, msg{max,mnb,mni} */
 		in->mode = S_IFREG | 0644;
 	if (in && type == PROC_F_SYS_DROP_CACHES) in->mode = S_IFREG | 0200;   /* write-only, as Linux */
+	if (in && type >= PROC_F_SYS_KINT_FIRST && type <= PROC_F_SYS_KINT_FIRST + 2)
+		in->mode = S_IFREG | (type == PROC_F_SYS_KINT_FIRST + 2 ? 0600 : 0644);   /* cad_pid root's, as Linux */
 	/* /proc/sys is cached below "sys" (dcache_ok): the cache may drop it and
 	 * the next lookup makes it again */
 	if (in) in->lookup_copy = 1;

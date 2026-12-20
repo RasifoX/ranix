@@ -38,6 +38,7 @@
 #include <kernel/mm/heap.h>
 #include <kernel/fs/devfs.h>
 #include <uapi/rescue.h>
+#include <kernel/sysrq.h>
 #include <kernel/time.h>
 #include <kernel/tick.h>
 #include <kernel/watchdog.h>
@@ -240,6 +241,15 @@ static void schedule_act(int act, unsigned grace_s)
 	}
 	rx_act = act;
 	if (rx_worker) task_wake(rx_worker);
+}
+
+/* The keyboard's Ctrl+Alt+Del and SysRq (kernel/sysrq.c) take the same road:
+ * their EMERG_* are this file's ACT_* */
+_Static_assert(EMERG_SYNC == ACT_SYNC && EMERG_REBOOT == ACT_REBOOT && EMERG_POWEROFF == ACT_POWEROFF,
+               "sysrq.h EMERG_* follow rescue.c ACT_*");
+void emergency_act(int act, unsigned grace_s)
+{
+	schedule_act(act, grace_s);
 }
 
 /* ── commands ──────────────────────────────────────────────────────────────── */

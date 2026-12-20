@@ -543,6 +543,21 @@ void task_signal_pgrp_as(const struct sig_creds *c, pid_t pgrp, int sig)
 	spin_unlock_irq(&sched_lock, f);
 }
 
+/* SysRq e and i (Linux send_sig_all): every user process but the global init,
+ * from the kernel, so no permission applies; kernel threads are left. */
+void task_signal_all_users(int sig)
+{
+	uint64_t f = spin_lock_irq(&sched_lock);
+	process_t *sentinel = proctab[0];
+	for (process_t *t = sentinel->next; t && t != sentinel; t = t->next) {
+		if (t->state == PROC_DEAD || t->state == PROC_ZOMBIE || t->kthread || t->tgid == 1) continue;
+		t->sig_pending |= SIG_BIT(sig);
+		sig_cont_stop_locked(t, sig);
+		sig_wake_locked(t);
+	}
+	spin_unlock_irq(&sched_lock, f);
+}
+
 /* kill(2) to process group pgrp, or with pgrp == 0 to every process except the
  * sender's own and its pid namespace's init. Only tasks the sender's namespace
  * can see count, even for a group that spans namespaces. sig 0 only probes.

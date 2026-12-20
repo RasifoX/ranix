@@ -1096,6 +1096,8 @@ check "c-vtprocess"        "OK"                 "$(timeout 30 /bin/test_vtproces
 check "c-vtactive"         "OK"                 "$(timeout 20 /bin/test_vtactive 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # Ctrl-C, Ctrl-\ and Ctrl-Z on a VT reach its foreground group through ISIG (TIOCSTI and the keyboard), input flushed unless NOFLSH
 check "c-vtintr"          "OK"                 "$(timeout 40 /bin/test_vtintr 5 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+check "c-vtintrcc"        "OK"                 "$(timeout 40 /bin/test_vtintrcc 5 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+check "c-cadkey"          "OK"                 "$(timeout 40 /bin/test_cadkey 2>&1 | tail -1)"
 # a kernel line on the VT in front starts on a line of its own, plain text inside a half-written escape sequence
 check "c-vtkline"         "OK"                 "$(timeout 20 /bin/test_vtkline 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # VT_GETSTATE leaves v_signal, VT_ACTIVATE/VT_WAITACTIVE/KDSKBMODE need this very VT as the controlling terminal, KDSKBMODE flushes input

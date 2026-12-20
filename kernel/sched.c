@@ -49,6 +49,7 @@
 #include <kernel/errno.h>
 #include <kernel/landlock.h>
 #include <kernel/acct.h>
+#include <kernel/sysrq.h>
 
 
 static process_t **proctab;

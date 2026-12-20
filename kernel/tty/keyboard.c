@@ -43,6 +43,8 @@
 #include <kernel/capabilities.h>
 #include <kernel/mm/heap.h>
 #include <kernel/lib/string.h>
+#include <kernel/tty/kbd_model.h>
+#include <kernel/sysrq.h>
 
 #define NR_KEYS         256
 #define MAX_NR_KEYMAPS  256
@@ -101,14 +103,18 @@ static uint8_t default_leds;      /* KDSKBLED's high nibble */
 /* ---- function-key strings ----
  * F1-F12 as this console has always sent them (xterm's), the editing keys as
  * the E0 block sends them, the rest Linux's defaults. */
-static const char *const func_default[] = {
+static const char *const func_default[MAX_NR_FUNC] = {
 	"\033OP", "\033OQ", "\033OR", "\033OS", "\033[15~", "\033[17~", "\033[18~",
 	"\033[19~", "\033[20~", "\033[21~", "\033[23~", "\033[24~", "\033[25~",
 	"\033[26~", "\033[28~", "\033[29~", "\033[31~", "\033[32~", "\033[33~",
 	"\033[34~", "\033[H", "\033[2~", "\033[3~", "\033[F", "\033[5~", "\033[6~",
 	"\033[M", NULL, NULL, "\033[P",
+	/* the desk's chords (keymaps.h KFN_DESK_*), as the desk reads them */
+	[KFN_DESK_CLOSE] = "\033[1;3S", [KFN_DESK_COPY] = "\033[99;6u", [KFN_DESK_PASTE] = "\033[118;6u",
+	[KFN_DESK_PRINT] = "\033[32~", [KFN_DESK_SPRINT] = "\033[32;2~", [KFN_DESK_APRINT] = "\033[32;3~",
+	[KFN_DESK_SINSERT] = "\033[2;2~", [KFN_DESK_LOCK] = "\033[108;9u", [KFN_DESK_HOME] = "\033[57444u",
 };
-#define NFUNC_DEFAULT (int)(sizeof(func_default) / sizeof(func_default[0]))
+#define NFUNC_DEFAULT MAX_NR_FUNC
 static const char *func_table[MAX_NR_FUNC];
 static uint8_t func_owned[MAX_NR_FUNC / 8];   /* kmalloc'd by KDSKBSENT */
 
@@ -116,6 +122,8 @@ struct kbdiacruc { uint32_t diacr, base, result; };
 static struct kbdiacruc accent_table[MAX_DIACR];
 static unsigned accent_n;
 static uint32_t diacr;            /* a dead key waits for its letter; 0 none */
+static int dead_key_next;         /* Compose: the next character is an accent */
+static struct kbd_model kmodel;   /* held keys and modifiers (kbd_model.c) */
 
 /* Linux's ret_diacr: the dead keys' accents, as KT_DEAD numbers them */
 static const uint32_t dead_chars[] = { '`', '\'', '^', '~', '"', ',' };
@@ -123,7 +131,6 @@ static const uint32_t dead_chars[] = { '`', '\'', '^', '~', '"', ',' };
 int vt_kbd_mode(void) { return kbd_mode; }
 int vt_kbd_translating(void) { return kbd_mode == K_XLATE || kbd_mode == K_UNICODE; }
 unsigned vt_kbd_shift_state(void) { return cur_shift; }
-void vt_kbd_set_shift(unsigned shift) { cur_shift = shift; }
 
 /* Without a keyboard driver keeping them (no i8042 on this machine type) */
 static uint8_t lockflags_soft;
@@ -184,6 +191,7 @@ static uint32_t compose(uint32_t ch)
 
 static void put_typed(uint32_t c)
 {
+	if (dead_key_next) { dead_key_next = 0; diacr = c; return; }   /* Linux k_unicode after Compose */
 	if (diacr) c = compose(c);
 	put_char(c);
 }
@@ -225,52 +233,98 @@ static int unicode_letter(uint32_t c)
 	return (c >= 0xC0 && c <= 0x24F && c != 0xD7 && c != 0xF7) || (c >= 0x370 && c <= 0x52F);
 }
 
-void vt_kbd_key(uint8_t keycode, unsigned shift, int caps)
+/* A VT by its distance from the front one, wrapping (Decr/Incr_Console) */
+static void switch_rel(int d)
 {
-	if (!vt_kbd_translating()) return;
-	uint64_t f = spin_lock_irq(&kbd_lock);
-	uint16_t *map = key_maps[shift & 0xff];
-	if (!map) { spin_unlock_irq(&kbd_lock, f); return; }
-	uint16_t ks = map[keycode];
-	uint16_t *other = key_maps[(shift ^ (1u << KG_SHIFT)) & 0xff];
-	uint16_t shifted = other ? other[keycode] : U(K_HOLE);
-	spin_unlock_irq(&kbd_lock, f);
+	int n = fb_tty_active() + d;
+	if (n < 1) n = FB_TTY_VTS;
+	if (n > FB_TTY_VTS) n = 1;
+	vt_switch(n);
+}
 
+static void lock_toggle(uint8_t bit, int repeat)
+{
+	if (!repeat) input_kbd_set_lockflags(input_kbd_lockflags() ^ bit);
+}
+
+/* Linux k_spec's fn_handler, those that mean something on this console */
+static void spec_key(int val, int repeat)
+{
+	switch (val) {
+	case 1:                                    /* Enter: '\n', as this console always sent it */
+		if (diacr) { put_char(diacr); diacr = 0; }
+		tty_input_char('\n');
+		break;
+	case KVAL(K_CAPS):      lock_toggle(4, repeat); break;
+	case KVAL(K_CAPSON):    if (!repeat) input_kbd_set_lockflags(input_kbd_lockflags() | 4); break;
+	case KVAL(K_NUM):
+	case KVAL(K_BARENUMLOCK): lock_toggle(2, repeat); break;
+	case KVAL(K_HOLD):      lock_toggle(1, repeat); break;   /* the light; output is not held */
+	case KVAL(K_BOOT):      ctrl_alt_del(); break;            /* every press, as Linux fn_boot_it */
+	case KVAL(K_COMPOSE):   dead_key_next = 1; break;
+	case KVAL(K_DECRCONSOLE): switch_rel(-1); break;
+	case KVAL(K_INCRCONSOLE): switch_rel(1); break;
+	/* Show_Registers/Memory/State, Break, Scroll (no scrollback here),
+	 * Last_Console, SAK, Spawn_Console: not kept */
+	default: break;
+	}
+}
+
+static void cur_key(int val)
+{
+	static const char cur[] = "BDCA";            /* down, left, right, up */
+	char seq[4] = { '\033', '[', cur[val & 3], 0 };
+	tty_input_str(seq);
+}
+
+/* Linux k_pad: with NumLock off the keypad is the editing block */
+static void pad_key(int val)
+{
+	static const char pad_chars[] = "0123456789+-*/\n,.?()#";
+	if (!(input_kbd_lockflags() & 2)) {
+		switch (val) {
+		case 0: vt_kbd_func(21); return;            /* Insert */
+		case 1: vt_kbd_func(23); return;            /* Select (End) */
+		case 2: cur_key(0); return;
+		case 3: vt_kbd_func(25); return;            /* Next (Page Down) */
+		case 4: cur_key(1); return;
+		case 5: tty_input_str("\033[G"); return;
+		case 6: cur_key(2); return;
+		case 7: vt_kbd_func(20); return;            /* Find (Home) */
+		case 8: cur_key(3); return;
+		case 9: vt_kbd_func(24); return;            /* Prior (Page Up) */
+		case 15: case 16: vt_kbd_func(22); return;  /* Remove (Delete) */
+		}
+	}
+	if (val < (int)sizeof(pad_chars) - 1) tty_input_char(pad_chars[val]);
+}
+
+/* What a key's map entry does on this console (Linux's k_handler[]) */
+static void kbd_sym(const struct kbd_action *a)
+{
+	uint16_t ks = a->ks, shifted = a->ks_shift;
 	if (ks < 0xf000) {                                /* a Unicode character */
-		if (caps && (shifted < 0xf000 ? unicode_letter(shifted) && unicode_letter(ks)
-		                              : KTYP(U(shifted)) == KT_LETTER))
-			ks = shifted;
-		if (ks < 0xf000) { put_typed(ks); return; }
-		put_typed(KVAL(U(ks)));
+		int caps = input_kbd_lockflags() & 4;
+		/* CapsLock on a Unicode letter whose shifted entry is a letter too */
+		if (caps && shifted < 0xf000 && unicode_letter(shifted) && unicode_letter(ks)) ks = shifted;
+		put_typed(ks);
 		return;
 	}
 	int type = KTYP(U(ks)), val = KVAL(U(ks));
-	if (type == KT_LETTER) {
-		type = KT_LATIN;
-		if (caps && other) {
-			if (shifted < 0xf000) { put_typed(shifted); return; }
-			val = KVAL(U(shifted));
-		}
-	}
 	switch (type) {
 	case KT_LATIN:
+	case KT_LETTER:                                   /* CapsLock: kbd_model chose the entry */
 		put_typed((uint32_t)val);
 		break;
 	case KT_FN:
 		vt_kbd_func(val);
 		break;
 	case KT_SPEC:
-		/* Enter: the console has always delivered '\n' (no ICRNL step here) */
-		if (val == KVAL(K_ENTER)) {
-			if (diacr) { put_char(diacr); diacr = 0; }
-			tty_input_char('\n');
-		}
+		spec_key(val, a->repeat);
 		break;
-	case KT_PAD: {
-		static const char pad_chars[] = "0123456789+-*/\n,.?()#";
-		if (val < (int)sizeof(pad_chars) - 1) tty_input_char(pad_chars[val]);
+	case KT_PAD:
+		pad_key(val);
 		break;
-	}
 	case KT_DEAD:
 		if (val < (int)(sizeof(dead_chars) / sizeof(dead_chars[0])))
 			diacr = diacr ? compose(dead_chars[val]) : dead_chars[val];
@@ -278,12 +332,9 @@ void vt_kbd_key(uint8_t keycode, unsigned shift, int caps)
 	case KT_DEAD2:
 		diacr = diacr ? compose((uint32_t)val) : (uint32_t)val;
 		break;
-	case KT_CUR: {
-		static const char cur[] = "BDCA";
-		char s[4] = { '\033', '[', cur[val & 3], 0 };
-		tty_input_str(s);
+	case KT_CUR:
+		cur_key(val);
 		break;
-	}
 	case KT_META:
 		if (meta_mode == K_ESCPREFIX) { tty_input_char('\033'); tty_input_char((char)val); }
 		else tty_input_char((char)(val | 0x80));
@@ -292,11 +343,33 @@ void vt_kbd_key(uint8_t keycode, unsigned shift, int caps)
 		/* Alt+F1..F6: that VT in front (not over a program's graphics) */
 		vt_switch(val + 1);
 		break;
-	/* KT_SHIFT, KT_LOCK, KT_SLOCK: the driver keeps the modifiers.
-	 * KT_ASCII, KT_BRL: not done. */
+	/* KT_ASCII, KT_BRL: not done. */
 	default:
 		break;
 	}
+}
+
+/* One key went down (again, when held: the keyboard's or the host's repeat)
+ * or up, by keycode, from any keyboard. The keymap decides what it does;
+ * kbd_model keeps the modifiers. In K_RAW, K_MEDIUMRAW and K_OFF the
+ * modifiers are still followed (so a game giving the keyboard back leaves
+ * them right) but nothing is typed; Alt+SysRq works in every mode, as on
+ * Linux, where it sits before the console. */
+void vt_kbd_event(uint16_t keycode, int down)
+{
+	struct kbd_action a;
+	uint64_t f = spin_lock_irq(&kbd_lock);
+	kbd_model_key(&kmodel, key_maps, (input_kbd_lockflags() & 4) != 0, keycode, down, &a);
+	cur_shift = kmodel.shift_state;
+	spin_unlock_irq(&kbd_lock, f);
+	if (a.kind == KBD_SYSRQ) {
+		uint16_t c = a.ks >= 0xf000 ? KVAL(U(a.ks)) : a.ks;
+		if (c && c < 0x80) sysrq_handle((int)c, 1);
+		return;
+	}
+	if (!vt_kbd_translating()) return;
+	if (a.kind == KBD_TAP && keymaps_tap_func[keycode]) vt_kbd_func(keymaps_tap_func[keycode]);
+	if (a.kind == KBD_SYM) kbd_sym(&a);
 }
 
 /* ---- ioctls ---- */

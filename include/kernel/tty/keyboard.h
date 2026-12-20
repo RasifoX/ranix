@@ -23,9 +23,9 @@ int  vt_kbd_mode(void);
 int  vt_kbd_translating(void);                 /* K_XLATE or K_UNICODE */
 void vt_kbd_rawbyte(uint8_t sc);               /* K_RAW: one byte from the keyboard */
 void vt_kbd_keycode(uint16_t code, int down);  /* K_MEDIUMRAW: a key went down or up */
-/* A pressed key through the keymaps (K_XLATE/K_UNICODE only): shift is the
- * KG_* bit mask, caps the CapsLock state. */
-void vt_kbd_key(uint8_t keycode, unsigned shift, int caps);
+/* A key down (or repeated) or up, by keycode, from any keyboard: the keymaps
+ * and the modifier state (kbd_model.c) decide what it does */
+void vt_kbd_event(uint16_t keycode, int down);
 void vt_kbd_func(int fn);                      /* a function key's string, as KDGKBSENT has it */
 
 /* The built-in tables: KEYMAP_US or KEYMAP_TR (kernel/input.h), /sys/kernel/keymap */
@@ -41,6 +41,5 @@ unsigned vt_kbd_shift_state(void);
  * LED_CAP 4). The keyboard driver keeps them and lights the LEDs. */
 uint8_t input_kbd_lockflags(void);
 void    input_kbd_set_lockflags(uint8_t f);
-void    vt_kbd_set_shift(unsigned shift);  /* the driver's KG_* modifiers, for TIOCL_GETSHIFTSTATE */
 
 #endif
