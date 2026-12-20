@@ -704,6 +704,7 @@ static void fork_vm_carry(vm_space_t *child, const vm_space_t *parent)
 	child->pt_charged = parent->pt_charged;
 	child->start_brk = parent->start_brk;
 	child->membarrier_reg = parent->membarrier_reg;
+	child->dumpable_x = parent->dumpable_x;
 }
 
 /* The clone flags a caller may not use: 0, or the error. Checked in do_fork,
@@ -959,7 +960,6 @@ void copy_creds(process_t *child, const process_t *parent)
 	landlock_get(child->landlock);
 	arch_task_fork(child, parent);                /* x86_64: the ioperm bitmap, shared */
 	child->mdwe         = parent->mdwe;           /* irreversible */
-	child->dumpable     = parent->dumpable;
 	child->rlim_set     = parent->rlim_set;
 	memcpy(child->rlim_cur, parent->rlim_cur, sizeof child->rlim_cur);
 	child->xcpu_sent    = 0;   /* its own CPU time starts at 0 */

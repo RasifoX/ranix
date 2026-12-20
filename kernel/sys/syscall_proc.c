@@ -2776,13 +2776,15 @@ static void exec_switch_vm(process_t *p, vm_space_t *new_vm, const elf_info_t *e
 	futex_exec(p);   /* locks it holds in the memory it leaves */
 	rseq_exec(p);    /* and its rseq area */
 	keys_exec(p);    /* the thread and process keyrings stay behind; the session one goes on */
+	/* Linux begin_new_exec + commit_creds: an image that changed the ids, or
+	 * runs with euid != ruid (or egid != rgid), gets suid_dumpable. Set on the
+	 * new space before the task runs in it. */
+	int d = (secure_exec || p->euid != p->uid || p->egid != p->gid) ? suid_dumpable : 1;
+	new_vm->dumpable_x = (uint8_t)(d ^ 1);
 	p->vm        = new_vm;
 	p->vm->brk   = ei->load_end;
 	p->vm->start_brk = ei->load_end;
 	p->vm->mmap_next = en->mmap_base;
-	/* Linux begin_new_exec + commit_creds: an image that changed the ids, or
-	 * runs with euid != ruid (or egid != rgid), gets suid_dumpable */
-	p->dumpable  = (secure_exec || p->euid != p->uid || p->egid != p->gid) ? suid_dumpable : 1;
 	/* a setuid or setgid image keeps no parent-death signal, and its children
 	 * see a new exec generation: their clone-chosen exit signal turns back
 	 * into SIGCHLD (Linux begin_new_exec, do_notify_parent) */

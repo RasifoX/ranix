@@ -751,6 +751,22 @@ void task_affinity_read(process_t *p, task_cpus_t *out)
 	spin_unlock_irq(&sched_lock, f);
 }
 
+/* dumpable lives in the address space (Linux mm->flags): see proc.h */
+int task_dumpable(process_t *t)
+{
+	uint64_t f = spin_lock_irq(&sched_lock);
+	int d = t->vm ? t->vm->dumpable_x ^ 1 : 1;
+	spin_unlock_irq(&sched_lock, f);
+	return d;
+}
+
+void task_set_dumpable(process_t *p, int d)
+{
+	uint64_t f = spin_lock_irq(&sched_lock);
+	if (p->vm) p->vm->dumpable_x = (uint8_t)(d ^ 1);
+	spin_unlock_irq(&sched_lock, f);
+}
+
 /* pop the first queued task allowed on self_id (work-stealing respects
  * sched_setaffinity: a pinned task must not be dragged onto a forbidden CPU) */
 static process_t *cpu_rq_steal(cpu_context_t *cpu, int self_id)

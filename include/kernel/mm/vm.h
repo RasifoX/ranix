@@ -77,6 +77,9 @@ typedef struct {
 	/* a user page was mapped at another cache colour than its own (pmm.h): the
 	 * arch then keeps the space coherent the slow way at fork and exit */
 	uint8_t    colour_mixed;
+	/* PR_SET_DUMPABLE of every task in the space (Linux mm->flags), XOR 1 so a
+	 * new space is dumpable (1); kept by fork, set by exec and id changes */
+	uint8_t    dumpable_x;
 } vm_space_t;
 
 /* a user page or swap slot leaves vs's tables (kernel/mm/swap.c): anon_page_put or

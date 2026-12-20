@@ -173,7 +173,7 @@ static int core_expand(process_t *proc, int sig, char *out, size_t size)
 		case 'u': n = core_put_num(out, n, size, (uint64_t)proc->uid); break;
 		case 'g': n = core_put_num(out, n, size, (uint64_t)proc->gid); break;
 		case 's': n = core_put_num(out, n, size, (uint64_t)sig); break;
-		case 'd': n = core_put_num(out, n, size, (uint64_t)proc->dumpable); break;
+		case 'd': n = core_put_num(out, n, size, (uint64_t)task_dumpable(proc)); break;
 		case 't': { int64_t sec, ns; clock_real_now(&sec, &ns); n = core_put_num(out, n, size, (uint64_t)(sec > 0 ? sec : 0)); break; }
 		case 'h': n = core_put_str(out, n, size, proc->uts_ns ? proc->uts_ns->nodename : "ranix", 1); break;
 		case 'e': n = core_put_str(out, n, size, proc->name, 1); break;
@@ -384,8 +384,9 @@ int coredump(process_t *proc, int sig, arch_context_t *tf)
 	 * identity read) leaves no core. Dumpable 2 (suid_dumpable 2) dumps as root,
 	 * only to an absolute core_pattern, a new file of root's that no link can
 	 * redirect (Linux do_coredump's suid-safe dump). */
-	if (proc->dumpable == 0) return 0;
-	int as_root = proc->dumpable == 2;
+	int dumpable = task_dumpable(proc);
+	if (dumpable == 0) return 0;
+	int as_root = dumpable == 2;
 	if (as_root && core_pattern[0] != '/') return 0;
 
 	char path[256];

@@ -2734,7 +2734,7 @@ static void procfs_owner(vfs_inode_t *in, int pid)
 	process_t *t = pid ? proc_get((pid_t)pid) : task_current();
 	if (!t) return;
 	in->uid = t->euid; in->gid = t->egid;
-	if (in->mode != (S_IFDIR | 0555) && t->dumpable != 1) { in->uid = 0; in->gid = 0; }
+	if (in->mode != (S_IFDIR | 0555) && task_dumpable(t) != 1) { in->uid = 0; in->gid = 0; }
 	if (pid) proc_put(t);
 }
 

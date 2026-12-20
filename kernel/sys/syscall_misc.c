@@ -2372,10 +2372,10 @@ static long sys_prctl(int option, uint64_t arg2, uint64_t arg3, uint64_t arg4, u
 	}
 	case PR_SET_DUMPABLE:
 		if (arg2 > 1) return -EINVAL;
-		p->dumpable = (int)arg2;
+		task_set_dumpable(p, (int)arg2);   /* the whole address space's, as Linux */
 		return 0;
 	case PR_GET_DUMPABLE:
-		return p->dumpable;
+		return task_dumpable(p);
 	case PR_SET_SECCOMP:
 		if (arg2 == 1) return seccomp_set_strict(p);
 		if (arg2 == 2) return seccomp_install(p, arg3, 0);  /* FILTER, arg3=sock_fprog */

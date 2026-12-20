@@ -254,7 +254,6 @@ typedef struct process {
 	gid_t           sgid;  /* saved set-gid */
 	gid_t           groups[32]; /* supplementary groups */
 	int             ngroups;
-	int             dumpable;  /* 1 dumpable (default), 0 not, 2 "as root" (suid_dumpable 2) */
 	int             no_new_privs; /* prctl(PR_SET_NO_NEW_PRIVS): sticky, inherited */
 	struct ll_layer *landlock;    /* Landlock domain, newest layer first; shared with fork's children */
 	struct key      *keys_thread;   /* keyrings (kernel/keys.c), each held: the thread's own, */
@@ -732,6 +731,12 @@ extern char core_pattern[128];
 /* fs.suid_dumpable: what dumpable becomes when a task changes its ids or execs
  * with euid != ruid (0, 1, or 2 = dump as root, to an absolute core_pattern) */
 extern int  suid_dumpable;
+/* Dumpable (1 default, 0 not, 2 "as root") belongs to the address space, as
+ * Linux's mm->flags: every thread sharing it reads and changes the same value.
+ * task_dumpable: t's, read under sched_lock (1 for a task with no space left,
+ * as Linux); task_set_dumpable: of the space p runs in. */
+int  task_dumpable(process_t *t);
+void task_set_dumpable(process_t *p, int d);
 int  coredump(process_t *p, int sig, arch_context_t *ctx);   /* 1: a core was written */
 
 /* kernel.pid_max: new pids stay below it; root sets it from 301 to

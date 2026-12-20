@@ -1229,6 +1229,7 @@ check "c-sigbus"           "OK"                 "$(timeout 30 /bin/test_sigbus /
 check "c-futexkey"         "OK"                 "$(timeout 30 /bin/test_futexkey 2>&1 | tail -1)"
 check "c-futexrq"          "OK"                 "$(timeout 30 /bin/test_futexrq 2>&1 | tail -1)"
 check "c-prctlargs"        "OK"                 "$(timeout 30 /bin/test_prctlargs 2>&1 | tail -1)"
+check "c-dumpablegroup"    "OK"                 "$(timeout 30 /bin/test_dumpablegroup 2>&1 | tail -1)"
 check "c-capset"           "OK"                 "$(timeout 30 /bin/test_capset 2>&1 | tail -1)"
 check "c-mqsysctl"         "OK"                 "$(timeout 30 /bin/test_mqsysctl root 2>&1 | tail -1)"
 check "c-mqnotify"         "OK"                 "$(timeout 30 /bin/test_mqnotify 2>&1 | tail -1)"
