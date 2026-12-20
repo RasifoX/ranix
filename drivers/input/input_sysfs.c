@@ -369,7 +369,7 @@ static ssize_t file_read(vfs_file_t *f, void *buf, size_t len)
 	else if (f->pos < n) {
 		size_t c = (size_t)(n - f->pos);
 		if (c > len) c = len;
-		if (copy_fop_to_user(buf, tmp + f->pos, c) != 0) r = -EFAULT;
+		if (fop_copy_to(buf, tmp + f->pos, c) != 0) r = -EFAULT;
 		else { f->pos += (off_t)c; r = (ssize_t)c; }
 	}
 	kfree(tmp);
@@ -384,7 +384,7 @@ static ssize_t file_write(vfs_file_t *f, const void *buf, size_t len)
 	if (k != F_UEVENT && k != F_EUEVENT && k != F_JUEVENT && k != F_MUEVENT) return -EACCES;
 	char text[256], path[80];
 	if (len >= sizeof text) return -EINVAL;
-	if (copy_fop_from_user(text, buf, len) != 0) return -EFAULT;
+	if (fop_copy_from(text, buf, len) != 0) return -EFAULT;
 	char *env = kmalloc(1536);
 	if (!env) return -ENOMEM;
 	long r;

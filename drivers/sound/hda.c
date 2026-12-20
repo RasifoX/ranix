@@ -447,7 +447,7 @@ static ssize_t hda_write(vfs_file_t *f, const void *buf, size_t len)
 			task_sleep_until(kernel_ticks + 1);
 			continue;
 		}
-		if (copy_fop_from_user(ring + wpos, u + done, n) != 0) return done ? (ssize_t)done : -14;
+		if (fop_copy_from(ring + wpos, u + done, n) != 0) return done ? (ssize_t)done : -14;
 		__sync_synchronize();
 		fl = spin_lock_irq(&lock);
 		wpos = (wpos + n) % RING;

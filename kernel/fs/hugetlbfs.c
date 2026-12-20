@@ -146,13 +146,13 @@ static ssize_t hugetlbfs_read(vfs_file_t *f, void *buf, size_t len)
 		uint64_t n = HUGE_2M_SIZE - boff;
 		if (n > len - done) n = len - done;
 		if (hf->blocks[blk]) {
-			if (copy_fop_to_user((uint8_t *)buf + done, (void *)(PHYS_TO_VIRT(hf->blocks[blk]) + boff), (size_t)n) != 0) break;
+			if (fop_copy_to((uint8_t *)buf + done, (void *)(PHYS_TO_VIRT(hf->blocks[blk]) + boff), (size_t)n) != 0) break;
 		} else {   /* a hole reads zeros and stays a hole */
 			static const uint8_t zeros[512];
 			uint64_t z = 0;
 			for (; z < n; z += sizeof(zeros)) {
 				size_t k = n - z < sizeof(zeros) ? (size_t)(n - z) : sizeof(zeros);
-				if (copy_fop_to_user((uint8_t *)buf + done + z, zeros, k) != 0) break;
+				if (fop_copy_to((uint8_t *)buf + done + z, zeros, k) != 0) break;
 			}
 			if (z < n) break;
 		}
@@ -178,7 +178,7 @@ static ssize_t hugetlbfs_write(vfs_file_t *f, const void *buf, size_t len)
 		if (n > len - done) n = len - done;
 		uint64_t pa = file_block(hf, blk);
 		if (!pa) { if (!done) return -ENOSPC; break; }
-		if (copy_fop_from_user((void *)(PHYS_TO_VIRT(pa) + boff), (const uint8_t *)buf + done, (size_t)n) != 0) break;
+		if (fop_copy_from((void *)(PHYS_TO_VIRT(pa) + boff), (const uint8_t *)buf + done, (size_t)n) != 0) break;
 		pos += n; done += n;
 	}
 	f->pos += (off_t)done;

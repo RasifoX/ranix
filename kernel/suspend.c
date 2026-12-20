@@ -324,7 +324,7 @@ static ssize_t pfile_read(vfs_file_t *f, void *buf, size_t len)
 	if (f->pos >= n) return 0;
 	size_t c = (size_t)(n - f->pos);
 	if (c > len) c = len;
-	if (copy_fop_to_user(buf, t + f->pos, c) != 0) return -EFAULT;
+	if (fop_copy_to(buf, t + f->pos, c) != 0) return -EFAULT;
 	f->pos += (off_t)c;
 	return (ssize_t)c;
 }
@@ -336,7 +336,7 @@ static ssize_t pfile_write(vfs_file_t *f, const void *buf, size_t len)
 	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
 	char k[32];
 	size_t n = len < sizeof(k) ? len : sizeof(k);
-	if (copy_fop_from_user(k, buf, n) != 0) return -EFAULT;
+	if (fop_copy_from(k, buf, n) != 0) return -EFAULT;
 	if (id == N_MEMSLEEP) {
 		int m = sleep_parse_mem_sleep(k, n);
 		if (m < 0 || (m == SLEEP_DEEP && !arch_sleep_deep_ok())) return -EINVAL;

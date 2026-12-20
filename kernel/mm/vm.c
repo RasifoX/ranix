@@ -318,7 +318,7 @@ static uint64_t file_read_page(vfs_file_t *f, uint64_t off, uint64_t uva, int *i
 	memset(va, 0, PAGE_SIZE);
 	vfs_file_t tmp = *f;      /* its own position, as mmap_file_copy reads */
 	tmp.pos = (off_t)off;
-	if (f->inode->fops->read(&tmp, va, PAGE_SIZE) < 0) {
+	if (vfs_kread(&tmp, va, PAGE_SIZE) < 0) {
 		pmm_free(pg);
 		*ioerr = 1;
 		return 0;

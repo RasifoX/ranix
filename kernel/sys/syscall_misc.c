@@ -1498,11 +1498,11 @@ static long sys_splice(int fd_in, off_t *off_in, int fd_out, off_t *off_out,
 		size_t chunk = len - done;
 		if (chunk > 4096) chunk = 4096;
 		if (off_in) vfs_seek(fd_in, oin, 0);
-		long r = vfs_read(fd_in, buf, chunk);
+		long r = vfs_kread_fd(fd_in, buf, chunk);
 		if (r <= 0) { if (done == 0) return r; break; }
 		oin += r;
 		if (off_out) vfs_seek(fd_out, oout, 0);
-		long w = vfs_write(fd_out, buf, (size_t)r);
+		long w = vfs_kwrite_fd(fd_out, buf, (size_t)r);
 		if (w < 0) { if (done == 0) return w; break; }
 		oout += w;
 		done += (size_t)w;
@@ -1539,7 +1539,11 @@ static long sys_tee(int fd_in, int fd_out, size_t len, unsigned int flags)
         if (len > 65536) len = 65536;
         uint8_t *k = kmalloc(len ? len : 1);
         r = k ? pipe_peek(fi, k, len, flags & SPLICE_F_NONBLOCK) : -ENOMEM;
-        if (r > 0) r = pipe_end_io(fo, k, (size_t)r, 1, flags);   /* kernel memory, as splice */
+        if (r > 0) {
+            int kb = fop_kbuf_enter();   /* kernel memory, as splice */
+            r = pipe_end_io(fo, k, (size_t)r, 1, flags);
+            fop_kbuf_leave(kb);
+        }
         kfree(k);
     }
     if (fi) fput(fi);
@@ -1725,9 +1729,11 @@ static long sys_copy_file_range(int fd_in, off_t *off_in, int fd_out, off_t *off
 		if (task_has_actionable_signal()) { if (done == 0) return -EINTR; break; }
 		cond_resched();
 		size_t chunk = len - done; if (chunk > 4096) chunk = 4096;
+		int kb = fop_kbuf_enter();   /* buf is the kernel's */
 		long r = off_in ? vfs_pread(fd_in, buf, chunk, in_off) : vfs_read(fd_in, buf, chunk);
+		long w = r <= 0 ? 0 : off_out ? vfs_pwrite(fd_out, buf, (size_t)r, out_off) : vfs_write(fd_out, buf, (size_t)r);
+		fop_kbuf_leave(kb);
 		if (r <= 0) { if (done == 0 && r < 0) return r; break; }
-		long w = off_out ? vfs_pwrite(fd_out, buf, (size_t)r, out_off) : vfs_write(fd_out, buf, (size_t)r);
 		if (w < 0) {
 			if (!off_in) vfs_seek(fd_in, in_off, SEEK_SET);   /* give back what was read */
 			if (done == 0) return w;

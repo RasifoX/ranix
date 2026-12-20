@@ -1100,7 +1100,7 @@ static ssize_t fat_data_wr(fat_node_t *n, uint64_t pos, const void *src, size_t 
 			if (k > len - done) k = (uint32_t)(len - done);
 			if (k < 512 && fat_rd_sec(fs, base + s, sec) != 0) { err = -EIO; goto out; }   /* a partial sector keeps the rest */
 			if (!src) memset(sec + soff, 0, k);
-			else if (user) { if (copy_fop_from_user(sec + soff, (const uint8_t *)src + done, k) != 0) { err = -EFAULT; goto out; } }
+			else if (user) { if (fop_copy_from(sec + soff, (const uint8_t *)src + done, k) != 0) { err = -EFAULT; goto out; } }
 			else memcpy(sec + soff, (const uint8_t *)src + done, k);
 			err = fat_wr_sec(fs, base + s, sec);
 			if (err) goto out;
@@ -1153,7 +1153,7 @@ static ssize_t fat_write(vfs_file_t *f, const void *buf, size_t len)
 	ssize_t r = 0;
 	while (done < len) {
 		size_t k = len - done < chunk ? len - done : chunk;
-		if (copy_fop_from_user(kb, (const uint8_t *)buf + done, k) != 0) { r = -EFAULT; break; }
+		if (fop_copy_from(kb, (const uint8_t *)buf + done, k) != 0) { r = -EFAULT; break; }
 		mutex_lock(&fs->lock);
 		r = fat_write_locked(n, (uint64_t)f->pos, kb, k, 0);
 		mutex_unlock(&fs->lock);
@@ -1216,7 +1216,7 @@ static ssize_t fat_read(vfs_file_t *f, void *buf, size_t len)
 		size_t got = fat_read_locked(pv, (uint64_t)f->pos, kb, k);
 		mutex_unlock(&fs->lock);
 		if (!got) break;
-		if (copy_fop_to_user((uint8_t *)buf + done, kb, got) != 0) break;
+		if (fop_copy_to((uint8_t *)buf + done, kb, got) != 0) break;
 		f->pos += (off_t)got;
 		done += got;
 		if (got < k) break;

@@ -275,7 +275,7 @@ ssize_t pagefile_read(vfs_file_t *f, void *buf, size_t len)
 		if (n > len - done) n = len - done;
 		if (n > size - pos) n = (size_t)(size - pos);
 		const uint8_t *src = pa ? (uint8_t *)PHYS_TO_VIRT(pa) + off : zeroes;
-		long rc = copy_fop_to_user((uint8_t *)buf + done, src, n);
+		long rc = fop_copy_to((uint8_t *)buf + done, src, n);
 		if (pa) pmm_free((void *)pa);
 		if (rc != 0) {
 			if (!done) return -EFAULT;
@@ -311,7 +311,7 @@ ssize_t pagefile_write(vfs_file_t *f, const void *buf, size_t len)
 		uint32_t off = (uint32_t)(pos & (PAGE_SIZE - 1));
 		size_t n = PAGE_SIZE - off;
 		if (n > len - done) n = len - done;
-		if (copy_fop_from_user((uint8_t *)PHYS_TO_VIRT(pa) + off, (const uint8_t *)buf + done, n) != 0) {
+		if (fop_copy_from((uint8_t *)PHYS_TO_VIRT(pa) + off, (const uint8_t *)buf + done, n) != 0) {
 			err = -14;
 			break;
 		}

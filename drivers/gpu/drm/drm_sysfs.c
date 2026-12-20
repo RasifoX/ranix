@@ -308,7 +308,7 @@ static ssize_t acpi_read(vfs_file_t *f, void *buf, size_t len)
 		if (pos < base + ln[i]) {
 			size_t c = (size_t)(base + ln[i] - pos);
 			if (c > len) c = len;
-			if (copy_fop_to_user(buf, (const void *)(PHYS_TO_VIRT(pa[i]) + (pos - base)), c) != 0) return -EFAULT_;
+			if (fop_copy_to(buf, (const void *)(PHYS_TO_VIRT(pa[i]) + (pos - base)), c) != 0) return -EFAULT_;
 			f->pos += (off_t)c;
 			return (ssize_t)c;
 		}
@@ -329,7 +329,7 @@ static ssize_t file_read(vfs_file_t *f, void *buf, size_t len)
 	if (f->pos >= n) return 0;
 	size_t c = (size_t)(n - f->pos);
 	if (c > len) c = len;
-	if (copy_fop_to_user(buf, tmp + f->pos, c) != 0) return -EFAULT_;
+	if (fop_copy_to(buf, tmp + f->pos, c) != 0) return -EFAULT_;
 	f->pos += (off_t)c;
 	return (ssize_t)c;
 }
@@ -341,7 +341,7 @@ static ssize_t file_write(vfs_file_t *f, const void *buf, size_t len)
 	if (node == F_UEV0 || node == F_UEV1) {   /* udevadm trigger: the node's event again */
 		char text[512], env[128];
 		if (len >= sizeof(text)) return -EINVAL_;
-		if (copy_fop_from_user(text, buf, len) != 0) return -EFAULT_;
+		if (fop_copy_from(text, buf, len) != 0) return -EFAULT_;
 		int n = gen(node, env);
 		char path[256];
 		if (home(node == F_UEV0 ? N_NODE0 : N_NODE1, path, sizeof path) < 0) return -ENODEV_;
@@ -352,14 +352,14 @@ static ssize_t file_write(vfs_file_t *f, const void *buf, size_t len)
 	if (node == F_GT) {
 		char cmd[16];
 		size_t n = len < sizeof(cmd) ? len : sizeof(cmd);
-		if (copy_fop_from_user(cmd, buf, n) != 0) return -EFAULT_;
+		if (fop_copy_from(cmd, buf, n) != 0) return -EFAULT_;
 		if (mutex_lock_killable(&drm_lock)) return -EINTR_;
 		int r = ranix_gt_command(cmd, n);
 		mutex_unlock(&drm_lock);
 		return r < 0 ? r : (ssize_t)len;
 	}
 	char c;
-	if (!len || copy_fop_from_user(&c, buf, 1) != 0) return -EFAULT_;
+	if (!len || fop_copy_from(&c, buf, 1) != 0) return -EFAULT_;
 	if (c != '0' && c != '1' && c != 't') return -EINVAL_;
 	if (mutex_lock_killable(&drm_lock)) return -EINTR_;
 	int r = c == 't' ? drm_kms_selftest() : drm_kms_hwflip(c == '1');

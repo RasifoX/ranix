@@ -745,7 +745,7 @@ static ssize_t ldisc_from_user(pty_t *p, ssize_t (*ldisc)(pty_t *, const void *,
 	size_t n = len < PTY_BOUNCE ? len : PTY_BOUNCE;
 	uint8_t *kb = kmalloc(n);
 	if (!kb) return -ENOMEM;
-	ssize_t r = copy_fop_from_user(kb, buf, n) ? -14 : ldisc(p, kb, n);
+	ssize_t r = fop_copy_from(kb, buf, n) ? -14 : ldisc(p, kb, n);
 	kfree(kb);
 	return r;
 }
@@ -753,7 +753,7 @@ static ssize_t ldisc_from_user(pty_t *p, ssize_t (*ldisc)(pty_t *, const void *,
 /* What is taken from the ring before a fault is lost, as for any read that faults. */
 static ssize_t copy_read_out(void *buf, const uint8_t *kb, ssize_t r)
 {
-	if (r > 0 && copy_fop_to_user(buf, kb, (size_t)r) != 0) return -EFAULT;
+	if (r > 0 && fop_copy_to(buf, kb, (size_t)r) != 0) return -EFAULT;
 	return r;
 }
 
@@ -768,7 +768,7 @@ static ssize_t master_read_pkt(vfs_file_t *file, pty_t *p, void *buf, size_t len
 	uint8_t ctrl = p->pkt_ctrl;
 	p->pkt_ctrl = 0;
 	spin_unlock_irq(&p->lock, f);
-	if (ctrl) return copy_fop_to_user(buf, &ctrl, 1) ? -EFAULT : 1;
+	if (ctrl) return fop_copy_to(buf, &ctrl, 1) ? -EFAULT : 1;
 	size_t n = len - 1 < PTY_BOUNCE - 1 ? len - 1 : PTY_BOUNCE - 1;
 	uint8_t *kb = kmalloc(n + 1);
 	if (!kb) return -ENOMEM;
@@ -776,7 +776,7 @@ static ssize_t master_read_pkt(vfs_file_t *file, pty_t *p, void *buf, size_t len
 	ssize_t r = n ? ring_read(p, &p->s2m, &p->s2m_wait, &p->slave_open, kb + 1, n,
 	                          file->flags & O_NONBLOCK) : 0;
 	if (r > 0) {
-		if (copy_fop_to_user(buf, kb, (size_t)r + 1)) r = -EFAULT;
+		if (fop_copy_to(buf, kb, (size_t)r + 1)) r = -EFAULT;
 		else { wake_up(&p->s2m_wait); r += 1; }
 	} else if (r == 0 && n > 0 && !p->slave_open) {
 		r = -EIO;
@@ -986,7 +986,7 @@ static ssize_t slave_write(vfs_file_t *file, const void *buf, size_t len)
 	size_t n = len < PTY_BOUNCE ? len : PTY_BOUNCE;
 	uint8_t *kb = kmalloc(n);
 	if (!kb) return -ENOMEM;
-	ssize_t r = copy_fop_from_user(kb, buf, n) ? -14 :
+	ssize_t r = fop_copy_from(kb, buf, n) ? -14 :
 	            ldisc_output(p, kb, n, file->flags & O_NONBLOCK);
 	kfree(kb);
 	return r;

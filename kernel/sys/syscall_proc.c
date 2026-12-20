@@ -2246,7 +2246,7 @@ static long exec_resolve_shebang(process_t *p, char **kpathp, char **pre, int *p
 		char hdr[SHEBANG_LINE_MAX + 1];
 		int fd = src ? exec_src_fd(p, src) : vfs_open_exec(kpath);   /* the kernel's read, as open_exec: execute-only runs */
 		if (fd < 0) SHEBANG_FAIL(fd < -1 ? fd : -2);
-		long got = vfs_read(fd, hdr, sizeof(hdr) - 1);
+		long got = vfs_kread_fd(fd, hdr, sizeof(hdr) - 1);
 		vfs_close(fd);
 		if (got < 2 || hdr[0] != '#' || hdr[1] != '!') break;   /* not a script */
 		/* a script run from a file: the interpreter reads it as /dev/fd/N, which

@@ -176,7 +176,7 @@ static void init_load_interp(process_t *p, const elf_info_t *ei, uint64_t *jump_
 		if (ibuf) {
 			int ifd = vfs_open(ei->interp, O_RDONLY, 0);
 			if (ifd >= 0) {
-				vfs_read(ifd, ibuf, ist.size);
+				vfs_kread_fd(ifd, ibuf, ist.size);
 				vfs_close(ifd);
 				elf_info_t ii = {0};
 				if (elf_load(p->vm, ibuf, (size_t)ist.size, p->vm->mmap_next, &ii) == 0) {

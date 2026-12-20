@@ -642,7 +642,7 @@ static long mmap_file_copy(const mmap_file_t *m)
 		/* read one page from file at current offset via a temporary file handle */
 		vfs_file_t tmp_f = *f;
 		tmp_f.pos = (off_t)file_off;
-		ssize_t nr = f->inode->fops->read(&tmp_f, pg_virt, PAGE_SIZE);
+		ssize_t nr = vfs_kread(&tmp_f, pg_virt, PAGE_SIZE);
 		(void)nr;
 		file_off += PAGE_SIZE;
 

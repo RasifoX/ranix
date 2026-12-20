@@ -49,7 +49,7 @@ int devfs_register_device_gid(const char *name, uint32_t mode, int gid, uint32_t
 pid_t proc_create(const char *name, void (*fn)(void));
 void task_sleep_until(uint64_t deadline);
 int task_has_actionable_signal(void);
-int copy_fop_from_user(void *dst, const void *src, size_t n);
+int fop_copy_from(void *dst, const void *src, size_t n);
 int copy_from_user(void *dst, const void *src, size_t n);
 int copy_to_user(void *dst, const void *src, size_t n);
 typedef struct { char *p; size_t rem; } hw_out_t;

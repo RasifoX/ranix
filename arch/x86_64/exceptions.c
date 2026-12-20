@@ -235,7 +235,7 @@ static ssize_t prof_read(vfs_file_t *f, void *buf, size_t len)
 	if (have > sizeof prof_buf) have = sizeof prof_buf;
 	if ((size_t)f->pos >= have) return 0;
 	if (len > have - (size_t)f->pos) len = have - (size_t)f->pos;
-	if (copy_fop_to_user(buf, (uint8_t *)prof_buf + f->pos, len)) return -14;
+	if (fop_copy_to(buf, (uint8_t *)prof_buf + f->pos, len)) return -14;
 	f->pos += (off_t)len;
 	return (ssize_t)len;
 }
@@ -244,7 +244,7 @@ static ssize_t prof_write(vfs_file_t *f, const void *buf, size_t len)
 {
 	(void)f;
 	char c = 0;
-	if (len && copy_fop_from_user(&c, buf, 1)) return -14;
+	if (len && fop_copy_from(&c, buf, 1)) return -14;
 	/* '1' starts, '0' stops; anything else (the newline of echo, written apart) leaves it */
 	if (c == '1') { prof_n = 0; prof_on = 1; } else if (c == '0') prof_on = 0;
 	return (ssize_t)len;

@@ -103,7 +103,7 @@ static int area_header(swap_area_t *a, vfs_file_t *f, uint64_t bytes)
 		 * blocks need not lie together on the disk, nor be written back yet */
 		vfs_file_t at0 = *f;
 		at0.pos = 0;
-		if (!f->inode->fops->read || f->inode->fops->read(&at0, h, PAGE_SIZE) != (ssize_t)PAGE_SIZE) goto out;
+		if (!f->inode->fops->read || vfs_kread(&at0, h, PAGE_SIZE) != (ssize_t)PAGE_SIZE) goto out;
 	} else if (block_read(a->bdev, 0, h, PAGE_SIZE / BLOCK_SIZE) != 0) goto out;
 	if (memcmp(h + PAGE_SIZE - 10, "SWAPSPACE2", 10) != 0 || rd32(h + HDR_VERSION) != 1) goto out;
 	uint64_t pages = (uint64_t)rd32(h + HDR_LAST_PAGE) + 1;

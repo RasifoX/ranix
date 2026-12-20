@@ -234,7 +234,7 @@ static ssize_t drm_read(vfs_file_t *f, void *buf, size_t len)
 	while (take) {
 		drm_pending_t *p = take;
 		take = p->next;
-		if (!fault && copy_fop_to_user((char *)buf + done, &p->ev, p->len) != 0) fault = 1;
+		if (!fault && fop_copy_to((char *)buf + done, &p->ev, p->len) != 0) fault = 1;
 		else if (!fault) done += p->len;
 		fl = spin_lock_irq(&drm_ev_lock);
 		fp->ev_space += p->len;

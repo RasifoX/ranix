@@ -87,7 +87,7 @@ static long sock_iov_import(k_iovec *iov, uint64_t niov)
 
 /* One netlink datagram: the whole iovec is one request, never one per iovec. */
 static long nl_sendv(socket_t *s, const k_iovec *iov, uint64_t niov,
-                     const void *uaddr, uint32_t addrlen)
+                     const void *uaddr, uint32_t addrlen, int kind)
 {
     size_t total = 0;
     for (uint64_t i = 0; i < niov; i++) {
@@ -111,7 +111,7 @@ static long nl_sendv(socket_t *s, const k_iovec *iov, uint64_t niov,
     if (!kb) return -ENOMEM;
     size_t off = 0;
     for (uint64_t i = 0; i < niov; i++) {
-        if (iov[i].len && copy_fop_from_user(kb + off, iov[i].base, (size_t)iov[i].len) != 0) {
+        if (iov[i].len && copy_from_buf(kb + off, iov[i].base, (size_t)iov[i].len, kind) != 0) {
             kfree(kb);
             return -EFAULT;
         }
@@ -242,7 +242,7 @@ static int sock_poll_vfs(vfs_file_t *file)
 /* All of it on a blocking socket, as much as fits otherwise. A buffer the size of
  * the request would be copied again for every short return of one segment. */
 #define TCP_COPY_MAX 65536UL
-static long tcp_stream_tx(socket_t *s, const void *buf, size_t len, int nonblock, int fop)
+static long tcp_stream_tx(socket_t *s, const void *buf, size_t len, int nonblock, int kind)
 {
     if (!len && !s->tcp_hold_len) return 0;
     /* bytes an earlier MSG_MORE send held go first, in the same segment */
@@ -254,7 +254,7 @@ static long tcp_stream_tx(socket_t *s, const void *buf, size_t len, int nonblock
     while ((done < len || held) && !err) {
         size_t n = len - done < TCP_COPY_MAX ? len - done : TCP_COPY_MAX;
         const char *from = (const char *)buf + done;
-        if (n && (fop ? copy_fop_from_user(kbuf + held, from, n) : copy_from_user(kbuf + held, from, n)) != 0) {
+        if (n && copy_from_buf(kbuf + held, from, n, kind) != 0) {
             err = -14;
             break;
         }
@@ -284,14 +284,14 @@ static long tcp_stream_tx(socket_t *s, const void *buf, size_t len, int nonblock
 }
 
 /* TCP MSG_MORE: hold a small send for the next (tcp_hold_put). 1 with *r set when held. */
-static int tcp_more_hold(socket_t *s, const void *buf, size_t len, int flags, int fop, long *r)
+static int tcp_more_hold(socket_t *s, const void *buf, size_t len, int flags, int kind, long *r)
 {
     if (!(flags & 0x8000 /* MSG_MORE */) || s->type != SOCK_STREAM || s->domain == AF_UNIX ||
         !len || len >= TCP_HOLD_MAX)
         return 0;
     uint8_t *k = kmalloc(len), *spare = s->tcp_hold ? NULL : kmalloc(TCP_HOLD_MAX);
     int held = 0;
-    if (k && (s->tcp_hold || spare) && (fop ? copy_fop_from_user(k, buf, len) : copy_from_user(k, buf, len)) == 0)
+    if (k && (s->tcp_hold || spare) && copy_from_buf(k, buf, len, kind) == 0)
         held = tcp_hold_put(s, k, (uint32_t)len, &spare);
     kfree(k);
     kfree(spare);
@@ -310,7 +310,7 @@ static ssize_t sock_read_vfs(vfs_file_t *file, void *buf, size_t len)
     if (s->domain == AF_NETLINK) {
         k_iovec v = { buf, len };
         int mflags;
-        return netlink_recv(s, &v, 1, 0, file->flags & O_NONBLOCK, &mflags, NULL);
+        return netlink_recv(s, &v, 1, 0, file->flags & O_NONBLOCK, &mflags, NULL, fop_kbuf());
     }
     /* blocking read: wait for data in recv queue */
     while (1) {
@@ -326,7 +326,7 @@ static ssize_t sock_read_vfs(vfs_file_t *file, void *buf, size_t len)
                 spin_unlock_irq(&s->recv_lock, f);
                 unix_dequeued(s);
                 size_t n = skb->len < (len - total) ? skb->len : (len - total);
-                if (n && copy_fop_to_user((char *)buf + total, skb->data, n) != 0) {
+                if (n && fop_copy_to((char *)buf + total, skb->data, n) != 0) {
                     skb_free(skb);
                     return total ? (ssize_t)total : -14;
                 }
@@ -355,7 +355,7 @@ static ssize_t sock_read_vfs(vfs_file_t *file, void *buf, size_t len)
             spin_unlock_irq(&s->recv_lock, f);
             unix_dequeued(s);
             size_t n = skb->len < len ? skb->len : len;
-            int bad = n && copy_fop_to_user(buf, skb->data, n) != 0;
+            int bad = n && fop_copy_to(buf, skb->data, n) != 0;
             skb_free(skb);
             return bad ? -14 : (ssize_t)n;
         }
@@ -410,12 +410,12 @@ static long unix_send_wait(socket_t *s, const uint8_t *kb, size_t len, int nonbl
     return (long)done;
 }
 
-/* write/send on a unix socket from the caller's buffer (fop: buf may be kernel
- * memory, splice and sendfile): copied in 64 KB pieces, a stream until all of it
+/* write/send on a unix socket from buf, of the given kind (hal.h: a program's
+ * memory, or the kernel's for splice and sendfile): copied in 64 KB pieces, a stream until all of it
  * is queued (a blocking one waits for room), a datagram whole. send() cut a
  * stream at one skb, 1536 bytes: asyncio's unix server waited for the rest of a
  * line that never came (CPython test_asyncio.test_server). */
-static long unix_dgram_user(socket_t *s, const void *buf, size_t len, int nonblock, int fop,
+static long unix_dgram_user(socket_t *s, const void *buf, size_t len, int nonblock, int kind,
                             const uint8_t *ka, uint32_t addrlen);   /* below, by the name registry */
 
 /* An AF_UNIX datagram socket with no peer object (not a socketpair, not
@@ -425,9 +425,9 @@ static int unix_by_name(const socket_t *s)
     return s->domain == AF_UNIX && s->type == SOCK_DGRAM && !s->unix_seqpacket && !s->unix_peer;
 }
 
-static long unix_send_user(socket_t *s, const void *buf, size_t len, int nonblock, int fop)
+static long unix_send_user(socket_t *s, const void *buf, size_t len, int nonblock, int kind)
 {
-    if (unix_by_name(s)) return unix_dgram_user(s, buf, len, nonblock, fop, NULL, 0);   /* connect()ed name */
+    if (unix_by_name(s)) return unix_dgram_user(s, buf, len, nonblock, kind, NULL, 0);   /* connect()ed name */
     size_t done = 0;
     size_t cap = len < UNIX_COPY_MAX ? len : UNIX_COPY_MAX;
     uint8_t *kb = kmalloc(cap ? cap : 1);
@@ -436,8 +436,7 @@ static long unix_send_user(socket_t *s, const void *buf, size_t len, int nonbloc
     while (done < len || once) {
         once = 0;
         size_t n = len - done < cap ? len - done : cap;
-        int bad = fop ? copy_fop_from_user(kb, (const uint8_t *)buf + done, n)
-                      : copy_from_user(kb, (const uint8_t *)buf + done, n);
+        int bad = copy_from_buf(kb, (const uint8_t *)buf + done, n, kind) != 0;
         if (bad) { kfree(kb); return done ? (long)done : -EFAULT; }
         long r = unix_send_wait(s, kb, n, nonblock);
         if (r < 0) { kfree(kb); return done ? (long)done : r; }
@@ -449,8 +448,8 @@ static long unix_send_user(socket_t *s, const void *buf, size_t len, int nonbloc
 }
 
 static long sock_sendto(socket_t *s, int nonblock, const void *buf, size_t len,
-                        const void *uaddr, uint32_t addrlen, int fop);
-static long packet_sendto(socket_t *s, const void *buf, size_t len, const uint8_t *ka, uint32_t alen, int fop);
+                        const void *uaddr, uint32_t addrlen, int kind);
+static long packet_sendto(socket_t *s, const void *buf, size_t len, const uint8_t *ka, uint32_t alen, int kind);
 
 static long sock_epipe(long r, int flags);   /* SIGPIPE, below */
 
@@ -458,18 +457,19 @@ static ssize_t sock_write_vfs(vfs_file_t *file, const void *buf, size_t len)
 {
     socket_t *s = (socket_t *)file->inode->priv;
     if (!s) return -EBADF;
+    int kind = fop_kbuf();   /* a program's buffer, or the kernel's (splice, sendfile) */
     if (s->domain == AF_NETLINK) {
         k_iovec v = { (void *)buf, len };
-        return nl_sendv(s, &v, 1, NULL, 0);
+        return nl_sendv(s, &v, 1, NULL, 0, kind);
     }
     if (s->type == SOCK_STREAM || (s->domain == AF_UNIX && s->type == SOCK_DGRAM)) {
         /* write() always raises SIGPIPE on EPIPE, as Linux */
-        if (s->domain == AF_UNIX) return sock_epipe(unix_send_user(s, buf, len, file->flags & O_NONBLOCK, 1), 0);
-        return sock_epipe(tcp_stream_tx(s, buf, len, file->flags & O_NONBLOCK, 1), 0);
+        if (s->domain == AF_UNIX) return sock_epipe(unix_send_user(s, buf, len, file->flags & O_NONBLOCK, kind), 0);
+        return sock_epipe(tcp_stream_tx(s, buf, len, file->flags & O_NONBLOCK, kind), 0);
     }
-    if (s->domain == AF_PACKET) return packet_sendto(s, buf, len, NULL, 0, 1);
+    if (s->domain == AF_PACKET) return packet_sendto(s, buf, len, NULL, 0, kind);
     if (s->type == SOCK_DGRAM && s->remote_port)   /* a connected UDP socket */
-        return sock_sendto(s, file->flags & O_NONBLOCK, buf, len, NULL, 0, 1);   /* splice/sendfile pass kernel memory */
+        return sock_sendto(s, file->flags & O_NONBLOCK, buf, len, NULL, 0, kind);
     return -ENOSYS;
 }
 
@@ -1162,7 +1162,7 @@ static int unix_scm_by_name(socket_t *s, const void *uname, uint32_t namelen, co
  * datagrams only between a socketpair or a listener's accepted pair, so a
  * client could neither sendto() a bound socket nor connect() to one (LTP
  * bind05: ECONNREFUSED; sd_notify, syslog clients). */
-static long unix_dgram_user(socket_t *s, const void *buf, size_t len, int nonblock, int fop,
+static long unix_dgram_user(socket_t *s, const void *buf, size_t len, int nonblock, int kind,
                             const uint8_t *ka, uint32_t addrlen)
 {
     sockaddr_un_t su;
@@ -1180,7 +1180,7 @@ static long unix_dgram_user(socket_t *s, const void *buf, size_t len, int nonblo
     if (len > UNIX_DGRAM_MAX) return -EMSGSIZE;
     uint8_t *kb = kmalloc(len ? len : 1);
     if (!kb) return -ENOMEM;
-    if (len && (fop ? copy_fop_from_user(kb, buf, len) : copy_from_user(kb, buf, len)) != 0) { kfree(kb); return -EFAULT; }
+    if (len && copy_from_buf(kb, buf, len, kind) != 0) { kfree(kb); return -EFAULT; }
     int err = 0;
     socket_t *t = unix_dgram_target(s, path, pathlen, &err);
     long r = err;
@@ -1320,11 +1320,11 @@ typedef struct {
     uint16_t hdr_len, gso_size, csum_start, csum_offset;
 } __attribute__((packed)) vnet_hdr_t;
 
-static long packet_vnet_take(const void *buf, size_t len, int fop)
+static long packet_vnet_take(const void *buf, size_t len, int kind)
 {
     vnet_hdr_t vh;
     if (len < sizeof(vh)) return -EINVAL;
-    if ((fop ? copy_fop_from_user(&vh, buf, sizeof(vh)) : copy_from_user(&vh, buf, sizeof(vh))) != 0) return -EFAULT;
+    if (copy_from_buf(&vh, buf, sizeof(vh), kind) != 0) return -EFAULT;
     if (vh.gso_type != 0 /* VIRTIO_NET_HDR_GSO_NONE */ || vh.flags) return -EINVAL;
     return 0;
 }
@@ -1332,7 +1332,7 @@ static long packet_vnet_take(const void *buf, size_t len, int fop)
 /* AF_PACKET send: SOCK_RAW passes a whole frame, SOCK_DGRAM gets an Ethernet
  * header for sll_addr and sll_protocol. The interface is the address's or the
  * bound one; a frame the device cannot carry is EMSGSIZE. */
-static long packet_sendto(socket_t *s, const void *buf, size_t len, const uint8_t *ka, uint32_t alen, int fop)
+static long packet_sendto(socket_t *s, const void *buf, size_t len, const uint8_t *ka, uint32_t alen, int kind)
 {
     sockaddr_ll_t a;
     memset(&a, 0, sizeof(a));
@@ -1345,7 +1345,7 @@ static long packet_sendto(socket_t *s, const void *buf, size_t len, const uint8_
     if (!dev) return ka && a.sll_ifindex ? -ENODEV : -ENXIO;
     size_t vlen = s->pk_vnet_hdr ? sizeof(vnet_hdr_t) : 0;
     if (vlen) {
-        long vr = packet_vnet_take(buf, len, fop);
+        long vr = packet_vnet_take(buf, len, kind);
         if (vr) return vr;
         buf = (const uint8_t *)buf + vlen;
         len -= vlen;
@@ -1359,12 +1359,12 @@ static long packet_sendto(socket_t *s, const void *buf, size_t len, const uint8_
         skb = eth_alloc(dev, a.sll_addr, ntohs(proto));
         if (!skb) return -ENOMEM;
         uint8_t *d = skb->data + skb->len;   /* after the header eth_alloc pushed */
-        if ((fop ? copy_fop_from_user(d, buf, len) : copy_from_user(d, buf, len)) != 0) { skb_free(skb); return -EFAULT; }
+        if (copy_from_buf(d, buf, len, kind) != 0) { skb_free(skb); return -EFAULT; }
         skb->len = (uint16_t)(skb->len + len);
     } else {
         skb = skb_alloc();
         if (!skb) return -ENOMEM;
-        if ((fop ? copy_fop_from_user(skb->data, buf, len) : copy_from_user(skb->data, buf, len)) != 0) { skb_free(skb); return -EFAULT; }
+        if (copy_from_buf(skb->data, buf, len, kind) != 0) { skb_free(skb); return -EFAULT; }
         skb->len = (uint16_t)len;
     }
     int r = netdev_tx(dev, skb);
@@ -2004,7 +2004,7 @@ static long sendto_udp6(socket_t *s, uint8_t *kb, size_t len, in6_addr_t dst6, u
 
 /* IPv6 raw (ping6): kernel fills in the ICMPv6 checksum, then ipv6_tx.
  * ka: kernel copy of the destination (at least SIN6_LEN_RFC2133), or NULL. */
-static long sendto_ipv6(socket_t *s, const void *buf, size_t len, const uint8_t *ka, int fop)
+static long sendto_ipv6(socket_t *s, const void *buf, size_t len, const uint8_t *ka, int kind)
 {
     in6_addr_t dst6;
     uint16_t   dst_port6;
@@ -2024,7 +2024,7 @@ static long sendto_ipv6(socket_t *s, const void *buf, size_t len, const uint8_t 
     if (len > 65487) len = 65487;
     uint8_t *kb = kmalloc(len);
     if (!kb) return -ENOMEM;
-    if ((fop ? copy_fop_from_user(kb, buf, len) : copy_from_user(kb, buf, len)) != 0) { kfree(kb); return -EFAULT; }
+    if (copy_from_buf(kb, buf, len, kind) != 0) { kfree(kb); return -EFAULT; }
     /* fail fast if the destination has no route, rather than spinning the
      * resolve loop and returning a misleading ENOSYS */
     int icmp = s->proto == IPPROTO_ICMPV6 && (s->type == SOCK_RAW || s->type == SOCK_DGRAM);
@@ -2113,7 +2113,7 @@ static long sendto_icmp4(socket_t *s, uint8_t *kbuf, size_t len, uint32_t dst_ip
 
 /* IPv4 datagram or raw send (also an IPv6 socket that went v4-mapped).
  * ka: kernel copy of the destination, addrlen bytes of it, or NULL. */
-static long sendto_ipv4(socket_t *s, const void *buf, size_t len, const uint8_t *ka, uint32_t addrlen, int fop)
+static long sendto_ipv4(socket_t *s, const void *buf, size_t len, const uint8_t *ka, uint32_t addrlen, int kind)
 {
     uint32_t dst_ip; uint16_t dst_port;
     uint16_t dfam = 0;
@@ -2141,7 +2141,7 @@ static long sendto_ipv4(socket_t *s, const void *buf, size_t len, const uint8_t 
     if (len > 65507) len = 65507;
     uint8_t *kbuf = kmalloc(len);
     if (!kbuf) return -ENOMEM;
-    if ((fop ? copy_fop_from_user(kbuf, buf, len) : copy_from_user(kbuf, buf, len)) != 0) { kfree(kbuf); return -EFAULT; }
+    if (copy_from_buf(kbuf, buf, len, kind) != 0) { kfree(kbuf); return -EFAULT; }
 
     long r = -38;
     if (s->type == SOCK_DGRAM && s->proto != 1 /* not an ICMP ping socket */) {
@@ -2161,7 +2161,7 @@ static long sendto_ipv4(socket_t *s, const void *buf, size_t len, const uint8_t 
 }
 
 static long sock_sendto(socket_t *s, int nonblock, const void *buf, size_t len,
-                        const void *uaddr, uint32_t addrlen, int fop)
+                        const void *uaddr, uint32_t addrlen, int kind)
 {
     uint8_t ka[SOCK_ADDR_MAX];
     const uint8_t *kaddr = NULL;
@@ -2172,20 +2172,20 @@ static long sock_sendto(socket_t *s, int nonblock, const void *buf, size_t len,
     }
     if (s->domain == AF_NETLINK) {
         k_iovec v = { (void *)buf, len };
-        return nl_sendv(s, &v, 1, uaddr, addrlen);
+        return nl_sendv(s, &v, 1, uaddr, addrlen, kind);
     }
-    if (s->domain == AF_PACKET) return packet_sendto(s, buf, len, kaddr, addrlen, fop);
+    if (s->domain == AF_PACKET) return packet_sendto(s, buf, len, kaddr, addrlen, kind);
     /* AF_UNIX send()/sendto() delivers through the peer's queue, not the IP
      * stack. Without this an AF_UNIX datagram socket (s->dev is set like any
      * socket) falls into the udp_tx path below and is shipped as a bogus UDP
      * frame — exactly what a libc syslog write to /dev/log does. */
     if (s->domain == AF_UNIX)
-        return kaddr && unix_by_name(s) ? unix_dgram_user(s, buf, len, nonblock, fop, kaddr, addrlen)
-                                        : unix_send_user(s, buf, len, nonblock, fop);
+        return kaddr && unix_by_name(s) ? unix_dgram_user(s, buf, len, nonblock, kind, kaddr, addrlen)
+                                        : unix_send_user(s, buf, len, nonblock, kind);
     /* a datagram with nowhere to go: no address given, none connected */
     if (s->type == SOCK_DGRAM && !uaddr && !s->remote_port) return -EDESTADDRREQ;
     if (s->type == SOCK_STREAM)   /* the connected remote; a dst in uaddr means nothing */
-        return tcp_stream_tx(s, buf, len, nonblock, fop);
+        return tcp_stream_tx(s, buf, len, nonblock, kind);
     if (!s->dev) return -EBADF;
 
     if (s->domain == AF_INET6 && kaddr && addrlen < SIN6_LEN_RFC2133) return -EINVAL;
@@ -2194,10 +2194,10 @@ static long sock_sendto(socket_t *s, int nonblock, const void *buf, size_t len,
         if (e) return e;
     }
     if (s->domain == AF_INET6) {
-        return sendto_ipv6(s, buf, len, kaddr, fop);
+        return sendto_ipv6(s, buf, len, kaddr, kind);
     }
 
-    return sendto_ipv4(s, buf, len, kaddr, addrlen, fop);
+    return sendto_ipv4(s, buf, len, kaddr, addrlen, kind);
 }
 
 /* IPv4 multicast membership, kept as Linux keeps it per socket: a group joined
@@ -2314,7 +2314,7 @@ static int sock_oob_refused(const socket_t *s, int flags)
  * not sent yet, and the next send without it sends the whole as one, to the
  * address that send gives (or the connected peer). Ranix sent each piece at
  * once (LTP send02: 16 bytes read where 16+1 were one datagram). Returns 1
- * with *r set when it took the send; buf is the caller's (fop 0). */
+ * with *r set when it took the send; buf is the caller's memory. */
 static int udp_cork_send(socket_t *s, int nonblock, const void *buf, size_t len, int flags,
                          const void *uaddr, uint32_t addrlen, long *r)
 {
@@ -2334,7 +2334,7 @@ static int udp_cork_send(socket_t *s, int nonblock, const void *buf, size_t len,
     s->udp_cork = nb;
     s->udp_cork_len = (uint32_t)total;
     if (flags & MSG_MORE_) { *r = (long)len; return 1; }
-    long sr = sock_sendto(s, nonblock, nb, total, uaddr, addrlen, 1);   /* fop: kernel data */
+    long sr = sock_sendto(s, nonblock, nb, total, uaddr, addrlen, BUF_KERNEL);
     s->udp_cork = NULL; s->udp_cork_len = 0;
     kfree(nb);
     *r = sr < 0 ? sr : (long)len;
@@ -2347,12 +2347,11 @@ static long sys_sendto(int fd, const void *buf, size_t len, int flags,
     socket_t *s = fd_to_sock(fd);
     if (!s) return sock_fd_err(fd);
     if (sock_oob_refused(s, flags)) return -EOPNOTSUPP;
-    /* the netlink path copies through the kernel-or-user fop helpers */
     if (!access_ok(buf, len)) return -EFAULT;
     long cr;
     if (udp_cork_send(s, sock_nonblocking(fd, flags), buf, len, flags, uaddr, addrlen, &cr)) return cr;
-    if (tcp_more_hold(s, buf, len, flags, 0, &cr)) return cr;
-    return sock_epipe(sock_sendto(s, sock_nonblocking(fd, flags), buf, len, uaddr, addrlen, 0), flags);
+    if (tcp_more_hold(s, buf, len, flags, BUF_USER, &cr)) return cr;
+    return sock_epipe(sock_sendto(s, sock_nonblocking(fd, flags), buf, len, uaddr, addrlen, BUF_USER), flags);
 }
 
 /* klen: kernel copy of the caller's name length, NULL when no name is wanted */
@@ -2372,7 +2371,7 @@ static long recvfrom_netlink(socket_t *s, void *buf, size_t len, int flags, int 
     k_iovec v = { buf, len };
     int mflags;
     nl_from_t from = { 0 };
-    long r = netlink_recv(s, &v, 1, flags, nonblock, &mflags, &from);
+    long r = netlink_recv(s, &v, 1, flags, nonblock, &mflags, &from, BUF_USER);
     if (r >= 0 && uaddr && klen) {
         sockaddr_nl_t a = nl_from_name(&from);
         if (sock_name_put(uaddr, &a, sizeof(a), klen) != 0) return -EFAULT;
@@ -2786,10 +2785,10 @@ static long sendmsg_gather(socket_t *ns, int fd, int flags, const k_msghdr *m, c
          * syslog and logger send header and text as two pieces to /dev/log,
          * and took ENOTCONN, so every syslog line was lost or (LOG_CONS) went
          * to the console. The gathered message goes by the name, as send() does. */
-        r = unix_by_name(ns) ? unix_dgram_user(ns, kb, dl, nb, 1, NULL, 0)
+        r = unix_by_name(ns) ? unix_dgram_user(ns, kb, dl, nb, BUF_KERNEL, NULL, 0)
                              : unix_send_wait(ns, kb, dl, nb);
-    } else if (!tcp_more_hold(ns, kb, dl, flags, 1, &r)) {
-        r = sock_sendto(ns, sock_nonblocking(fd, flags), kb, dl, m->msg_name, m->msg_namelen, 1);   /* fop: kernel data */
+    } else if (!tcp_more_hold(ns, kb, dl, flags, BUF_KERNEL, &r)) {
+        r = sock_sendto(ns, sock_nonblocking(fd, flags), kb, dl, m->msg_name, m->msg_namelen, BUF_KERNEL);
     }
     kfree(kb);
     return r;
@@ -2850,14 +2849,13 @@ static long sendmsg_kmsg(int fd, k_msghdr m, int flags)
     k_iovec iov[64];
     if (copy_from_user(iov, m.msg_iov, (size_t)m.msg_iovlen * sizeof(k_iovec)) != 0) return -EFAULT;
     { long bad = sock_iov_import(iov, m.msg_iovlen); if (bad) return bad; }
-    /* before any path below: the netlink one copies through the kernel-or-user
-     * fop helpers, which would read a kernel address as kernel memory */
+    /* the whole message before any of it moves, as Linux's import_iovec */
     for (uint64_t i = 0; i < m.msg_iovlen; i++)
         if (!access_ok(iov[i].base, (size_t)iov[i].len)) return -EFAULT;
 
     socket_t *ns = fd_to_sock(fd);
     if (ns && ns->domain == AF_NETLINK)
-        return nl_sendv(ns, iov, m.msg_iovlen, m.msg_name, m.msg_namelen);
+        return nl_sendv(ns, iov, m.msg_iovlen, m.msg_name, m.msg_namelen, BUF_USER);
 
     /* SCM_RIGHTS fd-passing — AF_UNIX only: collect the sender's files, hold an
      * in-flight reference on each, and deliver them with the data in one skb. */
@@ -2944,7 +2942,7 @@ static long recvmsg_netlink(socket_t *s, int fd, int flags, void *umsg, k_msghdr
 {
     int mflags = 0;
     nl_from_t from = { 0 };
-    long r = netlink_recv(s, iov, m.msg_iovlen, flags, sock_nonblocking(fd, flags), &mflags, &from);
+    long r = netlink_recv(s, iov, m.msg_iovlen, flags, sock_nonblocking(fd, flags), &mflags, &from, BUF_USER);
     if (r < 0) return r;
     if (m.msg_name) {
         sockaddr_nl_t a = nl_from_name(&from);
@@ -3230,8 +3228,7 @@ static long sys_recvmsg(int fd, void *umsg, int flags)
     if (m.msg_iovlen &&
         copy_from_user(iov, m.msg_iov, (size_t)m.msg_iovlen * sizeof(k_iovec)) != 0) return -EFAULT;
     { long bad = sock_iov_import(iov, m.msg_iovlen); if (bad) return bad; }
-    /* netlink_recv writes through the kernel-or-user fop helper: a kernel address
-     * here would be a write into the kernel */
+    /* the whole message before any of it moves, as Linux's import_iovec */
     for (uint64_t i = 0; i < m.msg_iovlen; i++)
         if (!access_ok(iov[i].base, (size_t)iov[i].len)) return -EFAULT;
 

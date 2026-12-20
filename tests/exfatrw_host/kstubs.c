@@ -101,8 +101,9 @@ void spin_unlock_irq(spinlock_t *l, uint64_t flags) { (void)l; (void)flags; }
 void mutex_lock(mutex_t *m) { (void)m; }
 void mutex_unlock(mutex_t *m) { (void)m; }
 
-long copy_fop_to_user(void *dst, const void *src, size_t n) { memcpy(dst, src, n); return 0; }
-long copy_fop_from_user(void *dst, const void *src, size_t n) { memcpy(dst, src, n); return 0; }
+long copy_to_buf(void *dst, const void *src, size_t n, int kind) { (void)kind; memcpy(dst, src, n); return 0; }
+long copy_from_buf(void *dst, const void *src, size_t n, int kind) { (void)kind; memcpy(dst, src, n); return 0; }
+int fop_kbuf(void) { return BUF_KERNEL; }
 
 vfs_fops_t *devfs_fops_for_rdev(dev_t rdev, void **priv_out) { (void)rdev; *priv_out = NULL; return NULL; }
 void fifo_init_inode(vfs_inode_t *in) { (void)in; }

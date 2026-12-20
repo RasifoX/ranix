@@ -80,7 +80,7 @@ static void fc_write_page(filecopy_t *e, uint64_t i, uint8_t *buf)
 		while (k < n && buf[k] != old[k]) k++;
 		vfs_file_t tmp = *e->f;   /* own position; O_APPEND is the VFS's, not the fop's */
 		tmp.pos = (off_t)(pos + j);
-		ssize_t w = e->f->inode->fops->write(&tmp, buf + j, k - j);
+		ssize_t w = vfs_kwrite(&tmp, buf + j, k - j);
 		if (w == (ssize_t)(k - j)) memcpy(old + j, buf + j, k - j);
 		else kprintf(KERN_ERR "filecopy: write-back of %zu bytes at %llu of inode %llu failed (%lld)\n",
 		             k - j, (unsigned long long)(pos + j), (unsigned long long)e->f->inode->ino, (long long)w);

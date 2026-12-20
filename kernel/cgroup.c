@@ -1309,7 +1309,7 @@ static ssize_t cg_text_read(vfs_file_t *f, const char *tmp, int n, void *buf, si
 	if (f->pos >= (off_t)n) return 0;
 	size_t avail = (size_t)(n - f->pos);
 	if (len > avail) len = avail;
-	if (copy_to_user(buf, tmp + f->pos, len) != 0) return -EFAULT;
+	if (fop_copy_to(buf, tmp + f->pos, len) != 0) return -EFAULT;
 	f->pos += (off_t)len;
 	return (ssize_t)len;
 }
@@ -1425,7 +1425,7 @@ static ssize_t cg_file_read(vfs_file_t *f, void *buf, size_t len)
 	if (f->pos >= (off_t)n) return 0;
 	size_t avail = (size_t)(n - f->pos);
 	if (len > avail) len = avail;
-	if (copy_to_user(buf, tmp + f->pos, len) != 0) return -EFAULT;
+	if (fop_copy_to(buf, tmp + f->pos, len) != 0) return -EFAULT;
 	f->pos += (off_t)len;
 	return (ssize_t)len;
 }
@@ -1516,7 +1516,7 @@ static ssize_t cg_file_write(vfs_file_t *f, const void *buf, size_t len)
 	char kb[64];
 	size_t n = len < sizeof(kb) - 1 ? len : sizeof(kb) - 1;
 	if (pr->gen != pr->cg->gen) return -ENODEV;
-	if (copy_from_user(kb, buf, n) != 0) return -EFAULT;
+	if (fop_copy_from(kb, buf, n) != 0) return -EFAULT;
 	kb[n] = '\0';
 
 	if (pr->file == CG_SUBTREE) return cg_subtree_write(pr->cg, kb, len);

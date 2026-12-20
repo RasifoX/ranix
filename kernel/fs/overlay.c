@@ -116,8 +116,8 @@ static int copy_up_file(ovl_inode_t *oi)
 		rf.inode = oi->lower; wf.inode = nu;
 		char buf[1024];
 		ssize_t n;
-		while ((n = oi->lower->fops->read(&rf, buf, sizeof(buf))) > 0)
-			if (nu->fops->write(&wf, buf, (size_t)n) != n) return -1;
+		while ((n = vfs_kread(&rf, buf, sizeof(buf))) > 0)
+			if (vfs_kwrite(&wf, buf, (size_t)n) != n) return -1;
 	}
 	oi->upper = nu;
 	return 0;

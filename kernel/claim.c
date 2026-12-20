@@ -460,7 +460,7 @@ static ssize_t cdev_read(vfs_file_t *f, void *buf, size_t len)
 	if ((size_t)f->pos >= cf->snap_len) return 0;
 	size_t n = cf->snap_len - (size_t)f->pos;
 	if (n > len) n = len;
-	if (copy_fop_to_user(buf, cf->snap + f->pos, n)) return -EFAULT;
+	if (fop_copy_to(buf, cf->snap + f->pos, n)) return -EFAULT;
 	f->pos += (off_t)n;
 	return (ssize_t)n;
 }

@@ -60,8 +60,8 @@ static inline void sleep_on_locked(wait_queue_t *q, spinlock_t *l, uint64_t f) {
 static inline int task_has_actionable_signal(void) { return stub_sleeps > 0; }   /* a sleep "is interrupted" */
 static inline long copy_to_user(void *d, const void *s, size_t n) { memcpy(d, s, n); return 0; }
 static inline long copy_from_user(void *d, const void *s, size_t n) { memcpy(d, s, n); return 0; }
-static inline long copy_fop_to_user(void *d, const void *s, size_t n) { memcpy(d, s, n); return 0; }
-static inline long copy_fop_from_user(void *d, const void *s, size_t n) { memcpy(d, s, n); return 0; }
+static inline long fop_copy_to(void *d, const void *s, size_t n) { memcpy(d, s, n); return 0; }
+static inline long fop_copy_from(void *d, const void *s, size_t n) { memcpy(d, s, n); return 0; }
 static inline void *kmalloc(size_t n) { return malloc(n); }
 static inline void kfree(void *p) { free(p); }
 /* the clocks: monotonic 5 s, realtime 1000 s on, boottime 2 s on */

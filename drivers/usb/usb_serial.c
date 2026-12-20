@@ -418,7 +418,7 @@ static ssize_t ser_read(vfs_file_t *f, void *buf, size_t len)
 		}
 		mutex_unlock(&usb_lock);
 	}
-	if (n && copy_fop_to_user(buf, k, n)) return -EFAULT;
+	if (n && fop_copy_to(buf, k, n)) return -EFAULT;
 	return (ssize_t)n;
 }
 
@@ -448,7 +448,7 @@ static ssize_t ser_write(vfs_file_t *f, const void *buf, size_t len)
 		if (chunk < 16) chunk = 16;
 		if (chunk > sizeof in) chunk = sizeof in;
 		uint32_t n = len - done < chunk ? (uint32_t)(len - done) : chunk, m = 0;
-		if (copy_fop_from_user(in, u + done, n)) return done ? (ssize_t)done : -EFAULT;
+		if (fop_copy_from(in, u + done, n)) return done ? (ssize_t)done : -EFAULT;
 		int crlf = (s->oflag & US_OPOST) && (s->oflag & US_ONLCR);
 		for (uint32_t i = 0; i < n; i++) {
 			if (crlf && in[i] == '\n') out[m++] = '\r';

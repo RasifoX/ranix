@@ -352,7 +352,7 @@ int  netlink_post(socket_t *s, const void *data, uint32_t n);   /* raw datagram 
 /* who sent the datagram netlink_recv returned: recvmsg's name and credentials */
 typedef struct { uint32_t portid, group; int32_t pid; uint32_t uid, gid; } nl_from_t;
 long netlink_recv(socket_t *s, const k_iovec *iov, uint64_t niov, int flags,
-                  int nonblock, int *out_flags, nl_from_t *from);
+                  int nonblock, int *out_flags, nl_from_t *from, int kind);   /* kind: hal.h BUF_* of iov */
 /* NETLINK_KOBJECT_UEVENT: a datagram from userspace to dst_pid and/or group
  * (sockaddr_nl), and the kernel's own multicast to every listener of a group */
 long netlink_uevent_send(socket_t *s, const void *buf, uint32_t len,

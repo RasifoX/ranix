@@ -1009,7 +1009,7 @@ static ssize_t exfat_read(vfs_file_t *f, void *buf, size_t len)
 		size_t got = read_locked(n, (uint64_t)f->pos, kb, k, scratch);
 		mutex_unlock(&fs->lock);
 		if (!got) break;
-		if (copy_fop_to_user((uint8_t *)buf + done, kb, got) != 0) break;
+		if (fop_copy_to((uint8_t *)buf + done, kb, got) != 0) break;
 		f->pos += (off_t)got;
 		done += got;
 		if (got < k) break;
@@ -1088,7 +1088,7 @@ static ssize_t exfat_write(vfs_file_t *f, const void *buf, size_t len)
 	ssize_t r = 0;
 	while (done < len) {
 		size_t k = len - done < chunk ? len - done : chunk;
-		if (copy_fop_from_user(kb, (const uint8_t *)buf + done, k) != 0) { r = -EFAULT; break; }
+		if (fop_copy_from(kb, (const uint8_t *)buf + done, k) != 0) { r = -EFAULT; break; }
 		mutex_lock(&fs->lock);
 		r = write_locked(n, (uint64_t)f->pos, kb, k, scratch);
 		mutex_unlock(&fs->lock);

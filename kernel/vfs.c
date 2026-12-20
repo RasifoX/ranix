@@ -5573,6 +5573,13 @@ static ssize_t vfs_pio(int fd, void *buf, size_t len, off_t off, int write)
 ssize_t vfs_pread(int fd, void *buf, size_t len, off_t off)         { return vfs_pio(fd, buf, len, off, 0); }
 ssize_t vfs_pwrite(int fd, const void *buf, size_t len, off_t off)  { return vfs_pio(fd, (void *)buf, len, off, 1); }
 
+/* the call with the task's file I/O buffers taken for the kernel's (hal.h) */
+#define VFS_KBUF(call) ({ int k_ = fop_kbuf_enter(); ssize_t r_ = (call); fop_kbuf_leave(k_); r_; })
+ssize_t vfs_kread(vfs_file_t *f, void *kbuf, size_t len)        { return VFS_KBUF(f->inode->fops->read(f, kbuf, len)); }
+ssize_t vfs_kwrite(vfs_file_t *f, const void *kbuf, size_t len) { return VFS_KBUF(f->inode->fops->write(f, kbuf, len)); }
+ssize_t vfs_kread_fd(int fd, void *kbuf, size_t len)            { return VFS_KBUF(vfs_read(fd, kbuf, len)); }
+ssize_t vfs_kwrite_fd(int fd, const void *kbuf, size_t len)     { return VFS_KBUF(vfs_write(fd, kbuf, len)); }
+
 off_t vfs_seek(int fd, off_t off, int whence)
 {
 	process_t  *p = task_current();
@@ -5856,7 +5863,7 @@ int vfs_kernel_install(const char *path, const void *data, size_t len)
 	f.pos   = 0;
 	f.flags = O_WRONLY;
 
-	if (inode->fops->write(&f, data, len) == (ssize_t)len) return 0;
+	if (vfs_kwrite(&f, data, len) == (ssize_t)len) return 0;
 	vfs_unlink(path);   /* a part of the file is no file, and its pages go back */
 	return -1;
 }

@@ -178,7 +178,7 @@ static ssize_t evdev_read(vfs_file_t *file, void *buf, size_t len)
     }
     spin_unlock_irq(&ev_lock, f);
 
-    if (n && copy_fop_to_user(buf, evs, (size_t)n * sizeof(struct input_event)))
+    if (n && fop_copy_to(buf, evs, (size_t)n * sizeof(struct input_event)))
         return -14;
     return n * (int)sizeof(struct input_event);
 }
@@ -310,7 +310,7 @@ static ssize_t src_read(vfs_file_t *f, void *buf, size_t len)
     if ((size_t)f->pos >= sf->len) return 0;
     size_t n = sf->len - (size_t)f->pos;
     if (n > len) n = len;
-    if (copy_fop_to_user(buf, sf->line + f->pos, n)) return -14;
+    if (fop_copy_to(buf, sf->line + f->pos, n)) return -14;
     f->pos += (off_t)n;
     return (ssize_t)n;
 }
@@ -320,7 +320,7 @@ static ssize_t src_write(vfs_file_t *f, const void *buf, size_t len)
     (void)f;
     char k[16] = {0};
     size_t n = len < sizeof k - 1 ? len : sizeof k - 1;
-    if (copy_fop_from_user(k, buf, n)) return -14;
+    if (fop_copy_from(k, buf, n)) return -14;
     if (strncmp(k, "injected", 8) != 0 || (k[8] && k[8] != '\n')) return -22;
     uint64_t fl = spin_lock_irq(&src_lock);
     st.inj_marks++;

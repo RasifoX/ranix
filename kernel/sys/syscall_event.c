@@ -46,7 +46,7 @@ static ssize_t eventfd_read_vfs(vfs_file_t *file, void *buf, size_t len)
             }
             wake_up(&efd->wr_wait);
             spin_unlock_irq(&efd->lock, f);
-            return copy_fop_to_user(buf, &val, 8) ? -14 : 8;
+            return fop_copy_to(buf, &val, 8) ? -14 : 8;
         }
         if (file->flags & O_NONBLOCK) {
             spin_unlock_irq(&efd->lock, f);
@@ -62,7 +62,7 @@ static ssize_t eventfd_write_vfs(vfs_file_t *file, const void *buf, size_t len)
     if (len < 8) return -EINVAL;
     eventfd_t *efd = (eventfd_t *)file->inode->priv;
     uint64_t val = 0;
-    if (copy_fop_from_user(&val, buf, 8) != 0) return -EFAULT;
+    if (fop_copy_from(&val, buf, 8) != 0) return -EFAULT;
     if (val == (uint64_t)-1) return -EINVAL;
     while (1) {
         uint64_t f = spin_lock_irq(&efd->lock);
@@ -311,7 +311,7 @@ static ssize_t timerfd_read_vfs(vfs_file_t *file, void *buf, size_t len)
             uint64_t val = t->expirations;
             t->expirations = 0;
             spin_unlock_irq(&t->lock, f);
-            return copy_fop_to_user(buf, &val, 8) ? -14 : 8;
+            return fop_copy_to(buf, &val, 8) ? -14 : 8;
         }
         if (file->flags & O_NONBLOCK) {
             spin_unlock_irq(&t->lock, f);
@@ -900,7 +900,7 @@ static ssize_t inotify_read_vfs(vfs_file_t *file, void *buf, size_t len)
         int pending = inst->head != NULL;
         if (out) {
             spin_unlock_irq(&inst->lock, f);
-            ssize_t r = copy_fop_to_user(buf, kb, out) ? -14 : (ssize_t)out;
+            ssize_t r = fop_copy_to(buf, kb, out) ? -14 : (ssize_t)out;
             kfree(kb);
             return r;
         }
@@ -1192,7 +1192,7 @@ static ssize_t signalfd_read_vfs(vfs_file_t *file, void *buf, size_t len)
                 if (sig == SIGCHLD) info.ssi_status = (int32_t)si.si_value;
                 else { info.ssi_int = (int32_t)si.si_value; info.ssi_ptr = si.si_value; }
             }
-            return copy_fop_to_user(buf, &info, sizeof(info)) == 0
+            return fop_copy_to(buf, &info, sizeof(info)) == 0
                    ? (ssize_t)sizeof(info) : -14;
         }
         if (sfd->flags & O_NONBLOCK) return -EAGAIN;

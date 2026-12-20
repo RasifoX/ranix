@@ -1638,7 +1638,7 @@ static ssize_t procfs_file_read(vfs_file_t *f, void *buf, size_t len)
 		size_t size = (size_t)(ikconfig_gz_end - ikconfig_gz);
 		if (f->pos < 0 || (size_t)f->pos >= size) return 0;
 		size_t n = size - (size_t)f->pos < len ? size - (size_t)f->pos : len;
-		if (copy_fop_to_user(buf, ikconfig_gz + f->pos, n)) return -EFAULT;
+		if (fop_copy_to(buf, ikconfig_gz + f->pos, n)) return -EFAULT;
 		f->pos += (off_t)n;
 		return (ssize_t)n;
 	}
@@ -1684,7 +1684,7 @@ static ssize_t procfs_file_read(vfs_file_t *f, void *buf, size_t len)
 	if (f->pos < (off_t)sn->len) {
 		size_t avail = (size_t)(sn->len - f->pos);
 		if (len > avail) len = avail;
-		if (copy_fop_to_user(buf, (char *)PHYS_TO_VIRT(sn->phys) + f->pos, len) != 0) return -EFAULT;
+		if (fop_copy_to(buf, (char *)PHYS_TO_VIRT(sn->phys) + f->pos, len) != 0) return -EFAULT;
 		f->pos += (off_t)len;
 		ret = (ssize_t)len;
 	}
@@ -1773,7 +1773,7 @@ static ssize_t corefilter_write(int pid, const void *buf, size_t len)
 {
 	char tmp[24];
 	size_t n = len < sizeof(tmp) - 1 ? len : sizeof(tmp) - 1;
-	if (copy_fop_from_user(tmp, buf, n) != 0) return -EFAULT;
+	if (fop_copy_from(tmp, buf, n) != 0) return -EFAULT;
 	tmp[n] = '\0';
 	int i = 0, base = 10;
 	while (tmp[i] == ' ' || tmp[i] == '\t') i++;
@@ -1800,7 +1800,7 @@ static ssize_t oom_adj_write(int pid, const void *buf, size_t len)
 {
 	char tmp[16];
 	size_t n = len < sizeof(tmp) - 1 ? len : sizeof(tmp) - 1;
-	if (copy_fop_from_user(tmp, buf, n) != 0) return -EFAULT;
+	if (fop_copy_from(tmp, buf, n) != 0) return -EFAULT;
 	tmp[n] = '\0';
 	int neg = tmp[0] == '-', i = neg, v = 0;
 	if (tmp[i] < '0' || tmp[i] > '9') return -EINVAL;
@@ -1825,7 +1825,7 @@ static ssize_t uts_name_write(const void *buf, size_t len, int dom)
 {
 	if (len == 0 || len >= 65) return -EINVAL;
 	char tmp[65];
-	if (copy_fop_from_user(tmp, buf, len) != 0) return -EFAULT;
+	if (fop_copy_from(tmp, buf, len) != 0) return -EFAULT;
 	size_t n = len;
 	if (n > 0 && tmp[n-1] == '\n') n--;
 	if (n >= 65) return -EINVAL;
@@ -1847,7 +1847,7 @@ static ssize_t printk_sysctl_write(const void *buf, size_t len)
 	if (c && !capable_task(c, CAP_SYS_ADMIN)) return -EPERM;   /* uid 0 without the capability is no exception */
 	char tmp[16];
 	size_t n = len < sizeof(tmp) - 1 ? len : sizeof(tmp) - 1;
-	if (copy_fop_from_user(tmp, buf, n) != 0) return -EFAULT;
+	if (fop_copy_from(tmp, buf, n) != 0) return -EFAULT;
 	tmp[n] = '\0';
 	size_t i = 0;
 	while (i < n && (tmp[i] == ' ' || tmp[i] == '\t')) i++;
@@ -1862,7 +1862,7 @@ static ssize_t sysctl_write_ip_forward(const void *buf, size_t len)
 	process_t *c = task_current();
 	if (c && !capable_task(c, CAP_NET_ADMIN)) return -EPERM;
 	char v;
-	if (!len || copy_fop_from_user(&v, buf, 1) != 0) return len ? -EFAULT : -EINVAL;
+	if (!len || fop_copy_from(&v, buf, 1) != 0) return len ? -EFAULT : -EINVAL;
 	if (v != '0' && v != '1') return -EINVAL;
 	current_net_ns()->ip_forward = v == '1';
 	return (ssize_t)len;
@@ -1875,7 +1875,7 @@ static ssize_t sysctl_write_inotify(int type, const void *buf, size_t len)
 	if (c && !capable_task(c, CAP_SYS_ADMIN)) return -EPERM;
 	char tmp[24];
 	size_t n = len < sizeof(tmp) - 1 ? len : sizeof(tmp) - 1;
-	if (copy_fop_from_user(tmp, buf, n) != 0) return -EFAULT;
+	if (fop_copy_from(tmp, buf, n) != 0) return -EFAULT;
 	tmp[n] = '\0';
 	if (tmp[0] < '0' || tmp[0] > '9') return -EINVAL;
 	unsigned long v = 0;
@@ -1936,7 +1936,7 @@ static ssize_t sysctl_write_root_int(const char *buf, size_t len, long max, int 
 	if (c && !capable_task(c, CAP_SYS_ADMIN)) return -EPERM;
 	char tmp[16];
 	size_t n = len < sizeof(tmp) - 1 ? len : sizeof(tmp) - 1;
-	if (copy_fop_from_user(tmp, buf, n) != 0) return -EFAULT;
+	if (fop_copy_from(tmp, buf, n) != 0) return -EFAULT;
 	tmp[n] = '\0';
 	if (tmp[0] == '\n') return (ssize_t)len;
 	if (tmp[0] < '0' || tmp[0] > '9') return -EINVAL;
@@ -1983,7 +1983,7 @@ static ssize_t pipe_sysctl_write(int type, const void *buf, size_t len)
 		if (c && !capable_task(c, CAP_SYS_RESOURCE)) return -EPERM;   /* uid 0 without the capability is no exception */
 		char tmp[24];
 		size_t n = len < sizeof(tmp) - 1 ? len : sizeof(tmp) - 1;
-		if (copy_fop_from_user(tmp, buf, n) != 0) return -EFAULT;
+		if (fop_copy_from(tmp, buf, n) != 0) return -EFAULT;
 		tmp[n] = '\0';
 		unsigned long v = 0;
 		for (char *q = tmp; *q >= '0' && *q <= '9'; q++) v = v * 10 + (unsigned long)(*q - '0');
@@ -2000,7 +2000,7 @@ static ssize_t next_id_write(int type, const void *buf, size_t len)
 	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
 	char tmp[24];
 	if (len == 0 || len >= sizeof tmp) return -EINVAL;
-	if (copy_fop_from_user(tmp, buf, len) != 0) return -EFAULT;
+	if (fop_copy_from(tmp, buf, len) != 0) return -EFAULT;
 	size_t k = 0;
 	int neg = tmp[0] == '-';
 	if (neg) k++;
@@ -2019,7 +2019,7 @@ static ssize_t sysrq_write(const void *buf, size_t len)
 	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
 	char k;
 	if (len == 0) return 0;
-	if (copy_fop_from_user(&k, buf, 1) != 0) return -EFAULT;
+	if (fop_copy_from(&k, buf, 1) != 0) return -EFAULT;
 	if (k == '\n') return (ssize_t)len;   /* echo's newline, written apart: no key */
 	sysrq_handle(k, 0);
 	return (ssize_t)len;
@@ -2031,7 +2031,7 @@ static ssize_t sysctl_netcon_write(const void *buf, size_t len)
 	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
 	char tmp[128];
 	if (len == 0 || len >= sizeof(tmp)) return -EINVAL;
-	if (copy_fop_from_user(tmp, buf, len) != 0) return -EFAULT;
+	if (fop_copy_from(tmp, buf, len) != 0) return -EFAULT;
 	size_t n = len;
 	if (tmp[n - 1] == '\n') n--;
 	tmp[n] = '\0';
@@ -2045,7 +2045,7 @@ static ssize_t sysctl_deadline_write(const void *buf, size_t len)
 	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
 	char tmp[16];
 	if (len == 0 || len >= sizeof(tmp)) return -EINVAL;
-	if (copy_fop_from_user(tmp, buf, len) != 0) return -EFAULT;
+	if (fop_copy_from(tmp, buf, len) != 0) return -EFAULT;
 	size_t n = len;
 	if (tmp[n-1] == '\n') n--;
 	if (n == 0 || n > 9) return -EINVAL;
@@ -2074,7 +2074,7 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 		if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
 		char tmp[24];
 		if (len == 0 || len >= sizeof tmp) return -EINVAL;
-		if (copy_fop_from_user(tmp, buf, len) != 0) return -EFAULT;
+		if (fop_copy_from(tmp, buf, len) != 0) return -EFAULT;
 		uint64_t v = 0; size_t k = 0;
 		for (; k < len && tmp[k] >= '0' && tmp[k] <= '9'; k++) {
 			uint64_t d = (uint64_t)(tmp[k] - '0');
@@ -2091,7 +2091,7 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 		if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
 		if (len == 0 || len >= 128) return -EINVAL;
 		char tmp[128];
-		if (copy_fop_from_user(tmp, buf, len) != 0) return -EFAULT;
+		if (fop_copy_from(tmp, buf, len) != 0) return -EFAULT;
 		size_t n = len;
 		if (n > 0 && tmp[n-1] == '\n') n--;
 		memcpy(core_pattern, tmp, n);
@@ -2102,7 +2102,7 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 		if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
 		char tmp[16];
 		if (len == 0 || len >= sizeof(tmp)) return -EINVAL;
-		if (copy_fop_from_user(tmp, buf, len) != 0) return -EFAULT;
+		if (fop_copy_from(tmp, buf, len) != 0) return -EFAULT;
 		long r = splash_ctl_write(tmp, len);
 		return r ? (ssize_t)r : (ssize_t)len;
 	}
@@ -2157,7 +2157,7 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 		if (c && !capable_task(c, CAP_SYS_ADMIN)) return -EPERM;
 		char tmp[16];
 		if (len == 0 || len >= sizeof(tmp)) return -EINVAL;
-		if (copy_fop_from_user(tmp, buf, len) != 0) return -EFAULT;
+		if (fop_copy_from(tmp, buf, len) != 0) return -EFAULT;
 		size_t n = len, i = 0;
 		while (n && (tmp[n-1] == '\n' || tmp[n-1] == ' ' || tmp[n-1] == '\t')) n--;
 		while (i < n && (tmp[i] == ' ' || tmp[i] == '\t')) i++;
@@ -2171,7 +2171,7 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 		if (c && !capable_task(c, CAP_SYS_ADMIN)) return -EPERM;   /* uid 0 without the capability is no exception */
 		char tmp[16];
 		size_t n = len < sizeof(tmp) - 1 ? len : sizeof(tmp) - 1;
-		if (copy_fop_from_user(tmp, buf, n) != 0) return -EFAULT;
+		if (fop_copy_from(tmp, buf, n) != 0) return -EFAULT;
 		tmp[n] = '\0';
 		int v = (tmp[0] >= '0' && tmp[0] <= '9') ? tmp[0] - '0' : 0;
 		if (pr->type == PROC_F_SYS_KPTR_RESTRICT) { if (v > 2) v = 2; kptr_restrict = v; }
@@ -2330,11 +2330,11 @@ static ssize_t procfs_mem_rw(vfs_file_t *f, void *ubuf, size_t len, int write)
 		size_t n = len - done; if (n > sizeof(tmp)) n = sizeof(tmp);
 		size_t got;
 		if (write) {
-			if (copy_from_user(tmp, (char *)ubuf + done, n) != 0) break;
+			if (fop_copy_from(tmp, (char *)ubuf + done, n) != 0) break;
 			got = vm_access_remote(vm, vaddr + done, tmp, n, 1);
 		} else {
 			got = vm_access_remote(vm, vaddr + done, tmp, n, 0);
-			if (got && copy_to_user((char *)ubuf + done, tmp, got) != 0) break;
+			if (got && fop_copy_to((char *)ubuf + done, tmp, got) != 0) break;
 		}
 		done += got;
 		if (got < n) break;
@@ -2379,7 +2379,7 @@ static ssize_t procfs_environ_read(vfs_file_t *f, void *ubuf, size_t len)
 	while (done < len) {
 		size_t n = len - done; if (n > sizeof(tmp)) n = sizeof(tmp);
 		size_t got = vm_access_remote(vm, at + done, tmp, n, 0);
-		if (got && copy_to_user((char *)ubuf + done, tmp, got) != 0) {
+		if (got && fop_copy_to((char *)ubuf + done, tmp, got) != 0) {
 			vm_destroy(vm);
 			return done ? (ssize_t)done : -EFAULT;
 		}
@@ -2474,7 +2474,7 @@ static ssize_t procfs_pagemap_read(vfs_file_t *f, void *ubuf, size_t len)
 			ent[i] = pagemap_entry(vm, v && v->vaddr <= a ? v : NULL, a, show_pfn);
 		}
 		spin_unlock_irq(&vm->fault_lock, lf);
-		if (copy_to_user((char *)ubuf + done, ent, (size_t)n * 8) != 0) {
+		if (fop_copy_to((char *)ubuf + done, ent, (size_t)n * 8) != 0) {
 			vm_destroy(vm);
 			return done ? (ssize_t)done : -EFAULT;
 		}
@@ -2823,7 +2823,7 @@ static ssize_t procfs_fdinfo_read(vfs_file_t *f, void *buf, size_t len)
 	if (f->pos >= (off_t)n) return 0;
 	size_t avail = (size_t)(n - f->pos);
 	if (len > avail) len = avail;
-	if (copy_fop_to_user(buf, tmp + f->pos, len) != 0) return -EFAULT;
+	if (fop_copy_to(buf, tmp + f->pos, len) != 0) return -EFAULT;
 	f->pos += (off_t)len;
 	return (ssize_t)len;
 }
@@ -3440,7 +3440,7 @@ static ssize_t procfs_timens_off_read(vfs_file_t *f, void *buf, size_t len)
 	if (f->pos >= (off_t)n) return 0;
 	size_t avail = (size_t)(n - f->pos);
 	if (len > avail) len = avail;
-	if (copy_fop_to_user(buf, tmp + f->pos, len) != 0) return -EFAULT;
+	if (fop_copy_to(buf, tmp + f->pos, len) != 0) return -EFAULT;
 	f->pos += (off_t)len;
 	return (ssize_t)len;
 }
@@ -3456,7 +3456,7 @@ static ssize_t procfs_timens_off_write(vfs_file_t *f, const void *buf, size_t le
 
 	char kb[128];
 	if (len >= sizeof(kb)) len = sizeof(kb) - 1;
-	if (copy_fop_from_user(kb, buf, len) != 0) { if (pid) proc_put(p); return -EFAULT; }
+	if (fop_copy_from(kb, buf, len) != 0) { if (pid) proc_put(p); return -EFAULT; }
 	kb[len] = '\0';
 
 	/* each line "<clock> <sec> <nsec>", the clock by name or by number, as Linux's
@@ -3531,7 +3531,7 @@ static ssize_t procfs_uidmap_read(vfs_file_t *f, void *buf, size_t len)
 	if (f->pos >= (off_t)n) return 0;
 	size_t avail = (size_t)(n - f->pos);
 	if (len > avail) len = avail;
-	if (copy_to_user(buf, tmp + f->pos, len) != 0) return -EFAULT;
+	if (fop_copy_to(buf, tmp + f->pos, len) != 0) return -EFAULT;
 	f->pos += (off_t)len;
 	return (ssize_t)len;
 }
@@ -3544,7 +3544,7 @@ static ssize_t procfs_uidmap_write(vfs_file_t *f, const void *buf, size_t len)
 	if (!p->user_ns) { if (pr->pid) proc_put(p); return -1; }   /* only a non-initial user ns is mappable */
 	char kb[256];
 	size_t n = len < sizeof(kb) - 1 ? len : sizeof(kb) - 1;
-	if (copy_from_user(kb, buf, n) != 0) { if (pr->pid) proc_put(p); return -EFAULT; }
+	if (fop_copy_from(kb, buf, n) != 0) { if (pr->pid) proc_put(p); return -EFAULT; }
 	kb[n] = '\0';
 	int rc = user_ns_map_permitted(task_current(), p->user_ns, kb, pr->is_gid)
 	         ? user_ns_set_map(p->user_ns, kb, pr->is_gid) : -EPERM;
@@ -3565,7 +3565,7 @@ static ssize_t procfs_setgroups_read(vfs_file_t *f, void *buf, size_t len)
 	size_t n = strlen(t);
 	if (f->pos >= (off_t)n) return 0;
 	if (len > n - (size_t)f->pos) len = n - (size_t)f->pos;
-	if (copy_to_user(buf, t + f->pos, len) != 0) return -EFAULT;
+	if (fop_copy_to(buf, t + f->pos, len) != 0) return -EFAULT;
 	f->pos += (off_t)len;
 	return (ssize_t)len;
 }
@@ -3575,7 +3575,7 @@ static ssize_t procfs_setgroups_write(vfs_file_t *f, const void *buf, size_t len
 	procfs_uidmap_priv_t *pr = f->inode->priv;
 	char kb[16];
 	if (len >= sizeof(kb)) return -EINVAL;
-	if (copy_from_user(kb, buf, len) != 0) return -EFAULT;
+	if (fop_copy_from(kb, buf, len) != 0) return -EFAULT;
 	kb[len] = '\0';
 	process_t *p = pr->pid == 0 ? task_current() : proc_get((pid_t)pr->pid);
 	if (!p) return -ESRCH;
@@ -3622,7 +3622,7 @@ static ssize_t procfs_cgroup_read(vfs_file_t *f, void *buf, size_t len)
 	if (f->pos >= (off_t)n) return 0;
 	size_t avail = (size_t)(n - f->pos);
 	if (len > avail) len = avail;
-	if (copy_to_user(buf, tmp + f->pos, len) != 0) return -EFAULT;
+	if (fop_copy_to(buf, tmp + f->pos, len) != 0) return -EFAULT;
 	f->pos += (off_t)len;
 	return (ssize_t)len;
 }
@@ -4887,7 +4887,7 @@ static ssize_t procfs_conf_read(vfs_file_t *f, void *buf, size_t len)
 	size_t n = sizeof(t) - b.rem;
 	if ((uint64_t)f->pos >= n) return 0;
 	size_t k = n - (size_t)f->pos < len ? n - (size_t)f->pos : len;
-	if (copy_fop_to_user(buf, t + f->pos, k) != 0) return -EFAULT;
+	if (fop_copy_to(buf, t + f->pos, k) != 0) return -EFAULT;
 	f->pos += (off_t)k;
 	return (ssize_t)k;
 }
@@ -4926,7 +4926,7 @@ static ssize_t procfs_conf_write(vfs_file_t *f, const void *buf, size_t len)
 	if (c && !capable_task(c, CAP_NET_ADMIN)) return -EPERM;
 	char t[24];
 	size_t n = len < sizeof(t) - 1 ? len : sizeof(t) - 1;
-	if (copy_fop_from_user(t, buf, n) != 0) return -EFAULT;
+	if (fop_copy_from(t, buf, n) != 0) return -EFAULT;
 	t[n] = '\0';
 	char *q = t;
 	while (*q == ' ' || *q == '\t') q++;

@@ -331,7 +331,7 @@ static ssize_t ntfs_read(vfs_file_t *f, void *buf, size_t len)
 		/* one chunk under the lock, so a long read leaves room for lookups */
 		mutex_lock(&sb->lock);
 		long r = ntfs_file_read(sb->v, in->ino, (uint64_t)f->pos, sb->bounce, n);
-		if (r > 0 && copy_fop_to_user(out + done, sb->bounce, (size_t)r) != 0) r = -14;
+		if (r > 0 && fop_copy_to(out + done, sb->bounce, (size_t)r) != 0) r = -14;
 		mutex_unlock(&sb->lock);
 		if (r < 0) return done ? (ssize_t)done : (ssize_t)r;
 		if (!r) break;

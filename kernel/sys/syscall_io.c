@@ -1079,7 +1079,7 @@ static int writev_pipe_atomic(int fd, const iovec_t *iov, int cnt, long *ret)
 		}
 		off += v[i].iov_len;
 	}
-	*ret = vfs_write(fd, kbuf, total);
+	*ret = vfs_kwrite_fd(fd, kbuf, total);
 	kfree(kbuf);
 	return 1;
 }
@@ -1134,7 +1134,7 @@ static int writev_record(int fd, const iovec_t *iov, int cnt, long *ret)
 		}
 		off += v.iov_len;
 	}
-	*ret = vfs_write(fd, kbuf, off);
+	*ret = vfs_kwrite_fd(fd, kbuf, off);
 	kfree(kbuf);
 	return 1;
 }
@@ -1197,9 +1197,9 @@ static long sys_sendfile(int out_fd, int in_fd, long *offset, size_t count)
 		cond_resched();   /* the kernel is not preemptible: a long copy shares the CPU */
 		size_t n = count - sent;
 		if (n > 4096) n = 4096;
-		long r = vfs_read(in_fd, buf, n);
+		long r = vfs_kread_fd(in_fd, buf, n);
 		if (r <= 0) { err = r; break; }
-		long w = vfs_write(out_fd, buf, (size_t)r);
+		long w = vfs_kwrite_fd(out_fd, buf, (size_t)r);
 		if (w < r) {
 			if (w < 0) err = w;
 			else sent += (size_t)w;

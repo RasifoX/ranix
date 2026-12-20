@@ -810,7 +810,7 @@ static ssize_t mice_read(vfs_file_t *file, void *buf, size_t len)
         aux_tail = (aux_tail + 1) % AUX_BUF;
     }
     spin_unlock_irq(&aux_lock, f);
-    if (copy_fop_to_user(buf, tmp, n)) return -14;
+    if (fop_copy_to(buf, tmp, n)) return -14;
     return (ssize_t)n;
 }
 
@@ -859,7 +859,7 @@ static ssize_t mice_write(vfs_file_t *file, const void *buf, size_t len)
     if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -1;
     uint8_t tmp[24];
     if (len > sizeof tmp) len = sizeof tmp;
-    if (copy_fop_from_user(tmp, buf, len)) return -14;
+    if (fop_copy_from(tmp, buf, len)) return -14;
     if (aux_absolute) { inj_abs_bytes(tmp, len); return (ssize_t)len; }
     for (size_t i = 0; i < len; i++) {
         if (!ctl_cmd(0xD3) || !wait_write()) return i ? (ssize_t)i : -5;
@@ -879,7 +879,7 @@ static ssize_t rawkbd_write(vfs_file_t *file, const void *buf, size_t len)
     if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -1;
     uint8_t tmp[24];
     if (len > sizeof tmp) len = sizeof tmp;
-    if (copy_fop_from_user(tmp, buf, len)) return -14;
+    if (fop_copy_from(tmp, buf, len)) return -14;
     for (size_t i = 0; i < len; i++) {
         if (!ctl_cmd(0xD2) || !wait_write()) return i ? (ssize_t)i : -5;
         inj_expect(0);
@@ -897,7 +897,7 @@ static ssize_t rawpad_read(vfs_file_t *file, void *buf, size_t len)
     size_t have = (rawlog_n > RAW_N ? RAW_N : rawlog_n) * 8;
     if ((size_t)file->pos >= have) return 0;
     if (len > have - (size_t)file->pos) len = have - (size_t)file->pos;
-    if (copy_fop_to_user(buf, rawlog + file->pos, len)) return -14;
+    if (fop_copy_to(buf, rawlog + file->pos, len)) return -14;
     file->pos += (off_t)len;
     return (ssize_t)len;
 }

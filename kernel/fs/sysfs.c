@@ -345,7 +345,7 @@ static ssize_t pstore_log_read(vfs_file_t *f, void *buf, size_t len)
 		size_t want = len - done < 4096 ? len - done : 4096;
 		size_t got = pstore_prev_read((uint64_t)f->pos, k, want);
 		if (!got) break;
-		if (copy_fop_to_user((char *)buf + done, k, got) != 0) { buddy_free(ph, 0); return done ? (ssize_t)done : -EFAULT; }
+		if (fop_copy_to((char *)buf + done, k, got) != 0) { buddy_free(ph, 0); return done ? (ssize_t)done : -EFAULT; }
 		f->pos += (off_t)got;
 		done += got;
 	}
@@ -615,7 +615,7 @@ static ssize_t sysfs_file_read(vfs_file_t *f, void *buf, size_t len)
 	if (f->pos < (off_t)n) {
 		size_t avail = (size_t)(n - f->pos);
 		if (len > avail) len = avail;
-		if (copy_fop_to_user(buf, tmp + (size_t)f->pos, len) != 0) { buddy_free(phys, 0); return -EFAULT; }
+		if (fop_copy_to(buf, tmp + (size_t)f->pos, len) != 0) { buddy_free(phys, 0); return -EFAULT; }
 		f->pos += (off_t)len;
 		ret = (ssize_t)len;
 	}
@@ -649,7 +649,7 @@ static ssize_t sysfs_uevent_write(sysfs_priv_t *pr, const void *buf, size_t len)
 {
 	char kbuf[512], env[320], path[256];
 	if (len >= sizeof(kbuf)) return -EINVAL;
-	if (copy_fop_from_user(kbuf, buf, len) != 0) return -EFAULT;
+	if (fop_copy_from(kbuf, buf, len) != 0) return -EFAULT;
 	const char *subsys;
 	int n;
 	if (pr->type == SF_BLK_UEVENT) {
@@ -687,7 +687,7 @@ static ssize_t sysfs_file_write(vfs_file_t *f, const void *buf, size_t len)
 	if (!pr || (pr->type != SF_BACKLIGHT && pr->type != SF_CSTATE && pr->type != SF_NR_HUGEPAGES && pr->type != SF_KEYMAP && pr->type != SF_VOLUME && pr->type != SF_TOUCHPAD && pr->type != SF_ZRAM_DISKSIZE && pr->type != SF_ZRAM_ALGO && pr->type != SF_BLK_IOFAIL)) return -EINVAL;
 	char kbuf[32];
 	size_t n = len < sizeof(kbuf) ? len : sizeof(kbuf);
-	if (copy_fop_from_user(kbuf, buf, n) != 0) return -EFAULT;
+	if (fop_copy_from(kbuf, buf, n) != 0) return -EFAULT;
 	if (pr->type == SF_BLK_IOFAIL) {         /* the next N commands time out (block.c), root's */
 		if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
 		block_device_t *b = block_device_get(pr->dev);

@@ -450,7 +450,7 @@ static uint8_t *read_whole(const char *path, size_t *len)
 	if (!buf) return NULL;
 	int fd = vfs_open(path, O_RDONLY, 0);
 	if (fd < 0) { kfree(buf); return NULL; }
-	ssize_t n = vfs_read(fd, buf, st.size);
+	ssize_t n = vfs_kread_fd(fd, buf, st.size);
 	vfs_close(fd);
 	if (n != (ssize_t)st.size) { kfree(buf); return NULL; }
 	*len = st.size;

@@ -31,7 +31,7 @@ static int src_read(const elf_src_t *s, uint64_t off, void *dst, size_t n)
 	if (vfs_seek(s->fd, (off_t)off, 0) != (off_t)off) return -1;
 	uint8_t *d = dst;
 	while (n) {
-		ssize_t r = vfs_read(s->fd, d, n);
+		ssize_t r = vfs_kread_fd(s->fd, d, n);
 		if (r <= 0) return -1;
 		d += r; n -= (size_t)r;
 	}

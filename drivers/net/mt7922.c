@@ -194,7 +194,7 @@ static uint8_t *mt_read_file(const char *path, size_t *len)
     if (fd < 0) { kfree(buf); return 0; }
     size_t got = 0;
     while (got < (size_t)st.size) {
-        ssize_t n = vfs_read(fd, buf + got, (size_t)st.size - got);
+        ssize_t n = vfs_kread_fd(fd, buf + got, (size_t)st.size - got);
         if (n <= 0) break;
         got += (size_t)n;
     }
@@ -292,7 +292,7 @@ static ssize_t mt_dev_write(vfs_file_t *f, const void *buf, size_t len)
 {
     (void)f;
     char c[8] = {0};
-    if (copy_fop_from_user(c, buf, len < sizeof c - 1 ? len : sizeof c - 1)) return -EFAULT;
+    if (fop_copy_from(c, buf, len < sizeof c - 1 ? len : sizeof c - 1)) return -EFAULT;
     if (memcmp(c, "load", 4) != 0) return -EINVAL;
     if (g.loading) return -EBUSY;
     g.loading = 1;
@@ -309,7 +309,7 @@ static ssize_t mt_dev_read(vfs_file_t *f, void *buf, size_t len)
     mt_diag(&o);
     size_t n = sizeof t - o.rem;
     if (n > len) n = len;
-    return copy_fop_to_user(buf, t, n) ? -EFAULT : (ssize_t)n;
+    return fop_copy_to(buf, t, n) ? -EFAULT : (ssize_t)n;
 }
 
 static vfs_fops_t mt_fops = {

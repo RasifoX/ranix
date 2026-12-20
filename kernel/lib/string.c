@@ -87,16 +87,52 @@ long __put_user_n(void *dst, const void *src, size_t n)
 	return __copy_user(dst, (void *)src, n) ? -1 : 0;
 }
 
-long copy_fop_to_user(void *dst, const void *src, size_t n)
+/* include/kernel/hal.h, "File operation buffers" */
+long copy_to_buf(void *buf, const void *src, size_t n, int kind)
 {
-	if (!access_ok(dst, n)) { memcpy(dst, src, n); return 0; }
-	return __copy_user(dst, src, n) ? -1 : 0;
+	if (!n) return 0;
+	if (kind == BUF_KERNEL) {
+		if (access_ok(buf, n)) return -1;   /* a kernel caller never hands over user memory */
+		memcpy(buf, src, n);
+		return 0;
+	}
+	if (!access_ok(buf, n)) return -1;
+	return __copy_user(buf, src, n) ? -1 : 0;
 }
 
-long copy_fop_from_user(void *dst, const void *src, size_t n)
+long copy_from_buf(void *dst, const void *buf, size_t n, int kind)
 {
-	if (!access_ok(src, n)) { memcpy(dst, src, n); return 0; }
-	return __copy_user(dst, src, n) ? -1 : 0;
+	if (!n) return 0;
+	if (kind == BUF_KERNEL) {
+		if (access_ok(buf, n)) return -1;
+		memcpy(dst, buf, n);
+		return 0;
+	}
+	if (!access_ok(buf, n)) return -1;
+	return __copy_user(dst, buf, n) ? -1 : 0;
+}
+
+/* Per task, so a call that sleeps keeps its kind. No task yet (early boot): the
+ * kernel's. The syscall exit path clears a kind left set (kernel/syscall.c). */
+int fop_kbuf(void)
+{
+	process_t *p = task_current();
+	return p ? p->fop_kbuf : BUF_KERNEL;
+}
+
+int fop_kbuf_enter(void)
+{
+	process_t *p = task_current();
+	if (!p) return BUF_KERNEL;
+	int saved = p->fop_kbuf;
+	p->fop_kbuf = BUF_KERNEL;
+	return saved;
+}
+
+void fop_kbuf_leave(int saved)
+{
+	process_t *p = task_current();
+	if (p) p->fop_kbuf = (uint8_t)saved;
 }
 
 long strncpy_from_user(char *dst, const char *src, size_t n)

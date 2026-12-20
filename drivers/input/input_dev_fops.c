@@ -95,7 +95,7 @@ static ssize_t idev_read(vfs_file_t *f, void *buf, size_t len)
 		n += rec;
 	}
 	spin_unlock_irq(&d->lock, fl);
-	return copy_fop_to_user(buf, k, n) ? -EFAULT : (ssize_t)n;
+	return fop_copy_to(buf, k, n) ? -EFAULT : (ssize_t)n;
 }
 
 /* Events written to an evdev node go to the device as if its driver had
@@ -110,7 +110,7 @@ static ssize_t evd_write(vfs_file_t *f, const void *buf, size_t len)
 	size_t done = 0;
 	while (done + sizeof(struct input_event) <= len) {
 		struct input_event e;
-		if (copy_fop_from_user(&e, (const uint8_t *)buf + done, sizeof e)) return done ? (ssize_t)done : -EFAULT;
+		if (fop_copy_from(&e, (const uint8_t *)buf + done, sizeof e)) return done ? (ssize_t)done : -EFAULT;
 		if (e.type == EV_SYN && e.code == 0) input_dev_sync(d);
 		else if (e.type != EV_SYN) input_dev_report(d, e.type, e.code, e.value);
 		done += sizeof e;

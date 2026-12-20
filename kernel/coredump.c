@@ -128,7 +128,7 @@ static int core_write(int fd, const void *kbuf, size_t len)
 {
 	const uint8_t *p = kbuf;
 	while (len) {
-		ssize_t w = vfs_write(fd, p, len);
+		ssize_t w = vfs_kwrite_fd(fd, p, len);
 		if (w <= 0) return -1;
 		p += w; len -= (size_t)w;
 	}

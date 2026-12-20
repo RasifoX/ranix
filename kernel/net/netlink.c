@@ -1029,7 +1029,7 @@ int netlink_post(socket_t *s, const void *data, uint32_t n)
 }
 
 long netlink_recv(socket_t *s, const k_iovec *iov, uint64_t niov, int flags,
-                  int nonblock, int *out_flags, nl_from_t *from)
+                  int nonblock, int *out_flags, nl_from_t *from, int kind)
 {
     uint64_t deadline = s->rcv_timeo ? kernel_ticks + s->rcv_timeo : 0;
     int peek = flags & MSG_PEEK_;
@@ -1086,7 +1086,7 @@ long netlink_recv(socket_t *s, const k_iovec *iov, uint64_t niov, int flags,
     for (uint64_t i = 0; i < niov && done < total; i++) {
         uint32_t c = total - done;
         if (iov[i].len < c) c = (uint32_t)iov[i].len;
-        if (c && copy_fop_to_user(iov[i].base, src + done, c) != 0) { ret = -14; goto out; }
+        if (c && copy_to_buf(iov[i].base, src + done, c, kind) != 0) { ret = -14; goto out; }
         done += c;
     }
     *out_flags = (done < total) ? MSG_TRUNC_ : 0;

@@ -796,6 +796,12 @@ ssize_t    vfs_file_write(vfs_file_t *f, const void *buf, size_t len, off_t *pos
 off_t      vfs_seek(int fd, off_t off, int whence);
 ssize_t vfs_pread(int fd, void *buf, size_t len, off_t off);          /* the shared position untouched */
 ssize_t vfs_pwrite(int fd, const void *buf, size_t len, off_t off);
+/* The same on the kernel's own memory (hal.h, "File operation buffers"): the
+ * file operation of an open file, and read/write of a descriptor */
+ssize_t    vfs_kread(vfs_file_t *f, void *kbuf, size_t len);
+ssize_t    vfs_kwrite(vfs_file_t *f, const void *kbuf, size_t len);
+ssize_t    vfs_kread_fd(int fd, void *kbuf, size_t len);
+ssize_t    vfs_kwrite_fd(int fd, const void *kbuf, size_t len);
 int        vfs_mkdir(const char *path, mode_t mode);
 int        vfs_mkfifo(const char *path, mode_t mode);
 int        vfs_mknod(const char *path, mode_t mode, dev_t dev);

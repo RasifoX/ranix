@@ -180,7 +180,7 @@ int devfs_register_device_gid(const char *n, uint32_t m, int g, uint32_t dv, vfs
 { (void)m; (void)g; (void)dv; if (!strcmp(n, "mixer")) mixer = f; else dsp = f; return 0; }
 pid_t proc_create(const char *n, void (*fn)(void)) { (void)n; thread_fn = fn; return 1; }
 int task_has_actionable_signal(void) { return 0; }
-int copy_fop_from_user(void *d, const void *s, size_t n) { memcpy(d, s, n); return 0; }
+int fop_copy_from(void *d, const void *s, size_t n) { memcpy(d, s, n); return 0; }
 int copy_from_user(void *d, const void *s, size_t n) { memcpy(d, s, n); return 0; }
 int copy_to_user(void *d, const void *s, size_t n) { memcpy(d, s, n); return 0; }
 static hwdiag_fn diag;

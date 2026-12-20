@@ -399,7 +399,7 @@ static ssize_t tty_read(vfs_file_t *f, void *buf, size_t len)
         spin_unlock_irq(&t->lock, flags);
 
         if (got) {
-            if (copy_fop_to_user(b + copied, chunk, got))
+            if (fop_copy_to(b + copied, chunk, got))
                 return copied ? (ssize_t)copied : -14;
             copied += got;
             continue;
@@ -510,7 +510,7 @@ static ssize_t tty_write_local(vfs_file_t *f, const void *buf, size_t len)
         if (want > sizeof(kb) - carry_n) want = sizeof(kb) - carry_n;
         char *p = kb;
         for (size_t i = 0; i < carry_n; i++) p[i] = carry[i];
-        if (copy_fop_from_user(kb + carry_n, (const char *)buf + off, want)) return -EFAULT;
+        if (fop_copy_from(kb + carry_n, (const char *)buf + off, want)) return -EFAULT;
         size_t total = carry_n + want;
 
         for (size_t i = 0; i + 3 < total; i++) {

@@ -165,15 +165,26 @@ long __put_user_n(void *dst, const void *src, size_t n);
 #define put_user(x, ptr) \
 	({ __typeof__(*(ptr)) __pu_v = (x); __put_user_n((ptr), &__pu_v, sizeof(*(ptr))); })
 
-/* Fop read/write funnel. A vfs fops ->read/->write buffer may be a user pointer
- * (the read(2)/write(2) data path) OR a kernel pointer (vfs_kernel_install,
- * file-backed mmap page fill, overlay copy-up, io_uring). Route user addresses
- * through the extable-protected copy; fall back to memcpy for kernel addresses.
- * Behavior-preserving with SMAP/PAN off. Returns 0 on success, -1 on fault.
- * Only for a buffer the syscall already checked (read/write: access_ok); never
- * for an ioctl or other raw argument, which could then name kernel memory. */
-long copy_fop_to_user(void *dst, const void *src, size_t n);
-long copy_fop_from_user(void *dst, const void *src, size_t n);
+/* File operation buffers. A vfs fops ->read/->write (and the socket, pipe and
+ * device code under it) is handed either the calling program's memory (the
+ * read(2)/write(2) family, io_uring) or memory of the kernel's own (exec,
+ * sendfile, splice, copy-up, page fill, coredump). The kind is never guessed
+ * from the address: a kernel caller says so for the span of its call, and
+ * everything else is the caller's memory.
+ *   kbuf = fop_kbuf_enter(); r = vfs_read(fd, kernel_buf, n); fop_kbuf_leave(kbuf);
+ * fop_copy_to/fop_copy_from copy into/out of the current call's buffer: a user
+ * buffer only inside user space and through the fault-fixed copy, a kernel
+ * buffer only outside it. copy_to_buf/copy_from_buf take the kind explicitly
+ * (BUF_USER, BUF_KERNEL) for code that already knows it. All return 0, or -1
+ * when the buffer is not of its kind or faults. */
+enum { BUF_USER = 0, BUF_KERNEL = 1 };
+long copy_to_buf(void *buf, const void *src, size_t n, int kind);
+long copy_from_buf(void *dst, const void *buf, size_t n, int kind);
+int  fop_kbuf(void);            /* the kind of the current call's buffer */
+int  fop_kbuf_enter(void);      /* buffers are the kernel's until leave; returns what to restore */
+void fop_kbuf_leave(int saved);
+#define fop_copy_to(buf, src, n)   copy_to_buf((buf), (src), (n), fop_kbuf())
+#define fop_copy_from(dst, buf, n) copy_from_buf((dst), (buf), (n), fop_kbuf())
 
 /* Register access abstractions */
 static inline uint32_t reg_read32(uint64_t addr) {

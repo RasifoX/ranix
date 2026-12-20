@@ -160,12 +160,12 @@ static ssize_t blkdev_read(vfs_file_t *f, void *buf, size_t len)
         if (bulk && !off && whole) {
             if (block_read(bd, lba, bulk, whole / BLOCK_SIZE) != 0) break;
             chunk = whole;
-            if (copy_fop_to_user(out + done, bulk, chunk) != 0) { err = -14; break; }
+            if (fop_copy_to(out + done, bulk, chunk) != 0) { err = -14; break; }
         } else {
             if (block_read(bd, lba, sect, 1) != 0) break;
             chunk = BLOCK_SIZE - off;
             if (chunk > len - done) chunk = len - done;
-            if (copy_fop_to_user(out + done, sect + off, chunk) != 0) { err = -14; break; }
+            if (fop_copy_to(out + done, sect + off, chunk) != 0) { err = -14; break; }
         }
         done += chunk;
     }
@@ -202,13 +202,13 @@ static ssize_t blkdev_write(vfs_file_t *f, const void *buf, size_t len)
         size_t chunk;
         if (bulk && !off && whole) {
             chunk = whole;
-            if (copy_fop_from_user(bulk, in + done, chunk) != 0) { err = -14; break; }
+            if (fop_copy_from(bulk, in + done, chunk) != 0) { err = -14; break; }
             if (block_write(bd, lba, bulk, chunk / BLOCK_SIZE) != 0) break;
         } else {
             chunk = BLOCK_SIZE - off;
             if (chunk > len - done) chunk = len - done;
             if (chunk != BLOCK_SIZE && block_read(bd, lba, sect, 1) != 0) break;
-            if (copy_fop_from_user(sect + off, in + done, chunk) != 0) { err = -14; break; }
+            if (fop_copy_from(sect + off, in + done, chunk) != 0) { err = -14; break; }
             if (block_write(bd, lba, sect, 1) != 0) break;
         }
         done += chunk;

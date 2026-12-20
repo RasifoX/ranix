@@ -45,8 +45,9 @@ page_t *paddr_to_page(uint64_t pa) { return &pg; }
 int cgroup_charge_file(void **o, long h, long n) { return 0; }
 void cgroup_file_release(void *o, long n) {}
 void cgroup_file_uncharge(void *o, long n) {}
-long copy_fop_to_user(void *d, const void *s, size_t n) { memcpy(d, s, n); return 0; }
-long copy_fop_from_user(void *d, const void *s, size_t n) { memcpy(d, s, n); return 0; }
+long copy_to_buf(void *d, const void *s, size_t n, int kind) { (void)kind; memcpy(d, s, n); return 0; }
+long copy_from_buf(void *d, const void *s, size_t n, int kind) { (void)kind; memcpy(d, s, n); return 0; }
+int fop_kbuf(void) { return BUF_KERNEL; }
 void *kmalloc(size_t n) { return malloc(n); }
 void kfree(void *p) { free(p); }
 int kprintf(const char *f, ...) { return 0; }

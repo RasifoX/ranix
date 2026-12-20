@@ -115,7 +115,7 @@ static int loop_read(block_device_t *bd, uint64_t lba, void *buf, uint64_t count
 	lo->file->pos = (off_t)(lo->offset + lba * BLOCK_SIZE);
 	size_t done = 0;
 	while (done < len) {
-		ssize_t n = lo->file->inode->fops->read(lo->file, (uint8_t *)buf + done, len - done);
+		ssize_t n = vfs_kread(lo->file, (uint8_t *)buf + done, len - done);
 		if (n < 0) return -EIO;
 		if (n == 0) break;
 		done += (size_t)n;
@@ -133,7 +133,7 @@ static int loop_write(block_device_t *bd, uint64_t lba, const void *buf, uint64_
 	lo->file->pos = (off_t)(lo->offset + lba * BLOCK_SIZE);
 	size_t done = 0;
 	while (done < len) {
-		ssize_t n = lo->file->inode->fops->write(lo->file, (const uint8_t *)buf + done, len - done);
+		ssize_t n = vfs_kwrite(lo->file, (const uint8_t *)buf + done, len - done);
 		if (n <= 0) return -EIO;
 		done += (size_t)n;
 	}

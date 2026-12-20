@@ -1839,12 +1839,12 @@ static ssize_t ext2_read(vfs_file_t *f, void *buf, size_t len)
 		if (!phys_blk) {   /* a hole */
 			if (!zero && !(zero = ext2_alloc_page())) break;
 			memset(zero, 0, copy);
-			if (copy_fop_to_user((uint8_t *)buf + done, zero, copy) != 0) { err = -14; break; }
+			if (fop_copy_to((uint8_t *)buf + done, zero, copy) != 0) { err = -14; break; }
 		} else {
 			uint64_t left = (size - pos - 1) / fs->block_size;
 			bc_ent_t *e = bget_file(fs, in, log_blk, phys_blk, left);
 			if (!e) break;
-			int r = copy_fop_to_user((uint8_t *)buf + done, e->buf + blk_off, copy);
+			int r = fop_copy_to((uint8_t *)buf + done, e->buf + blk_off, copy);
 			bput(fs, e);
 			if (r != 0) { err = -14; break; }
 		}
@@ -3237,7 +3237,7 @@ static ssize_t ext2_write(vfs_file_t *f, const void *buf, size_t len)
 		if (!e) e = chunk == fs->block_size ? bnew_key(fs, phys, lbn) : bget_key(fs, phys, lbn);
 		if (!e) { err = -5; break; }
 		e->data = 1;
-		int r = copy_fop_from_user(e->buf + boff, src + done, chunk);
+		int r = fop_copy_from(e->buf + boff, src + done, chunk);
 		bdirty(fs, e);
 		bput(fs, e);
 		if (r != 0) { err = -14; break; }

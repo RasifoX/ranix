@@ -136,16 +136,16 @@ static long ring_to_user(const pipe_t *pipe, uint32_t pos, uint8_t *dst, uint32_
 {
     uint32_t a = pipe->size - pos;
     if (a > n) a = n;
-    if (copy_fop_to_user(dst, pipe->buffer + pos, a)) return -1;
-    return n > a && copy_fop_to_user(dst + a, pipe->buffer, n - a) ? -1 : 0;
+    if (fop_copy_to(dst, pipe->buffer + pos, a)) return -1;
+    return n > a && fop_copy_to(dst + a, pipe->buffer, n - a) ? -1 : 0;
 }
 
 static long ring_from_user(pipe_t *pipe, uint32_t pos, const uint8_t *src, uint32_t n)
 {
     uint32_t a = pipe->size - pos;
     if (a > n) a = n;
-    if (copy_fop_from_user(pipe->buffer + pos, src, a)) return -1;
-    return n > a && copy_fop_from_user(pipe->buffer, src + a, n - a) ? -1 : 0;
+    if (fop_copy_from(pipe->buffer + pos, src, a)) return -1;
+    return n > a && fop_copy_from(pipe->buffer, src + a, n - a) ? -1 : 0;
 }
 
 static void *pipe_buffer_alloc(pipe_t *pipe)

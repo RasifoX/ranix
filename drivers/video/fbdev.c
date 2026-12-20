@@ -119,7 +119,7 @@ static ssize_t fbdev_read(vfs_file_t *file, void *buf, size_t len)
 	uint64_t total = global_fb.fb_size, p = (uint64_t)file->pos;
 	if (!global_fb.fb || p >= total) return 0;
 	if (len > total - p) len = (size_t)(total - p);
-	if (copy_fop_to_user(buf, (uint8_t *)global_fb.fb + p, len)) return -EFAULT;
+	if (fop_copy_to(buf, (uint8_t *)global_fb.fb + p, len)) return -EFAULT;
 	file->pos += (off_t)len;
 	return (ssize_t)len;
 }
@@ -135,7 +135,7 @@ static ssize_t fbdev_write(vfs_file_t *file, const void *buf, size_t len)
 		if (!err) err = -ENOSPC;
 		len = (size_t)(total - p);
 	}
-	if (len && copy_fop_from_user((uint8_t *)global_fb.fb + p, buf, len)) return -EFAULT;
+	if (len && fop_copy_from((uint8_t *)global_fb.fb + p, buf, len)) return -EFAULT;
 	file->pos += (off_t)len;
 	return len ? (ssize_t)len : err;
 }

@@ -18,6 +18,7 @@
 #include <kernel/sync.h>
 #include <kernel/time.h>
 #include <kernel/vfs.h>
+#include <kernel/hal.h>
 #include <kernel/lib/string.h>
 #include <kernel/board.h>
 
@@ -122,7 +123,9 @@ static void acct_write(process_t *p, vfs_file_t *f, const acct_v3_t *a)
 {
 	uint64_t lim = p->rlim_cur[RLIMIT_FSIZE];
 	p->rlim_cur[RLIMIT_FSIZE] = RLIM_INFINITY;
+	int k = fop_kbuf_enter();   /* the record is kernel memory */
 	vfs_file_write(f, a, sizeof(*a), NULL);
+	fop_kbuf_leave(k);
 	p->rlim_cur[RLIMIT_FSIZE] = lim;
 }
 

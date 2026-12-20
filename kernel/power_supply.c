@@ -159,7 +159,7 @@ static ssize_t file_read(vfs_file_t *f, void *buf, size_t len)
 	if (f->pos >= len_txt) return 0;
 	size_t c = (size_t)(len_txt - f->pos);
 	if (c > len) c = len;
-	if (copy_fop_to_user(buf, tmp + f->pos, c) != 0) return -EFAULT;
+	if (fop_copy_to(buf, tmp + f->pos, c) != 0) return -EFAULT;
 	f->pos += (off_t)c;
 	return (ssize_t)c;
 }

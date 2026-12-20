@@ -73,12 +73,14 @@ static vfs_fops_t null_fops = {
 static ssize_t zero_read(vfs_file_t *f, void *buf, size_t len)
 {
 	(void)f;
-	if (!access_ok(buf, len)) { memset(buf, 0, len); return (ssize_t)len; }
-	char z[256] = {0};
+	/* the kernel's buffer (splice, sendfile) in one pass; the kind decides, the
+	 * address only has to agree with it, as in copy_to_buf */
+	if (fop_kbuf() && !access_ok(buf, len)) { memset(buf, 0, len); return (ssize_t)len; }
+	static const char z[1024];
 	size_t done = 0;
 	while (done < len) {
 		size_t n = len - done < sizeof(z) ? len - done : sizeof(z);
-		if (copy_fop_to_user((uint8_t *)buf + done, z, n) != 0) break;
+		if (fop_copy_to((uint8_t *)buf + done, z, n) != 0) break;
 		done += n;
 	}
 	return (ssize_t)done;
@@ -182,13 +184,13 @@ static vfs_fops_t full_fops = {
 static ssize_t urandom_read(vfs_file_t *f, void *buf, size_t len)
 {
 	(void)f;
-	if (!access_ok(buf, len)) { csprng_bytes(buf, len); return (ssize_t)len; }
+	if (fop_kbuf() && !access_ok(buf, len)) { csprng_bytes(buf, len); return (ssize_t)len; }   /* as zero_read */
 	uint8_t tmp[256];
 	size_t done = 0;
 	while (done < len) {
 		size_t n = len - done < sizeof(tmp) ? len - done : sizeof(tmp);
 		csprng_bytes(tmp, n);
-		if (copy_fop_to_user((uint8_t *)buf + done, tmp, n) != 0) break;
+		if (fop_copy_to((uint8_t *)buf + done, tmp, n) != 0) break;
 		done += n;
 	}
 	return (ssize_t)done;
@@ -300,9 +302,9 @@ static ssize_t kmsg_read(vfs_file_t *f, void *buf, size_t len)
 	head[h++] = '-'; head[h++] = ';';
 	if (h + (size_t)ll + 1 > len) return -EINVAL;   /* f->pos unchanged */
 	char nl = '\n';
-	if (copy_fop_to_user(buf, head, h) != 0 ||
-	    copy_fop_to_user((char *)buf + h, l, (size_t)ll) != 0 ||
-	    copy_fop_to_user((char *)buf + h + ll, &nl, 1) != 0) return -EFAULT;
+	if (fop_copy_to(buf, head, h) != 0 ||
+	    fop_copy_to((char *)buf + h, l, (size_t)ll) != 0 ||
+	    fop_copy_to((char *)buf + h + ll, &nl, 1) != 0) return -EFAULT;
 	f->pos = (off_t)pos;
 	return (ssize_t)(h + (size_t)ll + 1);
 }
@@ -354,7 +356,7 @@ static ssize_t kmsg_write(vfs_file_t *f, const void *buf, size_t len)
 	static char kb[KMSG_RECORD_MAX + 1];
 	static mutex_t kmsg_wlock = MUTEX_INIT;   /* for kb */
 	mutex_lock(&kmsg_wlock);
-	if (copy_fop_from_user(kb, buf, len) != 0) { mutex_unlock(&kmsg_wlock); return -EFAULT; }
+	if (fop_copy_from(kb, buf, len) != 0) { mutex_unlock(&kmsg_wlock); return -EFAULT; }
 	size_t i = 0;
 	while (i < len) {
 		size_t pl = 0;

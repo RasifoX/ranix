@@ -1550,6 +1550,12 @@ void syscall_handle(arch_context_t *ctx)
 	task_current()->sys_eintr_final = 0;
 	task_current()->sys_nointr = 0;
 	syscall_freeze_wait();
+	/* a kernel caller's buffer kind ends with its call (hal.h): user code never
+	 * runs with its buffers taken for the kernel's */
+	if (task_current()->fop_kbuf) {
+		kprintf(KERN_WARN "syscall %ld: kernel buffer kind left set\n", n);
+		task_current()->fop_kbuf = BUF_USER;
+	}
 	task_current()->in_syscall = 0;
 	ptrace_stop_check(ctx, 1);
 }

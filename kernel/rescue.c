@@ -497,7 +497,7 @@ static ssize_t rdev_read(vfs_file_t *f, void *buf, size_t len)
 	if ((size_t)f->pos >= o.len) return 0;
 	size_t n = o.len - (size_t)f->pos;
 	if (n > len) n = len;
-	if (copy_fop_to_user(buf, b + f->pos, n)) return -EFAULT;
+	if (fop_copy_to(buf, b + f->pos, n)) return -EFAULT;
 	f->pos += (off_t)n;
 	return (ssize_t)n;
 }
@@ -509,7 +509,7 @@ static ssize_t rdev_write(vfs_file_t *f, const void *buf, size_t len)
 	char b[160];
 	size_t want = len;                 /* report the whole write, newline included */
 	if (len >= sizeof b) return -EINVAL;
-	if (copy_fop_from_user(b, buf, len)) return -EFAULT;
+	if (fop_copy_from(b, buf, len)) return -EFAULT;
 	b[len] = 0;
 	while (len && (b[len - 1] == '\n' || b[len - 1] == ' ')) b[--len] = 0;
 	uint8_t k[32];

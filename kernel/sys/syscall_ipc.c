@@ -1617,7 +1617,7 @@ static long mq_send_k(int fd, const char *umsg, size_t len, uint32_t prio, const
     if ((long)len > mq->msgsize) { fput(file); return -EMSGSIZE; }
     mq_msg_t *m = kmalloc(sizeof(*m) + (len ? len : 1));
     if (!m) { fput(file); return -ENOMEM; }
-    /* the caller's memory only: copy_fop would take a kernel address too (test_uaccess) */
+    /* the caller's memory: a syscall argument, not a file operation buffer */
     if (len && copy_from_user(m->data, umsg, len) != 0) { kfree(m); fput(file); return -EFAULT; }
     m->len = len;
     m->prio = prio;
@@ -1702,7 +1702,7 @@ static ssize_t mqfd_read(vfs_file_t *file, void *buf, size_t len)
     int n = (int)o.len;
     if (file->pos >= n) return 0;
     size_t c = (size_t)(n - file->pos) < len ? (size_t)(n - file->pos) : len;
-    if (copy_fop_to_user(buf, line + file->pos, c) != 0) return -EFAULT;
+    if (fop_copy_to(buf, line + file->pos, c) != 0) return -EFAULT;
     file->pos += (off_t)c;
     return (ssize_t)c;
 }
@@ -2289,7 +2289,7 @@ static ssize_t mqfs_file_read(vfs_file_t *fl, void *buf, size_t len)
     if (fl->pos >= (off_t)n) return 0;
     size_t avail = (size_t)n - (size_t)fl->pos;
     if (len > avail) len = avail;
-    if (copy_fop_to_user(buf, tmp + fl->pos, len) != 0) return -EFAULT;
+    if (fop_copy_to(buf, tmp + fl->pos, len) != 0) return -EFAULT;
     fl->pos += (off_t)len;
     return (ssize_t)len;
 }

@@ -172,7 +172,7 @@ static ssize_t thermal_read(vfs_file_t *f, void *buf, size_t len)
 	if (f->pos >= n) return 0;
 	size_t c = (size_t)(n - f->pos);
 	if (c > len) c = len;
-	if (copy_fop_to_user(buf, o + f->pos, c) != 0) return -14;
+	if (fop_copy_to(buf, o + f->pos, c) != 0) return -14;
 	f->pos += (off_t)c;
 	return (ssize_t)c;
 }

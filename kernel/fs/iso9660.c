@@ -18,6 +18,8 @@
 #include <kernel/mm/heap.h>
 #include <kernel/lib/string.h>
 #include <kernel/kprintf.h>
+#include <kernel/hal.h>
+#include <kernel/errno.h>
 
 #ifndef S_IFDIR
 #define S_IFDIR 0040000
@@ -152,7 +154,10 @@ static ssize_t iso_read(vfs_file_t *f, void *buf, size_t len)
 		if (iso_rd(pv->fs, pv->extent + s, sec) != 0) break;
 		uint32_t n = ISO_SECTOR - soff;
 		if (n > len - done) n = (uint32_t)(len - done);
-		memcpy((uint8_t *)buf + done, sec + soff, n);
+		if (fop_copy_to((uint8_t *)buf + done, sec + soff, n) != 0) {
+			if (!done) return -EFAULT;
+			break;
+		}
 		done += n;
 	}
 	f->pos += (off_t)done;
