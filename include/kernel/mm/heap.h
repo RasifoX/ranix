@@ -9,6 +9,7 @@
 
 void heap_init(void);
 void heap_trace_init(void);   /* after the command line: ranix.test_hooks or ranix.kfree_trace keep kfree's deep trail */
+void heap_test_selflink(void);   /* test kernels: PR_RANIX_TEST_HOOK 32 (kernel/mm/heap.c) */
 void *kmalloc(size_t size);
 void *kmalloc_buf(size_t size);   /* not zeroed: a buffer filled before it is read (paths) */
 void kfree(void *ptr);

@@ -20,6 +20,7 @@
 #include <kernel/psi.h>
 #include <kernel/mm/pmm.h>
 #include <kernel/mm/buddy.h>
+#include <kernel/mm/heap.h>
 #include <kernel/proc.h>
 #include <kernel/cgroup.h>
 #include <kernel/board.h>
@@ -418,11 +419,14 @@ static void kswapd(void)
  * (kernel/fs/pty.c), 4 a pause in rename between the filesystem's answer and
  * the dentry update (kernel/vfs.c), 8 the same between a create's answer and
  * caching the new name (kernel/vfs.c), 16 the same in a remove between
- * detaching the name's dentries and the filesystem's answer, 0 none. */
+ * detaching the name's dentries and the filesystem's answer, 32 at once a free
+ * slab chunk that links to itself (kernel/mm/heap.c: the kernel must stop and
+ * name it, not loop), 0 none. */
 long swap_test_hook_set(uint64_t on)
 {
 	process_t *p = task_current();
-	if (!cmdline_has("ranix.test_hooks") || on > 31 || !p || !p->vm) return -EINVAL;
+	if (!cmdline_has("ranix.test_hooks") || on > 63 || !p || !p->vm) return -EINVAL;
+	if (on & 32) heap_test_selflink();
 	p->vm->test_hook = (uint32_t)on;
 	return 0;
 }

@@ -87,6 +87,7 @@ size_t kmalloc_footprint(size_t size)
 }
 
 static void slab_link_check(slab_node_t *chunk, uint32_t cls);   /* below, by the free ring */
+static void slab_list_cycle_check(uint32_t cls);
 /* the lowest and highest slab page made (heap_lock): a free chunk's link must
  * fall between them before its page header is read */
 static uint64_t slab_lo = ~0ULL, slab_hi;
@@ -390,7 +391,9 @@ static void slab_link_check(slab_node_t *chunk, uint32_t cls)
 {
 	uint64_t v = (uint64_t)chunk->next;
 	if (!v) return;
-	int ok = (v & 7) == 0 && v >= slab_lo && v < slab_hi;
+	/* a link to itself passes every range check but loops the list for ever: a
+	 * structure that starts with a list head made the freed chunk point at itself */
+	int ok = (v & 7) == 0 && v >= slab_lo && v < slab_hi && v != (uint64_t)chunk;
 	if (ok) {
 		slab_page_hdr_t *ph = page_hdr_of((void *)v);
 		ok = ph->page_magic == SLAB_PAGE_MAGIC && ph->class_idx == cls;
@@ -406,6 +409,54 @@ static void slab_link_check(slab_node_t *chunk, uint32_t cls)
 	}
 	kprintf(KERN_ERR "heap: free chunk %p (class %u, %u bytes) links to %p: written after its free, which was by",
 	        (void *)chunk, cls, (unsigned)size_classes[cls], (void *)v);
+	heap_say_sym(" ", by[0]); heap_say_sym(" <- ", by[1]); heap_say_sym(" <- ", by[2]);
+	kprintf(KERN_ERR "\n");
+	kpanic("heap: a free chunk was written after its free");
+}
+
+/* Test kernels only (PR_RANIX_TEST_HOOK 32): a chunk freed and then written as a
+ * list head made empty (pointing at itself), as a use after free does. The next
+ * allocation of its class must stop and say so. */
+void heap_test_selflink(void)
+{
+	void *keep = kmalloc(200), *p = kmalloc(200);   /* keep holds the page */
+	if (!keep || !p) { kfree(keep); kfree(p); return; }
+	kfree(p);   /* now the head of its class's free list */
+	slab_node_t *n = (slab_node_t *)((heap_header_t *)p - 1);
+	n->next = n;
+	kfree(kmalloc(200));
+	kfree(keep);
+}
+
+/* Brent's cycle search over one class's free list (heap_lock held): a chunk
+ * written after its free can link back into the list, and the page-return walk
+ * in kfree then never ends with interrupts off, wedging every CPU that waits for
+ * this one (12-20 Casper: a cross-CPU watchdog panic with no culprit named).
+ * Found, the chunk where the loop closes is reported like any bad link. */
+static void slab_list_cycle_check(uint32_t cls)
+{
+	slab_node_t *slow = free_lists[cls], *fast = slow;
+	uint64_t power = 1, lam = 1;
+	if (!fast) return;
+	for (fast = fast->next; fast; fast = fast->next) {
+		if (fast == slow) break;
+		if (lam == power) { slow = fast; power <<= 1; lam = 0; }
+		lam++;
+	}
+	if (!fast) return;
+	/* slow is on the loop: find the chunk whose link closes it */
+	slab_node_t *c = slow;
+	while (c->next != slow) c = c->next;
+	void *by[3] = {0};
+	for (uint32_t k = 1; k <= FREE_RING && k <= free_at; k++) {
+		uint32_t j = (free_at - k) % FREE_RING;
+		if (free_ring[j].ptr == (void *)((heap_header_t *)slow + 1)) {
+			by[0] = free_ring[j].by; by[1] = free_ring[j].by1; by[2] = free_ring[j].by2;
+			break;
+		}
+	}
+	kprintf(KERN_ERR "heap: free list of class %u (%u bytes) loops: %p links back to %p, freed by",
+	        cls, (unsigned)size_classes[cls], (void *)c, (void *)slow);
 	heap_say_sym(" ", by[0]); heap_say_sym(" <- ", by[1]); heap_say_sym(" <- ", by[2]);
 	kprintf(KERN_ERR "\n");
 	kpanic("heap: a free chunk was written after its free");
@@ -496,6 +547,11 @@ void kfree(void *ptr) {
 
         /* Return chunk to free list */
         slab_node_t *node = (slab_node_t *)hdr;
+        if (node == free_lists[i]) {   /* freed twice in a row: its header already held the link */
+            spin_unlock_irq(&heap_lock, f);
+            kprintf(KERN_ERR "mm: kfree of a free chunk %p by %p, %p\n", ptr, ARCH_RETURN_ADDRESS(0), ARCH_RETURN_ADDRESS(1));
+            return;
+        }
         node->next = free_lists[i];
         free_lists[i] = node;
 
@@ -516,6 +572,7 @@ void kfree(void *ptr) {
                 /* Return page to PMM.
                  * Walk free list and remove every chunk belonging to this page. */
                 uint64_t page_base = (uint64_t)phdr;
+                slab_list_cycle_check(i);
                 slab_node_t **prev = &free_lists[i];
                 while (*prev) {
                     slab_link_check(*prev, i);
