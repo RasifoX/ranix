@@ -121,6 +121,31 @@ typedef enum {
  * Field order is FIXED through `vm` — exceptions_asm.S encodes
  * offset 16 for `ctx` directly. Do not reorder the first 8 fields.
  */
+/* A task's sched_setaffinity mask, kept inside the PCB (nothing to allocate or
+ * free), wide enough for every CPU the kernel can bring up. No bit set means
+ * every CPU. Written and copied under sched_lock (task_affinity_swap/read). */
+#define TASK_CPU_LONGS ((CONFIG_MAX_CPUS + 63) / 64)
+typedef struct { uint64_t bits[TASK_CPU_LONGS]; } task_cpus_t;
+
+static inline int task_cpus_any(const task_cpus_t *m)
+{
+	for (int i = 0; i < TASK_CPU_LONGS; i++) if (m->bits[i]) return 1;
+	return 0;
+}
+
+/* cpu may run a task with mask m: an empty mask allows every CPU */
+static inline int task_cpus_allows(const task_cpus_t *m, int cpu)
+{
+	if (!task_cpus_any(m)) return 1;
+	return cpu >= 0 && cpu < CONFIG_MAX_CPUS && ((m->bits[cpu / 64] >> (cpu % 64)) & 1);
+}
+
+static inline void task_cpus_only(task_cpus_t *m, int cpu)
+{
+	for (int i = 0; i < TASK_CPU_LONGS; i++) m->bits[i] = 0;
+	if (cpu >= 0 && cpu < CONFIG_MAX_CPUS) m->bits[cpu / 64] = 1ull << (cpu % 64);
+}
+
 typedef struct process {
 	/* ── scheduler / asm-visible ─────────────── */
 	uint64_t        pid;          /* offset 0  */
@@ -159,7 +184,7 @@ typedef struct process {
 	struct sem_undo_list *semundo;   /* SysV semaphore SEM_UNDO adjustments: the thread group's (and a CLONE_SYSVSEM child's), applied when the last holder exits */
 	uint16_t        coredump_filter_x; /* /proc/PID/coredump_filter XOR its default (0x33), so 0 is the default; inherited */
 	int             uname_linux;   /* uname says "Linux": Linux-only programs (Java checks os.name); inherited, kept on exec */
-	struct cpumask *cpu_affinity;  /* sched_setaffinity mask; NULL = all CPUs */
+	task_cpus_t     cpu_affinity;  /* sched_setaffinity mask, empty = all CPUs; under sched_lock */
 	int             sched_policy;  /* SCHED_NORMAL/FIFO/RR/BATCH/IDLE (BATCH and IDLE run as NORMAL) */
 	uint8_t         sched_reset_on_fork;   /* SCHED_RESET_ON_FORK: children start normal, nice >= 0 */
 	int             rt_priority;   /* 1..99 for FIFO/RR, 0 for NORMAL */
@@ -561,6 +586,11 @@ void       task_exit(void);
 void       proc_rusage_counts(process_t *p, int thread_only, uint64_t out[7]);
 
 process_t *task_current(void);
+/* set p's affinity mask to *m (empty: every CPU), the old one into *old when
+ * given; and copy it out. Both under sched_lock, so a mask is never seen half
+ * written. */
+void task_affinity_swap(process_t *p, const task_cpus_t *m, task_cpus_t *old);
+void task_affinity_read(process_t *p, task_cpus_t *out);
 
 int        task_count(void);
 void       copy_creds(process_t *child, const process_t *parent);   /* ids, groups, caps, limits */

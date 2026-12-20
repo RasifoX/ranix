@@ -726,11 +726,28 @@ static process_t *cpu_rq_pop(cpu_context_t *cpu)
 	return p;
 }
 
-/* sched_setaffinity restriction: a NULL mask is the default (unrestricted),
- * otherwise CPU cpu_id must be set in the mask. */
+/* sched_setaffinity restriction: an empty mask is the default (unrestricted),
+ * otherwise CPU cpu_id must be set in the mask. Caller holds sched_lock. */
 static inline int cpu_allowed(process_t *p, int cpu_id)
 {
-	return !p->cpu_affinity || cpumask_test_cpu(cpu_id, p->cpu_affinity);
+	return task_cpus_allows(&p->cpu_affinity, cpu_id);
+}
+
+/* The mask is a value in the PCB: a change copies it under sched_lock, the
+ * lock every placement decision above already holds, and nothing is freed. */
+void task_affinity_swap(process_t *p, const task_cpus_t *m, task_cpus_t *old)
+{
+	uint64_t f = spin_lock_irq(&sched_lock);
+	if (old) *old = p->cpu_affinity;
+	p->cpu_affinity = *m;
+	spin_unlock_irq(&sched_lock, f);
+}
+
+void task_affinity_read(process_t *p, task_cpus_t *out)
+{
+	uint64_t f = spin_lock_irq(&sched_lock);
+	*out = p->cpu_affinity;
+	spin_unlock_irq(&sched_lock, f);
 }
 
 /* pop the first queued task allowed on self_id (work-stealing respects

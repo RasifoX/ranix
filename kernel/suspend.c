@@ -111,24 +111,17 @@ static int fail(const char *step, int err)
 }
 
 /* the current task onto CPU 0, where the firmware resumes and the 8259 delivers */
-static cpumask_t *pin_cpu0(void)
+static void pin_cpu0(task_cpus_t *old)
 {
-	process_t *p = task_current();
-	cpumask_t *old = p->cpu_affinity, *m = kmalloc(sizeof(*m));
-	if (!m) return old;
-	cpumask_clear(m);
-	cpumask_set_cpu(0, m);
-	p->cpu_affinity = m;
+	task_cpus_t m;
+	task_cpus_only(&m, 0);
+	task_affinity_swap(task_current(), &m, old);
 	for (int i = 0; i < 1000 && arch_get_cpu_ctx()->cpu_id != 0; i++) yield();
-	return old;
 }
 
-static void unpin(cpumask_t *old)
+static void unpin(const task_cpus_t *old)
 {
-	process_t *p = task_current();
-	cpumask_t *m = p->cpu_affinity;
-	p->cpu_affinity = old;
-	if (m && m != old) kfree(m);
+	task_affinity_swap(task_current(), old, NULL);
 }
 
 int sleep_enter(int kind)
@@ -170,7 +163,8 @@ int sleep_enter(int kind)
 		}
 	}
 
-	cpumask_t *old = pin_cpu0();
+	task_cpus_t old;
+	pin_cpu0(&old);
 	watchdog_sleep();
 	vdso_sleep(1);
 	in_progress = 1;
@@ -203,7 +197,7 @@ int sleep_enter(int kind)
 	watchdog_wake();
 	for (i = 0; i < pm_n; i++)
 		if (pm_list[i]->resume) pm_list[i]->resume(kind);
-	unpin(old);
+	unpin(&old);
 
 	if (w >= 0) {
 		if (w == WAKE_RTC) rtc_wakealarm_set(0);   /* fired: the file reads empty, as on Linux */

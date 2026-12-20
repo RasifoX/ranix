@@ -18,21 +18,6 @@ _Static_assert(sizeof(process_t) <= (PAGE_SIZE << PCB_ORDER),
 
 static spinlock_t sighand_lock;
 
-/* affinity masks are owned per-PCB: fork/clone duplicate, teardown frees. A
- * NULL mask means unrestricted, so an allocation failure degrades to that. */
-static struct cpumask *cpu_affinity_dup(const struct cpumask *src)
-{
-	if (!src) return NULL;
-	struct cpumask *m = kmalloc(sizeof(*m));
-	if (m) *m = *src;
-	return m;
-}
-
-static void cpu_affinity_free(process_t *p)
-{
-	if (p->cpu_affinity) { kfree(p->cpu_affinity); p->cpu_affinity = NULL; }
-}
-
 static void proc_cmdline_free(process_t *p)
 {
 	if (p->cmdline) { kfree(p->cmdline); p->cmdline = NULL; p->cmdline_len = 0; }
@@ -653,7 +638,6 @@ static void fork_undo(process_t *child)
 	child->landlock = NULL;
 	keys_release(child);
 	fs_put(child->fs);
-	cpu_affinity_free(child);
 	proc_cmdline_free(child);
 	arch_task_release(child);
 	if (child->vm)     vm_destroy(child->vm);
@@ -793,7 +777,7 @@ static pid_t do_fork(uint64_t clone_flags, uint64_t newsp, struct asess *enter, 
 	child->timer_slack = child->timer_slack_default = parent->timer_slack ? parent->timer_slack
 	                                                : parent->timer_slack_default;
 	child->mlock_future = parent->mlock_future;
-	child->cpu_affinity = cpu_affinity_dup(parent->cpu_affinity);
+	task_affinity_read(parent, &child->cpu_affinity);   /* another thread may be changing it */
 
 	int nlen = 0;
 	while (parent->name[nlen] && nlen < PROC_NAME_MAX - 3) nlen++;
@@ -1067,7 +1051,6 @@ static void thread_undo(process_t *child)
 	child->landlock = NULL;
 	keys_release(child);
 	fs_put(child->fs);
-	cpu_affinity_free(child);
 	proc_cmdline_free(child);
 	arch_task_release(child);
 	if (child->vm) vm_destroy(child->vm);
@@ -1107,7 +1090,7 @@ static pid_t proc_clone_task(uint64_t newsp, uint64_t tls, uint32_t *ctid, uint3
 	copy_creds(child, parent);   /* limits too: they are the group's */
 	keys_fork(child, parent, !as_process);   /* a thread shares the process keyring */
 	fork_exec_ids(child, parent, !as_process);
-	child->cpu_affinity = cpu_affinity_dup(parent->cpu_affinity);
+	task_affinity_read(parent, &child->cpu_affinity);   /* another thread may be changing it */
 
 	int nlen = 0;
 	while (parent->name[nlen] && nlen < PROC_NAME_MAX - 3) nlen++;
@@ -1265,7 +1248,6 @@ void proc_put(process_t *p)
 	int free_now = (--p->refcount == 0 && p->pcb_dead);
 	spin_unlock_irq(&sched_lock, f);
 	if (free_now) {
-		cpu_affinity_free(p);
 		proc_cmdline_free(p);
 		arch_task_release(p);
 		p->magic = 0;
@@ -2153,7 +2135,6 @@ void proc_reap(process_t *child)
 	if (child->kstack)
 		kstack_free(child->kstack);
 	if (free_now) {
-		cpu_affinity_free(child);
 		proc_cmdline_free(child);
 		arch_task_release(child);
 		child->magic = 0;   /* poison before free: trips a later use-after-free */

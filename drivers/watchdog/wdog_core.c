@@ -129,11 +129,9 @@ void watchdog_boot_done(void)
 
 static void pin_self_to(int cpu)
 {
-	cpumask_t *m = kmalloc(sizeof(*m));
-	if (!m) return;
-	cpumask_clear(m);
-	cpumask_set_cpu(cpu, m);
-	task_current()->cpu_affinity = m;
+	task_cpus_t m;
+	task_cpus_only(&m, cpu);
+	task_affinity_swap(task_current(), &m, NULL);
 	if ((int)arch_get_cpu_ctx()->cpu_id != cpu) yield();
 }
 

@@ -1994,16 +1994,12 @@ static long sys_sched_setaffinity(pid_t pid, size_t len, const void *mask)
 	if (!p) return -ESRCH;
 	if (pid && !task_may_control(p, CAP_SYS_NICE)) { proc_put(p); return -1; } /* EPERM */
 
+	/* online CPUs are below CONFIG_MAX_CPUS, so the request fits the task's
+	 * mask; every online CPU is stored as the empty (unrestricted) mask */
 	int all = cpumask_weight(&req) == smp_ncpus;
-	if (all) {
-		if (p->cpu_affinity) { kfree(p->cpu_affinity); p->cpu_affinity = NULL; }
-	} else {
-		cpumask_t *aff = p->cpu_affinity;
-		if (!aff) aff = kmalloc(sizeof(*aff));
-		if (!aff) { if (pid) proc_put(p); return -ENOMEM; }
-		*aff = req;
-		p->cpu_affinity = aff;
-	}
+	task_cpus_t m = { { 0 } };
+	for (int i = 0; !all && i < TASK_CPU_LONGS && i < CPUMASK_LONGS; i++) m.bits[i] = req.bits[i];
+	task_affinity_swap(p, &m, NULL);
 
 	int is_self = (p == task_current());
 	if (pid) proc_put(p);
@@ -2022,10 +2018,13 @@ static long sys_sched_getaffinity(pid_t pid, size_t len, void *mask)
 	if (!access_ok(mask, len)) return -EFAULT;
 	process_t *p = pid ? proc_get_user(pid) : task_current();
 	if (!p) return -ESRCH;
-	cpumask_t m;
-	if (p->cpu_affinity) m = *p->cpu_affinity;
-	else cpumask_set_first_n(smp_ncpus, &m);
+	task_cpus_t t;
+	task_affinity_read(p, &t);
 	if (pid) proc_put(p);
+	cpumask_t m;
+	cpumask_clear(&m);
+	if (!task_cpus_any(&t)) cpumask_set_first_n(smp_ncpus, &m);
+	else for (int i = 0; i < TASK_CPU_LONGS && i < CPUMASK_LONGS; i++) m.bits[i] = t.bits[i];
 	size_t n = len < sizeof(m) ? len : sizeof(m);
 	return copy_to_user(mask, &m, n) ? -14 : (long)n;
 }
