@@ -1018,7 +1018,7 @@ int sched_running_now(void)
 	for (int i = 0; i < smp_ncpus; i++) {
 		cpu_context_t *c = all_cpus[i];
 		if (!c) continue;
-		if (c->rq_head) n++;             /* no walk: this runs in the tick, unlocked */
+		n += c->rq_n;                    /* every queued task, as Linux nr_running; a counter, read unlocked in the tick */
 		process_t *t = c->current;
 		if (t && t->pid != 0) n++;
 	}
@@ -1807,7 +1807,20 @@ process_t *task_current(void)
 	return arch_get_cpu_ctx()->current;
 }
 
-int        task_count(void)   { return proc_cnt; }
+int        task_count(void)   { return proc_cnt; }   /* the pid table's size: an index bound, not a count */
+/* Linux nr_threads: every task that exists, threads and zombies not yet
+ * reaped included, the idle tasks (pid 0) not. /proc/loadavg's total and
+ * sysinfo's procs; the table's size counted every pid ever handed out. */
+int task_nr_threads(void)
+{	/* the task list, under the lock that changes it */
+	int n = 0;
+	uint64_t fl = spin_lock_irq(&sched_lock);
+	for (process_t *p = proctab[0]->next; p && p != proctab[0]; p = p->next)
+		if (p->pid > 0) n++;
+	spin_unlock_irq(&sched_lock, fl);
+	return n;
+}	/* task_nr_threads */
+int task_last_pid(void) { return __atomic_load_n(&last_pid, __ATOMIC_RELAXED); }
 
 process_t *task_get(int i)
 {

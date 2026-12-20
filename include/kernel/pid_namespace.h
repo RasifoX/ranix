@@ -50,6 +50,7 @@ void pidns_detach(struct process *p);  /* remove from each ns's map */
 
 int  task_pid_nr_ns(struct process *p, pid_namespace_t *ns); /* 0 if not visible */
 int  task_vpid(struct process *p);                            /* nr in p's own ns */
+int  pid_ns_last_nr(pid_namespace_t *ns);                    /* the nr handed out last */
 struct process *pidns_find(pid_namespace_t *ns, int nr);      /* task by ns-local nr */
 
 struct vfs_file;

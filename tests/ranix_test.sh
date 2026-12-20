@@ -34,6 +34,7 @@ check "c-errorder"          "OK"                 "$(timeout 30 /bin/test_errorde
 check "c-termio"            "OK"                 "$(timeout 30 /bin/test_termio 2>&1 | tail -1)"
 check "c-ptsmode"           "OK"                 "$(timeout 30 /bin/test_ptsmode 2>&1 | tail -1)"
 check "c-loadavg"           "OK"                 "$(timeout 30 /bin/test_loadavg 2>&1 | tail -1)"
+check "c-loadavgfields"     "OK"                 "$(timeout 30 /bin/test_loadavgfields 2>&1 | tail -1)"
 check "c-autoreap"          "OK"                 "$(timeout 30 /bin/test_autoreap 2>&1 | tail -1)"
 check "c-vforkvm"           "OK"                 "$(timeout 30 /bin/test_vforkvm 2>&1 | tail -1)"
 check "c-memfdhuge"         "OK"                 "$(timeout 30 /bin/test_memfdhuge 2>&1 | tail -1)"

@@ -593,6 +593,8 @@ void task_affinity_swap(process_t *p, const task_cpus_t *m, task_cpus_t *old);
 void task_affinity_read(process_t *p, task_cpus_t *out);
 
 int        task_count(void);
+int        task_nr_threads(void);   /* tasks that exist (Linux nr_threads) */
+int        task_last_pid(void);     /* the global pid handed out last */
 void       copy_creds(process_t *child, const process_t *parent);   /* ids, groups, caps, limits */
 int        task_backtrace(process_t *p, uint64_t *pcs, int max);   /* a stopped task's return addresses, bounded to its stack */
 int        proc_count_uid(uid_t uid);      /* live processes owned by ruid (RLIMIT_NPROC) */

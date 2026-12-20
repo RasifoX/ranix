@@ -122,6 +122,14 @@ int pidns_attach(process_t *p, pid_namespace_t *ns, int global_pid)
 	return 0;
 }
 
+/* The nr ns handed out last, as Linux's idr cursor - 1 (/proc/loadavg's 5th
+ * field, ns_last_pid): the global allocator's for the initial namespace. */
+int pid_ns_last_nr(pid_namespace_t *ns)
+{
+	if (!ns || ns == &init_pid_ns) return task_last_pid();
+	return __atomic_load_n(&ns->last_nr, __ATOMIC_RELAXED);
+}
+
 void pidns_detach(process_t *p)
 {
 	uint64_t f = spin_lock_irq(&pidns_lock);

@@ -306,9 +306,9 @@ static int fill_loadavg(char *buf, size_t sz)
 	}
 	pb_u64(&b, (uint64_t)sched_running_now());
 	pb_char(&b, '/');
-	pb_u64(&b, (uint64_t)task_count());
+	pb_u64(&b, (uint64_t)task_nr_threads());          /* tasks that exist, not the pid table's size */
 	pb_str(&b, " ");
-	pb_u64(&b, (uint64_t)task_current()->pid);
+	pb_u64(&b, (uint64_t)pid_ns_last_nr(current_pid_ns()));   /* the pid handed out last, as the reader numbers it */
 	pb_char(&b, '\n');
 	return (int)(sz - b.rem);
 }
