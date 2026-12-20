@@ -1360,71 +1360,92 @@ static uint32_t ino_seed(ext2_fs_t *fs, uint32_t ino, const ext2_inode_t *in)
 
 /* ── extent tree block mapping ───────────────────────────────── */
 
-/* any: an unwritten (preallocated) block maps too; else it reads as a hole.
+/* The last of the n 12-byte entries at ents whose first logical block (the
+ * leading u32 of each) is at or below lbn, -1 if none. ext4 keeps them sorted;
+ * on a disk where they are not the answer is some entry, the bounds still hold. */
+static int ext_last_at_or_below(const uint8_t *ents, int n, uint32_t lbn)
+{
+	int lo = 0, hi = n - 1, best = -1;
+	while (lo <= hi) {
+		int mid = lo + (hi - lo) / 2;
+		uint32_t first;
+		memcpy(&first, ents + (size_t)mid * 12, sizeof first);
+		if (first <= lbn) { best = mid; lo = mid + 1; }
+		else hi = mid - 1;
+	}
+	return best;
+}
+
+/* The block behind logical_blk in the extent tree rooted in the inode's i_block.
+ * any: an unwritten (preallocated) block maps too; else it reads as a hole.
  * An index block that cannot be read (or is not one) is an error in *err,
  * not a hole: a hole reads as zeros, and zeros in place of a program's page
- * were run (systemd jumped to 0 after a disk timeout). */
-static uint64_t ext4_extent_lookup(ext2_fs_t *fs, uint32_t *tree, uint32_t logical_blk, int any, int *err)
+ * were run (systemd jumped to 0 after a disk timeout).
+ * Walks the tree in place: the root from a copy of i_block, each lower node in
+ * its block cache page, pinned while read. It once took two fresh pages and two
+ * 4 KB copies per level for every block looked up, and a fault maps up to 16
+ * blocks: four CPUs starting clang (110 MB of libLLVM) waited on the page
+ * allocator's lock more than they ran (Casper, 12-20). run (may be NULL): how
+ * many blocks from logical_blk on follow on disk in the same extent, 0 for a hole. */
+static uint64_t ext4_extent_lookup(ext2_fs_t *fs, const ext2_inode_t *in, uint32_t logical_blk, int any,
+                                   int *err, uint32_t *run)
 {
-	uint8_t *buf = (uint8_t *)tree;
+	if (run) *run = 0;
+	uint32_t root[15];   /* 60 bytes: header and four entries */
+	memcpy(root, in->i_block, sizeof root);
+	const uint8_t *buf = (const uint8_t *)root;
+	uint32_t cap = sizeof root;   /* bytes of the node in buf */
+	bc_ent_t *held = NULL;
+	uint64_t r = 0;
 
 	for (int level = 0; level < 6; level++) {   /* a forged index can point at itself */
-		ext4_eh_t *eh = (ext4_eh_t *)buf;
+		const ext4_eh_t *eh = (const ext4_eh_t *)buf;
 		if (eh->eh_magic != 0xF30A) {
 			if (level && err) *err = -EIO;   /* read from the disk, and no extent block */
-			return 0;
+			break;
 		}
 
-		/* eh_entries/eh_max are read from disk; clamp the iteration to what the
-		 * block buffer actually holds so a forged header can't walk the entry
-		 * array off the end of the page (extent and index entries are both 12
-		 * bytes, so one bound covers leaf and index nodes). */
+		/* eh_entries/eh_max are read from disk; clamp the walk to what the node
+		 * holds so a forged header can't run off its end (extent and index
+		 * entries are both 12 bytes, so one bound covers both) */
 		int n = eh->eh_entries;
 		if (eh->eh_max && n > eh->eh_max) n = eh->eh_max;
-		int maxn = (int)((fs->block_size - sizeof(ext4_eh_t)) / sizeof(ext4_extent_t));
+		int maxn = (int)((cap - sizeof(ext4_eh_t)) / sizeof(ext4_extent_t));
 		if (n > maxn) n = maxn;
-		if (n < 0) n = 0;
+		const uint8_t *ents = buf + sizeof(ext4_eh_t);
+		int i = ext_last_at_or_below(ents, n, logical_blk);
+		if (i < 0) break;
 
 		if (eh->eh_depth == 0) {
-			/* leaf: search extents */
-			ext4_extent_t *ext = (ext4_extent_t *)(buf + sizeof(ext4_eh_t));
-			for (int i = 0; i < n; i++) {
-				uint32_t start = ext[i].ee_block;
-				/* ee_len above 32768 marks an unwritten extent of ee_len - 32768
-				 * blocks; 32768 itself is a written one of that length */
-				int uw = ext[i].ee_len > 32768;
-				uint32_t len = uw ? ext[i].ee_len - 32768u : ext[i].ee_len;
-				if (logical_blk >= start && logical_blk < start + len) {
-					if (uw && !any) return 0;   /* unwritten reads as a hole: zeros, nothing on disk to read */
-					uint64_t phys = ((uint64_t)ext[i].ee_start_hi << 32) | ext[i].ee_start_lo;
-					return phys + (logical_blk - start);
-				}
+			ext4_extent_t x;
+			memcpy(&x, ents + (size_t)i * sizeof x, sizeof x);
+			/* ee_len above 32768 marks an unwritten extent of ee_len - 32768
+			 * blocks; 32768 itself is a written one of that length */
+			int uw = x.ee_len > 32768;
+			uint32_t len = uw ? x.ee_len - 32768u : x.ee_len;
+			/* unwritten reads as a hole: zeros, nothing on disk to read */
+			if (logical_blk - x.ee_block < len && (!uw || any)) {
+				r = (((uint64_t)x.ee_start_hi << 32) | x.ee_start_lo) + (logical_blk - x.ee_block);
+				if (run) *run = len - (logical_blk - x.ee_block);
 			}
-			return 0;
+			break;
 		}
 
-		/* index node: find the right branch */
-		ext4_extent_idx_t *idx = (ext4_extent_idx_t *)(buf + sizeof(ext4_eh_t));
-		int best = -1;
-		for (int i = 0; i < n; i++) {
-			if (idx[i].ei_block <= logical_blk)
-				best = i;
+		ext4_extent_idx_t ix;
+		memcpy(&ix, ents + (size_t)i * sizeof ix, sizeof ix);
+		uint64_t leaf_blk = ((uint64_t)ix.ei_leaf_hi << 32) | ix.ei_leaf_lo;
+		bc_ent_t *e = leaf_blk ? bget(fs, leaf_blk) : NULL;
+		if (!e) {
+			if (err) *err = -EIO;   /* block 0 is no extent block either, as before */
+			break;
 		}
-		if (best < 0) return 0;
-
-		uint64_t leaf_blk = ((uint64_t)idx[best].ei_leaf_hi << 32) | idx[best].ei_leaf_lo;
-		uint8_t *next_buf = ext2_alloc_page();
-		if (!next_buf) { if (err) *err = -ENOMEM; return 0; }
-		if (read_block(fs, leaf_blk, next_buf) != 0) {
-			ext2_free_page(next_buf);
-			if (err) *err = -EIO;
-			return 0;
-		}
-		/* copy into buf and iterate (static 4K buffer on the stack is too big) */
-		memcpy(buf, next_buf, fs->block_size);
-		ext2_free_page(next_buf);
+		if (held) bput(fs, held);
+		held = e;
+		buf = e->buf;
+		cap = fs->block_size;
 	}
-	return 0;
+	if (held) bput(fs, held);
+	return r;
 }
 
 static uint32_t ind_entry(ext2_fs_t *fs, uint32_t blk, uint32_t idx, int *err)
@@ -1441,6 +1462,7 @@ static uint32_t ind_entry(ext2_fs_t *fs, uint32_t blk, uint32_t idx, int *err)
    64BIT (>16 TB) filesystem's extent-mapped blocks are addressable; the legacy
    indirect-block path stays 32-bit on disk, which is inherent to its format. */
 static uint64_t inode_map_any(ext2_fs_t *fs, ext2_inode_t *in, uint32_t logical, int any, int *err);
+static uint64_t inode_map_run(ext2_fs_t *fs, ext2_inode_t *in, uint32_t logical, uint32_t *run);
 
 static uint64_t inode_map_block(ext2_fs_t *fs, ext2_inode_t *in, uint32_t logical)
 {
@@ -1463,16 +1485,8 @@ static uint64_t inode_map_alloc(ext2_fs_t *fs, ext2_inode_t *in, uint32_t logica
 
 static uint64_t inode_map_any(ext2_fs_t *fs, ext2_inode_t *in, uint32_t logical, int any, int *err)
 {
-	/* ext4 extent tree — use heap buffer so extent traversal can overwrite
-	   it with a full block (1024 B) without corrupting the stack */
-	if (in->i_flags & EXT4_EXTENTS_FL) {
-		uint8_t *tree = ext2_alloc_page();
-		if (!tree) { if (err) *err = -ENOMEM; return 0; }
-		memcpy(tree, in->i_block, 15 * sizeof(uint32_t)); /* 60 bytes inline */
-		uint64_t r = ext4_extent_lookup(fs, (uint32_t *)tree, logical, any, err);
-		ext2_free_page(tree);
-		return r;
-	}
+	if (in->i_flags & EXT4_EXTENTS_FL)
+		return ext4_extent_lookup(fs, in, logical, any, err, NULL);
 
 	uint32_t ptrs_per_blk = fs->block_size / 4;
 	uint64_t ppp = ptrs_per_blk;
@@ -1500,6 +1514,19 @@ static uint64_t inode_map_any(ext2_fs_t *fs, ext2_inode_t *in, uint32_t logical,
 	uint32_t l1 = ind_entry(fs, in->i_block[14], logical / (ptrs_per_blk * ptrs_per_blk), err);
 	uint32_t l2 = ind_entry(fs, l1, (logical / ptrs_per_blk) % ptrs_per_blk, err);
 	return ind_entry(fs, l2, logical % ptrs_per_blk, err);
+}
+
+/* The written block behind logical and in *run how many blocks from it on lie
+ * next to each other on disk (at least 1; an extent tells its length, an
+ * indirect map is asked a block at a time). 0 and *run 0: a hole, or a map
+ * that could not be read (the caller then asks block by block, which says). */
+static uint64_t inode_map_run(ext2_fs_t *fs, ext2_inode_t *in, uint32_t logical, uint32_t *run)
+{
+	if (in->i_flags & EXT4_EXTENTS_FL)
+		return ext4_extent_lookup(fs, in, logical, 0, NULL, run);
+	uint64_t b = inode_map_any(fs, in, logical, 0, NULL);
+	*run = b ? 1 : 0;
+	return b;
 }
 
 /* ── VFS inode type ──────────────────────────────────────────── */
@@ -3355,6 +3382,55 @@ static uint64_t ext2_mmap_page(vfs_file_t *f, off_t off, int shared_write)
 	return pa;
 }
 
+/* fops->mmap_pages: the cached pages of a read-only window, a reference each,
+ * as ext2_mmap_page gives them; 0 for a page not in the cache (or a hole, or
+ * past the end), which the caller asks ext2_mmap_page for. Blocks are found a
+ * run at a time from the extent, and the cache is searched under one hold of
+ * its lock for the whole window. A page per call took the lock four times a
+ * page, and four CPUs mapping libLLVM spent 40% of their time waiting on it
+ * (Casper, 12-20). A page held by its refcount needs no pin: eviction leaves a
+ * mapped page to its mappers. */
+static int ext2_mmap_pages(vfs_file_t *f, const off_t *offs, int n, uint64_t *phys)
+{
+	ext2_inode_priv_t *priv = f->inode->priv;
+	ext2_fs_t *fs = priv->fs;
+	ext2_inode_t *in = &priv->raw;
+	uint64_t size = ino_size(in), blk[FS_MAP_PAGES_MAX];
+	uint32_t rlbn = 0, rlen = 0;
+	uint64_t rphys = 0;
+	int got = 0;
+
+	if (n > FS_MAP_PAGES_MAX) n = FS_MAP_PAGES_MAX;
+	for (int i = 0; i < n; i++) {
+		phys[i] = 0;
+		blk[i] = 0;
+		if (fs->block_size != PAGE_SIZE || offs[i] < 0 || (offs[i] & (PAGE_SIZE - 1)) ||
+		    (uint64_t)offs[i] >= size || (uint64_t)offs[i] / PAGE_SIZE > 0xFFFFFFFFu)
+			continue;
+		uint32_t lbn = (uint32_t)((uint64_t)offs[i] / PAGE_SIZE);
+		if (!rlen || lbn < rlbn || lbn - rlbn >= rlen) {
+			rlbn = lbn;
+			rphys = inode_map_run(fs, in, lbn, &rlen);
+			if (!rphys) { rlen = 0; continue; }
+		}
+		blk[i] = rphys + (lbn - rlbn);
+	}
+	uint64_t fl = spin_lock_irq(&fs->cache_lock);
+	for (int i = 0; i < n; i++) {
+		bc_ent_t *e = blk[i] ? bc_find(fs, blk[i]) : NULL;
+		if (!e || !e->valid || e->failed || e->dead) continue;
+		uint64_t pa = VIRT_TO_PHYS((uint64_t)e->buf);
+		pmm_hold((void *)pa);
+		e->data = 1;
+		lru_unlink(fs, e);
+		lru_front(fs, e);
+		phys[i] = pa;
+		got++;
+	}
+	spin_unlock_irq(&fs->cache_lock, fl);
+	return got;
+}
+
 /* ── directory hash ─────────────────────────────────────────────
  * ext2 keeps a directory as a list of records, so finding a name, or room for a
  * new one, reads the whole directory, and a path walk, a stat, an mkdir and an
@@ -4977,6 +5053,7 @@ static vfs_fops_t ext2_fops_paged = {
 	.write = ext2_write,
 	.seek  = ext2_seek,
 	.mmap_page = ext2_mmap_page,
+	.mmap_pages = ext2_mmap_pages,
 	.page_cached = ext2_page_cached,
 	.bmap  = ext2_bmap,
 	.extents = ext2_extents,

@@ -17,7 +17,7 @@
  * A page that was one space's alone moves its charge from memory.current to
  * memory.swap.current when its entry goes out and back when it comes in
  * (cgroup_swap_out/in); the charge goes when the last reference to the page, in
- * RAM or on swap, goes. Locks: vs->fault_lock, then swap_lock, then pmm_lock. No I/O
+ * RAM or on swap, goes. Locks: vs->fault_lock, then swap_lock (page references are atomic). No I/O
  * is done under a spinlock. */
 #include "swap_area.h"
 #include <kernel/hal.h>

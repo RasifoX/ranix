@@ -32,7 +32,7 @@ typedef struct swap_area {
 } swap_area_t;
 
 extern swap_area_t  swap_areas[SWAP_AREAS];
-extern spinlock_t   swap_lock;      /* areas, slots, the cache; after fault_lock, before pmm_lock */
+extern spinlock_t   swap_lock;      /* areas, slots, the cache; after fault_lock */
 extern wait_queue_t swap_wait;      /* PG_SWAPREAD cleared */
 extern uint64_t     swap_nr_in, swap_nr_out;   /* pages read and written, for /proc/vmstat */
 extern uint64_t     swap_nr_cached;            /* pages in the swap cache, for SwapCached */

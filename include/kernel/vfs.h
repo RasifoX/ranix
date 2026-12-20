@@ -11,6 +11,9 @@
 #include <kernel/time.h>   /* ranix_walltime for timestamps */
 
 /* ── mode bits ───────────────────────────────────────────── */
+/* most pages one fops->mmap_pages call takes: a fault-around window */
+#define FS_MAP_PAGES_MAX 16
+
 #define S_IFREG  0x8000
 #define S_IFDIR  0x4000
 #define S_IFCHR  0x2000
@@ -359,6 +362,11 @@ typedef struct {
      * private maps alike; a private one is mapped read-only and copied on write.
      * shared_write: stores through the mapping must reach the file. */
     uint64_t (*mmap_page)(struct vfs_file *file, off_t off, int shared_write);
+    /* Optional, for a read-only window (fault-around): the pages at offs[0..n)
+     * that are in memory now, a reference each in phys[i] as mmap_page gives,
+     * 0 where the caller must ask mmap_page. Never reads. Returns how many it
+     * gave. n is at most FS_MAP_PAGES_MAX. */
+    int (*mmap_pages)(struct vfs_file *file, const off_t *offs, int n, uint64_t *phys);
     /* Is the page of the file at off in memory now (mincore on a mapping that has
      * not touched it)? 1 yes, 2 yes and not written back yet (cachestat's
      * nr_dirty), 0 no. Never reads; NULL: say no. */

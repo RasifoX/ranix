@@ -297,6 +297,7 @@ static int fault_swapped(process_t *p, uint64_t vaddr, uint64_t e, int is_write,
 }
 
 #define FAULT_AROUND 16   /* pages: Linux's fault_around_bytes, 64 KB */
+_Static_assert(FAULT_AROUND <= FS_MAP_PAGES_MAX, "a fault-around window must fit one mmap_pages call");
 
 /* The lazily filled file VMA covering vaddr, else NULL (fault_lock held). */
 static vma_t *file_vma_at(vm_space_t *vs, uint64_t vaddr)
@@ -412,14 +413,28 @@ static int fault_file(vm_space_t *vs, vma_t *v, uint64_t vaddr, int is_write, ui
 			if (ioerr) ret = VM_FAULT_SIGBUS;
 		}
 	} else {
-		phys = f->inode->fops->mmap_page(f, (off_t)off, swrite);
+		/* a read-only window takes what is cached in one call; the rest, and
+		 * whatever the file cannot give that way, page by page */
+		int batch = !swrite && f->inode->fops->mmap_pages;
+		if (batch) {
+			off_t offs[FAULT_AROUND];
+			uint64_t got[FAULT_AROUND];
+			offs[0] = (off_t)off;
+			for (int i = 0; i < nn && i + 1 < FAULT_AROUND; i++) offs[i + 1] = (off_t)(off + (near[i] - page));
+			if (nn + 1 > FAULT_AROUND) nn = FAULT_AROUND - 1;
+			f->inode->fops->mmap_pages(f, offs, nn + 1, got);
+			phys = got[0];
+			for (int i = 0; i < nn; i++) nphys[i] = got[i + 1];
+		}
+		if (!phys) phys = f->inode->fops->mmap_page(f, (off_t)off, swrite);
 		if (!phys && may_sleep) phys = fault_file_retry(f, off, swrite);
 		if (!phys) ret = VM_FAULT_SIGBUS;   /* no page for the file: SIGBUS as Linux's shmem, not SIGSEGV */
+		for (int i = 0; i < nn; i++)
+			if (!batch || !nphys[i])
+				nphys[i] = phys ? f->inode->fops->mmap_page(f, (off_t)(off + (near[i] - page)), 0) : 0;
 	}
-	for (int i = 0; i < nn; i++) {
-		nphys[i] = phys ? f->inode->fops->mmap_page(f, (off_t)(off + (near[i] - page)), 0) : 0;
+	for (int i = 0; i < nn; i++)
 		if (nphys[i] && (mf & VM_EXEC)) arch_sync_icache_page(nphys[i], near[i]);
-	}
 	if (phys) {
 		if (mf & VM_EXEC) arch_sync_icache_page(phys, page);
 		lf = spin_lock_irq(&vs->fault_lock);
