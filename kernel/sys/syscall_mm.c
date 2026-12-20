@@ -36,6 +36,10 @@ static void *mm_alloc_page_oom(uint64_t va)
 	return pg;
 }
 
+static int anon_commit_refused(uint64_t len);
+static int mmap_over_rlimit(process_t *p, size_t len);
+static void mm_prefault(process_t *p, uint64_t addr, size_t len);
+
 /* Grow or shrink the heap. addr==0 queries the current break. */
 static uint64_t brk_set(process_t *p, uint64_t addr)
 {
@@ -52,41 +56,29 @@ static uint64_t brk_set(process_t *p, uint64_t addr)
 
 	uint64_t new_brk = (addr + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
 
-	/* Pages are mapped eagerly here: a request past all of RAM would only run the
-	 * OOM killer over other tasks, and one reaching a mapping would replace it. */
+	if (new_brk < cur) {
+		/* Shrink: free pages above new_brk, and the heap region with them */
+		vm_unmap_range(vm, new_brk, cur);
+		vma_clip(p, new_brk, cur - new_brk);
+		vm->brk = addr;
+		return addr;
+	}
+	/* The heap is anonymous memory like any other, a region whose pages come
+	 * on first touch (Linux do_brk_flags): growing it commits nothing. It
+	 * passes the checks every new anonymous region does, the overcommit
+	 * heuristic and RLIMIT_AS, and may not reach another mapping. Ranix mapped
+	 * every page here at once, so a few large brk calls by any user filled RAM
+	 * before a page was used. */
 	if (new_brk > cur) {
-		if ((new_brk - cur) / PAGE_SIZE > buddy_total_pages()) return was;
+		uint64_t grow = new_brk - cur;
+		if (anon_commit_refused(grow) || mmap_over_rlimit(p, grow)) return was;
 		uint64_t cf = spin_lock_irq(&vm->fault_lock);
 		int hit = vma_overlaps_locked(vm, cur, new_brk);
 		spin_unlock_irq(&vm->fault_lock, cf);
 		if (hit) return was;
-	}
-
-	if (new_brk < cur) {
-		/* Shrink: free pages above new_brk */
-		vm_unmap_range(vm, new_brk, cur);
-		vm->brk = addr;
-		return addr;
-	}
-
-	for (uint64_t va = cur; va < new_brk; va += PAGE_SIZE) {
-		void *page = NULL;
-		if (cgroup_charge_mem(vm, p->cgroup, PAGE_SIZE) == 0) {
-			page = mm_alloc_page_oom(va);
-			if (!page) cgroup_uncharge_mem(vm, PAGE_SIZE);
-		}
-		if (!page) {
-			vm_unmap_range(vm, cur, va);
-			return was;
-		}
-		memset((void *)PHYS_TO_VIRT(page), 0, PAGE_SIZE);
-		anon_page_mark((uint64_t)page);
-		vm_map(vm, va, (uint64_t)page, VM_USER | VM_READ | VM_WRITE);
-		/* a heap as large as RAM is a long loop: yield, and let SIGKILL end it */
-		if (((va - cur) / PAGE_SIZE & 511) == 511) {
-			cond_resched();
-			if (fatal_signal_pending(p)) { vm_unmap_range(vm, cur, va + PAGE_SIZE); return was; }
-		}
+		uint32_t vf = VMA_USER | VMA_ANON | VMA_READ | VMA_WRITE | (p->mlock_future ? VMA_LOCKED : 0);
+		vma_replace(p, cur, grow, vf);
+		if (p->mlock_future) mm_prefault(p, cur, grow);   /* mlockall(MCL_FUTURE): locked, so present */
 	}
 	vm->brk = addr;
 	return addr;
@@ -108,22 +100,31 @@ static long sys_brk(uint64_t addr)
 #define MAP_NORESERVE_ 0x4000
 
 /* vm.overcommit_memory 0, Linux's heuristic (__vm_enough_memory with
- * OVERCOMMIT_GUESS): one mapping that would need more than all of RAM and swap
- * together is ENOMEM. It is what /proc/sys/vm/overcommit_memory has always
- * said; without it a malloc loop growing until NULL (LTP mallocstress) filled
- * the 94 TB mmap window with untouched reservations and ran for ten minutes.
- * Accounted as Linux: private writable mappings and shared anonymous ones, not
- * MAP_NORESERVE, PROT_NONE or hugetlb (a runtime's big reservation is one of
- * those). */
-static int overcommit_refuses(size_t len, int prot, int flags)
+ * OVERCOMMIT_GUESS): one request for more than all of RAM and swap together is
+ * ENOMEM. It is what /proc/sys/vm/overcommit_memory has always said; without
+ * it a malloc loop growing until NULL (LTP mallocstress) filled the 94 TB mmap
+ * window with untouched reservations and ran for ten minutes. Every way a task
+ * asks for new anonymous memory asks here: mmap, brk, mremap (through mmap). */
+static int anon_commit_refused(uint64_t len)
 {
-	if (flags & (MAP_NORESERVE_ | MAP_HUGETLB)) return 0;
-	int acct = ((prot & PROT_WRITE) && !(flags & MAP_SHARED)) ||
-	           ((flags & MAP_ANONYMOUS) && (flags & MAP_SHARED) && prot != 0);
-	if (!acct) return 0;
 	uint64_t st = 0, sf = 0, sc = 0;
 	swap_totals(&st, &sf, &sc);
 	return len / PAGE_SIZE > buddy_total_pages() + st / PAGE_SIZE;
+}
+
+/* Which mappings are accounted, as Linux's accountable_mapping: private
+ * writable ones and shared anonymous ones, not MAP_NORESERVE or PROT_NONE (a
+ * runtime's big reservation is one of those). Ranix's 2 MB MAP_HUGETLB is not
+ * drawn from the nr_hugepages pool but from all of memory, so it is accounted
+ * as ordinary memory; the 1 GB kind comes from its reserved pool. */
+static int overcommit_refuses(size_t len, int prot, int flags)
+{
+	if (flags & MAP_NORESERVE_) return 0;
+	if ((flags & MAP_HUGETLB) && ((flags >> MAP_HUGE_SHIFT) & 0x3F) == 30) return 0;
+	int acct = ((prot & PROT_WRITE) && !(flags & MAP_SHARED)) ||
+	           ((flags & MAP_ANONYMOUS) && (flags & MAP_SHARED) && prot != 0);
+	if (!acct) return 0;
+	return anon_commit_refused(len);
 }
 
 /* Remove whatever a MAP_FIXED mapping lands on. Past a gigabyte the range is
@@ -459,31 +460,19 @@ static long mmap_pick_va(process_t *p, uint64_t addr, size_t len, int flags, uin
 	return r;
 }
 
-/* Anonymous memory at va. */
+/* Anonymous memory at va. Private anonymous memory is demand-zero, whatever
+ * its protection: vm_handle_fault supplies each page from the VMA on first
+ * touch, charged then, to the task that touches it (Linux do_anonymous_page).
+ * Nothing is committed here; the pages MAP_POPULATE, MAP_LOCKED or
+ * mlockall(MCL_FUTURE) want up front come through the same fault path after
+ * the VMA exists (mmap_place: mm_prefault), so they count in the task's
+ * resident size as they arrive and a fatal signal stops the filling. */
 static long mmap_anon(process_t *p, uint64_t va, size_t len, int prot, int flags, uint32_t vmflags)
 {
-	/* Private anonymous memory is demand-zero: vm_handle_fault supplies each
-	 * page from the VMA on first touch. Runtimes reserve far more address
-	 * space than they use (JavaScriptCore asks for 128 GB), and only a fresh
-	 * VA from the bump cursor is known to hold no old pages. */
-	int lazy = !(flags & MAP_SHARED) && (prot & PROT_READ) &&
-	           !(flags & (MAP_LOCKED | MAP_POPULATE_)) && !p->mlock_future;
-	if (prot != 0 && !lazy) {
-		/* eager: past all of RAM this only OOM-kills other tasks before failing */
-		if (len / PAGE_SIZE > buddy_total_pages()) return -ENOMEM;
-		if (cgroup_charge_mem(p->vm, p->cgroup, (long)len) != 0) { cgroup_oom_kill(cgroup_mem_over(p->vm, p->cgroup, (long)len)); return -ENOMEM; } /* over memory.max */
-		for (uint64_t v = va; v < va + len; v += PAGE_SIZE) {
-			void *pg = mm_alloc_page_oom(v);
-			if (!pg) { map_undo(p, va, v, len); kprintf(KERN_WARN "mm: mmap out of memory pid=%llu va=0x%llx len=%zu free=%llu\n", p->pid, va, len, pmm_free_pages()); return -ENOMEM; }
-			memset((void *)PHYS_TO_VIRT(pg), 0, PAGE_SIZE);
-			if (!(flags & MAP_SHARED)) anon_page_mark((uint64_t)pg);
-			vm_map(p->vm, v, (uint64_t)pg, vmflags);
-		}
-	}
+	(void)vmflags;
 	uint32_t vf = VMA_USER | VMA_ANON | vma_prot(prot);
-	if (flags & MAP_SHARED) vf |= VMA_SHARED;
 	if ((flags & MAP_LOCKED) || p->mlock_future) vf |= VMA_LOCKED;
-	if ((flags & MAP_GROWSDOWN) && !(flags & MAP_SHARED)) vf |= VMA_GROWSDOWN;
+	if (flags & MAP_GROWSDOWN) vf |= VMA_GROWSDOWN;
 	vma_replace(p, va, len, vf);
 	return (long)va;
 }
@@ -861,6 +850,7 @@ static long mmap_generic(uint64_t addr, size_t len, int prot, int flags, int fd,
 	if (prot & PROT_WRITE) vmflags |= VM_WRITE;
 	if (prot & PROT_EXEC)  vmflags |= VM_EXEC;
 
+	if (overcommit_refuses(len, prot, flags)) return -ENOMEM;
 	if ((flags & MAP_HUGETLB) && ((flags >> MAP_HUGE_SHIFT) & 0x3F) == 30 &&
 	    (flags & MAP_ANONYMOUS) && prot != 0)
 		return mmap_huge_1g(p, addr, len, prot, flags, vmflags);
@@ -871,7 +861,6 @@ static long mmap_generic(uint64_t addr, size_t len, int prot, int flags, int fd,
 	/* A range the kernel picks is free until it is mapped: held from the pick
 	 * to the mapping, so two threads past the cursor (LTP mallocstress fills the
 	 * window) do not get the same hole and unmap each other's memory. */
-	if (overcommit_refuses(len, prot, flags)) return -ENOMEM;
 	int picks = !((flags & MAP_FIXED) && addr);
 	if (picks) mutex_lock(&p->vm->map_lock);
 	long r = mmap_place(p, addr, len, prot, flags, fd, off, align, vmflags);
@@ -892,14 +881,13 @@ static long mmap_place(process_t *p, uint64_t addr, size_t len, int prot, int fl
 
 	long r;
 	if ((flags & MAP_ANONYMOUS) && !(flags & MAP_SHARED))
-		return mmap_anon(p, va, len, prot, flags, vmflags);
-	if (flags & MAP_ANONYMOUS) {
+		r = mmap_anon(p, va, len, prot, flags, vmflags);
+	else if (flags & MAP_ANONYMOUS)
 		r = mmap_shared_anon(p, va, len, prot, flags, vmflags);
-		if (r >= 0 && (flags & MAP_POPULATE_) && !(flags & MAP_LOCKED) && !p->mlock_future)
-			mm_prefault(p, va, len);
-	} else {
+	else
 		r = mmap_file(p, va, len, prot, flags, fd, off, vmflags);
-	}
+	if (r >= 0 && (flags & MAP_ANONYMOUS) && (flags & MAP_POPULATE_) && !(flags & MAP_LOCKED) && !p->mlock_future)
+		mm_prefault(p, va, len);
 	/* MAP_LOCKED (or mlockall's MCL_FUTURE) on a file is mlock's work, as
 	 * Linux: locked, then every page in (the limit was checked above). Only
 	 * anonymous memory was ever locked: a locked file mapping could be
@@ -1085,37 +1073,23 @@ static long sys_mprotect(uint64_t addr, size_t len, int prot)
 			uint64_t mf = spin_lock_irq(&p->vm->fault_lock);
 			vma_t *mv = vma_find_locked(p->vm, va);
 			uint64_t m_end = mv ? mv->vaddr + mv->size : 0;
-			uint32_t m_flags = mv ? mv->flags : 0;
-			int m_file = mv && mv->file;
 			spin_unlock_irq(&p->vm->fault_lock, mf);
 			/* nothing there: refuse, or this fills all of an address range with pages */
 			if (!mv) { arch_tlb_flush_range(p->vm, addr, addr + len); return -ENOMEM; }
 			if (prot == 0) continue;
-			/* A file's page refaults from the file with the new protection
-			 * (fault_file). A zero page here hid the file's data: LTP mremap06
-			 * read 0 from a page mprotect had made read-only. */
-			if (m_file && !(m_flags & VMA_ANON)) {
-				uint64_t end = m_end;
-				va = (end < addr + len ? end : addr + len) - PAGE_SIZE;
-				continue;
+			/* An absent page is never filled here: it faults in later with
+			 * the new protection, from the file for a file's page (a zero
+			 * page there hid the file's data: LTP mremap06 read 0 from a page
+			 * mprotect had made read-only), a zero page for anonymous memory,
+			 * charged to whoever touches it. Filling the range committed all
+			 * of a PROT_NONE reservation the moment it was opened up. The rest
+			 * of the region may still hold pages to reprotect, file or not. */
+			uint64_t end = m_end < addr + len ? m_end : addr + len;
+			for (uint64_t x = va + PAGE_SIZE; x < end; x += PAGE_SIZE) {
+				if ((end - x) > (1UL << 30)) break;   /* huge reservation: assume untouched */
+				mprotect_pte(p, x, vmflags);
 			}
-			if ((m_flags & VMA_ANON) && !(m_flags & VMA_SHARED) && (m_flags & VMA_READ)) {
-				uint64_t end = m_end;
-				for (uint64_t x = va; x < end && x < addr + len; x += PAGE_SIZE) {
-					if ((end - x) > (1UL << 30)) break;   /* huge reservation: assume untouched */
-					mprotect_pte(p, x, vmflags);
-				}
-				va = (end < addr + len ? end : addr + len) - PAGE_SIZE;
-				continue;
-			}
-			if (cgroup_charge_mem(p->vm, p->cgroup, PAGE_SIZE) != 0) return -ENOMEM;
-			void *pg = pmm_alloc_colour(PMM_KEY_VA(va));
-			if (!pg) { cgroup_uncharge_mem(p->vm, PAGE_SIZE); return -ENOMEM; }
-			memset((void *)PHYS_TO_VIRT(pg), 0, PAGE_SIZE);
-			if (!mprotect_fill(p, va, (uint64_t)pg, vmflags)) {   /* filled meanwhile */
-				buddy_free((uint64_t)pg, 0);
-				cgroup_uncharge_mem(p->vm, PAGE_SIZE);
-			}
+			va = end - PAGE_SIZE;
 		}
 	}
 
@@ -1272,22 +1246,37 @@ static uint64_t vma_next_after(process_t *p, uint64_t va)
 }
 
 /* Prefault every absent page of an anonymous range with a zero page carrying
- * the VMA's permissions — the work MADV_WILLNEED and mlock want done up front so
- * a later touch never faults. Best-effort: a dry buddy just stops early. */
-static void mm_prefault(process_t *p, uint64_t addr, size_t len)
+ * the VMA's permissions — the work mlock and MAP_POPULATE want done up front so
+ * a later touch never faults. Best-effort: a dry buddy just stops early. Each
+ * page is charged as it comes, so the task's resident size is what the OOM
+ * killer weighs while this runs, and a fatal signal (that killer's) ends it. */
+static void mm_fill(process_t *p, uint64_t addr, size_t len, int zero_fill);
+static void mm_prefault(process_t *p, uint64_t addr, size_t len) { mm_fill(p, addr, len, 1); }
+
+/* MADV_WILLNEED, as Linux's madvise_willneed: what is on swap or in a file is
+ * read in, but an anonymous page never touched stays a promise; a hint is not
+ * a request for memory */
+static void mm_willneed(process_t *p, uint64_t addr, size_t len) { mm_fill(p, addr, len, 0); }
+
+static void mm_fill(process_t *p, uint64_t addr, size_t len, int zero_fill)
 {
 	uint64_t start = addr & ~(uint64_t)(PAGE_SIZE - 1);
 	uint64_t end   = (addr + len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
 	for (uint64_t va = start; va < end; va += PAGE_SIZE) {
+		if (((va - start) >> PAGE_SHIFT & 511) == 511) {
+			cond_resched();
+			if (fatal_signal_pending(p)) return;
+		}
 		uint32_t vfl = anon_vma_at(p, va, NULL);
 		if (!vfl && file_vma_at(p, va)) {   /* a file's page: the fault path reads it */
 			if (!arch_vm_get_paddr(p->vm->root, va)) vm_handle_fault_irq(va, 0, 1);
 			continue;
 		}
 		if (!vfl) { va = vma_next_after(p, va); continue; }
-		if (!(vfl & VMA_READ)) continue;
+		if (!(vfl & (VMA_READ | VMA_WRITE | VMA_EXEC))) continue;   /* PROT_NONE; write implies read */
 		if (arch_vm_get_paddr(p->vm->root, va)) continue;
 		if (swap_fault_at(p->vm, va) != 0) continue;   /* was out on swap: read back in */
+		if (!zero_fill) continue;
 		if (cgroup_charge_mem(p->vm, p->cgroup, PAGE_SIZE) != 0) return;
 		void *pg = mm_alloc_page_oom(va);
 		if (!pg) { cgroup_uncharge_mem(p->vm, PAGE_SIZE); return; }
@@ -1532,7 +1521,7 @@ static long sys_madvise(uint64_t addr, size_t len, int advice)
 			thp_collapse(p, va);
 		return 0;
 	}
-	case MADV_WILLNEED:        mm_prefault(p, addr, len); return 0;
+	case MADV_WILLNEED:        mm_willneed(p, addr, len); return 0;
 	case MADV_COLD:            return mm_lru_check(p->vm, addr, len);   /* no LRU lists: a hint */
 	case MADV_PAGEOUT: {
 		long r = mm_lru_check(p->vm, addr, len);

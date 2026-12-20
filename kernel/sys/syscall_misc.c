@@ -505,6 +505,10 @@ static long mremap_fixed(process_t *p, uint64_t old_addr, size_t old_size, size_
 	int whole = v && old_addr + old_size <= v->vaddr + v->size;
 	uint32_t vfl = v ? v->flags : 0;
 	int by_vma = whole && v->file && !(vfl & VMA_ANON) && (vfl & VMA_SHARED);
+	/* private anonymous memory: a page never touched is a zero page to come,
+	 * at the new place as at the old, so only the pages there are copied
+	 * (copying every one faulted in all of an untouched reservation) */
+	int sparse = whole && !v->file && (vfl & VMA_ANON) && !(vfl & VMA_SHARED);
 	spin_unlock_irq(&vs->fault_lock, f);
 	if (!whole) return -EFAULT;
 	if (sys_munmap(new_addr, new_size) < 0) return -ENOMEM;
@@ -533,6 +537,8 @@ static long mremap_fixed(process_t *p, uint64_t old_addr, size_t old_size, size_
 	long r = na;
 	size_t n = old_size < new_size ? old_size : new_size;
 	for (size_t off = 0; off < n && r == na; off += PAGE_SIZE) {
+		if (sparse && !arch_vm_get_paddr(vs->root, old_addr + off) && !swap_pte_at(vs, old_addr + off))
+			continue;
 		if (copy_from_user(b, (const void *)(old_addr + off), PAGE_SIZE) != 0) r = -EFAULT;
 		else if (copy_to_user((void *)(new_addr + off), b, PAGE_SIZE) != 0) r = -ENOMEM;
 	}

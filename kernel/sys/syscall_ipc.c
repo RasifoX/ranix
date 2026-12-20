@@ -111,6 +111,7 @@ static int shm_table_grow(void)
 static unsigned long shm_ctlmax = ~0UL - (1UL << 24);
 static unsigned long shm_ctlall = ~0UL - (1UL << 24);
 
+static int anon_commit_refused(uint64_t len);                                                        /* syscall_mm.c */
 static vfs_file_t *shmem_file_new(size_t len);                                                      /* syscall_mm.c */
 static long shmem_file_map(process_t *p, uint64_t va, size_t len, int prot, int rdonly, vfs_file_t *f); /* syscall_mm.c */
 
@@ -215,6 +216,9 @@ again:;
     for (int i = 0; i < shm_cap; i++)
         if (shm_segs[i].valid && shm_segs[i].ipc_ns == current_ipc()) tot += shm_segs[i].size / PAGE_SIZE;
     if (tot + size / PAGE_SIZE < tot || tot + size / PAGE_SIZE > shm_ctlall) { spin_unlock_irq(&shm_lock, f); return -ENOSPC; }
+    /* a segment is accounted as new anonymous memory, as Linux's
+     * shmem_acct_size, unless SHM_NORESERVE */
+    if (!(shmflg & 010000 /* SHM_NORESERVE */) && anon_commit_refused(size)) { spin_unlock_irq(&shm_lock, f); return -ENOMEM; }
     /* its pages come when touched, charged then (the pagefile does) */
     vfs_file_t *file = shmem_file_new(size);
     if (!file) { spin_unlock_irq(&shm_lock, f); return -ENOMEM; }

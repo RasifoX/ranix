@@ -382,7 +382,7 @@ static int swap_install(vm_space_t *vs, uint64_t va, uint64_t e, uint64_t pa)
 	uint64_t *pte = arch_pte_find(vs, va);
 	if (!pte || *pte != e) return 0;
 	uint32_t vf = vma_flags_at(vs, va);
-	if (!(vf & VMA_READ)) return -1;
+	if (!(vf & (VMA_READ | VMA_WRITE | VMA_EXEC))) return -1;   /* PROT_NONE only: write and exec imply read */
 	arch_pte_set(vs, va, pte, 0);
 	uint64_t f = spin_lock_irq(&swap_lock);
 	swap_area_t *a = area_of(e);
