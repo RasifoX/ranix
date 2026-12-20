@@ -6,11 +6,10 @@
 #include <kernel/cmdline.h>
 
 /* Table emitted by scripts/gen_ksyms.sh, sorted ascending by address. The weak
- * empty defaults let the stage1 link (before the table exists) resolve; the
- * generated strong definitions override them in the final link. */
-__attribute__((weak)) const unsigned long ksym_count    = 0;
-__attribute__((weak)) const unsigned long ksym_addrs[1] = { 0 };
-__attribute__((weak)) const char *const   ksym_names[1] = { 0 };
+ * empty defaults that let the stage1 link resolve live in ksyms_default.c: a
+ * weak const defined here was folded by the compiler (ksym_lookup compiled to
+ * "return 0", so no panic or lock report ever named a function, 12-20), and
+ * from another file it can only be read (the declarations: kernel/ksyms.h). */
 
 __attribute__((weak)) const char ranix_version[]   = "0.9.3";
 __attribute__((weak)) const char ranix_gitrev[]    = "unknown";

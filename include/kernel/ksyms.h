@@ -11,6 +11,11 @@
  * sets *off to the byte offset into it, or NULL if no symbol covers addr. */
 const char *ksym_lookup(uint64_t addr, uint64_t *off);
 
+/* the table scripts/gen_ksyms.sh makes, sorted by address (kernel/ksyms.c) */
+extern const unsigned long ksym_count;
+extern const unsigned long ksym_addrs[];
+extern const char *const   ksym_names[];
+
 extern const char ranix_version[];
 extern const char ranix_gitrev[];
 extern const char ranix_builddate[];

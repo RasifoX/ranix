@@ -24,5 +24,6 @@ void irq_enable(void);
 void irq_disable(void);
 uint64_t irq_save(void);
 void irq_restore(uint64_t flags);
+int  irq_enabled(void);   /* 1 when this CPU takes interrupts now (arch) */
 
 #endif

@@ -226,6 +226,10 @@ static void pet_thread(void)
  *                         (x86_64 runs it on the CPU's IRQ stack)
  *   ranix.wdtest=mutex    a lock held 7 s while another thread waits: the
  *                         wait report must name both places in the code
+ *   ranix.wdtest=spinhold a spinlock held 20 s, IRQs off, by a CPU that waits
+ *                         on nothing while another CPU spins for it: what a
+ *                         vCPU off the host CPU looks like. The waiter must
+ *                         note the wait and get the lock, not panic
  *   ranix.wdtest=deep     a call chain that runs off this thread's stack
  *                         (x86_64: into the guard page, a named panic)
  *   ranix.wdtest=canary   what a stack overflow leaves at the base of this
@@ -258,6 +262,31 @@ static __attribute__((noinline)) int wdtest_irqdeep(uintptr_t base)
 }
 
 static mutex_t wdtest_mutex = MUTEX_INIT;
+static spinlock_t wdtest_spin = SPINLOCK_INIT;
+
+static void wdtest_spin_waiter(void)
+{
+	pin_self_to(0);
+	task_sleep_until(kernel_ticks + TIMER_HZ);   /* the holder takes it first */
+	uint64_t f = spin_lock_irq(&wdtest_spin);
+	spin_unlock_irq(&wdtest_spin, f);
+	kprintf(KERN_WARN "wdog: test spinhold waiter got the lock\n");
+	task_exit();
+}
+
+/* The holder's side: on the last CPU, IRQs off, 20 s of work under the lock
+ * (longer than the 10 s at which a waiter asks why it still waits). */
+static __attribute__((noinline)) void wdtest_spinhold(void)
+{
+	if (smp_ncpus < 2) { kprintf(KERN_WARN "wdog: test spinhold needs 2 cpus\n"); return; }
+	pin_self_to(smp_ncpus - 1);
+	proc_create("wdtest-spin", wdtest_spin_waiter);
+	uint64_t f = spin_lock_irq(&wdtest_spin);
+	uint64_t end = mono_ns() + 20000000000ULL;
+	while (mono_ns() < end) cpu_relax();
+	spin_unlock_irq(&wdtest_spin, f);
+	kprintf(KERN_WARN "wdog: test spinhold released\n");
+}
 
 static void wdtest_mutex_waiter(void)
 {
@@ -273,7 +302,7 @@ static void test_thread(void)
 	/* panic and stack need no hardware watchdog to be watched by */
 	while (!wd_boot_finished && strcmp(buf, "panic") != 0 && strcmp(buf, "stack") != 0 &&
 	       strcmp(buf, "canary") != 0 && strcmp(buf, "deep") != 0 && strcmp(buf, "mutex") != 0 &&
-	       strcmp(buf, "irqdeep") != 0 && strcmp(buf, "irqoff") != 0)
+	       strcmp(buf, "irqdeep") != 0 && strcmp(buf, "irqoff") != 0 && strcmp(buf, "spinhold") != 0)
 		task_sleep_until(kernel_ticks + TIMER_HZ);
 	task_sleep_until(kernel_ticks + 3 * TIMER_HZ);
 
@@ -299,6 +328,8 @@ static void test_thread(void)
 		task_sleep_until(kernel_ticks + 7 * TIMER_HZ);
 		mutex_unlock(&wdtest_mutex);
 		kprintf(KERN_WARN "wdog: test mutex released\n");
+	} else if (strcmp(buf, "spinhold") == 0) {
+		wdtest_spinhold();
 	} else if (strcmp(buf, "deep") == 0) {
 		wdtest_deep(0);
 		kpanic("wdtest: deep: the call chain came back");

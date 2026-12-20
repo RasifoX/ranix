@@ -5,6 +5,7 @@
 #include <kernel/irq.h>
 #include <kernel/kprintf.h>
 #include <kernel/hal.h>
+#include <kernel/sync.h>
 
 #define MAX_IRQS 128
 
@@ -60,7 +61,9 @@ void irq_handle(uint32_t irq) {
     }
     if (irq < MAX_IRQS && handlers[irq]) {
         arch_get_cpu_ctx()->wd_where = "irq_handle";
+        irq_ctx_enter();
         handlers[irq]();
+        irq_ctx_exit();
     } else {
         static unsigned reported;
         if (reported < 8) { reported++; kprintf(KERN_WARN "irq: unhandled #%d, masking\n", irq); }

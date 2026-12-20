@@ -19,6 +19,12 @@ uint64_t irq_save(void) {
     return flags;
 }
 
+int irq_enabled(void) {
+    uint64_t flags;
+    __asm__ volatile("mrs %0, daif" : "=r"(flags));
+    return (flags & (1u << 7)) == 0;   /* DAIF.I clear */
+}
+
 void irq_restore(uint64_t flags) {
     __asm__ volatile("msr daif, %0" :: "r"(flags));
 }

@@ -127,15 +127,26 @@ static void buddy_free_locked(uint64_t addr, int ord)
 	push(ord, p);
 }
 
+/* The poison stamps of a block just taken, checked after buddy_lock is
+ * dropped: the block is the caller's alone by then, and the check reads one
+ * word in each of its pages. Under the lock those reads made the hold grow
+ * with the block (1024 pages for an order-10 heap grow), and in a guest whose
+ * free pages the host has paged out each read can wait on the host's disk:
+ * 12-20 loaded TCG boots held buddy_lock (and heap_lock) for seconds there. */
+static void buddy_check_taken(void *r, int ord)
+{
+	if (r && !buddy_poison_ok((uint64_t)r, ord))
+		kprintf(KERN_ERR "mm: use-after-free write at 0x%llx ord=%d, poison clobbered\n",
+		        (unsigned long long)(uint64_t)r, ord);
+}
+
 /* Hand out the block at page p, already off the free lists, as allocated.
- * Caller holds buddy_lock. */
+ * Caller holds buddy_lock, and checks the poison (buddy_check_taken) after
+ * dropping it; a block parked in a magazine is checked when it is popped. */
 static void *buddy_take_locked(uint64_t p, int ord)
 {
 	uint64_t addr = paddr(p);
 	blk_order[p] = (uint8_t)ord;
-
-	if (!buddy_poison_ok(addr, ord))
-		kprintf(KERN_ERR "mm: use-after-free write at 0x%llx ord=%d, poison clobbered\n", addr, ord);
 
 	uint64_t npg = 1ul << ord;
 	_free_pages -= npg;
@@ -257,6 +268,10 @@ void buddy_free(uint64_t addr, int ord)
 		irq_restore(fl);
 	}
 
+	/* stamped before the lock, as the check runs after it: a page write per
+	 * page of the block does not belong in the hold. A double free stamps a
+	 * block that is already stamped, the same words. */
+	buddy_poison(addr, ord);
 	uint64_t f = spin_lock_irq(&buddy_lock);
 	uint64_t p = pidx(addr);
 	/* Double-free guard: a block already on the free list at this order would
@@ -266,7 +281,6 @@ void buddy_free(uint64_t addr, int ord)
 		kprintf(KERN_ERR "mm: double free at 0x%llx ord=%d, already free\n", addr, ord);
 		return;
 	}
-	buddy_poison(addr, ord);
 	buddy_free_locked(addr, ord);
 	spin_unlock_irq(&buddy_lock, f);
 }
@@ -294,6 +308,7 @@ static void *buddy_alloc_reclaim(int ord)
 		uint64_t f = spin_lock_irq(&buddy_lock);
 		void *r = buddy_alloc_locked(ord);
 		spin_unlock_irq(&buddy_lock, f);
+		buddy_check_taken(r, ord);
 		if (r) return r;
 	}
 	return NULL;
@@ -307,8 +322,8 @@ void *buddy_alloc(int ord)
 		if (mag) {
 			if (mag->n == 0) {
 				/* underflow: refill a batch from the buddy under the lock.
-				 * buddy_alloc_locked leaves the block poisoned (it only checks
-				 * the stamp), so a parked page stays poisoned for the pop check. */
+				 * buddy_alloc_locked leaves the block poisoned (it checks no
+				 * stamp), so a parked page stays poisoned for the pop check. */
 				uint64_t f = spin_lock_irq(&buddy_lock);
 				for (int i = 0; i < MAG_REFILL; i++) {
 					void *q = buddy_alloc_locked(0);
@@ -352,6 +367,7 @@ void *buddy_alloc(int ord)
 		}
 	}
 	spin_unlock_irq(&buddy_lock, f);
+	buddy_check_taken(r, ord);
 	if (!r) r = buddy_alloc_reclaim(ord);
 	if (!r) kprintf(KERN_WARN "mm: buddy out of memory, order %d\n", ord);   /* after the reclaim */
 	return r;
@@ -462,7 +478,7 @@ void *buddy_alloc_colour(uint32_t colour, uint32_t mask)
 	while (!r && o < BUDDY_MAX_ORDER && free_list[o] == BUDDY_NIL) o++;
 	if (!r && o < BUDDY_MAX_ORDER) {
 		uint64_t b = pidx((uint64_t)buddy_alloc_locked(ord));
-		/* the block's pages are still poisoned (taking only checks the stamp) */
+		/* the block's pages are still poisoned (taking checks no stamp) */
 		for (uint64_t i = 0; i < (1ull << ord); i++) {
 			if (!r && ((b + i) & mask) == colour) { r = (void *)paddr(b + i); continue; }
 			buddy_free_locked(paddr(b + i), 0);
@@ -475,5 +491,6 @@ void *buddy_alloc_colour(uint32_t colour, uint32_t mask)
 		}
 	}
 	spin_unlock_irq(&buddy_lock, f);
+	buddy_check_taken(r, 0);   /* the pages that went back are checked when taken */
 	return r;
 }

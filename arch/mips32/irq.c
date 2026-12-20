@@ -19,6 +19,12 @@ uint64_t irq_save(void)
 	return s & ST_IE;
 }
 
+int irq_enabled(void)
+{
+	uint32_t s = read_c0(12);
+	return (s & ST_IE) && !(s & (ST_EXL | ST_ERL));
+}
+
 void irq_restore(uint64_t flags)
 {
 	if (flags & ST_IE) irq_enable();

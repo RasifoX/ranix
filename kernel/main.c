@@ -625,6 +625,7 @@ void kernel_main(void)
 	spin_diag_on = 1;
 
 	atomic_selftest();
+	spin_selftest();
 
 	hung_task_selftest();
 

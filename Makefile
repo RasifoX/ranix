@@ -405,7 +405,7 @@ PY_VER             = 3.12.3
 PY_XY              = 3.12
 PY_SRC_URL         = https://www.python.org/ftp/python/$(PY_VER)/Python-$(PY_VER).tgz
 
-.PHONY: all clean qemu image initramfs bash-static curl python apk-static test persisttest oomboottest dfboottest kcanaryboottest kdeepboottest irqdeepboottest reclaimboottest slowusbboottest kmutexboottest scriptinitboottest rootboottest oldcpuboottest e1000boottest bootscreentest acpieventstest suspendtest hostpowertest hostnvtest hostwifitest safeboottest flakehunt vdso defconfig tinyconfig
+.PHONY: all clean qemu image initramfs bash-static curl python apk-static test persisttest oomboottest dfboottest kcanaryboottest kdeepboottest irqdeepboottest reclaimboottest slowusbboottest kmutexboottest kspinholdboottest scriptinitboottest rootboottest oldcpuboottest e1000boottest bootscreentest acpieventstest suspendtest hostpowertest hostnvtest hostwifitest safeboottest flakehunt vdso defconfig tinyconfig
 
 # Switch the active .config to a committed preset and drop the stale generated
 # files so the next build regenerates them. defconfig = full build; tinyconfig =
@@ -1423,6 +1423,9 @@ slowusbboottest:
 kmutexboottest:
 	@bash tests/kmutexboot.sh
 
+kspinholdboottest:
+	@bash tests/kspinholdboot.sh
+
 scriptinitboottest:
 	@bash tests/scriptinitboot.sh
 
@@ -1464,6 +1467,7 @@ hostpowertest:
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_power.c drivers/platform/casper_bat.c kernel/lib/ps_format.c -o $(BUILD_DIR)/host/power && $(BUILD_DIR)/host/power
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_idlist.c kernel/lib/idlist.c -o $(BUILD_DIR)/host/idlist && $(BUILD_DIR)/host/idlist
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_thermal.c drivers/thermal/thermal_policy.c -o $(BUILD_DIR)/host/thermal && $(BUILD_DIR)/host/thermal
+	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_lockwait.c kernel/lib/lockwait.c -o $(BUILD_DIR)/host/lockwait && $(BUILD_DIR)/host/lockwait
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_tcpmss.c -o $(BUILD_DIR)/host/tcpmss && $(BUILD_DIR)/host/tcpmss
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_avl.c kernel/lib/avl.c -o $(BUILD_DIR)/host/avl && $(BUILD_DIR)/host/avl
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_crc32c.c kernel/lib/crc32c.c -o $(BUILD_DIR)/host/crc32c && $(BUILD_DIR)/host/crc32c

@@ -69,6 +69,13 @@ uint64_t irq_save(void)
 	return flags;
 }
 
+int irq_enabled(void)
+{
+	uint64_t flags;
+	__asm__ volatile("pushfq; pop %0" : "=r"(flags));
+	return (flags & 0x200) != 0;   /* IF */
+}
+
 void irq_restore(uint64_t flags)
 {
 	__asm__ volatile("push %0; popfq" :: "r"(flags) : "memory");

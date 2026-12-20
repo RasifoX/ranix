@@ -19,9 +19,10 @@ typedef struct {
 	volatile uint32_t head;    /* now serving */
 	volatile uint32_t tail;    /* next ticket */
 	volatile int      owner;   /* cpu_id of holder while locked; -1 when free */
+	volatile uint32_t use;     /* how it has been taken: in an interrupt, with IRQs on (sync.c) */
 } spinlock_t;
 
-#define SPINLOCK_INIT  { 0, 0, -1 }
+#define SPINLOCK_INIT  { 0, 0, -1, 0 }
 
 void spin_lock(spinlock_t *l);
 void spin_unlock(spinlock_t *l);
@@ -127,7 +128,13 @@ int  spin_held_count(void);
 void spin_dump_held(void);
 void spin_note_violation(void *lock, void *pc);
 void spin_report_bad_unlocks(void);
+/* interrupt context for the lock checks: the common IRQ dispatch and the timer
+ * tick bracket their handlers; in_irq_ctx is 1 inside one */
+void irq_ctx_enter(void);
+void irq_ctx_exit(void);
+int  in_irq_ctx(void);
 void atomic_selftest(void);                      /* boot self-test */
+void spin_selftest(void);                        /* boot self-test of the lock checks */
 
 extern volatile uint64_t poll_gen;               /* counts readiness changes */
 

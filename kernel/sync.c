@@ -14,6 +14,7 @@
 #include <kernel/time.h>
 #include <kernel/proc.h>
 #include <kernel/errno.h>
+#include <kernel/lib/lockwait.h>
 
 /* Atomic read-modify-write for shared refcounts and flags under SMP. The
  * compiler's __atomic builtins emit each arch's own form: LOCK xadd/cmpxchg on
@@ -104,62 +105,148 @@ void atomic_selftest(void)
  * base) is established in arch_cpu_init; enabled from main right after. */
 volatile int spin_diag_on = 0;
 
-/* Per-CPU lock bookkeeping, read only by the deadlock report. A ticket lock
- * hands itself to one specific ticket, so "who is queued with which ticket" is
- * what tells a stuck lock's story: the holder (owner), the CPU whose ticket is
- * being served, or nobody at all (a ticket that will never come). The held list
- * is best effort: an IRQ nesting into an update can blur it, the owner field
- * stays authoritative. */
+/* Per-CPU lock bookkeeping, read by the wait verdict and the reports. A ticket
+ * lock hands itself to one specific ticket, so "who is queued with which
+ * ticket" is what tells a waiting lock's story: the holder (owner), the CPU
+ * whose ticket is being served, or nobody at all (a ticket that will never
+ * come). wait is written before the ticket is taken (wait_known 0 until the
+ * ticket is), and owner before wait is cleared, so a CPU inside spin_lock is
+ * never invisible to the verdict. The held list is best effort: an IRQ nesting
+ * into an update can blur it, the owner field stays authoritative. */
 #define SPIN_HELD_MAX 8
 struct spin_cpu {
 	spinlock_t *volatile wait;    /* lock this CPU is queued on, NULL if none */
 	volatile uint32_t    wait_ticket;
+	volatile int         wait_known;
 	void *volatile       wait_pc;
 	spinlock_t *volatile held[SPIN_HELD_MAX];
 	void *volatile       held_pc[SPIN_HELD_MAX];
 	volatile int         nheld;   /* may exceed SPIN_HELD_MAX; extras untracked */
+	volatile int         irq_depth;   /* > 0: inside an interrupt handler */
 };
 static struct spin_cpu spin_cpus[MAX_CPUS];
 
-/* Unlocks by a CPU that was not the owner. kprintf may take the very lock being
- * released, so they are only recorded here and printed later from the watchdog
- * sweep (spin_report_bad_unlocks) or by the deadlock report. */
-#define SPIN_BAD_MAX 8
-static struct { spinlock_t *lock; void *pc; int cpu; int owner; } spin_bad[SPIN_BAD_MAX];
-static volatile uint32_t spin_bad_n, spin_bad_shown;
-volatile uint32_t spin_bad_unlocks;   /* total, for tests via /proc or the log */
+/* Interrupt context as the lock checks see it: the common IRQ dispatch
+ * (irq_handle) and the timer tick bracket their handlers with these. */
+void irq_ctx_enter(void)
+{
+	if (spin_diag_on) spin_cpus[arch_get_cpu_ctx()->cpu_id].irq_depth++;
+}
+
+void irq_ctx_exit(void)
+{
+	if (!spin_diag_on) return;
+	struct spin_cpu *sc = &spin_cpus[arch_get_cpu_ctx()->cpu_id];
+	if (sc->irq_depth > 0) sc->irq_depth--;
+}
+
+int in_irq_ctx(void)
+{
+	return spin_diag_on && spin_cpus[arch_get_cpu_ctx()->cpu_id].irq_depth > 0;
+}
+
+/* Lock notes: discipline violations and long waits. kprintf may take the very
+ * lock involved, so they are recorded here with the faulty call's address and
+ * printed from the cpu0 tick (spin_report_bad_unlocks), or by a deadlock report.
+ * A ring: the newest SPIN_EV_MAX survive a burst, a skipped count says so. */
+enum { SPIN_EV_BAD_UNLOCK, SPIN_EV_IRQS_ON_HELD, SPIN_EV_IRQ_UNSAFE,
+       SPIN_EV_LONG_WAIT, SPIN_EV_WAIT_END };
+#define SPIN_EV_MAX 16
+static struct spin_ev {
+	volatile uint32_t seq;    /* index + 1 once the fields are written */
+	spinlock_t *lock;
+	void *pc, *pc2;
+	int kind, cpu, other;
+	uint64_t ms;
+} spin_ev[SPIN_EV_MAX];
+static volatile uint32_t spin_ev_n, spin_ev_shown;
+volatile uint32_t spin_bad_unlocks;   /* discipline violations, total, for tests and the log */
+
+static void spin_ev_add(int kind, spinlock_t *l, void *pc, void *pc2, int other, uint64_t ms)
+{
+	uint32_t i = atomic_fetch_add32(&spin_ev_n, 1);
+	struct spin_ev *e = &spin_ev[i % SPIN_EV_MAX];
+	if (kind <= SPIN_EV_IRQ_UNSAFE) atomic_fetch_add32(&spin_bad_unlocks, 1);
+	e->seq = 0;
+	e->lock = l; e->pc = pc; e->pc2 = pc2; e->kind = kind; e->other = other; e->ms = ms;
+	e->cpu = spin_diag_on ? (int)arch_get_cpu_ctx()->cpu_id : -1;
+	smp_wmb();
+	e->seq = i + 1;
+}
 
 /* Under a hypervisor the vCPU holding (or next in line for) the lock can be off
- * the host CPU for a long time; no critical section here lasts anywhere near
- * this, so crossing it means the lock is really lost. */
+ * the host CPU for a long time, so time alone proves nothing: after
+ * SPIN_STUCK_NS without the lock moving the wait-for graph is asked
+ * (kernel/lib/lockwait.c). A cycle or a lost ticket, seen twice, is a deadlock
+ * and panics; a holder that waits on no lock is only noted. SPIN_GIVEUP_NS is
+ * the backstop for a holder that never comes back. */
 #define SPIN_STUCK_NS   10000000000ULL
+#define SPIN_GIVEUP_NS  60000000000ULL
 #define SPIN_STUCK_MAX  (1ULL << 36)   /* backstop if the clock does not move */
-
 
 static void spin_print_pc(const char *pre, void *pc)
 {
 	uint64_t off = 0;
-	const char *s = ksym_lookup((uint64_t)pc, &off);
+	const char *s = pc ? ksym_lookup((uint64_t)pc, &off) : NULL;
 	if (s) kprintf("%s%s+0x%lx", pre, s, (unsigned long)off);
 	else   kprintf("%s%p", pre, pc);
 }
 
-static void spin_print_bad(uint32_t from)
+static void spin_print_ev(const struct spin_ev *e)
 {
-	uint32_t n = spin_bad_n;
-	for (uint32_t i = from; i < n && i < SPIN_BAD_MAX; i++) {
-		if (spin_bad[i].owner == -2)
-			kprintf(KERN_ERR "smp: cpu%d unlocked IRQs while holding a spinlock (%p)",
-			        spin_bad[i].cpu, (void *)spin_bad[i].lock);
-		else
-			kprintf(KERN_ERR "smp: cpu%d unlocked %p held by cpu%d",
-			        spin_bad[i].cpu, (void *)spin_bad[i].lock, spin_bad[i].owner);
-		spin_print_pc(" at ", spin_bad[i].pc);
-		kprintf("\n");
+	switch (e->kind) {
+	case SPIN_EV_IRQS_ON_HELD:
+		kprintf(KERN_ERR "smp: cpu%d unlocked IRQs while holding a spinlock (%p)",
+		        e->cpu, (void *)e->lock);
+		spin_print_pc(" at ", e->pc);
+		break;
+	case SPIN_EV_IRQ_UNSAFE:
+		kprintf(KERN_ERR "smp: cpu%d took lock %p %s", e->cpu, (void *)e->lock,
+		        e->other ? "in an interrupt" : "with IRQs on");
+		spin_print_pc(" at ", e->pc);
+		kprintf(", and it is taken %s", e->other ? "with IRQs on" : "in an interrupt");
+		spin_print_pc(" at ", e->pc2);
+		kprintf(": an interrupt on the holder's cpu waits for it forever");
+		break;
+	case SPIN_EV_LONG_WAIT:
+		kprintf(KERN_ERR "smp: cpu%d waiting %lu ms for lock %p", e->cpu,
+		        (unsigned long)e->ms, (void *)e->lock);
+		spin_print_pc(" at ", e->pc);
+		kprintf("; cpu%d has it", e->other);
+		spin_print_pc(" (taken at ", e->pc2);
+		kprintf(") and waits on no lock: a long hold, or a vCPU off the host cpu");
+		break;
+	case SPIN_EV_WAIT_END:
+		kprintf(KERN_ERR "smp: cpu%d got lock %p after %lu ms", e->cpu,
+		        (void *)e->lock, (unsigned long)e->ms);
+		spin_print_pc(" at ", e->pc);
+		break;
+	default:
+		kprintf(KERN_ERR "smp: cpu%d unlocked %p held by cpu%d",
+		        e->cpu, (void *)e->lock, e->other);
+		spin_print_pc(" at ", e->pc);
 	}
+	kprintf("\n");
 }
 
-/* Spinlocks this CPU holds right now (best effort, see struct spin_cpu). */
+/* Print the notes from index from on; returns where it stopped (a note still
+ * being written ends the run, the next call picks it up). */
+static uint32_t spin_print_evs(uint32_t from)
+{
+	uint32_t n = spin_ev_n;
+	if (n - from > SPIN_EV_MAX) {
+		kprintf(KERN_ERR "smp: %u lock notes overwritten before they were shown\n",
+		        n - from - SPIN_EV_MAX);
+		from = n - SPIN_EV_MAX;
+	}
+	for (; from != n; from++) {
+		const struct spin_ev *e = &spin_ev[from % SPIN_EV_MAX];
+		if (e->seq != from + 1) break;
+		spin_print_ev(e);
+	}
+	return from;
+}
+
 /* What this CPU holds and where each was taken: for a report about the holder. */
 void spin_dump_held(void)
 {
@@ -179,50 +266,73 @@ int spin_held_count(void)
 	return spin_cpus[arch_get_cpu_ctx()->cpu_id].nheld;
 }
 
-/* Record a lock-discipline violation found outside spin_unlock (owner -2 marks
- * it in the report as "IRQs enabled while holding a lock"). */
+/* Record a lock-discipline violation found outside spin_unlock: IRQs enabled
+ * while holding a lock. */
 void spin_note_violation(void *lock, void *pc)
 {
-	uint32_t i = atomic_fetch_add32(&spin_bad_n, 1);
-	atomic_fetch_add32(&spin_bad_unlocks, 1);
-	if (i < SPIN_BAD_MAX) {
-		spin_bad[i].lock = lock; spin_bad[i].pc = pc;
-		spin_bad[i].cpu = spin_diag_on ? (int)arch_get_cpu_ctx()->cpu_id : -1;
-		spin_bad[i].owner = -2;
-	}
+	spin_ev_add(SPIN_EV_IRQS_ON_HELD, lock, pc, NULL, -1, 0);
 }
 
-/* Called from the cpu0 watchdog sweep (IRQ context, no lock held). */
+/* Called from the cpu0 tick (IRQ context, no lock held). */
 void spin_report_bad_unlocks(void)
 {
-	uint32_t n = spin_bad_n, shown = spin_bad_shown;
-	if (n == shown) return;
-	spin_bad_shown = n;
-	spin_print_bad(shown);
-	if (n > SPIN_BAD_MAX && shown <= SPIN_BAD_MAX)
-		kprintf(KERN_ERR "smp: %u bad unlocks, only %d recorded\n", n, SPIN_BAD_MAX);
+	uint32_t shown = spin_ev_shown;
+	if (shown == spin_ev_n) return;
+	spin_ev_shown = spin_print_evs(shown);
 }
 
+/* Where cpu took l, from its held list; NULL when not recorded. */
+static void *spin_taken_at(int cpu, spinlock_t *l)
+{
+	if (cpu < 0 || cpu >= MAX_CPUS) return NULL;
+	struct spin_cpu *sc = &spin_cpus[cpu];
+	int nh = sc->nheld < SPIN_HELD_MAX ? sc->nheld : SPIN_HELD_MAX;
+	for (int i = 0; i < nh; i++)
+		if (sc->held[i] == l) return sc->held_pc[i];
+	return NULL;
+}
+
+static int spin_ncpus(void)
+{
+	int n = smp_ncpus;
+	return n < 1 ? 1 : n > MAX_CPUS ? MAX_CPUS : n;
+}
+
+static int lw_owner(const void *l) { return ((const spinlock_t *)l)->owner; }
+static uint32_t lw_head(const void *l) { return ((const spinlock_t *)l)->head; }
+static void lw_cpu(int c, struct lockwait_cpu *out)
+{
+	out->wait = spin_cpus[c].wait;
+	out->ticket = spin_cpus[c].wait_ticket;
+	out->ticket_known = spin_cpus[c].wait_known;
+}
+
+static enum lockwait_verdict spin_judge(spinlock_t *l, int self, int *who)
+{
+	struct lockwait_ops ops = { lw_owner, lw_head, lw_cpu, spin_ncpus() };
+	return lockwait_judge(l, self, &ops, who);
+}
+
+/* Everything the panic needs, from one look at the lock: the verdict was
+ * reached on these values, and the line that names the cause must agree. */
 static void __attribute__((noreturn))
-spin_deadlock(spinlock_t *l, uint32_t my, int self, void *pc,
-              uint64_t ms, const char *why)
+spin_deadlock(spinlock_t *l, uint32_t my, int self, void *pc, uint64_t ms,
+              enum lockwait_verdict v, int who)
 {
 	uint32_t head = l->head, tail = l->tail;
+	int owner = l->owner;
 	kprintf(KERN_ERR "smp: cpu%d stuck %lu ms on lock %p (serving=%u next=%u mine=%u) "
-	        "held by cpu%d: %s\n", self, (unsigned long)ms, (void *)l, head, tail, my,
-	        l->owner, why);
+	        "held by cpu%d\n", self, (unsigned long)ms, (void *)l, head, tail, my, owner);
 	spin_print_pc("  waiter at ", pc);
-	kprintf(" (where=%s)\n", arch_get_cpu_ctx()->wd_where ?
+	kprintf(" (last mark %s)\n", arch_get_cpu_ctx()->wd_where ?
 	        (const char *)arch_get_cpu_ctx()->wd_where : "?");
-
-	int served = -1;
-	for (int c = 0; c < smp_ncpus && c < MAX_CPUS; c++) {
+	for (int c = 0; c < spin_ncpus(); c++) {
 		struct spin_cpu *sc = &spin_cpus[c];
 		if (sc->wait) {
-			kprintf(KERN_ERR "  cpu%d waits %p ticket %u", c, (void *)sc->wait, sc->wait_ticket);
+			kprintf(KERN_ERR "  cpu%d waits %p ticket %u%s", c, (void *)sc->wait,
+			        sc->wait_ticket, sc->wait_known ? "" : " (being taken)");
 			spin_print_pc(" from ", sc->wait_pc);
 			kprintf("\n");
-			if (sc->wait == l && sc->wait_ticket == head) served = c;
 		}
 		int nh = sc->nheld < SPIN_HELD_MAX ? sc->nheld : SPIN_HELD_MAX;
 		for (int i = 0; i < nh; i++) {
@@ -231,119 +341,201 @@ spin_deadlock(spinlock_t *l, uint32_t my, int self, void *pc,
 			kprintf("\n");
 		}
 	}
-	if (l->owner >= 0)
-		kprintf(KERN_ERR "  lock is held by cpu%d\n", l->owner);
-	else if (served >= 0)
-		kprintf(KERN_ERR "  ticket %u is cpu%d's, which does not take it\n", head, served);
+	if (v == LOCKWAIT_CYCLE)
+		kprintf(KERN_ERR "  the holders wait on each other: deadlock\n");
+	else if (v == LOCKWAIT_LOST)
+		kprintf(KERN_ERR "  ticket %u is no cpu's and no cpu owns the lock: "
+		        "lost by an unlock without a lock\n", head);
 	else
-		kprintf(KERN_ERR "  ticket %u belongs to no queued cpu: lost by an unlock without a lock\n", head);
-	spin_print_bad(0);
-	kpanic("spinlock deadlock");
+		kprintf(KERN_ERR "  cpu%d has it and waits on no lock, but in %lu s it never "
+		        "let go\n", who, (unsigned long)(ms / 1000));
+	spin_print_evs(spin_ev_n - (spin_ev_n < SPIN_EV_MAX ? spin_ev_n : SPIN_EV_MAX));
+	kpanic(v == LOCKWAIT_BUSY ? "spinlock held too long" : "spinlock deadlock");
 }
 
-static void spin_lock_at(spinlock_t *l, void *pc)
+/* IRQ safety of a lock, learnt from use: a lock taken in an interrupt must
+ * never be taken with IRQs on, or the interrupt can land on its holder's CPU
+ * and spin on it forever. The first use of each kind is kept with its call
+ * site; the call that completes the pair is reported, once per lock. The site
+ * table is keyed by address and probed a few slots; when full, a site prints
+ * as 0. */
+#define SPIN_USE_IRQ      1u
+#define SPIN_USE_IRQS_ON  2u
+#define SPIN_USE_REPORTED 4u
+#define SPIN_SITE_SLOTS   512
+static struct { spinlock_t *volatile lock; void *volatile pc[2]; } spin_site[SPIN_SITE_SLOTS];
+
+static int spin_site_slot(spinlock_t *l)
 {
-	uint32_t my = atomic_fetch_add32(&l->tail, 1);   /* take a ticket */
+	uint64_t h = ((uint64_t)(uintptr_t)l >> 3) * 0x9E3779B97F4A7C15ULL;
+	for (int k = 0; k < 8; k++) {
+		int s = (int)((h >> 55) + k) % SPIN_SITE_SLOTS;
+		spinlock_t *cur = spin_site[s].lock;
+		if (cur == l) return s;
+		if (!cur && atomic_cmpxchg64((volatile uint64_t *)&spin_site[s].lock, 0,
+		                             (uint64_t)(uintptr_t)l) == 0)
+			return s;
+		if (spin_site[s].lock == l) return s;
+	}
+	return -1;
+}
+
+static void spin_note_use(spinlock_t *l, struct spin_cpu *sc, void *pc, int irqs_on)
+{
+	uint32_t kind = sc->irq_depth > 0 ? SPIN_USE_IRQ : irqs_on ? SPIN_USE_IRQS_ON : 0;
+	if (!kind || (l->use & kind)) return;
+	int s = spin_site_slot(l);
+	if (s >= 0) spin_site[s].pc[kind == SPIN_USE_IRQ ? 0 : 1] = pc;
+	uint32_t old = atomic_or32(&l->use, kind);
+	uint32_t other = kind == SPIN_USE_IRQ ? SPIN_USE_IRQS_ON : SPIN_USE_IRQ;
+	if (!(old & other) || (atomic_or32(&l->use, SPIN_USE_REPORTED) & SPIN_USE_REPORTED))
+		return;
+	void *opc = s >= 0 ? spin_site[s].pc[kind == SPIN_USE_IRQ ? 1 : 0] : NULL;
+	spin_ev_add(SPIN_EV_IRQ_UNSAFE, l, pc, opc, kind == SPIN_USE_IRQ, 0);
+}
+
+/* The diagnosed wait: queued on l with ticket my until it is served. */
+static void spin_wait_diag(spinlock_t *l, uint32_t my, int self, void *pc)
+{
+	uint64_t spins = 0, t0 = 0, noted = 0;
+	uint32_t seen = l->head;
+	int confirm = 0;
+	while (l->head != my) {
+		if (l->owner == self)
+			kpanic("recursive spinlock (self-deadlock)");
+		/* pause/yield: lets the host's pause-loop exit hand our time to the
+		 * vCPU we are waiting for, and spares the sibling hyperthread. */
+#ifndef SPIN_NO_RELAX
+		cpu_relax();
+#endif
+		if ((++spins & 0xFFFF) != 0) continue;
+		uint64_t now = mono_ns();
+		uint32_t h = l->head;
+		if (!t0 || h != seen) { t0 = now; seen = h; spins = 0; confirm = 0; continue; }   /* it moves */
+		uint64_t waited = now - t0;
+		if (waited < SPIN_STUCK_NS && spins < SPIN_STUCK_MAX) continue;
+		int who;
+		enum lockwait_verdict v = spin_judge(l, self, &who);
+		uint64_t ms = waited / 1000000ULL;
+		if (v != LOCKWAIT_BUSY && confirm++)       /* the same verdict a second time */
+			spin_deadlock(l, my, self, pc, ms, v, who);
+		if (v != LOCKWAIT_BUSY) continue;
+		confirm = 0;
+		if (waited >= SPIN_GIVEUP_NS || spins >= 4 * SPIN_STUCK_MAX)
+			spin_deadlock(l, my, self, pc, ms, v, who);
+		if (!noted) {
+			noted = now;
+			spin_ev_add(SPIN_EV_LONG_WAIT, l, pc, spin_taken_at(who, l), who, ms);
+		}
+	}
+	if (noted) spin_ev_add(SPIN_EV_WAIT_END, l, pc, NULL, -1, (mono_ns() - t0) / 1000000ULL);
+}
+
+static void spin_lock_at(spinlock_t *l, void *pc, int irqs_on)
+{
 	if (!spin_diag_on) {
 		/* Fast path must not touch arch_get_cpu_ctx(): locks are taken very early
 		 * in boot before the per-CPU area (x86 GS-base) is set up, and a deref
 		 * there triple-faults. owner is only needed for the diag path below. */
+		uint32_t my = atomic_fetch_add32(&l->tail, 1);   /* take a ticket */
 		while (l->head != my)
 			cpu_relax();
 		return;
 	}
 	int self = (int)arch_get_cpu_ctx()->cpu_id;
 	struct spin_cpu *sc = &spin_cpus[self];
-	if (l->head != my) {
-		/* Queued: whatever runs on this CPU before our turn and takes the same
-		 * lock lines up behind our own ticket, and our ticket is then served to
-		 * a CPU that is not looking. Catch it here, not seconds later. */
-		spinlock_t *ow = sc->wait; uint32_t ot = sc->wait_ticket; void *op = sc->wait_pc;
-		if (ow == l)
-			spin_deadlock(l, my, self, pc, 0, "nested wait on a lock this cpu is queued for");
-		sc->wait_ticket = my; sc->wait_pc = pc; sc->wait = l;
-		uint64_t spins = 0, t0 = 0;
-		while (l->head != my) {
-			if (l->owner == self)
-				kpanic("recursive spinlock (self-deadlock)");
-			/* pause/yield: lets the host's pause-loop exit hand our time to the
-			 * vCPU we are waiting for, and spares the sibling hyperthread. */
-#ifndef SPIN_NO_RELAX
-			cpu_relax();
-#endif
-			if ((++spins & 0xFFFF) == 0) {
-				uint64_t now = mono_ns();
-				if (!t0) t0 = now;
-				else if (now - t0 >= SPIN_STUCK_NS || spins >= SPIN_STUCK_MAX)
-					spin_deadlock(l, my, self, pc, (now - t0) / 1000000ULL,
-					              "no progress");
-			}
-		}
-		sc->wait = ow; sc->wait_ticket = ot; sc->wait_pc = op;
-	}
-	l->owner = self;
+	/* Queued: whatever runs on this CPU before our turn and takes the same lock
+	 * lines up behind our own ticket, and our ticket is then served to a CPU
+	 * that is not looking. Catch it here, not seconds later. */
+	spinlock_t *ow = sc->wait; uint32_t ot = sc->wait_ticket; void *op = sc->wait_pc;
+	int ok = sc->wait_known;
+	if (ow == l && ok)   /* our own earlier ticket comes first, and we spin here */
+		spin_deadlock(l, l->tail, self, pc, 0, LOCKWAIT_CYCLE, self);
+	sc->wait_known = 0; sc->wait_pc = pc; sc->wait = l;
+	/* the ticket's RMW is a full barrier: wait is visible before the ticket */
+	uint32_t my = atomic_fetch_add32(&l->tail, 1);   /* take a ticket */
+	sc->wait_ticket = my; sc->wait_known = 1;
+	if (l->head != my)
+		spin_wait_diag(l, my, self, pc);
+	l->owner = self;                 /* owner first: never invisible to a verdict */
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+	sc->wait = ow; sc->wait_ticket = ot; sc->wait_pc = op; sc->wait_known = ok;
 	int n = sc->nheld++;
 	if (n >= 0 && n < SPIN_HELD_MAX) { sc->held[n] = l; sc->held_pc[n] = pc; }
+	spin_note_use(l, sc, pc, irqs_on);
 }
 
 void spin_lock(spinlock_t *l)
 {
-	spin_lock_at(l, __builtin_return_address(0));
+	spin_lock_at(l, __builtin_return_address(0), spin_diag_on && irq_enabled());
 }
 
 void spin_unlock(spinlock_t *l)
 {
-	if (spin_diag_on) {
-		int self = (int)arch_get_cpu_ctx()->cpu_id;
-		struct spin_cpu *sc = &spin_cpus[self];
-		int owner = l->owner;
-		if (owner != self) {
-			uint32_t i = atomic_fetch_add32(&spin_bad_n, 1);
-			atomic_fetch_add32(&spin_bad_unlocks, 1);
-			if (i < SPIN_BAD_MAX) {
-				spin_bad[i].lock = l; spin_bad[i].pc = __builtin_return_address(0);
-				spin_bad[i].cpu = self; spin_bad[i].owner = owner;
-			}
-		} else {
-			int nh = sc->nheld < SPIN_HELD_MAX ? sc->nheld : SPIN_HELD_MAX;
-			for (int i = nh - 1; i >= 0; i--)
-				if (sc->held[i] == l) {
-					for (int j = i; j < nh - 1; j++) {
-						sc->held[j] = sc->held[j + 1]; sc->held_pc[j] = sc->held_pc[j + 1];
-					}
-					break;
+	if (!spin_diag_on) {
+		l->owner = -1;
+		atomic_fetch_add32(&l->head, 1);
+		return;
+	}
+	int self = (int)arch_get_cpu_ctx()->cpu_id;
+	struct spin_cpu *sc = &spin_cpus[self];
+	int owner = l->owner;
+	if (owner != self) {
+		/* the unlock that breaks the lock is named here, at its call */
+		spin_ev_add(SPIN_EV_BAD_UNLOCK, l, __builtin_return_address(0), NULL, owner, 0);
+	} else {
+		int nh = sc->nheld < SPIN_HELD_MAX ? sc->nheld : SPIN_HELD_MAX;
+		for (int i = nh - 1; i >= 0; i--)
+			if (sc->held[i] == l) {
+				for (int j = i; j < nh - 1; j++) {
+					sc->held[j] = sc->held[j + 1]; sc->held_pc[j] = sc->held_pc[j + 1];
 				}
-			if (sc->nheld > 0) sc->nheld--;
-		}
+				break;
+			}
+		if (sc->nheld > 0) sc->nheld--;
 	}
 	/* Advance now-serving to hand the lock to the next ticket in FIFO order.
 	 * atomic_fetch_add32 carries release ordering (stlxr / lock xadd), so the
-	 * critical section's writes are visible before the next waiter proceeds. */
-	l->owner = -1;
+	 * critical section's writes are visible before the next waiter proceeds.
+	 * The owner is cleared after the hand-over, and only if the next holder has
+	 * not written its own yet: in between the lock reads as held by a CPU that
+	 * waits on nothing, never as nobody's, which the wait verdict would take
+	 * for a lost ticket if this vCPU stalled right there. */
 	atomic_fetch_add32(&l->head, 1);
+	atomic_cmpxchg32((volatile uint32_t *)&l->owner, (uint32_t)owner, (uint32_t)-1);
 }
 
 uint64_t spin_lock_irq(spinlock_t *l)
 {
 	uint64_t flags = irq_save();
-	spin_lock_at(l, __builtin_return_address(0));
+	spin_lock_at(l, __builtin_return_address(0), 0);
 	return flags;
 }
 
 int spin_trylock_irq(spinlock_t *l, uint64_t *flags)
 {
 	uint64_t f = irq_save();
+	struct spin_cpu *sc = spin_diag_on ? &spin_cpus[arch_get_cpu_ctx()->cpu_id] : NULL;
+	spinlock_t *ow = NULL; uint32_t ot = 0; int ok = 0;
+	if (sc) {   /* the ticket window, as in spin_lock_at */
+		ow = sc->wait; ot = sc->wait_ticket; ok = sc->wait_known;
+		sc->wait_known = 0; sc->wait = l;
+	}
 	uint32_t t = l->tail;
-	if (l->head != t || !__sync_bool_compare_and_swap(&l->tail, t, t + 1)) {
+	int got = l->head == t && __sync_bool_compare_and_swap(&l->tail, t, t + 1);
+	if (got && sc) l->owner = (int)arch_get_cpu_ctx()->cpu_id;
+	if (sc) {
+		__atomic_thread_fence(__ATOMIC_RELEASE);
+		sc->wait = ow; sc->wait_ticket = ot; sc->wait_known = ok;
+	}
+	if (!got) {
 		irq_restore(f);
 		return 0;
 	}
-	if (spin_diag_on) {
-		int self = (int)arch_get_cpu_ctx()->cpu_id;
-		struct spin_cpu *sc = &spin_cpus[self];
-		l->owner = self;
+	if (sc) {
 		int n = sc->nheld++;
 		if (n >= 0 && n < SPIN_HELD_MAX) { sc->held[n] = l; sc->held_pc[n] = __builtin_return_address(0); }
+		spin_note_use(l, sc, __builtin_return_address(0), 0);
 	}
 	*flags = f;
 	return 1;
@@ -353,6 +545,43 @@ void spin_unlock_irq(spinlock_t *l, uint64_t flags)
 {
 	spin_unlock(l);
 	irq_restore(flags);
+}
+
+/* The lock checks fire at the faulty call (boot self-test, before the other
+ * CPUs start): an unlock by a CPU that is not the owner, and a lock taken both
+ * in an interrupt and with IRQs on, each leave a note naming this function.
+ * The notes and counters are rolled back after, so the log stays clean. */
+void spin_selftest(void)
+{
+	static spinlock_t t = SPINLOCK_INIT;
+	uint32_t n0 = spin_ev_n, bad0 = spin_bad_unlocks, shown0 = spin_ev_shown;
+	int ok = 1;
+
+	/* an unlock of a lock another CPU holds (never taken here, so this CPU's
+	 * held list is untouched); the lock's counters are put back after */
+	t.owner = (int)arch_get_cpu_ctx()->cpu_id + 1;
+	spin_unlock(&t);
+	t.head = t.tail = 0; t.owner = -1;
+	struct spin_ev *e = &spin_ev[n0 % SPIN_EV_MAX];
+	if (spin_ev_n != n0 + 1 || e->kind != SPIN_EV_BAD_UNLOCK || e->lock != &t) ok = 0;
+
+	irq_ctx_enter();
+	uint64_t f = spin_lock_irq(&t);  /* in an interrupt: fine on its own */
+	spin_unlock_irq(&t, f);
+	irq_ctx_exit();
+	if (spin_ev_n != n0 + 1) ok = 0;
+	f = irq_save();
+	spin_lock_at(&t, (void *)spin_selftest, 1);   /* and with IRQs on: the pair */
+	spin_unlock(&t);
+	irq_restore(f);
+	e = &spin_ev[(n0 + 1) % SPIN_EV_MAX];
+	if (spin_ev_n != n0 + 2 || e->kind != SPIN_EV_IRQ_UNSAFE || e->lock != &t ||
+	    e->pc != (void *)spin_selftest || e->other != 0)
+		ok = 0;
+
+	spin_ev_n = n0; spin_ev_shown = shown0; spin_bad_unlocks = bad0;
+	if (!ok) kpanic("spinlock checks selftest");
+	kprintf(KERN_DEBUG "spin: selftest ok\n");
 }
 
 /* A code address as "name+0xoff" when the kernel's symbols cover it, else hex:

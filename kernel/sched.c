@@ -318,50 +318,73 @@ void tick_register(tick_fn_t fn)
 	tick_cbs[tick_cb_cnt++] = fn;
 }
 
-/* Runs on CPU0 only. A CPU whose wd_ticks froze since the last sweep took no
- * timer interrupt for ~2.5s — wedged with IRQs masked (spinlock deadlock or a
- * stuck IRQ-off section). Report which CPU, where, and on what. */
+/* A CPU that runs work but takes no tick is wedged with IRQs off, or, under a
+ * hypervisor, a vCPU the host is not running (12-20: in loaded TCG boots one
+ * vCPU went seconds without running while the other watched, and these
+ * watchdogs panicked a healthy machine). Time cannot tell the two apart from
+ * outside, so the first sustained freeze (three sweeps) is reported with where
+ * the CPU was, and the panic waits for WD_PANIC_NS of it: an IRQ-off wedge
+ * never thaws, a starved vCPU does. A spinlock wait has its own verdict
+ * (kernel/sync.c), which panics as soon as the wait-for graph proves a
+ * deadlock. */
+#define WD_PANIC_NS 60000000000ULL
+struct wd_seen { uint64_t ticks, since; unsigned frozen; int told; };
+
+static void wd_check(struct wd_seen *w, int i, const char *stop)
+{
+	cpu_context_t *c = all_cpus[i];
+	if (!c || !c->online) return;
+	process_t *cur = c->current;
+	uint64_t now = mono_ns();
+	/* An idle CPU halted in WFI/HLT legitimately takes no tick until an IPI
+	 * wakes it (x86 secondaries lack a per-CPU timer): only a CPU running real
+	 * work with frozen ticks counts. */
+	if (cur && cur->pid != 0 && c->wd_ticks == w->ticks) {
+		if (!w->frozen++) w->since = now;
+	} else {
+		if (w->told)
+			kprintf(KERN_WARN "sched: cpu%d takes ticks again after %lu ms\n",
+			        i, (unsigned long)((now - w->since) / 1000000ULL));
+		w->frozen = 0;
+		w->told = 0;
+	}
+	w->ticks = c->wd_ticks;
+	if (w->frozen < 3) return;
+	const char *where = c->wd_where ? (const char *)c->wd_where : "?";
+	int pid = cur ? (int)cur->pid : -1, sc = cur ? cur->last_syscall : -1;
+	const char *name = cur ? cur->name : "-";
+	if (!w->told) {
+		w->told = 1;
+		kprintf(KERN_ERR "sched: cpu%d took no tick for %lu ms in %s, pid=%d (%s) syscall=%d: "
+		        "IRQs off, or a vCPU off the host cpu\n", i,
+		        (unsigned long)((now - w->since) / 1000000ULL), where, pid, name, sc);
+	}
+	if (now - w->since < WD_PANIC_NS) return;
+	kprintf(KERN_ERR "sched: cpu%d wedged in %s, pid=%d (%s) syscall=%d\n", i, where, pid, name, sc);
+	kpanic(stop);
+}
+
+/* Runs on CPU0 only, every 2.5 s. */
 static void sched_watchdog(void)
 {
-	static uint64_t last_seen[MAX_CPUS];
-	static unsigned frozen[MAX_CPUS];
+	static struct wd_seen seen[MAX_CPUS];
 	static unsigned n;
 	static int warm;
 
-	if (++n % (TIMER_HZ * 5 / 2) != 0) return;   /* every 2.5 s */
-
+	if (++n % (TIMER_HZ * 5 / 2) != 0) return;
 	if (warm < 2) {
 		warm++;
 		for (int i = 0; i < smp_ncpus; i++)
-			if (all_cpus[i]) last_seen[i] = all_cpus[i]->wd_ticks;
+			if (all_cpus[i]) seen[i].ticks = all_cpus[i]->wd_ticks;
 		return;
 	}
-
-	for (int i = 0; i < smp_ncpus; i++) {
-		cpu_context_t *c = all_cpus[i];
-		if (!c || !c->online) continue;
-		process_t *cur = c->current;
-		/* An idle CPU halted in WFI/HLT legitimately takes no tick until an IPI
-		 * wakes it (x86 secondaries lack a per-CPU timer) — only a CPU running
-		 * real work with frozen ticks is wedged. */
-		if (cur && cur->pid != 0 && c->wd_ticks == last_seen[i])
-			frozen[i]++;
-		else
-			frozen[i] = 0;
-		/* require sustained freeze across sweeps: a transient TCG host-starvation
-		 * stall resolves and resets; a real IRQ-off deadlock stays frozen. */
-		if (frozen[i] >= 3) {
-			kprintf(KERN_ERR "sched: cpu%d wedged, where=%s pid=%d (%s)\n",
-			        i, c->wd_where ? c->wd_where : "?",
-			        (int)cur->pid, cur->name);
-			kpanic("cpu wedged (watchdog)");
-		}
-		last_seen[i] = c->wd_ticks;
-	}
+	for (int i = 0; i < smp_ncpus; i++)
+		wd_check(&seen[i], i, "cpu wedged (watchdog)");
 }
 
 void tick_notify(void)
 {
+	irq_ctx_enter();
 	/* sched_tick always runs on every CPU */
 	sched_tick();
 	/* Global callbacks (tcp_tick) run on CPU0 only */
@@ -376,6 +399,7 @@ void tick_notify(void)
 		static unsigned ht;
 		if ((++ht & 0x1FF) == 0) hung_task_check();
 	}
+	irq_ctx_exit();
 }
 
 /* /proc/stat's busy and idle time for the CPU this tick ran on, from both
@@ -426,42 +450,30 @@ void sched_tick_local(void)
 
 /* The cpu0-only sched_watchdog cannot report a wedge on cpu0 itself — its own
  * tick is what runs the check, so a cpu0 lockup silently freezes the detector.
- * cpu1 runs this twin to close that blind spot. Own statics, single runner →
+ * cpu1 runs this twin to close that blind spot. Own state, single runner →
  * lock-free. */
 static void sched_watchdog_remote(void)
 {
-	static uint64_t last_seen[MAX_CPUS];
-	static unsigned frozen[MAX_CPUS];
+	static struct wd_seen seen[MAX_CPUS];
 	static unsigned n, warm;
 
 	if (++n % (TIMER_HZ * 5 / 4) != 0) return;
 	if (warm < 2) {
 		warm++;
 		for (int i = 0; i < smp_ncpus; i++)
-			if (all_cpus[i]) last_seen[i] = all_cpus[i]->wd_ticks;
+			if (all_cpus[i]) seen[i].ticks = all_cpus[i]->wd_ticks;
 		return;
 	}
-	for (int i = 0; i < smp_ncpus; i++) {
-		cpu_context_t *c = all_cpus[i];
-		if (!c || !c->online) continue;
-		process_t *cur = c->current;
-		if (cur && cur->pid != 0 && c->wd_ticks == last_seen[i]) frozen[i]++;
-		else frozen[i] = 0;
-		if (frozen[i] >= 3) {
-			kprintf(KERN_ERR "sched: cpu%d wedged in %s, pid=%d (%s) syscall=%d\n",
-			        i, c->wd_where ? c->wd_where : "?",
-			        cur ? (int)cur->pid : -1, cur ? cur->name : "-",
-			        cur ? cur->last_syscall : -1);
-			kpanic("cpu wedged (cross-cpu watchdog)");
-		}
-		last_seen[i] = c->wd_ticks;
-	}
+	for (int i = 0; i < smp_ncpus; i++)
+		wd_check(&seen[i], i, "cpu wedged (cross-cpu watchdog)");
 }
 
 void tick_notify_local(void)
 {
+	irq_ctx_enter();
 	sched_tick_local();
 	if (arch_get_cpu_ctx()->cpu_id == 1) sched_watchdog_remote();
+	irq_ctx_exit();
 }
 
 volatile uint64_t kernel_ticks  = 0;

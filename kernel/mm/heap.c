@@ -168,17 +168,21 @@ static void *kmalloc_raw_once(size_t size) {
     heap_header_t *hdr;
     if (ord < LARGE_CACHE_ORDERS && large_cached[ord]) {
         hdr = large_cache[ord][--large_cached[ord]];
+        spin_unlock_irq(&heap_lock, f);
     } else {
+        /* heap_lock guards the cache only: the buddy has its own lock, and a
+         * block's pages are touched taking it, which must not stretch this
+         * lock's hold with the block's size (12-20 loaded TCG boots) */
+        spin_unlock_irq(&heap_lock, f);
         cpu_context_t *cc = mm_reclaim_ready ? arch_get_cpu_ctx() : NULL;
-        if (cc) cc->no_reclaim++;
+        if (cc) cc->no_reclaim++;   /* as before: kmalloc_raw reclaims and retries */
         void *page_phys = buddy_alloc(ord);
         if (cc) cc->no_reclaim--;
-        if (!page_phys) { spin_unlock_irq(&heap_lock, f); return NULL; }
+        if (!page_phys) return NULL;
         hdr = (heap_header_t *)PHYS_TO_VIRT(page_phys);
     }
     hdr->magic     = HEAP_LARGE;
     hdr->class_idx = (uint32_t)ord;
-    spin_unlock_irq(&heap_lock, f);
     heap_live_add(1, (size_t)PAGE_SIZE << ord);
     return (void *)(hdr + 1);
 }
@@ -534,10 +538,15 @@ void kfree(void *ptr) {
         uint32_t ord = hdr->class_idx;
         hdr->magic = 0;                     /* a second kfree finds no block */
         heap_live_add(-1, -(int64_t)((size_t)PAGE_SIZE << ord));
-        if (ord < LARGE_CACHE_ORDERS && large_cached[ord] < LARGE_CACHE_MAX)
+        if (ord < LARGE_CACHE_ORDERS && large_cached[ord] < LARGE_CACHE_MAX) {
             large_cache[ord][large_cached[ord]++] = hdr;
-        else
+            spin_unlock_irq(&heap_lock, f);
+        } else {
+            /* out of heap_lock, as pmm_free below: the buddy stamps each page */
+            spin_unlock_irq(&heap_lock, f);
             buddy_free(VIRT_TO_PHYS(hdr), ord);
+        }
+        return;
     } else if (hdr->magic == HEAP_MAGIC) {
         uint32_t i = hdr->class_idx;
         if (i >= NUM_CLASSES) {
