@@ -36,19 +36,20 @@ static inline uint64_t pte_xn(uint32_t flags)
 }
 
 
-static uint64_t alloc_table(void)
+/* a table of vs, NULL for a space's top level, L0 (pt_pages_add, vm.h) */
+static uint64_t alloc_table(vm_space_t *vs)
 {
 	void *p = buddy_alloc(0);
 	if (!p) return 0;
 	memset((void *)PHYS_TO_VIRT(p), 0, PAGE_SIZE);
-	pt_pages_add(1);
+	pt_pages_add(vs, 1);
 	return (uint64_t)p;
 }
 
-static void free_table(uint64_t phys)
+static void free_table(uint64_t phys, vm_space_t *vs)
 {
 	buddy_free(phys, 0);
-	pt_pages_add(-1);
+	pt_pages_add(vs, -1);
 }
 
 /* 48-bit VA / 4-level: vs->root is the L0 table. User VA sits under L0[0];
@@ -67,7 +68,7 @@ static uint64_t l1_for(vm_space_t *vs, uint64_t vaddr, int alloc)
 	uint64_t l0i = (vaddr >> 39) & 0x1FF;
 	if (l0[l0i] & PTE_VALID) return l0[l0i] & ~0xFFFUL;
 	if (!alloc) return 0;
-	uint64_t l1 = alloc_table();
+	uint64_t l1 = alloc_table(vs);
 	if (!l1) return 0;
 	l0[l0i] = l1 | L12_TABLE;
 	return l1;
@@ -138,11 +139,11 @@ vm_space_t *vm_create(void)
 	vs->map_lock = (mutex_t)MUTEX_INIT;
 	vs->fault_lock = (spinlock_t)SPINLOCK_INIT;
 
-	uint64_t l0_phys = alloc_table();
-	uint64_t l1_phys = alloc_table();
+	uint64_t l0_phys = alloc_table(NULL);
+	uint64_t l1_phys = alloc_table(vs);
 	if (!l0_phys || !l1_phys) {
-		if (l0_phys) free_table(l0_phys);
-		if (l1_phys) free_table(l1_phys);
+		if (l0_phys) free_table(l0_phys, NULL);
+		if (l1_phys) free_table(l1_phys, vs);
 		buddy_free(VIRT_TO_PHYS(vs), 0);
 		return NULL;
 	}
@@ -225,16 +226,16 @@ void vm_destroy(vm_space_t *vs)
 			}
 			/* Don't free kernel-inherited L3 tables (e.g. framebuffer split).
 			 * They are shared via the private L2 copy and must not be recycled. */
-			if (is_user_l3) free_table(l3_phys);
+			if (is_user_l3) free_table(l3_phys, vs);
 		}
-		free_table(l2_phys);
+		free_table(l2_phys, vs);
 	}
 
 	cgroup_uncharge_mem(vs, freed);
 	cgroup_vm_release(vs);
 
-	free_table(l1_phys);               /* user L1 */
-	free_table((uint64_t)vs->root);    /* L0 */
+	free_table(l1_phys, vs);           /* user L1 */
+	free_table((uint64_t)vs->root, NULL);   /* L0 */
 	vs->magic = 0;                     /* poison before free: trips a later use-after-free */
 	buddy_free(VIRT_TO_PHYS(vs), 0);
 }
@@ -253,7 +254,7 @@ int vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 		if ((l1[l1i] & 3) != 3) return -1;
 		l2_phys = l1[l1i] & ~0xFFFUL;
 	} else {
-		l2_phys = alloc_table();
+		l2_phys = alloc_table(vs);
 		if (!l2_phys) return -1;
 		cgroup_charge_table(vs);
 		l1[l1i] = l2_phys | L12_TABLE;
@@ -268,7 +269,7 @@ int vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 			uint64_t base = blk & PA_2M_MASK;
 			uint64_t attr = (blk & 0xFFCUL) | (blk & (PTE_PXN | PTE_UXN | PTE_NOFREE))
 			              | PTE_VALID | (1UL << 1);
-			l3_phys = alloc_table();
+			l3_phys = alloc_table(vs);
 			if (!l3_phys) return -1;
 			cgroup_charge_table(vs);
 			uint64_t *l3_virt = (uint64_t *)PHYS_TO_VIRT(l3_phys);
@@ -282,7 +283,7 @@ int vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 			l3_phys = l2[l2i] & ~0xFFFUL;
 		}
 	} else {
-		l3_phys = alloc_table();
+		l3_phys = alloc_table(vs);
 		if (!l3_phys) return -1;
 		cgroup_charge_table(vs);
 		l2[l2i] = l3_phys | L12_TABLE;
@@ -333,7 +334,7 @@ int vm_map_huge(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 		if ((l1[l1i] & 3) != 3) return -1;
 		l2_phys = l1[l1i] & ~0xFFFUL;
 	} else {
-		l2_phys = alloc_table();
+		l2_phys = alloc_table(vs);
 		if (!l2_phys) return -1;
 		cgroup_charge_table(vs);
 		l1[l1i] = l2_phys | L12_TABLE;
@@ -354,7 +355,7 @@ int vm_map_huge(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 	__asm__ volatile("dsb ishst; tlbi vaae1is, %0; dsb ish; isb"
 	                 :: "r"((vaddr & ~0x1FFFFFUL) >> 12) : "memory");
 	/* replacing a 4K leaf table (THP collapse): reclaim the orphaned table */
-	if ((old & PTE_VALID) && (old & 3) == 3) free_table(old & ~0xFFFUL);
+	if ((old & PTE_VALID) && (old & 3) == 3) free_table(old & ~0xFFFUL, vs);
 	if (flags & VM_USER) huge2m_account(1);
 	return 0;
 }
@@ -575,7 +576,7 @@ static int copy_l2_table(vm_space_t *vs, vm_space_t *new_vs, uint64_t *l2_old, u
 			continue;
 		}
 		uint64_t *l3_old = (uint64_t *)PHYS_TO_VIRT(l2_old[j] & ~0xFFFUL);
-		uint64_t l3_new_phys = alloc_table();
+		uint64_t l3_new_phys = alloc_table(new_vs);
 		if (!l3_new_phys) return -1;
 		uint64_t *l3_new = (uint64_t *)PHYS_TO_VIRT(l3_new_phys);
 		l2_new[j] = l3_new_phys | L12_TABLE;
@@ -645,11 +646,11 @@ vm_space_t *vm_copy(vm_space_t *vs)
 	new_vs->fork_shared = 0;
 	new_vs->rss = 0;
 
-	uint64_t l0_phys     = alloc_table();   /* new L0 */
-	uint64_t l1_new_root = alloc_table();   /* new user L1 */
+	uint64_t l0_phys     = alloc_table(NULL);     /* new L0 */
+	uint64_t l1_new_root = alloc_table(new_vs);   /* new user L1 */
 	if (!l0_phys || !l1_new_root) {
-		if (l0_phys) free_table(l0_phys);
-		if (l1_new_root) free_table(l1_new_root);
+		if (l0_phys) free_table(l0_phys, NULL);
+		if (l1_new_root) free_table(l1_new_root, new_vs);
 		goto oom;
 	}
 	((uint64_t *)PHYS_TO_VIRT(l0_phys))[0] = l1_new_root | L12_TABLE;
@@ -687,7 +688,7 @@ vm_space_t *vm_copy(vm_space_t *vs)
 		}
 
 		uint64_t *l2_old = (uint64_t *)PHYS_TO_VIRT(l1_old[i] & ~0xFFFUL);
-		uint64_t l2_new_phys = alloc_table();
+		uint64_t l2_new_phys = alloc_table(new_vs);
 		if (!l2_new_phys) { spin_unlock_irq(&vs->fault_lock, lf); goto oom; }
 		uint64_t *l2_new = (uint64_t *)PHYS_TO_VIRT(l2_new_phys);
 		l1_new[i] = l2_new_phys | L12_TABLE;

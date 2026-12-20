@@ -355,7 +355,7 @@ static process_t *find_proc(int pid)
  * meanwhile) and its VMA list walked under fault_lock. Reading p->vm in place
  * panicked the kernel when a /proc/PID/maps read met the exit. */
 typedef struct {
-	uint64_t vm, rss, lck, swap, brk, grow_scans, grow_kb;
+	uint64_t vm, rss, lck, swap, brk, grow_scans, grow_kb, pte, pte_empty;
 	int      has;   /* the task had an address space */
 } proc_vmst_t;
 
@@ -373,6 +373,7 @@ static void proc_vm_stats(process_t *p, proc_vmst_t *s, int want_swap)
 	long n = vs->rss - vs->pt_charged;   /* resident: what it was charged for, less its page tables */
 	s->rss = n > 0 ? (uint64_t)n : 0;
 	s->brk = vs->brk;
+	arch_vm_table_stats(vs, &s->pte, &s->pte_empty);
 	s->grow_scans = vs->leak_streak;   /* Ranix leak scan: scans in a row it grew at, and by how much */
 	s->grow_kb = vs->leak_streak && vs->leak_last > vs->leak_from ? (uint64_t)(vs->leak_last - vs->leak_from) >> 10 : 0;
 	spin_unlock_irq(&vs->fault_lock, lf);
@@ -470,6 +471,7 @@ static int fill_proc_status(char *buf, size_t sz, int pid)
 		pb_str(&b, "VmGrowthKB:\t"); pb_u64(&b, vst.grow_kb); pb_char(&b, '\n');
 	}
 	pb_str(&b, "VmLck:\t");  pb_u64(&b, vst.lck / 1024); pb_str(&b, " kB\n");
+	pb_str(&b, "VmPTE:\t");  pb_u64(&b, vst.pte * (PAGE_SIZE / 1024)); pb_str(&b, " kB\n");
 	pb_str(&b, "VmSwap:\t"); pb_u64(&b, swap_b / 1024); pb_str(&b, " kB\n");
 	pb_str(&b, "Threads:\t"); pb_u64(&b, (uint64_t)proc_thread_count(p->tgid)); pb_char(&b, '\n');
 	uint64_t sigign = 0, sigcgt = 0;
@@ -1162,6 +1164,9 @@ static int fill_vmstat(char *buf, size_t sz)
 	pb_str(&b, "kfree_bad "); pb_u64(&b, heap_bad_frees); pb_char(&b, '\n');   /* Ranix: bad frees since boot */
 	pb_str(&b, "kmalloc_live "); pb_u64(&b, (uint64_t)heap_live_blocks); pb_char(&b, '\n');        /* Ranix */
 	pb_str(&b, "kmalloc_live_bytes "); pb_u64(&b, (uint64_t)heap_live_bytes); pb_char(&b, '\n');  /* Ranix */
+	/* page tables as meminfo's PageTables counts them, and the rest (vm.h) */
+	pb_str(&b, "nr_page_table_pages "); pb_u64(&b, pt_pages > 0 ? (uint64_t)pt_pages : 0); pb_char(&b, '\n');
+	pb_str(&b, "nr_page_table_pages_other "); pb_u64(&b, pt_pages_other > 0 ? (uint64_t)pt_pages_other : 0); pb_char(&b, '\n');   /* Ranix */
 	/* Ranix: user pages handed out at another cache colour than asked, and user
 	 * mappings made at another colour than their page's (include/kernel/mm/pmm.h) */
 	pb_str(&b, "colour_alloc_miss "); pb_u64(&b, pmm_colour_miss); pb_char(&b, '\n');

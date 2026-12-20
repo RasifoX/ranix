@@ -55,7 +55,7 @@ static void *vm_alloc_page_oom(uint64_t va, int may_kill)
 	return pg;
 }
 
-int64_t pt_pages;   /* see pt_pages_add (vm.h) */
+int64_t pt_pages, pt_pages_other;   /* see pt_pages_add (vm.h) */
 
 static uint64_t kernel_pt_phys;
 static vm_space_t _kernel_vm_space;
@@ -930,3 +930,11 @@ int vm_file_vma_count(vfs_inode_t *in, int writable, int stop_at)
 /* Whether any address space maps inode shared and writable (F_SEAL_WRITE says
  * EBUSY then, as Linux's mapping_writably_mapped). */
 int vm_file_shared_writable(vfs_inode_t *in) { return vm_file_vma_count(in, 1, 1) > 0; }
+
+/* arches that do not walk their tables for it report none */
+__attribute__((weak)) void arch_vm_table_stats(vm_space_t *vs, uint64_t *tables, uint64_t *empty_leaves)
+{
+	(void)vs;
+	*tables = 0;
+	*empty_leaves = 0;
+}

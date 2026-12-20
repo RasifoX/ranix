@@ -162,6 +162,9 @@ uint64_t *arch_pte_find(vm_space_t *vs, uint64_t va);
 void      arch_pte_set(vm_space_t *vs, uint64_t va, uint64_t *pte, uint64_t val);
 int       arch_pte_young(uint64_t *pte);
 uint64_t  arch_pte_page(uint64_t e);
+/* the user page-table pages of vs below its top level (VmPTE), and its leaf tables
+ * that map nothing (fault_lock held; 0 and 0 where the arch does not walk) */
+void      arch_vm_table_stats(vm_space_t *vs, uint64_t *tables, uint64_t *empty_leaves);
 
 /* vm.mmap_min_addr: nothing is mapped below it for a task without
  * CAP_SYS_RAWIO, so a kernel NULL dereference never lands on user memory */
@@ -186,10 +189,20 @@ void        vma_split_locked(vm_space_t *vs, struct vma *v, uint64_t lo, uint64_
 extern int vm_max_map_count;
 void vma_free_space(vm_space_t *vs);
 
-/* Page-table pages in use, kernel and user: /proc/meminfo PageTables. Each
- * architecture's table allocator and every place that frees a table call it. */
-extern int64_t pt_pages;
-static inline void pt_pages_add(long n) { __atomic_add_fetch(&pt_pages, n, __ATOMIC_RELAXED); }
+/* Page-table pages in use, in two counts. pt_pages: the tables below each user
+ * space's top level, /proc/meminfo PageTables and the sum of every VmPTE, as
+ * Linux counts NR_PAGETABLE and mm_pgtables_bytes (the top level and the
+ * kernel's own tables are not in them). pt_pages_other: those two, the top
+ * level of every space and the kernel's tables (/proc/vmstat
+ * nr_page_table_pages_other, Ranix), so every table is in one count. Each
+ * architecture's table allocator and every place that frees a table call
+ * pt_pages_add with the space the table belongs to, NULL for a space's top
+ * level. */
+extern int64_t pt_pages, pt_pages_other;
+static inline void pt_pages_add(vm_space_t *vs, long n)
+{
+	__atomic_add_fetch(vs && vs != kernel_vm_space ? &pt_pages : &pt_pages_other, n, __ATOMIC_RELAXED);
+}
 
 /* vm_handle_fault: the page is past the end of the file it maps (SIGBUS, BUS_ADRERR) */
 /* What a fault resolver returns besides 0 (done) and -1 (SIGSEGV). One list,

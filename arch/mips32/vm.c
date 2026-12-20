@@ -98,17 +98,18 @@ static void tlb_flush_page(uint32_t va)
 }
 
 /* ── tables ──────────────────────────────────────────────────────────── */
-static uint64_t *alloc_pt(void)
+/* a table of vs (pt_pages_add, vm.h) */
+static uint64_t *alloc_pt(vm_space_t *vs)
 {
 	void *p = buddy_alloc(0);
 	if (!p) return NULL;
 	uint64_t *t = (uint64_t *)(uintptr_t)PHYS_TO_VIRT((uint64_t)(uintptr_t)p);
 	memset(t, 0, PAGE_SIZE);
-	pt_pages_add(1);
+	pt_pages_add(vs, 1);
 	return t;
 }
 
-static void free_pt(uint64_t *t) { buddy_free(VIRT_TO_PHYS((uint64_t)(uintptr_t)t), 0); pt_pages_add(-1); }
+static void free_pt(uint64_t *t, vm_space_t *vs) { buddy_free(VIRT_TO_PHYS((uint64_t)(uintptr_t)t), 0); pt_pages_add(vs, -1); }
 
 static void pgd_fill(uint32_t *pgd)
 {
@@ -123,7 +124,7 @@ static uint64_t *pte_of(vm_space_t *vs, uint32_t va, int alloc)
 	uint32_t i = va >> 21;
 	if (pt_empty(pgd[i])) {
 		if (!alloc) return NULL;
-		uint64_t *t = alloc_pt();
+		uint64_t *t = alloc_pt(vs);
 		if (!t) return NULL;
 		if (vs != kernel_vm_space) cgroup_charge_table(vs);
 		pgd[i] = (uint32_t)(uintptr_t)t;
@@ -156,7 +157,7 @@ vm_space_t *vm_create(void)
 	vs->fault_lock = (spinlock_t)SPINLOCK_INIT;
 	void *pgd = buddy_alloc(1);                /* 8 KB */
 	if (!pgd) { buddy_free((uint64_t)(uintptr_t)vs_phys, 0); return NULL; }
-	pt_pages_add(2);                           /* the 8 KB pgd is a table too */
+	pt_pages_add(NULL, 2);                     /* the 8 KB pgd: the top level */
 	pgd_fill((uint32_t *)(uintptr_t)PHYS_TO_VIRT((uint64_t)(uintptr_t)pgd));
 	vs->root = (uint64_t *)pgd;
 	vs->refcount = 1;
@@ -193,13 +194,13 @@ void vm_destroy(vm_space_t *vs)
 			if ((e & SW_USER) && !(e & SW_NOFREE))
 				freed += PAGE_SIZE * anon_page_put(PTE_PA(e));
 		}
-		free_pt(t);
+		free_pt(t, vs);
 	}
 	cgroup_uncharge_mem(vs, freed);
 	cgroup_vm_release(vs);
 	tlb_flush_all();
 	buddy_free((uint64_t)(uintptr_t)vs->root, 1);
-	pt_pages_add(-2);
+	pt_pages_add(NULL, -2);
 	vs->magic = 0;
 	buddy_free(VIRT_TO_PHYS((uint64_t)(uintptr_t)vs), 0);
 }
@@ -345,7 +346,7 @@ vm_space_t *vm_copy(vm_space_t *vs)
 	for (uint32_t i = 0; i < (ARCH_USER_VA_END >> 21); i++) {
 		if (pt_empty(pgd[i])) continue;
 		uint64_t *t = (uint64_t *)(uintptr_t)pgd[i];
-		uint64_t *nt = alloc_pt();
+		uint64_t *nt = alloc_pt(nv);
 		if (!nt) { spin_unlock_irq(&vs->fault_lock, lf); goto oom; }
 		npgd[i] = (uint32_t)(uintptr_t)nt;
 		for (int k = 0; k < PT_ENTRIES; k++) {

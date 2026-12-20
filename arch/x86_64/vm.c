@@ -51,19 +51,20 @@ int  arch_vm_la57(void) { return la57; }
 #define PML5_DMAP  504   /* direct map  (0xFFFF800000000000) */
 #define PML5_KTEXT 511   /* kernel text (0xFFFFFFFF80000000) */
 
-static uint64_t alloc_table(void)
+/* a table of vs, NULL for a space's top level (pt_pages_add, vm.h) */
+static uint64_t alloc_table(vm_space_t *vs)
 {
 	void *p = buddy_alloc(0);
 	if (!p) return 0;
 	memset((void *)PHYS_TO_VIRT(p), 0, PAGE_SIZE);
-	pt_pages_add(1);
+	pt_pages_add(vs, 1);
 	return (uint64_t)p;
 }
 
-static void free_table(uint64_t phys)
+static void free_table(uint64_t phys, vm_space_t *vs)
 {
 	buddy_free(phys, 0);
-	pt_pages_add(-1);
+	pt_pages_add(vs, -1);
 }
 
 /* The PML4 the CPU reaches for user VA. In 5-level it lives under pml5[0], so
@@ -109,14 +110,14 @@ vm_space_t *vm_create(void)
 	vs->map_lock = (mutex_t)MUTEX_INIT;
 	vs->fault_lock = (spinlock_t)SPINLOCK_INIT;
 
-	uint64_t pml4_phys = alloc_table();
+	uint64_t pml4_phys = alloc_table(NULL);
 	if (!pml4_phys) { buddy_free(VIRT_TO_PHYS(vs), 0); return NULL; }
 
 	if (la57) {
 		/* User PML4 is purely user (empty); kernel mappings come from the
 		 * shared boot PML4 via pml5[504]/[511]. */
-		uint64_t pml5_phys = alloc_table();
-		if (!pml5_phys) { free_table(pml4_phys); buddy_free(VIRT_TO_PHYS(vs), 0); return NULL; }
+		uint64_t pml5_phys = alloc_table(NULL);
+		if (!pml5_phys) { free_table(pml4_phys, NULL); buddy_free(VIRT_TO_PHYS(vs), 0); return NULL; }
 		uint64_t *pml5 = (uint64_t *)PHYS_TO_VIRT(pml5_phys);
 		pml5[0]          = pml4_phys      | PTE_P | PTE_W | PTE_U;
 		pml5[PML5_DMAP]  = (uint64_t)pml4 | PTE_P | PTE_W;
@@ -200,18 +201,18 @@ void vm_destroy(vm_space_t *vs)
 						freed += PAGE_SIZE * anon_page_put(l1[l] & PA_MASK);
 					}
 				}
-				free_table(l1_phys);
+				free_table(l1_phys, vs);
 			}
-			free_table(l2_phys);
+			free_table(l2_phys, vs);
 		}
-		free_table(l3_phys);
+		free_table(l3_phys, vs);
 	}
 
 	cgroup_uncharge_mem(vs, freed);
 	cgroup_vm_release(vs);
 
-	free_table(l4_phys);                                     /* user PML4 */
-	if (la57) free_table((uint64_t)vs->root);        /* PML5 */
+	free_table(l4_phys, NULL);                               /* user PML4 */
+	if (la57) free_table((uint64_t)vs->root, NULL);  /* PML5 */
 	vs->magic = 0;                                   /* poison before free: trips a later use-after-free */
 	buddy_free(VIRT_TO_PHYS(vs), 0);
 }
@@ -224,7 +225,7 @@ static uint64_t get_or_alloc(vm_space_t *vs, uint64_t table_phys, uint64_t idx, 
 			/* split 2MB huge page into 512 4KB pages */
 			uint64_t base = table[idx] & PA_2M_MASK;
 			uint64_t attr = table[idx] & (PTE_P | PTE_W | PTE_U | PTE_NX);
-			uint64_t pt_phys  = alloc_table();
+			uint64_t pt_phys  = alloc_table(vs);
 			if (!pt_phys) return 0;
 			cgroup_charge_table(vs);
 			uint64_t *pt_virt = (uint64_t *)PHYS_TO_VIRT(pt_phys);
@@ -239,7 +240,7 @@ static uint64_t get_or_alloc(vm_space_t *vs, uint64_t table_phys, uint64_t idx, 
 		table[idx] |= eflags & PTE_U;
 		return table[idx] & ~0xFFFUL;
 	}
-	uint64_t child_phys = alloc_table();
+	uint64_t child_phys = alloc_table(vs);
 	if (!child_phys) return 0;
 	cgroup_charge_table(vs);
 	table[idx] = child_phys | eflags;
@@ -300,7 +301,7 @@ int vm_map_huge(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 	pd[(vaddr >> 21) & 0x1FF] = entry;
 	/* replacing a 4K leaf table (THP collapse): reclaim the now-orphaned table */
 	if ((old & PTE_P) && !(old & PTE_PS)) {
-		free_table(old & ~0xFFFUL);
+		free_table(old & ~0xFFFUL, vs);
 		cgroup_uncharge_mem(vs, PAGE_SIZE);
 		vs->pt_charged -= PAGE_SIZE;
 	}
@@ -450,6 +451,34 @@ uint64_t *arch_pte_next(vm_space_t *vs, uint64_t *va, uint64_t end)
 	return NULL;
 }
 
+/* The user page-table pages of vs below its top level (/proc/PID/status VmPTE),
+ * and how many of its leaf tables map nothing (fault_lock held). */
+void arch_vm_table_stats(vm_space_t *vs, uint64_t *tables, uint64_t *empty_leaves)
+{
+	uint64_t n = 0, e = 0;   /* the top level is not counted, as Linux's VmPTE */
+	uint64_t *l4 = (uint64_t *)PHYS_TO_VIRT(user_pml4(vs));
+	for (int i = 0; i < ARCH_USER_PT_SLOTS; i++) {
+		if (!(l4[i] & PTE_P)) continue;
+		n++;
+		uint64_t *l3 = (uint64_t *)PHYS_TO_VIRT(l4[i] & ~0xFFFUL);
+		for (int j = 0; j < 512; j++) {
+			if (!(l3[j] & PTE_P) || (l3[j] & PTE_PS)) continue;
+			n++;
+			uint64_t *l2 = (uint64_t *)PHYS_TO_VIRT(l3[j] & ~0xFFFUL);
+			for (int k = 0; k < 512; k++) {
+				if (!(l2[k] & PTE_P) || (l2[k] & PTE_PS)) continue;
+				n++;
+				uint64_t *l1 = (uint64_t *)PHYS_TO_VIRT(l2[k] & ~0xFFFUL);
+				int used = 0;
+				for (int l = 0; l < 512 && !used; l++) used = l1[l] != 0;
+				if (!used) e++;
+			}
+		}
+	}
+	*tables = n;
+	*empty_leaves = e;
+}
+
 uint64_t *arch_pte_find(vm_space_t *vs, uint64_t va)
 {
 	uint64_t v = va & PAGE_MASK;
@@ -563,7 +592,7 @@ static int copy_l2_table(vm_space_t *vs, vm_space_t *nvs, uint64_t *l2_old, uint
 			continue;
 		}
 		uint64_t *l1_old = (uint64_t *)PHYS_TO_VIRT(l2_old[k] & ~0xFFFUL);
-		uint64_t l1_new_phys = alloc_table();
+		uint64_t l1_new_phys = alloc_table(nvs);
 		if (!l1_new_phys) return -1;
 		l2_new[k] = l1_new_phys | eflags;
 		if (copy_leaf_table(vs, nvs, l1_old, (uint64_t *)PHYS_TO_VIRT(l1_new_phys), va2, any, fc)) return -1;
@@ -604,13 +633,13 @@ vm_space_t *vm_copy(vm_space_t *vs)
 	new_vs->fork_shared = 0;
 	new_vs->rss = 0;
 
-	uint64_t root_phys = alloc_table();   /* the new user PML4 */
+	uint64_t root_phys = alloc_table(NULL);   /* the new user PML4 */
 	if (!root_phys) goto oom;
 	uint64_t *l4_new = (uint64_t *)PHYS_TO_VIRT(root_phys);
 
 	if (la57) {
-		uint64_t pml5_phys = alloc_table();
-		if (!pml5_phys) { free_table(root_phys); goto oom; }
+		uint64_t pml5_phys = alloc_table(NULL);
+		if (!pml5_phys) { free_table(root_phys, NULL); goto oom; }
 		uint64_t *pml5 = (uint64_t *)PHYS_TO_VIRT(pml5_phys);
 		pml5[0]          = root_phys      | PTE_P | PTE_W | PTE_U;
 		pml5[PML5_DMAP]  = (uint64_t)pml4 | PTE_P | PTE_W;
@@ -637,7 +666,7 @@ vm_space_t *vm_copy(vm_space_t *vs)
 		if (!(l4_old[i] & PTE_P)) continue;
 
 		uint64_t *l3_old = (uint64_t *)PHYS_TO_VIRT(l4_old[i] & ~0xFFFUL);
-		uint64_t l3_new_phys = alloc_table();
+		uint64_t l3_new_phys = alloc_table(new_vs);
 		if (!l3_new_phys) { spin_unlock_irq(&vs->fault_lock, lf); goto oom; }
 		uint64_t *l3_new = (uint64_t *)PHYS_TO_VIRT(l3_new_phys);
 		l4_new[i] = l3_new_phys | eflags;
@@ -660,7 +689,7 @@ vm_space_t *vm_copy(vm_space_t *vs)
 			}
 
 			uint64_t *l2_old = (uint64_t *)PHYS_TO_VIRT(l3_old[j] & ~0xFFFUL);
-			uint64_t l2_new_phys = alloc_table();
+			uint64_t l2_new_phys = alloc_table(new_vs);
 			if (!l2_new_phys) { spin_unlock_irq(&vs->fault_lock, lf); goto oom; }
 			uint64_t *l2_new = (uint64_t *)PHYS_TO_VIRT(l2_new_phys);
 			l3_new[j] = l2_new_phys | eflags;
