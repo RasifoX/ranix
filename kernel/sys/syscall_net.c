@@ -1928,16 +1928,18 @@ static long sendto_icmp6(socket_t *s, uint8_t *kb, size_t len, in6_addr_t dst6, 
     return rr;
 }
 
-/* UDP over IPv6, retried while neighbour discovery runs. */
-static long sendto_udp6(socket_t *s, uint8_t *kb, size_t len, in6_addr_t dst6, uint16_t dst_port6)
+/* UDP over IPv6 through txdev, retried while neighbour discovery runs. It
+ * leaves with the socket's hop limit and multicast loop, as Linux's
+ * udpv6_sendmsg. */
+static long sendto_udp6(socket_t *s, uint8_t *kb, size_t len, in6_addr_t dst6, uint16_t dst_port6,
+                        netdev_t *txdev)
 {
     long rr = -38;
     if (!s->local_port && !(s->local_port = free_port(s, s->domain))) return -EAGAIN;
     sock_register(s);
-    netdev_t *txdev = net_route_dev6(&dst6, s->bound_dev);
     for (int attempt = 0; attempt < 64; attempt++) {
-        int rc = udp6_tx(txdev, &dst6, s->local_port, dst_port6,
-                         kb, (uint16_t)len);
+        int rc = udp6_tx(txdev, &dst6, s->local_port, dst_port6, kb, (uint16_t)len,
+                         sock_hops6(s, txdev, &dst6), !s->ip6_mloop_off);
         if (rc >= 0) { rr = (long)len; break; }
         if (rc != -1) { rr = rc; break; }
         net_poll();   /* NDP resolution (later phase) */
@@ -1971,7 +1973,7 @@ static long sendto_ipv6(socket_t *s, const void *buf, size_t len, const uint8_t 
     /* fail fast if the destination has no route, rather than spinning the
      * resolve loop and returning a misleading ENOSYS */
     int icmp = s->proto == IPPROTO_ICMPV6 && (s->type == SOCK_RAW || s->type == SOCK_DGRAM);
-    netdev_t *txdev = icmp ? sock_dev6(s, &dst6, scope) : net_route_dev6(&dst6, s->bound_dev);
+    netdev_t *txdev = sock_dev6(s, &dst6, scope);
     if (!txdev) { kfree(kb); return -ENODEV; }
     if (!ipv6_reachable(txdev, &dst6)) { kfree(kb); return -EHOSTUNREACH; }
 
@@ -1982,7 +1984,7 @@ static long sendto_ipv6(socket_t *s, const void *buf, size_t len, const uint8_t 
     if (icmp && len >= sizeof(icmp6_hdr_t)) {
         rr = sendto_icmp6(s, kb, len, dst6, txdev);
     } else if (s->type == SOCK_DGRAM) {
-        rr = sendto_udp6(s, kb, len, dst6, dst_port6);
+        rr = sendto_udp6(s, kb, len, dst6, dst_port6, txdev);
     }
     kfree(kb);
     return rr;

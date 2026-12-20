@@ -1784,6 +1784,8 @@ check "c-ip6conf"     "OK" "$(timeout 60 /bin/test_ip6conf 2>&1 | tail -1)"
 check "c-ip6route"    "OK" "$(timeout 60 /bin/test_ip6route 2>&1 | tail -1)"
 # Raw ICMPv6 as NetworkManager's router discovery uses it: every message to raw sockets, ICMP6_FILTER, pktinfo/hoplimit, hop and multicast options
 check "c-rawicmp6"    "OK" "$(timeout 60 /bin/test_rawicmp6 2>&1 | tail -1)"
+# UDP and TCP IPv6 sockets send with their IPV6_UNICAST_HOPS / IPV6_MULTICAST_HOPS / IPV6_MULTICAST_IF; an accepted socket has the listener's
+check "c-ip6sockhops" "OK" "$(timeout 60 /bin/test_ip6sockhops 2>&1 | tail -1)"
 check "c-clonevmns"   "OK" "$(timeout 30 /bin/test_clonevmns 2>&1 | tail -1)"
 check "c-blkqueue"    "OK" "$(timeout 30 /bin/test_blkqueue 2>&1 | tail -1)"
 check "c-ptymany"     "OK" "$(timeout 30 /bin/test_ptymany 2>&1 | tail -1)"

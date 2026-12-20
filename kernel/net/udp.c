@@ -68,8 +68,10 @@ void udp6_rx(netdev_t *dev, skb_t *skb, ipv6_hdr_t *ip6)
     skb_free(skb);
 }
 
+/* hops: the hop limit, -1 for the device's; mcloop: a datagram to a group
+ * also goes to this host's members (IPV6_MULTICAST_LOOP) */
 int udp6_tx(netdev_t *dev, const in6_addr_t *dst, uint16_t src_port,
-            uint16_t dst_port, const void *data, uint16_t len)
+            uint16_t dst_port, const void *data, uint16_t len, int hops, int mcloop)
 {
     skb_t *skb = skb_alloc_big((uint32_t)len + sizeof(udp_hdr_t));
     if (!skb) return -1;
@@ -87,5 +89,5 @@ int udp6_tx(netdev_t *dev, const in6_addr_t *dst, uint16_t src_port,
     uint16_t c = ipv6_pseudo_cksum(&src, dst, IP6_NH_UDP, uh, skb->len);
     uh->checksum = c ? c : 0xffff;   /* 0 means "no checksum"; send all-ones instead */
 
-    return ipv6_tx(dev, skb, dst, IP6_NH_UDP);
+    return ipv6_tx_opt(dev, skb, dst, IP6_NH_UDP, hops, mcloop);
 }

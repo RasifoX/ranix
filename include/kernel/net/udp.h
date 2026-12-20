@@ -22,7 +22,7 @@ int  udp_tx(netdev_t *dev, uint32_t dst_ip, uint16_t src_port,
 
 void udp6_rx(netdev_t *dev, skb_t *skb, ipv6_hdr_t *ip6);
 int  udp6_tx(netdev_t *dev, const in6_addr_t *dst, uint16_t src_port,
-             uint16_t dst_port, const void *data, uint16_t len);
+             uint16_t dst_port, const void *data, uint16_t len, int hops, int mcloop);
 
 /* Socket layer hook — called by udp_rx to deliver to a bound socket */
 void udp_deliver(uint32_t src_ip, uint16_t src_port, uint16_t dst_port,

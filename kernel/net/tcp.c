@@ -155,7 +155,9 @@ static int tcp_tx_seg(socket_t *s, uint8_t flags,
     if (s->domain == AF_INET6) {
         in6_addr_t src = ipv6_src_for(s->dev, &s->remote_ip6);
         th->checksum = ipv6_pseudo_cksum(&src, &s->remote_ip6, IP6_NH_TCP, th, skb->len);
-        return ipv6_tx(s->dev, skb, &s->remote_ip6, IP6_NH_TCP);
+        /* IPV6_UNICAST_HOPS when set, else the device's hop_limit */
+        return ipv6_tx_opt(s->dev, skb, &s->remote_ip6, IP6_NH_TCP,
+                           s->ip6_uhops ? s->ip6_uhops - 1 : -1, 0);
     }
     th->checksum = tcp_cksum(s->local_ip ? s->local_ip : s->dev->ip,
                              s->remote_ip, th, skb->len);
@@ -1048,6 +1050,10 @@ static void tcp_no_socket(netdev_t *dev, skb_t *skb, const tcp_rxkey_t *key, tcp
         ns->remote_port = src_port;
         ns->port_locked = ls->port_locked;   /* as Linux's clone keeps sk_userlocks */
         ns->so_tstamp   = ls->so_tstamp;     /* and the socket flags */
+        ns->ip6_uhops   = ls->ip6_uhops;     /* and its IPv6 options, as Linux's */
+        ns->ip6_mhops   = ls->ip6_mhops;     /* tcp_v6_syn_recv_sock copies them */
+        ns->ip6_mcast_if = ls->ip6_mcast_if;
+        ns->ip6_mloop_off = ls->ip6_mloop_off;
         if (!v6 && (ls->domain == AF_INET6 || ls->v4mapped)) ns->v4mapped = 1;
         ns->rcv_nxt     = seq + 1;
         ns->snd_nxt     = tcp_isn();
