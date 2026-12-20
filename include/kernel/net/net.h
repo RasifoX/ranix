@@ -48,6 +48,11 @@ typedef struct skb {
     in6_addr_t  src_ip6;    /* IPv6 datagram source */
     uint16_t    src_port;
     uint8_t     looped;     /* came back from this machine (loopback, own address) */
+    /* IPv6 that came in, for IPV6_PKTINFO/IPV6_HOPLIMIT: set when ip6_info is
+     * (the interface in ll_ifindex) */
+    uint8_t     ip6_info;
+    uint8_t     hop_limit;
+    in6_addr_t  dst_ip6;
     int32_t     tstamp_nsec;    /* CLOCK_REALTIME when it was made: arrival for a */
     int64_t     tstamp_sec;     /* received packet, the send for AF_UNIX (SO_TIMESTAMP) */
     struct skb *next;

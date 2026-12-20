@@ -13,14 +13,16 @@ void icmpv6_rx(netdev_t *dev, skb_t *skb, ipv6_hdr_t *ip6)
     if (skb->len < (uint16_t)sizeof(icmp6_hdr_t)) { skb_free(skb); return; }
     icmp6_hdr_t *h = (icmp6_hdr_t *)skb->data;
 
-    if (h->type == ICMP6_ECHO_REPLY) {
-        sock_icmp6_deliver(dev->net_ns, &ip6->src, skb->data, skb->len);
-        skb_free(skb);
-        return;
-    }
+    /* raw sockets see every message first, as it came, before the kernel
+     * answers it in place */
+    sock_icmp6_deliver(dev, &ip6->src, &ip6->dst, ip6->hop_limit, skb->data, skb->len);
+
+    if (h->type == ICMP6_ECHO_REPLY) { skb_free(skb); return; }
 
     if (h->type == ICMP6_ECHO_REQUEST) {
-        in6_addr_t reply_src = ip6->dst, reply_dst = ip6->src;
+        /* a request to a group is answered from an address of ours */
+        in6_addr_t reply_dst = ip6->src;
+        in6_addr_t reply_src = in6_is_mcast(&ip6->dst) ? ipv6_src_for(dev, &reply_dst) : ip6->dst;
         h->type     = ICMP6_ECHO_REPLY;
         h->checksum = 0;
         h->checksum = ipv6_pseudo_cksum(&reply_src, &reply_dst,
@@ -28,6 +30,12 @@ void icmpv6_rx(netdev_t *dev, skb_t *skb, ipv6_hdr_t *ip6)
         ipv6_tx(dev, skb, &reply_dst, IP6_NH_ICMPV6);
         return;
     }
+
+    /* neighbour discovery this machine sent itself and got back (a raw
+     * socket's multicast looped to the sockets here) tells the kernel nothing
+     * about the link: Linux too ignores its own looped probes, and an RA from
+     * an address of its own as a default router */
+    if (skb->looped) { skb_free(skb); return; }
 
     switch (h->type) {
     /* 255 proves it came from this link: a router decrements it (RFC 4861) */

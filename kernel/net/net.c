@@ -37,6 +37,7 @@ skb_t *skb_alloc(void)
     s->data = s->buf + SKB_HEADROOM;
     s->len  = 0;
     s->looped = 0;
+    s->ip6_info = 0;
     clock_real_now(&s->tstamp_sec, &ns);
     s->tstamp_nsec = (int32_t)ns;
     s->next = NULL;

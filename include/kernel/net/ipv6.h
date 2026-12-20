@@ -51,6 +51,9 @@ static inline int in6_is_ll(const in6_addr_t *a)     /* fe80::/10 */
 void ipv6_rx(netdev_t *dev, skb_t *skb);
 /* Prepend the IPv6 header and send. skb->data/len = payload on entry. */
 int  ipv6_tx(netdev_t *dev, skb_t *skb, const in6_addr_t *dst, uint8_t next_hdr);
+/* as ipv6_tx, for a socket: hops its hop limit (-1: the kernel's choice), and
+ * mcloop for a multicast that comes back here too when dev is in the group */
+int  ipv6_tx_opt(netdev_t *dev, skb_t *skb, const in6_addr_t *dst, uint8_t next_hdr, int hops, int mcloop);
 
 /* one's-complement sum over the IPv6 pseudo-header + upper-layer segment */
 uint16_t ipv6_pseudo_cksum(const in6_addr_t *src, const in6_addr_t *dst,

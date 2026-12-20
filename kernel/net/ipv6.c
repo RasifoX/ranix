@@ -6,6 +6,7 @@
 #include <kernel/net/ip.h>
 #include <kernel/net/icmpv6.h>
 #include <kernel/net/ndp.h>
+#include <kernel/net/socket.h>
 #include <kernel/net/udp.h>
 #include <kernel/net/tcp.h>
 #include <kernel/net/eth.h>
@@ -491,8 +492,33 @@ void ipv6_rx(netdev_t *dev, skb_t *skb)
     ipv6_deliver(dev, &ip6_copy, nh, skb);
 }
 
-/* resolve next-hop link-layer address for an IPv6 header already built, ship it */
-static int ipv6_xmit(netdev_t *dev, skb_t *skb, const in6_addr_t *dst)
+/* Is dev in multicast group g? All-nodes always, the solicited-node group of
+ * each address of ours (RFC 4291 2.7.1), and what a socket joined. */
+static int ipv6_mc_member(netdev_t *dev, const in6_addr_t *g)
+{
+    static const uint8_t zero[13];
+    if (g->s6[0] == 0xff && (g->s6[1] == 0x01 || g->s6[1] == 0x02) && !memcmp(g->s6 + 2, zero, 13) &&
+        g->s6[15] == 1)
+        return 1;   /* ff01::1, ff02::1 */
+    static const uint8_t solicited[13] = { 0xff, 0x02, 0,0,0,0,0,0,0,0,0, 0x01, 0xff };
+    if (!memcmp(g->s6, solicited, 13)) {
+        if (!memcmp(dev->ip6_ll.s6 + 13, g->s6 + 13, 3) || !memcmp(dev->ip6.s6 + 13, g->s6 + 13, 3))
+            return 1;
+        int hit = 0;
+        uint64_t f = spin_lock_irq(&ip6_conf_lock);
+        for (uint32_t i = 0; i < dev->ip6_conf_n && !hit; i++)
+            hit = !memcmp(dev->ip6_conf[i].addr.s6 + 13, g->s6 + 13, 3);
+        spin_unlock_irq(&ip6_conf_lock, f);
+        if (hit) return 1;
+    }
+    return sock_mc6_joined(dev->net_ns, net_ifindex(dev), g);
+}
+
+/* resolve next-hop link-layer address for an IPv6 header already built, ship
+ * it. mcloop: a multicast to a group dev is in comes back to the sockets here
+ * as well (a socket's IPV6_MULTICAST_LOOP, on unless turned off; the kernel's
+ * own neighbour discovery never asks, as Linux's ndisc socket) */
+static int ipv6_xmit(netdev_t *dev, skb_t *skb, const in6_addr_t *dst, int mcloop)
 {
     /* loopback has no neighbours: whatever a route sends through it comes
      * back in (and is dropped there unless it is ours), as Linux's lo */
@@ -508,6 +534,17 @@ static int ipv6_xmit(netdev_t *dev, skb_t *skb, const in6_addr_t *dst)
     if (in6_is_mcast(dst)) {
         dmac[0] = 0x33; dmac[1] = 0x33;
         memcpy(dmac + 2, dst->s6 + 12, 4);   /* 33:33 + low 32 bits of the group */
+        skb_t *c = mcloop && ipv6_mc_member(dev, dst) ? skb_alloc_big(skb->len) : NULL;
+        if (c) {
+            memcpy(c->data, skb->data, skb->len);
+            c->len = skb->len;
+            eth_hdr_t *ch = (eth_hdr_t *)skb_push(c, sizeof(eth_hdr_t));
+            memcpy(ch->dst, dmac, 6);
+            memcpy(ch->src, dev->mac, 6);
+            ch->type = htons(ETH_P_IPV6);
+            c->looped = 1;
+            netdev_rx_enqueue(dev, c);
+        }
     } else {
         in6_addr_t nh = *dst;   /* no route: asked for on the link all the same */
         route6_lookup(dev->net_ns, dst, dev, &nh);
@@ -527,8 +564,9 @@ static uint32_t ip6_frag_id;
  * the link and every global route dead), the device's hop_limit for unicast
  * (net.ipv6.conf.NAME.hop_limit, as Linux's ip6_dst_hoplimit), 64 for
  * multicast as before */
-static uint8_t ipv6_hops(netdev_t *dev, const in6_addr_t *dst, uint8_t next_hdr, const uint8_t *msg)
+static uint8_t ipv6_hops(netdev_t *dev, const in6_addr_t *dst, uint8_t next_hdr, const uint8_t *msg, int hops)
 {
+    if (hops >= 0) return (uint8_t)hops;   /* the socket's, as it chose */
     if (next_hdr == IP6_NH_ICMPV6 && msg[0] >= ICMP6_ROUTER_SOL && msg[0] <= ICMP6_NEIGH_ADV)
         return 255;
     return in6_is_mcast(dst) ? 64 : (uint8_t)dev->ip6_cnf.hop_limit;
@@ -536,7 +574,7 @@ static uint8_t ipv6_hops(netdev_t *dev, const in6_addr_t *dst, uint8_t next_hdr,
 
 /* split a payload too large for the MTU into Fragment-header'd IPv6 packets */
 static int ipv6_tx_frag(netdev_t *dev, const uint8_t *payload, uint32_t plen,
-                        const in6_addr_t *dst, uint8_t next_hdr)
+                        const in6_addr_t *dst, uint8_t next_hdr, int hops, int mcloop)
 {
     in6_addr_t src = ipv6_src_for(dev, dst);
     uint32_t id = ++ip6_frag_id;
@@ -560,16 +598,21 @@ static int ipv6_tx_frag(netdev_t *dev, const uint8_t *payload, uint32_t plen,
         ip6->ver_tc_fl[0] = 0x60;
         ip6->payload_len  = htons(plen16);
         ip6->next_hdr     = IP6_NH_FRAGMENT;
-        ip6->hop_limit    = ipv6_hops(dev, dst, next_hdr, payload);
+        ip6->hop_limit    = ipv6_hops(dev, dst, next_hdr, payload, hops);
         ip6->src = src;
         ip6->dst = *dst;
-        int r = ipv6_xmit(dev, skb, dst);
+        int r = ipv6_xmit(dev, skb, dst, mcloop);
         if (r < 0) rc = r;
     }
     return rc;
 }
 
 int ipv6_tx(netdev_t *dev, skb_t *skb, const in6_addr_t *dst, uint8_t next_hdr)
+{
+    return ipv6_tx_opt(dev, skb, dst, next_hdr, -1, 0);
+}
+
+int ipv6_tx_opt(netdev_t *dev, skb_t *skb, const in6_addr_t *dst, uint8_t next_hdr, int hops, int mcloop)
 {
     /* IPv6 off on the device: nothing leaves, as Linux's ip6_output */
     if (dev->ip6_cnf.disable_ipv6) { skb_free(skb); return -1; }
@@ -578,21 +621,21 @@ int ipv6_tx(netdev_t *dev, skb_t *skb, const in6_addr_t *dst, uint8_t next_hdr)
     { skb_free(skb); return -1; }
 
     if (sizeof(ipv6_hdr_t) + skb->len > IP6_MTU) {
-        int rc = ipv6_tx_frag(dev, skb->data, skb->len, dst, next_hdr);
+        int rc = ipv6_tx_frag(dev, skb->data, skb->len, dst, next_hdr, hops, mcloop);
         skb_free(skb);
         return rc;
     }
 
     uint16_t plen = skb->len;
-    uint8_t hops = ipv6_hops(dev, dst, next_hdr, skb->data);
+    uint8_t hl = ipv6_hops(dev, dst, next_hdr, skb->data, hops);
     ipv6_hdr_t *ip6 = (ipv6_hdr_t *)skb_push(skb, sizeof(ipv6_hdr_t));
     memset(ip6, 0, sizeof(*ip6));
     ip6->ver_tc_fl[0] = 0x60;          /* version 6, traffic class/flow 0 */
     ip6->payload_len  = htons(plen);
     ip6->next_hdr     = next_hdr;
-    ip6->hop_limit    = hops;
+    ip6->hop_limit    = hl;
     ip6->src = ipv6_src_for(dev, dst);
     ip6->dst = *dst;
 
-    return ipv6_xmit(dev, skb, dst);
+    return ipv6_xmit(dev, skb, dst, mcloop);
 }

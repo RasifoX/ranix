@@ -1865,13 +1865,45 @@ static long sendto_v4mapped(socket_t *s, const uint8_t *ka)
     return 0;
 }
 
+/* The device of the namespace with this interface index, or NULL. */
+static netdev_t *net_dev_by_index(int idx)
+{
+    netdev_t *d;
+    for (int i = 0; idx > 0 && (d = net_dev(i)); i++)
+        if (net_ifindex(d) == idx) return d;
+    return NULL;
+}
+
+/* Where an IPv6 datagram of s to dst leaves, as Linux's raw and datagram
+ * sends choose: a link-local or multicast destination's scope id names the
+ * link, else the bound device, else for a group IPV6_MULTICAST_IF, else the
+ * route. NULL: the scope id names no interface. */
+static netdev_t *sock_dev6(socket_t *s, const in6_addr_t *dst, uint32_t scope)
+{
+    if (scope && (in6_is_ll(dst) || in6_is_mcast(dst))) return net_dev_by_index((int)scope);
+    if (!s->bound_dev && in6_is_mcast(dst) && s->ip6_mcast_if) {
+        netdev_t *d = net_dev_by_index(s->ip6_mcast_if);
+        if (d) return d;
+    }
+    return net_route_dev6(dst, s->bound_dev);
+}
+
+/* The hop limit a socket's IPv6 datagram leaves with: its IPV6_MULTICAST_HOPS
+ * or IPV6_UNICAST_HOPS when set, else Linux's defaults, 1 to a group and the
+ * device's hop_limit to one address. A router solicitation needs 255 (RFC
+ * 4861), and router discovery (libndp) sets it so. */
+static int sock_hops6(const socket_t *s, const netdev_t *dev, const in6_addr_t *dst)
+{
+    if (in6_is_mcast(dst)) return s->ip6_mhops ? s->ip6_mhops - 1 : 1;
+    return s->ip6_uhops ? s->ip6_uhops - 1 : dev->ip6_cnf.hop_limit;
+}
+
 /* ICMPv6 echo and friends: checksum the user's message and send it, waiting
  * up to ~1 s for the neighbour to resolve. */
-static long sendto_icmp6(socket_t *s, uint8_t *kb, size_t len, in6_addr_t dst6)
+static long sendto_icmp6(socket_t *s, uint8_t *kb, size_t len, in6_addr_t dst6, netdev_t *txdev)
 {
     long rr;
     if (len > SKB_DATA_MAX) len = SKB_DATA_MAX;   /* raw ICMPv6: single skb */
-    netdev_t  *txdev = net_route_dev6(&dst6, s->bound_dev);
     in6_addr_t src6  = ipv6_src_for(txdev, &dst6);
     icmp6_hdr_t *ih = (icmp6_hdr_t *)kb;
     ih->checksum = 0;
@@ -1888,7 +1920,7 @@ static long sendto_icmp6(socket_t *s, uint8_t *kb, size_t len, in6_addr_t dst6)
         if (!skb) { rr = -12; break; }
         memcpy(skb->data, kb, len);
         skb->len = (uint16_t)len;
-        int rc = ipv6_tx(txdev, skb, &dst6, IP6_NH_ICMPV6);
+        int rc = ipv6_tx_opt(txdev, skb, &dst6, IP6_NH_ICMPV6, sock_hops6(s, txdev, &dst6), !s->ip6_mloop_off);
         if (rc >= 0) { rr = (long)len; break; }
         if (rc != -1) { rr = rc; break; }
         net_poll();   /* drain RX — the NDP NA may arrive */
@@ -1919,11 +1951,13 @@ static long sendto_ipv6(socket_t *s, const void *buf, size_t len, const uint8_t 
 {
     in6_addr_t dst6;
     uint16_t   dst_port6;
+    uint32_t   scope = 0;
     if (ka) {
         sockaddr_in6_t sa6;
         memcpy(&sa6, ka, sizeof(sa6));
         dst6      = sa6.sin6_addr;
         dst_port6 = ntohs(sa6.sin6_port);
+        scope     = sa6.sin6_scope_id;
     } else {
         dst6      = s->remote_ip6;
         dst_port6 = s->remote_port;
@@ -1936,16 +1970,17 @@ static long sendto_ipv6(socket_t *s, const void *buf, size_t len, const uint8_t 
     if ((fop ? copy_fop_from_user(kb, buf, len) : copy_from_user(kb, buf, len)) != 0) { kfree(kb); return -EFAULT; }
     /* fail fast if the destination has no route, rather than spinning the
      * resolve loop and returning a misleading ENOSYS */
-    if (!ipv6_reachable(net_route_dev6(&dst6, s->bound_dev), &dst6)) { kfree(kb); return -EHOSTUNREACH; }
+    int icmp = s->proto == IPPROTO_ICMPV6 && (s->type == SOCK_RAW || s->type == SOCK_DGRAM);
+    netdev_t *txdev = icmp ? sock_dev6(s, &dst6, scope) : net_route_dev6(&dst6, s->bound_dev);
+    if (!txdev) { kfree(kb); return -ENODEV; }
+    if (!ipv6_reachable(txdev, &dst6)) { kfree(kb); return -EHOSTUNREACH; }
 
     long rr = -38;
     /* ICMPv6 over SOCK_RAW *or* SOCK_DGRAM (Linux "ping socket": unprivileged
      * ping uses socket(AF_INET6,SOCK_DGRAM,IPPROTO_ICMPV6)). Both carry a
      * user-built ICMPv6 message; the kernel just checksums and ships it. */
-    if (s->proto == IPPROTO_ICMPV6 &&
-        (s->type == SOCK_RAW || s->type == SOCK_DGRAM) &&
-        len >= sizeof(icmp6_hdr_t)) {
-        rr = sendto_icmp6(s, kb, len, dst6);
+    if (icmp && len >= sizeof(icmp6_hdr_t)) {
+        rr = sendto_icmp6(s, kb, len, dst6, txdev);
     } else if (s->type == SOCK_DGRAM) {
         rr = sendto_udp6(s, kb, len, dst6, dst_port6);
     }
@@ -2147,6 +2182,57 @@ static long ip_membership(socket_t *s, int opt, const void *val, uint32_t len)
     return 0;
 }
 
+/* IPV6_JOIN_GROUP / IPV6_LEAVE_GROUP (struct ipv6_mreq: the group, then the
+ * interface, 0 for the route's), as Linux: a group only (EINVAL), an interface
+ * that is (ENODEV), a group joined twice on one interface EADDRINUSE, one not
+ * joined left EADDRNOTAVAIL. The list grows as needed; a multicast sent to a
+ * joined group comes back to this machine's sockets (ipv6.c). */
+static long ipv6_membership(socket_t *s, int opt, const void *val, uint32_t len)
+{
+    struct { in6_addr_t addr; int32_t ifindex; } m;
+    if (s->domain != AF_INET6 || s->type == SOCK_STREAM) return -ENOPROTOOPT;
+    if (len < sizeof(m)) return -EINVAL;
+    if (!val || copy_from_user(&m, val, sizeof(m)) != 0) return -EFAULT;
+    if (!in6_is_mcast(&m.addr)) return -EINVAL;
+    if (m.ifindex && !net_dev_by_index(m.ifindex)) return -ENODEV;
+    struct ip6_group *grown = NULL;
+    for (;;) {
+        uint64_t f = spin_lock_irq(&gsock_lock);
+        int at = -1;
+        for (uint32_t i = 0; i < s->mc6_n; i++)
+            if (in6_eq(&s->mc6[i].addr, &m.addr) && s->mc6[i].ifindex == m.ifindex) at = (int)i;
+        if (opt == 21 /* IPV6_LEAVE_GROUP */) {
+            if (at >= 0) s->mc6[at] = s->mc6[--s->mc6_n];
+            spin_unlock_irq(&gsock_lock, f);
+            kfree(grown);
+            return at >= 0 ? 0 : -EADDRNOTAVAIL;
+        }
+        if (at >= 0) { spin_unlock_irq(&gsock_lock, f); kfree(grown); return -EADDRINUSE; }
+        if (s->mc6_n < s->mc6_cap) {
+            s->mc6[s->mc6_n].addr = m.addr;
+            s->mc6[s->mc6_n++].ifindex = m.ifindex;
+            spin_unlock_irq(&gsock_lock, f);
+            kfree(grown);
+            return 0;
+        }
+        /* full: a list twice the size, made with the lock dropped */
+        uint32_t cap = s->mc6_cap ? s->mc6_cap * 2 : 4;
+        spin_unlock_irq(&gsock_lock, f);
+        kfree(grown);
+        grown = kmalloc(cap * sizeof(*grown));
+        if (!grown) return -ENOMEM;
+        f = spin_lock_irq(&gsock_lock);
+        if (s->mc6_cap < cap) {   /* nobody grew it meanwhile */
+            if (s->mc6_n) memcpy(grown, s->mc6, s->mc6_n * sizeof(*grown));
+            struct ip6_group *old = s->mc6;
+            s->mc6 = grown;
+            s->mc6_cap = cap;
+            grown = old;   /* freed on the way out */
+        }
+        spin_unlock_irq(&gsock_lock, f);
+    }
+}
+
 #define MSG_OOB_      0x1
 #define MSG_NOSIGNAL_ 0x4000
 
@@ -2258,8 +2344,25 @@ static void recv_stream_name(socket_t *s, skb_t *skb, void *uaddr, uint32_t *kle
     }
 }
 
-/* when a received skb was made (CLOCK_REALTIME), for SO_TIMESTAMP */
-typedef struct { int64_t sec; int32_t nsec; int set; } skb_tstamp_t;
+/* when a received skb was made (CLOCK_REALTIME), for SO_TIMESTAMP, and for
+ * IPv6 what it came with (ip6 set): IPV6_PKTINFO's address and interface,
+ * IPV6_HOPLIMIT's hop limit */
+typedef struct {
+    int64_t sec; int32_t nsec; int set;
+    uint8_t ip6, hops; int32_t ifindex; in6_addr_t dst;
+} skb_tstamp_t;
+
+static void ts_take(skb_tstamp_t *ts, const skb_t *skb)
+{
+    ts->sec = skb->tstamp_sec;
+    ts->nsec = skb->tstamp_nsec;
+    ts->set = 1;
+    ts->ip6 = skb->ip6_info;
+    if (!skb->ip6_info) return;
+    ts->hops = skb->hop_limit;
+    ts->ifindex = skb->ll_ifindex;
+    ts->dst = skb->dst_ip6;
+}
 
 /* The bytes the caller's iovecs hold together. */
 static size_t iov_total(const k_iovec *iov, uint64_t niov)
@@ -2338,7 +2441,7 @@ static long recvfrom_stream(socket_t *s, const k_iovec *iov, uint64_t niov, int 
             if (n > 0) {
                 if (iov_put(iov, niov, 0, pk, (size_t)n) != 0) return -14;
                 if (uaddr && klen) recv_stream_name(s, hdr, uaddr, klen);
-                if (ts) { ts->sec = hdr->tstamp_sec; ts->nsec = hdr->tstamp_nsec; ts->set = 1; }
+                if (ts) ts_take(ts, hdr);
                 return n;
             }
         }
@@ -2360,7 +2463,7 @@ static long recvfrom_stream(socket_t *s, const k_iovec *iov, uint64_t niov, int 
                 recv_stream_name(s, skb, uaddr, klen);
                 got_addr = 1;
             }
-            if (ts) { ts->sec = skb->tstamp_sec; ts->nsec = skb->tstamp_nsec; ts->set = 1; }
+            if (ts) ts_take(ts, skb);
             total += n;
             if (n < skb->len) {                     /* buf full: requeue remainder */
                 skb->data += n; skb->len -= (uint16_t)n;
@@ -2432,6 +2535,9 @@ static void recv_dgram_name(socket_t *s, skb_t *skb, void *uaddr, uint32_t *klen
          * is not connected, and a reply to port 0 reached nobody (asyncio's
          * test_create_datagram_endpoint_ipv6) */
         sa6.sin6_port   = htons(skb->src_port ? skb->src_port : s->remote_port);
+        /* a link-local source names its link (Linux's ipv6_iface_scope_id) */
+        if (skb->ip6_info && in6_is_ll(&skb->src_ip6))
+            sa6.sin6_scope_id = (uint32_t)skb->ll_ifindex;
         sock_name_put(uaddr, &sa6, sizeof(sa6), klen);
     } else if (uaddr) {
         sockaddr_in_t sa;
@@ -2474,7 +2580,7 @@ static long recvfrom_dgram(socket_t *s, const k_iovec *iov, uint64_t niov, int n
                 if (n < 0) n = 0;   /* an empty datagram */
                 if (n && iov_put(iov, niov, 0, pk, (size_t)n) != 0) return -EFAULT;
                 recv_dgram_name(s, hdr, uaddr, klen);
-                if (ts) { ts->sec = hdr->tstamp_sec; ts->nsec = hdr->tstamp_nsec; ts->set = 1; }
+                if (ts) ts_take(ts, hdr);
                 if (full > (size_t)n && mflags) *mflags |= MSG_TRUNC_;
                 return (long)((flags & MSG_TRUNC_) ? full : (size_t)n);
             }
@@ -2493,7 +2599,7 @@ static long recvfrom_dgram(socket_t *s, const k_iovec *iov, uint64_t niov, int n
                 return -EFAULT;
             }
             recv_dgram_name(s, skb, uaddr, klen);
-            if (ts) { ts->sec = skb->tstamp_sec; ts->nsec = skb->tstamp_nsec; ts->set = 1; }
+            if (ts) ts_take(ts, skb);
             size_t full = skb->len;
             skb_free(skb);   /* a datagram: what did not fit is dropped */
             if (full > n && mflags) *mflags |= MSG_TRUNC_;
@@ -2830,12 +2936,12 @@ static void cmsg_out_init(cmsg_out_t *o, const k_msghdr *m)
     o->trunc = 0;
 }
 
-static void cmsg_put(cmsg_out_t *o, int type, const void *data, size_t dlen)
+static void cmsg_put_lv(cmsg_out_t *o, int level, int type, const void *data, size_t dlen)
 {
     if (!o->ctl || o->room < sizeof(k_cmsghdr)) { o->trunc = 1; return; }
     size_t full = sizeof(k_cmsghdr) + dlen, cl = full;
     if (cl > o->room) { o->trunc = 1; cl = o->room; }
-    k_cmsghdr h = { cl, SOL_SOCKET_, type };
+    k_cmsghdr h = { cl, level, type };
     char *dst = o->ctl + o->used;
     if (copy_to_user(dst, &h, sizeof(h)) != 0 ||
         (cl > sizeof(h) && copy_to_user(dst + sizeof(h), data, cl - sizeof(h)) != 0)) {
@@ -2845,6 +2951,27 @@ static void cmsg_put(cmsg_out_t *o, int type, const void *data, size_t dlen)
     size_t space = CMSG_ALIGN_(full);
     if (space > o->room) space = o->room;
     o->used += space; o->room -= space;
+}
+
+static void cmsg_put(cmsg_out_t *o, int type, const void *data, size_t dlen)
+{
+    cmsg_put_lv(o, SOL_SOCKET_, type, data, dlen);
+}
+
+/* IPV6_PKTINFO (50: the destination address and the interface it came in
+ * on) and IPV6_HOPLIMIT (52: the hop limit it came with), at level
+ * IPPROTO_IPV6, for the socket that asked (RFC 3542 6) */
+static void cmsg_put_ip6(cmsg_out_t *o, const socket_t *s, const skb_tstamp_t *ts)
+{
+    if (!ts->ip6) return;
+    if (s->ip6_recvpktinfo) {
+        struct { in6_addr_t addr; int32_t ifindex; } pi = { ts->dst, ts->ifindex };
+        cmsg_put_lv(o, 41, 50, &pi, sizeof(pi));
+    }
+    if (s->ip6_recvhoplimit) {
+        int h = ts->hops;
+        cmsg_put_lv(o, 41, 52, &h, sizeof(h));
+    }
 }
 
 /* SO_TIMESTAMP's control message for a skb made at sec.nsec: SCM_TIMESTAMP
@@ -3074,6 +3201,7 @@ static long sys_recvmsg(int fd, void *umsg, int flags)
         cmsg_out_t o;
         cmsg_out_init(&o, &m);
         if (ts.set && s) cmsg_put_tstamp(&o, s, ts.sec, ts.nsec);   /* UDP, TCP, raw, packet */
+        if (ts.set && s) cmsg_put_ip6(&o, s, &ts);
         cmsg_out_done(&o, umsg, mflags);
     }
     return r;
@@ -3359,6 +3487,102 @@ static long sockopt_netlink(socket_t *s, int opt, const void *val, uint32_t len)
 	return r == 1 ? 0 : r;
 }
 
+/* The ICMPv6 type filter (RFC 3542 3.2): a set bit blocks its type. Only a raw
+ * ICMPv6 socket has one (another raw socket EOPNOTSUPP, the rest
+ * ENOPROTOOPT); a shorter value sets that much of it, a longer the 32 bytes,
+ * as Linux. */
+static long icmp6_filter_set(socket_t *s, int opt, const void *val, uint32_t len)
+{
+	if (s->type != SOCK_RAW) return -ENOPROTOOPT;
+	if (s->proto != IPPROTO_ICMPV6) return -EOPNOTSUPP;
+	if (opt != 1 /* ICMP6_FILTER */) return -ENOPROTOOPT;
+	if (len > sizeof(s->icmp6_filt)) len = sizeof(s->icmp6_filt);
+	uint32_t f[8];
+	memcpy(f, s->icmp6_filt, sizeof(f));
+	if (len && (!val || copy_from_user(f, val, len) != 0)) return -EFAULT;
+	uint64_t fl = spin_lock_irq(&gsock_lock);   /* delivery reads it under this */
+	memcpy(s->icmp6_filt, f, sizeof(f));
+	spin_unlock_irq(&gsock_lock, fl);
+	return 0;
+}
+
+static long icmp6_filter_get(socket_t *s, int opt, void *val, uint32_t *len, uint32_t ulen)
+{
+	if (s->type != SOCK_RAW) return -ENOPROTOOPT;
+	if (s->proto != IPPROTO_ICMPV6) return -EOPNOTSUPP;
+	if (opt != 1 /* ICMP6_FILTER */) return -ENOPROTOOPT;
+	uint32_t n = ulen < sizeof(s->icmp6_filt) ? ulen : (uint32_t)sizeof(s->icmp6_filt);
+	if ((n && copy_to_user(val, s->icmp6_filt, n) != 0) || copy_to_user(len, &n, sizeof(n)) != 0) return -EFAULT;
+	return 0;
+}
+
+/* IPv6 int options with an effect (RFC 3542, ipv6(7)): 0 or -errno when
+ * handled, 1 when opt is not one of them. The hop limits take -1 (the
+ * default) to 255; IPV6_MULTICAST_LOOP 0 or 1; IPV6_MULTICAST_IF an
+ * interface or 0. */
+static long ipv6_int_setopt(socket_t *s, int opt, int iv)
+{
+	switch (opt) {
+	case 16: case 18:   /* IPV6_UNICAST_HOPS, IPV6_MULTICAST_HOPS */
+		if (iv < -1 || iv > 255) return -EINVAL;
+		if (opt == 16) s->ip6_uhops = (int16_t)(iv + 1); else s->ip6_mhops = (int16_t)(iv + 1);
+		return 0;
+	case 17:            /* IPV6_MULTICAST_IF */
+		if (s->type == SOCK_STREAM) return -ENOPROTOOPT;
+		if (iv && !net_dev_by_index(iv)) return -ENODEV;
+		s->ip6_mcast_if = iv;
+		return 0;
+	case 19:            /* IPV6_MULTICAST_LOOP */
+		if (iv != 0 && iv != 1) return -EINVAL;
+		s->ip6_mloop_off = !iv;
+		return 0;
+	case 49: s->ip6_recvpktinfo = iv ? 1 : 0; return 0;    /* IPV6_RECVPKTINFO */
+	case 51: s->ip6_recvhoplimit = iv ? 1 : 0; return 0;   /* IPV6_RECVHOPLIMIT */
+	}
+	return 1;
+}
+
+/* Their values read back: 1 when opt is not one of them. A hop limit not set
+ * reads as Linux's default, 1 for multicast, the device's for unicast. */
+static int ipv6_int_getopt(const socket_t *s, int opt, int *out)
+{
+	switch (opt) {
+	case 16: *out = s->ip6_uhops ? s->ip6_uhops - 1 : s->dev ? s->dev->ip6_cnf.hop_limit : 64; return 0;
+	case 18: *out = s->ip6_mhops ? s->ip6_mhops - 1 : 1; return 0;
+	case 17: *out = s->ip6_mcast_if; return 0;
+	case 19: *out = !s->ip6_mloop_off; return 0;
+	case 49: *out = s->ip6_recvpktinfo; return 0;
+	case 51: *out = s->ip6_recvhoplimit; return 0;
+	}
+	return 1;
+}
+
+/* IPPROTO_IPV6 and IPPROTO_ICMPV6 options of an IPv6 socket that have an
+ * effect: 0 or -errno when handled, 1 when opt is not one of them. */
+static long sockopt_ipv6(socket_t *s, int lv, int opt, const void *val, uint32_t len)
+{
+	if (lv == 58 /* IPPROTO_ICMPV6 */) return icmp6_filter_set(s, opt, val, len);
+	if (opt == 20 || opt == 21) return ipv6_membership(s, opt, val, len);   /* IPV6_JOIN_GROUP, IPV6_LEAVE_GROUP */
+	int iv;
+	int out;
+	if (ipv6_int_getopt(s, opt, &out) != 0) return 1;   /* not one of the int options below */
+	if (len < sizeof(int)) return -EINVAL;
+	if (!val || copy_from_user(&iv, val, sizeof(int)) != 0) return -EFAULT;
+	return ipv6_int_setopt(s, opt, iv);
+}
+
+/* The options a socket family keeps at its own levels: 0 or -errno when
+ * handled, 1 when they are not its. */
+static long sockopt_family(socket_t *s, int lv, int opt, const void *val, uint32_t len)
+{
+	/* SOL_NETLINK: multicast group membership (kernel/net/netlink.c) */
+	if (s->domain == AF_NETLINK && lv == 270 /* SOL_NETLINK */) return sockopt_netlink(s, opt, val, len);
+	/* SOL_PACKET: versions, the TPACKET_V2 ring, memberships (kernel/net/packet.c) */
+	if (s->domain == AF_PACKET && lv == 263 /* SOL_PACKET */) return packet_setsockopt(s, opt, val, len);
+	if (s->domain == AF_INET6 && (lv == 41 || lv == 58)) return sockopt_ipv6(s, lv, opt, val, len);
+	return 1;
+}
+
 static long sys_setsockopt(int fd, int lv, int opt, const void *val, uint32_t len)
 {
 	socket_t *s = fd_to_sock(fd);
@@ -3381,12 +3605,8 @@ static long sys_setsockopt(int fd, int lv, int opt, const void *val, uint32_t le
 	if (lv == SO_SOL_SOCKET && (opt == 26 || opt == 27 || opt == 44))
 		return sock_filter_setopt(s, opt, val, len);
 
-	/* SOL_NETLINK: multicast group membership (kernel/net/netlink.c) */
-	if (s->domain == AF_NETLINK && lv == 270 /* SOL_NETLINK */) return sockopt_netlink(s, opt, val, len);
-
-	/* SOL_PACKET: versions, the TPACKET_V2 ring, memberships (kernel/net/packet.c) */
-	if (s->domain == AF_PACKET && lv == 263 /* SOL_PACKET */)
-		return packet_setsockopt(s, opt, val, len);
+	/* a family's own levels first (netlink, packet, IPv6) */
+	{ long r = sockopt_family(s, lv, opt, val, len); if (r != 1) return r; }
 
 	/* the level is the protocol's to answer first: AF_UNIX knows only
 	 * SOL_SOCKET; inet knows its own and IP's, and nothing else (Linux) */
@@ -3670,6 +3890,7 @@ static long sys_getsockopt(int fd, int lv, int opt, void *val, uint32_t *len)
 
 	long sr = sockopt_get_struct(s, lv, opt, val, ulen, len);
 	if (sr != 1) return sr;
+	if (lv == 58 /* IPPROTO_ICMPV6 */ && s->domain == AF_INET6) return icmp6_filter_get(s, opt, val, len, ulen);
 
 	int out;
 	if (lv == SO_SOL_SOCKET) {
@@ -3702,6 +3923,8 @@ static long sys_getsockopt(int fd, int lv, int opt, void *val, uint32_t *len)
 		else return -ENOPROTOOPT;
 	} else if (lv == 41 && opt == 26 && (s->domain == AF_INET6 || s->v4mapped)) {
 		out = s->v6only;
+	} else if (lv == 41 && s->domain == AF_INET6 && ipv6_int_getopt(s, opt, &out) == 0) {
+		/* out set */
 	} else {
 		return -ENOPROTOOPT;
 	}

@@ -218,6 +218,15 @@ typedef struct socket {
     uint8_t   ip_freebind;      /* IP_FREEBIND/IP_TRANSPARENT: bind to an address not (yet) ours */
     uint8_t   mc4_n;            /* IPv4 multicast groups joined (bookkeeping: nothing is received yet) */
     uint32_t  mc4[20];          /* host order; 20 is Linux's igmp_max_memberships */
+    /* AF_INET6 (RFC 3542, ipv6(7), icmp6(7)) */
+    uint32_t  icmp6_filt[8];    /* raw ICMPv6 ICMP6_FILTER: a set bit blocks that type, none set passes all */
+    uint8_t   ip6_recvpktinfo;  /* IPV6_RECVPKTINFO: recvmsg adds IPV6_PKTINFO */
+    uint8_t   ip6_recvhoplimit; /* IPV6_RECVHOPLIMIT: recvmsg adds IPV6_HOPLIMIT */
+    uint8_t   ip6_mloop_off;    /* IPV6_MULTICAST_LOOP 0: multicast sent does not come back here */
+    int16_t   ip6_uhops, ip6_mhops;   /* IPV6_UNICAST_HOPS, IPV6_MULTICAST_HOPS: the value + 1, 0 when not set */
+    int32_t   ip6_mcast_if;     /* IPV6_MULTICAST_IF: interface multicast leaves on, 0 = by route */
+    struct ip6_group *mc6;      /* IPV6_JOIN_GROUP: groups joined, under gsock_lock (grows, no fixed limit) */
+    uint32_t  mc6_n, mc6_cap;
     uint8_t   unix_seqpacket;   /* AF_UNIX SOCK_SEQPACKET (kept as SOCK_DGRAM): EOF when the peer goes */
     uint8_t   rd_shut;          /* TCP shutdown(SHUT_RD): reads end, poll says POLLRDHUP */
     uint8_t   so_no_check;      /* SO_NO_CHECK (UDP sends no checksum here either way) */
@@ -310,7 +319,15 @@ void sock_udp6_deliver(struct net_namespace *ns, const in6_addr_t *src, uint16_t
 
 /* ICMP echo-reply delivery to RAW sockets */
 void sock_icmp_deliver(struct net_namespace *ns, uint32_t src_ip, const void *data, uint16_t len);
-void sock_icmp6_deliver(struct net_namespace *ns, const in6_addr_t *src, const void *data, uint16_t len);
+/* an ICMPv6 message dev took in, from src to dst with hop limit hops, to the
+ * raw ICMPv6 sockets that match, and an echo reply to a ping socket */
+void sock_icmp6_deliver(netdev_t *dev, const in6_addr_t *src, const in6_addr_t *dst, uint8_t hops,
+                        const void *data, uint32_t len);
+/* a multicast group joined (IPV6_JOIN_GROUP) by a socket of ns on ifindex */
+int  sock_mc6_joined(struct net_namespace *ns, int ifindex, const in6_addr_t *group);
+
+/* one IPV6_JOIN_GROUP membership: the group and the interface (0: any) */
+struct ip6_group { in6_addr_t addr; int32_t ifindex; };
 
 /* Global socket table */
 void      sock_register(socket_t *s);

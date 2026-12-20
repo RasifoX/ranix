@@ -4,6 +4,7 @@
  */
 #include <kernel/net/socket.h>
 #include <kernel/net/net.h>
+#include <kernel/net/icmpv6.h>
 #include <kernel/lib/string.h>
 #include <kernel/mm/heap.h>
 #include <kernel/kprintf.h>
@@ -119,6 +120,7 @@ void sock_put(socket_t *s)
         __atomic_fetch_sub(&packet_socks, 1, __ATOMIC_RELAXED);
     }
     kfree(s->filter);   /* packet and netlink sockets take one */
+    kfree(s->mc6);
     kfree(s->udp_cork);
     kfree(s->tcp_hold);
     net_ns_put(s->net_ns);
@@ -616,35 +618,82 @@ void sock_icmp_deliver(struct net_namespace *ns, uint32_t src_ip, const void *da
     }
 }
 
-void sock_icmp6_deliver(struct net_namespace *ns, const in6_addr_t *src,
-                        const void *data, uint16_t len)
+/* Does raw ICMPv6 socket s take a message of this type that dev took in from
+ * src to dst? As Linux's raw socket lookup: one bound to a device only that
+ * device's, one bound to an address only what is sent to it (or to a group),
+ * one connected only its peer's; then its ICMP6_FILTER. Under gsock_lock. */
+static int icmp6_raw_takes(const socket_t *s, netdev_t *dev, const in6_addr_t *src,
+                           const in6_addr_t *dst, uint8_t type)
 {
+    if (s->domain != AF_INET6 || s->type != SOCK_RAW || s->proto != IPPROTO_ICMPV6) return 0;
+    if (s->bound_dev && s->bound_dev != dev) return 0;
+    if (!in6_is_unspec(&s->local_ip6) && !in6_eq(&s->local_ip6, dst) && !in6_is_mcast(dst)) return 0;
+    if (!in6_is_unspec(&s->remote_ip6) && !in6_eq(&s->remote_ip6, src)) return 0;
+    return !(s->icmp6_filt[type >> 5] & (1u << (type & 31)));
+}
+
+static void icmp6_queue(socket_t *s, int ifindex, const in6_addr_t *src, const in6_addr_t *dst,
+                        uint8_t hops, const void *data, uint32_t len)
+{
+    skb_t *skb = skb_alloc_big(len);
+    if (!skb) return;
+    memcpy(skb->data, data, len);   /* the ICMPv6 message, no IPv6 header */
+    skb->len = (uint16_t)len;
+    skb->src_ip6 = *src;
+    skb->src_port = 0;
+    skb->dst_ip6 = *dst;
+    skb->hop_limit = hops;
+    skb->ll_ifindex = ifindex;
+    skb->ip6_info = 1;
+    if (sock_charge_skb(s, skb) != 0) { skb_free(skb); return; }
+    sock_queue_dgram(s, skb);
+}
+
+/* Every ICMPv6 message is offered to every raw ICMPv6 socket of the
+ * namespace that takes it (RFC 3542 3.1), whether or not the kernel acts on
+ * it too: router discovery in NetworkManager (libndp) reads advertisements
+ * this way. An echo reply also goes to the first ping socket, as before. */
+void sock_icmp6_deliver(netdev_t *dev, const in6_addr_t *src, const in6_addr_t *dst, uint8_t hops,
+                        const void *data, uint32_t len)
+{
+    if (len < 1 || len > 0xffff) return;
+    uint8_t type = ((const uint8_t *)data)[0];
+    int ping_done = type != ICMP6_ECHO_REPLY;
+    int ifindex = net_ifindex(dev);
+    socket_t *m[PK_MATCH_MAX];
+    for (int next = 0, n = PK_MATCH_MAX; n == PK_MATCH_MAX; ) {   /* in batches, as above */
+        n = 0;
+        uint64_t f = spin_lock_irq(&gsock_lock);
+        for (; next < gsock_cap && n < PK_MATCH_MAX; next++) {
+            socket_t *s = gsock[next];
+            if (!s || s->net_ns != dev->net_ns) continue;
+            int ping = !ping_done && s->domain == AF_INET6 && s->type == SOCK_DGRAM &&
+                       s->proto == IPPROTO_ICMPV6;
+            if (!ping && !icmp6_raw_takes(s, dev, src, dst, type)) continue;
+            if (ping) ping_done = 1;
+            sock_hold(s);
+            m[n++] = s;
+        }
+        spin_unlock_irq(&gsock_lock, f);
+        for (int i = 0; i < n; i++) {
+            icmp6_queue(m[i], ifindex, src, dst, hops, data, len);
+            sock_put(m[i]);
+        }
+    }
+}
+
+int sock_mc6_joined(struct net_namespace *ns, int ifindex, const in6_addr_t *group)
+{
+    int hit = 0;
     uint64_t f = spin_lock_irq(&gsock_lock);
-    socket_t *found = NULL;
-    for (int i = 0; i < gsock_cap; i++) {
+    for (int i = 0; i < gsock_cap && !hit; i++) {
         socket_t *s = gsock[i];
-        if (!s) continue;
-        if (s->net_ns != ns) continue;
-        if (s->domain != AF_INET6) continue;
-        if (s->type != SOCK_RAW && s->type != SOCK_DGRAM) continue;  /* incl. ping socket */
-        if (s->proto != IPPROTO_ICMPV6) continue;
-        found = s;
-        sock_hold(s);
-        break;
+        if (!s || s->net_ns != ns) continue;
+        for (uint32_t j = 0; j < s->mc6_n && !hit; j++)
+            hit = in6_eq(&s->mc6[j].addr, group) && (!s->mc6[j].ifindex || s->mc6[j].ifindex == ifindex);
     }
     spin_unlock_irq(&gsock_lock, f);
-    if (!found) return;
-
-    if (len > SKB_DATA_MAX) len = SKB_DATA_MAX;
-    skb_t *skb = skb_alloc();
-    if (!skb) { sock_put(found); return; }
-    memcpy(skb->data, data, len);   /* raw ICMPv6 message, no IPv6 header */
-    skb->len    = len;
-    skb->src_ip6 = *src;
-
-    if (sock_charge_skb(found, skb) != 0) { skb_free(skb); sock_put(found); return; }
-    sock_queue_dgram(found, skb);
-    sock_put(found);
+    return hit;
 }
 
 /* ── UDP delivery ────────────────────────────────────────── */
