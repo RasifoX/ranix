@@ -31,6 +31,7 @@
 #include <kernel/rootfs.h>
 #include <kernel/errno.h>
 #include <kernel/init.h>
+#include <kernel/net/wifi.h>
 #include <kernel/kout.h>
 #include <kernel/sync.h>
 #include <kernel/hungtask.h>
@@ -682,6 +683,7 @@ void kernel_main(void)
 	WD_BOOT_PROGRESS();
 	splash_progress(10);
 	board_drivers_register();
+	wifi_hwsim_init();   /* virtual radios, when the command line asks for them */
 	WD_BOOT_PROGRESS();
 	splash_progress(25);
 	net_dhcp_all();

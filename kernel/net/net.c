@@ -679,6 +679,7 @@ int net_set_admin_up(netdev_t *d, int up)
     if (up == !d->admin_down) return 0;
     d->admin_down = !up;
     if (netdev_is_loopback(d)) net_loopback_admin(d, up);
+    if (d->admin) d->admin(d, up);   /* the driver's part: a radio on or off */
     if (up) {
         if (d->link_check) d->link_up = 0;   /* the watcher renews it all, RS included */
         else ndp_send_rs(d);                 /* none: ask the routers here at once */
@@ -808,7 +809,13 @@ void net_dhcp_all(void)
     for (int i = 0; i < ndevs; i++) {
         netdev_t *d = devs[i];
         if (!d->poll || netdev_is_loopback(d)) continue;
-        d->link_up = 1;   /* watcher tracks changes hereafter */
+        /* A device with a carrier watcher has no carrier until the watcher's
+         * first round (within a second) finds one and configures it; one
+         * without has one always. Taking every device as up showed a carrier
+         * on a Wi-Fi interface that had joined nothing, to sysfs and
+         * rtnetlink, until that round. link_check is the watcher's alone:
+         * drivers keep link state in it, so it is not called from here. */
+        d->link_up = d->link_check ? 0 : 1;
         /* A NIC with a carrier watcher (link_check) is configured by the net_link
          * thread, not here — doing both would run two net_dhcp_one at once and
          * race the driver's poll. NICs without link_check (e.g. virtio) have no

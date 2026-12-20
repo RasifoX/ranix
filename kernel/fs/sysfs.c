@@ -26,6 +26,7 @@
 #include <kernel/mm/mmu.h>
 #include <kernel/lib/string.h>
 #include <kernel/net/net.h>
+#include <kernel/net/wifi.h>
 #include <kernel/power_supply.h>
 #include <kernel/block.h>
 #include <kernel/pci.h>
@@ -60,7 +61,7 @@ enum { SF_OSTYPE = 1, SF_OSRELEASE, SF_HOSTNAME, SF_NET_ADDR, SF_NET_MTU, SF_NET
        SF_PCI_CONFIG, SF_PCI_RESOURCE, SF_PCI_IRQ, SF_PCI_ENABLE, SF_PCI_BOOTVGA, SF_PCI_MODALIAS, SF_PCI_UEVENT,
        SF_NR_HUGEPAGES, SF_FREE_HUGEPAGES, SF_KEYMAP, SF_VOLUME, SF_TOUCHPAD, SF_BACKLIGHT, SF_CSTATE, SF_LID,
        SF_ZRAM_DISKSIZE, SF_ZRAM_MMSTAT, SF_ZRAM_ALGO, SF_PSTORE_LOG, SF_PSTORE_INFO, SF_EFI_PLATSIZE,
-       SF_NET_UEVENT, SF_NET_IFINDEX, SF_UEVENT_SEQNUM, SF_TTY_DEV, SF_TTY_UEVENT, SF_TTY_ACTIVE,
+       SF_NET_UEVENT, SF_NET_IFINDEX, SF_PHY_INDEX, SF_PHY_NAME, SF_PHY_ADDR, SF_UEVENT_SEQNUM, SF_TTY_DEV, SF_TTY_UEVENT, SF_TTY_ACTIVE,
        SF_BLKQ0 /* + BLKQ_*: a disk's queue/ files */,
        SF_LOOP0 = SF_BLKQ0 + 6 /* + LOOP_ATTR_*: the loop/ files */ };
 #define SF_LOOP_N 6   /* LOOP_ATTR_* count */
@@ -91,7 +92,8 @@ static vfs_iops_t sysfs_root_iops, sysfs_kernel_iops, sysfs_class_iops,
                   sysfs_classblock_iops, sysfs_firmware_iops, sysfs_efi_iops, sysfs_empty_iops,
                   sysfs_module_iops,
                   sysfs_ttyclass_iops, sysfs_ttydev_iops,
-                  sysfs_pcidrivers_iops, sysfs_pcidrv_iops, sysfs_pciroot_iops;
+                  sysfs_pcidrivers_iops, sysfs_pcidrv_iops, sysfs_pciroot_iops,
+                  sysfs_phyclass_iops, sysfs_phyhome_iops, sysfs_phy_iops;
 static vfs_fops_t sysfs_file_fops;
 static int net_on_pci(int pci1);
 static vfs_inode_t *blk_path_lookup(int pci1, const char *pre, int plen, const char *name);
@@ -148,6 +150,31 @@ static int put_str(char *o, const char *s)
 	return i;
 }
 
+static int put_mac(char *tmp, const uint8_t *mac)
+{
+	const char *h = "0123456789abcdef";
+	int n = 0;
+	for (int i = 0; i < 6; i++) {
+		if (i) tmp[n++] = ':';
+		tmp[n++] = h[mac[i] >> 4];
+		tmp[n++] = h[mac[i] & 15];
+	}
+	tmp[n++] = '\n';
+	return n;
+}
+
+/* /sys/class/ieee80211/phyN/{index,name,macaddress} */
+static int sysfs_phy_fill(int type, int idx, char *tmp)
+{
+	wiphy_t *w = wiphy_get(idx);
+	int n = 0;
+	if (!w) return 0;
+	if (type == SF_PHY_INDEX) { n = put_u64(tmp, (uint64_t)w->idx); tmp[n++] = '\n'; }
+	if (type == SF_PHY_NAME)  { n = put_str(tmp, w->name); tmp[n++] = '\n'; }
+	if (type == SF_PHY_ADDR)  n = put_mac(tmp, w->addr);
+	return n;
+}
+
 /* /sys/class/net/<dev>/{address,mtu,operstate} */
 static int sysfs_net_fill(int type, int dev, char *tmp)
 {
@@ -172,7 +199,8 @@ static int sysfs_net_fill(int type, int dev, char *tmp)
 		break;
 	case SF_NET_UEVENT:   /* Linux's net class keys */
 		if (d) {
-			n = put_str(tmp, "INTERFACE="); n += put_str(tmp + n, d->name);
+			if (d->wif) n = put_str(tmp, "DEVTYPE=wlan\n");   /* Linux's wlan device type */
+			n += put_str(tmp + n, "INTERFACE="); n += put_str(tmp + n, d->name);
 			n += put_str(tmp + n, "\nIFINDEX="); n += put_u64(tmp + n, (uint64_t)net_ifindex(d));
 			tmp[n++] = '\n';
 		}
@@ -506,6 +534,7 @@ static ssize_t sysfs_file_read(vfs_file_t *f, void *buf, size_t len)
 	case SF_NET_ADDR: case SF_NET_MTU: case SF_NET_STATE: case SF_NET_IFINDEX: case SF_NET_UEVENT:
 		n = sysfs_net_fill(pr->type, pr->dev, tmp);
 		break;
+	case SF_PHY_INDEX: case SF_PHY_NAME: case SF_PHY_ADDR: n = sysfs_phy_fill(pr->type, pr->dev, tmp); break;
 	case SF_UEVENT_SEQNUM: n = put_u64(tmp, uevent_seqnum()); tmp[n++] = '\n'; break;
 	case SF_TTY_DEV: case SF_TTY_UEVENT: case SF_TTY_ACTIVE: n = sysfs_tty_fill(pr->type, pr->dev, tmp); break;
 	case SF_PCI_VENDOR: case SF_PCI_DEVICE: case SF_PCI_CAPS:
@@ -1480,13 +1509,14 @@ static vfs_inode_t *sysfs_class_lookup(vfs_inode_t *dir, const char *name)
 	if (strcmp(name, "block") == 0) return sysfs_dir(&sysfs_classblock_iops, -1);
 	if (strcmp(name, "input") == 0) return input_sysfs_root("class/input");
 	if (strcmp(name, "tty") == 0) return sysfs_dir(&sysfs_ttyclass_iops, -1);
+	if (strcmp(name, "ieee80211") == 0) return sysfs_dir(&sysfs_phyclass_iops, -1);
 	return NULL;
 }
 static int sysfs_class_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	(void)dir;
-	const char *names[] = { "net", "drm", "power_supply", "rtc", "block", "input", "tty" };
-	if (idx >= 7) return -1;
+	const char *names[] = { "net", "drm", "power_supply", "rtc", "block", "input", "tty", "ieee80211" };
+	if (idx >= 8) return -1;
 	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
 	put_str(out->name, names[idx]); out->name[strlen(names[idx])] = '\0';
 	return 0;
@@ -1617,6 +1647,7 @@ static int net_on_pci(int pci1)
 static const struct { const char *name; int type; } netdev_files[] = {
 	{ "address", SF_NET_ADDR }, { "mtu", SF_NET_MTU }, { "operstate", SF_NET_STATE },
 	{ "ifindex", SF_NET_IFINDEX }, { "uevent", SF_NET_UEVENT }, { "subsystem", 0 }, { "device", 0 },
+	{ "phy80211", 0 }, { "wireless", 0 },
 };
 #define NETDEV_NFILES (sizeof(netdev_files) / sizeof(netdev_files[0]))
 static vfs_inode_t *sysfs_netdev_lookup(vfs_inode_t *dir, const char *name)
@@ -1631,6 +1662,16 @@ static vfs_inode_t *sysfs_netdev_lookup(vfs_inode_t *dir, const char *name)
 	if (strcmp(name, "device") == 0)
 		return d->sysfs_pci && sysfs_pci_devpath(d->sysfs_pci - 1, to, sizeof to) >= 0 ? sysfs_link(me, to) : NULL;
 	if (strcmp(name, "uevent") == 0) return sysfs_file_rw(SF_NET_UEVENT, dev);
+	/* a Wi-Fi interface: its radio, and the wireless/ directory Linux has
+	 * (NetworkManager and udev tell Wi-Fi from Ethernet by these) */
+	if (d->wif && strcmp(name, "phy80211") == 0) {
+		char ph[64];
+		int k = put_str(ph, "/devices/virtual/ieee80211/");
+		k += put_str(ph + k, d->wif->phy->name);
+		ph[k] = '\0';
+		return sysfs_link(me, ph);
+	}
+	if (d->wif && strcmp(name, "wireless") == 0) return sysfs_dir(&sysfs_empty_iops, -1);
 	for (unsigned i = 0; i < NETDEV_NFILES; i++)
 		if (netdev_files[i].type && strcmp(netdev_files[i].name, name) == 0)
 			return sysfs_file(netdev_files[i].type, dev);
@@ -1640,13 +1681,91 @@ static int sysfs_netdev_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *ou
 {
 	sysfs_priv_t *pr = dir->priv;
 	netdev_t *d = net_dev(pr ? pr->dev : -1);
-	if (idx == NETDEV_NFILES - 1 && !(d && d->sysfs_pci)) idx++;   /* device: on PCI only */
-	if (idx >= NETDEV_NFILES) return -1;
+	for (;; idx++) {   /* device: on PCI only; phy80211, wireless: Wi-Fi only */
+		if (idx >= NETDEV_NFILES) return -1;
+		const char *nm = netdev_files[idx].name;
+		if (strcmp(nm, "device") == 0 && !(d && d->sysfs_pci)) continue;
+		if ((strcmp(nm, "phy80211") == 0 || strcmp(nm, "wireless") == 0) && !(d && d->wif)) continue;
+		break;
+	}
 	int t = netdev_files[idx].type;
 	out->ino = sys_ino_alloc(); out->next_off = idx + 1;
 	out->mode = !t ? S_IFLNK | 0777 : t == SF_NET_UEVENT ? S_IFREG | 0644 : S_IFREG | 0444;
+	if (strcmp(netdev_files[idx].name, "wireless") == 0) out->mode = S_IFDIR | 0555;
 	put_str(out->name, netdev_files[idx].name);
 	out->name[strlen(netdev_files[idx].name)] = '\0';
+	return 0;
+}
+
+/* ── the Wi-Fi radios: /sys/class/ieee80211/phyN, links to their directories
+ * in /sys/devices/virtual/ieee80211 (index, name, macaddress, subsystem) ── */
+static int phy_by_name(const char *name)
+{
+	for (int i = 0; wiphy_get(i); i++)
+		if (strcmp(wiphy_get(i)->name, name) == 0) return i;
+	return -1;
+}
+static int phy_dirent(uint32_t idx, vfs_dirent_t *out, uint32_t mode)
+{
+	wiphy_t *w = wiphy_get((int)idx);
+	if (!w) return -1;
+	out->ino = sys_ino_alloc(); out->mode = mode; out->next_off = idx + 1;
+	put_str(out->name, w->name); out->name[strlen(w->name)] = '\0';
+	return 0;
+}
+static vfs_inode_t *sysfs_phyclass_lookup(vfs_inode_t *dir, const char *name)
+{
+	(void)dir;
+	char to[64];
+	int i = phy_by_name(name);
+	if (i < 0) return NULL;
+	int k = put_str(to, "/devices/virtual/ieee80211/");
+	k += put_str(to + k, name);
+	to[k] = '\0';
+	return sysfs_link("/class/ieee80211", to);
+}
+static int sysfs_phyclass_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	(void)dir;
+	return phy_dirent(idx, out, S_IFLNK | 0777);
+}
+static vfs_inode_t *sysfs_phyhome_lookup(vfs_inode_t *dir, const char *name)
+{
+	(void)dir;
+	int i = phy_by_name(name);
+	return i < 0 ? NULL : sysfs_dir(&sysfs_phy_iops, i);
+}
+static int sysfs_phyhome_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	(void)dir;
+	return phy_dirent(idx, out, S_IFDIR | 0555);
+}
+static const struct { const char *name; int type; } phy_files[] = {
+	{ "index", SF_PHY_INDEX }, { "name", SF_PHY_NAME }, { "macaddress", SF_PHY_ADDR }, { "subsystem", 0 },
+};
+static vfs_inode_t *sysfs_phy_lookup(vfs_inode_t *dir, const char *name)
+{
+	sysfs_priv_t *pr = dir->priv;
+	wiphy_t *w = pr ? wiphy_get(pr->dev) : NULL;
+	if (!w) return NULL;
+	if (strcmp(name, "subsystem") == 0) {
+		char me[64];
+		int k = put_str(me, "/devices/virtual/ieee80211/");
+		k += put_str(me + k, w->name);
+		me[k] = '\0';
+		return sysfs_link(me, "/class/ieee80211");
+	}
+	for (unsigned i = 0; i < sizeof phy_files / sizeof phy_files[0]; i++)
+		if (phy_files[i].type && strcmp(phy_files[i].name, name) == 0) return sysfs_file(phy_files[i].type, pr->dev);
+	return NULL;
+}
+static int sysfs_phy_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	(void)dir;
+	if (idx >= sizeof phy_files / sizeof phy_files[0]) return -1;
+	out->ino = sys_ino_alloc(); out->next_off = idx + 1;
+	out->mode = phy_files[idx].type ? S_IFREG | 0444 : S_IFLNK | 0777;
+	put_str(out->name, phy_files[idx].name); out->name[strlen(phy_files[idx].name)] = '\0';
 	return 0;
 }
 
@@ -1806,16 +1925,17 @@ static int sysfs_vblock_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *ou
 
 /* /sys/devices/virtual: Linux's devices on no bus; drivers/input/input_sysfs.c
  * owns the directory and lists input/ first, then these */
-static const char *const virtual_names[] = { "block", "net" };
+static const char *const virtual_names[] = { "block", "net", "ieee80211" };
 vfs_inode_t *sysfs_virtual_lookup(const char *name)
 {
 	if (strcmp(name, "block") == 0) return sysfs_dir(&sysfs_vblock_iops, -1);
 	if (strcmp(name, "net") == 0)   return sysfs_dir(&sysfs_netgrp_iops, 0);
+	if (strcmp(name, "ieee80211") == 0) return sysfs_dir(&sysfs_phyhome_iops, -1);
 	return NULL;
 }
 int sysfs_virtual_readdir(uint32_t idx, vfs_dirent_t *out)
 {
-	if (idx >= 2) return -1;
+	if (idx >= 3) return -1;
 	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555;
 	put_str(out->name, virtual_names[idx]); out->name[strlen(virtual_names[idx])] = '\0';
 	return 0;
@@ -2117,6 +2237,9 @@ static vfs_iops_t sysfs_ttyclass_iops = { .lookup = sysfs_ttyclass_lookup, .read
 static vfs_iops_t sysfs_ttydev_iops   = { .lookup = sysfs_ttydev_lookup,   .readdir = sysfs_ttydev_readdir   };
 static vfs_iops_t sysfs_net_iops      = { .lookup = sysfs_net_lookup,      .readdir = sysfs_net_readdir      };
 static vfs_iops_t sysfs_netdev_iops   = { .lookup = sysfs_netdev_lookup,   .readdir = sysfs_netdev_readdir   };
+static vfs_iops_t sysfs_phyclass_iops = { .lookup = sysfs_phyclass_lookup, .readdir = sysfs_phyclass_readdir };
+static vfs_iops_t sysfs_phyhome_iops  = { .lookup = sysfs_phyhome_lookup,  .readdir = sysfs_phyhome_readdir  };
+static vfs_iops_t sysfs_phy_iops      = { .lookup = sysfs_phy_lookup,      .readdir = sysfs_phy_readdir      };
 static vfs_iops_t sysfs_block_iops    = { .lookup = sysfs_block_lookup,    .readdir = sysfs_block_readdir    };
 static vfs_iops_t sysfs_loopdir_iops  = { .lookup = sysfs_loopdir_lookup,  .readdir = sysfs_loopdir_readdir  };
 static vfs_iops_t sysfs_queuedir_iops = { .lookup = sysfs_queuedir_lookup, .readdir = sysfs_queuedir_readdir };

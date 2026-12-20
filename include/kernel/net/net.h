@@ -145,6 +145,7 @@ typedef struct netdev {
     int       (*tx)(struct netdev *, skb_t *);
     void      (*poll)(struct netdev *);   /* hardware poll, set by driver */
     int       (*link_check)(struct netdev *); /* 1=carrier up, 0=down; NULL=always up */
+    void      (*admin)(struct netdev *, int up); /* root set it up or down; NULL: nothing to do */
     /* One whole frame onto the wire now, polled, for netconsole: no allocation,
      * no sleep, no logging, callable with interrupts off. The driver's lock is
      * only tried (busy: -1, the frame dropped); force (a panic) skips it.
@@ -160,6 +161,7 @@ typedef struct netdev {
     uint32_t    dns;                      /* the DNS server its last lease gave, 0 none
                                            * (/proc/net/pnp, host byte order) */
     void       *priv;
+    struct wifi_if *wif;      /* an 802.11 interface's core state (kernel/net/wifi.c), NULL: wired */
     int         sysfs_pci;    /* 1 + (bus << 8 | dev << 3 | fn) of its PCI function, 0 none:
                                * /sys/devices/.../ADDR/net/NAME, else /sys/devices/virtual/net */
 

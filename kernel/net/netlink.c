@@ -27,6 +27,7 @@
 #include <kernel/net/ipv6.h>
 #include <kernel/net/route.h>
 #include <kernel/net/bpf.h>
+#include <kernel/net/genetlink.h>
 #include <kernel/capabilities.h>
 #include <kernel/hal.h>
 #include <kernel/lib/string.h>
@@ -925,61 +926,7 @@ static void nl_dump(nl_out_t *o, uint16_t type, int family)
     nl_done(o);
 }
 
-/* ── NETLINK_GENERIC ─────────────────────────────────────────────────────
- * Only the controller (nlctrl, id 0x10), which names the families: none other
- * is registered yet, so a lookup by name is ENOENT, as Linux answers for a
- * family whose module is absent (networkd then leaves nl80211 and wireguard
- * alone). */
-#define GENL_ID_CTRL          0x10
-#define CTRL_CMD_NEWFAMILY    1
-#define CTRL_CMD_GETFAMILY    3
-#define CTRL_ATTR_FAMILY_ID   1
-#define CTRL_ATTR_FAMILY_NAME 2
-#define CTRL_ATTR_VERSION     3
-#define CTRL_ATTR_HDRSIZE     4
-#define CTRL_ATTR_MAXATTR     5
-
-static void nl_genl_ctrl_family(nl_out_t *o, uint16_t flags)
-{
-    const uint8_t gh[4] = { CTRL_CMD_NEWFAMILY, 2, 0, 0 };   /* cmd, version, reserved */
-    const uint16_t id = GENL_ID_CTRL;
-    nl_begin(o, GENL_ID_CTRL, flags);
-    nl_put(o, gh, sizeof gh);
-    nl_attr(o, CTRL_ATTR_FAMILY_ID, &id, sizeof id);
-    nl_attr(o, CTRL_ATTR_FAMILY_NAME, "nlctrl", 7);
-    nl_attr_u32(o, CTRL_ATTR_VERSION, 2);
-    nl_attr_u32(o, CTRL_ATTR_HDRSIZE, 0);
-    nl_attr_u32(o, CTRL_ATTR_MAXATTR, 10);
-    nl_end(o);
-}
-
-static void nl_genl(nl_out_t *o, const nl_hdr_t *h, const uint8_t *body, size_t blen)
-{
-    int err = -2;   /* ENOENT: no such family */
-    if (!(h->flags & NLF_REQUEST)) return;
-    if (h->type != GENL_ID_CTRL) {
-        err = -2;
-    } else if (blen < 4 || body[0] != CTRL_CMD_GETFAMILY) {
-        err = -95;  /* EOPNOTSUPP: the controller's other commands */
-    } else if ((h->flags & NLF_DUMP) == NLF_DUMP) {
-        nl_genl_ctrl_family(o, NLF_MULTI);
-        nl_done(o);
-        return;
-    } else {
-        uint16_t n = 0;
-        const char *name = nl_find(body + 4, blen - 4, CTRL_ATTR_FAMILY_NAME, &n);
-        if (name && (n > 16 || !n || name[n - 1])) {
-            err = -22;  /* EINVAL: the name is a NUL-ended string of at most 15 (GENL_NAMSIZ) */
-        } else if (name && n == 7 && memcmp(name, "nlctrl", 7) == 0) {
-            nl_genl_ctrl_family(o, 0);
-            err = 0;
-        }
-    }
-    if (err || (h->flags & NLF_ACK)) {
-        nl_flush(o);
-        nl_ack(o, h, err);
-    }
-}
+/* NETLINK_GENERIC: kernel/net/genetlink.c (the controller and the families) */
 
 /* rtnetlink tables Linux always registers that Ranix does not fill yet:
  * neighbours (30), rules (34), qdiscs (38), classes (42), filters (46),
@@ -997,7 +944,11 @@ static void nl_handle(nl_out_t *o, const nl_hdr_t *h, const uint8_t *body, size_
 {
     int err = 0;
 
-    if (o->s->proto == NETLINK_GENERIC_) { nl_genl(o, h, body, blen); return; }
+    if (o->s->proto == NETLINK_GENERIC_) {
+        nl_flush(o);   /* genetlink queues its own datagrams, after anything before */
+        genl_request(o->s, (const genl_nlhdr_t *)h, body, (uint32_t)blen);
+        return;
+    }
 
     if ((h->flags & NLF_REQUEST) && h->type >= NLT_RT_FIRST) {
         if (((h->type - NLT_RT_FIRST) & 3) != RTM_KIND_GET) {
@@ -1205,6 +1156,45 @@ void netlink_kernel_multicast(int proto, uint32_t group, const void *data, uint3
 {
     if (group == 0 || group > NL_GROUPS || len > NETLINK_SEND_MAX) return;
     nl_multicast(NULL, NULL, 0, proto, group, data, len, 0, 0, 0);
+}
+
+/* the same to the listeners of one namespace (a wiphy's events) */
+void netlink_ns_multicast(int proto, net_namespace_t *ns, uint32_t group, const void *data, uint32_t n)
+{
+    if (group == 0 || group > NL_GROUPS || n > NETLINK_SEND_MAX) return;
+    nl_multicast(ns, NULL, 0, proto, group, data, n, 0, 0, 0);
+}
+
+/* An answer to s from the kernel: queued past the socket's receive buffer
+ * bound, as the replies built above are (the asker reads them next). */
+int netlink_reply(socket_t *s, const void *data, uint32_t n)
+{
+    if (n > 0xffffu) return -EMSGSIZE;
+    skb_t *skb = skb_alloc_big(n);
+    if (!skb) return -ENOMEM;
+    memcpy(skb->data, data, n);
+    skb->len = (uint16_t)n;
+    return nl_queue(s, skb, 0);
+}
+
+/* From the kernel to the socket bound to portid in ns: ECONNREFUSED if none */
+int netlink_unicast_port(int proto, net_namespace_t *ns, uint32_t portid, const void *data, uint32_t n)
+{
+    socket_t *to = NULL;
+    uint64_t f = spin_lock_irq(&gsock_lock);
+    for (int i = 0; i < gsock_cap; i++) {
+        socket_t *o = gsock[i];
+        if (o && o->domain == AF_NETLINK && o->proto == proto && o->net_ns == ns && o->nl_pid == portid) {
+            to = o;
+            sock_hold(o);
+            break;
+        }
+    }
+    spin_unlock_irq(&gsock_lock, f);
+    if (!to) return -ECONNREFUSED;
+    int r = nl_deliver(to, data, n, 0, 0, 0, 0, 0);
+    sock_put(to);
+    return r;
 }
 
 /* A send on a uevent socket. To a group: root only (CAP_NET_ADMIN), as Linux
