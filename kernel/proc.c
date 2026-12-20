@@ -527,7 +527,7 @@ static int fork_namespaces(process_t *child, process_t *parent, uint64_t clone_f
 	               : time_ns_get(parent->time_ns);
 	/* CLONE_NEWNS: the child's own copy of the mount table, as unshare makes */
 	if (clone_flags & CLONE_NEWNS) {
-		child->mnt_ns = mnt_ns_clone(parent->mnt_ns);
+		child->mnt_ns = mnt_ns_clone(parent->mnt_ns, child->user_ns);
 		if (!child->mnt_ns) return -1;
 	} else {
 		child->mnt_ns = mnt_ns_get(parent->mnt_ns);

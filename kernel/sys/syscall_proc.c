@@ -140,7 +140,7 @@ static long sys_unshare(unsigned long flags)
 		}
 	}
 	if (flags & CLONE_NEWNS) {
-		mnt_namespace_t *ns = mnt_ns_clone(p->mnt_ns);
+		mnt_namespace_t *ns = mnt_ns_clone(p->mnt_ns, p->user_ns);
 		if (!ns) return -ENOMEM;
 		mnt_ns_put(p->mnt_ns);
 		p->mnt_ns = ns;

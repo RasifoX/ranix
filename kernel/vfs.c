@@ -29,6 +29,8 @@
 #include <kernel/time.h>
 #include <kernel/rlimit.h>
 #include <kernel/mm/filecopy.h>
+#include <kernel/mnt_prop.h>
+#include <kernel/user_namespace.h>
 
 static vfs_dentry_t *root_dentry = NULL;
 static vfs_mount_t *boot_mounts;   /* the boot ramfs's table, kept after vfs_mount_root */
@@ -1455,29 +1457,36 @@ uint32_t vfs_path_sdev(const char *path)
  * STATX_MNT_ID); 0 when it is on none */
 uint32_t vfs_path_mnt_id(const char *path)
 {
-	vfs_dentry_t *d = vfs_dentry_resolve(path);
-	if (!d) return 0;
-	mnt_namespace_t *ns = current_mnt_ns();
 	uint32_t id = 0;
-	uint64_t f = spin_lock_irq(&vfs_lock);
-	for (; d && !id; d = d->parent == d ? NULL : d->parent)
-		for (vfs_mount_t *m = ns->mounts; m; m = m->next)
-			if (m->root == d) { id = m->mnt_id; break; }
-	spin_unlock_irq(&vfs_lock, f);
+	vfs_path_mount_root(path, &id);
 	return id;
+}
+
+/* The view a walk ended in (vfs_mount_t.under_id): the innermost bind of a
+ * tree into another place it came in through, else the namespace's root view
+ * (pivot_view) while that mount is there, else none */
+static uint32_t walk_view(const walk_mnts_t *ms)
+{
+	for (int i = ms ? ms->n - 1 : -1; i >= 0; i--)
+		if (ms->mnt[i].ctx) return ms->mnt[i].id;
+	mnt_namespace_t *ns = current_mnt_ns();
+	uint32_t v = 0;
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	for (vfs_mount_t *m = ns->root_view ? ns->mounts : NULL; m && !v; m = m->next)
+		if (m->mnt_id == ns->root_view) v = m->mnt_id;
+	spin_unlock_irq(&vfs_lock, f);
+	return v;
 }
 
 /* The mount entry whose tree holds d, counted as one more open file through it
  * (as Linux holds the vfsmount, not the filesystem): umount of that entry is EBUSY
  * until mount_unhold, while another entry showing the same filesystem may go. */
-static vfs_mount_t *dentry_mount_hold(vfs_dentry_t *d)
+static vfs_mount_t *dentry_mount_hold(vfs_dentry_t *d, uint32_t view)
 {
 	mnt_namespace_t *ns = current_mnt_ns();
-	vfs_mount_t *hit = NULL;
 	uint64_t f = spin_lock_irq(&vfs_lock);
-	for (vfs_dentry_t *c = d; c && !hit; c = c->parent)
-		for (vfs_mount_t *m = ns->mounts; m; m = m->next)
-			if (m->root == c) { hit = m; m->files++; break; }
+	vfs_mount_t *hit = mnt_prop_holder(ns, d, view, NULL);
+	if (hit) hit->files++;
 	if (!hit && (hit = detached_rooted_at(d))) hit->files++;   /* inside a detached mount */
 	spin_unlock_irq(&vfs_lock, f);
 	return hit;
@@ -1748,8 +1757,15 @@ static vfs_mount_t *walk_mount_on(const walk_t *w, mnt_namespace_t *ns, vfs_dent
  * seen from there. Caller holds vfs_lock. */
 static void walk_root_binds(walk_t *w)
 {
+	mnt_namespace_t *ns = current_mnt_ns();
+	if (ns->root_view) {   /* pivot_root made a bind of a tree "/" (pivot_view) */
+		for (vfs_mount_t *m = ns->mounts; m; m = m->next)
+			if (m->mnt_id == ns->root_view && m->root == w->proc_root &&
+			    w->nbase < (int)(sizeof w->base / sizeof w->base[0]))
+				{ w->base[w->nbase++] = m->mnt_id; break; }
+	}
 	if (w->proc_root == root_dentry) return;
-	for (vfs_mount_t *m = current_mnt_ns()->mounts; m; m = m->next)
+	for (vfs_mount_t *m = ns->mounts; m; m = m->next)
 		if (m->pin_root && m->mountpoint && m->root == w->proc_root &&
 		    w->nbase < (int)(sizeof w->base / sizeof w->base[0]))
 			w->base[w->nbase++] = m->mnt_id;
@@ -2363,18 +2379,20 @@ vfs_dentry_t *vfs_dentry_resolve(const char *path)
 	return resolve_walk(path, NULL);
 }
 
+static vfs_dentry_t *resolve_ctx(const char *path, uint32_t *ctx);
+
 int vfs_path_mount_root(const char *path, uint32_t *mnt_id)
 {
 	*mnt_id = 0;
-	vfs_dentry_t *d = vfs_dentry_resolve(path);
+	uint32_t view;
+	vfs_dentry_t *d = resolve_ctx(path, &view);
 	if (!d) return -1;
-	int root = 0;
 	mnt_namespace_t *ns = current_mnt_ns();
 	uint64_t f = spin_lock_irq(&vfs_lock);
-	/* the newest mount holding d, as an open of it would be counted in */
-	for (vfs_dentry_t *c = d; c && !*mnt_id; c = c->parent == c ? NULL : c->parent)
-		for (vfs_mount_t *m = ns->mounts; m; m = m->next)
-			if (m->root == c) { *mnt_id = m->mnt_id; root = c == d; break; }
+	/* the mount holding d in the view the walk ended in, as an open of it is counted in */
+	vfs_mount_t *m = mnt_prop_holder(ns, d, view, NULL);
+	if (m) *mnt_id = m->mnt_id;
+	int root = m && m->root == d;
 	spin_unlock_irq(&vfs_lock, f);
 	return root;
 }
@@ -2571,7 +2589,7 @@ void mnt_ns_set_root(mnt_namespace_t *ns, vfs_dentry_t *root)
 	vfs_root_put(was);
 }
 
-mnt_namespace_t *mnt_ns_clone(mnt_namespace_t *old)
+mnt_namespace_t *mnt_ns_clone(mnt_namespace_t *old, struct user_namespace *owner)
 {
 	if (!old) old = &init_mnt_ns;
 	mnt_namespace_t *ns = kmalloc(sizeof(*ns));
@@ -2581,6 +2599,11 @@ mnt_namespace_t *mnt_ns_clone(mnt_namespace_t *old)
 	ns->mounts   = NULL;
 	ns->event    = 0;
 	ns->root     = mnt_ns_root_get(old);
+	ns->owner    = user_ns_get(owner);
+	ns->root_view = old->root_view;   /* the copies keep their mnt_ids */
+	/* for a less trusted owner the shared mounts are copied as slaves: mount
+	 * events reach the copy, none go back (Linux CL_SHARED_TO_SLAVE) */
+	int to_slave = ns->owner != (old->owner ? old->owner : &init_user_ns);
 	/* copy the mount entries; the underlying filesystems stay shared. Order is
 	 * kept: stacked mounts resolve newest first, and teardown runs the same way. */
 	vfs_mount_t **tail = &ns->mounts;
@@ -2594,6 +2617,7 @@ mnt_namespace_t *mnt_ns_clone(mnt_namespace_t *old)
 		if (nm->bdev) block_get(nm->bdev);
 		if (nm->mountpoint) nm->mountpoint->pins++;
 		if (nm->pin_root)   nm->root->pins++;
+		if (to_slave && nm->prop_group) { nm->prop_master = nm->prop_group; nm->prop_group = 0; }
 		nm->next = NULL;
 		*tail    = nm;
 		tail     = &nm->next;
@@ -2630,6 +2654,7 @@ void mnt_ns_put(mnt_namespace_t *ns)
 	if (!last) return;
 	f = spin_lock_irq(&vfs_lock);
 	mnt_ns_unlink(ns);
+	for (vfs_mount_t *m = ns->mounts; m; m = m->next) mnt_prop_leave(m);
 	spin_unlock_irq(&vfs_lock, f);
 	/* Unpin the whole table first: a mount here may sit on a dentry of another. */
 	for (vfs_mount_t *m = ns->mounts; m; m = m->next) {
@@ -2643,6 +2668,7 @@ void mnt_ns_put(mnt_namespace_t *ns)
 		mount_free(m);
 	}
 	vfs_root_put(ns->root);
+	user_ns_put(ns->owner);
 	kfree(ns);
 }
 
@@ -2729,6 +2755,8 @@ static vfs_mount_t *mount_alloc(const char *path, const char *fstype, void *data
 	mnt->gone       = 0;
 	mnt->mnt_id     = __atomic_add_fetch(&mnt_id_next, 1, __ATOMIC_SEQ_CST);
 	mnt->under_id   = 0;
+	mnt->prop_group = mnt->prop_master = 0;
+	mnt->unbindable = 0;
 	/* a disk's filesystem goes by the disk's number, as on Linux (st_dev 8:3),
 	 * which lsblk and findmnt match the mount table against; a second mount
 	 * of it shares it, the filesystem's fill may say so too (ext2) */
@@ -2758,8 +2786,7 @@ static vfs_dentry_t *resolve_ctx_keep(const char *path, uint32_t *ctx, int keep)
 	if (!ms) return NULL;
 	ms->n = 0;
 	vfs_dentry_t *d = resolve_walk_ms(path, NULL, NULL, ms, keep);
-	for (int i = d ? ms->n - 1 : -1; i >= 0; i--)
-		if (ms->mnt[i].ctx) { *ctx = ms->mnt[i].id; break; }
+	if (d) *ctx = walk_view(ms);
 	kfree(ms);
 	if (keep && vfs_dentry_is_volatile(d)) d = NULL;   /* nothing to keep it in (a bare fd link) */
 	return d;
@@ -2818,6 +2845,7 @@ int vfs_mount_src(const char *path, const char *fstype, void *data, unsigned lon
 	}
 	mnt->next   = mns->mounts;
 	mns->mounts = mnt;
+	mnt_prop_attach(mns, mnt);
 	spin_unlock_irq(&vfs_lock, f);
 	return 0;
 }
@@ -2927,6 +2955,7 @@ int vfs_bind(mnt_namespace_t *ns, vfs_dentry_t *mp, vfs_dentry_t *dir, const cha
 	if (mp && ns == current_mnt_ns() && path[0] == '/') resolve_ctx(path, &m->under_id);
 	mount_hold_tree(m, dir);
 	uint64_t f = spin_lock_irq(&vfs_lock);
+	mnt_prop_bind_from(m, mnt_prop_holder(current_mnt_ns(), dir, 0, m));
 	if (mp) {
 		m->mountpoint = mp;
 		m->orig_inode = mp->inode;
@@ -2935,6 +2964,7 @@ int vfs_bind(mnt_namespace_t *ns, vfs_dentry_t *mp, vfs_dentry_t *dir, const cha
 	}
 	m->next = ns->mounts;
 	ns->mounts = m;
+	mnt_prop_attach(ns, m);
 	spin_unlock_irq(&vfs_lock, f);
 	return 0;
 }
@@ -2964,6 +2994,9 @@ int vfs_move_mount(const char *src, const char *target)
 	 * "/" (systemd's mount_move_root up to v253) is no loop */
 	if (!bad && strncmp(target, old, ol) == 0 && (target[ol] == '\0' || target[ol] == '/' || (ol == 1 && old[0] == '/')))
 		bad = -ELOOP;
+	/* one under a shared parent stays: its peers' copies could not follow (Linux do_move_mount) */
+	vfs_mount_t *was_under = m ? mnt_prop_holder(ns, m->mountpoint, m->under_id, m) : NULL;
+	if (!bad && was_under && was_under->prop_group) bad = -EINVAL;
 	if (bad) { spin_unlock_irq(&vfs_lock, f); return bad; }
 	for (vfs_mount_t *n = ns->mounts; n; n = n->next) {   /* the mounts below go with it */
 		if (n == m || strncmp(n->mnt_path, old, ol) != 0 || n->mnt_path[ol] != '/') continue;
@@ -2986,6 +3019,7 @@ int vfs_move_mount(const char *src, const char *target)
 		m->next = ns->mounts;
 		ns->mounts = m;
 	}
+	mnt_prop_attach(ns, m);
 	spin_unlock_irq(&vfs_lock, f);
 	fs_move_cwds(fs_root_of(task_current()), ns, old, target);   /* the cwds inside go with it */
 	vfs_mounts_changed_in(ns);
@@ -3052,6 +3086,9 @@ vfs_mount_t *vfs_mount_clone_detached_at(vfs_dentry_t *d, unsigned long flags)
 	bind_type_from(m, d);
 	m->flags = flags;
 	mount_hold_tree(m, d);
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	mnt_prop_bind_from(m, mnt_prop_holder(current_mnt_ns(), d, 0, m));
+	spin_unlock_irq(&vfs_lock, f);
 	detached_link(m);
 	return m;
 }
@@ -3139,6 +3176,7 @@ static int vfs_mount_attach_at(vfs_mount_t *m, vfs_dentry_t *mp, uint32_t ctx, c
 	m->path_root = my_root();
 	m->next = ns->mounts;
 	ns->mounts = m;
+	mnt_prop_attach(ns, m);
 	spin_unlock_irq(&vfs_lock, f);
 	vfs_mounts_changed_in(ns);
 	return 0;
@@ -3197,6 +3235,33 @@ int vfs_mount_set_flags_below(vfs_mount_t *m, unsigned long set, unsigned long c
 	return 0;
 }
 
+/* The mount pivot_root makes "/": when it is a bind of a tree (systemd binds
+ * "/" at a staging place, builds the service's mounts through it, then
+ * pivot_root(".", ".")), the mounts made through it (under_id) must stay seen
+ * from the new root, whose dentry may be the boot root's own: it becomes the
+ * namespace's root view (walk_root_binds). With put_old the new root itself
+ * the old root lies on top of the new one, as Linux stacks it: first in the
+ * table, so umount(".") takes it and leaves the new root. Caller holds
+ * vfs_lock. */
+static void pivot_view(mnt_namespace_t *ns, const void *old_root, const void *new_root,
+                       const char *knew, int stacked)
+{
+	vfs_mount_t *r = mount_rooted_on(knew, (vfs_dentry_t *)new_root);
+	ns->root_view = r && r->pin_root && r->mountpoint && r->root != r->mountpoint ? r->mnt_id : 0;
+	if (!stacked || !r) return;
+	vfs_mount_t **pp = &ns->mounts;
+	while (*pp) {
+		vfs_mount_t *m = *pp;
+		if (m != r && m->root == old_root && pp != &ns->mounts) {
+			*pp = m->next;
+			m->next = ns->mounts;
+			ns->mounts = m;
+			continue;
+		}
+		pp = &m->next;
+	}
+}
+
 /* Linux pivot_root: the new root's mount becomes "/" and the old root's tree
  * goes to put_old. The mounts whose paths were written from old_root follow:
  * those at or below knew lose that prefix, the rest gain put_old's place under
@@ -3209,8 +3274,10 @@ void vfs_pivot_paths(const void *old_root, const void *new_root, const char *kne
 	if (nl == 1) nl = 0;                    /* knew "/": nothing to strip */
 	const char *q = kold + nl;              /* put_old as the new root names it */
 	size_t ql = strlen(q);
+	mnt_namespace_t *ns = current_mnt_ns();
 	uint64_t f = spin_lock_irq(&vfs_lock);
-	for (vfs_mount_t *m = current_mnt_ns()->mounts; m; m = m->next) {
+	pivot_view(ns, old_root, new_root, knew, !ql);
+	for (vfs_mount_t *m = ns->mounts; m; m = m->next) {
 		if (m->path_root != old_root || m->mnt_path[0] != '/') continue;
 		char *p = m->mnt_path;
 		size_t pl = strlen(p);
@@ -3255,6 +3322,8 @@ mnt_namespace_t *mnt_ns_rooted(vfs_dentry_t *root, unsigned long flags)
 	ns->mounts   = m;
 	ns->event    = 0;
 	ns->root     = vfs_root_get(root) ? root : NULL;
+	ns->owner    = NULL;
+	ns->root_view = 0;
 	uint64_t f = spin_lock_irq(&vfs_lock);
 	mnt_ns_link(ns);
 	spin_unlock_irq(&vfs_lock, f);
@@ -3472,6 +3541,20 @@ static void mt_put_opts(mtab_out_t *o, unsigned long fl)
 	if (fl & MS_NODIRATIME) mt_put(o, ",nodiratime");
 }
 
+/* mountinfo's optional fields: the peer group, the master, the nearest group
+ * up the masters that this namespace has (when not the master itself), and
+ * unbindable */
+static void mt_put_prop(mtab_out_t *o, mnt_namespace_t *ns, const vfs_mount_t *m)
+{
+	if (m->prop_group) { mt_put(o, " shared:"); mt_put_u(o, m->prop_group); }
+	if (m->prop_master) {
+		mt_put(o, " master:"); mt_put_u(o, m->prop_master);
+		uint32_t dom = mnt_prop_dominating(ns, m);
+		if (dom && dom != m->prop_master) { mt_put(o, " propagate_from:"); mt_put_u(o, dom); }
+	}
+	if (m->unbindable) mt_put(o, " unbindable");
+}
+
 /* Where m appears to this task, in path (256); 0: not shown here. Caller
  * holds vfs_lock. */
 static int mount_shown_at(vfs_mount_t *m, char *path)
@@ -3538,6 +3621,7 @@ static size_t vfs_proc_mtab(char *buf, size_t sz, int info)
 			mt_put_u(&o, sdev_minor(m->sdev)); mt_put(&o, " / ");
 			mt_put_esc(&o, path); mt_put(&o, " ");
 			mt_put_opts(&o, m->flags);
+			mt_put_prop(&o, mns, m);
 			mt_put(&o, " - "); mt_put(&o, fs); mt_put(&o, " ");
 			mt_put_esc(&o, src);
 			mt_put(&o, m->flags & MS_RDONLY ? " ro\n" : " rw\n");
@@ -3898,6 +3982,7 @@ static int umount_one(const char *path, int detach, int expire)
 		return -EAGAIN;
 	}
 
+	vfs_mount_t *parent = mnt->mountpoint ? mnt_prop_holder(mns, mnt->mountpoint, mnt->under_id, mnt) : NULL;
 	if (prev) prev->next = mnt->next;
 	else      mns->mounts = mnt->next;
 	void (*kill_sb)(void *) = mnt->kill_sb;
@@ -3906,11 +3991,65 @@ static int umount_one(const char *path, int detach, int expire)
 	if (mnt->pin_root) root->pins--;       /* the bind's hold on its tree */
 	/* after pivot_root the boot root leaves the table but stays the walk's default */
 	if (root == root_dentry) kill_sb = NULL;
+	/* its copies in the parent's peers and slaves go too */
+	vfs_mount_t *gone[16];
+	int ngone = mnt_prop_umount(mns, mnt, parent, detach, gone, 16);
+	mnt_prop_leave(mnt);
+	for (int i = 0; i < ngone; i++) mnt_prop_leave(gone[i]);
 	spin_unlock_irq(&vfs_lock, f);
 
 	if (kill_sb) kill_sb(priv);
 	mount_free(mnt);
+	for (int i = 0; i < ngone; i++) {
+		if (gone[i]->get_sb && gone[i]->kill_sb) gone[i]->kill_sb(gone[i]->priv);   /* the copy's count */
+		mount_free(gone[i]);
+	}
+	if (ngone) poll_notify();
 	return 0;
+}
+
+vfs_mount_t *vfs_mount_copy_locked(const vfs_mount_t *m)
+{
+	vfs_mount_t *nm = kmalloc(sizeof(*nm));
+	if (!nm) return NULL;
+	*nm = *m;
+	nm->fstype = nm->fstype_name;
+	if (nm->get_sb) nm->get_sb(nm->priv);
+	if (nm->bdev) block_get(nm->bdev);
+	if (nm->mountpoint) nm->mountpoint->pins++;
+	if (nm->pin_root) nm->root->pins++;
+	nm->mnt_id = __atomic_add_fetch(&mnt_id_next, 1, __ATOMIC_SEQ_CST);
+	nm->files = nm->writers = 0;
+	nm->gone = nm->detached = nm->expire_mark = 0;
+	nm->next = NULL;
+	return nm;
+}
+
+/* The mount of the caller's namespace path is the root of (mount_rooted_on),
+ * its propagation set as mount(2) asks */
+int vfs_mount_set_propagation(const char *path, unsigned long type, int rec)
+{
+	vfs_dentry_t *top = vfs_dentry_resolve(path);
+	if (!top || !top->inode || vfs_dentry_is_volatile(top)) return -ENOENT;
+	mnt_namespace_t *ns = current_mnt_ns();
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	vfs_mount_t *m = mount_rooted_on(path, top);
+	if (m) mnt_prop_change_tree(ns, m, type, rec);
+	spin_unlock_irq(&vfs_lock, f);
+	if (!m) return -EINVAL;   /* not a mount's root (Linux do_change_type) */
+	vfs_mounts_changed_in(ns);
+	return 0;
+}
+
+int vfs_mount_unbindable_at(const char *path)
+{
+	vfs_dentry_t *d = vfs_dentry_resolve(path);
+	if (!d || vfs_dentry_is_volatile(d)) return 0;
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	vfs_mount_t *m = mnt_prop_holder(current_mnt_ns(), d, 0, NULL);
+	int r = m && m->unbindable;
+	spin_unlock_irq(&vfs_lock, f);
+	return r;
 }
 
 int vfs_umount(const char *path, int detach) { return umount_one(path, detach, 0); }
@@ -4679,7 +4818,7 @@ static int open_install(fd_table_t *fds, vfs_dentry_t *d, vfs_inode_t *inode, in
 	f->refcount = 0; /* incremented by fd_alloc */
 	f->bdev     = d ? dentry_bdev_get(d) : NULL;
 	f->sdev     = d ? dentry_sdev(d) : 0;
-	f->mnt      = d ? dentry_mount_hold(d) : NULL;
+	f->mnt      = d ? dentry_mount_hold(d, walk_view(msp)) : NULL;
 	mount_writer_take(f);
 	if (tmpfile) file_set_tmpfile_path(f, path, inode->ino);
 	else file_set_path(f, path, rp);

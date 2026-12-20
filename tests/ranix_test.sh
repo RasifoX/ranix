@@ -700,6 +700,7 @@ check "c-ipforward" "OK"               "$(timeout 20 /bin/test_ipforward 2>&1 | 
 check "c-martian" "OK"                 "$(timeout 20 /bin/test_martian 2>&1 | tail -1)"
 check "c-capambient"   "OK"            "$(timeout 20 /bin/test_capambient 2>&1 | tail -1)"
 check "c-mountprop"    "OK"            "$(timeout 20 /bin/test_mountprop 2>&1 | tail -1)"
+check "c-mntpeers"     "OK"            "$(timeout 30 /bin/test_mntpeers 2>&1 | tail -1)"
 check "c-inotifylimits" "OK"           "$(timeout 30 /bin/test_inotifylimits 2>&1 | tail -1)"
 check "c-rusagethreads" "OK"           "$(timeout 20 /bin/test_rusage_threads 2>&1 | tail -1)"
 check "c-rusage"       "OK"            "$(timeout 20 /bin/test_rusage 2>&1 | tail -1)"

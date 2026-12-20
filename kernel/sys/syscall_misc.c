@@ -1167,16 +1167,13 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 
 	/* mount --make-{private,slave,unbindable,shared}[r]: source and fstype
 	 * are ignored and may be NULL (unshare -m, systemd, container runtimes).
-	 * Ranix keeps no peer groups: every mount namespace is a private copy, so
-	 * a mount never propagates, which is what private/slave/unbindable ask for.
-	 * Shared is accepted as well and behaves as private (no peers to reach). */
+	 * The type of the mount whose root target is (kernel/mnt_prop.c), and
+	 * with MS_REC of the mounts below it: one type at a time, nothing else. */
 	if (flags & MS_PROPAGATION) {
 		unsigned long type = flags & MS_PROPAGATION;
 		if ((type & (type - 1)) || (flags & ~(MS_PROPAGATION | MS_REC | MS_SILENT)))
 			return -EINVAL;
-		vfs_dentry_t *d = vfs_dentry_resolve(ktarget);
-		if (!d || !d->inode || vfs_dentry_is_volatile(d)) return -ENOENT;
-		return 0;
+		return vfs_mount_set_propagation(ktarget, type, (flags & MS_REC) != 0);
 	}
 
 	if (flags & MS_REMOUNT)
@@ -1194,10 +1191,11 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 	 * (MS_REC or not). A file binds onto a file (systemd's ProtectHostname=
 	 * binds /proc/sys/kernel/hostname onto itself, InaccessiblePaths= an empty
 	 * node over a file); a directory onto a file or the reverse is ENOTDIR,
-	 * as Linux's graft_tree. */
+	 * as Linux's graft_tree. A tree on an unbindable mount is EINVAL. */
 	if (flags & 0x1000 /* MS_BIND */) {
 		int sr = resolve_path(ksrc, AT_FDCWD, source);
 		if (sr) return sr;
+		if (vfs_mount_unbindable_at(ksrc)) return -EINVAL;
 		/* kept: a cgroupfs or /proc/PID name gets a dentry the mount can hold */
 		vfs_dentry_t *src = vfs_dentry_resolve_kept(ksrc);
 		vfs_dentry_t *mp = src ? vfs_dentry_resolve_kept(ktarget) : NULL;

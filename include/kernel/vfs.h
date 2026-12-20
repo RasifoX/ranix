@@ -534,6 +534,12 @@ typedef struct vfs_mount {
                                        * that name it keep it, the last one takes the filesystem
                                        * with it unless move_mount attached it meanwhile */
     int                expire_mark;   /* MNT_EXPIRE seen once (Linux mnt_expiry_mark) */
+    /* propagation (kernel/mnt_prop.c): the peer group it is in (0: not shared),
+     * the one it receives mount events from (0: not a slave), and whether a
+     * bind of it is refused. Under vfs_lock. */
+    uint32_t           prop_group;
+    uint32_t           prop_master;
+    int                unbindable;
     struct vfs_mount  *next;
 } vfs_mount_t;
 
@@ -620,6 +626,8 @@ typedef struct mnt_namespace {
     struct mnt_namespace *ns_next;   /* every table, from init_mnt_ns (vfs_lock) */
     struct vfs_dentry *root;   /* its "/" as pivot_root last made it (held, vfs_root_get);
                                 * NULL: the boot root. setns() moves a joiner there */
+    struct user_namespace *owner;   /* the user namespace it was made for (held); NULL: the first */
+    uint32_t root_view;   /* the bind of a tree pivot_root made "/" (its mnt_id), 0: none */
 } mnt_namespace_t;
 
 extern mnt_namespace_t init_mnt_ns;
@@ -627,7 +635,11 @@ int vfs_mount_paths_of(const char *fstype, char *out, int cap);
 mnt_namespace_t *current_mnt_ns(void);
 mnt_namespace_t *mnt_ns_get(mnt_namespace_t *ns);
 void             mnt_ns_put(mnt_namespace_t *ns);
-mnt_namespace_t *mnt_ns_clone(mnt_namespace_t *old);
+/* A copy of old's table for a task in user namespace owner. Shared mounts stay
+ * peers of the originals; a copy for another user namespace than old's
+ * receives from them instead (slave), as Linux's CL_SHARED_TO_SLAVE. */
+struct user_namespace;
+mnt_namespace_t *mnt_ns_clone(mnt_namespace_t *old, struct user_namespace *owner);
 mnt_namespace_t *mnt_ns_rooted(vfs_dentry_t *root, unsigned long flags);
 vfs_dentry_t    *mnt_ns_root_get(mnt_namespace_t *ns);   /* held for a task's root (vfs_root_put); NULL: the boot root */
 void             mnt_ns_set_root(mnt_namespace_t *ns, vfs_dentry_t *root);   /* pivot_root */
@@ -656,6 +668,11 @@ void             vfs_pivot_paths(const void *old_root, const void *new_root,
 int              vfs_bind(mnt_namespace_t *ns, vfs_dentry_t *mp, vfs_dentry_t *dir,
                           const char *path, unsigned long flags);
 vfs_dentry_t    *vfs_follow_in(mnt_namespace_t *ns, vfs_dentry_t *d);
+/* mount(2) MS_SHARED, MS_SLAVE, MS_PRIVATE or MS_UNBINDABLE (type) on the
+ * mount whose root path is, with rec the mounts below it too: -EINVAL when
+ * path is no mount's root */
+int        vfs_mount_set_propagation(const char *path, unsigned long type, int rec);
+int        vfs_mount_unbindable_at(const char *path);   /* 1: the mount holding path refuses binds */
 int        vfs_umount(const char *path, int detach);   /* detach: MNT_DETACH, users keep what they hold */
 int        vfs_umount_expire(const char *path);        /* MNT_EXPIRE: -EAGAIN on the first call, then as vfs_umount */
 int        vfs_mounted_here(const char *path, void *bdev);   /* 1: bdev is already mounted at path */
