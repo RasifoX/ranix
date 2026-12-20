@@ -1778,6 +1778,8 @@ check "c-ptyreopen" "OK" "$(timeout 8 /bin/test_ptyreopen 2>/dev/null | tail -1)
 check "c-ptyhuprace"  "OK" "$(timeout 15 /bin/test_ptyhuprace 2>/dev/null | tail -1)"
 check "c-ptyeio"      "OK" "$(timeout 8 /bin/test_ptyeio 2>/dev/null | tail -1)"
 check "c-ipv4conf"    "OK" "$(timeout 30 /bin/test_ipv4conf 2>&1 | tail -1)"
+# /proc/sys/net/ipv6/conf as NetworkManager uses it: hop_limit, disable_ipv6, accept_ra act; the kernel link-local can be deleted
+check "c-ip6conf"     "OK" "$(timeout 60 /bin/test_ip6conf 2>&1 | tail -1)"
 check "c-clonevmns"   "OK" "$(timeout 30 /bin/test_clonevmns 2>&1 | tail -1)"
 check "c-blkqueue"    "OK" "$(timeout 30 /bin/test_blkqueue 2>&1 | tail -1)"
 check "c-ptymany"     "OK" "$(timeout 30 /bin/test_ptymany 2>&1 | tail -1)"

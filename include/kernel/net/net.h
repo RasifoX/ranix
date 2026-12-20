@@ -105,13 +105,25 @@ typedef struct {
     uint64_t    cstamp;        /* kernel_ticks it was added at */
 } netaddr6_t;
 
+/* net.ipv6.conf.NAME: the IPv6 settings of one device, and the namespace's
+ * all and default sets, as Linux's addrconf sysctls. Only those Ranix acts on
+ * (procfs.c says what each does and which values it takes). */
+typedef struct {
+    int accept_ra;      /* 0: Router Advertisements teach nothing (SLAAC, router), no RS */
+    int disable_ipv6;   /* not 0: no IPv6 address, nothing sent or taken in */
+    int hop_limit;      /* hop limit of the unicast packets sent, 1..255 */
+    int use_tempaddr;   /* 0 or below: no temporary addresses, the only way here */
+} ip6_cnf_t;
+#define IP6_CNF_INIT { .accept_ra = 1, .disable_ipv6 = 0, .hop_limit = 64, .use_tempaddr = 0 }
+
 typedef struct netdev {
     char        name[8];
     uint8_t     mac[6];
     uint32_t    ip;     /* host byte order, e.g. 10<<24|0<<16|2<<8|15 */
     uint32_t    gw;
     uint32_t    mask;
-    in6_addr_t  ip6_ll;     /* link-local address (fe80::, EUI-64 from MAC) */
+    in6_addr_t  ip6_ll;     /* link-local address (fe80::, EUI-64 from MAC); :: when
+                             * root deleted it or IPv6 is disabled on the device */
     in6_addr_t  ip6;        /* global/ULA address (SLAAC or static), :: if unset */
     in6_addr_t  ip6_router; /* default router (from a Router Advertisement) */
     int         ip6_has_router;
@@ -159,6 +171,7 @@ typedef struct netdev {
     uint16_t    mtu;                  /* SIOCSIFMTU; 0 = the default, 1500 */
     uint8_t     addr_gen_mode;        /* IPv6 IFLA_INET6_ADDR_GEN_MODE, as set over rtnetlink (0 eui64) */
     int         conf_tag;             /* net.ipv4.conf.NAME.tag: a label, as Linux's (no effect) */
+    ip6_cnf_t   ip6_cnf;              /* net.ipv6.conf.NAME */
 } netdev_t;
 
 /* the device's IPv4 MTU: 1280..1500 (no device here carries more) */
@@ -189,6 +202,8 @@ typedef struct net_namespace {
     int           ip_forward;         /* net.ipv4.ip_forward: route packets not for this machine */
     int           conf_all_tag;       /* net.ipv4.conf.all.tag */
     int           conf_default_tag;   /* net.ipv4.conf.default.tag: a new device's */
+    ip6_cnf_t     ip6_cnf_all;        /* net.ipv6.conf.all */
+    ip6_cnf_t     ip6_cnf_default;    /* net.ipv6.conf.default: a new device's */
 } net_namespace_t;
 
 extern net_namespace_t init_net_ns;
@@ -241,6 +256,11 @@ void netdev_loop(netdev_t *dev, skb_t *skb);       /* a frame to our own address
  * took the device down (Linux flushes them then too). */
 void ipv6_autoconf_forget(netdev_t *dev, const char *why);
 void ipv6_autoconf_expire(netdev_t *dev);          /* drop what outlived its lifetime */
+/* net.ipv6.conf.NAME.disable_ipv6 set to disable: when IPv6 goes off, every
+ * IPv6 address of the device goes with it; when it comes back on, so does its
+ * link-local (unless its address generation mode is none) and the routers on
+ * the link are asked again */
+void ipv6_dev_set_disabled(netdev_t *dev, int disable);
 void netdev_rx_drop(netdev_t *dev);              /* driver discarded a frame */
 void netdev_count_tx(netdev_t *dev, uint32_t len);
 /* Every frame leaves through here, not dev->tx: this is what counts it. */

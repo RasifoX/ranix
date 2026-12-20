@@ -124,7 +124,8 @@ static int lo_tx(netdev_t *dev, skb_t *skb);   /* defined below */
 
 unix_bind_t init_unix_reg[UNIX_REG_FIRST];   /* init_net_ns's first table, never freed */
 net_namespace_t init_net_ns = { .refcount = 1, .inum = 0xEFFFFFF9UL,   /* NET_NS_INIT_INO (Linux 6.18) */
-                                .unix_reg = init_unix_reg, .unix_reg_cap = UNIX_REG_FIRST };
+                                .unix_reg = init_unix_reg, .unix_reg_cap = UNIX_REG_FIRST,
+                                .ip6_cnf_all = IP6_CNF_INIT, .ip6_cnf_default = IP6_CNF_INIT };
 static spinlock_t netns_lock = SPINLOCK_INIT;
 
 net_namespace_t *current_net_ns(void)
@@ -215,6 +216,8 @@ net_namespace_t *net_ns_create(void)
     ns->conf_all_tag     = init_net_ns.conf_all_tag;
     ns->conf_default_tag = init_net_ns.conf_default_tag;
     ns->lo.conf_tag      = ns->conf_default_tag;
+    ns->ip6_cnf_all      = init_net_ns.ip6_cnf_all;   /* and IPv6's, the same way */
+    ns->ip6_cnf_default  = init_net_ns.ip6_cnf_default;
     memcpy(ns->lo.name, "lo", 3);
     ns->lo.ip      = 0x7f000001;       /* 127.0.0.1, isolated to this ns */
     ns->lo.mask    = 0xff000000;
@@ -244,6 +247,12 @@ void net_register(netdev_t *dev)
     }
     if (!dev->net_ns) dev->net_ns = current_net_ns();
     if (dev != &dev->net_ns->lo) dev->conf_tag = dev->net_ns->conf_default_tag;   /* a new device: its namespace's default */
+    dev->ip6_cnf = dev->net_ns->ip6_cnf_default;
+    if (dev == &dev->net_ns->lo) dev->ip6_cnf.use_tempaddr = -1;   /* as Linux's loopback */
+    if (dev->ip6_cnf.disable_ipv6) {       /* born with IPv6 off: no address of it */
+        memset(&dev->ip6_ll, 0, sizeof(dev->ip6_ll));
+        if (dev == &dev->net_ns->lo) memset(&dev->ip6, 0, sizeof(dev->ip6));
+    }
     devs[ndevs++] = dev;
     spin_unlock_irq(&devs_lock, df);
     route4_sync_dev(dev);   /* a driver's static address is routed at once */
@@ -605,6 +614,24 @@ void ipv6_autoconf_expire(netdev_t *d)
         d->ip6_router_until = 0;
         kprintf(KERN_INFO "net: %s ipv6 default router lifetime ended\n", d->name);
     }
+}
+
+void ipv6_dev_set_disabled(netdev_t *d, int disable)
+{
+    int lo = d == &d->net_ns->lo;
+    if (!disable == !d->ip6_cnf.disable_ipv6) { d->ip6_cnf.disable_ipv6 = disable; return; }
+    d->ip6_cnf.disable_ipv6 = disable;
+    if (disable) {
+        ipv6_conf_free(d);                        /* root's addresses */
+        ipv6_autoconf_forget(d, "ipv6 disabled"); /* SLAAC's, the default router */
+        memset(&d->ip6_ll, 0, sizeof(d->ip6_ll));
+        if (lo) memset(&d->ip6, 0, sizeof(d->ip6));   /* ::1 */
+        return;
+    }
+    if (lo) { d->ip6 = in6addr_loopback; return; }
+    if (d->addr_gen_mode != 1)                    /* IN6_ADDR_GEN_MODE_NONE: root makes its own */
+        ipv6_linklocal_from_mac(d->mac, &d->ip6_ll);
+    if (netdev_usable(d)) ndp_send_rs(d);
 }
 
 int net_set_admin_up(netdev_t *d, int up)

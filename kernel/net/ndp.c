@@ -139,6 +139,17 @@ static void ndp_send_na(netdev_t *dev, const in6_addr_t *target, const in6_addr_
 
 void ndp_send_rs(netdev_t *dev)
 {
+    /* As Linux: no solicitation from a device that takes no advertisement,
+     * and none before it has a link-local address to send it from (Linux
+     * sends it when one is ready). A network manager that makes its own
+     * link-local turns the kernel's off and asks the routers itself: the
+     * kernel asking first would hand it an address it never wanted. */
+    if (!dev->ip6_cnf.accept_ra || dev->ip6_cnf.disable_ipv6) return;
+    in6_addr_t all_routers;
+    memset(&all_routers, 0, sizeof(all_routers));
+    all_routers.s6[0] = 0xff; all_routers.s6[1] = 0x02; all_routers.s6[15] = 0x02;
+    in6_addr_t src = ipv6_src_for(dev, &all_routers);
+    if (!in6_is_ll(&src)) return;
     skb_t *skb = skb_alloc();
     if (!skb) return;
     uint8_t *m = skb->data;
@@ -148,10 +159,6 @@ void ndp_send_rs(netdev_t *dev)
     memcpy(m + 10, dev->mac, 6);
     skb->len = 16;
 
-    in6_addr_t all_routers;
-    memset(&all_routers, 0, sizeof(all_routers));
-    all_routers.s6[0] = 0xff; all_routers.s6[1] = 0x02; all_routers.s6[15] = 0x02;
-    in6_addr_t src = ipv6_src_for(dev, &all_routers);
     icmp6_hdr_t *h = (icmp6_hdr_t *)m;
     h->checksum = 0;
     h->checksum = ipv6_pseudo_cksum(&src, &all_routers, IP6_NH_ICMPV6, m, skb->len);
@@ -207,6 +214,10 @@ void ndp_rx_ra(netdev_t *dev, ipv6_hdr_t *ip6, const void *msg, uint16_t len)
 {
     if (len < 16) return;
     if (dev == &dev->net_ns->lo) return;   /* loopback takes no autoconfiguration (Linux) */
+    /* accept_ra 0: root (or its network manager, which reads them itself on a
+     * raw socket) says the kernel learns nothing from them, as Linux. There is
+     * no IPv6 forwarding here, so 1 and 2 mean the same: take them. */
+    if (!dev->ip6_cnf.accept_ra || dev->ip6_cnf.disable_ipv6) return;
     const uint8_t *m = msg;
     uint16_t router_lifetime = ((uint16_t)m[6] << 8) | m[7];
 
@@ -226,7 +237,8 @@ void ndp_rx_ra(netdev_t *dev, ipv6_hdr_t *ip6, const void *msg, uint16_t len)
         const uint8_t *p = pfx + 14;
         if (pfx[0] != 64 || !(pfx[1] & 0x40) || pref > valid) continue;
         if (p[0] == 0xff || (p[0] == 0xfe && (p[1] & 0xc0) == 0x80)) continue;
-        in6_addr_t ll = dev->ip6_ll;        /* already EUI-64 from the MAC */
+        in6_addr_t ll;                      /* the EUI-64 from the MAC, as Linux even */
+        ipv6_linklocal_from_mac(dev->mac, &ll);   /* when the link-local is gone */
         in6_addr_t g;
         memcpy(g.s6, p, 8);                 /* high 64 bits: the prefix */
         memcpy(g.s6 + 8, ll.s6 + 8, 8);     /* low 64 bits: our EUI-64 */

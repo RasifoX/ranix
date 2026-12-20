@@ -209,6 +209,7 @@ int ipv6_addr_add(netdev_t *dev, const in6_addr_t *a, uint8_t plen, uint32_t fla
 {
     if (plen > 128 || in6_is_unspec(a) || in6_is_mcast(a)) return -EINVAL;
     if (!valid || pref > valid) return -EINVAL;
+    if (dev->ip6_cnf.disable_ipv6) return -EACCES;   /* as Linux's ipv6_add_addr */
     flags &= IN6_IFA_F_NODAD | IN6_IFA_F_OPTIMISTIC | IN6_IFA_F_HOMEADDRESS |
              IN6_IFA_F_MANAGETEMPADDR | IN6_IFA_F_NOPREFIXROUTE | IN6_IFA_F_MCAUTOJOIN;
     if (in6_eq(a, &dev->ip6_ll) || in6_eq(a, &dev->ip6)) return replace ? 0 : -EEXIST;
@@ -237,9 +238,11 @@ int ipv6_addr_add(netdev_t *dev, const in6_addr_t *a, uint8_t plen, uint32_t fla
 }
 
 /* Linux's inet6_addr_del: the address and its prefix length must both match,
- * else EADDRNOTAVAIL. SLAAC's address may go as well (it comes back with the
- * next Router Advertisement); loopback's ::1 and the link-local are part of
- * the device here and stay. The last of root's takes its table along. */
+ * else EADDRNOTAVAIL. The kernel's own may go as well: SLAAC's comes back with
+ * the next Router Advertisement, the link-local when IPv6 is turned off and on
+ * again on the device (NetworkManager deletes both and makes its own).
+ * Loopback's ::1 stays: the stack reaches it by name, not by the address list.
+ * The last of root's takes its table along. */
 int ipv6_addr_del(netdev_t *dev, const in6_addr_t *a, uint8_t plen)
 {
     uint64_t f = spin_lock_irq(&ip6_conf_lock);
@@ -254,6 +257,11 @@ int ipv6_addr_del(netdev_t *dev, const in6_addr_t *a, uint8_t plen)
         if (plen != 64) return -EADDRNOTAVAIL;
         memset(&dev->ip6, 0, sizeof(dev->ip6));
         dev->ip6_valid_until = 0;
+        return 0;
+    }
+    if (dev != &dev->net_ns->lo && !in6_is_unspec(&dev->ip6_ll) && in6_eq(a, &dev->ip6_ll)) {
+        if (plen != 64) return -EADDRNOTAVAIL;
+        memset(&dev->ip6_ll, 0, sizeof(dev->ip6_ll));
         return 0;
     }
     if (ipv6_addr_owned(dev, a)) return -EOPNOTSUPP;
@@ -278,27 +286,31 @@ void ipv6_addr_expire(netdev_t *dev)
     if (changed && !keep) ipv6_conf_drop(dev, 1);
 }
 
-/* Source address: the destination itself when it is ours, then by scope as
- * before, and root's first usable global when SLAAC gave none (Linux prefers
- * a non-deprecated address of matching scope, RFC 6724). */
+/* Source address: the destination itself when it is ours, else one of the
+ * destination's scope (link-local for link-local and multicast ones, global
+ * for the rest): the kernel's own first, then root's first that is not
+ * deprecated (Linux prefers a non-deprecated address of matching scope, RFC
+ * 6724). With none of that scope, any other address; with none at all, ::.
+ * The kernel's link-local may be gone: a network manager that makes its own
+ * deletes it, and multicast then leaves from root's link-local. */
 in6_addr_t ipv6_src_for(netdev_t *dev, const in6_addr_t *dst)
 {
     if (in6_eq(dst, &in6addr_loopback))      return in6addr_loopback;
     if (ipv6_addr_owned(dev, dst))           return *dst;
-    if (in6_is_ll(dst) || in6_is_mcast(dst)) return dev->ip6_ll;
-    if (!in6_is_unspec(&dev->ip6))           return dev->ip6;   /* SLAAC global */
-    in6_addr_t src = dev->ip6_ll;
+    int ll = in6_is_ll(dst) || in6_is_mcast(dst);
+    const in6_addr_t *own = ll ? &dev->ip6_ll : &dev->ip6;   /* SLAAC global */
+    if (!in6_is_unspec(own)) return *own;
+    in6_addr_t src = ll ? dev->ip6 : dev->ip6_ll, best = in6addr_any;
     uint64_t f = spin_lock_irq(&ip6_conf_lock);
     for (uint32_t i = 0; i < dev->ip6_conf_n; i++) {
         netaddr6_t *c = &dev->ip6_conf[i];
-        if (!in6_is_ll(&c->addr) && !in6_eq(&c->addr, &in6addr_loopback) &&
-            !(c->pref_until && kernel_ticks >= c->pref_until)) {
-            src = c->addr;
-            break;
-        }
+        if (in6_eq(&c->addr, &in6addr_loopback) || (c->pref_until && kernel_ticks >= c->pref_until))
+            continue;
+        if (in6_is_ll(&c->addr) == ll) { best = c->addr; break; }
+        if (in6_is_unspec(&src)) src = c->addr;
     }
     spin_unlock_irq(&ip6_conf_lock, f);
-    return src;
+    return in6_is_unspec(&best) ? src : best;
 }
 
 /* dst on one of our links: SLAAC's /64, or the prefix of an address root
@@ -323,7 +335,7 @@ static int ipv6_on_link(netdev_t *dev, const in6_addr_t *dst)
  * that can never be resolved — this is what lets AF_UNSPEC fall back to IPv4. */
 int ipv6_reachable(netdev_t *dev, const in6_addr_t *dst)
 {
-    if (!dev) return 0;
+    if (!dev || dev->ip6_cnf.disable_ipv6) return 0;
     if (in6_eq(dst, &in6addr_loopback) || in6_is_ll(dst) || in6_is_mcast(dst))
         return 1;
     if (ipv6_addr_owned(dev, dst) || ipv6_on_link(dev, dst)) return 1;
@@ -441,6 +453,7 @@ void ipv6_rx(netdev_t *dev, skb_t *skb)
 
     uint16_t plen = ntohs(ip6->payload_len);
     if (skb->len < (uint16_t)sizeof(ipv6_hdr_t) + plen) { skb_free(skb); return; }
+    if (dev->ip6_cnf.disable_ipv6) { skb_free(skb); return; }   /* as Linux's ipv6_rcv */
     if (!ipv6_for_us(dev, &ip6->dst)) { skb_free(skb); return; }
     /* ::1 only ever comes back from this machine (:: stays: DAD probes use it) */
     if (!skb->looped && (in6_eq(&ip6->src, &in6addr_loopback) || in6_eq(&ip6->dst, &in6addr_loopback)))
@@ -513,6 +526,18 @@ static int ipv6_xmit(netdev_t *dev, skb_t *skb, const in6_addr_t *dst)
 
 static uint32_t ip6_frag_id;
 
+/* the hop limit a packet leaves with: 255 for neighbour discovery, which
+ * neighbours drop with any other (RFC 4861: else this host is unreachable on
+ * the link and every global route dead), the device's hop_limit for unicast
+ * (net.ipv6.conf.NAME.hop_limit, as Linux's ip6_dst_hoplimit), 64 for
+ * multicast as before */
+static uint8_t ipv6_hops(netdev_t *dev, const in6_addr_t *dst, uint8_t next_hdr, const uint8_t *msg)
+{
+    if (next_hdr == IP6_NH_ICMPV6 && msg[0] >= ICMP6_ROUTER_SOL && msg[0] <= ICMP6_NEIGH_ADV)
+        return 255;
+    return in6_is_mcast(dst) ? 64 : (uint8_t)dev->ip6_cnf.hop_limit;
+}
+
 /* split a payload too large for the MTU into Fragment-header'd IPv6 packets */
 static int ipv6_tx_frag(netdev_t *dev, const uint8_t *payload, uint32_t plen,
                         const in6_addr_t *dst, uint8_t next_hdr)
@@ -539,7 +564,7 @@ static int ipv6_tx_frag(netdev_t *dev, const uint8_t *payload, uint32_t plen,
         ip6->ver_tc_fl[0] = 0x60;
         ip6->payload_len  = htons(plen16);
         ip6->next_hdr     = IP6_NH_FRAGMENT;
-        ip6->hop_limit    = 64;
+        ip6->hop_limit    = ipv6_hops(dev, dst, next_hdr, payload);
         ip6->src = src;
         ip6->dst = *dst;
         int r = ipv6_xmit(dev, skb, dst);
@@ -550,6 +575,8 @@ static int ipv6_tx_frag(netdev_t *dev, const uint8_t *payload, uint32_t plen,
 
 int ipv6_tx(netdev_t *dev, skb_t *skb, const in6_addr_t *dst, uint8_t next_hdr)
 {
+    /* IPv6 off on the device: nothing leaves, as Linux's ip6_output */
+    if (dev->ip6_cnf.disable_ipv6) { skb_free(skb); return -1; }
     in6_addr_t src = ipv6_src_for(dev, dst);
     if (nf_out_v6(dev, &src, dst, next_hdr, skb->data, skb->len) == NF_DROP)
     { skb_free(skb); return -1; }
@@ -561,16 +588,13 @@ int ipv6_tx(netdev_t *dev, skb_t *skb, const in6_addr_t *dst, uint8_t next_hdr)
     }
 
     uint16_t plen = skb->len;
-    /* RFC 4861: neighbours drop discovery messages with any other hop limit, which
-     * leaves this host unreachable on the link and every global route dead. */
-    int nd = next_hdr == IP6_NH_ICMPV6 && skb->data[0] >= ICMP6_ROUTER_SOL &&
-             skb->data[0] <= ICMP6_NEIGH_ADV;
+    uint8_t hops = ipv6_hops(dev, dst, next_hdr, skb->data);
     ipv6_hdr_t *ip6 = (ipv6_hdr_t *)skb_push(skb, sizeof(ipv6_hdr_t));
     memset(ip6, 0, sizeof(*ip6));
     ip6->ver_tc_fl[0] = 0x60;          /* version 6, traffic class/flow 0 */
     ip6->payload_len  = htons(plen);
     ip6->next_hdr     = next_hdr;
-    ip6->hop_limit    = nd ? 255 : 64;
+    ip6->hop_limit    = hops;
     ip6->src = ipv6_src_for(dev, dst);
     ip6->dst = *dst;
 

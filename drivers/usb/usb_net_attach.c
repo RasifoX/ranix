@@ -151,7 +151,9 @@ static int usbnet_attach(usb_dev_t *d, const un_desc_t *u, uint8_t cfgval)
 		n->lock = (spinlock_t)SPINLOCK_INIT;
 	}
 	memcpy(n->nd.mac, mac, 6);
-	if (n->registered) ipv6_linklocal_from_mac(mac, &n->nd.ip6_ll);   /* a new adapter, a new address */
+	/* a new adapter, a new address (none while IPv6 is off or root makes its own) */
+	if (n->registered && !n->nd.ip6_cnf.disable_ipv6 && n->nd.addr_gen_mode != 1)
+		ipv6_linklocal_from_mac(mac, &n->nd.ip6_ll);
 	n->desc = *u;
 	uint64_t f = spin_lock_irq(&n->lock);
 	n->tx_fill = n->tx_queued = n->tx_done = 0;

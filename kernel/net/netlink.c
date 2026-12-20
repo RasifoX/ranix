@@ -398,11 +398,13 @@ static void nl_dump_addrs(nl_out_t *o, netdev_t *d, int ifindex, int family)
         nl_addr4(o, d, ifindex);
     if (family == AF_INET) return;
     if (lo) {
-        nl_addr6(o, &d->ip6, 128, SCOPE_HOST, ifindex);
+        if (!in6_is_unspec(&d->ip6))   /* gone while IPv6 is off on it */
+            nl_addr6(o, &d->ip6, 128, SCOPE_HOST, ifindex);
     } else {
         if (!in6_is_unspec(&d->ip6))
             nl_addr6(o, &d->ip6, 64, SCOPE_UNIVERSE, ifindex);
-        nl_addr6(o, &d->ip6_ll, 64, SCOPE_LINK, ifindex);
+        if (!in6_is_unspec(&d->ip6_ll))   /* root may have deleted it */
+            nl_addr6(o, &d->ip6_ll, 64, SCOPE_LINK, ifindex);
     }
     netaddr6_t c;
     for (uint32_t i = 0; !o->err && ipv6_conf_get(d, i, &c) == 0; i++)
@@ -470,16 +472,19 @@ static void nl_dump_routes6(nl_out_t *o, netdev_t *d, int ifindex)
         nl_route6(o, c.plen, &net, NULL, ifindex);
     }
     if (dev_is_lo(d)) {
-        nl_route6(o, 128, &d->ip6, NULL, ifindex);
+        if (!in6_is_unspec(&d->ip6)) nl_route6(o, 128, &d->ip6, NULL, ifindex);
         return;
     }
+    if (d->ip6_cnf.disable_ipv6) return;   /* IPv6 off: no route through it, as Linux */
     if (!in6_is_unspec(&d->ip6)) {
         memset(&net, 0, sizeof(net));
         memcpy(&net, &d->ip6, 8);
         nl_route6(o, 64, &net, NULL, ifindex);
     }
+    /* fe80::/64: link-local destinations are reached on the link itself,
+     * whether or not the device still has a link-local address of its own */
     memset(&net, 0, sizeof(net));
-    memcpy(&net, &d->ip6_ll, 8);
+    net.s6[0] = 0xfe; net.s6[1] = 0x80;
     nl_route6(o, 64, &net, NULL, ifindex);
     if (d->ip6_has_router) nl_route6(o, 0, NULL, &d->ip6_router, ifindex);
 }
