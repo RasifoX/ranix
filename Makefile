@@ -1463,6 +1463,7 @@ hostpowertest:
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_sleep.c kernel/lib/sleep_math.c -o $(BUILD_DIR)/host/sleep && $(BUILD_DIR)/host/sleep $(CASPER_DSDT)
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_power.c drivers/platform/casper_bat.c kernel/lib/ps_format.c -o $(BUILD_DIR)/host/power && $(BUILD_DIR)/host/power
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_idlist.c kernel/lib/idlist.c -o $(BUILD_DIR)/host/idlist && $(BUILD_DIR)/host/idlist
+	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_thermal.c drivers/thermal/thermal_policy.c -o $(BUILD_DIR)/host/thermal && $(BUILD_DIR)/host/thermal
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_tcpmss.c -o $(BUILD_DIR)/host/tcpmss && $(BUILD_DIR)/host/tcpmss
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_avl.c kernel/lib/avl.c -o $(BUILD_DIR)/host/avl && $(BUILD_DIR)/host/avl
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_crc32c.c kernel/lib/crc32c.c -o $(BUILD_DIR)/host/crc32c && $(BUILD_DIR)/host/crc32c
