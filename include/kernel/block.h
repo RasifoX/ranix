@@ -24,6 +24,11 @@ typedef struct block_device {
     int (*write)(struct block_device *dev, uint64_t block, const void *buf, uint64_t count);
     int (*drv_write)(struct block_device *dev, uint64_t block, const void *buf, uint64_t count);
     int (*flush)(struct block_device *dev);   /* drain the drive cache; NULL if none */
+    /* After a command timed out: bring the link and the device back (ahci:
+     * COMRESET, as libata EH), so block.c can send it again; NULL: none */
+    int (*recover)(struct block_device *dev);
+    volatile int io_timeout_fail;             /* sysfs io-timeout-fail: commands left to time out on purpose */
+    uint64_t nr_timeouts;                     /* commands that timed out, each try counted */
     volatile int dirty;                       /* writes since the last flush */
 
     void *priv;

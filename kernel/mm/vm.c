@@ -307,7 +307,9 @@ static vma_t *file_vma_at(vm_space_t *vs, uint64_t vaddr)
 
 /* A fresh page holding the file's bytes at off (zeros past its end): a private
  * mapping's own page of a file read through read(). 0 with no memory. */
-static uint64_t file_read_page(vfs_file_t *f, uint64_t off, uint64_t uva)
+/* 0 with *ioerr set: the file's read failed, and the page must not go in as
+ * zeros (a program would run them: SIGBUS instead, as Linux's filemap_fault) */
+static uint64_t file_read_page(vfs_file_t *f, uint64_t off, uint64_t uva, int *ioerr)
 {
 	void *pg = pmm_alloc_colour(PMM_KEY_VA(uva));   /* at the colour of where it is mapped */
 	if (!pg) return 0;
@@ -315,7 +317,11 @@ static uint64_t file_read_page(vfs_file_t *f, uint64_t off, uint64_t uva)
 	memset(va, 0, PAGE_SIZE);
 	vfs_file_t tmp = *f;      /* its own position, as mmap_file_copy reads */
 	tmp.pos = (off_t)off;
-	(void)f->inode->fops->read(&tmp, va, PAGE_SIZE);
+	if (f->inode->fops->read(&tmp, va, PAGE_SIZE) < 0) {
+		pmm_free(pg);
+		*ioerr = 1;
+		return 0;
+	}
 	anon_page_mark((uint64_t)pg);
 	return (uint64_t)pg;
 }
@@ -400,8 +406,10 @@ static int fault_file(vm_space_t *vs, vma_t *v, uint64_t vaddr, int is_write, ui
 	if (own) {
 		if (v->flags & VMA_WRITE) mf |= VM_WRITE;   /* the page is this mapping's alone */
 		if (cgroup_charge_mem(vs, NULL, PAGE_SIZE) == 0) {   /* over memory.max: none */
-			phys = file_read_page(f, off, page);
+			int ioerr = 0;
+			phys = file_read_page(f, off, page, &ioerr);
 			if (!phys) cgroup_uncharge_mem(vs, PAGE_SIZE);
+			if (ioerr) ret = VM_FAULT_SIGBUS;
 		}
 	} else {
 		phys = f->inode->fops->mmap_page(f, (off_t)off, swrite);

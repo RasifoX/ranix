@@ -55,7 +55,7 @@
 int firmware_booted_efi(void);
 
 enum { SF_OSTYPE = 1, SF_OSRELEASE, SF_HOSTNAME, SF_NET_ADDR, SF_NET_MTU, SF_NET_STATE,
-       SF_BLK_SIZE, SF_BLK_STAT, SF_BLK_RO, SF_BLK_RO_DENIED, SF_BLK_ID, SF_BLK_DEV, SF_BLK_UEVENT, SF_BLK_PARTNO, SF_BLK_START, SF_CPU_ONLINE, SF_CPU_POSSIBLE,
+       SF_BLK_SIZE, SF_BLK_STAT, SF_BLK_RO, SF_BLK_RO_DENIED, SF_BLK_ID, SF_BLK_DEV, SF_BLK_UEVENT, SF_BLK_PARTNO, SF_BLK_START, SF_BLK_IOFAIL, SF_CPU_ONLINE, SF_CPU_POSSIBLE,
        SF_CGROUP_CTRL, SF_CGROUP_PROCS, SF_THP_ENABLED,
        SF_PCI_VENDOR, SF_PCI_DEVICE, SF_PCI_CAPS, SF_PCI_CLASS, SF_PCI_REV, SF_PCI_SVENDOR, SF_PCI_SDEVICE,
        SF_PCI_CONFIG, SF_PCI_RESOURCE, SF_PCI_IRQ, SF_PCI_ENABLE, SF_PCI_BOOTVGA, SF_PCI_MODALIAS, SF_PCI_UEVENT,
@@ -458,6 +458,12 @@ static int sysfs_blk_fill(int type, int dev, char *tmp)
 		if (b) { n = put_u64(tmp, b->ro_denied); tmp[n++] = '\n'; }
 		break;
 	}
+	case SF_BLK_IOFAIL:   /* commands left to time out on purpose (block.c) */
+		if (block_device_get(dev)) {
+			int left = block_device_get(dev)->io_timeout_fail;
+			n = put_u64(tmp, (uint64_t)(left > 0 ? left : 0)); tmp[n++] = '\n';
+		}
+		break;   /* io-timeout-fail */
 	case SF_BLK_ID: {
 		block_device_t *b = block_device_get(dev);
 		if (b) n = block_device_ids(b, tmp, 4096);
@@ -548,7 +554,7 @@ static ssize_t sysfs_file_read(vfs_file_t *f, void *buf, size_t len)
 	case SF_OSRELEASE: n = put_str(tmp, ranix_uts_release()); n += put_str(tmp + n, "\n"); break;
 	case SF_HOSTNAME:  n = put_str(tmp, current_uts()->nodename); tmp[n++] = '\n'; break;
 	case SF_BLK_RO: case SF_BLK_RO_DENIED: case SF_BLK_ID: case SF_BLK_SIZE: case SF_BLK_STAT: case SF_BLK_DEV:
-	case SF_BLK_UEVENT: case SF_BLK_PARTNO: case SF_BLK_START:
+	case SF_BLK_UEVENT: case SF_BLK_PARTNO: case SF_BLK_START: case SF_BLK_IOFAIL:
 		n = sysfs_blk_fill(pr->type, pr->dev, tmp);
 		break;
 	case SF_BLKQ0 ... SF_BLKQ0 + SF_BLKQ_N - 1:
@@ -678,10 +684,21 @@ static ssize_t sysfs_file_write(vfs_file_t *f, const void *buf, size_t len)
 	sysfs_priv_t *pr = f->inode->priv;
 	if (pr && (pr->type == SF_BLK_UEVENT || pr->type == SF_NET_UEVENT || pr->type == SF_TTY_UEVENT || pr->type == SF_PCI_UEVENT))
 		return sysfs_uevent_write(pr, buf, len);
-	if (!pr || (pr->type != SF_BACKLIGHT && pr->type != SF_CSTATE && pr->type != SF_NR_HUGEPAGES && pr->type != SF_KEYMAP && pr->type != SF_VOLUME && pr->type != SF_TOUCHPAD && pr->type != SF_ZRAM_DISKSIZE && pr->type != SF_ZRAM_ALGO)) return -EINVAL;
+	if (!pr || (pr->type != SF_BACKLIGHT && pr->type != SF_CSTATE && pr->type != SF_NR_HUGEPAGES && pr->type != SF_KEYMAP && pr->type != SF_VOLUME && pr->type != SF_TOUCHPAD && pr->type != SF_ZRAM_DISKSIZE && pr->type != SF_ZRAM_ALGO && pr->type != SF_BLK_IOFAIL)) return -EINVAL;
 	char kbuf[32];
 	size_t n = len < sizeof(kbuf) ? len : sizeof(kbuf);
 	if (copy_fop_from_user(kbuf, buf, n) != 0) return -EFAULT;
+	if (pr->type == SF_BLK_IOFAIL) {         /* the next N commands time out (block.c), root's */
+		if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
+		block_device_t *b = block_device_get(pr->dev);
+		if (!b) return -ENODEV;
+		long v = 0;
+		size_t j = 0;
+		for (; j < n && kbuf[j] >= '0' && kbuf[j] <= '9' && v < 1000000; j++) v = v * 10 + (kbuf[j] - '0');
+		if (!j) return -EINVAL;
+		__atomic_store_n(&b->io_timeout_fail, (int)v, __ATOMIC_RELAXED);
+		return (ssize_t)len;
+	}   /* io-timeout-fail */
 	if (pr->type == SF_ZRAM_ALGO) {          /* "lz4" or "lzr", while the device is empty */
 		if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
 		int e = zram_algo_set(kbuf, n);
@@ -2017,6 +2034,7 @@ static vfs_inode_t *sysfs_blockdev_lookup(vfs_inode_t *dir, const char *name)
 	block_device_t *self = block_device_get(d);
 	if (strcmp(name, "uevent") == 0 && self) return sysfs_file_rw(SF_BLK_UEVENT, d);
 	if ((strcmp(name, "subsystem") == 0 || strcmp(name, "device") == 0) && self) return blk_dev_link(self, name);
+	if (self && !self->parent && strcmp(name, "io-timeout-fail") == 0) return sysfs_file_rw(SF_BLK_IOFAIL, d);
 	if (self && self->parent && strcmp(name, "partition") == 0) return sysfs_file(SF_BLK_PARTNO, d);
 	if (self && self->parent && strcmp(name, "start") == 0) return sysfs_file(SF_BLK_START, d);
 	if (self && !self->parent) {   /* a disk's partitions */
@@ -2035,7 +2053,7 @@ static vfs_inode_t *sysfs_blockdev_lookup(vfs_inode_t *dir, const char *name)
 }
 /* what a listing shows, Linux's names first; ro_denied and id are Ranix's own */
 static const char *blockdev_files[] = { "size", "stat", "ro", "dev", "uevent", "subsystem", "device", "loop", "queue",
-                                        "partition", "start", "ro_denied", "id" };
+                                        "partition", "start", "ro_denied", "id", "io-timeout-fail" };
 #define BLOCKDEV_NFILES (sizeof(blockdev_files) / sizeof(blockdev_files[0]))
 static int sysfs_blockdev_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
@@ -2049,10 +2067,11 @@ static int sysfs_blockdev_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *
 		if (!strcmp(nm, "loop") && !loop_dir_present(d)) continue;
 		if (!strcmp(nm, "queue") && !(b && !b->parent)) continue;
 		if ((!strcmp(nm, "partition") || !strcmp(nm, "start")) && !(b && b->parent)) continue;
+		if (!strcmp(nm, "io-timeout-fail") && !(b && !b->parent)) continue;
 		out->ino = sys_ino_alloc();
 		out->mode = !strcmp(nm, "loop") || !strcmp(nm, "queue") ? S_IFDIR | 0555
 		          : !strcmp(nm, "subsystem") || !strcmp(nm, "device") ? S_IFLNK | 0777
-		          : !strcmp(nm, "uevent") ? S_IFREG | 0644 : S_IFREG | 0444;
+		          : !strcmp(nm, "uevent") || !strcmp(nm, "io-timeout-fail") ? S_IFREG | 0644 : S_IFREG | 0444;
 		out->next_off = idx + 1;
 		put_str(out->name, nm); out->name[strlen(nm)] = '\0';
 		return 0;

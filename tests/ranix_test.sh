@@ -589,6 +589,7 @@ check "c-acct"            "OK"                 "$(timeout 60 /bin/test_acct /tmp
 check "c-sysprobe"        "OK"                 "$(timeout 120 /bin/test_sysprobe 2>&1 | tail -1)"
 check "c-execonly"        "OK"                 "$(timeout 30 /bin/test_execonly 2>&1 | tail -1)"
 check "c-cfrcheck-ext"     "OK"                 "$(timeout 30 /bin/test_cfrcheck /mnt 2>&1 | tail -1)"
+check "c-ioretry"         "OK"                 "$(timeout 120 /bin/test_ioretry 2>&1 | tail -1)"
 check "c-cfrcheck-shm"     "OK"                 "$(timeout 30 /bin/test_cfrcheck /dev/shm 2>&1 | tail -1)"
 check "c-umountexp"       "OK"                 "$(timeout 30 /bin/test_umountexp 2>&1 | tail -1)"
 check "c-fsuidfork"       "OK"                 "$(timeout 30 /bin/test_fsuidfork /tmp 2>&1 | tail -1)"

@@ -34,6 +34,44 @@ static int block_in_range(const block_device_t *dev, uint64_t lba, uint64_t coun
     return count <= dev->size_blocks && lba <= dev->size_blocks - count;
 }
 
+/* Error handling, as Linux's SCSI midlayer and libata EH do it, in one place
+ * for every disk. A command that timed out (the driver says -ETIMEDOUT: no
+ * answer, a link that dropped, a device left busy) gets the controller's
+ * recovery (dev->recover: ahci resets the link and the port) and is sent
+ * again, up to BLOCK_TRIES times in all (sd's SD_MAX_RETRIES). Only then does
+ * the caller see the error, as EIO. An error the device answered with (a
+ * media error, a refused command) is final at once, as on Linux.
+ * io-timeout-fail (sysfs, Linux's fail_io_timeout): the next N commands of
+ * the disk time out without reaching it, so this path can be tried. */
+#define BLOCK_TRIES 5
+
+enum { BIO_READ, BIO_WRITE, BIO_FLUSH };
+
+static int block_cmd(block_device_t *dev, int op, uint64_t lba, void *buf, uint64_t count)
+{
+    static const char *const name[] = { "read", "write", "flush" };
+    for (int t = 1;; t++) {
+        int r;
+        int inj = dev->io_timeout_fail;
+        if (inj > 0 && __atomic_compare_exchange_n(&dev->io_timeout_fail, &inj, inj - 1, 0,
+                                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            r = -ETIMEDOUT;
+        else
+            r = op == BIO_READ ? dev->read(dev, lba, buf, count)
+              : op == BIO_WRITE ? dev->drv_write(dev, lba, buf, count) : dev->flush(dev);
+        if (r != -ETIMEDOUT) return r;
+        dev->nr_timeouts++;
+        if (t >= BLOCK_TRIES) {
+            kprintf(KERN_ERR "block: %s: %s lba %lu failed after %d tries\n",
+                    dev->name, name[op], (unsigned long)lba, t);
+            return -EIO;
+        }
+        kprintf(KERN_WARN "block: %s: %s lba %lu timed out, resetting (try %d of %d)\n",
+                dev->name, name[op], (unsigned long)lba, t + 1, BLOCK_TRIES);
+        if (dev->recover) dev->recover(dev);
+    }
+}
+
 int block_read(block_device_t *dev, uint64_t lba, void *buf, uint64_t count)
 {
     if (!dev || !dev->read) return -EIO;
@@ -41,7 +79,7 @@ int block_read(block_device_t *dev, uint64_t lba, void *buf, uint64_t count)
     unsigned psi = psi_enter(PSI_IO);
     mutex_lock(&dev->lock);
     uint64_t t0 = arch_mono_ns();
-    int r = dev->read(dev, lba, buf, count);
+    int r = block_cmd(dev, BIO_READ, lba, buf, count);
     if (r == 0) { dev->nr_reads++; dev->nr_read_secs += count; dev->read_ns += arch_mono_ns() - t0; }
     mutex_unlock(&dev->lock);
     psi_leave(psi);
@@ -55,7 +93,7 @@ static int block_write_through(block_device_t *dev, uint64_t lba, const void *bu
     unsigned psi = psi_enter(PSI_IO);
     mutex_lock(&dev->lock);
     uint64_t t0 = arch_mono_ns();
-    int r = dev->drv_write(dev, lba, buf, count);
+    int r = block_cmd(dev, BIO_WRITE, lba, (void *)buf, count);
     if (r == 0) {
         dev->dirty = 1; dev->nr_writes++; dev->nr_write_secs += count;
         dev->write_ns += arch_mono_ns() - t0;
@@ -337,7 +375,7 @@ int block_flush_all(void)
         mutex_lock(&bd->lock);
         if (bd->dirty) {
             bd->dirty = 0;
-            if (bd->flush(bd) != 0) { bd->dirty = 1; if (!rc) rc = -5; }
+            if (block_cmd(bd, BIO_FLUSH, 0, NULL, 0) != 0) { bd->dirty = 1; if (!rc) rc = -5; }
         }
         mutex_unlock(&bd->lock);
     }

@@ -1360,14 +1360,20 @@ static uint32_t ino_seed(ext2_fs_t *fs, uint32_t ino, const ext2_inode_t *in)
 
 /* ── extent tree block mapping ───────────────────────────────── */
 
-/* any: an unwritten (preallocated) block maps too; else it reads as a hole */
-static uint64_t ext4_extent_lookup(ext2_fs_t *fs, uint32_t *tree, uint32_t logical_blk, int any)
+/* any: an unwritten (preallocated) block maps too; else it reads as a hole.
+ * An index block that cannot be read (or is not one) is an error in *err,
+ * not a hole: a hole reads as zeros, and zeros in place of a program's page
+ * were run (systemd jumped to 0 after a disk timeout). */
+static uint64_t ext4_extent_lookup(ext2_fs_t *fs, uint32_t *tree, uint32_t logical_blk, int any, int *err)
 {
 	uint8_t *buf = (uint8_t *)tree;
 
 	for (int level = 0; level < 6; level++) {   /* a forged index can point at itself */
 		ext4_eh_t *eh = (ext4_eh_t *)buf;
-		if (eh->eh_magic != 0xF30A) return 0;
+		if (eh->eh_magic != 0xF30A) {
+			if (level && err) *err = -EIO;   /* read from the disk, and no extent block */
+			return 0;
+		}
 
 		/* eh_entries/eh_max are read from disk; clamp the iteration to what the
 		 * block buffer actually holds so a forged header can't walk the entry
@@ -1408,9 +1414,10 @@ static uint64_t ext4_extent_lookup(ext2_fs_t *fs, uint32_t *tree, uint32_t logic
 
 		uint64_t leaf_blk = ((uint64_t)idx[best].ei_leaf_hi << 32) | idx[best].ei_leaf_lo;
 		uint8_t *next_buf = ext2_alloc_page();
-		if (!next_buf) return 0;
+		if (!next_buf) { if (err) *err = -ENOMEM; return 0; }
 		if (read_block(fs, leaf_blk, next_buf) != 0) {
 			ext2_free_page(next_buf);
+			if (err) *err = -EIO;
 			return 0;
 		}
 		/* copy into buf and iterate (static 4K buffer on the stack is too big) */
@@ -1420,11 +1427,11 @@ static uint64_t ext4_extent_lookup(ext2_fs_t *fs, uint32_t *tree, uint32_t logic
 	return 0;
 }
 
-static uint32_t ind_entry(ext2_fs_t *fs, uint32_t blk, uint32_t idx)
+static uint32_t ind_entry(ext2_fs_t *fs, uint32_t blk, uint32_t idx, int *err)
 {
 	if (!blk) return 0;
 	bc_ent_t *e = bget(fs, blk);
-	if (!e) return 0;
+	if (!e) { if (err) *err = -EIO; return 0; }
 	uint32_t v = ((uint32_t *)e->buf)[idx];
 	bput(fs, e);
 	return v;
@@ -1433,29 +1440,36 @@ static uint32_t ind_entry(ext2_fs_t *fs, uint32_t blk, uint32_t idx)
 /* Map logical block number → physical block number. 64-bit return so an ext4
    64BIT (>16 TB) filesystem's extent-mapped blocks are addressable; the legacy
    indirect-block path stays 32-bit on disk, which is inherent to its format. */
-static uint64_t inode_map_any(ext2_fs_t *fs, ext2_inode_t *in, uint32_t logical, int any);
+static uint64_t inode_map_any(ext2_fs_t *fs, ext2_inode_t *in, uint32_t logical, int any, int *err);
 
 static uint64_t inode_map_block(ext2_fs_t *fs, ext2_inode_t *in, uint32_t logical)
 {
-	return inode_map_any(fs, in, logical, 0);
+	return inode_map_any(fs, in, logical, 0, NULL);
+}
+
+/* The same for reading a file's data: *err (0 on entry) says the map itself
+ * could not be read, so a 0 is not a hole */
+static uint64_t inode_map_read(ext2_fs_t *fs, ext2_inode_t *in, uint32_t logical, int *err)
+{
+	return inode_map_any(fs, in, logical, 0, err);
 }
 
 /* The block behind logical, an unwritten one too: what is allocated to the
  * file, as swap needs it (Linux iomap_swapfile takes unwritten extents) */
 static uint64_t inode_map_alloc(ext2_fs_t *fs, ext2_inode_t *in, uint32_t logical)
 {
-	return inode_map_any(fs, in, logical, 1);
+	return inode_map_any(fs, in, logical, 1, NULL);
 }
 
-static uint64_t inode_map_any(ext2_fs_t *fs, ext2_inode_t *in, uint32_t logical, int any)
+static uint64_t inode_map_any(ext2_fs_t *fs, ext2_inode_t *in, uint32_t logical, int any, int *err)
 {
 	/* ext4 extent tree — use heap buffer so extent traversal can overwrite
 	   it with a full block (1024 B) without corrupting the stack */
 	if (in->i_flags & EXT4_EXTENTS_FL) {
 		uint8_t *tree = ext2_alloc_page();
-		if (!tree) return 0;
+		if (!tree) { if (err) *err = -ENOMEM; return 0; }
 		memcpy(tree, in->i_block, 15 * sizeof(uint32_t)); /* 60 bytes inline */
-		uint64_t r = ext4_extent_lookup(fs, (uint32_t *)tree, logical, any);
+		uint64_t r = ext4_extent_lookup(fs, (uint32_t *)tree, logical, any, err);
 		ext2_free_page(tree);
 		return r;
 	}
@@ -1472,20 +1486,20 @@ static uint64_t inode_map_any(ext2_fs_t *fs, ext2_inode_t *in, uint32_t logical,
 
 	/* single indirect */
 	if (logical < ptrs_per_blk)
-		return ind_entry(fs, in->i_block[12], logical);
+		return ind_entry(fs, in->i_block[12], logical, err);
 	logical -= ptrs_per_blk;
 
 	/* double indirect */
 	if (logical < ptrs_per_blk * ptrs_per_blk) {
-		uint32_t l1 = ind_entry(fs, in->i_block[13], logical / ptrs_per_blk);
-		return ind_entry(fs, l1, logical % ptrs_per_blk);
+		uint32_t l1 = ind_entry(fs, in->i_block[13], logical / ptrs_per_blk, err);
+		return ind_entry(fs, l1, logical % ptrs_per_blk, err);
 	}
 	logical -= ptrs_per_blk * ptrs_per_blk;
 
 	/* triple indirect */
-	uint32_t l1 = ind_entry(fs, in->i_block[14], logical / (ptrs_per_blk * ptrs_per_blk));
-	uint32_t l2 = ind_entry(fs, l1, (logical / ptrs_per_blk) % ptrs_per_blk);
-	return ind_entry(fs, l2, logical % ptrs_per_blk);
+	uint32_t l1 = ind_entry(fs, in->i_block[14], logical / (ptrs_per_blk * ptrs_per_blk), err);
+	uint32_t l2 = ind_entry(fs, l1, (logical / ptrs_per_blk) % ptrs_per_blk, err);
+	return ind_entry(fs, l2, logical % ptrs_per_blk, err);
 }
 
 /* ── VFS inode type ──────────────────────────────────────────── */
@@ -1789,9 +1803,11 @@ static ssize_t ext2_read(vfs_file_t *f, void *buf, size_t len)
 	while (rem > 0) {
 		uint32_t log_blk  = (uint32_t)(pos / fs->block_size);
 		uint32_t blk_off  = (uint32_t)(pos % fs->block_size);
-		uint64_t phys_blk = inode_map_block(fs, in, log_blk);
+		int merr = 0;
+		uint64_t phys_blk = inode_map_read(fs, in, log_blk, &merr);
 		size_t copy = fs->block_size - blk_off;
 		if (copy > rem) copy = rem;
+		if (merr) break;   /* the map could not be read: EIO, not a hole's zeros */
 
 		if (!phys_blk) {   /* a hole */
 			if (!zero && !(zero = ext2_alloc_page())) break;
@@ -3305,7 +3321,12 @@ static uint64_t ext2_mmap_page(vfs_file_t *f, off_t off, int shared_write)
 	 * file (a linker's output) lost a part at random: ranix.elf came out with
 	 * .multiboot2 zeroed. Holding the lock, the sibling waits for the zeroing. */
 	if (shared_write && inside) mutex_lock(&fs->lock);
-	if (inside) phys = inode_map_block(fs, in, lbn);
+	int merr = 0;
+	if (inside) phys = inode_map_read(fs, in, lbn, &merr);
+	if (merr) {   /* no page rather than zeros: the fault is SIGBUS, as Linux's EIO */
+		if (shared_write) mutex_unlock(&fs->lock);
+		return 0;
+	}
 	if (inside && !phys && shared_write) {
 		ino_block_for_write(fs, priv, lbn, &phys, &created);
 		if (created) {   /* with the pointer, as in ext2_write */

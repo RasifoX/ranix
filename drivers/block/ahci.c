@@ -17,6 +17,8 @@
 #include <kernel/irq.h>
 #include <kernel/proc.h>
 #include <kernel/time.h>
+#include <kernel/errno.h>
+#include <asm/arch.h>
 
 /*
  * Minimal AHCI (SATA) block driver — polling, one SATA disk. Registers as a
@@ -48,6 +50,10 @@
 #define SERR_LINK_BAD  ((1u << 19) | (1u << 20) | (1u << 21) | (1u << 22))
 
 #define AHCI_POLL_MAX 10000000UL
+/* How long a command may take before it counts as lost: Linux sd's 30 s
+ * (SD_TIMEOUT). 10 s timed out a read on a host running three emulated
+ * machines, and the error reached systemd as a page of zeros. */
+#define AHCI_CMD_TIMEOUT_NS 30000000000ULL
 #define BOUNCE_ORDER  5       /* 128 KB = 256 sectors per transfer */
 #define BOUNCE_BYTES  (1u << (12 + BOUNCE_ORDER))
 
@@ -61,11 +67,13 @@ typedef struct {
 	uint64_t  bounce_phys;
 	uint8_t  *bounce;
 
-	/* /proc/hwdiag. The driver never retries: every failure is counted here
-	 * and returned to the caller. */
+	/* /proc/hwdiag. The driver does not retry itself: a timeout comes back as
+	 * -ETIMEDOUT and kernel/block.c resets the port (ahci_recover) and sends
+	 * the command again; a device error is final. Each is counted here. */
 	uint64_t  n_err;           /* task file error */
 	uint64_t  n_timeout;       /* command did not complete */
 	uint64_t  n_busy;          /* device stayed busy before issue */
+	uint64_t  n_reset;         /* COMRESETs after a timeout */
 	uint64_t  n_serr;          /* commands that found link errors in PxSERR */
 	uint32_t  serr_bits;       /* every PxSERR bit seen since boot */
 	int       smart_ok;        /* IDENTIFY: SMART supported and enabled */
@@ -159,7 +167,7 @@ static int ahci_cmd_raw(ahci_t *a, const ata_taskfile_t *tf, uint32_t count, int
 	 * about a microsecond each on real hardware, so roughly ten seconds. */
 	uint64_t g = 0;
 	while (p[0x20 / 4] & 0x88) {                       /* PxTFD BSY|DRQ */
-		if (++g > AHCI_POLL_MAX) { a->n_busy++; kprintf(KERN_ERR "ahci: busy lba=%lu\n", (unsigned long)lba); return -1; }
+		if (++g > AHCI_POLL_MAX) { a->n_busy++; kprintf(KERN_ERR "ahci: busy lba=%lu\n", (unsigned long)lba); return -ETIMEDOUT; }
 	}
 	p[0x10 / 4] = p[0x10 / 4];              /* PxIS is write-1-to-clear: drop stale errors */
 	p[0x38 / 4] = 1;                        /* PxCI: slot 0 */
@@ -171,7 +179,7 @@ static int ahci_cmd_raw(ahci_t *a, const ata_taskfile_t *tf, uint32_t count, int
 	 * was not taken until the disk was done (12-19). */
 	g = 0;
 	int sleepy = a->msi >= 0 && sched_running_now() && irq_was_on();
-	uint64_t end = sleepy ? mono_ns() + 10000000000ULL : 0;
+	uint64_t end = sleepy ? mono_ns() + AHCI_CMD_TIMEOUT_NS : 0;
 	while (p[0x38 / 4] & 1) {
 		if (p[0x10 / 4] & (1u << 30)) { a->n_err++; ahci_port_recover(a); return -1; }   /* PxIS TFES: task file error */
 		if (sleepy && ++g > 2000) {
@@ -184,7 +192,7 @@ static int ahci_cmd_raw(ahci_t *a, const ata_taskfile_t *tf, uint32_t count, int
 				a->n_timeout++;
 				kprintf(KERN_ERR "ahci: timeout lba=%lu\n", (unsigned long)lba);
 				ahci_port_recover(a);
-				return -1;
+				return -ETIMEDOUT;
 			}
 			continue;
 		}
@@ -192,7 +200,7 @@ static int ahci_cmd_raw(ahci_t *a, const ata_taskfile_t *tf, uint32_t count, int
 			a->n_timeout++;
 			kprintf(KERN_ERR "ahci: timeout lba=%lu\n", (unsigned long)lba);
 			ahci_port_recover(a);
-			return -1;
+			return -ETIMEDOUT;
 		}
 	}
 	if (p[0x20 / 4] & 0x01) { a->n_err++; return -1; }      /* PxTFD ERR */
@@ -235,7 +243,7 @@ static int ahci_read(block_device_t *dev, uint64_t lba, void *buf, uint64_t coun
 		int rc = ahci_cmd(a, ATA_READ_DMA, lba, n, 0);
 		if (rc == 0) memcpy(out, a->bounce, n * 512u);
 		mutex_unlock(&ahci_lock);
-		if (rc != 0) return -1;
+		if (rc != 0) return rc == -ETIMEDOUT ? rc : -EIO;
 		out += n * 512u; lba += n; count -= n;
 	}
 	return 0;
@@ -251,7 +259,7 @@ static int ahci_write(block_device_t *dev, uint64_t lba, const void *buf, uint64
 		memcpy(a->bounce, in, n * 512u);
 		int rc = ahci_cmd(a, ATA_WRITE_DMA, lba, n, 1);
 		mutex_unlock(&ahci_lock);
-		if (rc != 0) return -1;
+		if (rc != 0) return rc == -ETIMEDOUT ? rc : -EIO;
 		in += n * 512u; lba += n; count -= n;
 	}
 	return 0;
@@ -264,6 +272,42 @@ static int ahci_flush(block_device_t *dev)
 	int rc = ahci_cmd(a, ATA_FLUSH_EXT, 0, 0, 0);
 	mutex_unlock(&ahci_lock);
 	return rc;
+}
+
+/* After a timeout (block.c calls it before sending the command again), as
+ * libata EH's hard reset: the command engine stopped, a COMRESET on the link
+ * (PxSCTL.DET 1 for at least 1 ms, then 0), the link back up (PxSSTS.DET 3)
+ * and the device no longer busy, then the engine started again. */
+static void ahci_wait_ns(uint64_t ns)
+{
+	uint64_t end = mono_ns() + ns;
+	while (mono_ns() < end) cpu_relax();
+}
+
+static int ahci_recover(block_device_t *dev)
+{
+	ahci_t *a = dev->priv;
+	volatile uint32_t *p = port_reg(a);
+	mutex_lock(&ahci_lock);
+	a->n_reset++;
+	p[0x18 / 4] &= ~PxCMD_ST;
+	uint64_t end = mono_ns() + 500000000ULL;                 /* CR drops within 500 ms (AHCI 10.1.2) */
+	while ((p[0x18 / 4] & PxCMD_CR) && mono_ns() < end) cpu_relax();
+	p[0x2C / 4] = (p[0x2C / 4] & ~0xFu) | 1;                 /* PxSCTL.DET 1: COMRESET */
+	ahci_wait_ns(2000000ULL);
+	p[0x2C / 4] &= ~0xFu;
+	end = mono_ns() + 1000000000ULL;
+	while ((p[0x28 / 4] & 0xF) != 3 && mono_ns() < end) cpu_relax();   /* PxSSTS.DET 3: link up */
+	p[0x30 / 4] = (uint32_t)-1;                              /* PxSERR */
+	end = mono_ns() + 10000000000ULL;                        /* the device's own reset */
+	while ((p[0x20 / 4] & 0x88) && mono_ns() < end) cpu_relax();
+	p[0x10 / 4] = (uint32_t)-1;                              /* PxIS */
+	int ok = (p[0x28 / 4] & 0xF) == 3 && !(p[0x20 / 4] & 0x88);
+	p[0x18 / 4] |= PxCMD_ST;
+	mutex_unlock(&ahci_lock);
+	kprintf(ok ? KERN_WARN "ahci: %s link reset, device ready\n"
+	           : KERN_ERR "ahci: %s link reset, device not ready (PxTFD %x)\n", dev->name, p[0x20 / 4]);
+	return ok ? 0 : -EIO;
 }
 
 static block_device_t g_dev;
@@ -326,6 +370,7 @@ static void ahci_diag(hw_out_t *o)
 	hw_kv(o, "sata_gen", (p[0x28 / 4] >> 4) & 0xF);    /* PxSSTS.SPD */
 	hw_kv(o, "errors", a->n_err);
 	hw_kv(o, "timeouts", a->n_timeout);
+	hw_kv(o, "resets", a->n_reset);
 	hw_kv(o, "busy", a->n_busy);
 	hw_kv(o, "retries", 0);
 	hw_kv(o, "irq", a->n_irq);
@@ -500,6 +545,7 @@ void ahci_init(void)
 	memcpy(g_dev.alias, "sata0", 6);
 	g_dev.size_blocks = sectors;
 	g_dev.flush = ahci_flush;
+	g_dev.recover = ahci_recover;
 	g_dev.read  = ahci_read;
 	g_dev.write = ahci_write;
 	g_dev.priv  = &g_ahci;
