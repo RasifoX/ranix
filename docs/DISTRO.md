@@ -44,9 +44,9 @@ The same names appear as directories in `/sys/module`.
 The kernel is a multiboot2 image. GRUB's `linux` and `initrd` commands cannot
 load it; `multiboot2` and `module2` do:
 
-    menuentry 'Ranix 0.9.3' {
-        multiboot2 /boot/ranix-0.9.3 root=UUID=... ro
-        module2    /boot/initramfs-ranix-0.9.3.cpio
+    menuentry 'Ranix 0.9.4' {
+        multiboot2 /boot/ranix-0.9.4 root=UUID=... ro
+        module2    /boot/initramfs-ranix-0.9.4.cpio
     }
 
 `scripts/grub/40_ranix` writes such entries. Install it as

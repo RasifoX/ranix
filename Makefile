@@ -449,7 +449,8 @@ $(BUILD_DIR)/kernel/vdso.o: $(BUILD_DIR)/vdso_image.h
 
 all: initramfs $(TARGET)
 
-# Userspace programs in the initramfs. Core always ships; tests ship unless DEMO=1.
+# Userspace programs in the initramfs. Core always ships; tests ship unless DEMO=1,
+# and a DEMO build does not compile them either (some need glibc headers).
 USER_CORE_BINS = userspace/init userspace/hello userspace/echo_server userspace/httpd_test userspace/ranix-sess userspace/ranix-agent userspace/slot userspace/uname
 # Auto-discovered: the bench harness plus every userspace/test_*.c. Adding a
 # test_*.c is enough — no hand-editing this list (and no more merge conflicts
@@ -778,7 +779,7 @@ $(BUILD_DIR)/keymaps/%.bmap: $(BUILD_DIR)/host/mkbmap
 	@mkdir -p $(dir $@)
 	@$< $* > $@.part && mv $@.part $@
 
-$(BUILD_DIR)/initramfs.cpio: $(USER_CORE_BINS) $(USER_TEST_BINS) $(DOOM_DEP) $(KEYMAP_BMAPS) userspace/loadkeys $(BASH_CACHED) $(DROPBEAR_BIN) $(CURL_BIN) $(STRACE_DEP) $(SSL_SERVER_BIN) $(PYTHON_BIN) $(APK_STATIC_BIN) $(APK_KEYS_DIR) $(APK_CACERTS) $(LDSO_SRC) $(GLIBC_TEST_DEP) $(DEB_DEP) $(ARCH_DEP) $(wildcard $(TEST_SCRIPT)) $(INITRAMFS_MODE)
+$(BUILD_DIR)/initramfs.cpio: $(USER_CORE_BINS) $(if $(DEMO),,$(USER_TEST_BINS)) $(DOOM_DEP) $(KEYMAP_BMAPS) userspace/loadkeys $(BASH_CACHED) $(DROPBEAR_BIN) $(CURL_BIN) $(STRACE_DEP) $(SSL_SERVER_BIN) $(PYTHON_BIN) $(APK_STATIC_BIN) $(APK_KEYS_DIR) $(APK_CACERTS) $(LDSO_SRC) $(GLIBC_TEST_DEP) $(DEB_DEP) $(ARCH_DEP) $(wildcard $(TEST_SCRIPT)) $(INITRAMFS_MODE)
 	@rm -rf $(BUILD_DIR)/initramfs
 	@mkdir -p $(BUILD_DIR)/initramfs/bin $(BUILD_DIR)/initramfs/etc \
 	           $(BUILD_DIR)/initramfs/home/test $(CACHE_DIR)

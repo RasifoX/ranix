@@ -59,7 +59,7 @@ Other targets:
     make ARCH=x86_64 initramfs     # build/initramfs.cpio (test userland)
     make ARCH=x86_64 iso           # ranix.iso: GRUB + kernel + initramfs
     make help                      # the list of targets
-    make kernelrelease             # the release, e.g. 0.9.3
+    make kernelrelease             # the release, e.g. 0.9.4
     make clean
 
 The kernel is a multiboot2 ELF. On x86_64 it is loaded by GRUB's `multiboot2`

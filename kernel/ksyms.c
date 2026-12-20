@@ -11,7 +11,7 @@
  * "return 0", so no panic or lock report ever named a function, 12-20), and
  * from another file it can only be read (the declarations: kernel/ksyms.h). */
 
-__attribute__((weak)) const char ranix_version[]   = "0.9.3";
+__attribute__((weak)) const char ranix_version[]   = "0.9.4";
 __attribute__((weak)) const char ranix_gitrev[]    = "unknown";
 __attribute__((weak)) const char ranix_builddate[] = "?";
 __attribute__((weak)) const char ranix_arch[]      = "?";

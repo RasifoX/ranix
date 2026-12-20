@@ -1,5 +1,66 @@
 # Ranix release notes
 
+## 0.9.4 (2026-12-21)
+
+Two weeks of work since 0.9.3, most of it to run unchanged Linux
+distributions: Debian 10 to 13, Arch Linux, Alpine and Void boot with
+systemd or their own init to a login with no failed units, and Debian's XFCE
+desktop starts. Still experimental: do not run it on a machine whose data you
+cannot afford to lose. Bootable images are published separately (a try ISO,
+debian-ranix-headless and arch-ranix), with the source of everything inside.
+
+### Distributions
+
+- A kernel booted with `root=` leaves the network to the distribution's own
+  manager (NetworkManager, systemd-networkd, ifupdown); `ip=dhcp` keeps the
+  kernel's own DHCP. rtnetlink reports carrier and up/down changes, IPv6
+  addresses and routes; ethtool, `SIOCGIFNAME` and UDP socket filters work,
+  so NetworkManager configures wired cards on real machines.
+- A distribution booted with `root=` keeps the kernel's text console, as
+  Linux does; the boot picture is for Ranix's own images (`ranix.splash=1`).
+  The new mount API, `TIOCCONS`, six virtual terminals, VT switching and
+  `termios2` behave as Linux.
+- A root filesystem on a USB disk is found without `rootwait`; 4K-sector
+  sticks with a 512-byte GPT are read. When no root or init can be found the
+  boot stops with a screen that lists the disks it saw and what it tried.
+- SATA, PATA and USB disks are `sda`, `sdb`... as Linux names them; SG_IO
+  with SAT translation; disks, PCI functions and network interfaces sit under
+  their device in `/sys/devices`; `/sys/module` and `modules.builtin`.
+
+### Drivers and network
+
+- Realtek RTL8105E and the 810x line, from a family table that follows the
+  chip revision (as FreeBSD's re(4)); the 8168G, GU, D and E families.
+- Wi-Fi groundwork: a Wi-Fi core with nl80211 over generic netlink,
+  scanning and access-point mode, tested on virtual radios
+  (`mac80211_hwsim.radios=N`). No Wi-Fi chip driver uses it yet.
+- IPv6: raw ICMPv6 sockets, `/proc/sys/net/ipv6/conf`, routes over
+  rtnetlink, per-socket hop limits; a new network namespace's loopback
+  starts down, as Linux.
+
+### Memory, processes, system calls
+
+- cgroup v2: `memory.high` reclaims and throttles, `memory.min/low`,
+  `swap.max`, `oom.group`, `cgroup.events` and pressure files.
+- zram picks its compressor by name, LZ4 among them.
+- New calls: rseq, futex2 (`futex_wake`, `futex_wait`, `futex_requeue`),
+  mseal, cachestat, statmount and listmount, memfd_secret,
+  process_madvise, `name_to_handle_at`, kexec_file_load, quotactl, the key
+  retention service (`add_key`, `keyctl`), Landlock ABI 3, the LSM
+  attribute calls; every x86_64 system call number is probed by a test.
+- ELF segments keep their own permissions (W^X); priority-inheritance
+  futexes; BSD process accounting; core dumps go to a new file only.
+
+### Robustness
+
+- Security hardening.
+- The page and heap allocators no longer do per-page work under their locks;
+  a looping kernel heap free list stops with a report instead of wedging
+  every CPU; kernel log lines arrive whole and in order on the console.
+- Gate checks now fail on patch and editor leftovers in the tree;
+  `ranix-cmdline(7)` documents every kernel command-line option and
+  `make test` checks it.
+
 ## 0.9.3 (2026-12-08)
 
 Three weeks of work since 0.9.1 (0.9.2 was the same code under a new
