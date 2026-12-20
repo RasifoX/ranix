@@ -762,6 +762,22 @@ static int sock_ioctl_ifconf(uint64_t arg)
     return 0;
 }
 
+/* SIOCGIFNAME: the name of the device with ifr_ifindex in the caller's
+ * namespace, ENODEV for none. glibc's if_indextoname and NetworkManager ask it
+ * before every ethtool call: without it NetworkManager took carrier
+ * detection as unsupported even with ETHTOOL_GLINK answered. */
+static int sock_ioctl_ifname(uint64_t arg)
+{
+    struct ifreq r;
+    if (copy_from_user(&r, (void *)(uintptr_t)arg, sizeof(r))) return -EFAULT;
+    int idx = r.u.ifru_ifindex;
+    netdev_t *d = idx > 0 ? net_dev(idx - 1) : NULL;
+    if (!d) return -ENODEV;
+    memset(r.ifr_name, 0, IFNAMSIZ);
+    strncpy(r.ifr_name, d->name, IFNAMSIZ - 1);
+    return copy_to_user((void *)(uintptr_t)arg, &r, sizeof(r)) ? -EFAULT : 0;
+}
+
 /* SIOCETHTOOL. ETHTOOL_GLINK answers whether the device has a carrier, as
  * every Linux driver does through ethtool_op_get_link. Network managers ask it
  * to learn whether carrier detection works at all: when it fails they take
@@ -799,6 +815,8 @@ static int sock_ioctl_vfs(vfs_file_t *file, uint32_t cmd, uint64_t arg)
         return sock_ioctl_ifconf(arg);
     case SIOCADDRT: case SIOCDELRT:
         return sock_ioctl_rt(cmd, arg);
+    case SIOCGIFNAME:
+        return sock_ioctl_ifname(arg);
     case 0x8946:   /* SIOCETHTOOL */
         return sock_ioctl_ethtool(arg);
     case FIONREAD: {   /* Linux SIOCINQ: a stream's (and seqpacket's) queue, a datagram's next */

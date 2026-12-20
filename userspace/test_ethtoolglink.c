@@ -57,6 +57,18 @@ int main(void)
 	errno = 0;
 	check("unknown device ENODEV", glink(fd, "nosuchdev0", &data) == -1 && errno == ENODEV);
 
+	/* SIOCGIFNAME: index to name, as if_indextoname asks; NetworkManager
+	 * asks it before each ethtool call */
+	unsigned int loi = if_nametoindex("lo");
+	check("lo has an index", loi > 0);
+	struct ifreq q;
+	memset(&q, 0, sizeof(q));
+	q.ifr_ifindex = (int)loi;
+	check("SIOCGIFNAME lo", ioctl(fd, SIOCGIFNAME, &q) == 0 && strcmp(q.ifr_name, "lo") == 0);
+	q.ifr_ifindex = 9999;
+	errno = 0;
+	check("SIOCGIFNAME unknown ENODEV", ioctl(fd, SIOCGIFNAME, &q) == -1 && errno == ENODEV);
+
 	struct if_nameindex *ni = if_nameindex(), *p;
 	int n = 0;
 	for (p = ni; p && p->if_index; p++) {
