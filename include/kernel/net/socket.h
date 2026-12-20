@@ -358,6 +358,7 @@ long netlink_recv(socket_t *s, const k_iovec *iov, uint64_t niov, int flags,
 long netlink_uevent_send(socket_t *s, const void *buf, uint32_t len,
                          uint32_t dst_pid, uint32_t dst_groups);
 void netlink_kernel_multicast(int proto, uint32_t group, const void *data, uint32_t len);
+void netlink_link_notify(netdev_t *d);   /* RTM_NEWLINK to RTNLGRP_LINK */
 /* SOL_NETLINK options: group membership; 1 when opt is not handled here */
 long netlink_setsockopt(socket_t *s, int opt, int val);
 

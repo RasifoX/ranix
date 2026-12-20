@@ -655,6 +655,7 @@ int net_set_admin_up(netdev_t *d, int up)
         ipv6_autoconf_forget(d, "set down");
     }
     kprintf(KERN_INFO "%s: set %s by root\n", d->name, up ? "up" : "down");
+    netlink_link_notify(d);
     return 0;
 }
 
@@ -800,6 +801,7 @@ static void net_link_thread(void)
             if (up && !d->link_up) {
                 kprintf(KERN_INFO "%s: link up, renewing address configuration\n", d->name);
                 d->link_up = 1;
+                netlink_link_notify(d);
                 /* maybe another network now: what the old routers taught goes,
                  * and the RS below learns this one's (none: no IPv6 here) */
                 ipv6_autoconf_forget(d, "link up again");
@@ -807,6 +809,7 @@ static void net_link_thread(void)
             } else if (!up && d->link_up) {
                 kprintf(KERN_WARN "%s: link down (carrier lost)\n", d->name);
                 d->link_up = 0;
+                netlink_link_notify(d);
             } else if (up && d->link_up && d->renew_tick && kernel_ticks >= d->renew_tick) {
                 d->renew_tick = kernel_ticks + 60 * TIMER_HZ;   /* tries again in a minute */
                 net_dhcp_one(d, 1);

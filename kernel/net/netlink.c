@@ -9,9 +9,10 @@
  * (`ip link set X up|down`); every other change is refused as unsupported.
  * A request is answered in full during the send, so "dump state" is just
  * datagrams on the socket's receive queue. Of rtnetlink's notifications only
- * IPv6 route changes root makes are sent (RTNLGRP_IPV6_ROUTE, which
- * NetworkManager and `ip monitor` join); the other groups can be joined but
- * nothing is sent on them yet.
+ * IPv6 route changes root makes (RTNLGRP_IPV6_ROUTE) and a device's carrier
+ * and up/down changes (RTNLGRP_LINK) are sent, which NetworkManager and
+ * `ip monitor` join; the other groups can be joined but nothing is sent on
+ * them yet.
  * Replies come from the socket's namespace, not the caller's: an fd that crossed
  * setns() keeps describing the namespace it was opened in.
  *
@@ -248,7 +249,7 @@ static void nl_begin(nl_out_t *o, uint16_t type, uint16_t flags)
         if (!o->skb) { o->err = -12; return; }
     }
     o->msg = o->skb->len;
-    nl_hdr_t h = { 0, type, flags, o->seq, o->s->nl_pid };
+    nl_hdr_t h = { 0, type, flags, o->seq, o->s ? o->s->nl_pid : 0 };   /* no socket: the kernel's own */
     nl_put(o, &h, sizeof(h));
 }
 
@@ -472,6 +473,22 @@ static void nl_notify_route6(nl_out_t *o, const route6_t *r, uint16_t type)
     if (n.skb && !n.err)
         nl_multicast(o->s->net_ns, NULL, 0, NETLINK_ROUTE, RTNLGRP_IPV6_ROUTE,
                      n.skb->data, n.skb->len, 0, 0, 0);
+    if (n.skb) skb_free(n.skb);
+}
+
+/* A device's carrier or up/down state changed: RTM_NEWLINK from the kernel
+ * to every socket of its namespace that joined RTNLGRP_LINK, as Linux's
+ * rtmsg_ifinfo. NetworkManager waits for it: a carrier that came after it
+ * started went unseen, it never ran DHCP and Casper stayed off the network. */
+#define RTNLGRP_LINK 1
+void netlink_link_notify(netdev_t *d)
+{
+    int idx = net_ifindex(d);
+    if (!idx) return;
+    nl_out_t n = { 0 };
+    nl_link(&n, d, idx, 0);
+    if (n.skb && !n.err)
+        nl_multicast(d->net_ns, NULL, 0, NETLINK_ROUTE, RTNLGRP_LINK, n.skb->data, n.skb->len, 0, 0, 0);
     if (n.skb) skb_free(n.skb);
 }
 
