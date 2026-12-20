@@ -408,7 +408,7 @@ static void virtio_net_setup(volatile uint32_t *regs, uint32_t irq)
     net_register(&g_dev);
 
     if (irq) {
-        irq_register(irq, vnet_irq_handler);
+        irq_register(irq, vnet_irq_handler, "virtio-net");
         irqchip_enable_irq(irq);
     }
 }
@@ -670,7 +670,7 @@ static void virtio_net_pci_one(int n, uint8_t bus, uint8_t devn, uint8_t fn)
     uint8_t line = (uint8_t)pci_read16(bus, devn, fn, PCI_INT_LINE);
     if (line < 16) {
         p->irq = 0x20 + line;
-        irq_register(p->irq, vnet_pci_irq_handler);
+        irq_register(p->irq, vnet_pci_irq_handler, "virtio-net");
         irqchip_enable_irq(p->irq);
     }
 }

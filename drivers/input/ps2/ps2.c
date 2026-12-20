@@ -777,12 +777,12 @@ void ps2_kbd_init(void)
 
     aux_init();
     ps2_devices();
-    irq_register(0x21, kbd_irq_handler);
+    irq_register(0x21, kbd_irq_handler, "i8042");
     irqchip_enable_irq(0x21);
     /* every mouse's packets, PS/2 and USB alike: there even with no PS/2 mouse */
     devfs_register_device_gid("input/mice", S_IFCHR | 0660, DEVFS_GID_INPUT, 0x0D3F, &mice_fops);
     if (aux_present) {
-        irq_register(0x2C, aux_irq_handler);
+        irq_register(0x2C, aux_irq_handler, "i8042");
         irqchip_enable_irq(0x2C);
         aux_ready = 1;
         /* Ranix's own nodes: numbers above those Linux gives input devices */

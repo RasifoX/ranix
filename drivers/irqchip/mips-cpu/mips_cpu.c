@@ -102,7 +102,7 @@ void mips_timer_handler(void)
 void mips_timer_init(uint32_t hz)
 {
 	period = mips_count_hz / hz;
-	irq_register(7, mips_timer_handler);
+	irq_register(7, mips_timer_handler, "timer");
 	tick_due = arch_counter() + period;
 	hrtimer_on = 1;
 	arch_timer_reprogram();

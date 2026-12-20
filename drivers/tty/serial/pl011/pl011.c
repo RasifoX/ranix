@@ -104,6 +104,6 @@ void pl011_irq_init(void)
     if (!uart_base) return;
     ICR = 0x7FF;
     IMSC |= RXI | RTI;
-    irq_register(PL011_IRQ, pl011_irq_handler);
+    irq_register(PL011_IRQ, pl011_irq_handler, "uart-pl011");
     irqchip_enable_irq(PL011_IRQ);
 }

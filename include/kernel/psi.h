@@ -19,6 +19,7 @@ enum { PSI_RES_CPU, PSI_RES_MEM, PSI_RES_IO, PSI_RES_N };
  * psi_leave, so nested stalls (a swap-in that reads the disk) count once. */
 unsigned psi_enter(unsigned what);
 void     psi_leave(unsigned prev);
+int      psi_nr_stalled(int res);
 
 /* The BSP's tick: `ticks` kernel ticks went by since the last call. */
 void psi_tick(uint64_t ticks);

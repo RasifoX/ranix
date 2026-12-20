@@ -203,7 +203,7 @@ void nv_probe_init(void)
 
 	/* An MSI vector, so the path exists for the driver that will follow. The GPU
 	 * is not asked to raise anything, so the count should stay 0. */
-	g->msi_vec = pci_msi_attach(g->bus, g->dev, g->fn, nv_irq);
+	g->msi_vec = pci_msi_attach(g->bus, g->dev, g->fn, nv_irq, "nvidia");
 
 	kprintf(KERN_INFO "nvidia: %02x:%02x.%u [10de:%04x] class %02x%02x rev %02x: %s (%s, BOOT_0 0x%08x, chip 0x%x rev %c%x)\n",
 	        g->bus, g->dev, g->fn, g->device, g->pci_class, g->pci_sub, g->pci_rev,

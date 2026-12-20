@@ -54,6 +54,12 @@ unsigned psi_enter(unsigned what)
 	return prev;
 }
 
+/* tasks stalled on res now (/proc/stat procs_blocked: on I/O, as Linux nr_iowait) */
+int psi_nr_stalled(int res)
+{
+	return res >= 0 && res < PSI_RES_N ? (int)__atomic_load_n(&n_stalled[res], __ATOMIC_RELAXED) : 0;
+}
+
 void psi_leave(unsigned prev)
 {
 	process_t *p = task_current();

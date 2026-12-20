@@ -696,7 +696,7 @@ static void irq_setup(void)
 	wr(GEN8_GT_IIR0, ~0u);                    /* the IIR holds one more event behind it */
 	wr(GEN8_GT_IIR0, ~0u);
 	(void)rd(GEN8_GT_IIR0);
-	if (E.irq_vec < 0) E.irq_vec = pci_msi_attach(drm_pci_bus, drm_pci_dev, drm_pci_fn, gt_irq);
+	if (E.irq_vec < 0) E.irq_vec = pci_msi_attach(drm_pci_bus, drm_pci_dev, drm_pci_fn, gt_irq, "i915");
 	if (E.irq_vec < 0) { kprintf("i915: no MSI vector: completion is polled\n"); return; }
 	E.irq_on = 1;
 	wr(GEN8_MASTER_IRQ, GEN8_MASTER_IRQ_CONTROL);

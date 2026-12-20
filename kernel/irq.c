@@ -12,6 +12,8 @@
 #define IRQ_STAT_CPUS 32
 
 static irq_handler_t handlers[MAX_IRQS];
+static const char   *names[MAX_IRQS];    /* the registering driver's, for /proc/interrupts */
+static const char   *chips[MAX_IRQS];    /* how it arrives: "PCI-MSI", else the line's */
 static uint64_t      counts[MAX_IRQS][IRQ_STAT_CPUS];
 
 void irq_init(void) {
@@ -19,19 +21,35 @@ void irq_init(void) {
         handlers[i] = 0;
 }
 
-void irq_register(uint32_t irq, irq_handler_t handler) {
-    if (irq < MAX_IRQS)
-        handlers[irq] = handler;
+void irq_register_chip(uint32_t irq, irq_handler_t handler, const char *name, const char *chip) {
+    if (irq >= MAX_IRQS) return;
+    names[irq] = handler ? name : NULL;
+    chips[irq] = handler ? chip : NULL;
+    handlers[irq] = handler;
 }
+
+void irq_register(uint32_t irq, irq_handler_t handler, const char *name) {
+    irq_register_chip(irq, handler, name, "IRQ");
+}
+
+/* /proc/interrupts: what registered irq, NULL when nothing did */
+const char *irq_name(uint32_t irq, const char **chip)
+{
+    if (irq >= MAX_IRQS) return NULL;
+    if (chip) *chip = chips[irq];
+    return names[irq];
+}
+
+uint32_t irq_slots(void) { return MAX_IRQS; }
 
 /* A level-triggered line with no handler refires forever and starves the machine,
  * ticks included. Interrupt controllers that can mask a line override this. */
 __attribute__((weak)) void irqchip_mask_unhandled(uint32_t irq) { (void)irq; }
 
 /* architectures without MSI routing */
-__attribute__((weak)) int pci_msi_attach(uint8_t bus, uint8_t dev, uint8_t fn, irq_handler_t h)
+__attribute__((weak)) int pci_msi_attach(uint8_t bus, uint8_t dev, uint8_t fn, irq_handler_t h, const char *name)
 {
-    (void)bus; (void)dev; (void)fn; (void)h;
+    (void)bus; (void)dev; (void)fn; (void)h; (void)name;
     return -1;
 }
 

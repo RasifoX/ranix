@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/kstat.h>
 #include <kernel/mm/filecopy.h>
 #include <kernel/sleep.h>   /* clock_boottime_ns: a task's start (proc.c) */
 #include <kernel/rlimit.h>  /* rlimit_nice_ok: setpriority on a group (signal.c) */
@@ -103,6 +104,7 @@ static int alloc_pid(void)
 	int lim = __atomic_load_n(&pid_max, __ATOMIC_RELAXED);
 	if (proc_cnt < lim && proctab_ensure() == 0) {
 		last_pid = proc_cnt;
+		kstat_inc(KSTAT_FORKS);
 		return proc_cnt++;
 	}
 	/* wrap: below pid_max only, which root may have lowered under pids in use
@@ -115,7 +117,7 @@ static int alloc_pid(void)
 	for (int n = 1; n <= top - lo; n++) {
 		int i = last_pid + n;
 		if (i >= top) i = lo + (i - top) % (top - lo);
-		if (!proctab[i]) { last_pid = i; return i; }
+		if (!proctab[i]) { last_pid = i; kstat_inc(KSTAT_FORKS); return i; }
 	}
 	return -1;
 }
@@ -1399,7 +1401,7 @@ void schedule(void)
 	}
 	/* rseq: a task that leaves the CPU restarts its critical section and
 	 * learns its (maybe new) CPU on its way back to user mode */
-	if (next != prev) rseq_switch_out(prev);
+	if (next != prev) { rseq_switch_out(prev); kstat_inc(KSTAT_CTXT); }   /* /proc/stat ctxt: switches made */
 	next->state = PROC_RUNNING;
 	next->on_cpu = 1;
 	next->ticks_remaining = sched_slice(next);

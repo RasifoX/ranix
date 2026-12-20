@@ -531,7 +531,7 @@ void ahci_init(void)
 	 * set device bits, task file error. */
 	g_ahci.wlock = (spinlock_t)SPINLOCK_INIT;
 	wait_queue_init(&g_ahci.wq);
-	int vec = pci_msi_attach(bus, dev, fn, ahci_irq);
+	int vec = pci_msi_attach(bus, dev, fn, ahci_irq, "ahci");
 	if (vec >= 0) {
 		p[0x10 / 4] = (uint32_t)-1;
 		g_ahci.abar[0x08 / 4] = (uint32_t)-1;

@@ -23,6 +23,8 @@
 #include <kernel/mm/vm.h>
 #include <kernel/lib/string.h>
 #include <kernel/kprintf.h>
+#include <kernel/kstat.h>
+#include <kernel/psi.h>
 #include <kernel/sysrq.h>
 #include <kernel/sync.h>
 #include <kernel/net/socket.h>
@@ -276,8 +278,21 @@ static int fill_stat(char *buf, size_t sz)
 		pb_u64(&b, TICKS_USER(all_cpus[i] ? all_cpus[i]->busy_ticks : 0)); pb_str(&b, " 0 0 ");
 		pb_u64(&b, TICKS_USER(all_cpus[i] ? all_cpus[i]->idle_ticks : 0)); pb_str(&b, " 0 0 0 0\n");
 	}
-	pb_str(&b, "intr 0\n");
-	pb_str(&b, "ctxt 0\n");
+	{   /* intr: every interrupt taken, then each number's own, as Linux
+		 * (the arch's rows of /proc/interrupts are in the total only) */
+		uint64_t total = 0, h;
+		for (int e = 0; e < KSTAT_ROWS; e++) total += kstat_sum(e);
+		for (uint32_t irq = 0; irq < irq_slots(); irq++)
+			for (int c = 0; c < smp_ncpus; c++) total += irq_stat(irq, c, &h);
+		pb_str(&b, "intr "); pb_u64(&b, total);
+		for (uint32_t irq = 0; irq < irq_slots(); irq++) {
+			uint64_t n = 0;
+			for (int c = 0; c < smp_ncpus; c++) n += irq_stat(irq, c, &h);
+			pb_char(&b, ' '); pb_u64(&b, n);
+		}
+		pb_char(&b, '\n');
+	}
+	pb_str(&b, "ctxt "); pb_u64(&b, kstat_sum(KSTAT_CTXT)); pb_char(&b, '\n');
 	{   /* boot epoch: ps STARTED = btime + starttime/CLK_TCK, vmstat reads it too.
 		 * The wall clock less CLOCK_BOOTTIME, as Linux getboottime64: it was less
 		 * the tick count, which falls behind the clock when ticks are lost (a
@@ -288,9 +303,9 @@ static int fill_stat(char *buf, size_t sz)
 		int64_t boot = sec - (int64_t)(bt / 1000000000ULL) - (nsec < (int64_t)(bt % 1000000000ULL) ? 1 : 0);
 		pb_str(&b, "btime "); pb_u64(&b, boot > 0 ? (uint64_t)boot : 0); pb_char(&b, '\n');
 	}
-	pb_str(&b, "processes "); pb_u64(&b, (uint64_t)task_count()); pb_char(&b, '\n');
+	pb_str(&b, "processes "); pb_u64(&b, kstat_sum(KSTAT_FORKS)); pb_char(&b, '\n');   /* tasks created since boot */
 	pb_str(&b, "procs_running "); pb_u64(&b, (uint64_t)sched_running_now()); pb_char(&b, '\n');
-	pb_str(&b, "procs_blocked 0\n");
+	pb_str(&b, "procs_blocked "); pb_u64(&b, (uint64_t)psi_nr_stalled(PSI_RES_IO)); pb_char(&b, '\n');
 	return (int)(sz - b.rem);
 }
 
@@ -322,7 +337,9 @@ static void pb_u64_right(pb_t *b, uint64_t v, int width)
 	pb_u64(b, v);
 }
 
-/* IRQ numbers are the arch's own (vectors on x86), labelled by handler symbol */
+/* IRQ numbers are the arch's own (vectors on x86). A device line ends with how
+ * it arrives and the name its driver registered, as Linux's; the rows after
+ * them are the interrupts no device owns (kernel/kstat.c). */
 static int fill_interrupts(char *buf, size_t sz)
 {
 	pb_t b = {buf, sz};
@@ -333,7 +350,7 @@ static int fill_interrupts(char *buf, size_t sz)
 		pb_u64(&b, (uint64_t)c);
 	}
 	pb_char(&b, '\n');
-	for (uint32_t irq = 0; irq < 128; irq++) {
+	for (uint32_t irq = 0; irq < irq_slots(); irq++) {
 		uint64_t handler = 0, total = 0, off = 0;
 		for (int c = 0; c < cpus; c++) total += irq_stat(irq, c, &handler);
 		if (!handler && !total) continue;
@@ -343,16 +360,21 @@ static int fill_interrupts(char *buf, size_t sz)
 			uint64_t unused;
 			pb_u64_right(&b, irq_stat(irq, c, &unused), 11);
 		}
-		const char *name = handler ? ksym_lookup(handler, &off) : NULL;
-		pb_str(&b, "   ");
+		const char *chip = NULL, *name = irq_name(irq, &chip);
+		if (!name && handler) name = ksym_lookup(handler, &off);
+		pb_str(&b, "  ");
+		pb_str(&b, handler ? (chip ? chip : "IRQ") : "none");
+		pb_str(&b, "      ");
 		pb_str(&b, name ? name : "unhandled");
 		pb_char(&b, '\n');
 	}
-	uint32_t nmi[32];
-	if (nmi_watchdog_counts(nmi, cpus) == cpus) {   /* as Linux's NMI row */
-		pb_str(&b, "NMI:");
-		for (int c = 0; c < cpus; c++) pb_u64_right(&b, nmi[c], 11);
-		pb_str(&b, "   Non-maskable interrupts\n");
+	for (int e = 0; kstat_row(e); e++) {
+		pb_str(&b, kstat_row(e));
+		pb_char(&b, ':');
+		for (int c = 0; c < cpus; c++) pb_u64_right(&b, kstat_cpu(e, c), 11);
+		pb_str(&b, "   ");
+		pb_str(&b, kstat_row_desc(e));
+		pb_char(&b, '\n');
 	}
 	return (int)(sz - b.rem);
 }

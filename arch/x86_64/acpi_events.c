@@ -179,7 +179,7 @@ static int sci_start(void)
 		handed_over = 1;
 	}
 	if (!(inw_p(A.pm1a_cnt) & PM1_SCI_EN)) { kprintf(KERN_WARN "acpi: SCI_EN stays off, no SCI\n"); return -1; }
-	irq_register(0x20 + A.sci_int, sci_handler);
+	irq_register(0x20 + A.sci_int, sci_handler, "acpi");
 	elcr_set_level(A.sci_int);
 	outw_p(A.pm1a_evt, PM1_PWRBTN);
 	outw_p(pm1_en_port(), (uint16_t)(inw_p(pm1_en_port()) | PM1_PWRBTN));

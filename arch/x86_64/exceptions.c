@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/kstat.h>
 #include <kernel/board.h>
 #include <kernel/ksyms.h>
 #include <kernel/hal.h>
@@ -49,6 +50,7 @@ static uint64_t read_cr2(void)
 
 void exc_dispatch(arch_context_t *ctx)
 {
+	if (ctx->vector == 2) kstat_inc(KSTAT_NMI);
 	/* the hard lockup detector's NMI; any other NMI is reported as before */
 	if (ctx->vector == 2 && nmi_watchdog_nmi(ctx, (int)arch_get_cpu_ctx()->cpu_id)) return;
 

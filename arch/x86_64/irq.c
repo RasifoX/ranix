@@ -43,7 +43,7 @@ int pci_msi_enable(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t vector)
 
 /* The vectors above VEC_MSI_FIRST go to whichever device asks first; the handler
  * is registered before the device may send, so its first message is not lost. */
-int pci_msi_attach(uint8_t bus, uint8_t dev, uint8_t fn, irq_handler_t h)
+int pci_msi_attach(uint8_t bus, uint8_t dev, uint8_t fn, irq_handler_t h, const char *name)
 {
 	static spinlock_t lock = SPINLOCK_INIT;
 	int vec = -1;
@@ -53,10 +53,10 @@ int pci_msi_attach(uint8_t bus, uint8_t dev, uint8_t fn, irq_handler_t h)
 		irq_stat(v, 0, &owner);
 		if (!owner) vec = (int)v;
 	}
-	if (vec >= 0) irq_register((uint32_t)vec, h);
+	if (vec >= 0) irq_register_chip((uint32_t)vec, h, name, "PCI-MSI");
 	spin_unlock_irq(&lock, f);
 	if (vec >= 0 && pci_msi_enable(bus, dev, fn, (uint8_t)vec) != 0) {
-		irq_register((uint32_t)vec, 0);
+		irq_register((uint32_t)vec, 0, NULL);
 		vec = -1;
 	}
 	return vec;

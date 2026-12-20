@@ -53,7 +53,7 @@ void board_irq_init(void)
 	gdt_init(0);
 	idt_init();
 	pic8259_init();
-	irq_register(0x20, pit_handler);
+	irq_register(0x20, pit_handler, "timer");
 	pit_init(TIMER_HZ);
 	lapic_bsp_tick_takeover();
 	ps2_kbd_init();

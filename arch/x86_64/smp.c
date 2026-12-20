@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/kstat.h>
 #include <kernel/hal.h>
 #include <kernel/smp.h>
 #include <kernel/kprintf.h>
@@ -471,6 +472,7 @@ void arch_smp_park_send(int cpu_id)
 void lapic_timer_irq(void)
 {
 	cpu_context_t *c = arch_get_cpu_ctx();
+	kstat_inc(KSTAT_LOC);
 	if (sleep_frozen && c->cpu_id == 0) {   /* asleep: no tick, no timers; the loop looks */
 		sleep_timer_fired = 1;
 		lapic_write(LAPIC_EOI, 0);
@@ -649,6 +651,7 @@ static void cpumask_atomic_clear(int cpu, cpumask_t *m)
 /* Vector 0xF2 handler: flush the whole non-global TLB (CR3 reload) and ack. */
 void tlb_shootdown_handler(void)
 {
+	kstat_inc(KSTAT_TLB);
 	uint64_t cr3;
 	__asm__ volatile("mov %%cr3, %0; mov %0, %%cr3" : "=r"(cr3) :: "memory");
 	int self = (int)arch_get_cpu_ctx()->cpu_id;

@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/kstat.h>
 #include <kernel/smp.h>
 #include <kernel/hal.h>
 #include <kernel/tick.h>
@@ -194,6 +195,9 @@ void smp_membarrier(void)
  * from every IPI entry — the SGI handler below (aarch64) and the x86 IPI stub. */
 void smp_ipi_membarrier_ack(void)
 {
+	/* every IPI comes through here: a barrier request is a function call,
+	 * anything else the reschedule it shares the vector with */
+	kstat_inc(membarrier_req ? KSTAT_CAL : KSTAT_RES);
 	if (membarrier_req) {
 		smp_mb();
 		atomic_fetch_add32(&membarrier_acks, 1);

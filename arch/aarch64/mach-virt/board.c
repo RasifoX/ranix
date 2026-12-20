@@ -50,10 +50,10 @@ void board_irq_init(void)
 	config.gic_dist_base = (uint64_t)ioremap(config.gic_dist_base, 0x1000, VM_READ | VM_WRITE | VM_NOCACHE | VM_DEVICE);
 	config.gic_cpu_base  = (uint64_t)ioremap(config.gic_cpu_base,  0x2000, VM_READ | VM_WRITE | VM_NOCACHE | VM_DEVICE);
 	irqchip_init(config.gic_dist_base, config.gic_cpu_base);
-	irq_register(27, timer_handler);
+	irq_register(27, timer_handler, "arch_timer");
 	irqchip_enable_irq(27);
 	timer_init(TIMER_HZ);
-	irq_register(0, smp_ipi_handler);  /* SGI #0 = reschedule IPI */
+	irq_register(0, smp_ipi_handler, "IPI");  /* SGI #0 = reschedule IPI */
 	pl011_irq_init();
 }
 

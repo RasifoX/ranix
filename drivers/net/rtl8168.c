@@ -1067,7 +1067,7 @@ void rtl8168_init(void)
     /* MSI is checked on the 8168H only; the others stay polled */
     int msi = r->fam->g_plus && pci_msi_enable(r->bus, r->dev, r->fn, VEC_MSI_FIRST) == 0;
     if (msi) {
-        irq_register(VEC_MSI_FIRST, rtl_irq);
+        irq_register_chip(VEC_MSI_FIRST, rtl_irq, "r8169", "PCI-MSI");
         wr16(r, REG_IMR, IMR_RX);
     }
 

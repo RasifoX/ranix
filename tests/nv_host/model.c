@@ -162,10 +162,10 @@ uint8_t pci_find_cap(uint8_t b, uint8_t d, uint8_t f, uint8_t id)
 	return 0;
 }
 
-int pci_msi_attach(uint8_t b, uint8_t d, uint8_t f, irq_handler_t h)
+int pci_msi_attach(uint8_t b, uint8_t d, uint8_t f, irq_handler_t h, const char *name)
 {
 	fnm_t *x = fnm(b, d, f);
-	assert(x && h);
+	assert(x && h && name);
 	m.msi_attaches++;
 	m.msi_handler = h;
 	if (!pci_find_cap(b, d, f, PCI_CAP_MSI)) return -1;

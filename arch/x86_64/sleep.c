@@ -141,7 +141,7 @@ int rtc_wakealarm_set(int64_t at)
 	rtc_af = 0;
 	alarm_at = at;
 	cmos_wr(0x0B, (uint8_t)(b | 0x20));         /* AIE */
-	if (!rtc_irq_on) { irq_register(0x28, rtc_irq); rtc_irq_on = 1; }
+	if (!rtc_irq_on) { irq_register(0x28, rtc_irq, "rtc0"); rtc_irq_on = 1; }
 	irq_restore(f);
 	return 0;
 }

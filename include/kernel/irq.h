@@ -9,13 +9,17 @@
 typedef void (*irq_handler_t)(void);
 
 void irq_init(void);
-void irq_register(uint32_t irq, irq_handler_t handler);
+/* name: the driver's, as /proc/interrupts shows it ("ahci", "i8042") */
+void irq_register(uint32_t irq, irq_handler_t handler, const char *name);
+void irq_register_chip(uint32_t irq, irq_handler_t handler, const char *name, const char *chip);
+const char *irq_name(uint32_t irq, const char **chip);
+uint32_t irq_slots(void);   /* numbers irq_stat answers for: 0 .. irq_slots()-1 */
 void irq_handle(uint32_t irq);
 uint64_t irq_stat(uint32_t irq, int cpu, uint64_t *handler);
 void irq_dispatch(uint32_t irq);
 /* Route a PCI device's MSI to a free vector and register h for it: the vector,
  * or <0 (no MSI on this architecture or device, or no vector left; poll instead). */
-int  pci_msi_attach(uint8_t bus, uint8_t dev, uint8_t fn, irq_handler_t h);
+int  pci_msi_attach(uint8_t bus, uint8_t dev, uint8_t fn, irq_handler_t h, const char *name);
 void irq_enable(void);
 void irq_disable(void);
 uint64_t irq_save(void);

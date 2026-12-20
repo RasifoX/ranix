@@ -223,7 +223,7 @@ void uart16550_irq_init(void)
 	if (uart_absent) return;
 	outb(MCR, 0x0B);          /* DTR + RTS + OUT2 (gate IRQ to PIC) */
 	outb(IER, IER_RX);        /* received data; THR empty when output is queued */
-	irq_register(COM1_VEC, uart16550_irq_handler);
+	irq_register(COM1_VEC, uart16550_irq_handler, "serial");
 	irqchip_enable_irq(COM1_VEC);
 	uint64_t f = spin_lock_irq(&tx_lock);
 	tx_irq = 1;
