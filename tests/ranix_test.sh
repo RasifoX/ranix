@@ -1607,6 +1607,8 @@ check "c-compat"       "OK"  "$(timeout 5 /bin/test_compat 2>/dev/null | tail -1
 check "c-ptrace2"     "OK" "$(timeout 40 /bin/test_ptrace2 2>&1 | tail -1)"
 check "c-sarestart"   "OK" "$(timeout 20 /bin/test_sarestart 2>&1 | tail -1)"
 check "c-ifioctl"      "OK"  "$(timeout 5 /bin/test_ifioctl 2>/dev/null | tail -1)"
+check "c-ethtoolglink" "OK"  "$(timeout 5 /bin/test_ethtoolglink 2>/dev/null | tail -1)"
+check "c-udp6pktinfo"  "OK"  "$(timeout 5 /bin/test_udp6pktinfo 2>/dev/null | tail -1)"
 # set*id rights and filesystem ids (W's audit, AC's fixes): failures print their lines
 CR=$(timeout 15 /bin/test_setxid_caps 2>&1); echo "$CR" | grep -v "^OK$" | sed 's/^/  setxid-caps: /'
 check "c-setxid-caps"  "OK"  "$(echo "$CR" | tail -1)"

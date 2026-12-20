@@ -698,9 +698,14 @@ int sock_mc6_joined(struct net_namespace *ns, int ifindex, const in6_addr_t *gro
 
 /* ── UDP delivery ────────────────────────────────────────── */
 
-void sock_udp6_deliver(struct net_namespace *ns, const in6_addr_t *src, uint16_t src_port,
-                       uint16_t dst_port, const void *data, uint16_t len)
+/* dev, dst and hops: where it came in, for IPV6_PKTINFO and IPV6_HOPLIMIT
+ * (RFC 3542 6). avahi asserts it gets IPV6_PKTINFO on every mDNS datagram,
+ * and aborted on Ranix when the UDP path gave none. */
+void sock_udp6_deliver(netdev_t *dev, const in6_addr_t *src, const in6_addr_t *dst,
+                       uint8_t hops, uint16_t src_port, uint16_t dst_port,
+                       const void *data, uint16_t len)
 {
+    struct net_namespace *ns = dev->net_ns;
     uint64_t f = spin_lock_irq(&gsock_lock);
     socket_t *found = NULL;
     for (int i = 0; i < gsock_cap; i++) {
@@ -722,6 +727,10 @@ void sock_udp6_deliver(struct net_namespace *ns, const in6_addr_t *src, uint16_t
     skb->len      = len;
     skb->src_ip6  = *src;
     skb->src_port = src_port;
+    skb->dst_ip6  = *dst;
+    skb->hop_limit = hops;
+    skb->ll_ifindex = net_ifindex(dev);
+    skb->ip6_info = 1;
 
     if (sock_charge_skb(found, skb) != 0) { skb_free(skb); sock_put(found); return; }
     sock_queue_dgram(found, skb);

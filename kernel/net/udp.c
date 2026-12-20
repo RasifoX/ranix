@@ -64,7 +64,8 @@ void udp6_rx(netdev_t *dev, skb_t *skb, ipv6_hdr_t *ip6)
     if (skb->len < payload_len) { skb_free(skb); return; }
     skb->len = payload_len;
 
-    sock_udp6_deliver(dev->net_ns, &ip6->src, src_port, dst_port, skb->data, payload_len);
+    sock_udp6_deliver(dev, &ip6->src, &ip6->dst, ip6->hop_limit, src_port, dst_port,
+                      skb->data, payload_len);
     skb_free(skb);
 }
 

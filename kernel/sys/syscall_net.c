@@ -762,6 +762,27 @@ static int sock_ioctl_ifconf(uint64_t arg)
     return 0;
 }
 
+/* SIOCETHTOOL. ETHTOOL_GLINK answers whether the device has a carrier, as
+ * every Linux driver does through ethtool_op_get_link. Network managers ask it
+ * to learn whether carrier detection works at all: when it fails they take
+ * the carrier as always on, so NetworkManager ran DHCP on an unassociated
+ * wlan0 and held the boot in NetworkManager-wait-online. A device without a
+ * carrier watcher always has a carrier. Commands a driver lacks get
+ * EOPNOTSUPP, Linux's answer, which libpcap takes as "not offered". */
+#define ETHTOOL_GLINK_ 0x0000000au
+static int sock_ioctl_ethtool(uint64_t arg)
+{
+    struct ifreq r;
+    if (copy_from_user(&r, (void *)(uintptr_t)arg, sizeof(r))) return -EFAULT;
+    netdev_t *d = ifr_dev(&r);
+    if (!d) return -ENODEV;
+    uint32_t v[2];   /* struct ethtool_value: cmd, data */
+    if (copy_from_user(v, r.u.ifru_data, sizeof(uint32_t))) return -EFAULT;
+    if (v[0] != ETHTOOL_GLINK_) return -EOPNOTSUPP;
+    v[1] = (uint32_t)(d->link_up || !d->link_check);
+    return copy_to_user(r.u.ifru_data, v, sizeof(v)) ? -EFAULT : 0;
+}
+
 static int sock_ioctl_vfs(vfs_file_t *file, uint32_t cmd, uint64_t arg)
 {
     socket_t *s = (socket_t *)file->inode->priv;
@@ -778,9 +799,8 @@ static int sock_ioctl_vfs(vfs_file_t *file, uint32_t cmd, uint64_t arg)
         return sock_ioctl_ifconf(arg);
     case SIOCADDRT: case SIOCDELRT:
         return sock_ioctl_rt(cmd, arg);
-    case 0x8946:   /* SIOCETHTOOL: no ethtool commands here; Linux's answer for
-                    * one a driver lacks, which libpcap takes as "not offered" */
-        return -EOPNOTSUPP;
+    case 0x8946:   /* SIOCETHTOOL */
+        return sock_ioctl_ethtool(arg);
     case FIONREAD: {   /* Linux SIOCINQ: a stream's (and seqpacket's) queue, a datagram's next */
         if (s->type == SOCK_STREAM && s->tcp_state == TCP_LISTEN) return -EINVAL;
         int all = s->type == SOCK_STREAM || s->unix_seqpacket;
