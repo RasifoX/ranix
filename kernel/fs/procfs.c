@@ -29,6 +29,7 @@
 #include <kernel/net/netconsole.h>
 #include <kernel/net/ipv6.h>
 #include <kernel/net/route.h>
+#include <kernel/net/arp.h>
 #include <kernel/block.h>
 #include <kernel/hal.h>
 
@@ -1025,6 +1026,7 @@ static int fill_proc_limits(char *buf, size_t sz, int pid);
 #define PROC_F_NET_TCP   21
 #define PROC_F_NET_UDP   22
 #define PROC_F_NET_ROUTE 23
+#define PROC_F_NET_ARP   174   /* /proc/net/arp: the neighbour table (arp.c) */
 #define PROC_F_NET_IF6   24
 #define PROC_F_NET_UNIX  29
 #define PROC_F_NET_PNP   27
@@ -1176,6 +1178,7 @@ static int fill_net_tcp(char *buf, size_t sz);
 static int fill_net_inet6(char *buf, size_t sz, int type);
 static int fill_net_udp(char *buf, size_t sz);
 static int fill_net_route(char *buf, size_t sz);
+static int fill_net_arp(char *buf, size_t sz);
 static int fill_net_if_inet6(char *buf, size_t sz);
 static int fill_net_unix(char *buf, size_t sz);
 static int fill_net_pnp(char *buf, size_t sz);
@@ -1516,6 +1519,7 @@ static int procfs_fill(procfs_inode_priv_t *pr, char *tmp, size_t sz)
 	case PROC_F_NET_TCP6:  n = fill_net_inet6(tmp, sz, SOCK_STREAM); break;
 	case PROC_F_NET_UDP6:  n = fill_net_inet6(tmp, sz, SOCK_DGRAM); break;
 	case PROC_F_NET_ROUTE: n = fill_net_route(tmp, sz); break;
+	case PROC_F_NET_ARP:   n = fill_net_arp(tmp,   sz); break;
 	case PROC_F_NET_IF6:   n = fill_net_if_inet6(tmp, sz); break;
 	case PROC_F_NET_UNIX:  n = fill_net_unix(tmp,  sz); break;
 	case PROC_F_NET_PNP:   n = fill_net_pnp(tmp,   sz); break;
@@ -4155,6 +4159,43 @@ static int fill_net_route(char *buf, size_t sz)
 	return (int)(sz - b.rem);
 }
 
+/* /proc/net/arp: the reader's namespace's neighbours, in Linux's columns.
+ * Flags 0x2 (ATF_COM) is a resolved one; 0x0 one still being asked about. */
+static int fill_net_arp(char *buf, size_t sz)
+{
+	static const char hx[] = "0123456789abcdef";
+	pb_t b = {buf, sz};
+	pb_str(&b, "IP address       HW type     Flags       HW address            Mask     Device\n");
+	arp_neigh_t n;
+	net_namespace_t *ns = current_net_ns();
+	for (int i = 0, r; (r = arp_neigh_get(i, &n)) >= 0; i++) {
+		if (r || n.dev->net_ns != ns) continue;
+		char ip[16], mac[18];
+		int k = 0;
+		for (int o = 3; o >= 0; o--) {
+			unsigned v = (n.ip >> (o * 8)) & 255;
+			if (v >= 100) ip[k++] = (char)('0' + v / 100);
+			if (v >= 10)  ip[k++] = (char)('0' + v / 10 % 10);
+			ip[k++] = (char)('0' + v % 10);
+			if (o) ip[k++] = '.';
+		}
+		ip[k] = 0;
+		for (int m = 0; m < 6; m++) {
+			mac[m * 3] = hx[n.mac[m] >> 4];
+			mac[m * 3 + 1] = hx[n.mac[m] & 15];
+			mac[m * 3 + 2] = m < 5 ? ':' : 0;
+		}
+		pb_pad(&b, ip, 17);
+		pb_str(&b, "0x1         ");
+		pb_str(&b, n.complete ? "0x2         " : "0x0         ");
+		pb_pad(&b, mac, 22);
+		pb_str(&b, "*        ");
+		pb_str(&b, n.dev->name);
+		pb_char(&b, '\n');
+	}
+	return (int)(sz - b.rem);
+}
+
 /* /proc/net/pnp: the DNS servers the DHCP leases gave, in resolv.conf form, as
  * Linux's kernel autoconfig prints them. The kernel's own /etc/resolv.conf goes
  * to the root the boot started in; a root switched to later links its
@@ -4272,6 +4313,7 @@ static const struct { const char *name; int type; } net_files[] = {
 	{ "tcp6",    PROC_F_NET_TCP6  },
 	{ "udp6",    PROC_F_NET_UDP6  },
 	{ "route",   PROC_F_NET_ROUTE },
+	{ "arp",     PROC_F_NET_ARP   },
 	{ "if_inet6",PROC_F_NET_IF6   },
 	{ "unix",    PROC_F_NET_UNIX  },
 	{ "pnp",     PROC_F_NET_PNP   },

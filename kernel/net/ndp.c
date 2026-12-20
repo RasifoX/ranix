@@ -9,47 +9,79 @@
 #include <kernel/lib/string.h>
 #include <kernel/board.h>
 #include <kernel/time.h>
+#include <kernel/sync.h>
+#include <kernel/kprintf.h>
 
-/* ── neighbour cache ─────────────────────────────────────── */
+/* ── neighbour cache ─────────────────────────────────────
+ * As Linux's ndisc: an entry is INCOMPLETE from our solicitation until an
+ * advertisement answers it. An advertisement never makes an entry, it only
+ * completes or refreshes one; solicitations for our addresses and router
+ * advertisements may (they come from the host itself, with its address). */
 
 #define NDP_CACHE_SIZE 64
+#define NDP_INCOMPLETE 1
+#define NDP_COMPLETE   2
 
-typedef struct { in6_addr_t ip; uint8_t mac[6]; int valid; uint32_t age; } ndp_entry_t;
+typedef struct { in6_addr_t ip; uint8_t mac[6]; int state; uint32_t age; } ndp_entry_t;
 static ndp_entry_t ndp_cache[NDP_CACHE_SIZE];
 static uint32_t    ndp_clock;
+static spinlock_t  ndp_lock = SPINLOCK_INIT;
 
-static void ndp_cache_update(const in6_addr_t *ip, const uint8_t *mac)
+/* under ndp_lock */
+static int ndp_find(const in6_addr_t *ip)
 {
-    ndp_clock++;
     for (int i = 0; i < NDP_CACHE_SIZE; i++)
-        if (ndp_cache[i].valid && in6_eq(&ndp_cache[i].ip, ip)) {
-            memcpy(ndp_cache[i].mac, mac, 6);
-            ndp_cache[i].age = ndp_clock;
-            return;
-        }
-    for (int i = 0; i < NDP_CACHE_SIZE; i++)
-        if (!ndp_cache[i].valid) {
-            ndp_cache[i].ip = *ip; ndp_cache[i].age = ndp_clock;
-            memcpy(ndp_cache[i].mac, mac, 6);
-            ndp_cache[i].valid = 1;
-            return;
-        }
-    int oldest = 0;
-    for (int i = 1; i < NDP_CACHE_SIZE; i++)
-        if (ndp_cache[i].age < ndp_cache[oldest].age) oldest = i;
-    ndp_cache[oldest].ip = *ip; ndp_cache[oldest].age = ndp_clock;
-    memcpy(ndp_cache[oldest].mac, mac, 6);
-    ndp_cache[oldest].valid = 1;
+        if (ndp_cache[i].state && in6_eq(&ndp_cache[i].ip, ip)) return i;
+    return -1;
 }
 
+/* under ndp_lock: a free slot, else the least recently used one */
+static int ndp_slot(void)
+{
+    int oldest = 0;
+    for (int i = 0; i < NDP_CACHE_SIZE; i++) {
+        if (!ndp_cache[i].state) return i;
+        if (ndp_cache[i].age < ndp_cache[oldest].age) oldest = i;
+    }
+    return oldest;
+}
+
+/* ip -> mac. create: make the entry when there is none. override: a complete
+ * entry takes a different address (an NA without the O flag only confirms). */
+static void ndp_cache_update(const in6_addr_t *ip, const uint8_t *mac, int create, int override)
+{
+    uint64_t f = spin_lock_irq(&ndp_lock);
+    int i = ndp_find(ip);
+    if (i < 0 && create) {
+        i = ndp_slot();
+        ndp_cache[i].ip = *ip; ndp_cache[i].state = 0;
+    }
+    if (i >= 0 && (ndp_cache[i].state != NDP_COMPLETE || override ||
+                   !memcmp(ndp_cache[i].mac, mac, 6))) {
+        memcpy(ndp_cache[i].mac, mac, 6);
+        ndp_cache[i].state = NDP_COMPLETE;
+        ndp_cache[i].age = ++ndp_clock;
+    }
+    spin_unlock_irq(&ndp_lock, f);
+}
+
+/* 0 with mac_out for a complete entry; else an incomplete one is held for
+ * the answer and -1 returned */
 static int ndp_cache_get(const in6_addr_t *ip, uint8_t *mac_out)
 {
-    for (int i = 0; i < NDP_CACHE_SIZE; i++)
-        if (ndp_cache[i].valid && in6_eq(&ndp_cache[i].ip, ip)) {
-            memcpy(mac_out, ndp_cache[i].mac, 6);
-            return 0;
-        }
-    return -1;
+    uint64_t f = spin_lock_irq(&ndp_lock);
+    int i = ndp_find(ip), rc = -1;
+    if (i >= 0 && ndp_cache[i].state == NDP_COMPLETE) {
+        memcpy(mac_out, ndp_cache[i].mac, 6);
+        ndp_cache[i].age = ++ndp_clock;
+        rc = 0;
+    } else if (i < 0) {
+        i = ndp_slot();
+        ndp_cache[i].ip = *ip; ndp_cache[i].state = NDP_INCOMPLETE;
+        ndp_cache[i].age = ++ndp_clock;
+    }
+    spin_unlock_irq(&ndp_lock, f);
+    return rc;
 }
 
 /* ── ND option helpers ───────────────────────────────────── */
@@ -183,24 +215,37 @@ void ndp_rx_ns(netdev_t *dev, ipv6_hdr_t *ip6, const void *msg, uint16_t len)
     in6_addr_t target;
     memcpy(target.s6, m + 8, 16);
 
-    /* record the solicitor so the NA (and later traffic) can reach it */
+    /* only a solicitation for one of our addresses is ours to answer, and
+     * only its sender is recorded (so the NA and later traffic reach it) */
+    if (in6_is_mcast(&target) || !ipv6_addr_owned(dev, &target)) return;
     const uint8_t *slla = nd_find_opt(m + 24, (uint16_t)(len - 24), ND_OPT_SLLA);
-    if (slla && !in6_is_unspec(&ip6->src)) ndp_cache_update(&ip6->src, slla);
-
-    /* answer only if the solicitation targets one of our addresses */
-    if (ipv6_addr_owned(dev, &target))
-        ndp_send_na(dev, &target, &ip6->src);
+    if (slla && !in6_is_unspec(&ip6->src) && !(slla[0] & 1)) ndp_cache_update(&ip6->src, slla, 1, 1);
+    ndp_send_na(dev, &target, &ip6->src);
 }
 
-void ndp_rx_na(netdev_t *dev, const void *msg, uint16_t len)
+/* As Linux's ndisc_recv_na: a multicast target, or a solicited answer sent to
+ * a group, is malformed; one for our own address is another host's (logged);
+ * the rest complete an entry we asked about or refresh a known one. */
+void ndp_rx_na(netdev_t *dev, ipv6_hdr_t *ip6, const void *msg, uint16_t len)
 {
-    (void)dev;
     if (len < 24) return;
     const uint8_t *m = msg;
     in6_addr_t target;
     memcpy(target.s6, m + 8, 16);
+    int solicited = m[4] & 0x40, override = m[4] & 0x20;
+    if (in6_is_mcast(&target) || (solicited && in6_is_mcast(&ip6->dst))) return;
     const uint8_t *tlla = nd_find_opt(m + 24, (uint16_t)(len - 24), ND_OPT_TLLA);
-    if (tlla) ndp_cache_update(&target, tlla);
+    if (ipv6_addr_owned(dev, &target)) {
+        static uint64_t last;
+        if (tlla && memcmp(tlla, dev->mac, 6) &&
+            (!last || kernel_ticks >= last + 10ULL * TIMER_HZ)) {
+            last = kernel_ticks;
+            kprintf(KERN_WARN "ndp: %s: an address of ours is advertised by %02x:%02x:%02x:%02x:%02x:%02x\n",
+                    dev->name, tlla[0], tlla[1], tlla[2], tlla[3], tlla[4], tlla[5]);
+        }
+        return;
+    }
+    if (tlla && !(tlla[0] & 1)) ndp_cache_update(&target, tlla, 0, override);
 }
 
 /* a lifetime in seconds as a kernel_ticks deadline; all ones is forever (0) */
@@ -218,6 +263,7 @@ void ndp_rx_ra(netdev_t *dev, ipv6_hdr_t *ip6, const void *msg, uint16_t len)
      * raw socket) says the kernel learns nothing from them, as Linux. There is
      * no IPv6 forwarding here, so 1 and 2 mean the same: take them. */
     if (!dev->ip6_cnf.accept_ra || dev->ip6_cnf.disable_ipv6) return;
+    if (!in6_is_ll(&ip6->src)) return;    /* a router speaks from its link-local address (RFC 4861 6.1.2) */
     const uint8_t *m = msg;
     uint16_t router_lifetime = ((uint16_t)m[6] << 8) | m[7];
 
@@ -263,6 +309,6 @@ void ndp_rx_ra(netdev_t *dev, ipv6_hdr_t *ip6, const void *msg, uint16_t len)
         dev->ip6_has_router = 1;
         dev->ip6_router_until = lifetime_until(router_lifetime);
         const uint8_t *slla = nd_find_opt(opts, olen, ND_OPT_SLLA);
-        if (slla) ndp_cache_update(&ip6->src, slla);
+        if (slla && !(slla[0] & 1)) ndp_cache_update(&ip6->src, slla, 1, 1);
     }
 }

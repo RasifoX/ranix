@@ -173,6 +173,7 @@ void net_ns_put(net_namespace_t *ns)
     spin_unlock_irq(&netns_lock, f);
     if (last) {
         netdev_unregister(&ns->lo);   /* its private loopback */
+        arp_forget_dev(&ns->lo);
         f = spin_lock_irq(&netns_lock);
         ns->dying_next = ns_dying;
         ns_dying = ns;

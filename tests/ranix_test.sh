@@ -673,6 +673,7 @@ check "c-ipcmux"          "OK"                 "$(timeout 20 /bin/test_ipcmux 2>
 # a connect to a local address no neighbour answers: EHOSTUNREACH in about 3 s, as Linux
 AF=$(timeout 30 /bin/test_arpfail 2>&1); echo "$AF" | grep -v "^OK$" | sed 's/^/  arpfail: /'
 check "c-arpfail"         "OK"                 "$(echo "$AF" | tail -1)"
+check "c-arpcheck"        "OK"                 "$(timeout 60 /bin/test_arpcheck 2>&1 | tail -1)"
 # x86_64: mmap above 32 TB, ASan's shadow range free, MAP_32BIT below 2 GB
 AL=$(timeout 20 /bin/test_asanlayout 2>&1); echo "$AL" | grep -v "^OK$" | sed 's/^/  asanlayout: /'
 check "c-asanlayout"      "OK"                 "$(echo "$AL" | tail -1)"

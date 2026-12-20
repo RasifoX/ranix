@@ -42,7 +42,7 @@ void icmpv6_rx(netdev_t *dev, skb_t *skb, ipv6_hdr_t *ip6)
     case ICMP6_NEIGH_SOL: if (ip6->hop_limit != 255) break;
                           ndp_rx_ns(dev, ip6, skb->data, skb->len); break;
     case ICMP6_NEIGH_ADV: if (ip6->hop_limit != 255) break;
-                          ndp_rx_na(dev, skb->data, skb->len);      break;
+                          ndp_rx_na(dev, ip6, skb->data, skb->len); break;
     case ICMP6_ROUTER_ADV: if (ip6->hop_limit != 255) break;
                            ndp_rx_ra(dev, ip6, skb->data, skb->len); break;
     default: break;   /* router solicitation etc. — we are a host, ignore */

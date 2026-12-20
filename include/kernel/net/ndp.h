@@ -21,7 +21,7 @@ void ndp_send_rs(netdev_t *dev);
  * the ICMPv6 header, len is the ICMPv6 message length. eth_src is the sender's
  * link-layer address (Ethernet source) for the solicitor's neighbour entry. */
 void ndp_rx_ns(netdev_t *dev, ipv6_hdr_t *ip6, const void *msg, uint16_t len);
-void ndp_rx_na(netdev_t *dev, const void *msg, uint16_t len);
+void ndp_rx_na(netdev_t *dev, ipv6_hdr_t *ip6, const void *msg, uint16_t len);
 void ndp_rx_ra(netdev_t *dev, ipv6_hdr_t *ip6, const void *msg, uint16_t len);
 
 #endif
