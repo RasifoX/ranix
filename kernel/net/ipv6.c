@@ -227,6 +227,7 @@ int ipv6_addr_add(netdev_t *dev, const in6_addr_t *a, uint8_t plen, uint32_t fla
         }
         if (c) {
             ipv6_conf_set(c, plen, flags, valid, pref);
+            c->noroute = 0;   /* added again: its prefix route with it, as Linux */
             spin_unlock_irq(&ip6_conf_lock, f);
             return 0;
         }
@@ -266,6 +267,16 @@ int ipv6_addr_del(netdev_t *dev, const in6_addr_t *a, uint8_t plen)
     }
     if (ipv6_addr_owned(dev, a)) return -EOPNOTSUPP;
     return -EADDRNOTAVAIL;
+}
+
+void ipv6_conf_unroute(netdev_t *dev, const in6_addr_t *net, uint8_t plen)
+{
+    uint64_t f = spin_lock_irq(&ip6_conf_lock);
+    for (uint32_t i = 0; i < dev->ip6_conf_n; i++) {
+        netaddr6_t *c = &dev->ip6_conf[i];
+        if (c->plen == plen && in6_prefix_eq(&c->addr, net, plen)) c->noroute = 1;
+    }
+    spin_unlock_irq(&ip6_conf_lock, f);
 }
 
 void ipv6_addr_expire(netdev_t *dev)
@@ -313,33 +324,17 @@ in6_addr_t ipv6_src_for(netdev_t *dev, const in6_addr_t *dst)
     return in6_is_unspec(&best) ? src : best;
 }
 
-/* dst on one of our links: SLAAC's /64, or the prefix of an address root
- * added (unless it said noprefixroute, as Linux then adds no route for it) */
-static int ipv6_on_link(netdev_t *dev, const in6_addr_t *dst)
-{
-    if (!in6_is_unspec(&dev->ip6) && memcmp(dst->s6, dev->ip6.s6, 8) == 0) return 1;
-    if (!dev->ip6_conf_n) return 0;
-    int r = 0;
-    uint64_t f = spin_lock_irq(&ip6_conf_lock);
-    for (uint32_t i = 0; i < dev->ip6_conf_n && !r; i++) {
-        netaddr6_t *c = &dev->ip6_conf[i];
-        r = !(c->flags & IN6_IFA_F_NOPREFIXROUTE) && in6_prefix_eq(dst, &c->addr, c->plen);
-    }
-    spin_unlock_irq(&ip6_conf_lock, f);
-    return r;
-}
-
-/* Can we reach dst at all? Loopback, link-local, multicast and on-link globals
- * are always reachable; an off-link global needs a default router. Used by
- * connect()/sendto() to fail fast (EHOSTUNREACH) instead of blocking on a SYN
- * that can never be resolved — this is what lets AF_UNSPEC fall back to IPv4. */
+/* Can we reach dst at all? Loopback, multicast and our own addresses always;
+ * anything else needs a route through dev (route6.c: on-link prefixes,
+ * fe80::/64, a default router, root's). Used by connect()/sendto() to fail
+ * fast (EHOSTUNREACH) instead of blocking on a SYN that can never be resolved:
+ * this is what lets AF_UNSPEC fall back to IPv4. */
 int ipv6_reachable(netdev_t *dev, const in6_addr_t *dst)
 {
     if (!dev || dev->ip6_cnf.disable_ipv6) return 0;
-    if (in6_eq(dst, &in6addr_loopback) || in6_is_ll(dst) || in6_is_mcast(dst))
-        return 1;
-    if (ipv6_addr_owned(dev, dst) || ipv6_on_link(dev, dst)) return 1;
-    return dev->ip6_has_router;
+    if (in6_eq(dst, &in6addr_loopback) || in6_is_mcast(dst)) return 1;
+    if (ipv6_addr_owned(dev, dst)) return 1;
+    return route6_lookup(dev->net_ns, dst, dev, NULL) != NULL;
 }
 
 static int ipv6_for_us(netdev_t *dev, const in6_addr_t *dst)
@@ -499,7 +494,9 @@ void ipv6_rx(netdev_t *dev, skb_t *skb)
 /* resolve next-hop link-layer address for an IPv6 header already built, ship it */
 static int ipv6_xmit(netdev_t *dev, skb_t *skb, const in6_addr_t *dst)
 {
-    if (in6_eq(dst, &in6addr_loopback) || ipv6_addr_owned(dev, dst)) {
+    /* loopback has no neighbours: whatever a route sends through it comes
+     * back in (and is dropped there unless it is ours), as Linux's lo */
+    if (in6_eq(dst, &in6addr_loopback) || dev == &dev->net_ns->lo || ipv6_addr_owned(dev, dst)) {
         eth_hdr_t *eh = (eth_hdr_t *)skb_push(skb, sizeof(eth_hdr_t));
         memcpy(eh->dst, dev->mac, 6);
         memcpy(eh->src, dev->mac, 6);
@@ -512,10 +509,9 @@ static int ipv6_xmit(netdev_t *dev, skb_t *skb, const in6_addr_t *dst)
         dmac[0] = 0x33; dmac[1] = 0x33;
         memcpy(dmac + 2, dst->s6 + 12, 4);   /* 33:33 + low 32 bits of the group */
     } else {
-        const in6_addr_t *nh = dst;
-        if (!in6_is_ll(dst) && !ipv6_on_link(dev, dst) && dev->ip6_has_router)
-            nh = &dev->ip6_router;
-        if (ndp_lookup(dev, nh, dmac) != 0) { skb_free(skb); return -1; } /* NS sent */
+        in6_addr_t nh = *dst;   /* no route: asked for on the link all the same */
+        route6_lookup(dev->net_ns, dst, dev, &nh);
+        if (ndp_lookup(dev, &nh, dmac) != 0) { skb_free(skb); return -1; } /* NS sent */
     }
     eth_hdr_t *eh = (eth_hdr_t *)skb_push(skb, sizeof(eth_hdr_t));
     memcpy(eh->dst, dmac, 6);

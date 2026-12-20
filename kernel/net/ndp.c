@@ -245,6 +245,7 @@ void ndp_rx_ra(netdev_t *dev, ipv6_hdr_t *ip6, const void *msg, uint16_t len)
         if (valid) {
             dev->ip6 = g;
             dev->ip6_valid_until = lifetime_until(valid);
+            dev->ip6_slaac_noroute = 0;     /* advertised again: its route too, as Linux */
         } else if (in6_eq(&dev->ip6, &g)) {   /* lifetime 0: the prefix is gone (RFC 4862) */
             memset(&dev->ip6, 0, sizeof(dev->ip6));
             dev->ip6_valid_until = 0;

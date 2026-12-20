@@ -103,6 +103,7 @@ typedef struct {
     uint64_t    valid_until;   /* kernel_ticks it lapses at, 0 = forever */
     uint64_t    pref_until;    /* kernel_ticks it turns deprecated at, 0 = never */
     uint64_t    cstamp;        /* kernel_ticks it was added at */
+    uint8_t     noroute;       /* root deleted its prefix route (route6.c) */
 } netaddr6_t;
 
 /* net.ipv6.conf.NAME: the IPv6 settings of one device, and the namespace's
@@ -172,6 +173,8 @@ typedef struct netdev {
     uint8_t     addr_gen_mode;        /* IPv6 IFLA_INET6_ADDR_GEN_MODE, as set over rtnetlink (0 eui64) */
     int         conf_tag;             /* net.ipv4.conf.NAME.tag: a label, as Linux's (no effect) */
     ip6_cnf_t   ip6_cnf;              /* net.ipv6.conf.NAME */
+    uint8_t     ip6_ll_noroute;       /* root deleted the kernel's fe80::/64 (route6.c) */
+    uint8_t     ip6_slaac_noroute;    /* root deleted the SLAAC prefix's route */
 } netdev_t;
 
 /* the device's IPv4 MTU: 1280..1500 (no device here carries more) */
@@ -204,6 +207,8 @@ typedef struct net_namespace {
     int           conf_default_tag;   /* net.ipv4.conf.default.tag: a new device's */
     ip6_cnf_t     ip6_cnf_all;        /* net.ipv6.conf.all */
     ip6_cnf_t     ip6_cnf_default;    /* net.ipv6.conf.default: a new device's */
+    struct route6 *rt6;               /* root's IPv6 routes: rt6_n of rt6_cap (route6.c) */
+    uint32_t      rt6_n, rt6_cap;
 } net_namespace_t;
 
 extern net_namespace_t init_net_ns;

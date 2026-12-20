@@ -91,5 +91,44 @@ int        ipv6_addr_add(netdev_t *dev, const in6_addr_t *a, uint8_t plen, uint3
 int        ipv6_addr_del(netdev_t *dev, const in6_addr_t *a, uint8_t plen);
 /* drop root's addresses whose valid lifetime has ended */
 void       ipv6_addr_expire(netdev_t *dev);
+/* root deleted the route of prefix net/plen: root's addresses in it keep no
+ * route (until they are added again) */
+void       ipv6_conf_unroute(netdev_t *dev, const in6_addr_t *net, uint8_t plen);
+
+/* ── routes (route6.c) ── */
+#define RT6_PROTO_KERNEL   2      /* rtnetlink's RTPROT_KERNEL */
+#define RT6_PROTO_RA       9      /* RTPROT_RA: learned from a Router Advertisement */
+#define RT6_METRIC_KERNEL  256    /* Linux's IP6_RT_PRIO_ADDRCONF */
+#define RT6_METRIC_RA      1024   /* Linux's default router metric */
+#define RT6_METRIC_USER    1024   /* IP6_RT_PRIO_USER: root's when it gives none */
+/* what made a route: the kernel, from one thing a device has, or root */
+#define RT6_ROOT      0
+#define RT6_K_LO      1   /* lo's ::1/128 */
+#define RT6_K_CONF    2   /* the prefix of an address root added */
+#define RT6_K_SLAAC   3   /* the /64 of the SLAAC address */
+#define RT6_K_LL      4   /* fe80::/64 */
+#define RT6_K_DEFAULT 5   /* default via the router that advertised itself */
+typedef struct route6 {
+    in6_addr_t dst;       /* masked to plen */
+    in6_addr_t gw;        /* next hop when has_gw, else the destination is on the link */
+    netdev_t  *dev;
+    uint32_t   metric;    /* lower wins between routes of one prefix */
+    uint8_t    plen;
+    uint8_t    has_gw;
+    uint8_t    proto;     /* RTPROT_*, as given */
+    uint8_t    kind;      /* RT6_ROOT or RT6_K_* */
+} route6_t;
+/* every route of ns, the kernel's then root's; fn returning non-zero stops it */
+int        route6_walk(net_namespace_t *ns, int (*fn)(const route6_t *, void *), void *arg);
+/* the device for dst (only oif's routes when oif is given) and in *nexthop
+ * the neighbour to hand it to; NULL when no route matches */
+netdev_t  *route6_lookup(net_namespace_t *ns, const in6_addr_t *dst, netdev_t *oif, in6_addr_t *nexthop);
+/* root's route: RT_ADD, RT_REPLACE or RT_CHANGE (route.h); the same route is
+ * the same prefix, metric and device */
+int        route6_add(net_namespace_t *ns, const route6_t *r, int mode);
+/* the first route matching r's prefix and its non-zero fields; -ESRCH none */
+int        route6_del(net_namespace_t *ns, const route6_t *r);
+void       route6_flush_dev(netdev_t *dev);   /* root's routes through dev go */
+void       route6_free(net_namespace_t *ns);  /* the namespace goes */
 
 #endif

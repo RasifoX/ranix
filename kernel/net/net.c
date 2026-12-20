@@ -193,6 +193,7 @@ static void net_ns_reap(void)
         while ((skb = netdev_rx_dequeue(&ns->lo)) != NULL) skb_free(skb);
         if (ns->owner) user_ns_put(ns->owner);
         ipv6_conf_free(&ns->lo);
+        route6_free(ns);
         kfree(ns->unix_reg);
         kfree(ns);
         ns = next;
@@ -582,7 +583,8 @@ netdev_t *net_route_dev6(const in6_addr_t *dst, netdev_t *oif)
      * added to lo, or to a device that is not the default one) */
     netdev_t *own = ipv6_addr_dev(current_net_ns(), dst);
     if (own) return own;
-    return net_default_dev();
+    netdev_t *d = route6_lookup(current_net_ns(), dst, NULL, NULL);
+    return d ? d : net_default_dev();   /* none: ipv6_reachable says so */
 }
 
 /* `ip link set dev X up|down` (SIOCSIFFLAGS, RTM_NEWLINK). Down: every route
@@ -623,12 +625,14 @@ void ipv6_dev_set_disabled(netdev_t *d, int disable)
     d->ip6_cnf.disable_ipv6 = disable;
     if (disable) {
         ipv6_conf_free(d);                        /* root's addresses */
+        route6_flush_dev(d);                      /* and routes */
         ipv6_autoconf_forget(d, "ipv6 disabled"); /* SLAAC's, the default router */
         memset(&d->ip6_ll, 0, sizeof(d->ip6_ll));
         if (lo) memset(&d->ip6, 0, sizeof(d->ip6));   /* ::1 */
         return;
     }
     if (lo) { d->ip6 = in6addr_loopback; return; }
+    d->ip6_ll_noroute = 0;                        /* fe80::/64 is the link's again */
     if (d->addr_gen_mode != 1)                    /* IN6_ADDR_GEN_MODE_NONE: root makes its own */
         ipv6_linklocal_from_mac(d->mac, &d->ip6_ll);
     if (netdev_usable(d)) ndp_send_rs(d);
@@ -642,9 +646,11 @@ int net_set_admin_up(netdev_t *d, int up)
     if (up) {
         if (d->link_check) d->link_up = 0;   /* the watcher renews it all, RS included */
         else ndp_send_rs(d);                 /* none: ask the routers here at once */
+        d->ip6_ll_noroute = 0;               /* fe80::/64 comes back, as Linux */
         route4_sync_dev(d);
     } else {
         route4_flush_dev(d);
+        route6_flush_dev(d);                 /* root's IPv6 routes through it too */
         ipv6_autoconf_forget(d, "set down");
     }
     kprintf(KERN_INFO "%s: set %s by root\n", d->name, up ? "up" : "down");

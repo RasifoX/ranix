@@ -425,18 +425,22 @@ static void nl_route4(nl_out_t *o, uint16_t flags, nl_route_t m, int ifindex,
     nl_end(o);
 }
 
-static void nl_route6(nl_out_t *o, uint8_t dst_len, const void *dst, const void *gw, int ifindex)
+/* one IPv6 route, as Linux's rt6_fill_node puts it */
+static int nl_route6(const route6_t *r, void *arg)
 {
-    nl_route_t m = { .family = AF_INET6, .dst_len = dst_len, .table = TABLE_MAIN,
-                     .protocol = gw ? PROTO_BOOT : PROTO_KERNEL,
-                     .scope = SCOPE_UNIVERSE, .type = RTN_UNICAST_ };
+    nl_out_t *o = arg;
+    if (r->dev->admin_down) return 0;   /* set down: its routes are gone, as Linux */
+    nl_route_t m = { .family = AF_INET6, .dst_len = r->plen, .table = TABLE_MAIN,
+                     .protocol = r->proto, .scope = SCOPE_UNIVERSE, .type = RTN_UNICAST_ };
     nl_begin(o, RTM_NEWROUTE, NLF_MULTI);
     nl_put(o, &m, sizeof(m));
     nl_attr_u32(o, RTA_TABLE, m.table);
-    if (dst_len) nl_attr(o, RTA_DST, dst, 16);
-    if (gw)      nl_attr(o, RTA_GATEWAY, gw, 16);
-    nl_attr_u32(o, RTA_OIF, (uint32_t)ifindex);
+    if (r->plen)   nl_attr(o, RTA_DST, &r->dst, 16);
+    nl_attr_u32(o, RTA_PRIORITY, r->metric);
+    if (r->has_gw) nl_attr(o, RTA_GATEWAY, &r->gw, 16);
+    nl_attr_u32(o, RTA_OIF, (uint32_t)net_ifindex(r->dev));
     nl_end(o);
+    return o->err;
 }
 
 /* The IPv4 table (route.c), then loopback's local 127/8 route */
@@ -457,36 +461,9 @@ static void nl_dump_routes4(nl_out_t *o)
     nl_route4(o, NLF_MULTI, m, net_ifindex(lo), lo->ip & lo->mask, 0, lo->ip, 0);
 }
 
-static void nl_dump_routes6(nl_out_t *o, netdev_t *d, int ifindex)
+static void nl_dump_routes6(nl_out_t *o)
 {
-    in6_addr_t net;
-    /* root's addresses: each prefix's route, unless it said noprefixroute */
-    netaddr6_t c;
-    for (uint32_t i = 0; !o->err && ipv6_conf_get(d, i, &c) == 0; i++) {
-        if (c.flags & IN6_IFA_F_NOPREFIXROUTE) continue;
-        memset(&net, 0, sizeof(net));
-        for (unsigned b = 0; b < 16; b++) {
-            unsigned keep = c.plen > b * 8 ? c.plen - b * 8 : 0;
-            net.s6[b] = keep >= 8 ? c.addr.s6[b] : (uint8_t)(c.addr.s6[b] & (0xff00 >> keep));
-        }
-        nl_route6(o, c.plen, &net, NULL, ifindex);
-    }
-    if (dev_is_lo(d)) {
-        if (!in6_is_unspec(&d->ip6)) nl_route6(o, 128, &d->ip6, NULL, ifindex);
-        return;
-    }
-    if (d->ip6_cnf.disable_ipv6) return;   /* IPv6 off: no route through it, as Linux */
-    if (!in6_is_unspec(&d->ip6)) {
-        memset(&net, 0, sizeof(net));
-        memcpy(&net, &d->ip6, 8);
-        nl_route6(o, 64, &net, NULL, ifindex);
-    }
-    /* fe80::/64: link-local destinations are reached on the link itself,
-     * whether or not the device still has a link-local address of its own */
-    memset(&net, 0, sizeof(net));
-    net.s6[0] = 0xfe; net.s6[1] = 0x80;
-    nl_route6(o, 64, &net, NULL, ifindex);
-    if (d->ip6_has_router) nl_route6(o, 0, NULL, &d->ip6_router, ifindex);
+    route6_walk(o->s->net_ns, nl_route6, o);
 }
 
 /* attribute `want` inside the attribute run p[0..len), or NULL */
@@ -597,6 +574,72 @@ static int nl_parse_route(nl_out_t *o, const uint8_t *body, size_t blen, route4_
     return req.flags & RTNH_F_ONLINK_ ? 1 : 0;
 }
 
+/* The IPv6 route an RTM_NEWROUTE/RTM_DELROUTE names. As Linux's
+ * rtm_to_fib6_config: the prefix in RTA_DST (masked to its length), the
+ * device in RTA_OIF, the gateway in RTA_GATEWAY, the metric in RTA_PRIORITY;
+ * the main table only. 1 when the request says onlink, else 0, or -errno. */
+static int nl_parse_route6(nl_out_t *o, const uint8_t *body, size_t blen, route6_t *r)
+{
+    nl_route_t req;
+    memcpy(&req, body, sizeof(req));
+    if (req.dst_len > 128) return -EINVAL;
+    const uint8_t *at = body + sizeof(req);
+    size_t alen = blen - sizeof(req);
+    uint16_t n = 0;
+    uint32_t v, table = req.table;
+    const void *a;
+    if ((a = nl_find(at, alen, RTA_TABLE, &n)) && n == 4) memcpy(&table, a, 4);
+    if (table != TABLE_UNSPEC && table != TABLE_MAIN) return -EOPNOTSUPP;   /* one table */
+    memset(r, 0, sizeof(*r));
+    r->plen  = req.dst_len;
+    r->proto = req.protocol;
+    if ((a = nl_find(at, alen, RTA_DST, &n)) && n == 16)      memcpy(&r->dst, a, 16);
+    if ((a = nl_find(at, alen, RTA_GATEWAY, &n)) && n == 16)  { memcpy(&r->gw, a, 16); r->has_gw = 1; }
+    if ((a = nl_find(at, alen, RTA_PRIORITY, &n)) && n == 4)  memcpy(&r->metric, a, 4);
+    if ((a = nl_find(at, alen, RTA_OIF, &n)) && n == 4) {
+        memcpy(&v, a, 4);
+        if (v == 0 || !(r->dev = net_dev_in(o->s->net_ns, (int)v - 1))) return -ENODEV;
+    }
+    if (r->has_gw && in6_is_unspec(&r->gw)) r->has_gw = 0;   /* :: is no gateway */
+    return req.flags & RTNH_F_ONLINK_ ? 1 : 0;
+}
+
+/* RTM_NEWROUTE for IPv6: NetworkManager's routes when it runs IPv6 itself
+ * (fe80::/64 and the advertised prefixes on the device, the default via the
+ * router). As Linux: plain unicast in the main table; without a metric 1024;
+ * a gateway must be reachable on a link (a link-local one on the device
+ * given), unless onlink; a device with IPv6 off is EACCES. A preferred source
+ * is not offered: source selection here does not read it. */
+static int nl_new_route6(nl_out_t *o, const nl_hdr_t *h, const uint8_t *body, size_t blen)
+{
+    net_namespace_t *ns = o->s->net_ns;
+    route6_t r;
+    int onlink = nl_parse_route6(o, body, blen, &r);
+    if (onlink < 0) return onlink;
+    if (((const nl_route_t *)body)->type != RTN_UNICAST_) return -EOPNOTSUPP;
+    uint16_t n = 0;
+    if (nl_find(body + sizeof(nl_route_t), blen - sizeof(nl_route_t), RTA_PREFSRC, &n)) return -EOPNOTSUPP;
+    if (!r.metric) r.metric = RT6_METRIC_USER;
+    if (r.has_gw && !onlink) {
+        if (in6_is_ll(&r.gw)) {
+            if (!r.dev) return -EINVAL;   /* a link-local gateway needs its link */
+        } else {
+            in6_addr_t nh;
+            netdev_t *gd = route6_lookup(ns, &r.gw, r.dev, &nh);
+            if (!gd || !in6_eq(&nh, &r.gw)) return -EHOSTUNREACH;   /* not on a link */
+            r.dev = gd;
+        }
+    }
+    if (!r.dev) return -ENODEV;
+    if (r.dev->ip6_cnf.disable_ipv6) return -EACCES;
+    if (r.dev->admin_down) return -ENETDOWN;
+
+    int mode = RT_ADD;
+    if (h->flags & NLF_REPLACE) mode = (h->flags & NLF_CREATE) ? RT_REPLACE : RT_CHANGE;
+    else if (!(h->flags & NLF_CREATE)) mode = RT_CHANGE;
+    return route6_add(ns, &r, mode);
+}
+
 /* RTM_NEWROUTE: `ip route add|replace|change|append`. Only plain unicast
  * routes in the main table; the gateway must be on a link we have a route on
  * (or the request says "onlink"); a preferred source must be the device's own
@@ -604,6 +647,8 @@ static int nl_parse_route(nl_out_t *o, const uint8_t *body, size_t blen, route4_
 static int nl_new_route(nl_out_t *o, const nl_hdr_t *h, const uint8_t *body, size_t blen)
 {
     net_namespace_t *ns = o->s->net_ns;
+    if (blen >= sizeof(nl_route_t) && ((const nl_route_t *)body)->family == AF_INET6)
+        return nl_new_route6(o, h, body, blen);
     route4_t r;
     int onlink = nl_parse_route(o, body, blen, &r);
     if (onlink < 0) return onlink;
@@ -688,6 +733,11 @@ static int nl_change_addr(nl_out_t *o, const nl_hdr_t *h, const uint8_t *body, s
 /* RTM_DELROUTE: `ip route del`; fields left out match anything */
 static int nl_del_route(nl_out_t *o, const uint8_t *body, size_t blen)
 {
+    if (blen >= sizeof(nl_route_t) && ((const nl_route_t *)body)->family == AF_INET6) {
+        route6_t r6;
+        int rc = nl_parse_route6(o, body, blen, &r6);
+        return rc < 0 ? rc : route6_del(o->s->net_ns, &r6);
+    }
     route4_t r;
     int rc = nl_parse_route(o, body, blen, &r);
     if (rc < 0) return rc;
@@ -811,10 +861,9 @@ static void nl_dump(nl_out_t *o, uint16_t type, int family)
             nl_link(o, d, i + 1, NLF_MULTI);
         } else if (type == RTM_GETADDR) {
             nl_dump_addrs(o, d, i + 1, family);
-        } else if (family != AF_INET && !d->admin_down) {
-            nl_dump_routes6(o, d, i + 1);
         }
     }
+    if (type == RTM_GETROUTE && family != AF_INET && !o->err) nl_dump_routes6(o);
     nl_done(o);
 }
 
