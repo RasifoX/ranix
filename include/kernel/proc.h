@@ -239,6 +239,9 @@ typedef struct process {
 	uint8_t         mdwe;              /* PR_SET_MDWE: refuse W+X mappings; inherited, irreversible */
 	int             pdeathsig;    /* prctl(PR_SET_PDEATHSIG): signal on parent death */
 	uint8_t         exit_signal;  /* sent to the parent at exit: 0 SIGCHLD, EXIT_SIG_NONE none, else the clone's choice */
+	uint32_t        self_exec_id;   /* execs this task has made (Linux self_exec_id) */
+	uint32_t        parent_exec_id; /* its parent's self_exec_id when it was made: an exec */
+	                                /* there since turns exit_signal back into SIGCHLD */
 	uint64_t        timer_slack;  /* PR_SET_TIMERSLACK, ns; 0 is the default */
 	uint64_t        timer_slack_default; /* what PR_SET_TIMERSLACK 0 restores; 0 is 50 us */
 	uid_t           fsuid;     /* filesystem uid; fs_uid_set==0 → follows euid */

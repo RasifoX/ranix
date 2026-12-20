@@ -332,6 +332,7 @@ pid_t proc_exec_argv(const char *name, const void *elf_data, size_t elf_len, con
 	}
 
 	p->vm->brk      = ei.load_end;
+	p->vm->start_brk = ei.load_end;
 	p->vm->mmap_next    = ARCH_USER_MMAP_BASE;
 	p->vm->huge1g_next  = HUGE1G_VA_BASE;
 	p->reaped       = 0;
@@ -702,12 +703,22 @@ static uint8_t fork_exit_signal(process_t *parent, uint64_t clone_flags)
 	return (es == 0 || es > NSIG) ? EXIT_SIG_NONE : es == SIGCHLD ? 0 : (uint8_t)es;
 }
 
+/* The exec generation, as Linux copy_process: the child is of its parent's,
+ * and the parent it reports to is the caller, or with CLONE_PARENT (or for a
+ * thread) the caller's own parent, whose generation the caller recorded. */
+static void fork_exec_ids(process_t *child, process_t *parent, int sibling)
+{
+	child->self_exec_id   = parent->self_exec_id;
+	child->parent_exec_id = sibling ? parent->parent_exec_id : parent->self_exec_id;
+}
+
 /* What a forked address space carries over besides its pages: they stay
  * charged where they are, its page tables are new, and so are the copies
  * vm_copy made of pinned pages; the membarrier registrations, as Linux's dup_mm. */
 static void fork_vm_carry(vm_space_t *child, const vm_space_t *parent)
 {
 	child->pt_charged = parent->pt_charged;
+	child->start_brk = parent->start_brk;
 	child->membarrier_reg = parent->membarrier_reg;
 }
 
@@ -777,6 +788,7 @@ static pid_t do_fork(uint64_t clone_flags, uint64_t newsp, struct asess *enter, 
 	copy_creds(child, parent);   /* pdeathsig is NOT inherited */
 	keys_fork(child, parent, 0);
 	child->exit_signal = fork_exit_signal(parent, clone_flags);
+	fork_exec_ids(child, parent, clone_flags & CLONE_PARENT);
 	/* the child's slack, current and default, is the parent's current one */
 	child->timer_slack = child->timer_slack_default = parent->timer_slack ? parent->timer_slack
 	                                                : parent->timer_slack_default;
@@ -975,10 +987,12 @@ pid_t proc_clone_thread(uint64_t newsp, uint64_t tls, uint32_t *ctid, uint32_t *
 	return proc_clone_thread_ex(newsp, tls, ctid, ptid, set_tid, 0, 1);
 }
 
-/* Make a new thread (or clone(CLONE_VM) process) a task, under sched_lock:
- * charge it, give it a tid, write the tid where the caller asked, run it.
- * Returns the tid as the caller sees it, or -EAGAIN/-ENOMEM with nothing
- * published. */
+/* Make a new thread (or clone(CLONE_VM) process) a task: under sched_lock
+ * charge it and give it a tid, then with no lock held write the tid where the
+ * caller asked, then run it. The child is in the table but not on a run queue
+ * in between (READY, which no wakeup touches), as fork holds its child for
+ * CLONE_CHILD_SETTID. Returns the tid as the caller sees it, or
+ * -EAGAIN/-ENOMEM with nothing published. */
 static pid_t thread_publish(process_t *child, process_t *parent, int as_process,
                             uint32_t *ptid, uint32_t *set_tid)
 {
@@ -1019,6 +1033,7 @@ static pid_t thread_publish(process_t *child, process_t *parent, int as_process,
 	proctab[pid] = child;
 	pidns_attach(child, parent->pid_ns ? parent->pid_ns : &init_pid_ns, pid);
 	pid_t vtid = task_vpid(child);
+	spin_unlock_irq(&sched_lock, f);
 	/* Write the real child TID before the child is runnable, for the flags
 	 * that demand it at creation: CLONE_PARENT_SETTID (*ptid) and
 	 * CLONE_CHILD_SETTID (*set_tid). musl keys __tl_lock on
@@ -1028,9 +1043,12 @@ static pid_t thread_publish(process_t *child, process_t *parent, int as_process,
 	 * cleared to 0 (and futex-woken) only on exit. musl points it at the
 	 * global __thread_list_lock; writing the tid into it at creation would
 	 * set the lock to the new thread's own tid, making that thread's
-	 * __tl_lock take the recursive (no-op) path and corrupt the list. */
+	 * __tl_lock take the recursive (no-op) path and corrupt the list.
+	 * Written outside sched_lock: the page may have to be faulted in, swapped
+	 * in or copied, which sleeps and takes the space's locks. */
 	if (ptid)    put_user((uint32_t)vtid, ptid);       /* a fault here is the caller's: Linux ignores it too */
 	if (set_tid) put_user((uint32_t)vtid, set_tid);
+	f = spin_lock_irq(&sched_lock);
 	/* Publish the tid (and all child setup) to memory before the child can
 	 * be observed runnable on another CPU. On weakly-ordered aarch64 a stale
 	 * tid=0 read makes musl's __tl_lock a no-op and corrupts the thread list. */
@@ -1088,6 +1106,7 @@ static pid_t proc_clone_task(uint64_t newsp, uint64_t tls, uint32_t *ctid, uint3
 	child->state        = PROC_READY;
 	copy_creds(child, parent);   /* limits too: they are the group's */
 	keys_fork(child, parent, !as_process);   /* a thread shares the process keyring */
+	fork_exec_ids(child, parent, !as_process);
 	child->cpu_affinity = cpu_affinity_dup(parent->cpu_affinity);
 
 	int nlen = 0;

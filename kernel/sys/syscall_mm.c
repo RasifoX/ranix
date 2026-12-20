@@ -46,6 +46,9 @@ static uint64_t brk_set(process_t *p, uint64_t addr)
 	uint64_t was = vm->brk;
 	uint64_t cur = (was + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
 	if (addr == 0 || !access_ok((void *)addr, 1)) return was;   /* rejects kernel-range brk */
+	/* below the heap's start is the program's own data, not heap to give
+	 * back: refused, the break stays (Linux: brk < mm->start_brk) */
+	if (addr < vm->start_brk) return was;
 
 	uint64_t new_brk = (addr + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
 

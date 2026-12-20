@@ -1850,6 +1850,18 @@ static int policy_known(int policy)
 	return policy == SCHED_NORMAL || policy_rt(policy) || policy == SCHED_BATCH || policy == SCHED_IDLE;
 }
 
+/* The privileges every policy change asks for, on each of its paths
+ * (sched_setscheduler, and sched_setattr's normal and real-time ones), as
+ * Linux __sched_setscheduler: dropping SCHED_RESET_ON_FORK, so an unprivileged
+ * task cannot let its children escape a reset it was given, and leaving
+ * SCHED_IDLE (can_nice). Both take CAP_SYS_NICE; the second RLIMIT_NICE too. */
+static int sched_change_refused(process_t *p, int policy, int reset)
+{
+	if (capable_task(task_current(), CAP_SYS_NICE)) return 0;
+	if (p->sched_reset_on_fork && !reset) return 1;
+	return p->sched_policy == SCHED_IDLE && policy != SCHED_IDLE && !rlimit_nice_ok(p, p->nice);
+}
+
 /* As Linux's sched_setscheduler: BATCH and IDLE are normal policies (priority
  * 0, no privilege; Ranix runs them as NORMAL), SCHED_RESET_ON_FORK may be or'ed
  * in, a negative pid or no param is EINVAL; leaving IDLE or dropping the reset
@@ -1877,11 +1889,7 @@ static long sys_sched_setscheduler(pid_t pid, int policy, const void *uparam)
 		else if (prio < 1 || prio > 99) ret = -22;
 	}
 	if (ret == 0 && policy_rt(policy) && !capable_task(task_current(), CAP_SYS_NICE) && !rlimit_rt_ok(p, policy, prio)) ret = -1;
-	/* dropping the flag is a privilege, as Linux: an unprivileged task may
-	 * not let its children escape a reset it was given */
-	if (ret == 0 && p->sched_reset_on_fork && !reset && !capable_task(task_current(), CAP_SYS_NICE)) ret = -1;
-	/* and so is leaving SCHED_IDLE (Linux: can_nice) */
-	if (ret == 0 && p->sched_policy == SCHED_IDLE && policy != SCHED_IDLE && !capable_task(task_current(), CAP_SYS_NICE) && !rlimit_nice_ok(p, p->nice)) ret = -1;
+	if (ret == 0 && sched_change_refused(p, policy, reset)) ret = -1;
 	if (ret == 0) { p->sched_policy = policy; p->rt_priority = prio; p->sched_reset_on_fork = (uint8_t)reset; futex_pi_reprio(p); }
 	if (pid) proc_put(p);
 	return ret;
@@ -1963,8 +1971,7 @@ static long sys_sched_setattr(pid_t pid, const void *uattr, unsigned int flags)
 		int nice = a.nice < -20 ? -20 : a.nice > 19 ? 19 : a.nice;
 		if (pid && !task_may_control(p, CAP_SYS_NICE)) r = -1;
 		else if (nice < p->nice && !capable_task(task_current(), CAP_SYS_NICE) && !rlimit_nice_ok(p, nice)) r = -1;
-		else if (p->sched_reset_on_fork && !(a.flags & 1) && !capable_task(task_current(), CAP_SYS_NICE)) r = -1;
-		else if (p->sched_policy == SCHED_IDLE && policy != SCHED_IDLE && !capable_task(task_current(), CAP_SYS_NICE) && !rlimit_nice_ok(p, p->nice)) r = -1;
+		else if (sched_change_refused(p, policy, (int)(a.flags & 1))) r = -1;
 		else { p->sched_policy = policy; p->rt_priority = 0; p->nice = nice; p->sched_reset_on_fork = (uint8_t)(a.flags & 1); futex_pi_reprio(p); }
 		if (pid) proc_put(p);
 		return r;
@@ -1978,6 +1985,7 @@ static long sys_sched_setattr(pid_t pid, const void *uattr, unsigned int flags)
 	if (pid && !task_may_control(p, CAP_SYS_NICE)) r = -1;
 	else if (sp.sched_priority < 1 || sp.sched_priority > 99) r = -22;
 	else if (!capable_task(task_current(), CAP_SYS_NICE) && !rlimit_rt_ok(p, policy, sp.sched_priority)) r = -1;
+	else if (sched_change_refused(p, policy, (int)(a.flags & 1))) r = -1;
 	else { p->sched_policy = policy; p->rt_priority = sp.sched_priority; p->sched_reset_on_fork = (uint8_t)(a.flags & 1); futex_pi_reprio(p); }
 	if (pid) proc_put(p);
 	return r;
@@ -2770,10 +2778,16 @@ static void exec_switch_vm(process_t *p, vm_space_t *new_vm, const elf_info_t *e
 	keys_exec(p);    /* the thread and process keyrings stay behind; the session one goes on */
 	p->vm        = new_vm;
 	p->vm->brk   = ei->load_end;
+	p->vm->start_brk = ei->load_end;
 	p->vm->mmap_next = en->mmap_base;
 	/* Linux begin_new_exec + commit_creds: an image that changed the ids, or
 	 * runs with euid != ruid (or egid != rgid), gets suid_dumpable */
 	p->dumpable  = (secure_exec || p->euid != p->uid || p->egid != p->gid) ? suid_dumpable : 1;
+	/* a setuid or setgid image keeps no parent-death signal, and its children
+	 * see a new exec generation: their clone-chosen exit signal turns back
+	 * into SIGCHLD (Linux begin_new_exec, do_notify_parent) */
+	if (secure_exec) p->pdeathsig = 0;
+	p->self_exec_id++;
 	ptrace_exec_done(p);
 	vfork_release(p);
 	arch_vm_switch((uint64_t)new_vm->root, new_vm->asid);

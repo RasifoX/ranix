@@ -48,6 +48,7 @@ typedef struct {
 	uint64_t   huge1g_next;/* bump cursor for the 1 GB-hugepage VA window (shared by all threads) */
 	uint64_t   mmap32_next;/* MAP_32BIT's cursor where the arch has that window (0: its start) */
 	uint64_t   brk;        /* program break: one per address space, not per task */
+	uint64_t   start_brk;  /* where the heap begins (the image's end): brk never goes below */
 	mutex_t    brk_lock;   /* serializes brk; it allocates, so it cannot hold fault_lock */
 	mutex_t    map_lock;   /* held from picking a free range to mapping it (mmap, shmat
 	                        * without an address), as Linux's mmap_lock: past the cursor a

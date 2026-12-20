@@ -1372,8 +1372,12 @@ static setid_old_t setid_save(const process_t *p)
 static void setid_dumpable(process_t *p, setid_old_t o)
 {
 	if (o.euid != p->euid || o.egid != p->egid ||
-	    o.fsuid != task_fsuid((const struct process *)p) || o.fsgid != task_fsgid((const struct process *)p))
+	    o.fsuid != task_fsuid((const struct process *)p) || o.fsgid != task_fsgid((const struct process *)p)) {
 		p->dumpable = suid_dumpable;
+		/* and, as commit_creds, the parent-death signal is dropped: it was
+		 * asked for by the old identity, and the parent may be another user's */
+		p->pdeathsig = 0;
+	}
 }
 
 /* Linux __sys_setuid: with CAP_SETUID all of r/e/s; else only the effective

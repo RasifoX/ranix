@@ -283,6 +283,23 @@ static void _puts(const char *s)
         _putc(*s++);
 }
 
+/* A string argument is data: a name or path a user chose, read back from a
+ * device, sent to /dev/kmsg. Its control bytes are written as \xNN, as Linux
+ * prints them in /dev/kmsg records, so the text cannot end the line and start
+ * one that looks like the kernel's own, nor drive the console. A tab stays. */
+static void _puts_data(const char *s)
+{
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if ((c < 0x20 && c != '\t') || c == 0x7f) {
+            _putc('\\'); _putc('x');
+            _putc("0123456789abcdef"[c >> 4]); _putc("0123456789abcdef"[c & 15]);
+        } else {
+            _putc((char)c);
+        }
+    }
+}
+
 static void fmt_uint(uint64_t n, int base, int width, char pad, int upper)
 {
     char buf[64];
@@ -423,7 +440,7 @@ void kprintf(const char *fmt, ...)
         }
         case 's': {
             const char *s = va_arg(args, const char *);
-            _puts(s ? s : "(null)");
+            _puts_data(s ? s : "(null)");
             break;
         }
         case 'c':

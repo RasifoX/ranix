@@ -1814,13 +1814,24 @@ static long sys_reboot(int magic1, int magic2, int cmd, void *arg)
 	return 0;
 }
 
+/* Linux check_syslog_permissions: with kernel.dmesg_restrict every action
+ * takes CAP_SYSLOG (or CAP_SYS_ADMIN, which once stood for it); without it
+ * anyone may read the whole log (3) and ask its size (10), and the rest
+ * (read and clear, clear, the console's level) still take the capability.
+ * Asked before anything else, as do_syslog does. */
+static int syslog_permitted(int type)
+{
+	int restricted = dmesg_restrict || (type != 3 && type != 10);
+	if (!restricted) return 1;
+	process_t *cur = task_current();
+	return capable_task(cur, CAP_SYSLOG) || capable_task(cur, CAP_SYS_ADMIN);
+}
+
 static long sys_syslog(int type, char *buf, int len)
 {
+	if (!syslog_permitted(type)) return -EPERM;
 	if (type < 0 || type > 10) return -EINVAL;
 	if (type >= 2 && type <= 4 && (len < 0 || !buf)) return -EINVAL;   /* Linux do_syslog: no buffer to read into (LTP syslog12) */
-	/* same gate as /dev/kmsg; everything but the size query touches the log */
-	if (type != 10 && dmesg_restrict && !capable_task(task_current(), CAP_SYSLOG))
-		return -EPERM;
 	if ((type == 2 || type == 3 || type == 4) && buf && len > 0) {
 		/* as much of the newest log as asked for, up to the whole ring */
 		size_t cap = kprintf_log_len();

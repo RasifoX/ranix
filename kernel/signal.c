@@ -183,6 +183,9 @@ void sig_post_exit_locked(process_t *t, process_t *c)
 {
 	if (c->exit_signal == EXIT_SIG_NONE) return;
 	int sig = c->exit_signal ? c->exit_signal : SIGCHLD;
+	/* the parent ran a new program since c was made: that program never
+	 * chose c's signal and gets the standard one (Linux do_notify_parent) */
+	if (sig != SIGCHLD && c->parent_exec_id != t->self_exec_id) sig = SIGCHLD;
 	if (sig == SIGCHLD) { sig_post_chld_locked(t, c); return; }
 	int code, status;
 	if (c->killed_by_sig) {
