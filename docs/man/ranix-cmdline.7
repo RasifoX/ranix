@@ -1,0 +1,282 @@
+.\" SPDX-FileCopyrightText: 2026 RasifoX
+.\" SPDX-License-Identifier: EUPL-1.2
+.TH RANIX-CMDLINE 7 2026-12-20 "Ranix" "Ranix kernel"
+.SH NAME
+ranix-cmdline \- options on the Ranix kernel command line
+.SH SYNOPSIS
+The boot loader passes one line of space separated words to the kernel, for
+example in GRUB:
+.PP
+.nf
+multiboot2 /boot/ranix.elf root=UUID=... ro quiet ranix.kbd=tr
+.fi
+.PP
+The running kernel shows the line in
+.IR /proc/cmdline .
+.SH DESCRIPTION
+A word is either a flag
+.RI ( quiet )
+or
+.IR key = value .
+Words the kernel does not know are left for init: systemd reads its own
+.RI ( systemd.unit= ,
+.IR systemd.mask= ,
+\&...) and kmod reads
+.IR modprobe.blacklist= .
+Options that keep their usual names from other systems
+.RI ( root= ,
+.IR quiet ,
+.IR loglevel= ,
+\&...) mean the same here, so a distribution's boot entries work unchanged.
+Options that are Ranix's own start with
+.IR ranix. ;
+options for one driver start with the driver's name.
+.SS Root file system and init
+.TP
+.BI root= DEV
+The root file system:
+.IR /dev/sda2 ,
+.IR /dev/nvme0n1p2 ,
+.IR UUID= ,
+.IR PARTUUID= ,
+.IR LABEL= ,
+.IR PARTLABEL= ,
+or
+.IR MAJ:MIN .
+With
+.I root=
+a distribution is booting: the kernel leaves the network to the
+distribution's network manager (see
+.IR ip= )
+and draws no boot screen of its own (see
+.IR ranix.splash ).
+.TP
+.BI rootfstype= TYPE[,TYPE...]
+File system types to try; default: the one found on the device.
+.TP
+.BI rootflags= OPTS
+Mount options for the root file system.
+.TP
+.BR ro " | " rw
+How / is first mounted. The root device itself takes writes either way, so the
+usual remount read-write after fsck works.
+.TP
+.BR rootwait [ =SECONDS ]
+Wait for the root device to appear: for ever, or for SECONDS. Without it a
+missing root device is still waited for 15 seconds, with a log line, because a
+USB stick appears only once its controller has enumerated it.
+.TP
+.BI rootdelay= SECONDS
+Wait this long before looking for the root device.
+.TP
+.BI init= PATH
+The first program, instead of
+.IR /sbin/init ,
+.IR /etc/init ,
+.IR /bin/init ,
+.IR /bin/sh .
+.TP
+.BI rdinit= PATH
+The first program inside an initramfs; default
+.IR /init .
+.TP
+.B initrd.debug
+List the files unpacked from the initramfs.
+.TP
+.B ranix.noautomount
+Do not mount the first file system found at
+.I /mnt
+on boots without
+.IR root= .
+.SS Console and boot screen
+.TP
+.B quiet
+Only errors reach the console; everything still goes to the log
+.RB ( dmesg ).
+.TP
+.BI loglevel= N " | ranix.loglevel=" N
+Messages below level N reach the console.
+.TP
+.B ranix.verbose
+The full log on the console, and no boot screen.
+.TP
+.BR ranix.splash= 0|1
+The kernel's own boot screen. Default: on with
+.I quiet
+when there is no
+.I root=
+(Ranix's own images, which boot from an initramfs); off when a distribution
+boots with
+.IR root= ,
+which brings its own boot screen.
+.I 1
+asks for it anywhere,
+.I 0
+turns it off.
+.TP
+.BI ranix.splash_stall= SECONDS
+Show the log again when the boot or the shutdown has printed nothing for this
+long.
+.TP
+.BI ranix.fontscale= N
+Console font scale 1 to 3; default 1 below 2560x1440, 2 from there.
+.TP
+.BI ranix.kbd= MAP
+Keyboard layout of the console, for example
+.IR tr .
+.TP
+.B fjord.rescue
+Start a shell on the console at once (no boot screen).
+.SS Network
+.TP
+.BI ip= MODE
+Who configures the network interfaces at boot. With
+.I root=
+the default is the distribution's network manager; without it, the kernel.
+.IR dhcp ", " on ", " any ", " both
+make the kernel run DHCP and router solicitation;
+.IR off ", " none
+keep it from doing so.
+.TP
+.BI ranix.netconsole= [SRCPORT]@[SRCIP]/[DEV],[DSTPORT]@DSTIP/[DSTMAC]
+Send every kernel log line as a UDP datagram to another machine, so its last
+words survive a hang or a reset.
+.TP
+.BI ranix.firewall=off
+No packet filtering this boot.
+.TP
+.BI ranix.usbnet=rndis
+Treat a matching USB network gadget as RNDIS.
+.TP
+.BI netdrop= N
+Test kernels: drop incoming packets (fault injection).
+.SS Disks
+.TP
+.BI ranix.disk.rw= LIST
+Disks are read-only until named here; the root device is always writable.
+LIST is comma separated:
+.BI serial: ID ,
+.BI gptdisk: GUID ,
+.BI partuuid: GUID ,
+or
+.I all
+(throwaway test machines only). Device names are not accepted, because the same
+name can be another disk tomorrow.
+.TP
+.B ranix.safe
+Nothing beyond what the boot line allowed may be made writable, by root
+either (a stick booted on someone else's computer leaves their disks alone).
+.SS Memory, scheduler and processor
+.TP
+.BI ranix.hugepages1g= N
+Reserve N (0 to 8) 1 GB huge pages.
+.TP
+.BI sched_quantum= MS
+Scheduler time slice.
+.TP
+.BI kstack_size= BYTES
+Kernel stack size of each task.
+.TP
+.BI vfs_dentry_max= N
+Upper bound of the directory entry cache.
+.TP
+.BR nox2apic " | " ranix.nox2apic
+Keep the interrupt controller in xAPIC mode.
+.TP
+.B ranix.notscdeadline
+Do not use the TSC deadline timer.
+.TP
+.BI ranix.linux_release= VERSION
+The release number
+.B uname -r
+gives to programs (glibc and others check it); Ranix's own version stays in
+.B uname -v
+and
+.IR /proc/version .
+.SS Watchdogs, panics and reports
+.TP
+.BI panic= SECONDS
+Restart this long after a panic; 0 waits for the power button.
+.TP
+.BI ranix.deadline= SECONDS
+Restart if the boot has not finished in time.
+.TP
+.BI ranix.watchdog= VALUE
+Hardware watchdog setting.
+.TP
+.BI hung_task_timeout_secs= SECONDS
+Report a task blocked this long; 0 turns it off. Default 20.
+.TP
+.BI ranix.nmi_watchdog= VALUE
+The NMI watchdog that catches a processor stuck with interrupts off.
+.TP
+.BI ranix.pstore=off
+Do not keep the last log in memory that survives a reset.
+.TP
+.BI ranix.resetvia= METHOD
+How to restart the machine (ACPI first by default, then the others in turn).
+.TP
+.B ranix.initcall_debug
+Log every driver's start and how long it took.
+.SS Firmware and platform
+.TP
+.B ranix.acpi_enable
+Take ACPI events from the firmware (switch out of legacy mode).
+.TP
+.BI ranix.sci= VALUE
+How ACPI events are taken (interrupt or polling).
+.TP
+.BI ranix.s3= VALUE
+Suspend to RAM test path.
+.TP
+.BR ranix.ec_battery= 0 ", " ranix.ec_events= 1 ", " ranix.ec_keys= 1 ", " ranix.ec_osflags= 1
+Embedded controller features of supported laptops: battery reading (on unless
+0), events and keys (off unless 1), the OS flags at boot (off unless 1).
+.TP
+.BR ranix.hda_automute= 0
+Keep the speakers on when headphones are plugged in.
+.TP
+.BI ranix.touchpad= MODE
+Touchpad mode.
+.TP
+.B ranix.drmcopy
+The display copies frames instead of flipping.
+.SS Drivers
+.TP
+.BR mt7922.off ", " rtw8723.off
+Leave that Wi-Fi card alone.
+.TP
+.B mt7922.keepdma
+Leave the card's DMA engines as the firmware left them.
+.TP
+.BI rtw8723.txrpt= VALUE
+Transmit report setting of the rtw8723 driver.
+.TP
+.BI enetsw.mac= MAC ", enetsw.loopback=" PORT
+Router switch: the board's address from the loader, a port in loopback for
+tests.
+.SS Test kernels only
+.BR ranix.test_hooks ,
+.BR ranix.kfree_trace ,
+.BR ranix.kmtrack ,
+.BR ranix.slowsys ,
+.BR ranix.fscrash ,
+.BR ranix.disk.selftest ,
+.BR ranix.wdtest ,
+.B panic_test
+turn on checks and faults for the test suite; never on a machine in use.
+.SH FILES
+.TP
+.I /proc/cmdline
+The line the kernel booted with.
+.TP
+.I /proc/sys/kernel/ranix_splash
+State of the boot screen.
+.TP
+.I /proc/sys/kernel/ranix_netconsole
+The netconsole setting on a running system.
+.SH SEE ALSO
+.BR ranix (7),
+.BR bootparam (7),
+.BR systemd (1),
+.BR dmesg (1)

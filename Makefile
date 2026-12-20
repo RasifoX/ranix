@@ -1362,7 +1362,7 @@ ifeq ($(ARCH),x86_64)
 # -m 3G so the 1 GB hugepage pool reserves a block, letting c-hugepage1g
 # exercise 1 GB map/write/read/unmap (fork COW needs 2 blocks → -m 6G one-off).
 # hostpowertest first: the Casper EC/battery model runs where QEMU has no such EC
-test: hostpowertest hostnvtest hostwifitest iso $(BUILD_DIR)/gpt-test.img $(BUILD_DIR)/usb-test.img $(BUILD_DIR)/nvme-test.img
+test: hostpowertest hostnvtest hostwifitest cmdlinedoc iso $(BUILD_DIR)/gpt-test.img $(BUILD_DIR)/usb-test.img $(BUILD_DIR)/nvme-test.img
 	@rm -f $(TEST_LOG) $(BUILD_DIR)/userial
 	@mkfifo $(BUILD_DIR)/userial
 	timeout $(TEST_TIMEOUT) $(QEMU_CMD) $(QEMU_NET) -smp 4 -m 3G -display none \
@@ -1452,6 +1452,11 @@ suspendtest: iso
 # Host tests of the power code: Casper battery decode, power_supply text, EC model;
 # suspend's pure half (_Sx_ packages, sleep length, clocks). CASPER_DSDT: a real table, if at hand.
 CASPER_DSDT ?= tests/data/casper-dsdt.aml
+# every kernel command-line option the code reads is in docs/man/ranix-cmdline.7
+cmdlinedoc:
+	@sh tests/cmdline_doc.sh
+.PHONY: cmdlinedoc
+
 hostpowertest:
 	@mkdir -p $(BUILD_DIR)/host
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_sleep.c kernel/lib/sleep_math.c -o $(BUILD_DIR)/host/sleep && $(BUILD_DIR)/host/sleep $(CASPER_DSDT)
