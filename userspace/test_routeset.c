@@ -334,11 +334,17 @@ static int t_static_flushed(void)
 	return 0;
 }
 
+/* loopback can be set down and up, as on Linux; it comes back with 127.0.0.1 */
 static int t_lo_stays(void)
 {
-	if (set_up("lo", 0) != -EOPNOTSUPP) return 1;
-	if (set_up("lo", 1) != 0) return 2;   /* `ip link set lo up` is harmless */
-	return 0;
+	if (set_up("lo", 0) != 0) return 1;
+	if (set_up("lo", 1) != 0) return 2;
+	if (set_up("lo", 1) != 0) return 3;   /* `ip link set lo up` again is harmless */
+	int s = socket(AF_INET, SOCK_DGRAM, 0);
+	struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(9), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+	int rc = connect(s, (void *)&a, sizeof(a));
+	close(s);
+	return rc ? 4 : 0;
 }
 
 static int run(const char *name, int (*fn)(void))

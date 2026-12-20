@@ -221,10 +221,10 @@ net_namespace_t *net_ns_create(void)
     ns->lo.conf_tag      = ns->conf_default_tag;
     ns->ip6_cnf_all      = init_net_ns.ip6_cnf_all;   /* and IPv6's, the same way */
     ns->ip6_cnf_default  = init_net_ns.ip6_cnf_default;
+    /* down and without an address, as Linux's: root (bwrap, systemd, ip) adds
+     * 127.0.0.1/8 and sets it up, or just sets it up (net_set_admin_up) */
     memcpy(ns->lo.name, "lo", 3);
-    ns->lo.ip      = 0x7f000001;       /* 127.0.0.1, isolated to this ns */
-    ns->lo.mask    = 0xff000000;
-    ns->lo.ip6     = in6addr_loopback; /* ::1 */
+    ns->lo.admin_down = 1;
     ns->lo.tx      = lo_tx;
     ns->lo.rx_lock = (spinlock_t)SPINLOCK_INIT;
     ns->lo.net_ns  = ns;
@@ -234,9 +234,10 @@ net_namespace_t *net_ns_create(void)
 
 void net_register(netdev_t *dev)
 {
-    /* every device gets an EUI-64 link-local (fe80::); a real NIC also picks up
-     * a global address later via SLAAC. Loopback keeps ::1 set by the caller. */
-    if (!in6_is_ll(&dev->ip6_ll))
+    /* every device but loopback gets an EUI-64 link-local (fe80::); a real NIC
+     * also picks up a global address later via SLAAC. Loopback has ::1 alone,
+     * as Linux's: a hidden link-local on it was a source for ::1 with lo down */
+    if (!netdev_is_loopback(dev) && !in6_is_ll(&dev->ip6_ll))
         ipv6_linklocal_from_mac(dev->mac, &dev->ip6_ll);
 
     uint64_t df = spin_lock_irq(&devs_lock);
@@ -558,11 +559,11 @@ netdev_t *net_default_dev(void)
     net_namespace_t *ns = current_net_ns();
     for (int i = 0; i < ndevs; i++) {
         netdev_t *d = devs[i];
-        if (d->net_ns == ns && (d->ip >> 24) != 127 && d->ip && netdev_usable(d))
+        if (d->net_ns == ns && !netdev_is_loopback(d) && d->ip && netdev_usable(d))
             return d;
     }
     for (int i = 0; i < ndevs; i++)
-        if (devs[i]->net_ns == ns && (devs[i]->ip >> 24) != 127) return devs[i];
+        if (devs[i]->net_ns == ns && !netdev_is_loopback(devs[i])) return devs[i];
     return &ns->lo;   /* a namespace always has its own loopback */
 }
 
@@ -579,7 +580,7 @@ netdev_t *net_route_dev(uint32_t dst_ip, netdev_t *oif)
 /* IPv6 has no table yet: the bound device, else the default one */
 netdev_t *net_route_dev6(const in6_addr_t *dst, netdev_t *oif)
 {
-    if (in6_eq(dst, &in6addr_loopback)) return &current_net_ns()->lo;
+    if (in6_eq(dst, &in6addr_loopback)) return &current_net_ns()->lo;   /* ipv6_reachable decides */
     if (oif) return oif;
     /* an address of ours: the device holding it loops it back (one root
      * added to lo, or to a device that is not the default one) */
@@ -633,18 +634,51 @@ void ipv6_dev_set_disabled(netdev_t *d, int disable)
         if (lo) memset(&d->ip6, 0, sizeof(d->ip6));   /* ::1 */
         return;
     }
-    if (lo) { d->ip6 = in6addr_loopback; return; }
+    if (lo) { if (!d->admin_down) d->ip6 = in6addr_loopback; return; }   /* down: on the way up */
     d->ip6_ll_noroute = 0;                        /* fe80::/64 is the link's again */
     if (d->addr_gen_mode != 1)                    /* IN6_ADDR_GEN_MODE_NONE: root makes its own */
         ipv6_linklocal_from_mac(d->mac, &d->ip6_ll);
     if (netdev_usable(d)) ndp_send_rs(d);
 }
 
+int netdev_is_loopback(const netdev_t *d) { return d == &d->net_ns->lo; }
+
+netdev_t *net_local4(net_namespace_t *ns, uint32_t ip)
+{
+    netdev_t *d;
+    for (int i = 0; (d = net_dev_in(ns, i)); i++) {
+        if (!d->ip) continue;   /* set down, it keeps them, as Linux: what it sends is dropped */
+        if (d->ip == ip) return d;
+        if (netdev_is_loopback(d) && (ip & d->mask) == (d->ip & d->mask)) return d;
+    }
+    return NULL;
+}
+
+int net_unreachable4(const netdev_t *d, uint32_t dst)
+{
+    return netdev_is_loopback(d) && net_local4(d->net_ns, dst) != d;
+}
+
+int net_lo6_reachable(net_namespace_t *ns)
+{
+    return !ns->lo.admin_down && ipv6_addr_owned(&ns->lo, &in6addr_loopback);
+}
+
+/* Linux's NETDEV_UP for a loopback device: 127.0.0.1/8 unless it has an IPv4
+ * address already, ::1 unless IPv6 is off on it or root added it. Down keeps
+ * the IPv4 address and drops the kernel's ::1 (addrconf_ifdown). */
+static void net_loopback_admin(netdev_t *d, int up)
+{
+    if (!up) { memset(&d->ip6, 0, sizeof(d->ip6)); return; }
+    if (!d->ip) { d->ip = 0x7f000001; d->mask = 0xff000000; d->static_ip = 1; }
+    if (!d->ip6_cnf.disable_ipv6 && !ipv6_addr_owned(d, &in6addr_loopback)) d->ip6 = in6addr_loopback;
+}
+
 int net_set_admin_up(netdev_t *d, int up)
 {
-    if (!up && d == &d->net_ns->lo) return -EOPNOTSUPP;
     if (up == !d->admin_down) return 0;
     d->admin_down = !up;
+    if (netdev_is_loopback(d)) net_loopback_admin(d, up);
     if (up) {
         if (d->link_check) d->link_up = 0;   /* the watcher renews it all, RS included */
         else ndp_send_rs(d);                 /* none: ask the routers here at once */
@@ -736,7 +770,7 @@ static int net_kernel_configures(void)
  * stateless autoconfig (RS → SLAAC). Reused by boot and the link watcher. */
 static void net_dhcp_one(netdev_t *d, int can_sleep)
 {
-    if (!d || !d->poll || (d->ip >> 24) == 127) return;   /* skip loopback */
+    if (!d || !d->poll || netdev_is_loopback(d)) return;
     if (!net_kernel_configures()) return;
 
     uint32_t dns = 0;
@@ -773,7 +807,7 @@ void net_dhcp_all(void)
 {
     for (int i = 0; i < ndevs; i++) {
         netdev_t *d = devs[i];
-        if (!d->poll || (d->ip >> 24) == 127) continue;
+        if (!d->poll || netdev_is_loopback(d)) continue;
         d->link_up = 1;   /* watcher tracks changes hereafter */
         /* A NIC with a carrier watcher (link_check) is configured by the net_link
          * thread, not here — doing both would run two net_dhcp_one at once and
@@ -796,7 +830,7 @@ static void net_link_thread(void)
         for (int i = 0; i < ndevs; i++) ipv6_autoconf_expire(devs[i]);
         for (int i = 0; i < ndevs; i++) {
             netdev_t *d = devs[i];
-            if (!d->poll || !d->link_check || (d->ip >> 24) == 127) continue;
+            if (!d->poll || !d->link_check || netdev_is_loopback(d)) continue;
             if (d->admin_down) continue;   /* root took it down: no DHCP, no events */
             int up = d->link_check(d);
             if (up && !d->link_up) {

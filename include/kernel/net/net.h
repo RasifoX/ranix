@@ -238,6 +238,17 @@ netdev_t *net_default_dev(void);     /* real NIC if present, else loopback */
  * choice to that device. No route: the namespace's loopback = unreachable. */
 netdev_t *net_route_dev(uint32_t dst_ip, netdev_t *oif);
 netdev_t *net_route_dev6(const in6_addr_t *dst, netdev_t *oif);
+/* Loopback as Linux models it: a device of its own type, not an address. A new
+ * namespace's is down and has no address; setting it up gives it 127.0.0.1/8
+ * and ::1 when it has none; setting it down drops ::1 and keeps 127.0.0.1.
+ * net_local4 is the local table: a device's own IPv4 address, and loopback's
+ * whole prefix (127.0.0.1/8 makes 127/8 local), up or down as on Linux.
+ * net_unreachable4: d came back from net_route_dev for dst, and is the
+ * loopback only because nothing routes there. */
+int       netdev_is_loopback(const netdev_t *d);
+netdev_t *net_local4(net_namespace_t *ns, uint32_t ip);
+int       net_unreachable4(const netdev_t *d, uint32_t dst);
+int       net_lo6_reachable(net_namespace_t *ns);   /* ::1 is local now */
 
 /* A device can carry traffic: root has not set it down and it has a carrier
  * (a device without a carrier watcher always has one). */

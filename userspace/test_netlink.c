@@ -642,8 +642,9 @@ static int t_getifaddrs(void)
 	strcpy(q.ifr_name, "lo");
 	int s = socket(AF_INET, SOCK_DGRAM, 0);
 	if (ioctl(s, SIOCGIFTXQLEN, &q) != 0) return 6;      /* `ip` asks this for every link */
-	q.ifr_flags = 0;
-	if (ioctl(s, SIOCSIFFLAGS, &q) != -1 || errno != EOPNOTSUPP) return 7;
+	/* lo's flags written back as they are; setting it down, as Linux allows,
+	 * is test_netnslo's, in a namespace of its own */
+	if (ioctl(s, SIOCGIFFLAGS, &q) != 0 || ioctl(s, SIOCSIFFLAGS, &q) != 0) return 7;
 	int lo4 = 0, lo_pkt = 0;
 	for (struct ifaddrs *i = list; i; i = i->ifa_next) {
 		if (strcmp(i->ifa_name, "lo") != 0) continue;

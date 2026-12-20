@@ -184,11 +184,12 @@ void route4_flush_dev(netdev_t *dev)
 netdev_t *route4_lookup(net_namespace_t *ns, uint32_t dst, netdev_t *oif, uint32_t *nexthop)
 {
     *nexthop = dst;
-    /* loopback and our own addresses (see the comment at the top) */
-    if ((dst >> 24) == 127) return &ns->lo;
-    netdev_t *d;
-    for (int i = 0; (d = net_dev_in(ns, i)); i++)
-        if (d->ip && d->ip == dst) return d;
+    /* the local table: our own addresses, loopback's prefix (see the comment
+     * at the top). 127/8 is never routed off a host (RFC 1122): with loopback
+     * down or without it, it is unreachable */
+    netdev_t *local = net_local4(ns, dst);
+    if (local) return local;
+    if ((dst >> 24) == 127) return NULL;
 
     int best = -1;
     uint64_t f = spin_lock_irq(&table_lock);

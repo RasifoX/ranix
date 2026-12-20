@@ -557,8 +557,8 @@ static short ifr_flags(const netdev_t *d)
     short f = 0;
     if (!d->admin_down)    f |= IFF_UP;
     if (netdev_usable(d))  f |= IFF_RUNNING;
-    if (d->ip == 0x7f000001) f |= IFF_LOOPBACK;
-    else                     f |= IFF_BROADCAST | IFF_MULTICAST;
+    if (netdev_is_loopback(d)) f |= IFF_LOOPBACK;
+    else                       f |= IFF_BROADCAST | IFF_MULTICAST;
     return f;
 }
 
@@ -596,7 +596,6 @@ static int sock_ioctl_ifset(uint32_t cmd, uint64_t arg)
         d->mtu = (uint16_t)r.u.ifru_mtu;
         return 0;
     }
-    if (d == &d->net_ns->lo) return -EOPNOTSUPP;   /* loopback stays 127.0.0.1 */
     if (r.u.ifru_addr.sin_family != AF_INET) return -EINVAL;
     uint32_t a = ntohl(r.u.ifru_addr.sin_addr);
     if (cmd == SIOCSIFNETMASK) {
@@ -728,7 +727,7 @@ static int sock_ioctl_ifreq(uint32_t cmd, uint64_t arg)
     case SIOCGIFHWADDR:
         memset(&r.u, 0, sizeof(r.u));
         r.u.ifru_hwaddr.sa_family =
-            (d->ip == 0x7f000001) ? ARPHRD_LOOPBACK : ARPHRD_ETHER;
+            netdev_is_loopback(d) ? ARPHRD_LOOPBACK : ARPHRD_ETHER;
         memcpy(r.u.ifru_hwaddr.sa_data, d->mac, 6);
         break;
     default:
@@ -1383,9 +1382,10 @@ static int inet_proto_ok(int domain, int type, int proto)
 }
 
 /* An IPv4 address a socket may bind to, as Linux inet_bind with
- * ip_nonlocal_bind off: any, loopback (127/8), multicast, broadcast, or an
- * address or subnet broadcast of a device in this namespace. Ranix took any
- * (LTP bind01: a non-local address succeeded, EADDRNOTAVAIL is Linux's). */
+ * ip_nonlocal_bind off: any, loopback (127/8, even before lo has an address,
+ * as Linux), multicast, broadcast, or an address or subnet broadcast of a
+ * device in this namespace. Ranix took any (LTP bind01: a non-local address
+ * succeeded, EADDRNOTAVAIL is Linux's). */
 static int ipv4_bindable(uint32_t ip)
 {
     if (ip == 0 || (ip >> 24) == 127 || (ip >> 28) == 0xE || ip == 0xFFFFFFFFu) return 1;
@@ -1394,6 +1394,13 @@ static int ipv4_bindable(uint32_t ip)
         if (!d) return 0;
         if (d->ip && (d->ip == ip || (d->mask && (d->ip | ~d->mask) == ip))) return 1;
     }
+}
+
+/* IPv6's: any, multicast, or an address a device of this namespace holds
+ * (::1 only while lo has it), as Linux inet6_bind's ipv6_chk_addr */
+static int ipv6_bindable(const in6_addr_t *a)
+{
+    return in6_is_unspec(a) || in6_is_mcast(a) || ipv6_addr_dev(current_net_ns(), a) != NULL;
 }
 
 static long sys_socket(int domain, int type, int proto)
@@ -1581,6 +1588,7 @@ static long sys_bind(int fd, const void *uaddr, uint32_t addrlen)
             sock_register(s);
             return 0;
         }
+        if (!s->ip_freebind && !ipv6_bindable(&sa6.sin6_addr)) return -EADDRNOTAVAIL;
         if (port && port < 1024 && !capable_task(task_current(), CAP_NET_BIND_SERVICE)) return -EACCES;
         s->port_locked = port != 0;
         if (!port && !(port = free_port(s, AF_INET6))) return -EADDRINUSE;   /* then listen() and getsockname() have one */
@@ -1743,8 +1751,10 @@ static long connect_set_peer(socket_t *s, const uint8_t *ka, uint32_t addrlen, u
             /* getaddrinfo probes a source address this way: no route means no such
              * source, not a socket that claims to be somewhere */
             netdev_t *d6 = net_route_dev6(&s->remote_ip6, s->bound_dev);
+            in6_addr_t src = ipv6_src_for(d6, &s->remote_ip6);
+            if (in6_is_unspec(&src)) return -EADDRNOTAVAIL;   /* no source first, as Linux */
             if (!ipv6_reachable(d6, &s->remote_ip6)) return -ENETUNREACH;
-            s->local_ip6 = ipv6_src_for(d6, &s->remote_ip6);
+            s->local_ip6 = src;
         }
     } else {
         sockaddr_in_t sa;
@@ -1757,7 +1767,7 @@ static long connect_set_peer(socket_t *s, const uint8_t *ka, uint32_t addrlen, u
         if (s->domain == AF_INET && s->type == SOCK_DGRAM) {
             /* the route's device names the source getsockname reports */
             netdev_t *d = sock_route4(s, s->remote_ip);
-            if (d == &current_net_ns()->lo && (s->remote_ip >> 24) != 127) return -ENETUNREACH;
+            if (net_unreachable4(d, s->remote_ip)) return -ENETUNREACH;
             s->dev = d;
         }
         if (s->domain == AF_INET6 && s->type == SOCK_DGRAM) {
@@ -1866,13 +1876,14 @@ static long sys_connect(int fd, const void *uaddr, uint32_t addrlen)
     if (!s->dev) return -ENETUNREACH;   /* no network device to reach the peer */
     /* a namespace with only loopback has no way to this peer; the SYN would loop
      * back to nobody and connect would sleep forever */
-    if (s->domain == AF_INET && (s->remote_ip >> 24) != 127 &&
-        sock_route4(s, s->remote_ip) == &current_net_ns()->lo)
+    if (s->domain == AF_INET && net_unreachable4(sock_route4(s, s->remote_ip), s->remote_ip))
         return -ENETUNREACH;
     /* fail fast on an unreachable IPv6 peer (no on-link prefix, no router) so an
      * AF_UNSPEC client falls back to IPv4 instead of blocking on a dropped SYN */
     if (s->domain == AF_INET6) {
         netdev_t *d6 = net_route_dev6(&s->remote_ip6, s->bound_dev);
+        in6_addr_t src = ipv6_src_for(d6, &s->remote_ip6);
+        if (in6_is_unspec(&src)) return -EADDRNOTAVAIL;   /* no source first, as Linux */
         if (!ipv6_reachable(d6, &s->remote_ip6)) {
             /* nonblocking: report the failure through SO_ERROR/poll like Linux,
              * so a client iterating addrinfo (libfetch) moves on to the next
@@ -2045,7 +2056,7 @@ static long sendto_udp4(socket_t *s, uint8_t *kbuf, size_t len, uint32_t dst_ip,
     /* first send to an unresolved peer triggers ARP and is dropped; poll RX
      * for the reply and retry so the datagram actually goes out */
     netdev_t *txdev = sock_route4(s, dst_ip);
-    if (txdev == &current_net_ns()->lo && (dst_ip >> 24) != 127) return -ENETUNREACH;
+    if (net_unreachable4(txdev, dst_ip)) return -ENETUNREACH;
     /* the first send to an unresolved next-hop triggers ARP and is dropped;
      * wait (time-based, not a microsecond-fast count) for the ARP reply so
      * the datagram actually goes out — a real round-trip takes real ms */
@@ -2066,7 +2077,7 @@ static long sendto_icmp4(socket_t *s, uint8_t *kbuf, size_t len, uint32_t dst_ip
     long r = -38;
     if (len > SKB_DATA_MAX) len = SKB_DATA_MAX;   /* raw ICMP: single skb */
     netdev_t *txdev = sock_route4(s, dst_ip);
-    if (txdev == &current_net_ns()->lo && (dst_ip >> 24) != 127) return -ENETUNREACH;
+    if (net_unreachable4(txdev, dst_ip)) return -ENETUNREACH;
     if (s->type == SOCK_DGRAM) {
         /* a ping socket sends echo requests only, under its own identifier: its
          * port, picked now if it has none, as Linux's ping_v4_sendmsg does. The

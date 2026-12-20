@@ -505,6 +505,7 @@ static void nl_dump_routes4(nl_out_t *o)
         nl_route4(o, NLF_MULTI, m, net_ifindex(r.dev), r.dst, r.gw, r.src, r.metric);
     }
     netdev_t *lo = &ns->lo;
+    if (!lo->ip) return;   /* no address, no local route, as Linux */
     nl_route_t m = { .family = AF_INET, .dst_len = mask_prefix(lo->mask), .table = TABLE_LOCAL,
                      .protocol = PROTO_KERNEL, .scope = SCOPE_HOST, .type = RTN_LOCAL_ };
     nl_route4(o, NLF_MULTI, m, net_ifindex(lo), lo->ip & lo->mask, 0, lo->ip, 0);
@@ -774,13 +775,11 @@ static int nl_change_addr(nl_out_t *o, const nl_hdr_t *h, const uint8_t *body, s
 
     if (h->type == RTM_DELADDR) {
         if (!d->ip || (ip && ip != d->ip) || (req.prefixlen && mask != d->mask)) return -EADDRNOTAVAIL;
-        if (dev_is_lo(d)) return -EOPNOTSUPP;   /* loopback stays 127.0.0.1 */
         net_addr4_set(d, 0, 0);
         d->static_ip = 1;   /* root took it away: no DHCP takes it back (ifconfig 0.0.0.0 would) */
         return 0;
     }
     if (!ip) return -EINVAL;
-    if (dev_is_lo(d)) return ip == d->ip ? -EEXIST : -EOPNOTSUPP;
     if (d->ip == ip && d->mask == mask) return (h->flags & NLF_EXCL) ? -EEXIST : 0;
     if (d->ip && !(h->flags & NLF_REPLACE)) return -EOPNOTSUPP;   /* one address per device */
     net_addr4_set(d, ip, mask);

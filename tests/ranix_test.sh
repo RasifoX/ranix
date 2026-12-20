@@ -1574,6 +1574,7 @@ check "c-tcpspoof"     "OK"      "$(timeout 30 /bin/test_tcpspoof 2>/dev/null | 
 check "setns-perm"   "OK"        "$(timeout 10 /bin/test_setns_perm 2>/dev/null | tail -1)"
 check "unshare-perm" "OK"        "$(timeout 10 /bin/test_unshare_perm 2>/dev/null | tail -1)"
 check "net-ns"      "netns-ok" "$(timeout 10 /bin/test_netns 2>/dev/null)"
+check "c-netnslo"    "OK"        "$(timeout 15 /bin/test_netnslo 2>&1 | tail -1)"
 check "netns-unix"  "OK"        "$(timeout 15 /bin/test_netns_unix 2>/dev/null | tail -1)"
 check "cgroup-ns"   "cgroupns-ok" "$(timeout 10 /bin/test_cgroupns 2>/dev/null)"
 check "container"     "container-ok" "$(timeout 12 /bin/test_container 2>/dev/null)"

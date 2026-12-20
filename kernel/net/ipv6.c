@@ -307,8 +307,7 @@ void ipv6_addr_expire(netdev_t *dev)
  * deletes it, and multicast then leaves from root's link-local. */
 in6_addr_t ipv6_src_for(netdev_t *dev, const in6_addr_t *dst)
 {
-    if (in6_eq(dst, &in6addr_loopback))      return in6addr_loopback;
-    if (ipv6_addr_owned(dev, dst))           return *dst;
+    if (ipv6_addr_owned(dev, dst))           return *dst;   /* ::1 too, while lo has it */
     int ll = in6_is_ll(dst) || in6_is_mcast(dst);
     const in6_addr_t *own = ll ? &dev->ip6_ll : &dev->ip6;   /* SLAAC global */
     if (!in6_is_unspec(own)) return *own;
@@ -333,7 +332,8 @@ in6_addr_t ipv6_src_for(netdev_t *dev, const in6_addr_t *dst)
 int ipv6_reachable(netdev_t *dev, const in6_addr_t *dst)
 {
     if (!dev || dev->ip6_cnf.disable_ipv6) return 0;
-    if (in6_eq(dst, &in6addr_loopback) || in6_is_mcast(dst)) return 1;
+    if (in6_eq(dst, &in6addr_loopback)) return net_lo6_reachable(dev->net_ns);   /* lo up with ::1 */
+    if (in6_is_mcast(dst)) return 1;
     if (ipv6_addr_owned(dev, dst)) return 1;
     return route6_lookup(dev->net_ns, dst, dev, NULL) != NULL;
 }
