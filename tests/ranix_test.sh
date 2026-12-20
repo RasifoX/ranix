@@ -1784,6 +1784,8 @@ check "c-ip6conf"     "OK" "$(timeout 60 /bin/test_ip6conf 2>&1 | tail -1)"
 check "c-ip6route"    "OK" "$(timeout 60 /bin/test_ip6route 2>&1 | tail -1)"
 # IPv6 route changes root makes reach RTNLGRP_IPV6_ROUTE listeners of the namespace (NetworkManager, ip monitor); dumps carry pref medium
 check "c-route6notify" "OK" "$(timeout 60 /bin/test_route6notify 2>&1 | tail -1)"
+# The kernel's fe80::/64 follows its link-local address: none after addr_gen_mode none and IPv6 off/on, as NetworkManager leaves it
+check "c-ip6llroute"  "OK" "$(timeout 60 /bin/test_ip6llroute 2>&1 | tail -1)"
 # Raw ICMPv6 as NetworkManager's router discovery uses it: every message to raw sockets, ICMP6_FILTER, pktinfo/hoplimit, hop and multicast options
 check "c-rawicmp6"    "OK" "$(timeout 60 /bin/test_rawicmp6 2>&1 | tail -1)"
 # UDP and TCP IPv6 sockets send with their IPV6_UNICAST_HOPS / IPV6_MULTICAST_HOPS / IPV6_MULTICAST_IF; an accepted socket has the listener's

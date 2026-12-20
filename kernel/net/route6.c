@@ -8,8 +8,8 @@
  * Two kinds, as `ip -6 route` shows them on Linux:
  *   the kernel's  made from what a device has: a route per prefix of root's
  *                 addresses (unless it said noprefixroute), the /64 of the
- *                 SLAAC address, fe80::/64 on every link (metric 256, proto
- *                 kernel), and the default via a router that advertised
+ *                 SLAAC address, fe80::/64 on every link with a kernel
+ *                 link-local address (metric 256, proto kernel), and the default via a router that advertised
  *                 itself (metric 1024, proto ra); lo's ::1/128
  *   root's        what RTM_NEWROUTE added: NetworkManager, when it runs IPv6
  *                 itself, deletes the kernel's and adds its own
@@ -88,7 +88,11 @@ int route6_walk(net_namespace_t *ns, int (*fn)(const route6_t *, void *), void *
             k_route(&r, d, RT6_K_SLAAC, &d->ip6, 64);
             if ((rc = fn(&r, arg))) return rc;
         }
-        if (!d->ip6_ll_noroute) {
+        /* fe80::/64 is the prefix route of the kernel's link-local address,
+         * as on Linux: none while it has none (root deleted it, or set the
+         * address generation mode to none and IPv6 off and on, as
+         * NetworkManager does before it adds its own) */
+        if (!d->ip6_ll_noroute && !in6_is_unspec(&d->ip6_ll)) {
             in6_addr_t ll = {{ 0xfe, 0x80 }};
             k_route(&r, d, RT6_K_LL, &ll, 64);
             if ((rc = fn(&r, arg))) return rc;
