@@ -1674,6 +1674,8 @@ check "c-swap-racehook" "OK" "$(echo "$CR" | tail -1)"
 check "c-swap-busybox" "16380 OK" "$(echo 16M > /sys/block/zram0/disksize && mkswap /dev/zram0 >/dev/null 2>&1 &&
 	swapon -p 5 /dev/zram0 && grep -q '^/dev/zram0 .*partition' /proc/swaps &&
 	free | awk '/^Swap:/ {printf "%s ", $2}'; swapoff /dev/zram0 && echo 0 > /sys/block/zram0/disksize && echo OK)"
+# zram's compressor by name, lz4 among them (Debian's zramswap asks for it)
+check "c-zramalgo" "OK" "$(timeout 60 /bin/test_zramalgo 2>&1 | tail -1)"
 
 # ── 41b. W^X / NX — data & stack non-executable, W+X rejected ──
 check "c-wx"           "OK"  "$(timeout 10 /bin/test_wx 2>/dev/null | tail -1)"

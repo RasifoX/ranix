@@ -20,6 +20,7 @@
 #include <kernel/mm/buddy.h>
 #include <kernel/mm/pmm.h>
 #include <kernel/lib/lzr.h>
+#include <kernel/lib/lz4.h>
 #include <kernel/lib/string.h>
 #include <kernel/errno.h>
 #include <kernel/kprintf.h>
@@ -44,6 +45,14 @@ static zpage_t   *zpages;
 static uint64_t   znpages;
 static spinlock_t zlock = SPINLOCK_INIT;            /* zpages[] entries and the counters */
 static uint64_t   z_orig, z_compr, z_used, z_used_max, z_same, z_raw;
+
+/* The compressor: Ranix's LZR, or LZ4 (kernel/lib/lz4.c), which Debian's
+ * zramswap and zramctl ask for by name. Chosen while the device is empty, as
+ * Linux (EBUSY once sized), so every stored page has the same format. */
+enum { ZALGO_LZR, ZALGO_LZ4 };
+static int zalgo = ZALGO_LZR;
+static const char *const zalgo_name[] = { "lzr", "lz4" };
+_Static_assert(LZR_TABLE_SIZE == LZ4_TABLE_SIZE, "one scratch table serves both compressors");
 
 /* scratch for the one transfer at a time the block layer lets through */
 static uint8_t  zcomp[PAGE_SIZE];
@@ -111,7 +120,8 @@ static int zstore(uint64_t idx, const uint8_t *src)
 {
 	zpage_t z = { .kind = ZP_SAME };
 	if (!same_filled(src, &z.word)) {
-		long n = lzr_compress(src, PAGE_SIZE, zcomp, LZ_MAX, ztable);
+		long n = zalgo == ZALGO_LZ4 ? lz4_compress(src, PAGE_SIZE, zcomp, LZ_MAX, ztable)
+		                            : lzr_compress(src, PAGE_SIZE, zcomp, LZ_MAX, ztable);
 		if (n > 0 && (z.data = kmalloc((size_t)n)) != NULL) {
 			memcpy(z.data, zcomp, (size_t)n);
 			z.len = (uint16_t)n;
@@ -144,7 +154,8 @@ static int zload(uint64_t idx, uint8_t *dst)
 	case ZP_EMPTY: memset(dst, 0, PAGE_SIZE); break;
 	case ZP_SAME:  for (unsigned i = 0; i < PAGE_SIZE / 8; i++) ((uint64_t *)dst)[i] = z->word; break;
 	case ZP_RAW:   memcpy(dst, z->data, PAGE_SIZE); break;
-	default:       r = lzr_decompress(z->data, z->len, dst, PAGE_SIZE) == PAGE_SIZE ? 0 : -EIO; break;
+	default:       r = (zalgo == ZALGO_LZ4 ? lz4_decompress(z->data, z->len, dst, PAGE_SIZE)
+	                                       : lzr_decompress(z->data, z->len, dst, PAGE_SIZE)) == PAGE_SIZE ? 0 : -EIO; break;
 	}
 	spin_unlock_irq(&zlock, f);
 	return r;
@@ -215,6 +226,33 @@ int zram_set_disksize(uint64_t bytes)
 }
 
 uint64_t zram_disksize(void) { return znpages * PAGE_SIZE; }
+
+/* /sys/block/zram0/comp_algorithm: the choices, the one in use in brackets */
+int zram_algo_show(char *buf, int cap)
+{
+	int n = 0;
+	for (int i = 0; i < 2; i++) {
+		const char *s = zalgo_name[i];
+		if (i && n < cap) buf[n++] = ' ';
+		if (i == zalgo && n < cap) buf[n++] = '[';
+		while (*s && n < cap) buf[n++] = *s++;
+		if (i == zalgo && n < cap) buf[n++] = ']';
+	}
+	if (n < cap) buf[n++] = '\n';
+	return n;
+}
+
+int zram_algo_set(const char *name, size_t n)
+{
+	while (n && (name[n - 1] == '\n' || name[n - 1] == ' ')) n--;
+	for (int i = 0; i < 2; i++) {
+		if (strlen(zalgo_name[i]) != n || memcmp(zalgo_name[i], name, n) != 0) continue;
+		if (znpages) return -EBUSY;   /* sized: pages in the other format may be stored */
+		zalgo = i;
+		return 0;
+	}
+	return -EINVAL;
+}
 
 /* orig_data_size compr_data_size mem_used_total mem_limit mem_used_max
  * same_pages pages_compacted huge_pages, in bytes and pages as Linux */

@@ -59,7 +59,7 @@ enum { SF_OSTYPE = 1, SF_OSRELEASE, SF_HOSTNAME, SF_NET_ADDR, SF_NET_MTU, SF_NET
        SF_PCI_VENDOR, SF_PCI_DEVICE, SF_PCI_CAPS, SF_PCI_CLASS, SF_PCI_REV, SF_PCI_SVENDOR, SF_PCI_SDEVICE,
        SF_PCI_CONFIG, SF_PCI_RESOURCE, SF_PCI_IRQ, SF_PCI_ENABLE, SF_PCI_BOOTVGA, SF_PCI_MODALIAS, SF_PCI_UEVENT,
        SF_NR_HUGEPAGES, SF_FREE_HUGEPAGES, SF_KEYMAP, SF_VOLUME, SF_TOUCHPAD, SF_BACKLIGHT, SF_CSTATE, SF_LID,
-       SF_ZRAM_DISKSIZE, SF_ZRAM_MMSTAT, SF_PSTORE_LOG, SF_PSTORE_INFO, SF_EFI_PLATSIZE,
+       SF_ZRAM_DISKSIZE, SF_ZRAM_MMSTAT, SF_ZRAM_ALGO, SF_PSTORE_LOG, SF_PSTORE_INFO, SF_EFI_PLATSIZE,
        SF_NET_UEVENT, SF_NET_IFINDEX, SF_UEVENT_SEQNUM, SF_TTY_DEV, SF_TTY_UEVENT, SF_TTY_ACTIVE,
        SF_BLKQ0 /* + BLKQ_*: a disk's queue/ files */,
        SF_LOOP0 = SF_BLKQ0 + 6 /* + LOOP_ATTR_*: the loop/ files */ };
@@ -564,6 +564,7 @@ static ssize_t sysfs_file_read(vfs_file_t *f, void *buf, size_t len)
 	}
 	case SF_NR_HUGEPAGES:  n = put_u64(tmp, (uint64_t)huge2m_nr_total()); tmp[n++] = '\n'; break;
 	case SF_ZRAM_DISKSIZE: n = put_u64(tmp, zram_disksize()); tmp[n++] = '\n'; break;
+	case SF_ZRAM_ALGO: n = zram_algo_show(tmp, 64); break;
 	case SF_ZRAM_MMSTAT: {
 		uint64_t v[8];
 		zram_mm_stat(v);
@@ -648,10 +649,15 @@ static ssize_t sysfs_file_write(vfs_file_t *f, const void *buf, size_t len)
 	sysfs_priv_t *pr = f->inode->priv;
 	if (pr && (pr->type == SF_BLK_UEVENT || pr->type == SF_NET_UEVENT || pr->type == SF_TTY_UEVENT || pr->type == SF_PCI_UEVENT))
 		return sysfs_uevent_write(pr, buf, len);
-	if (!pr || (pr->type != SF_BACKLIGHT && pr->type != SF_CSTATE && pr->type != SF_NR_HUGEPAGES && pr->type != SF_KEYMAP && pr->type != SF_VOLUME && pr->type != SF_TOUCHPAD && pr->type != SF_ZRAM_DISKSIZE)) return -EINVAL;
+	if (!pr || (pr->type != SF_BACKLIGHT && pr->type != SF_CSTATE && pr->type != SF_NR_HUGEPAGES && pr->type != SF_KEYMAP && pr->type != SF_VOLUME && pr->type != SF_TOUCHPAD && pr->type != SF_ZRAM_DISKSIZE && pr->type != SF_ZRAM_ALGO)) return -EINVAL;
 	char kbuf[32];
 	size_t n = len < sizeof(kbuf) ? len : sizeof(kbuf);
 	if (copy_fop_from_user(kbuf, buf, n) != 0) return -EFAULT;
+	if (pr->type == SF_ZRAM_ALGO) {          /* "lz4" or "lzr", while the device is empty */
+		if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
+		int e = zram_algo_set(kbuf, n);
+		return e ? e : (ssize_t)len;
+	}
 	if (pr->type == SF_ZRAM_DISKSIZE) {      /* bytes, with an optional K, M or G */
 		if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
 		uint64_t v = 0; size_t j = 0;
@@ -1903,6 +1909,7 @@ static vfs_inode_t *sysfs_blockdev_lookup(vfs_inode_t *dir, const char *name)
 	if (zram_owns(block_device_get(d))) {    /* Linux's zram knobs; disksize is root's */
 		if (strcmp(name, "disksize") == 0) return sysfs_file_rw(SF_ZRAM_DISKSIZE, d);
 		if (strcmp(name, "mm_stat") == 0) return sysfs_file(SF_ZRAM_MMSTAT, d);
+		if (strcmp(name, "comp_algorithm") == 0) return sysfs_file_rw(SF_ZRAM_ALGO, d);
 	}
 	return NULL;
 }
