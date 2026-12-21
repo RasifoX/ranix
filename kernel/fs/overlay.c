@@ -148,6 +148,8 @@ static int copy_up_file(ovl_inode_t *oi)
 		ssize_t n;
 		while ((n = vfs_kread(&rf, buf, sizeof(buf))) > 0)
 			if (vfs_kwrite(&wf, buf, (size_t)n) != n) { copy_up_undo(up, oi->name, nu, 0); return -1; }
+		/* a read error is not the end of the file: what is left would pass for all of it */
+		if (n < 0) { copy_up_undo(up, oi->name, nu, 0); return -1; }
 	}
 	if (copy_up_attr(nu, oi->lower) != 0) { copy_up_undo(up, oi->name, nu, 0); return -1; }
 	oi->upper = nu;
