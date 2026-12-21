@@ -88,10 +88,11 @@ enum { AP_GO_WAIT = 0, AP_GO_RUN = 1, AP_GO_ABORT = -1 };
 
 /* How long the boot CPU waits for an AP to take its token, and then for a taken
  * AP to finish its setup. Wall time from the hardware counter: an empty loop of
- * fixed length was ~100 ms on hardware but much less on a loaded emulator.
- * smp.ap_wait_ms=N on the command line sets the first (0: give every AP up at
- * once, which is how the late-arrival path is tested). */
-#define AP_TAKE_WAIT_MS   1000
+ * fixed length was ~100 ms on hardware but much less on a loaded emulator, and
+ * 1 s still left a CPU out of a TCG guest on a busy host; 10 s as Linux waits
+ * for an AP. smp.ap_wait_ms=N on the command line sets the first (0: give every
+ * AP up at once, which is how the late-arrival path is tested). */
+#define AP_TAKE_WAIT_MS   10000
 #define AP_SETUP_WAIT_MS  10000
 
 static int ap_tok_cas(int cpu, int32_t from, int32_t to)
