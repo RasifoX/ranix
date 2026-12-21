@@ -330,7 +330,7 @@ void tick_register(tick_fn_t fn)
 #define WD_PANIC_NS 60000000000ULL
 
 /* The frozen CPU's own account (x86: an NMI, arch/x86_64/smp.c); none elsewhere yet. */
-__attribute__((weak)) void arch_cpu_probe(int cpu) { (void)cpu; }
+__attribute__((weak)) int arch_cpu_probe(int cpu) { (void)cpu; return -1; }
 struct wd_seen { uint64_t ticks, since; unsigned frozen; int told; };
 
 static void wd_check(struct wd_seen *w, int i, const char *stop)
@@ -364,6 +364,15 @@ static void wd_check(struct wd_seen *w, int i, const char *stop)
 		arch_cpu_probe(i);   /* where it is and why no tick comes, from the CPU itself */
 	}
 	if (now - w->since < WD_PANIC_NS) return;
+	/* Asked once more before the panic: a vCPU the hypervisor does not run
+	 * is not a wedged CPU (12-21: an Arch image under TCG whose QEMU was
+	 * swapping at its memory cap); the wait starts over, with a line. */
+	if (arch_cpu_probe(i) == 0) {
+		kprintf(KERN_ERR "sched: cpu%d without ticks for %lu s, not run by the hypervisor: "
+		        "waiting, no panic\n", i, (unsigned long)((now - w->since) / 1000000000ULL));
+		w->since = now;
+		return;
+	}
 	kprintf(KERN_ERR "sched: cpu%d wedged in %s, pid=%d (%s) syscall=%d\n", i, where, pid, name, sc);
 	kpanic(stop);
 }

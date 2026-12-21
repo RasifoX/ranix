@@ -27,6 +27,7 @@ void pic8259_mask(uint32_t irq);
 #include <kernel/cmdline.h>
 #include <asm/nmi_watchdog.h>
 #include <kernel/ksyms.h>
+#include <asm/cpuid.h>
 
 /* LAPIC register offsets */
 #define LAPIC_ID         0x020
@@ -798,10 +799,17 @@ static void cpu_probe_print_vecs(const char *name, const uint32_t *w)
 	if (!any) kprintf("=-");
 }
 
-/* From the observer: three NMIs 20 ms apart, each answer on one line. */
-void arch_cpu_probe(int cpu)
+/* From the observer: three NMIs 20 ms apart, each answer on one line. 1 when
+ * the CPU answered, 0 when it did not: a CPU takes an NMI whatever it runs,
+ * IRQs off included, so no answer means it is not running at all. On bare
+ * metal that is a dead CPU; under a hypervisor (CPUID.1:ECX[31]) it is a vCPU
+ * the host does not run, and the guest cannot wedge or mend that. */
+int arch_cpu_probe(int cpu)
 {
-	if ((!lapic && !x2apic) || cpu < 0 || cpu >= smp_ncpus || cpu >= MAX_CPUS) return;
+	if ((!lapic && !x2apic) || cpu < 0 || cpu >= smp_ncpus || cpu >= MAX_CPUS) return -1;
+	uint32_t id[4];
+	x86_cpuid(1, 0, id);
+	int virt = (id[2] >> 31) & 1;
 	struct cpu_probe *p = &cpu_probes[cpu];
 	for (int s = 0; s < 3; s++) {
 		p->done = 0;
@@ -812,8 +820,9 @@ void arch_cpu_probe(int cpu)
 		while (!p->done && mono_ns() - t0 < 100000000ULL) __asm__ volatile("pause" ::: "memory");
 		if (!p->done) {
 			p->want = 0;
-			kprintf(KERN_ERR "probe: cpu%d did not answer an NMI in 100 ms: not running\n", cpu);
-			return;
+			kprintf(KERN_ERR "probe: cpu%d did not answer an NMI in 100 ms: not running%s\n", cpu,
+			        virt ? " (a vCPU the hypervisor is not running)" : "");
+			return virt ? 0 : 2;
 		}
 		uint64_t off = 0;
 		const char *s_ = ksym_lookup(p->rip, &off);
@@ -832,4 +841,5 @@ void arch_cpu_probe(int cpu)
 		uint64_t t1 = mono_ns();
 		while (mono_ns() - t1 < 20000000ULL) __asm__ volatile("pause" ::: "memory");
 	}
+	return 1;
 }

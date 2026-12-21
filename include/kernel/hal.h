@@ -18,8 +18,10 @@ void arch_halt(void);
 void arch_idle_halt(volatile int *flag);
 void arch_idle_deep(volatile int *flag, int deep);  /* the same, deeper if deep and if it can */
 void arch_tick_slow(int slow);                      /* this CPU's timer: TICK_SLOW times slower */
-/* print, from another CPU, why cpu takes no tick: where it runs and its timer state */
-void arch_cpu_probe(int cpu);
+/* print, from another CPU, why cpu takes no tick: where it runs and its timer state.
+ * 1 it answered (it runs), 0 a vCPU the hypervisor is not running, 2 a CPU that
+ * does not run on bare metal, -1 no probe on this arch */
+int  arch_cpu_probe(int cpu);
 #define TICK_SLOW 10
 void arch_yield(void);
 void arch_idle_init(void);   /* deeper idle states, where the CPU has them */
