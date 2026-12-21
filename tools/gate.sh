@@ -21,6 +21,8 @@
 #   merge   a merge conflict marker left in a file (a line opening with seven < or > and a space)
 #   stray   a patch or editor leftover (*.orig, *.rej, *.bak, *~, *.swp, .#*): a copy of a source
 #           that nobody builds or reads goes stale and gets published
+#   init    the kernel CFLAGS lost -ftrivial-auto-var-init=zero, or kernel code opts a variable
+#           out of it (__attribute__((uninitialized))): stack bytes could reach user space
 #   overwrite with GATE_BASE=<tree before the change>: a userspace/test_*.c that exists in both trees
 #           but lost more than 80% of its lines (another test written over it)
 # The baseline only shrinks: when you fix an exception, run --baseline and commit it.
@@ -61,6 +63,15 @@ def code_lines(p):
     return out
 
 found = set()
+# init: every kernel stack variable starts zeroed (Makefile AUTOINIT), so a copy
+# of one to user space carries no old stack bytes; no variable opts out
+init_bad = []
+mk = open('Makefile').read()
+if not re.search(r'^AUTOINIT :=.*-ftrivial-auto-var-init=zero', mk, re.M) or not re.search(r'^CFLAGS = .*\$\(AUTOINIT\)', mk, re.M):
+    init_bad.append('init\tMakefile   (kernel CFLAGS must keep $(AUTOINIT) = -ftrivial-auto-var-init=zero)')
+for p in files(('.c', '.h')):
+    for i, l in code_lines(p):
+        if re.search(r'__attribute__\s*\(\(\s*uninitialized', l): found.add(('init', p))
 # extern in .c
 for p in files(('.c',)):
     if p.startswith('include'): continue
@@ -241,7 +252,7 @@ for e in sorted(found, key=fmt):
 keys = {tuple(str(x) for x in (e[:-1] if e[0] in ('fn', 'names') else e)) for e in found}
 note += ['\t'.join(k) + '   (fixed: run --baseline)' for k in base if k not in keys]
 for n in note: print('gate: note  ', n)
-bad += dup_bad + overwrite_bad + binary_bad + lang_bad + secret_bad
+bad += init_bad + dup_bad + overwrite_bad + binary_bad + lang_bad + secret_bad
 for b in bad: print('gate: FAIL  ', b)
 print(f'gate: {len(found)} known exceptions, {len(bad)} new' + (' -- needs a fix or a human decision' if bad else ', ok'))
 sys.exit(1 if bad else 0)

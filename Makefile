@@ -331,7 +331,13 @@ SRCS_ASM = $(SRCS_ARCH_ASM)
 # A kernel stack is 16 KB and an interrupt runs on top of whatever task it
 # lands on: no function may take more than 2.25 KB of it (c-umountbusy ran off
 # the end, 11-27: sys_mount 8.3 KB + a timer interrupt at 4.8 KB). The goal is 2 KB.
-CFLAGS = -ffreestanding -nostdlib -nostdinc -O2 -fno-strict-aliasing -Wall -Wformat=2 -Werror=format -Werror=format-nonliteral -Werror=int-conversion -fno-omit-frame-pointer -Wframe-larger-than=2304 -Werror=frame-larger-than $(ARCH_CFLAGS) $(INCLUDES) -MMD -MP
+# Every kernel stack variable starts zeroed, padding included (Linux
+# CONFIG_INIT_STACK_ALL_ZERO): a structure, array or frame copied to user space
+# can never carry bytes an earlier call left on the stack, whichever field a
+# path forgets. clang before 16 takes the option only with its enabler.
+# tools/gate.sh keeps this in place.
+AUTOINIT := -ftrivial-auto-var-init=zero $(if $(shell $(CC) -Werror -ftrivial-auto-var-init=zero -fsyntax-only -x c /dev/null 2>/dev/null && echo y),,-enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang)
+CFLAGS = -ffreestanding -nostdlib -nostdinc -O2 -fno-strict-aliasing -Wall -Wformat=2 -Werror=format -Werror=format-nonliteral -Werror=int-conversion -fno-omit-frame-pointer -Wframe-larger-than=2304 -Werror=frame-larger-than $(AUTOINIT) $(ARCH_CFLAGS) $(INCLUDES) -MMD -MP
 LDFLAGS = -nostdlib $(LDFLAGS_ARCH)
 
 OBJS  = $(SRCS_C:%.c=$(BUILD_DIR)/%.o)
