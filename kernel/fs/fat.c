@@ -41,6 +41,7 @@
 #define FAT_NAME_MAX  (255 * 3 + 1)     /* UTF-8 of 255 UTF-16 units */
 #define FAT_MAX_SLOTS 21                /* 20 long-name entries and the 8.3 one */
 #define FAT_MAX_DIR   65536             /* entries in a directory, as Linux */
+#define FAT_LFN_UNITS 255               /* longest long name, in UTF-16 units */
 #define ATTR_RO_BIT   0x01
 #define ATTR_LABEL    0x08
 #define ATTR_DIR_BIT  0x10
@@ -563,8 +564,9 @@ static uint8_t fat_sum(const uint8_t *name)
 	return s;
 }
 
-/* UTF-16 to UTF-8; a lone surrogate shows as '?' */
-static int fat_16_to_8(const uint16_t *u, int n, char *o)
+/* UTF-16 to UTF-8 into o of cap bytes (the NUL included); a lone surrogate
+ * shows as '?'. -ENAMETOOLONG, o untouched past cap, when it does not fit. */
+static int fat_16_to_8(const uint16_t *u, int n, char *o, int cap)
 {
 	int k = 0;
 	for (int i = 0; i < n; i++) {
@@ -573,6 +575,8 @@ static int fat_16_to_8(const uint16_t *u, int n, char *o)
 			c = 0x10000 + ((c - 0xD800) << 10) + (u[i + 1] - 0xDC00);
 			i++;
 		} else if (c >= 0xD800 && c < 0xE000) c = '?';
+		int need = c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+		if (k + need >= cap) return -ENAMETOOLONG;
 		if (c < 0x80) o[k++] = (char)c;
 		else if (c < 0x800) { o[k++] = (char)(0xC0 | c >> 6); o[k++] = (char)(0x80 | (c & 63)); }
 		else if (c < 0x10000) { o[k++] = (char)(0xE0 | c >> 12); o[k++] = (char)(0x80 | (c >> 6 & 63)); o[k++] = (char)(0x80 | (c & 63)); }
@@ -632,6 +636,10 @@ static int fat_clean(const char *name, char *out)
 }
 
 /* ── directories ─────────────────────────────────────────── */
+/* A directory holds at most FAT_MAX_DIR entries, as Linux. A walk that gets
+ * further is going round a loop in the chain on the disk: it ends with -EIO. */
+static int fat_dir_full(uint32_t idx) { return idx >= FAT_MAX_DIR; }
+
 static int fat_is_fixed(fat_fs_t *fs, const fat_node_t *dir) { return dir == fs->root && fs->type != 32; }
 
 /* Walk a directory's entries. For each real entry fill *e and call cb(e, arg);
@@ -663,6 +671,7 @@ static int fat_walk(fat_fs_t *fs, fat_node_t *dir, fat_ent_t *e, fat_cb cb, void
 			if (fat_rd_sec(fs, base_lba + s, sec) != 0) return -EIO;
 			for (int off = 0; off < 512; off += 32, idx++) {
 				const uint8_t *de = sec + off;
+				if (fat_dir_full(idx)) return -EIO;
 				if (de[0] == 0x00) return 0;                 /* end of directory */
 				if (de[0] == 0xE5) { nl = want = 0; continue; }
 				if ((de[11] & 0x3F) == 0x0F) {               /* long-name slot */
@@ -680,11 +689,13 @@ static int fat_walk(fat_fs_t *fs, fat_node_t *dir, fat_ent_t *e, fat_cb cb, void
 				e->lba = base_lba + s; e->off = (uint16_t)off; e->idx = idx;
 				fat_sname(de, e->sname);
 				e->nlfn = (nl > 0 && want == 0 && ck == fat_sum(de)) ? nl : 0;
-				if (e->nlfn) {
-					int len = 0;
-					while (len < nl * 13 && u[len] != 0 && u[len] != 0xFFFF) len++;
-					fat_16_to_8(u, len, e->name);
-				} else memcpy(e->name, e->sname, strlen(e->sname) + 1);
+				/* the long name is the disk's: one longer than 255 units, as
+				 * no FAT writer makes, or one that does not fit is not used,
+				 * and the entry goes by its 8.3 name (its slots stay its own) */
+				int len = 0;
+				while (len < nl * 13 && u[len] != 0 && u[len] != 0xFFFF) len++;
+				if (!e->nlfn || len > FAT_LFN_UNITS || fat_16_to_8(u, len, e->name, sizeof e->name) < 0)
+					memcpy(e->name, e->sname, strlen(e->sname) + 1);
 				nl = want = 0;
 				if (cb(e, arg)) return 1;
 			}
@@ -811,7 +822,7 @@ static int fat_build_slots(fat_fs_t *fs, fat_node_t *dir, fat_ent_t *scr, const 
 	char *cl = kmalloc(FAT_NAME_MAX);
 	if (!cl) return -ENOMEM;
 	int l = fat_clean(name, cl);
-	int ulen = l < 0 ? l : l == 0 ? -EINVAL : fat_8_to_16(cl, l, u, 255);
+	int ulen = l < 0 ? l : l == 0 ? -EINVAL : fat_8_to_16(cl, l, u, FAT_LFN_UNITS);
 	if (ulen > 0 && cl[l - 1] == ' ') ulen = -EINVAL;
 	for (int i = 0; i < ulen; i++)
 		if (u[i] < 0x20 || (u[i] < 0x80 && strchr("\"*:<>?|\\/", u[i]))) { ulen = -EINVAL; break; }
@@ -894,6 +905,7 @@ static int fat_reserve(fat_fs_t *fs, fat_node_t *dir, int need, uint64_t *plba, 
 		for (uint32_t s = 0; s < secs; s++) {
 			if (fat_rd_sec(fs, base + s, sec) != 0) return -EIO;
 			for (int off = 0; off < 512; off += 32, idx++) {
+				if (fat_dir_full(idx)) return -EIO;
 				if (sec[off] == 0x00) eod = 1;
 				if (eod || sec[off] == 0xE5) {
 					plba[run] = base + s; poff[run] = (uint16_t)off;
@@ -1026,7 +1038,7 @@ static int fat_readdir(vfs_inode_t *dirv, uint32_t idx, vfs_dirent_t *out)
 	}
 	mutex_unlock(&fs->lock);
 	kfree(e);
-	return r == 1 ? 0 : -1;
+	return r == 1 ? 0 : r < 0 ? r : -1;   /* -1 is the end; a corrupt directory says so */
 }
 
 /* ── file data ───────────────────────────────────────────── */
@@ -1737,6 +1749,16 @@ static void fat_kill_sb(void *priv)
 	mutex_unlock(&fs->lock);
 }
 
+static int fat_geometry_ok(const fat_fs_t *fs, uint8_t spc, uint32_t tot_sec, uint32_t fat_sz16)
+{
+	if (!spc || (spc & (spc - 1))) return 0;
+	if (!fs->rsvd_sec || !fs->num_fats || !fs->fat_sz) return 0;
+	if ((fs->root_ent_cnt * 32) % fs->bytes_per_sec) return 0;
+	if (fat_sz16 && !fs->root_ent_cnt) return 0;   /* FAT12/16 have a fixed root */
+	if (fs->data_lba >= tot_sec) return 0;
+	return (tot_sec - fs->data_lba) / spc != 0;
+}
+
 int fat_mount(vfs_mount_t *mnt, void *data)
 {
 	block_device_t *bdev = data;
@@ -1766,13 +1788,20 @@ int fat_mount(vfs_mount_t *mnt, void *data)
 	uint32_t fat_sz32 = rd32(bpb + 36);
 	fs->fat_sz   = fat_sz16 ? fat_sz16 : fat_sz32;
 	fs->root_clus = rd32(bpb + 44);
-	if (!fs->num_fats || !fs->fat_sz) { kfree(fs); return -1; }
 
 	uint32_t tot_sec   = tot16 ? tot16 : tot32;
 	uint32_t root_secs = (fs->root_ent_cnt * 32 + bps - 1) / bps;
 	fs->fat_lba  = fs->rsvd_sec;
-	fs->root_lba = fs->rsvd_sec + fs->num_fats * fs->fat_sz;
+	fs->root_lba = fs->rsvd_sec + (uint64_t)fs->num_fats * fs->fat_sz;
 	fs->data_lba = fs->root_lba + root_secs;
+	/* the boot sector's geometry, as Linux's fat_fill_super checks it: every
+	 * area inside the volume, a power-of-two cluster, a whole number of root
+	 * entries per sector */
+	if (!fat_geometry_ok(fs, bpb[13], tot_sec, fat_sz16)) {
+		kprintf(KERN_ERR "fat: boot sector geometry makes no sense\n");
+		kfree(fs);
+		return -1;
+	}
 	uint32_t data_sec = tot_sec - (uint32_t)fs->data_lba;
 	fs->total_clus = data_sec / fs->sec_per_clus;
 	fs->type = (fs->total_clus < 4085) ? 12 : (fs->total_clus < 65525) ? 16 : 32;

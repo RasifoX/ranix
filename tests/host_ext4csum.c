@@ -159,6 +159,35 @@ static void check_dir(uint32_t ino, const uint8_t *in, uint32_t iseed)
 	}
 }
 
+/* the geometry the mount relies on, as Linux's ext4_fill_super takes it:
+ * mke2fs's own is taken; a 64bit descriptor size that is not a power of two
+ * in 64..1024, or an inode count that is not groups times inodes per group,
+ * is refused */
+static void geom_cases(const uint8_t *sb)
+{
+	uint8_t c[1024];
+	ext4_geom_t cg;
+	CHECK(!ext4_geom_refusal(&g, sb), "mke2fs geometry refused: %s", ext4_geom_refusal(&g, sb));
+	if (g.incompat & 0x80) {
+		static const uint32_t ds[] = { 0, 32, 33, 40, 48, 64, 96, 128, 1024, 2048 };
+		for (unsigned i = 0; i < sizeof ds / sizeof ds[0]; i++) {
+			memcpy(c, sb, sizeof c);
+			c[0xFE] = (uint8_t)ds[i]; c[0xFF] = (uint8_t)(ds[i] >> 8);
+			ext4_geom_from_sb(&cg, c);
+			int want_ok = ds[i] == 64 || ds[i] == 128 || ds[i] == 1024;
+			CHECK(!ext4_geom_refusal(&cg, c) == want_ok, "descriptor size %u: %s", ds[i],
+			      want_ok ? "refused" : "taken");
+		}
+	}
+	for (int d = -1; d <= 1; d += 2) {
+		memcpy(c, sb, sizeof c);
+		uint32_t n = get32(c) + (uint32_t)d;
+		c[0] = (uint8_t)n; c[1] = (uint8_t)(n >> 8); c[2] = (uint8_t)(n >> 16); c[3] = (uint8_t)(n >> 24);
+		ext4_geom_from_sb(&cg, c);
+		CHECK(ext4_geom_refusal(&cg, c) != NULL, "inode count %u taken", n);
+	}
+}
+
 static void check_image(const char *path)
 {
 	FILE *f = fopen(path, "rb");
@@ -187,6 +216,7 @@ static void check_image(const char *path)
 	       g.incompat & EXT4_INCOMPAT_CSUM_SEED ? " (s_checksum_seed)" : " (from the uuid)");
 
 	CHECK(ext4_sb_csum_ok(sb), "superblock checksum %08x, computed %08x", get32(sb + 0x3FC), ext4_sb_csum(sb));
+	geom_cases(sb);
 	uint8_t copy[65536];
 	memcpy(copy, sb, 1024);
 	memset(copy + 0x3FC, 0, 4);

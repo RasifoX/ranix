@@ -29,6 +29,8 @@
 #define ISO_SECTOR 2048
 
 typedef struct { block_device_t *bdev; } iso_fs_t;
+
+#define ISO_REC_HDR 33   /* a directory record before its name */
 typedef struct { iso_fs_t *fs; uint32_t extent; uint32_t size; int is_dir; } iso_priv_t;
 
 static iso_fs_t   g_iso;
@@ -36,11 +38,12 @@ static vfs_iops_t iso_dir_iops;
 static vfs_fops_t iso_file_fops;
 
 static uint32_t rd32le(const uint8_t *p) { return p[0] | (p[1]<<8) | (p[2]<<16) | ((uint32_t)p[3]<<24); }
+static uint16_t rd16le(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
 
 /* read one 2048-byte ISO sector (= 4 of the 512-byte block-device sectors) */
-static int iso_rd(iso_fs_t *fs, uint32_t iso_sec, uint8_t *buf)
+static int iso_rd(iso_fs_t *fs, uint64_t iso_sec, uint8_t *buf)
 {
-	return block_read(fs->bdev, (uint64_t)iso_sec * 4, buf, 4);
+	return block_read(fs->bdev, iso_sec * 4, buf, 4);
 }
 
 static vfs_inode_t *iso_make_inode(iso_fs_t *fs, uint32_t extent, uint32_t size, int is_dir)
@@ -78,20 +81,23 @@ static int iso_name(const uint8_t *rec, char *out)
 	return n;
 }
 
-/* Walk a directory extent, calling cb(name, record, arg) per real entry. */
+/* Walk a directory extent, calling cb(name, record, arg) per real entry.
+ * 1 when cb stopped it, 0 at the end, -EIO for a directory that cannot be
+ * read or holds a record too short for its own name (as Linux's isofs). */
 static int iso_walk(iso_fs_t *fs, uint32_t extent, uint32_t size,
                     int (*cb)(const char *, const uint8_t *, void *), void *arg)
 {
 	uint8_t sec[ISO_SECTOR];
 	uint32_t nsec = (size + ISO_SECTOR - 1) / ISO_SECTOR;
 	for (uint32_t s = 0; s < nsec; s++) {
-		if (iso_rd(fs, extent + s, sec) != 0) return 0;
+		if (iso_rd(fs, (uint64_t)extent + s, sec) != 0) return -EIO;
 		uint32_t off = 0;
 		while (off < ISO_SECTOR) {
 			const uint8_t *rec = sec + off;
 			uint8_t len = rec[0];
 			if (len == 0) break;                 /* rest of sector is padding */
 			if (off + len > ISO_SECTOR) break;
+			if (len < ISO_REC_HDR || ISO_REC_HDR + rec[32] > len) return -EIO;
 			char name[72];
 			if (iso_name(rec, name)) {
 				if (cb(name, rec, arg)) return 1;
@@ -136,8 +142,8 @@ static int iso_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	iso_priv_t *pv = dir->priv;
 	struct iso_rd_ctx c = { idx, 0, out, 0 };
-	iso_walk(pv->fs, pv->extent, pv->size, iso_readdir_cb, &c);
-	return c.found ? 0 : -1;
+	int r = iso_walk(pv->fs, pv->extent, pv->size, iso_readdir_cb, &c);
+	return c.found ? 0 : r < 0 ? r : -1;
 }
 
 static ssize_t iso_read(vfs_file_t *f, void *buf, size_t len)
@@ -151,7 +157,10 @@ static ssize_t iso_read(vfs_file_t *f, void *buf, size_t len)
 		uint64_t pos = f->pos + done;
 		uint32_t s   = (uint32_t)(pos / ISO_SECTOR);
 		uint32_t soff = (uint32_t)(pos % ISO_SECTOR);
-		if (iso_rd(pv->fs, pv->extent + s, sec) != 0) break;
+		if (iso_rd(pv->fs, (uint64_t)pv->extent + s, sec) != 0) {
+			if (!done) return -EIO;
+			break;
+		}
 		uint32_t n = ISO_SECTOR - soff;
 		if (n > len - done) n = (uint32_t)(len - done);
 		if (fop_copy_to((uint8_t *)buf + done, sec + soff, n) != 0) {
@@ -172,10 +181,17 @@ int iso9660_mount(vfs_mount_t *mnt, void *data)
 	block_device_t *bdev = data;
 	if (!bdev) return -1;
 	uint8_t pvd[ISO_SECTOR];
-	iso_fs_t *fs = &g_iso;
-	fs->bdev = bdev;
-	if (iso_rd(fs, 16, pvd) != 0) return -1;            /* PVD at sector 16 */
+	iso_fs_t probe = { bdev };
+	if (iso_rd(&probe, 16, pvd) != 0) return -1;        /* PVD at sector 16 */
 	if (pvd[0] != 1 || memcmp(pvd + 1, "CD001", 5) != 0) return -1;
+	/* the sector size this driver reads in, and a root record that holds
+	 * its own one-byte name */
+	if (rd16le(pvd + 128) != ISO_SECTOR || pvd[156] < ISO_REC_HDR + 1) {
+		kprintf(KERN_ERR "iso9660: volume descriptor makes no sense\n");
+		return -1;
+	}
+	iso_fs_t *fs = &g_iso;
+	*fs = probe;
 
 	const uint8_t *root = pvd + 156;                    /* root directory record */
 	uint32_t extent = rd32le(root + 2), size = rd32le(root + 10);

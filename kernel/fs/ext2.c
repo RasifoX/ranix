@@ -1292,8 +1292,10 @@ static bc_ent_t *bget_file(ext2_fs_t *fs, ext2_inode_t *in, uint32_t lbn, uint64
 
 static ext2_bgd_t *bgd_get(ext2_fs_t *fs, uint32_t group, bc_ent_t **ep)
 {
-	/* BGD table starts at block first_data_block+1 */
-	uint32_t off = group * fs->desc_size;
+	/* BGD table starts at block first_data_block+1; a group number comes
+	 * from the disk (an inode or block number) and the table has num_groups */
+	if (group >= fs->num_groups) return NULL;
+	uint64_t off = (uint64_t)group * fs->desc_size;
 	bc_ent_t *e = bget(fs, fs->first_data_block + 1 + off / fs->block_size);
 	if (!e) return NULL;
 	*ep = e;
@@ -5238,9 +5240,11 @@ static int ext2_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 		}
 
 		ext2_dirent_t *de = (ext2_dirent_t *)(blk + blk_off);
-		/* rec_len/name_len come from disk; keep the header and the name inside
-		 * the block so a corrupt directory can't read off the page. */
-		if (de->rec_len < 8 || blk_off + de->rec_len > fs->block_size) break;
+		/* rec_len/name_len come from disk and the offset from the caller:
+		 * the header, then the record, then the name must lie inside the
+		 * block before any of them is used, as the other dirent walks */
+		if (blk_off + 8u > fs->block_size || de->rec_len < 8 ||
+		    blk_off + de->rec_len > fs->block_size || 8u + de->name_len > de->rec_len) break;
 
 		byte_off += de->rec_len;
 
@@ -5249,7 +5253,6 @@ static int ext2_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 		out->ino      = de->inode;
 		out->next_off = byte_off;
 		uint32_t nl = de->name_len;
-		if (blk_off + 8u + nl > fs->block_size) nl = fs->block_size - blk_off - 8u;
 		memcpy(out->name, de->name, nl);
 		out->name[nl] = '\0';
 		switch (de->file_type) {
@@ -6155,6 +6158,25 @@ static const char *ext2_rw_refusal(ext2_fs_t *fs, const ext2_super_t *sb)
 	return NULL;
 }
 
+/* Why the superblock cannot be mounted, or NULL: every size and count in it
+ * that the driver indexes with is checked first (the descriptor table and
+ * inode tables through ext4_geom_refusal, as Linux's ext4_fill_super). */
+static const char *ext2_sb_refusal(const ext2_super_t *sb)
+{
+	if (sb->s_log_block_size > 2) return "block size not supported";
+	uint32_t bs = 1024u << sb->s_log_block_size;
+	uint16_t isz = sb->s_rev_level > 0 ? sb->s_inode_size : 128;
+	if (!sb->s_blocks_per_group || sb->s_blocks_per_group > bs * 8 ||
+	    !sb->s_inodes_per_group || sb->s_inodes_per_group > bs * 8 ||
+	    isz < 128 || isz > bs || (isz & (isz - 1)) || sb->s_desc_size > bs ||
+	    !sb->s_inodes_count || !sb->s_blocks_count_lo ||
+	    sb->s_first_data_block >= sb->s_blocks_count_lo)
+		return "superblock makes no sense";
+	ext4_geom_t geom;
+	ext4_geom_from_sb(&geom, (const uint8_t *)sb);
+	return ext4_geom_refusal(&geom, (const uint8_t *)sb);
+}
+
 int ext2_mount(vfs_mount_t *mnt, void *data)
 {
 	static int flushd_up;
@@ -6196,22 +6218,13 @@ int ext2_mount(vfs_mount_t *mnt, void *data)
 		return -1;
 	}
 
-	if (sb->s_log_block_size > 2) {
-		kprintf(KERN_ERR "ext2: block size not supported\n");
+	const char *sb_bad = ext2_sb_refusal(sb);
+	if (sb_bad) {
+		kprintf(KERN_ERR "ext2: %s\n", sb_bad);
 		ext2_free_page(sb_buf);
 		return -1;
 	}
 	uint32_t bs = 1024u << sb->s_log_block_size;
-	uint16_t isz = sb->s_rev_level > 0 ? sb->s_inode_size : 128;
-	if (!sb->s_blocks_per_group || sb->s_blocks_per_group > bs * 8 ||
-	    !sb->s_inodes_per_group || sb->s_inodes_per_group > bs * 8 ||
-	    isz < 128 || isz > bs || (isz & (isz - 1)) || sb->s_desc_size > bs ||
-	    !sb->s_inodes_count || !sb->s_blocks_count_lo ||
-	    sb->s_first_data_block >= sb->s_blocks_count_lo) {
-		kprintf(KERN_ERR "ext2: superblock makes no sense\n");
-		ext2_free_page(sb_buf);
-		return -1;
-	}
 
 	ext2_fs_t *fs = ext2_fs_new(bdev, sb, bs);
 	if (!fs) { ext2_free_page(sb_buf); return -1; }

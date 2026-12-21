@@ -88,6 +88,11 @@ typedef struct {
 } ext4_geom_t;
 
 void     ext4_geom_from_sb(ext4_geom_t *g, const uint8_t *sb);
+/* Why the superblock's geometry cannot be mounted, as Linux's ext4_fill_super
+ * refuses it (a 64bit descriptor size not a power of two in 64..1024, an
+ * inode count other than groups times inodes per group), or NULL. Everything
+ * that indexes the descriptor table and inode tables relies on it. */
+const char *ext4_geom_refusal(const ext4_geom_t *g, const uint8_t *sb);
 int      ext4_bg_has_super(const ext4_geom_t *g, uint32_t group);
 uint32_t ext4_group_nblocks(const ext4_geom_t *g, uint32_t group);
 /* where group's block bitmap, inode bitmap and inode table are: 0, or -1 if unreadable */

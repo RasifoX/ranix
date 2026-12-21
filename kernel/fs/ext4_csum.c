@@ -18,6 +18,7 @@ static inline void put32(uint8_t *p, uint32_t v) { put16(p, v); put16(p + 2, v >
 static inline uint32_t crc(uint32_t c, const void *p, size_t n) { return crc32c_update(c, p, n); }
 
 /* superblock byte offsets */
+#define SB_INODES_COUNT  0x000
 #define SB_BLOCKS_LO     0x004
 #define SB_FIRST_DATA    0x014
 #define SB_LOG_BSIZE     0x018
@@ -320,6 +321,17 @@ void ext4_geom_from_sb(ext4_geom_t *g, const uint8_t *sb)
 	g->num_groups = g->blocks_per_group
 	              ? (uint32_t)((g->total_blocks - g->first_data_block + g->blocks_per_group - 1) / g->blocks_per_group)
 	              : 0;
+}
+
+const char *ext4_geom_refusal(const ext4_geom_t *g, const uint8_t *sb)
+{
+	if (g->incompat & 0x80) {   /* 64bit: as Linux's ext4_fill_super */
+		uint32_t d = get16(sb + SB_DESC_SIZE);
+		if (d < 64 || d > 1024 || (d & (d - 1))) return "unsupported descriptor size";
+	}
+	if (!g->num_groups || (uint64_t)g->num_groups * g->inodes_per_group != get32(sb + SB_INODES_COUNT))
+		return "inodes count not valid";
+	return NULL;
 }
 
 static int power_of(uint32_t a, uint32_t b)
