@@ -3030,9 +3030,11 @@ static void cmsg_out_init(cmsg_out_t *o, const k_msghdr *m)
     o->trunc = 0;
 }
 
-static void cmsg_put_lv(cmsg_out_t *o, int level, int type, const void *data, size_t dlen)
+/* 0 when the whole message reached the caller's buffer; else the caller is
+ * told by MSG_CTRUNC, and what the message carried (descriptors) is undone */
+static int cmsg_put_lv(cmsg_out_t *o, int level, int type, const void *data, size_t dlen)
 {
-    if (!o->ctl || o->room < sizeof(k_cmsghdr)) { o->trunc = 1; return; }
+    if (!o->ctl || o->room < sizeof(k_cmsghdr)) { o->trunc = 1; return -1; }
     size_t full = sizeof(k_cmsghdr) + dlen, cl = full;
     if (cl > o->room) { o->trunc = 1; cl = o->room; }
     k_cmsghdr h = { cl, level, type };
@@ -3040,16 +3042,30 @@ static void cmsg_put_lv(cmsg_out_t *o, int level, int type, const void *data, si
     if (copy_to_user(dst, &h, sizeof(h)) != 0 ||
         (cl > sizeof(h) && copy_to_user(dst + sizeof(h), data, cl - sizeof(h)) != 0)) {
         o->room = 0;                                     /* unwritable: no more */
-        return;
+        o->trunc = 1;
+        return -1;
     }
     size_t space = CMSG_ALIGN_(full);
     if (space > o->room) space = o->room;
     o->used += space; o->room -= space;
+    return cl == full ? 0 : -1;
 }
 
-static void cmsg_put(cmsg_out_t *o, int type, const void *data, size_t dlen)
+static int cmsg_put(cmsg_out_t *o, int type, const void *data, size_t dlen)
 {
-    cmsg_put_lv(o, SOL_SOCKET_, type, data, dlen);
+    return cmsg_put_lv(o, SOL_SOCKET_, type, data, dlen);
+}
+
+/* Descriptors this receive installed whose numbers never reached the caller
+ * (its control buffer could not take them): taken back, as Linux's
+ * receive_fd_user installs one only after its number is written. Only the
+ * file this receive put there is removed. */
+static void cmsg_fds_undo(fd_table_t *t, const int *fds, const vfs_file_t *const *files, int n)
+{
+    for (int i = 0; i < n; i++) {
+        vfs_file_t *f = fd_remove_same(t, fds[i], files[i]);
+        if (f) fput(f);
+    }
 }
 
 /* IPV6_PKTINFO (50: the destination address and the interface it came in
@@ -3122,21 +3138,29 @@ static void recvmsg_unix_cmsg(socket_t *s, void *umsg, k_msghdr m,
         if (!o.ctl || o.room < sizeof(k_cmsghdr) + sizeof(int)) o.trunc = 1;
         else {
             int pfd = pidfd_open_since((pid_t)cr_pid, cr_tick, 0);
-            cmsg_put(&o, 4 /* SCM_PIDFD */, &pfd, sizeof(pfd));
+            vfs_file_t *pf = pfd >= 0 ? fd_get_raw(task_current()->fds, pfd) : NULL;
+            if (cmsg_put(&o, 4 /* SCM_PIDFD */, &pfd, sizeof(pfd)) && pf)
+                cmsg_fds_undo(task_current()->fds, &pfd, (const vfs_file_t *const *)&pf, 1);
         }
     }
     if (ncf > 0) {                                       /* install fds + build cmsg */
         process_t *p = task_current();
         int maxfds = (o.ctl && o.room >= sizeof(k_cmsghdr))
                    ? (int)((o.room - sizeof(k_cmsghdr)) / sizeof(int)) : 0;
-        int newfds[SKB_SCM_MAX]; int nf = 0;
+        int newfds[SKB_SCM_MAX]; const vfs_file_t *newf[SKB_SCM_MAX]; int nf = 0;
         for (int i = 0; i < ncf; i++) {
             vfs_file_t *vf = (vfs_file_t *)cfiles[i];
             if (p->asess && !asess_file_allowed(vf)) { vfs_file_put(vf); truncated = 1; }
-            else if (nf < maxfds) { int nfd = fd_alloc(p->fds, vf); if (nfd >= 0) newfds[nf++] = nfd; vfs_file_put(vf); }
+            else if (nf < maxfds) {
+                int nfd = fd_alloc(p->fds, vf);
+                if (nfd >= 0) { newfds[nf] = nfd; newf[nf++] = vf; }
+                else truncated = 1;                      /* no room in the table: MSG_CTRUNC, as Linux */
+                vfs_file_put(vf);
+            }
             else { vfs_file_put(vf); truncated = 1; }
         }
-        if (nf > 0) cmsg_put(&o, SCM_RIGHTS_, newfds, (size_t)nf * sizeof(int));
+        if (nf > 0 && cmsg_put(&o, SCM_RIGHTS_, newfds, (size_t)nf * sizeof(int)))
+            cmsg_fds_undo(p->fds, newfds, newf, nf);
     }
     if (truncated) o.trunc = 1;
     cmsg_out_done(&o, umsg, msg_trunc ? MSG_TRUNC_ : 0);

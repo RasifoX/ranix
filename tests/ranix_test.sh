@@ -1153,6 +1153,7 @@ check "c-xattracl"         "OK"                 "$(timeout 10 /bin/test_xattracl
 check "c-iovsum"           "OK"                 "$(timeout 30 /bin/test_iovsum 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-errleak"          "OK"                 "$(timeout 120 /bin/test_errleak 2>&1 | tail -1)"
 check "c-mremapsize"        "OK"                 "$(timeout 60 /bin/test_mremapsize 2>&1 | tail -1)"
+check "c-scmctrunc"         "OK"                 "$(timeout 60 /bin/test_scmctrunc 2>&1 | tail -1)"
 check "c-wximage"          "OK"                 "$(timeout 30 /bin/test_wximage 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-wximage-dynamic"  "OK"                 "$(timeout 30 /bin/test_wximagedyn dynamic 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-landlock"         "OK"                 "$(timeout 120 /bin/test_landlock 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//;s/^OK$/OK/')"

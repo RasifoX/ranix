@@ -888,6 +888,7 @@ vfs_file_t *fget_raw(fd_table_t *t, int fd);
 vfs_file_t *vfs_file_reopen(vfs_file_t *of, int flags);   /* a new description of of's file; fput */
 void        fput(vfs_file_t *f);           /* drop a fget reference (frees the file at refcount 0) */
 vfs_file_t *fd_remove(fd_table_t *t, int fd); /* atomically detach fd; caller fputs the result */
+vfs_file_t *fd_remove_same(fd_table_t *t, int fd, const vfs_file_t *f); /* the same, only while fd still holds f */
 
 static inline int fd_is_cloexec(fd_table_t *t, int fd)
 { return fd >= 0 && fd < t->cap && !!(t->cloexec[fd/64] & (1ULL << (fd%64))); }

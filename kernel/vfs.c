@@ -4516,6 +4516,17 @@ vfs_file_t *fd_remove(fd_table_t *t, int fd)
 	return f;
 }
 
+vfs_file_t *fd_remove_same(fd_table_t *t, int fd, const vfs_file_t *want)
+{
+	if (!t || fd < 0 || fd >= t->cap) return NULL;
+	uint64_t fl = spin_lock_irq(&t->lock);
+	vfs_file_t *f = BM_TST(t->open_bm, fd) ? t->files[fd] : NULL;
+	if (f != want) f = NULL;
+	if (f) { t->files[fd] = NULL; BM_CLR(t->open_bm, fd); BM_CLR(t->cloexec, fd); }
+	spin_unlock_irq(&t->lock, fl);
+	return f;
+}
+
 /* ── file ops ────────────────────────────────────────────── */
 
 int vfs_open(const char *path, int flags, mode_t mode)
