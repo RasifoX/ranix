@@ -871,6 +871,7 @@ rm -rf /mnt/sl
 check "ext4-statfs"  "OK"           "$(timeout 10 /bin/test_ext4fs 2>/dev/null)"
 # create/write/fsync/rename/unlink/mkdir on the metadata_csum ext4 at /mnt
 check "c-ext4rw"     "OK"           "$(timeout 120 /bin/test_ext4rw /mnt 2>&1 | tail -1)"
+check "c-ext4sysblk"  "OK"           "$(timeout 120 /bin/test_ext4sysblk 2>&1 | tail -1)"
 check "c-extdepth"   "OK"           "$(timeout 300 /bin/test_extdepth /mnt 2>&1 | tail -1)"
 # sequential reads coalesce into multi-block device transfers via readahead:
 # sectors moved far outnumber transfers issued (see /sys/block/<dev>/stat).

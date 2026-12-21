@@ -331,6 +331,12 @@ typedef struct ext2_fs {
 	int             huge_file;   /* RO_COMPAT_HUGE_FILE: i_blocks has a high half */
 	uint32_t        csum_seed;
 	ext4_geom_t     geom;
+	/* The system zone, as Linux's ext4_setup_system_zone: the blocks the
+	 * filesystem keeps for itself (superblock and descriptor copies, reserved
+	 * descriptor blocks, bitmaps, inode tables, the journal), sorted, merged,
+	 * [s, e). No file's block pointer may reach into it (ext2_blocks_ok). */
+	struct ext2_zone { uint64_t s, e; } *zones;
+	uint32_t        nzones, zcap;
 	/* block cache; cache_lock is never held across I/O */
 	spinlock_t      cache_lock;
 	bc_ent_t      **hash;
@@ -1358,6 +1364,108 @@ static uint32_t ino_seed(ext2_fs_t *fs, uint32_t ino, const ext2_inode_t *in)
 	return ext4_inode_seed(fs->csum_seed, ino, in->i_generation);
 }
 
+/* ── system zone ──────────────────────────────────────────────── */
+
+/* May a file own blocks [b, b + n)? Inside the filesystem, past the first data
+ * block, and clear of every metadata block (Linux ext4_inode_block_valid). A
+ * forged extent or indirect pointer at the superblock or an inode table read
+ * the metadata as file data, and a write or a truncate through it would have
+ * written or freed it. */
+static int ext2_blocks_ok(const ext2_fs_t *fs, uint64_t b, uint64_t n)
+{
+	if (!n || b < fs->first_data_block || b + n < b || b + n > fs->total_blocks) return 0;
+	uint32_t lo = 0, hi = fs->nzones;   /* the first zone ending past b */
+	while (lo < hi) {
+		uint32_t mid = lo + (hi - lo) / 2;
+		if (fs->zones[mid].e <= b) lo = mid + 1; else hi = mid;
+	}
+	return lo == fs->nzones || fs->zones[lo].s >= b + n;
+}
+
+/* the same, said once per mount in the log, as Linux's EXT4_ERROR_INODE */
+static int ext2_blocks_check(ext2_fs_t *fs, uint64_t b, uint64_t n)
+{
+	if (ext2_blocks_ok(fs, b, n)) return 1;
+	static int told;
+	if (told++ < 4)
+		kprintf(KERN_ERR "ext2: %s: a file maps blocks %llu+%llu, outside its data area: the map is ignored, run e2fsck\n",
+		        fs->bdev && fs->bdev->name ? fs->bdev->name : "?", (unsigned long long)b, (unsigned long long)n);
+	return 0;
+}
+
+static void zone_add(ext2_fs_t *fs, uint64_t s, uint64_t n)
+{
+	if (!n) return;
+	if (fs->nzones == fs->zcap) {
+		uint32_t cap = fs->zcap ? fs->zcap * 2 : 64;
+		struct ext2_zone *z = kmalloc(cap * sizeof *z);
+		if (!z) return;   /* without memory the bound check still holds */
+		if (fs->nzones) memcpy(z, fs->zones, fs->nzones * sizeof *z);
+		kfree(fs->zones);
+		fs->zones = z; fs->zcap = cap;
+	}
+	fs->zones[fs->nzones].s = s;
+	fs->zones[fs->nzones++].e = s + n;
+}
+
+/* sort by start (Shell's gaps: mostly in order already), then merge */
+static void zone_finish(ext2_fs_t *fs)
+{
+	struct ext2_zone *z = fs->zones;
+	uint32_t n = fs->nzones;
+	for (uint32_t gap = n / 2; gap; gap /= 2)
+		for (uint32_t i = gap; i < n; i++) {
+			struct ext2_zone t = z[i];
+			uint32_t j = i;
+			for (; j >= gap && z[j - gap].s > t.s; j -= gap) z[j] = z[j - gap];
+			z[j] = t;
+		}
+	uint32_t m = 0;
+	for (uint32_t i = 0; i < n; i++) {
+		if (m && z[i].s <= z[m - 1].e) { if (z[i].e > z[m - 1].e) z[m - 1].e = z[i].e; continue; }
+		z[m++] = z[i];
+	}
+	fs->nzones = m;
+}
+
+static int bgd_loc(void *ctx, uint32_t g, uint64_t loc[3]);
+static uint64_t inode_map_run(ext2_fs_t *fs, ext2_inode_t *in, uint32_t logical, uint32_t *run);
+static int read_inode(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *out);
+static inline uint64_t ino_size(const ext2_inode_t *in);
+
+/* Built at mount, after the journal is replayed, from the descriptors. */
+static void ext2_zone_build(ext2_fs_t *fs, uint32_t jinum)
+{
+	const ext4_geom_t *g = &fs->geom;
+	uint64_t gdt = ((uint64_t)fs->num_groups * fs->desc_size + fs->block_size - 1) / fs->block_size;
+	uint64_t itb = ((uint64_t)fs->inodes_per_group * fs->inode_size + fs->block_size - 1) / fs->block_size;
+	fs->nzones = 0;
+	/* the journal first: its map is looked up while the zone is still empty
+	 * (only the bounds hold), and its runs come in order */
+	ext2_inode_t jin;
+	if (jinum && read_inode(fs, jinum, &jin) == 0) {
+		uint64_t nb = (ino_size(&jin) + fs->block_size - 1) / fs->block_size;
+		for (uint64_t l = 0; l < nb && l < 0xFFFFFFFFu; ) {
+			uint32_t run = 0;
+			uint64_t pb = inode_map_run(fs, &jin, (uint32_t)l, &run);
+			if (!pb || !run) { l++; continue; }
+			zone_add(fs, pb, run);
+			l += run;
+		}
+	}
+	zone_add(fs, 0, fs->first_data_block);   /* the boot block of a 1 KB filesystem */
+	for (uint32_t grp = 0; grp < fs->num_groups; grp++) {
+		uint64_t base = fs->first_data_block + (uint64_t)grp * fs->blocks_per_group;
+		if (ext4_bg_has_super(g, grp)) zone_add(fs, base, 1 + gdt + g->reserved_gdt);
+		uint64_t loc[3];
+		if (bgd_loc(fs, grp, loc) != 0) continue;
+		zone_add(fs, loc[0], 1);
+		zone_add(fs, loc[1], 1);
+		zone_add(fs, loc[2], itb);
+	}
+	zone_finish(fs);
+}
+
 /* ── extent tree block mapping ───────────────────────────────── */
 
 /* The last of the n 12-byte entries at ents whose first logical block (the
@@ -1425,7 +1533,12 @@ static uint64_t ext4_extent_lookup(ext2_fs_t *fs, const ext2_inode_t *in, uint32
 			uint32_t len = uw ? x.ee_len - 32768u : x.ee_len;
 			/* unwritten reads as a hole: zeros, nothing on disk to read */
 			if (logical_blk - x.ee_block < len && (!uw || any)) {
-				r = (((uint64_t)x.ee_start_hi << 32) | x.ee_start_lo) + (logical_blk - x.ee_block);
+				uint64_t start = ((uint64_t)x.ee_start_hi << 32) | x.ee_start_lo;
+				if (!ext2_blocks_check(fs, start, len)) {   /* the whole extent, as Linux ext4_valid_extent */
+					if (err) *err = -EUCLEAN;
+					break;
+				}
+				r = start + (logical_blk - x.ee_block);
 				if (run) *run = len - (logical_blk - x.ee_block);
 			}
 			break;
@@ -1434,9 +1547,13 @@ static uint64_t ext4_extent_lookup(ext2_fs_t *fs, const ext2_inode_t *in, uint32
 		ext4_extent_idx_t ix;
 		memcpy(&ix, ents + (size_t)i * sizeof ix, sizeof ix);
 		uint64_t leaf_blk = ((uint64_t)ix.ei_leaf_hi << 32) | ix.ei_leaf_lo;
-		bc_ent_t *e = leaf_blk ? bget(fs, leaf_blk) : NULL;
+		if (!ext2_blocks_check(fs, leaf_blk, 1)) {   /* block 0 too */
+			if (err) *err = -EUCLEAN;
+			break;
+		}
+		bc_ent_t *e = bget(fs, leaf_blk);
 		if (!e) {
-			if (err) *err = -EIO;   /* block 0 is no extent block either, as before */
+			if (err) *err = -EIO;
 			break;
 		}
 		if (held) bput(fs, held);
@@ -1448,14 +1565,23 @@ static uint64_t ext4_extent_lookup(ext2_fs_t *fs, const ext2_inode_t *in, uint32
 	return r;
 }
 
+/* A pointer of an indirect map, 0 for a hole; one outside the data area is
+ * not followed (EUCLEAN), as Linux's ext4_check_blockref */
+static uint32_t ind_ok(ext2_fs_t *fs, uint32_t blk, int *err)
+{
+	if (!blk || ext2_blocks_check(fs, blk, 1)) return blk;
+	if (err) *err = -EUCLEAN;
+	return 0;
+}
+
 static uint32_t ind_entry(ext2_fs_t *fs, uint32_t blk, uint32_t idx, int *err)
 {
-	if (!blk) return 0;
+	if (!ind_ok(fs, blk, err)) return 0;
 	bc_ent_t *e = bget(fs, blk);
 	if (!e) { if (err) *err = -EIO; return 0; }
 	uint32_t v = ((uint32_t *)e->buf)[idx];
 	bput(fs, e);
-	return v;
+	return ind_ok(fs, v, err);
 }
 
 /* Map logical block number → physical block number. 64-bit return so an ext4
@@ -1494,7 +1620,7 @@ static uint64_t inode_map_any(ext2_fs_t *fs, ext2_inode_t *in, uint32_t logical,
 
 	/* 12 direct blocks */
 	if (logical < 12)
-		return in->i_block[logical];
+		return ind_ok(fs, in->i_block[logical], err);
 
 	logical -= 12;
 
@@ -1834,7 +1960,7 @@ static ssize_t ext2_read(vfs_file_t *f, void *buf, size_t len)
 		uint64_t phys_blk = inode_map_read(fs, in, log_blk, &merr);
 		size_t copy = fs->block_size - blk_off;
 		if (copy > rem) copy = rem;
-		if (merr) break;   /* the map could not be read: EIO, not a hole's zeros */
+		if (merr) { err = merr; break; }   /* the map could not be read (EIO) or is bad (EUCLEAN): not a hole's zeros */
 
 		if (!phys_blk) {   /* a hole */
 			if (!zero && !(zero = ext2_alloc_page())) break;
@@ -2078,8 +2204,9 @@ static uint32_t alloc_block(ext2_fs_t *fs, uint32_t pref_group)
 
 static void free_block(ext2_fs_t *fs, uint64_t blkno)
 {
-	if (!blkno || blkno < fs->first_data_block) return;
-	if (blkno >= fs->total_blocks) return;
+	/* a block the filesystem keeps for itself is never freed, whatever map
+	 * named it (the system zone, ext2_blocks_ok, says where the bounds are) */
+	if (!blkno || !ext2_blocks_check(fs, blkno, 1)) return;
 	/* before the block can be handed out again: its old contents are garbage now,
 	 * and a mapping that still has the page must not see the next file's data */
 	bc_forget(fs, blkno);
@@ -2495,6 +2622,7 @@ static void ext_free_tree(ext2_fs_t *fs, ext2_inode_t *in, const ext4_eh_t *h, u
 	const ext4_extent_idx_t *ix = (const ext4_extent_idx_t *)(h + 1);
 	for (uint32_t i = 0; i < n; i++) {
 		uint64_t child = (uint64_t)ix[i].ei_leaf_hi << 32 | ix[i].ei_leaf_lo;
+		if (!ext2_blocks_check(fs, child, 1)) continue;   /* never freed: it is not the file's */
 		bc_ent_t *e = bget(fs, child);
 		if (!e) continue;   /* unreadable: its blocks stay used, which fsck can mend */
 		ext_free_tree(fs, in, (const ext4_eh_t *)e->buf, maxn, depth - 1);
@@ -2571,6 +2699,7 @@ static int ext_path_find(ext2_fs_t *fs, ext2_inode_t *in, uint32_t lbn, ext_path
 		int i = 0;
 		while (i + 1 < h->eh_entries && idx_at(h, i + 1)->ei_block <= lbn) i++;
 		p->pos[d] = i;
+		if (!ext2_blocks_check(fs, idx_leaf(idx_at(h, i)), 1)) goto bad;
 		bc_ent_t *e = bget(fs, idx_leaf(idx_at(h, i)));
 		if (!e) goto bad;
 		p->e[d + 1] = e;
@@ -2578,6 +2707,10 @@ static int ext_path_find(ext2_fs_t *fs, ext2_inode_t *in, uint32_t lbn, ext_path
 		if (!ext_node_ok(p->h[d + 1], p->depth - d - 1, ext_blk_max(fs))) goto bad;
 	}
 	h = p->h[p->depth];
+	/* every extent of the leaf: writes, truncates and punches walk on from
+	 * the position, and none may reach into the metadata */
+	for (int k = 0; k < h->eh_entries; k++)
+		if (!ext2_blocks_check(fs, ext_start(ext_at(h, k)), ext_len(ext_at(h, k)))) goto bad;
 	int i = -1;
 	while (i + 1 < h->eh_entries && ext_at(h, i + 1)->ee_block <= lbn) i++;
 	p->pos[p->depth] = i;
@@ -5532,6 +5665,7 @@ static void ext2_free(ext2_fs_t *fs)
 	kfree(fs->jmap);
 	kfree(fs->jm);
 	kfree(fs->pend);
+	kfree(fs->zones);
 	kfree(fs->hash);
 	kfree(fs);
 }
@@ -6091,6 +6225,7 @@ int ext2_mount(vfs_mount_t *mnt, void *data)
 	ext2_free_page(sb_buf);
 
 	ext2_log_start(fs, mnt, compat, jinum, incompat);
+	ext2_zone_build(fs, (compat & 0x4) ? jinum : 0);   /* has_journal */
 
 	/* read root inode */
 	mutex_lock(&fs->lock);
