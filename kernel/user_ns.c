@@ -123,6 +123,20 @@ uint32_t make_kuid(user_namespace_t *ns, uint32_t uid)
 	if (!ns || ns == &init_user_ns) return uid;
 	return map_down(ns->uid_map, MAP_N(ns, 0), uid);
 }
+int uid_from_user(uint32_t *id)
+{
+	if (*id == (uint32_t)-1) return 0;
+	*id = make_kuid(current_user_ns(), *id);
+	return *id == (uint32_t)-1 ? -EINVAL : 0;
+}
+
+int gid_from_user(uint32_t *id)
+{
+	if (*id == (uint32_t)-1) return 0;
+	*id = make_kgid(current_user_ns(), *id);
+	return *id == (uint32_t)-1 ? -EINVAL : 0;
+}
+
 uint32_t from_kgid(user_namespace_t *ns, uint32_t kgid)
 {
 	if (!ns || ns == &init_user_ns) return kgid;

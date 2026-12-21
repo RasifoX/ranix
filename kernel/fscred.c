@@ -98,9 +98,10 @@ int fs_owner_or_capable(uid_t iuid, gid_t igid)
 void cred_fsuid_fixup(struct process *p, uid_t old_fsuid)
 {
 	process_t *t = (process_t *)p;
-	uid_t now = task_fsuid(p);
-	if (old_fsuid == 0 && now != 0)
+	uid_t now = task_fsuid(p), root = cred_root_kuid(t);   /* root of its user namespace */
+	if (root == (uid_t)-1) return;
+	if (old_fsuid == root && now != root)
 		t->cap_effective &= ~CAP_FS_SET;
-	else if (old_fsuid != 0 && now == 0)
+	else if (old_fsuid != root && now == root)
 		t->cap_effective |= t->cap_permitted & CAP_FS_SET;
 }

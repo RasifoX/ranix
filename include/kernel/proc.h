@@ -242,6 +242,7 @@ typedef struct process {
 	uint64_t        rlim_cur[RLIM_NLIMITS];   /* the group's, see kernel/rlimit.h */
 	uint64_t        rlim_max[RLIM_NLIMITS];
 	uint8_t         rlim_set;      /* 0 until first getrlimit/setrlimit seeds defaults */
+	uint8_t         nproc_exceeded; /* a set*uid made it one past its real uid's RLIMIT_NPROC (Linux PF_NPROC_EXCEEDED) */
 	uint32_t        xcpu_sent;     /* RLIMIT_CPU: the CPU second the last SIGXCPU was for */
 	int             mlock_future;  /* mlockall(MCL_FUTURE): lock+prefault later mmaps */
 	pid_t           ppid;
@@ -648,6 +649,10 @@ int        ptrace_may_access(process_t *t);/* Linux ptrace_may_access: euid==all
 int        proc_may_access(pid_t pid);     /* ptrace_may_access by pid (pins the target) — cross-process /proc gate */
 vm_space_t *proc_access_vm(pid_t pid, int *err);   /* pinned address space of a target the caller may trace */
 void       cred_setxuid_fixup(process_t *p, int was_priv, uid_t old_euid); /* drop caps when last uid 0 leaves the {r,e,s}uid set */
+uint32_t   cred_root_kuid(const process_t *p);   /* the kuid that is root in p's user namespace, -1 if none */
+int        cred_has_root(const process_t *p);    /* is it one of p's real, effective, saved uids? */
+void       cred_nproc_charge(process_t *p, uid_t old_ruid);   /* set*uid moved the real uid: note RLIMIT_NPROC */
+int        cred_nproc_exec_refused(process_t *p);             /* execve after that: EAGAIN while still past it */
 
 /* namespace kinds for proc_get_ns (matches procfs ns-link ordering) */
 enum { PROC_NS_UTS = 0, PROC_NS_IPC, PROC_NS_TIME, PROC_NS_MNT, PROC_NS_PID,

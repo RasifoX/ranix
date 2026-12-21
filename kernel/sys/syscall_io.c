@@ -975,8 +975,15 @@ static long sys_fchmodat(int d, const char *p, mode_t m)
 	if (r) return r;
 	return vfs_chmod(kp, m);
 }
+/* chown's ids as the caller's user namespace names them, held as kuids */
+static int chown_ids_in(uid_t *u, gid_t *g)
+{
+	return uid_from_user(u) || gid_from_user(g) ? -EINVAL : 0;
+}
+
 static long sys_chown(const char *p, uid_t u, gid_t g)
 {
+	if (chown_ids_in(&u, &g)) return -EINVAL;
 	PATHBUF(kp);
 	if (!kp) return -ENOMEM;
 	int r = resolve_path_existing(kp, AT_FDCWD, p);
@@ -988,6 +995,7 @@ static long sys_fchown(int fd, uid_t u, gid_t g)
 	process_t *proc = task_current();
 	vfs_file_t *f = (proc && proc->fds) ? fd_get(proc->fds, fd) : NULL;
 	if (!f || !f->inode) return -EBADF;
+	if (chown_ids_in(&u, &g)) return -EINVAL;
 	if (f->mnt_flags & MS_RDONLY) return -EROFS;
 	return vfs_chown_inode(f->inode, u, g);
 }
@@ -1019,6 +1027,7 @@ static long sys_fchownat(int d, const char *p, uid_t u, gid_t g, int flags)
 	long er;
 	/* Linux do_fchownat: unknown flag bits are EINVAL before anything else */
 	if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) return -EINVAL;
+	if (chown_ids_in(&u, &g)) return -EINVAL;
 	if (empty_path_attr(d, p, flags, 0, 0, u, g, &er)) return er;
 	PATHBUF(kp);
 	if (!kp) return -ENOMEM;
@@ -1459,8 +1468,8 @@ static long sys_fstat(int fd, linux_stat_t *st)
 	ks.st_ino     = vs.ino;
 	ks.st_size    = (int64_t)vs.size;
 	ks.st_nlink   = vfs_stat_nlink(&vs);
-	ks.st_uid     = vs.uid;
-	ks.st_gid     = vs.gid;
+	ks.st_uid     = from_kuid(current_user_ns(), vs.uid);   /* as the caller's namespace names it */
+	ks.st_gid     = from_kgid(current_user_ns(), vs.gid);
 	ks.st_blksize = vfs_stat_blksize(&vs);
 	ks.st_blocks  = vfs_stat_blocks(&vs);
 	return copy_to_user(st, &ks, sizeof(ks)) ? -14 : 0;

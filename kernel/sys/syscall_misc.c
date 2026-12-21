@@ -811,6 +811,7 @@ static long sys_creat(const char *path, mode_t mode)
 
 static long sys_lchown(const char *path, uid_t uid, gid_t gid)
 {
+	if (uid_from_user(&uid) || gid_from_user(&gid)) return -EINVAL;
 	PATHBUF(kp);
 	if (!kp) return -ENOMEM;
 	int r = resolve_path(kp, AT_FDCWD, path);
@@ -862,7 +863,8 @@ static long sys_setreuid(uid_t ruid, uid_t euid)
 	process_t *p = task_current();
 	setid_old_t old = setid_save(p);
 	uid_t old_r = p->uid, old_euid = p->euid;
-	int was_priv = (p->uid == 0 || p->euid == 0 || p->suid == 0);
+	int was_priv = cred_has_root(p);
+	if (uid_from_user(&ruid) || uid_from_user(&euid)) return -EINVAL;
 	uid_t new_r = (ruid != (uid_t)-1) ? ruid : p->uid;
 	uid_t new_e = (euid != (uid_t)-1) ? euid : p->euid;
 	if (ruid != (uid_t)-1 && ruid != p->uid && ruid != p->euid &&
@@ -871,6 +873,7 @@ static long sys_setreuid(uid_t ruid, uid_t euid)
 	if (euid != (uid_t)-1 && !may_take_uid(p, euid)) return -EPERM;
 	p->uid  = new_r;
 	p->euid = new_e;
+	cred_nproc_charge(p, old_r);
 	if (ruid != (uid_t)-1 || (euid != (uid_t)-1 && euid != old_r))
 		p->suid = new_e;
 	p->fs_uid_set = 0;   /* the fsuid follows the euid again */
@@ -885,6 +888,7 @@ static long sys_setregid(gid_t rgid, gid_t egid)
 	process_t *p = task_current();
 	setid_old_t old = setid_save(p);
 	gid_t old_r = p->gid;
+	if (gid_from_user(&rgid) || gid_from_user(&egid)) return -EINVAL;
 	gid_t new_r = (rgid != (gid_t)-1) ? rgid : p->gid;
 	gid_t new_e = (egid != (gid_t)-1) ? egid : p->egid;
 	if (rgid != (gid_t)-1 && rgid != p->gid && rgid != p->egid &&
@@ -905,13 +909,16 @@ static long sys_setresuid(uid_t ruid, uid_t euid, uid_t suid)
 	process_t *p = task_current();
 	setid_old_t old = setid_save(p);
 	uid_t old_euid = p->euid;
-	int was_priv = (p->uid == 0 || p->euid == 0 || p->suid == 0);
+	int was_priv = cred_has_root(p);
+	if (uid_from_user(&ruid) || uid_from_user(&euid) || uid_from_user(&suid)) return -EINVAL;
 	uid_t new_r = (ruid != (uid_t)-1) ? ruid : p->uid;
 	uid_t new_e = (euid != (uid_t)-1) ? euid : p->euid;
 	uid_t new_s = (suid != (uid_t)-1) ? suid : p->suid;
 	if (!may_take_uid(p, new_r) || !may_take_uid(p, new_e) || !may_take_uid(p, new_s))
 		return -EPERM;
+	uid_t old_ruid = p->uid;
 	p->uid = new_r; p->euid = new_e; p->suid = new_s;
+	cred_nproc_charge(p, old_ruid);
 	p->fs_uid_set = 0;
 	cred_setxuid_fixup(p, was_priv, old_euid);
 	setid_dumpable(p, old);
@@ -921,9 +928,11 @@ static long sys_setresuid(uid_t ruid, uid_t euid, uid_t suid)
 static long sys_getresuid(uid_t *ruid, uid_t *euid, uid_t *suid)
 {
 	process_t *p = task_current();
-	if (copy_to_user(ruid, &p->uid,  sizeof(uid_t))) return -EFAULT;
-	if (copy_to_user(euid, &p->euid, sizeof(uid_t))) return -EFAULT;
-	if (copy_to_user(suid, &p->suid, sizeof(uid_t))) return -EFAULT;
+	user_namespace_t *ns = current_user_ns();
+	uid_t r = from_kuid(ns, p->uid), e = from_kuid(ns, p->euid), s = from_kuid(ns, p->suid);
+	if (copy_to_user(ruid, &r, sizeof(uid_t))) return -EFAULT;
+	if (copy_to_user(euid, &e, sizeof(uid_t))) return -EFAULT;
+	if (copy_to_user(suid, &s, sizeof(uid_t))) return -EFAULT;
 	return 0;
 }
 
@@ -931,6 +940,7 @@ static long sys_setresgid(gid_t rgid, gid_t egid, gid_t sgid)
 {
 	process_t *p = task_current();
 	setid_old_t old = setid_save(p);
+	if (gid_from_user(&rgid) || gid_from_user(&egid) || gid_from_user(&sgid)) return -EINVAL;
 	gid_t new_r = (rgid != (gid_t)-1) ? rgid : p->gid;
 	gid_t new_e = (egid != (gid_t)-1) ? egid : p->egid;
 	gid_t new_s = (sgid != (gid_t)-1) ? sgid : p->sgid;
@@ -945,9 +955,11 @@ static long sys_setresgid(gid_t rgid, gid_t egid, gid_t sgid)
 static long sys_getresgid(gid_t *rgid, gid_t *egid, gid_t *sgid)
 {
 	process_t *p = task_current();
-	if (copy_to_user(rgid, &p->gid,  sizeof(gid_t))) return -EFAULT;
-	if (copy_to_user(egid, &p->egid, sizeof(gid_t))) return -EFAULT;
-	if (copy_to_user(sgid, &p->sgid, sizeof(gid_t))) return -EFAULT;
+	user_namespace_t *ns = current_user_ns();
+	gid_t r = from_kgid(ns, p->gid), e = from_kgid(ns, p->egid), s = from_kgid(ns, p->sgid);
+	if (copy_to_user(rgid, &r, sizeof(gid_t))) return -EFAULT;
+	if (copy_to_user(egid, &e, sizeof(gid_t))) return -EFAULT;
+	if (copy_to_user(sgid, &s, sizeof(gid_t))) return -EFAULT;
 	return 0;
 }
 
@@ -960,7 +972,8 @@ static long sys_setfsuid(uid_t fsuid)
 {
 	process_t *p = task_current();
 	uid_t prev = task_fsuid(p);
-	if (fsuid == (uid_t)-1) return (long)prev;
+	long shown = (long)from_kuid(current_user_ns(), prev);   /* the previous one, as the caller names it */
+	if (fsuid == (uid_t)-1 || uid_from_user(&fsuid)) return shown;
 	if (fsuid == prev || may_take_uid(p, fsuid)) {
 		setid_old_t old = setid_save(p);
 		p->fsuid = fsuid;
@@ -968,21 +981,22 @@ static long sys_setfsuid(uid_t fsuid)
 		cred_fsuid_fixup(p, prev);
 		setid_dumpable(p, old);
 	}
-	return (long)prev;
+	return shown;
 }
 
 static long sys_setfsgid(gid_t fsgid)
 {
 	process_t *p = task_current();
 	gid_t prev = task_fsgid(p);
-	if (fsgid == (gid_t)-1) return (long)prev;
+	long shown = (long)from_kgid(current_user_ns(), prev);
+	if (fsgid == (gid_t)-1 || gid_from_user(&fsgid)) return shown;
 	if (fsgid == prev || may_take_gid(p, fsgid)) {
 		setid_old_t old = setid_save(p);
 		p->fsgid = fsgid;
 		p->fs_gid_set = 1;
 		setid_dumpable(p, old);
 	}
-	return (long)prev;
+	return shown;
 }
 
 #define PER_LINUX        0x0000
@@ -2659,8 +2673,8 @@ fill:;
 		sx.stx_mnt_id = MNT_UNIQUE_ID_OFFSET + mnt_id;
 	} else if (mnt_id) { sx.stx_mask |= STATX_MNT_ID; sx.stx_mnt_id = mnt_id; }
 	sx.stx_nlink      = vfs_stat_nlink(&ks);
-	sx.stx_uid        = ks.uid;
-	sx.stx_gid        = ks.gid;
+	sx.stx_uid        = from_kuid(current_user_ns(), ks.uid);   /* as the caller's namespace names it */
+	sx.stx_gid        = from_kgid(current_user_ns(), ks.gid);
 	sx.stx_mode       = (uint16_t)ks.mode;
 	sx.stx_ino        = ks.ino;
 	sx.stx_size       = (uint64_t)ks.size;

@@ -54,6 +54,11 @@ uint32_t from_kgid(user_namespace_t *ns, uint32_t kgid);
 uint32_t make_kgid(user_namespace_t *ns, uint32_t gid);
 int kuid_has_mapping(user_namespace_t *ns, uint32_t kuid);
 int kgid_has_mapping(user_namespace_t *ns, uint32_t kgid);
+/* An id a caller hands in (set*id, chown, IPC_SET), as Linux's make_kuid on
+ * the way in: -1 stays -1 (unchanged), any other becomes the kuid it names
+ * in the caller's user namespace. 0, or -EINVAL when it names none there. */
+int uid_from_user(uint32_t *id);
+int gid_from_user(uint32_t *id);
 
 /* parse+install a uid_map/gid_map ("inside outside count" lines); is_gid
  * selects; 0 or -errno (EINVAL malformed or overlapping, EPERM written or

@@ -1278,10 +1278,51 @@ vm_space_t *proc_get_vm(pid_t pid)
  * only euid leaves 0, the effective set is cleared. Call after a setuid-family
  * change with the pre-change root status and euid. Keeps a su/setuid drop from
  * silently retaining CAP_SYS_PTRACE et al. */
+/* Root is uid 0 of the task's user namespace, as Linux's cap_task_fix_setuid
+ * takes root_uid = make_kuid(ns, 0): a container's root dropping to one of its
+ * users loses its capabilities as the machine's root does. */
+uint32_t cred_root_kuid(const process_t *p)
+{
+	return make_kuid(p->user_ns, 0);
+}
+
+int cred_has_root(const process_t *p)
+{
+	uint32_t r = cred_root_kuid(p);
+	return r != (uint32_t)-1 && (p->uid == r || p->euid == r || p->suid == r);
+}
+
+/* RLIMIT_NPROC follows the real uid: processes are counted per real uid
+ * (proc_count_uid), so a set*uid moves this one to its new user's count. As
+ * Linux's flag_nproc_exceeded, a move to a user who already has more than
+ * the limit (root's forks are not held to it) is noted, and the next execve
+ * fails with EAGAIN while the user, this one included, still has more: a
+ * daemon that drops to such a user cannot start a program as it. The
+ * machine's root is never held to it. others: count without p. */
+static int nproc_over(process_t *p, int others)
+{
+	if (!p->rlim_set || p->uid == 0) return 0;
+	uint64_t cap = p->rlim_cur[RLIMIT_NPROC];
+	return cap != (uint64_t)-1 && (uint64_t)(proc_count_uid(p->uid) - others) > cap;
+}
+
+void cred_nproc_charge(process_t *p, uid_t old_ruid)
+{
+	if (p->uid != old_ruid) p->nproc_exceeded = (uint8_t)nproc_over(p, 1);
+}
+
+int cred_nproc_exec_refused(process_t *p)
+{
+	if (p->nproc_exceeded && nproc_over(p, 0)) return 1;
+	p->nproc_exceeded = 0;
+	return 0;
+}
+
 void cred_setxuid_fixup(process_t *p, int was_priv, uid_t old_euid)
 {
 	if (p->securebits & SECBIT_NO_SETUID_FIXUP) return;   /* as Linux: the sets stay */
-	int has_root = (p->uid == 0 || p->euid == 0 || p->suid == 0);
+	int has_root = cred_has_root(p);
+	uint32_t root = cred_root_kuid(p);
 	if (was_priv && !has_root) {
 		/* with PR_SET_KEEPCAPS the permitted set survives; the inheritable set
 		 * always does, as Linux (an exec passes only the ambient set on, so it
@@ -1289,12 +1330,12 @@ void cred_setxuid_fixup(process_t *p, int was_priv, uid_t old_euid)
 		if (!(p->securebits & SECBIT_KEEP_CAPS)) p->cap_permitted = 0;
 		p->cap_effective = 0;
 		p->cap_ambient   = 0;
-	} else if (old_euid == 0 && p->euid != 0) {
+	} else if (old_euid == root && p->euid != root) {
 		p->cap_effective = 0;
 	}
 	/* Linux cap_emulate_setxuid: a temporary drop (seteuid(user)) comes back
 	 * with seteuid(0), and the effective set with it */
-	if (old_euid != 0 && p->euid == 0)
+	if (old_euid != root && p->euid == root && root != (uint32_t)-1)
 		p->cap_effective = p->cap_permitted;
 }
 

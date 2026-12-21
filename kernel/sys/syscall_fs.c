@@ -282,8 +282,8 @@ static void fill_linux_stat(linux_stat_t *st, const vfs_stat_t *vs)
 	st->st_ino     = vs->ino;
 	st->st_size    = (int64_t)vs->size;
 	st->st_nlink   = vfs_stat_nlink(vs);
-	st->st_uid     = vs->uid;
-	st->st_gid     = vs->gid;
+	st->st_uid     = from_kuid(current_user_ns(), vs->uid);   /* as the caller's namespace names it */
+	st->st_gid     = from_kgid(current_user_ns(), vs->gid);
 	st->st_blksize = vfs_stat_blksize(vs);
 	st->st_blocks  = vfs_stat_blocks(vs);
 	st->st_rdev    = vs->rdev;
@@ -1332,7 +1332,10 @@ static long sys_setpgid(pid_t pid, pid_t pgid) {
 	return r;
 }
 /* set*id: a process may move among the ids it holds; any other id takes
- * CAP_SETUID / CAP_SETGID (capable_setid), whatever the current ids are. */
+ * CAP_SETUID / CAP_SETGID (capable_setid), whatever the current ids are. The
+ * ids come in as the caller's user namespace names them and are held as
+ * kuids (uid_from_user, as Linux's make_kuid; one it does not map is EINVAL),
+ * and go out through from_kuid. */
 static int uid_held(const process_t *p, uid_t id)
 {
 	return id == p->uid || id == p->euid || id == p->suid;
@@ -1387,10 +1390,12 @@ static long sys_setuid(uid_t uid)
 	process_t *p = task_current();
 	setid_old_t old = setid_save(p);
 	uid_t old_euid = p->euid;
-	int was_priv = (p->uid == 0 || p->euid == 0 || p->suid == 0);
-	if (uid == (uid_t)-1) return -EINVAL;
+	int was_priv = cred_has_root(p);
+	uid_t old_ruid = p->uid;
+	if (uid == (uid_t)-1 || uid_from_user(&uid)) return -EINVAL;   /* the caller's uid, as a kuid */
 	if (capable_setid((struct process *)p, CAP_SETUID, uid)) {
 		p->uid = p->euid = p->suid = uid;
+		cred_nproc_charge(p, old_ruid);
 	} else if (uid == p->uid || uid == p->suid) {
 		p->euid = uid;
 	} else {
@@ -1406,7 +1411,7 @@ static long sys_setgid(gid_t gid)
 {
 	process_t *p = task_current();
 	setid_old_t old = setid_save(p);
-	if (gid == (gid_t)-1) return -EINVAL;
+	if (gid == (gid_t)-1 || gid_from_user(&gid)) return -EINVAL;
 	if (capable_setid((struct process *)p, CAP_SETGID, gid)) {
 		p->gid = p->egid = p->sgid = gid;
 	} else if (gid == p->gid || gid == p->sgid) {

@@ -2914,6 +2914,8 @@ static long do_execve_src(char *kpath, char * const argv[], char * const envp[],
 {
 	process_t *p = task_current();
 	if (mutex_lock_killable(&p->cred_guard)) { kfree(kpath); return -EINTR; }
+	/* a set*uid left its user past RLIMIT_NPROC: EAGAIN while it still is */
+	if (cred_nproc_exec_refused(p)) { mutex_unlock(&p->cred_guard); kfree(kpath); return -EAGAIN; }
 	long r = exec_image(p, kpath, argv, envp, src, src_fd);
 	mutex_unlock(&p->cred_guard);
 	return r;

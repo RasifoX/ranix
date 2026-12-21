@@ -419,11 +419,23 @@ void shm_mapping_gone(struct vfs_inode *in)
     fput(file);
 }
 
+/* The owner and creator as the caller's user namespace names them (held as
+ * kuids), as Linux's kernel_to_ipc64_perm */
 static void ipc_fill_perm(ipc_perm_t *pm, key_t key, uid_t uid, gid_t gid, uid_t cuid, gid_t cgid, int mode)
 {
+    user_namespace_t *ns = current_user_ns();
     pm->key = key;
-    pm->uid = uid; pm->gid = gid; pm->cuid = cuid; pm->cgid = cgid;
+    pm->uid = from_kuid(ns, uid); pm->gid = from_kgid(ns, gid);
+    pm->cuid = from_kuid(ns, cuid); pm->cgid = from_kgid(ns, cgid);
     pm->mode = (uint32_t)mode;
+}
+
+/* IPC_SET's new owner, as Linux's ipc_update_perm: ids the caller's user
+ * namespace maps, made kuids; -1 or an unmapped one is EINVAL */
+static int ipc_owner_in(ipc_perm_t *pm)
+{
+    if (pm->uid == (uint32_t)-1 || pm->gid == (uint32_t)-1) return -EINVAL;
+    return uid_from_user(&pm->uid) || gid_from_user(&pm->gid) ? -EINVAL : 0;
 }
 
 static void shm_fill(shmid_ds_t *ds, const shm_seg_t *s, uint64_t nattch)
@@ -469,6 +481,7 @@ static long sys_shmctl(int shmid, int cmd, void *buf)
     if (cmd == IPC_INFO || cmd == SHM_INFO) return shm_info(cmd, buf);
     shmid_ds_t ds;
     if (cmd == IPC_SET && arch_ipc_ds_in(SYSVIPC_SHM, &ds, buf) != 0) return -EFAULT;
+    if (cmd == IPC_SET && ipc_owner_in(&ds.shm_perm)) return -EINVAL;
     if (shmid < 0) return -EINVAL;
     uint64_t f = spin_lock_irq(&shm_lock);
     /* SHM_STAT names a slot (an index, 0..IPC_INFO's highest), every other
@@ -871,6 +884,7 @@ static long sys_semctl(int semid, int semnum, int cmd, uint64_t arg)
     if (cmd == IPC_INFO || cmd == SEM_INFO) return sem_info(cmd, (void *)arg);
     semid_ds_t ds;
     if (cmd == IPC_SET && arch_ipc_ds_in(SYSVIPC_SEM, &ds, (const void *)arg) != 0) return -EFAULT;
+    if (cmd == IPC_SET && ipc_owner_in(&ds.sem_perm)) return -EINVAL;
     if (semid < 0) return -EINVAL;
     uint64_t f = spin_lock_irq(&sem_lock);
     /* SEM_STAT and SEM_STAT_ANY take a slot (an index up to SEM_INFO's
@@ -1275,6 +1289,7 @@ static long sys_msgctl(int msqid, int cmd, void *buf)
     if (cmd == IPC_INFO || cmd == MSG_INFO) return msg_info(cmd, buf);
     msqid_ds_t ds;
     if (cmd == IPC_SET && arch_ipc_ds_in(SYSVIPC_MSG, &ds, buf) != 0) return -EFAULT;
+    if (cmd == IPC_SET && ipc_owner_in(&ds.msg_perm)) return -EINVAL;
     if (msqid < 0) return -EINVAL;
     uint64_t f = spin_lock_irq(&msgq_lock);
     /* MSG_STAT and MSG_STAT_ANY take a slot and give its id back, the rest an id */
