@@ -54,6 +54,19 @@ typedef struct {
  * A slot is touched only under shm_lock, so growing swaps the array there. */
 #define IPCMNI        32768
 #define SHM_TABLE_MIN 32
+
+/* SysV ids, one rule for segments, semaphore arrays and message queues, as
+ * Linux's ipc_buildid/ipc_checkid: the slot plus a sequence number times
+ * IPCMNI, the sequence from a counter per kind at each creation. An id whose
+ * sequence is not that of its slot's object names nothing, so the id of a
+ * removed object never reaches the next one made in its slot (sem and msg
+ * ids were the bare slot: a semop or msgrcv that slept across an IPC_RMID
+ * and a new get acted on the new object). */
+#define IPC_SEQ_MAX (0x7FFFFFFF / IPCMNI)
+static int ipc_buildid(uint32_t seq, int slot) { return (int)(seq * IPCMNI + (uint32_t)slot); }
+static int ipc_id_slot(int id) { return id < 0 ? -1 : id % IPCMNI; }
+static uint32_t ipc_id_seq(int id) { return (uint32_t)id / IPCMNI; }
+static uint32_t ipc_seq_take(uint32_t *ctr) { uint32_t q = *ctr; *ctr = (q + 1) % (IPC_SEQ_MAX + 1); return q; }
 static shm_seg_t *shm_segs;
 static int shm_cap;
 static int shm_ctlmni = 4096;
@@ -67,16 +80,14 @@ static uint32_t shm_seq;       /* the next segment's sequence number (Linux ipc_
  * the new segment: LTP shm_test's threads each removed "their" segment 0 and
  * one found it gone ("faild to rm id"). The sequence keeps a stale id from
  * naming anything (EINVAL, as Linux's ipc_checkid). */
-#define SHM_SEQ_MAX (0x7FFFFFFF / IPCMNI)
-static int shm_id_of(int slot) { return (int)(shm_segs[slot].seq * IPCMNI + (uint32_t)slot); }
+static int shm_id_of(int slot) { return ipc_buildid(shm_segs[slot].seq, slot); }
 
 /* the slot an id names in the caller's namespace, or -1 (shm_lock held) */
 static int shm_slot_of(int id)
 {
-    if (id < 0) return -1;
-    int slot = id % IPCMNI;
-    if (slot >= shm_cap || !shm_segs[slot].valid || shm_segs[slot].ipc_ns != current_ipc() ||
-        shm_segs[slot].seq != (uint32_t)(id / IPCMNI))
+    int slot = ipc_id_slot(id);
+    if (slot < 0 || slot >= shm_cap || !shm_segs[slot].valid || shm_segs[slot].ipc_ns != current_ipc() ||
+        shm_segs[slot].seq != ipc_id_seq(id))
         return -1;
     return slot;
 }
@@ -241,10 +252,9 @@ again:;
     if (shm_next_id >= 0) {
         /* the id asked for (CRIU): its sequence, at its slot or the first free
          * one above it, as Linux ipc_idr_alloc */
-        shm_segs[slot].seq = (uint32_t)(shm_next_id / IPCMNI);
+        shm_segs[slot].seq = ipc_id_seq(shm_next_id);
     } else {
-        shm_segs[slot].seq = shm_seq;
-        shm_seq = (shm_seq + 1) % (SHM_SEQ_MAX + 1);
+        shm_segs[slot].seq = ipc_seq_take(&shm_seq);
     }
     shm_next_id = -1;   /* used once, as Linux */
     int id = shm_id_of(slot);
@@ -544,6 +554,17 @@ typedef struct {
 
 static sem_arr_t sem_arrs[SEM_MAX];
 static spinlock_t sem_lock = SPINLOCK_INIT;
+static uint32_t sem_seq;   /* the next array's sequence number */
+
+/* the slot an id names in the caller's namespace, or -1 (sem_lock held) */
+static int sem_slot_of(int id)
+{
+    int slot = ipc_id_slot(id);
+    if (slot < 0 || slot >= SEM_MAX || !sem_arrs[slot].valid || sem_arrs[slot].ipc_ns != current_ipc() ||
+        sem_arrs[slot].seq != ipc_id_seq(id))
+        return -1;
+    return slot;
+}
 
 static long sys_semget(key_t key, int nsems, int semflg)
 {
@@ -559,7 +580,8 @@ static long sys_semget(key_t key, int nsems, int semflg)
                 }
                 sem_arr_t *a = &sem_arrs[i];
                 int err = nsems > a->nsems ? -EINVAL
-                        : !ipc_get_may(a->uid, a->gid, a->cuid, a->cgid, a->mode, semflg) ? -EACCES : i;
+                        : !ipc_get_may(a->uid, a->gid, a->cuid, a->cgid, a->mode, semflg) ? -EACCES
+                        : ipc_buildid(a->seq, i);
                 spin_unlock_irq(&sem_lock, f);
                 return err;
             }
@@ -581,7 +603,7 @@ static long sys_semget(key_t key, int nsems, int semflg)
     /* the wait queue survives reuse: a sleeper woken by IPC_RMID may still be
      * unlinking itself from it */
     if (!sem_arrs[slot].wq_ready) { wait_queue_init(&sem_arrs[slot].wq); sem_arrs[slot].wq_ready = 1; }
-    uint32_t seq = sem_arrs[slot].seq + 1;
+    uint32_t seq = ipc_seq_take(&sem_seq);
     __builtin_memset(sem_arrs[slot].sems, 0, sizeof(sem_arrs[slot].sems));
     sem_arrs[slot].seq    = seq;
     sem_arrs[slot].key    = key;
@@ -594,7 +616,7 @@ static long sys_semget(key_t key, int nsems, int semflg)
     sem_arrs[slot].otime  = 0;
     sem_arrs[slot].ctime  = ipc_now();
     spin_unlock_irq(&sem_lock, f);
-    return slot;
+    return ipc_buildid(seq, slot);
 }
 
 typedef struct { uint16_t sem_num; int16_t sem_op; int16_t sem_flg; } sembuf_t;
@@ -687,19 +709,20 @@ void sem_undo_put(process_t *p)
 }
 
 /* semop's wait-and-apply loop; *spare is an undo entry it may take */
-static long sem_op_run(int semid, const sembuf_t *sops, size_t nsops, int alter, int undo,
+static long sem_op_run(int id, const sembuf_t *sops, size_t nsops, int alter, int undo,
                        process_t *me, sem_undo_t **spare, uint64_t deadline)
 {
-    uint32_t seq = 0;
+    int semid = ipc_id_slot(id);           /* the slot; the id's sequence must stay its array's */
+    uint32_t seq = ipc_id_seq(id);
     int first = 1;
+    if (semid < 0 || semid >= SEM_MAX) return -EINVAL;
     while (1) {
         uint64_t f = spin_lock_irq(&sem_lock);
         sem_arr_t *arr = &sem_arrs[semid];
-        if (!arr->valid || arr->ipc_ns != current_ipc() || (!first && arr->seq != seq)) {
+        if (!arr->valid || arr->ipc_ns != current_ipc() || arr->seq != seq) {
             spin_unlock_irq(&sem_lock, f);
             return first ? -EINVAL : -EIDRM;   /* removed while we slept */
         }
-        if (first) seq = arr->seq;
         first = 0;
         if (!ipc_may_c(arr->uid, arr->gid, arr->cuid, arr->cgid, arr->mode, alter ? 2 : 4)) {
             spin_unlock_irq(&sem_lock, f); return -EACCES;
@@ -780,7 +803,7 @@ static long sys_semop(int semid, const sembuf_t *usops, size_t nsops)
 
 static long sem_timedop(int semid, const sembuf_t *usops, size_t nsops, uint64_t deadline)
 {
-    if (semid < 0 || semid >= SEM_MAX) return -EINVAL;
+    if (semid < 0) return -EINVAL;
     if (nsops == 0) return -EINVAL;
     if (nsops > SEMOPM_) return -E2BIG;   /* more ops than one call takes (Linux; LTP semop02) */
 
@@ -848,11 +871,16 @@ static long sys_semctl(int semid, int semnum, int cmd, uint64_t arg)
     if (cmd == IPC_INFO || cmd == SEM_INFO) return sem_info(cmd, (void *)arg);
     semid_ds_t ds;
     if (cmd == IPC_SET && arch_ipc_ds_in(SYSVIPC_SEM, &ds, (const void *)arg) != 0) return -EFAULT;
-    if (semid < 0 || semid >= SEM_MAX) return -EINVAL;
+    if (semid < 0) return -EINVAL;
     uint64_t f = spin_lock_irq(&sem_lock);
-    if (!sem_arrs[semid].valid || sem_arrs[semid].ipc_ns != current_ipc()) {
-        spin_unlock_irq(&sem_lock, f); return -EINVAL;
-    }
+    /* SEM_STAT and SEM_STAT_ANY take a slot (an index up to SEM_INFO's
+     * answer) and give its id back; the rest take an id */
+    int stat = cmd == SEM_STAT || cmd == SEM_STAT_ANY;
+    int slot = stat ? (semid < SEM_MAX && sem_arrs[semid].valid && sem_arrs[semid].ipc_ns == current_ipc() ? semid : -1)
+                    : sem_slot_of(semid);
+    if (slot < 0) { spin_unlock_irq(&sem_lock, f); return -EINVAL; }
+    int id = ipc_buildid(sem_arrs[slot].seq, slot);
+    semid = slot;
     sem_arr_t *arr = &sem_arrs[semid];
     long ret = 0;
     int need = (cmd == GETVAL || cmd == GETALL || cmd == GETPID || cmd == GETNCNT ||
@@ -910,7 +938,7 @@ static long sys_semctl(int semid, int semnum, int cmd, uint64_t arg)
         ds.sem_nsems = (uint64_t)arr->nsems;
         spin_unlock_irq(&sem_lock, f);
         if (arch_ipc_ds_out(SYSVIPC_SEM, (void *)arg, &ds) != 0) return -EFAULT;
-        return cmd == IPC_STAT ? 0 : semid;
+        return cmd == IPC_STAT ? 0 : id;
     case IPC_SET:
         if (!ipc_owner(arr->uid, arr->cuid)) { ret = -EPERM; break; }
         arr->uid   = ds.sem_perm.uid;
@@ -970,6 +998,7 @@ typedef struct {
     int64_t    stime, rtime, ctime;
     int        lspid, lrpid;
     uint64_t   qbytes, cbytes;   /* the queue's byte limit, bytes in it */
+    uint32_t   seq;              /* its id's sequence number (ipc_buildid) */
 } msgq_t;
 
 static msgq_t   **msg_tab;
@@ -980,11 +1009,20 @@ static int        msg_ctlmnb = 16384;   /* kernel.msgmnb (MSGMNB) */
 static int        msg_next_id = -1;     /* kernel.msg_next_id, as shm_next_id */
 static spinlock_t msgq_lock = SPINLOCK_INIT;
 
-/* the caller's namespace's queue msqid, msgq_lock held */
+static uint32_t msg_seq;   /* the next queue's sequence number */
+
+/* the caller's namespace's queue in a slot, msgq_lock held */
+static msgq_t *msgq_slot_at(int slot)
+{
+    if (slot < 0 || slot >= msg_cap || !msg_tab[slot] || msg_tab[slot]->ipc_ns != current_ipc()) return NULL;
+    return msg_tab[slot];
+}
+
+/* the caller's namespace's queue msqid names, msgq_lock held */
 static msgq_t *msgq_at(int msqid)
 {
-    if (msqid < 0 || msqid >= msg_cap || !msg_tab[msqid] || msg_tab[msqid]->ipc_ns != current_ipc()) return NULL;
-    return msg_tab[msqid];
+    msgq_t *q = msgq_slot_at(ipc_id_slot(msqid));
+    return q && q->seq == ipc_id_seq(msqid) ? q : NULL;
 }
 
 static void msgq_free(msgq_t *q)
@@ -1045,14 +1083,14 @@ again:;
         if (id >= 0) {
             msgq_t *q = msg_tab[id];
             int err = (msgflg & IPC_CREAT) && (msgflg & IPC_EXCL) ? -EEXIST
-                    : ipc_get_may(q->uid, q->gid, q->cuid, q->cgid, q->mode, msgflg) ? id : -EACCES;
+                    : ipc_get_may(q->uid, q->gid, q->cuid, q->cgid, q->mode, msgflg) ? ipc_buildid(q->seq, id) : -EACCES;
             spin_unlock_irq(&msgq_lock, f);
             kfree(fresh);
             return err;
         }
         if (!(msgflg & IPC_CREAT)) { spin_unlock_irq(&msgq_lock, f); kfree(fresh); return -ENOENT; }
     }
-    int slot = -1, inuse = 0, from = msg_next_id >= 0 ? msg_next_id : 0;
+    int slot = -1, inuse = 0, from = msg_next_id >= 0 ? ipc_id_slot(msg_next_id) : 0;
     for (int i = 0; i < msg_cap; i++) {
         if (!msg_tab[i]) { if (slot < 0 && i >= from) slot = i; }
         else if (msg_tab[i]->ipc_ns == current_ipc()) inuse++;
@@ -1074,10 +1112,11 @@ again:;
     q->mode = msgflg & 0777;
     q->ctime = ipc_now();
     q->qbytes = (uint64_t)msg_ctlmnb;
+    q->seq = msg_next_id >= 0 ? ipc_id_seq(msg_next_id) : ipc_seq_take(&msg_seq);
     msg_tab[slot] = q;
     msg_next_id = -1;
     spin_unlock_irq(&msgq_lock, f);
-    return slot;
+    return ipc_buildid(q->seq, slot);
 }
 
 static long sys_msgsnd(int msqid, const void *msgp, size_t msgsz, int msgflg)
@@ -1238,13 +1277,15 @@ static long sys_msgctl(int msqid, int cmd, void *buf)
     if (cmd == IPC_SET && arch_ipc_ds_in(SYSVIPC_MSG, &ds, buf) != 0) return -EFAULT;
     if (msqid < 0) return -EINVAL;
     uint64_t f = spin_lock_irq(&msgq_lock);
-    msgq_t *q = msgq_at(msqid);
+    /* MSG_STAT and MSG_STAT_ANY take a slot and give its id back, the rest an id */
+    msgq_t *q = cmd == MSG_STAT || cmd == MSG_STAT_ANY ? msgq_slot_at(msqid) : msgq_at(msqid);
     if (!q) { spin_unlock_irq(&msgq_lock, f); return -EINVAL; }
+    int slot = ipc_id_slot(msqid), id = ipc_buildid(q->seq, slot);
     long ret = 0;
     switch (cmd) {
     case IPC_RMID: {
         if (!ipc_owner(q->uid, q->cuid)) { ret = -EPERM; break; }
-        msg_tab[msqid] = NULL;
+        msg_tab[slot] = NULL;
         q->removed = 1;
         int held = q->refs;
         wake_up(&q->snd_wait);   /* the sleepers leave with EIDRM; the last frees it */
@@ -1267,7 +1308,7 @@ static long sys_msgctl(int msqid, int cmd, void *buf)
         ds.msg_lrpid  = q->lrpid;
         spin_unlock_irq(&msgq_lock, f);
         if (arch_ipc_ds_out(SYSVIPC_MSG, buf, &ds) != 0) return -EFAULT;
-        return cmd == IPC_STAT ? 0 : msqid;
+        return cmd == IPC_STAT ? 0 : id;
     case IPC_SET:
         if (!ipc_owner(q->uid, q->cuid)) { ret = -EPERM; break; }
         /* past kernel.msgmnb takes CAP_SYS_RESOURCE, as Linux */
@@ -1317,6 +1358,7 @@ int sysvipc_row(int kind, int idx, sysvipc_row_t *r)
         f = spin_lock_irq(&sem_lock);
         sem_arr_t *s = &sem_arrs[idx];
         if ((got = s->valid && s->ipc_ns == current_ipc())) {
+            r->id = ipc_buildid(s->seq, idx);
             r->key = s->key; r->mode = (uint32_t)s->mode; r->a = (uint64_t)s->nsems;
             r->uid = s->uid; r->gid = s->gid; r->cuid = s->cuid; r->cgid = s->cgid;
             r->t1 = s->otime; r->t2 = s->ctime;
@@ -1324,8 +1366,9 @@ int sysvipc_row(int kind, int idx, sysvipc_row_t *r)
         spin_unlock_irq(&sem_lock, f);
     } else {
         f = spin_lock_irq(&msgq_lock);
-        msgq_t *q = msgq_at(idx);
+        msgq_t *q = msgq_slot_at(idx);
         if ((got = q != NULL)) {
+            r->id = ipc_buildid(q->seq, idx);
             r->key = q->key; r->mode = (uint32_t)q->mode; r->a = q->cbytes; r->b = (uint64_t)q->count;
             r->pid1 = q->lspid; r->pid2 = q->lrpid;
             r->uid = q->uid; r->gid = q->gid; r->cuid = q->cuid; r->cgid = q->cgid;
@@ -1352,9 +1395,8 @@ int sysvipc_set_shm(const char *name, uint64_t v)
 
 /* kernel.shm_next_id and msg_next_id (kind SYSVIPC_SHM or SYSVIPC_MSG): -1,
  * or the id the next object made gets (the first free one above it if taken),
- * after which it is -1 again, as Linux's (CRIU restores ids this way). Ranix's
- * ids are table indexes: past IPCMNI, where Linux's carry a sequence number, a
- * value is EINVAL rather than an id the caller did not ask for. */
+ * after which it is -1 again, as Linux's (CRIU restores ids this way). A value
+ * past IPCMNI is EINVAL here (Linux takes up to INT_MAX). */
 int sysvipc_next_id(int kind)
 {
     return kind == SYSVIPC_SHM ? __atomic_load_n(&shm_next_id, __ATOMIC_RELAXED)

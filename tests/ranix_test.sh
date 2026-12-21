@@ -786,6 +786,7 @@ check "c-notdirparent" "OK" "$(timeout 10 /bin/test_notdirparent 2>&1 | tail -1)
 check "c-plocksplit"  "OK"  "$(timeout 10 /bin/test_plocksplit 2>&1 | tail -1)"
 check "c-procmaps"    "OK"  "$(timeout 10 /bin/test_procmaps 2>&1 | tail -1)"
 check "c-sysvipc"     "OK"  "$(timeout 30 /bin/test_sysvipc 2>&1 | tail -1)"
+check "c-ipcidseq"     "OK"  "$(timeout 60 /bin/test_ipcidseq 2>&1 | tail -1)"
 check "c-fcntlmisc"   "OK"  "$(timeout 30 /bin/test_fcntlmisc 2>&1 | tail -1)"
 check "c-validate"     "OK"  "$(timeout 20 /bin/test_validate 2>&1 | tail -1)"
 check "c-corestatus"   "OK"  "$(timeout 20 /bin/test_corestatus 2>&1 | tail -1)"

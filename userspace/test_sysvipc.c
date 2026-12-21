@@ -119,8 +119,8 @@ static void msg_tests(void)
 	      d.msg_perm.mode, (unsigned long)d.msg_qbytes);
 	struct msginfo mi;
 	int hi = msgctl(id, IPC_INFO, (struct msqid_ds *)&mi);
-	CHECK(hi >= id && mi.msgmni > 0 && mi.msgmax > 0, "msg IPC_INFO: %d (%s)", hi, strerror(errno));
-	CHECK(msgctl(id, MSG_STAT, &d) == id, "MSG_STAT of index %d", id);
+	CHECK(hi >= id % 32768 && mi.msgmni > 0 && mi.msgmax > 0, "msg IPC_INFO: %d (%s)", hi, strerror(errno));
+	CHECK(msgctl(id % 32768, MSG_STAT, &d) == id, "MSG_STAT of index %d gives id %d", id % 32768, id);   /* MSG_STAT takes the slot */
 	CHECK(proc_long("/proc/sys/kernel/msgmni") == (unsigned long)mi.msgmni, "msgmni in /proc differs");
 	CHECK(in_sysvipc("msg", key), "/proc/sysvipc/msg lacks the queue");
 	msgctl(id, IPC_RMID, NULL);
@@ -144,8 +144,8 @@ static void sem_tests(void)
 	CHECK(d.sem_otime > 0, "sem_otime not set by semop");
 	struct seminfo si;
 	union semun ui = { .__buf = &si };
-	CHECK(semctl(id, 0, IPC_INFO, ui) >= id && si.semmsl > 0, "sem IPC_INFO");
-	CHECK(semctl(id, 0, SEM_STAT, u) == id, "SEM_STAT of index %d", id);
+	CHECK(semctl(id, 0, IPC_INFO, ui) >= id % 32768 && si.semmsl > 0, "sem IPC_INFO");
+	CHECK(semctl(id % 32768, 0, SEM_STAT, u) == id, "SEM_STAT of index %d gives id %d", id % 32768, id);   /* SEM_STAT takes the slot */
 	CHECK(in_sysvipc("sem", key), "/proc/sysvipc/sem lacks the array");
 
 	/* a sleeper whose array goes is told EIDRM */
