@@ -1132,6 +1132,7 @@ check "c-nl80211"          "OK"                 "$(timeout 10 /bin/test_nl80211 
 check "c-sysctlids"        "OK"                 "$(timeout 10 /bin/test_sysctlids 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # several processes blocked in accept() on one listener: every connection is taken (userdbd workers)
 check "c-acceptmany"       "OK"                 "$(timeout 20 /bin/test_acceptmany 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+check "c-listenqueue"      "OK"                 "$(timeout 60 /bin/test_listenqueue 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # an owner's POSIX ACL write is set or EOPNOTSUPP, never EPERM (cp -p as _apt: Debian apt update)
 check "c-xattracl"         "OK"                 "$(timeout 10 /bin/test_xattracl 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-iovsum"           "OK"                 "$(timeout 30 /bin/test_iovsum 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"

@@ -1471,7 +1471,7 @@ static int fill_sysctl(char *tmp, size_t sz, int type)
 	/* as many tasks as there are pids (kernel/sched.c PID_MAX) */
 	case PROC_F_SYS_THREADS_MAX:  { pb_t b = {tmp,sz}; pb_str(&b,"32768\n"); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_FILE_MAX:     { pb_t b = {tmp,sz}; pb_str(&b,"65536\n"); n=(int)(sz-b.rem); } break;
-	case PROC_F_SYS_SOMAXCONN:    { pb_t b = {tmp,sz}; pb_str(&b,"128\n"); n=(int)(sz-b.rem); } break;
+	case PROC_F_SYS_SOMAXCONN:    { pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)net_somaxconn); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_IP_FORWARD:   { pb_t b = {tmp,sz}; pb_str(&b, current_net_ns()->ip_forward ? "1\n" : "0\n"); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_RMEM_DEFAULT: { pb_t b = {tmp,sz}; pb_str(&b,"212992\n"); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_WMEM_DEFAULT: { pb_t b = {tmp,sz}; pb_str(&b,"212992\n"); n=(int)(sz-b.rem); } break;

@@ -135,6 +135,51 @@ void sock_free(socket_t *s)
     sock_put(s);   /* drop the alive reference; frees once no lookup holds it */
 }
 
+/* The listen queue. listen(fd, n) keeps n, capped at net.core.somaxconn (a
+ * negative n too, as Linux reads it unsigned), and the queue takes n + 1
+ * connections (Linux sk_acceptq_is_full: len > max). Every connection a
+ * listener has not accepted is a socket in the kernel; before this model the
+ * queue had no end and each connect() to a listener nobody served cost one. */
+int net_somaxconn = 4096;   /* Linux's default since 5.4 */
+
+int sock_backlog_of(int backlog)
+{
+    return (unsigned)backlog > (unsigned)net_somaxconn ? net_somaxconn : backlog;
+}
+
+int sock_acceptq_full(const socket_t *ls)
+{
+    return __atomic_load_n(&ls->acceptq_len, __ATOMIC_RELAXED) > (uint32_t)ls->backlog;
+}
+
+void sock_acceptq_add_locked(socket_t *ls, socket_t *c)
+{
+    c->accept_head = NULL;   /* the field is the list link */
+    if (!ls->accept_head) ls->accept_head = c;
+    else                  ls->accept_tail->accept_head = c;
+    ls->accept_tail = c;
+    __atomic_store_n(&ls->acceptq_len, ls->acceptq_len + 1, __ATOMIC_RELAXED);
+}
+
+socket_t *sock_acceptq_take_locked(socket_t *ls)
+{
+    socket_t *c = ls->accept_head;
+    if (!c) return NULL;
+    ls->accept_head = c->accept_head;
+    if (!ls->accept_head) ls->accept_tail = NULL;
+    c->accept_head = NULL;
+    __atomic_store_n(&ls->acceptq_len, ls->acceptq_len - 1, __ATOMIC_RELAXED);
+    return c;
+}
+
+socket_t *sock_acceptq_detach_locked(socket_t *ls)
+{
+    socket_t *q = ls->accept_head;
+    ls->accept_head = ls->accept_tail = NULL;
+    __atomic_store_n(&ls->acceptq_len, 0, __ATOMIC_RELAXED);
+    return q;
+}
+
 int sock_own(socket_t *s)
 {
     return cgroup_charge_file(&s->cg, 0, sizeof(*s)) ? -12 : 0;

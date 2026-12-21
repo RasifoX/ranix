@@ -455,8 +455,20 @@ static void tcp_ooo_drain(socket_t *s)
 }
 
 /* Release all TCP queues (called from sock_free). */
+/* A child leaves SYN_RECV, whichever way: it no longer counts against its
+ * listener's handshake limit, and the listener may go. */
+static void tcp_syn_done(socket_t *s)
+{
+    socket_t *ls = s->syn_listener;
+    if (!ls) return;
+    s->syn_listener = NULL;
+    __atomic_fetch_sub(&ls->synq_len, 1, __ATOMIC_RELAXED);
+    sock_put(ls);
+}
+
 void tcp_sock_free(socket_t *s)
 {
+    tcp_syn_done(s);
     seg_clear(s);
     tcp_seg_t *g = s->ooo_head;
     while (g) { tcp_seg_t *n = g->next; kfree(g); g = n; }
@@ -468,9 +480,13 @@ void tcp_sock_free(socket_t *s)
  * don't linger in gsock[] being driven by tcp_tick forever. */
 void tcp_listener_abort(socket_t *ls)
 {
+    /* listening ends first, under tcp_lock: a handshake completing after this
+     * finds it so and is reset (tcp_to_accept_queue), never queued here */
+    uint64_t tl0 = spin_lock_irq(&tcp_lock);
+    ls->tcp_state = TCP_CLOSED;
+    spin_unlock_irq(&tcp_lock, tl0);
     uint64_t rf = spin_lock_irq(&ls->recv_lock);
-    socket_t *q = ls->accept_head;
-    ls->accept_head = ls->accept_tail = NULL;
+    socket_t *q = sock_acceptq_detach_locked(ls);
     spin_unlock_irq(&ls->recv_lock, rf);
 
     while (q) {
@@ -559,6 +575,7 @@ static void tcp_wake_recv(socket_t *s)
 /* The connection is over; err is left for the next syscall to report. */
 static void tcp_closed(socket_t *s, int err)
 {
+    tcp_syn_done(s);
     if (err) s->so_error = err;
     s->tcp_state = TCP_CLOSED;
     s->linger_deadline = 0;
@@ -1027,6 +1044,15 @@ static void tcp_no_socket(netdev_t *dev, skb_t *skb, const tcp_rxkey_t *key, tcp
     /* check for listen socket */
     socket_t *ls = tcp_listen_find(dev->net_ns, dst_port, key->family);
     if (ls && (flags & TCP_SYN) && !(flags & TCP_ACK)) {
+        /* A full listener drops the SYN, as Linux tcp_conn_request: with its
+         * accept queue full, or as many handshakes under way as the queue
+         * holds (Linux answers those with SYN cookies; Ranix has none, so the
+         * peer's SYN retransmit asks again). The peer gets no RST: it is a
+         * busy server, not a closed port. */
+        if (sock_acceptq_full(ls) ||
+            __atomic_load_n(&ls->synq_len, __ATOMIC_RELAXED) > (uint32_t)ls->backlog) {
+            skb_free(skb); sock_put(ls); return;
+        }
         /* incoming SYN → create new socket, send SYN-ACK */
         socket_t *ns = sock_alloc(key->family, SOCK_STREAM, IP_PROTO_TCP);
         if (!ns) { skb_free(skb); sock_put(ls); return; }
@@ -1066,11 +1092,14 @@ static void tcp_no_socket(netdev_t *dev, skb_t *skb, const tcp_rxkey_t *key, tcp
         tcp_set_mss(ns, syn_mss);
         tcp_cc_init(ns);
         ns->orphan = 1;      /* TCP's own until it reaches the accept queue */
+        ns->syn_listener = ls;   /* our reference on ls becomes the child's */
+        __atomic_fetch_add(&ls->synq_len, 1, __ATOMIC_RELAXED);
+        ls = NULL;
         sock_register(ns);
 
         tcp_tx_seg(ns, TCP_SYN | TCP_ACK, ns->snd_nxt, ns->rcv_nxt, NULL, 0);
         if (seg_enqueue(ns, TCP_SYN | TCP_ACK, ns->snd_nxt, NULL, 0) != 0)
-            ns->tcp_state = TCP_CLOSED;
+            tcp_closed(ns, 0);
         ns->snd_nxt++;
 
         skb_free(skb); sock_put(ls); return;
@@ -1106,29 +1135,26 @@ static void tcp_synsent_in(socket_t *s, tcp_hdr_t *th, uint32_t seq, uint32_t ac
     }
 }
 
-/* move to listen socket's accept queue */
+/* move to the listener's accept queue. 1 queued, 0 the listener stopped
+ * listening during the handshake (reset). */
 static int tcp_to_accept_queue(socket_t *s)
 {
-    socket_t *ls = tcp_listen_find(s->net_ns, s->local_port, s->domain);
-    if (ls) {
+    socket_t *ls = s->syn_listener;
+    if (ls && ls->tcp_state == TCP_LISTEN) {
         /* enqueue on the listener's accept list and wake the acceptor —
          * all under ls->recv_lock so it can't race accept()'s dequeue */
         s->orphan = 0;
         uint64_t af = spin_lock_irq(&ls->recv_lock);
-        s->accept_head = NULL; /* reuse field as list link */
-        if (!ls->accept_head) ls->accept_head = s;
-        else                  ls->accept_tail->accept_head = s;
-        ls->accept_tail = s;
+        sock_acceptq_add_locked(ls, s);
         spin_unlock_irq(&ls->recv_lock, af);
         wake_up(&ls->accept_wq);
         sock_notify(ls);
-    } else {                    /* the listener went away during the handshake */
-        tcp_tx_seg(s, TCP_RST | TCP_ACK, s->snd_nxt, s->rcv_nxt, NULL, 0);
-        tcp_closed(s, 0);
-        return 0;
+        tcp_syn_done(s);
+        return 1;
     }
-    sock_put(ls);
-    return 1;
+    tcp_tx_seg(s, TCP_RST | TCP_ACK, s->snd_nxt, s->rcv_nxt, NULL, 0);
+    tcp_closed(s, 0);
+    return 0;
 }
 
 /* An established (or closing) connection: ACK, data, window probe, FIN. */
@@ -1245,8 +1271,13 @@ find:;
             tcp_tx_seg(s, TCP_SYN | TCP_ACK, s->snd_nxt - 1, s->rcv_nxt, NULL, 0);
             break;
         }
-        /* expecting ACK of SYN-ACK */
-        if ((flags & TCP_ACK) && ack == s->snd_nxt) {
+        /* expecting ACK of SYN-ACK. With the listener's queue full it is
+         * dropped, as Linux (tcp_abort_on_overflow 0): the connection stays
+         * half open, the SYN-ACK goes again and the peer's next ACK may find
+         * room. */
+        if ((flags & TCP_ACK) && ack == s->snd_nxt &&
+            !(s->syn_listener && s->syn_listener->tcp_state == TCP_LISTEN &&
+              sock_acceptq_full(s->syn_listener))) {
             s->snd_una   = ack;
             s->snd_wnd   = (uint32_t)ntohs(th->window) << s->snd_wscale;
             s->tcp_state = TCP_ESTABLISHED;
@@ -1575,9 +1606,9 @@ int tcp_disconnect(socket_t *s)
 
 int tcp_listen(socket_t *s, int backlog)
 {
-    (void)backlog;
     if (!s->local_port) return -EINVAL;
     uint64_t tl = spin_lock_irq(&tcp_lock);
+    s->backlog   = sock_backlog_of(backlog);   /* a second listen() changes it, as Linux */
     s->tcp_state = TCP_LISTEN;
     spin_unlock_irq(&tcp_lock, tl);
     sock_register(s);

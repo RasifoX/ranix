@@ -147,8 +147,12 @@ typedef struct socket {
     process_t  *connect_waiter; /* blocking connect() / send() */
     uint8_t     connect_inprog; /* nonblocking connect() in flight (EINPROGRESS) */
 
-    /* TCP listen: incoming connection queue */
-    int         backlog;
+    /* listen: incoming connection queue, as Linux's sk_ack_backlog against
+     * sk_max_ack_backlog (net.core.somaxconn caps it) */
+    int         backlog;        /* listen()'s, capped: the queue holds backlog + 1 */
+    uint32_t    acceptq_len;    /* connections in it now (sock_acceptq_*) */
+    uint32_t    synq_len;       /* TCP handshakes under way towards it, as many at most */
+    struct socket *syn_listener; /* a TCP child in SYN_RECV: the listener it counts on (held) */
     struct socket *accept_head; /* completed connections (ESTABLISHED) */
     struct socket *accept_tail;
     wait_queue_t accept_wq;     /* blocking accept()s: every one is woken (several processes
@@ -304,6 +308,13 @@ int      packet_ring_readable(socket_t *s);
 void     packet_ring_free(socket_t *s);
 int       net_dev_ifindex(struct netdev *dev);   /* 1-based, in its namespace; 0 if gone */
 void      sock_put(socket_t *s);    /* refcount--; frees the socket at 0 (NULL-safe) */
+/* The listen queue, one model for TCP and AF_UNIX streams: */
+extern int net_somaxconn;                           /* net.core.somaxconn */
+int       sock_backlog_of(int backlog);              /* listen()'s argument as kept */
+int       sock_acceptq_full(const socket_t *ls);     /* no room for one more */
+void      sock_acceptq_add_locked(socket_t *ls, socket_t *c);   /* ls->recv_lock held */
+socket_t *sock_acceptq_take_locked(socket_t *ls);    /* ls->recv_lock held; NULL if empty */
+socket_t *sock_acceptq_detach_locked(socket_t *ls);  /* the whole list, emptied */
 
 /* SCM_RIGHTS files entering (sendmsg) and leaving (recvmsg, a dropped skb) a
  * receive queue, and the collector of AF_UNIX sockets only those queues keep */

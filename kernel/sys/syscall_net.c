@@ -136,6 +136,27 @@ static long nl_name_to_user(const socket_t *s, void *uaddr, uint32_t *uaddrlen, 
     return copy_to_user(uaddrlen, &full, sizeof(full)) ? -14 : 0;
 }
 
+/* An AF_UNIX stream end goes: its peer sees EOF, a blocked recv or send there
+ * wakes. */
+static void unix_unpeer(socket_t *s)
+{
+    socket_t *peer = s->unix_peer;
+    s->unix_peer = NULL;
+    if (peer && peer->unix_peer == s) {
+        peer->unix_peer = NULL;
+        /* wake peer's blocked recv — empty queue + no peer = EOF */
+        uint64_t f = spin_lock_irq(&peer->recv_lock);
+        process_t *w = peer->recv_waiter;
+        peer->recv_waiter = NULL;
+        spin_unlock_irq(&peer->recv_lock, f);
+        if (w) task_wake(w);
+        /* wake peer's blocked send */
+        process_t *sw = peer->connect_waiter;
+        peer->connect_waiter = NULL;
+        if (sw) task_wake(sw);
+    }
+}
+
 static int sock_close_vfs(vfs_file_t *file)
 {
     socket_t    *s  = (socket_t *)file->inode->priv;
@@ -146,21 +167,24 @@ static int sock_close_vfs(vfs_file_t *file)
             unix_reg_remove(s);
             poll_notify();   /* a sender waiting for room in this one looks again */
         }
-        socket_t *peer = s->unix_peer;
-        s->unix_peer = NULL;
-        if (peer && peer->unix_peer == s) {
-            peer->unix_peer = NULL;
-            /* wake peer's blocked recv — empty queue + no peer = EOF */
-            uint64_t f = spin_lock_irq(&peer->recv_lock);
-            process_t *w = peer->recv_waiter;
-            peer->recv_waiter = NULL;
-            spin_unlock_irq(&peer->recv_lock, f);
-            if (w) task_wake(w);
-            /* wake peer's blocked send */
-            process_t *sw = peer->connect_waiter;
-            peer->connect_waiter = NULL;
-            if (sw) task_wake(sw);
+        if (s->tcp_state == TCP_LISTEN) {
+            /* a listener's unaccepted connections go with it, as Linux's
+             * unix_release_sock: each client sees its end closed, and a
+             * connect() waiting for room wakes to find no listener */
+            uint64_t qf = spin_lock_irq(&s->recv_lock);
+            s->tcp_state = TCP_CLOSED;
+            socket_t *q = sock_acceptq_detach_locked(s);
+            spin_unlock_irq(&s->recv_lock, qf);
+            wake_up(&s->accept_wq);
+            while (q) {
+                socket_t *next = q->accept_head;   /* the list link */
+                q->accept_head = NULL;
+                unix_unpeer(q);
+                sock_free(q);
+                q = next;
+            }
         }
+        unix_unpeer(s);
         sock_free(s);
         in->priv = NULL;   /* socket freed; vfs_close frees the inode (avoid double free) */
         unix_gc();         /* a loop of passed sockets may have lost its last way in */
@@ -1644,7 +1668,7 @@ static void unix_cred_take(sock_cred_t *c)
 }
 
 /* connect() on a unix socket: make the server-side peer and queue it on the listener. */
-static long connect_unix(socket_t *s, const void *uaddr, uint32_t addrlen)
+static long connect_unix(socket_t *s, const void *uaddr, uint32_t addrlen, int nonblock)
 {
     sockaddr_un_t su;
     memset(&su, 0, sizeof(su));   /* a short addrlen leaves the rest as stack bytes */
@@ -1680,17 +1704,35 @@ static long connect_unix(socket_t *s, const void *uaddr, uint32_t addrlen)
     /* The listener stays valid only while the registry lock is held: its
      * close unregisters under this lock before freeing it. */
     unix_key_t lk = unix_key(su.sun_path, pathlen);
-    uint64_t rf = spin_lock_irq(&unix_reg_lock);
-    socket_t *ls = unix_reg_find_locked(s->net_ns, &lk);
-    if (!ls || ls->tcp_state != TCP_LISTEN) {
+    uint64_t rf;
+    socket_t *ls;
+    for (;;) {
+        rf = spin_lock_irq(&unix_reg_lock);
+        ls = unix_reg_find_locked(s->net_ns, &lk);
+        if (!ls || ls->tcp_state != TCP_LISTEN) {
+            spin_unlock_irq(&unix_reg_lock, rf);
+            sock_free(peer);
+            return -ECONNREFUSED;
+        }
+        if (ls->type != s->type || ls->unix_seqpacket != s->unix_seqpacket) {   /* Linux: EPROTOTYPE */
+            spin_unlock_irq(&unix_reg_lock, rf);
+            sock_free(peer);
+            return -EPROTOTYPE;
+        }
+        if (!sock_acceptq_full(ls)) break;
+        /* A full queue, as Linux unix_stream_connect: EAGAIN without blocking,
+         * else wait for an accept() to make room (it wakes accept_wq), held so
+         * the listener outlives the wait, and look it up again after. */
+        sock_hold(ls);
         spin_unlock_irq(&unix_reg_lock, rf);
-        sock_free(peer);
-        return -ECONNREFUSED;
-    }
-    if (ls->type != s->type || ls->unix_seqpacket != s->unix_seqpacket) {   /* Linux: EPROTOTYPE */
-        spin_unlock_irq(&unix_reg_lock, rf);
-        sock_free(peer);
-        return -EPROTOTYPE;
+        if (nonblock) { sock_put(ls); sock_free(peer); return -EAGAIN; }
+        uint64_t qf = spin_lock_irq(&ls->recv_lock);
+        if (sock_acceptq_full(ls) && ls->tcp_state == TCP_LISTEN)
+            sleep_on_locked(&ls->accept_wq, &ls->recv_lock, qf);   /* drops recv_lock */
+        else
+            spin_unlock_irq(&ls->recv_lock, qf);
+        sock_put(ls);
+        if (task_has_actionable_signal()) { sock_free(peer); return -EINTR; }
     }
     peer->unix_seqpacket = s->unix_seqpacket;
     peer->unix_peer = s;
@@ -1703,10 +1745,7 @@ static long connect_unix(socket_t *s, const void *uaddr, uint32_t addrlen)
 
     /* enqueue peer onto listener's accept queue */
     uint64_t f = spin_lock_irq(&ls->recv_lock);
-    if (!ls->accept_head) ls->accept_head = peer;
-    else                  ls->accept_tail->accept_head = peer;
-    ls->accept_tail = peer;
-    peer->accept_head = NULL;
+    sock_acceptq_add_locked(ls, peer);
     spin_unlock_irq(&ls->recv_lock, f);
     spin_unlock_irq(&unix_reg_lock, rf);
     wake_up(&ls->accept_wq);
@@ -1863,7 +1902,7 @@ static long sys_connect(int fd, const void *uaddr, uint32_t addrlen)
         return -EAFNOSUPPORT;
 
     if (family == AF_UNIX)
-        return connect_unix(s, uaddr, addrlen);
+        return connect_unix(s, uaddr, addrlen, nonblock);
 
     long pr = connect_set_peer(s, ka, addrlen, family);
     if (pr) return pr;
@@ -3999,7 +4038,7 @@ static long sys_listen(int fd, int bl)
     /* a listener is a door: remember whose (SO_PEERCRED, /proc/net/tcp uid) */
     unix_cred_take(&s->own);
     if (s->domain == AF_UNIX) {
-        s->backlog   = bl;
+        s->backlog   = sock_backlog_of(bl);
         s->tcp_state = TCP_LISTEN;
         return 0;
     }
@@ -4034,11 +4073,9 @@ static long sys_accept4(int fd, void *ua, uint32_t *al, int fl)
         af = spin_lock_irq(&ls->recv_lock);
     }
     /* dequeue under the lock — the net RX thread enqueues under it concurrently */
-    socket_t *ns = ls->accept_head;
-    ls->accept_head = ns->accept_head;
-    if (!ls->accept_head) ls->accept_tail = NULL;
-    ns->accept_head = NULL;
+    socket_t *ns = sock_acceptq_take_locked(ls);
     spin_unlock_irq(&ls->recv_lock, af);
+    if (ls->domain == AF_UNIX) wake_up(&ls->accept_wq);   /* a connect() waiting for room */
 
     /* fill peer addr if requested */
     long nr = 0;
