@@ -14,6 +14,7 @@
 #include <kernel/irq.h>
 #include <drivers/irqchip/irqchip.h>
 #include <asm/mmu.h>
+#include <kernel/lib/fwcheck.h>
 
 #if defined(__x86_64__)
 #include <kernel/pci.h>
@@ -117,7 +118,7 @@ static void parse_ip_cmdline(netdev_t *dev)
 #define VIRTIO_STATUS_FAILED  0x80
 
 /* ── vring ───────────────────────────────────────────────── */
-#define VNET_Q  64   /* queue depth, power-of-two */
+#define VNET_Q  64   /* buffers posted at most, power-of-two */
 
 typedef struct {
     uint64_t addr;
@@ -129,7 +130,7 @@ typedef struct {
 typedef struct {
     uint16_t flags;
     uint16_t idx;
-    uint16_t ring[VNET_Q];
+    uint16_t ring[];             /* the queue's size, as the device has it */
 } __attribute__((packed)) vring_avail_t;
 
 typedef struct {
@@ -140,7 +141,7 @@ typedef struct {
 typedef struct {
     uint16_t flags;
     uint16_t idx;
-    vring_used_elem_t ring[VNET_Q];
+    vring_used_elem_t ring[];
 } __attribute__((packed)) vring_used_t;
 
 #define VRING_DESC_F_NEXT  1
@@ -180,10 +181,38 @@ typedef struct {
     uint8_t        tx_buf[VNET_BUF_SZ];    /* one TX in flight at a time */
     uint16_t       tx_last;
 
+    uint16_t       rx_qsz, tx_qsz;          /* queue sizes in use */
+    uint16_t       nbuf;                    /* RX buffers posted */
     uint32_t       irq;
 } vnet_priv_t;
 
 static int g_init_done;
+
+/* A finished RX buffer as the device reports it (used ring id and length):
+ * taken only when it names one of the nbuf buffers posted and fits it
+ * (kernel/lib/fwcheck.c), its packet after the hdr-byte header. 1 when the
+ * buffer goes back on the ring; 0 for an entry naming none of ours, which is
+ * dropped and said once. Both transports take their buffers here. */
+static int vnet_rx_take(netdev_t *dev, uint8_t (*bufs)[VNET_BUF_SZ], uint32_t nbuf, uint32_t hdr,
+                        uint32_t id, uint32_t len)
+{
+    static int said;
+    if (!fw_vring_used_ok(id, len, nbuf, VNET_BUF_SZ)) {
+        if (!said++) kprintf(KERN_WARN "%s: device returned buffer %u of %u bytes, not one posted: dropped\n",
+                             dev->name, id, len);
+        netdev_rx_drop(dev);
+        return 0;
+    }
+    if (len <= hdr) return 1;
+    uint32_t pkt_len = len - hdr;
+    if (pkt_len > SKB_DATA_MAX) pkt_len = SKB_DATA_MAX;
+    skb_t *skb = skb_alloc();
+    if (!skb) { netdev_rx_drop(dev); return 1; }
+    memcpy(skb->data, bufs[id] + hdr, pkt_len);
+    skb->len = (uint16_t)pkt_len;
+    netdev_rx_enqueue(dev, skb);
+    return 1;
+}
 
 #ifndef __x86_64__
 
@@ -204,49 +233,35 @@ static inline void vw(vnet_priv_t *p, uint32_t off, uint32_t val)
 
 /* ── vring layout helpers ────────────────────────────────── */
 
-/* vring size: desc table + avail + pad + used */
-static uint32_t vring_size(uint32_t qsz)
-{
-    uint32_t d = qsz * sizeof(vring_desc_t);
-    uint32_t a = sizeof(uint16_t) * (3 + qsz);
-    uint32_t pa = ((d + a + 4095) & ~4095u);
-    uint32_t u = sizeof(uint16_t) * 3 + qsz * sizeof(vring_used_elem_t);
-    return pa + u;
-}
-
-static void setup_queue(vnet_priv_t *p, int qidx,
-                        vring_desc_t **desc_out,
-                        vring_avail_t **avail_out,
-                        vring_used_t **used_out)
+/* Queue qidx with the most entries both sides take (at most VNET_Q, a power
+ * of two the device allows): its size, or 0 when it cannot be had. */
+static uint16_t setup_queue(vnet_priv_t *p, int qidx,
+                            vring_desc_t **desc_out,
+                            vring_avail_t **avail_out,
+                            vring_used_t **used_out)
 {
     vw(p, VNET_QUEUE_SEL, (uint32_t)qidx);
-    uint32_t qsz = vr(p, VNET_QUEUE_MAX);
-    if (qsz > VNET_Q) qsz = VNET_Q;
+    uint32_t max = vr(p, VNET_QUEUE_MAX), qsz = VNET_Q;
+    while (qsz > max) qsz >>= 1;
+    uint32_t used_off, sz = fw_vring_bytes(qsz, 4096, &used_off);
+    if (!sz) { kprintf(KERN_ERR "virtio_net: queue %d: device allows %u entries\n", qidx, max); return 0; }
 
     /* allocate contiguous pages for vring */
-    uint32_t sz = vring_size(qsz);
     uint32_t pages = (sz + 4095) / 4096;
-    /* find order */
     int ord = 0; while ((1u << ord) < pages) ord++;
     void *phys = buddy_alloc(ord);
-    if (!phys) { kprintf(KERN_ERR "virtio_net: out of memory for queue %d\n", qidx); return; }
+    if (!phys) { kprintf(KERN_ERR "virtio_net: out of memory for queue %d\n", qidx); return 0; }
     void *virt = (void *)PHYS_TO_VIRT(phys);
     memset(virt, 0, (size_t)pages * 4096);
 
-    vring_desc_t  *desc  = (vring_desc_t *)virt;
-    uint8_t       *avail_raw = (uint8_t *)virt + qsz * sizeof(vring_desc_t);
-    vring_avail_t *avail = (vring_avail_t *)avail_raw;
-    uint8_t       *used_raw = (uint8_t *)virt + ((qsz * sizeof(vring_desc_t)
-                              + sizeof(uint16_t) * (3 + qsz) + 4095) & ~4095);
-    vring_used_t  *used  = (vring_used_t *)used_raw;
-
-    *desc_out  = desc;
-    *avail_out = avail;
-    *used_out  = used;
+    *desc_out  = (vring_desc_t *)virt;
+    *avail_out = (vring_avail_t *)((uint8_t *)virt + qsz * sizeof(vring_desc_t));
+    *used_out  = (vring_used_t *)((uint8_t *)virt + used_off);
 
     vw(p, VNET_QUEUE_NUM,   qsz);
     vw(p, VNET_QUEUE_ALIGN, 4096);
     vw(p, VNET_QUEUE_PFN,   (uint32_t)((uint64_t)phys / 4096));
+    return (uint16_t)qsz;
 }
 
 /* ── TX ──────────────────────────────────────────────────── */
@@ -264,12 +279,12 @@ static int vnet_tx(netdev_t *dev, skb_t *skb)
     uint32_t total = (uint32_t)(VNET_HDR_SZ + skb->len);
     skb_free(skb);
 
-    uint16_t di = p->tx_last % VNET_Q;
+    uint16_t di = p->tx_last % p->tx_qsz;
     p->tx_desc[di].addr  = VIRT_TO_PHYS(buf);
     p->tx_desc[di].len   = total;
     p->tx_desc[di].flags = 0;
 
-    p->tx_avail->ring[p->tx_avail->idx % VNET_Q] = di;
+    p->tx_avail->ring[p->tx_avail->idx % p->tx_qsz] = di;
     __asm__ volatile("dsb sy" ::: "memory");
     p->tx_avail->idx++;
     __asm__ volatile("dsb sy" ::: "memory");
@@ -302,29 +317,14 @@ static void vnet_poll(netdev_t *dev)
     int rearmed = 0;
 
     while (p->rx_last != used_idx) {
-        vring_used_elem_t *u = &p->rx_used->ring[p->rx_last % VNET_Q];
+        vring_used_elem_t *u = &p->rx_used->ring[p->rx_last % p->rx_qsz];
         uint32_t desc_id = u->id;
-        uint32_t rcv_len = u->len;
-
-        if (rcv_len > VNET_HDR_SZ) {
-            uint8_t *pkt = p->rx_bufs[desc_id] + VNET_HDR_SZ;
-            uint32_t pkt_len = rcv_len - (uint32_t)VNET_HDR_SZ;
-
-            skb_t *skb = skb_alloc();
-            if (skb) {
-                if (pkt_len > SKB_DATA_MAX) pkt_len = SKB_DATA_MAX;
-                memcpy(skb->data, pkt, pkt_len);
-                skb->len = (uint16_t)pkt_len;
-                netdev_rx_enqueue(dev, skb);
-            } else {
-                netdev_rx_drop(dev);
-            }
+        if (vnet_rx_take(dev, p->rx_bufs, p->nbuf, VNET_HDR_SZ, desc_id, u->len)) {
+            /* re-arm descriptor */
+            p->rx_avail->ring[p->rx_avail->idx % p->rx_qsz] = (uint16_t)desc_id;
+            p->rx_avail->idx++;
+            rearmed = 1;
         }
-
-        /* re-arm descriptor */
-        p->rx_avail->ring[p->rx_avail->idx % VNET_Q] = (uint16_t)desc_id;
-        p->rx_avail->idx++;
-        rearmed = 1;
 
         p->rx_last++;
     }
@@ -373,8 +373,10 @@ static void virtio_net_setup(volatile uint32_t *regs, uint32_t irq)
     vw(p, VNET_GUEST_PG_SZ, 4096);
 
     /* setup queues */
-    setup_queue(p, 0, &p->rx_desc, &p->rx_avail, &p->rx_used);
-    setup_queue(p, 1, &p->tx_desc, &p->tx_avail, &p->tx_used);
+    p->rx_qsz = setup_queue(p, 0, &p->rx_desc, &p->rx_avail, &p->rx_used);
+    p->tx_qsz = setup_queue(p, 1, &p->tx_desc, &p->tx_avail, &p->tx_used);
+    if (!p->rx_qsz || !p->tx_qsz) { vw(p, VNET_STATUS, VIRTIO_STATUS_FAILED); return; }
+    p->nbuf = p->rx_qsz;
 
     /* driver OK */
     vw(p, VNET_STATUS, VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_OK);
@@ -384,14 +386,14 @@ static void virtio_net_setup(volatile uint32_t *regs, uint32_t irq)
     for (int i = 0; i < 6; i++) g_dev.mac[i] = cfg[i];
 
     /* pre-fill RX descriptors */
-    for (int i = 0; i < VNET_Q; i++) {
+    for (int i = 0; i < p->nbuf; i++) {
         p->rx_desc[i].addr  = VIRT_TO_PHYS(p->rx_bufs[i]);
         p->rx_desc[i].len   = VNET_BUF_SZ;
         p->rx_desc[i].flags = VRING_DESC_F_WRITE;
         p->rx_avail->ring[i] = (uint16_t)i;
     }
     __asm__ volatile("dsb sy" ::: "memory");
-    p->rx_avail->idx = VNET_Q;
+    p->rx_avail->idx = p->nbuf;
     __asm__ volatile("dsb sy" ::: "memory");
     vw(p, VNET_QUEUE_NTFY, 0);
 
@@ -471,12 +473,12 @@ void virtio_net_init(void)
 
 /* One virtio-net PCI function: its rings, its buffers, its netdev. */
 typedef struct {
-    uint8_t        vring_rx[3 * 4096] __attribute__((aligned(4096)));
-    uint8_t        vring_tx[3 * 4096] __attribute__((aligned(4096)));
     uint8_t        rx_bufs[VNET_Q_PCI][VNET_BUF_SZ] __attribute__((aligned(64)));
     uint8_t        tx_buf[VNET_BUF_SZ]               __attribute__((aligned(64)));
     uint16_t       iobase;
-    uint16_t       qsz;       /* actual device queue size */
+    uint16_t       qsz;       /* the device's RX queue size */
+    uint16_t       tx_qsz;    /* and TX */
+    uint16_t       nbuf;      /* RX buffers posted */
     uint32_t       irq;
     vring_desc_t  *rx_desc;
     vring_avail_t *rx_avail;
@@ -503,7 +505,7 @@ static int vnet_pci_tx(netdev_t *dev, skb_t *skb)
     uint32_t total = (uint32_t)(VNET_HDR_SZ_PCI + skb->len);
     skb_free(skb);
 
-    uint16_t qsz = p->qsz ? p->qsz : VNET_Q_PCI;
+    uint16_t qsz = p->tx_qsz;
     uint16_t di = 0;   /* always use descriptor slot 0 for single TX */
     p->tx_desc[di].addr  = VIRT_TO_PHYS((uint64_t)p->tx_buf);
     p->tx_desc[di].len   = total;
@@ -531,24 +533,13 @@ static void vnet_pci_poll(netdev_t *dev)
 
     __asm__ volatile("" ::: "memory");
 
-    uint16_t qsz = p->qsz ? p->qsz : VNET_Q_PCI;
+    uint16_t qsz = p->qsz;
     while (p->rx_last != p->rx_used->idx) {
         vring_used_elem_t *u = &p->rx_used->ring[p->rx_last % qsz];
         uint32_t desc_id = u->id;
-        uint32_t rcv_len = u->len;
-
-        if (desc_id < VNET_Q_PCI && rcv_len > VNET_HDR_SZ_PCI) {
-            uint8_t *pkt = p->rx_bufs[desc_id] + VNET_HDR_SZ_PCI;
-            uint32_t pkt_len = rcv_len - (uint32_t)VNET_HDR_SZ_PCI;
-            skb_t *skb = skb_alloc();
-            if (skb) {
-                if (pkt_len > SKB_DATA_MAX) pkt_len = SKB_DATA_MAX;
-                memcpy(skb->data, pkt, pkt_len);
-                skb->len = (uint16_t)pkt_len;
-                netdev_rx_enqueue(dev, skb);
-            } else {
-                netdev_rx_drop(dev);
-            }
+        if (!vnet_rx_take(dev, p->rx_bufs, p->nbuf, VNET_HDR_SZ_PCI, desc_id, u->len)) {
+            p->rx_last++;
+            continue;
         }
 
         p->rx_avail->ring[p->rx_avail->idx % qsz] = (uint16_t)desc_id;
@@ -571,34 +562,37 @@ static void vnet_pci_irq_handler(void)
     net_rx_wake();
 }
 
+/* Legacy PCI: QUEUE_SIZE is read-only, the driver takes the device's size.
+ * The ring is allocated for that size (fw_vring_bytes), as Linux does; 0 when
+ * the device's size is not one a split ring can have or no memory. */
 static uint16_t setup_pci_queue(uint16_t iobase, int qidx,
                                  vring_desc_t **desc_out,
                                  vring_avail_t **avail_out,
-                                 vring_used_t  **used_out,
-                                 uint8_t *vring_buf)
+                                 vring_used_t  **used_out)
 {
     outw((uint16_t)(iobase + VIO_QUEUE_SEL), (uint16_t)qidx);
-    /* legacy PCI: QUEUE_SIZE is read-only (device max) */
     uint16_t qsz = inw((uint16_t)(iobase + VIO_QUEUE_SIZE));
-    if (qsz == 0) qsz = 256;
-
-    memset(vring_buf, 0, 3 * 4096);
+    uint32_t used_off, bytes = fw_vring_bytes(qsz, 4096, &used_off);
+    if (!bytes) {
+        kprintf(KERN_ERR "virtio_net: queue %d: device size %u is not a ring size\n", qidx, qsz);
+        return 0;
+    }
+    int order = 0;
+    while ((4096u << order) < bytes) order++;
+    void *phys = buddy_alloc(order);
+    if (!phys) { kprintf(KERN_ERR "virtio_net: out of memory for queue %d\n", qidx); return 0; }
+    uint8_t *vring_buf = (uint8_t *)PHYS_TO_VIRT((uint64_t)phys);
+    memset(vring_buf, 0, 4096u << order);
 
     /* virtio legacy PCI layout (4096-byte page aligned):
      *   desc  at offset 0
      *   avail right after desc
      *   used  at next 4096-aligned offset after avail         */
-    uint32_t desc_bytes  = (uint32_t)qsz * sizeof(vring_desc_t);
-    uint32_t avail_bytes = (uint32_t)sizeof(uint16_t) * (3 + qsz);
-    uint32_t used_off    = (desc_bytes + avail_bytes + 4095u) & ~4095u;
-
-
     *desc_out  = (vring_desc_t  *)(vring_buf);
-    *avail_out = (vring_avail_t *)(vring_buf + desc_bytes);
+    *avail_out = (vring_avail_t *)(vring_buf + (uint32_t)qsz * sizeof(vring_desc_t));
     *used_out  = (vring_used_t  *)(vring_buf + used_off);
 
-    uint64_t phys = VIRT_TO_PHYS((uint64_t)vring_buf);
-    outl((uint16_t)(iobase + VIO_QUEUE_ADDR), (uint32_t)(phys / 4096));
+    outl((uint16_t)(iobase + VIO_QUEUE_ADDR), (uint32_t)((uint64_t)phys / 4096));
     return qsz;
 }
 
@@ -624,8 +618,13 @@ static void virtio_net_pci_one(int n, uint8_t bus, uint8_t devn, uint8_t fn)
     vnet_pci_priv_t *p = &g_pci[n];
     netdev_t *dev = &p->dev;
     p->iobase = iobase;
-    p->qsz = setup_pci_queue(iobase, 0, &p->rx_desc, &p->rx_avail, &p->rx_used, p->vring_rx);
-    setup_pci_queue(iobase, 1, &p->tx_desc, &p->tx_avail, &p->tx_used, p->vring_tx);
+    p->qsz = setup_pci_queue(iobase, 0, &p->rx_desc, &p->rx_avail, &p->rx_used);
+    p->tx_qsz = setup_pci_queue(iobase, 1, &p->tx_desc, &p->tx_avail, &p->tx_used);
+    if (!p->qsz || !p->tx_qsz) {
+        outb((uint16_t)(iobase + VIO_STATUS), VIRTIO_STATUS_FAILED);
+        return;
+    }
+    p->nbuf = p->qsz < VNET_Q_PCI ? p->qsz : VNET_Q_PCI;
 
     outb((uint16_t)(iobase + VIO_STATUS),
          VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_OK);
@@ -640,14 +639,14 @@ static void virtio_net_pci_one(int n, uint8_t bus, uint8_t devn, uint8_t fn)
             dev->mac[3], dev->mac[4], dev->mac[5]);
 
     /* pre-fill RX descriptors */
-    for (int i = 0; i < VNET_Q_PCI; i++) {
+    for (int i = 0; i < p->nbuf; i++) {
         p->rx_desc[i].addr  = VIRT_TO_PHYS((uint64_t)p->rx_bufs[i]);
         p->rx_desc[i].len   = VNET_BUF_SZ;
         p->rx_desc[i].flags = VRING_DESC_F_WRITE;
         p->rx_avail->ring[i] = (uint16_t)i;
     }
     __asm__ volatile("" ::: "memory");
-    p->rx_avail->idx = VNET_Q_PCI;
+    p->rx_avail->idx = p->nbuf;
     __asm__ volatile("" ::: "memory");
     outw((uint16_t)(iobase + VIO_QUEUE_NOTIFY), 0);
 

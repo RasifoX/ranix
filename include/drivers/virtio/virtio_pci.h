@@ -44,6 +44,8 @@ typedef struct {
 	volatile uint8_t *device;      /* device-specific configuration */
 	volatile uint8_t *notify;      /* doorbells */
 	uint32_t notify_mul;
+	uint32_t notify_len;           /* bytes mapped at notify */
+	uint32_t device_len;           /* and at device */
 	uint64_t features;             /* what both sides agreed on */
 } virtio_pci_t;
 

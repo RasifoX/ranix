@@ -17,6 +17,8 @@
 #include <asm/cpu.h>
 #include <kernel/hal.h>
 #include <kernel/errno.h>
+#include <kernel/sleep.h>
+#include <kernel/lib/fwcheck.h>
 
 /* ── CMOS / RTC ("BIOS clock") → Unix epoch seconds ───────────── */
 static uint8_t cmos_read(uint8_t reg) { outb(0x70, reg); return inb(0x71); }
@@ -35,6 +37,7 @@ static int64_t days_from_civil(int64_t y, unsigned m, unsigned d)
 struct rsdp;
 static struct rsdp *find_rsdp(void);
 static void *find_table(struct rsdp *r, const char *sig);
+static uint8_t *fadt_get(struct rsdp *r);
 #define FADT_CENTURY 108          /* CMOS index of the century, 0 if the RTC has none */
 
 /* Where the century is kept, as the FADT says (Linux: acpi_gbl_FADT.century). Not
@@ -47,7 +50,7 @@ static uint8_t rtc_century_reg(void)
 	if (known) return reg;
 	known = 1;
 	struct rsdp *r = find_rsdp();
-	uint8_t *f = r ? find_table(r, "FACP") : NULL;
+	uint8_t *f = r ? fadt_get(r) : NULL;
 	if (f && ((const uint32_t *)f)[1] > FADT_CENTURY) reg = f[FADT_CENTURY];
 	if (reg < 0x0E || reg > 0x7F) reg = 0;   /* inside the clock's own registers, or past the bank */
 	if (reg) kprintf(KERN_INFO "rtc: century in CMOS 0x%x (FADT)\n", reg);
@@ -162,6 +165,7 @@ struct madt {
 #define MADT_X2APIC   9   /* Processor Local x2APIC */
 
 uint64_t mb2_get_rsdp(void);
+uint32_t mb2_get_rsdp_len(void);
 
 /* APIC IDs of detected CPUs, logical index -> physical APIC id. Index 0 is the
  * BSP. Filled by acpi_detect_cpus; arch_smp_boot_cpu/IPI use these as the LAPIC
@@ -169,20 +173,18 @@ uint64_t mb2_get_rsdp(void);
 uint32_t cpu_apic_id[MAX_CPUS];
 static int acpi_ncpus = 0;
 
-static uint8_t sum_bytes(const void *p, int n)
-{
-	const uint8_t *b = p;
-	uint8_t s = 0;
-	for (int i = 0; i < n; i++) s += b[i];
-	return s;
-}
-
+/* Every table the firmware hands over is checked before use, as Linux's
+ * ACPICA does (kernel/lib/fwcheck.c): the RSDP by its checksums, a table by
+ * a header that is whole (36 bytes or more) and a length the walks stay
+ * inside. A table checksum that does not add up is reported and the table
+ * still used, as Linux does (ACPI_CHECKSUM_ABORT is off there): many boards
+ * ship one. */
 static struct rsdp *find_rsdp(void)
 {
 	uint64_t phys = mb2_get_rsdp();
 	if (phys) {
 		struct rsdp *r = (struct rsdp *)PHYS_TO_VIRT(phys);
-		if (memcmp(r->signature, "RSD PTR ", 8) == 0)
+		if (fw_acpi_rsdp_ok((const uint8_t *)r, mb2_get_rsdp_len()))
 			return r;
 	}
 
@@ -192,10 +194,9 @@ static struct rsdp *find_rsdp(void)
 	uint64_t ranges[2][2] = { { ebda, ebda + 1024 }, { 0xE0000, 0x100000 } };
 	for (int rg = 0; rg < 2; rg++) {
 		if (ranges[rg][0] == 0) continue;
-		for (uint64_t a = ranges[rg][0]; a < ranges[rg][1]; a += 16) {
+		for (uint64_t a = ranges[rg][0]; a + 20 <= ranges[rg][1]; a += 16) {
 			struct rsdp *r = (struct rsdp *)PHYS_TO_VIRT(a);
-			if (memcmp(r->signature, "RSD PTR ", 8) == 0 &&
-			    sum_bytes(r, 20) == 0)
+			if (fw_acpi_rsdp_ok((const uint8_t *)r, (uint32_t)(ranges[rg][1] - a)))
 				return r;
 		}
 	}
@@ -204,46 +205,89 @@ static struct rsdp *find_rsdp(void)
 
 static void parse_madt(struct madt *m)
 {
-	uint32_t off = sizeof(struct sdt_header) + 8;   /* skip lapic_addr + flags */
-	while (off + 2 <= m->h.length) {
-		uint8_t *e = (uint8_t *)m + off;
-		uint8_t type = e[0], len = e[1];
-		if (len < 2) break;
-
-		if (type == MADT_LAPIC) {
-			uint8_t  apic_id = e[3];
-			uint32_t flags   = *(uint32_t *)(e + 4);
-			if ((flags & 1) && acpi_ncpus < (int)(sizeof(cpu_apic_id) / sizeof(cpu_apic_id[0])))
-				cpu_apic_id[acpi_ncpus++] = apic_id;
-		} else if (type == MADT_X2APIC) {
-			uint32_t x2id  = *(uint32_t *)(e + 4);
-			uint32_t flags = *(uint32_t *)(e + 8);
-			if ((flags & 1) && acpi_ncpus < (int)(sizeof(cpu_apic_id) / sizeof(cpu_apic_id[0])))
-				cpu_apic_id[acpi_ncpus++] = x2id;
-		}
-		off += len;
+	const uint8_t *t = (const uint8_t *)m;
+	uint32_t len = fw_acpi_len(t);
+	for (uint32_t off = fw_madt_next(t, len, 0); off; off = fw_madt_next(t, len, off + t[off + 1])) {
+		const uint8_t *e = t + off;
+		if (!fw_madt_entry_ok(e)) continue;
+		uint32_t id, flags;
+		if (e[0] == MADT_LAPIC) { id = e[3]; memcpy(&flags, e + 4, 4); }
+		else if (e[0] == MADT_X2APIC) { memcpy(&id, e + 4, 4); memcpy(&flags, e + 8, 4); }
+		else continue;
+		if ((flags & 1) && acpi_ncpus < (int)(sizeof(cpu_apic_id) / sizeof(cpu_apic_id[0])))
+			cpu_apic_id[acpi_ncpus++] = id;
 	}
+}
+
+/* the table at pa when its header is whole, else NULL; a bad checksum is said once */
+static struct sdt_header *sdt_at(uint64_t pa)
+{
+	if (!pa) return NULL;
+	struct sdt_header *t = (struct sdt_header *)PHYS_TO_VIRT(pa);
+	uint32_t len = fw_acpi_len((const uint8_t *)t);
+	if (!len) return NULL;
+	if (!fw_acpi_sum_ok((const uint8_t *)t, len))
+		kprintf(KERN_WARN "acpi: %.4s at 0x%llx: checksum does not add up (firmware bug), used as Linux does\n",
+		        t->signature, (unsigned long long)pa);
+	return t;
 }
 
 static void *find_table(struct rsdp *r, const char *sig)
 {
-	int use_xsdt = (r->revision >= 2 && r->xsdt_addr);
-	struct sdt_header *root =
-		(struct sdt_header *)PHYS_TO_VIRT(use_xsdt ? r->xsdt_addr : r->rsdt_addr);
+	/* the XSDT when there is a whole one, else the RSDT, as Linux falls back */
+	struct sdt_header *root = r->revision >= 2 && r->xsdt_addr ? sdt_at(r->xsdt_addr) : NULL;
+	int use_xsdt = root != NULL;
+	if (!root) root = sdt_at(r->rsdt_addr);
+	if (!root) return 0;
 
-	int n = (root->length - sizeof(struct sdt_header)) / (use_xsdt ? 8 : 4);
+	uint32_t n = (root->length - sizeof(struct sdt_header)) / (use_xsdt ? 8 : 4);
 	uint8_t *ptrs = (uint8_t *)root + sizeof(struct sdt_header);
 
-	for (int i = 0; i < n; i++) {
+	for (uint32_t i = 0; i < n; i++) {
 		uint64_t pa;
 		if (use_xsdt) memcpy(&pa, ptrs + i * 8, 8);
 		else { uint32_t p32; memcpy(&p32, ptrs + i * 4, 4); pa = p32; }
-
-		struct sdt_header *t = (struct sdt_header *)PHYS_TO_VIRT(pa);
-		if (memcmp(t->signature, sig, 4) == 0)
-			return t;
+		if (!pa) continue;
+		struct sdt_header *h = (struct sdt_header *)PHYS_TO_VIRT(pa);
+		if (memcmp(h->signature, sig, 4) != 0) continue;
+		struct sdt_header *t = sdt_at(pa);
+		if (t) return t;
 	}
 	return 0;
+}
+
+/* The FADT as Linux's acpi_tb_create_local_fadt keeps it: a zeroed copy of
+ * the current table size with the firmware's table over its start, so a field
+ * past the end of a short (older) table reads 0, never the bytes after it.
+ * Its header keeps the firmware's length. */
+#define FADT_LOCAL_SIZE 276
+static uint8_t *fadt_get(struct rsdp *r)
+{
+	static uint8_t local[FADT_LOCAL_SIZE];
+	static int state;   /* 0 not looked, 1 have it, -1 none */
+	if (!state) {
+		struct sdt_header *f = find_table(r, "FACP");
+		state = f ? 1 : -1;
+		if (f) memcpy(local, f, f->length < FADT_LOCAL_SIZE ? f->length : FADT_LOCAL_SIZE);
+	}
+	return state > 0 ? local : NULL;
+}
+
+/* a FACS at pa: its signature and at least the 64 bytes the spec gives it */
+static uint8_t *facs_at(uint64_t pa)
+{
+	if (!pa) return NULL;
+	uint8_t *facs = (uint8_t *)PHYS_TO_VIRT(pa);
+	uint32_t flen;
+	memcpy(&flen, facs + 4, 4);
+	return !memcmp(facs, "FACS", 4) && flen >= 64 ? facs : NULL;
+}
+
+/* the DSDT the FADT names, when it is whole and says it is one */
+static struct sdt_header *dsdt_at(uint64_t pa)
+{
+	struct sdt_header *h = sdt_at(pa);
+	return h && !memcmp(h->signature, "DSDT", 4) ? h : NULL;
 }
 
 /* ── HPET: high-resolution monotonic counter (a Linux clocksource) ──────────
@@ -259,9 +303,12 @@ static uint64_t hpet_raw_ns(void);
 
 static void hpet_init_from(struct rsdp *r)
 {
-	void *t = find_table(r, "HPET");
-	if (!t) return;
-	uint64_t base = *(uint64_t *)((uint8_t *)t + 44);   /* GAS address @ offset 44 */
+	struct sdt_header *t = find_table(r, "HPET");
+	/* the table holds its base address (GAS at 40, address at 44), in
+	 * memory space, as Linux's hpet_table_parse requires */
+	if (!t || t->length < 56 || ((uint8_t *)t)[40] != 0) return;
+	uint64_t base;
+	memcpy(&base, (uint8_t *)t + 44, 8);
 	if (!base) return;
 	hpet_base = (volatile uint8_t *)PHYS_TO_VIRT(base);
 	hpet_period_fs = (*(volatile uint64_t *)hpet_base) >> 32;
@@ -548,7 +595,7 @@ static uint64_t fadt_reset_addr;
 
 static void fadt_reset_init(struct rsdp *r)
 {
-	uint8_t *f = find_table(r, "FACP");
+	uint8_t *f = fadt_get(r);
 	if (!f || ((struct sdt_header *)f)->length <= FADT_RESET_VALUE) return;
 
 	uint32_t flags;
@@ -586,17 +633,9 @@ static int      s5_ok;
 static uint16_t pm1a_evt;
 static uint8_t  pm1_len;
 
-static int aml_byte(const uint8_t **p, uint8_t *out)
-{
-	const uint8_t *q = *p;
-	if (*q == 0x0A) { *out = q[1]; *p = q + 2; return 1; }   /* BytePrefix */
-	if (*q == 0x00 || *q == 0x01) { *out = *q; *p = q + 1; return 1; }   /* Zero, One */
-	return 0;
-}
-
 static void s5_init(struct rsdp *r)
 {
-	uint8_t *f = find_table(r, "FACP");
+	uint8_t *f = fadt_get(r);
 	if (!f || ((struct sdt_header *)f)->length < 76) return;
 	uint32_t dsdt, a, b, smi, evt;
 	memcpy(&evt,  f + 56, 4);
@@ -616,29 +655,21 @@ static void s5_init(struct rsdp *r)
 	memcpy(&a,    f + 64, 4);
 	memcpy(&b,    f + 68, 4);
 	acpi_enable_val = f[52];
-	if (!dsdt || !a || a > 0xFFFF || b > 0xFFFF) return;
-	struct sdt_header *h = (struct sdt_header *)PHYS_TO_VIRT((uint64_t)dsdt);
-	uint32_t len = h->length;
-	const uint8_t *d = (const uint8_t *)h;
-	dsdt_aml = d;
-	dsdt_len = len;
-	for (uint32_t i = sizeof(*h); i + 12 < len; i++) {
-		if (memcmp(d + i, "_S5_", 4) != 0) continue;
-		const uint8_t *p = d + i + 4;
-		if (*p++ != 0x12) continue;              /* PackageOp */
-		p += (*p >> 6) + 1;                      /* PkgLength */
-		p++;                                     /* NumElements */
-		uint8_t ta, tb;
-		if (!aml_byte(&p, &ta) || !aml_byte(&p, &tb)) continue;
-		pm1a_cnt = (uint16_t)a;
-		pm1b_cnt = (uint16_t)b;
-		slp_typa = ta;
-		slp_typb = tb;
-		smi_cmd  = smi;
-		s5_ok    = 1;
-		kprintf(KERN_INFO "acpi: S5 sleep type %u/%u, PM1 control 0x%x\n", ta, tb, a);
-		return;
-	}
+	if (!a || a > 0xFFFF || b > 0xFFFF) return;
+	struct sdt_header *h = dsdt_at(dsdt);
+	if (!h) return;
+	dsdt_aml = (const uint8_t *)h;
+	dsdt_len = h->length;
+	/* the same bounded reader the S3 code uses (kernel/lib/sleep_math.c) */
+	uint8_t ta, tb;
+	if (acpi_sleep_type(dsdt_aml, dsdt_len, 5, &ta, &tb) == SLEEP_TYPE_NONE) return;
+	pm1a_cnt = (uint16_t)a;
+	pm1b_cnt = (uint16_t)b;
+	slp_typa = ta;
+	slp_typb = tb;
+	smi_cmd  = smi;
+	s5_ok    = 1;
+	kprintf(KERN_INFO "acpi: S5 sleep type %u/%u, PM1 control 0x%x\n", ta, tb, a);
 }
 
 static uint16_t inw_port(uint16_t port)
@@ -722,7 +753,7 @@ static char fw_oem[7], fw_table[9];
 
 static void fw_init(struct rsdp *r)
 {
-	uint8_t *f = find_table(r, "FACP");
+	uint8_t *f = fadt_get(r);
 	if (!f) return;
 	uint32_t len = ((struct sdt_header *)f)->length, fc32 = 0, pm1 = 0, dsdt = 0;
 	uint64_t fc = 0;
@@ -731,21 +762,15 @@ static void fw_init(struct rsdp *r)
 	memcpy(&dsdt, f + 40, 4);
 	if (len >= FADT_X_FIRMWARE_CTRL + 8) memcpy(&fc, f + FADT_X_FIRMWARE_CTRL, 8);
 	if (!fc) fc = fc32;
-	if (fc && pm1 && pm1 <= 0xFFFF) {
-		uint8_t *facs = (uint8_t *)PHYS_TO_VIRT(fc);
-		uint32_t flen;
-		memcpy(&flen, facs + 4, 4);
-		if (!memcmp(facs, "FACS", 4) && flen >= FACS_GLOBAL_LOCK + 4) {
-			fw_glock = (volatile uint32_t *)(facs + FACS_GLOBAL_LOCK);
-			fw_pm1a_cnt = (uint16_t)pm1;
-		}
+	uint8_t *facs = fc && pm1 && pm1 <= 0xFFFF ? facs_at(fc) : NULL;
+	if (facs) {
+		fw_glock = (volatile uint32_t *)(facs + FACS_GLOBAL_LOCK);
+		fw_pm1a_cnt = (uint16_t)pm1;
 	}
-	if (dsdt) {
-		struct sdt_header *h = (struct sdt_header *)PHYS_TO_VIRT((uint64_t)dsdt);
-		if (!memcmp(h->signature, "DSDT", 4)) {
-			memcpy(fw_oem, h->oemid, 6);
-			memcpy(fw_table, h->oem_table_id, 8);
-		}
+	struct sdt_header *h = dsdt_at(dsdt);
+	if (h) {
+		memcpy(fw_oem, h->oemid, 6);
+		memcpy(fw_table, h->oem_table_id, 8);
 	}
 }
 
@@ -779,7 +804,7 @@ int acpi_sleep_info(acpi_sleep_info_t *o)
 {
 	struct rsdp *r = find_rsdp();
 	if (!r) return -1;
-	uint8_t *f = find_table(r, "FACP");
+	uint8_t *f = fadt_get(r);
 	if (!f || ((struct sdt_header *)f)->length < 116) return -1;
 	uint32_t len = ((struct sdt_header *)f)->length, fc32 = 0, a = 0, b = 0, evt = 0, flags = 0;
 	uint64_t fc = 0;
@@ -791,8 +816,7 @@ int acpi_sleep_info(acpi_sleep_info_t *o)
 	memcpy(&evt, f + 56, 4);
 	memcpy(&flags, f + FADT_FLAGS, 4);
 	memset(o, 0, sizeof(*o));
-	o->facs = fc ? (uint8_t *)PHYS_TO_VIRT(fc) : 0;
-	if (o->facs && memcmp(o->facs, "FACS", 4)) o->facs = 0;
+	o->facs = facs_at(fc);
 	o->pm1a_cnt = a <= 0xFFFF ? (uint16_t)a : 0;
 	o->pm1b_cnt = b <= 0xFFFF ? (uint16_t)b : 0;
 	o->pm1a_evt = evt <= 0xFFFF ? (uint16_t)evt : 0;

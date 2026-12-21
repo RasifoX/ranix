@@ -20,6 +20,7 @@
 #include <kernel/kprintf.h>
 #include <kernel/hal.h>
 #include <asm/mmu.h>
+#include <kernel/lib/fwcheck.h>
 
 /* vendor capability: cfg_type */
 #define CAP_COMMON  1
@@ -74,13 +75,16 @@ static uint64_t bar_addr(virtio_pci_t *v, int n)
 	return a;
 }
 
-/* map the register block a vendor capability at config offset `cap` describes */
-static volatile uint8_t *cap_map(virtio_pci_t *v, uint8_t cap)
+/* map the register block a vendor capability at config offset `cap` describes,
+ * at least min bytes of it; its length in *lenp: every access past the
+ * mapping is checked against it */
+static volatile uint8_t *cap_map(virtio_pci_t *v, uint8_t cap, uint32_t min, uint32_t *lenp)
 {
 	uint8_t bar = (uint8_t)(pci_read32(v->bus, v->dev, v->fn, (uint8_t)(cap + 4)) & 0xFF);
 	uint32_t off = pci_read32(v->bus, v->dev, v->fn, (uint8_t)(cap + 8));
 	uint32_t len = pci_read32(v->bus, v->dev, v->fn, (uint8_t)(cap + 12));
-	if (bar > 5 || !len) return NULL;
+	if (bar > 5 || !len || len < min) return NULL;
+	*lenp = len;
 	uint64_t base = bar_addr(v, bar);
 	if (!base) return NULL;
 	return ioremap(base + off, len, VM_READ | VM_WRITE | VM_NOCACHE | VM_DEVICE);
@@ -100,10 +104,11 @@ int virtio_pci_find(uint16_t type, virtio_pci_t *v)
 		uint32_t h = pci_read32(v->bus, v->dev, v->fn, cap);
 		if ((h & 0xFF) == PCI_CAP_VNDR) {
 			uint8_t t = (uint8_t)(h >> 24);
-			if (t == CAP_COMMON && !v->common) v->common = cap_map(v, cap);
-			else if (t == CAP_DEVICE && !v->device) v->device = cap_map(v, cap);
+			uint32_t len;
+			if (t == CAP_COMMON && !v->common) v->common = cap_map(v, cap, C_QDEVICE + 8, &len);
+			else if (t == CAP_DEVICE && !v->device) v->device = cap_map(v, cap, 1, &v->device_len);
 			else if (t == CAP_NOTIFY && !v->notify) {
-				v->notify = cap_map(v, cap);
+				v->notify = cap_map(v, cap, 2, &v->notify_len);
 				v->notify_mul = pci_read32(v->bus, v->dev, v->fn, (uint8_t)(cap + 16));
 			}
 		}
@@ -148,6 +153,13 @@ int virtio_pci_queue(virtio_pci_t *v, uint16_t index, uint16_t size, virtq_t *q)
 	if (!max) return -1;
 	if (size > 64) size = 64;                           /* everything fits in one page */
 	while (size > max) size >>= 1;
+	/* the queue's doorbell, from the device, inside the notify mapping */
+	uint16_t qoff = r16(v, C_QNOTIFYOFF);
+	if (!fw_virtio_notify_ok(qoff, v->notify_mul, v->notify_len)) {
+		kprintf(KERN_ERR "virtio-pci: queue %u doorbell %u*%u outside its %u-byte window\n",
+		        index, qoff, v->notify_mul, v->notify_len);
+		return -1;
+	}
 	void *phys = buddy_alloc(0);
 	if (!phys) return -1;
 	uint8_t *page = (uint8_t *)PHYS_TO_VIRT(phys);
@@ -164,7 +176,7 @@ int virtio_pci_queue(virtio_pci_t *v, uint16_t index, uint16_t size, virtq_t *q)
 	w64(v, C_QDESC, (uint64_t)phys);
 	w64(v, C_QDRIVER, (uint64_t)phys + 1024);
 	w64(v, C_QDEVICE, (uint64_t)phys + 2048);
-	q->doorbell = (volatile uint16_t *)(v->notify + (uint64_t)r16(v, C_QNOTIFYOFF) * v->notify_mul);
+	q->doorbell = (volatile uint16_t *)(v->notify + (uint64_t)qoff * v->notify_mul);
 	w16(v, C_QENABLE, 1);
 	return 0;
 }
@@ -184,12 +196,17 @@ void virtq_kick(virtq_t *q, uint16_t head)
 
 int virtq_pop(virtq_t *q, uint16_t *head, uint32_t *len)
 {
-	uint16_t idx = *(volatile uint16_t *)(q->used + 2);
-	if (idx == q->last_used) return 0;
-	mb();                                              /* the index before the entry */
-	volatile uint8_t *e = q->used + 4 + 8 * (q->last_used & (q->size - 1));
-	*head = (uint16_t)*(volatile uint32_t *)e;
-	if (len) *len = *(volatile uint32_t *)(e + 4);
-	q->last_used++;
-	return 1;
+	for (;;) {
+		uint16_t idx = *(volatile uint16_t *)(q->used + 2);
+		if (idx == q->last_used) return 0;
+		mb();                                          /* the index before the entry */
+		volatile uint8_t *e = q->used + 4 + 8 * (q->last_used & (q->size - 1));
+		uint32_t id = *(volatile uint32_t *)e, l = *(volatile uint32_t *)(e + 4);
+		q->last_used++;
+		/* a head the queue does not have is the device's error: skipped */
+		if (!fw_vring_used_ok(id, 0, q->size, 0)) continue;
+		*head = (uint16_t)id;
+		if (len) *len = l;
+		return 1;
+	}
 }
