@@ -86,15 +86,45 @@ static vfs_inode_t *ovl_make_inode(ovl_sb_t *sb, vfs_inode_t *upper, vfs_inode_t
 
 /* ── copy-up ─────────────────────────────────────────────── */
 
-/* Create dir `name` in upper_parent and return its inode (idempotent). */
-static vfs_inode_t *upper_ensure_dir(vfs_inode_t *upper_parent, const char *name, mode_t mode)
+/* A copy-up is made with the caller's identity, so the copy is the caller's
+ * until this gives it what the lower inode has, as Linux's ovl_set_attr: owner,
+ * group, every permission bit (set-id ones too) and times. One rule for every
+ * kind that is copied up. It runs after the data, so nothing the copy writes
+ * can take a set-id bit away. */
+static int copy_up_attr(vfs_inode_t *nu, const vfs_inode_t *lo)
 {
-	if (!upper_parent || !upper_parent->iops) return NULL;
-	vfs_inode_t *ex = upper_parent->iops->lookup ? upper_parent->iops->lookup(upper_parent, name) : NULL;
+	vfs_iattr_t a;
+	memset(&a, 0, sizeof a);
+	a.valid = ATTR_MODE | ATTR_UID | ATTR_GID | ATTR_ATIME | ATTR_MTIME;
+	a.mode  = lo->mode & 07777;
+	a.uid   = lo->uid;
+	a.gid   = lo->gid;
+	a.atime = lo->atime; a.atime_nsec = lo->atime_nsec;
+	a.mtime = lo->mtime; a.mtime_nsec = lo->mtime_nsec;
+	return vfs_inode_setattr(nu, &a);
+}
+
+/* A copied-up entry that could not be finished goes again: a half copy with
+ * the caller as owner must not stay in the upper layer. */
+static void copy_up_undo(vfs_inode_t *up, const char *name, vfs_inode_t *nu, int dir)
+{
+	vfs_inode_free(nu);
+	if (up->iops->remove) up->iops->remove(up, name, dir);
+	else if (!dir && up->iops->unlink) up->iops->unlink(up, name);
+}
+
+/* Create dir `name` in upper_parent as a copy of lower and return its inode.
+ * Made 0700 and given lower's attributes once it is there. */
+static vfs_inode_t *upper_copy_dir(vfs_inode_t *upper_parent, const char *name, const vfs_inode_t *lower)
+{
+	if (!upper_parent || !upper_parent->iops || !upper_parent->iops->lookup) return NULL;
+	vfs_inode_t *ex = upper_parent->iops->lookup(upper_parent, name);
 	if (ex) return ex;
 	if (!upper_parent->iops->mkdir) return NULL;
-	if (upper_parent->iops->mkdir(upper_parent, name, mode & 07777) != 0) return NULL;
-	return upper_parent->iops->lookup(upper_parent, name);
+	if (upper_parent->iops->mkdir(upper_parent, name, lower ? 0700 : 0755) != 0) return NULL;
+	vfs_inode_t *nu = upper_parent->iops->lookup(upper_parent, name);
+	if (nu && lower && copy_up_attr(nu, lower) != 0) { copy_up_undo(upper_parent, name, nu, 1); return NULL; }
+	return nu;
 }
 
 /* Materialize a lower-only file in the upper layer: create it under
@@ -106,7 +136,7 @@ static int copy_up_file(ovl_inode_t *oi)
 	vfs_inode_t *up = oi->upper_parent;
 	if (!up->iops || !up->iops->create || !up->iops->lookup) return -1;
 
-	if (up->iops->create(up, oi->name, oi->lower->mode & 07777) != 0) return -1;
+	if (up->iops->create(up, oi->name, 0600) != 0) return -1;   /* the caller's until copy_up_attr */
 	vfs_inode_t *nu = up->iops->lookup(up, oi->name);
 	if (!nu) return -1;
 
@@ -117,8 +147,9 @@ static int copy_up_file(ovl_inode_t *oi)
 		char buf[1024];
 		ssize_t n;
 		while ((n = vfs_kread(&rf, buf, sizeof(buf))) > 0)
-			if (vfs_kwrite(&wf, buf, (size_t)n) != n) { vfs_inode_free(nu); return -1; }
+			if (vfs_kwrite(&wf, buf, (size_t)n) != n) { copy_up_undo(up, oi->name, nu, 0); return -1; }
 	}
+	if (copy_up_attr(nu, oi->lower) != 0) { copy_up_undo(up, oi->name, nu, 0); return -1; }
 	oi->upper = nu;
 	return 0;
 }
@@ -358,7 +389,7 @@ static int dir_copy_up(ovl_inode_t *od)
 {
 	if (od->upper) return 0;
 	if (!od->upper_parent) return -1;
-	vfs_inode_t *nu = upper_ensure_dir(od->upper_parent, od->name, od->lower ? od->lower->mode : 0755);
+	vfs_inode_t *nu = upper_copy_dir(od->upper_parent, od->name, od->lower);
 	if (!nu) return -1;
 	od->upper = nu;
 	return 0;
