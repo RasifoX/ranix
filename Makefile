@@ -405,7 +405,7 @@ PY_VER             = 3.12.3
 PY_XY              = 3.12
 PY_SRC_URL         = https://www.python.org/ftp/python/$(PY_VER)/Python-$(PY_VER).tgz
 
-.PHONY: all clean qemu image initramfs bash-static curl python apk-static test persisttest oomboottest dfboottest kcanaryboottest kdeepboottest irqdeepboottest reclaimboottest slowusbboottest kmutexboottest kspinholdboottest ideboottest scriptinitboottest rootboottest oldcpuboottest e1000boottest bootscreentest acpieventstest suspendtest hostpowertest hostnvtest hostwifitest safeboottest flakehunt vdso defconfig tinyconfig
+.PHONY: all clean qemu image initramfs bash-static curl python apk-static test persisttest oomboottest dfboottest kcanaryboottest kdeepboottest irqdeepboottest reclaimboottest slowusbboottest kmutexboottest kspinholdboottest ideboottest serialstallboottest scriptinitboottest rootboottest oldcpuboottest e1000boottest bootscreentest acpieventstest suspendtest hostpowertest hostnvtest hostwifitest safeboottest flakehunt vdso defconfig tinyconfig
 
 # Switch the active .config to a committed preset and drop the stale generated
 # files so the next build regenerates them. defconfig = full build; tinyconfig =
@@ -1429,6 +1429,9 @@ kspinholdboottest:
 
 ideboottest:
 	@bash tests/ideboot.sh
+
+serialstallboottest:
+	@bash tests/serialstallboot.sh
 
 scriptinitboottest:
 	@bash tests/scriptinitboot.sh

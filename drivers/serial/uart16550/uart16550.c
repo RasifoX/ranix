@@ -76,12 +76,26 @@ void uart16550_init(void)
 	outb(MCR, 0x03);          /* DTR + RTS */
 }
 
-/* LOCK HELD (or before the interrupt is set up): one byte, polled */
+/* The transmitter took no byte for a whole wait: bytes are dropped at once,
+ * not waited for, until it empties again. Absent (no UART at all) is decided
+ * once, at init, from the port; a transmitter that stalls is a slow line, not
+ * a missing one. It was taken for missing, and the console went dark for the
+ * rest of the boot: QEMU holds THR while the far end of a socket serial does
+ * not read, and a reader busy for a moment (12-21: the 0.9.4 try ISO under
+ * OVMF, half a line, then nothing for 7 min) silenced every later message. */
+static int tx_stalled;
+
+/* LOCK HELD (or before the interrupt is set up): one byte, polled; never
+ * blocks the console past one wait */
 static void put_polled(char c)
 {
+	if (tx_stalled) {
+		if (!(inb(LSR) & LSR_TX_EMPTY)) return;   /* still stalled: this byte is lost */
+		tx_stalled = 0;
+	}
 	for (int i = 0; !(inb(LSR) & LSR_TX_EMPTY); i++) {
-		if (i == TX_WAIT_POLLS) {   /* stuck transmitter: never block the console */
-			uart_absent = 1;
+		if (i == TX_WAIT_POLLS) {
+			tx_stalled = 1;
 			return;
 		}
 	}
