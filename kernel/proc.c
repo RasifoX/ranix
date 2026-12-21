@@ -1419,6 +1419,14 @@ int oom_victim_pending(void)
 	return r;
 }
 
+/* What the OOM killer weighs, as Linux's oom_badness: the space's resident
+ * size (its pages, swap entries and page tables), shifted by oom_score_adj in
+ * thousandths of all memory. */
+long oom_badness(process_t *p)
+{
+	return p->vm->rss + (long)p->oom_score_adj * (long)(buddy_total_pages() * 4096UL / 1000);
+}
+
 process_t *oom_select_victim(long *charged)
 {
 	uint64_t bit = SIG_BIT(SIGKILL);
@@ -1431,8 +1439,7 @@ process_t *oom_select_victim(long *charged)
 		if (p->state == PROC_DEAD || p->state == PROC_ZOMBIE) continue;
 		if (p->sig_pending & bit) continue;   /* already condemned, will free soon */
 		if (p->oom_score_adj <= -1000) continue;   /* asked never to be chosen */
-		/* the adjustment shifts the score by its thousandths of all memory, as on Linux */
-		long mem = p->vm->rss + (long)p->oom_score_adj * (long)(buddy_total_pages() * 4096UL / 1000);
+		long mem = oom_badness(p);
 		if (mem > best_mem) { best_mem = mem; best = p; }
 	}
 	if (best) { best->refcount++; *charged = best_mem; }
@@ -1443,16 +1450,26 @@ process_t *oom_select_victim(long *charged)
 /* SIGKILL a chosen OOM victim, lock-free (set the bit, inline-wake if asleep)
  * exactly as cgroup_oom_kill — no cross-CPU IPI / task_signal that could
  * deadlock against a held mm lock on the faulting path. */
+/* Every task of the victim's address space goes, as Linux's __oom_kill_process
+ * kills each process sharing the mm: the memory comes back only when the last
+ * of them is gone, and a thread left running kept it while the killer, seeing
+ * the first one dead, went on to the next largest. */
 void oom_kill_victim(process_t *v)
 {
 	if (!v) return;
 	uint64_t f = spin_lock_irq(&sched_lock);
-	v->sig_pending |= SIG_BIT(SIGKILL);
-	v->oom_victim = 1;
-	if (v->state == PROC_SLEEPING) {
-		v->state = PROC_READY;
-		if (!v->on_cpu) runqueue_add(v);
-		arch_get_cpu_ctx()->need_resched = 1;
+	vm_space_t *vm = v->vm;
+	for (int i = 0; i < proc_cnt; i++) {
+		process_t *t = proctab[i];
+		if (!t || t->magic != PROC_MAGIC || (t != v && (!vm || t->vm != vm))) continue;
+		if (t->state == PROC_DEAD || t->state == PROC_ZOMBIE) continue;
+		t->sig_pending |= SIG_BIT(SIGKILL);
+		t->oom_victim = 1;
+		if (t->state == PROC_SLEEPING) {
+			t->state = PROC_READY;
+			if (!t->on_cpu) runqueue_add(t);
+			arch_get_cpu_ctx()->need_resched = 1;
+		}
 	}
 	spin_unlock_irq(&sched_lock, f);
 }

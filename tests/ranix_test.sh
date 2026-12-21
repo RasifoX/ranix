@@ -841,6 +841,7 @@ check "c-mmapchurn"  "OK"  "$(timeout 20 /bin/test_mmapchurn 2>/dev/null | tail 
 check "c-faultrace"  "OK"  "$(timeout 120 /bin/test_faultrace 2>/dev/null | tail -1)"
 check "c-iouring"    "OK"  "$(timeout 8 /bin/test_iouring 2>/dev/null)"
 check "c-oom"        "OK"  "$(timeout 90 /bin/test_oom 2>/dev/null)"
+check "c-oomvictim"  "OK"  "$(timeout 240 /bin/test_oomvictim 2>&1 | tail -1)"
 check "c-hugepage"   "OK"  "$(timeout 8 /bin/test_hugepage 2>/dev/null)"
 check "c-hugepage1g" "OK"  "$(timeout 20 /bin/test_hugepage1g 2>/dev/null)"
 check "c-thp"        "OK"  "$(timeout 15 /bin/test_thp 2>/dev/null)"

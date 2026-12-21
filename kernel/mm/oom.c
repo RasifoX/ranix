@@ -31,7 +31,16 @@ int oom_kill_alloc_ex(int can_sleep)
 		if (pend == 2) return OOM_KILLED_SELF;   /* this one dies on its way out */
 		if (pend == 1) {                         /* wait for the last kill to land */
 			if (can_sleep) {
-				task_sleep_until(kernel_ticks + TIMER_HZ / 50);
+				/* until its memory is back, as Linux's out_of_memory keeps the
+				 * allocator retrying while a victim exits: a fixed 20 ms let the
+				 * caller's few retries run out while a large victim was still
+				 * freeing, and the next call took a bystander. Bounded, and a
+				 * kill of the caller itself ends the wait. */
+				uint64_t t0 = kernel_ticks;
+				do {
+					task_sleep_until(kernel_ticks + TIMER_HZ / 50);
+					if (cur && fatal_signal_pending(cur)) return OOM_KILLED_SELF;
+				} while (oom_victim_pending() == 1 && kernel_ticks - t0 < 30 * TIMER_HZ);
 			} else {                             /* under a spinlock: spin, briefly */
 				/* bounded by count too: with interrupts off on the tick CPU
 				 * kernel_ticks would not move */
