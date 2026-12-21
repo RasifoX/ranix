@@ -117,6 +117,13 @@ static void parse_ip_cmdline(netdev_t *dev)
 #define VIRTIO_STATUS_OK      0x04
 #define VIRTIO_STATUS_FAILED  0x80
 
+/* Receive offloads declined: GUEST_CSUM (1) and the large-receive ones
+ * (GUEST_TSO4/TSO6/ECN/UFO, 7-10). Without them the device hands over whole
+ * frames with their checksums complete (virtio 1.x 5.1.6.4), which the stack
+ * checks itself (ip_l4_csum_ok); with them a frame could arrive with its
+ * checksum left to the driver or larger than a buffer. */
+#define VNET_F_GUEST_OFFLOADS ((1u << 1) | (1u << 7) | (1u << 8) | (1u << 9) | (1u << 10))
+
 /* ── vring ───────────────────────────────────────────────── */
 #define VNET_Q  64   /* buffers posted at most, power-of-two */
 
@@ -368,6 +375,7 @@ static void virtio_net_setup(volatile uint32_t *regs, uint32_t irq)
      * RX filter, so without CTRL_VQ the device must deliver every frame —
      * including IPv6 solicited-node multicast, which NDP depends on. */
     feat &= ~((1u << 17) | (1u << 18));   /* VIRTIO_NET_F_CTRL_VQ | CTRL_RX */
+    feat &= ~VNET_F_GUEST_OFFLOADS;
     vw(p, VNET_GUEST_SEL, 0);
     vw(p, VNET_GUEST_FEAT, feat);
     vw(p, VNET_GUEST_PG_SZ, 4096);
@@ -613,6 +621,7 @@ static void virtio_net_pci_one(int n, uint8_t bus, uint8_t devn, uint8_t fn)
     uint32_t feat = inl((uint16_t)(iobase + VIO_DEV_FEATURES));
     /* Don't accept MRG_RXBUF (bit 15) — keep header at 10 bytes */
     feat &= ~(1u << 15);   /* no MRG_RXBUF → 10-byte header */
+    feat &= ~VNET_F_GUEST_OFFLOADS;
     outl((uint16_t)(iobase + VIO_DRV_FEATURES), feat);
 
     vnet_pci_priv_t *p = &g_pci[n];

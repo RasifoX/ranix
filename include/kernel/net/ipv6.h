@@ -58,6 +58,10 @@ int  ipv6_tx_opt(netdev_t *dev, skb_t *skb, const in6_addr_t *dst, uint8_t next_
 /* one's-complement sum over the IPv6 pseudo-header + upper-layer segment */
 uint16_t ipv6_pseudo_cksum(const in6_addr_t *src, const in6_addr_t *dst,
                            uint8_t next_hdr, const void *seg, uint16_t seg_len);
+/* the upper-layer checksum of a received segment (ICMPv6, UDP, TCP), all
+ * three mandatory over IPv6 (a UDP 0 is refused, as Linux's udp6 without
+ * zero-checksum tunnels): 1 when it adds up */
+int ipv6_l4_csum_ok(const ipv6_hdr_t *ip6, uint8_t nh, const uint8_t *seg, uint32_t len);
 
 /* derive the EUI-64 link-local address (fe80::...) from a MAC */
 void ipv6_linklocal_from_mac(const uint8_t mac[6], in6_addr_t *out);

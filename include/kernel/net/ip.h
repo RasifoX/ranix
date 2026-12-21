@@ -27,6 +27,14 @@ typedef struct {
 void ip_rx(netdev_t *dev, skb_t *skb);
 /* Prepend IP header and send. skb->data/len = payload on entry. */
 int  ip_tx(netdev_t *dev, skb_t *skb, uint32_t dst, uint8_t proto);
+/* Checksums of a datagram as it came off the wire, checked before anything
+ * reads it, as Linux's ip_rcv_core and its transports do: the IPv4 header's,
+ * and the transport's (TCP and UDP over the pseudo-header, UDP's 0 meaning
+ * none over IPv4; ICMP over the message). 1 when they add up, 0 also for a
+ * UDP length that does not fit. What came back from this machine is not
+ * asked (Linux's loopback is CHECKSUM_UNNECESSARY). */
+int  ip_hdr_csum_ok(const ip_hdr_t *iph);
+int  ip_l4_csum_ok(const ip_hdr_t *iph, const uint8_t *seg, uint32_t len);
 
 /* routing (net.ipv4.ip_forward): a packet not for this machine, its IP header
  * at skb->data; and ICMP errors about a packet, to its source */

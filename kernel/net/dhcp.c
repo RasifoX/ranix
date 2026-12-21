@@ -104,6 +104,9 @@ static int dhcp_parse(skb_t *skb, uint32_t xid, uint32_t *yiaddr,
 	int end = (int)sizeof(eth_hdr_t) + ntohs(iph->tot_len);
 	if (end > (int)skb->len) return 0;
 	if (ihl < 20 || (int)sizeof(eth_hdr_t) + ihl + (int)sizeof(udp_hdr_t) + 240 > end) return 0;
+	/* its checksums, as every datagram the stack takes (ip_rx) */
+	if (!ip_hdr_csum_ok(iph) || !ip_l4_csum_ok(iph, (uint8_t *)iph + ihl, (uint32_t)(end - (int)sizeof(eth_hdr_t) - ihl)))
+		return 0;
 	udp_hdr_t *uh = (udp_hdr_t *)((uint8_t *)iph + ihl);
 	if (ntohs(uh->dst_port) != 68 || ntohs(uh->src_port) != 67) return 0;
 	dhcp_pkt_t *p = (dhcp_pkt_t *)(uh + 1);

@@ -345,9 +345,24 @@ static int ipv6_for_us(netdev_t *dev, const in6_addr_t *dst)
            in6_is_mcast(dst);
 }
 
-/* hand an upper-layer payload (skb->data = transport header) to its protocol */
+int ipv6_l4_csum_ok(const ipv6_hdr_t *ip6, uint8_t nh, const uint8_t *seg, uint32_t len)
+{
+    if (nh != IP6_NH_ICMPV6 && nh != IP6_NH_UDP && nh != IP6_NH_TCP) return 1;
+    if (len > 0xFFFF) return 0;
+    if (nh == IP6_NH_UDP) {
+        if (len < 8) return 0;
+        uint32_t ulen = (uint32_t)seg[4] << 8 | seg[5];
+        if (ulen < 8 || ulen > len || (!seg[6] && !seg[7])) return 0;
+        len = ulen;
+    }
+    return ipv6_pseudo_cksum(&ip6->src, &ip6->dst, nh, seg, (uint16_t)len) == 0;
+}
+
+/* hand an upper-layer payload (skb->data = transport header) to its protocol;
+ * its checksum first, unless it came back from this machine */
 static void ipv6_deliver(netdev_t *dev, ipv6_hdr_t *ip6, uint8_t nh, skb_t *skb)
 {
+    if (!skb->looped && !ipv6_l4_csum_ok(ip6, nh, skb->data, skb->len)) { skb_free(skb); return; }
     if (nf_in_v6(dev, skb->looped, &ip6->src, &ip6->dst, nh, skb->data, skb->len) == NF_DROP)
     { skb_free(skb); return; }
     switch (nh) {

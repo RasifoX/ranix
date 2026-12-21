@@ -124,11 +124,35 @@ static ip_reasm_t *reasm_find(uint32_t src, uint32_t dst, uint16_t id, uint8_t p
     return r;
 }
 
+int ip_hdr_csum_ok(const ip_hdr_t *iph)
+{
+    return inet_cksum(iph, (iph->ver_ihl & 0x0f) * 4u) == 0;
+}
+
+int ip_l4_csum_ok(const ip_hdr_t *iph, const uint8_t *seg, uint32_t len)
+{
+    if (iph->proto == IP_PROTO_ICMP) return inet_cksum(seg, len) == 0;
+    if (iph->proto != IP_PROTO_TCP && iph->proto != IP_PROTO_UDP) return 1;
+    if (iph->proto == IP_PROTO_UDP) {
+        if (len < 8) return 0;
+        uint32_t ulen = (uint32_t)seg[4] << 8 | seg[5];
+        if (ulen < 8 || ulen > len) return 0;
+        if (!seg[6] && !seg[7]) return 1;        /* no checksum, allowed over IPv4 */
+        len = ulen;
+    }
+    uint8_t ph[12];
+    memcpy(ph, &iph->src, 4);
+    memcpy(ph + 4, &iph->dst, 4);
+    ph[8] = 0; ph[9] = iph->proto; ph[10] = (uint8_t)(len >> 8); ph[11] = (uint8_t)len;
+    return inet_csum_fold(inet_csum_add(inet_csum_add(0, ph, sizeof ph), seg, len)) == 0;
+}
+
 /* Deliver a fully reassembled datagram to the transport layer. payload points
  * at the transport header, len is the reassembled payload length. */
 static void ip_deliver(netdev_t *dev, ip_hdr_t *iph, const uint8_t *payload, uint32_t len,
                        int looped)
 {
+    if (!looped && !ip_l4_csum_ok(iph, payload, len)) return;
     if (nf_in_v4(dev, looped, ntohl(iph->src), ntohl(iph->dst), iph->proto, payload, len) == NF_DROP)
         return;
     skb_t *skb = skb_alloc_big(len);
@@ -178,6 +202,7 @@ void ip_rx(netdev_t *dev, skb_t *skb)
 
     uint8_t ihl = (iph->ver_ihl & 0x0f) * 4;
     if (ihl < 20 || skb->len < ihl) { skb_free(skb); return; }
+    if (!skb->looped && !ip_hdr_csum_ok(iph)) { skb_free(skb); return; }
     /* Ethernet pads a frame to 60 bytes: a bare 40-byte ACK arrives with 6 zero
      * bytes after it, which are not data. Untrimmed they were taken as the
      * first 6 bytes of the stream (servers that send no TCP timestamps, e.g.
@@ -225,6 +250,7 @@ void ip_rx(netdev_t *dev, skb_t *skb)
 
     ip_hdr_t iph_copy = *iph;    /* save before pull */
     skb_pull(skb, ihl);
+    if (!skb->looped && !ip_l4_csum_ok(&iph_copy, skb->data, skb->len)) { skb_free(skb); return; }
 
     if (nf_in_v4(dev, skb->looped, ntohl(iph_copy.src), ntohl(iph_copy.dst), iph_copy.proto,
                  skb->data, skb->len) == NF_DROP)
