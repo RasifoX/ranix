@@ -696,7 +696,7 @@ void cond_resched(void);
 void sched_bsp_wake(void);                       /* from the BSP's idle loop */
 
 /* proc.c */
-int  oom_victim_pending(void);
+int  oom_victim_pending(void *cg);   /* cg NULL: any task; else one in that subtree */
 long oom_badness(process_t *p);   /* the OOM killer's weight of a task (Linux oom_badness) */
 void vfork_release(process_t *p);
 /* wait4/waitid options (Linux values; WSTOPPED is WUNTRACED) */

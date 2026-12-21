@@ -1404,7 +1404,16 @@ int proc_thread_count(pid_t tgid)
 /* An OOM victim still dying: its memory is on the way back, killing more before it
  * lands only takes bystanders (sshd, the shell) with it. 1 if one exists, 2 if the
  * caller itself is it. */
-int oom_victim_pending(void)
+/* In a cgroup's OOM: a task whose memory is charged there. Charges follow the
+ * space (vm->mem_cg, the cgroup its pages went to), as Linux's memcg follows
+ * the mm's owner; a space not charged yet goes by the task's cgroup. The walk
+ * up needs no cg_lock: each cgroup holds its parent. */
+static int oom_in_scope(process_t *p, void *cg)
+{
+	return cgroup_within(p->vm->mem_cg ? p->vm->mem_cg : p->cgroup, cg);
+}
+
+int oom_victim_pending(void *cg)
 {
 	int r = 0;
 	process_t *me = task_current();
@@ -1412,8 +1421,12 @@ int oom_victim_pending(void)
 	for (int i = 2; i < proc_cnt && r != 2; i++) {
 		process_t *p = proctab[i];
 		if (!p || p->magic != PROC_MAGIC || !p->oom_victim) continue;
-		if (p->state == PROC_DEAD || p->state == PROC_ZOMBIE || !p->vm) continue;
-		r = (me && p->vm == me->vm) ? 2 : 1;
+		/* a victim is pending until its memory is back: exit_release clears
+		 * oom_victim after vm_destroy, not when it lets go of p->vm (a large
+		 * space takes a while to free, and the next kill took a bystander) */
+		if (p->state == PROC_DEAD || p->state == PROC_ZOMBIE) continue;
+		if (cg && p->vm && !oom_in_scope(p, cg)) continue;
+		r = (me && p->vm && p->vm == me->vm) ? 2 : 1;
 	}
 	spin_unlock_irq(&sched_lock, f);
 	return r;
@@ -1427,7 +1440,7 @@ long oom_badness(process_t *p)
 	return p->vm->rss + (long)p->oom_score_adj * (long)(buddy_total_pages() * 4096UL / 1000);
 }
 
-process_t *oom_select_victim(long *charged)
+process_t *oom_select_victim(void *cg, long *charged)
 {
 	uint64_t bit = SIG_BIT(SIGKILL);
 	uint64_t f = spin_lock_irq(&sched_lock);
@@ -1439,6 +1452,7 @@ process_t *oom_select_victim(long *charged)
 		if (p->state == PROC_DEAD || p->state == PROC_ZOMBIE) continue;
 		if (p->sig_pending & bit) continue;   /* already condemned, will free soon */
 		if (p->oom_score_adj <= -1000) continue;   /* asked never to be chosen */
+		if (cg && !oom_in_scope(p, cg)) continue;   /* outside the scope */
 		long mem = oom_badness(p);
 		if (mem > best_mem) { best_mem = mem; best = p; }
 	}
@@ -1682,6 +1696,7 @@ static void exit_release(process_t *p)
 		vm_activate();
 		vm_destroy(dying_vm);
 	}
+	__atomic_store_n(&p->oom_victim, 0, __ATOMIC_RELEASE);   /* its memory is back (oom_victim_pending) */
 }
 
 /* Under sched_lock: wake the tracer, then the parent with SIGCHLD. */

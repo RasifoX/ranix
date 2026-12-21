@@ -634,6 +634,43 @@ void pagefault_disable(void) { process_t *p = task_current(); if (p) p->pagefaul
 void pagefault_enable(void)  { process_t *p = task_current(); if (p && p->pagefault_off) p->pagefault_off--; }
 int  pagefault_disabled(void) { process_t *p = task_current(); return p && p->pagefault_off; }
 
+/* Memory is out and a fault may sleep: as Linux's pagefault_out_of_memory, the
+ * OOM killer runs with no lock held, where it can wait for the memory of a
+ * victim already on its way out (a large one takes a while to give it back),
+ * and the fault is tried again. Under fault_lock it could only spin a few ms
+ * per try: a bystander's fault ran out of tries while the victim was still
+ * freeing and the bystander died of SIGSEGV (the test suite's shell, 12-21).
+ * Ends when the page comes, when this task is the one killed, or when there
+ * is no victim left to take. */
+static int fault_oom_retry(process_t *p, uint64_t vaddr, int is_write)
+{
+	int ret = FAULT_NOMEM;
+	for (int i = 0; ret == FAULT_NOMEM && i < OOM_RETRIES; i++) {
+		if (fatal_signal_pending(p) || oom_kill_alloc_ex(1) != OOM_KILLED_OTHER) break;
+		ret = fault_resolve(p, vaddr, is_write, 0, 1);
+	}
+	return ret == FAULT_NOMEM ? -1 : ret;
+}
+
+/* A cgroup at memory.max that could not make room: Linux's memcg OOM. The
+ * largest task in the cgroup whose limit refused goes (it was always this one,
+ * and a small task's fault killed it next to a large sibling), and the fault is
+ * tried again once that memory is back. With memory.oom.group set the whole
+ * cgroup goes instead. No lock held. */
+static int fault_memcg_oom(process_t *p, uint64_t vaddr, int is_write, void *over)
+{
+	if (cgroup_oom_group_kill(p->cgroup, over)) {
+		cgroup_mem_event(p->cgroup, CG_MEV_OOM_KILL);
+		return FAULT_MEMCG;
+	}
+	int ret = FAULT_MEMCG;
+	for (int i = 0; ret == FAULT_MEMCG && i < OOM_RETRIES; i++) {
+		if (fatal_signal_pending(p) || oom_kill_in(over, 1) != OOM_KILLED_OTHER) break;
+		ret = fault_resolve(p, vaddr, is_write, 0, 1);
+	}
+	return ret == FAULT_NOMEM ? fault_oom_retry(p, vaddr, is_write) : ret;
+}
+
 int vm_handle_fault(uint64_t vaddr, int is_write)
 {
 	return vm_handle_fault_irq(vaddr, is_write, 0);
@@ -665,7 +702,8 @@ int vm_handle_fault_irq(uint64_t vaddr, int is_write, int irqs_on)
 	uint64_t maj = p->maj_flt;   /* a swap read in fault_swapped counts major */
 	for (int pass = 0; ; pass++) {
 		int last = !may_sleep || !swap_active() || pass >= RECLAIM_PASSES;
-		ret = fault_resolve(p, vaddr, is_write, last, may_sleep);
+		/* a fault that may sleep runs the OOM killer below, with the lock dropped */
+		ret = fault_resolve(p, vaddr, is_write, last && !may_sleep, may_sleep);
 		if (last || (ret != FAULT_NOMEM && ret != FAULT_MEMCG)) break;
 		unsigned psi = psi_enter(PSI_MEM);   /* a fault that waits for reclaim */
 		if (ret == FAULT_MEMCG) {
@@ -676,6 +714,7 @@ int vm_handle_fault_irq(uint64_t vaddr, int is_write, int irqs_on)
 		}
 		psi_leave(psi);
 	}
+	if (ret == FAULT_NOMEM) ret = fault_oom_retry(p, vaddr, is_write);
 	/* without swap the cgroup's page cache is what can make room: its clean
 	 * blocks, then its dirty ones once the flusher has written them */
 	for (int pass = 0; ret == FAULT_MEMCG && may_sleep && !swap_active() && pass < CACHE_WAIT_PASSES; pass++) {
@@ -688,11 +727,10 @@ int vm_handle_fault_irq(uint64_t vaddr, int is_write, int irqs_on)
 		 * The group kill walks the task list: only with no lock held. */
 		void *over = may_sleep ? cgroup_mem_over(p->vm, p->cgroup, PAGE_SIZE) : NULL;
 		if (over) {
-			cgroup_mem_event(over, CG_MEV_OOM);           /* memory.events: this task goes */
-			cgroup_mem_event(p->cgroup, CG_MEV_OOM_KILL);
-			cgroup_oom_group_kill(p->cgroup, over);
+			cgroup_mem_event(over, CG_MEV_OOM);           /* memory.events */
+			ret = fault_memcg_oom(p, vaddr, is_write, over);
 		}
-		ret = -1;
+		if (ret == FAULT_MEMCG) ret = -1;
 	}
 	/* memory.high: a cgroup above it gives pages back, and the task waits,
 	 * before it goes on, as Linux's mem_cgroup_handle_over_high */

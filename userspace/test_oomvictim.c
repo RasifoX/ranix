@@ -11,7 +11,11 @@
  * then checks that the hog was killed by SIGKILL and the bystander, the test
  * itself and init are still there. Last, a task holding 60% of memory (two
  * threads) is the one killed when another allocates 60% more, and the
- * allocator finishes. Run as root (mlock without a limit). */
+ * allocator finishes. Run as root (mlock without a limit).
+ * The test bounds itself: it runs in a cgroup of its own with memory.max at
+ * a quarter of memory (512 MiB at most), so the OOM is the cgroup's (Linux's
+ * memcg OOM, the largest task in it goes) and the rest of the machine, a
+ * test suite's shell included, never runs short. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -20,7 +24,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
 #include <sys/resource.h>
 #include <sys/sysinfo.h>
 #include <sys/wait.h>
@@ -52,6 +59,47 @@ static unsigned long ram_bytes(void)
 		}
 	}
 	return ram;
+}
+
+#define CGM "/tmp/oomvictim-cg"
+static char cg_dir[96];
+
+static int put(const char *path, const char *v)
+{
+	int fd = open(path, O_WRONLY);
+	int r = fd < 0 ? -1 : (int)write(fd, v, strlen(v));
+	if (fd >= 0) close(fd);
+	return r < 0 ? -1 : 0;
+}
+
+/* a cgroup of our own with memory.max at lim; 0 on success */
+static int bound(unsigned long lim)
+{
+	char b[160];
+	mkdir(CGM, 0755);
+	if (mount("none", CGM, "cgroup2", 0, NULL) && errno != EBUSY) return -1;
+	put(CGM "/cgroup.subtree_control", "+memory");
+	snprintf(cg_dir, sizeof cg_dir, CGM "/oomvictim.%d", (int)getpid());
+	if (mkdir(cg_dir, 0755)) return -1;
+	snprintf(b, sizeof b, "%s/memory.max", cg_dir);
+	char v[32];
+	snprintf(v, sizeof v, "%lu", lim);
+	if (put(b, v)) return -1;
+	snprintf(b, sizeof b, "%s/memory.swap.max", cg_dir);
+	put(b, "0");   /* with swap the hog would page out instead (a Linux host with swap) */
+	snprintf(b, sizeof b, "%s/cgroup.procs", cg_dir);
+	snprintf(v, sizeof v, "%d", (int)getpid());
+	return put(b, v);
+}
+
+static void unbound(void)
+{
+	char v[32];
+	snprintf(v, sizeof v, "%d", (int)getpid());
+	put(CGM "/cgroup.procs", v);
+	rmdir(cg_dir);
+	umount(CGM);
+	rmdir(CGM);
 }
 
 static void hog(int how, unsigned long ram)
@@ -140,6 +188,9 @@ int main(void)
 	unsigned long ram = ram_bytes();
 	if (!ram) { puts("FAIL sysinfo"); return 1; }
 	if (geteuid() != 0) { puts("SKIP not root\nOK"); return 0; }
+	unsigned long lim = ram / 4 < (512UL << 20) ? ram / 4 : (512UL << 20);
+	if (bound(lim)) { printf("FAIL a memory cgroup of its own: %s\n", strerror(errno)); unbound(); return 1; }
+	ram = lim;
 	round_(0, "mlock", ram);
 	round_(1, "private writes", ram);
 	pid_t by = fork();
@@ -148,6 +199,7 @@ int main(void)
 	if (kill(by, 0) != 0) { puts("FAIL holder: the bystander was killed"); fails++; }
 	kill(by, SIGKILL);
 	waitpid(by, NULL, 0);
+	unbound();
 	if (fails) { puts("FAIL"); return 1; }
 	puts("OK");
 	return 0;

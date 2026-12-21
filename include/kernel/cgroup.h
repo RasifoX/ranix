@@ -59,6 +59,7 @@ void cgroup_mem_event(void *cg, int ev);
 void cgroup_vm_low_event(vm_space_t *vm);   /* reclaim took from vm in spite of memory.low */
 int  cgroup_swap_room(vm_space_t *vm, long n);            /* 0: memory.swap.max keeps n more bytes in */
 int  cgroup_vm_protected(vm_space_t *vm, int low);        /* memory.min (low: or memory.low) keeps vm's pages */
+int  cgroup_within(const void *task_cg, const void *cg);   /* task_cg is cg or below it */
 int  cgroup_oom_group_kill(void *task_cg, void *over_cg); /* memory.oom.group: 1 if a whole cgroup was killed */
 void *cgroup_session_create(const char *name, long mem_max, long pids_max, long avail, long reserve);
 void cgroup_put(void *cg);

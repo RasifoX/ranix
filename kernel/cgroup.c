@@ -1047,6 +1047,8 @@ static int cg_within(const void *task_cg, const void *cg)
 	return 0;
 }
 
+int cgroup_within(const void *task_cg, const void *cg) { return cg_within(task_cg, cg); }
+
 /* The controllers, as cgroup v2 names them. A cgroup offers its children those
  * its cgroup.subtree_control enables, and has itself those its parent enables
  * (cgroup.controllers; the root has all). Ranix keeps every controller file in

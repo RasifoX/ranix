@@ -10,6 +10,7 @@
  * this is the policy and the callers' single entry point. */
 
 #include <kernel/mm/oom.h>
+#include <kernel/cgroup.h>
 #include <kernel/proc.h>
 #include <kernel/kprintf.h>
 #include <kernel/vfs.h>
@@ -24,10 +25,15 @@ int oom_kill_alloc_ex(int can_sleep)
 	if (ext2_shrink(1024)) return OOM_KILLED_OTHER;   /* clean cached blocks go first */
 #endif
 	if (vfs_dcache_shrink(4096)) return OOM_KILLED_OTHER;   /* then cached dentries, before a task */
+	return oom_kill_in(NULL, can_sleep);
+}
+
+int oom_kill_in(void *cg, int can_sleep)
+{
 	process_t *cur = task_current();
 	long charged = 0;
 	{
-		int pend = oom_victim_pending();
+		int pend = oom_victim_pending(cg);
 		if (pend == 2) return OOM_KILLED_SELF;   /* this one dies on its way out */
 		if (pend == 1) {                         /* wait for the last kill to land */
 			if (can_sleep) {
@@ -40,7 +46,7 @@ int oom_kill_alloc_ex(int can_sleep)
 				do {
 					task_sleep_until(kernel_ticks + TIMER_HZ / 50);
 					if (cur && fatal_signal_pending(cur)) return OOM_KILLED_SELF;
-				} while (oom_victim_pending() == 1 && kernel_ticks - t0 < 30 * TIMER_HZ);
+				} while (oom_victim_pending(cg) == 1 && kernel_ticks - t0 < 30 * TIMER_HZ);
 			} else {                             /* under a spinlock: spin, briefly */
 				/* bounded by count too: with interrupts off on the tick CPU
 				 * kernel_ticks would not move */
@@ -51,7 +57,7 @@ int oom_kill_alloc_ex(int can_sleep)
 			return OOM_KILLED_OTHER;
 		}
 	}
-	process_t *v = oom_select_victim(&charged);
+	process_t *v = oom_select_victim(cg, &charged);
 	if (!v) {
 		kprintf(KERN_ERR "oom: no killable victim, allocation will fail\n");
 		return OOM_NONE;
@@ -62,6 +68,7 @@ int oom_kill_alloc_ex(int can_sleep)
 	        (unsigned)v->pid, v->name, charged >> 10,
 	        self ? " [self]" : "");
 	oom_kill_victim(v);
+	if (cg) cgroup_mem_event(v->cgroup, CG_MEV_OOM_KILL);   /* memory.events of the victim's cgroup */
 	proc_put(v);
 	return self ? OOM_KILLED_SELF : OOM_KILLED_OTHER;
 }

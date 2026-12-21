@@ -16,9 +16,13 @@ struct process;
  * times before failing the op. */
 int oom_kill_alloc_ex(int can_sleep);
 #define oom_kill_alloc() oom_kill_alloc_ex(0)
+/* The same killer over a scope: cg NULL is all of memory, else the tasks of a
+ * cgroup subtree whose memory.max refused a charge (Linux's memcg OOM: the
+ * largest task in it goes, not the one that asked). */
+int oom_kill_in(void *cg, int can_sleep);
 
 /* selection + kill, implemented in kernel/proc.c (proctab/sched_lock in scope) */
-struct process *oom_select_victim(long *charged);
+struct process *oom_select_victim(void *cg, long *charged);
 void            oom_kill_victim(struct process *v);
 
 #endif
