@@ -236,6 +236,11 @@ static int suppress_ts = 0;   /* panic banner: no [   S.UUUUUU] prefix */
 #define RL_LAST 80
 static int  cap_slot = -1, cap_len;
 static char *cap_buf;
+/* A line is its first kprintf and the KERN_CONT pieces after it up to '\n':
+ * the rate limiter decides for the whole line, so the pieces of a dropped one
+ * are dropped too (they printed as stray lines of their own) and the pieces of
+ * a kept one go into the summary's text with it. */
+static int  line_dropped;
 
 static void _putc(char c)
 {
@@ -384,10 +389,14 @@ void kprintf(const char *fmt, ...)
     va_start(args, fmt);
 
     int slot = -1;
-    if (locked && !cont && kernel_ticks && rl_drop(fmt, &slot)) {
+    if (!cont) {
+        cap_slot = -1;   /* before rl_drop: a summary it prints is no one's text */
+        line_dropped = locked && kernel_ticks && rl_drop(fmt, &slot);
+    }
+    if (line_dropped) {
         va_end(args);
         con_line_flush();
-        spin_unlock_irq(&kprintf_lock, flags);
+        if (locked) spin_unlock_irq(&kprintf_lock, flags);
         return;
     }
     if (slot >= 0) { cap_slot = slot; cap_len = 0; cap_buf = rl[slot].last; }
@@ -458,7 +467,10 @@ void kprintf(const char *fmt, ...)
     }
 
     va_end(args);
-    if (cap_slot >= 0) { cap_buf[cap_len] = '\0'; cap_slot = -1; }
+    if (cap_slot >= 0) {   /* the line goes on in KERN_CONT pieces: keep taking it */
+        cap_buf[cap_len] = '\0';
+        if (at_line_start) cap_slot = -1;
+    }
     con_line_flush();
     pstore_commit();
     if (locked) spin_unlock_irq(&kprintf_lock, flags);
