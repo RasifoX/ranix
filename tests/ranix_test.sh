@@ -393,6 +393,7 @@ check "c-fbscroll"   "OK"   "$(timeout 20 /bin/test_fbscroll 2>/dev/null | tail 
 check "c-fdpath"     "OK"   "$(timeout 10 /bin/test_fdpath 2>&1)"
 check "c-futexrt"    "OK"   "$(timeout 10 /bin/test_futexrt 2>&1)"
 check "c-sigucontext" "OK"   "$(timeout 10 /bin/test_sigucontext 2>&1)"
+check "c-sigframezero" "OK"  "$(timeout 20 /bin/test_sigframezero 2>&1 | tail -1)"
 check "c-fchdirlong"  "OK"   "$(timeout 10 /bin/test_fchdirlong 2>&1)"
 check "c-fchdirperm"  "OK"   "$(timeout 10 /bin/test_fchdirperm 2>&1)"
 check "c-semops"      "OK"   "$(timeout 30 /bin/test_semops 2>&1 | grep -v '^ns-arrays' | tail -3)"

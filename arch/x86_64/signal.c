@@ -85,6 +85,7 @@ void arch_sig_setup_frame(arch_context_t *tf, process_t *p, int sig, void (*hand
 	/* Staged in the kernel: a frame on a read-only stack passes the mapped check
 	 * above and would fault on a raw store. */
 	uint8_t kframe[1496] __attribute__((aligned(16)));
+	memset(kframe, 0, sizeof kframe);   /* parts left unset (siginfo without SA_SIGINFO, pads) go out as zeros */
 	uint64_t uframe = usp;
 	usp = (uint64_t)kframe;
 	*(uint64_t *)(usp +   0) = sa->sa_restorer ? (uint64_t)sa->sa_restorer : tf->rip;
