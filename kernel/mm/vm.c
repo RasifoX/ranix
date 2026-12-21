@@ -630,6 +630,10 @@ void vm_unmap_range(vm_space_t *vs, uint64_t lo, uint64_t hi)
 	}
 }
 
+void pagefault_disable(void) { process_t *p = task_current(); if (p) p->pagefault_off++; }
+void pagefault_enable(void)  { process_t *p = task_current(); if (p && p->pagefault_off) p->pagefault_off--; }
+int  pagefault_disabled(void) { process_t *p = task_current(); return p && p->pagefault_off; }
+
 int vm_handle_fault(uint64_t vaddr, int is_write)
 {
 	return vm_handle_fault_irq(vaddr, is_write, 0);
@@ -651,6 +655,7 @@ int vm_handle_fault_irq(uint64_t vaddr, int is_write, int irqs_on)
 		if (!fault_quiet) kprintf(KERN_ERR "mm: fault with no vm pid=%d\n", p ? (int)p->pid : -1);
 		return -1;
 	}
+	if (p->pagefault_off) return -1;   /* pagefault_disable: the copy's fixup answers EFAULT */
 
 	/* Reclaim may sleep: not for a fault the kernel took under a spinlock. */
 	int may_sleep = irqs_on && spin_held_count() == 0;

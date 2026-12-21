@@ -70,7 +70,7 @@ void exc_dispatch(arch_context_t *ctx)
 			{	/* the kernel touched user memory with a spinlock held: the fault
 				 * may sleep or shoot TLBs, which that lock forbids. Name the place. */
 				static int told;
-				if (!(ctx->cs & 3) && spin_held_count() > 0 && told < 5) {
+				if (!(ctx->cs & 3) && spin_held_count() > 0 && !pagefault_disabled() && told < 5) {
 					told++;
 					uint64_t off = 0;
 					const char *sym = ksym_lookup(ctx->rip, &off);

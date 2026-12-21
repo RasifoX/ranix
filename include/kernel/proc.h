@@ -219,6 +219,7 @@ typedef struct process {
 	uint8_t         kthread;          /* a kernel thread, never exec'd: PF_KTHREAD in /proc/PID/stat */
 	uint8_t         sys_intr;             /* the syscall just ending returned EINTR, restartable (2: restarts whatever SA_RESTART says) */
 	uint8_t         sys_nointr;           /* its EINTR restarts under any handler (Linux ERESTARTNOINTR) */
+	uint8_t         pagefault_off;        /* user page faults not taken (pagefault_disable): a copy fails with EFAULT */
 	uint8_t         sys_eintr_final;      /* its EINTR is the answer, not a restart (syscall_eintr_final) */
 	uint64_t        sys_arg0;             /* its first argument, which aarch64's return overwrites */
 	int             fault_sig;            /* a synchronous fault's signal, until delivered */

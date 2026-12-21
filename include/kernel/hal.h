@@ -140,6 +140,14 @@ static inline void uaccess_end(void)   { arch_user_access_end(); }
 int  access_ok(const void *addr, size_t n);
 int  user_pages_mapped(const void *addr, size_t n);
 long copy_from_user(void *dst, const void *src, size_t n);
+/* As Linux's pagefault_disable/enable: between them a user page that is not
+ * there (or not writable for a store) is not faulted in; the copy fails as for
+ * a bad address. For code that holds a spinlock and must not sleep or
+ * allocate: it reads with faults off and, on failure, drops its lock, touches
+ * the page with faults on, and tries again. Nests. */
+void pagefault_disable(void);
+void pagefault_enable(void);
+int  pagefault_disabled(void);
 /* atomic compare-and-swap of a user word: 0 with the value found in *seen (the
  * store happened if that is old), -1 for a bad or unwritable address */
 int  user_cas32(uint32_t *uaddr, uint32_t old, uint32_t new, uint32_t *seen);

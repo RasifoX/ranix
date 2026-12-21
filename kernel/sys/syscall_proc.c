@@ -364,6 +364,35 @@ typedef struct futex_q {
 static futex_q_t  *futex_bucket[FUTEX_BUCKETS];
 static spinlock_t  futex_lock = SPINLOCK_INIT;
 
+/* futex_lock is a spinlock, IRQs off: nothing under it may sleep or allocate,
+ * so no user page fault may be taken there. It is held with faults off
+ * (pagefault_disable), as Linux reads a futex word under its bucket lock
+ * (get_futex_value_locked): a word whose page is not in fails with EFAULT, and
+ * the caller drops the lock, faults the page in with the lock dropped
+ * (futex_fault_in) and tries again. */
+static uint64_t futex_lock_take(void)
+{
+	uint64_t f = spin_lock_irq(&futex_lock);
+	pagefault_disable();
+	return f;
+}
+
+static void futex_lock_drop(uint64_t f)
+{
+	pagefault_enable();
+	spin_unlock_irq(&futex_lock, f);
+}
+
+/* The futex word at uaddr is read (and, for write, written in place) with
+ * faults allowed, so it is in for the next try under the lock. 0, or -EFAULT:
+ * not user memory a fault can supply. */
+static int futex_fault_in(uint32_t *uaddr, int write)
+{
+	uint32_t cur;
+	if (copy_from_user(&cur, uaddr, sizeof(cur)) != 0) return -EFAULT;
+	return write && user_cas32(uaddr, cur, cur, &cur) != 0 ? -EFAULT : 0;
+}
+
 static unsigned futex_hash(void *mm, uint32_t *uaddr)
 {
 	uintptr_t a = (uintptr_t)uaddr >> 2, m = (uintptr_t)mm >> 6;
@@ -518,21 +547,19 @@ static long futex_wait(process_t *self, void *mm, uint32_t *key, uint32_t *uaddr
 	if (err) return err;
 	if (task_has_actionable_signal()) return -EINTR;   /* the first sleep would not see it */
 	futex_q_t q = { .task = self, .uaddr = key, .mm = mm, .bitset = bitset };
-	/* Fault the word in before taking the lock: the fault path can sleep and
-	 * allocate, which it must not do under an IRQ-off spinlock. */
+	/* The word is read under the lock with faults off; one that is not in
+	 * (never touched, unmapped and mapped again by a sibling, out on swap) is
+	 * faulted in with the lock dropped, and read again, as Linux futex_wait_setup. */
 	uint32_t cur;
 	if ((uintptr_t)uaddr & 3) return -EINVAL;
 	uint64_t f;
-	for (int tries = 0; ; tries++) {
-		if (copy_from_user(&cur, uaddr, sizeof(cur)) != 0) return -EFAULT;
-		f = spin_lock_irq(&futex_lock);
+	for (;;) {
+		f = futex_lock_take();
 		if (copy_from_user(&cur, uaddr, sizeof(cur)) == 0) break;
-		spin_unlock_irq(&futex_lock, f);
-		/* reclaim sent the word out in between: under the lock it cannot come
-		 * back, so read it in again outside and retry (a real fault stays EFAULT) */
-		if (tries >= 3 || !swap_pte_at(self->vm, (uint64_t)uaddr)) return -EFAULT;
+		futex_lock_drop(f);
+		if (futex_fault_in(uaddr, 0)) return -EFAULT;
 	}
-	if (cur != val)                                    { spin_unlock_irq(&futex_lock, f); return -EAGAIN; }
+	if (cur != val)                                    { futex_lock_drop(f); return -EAGAIN; }
 	unsigned h = futex_hash(mm, key);
 	q.next = futex_bucket[h]; futex_bucket[h] = &q;
 	uint64_t fs = spin_lock_irq(&sched_lock);
@@ -545,12 +572,12 @@ static long futex_wait(process_t *self, void *mm, uint32_t *key, uint32_t *uaddr
 	             sched_note_wake_deadline(self->wake_deadline);
 	             if (end_ns > 0) sched_note_wake_ns((uint64_t)end_ns); }   /* the one-shot timer ends it */
 	spin_unlock_irq(&sched_lock, fs);
-	spin_unlock_irq(&futex_lock, f);
+	futex_lock_drop(f);
 
 	for (;;) {
 		arch_yield();
-		f = spin_lock_irq(&futex_lock);
-		if (q.woken) { self->wake_deadline = 0; self->wake_ns = 0; spin_unlock_irq(&futex_lock, f); return 0; }
+		f = futex_lock_take();
+		if (q.woken) { self->wake_deadline = 0; self->wake_ns = 0; futex_lock_drop(f); return 0; }
 		/* Only a signal that will actually be delivered interrupts the wait.
 		 * An ignored (SIG_IGN) or non-fatal-default pending signal must not —
 		 * a process that ignores SIGPIPE would otherwise get a spurious EINTR
@@ -564,7 +591,7 @@ static long futex_wait(process_t *self, void *mm, uint32_t *key, uint32_t *uaddr
 			self->wake_deadline = 0;
 			self->wake_ns = 0;
 			futex_unlink(&q);
-			spin_unlock_irq(&futex_lock, f);
+			futex_lock_drop(f);
 			return sig ? -4 : (tmo ? -110 : -11);
 		}
 		fs = spin_lock_irq(&sched_lock);
@@ -574,7 +601,7 @@ static long futex_wait(process_t *self, void *mm, uint32_t *key, uint32_t *uaddr
 		             sched_note_wake_deadline(self->wake_deadline);
 		             if (end_ns > 0) sched_note_wake_ns((uint64_t)end_ns); }
 		spin_unlock_irq(&sched_lock, fs);
-		spin_unlock_irq(&futex_lock, f);
+		futex_lock_drop(f);
 	}
 }
 
@@ -646,14 +673,18 @@ static long sys_futex_waitv(const struct futex_waitv_u *uw, unsigned nr, unsigne
 	long r = futex_waitv_in(self, uw, nr, w, q);
 	if (!r && task_has_actionable_signal()) r = -EINTR;
 	uint64_t f = 0;
-	if (!r) {
-		f = spin_lock_irq(&futex_lock);
-		for (unsigned i = 0; i < nr && !r; i++) {   /* every word still holds its value */
-			uint32_t cur;
-			if (copy_from_user(&cur, (void *)(uintptr_t)w[i].uaddr, sizeof cur) != 0) r = -EFAULT;
+	while (!r) {
+		f = futex_lock_take();
+		unsigned i;
+		uint32_t *miss = NULL;
+		for (i = 0; i < nr && !r && !miss; i++) {   /* every word still holds its value */
+			uint32_t cur, *ua = (uint32_t *)(uintptr_t)w[i].uaddr;
+			if (copy_from_user(&cur, ua, sizeof cur) != 0) miss = ua;
 			else if (cur != (uint32_t)w[i].val) r = -EAGAIN;
 		}
-		if (r) spin_unlock_irq(&futex_lock, f);
+		if (!r && !miss) break;   /* all read and equal: queued below, lock held */
+		futex_lock_drop(f);
+		if (miss && futex_fault_in(miss, 0)) r = -EFAULT;   /* else read them all again */
 	}
 	if (r) { kfree(w); return r; }
 	for (unsigned i = 0; i < nr; i++) {
@@ -668,9 +699,9 @@ static long sys_futex_waitv(const struct futex_waitv_u *uw, unsigned nr, unsigne
 		           sched_note_wake_deadline(self->wake_deadline);
 		           if (end_ns > 0) sched_note_wake_ns((uint64_t)end_ns); }
 		spin_unlock_irq(&sched_lock, fs);
-		spin_unlock_irq(&futex_lock, f);
+		futex_lock_drop(f);
 		arch_yield();
-		f = spin_lock_irq(&futex_lock);
+		f = futex_lock_take();
 		int any = 0;
 		for (unsigned i = 0; i < nr && !any; i++) any = q[i].woken;
 		int tmo = 0;
@@ -680,7 +711,7 @@ static long sys_futex_waitv(const struct futex_waitv_u *uw, unsigned nr, unsigne
 			int idx = futex_waitv_done(q, nr);
 			self->wake_deadline = 0;
 			self->wake_ns = 0;
-			spin_unlock_irq(&futex_lock, f);
+			futex_lock_drop(f);
 			kfree(w);
 			return idx >= 0 ? idx : (sig ? -EINTR : -ETIMEDOUT);
 		}
@@ -708,7 +739,7 @@ static long futex_wake_op(void *mm, uint32_t *key, uint32_t val, void *mm2, uint
 		if (user_cas32(uaddr2, oldval, newval, &seen) != 0) return -EFAULT;
 		if (seen == oldval) break;
 	}
-	uint64_t f = spin_lock_irq(&futex_lock);
+	uint64_t f = futex_lock_take();
 	int woken = futex_do_wake(mm, key, (int)val, NULL, NULL, 0);
 	int do2 = 0;
 	switch (cmp3) {
@@ -722,7 +753,7 @@ static long futex_wake_op(void *mm, uint32_t *key, uint32_t val, void *mm2, uint
 		int w2 = futex_do_wake(mm2, key2, (int)(uintptr_t)timeout, NULL, NULL, 0);
 		woken = w2 < 0 ? w2 : woken + w2;
 	}
-	spin_unlock_irq(&futex_lock, f);
+	futex_lock_drop(f);
 	return woken;
 }
 
@@ -742,18 +773,25 @@ static long futex_requeue(int op, uint32_t *uaddr, void *mm, uint32_t *key, uint
 	 * only a user address */
 	if (!access_ok(uaddr2, sizeof(cur2))) return -EFAULT;
 	if (!(op & FUTEX_PRIVATE_FLAG) && copy_from_user(&cur2, uaddr2, sizeof(cur2)) != 0) return -EFAULT;
-	if (cmp && cur != val3) return -EAGAIN;
-	uint64_t f = spin_lock_irq(&futex_lock);
+	/* the comparison holds with the requeue, under the lock, as Linux's */
+	uint64_t f;
+	for (;;) {
+		f = futex_lock_take();
+		if (!cmp || copy_from_user(&cur, uaddr, sizeof(cur)) == 0) break;
+		futex_lock_drop(f);
+		if (futex_fault_in(uaddr, 0)) return -EFAULT;
+	}
+	if (cmp && cur != val3) { futex_lock_drop(f); return -EAGAIN; }
 	/* onto itself the requeue keeps re-finding the same waiter, up to 2^31
 	 * times with IRQs off */
 	int same = mm == mm2 && key == key2;
 	int requeued = 0;
 	int woken = futex_do_wake_rq(mm, key, nr_wake, mm2, same ? NULL : key2, nr_req, &requeued);
-	if (woken < 0) { spin_unlock_irq(&futex_lock, f); return woken; }
+	if (woken < 0) { futex_lock_drop(f); return woken; }
 	if (same)   /* requeued onto the word they wait on: they stay, and count, as Linux */
 		for (futex_q_t *q = futex_bucket[futex_hash(mm, key)]; q && requeued < nr_req; q = q->next)
 			if (q->mm == mm && q->uaddr == key) requeued++;
-	spin_unlock_irq(&futex_lock, f);
+	futex_lock_drop(f);
 	return woken + requeued;
 }
 
@@ -786,10 +824,10 @@ static long sys_futex(uint32_t *uaddr, int op, uint32_t val,
 		                  cmd == FUTEX_WAIT ? 0xffffffffu : val3);
 
 	if (cmd == FUTEX_WAKE || cmd == FUTEX_WAKE_BITSET) {
-		uint64_t f = spin_lock_irq(&futex_lock);
+		uint64_t f = futex_lock_take();
 		int woken = futex_wake_mask(mm, key, (int)val, NULL, NULL, 0, NULL,
 		                            cmd == FUTEX_WAKE ? 0xffffffffu : val3);
-		spin_unlock_irq(&futex_lock, f);
+		futex_lock_drop(f);
 		return woken;
 	}
 
@@ -811,9 +849,9 @@ void futex_wake_addr(uint32_t *uaddr)
 	void *mm = self ? self->vm : NULL;
 	uint32_t *key = uaddr;
 	if (self) (void)futex_key(self, 0, uaddr, &mm, &key);   /* best effort at exit */
-	uint64_t f = spin_lock_irq(&futex_lock);
+	uint64_t f = futex_lock_take();
 	futex_do_wake(mm, key, 0x7fffffff, NULL, NULL, 0);
-	spin_unlock_irq(&futex_lock, f);
+	futex_lock_drop(f);
 }
 
 /* ── robust futexes (NPTL robust-mutex support) ──────────────────────────
@@ -849,9 +887,9 @@ static void robust_handle_futex(process_t *self, void *mm, void *node, long offs
 	if (pi) return;
 	uint32_t *key = uaddr;
 	(void)futex_key(self, 0, uaddr, &mm, &key);   /* the word was just read: it is there */
-	uint64_t f = spin_lock_irq(&futex_lock);
+	uint64_t f = futex_lock_take();
 	futex_do_wake(mm, key, 1, NULL, NULL, 0);
-	spin_unlock_irq(&futex_lock, f);
+	futex_lock_drop(f);
 }
 
 /* Walk this thread's robust list on exit. Called from task_exit while p->vm is
