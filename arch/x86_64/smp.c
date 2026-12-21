@@ -60,9 +60,11 @@ void pic8259_mask(uint32_t irq);
 #define TRAMP_PHYS       0x7000UL
 #define DATA_OFF         0xF00UL
 
-#define TDATA_PML4   0x00
-#define TDATA_SP     0x08
-#define TDATA_CPU_ID 0x10
+#define TDATA_PML4    0x00   /* layout: trampoline.S */
+#define TDATA_APICIDS 0x08
+#define TDATA_KSTACKS 0x10
+#define TDATA_NCPUS   0x18
+#define TDATA_KSSIZE  0x1C
 
 static volatile uint32_t *lapic;
 
@@ -501,8 +503,25 @@ void lapic_timer_irq(void)
 }
 
 
-static void setup_trampoline(int cpu_id)
+/* The firmware's CPU list as found, by slot: the trampoline looks a starting AP
+ * up here. cpu_apic_id[] is by cpu id and is renumbered when a CPU is left out
+ * (arch_smp_cpu_assign), this copy never changes. */
+static uint32_t cpu_boot_apic_id[MAX_CPUS];
+
+/* Written once, before the first AP starts, and the same for every AP: each one
+ * looks its own slot up by APIC id (trampoline.S), so a late AP can never pick
+ * up the slot or stack meant for the AP started after it. */
+static void setup_trampoline(void)
 {
+	static int done;
+	if (done) return;
+	done = 1;
+
+	int n = arch_smp_cpu_count();
+	if (n > MAX_CPUS) n = MAX_CPUS;
+	for (int i = 0; i < n; i++)
+		cpu_boot_apic_id[i] = cpu_apic_id[i];
+
 	uint64_t tramp_virt = PHYS_TO_VIRT(TRAMP_PHYS);
 	size_t   len = (size_t)(trampoline_end - trampoline_start);
 	memcpy((void *)tramp_virt, trampoline_start, len);
@@ -514,22 +533,32 @@ static void setup_trampoline(int cpu_id)
 	uint64_t pml4_phys = arch_vm_la57() ? VIRT_TO_PHYS((uint64_t)pml5)
 	                                   : VIRT_TO_PHYS((uint64_t)pml4);
 
-	/* Virtual stack top for C code (secondary_cpu_main uses virtual addresses) */
-	uint64_t sp_virt = (uint64_t)(ap_kstacks[cpu_id] + KSTACK_SIZE);
-
-	*(uint64_t *)(data + TDATA_PML4)   = pml4_phys;
-	*(uint64_t *)(data + TDATA_SP)     = sp_virt;
-	*(uint32_t *)(data + TDATA_CPU_ID) = (uint32_t)cpu_id;
+	*(uint64_t *)(data + TDATA_PML4)    = pml4_phys;
+	*(uint64_t *)(data + TDATA_APICIDS) = (uint64_t)cpu_boot_apic_id;
+	*(uint64_t *)(data + TDATA_KSTACKS) = (uint64_t)ap_kstacks;
+	*(uint32_t *)(data + TDATA_NCPUS)   = (uint32_t)n;
+	*(uint32_t *)(data + TDATA_KSSIZE)  = (uint32_t)KSTACK_SIZE;
+	__asm__ volatile("mfence" ::: "memory");
 }
 
-void arch_smp_boot_cpu(int cpu_id)
+/* IPIs, NMIs and S3 wake-up address a cpu id through cpu_apic_id[]: point it at
+ * the slot's APIC */
+int arch_smp_cpu_assign(int id, int slot)
+{
+	setup_trampoline();
+	if (id < 0 || slot < 0 || id >= MAX_CPUS || slot >= MAX_CPUS) return -1;
+	cpu_apic_id[id] = cpu_boot_apic_id[slot];
+	return 0;
+}
+
+void arch_smp_boot_cpu(int slot)
 {
 	if (!lapic) lapic_init_bsp();
 	lapic_timer_calibrate();   /* once, on the BSP, before any AP starts */
 
-	setup_trampoline(cpu_id);
+	setup_trampoline();
 
-	uint32_t apic_id = cpu_apic_id[cpu_id];
+	uint32_t apic_id = cpu_boot_apic_id[slot];
 
 	/* INIT-SIPI-SIPI sequence per Intel spec */
 	lapic_icr(apic_id, ICR_INIT | ICR_ASSERT | ICR_LEVEL);

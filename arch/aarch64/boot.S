@@ -174,7 +174,7 @@ secondary_trampoline:
 	 *   offset 24: cpu_id     (i32)
 	 *   offset 28: ready      (i32)
 	 *   offset 32: go         (i32)
-	 *   offset 36: _pad       (i32)
+	 *   offset 36: token      (i32, start token, kernel/smp.c)
 	 */
 	adr  x10, ap_boot_sync
 	mov  x11, #40

@@ -92,8 +92,8 @@ cpu_context_t *arch_get_cpu_ctx(void);
 int  arch_smp_cpu_count(void);
 /* SMP: the page-table roots a secondary's trampoline loads (0 when it takes none) */
 void arch_smp_ap_roots(uint64_t *root0, uint64_t *root1);
-/* SMP: bring secondary CPU online (arch-specific boot sequence) */
-void arch_smp_boot_cpu(int cpu_id);
+/* SMP: start the secondary CPU of firmware slot `slot` (arch-specific boot sequence) */
+void arch_smp_boot_cpu(int slot);
 /* SMP: send reschedule IPI to cpu_id */
 void arch_smp_ipi_send(int cpu_id);
 /* SMP: acknowledge and clear IPI (called inside IPI handler) */

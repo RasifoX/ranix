@@ -17,6 +17,8 @@
 #include <kernel/lib/string.h>
 #include <kernel/config.h>
 #include <kernel/fdt.h>
+#include <kernel/cmdline.h>
+#include <kernel/time.h>
 #include <kernel/board.h>
 #include <asm/mmu.h>
 #include <asm/cpu.h>
@@ -68,9 +70,103 @@ volatile struct ap_boot_sync {
 	uint64_t sp_phys;       /* offset 16 — physical kstack top */
 	int32_t  cpu_id;        /* offset 24 */
 	volatile int32_t ready; /* offset 28 — AP signals when C init done */
-	volatile int32_t go;    /* offset 32 — BSP releases AP */
-	int32_t  _pad;          /* offset 36 — pad to 40 bytes total */
+	volatile int32_t go;    /* offset 32 — BSP releases AP (AP_GO_RUN) or turns it away (AP_GO_ABORT) */
+	volatile int32_t token; /* offset 36 — start token, see AP_TOK_* (40 bytes total) */
 } ap_boot_sync[MAX_CPUS];
+
+/*
+ * AP start token. The boot CPU offers one token per AP before it sends the start
+ * signal; the AP takes it with one compare-and-swap before it runs any kernel code
+ * that touches shared state. When the boot CPU stops waiting it revokes the token
+ * with the same compare-and-swap, so exactly one of the two wins: either the AP
+ * took it (the boot CPU waits for it to finish) or the boot CPU revoked it (the AP
+ * arrives late, sees the revoked token and parks with interrupts off, touching
+ * nothing). A CPU nobody waits for never takes a lock, never shows up in all_cpus[].
+ */
+enum { AP_TOK_NONE = 0, AP_TOK_OFFERED, AP_TOK_TAKEN, AP_TOK_REVOKED };
+enum { AP_GO_WAIT = 0, AP_GO_RUN = 1, AP_GO_ABORT = -1 };
+
+/* How long the boot CPU waits for an AP to take its token, and then for a taken
+ * AP to finish its setup. Wall time from the hardware counter: an empty loop of
+ * fixed length was ~100 ms on hardware but much less on a loaded emulator.
+ * smp.ap_wait_ms=N on the command line sets the first (0: give every AP up at
+ * once, which is how the late-arrival path is tested). */
+#define AP_TAKE_WAIT_MS   1000
+#define AP_SETUP_WAIT_MS  10000
+
+static int ap_tok_cas(int cpu, int32_t from, int32_t to)
+{
+	int32_t want = from;
+	return __atomic_compare_exchange_n(&ap_boot_sync[cpu].token, &want, to, 0,
+	                                   __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+/* Stop here for good without touching shared state: no lock, no printing, no
+ * per-CPU pointer needed. Interrupts stay off; an NMI only wakes the halt. */
+static void __attribute__((noreturn)) ap_park(void)
+{
+	irq_disable();
+	for (;;)
+		arch_halt();
+}
+
+/* Spin until *flag != 0 or ms elapse; returns the flag's last value. */
+static int32_t ap_wait_flag(volatile int32_t *flag, uint64_t ms)
+{
+	uint64_t end = mono_ns() + ms * 1000000ULL;
+	while (!*flag && mono_ns() < end)
+		cpu_relax();
+	return *flag;
+}
+
+/* Give logical cpu id `id` to the CPU of firmware slot `slot` (IPIs to id must
+ * reach it). An arch whose interrupt routing is the slot number itself can only
+ * say yes when they are equal. */
+__attribute__((weak)) int arch_smp_cpu_assign(int id, int slot)
+{
+	return id == slot ? 0 : -1;
+}
+
+static uint64_t ap_take_wait_ms(void)
+{
+	char b[16];
+	const char *v = cmdline_get("smp.ap_wait_ms", b, sizeof(b));
+	if (!v || !*v) return AP_TAKE_WAIT_MS;
+	uint64_t n = 0;
+	for (; *v >= '0' && *v <= '9'; v++) n = n * 10 + (uint64_t)(*v - '0');
+	return n;
+}
+
+/* Start the AP of slot i and wait for it. 1: it is up; 0: it was given up before
+ * it took its token (if it comes later, it parks); -1: it took the token but did
+ * not finish, so it may still be using its cpu id: no other CPU may get that id. */
+static int smp_start_ap(int i, uint64_t take_ms)
+{
+	ap_boot_sync[i].token = AP_TOK_OFFERED;
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	/* The AP may read this entry with its caches off (pre-MMU): our writes
+	 * must reach memory first, where the caches don't do that themselves */
+	arch_clean_dcache((uintptr_t)&ap_boot_sync[i], sizeof(ap_boot_sync[i]));
+
+	arch_smp_boot_cpu(i);
+
+	uint64_t end = mono_ns() + take_ms * 1000000ULL;
+	while (ap_boot_sync[i].token == AP_TOK_OFFERED && mono_ns() < end)
+		cpu_relax();
+	if (ap_tok_cas(i, AP_TOK_OFFERED, AP_TOK_REVOKED)) {
+		kprintf(KERN_WARN "smp: cpu slot %d did not start in %lu ms, left out\n",
+		        i, (unsigned long)take_ms);
+		return 0;
+	}
+	/* taken: the AP is running its setup, wait for it to finish */
+	if (!ap_wait_flag(&ap_boot_sync[i].ready, AP_SETUP_WAIT_MS)) {
+		ap_boot_sync[i].go = AP_GO_ABORT;
+		kprintf(KERN_WARN "smp: cpu slot %d started but did not finish its setup, left out\n", i);
+		return -1;
+	}
+	ap_boot_sync[i].go = AP_GO_RUN;
+	return 1;
+}
 
 void smp_init(void)
 {
@@ -106,40 +202,38 @@ void smp_init(void)
 		}
 	}
 
-	for (int i = 1; i < ncpus; i++) {
-		ap_boot_sync[i].cpu_id    = i;
-		ap_boot_sync[i].ready     = 0;
-		ap_boot_sync[i].go        = 0;
-		ap_boot_sync[i].sp_phys   = VIRT_TO_PHYS((uint64_t)(ap_kstacks[i] + KSTACK_SIZE));
+	/* slot = the firmware's CPU entry (its boot stack, token and per-CPU memory);
+	 * cpu id = the dense logical number it gets when it comes up. They differ only
+	 * after a CPU was left out: ids stay 0..smp_ncpus-1 with no hole, which every
+	 * "for i < smp_ncpus" loop relies on. An arch that cannot renumber (its IPI
+	 * target is the hardware number) stops at the first CPU left out instead. */
+	uint64_t take_ms = ap_take_wait_ms();
+	for (int slot = 1; slot < ncpus; slot++) {
+		int id = smp_ncpus;
+		if (arch_smp_cpu_assign(id, slot)) {
+			kprintf(KERN_WARN "smp: cpu ids cannot skip a cpu left out here, %d more not started\n",
+			        ncpus - slot);
+			break;
+		}
+		ap_boot_sync[slot].cpu_id    = id;
+		ap_boot_sync[slot].ready     = 0;
+		ap_boot_sync[slot].go        = AP_GO_WAIT;
+		ap_boot_sync[slot].sp_phys   = VIRT_TO_PHYS((uint64_t)(ap_kstacks[slot] + KSTACK_SIZE));
 
 		{
 			uint64_t r0 = 0, r1 = 0;
 			arch_smp_ap_roots(&r0, &r1);   /* page-table roots, where the AP's trampoline takes them */
-			ap_boot_sync[i].ttbr0_phys = r0;
-			ap_boot_sync[i].ttbr1_phys = r1;
+			ap_boot_sync[slot].ttbr0_phys = r0;
+			ap_boot_sync[slot].ttbr1_phys = r1;
 		}
 
-		__asm__ volatile("" ::: "memory");
-
-		/* The AP may read this entry with its caches off (pre-MMU): our writes
-		 * must reach memory first, where the caches don't do that themselves */
-		arch_clean_dcache((uintptr_t)&ap_boot_sync[i], sizeof(ap_boot_sync[i]));
-
-		arch_smp_boot_cpu(i);
-
-		/* Wait up to ~100ms for AP to become ready */
-		for (int t = 0; t < 10000000 && !ap_boot_sync[i].ready; t++)
-			__asm__ volatile("" ::: "memory");
-
-		if (!ap_boot_sync[i].ready) {
-			kprintf(KERN_WARN "smp: cpu%d timed out\n", i);
-			continue;
+		int r = smp_start_ap(slot, take_ms);
+		if (r > 0)
+			smp_ncpus++;
+		else if (r < 0) {
+			kprintf(KERN_WARN "smp: %d more cpus not started\n", ncpus - slot - 1);
+			break;
 		}
-
-		ap_boot_sync[i].go = 1;
-		__asm__ volatile("" ::: "memory");
-
-		smp_ncpus++;
 	}
 
 	kprintf(KERN_INFO "smp: %d/%d cpus online\n", smp_ncpus, ncpus);
@@ -236,31 +330,37 @@ static void ap_idle_loop(void)
 	}
 }
 
-void secondary_cpu_main(int cpu_id)
+void secondary_cpu_main(int slot)
 {
-	cpu_context_t *cpu = &ap_cpu_ctxs[cpu_id];
+	/* First the token: an AP whose slot is not one we started, or that the boot
+	 * CPU has already given up on, stops before touching anything shared. */
+	if (slot <= 0 || slot >= MAX_CPUS || !ap_tok_cas(slot, AP_TOK_OFFERED, AP_TOK_TAKEN))
+		ap_park();
+	int cpu_id = ap_boot_sync[slot].cpu_id;   /* the logical id, fixed before the offer */
+
+	/* per-CPU memory belongs to the slot: a CPU's own, whatever id it gets */
+	cpu_context_t *cpu = &ap_cpu_ctxs[slot];
 	memset(cpu, 0, sizeof(*cpu));
 	cpu->self         = cpu;
 	cpu->cpu_id       = (uint64_t)cpu_id;
 	cpu->magic        = 0xCAFEBABE;
-	cpu->irq_stack    = ap_irq_stacks[cpu_id] + KSTACK_SIZE;
+	cpu->irq_stack    = ap_irq_stacks[slot] + KSTACK_SIZE;
 
-	process_t *p = ap_idle_procs[cpu_id];
+	process_t *p = ap_idle_procs[slot];
 	memset(p, 0, sizeof(*p));
 	p->pid          = 0;
 	p->state        = PROC_RUNNING;
 	p->on_cpu       = 1;
-	p->kstack       = ap_kstacks[cpu_id];
+	p->kstack       = ap_kstacks[slot];
 	memcpy(p->name, "idle", 5);
 
-	uint8_t *sp_top = ap_kstacks[cpu_id] + KSTACK_SIZE;
-	arch_context_init(&ap_idle_init_ctxs[cpu_id], ap_idle_loop, (uint64_t)sp_top);
-	p->ctx          = &ap_idle_init_ctxs[cpu_id];
+	uint8_t *sp_top = ap_kstacks[slot] + KSTACK_SIZE;
+	arch_context_init(&ap_idle_init_ctxs[slot], ap_idle_loop, (uint64_t)sp_top);
+	p->ctx          = &ap_idle_init_ctxs[slot];
 
 	cpu->current    = p;
 	cpu->kstack_top = sp_top;
 	cpu->idle       = p;
-	cpu->online     = 1;
 
 	/* Must set all_cpus BEFORE arch_secondary_init (which reads it) */
 	all_cpus[cpu_id] = cpu;
@@ -272,12 +372,16 @@ void secondary_cpu_main(int cpu_id)
 	 * before BSP reads ready=1 and starts dispatching to this CPU. */
 	smp_mb();
 
-	ap_boot_sync[cpu_id].ready = 1;
+	ap_boot_sync[slot].ready = 1;
 	__asm__ volatile("" ::: "memory");
 
-	while (!ap_boot_sync[cpu_id].go)
+	while (ap_boot_sync[slot].go == AP_GO_WAIT)
 		__asm__ volatile("" ::: "memory");
+	if (ap_boot_sync[slot].go != AP_GO_RUN)
+		ap_park();   /* not counted: stays out of the scheduler (online stays 0) */
 
+	cpu->online = 1;   /* only a CPU the boot CPU counts takes work and IPIs */
+	smp_mb();
 	irq_enable();
 
 	/* idle loop — reschedule on need_resched, else sleep until an interrupt */

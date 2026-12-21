@@ -9,19 +9,27 @@
  *
  * Data layout (at TRAMP_PHYS + DATA_OFF):
  *   +0x00  uint64_t pml4_phys
- *   +0x08  uint64_t sp_virt      (virtual stack top for C code)
- *   +0x10  uint32_t cpu_id
- *   +0x14  uint32_t _pad[3]
+ *   +0x08  uint64_t apic_ids     (virtual address of cpu_apic_id[], index = cpu id)
+ *   +0x10  uint64_t kstacks      (virtual address of ap_kstacks[], each a stack base)
+ *   +0x18  uint32_t ncpus        (entries in both tables)
+ *   +0x1C  uint32_t kstack_size
  *   +0x20  GDT entries (5 × 8 = 40 bytes)
+ *
+ * Nothing here is per AP: every AP finds its own index by looking its APIC id up
+ * in the table, so an AP that starts late (after the boot CPU has moved on to the
+ * next one) still gets its own stack and id, never another AP's. An APIC id not
+ * in the table parks.
  *   +0x50  GDT pointer (6 bytes: limit + base)
  */
 
 #define TRAMP_PHYS   0x7000
 #define DATA_OFF     0xF00
 
-#define TDATA_PML4   0x00
-#define TDATA_SP     0x08
-#define TDATA_CPU_ID 0x10
+#define TDATA_PML4    0x00
+#define TDATA_APICIDS 0x08
+#define TDATA_KSTACKS 0x10
+#define TDATA_NCPUS   0x18
+#define TDATA_KSSIZE  0x1C
 
 .section ".trampoline", "ax"
 .code16
@@ -115,19 +123,53 @@ trampoline_start:
 	mov  %ax, %fs
 	mov  %ax, %gs
 
-	/* Load virtual stack */
-	movabsq $(TRAMP_PHYS + DATA_OFF + TDATA_SP), %rax
-	mov  (%rax), %rsp
+	/* Own APIC id: the x2APIC id from CPUID leaf 0xB where there, else the
+	 * 8-bit xAPIC id from leaf 1 (the MADT lists the same numbers) */
+	xor  %eax, %eax
+	cpuid
+	mov  %eax, %r8d
+	mov  $1, %eax
+	cpuid
+	shr  $24, %ebx
+	mov  %ebx, %r9d
+	cmp  $0xB, %r8d
+	jb   1f
+	mov  $0xB, %eax
+	xor  %ecx, %ecx
+	cpuid
+	test %ebx, %ebx
+	jz   1f
+	mov  %edx, %r9d
+1:
+	/* index = position of that id in cpu_apic_id[1..ncpus-1] */
+	movabsq $(TRAMP_PHYS + DATA_OFF + TDATA_APICIDS), %rax
+	mov  (%rax), %rsi
+	movabsq $(TRAMP_PHYS + DATA_OFF + TDATA_NCPUS), %rax
+	movl (%rax), %ecx
+	mov  $1, %edi
+2:
+	cmp  %ecx, %edi
+	jae  .Lhalt
+	cmp  (%rsi,%rdi,4), %r9d
+	je   3f
+	inc  %edi
+	jmp  2b
+3:
+	/* stack = ap_kstacks[index] + kstack_size */
+	movabsq $(TRAMP_PHYS + DATA_OFF + TDATA_KSTACKS), %rax
+	mov  (%rax), %rax
+	mov  (%rax,%rdi,8), %rsp
+	movabsq $(TRAMP_PHYS + DATA_OFF + TDATA_KSSIZE), %rax
+	movl (%rax), %eax
+	add  %rax, %rsp
 
-	/* cpu_id argument */
-	movabsq $(TRAMP_PHYS + DATA_OFF + TDATA_CPU_ID), %rax
-	movl (%rax), %edi
-
+	/* cpu_id argument: %edi holds the index */
 	/* Call C entry — synchronization happens inside secondary_cpu_main */
 	movabsq $secondary_cpu_main, %rax
 	call *%rax
 
 .Lhalt:
+	cli
 	hlt
 	jmp  .Lhalt
 
@@ -135,9 +177,10 @@ trampoline_start:
 .org DATA_OFF
 trampoline_data:
 	.quad 0          /* pml4_phys */
-	.quad 0          /* sp_virt */
-	.long 0          /* cpu_id */
-	.long 0          /* _pad */
+	.quad 0          /* apic_ids */
+	.quad 0          /* kstacks */
+	.long 0          /* ncpus */
+	.long 0          /* kstack_size */
 
 /* GDT at DATA_OFF + 0x20 */
 .org (DATA_OFF + 0x20)

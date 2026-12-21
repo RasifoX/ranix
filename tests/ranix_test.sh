@@ -22,6 +22,10 @@ fail_dump() {
     echo "--- $1: memory"; head -4 /proc/meminfo 2>/dev/null; echo "--- $1: end"
 }
 
+# ── 0. boot: the secondary CPUs (first: it reads the boot lines of the kernel
+# log, which c-cadkey clears later) ─────────────────────────────
+check "c-smpbringup"  "OK" "$(timeout 60 /bin/test_smpbringup 2>&1 | tail -1)"
+
 # ── 1. echo / printf ──────────────────────────────────────────
 check "c-rthdrsplice"      "OK"                 "$(timeout 60 /bin/test_rthdrsplice 2>&1 | tail -1)"
 check "c-pipecgref"        "OK"                 "$(timeout 60 /bin/test_pipecgref 2>&1 | tail -1)"
