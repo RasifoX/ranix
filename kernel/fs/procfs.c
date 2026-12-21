@@ -587,7 +587,12 @@ static int fill_proc_stat(char *buf, size_t sz, int pid)
 	}
 	pb_u64(&b, vm_bytes); pb_char(&b, ' '); /* 23: vsize (bytes) */
 	pb_u64(&b, proc_rss_bytes(p) / PAGE_SIZE); pb_char(&b, ' '); /* 24: rss (pages) */
-	pb_str(&b, "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");  /* 25-52 */
+	pb_str(&b, "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 ");   /* 25-46 */
+	/* 47: start_brk, the lowest break brk(2) accepts (a C library may have
+	 * moved the break before main: brk(0) is not it). Linux shows it to a
+	 * reader that may trace the task, 0 to others. */
+	pb_u64(&b, p->vm && proc_may_access(pid) ? p->vm->start_brk : 0);
+	pb_str(&b, " 0 0 0 0 0\n");                                  /* 48-52 */
 	proc_put(p);
 	return (int)(sz - b.rem);
 }
