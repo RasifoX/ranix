@@ -82,11 +82,13 @@ static uint64_t line_seq(uint64_t end)
     return lo;   /* older than the index holds: the oldest it has */
 }
 
-/* The newest max bytes of the log, as syslog(2) READ_ALL gives them: a reader
- * with a small buffer wants what just happened, not the boot banner. */
-size_t kprintf_read_log(char *dst, size_t max)
+/* The newest max bytes of the log logged at or after byte position from (a
+ * log_total value; 0: all the ring holds): a reader with a small buffer wants
+ * what just happened, not the boot banner. */
+static size_t read_log_from(char *dst, size_t max, uint64_t from)
 {
-    size_t n = log_len < max ? log_len : max;
+    uint64_t have = log_total - from < log_len ? log_total - from : log_len;
+    size_t n = have < max ? (size_t)have : max;
     size_t start = (log_head + LOG_BUF_SIZE - n) % LOG_BUF_SIZE;
     if (start + n <= LOG_BUF_SIZE) {
         memcpy(dst, log_buf + start, n);
@@ -96,6 +98,28 @@ size_t kprintf_read_log(char *dst, size_t max)
         memcpy(dst + first, log_buf, n - first);
     }
     return n;
+}
+
+size_t kprintf_read_log(char *dst, size_t max) { return read_log_from(dst, max, 0); }
+
+/* syslog(2)'s view, as Linux's clear_seq: SYSLOG_ACTION_CLEAR (and READ_CLEAR,
+ * dmesg -c) hides what is logged so far from READ_ALL, nothing else; the ring,
+ * /dev/kmsg and the crash dumps keep it. */
+static uint64_t log_clear_at;
+
+size_t kprintf_read_syslog(char *dst, size_t max, int clear)
+{
+    uint64_t f = spin_lock_irq(&kprintf_lock);
+    uint64_t from = log_clear_at;
+    if (clear) log_clear_at = log_total;
+    spin_unlock_irq(&kprintf_lock, f);
+    return dst ? read_log_from(dst, max, from) : 0;
+}
+
+size_t kprintf_syslog_len(void)
+{
+    uint64_t since = log_total - log_clear_at;
+    return since < log_len ? (size_t)since : log_len;
 }
 
 size_t kprintf_log_len(void) { return log_len; }

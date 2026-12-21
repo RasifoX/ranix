@@ -2146,6 +2146,9 @@ rm -f /tmp/c-leakscan.out
 check "c-leakscan-small"  "OK"                 "$(LEAKSCAN_SMALL=1 timeout 60 /bin/test_leakscan 2>&1 | tail -1)"
 
 check "dmesg-no-bad-free" "0" "$(awk '/^kfree_bad / {print $2}' /proc/vmstat)"
+# syslog(2) CLEAR and READ_CLEAR (dmesg -C, -c) hide the lines from dmesg, not from
+# /dev/kmsg; last, since it clears what every dmesg check above reads
+check "c-syslogclear"     "OK"                 "$(timeout 20 /bin/test_syslogclear 2>&1 | tail -1)"
 
 echo "---"
 echo "Results: $PASS passed, $FAIL failed out of $((PASS+FAIL)) tests"

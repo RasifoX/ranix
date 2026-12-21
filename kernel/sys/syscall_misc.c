@@ -1871,16 +1871,22 @@ static long sys_syslog(int type, char *buf, int len)
 	if (!syslog_permitted(type)) return -EPERM;
 	if (type < 0 || type > 10) return -EINVAL;
 	if (type >= 2 && type <= 4 && (len < 0 || !buf)) return -EINVAL;   /* Linux do_syslog: no buffer to read into (LTP syslog12) */
+	if (type == 5) {                                  /* SYSLOG_ACTION_CLEAR (dmesg -C) */
+		kprintf_read_syslog(NULL, 0, 1);
+		return 0;
+	}
 	if ((type == 2 || type == 3 || type == 4) && buf && len > 0) {
-		/* as much of the newest log as asked for, up to the whole ring */
-		size_t cap = kprintf_log_len();
+		/* as much of the newest log as asked for, up to the whole ring; READ_ALL
+		 * and READ_CLEAR only what came since the last clear (Linux clear_seq) */
+		int since_clear = type != 2;
+		size_t cap = since_clear ? kprintf_syslog_len() : kprintf_log_len();
 		if ((size_t)len < cap) cap = (size_t)len;
 		int order = 0;
 		while ((4096UL << order) < cap) order++;
 		uint64_t phys = (uint64_t)buddy_alloc(order);
 		if (!phys) return -ENOMEM;
 		char *tmp = (char *)PHYS_TO_VIRT(phys);
-		size_t n = kprintf_read_log(tmp, cap);
+		size_t n = since_clear ? kprintf_read_syslog(tmp, cap, type == 4) : kprintf_read_log(tmp, cap);
 		long r = copy_to_user(buf, tmp, n) == 0 ? (long)n : -14;
 		buddy_free(phys, order);
 		return r;

@@ -123,23 +123,39 @@ static void combos(void)
 	signal(SIGINT, SIG_DFL);
 }
 
+/* A line of its own in the kernel log, so that only what comes after it counts:
+ * the log is not cleared (that would hide the boot's lines from every later
+ * reader of dmesg), and an older "sysrq: HELP" (a test of /proc/sysrq-trigger
+ * before this one) must not count. */
+static char mark[64];
+static void log_mark(void)
+{
+	static int n;
+	snprintf(mark, sizeof mark, "cadkey-mark-%d-%d", (int)getpid(), ++n);
+	int fd = open("/dev/kmsg", O_WRONLY);
+	if (fd >= 0) { dprintf(fd, "%s\n", mark); close(fd); }
+}
+
 static int log_has(const char *s)
 {
 	static char buf[1 << 17];
 	int n = klogctl(3, buf, sizeof buf - 1);
 	if (n <= 0) return 0;
 	buf[n] = 0;
-	return strstr(buf, s) != NULL;
+	char *from = NULL;
+	for (char *p = strstr(buf, mark); p; p = strstr(p + 1, mark)) from = p;
+	return from && strstr(from, s) != NULL;
 }
 
 static void sysrq(void)
 {
 	int was = read_int("/proc/sys/kernel/sysrq");
-	klogctl(5, 0, 0);   /* clear, so an old line does not count */
 	write_int("/proc/sys/kernel/sysrq", 0);
+	log_mark();
 	KEYS(0x38, 0xe0, 0x37, 0x23, 0xa3, 0xe0, 0xb7, 0xb8);
 	check("sysrq 0: Alt+SysRq+h does nothing", !log_has("sysrq: HELP"));
 	write_int("/proc/sys/kernel/sysrq", 1);
+	log_mark();
 	KEYS(0x38, 0xe0, 0x37, 0x23, 0xa3, 0xe0, 0xb7, 0xb8);
 	check("Alt+SysRq+h prints the help", log_has("sysrq: HELP"));
 	write_int("/proc/sys/kernel/sysrq", was);

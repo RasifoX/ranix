@@ -44,6 +44,10 @@ void   panic_fault_detail(uint64_t fa, uint64_t sp, int is_write,
 void   kprintf_set_fb(void);
 void   kprintf_flush(void);
 size_t kprintf_read_log(char *dst, size_t max);
+/* syslog(2): the newest max bytes logged since the last clear; clear: then
+ * clear (READ_CLEAR, or with dst NULL, CLEAR). kprintf_syslog_len: their size. */
+size_t kprintf_read_syslog(char *dst, size_t max, int clear);
+size_t kprintf_syslog_len(void);
 size_t kprintf_log_len(void);
 uint64_t kprintf_log_total(void);
 long   kprintf_read_line(uint64_t *pos, char *dst, size_t max, uint64_t *seq);   /* /dev/kmsg; seq: the line's record number */
