@@ -117,7 +117,7 @@ static int copy_up_file(ovl_inode_t *oi)
 		char buf[1024];
 		ssize_t n;
 		while ((n = vfs_kread(&rf, buf, sizeof(buf))) > 0)
-			if (vfs_kwrite(&wf, buf, (size_t)n) != n) return -1;
+			if (vfs_kwrite(&wf, buf, (size_t)n) != n) { vfs_inode_free(nu); return -1; }
 	}
 	oi->upper = nu;
 	return 0;
@@ -275,14 +275,43 @@ static vfs_inode_t *dir_lookup(vfs_inode_t *dir, const char *name)
 	return dir->iops->lookup(dir, name);
 }
 
+/* What a layer's lookup returns is the caller's to give back (ext2 hands out a
+ * new inode each time; ramfs and tmpfs their own, which vfs_inode_free leaves
+ * alone): an overlay inode owns its upper and lower ones until it goes
+ * (ovl_release), and every probe that keeps nothing gives back at once.
+ * Lookups through an ext2 lower layer kept every one: each stat leaked one. */
+static void layer_put(vfs_inode_t *in) { vfs_inode_free(in); }
+
+/* 1 if name is in the layer directory dir, 2 if it is a whiteout there */
+static int layer_has(vfs_inode_t *dir, const char *name)
+{
+	vfs_inode_t *in = dir ? dir_lookup(dir, name) : NULL;
+	int r = !in ? 0 : is_whiteout(in) ? 2 : 1;
+	layer_put(in);
+	return r;
+}
+
 static vfs_inode_t *ovl_lookup(vfs_inode_t *dir, const char *name)
 {
 	ovl_inode_t *od = dir->priv;
 	vfs_inode_t *u = od->upper ? dir_lookup(od->upper, name) : NULL;
-	if (is_whiteout(u)) return NULL;            /* deleted in upper: hide lower */
+	if (is_whiteout(u)) { layer_put(u); return NULL; }   /* deleted in upper: hide lower */
 	vfs_inode_t *l = od->lower ? dir_lookup(od->lower, name) : NULL;
 	if (!u && !l) return NULL;
-	return ovl_make_inode(od->sb, u, l, od->upper, name);
+	vfs_inode_t *vi = ovl_make_inode(od->sb, u, l, od->upper, name);
+	if (!vi) { layer_put(u); layer_put(l); }
+	return vi;
+}
+
+/* the view inode goes: the layer inodes it held go with it (oi itself is the
+ * VFS's to free, as any priv) */
+static void ovl_release(vfs_inode_t *in)
+{
+	ovl_inode_t *oi = in->priv;
+	if (!oi) return;
+	layer_put(oi->upper);
+	layer_put(oi->lower);
+	oi->upper = oi->lower = NULL;
 }
 
 static int ovl_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
@@ -296,8 +325,8 @@ static int ovl_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 	uint32_t want = idx - 2;
 	uint32_t seen = 0;
 
-	/* Probe inodes from the underlying lookup are not freed: ramfs/tmpfs return
-	 * their canonical (live) inode, so freeing would corrupt the layer. */
+	/* probes give back what they looked up (layer_has); vfs_inode_free leaves
+	 * a layer's own live inode (ramfs, tmpfs: cached) alone */
 
 	/* upper entries first (skip "." ".." and whiteouts) */
 	if (od->upper && od->upper->iops && od->upper->iops->readdir) {
@@ -305,7 +334,7 @@ static int ovl_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 			vfs_dirent_t d;
 			if (od->upper->iops->readdir(od->upper, i, &d) != 0) break;
 			if (d.name[0] == '.' && (d.name[1] == '\0' || (d.name[1] == '.' && d.name[2] == '\0'))) continue;
-			if (is_whiteout(dir_lookup(od->upper, d.name))) continue;
+			if (layer_has(od->upper, d.name) == 2) continue;
 			if (seen == want) { *out = d; out->next_off = idx + 1; return 0; }
 			seen++;
 		}
@@ -316,7 +345,7 @@ static int ovl_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 			vfs_dirent_t d;
 			if (od->lower->iops->readdir(od->lower, i, &d) != 0) break;
 			if (d.name[0] == '.' && (d.name[1] == '\0' || (d.name[1] == '.' && d.name[2] == '\0'))) continue;
-			if (od->upper && dir_lookup(od->upper, d.name)) continue;  /* upper (or whiteout) wins */
+			if (od->upper && layer_has(od->upper, d.name)) continue;  /* upper (or whiteout) wins */
 			if (seen == want) { *out = d; out->next_off = idx + 1; return 0; }
 			seen++;
 		}
@@ -361,9 +390,9 @@ static int make_whiteout(vfs_inode_t *upper_dir, const char *name)
 static int ovl_unlink(vfs_inode_t *dir, const char *name)
 {
 	ovl_inode_t *od = dir->priv;
-	int in_lower = od->lower && dir_lookup(od->lower, name);
+	int in_lower = od->lower && layer_has(od->lower, name);
 
-	if (od->upper && dir_lookup(od->upper, name)) {
+	if (od->upper && layer_has(od->upper, name)) {
 		if (od->upper->iops && od->upper->iops->unlink)
 			od->upper->iops->unlink(od->upper, name);
 	}
@@ -421,6 +450,7 @@ static int ovl_setattr(vfs_inode_t *in, const vfs_iattr_t *a)
 }
 
 static vfs_iops_t ovl_iops = {
+	.release  = ovl_release,
 	.setattr  = ovl_setattr,
 	.lookup   = ovl_lookup,
 	.create   = ovl_create,

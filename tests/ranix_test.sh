@@ -612,6 +612,7 @@ check "c-capdrop"         "OK"                 "$(timeout 30 /bin/test_capdrop 2
 check "c-ficlone"         "OK"                 "$(timeout 30 /bin/test_ficlone /mnt /dev/shm 2>&1 | tail -1)"
 check "c-ioperm"          "OK"                 "$(timeout 30 /bin/test_ioperm 2>&1 | tail -1)"
 check "c-ovlrel"          "OK"                 "$(timeout 30 /bin/test_ovlrel 2>&1 | tail -1)"
+check "c-ovlstatleak"     "OK"                 "$(timeout 120 /bin/test_ovlstatleak 2>&1 | tail -1)"
 check "c-bindumount-ext"  "OK"                 "$(timeout 30 /bin/test_bindumount /mnt 2>&1 | tail -1)"
 check "c-bindumount-tmp"  "OK"                 "$(timeout 30 /bin/test_bindumount /tmp 2>&1 | tail -1)"
 check "c-mmapthreads-ext" "OK"                 "$(timeout 120 /bin/test_mmapthreads /mnt 10 2>&1 | tail -1)"
