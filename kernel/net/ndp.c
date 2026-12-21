@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 #include <kernel/net/ndp.h>
+#include <kernel/net/neighq.h>
 #include <kernel/net/ipv6.h>
 #include <kernel/net/icmpv6.h>
 #include <kernel/net/eth.h>
@@ -47,9 +48,11 @@ static int ndp_slot(void)
 }
 
 /* ip -> mac. create: make the entry when there is none. override: a complete
- * entry takes a different address (an NA without the O flag only confirms). */
-static void ndp_cache_update(const in6_addr_t *ip, const uint8_t *mac, int create, int override)
+ * entry takes a different address (an NA without the O flag only confirms).
+ * 1 when the entry now holds mac, complete. */
+static int ndp_cache_update(const in6_addr_t *ip, const uint8_t *mac, int create, int override)
 {
+    int done = 0;
     uint64_t f = spin_lock_irq(&ndp_lock);
     int i = ndp_find(ip);
     if (i < 0 && create) {
@@ -61,8 +64,10 @@ static void ndp_cache_update(const in6_addr_t *ip, const uint8_t *mac, int creat
         memcpy(ndp_cache[i].mac, mac, 6);
         ndp_cache[i].state = NDP_COMPLETE;
         ndp_cache[i].age = ++ndp_clock;
+        done = 1;
     }
     spin_unlock_irq(&ndp_lock, f);
+    return done;
 }
 
 /* 0 with mac_out for a complete entry; else an incomplete one is held for
@@ -219,7 +224,10 @@ void ndp_rx_ns(netdev_t *dev, ipv6_hdr_t *ip6, const void *msg, uint16_t len)
      * only its sender is recorded (so the NA and later traffic reach it) */
     if (in6_is_mcast(&target) || !ipv6_addr_owned(dev, &target)) return;
     const uint8_t *slla = nd_find_opt(m + 24, (uint16_t)(len - 24), ND_OPT_SLLA);
-    if (slla && !in6_is_unspec(&ip6->src) && !(slla[0] & 1)) ndp_cache_update(&ip6->src, slla, 1, 1);
+    if (slla && !in6_is_unspec(&ip6->src) && !(slla[0] & 1)) {
+        if (ndp_cache_update(&ip6->src, slla, 1, 1))
+            neighq_flush(dev, ip6->src.s6, 16, slla, ETH_P_IPV6);   /* what waited on it may go now */
+    }
     ndp_send_na(dev, &target, &ip6->src);
 }
 
@@ -245,7 +253,10 @@ void ndp_rx_na(netdev_t *dev, ipv6_hdr_t *ip6, const void *msg, uint16_t len)
         }
         return;
     }
-    if (tlla && !(tlla[0] & 1)) ndp_cache_update(&target, tlla, 0, override);
+    if (tlla && !(tlla[0] & 1)) {
+        if (ndp_cache_update(&target, tlla, 0, override))
+            neighq_flush(dev, target.s6, 16, tlla, ETH_P_IPV6);   /* what waited on it leaves, in order */
+    }
 }
 
 /* a lifetime in seconds as a kernel_ticks deadline; all ones is forever (0) */
@@ -309,6 +320,7 @@ void ndp_rx_ra(netdev_t *dev, ipv6_hdr_t *ip6, const void *msg, uint16_t len)
         dev->ip6_has_router = 1;
         dev->ip6_router_until = lifetime_until(router_lifetime);
         const uint8_t *slla = nd_find_opt(opts, olen, ND_OPT_SLLA);
-        if (slla && !(slla[0] & 1)) ndp_cache_update(&ip6->src, slla, 1, 1);
+        if (slla && !(slla[0] & 1) && ndp_cache_update(&ip6->src, slla, 1, 1))
+            neighq_flush(dev, ip6->src.s6, 16, slla, ETH_P_IPV6);
     }
 }

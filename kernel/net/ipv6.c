@@ -6,6 +6,7 @@
 #include <kernel/net/ip.h>
 #include <kernel/net/icmpv6.h>
 #include <kernel/net/ndp.h>
+#include <kernel/net/neighq.h>
 #include <kernel/net/socket.h>
 #include <kernel/net/udp.h>
 #include <kernel/net/tcp.h>
@@ -563,7 +564,7 @@ static int ipv6_xmit(netdev_t *dev, skb_t *skb, const in6_addr_t *dst, int mcloo
     } else {
         in6_addr_t nh = *dst;   /* no route: asked for on the link all the same */
         route6_lookup(dev->net_ns, dst, dev, &nh);
-        if (ndp_lookup(dev, &nh, dmac) != 0) { skb_free(skb); return -1; } /* NS sent */
+        if (ndp_lookup(dev, &nh, dmac) != 0) { neighq_hold(dev, nh.s6, 16, skb); return 0; }   /* NS sent; leaves with the NA */
     }
     eth_hdr_t *eh = (eth_hdr_t *)skb_push(skb, sizeof(eth_hdr_t));
     memcpy(eh->dst, dmac, 6);

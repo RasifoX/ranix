@@ -6,6 +6,7 @@
 #include <kernel/net/net.h>
 #include <kernel/net/netconsole.h>
 #include <kernel/net/arp.h>
+#include <kernel/net/neighq.h>
 #include <kernel/net/socket.h>
 #include <kernel/net/eth.h>
 #include <kernel/net/ipv6.h>
@@ -156,6 +157,7 @@ static void netdev_unregister(netdev_t *dev)
             break;
         }
     spin_unlock_irq(&devs_lock, f);
+    neighq_forget_dev(dev);   /* nothing held may leave through it later */
 }
 
 /* A dead namespace waits here for net_poll: its loopback is embedded in it, and
@@ -709,6 +711,7 @@ void net_init(void)
     lo->net_ns  = &init_net_ns;
     net_register(lo);
     arp_init();
+    neighq_init();
 
     char db[16];
     if (cmdline_get("netdrop", db, sizeof(db))) {

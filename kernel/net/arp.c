@@ -4,6 +4,7 @@
  */
 #include <kernel/sync.h>
 #include <kernel/net/arp.h>
+#include <kernel/net/neighq.h>
 #include <kernel/net/eth.h>
 #include <kernel/lib/string.h>
 #include <kernel/kprintf.h>
@@ -115,6 +116,7 @@ static void arp_unwant(netdev_t *dev, uint32_t ip)
 
 void arp_forget_dev(netdev_t *dev)
 {
+    neighq_forget_dev(dev);
     uint64_t f = spin_lock_irq(&arp_tab_lock);
     for (int i = 0; i < ARP_TABLE_SIZE; i++)
         if (arp_table[i].dev == dev) arp_table[i].state = 0;
@@ -136,47 +138,13 @@ int arp_neigh_get(int i, arp_neigh_t *out)
 }
 
 /* ── packets waiting on a reply ──────────────────────────────────
- * RFC 1122 2.3.2.2: keep at least the latest packet for an unresolved address.
- * Dropping it costs a passive open its SYN-ACK. */
-#define ARP_HOLD_SIZE 8
-static struct { netdev_t *dev; uint32_t ip; skb_t *skb; } arp_held[ARP_HOLD_SIZE];
-static unsigned    arp_hold_next;
-static spinlock_t  arp_hold_lock = SPINLOCK_INIT;
+ * Held in the neighbour queue (neighq.c), every one of them, in order: keeping
+ * only the latest sent a fragmented datagram's last fragment alone. */
+static spinlock_t  arp_hold_lock = SPINLOCK_INIT;   /* the probes below */
 
-void arp_hold(netdev_t *dev, uint32_t ip, skb_t *skb)
-{
-    skb_t *old = NULL;
-    uint64_t f = spin_lock_irq(&arp_hold_lock);
-    int slot = -1;
-    for (int i = 0; i < ARP_HOLD_SIZE; i++) {
-        if (arp_held[i].skb && arp_held[i].ip == ip && arp_held[i].dev == dev) { slot = i; break; }
-        if (!arp_held[i].skb && slot < 0) slot = i;
-    }
-    if (slot < 0) slot = (int)(arp_hold_next++ % ARP_HOLD_SIZE);
-    old = arp_held[slot].skb;
-    arp_held[slot].dev = dev; arp_held[slot].ip = ip; arp_held[slot].skb = skb;
-    spin_unlock_irq(&arp_hold_lock, f);
-    if (old) skb_free(old);
-}
+void arp_hold(netdev_t *dev, uint32_t ip, skb_t *skb) { neighq_hold(dev, &ip, 4, skb); }
 
-static void arp_flush(netdev_t *dev, uint32_t ip, const uint8_t *mac)
-{
-    for (int i = 0; i < ARP_HOLD_SIZE; i++) {
-        uint64_t f = spin_lock_irq(&arp_hold_lock);
-        skb_t *skb = NULL;
-        if (arp_held[i].skb && arp_held[i].ip == ip && arp_held[i].dev == dev) {
-            skb = arp_held[i].skb;
-            arp_held[i].skb = NULL;
-        }
-        spin_unlock_irq(&arp_hold_lock, f);
-        if (!skb) continue;
-        eth_hdr_t *eh = (eth_hdr_t *)skb_push(skb, sizeof(eth_hdr_t));
-        memcpy(eh->dst, mac, 6);
-        memcpy(eh->src, dev->mac, 6);
-        eh->type = htons(ETH_P_IP);
-        netdev_tx(dev, skb);
-    }
-}
+static void arp_flush(netdev_t *dev, uint32_t ip, const uint8_t *mac) { neighq_flush(dev, &ip, 4, mac, ETH_P_IP); }
 
 static void arp_request(netdev_t *dev, uint32_t ip);
 
@@ -187,12 +155,13 @@ static void arp_request(netdev_t *dev, uint32_t ip);
  * again, a connect to a dead address waited out every SYN retry. */
 #define ARP_PROBES       3
 #define ARP_RETRANS_TICK TIMER_HZ
-static struct { netdev_t *dev; uint32_t ip; uint64_t next; int sent; } arp_pend[ARP_HOLD_SIZE];
+#define ARP_PEND_SIZE    8
+static struct { netdev_t *dev; uint32_t ip; uint64_t next; int sent; } arp_pend[ARP_PEND_SIZE];
 
 /* under arp_hold_lock */
 static int pend_find(netdev_t *dev, uint32_t ip)
 {
-    for (int i = 0; i < ARP_HOLD_SIZE; i++)
+    for (int i = 0; i < ARP_PEND_SIZE; i++)
         if (arp_pend[i].sent && arp_pend[i].ip == ip && arp_pend[i].dev == dev) return i;
     return -1;
 }
@@ -203,8 +172,8 @@ static int pend_start(netdev_t *dev, uint32_t ip)
     uint64_t f = spin_lock_irq(&arp_hold_lock);
     int i = pend_find(dev, ip), send = 0;
     if (i < 0) {
-        for (i = 0; i < ARP_HOLD_SIZE && arp_pend[i].sent; i++) ;
-        if (i < ARP_HOLD_SIZE) {
+        for (i = 0; i < ARP_PEND_SIZE && arp_pend[i].sent; i++) ;
+        if (i < ARP_PEND_SIZE) {
             arp_pend[i].dev = dev; arp_pend[i].ip = ip; arp_pend[i].sent = 1;
             arp_pend[i].next = kernel_ticks + ARP_RETRANS_TICK;
         }
@@ -225,12 +194,11 @@ static void pend_done(netdev_t *dev, uint32_t ip)
 /* Every tick: ask again, or give up on, the neighbours with no answer yet */
 static void arp_tick(void)
 {
-    for (int i = 0; i < ARP_HOLD_SIZE; i++) {
+    for (int i = 0; i < ARP_PEND_SIZE; i++) {
         uint64_t f = spin_lock_irq(&arp_hold_lock);
         netdev_t *dev = arp_pend[i].dev;
         uint32_t ip = arp_pend[i].ip;
         int act = 0;   /* 1: ask again, 2: give up */
-        skb_t *held = NULL;
         if (arp_pend[i].sent && kernel_ticks >= arp_pend[i].next) {
             if (arp_pend[i].sent < ARP_PROBES) {
                 arp_pend[i].sent++;
@@ -238,19 +206,15 @@ static void arp_tick(void)
                 act = 1;
             } else {
                 arp_pend[i].sent = 0;
-                for (int h = 0; h < ARP_HOLD_SIZE; h++)
-                    if (arp_held[h].skb && arp_held[h].ip == ip && arp_held[h].dev == dev) {
-                        held = arp_held[h].skb;
-                        arp_held[h].skb = NULL;
-                        break;
-                    }
                 act = 2;
             }
         }
         spin_unlock_irq(&arp_hold_lock, f);
         if (act == 1) { arp_want(dev, ip); arp_request(dev, ip); }   /* the entry may have been evicted */
-        if (act == 2) arp_unwant(dev, ip);
-        if (held) {
+        if (act != 2) continue;
+        arp_unwant(dev, ip);
+        skb_t *held;   /* each sender of what waited is told, as Linux's arp_error_report */
+        while ((held = neighq_take(dev, &ip, 4))) {
             ip_report_unreachable(dev->net_ns, held->data, held->len, 113 /* EHOSTUNREACH */);
             skb_free(held);
         }
