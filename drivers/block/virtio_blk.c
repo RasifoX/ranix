@@ -115,9 +115,16 @@ static uint16_t vio_inw(uint16_t b,  uint8_t r)  { (void)b;(void)r; return 0; }
  * buffer: header, data, status, as Linux's virtio_blk queues a whole bio. It
  * sent one 512-byte sector per request and waited for each, so a page was
  * eight round trips to the host and dpkg's fsyncs held a CPU for seconds
- * (softlockup reports during apt install). Polled, one request in flight. */
+ * (softlockup reports during apt install). One request in flight; the wait
+ * for it sleeps after a short spin. */
 #define VBLK_MAX_SECT 128   /* 64 KB a request: within QEMU's seg_max / size_max */
 static uint8_t vblk_data[VBLK_MAX_SECT * 512] __attribute__((aligned(4096)));
+
+static int vblk_used_moved(void *arg)
+{
+	vblk_priv_t *p = arg;
+	return *(volatile uint16_t *)&p->used->idx != p->last_used_idx;
+}
 
 static int vblk_xfer(vblk_priv_t *p, int write, uint64_t lba, uint8_t *buf, uint64_t count)
 {
@@ -153,13 +160,12 @@ static int vblk_xfer(vblk_priv_t *p, int write, uint64_t lba, uint8_t *buf, uint
 		__asm__ volatile("" ::: "memory");
 		vio_outw(p->iobase, VIRTIO_QUEUE_NOTIFY, 0);
 
-		uint32_t spin = 0;
-		while (p->used->idx == p->last_used_idx) {
-			cpu_relax();
-			if (++spin > 100000000) {
-				kprintf(KERN_ERR "virtio_blk: timeout lba=%llu\n", lba);
-				return -1;
-			}
+		/* a short spin, then sleep (block_wait): a CPU spinning here starves
+		 * the host thread that serves the queue (12-21: 5-15 s per request in
+		 * a loaded TCG boot, softlockups the whole time) */
+		if (block_wait(vblk_used_moved, p, 30000000000ULL) != 0) {
+			kprintf(KERN_ERR "virtio_blk: timeout lba=%llu\n", lba);
+			return -1;
 		}
 		p->last_used_idx = p->used->idx;
 		__asm__ volatile("" ::: "memory");

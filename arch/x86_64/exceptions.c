@@ -53,6 +53,7 @@ void exc_dispatch(arch_context_t *ctx)
 	if (ctx->vector == 2) kstat_inc(KSTAT_NMI);
 	/* the hard lockup detector's NMI; any other NMI is reported as before */
 	if (ctx->vector == 2 && nmi_watchdog_nmi(ctx, (int)arch_get_cpu_ctx()->cpu_id)) return;
+	if (ctx->vector == 2 && arch_cpu_probe_nmi(ctx)) return;
 
 	if ((ctx->cs & 3) == 3) {
 		process_t *cur = task_current();

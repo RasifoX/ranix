@@ -26,6 +26,7 @@ void pic8259_mask(uint32_t irq);
 #include <kernel/cpumask.h>
 #include <kernel/cmdline.h>
 #include <asm/nmi_watchdog.h>
+#include <kernel/ksyms.h>
 
 /* LAPIC register offsets */
 #define LAPIC_ID         0x020
@@ -744,4 +745,91 @@ void arch_smp_ap_roots(uint64_t *root0, uint64_t *root1)
 {
 	*root0 = 0;
 	*root1 = 0;
+}
+
+/*
+ * A CPU that takes no tick, asked why (kernel/sched.c wd_check). Time alone
+ * cannot tell an IRQ-off loop from a timer that is not armed, a LAPIC whose
+ * in-service register blocks the tick, or a vCPU the host does not run. An NMI
+ * gets through all of them but the last: the CPU writes down where it was and
+ * its timer and interrupt state, and the observer prints it. No answer to the
+ * NMI is itself the answer for the last case.
+ */
+#define MSR_TSC_DEADLINE_RD 0x6E0
+struct cpu_probe {
+	volatile int want, done;
+	uint64_t rip, cs, rflags;
+	uint32_t isr[8], irr[8], tpr, ppr, lvt, init, cur;
+	uint64_t dl, tsc, due, now;
+};
+static struct cpu_probe cpu_probes[MAX_CPUS];
+
+/* NMI path (exc_dispatch): 1 when the NMI was a probe's. */
+int arch_cpu_probe_nmi(arch_context_t *ctx)
+{
+	int cpu = (int)arch_get_cpu_ctx()->cpu_id;
+	if (cpu < 0 || cpu >= MAX_CPUS || !cpu_probes[cpu].want) return 0;
+	struct cpu_probe *p = &cpu_probes[cpu];
+	p->rip = ctx->rip; p->cs = ctx->cs; p->rflags = ctx->rflags;
+	for (int i = 0; i < 8; i++) {
+		p->isr[i] = lapic_read(0x100 + 0x10 * (uint32_t)i);
+		p->irr[i] = lapic_read(0x200 + 0x10 * (uint32_t)i);
+	}
+	p->tpr = lapic_read(0x080); p->ppr = lapic_read(0x0A0);
+	p->lvt = lapic_read(LAPIC_LVT_TIMER);
+	p->init = lapic_read(LAPIC_TIMER_INIT); p->cur = lapic_read(LAPIC_TIMER_CUR);
+	p->dl = lapic_dl[cpu] ? msr_get(MSR_TSC_DEADLINE_RD) : 0;
+	uint32_t lo, hi;
+	__asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+	p->tsc = ((uint64_t)hi << 32) | lo;
+	p->due = tick_due_ns[cpu]; p->now = mono_ns();
+	p->want = 0;
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+	p->done = 1;
+	return 1;
+}
+
+static void cpu_probe_print_vecs(const char *name, const uint32_t *w)
+{
+	kprintf(" %s", name);
+	int any = 0;
+	for (int i = 0; i < 256; i++)
+		if (w[i / 32] & (1u << (i % 32))) { kprintf("%s%02x", any ? "," : "=", i); any = 1; }
+	if (!any) kprintf("=-");
+}
+
+/* From the observer: three NMIs 20 ms apart, each answer on one line. */
+void arch_cpu_probe(int cpu)
+{
+	if ((!lapic && !x2apic) || cpu < 0 || cpu >= smp_ncpus || cpu >= MAX_CPUS) return;
+	struct cpu_probe *p = &cpu_probes[cpu];
+	for (int s = 0; s < 3; s++) {
+		p->done = 0;
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+		p->want = 1;
+		lapic_icr(cpu_apic_id[cpu], LVT_DM_NMI);   /* delivery mode NMI, vector ignored */
+		uint64_t t0 = mono_ns();
+		while (!p->done && mono_ns() - t0 < 100000000ULL) __asm__ volatile("pause" ::: "memory");
+		if (!p->done) {
+			p->want = 0;
+			kprintf(KERN_ERR "probe: cpu%d did not answer an NMI in 100 ms: not running\n", cpu);
+			return;
+		}
+		uint64_t off = 0;
+		const char *s_ = ksym_lookup(p->rip, &off);
+		kprintf(KERN_ERR "probe: cpu%d at ", cpu);
+		if (s_ && (p->cs & 3) == 0) kprintf("%s+0x%lx", s_, (unsigned long)off);
+		else kprintf("%p", (void *)p->rip);
+		kprintf(" %s IF=%d tpr=%x ppr=%x", (p->cs & 3) ? "user" : "kernel",
+		        (int)((p->rflags >> 9) & 1), p->tpr, p->ppr);
+		cpu_probe_print_vecs("isr", p->isr);
+		cpu_probe_print_vecs("irr", p->irr);
+		kprintf(" lvt=%x init=%u cur=%u", p->lvt, p->init, p->cur);
+		if (lapic_dl[cpu])
+			kprintf(" deadline %s%ld kcycles", p->dl ? "in " : "off ",
+			        p->dl ? (long)((int64_t)(p->dl - p->tsc) / 1000) : 0L);
+		kprintf(" tick due in %ld us\n", (long)((int64_t)(p->due - p->now) / 1000));
+		uint64_t t1 = mono_ns();
+		while (mono_ns() - t1 < 20000000ULL) __asm__ volatile("pause" ::: "memory");
+	}
 }

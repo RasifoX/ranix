@@ -149,6 +149,13 @@ void block_sd_name(char *out, size_t cap);
 /* The root device takes writes (kernel/rootfs.c; root= named it) */
 void block_root_writable(block_device_t *dev);
 block_device_t *block_device_find_part(const char *label);   /* by GPT label */
+
+/* A driver waiting for its device: 0 once done(arg) holds, -ETIMEDOUT after
+ * timeout_ns. A quick answer is caught by a short spin; past that, where the
+ * caller may sleep (a task, IRQs on, no spinlock), it sleeps in steps growing
+ * to 2 ms, so the CPU runs other work and takes its ticks, and under a
+ * hypervisor the host's device emulation gets the CPU it needs. */
+int block_wait(int (*done)(void *arg), void *arg, uint64_t timeout_ns);
 int  block_device_count(void);
 block_device_t *block_device_get(int index);
 

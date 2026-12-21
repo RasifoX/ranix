@@ -20,6 +20,8 @@
 #include <kernel/lib/rootspec.h>
 #include <kernel/fs/gpt.h>
 #include <kernel/fs/mbr.h>
+#include <kernel/irq.h>
+#include <kernel/time.h>
 
 #define BLKDEV_INIT_CAP 8
 /* Largest single block_read/write from the device node. A polled driver keeps
@@ -44,6 +46,32 @@ static int block_in_range(const block_device_t *dev, uint64_t lba, uint64_t coun
  * io-timeout-fail (sysfs, Linux's fail_io_timeout): the next N commands of
  * the disk time out without reaching it, so this path can be tried. */
 #define BLOCK_TRIES 5
+
+/* May a device wait sleep here: a task with the scheduler up, IRQs on, not in
+ * an interrupt, no spinlock held. Early boot and atomic callers spin. */
+static int block_may_sleep(void)
+{
+    process_t *t = task_current();
+    return t && t->pid && sched_running_now() && irq_enabled() && !in_irq_ctx() &&
+           spin_held_count() == 0;
+}
+
+#define BLOCK_WAIT_SPIN_NS  20000ULL      /* a cached answer comes within this */
+#define BLOCK_WAIT_STEP_MAX 2000000ULL    /* the longest sleep between looks */
+
+int block_wait(int (*done)(void *arg), void *arg, uint64_t timeout_ns)
+{
+    uint64_t start = mono_ns(), step = 50000;
+    int sleepy = block_may_sleep();
+    for (;;) {
+        if (done(arg)) return 0;
+        uint64_t now = mono_ns();
+        if (now - start >= timeout_ns) return done(arg) ? 0 : -ETIMEDOUT;
+        if (!sleepy || now - start < BLOCK_WAIT_SPIN_NS) { cpu_relax(); continue; }
+        task_sleep_until_ns(now + step);
+        if (step < BLOCK_WAIT_STEP_MAX) step *= 2;
+    }
+}
 
 enum { BIO_READ, BIO_WRITE, BIO_FLUSH };
 

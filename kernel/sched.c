@@ -328,6 +328,9 @@ void tick_register(tick_fn_t fn)
  * (kernel/sync.c), which panics as soon as the wait-for graph proves a
  * deadlock. */
 #define WD_PANIC_NS 60000000000ULL
+
+/* The frozen CPU's own account (x86: an NMI, arch/x86_64/smp.c); none elsewhere yet. */
+__attribute__((weak)) void arch_cpu_probe(int cpu) { (void)cpu; }
 struct wd_seen { uint64_t ticks, since; unsigned frozen; int told; };
 
 static void wd_check(struct wd_seen *w, int i, const char *stop)
@@ -358,6 +361,7 @@ static void wd_check(struct wd_seen *w, int i, const char *stop)
 		kprintf(KERN_ERR "sched: cpu%d took no tick for %lu ms in %s, pid=%d (%s) syscall=%d: "
 		        "IRQs off, or a vCPU off the host cpu\n", i,
 		        (unsigned long)((now - w->since) / 1000000ULL), where, pid, name, sc);
+		arch_cpu_probe(i);   /* where it is and why no tick comes, from the CPU itself */
 	}
 	if (now - w->since < WD_PANIC_NS) return;
 	kprintf(KERN_ERR "sched: cpu%d wedged in %s, pid=%d (%s) syscall=%d\n", i, where, pid, name, sc);
