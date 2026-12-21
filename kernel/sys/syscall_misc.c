@@ -543,8 +543,10 @@ static long mremap_fixed(process_t *p, uint64_t old_addr, size_t old_size, size_
 		else if (copy_to_user((void *)(new_addr + off), b, PAGE_SIZE) != 0) r = -ENOMEM;
 	}
 	kfree(b);
+	/* the copy gets the old protection back before the old goes: a copy that
+	 * stayed writable would widen what the caller mapped */
+	if (r == na && prot != (PROT_READ | PROT_WRITE) && sys_mprotect(new_addr, new_size, prot) < 0) r = -ENOMEM;
 	if (r != na) { sys_munmap(new_addr, new_size); return r; }
-	if (prot != (PROT_READ | PROT_WRITE)) sys_mprotect(new_addr, new_size, prot);
 	sys_munmap(old_addr, old_size);
 	return (long)new_addr;
 }
@@ -579,11 +581,19 @@ static long sys_mremap(uint64_t old_addr, size_t old_size, size_t new_size,
                        int flags, uint64_t new_addr)
 {
 	process_t *p = task_current();
-	if (new_size == 0 || (old_addr & (PAGE_SIZE - 1))) return -EINVAL;
-	/* MREMAP_FIXED below vm.mmap_min_addr, as mmap (moving there is not done yet) */
-	if ((flags & 2) && new_addr < MMAP_MIN_ADDR && !capable_task(p, CAP_SYS_RAWIO)) return -EPERM;
+	/* As Linux's mremap: the flags it knows and an aligned old_addr; then both
+	 * sizes page-rounded before anything is judged by them, so a size that
+	 * wraps to 0 is EINVAL (as a zero one: Linux's shared-memory duplicate is
+	 * not done here), as is an old range past the user range (Linux's munmap
+	 * of it); a new size past it is EINVAL for a fixed move and ENOMEM
+	 * otherwise (no room) */
+	if ((flags & ~3) || (old_addr & (PAGE_SIZE - 1))) return -EINVAL;
 	old_size = (old_size + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1);
 	new_size = (new_size + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1);
+	if (!new_size || !old_size || !access_ok((void *)old_addr, old_size)) return -EINVAL;
+	if (new_size > ARCH_USER_VA_END) return (flags & 2) ? -EINVAL : -ENOMEM;
+	/* MREMAP_FIXED below vm.mmap_min_addr, as mmap (moving there is not done yet) */
+	if ((flags & 2) && new_addr < MMAP_MIN_ADDR && !capable_task(p, CAP_SYS_RAWIO)) return -EPERM;
 	/* As Linux's vma_to_resize, on every path: nothing mapped at old_addr, or
 	 * an old range running past its mapping, is EFAULT. The moving paths said
 	 * EINVAL (LTP mremap03: one PROT_NONE page, an old size of several). The
