@@ -379,6 +379,14 @@ static int fault_file(vm_space_t *vs, vma_t *v, uint64_t vaddr, int is_write, ui
 		return VM_FAULT_SIGBUS;
 	}
 	int swrite = (v->flags & VMA_SHARED) && (v->flags & VMA_WRITE);
+	/* An active swap file's blocks are swap's: no store through a mapping may
+	 * reach them, as write(2) gets ETXTBSY (Linux: page_mkwrite refuses
+	 * IS_SWAPFILE, SIGBUS). A read maps the page read-only, so a later store
+	 * comes back through vm_fault's shared write path, which says the same. */
+	if (swrite && f->inode->swapfile) {
+		if (is_write) { spin_unlock_irq(&vs->fault_lock, lf); return VM_FAULT_SIGBUS; }
+		swrite = 0;
+	}
 	uint32_t mf = VM_USER | VM_READ | (swrite ? VM_WRITE : 0) | ((v->flags & VMA_EXEC) ? VM_EXEC : 0);
 	int own = !f->inode->fops->mmap_page;
 	/* fault-around, as Linux maps the cached pages near a fault: the empty
@@ -518,6 +526,7 @@ static int fault_resolve(process_t *p, uint64_t vaddr, int is_write, int may_kil
 		}
 		if (v->flags & VMA_SHARED) {
 			if (!(v->flags & VMA_WRITE)) goto out;   /* read-only shared: real protection fault */
+			if (v->file && v->file->inode->swapfile) { ret = VM_FAULT_SIGBUS; goto out; }   /* swap's blocks (fault_file) */
 			if (v->flags & VMA_MKWRITE) {
 				/* a shared copy of a file: its blocks first (they may need the
 				 * disk, so not under fault_lock); none left is SIGBUS, as Linux */

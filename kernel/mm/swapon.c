@@ -23,6 +23,7 @@
 #include <kernel/proc.h>
 #include <kernel/capabilities.h>
 #include <kernel/errno.h>
+#include <kernel/mm/filecopy.h>
 #include <kernel/kprintf.h>
 #include <kernel/config.h>
 #include <kernel/lib/string.h>
@@ -155,6 +156,7 @@ static long area_open(vfs_file_t *f, const char *kpath, int flags)
 	long r = area_device(&n, f, &bytes);
 	if (!r && n.bdev->ro) r = -EROFS;
 	if (!r) r = area_header(&n, f, bytes);
+	if (!r) r = filecopy_swap_claim(f->inode);   /* writes, truncate, fallocate: ETXTBSY until swapoff */
 	if (r) { area_free_arrays(&n); return r; }
 	n.file = f;
 	n.prio = (flags & SWAP_FLAG_PREFER) ? (flags & SWAP_FLAG_PRIO_MASK) : --auto_prio;
@@ -164,7 +166,6 @@ static long area_open(vfs_file_t *f, const char *kpath, int flags)
 	size_t pl = strlen(kpath);
 	if (pl >= sizeof(n.path)) pl = sizeof(n.path) - 1;
 	memcpy(n.path, kpath, pl);
-	f->inode->swapfile = 1;   /* writes, truncate, fallocate: ETXTBSY until swapoff */
 	uint64_t fl = spin_lock_irq(&swap_lock);
 	swap_areas[idx] = n;
 	spin_unlock_irq(&swap_lock, fl);

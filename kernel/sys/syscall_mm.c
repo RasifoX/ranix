@@ -649,11 +649,12 @@ static long mmap_file_copy(const mmap_file_t *m)
 	if (m->ro_shared) vf |= VMA_NOWRITE;
 	if (m->noexec) vf |= VMA_NOEXEC;
 	vma_replace(p, va, len, vf);
+	int fr;
 	if ((m->flags & MAP_SHARED) && !m->ro_shared && S_ISREG(f->inode->mode) && f->inode->fops->write &&
-	    filecopy_add(p->vm, va, len, f, m->off) != 0) {
+	    (fr = filecopy_add(p->vm, va, len, f, m->off)) != 0) {
 		drop_old_pages(p, va, len);
 		vma_clip(p, va, len);
-		return -ENOMEM;
+		return fr;
 	}
 	return (long)va;
 }

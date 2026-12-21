@@ -584,6 +584,7 @@ check "c-unlinknlink-shm"  "OK"                 "$(timeout 20 /bin/test_unlinknl
 check "c-removehook-shm"  "OK"                 "$(timeout 30 /bin/test_removehook /dev/shm 2>&1 | tail -1)"
 check "c-removehook-tmp"  "OK"                 "$(timeout 30 /bin/test_removehook /tmp 2>&1 | tail -1)"
 check "c-swapfile"        "OK"                 "$(timeout 60 /bin/test_swapfile /mnt /dev/shm 2>&1 | tail -1)"
+check "c-swapmapwb"       "OK"                 "$(timeout 60 /bin/test_swapmapwb /mnt 2>&1 | tail -1)"
 check "c-itimerreal"      "OK"                 "$(timeout 30 /bin/test_itimerreal 2>&1 | tail -1)"
 check "c-execbusy"        "OK"                 "$(timeout 30 /bin/test_execbusy 2>&1 | tail -1)"
 check "c-domainname"      "OK"                 "$(timeout 30 /bin/test_domainname 2>&1 | tail -1)"

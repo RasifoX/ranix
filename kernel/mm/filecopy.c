@@ -205,7 +205,8 @@ int filecopy_mkwrite(vm_space_t *vs, uint64_t va, uint64_t pa)
 		mutex_unlock(&fc_lock);
 	}
 	if (!f) return 0;
-	int r = f->inode && f->inode->fops && f->inode->fops->mkwrite ? f->inode->fops->mkwrite(f->inode, off, PAGE_SIZE) : 0;
+	int r = f->inode && f->inode->swapfile ? -ETXTBSY   /* swap's blocks: SIGBUS, as vm_fault's shared write */
+	      : f->inode && f->inode->fops && f->inode->fops->mkwrite ? f->inode->fops->mkwrite(f->inode, off, PAGE_SIZE) : 0;
 	fput(f);
 	return r;
 }
@@ -255,8 +256,15 @@ int filecopy_add(vm_space_t *vs, uint64_t va, uint64_t len, vfs_file_t *f, uint6
 	e->off  = off;
 	e->f    = f;
 	e->orig = orig;
-	atomic_fetch_add32((volatile uint32_t *)&f->refcount, 1);
 	mutex_lock(&fc_lock);
+	if (f->inode->swapfile) {   /* swap took the file meanwhile: its blocks are swap's (filecopy_swap_claim) */
+		mutex_unlock(&fc_lock);
+		while (got) buddy_free(orig[--got], 0);
+		kfree(orig);
+		kfree(e);
+		return -ETXTBSY;
+	}
+	atomic_fetch_add32((volatile uint32_t *)&f->refcount, 1);
 	e->next = fc_list;
 	fc_list = e;
 	mutex_unlock(&fc_lock);
@@ -266,4 +274,20 @@ oom:
 	kfree(orig);
 	kfree(e);
 	return -ENOMEM;
+}
+
+/* Swap may take a file only while no shared mapping of it writes back: from
+ * swapon on, the file's blocks hold other processes' pages, and a write-back
+ * there would overwrite them (write(2), truncate and fallocate already get
+ * ETXTBSY, and a new shared mapping is refused). Under fc_lock, so a mapping
+ * made at the same time either is seen here or sees the flag in
+ * filecopy_add. 0 with in->swapfile set, or -ETXTBSY. */
+int filecopy_swap_claim(struct vfs_inode *in)
+{
+	int busy = 0;
+	mutex_lock(&fc_lock);
+	for (filecopy_t *e = fc_list; e && !busy; e = e->next) busy = e->f->inode == in;
+	if (!busy) in->swapfile = 1;
+	mutex_unlock(&fc_lock);
+	return busy ? -ETXTBSY : 0;
 }
