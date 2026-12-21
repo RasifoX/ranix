@@ -632,7 +632,11 @@ static long mmap_file_copy(const mmap_file_t *m)
 		vfs_file_t tmp_f = *f;
 		tmp_f.pos = (off_t)file_off;
 		ssize_t nr = vfs_kread(&tmp_f, pg_virt, PAGE_SIZE);
-		(void)nr;
+		if (nr < 0) {   /* the file could not give the page (a dead disk): no mapping, never zeros in its place */
+			pmm_free(pg);
+			map_undo(p, va, v, len);
+			return nr;
+		}
 		file_off += PAGE_SIZE;
 
 		if (!(m->flags & MAP_SHARED)) anon_page_mark((uint64_t)pg);   /* a private copy */

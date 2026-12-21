@@ -10,9 +10,9 @@
  * Needs an ext4 disk mounted at /mnt (mini.sh DISK=64M) and its
  * /sys/block/DISK/io-timeout-fail (the next N commands time out). Checks:
  *  - two timeouts in a row: the read still returns the file's bytes;
- *  - every command timing out: read(2) fails with EIO, a mapped page gives
- *    SIGBUS, and a file whose extent index cannot be read is an error too,
- *    not a hole;
+ *  - every command timing out: read(2) fails with EIO, a mapping gives
+ *    SIGBUS when touched (or, where mmap copies the file in, fails with EIO),
+ *    and a file whose extent index cannot be read is an error too, not a hole;
  *  - after the link resets the disk works again.
  * Root. FAIL lines, then OK. */
 #define _GNU_SOURCE
@@ -127,13 +127,18 @@ static void retried(void)
 	check("both injected timeouts used", knob_left() == 0);
 }
 
+/* The disk dead from the start: nothing of f or g is in memory (a fresh
+ * mount), so reads and a mapping must go to the disk. A filesystem whose
+ * blocks are smaller than a page maps files by copying them in at mmap time
+ * (mm/filecopy.c): there the mmap itself is the read and fails with EIO; with
+ * a page cache the mmap succeeds and touching the page is SIGBUS (Linux).
+ * Either way the bytes are never zeros. */
 static void failed(void)
 {
 	unsigned char b[BS];
 	if (remount()) { check("remount", 0); return; }
 	int fd = open("/mnt/f", O_RDONLY), gd = open("/mnt/g", O_RDONLY);
-	unsigned char *m = mmap(NULL, 8 * BS, PROT_READ, MAP_SHARED, fd, 0);
-	check("open, mmap", fd >= 0 && gd >= 0 && m != MAP_FAILED);
+	check("open", fd >= 0 && gd >= 0);
 	knob(1000000);
 	errno = 0;
 	ssize_t r = pread(fd, b, BS, 5 * BS);
@@ -143,18 +148,25 @@ static void failed(void)
 	for (int i = 0; zeros && i < BS; i++) if (b[i]) zeros = 0;
 	if (r >= 0) printf("  extent index unreadable: read %zd bytes%s\n", r, zeros ? ", zeros" : "");
 	check("unreadable extent index is EIO, not a hole", r < 0 && errno == EIO);
-	struct sigaction sa = { .sa_handler = on_sig };
-	sigaction(SIGBUS, &sa, NULL);
-	sigaction(SIGSEGV, &sa, NULL);
-	got_sig = 0;
-	volatile unsigned char v = 0;
-	if (!sigsetjmp(jb, 1)) v = m[6 * BS + 1];
-	(void)v;
-	if (got_sig != SIGBUS) printf("  touching the page: signal %d, byte %d\n", got_sig, v);
-	check("mapped page of a dead disk is SIGBUS", got_sig == SIGBUS);
-	signal(SIGBUS, SIG_DFL); signal(SIGSEGV, SIG_DFL);
+	errno = 0;
+	unsigned char *m = mmap(NULL, 8 * BS, PROT_READ, MAP_SHARED, fd, 0);
+	if (m == MAP_FAILED) {
+		if (errno != EIO) printf("  mmap of a dead disk: %s\n", strerror(errno));
+		check("mmap of a dead disk fails with EIO or maps pages that fault", errno == EIO);
+	} else {
+		struct sigaction sa = { .sa_handler = on_sig };
+		sigaction(SIGBUS, &sa, NULL);
+		sigaction(SIGSEGV, &sa, NULL);
+		got_sig = 0;
+		volatile unsigned char v = 0;
+		if (!sigsetjmp(jb, 1)) v = m[6 * BS + 1];
+		(void)v;
+		if (got_sig != SIGBUS) printf("  touching the page: signal %d, byte %d\n", got_sig, v);
+		check("mapped page of a dead disk is SIGBUS", got_sig == SIGBUS);
+		signal(SIGBUS, SIG_DFL); signal(SIGSEGV, SIG_DFL);
+		munmap(m, 8 * BS);
+	}
 	knob(0);
-	munmap(m, 8 * BS);
 	close(fd); close(gd);
 }
 
