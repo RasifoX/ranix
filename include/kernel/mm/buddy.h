@@ -24,4 +24,5 @@ extern volatile uint64_t buddy_direct_reclaims;
 extern volatile int mm_reclaim_ready;
 /* clean caches given back for a failed allocation (kernel/mm/reclaim.c); pages */
 uint64_t mm_direct_reclaim(uint64_t want);
+uint64_t mm_reclaim_cache(uint64_t want);   /* the same, refused where a reclaim must not start */
 #endif

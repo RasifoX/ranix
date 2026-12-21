@@ -33,17 +33,26 @@
  * ramfs is the live root, so a size cap like Linux's half-of-RAM tmpfs rootfs
  * could be smaller than the system it holds; but with no bound at all, one
  * writer (test_fuzz: 1 GB by sendfile) left the OOM killer to take bystanders.
- * The reserve is what the rest of the system keeps: a sixteenth of RAM,
- * at least 16 MB. Nothing is held, so uncharging has nothing to give back. */
-#define RAMFS_RESERVE_MIN_PAGES 4096u
+ * The reserve is what the rest of the system keeps: a sixteenth of RAM, and
+ * never less than the high watermark, below which reclaim runs. It scales with
+ * the machine: a fixed 16 MB was a quarter of a 64 MB one, where systemd could
+ * not write the memfd it hands each service. The clean disk cache is not in
+ * use: it is taken back before a write is refused. Nothing is held, so
+ * uncharging has nothing to give back. */
+uint64_t vm_wmark_high(void);   /* kernel/mm/reclaim.c */
 
 static int ramfs_charge(void *ctx, uint64_t n)
 {
 	(void)ctx;
-	uint64_t reserve = buddy_total_pages() / 16;
-	if (reserve < RAMFS_RESERVE_MIN_PAGES) reserve = RAMFS_RESERVE_MIN_PAGES;
-	uint64_t need = (n + PAGE_SIZE - 1) / PAGE_SIZE;
-	return buddy_free_pages() < reserve + need ? -1 : 0;
+	uint64_t reserve = buddy_total_pages() / 16, high = vm_wmark_high();
+	if (reserve < high) reserve = high;
+	uint64_t need = reserve + (n + PAGE_SIZE - 1) / PAGE_SIZE;
+	uint64_t free = buddy_free_pages();
+	if (free >= need) return 0;
+	/* 1 MB at least, as a failed allocation asks: a page or two would only
+	 * fill this CPU's magazine, which buddy_free_pages does not count */
+	mm_reclaim_cache(need - free < 256 ? 256 : need - free);
+	return buddy_free_pages() < need ? -1 : 0;
 }
 
 static void ramfs_uncharge(void *ctx, uint64_t n) { (void)ctx; (void)n; }

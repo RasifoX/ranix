@@ -288,22 +288,28 @@ void buddy_free(uint64_t addr, int ord)
 volatile uint64_t buddy_direct_reclaims;   /* /proc/vmstat direct_reclaim */
 volatile int mm_reclaim_ready;             /* set once the per-CPU areas exist (kernel/main.c) */
 
-/* No block: give back clean file cache and try once more. Not from inside the heap
- * (no_reclaim) and not from a reclaim; the cache's own locks are only tried. */
+/* Give back want pages of clean file cache; the pages freed. Not from inside the
+ * heap (no_reclaim) and not from a reclaim; the cache's own locks are only tried. */
+uint64_t mm_reclaim_cache(uint64_t want)
+{
+	if (!mm_reclaim_ready) return 0;
+	cpu_context_t *c = arch_get_cpu_ctx();
+	if (!c || c->magic != 0xCAFEBABE || c->no_reclaim) return 0;
+	c->no_reclaim++;
+	uint64_t got = mm_direct_reclaim(want);
+	c->no_reclaim--;
+	return got;
+}
+
+/* No block: give back clean file cache and try once more. */
 static void *buddy_alloc_reclaim(int ord)
 {
-	if (!mm_reclaim_ready) return NULL;
-	cpu_context_t *c = arch_get_cpu_ctx();
-	if (!c || c->magic != 0xCAFEBABE || c->no_reclaim) return NULL;
 	uint64_t want = 1ULL << ord;
 	if (want < 256) want = 256;                    /* 1 MB at a time, not a page per failure */
 	/* a block of order > 0 needs its buddies free too: freed cache pages land
 	 * scattered, so a few rounds may be needed before two halves meet */
 	for (int round = 0; round < 8; round++) {
-		c->no_reclaim++;
-		uint64_t got = mm_direct_reclaim(want);
-		c->no_reclaim--;
-		if (!got) return NULL;
+		if (!mm_reclaim_cache(want)) return NULL;
 		atomic_fetch_add64(&buddy_direct_reclaims, 1);
 		uint64_t f = spin_lock_irq(&buddy_lock);
 		void *r = buddy_alloc_locked(ord);
