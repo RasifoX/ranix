@@ -142,9 +142,21 @@ int arp_neigh_get(int i, arp_neigh_t *out)
  * only the latest sent a fragmented datagram's last fragment alone. */
 static spinlock_t  arp_hold_lock = SPINLOCK_INIT;   /* the probes below */
 
-void arp_hold(netdev_t *dev, uint32_t ip, skb_t *skb) { neighq_hold(dev, &ip, 4, skb); }
-
 static void arp_flush(netdev_t *dev, uint32_t ip, const uint8_t *mac) { neighq_flush(dev, &ip, 4, mac, ETH_P_IP); }
+
+/* The answer may come between the caller's lookup and the packet's place in the
+ * queue: its flush then found nothing, so the table is read once more here (the
+ * answer completes the entry before it flushes). */
+void arp_hold(netdev_t *dev, uint32_t ip, skb_t *skb)
+{
+    uint8_t mac[6];
+    neighq_hold(dev, &ip, 4, skb);
+    uint64_t f = spin_lock_irq(&arp_tab_lock);
+    int i = tab_find(dev, ip), hit = i >= 0 && arp_table[i].state == ARP_COMPLETE;
+    if (hit) memcpy(mac, arp_table[i].mac, 6);
+    spin_unlock_irq(&arp_tab_lock, f);
+    if (hit) arp_flush(dev, ip, mac);
+}
 
 static void arp_request(netdev_t *dev, uint32_t ip);
 

@@ -211,6 +211,15 @@ int ndp_lookup(netdev_t *dev, const in6_addr_t *ip6, uint8_t *mac_out)
     return -1;
 }
 
+/* A packet waits for ip6's address; as arp_hold, the cache is read once more in
+ * case the answer came before the packet was in the queue. */
+void ndp_hold(netdev_t *dev, const in6_addr_t *ip6, skb_t *skb)
+{
+    uint8_t mac[6];
+    neighq_hold(dev, ip6->s6, 16, skb);
+    if (ndp_cache_get(ip6, mac) == 0) neighq_flush(dev, ip6->s6, 16, mac, ETH_P_IPV6);
+}
+
 /* ── message RX ──────────────────────────────────────────── */
 
 void ndp_rx_ns(netdev_t *dev, ipv6_hdr_t *ip6, const void *msg, uint16_t len)

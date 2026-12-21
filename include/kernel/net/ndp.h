@@ -13,6 +13,7 @@
  * Solicitation and returns -1 (the caller drops the packet and retries — like
  * arp_lookup). */
 int  ndp_lookup(netdev_t *dev, const in6_addr_t *ip6, uint8_t *mac_out);
+void ndp_hold(netdev_t *dev, const in6_addr_t *ip6, skb_t *skb);   /* waits for ip6's address, then leaves */
 
 /* Send a Router Solicitation (ff02::2) to prompt the router's advertisement. */
 void ndp_send_rs(netdev_t *dev);
