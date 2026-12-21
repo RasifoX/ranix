@@ -13,7 +13,8 @@
  * and its watchers get IN_MODIFY when a count changes. At memory.max the
  * cache is reclaimed too, so reading a file larger than the limit works.
  *
- * Here a child in a new cgroup writes a 64 MB file (charged to it), sets
+ * Here a child in a new cgroup writes a 64 MB file (smaller, at least 22 MB,
+ * when the disk has less room; charged to it), sets
  * memory.high to 16 MB and reads the file twice in 1 MB pieces, looking at
  * memory.current after each: it must stay within 4 MB of memory.high (a
  * piece, readahead and the 64 page charge batch of Linux fit in that) and
@@ -35,15 +36,18 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/wait.h>
 
 #define MB        (1024L * 1024L)
-#define FILE_MB   64
+#define FILE_MB   64    /* the file, or what the filesystem has room for */
+#define FILE_MIN  22    /* past memory.max (20 MB) with room: below this the test cannot work */
 #define HIGH      (16 * MB)
 #define MARGIN    (4 * MB)
 #define MAX       (20 * MB)
 
 static char cg[256], file[256];
+static long file_mb = FILE_MB;
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL " __VA_ARGS__); printf("\n"); fails++; } } while (0)
 
@@ -105,7 +109,7 @@ static long read_file(long *least)
 	}
 	close(fd);
 	free(buf);
-	CHECK(total == FILE_MB * MB, "read %ld bytes of %ld", total, FILE_MB * MB);
+	CHECK(total == file_mb * MB, "read %ld bytes of %ld", total, file_mb * MB);
 	return peak;
 }
 
@@ -119,7 +123,7 @@ static int child(void)
 	char *buf = malloc(MB);
 	int fd = open(file, O_RDWR | O_CREAT | O_TRUNC, 0600);
 	if (fd < 0 || !buf) { printf("FAIL create %s: %s\n", file, strerror(errno)); return 1; }
-	for (int i = 0; i < FILE_MB; i++) {
+	for (int i = 0; i < file_mb; i++) {
 		memset(buf, 'a' + i % 26, MB);
 		if (write(fd, buf, MB) != MB) { printf("FAIL write: %s\n", strerror(errno)); return 1; }
 	}
@@ -127,7 +131,7 @@ static int child(void)
 	close(fd);
 	free(buf);
 	long written = current();
-	CHECK(written > 32 * MB, "memory.current %ld after writing %d MB: the cache is not charged", written, FILE_MB);
+	CHECK(written > file_mb * MB / 2, "memory.current %ld after writing %ld MB: the cache is not charged", written, file_mb);
 
 	/* memory.high below the usage: reclaimed down to it at once */
 	if (put("memory.high", "16777216")) { printf("FAIL write memory.high\n"); return 1; }
@@ -137,7 +141,7 @@ static int child(void)
 	for (int pass = 0; pass < 2; pass++) {
 		long least, peak = read_file(&least);
 		CHECK(peak <= HIGH + MARGIN, "pass %d: memory.current reached %ld, memory.high %ld", pass, peak, HIGH);
-		CHECK(peak > HIGH / 2, "pass %d: memory.current only %ld reading %d MB", pass, peak, FILE_MB);
+		CHECK(peak > HIGH / 2, "pass %d: memory.current only %ld reading %ld MB", pass, peak, file_mb);
 	}
 	CHECK(event("high") > 0, "memory.events high %ld after reading past memory.high", event("high"));
 
@@ -164,7 +168,19 @@ static int child(void)
 
 int main(int argc, char **argv)
 {
+	setvbuf(stdout, NULL, _IONBF, 0);   /* the child's FAIL lines too, when stdout is a pipe */
 	const char *dir = argc > 1 ? argv[1] : "/mnt";
+	/* the file as large as the disk allows, up to FILE_MB (the suite's /mnt is a
+	 * 32 MB partition): what matters is that it is well past memory.high and max */
+	struct statvfs sv;
+	if (statvfs(dir, &sv) == 0) {
+		long room = (long)((sv.f_bavail * sv.f_frsize) / MB) - 1;   /* 1 MB for its block maps */
+		if (room < file_mb) file_mb = room;
+	}
+	if (file_mb < FILE_MIN) {
+		printf("FAIL %s has room for a %ld MB file, the test needs %d MB\nFAIL\n", dir, file_mb, FILE_MIN);
+		return 1;
+	}
 	/* where cgroup2 is mounted and writable; else mounted at /cgroup */
 	const char *root = "/sys/fs/cgroup";
 	char probe[64];
