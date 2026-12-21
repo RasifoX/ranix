@@ -1151,7 +1151,8 @@ static long mount_block_fs(const char *source, const char *ktarget, const char *
 	if (!S_ISDIR(mpd->inode->mode)) return -ENOTDIR;
 	/* ... and the same filesystem on the same mount point is EBUSY */
 	if (vfs_mounted_here(ktarget, bd)) return -EBUSY;
-	return vfs_mount_src(ktarget, fsname, bd, mflags, ksrc) == 0 ? 0 : -22;
+	int r = vfs_mount_src(ktarget, fsname, bd, mflags, ksrc);
+	return r == 0 || r == -EBUSY ? r : -22;
 }
 
 static long sys_mount_in(const char *source, const char *target, const char *fstype,

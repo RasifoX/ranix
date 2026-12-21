@@ -76,7 +76,7 @@ static int fsctx_close(vfs_file_t *f)
 	fs_ctx_t *c = f->inode ? f->inode->priv : NULL;
 	if (!c) return 0;
 	f->inode->priv = NULL;
-	if (c->m) vfs_mount_put(c->m);
+	if (c->m) vfs_mount_ctx_put(c->m);
 	kfree(c);
 	return 0;
 }
@@ -186,9 +186,11 @@ static int fsctx_create(fs_ctx_t *c)
 		if (bd->ro_user && !(fl & MS_RDONLY)) return -EACCES;
 		data = bd;
 	}
-	vfs_mount_t *m = vfs_mount_new_detached(c->fstype, data, mnt_flags_of(fl), c->source);
-	if (!m) return -EINVAL;
+	int err = -EINVAL;
+	vfs_mount_t *m = vfs_mount_new_detached(c->fstype, data, mnt_flags_of(fl), c->source, &err);
+	if (!m) return err;
 	vfs_mount_hold(m);
+	vfs_mount_ctx_hold(m);
 	c->m = m;
 	return 0;
 }
@@ -448,8 +450,9 @@ static long sys_fspick(int dfd, const char *upath, unsigned int flags)
 	memcpy(c->source, m->source, sizeof c->source - 1 < sizeof m->source ? sizeof c->source - 1 : sizeof m->source);
 	c->m = m;
 	c->picked = 1;
+	vfs_mount_ctx_hold(m);
 	int fd = fsctx_fd(c, flags & FSPICK_CLOEXEC);
-	if (fd < 0) { vfs_mount_put(m); kfree(c); }
+	if (fd < 0) { vfs_mount_ctx_put(m); kfree(c); }
 	return fd;
 }
 

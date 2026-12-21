@@ -83,11 +83,32 @@ typedef struct block_device {
      * at zero has nothing of it in use: a hot-plug driver may then give the
      * registered device to new hardware instead of registering another. */
     volatile int users;
+
+    /* Who has the device for itself (block_claim), as Linux's bd_holder: the
+     * filesystems mounted from it, or one exclusive opener (O_EXCL on the node,
+     * as mkfs and fsck do). The two shut each other out, and a claim on a
+     * partition or on its disk shuts out the other kind on the whole chain.
+     * Under block.c's lock. */
+    const void *excl;        /* the exclusive opener here, NULL if none */
+    int         fs_holds;    /* filesystem holds here: mounts and their open files */
+    int         sub_excl;    /* exclusive openers on partitions of this disk */
+    int         sub_fs;      /* filesystem holds on partitions of this disk */
 } block_device_t;
 
 int  block_device_register(block_device_t *dev);
 int  block_is_device(const void *p);
 void block_get(block_device_t *dev);
+/* A filesystem's hold on its device: block_fs_claim when it is mounted (-EBUSY
+ * while an exclusive opener has it), block_fs_get for each further holder of an
+ * already mounted one (a namespace copy, a bind, a file open on it), block_fs_put
+ * for each. They count as block_get/block_put users too. */
+int  block_fs_claim(block_device_t *dev);
+void block_fs_get(block_device_t *dev);
+void block_fs_put(block_device_t *dev);
+/* The node opened with O_EXCL: holder has the device alone until released;
+ * -EBUSY while a filesystem or another exclusive opener has it. */
+int  block_excl_claim(block_device_t *dev, const void *holder);
+void block_excl_release(block_device_t *dev, const void *holder);
 void block_put(block_device_t *dev);
 /* A registered disk now stands for other media: its partitions empty until probed
  * again, its protection back as for a new disk. The caller has set name, size,

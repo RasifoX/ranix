@@ -348,11 +348,19 @@ static int blkdev_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
     return bd->ioctl ? bd->ioctl(bd, cmd, arg) : -ENOTTY;
 }
 
-/* An open node keeps its disk from being handed to other hardware. */
+/* An open node keeps its disk from being handed to other hardware. O_EXCL asks
+ * for the disk alone (mkfs, fsck): EBUSY while it is mounted, and no mount
+ * until this file is closed. f->priv marks the file that holds the claim. */
 static int blkdev_open(vfs_inode_t *inode, vfs_file_t *f, int flags)
 {
-    (void)f; (void)flags;
-    if (inode && inode->priv) block_get(inode->priv);
+    block_device_t *bd = inode ? inode->priv : NULL;
+    if (!bd) return 0;
+    if (flags & O_EXCL) {
+        int r = block_excl_claim(bd, f);
+        if (r) return r;
+        f->priv = f;
+    }
+    block_get(bd);
     return 0;
 }
 
@@ -360,6 +368,7 @@ static int blkdev_close(vfs_file_t *f)
 {
     block_device_t *bd = f->inode ? f->inode->priv : NULL;
     if (!bd) return 0;
+    if (f->priv == f) block_excl_release(bd, f);
     block_put(bd);
     if (bd->last_close && bd->users == 0) bd->last_close(bd);
     return 0;
@@ -718,6 +727,70 @@ void block_put(block_device_t *dev)
 {
     for (block_device_t *b = dev; b; b = b->parent)
         __atomic_sub_fetch(&b->users, 1, __ATOMIC_SEQ_CST);
+}
+
+/* ── claims: mounted filesystems against exclusive openers ── */
+
+static int ancestors_hold(const block_device_t *dev, int fs)
+{
+    for (const block_device_t *a = dev->parent; a; a = a->parent)
+        if (a->excl || (fs && a->fs_holds)) return 1;
+    return 0;
+}
+
+static void fs_count(block_device_t *dev, int delta)
+{
+    dev->fs_holds += delta;
+    for (block_device_t *a = dev->parent; a; a = a->parent) a->sub_fs += delta;
+}
+
+int block_fs_claim(block_device_t *dev)
+{
+    uint64_t f = spin_lock_irq(&block_lock);
+    int ok = !dev->excl && !dev->sub_excl && !ancestors_hold(dev, 0);
+    if (ok) fs_count(dev, 1);
+    spin_unlock_irq(&block_lock, f);
+    if (!ok) return -EBUSY;
+    block_get(dev);
+    return 0;
+}
+
+void block_fs_get(block_device_t *dev)
+{
+    uint64_t f = spin_lock_irq(&block_lock);
+    fs_count(dev, 1);
+    spin_unlock_irq(&block_lock, f);
+    block_get(dev);
+}
+
+void block_fs_put(block_device_t *dev)
+{
+    uint64_t f = spin_lock_irq(&block_lock);
+    if (dev->fs_holds > 0) fs_count(dev, -1);
+    spin_unlock_irq(&block_lock, f);
+    block_put(dev);
+}
+
+int block_excl_claim(block_device_t *dev, const void *holder)
+{
+    uint64_t f = spin_lock_irq(&block_lock);
+    int ok = !dev->excl && !dev->fs_holds && !dev->sub_fs && !dev->sub_excl && !ancestors_hold(dev, 1);
+    if (ok) {
+        dev->excl = holder;
+        for (block_device_t *a = dev->parent; a; a = a->parent) a->sub_excl++;
+    }
+    spin_unlock_irq(&block_lock, f);
+    return ok ? 0 : -EBUSY;
+}
+
+void block_excl_release(block_device_t *dev, const void *holder)
+{
+    uint64_t f = spin_lock_irq(&block_lock);
+    if (dev->excl == holder) {
+        dev->excl = NULL;
+        for (block_device_t *a = dev->parent; a; a = a->parent) a->sub_excl--;
+    }
+    spin_unlock_irq(&block_lock, f);
 }
 
 void block_device_rebind(block_device_t *dev)

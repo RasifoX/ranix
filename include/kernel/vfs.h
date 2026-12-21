@@ -536,6 +536,8 @@ typedef struct vfs_mount {
     char               source[128];   /* what mount(2) was given (Linux mnt_devname): "/dev/sda3",
                                        * "tmpfs", "none"; a bind keeps its source's */
     uint32_t           files;         /* open files opened through this entry: umount is EBUSY */
+    uint32_t           ctx_holds;     /* of files, filesystem contexts (fsopen, fspick): they keep
+                                       * the entry readable but, as on Linux, do not keep it mounted */
     uint32_t           writers;       /* of those, open for writing: a read-only remount is EBUSY */
     int                gone;          /* out of its table; the last of files frees it */
     int                detached;      /* made by fsmount/open_tree, in no table yet: the files
@@ -658,7 +660,7 @@ mnt_namespace_t *nsfile_to_mnt(struct vfs_file *f);
 int              vfs_move_mount(const char *src, const char *target);   /* MS_MOVE */
 /* The new mount API's detached mounts (kernel/sys/syscall_mountapi.c) */
 vfs_mount_t     *vfs_mount_new_detached(const char *fstype, void *data, unsigned long flags,
-                                         const char *source);   /* fsconfig CMD_CREATE: data as mount(2)'s fill */
+                                         const char *source, int *err);   /* fsconfig CMD_CREATE: data as mount(2)'s fill; *err -EBUSY: the disk is another's */
 vfs_mount_t     *vfs_mount_clone_detached(const char *path, unsigned long flags);   /* open_tree CLONE */
 vfs_mount_t     *vfs_mount_clone_detached_at(vfs_dentry_t *d, unsigned long flags);
 int              vfs_mount_fd(vfs_mount_t *m, int cloexec);   /* an O_PATH fd on its root */
@@ -666,6 +668,8 @@ int              vfs_mount_attach(vfs_mount_t *m, const char *target);   /* move
 vfs_mount_t     *vfs_mount_rooted(const char *path);   /* the mount path is the root of, held; NULL none */
 void             vfs_mount_hold(vfs_mount_t *m);
 void             vfs_mount_put(vfs_mount_t *m);        /* a detached one goes with its last holder */
+void             vfs_mount_ctx_hold(vfs_mount_t *m);   /* a hold already taken becomes a context's */
+void             vfs_mount_ctx_put(vfs_mount_t *m);    /* a context's hold, released */
 int              vfs_mount_set_flags(vfs_mount_t *m, unsigned long set, unsigned long clr);   /* -EBUSY */
 int              vfs_mount_set_flags_below(vfs_mount_t *m, unsigned long set, unsigned long clr);   /* and its submounts */
 /* pivot_root moved the caller's root from old_root to new_root (at knew; put_old

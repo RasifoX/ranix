@@ -1314,7 +1314,7 @@ static void *dentry_bdev_get(vfs_dentry_t *d)
 		for (vfs_mount_t *m = ns->mounts; m; m = m->next)
 			if (m->root == d) {
 				found = 1;
-				if (m->bdev) { bd = m->bdev; block_get(bd); }
+				if (m->bdev) { bd = m->bdev; block_fs_get(bd); }
 				break;
 			}
 	spin_unlock_irq(&vfs_lock, f);
@@ -1533,7 +1533,7 @@ static void mount_writer_drop(vfs_file_t *f)
 static void file_free(vfs_file_t *f)
 {
 	if (f->at) { dentry_unhold(f->at->d ? f->at->d : f->at->start); kfree(f->at); }
-	if (f->bdev) block_put(f->bdev);
+	if (f->bdev) block_fs_put(f->bdev);
 	mount_writer_drop(f);
 	mount_unhold(f->mnt);
 	kfree(f->lpath);
@@ -2614,7 +2614,7 @@ mnt_namespace_t *mnt_ns_clone(mnt_namespace_t *old, struct user_namespace *owner
 		*nm = *m;
 		nm->fstype = nm->fstype_name;   /* re-point to this copy's own buffer */
 		if (nm->get_sb) nm->get_sb(nm->priv);   /* shared sb gains a reference */
-		if (nm->bdev) block_get(nm->bdev);
+		if (nm->bdev) block_fs_get(nm->bdev);
 		if (nm->mountpoint) nm->mountpoint->pins++;
 		if (nm->pin_root)   nm->root->pins++;
 		if (to_slave && nm->prop_group) { nm->prop_master = nm->prop_group; nm->prop_group = 0; }
@@ -2629,7 +2629,7 @@ mnt_namespace_t *mnt_ns_clone(mnt_namespace_t *old, struct user_namespace *owner
 
 static void mount_release(vfs_mount_t *m)
 {
-	if (m->bdev) block_put(m->bdev);
+	if (m->bdev) block_fs_put(m->bdev);
 	kfree(m);
 }
 
@@ -2714,9 +2714,10 @@ static void mount_set_source(vfs_mount_t *m, const char *source, void *data)
 	m->source[a + b] = '\0';
 }
 
-/* A filled mount of fstype with no place in any tree yet; NULL on failure. */
+/* A filled mount of fstype with no place in any tree yet; NULL on failure, and
+ * then *err (if given) -EBUSY when the disk is another's. */
 static vfs_mount_t *mount_alloc(const char *path, const char *fstype, void *data, unsigned long flags,
-                                const char *source)
+                                const char *source, int *err)
 {
 	uint64_t f = spin_lock_irq(&vfs_lock);
 
@@ -2752,6 +2753,7 @@ static vfs_mount_t *mount_alloc(const char *path, const char *fstype, void *data
 	mnt->bdev       = NULL;
 	mnt->expire_mark = 0;
 	mnt->files      = 0;
+	mnt->ctx_holds  = 0;
 	mnt->gone       = 0;
 	mnt->mnt_id     = __atomic_add_fetch(&mnt_id_next, 1, __ATOMIC_SEQ_CST);
 	mnt->under_id   = 0;
@@ -2768,11 +2770,18 @@ static vfs_mount_t *mount_alloc(const char *path, const char *fstype, void *data
 	}
 	mount_set_source(mnt, source, data);
 
-	if (fill(mnt, data) != 0) { kfree(mnt); return NULL; }
-	if (data && block_is_device(data)) {
-		mnt->bdev = data;
-		block_get(data);
+	/* The disk is the filesystem's from before it is read: an exclusive opener
+	 * (mkfs) has it alone, and a mounted one is not given to such an opener. */
+	block_device_t *bd = data && block_is_device(data) ? data : NULL;
+	if (bd && block_fs_claim(bd)) { kfree(mnt); if (err) *err = -EBUSY; return NULL; }
+	int fr = fill(mnt, data);
+	if (fr) {
+		if (bd) block_fs_put(bd);
+		kfree(mnt);
+		if (err && fr == -EBUSY) *err = fr;
+		return NULL;
 	}
+	mnt->bdev = bd;
 	return mnt;
 }
 
@@ -2816,8 +2825,9 @@ int vfs_mount_flags(const char *path, const char *fstype, void *data, unsigned l
 int vfs_mount_src(const char *path, const char *fstype, void *data, unsigned long flags,
                   const char *source)
 {
-	vfs_mount_t *mnt = mount_alloc(path, fstype, data, flags, source);
-	if (!mnt) return -1;
+	int err = -1;
+	vfs_mount_t *mnt = mount_alloc(path, fstype, data, flags, source, &err);
+	if (!mnt) return err;
 
 	mnt_namespace_t *mns = current_mnt_ns();
 	uint64_t f = spin_lock_irq(&vfs_lock);
@@ -2858,7 +2868,7 @@ int vfs_mount_src(const char *path, const char *fstype, void *data, unsigned lon
  * allocated, as Linux keeps rootfs underneath. Boot only, before init. */
 int vfs_mount_root(const char *fstype, void *data, unsigned long flags, const char *source)
 {
-	vfs_mount_t *mnt = mount_alloc("/", fstype, data, flags, source);
+	vfs_mount_t *mnt = mount_alloc("/", fstype, data, flags, source, NULL);
 	if (!mnt) return -1;
 	mnt_namespace_t *mns = current_mnt_ns();
 	uint64_t f = spin_lock_irq(&vfs_lock);
@@ -2876,7 +2886,7 @@ int vfs_mount_root(const char *fstype, void *data, unsigned long flags, const ch
 vfs_mount_t *vfs_mount_at(mnt_namespace_t *ns, vfs_dentry_t *mp, const char *path,
                           const char *fstype, void *data, unsigned long flags)
 {
-	vfs_mount_t *mnt = mount_alloc(path, fstype, data, flags, NULL);
+	vfs_mount_t *mnt = mount_alloc(path, fstype, data, flags, NULL, NULL);
 	if (!mnt) return NULL;
 	uint64_t f = spin_lock_irq(&vfs_lock);
 	mnt->mountpoint = mp;
@@ -2916,7 +2926,7 @@ static void mount_hold_tree(vfs_mount_t *m, vfs_dentry_t *d)
 	else mount_set_source(m, NULL, NULL);
 	if (src && src->bdev) {                /* a bind keeps the disk in use as well */
 		m->bdev = src->bdev;
-		block_get(m->bdev);
+		block_fs_get(m->bdev);
 	}
 	spin_unlock_irq(&vfs_lock, f);
 }
@@ -3057,9 +3067,9 @@ static void detached_unlink(vfs_mount_t *m)
 }
 
 vfs_mount_t *vfs_mount_new_detached(const char *fstype, void *data, unsigned long flags,
-                                    const char *source)
+                                    const char *source, int *err)
 {
-	vfs_mount_t *m = mount_alloc("", fstype, data, flags, source);
+	vfs_mount_t *m = mount_alloc("", fstype, data, flags, source, err);
 	if (!m) return NULL;
 	if (!m->root) { mount_release(m); return NULL; }
 	detached_link(m);
@@ -3102,6 +3112,21 @@ void vfs_mount_hold(vfs_mount_t *m)
 
 void vfs_mount_put(vfs_mount_t *m)
 {
+	mount_unhold(m);
+}
+
+void vfs_mount_ctx_hold(vfs_mount_t *m)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	m->ctx_holds++;
+	spin_unlock_irq(&vfs_lock, f);
+}
+
+void vfs_mount_ctx_put(vfs_mount_t *m)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	m->ctx_holds--;
+	spin_unlock_irq(&vfs_lock, f);
 	mount_unhold(m);
 }
 
@@ -3972,7 +3997,7 @@ static int umount_one(const char *path, int detach, int expire)
 	if (!busy && !detach && mnt->busy && !mnt->pin_root && root != root_dentry) busy = mnt->busy(mnt->priv);
 	/* a file opened through this entry (Linux: the vfsmount is held), whichever
 	 * other entries show the same filesystem */
-	if (!busy && !detach && mnt->files && root != root_dentry) busy = 1;
+	if (!busy && !detach && mnt->files > mnt->ctx_holds && root != root_dentry) busy = 1;
 	if (busy) { spin_unlock_irq(&vfs_lock, f); return -EBUSY; } /* EBUSY */
 	/* Linux do_umount MNT_EXPIRE: the first call on an unused mount only marks
 	 * it (xchg of mnt_expiry_mark) and says EAGAIN; the next one goes through */
@@ -4015,11 +4040,11 @@ vfs_mount_t *vfs_mount_copy_locked(const vfs_mount_t *m)
 	*nm = *m;
 	nm->fstype = nm->fstype_name;
 	if (nm->get_sb) nm->get_sb(nm->priv);
-	if (nm->bdev) block_get(nm->bdev);
+	if (nm->bdev) block_fs_get(nm->bdev);
 	if (nm->mountpoint) nm->mountpoint->pins++;
 	if (nm->pin_root) nm->root->pins++;
 	nm->mnt_id = __atomic_add_fetch(&mnt_id_next, 1, __ATOMIC_SEQ_CST);
-	nm->files = nm->writers = 0;
+	nm->files = nm->writers = nm->ctx_holds = 0;
 	nm->gone = nm->detached = nm->expire_mark = 0;
 	nm->next = NULL;
 	return nm;
@@ -4416,7 +4441,7 @@ vfs_file_t *vfs_file_reopen(vfs_file_t *of, int flags)
 	f->opened_root = of->opened_root;
 	memcpy(f->path, of->path, sizeof(f->path));
 	f->bdev = of->bdev;
-	if (f->bdev) block_get(f->bdev);
+	if (f->bdev) block_fs_get(f->bdev);
 	f->mnt = of->mnt;
 	mount_rehold(f->mnt);
 	mount_writer_take(f);
@@ -4425,7 +4450,7 @@ vfs_file_t *vfs_file_reopen(vfs_file_t *of, int flags)
 	vfs_fops_t *ops = f->inode->fops;
 	if (ops && ops->open && ops->open(f->inode, f, f->flags) != 0) {
 		vfs_inode_drop_open(f->inode);
-		if (f->bdev) block_put(f->bdev);
+		if (f->bdev) block_fs_put(f->bdev);
 		mount_writer_drop(f);
 		mount_unhold(f->mnt);
 		kfree(f);

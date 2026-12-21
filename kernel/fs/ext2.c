@@ -6161,13 +6161,24 @@ int ext2_mount(vfs_mount_t *mnt, void *data)
 	block_device_t *bdev = data;
 	if (!bdev) return -1;
 
+	/* The filesystem still mounted from this disk is shared, as Linux's one
+	 * superblock per device. One that is only kept by files left open after a
+	 * lazy unmount is not mounted again: the disk may have been written since
+	 * its caches were read, and a second instance beside it would write the
+	 * same blocks. EBUSY until those files are closed. */
 	ext2_fs_t *live = NULL;
+	int shared = 0;
 	uint64_t lf = spin_lock_irq(&ext2_all_spin);
 	for (ext2_fs_t *x = ext2_all; x && !live; x = x->next)
 		if (x->bdev == bdev && !x->dead) live = x;
-	if (live) ext2_get_sb(live);
+	if (live) {
+		uint64_t rf = spin_lock_irq(&live->ref_lock);
+		if (live->mounts) { live->mounts++; shared = 1; }
+		spin_unlock_irq(&live->ref_lock, rf);
+	}
 	spin_unlock_irq(&ext2_all_spin, lf);
-	if (live) return ext2_mount_shared(mnt, live);
+	if (shared) return ext2_mount_shared(mnt, live);
+	if (live) return -EBUSY;
 
 	/* superblock at byte 1024, i.e. LBA 2 for 512-byte sectors */
 	uint8_t *sb_buf = ext2_alloc_page();
