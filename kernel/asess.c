@@ -13,6 +13,7 @@
 #include <kernel/sync.h>
 #include <kernel/vfs.h>
 #include <kernel/mm/swap.h>
+#include <kernel/net/net.h>
 #include <kernel/errno.h>
 #include <kernel/termios_abi.h>
 
@@ -50,6 +51,7 @@ typedef struct asess {
 	int             *keep;          /* fds surviving into the child */
 	uint32_t         nkeep;
 	uint32_t         denied;
+	uint32_t         net_mode;      /* ASESS_NET_*: what the session's network is */
 	struct { int nr; int pid; int rule; } recent[ASESS_DENIALS_KEPT];   /* ring, by denied */
 	char             label[ASESS_LABEL_MAX];
 	struct asess    *next;
@@ -246,6 +248,19 @@ void *asess_cgroup(asess_t *s)
 
 /* Runs on the caller, on a child nothing can reach yet. p->asess comes last, in
  * asess_fork, so a failure here leaves no half-entered task. */
+/* The session's network namespace is new, and a new one's loopback starts down,
+ * as Linux's. The session's setup is what userspace (bwrap, systemd) does after
+ * unshare(CLONE_NEWNET), done here because the session is made by the kernel:
+ * each net_mode is set up to what its contract in uapi/asess.h says. */
+static void asess_net_setup(net_namespace_t *ns, uint32_t mode)
+{
+	switch (mode) {
+	case ASESS_NET_NONE:   /* loopback only: lo up with 127.0.0.1 and ::1 */
+		net_set_admin_up(&ns->lo, 1);
+		break;
+	}
+}
+
 int asess_prepare_child(process_t *c, asess_t *s)
 {
 	/* c->fds is private now, so no sibling of the caller can swap a file in
@@ -264,6 +279,7 @@ int asess_prepare_child(process_t *c, asess_t *s)
 	c->no_new_privs = 1;
 
 	fd_table_keep_only(c->fds, s->keep, (int)s->nkeep);
+	asess_net_setup(c->net_ns, s->net_mode);
 
 	mnt_ns_put(c->mnt_ns);
 	c->mnt_ns = mnt_ns_get(s->mnt_ns);
@@ -620,6 +636,7 @@ static long asess_create(const void *uattr, size_t size)
 	memset(s, 0, sizeof(*s));
 	s->refcount = 1;
 	s->max_tasks = a.max_tasks ? a.max_tasks : ASESS_DEFAULT_TASKS;
+	s->net_mode = a.net_mode;
 	memcpy(s->label, a.label, sizeof(s->label));
 	s->label[sizeof(s->label) - 1] = '\0';
 
