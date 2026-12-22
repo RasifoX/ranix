@@ -5265,8 +5265,8 @@ int vfs_open_fds(fd_table_t *fds, uid_t uid, gid_t gid, mode_t umask,
 }
 
 /* O_CREAT of a name the walk did not find: make it in its parent directory.
- * 0 with *dp and *inp set; 1 when someone made it meanwhile (the caller walks
- * again, once); else -errno. */
+ * 0 with *dp and *inp set; 1 when someone made it meanwhile and the caller is to
+ * walk again (open_again); else -errno. */
 static mode_t prepare_mode(const vfs_inode_t *dir, mode_t mode, mode_t umask);   /* below */
 
 /* Linux may_open's inode-flag rules for a file that is there: O_TRUNC is a write
@@ -5295,6 +5295,30 @@ static int open_refused(vfs_inode_t *inode, int flags, unsigned long mflags, int
 	return 0;
 }
 
+/* An open with O_CREAT gives a file, whatever other tasks do to the name. Made since the
+ * walk looked (the filesystem says EEXIST), or its file removed before it was open
+ * (ESTALE): the open goes again, as one that came a moment later. Each of the two has
+ * its own last time here. The first time always; after that a change of the name must
+ * have come since the last: a name that no walk shows and the filesystem says is there
+ * is not waited for. ended: name_ended, read before the filesystem said so. dir NULL:
+ * not known any more, and it is the first time only. */
+typedef struct { int seen; uint32_t ended; } open_miss_t;
+
+static int open_again(open_miss_t *last, const vfs_inode_t *dir, const char *name, uint32_t ended)
+{
+	int go = !last->seen;
+	last->seen = 1;
+	if (dir) {
+		const char *key = name_key(dir, name);
+		const name_bucket_t *b = name_bucket(dir->i_sb, dir->ino, key);
+		uint64_t f = spin_lock_irq(&vfs_lock);
+		go |= b->ended != last->ended || name_changing(b, dir, key);
+		spin_unlock_irq(&vfs_lock, f);
+		last->ended = ended;
+	}
+	return go && !fatal_signal_pending(task_current());
+}
+
 /* dir's filesystem makes the regular file name in it. *held: that file, whatever the
  * name leads to by now, until create_unhold; NULL from a filesystem that cannot hand
  * it over, and then the name is looked up */
@@ -5314,7 +5338,7 @@ static void create_unhold(vfs_inode_t *in)
 }
 
 static int open_create(const char *path, uid_t uid, gid_t gid, mode_t umask, mode_t mode,
-                       char *rp, int raced, unsigned long mflags, vfs_dentry_t **dp, vfs_inode_t **inp, vfs_inode_t **held)
+                       char *rp, open_miss_t *made, unsigned long mflags, vfs_dentry_t **dp, vfs_inode_t **inp, vfs_inode_t **held)
 {
 	/* find parent directory */
 	const char *fname;
@@ -5346,7 +5370,7 @@ static int open_create(const char *path, uid_t uid, gid_t gid, mode_t umask, mod
 	if (cr != 0) {
 		kfree(dir_path);
 		/* someone created it since the walk: this is then a plain open */
-		if (cr == -17 && !raced) return 1;
+		if (cr == -17 && made && open_again(made, parent->inode, fname, ended)) return 1;
 		return cr < -1 ? cr : -5;   /* -1 is a filesystem's bare failure, not EPERM */
 	}
 
@@ -5371,7 +5395,7 @@ static int open_create(const char *path, uid_t uid, gid_t gid, mode_t umask, mod
  * where it points and the file is made there (not with O_EXCL, whose walk stops at
  * the link, Linux open(2)): link is what the walk says of it, WALK_LINK_*, 0 for no link. As open_create. */
 static int open_missing(const char *path, uid_t uid, gid_t gid, mode_t umask, mode_t mode, int flags, int link,
-                        char *rp, int raced, unsigned long mflags, vfs_dentry_t **dp, vfs_inode_t **inp, vfs_inode_t **held)
+                        char *rp, open_miss_t *made, unsigned long mflags, vfs_dentry_t **dp, vfs_inode_t **inp, vfs_inode_t **held)
 {
 	char *at = NULL;   /* the target's path: rp is written again below */
 	if (!(flags & O_EXCL)) {
@@ -5387,7 +5411,8 @@ static int open_missing(const char *path, uid_t uid, gid_t gid, mode_t umask, mo
 			memcpy(at, rp, strlen(rp) + 1);
 		}
 	}
-	int cr = open_create(at ? at : path, uid, gid, umask, mode, rp, raced, mflags, dp, inp, held);
+	/* with O_EXCL a name made meanwhile is the answer */
+	int cr = open_create(at ? at : path, uid, gid, umask, mode, rp, flags & O_EXCL ? NULL : made, mflags, dp, inp, held);
 	if (at) pathbuf_release(at);
 	return cr;
 }
@@ -5534,8 +5559,8 @@ static int open_path_rp(vfs_file_t **fp, uid_t uid, gid_t gid, mode_t umask,
 	vfs_inode_t  *inode = NULL;
 	vfs_inode_t  *held = NULL;   /* create_open's hold on a file this call made */
 	walk_mnts_t ms;
-	int raced = 0;
-	int existed = 0, ll_notrunc = 0;   /* Landlock: the file was there; ftruncate refused later */
+	open_miss_t made = { 0 }, gone = { 0 };   /* the name was made, its file removed, under this open */
+	int existed, ll_notrunc;   /* Landlock: the file was there; ftruncate refused later */
 	/* O_PATH names a file and opens nothing: the other flags do not apply */
 	int opath = (flags & O_PATH) != 0;
 	int tmpfile = (flags & O_TMPFILE_FLAG) != 0;   /* the path names the directory */
@@ -5546,7 +5571,8 @@ static int open_path_rp(vfs_file_t **fp, uid_t uid, gid_t gid, mode_t umask,
 	 * other open is refused, and to O_EXCL it is there */
 	int nofollow = (flags & O_NOFOLLOW) || (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL);
 	int how = nofollow && !tmpfile ? WALK_NOFOLLOW : 0;
-again:;
+again:
+	existed = ll_notrunc = 0;
 	/* the one walk gives the mount's flags too (a missing name: those of the
 	 * directory it would be made in) */
 	unsigned long mflags = 0;
@@ -5569,8 +5595,8 @@ again:;
 
 	if (!d) {
 		if (!(flags & O_CREAT) || opath) return -ENOENT;
-		int cr = open_missing(path, uid, gid, umask, mode, flags, ms.link, rp, raced, mflags, &d, &inode, &held);
-		if (cr == 1) { raced = 1; goto again; }
+		int cr = open_missing(path, uid, gid, umask, mode, flags, ms.link, rp, &made, mflags, &d, &inode, &held);
+		if (cr == 1) goto again;
 		if (cr) return cr;
 	} else {
 		if ((flags & O_CREAT) && (flags & O_EXCL)) return -EEXIST;
@@ -5616,7 +5642,14 @@ make_file:;
 	int r = open_file(fp, d, inode, existed ? flags : flags & ~O_TRUNC, mflags, opath, tmpfile,
 	                  path, rp, &ms, ll_notrunc, NULL);
 	create_unhold(held);   /* opened, the file holds it now; failed, it goes (orphaned: freed) */
-	return r;
+	if (r != -ESTALE) return r;
+	/* removed since the walk found it: no such file, and O_CREAT makes one. d stays only
+	 * as long as the walk, which waiting for a lease has ended */
+	if (flags & O_CREAT) {
+		const vfs_inode_t *dir = task_current()->walking && d->parent ? d->parent->inode : NULL;
+		if (open_again(&gone, dir, d->name, dir ? name_ended(dir, d->name) : 0)) goto again;
+	}
+	return -ENOENT;
 }
 
 /* execve's open of an image (a program, a script, an interpreter), as Linux's

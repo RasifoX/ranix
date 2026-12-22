@@ -4958,7 +4958,7 @@ static int ext2_open(vfs_inode_t *vi, vfs_file_t *f, int flags)
 	if (priv->dead) {               /* freed since the walk found it */
 		mutex_unlock(&fs->lock);
 		ext2_drop(fs, &fs->opens);
-		return -ENOENT;
+		return -ESTALE;         /* the VFS says ENOENT, or with O_CREAT makes the file */
 	}
 	priv->opens++;
 	int trunc = (flags & O_TRUNC) && (flags & 3) && ino_size(&priv->raw);
