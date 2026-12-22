@@ -561,6 +561,7 @@ check "c-inotifyfilter" "OK" "$(timeout 30 /bin/test_inotifyfilter /tmp 2>&1 | l
 check "c-unix-sock"  "OK"  "$(timeout 5 /bin/test_unix 2>/dev/null)"
 check "c-sendmsg"    "OK"            "$(timeout 8 /bin/test_sendmsg 2>/dev/null)"
 check "c-uaccess"   "OK"            "$(timeout 60 /bin/test_uaccess 2>&1 | last)"
+check "c-copylen"   "OK"            "$(timeout 60 /bin/test_copylen 2>&1 | last)"
 check "c-fopkbuf"   "OK"            "$(timeout 90 /bin/test_fopkbuf 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-kbufcopy"  "OK"            "$(timeout 60 /bin/test_kbufcopy 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-errno"     "OK"            "$(timeout 30 /bin/test_errno 2>&1 | last)"

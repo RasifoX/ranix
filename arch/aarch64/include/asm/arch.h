@@ -103,9 +103,22 @@ unsigned long arch_copy_user(void *dst, const void *src, unsigned long n);
  * held. 0, or -1 when the access faulted (through __ex_table, as above). */
 int arch_cas_user(uint32_t *uaddr, uint32_t old, uint32_t new, uint32_t *seen);
 
-/* no faster copy than the generic word loop: leave it to that */
-static inline int arch_memcpy_fast(void *dst, const void *src, size_t n) { (void)dst; (void)src; (void)n; return 0; }
-static inline int arch_memset_fast(void *dst, int c, size_t n) { (void)dst; (void)c; (void)n; return 0; }
+/* arch/aarch64/memory.S: 64 bytes at a time, unaligned ends as they are. 1 when
+ * done, 0 to leave a few bytes to the generic loop. */
+void mem_copy(void *dst, const void *src, size_t n);
+void mem_fill(void *dst, uint64_t pattern, size_t n);
+static inline int arch_memcpy_fast(void *dst, const void *src, size_t n)
+{
+	if (n < 16) return 0;
+	mem_copy(dst, src, n);
+	return 1;
+}
+static inline int arch_memset_fast(void *dst, int c, size_t n)
+{
+	if (n < 64) return 0;
+	mem_fill(dst, (uint8_t)c * 0x0101010101010101UL, n);
+	return 1;
+}
 static inline int arch_crc32c(uint32_t *crc, const void *buf, size_t len) { (void)crc; (void)buf; (void)len; return 0; }
 
 /* an undefined instruction: the trap every board takes (panic_test) */

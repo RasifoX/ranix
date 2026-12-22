@@ -142,7 +142,8 @@ ifeq ($(ARCH),aarch64)
     SRCS_ARCH_ASM = \
         arch/aarch64/boot.S \
         arch/aarch64/exceptions_asm.S \
-        arch/aarch64/mmu_asm.S
+        arch/aarch64/mmu_asm.S \
+        arch/aarch64/memory.S
     SRCS_DRIVERS = \
         drivers/tty/serial/pl011/pl011.c \
         drivers/irqchip/gic400/gic400.c \

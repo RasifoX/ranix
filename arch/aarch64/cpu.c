@@ -116,43 +116,6 @@ int arch_vdso_counter(uint32_t *mult, uint32_t *shift)
 
 uint64_t arch_counter_ns(uint64_t cnt) { (void)cnt; return 0; }
 
-/* 8 bytes at a time while 8 are left; an 8-byte access that faults (it may
- * straddle into an unmapped page) falls back to bytes, so the count left stays
- * exact */
-unsigned long arch_copy_user(void *dst, const void *src, unsigned long n)
-{
-	__asm__ volatile(
-	".Lcu_w%=:\n"
-	"	cmp	%[n], #8\n"
-	"	b.lo	.Lcu_loop%=\n"
-	".Lcu_wld%=:\n"
-	"	ldr	x8, [%[src]]\n"
-	".Lcu_wst%=:\n"
-	"	str	x8, [%[dst]]\n"
-	"	add	%[src], %[src], #8\n"
-	"	add	%[dst], %[dst], #8\n"
-	"	sub	%[n], %[n], #8\n"
-	"	b	.Lcu_w%=\n"
-	".Lcu_loop%=:\n"
-	"	cbz	%[n], .Lcu_out%=\n"
-	".Lcu_ld%=:\n"
-	"	ldrb	w8, [%[src]]\n"
-	".Lcu_st%=:\n"
-	"	strb	w8, [%[dst]]\n"
-	"	add	%[src], %[src], #1\n"
-	"	add	%[dst], %[dst], #1\n"
-	"	sub	%[n], %[n], #1\n"
-	"	b	.Lcu_loop%=\n"
-	".Lcu_out%=:\n"
-	_ASM_EXTABLE(".Lcu_wld%=", ".Lcu_loop%=")
-	_ASM_EXTABLE(".Lcu_wst%=", ".Lcu_loop%=")
-	_ASM_EXTABLE(".Lcu_ld%=", ".Lcu_out%=")
-	_ASM_EXTABLE(".Lcu_st%=", ".Lcu_out%=")
-	: [n] "+r"(n), [src] "+r"(src), [dst] "+r"(dst)
-	:: "x8", "memory", "cc");
-	return n;
-}
-
 int arch_cas_user(uint32_t *uaddr, uint32_t old, uint32_t new, uint32_t *seen)
 {
 	int rc = -1;
