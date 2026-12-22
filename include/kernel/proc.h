@@ -600,7 +600,7 @@ int  pidfd_open_since(pid_t global, uint64_t since, unsigned int flags);   /* fd
 int  pidfd_fdinfo(vfs_file_t *f, char *buf, size_t sz);   /* fdinfo Pid:/NSpid: lines; 0 if not a pidfd */
 void pidfd_bind(int fd, pid_t pid);    /* pid as the caller numbers it */
 void pidfd_unreserve(int fd);
-int  sig_info_take_locked(process_t *t, int sig, sigqueue_t *si);  /* a standard signal's sender record */
+int  sig_take_locked(process_t *t, int sig, sigqueue_t *si);   /* one instance off t, its bit with the last: signal.c */
 
 static inline void sig_from_forget(process_t *t, uint64_t bits)
 {

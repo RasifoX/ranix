@@ -157,6 +157,27 @@ static int sig_from_take_locked(process_t *t, int sig, sigqueue_t *si)
 	return 1;
 }
 
+/* One instance of sig is off t: its pending bit goes if it was the last. */
+static void sig_bit_settle_locked(process_t *t, int sig)
+{
+	if (!sigq_has_locked(t, sig) && !(sig < SIGRTMIN && (t->sig_from_valid & (uint32_t)SIG_BIT(sig))))
+		t->sig_pending &= ~SIG_BIT(sig);
+}
+
+/* Take one instance of pending signal sig off t: the oldest in the queue, else
+ * the record of who sent a standard one. The pending bit goes with the last. 1:
+ * *si is filled in, 0: nothing is known about it, -1: none after all (a stale
+ * timer's). Whoever takes a signal does it here: signalfd took only the bit, so
+ * a real-time signal's entry stayed queued, and at 256 no more could be sent.
+ * Caller holds sched_lock. */
+int sig_take_locked(process_t *t, int sig, sigqueue_t *si)
+{
+	int have = sigq_pop_locked(t, sig, si);
+	if (!have) have = sig_from_take_locked(t, sig, si);
+	sig_bit_settle_locked(t, sig);
+	return have;
+}
+
 /* SIGCHLD to t for child c's end, filled as Linux does: si_code CLD_EXITED,
  * CLD_KILLED or CLD_DUMPED, the child's pid as t's namespace numbers it, its
  * real uid, and si_status, which the siginfo union keeps where si_value is (so
@@ -200,13 +221,6 @@ void sig_post_exit_locked(process_t *t, process_t *c)
 		sig_from_note_locked(t, sig, code, (pid_t)task_pid_nr_ns(c, t->pid_ns), c->uid,
 		                     (uint64_t)(uint32_t)status);
 	t->sig_pending |= SIG_BIT(sig);
-}
-
-/* signalfd: the sender record of standard signal sig, taken with its pending
- * bit (caller holds sched_lock and has just cleared it). 1 if there was one. */
-int sig_info_take_locked(process_t *t, int sig, sigqueue_t *si)
-{
-	return sig_from_take_locked(t, sig, si);
 }
 
 /* The group leader of the caller, pinned; NULL when the caller leads. */
@@ -947,13 +961,7 @@ int task_dequeue_signal(process_t *p, uint64_t set, sigqueue_t *si, int *have)
 	uint64_t ready = t->sig_pending & set;
 	if (ready) {
 		sig = __builtin_ctzll(ready) + 1;   /* ll: a long is 32 bits on mips; ctzl gave 33 for 37 */
-		if (sig >= SIGRTMIN && sig <= SIGRTMAX) {
-			*have = sigq_pop_locked(t, sig, si);
-			if (!sigq_has_locked(t, sig)) t->sig_pending &= ~SIG_BIT(sig);
-		} else {
-			*have = sig_from_take_locked(t, sig, si);
-			t->sig_pending &= ~SIG_BIT(sig);
-		}
+		*have = sig_take_locked(t, sig, si);
 		if (*have < 0) { *have = 0; sig = 0; }   /* a stale timer signal: none */
 	}
 	spin_unlock_irq(&sched_lock, f);
@@ -1164,18 +1172,8 @@ static int sig_take_next(process_t *p, sigqueue_t *si)
 	 * into this IRQ-on syscall-return path; without the lock this read-modify-
 	 * write could erase a bit a poster OR'd in concurrently — a silently dropped
 	 * signal. (Cross-CPU on both arches.) */
-	int have_si = 0;
 	uint64_t sigf = spin_lock_irq(&sched_lock);
-	if (sig >= SIGRTMIN && sig <= SIGRTMAX) {
-		have_si = sigq_pop_locked(p, sig, si);
-		/* Keep the pending bit set if more instances of this RT signal remain
-		 * queued, so the next delivery picks them up; otherwise clear it. */
-		if (!sigq_has_locked(p, sig))
-			p->sig_pending &= ~SIG_BIT(sig);
-	} else {
-		have_si = sig_from_take_locked(p, sig, si);
-		p->sig_pending &= ~SIG_BIT(sig);
-	}
+	int have_si = sig_take_locked(p, sig, si);
 	spin_unlock_irq(&sched_lock, sigf);
 	if (have_si < 0) return 0;   /* a stale timer signal, dropped: nothing to deliver */
 
