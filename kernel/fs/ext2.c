@@ -3364,9 +3364,10 @@ static int ino_block_for_write(ext2_fs_t *fs, ext2_inode_priv_t *priv, uint32_t 
 		if (r) { *phys = 0; *created = 1; }
 		return r;
 	}
-	*phys = inode_map_block(fs, in, lbn);
-	*created = !*phys;
-	if (!*created) return 0;
+	int r = lbn < ino_max_blocks(fs) ? 0 : -EFBIG;
+	*phys = r ? 0 : inode_map_read(fs, in, lbn, &r);
+	*created = !*phys && !r;
+	if (!*created) return r;      /* there, or a map a read does not follow either */
 	if (lbn) {
 		uint64_t prev = inode_map_block(fs, in, lbn - 1);
 		if (prev) fs->goal = prev + 1;
