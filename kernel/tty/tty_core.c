@@ -350,10 +350,15 @@ int tty_vt_of(const void *obj)
 }
 
 static spinlock_t rx_drain = SPINLOCK_INIT;
+static int rx_driven;   /* the driver empties the port: from its interrupt, or its board's tick */
+static int rx_look;     /* one look all the same: the driver was turned away, or a second went by */
 
 int tty_rx_begin(uint64_t *flags)
 {
-    return spin_trylock_irq(&rx_drain, flags);
+    if (in_irq_ctx()) rx_driven = 1;
+    if (spin_trylock_irq(&rx_drain, flags)) return 1;
+    rx_look = 1;
+    return 0;
 }
 
 void tty_rx_end(uint64_t flags)
@@ -361,11 +366,16 @@ void tty_rx_end(uint64_t flags)
     spin_unlock_irq(&rx_drain, flags);
 }
 
+/* The port read by the kernel, until its driver comes for the bytes by itself:
+ * each look reads a register of the device, which in a guest is a trip to the
+ * host, and the tick alone made a thousand a second. */
 static void tty_poll_uart(void)
 {
     int got = 0;
     uint64_t rf;
-    if (!tty_rx_begin(&rf)) return;
+    if (rx_driven && !rx_look) return;
+    if (!spin_trylock_irq(&rx_drain, &rf)) return;
+    rx_look = 0;        /* before the look: a driver turned away from here on is for the next */
     while (uart_has_data()) {
         char c = uart_getc();
         if (!serial_console_input(c)) tty_input_char(c);
@@ -374,6 +384,13 @@ static void tty_poll_uart(void)
     serial_console_input_done();
     tty_rx_end(rf);
     if (got) fb_tty_flush();
+}
+
+static void tty_tick(void)
+{
+    static unsigned n;
+    if (++n % TIMER_HZ == 0) rx_look = 1;   /* in case an interrupt was lost */
+    tty_poll_uart();
 }
 
 static vfs_fops_t tty_fops;
@@ -893,5 +910,5 @@ void tty_core_init(void)
     for (int i = 0; i < FB_TTY_VTS; i++)
         devfs_register_device(vtn[i], S_IFCHR | 0620, 0x0400 | (i + 1), &tty_fops);
     vt_kbd_init();
-    tick_register(tty_poll_uart);
+    tick_register(tty_tick);
 }

@@ -556,21 +556,28 @@ static void aux_irq_handler(void) { ps2_irqs++; ps2_service(); }
 /* A keyboard whose interrupt never arrives. Many AMD Ryzen laptops wire IRQ1
  * active-low, which the 8259 cannot see (Linux takes it through the IO-APIC
  * with the polarity ACPI gives; Acer Nitro AN16-41: a dead keyboard). Until
- * Ranix routes ISA lines through the IO-APIC, a byte left waiting in the
- * controller is read on the tick, every 10 ms. The 8259 and the tick are both
- * CPU0's, so this never runs beside the handler. */
+ * Ranix routes ISA lines through the IO-APIC, the tick looks for a byte left
+ * waiting in the controller: once a second, for a look is a trip to the host in
+ * a guest, and every 10 ms while the keyboard owes an answer. A byte still
+ * there after ten ticks with no interrupt has none, and the controller is read
+ * every 10 ms from then on. The 8259 and the tick are both CPU0's, so this
+ * never runs beside the handler. */
 static void ps2_poll_tick(void)
 {
-    static unsigned n;
-    static int told;
-    if (++n % (TIMER_HZ / 100 ? TIMER_HZ / 100 : 1)) return;
-    if (!(inb(PS2_STATUS) & ST_OBF)) return;
-    uint32_t before = ps2_irqs;
-    ps2_service();
-    if (!told && ps2_irqs == before && ps2_irqs == 0) {
-        told = 1;
+    static unsigned n, waited;      /* ticks; those with a byte there */
+    static uint32_t before;         /* the interrupts when it was first seen */
+    static int dead;
+    int owed = led_step && kernel_ticks - led_at < TIMER_HZ / 10;
+    if (!waited && ++n % (dead || owed ? TIMER_HZ / 100 : TIMER_HZ)) return;
+    if (!(inb(PS2_STATUS) & ST_OBF)) { waited = 0; return; }
+    if (!dead) {
+        if (!waited || ps2_irqs != before) { waited = 1; before = ps2_irqs; return; }
+        if (++waited < 10) return;
+        dead = 1;
+        waited = 0;
         kprintf(KERN_WARN "ps2: no keyboard interrupt; reading the controller every 10 ms\n");
     }
+    ps2_service();
 }
 
 /* Polled helpers for set-up only, before the interrupts are on. Each wait is
