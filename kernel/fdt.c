@@ -2,6 +2,9 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+/* The flattened device tree the boot loader passes (Devicetree Specification,
+ * chapters 2 and 5), read in place: before paging and before any allocator. A
+ * node is the offset of its record in the structure block, -1 for none. */
 #include <kernel/fdt.h>
 #include <kernel/kprintf.h>
 #include <kernel/lib/string.h>
@@ -11,9 +14,8 @@
 static void *_dtb;
 static uint64_t _dtb_phys;
 static fdt_info_t _info;
-static int _initialized;
 
-/* ── big-endian helpers ──────────────────────────────────── */
+/* ── big-endian cells ────────────────────────────────────── */
 
 static uint32_t be32(const void *p)
 {
@@ -22,20 +24,11 @@ static uint32_t be32(const void *p)
            ((uint32_t)b[2] << 8)  |  (uint32_t)b[3];
 }
 
-static uint64_t be64(const void *p)
+uint64_t fdt_cells(const void *p, uint32_t n)
 {
-    return ((uint64_t)be32(p) << 32) | (uint64_t)be32((const uint8_t *)p + 4);
-}
-
-/* ── string helpers ──────────────────────────────────────── */
-
-static int node_name_match(const char *node, const char *name)
-{
-    /* match "memory@..." against "memory", or exact match */
-    while (*name && *node == *name) { node++; name++; }
-    if (*name == '\0' && (*node == '\0' || *node == '@'))
-        return 1;
-    return 0;
+    uint64_t v = 0;
+    for (uint32_t i = 0; i < n; i++) v = (v << 32) | be32((const uint8_t *)p + 4 * i);
+    return v;
 }
 
 static void copy_str(char *dst, const void *src, uint32_t len, uint32_t max)
@@ -45,201 +38,246 @@ static void copy_str(char *dst, const void *src, uint32_t len, uint32_t max)
     dst[len] = '\0';
 }
 
-/* ── low-level property lookup ───────────────────────────── */
+/* ── the structure block, record by record ───────────────── */
 
-const void *fdt_get_prop(const char *path, const char *prop_name, uint32_t *out_len)
+static uint32_t hdr_word(size_t off) { return be32((const uint8_t *)_dtb + off); }
+#define HDR(field) hdr_word(__builtin_offsetof(fdt_header_t, field))
+
+static const uint8_t *structs(void) { return (const uint8_t *)_dtb + HDR(off_dt_struct); }
+
+/* The record at off: its token, and in *next the offset after it. FDT_END past
+ * the end and for what is no record, so a damaged tree ends every walk. */
+static uint32_t fdt_record(uint32_t off, uint32_t *next)
 {
-    if (!_initialized || !_dtb)
-        return NULL;
+    uint32_t size = _dtb ? HDR(size_dt_struct) : 0, len = 4;
+    if (size < 4 || off > size - 4) return FDT_END;
+    const uint8_t *p = structs() + off;
+    uint32_t tok = be32(p);
+    if (tok == FDT_BEGIN_NODE) {
+        while (off + len < size && p[len]) len++;
+        len = (len + 4) & ~3u;                      /* the name and its end */
+    } else if (tok == FDT_PROP) {
+        if (size < 12 || off > size - 12 || be32(p + 4) > size) return FDT_END;
+        len = 12 + ((be32(p + 4) + 3) & ~3u);
+    } else if (tok != FDT_END_NODE && tok != FDT_NOP) {
+        return FDT_END;
+    }
+    if (len > size - off) return FDT_END;
+    *next = off + len;
+    return tok;
+}
 
-    fdt_header_t *hdr = (fdt_header_t *)_dtb;
-    uint8_t *structs = (uint8_t *)_dtb + be32(&hdr->off_dt_struct);
-    char *strings    = (char *)_dtb + be32(&hdr->off_dt_strings);
-    uint32_t size    = be32(&hdr->size_dt_struct);
-    uint32_t off     = 0;
+/* ── nodes ───────────────────────────────────────────────── */
 
-    /* parse path: "/" means root, "/memory" means child named "memory" */
-    const char *target = path;
-    if (*target == '/') target++;
+int fdt_next(int node)
+{
+    uint32_t off = 0, next, tok;
+    if (node >= 0 && fdt_record((uint32_t)node, &off) != FDT_BEGIN_NODE) return -1;
+    while ((tok = fdt_record(off, &next)) != FDT_END && tok != FDT_BEGIN_NODE) off = next;
+    return tok == FDT_BEGIN_NODE ? (int)off : -1;
+}
 
-    int depth = 0;
-    int found_depth = -1;  /* depth at which we found the target node */
+int fdt_child(int parent, int after)
+{
+    uint32_t off, next, tok;
+    int depth = after < 0 ? 0 : 1;                  /* how far below parent the walk is */
+    if (parent < 0 || fdt_record((uint32_t)(after < 0 ? parent : after), &off) != FDT_BEGIN_NODE) return -1;
+    for (; (tok = fdt_record(off, &next)) != FDT_END; off = next) {
+        if (tok == FDT_BEGIN_NODE && depth++ == 0) return (int)off;
+        if (tok == FDT_END_NODE && --depth < 0) return -1;
+    }
+    return -1;
+}
 
-    while (off < size) {
-        uint32_t token = be32(structs + off);
-        off += 4;
+#define FDT_MAX_DEPTH 16
 
-        switch (token) {
-        case FDT_BEGIN_NODE: {
-            const char *name = (const char *)(structs + off);
-            uint32_t namelen = strlen(name) + 1;
-            off += (namelen + 3) & ~3u;
-
-            if (found_depth < 0) {
-                if (*target == '\0' && depth == 0) {
-                    /* looking for root — match the root BEGIN_NODE */
-                    found_depth = depth;
-                } else if (*target != '\0' && depth == 1) {
-                    /* looking for top-level child like "memory" */
-                    if (node_name_match(name, target))
-                        found_depth = depth;
-                }
-            }
+int fdt_parent(int node)
+{
+    int open[FDT_MAX_DEPTH], depth = 0;
+    uint32_t off = 0, next, tok;
+    for (; (int)off < node && (tok = fdt_record(off, &next)) != FDT_END; off = next) {
+        if (tok == FDT_BEGIN_NODE) {
+            if (depth < FDT_MAX_DEPTH) open[depth] = (int)off;
             depth++;
-            break;
+        } else if (tok == FDT_END_NODE && --depth < 0) {
+            return -1;
         }
-        case FDT_END_NODE:
-            depth--;
-            if (found_depth >= 0 && depth < found_depth)
-                return NULL;  /* left the target node */
-            break;
-        case FDT_PROP: {
-            uint32_t len    = be32(structs + off); off += 4;
-            uint32_t nameoff = be32(structs + off); off += 4;
-            const void *val  = structs + off;
-            off += (len + 3) & ~3u;
+    }
+    return depth > 0 && depth <= FDT_MAX_DEPTH ? open[depth - 1] : -1;
+}
 
-            if (found_depth >= 0 && depth == found_depth + 1) {
-                const char *pname = strings + nameoff;
-                if (strcmp(pname, prop_name) == 0) {
-                    if (out_len) *out_len = len;
-                    return val;
-                }
-            }
-            break;
-        }
-        case FDT_NOP:
-            break;
-        case FDT_END:
-            return NULL;
-        default:
-            return NULL;
-        }
+const char *fdt_name(int node) { return (const char *)structs() + node + 4; }
+
+const void *fdt_prop(int node, const char *name, uint32_t *len)
+{
+    uint32_t off, next, tok;
+    if (node < 0 || fdt_record((uint32_t)node, &off) != FDT_BEGIN_NODE) return NULL;
+    /* a node's properties come before its children */
+    for (; (tok = fdt_record(off, &next)) == FDT_PROP || tok == FDT_NOP; off = next) {
+        const uint8_t *p = structs() + off;
+        if (tok == FDT_NOP || be32(p + 8) >= HDR(size_dt_strings)) continue;
+        if (strcmp((const char *)_dtb + HDR(off_dt_strings) + be32(p + 8), name) != 0) continue;
+        if (len) *len = be32(p + 4);
+        return p + 12;
     }
     return NULL;
 }
 
+uint32_t fdt_u32(int node, const char *name, uint32_t dflt)
+{
+    uint32_t len;
+    const void *p = fdt_prop(node, name, &len);
+    return p && len >= 4 ? be32(p) : dflt;
+}
 
-/* ── parse DTB into fdt_info_t ───────────────────────────── */
+int fdt_by_phandle(uint32_t phandle)
+{
+    int n = fdt_next(-1);
+    while (n >= 0 && fdt_u32(n, "phandle", 0) != phandle) n = fdt_next(n);
+    return n;
+}
 
-    /* /chosen initrd */
+static int node_enabled(int node)
+{
+    const char *s = fdt_prop(node, "status", NULL);
+    return !s || strcmp(s, "okay") == 0 || strcmp(s, "ok") == 0;
+}
+
+int fdt_find_compatible(int after, const char *compat)
+{
+    for (int n = fdt_next(after); n >= 0; n = fdt_next(n)) {
+        uint32_t len, i = 0;
+        const char *list = fdt_prop(n, "compatible", &len);
+        while (list && i < len && strcmp(list + i, compat) != 0) i += (uint32_t)strlen(list + i) + 1;
+        if (list && i < len && node_enabled(n)) return n;
+    }
+    return -1;
+}
+
+/* How many cells an address and a size take below bus; -1 when no bus has that many. */
+#define FDT_MAX_CELLS 4
+
+static int bus_cells(int bus, uint32_t *addr, uint32_t *size)
+{
+    *addr = fdt_u32(bus, "#address-cells", 2);
+    *size = fdt_u32(bus, "#size-cells", 1);
+    return *addr && *addr <= FDT_MAX_CELLS && *size <= FDT_MAX_CELLS ? 0 : -1;
+}
+
+/* An address below bus as the bus above it sees it: a range of `ranges` covers
+ * it, an empty one says they are the same. Without the property nothing below
+ * bus can be reached. */
+static int through_ranges(int bus, int above, uint64_t *addr)
+{
+    uint32_t len, ac, sc, pc, unused;
+    const uint8_t *r = fdt_prop(bus, "ranges", &len);
+    if (!r || bus_cells(bus, &ac, &sc) != 0 || bus_cells(above, &pc, &unused) != 0) return -1;
+    if (!len) return 0;
+    for (uint32_t step = 4 * (ac + pc + sc); len >= step; len -= step, r += step) {
+        uint64_t from = fdt_cells(r, ac), size = fdt_cells(r + 4 * (ac + pc), sc);
+        if (*addr < from || *addr - from >= size) continue;
+        *addr += fdt_cells(r + 4 * ac, pc) - from;
+        return 0;
+    }
+    return -1;
+}
+
+int fdt_reg(int node, uint32_t i, uint64_t *addr, uint64_t *size)
+{
+    int bus = fdt_parent(node), above;
+    uint32_t len, ac, sc;
+    const uint8_t *r = fdt_prop(node, "reg", &len);
+    if (!r || bus_cells(bus, &ac, &sc) != 0 || len / (4 * (ac + sc)) <= i) return -1;
+    r += 4 * (ac + sc) * i;
+    *addr = fdt_cells(r, ac);
+    if (size) *size = fdt_cells(r + 4 * ac, sc);
+    for (; (above = fdt_parent(bus)) >= 0; bus = above)
+        if (through_ranges(bus, above, addr) != 0) return -1;
+    return 0;
+}
+
+/* ── the root and its children by name ───────────────────── */
+
+/* "memory" names memory@40000000 too */
+static int node_name_match(const char *node, const char *name)
+{
+    size_t n = strlen(name);
+    return strncmp(node, name, n) == 0 && (node[n] == '\0' || node[n] == '@');
+}
+
+static int top_node(const char *name, int after)
+{
+    int root = fdt_next(-1), n = fdt_child(root, after);
+    while (n >= 0 && !node_name_match(fdt_name(n), name)) n = fdt_child(root, n);
+    return n;
+}
+
+const void *fdt_get_prop(const char *path, const char *prop_name, uint32_t *out_len)
+{
+    if (*path == '/') path++;
+    return fdt_prop(*path ? top_node(path, -1) : fdt_next(-1), prop_name, out_len);
+}
+
+void fdt_foreach_mem_region(void (*cb)(uint64_t, uint64_t, void *), void *ud)
+{
+    uint64_t base, size;
+    for (int n = top_node("memory", -1); n >= 0; n = top_node("memory", n))
+        for (uint32_t i = 0; fdt_reg(n, i, &base, &size) == 0; i++)
+            if (size) cb(base, size, ud);
+}
+
+void fdt_foreach_node(const char *prefix, void (*cb)(uint64_t, uint64_t, void *), void *ud)
+{
+    uint64_t base, size;
+    for (int n = top_node(prefix, -1); n >= 0; n = top_node(prefix, n))
+        if (fdt_reg(n, 0, &base, &size) == 0 && size) cb(base, size, ud);
+}
+
+/* ── what the kernel wants early, into fdt_info_t ────────── */
+
+static uint64_t prop_number(int node, const char *name)
+{
+    uint32_t len;
+    const void *p = fdt_prop(node, name, &len);
+    return p && (len == 4 || len == 8) ? fdt_cells(p, len / 4) : 0;
+}
+
 static void parse_initrd(void)
 {
-    uint32_t len;
-    const void *val;
-
-    val = fdt_get_prop("chosen", "linux,initrd-start", &len);
-    if (val) {
-        if (len == 4) boot_initrd_start = be32(val);
-        else if (len == 8) boot_initrd_start = be64(val);
-        
-        val = fdt_get_prop("chosen", "linux,initrd-end", &len);
-        if (val) {
-            uint64_t end = 0;
-            if (len == 4) end = be32(val);
-            else if (len == 8) end = be64(val);
-            if (end > boot_initrd_start)
-                boot_initrd_size = end - boot_initrd_start;
-        }
-    }
+    int chosen = top_node("chosen", -1);
+    uint64_t start = prop_number(chosen, "linux,initrd-start"), end = prop_number(chosen, "linux,initrd-end");
+    if (start) boot_initrd_start = start;
+    if (start && end > start) boot_initrd_size = end - start;
 }
 
-    /* /memory reg — may have multiple base+size pairs (Pi 4 4GB: two regions) */
-static void parse_memory(uint32_t addr_cells, uint32_t size_cells)
+static void add_memory(uint64_t base, uint64_t size, void *ud)
 {
-    uint32_t len;
-    const void *val;
-
-    val = fdt_get_prop("memory", "reg", &len);
-    if (val) {
-        const uint8_t *p = (const uint8_t *)val;
-        uint32_t entry_size = (addr_cells + size_cells) * 4;
-        int first = 1;
-
-        _info.mem_total = 0;
-        while (len >= entry_size) {
-            uint64_t base = (addr_cells == 2) ? be64(p) : be32(p);
-            p += addr_cells * 4;
-            uint64_t size = (size_cells == 2) ? be64(p) : (uint64_t)be32(p);
-            p += size_cells * 4;
-            if (size > 0 && first) {
-                _info.mem_base = base;
-                _info.mem_size = size;
-                first = 0;
-            }
-            if (size > 0) _info.mem_total += size;
-            len -= entry_size;
-        }
-    }
+    (void)ud;
+    if (!_info.mem_total) { _info.mem_base = base; _info.mem_size = size; }
+    _info.mem_total += size;
 }
 
-    /* Walk /cpus/cpu@N: count CPUs and read each one's spin-table
-     * cpu-release-addr straight from the DTB (no hardcoded addresses). */
+/* the CPUs, and each one's spin-table release address where it has one */
 static void parse_cpus(void)
 {
+    int cpus = top_node("cpus", -1);
     _info.num_cpus = 0;
-    for (int i = 0; i < 8; i++) _info.cpu_release[i] = 0;
-    fdt_header_t *hdr = (fdt_header_t *)_dtb;
-    uint8_t *structs = (uint8_t *)_dtb + be32(&hdr->off_dt_struct);
-    char *strings    = (char *)_dtb + be32(&hdr->off_dt_strings);
-    uint32_t ssize = be32(&hdr->size_dt_struct);
-    uint32_t off = 0;
-    int depth = 0;
-    int in_cpus = 0;
-    int cur_cpu = -1;   /* index of the cpu@N node we are currently inside */
-
-    while (off < ssize) {
-        uint32_t token = be32(structs + off);
-        off += 4;
-        if (token == FDT_BEGIN_NODE) {
-            const char *name = (const char *)(structs + off);
-            uint32_t nlen = strlen(name) + 1;
-            off += (nlen + 3) & ~3u;
-            if (depth == 1 && node_name_match(name, "cpus"))
-                in_cpus = 1;
-            if (in_cpus && depth == 2 && node_name_match(name, "cpu")) {
-                cur_cpu = (int)_info.num_cpus;
-                _info.num_cpus++;
-            }
-            depth++;
-        } else if (token == FDT_END_NODE) {
-            depth--;
-            if (in_cpus && depth == 2) cur_cpu = -1;
-            if (in_cpus && depth <= 1)  in_cpus = 0;
-        } else if (token == FDT_PROP) {
-            uint32_t plen  = be32(structs + off);
-            uint32_t noff  = be32(structs + off + 4);
-            const void *pval = structs + off + 8;
-            off += 8;
-            if (cur_cpu >= 0 && cur_cpu < 8 &&
-                strcmp(strings + noff, "cpu-release-addr") == 0) {
-                if (plen == 8)      _info.cpu_release[cur_cpu] = be64(pval);
-                else if (plen == 4) _info.cpu_release[cur_cpu] = be32(pval);
-            }
-            off += (plen + 3) & ~3u;
-        } else if (token == FDT_NOP) {
-            continue;
-        } else {
-            break;
-        }
+    for (int n = fdt_child(cpus, -1); n >= 0; n = fdt_child(cpus, n)) {
+        if (!node_name_match(fdt_name(n), "cpu")) continue;
+        if (_info.num_cpus < FDT_MAX_RELEASE) _info.cpu_release[_info.num_cpus] = prop_number(n, "cpu-release-addr");
+        _info.num_cpus++;
     }
     if (_info.num_cpus == 0)
         _info.num_cpus = 1;
 }
 
-    /* PSCI conduit: /psci { method = "hvc" | "smc" }. On real Pi4 the
-     * firmware provides PSCI at EL3 via SMC; QEMU virt uses HVC. */
+/* PSCI conduit: /psci { method = "hvc" | "smc" }. On a Pi 4 the firmware
+ * provides PSCI at EL3 via SMC; QEMU virt uses HVC. */
 static void parse_psci(void)
 {
-    _info.psci_present = 0;
-    _info.psci_use_smc = 0;
-    uint32_t plen;
-    const void *m = fdt_get_prop("psci", "method", &plen);
-    if (m) {
-        _info.psci_present = 1;
-        if (plen >= 3 && ((const char *)m)[0] == 's')
-            _info.psci_use_smc = 1;   /* "smc" */
-    }
+    const char *m = fdt_get_prop("psci", "method", NULL);
+    _info.psci_present = m != NULL;
+    _info.psci_use_smc = m && strcmp(m, "smc") == 0;
 }
 
 static void parse_info(void)
@@ -247,31 +285,15 @@ static void parse_info(void)
     uint32_t len;
     const void *val;
 
-    /* read root #address-cells and #size-cells (defaults: 2, 1) */
-    uint32_t addr_cells = 2, size_cells = 1;
-    val = fdt_get_prop("/", "#address-cells", &len);
-    if (val && len >= 4) addr_cells = be32(val);
-    val = fdt_get_prop("/", "#size-cells", &len);
-    if (val && len >= 4) size_cells = be32(val);
-
+    memset(&_info, 0, sizeof _info);
     parse_initrd();
-
-    /* /model */
     val = fdt_get_prop("/", "model", &len);
-    if (val)
-        copy_str(_info.model, val, len, sizeof(_info.model));
-    else
-        copy_str(_info.model, "unknown", 7, sizeof(_info.model));
-
-    /* /compatible */
+    if (val) copy_str(_info.model, val, len, sizeof(_info.model));
+    else     copy_str(_info.model, "unknown", 7, sizeof(_info.model));
     val = fdt_get_prop("/", "compatible", &len);
-    if (val)
-        copy_str(_info.compatible, val, len, sizeof(_info.compatible));
-
-    parse_memory(addr_cells, size_cells);
-
+    if (val) copy_str(_info.compatible, val, len, sizeof(_info.compatible));
+    fdt_foreach_mem_region(add_memory, NULL);
     parse_cpus();
-
     parse_psci();
 }
 
@@ -291,7 +313,6 @@ int fdt_init(void *dtb_addr)
     }
     _dtb = dtb_addr;
     _dtb_phys = (uint64_t)(uintptr_t)dtb_addr;
-    _initialized = 1;
 
     parse_info();
 
@@ -314,125 +335,7 @@ void fdt_remap(void)
         _dtb = (void *)(uintptr_t)PHYS_TO_VIRT(_dtb_phys);
 }
 
-void fdt_foreach_mem_region(void (*cb)(uint64_t, uint64_t, void *), void *ud)
-{
-    if (!_initialized || !_dtb) return;
-
-    uint32_t len;
-    const void *v;
-    uint32_t addr_cells = 2, size_cells = 1;
-    v = fdt_get_prop("/", "#address-cells", &len);
-    if (v && len >= 4) addr_cells = be32(v);
-    v = fdt_get_prop("/", "#size-cells", &len);
-    if (v && len >= 4) size_cells = be32(v);
-
-    fdt_header_t *hdr  = (fdt_header_t *)_dtb;
-    uint8_t      *stru = (uint8_t *)_dtb + be32(&hdr->off_dt_struct);
-    char         *strs = (char *)_dtb + be32(&hdr->off_dt_strings);
-    uint32_t      ssz  = be32(&hdr->size_dt_struct);
-    uint32_t      off  = 0;
-    int depth = 0, in_mem = 0;
-    uint32_t entry_size = (addr_cells + size_cells) * 4;
-
-    while (off < ssz) {
-        uint32_t token = be32(stru + off); off += 4;
-        switch (token) {
-        case FDT_BEGIN_NODE: {
-            const char *name = (const char *)(stru + off);
-            uint32_t nlen = strlen(name) + 1;
-            off += (nlen + 3) & ~3u;
-            if (depth == 1 && node_name_match(name, "memory")) in_mem = 1;
-            depth++;
-            break;
-        }
-        case FDT_END_NODE:
-            depth--;
-            if (in_mem && depth <= 1) in_mem = 0;
-            break;
-        case FDT_PROP: {
-            uint32_t plen    = be32(stru + off); off += 4;
-            uint32_t nameoff = be32(stru + off); off += 4;
-            const void *val  = stru + off;
-            off += (plen + 3) & ~3u;
-            if (in_mem && strcmp(strs + nameoff, "reg") == 0) {
-                const uint8_t *p = (const uint8_t *)val;
-                uint32_t rem = plen;
-                while (rem >= entry_size) {
-                    uint64_t base = (addr_cells == 2) ? be64(p) : be32(p);
-                    p += addr_cells * 4;
-                    uint64_t size = (size_cells == 2) ? be64(p) : (uint64_t)be32(p);
-                    p += size_cells * 4;
-                    rem -= entry_size;
-                    if (size > 0) cb(base, size, ud);
-                }
-            }
-            break;
-        }
-        case FDT_NOP: break;
-        case FDT_END: return;
-        default:      return;
-        }
-    }
-}
-
 uint32_t fdt_get_size(void)
 {
-    if (!_dtb) return 0;
-    return be32(&((fdt_header_t *)_dtb)->totalsize);
-}
-
-void fdt_foreach_node(const char *prefix, void (*cb)(uint64_t, uint64_t, void *), void *ud)
-{
-    if (!_initialized || !_dtb) return;
-
-    uint32_t addr_cells = 1, size_cells = 1;
-    uint32_t len;
-    const void *v;
-    v = fdt_get_prop("/", "#address-cells", &len);
-    if (v && len >= 4) addr_cells = be32(v);
-    v = fdt_get_prop("/", "#size-cells", &len);
-    if (v && len >= 4) size_cells = be32(v);
-
-    fdt_header_t *hdr  = (fdt_header_t *)_dtb;
-    uint8_t      *stru = (uint8_t *)_dtb + be32(&hdr->off_dt_struct);
-    char         *strs = (char *)_dtb + be32(&hdr->off_dt_strings);
-    uint32_t      ssz  = be32(&hdr->size_dt_struct);
-    uint32_t      off  = 0;
-    int depth = 0, in_node = 0;
-    uint32_t entry_sz = (addr_cells + size_cells) * 4;
-
-    while (off < ssz) {
-        uint32_t token = be32(stru + off); off += 4;
-        switch (token) {
-        case FDT_BEGIN_NODE: {
-            const char *name = (const char *)(stru + off);
-            uint32_t nlen = strlen(name) + 1;
-            off += (nlen + 3) & ~3u;
-            if (depth == 1 && node_name_match(name, prefix)) in_node = 1;
-            depth++;
-            break;
-        }
-        case FDT_END_NODE:
-            depth--;
-            if (in_node && depth <= 1) in_node = 0;
-            break;
-        case FDT_PROP: {
-            uint32_t plen    = be32(stru + off); off += 4;
-            uint32_t nameoff = be32(stru + off); off += 4;
-            const void *val  = stru + off;
-            off += (plen + 3) & ~3u;
-            if (in_node && strcmp(strs + nameoff, "reg") == 0 && plen >= entry_sz) {
-                const uint8_t *p = (const uint8_t *)val;
-                uint64_t base = (addr_cells == 2) ? be64(p) : (uint64_t)be32(p);
-                p += addr_cells * 4;
-                uint64_t size = (size_cells == 2) ? be64(p) : (uint64_t)be32(p);
-                if (size > 0) cb(base, size, ud);
-            }
-            break;
-        }
-        case FDT_NOP: break;
-        case FDT_END: return;
-        default: return;
-        }
-    }
+    return _dtb ? HDR(totalsize) : 0;
 }

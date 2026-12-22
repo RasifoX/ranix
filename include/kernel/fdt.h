@@ -28,6 +28,8 @@ typedef struct {
     uint32_t size_dt_struct;
 } fdt_header_t;
 
+#define FDT_MAX_RELEASE 8
+
 /* parsed system info from DTB */
 typedef struct {
     uint64_t mem_base;
@@ -36,7 +38,7 @@ typedef struct {
     uint32_t num_cpus;
     /* Per-CPU secondary-boot info read straight from the DTB (no hardcoding):
      * cpu_release[i] = spin-table release address (0 if cpu uses PSCI). */
-    uint64_t cpu_release[8];
+    uint64_t cpu_release[FDT_MAX_RELEASE];
     uint32_t psci_present;   /* 1 if a /psci node exists */
     uint32_t psci_use_smc;   /* 1 if /psci method = "smc", 0 = "hvc" */
     char     model[64];
@@ -51,10 +53,23 @@ uint32_t    fdt_get_size(void);
 uint64_t    fdt_get_phys(void);
 void        fdt_remap(void);
 
-/* low-level property lookup: returns pointer to value, sets *out_len */
+/* The tree by nodes: a node is an int, -1 for none. */
+int         fdt_next(int node);                  /* in the tree's order; after -1: the root */
+int         fdt_parent(int node);
+int         fdt_child(int parent, int after);    /* its first child (after -1), or the one past after */
+const char *fdt_name(int node);                  /* with its unit address */
+int         fdt_by_phandle(uint32_t phandle);
+int         fdt_find_compatible(int after, const char *compat);   /* past after, enabled ones only */
+const void *fdt_prop(int node, const char *name, uint32_t *len);
+uint32_t    fdt_u32(int node, const char *name, uint32_t dflt);
+uint64_t    fdt_cells(const void *p, uint32_t n);                 /* n cells of a property as one number */
+/* the i-th range of reg as the CPU sees it, through the ranges of the buses above; 0 or -1 */
+int         fdt_reg(int node, uint32_t i, uint64_t *addr, uint64_t *size);
+
+/* A property of the root ("/") or of its child of that name; NULL when it is not there. */
 const void *fdt_get_prop(const char *path, const char *prop_name, uint32_t *out_len);
 
-/* Walk all top-level nodes whose name starts with prefix; call cb(base, size, ud) for each "reg" */
+/* The root's children of that name (unit address aside): cb(base, size, ud) with the first range of each one's reg */
 void fdt_foreach_node(const char *prefix, void (*cb)(uint64_t, uint64_t, void *), void *ud);
 
 #endif
