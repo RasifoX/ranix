@@ -8,20 +8,22 @@
 #define EFD_NONBLOCK  O_NONBLOCK
 #define EFD_CLOEXEC   O_CLOEXEC
 
+/* All of it is under src.lock, the lock of its own wait list: a write with nobody
+ * waiting is one locked instruction and its data */
 typedef struct {
+    struct poll_src src;
     uint64_t   count;
     int        flags;
     uint32_t   id;           /* stable number shown as fdinfo's eventfd-id */
-    spinlock_t lock;
-    wait_queue_t rd_wait;
-    wait_queue_t wr_wait;
-    eventfd_hook_t *hooks;   /* kernel listeners (eventfd_hook_add), under lock */
+    eventfd_hook_t *hooks;   /* kernel listeners (eventfd_hook_add) */
 } eventfd_t;
+
+#define EFD_FULL ((uint64_t)-2)   /* the most it counts to */
 
 static uint32_t eventfd_next_id;   /* last eventfd-id handed out */
 
 /* the count went up: kernel listeners first; one that takes it empties it.
- * Caller holds efd->lock. */
+ * Caller holds src.lock. */
 static void eventfd_run_hooks(eventfd_t *efd)
 {
     int take = 0;
@@ -29,32 +31,46 @@ static void eventfd_run_hooks(eventfd_t *efd)
     if (take) efd->count = 0;
 }
 
+/* Take the count, or one of it from a semaphore: 0 if there is nothing */
+static int eventfd_take(eventfd_t *efd, uint64_t *val)
+{
+    uint64_t f = spin_lock_irq(&efd->src.lock);
+    *val = efd->count && (efd->flags & EFD_SEMAPHORE) ? 1 : efd->count;
+    efd->count -= *val;
+    if (*val) poll_src_unlock_wake(&efd->src, POLLOUT_SET, 1, f);
+    else spin_unlock_irq(&efd->src.lock, f);
+    return *val != 0;
+}
+
+/* Add val if there is room for it. Each write is told, also one to a count that was
+ * not 0 (an EPOLLET watcher hears of every one, as on Linux), and lets as many blocked
+ * readers go as it is enough for. */
+static int eventfd_give(eventfd_t *efd, uint64_t val)
+{
+    uint64_t f = spin_lock_irq(&efd->src.lock);
+    if (EFD_FULL - efd->count < val) {
+        spin_unlock_irq(&efd->src.lock, f);
+        return 0;
+    }
+    efd->count += val;
+    if (val) eventfd_run_hooks(efd);
+    int readers = !(efd->flags & EFD_SEMAPHORE) ? 1 : val < 0x7fffffff ? (int)val : 0x7fffffff;
+    poll_src_unlock_wake(&efd->src, POLLIN_SET, readers, f);
+    return 1;
+}
+
 static ssize_t eventfd_read_vfs(vfs_file_t *file, void *buf, size_t len)
 {
     if (len < 8) return -EINVAL;
     eventfd_t *efd = (eventfd_t *)file->inode->priv;
-    while (1) {
-        uint64_t f = spin_lock_irq(&efd->lock);
-        if (efd->count > 0) {
-            uint64_t val;
-            if (efd->flags & EFD_SEMAPHORE) {
-                val = 1;
-                efd->count--;
-            } else {
-                val = efd->count;
-                efd->count = 0;
-            }
-            wake_up(&efd->wr_wait);
-            spin_unlock_irq(&efd->lock, f);
-            return fop_copy_to(buf, &val, 8) ? -14 : 8;
-        }
-        if (file->flags & O_NONBLOCK) {
-            spin_unlock_irq(&efd->lock, f);
-            return -EAGAIN;
-        }
-        sleep_on_locked(&efd->rd_wait, &efd->lock, f);
-        if (task_has_actionable_signal()) return -EINTR;
+    uint64_t val;
+    if (file->flags & O_NONBLOCK) {
+        if (!eventfd_take(efd, &val)) return -EAGAIN;
+    } else {
+        long r = poll_src_wait_one(&efd->src, POLLIN, eventfd_take(efd, &val), POLL_FOREVER);
+        if (r) return r;
     }
+    return fop_copy_to(buf, &val, 8) ? -EFAULT : 8;
 }
 
 static ssize_t eventfd_write_vfs(vfs_file_t *file, const void *buf, size_t len)
@@ -64,36 +80,22 @@ static ssize_t eventfd_write_vfs(vfs_file_t *file, const void *buf, size_t len)
     uint64_t val = 0;
     if (fop_copy_from(&val, buf, 8) != 0) return -EFAULT;
     if (val == (uint64_t)-1) return -EINVAL;
-    while (1) {
-        uint64_t f = spin_lock_irq(&efd->lock);
-        if ((uint64_t)-2 - efd->count >= val) {
-            efd->count += val;
-            if (val) eventfd_run_hooks(efd);
-            wake_up(&efd->rd_wait);
-            spin_unlock_irq(&efd->lock, f);
-            poll_notify_key(efd);
-            return 8;
-        }
-        if (file->flags & O_NONBLOCK) {
-            spin_unlock_irq(&efd->lock, f);
-            return -EAGAIN;
-        }
-        sleep_on_locked(&efd->wr_wait, &efd->lock, f);
-        if (task_has_actionable_signal()) return -EINTR;
-    }
+    if (file->flags & O_NONBLOCK) return eventfd_give(efd, val) ? 8 : -EAGAIN;
+    long r = poll_src_wait(&efd->src, POLLOUT, eventfd_give(efd, val), POLL_FOREVER);
+    return r ? r : 8;
 }
 
 static int eventfd_poll_vfs(vfs_file_t *file)
 {
     eventfd_t *efd = (eventfd_t *)file->inode->priv;
-    uint64_t f = spin_lock_irq(&efd->lock);
+    uint64_t f = spin_lock_irq(&efd->src.lock);
     uint64_t cnt = efd->count;
-    spin_unlock_irq(&efd->lock, f);
-    int r = 0;
-    if (cnt > 0)              r |= 0x0001; /* POLLIN  */
-    if (cnt < (uint64_t)-2)   r |= 0x0004; /* POLLOUT */
-    return r;
+    spin_unlock_irq(&efd->src.lock, f);
+    /* EPOLLERR past the most a write can bring it to: only the kernel's own signals do */
+    return (cnt ? POLLIN : 0) | (cnt < EFD_FULL ? POLLOUT : 0) | (cnt > EFD_FULL ? POLLERR : 0);
 }
+
+static struct poll_src *eventfd_poll_src(vfs_file_t *file) { return &((eventfd_t *)file->inode->priv)->src; }
 
 static int eventfd_close_vfs(vfs_file_t *file)
 {
@@ -105,10 +107,10 @@ static int eventfd_close_vfs(vfs_file_t *file)
 
 static vfs_fops_t eventfd_fops = {
     .anon_name = "[eventfd]",
-    .poll_keyed = 1,
     .read  = eventfd_read_vfs,
     .write = eventfd_write_vfs,
     .poll  = eventfd_poll_vfs,
+    .poll_src = eventfd_poll_src,
     .close = eventfd_close_vfs,
 };
 
@@ -123,10 +125,10 @@ int eventfd_fdinfo(vfs_file_t *f, char *buf, size_t sz)
 {
     if (!eventfd_is(f)) return 0;
     eventfd_t *efd = (eventfd_t *)f->inode->priv;
-    uint64_t fl = spin_lock_irq(&efd->lock);   /* count and flags as one snapshot */
+    uint64_t fl = spin_lock_irq(&efd->src.lock);   /* count and flags as one snapshot */
     uint64_t cnt = efd->count;
     int sem = (efd->flags & EFD_SEMAPHORE) != 0;
-    spin_unlock_irq(&efd->lock, fl);
+    spin_unlock_irq(&efd->src.lock, fl);
 
     char num[24];
     int nd = 0;
@@ -158,34 +160,28 @@ int eventfd_fdinfo(vfs_file_t *f, char *buf, size_t sz)
 
 void eventfd_signal_file(vfs_file_t *f, uint64_t n)
 {
-    eventfd_t *efd = (eventfd_t *)f->inode->priv;
-    uint64_t fl = spin_lock_irq(&efd->lock);
-    if ((uint64_t)-2 - efd->count >= n) efd->count += n;
-    if (n) eventfd_run_hooks(efd);
-    wake_up(&efd->rd_wait);
-    spin_unlock_irq(&efd->lock, fl);
-    poll_notify_key(efd);
+    eventfd_give((eventfd_t *)f->inode->priv, n);
 }
 
 int eventfd_hook_add(vfs_file_t *f, eventfd_hook_t *h)
 {
     if (!eventfd_is(f)) return -EINVAL;
     eventfd_t *efd = (eventfd_t *)f->inode->priv;
-    uint64_t fl = spin_lock_irq(&efd->lock);
+    uint64_t fl = spin_lock_irq(&efd->src.lock);
     h->next = efd->hooks;
     efd->hooks = h;
     if (efd->count && h->fn(h->arg)) efd->count = 0;
-    spin_unlock_irq(&efd->lock, fl);
+    spin_unlock_irq(&efd->src.lock, fl);
     return 0;
 }
 
 void eventfd_hook_del(vfs_file_t *f, eventfd_hook_t *h)
 {
     eventfd_t *efd = (eventfd_t *)f->inode->priv;
-    uint64_t fl = spin_lock_irq(&efd->lock);
+    uint64_t fl = spin_lock_irq(&efd->src.lock);
     for (eventfd_hook_t **p = &efd->hooks; *p; p = &(*p)->next)
         if (*p == h) { *p = h->next; break; }
-    spin_unlock_irq(&efd->lock, fl);
+    spin_unlock_irq(&efd->src.lock, fl);
 }
 
 static long sys_eventfd2(unsigned int initval, int flags)
@@ -197,9 +193,7 @@ static long sys_eventfd2(unsigned int initval, int flags)
     efd->flags = flags;
     efd->id    = __atomic_add_fetch(&eventfd_next_id, 1, __ATOMIC_RELAXED);
     efd->hooks = NULL;
-    efd->lock  = (spinlock_t)SPINLOCK_INIT;
-    wait_queue_init(&efd->rd_wait);
-    wait_queue_init(&efd->wr_wait);
+    poll_src_init(&efd->src);
 
     vfs_inode_t *in = kmalloc(sizeof(*in));
     if (!in) { kfree(efd); return -ENOMEM; }
@@ -225,14 +219,13 @@ static long sys_eventfd2(unsigned int initval, int flags)
 /* ── timerfd ─────────────────────────────────────────────── */
 
 typedef struct {
+    struct poll_src src;     /* who reads or polls it */
     int        clockid;
     int        flags;
     struct timeq_node due;   /* its next expiry (CLOCK_MONOTONIC ns), in timerfd_q while armed and not parked */
     uint64_t   interval_ns;  /* 0 = one-shot */
     uint64_t   expirations;  /* not yet read */
     uint8_t    parked;       /* due again while the last was unread: goes on when that is read */
-    uint8_t    polled;       /* poll, select or epoll has looked at it */
-    wait_queue_t rd_wait;
 } timerfd_t;                 /* all of it under timerfd_lock; poll goes without */
 
 static struct timeq timerfd_q;
@@ -264,10 +257,7 @@ uint64_t timerfd_run_due(uint64_t now)
                 timeq_del(&timerfd_q, n);
             }
             __atomic_store_n(&t->expirations, times, __ATOMIC_SEQ_CST);
-            wake_up(&t->rd_wait);
-            /* a poll or epoll on it, not only a read: either this sees that one
-             * looked, or it sees the expiry */
-            if (__atomic_load_n(&t->polled, __ATOMIC_SEQ_CST)) poll_notify_key(t);
+            poll_src_wake(&t->src, POLLIN);
         }
         spin_unlock_irq(&timerfd_lock, f);
     }
@@ -285,35 +275,39 @@ static uint64_t timerfd_go_on(timerfd_t *t, uint64_t now)
     return t->due.at;
 }
 
+/* Take the expirations nobody read yet: 0 if there are none */
+static int timerfd_take(timerfd_t *t, uint64_t *val)
+{
+    uint64_t f = spin_lock_irq(&timerfd_lock);
+    uint64_t at = t->expirations ? timerfd_go_on(t, mono_ns()) : ~0ULL;
+    *val = t->expirations;
+    t->expirations = 0;
+    spin_unlock_irq(&timerfd_lock, f);
+    if (at != ~0ULL) ptimer_service_by(at);
+    return *val != 0;
+}
+
 static ssize_t timerfd_read_vfs(vfs_file_t *file, void *buf, size_t len)
 {
     if (len < 8) return -EINVAL;
     timerfd_t *t = (timerfd_t *)file->inode->priv;
-    while (1) {
-        uint64_t f = spin_lock_irq(&timerfd_lock);
-        if (t->expirations > 0) {
-            uint64_t at = timerfd_go_on(t, mono_ns());
-            uint64_t val = t->expirations;
-            t->expirations = 0;
-            spin_unlock_irq(&timerfd_lock, f);
-            if (at != ~0ULL) ptimer_service_by(at);
-            return fop_copy_to(buf, &val, 8) ? -EFAULT : 8;
-        }
-        if (file->flags & O_NONBLOCK) {
-            spin_unlock_irq(&timerfd_lock, f);
-            return -EAGAIN;
-        }
-        sleep_on_locked(&t->rd_wait, &timerfd_lock, f);
-        if (task_has_actionable_signal()) return -EINTR;
+    uint64_t val;
+    if (file->flags & O_NONBLOCK) {
+        if (!timerfd_take(t, &val)) return -EAGAIN;
+    } else {
+        long r = poll_src_wait_one(&t->src, POLLIN, timerfd_take(t, &val), POLL_FOREVER);
+        if (r) return r;
     }
+    return fop_copy_to(buf, &val, 8) ? -EFAULT : 8;
 }
 
 static int timerfd_poll_vfs(vfs_file_t *file)
 {
     timerfd_t *t = (timerfd_t *)file->inode->priv;
-    __atomic_store_n(&t->polled, 1, __ATOMIC_SEQ_CST);   /* from now on its expiries reach poll_wq */
-    return __atomic_load_n(&t->expirations, __ATOMIC_SEQ_CST) ? 0x0001 : 0;
+    return __atomic_load_n(&t->expirations, __ATOMIC_SEQ_CST) ? POLLIN : 0;
 }
+
+static struct poll_src *timerfd_poll_src(vfs_file_t *file) { return &((timerfd_t *)file->inode->priv)->src; }
 
 static int timerfd_close_vfs(vfs_file_t *file)
 {
@@ -328,9 +322,9 @@ static int timerfd_close_vfs(vfs_file_t *file)
 
 static vfs_fops_t timerfd_fops = {
     .anon_name = "[timerfd]",
-    .poll_keyed = 1,
     .read  = timerfd_read_vfs,
     .poll  = timerfd_poll_vfs,
+    .poll_src = timerfd_poll_src,
     .close = timerfd_close_vfs,
 };
 
@@ -348,7 +342,7 @@ static long sys_timerfd_create(int clockid, int flags)
     memset(t, 0, sizeof(*t));
     t->clockid = clockid;
     t->flags   = flags;
-    wait_queue_init(&t->rd_wait);
+    poll_src_init(&t->src);
 
     vfs_inode_t *in = kmalloc(sizeof(*in));
     if (!in) { kfree(t); return -ENOMEM; }
@@ -599,7 +593,7 @@ typedef struct inotify {
     int           nwatches;
     inot_watch_t *watches;
     spinlock_t    lock;
-    wait_queue_t  rd_wait;
+    struct poll_src src;
     inot_evt_t   *head, *tail;
     unsigned long nevts;
     int           overflowed;   /* an IN_Q_OVERFLOW waits in the queue */
@@ -685,7 +679,7 @@ static void inot_queue(inotify_t *inst, int wd, uint32_t mask, uint32_t cookie, 
     if (inst->tail) inst->tail->next = e; else inst->head = e;
     inst->tail = e;
     inst->nevts++;
-    wake_up(&inst->rd_wait);
+    poll_src_wake(&inst->src, POLLIN_SET);
 }
 
 /* An event on path, for watches on path itself (name NULL) or on the directory
@@ -898,6 +892,8 @@ static void inotify_deliver_canon(const char *path, uint32_t mask, const char *n
     spin_unlock_irq(&inot_pool_lock, pl);
 }
 
+static int inotify_nonempty(const inotify_t *inst) { return __atomic_load_n(&inst->head, __ATOMIC_ACQUIRE) != NULL; }
+
 /* As many whole events as fit in len, as Linux returns them; EINVAL if not
  * even the first does. */
 static ssize_t inotify_read_vfs(vfs_file_t *file, void *buf, size_t len)
@@ -940,20 +936,19 @@ static ssize_t inotify_read_vfs(vfs_file_t *file, void *buf, size_t len)
         }
         if (pending) { spin_unlock_irq(&inst->lock, f); kfree(kb); return -EINVAL; }   /* first one too big */
         if (file->flags & O_NONBLOCK) { spin_unlock_irq(&inst->lock, f); kfree(kb); return -EAGAIN; }
-        sleep_on_locked(&inst->rd_wait, &inst->lock, f);
-        if (task_has_actionable_signal()) { kfree(kb); return -EINTR; }
+        spin_unlock_irq(&inst->lock, f);
+        long r = poll_src_wait(&inst->src, POLLIN, inotify_nonempty(inst), POLL_FOREVER);
+        if (r) { kfree(kb); return r; }
     }
 }
 
 static int inotify_poll_vfs(vfs_file_t *file)
 {
     inotify_t *inst = (inotify_t *)file->inode->priv;
-    if (!inst) return 0;
-    uint64_t f = spin_lock_irq(&inst->lock);
-    int r = inst->head != NULL;
-    spin_unlock_irq(&inst->lock, f);
-    return r;
+    return inst && inotify_nonempty(inst) ? POLLIN_SET : 0;
 }
+
+static struct poll_src *inotify_poll_src(vfs_file_t *file) { return &((inotify_t *)file->inode->priv)->src; }
 
 /* the last reference: out of the list (no event reaches it after), then freed */
 static int inotify_close_vfs(vfs_file_t *file)
@@ -995,6 +990,7 @@ static vfs_fops_t inotify_fops = {
     .takes_async = 1,
     .read  = inotify_read_vfs,
     .poll  = inotify_poll_vfs,
+    .poll_src = inotify_poll_src,
     .ioctl = inotify_ioctl_vfs,
     .close = inotify_close_vfs,
 };
@@ -1016,6 +1012,7 @@ static long sys_inotify_init1(int flags)
     inst->uid     = p->uid;
     inst->wd_next = 1;
     inst->lock    = (spinlock_t)SPINLOCK_INIT;
+    poll_src_init(&inst->src);
 
     uint64_t pl = spin_lock_irq(&inot_pool_lock);
     unsigned long mine = 0;
