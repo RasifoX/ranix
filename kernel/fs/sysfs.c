@@ -968,23 +968,17 @@ static int sysfs_empty_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out
  * so modprobe and systemd-modules-load call these built in instead of
  * failing to find them. One entry per line: the tool reads them. */
 #define MOD_X86  1
-#define MOD_ARM  2
+#define MOD_ARM  2   /* 64 bits */
 #define MOD_MIPS 4
-#define MOD_ALL  (MOD_X86 | MOD_ARM | MOD_MIPS)
-#if defined(__x86_64__)
-#define MOD_HERE MOD_X86
-#elif defined(__aarch64__)
-#define MOD_HERE MOD_ARM
-#else
-#define MOD_HERE MOD_MIPS
-#endif
+#define MOD_A32  8   /* 32-bit ARM */
+#define MOD_ALL  (MOD_X86 | MOD_ARM | MOD_MIPS | MOD_A32)   /* asm/arch.h: ARCH_MODULES is the one this kernel is for */
 static const struct { const char *name; uint8_t arch, on; } builtin_modules[] = {
 	{ "ahci",          MOD_X86, 1 },   /* drivers/block/ahci.c */
 	{ "libahci",       MOD_X86, 1 },
 	{ "libata",        MOD_X86, 1 },   /* drivers/block/ata.c */
 	{ "nvme",          MOD_X86, 1 },   /* drivers/block/nvme.c */
 	{ "nvme_core",     MOD_X86, 1 },
-	{ "virtio_blk",    MOD_X86 | MOD_ARM, 1 },
+	{ "virtio_blk",    MOD_X86 | MOD_ARM | MOD_A32, 1 },
 	{ "loop",          MOD_ALL, 1 },   /* drivers/block/loop.c */
 	{ "zram",          MOD_ALL, 1 },   /* drivers/block/zram.c */
 	{ "xhci_hcd",      MOD_X86, 1 },   /* drivers/usb/xhci.c */
@@ -994,7 +988,7 @@ static const struct { const char *name; uint8_t arch, on; } builtin_modules[] = 
 	{ "hid_generic",   MOD_X86, 1 },
 	{ "usb_storage",   MOD_X86, 1 },   /* drivers/usb/usb_bot.c */
 	{ "virtio_pci",    MOD_X86, 1 },   /* drivers/virtio/virtio_pci.c */
-	{ "virtio_net",    MOD_X86 | MOD_ARM, 1 },
+	{ "virtio_net",    MOD_X86 | MOD_ARM | MOD_A32, 1 },
 	{ "e1000",         MOD_X86, 1 },   /* drivers/net/e1000.c */
 	{ "r8169",         MOD_X86, 1 },   /* drivers/net/rtl8168.c */
 	{ "mt7921e",       MOD_X86, 1 },   /* drivers/net/mt7922.c */
@@ -1025,7 +1019,7 @@ static const struct { const char *name; uint8_t arch, on; } builtin_modules[] = 
 
 static int builtin_module_here(size_t i)
 {
-	return (builtin_modules[i].arch & MOD_HERE) && builtin_modules[i].on;
+	return (builtin_modules[i].arch & ARCH_MODULES) && builtin_modules[i].on;
 }
 
 static vfs_inode_t *sysfs_module_lookup(vfs_inode_t *dir, const char *name)

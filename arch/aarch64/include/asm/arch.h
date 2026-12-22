@@ -73,6 +73,7 @@ uint64_t arch_elf_hwcap(int word);
 /* where an ET_DYN run without an interpreter (a loader itself) goes */
 #define ARCH_ELF_LOADER_BASE 0x100000000ULL
 #define ARCH_ELF_MACHINE   183                     /* EM_AARCH64 */
+#define ARCH_MODULES       MOD_ARM                 /* its column in /sys/module (kernel/fs/sysfs.c) */
 /* the lowest kernel virtual address: a pointer below it is not the kernel's */
 #define ARCH_KERNEL_VA_MIN 0xFFFF000000000000UL
 #define ARCH_IOREMAP_BASE  0xFFFFFFC000000000UL
