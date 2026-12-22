@@ -96,6 +96,7 @@ int arch_cas_user(uint32_t *uaddr, uint32_t old, uint32_t new, uint32_t *seen);
 /* no faster copy than the generic word loop: leave it to that */
 static inline int arch_memcpy_fast(void *dst, const void *src, size_t n) { (void)dst; (void)src; (void)n; return 0; }
 static inline int arch_memset_fast(void *dst, int c, size_t n) { (void)dst; (void)c; (void)n; return 0; }
+static inline int arch_crc32c(uint32_t *crc, const void *buf, size_t len) { (void)crc; (void)buf; (void)len; return 0; }
 
 /* an undefined instruction: the trap every board takes (panic_test) */
 static inline void arch_trap_undefined(void) { __asm__ volatile("udf #0"); }

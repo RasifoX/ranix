@@ -97,6 +97,10 @@ unsigned long arch_copy_user(void *dst, const void *src, unsigned long n);
  * held. 0, or -1 when the access faulted (through __ex_table, as above). */
 int arch_cas_user(uint32_t *uaddr, uint32_t old, uint32_t new, uint32_t *seen);
 
+/* CRC-32C of a buffer (kernel/lib/crc32c.h) by the SSE4.2 instruction, which
+ * works on general registers: 1 when done, 0 without it. */
+int arch_crc32c(uint32_t *crc, const void *buf, size_t len);
+
 /* ERMS: one rep movsb / rep stosb beats a C loop from ~64 bytes, aligned or
  * not. 1 when done, 0 to leave it to the generic loop. */
 static inline int arch_memcpy_fast(void *dst, const void *src, size_t n)

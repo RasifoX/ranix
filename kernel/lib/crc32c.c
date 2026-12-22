@@ -2,7 +2,14 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+/* CRC-32C, by the CPU's own instruction where the arch has one, else by table:
+ * every ext4 metadata block written or read carries one. */
 #include <kernel/lib/crc32c.h>
+#ifdef HOST_TEST
+#define arch_crc32c(crc, buf, len) 0
+#else
+#include <kernel/hal.h>
+#endif
 
 /* The byte table, built by the compiler: one entry is a byte shifted through
  * the polynomial eight times. Constant, so no first-use race to guard. */
@@ -20,6 +27,7 @@ _Static_assert(C8(1) == 0xF26B8303u && C8(128) == 0x82F63B78u && C8(255) == 0xAD
 uint32_t crc32c_update(uint32_t crc, const void *buf, size_t len)
 {
 	const uint8_t *p = buf;
+	if (arch_crc32c(&crc, buf, len)) return crc;
 	while (len--) crc = crc32c_tab[(crc ^ *p++) & 0xFF] ^ (crc >> 8);
 	return crc;
 }

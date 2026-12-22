@@ -35,6 +35,10 @@ void  host_flush(void);
 int   host_crash_after(void);
 
 volatile uint64_t kernel_ticks;
+#ifdef __x86_64__   /* the other arches say so inline */
+/* no CRC instruction here: the table of kernel/lib/crc32c.c, which this checks */
+int arch_crc32c(uint32_t *crc, const void *buf, size_t len) { (void)crc; (void)buf; (void)len; return 0; }
+#endif
 uint64_t host_writes;   /* sectors written: a read-only mount must leave it 0 */
 uint64_t host_summed;   /* bytes that went through crc32c (run.sh links with --wrap) */
 

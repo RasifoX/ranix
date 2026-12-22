@@ -43,6 +43,7 @@ unsigned long arch_copy_user(void *dst, const void *src, unsigned long n);
 int arch_cas_user(uint32_t *uaddr, uint32_t old, uint32_t new, uint32_t *seen);
 static inline int arch_memcpy_fast(void *dst, const void *src, size_t n) { (void)dst; (void)src; (void)n; return 0; }
 static inline int arch_memset_fast(void *dst, int c, size_t n) { (void)dst; (void)c; (void)n; return 0; }
+static inline int arch_crc32c(uint32_t *crc, const void *buf, size_t len) { (void)crc; (void)buf; (void)len; return 0; }
 
 #define ARCH_UTS_MACHINE   "mips"
 #define ARCH_ELF_HWCAP     0
