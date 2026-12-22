@@ -9,7 +9,7 @@
  *    (a later store is SIGSEGV or lands in a private copy);
  *  - mprotect(PROT_WRITE) on the vvar page is EACCES;
  *  - PTRACE_POKEDATA into a tracee's vDSO changes only the tracee's own copy,
- *    and into its vvar page it is refused.
+ *    and its vvar page is refused to a debugger, reads too (EIO).
  * Each case checks the parent's own view of the page afterwards: one process
  * writing must never change what another process sees. A child that did
  * manage to write puts the old byte back, so the machine keeps working. */
@@ -132,14 +132,15 @@ static void ptrace_case(volatile uint8_t *b, uintptr_t vvar)
 		}
 	}
 
-	/* vvar: never written. The last word of the page holds no clock data;
-	 * the same value is written back, so nothing changes if it goes through. */
+	/* vvar: the kernel's. The last word of the page holds no clock data, and is
+	 * zero, so nothing changes if the write goes through. */
 	uintptr_t vw = vvar + PG - 8;
 	errno = 0;
-	long vv = ptrace(PTRACE_PEEKDATA, c, (void *)vw, 0);
-	if (errno) FAIL("ptrace: PEEKDATA vvar errno %d", errno);
-	else if (ptrace(PTRACE_POKEDATA, c, (void *)vw, (void *)vv) == 0)
-		FAIL("ptrace: POKEDATA into the vvar page succeeded");
+	ptrace(PTRACE_PEEKDATA, c, (void *)vw, 0);
+	if (errno != EIO) FAIL("ptrace: PEEKDATA of the vvar page: errno %d, want EIO", errno);
+	errno = 0;
+	if (ptrace(PTRACE_POKEDATA, c, (void *)vw, 0) == 0 || errno != EIO)
+		FAIL("ptrace: POKEDATA into the vvar page: errno %d, want EIO", errno);
 
 	kill(c, SIGKILL);
 	waitpid(c, &ws, 0);

@@ -19,6 +19,7 @@
 #define ARCH_USER_CODE_BASE   0x400000UL
 #define ARCH_USER_STACK_TOP   0x7FFF0000UL
 #define ARCH_USER_STACK_PAGES 64
+#define ARCH_VVAR_BASE        0x7FFF8000UL   /* the vDSO and its page below it, above the stack */
 #define ARCH_USER_MMAP_BASE   0x40000000UL
 #define ARCH_USER_MMAP_END    0x7E000000UL   /* kernel-chosen maps end here: 32 MB under the stack top for it to grow */
 #define ARCH_USER_VA_END      0x80000000UL   /* kuseg */

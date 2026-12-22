@@ -25,6 +25,7 @@
 #define ARCH_USER_CODE_BASE   0x400000UL
 #define ARCH_USER_STACK_TOP   0x7FFF00000000UL
 #define ARCH_USER_STACK_PAGES 256
+#define ARCH_VVAR_BASE        0x7FFF80000000UL   /* the vDSO and its page below it, above the stack */
 /* mmap from 32 TB up, as Linux puts it high (top-down below the stack): the low
  * 16 TB above 2 GB stay free for AddressSanitizer's shadow, [0x7fff8000,
  * 0x10007fff8000), which it maps MAP_FIXED; a library mapped at 33 GB made it

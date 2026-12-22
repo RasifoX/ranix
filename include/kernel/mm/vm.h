@@ -44,6 +44,8 @@ typedef struct {
 	uint32_t   map_count;  /* VMAs in the list (under fault_lock): vm.max_map_count's count */
 	uint64_t   mapped;     /* bytes the VMAs span (under fault_lock): RLIMIT_AS's count, kept by
 	                        * vma_link/unlink and by each in-place resize */
+	uint64_t   stack_top;  /* the main stack's region ends here */
+	uint64_t   vdso;       /* the vDSO image, vvar the page below it; 0: none */
 	uint64_t   mmap_next;  /* bump cursor for anon/file mmap placement (shared by all threads) */
 	uint64_t   huge1g_next;/* bump cursor for the 1 GB-hugepage VA window (shared by all threads) */
 	uint64_t   mmap32_next;/* MAP_32BIT's cursor where the arch has that window (0: its start) */

@@ -181,7 +181,7 @@ static void init_names(process_t *p, const char *name)
  * which it reads from AT_ENTRY. Same contract execve(2) honours.
  * Nothing changes if it cannot be loaded. */
 static void init_load_interp(process_t *p, const elf_info_t *ei, uint64_t *jump_entry,
-                             uint64_t *at_base, uint64_t *interp_lo, uint64_t *interp_hi)
+                             uint64_t *at_base)
 {
 	vfs_stat_t ist = {0};
 	if (vfs_stat(ei->interp, &ist) == 0 && ist.size > 0) {
@@ -195,8 +195,6 @@ static void init_load_interp(process_t *p, const elf_info_t *ei, uint64_t *jump_
 				if (elf_load(p->vm, ibuf, (size_t)ist.size, p->vm->mmap_next, &ii) == 0) {
 					*jump_entry  = ii.entry;
 					*at_base     = p->vm->mmap_next;
-					*interp_lo   = ii.load_bias;
-					*interp_hi   = ii.load_end;
 					p->vm->mmap_next = (ii.load_end + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
 				}
 			}
@@ -205,7 +203,7 @@ static void init_load_interp(process_t *p, const elf_info_t *ei, uint64_t *jump_
 	}
 }
 
-/* The user stack, and a page above it. -1: out of memory. */
+/* The user stack. -1: out of memory. */
 static int init_map_stack(process_t *p)
 {
 	for (int i = 0; i < ARCH_USER_STACK_PAGES; i++) {
@@ -214,13 +212,6 @@ static int init_map_stack(process_t *p)
 		if (!spage_phys) return -1;
 		memset((void *)PHYS_TO_VIRT(spage_phys), 0, PAGE_SIZE);
 		vm_map(p->vm, sva, (uint64_t)spage_phys, VM_USER | VM_READ | VM_WRITE);
-	}
-	{
-		void *guard_phys = pmm_alloc_colour(PMM_KEY_VA(ARCH_USER_STACK_TOP));
-		if (guard_phys) {
-			memset((void *)PHYS_TO_VIRT(guard_phys), 0, PAGE_SIZE);
-			vm_map(p->vm, ARCH_USER_STACK_TOP, (uint64_t)guard_phys, VM_USER | VM_READ | VM_WRITE);
-		}
 	}
 	return 0;
 }
@@ -350,8 +341,7 @@ pid_t proc_exec_argv(const char *name, const void *elf_data, size_t elf_len, con
 
 	uint64_t jump_entry = ei.entry;
 	uint64_t at_base    = 0;
-	uint64_t interp_lo = 0, interp_hi = 0;
-	if (ei.interp[0]) init_load_interp(p, &ei, &jump_entry, &at_base, &interp_lo, &interp_hi);
+	if (ei.interp[0]) init_load_interp(p, &ei, &jump_entry, &at_base);
 
 	if (init_map_stack(p)) goto fail;
 
@@ -364,17 +354,11 @@ pid_t proc_exec_argv(const char *name, const void *elf_data, size_t elf_len, con
 	init_build_stack(p, current, name, argv, &ei, jump_entry, at_base, ctx);
 
 	p->ctx = ctx;
-	/* Record the initial VMAs (stack, image, interpreter) like execve does. The
-	 * COW fault handler consults the VMA for write permission; without them a
-	 * fork()ed child (or this process) faulting on a shared page is killed
-	 * instead of getting its private copy. */
+	/* the stack's region; the image's and the interpreter's segments are regions
+	 * already, each with its own permissions (elf.c, elf_register_segments) */
+	p->vm->stack_top = ARCH_USER_STACK_TOP;
 	vma_add(p, ARCH_USER_STACK_TOP - (uint64_t)ARCH_USER_STACK_PAGES * PAGE_SIZE,
-	        (uint64_t)ARCH_USER_STACK_PAGES * PAGE_SIZE, VMA_USER | VMA_READ | VMA_WRITE);
-	vma_add(p, ei.load_start, ei.load_end - ei.load_start,   /* the image, not from load_bias (0 for ET_EXEC) */
-	        VMA_USER | VMA_READ | VMA_WRITE | VMA_EXEC);
-	if (interp_hi > interp_lo)
-		vma_add(p, interp_lo, interp_hi - interp_lo,
-		        VMA_USER | VMA_READ | VMA_WRITE | VMA_EXEC);
+	        (uint64_t)ARCH_USER_STACK_PAGES * PAGE_SIZE, VMA_STACK_FLAGS);
 
 	p->fds = fd_table_create();
 	/* pid 1 is handed fd 0/1/2 = /dev/console by the kernel — a
@@ -733,6 +717,8 @@ static void fork_vm_carry(vm_space_t *child, const vm_space_t *parent)
 {
 	child->pt_charged = parent->pt_charged;
 	child->start_brk = parent->start_brk;
+	child->stack_top = parent->stack_top;
+	child->vdso = parent->vdso;
 	child->membarrier_reg = parent->membarrier_reg;
 	child->dumpable_x = parent->dumpable_x;
 }

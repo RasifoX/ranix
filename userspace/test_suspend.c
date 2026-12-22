@@ -38,12 +38,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-#include "../include/uapi/vdso.h"   /* struct vdso_vvar, VVAR_VADDR */
+#include "../include/uapi/vdso.h"   /* struct vdso_vvar, VDSO_VVAR_SIZE */
 #include "new_sysnr.h"
 
 static int64_t ns_of(struct timespec t) { return (int64_t)t.tv_sec * 1000000000LL + t.tv_nsec; }
@@ -206,7 +207,7 @@ static void tailer(struct tail *r, int cpu)
 	CPU_ZERO(&s);
 	CPU_SET(cpu, &s);
 	sched_setaffinity(0, sizeof s, &s);
-	const volatile struct vdso_vvar *v = (const volatile struct vdso_vvar *)VVAR_VADDR;
+	const volatile struct vdso_vvar *v = (const volatile struct vdso_vvar *)(getauxval(AT_SYSINFO_EHDR) - VDSO_VVAR_SIZE);
 	unsigned oseq = 0;
 	unsigned long long ob = 0;
 	long long om = 0, obo = 0;

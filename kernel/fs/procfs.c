@@ -865,8 +865,35 @@ static void pb_addr(pb_t *b, uint64_t x)
 	pb_str(b, hex + hi);
 }
 
-static void pb_maps_line(pb_t *b, const vma_t *v)
+/* The name Linux gives a region without a file, or NULL */
+static const char *vma_name(const vm_space_t *vs, const vma_t *v)
 {
+	uint64_t end = v->vaddr + v->size;
+	if (vs->vdso && v->vaddr == vs->vdso) return "[vdso]";
+	if (vs->vdso && end == vs->vdso) return "[vvar]";
+	if (vs->stack_top && v->vaddr < vs->stack_top && end >= vs->stack_top) return "[stack]";
+	if (v->vaddr < vs->brk && end > vs->start_brk) return "[heap]";
+	return NULL;
+}
+
+/* the path column: Linux pads the line, col characters so far, to 73 */
+static void pb_maps_path(pb_t *b, int col, const char *path)
+{
+	for (; col < 73; col++) pb_char(b, ' ');
+	pb_char(b, ' ');
+	pb_str(b, path);
+}
+
+static int hex_width(uint64_t x)
+{
+	int n = 0;
+	for (; x; x >>= 4) n++;
+	return n < 8 ? 8 : n;
+}
+
+static void pb_maps_line(pb_t *b, const vm_space_t *vs, const vma_t *v)
+{
+	int addrs = hex_width(v->vaddr) + 1 + hex_width(v->vaddr + v->size);
 	pb_addr(b, v->vaddr); pb_char(b, '-'); pb_addr(b, v->vaddr + v->size); pb_char(b, ' ');
 	pb_char(b, (v->flags & VMA_READ)  ? 'r' : '-');
 	pb_char(b, (v->flags & VMA_WRITE) ? 'w' : '-');
@@ -877,7 +904,13 @@ static void pb_maps_line(pb_t *b, const vma_t *v)
 	 * pages this way: gdb, perf, sanitizers, LTP landlock04's ".so" rules.
 	 * Every line used to say "00000000 00:00 0". */
 	const vfs_file_t *f = v->file;
-	if (!f || !f->inode) { pb_str(b, " 00000000 00:00 0\n"); return; }
+	if (!f || !f->inode) {
+		const char *name = vma_name(vs, v);
+		pb_str(b, " 00000000 00:00 0");
+		if (name) pb_maps_path(b, addrs + 5 + 17, name);
+		pb_char(b, '\n');
+		return;
+	}
 	char hex[17]; int hi = 16; uint64_t off = v->pgoff;
 	hex[16] = '\0';
 	do { hex[--hi] = "0123456789abcdef"[off & 0xf]; off >>= 4; } while (off || hi > 8);
@@ -890,19 +923,7 @@ static void pb_maps_line(pb_t *b, const vma_t *v)
 	num[23] = '\0';
 	do { num[--ni] = (char)('0' + ino % 10); ino /= 10; } while (ino);
 	pb_str(b, num + ni);
-	if (f->path[0]) {
-		/* Linux pads the line to 73 characters before the path */
-		int used = 0;
-		for (uint64_t x = v->vaddr; x; x >>= 4) used++;
-		if (used < 8) used = 8;
-		int used2 = 0;
-		for (uint64_t x = v->vaddr + v->size; x; x >>= 4) used2++;
-		if (used2 < 8) used2 = 8;
-		int col = used + 1 + used2 + 1 + 4 + 1 + (16 - hi) + 1 + 5 + 1 + (23 - ni);
-		for (; col < 73; col++) pb_char(b, ' ');
-		pb_char(b, ' ');
-		pb_str(b, f->path);
-	}
+	if (f->path[0]) pb_maps_path(b, addrs + 1 + 4 + 1 + (16 - hi) + 1 + 5 + 1 + (23 - ni), f->path);
 	pb_char(b, '\n');
 }
 
@@ -916,7 +937,7 @@ static int fill_proc_maps(char *buf, size_t sz, int pid)
 	if (!vs) return (int)(sz - b.rem);
 	/* under the space's fault_lock: a sibling's munmap frees what it walks */
 	uint64_t lf = spin_lock_irq(&vs->fault_lock);
-	for (vma_t *v = vs->vmas; v && b.rem; v = v->next) pb_maps_line(&b, v);
+	for (vma_t *v = vs->vmas; v && b.rem; v = v->next) pb_maps_line(&b, vs, v);
 	spin_unlock_irq(&vs->fault_lock, lf);
 	vm_destroy(vs);
 	return (int)(sz - b.rem);
@@ -980,7 +1001,7 @@ static int fill_proc_smaps(char *buf, size_t sz, int pid, int rollup)
 		if (anon) t_anon += c.rss;
 		if (shared) t_sh += c.rss; else if (anon) t_pd += c.rss; else t_pc += c.rss;
 		if (rollup) continue;
-		pb_maps_line(&b, v);
+		pb_maps_line(&b, vs, v);
 		pb_kb(&b, "Size:", v->size);
 		pb_kb(&b, "KernelPageSize:", PAGE_SIZE);
 		pb_kb(&b, "MMUPageSize:", PAGE_SIZE);

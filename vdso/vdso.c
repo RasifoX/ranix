@@ -28,9 +28,10 @@ struct vtv { long tv_sec; long tv_usec; };
 #define SYS_clock_getres_    114
 #endif
 
-/* The kernel maps vvar at the fixed VVAR_VADDR; an absolute constant needs no
- * relocation, so the PIC vDSO can read it directly. */
-#define VVAR ((const volatile struct vdso_vvar *)VVAR_VADDR)
+/* The page below the image (vdso_layout.lds): hidden, so its address is taken
+ * relative to the code and needs no relocation. */
+extern const volatile struct vdso_vvar vvar_page __attribute__((visibility("hidden")));
+#define VVAR (&vvar_page)
 
 static inline uint64_t read_cnt(void)
 {

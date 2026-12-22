@@ -292,25 +292,43 @@ static uint64_t mmap_huge_size(int flags)
 	return (flags & MAP_HUGE_MASK) == MAP_HUGE_1GB ? HUGE_1G_SIZE : HUGE_PAGE_SIZE;
 }
 
+/* The first len free bytes at or above a placement cursor, below end, at off
+ * modulo cmask; the cursor moves past them. What lies above the cursor is there
+ * by the program's own choice of address (MAP_FIXED, a hint) or grew past it
+ * (mremap), and is stepped over: without the look, the next mapping landed on
+ * it. fault_lock held. 0, or -ENOMEM: no room above the cursor. */
+static long area_at_cursor_locked(vm_space_t *vs, uint64_t *cursor, uint64_t end, size_t len,
+                                  uint64_t cmask, uint64_t off, uint64_t *vap)
+{
+	for (uint64_t from = *cursor; ; ) {
+		uint64_t va = from + ((off - from) & cmask);
+		if (va < from || va + len < va || va + len > end) return -ENOMEM;
+		vma_t *v = vma_first_after_locked(vs, va);
+		if (!v || v->vaddr >= va + len) {
+			*vap = va;
+			*cursor = va + len;
+			return 0;
+		}
+		from = v->vaddr + v->size;
+	}
+}
+
 /* MAP_HUGETLB | MAP_HUGE_1GB: back the region with 1 GB blocks from the
  * reserved pool, in the process's own high VA window. Eagerly populated. */
 static long mmap_huge_1g(process_t *p, uint64_t addr, size_t len, int prot, int flags, uint32_t vmflags)
 {
-	if (len > (size_t)-1 - (HUGE_1G_SIZE - 1)) return -ENOMEM;   /* rounding would wrap */
-	len = (len + HUGE_1G_SIZE - 1) & HUGE_1G_MASK;
 	uint64_t va;
 	/* The window ends below the stack's top, inside user space, and a
 	 * fixed address must be user space too. */
 	uint64_t ceil = (uint64_t)ARCH_USER_STACK_TOP & HUGE_1G_MASK;   /* no wrap on 32-bit arches */
 	if ((flags & MAP_FIXED) && addr) {
-		va = addr & HUGE_1G_MASK;
+		va = addr;
 		if (va + len < va || va + len > ARCH_USER_VA_END) return -ENOMEM;
 	} else {
 		uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
-		uint64_t next = (p->vm->huge1g_next + HUGE_1G_SIZE - 1) & HUGE_1G_MASK;
-		if (next + len < next || next + len > ceil) { spin_unlock_irq(&p->vm->fault_lock, cf); return -ENOMEM; }
-		va = next; p->vm->huge1g_next = next + len;
+		long r = area_at_cursor_locked(p->vm, &p->vm->huge1g_next, ceil, len, HUGE_1G_SIZE - 1, 0, &va);
 		spin_unlock_irq(&p->vm->fault_lock, cf);
+		if (r) return r;
 	}
 	if ((flags & MAP_FIXED) && addr) vm_unmap_region(p, va, len);
 	if (cgroup_charge_mem(p->vm, p->cgroup, (long)len) != 0) { cgroup_oom_kill(cgroup_mem_over(p->vm, p->cgroup, (long)len, NULL)); return -ENOMEM; }
@@ -330,24 +348,19 @@ static long mmap_huge_1g(process_t *p, uint64_t addr, size_t len, int prot, int 
 	return (long)va;
 }
 
+static long vm_pick_area_locked(process_t *p, size_t len, uint64_t cmask, uint64_t off, uint64_t *vap);
+
 /* MAP_HUGETLB: back the region with 2 MB blocks. Length and address are whole
  * blocks (mmap_generic); pages are populated eagerly so there is no
  * demand-fault path to teach about blocks. */
-static uint64_t mmap_window_end(void);
-
 static long mmap_huge_2m(process_t *p, uint64_t addr, size_t len, int prot, int flags, uint32_t vmflags)
 {
-	if (len > (size_t)-1 - (HUGE_PAGE_SIZE - 1)) return -ENOMEM;   /* rounding would wrap */
-	len = (len + HUGE_PAGE_SIZE - 1) & HUGE_PAGE_MASK;
-	uint64_t va;
-	if ((flags & MAP_FIXED) && addr) va = addr & HUGE_PAGE_MASK;
-	else {
-		uint64_t ceil = mmap_window_end();   /* below the 1 GB-hugepage window, itself below the stack */
+	uint64_t va = addr;
+	if (!((flags & MAP_FIXED) && addr)) {
 		uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
-		uint64_t next = (p->vm->mmap_next + HUGE_PAGE_SIZE - 1) & HUGE_PAGE_MASK;
-		if (next + len > ceil || next + len < next) { spin_unlock_irq(&p->vm->fault_lock, cf); return -ENOMEM; }   /* over window / wrap */
-		va = next; p->vm->mmap_next = next + len;
+		long r = vm_pick_area_locked(p, len, HUGE_PAGE_SIZE - 1, 0, &va);
 		spin_unlock_irq(&p->vm->fault_lock, cf);
+		if (r) return r;
 	}
 	if ((flags & MAP_FIXED) && addr) vm_unmap_region(p, va, len);
 	if (cgroup_charge_mem(p->vm, p->cgroup, (long)len) != 0) { cgroup_oom_kill(cgroup_mem_over(p->vm, p->cgroup, (long)len, NULL)); return -ENOMEM; }
@@ -373,12 +386,10 @@ static long mmap_huge_2m(process_t *p, uint64_t addr, size_t len, int prot, int 
 static long mmap_pick_va32(process_t *p, size_t len, uint64_t cmask, uint64_t off, uint64_t *vap)
 {
 	uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
-	uint64_t next = p->vm->mmap32_next ? p->vm->mmap32_next : ARCH_MMAP32_BASE;
-	uint64_t va = next + ((off - next) & cmask);
-	if (va + len > ARCH_MMAP32_END || va + len < va) { spin_unlock_irq(&p->vm->fault_lock, cf); return -ENOMEM; }
-	*vap = va; p->vm->mmap32_next = va + len;
+	if (!p->vm->mmap32_next) p->vm->mmap32_next = ARCH_MMAP32_BASE;
+	long r = area_at_cursor_locked(p->vm, &p->vm->mmap32_next, ARCH_MMAP32_END, len, cmask, off, vap);
 	spin_unlock_irq(&p->vm->fault_lock, cf);
-	return 0;
+	return r;
 }
 #endif
 
@@ -428,11 +439,7 @@ static vma_t *vma_at_locked(process_t *p, uint64_t a)
 static long vm_pick_area_locked(process_t *p, size_t len, uint64_t cmask, uint64_t off, uint64_t *vap)
 {
 	uint64_t ceil = mmap_window_end();
-	uint64_t va = p->vm->mmap_next + ((off - p->vm->mmap_next) & cmask);
-	if (va >= p->vm->mmap_next && va + len >= va && va + len <= ceil) {
-		*vap = va; p->vm->mmap_next = va + len;
-		return 0;
-	}
+	if (area_at_cursor_locked(p->vm, &p->vm->mmap_next, ceil, len, cmask, off, vap) == 0) return 0;
 	uint64_t c = ARCH_USER_MMAP_BASE;
 	c += (off - c) & cmask;
 	for (uint64_t a = c; ; ) {
@@ -1006,10 +1013,6 @@ static long mprotect_refused_locked(process_t *p, uint64_t addr, size_t len, int
 {
 	uint32_t never = ((prot & PROT_WRITE) ? VMA_NOWRITE : 0) | ((prot & PROT_EXEC) ? VMA_NOEXEC : 0);
 	int full = p->vm->map_count >= (uint32_t)vm_max_map_count;
-	/* the vvar page can never be writable (Linux: no VM_MAYWRITE) */
-	if ((prot & PROT_WRITE) && addr < VVAR_VADDR + PAGE_SIZE && addr + len > VVAR_VADDR &&
-	    vdso_vvar_page(arch_vm_get_paddr(p->vm->root, VVAR_VADDR)))
-		return -EACCES;
 	for (vma_t *v = vma_first_after_locked(p->vm, addr); v && v->vaddr < addr + len; v = v->next)
 		if (v->flags & VMA_SEALED) return -EPERM;   /* mseal, before anything else (Linux) */
 	for (vma_t *v = vma_first_after_locked(p->vm, addr); v && v->vaddr < addr + len; v = v->next) {

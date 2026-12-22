@@ -284,11 +284,13 @@ typedef struct {
  * 1 anonymous shared, 2 file private, 3 file shared, 4 an ELF file's first page,
  * 5/6 hugetlb private/shared. A written private file mapping (Ranix cannot see
  * its copied pages apart) counts as anonymous private, as Linux's anon_vma test
- * makes it. The PT_LOAD stays, with a smaller p_filesz. */
+ * makes it. The vDSO always goes in, for a debugger to unwind through it (Linux
+ * always_dump_vma). The PT_LOAD stays, with a smaller p_filesz. */
 static uint64_t core_vma_size(process_t *proc, const core_vma_t *v)
 {
 	unsigned flt = proc_coredump_filter(proc);
 	if (v->size == 0 || (v->flags & VMA_DONTDUMP)) return 0;
+	if (v->flags & VMA_VDSO) return v->size;
 	int shared = (v->flags & VMA_SHARED) != 0;
 	if (v->flags & (VMA_HUGE | VMA_HUGE_1G)) return (flt & (shared ? 0x40 : 0x20)) ? v->size : 0;
 	if (v->flags & VMA_ANON) return (flt & (shared ? 0x02 : 0x01)) ? v->size : 0;

@@ -9,12 +9,10 @@
  * types only — no <stdint.h>. 64-bit fields are long long; the LP64 mismatch
  * with the kernel's int64_t is type-only, the layout is identical. */
 
-/* Fixed user VAs for the vDSO mapping, in the gap between the program image
- * (~0x400000) and the mmap base (0x40000000) — neither brk nor mmap reaches
- * here, so no ASLR/collision handling is needed for a first version. The vDSO
- * reads vvar through the absolute VVAR address (no relocation, PIC-safe). */
-#define VVAR_VADDR  0x3FFF0000UL
-#define VDSO_VADDR  0x3FFF1000UL   /* AT_SYSINFO_EHDR; the image fits below 0x40000000 (mmap base on aarch64, MAP_32BIT window on x86_64) */
+/* The kernel maps the image anywhere and says where (AT_SYSINFO_EHDR); vvar is
+ * the page right below it, which the image's code reaches relative to itself
+ * (vdso/vdso_layout.lds, vvar_page). */
+#define VDSO_VVAR_SIZE  0x1000UL
 
 /* Timekeeping page, written by the kernel and read by the vDSO without a
  * syscall. A seqlock (odd = update in progress) lets the reader retry on a torn

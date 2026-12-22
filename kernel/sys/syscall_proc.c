@@ -2545,13 +2545,13 @@ static long exec_load_interp(process_t *p, vm_space_t *new_vm, const elf_info_t 
 	return 0;
 }
 
+#define EXEC_STACK_ROOM (128UL << 10)   /* what a new stack has below its arguments before it grows (Linux: 128 KB) */
+
 /* Map the user stack; remember the phys of the top ARG_WIN_PAGES pages so the
  * argv/envp/auxv block can be written through their kernel direct-map address
- * instead of raw user VAs. The caller destroys new_vm on failure. */
-/* Only the top `top` pages, the ones the argument block can reach; the rest of
- * the stack faults in as it is touched (vm.c, MAX_STACK_SIZE). All 256 pages
- * allocated, zeroed and mapped on every exec were most of fork+exec's 2.3x
- * Linux in a profile. */
+ * instead of raw user VAs. The caller destroys new_vm on failure. Only the top
+ * `top` pages, the ones the argument block can reach, come now: the rest of
+ * the stack faults in as it is touched. */
 static long exec_map_stack(process_t *p, vm_space_t *new_vm, uint64_t argpg[ARG_WIN_PAGES], int top)
 {
 	if (cgroup_charge_mem(new_vm, p->cgroup, (uint64_t)top * PAGE_SIZE) != 0)
@@ -2564,10 +2564,14 @@ static long exec_map_stack(process_t *p, vm_space_t *new_vm, uint64_t argpg[ARG_
 		vm_map(new_vm, ARG_BASE + (uint64_t)j * PAGE_SIZE, (uint64_t)pg, VM_USER | VM_READ | VM_WRITE);
 		argpg[j] = (uint64_t)pg;
 	}
-	/* no guard page under the first window any more: the stack grows down to
-	 * RLIMIT_STACK, and the fault handler keeps a gap to whatever lies below
-	 * (vm.c, stack_may_grow) */
-	return 0;
+	/* its region: those pages and room below them, within RLIMIT_STACK. It
+	 * grows down from there, and the fault handler keeps a gap to whatever
+	 * lies below (vm.c, growsdown_expand) */
+	uint64_t used = (uint64_t)top * PAGE_SIZE, len = used + EXEC_STACK_ROOM;
+	uint64_t lim = p->rlim_set ? p->rlim_cur[RLIMIT_STACK] : RLIMIT_STACK_DEFAULT;
+	if (len > lim) len = lim > used ? lim & ~(uint64_t)(PAGE_SIZE - 1) : used;
+	new_vm->stack_top = USER_STACK_TOP_;
+	return vma_add_space(new_vm, USER_STACK_TOP_ - len, len, VMA_STACK_FLAGS, 0);
 }
 
 /* comm, /proc/<pid>/exe and /proc/<pid>/cmdline for the new image: comm from
@@ -2679,7 +2683,7 @@ static uint64_t exec_push_auxv(process_t *p, uint8_t *kbuf, uint64_t sp, const e
 	/* AT_SYSINFO_EHDR advertisement gated off until the signal-delivery latency
 	 * to syscall-free loops (exposed by c-itimer) is root-caused. The vDSO is
 	 * built, mapped and kept fresh; flip this on once that's fixed. */
-	if (vdso_advertise) PUSH_AUX(33, VDSO_VADDR);
+	if (vdso_advertise && p->vm->vdso) PUSH_AUX(33, p->vm->vdso);
 	PUSH_AUX(31, at_execfn_addr);
 	PUSH_AUX(25, at_random_addr);
 	PUSH_AUX(23, secure_exec ? 1 : 0);   /* AT_SECURE */
@@ -2800,9 +2804,9 @@ static void exec_start_context(process_t *p, uint64_t jump_entry, uint64_t sp)
 	arch_reset_tls(p);
 }
 
-/* The point of no return: switch to the new address space and record its
- * initial VMAs. The old one's VMAs are freed by vm_destroy when its last
- * reference drops, and new_vm starts with an empty VMA list. */
+/* The point of no return: switch to the new address space, whose regions
+ * (image, loader, stack, vDSO) are all in it already. The old one's VMAs are
+ * freed by vm_destroy when its last reference drops. */
 static void exec_switch_vm(process_t *p, vm_space_t *new_vm, const elf_info_t *ei,
                            const exec_entry_t *en, int secure_exec)
 {
@@ -2834,15 +2838,6 @@ static void exec_switch_vm(process_t *p, vm_space_t *new_vm, const elf_info_t *e
 		filecopy_sync(old_vm, 0, (uint64_t)-1);   /* written before anyone waits on the exec: see exit */
 		vm_destroy(old_vm);
 	}
-
-	/* record initial VMAs */
-	vma_add(p, USER_STACK_TOP_ - USER_STACK_PAGES_ * PAGE_SIZE,
-	        USER_STACK_PAGES_ * PAGE_SIZE, VMA_USER | VMA_READ | VMA_WRITE);
-	/* the image's and the loader's segments are VMAs already, each with its
-	 * own permissions (kernel/elf.c elf_register_segments): exec used to cover
-	 * load_start..load_end with one rwx area, so a program could write its own
-	 * code, and the holes between segments were rwx memory to fault in */
-	(void)ei; (void)en;
 }
 
 /* The staged stack into the new stack's pages, through the direct map. They
@@ -3005,11 +3000,11 @@ static long exec_image(process_t *p, char *kpath, const char *execfn, char * con
 
 	uint64_t argpg[ARG_WIN_PAGES];
 	if ((ei.interp[0] && (r = exec_load_interp(p, new_vm, &ei, &en)) != 0) ||
-	    (r = exec_map_stack(p, new_vm, argpg, top)) != 0) {
+	    (r = exec_map_stack(p, new_vm, argpg, top)) != 0 ||
+	    (r = vdso_map(new_vm)) != 0) {   /* the clocks without a system call (AT_SYSINFO_EHDR below) */
 		vm_destroy(new_vm); EXEC_STAGE_FREE(); return r;
 	}
 
-	vdso_map(new_vm);   /* REALTIME/gettimeofday fast path (AT_SYSINFO_EHDR below) */
 	if ((r = exec_end_threads(p)) != 0) { vm_destroy(new_vm); EXEC_STAGE_FREE(); return r; }   /* their fd refs go with them */
 	/* a table shared with another process (CLONE_FILES) becomes this one's
 	 * before close-on-exec runs, or the new image would close the other's

@@ -103,9 +103,6 @@ void *ioremap(uint64_t phys_addr, size_t size, uint32_t flags)
 	return (void *)(vaddr + offset);
 }
 
-#define USER_STACK_TOP  ARCH_USER_STACK_TOP
-#define MAX_STACK_SIZE  (ARCH_USER_STACK_PAGES * PAGE_SIZE)   /* the first window; it grows past it (stack_may_grow) */
-
 /* Slot-0 invariant: vm_copy/vm_destroy walk only the top-level user slot (x86
  * PML4 index 0, aarch64 L0[0]), each covering the first 512 GB of user VA. The
  * whole user layout — stack top, the 1 GB-hugepage window, and the mmap ceiling
@@ -121,11 +118,6 @@ _Static_assert(ARCH_USER_STACK_TOP < ARCH_USER_VA_END && HUGE1G_VA_BASE < ARCH_U
                "user layout must stay inside the user page-table slots");
 #endif
 
-	/* No mapping — a stack expansion, or a demand fault into an anonymous VMA
-	 * whose pages were dropped (MADV_DONTNEED/FREE) and never re-touched. Both
-	 * fault in a fresh zero page; the anon case maps with the VMA's recorded
-	 * permissions so a read-only region stays read-only. A VMA without VMA_READ
-	 * (PROT_NONE) is not a candidate — leave ret=-1 for SIGSEGV. */
 /* May a fault map this region at all? PROT_WRITE and PROT_EXEC pages are
  * readable too, as on Linux (x86 has no write-only page, and Linux's
  * protection_map makes a write-only mapping readable on every arch): only
@@ -136,67 +128,52 @@ static inline int vma_mappable(const vma_t *v)
 	return (v->flags & (VMA_READ | VMA_WRITE | VMA_EXEC)) != 0;
 }
 
-/* Below the stack's first window: may the stack grow down to vaddr? Up to
- * RLIMIT_STACK (8 MB before one is set), and only into free space: no mapping
- * within STACK_GUARD_GAP under it, as Linux keeps its stack_guard_gap. Asked
- * of the address space itself, so each arch's layout decides how far it goes. */
-static int stack_may_grow(process_t *p, uint64_t vaddr)
-{
-	uint64_t lim = p->rlim_set ? p->rlim_cur[RLIMIT_STACK] : RLIMIT_STACK_DEFAULT;
-	if (vaddr >= USER_STACK_TOP || (lim < USER_STACK_TOP && vaddr < USER_STACK_TOP - lim)) return 0;
-	uint64_t lo = vaddr > STACK_GUARD_GAP ? vaddr - STACK_GUARD_GAP : 0;
-	/* any region in [lo, vaddr + PAGE_SIZE) other than the stack's own */
-	for (vma_t *v = vma_first_after_locked(p->vm, lo); v && v->vaddr < vaddr + PAGE_SIZE; v = v->next)
-		if (v->vaddr < USER_STACK_TOP - MAX_STACK_SIZE) return 0;
-	return 1;
-}
-
-/* A fault below a MAP_GROWSDOWN region grows it down to the faulting page, as
- * Linux expand_stack: if the region under it stays a guard gap (STACK_GUARD_GAP,
- * Linux's 256 pages) away and the region stays within RLIMIT_STACK, and never
- * below vm.mmap_min_addr, whoever's it is (Linux expand_downwards). fault_lock
- * held. The grown region, or NULL. Ranix only grew the main stack, so a thread
- * stack mapped MAP_GROWSDOWN (LTP mmap18) faulted with SIGSEGV. */
+/* A fault below a region that grows down (the main stack, MAP_GROWSDOWN) grows
+ * it to the faulting page, as Linux expand_stack: if a region under it that can
+ * be touched stays a guard gap (STACK_GUARD_GAP, Linux's 256 pages) away, and
+ * it stays within RLIMIT_STACK, the space within RLIMIT_AS, and never below
+ * vm.mmap_min_addr, whoever's it is (expand_downwards). A PROT_NONE region under
+ * it is a guard already, and one that grows too keeps its own gap. fault_lock
+ * held. The grown region, or NULL. */
 static vma_t *growsdown_expand(process_t *p, uint64_t vaddr)
 {
 	/* the first region above vaddr, which must be the one to grow; the one
 	 * before it in the list is the highest under vaddr */
 	vma_t *g = vma_first_after_locked(p->vm, vaddr);
 	if (!g || g->vaddr <= vaddr || !(g->flags & VMA_GROWSDOWN)) return NULL;   /* in a region, or none to grow */
-	uint64_t below = g->prev ? g->prev->vaddr + g->prev->size : 0;
-	if (vaddr < MMAP_MIN_ADDR || (below && vaddr - below < STACK_GUARD_GAP)) return NULL;
-	uint64_t lim = p->rlim_set ? p->rlim_cur[RLIMIT_STACK] : RLIMIT_STACK_DEFAULT;
-	if (g->vaddr + g->size - vaddr > lim) return NULL;
-	p->vm->mapped += g->vaddr - vaddr;
-	g->size += g->vaddr - vaddr;
+	if (vaddr < MMAP_MIN_ADDR) return NULL;
+	const vma_t *under = g->prev;
+	if (under && vma_mappable(under) && !(under->flags & VMA_GROWSDOWN) &&
+	    vaddr - (under->vaddr + under->size) < STACK_GUARD_GAP) return NULL;
+	uint64_t more = g->vaddr - vaddr, lim = p->rlim_set ? p->rlim_cur[RLIMIT_STACK] : RLIMIT_STACK_DEFAULT;
+	if (g->size + more > lim) return NULL;
+	if (p->rlim_set && p->rlim_cur[RLIMIT_AS] != RLIM_INFINITY && p->vm->mapped + more > p->rlim_cur[RLIMIT_AS]) return NULL;
+	p->vm->mapped += more;
 	g->vaddr = vaddr;
+	g->size += more;
 	return g;
 }
 
+/* Nothing mapped at vaddr: the first touch of an anonymous region's page, one
+ * dropped since (MADV_DONTNEED), or a stack growing. A zero page, with the
+ * region's own protection. -1, for SIGSEGV, outside any such region or in a
+ * PROT_NONE one. */
 static inline int fault_not_present(process_t *p, uint64_t vaddr, int may_kill)
 {
 	int ret = -1;
 	uint32_t mf = 0;
 	int anon = 1;   /* a private page: it may go to swap */
-	if ((vaddr >= USER_STACK_TOP - MAX_STACK_SIZE && vaddr < USER_STACK_TOP) ||
-	    stack_may_grow(p, vaddr)) {
-		mf = VM_USER | VM_READ | VM_WRITE;
-	} else {
-		vma_t *v = vma_find_locked(p->vm, vaddr);
-		if (v && (v->flags & VMA_ANON) && vma_mappable(v)) {
-			mf = VM_USER | VM_READ;
-			if (v->flags & VMA_WRITE) mf |= VM_WRITE;
-			if (v->flags & VMA_EXEC)  mf |= VM_EXEC;
-			anon = !(v->flags & VMA_SHARED);
-		}
-		if (!mf) {
-			vma_t *g = growsdown_expand(p, vaddr);
-			if (g && vma_mappable(g)) {
-				mf = VM_USER | VM_READ;
-				if (g->flags & VMA_WRITE) mf |= VM_WRITE;
-				if (g->flags & VMA_EXEC)  mf |= VM_EXEC;
-			}
-		}
+	vma_t *v = vma_find_locked(p->vm, vaddr);
+	if (!v) v = growsdown_expand(p, vaddr);
+	if (v && (v->flags & VMA_VDSO) && vma_mappable(v)) {   /* a write faults again, and copies */
+		uint64_t kpg = vdso_page(v->pgoff + (vaddr - v->vaddr));
+		return kpg ? vm_map(p->vm, vaddr, kpg, VM_USER | VM_READ | VM_NOFREE | ((v->flags & VMA_EXEC) ? VM_EXEC : 0)) : -1;
+	}
+	if (v && (v->flags & VMA_ANON) && vma_mappable(v)) {
+		mf = VM_USER | VM_READ;
+		if (v->flags & VMA_WRITE) mf |= VM_WRITE;
+		if (v->flags & VMA_EXEC)  mf |= VM_EXEC;
+		anon = !(v->flags & VMA_SHARED);
 	}
 	if (mf) {
 		if (cgroup_charge_mem(p->vm, p->cgroup, PAGE_SIZE) != 0)   /* over memory.max */
@@ -800,7 +777,11 @@ size_t vm_access_remote(vm_space_t *vs, uint64_t va, void *kbuf, size_t n, int w
 		/* memfd_secret's pages: only their own mappings reach them (Linux
 		 * refuses get_user_pages on secretmem), so no ptrace, /proc/<pid>/mem
 		 * or process_vm_readv, not even of oneself */
-		if (vf & VMA_SECRET) { spin_unlock_irq(&vs->fault_lock, lf); break; }
+		/* nor the vvar page, which is the kernel's own (Linux: VM_PFNMAP) */
+		if ((vf & VMA_SECRET) || (vf & (VMA_VDSO | VMA_NOWRITE)) == (VMA_VDSO | VMA_NOWRITE)) {
+			spin_unlock_irq(&vs->fault_lock, lf);
+			break;
+		}
 		if (!pg) {
 			spin_unlock_irq(&vs->fault_lock, lf);
 			if (!pa && swap_fault_at(vs, pgva, 1) == 1) continue;   /* was out on swap: read in, again */
@@ -817,10 +798,9 @@ size_t vm_access_remote(vm_space_t *vs, uint64_t va, void *kbuf, size_t n, int w
 				spin_unlock_irq(&vs->fault_lock, lf);
 				break;
 			}
-			/* the kernel's own page: the vDSO is copied for this space alone (a
-			 * debugger's breakpoint), the vvar page is never written, as Linux */
+			/* the kernel's own page, the vDSO's: copied for this space alone (a
+			 * debugger's breakpoint) */
 			int kpage = !(vf & VMA_SHARED) && vm_leaf_kernel_shared(vs, pgva);
-			if (kpage && vdso_vvar_page(pa)) { spin_unlock_irq(&vs->fault_lock, lf); break; }
 			if (!(vf & VMA_SHARED) && (pg->refcount > 1 || kpage)) {
 				void *np = NULL;
 				if (cgroup_charge_mem(vs, cur->cgroup, PAGE_SIZE) == 0) {

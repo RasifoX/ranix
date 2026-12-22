@@ -564,7 +564,8 @@ static long ptrace_run_req(process_t *p, process_t *tracee, long request, uint64
 	}
 }
 
-/* Read or write one word of the tracee's memory. */
+/* Read or write one word of the tracee's memory; EIO where there is none, or
+ * none a debugger may reach (Linux generic_ptrace_peekdata). */
 static long ptrace_mem_req(process_t *p, process_t *tracee, long request, uint64_t addr, uint64_t data)
 {
 	switch (request) {
@@ -576,7 +577,7 @@ static long ptrace_mem_req(process_t *p, process_t *tracee, long request, uint64
 		uint64_t val = 0;
 		size_t got = vm_access_remote(vm, addr, &val, sizeof(val), 0);
 		vm_destroy(vm);
-		if (got != sizeof(val)) return -EFAULT;
+		if (got != sizeof(val)) return -EIO;
 		/* the raw syscall stores through data; libc wrappers pass a local and
 		 * return it, so a value left in the return register reads as garbage */
 		if (!data) return (long)val;
@@ -590,7 +591,7 @@ static long ptrace_mem_req(process_t *p, process_t *tracee, long request, uint64
 		if (!vm) return -ESRCH;
 		size_t put = vm_access_remote(vm, addr, &data, sizeof(data), 1);
 		vm_destroy(vm);
-		return put == sizeof(data) ? 0 : -14;
+		return put == sizeof(data) ? 0 : -EIO;
 	}
 
 	default:

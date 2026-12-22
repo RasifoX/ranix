@@ -96,8 +96,9 @@ static int elf_map_pages(vm_space_t *vm, process_t *cur, uint64_t vstart, uint64
 	return 0;
 }
 
-	/* Pass 2: copy file-backed bytes into the now-mapped pages. memsz>filesz
-	 * (bss) stays zero from the page allocation above. Copy per physical page
+	/* Pass 2: copy file-backed bytes into the now-mapped pages; the rest of the
+	 * last one, where the bss begins, stays zero from the page allocation above.
+	 * Copy per physical page
 	 * so a segment spanning multiple pages — or sharing a page with another —
 	 * lands correctly regardless of which vm is currently active. */
 static int elf_copy_segments(vm_space_t *vm, const elf_src_t *src, const elf64_hdr_t *hdr,
@@ -197,12 +198,13 @@ static int elf_read_phdrs(const elf_src_t *src, const elf64_hdr_t *h, elf64_phdr
 	return 0;
 }
 
-/* The pages of segment i read from the file only when touched, as Linux maps
- * an image: [lazy[2i], lazy[2i+1]), whole pages of file bytes that no other
- * segment shares, in a file VMA (fault_file: a private page, copied on write).
- * The rest (a page shared with a neighbour, the one where the bytes end and the
- * bss begins) is read in now. Empty for an image in memory, or one whose file
- * someone else has open and might write (vfs_deny_write). */
+/* Each segment's pages as a file VMA, as Linux maps an image: every page its
+ * file bytes reach that no other segment shares. [lazy[2i], lazy[2i+1]) of it is
+ * read only when touched (fault_file: the file's page, copied on write); the
+ * page where the bytes end and the bss begins is read in now, for its tail to
+ * be zeros, and so is one shared with a neighbour, which has no file VMA.
+ * Empty for an image in memory, or one whose file someone else has open and
+ * might write (vfs_deny_write). */
 static int elf_lazy_spans(vm_space_t *vm, vfs_file_t *lf, const elf64_hdr_t *hdr,
                           const elf64_phdr_t *phdrs, uint64_t load_bias, uint64_t *lazy)
 {
@@ -213,7 +215,7 @@ static int elf_lazy_spans(vm_space_t *vm, vfs_file_t *lf, const elf64_hdr_t *hdr
 		if (!lf || ph->type != PT_LOAD || ph->filesz == 0) continue;
 		uint64_t vbase = load_bias + ph->vaddr;
 		if ((vbase - ph->offset) & pm) continue;   /* file and memory pages do not line up */
-		uint64_t ls = vbase & ~pm, le = (vbase + ph->filesz) & ~pm;
+		uint64_t ls = vbase & ~pm, le = (vbase + ph->filesz + pm) & ~pm;
 		for (uint16_t j = 0; j < hdr->phnum && ls < le; j++) {
 			const elf64_phdr_t *pj = &phdrs[j];
 			if (j == i || pj->type != PT_LOAD || pj->memsz == 0) continue;
@@ -227,6 +229,9 @@ static int elf_lazy_spans(vm_space_t *vm, vfs_file_t *lf, const elf64_hdr_t *hdr
 		if (ph->flags & ELF_PF_W) vf |= VMA_WRITE;
 		if (ph->flags & ELF_PF_X) vf |= VMA_EXEC;
 		if (vma_add_file_space(vm, ls, le - ls, vf, lf, ph->offset + ls - vbase) != 0) return -1;
+		uint64_t whole = (vbase + ph->filesz) & ~pm;
+		if (ph->memsz > ph->filesz && le > whole) le = whole;
+		if (ls >= le) continue;
 		lazy[2 * i] = ls;
 		lazy[2 * i + 1] = le;
 	}
@@ -257,7 +262,7 @@ static void elf_register_segments(vm_space_t *vm, const elf64_hdr_t *hdr,
 			if (jb > vbase && js < e) e = js > s ? js : s;
 		}
 		if (e <= s) continue;
-		uint32_t vmf = VM_USER | VM_READ, vaf = VMA_USER | VMA_READ;
+		uint32_t vmf = VM_USER | VM_READ, vaf = VMA_USER | VMA_ANON | VMA_READ;
 		if (ph->flags & ELF_PF_W) { vmf |= VM_WRITE; vaf |= VMA_WRITE; }
 		if (ph->flags & ELF_PF_X) { vmf |= VM_EXEC;  vaf |= VMA_EXEC; }
 		for (uint64_t va = s; va < e; va += PAGE_SIZE) {
@@ -359,10 +364,13 @@ static int elf_load_src(vm_space_t *vm, const elf_src_t *src,
 		if (ph->flags & ELF_PF_W) vmflags |= VM_WRITE;
 		if (ph->flags & ELF_PF_X) vmflags |= VM_EXEC;
 
+		/* the pages the file's bytes reach; the bss past them is anonymous
+		 * memory like any other, each page zeros at its first touch */
 		uint64_t ls = lazy[2 * i], le = lazy[2 * i + 1];
+		uint64_t fend = ph->filesz ? (vbase + ph->filesz + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1) : vstart;
 		int e = ls < le ? elf_map_pages(vm, cur, vstart, ls, vmflags)
-		                : elf_map_pages(vm, cur, vstart, vend, vmflags);
-		if (!e && ls < le) e = elf_map_pages(vm, cur, le, vend, vmflags);
+		                : elf_map_pages(vm, cur, vstart, fend, vmflags);
+		if (!e && ls < le) e = elf_map_pages(vm, cur, le, fend, vmflags);
 		if (e) { err = e; goto fail; }
 	}
 

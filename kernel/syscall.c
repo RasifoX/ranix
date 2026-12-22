@@ -208,9 +208,9 @@ static void vma_add_like_locked(vm_space_t *vs, const vma_t *src, uint64_t vaddr
                                 uint32_t flags)
 {
 	vma_t *v = vma_add_locked(vs, vaddr, size, flags);
-	if (!v || !src->file) return;
-	vma_file_attach(v, src->file);
-	v->pgoff = src->pgoff + (vaddr - src->vaddr);
+	if (!v) return;
+	v->pgoff = src->pgoff + (vaddr - src->vaddr);   /* says nothing in anonymous memory */
+	if (src->file) vma_file_attach(v, src->file);
 }
 
 /* v narrowed to [lo, hi), which lies in it, with flags f; what it leaves on
@@ -222,7 +222,7 @@ void vma_split_locked(vm_space_t *vs, vma_t *v, uint64_t lo, uint64_t hi, uint32
 	uint64_t vstart = v->vaddr, vend = v->vaddr + v->size;
 	uint32_t oldf = v->flags;
 	vma_t old = *v;   /* the pieces take the file and offsets from the old geometry */
-	if (v->file) v->pgoff += lo - vstart;
+	v->pgoff += lo - vstart;
 	vs->mapped -= v->size - (hi - lo);   /* the pieces' links add theirs back */
 	v->vaddr = lo; v->size = hi - lo; v->flags = f;
 	if (vstart < lo) vma_add_like_locked(vs, &old, vstart, lo - vstart, oldf);
@@ -313,12 +313,18 @@ static void vma_reap(vm_space_t *vs)
 	}
 }
 
+int vma_add_space(vm_space_t *vs, uint64_t vaddr, uint64_t size, uint32_t flags, uint64_t pgoff)
+{
+	uint64_t f = spin_lock_irq(&vs->fault_lock);
+	vma_t *v = vma_add_locked(vs, vaddr, size, flags);
+	if (v) v->pgoff = pgoff;
+	spin_unlock_irq(&vs->fault_lock, f);
+	return v ? 0 : -ENOMEM;
+}
+
 void vma_add(process_t *p, uint64_t vaddr, uint64_t size, uint32_t flags)
 {
-	if (!p->vm) return;
-	uint64_t f = spin_lock_irq(&p->vm->fault_lock);
-	vma_add_locked(p->vm, vaddr, size, flags);
-	spin_unlock_irq(&p->vm->fault_lock, f);
+	if (p->vm) vma_add_space(p->vm, vaddr, size, flags, 0);
 }
 
 static void vma_clip_locked(vm_space_t *vs, uint64_t va, uint64_t len)
@@ -460,7 +466,6 @@ void vma_free_space(vm_space_t *vs)
 static uint64_t rng_next(void); /* defined below, used by execve + getrandom */
 
 #define USER_STACK_TOP_   ARCH_USER_STACK_TOP
-#define USER_STACK_PAGES_ ARCH_USER_STACK_PAGES
 #define USER_MMAP_BASE_   ARCH_USER_MMAP_BASE
 
 /* sys_execve → sys/syscall_proc.c */

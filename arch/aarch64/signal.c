@@ -79,7 +79,7 @@ int arch_sig_setup_frame(arch_context_t *tf, process_t *p, int sig, void (*handl
 	}
 	/* glibc sets no restorer on this ABI: the handler returns through the
 	 * vDSO's __kernel_rt_sigreturn, which unwinders know by its instructions */
-	tf->regs[30] = (sa->sa_flags & SA_RESTORER) ? (uint64_t)sa->sa_restorer : vdso_sigreturn();
+	tf->regs[30] = (sa->sa_flags & SA_RESTORER) ? (uint64_t)sa->sa_restorer : vdso_sigreturn(p->vm);
 	tf->regs[29] = rec;
 	tf->sp       = usp;
 	tf->elr      = (uint64_t)handler;

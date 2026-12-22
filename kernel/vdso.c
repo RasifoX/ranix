@@ -5,11 +5,13 @@
 /* vDSO kernel side: copy the built vDSO image into physical pages, map it (and
  * the shared vvar timekeeping page below it) into every process at exec, and
  * refresh vvar from the timer tick. The user-space half is vdso/vdso.c; the
- * layout contract (VVAR_VADDR/VDSO_VADDR, struct vdso_vvar) is uapi/vdso.h. */
+ * layout contract (vvar right below the image, struct vdso_vvar) is uapi/vdso.h. */
 #include <kernel/board.h>
 #include <kernel/mm/buddy.h>
 #include <kernel/mm/pmm.h>
 #include <kernel/mm/vm.h>
+#include <kernel/proc.h>   /* vma_add_space */
+#include <kernel/vfs.h>    /* VMA_* */
 #include <kernel/tick.h>
 #include <kernel/kprintf.h>
 #include <uapi/vdso.h>
@@ -42,9 +44,10 @@ static void vdso_refresh(void);
 
 void vdso_init(void)
 {
-	/* at the colours of their fixed addresses: the tick's stores to vvar reach
-	 * every task through a D-cache indexed by virtual address (pmm_alloc_colour) */
-	void *p = pmm_alloc_colour(PMM_KEY_VA(VVAR_VADDR));
+	/* at the colours of the addresses they are mapped at: the tick's stores to
+	 * vvar reach every task through a D-cache indexed by virtual address
+	 * (pmm_alloc_colour) */
+	void *p = pmm_alloc_colour(PMM_KEY_VA(ARCH_VVAR_BASE));
 	if (!p) return;
 	vvar_phys = (uint64_t)p;
 	vvar_k = (struct vdso_vvar *)PHYS_TO_VIRT(vvar_phys);
@@ -53,7 +56,7 @@ void vdso_init(void)
 	vdso_npg = (int)((vdso_image_len + PAGE_SIZE - 1) / PAGE_SIZE);
 	if (vdso_npg > VDSO_MAXPG) vdso_npg = VDSO_MAXPG;
 	for (int i = 0; i < vdso_npg; i++) {
-		void *q = pmm_alloc_colour(PMM_KEY_VA(VDSO_VADDR + (uint64_t)i * PAGE_SIZE));
+		void *q = pmm_alloc_colour(PMM_KEY_VA(ARCH_VVAR_BASE + VDSO_VVAR_SIZE + (uint64_t)i * PAGE_SIZE));
 		if (!q) { vvar_phys = 0; return; }
 		vdso_phys[i] = (uint64_t)q;
 		uint8_t *dst = (uint8_t *)PHYS_TO_VIRT(vdso_phys[i]);
@@ -76,22 +79,41 @@ void vdso_init(void)
 	tick_register(vdso_update);
 }
 
-/* Map the vDSO image (RX) and the vvar page (RO) into a process address space.
- * Called from exec after the new space is built. */
-void vdso_map(vm_space_t *vm)
+/* Put the vDSO image (r-x) and the vvar page below it (r--) into a new space,
+ * above its stack, where no heap or mapping grows to: regions like any other,
+ * so a mapping made elsewhere never lands on them and /proc/PID/maps shows
+ * them. The pages go in here, as every program's start reads the image; one
+ * dropped later (MADV_DONTNEED, PROT_NONE) comes back by vdso_page.
+ * vvar is the kernel's page: no mprotect makes it writable. 0 or -ENOMEM: a
+ * program may need the image (its signal trampoline), so none starts without
+ * it, unless this kernel has none for anyone. */
+int vdso_map(vm_space_t *vm)
 {
-	if (!vvar_phys || !vm) return;
-	vm_map(vm, VVAR_VADDR, vvar_phys, VM_USER | VM_READ | VM_NOFREE);
+	uint64_t vvar = ARCH_VVAR_BASE, image = vvar + VDSO_VVAR_SIZE;
+	if (!vvar_phys) return 0;
+	if (vma_add_space(vm, vvar, VDSO_VVAR_SIZE, VMA_VDSO | VMA_USER | VMA_READ | VMA_NOWRITE | VMA_DONTDUMP, 0) ||
+	    vma_add_space(vm, image, (uint64_t)vdso_npg * PAGE_SIZE, VMA_VDSO | VMA_USER | VMA_READ | VMA_EXEC, VDSO_VVAR_SIZE))
+		return -ENOMEM;
+	vm_map(vm, vvar, vvar_phys, VM_USER | VM_READ | VM_NOFREE);
 	for (int i = 0; i < vdso_npg; i++)
-		vm_map(vm, VDSO_VADDR + (uint64_t)i * PAGE_SIZE, vdso_phys[i],
-		       VM_USER | VM_READ | VM_EXEC | VM_NOFREE);
+		vm_map(vm, image + (uint64_t)i * PAGE_SIZE, vdso_phys[i], VM_USER | VM_READ | VM_EXEC | VM_NOFREE);
+	vm->vdso = image;
+	return 0;
 }
 
-uint64_t vdso_sigreturn(void)
+uint64_t vdso_page(uint64_t off)
+{
+	if (off < VDSO_VVAR_SIZE) return vvar_phys;
+	off = (off - VDSO_VVAR_SIZE) / PAGE_SIZE;
+	return off < (uint64_t)vdso_npg ? vdso_phys[off] : 0;
+}
+
+uint64_t vdso_sigreturn(const vm_space_t *vs)
 {
 #ifdef VDSO_SIGRETURN_OFF   /* from the image's symbol table, by the build */
-	return VDSO_VADDR + VDSO_SIGRETURN_OFF;
+	return vs->vdso ? vs->vdso + VDSO_SIGRETURN_OFF : 0;
 #else
+	(void)vs;
 	return 0;
 #endif
 }

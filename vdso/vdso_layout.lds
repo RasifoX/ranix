@@ -34,7 +34,9 @@ SECTIONS
 	 * symbols, in the order the toolchain's own default script uses. */
 	. = SIZEOF_HEADERS;
 
-	.hash           : { *(.hash) }           :image
+	/* the kernel's timekeeping page, one below the image; named inside a
+	 * section, so it moves with the image and is no absolute address */
+	.hash           : { vvar_page = . - SIZEOF_HEADERS - 0x1000; *(.hash) }   :image
 	.gnu.hash       : { *(.gnu.hash) }
 	.dynsym         : { *(.dynsym) }
 	.dynstr         : { *(.dynstr) }

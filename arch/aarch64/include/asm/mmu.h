@@ -21,6 +21,7 @@
 #define ARCH_USER_CODE_BASE   0x400000UL
 #define ARCH_USER_STACK_TOP   0x4000000000UL
 #define ARCH_USER_STACK_PAGES 256
+#define ARCH_VVAR_BASE        0x4080000000UL   /* the vDSO and its page below it, above the stack */
 #define ARCH_USER_MMAP_BASE   0x40000000UL
 #define ARCH_USER_VA_END      (1UL << 39)    /* the span fork/exit walk: L0[0] */
 

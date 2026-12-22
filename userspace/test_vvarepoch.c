@@ -16,8 +16,9 @@
  * before by more than 1 ns fails. x86-64 with a calibrated counter only. */
 #define _GNU_SOURCE
 #include <stdio.h>
+#include <sys/auxv.h>
 #include <time.h>
-#include "../include/uapi/vdso.h"   /* struct vdso_vvar, VVAR_VADDR */
+#include "../include/uapi/vdso.h"   /* struct vdso_vvar, VDSO_VVAR_SIZE */
 
 int main(void)
 {
@@ -26,7 +27,7 @@ int main(void)
 	puts("OK");
 	return 0;
 #else
-	const volatile struct vdso_vvar *v = (const volatile struct vdso_vvar *)VVAR_VADDR;
+	const volatile struct vdso_vvar *v = (const volatile struct vdso_vvar *)(getauxval(AT_SYSINFO_EHDR) - VDSO_VVAR_SIZE);
 	struct timespec t0, t;
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	if (!v->cnt_valid) { puts("no calibrated counter: skipped"); puts("OK"); return 0; }

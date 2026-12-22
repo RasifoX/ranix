@@ -680,6 +680,9 @@ void       vma_add(process_t *p, uint64_t vaddr, uint64_t size, uint32_t flags);
 void       vm_unmap_region(process_t *p, uint64_t va, uint64_t len);   /* map_lock held */
 void       vma_add_gaps(process_t *p, uint64_t lo, uint64_t hi, uint32_t flags);
 void       vma_add_gaps_space(vm_space_t *vs, uint64_t lo, uint64_t hi, uint32_t flags);
+/* vma_add in a space no task runs yet (exec builds the new image's); pgoff: what
+ * a VMA_VDSO region starts with, else 0. 0 or -ENOMEM. */
+int        vma_add_space(vm_space_t *vs, uint64_t vaddr, uint64_t size, uint32_t flags, uint64_t pgoff);
 struct vfs_file;
 int        vma_add_file_space(vm_space_t *vs, uint64_t va, uint64_t len, uint32_t flags,
                               struct vfs_file *file, uint64_t pgoff);

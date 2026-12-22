@@ -613,6 +613,9 @@ typedef struct {
 #define VMA_SECRET     0x20000 /* memfd_secret's pages: no other process reads them (ptrace, /proc/<pid>/mem, process_vm_readv), as Linux refuses GUP */
 #define VMA_MKWRITE    0x10000 /* a shared copy of a file (filecopy): pages read-only until a store asks the file for blocks (Linux page_mkwrite) */
 #define VMA_NOMERGE    0x4000 /* a fork's copy of a private anonymous region: never merged with a new one (Linux: its anon_vma is shared with the parent's) */
+#define VMA_VDSO       0x200000 /* the kernel's own pages (vDSO, vvar): one not there is mapped again, by the offset pgoff (kernel/vdso.c, vdso_page) */
+/* a task's main stack: anonymous memory that grows down to RLIMIT_STACK */
+#define VMA_STACK_FLAGS (VMA_USER | VMA_ANON | VMA_READ | VMA_WRITE | VMA_GROWSDOWN)
 #define VMA_SEALED     0x40000 /* mseal: no munmap, mprotect, mremap, MAP_FIXED over it, or discarding madvise of read-only private memory (Linux VM_SEALED) */
 
 /* An address space's VMAs are a list in address order (next, prev) and an AVL
