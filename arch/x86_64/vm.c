@@ -24,6 +24,7 @@
 #define PTE_PWT (1UL << 3)
 #define PTE_PCD (1UL << 4)
 #define PTE_A   (1UL << 5)     /* accessed: the CPU sets it, reclaim reads and clears it */
+#define PTE_D   (1UL << 6)     /* written: nothing here reads it, see vm_map */
 #define PTE_PS  (1UL << 7)
 #define PTE_NOFREE (1UL << 9)   /* software bit: kernel-shared page, skip free on vm_destroy */
 #define PTE_NX  (1UL << 63)     /* no-execute (EFER.NXE); cleared only when VM_EXEC */
@@ -266,6 +267,10 @@ int vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 	if (flags & VM_DEVICE)  entry |= PTE_PWT | PTE_PCD;
 	if (flags & VM_NOFREE)  entry |= PTE_NOFREE;   /* shared page: don't free on teardown */
 	if (!(flags & VM_EXEC)) entry |= PTE_NX_IF_ANY;
+	/* The page is about to be used: with A clear (and D, before a store) the
+	 * first access stops while the CPU sets the bit in memory, which takes
+	 * longer than mapping the page did. */
+	entry |= PTE_A | ((flags & VM_WRITE) ? PTE_D : 0);
 	uint64_t old = pt[(vaddr >> 12) & 0x1FF];
 	/* a remap of the same page (mprotect, a fault going writable) keeps its owner
 	 * and, for device memory, its cache type */
@@ -275,7 +280,10 @@ int vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 	/* a page mapped over a swapped-out one replaces it: the slot goes */
 	if (swp_pte_is(old)) swap_entry_unmapped(vs, old);
 
-	__asm__ volatile("invlpg (%0)" :: "r"(vaddr) : "memory");
+	/* Only a present entry can be in a TLB: one that was empty needs no flush
+	 * (Intel SDM 3A, optional invalidation). invlpg also empties the caches of
+	 * the upper levels, so each page of a new region paid for a full walk. */
+	if (old & PTE_P) __asm__ volatile("invlpg (%0)" :: "r"(vaddr) : "memory");
 	return 0;
 }
 

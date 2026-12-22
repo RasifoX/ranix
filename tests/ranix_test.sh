@@ -1862,6 +1862,7 @@ check "smp-fd-close-race" "OK" \
 check "c-tlbshoot" "OK" \
     "$(timeout 60 /bin/test_tlbshoot 2>/dev/null | tail -1)"
 check "c-truncrun" "OK" "$(timeout 60 /bin/test_truncrun 2>&1 | last)"
+check "c-ptereplace" "OK" "$(timeout 60 /bin/test_ptereplace 2>&1 | last)"
 
 # ── interactive shell over a pts (line discipline + job control) ──────────────
 check "c-ptyshell" "OK" "$(timeout 20 /bin/test_ptyshell 2>/dev/null | last)"
