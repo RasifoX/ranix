@@ -6,8 +6,8 @@
 #define KERNEL_KOUT_H
 
 /* Tiny bounded text builder for kernel-made reports (rescue channel, claims,
- * kill watch). The kernel has no snprintf; this is enough for "key=value" lines
- * and JSON, and never writes past cap (the last byte stays a NUL). */
+ * kill watch) and the text files of a driver. It never writes past cap (the last
+ * byte stays a NUL). */
 
 #include <uapi/types.h>
 
@@ -46,5 +46,8 @@ static inline void kout_js(kout_t *o, const char *s, size_t max)
 		else kout_c(o, (char)c);
 	}
 }
+
+/* printf onto the end, with ksnprintf's conversions (kernel/lib/kfmt.h) */
+void kout_f(kout_t *o, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 
 #endif
