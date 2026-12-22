@@ -417,7 +417,7 @@ static void mount_first_disk(void)
 			uint8_t pvd[512];
 			if (bd->read(bd, 64, pvd, 1) == 0 && pvd[0] == 1 &&
 			    pvd[1]=='C' && pvd[2]=='D' && pvd[3]=='0' && pvd[4]=='0' && pvd[5]=='1') {
-				if (vfs_mount("/mnt", "iso9660", bd) == 0) {
+				if (vfs_mount_flags("/mnt", "iso9660", bd, MS_RDONLY) == 0) {
 					kprintf(KERN_INFO "iso9660: mounted /mnt (%s)\n", bd->name);
 					mounted = 1; break;
 				}

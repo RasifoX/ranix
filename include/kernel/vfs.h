@@ -525,6 +525,7 @@ typedef struct vfs_dentry {
 } vfs_dentry_t;
 
 /* ── mount ───────────────────────────────────────────────── */
+#define MNT_RO_FS 2   /* vfs_mount_t.ro_lock */
 typedef struct vfs_mount {
     vfs_dentry_t      *mountpoint;
     vfs_dentry_t      *root;
@@ -542,7 +543,8 @@ typedef struct vfs_mount {
     vfs_inode_t       *orig_inode;
     unsigned long      flags;         /* per-mount MS_RDONLY/NOSUID/NODEV/NOEXEC */
     int                pin_root;      /* root belongs to another mount's tree (session views) */
-    int                ro_lock;       /* read-only for good: no remount may lift it */
+    int                ro_lock;       /* read-only for good: no remount may lift it. MNT_RO_FS: its
+                                       * filesystem is only ever read, and one that asks is told */
     char               mnt_path[256]; /* absolute mountpoint path, for flag/fstype lookup */
     const void        *path_root;     /* the root mnt_path was written from (mount(2), MS_MOVE,
                                        * pivot_root): mountinfo shows mnt_path to the tasks with

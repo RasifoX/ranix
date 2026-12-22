@@ -28,14 +28,40 @@
 
 #define ISO_SECTOR 2048
 
-typedef struct { block_device_t *bdev; } iso_fs_t;
+/* One mounted disc. Each of its inodes holds it, so it is there for a file still
+ * open after the last mount that showed it is gone. */
+typedef struct {
+	block_device_t *bdev;
+	uint32_t        blocks;   /* the volume's size, in sectors */
+	uint32_t        refs;     /* mounts and inodes */
+	uint32_t        mounts;   /* the mounts showing it (binds, namespace copies) */
+	vfs_dentry_t   *root;
+} iso_fs_t;
 
 #define ISO_REC_HDR 33   /* a directory record before its name */
 typedef struct { iso_fs_t *fs; uint32_t extent; uint32_t size; int is_dir; } iso_priv_t;
 
-static iso_fs_t   g_iso;
-static vfs_iops_t iso_dir_iops;
+static vfs_iops_t iso_dir_iops, iso_file_iops;
 static vfs_fops_t iso_file_fops;
+
+static void iso_put(iso_fs_t *fs)
+{
+	if (atomic_sub_fetch32(&fs->refs, 1) == 0) kfree(fs);
+}
+
+static void iso_get_sb(void *priv)
+{
+	iso_fs_t *fs = priv;
+	atomic_fetch_add32(&fs->refs, 1);
+	atomic_fetch_add32(&fs->mounts, 1);
+}
+
+static void iso_kill_sb(void *priv)
+{
+	iso_fs_t *fs = priv;
+	if (atomic_sub_fetch32(&fs->mounts, 1) == 0) vfs_dentry_free_tree(fs->root, 1);
+	iso_put(fs);
+}
 
 static uint32_t rd32le(const uint8_t *p) { return p[0] | (p[1]<<8) | (p[2]<<16) | ((uint32_t)p[3]<<24); }
 static uint16_t rd16le(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
@@ -56,14 +82,32 @@ static vfs_inode_t *iso_make_inode(iso_fs_t *fs, uint32_t extent, uint32_t size,
 	pv->fs = fs; pv->extent = extent; pv->size = size; pv->is_dir = is_dir;
 	vi->ino = extent; vi->size = size; vi->nlink = 1; vi->refcount = 1; vi->priv = pv;
 	vi->mode = is_dir ? (S_IFDIR | 0555) : (S_IFREG | 0444);
-	vi->iops = is_dir ? &iso_dir_iops : NULL;
+	vi->i_sb = fs;
+	vi->iops = is_dir ? &iso_dir_iops : &iso_file_iops;
 	vi->fops = is_dir ? NULL : &iso_file_fops;
+	atomic_fetch_add32(&fs->refs, 1);   /* iso_release lets go */
 	return vi;
 }
 
+static void iso_release(vfs_inode_t *in)
+{
+	iso_put(in->i_sb);
+}
+
+static int iso_statfs(vfs_inode_t *in, vfs_statfs_t *out)
+{
+	const iso_fs_t *fs = in->i_sb;
+	memset(out, 0, sizeof(*out));
+	out->bsize   = ISO_SECTOR;
+	out->blocks  = fs->blocks;
+	out->namelen = 255;
+	return 0;
+}
+
 /* Normalise an ISO directory-record name into out: strip ";version", drop a
- * trailing '.', lowercase. Returns 0 for the "." (0x00) and ".." (0x01) self
- * entries, which the caller skips. */
+ * trailing '.', lowercase; a '/', which no name may hold, reads as '.'. Returns 0
+ * for what the caller skips: the "." (0x00) and ".." (0x01) self entries, and a
+ * name that comes to nothing or to one of those two. */
 static int iso_name(const uint8_t *rec, char *out)
 {
 	uint8_t nl = rec[32];
@@ -74,6 +118,7 @@ static int iso_name(const uint8_t *rec, char *out)
 		char c = nm[i];
 		if (c == ';') break;
 		if (c >= 'A' && c <= 'Z') c += 32;
+		if (c == '/') c = '.';
 		out[n++] = c;
 	}
 	while (n > 0 && out[n-1] == '.') n--;   /* trailing dot */
@@ -88,9 +133,8 @@ static int iso_walk(iso_fs_t *fs, uint32_t extent, uint32_t size,
                     int (*cb)(const char *, const uint8_t *, void *), void *arg)
 {
 	uint8_t sec[ISO_SECTOR];
-	uint32_t nsec = (size + ISO_SECTOR - 1) / ISO_SECTOR;
-	for (uint32_t s = 0; s < nsec; s++) {
-		if (iso_rd(fs, (uint64_t)extent + s, sec) != 0) return -EIO;
+	for (uint64_t s = 0; s * ISO_SECTOR < size; s++) {
+		if (iso_rd(fs, extent + s, sec) != 0) return -EIO;
 		uint32_t off = 0;
 		while (off < ISO_SECTOR) {
 			const uint8_t *rec = sec + off;
@@ -108,18 +152,18 @@ static int iso_walk(iso_fs_t *fs, uint32_t extent, uint32_t size,
 	return 0;
 }
 
-struct iso_lookup_ctx { const char *want; vfs_inode_t *res; };
+struct iso_lookup_ctx { iso_fs_t *fs; const char *want; vfs_inode_t *res; };
 static int iso_lookup_cb(const char *name, const uint8_t *rec, void *arg)
 {
 	struct iso_lookup_ctx *c = arg;
 	if (strcmp(name, c->want) != 0) return 0;
-	c->res = iso_make_inode(&g_iso, rd32le(rec + 2), rd32le(rec + 10), (rec[25] & 0x02) != 0);
+	c->res = iso_make_inode(c->fs, rd32le(rec + 2), rd32le(rec + 10), (rec[25] & 0x02) != 0);
 	return 1;
 }
 static vfs_inode_t *iso_lookup(vfs_inode_t *dir, const char *name)
 {
 	iso_priv_t *pv = dir->priv;
-	struct iso_lookup_ctx c = { name, NULL };
+	struct iso_lookup_ctx c = { pv->fs, name, NULL };
 	iso_walk(pv->fs, pv->extent, pv->size, iso_lookup_cb, &c);
 	return c.res;
 }
@@ -173,7 +217,8 @@ static ssize_t iso_read(vfs_file_t *f, void *buf, size_t len)
 	return (ssize_t)done;
 }
 
-static vfs_iops_t iso_dir_iops  = { .lookup = iso_lookup, .readdir = iso_readdir };
+static vfs_iops_t iso_dir_iops  = { .lookup = iso_lookup, .readdir = iso_readdir, .statfs = iso_statfs, .release = iso_release };
+static vfs_iops_t iso_file_iops = { .statfs = iso_statfs, .release = iso_release };
 static vfs_fops_t iso_file_fops = { .read = iso_read };
 
 int iso9660_mount(vfs_mount_t *mnt, void *data)
@@ -181,7 +226,7 @@ int iso9660_mount(vfs_mount_t *mnt, void *data)
 	block_device_t *bdev = data;
 	if (!bdev) return -1;
 	uint8_t pvd[ISO_SECTOR];
-	iso_fs_t probe = { bdev };
+	iso_fs_t probe = { .bdev = bdev };
 	if (iso_rd(&probe, 16, pvd) != 0) return -1;        /* PVD at sector 16 */
 	if (pvd[0] != 1 || memcmp(pvd + 1, "CD001", 5) != 0) return -1;
 	/* the sector size this driver reads in, and a root record that holds
@@ -190,16 +235,23 @@ int iso9660_mount(vfs_mount_t *mnt, void *data)
 		kprintf(KERN_ERR "iso9660: volume descriptor makes no sense\n");
 		return -1;
 	}
-	iso_fs_t *fs = &g_iso;
-	*fs = probe;
+	/* mount(8) asks for a writable one first and takes the hint, as from Linux */
+	if (!(mnt->flags & MS_RDONLY)) return -EACCES;
+	iso_fs_t *fs = kmalloc(sizeof(*fs));
+	if (!fs) return -ENOMEM;
+	*fs = (iso_fs_t){ .bdev = bdev, .blocks = rd32le(pvd + 80), .refs = 1, .mounts = 1 };
 
 	const uint8_t *root = pvd + 156;                    /* root directory record */
 	uint32_t extent = rd32le(root + 2), size = rd32le(root + 10);
 	vfs_inode_t *root_vi = iso_make_inode(fs, extent, size, 1);
-	if (!root_vi) return -1;
-	vfs_dentry_t *rd = vfs_dentry_create(NULL, "/", root_vi);
-	if (!rd) { kfree(root_vi->priv); kfree(root_vi); return -1; }
-	mnt->root = rd;
+	if (!root_vi) { iso_put(fs); return -ENOMEM; }
+	fs->root = vfs_dentry_create(NULL, "/", root_vi);
+	if (!fs->root) { vfs_inode_free(root_vi); iso_put(fs); return -ENOMEM; }
+	mnt->root    = fs->root;
+	mnt->priv    = fs;
+	mnt->get_sb  = iso_get_sb;
+	mnt->kill_sb = iso_kill_sb;
+	mnt->ro_lock = MNT_RO_FS;
 	kprintf(KERN_DEBUG "iso9660: mounted (root extent=%u size=%u)\n", extent, size);
 	return 0;
 }

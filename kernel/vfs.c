@@ -4022,6 +4022,10 @@ int vfs_remount(const char *path, unsigned long flags, const char *opts)
 	/* Linux do_remount: the path must be a mount's root, not a directory
 	 * inside one (LTP mount02 remounted a plain folder) */
 	vfs_mount_t *m = mount_rooted_on(path, top);
+	if (m && m->ro_lock == MNT_RO_FS && !(flags & (MS_RDONLY | MS_BIND))) {
+		spin_unlock_irq(&vfs_lock, f);
+		return -EROFS;
+	}
 	/* Linux sb_prepare_remount_readonly: not while a file of that filesystem is
 	 * open for writing, through this entry or another showing it (LTP mount02).
 	 * MS_BIND changes this entry alone (Linux mnt_make_readonly): only files
