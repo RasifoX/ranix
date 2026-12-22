@@ -335,9 +335,14 @@ typedef struct ext2_inode_priv {
 
 /* A vfs_inode of ours: the VFS frees it with kfree, so it comes first. */
 typedef struct ext2_vnode {
-	vfs_inode_t        vi;
-	struct ext2_vnode *next;
+	vfs_inode_t             vi;
+	struct ext2_vnode      *next;
+	struct ext2_inode_priv *p;   /* the file it is a copy of; NULL once the filesystem is gone */
 } ext2_vnode_t;
+
+/* vi->priv is that file too, but for a device node the driver's, and for a FIFO
+ * or a socket NULL: what serves those as well asks here */
+static inline ext2_inode_priv_t *vi_file(const vfs_inode_t *vi) { return ((const ext2_vnode_t *)vi)->p; }
 
 typedef struct ext2_fs {
 	block_device_t *bdev;
@@ -1824,7 +1829,7 @@ static uint64_t inode_map_run(ext2_fs_t *fs, ext2_inode_t *in, uint32_t logical,
 
 static uint64_t   ext2_ino_counter = 0;
 static spinlock_t ext2_ino_lock    = SPINLOCK_INIT;
-static vfs_iops_t ext2_iops, ext2_fifo_iops, ext2_dev_iops;
+static vfs_iops_t ext2_iops, ext2_node_iops;
 static vfs_fops_t ext2_fops, ext2_fops_paged, ext2_dir_fops;
 static int  ext2_hold(ext2_fs_t *fs);
 static void ext2_drop(ext2_fs_t *fs, uint32_t *count);
@@ -1954,7 +1959,7 @@ static int ino_write(ext2_fs_t *fs, ext2_inode_priv_t *p)
 /* iops->release: the VFS is freeing this copy. */
 static void ext2_release(vfs_inode_t *vi)
 {
-	ext2_inode_priv_t *p = vi->priv;
+	ext2_inode_priv_t *p = vi_file(vi);
 	uint64_t f = spin_lock_irq(&p->fs->vn_lock);
 	for (ext2_vnode_t **pp = &p->vnodes; *pp; pp = &(*pp)->next)
 		if (&(*pp)->vi == vi) { *pp = (*pp)->next; break; }
@@ -1984,39 +1989,27 @@ static vfs_inode_t *ext2_vfs_inode(ext2_fs_t *fs, ext2_inode_priv_t *priv)
 		vi->rdev = raw->i_block[0] ? raw->i_block[0] : raw->i_block[1];
 	if (S_ISREG(vi->mode)) vi->fops = fs->block_size == PAGE_SIZE ? &ext2_fops_paged : &ext2_fops;
 	if (S_ISDIR(vi->mode)) vi->fops = &ext2_dir_fops;
-	vi->i_sb = fs;                  /* whose file it is; where priv goes to a pipe or driver, setattr finds the disk inode by it */
-	if (S_ISFIFO(vi->mode)) {   /* priv is the pipe from here on, not ours */
-		fifo_init_inode(vi);
-		vi->priv_static = 0;
-		vi->iops = &ext2_fifo_iops;
-	}
-	/* A device node opens its driver, found by number as devfs and tmpfs do; priv is
-	 * then the driver's (never freed here), and stat answers from the copy above. */
-	if (S_ISCHR(vi->mode) || S_ISBLK(vi->mode) || (vi->mode & 0170000) == 0140000) {
-		if ((vi->mode & 0170000) != 0140000) {
-			void *dpriv = NULL;
-			vi->fops = devfs_fops_for_rdev(vi->rdev, &dpriv);
-			vi->priv = dpriv;
-		} else {
-			vi->priv = NULL;
-		}
-		vi->priv_static = 1;
-		vi->iops = &ext2_dev_iops;
+	vi->i_sb = fs;
+	/* A FIFO's pipe is its open files'. A device node opens its driver, found by
+	 * number as devfs and tmpfs do; priv is then the driver's (never freed here). */
+	if (!S_ISREG(vi->mode) && !S_ISDIR(vi->mode) && !S_ISLNK(vi->mode)) {
+		vi->priv = NULL;
+		vi->iops = &ext2_node_iops;
+		if (S_ISFIFO(vi->mode)) fifo_init_inode(vi);
+		else if (!S_ISSOCK(vi->mode)) vi->fops = devfs_fops_for_rdev(vi->rdev, &vi->priv);
 	}
 	/* The disk keeps the file: the dcache may drop any copy, and a removed or
 	 * dropped name's copy is freed with it (dentry_copy_to_grave). A FIFO's or
 	 * device node's copy was not marked, so nothing ever freed it: a FIFO opened
 	 * and removed kept its inode and its 64 KB pipe buffer for good. */
 	vi->lookup_copy = 1;
-	/* FIFOs and device nodes keep no tie to priv, so they are not on the list */
-	if (vi->iops == &ext2_iops) {
-		uint64_t f = spin_lock_irq(&fs->vn_lock);
-		vn->next = priv->vnodes;
-		priv->vnodes = vn;
-		spin_unlock_irq(&fs->vn_lock, f);
-	}
+	vn->p = priv;
+	uint64_t f = spin_lock_irq(&fs->vn_lock);
+	vn->next = priv->vnodes;
+	priv->vnodes = vn;
+	spin_unlock_irq(&fs->vn_lock, f);
 
-	uint64_t f = spin_lock_irq(&ext2_ino_lock);
+	f = spin_lock_irq(&ext2_ino_lock);
 	ext2_ino_counter++;
 	spin_unlock_irq(&ext2_ino_lock, f);
 	return vi;
@@ -5425,9 +5418,9 @@ static int ext2_rename2(vfs_inode_t *odir, const char *oname, vfs_inode_t *ndir,
 
 static int ext2_link(vfs_inode_t *dir, const char *name, vfs_inode_t *target)
 {
-	ext2_inode_priv_t *dpriv = dir->priv, *p = target->priv;
+	ext2_inode_priv_t *dpriv = dir->priv, *p = vi_file(target);
 	ext2_fs_t *fs = dpriv->fs;
-	if (S_ISDIR(target->mode) || S_ISFIFO(target->mode)) return -1;
+	if (S_ISDIR(target->mode)) return -1;
 	if (strlen(name) > 255) return -ENAMETOOLONG;
 	mutex_lock(&fs->lock);
 	/* a file whose last name is gone stays gone: a new name would put an orphan
@@ -5557,7 +5550,7 @@ static int ino_setattr(ext2_fs_t *fs, ext2_inode_priv_t *p, vfs_inode_t *vi, con
 
 static int ext2_setattr(vfs_inode_t *vi, const vfs_iattr_t *a)
 {
-	ext2_inode_priv_t *priv = vi->priv;
+	ext2_inode_priv_t *priv = vi_file(vi);
 	ext2_fs_t *fs = priv->fs;
 	mutex_lock(&fs->lock);
 	/* dead: its slot may be another file's */
@@ -5955,7 +5948,7 @@ static uint64_t ino_blocks512(const ext2_fs_t *fs, const ext2_inode_t *in)
 
 static int ext2_stat(vfs_inode_t *vi, vfs_stat_t *out)
 {
-	ext2_inode_priv_t *priv = vi->priv;
+	ext2_inode_priv_t *priv = vi_file(vi);
 	ext2_fs_t *fs = priv->fs;
 	ext2_inode_t *in = &priv->raw;
 	int ns = has_nsec(fs, in);
@@ -5979,66 +5972,13 @@ static int ext2_stat(vfs_inode_t *vi, vfs_stat_t *out)
 	return 0;
 }
 
-/* A FIFO's vfs_inode has no ext2 priv: everything comes from what lookup copied. */
-static int ext2_fifo_stat(vfs_inode_t *vi, vfs_stat_t *out)
-{
-	out->ino   = vi->ino;
-	out->mode  = vi->mode;
-	out->nlink = vi->nlink;
-	out->uid   = vi->uid;
-	out->gid   = vi->gid;
-	out->atime = vi->atime; out->atime_nsec = vi->atime_nsec;
-	out->mtime = vi->mtime; out->mtime_nsec = vi->mtime_nsec;
-	out->ctime = vi->ctime; out->ctime_nsec = vi->ctime_nsec;
-	return 0;
-}
-
-static ext2_fs_t *ext2_all;
-static spinlock_t ext2_all_spin;
-
-/* A FIFO's, device node's or socket's priv is the pipe's or the driver's: its disk
- * inode is found by number on the filesystem the copy was made from (i_sb), if
- * that is still mounted. */
-static ext2_fs_t *node_fs(const vfs_inode_t *vi)
-{
-	ext2_fs_t *fs = NULL;
-	uint64_t f = spin_lock_irq(&ext2_all_spin);
-	for (ext2_fs_t *x = ext2_all; x; x = x->next) if (x == vi->i_sb) fs = x;
-	spin_unlock_irq(&ext2_all_spin, f);
-	return fs;
-}
-
-static ext2_inode_priv_t *node_priv(ext2_fs_t *fs, const vfs_inode_t *vi)
-{
-	ext2_inode_priv_t *p = iget(fs, (uint32_t)vi->ino);
-	return p && !p->dead && p->raw.i_links_count ? p : NULL;
-}
-
-/* chmod, chown, utimes and attributes of one: the change reached only this in-core
- * copy and was gone at the next lookup (Fjord's control socket, chmod'ed 0666 on
- * an ext2 test root, read back 0755; Linux writes it to the inode). */
-static int ext2_node_setattr(vfs_inode_t *vi, const vfs_iattr_t *a)
-{
-	ext2_fs_t *fs = node_fs(vi);
-	if (!fs) return vfs_iattr_apply(vi, a);
-	if (fs->rdonly) return -EROFS;
-	mutex_lock(&fs->lock);
-	ext2_inode_priv_t *p = node_priv(fs, vi);
-	int r = p ? ino_setattr(fs, p, vi, a) : -ENOENT;
-	if (!r && vi->acl != p->acl) vfs_inode_set_acl(vi, p->acl);   /* it is on no list */
-	mutex_unlock(&fs->lock);
-	return r;
-}
-
 /* Attributes are read from the disk for every kind of file; list: the names */
 static ssize_t vi_ea(vfs_inode_t *vi, const char *name, void *buf, size_t size, int list)
 {
-	int ours = vi->iops == &ext2_iops;
-	ext2_fs_t *fs = ours ? ((ext2_inode_priv_t *)vi->priv)->fs : node_fs(vi);
-	if (!fs) return -ENODATA;
+	ext2_inode_priv_t *p = vi_file(vi);
+	ext2_fs_t *fs = p->fs;
 	mutex_lock(&fs->lock);
-	ext2_inode_priv_t *p = ours ? vi->priv : node_priv(fs, vi);
-	ssize_t r = !p || p->dead ? -ENOENT : list ? ea_list(fs, p, buf, size) : ea_get(fs, p, name, buf, size);
+	ssize_t r = p->dead ? -ENOENT : list ? ea_list(fs, p, buf, size) : ea_get(fs, p, name, buf, size);
 	mutex_unlock(&fs->lock);
 	return r;
 }
@@ -6053,36 +5993,17 @@ static ssize_t ext2_listxattr(vfs_inode_t *vi, char *list, size_t size)
 	return vi_ea(vi, NULL, list, size, 1);
 }
 
-/* A FIFO's priv is its pipe: its buffer pages go with it (fifo_free_inode, as
- * tmpfs and ramfs do). vfs_inode_free only kfree'd the pipe struct, so every
- * FIFO opened and dropped on ext2 left its 64 KB of buffer behind: 1.2 GB on
- * Casper in 20000 rounds, and the suite's sessions refused for memory. */
-static void ext2_fifo_release(vfs_inode_t *vi)
-{
-	fifo_free_inode(vi);
-}
-
-static vfs_iops_t ext2_fifo_iops = {
-	.stat = ext2_fifo_stat,
-	.setattr = ext2_node_setattr,
+/* FIFOs, sockets and device nodes: attributes and names only */
+static vfs_iops_t ext2_node_iops = {
+	.stat = ext2_stat,
+	.setattr = ext2_setattr,
 	.getxattr = ext2_getxattr,
 	.listxattr = ext2_listxattr,
-	.release = ext2_fifo_release,
+	.release = ext2_release,
 };
 
-static int ext2_dev_stat(vfs_inode_t *vi, vfs_stat_t *out)
-{
-	ext2_fifo_stat(vi, out);
-	out->rdev = vi->rdev;
-	return 0;
-}
-
-static vfs_iops_t ext2_dev_iops = {
-	.stat = ext2_dev_stat,
-	.setattr = ext2_node_setattr,
-	.getxattr = ext2_getxattr,
-	.listxattr = ext2_listxattr,
-};
+static ext2_fs_t *ext2_all;
+static spinlock_t ext2_all_spin;
 
 static int ext2_readlink(vfs_inode_t *vi, char *buf, size_t bufsize)
 {
@@ -6339,7 +6260,10 @@ static void ext2_free(ext2_fs_t *fs)
 	for (int i = 0; i <= EXT2_IHASH_SIZE; i++)   /* the last: the dead ones */
 		for (ext2_inode_priv_t *p = i < EXT2_IHASH_SIZE ? fs->ihash[i] : fs->idead; p; p = p->hnext)
 			for (ext2_vnode_t *v = p->vnodes; v; v = v->next) {
+				int node = v->vi.iops == &ext2_node_iops;
+				v->p = NULL;
 				v->vi.iops = &ext2_gone_iops;
+				if (node) continue;   /* a pipe or a driver serves its open files */
 				v->vi.fops = NULL;
 				v->vi.priv = NULL;
 			}

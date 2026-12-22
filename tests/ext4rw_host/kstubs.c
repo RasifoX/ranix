@@ -181,7 +181,6 @@ int fop_kbuf(void) { return BUF_KERNEL; }
 
 vfs_fops_t *devfs_fops_for_rdev(dev_t rdev, void **priv_out) { (void)rdev; *priv_out = NULL; return NULL; }
 void fifo_init_inode(vfs_inode_t *in) { (void)in; }
-void fifo_free_inode(vfs_inode_t *in) { in->priv = NULL; }
 /* a VFS copy goes as the kernel's does; its priv is the driver's (priv_static) */
 void vfs_inode_free(vfs_inode_t *in)
 {

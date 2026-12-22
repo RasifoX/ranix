@@ -25,6 +25,13 @@ typedef struct {
     uint32_t      tail;
     uint32_t      readers;
     uint32_t      writers;
+    /* a FIFO's: whose it is, how many files are open on it or being opened, and
+     * the next in its hash chain (fifo_glock) */
+    const void   *fifo_sb;
+    uint64_t      fifo_ino;
+    uint32_t      fifo_gen;
+    uint32_t      fifo_files;
+    void         *fifo_next;
     uint32_t      r_opens;     /* opens of each end so far: an opener waiting for the */
     uint32_t      w_opens;     /* other end sees one that came and already went (Linux) */
     spinlock_t    lock;
@@ -49,6 +56,12 @@ typedef struct {
 } pipe_t;
 
 #define PIPE_PKT_MAX 16
+
+/* The pipe of an open file: a FIFO's is the file's (fifo_open), another's its inode's */
+static inline pipe_t *file_pipe(const vfs_file_t *file)
+{
+    return file->priv ? file->priv : file->inode->priv;
+}
 
 /* Readiness changes reach poll_wq only for a pipe someone polls. poll_notify_key
  * walks every poller in the system under one IRQs-off lock; a pipe nobody polls
@@ -207,7 +220,7 @@ static void pipe_buffer_undo(pipe_t *pipe)
  * leaves the pipe as it was: no bytes are lost. */
 static ssize_t pipe_read(vfs_file_t *file, void *buf, size_t len)
 {
-    pipe_t *pipe = (pipe_t *)file->inode->priv;
+    pipe_t *pipe = file_pipe(file);
     uint8_t *p = (uint8_t *)buf;
     size_t read = 0;
 
@@ -276,7 +289,7 @@ static ssize_t pipe_read(vfs_file_t *file, void *buf, size_t len)
 
 static ssize_t pipe_write(vfs_file_t *file, const void *buf, size_t len)
 {
-    pipe_t *pipe = (pipe_t *)file->inode->priv;
+    pipe_t *pipe = file_pipe(file);
     const uint8_t *p = (const uint8_t *)buf;
     size_t written = 0;
 
@@ -386,7 +399,7 @@ static int pipe_close(vfs_file_t *file)
 
 static void pipe_poll_gens(vfs_file_t *file, uint64_t *in_gen, uint64_t *out_gen)
 {
-    pipe_t *pipe = (pipe_t *)file->inode->priv;
+    pipe_t *pipe = file_pipe(file);
     if (!pipe) { *in_gen = *out_gen = 0; return; }
     if (!__atomic_load_n(&pipe->polled, __ATOMIC_ACQUIRE)) {   /* set under the lock: see pipe_notify */
         uint64_t f = spin_lock_irq(&pipe->lock);
@@ -399,7 +412,7 @@ static void pipe_poll_gens(vfs_file_t *file, uint64_t *in_gen, uint64_t *out_gen
 
 static int pipe_poll(vfs_file_t *file)
 {
-    pipe_t *pipe = (pipe_t *)file->inode->priv;
+    pipe_t *pipe = file_pipe(file);
     uint64_t f = spin_lock_irq(&pipe->lock);
     pipe->polled = 1;   /* pipe_notify: from now on its changes reach poll_wq */
     uint32_t avail = pipe->count;
@@ -428,7 +441,7 @@ static int pipe_poll(vfs_file_t *file)
 static int pipe_ioctl(vfs_file_t *file, uint32_t cmd, uint64_t arg)
 {
     if (cmd != FIONREAD) return -ENOTTY;
-    pipe_t *pipe = (pipe_t *)file->inode->priv;
+    pipe_t *pipe = file_pipe(file);
     uint64_t f = spin_lock_irq(&pipe->lock);
     int avail = (int)pipe->count;
     spin_unlock_irq(&pipe->lock, f);
@@ -468,31 +481,95 @@ static vfs_fops_t pipe_fops = {
 };
 
 /* ── named pipes (FIFO) — mknod S_IFIFO + open rendezvous ──────────
- * The pipe_t lives on the inode for its lifetime (lazily created on first
- * open); reuses pipe_read/write/poll. open() blocks until both a reader and a
- * writer are present (Linux FIFO semantics), unless O_NONBLOCK. */
+ * A FIFO has a pipe_t while a file is open on it, and the file points at it
+ * (f->priv): the last close drops it and what nobody read, as POSIX and Linux
+ * have it. It is found by filesystem, inode number and generation, since a
+ * filesystem may hand out several vfs_inodes for one file (ext2: one per name)
+ * and give the number of a removed one, still open, to another. The pipe hung
+ * on the inode for as long as that lived: a writer coming back to a FIFO left
+ * unread found it full and slept for good (LTP gf12), and two links of a FIFO
+ * on ext2 never met. It reuses pipe_read/write/poll. open() blocks until both a
+ * reader and a writer are present (Linux FIFO semantics), unless O_NONBLOCK. */
+#define FIFO_HASH 64
 static spinlock_t fifo_glock = SPINLOCK_INIT;
+static pipe_t    *fifo_hash[FIFO_HASH];
+
+static pipe_t **fifo_slot(const void *sb, uint64_t ino)
+{
+    return &fifo_hash[(ino ^ ((uintptr_t)sb >> 6)) % FIFO_HASH];
+}
+
+/* The pipe of the FIFO in, one more file on it; made if none is open. NULL: no memory. */
+static pipe_t *fifo_get(vfs_inode_t *in)
+{
+    pipe_t **slot = fifo_slot(in->i_sb, in->ino), *made = NULL, *pipe;
+    vfs_stat_t st;
+    uint32_t gen = vfs_inode_getattr(in, &st) ? 0 : st.generation;
+    for (;;) {
+        uint64_t g = spin_lock_irq(&fifo_glock);
+        for (pipe = *slot; pipe; pipe = pipe->fifo_next)
+            if (pipe->fifo_sb == in->i_sb && pipe->fifo_ino == in->ino && pipe->fifo_gen == gen) break;
+        if (!pipe && made) {
+            pipe = made;
+            made = NULL;
+            pipe->fifo_next = *slot;
+            *slot = pipe;
+        }
+        if (pipe) pipe->fifo_files++;
+        spin_unlock_irq(&fifo_glock, g);
+        if (pipe || made) break;
+        made = kmalloc(sizeof(*made));
+        if (!made) return NULL;
+        memset(made, 0, sizeof(*made));
+        uint64_t bp = (uint64_t)pipe_buffer_alloc(made);
+        if (!bp) { kfree(made); return NULL; }
+        made->buffer = (uint8_t *)PHYS_TO_VIRT(bp);
+        made->lock = (spinlock_t)SPINLOCK_INIT;
+        made->rd_mutex = (mutex_t)MUTEX_INIT;
+        made->wr_mutex = (mutex_t)MUTEX_INIT;
+        wait_queue_init(&made->rd_wait);
+        wait_queue_init(&made->wr_wait);
+        wait_queue_init(&made->open_wait);
+        made->fifo_sb  = in->i_sb;
+        made->fifo_ino = in->ino;
+        made->fifo_gen = gen;
+    }
+    if (made) {   /* another opener was first */
+        pipe_buffer_undo(made);
+        kfree(made);
+    }
+    return pipe;
+}
+
+/* One file fewer; the last one takes the pipe along. */
+static void fifo_put(pipe_t *pipe)
+{
+    uint64_t g = spin_lock_irq(&fifo_glock);
+    int last = --pipe->fifo_files == 0;
+    for (pipe_t **pp = fifo_slot(pipe->fifo_sb, pipe->fifo_ino); last && *pp; pp = (pipe_t **)&(*pp)->fifo_next)
+        if (*pp == pipe) { *pp = pipe->fifo_next; break; }
+    spin_unlock_irq(&fifo_glock, g);
+    if (!last) return;
+    pipe_buffer_undo(pipe);
+    kfree(pipe);
+}
+
+/* Give up an open that waited for the other end */
+static int fifo_open_fail(vfs_file_t *file, uint32_t *end, uint64_t f, int err)
+{
+    pipe_t *pipe = file->priv;
+    (*end)--;
+    spin_unlock_irq(&pipe->lock, f);
+    file->priv = NULL;
+    fifo_put(pipe);
+    return err;
+}
 
 static int fifo_open(vfs_inode_t *inode, vfs_file_t *file, int flags)
 {
-    uint64_t g = spin_lock_irq(&fifo_glock);
-    pipe_t *pipe = (pipe_t *)inode->priv;
-    if (!pipe) {
-        pipe = kmalloc(sizeof(*pipe));
-        if (!pipe) { spin_unlock_irq(&fifo_glock, g); return -ENOMEM; }
-        memset(pipe, 0, sizeof(*pipe));
-        uint64_t bp = (uint64_t)pipe_buffer_alloc(pipe);
-        if (!bp) { kfree(pipe); spin_unlock_irq(&fifo_glock, g); return -ENOMEM; }
-        pipe->buffer = (uint8_t *)PHYS_TO_VIRT(bp);
-        pipe->lock = (spinlock_t)SPINLOCK_INIT;
-        pipe->rd_mutex = (mutex_t)MUTEX_INIT;
-        pipe->wr_mutex = (mutex_t)MUTEX_INIT;
-        wait_queue_init(&pipe->rd_wait);
-        wait_queue_init(&pipe->wr_wait);
-        wait_queue_init(&pipe->open_wait);
-        inode->priv = pipe;
-    }
-    spin_unlock_irq(&fifo_glock, g);
+    pipe_t *pipe = fifo_get(inode);
+    if (!pipe) return -ENOMEM;
+    file->priv = pipe;
 
     int acc = flags & 3;   /* O_RDONLY=0 O_WRONLY=1 O_RDWR=2 */
     uint64_t f = spin_lock_irq(&pipe->lock);
@@ -513,15 +590,15 @@ static int fifo_open(vfs_inode_t *inode, vfs_file_t *file, int flags)
         for (;;) {
             f = spin_lock_irq(&pipe->lock);
             if (pipe->writers > 0 || pipe->w_opens != w_seen || (file->flags & O_NONBLOCK)) { spin_unlock_irq(&pipe->lock, f); break; }
-            if (task_has_actionable_signal()) { pipe->readers--; spin_unlock_irq(&pipe->lock, f); return -EINTR; }
+            if (task_has_actionable_signal()) return fifo_open_fail(file, &pipe->readers, f, -EINTR);
             sleep_on_locked(&pipe->open_wait, &pipe->lock, f);
         }
     } else if (acc == O_WRONLY) {
         for (;;) {
             f = spin_lock_irq(&pipe->lock);
             if (pipe->readers > 0 || pipe->r_opens != r_seen) { spin_unlock_irq(&pipe->lock, f); break; }
-            if (file->flags & O_NONBLOCK) { pipe->writers--; spin_unlock_irq(&pipe->lock, f); return -ENXIO; }
-            if (task_has_actionable_signal()) { pipe->writers--; spin_unlock_irq(&pipe->lock, f); return -EINTR; }
+            if (file->flags & O_NONBLOCK) return fifo_open_fail(file, &pipe->writers, f, -ENXIO);
+            if (task_has_actionable_signal()) return fifo_open_fail(file, &pipe->writers, f, -EINTR);
             sleep_on_locked(&pipe->open_wait, &pipe->lock, f);
         }
     }
@@ -530,8 +607,9 @@ static int fifo_open(vfs_inode_t *inode, vfs_file_t *file, int flags)
 
 static int fifo_close(vfs_file_t *file)
 {
-    pipe_t *pipe = (pipe_t *)file->inode->priv;
+    pipe_t *pipe = file->priv;
     if (!pipe) return 0;
+    file->priv = NULL;
     uint64_t f = spin_lock_irq(&pipe->lock);
     int acc = file->flags & 3;
     if (acc != O_WRONLY && pipe->readers > 0 && --pipe->readers == 0) pipe->out_gen++;
@@ -542,7 +620,8 @@ static int fifo_close(vfs_file_t *file)
     wake_up(&pipe->open_wait);
     spin_unlock_irq(&pipe->lock, f);
     poll_notify();
-    return 0;   /* pipe_t kept on the inode for its lifetime (freed with inode) */
+    fifo_put(pipe);
+    return 0;
 }
 
 static vfs_fops_t fifo_fops = {
@@ -560,16 +639,7 @@ static vfs_fops_t fifo_fops = {
 void fifo_init_inode(vfs_inode_t *in)
 {
     in->fops = &fifo_fops;
-    in->priv = NULL;   /* pipe created on first open */
-}
-
-void fifo_free_inode(vfs_inode_t *in)
-{
-    pipe_t *pipe = in->priv;
-    in->priv = NULL;
-    if (!pipe) return;
-    pipe_buffer_undo(pipe);
-    kfree(pipe);
+    in->priv = NULL;   /* the pipe is its open files' */
 }
 
 /* pipe2(O_DIRECT): fd is either end; the pipe takes packets from now on */
@@ -668,7 +738,7 @@ void *pipe_of(vfs_file_t *file)
 {
     if (!file || !file->inode || (file->inode->fops != &pipe_fops && file->inode->fops != &fifo_fops))
         return NULL;
-    return file->inode->priv;
+    return file_pipe(file);
 }
 
 /* tee(2): up to len bytes from the front of the pipe into kbuf, left in it.
@@ -704,10 +774,8 @@ ssize_t pipe_peek(vfs_file_t *file, void *kbuf, size_t len, int nonblock)
  * the data in the pipe moves over, and must fit (EBUSY). -EBADF: not a pipe. */
 long pipe_fcntl_size(vfs_file_t *file, int set, unsigned long arg)
 {
-    if (!file->inode || (file->inode->fops != &pipe_fops && file->inode->fops != &fifo_fops) ||
-        !file->inode->priv)
-        return -EBADF;
-    pipe_t *pipe = (pipe_t *)file->inode->priv;
+    pipe_t *pipe = pipe_of(file);
+    if (!pipe) return -EBADF;
     if (!set) return pipe->size;
     if (arg > (1UL << 31)) return -EINVAL;
     uint32_t size = PAGE_SIZE;
@@ -782,10 +850,8 @@ long pipe_fcntl_size(vfs_file_t *file, int set, unsigned long arg)
 /* F_SETFL changed O_ASYNC on a pipe end: its read end is told of new data */
 void pipe_fcntl_async(vfs_file_t *file)
 {
-    if (!file->inode || (file->inode->fops != &pipe_fops && file->inode->fops != &fifo_fops) ||
-        !file->inode->priv || (file->flags & 3) == O_WRONLY)
-        return;
-    pipe_t *pipe = (pipe_t *)file->inode->priv;
+    pipe_t *pipe = pipe_of(file);
+    if (!pipe || (file->flags & 3) == O_WRONLY) return;
     uint64_t f = spin_lock_irq(&pipe->lock);
     if (file->flags & O_ASYNC) pipe->async_rd = file;
     else if (pipe->async_rd == file)        pipe->async_rd = NULL;

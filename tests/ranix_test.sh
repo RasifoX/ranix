@@ -1060,6 +1060,11 @@ PA=$(timeout 60 /bin/test_posixacl /mnt2 /dev/nvme0n1 ext2 2>&1); echo "$PA" | g
 check "c-posixacl"        "OK"                 "$(echo "$PA" | last)"
 check "c-posixacl-tmp"    "OK"                 "$(timeout 60 /bin/test_posixacl /tmp 2>&1 | last)"
 check "c-posixacl-dev"    "OK"                 "$(timeout 60 /bin/test_posixacl /dev 2>&1 | last)"
+# FIFOs, socket names and device nodes: one node by all its names, a FIFO empty after its last close
+for d in /mnt2 /tmp; do
+SN=$(timeout 60 /bin/test_specialnode $d 2>&1); echo "$SN" | grep FAIL: | sed "s|^|  specialnode $d: |"
+check "c-specialnode-${d#/}" "OK"              "$(echo "$SN" | last)"
+done
 check "c-mounttwice"      "OK"                 "$(timeout 30 /bin/test_mounttwice /dev/nvme0n1 /mnt2 2>&1 | last)"
 check "c-preadrace-ext2" "OK"                 "$(timeout 60 /bin/test_preadrace /mnt2 1 2>&1 | last)"
 # mapped pages go to the disk when they changed, not at every flush

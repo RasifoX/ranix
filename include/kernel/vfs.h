@@ -768,7 +768,6 @@ void       vfs_task_exit(struct process *p);
 int        vfs_ll_check_file(vfs_file_t *f, uint64_t want);   /* Landlock on an open file, by its path */
 int        vfs_ll_check_dentry(vfs_dentry_t *d, uint64_t want);
 int        vfs_mkreg(const char *path, mode_t mode);   /* mknod(S_IFREG): made, not opened */        /* both, as a task ends */   /* syscall/task exit: the walks' unopened volatile inodes go */
-void       fifo_free_inode(vfs_inode_t *in);
 int        vfs_may_write(vfs_inode_t *in);   /* 0, or -13: DAC for the current task */
 int        vfs_may_open(vfs_inode_t *in, int acc);
 int        vfs_open_exec(const char *path);   /* execve's read-only open of the image, needing execute permission */   /* 0, or -13: may the current task open in with O_ACCMODE acc */

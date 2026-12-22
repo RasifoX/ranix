@@ -241,8 +241,6 @@ static void ramfs_evict(vfs_inode_t *in)
 	} else if (S_ISLNK(in->mode) || S_ISDIR(in->mode)) {
 		if (S_ISDIR(in->mode) && in->priv) namedir_free(&((ramfs_dir_t *)in->priv)->nd);
 		kfree(in->priv);
-	} else if (S_ISFIFO(in->mode)) {
-		fifo_free_inode(in);
 	}
 	in->priv = NULL;
 	vfs_inode_free_xattrs(in);
