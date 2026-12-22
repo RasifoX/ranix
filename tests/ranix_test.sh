@@ -991,6 +991,8 @@ check "c-ptracekill"      "OK"       "$(timeout 10 /bin/test_ptracekill 2>&1 | l
 check "c-ptraceexit"      "OK"       "$(timeout 20 /bin/test_ptraceexit 2>&1 | last)"
 check "c-ptraceopts"      "OK"       "$(timeout 20 /bin/test_ptraceopts 2>&1 | last)"
 check "c-bindstatfs"      "OK"       "$(timeout 10 /bin/test_bindstatfs 2>&1 | last)"
+ST=$(timeout 20 /bin/test_statfstype 2>&1); echo "$ST" | grep FAIL: | sed 's/^/  statfstype: /'
+check "c-statfstype"      "OK"       "$(echo "$ST" | last)"
 check "c-comm"            "OK"       "$(timeout 10 /bin/test_comm 2>&1 | last)"
 check "c-fsreconf"        "OK"       "$(timeout 10 /bin/test_fsreconf 2>&1 | last)"
 check "c-mountnodev"      "OK"       "$(timeout 10 /bin/test_mountnodev 2>&1 | last)"

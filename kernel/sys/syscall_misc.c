@@ -30,32 +30,34 @@ static long fstype_to_magic(const char *fs)
 	if (!fs) return 0x858458f6;
 	if (!strcmp(fs, "proc"))     return 0x9fa0;
 	if (!strcmp(fs, "sysfs"))    return 0x62656572;
-	if (!strcmp(fs, "ext2") || !strcmp(fs, "ext4")) return 0xEF53;
-	if (!strcmp(fs, "vfat") || !strcmp(fs, "fat"))  return 0x4d44;
+	if (!strcmp(fs, "ext2") || !strcmp(fs, "ext3") || !strcmp(fs, "ext4")) return 0xEF53;
+	if (!strcmp(fs, "vfat") || !strcmp(fs, "fat") || !strcmp(fs, "msdos")) return 0x4d44;
 	if (!strcmp(fs, "iso9660"))  return 0x9660;
 	if (!strcmp(fs, "exfat"))    return 0x2011BAB0;
 	if (!strcmp(fs, "ntfs"))     return 0x5346544e;
 	if (!strcmp(fs, "tmpfs"))    return 0x01021994;
 	if (!strcmp(fs, "cgroup2"))  return 0x63677270;
 	if (!strcmp(fs, "hugetlbfs")) return 0x958458f6;   /* HUGETLBFS_MAGIC */
-	if (!strcmp(fs, "devfs") || !strcmp(fs, "devtmpfs")) return 0x1cd1;
+	if (!strcmp(fs, "devfs") || !strcmp(fs, "devtmpfs")) return 0x01021994;   /* Linux's is a tmpfs */
+	if (!strcmp(fs, "devpts"))   return 0x1cd1;
+	if (!strcmp(fs, "mqueue"))   return 0x19800202;
+	if (!strcmp(fs, "overlay"))  return 0x794c7630;
 	return 0x858458f6; /* RAMFS_MAGIC */
 }
 
+/* What every filesystem answers. The counts are its own (iops->statfs); one that
+ * keeps none, all in memory, says 0 as on Linux, and df leaves it out: 1024 blocks,
+ * half of them free, were made up here for /proc, /sys and /dev. */
 static void fill_statfs(kernel_statfs_t *st, const char *fs)
 {
 	memset(st, 0, sizeof(*st));
 	st->f_type    = fstype_to_magic(fs);
 	st->f_bsize   = 4096;
-	st->f_blocks  = 1024;          /* block counts are still nominal (no per-fs statfs op yet) */
-	st->f_bfree   = 512;
-	st->f_bavail  = 512;
-	st->f_files   = 1024;
-	st->f_ffree   = 512;
+	st->f_frsize  = 4096;
 	st->f_namelen = 255;
 }
 
-/* overlay the nominal counts with a filesystem's real statfs op, if it has one */
+/* a filesystem's own numbers */
 static void apply_fs_statfs(kernel_statfs_t *st, const vfs_statfs_t *vs)
 {
 	st->f_bsize  = vs->bsize ? (long)vs->bsize : st->f_bsize;
@@ -145,7 +147,6 @@ static __attribute__((unused)) long sys_ustat(unsigned int dev, void *ubuf)
 	vfs_statfs_t vs;
 	long r = vfs_statfs_sdev(sdev_decode(dev), &vs);
 	if (r) return r;
-	if (!vs.blocks && !vs.files) { vs.bfree = 512; vs.ffree = 512; }   /* no statfs op: the nominal counts of statfs(2) */
 	struct kernel_ustat u;
 	memset(&u, 0, sizeof(u));
 	u.f_tfree  = vs.bfree > 0x7fffffffULL ? 0x7fffffff : (int32_t)vs.bfree;
