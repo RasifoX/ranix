@@ -460,6 +460,7 @@ skb_t *netdev_rx_dequeue(netdev_t *dev)
  * the queues are empty, picks up whatever it enqueued. */
 static spinlock_t net_poll_lock = SPINLOCK_INIT;
 static volatile int net_poll_busy;
+static int net_poll_owed;   /* a round of the devices was asked for while another ran (net_poll_lock) */
 
 /* hw: also the devices' own poll hooks and the dead-namespace reaper. A send's
  * loopback drain only wants the queues: a real NIC's poll costs more than the
@@ -467,7 +468,11 @@ static volatile int net_poll_busy;
 static void net_poll_run(int hw)
 {
     uint64_t f = spin_lock_irq(&net_poll_lock);
-    if (net_poll_busy) { spin_unlock_irq(&net_poll_lock, f); return; }
+    if (net_poll_busy) {
+        net_poll_owed |= hw;
+        spin_unlock_irq(&net_poll_lock, f);
+        return;
+    }
     net_poll_busy = 1;
     spin_unlock_irq(&net_poll_lock, f);
 
@@ -486,7 +491,12 @@ static void net_poll_run(int hw)
 
     f = spin_lock_irq(&net_poll_lock);
     net_poll_busy = 0;
+    int owed = net_poll_owed;
+    net_poll_owed = 0;
     spin_unlock_irq(&net_poll_lock, f);
+    /* A device that interrupts once and then waits to be polled raises no other
+     * interrupt for the round it was refused here: the thread runs it now. */
+    if (owed) net_rx_wake();
 }
 
 void net_poll(void) { net_poll_run(1); }
@@ -496,17 +506,17 @@ void net_poll(void) { net_poll_run(1); }
  * instead of waiting for the idle loop's 100Hz net_poll — this is what lifts
  * loopback/LAN throughput. Safe now that the TCP state machine is serialised by
  * tcp_lock: the thread's tcp_rx can't clobber a concurrent close()/send(). */
-static process_t *net_rx_task;
-static volatile int net_rx_pending;
+static wait_queue_t net_rx_wait = WAIT_QUEUE_INIT;     /* the thread, asleep */
+static volatile int net_rx_pending;                    /* a round is due (net_rx_lock) */
 static spinlock_t  net_rx_lock = SPINLOCK_INIT;
 
 void net_rx_wake(void)
 {
     uint64_t f = spin_lock_irq(&net_rx_lock);
+    int was = net_rx_pending;
     net_rx_pending = 1;
-    process_t *t = net_rx_task;
     spin_unlock_irq(&net_rx_lock, f);
-    if (t) task_wake(t);
+    if (!was) wake_up(&net_rx_wait);   /* else it was woken for it, or has not slept since */
 }
 
 static void net_link_thread(void);   /* carrier hotplug watcher, defined below */
@@ -514,20 +524,22 @@ static void net_link_thread(void);   /* carrier hotplug watcher, defined below *
 static void net_rx_thread(void)
 {
     stack_check();   /* every kernel thread starts this way (arch_context_init) */
-    net_rx_task = task_current();
     for (;;) {
-        net_poll();
+        /* what is asked for from here on is for the next round */
         uint64_t f = spin_lock_irq(&net_rx_lock);
-        if (net_rx_pending) { net_rx_pending = 0; spin_unlock_irq(&net_rx_lock, f); continue; }
+        net_rx_pending = 0;
         spin_unlock_irq(&net_rx_lock, f);
-        /* Poll again in ~10ms even without an RX interrupt. virtio-net and the
-         * Pi's genet are poll-driven, and once the scheduler takes over the boot
-         * CPU stops running the net_poll idle loop — so userspace sitting at a
-         * shell prompt would never drain the RX ring and it fills with the
-         * network's background broadcast traffic, stalling RX. A timed wake keeps
-         * the ring drained; net_rx_wake still wakes us early when wired. */
-        task_sleep_until(kernel_ticks + TIMER_HZ / 100);
-        continue;
+        net_poll();
+        f = spin_lock_irq(&net_rx_lock);
+        if (net_rx_pending) { spin_unlock_irq(&net_rx_lock, f); continue; }
+        /* Poll again in ~10ms even without an RX interrupt. The Pi's genet is
+         * poll-driven, and once the scheduler takes over the boot CPU stops
+         * running the net_poll idle loop — so userspace sitting at a shell
+         * prompt would never drain the RX ring and it fills with the network's
+         * background broadcast traffic, stalling RX. The flag is looked at under
+         * the lock the queue takes over: a wake cannot fall between the look and
+         * the sleep, where a card that interrupts once would wait for the 10 ms. */
+        sleep_on_locked_until(&net_rx_wait, &net_rx_lock, f, kernel_ticks + TIMER_HZ / 100);
     }
 }
 
