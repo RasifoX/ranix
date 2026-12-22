@@ -529,7 +529,7 @@ static int fork_namespaces(process_t *child, process_t *parent, uint64_t clone_f
 {
 	/* the user namespace first: the others made with it belong to it */
 	if (clone_flags & CLONE_NEWUSER) {
-		child->user_ns = user_ns_create_child(parent->user_ns ? parent->user_ns : &init_user_ns, parent->euid);
+		child->user_ns = user_ns_create_child(parent->user_ns ? parent->user_ns : &init_user_ns, parent);
 		if (!child->user_ns) return -1;
 		child->cap_effective = child->cap_permitted = CAP_FULL;
 	} else {

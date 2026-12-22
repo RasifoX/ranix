@@ -32,6 +32,7 @@ fail_dump() {
 # ── 0. boot: the secondary CPUs (first: it reads the boot lines of the kernel
 # log, which c-cadkey clears later) ─────────────────────────────
 check "c-spliceblock"      "OK"                 "$(timeout 30 /bin/test_spliceblock 2>&1 | tail -1)"
+check "c-uidmapout"        "OK"                 "$(timeout 30 /bin/test_uidmapout 2>&1 | tail -1)"
 check "c-smpbringup"  "OK" "$(timeout 60 /bin/test_smpbringup 2>&1 | last)"
 
 # ── 1. echo / printf ──────────────────────────────────────────

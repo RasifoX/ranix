@@ -9,7 +9,8 @@
  *   wraps, a line that is not three numbers;
  * - a good map is taken once; a second write is EPERM;
  * - in a nested namespace each outside range must be mapped whole in the
- *   parent namespace (EPERM otherwise);
+ *   parent namespace, and written from there: a task further out may not
+ *   (EPERM otherwise);
  * - two writers racing on one map: exactly one wins;
  * - user namespaces nest 33 deep below the first (ENOSPC beyond).
  * Prints FAIL lines, then OK or FAIL. */
@@ -97,9 +98,13 @@ static void ranges(void)
 	int fd = open(p, O_RDONLY), n = fd >= 0 ? read(fd, b, sizeof b - 1) : -1;
 	if (fd >= 0) close(fd);
 	b[n > 0 ? n : 0] = 0;
-	if (strcmp(b, "0 100000 10\n20 300000 5\n")) { printf("FAIL uid_map reads '%s'\n", b); fails++; }
+	unsigned v[6] = { 0 };
+	if (sscanf(b, "%u %u %u %u %u %u", v, v + 1, v + 2, v + 3, v + 4, v + 5) != 6 ||
+	    v[0] != 0 || v[1] != 100000 || v[2] != 10 || v[3] != 20 || v[4] != 300000 || v[5] != 5) { printf("FAIL uid_map reads '%s'\n", b); fails++; }
 	finish(c, go, ready);
 }
+
+static void nested_maps(const char *p);
 
 static void nested(void)
 {
@@ -107,14 +112,36 @@ static void nested(void)
 	char p[64], x;
 	pid_t c = target(1, &go, &ready);
 	if (c < 0) { puts("FAIL nested target"); fails++; return; }
+	snprintf(p, sizeof p, "/proc/%d/gid_map", (int)c);
+	expect(p, "0 0 10\n", 0, "the first namespace's gids");
 	snprintf(p, sizeof p, "/proc/%d/uid_map", (int)c);
-	expect(p, "0 100000 10\n", 0, "the first namespace's map");
+	expect(p, "0 0 10\n", 0, "the first namespace's map");
+	snprintf(p, sizeof p, "/proc/%d/ns/user", (int)c);
+	int first = open(p, O_RDONLY);
+	snprintf(p, sizeof p, "/proc/%d/uid_map", (int)c);
 	if (write(go, "m", 1) != 1 || read(ready, &x, 1) != 1) { puts("FAIL nested sync"); fails++; finish(c, go, ready); return; }
 	/* the task is now in the second namespace: its map's outside ids are the first's */
+	expect(p, "0 0 10\n", -EPERM, "nested map from two namespaces out");
+	pid_t w = fork();
+	if (w == 0) {
+		fails = 0;
+		if (setns(first, CLONE_NEWUSER)) { puts("FAIL setns"); _exit(1); }
+		nested_maps(p);
+		_exit(fails != 0);
+	}
+	int st;
+	close(first);
+	waitpid(w, &st, 0);
+	if (st) fails++;
+	finish(c, go, ready);
+}
+
+/* from the first namespace, the second one's parent */
+static void nested_maps(const char *p)
+{
 	expect(p, "0 5 10\n", -EPERM, "nested range past the parent's map");
 	expect(p, "0 20 1\n", -EPERM, "nested id the parent does not map");
 	expect(p, "0 0 10\n", 0, "nested range inside the parent's map");
-	finish(c, go, ready);
 }
 
 static void race(void)
@@ -159,7 +186,7 @@ static int depth(void)
 			printf("FAIL nesting stopped at %d with errno %d, want 34 and ENOSPC\n", i, errno);
 			return 1;
 		}
-		if (put("/proc/self/uid_map", "0 0 1\n")) { printf("FAIL uid_map at level %d\n", i); return 1; }
+		if (put("/proc/self/setgroups", "deny") || put("/proc/self/gid_map", "0 0 1\n") || put("/proc/self/uid_map", "0 0 1\n")) { printf("FAIL uid_map at level %d\n", i); return 1; }
 	}
 	puts("FAIL 40 nested user namespaces, want ENOSPC at the 34th");
 	return 1;

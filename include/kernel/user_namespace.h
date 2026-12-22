@@ -34,6 +34,7 @@ typedef struct user_namespace {
 	struct user_namespace *parent;
 	int                    level;
 	uint32_t               owner_uid;   /* kuid of the creator */
+	uint8_t                owner_setfcap;   /* the creator held CAP_SETFCAP: tasks inside may map the parent's uid 0 */
 	uid_extent_t           uid_map[UIDMAP_MAX_EXTENTS]; int n_uid;
 	uid_extent_t           gid_map[UIDMAP_MAX_EXTENTS]; int n_gid;
 	int                    setgroups_denied;   /* /proc/<pid>/setgroups "deny": setgroups(2) is EPERM */
@@ -44,7 +45,7 @@ extern user_namespace_t init_user_ns;
 user_namespace_t *current_user_ns(void);
 user_namespace_t *user_ns_get(user_namespace_t *ns);
 void              user_ns_put(user_namespace_t *ns);
-user_namespace_t *user_ns_create_child(user_namespace_t *parent, uint32_t owner_uid);
+user_namespace_t *user_ns_create_child(user_namespace_t *parent, const struct process *creator);
 int user_ns_may_nest(user_namespace_t *parent);   /* 0: too deep, ENOSPC */
 
 /* kuid <-> namespace-local id translation */
@@ -65,7 +66,8 @@ int gid_from_user(uint32_t *id);
  * not mapped in the parent) */
 int user_ns_set_map(user_namespace_t *ns, const char *buf, int is_gid);
 int user_ns_format_map(user_namespace_t *ns, char *buf, int sz, int is_gid);
-/* may this task write that map? (root anything; others one line, their own id) */
+/* may this task write that map, as user_namespaces(7) has it? With the capability in the
+ * parent namespace any map the parent can name; the creator without it one line, its own id. */
 int user_ns_map_permitted(struct process *writer, user_namespace_t *ns, const char *buf, int is_gid);
 /* /proc/<pid>/setgroups: "allow" or "deny" (Linux proc_setgroups_write); 0 or -errno */
 int user_ns_set_setgroups(struct process *writer, user_namespace_t *ns, const char *buf);

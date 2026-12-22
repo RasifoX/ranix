@@ -55,7 +55,7 @@ int user_ns_may_nest(user_namespace_t *parent)
 	return parent->level <= USERNS_MAX_LEVEL;
 }
 
-user_namespace_t *user_ns_create_child(user_namespace_t *parent, uint32_t owner_uid)
+user_namespace_t *user_ns_create_child(user_namespace_t *parent, const struct process *creator)
 {
 	if (!parent) parent = &init_user_ns;
 	if (!user_ns_may_nest(parent)) return NULL;
@@ -66,7 +66,8 @@ user_namespace_t *user_ns_create_child(user_namespace_t *parent, uint32_t owner_
 	ns->inum      = ns_inum_alloc();
 	ns->parent    = user_ns_get(parent);
 	ns->level     = parent->level + 1;
-	ns->owner_uid = owner_uid;
+	ns->owner_uid = ((const process_t *)creator)->euid;
+	ns->owner_setfcap = cap_has(((const process_t *)creator)->cap_effective, CAP_SETFCAP);
 	return ns;
 }
 
@@ -246,15 +247,34 @@ int user_ns_set_map(user_namespace_t *ns, const char *buf, int is_gid)
  * machine may map anything. Anyone else must hold CAP_SETUID/SETGID in the new
  * namespace (its creator does until exec), be inside it or its creator in the
  * parent, and may map exactly one id: their own. */
+/* Does a line of the map start at the parent's uid 0? File capabilities written
+ * in such a namespace count in the parent, so it takes CAP_SETFCAP there. */
+static int maps_root(const char *s)
+{
+	while (*s) {
+		parse_u32(&s);
+		if (parse_u32(&s) == 0) return 1;
+		while (*s && *s != '\n') s++;
+		if (*s) s++;
+	}
+	return 0;
+}
+
 int user_ns_map_permitted(struct process *writer, user_namespace_t *ns, const char *buf, int is_gid)
 {
 	process_t *w = (process_t *)writer;
 	int cap = is_gid ? CAP_SETGID : CAP_SETUID;
 	if (!ns || ns == &init_user_ns) return 0;
-	if (capable_task(writer, cap)) return 1;
 	user_namespace_t *wns = w->user_ns ? w->user_ns : &init_user_ns;
 	if (wns != ns && wns != ns->parent) return 0;
-	if (!cap_has(w->cap_effective, cap) || w->euid != ns->owner_uid) return 0;
+	/* over the namespace itself: a task in it, or its creator from outside
+	 * (bubblewrap maps its child from the parent) */
+	if (!ns_capable_task(writer, ns, CAP_SYS_ADMIN)) return 0;
+	if (!is_gid && maps_root(buf) &&
+	    !(wns == ns ? ns->owner_setfcap : ns_capable_task(writer, ns->parent, CAP_SETFCAP)))
+		return 0;
+	if (ns_capable_task(writer, ns->parent, cap)) return 1;
+	if (w->euid != ns->owner_uid) return 0;
 	const char *s = buf;
 	parse_u32(&s);
 	uint32_t outside = parse_u32(&s);
@@ -274,8 +294,6 @@ int user_ns_map_permitted(struct process *writer, user_namespace_t *ns, const ch
  * CAP_SYS_ADMIN over the namespace. */
 int user_ns_set_setgroups(struct process *writer, user_namespace_t *ns, const char *buf)
 {
-	process_t *w = (process_t *)writer;
-	user_namespace_t *wns = w->user_ns ? w->user_ns : &init_user_ns;
 	int deny;
 	while (*buf == ' ' || *buf == '\t') buf++;
 	if (!strncmp(buf, "allow", 5)) { deny = 0; buf += 5; }
@@ -283,9 +301,7 @@ int user_ns_set_setgroups(struct process *writer, user_namespace_t *ns, const ch
 	else return -EINVAL;
 	while (*buf == ' ' || *buf == '\t' || *buf == '\n') buf++;
 	if (*buf) return -EINVAL;
-	if (!capable_task(writer, CAP_SYS_ADMIN) &&
-	    !((wns == ns || wns == ns->parent) && cap_has(w->cap_effective, CAP_SYS_ADMIN)))
-		return -EPERM;
+	if (!ns_capable_task(writer, ns, CAP_SYS_ADMIN)) return -EPERM;
 	if (ns == &init_user_ns) return deny ? -EPERM : 0;
 	/* under the lock the gid_map write takes, so "deny" and the map are ordered */
 	int rc = 0;

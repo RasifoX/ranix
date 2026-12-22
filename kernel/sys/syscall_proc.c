@@ -112,7 +112,7 @@ static long sys_unshare(unsigned long flags)
 		 * there (rootless-container basis); uid_map is written afterwards. It comes
 		 * first, as Linux create_new_namespaces: the other namespaces made
 		 * with it belong to it. */
-		user_namespace_t *ns = user_ns_create_child(p->user_ns ? p->user_ns : &init_user_ns, p->euid);
+		user_namespace_t *ns = user_ns_create_child(p->user_ns ? p->user_ns : &init_user_ns, p);
 		if (!ns) return -ENOMEM;
 		user_ns_put(p->user_ns);
 		p->user_ns = ns;
