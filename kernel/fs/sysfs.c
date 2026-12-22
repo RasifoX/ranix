@@ -814,7 +814,19 @@ static int sysfs_file_poll(vfs_file_t *f)
 	if (!f->priv || changed) bits |= 0x0002 | 0x0008;   /* PRI|ERR */
 	return bits;
 }
-static vfs_fops_t sysfs_file_fops = { .read = sysfs_file_read, .write = sysfs_file_write, .poll = sysfs_file_poll };
+
+/* A file opens only for what its mode names a bit for, root included: there is
+ * nothing behind it to read, or to write. EACCES at the open, as Linux, where a
+ * shell's redirection reports it, and not an error of the first write. */
+static int sysfs_file_open(vfs_inode_t *in, vfs_file_t *f, int flags)
+{
+	(void)f;
+	int acc = flags & 3;
+	if (acc != O_WRONLY && !(in->mode & 0444)) return -EACCES;
+	if (acc != O_RDONLY && !(in->mode & 0222)) return -EACCES;
+	return 0;
+}
+static vfs_fops_t sysfs_file_fops = { .open = sysfs_file_open, .read = sysfs_file_read, .write = sysfs_file_write, .poll = sysfs_file_poll };
 
 /* nr_hugepages is writable; other sysfs files are read-only. */
 static vfs_inode_t *sysfs_file_rw(int type, int dev)

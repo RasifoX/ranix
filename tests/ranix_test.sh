@@ -1198,6 +1198,8 @@ check "c-termios2"         "OK"                 "$(timeout 10 /bin/test_termios2
 # /sys/bus/pci/devices/<addr>/: class, config, resource, modalias, uevent, boot_vga
 # as Linux (Xorg's vesa probe crashed through libpciaccess without them)
 check "c-pcisysfs"         "OK"                 "$(timeout 10 /bin/test_pcisysfs 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+# a sysfs file without a write bit does not open for writing, root included
+check "c-sysfsopen"        "OK"                 "$(timeout 10 /bin/test_sysfsopen 2>&1 | last)"
 # the sysfs device tree: PCI functions nested in /sys/devices/pci0000:BB, card0 under its
 # function, /sys/class/drm/card0 and /sys/dev/char/226:0 links into it (udev parent walk)
 check "c-sysfstree"        "OK"                 "$(timeout 30 /bin/test_sysfstree 2>&1 | last)"
