@@ -137,7 +137,7 @@ void exc_dispatch(arch_context_t *ctx)
 		case 3:  sig = SIGTRAP; code = 1 /* TRAP_BRKPT */;  addr = ctx->rip; break;
 		case 6:  sig = SIGILL;  code = 2 /* ILL_ILLOPN */;  addr = ctx->rip; break;
 		case 14: addr = read_cr2();
-		         code = (ctx->error_code & 1) ? 2 /* SEGV_ACCERR */ : 1 /* SEGV_MAPERR */;
+		         code = vm_segv_code(p->vm, addr, (ctx->error_code & 1) != 0);
 		         if (fault_bus) { sig = SIGBUS; code = 2 /* BUS_ADRERR */; }   /* past a file's end */
 		         break;
 		case 16: case 19:

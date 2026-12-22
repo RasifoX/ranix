@@ -224,5 +224,8 @@ enum {
 	VM_FAULT_SIGBUS = -3,   /* past the end of the file behind a mapping */
 	FAULT_MEMCG     = -4,   /* the cgroup's memory.max refused: reclaim the cgroup, try again (vm.c) */
 };
+#define SEGV_MAPERR 1   /* si_code of a SIGSEGV */
+#define SEGV_ACCERR 2
+int vm_segv_code(vm_space_t *vs, uint64_t addr, int present);
 
 #endif

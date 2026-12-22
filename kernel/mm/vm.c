@@ -307,6 +307,20 @@ static vma_t *file_vma_at(vm_space_t *vs, uint64_t vaddr)
 	return v && v->file ? v : NULL;
 }
 
+/* si_code of an access refused at addr: SEGV_ACCERR where something is mapped,
+ * only not for this access (present: the page is there), SEGV_MAPERR where
+ * nothing is. A kernel address is never "mapped": that is not a program's to
+ * learn. */
+int vm_segv_code(vm_space_t *vs, uint64_t addr, int present)
+{
+	if (addr >= ARCH_USER_VA_END) return SEGV_MAPERR;
+	if (present) return SEGV_ACCERR;
+	uint64_t f = spin_lock_irq(&vs->fault_lock);
+	int mapped = vma_find_locked(vs, addr) != NULL;
+	spin_unlock_irq(&vs->fault_lock, f);
+	return mapped ? SEGV_ACCERR : SEGV_MAPERR;
+}
+
 /* A fresh page holding the file's bytes at off (zeros past its end): a private
  * mapping's own page of a file read through read(). 0 with no memory. */
 /* 0 with *ioerr set: the file's read failed, and the page must not go in as
