@@ -49,7 +49,8 @@ static int sock_at_eof(const socket_t *s)
 }
 
 /* What a read at the end of the stream returns: an aborted connection says so,
- * once; a plain EOF is 0. */
+ * once; a plain EOF is 0. After the peer's FIN it is 0 for good: all it sent was
+ * read, and an error since then is about our own sending (SO_ERROR has it). */
 static long sock_eof_rc(socket_t *s)
 {
     /* a unix stream or seqpacket socket that was never connected (no peer ever)
@@ -58,7 +59,7 @@ static long sock_eof_rc(socket_t *s)
      * splice07). */
     if (s->domain == AF_UNIX && !s->unix_peer && !s->unix_rd_eof)
         return s->unix_seqpacket ? -ENOTCONN : s->type == SOCK_STREAM ? -EINVAL : 0;
-    if (s->domain == AF_UNIX || !s->so_error) return 0;
+    if (s->domain == AF_UNIX || s->rcv_end || !s->so_error) return 0;
     long e = s->so_error;
     s->so_error = 0;
     return -e;

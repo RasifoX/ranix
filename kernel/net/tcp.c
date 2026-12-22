@@ -1173,11 +1173,26 @@ static void tcp_established_in(socket_t *s, skb_t *skb, tcp_hdr_t *th, uint32_t 
      * follows; the peer sends it again */
     if ((flags & TCP_FIN) && seq + dlen == s->rcv_nxt) {
         s->rcv_nxt++;
+        s->rcv_end = 1;
         tcp_tx_seg(s, TCP_ACK, s->snd_nxt, s->rcv_nxt, NULL, 0);
         if (s->tcp_state == TCP_ESTABLISHED)      s->tcp_state = TCP_CLOSE_WAIT;
         else if (s->tcp_state == TCP_FIN_WAIT1)   s->tcp_state = TCP_CLOSING;
         else                                      tcp_enter_time_wait(s);
         tcp_wake_recv(s);   /* a blocked recv sees EOF and returns 0 */
+    }
+}
+
+/* What the program hears of a reset, by where its connection was. In TIME_WAIT that
+ * is nothing: both ends are done, and the peer resets the ACK that a late copy of
+ * its data drew from us. */
+static int tcp_reset_errno(int state)
+{
+    switch (state) {
+    case TCP_SYN_SENT:
+    case TCP_SYN_RECV:   return 111;   /* ECONNREFUSED */
+    case TCP_CLOSE_WAIT: return 32;    /* EPIPE: only our sending was cut */
+    case TCP_TIME_WAIT:  return 0;
+    default:             return 104;   /* ECONNRESET */
     }
 }
 
@@ -1235,8 +1250,7 @@ find:;
             else if (seq_lt(s->rcv_nxt, seq) && seq_lt(seq, s->rcv_nxt + wnd))
                 tcp_tx_seg(s, TCP_ACK, s->snd_nxt, s->rcv_nxt, NULL, 0);   /* challenge */
         }
-        if (reset)
-            tcp_closed(s, st == TCP_SYN_SENT || st == TCP_SYN_RECV ? 111 /* ECONNREFUSED */ : 104 /* ECONNRESET */);
+        if (reset) tcp_closed(s, tcp_reset_errno(st));
         spin_unlock_irq(&tcp_lock, tl);
         sock_put(s);
         skb_free(skb); return;
@@ -1369,6 +1383,7 @@ int tcp_connect(socket_t *s)
     s->rcv_nxt   = 0;
     s->snd_wnd   = 1024;
     s->rtx_next  = s->snd_una;
+    s->rcv_end   = 0;
     s->so_error  = 0;                /* of an earlier attempt; this one's may be here before the SYN's sender is back */
     s->connect_inprog = 1;
     s->tcp_state = TCP_SYN_SENT;
@@ -1606,6 +1621,7 @@ int tcp_disconnect(socket_t *s)
     s->remote_ip = 0;
     memset(&s->remote_ip6, 0, sizeof(s->remote_ip6));
     s->remote_port = 0;
+    s->rcv_end = 0;
     s->so_error = 0;
     s->connect_inprog = 0;
     if (!s->port_locked) {

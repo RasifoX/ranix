@@ -235,6 +235,7 @@ typedef struct socket {
     uint32_t  mc6_n, mc6_cap;
     uint8_t   unix_seqpacket;   /* AF_UNIX SOCK_SEQPACKET (kept as SOCK_DGRAM): EOF when the peer goes */
     uint8_t   rd_shut;          /* TCP shutdown(SHUT_RD): reads end, poll says POLLRDHUP */
+    uint8_t   rcv_end;          /* TCP: the peer's FIN was taken: reads end with 0, whatever becomes of the connection */
     uint8_t   so_no_check;      /* SO_NO_CHECK (UDP sends no checksum here either way) */
     uint16_t  pk_proto;         /* AF_PACKET: ethertype taken, network order (0: none, 0x0300: all) */
     int32_t   pk_ifindex;       /* AF_PACKET: bound interface, 0 = any */
