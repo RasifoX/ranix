@@ -1666,17 +1666,16 @@ static long sys_sysinfo(void *info)
  * USER_STACK_/USER_MMAP_ macros, all in scope via the textual include.
  * ───────────────────────────────────────────────────────────────────────── */
 static long sys_execve(const char *path, char * const argv[], char * const envp[]);
-static long do_execve(char *kpath, char * const argv[], char * const envp[]);
-static long do_execve_src(char *kpath, char * const argv[], char * const envp[], vfs_file_t *src, int src_fd);
-static int exec_src_fd(process_t *p, vfs_file_t *src);
 
-/* Linux deny_write_access: a file someone has open for writing does not run
- * (ETXTBSY, LTP execve04). Ranix read such an image in at once instead. */
-static int exec_text_busy(int fd)
-{
-	FDGET(xf, fd);
-	return xf.file && xf.file->inode && __atomic_load_n(&xf.file->inode->write_refs, __ATOMIC_ACQUIRE) != 0;
-}
+/* What execve was asked to run: a path, or with src the file src has open, which the
+ * path only names. src_fd: the name is /dev/fd/src_fd (else -1). nofollow: a link at
+ * the path's end is refused (ELOOP). */
+typedef struct {
+	vfs_file_t *src;
+	int         src_fd;
+	int         nofollow;
+} exec_what_t;
+static long do_execve(char *kpath, char * const argv[], char * const envp[], exec_what_t what);
 
 /* ── pidfd (glibc 2.36+) ─────────────────────────────────────────────────────
  * A file descriptor referring to a process: the pid lives in the inode and
@@ -2151,40 +2150,21 @@ static long sys_execveat(int dirfd, const char *path, char * const argv[],
 	if ((flags & AT_EMPTY_PATH) && !first) {
 		vfs_file_t *f = fget_raw(task_current()->fds, dirfd);
 		if (!f) { kfree(kp); return -EBADF; }
-		if (exec_path_is_file(f)) {   /* its path still names it: as before */
-			memcpy(kp, f->path, strlen(f->path) + 1);
-			fput(f);
-			return do_execve(kp, argv, envp);
-		}
-		/* a memfd, a removed or replaced file: the image is the file itself,
-		 * named /dev/fd/N as Linux names it (fexecve, runc's memfd copy) */
-		exec_fd_name(kp, dirfd);
-		long r = do_execve_src(kp, argv, envp, f, dirfd);
+		/* the image is the file itself. Its name is its path while that leads to
+		 * it; a memfd, a removed or replaced file is named /dev/fd/N, as Linux
+		 * names it (fexecve, runc's memfd copy) */
+		int named = exec_path_is_file(f);
+		if (named) memcpy(kp, f->path, strlen(f->path) + 1);
+		else exec_fd_name(kp, dirfd);
+		long r = do_execve(kp, argv, envp, (exec_what_t){ .src = f, .src_fd = named ? -1 : dirfd });
 		fput(f);
 		return r;
 	}
 	if (!path) { kfree(kp); return -EFAULT; }
 	int r = resolve_path(kp, dirfd, path);
 	if (r) { kfree(kp); return r; }
-	if (flags & AT_SYMLINK_NOFOLLOW) {
-		/* Linux do_open_execat: no LOOKUP_FOLLOW, so a final symlink is ELOOP */
-		vfs_stat_t ls;
-		if (vfs_lstat(kp, &ls) == 0 && S_ISLNK(ls.mode)) { kfree(kp); return -ELOOP; }
-	}
-	return do_execve(kp, argv, envp);
-}
-
-/* x-permission against the caller's effective ids (execve EACCES check). */
-static int exec_permitted(const vfs_stat_t *st, process_t *p)
-{
-	if (!S_ISREG(st->mode)) return 0;
-	mode_t m = st->mode;
-	/* CAP_DAC_OVERRIDE: any x bit suffices (Linux generic_permission); a root
-	 * that dropped it goes by the bits like anyone */
-	if (capable_task(p, CAP_DAC_OVERRIDE)) return (m & 0111) != 0;
-	if (st->uid == p->euid) return (m & 0100) != 0;
-	if (st->gid == p->egid) return (m & 0010) != 0;
-	return (m & 0001) != 0;
+	/* Linux do_open_execat: no LOOKUP_FOLLOW, so a final symlink is ELOOP */
+	return do_execve(kp, argv, envp, (exec_what_t){ .src_fd = -1, .nofollow = (flags & AT_SYMLINK_NOFOLLOW) != 0 });
 }
 
 #define SHEBANG_MAX_DEPTH 4
@@ -2199,7 +2179,7 @@ static long sys_execve(const char *path, char * const argv[], char * const envp[
 	/* "prog/": nothing, no directory, or one, which does not run */
 	if (n > 1 && kp[n - 1] == '/' && !(r = resolve_path(kp, AT_FDCWD, path))) r = -EACCES;
 	if (r) { kfree(kp); return r; }
-	return do_execve(kp, argv, envp);
+	return do_execve(kp, argv, envp, (exec_what_t){ .src_fd = -1 });
 }
 
 /* One user string into the staging area at *koff. -EFAULT on a bad pointer,
@@ -2230,10 +2210,10 @@ static long exec_count_uvec(char * const *uv, int max)
 }
 
 /* ── execve, in steps ────────────────────────────────────────────────────────
- * do_execve runs these in order: make the path absolute, follow #! lines, copy
- * argv/envp into the kernel, work out the new image's ids, load the ELF (and
- * its ld.so), map the stack, then past the point of no return switch to the
- * new address space and build the initial stack there. */
+ * do_execve runs these in order: make the path absolute, open the image and
+ * follow #! lines, copy argv/envp into the kernel, load the ELF (and its ld.so),
+ * work out the new image's ids, map the stack, then past the point of no return
+ * switch to the new address space and build the initial stack there. */
 
 /* Staged argv/envp: the strings live in a heap budget (ARG_STR_MAX); the
  * pointer arrays are heap-sized to the actual count. Over-budget strings or
@@ -2278,13 +2258,13 @@ static int exec_make_absolute(process_t *p, char *kpath)
 	return 0;
 }
 
-/* Resolve #! interpreters and enforce execute permission. Each script level
- * prepends [interp, optarg?, scriptpath] to pre[] and the original argv[0] is
- * dropped. The shebang line is truncated at 127 bytes; nested up to
- * SHEBANG_MAX_DEPTH levels. pre[] entries are kmalloc'd kernel strings. On
- * success *kpathp is the image to load; on failure everything is freed. */
+/* Open the image, #! interpreters resolved. Each script level prepends
+ * [interp, optarg?, scriptpath] to pre[] and the original argv[0] is dropped. The
+ * shebang line is truncated at 127 bytes; nested up to SHEBANG_MAX_DEPTH levels.
+ * pre[] entries are kmalloc'd kernel strings. On success *kpathp is the path of
+ * the image to load and *img its file, held; on failure everything is freed. */
 static long exec_resolve_shebang(process_t *p, char **kpathp, char **pre, int *pre_n,
-                                 vfs_file_t **srcp, int src_fd)
+                                 exec_what_t what, vfs_file_t **img)
 {
 	char *kpath = *kpathp;
 	int shebang_n = 0;
@@ -2292,20 +2272,17 @@ static long exec_resolve_shebang(process_t *p, char **kpathp, char **pre, int *p
 		for (int _k = 0; _k < shebang_n; _k++) kfree(pre[_k]); \
 		kfree(kpath); return (code); } while (0)
 	for (int depth = 0; ; depth++) {
-		vfs_stat_t st = {0};
-		vfs_file_t *src = depth == 0 ? *srcp : NULL;   /* the image as an open file, not a path */
-		if (src ? vfs_inode_getattr(src->inode, &st) != 0 : vfs_stat(kpath, &st) != 0) SHEBANG_FAIL(-2);
-		if (!exec_permitted(&st, p)) SHEBANG_FAIL(-13);   /* EACCES */
+		vfs_file_t *f;
+		long r = vfs_open_exec(kpath, what.src, what.nofollow, &f);
+		if (r) SHEBANG_FAIL(r);
 		char hdr[SHEBANG_LINE_MAX + 1];
-		int fd = src ? exec_src_fd(p, src) : vfs_open_exec(kpath);   /* the kernel's read, as open_exec: execute-only runs */
-		if (fd < 0) SHEBANG_FAIL(fd < -1 ? fd : -2);
-		long got = vfs_kread_fd(fd, hdr, sizeof(hdr) - 1);
-		vfs_close(fd);
-		if (got < 2 || hdr[0] != '#' || hdr[1] != '!') break;   /* not a script */
+		long got = vfs_file_kread(f, hdr, sizeof(hdr) - 1);
+		if (got < 2 || hdr[0] != '#' || hdr[1] != '!') { *img = f; break; }   /* not a script */
+		fput(f);
 		/* a script run from a file: the interpreter reads it as /dev/fd/N, which
 		 * a close-on-exec descriptor does not outlive (Linux: ENOENT) */
-		if (src && fd_is_cloexec(p->fds, src_fd)) SHEBANG_FAIL(-2);
-		if (src) *srcp = NULL;   /* from here on the interpreter is a path */
+		if (what.src_fd >= 0 && fd_is_cloexec(p->fds, what.src_fd)) SHEBANG_FAIL(-2);
+		what = (exec_what_t){ .src_fd = -1 };   /* from here on the interpreter is a path */
 		if (depth + 1 >= SHEBANG_MAX_DEPTH) SHEBANG_FAIL(-40);   /* ELOOP */
 
 		int hn = (int)got;
@@ -2485,12 +2462,10 @@ static int exec_scrub_env(char **kenvp, int envc)
 /* /proc/<pid>/exe names the file itself, symlinks followed (Linux d_path):
  * a program run as /proc/self/exe, as Chromium starts its helpers, must
  * still find its $ORIGIN libraries next to the real binary. */
-static void exec_real_path(int fd, char exe_real[PROC_NAME_MAX])
+static void exec_real_path(const vfs_file_t *ef, char exe_real[PROC_NAME_MAX])
 {
 	exe_real[0] = '\0';
-	FDGET_RAW(ref, fd);
-	const vfs_file_t *ef = ref.file;
-	const char *rp = ef ? (ef->lpath ? ef->lpath : ef->path) : NULL;
+	const char *rp = ef->lpath ? ef->lpath : ef->path;
 	size_t rl = rp ? strlen(rp) : 0;
 	if (rp && rp[0] == '/' && rl < PROC_NAME_MAX)
 		memcpy(exe_real, rp, rl + 1);
@@ -2530,24 +2505,20 @@ static long exec_load_interp(process_t *p, vm_space_t *new_vm, const elf_info_t 
 		if (!iabs) return cl + (size_t)slash + rl + 1 > PATH_MAX ? -36 : -12;
 		ipath = iabs;
 	}
+	/* why it cannot be opened is why the program does not run, as Linux's open_exec
+	 * of it: ENOENT for a missing one (a glibc program on a system without glibc),
+	 * EACCES for a 0644 one or Landlock without EXECUTE on it. An empty one has no
+	 * header to read, EIO (Linux 5.15 measured). */
+	vfs_file_t *f;
+	long r = vfs_open_exec(ipath, NULL, 0, &f);
+	kfree(iabs);
+	if (r) return r;
 	vfs_stat_t ist = {0};
-	/* a missing interpreter is ENOENT, as Linux's open_exec of it (a glibc
-	 * program on a system without glibc); an empty one has no header to read,
-	 * EIO (Linux 5.15 measured). The bare -1 used for both read as -EPERM:
-	 * "Operation not permitted". */
-	int ifd = vfs_stat(ipath, &ist) != 0 ? -ENOENT
-	        : ist.size == 0              ? -EIO
-	        : vfs_open_exec(ipath);   /* PT_INTERP: open_exec too */
-	if (iabs) kfree(iabs);
-	/* a refused interpreter is the refusal (Landlock without EXECUTE on the
-	 * loader, a 0644 loader), as Linux's open_exec of it: EACCES, not ENOEXEC */
-	if (ifd == -EACCES || ifd == -EPERM || ifd == -ENOENT || ifd == -EIO) return ifd;
-	if (ifd < 0) return -ENOEXEC;
-
 	elf_info_t ii = {0};
-	int irc = elf_load_fd(new_vm, ifd, (size_t)ist.size, en->mmap_base, &ii);
-	vfs_close(ifd);
-	if (irc != 0) return irc == -ENOMEM || irc == -EPERM ? irc : -ENOEXEC;
+	r = vfs_inode_getattr(f->inode, &ist) != 0 || ist.size == 0 ? -EIO
+	  : elf_load_file(new_vm, f, (size_t)ist.size, en->mmap_base, &ii);
+	fput(f);
+	if (r) return r == -ENOMEM || r == -EPERM || r == -EIO ? r : -ENOEXEC;
 
 	en->jump_entry = ii.entry;
 	en->at_base    = en->mmap_base;
@@ -2918,23 +2889,6 @@ static uint8_t *exec_stack_buf(int top, uint8_t **kwin)
 	return b;
 }
 
-/* kpath: a kmalloc'd PATH_MAX kernel buffer, consumed. argv and envp are user. */
-static long do_execve(char *kpath, char * const argv[], char * const envp[])
-{
-	return do_execve_src(kpath, argv, envp, NULL, -1);
-}
-
-/* An open file as the image (src, at the caller's src_fd): a new read of it
- * for execute, in a descriptor of this process for the loader. */
-static int exec_src_fd(process_t *p, vfs_file_t *src)
-{
-	vfs_file_t *f = vfs_file_reopen(src, O_RDONLY | O_KEXEC);
-	if (!f) return -EACCES;
-	int fd = fd_alloc(p->fds, f);
-	fput(f);   /* the table holds it now */
-	return fd;
-}
-
 /* Linux de_thread: the new image runs alone. Every other thread of the group
  * is killed and gone (its syscall over, its references dropped) before the
  * image gets its ids; one left behind would share the thread group, and with it
@@ -2948,17 +2902,17 @@ static long exec_end_threads(process_t *p)
 }
 
 static long exec_image(process_t *p, char *kpath, const char *execfn, char * const argv[],
-                       char * const envp[], vfs_file_t *src, int src_fd);
+                       char * const envp[], exec_what_t what);
 
-/* kpath is the image's path, or with src the file itself (kpath its /dev/fd
- * name, for the names it gets). execfn is what was asked to run, for comm and
+/* kpath is the image's path, or the name of what.src: a kmalloc'd PATH_MAX kernel
+ * buffer, consumed. argv and envp are user. execfn is what was asked to run, for comm and
  * AT_EXECFN: a script, where exec_image's kpath becomes its interpreter
  * (Linux's bprm->filename beside bprm->interp). The task's cred_guard is held from deciding
  * the new ids until they and the address space are in place, as Linux holds
  * cred_guard_mutex: a ptrace attach waits for it, so a tracer either came
  * first (and the exec raises no ids) or attaches to the new image with its
  * new ids. */
-static long do_execve_src(char *kpath, char * const argv[], char * const envp[], vfs_file_t *src, int src_fd)
+static long do_execve(char *kpath, char * const argv[], char * const envp[], exec_what_t what)
 {
 	process_t *p = task_current();
 	if (exec_make_absolute(p, kpath)) { kfree(kpath); return -ENAMETOOLONG; }
@@ -2970,35 +2924,51 @@ static long do_execve_src(char *kpath, char * const argv[], char * const envp[],
 	/* a set*uid left its user past RLIMIT_NPROC: EAGAIN while it still is */
 	long r = -EAGAIN;
 	if (cred_nproc_exec_refused(p)) kfree(kpath);
-	else r = exec_image(p, kpath, execfn, argv, envp, src, src_fd);
+	else r = exec_image(p, kpath, execfn, argv, envp, what);
 	mutex_unlock(&p->cred_guard);
 	kfree(execfn);
 	return r;
 }
 
 static long exec_image(process_t *p, char *kpath, const char *execfn, char * const argv[],
-                       char * const envp[], vfs_file_t *src, int src_fd)
+                       char * const envp[], exec_what_t what)
 {
 	char *shebang_pre[SHEBANG_MAX_DEPTH * 3];
 	int   shebang_n = 0;
-	long r = exec_resolve_shebang(p, &kpath, shebang_pre, &shebang_n, &src, src_fd);
+	vfs_file_t *img;   /* the program: every byte and every id comes from this file */
+	long r = exec_resolve_shebang(p, &kpath, shebang_pre, &shebang_n, what, &img);
 	if (r) return r;
 
 	exec_args_t a;
 	r = exec_stage_args(&a, shebang_pre, shebang_n, argv, envp);
-	if (r) { kfree(kpath); return r; }
+	if (r) { fput(img); kfree(kpath); return r; }
 
 	/* free the heap staging that is no longer needed once a pre-switch step fails
 	 * (the args survive until the user stack is built; kpath until the exe path
 	 * is recorded). */
 #define EXEC_STAGE_FREE() do { kfree(kpath); exec_args_free(&a); } while (0)
 
-	/* read file from VFS */
+	char exe_real[PROC_NAME_MAX];
+	exec_real_path(img, exe_real);
+	const unsigned long mnt_flags = img->mnt_flags;
+
+	/* build new address space; an empty file is no program (ENOEXEC) */
 	vfs_stat_t st = {0};
-	if (src ? vfs_inode_getattr(src->inode, &st) != 0 : vfs_stat(kpath, &st) != 0) { EXEC_STAGE_FREE(); return -ENOENT; }
-	unsigned long mnt_flags = src ? src->mnt_flags : vfs_path_mnt_flags(kpath);   /* noexec first, as do_open_execat (LTP mount03) */
-	if (mnt_flags & MS_NOEXEC) { EXEC_STAGE_FREE(); return -EACCES; } /* EACCES */
-	if (st.size == 0)              { EXEC_STAGE_FREE(); return -ENOEXEC; } /* ENOEXEC */
+	elf_info_t ei = {0};
+	vm_space_t *new_vm = vm_create();
+	int load_rc = !new_vm ? -ENOMEM
+	            : vfs_inode_getattr(img->inode, &st) != 0 ? -ENOENT
+	            : !st.size ? -ENOEXEC : elf_load_file(new_vm, img, (size_t)st.size, 0, &ei);
+	/* the ids once its bytes are in: a write takes the setuid bits away before it
+	 * changes any, so what was read is what had them */
+	if (!load_rc && vfs_inode_getattr(img->inode, &st) != 0) load_rc = -ENOENT;
+	if (new_vm) new_vm->exe_file = img;   /* /proc/PID/exe leads to it as long as the space lives */
+	else fput(img);
+	if (load_rc != 0) {
+		if (new_vm) vm_destroy(new_vm);
+		EXEC_STAGE_FREE();
+		return load_rc == -ENOMEM || load_rc == -EPERM || load_rc == -ENOENT ? load_rc : -ENOEXEC;
+	}
 
 	/* AT_SECURE/env-scrub kick in only on an id change */
 	uid_t new_euid;
@@ -3006,26 +2976,6 @@ static long exec_image(process_t *p, char *kpath, const char *execfn, char * con
 	exec_new_creds(p, &st, mnt_flags, &new_euid, &new_egid);
 	int secure_exec = (new_euid != p->euid) || (new_egid != p->egid);
 	if (secure_exec) a.envc = exec_scrub_env(a.kenvp, a.envc);
-
-	int fd = src ? exec_src_fd(p, src) : vfs_open_exec(kpath);   /* an execute-only file runs (LTP prctl06) */
-	if (fd < 0) { EXEC_STAGE_FREE(); return fd < -1 ? fd : -ENOENT; }
-	if (exec_text_busy(fd)) { vfs_close(fd); EXEC_STAGE_FREE(); return -ETXTBSY; }
-	char exe_real[PROC_NAME_MAX];
-	exec_real_path(fd, exe_real);
-
-	/* build new address space */
-	vm_space_t *new_vm = vm_create();
-	if (!new_vm) { vfs_close(fd); EXEC_STAGE_FREE(); return -ENOMEM; }
-
-	elf_info_t ei = {0};
-	int load_rc = elf_load_fd(new_vm, fd, (size_t)st.size, 0, &ei);
-	new_vm->exe_file = fget_raw(p->fds, fd);
-	vfs_close(fd);
-	if (load_rc != 0) {
-		vm_destroy(new_vm);
-		EXEC_STAGE_FREE();
-		return load_rc == -ENOMEM || load_rc == -EPERM ? load_rc : -ENOEXEC;
-	}
 
 	/* entry point and aux values; overridden for dynamic executables */
 	exec_entry_t en = { .jump_entry = ei.entry };

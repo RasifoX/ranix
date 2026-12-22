@@ -21,7 +21,7 @@
  * this keeps a large executable out of one contiguous kernel allocation. */
 typedef struct {
 	const uint8_t *mem;
-	int            fd;
+	vfs_file_t    *file;
 	size_t         len;
 } elf_src_t;
 
@@ -29,10 +29,10 @@ static int src_read(const elf_src_t *s, uint64_t off, void *dst, size_t n)
 {
 	if (off > s->len || n > s->len - off) return -1;
 	if (s->mem) { memcpy(dst, s->mem + off, n); return 0; }
-	if (vfs_seek(s->fd, (off_t)off, 0) != (off_t)off) return -1;
+	if (vfs_file_seek(s->file, (off_t)off, 0) != (off_t)off) return -1;
 	uint8_t *d = dst;
 	while (n) {
-		ssize_t r = vfs_kread_fd(s->fd, d, n);
+		ssize_t r = vfs_file_kread(s->file, d, n);
 		if (r <= 0) return -1;
 		d += r; n -= (size_t)r;
 	}
@@ -280,17 +280,13 @@ static void elf_register_segments(vm_space_t *vm, const elf64_hdr_t *hdr,
 	}
 }
 
-/* The file behind src when its image may be read lazily, held; else NULL */
+/* The file behind src when its image may be read lazily, else NULL */
 static vfs_file_t *elf_lazy_file(const elf_src_t *src)
 {
-	if (src->mem) return NULL;
-	vfs_file_t *f = fget(task_current()->fds, src->fd);
-	if (!f) return NULL;
-	if (!f->inode || !S_ISREG(f->inode->mode) || !f->inode->fops || !f->inode->fops->read ||
-	    !vfs_deny_write(f)) {
-		fput(f);
+	vfs_file_t *f = src->file;
+	if (!f || !f->inode || !S_ISREG(f->inode->mode) || !f->inode->fops || !f->inode->fops->read ||
+	    !vfs_deny_write(f))
 		return NULL;
-	}
 	return f;
 }
 
@@ -309,7 +305,6 @@ static int elf_load_src(vm_space_t *vm, const elf_src_t *src,
 	elf64_phdr_t *phdrs = kmalloc(ph_bytes + (size_t)hdr->phnum * 2 * sizeof(uint64_t));
 	if (!phdrs) return -ENOMEM;
 	uint64_t *lazy = (uint64_t *)(phdrs + hdr->phnum);
-	vfs_file_t *lf = NULL;
 	if (elf_read_phdrs(src, hdr, phdrs) != 0) goto fail;
 
 	if (elf_read_interp(src, hdr, phdrs, out) != 0) goto fail;
@@ -350,8 +345,7 @@ static int elf_load_src(vm_space_t *vm, const elf_src_t *src,
 		if (cur && cur->mdwe && (ph->flags & ELF_PF_W) && (ph->flags & ELF_PF_X)) { err = -EACCES; goto fail; }
 		if (cur && ph->memsz && vb < MMAP_MIN_ADDR && !capable_task(cur, CAP_SYS_RAWIO)) { err = -EPERM; goto fail; }
 	}
-	lf = elf_lazy_file(src);
-	if (elf_lazy_spans(vm, lf, hdr, phdrs, load_bias, lazy) != 0) goto fail;
+	if (elf_lazy_spans(vm, elf_lazy_file(src), hdr, phdrs, load_bias, lazy) != 0) goto fail;
 	for (uint16_t i = 0; i < hdr->phnum; i++) {
 		const elf64_phdr_t *ph = &phdrs[i];
 		if (ph->type != PT_LOAD || ph->memsz == 0) continue;
@@ -396,12 +390,10 @@ static int elf_load_src(vm_space_t *vm, const elf_src_t *src,
 	out->phdr_va   = phdr_va;
 	out->phnum     = hdr->phnum;
 	out->phentsize = hdr->phentsize ? hdr->phentsize : (hdr->class == ELF_CLASS64 ? sizeof(elf64_phdr_t) : sizeof(elf32_phdr_t));
-	fput(lf);   /* its VMAs hold it now */
 	kfree(phdrs);
 	return 0;
 
 fail:
-	fput(lf);
 	kfree(phdrs);
 	return err;
 }
@@ -409,13 +401,13 @@ fail:
 int elf_load(vm_space_t *vm, const void *data, size_t len,
              uint64_t load_bias_hint, elf_info_t *out)
 {
-	elf_src_t src = { .mem = data, .fd = -1, .len = len };
+	elf_src_t src = { .mem = data, .len = len };
 	return elf_load_src(vm, &src, load_bias_hint, out);
 }
 
-int elf_load_fd(vm_space_t *vm, int fd, size_t len,
-                uint64_t load_bias_hint, elf_info_t *out)
+int elf_load_file(vm_space_t *vm, vfs_file_t *f, size_t len,
+                  uint64_t load_bias_hint, elf_info_t *out)
 {
-	elf_src_t src = { .mem = NULL, .fd = fd, .len = len };
+	elf_src_t src = { .file = f, .len = len };
 	return elf_load_src(vm, &src, load_bias_hint, out);
 }

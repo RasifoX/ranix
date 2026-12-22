@@ -1128,6 +1128,7 @@ check "c-usernsidmap" "OK" "$(timeout 60 /bin/test_usernsidmap 2>&1 | grep -E '^
 check "c-usernsids" "OK" "$(timeout 60 /bin/test_usernsids 2>&1 | last)"
 check "c-setuidnproc" "OK" "$(timeout 60 /bin/test_setuidnproc 2>&1 | last)"
 check "c-usernsuts" "OK" "$(timeout 60 /bin/test_usernsuts 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+check "c-exechold" "OK" "$(timeout 60 /bin/test_exechold 2>&1 | last)"
 check "c-execthreads" "OK" "$(timeout 60 /bin/test_execthreads 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-rotrunc" "OK" "$(timeout 60 /bin/test_rotrunc 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-xattrperm" "OK" "$(timeout 60 /bin/test_xattrperm 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"

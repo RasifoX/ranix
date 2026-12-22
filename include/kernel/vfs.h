@@ -776,8 +776,8 @@ int        vfs_ll_check_file(vfs_file_t *f, uint64_t want);   /* Landlock on an 
 int        vfs_ll_check_dentry(vfs_dentry_t *d, uint64_t want);
 int        vfs_mkreg(const char *path, mode_t mode);   /* mknod(S_IFREG): made, not opened */        /* both, as a task ends */   /* syscall/task exit: the walks' unopened volatile inodes go */
 int        vfs_may_write(vfs_inode_t *in);   /* 0, or -13: DAC for the current task */
-int        vfs_may_open(vfs_inode_t *in, int acc);
-int        vfs_open_exec(const char *path);   /* execve's read-only open of the image, needing execute permission */   /* 0, or -13: may the current task open in with O_ACCMODE acc */
+int        vfs_may_open(vfs_inode_t *in, int acc);   /* 0, or -13: may the current task open in with O_ACCMODE acc */
+int        vfs_open_exec(const char *path, vfs_file_t *src, int nofollow, vfs_file_t **fp);   /* execve's image, path's or src's file: held in *fp, in no descriptor table */
 void       vfs_remove_privs(vfs_inode_t *in);   /* a write by one without CAP_FSETID: S_ISUID/S_ISGID go, as Linux file_remove_privs */
 int        vfs_may_enter(vfs_inode_t *dir);  /* 0, or -13: search permission on dir */
 int        vfs_may_search(vfs_inode_t *dir); /* 1, or 0 and the syscall reports EACCES */

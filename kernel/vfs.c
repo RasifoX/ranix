@@ -5202,14 +5202,6 @@ int vfs_open(const char *path, int flags, mode_t mode)
 	return vfs_open_fds(p->fds, task_fsuid(p), task_fsgid(p), fs_umask_of((struct process *)p), path, flags, mode);
 }
 
-int vfs_open_exec(const char *path)
-{
-	process_t *p = task_current();
-	if (!p->fds) return -1;
-	return vfs_open_fds(p->fds, task_fsuid(p), task_fsgid(p), fs_umask_of((struct process *)p),
-	                    path, O_RDONLY | O_KEXEC, 0);
-}
-
 /* lexical canonicalization of an absolute path (collapse "//", ".", "..").
  * Stored in f->path so /proc/self/fd/N (realpath), fchdir and fexecve see a
  * clean path. Symlinks are already resolved component-by-component by
@@ -5238,18 +5230,25 @@ static void vfs_canon_path(const char *in, char *out, size_t outsz)
 	*o = '\0';
 }
 
+static int open_path_rp(vfs_file_t **fp, uid_t uid, gid_t gid, mode_t umask,
+                        const char *path, int flags, mode_t mode, char *rp);
+/* path opened: the file in *fp, held, or -errno */
 static int open_path(vfs_file_t **fp, uid_t uid, gid_t gid, mode_t umask,
-                     const char *path, int flags, mode_t mode, char *rp);
+                     const char *path, int flags, mode_t mode)
+{
+	/* where the walk really went, for f->path: see resolve_walk_rp */
+	char *rp = path[0] == '/' ? kmalloc_buf(PATH_MAX) : NULL;
+	int r = open_path_rp(fp, uid, gid, umask, path, flags, mode, rp);
+	kfree(rp);
+	return r;
+}
+
 int vfs_open_fds(fd_table_t *fds, uid_t uid, gid_t gid, mode_t umask,
                  const char *path, int flags, mode_t mode)
 {
 	if (!fds) return -1;
-
-	/* where the walk really went, for f->path: see resolve_walk_rp */
-	char *rp = path[0] == '/' ? kmalloc_buf(PATH_MAX) : NULL;
 	vfs_file_t *f;
-	int r = open_path(&f, uid, gid, umask, path, flags, mode, rp);
-	kfree(rp);
+	int r = open_path(&f, uid, gid, umask, path, flags, mode);
 	return r ? r : fd_install(fds, f, flags & O_CLOEXEC);
 }
 
@@ -5339,6 +5338,7 @@ static int open_refused(vfs_inode_t *inode, int flags, unsigned long mflags, int
 	if (!opath && (mflags & MS_NODEV) && (S_ISCHR(inode->mode) || S_ISBLK(inode->mode)))
 		return -EACCES;
 	if ((flags & O_DIRECTORY) && !S_ISDIR(inode->mode)) return -ENOTDIR;
+	if ((flags & O_KEXEC) && (!S_ISREG(inode->mode) || (mflags & MS_NOEXEC))) return -EACCES;
 	if (!opath && !inode->fops && !S_ISDIR(inode->mode)) return -ENXIO;
 	return 0;
 }
@@ -5566,9 +5566,8 @@ static int open_file(vfs_file_t **fp, vfs_dentry_t *d, vfs_inode_t *inode, int f
 	return 0;
 }
 
-/* path opened: the file in *fp, held, or -errno */
-static int open_path(vfs_file_t **fp, uid_t uid, gid_t gid, mode_t umask,
-                     const char *path, int flags, mode_t mode, char *rp)
+static int open_path_rp(vfs_file_t **fp, uid_t uid, gid_t gid, mode_t umask,
+                        const char *path, int flags, mode_t mode, char *rp)
 {
 	vfs_inode_t  *inode = NULL;
 	vfs_inode_t  *held = NULL;   /* create_open's hold on a file this call made */
@@ -5668,6 +5667,35 @@ make_file:;
 	                  path, rp, &ms, ll_notrunc, NULL);
 	create_unhold(held);   /* opened, the file holds it now; failed, it goes (orphaned: freed) */
 	return r;
+}
+
+/* execve's open of an image (a program, a script, an interpreter), as Linux's
+ * do_open_execat: path's file, or the one src has open. A regular file this task may
+ * execute, on a mount that lets it, that nobody has open for writing (ETXTBSY); while
+ * it is held nobody opens it for writing either, if every open of it is such a one.
+ * The caller holds it in no descriptor table, so whatever other threads do to names
+ * and descriptors, its ids, its headers and its pages come from one file. */
+int vfs_open_exec(const char *path, vfs_file_t *src, int nofollow, vfs_file_t **fp)
+{
+	process_t *p = task_current();
+	const int flags = O_RDONLY | O_KEXEC | (nofollow ? O_NOFOLLOW : 0);
+	vfs_file_t *f = NULL;
+	int r;
+	if (!src) {
+		r = open_path(&f, task_fsuid(p), task_fsgid(p), 0, path, flags, 0);
+	} else {
+		r = vfs_check_perm(src->inode, MAY_EXEC, task_fsuid(p), task_fsgid(p));
+		if (!r) r = open_refused(src->inode, flags, src->mnt_flags, 0);
+		if (!r && src->path[0] == '/') r = vfs_ll_check_file(src, LANDLOCK_ACCESS_FS_EXECUTE);
+		if (!r && !(f = vfs_file_reopen(src, flags))) r = -EACCES;
+	}
+	if (r) return r;
+	if (!vfs_deny_write(f) && __atomic_load_n(&f->inode->write_refs, __ATOMIC_ACQUIRE)) {
+		fput(f);
+		return -ETXTBSY;
+	}
+	*fp = f;
+	return 0;
 }
 
 /* ── File leases: fcntl F_SETLEASE ──
