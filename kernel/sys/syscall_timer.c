@@ -291,21 +291,23 @@ static void ptimer_missed(ptimer_t *t, uint64_t n)
 	t->overrun_acc = n > 0x7fffffff ? 0x7fffffff : (int)n;
 }
 
-/* Post the signal of t, a copy of a timer that fired. Without memory for it the timer
- * is looked at again soon: it would wait for a delivery that never comes. */
+/* Post the signal of t, a copy of a timer that fired. One that was not posted has no
+ * delivery for the timer to wait for. Without memory for it the timer is looked at
+ * again soon; ignored, it goes on, a tick from now at the soonest, as on Linux: one of
+ * a few ns would keep this thread running for nobody. */
 static void ptimer_post(const ptimer_t *t)
 {
 	process_t *p = proc_get(t->tid ? t->tid : t->tgid);
 	int r = p && p->tgid == t->tgid ? task_signal_timer(p, t->sig, t->node.id, t->gen, t->value, t->tid != 0) : 0;
 	proc_put(p);
-	if (r != -EAGAIN) return;
-	uint64_t now = ptimer_now();
+	if (r != -EAGAIN && r != 1) return;
+	uint64_t at = ptimer_now() + (r == 1 ? NS / TIMER_HZ : PTIMER_LOOK);
 	uint64_t f = spin_lock_irq(&ptimer_lock);
 	ptimer_t *o = ptimer_of(t->tgid, t->node.id);
 	if (o && o->gen == t->gen) {
 		o->posted = 0;
-		o->again = 1;
-		timeq_set(&ptimer_q, &o->look, now + PTIMER_LOOK);
+		o->again = r != 1;
+		if (o->again || (o->look.queued && o->look.at < at)) timeq_set(&ptimer_q, &o->look, at);
 	}
 	spin_unlock_irq(&ptimer_lock, f);
 }

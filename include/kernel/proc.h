@@ -219,6 +219,7 @@ typedef struct process {
 	/* ── signals ─────────────────────────────── */
 	uint64_t        sig_pending;
 	uint64_t        sig_mask;             /* per-thread blocked mask */
+	uint64_t        sig_waits;            /* what a sigtimedwait takes, blocked or not */
 	uint64_t        sig_saved_mask;       /* mask to return to, once sig_mask_saved */
 	int             sig_mask_saved;       /* sigsuspend/pselect: sig_mask is temporary until the
 	                                       * signal it let in is delivered or the syscall ends */

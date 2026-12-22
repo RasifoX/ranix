@@ -47,6 +47,7 @@
 #include <kernel/ksyms.h>
 #include <kernel/csprng.h>
 #include <kernel/ptrace.h>
+#include <asm/ptrace.h>
 #include <kernel/tty/tty_core.h>
 #include <kernel/errno.h>
 #include <kernel/landlock.h>

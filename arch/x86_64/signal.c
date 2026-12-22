@@ -36,7 +36,6 @@ static void sig_fill_ucontext(arch_context_t *tf, process_t *p, int sig, uint8_t
 	g[18] = (tf->cs & 0xffff) | tf->ss << 48;        /* csgsfs: cs, gs and fs (0, as Linux), ss */
 	if (p->fault_sig == sig) {
 		g[19] = p->fault_err;  g[20] = p->fault_trap;  g[22] = p->fault_addr;
-		p->fault_sig = 0;
 	}
 	g[21] = old_mask;
 	*(uint64_t *)(uc + 224) = uframe + 168;          /* fpregs */

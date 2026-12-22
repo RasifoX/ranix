@@ -1021,6 +1021,7 @@ check "devtmpfs-blkread" "EFI PART" "$(dd if=/dev/sda bs=1 skip=512 count=8 2>/d
 check "c-sdname"         "OK"       "$(timeout 10 /bin/test_sdname 2>&1 | last)"
 check "c-kmsgseq"        "OK"       "$(timeout 10 /bin/test_kmsgseq 2>&1 | last)"
 check "c-capbsetns"       "OK"       "$(timeout 10 /bin/test_capbsetns 2>&1 | last)"
+check "c-sigall"          "OK"       "$(timeout 60 /bin/test_sigall 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-ptracekill"      "OK"       "$(timeout 10 /bin/test_ptracekill 2>&1 | last)"
 check "c-ptraceexit"      "OK"       "$(timeout 20 /bin/test_ptraceexit 2>&1 | last)"
 check "c-ptraceopts"      "OK"       "$(timeout 20 /bin/test_ptraceopts 2>&1 | last)"

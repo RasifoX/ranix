@@ -570,7 +570,7 @@ static int fill_proc_status(char *buf, size_t sz, int pid)
 		else if (h)            sigcgt |= SIG_BIT(_i + 1);
 	}
 	pb_str(&b, "SigPnd:\t"); pb_hex16(&b, p->sig_pending); pb_char(&b, '\n');
-	pb_str(&b, "SigBlk:\t"); pb_hex16(&b, p->sig_mask);    pb_char(&b, '\n');
+	pb_str(&b, "SigBlk:\t"); pb_hex16(&b, p->sig_mask & ~p->sig_waits);    pb_char(&b, '\n');
 	pb_str(&b, "SigIgn:\t"); pb_hex16(&b, sigign);         pb_char(&b, '\n');
 	pb_str(&b, "SigCgt:\t"); pb_hex16(&b, sigcgt);         pb_char(&b, '\n');
 	pb_str(&b, "CapInh:\t"); pb_hex16(&b, p->cap_inheritable); pb_char(&b, '\n');

@@ -207,8 +207,8 @@ static long sys_tkill(pid_t tid, int sig)
 }
 
 /* sigwait, sigwaitinfo, sigtimedwait: take a signal out of the pending set instead
- * of delivering it. The set is unblocked while asleep so a poster wakes this task;
- * the loop dequeues before user mode is reached, so no handler runs. */
+ * of delivering it. A sender picks this thread for one of the set, blocked or not
+ * (sig_waits); the loop dequeues before user mode is reached, so no handler runs. */
 static long sys_rt_sigtimedwait(const uint64_t *uset, void *uinfo, const linux_timespec_t *uto, size_t sz)
 {
 	if (!sigset_size_ok(sz)) return -EINVAL;   /* 16 on mips: it waited for nothing */
@@ -226,12 +226,11 @@ static long sys_rt_sigtimedwait(const uint64_t *uset, void *uinfo, const linux_t
 		end = mono_ns() + span;
 	}
 	process_t *p = task_current();
-	uint64_t blocked = p->sig_mask;
 	long ret;
-	/* unblocked before the first look, as Linux's do_sigtimedwait sets
-	 * real_blocked before it dequeues: a signal sent from here on is one the
-	 * sleep below sees pending */
-	p->sig_mask = blocked & ~set;
+	/* before the first look: a signal sent from here on is one the sleep below
+	 * sees pending. The mask stays as it is, for a blocked signal is kept
+	 * whatever its action (sig_dropped_locked) */
+	p->sig_waits = set;
 	for (;;) {
 		sigqueue_t si;
 		int have = 0, sig = 0;
@@ -252,13 +251,13 @@ static long sys_rt_sigtimedwait(const uint64_t *uset, void *uinfo, const linux_t
 		/* the time is up: that is the answer, also with another signal pending.
 		 * A zero timeout does not wait, so nothing can interrupt it. */
 		if (late) { ret = -EAGAIN; break; }
-		/* one of set that came after the look is no interruption: unblocked, it
-		 * counted as one, and the call gave EINTR with its signal pending */
+		/* one of set that came after the look is no interruption: counted as
+		 * one, the call gave EINTR with its signal pending */
 		if (task_has_actionable_signal_but(set)) { ret = -EINTR; break; }
 		/* one of set posted between the look above and here is seen there */
 		task_sleep_unless_sigs_until_ns(set, uto ? end : 0);
 	}
-	p->sig_mask = blocked;
+	p->sig_waits = 0;
 	return ret;
 }
 

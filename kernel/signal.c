@@ -24,6 +24,7 @@
  * ───────────────────────────────────────────────────────────────────────── */
 
 static int sig_default_stop(int sig);
+static int sig_default_kill(int sig);
 
 /* Wake a target that may be blocked so a freshly-posted signal is delivered.
  * Caller holds sched_lock. */
@@ -143,6 +144,22 @@ static void sig_cont_stop_locked(process_t *t, int sig)
 	} else if (sig_default_stop(sig)) {
 		sig_cancel_locked(t, SIG_BIT(SIGCONT));
 	}
+}
+
+/* A signal t would do nothing with is not posted, as on Linux: 1, and a stop
+ * that SIGCONT ends has ended. Posted, it took t out of what it was doing, and
+ * enough of them left it no time. Blocked it is kept, for its action may change
+ * before it is let in, and a tracer is shown it. Caller holds sched_lock, under
+ * which an exiting task gives its sighand up. */
+static int sig_dropped_locked(process_t *t, int sig)
+{
+	if (!t->sighand || t->tracer || (t->sig_mask & SIG_BIT(sig))) return 0;
+	void (*handler)(int) = t->sighand->actions[sig - 1].sa_handler;
+	if (handler ? (uintptr_t)handler != 1 : sig_default_kill(sig) || sig_default_stop(sig)) return 0;
+	int stopped = t->job_stopped;
+	sig_cont_stop_locked(t, sig);
+	if (stopped) sig_wake_locked(t);
+	return 1;
 }
 
 /* Note the sender of a standard signal about to be posted to t. A signal that
@@ -292,10 +309,12 @@ void task_signal(process_t *p, int sig)
 {
 	if (!p || sig <= 0 || sig > NSIG || p->kthread) return;   /* see target_refuses_locked */
 	uint64_t f = spin_lock_irq(&sched_lock);
-	p->sig_pending |= SIG_BIT(sig);
-	if (sig == SIGKILL && !p->kill_posted_at) p->kill_posted_at = kernel_ticks ? kernel_ticks : 1;
-	sig_cont_stop_locked(p, sig);
-	sig_wake_locked(p);
+	if (!sig_dropped_locked(p, sig)) {
+		p->sig_pending |= SIG_BIT(sig);
+		if (sig == SIGKILL && !p->kill_posted_at) p->kill_posted_at = kernel_ticks ? kernel_ticks : 1;
+		sig_cont_stop_locked(p, sig);
+		sig_wake_locked(p);
+	}
 	spin_unlock_irq(&sched_lock, f);
 }
 
@@ -335,6 +354,20 @@ static int target_refuses_locked(process_t *s, process_t *t, int sig)
 	return task_pid_nr_ns(s, t->pid_ns) != 0;   /* the sender is inside */
 }
 
+/* The thread of p's group to take a process-directed signal (bit): p when it
+ * does not block it, or waits for it in sigtimedwait, else the first live thread
+ * that would take it, else p, where it stays pending. Caller holds sched_lock. */
+static process_t *group_pick_locked(process_t *p, uint64_t bit)
+{
+	if (p->state != PROC_DEAD && p->state != PROC_ZOMBIE && (~p->sig_mask | p->sig_waits) & bit)
+		return p;
+	process_t *sentinel = proctab[0];
+	for (process_t *t = sentinel->next; t && t != sentinel; t = t->next)
+		if (t->tgid == p->tgid && t->state != PROC_DEAD && t->state != PROC_ZOMBIE
+		    && (~t->sig_mask | t->sig_waits) & bit) return t;
+	return p;
+}
+
 static int signal_info(process_t *p, int sig, int si_code, pid_t si_pid,
                        uid_t si_uid, uint64_t si_value, int thread_directed, int timer)
 {
@@ -370,21 +403,11 @@ static int signal_info(process_t *p, int sig, int si_code, pid_t si_pid,
 		return 0;
 	}
 
-	process_t *target = p;
-	if (!thread_directed) {
-		/* process-directed: pick an eligible thread, mirroring task_signal_group */
-		uint64_t bit = SIG_BIT(sig);
-		target = NULL;
-		if (p->state != PROC_DEAD && p->state != PROC_ZOMBIE && !(p->sig_mask & bit))
-			target = p;
-		if (!target) {
-			process_t *sentinel = proctab[0];
-			for (process_t *t = sentinel->next; t && t != sentinel; t = t->next) {
-				if (t->tgid == p->tgid && t->state != PROC_DEAD && t->state != PROC_ZOMBIE
-				    && !(t->sig_mask & bit)) { target = t; break; }
-			}
-		}
-		if (!target) target = p;
+	process_t *target = thread_directed ? p : group_pick_locked(p, SIG_BIT(sig));
+	if (sig_dropped_locked(target, sig)) {
+		spin_unlock_irq(&sched_lock, f);
+		kfree(q);
+		return timer;
 	}
 
 	/* RLIMIT_SIGPENDING, the target's own (Linux counts per user; Ranix per
@@ -417,7 +440,8 @@ int task_signal_info(process_t *p, int sig, int si_code, pid_t si_pid,
 	return signal_info(p, sig, si_code, si_pid, si_uid, si_value, thread_directed, 0);
 }
 
-/* The signal of p's POSIX timer id, fired in its setting gen. -EAGAIN: no memory. */
+/* The signal of p's POSIX timer id, fired in its setting gen. -EAGAIN: no memory,
+ * 1: ignored, so nothing will be delivered. */
 int task_signal_timer(process_t *p, int sig, int id, uint32_t gen, uint64_t si_value, int thread_directed)
 {
 	return signal_info(p, sig, SI_TIMER_ABI, (pid_t)id, (uid_t)gen, si_value, thread_directed, 1);
@@ -428,28 +452,16 @@ int task_signal_timer(process_t *p, int sig, int id, uint32_t gen, uint64_t si_v
  * Prefer the leader when it isn't blocking (the common single-threaded case, so
  * behaviour is unchanged there); otherwise hand it to the first eligible thread.
  * If every thread blocks it, leave it pending on the leader. */
-/* The thread of p's group to take a process-directed signal (bit): p when it
- * does not block it, else the first live thread that does not, else p, where
- * it stays pending. Caller holds sched_lock. */
-static process_t *group_pick_locked(process_t *p, uint64_t bit)
-{
-	if (p->state != PROC_DEAD && p->state != PROC_ZOMBIE && !(p->sig_mask & bit))
-		return p;
-	process_t *sentinel = proctab[0];
-	for (process_t *t = sentinel->next; t && t != sentinel; t = t->next)
-		if (t->tgid == p->tgid && t->state != PROC_DEAD && t->state != PROC_ZOMBIE
-		    && !(t->sig_mask & bit)) return t;
-	return p;
-}
-
 void task_signal_group(process_t *leader, int sig)
 {
 	if (!leader || sig <= 0 || sig > NSIG || leader->kthread) return;
 	uint64_t f = spin_lock_irq(&sched_lock);
 	process_t *target = group_pick_locked(leader, SIG_BIT(sig));
-	target->sig_pending |= SIG_BIT(sig);
-	sig_cont_stop_locked(target, sig);
-	sig_wake_locked(target);
+	if (!sig_dropped_locked(target, sig)) {
+		target->sig_pending |= SIG_BIT(sig);
+		sig_cont_stop_locked(target, sig);
+		sig_wake_locked(target);
+	}
 	spin_unlock_irq(&sched_lock, f);
 }
 
@@ -538,7 +550,7 @@ void task_signal_pgrp(pid_t pgrp, int sig)
 	for (process_t *t = sentinel->next; t && t != sentinel; t = t->next) {
 		if (t->pgrp != pgrp || target_refuses_locked(task_current(), t, sig)) continue;
 		process_t *x = pgrp_member_target_locked(t, sig);
-		if (!x) continue;
+		if (!x || sig_dropped_locked(x, sig)) continue;
 		x->sig_pending |= SIG_BIT(sig);
 		sig_cont_stop_locked(x, sig);
 		/* wake a blocked member so the signal is actually delivered — Ctrl-C/
@@ -611,7 +623,7 @@ void task_signal_pgrp_as(const struct sig_creds *c, pid_t pgrp, int sig)
 		if (t->pgrp != pgrp) continue;
 		if (!sig_creds_may_send(c, t) || target_refuses_locked(task_current(), t, sig)) continue;
 		process_t *x = pgrp_member_target_locked(t, sig);
-		if (!x) continue;
+		if (!x || sig_dropped_locked(x, sig)) continue;
 		x->sig_pending |= SIG_BIT(sig);
 		sig_cont_stop_locked(x, sig);
 		sig_wake_locked(x);
@@ -627,6 +639,7 @@ void task_signal_all_users(int sig)
 	process_t *sentinel = proctab[0];
 	for (process_t *t = sentinel->next; t && t != sentinel; t = t->next) {
 		if (t->state == PROC_DEAD || t->state == PROC_ZOMBIE || t->kthread || t->tgid == 1) continue;
+		if (sig_dropped_locked(t, sig)) continue;
 		t->sig_pending |= SIG_BIT(sig);
 		sig_cont_stop_locked(t, sig);
 		sig_wake_locked(t);
@@ -657,7 +670,7 @@ int task_kill_many(process_t *s, pid_t pgrp, int sig)
 		if (!signal_may_send(s, t, sig)) continue;
 		sent++;
 		process_t *x = sig && !ended && !target_refuses_locked(s, t, sig) ? pgrp_member_target_locked(t, sig) : NULL;
-		if (x) {
+		if (x && !sig_dropped_locked(x, sig)) {
 			sig_from_note_locked(x, sig, SI_USER, sig_sender_pid(who, t),
 			                     (uid_t)from_kuid(t->user_ns, s->uid), 0);
 			x->sig_pending |= SIG_BIT(sig);
@@ -784,6 +797,10 @@ static void job_stop_self(int sig)
 		task_sleep_if(p->job_stopped && !p->tracer && !(p->sig_pending & SIG_BIT(SIGKILL)));
 	cgroup_stop_end(p, 0);
 	p->job_stopped = 0;
+	if (!p->job_continued) return;
+	par = proc_find(p->ppid);   /* for its waitpid(WCONTINUED) */
+	if (par) task_wake(par);
+	proc_wake_waiters(p->ppid);
 }
 
 /* A pgrp is orphaned if no member has a parent in a different pgrp of the same
@@ -1016,7 +1033,21 @@ int task_has_actionable_signal_but(uint64_t but)
 static int signal_dispatch_one(arch_context_t *tf);
 static void freeze_wait(arch_context_t *tf, process_t *p);
 
-/* Take the lowest signal of `set` pending on p, or left on its thread group when
+#define SYNC_SIG_MASK (SIG_BIT(SIGSEGV) | SIG_BIT(SIGBUS) | SIG_BIT(SIGILL) | \
+                       SIG_BIT(SIGTRAP) | SIG_BIT(SIGFPE) | SIG_BIT(SIGSYS))
+
+/* Which of the signals `ready` p takes next, 0 for none. As on Linux: a kill;
+ * then the fault at hand, for its frame has to hold the instruction that
+ * faulted; the others a fault raises; the rest by number. */
+static int sig_next(const process_t *p, uint64_t ready)
+{
+	const uint64_t first[] = { SIG_BIT(SIGKILL), p->fault_sig ? SIG_BIT(p->fault_sig) : 0, SYNC_SIG_MASK, ~0ULL };
+	for (int i = 0; i < 4; i++)
+		if (ready & first[i]) return __builtin_ctzll(ready & first[i]) + 1;   /* ll: a long is 32 bits on mips; ctzl gave 33 for 37 */
+	return 0;
+}
+
+/* Take the next signal of `set` pending on p, or left on its thread group when
  * every thread blocked it. Returns it, 0 if none; *have says si was filled in. */
 int task_dequeue_signal(process_t *p, uint64_t set, sigqueue_t *si, int *have)
 {
@@ -1029,7 +1060,7 @@ int task_dequeue_signal(process_t *p, uint64_t set, sigqueue_t *si, int *have)
 			if (c->tgid == p->tgid && (c->sig_pending & set)) { t = c; break; }
 	uint64_t ready = t->sig_pending & set;
 	if (ready) {
-		sig = __builtin_ctzll(ready) + 1;   /* ll: a long is 32 bits on mips; ctzl gave 33 for 37 */
+		sig = sig_next(t, ready);
 		*have = sig_take_locked(t, sig, si);
 		if (*have < 0) { *have = 0; sig = 0; }   /* a stale timer signal: none */
 	}
@@ -1142,6 +1173,20 @@ int task_fault_fatal(int sig)
 	return (uintptr_t)h <= 1 || (p->sig_mask & SIG_BIT(sig));
 }
 
+/* Every signal the task can take, as on Linux: the program does not run on
+ * between two. Each handler's frame goes on top of the one before, so the last
+ * one's runs first. Its cgroup may have been frozen before any of them, which
+ * holds the rest back. No more than can wait at a time: interrupts are off
+ * here, and other CPUs may go on sending. */
+static void take_signals(arch_context_t *tf)
+{
+	process_t *p = task_current();
+	for (int n = NSIG + SIGQUEUE_MAX; n; n--) {
+		if (p && CTX_FROM_USER(tf)) freeze_wait(tf, p);
+		if (!signal_dispatch_one(tf)) break;
+	}
+}
+
 void signal_dispatch(arch_context_t *tf)
 {
 	process_t *p = task_current();
@@ -1154,15 +1199,12 @@ void signal_dispatch(arch_context_t *tf)
 		irq_restore(irqf);
 	}
 	/* a task that slept in a stop has had signals meanwhile, the SIGKILL that ended
-	 * the stop among them: on to user mode it went on to its next call first. Its
-	 * cgroup may have been frozen too, which holds the signals back. */
-	do {
-		if (p && CTX_FROM_USER(tf)) freeze_wait(tf, p);
-	} while (signal_dispatch_one(tf));
+	 * the stop among them */
+	take_signals(tf);
 	p = task_current();
 	/* rseq: after a switch away (here too, if a stop slept above). A bad area
 	 * leaves a forced SIGSEGV, which goes out now, before user mode, as on Linux */
-	if (p && CTX_FROM_USER(tf) && rseq_user_return(tf, p)) signal_dispatch_one(tf);
+	if (p && CTX_FROM_USER(tf) && rseq_user_return(tf, p)) take_signals(tf);
 	/* Interrupted by a signal that ran no handler: nobody should see the EINTR.
 	 * Only on the user frame: a job stop sleeps inside this function, and the
 	 * way back from that sleep passes here with a kernel frame. */
@@ -1178,8 +1220,10 @@ void signal_dispatch(arch_context_t *tf)
 		arch_get_cpu_ctx()->wd_where = "sig:badframe";
 		task_exit();
 	}
-	/* also runs on kernel frames, where a sleeping pselect still needs its mask */
-	if (p && p->sig_mask_saved && !p->in_syscall) {   /* nothing was delivered under it */
+	/* nothing was delivered under a wait's own mask. Only on the user frame: kernel
+	 * frames pass here while a pselect sleeps, and while a tracer looks at the end
+	 * of a call that the signal still pending under that mask ended */
+	if (p && p->sig_mask_saved && CTX_FROM_USER(tf)) {
 		p->sig_mask = p->sig_saved_mask;
 		p->sig_mask_saved = 0;
 	}
@@ -1227,28 +1271,24 @@ void sig_get_siginfo(sigqueue_t *si, const uint8_t *info)
 	else { uint32_t v; memcpy(&v, u + 8, 4); si->si_value = v; }
 }
 
-/* Take the lowest unblocked pending signal off p and fill *si for it.
+/* Take the next unblocked pending signal (sig_next) off p and fill *si for it.
  * Returns it, or 0 when nothing is deliverable. */
 static int sig_take_next(process_t *p, sigqueue_t *si)
 {
-	uint64_t mask = p->sig_pending & ~p->sig_mask;
-	if (!mask) return 0;
+	int sig, have_si;
+	do {
+		sig = sig_next(p, p->sig_pending & ~p->sig_mask);
+		if (!sig) return 0;
 
-	int sig = 0;
-	for (int i = 0; i < NSIG; i++) {
-		if (mask & SIG_BIT(i + 1)) { sig = i + 1; break; }
-	}
-	if (!sig) return 0;
-
-	/* Serialize with the lock-holding signal posters (task_signal*, and
-	 * sched_tick's SIGALRM/SIGVTALRM/SIGPROF). On aarch64 a timer tick can nest
-	 * into this IRQ-on syscall-return path; without the lock this read-modify-
-	 * write could erase a bit a poster OR'd in concurrently — a silently dropped
-	 * signal. (Cross-CPU on both arches.) */
-	uint64_t sigf = spin_lock_irq(&sched_lock);
-	int have_si = sig_take_locked(p, sig, si);
-	spin_unlock_irq(&sched_lock, sigf);
-	if (have_si < 0) return 0;   /* a stale timer signal, dropped: nothing to deliver */
+		/* Serialize with the lock-holding signal posters (task_signal*, and
+		 * sched_tick's SIGALRM/SIGVTALRM/SIGPROF). On aarch64 a timer tick can nest
+		 * into this IRQ-on syscall-return path; without the lock this read-modify-
+		 * write could erase a bit a poster OR'd in concurrently — a silently dropped
+		 * signal. (Cross-CPU on both arches.) */
+		uint64_t sigf = spin_lock_irq(&sched_lock);
+		have_si = sig_take_locked(p, sig, si);
+		spin_unlock_irq(&sched_lock, sigf);
+	} while (have_si < 0);   /* a stale timer signal, dropped: the next */
 
 	if (!have_si) {
 		si->si_signo = sig;
@@ -1348,15 +1388,6 @@ static int sig_no_handler(arch_context_t *tf, process_t *p, int sig, void (*hand
 		return 1;
 	}
 
-	/* SIGCONT: default action is continue+ignore; the resume already happened at
-	 * post time. Run a user handler if one is installed, else just return. */
-	if (sig == SIGCONT && (!handler || (uintptr_t)handler == 1)) {
-		process_t *par = proc_find(p->ppid);
-		if (par) task_wake(par);
-		proc_wake_waiters(p->ppid);
-		return 1;
-	}
-
 	/* SIG_IGN = 1 */
 	if ((uintptr_t)handler == 1) return 1;
 
@@ -1369,8 +1400,8 @@ static int sig_no_handler(arch_context_t *tf, process_t *p, int sig, void (*hand
 }
 
 
-/* One signal on the way to user mode. 1: it left the frame as it was (ignored,
- * dropped by the tracer, a stop that is over), so another may go out now. */
+/* Take one signal and do what it asks: its default action, or its handler's
+ * frame. 0: there was none to take. */
 static int signal_dispatch_one(arch_context_t *tf)
 {
 	arch_get_cpu_ctx()->wd_where = "signal_dispatch";
@@ -1415,10 +1446,9 @@ static int signal_dispatch_one(arch_context_t *tf)
 	/* an interrupted rseq critical section restarts: the frame saves abort_ip.
 	 * A bad area is Linux's force_sigsegv, before the handler's mask applies: a
 	 * SIGSEGV pending (its handler back to default when it is the one being
-	 * delivered), sent at once below unless the handler's mask holds it back,
+	 * delivered), taken next unless the handler's mask holds it back,
 	 * so the handler still runs and the SIGSEGV ends the task after it. */
-	int rseq_bad = rseq_signal_deliver(tf, p);
-	if (rseq_bad) task_force_sig(SIGSEGV, sig == SIGSEGV);
+	if (rseq_signal_deliver(tf, p)) task_force_sig(SIGSEGV, sig == SIGSEGV);
 
 	/* Deliver to user handler: redirect the trap frame */
 	/* Block this signal during handler execution; save old mask for restore */
@@ -1432,6 +1462,7 @@ static int signal_dispatch_one(arch_context_t *tf)
 	 * again for ever, and no SIGTERM ends the process */
 	if (sa->sa_flags & SA_RESETHAND) sa->sa_handler = NULL;
 
+	arch_ptrace_single_step(tf, 0);   /* the tracer's step is no part of the context saved */
 	if (arch_sig_setup_frame(tf, p, sig, handler, sa, &si, old_mask)) {
 		/* No room for the frame (a bad or read-only stack): the handler does not
 		 * run and its mask is not taken, the task gets a SIGSEGV (Linux's
@@ -1441,8 +1472,10 @@ static int signal_dispatch_one(arch_context_t *tf)
 		p->sig_mask = mask;
 		p->sig_mask_saved = saved;
 		task_force_sig(SIGSEGV, sig == SIGSEGV);
-		rseq_bad = 1;
+	} else {
+		if (p->fault_sig == sig) p->fault_sig = 0;   /* told: one that is sent later is no fault */
+		/* stepped into the handler: a stop at its first instruction, as on Linux */
+		if (p->single_step && ptrace_trap(SIGTRAP)) p->ctx = tf;
 	}
-	if (rseq_bad) signal_dispatch_one(tf);
-	return 0;
+	return 1;
 }

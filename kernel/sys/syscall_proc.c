@@ -2625,8 +2625,11 @@ static void exec_reset_signals(process_t *p)
 		sighand_t *priv = sighand_alloc(p->sighand);
 		if (priv) {
 			priv->autoreap_zombies = p->sighand->autoreap_zombies;   /* its children still to free */
-			sighand_put(p->sighand);
+			uint64_t f = spin_lock_irq(&sched_lock);   /* senders read it under this */
+			sighand_t *old = p->sighand;
 			p->sighand = priv;
+			spin_unlock_irq(&sched_lock, f);
+			sighand_put(old);
 		}
 	}
 	for (int i = 0; i < NSIG; i++) {
