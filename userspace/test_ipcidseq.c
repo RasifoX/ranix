@@ -7,7 +7,9 @@
  * (the same slot) gets a new id, and the old id names nothing (EINVAL), so a
  * call with it never acts on the new object. A semop and a msgrcv asleep on
  * an object that is removed and replaced wake with EIDRM, not on the new
- * one. Shared memory is checked the same way. Prints FAIL lines, then OK. */
+ * one. Shared memory is checked the same way. The *_STAT and *_STAT_ANY calls
+ * take a slot or an id, the id's sequence not looked at, and give the object's
+ * id back (LTP semctl09, msgctl06). Prints FAIL lines, then OK. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <signal.h>
@@ -93,11 +95,51 @@ static void shm_case(void)
 	shmctl(b, IPC_RMID, NULL);
 }
 
+#ifndef SEM_STAT_ANY
+#define SEM_STAT_ANY 20
+#endif
+#ifndef MSG_STAT_ANY
+#define MSG_STAT_ANY 13
+#endif
+#ifndef SHM_STAT_ANY
+#define SHM_STAT_ANY 15
+#endif
+#define SLOT(id) ((id) & 32767)
+
+/* what a stat command answers for the id itself and for its slot */
+static void stat_is(const char *what, int id, int by_id, int by_slot)
+{
+	if (by_id != id || by_slot != id) FAIL("%s: object %d, but the id gives %d and the slot %d", what, id, by_id, by_slot);
+}
+
+static void stat_case(void)
+{
+	/* one made and removed first, so that the sequence is not 0 */
+	semctl(semget(IPC_PRIVATE, 1, 0600), 0, IPC_RMID);
+	msgctl(msgget(IPC_PRIVATE, 0600), IPC_RMID, NULL);
+	shmctl(shmget(IPC_PRIVATE, 4096, 0600), IPC_RMID, NULL);
+	int s = semget(IPC_PRIVATE, 1, 0600), q = msgget(IPC_PRIVATE, 0600), m = shmget(IPC_PRIVATE, 4096, 0600);
+	struct semid_ds sd;
+	struct msqid_ds qd;
+	struct shmid_ds md;
+	union { int v; struct semid_ds *b; } u = { .b = &sd };
+	stat_is("SEM_STAT", s, semctl(s, 0, SEM_STAT, u), semctl(SLOT(s), 0, SEM_STAT, u));
+	stat_is("SEM_STAT_ANY", s, semctl(s, 0, SEM_STAT_ANY, u), semctl(SLOT(s), 0, SEM_STAT_ANY, u));
+	stat_is("MSG_STAT", q, msgctl(q, MSG_STAT, &qd), msgctl(SLOT(q), MSG_STAT, &qd));
+	stat_is("MSG_STAT_ANY", q, msgctl(q, MSG_STAT_ANY, &qd), msgctl(SLOT(q), MSG_STAT_ANY, &qd));
+	stat_is("SHM_STAT", m, shmctl(m, SHM_STAT, &md), shmctl(SLOT(m), SHM_STAT, &md));
+	stat_is("SHM_STAT_ANY", m, shmctl(m, SHM_STAT_ANY, &md), shmctl(SLOT(m), SHM_STAT_ANY, &md));
+	semctl(s, 0, IPC_RMID);
+	msgctl(q, IPC_RMID, NULL);
+	shmctl(m, IPC_RMID, NULL);
+}
+
 int main(void)
 {
 	sem_case();
 	msg_case();
 	shm_case();
+	stat_case();
 	if (fails) return 1;
 	puts("OK");
 	return 0;

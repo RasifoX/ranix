@@ -484,10 +484,11 @@ static long sys_shmctl(int shmid, int cmd, void *buf)
     if (cmd == IPC_SET && ipc_owner_in(&ds.shm_perm)) return -EINVAL;
     if (shmid < 0) return -EINVAL;
     uint64_t f = spin_lock_irq(&shm_lock);
-    /* SHM_STAT names a slot (an index, 0..IPC_INFO's highest), every other
-     * command an id */
+    /* SHM_STAT names a slot (an index, 0..IPC_INFO's highest, or an id, whose
+     * sequence is not looked at: ipcid_to_idx), every other command an id */
+    int at = ipc_id_slot(shmid);
     int slot = cmd == SHM_STAT || cmd == SHM_STAT_ANY
-             ? (shmid < shm_cap && shm_segs[shmid].valid && shm_segs[shmid].ipc_ns == current_ipc() ? shmid : -1)
+             ? (at < shm_cap && shm_segs[at].valid && shm_segs[at].ipc_ns == current_ipc() ? at : -1)
              : shm_slot_of(shmid);
     if (slot < 0) { spin_unlock_irq(&shm_lock, f); return -EINVAL; }
     shm_seg_t *seg = &shm_segs[slot];
@@ -888,9 +889,10 @@ static long sys_semctl(int semid, int semnum, int cmd, uint64_t arg)
     if (semid < 0) return -EINVAL;
     uint64_t f = spin_lock_irq(&sem_lock);
     /* SEM_STAT and SEM_STAT_ANY take a slot (an index up to SEM_INFO's
-     * answer) and give its id back; the rest take an id */
-    int stat = cmd == SEM_STAT || cmd == SEM_STAT_ANY;
-    int slot = stat ? (semid < SEM_MAX && sem_arrs[semid].valid && sem_arrs[semid].ipc_ns == current_ipc() ? semid : -1)
+     * answer, or an id: its sequence is not looked at) and give its id back;
+     * the rest take an id */
+    int stat = cmd == SEM_STAT || cmd == SEM_STAT_ANY, at = ipc_id_slot(semid);
+    int slot = stat ? (at < SEM_MAX && sem_arrs[at].valid && sem_arrs[at].ipc_ns == current_ipc() ? at : -1)
                     : sem_slot_of(semid);
     if (slot < 0) { spin_unlock_irq(&sem_lock, f); return -EINVAL; }
     int id = ipc_buildid(sem_arrs[slot].seq, slot);
@@ -1292,8 +1294,9 @@ static long sys_msgctl(int msqid, int cmd, void *buf)
     if (cmd == IPC_SET && ipc_owner_in(&ds.msg_perm)) return -EINVAL;
     if (msqid < 0) return -EINVAL;
     uint64_t f = spin_lock_irq(&msgq_lock);
-    /* MSG_STAT and MSG_STAT_ANY take a slot and give its id back, the rest an id */
-    msgq_t *q = cmd == MSG_STAT || cmd == MSG_STAT_ANY ? msgq_slot_at(msqid) : msgq_at(msqid);
+    /* MSG_STAT and MSG_STAT_ANY take a slot (or an id, whose sequence is not
+     * looked at) and give its id back, the rest an id */
+    msgq_t *q = cmd == MSG_STAT || cmd == MSG_STAT_ANY ? msgq_slot_at(ipc_id_slot(msqid)) : msgq_at(msqid);
     if (!q) { spin_unlock_irq(&msgq_lock, f); return -EINVAL; }
     int slot = ipc_id_slot(msqid), id = ipc_buildid(q->seq, slot);
     long ret = 0;
