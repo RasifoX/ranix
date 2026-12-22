@@ -44,7 +44,7 @@ static int sock_at_eof(const socket_t *s)
     return s->type == SOCK_STREAM &&
            (s->rd_shut || s->tcp_state == TCP_CLOSE_WAIT || s->tcp_state == TCP_CLOSED ||
             s->tcp_state == TCP_LAST_ACK   || s->tcp_state == TCP_TIME_WAIT ||
-            s->tcp_state == TCP_CLOSING);
+            s->tcp_state == TCP_CLOSING    || s->tcp_state == TCP_LISTEN);
 }
 
 /* What a read at the end of the stream returns: an aborted connection says so,
@@ -58,7 +58,9 @@ static long sock_eof_rc(socket_t *s)
      * splice07). */
     if (s->domain == AF_UNIX && !s->unix_peer && !s->unix_rd_eof)
         return s->unix_seqpacket ? -ENOTCONN : s->type == SOCK_STREAM ? -EINVAL : 0;
-    if (s->domain == AF_UNIX || s->rcv_end || !s->so_error) return 0;
+    if (s->domain == AF_UNIX || s->rcv_end) return 0;
+    if (!s->so_error)   /* no stream to end: a listener, or never connected */
+        return s->tcp_state == TCP_LISTEN || (!s->remote_port && !s->rd_shut) ? -ENOTCONN : 0;
     long e = s->so_error;
     s->so_error = 0;
     return -e;
@@ -2711,7 +2713,7 @@ static long recvfrom_dgram(socket_t *s, const k_iovec *iov, uint64_t niov, int n
         if (s->domain == AF_UNIX && s->unix_seqpacket && sock_at_eof(s)) {
             spin_unlock_irq(&s->recv_lock, f);
             if (klen) *klen = 0;
-            return 0;
+            return sock_eof_rc(s);
         }
         if (nonblock) { spin_unlock_irq(&s->recv_lock, f); return -EAGAIN; }
         if (rcv_deadline && kernel_ticks >= rcv_deadline) {
@@ -3198,11 +3200,11 @@ static long recvmsg_unix(socket_t *s, int nonblock, int flags, void *umsg, k_msg
         if (!skb) {
             spin_unlock_irq(&s->recv_lock, f);
             if (total > 0) break;                       /* return what we have */
-            if (sock_at_eof(s)) return 0;               /* EOF */
+            if (sock_at_eof(s)) return sock_eof_rc(s);
             if (nonblock) return -EAGAIN;
             uint64_t f2 = spin_lock_irq(&s->recv_lock);
             if (s->recv_head) { spin_unlock_irq(&s->recv_lock, f2); continue; }
-            if (sock_at_eof(s)) { spin_unlock_irq(&s->recv_lock, f2); return 0; }
+            if (sock_at_eof(s)) { spin_unlock_irq(&s->recv_lock, f2); return sock_eof_rc(s); }
             s->recv_waiter = task_current();
             task_sleep_unlock(&s->recv_lock, f2);
             if (task_has_actionable_signal()) { s->recv_waiter = NULL; return -EINTR; }
@@ -3432,6 +3434,7 @@ static long sys_getpeername(int fd, void *uaddr, uint32_t *addrlen)
 #define SO_BINDTOIFINDEX 62
 #define SO_IPPROTO_TCP  6
 #define SO_TCP_NODELAY  1
+#define SO_TCP_MAXSEG   2
 #define SO_TCP_CORK     3
 #define SO_TCP_INFO    11
 /* options accepted as no-ops: settable but with no behavioral effect here.
@@ -3989,7 +3992,7 @@ static long sys_getsockopt(int fd, int lv, int opt, void *val, uint32_t *len)
 
 	if (lv == SO_IPPROTO_TCP && opt == SO_TCP_INFO) {
 		if (s->type != SOCK_STREAM) return -ENOPROTOOPT;
-		uint8_t info[96];
+		uint8_t info[TCP_INFO_LEN];
 		uint32_t n = tcp_get_info(s, info, ulen < sizeof(info) ? ulen : sizeof(info));
 		if (n && copy_to_user(val, info, n) != 0) return -EFAULT;
 		if (copy_to_user(len, &n, sizeof(n)) != 0) return -EFAULT;
@@ -4063,6 +4066,7 @@ static long sys_getsockopt(int fd, int lv, int opt, void *val, uint32_t *len)
 	} else if (lv == SO_IPPROTO_TCP) {
 		if (opt == SO_TCP_NODELAY) out = s->tcp_nodelay;
 		else if (opt == SO_TCP_CORK) out = s->tcp_cork;
+		else if (opt == SO_TCP_MAXSEG) out = (int)tcp_seg_size(s);
 		else return -ENOPROTOOPT;
 	} else if (lv == 41 && opt == 26 && (s->domain == AF_INET6 || s->v4mapped)) {
 		out = s->v6only;

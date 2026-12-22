@@ -194,6 +194,7 @@ typedef struct socket {
     uint32_t    srtt;           /* smoothed RTT, 0 until first sample */
     uint32_t    rttvar;         /* RTT variance */
     uint32_t    rto;            /* current retransmit timeout */
+    uint32_t    total_retrans;  /* segments sent again, for TCP_INFO */
 
     /* socket options (setsockopt/getsockopt) */
     uint8_t   so_reuseaddr;

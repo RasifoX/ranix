@@ -29,6 +29,7 @@
 #include <kernel/sysrq.h>
 #include <kernel/sync.h>
 #include <kernel/net/socket.h>
+#include <kernel/net/tcp.h>
 #include <kernel/net/net.h>
 #include <kernel/net/netconsole.h>
 #include <kernel/net/ipv6.h>
@@ -4340,14 +4341,6 @@ static int fill_net_dev(char *buf, size_t sz)
 	return (int)(sz - b.rem);
 }
 
-/* Linux's numbers for the "st" column (include/net/tcp_states.h); ss, netstat and
- * door listings read LISTEN as 0A. Indexed by our TCP_* (kernel/net/socket.h). */
-static const uint8_t linux_tcp_state[] = {
-	[TCP_CLOSED] = 0x07, [TCP_LISTEN] = 0x0A, [TCP_SYN_SENT] = 0x02, [TCP_SYN_RECV] = 0x03,
-	[TCP_ESTABLISHED] = 0x01, [TCP_FIN_WAIT1] = 0x04, [TCP_FIN_WAIT2] = 0x05,
-	[TCP_CLOSE_WAIT] = 0x08, [TCP_CLOSING] = 0x0B, [TCP_LAST_ACK] = 0x09, [TCP_TIME_WAIT] = 0x06,
-};
-
 /* /proc/net/{tcp,udp,route}: Linux prints an IPv4 address as the network-order
  * word read in the CPU's own order (%08X of a __be32): 0100007F for 127.0.0.1
  * on a little-endian CPU, 7F000001 on a big-endian one. A fixed byte swap was
@@ -4391,7 +4384,7 @@ static int fill_net_inet6(char *buf, size_t sz, int type)
 		pb_hex4(&b, s->remote_port);
 		pb_char(&b, ' ');
 		unsigned st = type != SOCK_STREAM ? 0x07
-		            : (unsigned)s->tcp_state < sizeof linux_tcp_state ? linux_tcp_state[s->tcp_state] : 0x07;
+		            : tcp_state_abi(s->tcp_state);
 		static const char hx[] = "0123456789ABCDEF";
 		pb_char(&b, hx[st >> 4]);
 		pb_char(&b, hx[st & 0xF]);
@@ -4427,7 +4420,7 @@ static int fill_net_tcp(char *buf, size_t sz)
 		pb_char(&b, ':');
 		pb_hex4(&b, s->remote_port);
 		pb_str(&b, " ");
-		unsigned st = (unsigned)s->tcp_state < sizeof linux_tcp_state ? linux_tcp_state[s->tcp_state] : 0x07;
+		unsigned st = tcp_state_abi(s->tcp_state);
 		static const char hx[] = "0123456789ABCDEF";
 		pb_char(&b, hx[st >> 4]);
 		pb_char(&b, hx[st & 0xF]);

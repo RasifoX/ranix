@@ -213,6 +213,7 @@ static uint32_t tcp_isn(void)
 static void tcp_rtt_update(socket_t *s, uint64_t sent_tick)
 {
     uint32_t r = (uint32_t)(kernel_ticks - sent_tick);
+    if (!r) r = 1;   /* less than a tick; 0 is for no sample yet */
     if (s->srtt == 0) {
         s->srtt = r; s->rttvar = r / 2;
     } else {
@@ -400,6 +401,7 @@ static void tcp_retransmit_one(socket_t *s)
     if (!g) return;
     tcp_tx_seg(s, g->flags, g->seq, s->rcv_nxt, g->len ? g->data : NULL, g->len);
     g->resent = 1;
+    s->total_retrans++;
     s->rtx_next = g->seq + seg_span(g);
 }
 
@@ -1330,37 +1332,63 @@ void tcp6_rx(netdev_t *dev, skb_t *skb, ipv6_hdr_t *ip6)
 
 /* ── public API ──────────────────────────────────────────── */
 
-/* TCP_INFO prefix, matching the Linux/musl struct tcp_info byte layout up to
- * snd_cwnd (the fields a getsockopt(TCP_INFO) reader cares about for cc state).
- * Windows are reported in MSS units. */
+uint8_t tcp_state_abi(int state)
+{
+    static const uint8_t num[] = {
+        [TCP_CLOSED] = 7, [TCP_LISTEN] = 10, [TCP_SYN_SENT] = 2, [TCP_SYN_RECV] = 3,
+        [TCP_ESTABLISHED] = 1, [TCP_FIN_WAIT1] = 4, [TCP_FIN_WAIT2] = 5,
+        [TCP_CLOSE_WAIT] = 8, [TCP_CLOSING] = 11, [TCP_LAST_ACK] = 9, [TCP_TIME_WAIT] = 6,
+    };
+    return (unsigned)state < sizeof(num) ? num[state] : 7;
+}
+
+uint32_t tcp_seg_size(const socket_t *s) { return s->snd_mss ? s->snd_mss : TCP_MSS_DEFAULT; }
+
+/* Times are microseconds, windows and queues are segments. What is not kept (the
+ * last_* ages, lost, sacked) stays 0. */
 typedef struct {
     uint8_t  state, ca_state, retransmits, probes, backoff, options, wscale, flags;
     uint32_t rto, ato, snd_mss, rcv_mss;
     uint32_t unacked, sacked, lost, retrans, fackets;
     uint32_t last_data_sent, last_ack_sent, last_data_recv, last_ack_recv;
     uint32_t pmtu, rcv_ssthresh, rtt, rttvar, snd_ssthresh, snd_cwnd;
+    uint32_t advmss, reordering, rcv_rtt, rcv_space, total_retrans;
 } __attribute__((packed)) tcp_info_t;
+_Static_assert(sizeof(tcp_info_t) == TCP_INFO_LEN, "struct tcp_info is user ABI");
 
-/* Fill caller's buffer with up to sizeof(tcp_info_t) bytes; returns bytes written. */
+static uint32_t ticks_us(uint32_t t) { return t * (1000000u / TIMER_HZ); }
+
 uint32_t tcp_get_info(socket_t *s, void *buf, uint32_t buflen)
 {
     tcp_info_t ti;
     memset(&ti, 0, sizeof(ti));
     uint64_t tl = spin_lock_irq(&tcp_lock);
-    ti.state        = (uint8_t)s->tcp_state;
+    uint32_t mss = tcp_seg_size(s);
+    /* TIME_WAIT is the kernel's: the program's socket is closed by then (Linux) */
+    ti.state        = tcp_state_abi(s->tcp_state == TCP_TIME_WAIT ? TCP_CLOSED : s->tcp_state);
     ti.ca_state     = s->in_recovery ? 3 : 0;   /* TCP_CA_Recovery / TCP_CA_Open */
-    ti.backoff      = (uint8_t)s->retx_count;
+    ti.retransmits  = ti.backoff = (uint8_t)s->retx_count;
+    ti.probes       = s->probes;
     ti.options      = (uint8_t)((s->ts_ok ? 1 : 0) | (s->sack_ok ? 2 : 0) |
                                 (s->rcv_wscale ? 4 : 0));
     ti.wscale       = (uint8_t)((s->snd_wscale & 0xf) | ((s->rcv_wscale & 0xf) << 4));
-    ti.rto          = s->rto;
-    ti.snd_mss      = TCP_MSS;
-    ti.rcv_mss      = TCP_MSS;
-    ti.unacked      = (s->snd_nxt - s->snd_una) / TCP_MSS;
-    ti.rtt          = s->srtt;
-    ti.rttvar       = s->rttvar;
-    ti.snd_ssthresh = s->ssthresh / TCP_MSS;
-    ti.snd_cwnd     = s->cwnd / TCP_MSS;
+    ti.rto          = ticks_us(s->rto ? s->rto : TCP_RTO_INIT);
+    ti.snd_mss      = mss;
+    ti.advmss       = s->domain == AF_INET6 ? TCP_MSS6 : TCP_MSS;
+    ti.rcv_mss      = ti.advmss;
+    ti.unacked      = (s->snd_nxt - s->snd_una + mss - 1) / mss;
+    ti.pmtu         = s->dev ? netdev_mtu(s->dev) : 0;
+    ti.rcv_ssthresh = ti.rcv_space = TCP_RCV_WND;
+    ti.rtt          = ticks_us(s->srtt);
+    ti.rttvar       = ticks_us(s->rttvar);
+    ti.snd_ssthresh = s->ssthresh / mss;
+    ti.snd_cwnd     = s->cwnd / mss;
+    ti.reordering   = 3;                        /* duplicate ACKs that mean a loss */
+    ti.total_retrans = s->total_retrans;
+    if (s->tcp_state == TCP_LISTEN) {           /* who waits to be accepted, and how many may */
+        ti.unacked = __atomic_load_n(&s->acceptq_len, __ATOMIC_RELAXED);
+        ti.sacked  = (uint32_t)s->backlog;
+    }
     spin_unlock_irq(&tcp_lock, tl);
 
     uint32_t n = buflen < sizeof(ti) ? buflen : sizeof(ti);
@@ -1383,6 +1411,7 @@ int tcp_connect(socket_t *s)
     s->rcv_nxt   = 0;
     s->snd_wnd   = 1024;
     s->rtx_next  = s->snd_una;
+    s->total_retrans = 0;
     s->rcv_end   = 0;
     s->so_error  = 0;                /* of an earlier attempt; this one's may be here before the SYN's sender is back */
     s->connect_inprog = 1;

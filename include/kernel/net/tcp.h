@@ -64,9 +64,14 @@ int tcp_close(socket_t *s);
 /* Called by close() after tcp_close: 1 if the caller frees the socket */
 int tcp_orphan(socket_t *s);
 
-/* Fill a struct tcp_info prefix (cwnd/ssthresh/rtt) for getsockopt(TCP_INFO);
- * returns the number of bytes written into buf (≤ buflen). */
+/* getsockopt(TCP_INFO): Linux's struct tcp_info as the C libraries have it, as much
+ * of it as buflen takes; returns the bytes written into buf. */
+#define TCP_INFO_LEN 104
 uint32_t tcp_get_info(socket_t *s, void *buf, uint32_t buflen);
+/* getsockopt(TCP_MAXSEG): payload of a full segment sent on this connection */
+uint32_t tcp_seg_size(const socket_t *s);
+/* A state (TCP_*, socket.h) by Linux's number, for what programs read */
+uint8_t tcp_state_abi(int state);
 
 /* Called by close() on a LISTEN socket — RST and free every queued connection
  * that was never accept()ed (otherwise they leak in gsock[] and tcp_tick keeps
