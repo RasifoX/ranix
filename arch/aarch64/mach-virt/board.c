@@ -7,6 +7,7 @@
 #include <drivers/irqchip/arm_timer.h>
 #include <drivers/serial/uart.h>
 #include <kernel/board.h>
+#include <kernel/hal.h>
 #include <kernel/irq.h>
 #include <kernel/mm/vm.h>
 #include <asm/mmu.h>
@@ -124,14 +125,12 @@ void board_get_reserved(uint64_t *base, uint32_t *size) { *base = 0; *size = 0; 
 /* PL031 RTC @ 0x09010000 (QEMU virt): DR register holds Unix epoch seconds. */
 int64_t arch_rtc_read(void)
 {
-	volatile uint32_t *rtc = (volatile uint32_t *)MMIO_TO_VIRT(0x09010000UL);
-	return (int64_t)(uint32_t)rtc[0];
+	return (int64_t)reg_read32(MMIO_TO_VIRT(0x09010000UL));
 }
 
 /* PL031 LR (load register, offset 0x08) sets the counter → persist epoch. */
 void arch_rtc_write(int64_t epoch)
 {
 	if (epoch <= 0) return;
-	volatile uint32_t *rtc = (volatile uint32_t *)MMIO_TO_VIRT(0x09010000UL);
-	rtc[2] = (uint32_t)epoch;   /* offset 0x08 = LR */
+	reg_write32(MMIO_TO_VIRT(0x09010000UL) + 0x08, (uint32_t)epoch);
 }

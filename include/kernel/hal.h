@@ -222,13 +222,18 @@ void fop_kbuf_leave(int saved);
 #define fop_copy_to(buf, src, n)   copy_to_buf((buf), (src), (n), fop_kbuf())
 #define fop_copy_from(dst, buf, n) copy_from_buf((dst), (buf), (n), fop_kbuf())
 
-/* Register access abstractions */
-static inline uint32_t reg_read32(uint64_t addr) {
-	return *(volatile uint32_t *)addr;
-}
-static inline void reg_write32(uint64_t addr, uint32_t val) {
-	*(volatile uint32_t *)addr = val;
-}
+/* Device registers in memory. asm/arch.h defines ARCH_REG_ACCESS and has its own where
+ * not every load and store of the compiler's will do. */
+#ifndef ARCH_REG_ACCESS
+#define REG_ACCESS(bits) \
+static inline uint##bits##_t reg_read##bits(uint64_t addr) { return *(volatile uint##bits##_t *)(uintptr_t)addr; } \
+static inline void reg_write##bits(uint64_t addr, uint##bits##_t val) { *(volatile uint##bits##_t *)(uintptr_t)addr = val; }
+REG_ACCESS(8)
+REG_ACCESS(16)
+REG_ACCESS(32)
+REG_ACCESS(64)
+#undef REG_ACCESS
+#endif
 
 /* idle depth: /sys knob (cpu.c) */
 int  arch_idle_get(void);

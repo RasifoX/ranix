@@ -6,6 +6,7 @@
 #include <drivers/irqchip/irqchip.h>
 #include <kernel/board.h>
 #include <kernel/driver.h>
+#include <kernel/hal.h>
 #include <kernel/irq.h>
 #include <kernel/tty/tty_core.h>
 #include <kernel/tty/serial_core.h>
@@ -13,15 +14,15 @@
 
 static uint64_t uart_base;
 
-#define DR       (*(volatile unsigned int *)(uart_base + 0x00))
-#define FR       (*(volatile unsigned int *)(uart_base + 0x18))
-#define IBRD     (*(volatile unsigned int *)(uart_base + 0x24))
-#define FBRD     (*(volatile unsigned int *)(uart_base + 0x28))
-#define LCR_H    (*(volatile unsigned int *)(uart_base + 0x2C))
-#define CR       (*(volatile unsigned int *)(uart_base + 0x30))
-#define IMSC     (*(volatile unsigned int *)(uart_base + 0x38))
-#define MIS      (*(volatile unsigned int *)(uart_base + 0x40))
-#define ICR      (*(volatile unsigned int *)(uart_base + 0x44))
+#define DR       0x00
+#define FR       0x18
+#define IBRD     0x24
+#define FBRD     0x28
+#define LCR_H    0x2C
+#define CR       0x30
+#define IMSC     0x38
+#define MIS      0x40
+#define ICR      0x44
 #define TXFF     (1 << 5)
 #define RXFE     (1 << 4)
 #define RXI      (1 << 4)   /* RX + RX-timeout interrupt (IMSC/MIS bit 4 / 6) */
@@ -43,13 +44,16 @@ static uint64_t uart_base;
 /* QEMU virt PL011 SPI 1 → GIC INTID 33 */
 #define PL011_IRQ  33
 
+static uint32_t rd(uint32_t reg) { return reg_read32(uart_base + reg); }
+static void wr(uint32_t reg, uint32_t v) { reg_write32(uart_base + reg, v); }
+
 void uart_init(void) {
     uart_base = board_get_config()->uart_base;
 }
 
 void uart_putc(char c) {
-    while (FR & TXFF);
-    DR = c;
+    while (rd(FR) & TXFF);
+    wr(DR, c);
 }
 
 void uart_puts(const char *s) {
@@ -60,12 +64,12 @@ void uart_puts(const char *s) {
 }
 
 int uart_has_data(void) {
-    return !(FR & RXFE);
+    return !(rd(FR) & RXFE);
 }
 
 char uart_getc(void) {
-    while (FR & RXFE);
-    return (char)DR;
+    while (rd(FR) & RXFE);
+    return (char)rd(DR);
 }
 
 static int pl011_drv_read(void *buf, size_t len)
@@ -73,8 +77,8 @@ static int pl011_drv_read(void *buf, size_t len)
     char *p = (char *)buf;
     size_t i;
     for (i = 0; i < len; i++) {
-        if (FR & RXFE) break;
-        p[i] = (char)DR;
+        if (rd(FR) & RXFE) break;
+        p[i] = (char)rd(DR);
     }
     return (int)i;
 }
@@ -115,13 +119,13 @@ static void pl_set_line(uart_port_t *p, uint32_t *cflag, uint32_t *baud)
     if (cf & 0x40) l |= 0x08;                                          /* CSTOPB */
     if (cf & 0x100) l |= 0x02u | (cf & 0x200 ? 0 : 0x04) | (cf & 0x40000000 ? 0x80 : 0);
     uint64_t f = spin_lock_irq(&p->tx_lock);
-    for (int i = 0; i < 1000000 && (FR & FR_BUSY); i++) ;
-    uint32_t cr = CR;
-    CR = cr & ~1u;             /* the divisor is taken with the port off, at the LCR_H write */
-    IBRD = div >> 6;
-    FBRD = div & 63;
-    LCR_H = l;
-    CR = cr;
+    for (int i = 0; i < 1000000 && (rd(FR) & FR_BUSY); i++) ;
+    uint32_t cr = rd(CR);
+    wr(CR, cr & ~1u);          /* the divisor is taken with the port off, at the LCR_H write */
+    wr(IBRD, div >> 6);
+    wr(FBRD, div & 63);
+    wr(LCR_H, l);
+    wr(CR, cr);
     spin_unlock_irq(&p->tx_lock, f);
     uint32_t got = (uint32_t)((uint64_t)clk * 4 / div);
     if (got + got / 50 < *baud || *baud + *baud / 50 < got) *baud = got;   /* over 2% off: say so */
@@ -130,22 +134,22 @@ static void pl_set_line(uart_port_t *p, uint32_t *cflag, uint32_t *baud)
 static void pl_set_mctrl(uart_port_t *p, uint32_t m)
 {
     uint64_t f = spin_lock_irq(&p->tx_lock);
-    CR = (CR & ~(uint32_t)(CR_DTR | CR_RTS | CR_LBE)) | (m & TIOCM_DTR ? CR_DTR : 0) | (m & TIOCM_RTS ? CR_RTS : 0) |
-         (m & TIOCM_LOOP ? CR_LBE : 0);
+    wr(CR, (rd(CR) & ~(uint32_t)(CR_DTR | CR_RTS | CR_LBE)) | (m & TIOCM_DTR ? CR_DTR : 0) | (m & TIOCM_RTS ? CR_RTS : 0) |
+           (m & TIOCM_LOOP ? CR_LBE : 0));
     spin_unlock_irq(&p->tx_lock, f);
 }
 
 static uint32_t pl_get_mctrl(uart_port_t *p)
 {
     (void)p;
-    uint32_t r = FR;
+    uint32_t r = rd(FR);
     return (r & FR_CTS ? TIOCM_CTS : 0) | (r & FR_DSR ? TIOCM_DSR : 0) | (r & FR_DCD ? TIOCM_CAR : 0) | (r & FR_RI ? TIOCM_RNG : 0);
 }
 
 static void pl_set_break(uart_port_t *p, int on)
 {
     uint64_t f = spin_lock_irq(&p->tx_lock);
-    LCR_H = on ? LCR_H | LCR_BRK : LCR_H & ~(uint32_t)LCR_BRK;
+    wr(LCR_H, on ? rd(LCR_H) | LCR_BRK : rd(LCR_H) & ~(uint32_t)LCR_BRK);
     spin_unlock_irq(&p->tx_lock, f);
 }
 
@@ -155,7 +159,7 @@ static void pl_tx_start(uart_port_t *p)
     while (uart_tx_next(p, &c)) uart_putc((char)c);
 }
 
-static int pl_tx_idle(uart_port_t *p) { (void)p; return !(FR & FR_BUSY); }
+static int pl_tx_idle(uart_port_t *p) { (void)p; return !(rd(FR) & FR_BUSY); }
 
 static const uart_ops_t pl_ops = {
     .start = pl_start, .stop = pl_stop, .set_line = pl_set_line, .set_mctrl = pl_set_mctrl,
@@ -172,7 +176,7 @@ void pl011_register(void)
     if (!uart_base) return;
     /* boards clock it differently (24 MHz, 48 MHz): the divisor the firmware left
      * for 115200 tells which. QEMU leaves none; its clock is 24 MHz. */
-    uint32_t div = IBRD * 64 + FBRD;
+    uint32_t div = rd(IBRD) * 64 + rd(FBRD);
     clk = div >= 64 ? (uint32_t)((uint64_t)div * BOOT_BAUD / 4) : 24000000;
     port0.base = uart_base;
     port0.clock = clk / 16;
@@ -182,11 +186,11 @@ void pl011_register(void)
 static void pl011_irq_handler(void)
 {
     uint64_t rf;
-    ICR = RXI | RTI;
+    wr(ICR, RXI | RTI);
     if (!serial_rx_begin(&port0, &rf))   /* the holder empties the FIFO */
         return;
-    while (!(FR & RXFE)) {
-        uint32_t d = DR;
+    while (!(rd(FR) & RXFE)) {
+        uint32_t d = rd(DR);
         serial_rx(&port0, (uint8_t)d, d & DR_BE ? UART_BREAK : d & DR_FE ? UART_FRAME : d & DR_PE ? UART_PARITY : 0);
     }
     serial_rx_end(&port0, rf);
@@ -195,8 +199,8 @@ static void pl011_irq_handler(void)
 void pl011_irq_init(void)
 {
     if (!uart_base) return;
-    ICR = 0x7FF;
-    IMSC |= RXI | RTI;
+    wr(ICR, 0x7FF);
+    wr(IMSC, rd(IMSC) | RXI | RTI);
     port0.irq = PL011_IRQ;
     irq_register(PL011_IRQ, pl011_irq_handler, "uart-pl011");
     irqchip_enable_irq(PL011_IRQ);

@@ -14,8 +14,10 @@ static uint64_t gicd_base;
 static uint64_t gicc_base;
 static uint64_t local_irq_src0_addr;   /* BCM2711's per-core controller; 0: the board has none */
 
-#define GICD(off) (*(volatile uint32_t *)(uintptr_t)(gicd_base + (off)))
-#define GICC(off) (*(volatile uint32_t *)(uintptr_t)(gicc_base + (off)))
+static uint32_t gicd(uint32_t off) { return reg_read32(gicd_base + off); }
+static uint32_t gicc(uint32_t off) { return reg_read32(gicc_base + off); }
+static void gicd_set(uint32_t off, uint32_t v) { reg_write32(gicd_base + off, v); }
+static void gicc_set(uint32_t off, uint32_t v) { reg_write32(gicc_base + off, v); }
 
 #define GIC_CPUS 8                     /* what version 2 has room for */
 static uint8_t cpu_bit[GIC_CPUS];      /* each CPU's place in the lists of targets */
@@ -23,7 +25,7 @@ static uint8_t cpu_bit[GIC_CPUS];      /* each CPU's place in the lists of targe
 /* The first eight target registers are each CPU's own and say which one it is; a GIC
  * for a single CPU has zeros there. */
 static uint8_t own_bit(void) {
-    uint32_t v = GICD(0x800);
+    uint32_t v = gicd(0x800);
     return v & 0xFF ? (uint8_t)v : 1;
 }
 
@@ -35,25 +37,25 @@ void irqchip_init(uint64_t dist_base, uint64_t cpu_base) {
 
     exceptions_init();
 
-    GICD(0x000) = 0;
+    gicd_set(0x000, 0);
 
     for (int i = 1; i < 4; i++)
-        GICD(0x180 + i * 4) = 0xFFFFFFFF;
+        gicd_set(0x180 + i * 4, 0xFFFFFFFF);
 
-    GICD(0x180) = 0xFFFF0000;
-    GICD(0x280) = 0xFFFFFFFF;
+    gicd_set(0x180, 0xFFFF0000);
+    gicd_set(0x280, 0xFFFFFFFF);
     cpu_bit[0] = own_bit();
 
     for (int i = 0; i < 32; i++)
-        GICD(0x400 + i * 4) = 0xA0A0A0A0;
+        gicd_set(0x400 + i * 4, 0xA0A0A0A0);
 
     for (int i = 8; i < 32; i++)
-        GICD(0x800 + i * 4) = 0x01010101u * cpu_bit[0];
+        gicd_set(0x800 + i * 4, 0x01010101u * cpu_bit[0]);
 
-    GICD(0x000) = 1;
+    gicd_set(0x000, 1);
 
-    GICC(0x004) = 0xF0;
-    GICC(0x000) = 1;
+    gicc_set(0x004, 0xF0);
+    gicc_set(0x000, 1);
 
     kprintf(KERN_INFO "irq: gic v2\n");
 }
@@ -61,22 +63,22 @@ void irqchip_init(uint64_t dist_base, uint64_t cpu_base) {
 void irqchip_enable_irq(uint32_t irq) {
     uint32_t reg = 0x400 + (irq / 4) * 4;
     uint32_t shift = (irq % 4) * 8;
-    uint32_t val = GICD(reg);
+    uint32_t val = gicd(reg);
     val &= ~(0xFF << shift);
     val |= (0x80 << shift);
-    GICD(reg) = val;
-    GICD(0x100 + (irq / 32) * 4) |= (1u << (irq % 32));
+    gicd_set(reg, val);
+    gicd_set(0x100 + (irq / 32) * 4, 1u << (irq % 32));     /* zeros change nothing there */
 }
 
 void irq_dispatch(uint32_t hint) {
     (void)hint;
 
     /* Try GIC first — covers PPIs (e.g. virtual timer on virt) and SPIs */
-    uint32_t iar = GICC(0x00C);
+    uint32_t iar = gicc(0x00C);
     uint32_t irq = iar & 0x3FF;
     if (irq < 1020) {
         irq_handle(irq);
-        GICC(0x010) = iar;
+        gicc_set(0x010, iar);
         return;
     }
 
@@ -84,24 +86,23 @@ void irq_dispatch(uint32_t hint) {
      * Each core has its own IRQ-source register (local_base + 0x60 + 4*core). */
     if (!local_irq_src0_addr) return;
     uint32_t cpu = arch_get_cpu_ctx()->cpu_id;
-    uint32_t src = *(volatile uint32_t *)(uintptr_t)(local_irq_src0_addr + 4 * cpu);
+    uint32_t src = reg_read32(local_irq_src0_addr + 4 * cpu);
     if (src & (1 << 3))
         irq_handle(27);
 }
 
 void irqchip_secondary_init(uint64_t cpu_base) {
-    volatile uint32_t *cc = (volatile uint32_t *)(uintptr_t)cpu_base;
-    cc[0x004 / 4] = 0xF0;  /* GICC_PMR */
-    cc[0x000 / 4] = 1;      /* GICC_CTRL: enable */
+    reg_write32(cpu_base + 0x004, 0xF0);  /* GICC_PMR */
+    reg_write32(cpu_base + 0x000, 1);     /* GICC_CTRL: enable */
     uint64_t cpu = arch_get_cpu_ctx()->cpu_id;
     if (cpu < GIC_CPUS) cpu_bit[cpu] = own_bit();
     /* Enable PPI 27 (virtual timer) and SGI 0 — banked per-CPU in ISENABLER0 */
-    GICD(0x100) |= (1u << 27) | (1u << 0);
+    gicd_set(0x100, (1u << 27) | (1u << 0));
 }
 
 /* a level nobody lowers would interrupt forever */
 void irqchip_mask_unhandled(uint32_t irq) {
-    GICD(0x180 + (irq / 32) * 4) = 1u << (irq % 32);
+    gicd_set(0x180 + (irq / 32) * 4, 1u << (irq % 32));
 }
 
 /* GICD_ICFGR: two bits for each interrupt, the upper one says edge. The first 32
@@ -109,12 +110,12 @@ void irqchip_mask_unhandled(uint32_t irq) {
 void irqchip_set_edge(uint32_t irq, int edge) {
     uint32_t reg = 0xC00 + (irq / 16) * 4, bit = 2u << (irq % 16 * 2);
     if (irq < 32) return;
-    GICD(reg) = edge ? GICD(reg) | bit : GICD(reg) & ~bit;
+    gicd_set(reg, edge ? gicd(reg) | bit : gicd(reg) & ~bit);
 }
 
 /* GICD_SGIR: interrupt 0 to the CPUs in the list */
 void irqchip_ipi(int cpu_id) {
-    if (cpu_id >= 0 && cpu_id < GIC_CPUS) GICD(0xF00) = (uint32_t)cpu_bit[cpu_id] << 16;
+    if (cpu_id >= 0 && cpu_id < GIC_CPUS) gicd_set(0xF00, (uint32_t)cpu_bit[cpu_id] << 16);
 }
 
 /* The GIC's binding: kind (0 shared, 1 private to a CPU), number within its

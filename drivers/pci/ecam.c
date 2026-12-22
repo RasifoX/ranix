@@ -60,7 +60,7 @@ void arch_pci_cfg_write32(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg, uin
 void arch_pci_cfg_write8(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg, uint8_t v)
 {
 	volatile uint8_t *p = cfg_at(bus, dev, fn, reg);
-	if (p) *p = v;
+	if (p) reg_write8((uintptr_t)p, v);
 }
 
 /* ── interrupt pins ─────────────────────────────────────────────────────── */

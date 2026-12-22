@@ -19,6 +19,27 @@
 #define smp_wmb() __asm__ volatile("dmb oshst" ::: "memory")
 #define cpu_relax() __asm__ volatile("yield" ::: "memory")
 #define ARCH_STACK_ALIGN 16      /* a C function's frame; the ABI has it that way */
+
+/* Device registers: one plain load or store each. A hypervisor that emulates the device
+ * cannot decode the forms that also move the pointer, which the compiler likes in loops. */
+#define ARCH_REG_ACCESS
+#define REG_ACCESS(bits, insn, reg) \
+static inline uint##bits##_t reg_read##bits(uint64_t addr) \
+{ \
+	uint##bits##_t v; \
+	__asm__ volatile("ldr" insn " %" reg "0, [%1]" : "=r"(v) : "r"(addr)); \
+	return v; \
+} \
+static inline void reg_write##bits(uint64_t addr, uint##bits##_t val) \
+{ \
+	__asm__ volatile("str" insn " %" reg "0, [%1]" :: "r"(val), "r"(addr)); \
+}
+REG_ACCESS(8, "b", "w")
+REG_ACCESS(16, "h", "w")
+REG_ACCESS(32, "", "w")
+REG_ACCESS(64, "", "x")
+#undef REG_ACCESS
+
 #define arch_flush_icache() __asm__ volatile("dsb ish; ic iallu; dsb ish; isb" ::: "memory")
 
 /* Freshly written instructions at [va, va+len) (a kernel mapping) made visible

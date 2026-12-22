@@ -33,16 +33,16 @@ enum {
 typedef struct {
 	volatile uint8_t *isr, *notify, *device;
 	uint32_t notify_len, notify_mul, device_len;
-	volatile uint16_t *bell[QUEUES];
+	volatile uint8_t *bell[QUEUES];
 } vpci_t;
 
-static uint8_t  rd8(virtio_dev_t *d, unsigned r)  { return d->regs[r]; }
-static uint16_t rd16(virtio_dev_t *d, unsigned r) { return *(volatile uint16_t *)(d->regs + r); }
-static uint32_t rd32(virtio_dev_t *d, unsigned r) { return *(volatile uint32_t *)(d->regs + r); }
+static uint8_t  rd8(virtio_dev_t *d, unsigned r)  { return reg_read8((uintptr_t)d->regs + r); }
+static uint16_t rd16(virtio_dev_t *d, unsigned r) { return reg_read16((uintptr_t)d->regs + r); }
+static uint32_t rd32(virtio_dev_t *d, unsigned r) { return reg_read32((uintptr_t)d->regs + r); }
 /* everything written to memory before is there for the device to see */
-static void wr8(virtio_dev_t *d, unsigned r, uint8_t v)   { smp_mb(); d->regs[r] = v; }
-static void wr16(virtio_dev_t *d, unsigned r, uint16_t v) { smp_mb(); *(volatile uint16_t *)(d->regs + r) = v; }
-static void wr32(virtio_dev_t *d, unsigned r, uint32_t v) { smp_mb(); *(volatile uint32_t *)(d->regs + r) = v; }
+static void wr8(virtio_dev_t *d, unsigned r, uint8_t v)   { smp_mb(); reg_write8((uintptr_t)d->regs + r, v); }
+static void wr16(virtio_dev_t *d, unsigned r, uint16_t v) { smp_mb(); reg_write16((uintptr_t)d->regs + r, v); }
+static void wr32(virtio_dev_t *d, unsigned r, uint32_t v) { smp_mb(); reg_write32((uintptr_t)d->regs + r, v); }
 
 static void wr64(virtio_dev_t *d, unsigned r, uint64_t v)
 {
@@ -86,7 +86,7 @@ static int vpci_queue_set(virtio_dev_t *d, unsigned index, uint32_t size, uint64
 	wr16(d, C_QUEUE_SEL, (uint16_t)index);
 	uint64_t bell = (uint64_t)rd16(d, C_QUEUE_NOTIFY) * p->notify_mul;
 	if (index >= QUEUES || bell + 2 > p->notify_len) return -1;
-	p->bell[index] = (volatile uint16_t *)(p->notify + bell);
+	p->bell[index] = p->notify + bell;
 	wr16(d, C_QUEUE_SIZE, (uint16_t)size);
 	wr16(d, C_QUEUE_MSIX, NO_VECTOR);
 	wr64(d, C_QUEUE_DESC, desc);
@@ -100,26 +100,26 @@ static void vpci_notify(virtio_dev_t *d, unsigned index)
 {
 	vpci_t *p = d->bus;
 	smp_mb();
-	*p->bell[index] = (uint16_t)index;
+	reg_write16((uintptr_t)p->bell[index], (uint16_t)index);
 }
 
 /* reading it takes the reason back and lowers the line */
-static uint32_t vpci_isr(virtio_dev_t *d) { return *((vpci_t *)d->bus)->isr; }
+static uint32_t vpci_isr(virtio_dev_t *d) { return reg_read8((uintptr_t)((vpci_t *)d->bus)->isr); }
 
 /* read again when the device changed it meanwhile */
 static void vpci_config(virtio_dev_t *d, unsigned off, void *buf, unsigned len)
 {
 	vpci_t *p = d->bus;
-	volatile uint8_t *r = p->device + off;
+	uintptr_t r = (uintptr_t)p->device + off;
 	uint8_t gen;
 	if (!p->device || off + len > p->device_len) { memset(buf, 0, len); return; }
 	do {
 		gen = rd8(d, C_GENERATION);
 		smp_mb();
-		if (len == 8) for (int i = 0; i < 2; i++) ((uint32_t *)buf)[i] = ((volatile uint32_t *)r)[i];
-		else if (len == 4) *(uint32_t *)buf = *(volatile uint32_t *)r;
-		else if (len == 2) *(uint16_t *)buf = *(volatile uint16_t *)r;
-		else for (unsigned i = 0; i < len; i++) ((uint8_t *)buf)[i] = r[i];
+		if (len == 8) for (int i = 0; i < 2; i++) ((uint32_t *)buf)[i] = reg_read32(r + 4 * (unsigned)i);
+		else if (len == 4) *(uint32_t *)buf = reg_read32(r);
+		else if (len == 2) *(uint16_t *)buf = reg_read16(r);
+		else for (unsigned i = 0; i < len; i++) ((uint8_t *)buf)[i] = reg_read8(r + i);
 		smp_mb();
 	} while (gen != rd8(d, C_GENERATION));
 }

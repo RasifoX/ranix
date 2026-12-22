@@ -31,13 +31,13 @@ enum {
 };
 #define MAGIC 0x74726976u                              /* "virt" */
 
-static uint32_t rd(virtio_dev_t *d, unsigned r) { return *(volatile uint32_t *)(d->regs + r); }
+static uint32_t rd(virtio_dev_t *d, unsigned r) { return reg_read32((uintptr_t)d->regs + r); }
 
 /* everything written to memory before is there for the device to see */
 static void wr(virtio_dev_t *d, unsigned r, uint32_t v)
 {
 	smp_mb();
-	*(volatile uint32_t *)(d->regs + r) = v;
+	reg_write32((uintptr_t)d->regs + r, v);
 }
 
 static uint8_t mmio_status(virtio_dev_t *d) { return (uint8_t)rd(d, R_STATUS); }
@@ -114,8 +114,8 @@ static void mmio_config(virtio_dev_t *d, unsigned off, void *buf, unsigned len)
 		smp_mb();
 		if (len == 8) for (int i = 0; i < 2; i++) ((uint32_t *)buf)[i] = rd(d, R_CONFIG + off + 4 * (unsigned)i);
 		else if (len == 4) *(uint32_t *)buf = rd(d, R_CONFIG + off);
-		else if (len == 2) *(uint16_t *)buf = *(volatile uint16_t *)(d->regs + R_CONFIG + off);
-		else for (unsigned i = 0; i < len; i++) b[i] = d->regs[R_CONFIG + off + i];
+		else if (len == 2) *(uint16_t *)buf = reg_read16((uintptr_t)d->regs + R_CONFIG + off);
+		else for (unsigned i = 0; i < len; i++) b[i] = reg_read8((uintptr_t)d->regs + R_CONFIG + off + i);
 		smp_mb();
 	} while (d->version > 1 && gen != rd(d, R_CONFIG_GEN));
 }
