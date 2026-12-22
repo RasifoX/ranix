@@ -8,6 +8,7 @@
 #include <kernel/hal.h>
 #include <kernel/mm/vm.h>
 #include <kernel/mm/buddy.h>
+#include <kernel/mm/heap.h>
 #include <kernel/lib/string.h>
 #include <kernel/kprintf.h>
 #include <kernel/hwdiag.h>

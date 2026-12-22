@@ -28,11 +28,23 @@ void sl_reset_input(serial_line_t *l)
 	l->eh = l->et = 0;
 }
 
-void sl_init(serial_line_t *l)
+void sl_disc_changed(serial_line_t *l, int num)
+{
+	uint64_t f = spin_lock_irq(&l->lock);
+	l->line = (uint8_t)num;
+	l->stopped &= (uint8_t)~SL_STOP_CHAR;     /* another discipline hears no ^Q */
+	l->throttled = 0;
+	sl_reset_input(l);
+	spin_unlock_irq(&l->lock, f);
+	wake_up(&l->rxq);
+}
+
+void sl_init(serial_line_t *l, const tty_line_ops_t *ops, void *tty)
 {
 	memset(l, 0, sizeof *l);
 	l->lock = (spinlock_t)SPINLOCK_INIT;
 	wait_queue_init(&l->rxq);
+	tty_line_init(&l->disc, ops, tty);
 	l->hups = 1;
 	sl_defaults(l, 9600);
 }
@@ -415,7 +427,9 @@ ssize_t sl_read(serial_line_t *l, vfs_file_t *f, void *tty, vfs_fops_t *fops, vo
 {
 	uint8_t k[512];
 	size_t want = len > sizeof k ? sizeof k : len;
-	if (!want) return 0;
+	if (!want || sl_file_dead(l, f)) return 0;
+	ssize_t dr;
+	if (tty_line_read(&l->disc, buf, len, &dr)) return dr;
 	int r = jobctl(l, tty, fops, SIGTTIN);
 	if (r < 0) return r;
 	uint64_t fl = spin_lock_irq(&l->lock);
@@ -443,14 +457,22 @@ ssize_t sl_read(serial_line_t *l, vfs_file_t *f, void *tty, vfs_fops_t *fops, vo
 	return (ssize_t)n;
 }
 
-int sl_poll(serial_line_t *l, vfs_file_t *f)
+int sl_poll(serial_line_t *l, vfs_file_t *f, int room)
 {
-	if (l->gone || sl_file_dead(l, f)) return 0x0001 | 0x0010;   /* POLLIN | POLLHUP */
+	int out = room ? 0x0004 : 0, r;                                    /* POLLOUT */
+	if (l->gone || sl_file_dead(l, f)) return 0x0001 | 0x0010 | out;   /* POLLIN | POLLHUP */
+	if (tty_line_poll(&l->disc, &r)) return r;
 	uint64_t fl = spin_lock_irq(&l->lock);
 	/* with VTIME a read returns on the first byte, so one byte is readable */
 	int eof, in = (l->lflag & SL_ICANON) || !l->cc[SL_VTIME] ? ready(l, SL_RXBUF, &eof) != 0 : sl_avail(l) != 0;
 	spin_unlock_irq(&l->lock, fl);
-	return in ? 0x0001 : 0;
+	return (in ? 0x0001 : 0) | out;
+}
+
+int sl_disc_write(serial_line_t *l, vfs_file_t *f, const void *buf, size_t len, ssize_t *ret)
+{
+	*ret = -EIO;
+	return l->gone || sl_file_dead(l, f) || tty_line_write_file(&l->disc, buf, len, ret);
 }
 
 int sl_write_check(serial_line_t *l, vfs_file_t *f, void *tty, vfs_fops_t *fops)
@@ -614,7 +636,7 @@ static int winsize_set(serial_line_t *l, uint64_t arg)
 
 int sl_ioctl(serial_line_t *l, void *tty, vfs_fops_t *fops, uint32_t cmd, uint64_t arg, int *ret)
 {
-	if (tty_ldisc_ioctl(cmd, arg, ret)) return 1;
+	if (tty_line_ioctl(&l->disc, cmd, arg, ret)) return 1;
 	switch (cmd) {
 	case TIOCSCTTY: case TIOCGPGRP: case TIOCSPGRP: case TIOCNOTTY: case TIOCGSID:
 		*ret = ctty_ioctl(l, tty, fops, cmd, arg);

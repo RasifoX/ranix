@@ -48,7 +48,7 @@ typedef struct uart_ops {
 	uint32_t (*get_mctrl)(struct uart_port *p);        /* the input lines */
 	void     (*set_break)(struct uart_port *p, int on);
 	/* tx_lock held: send what uart_tx_next gives, and either all of it or have
-	 * an interrupt come that goes on (and wakes tx_wq when there is room) */
+	 * an interrupt come that goes on (and says serial_tx_room when there is some) */
 	void     (*tx_start)(struct uart_port *p);
 	int      (*tx_idle)(struct uart_port *p);          /* the last bit has left */
 } uart_ops_t;
@@ -78,6 +78,7 @@ typedef struct uart_port {
 	wait_queue_t      dcd_wq;
 	spinlock_t        rx_lock;
 	uint8_t           rx_took;      /* this round brought the line a byte */
+	uint8_t           dn, dbuf[64]; /* this round's bytes for a line discipline other than N_TTY */
 
 	spinlock_t        tx_lock;
 	wait_queue_t      tx_wq;
@@ -113,6 +114,7 @@ int  serial_rx_begin(uart_port_t *p, uint64_t *flags);
 void serial_rx(uart_port_t *p, uint8_t c, int how);
 void serial_rx_end(uart_port_t *p, uint64_t flags);
 void serial_dcd(uart_port_t *p, int on);     /* the carrier came or went */
+void serial_tx_room(uart_port_t *p);         /* the queue has room again; tx_lock not held */
 
 /* The kernel port's bytes read by polling (uart_getc): 1 when a program has the
  * port open and got it, 0 when it is the VT's. done: after the last. */

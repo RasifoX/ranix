@@ -5,6 +5,7 @@
 #include <kernel/termios_abi.h>
 #include <kernel/vfs.h>
 #include <kernel/tty/tty_core.h>
+#include <kernel/tty/ldisc.h>
 #include <kernel/mm/heap.h>
 #include <kernel/sync.h>
 #include <kernel/lib/string.h>
@@ -26,6 +27,13 @@
  * through canonical line buffering (ICANON), echo, ERASE/^U editing, ^D EOF and
  * ISIG signal chars before a slave read sees them; slave writes get ONLCR output
  * processing on the way back to the master.
+ *
+ * Either end can carry another line discipline (TIOCSETD, kernel/tty/ldisc.c):
+ * KISS on the slave of a pair whose master a software modem holds, or on the
+ * master of one whose slave a program opens (kissattach /dev/ptmx). What the
+ * other end writes then goes to the discipline as it is, and what the
+ * discipline sends is what the other end reads. It stays until the master
+ * closes, whoever has the slave open, as on Linux.
  */
 
 vfs_fops_t *pts_fops_ptr(void);   /* the slave ops, defined below */
@@ -132,6 +140,7 @@ typedef struct {
 	uid_t        owner;      /* who opened the master: only they (or root) open the slave */
 	int          pkt;        /* TIOCPKT: master reads start with a control byte */
 	uint8_t      pkt_ctrl;   /* TIOCPKT_* status not yet read by the master */
+	tty_line_t   sline, mline;   /* the slave's and the master's line discipline */
 } pty_t;
 
 static pty_t     *ptys[PTY_LIMIT];     /* made on first use, kept (see PTY_LIMIT) */
@@ -452,6 +461,87 @@ static ssize_t ldisc_output(pty_t *p, const void *src, size_t len, int nb)
 	return (ssize_t)done;
 }
 
+/* ── a line discipline on one end ────────────────────────────── */
+
+/* What the slave's discipline sends: for the master's reader, or for the
+ * discipline there. As much as output may wait (PTY_PENDING_MAX); the master's
+ * next read tells it there is room again. */
+static int sline_write(void *tty, const uint8_t *b, int n)
+{
+	pty_t *p = tty;
+	if (n <= 0) return 0;
+	if (tty_line_receive(&p->mline, b, (size_t)n)) return n;
+	if (!p->master_open) return -EIO;
+	ring_grow(p, &p->s2m, (uint32_t)n);
+	uint64_t f = spin_lock_irq(&p->lock);
+	int done = 0;
+	while (done < n && r_free(&p->s2m)) ring_put(&p->s2m, b[done++]);
+	spin_unlock_irq(&p->lock, f);
+	if (done) {
+		wake_up(&p->s2m_wait);
+		poll_notify();
+	}
+	return done;
+}
+
+/* What the master's discipline sends: typed at the slave, so its N_TTY takes
+ * it (a program that wants the bytes sets raw mode), or its discipline. */
+static int mline_write(void *tty, const uint8_t *b, int n)
+{
+	pty_t *p = tty;
+	if (n <= 0) return 0;
+	if (tty_line_receive(&p->sline, b, (size_t)n)) return n;
+	ring_grow(p, &p->m2s, (uint32_t)n + ((p->c_lflag & ICANON) ? p->line_len + 1 : 0));
+	int done = (int)ldisc_input(p, b, (size_t)n);
+	if (done < n) p->m2s_blocked = 1;
+	if (done) poll_notify();
+	return done;
+}
+
+/* What one end has not read yet goes, and writers waiting for room hear of it */
+static void unread_drop(pty_t *p, int master)
+{
+	uint64_t f = spin_lock_irq(&p->lock);
+	void *old = ring_reset(master ? &p->s2m : &p->m2s);
+	if (!master) {
+		p->line_len = 0;
+		p->eof = 0;
+	}
+	spin_unlock_irq(&p->lock, f);
+	kfree(old);
+	wake_up(master ? &p->s2m_wait : &p->m2s_wait);
+	poll_notify();
+}
+
+static void sline_changed(void *tty, int num)
+{
+	pty_t *p = tty;
+	p->c_line = (uint8_t)num;
+	unread_drop(p, 0);
+}
+
+/* the master's own termios is nobody's to read */
+static void mline_changed(void *tty, int num) { (void)num; unread_drop(tty, 1); }
+
+static const tty_line_ops_t sline_ops = { .write = sline_write, .changed = sline_changed };
+static const tty_line_ops_t mline_ops = { .write = mline_write, .changed = mline_changed };
+
+/* A write to the end whose peer carries a discipline: all of it goes there at
+ * once, never waiting. cook: the slave's output processing first (ONLCR). */
+static ssize_t line_feed(tty_line_t *to, const uint8_t *kb, size_t n, int cook)
+{
+	uint8_t out[128];
+	size_t m = 0;
+	if (!cook) { tty_line_receive(to, kb, n); return (ssize_t)n; }
+	for (size_t i = 0; i < n; i++) {
+		if (m + 2 > sizeof out) { tty_line_receive(to, out, m); m = 0; }
+		if (kb[i] == '\n') out[m++] = '\r';
+		out[m++] = kb[i];
+	}
+	tty_line_receive(to, out, m);
+	return (ssize_t)n;
+}
+
 static void termios_pack(pty_t *p, uint8_t t[36])
 {
 	memset(t, 0, 36);
@@ -499,30 +589,18 @@ static int pty_flush(pty_t *p, int master, uint64_t arg)
 		spin_unlock_irq(&p->lock, pf);
 		wake_up(&p->s2m_wait);
 	}
-	if (arg == TCOFLUSH) return 0;
-	uint64_t f = spin_lock_irq(&p->lock);
-	void *old = ring_reset(master ? &p->s2m : &p->m2s);
-	if (!master) {
-		p->line_len = 0;
-		p->eof = 0;
-	}
-	spin_unlock_irq(&p->lock, f);
-	kfree(old);
-	wake_up(master ? &p->s2m_wait : &p->m2s_wait);   /* writers waiting for room */
+	if (arg != TCOFLUSH) unread_drop(p, master);
 	return 0;
 }
 
 static int pty_common_ioctl(pty_t *p, int master, uint32_t cmd, uint64_t arg)
 {
+	int lr;
+	if (tty_line_ioctl(master ? &p->mline : &p->sline, cmd, arg, &lr)) return lr;
 	switch (cmd) {
 	case FIONREAD: {
 		int n = pty_inq(p, master);
 		return copy_to_user((void *)(uintptr_t)arg, &n, sizeof(n)) ? -14 : 0;
-	}
-	case TIOCGETD: case TIOCSETD: {
-		int lr = 0;
-		tty_ldisc_ioctl(cmd, arg, &lr);
-		return lr;
 	}
 	case TIOCOUTQ: {   /* nothing is held between the ends (Linux pty: 0) */
 		int n = 0;
@@ -658,6 +736,8 @@ static void pty_reset(pty_t *p, int index, void *drop[2])
 		0x1A, 0x00, 0x12, 0x0F, 0x17, 0x16, 0x00, 0x00, 0x00 };
 	memcpy(p->c_cc, def_cc, NCCS);
 	p->win[0] = 24; p->win[1] = 80; p->win[2] = p->win[3] = 0;
+	tty_line_revive(&p->sline);
+	tty_line_revive(&p->mline);
 }
 
 /* Called under pool_lock: the pair is free again, and its node goes from /dev/pts. */
@@ -697,6 +777,8 @@ static int ptmx_open(vfs_inode_t *inode, vfs_file_t *file, int flags)
 		ring_reset(&p->m2s);
 		ring_reset(&p->s2m);
 		p->lock = (spinlock_t)SPINLOCK_INIT;
+		tty_line_init(&p->sline, &sline_ops, p);
+		tty_line_init(&p->mline, &mline_ops, p);
 		p->index = i;
 		char *name = kmalloc(12);
 		void *node = NULL;
@@ -777,7 +859,7 @@ static ssize_t master_read_pkt(vfs_file_t *file, pty_t *p, void *buf, size_t len
 	                          file->flags & O_NONBLOCK) : 0;
 	if (r > 0) {
 		if (fop_copy_to(buf, kb, (size_t)r + 1)) r = -EFAULT;
-		else { wake_up(&p->s2m_wait); r += 1; }
+		else { wake_up(&p->s2m_wait); tty_line_wakeup(&p->sline); r += 1; }
 	} else if (r == 0 && n > 0 && !p->slave_open) {
 		r = -EIO;
 	}
@@ -788,6 +870,8 @@ static ssize_t master_read_pkt(vfs_file_t *file, pty_t *p, void *buf, size_t len
 static ssize_t master_read(vfs_file_t *file, void *buf, size_t len)
 {
 	pty_t *p = file->priv;
+	ssize_t lr;
+	if (tty_line_read(&p->mline, buf, len, &lr)) return lr;
 	if (p->pkt) return master_read_pkt(file, p, buf, len);
 	size_t n = len < PTY_BOUNCE ? len : PTY_BOUNCE;
 	uint8_t *kb = kmalloc(n ? n : 1);
@@ -797,9 +881,14 @@ static ssize_t master_read(vfs_file_t *file, void *buf, size_t len)
 	kfree(kb);
 	/* drained, and no slave open: the terminal is gone, EIO as on Linux */
 	if (r == 0 && n > 0 && !p->slave_open) return -EIO;
-	if (r > 0) wake_up(&p->s2m_wait);    /* slave writers waiting for room */
+	if (r > 0) {
+		wake_up(&p->s2m_wait);           /* slave writers waiting for room */
+		tty_line_wakeup(&p->sline);
+	}
 	return r;
 }
+static ssize_t sline_feed(pty_t *p, const void *kb, size_t n) { return line_feed(&p->sline, kb, n, 0); }
+
 /* A full m2s makes the writer wait for the slave to read, or EAGAIN with
  * O_NONBLOCK when nothing was taken; a blocking write goes on until all of it
  * is in, as Linux's tty write does. */
@@ -808,7 +897,15 @@ static ssize_t master_write(vfs_file_t *file, const void *buf, size_t len)
 	pty_t *p = file->priv;
 	int nb = file->flags & O_NONBLOCK;
 	size_t done = 0;
+	ssize_t lr;
+	if (tty_line_write_file(&p->mline, buf, len, &lr)) return lr;
 	while (done < len) {
+		if (tty_line_taken(&p->sline)) {   /* the slave's discipline takes it as it is */
+			ssize_t t = ldisc_from_user(p, sline_feed, (const uint8_t *)buf + done, len - done);
+			if (t < 0) return done ? (ssize_t)done : t;
+			done += (size_t)t;
+			continue;
+		}
 		/* room for this input (and a canonical line it may finish) before the
 		 * line discipline takes it under the lock, where nothing can grow */
 		size_t left = len - done;
@@ -895,6 +992,7 @@ static int master_poll(vfs_file_t *file)
 {
 	pty_t *p = file->priv;
 	int r = 0;
+	if (tty_line_poll(&p->mline, &r)) return r | (p->slave_open ? 0 : PTY_POLLHUP);
 	if (r_avail(&p->s2m) > 0) r |= PTY_POLLIN;
 	if (p->pkt && p->pkt_ctrl) r |= PTY_POLLIN | 0x0002;   /* a status to read: POLLPRI too, as Linux */
 	if (!p->slave_open) r |= PTY_POLLIN | PTY_POLLHUP;
@@ -905,6 +1003,10 @@ static int master_poll(vfs_file_t *file)
 static int master_close(vfs_file_t *file)
 {
 	pty_t *p = file->priv;
+	/* the disciplines go first, while the pair is certainly still this one's:
+	 * the slave's loses the other side of its line, as Linux's hangup */
+	tty_line_hangup(&p->mline);
+	tty_line_hangup(&p->sline);
 	/* Clear master_open under p->lock (the slave's EOF read + sleep use it),
 	 * but decide slot reuse under pool_lock so it's atomic against a concurrent
 	 * pts_open / ptmx_open. Order is always pool_lock -> p->lock. */
@@ -960,6 +1062,8 @@ static ssize_t slave_read(vfs_file_t *file, void *buf, size_t len)
 		if (jc < 0) return jc;
 		if (jc == 0) break;
 	}
+	ssize_t lr;
+	if (tty_line_read(&p->sline, buf, len, &lr)) return lr;
 	size_t n = len < PTY_BOUNCE ? len : PTY_BOUNCE;
 	uint8_t *kb = kmalloc(n ? n : 1);
 	if (!kb) return -ENOMEM;
@@ -968,6 +1072,7 @@ static ssize_t slave_read(vfs_file_t *file, void *buf, size_t len)
 	/* room again for a master writer or poller that found none */
 	if (r > 0 && __atomic_exchange_n(&p->m2s_blocked, 0, __ATOMIC_ACQ_REL)) {
 		wake_up(&p->m2s_wait);
+		tty_line_wakeup(&p->mline);
 		poll_notify();
 	}
 	return r;
@@ -983,10 +1088,14 @@ static ssize_t slave_write(vfs_file_t *file, const void *buf, size_t len)
 		}
 	}
 	if (!len) return 0;
+	ssize_t lr;
+	if (tty_line_write_file(&p->sline, buf, len, &lr)) return lr;
 	size_t n = len < PTY_BOUNCE ? len : PTY_BOUNCE;
 	uint8_t *kb = kmalloc(n);
 	if (!kb) return -ENOMEM;
-	ssize_t r = fop_copy_from(kb, buf, n) ? -14 :
+	int cook = (p->c_oflag & OPOST) && (p->c_oflag & ONLCR);
+	ssize_t r = fop_copy_from(kb, buf, n) ? -EFAULT :
+	            tty_line_taken(&p->mline) ? line_feed(&p->mline, kb, n, cook) :
 	            ldisc_output(p, kb, n, file->flags & O_NONBLOCK);
 	kfree(kb);
 	return r;
@@ -1003,6 +1112,7 @@ static int slave_poll(vfs_file_t *file)
 {
 	pty_t *p = file->priv;
 	int r = 0;
+	if (tty_line_poll(&p->sline, &r)) return r | (p->master_open ? 0 : PTY_POLLHUP);
 	if (r_avail(&p->m2s) > 0 || ((p->c_lflag & ICANON) && p->eof))
 		r |= PTY_POLLIN;
 	if (!p->master_open) r |= PTY_POLLIN | PTY_POLLHUP;

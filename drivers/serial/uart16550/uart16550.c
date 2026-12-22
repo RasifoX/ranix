@@ -368,10 +368,7 @@ static void com_service(com_t *c)
 		tx_feed(up);
 		int room = was != up->tx_tail && up->tx_head - up->tx_tail <= UART_TXQ - 512;
 		spin_unlock_irq(&up->tx_lock, f);
-		if (room) {
-			wake_up(&up->tx_wq);
-			poll_notify();
-		}
+		if (room) serial_tx_room(up);
 	}
 }
 

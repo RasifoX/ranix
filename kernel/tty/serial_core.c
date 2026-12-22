@@ -23,6 +23,7 @@
 
 static uart_port_t *ports, *kport;      /* added in order, never removed; the kernel's */
 static vfs_fops_t serial_fops;
+static const tty_line_ops_t disc_ops;
 
 /* ---- the names console= gives ---- */
 
@@ -98,7 +99,7 @@ void serial_port_add(uart_port_t *p)
 	if (p->index >= 10) p->name[n++] = (char)('0' + p->index / 10);
 	p->name[n++] = (char)('0' + p->index % 10);
 	p->name[n] = '\0';
-	sl_init(&p->ln);
+	sl_init(&p->ln, &disc_ops, p);
 	wait_queue_init(&p->dcd_wq);
 	p->cfg = (mutex_t)MUTEX_INIT;
 
@@ -196,11 +197,45 @@ static void tx_drop(uart_port_t *p)
 	wake_up(&p->tx_wq);
 }
 
+void serial_tx_room(uart_port_t *p)
+{
+	wake_up(&p->tx_wq);
+	poll_notify();
+	tty_line_wakeup(&p->ln.disc);
+}
+
+/* A line discipline's bytes, from anywhere: as many as the queue takes. A port
+ * sent by polling empties it at once, so that one takes them all. */
+static int disc_write(void *tty, const uint8_t *b, int n)
+{
+	uart_port_t *p = tty;
+	int done = 0;
+	uint64_t f = spin_lock_irq(&p->tx_lock);
+	while (done < n && p->tx_head - p->tx_tail < UART_TXQ) {
+		while (done < n && p->tx_head - p->tx_tail < UART_TXQ) p->tx[p->tx_head++ % UART_TXQ] = b[done++];
+		p->ops->tx_start(p);
+	}
+	p->txn += (uint32_t)done;
+	spin_unlock_irq(&p->tx_lock, f);
+	return done;
+}
+
+static void disc_changed(void *tty, int num)
+{
+	uart_port_t *p = tty;
+	sl_disc_changed(&p->ln, num);
+	tx_kick(p, 0);
+}
+
+static const tty_line_ops_t disc_ops = { .write = disc_write, .changed = disc_changed };
+
 static ssize_t serial_write(vfs_file_t *f, const void *buf, size_t len)
 {
 	uart_port_t *p = f->priv;
 	uint8_t in[256], out[512];
 	size_t done = 0;
+	ssize_t dr;
+	if (sl_disc_write(&p->ln, f, buf, len, &dr)) return dr;
 	int r = sl_write_check(&p->ln, f, p, &serial_fops);
 	while (r == 0 && done < len) {
 		uint32_t n = len - done > sizeof in ? sizeof in : (uint32_t)(len - done);
@@ -221,9 +256,34 @@ int serial_rx_begin(uart_port_t *p, uint64_t *flags)
 
 static int line_open(const uart_port_t *p) { return __atomic_load_n(&p->opens, __ATOMIC_ACQUIRE) > 0; }
 
+static void disc_input_done(uart_port_t *p)
+{
+	if (p->dn) tty_line_receive(&p->ln.disc, p->dbuf, p->dn);
+	p->dn = 0;
+}
+
+/* A byte for a line discipline other than N_TTY: they go there in pieces, not one
+ * by one. That a byte is damaged is told only if termios asks to look. */
+static void disc_input(uart_port_t *p, uint8_t c, int how)
+{
+	uint32_t i = p->ln.iflag;
+	if (!(p->ln.cflag & SL_CREAD) || (how == UART_BREAK && (i & SL_IGNBRK))) return;
+	if (how == UART_BREAK ? i & (SL_BRKINT | SL_PARMRK) : how && (i & SL_INPCK)) {
+		disc_input_done(p);
+		tty_line_damaged(&p->ln.disc);
+		return;
+	}
+	p->dbuf[p->dn++] = c;
+	if (p->dn == sizeof p->dbuf) disc_input_done(p);
+}
+
 /* a byte for the program that has the port */
 static void line_input(uart_port_t *p, uint8_t c, int how)
 {
+	if (tty_line_taken(&p->ln.disc)) {
+		disc_input(p, c, how);
+		return;
+	}
 	uint64_t f = spin_lock_irq(&p->ln.lock);
 	if (!(p->ln.cflag & SL_CREAD)) {
 		spin_unlock_irq(&p->ln.lock, f);
@@ -253,6 +313,7 @@ void serial_rx(uart_port_t *p, uint8_t c, int how)
 static void line_input_done(uart_port_t *p)
 {
 	uint8_t e[SL_ECHOBUF];
+	disc_input_done(p);
 	if (!p->rx_took) return;
 	p->rx_took = 0;
 	uint32_t n = sl_echo_take(&p->ln, e);
@@ -298,9 +359,11 @@ static void set_mctrl(uart_port_t *p, uint32_t m)
 	p->ops->set_mctrl(p, m);
 }
 
+/* From an interrupt too, when the carrier went */
 static void hangup(uart_port_t *p, int signals)
 {
 	sl_hangup(&p->ln, p, signals);
+	tty_line_hangup_soon(&p->ln.disc, 1);
 	tx_drop(p);
 }
 
@@ -377,6 +440,7 @@ static int serial_close(vfs_file_t *f)
 	uart_port_t *p = f->priv;
 	if (!p) return 0;
 	mutex_lock(&p->cfg);
+	if (p->opens == 1) tty_line_release(&p->ln.disc);
 	if (p->opens == 1 && p->ln.stopped) tx_drop(p);          /* nobody is left to let it go */
 	if (p->opens == 1) tx_drain(p, 30ULL * 1000000000ULL);   /* what was written still goes out */
 	if (__atomic_sub_fetch(&p->opens, 1, __ATOMIC_RELEASE) == 0) last_close(p);
@@ -397,9 +461,7 @@ static ssize_t serial_read(vfs_file_t *f, void *buf, size_t len)
 static int serial_poll(vfs_file_t *f)
 {
 	uart_port_t *p = f->priv;
-	int r = sl_poll(&p->ln, f);
-	/* room for a chunk of any write */
-	return r | (UART_TXQ - (p->tx_head - p->tx_tail) >= 512 ? 0x0004 : 0);
+	return sl_poll(&p->ln, f, UART_TXQ - (p->tx_head - p->tx_tail) >= 512);   /* a chunk of any write */
 }
 
 /* ---- ioctl ---- */
@@ -590,7 +652,7 @@ static int serial_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
 	uint8_t c;
 	int r;
 	if (sl_file_dead(&p->ln, f)) return cmd == 0x5410 /* TIOCSPGRP */ ? -ENOTTY : -EIO;
-	if (termios_ioctl(p, cmd, arg, &r) || sl_ioctl(&p->ln, p, &serial_fops, cmd, arg, &r)) return r;
+	if (sl_ioctl(&p->ln, p, &serial_fops, cmd, arg, &r) || termios_ioctl(p, cmd, arg, &r)) return r;
 	switch (cmd) {
 	case TIOCMGET: case TIOCMBIS: case TIOCMBIC: case TIOCMSET:
 		return mctrl_ioctl(p, cmd, arg);

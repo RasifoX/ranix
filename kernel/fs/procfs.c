@@ -1638,7 +1638,7 @@ static int fill_sysctl(char *tmp, size_t sz, int type)
 	case PROC_F_SYS_RANIX_NETCON: n = netconsole_show(tmp, (int)sz); break;
 	case PROC_F_SYS_RANIX_DEADLINE: { pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)(wdog_deadline_left ? wdog_deadline_left() : 0)); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_TTY_DRIVERS: n = serial_drivers(tmp, (int)sz); break;
-	case PROC_F_TTY_LDISCS: { pb_t b = {tmp,sz}; pb_str(&b,"n_tty       0\n"); n=(int)(sz-b.rem); } break;
+	case PROC_F_TTY_LDISCS: n = tty_ldiscs_list(tmp, (int)sz); break;
 	case PROC_F_INPUT_DEVICES: n = input_dev_proc_devices(tmp, (int)sz); break;
 	case PROC_F_INPUT_HANDLERS: {   /* what listens to the devices, and its nodes' first minor */
 		pb_t b = {tmp,sz};

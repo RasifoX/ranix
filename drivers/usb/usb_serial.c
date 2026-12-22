@@ -23,7 +23,9 @@
  * (kernel/tty/serial_line.c, the same for every serial port), and the port can be
  * a session's controlling terminal, so a getty or a shell can run on a board's
  * console. Bits that are not done are cleared, so TCGETS shows what the port
- * really does.
+ * really does. Another line discipline (kernel/tty/ldisc.c: KISS for a packet
+ * radio modem) gets the received bytes itself; what it sends waits in a queue of
+ * its own that the usbd thread writes out.
  *
  * Plug and pull: a node, once made, stays registered (like usb0); it is hidden
  * while nothing is behind it, and a new board takes the first free name of its
@@ -41,6 +43,7 @@
 #define US_RXLEN  512
 #define US_TXOFF  3072          /* in d->dma: the bulk OUT buffer */
 #define US_TXLEN  1024
+#define US_TXQ    4096          /* a line discipline's bytes on their way out; a power of two */
 
 typedef struct userial {
 	char       name[12];        /* "ttyACM0": devfs keeps a pointer to it */
@@ -55,6 +58,9 @@ typedef struct userial {
 
 	uint8_t      xchar;         /* a ^S or ^Q usbd sends the other end */
 	serial_line_t ln;           /* the terminal: buffer, termios, session */
+	uint8_t     *txq;           /* US_TXQ bytes, NULL when there was no memory; ln.lock */
+	uint32_t     txh, txt;      /* free-running; txt goes out next */
+	mutex_t      open_lock;     /* open and close as a whole; taken before usb_lock */
 } userial_t;
 
 static userial_t g_ser[US_PORTS];
@@ -64,13 +70,32 @@ static int ser_xmit(userial_t *s, const uint8_t *p, uint32_t n);
 
 static volatile int ser_kick;   /* echoed bytes wait for usbd */
 
-/* From usbd, controller lock held: what each port has to echo, onto the wire. */
+/* What s's line discipline sends: a twentieth of a second a round, so that the
+ * controller is free in between; the kick brings the next. */
+static void ser_disc_out(userial_t *s)
+{
+	uint8_t b[SL_ECHOBUF];
+	uint32_t n = 0, most = (s->ln.ospeed ? s->ln.ospeed : 9600) / 200;
+	if (most < 16) most = 16;
+	if (most > sizeof b) most = sizeof b;
+	uint64_t f = spin_lock_irq(&s->ln.lock);
+	while (n < most && s->txt != s->txh) b[n++] = s->txq[s->txt++ % US_TXQ];
+	if (s->txt != s->txh) ser_kick = 1;
+	spin_unlock_irq(&s->ln.lock, f);
+	if (!n) return;
+	if (s->dev) ser_xmit(s, b, n);
+	tty_line_wakeup(&s->ln.disc);
+}
+
+/* From usbd, controller lock held: what each port has to echo and what its line
+ * discipline sends, onto the wire. */
 static void ser_echo_out(void)
 {
 	for (int i = 0; i < US_PORTS; i++) {
 		userial_t *s = &g_ser[i];
 		uint8_t b[SL_ECHOBUF];
 		if (!s->registered) continue;
+		ser_disc_out(s);
 		uint8_t x = __atomic_exchange_n(&s->xchar, 0, __ATOMIC_ACQ_REL);
 		if (x && s->dev) ser_xmit(s, &x, 1);
 		uint32_t n = sl_echo_take(&s->ln, b);
@@ -121,7 +146,7 @@ static void ser_xchar(userial_t *s, uint8_t c)
 	ser_kick = 1;
 }
 
-/* Received bytes through the line discipline. The last signal they raised, or 0. */
+/* Received bytes through N_TTY. The last signal they raised, or 0. */
 static int ser_put(userial_t *s, const uint8_t *p, uint32_t n)
 {
 	int sig = 0;
@@ -149,15 +174,17 @@ static void ser_rx_event(usb_dev_t *d, uint32_t status)
 	uint32_t n = us_rx_payload(s->desc.kind, s->desc.mps_in, d->dma + US_RXOFF, got, &msr);
 	uint64_t f = spin_lock_irq(&s->ln.lock);
 	s->msr = msr;
-	int sig = s->opens ? ser_put(s, d->dma + US_RXOFF, n) : 0;   /* nobody listening: dropped */
+	int taken = tty_line_taken(&s->ln.disc);
+	int sig = s->opens && !taken ? ser_put(s, d->dma + US_RXOFF, n) : 0;   /* nobody listening: dropped */
 	int more = sl_room(&s->ln) >= US_RXLEN;
 	if (!more) s->rx_paused = 1;
 	pid_t fg = s->ln.fg_pgrp;
 	spin_unlock_irq(&s->ln.lock, f);
 	if (sig && fg > 0) task_signal_pgrp(fg, sig);
 	ser_xchar(s, sl_flow_char(&s->ln));
+	if (taken) tty_line_receive(&s->ln.disc, d->dma + US_RXOFF, n);
 	if (more) ser_queue_rx(d);
-	if (n) {
+	if (n && !taken) {
 		wake_up(&s->ln.rxq);
 		poll_notify();
 	}
@@ -175,6 +202,8 @@ static void ser_recover(usb_dev_t *d)
 /* ---- plug and pull (controller lock held) ---- */
 
 /* A free name of the kind: one that nothing holds, or a new one. */
+static const tty_line_ops_t ser_disc_ops;
+
 static userial_t *ser_slot(int acm)
 {
 	int count = 0;
@@ -192,7 +221,9 @@ static userial_t *ser_slot(int acm)
 		s->name[6] = (char)('0' + count);
 		s->name[7] = 0;
 		s->acm = (uint8_t)acm;
-		sl_init(&s->ln);
+		sl_init(&s->ln, &ser_disc_ops, s);
+		s->open_lock = (mutex_t)MUTEX_INIT;
+		s->txq = kmalloc(US_TXQ);
 		dev_t rdev = (dev_t)((acm ? 166u : 188u) << 8 | (uint32_t)count);
 		devfs_register_device_gid_priv(s->name, S_IFCHR | 0660, DEVFS_GID_DIALOUT, rdev, &ser_fops, s);
 		s->registered = 1;
@@ -232,7 +263,9 @@ static int serial_attach(usb_dev_t *d, const us_desc_t *u, uint8_t cfgval)
 	uint64_t f = spin_lock_irq(&s->ln.lock);
 	sl_defaults(&s->ln, 9600);
 	s->ln.gone = 0;
+	s->txh = s->txt = 0;
 	spin_unlock_irq(&s->ln.lock, f);
+	tty_line_revive(&s->ln.disc);
 	s->desc = *u;
 	s->dtr = s->rts = 0;
 	s->excl = 0;
@@ -256,6 +289,7 @@ static void ser_unplug(usb_dev_t *d)
 	pid_t fg = s->ln.fg_pgrp;
 	s->ln.fg_pgrp = 0;
 	tty_hangup(s, fg);                     /* its session loses its terminal: SIGHUP */
+	tty_line_hangup_soon(&s->ln.disc, 0);  /* its close may wait for those who wait for usb_lock */
 	wake_up(&s->ln.rxq);
 	poll_notify();
 }
@@ -265,7 +299,11 @@ static void ser_unplug(usb_dev_t *d)
 static int ser_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 {
 	userial_t *s = in->priv;
-	if (mutex_lock_killable(&usb_lock)) return -EINTR;
+	if (mutex_lock_killable(&s->open_lock)) return -EINTR;
+	if (mutex_lock_killable(&usb_lock)) {
+		mutex_unlock(&s->open_lock);
+		return -EINTR;
+	}
 	usb_dev_t *d = s->dev;
 	int r = 0;
 	if (!d) {
@@ -287,6 +325,7 @@ static int ser_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 		}
 	}
 	mutex_unlock(&usb_lock);
+	mutex_unlock(&s->open_lock);
 	if (r) return r;
 	f->priv = s;
 	f->hup_gen = s->ln.hups;
@@ -298,6 +337,8 @@ static int ser_close(vfs_file_t *f)
 {
 	userial_t *s = f->priv;
 	if (!s) return 0;
+	mutex_lock(&s->open_lock);
+	if (s->opens == 1) tty_line_release(&s->ln.disc);
 	mutex_lock(&usb_lock);
 	if (--s->opens == 0) {
 		s->excl = 0;
@@ -312,6 +353,7 @@ static int ser_close(vfs_file_t *f)
 		}
 	}
 	mutex_unlock(&usb_lock);
+	mutex_unlock(&s->open_lock);
 	f->priv = 0;
 	return 0;
 }
@@ -354,6 +396,8 @@ static ssize_t ser_write(vfs_file_t *f, const void *buf, size_t len)
 	const uint8_t *u = buf;
 	uint8_t in[US_TXLEN / 2], out[US_TXLEN];
 	size_t done = 0;
+	ssize_t dr;
+	if (sl_disc_write(&s->ln, f, buf, len, &dr)) return dr;
 	int w = sl_write_check(&s->ln, f, s, &ser_fops);
 	if (w) return w;
 	while (done < len) {
@@ -378,8 +422,25 @@ static ssize_t ser_write(vfs_file_t *f, const void *buf, size_t len)
 static int ser_poll(vfs_file_t *f)
 {
 	userial_t *s = f->priv;
-	return sl_poll(&s->ln, f) | (s->dev ? 0x0004 : 0);      /* POLLOUT: a write waits its own turn */
+	return sl_poll(&s->ln, f, s->dev != NULL);              /* a write waits its own turn */
 }
+
+/* A line discipline's bytes, from anywhere: queued for the usbd thread */
+static int ser_disc_write(void *tty, const uint8_t *b, int n)
+{
+	userial_t *s = tty;
+	if (!s->dev || !s->txq) return -EIO;
+	uint64_t f = spin_lock_irq(&s->ln.lock);
+	int done = 0;
+	while (done < n && s->txh - s->txt < US_TXQ) s->txq[s->txh++ % US_TXQ] = b[done++];
+	spin_unlock_irq(&s->ln.lock, f);
+	if (done) ser_kick = 1;
+	return done;
+}
+
+static void ser_disc_changed(void *tty, int num) { sl_disc_changed(&((userial_t *)tty)->ln, num); }
+
+static const tty_line_ops_t ser_disc_ops = { .write = ser_disc_write, .changed = ser_disc_changed };
 
 #include "usb_serial_ioctl.c"
 

@@ -8,13 +8,18 @@
 #include <uapi/types.h>
 #include <kernel/sync.h>
 #include <kernel/vfs.h>
+#include <kernel/tty/ldisc.h>
 
 /* The terminal half of a serial port, whatever the wire: the line discipline
  * (input flags, signal characters, canonical editing, echo), the buffer readers
  * take from, termios, the window size and the controlling terminal. Every
  * serial port has one: the machine's UARTs (kernel/tty/serial_core.c) and the
  * USB adapters (drivers/usb/usb_serial.c). The driver brings bytes in
- * (sl_input) and takes the echo out (sl_echo_take). */
+ * (sl_input) and takes the echo out (sl_echo_take).
+ *
+ * That is N_TTY. TIOCSETD puts another line discipline on the port (ldisc.h: KISS
+ * for a packet radio modem, PPP): the driver then hands tty_line_receive the
+ * bytes instead, and read, write, poll and ioctl are the discipline's. */
 
 #define SL_RXBUF   8192
 #define SL_LINE    4096         /* a canonical line held until it ends */
@@ -94,13 +99,17 @@ typedef struct serial_line {
 	uint32_t     eh, et;
 	pid_t        fg_pgrp;       /* foreground group, when a session's terminal */
 	uint32_t     hups;          /* hangups so far, from 1: a file opened before the last is dead */
+	tty_line_t   disc;          /* the line discipline, when not N_TTY; its own lock */
 } serial_line_t;
 
 /* who holds the output: ^S of the other end (IXON), a program (TCOOFF) */
 #define SL_STOP_CHAR 1
 #define SL_STOP_PROG 2
 
-void sl_init(serial_line_t *l);
+/* ops, tty: how another line discipline writes to the port (tty_line_init) */
+void sl_init(serial_line_t *l, const tty_line_ops_t *ops, void *tty);
+/* For tty_line_ops_t.changed: what N_TTY held is gone, num is c_line now */
+void sl_disc_changed(serial_line_t *l, int num);
 /* What a fresh port is, as on Linux: 8N1, CREAD, HUPCL, CLOCAL, ICRNL, IXON,
  * OPOST+ONLCR, canonical input with echo and signal characters, at baud. */
 void sl_defaults(serial_line_t *l, uint32_t baud);
@@ -129,7 +138,9 @@ uint32_t sl_output(const serial_line_t *l, const uint8_t *in, uint32_t n, uint8_
 /* read(2) and poll(2) of a port open as f. tty and fops: what the port is as a
  * controlling terminal (process->ctty), for the job control check. */
 ssize_t sl_read(serial_line_t *l, vfs_file_t *f, void *tty, vfs_fops_t *fops, void *buf, size_t len);
-int     sl_poll(serial_line_t *l, vfs_file_t *f);
+int     sl_poll(serial_line_t *l, vfs_file_t *f, int room);   /* room: a write could send now */
+/* write(2) when another discipline has the line: 1, its result in *ret. First of all */
+int     sl_disc_write(serial_line_t *l, vfs_file_t *f, const void *buf, size_t len, ssize_t *ret);
 /* may f write now? 0, or -EIO (gone, hung up, an orphan in the background) or the signal's errno */
 int     sl_write_check(serial_line_t *l, vfs_file_t *f, void *tty, vfs_fops_t *fops);
 /* until the output is not held (^S, TCOOFF): 0, or -EAGAIN, -EINTR, -EIO. For a
@@ -145,8 +156,9 @@ void     sl_set(serial_line_t *l, const uint8_t *t, uint32_t cflag, uint32_t spe
 uint32_t sl_baud(uint32_t cflag, uint32_t other);   /* CBAUD's speed; other for BOTHER */
 uint32_t sl_baud_code(uint32_t baud);               /* the CBAUD value naming it, BOTHER for none */
 
-/* The ioctls that are the terminal's alone (window size, controlling terminal,
- * line discipline, bytes waiting): 1 when cmd is one, its result in *ret */
+/* The ioctls of the line discipline, and those that are the terminal's alone
+ * (window size, controlling terminal, bytes waiting): 1 when cmd is one, its
+ * result in *ret. Asked before the driver looks for its own. */
 int sl_ioctl(serial_line_t *l, void *tty, vfs_fops_t *fops, uint32_t cmd, uint64_t arg, int *ret);
 /* open(2) without O_NOCTTY by a session leader that has no terminal takes it */
 void sl_open_ctty(serial_line_t *l, void *tty, vfs_fops_t *fops, int flags);

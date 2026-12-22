@@ -143,6 +143,10 @@
 #define ERFKILL         132   /* Operation not possible due to RF-kill */
 #define EHWPOISON       133   /* Memory page has hardware error */
 
+/* Inside the kernel only, never an answer to a program: an ioctl the one asked
+ * does not have, for the next layer to try */
+#define ENOIOCTLCMD     515
+
 /* A positive errno as the ABI numbers it, for errno written as data to the user
  * (SO_ERROR, io_uring's res, si_errno); a call's own result is renumbered on
  * the way out already. */

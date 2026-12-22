@@ -46,6 +46,8 @@ check "c-ptkill"            "OK"                 "$(timeout 30 /bin/test_ptkill 
 check "c-ptsysret"          "OK"                 "$(timeout 60 /bin/test_ptsysret 2>&1 | last)"
 check "c-errorder"          "OK"                 "$(timeout 30 /bin/test_errorder 2>&1 | last)"
 check "c-termio"            "OK"                 "$(timeout 30 /bin/test_termio 2>&1 | last)"
+check "c-ldisc"             "OK"                 "$(timeout 30 /bin/test_ldisc 2>&1 | last)"
+check "c-ldiscuart"         "OK"                 "$(timeout 30 /bin/test_ldiscuart 2>&1 | tail -1 | sed 's/^SKIP.*/OK/')"
 check "c-ptsmode"           "OK"                 "$(timeout 30 /bin/test_ptsmode 2>&1 | last)"
 check "c-loadavg"           "OK"                 "$(timeout 30 /bin/test_loadavg 2>&1 | last)"
 check "c-loadavgfields"     "OK"                 "$(timeout 30 /bin/test_loadavgfields 2>&1 | last)"
