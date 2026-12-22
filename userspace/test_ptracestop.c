@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 #include <sys/ptrace.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -69,7 +70,7 @@ int main(void)
         return 1;
     }
 
-    /* PEEK a known-mapped word: read the stopped tracee's PC via GETREGS, then
+    /* PEEK a known-mapped word: read the stopped tracee's PC, then
      * PEEKDATA at it — confirms the tracer can read the tracee's memory. */
 #if defined(__x86_64__)
     struct { unsigned long long r[27]; } regs;
@@ -80,7 +81,13 @@ int main(void)
     struct { unsigned long long regs[31], sp, pc, pstate; } regs;
 #endif
     memset(&regs, 0, sizeof(regs));
-    if (ptrace(PTRACE_GETREGS, child, NULL, &regs) < 0) {
+#if defined(__x86_64__) || defined(__mips__)
+    long got = ptrace(PTRACE_GETREGS, child, NULL, &regs);
+#else       /* the newer architectures have the register sets only */
+    struct iovec v = { &regs, sizeof regs };
+    long got = ptrace(PTRACE_GETREGSET, child, (void *)1 /* NT_PRSTATUS */, &v);
+#endif
+    if (got < 0) {
         puts("FAIL: getregs");
         kill(child, SIGKILL); waitpid(child, NULL, 0);
         return 1;

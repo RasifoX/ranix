@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 #include <sys/ptrace.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -25,6 +26,16 @@ struct arm_pt_regs { unsigned long long regs[31]; unsigned long long sp, pc, pst
 typedef struct arm_pt_regs ptrace_regs;
 #define REG_PC(r) ((r).pc)
 #endif
+
+static long get_regs(pid_t pid, ptrace_regs *r)
+{
+#if defined(__x86_64__) || defined(__mips__)
+    return ptrace(PTRACE_GETREGS, pid, NULL, r);
+#else       /* the newer architectures have the register sets only */
+    struct iovec v = { r, sizeof *r };
+    return ptrace(PTRACE_GETREGSET, pid, (void *)1 /* NT_PRSTATUS */, &v);
+#endif
+}
 
 int main(void)
 {
@@ -81,7 +92,7 @@ int main(void)
     /* Read registers */
     ptrace_regs regs;
     memset(&regs, 0, sizeof(regs));
-    if (ptrace(PTRACE_GETREGS, child, NULL, &regs) < 0) {
+    if (get_regs(child, &regs) < 0) {
         puts("FAIL: getregs");
         ptrace(PTRACE_CONT, child, NULL, NULL);
         waitpid(child, NULL, 0);
