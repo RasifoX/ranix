@@ -618,6 +618,7 @@ check "c-namerace"    "OK"            "$(timeout 120 /bin/test_namerace 2>&1 | l
 check "c-renamehook"      "OK"                 "$(timeout 30 /bin/test_renamehook 2>&1 | last)"
 check "c-createhook-shm"  "OK"                 "$(timeout 30 /bin/test_createhook /dev/shm 2>&1 | last)"
 check "c-createhook-ext2" "OK"                 "$(timeout 30 /bin/test_createhook /mnt 2>&1 | last)"
+check "c-ownfile"         "OK"                 "$(timeout 60 /bin/test_ownfile 1 /tmp /dev/shm /dev /mnt 2>&1 | last)"
 check "c-unlinknlink-ext2" "OK"                 "$(timeout 20 /bin/test_unlinknlink /mnt 2>&1 | last)"
 check "c-unlinknlink-shm"  "OK"                 "$(timeout 20 /bin/test_unlinknlink /dev/shm 2>&1 | last)"
 check "c-nameorder"       "OK"                 "$(timeout 60 /bin/test_nameorder /mnt /dev/shm /tmp 2>&1 | last)"

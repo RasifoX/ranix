@@ -187,7 +187,8 @@ static vfs_inode_t *ramfs_file_new(vfs_inode_t *dir, mode_t mode)
 	return in;
 }
 
-static int ramfs_create_locked(vfs_inode_t *dir, const char *name, mode_t mode)
+/* out: as tmpfs_create_open's, the new file counted as open for the open that makes it */
+static int ramfs_create_open_locked(vfs_inode_t *dir, const char *name, mode_t mode, vfs_inode_t **out)
 {
 	ramfs_dir_t *rd = dir->priv;
 	if (!rd) return -1;
@@ -197,6 +198,7 @@ static int ramfs_create_locked(vfs_inode_t *dir, const char *name, mode_t mode)
 	vfs_inode_t *in = ramfs_file_new(dir, mode);
 	if (!in) return -1;
 	if (!rd_add(rd, name, in)) { pagefile_evict(in->priv); ramfs_inode_drop(in); return -1; }
+	if (out) { in->open_refs = 1; *out = in; }
 	return 0;
 }
 
@@ -206,6 +208,7 @@ static int ramfs_tmpfile_locked(vfs_inode_t *dir, mode_t mode, vfs_inode_t **out
 	vfs_inode_t *in = ramfs_file_new(dir, mode);
 	if (!in) return -ENOMEM;
 	in->nlink = 0;
+	in->open_refs = 1;
 	*out = in;
 	return 0;
 }
@@ -447,7 +450,7 @@ static int name params \
 	return r; \
 }
 
-DIR_LOCKED(ramfs_create, (vfs_inode_t *d, const char *n, mode_t m), (d, n, m))
+DIR_LOCKED(ramfs_create_open, (vfs_inode_t *d, const char *n, mode_t m, vfs_inode_t **o), (d, n, m, o))
 DIR_LOCKED(ramfs_tmpfile, (vfs_inode_t *d, mode_t m, vfs_inode_t **o), (d, m, o))
 DIR_LOCKED(ramfs_mknod, (vfs_inode_t *d, const char *n, mode_t m, dev_t v), (d, n, m, v))
 DIR_LOCKED(ramfs_mkdir, (vfs_inode_t *d, const char *n, mode_t m), (d, n, m))
@@ -485,9 +488,15 @@ DIR_LOCKED(ramfs_rename2, (vfs_inode_t *od, const char *on, vfs_inode_t *nd, con
 DIR_LOCKED(ramfs_symlink, (vfs_inode_t *d, const char *n, const char *t), (d, n, t))
 DIR_LOCKED(ramfs_link, (vfs_inode_t *d, const char *n, vfs_inode_t *t), (d, n, t))
 
+static int ramfs_create(vfs_inode_t *dir, const char *name, mode_t mode)
+{
+	return ramfs_create_open(dir, name, mode, NULL);
+}
+
 static vfs_iops_t ramfs_iops = {
 	.lookup   = ramfs_lookup,
 	.create   = ramfs_create,
+	.create_open = ramfs_create_open,
 	.tmpfile  = ramfs_tmpfile,
 	.mkdir    = ramfs_mkdir,
 	.mknod    = ramfs_mknod,

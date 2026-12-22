@@ -1077,6 +1077,15 @@ static int devfs_dir_create(vfs_inode_t *dir, const char *name, mode_t mode)
 	vfs_inode_t *up = upper_for_new(dir, name, &err);
 	return up ? up->iops->create(up, name, mode) : err;
 }
+static int devfs_dir_create_open(vfs_inode_t *dir, const char *name, mode_t mode, vfs_inode_t **out)
+{
+	int err;
+	vfs_inode_t *up = upper_for_new(dir, name, &err);
+	if (!up) return err;
+	int r = up->iops->create_open(up, name, mode, out);
+	if (!r) (*out)->dcache_ok = 1;   /* as in devfs_dir_lookup */
+	return r;
+}
 static int devfs_dir_tmpfile(vfs_inode_t *dir, mode_t mode, vfs_inode_t **out)
 {
 	vfs_inode_t *up = upper_of(dir, 1);
@@ -1136,7 +1145,7 @@ static int devfs_dir_rename(vfs_inode_t *od, const char *on, vfs_inode_t *nd, co
 #define DEVFS_DIR_IOPS { \
 	.lookup  = devfs_dir_lookup,  .readdir = devfs_dir_readdir, .stat    = devfs_stat, \
 	.create  = devfs_dir_create,  .mkdir   = devfs_dir_mkdir,   .mknod   = devfs_dir_mknod, \
-	.tmpfile = devfs_dir_tmpfile, \
+	.create_open = devfs_dir_create_open, .tmpfile = devfs_dir_tmpfile, \
 	.symlink = devfs_dir_symlink, .link    = devfs_dir_link,    .unlink  = devfs_dir_unlink, \
 	.remove  = devfs_dir_remove,  .rename  = devfs_dir_rename,  .rename2 = devfs_dir_rename2, }
 static vfs_iops_t devfs_root_iops = DEVFS_DIR_IOPS, devfs_subdir_iops = DEVFS_DIR_IOPS;

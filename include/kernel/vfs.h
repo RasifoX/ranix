@@ -243,11 +243,13 @@ typedef struct {
     int               (*truncate)(struct vfs_inode *inode, off_t len);
     int               (*link)(struct vfs_inode *dir, const char *name, struct vfs_inode *target);
     /* O_TMPFILE: a regular file with no name (nlink 0) on dir's filesystem; none: EOPNOTSUPP */
-    int               (*tmpfile)(struct vfs_inode *dir, mode_t mode, struct vfs_inode **out);   /* held, with create_release, as create_open's */
+    int               (*tmpfile)(struct vfs_inode *dir, mode_t mode, struct vfs_inode **out);   /* held, as create_open's */
     /* O_CREAT's create, handing back the new file already held as if open, so
      * an unlink before the open finishes leaves it orphaned, not freed (Linux:
-     * the opener holds the inode from create). create_release drops that hold
-     * once the open is installed or has failed. NULL: create, then lookup. */
+     * the opener holds the inode from create), and what another task has made
+     * under the name by then is not taken for it. create_release drops that hold
+     * once the open is installed or has failed; without one it is a count in
+     * open_refs. NULL: create, then lookup. */
     int               (*create_open)(struct vfs_inode *dir, const char *name, mode_t mode, struct vfs_inode **out);
     void              (*create_release)(struct vfs_inode *inode);
     int               (*statfs)(struct vfs_inode *inode, vfs_statfs_t *out);

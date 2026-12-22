@@ -206,7 +206,10 @@ static tmpfs_entry_t *dir_new_entry(tmpfs_dir_t *rd, const char *name, vfs_inode
 	return ent;
 }
 
-static int tmpfs_create_locked(vfs_inode_t *dir, const char *name, mode_t mode)
+/* An open that makes its file is given it here, in *out and counted as open: from
+ * the moment dir_lock is dropped another task may remove the name, or have made a
+ * file of its own under it */
+static int tmpfs_create_open_locked(vfs_inode_t *dir, const char *name, mode_t mode, vfs_inode_t **out)
 {
 	if (name_too_long(name)) return -ENAMETOOLONG;
 	tmpfs_dir_t *rd = dir->priv;
@@ -222,11 +225,13 @@ static int tmpfs_create_locked(vfs_inode_t *dir, const char *name, mode_t mode)
 	in->iops = &tmpfs_iops;
 
 	if (!dir_new_entry(rd, name, in)) { pagefile_evict(pf); tmpfs_inode_drop(in); return -ENOMEM; }
+	if (out) { in->open_refs = 1; *out = in; }
 	return 0;
 }
 
-/* O_TMPFILE: the file without a directory entry; the VFS orphans it once it is
- * open (it goes at the last close) unless linkat gives it a name */
+/* O_TMPFILE: the file without a directory entry, held as create_open's; the VFS
+ * orphans it once it is open (it goes at the last close) unless linkat gives it a
+ * name */
 static int tmpfs_tmpfile_locked(vfs_inode_t *dir, mode_t mode, vfs_inode_t **out)
 {
 	vfs_inode_t *in = tmpfs_inode_alloc(dir->i_sb, dir, mode | S_IFREG);
@@ -237,6 +242,7 @@ static int tmpfs_tmpfile_locked(vfs_inode_t *dir, mode_t mode, vfs_inode_t **out
 	in->fops = &tmpfs_fops;
 	in->iops = &tmpfs_iops;
 	in->nlink = 0;
+	in->open_refs = 1;
 	*out = in;
 	return 0;
 }
@@ -497,7 +503,7 @@ static int name params \
 	return r; \
 }
 
-DIR_LOCKED(tmpfs_create, (vfs_inode_t *d, const char *n, mode_t m), (d, n, m))
+DIR_LOCKED(tmpfs_create_open, (vfs_inode_t *d, const char *n, mode_t m, vfs_inode_t **o), (d, n, m, o))
 DIR_LOCKED(tmpfs_mknod, (vfs_inode_t *d, const char *n, mode_t m, dev_t v), (d, n, m, v))
 DIR_LOCKED(tmpfs_mkdir, (vfs_inode_t *d, const char *n, mode_t m), (d, n, m))
 DIR_LOCKED(tmpfs_unlink, (vfs_inode_t *d, const char *n), (d, n))
@@ -534,6 +540,11 @@ DIR_LOCKED(tmpfs_symlink, (vfs_inode_t *d, const char *n, const char *t), (d, n,
 DIR_LOCKED(tmpfs_link, (vfs_inode_t *d, const char *n, vfs_inode_t *t), (d, n, t))
 DIR_LOCKED(tmpfs_tmpfile, (vfs_inode_t *d, mode_t m, vfs_inode_t **o), (d, m, o))
 
+static int tmpfs_create(vfs_inode_t *dir, const char *name, mode_t mode)
+{
+	return tmpfs_create_open(dir, name, mode, NULL);
+}
+
 /* chattr bits tmpfs keeps, in memory only (Linux shmem_fileattr_set, 6.0+) */
 #define TMPFS_FL_USER_MODIFIABLE (FS_IMMUTABLE_FL | FS_APPEND_FL | FS_NODUMP_FL | FS_NOATIME_FL)
 
@@ -561,6 +572,7 @@ static vfs_iops_t tmpfs_iops = {
 	.fileattr_set = tmpfs_fileattr_set,
 	.lookup   = tmpfs_lookup,
 	.create   = tmpfs_create,
+	.create_open = tmpfs_create_open,
 	.mkdir    = tmpfs_mkdir,
 	.mknod    = tmpfs_mknod,
 	.unlink   = tmpfs_unlink,

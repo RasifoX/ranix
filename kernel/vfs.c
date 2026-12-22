@@ -5295,6 +5295,24 @@ static int open_refused(vfs_inode_t *inode, int flags, unsigned long mflags, int
 	return 0;
 }
 
+/* dir's filesystem makes the regular file name in it. *held: that file, whatever the
+ * name leads to by now, until create_unhold; NULL from a filesystem that cannot hand
+ * it over, and then the name is looked up */
+static int dir_make_file(vfs_inode_t *dir, const char *name, mode_t mode, vfs_inode_t **held)
+{
+	*held = NULL;
+	if (dir_dead(dir)) return -ENOENT;
+	return dir->iops->create_open ? dir->iops->create_open(dir, name, mode, held)
+	                              : dir->iops->create(dir, name, mode);
+}
+
+/* The hold of create_open and tmpfile goes: the filesystem's own, else an open's count */
+static void create_unhold(vfs_inode_t *in)
+{
+	if (in && in->iops && in->iops->create_release) in->iops->create_release(in);
+	else vfs_inode_put(in);
+}
+
 static int open_create(const char *path, uid_t uid, gid_t gid, mode_t umask, mode_t mode,
                        char *rp, int raced, unsigned long mflags, vfs_dentry_t **dp, vfs_inode_t **inp, vfs_inode_t **held)
 {
@@ -5323,11 +5341,8 @@ static int open_create(const char *path, uid_t uid, gid_t gid, mode_t umask, mod
 	/* /proc, /sys and friends have no create */
 	if (!parent->inode->iops->create) { kfree(dir_path); return -EACCES; }
 	uint32_t ended = name_ended(parent->inode, fname);
-	vfs_inode_t *inode = NULL;
-	const vfs_iops_t *dio = parent->inode->iops;
-	int cr = dir_dead(parent->inode) ? -ENOENT
-	       : dio->create_open && dio->create_release ? dio->create_open(parent->inode, fname, cmode, &inode)
-	       : dio->create(parent->inode, fname, cmode);
+	vfs_inode_t *inode;
+	int cr = dir_make_file(parent->inode, fname, cmode, &inode);
 	if (cr != 0) {
 		kfree(dir_path);
 		/* someone created it since the walk: this is then a plain open */
@@ -5375,11 +5390,6 @@ static int open_missing(const char *path, uid_t uid, gid_t gid, mode_t umask, mo
 	int cr = open_create(at ? at : path, uid, gid, umask, mode, rp, raced, mflags, dp, inp, held);
 	if (at) pathbuf_release(at);
 	return cr;
-}
-
-static void create_unhold(vfs_inode_t *in)
-{
-	if (in && in->iops && in->iops->create_release) in->iops->create_release(in);
 }
 
 /* f->path: where the walk went (rp), else path made canonical. */
@@ -5471,7 +5481,10 @@ static int open_file(vfs_file_t **fp, vfs_dentry_t *d, vfs_inode_t *inode, int f
                      const char *rp, walk_mnts_t *msp, int notrunc, vfs_mount_t *on)
 {
 	vfs_file_t *f = kmalloc(sizeof(*f));
-	if (!f) return -ENOMEM;
+	if (!f) {
+		if (tmpfile) vfs_inode_orphan(inode);   /* nameless: it goes with its last hold */
+		return -ENOMEM;
+	}
 	memset(f, 0, sizeof(*f));
 	f->inode    = inode;
 	f->flags    = flags & ~O_OPEN_ONLY;   /* fops->open below is given them all */
@@ -5550,7 +5563,7 @@ again:;
 			ll_notrunc = ll_check(d, LANDLOCK_ACCESS_FS_TRUNCATE) != 0;
 		}
 		{ int tr = open_tmpfile(d, uid, gid, umask, mode, &flags, &held); if (tr) return tr; }
-		inode = held;   /* until open has it, where the filesystem counts opens (create_release) */
+		inode = held;   /* until open has it */
 		goto make_file;
 	}
 
@@ -6374,22 +6387,19 @@ int vfs_mkreg(const char *path, mode_t mode)
 	if (!parent || !parent->inode || !parent->inode->iops) { kfree(dir_path); return -ENOENT; }
 	if (not_dir(parent)) { kfree(dir_path); return -ENOTDIR; }
 	if (vfs_dentry_readonly(parent)) { kfree(dir_path); return -EROFS; }
-	const vfs_iops_t *dio = parent->inode->iops;
-	if (!dio->create && !(dio->create_open && dio->create_release)) { kfree(dir_path); return -EACCES; }   /* /proc and the like */
+	if (!parent->inode->iops->create) { kfree(dir_path); return -EACCES; }   /* /proc and the like */
 	process_t *p = task_current();
 	int pr = may_change(parent->inode);
 	if (!pr) pr = ll_check(parent, LANDLOCK_ACCESS_FS_MAKE_REG);
 	if (pr) { kfree(dir_path); return pr; }
 	mode_t cmode = prepare_mode(parent->inode, mode & 07777, fs_umask_of((struct process *)p));
 	uint32_t ended = name_ended(parent->inode, fname);
-	vfs_inode_t *held = NULL;
-	int r = dir_dead(parent->inode) ? -ENOENT
-	      : dio->create_open && dio->create_release ? dio->create_open(parent->inode, fname, cmode, &held)
-	      : dio->create(parent->inode, fname, cmode);
+	vfs_inode_t *held;
+	int r = dir_make_file(parent->inode, fname, cmode, &held);
 	if (r != 0) { kfree(dir_path); return r < -1 ? r : -EIO; }
 	vfs_inode_t *in = parent->inode->iops->lookup(parent->inode, fname);
 	dentry_adopt(parent, fname, in, ended);
-	if (held) create_unhold(held);
+	create_unhold(held);
 	if (vfs_inotify_hook) vfs_inotify_hook(dir_path, 0x00000100 /*IN_CREATE*/, fname);
 	kfree(dir_path);
 	return 0;
@@ -6513,28 +6523,30 @@ int vfs_kernel_install_step(const char *path, const void *data, size_t len, size
 	kfree(dir_path);
 	if (!parent || !parent->inode || !parent->inode->iops || not_dir(parent)) return -1;
 
-	if (parent->inode->iops->create(parent->inode, fname, 0755) != 0) return -1;
+	vfs_inode_t *held;
+	if (dir_make_file(parent->inode, fname, 0755, &held) != 0) return -1;
 
-	vfs_inode_t *inode = parent->inode->iops->lookup(parent->inode, fname);
+	vfs_inode_t *inode = held ? held : parent->inode->iops->lookup(parent->inode, fname);
 	if (!inode) return -1;
 	vfs_dentry_create(parent, fname, inode);
 
-	if (!inode->fops || !inode->fops->write) return -1;
-
+	int r = inode->fops && inode->fops->write ? 0 : -1;
 	vfs_file_t f = {0};
 	f.inode = inode;
 	f.pos   = 0;
 	f.flags = O_WRONLY;
 
-	for (size_t at = 0, n; at < len; at += n) {
+	for (size_t at = 0, n; !r && at < len; at += n) {
 		n = len - at < step ? len - at : step;
 		if (vfs_kwrite(&f, (const char *)data + at, n) != (ssize_t)n) {
 			vfs_unlink(path);   /* a part of the file is no file, and its pages go back */
-			return -1;
+			r = -1;
+		} else if (passed) {
+			passed((const char *)data + at + n);
 		}
-		if (passed) passed((const char *)data + at + n);
 	}
-	return 0;
+	create_unhold(held);
+	return r;
 }
 
 int vfs_symlink(const char *target, const char *linkpath)
