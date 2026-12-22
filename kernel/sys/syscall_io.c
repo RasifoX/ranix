@@ -481,7 +481,7 @@ static long writev_pieces(vfs_file_t *f, const iovec_t *iov, int cnt)
 
 static long sys_writev(int fd, const iovec_t *iov, int cnt)
 {
-	FDGET(f, fd);
+	FDGET_POS(f, fd);
 	return task_io_called(writev_pieces(f.file, iov, cnt), 1);
 }
 
@@ -564,7 +564,7 @@ static long readv_pieces(vfs_file_t *f, const iovec_t *iov, int cnt)
 
 static long sys_readv(int fd, const iovec_t *iov, int cnt)
 {
-	FDGET(f, fd);
+	FDGET_POS(f, fd);
 	return task_io_called(readv_pieces(f.file, iov, cnt), 0);
 }
 

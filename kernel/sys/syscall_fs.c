@@ -609,19 +609,19 @@ static int dirent_fill(uint8_t *e, size_t reclen, const vfs_dirent_t *vde, int n
 static long getdents_common(int fd, void *buf, size_t bufsize, int old)
 {
 	if (!access_ok(buf, bufsize)) return -EFAULT;
-	process_t  *p = task_current();
-	vfs_file_t *f = fget(p->fds, fd);   /* pinned: readdir can block on the disk */
+	FDGET_POS(ref, fd);
+	vfs_file_t *f = ref.file;
 	if (!f) return -EBADF;
 	vfs_inode_t *inode = f->inode;
-	if (!S_ISDIR(inode->mode)) { fput(f); return -ENOTDIR; }
-	if (!inode->iops || !inode->iops->readdir) { fput(f); return -EOPNOTSUPP; }
-	if (!bufsize) { fput(f); return -EINVAL; }
+	if (!S_ISDIR(inode->mode)) return -ENOTDIR;
+	if (!inode->iops || !inode->iops->readdir) return -EOPNOTSUPP;
+	if (!bufsize) return -EINVAL;
 	/* a removed directory lists nothing, ENOENT (Linux IS_DEADDIR): tmpfs gave
 	 * its "." and "..", ext2 an empty end (LTP getdents02) */
-	if (vfs_dir_dead(inode)) { fput(f); return -ENOENT; }
+	if (vfs_dir_dead(inode)) return -ENOENT;
 
 	uint8_t *kbuf = kmalloc(bufsize > 4096 ? 4096 : bufsize);
-	if (!kbuf) { fput(f); return -ENOMEM; }
+	if (!kbuf) return -ENOMEM;
 	size_t bufcap = bufsize > 4096 ? 4096 : bufsize;
 
 	size_t  offset = 0;
@@ -656,7 +656,6 @@ static long getdents_common(int fd, void *buf, size_t bufsize, int old)
 	if (total > 0 && copy_to_user(buf, kbuf, offset) != 0) total = -14;
 	if (total >= 0) vfs_file_accessed(f);   /* as Linux's iterate_dir */
 	kfree(kbuf);
-	fput(f);
 	return total;
 }
 

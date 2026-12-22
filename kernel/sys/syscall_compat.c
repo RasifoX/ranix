@@ -99,7 +99,7 @@ static long rwf_check(const vfs_file_t *f, const iovec_t *iov, int cnt, off_t po
 
 static long sys_preadv2(int fd, const iovec_t *iov, int cnt, off_t pos, int flags)
 {
-	FDGET(ref, fd);
+	fdref_t ref __attribute__((cleanup(fdput_pos))) = pos == -1 ? fdget_pos(fd) : fdget(fd);
 	vfs_file_t *f = ref.file;
 	long ask = rwf_check(f, iov, cnt, pos, flags);
 	if (ask <= 0) return ask;
@@ -116,7 +116,7 @@ static long sys_preadv2(int fd, const iovec_t *iov, int cnt, off_t pos, int flag
 
 static long sys_pwritev2(int fd, const iovec_t *iov, int cnt, off_t pos, int flags)
 {
-	FDGET(ref, fd);
+	fdref_t ref __attribute__((cleanup(fdput_pos))) = pos == -1 ? fdget_pos(fd) : fdget(fd);
 	vfs_file_t *f = ref.file;
 	long ask = rwf_check(f, iov, cnt, pos, flags);
 	if (ask <= 0) return ask;

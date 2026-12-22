@@ -4974,7 +4974,7 @@ static inline vfs_file_t *fd_slot(const fd_table_t *t, int fd)
 fdref_t fdget_raw(int fd)
 {
 	fd_table_t *t = task_current()->fds;
-	fdref_t r = { NULL, 0 };
+	fdref_t r = { 0 };
 	if (!t) return r;
 	if (fd_table_own(t)) { r.file = fd_slot(t, fd); return r; }
 	r.file = fget_raw(t, fd);
@@ -4987,9 +4987,59 @@ fdref_t fdget(int fd)
 	fdref_t r = fdget_raw(fd);
 	if (r.file && (r.file->flags & O_PATH)) {
 		fdput(&r);
-		r = (fdref_t){ NULL, 0 };
+		r = (fdref_t){ 0 };
 	}
 	return r;
+}
+
+/* Who waits for a file's position, by the file's address. */
+static struct { spinlock_t lock; wait_queue_t wait; } pos_wait[16] = {
+	[0 ... 15] = { SPINLOCK_INIT, WAIT_QUEUE_INIT }
+};
+#define POS_WAIT(f) (&pos_wait[((uintptr_t)(f) >> 6) % 16])
+
+/* 0, or -EINTR when the caller is to die */
+static int file_pos_lock(vfs_file_t *f)
+{
+	uint8_t none = 0;
+	if (__atomic_compare_exchange_n(&f->pos_held, &none, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
+	for (;; cond_resched()) {   /* a signal that is no reason to give up ends a sleep at once */
+		uint64_t fl = spin_lock_irq(&POS_WAIT(f)->lock);
+		if (!__atomic_exchange_n(&f->pos_held, 2, __ATOMIC_ACQUIRE)) {
+			spin_unlock_irq(&POS_WAIT(f)->lock, fl);
+			return 0;
+		}
+		sleep_on_locked(&POS_WAIT(f)->wait, &POS_WAIT(f)->lock, fl);
+		if (fatal_signal_pending(task_current())) return -EINTR;
+	}
+}
+
+static void file_pos_unlock(vfs_file_t *f)
+{
+	if (__atomic_exchange_n(&f->pos_held, 0, __ATOMIC_RELEASE) != 2) return;
+	uint64_t fl = spin_lock_irq(&POS_WAIT(f)->lock);   /* who set the 2 is on the queue by now */
+	spin_unlock_irq(&POS_WAIT(f)->lock, fl);
+	wake_up(&POS_WAIT(f)->wait);
+}
+
+fdref_t fdget_pos(int fd)
+{
+	fdref_t r = fdget(fd);
+	vfs_file_t *f = r.file;
+	if (!f || !f->inode || !(S_ISREG(f->inode->mode) || S_ISDIR(f->inode->mode))) return r;
+	if (!r.counted && __atomic_load_n(&f->refcount, __ATOMIC_ACQUIRE) == 1) return r;   /* nobody else's */
+	if (file_pos_lock(f)) {   /* no one is left to see what the call says */
+		fdput(&r);
+		return (fdref_t){ 0 };
+	}
+	r.pos = 1;
+	return r;
+}
+
+void fdput_pos(fdref_t *r)
+{
+	if (r->pos) file_pos_unlock(r->file);
+	fdput(r);
 }
 
 int fd_is_open(fd_table_t *t, int fd)
@@ -6124,7 +6174,7 @@ ssize_t vfs_file_read(vfs_file_t *f, void *buf, size_t len)
 
 ssize_t vfs_read(int fd, void *buf, size_t len)
 {
-	FDGET(f, fd);
+	FDGET_POS(f, fd);
 	return f.file ? vfs_file_read(f.file, buf, len) : -EBADF;
 }
 
@@ -6211,7 +6261,7 @@ ssize_t vfs_file_write(vfs_file_t *f, const void *buf, size_t len, off_t *pos)
 
 ssize_t vfs_write(int fd, const void *buf, size_t len)
 {
-	FDGET(f, fd);
+	FDGET_POS(f, fd);
 	return f.file ? vfs_file_write(f.file, buf, len, NULL) : -EBADF;
 }
 
@@ -6333,7 +6383,7 @@ off_t vfs_file_seek(vfs_file_t *f, off_t off, int whence)
 
 off_t vfs_seek(int fd, off_t off, int whence)
 {
-	FDGET(f, fd);
+	FDGET_POS(f, fd);
 	return f.file ? vfs_file_seek(f.file, off, whence) : -EBADF;
 }
 

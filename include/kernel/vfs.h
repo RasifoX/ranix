@@ -510,6 +510,7 @@ typedef struct vfs_file {
     uint8_t      ll_notrunc;    /* Landlock: opened without TRUNCATE, so ftruncate is refused */
     uint8_t      path_held;     /* O_PATH, counted by its filesystem's path_hold */
     uint8_t      mnt_writer;    /* counted in its mount's writers */
+    uint8_t      pos_held;      /* fdget_pos: 1 one call has the position, 2 and others may wait for it */
     uint64_t     lease_deadline; /* mono ns: the break is forced then (lease-break-time) */
     struct vfs_file *lease_next; /* the inode's next leased file */
     unsigned long mnt_flags; /* MS_* of the mount it was opened through; 0 if no path */
@@ -972,7 +973,7 @@ void        fd_free(fd_table_t *t, int fd);
  * ioctl go through them. The _raw forms take O_PATH too, for what Linux allows
  * on one: fstat(at)/statx, fstatfs, fchdir, dup, fcntl's descriptor commands,
  * the directory of an *at call, execveat, /proc/<pid>/fd, SCM_RIGHTS, kcmp. */
-typedef struct { vfs_file_t *file; int counted; } fdref_t;
+typedef struct { vfs_file_t *file; int counted, pos; } fdref_t;
 fdref_t     fdget(int fd);
 fdref_t     fdget_raw(int fd);
 #define FDGET(name, fd)     fdref_t name __attribute__((cleanup(fdput))) = fdget(fd)
@@ -983,6 +984,13 @@ int         fd_is_open(fd_table_t *t, int fd);   /* whether fd names a file, an 
 vfs_file_t *vfs_file_reopen(vfs_file_t *of, int flags);   /* a new description of of's file; fput */
 void        fput(vfs_file_t *f);           /* drop a fget reference (frees the file at refcount 0) */
 static inline void fdput(fdref_t *r) { if (r->counted) fput(r->file); }
+/* The same for a call that reads or moves the file's position (read, write, lseek,
+ * getdents): a file or directory that others may have open too, by fork, dup or a
+ * shared table, is one such call's at a time. Two processes that read one open file
+ * each get their own bytes (Linux's fdget_pos). */
+fdref_t     fdget_pos(int fd);
+void        fdput_pos(fdref_t *r);
+#define FDGET_POS(name, fd) fdref_t name __attribute__((cleanup(fdput_pos))) = fdget_pos(fd)
 vfs_file_t *fd_remove(fd_table_t *t, int fd); /* atomically detach fd; caller fputs the result */
 vfs_file_t *fd_remove_same(fd_table_t *t, int fd, const vfs_file_t *f); /* the same, only while fd still holds f */
 
