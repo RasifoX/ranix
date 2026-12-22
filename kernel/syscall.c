@@ -1576,9 +1576,9 @@ static int syscall_gate_traced(arch_context_t *ctx, long *n, long *a, long *ret)
  * share its bits, so nobody fills the log by counting up. */
 static void syscall_missing(long n)
 {
-	static uint64_t said[16];
-	unsigned bit = (unsigned long)n % (64 * (sizeof said / sizeof said[0]));
-	if (__atomic_fetch_or(&said[bit / 64], 1ull << (bit % 64), __ATOMIC_RELAXED) & (1ull << (bit % 64))) return;
+	static uint32_t said[32];
+	unsigned bit = (unsigned long)n % (32 * (sizeof said / sizeof said[0]));
+	if (__atomic_fetch_or(&said[bit / 32], 1u << (bit % 32), __ATOMIC_RELAXED) & (1u << (bit % 32))) return;
 	kprintf(KERN_WARN "syscall: unimplemented %ld (pid=%llu)\n", n, task_current()->pid);
 }
 
