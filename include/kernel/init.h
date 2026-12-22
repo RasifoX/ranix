@@ -36,6 +36,7 @@ int  pty_sysctl_nr(void);
 int  pty_sysctl_set_max(int v);
 
 /* platform drivers, started from board_drivers_register() */
+void virtio_net_init(void);                      /* on a memory-mapped transport the device tree lists */
 void virtio_net_pci_init(void);
 void ahci_init(void);
 void nvme_init(void);

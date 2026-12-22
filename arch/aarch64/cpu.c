@@ -8,6 +8,9 @@
 #include <kernel/proc.h>
 #include <kernel/errno.h>
 #include <asm/cpufeature.h>
+#include <asm/io.h>
+
+struct arch_pio arch_pio;   /* no ports until a PCI host bridge names them */
 
 static cpu_context_t early_cpu_ctx;
 

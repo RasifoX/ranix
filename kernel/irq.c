@@ -8,7 +8,11 @@
 #include <kernel/percpu.h>
 #include <kernel/sync.h>
 
-#define MAX_IRQS 128
+/* the interrupt controller's numbers: asm/arch.h, where the arch's reach further */
+#ifndef ARCH_NR_IRQS
+#define ARCH_NR_IRQS 128
+#endif
+#define MAX_IRQS ARCH_NR_IRQS
 
 static irq_handler_t handlers[MAX_IRQS];
 static irq_action_t *actions[MAX_IRQS];  /* shared lines: one per device, never removed */

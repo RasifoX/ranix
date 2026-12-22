@@ -65,13 +65,16 @@ void board_secondary_irq_init(void)
 }
 
 #include <drivers/block/sdcard.h>
-
-void virtio_net_init(void);
+#include <drivers/irqchip/gicv2m.h>
+#include <drivers/pci/ecam.h>
+#include <kernel/init.h>
 
 void board_drivers_register(void)
 {
 	pl011_register();
 	timer_register();
+	gicv2m_init();
+	pci_ecam_init();
 	virtio_blk_init();
 	virtio_net_init();
 }

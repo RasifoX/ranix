@@ -147,7 +147,10 @@ ifeq ($(ARCH),aarch64)
     SRCS_DRIVERS = \
         drivers/tty/serial/pl011/pl011.c \
         drivers/irqchip/gic400/gic400.c \
+        drivers/irqchip/gicv2m/gicv2m.c \
         drivers/irqchip/arm-timer/arm_timer.c \
+        drivers/pci/ecam.c \
+        drivers/pci/setup.c \
         drivers/mailbox/bcm2711_mbox.c \
         drivers/block/sdhost_pi4.c \
         drivers/block/virtio_blk.c \
@@ -1545,6 +1548,7 @@ hostpowertest:
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_idlist.c kernel/lib/idlist.c -o $(BUILD_DIR)/host/idlist && $(BUILD_DIR)/host/idlist
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_fwcheck.c kernel/lib/fwcheck.c -o $(BUILD_DIR)/host/fwcheck && $(BUILD_DIR)/host/fwcheck
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Itests/host_board -Iinclude tests/host_fdt.c kernel/fdt.c -o $(BUILD_DIR)/host/fdt && $(BUILD_DIR)/host/fdt
+	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Itests/host_board -Iinclude tests/host_pcisetup.c drivers/pci/setup.c -o $(BUILD_DIR)/host/pcisetup && $(BUILD_DIR)/host/pcisetup
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_thermal.c drivers/thermal/thermal_policy.c -o $(BUILD_DIR)/host/thermal && $(BUILD_DIR)/host/thermal
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_lockwait.c kernel/lib/lockwait.c -o $(BUILD_DIR)/host/lockwait && $(BUILD_DIR)/host/lockwait
 	cc -std=gnu11 -Wall -Wextra -Wno-format -DHOST_TEST -I. -Iinclude tests/host_kfmt.c kernel/lib/kfmt.c kernel/lib/kout.c -o $(BUILD_DIR)/host/kfmt && $(BUILD_DIR)/host/kfmt

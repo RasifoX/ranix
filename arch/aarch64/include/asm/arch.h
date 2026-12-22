@@ -56,6 +56,9 @@ static inline void arch_dcache_wb_range(void *p, size_t len) { (void)p; (void)le
 /* mismatched cache attributes for one physical page are not allowed */
 #define ARCH_ALIAS_MAP_OK  0
 
+/* a GICv2's shared interrupts as boards use them, those of an MSI frame included */
+#define ARCH_NR_IRQS 256
+
 /* the generic timer's virtual count */
 static inline uint64_t arch_counter(void)
 {

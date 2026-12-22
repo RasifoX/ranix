@@ -6,6 +6,7 @@
 #include <kernel/irq.h>
 #include <kernel/kprintf.h>
 #include <kernel/board.h>
+#include <kernel/fdt.h>
 #include <kernel/hal.h>
 #include <asm/cpu.h>
 
@@ -83,4 +84,29 @@ void irqchip_secondary_init(uint64_t cpu_base) {
     cc[0x000 / 4] = 1;      /* GICC_CTRL: enable */
     /* Enable PPI 27 (virtual timer) and SGI 0 — banked per-CPU in ISENABLER0 */
     GICD(0x100) |= (1u << 27) | (1u << 0);
+}
+
+/* a level nobody lowers would interrupt forever */
+void irqchip_mask_unhandled(uint32_t irq) {
+    GICD(0x180 + (irq / 32) * 4) = 1u << (irq % 32);
+}
+
+/* GICD_ICFGR: two bits for each interrupt, the upper one says edge. The first 32
+ * are fixed in hardware or shared between the CPUs. */
+void irqchip_set_edge(uint32_t irq, int edge) {
+    uint32_t reg = 0xC00 + (irq / 16) * 4, bit = 2u << (irq % 16 * 2);
+    if (irq < 32) return;
+    GICD(reg) = edge ? GICD(reg) | bit : GICD(reg) & ~bit;
+}
+
+/* The GIC's binding: kind (0 shared, 1 private to a CPU), number within its
+ * kind, then the trigger (1 and 2 edges, 4 and 8 levels) */
+int irqchip_dt_irq(const void *spec, uint32_t cells) {
+    if (cells < 3) return -1;
+    uint32_t kind = (uint32_t)fdt_cells(spec, 1), n = (uint32_t)fdt_cells((const uint8_t *)spec + 4, 1);
+    uint32_t trigger = (uint32_t)fdt_cells((const uint8_t *)spec + 8, 1);
+    if (kind > 1 || n >= (kind ? 16 : 988)) return -1;
+    uint32_t irq = n + (kind ? 16 : 32);
+    irqchip_set_edge(irq, (trigger & 3) != 0);
+    return (int)irq;
 }
