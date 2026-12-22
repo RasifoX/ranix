@@ -520,6 +520,26 @@ static long sys_tgkill(pid_t tgid, pid_t tid, int sig);
 static long sys_rt_sigqueueinfo(pid_t pid, int sig, const void *uinfo);
 static long sys_rt_tgsigqueueinfo(pid_t tgid, pid_t tid, int sig, const void *uinfo);
 
+/* A struct that grows with new fields at its end, passed with its size: usize
+ * bytes of the caller's into the ksize bytes known here. Fields an older caller
+ * does not have read as 0; a newer caller's have to be 0 (E2BIG), so nothing
+ * asked for is dropped. The least size is each call's own to check. */
+static long struct_from_user(void *dst, size_t ksize, const void *usrc, size_t usize)
+{
+	if (usize > PAGE_SIZE) return -E2BIG;
+	size_t have = usize < ksize ? usize : ksize;
+	memset((uint8_t *)dst + have, 0, ksize - have);
+	if (copy_from_user(dst, usrc, have)) return -EFAULT;
+	for (size_t off = ksize; off < usize; ) {
+		uint8_t b[64];
+		size_t n = usize - off < sizeof b ? usize - off : sizeof b;
+		if (copy_from_user(b, (const uint8_t *)usrc + off, n)) return -EFAULT;
+		for (size_t i = 0; i < n; i++) if (b[i]) return -E2BIG;
+		off += n;
+	}
+	return 0;
+}
+
 #include "sys/syscall_fs.c"
 #include "sys/syscall_proc.c"
 #include "sys/syscall_futex_pi.c"
@@ -1008,28 +1028,17 @@ static long syscall_clone_go(const void *arg)
  * flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls. */
 typedef struct { uint64_t flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls,
                  set_tid, set_tid_size, cgroup; } clone_args_t;
+#define CLONE_ARGS_SIZE_VER0 64
 
 static long syscall_clone3_go(const void *arg);
 
 static long syscall_clone3(const long *a)
 {
 	clone_args_t ca;
-	memset(&ca, 0, sizeof(ca));
-	/* the struct's size, as Linux copy_clone_args_from_user: below version 0
-	 * (64 bytes) EINVAL, above a page E2BIG, and bytes past the fields known
-	 * here must be zero (E2BIG) so a newer caller's request is not dropped */
 	size_t sz = (size_t)a[1];
-	if (sz > 4096) return -E2BIG;
-	if (sz < 64) return -EINVAL;
-	size_t csz = sz < sizeof(ca) ? sz : sizeof(ca);
-	if (copy_from_user(&ca, (void*)a[0], csz) != 0) return -EFAULT;
-	for (size_t off = sizeof(ca); off < sz; ) {
-		uint8_t buf[64];
-		size_t n = sz - off < sizeof(buf) ? sz - off : sizeof(buf);
-		if (copy_from_user(buf, (const uint8_t *)a[0] + off, n) != 0) return -EFAULT;
-		for (size_t i = 0; i < n; i++) if (buf[i]) return -E2BIG;
-		off += n;
-	}
+	if (sz < CLONE_ARGS_SIZE_VER0) return -EINVAL;
+	long e = struct_from_user(&ca, sizeof(ca), (const void *)a[0], sz);
+	if (e) return e;
 	uint64_t flags = ca.flags;
 	/* clone3_args_valid: no flags outside the known ones, the exit signal in
 	 * its own field (a valid signal, none for a thread or a sibling), and a
@@ -1041,7 +1050,7 @@ static long syscall_clone3(const long *a)
 	if ((flags & (CLONE_THREAD | CLONE_PARENT_)) && ca.exit_signal) return -EINVAL;
 	if (ca.stack ? !ca.stack_size : ca.stack_size != 0) return -EINVAL;
 	if (ca.stack && !access_ok((void *)ca.stack, ca.stack_size)) return -EFAULT;
-	long e = clone_flags_check(flags);
+	e = clone_flags_check(flags);
 	if (e) return e;
 	if (!(flags & CLONE_INTO_CGROUP)) return clone_with_pidfd(flags, (int *)ca.pidfd, syscall_clone3_go, &ca);
 	/* CLONE_INTO_CGROUP: the child is born in the cgroup the fd names, as

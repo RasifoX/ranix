@@ -367,27 +367,12 @@ static long sys_fsmount(int fsfd, unsigned int flags, unsigned int attr_flags)
 	return r;
 }
 
-/* Is the caller's path ""? A NULL one counts. 1, 0, or -EFAULT. (Not
- * strncpy_from_user with room for one: that ends any string at "", and a mount
- * was then looked for by the directory fd alone.) */
-static int upath_empty(const char *upath)
-{
-	char c;
-	if (!upath) return 1;
-	return copy_from_user(&c, upath, 1) ? -EFAULT : c == '\0';
-}
-
 /* The path of what fd names itself, for AT_EMPTY_PATH: a directory from where
  * it stands now, another file by its opening path, AT_FDCWD's the cwd */
 static long mountapi_fd_path(int fd, char *out)
 {
+	if (fd == AT_FDCWD) return resolve_cwd(out);
 	process_t *p = task_current();
-	if (fd == AT_FDCWD) {
-		fs_path_t *cwd = fs_cwd_get(p->fs);
-		memcpy(out, cwd->s, strlen(cwd->s) + 1);
-		fs_path_put(cwd);
-		return vfs_walk_from(p, NULL);
-	}
 	vfs_dentry_t *top;
 	long r = dirfd_base(p, fd, out, &top);
 	if (!r) {
@@ -560,12 +545,8 @@ static long mount_attr_in(const void *uattr, size_t usize, mount_change_t *ch)
 	int ar = mount_api_allowed();
 	if (ar) return ar;
 	uint64_t a[4];   /* attr_set, attr_clr, propagation, userns_fd */
-	if (copy_from_user(a, uattr, sizeof a)) return -EFAULT;
-	for (size_t i = sizeof a; i < usize; i++) {   /* a newer struct's fields: only zeros, as copy_struct_from_user */
-		uint8_t z;
-		if (copy_from_user(&z, (const uint8_t *)uattr + i, 1)) return -EFAULT;
-		if (z) return -E2BIG;
-	}
+	long r = struct_from_user(a, sizeof a, uattr, usize);
+	if (r) return r;
 	uint64_t set = a[0], clr = a[1], prop = a[2];
 	if (!set && !clr && !prop) return 1;
 	if ((set | clr) & ~(uint64_t)MOUNT_ATTR_ALL) return -EINVAL;
@@ -573,7 +554,7 @@ static long mount_attr_in(const void *uattr, size_t usize, mount_change_t *ch)
 	if (prop && prop != MS_PRIVATE && prop != MS_SLAVE && prop != MS_SHARED && prop != MS_UNBINDABLE) return -EINVAL;
 	/* the atime: changed only as a whole, clearing MOUNT_ATTR__ATIME (Linux build_mount_kattr) */
 	if ((set & MOUNT_ATTR__ATIME) && (clr & MOUNT_ATTR__ATIME) != MOUNT_ATTR__ATIME) return -EINVAL;
-	long r = attr_to_ms(set, &ch->set);
+	r = attr_to_ms(set, &ch->set);
 	if (!r) r = attr_to_ms(clr & ~(uint64_t)MOUNT_ATTR__ATIME, &ch->clr);
 	if (r) return r;
 	ch->clr &= ~MS_RELATIME;   /* attr_to_ms's default, not a request */
@@ -655,22 +636,14 @@ struct statmount_k {
 };
 _Static_assert(sizeof(struct statmount_k) == 512, "Linux's struct statmount");
 
-/* the request, read as copy_struct_from_user; its mount's mountinfo ID in *id
- * (0 for LSMT_ROOT when root_ok) */
+/* the request; its mount's mountinfo ID in *id (0 for LSMT_ROOT when root_ok) */
 static long mnt_id_req_in(const void *ureq, struct mnt_id_req_k *r, int root_ok, uint32_t *id)
 {
 	uint32_t usize;
 	if (copy_from_user(&usize, ureq, sizeof usize)) return -EFAULT;
 	if (usize < MNT_ID_REQ_SIZE_VER0) return -EINVAL;
-	if (usize > PAGE_SIZE) return -E2BIG;
-	memset(r, 0, sizeof *r);
-	size_t have = usize < sizeof *r ? usize : sizeof *r;
-	if (copy_from_user(r, ureq, have)) return -EFAULT;
-	for (size_t i = sizeof *r; i < usize; i++) {   /* a newer struct's fields: only zeros */
-		uint8_t z;
-		if (copy_from_user(&z, (const uint8_t *)ureq + i, 1)) return -EFAULT;
-		if (z) return -E2BIG;
-	}
+	long e = struct_from_user(r, sizeof *r, ureq, usize);
+	if (e) return e;
 	if (r->spare) return -EINVAL;
 	if (r->mnt_ns_id) return -ENOENT;   /* Ranix gives namespaces no IDs: none is found */
 	if (root_ok && r->mnt_id == LSMT_ROOT) { *id = 0; return 0; }

@@ -15,6 +15,27 @@ static int copy_path_from_user(char *dst, const char *upath)
 	return 0;
 }
 
+/* Is the caller's path ""? A NULL one counts. 1, 0, or -EFAULT. (Not
+ * strncpy_from_user with room for one: that ends any string at "", and a mount
+ * was then looked for by the directory fd alone.) */
+static int upath_empty(const char *upath)
+{
+	char c;
+	if (!upath) return 1;
+	return copy_from_user(&c, upath, 1) ? -EFAULT : c == '\0';
+}
+
+/* The cwd as an absolute kernel path in out (PATH_MAX): what AT_FDCWD names
+ * with AT_EMPTY_PATH */
+static int resolve_cwd(char *out)
+{
+	process_t *p = task_current();
+	fs_path_t *cwd = fs_cwd_get(p->fs);
+	memcpy(out, cwd->s, strlen(cwd->s) + 1);
+	fs_path_put(cwd);
+	return vfs_walk_from(p, NULL);
+}
+
 /* Strip trailing '/' from a kernel path, keeping a lone "/". Linux's path walk
  * ignores trailing slashes ("a/b/" names "b"); without this a tool that appends
  * one (busybox mkdir -p, apk's dir extraction) makes the parent split see an
