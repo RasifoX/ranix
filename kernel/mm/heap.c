@@ -47,7 +47,6 @@ static size_t size_classes[NUM_CLASSES] = { 32, 64, 128, 256, 512, 1024, 2048 };
  * filled up. */
 static slab_page_hdr_t *avail_first[NUM_CLASSES], *avail_last[NUM_CLASSES];
 static spinlock_t heap_lock = SPINLOCK_INIT;
-int64_t heap_slab_pages;   /* pages the classes hold: /proc/vmstat kmalloc_slab_pages (Ranix) */
 
 static inline unsigned slab_total(uint32_t cls) { return (unsigned)(PAGE_SIZE / size_classes[cls]) - 1; }
 
@@ -89,20 +88,29 @@ static void avail_unlink(slab_page_hdr_t *ph, uint32_t cls)
     if (ph->next) ph->next->prev = ph->prev; else avail_last[cls] = ph->prev;
 }
 
-/* Blocks given out and not yet freed, and their bytes as the allocator counts
- * them (the class's chunk, the large block's pages): /proc/vmstat kmalloc_live
- * and kmalloc_live_bytes (Ranix), what a leak test watches go back to where it
- * started. */
-int64_t heap_live_blocks, heap_live_bytes;
+/* Blocks given out and not yet freed, by class and by order, and the pages the
+ * classes hold (heap_lock). */
+static uint64_t slab_live[NUM_CLASSES], large_live[BUDDY_MAX_ORDER], slab_pages;
 
-static inline void heap_live_add(int64_t blocks, int64_t bytes)
+void heap_stat(struct heap_stat *s)
 {
-    __atomic_add_fetch(&heap_live_blocks, blocks, __ATOMIC_RELAXED);
-    __atomic_add_fetch(&heap_live_bytes, bytes, __ATOMIC_RELAXED);
+    *s = (struct heap_stat){ 0 };
+    uint64_t f = spin_lock_irq(&heap_lock);
+    for (int i = 0; i < NUM_CLASSES; i++) {
+        s->blocks += slab_live[i];
+        s->slab_bytes += slab_live[i] * size_classes[i];
+    }
+    s->bytes = s->slab_bytes;
+    for (int o = 0; o < BUDDY_MAX_ORDER; o++) {
+        s->blocks += large_live[o];
+        s->bytes += large_live[o] * ((uint64_t)PAGE_SIZE << o);
+    }
+    s->slab_pages = slab_pages;
+    spin_unlock_irq(&heap_lock, f);
 }
 
-/* What kmalloc(size) takes from the heap, as heap_live_bytes counts it: its
- * slab class's chunk, or the large block's pages. */
+/* What kmalloc(size) takes from the heap, as heap_stat counts it: its slab
+ * class's chunk, or the large block's pages. */
 size_t kmalloc_footprint(size_t size)
 {
     size_t total = size + sizeof(heap_header_t);
@@ -158,18 +166,18 @@ static void *kmalloc_raw_once(size_t size) {
             if (!phdr) return NULL;
             f = spin_lock_irq(&heap_lock);
             avail_link(phdr, i, 0);
-            heap_slab_pages++;
+            slab_pages++;
         }
         slab_node_t *node = phdr->free;
         slab_link_check(phdr, node, i);
         phdr->free = node->next;
         if (phdr == empty_page[i]) empty_page[i] = NULL;
         if (--phdr->free_count == 0) avail_unlink(phdr, i);
+        slab_live[i]++;
         spin_unlock_irq(&heap_lock, f);
         heap_header_t *hdr = (heap_header_t *)node;
         hdr->magic = HEAP_MAGIC;
         hdr->class_idx = i;
-        heap_live_add(1, size_classes[i]);
         return (void *)(hdr + 1);
     }
 
@@ -180,6 +188,7 @@ static void *kmalloc_raw_once(size_t size) {
 
     heap_header_t *hdr;
     uint64_t f = spin_lock_irq(&heap_lock);
+    large_live[ord]++;
     if (ord < LARGE_CACHE_ORDERS && large_cached[ord]) {
         hdr = large_cache[ord][--large_cached[ord]];
         spin_unlock_irq(&heap_lock, f);
@@ -192,12 +201,16 @@ static void *kmalloc_raw_once(size_t size) {
         if (cc) cc->no_reclaim++;   /* as before: kmalloc_raw reclaims and retries */
         void *page_phys = buddy_alloc(ord);
         if (cc) cc->no_reclaim--;
-        if (!page_phys) return NULL;
+        if (!page_phys) {
+            f = spin_lock_irq(&heap_lock);
+            large_live[ord]--;
+            spin_unlock_irq(&heap_lock, f);
+            return NULL;
+        }
         hdr = (heap_header_t *)PHYS_TO_VIRT(page_phys);
     }
     hdr->magic     = HEAP_LARGE;
     hdr->class_idx = (uint32_t)ord;
-    heap_live_add(1, (size_t)PAGE_SIZE << ord);
     return (void *)(hdr + 1);
 }
 
@@ -499,71 +512,69 @@ void kfree(void *ptr) {
     if (kmt_tab) kmt_del(ptr);
 
     heap_header_t *hdr = (heap_header_t *)ptr - 1;
-    uint64_t f = spin_lock_irq(&heap_lock);
-    if (hdr->magic == HEAP_LARGE || hdr->magic == HEAP_MAGIC) {
-        free_ring[free_at % FREE_RING].ptr = ptr;
-        free_ring[free_at % FREE_RING].by = ARCH_RETURN_ADDRESS(0);
-        if (free_trace_deep)
-            caller_frames(__builtin_frame_address(0), &free_ring[free_at % FREE_RING].by1,
-                          &free_ring[free_at % FREE_RING].by2);
-        else
-            free_ring[free_at % FREE_RING].by1 = free_ring[free_at % FREE_RING].by2 = NULL;
-        free_at++;
-    }
-
-    if (hdr->magic == HEAP_LARGE) {
-        uint32_t ord = hdr->class_idx;
-        hdr->magic = 0;                     /* a second kfree finds no block */
-        heap_live_add(-1, -(int64_t)((size_t)PAGE_SIZE << ord));
-        if (ord < LARGE_CACHE_ORDERS && large_cached[ord] < LARGE_CACHE_MAX) {
-            large_cache[ord][large_cached[ord]++] = hdr;
-            spin_unlock_irq(&heap_lock, f);
-        } else {
-            /* out of heap_lock, as pmm_free below: the buddy stamps each page */
-            spin_unlock_irq(&heap_lock, f);
-            buddy_free(VIRT_TO_PHYS(hdr), ord);
-        }
-        return;
-    }
-
     slab_page_hdr_t *phdr = page_hdr_of(hdr);
-    uint32_t i = hdr->class_idx;
     slab_node_t *node = (slab_node_t *)hdr;
-    if (hdr->magic == HEAP_MAGIC && i < NUM_CLASSES && phdr->page_magic == SLAB_PAGE_MAGIC && phdr->class_idx == i &&
-        phdr->free_count < slab_total(i) && node != phdr->free) {
-        heap_live_add(-1, -(int64_t)size_classes[i]);
-        node->next = phdr->free;
-        phdr->free = node;
-        unsigned n = ++phdr->free_count, all = slab_total(i);
-        if (n == 1) {
-            avail_link(phdr, i, 0);         /* it was full */
-        } else if (n == all / 2 + 1 && phdr != avail_last[i]) {
-            avail_unlink(phdr, i);
-            avail_link(phdr, i, 1);
-        }
-        if (n == all) {
-            if (empty_page[i]) {            /* one stays: this one goes back */
-                avail_unlink(phdr, i);
-                phdr->page_magic = 0;
-                heap_slab_pages--;
-                spin_unlock_irq(&heap_lock, f);
-                pmm_free((void *)VIRT_TO_PHYS((uint64_t)phdr));
-                return;
-            }
-            empty_page[i] = phdr;
-        }
-    } else {
+    uint64_t f = spin_lock_irq(&heap_lock);
+    uint32_t i = hdr->class_idx;   /* a large block's order, a small one's class */
+    int large = hdr->magic == HEAP_LARGE && i < BUDDY_MAX_ORDER;
+    if (!large && !(hdr->magic == HEAP_MAGIC && i < NUM_CLASSES && phdr->page_magic == SLAB_PAGE_MAGIC &&
+                    phdr->class_idx == i && phdr->free_count < slab_total(i) && node != phdr->free)) {
         /* Most often a second free of a block that is still free: leaving it alone
          * costs nothing, and the machine goes on. Say who did both. */
         void *first = NULL;
         for (uint32_t k = 1; k <= FREE_RING && k <= free_at; k++)
             if (free_ring[(free_at - k) % FREE_RING].ptr == ptr) { first = free_ring[(free_at - k) % FREE_RING].by; break; }
         heap_bad_frees++;
+        uint32_t magic = hdr->magic;
         spin_unlock_irq(&heap_lock, f);
         kprintf(KERN_ERR "mm: kfree bad ptr=%p magic=0x%x by %p, %p; freed before by %p\n", ptr,
-                hdr->magic, ARCH_RETURN_ADDRESS(0), ARCH_RETURN_ADDRESS(1), first);
+                magic, ARCH_RETURN_ADDRESS(0), ARCH_RETURN_ADDRESS(1), first);
         return;
     }
 
+    free_ring[free_at % FREE_RING].ptr = ptr;
+    free_ring[free_at % FREE_RING].by = ARCH_RETURN_ADDRESS(0);
+    if (free_trace_deep)
+        caller_frames(__builtin_frame_address(0), &free_ring[free_at % FREE_RING].by1,
+                      &free_ring[free_at % FREE_RING].by2);
+    else
+        free_ring[free_at % FREE_RING].by1 = free_ring[free_at % FREE_RING].by2 = NULL;
+    free_at++;
+
+    if (large) {
+        hdr->magic = 0;                     /* a second kfree finds no block */
+        large_live[i]--;
+        if (i < LARGE_CACHE_ORDERS && large_cached[i] < LARGE_CACHE_MAX) {
+            large_cache[i][large_cached[i]++] = hdr;
+            spin_unlock_irq(&heap_lock, f);
+        } else {
+            /* out of heap_lock, as pmm_free below: the buddy stamps each page */
+            spin_unlock_irq(&heap_lock, f);
+            buddy_free(VIRT_TO_PHYS(hdr), (int)i);
+        }
+        return;
+    }
+
+    slab_live[i]--;
+    node->next = phdr->free;
+    phdr->free = node;
+    unsigned n = ++phdr->free_count, all = slab_total(i);
+    if (n == 1) {
+        avail_link(phdr, i, 0);             /* it was full */
+    } else if (n == all / 2 + 1 && phdr != avail_last[i]) {
+        avail_unlink(phdr, i);
+        avail_link(phdr, i, 1);
+    }
+    if (n == all) {
+        if (empty_page[i]) {                /* one stays: this one goes back */
+            avail_unlink(phdr, i);
+            phdr->page_magic = 0;
+            slab_pages--;
+            spin_unlock_irq(&heap_lock, f);
+            pmm_free((void *)VIRT_TO_PHYS((uint64_t)phdr));
+            return;
+        }
+        empty_page[i] = phdr;
+    }
     spin_unlock_irq(&heap_lock, f);
 }

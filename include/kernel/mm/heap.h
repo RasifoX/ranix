@@ -16,9 +16,14 @@ void kfree(void *ptr);
 size_t kmalloc_footprint(size_t size);   /* heap bytes one kmalloc(size) takes (its class or pages) */
 int  kmem_is_block(const void *ptr);              /* a live block of this heap */
 int  kmem_last_free(const void *ptr, void *by[3]);  /* who freed it last (3 frames), 0: unknown */
-extern uint64_t heap_bad_frees;
+extern uint64_t heap_bad_frees;   /* kfree of a block that is not a live one ("kfree bad ptr") */
 int  kmt_report(char *buf, size_t sz);   /* /proc/kmalloc_sites, live blocks by caller (ranix.kmtrack) */
-extern int64_t heap_slab_pages;   /* pages the small-object classes hold: what of it is live is in heap_live_bytes */
-extern int64_t heap_live_blocks, heap_live_bytes;   /* kmalloc'd and not freed (/proc/vmstat) */   /* kfree of a block that is not a live one ("kfree bad ptr") */
+
+/* What kmalloc gave out and has not got back, in bytes as the allocator counts them:
+ * the class's chunk, the large block's pages. A leak test watches it go back to
+ * where it started. The classes' pages far above slab_bytes: free memory held by
+ * pages still in use. */
+struct heap_stat { uint64_t blocks, bytes, slab_bytes, slab_pages; };
+void heap_stat(struct heap_stat *s);
 
 #endif

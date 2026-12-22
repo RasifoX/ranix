@@ -194,9 +194,11 @@ static int fill_meminfo(char *buf, size_t sz)
 	int64_t avail = (int64_t)free - (int64_t)reserve;
 	uint64_t keep = filecache / 2 < low ? filecache / 2 : low;
 	avail += (int64_t)(filecache - keep);
+	struct heap_stat hs;
+	heap_stat(&hs);
 	{	/* and the reclaimable slab, less the same reserve (si_mem_available) */
-		uint64_t rs = vfs_dcache_bytes(), hl = heap_live_bytes > 0 ? (uint64_t)heap_live_bytes : 0;
-		if (rs > hl) rs = hl;
+		uint64_t rs = vfs_dcache_bytes();
+		if (rs > hs.bytes) rs = hs.bytes;
 		uint64_t rk = rs / 2 < low ? rs / 2 : low;
 		avail += (int64_t)(rs - rk);
 	}
@@ -224,8 +226,7 @@ static int fill_meminfo(char *buf, size_t sz)
 	 * SReclaimable the dentry cache's part of it, which the shrinker (and
 	 * drop_caches=2) gives back */
 	{
-		uint64_t slab = heap_live_bytes > 0 ? (uint64_t)heap_live_bytes : 0;
-		uint64_t recl = vfs_dcache_bytes();
+		uint64_t slab = hs.bytes, recl = vfs_dcache_bytes();
 		if (recl > slab) recl = slab;
 		pb_str(&b, "Slab:           "); pb_u64kib(&b, slab);
 		pb_str(&b, "SReclaimable:   "); pb_u64kib(&b, recl);
@@ -1348,9 +1349,12 @@ static int fill_vmstat(char *buf, size_t sz)
 	pb_str(&b, "pswpout "); pb_u64(&b, out); pb_char(&b, '\n');
 	pb_str(&b, "swap_drained "); pb_u64(&b, swap_drained()); pb_char(&b, '\n');   /* Ranix */
 	pb_str(&b, "kfree_bad "); pb_u64(&b, heap_bad_frees); pb_char(&b, '\n');   /* Ranix: bad frees since boot */
-	pb_str(&b, "kmalloc_live "); pb_u64(&b, (uint64_t)heap_live_blocks); pb_char(&b, '\n');        /* Ranix */
-	pb_str(&b, "kmalloc_live_bytes "); pb_u64(&b, (uint64_t)heap_live_bytes); pb_char(&b, '\n');  /* Ranix */
-	pb_str(&b, "kmalloc_slab_pages "); pb_u64(&b, (uint64_t)heap_slab_pages); pb_char(&b, '\n');  /* Ranix */
+	struct heap_stat hs;
+	heap_stat(&hs);
+	pb_str(&b, "kmalloc_live "); pb_u64(&b, hs.blocks); pb_char(&b, '\n');              /* Ranix, these four */
+	pb_str(&b, "kmalloc_live_bytes "); pb_u64(&b, hs.bytes); pb_char(&b, '\n');
+	pb_str(&b, "kmalloc_slab_bytes "); pb_u64(&b, hs.slab_bytes); pb_char(&b, '\n');    /* of these, in the small classes */
+	pb_str(&b, "kmalloc_slab_pages "); pb_u64(&b, hs.slab_pages); pb_char(&b, '\n');    /* and the pages those hold */
 	{	/* file data, as meminfo's Cached and Shmem; Ranix: its two sources */
 		file_mem_t fm;
 		file_mem(&fm);
