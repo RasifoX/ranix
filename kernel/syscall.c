@@ -554,6 +554,7 @@ static long struct_from_user(void *dst, size_t ksize, const void *usrc, size_t u
 #include "sys/syscall_event.c"
 #include "sys/syscall_net.c"
 #include "sys/syscall_misc.c"
+#include "sys/syscall_splice.c"    /* splice, tee, vmsplice */
 #include "sys/syscall_fhandle.c"   /* name_to_handle_at, open_by_handle_at */
 #include "sys/syscall_quota.c"     /* quotactl, quotactl_fd */
 #include "sys/syscall_mountapi.c"

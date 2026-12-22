@@ -877,6 +877,8 @@ void       fifo_init_inode(vfs_inode_t *in);
 int        vfs_is_anon_pipe(const vfs_inode_t *in);   /* pipe(2)'s, not a FIFO on disk */
 void      *pipe_of(vfs_file_t *file);                 /* the pipe behind an end, or NULL */
 ssize_t    pipe_peek(vfs_file_t *file, void *kbuf, size_t len, int nonblock);   /* tee(2) */
+ssize_t    pipe_hold(vfs_file_t *end, int write, size_t len, int nonblock, int whole, uint8_t **run);   /* splice(2) */
+void       pipe_release(vfs_file_t *end, int write, uint8_t *run, size_t n);
 int        vfs_unlink(const char *path);
 int        vfs_remove(const char *path, int want_dir);   /* unlink (0) / rmdir (1), the kind checked by the fs where it can */
 int        vfs_kernel_install(const char *path, const void *data, size_t len);
@@ -1050,6 +1052,11 @@ void vfs_register_fstype(vfs_fstype_t *ft);   /* ft is kept: a static */
 void vfs_register_fs(const char *name, int (*fill)(vfs_mount_t *, void *));   /* a type with no properties */
 int  vfs_fstype_props(const char *name);      /* FS_*, or -ENODEV: this kernel has no such type */
 int  vfs_file_is_socket(vfs_file_t *f);          /* sys/syscall_net.c */
+/* A socket that is no stream: what is to be one message is written in one piece,
+ * and what a read has no room for is gone. splice and sendfile make messages of
+ * at most SPLICE_MSG_MAX bytes, 15 pages, as Linux does. */
+int  vfs_file_takes_messages(vfs_file_t *f);
+#define SPLICE_MSG_MAX 61440
 long net_sendmsg_fd(int fd, const void *umsg, int flags);   /* sendmsg(2), for io_uring; sys/syscall_net.c */
 long net_recvmsg_fd(int fd, void *umsg, int flags);         /* recvmsg(2), for io_uring */
 

@@ -132,17 +132,21 @@ static int pipe_writable(const pipe_t *pipe)
     return free >= PIPE_BUF_SIZE || free == pipe->size;
 }
 
-/* The ring in at most two runs: size is a power of two. A byte loop with a %
- * per byte took 1.4 ms per 64 KB, 96x Linux. */
-static void ring_out(pipe_t *pipe, uint8_t *dst, uint32_t n)
+/* n bytes of the ring from pos, out to buf or in from it, in at most two runs:
+ * size is a power of two. A byte loop with a % per byte took 1.4 ms per 64 KB,
+ * 96x Linux. */
+static void ring_copy(pipe_t *pipe, uint32_t pos, uint8_t *buf, uint32_t n, int in)
 {
-    uint32_t a = pipe->size - pipe->tail;
+    uint32_t a = pipe->size - pos;
     if (a > n) a = n;
-    memcpy(dst, pipe->buffer + pipe->tail, a);
-    memcpy(dst + a, pipe->buffer, n - a);
-    pipe->tail = (pipe->tail + n) & (pipe->size - 1);
+    if (in) {
+        memcpy(pipe->buffer + pos, buf, a);
+        memcpy(pipe->buffer, buf + a, n - a);
+    } else {
+        memcpy(buf, pipe->buffer + pos, a);
+        memcpy(buf + a, pipe->buffer, n - a);
+    }
 }
-
 
 /* n bytes of the ring from pos, to or from user memory, in at most two runs.
  * Called with no lock held: user memory can fault, and a fault may sleep. */
@@ -160,6 +164,47 @@ static long ring_from_user(pipe_t *pipe, uint32_t pos, const uint8_t *src, uint3
     if (a > n) a = n;
     if (fop_copy_from(pipe->buffer + pos, src, a)) return -1;
     return n > a && fop_copy_from(pipe->buffer, src + a, n - a) ? -1 : 0;
+}
+
+/* n bytes were copied out of the ring from tail: they leave it, and writers hear
+ * of the room. A packet goes when its last byte does. Under rd_mutex. */
+static void ring_taken(pipe_t *pipe, uint32_t n)
+{
+    uint64_t f = spin_lock_irq(&pipe->lock);
+    int was_writable = pipe_writable(pipe);
+    if (pipe->packet && pipe->pk_count) {
+        if (n < pipe->pk_len[pipe->pk_tail]) pipe->pk_len[pipe->pk_tail] = (uint16_t)(pipe->pk_len[pipe->pk_tail] - n);
+        else { pipe->pk_tail = (uint8_t)((pipe->pk_tail + 1) % PIPE_PKT_MAX); pipe->pk_count--; }
+    }
+    pipe->tail = (pipe->tail + n) & (pipe->size - 1);
+    pipe->count -= n;
+    /* the read that makes it writable again is the writer's edge */
+    int now_writable = !was_writable && pipe_writable(pipe);
+    if (now_writable) pipe->out_gen++;
+    spin_unlock_irq(&pipe->lock, f);
+    pipe_wake(&pipe->wr_wait);
+    if (now_writable) pipe_notify(pipe);   /* an epoll/poll writer waits on poll_wq, not wr_wait */
+}
+
+/* n bytes were copied into the ring at head: they are the readers' now, in
+ * packets of at most PIPE_BUF if the pipe has packets. Under wr_mutex. */
+static void ring_given(pipe_t *pipe, uint32_t n)
+{
+    uint64_t f = spin_lock_irq(&pipe->lock);
+    for (uint32_t left = pipe->packet ? n : 0, one; left; left -= one) {
+        one = left < PIPE_BUF_SIZE ? left : PIPE_BUF_SIZE;
+        pipe->pk_len[pipe->pk_head] = (uint16_t)one;
+        pipe->pk_head = (uint8_t)((pipe->pk_head + 1) % PIPE_PKT_MAX);
+        pipe->pk_count++;
+    }
+    pipe->head = (pipe->head + n) & (pipe->size - 1);
+    pipe->count += n;
+    pipe->in_gen++;
+    vfs_file_t *async_rd = pipe->async_rd;
+    spin_unlock_irq(&pipe->lock, f);
+    pipe_wake(&pipe->rd_wait);
+    pipe_notify(pipe);
+    vfs_file_sigio(async_rd);
 }
 
 static void *pipe_buffer_alloc(pipe_t *pipe)
@@ -257,7 +302,8 @@ static ssize_t pipe_read(vfs_file_t *file, void *buf, size_t len)
         }
         uint32_t n = avail < (len - read) ? avail : (uint32_t)(len - read);
         uint32_t take = n;   /* bytes leaving the ring: a packet goes whole */
-        if (pipe->packet && pipe->pk_count) {
+        int one_packet = pipe->packet && pipe->pk_count;
+        if (one_packet) {
             take = pipe->pk_len[pipe->pk_tail];
             n = take < (len - read) ? take : (uint32_t)(len - read);
         }
@@ -268,19 +314,7 @@ static ssize_t pipe_read(vfs_file_t *file, void *buf, size_t len)
             mutex_unlock(&pipe->rd_mutex);
             return read ? (ssize_t)read : -14; /* EFAULT */
         }
-
-        f = spin_lock_irq(&pipe->lock);
-        int was_writable = pipe_writable(pipe);
-        int one_packet = pipe->packet && pipe->pk_count;
-        if (one_packet) { pipe->pk_tail = (uint8_t)((pipe->pk_tail + 1) % PIPE_PKT_MAX); pipe->pk_count--; }
-        pipe->tail = (pipe->tail + take) & (pipe->size - 1);
-        pipe->count -= take;
-        /* the read that makes it writable again is the writer's edge */
-        int now_writable = !was_writable && pipe_writable(pipe);
-        if (now_writable) pipe->out_gen++;
-        spin_unlock_irq(&pipe->lock, f);
-        pipe_wake(&pipe->wr_wait);
-        if (now_writable) pipe_notify(pipe);   /* an epoll/poll writer waits on poll_wq, not wr_wait */
+        ring_taken(pipe, take);
         read += n;
         if (one_packet) break;   /* a packet read returns that packet alone */
     }
@@ -344,20 +378,7 @@ static ssize_t pipe_write(vfs_file_t *file, const void *buf, size_t len)
             return written ? (ssize_t)written : -14; /* EFAULT */
         }
 
-        f = spin_lock_irq(&pipe->lock);
-        if (pipe->packet) {
-            pipe->pk_len[pipe->pk_head] = (uint16_t)n;
-            pipe->pk_head = (uint8_t)((pipe->pk_head + 1) % PIPE_PKT_MAX);
-            pipe->pk_count++;
-        }
-        pipe->head = (pipe->head + n) & (pipe->size - 1);
-        pipe->count += n;
-        pipe->in_gen++;
-        vfs_file_t *async_rd = pipe->async_rd;
-        spin_unlock_irq(&pipe->lock, f);
-        pipe_wake(&pipe->rd_wait);
-        pipe_notify(pipe);
-        vfs_file_sigio(async_rd);
+        ring_given(pipe, n);
         written += n;
     }
     mutex_unlock(&pipe->wr_mutex);
@@ -757,9 +778,7 @@ ssize_t pipe_peek(vfs_file_t *file, void *kbuf, size_t len, int nonblock)
         uint64_t f = spin_lock_irq(&pipe->lock);
         if (pipe->count) {
             uint32_t n = pipe->count < len ? pipe->count : (uint32_t)len;
-            uint32_t tail = pipe->tail;
-            ring_out(pipe, kbuf, n);
-            pipe->tail = tail;   /* a look, not a read */
+            ring_copy(pipe, pipe->tail, kbuf, n, 0);   /* a look, not a read */
             spin_unlock_irq(&pipe->lock, f);
             mutex_unlock(&pipe->rd_mutex);
             return n;
@@ -771,6 +790,77 @@ ssize_t pipe_peek(vfs_file_t *file, void *kbuf, size_t len, int nonblock)
         sleep_on_locked(&pipe->rd_wait, &pipe->lock, f);
         if (mutex_lock_killable(&pipe->rd_mutex)) return -EINTR;
     }
+}
+
+/* What a splice of len finds: the room to fill, a page at least, as for poll, or
+ * all of len (a pipe of packets has a page for each packet it may still take);
+ * or the bytes to take, of packets the first. */
+static uint32_t splice_finds(const pipe_t *pipe, int write, size_t len)
+{
+    uint32_t n = pipe->count;
+    if (write) {
+        uint32_t slots = pipe->packet ? (uint32_t)(PIPE_PKT_MAX - pipe->pk_count) * PIPE_BUF_SIZE : ~0U;
+        n = pipe->size - pipe->count;
+        if (n > slots) n = slots;
+        if (n < PIPE_BUF_SIZE && n < len) return 0;
+    } else if (pipe->packet && pipe->pk_count) {
+        n = pipe->pk_len[pipe->pk_tail];
+    }
+    return n < len ? n : (uint32_t)len;
+}
+
+/* splice(2) goes straight from the ring to another file, or from one into the
+ * ring. pipe_hold waits for bytes (write: for room) unless nonblock or the end
+ * is O_NONBLOCK, and keeps other readers (writers) out until pipe_release.
+ * *run is where the bytes are (where to put them), kernel memory; how many
+ * comes back, at most len. They end where the ring wraps around, unless they
+ * are to be whole: a message cannot go in two pieces. 0: no byte and no writer.
+ * n of them leave the pipe (are its new ones) with pipe_release; the others
+ * stay as they were, so what the other file did not take is not lost. */
+ssize_t pipe_hold(vfs_file_t *end, int write, size_t len, int nonblock, int whole, uint8_t **run)
+{
+    pipe_t *pipe = pipe_of(end);
+    mutex_t *m = write ? &pipe->wr_mutex : &pipe->rd_mutex;
+    wait_queue_t *q = write ? &pipe->wr_wait : &pipe->rd_wait;
+    uint32_t n, pos;
+    for (;;) {
+        if (mutex_lock_killable(m)) return -EINTR;
+        uint64_t f = spin_lock_irq(&pipe->lock);
+        /* nobody copies out of an empty ring: from its start it is one piece */
+        if (write && !pipe->count) pipe->head = pipe->tail = 0;
+        n = splice_finds(pipe, write, len);
+        pos = write ? pipe->head : pipe->tail;
+        int alone = write ? !pipe->readers : !n && !pipe->writers;   /* nobody at the other end */
+        spin_unlock_irq(&pipe->lock, f);
+        if (n && !alone) break;
+        mutex_unlock(m);
+        if (alone && write) task_signal(task_current(), SIGPIPE);
+        if (alone) return write ? -EPIPE : 0;
+        if (nonblock || (end->flags & O_NONBLOCK)) return -EAGAIN;
+        if (task_has_actionable_signal()) return -EINTR;
+        f = spin_lock_irq(&pipe->lock);
+        if (!splice_finds(pipe, write, len) && (write ? pipe->readers : pipe->writers)) sleep_on_locked(q, &pipe->lock, f);
+        else spin_unlock_irq(&pipe->lock, f);
+    }
+    uint32_t straight = pipe->size - pos;
+    *run = pipe->buffer + pos;
+    if (n <= straight) return n;
+    if (!whole) return straight;
+    *run = kmalloc_buf(n);
+    if (!*run) { mutex_unlock(m); return -ENOMEM; }
+    if (!write) ring_copy(pipe, pos, *run, n, 0);
+    return n;
+}
+
+void pipe_release(vfs_file_t *end, int write, uint8_t *run, size_t n)
+{
+    pipe_t *pipe = pipe_of(end);
+    int own = run < pipe->buffer || run >= pipe->buffer + pipe->size;   /* not the ring: from kmalloc_buf */
+    if (n && write && own) ring_copy(pipe, pipe->head, run, (uint32_t)n, 1);
+    if (n && write) ring_given(pipe, (uint32_t)n);
+    else if (n)     ring_taken(pipe, (uint32_t)n);
+    mutex_unlock(write ? &pipe->wr_mutex : &pipe->rd_mutex);
+    if (own) kfree(run);
 }
 
 /* F_GETPIPE_SZ and F_SETPIPE_SZ. A size becomes a power-of-two number of pages;
@@ -827,7 +917,7 @@ long pipe_fcntl_size(vfs_file_t *file, int set, unsigned long arg)
         if (grow > 0) pipe_account(pipe->acct_uid, -grow);
         return -EBUSY;
     }
-    ring_out(pipe, nb, pipe->count);
+    ring_copy(pipe, pipe->tail, nb, pipe->count, 0);
     uint8_t *old = pipe->buffer;
     int old_order = pipe->order;
     uint32_t old_size = pipe->size;

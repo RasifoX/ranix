@@ -895,6 +895,12 @@ int vfs_file_is_socket(vfs_file_t *f)
     return f->inode && f->inode->fops == &sock_fops;
 }
 
+int vfs_file_takes_messages(vfs_file_t *f)
+{
+    const socket_t *s = vfs_file_is_socket(f) ? (const socket_t *)f->inode->priv : NULL;
+    return s && s->type != SOCK_STREAM;
+}
+
 /* The errno for a fd that fd_to_sock refused */
 static long sock_fd_err(int fd)
 {

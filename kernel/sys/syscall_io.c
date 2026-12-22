@@ -1179,8 +1179,6 @@ static long sys_writev(int fd, const iovec_t *iov, int cnt) { return task_io_cal
 /* the offset is 64 bits wide whatever a long is (sendfile64 on a 32-bit ABI) */
 static long sys_sendfile(int out_fd, int in_fd, int64_t *offset, size_t count)
 {
-	KBUF(buf, 4096);
-	if (!buf) return -ENOMEM;
 	size_t sent = 0;
 	long err = 0;
 	process_t *p = task_current();
@@ -1195,9 +1193,14 @@ static long sys_sendfile(int out_fd, int in_fd, int64_t *offset, size_t count)
 	mode_t om = out ? out->inode->mode : 0;   /* access mode as vfs_write checks it */
 	int out_rdonly = out && (S_ISREG(om) || S_ISBLK(om) || S_ISCHR(om) || S_ISFIFO(om)) &&
 	                 (out->flags & 3) == O_RDONLY;
+	int message = out && vfs_file_takes_messages(out);
 	if (out) fput(out);
 	if (!out || out_rdonly || in_wronly) return -EBADF;
 	if (stream) return -EINVAL;
+	/* a call sends one message: 20000 bytes for a UDP socket went as five */
+	size_t unit = !message ? 4096 : count && count < SPLICE_MSG_MAX ? count : SPLICE_MSG_MAX;
+	KBUF(buf, unit);
+	if (!buf) return -ENOMEM;
 	/* With an offset the read starts there and in_fd's own position stays */
 	int64_t pos = 0, start = 0;
 	if (offset) {
@@ -1213,7 +1216,7 @@ static long sys_sendfile(int out_fd, int in_fd, int64_t *offset, size_t count)
 		if (task_has_actionable_signal()) { err = -4; break; }
 		cond_resched();   /* the kernel is not preemptible: a long copy shares the CPU */
 		size_t n = count - sent;
-		if (n > 4096) n = 4096;
+		if (n > unit) n = unit;
 		long r = vfs_kread_fd(in_fd, buf, n);
 		if (r <= 0) { err = r; break; }
 		long w = vfs_kwrite_fd(out_fd, buf, (size_t)r);
@@ -1224,6 +1227,7 @@ static long sys_sendfile(int out_fd, int in_fd, int64_t *offset, size_t count)
 			break;
 		}
 		sent += (size_t)w;
+		if (message) break;
 	}
 	if (offset) {
 		int64_t off = start + (int64_t)sent;
