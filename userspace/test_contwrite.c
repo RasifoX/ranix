@@ -51,8 +51,9 @@ static int fill(int wfd)
 }
 
 /* The child takes a few bytes so the parent's write gets part of its buffer
- * in and waits again, sends SIGCONT while it waits, then drains rfd for a
- * while so the write can finish. */
+ * in and waits again, sends SIGCONT while it waits, then drains rfd until the
+ * parent, its write done, kills it: no fixed time, which a slow machine
+ * outlasts. */
 static pid_t helper(int rfd)
 {
 	pid_t pp = getpid();
@@ -69,7 +70,7 @@ static pid_t helper(int rfd)
 	int fl = fcntl(rfd, F_GETFL);
 	fcntl(rfd, F_SETFL, fl | O_NONBLOCK);
 	char buf[4096];
-	for (int i = 0; i < 300; i++) {
+	while (getppid() == pp) {
 		while (read(rfd, buf, sizeof(buf)) > 0) { }
 		nap(5);
 	}
@@ -87,6 +88,7 @@ static int one(const char *what, int wfd, int rfd, int ign, const char *msg, siz
 	errno = 0;
 	ssize_t r = write(wfd, msg, len);
 	int e = errno;
+	kill(c, SIGKILL);
 	waitpid(c, NULL, 0);
 	signal(SIGCONT, SIG_DFL);
 	if (r != (ssize_t)len) {

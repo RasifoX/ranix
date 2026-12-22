@@ -2570,20 +2570,16 @@ static long exec_map_stack(process_t *p, vm_space_t *new_vm, uint64_t argpg[ARG_
 	return 0;
 }
 
-/* comm, /proc/<pid>/exe and /proc/<pid>/cmdline for the new image */
-static void exec_set_names(process_t *p, const char *kpath, const char *exe_real,
+/* comm, /proc/<pid>/exe and /proc/<pid>/cmdline for the new image: comm from
+ * execfn, what was asked to run (a script's own name), exe from the image */
+static void exec_set_names(process_t *p, const char *execfn, const char *kpath, const char *exe_real,
                            const exec_args_t *a)
 {
-	const char *last_slash = kpath;
-	for (int j = 0; kpath[j]; j++) if (kpath[j] == '/') last_slash = kpath + j + 1;
+	const char *last_slash = execfn;
+	for (int j = 0; execfn[j]; j++) if (execfn[j] == '/') last_slash = execfn + j + 1;
 
 	p->execed = 1;
-	int nlen = 0;
-	while (last_slash[nlen] && nlen < PROC_NAME_MAX - 1) {
-		p->name[nlen] = last_slash[nlen];
-		nlen++;
-	}
-	p->name[nlen] = '\0';
+	proc_set_comm(p, last_slash);
 
 	/* remember the full path for /proc/<pid>/exe */
 	const char *exe_src = exe_real[0] ? exe_real : kpath;
@@ -2721,7 +2717,7 @@ static uint64_t exec_push_auxv(process_t *p, uint8_t *kbuf, uint64_t sp, const e
  * argv[], argc) in kbuf, laid out for user addresses below USER_STACK_TOP_.
  * Frees the staged strings. Returns the initial sp. */
 static uint64_t exec_fill_stack(process_t *p, uint8_t *kbuf, uint64_t *uargv, uint64_t *uenvp,
-                                exec_args_t *a, const char *kpath, const elf_info_t *ei,
+                                exec_args_t *a, const char *execfn, const elf_info_t *ei,
                                 const exec_entry_t *en, int no_aslr, int secure_exec)
 {
 	int argc = a->argc, envc = a->envc;
@@ -2757,9 +2753,9 @@ static uint64_t exec_fill_stack(process_t *p, uint8_t *kbuf, uint64_t *uargv, ui
 
 	/* execfn string */
 	{
-		int plen = 0; while (kpath[plen]) plen++;
+		int plen = 0; while (execfn[plen]) plen++;
 		sp -= (uint64_t)(plen + 1);
-		memcpy(KB(sp), kpath, (size_t)(plen + 1));
+		memcpy(KB(sp), execfn, (size_t)(plen + 1));
 	}
 	uint64_t at_execfn_addr = sp;
 
@@ -2904,11 +2900,13 @@ static long exec_end_threads(process_t *p)
 	return live < 0 ? -EAGAIN : 0;
 }
 
-static long exec_image(process_t *p, char *kpath, char * const argv[], char * const envp[],
-                       vfs_file_t *src, int src_fd);
+static long exec_image(process_t *p, char *kpath, const char *execfn, char * const argv[],
+                       char * const envp[], vfs_file_t *src, int src_fd);
 
 /* kpath is the image's path, or with src the file itself (kpath its /dev/fd
- * name, for the names it gets). The task's cred_guard is held from deciding
+ * name, for the names it gets). execfn is what was asked to run, for comm and
+ * AT_EXECFN: a script, where exec_image's kpath becomes its interpreter
+ * (Linux's bprm->filename beside bprm->interp). The task's cred_guard is held from deciding
  * the new ids until they and the address space are in place, as Linux holds
  * cred_guard_mutex: a ptrace attach waits for it, so a tracer either came
  * first (and the exec raises no ids) or attaches to the new image with its
@@ -2916,19 +2914,24 @@ static long exec_image(process_t *p, char *kpath, char * const argv[], char * co
 static long do_execve_src(char *kpath, char * const argv[], char * const envp[], vfs_file_t *src, int src_fd)
 {
 	process_t *p = task_current();
-	if (mutex_lock_killable(&p->cred_guard)) { kfree(kpath); return -EINTR; }
+	if (exec_make_absolute(p, kpath)) { kfree(kpath); return -ENAMETOOLONG; }
+	size_t fnlen = strlen(kpath) + 1;
+	char *execfn = kmalloc(fnlen);
+	if (!execfn) { kfree(kpath); return -ENOMEM; }
+	memcpy(execfn, kpath, fnlen);
+	if (mutex_lock_killable(&p->cred_guard)) { kfree(execfn); kfree(kpath); return -EINTR; }
 	/* a set*uid left its user past RLIMIT_NPROC: EAGAIN while it still is */
-	if (cred_nproc_exec_refused(p)) { mutex_unlock(&p->cred_guard); kfree(kpath); return -EAGAIN; }
-	long r = exec_image(p, kpath, argv, envp, src, src_fd);
+	long r = -EAGAIN;
+	if (cred_nproc_exec_refused(p)) kfree(kpath);
+	else r = exec_image(p, kpath, execfn, argv, envp, src, src_fd);
 	mutex_unlock(&p->cred_guard);
+	kfree(execfn);
 	return r;
 }
 
-static long exec_image(process_t *p, char *kpath, char * const argv[], char * const envp[],
-                       vfs_file_t *src, int src_fd)
+static long exec_image(process_t *p, char *kpath, const char *execfn, char * const argv[],
+                       char * const envp[], vfs_file_t *src, int src_fd)
 {
-	if (exec_make_absolute(p, kpath)) { kfree(kpath); return -ENAMETOOLONG; }
-
 	char *shebang_pre[SHEBANG_MAX_DEPTH * 3];
 	int   shebang_n = 0;
 	long r = exec_resolve_shebang(p, &kpath, shebang_pre, &shebang_n, &src, src_fd);
@@ -3013,7 +3016,7 @@ static long exec_image(process_t *p, char *kpath, char * const argv[], char * co
 	 * descriptors; before the point of no return, so no memory fails the exec */
 	if ((r = fd_table_unshare(&p->fds)) != 0) { vm_destroy(new_vm); EXEC_STAGE_FREE(); return r; }
 
-	exec_set_names(p, kpath, exe_real, &a);
+	exec_set_names(p, execfn, kpath, exe_real, &a);
 	exec_close_cloexec(p);
 	exec_reset_signals(p);
 	exec_apply_creds(p, new_euid, new_egid);
@@ -3027,7 +3030,7 @@ static long exec_image(process_t *p, char *kpath, char * const argv[], char * co
 
 	exec_switch_vm(p, new_vm, &ei, &en, secure_exec);
 
-	uint64_t sp = exec_fill_stack(p, kwin, uargv, uenvp, &a, kpath, &ei, &en,
+	uint64_t sp = exec_fill_stack(p, kwin, uargv, uenvp, &a, execfn, &ei, &en,
 	                              no_aslr, secure_exec);
 	BUG_ON(sp < ARG_BASE + ARG_WIN_BYTES - (uint64_t)top * PAGE_SIZE);   /* need was short */
 

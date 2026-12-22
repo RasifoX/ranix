@@ -136,6 +136,9 @@ static void give_back(void)
 	/* musl's sbrk only reports */
 	char *top = brk_at(0);
 	CHECK(brk_at(top + 4 * MIB) == top + 4 * MIB, "brk");
+	/* its pages come when touched, as Linux's (brk made them all) */
+	CHECK(used() <= base + SLACK, "untouched brk costs nothing");
+	touch(top, 4 * MIB);
 	CHECK(used() >= base + 4 * MIB, "brk is charged");
 	CHECK(brk_at(top) == top && used() <= base + SLACK, "brk shrink uncharges");
 
@@ -203,7 +206,7 @@ static void eat_shm(void)
 		if (m == (void *)-1) _exit(8);
 		touch(m, 8 * MIB);
 	}
-	_exit(9);   /* not reached: the fault past the limit is refused */
+	_exit(9);   /* not reached: killed at the limit */
 }
 
 static void eat_anon(void)
@@ -211,13 +214,13 @@ static void eat_anon(void)
 	long len = 4 * LIMIT;
 	char *m = anon(len);
 	touch(m, len);
-	_exit(9);   /* not reached: the fault past the limit is refused */
+	_exit(9);   /* not reached: killed at the limit */
 }
 
 /* page tables count: scattered pages cost twice their size */
 static void eat_sparse(void)
 {
-	long len = 256L * LIMIT;
+	long len = 384L * LIMIT;
 	char *m = mmap(NULL, len, PROT_READ | PROT_WRITE,
 	               MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
 	if (m == MAP_FAILED) _exit(8);
@@ -228,24 +231,31 @@ static void eat_sparse(void)
 	_exit(9);
 }
 
+static void eat_brk(void)
+{
+	char *top = brk_at(0);
+	for (long got = 0; got < 4 * LIMIT; got += MIB) {
+		if (brk_at(top + got + MIB) != top + got + MIB) _exit(8);
+		touch(top + got, MIB);
+	}
+	_exit(9);   /* not reached: killed at the limit */
+}
+
 static void limits(void)
 {
 	unsigned long long base = used();
 
 	int st = in_child(eat_anon);
-	CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV, "fault past the limit is refused");
+	CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL, "a fault past the limit is the OOM killer's");
 	CHECK(used() <= base + SLACK, "a dead child gives back");
 
 	st = in_child(eat_sparse);
-	CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV, "page tables hit the limit");
+	CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL, "page tables hit the limit");
 	CHECK(used() <= base + SLACK, "a dead child gives back its tables");
 
-	char *top = brk_at(0);
-	long got = 0;
-	while (brk_at(top + got + MIB) == top + got + MIB) got += MIB;
-	CHECK(got < LIMIT && got > LIMIT / 2, "brk stops at the limit");
-	CHECK(brk_at(top) == top, "brk back");
-	CHECK(used() <= base + SLACK, "brk shrink gives back");
+	st = in_child(eat_brk);
+	CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL, "touching brk stops at the limit");
+	CHECK(used() <= base + SLACK, "a dead child gives back its brk");
 
 	static char pg[PAGE];
 	int mfd = (int)syscall(SYS_memfd_create, "t", 0);
@@ -321,7 +331,7 @@ static void chain(int done)
 	for (;;) {
 		char *m = anon(4 * MIB);
 		if (m == MAP_FAILED) break;
-		/* a refused fault would end the chain with SIGSEGV: stop short of it */
+		/* a fault past the limit would end the chain with SIGKILL: stop short of it */
 		if (used() + 4 * MIB + SLACK > max) break;
 		touch(m, 4 * MIB);
 		pid_t p = fork();
@@ -369,10 +379,6 @@ static void eat_all(int done)
 	while (write(mfd, pg, PAGE) == PAGE) ;
 	int fd = open("/tmp/f", O_CREAT | O_WRONLY, 0644);
 	while (write(fd, pg, PAGE) == PAGE) ;
-	/* brk fails softly at the limit, so what it took stays held */
-	char *top = brk_at(0);
-	long got = 0;
-	while (brk_at(top + got + MIB) == top + got + MIB) got += MIB;
 	CHECK(write(done, "x", 1) == 1, "report");
 	char b;
 	read(done, &b, 1);
@@ -459,6 +465,10 @@ static void host_survives(void)
 	printf("free %ld -> %ld KB after both sessions\n", before, after);
 	CHECK(before - after < 4096, "everything comes back");
 	if (stale >= 0) {
+		/* its last task may still be on its way out when the memory is back */
+		int ms = 0;
+		while (access(path, F_OK) == 0 && ms < 5000) { usleep(10000); ms += 10; }
+		printf("the cgroup went within %d ms more\n", ms);
 		errno = 0;
 		CHECK(read(stale, buf, sizeof(buf)) == -1 && errno == ENODEV, "a stale cgroup file");
 		close(stale);

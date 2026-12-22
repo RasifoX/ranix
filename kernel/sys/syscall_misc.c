@@ -2427,10 +2427,7 @@ static long sys_prctl(int option, uint64_t arg2, uint64_t arg3, uint64_t arg4, u
 		char name[16];
 		if (strncpy_from_user(name, (const void *)(uintptr_t)arg2, 16) < 0) return -EFAULT;
 		name[15] = '\0';
-		int len = 0;
-		while (name[len] && len < PROC_NAME_MAX - 1) len++;
-		memcpy(p->name, name, len);
-		p->name[len] = '\0';
+		proc_set_comm(p, name);
 		return 0;
 	}
 	case PR_GET_NAME: {

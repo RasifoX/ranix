@@ -924,6 +924,8 @@ check "c-kmsgseq"        "OK"       "$(timeout 10 /bin/test_kmsgseq 2>&1 | tail 
 check "c-capbsetns"       "OK"       "$(timeout 10 /bin/test_capbsetns 2>&1 | tail -1)"
 check "c-ptracekill"      "OK"       "$(timeout 10 /bin/test_ptracekill 2>&1 | tail -1)"
 check "c-bindstatfs"      "OK"       "$(timeout 10 /bin/test_bindstatfs 2>&1 | tail -1)"
+check "c-comm"            "OK"       "$(timeout 10 /bin/test_comm 2>&1 | tail -1)"
+check "c-fsreconf"        "OK"       "$(timeout 10 /bin/test_fsreconf 2>&1 | tail -1)"
 check "c-mountnodev"      "OK"       "$(timeout 10 /bin/test_mountnodev 2>&1 | tail -1)"
 check "c-cgevents"        "OK"       "$(timeout 20 /bin/test_cgevents 2>&1 | tail -1)"
 check "c-cgtextlong"      "OK"       "$(timeout 60 /bin/test_cgtextlong 2>&1 | tail -1)"

@@ -2074,13 +2074,39 @@ static ssize_t sysctl_deadline_write(const void *buf, size_t len)
 	return r ? r : (ssize_t)len;
 }
 
+/* /proc/PID/comm and task/TID/comm: a thread names one of its own process
+ * (pthread_setname_np), any other writer is EINVAL; a longer name is cut and
+ * the write still taken whole, as Linux's comm_write */
+static ssize_t comm_write(int pid, const void *buf, size_t len)
+{
+	char name[TASK_COMM_LEN] = "";
+	if (fop_copy_from(name, buf, len < sizeof name ? len : sizeof name - 1) != 0) return -EFAULT;
+	process_t *p = find_proc(pid);
+	if (!p) return -ESRCH;
+	int own = p->tgid == task_current()->tgid;
+	if (own) proc_set_comm(p, name);
+	proc_put(p);
+	return own ? (ssize_t)len : -EINVAL;
+}
+
+/* /proc/PID's writable files */
+static ssize_t procfs_pid_write(vfs_file_t *f, const void *buf, size_t len)
+{
+	procfs_inode_priv_t *pr = f->inode->priv;
+	if (!pr) return -1;
+	switch (pr->type) {
+	case PROC_F_P_OOMADJ:     return oom_adj_write(pr->pid, buf, len);
+	case PROC_F_P_COREFILTER: return corefilter_write(pr->pid, buf, len);
+	case PROC_F_P_COMM:       return comm_write(pr->pid, buf, len);
+	}
+	return -1;
+}
+
 static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 {
 	procfs_inode_priv_t *pr = f->inode->priv;
 	if (!pr) return -1;
 
-	if (pr->type == PROC_F_P_OOMADJ) return oom_adj_write(pr->pid, buf, len);
-	if (pr->type == PROC_F_P_COREFILTER) return corefilter_write(pr->pid, buf, len);
 	if (pr->type == PROC_F_SYS_HOSTNAME) return uts_name_write(buf, len, 0);
 	if (pr->type == PROC_F_SYS_DOMAINNAME) return uts_name_write(buf, len, 1);
 	if (pr->type == PROC_F_SYS_SHM_NEXT_ID || pr->type == PROC_F_SYS_MSG_NEXT_ID)
@@ -2229,7 +2255,7 @@ static vfs_fops_t procfs_pid_fops = {
 	.no_poll = 1,
 	.open  = procfs_file_open,
 	.read  = procfs_file_read,
-	.write = procfs_sysctl_write,
+	.write = procfs_pid_write,
 	.close = procfs_file_close,
 };
 
@@ -2563,7 +2589,7 @@ static vfs_inode_t *procfs_inode_file(int pid, int type)
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
 	in->ino     = proc_file_ino(pid, type);
-	in->mode    = S_IFREG | (type == PROC_F_P_OOMADJ || type == PROC_F_P_COREFILTER ? 0644 :
+	in->mode    = S_IFREG | (type == PROC_F_P_OOMADJ || type == PROC_F_P_COREFILTER || type == PROC_F_P_COMM ? 0644 :
 	                         type == PROC_F_SYSRQ ? 0200 : type == PROC_F_KMSITES ? 0400 : 0444);
 	in->nlink   = 1;
 	in->refcount= 1;

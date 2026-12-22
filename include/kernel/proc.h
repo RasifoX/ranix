@@ -18,6 +18,7 @@
 #include <kernel/fs_struct.h>
 
 #define PROC_NAME_MAX  256
+#define TASK_COMM_LEN  16           /* a task's name with its NUL, as Linux: process_t.name */
 #define PROC_MAGIC     0x52414e58u   /* "RANX" — set at PCB alloc, checked at teardown */
 
 /* The PCB is buddy-allocated as a single power-of-two block of order 1 (2
@@ -802,5 +803,8 @@ int  coredump(process_t *p, int sig, arch_context_t *ctx);   /* 1: a core was wr
 extern int pid_max;
 #define PID_MAX_MIN   301
 #define PID_MAX_LIMIT (sizeof(long) == 8 ? 4194304 : 32768)
+
+/* p's name (comm): name cut at TASK_COMM_LEN - 1 bytes */
+void proc_set_comm(process_t *p, const char *name);
 
 #endif

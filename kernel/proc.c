@@ -97,10 +97,7 @@ pid_t proc_create(const char *name, void (*fn)(void))
 	p->kthread = 1;   /* until an exec makes it a program (init) */
 	p->ticks_remaining = sched_quantum_val;
 
-	int nlen = 0;
-	while (name[nlen] && nlen < PROC_NAME_MAX - 1) nlen++;
-	memcpy(p->name, name, nlen);
-	p->name[nlen] = '\0';
+	proc_set_comm(p, name);
 
 	p->kstack = kstack_alloc();
 	if (!p->kstack) {
@@ -136,6 +133,15 @@ pid_t proc_create(const char *name, void (*fn)(void))
 	return p->pid;
 }
 
+/* A reader without a lock (/proc, a trace) may see a mix of two names, never
+ * one without its end: the last byte is never anything but NUL. */
+void proc_set_comm(process_t *p, const char *name)
+{
+	int n = 0;
+	while (n < TASK_COMM_LEN - 1 && name[n]) { p->name[n] = name[n]; n++; }
+	memset(p->name + n, 0, TASK_COMM_LEN - n);
+}
+
 /* The first user task's ids: the creator's. suid/sgid become the new
  * euid/egid (no setuid bit here); as root it gets every capability. */
 static void init_creds(process_t *p, const process_t *current)
@@ -160,10 +166,7 @@ static void init_names(process_t *p, const char *name)
 {
 	const char *base = name;
 	for (const char *s = name; *s; s++) if (*s == '/') base = s + 1;
-	int nlen = 0;
-	while (base[nlen] && nlen < PROC_NAME_MAX - 1) nlen++;
-	memcpy(p->name, base, nlen);
-	p->name[nlen] = '\0';
+	proc_set_comm(p, base);
 	if (name[0] == '/') {
 		int el = 0;
 		while (name[el] && el < PROC_NAME_MAX - 1) { p->exe_path[el] = name[el]; el++; }
@@ -792,12 +795,7 @@ static pid_t do_fork(uint64_t clone_flags, uint64_t newsp, struct asess *enter, 
 	child->mlock_future = parent->mlock_future;
 	task_affinity_read(parent, &child->cpu_affinity);   /* another thread may be changing it */
 
-	int nlen = 0;
-	while (parent->name[nlen] && nlen < PROC_NAME_MAX - 3) nlen++;
-	memcpy(child->name, parent->name, nlen);
-	child->name[nlen++] = '_';
-	child->name[nlen++] = 'c';
-	child->name[nlen] = '\0';
+	proc_set_comm(child, parent->name);
 
 	/* expensive ops: vm_copy (TLB flush), fd dup, VMA list — all outside sched_lock */
 	child->vm = vm_copy(parent->vm);
@@ -1102,10 +1100,7 @@ static pid_t proc_clone_task(uint64_t newsp, uint64_t tls, uint32_t *ctid, uint3
 	fork_exec_ids(child, parent, !as_process);
 	task_affinity_read(parent, &child->cpu_affinity);   /* another thread may be changing it */
 
-	int nlen = 0;
-	while (parent->name[nlen] && nlen < PROC_NAME_MAX - 3) nlen++;
-	memcpy(child->name, parent->name, nlen);
-	child->name[nlen] = '\0';
+	proc_set_comm(child, parent->name);
 
 	/* Threads share the VM space */
 	child->vm = vm_get(parent->vm);
