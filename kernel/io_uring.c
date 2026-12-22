@@ -550,13 +550,13 @@ static long reg_buffers(io_ring_t *r, const void *arg, unsigned int nr)
 	if (!nr || nr > IORING_MAX_REG_BUFFERS) return -EINVAL;
 	struct io_reg_buf *b = kmalloc(sizeof(*b) * nr);
 	if (!b) return -ENOMEM;
-	const struct { uint64_t base, len; } *uiov = arg;
+	const struct { void *base; size_t len; } *uiov = arg;
 	for (unsigned int i = 0; i < nr; i++) {
-		struct { uint64_t base, len; } iov;
+		struct { void *base; size_t len; } iov;
 		if (copy_from_user(&iov, &uiov[i], sizeof iov)) { kfree(b); return -EFAULT; }
-		if ((!iov.base && iov.len) || iov.len > (1ULL << 30) ||
-		    (iov.len && !access_ok((void *)(uintptr_t)iov.base, iov.len))) { kfree(b); return -EFAULT; }
-		b[i].base = iov.base;
+		if ((!iov.base && iov.len) || iov.len > (1UL << 30) ||
+		    (iov.len && !access_ok(iov.base, iov.len))) { kfree(b); return -EFAULT; }
+		b[i].base = (uintptr_t)iov.base;
 		b[i].len  = iov.len;
 	}
 	uint64_t l = spin_lock_irq(&r->reg_lock);

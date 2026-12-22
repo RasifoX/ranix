@@ -275,6 +275,21 @@ static void t_queues(void)
 	close(sv[0]); close(sv[1]);
 }
 
+/* io_uring's registered buffers are struct iovec: a pointer and a size */
+static void t_uring(void)
+{
+#ifdef SYS_io_uring_register
+	int ring = (int)syscall(SYS_io_uring_setup, 4, zero(0, 120));
+	if (ring < 0) { printf("note: no io_uring\n"); return; }
+	long *v = at(1, 4 * L);
+	v[0] = (long)page[2]; v[1] = 512;
+	v[2] = (long)page[3]; v[3] = 4096;
+	T("io_uring_register(BUFFERS)", -1, syscall(SYS_io_uring_register, ring, 0, v, 2));
+	T("io_uring_register(UNREGISTER_BUFFERS)", -1, syscall(SYS_io_uring_register, ring, 1, NULL, 0));
+	close(ring);
+#endif
+}
+
 int main(void)
 {
 	char *m = mmap(NULL, 8 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -289,6 +304,7 @@ int main(void)
 	t_waits();
 	t_files();
 	t_queues();
+	t_uring();
 	printf(fails ? "FAIL %d\n" : "OK\n", fails);
 	return fails != 0;
 }
