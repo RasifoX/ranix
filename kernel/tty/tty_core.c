@@ -20,6 +20,7 @@
 #include <kernel/tty/keyboard.h>
 #include <kernel/mm/heap.h>
 #include <kernel/capabilities.h>
+#include <kernel/poll.h>
 
 /* c_lflag bits */
 #define ISIG    0x00000001
@@ -61,6 +62,7 @@ typedef struct {
     pid_t    fg_pgrp;
     uint16_t ws_row, ws_col;   /* TIOCSWINSZ override; 0 = use the framebuffer size */
     spinlock_t lock;
+    struct poll_src src;       /* who waits for input */
     int      vt;               /* 1..FB_TTY_VTS */
 } tty_t;
 
@@ -79,6 +81,7 @@ static tty_t tty0 = {
                  0x16, 0x00, 0x00, 0x00 },
     .fg_pgrp = 1,
     .lock    = SPINLOCK_INIT,
+    .src     = WAIT_QUEUE_INIT,
     .vt      = 1,
 };
 static tty_t *vts[FB_TTY_VTS + 1] = { [1] = &tty0 };
@@ -99,6 +102,7 @@ static tty_t *vt_tty(int n)
     memcpy(t->c_cc, cc, NCCS);
     static const spinlock_t unlocked = SPINLOCK_INIT;
     t->lock = unlocked;
+    poll_src_init(&t->src);
     t->vt = n;
     uint64_t f = spin_lock_irq(&vts_lock);
     tty_t *had = vts[n];
@@ -154,7 +158,7 @@ static void buf_push(tty_t *t, char c)
     if (next != t->in_tail) {
         t->input_buf[t->in_head] = c;
         t->in_head = next;
-        poll_notify();   /* wake a blocked tty read / poller */
+        poll_src_wake(&t->src, POLLIN_SET);
     }
 }
 
@@ -410,10 +414,9 @@ static ssize_t tty_read(vfs_file_t *f, void *buf, size_t len)
         }
         if (copied > 0) break;
         if (f->flags & O_NONBLOCK) return -EAGAIN;
-        if (task_has_actionable_signal()) return -EINTR;   /* and SIGKILL's only way out */
         fb_tty_flush();
-        poll_arm();
-        poll_block((uint64_t)-1);
+        long r = poll_src_wait(&t->src, POLLIN, t->in_head != t->in_tail, POLL_FOREVER);
+        if (r) return r;
     }
     return copied;
 }
@@ -553,8 +556,9 @@ static int tty_poll(vfs_file_t *f)
     tty_poll_uart();
     tty_t *t = file_tty(f);
     if (t->vt) splash_console_read();
-    return (t->in_head != t->in_tail) ? 1 : 0;
+    return (t->in_head != t->in_tail ? POLLIN_SET : 0) | POLLOUT_SET;   /* the screen takes any output */
 }
+static struct poll_src *tty_poll_src(vfs_file_t *f) { return &file_tty(f)->src; }
 
 #define TCGETS     0x5401
 #define TCSETS     0x5402
@@ -789,6 +793,7 @@ static vfs_fops_t tty_fops = {
     .read  = tty_read,
     .write = tty_write,
     .poll  = tty_poll,
+    .poll_src = tty_poll_src,
     .ioctl = tty_ioctl,
     .ctty_info = tty_ctty_info,
 };
@@ -832,6 +837,14 @@ static int ctty_poll(vfs_file_t *f)
     vfs_file_t tmp = *f; tmp.priv = obj;
     return fo->poll(&tmp);
 }
+/* A terminal's head outlives the terminal: consoles, ports and pty pairs are never freed */
+static struct poll_src *ctty_poll_src(vfs_file_t *f)
+{
+    void *obj; vfs_fops_t *fo = ctty_fops(&obj);
+    if (!fo->poll_src) return &poll_unnamed;
+    vfs_file_t tmp = *f; tmp.priv = obj;
+    return fo->poll_src(&tmp);
+}
 
 /* A session leader with no terminal has none to open: ENXIO, as on Linux.
  * "bash -i" (VS Code reads the login environment so) opens /dev/tty when
@@ -858,6 +871,7 @@ static vfs_fops_t ctty_dev_fops = {
     .read  = ctty_read,
     .write = ctty_write,
     .poll  = ctty_poll,
+    .poll_src = ctty_poll_src,
     .ioctl = ctty_ioctl,
 };
 

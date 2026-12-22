@@ -15,6 +15,7 @@
 #include <kernel/tty/serial_core.h>
 #include <kernel/ksyms.h>
 #include <kernel/vfs.h>
+#include <kernel/poll.h>
 #include <kernel/proc.h>
 #include <kernel/input.h>
 #include <kernel/tty/keyboard.h>
@@ -870,11 +871,11 @@ static ssize_t sysfs_file_write(vfs_file_t *f, const void *buf, size_t len)
  * read plus 2. */
 static int sysfs_file_poll(vfs_file_t *f)
 {
-	int bits = 0x0145;   /* IN|OUT|RDNORM|WRNORM */
+	int bits = POLLIN_SET | POLLOUT_SET;
 	sysfs_priv_t *pr = f->inode ? f->inode->priv : NULL;
 	int changed = pr && pr->type == SF_TTY_ACTIVE && f->priv &&
 	              (uintptr_t)f->priv != (uintptr_t)((uint64_t)vt_switch_gen() + 2);
-	if (!f->priv || changed) bits |= 0x0002 | 0x0008;   /* PRI|ERR */
+	if (!f->priv || changed) bits |= POLLPRI | POLLERR;
 	return bits;
 }
 
@@ -889,7 +890,15 @@ static int sysfs_file_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 	if (acc != O_RDONLY && !(in->mode & 0222)) return -EACCES;
 	return 0;
 }
-static vfs_fops_t sysfs_file_fops = { .open = sysfs_file_open, .read = sysfs_file_read, .write = sysfs_file_write, .poll = sysfs_file_poll };
+static struct poll_src *sysfs_file_poll_src(vfs_file_t *f)
+{
+	sysfs_priv_t *pr = f->inode ? f->inode->priv : NULL;
+	return pr && pr->type == SF_TTY_ACTIVE ? &vt_switch_src : NULL;
+}
+static vfs_fops_t sysfs_file_fops = {
+	.open = sysfs_file_open, .read = sysfs_file_read, .write = sysfs_file_write,
+	.poll = sysfs_file_poll, .poll_src = sysfs_file_poll_src,
+};
 
 /* nr_hugepages is writable; other sysfs files are read-only. */
 static vfs_inode_t *sysfs_file_rw(int type, int dev)

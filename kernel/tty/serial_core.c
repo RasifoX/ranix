@@ -18,6 +18,7 @@
 #include <kernel/lib/string.h>
 #include <kernel/proc.h>
 #include <kernel/tick.h>
+#include <kernel/poll.h>
 
 #define CRTSCTS 0x80000000u
 
@@ -189,19 +190,19 @@ static void tx_kick(uart_port_t *p, uint8_t c)
 	spin_unlock_irq(&p->tx_lock, fl);
 }
 
+void serial_tx_room(uart_port_t *p)
+{
+	wake_up(&p->tx_wq);
+	poll_src_wake(&p->ln.rxq, POLLOUT_SET);
+	tty_line_wakeup(&p->ln.disc);
+}
+
 static void tx_drop(uart_port_t *p)
 {
 	uint64_t fl = spin_lock_irq(&p->tx_lock);
 	p->tx_tail = p->tx_head;
 	spin_unlock_irq(&p->tx_lock, fl);
-	wake_up(&p->tx_wq);
-}
-
-void serial_tx_room(uart_port_t *p)
-{
-	wake_up(&p->tx_wq);
-	poll_notify();
-	tty_line_wakeup(&p->ln.disc);
+	serial_tx_room(p);
 }
 
 /* A line discipline's bytes, from anywhere: as many as the queue takes. A port
@@ -319,8 +320,7 @@ static void line_input_done(uart_port_t *p)
 	uint32_t n = sl_echo_take(&p->ln, e);
 	if (n) tx_put(p, e, n);             /* no room: the echo is lost, never the input */
 	tx_kick(p, sl_flow_char(&p->ln));   /* a ^Q lets it go on */
-	wake_up(&p->ln.rxq);
-	poll_notify();
+	poll_src_wake(&p->ln.rxq, POLLIN_SET);
 }
 
 void serial_rx_end(uart_port_t *p, uint64_t flags)
@@ -463,6 +463,7 @@ static int serial_poll(vfs_file_t *f)
 	uart_port_t *p = f->priv;
 	return sl_poll(&p->ln, f, UART_TXQ - (p->tx_head - p->tx_tail) >= 512);   /* a chunk of any write */
 }
+static struct poll_src *serial_poll_src(vfs_file_t *f) { return &((uart_port_t *)f->priv)->ln.rxq; }
 
 /* ---- ioctl ---- */
 
@@ -718,6 +719,7 @@ static vfs_fops_t serial_fops = {
 	.read  = serial_read,
 	.write = serial_write,
 	.poll  = serial_poll,
+	.poll_src = serial_poll_src,
 	.ioctl = serial_ioctl,
 	.ctty_info = serial_ctty_info,
 };

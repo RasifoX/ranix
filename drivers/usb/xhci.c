@@ -67,6 +67,7 @@
 #include <drivers/usb/usb_bot.h>
 #include <kernel/termios_abi.h>   /* usb_serial_ioctl.c */
 #include <kernel/tty/serial_line.h>
+#include <kernel/poll.h>
 #include "xhci_hw.h"
 #include "userial_proto.h"
 #include "usbnet_proto.h"

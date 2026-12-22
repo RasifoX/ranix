@@ -18,6 +18,7 @@
 #include <kernel/time.h>
 #include <kernel/mm/vm.h>
 #include <kernel/capabilities.h>
+#include <kernel/poll.h>
 
 /*
  * Unix98 pseudo-terminals. Opening /dev/ptmx allocates a master/slave pair and
@@ -122,8 +123,8 @@ typedef struct {
 	int          slave_open;   /* open slave files: the hangup is the last one's close */
 	int          index;
 	spinlock_t   lock;
-	wait_queue_t m2s_wait;   /* slave readers / master writers */
-	wait_queue_t s2m_wait;   /* master readers / slave writers */
+	struct poll_src master;  /* who waits on the master: readers for s2m's data, writers for room in m2s, pollers */
+	struct poll_src slave;   /* and on the slaves: the other way round */
 	uint8_t      m2s_blocked; /* a master writer or poller found m2s full: the slave's next read wakes it */
 
 	uint32_t     c_iflag, c_oflag, c_cflag, c_lflag;
@@ -278,7 +279,7 @@ static ssize_t ring_read(pty_t *p, pty_ring_t *r, wait_queue_t *wq, int *peer_op
 static ssize_t slave_cooked_read(pty_t *p, void *dst, size_t len, int nb)
 {
 	if (!(p->c_lflag & ICANON))
-		return ring_read(p, &p->m2s, &p->m2s_wait, &p->master_open, dst, len, nb);
+		return ring_read(p, &p->m2s, &p->slave, &p->master_open, dst, len, nb);
 
 	uint8_t *out = dst;
 	size_t got = 0;
@@ -289,7 +290,7 @@ static ssize_t slave_cooked_read(pty_t *p, void *dst, size_t len, int nb)
 			if (p->eof) { p->eof = 0; spin_unlock_irq(&p->lock, f); break; }
 			if (!p->master_open) { spin_unlock_irq(&p->lock, f); break; }
 			if (nb) { spin_unlock_irq(&p->lock, f); return got ? (ssize_t)got : -11; }
-			sleep_on_locked(&p->m2s_wait, &p->lock, f);
+			sleep_on_locked(&p->slave, &p->lock, f);
 			if (task_has_actionable_signal()) return got ? (ssize_t)got : -4;
 			continue;
 		}
@@ -402,8 +403,8 @@ static ssize_t ldisc_input(pty_t *p, const void *src, size_t len)
 	}
 
 	spin_unlock_irq(&p->lock, f);
-	if (wake_slave)  wake_up(&p->m2s_wait);
-	if (wake_master) wake_up(&p->s2m_wait);
+	if (wake_slave)  poll_src_wake(&p->slave, POLLIN_SET);
+	if (wake_master) poll_src_wake(&p->master, POLLIN_SET);
 	return (ssize_t)i;
 }
 
@@ -439,7 +440,7 @@ static ssize_t ldisc_output(pty_t *p, const void *src, size_t len, int nb)
 		}
 		if (done > start || done == len) {
 			spin_unlock_irq(&p->lock, f);
-			wake_up(&p->s2m_wait);          /* master readers */
+			poll_src_wake(&p->master, POLLIN_SET);
 			continue;
 		}
 		/* full, but not yet as far as Linux lets output wait: grow */
@@ -454,7 +455,7 @@ static ssize_t ldisc_output(pty_t *p, const void *src, size_t len, int nb)
 			spin_unlock_irq(&p->lock, f);
 			return done ? (ssize_t)done : -11;
 		}
-		sleep_on_locked(&p->s2m_wait, &p->lock, f);   /* master_read wakes us */
+		sleep_on_locked(&p->slave, &p->lock, f);   /* master_read wakes us */
 		if (task_has_actionable_signal())
 			return done ? (ssize_t)done : -4;
 	}
@@ -477,10 +478,7 @@ static int sline_write(void *tty, const uint8_t *b, int n)
 	int done = 0;
 	while (done < n && r_free(&p->s2m)) ring_put(&p->s2m, b[done++]);
 	spin_unlock_irq(&p->lock, f);
-	if (done) {
-		wake_up(&p->s2m_wait);
-		poll_notify();
-	}
+	if (done) poll_src_wake(&p->master, POLLIN_SET);
 	return done;
 }
 
@@ -494,7 +492,6 @@ static int mline_write(void *tty, const uint8_t *b, int n)
 	ring_grow(p, &p->m2s, (uint32_t)n + ((p->c_lflag & ICANON) ? p->line_len + 1 : 0));
 	int done = (int)ldisc_input(p, b, (size_t)n);
 	if (done < n) p->m2s_blocked = 1;
-	if (done) poll_notify();
 	return done;
 }
 
@@ -509,8 +506,7 @@ static void unread_drop(pty_t *p, int master)
 	}
 	spin_unlock_irq(&p->lock, f);
 	kfree(old);
-	wake_up(master ? &p->s2m_wait : &p->m2s_wait);
-	poll_notify();
+	poll_src_wake(master ? &p->slave : &p->master, POLLOUT_SET);
 }
 
 static void sline_changed(void *tty, int num)
@@ -587,7 +583,7 @@ static int pty_flush(pty_t *p, int master, uint64_t arg)
 		if (arg != TCOFLUSH) p->pkt_ctrl |= TIOCPKT_FLUSHREAD;
 		if (arg != TCIFLUSH) p->pkt_ctrl |= TIOCPKT_FLUSHWRITE;
 		spin_unlock_irq(&p->lock, pf);
-		wake_up(&p->s2m_wait);
+		poll_src_wake(&p->master, POLLIN_SET | POLLPRI);
 	}
 	if (arg != TCOFLUSH) unread_drop(p, master);
 	return 0;
@@ -772,13 +768,13 @@ static int ptmx_open(vfs_inode_t *inode, vfs_file_t *file, int flags)
 		p = kmalloc(sizeof(*p));
 		if (!p) { mutex_unlock(&ptmx_mutex); return -ENOMEM; }
 		memset(p, 0, sizeof(*p));
-		wait_queue_init(&p->m2s_wait);
-		wait_queue_init(&p->s2m_wait);
+		poll_src_init(&p->master);
+		poll_src_init(&p->slave);
 		ring_reset(&p->m2s);
 		ring_reset(&p->s2m);
 		p->lock = (spinlock_t)SPINLOCK_INIT;
-		tty_line_init(&p->sline, &sline_ops, p);
-		tty_line_init(&p->mline, &mline_ops, p);
+		tty_line_init(&p->sline, &sline_ops, p, &p->slave);
+		tty_line_init(&p->mline, &mline_ops, p, &p->master);
 		p->index = i;
 		char *name = kmalloc(12);
 		void *node = NULL;
@@ -855,11 +851,11 @@ static ssize_t master_read_pkt(vfs_file_t *file, pty_t *p, void *buf, size_t len
 	uint8_t *kb = kmalloc(n + 1);
 	if (!kb) return -ENOMEM;
 	kb[0] = TIOCPKT_DATA;
-	ssize_t r = n ? ring_read(p, &p->s2m, &p->s2m_wait, &p->slave_open, kb + 1, n,
+	ssize_t r = n ? ring_read(p, &p->s2m, &p->master, &p->slave_open, kb + 1, n,
 	                          file->flags & O_NONBLOCK) : 0;
 	if (r > 0) {
 		if (fop_copy_to(buf, kb, (size_t)r + 1)) r = -EFAULT;
-		else { wake_up(&p->s2m_wait); tty_line_wakeup(&p->sline); r += 1; }
+		else { poll_src_wake(&p->slave, POLLOUT_SET); tty_line_wakeup(&p->sline); r += 1; }
 	} else if (r == 0 && n > 0 && !p->slave_open) {
 		r = -EIO;
 	}
@@ -876,13 +872,13 @@ static ssize_t master_read(vfs_file_t *file, void *buf, size_t len)
 	size_t n = len < PTY_BOUNCE ? len : PTY_BOUNCE;
 	uint8_t *kb = kmalloc(n ? n : 1);
 	if (!kb) return -ENOMEM;
-	ssize_t r = copy_read_out(buf, kb, ring_read(p, &p->s2m, &p->s2m_wait, &p->slave_open,
+	ssize_t r = copy_read_out(buf, kb, ring_read(p, &p->s2m, &p->master, &p->slave_open,
 	                                             kb, n, file->flags & O_NONBLOCK));
 	kfree(kb);
 	/* drained, and no slave open: the terminal is gone, EIO as on Linux */
 	if (r == 0 && n > 0 && !p->slave_open) return -EIO;
 	if (r > 0) {
-		wake_up(&p->s2m_wait);           /* slave writers waiting for room */
+		poll_src_wake(&p->slave, POLLOUT_SET);
 		tty_line_wakeup(&p->sline);
 	}
 	return r;
@@ -925,7 +921,7 @@ static ssize_t master_write(vfs_file_t *file, const void *buf, size_t len)
 		f = spin_lock_irq(&p->lock);
 		if (p->m2s.gen != gen || !p->slave_open) { spin_unlock_irq(&p->lock, f); continue; }
 		p->m2s_blocked = 1;
-		sleep_on_locked(&p->m2s_wait, &p->lock, f);   /* slave_read wakes us */
+		sleep_on_locked(&p->master, &p->lock, f);   /* slave_read wakes us */
 		if (task_has_actionable_signal()) return done ? (ssize_t)done : -EINTR;
 	}
 	return (ssize_t)done;
@@ -980,10 +976,6 @@ static int master_ioctl(vfs_file_t *file, uint32_t cmd, uint64_t arg)
 	}
 	return pty_common_ioctl(p, 1, cmd, arg);
 }
-#define PTY_POLLIN  0x0001
-#define PTY_POLLOUT 0x0004
-#define PTY_POLLHUP 0x0010
-
 /* Readable with output waiting; hung up (and readable: the read says EIO) with
  * no slave open. Writable while a slave is open and the slave's input has
  * room (sshd waits for POLLOUT before it hands keystrokes on); when it has
@@ -992,14 +984,18 @@ static int master_poll(vfs_file_t *file)
 {
 	pty_t *p = file->priv;
 	int r = 0;
-	if (tty_line_poll(&p->mline, &r)) return r | (p->slave_open ? 0 : PTY_POLLHUP);
-	if (r_avail(&p->s2m) > 0) r |= PTY_POLLIN;
-	if (p->pkt && p->pkt_ctrl) r |= PTY_POLLIN | 0x0002;   /* a status to read: POLLPRI too, as Linux */
-	if (!p->slave_open) r |= PTY_POLLIN | PTY_POLLHUP;
-	else if (r_room(&p->m2s) > 0) r |= PTY_POLLOUT;
-	else p->m2s_blocked = 1;
+	if (tty_line_poll(&p->mline, &r)) return r | (p->slave_open ? 0 : POLLHUP);
+	if (r_avail(&p->s2m) > 0) r |= POLLIN_SET;
+	if (p->pkt && p->pkt_ctrl) r |= POLLIN_SET | POLLPRI;   /* a status to read: POLLPRI too, as Linux */
+	if (!p->slave_open) return r | POLLIN_SET | POLLHUP;
+	if (!r_room(&p->m2s)) {   /* said first and looked at again: the slave's next read tells of its room */
+		__atomic_store_n(&p->m2s_blocked, 1, __ATOMIC_SEQ_CST);
+		smp_mb();
+	}
+	if (r_room(&p->m2s) > 0) r |= POLLOUT_SET;
 	return r;
 }
+static struct poll_src *master_poll_src(vfs_file_t *file) { return &((pty_t *)file->priv)->master; }
 static int master_close(vfs_file_t *file)
 {
 	pty_t *p = file->priv;
@@ -1024,8 +1020,7 @@ static int master_close(vfs_file_t *file)
 	 * SIGHUP that came after found a process that had already moved on. */
 	tty_hangup(p, fg);
 	pty_test_gap();
-	wake_up(&p->m2s_wait);   /* slave readers see EOF */
-	wake_up(&p->s2m_wait);   /* slave writers see EIO */
+	poll_src_gone(&p->slave);   /* its readers see EOF, its writers EIO */
 	return 0;
 }
 
@@ -1071,9 +1066,8 @@ static ssize_t slave_read(vfs_file_t *file, void *buf, size_t len)
 	kfree(kb);
 	/* room again for a master writer or poller that found none */
 	if (r > 0 && __atomic_exchange_n(&p->m2s_blocked, 0, __ATOMIC_ACQ_REL)) {
-		wake_up(&p->m2s_wait);
+		poll_src_wake(&p->master, POLLOUT_SET);
 		tty_line_wakeup(&p->mline);
-		poll_notify();
 	}
 	return r;
 }
@@ -1112,13 +1106,14 @@ static int slave_poll(vfs_file_t *file)
 {
 	pty_t *p = file->priv;
 	int r = 0;
-	if (tty_line_poll(&p->sline, &r)) return r | (p->master_open ? 0 : PTY_POLLHUP);
+	if (tty_line_poll(&p->sline, &r)) return r | (p->master_open ? 0 : POLLHUP);
 	if (r_avail(&p->m2s) > 0 || ((p->c_lflag & ICANON) && p->eof))
-		r |= PTY_POLLIN;
-	if (!p->master_open) r |= PTY_POLLIN | PTY_POLLHUP;
-	else if (r_room(&p->s2m) >= 2) r |= PTY_POLLOUT;
+		r |= POLLIN_SET;
+	if (!p->master_open) r |= POLLIN_SET | POLLHUP;
+	else if (r_room(&p->s2m) >= 2) r |= POLLOUT_SET;
 	return r;
 }
+static struct poll_src *slave_poll_src(vfs_file_t *file) { return &((pty_t *)file->priv)->slave; }
 static int slave_close(vfs_file_t *file)
 {
 	pty_t *p = file->priv;
@@ -1134,8 +1129,7 @@ static int slave_close(vfs_file_t *file)
 	spin_unlock_irq(&p->lock, f);
 	if (both_closed) pty_release_locked(p);
 	spin_unlock_irq(&pool_lock, pf);
-	if (last) wake_up(&p->s2m_wait);   /* master readers see EOF */
-	if (last) wake_up(&p->m2s_wait);   /* master writers stop waiting for a reader */
+	if (last) poll_src_gone(&p->master);   /* its readers see EOF, its writers stop waiting for a reader */
 	return 0;
 }
 
@@ -1153,7 +1147,7 @@ static void pty_test_gap(void)
 static vfs_fops_t ptmx_fops = {
 	.takes_async = 1,
 	.open = ptmx_open, .read = master_read, .write = master_write,
-	.ioctl = master_ioctl, .poll = master_poll, .close = master_close,
+	.ioctl = master_ioctl, .poll = master_poll, .poll_src = master_poll_src, .close = master_close,
 };
 static void pts_ctty_info(void *tty, uint32_t *dev, pid_t *fg)
 {
@@ -1165,7 +1159,7 @@ static void pts_ctty_info(void *tty, uint32_t *dev, pid_t *fg)
 static vfs_fops_t pts_fops = {
 	.takes_async = 1,
 	.open = pts_open, .read = slave_read, .write = slave_write,
-	.ioctl = slave_ioctl, .poll = slave_poll, .close = slave_close,
+	.ioctl = slave_ioctl, .poll = slave_poll, .poll_src = slave_poll_src, .close = slave_close,
 	.ctty_info = pts_ctty_info,
 };
 

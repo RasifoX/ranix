@@ -81,7 +81,7 @@
 
 typedef struct serial_line {
 	spinlock_t   lock;          /* everything below */
-	wait_queue_t rxq;
+	wait_queue_t rxq;           /* the port's head (kernel/poll.h): readers, pollers, writers that ^S holds */
 	uint32_t     rh, rt;
 	uint8_t      rx[SL_RXBUF];
 	uint8_t      ends[SL_RXBUF / 8];   /* canonical: the byte ends a line */

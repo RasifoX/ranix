@@ -58,7 +58,7 @@ int tty_ldiscs_list(char *buf, int size)
 	return (int)o.len;
 }
 
-void tty_line_init(tty_line_t *l, const tty_line_ops_t *ops, void *tty)
+void tty_line_init(tty_line_t *l, const tty_line_ops_t *ops, void *tty, struct poll_src *pollers)
 {
 	memset(l, 0, sizeof *l);
 	l->lock = (spinlock_t)SPINLOCK_INIT;
@@ -66,6 +66,7 @@ void tty_line_init(tty_line_t *l, const tty_line_ops_t *ops, void *tty)
 	wait_queue_init(&l->idle);
 	l->ops = ops;
 	l->tty = tty;
+	l->pollers = pollers;
 }
 
 /* ---- calls into the discipline ---- */
@@ -189,7 +190,7 @@ static int line_change(tty_line_t *l, const tty_ldisc_t *d)
 	l->changing = 0;
 	wake_up(&l->idle);
 	spin_unlock_irq(&l->lock, f);
-	poll_notify();
+	poll_src_wake(l->pollers, POLL_ANY);
 	return r;
 }
 

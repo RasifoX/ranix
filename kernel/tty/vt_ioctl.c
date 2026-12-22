@@ -22,6 +22,7 @@
 #include <kernel/errno.h>
 #include <kernel/capabilities.h>
 #include <kernel/sync.h>
+#include <kernel/poll.h>
 #include <kernel/time.h>
 #include <kernel/syscall.h>
 
@@ -73,6 +74,7 @@ static int vt_want;                            /* a switch waiting for VT_RELDIS
 static uint32_t vt_switches;                   /* switches made: tty0/active's change count */
 
 uint32_t vt_switch_gen(void) { return __atomic_load_n(&vt_switches, __ATOMIC_ACQUIRE); }
+struct poll_src vt_switch_src = WAIT_QUEUE_INIT;
 
 /* the VT an ioctl is about: the file's, or the front one for tty0 and console */
 static int vt_of(int vt) { return vt >= 1 && vt <= FB_TTY_VTS ? vt : fb_tty_active(); }
@@ -114,7 +116,7 @@ static int vt_complete(int n)
 		vt_reset(n);
 	if (!r) {   /* /sys/class/tty/tty0/active changed: logind starts a getty there */
 		__atomic_add_fetch(&vt_switches, 1, __ATOMIC_RELEASE);
-		poll_notify();
+		poll_src_wake(&vt_switch_src, POLLPRI | POLLERR);
 	}
 	return r;
 }

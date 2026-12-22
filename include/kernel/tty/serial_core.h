@@ -114,7 +114,7 @@ int  serial_rx_begin(uart_port_t *p, uint64_t *flags);
 void serial_rx(uart_port_t *p, uint8_t c, int how);
 void serial_rx_end(uart_port_t *p, uint64_t flags);
 void serial_dcd(uart_port_t *p, int on);     /* the carrier came or went */
-void serial_tx_room(uart_port_t *p);         /* the queue has room again; tx_lock not held */
+void serial_tx_room(uart_port_t *p);         /* output left: 512 bytes or more fit. No lock held */
 
 /* The kernel port's bytes read by polling (uart_getc): 1 when a program has the
  * port open and got it, 0 when it is the VT's. done: after the last. */

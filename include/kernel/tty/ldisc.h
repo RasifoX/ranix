@@ -6,6 +6,7 @@
 #define KERNEL_TTY_LDISC_H
 
 #include <uapi/types.h>
+#include <kernel/poll.h>
 #include <kernel/sync.h>
 
 /* Line disciplines: what the bytes of a terminal line mean. Every line starts
@@ -81,14 +82,17 @@ struct tty_line {
 	void        *data;              /* the discipline's */
 	const tty_line_ops_t *ops;
 	void        *tty;               /* the driver's */
+	struct poll_src *pollers;       /* who polls the terminal: its fops' poll_src */
 };
 
 /* ---- for a discipline ---- */
 void tty_ldisc_register(const tty_ldisc_t *d);
 static inline int tty_line_write(tty_line_t *l, const uint8_t *p, int n) { return l->ops->write(l->tty, p, n); }
+/* What the discipline's poll says has changed: these events (POLL*) may be there now */
+static inline void tty_line_ready(tty_line_t *l, uint32_t events) { poll_src_wake(l->pollers, events); }
 
 /* ---- for a driver ---- */
-void tty_line_init(tty_line_t *l, const tty_line_ops_t *ops, void *tty);
+void tty_line_init(tty_line_t *l, const tty_line_ops_t *ops, void *tty, struct poll_src *pollers);
 /* A discipline other than N_TTY is on the line. The calls below do nothing and
  * say 0 when there is none, so this only saves work. */
 static inline int tty_line_taken(const tty_line_t *l) { return __atomic_load_n(&l->disc, __ATOMIC_ACQUIRE) != 0; }

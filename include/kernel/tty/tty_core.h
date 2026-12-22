@@ -26,6 +26,7 @@ void *tty_console_obj(void);     /* the console's tty, as process->ctty holds it
 /* KD*, VT_* and TIOCLINUX on the console (vt_ioctl.c): 1 when cmd is one */
 int  vt_ioctl(int vt, uint32_t cmd, uint64_t arg, int *ret);   /* vt: the VT the file is on */
 uint32_t vt_switch_gen(void);   /* how many VT switches were made: sysfs tty0/active's change mark */
+extern struct poll_src vt_switch_src;   /* told of each */
 int  tty_is_vt(const void *obj);
 int  tty_vt_of(const void *obj);   /* the VT obj is the line discipline of, 0 none */
 void tty_vt_flush_input(int n);    /* drop VT n's unread input (KDSKBMODE) */

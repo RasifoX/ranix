@@ -184,10 +184,7 @@ static void ser_rx_event(usb_dev_t *d, uint32_t status)
 	ser_xchar(s, sl_flow_char(&s->ln));
 	if (taken) tty_line_receive(&s->ln.disc, d->dma + US_RXOFF, n);
 	if (more) ser_queue_rx(d);
-	if (n && !taken) {
-		wake_up(&s->ln.rxq);
-		poll_notify();
-	}
+	if (n && !taken) poll_src_wake(&s->ln.rxq, POLLIN_SET);
 }
 
 /* From the usbd thread: an IN endpoint that failed, still plugged in. */
@@ -291,8 +288,7 @@ static void ser_unplug(usb_dev_t *d)
 	s->ln.fg_pgrp = 0;
 	tty_hangup(s, fg);                     /* its session loses its terminal: SIGHUP */
 	tty_line_hangup_soon(&s->ln.disc, 0);  /* its close may wait for those who wait for usb_lock */
-	wake_up(&s->ln.rxq);
-	poll_notify();
+	poll_src_gone(&s->ln.rxq);
 }
 
 /* ---- open and close ---- */
@@ -425,6 +421,7 @@ static int ser_poll(vfs_file_t *f)
 	userial_t *s = f->priv;
 	return sl_poll(&s->ln, f, s->dev != NULL);              /* a write waits its own turn */
 }
+static struct poll_src *ser_poll_src(vfs_file_t *f) { return &((userial_t *)f->priv)->ln.rxq; }
 
 /* A line discipline's bytes, from anywhere: queued for the usbd thread */
 static int ser_disc_write(void *tty, const uint8_t *b, int n)
@@ -447,5 +444,5 @@ static const tty_line_ops_t ser_disc_ops = { .write = ser_disc_write, .changed =
 
 static vfs_fops_t ser_fops = {
 	.open = ser_open, .close = ser_close, .read = ser_read, .write = ser_write,
-	.poll = ser_poll, .ioctl = ser_ioctl,
+	.poll = ser_poll, .poll_src = ser_poll_src, .ioctl = ser_ioctl,
 };
