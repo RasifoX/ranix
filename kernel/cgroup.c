@@ -45,7 +45,7 @@
 
 
 typedef struct cgroup {
-	char            name[64];
+	char            name[256];   /* any file's: systemd names one after an escaped device path */
 	struct cgroup  *parent;
 	struct cgroup  *children;   /* first child */
 	struct cgroup  *sibling;    /* next sibling */
@@ -139,8 +139,9 @@ static cgroup_t *cg_alloc(cgroup_t *parent, const char *name, long mem_max, long
 	if (!cg) cg = kmalloc(sizeof(*cg));
 	if (!cg) return NULL;
 	memset(cg, 0, sizeof(*cg));
-	int l = 0; while (name[l] && l < 63) { cg->name[l] = name[l]; l++; }
-	cg->name[l] = '\0';
+	size_t l = strlen(name);
+	if (l >= sizeof cg->name) l = sizeof cg->name - 1;
+	memcpy(cg->name, name, l);   /* NUL ended: zeroed above */
 	cg->pids_max   = pids_max;
 	cg->mem_max    = mem_max;
 	cg->swap_max   = -1;

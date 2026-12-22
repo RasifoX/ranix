@@ -1576,6 +1576,7 @@ check "shared-lib"   "sharedlib-ok" "$(timeout 10 /bin/test_sharedlib 2>/dev/nul
 check "dlopen"       "dlopen-ok" "$(timeout 10 /bin/test_dlopen 2>/dev/null)"
 check "cgroup-pids"  "cgroup-ok" "$(timeout 15 /bin/test_cgroup 2>/dev/null)"
 check "cgroup-thread" "OK"       "$(timeout 15 /bin/test_cgroup_thread 2>/dev/null | last)"
+check "cgroup-name"  "OK"        "$(timeout 15 /bin/test_cgname 2>&1 | last)"
 check "cgroup-perm"  "OK"        "$(timeout 10 /bin/test_cgroup_perm 2>/dev/null | last)"
 check "cgroup-mem"   "memcg-ok" "$(timeout 15 /bin/test_memcg 2>/dev/null)"
 check "cgroup-memhigh" "OK"       "$(timeout 120 /bin/test_memhigh /mnt 2>&1 | last)"
