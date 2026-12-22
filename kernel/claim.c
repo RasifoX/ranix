@@ -26,7 +26,6 @@
 #include <kernel/hal.h>
 #include <kernel/vfs.h>
 #include <kernel/kprintf.h>
-#include <kernel/board.h>   /* TIMER_HZ */
 #include <kernel/kout.h>
 #include <kernel/asess.h>
 #include <kernel/mm/heap.h>
@@ -60,7 +59,7 @@ struct claim {
 	uint64_t   asess;
 	char       comm[16];
 	int64_t    since;          /* epoch */
-	uint64_t   expire_tick;    /* 0 = none */
+	uint64_t   end_ns;         /* mono_ns; 0 = none */
 	vfs_file_t *file;          /* attached: ends when this open file closes */
 };
 
@@ -68,11 +67,18 @@ static struct claim tab[NCLAIM];
 static spinlock_t   cl_lock = SPINLOCK_INIT;
 static volatile uint64_t cl_gen = 1;
 static uint64_t     cl_next_id = 1;
-static struct { pid_t pid; uint64_t start, at; struct sig_creds by; } kill_later[NKILL];
+static struct { pid_t pid; uint64_t start, at_ns; struct sig_creds by; } kill_later[NKILL];
 
 struct cfile { uint64_t snap_gen; char *snap; size_t snap_len; };
 
+#define NSEC 1000000000ull
+
 static int64_t wall_now(void) { int64_t s, ns; ranix_walltime(&s, &ns); return s; }
+
+/* Seconds are the clock's, not kernel_ticks': on a machine whose host takes the CPU
+ * away, fewer timer interrupts come, and a claim of 2 s was seen to last 5. */
+static uint64_t end_after(uint32_t secs) { return mono_ns() + secs * NSEC; }
+static uint64_t left_ns(const struct claim *c, uint64_t now) { return c->end_ns > now ? c->end_ns - now : 0; }
 
 static void cpy(char *d, const char *s, size_t cap)
 {
@@ -96,8 +102,9 @@ static int res_ok(const char *r)
 static int sweep_locked(void)
 {
 	int n = 0;
+	uint64_t now = mono_ns();
 	for (int i = 0; i < NCLAIM; i++)
-		if (tab[i].used && tab[i].expire_tick && kernel_ticks >= tab[i].expire_tick) {
+		if (tab[i].used && tab[i].end_ns && !left_ns(&tab[i], now)) {
 			kprintf(KERN_INFO "claim: %lu %s (%s) expired\n", (unsigned long)tab[i].id, tab[i].res, tab[i].holder);
 			tab[i].used = 0; n++;
 		}
@@ -121,14 +128,13 @@ static void fill_busy(struct claim_req *q, const struct claim *c)
 	cpy(q->busy_holder, c->holder, sizeof q->busy_holder);
 	cpy(q->busy_purpose, c->purpose, sizeof q->busy_purpose);
 	q->busy_id = c->id;
-	q->busy_until = c->expire_tick
-	    ? wall_now() + (int64_t)((c->expire_tick - kernel_ticks + TIMER_HZ - 1) / TIMER_HZ) : 0;
+	q->busy_until = c->end_ns ? wall_now() + (int64_t)((left_ns(c, mono_ns()) + NSEC - 1) / NSEC) : 0;
 }
 
 /* ── report: JSON for /dev/claim, text for the rescue channel ──────────────── */
 static void put_claim(kout_t *o, const struct claim *c, int json, int64_t now)
 {
-	long left = c->expire_tick ? (long)((c->expire_tick > kernel_ticks ? c->expire_tick - kernel_ticks : 0) / TIMER_HZ) : -1;
+	long left = c->end_ns ? (long)(left_ns(c, mono_ns()) / NSEC) : -1;
 	if (!json) {
 		kout_s(o, "claim "); kout_u(o, c->id); kout_c(o, ' '); kout_s(o, c->res);
 		if (c->slots) { kout_s(o, " slot "); kout_u(o, c->slot); kout_c(o, '/'); kout_u(o, c->slots); kout_c(o, ' '); }
@@ -296,7 +302,7 @@ static int do_take(vfs_file_t *file, struct claim_req *q)
 			c->guards = guards;
 			c->asess = asess_id_of(me);
 			cpy(c->comm, me->name, sizeof c->comm);
-			c->expire_tick = q->secs ? kernel_ticks + (uint64_t)q->secs * TIMER_HZ : 0;
+			c->end_ns = q->secs ? end_after(q->secs) : 0;
 			c->file = (q->flags & CLAIM_F_DETACH) ? 0 : file;
 			q->id = c->id;
 			cl_gen++;
@@ -311,7 +317,7 @@ static int do_take(vfs_file_t *file, struct claim_req *q)
 		if (swept) changed();
 		if (!(q->flags & CLAIM_F_WAIT)) return -EBUSY;
 		if (task_has_actionable_signal()) return -EINTR;
-		task_sleep_until(kernel_ticks + TIMER_HZ / 4);
+		task_sleep_until_ns(mono_ns() + NSEC / 4);
 	}
 }
 
@@ -346,7 +352,7 @@ static void stop_holder(pid_t pid, uint64_t start)
 	uint64_t f = spin_lock_irq(&cl_lock);
 	for (int i = 0; i < NKILL; i++)
 		if (!kill_later[i].pid) {
-			kill_later[i].pid = pid; kill_later[i].start = start; kill_later[i].at = kernel_ticks + 5 * TIMER_HZ;
+			kill_later[i].pid = pid; kill_later[i].start = start; kill_later[i].at_ns = end_after(5);
 			kill_later[i].by = by;
 			break;
 		}
@@ -367,7 +373,7 @@ static int do_by_id(struct claim_req *q, uint32_t cmd)
 	cpy(res, c->res, sizeof res); cpy(holder, c->holder, sizeof holder);
 	if (cmd == CLAIM_IOC_EXTEND) {
 		if (!q->secs || q->secs > 7 * 24 * 3600) { spin_unlock_irq(&cl_lock, f); return -EINVAL; }
-		c->expire_tick = kernel_ticks + (uint64_t)q->secs * TIMER_HZ;
+		c->end_ns = end_after(q->secs);
 	} else {
 		if (cmd == CLAIM_IOC_STOP) { victim = c->stop_pid; victim_start = c->stop_start; }
 		c->used = 0;
@@ -481,12 +487,12 @@ static vfs_fops_t claim_fops = {
 static void claim_thread(void)
 {
 	for (;;) {
-		task_sleep_until(kernel_ticks + TIMER_HZ);
+		task_sleep_until_ns(mono_ns() + NSEC);
 		pid_t kill_now[NKILL]; uint64_t kill_start[NKILL]; struct sig_creds kill_by[NKILL]; int nk = 0;
 		uint64_t f = spin_lock_irq(&cl_lock);
 		int swept = sweep_locked();
 		for (int i = 0; i < NKILL; i++)
-			if (kill_later[i].pid && kernel_ticks >= kill_later[i].at) {
+			if (kill_later[i].pid && mono_ns() >= kill_later[i].at_ns) {
 				kill_now[nk] = kill_later[i].pid; kill_start[nk] = kill_later[i].start;
 				kill_by[nk++] = kill_later[i].by; kill_later[i].pid = 0;
 			}

@@ -41,6 +41,7 @@
 #include <kernel/sysrq.h>
 #include <kernel/time.h>
 #include <kernel/tick.h>
+#include <kernel/irq.h>
 #include <kernel/watchdog.h>
 #include <kernel/hungtask.h>
 #include <kernel/claim.h>
@@ -561,6 +562,13 @@ static int rdev_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
 		/* the shape of that bug: never checks, never yields */
 		while (kernel_ticks < end) cpu_relax();
 		return 0;
+	case RESCUE_IOC_TEST_NOIRQ: {
+		if (!arch_mono_ns()) return -EOPNOTSUPP;   /* the only clock would be the one that stops */
+		uint64_t f = irq_save(), till = mono_ns() + arg * 10000000;
+		while (mono_ns() < till) cpu_relax();
+		irq_restore(f);
+		return 0;
+	}
 	}
 	return -ENOTTY;
 }

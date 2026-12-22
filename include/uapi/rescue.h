@@ -35,11 +35,13 @@
 #define RESCUE_NONCE_SECS  30
 #define RESCUE_KEY_BYTES   32
 
-/* Self-test hooks on /dev/rescue (CAP_SYS_ADMIN). They exist so the
- * kill-always-wins test can drive the kernel paths it guards. arg = seconds (1..60). */
+/* Self-test hooks on /dev/rescue (CAP_SYS_ADMIN). They exist so tests can drive the
+ * kernel paths they guard: the first four kill-always-wins'. arg = seconds (1..60),
+ * for the last one hundredths of a second. */
 #define RESCUE_IOC_TEST_LOOP  0x5201  /* kernel loop that checks kloop_should_stop: -EINTR when killed, 0 at timeout */
 #define RESCUE_IOC_TEST_HOLD  0x5202  /* take the test mutex and sleep (killable) holding it */
 #define RESCUE_IOC_TEST_LOCK  0x5203  /* mutex_lock_killable on the test mutex, then release */
 #define RESCUE_IOC_TEST_SPIN  0x5204  /* busy loop that never checks: drives the kstall watch */
+#define RESCUE_IOC_TEST_NOIRQ 0x5205  /* this CPU without interrupts: its timer's are lost, as when a host takes it away */
 
 #endif

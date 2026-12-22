@@ -1610,7 +1610,7 @@ static long sys_times(void *buf)
 		tms[3] = (long)TICKS_USER(p ? p->cstime_ticks : 0);
 		if (copy_to_user(buf, tms, sizeof(tms)) != 0) return -EFAULT;
 	}
-	return (long)TICKS_USER(kernel_ticks);
+	return (long)(mono_ns() / (1000000000 / USER_HZ));   /* by the clock: interrupts may have been lost */
 }
 
 static long sys_sysinfo(void *info)
