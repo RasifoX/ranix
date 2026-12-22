@@ -43,6 +43,7 @@
 #include <kernel/tty/tty_core.h>
 #include <kernel/vdso.h>
 #include <kernel/mm/swap.h>
+#include <kernel/input_dev.h>
 
 /* Boot-path pets. Long steps with bounded timeouts (DHCP, disk probing) must not
  * add up to a false reset, and a step that truly hangs stops the pets. */
@@ -701,6 +702,7 @@ void kernel_main(void)
 	mm_reclaim_ready = 1;           /* per-CPU areas exist: a failed allocation may reclaim (buddy.c) */
 	heap_trace_init();              /* kfree's deep trail on test and trace kernels (heap.c) */
 	input_core_init();
+	uinput_init();                  /* /dev/uinput: devices made by programs (drivers/input/uinput.c) */
 	tty_core_init();
 	pty_init();
 	vdso_init();

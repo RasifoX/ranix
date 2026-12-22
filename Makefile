@@ -317,6 +317,7 @@ SRCS_KERNEL = $(filter-out kernel/proc.c kernel/signal.c,$(wildcard kernel/*.c))
     drivers/input/input_core.c \
     drivers/input/input_dev.c \
     drivers/input/input_sysfs.c \
+    drivers/input/uinput.c \
     drivers/input/hidjoy.c
 
 SRCS_C   = $(SRCS_KERNEL) $(SRCS_NET) $(SRCS_ARCH) $(SRCS_DRIVERS)

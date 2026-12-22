@@ -1083,6 +1083,7 @@ check "c-securebits"       "OK"                 "$(timeout 10 /bin/test_securebi
 # a missing PT_INTERP is ENOENT, not EPERM (a glibc program without glibc)
 check "c-execnointerp"     "OK"                 "$(timeout 10 /bin/test_execnointerp 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-evdev"            "OK"                 "$(timeout 30 /bin/test_evdev 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+check "c-uinput"            "OK"                 "$(timeout 30 /bin/test_uinput 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-vtkbd"            "OK"                 "$(timeout 30 /bin/test_vtkbd 2>&1 </dev/null | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-fbwrite"          "OK"                 "$(timeout 30 /bin/test_fbwrite 2>/dev/null </dev/null | tail -1)"
 # attaching to a task stopped by SIGSTOP reports a stop (no endless waitpid)

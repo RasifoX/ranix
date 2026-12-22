@@ -146,6 +146,19 @@ input_dev_t *input_dev_add(const input_dev_info_t *info)
 	return d;
 }
 
+/* Linux's input_defuzz_abs_event: noise around the last value is dropped, a small
+ * move pulled towards it */
+static int32_t defuzz(int32_t v, int32_t old, int32_t fuzz)
+{
+	int64_t d = (int64_t)v - old;
+	if (d < 0) d = -d;
+	if (fuzz <= 0) return v;
+	if (d < fuzz / 2) return old;
+	if (d < fuzz) return (int32_t)(((int64_t)old * 3 + v) / 4);
+	if (d < (int64_t)fuzz * 2) return (int32_t)(((int64_t)old + v) / 2);
+	return v;
+}
+
 void input_dev_report(input_dev_t *d, uint16_t type, uint16_t code, int32_t value)
 {
 	if (!d) return;
@@ -169,6 +182,7 @@ void input_dev_report(input_dev_t *d, uint16_t type, uint16_t code, int32_t valu
 		pass = code < 16 && (d->info.relbits >> code & 1) && value;
 		break;
 	case EV_ABS:
+		if (code < 64) value = defuzz(value, d->absval[code], d->info.absfuzz[code]);
 		if (code < 64 && (d->info.absbits >> code & 1) && d->absval[code] != value) {
 			d->absval[code] = value;
 			pass = 1;
@@ -188,6 +202,8 @@ void input_dev_report(input_dev_t *d, uint16_t type, uint16_t code, int32_t valu
 		break;
 	}
 	}
+	if (pass && d->info.event && (type == INPUT_EV_LED || type == INPUT_EV_MSC))
+		d->info.event(d->info.ctx, type, code, value);
 	if (pass && d->nframe < FRAME_MAX) {
 		struct input_event *e = &d->frame[d->nframe++];
 		e->type = type;
@@ -302,7 +318,10 @@ void input_dev_gone(input_dev_t *d)
 	idev_uevent(d, "remove");
 	devfs_set_hidden(d->ev_name, 1);
 	devfs_set_hidden(d->js_name, 1);
-	uint64_t f = spin_lock_irq(&g_idev_lock);
+	uint64_t f = spin_lock_irq(&d->lock);
+	d->info.event = NULL;                  /* its owner may go now */
+	spin_unlock_irq(&d->lock, f);
+	f = spin_lock_irq(&g_idev_lock);
 	d->present = 0;
 	spin_unlock_irq(&g_idev_lock, f);
 	wake_up(&d->wq);

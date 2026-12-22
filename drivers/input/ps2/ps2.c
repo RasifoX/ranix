@@ -914,6 +914,18 @@ static vfs_fops_t mice_fops = {
  * evdev and /dev/input/mice do not know the difference. */
 static spinlock_t usb_key_lock = SPINLOCK_INIT;
 
+/* A key software made (drivers/input/uinput.c), with Linux's code: the console and
+ * event0 get it marked as injected. */
+void input_console_key(uint16_t code, int down)
+{
+    uint64_t f = spin_lock_irq(&usb_key_lock);
+    int src = input_get_source();
+    input_set_source(INPUT_SRC_INJECTED);
+    kbd_console_key(code, down ? 1 : 0);
+    input_set_source(src);
+    spin_unlock_irq(&usb_key_lock, f);
+}
+
 void input_usb_key(struct input_dev *d, uint16_t code, int down, uint32_t scan)
 {
     backlight_unblank();

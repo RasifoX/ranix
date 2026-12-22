@@ -244,6 +244,7 @@ static int evd_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
 		int32_t ai[6] = { 0 };
 		if (d->info.absbits >> a & 1) {
 			ai[0] = d->absval[a]; ai[1] = d->info.absmin[a]; ai[2] = d->info.absmax[a];
+			ai[3] = d->info.absfuzz[a]; ai[4] = d->info.absflat[a];
 			ai[5] = d->info.absres[a];
 		}
 		return put_var(arg, cmd, ai, sizeof ai) < 0 ? -EFAULT : 0;

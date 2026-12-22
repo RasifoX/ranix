@@ -68,19 +68,25 @@
 #define INPUT_BUS_USB   0x03
 
 typedef struct input_dev_info {
-	char     name[64];
-	char     phys[48];                 /* "" = none: EVIOCGPHYS says ENOENT */
+	char     name[80];                 /* uinput's longest */
+	char     phys[64];                 /* "" = none: EVIOCGPHYS says ENOENT */
 	char     uniq[32];                 /* "" = none */
 	uint16_t bustype, vendor, product, version;
 	uint64_t keybits[INPUT_DEV_KEYS / 64];
 	uint64_t absbits;
 	int32_t  absmin[64], absmax[64], absres[64];
+	int32_t  absfuzz[64], absflat[64]; /* changes within fuzz are noise, smoothed out; flat: the stick's dead middle, told only */
 	uint16_t relbits, ledbits;         /* REL_CNT 16, LED_CNT 16 */
 	uint8_t  mscbits;                  /* MSC_CNT 8 */
 	uint32_t swbits;                   /* SW_CNT 17: SW_LID is bit 0 */
 	uint32_t propbits;                 /* INPUT_PROP_* */
 	int      rep;                      /* EV_REP: a key held repeats (value 2) */
 	int      joystick;                 /* also a /dev/input/jsN */
+	/* What the system sends the device (a light, an EV_MSC): NULL for a driver that
+	 * takes no such thing. Called with the device's lock held and interrupts off,
+	 * never after input_dev_gone. */
+	void   (*event)(void *ctx, uint16_t type, uint16_t code, int32_t value);
+	void    *ctx;
 } input_dev_info_t;
 
 static inline void input_dev_setkey(input_dev_info_t *i, unsigned code)
@@ -98,6 +104,8 @@ void input_dev_gone(struct input_dev *d);
  * console, event0 and /dev/input/mice must not see them either (Linux: a grab
  * keeps every other handler off the device). 0 for NULL. */
 int  input_dev_grabbed(struct input_dev *d);
+/* K of the device's inputK */
+int  input_dev_number(struct input_dev *d);
 /* The key is down on the device (a driver's repeat test: value 2, not 1) */
 int  input_dev_key_held(struct input_dev *d, unsigned code);
 /* EVIOCGREP's values, milliseconds: what a driver that repeats keys itself uses */
@@ -108,6 +116,9 @@ void input_dev_set_leds(unsigned leds);
 
 /* input_core_init, once the network is up: devices added from now on send uevents */
 void input_dev_uevents_start(void);
+
+/* /dev/uinput (drivers/input/uinput.c) */
+void uinput_init(void);
 
 /* The device's text as Linux's input core writes it: for sysfs and uevents */
 int input_dev_bitmap_text(char *out, const uint64_t *bits, int nbits);   /* "402000002 3803078f800d001 ..." */

@@ -17,6 +17,7 @@ void ps2_kbd_init(void);
 struct input_dev;
 struct input_dev_info;
 void input_usb_key(struct input_dev *d, uint16_t code, int down, uint32_t scan);
+void input_console_key(uint16_t code, int down);
 void input_usb_mouse(struct input_dev *d, int dx, int dy, int wheel, int buttons);
 /* A keyboard's or a mouse's eventN: the name, ids and phys filled by the
  * caller, the capability bits Linux gives such a device added here. */
