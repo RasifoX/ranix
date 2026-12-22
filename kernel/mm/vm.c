@@ -987,8 +987,7 @@ void vm_unmap_file_beyond(vfs_inode_t *in, uint64_t len)
 	}
 	spin_unlock_irq(&sched_lock, f);
 	for (int i = 0; i < m; i++) {
-		process_t *p = proc_get(pids[i]);
-		vm_space_t *vs = p ? p->vm : NULL;
+		vm_space_t *vs = proc_get_vm(pids[i]);   /* pinned: its task may exit meanwhile */
 		uint64_t lo[8], hi[8];
 		int k = 0;
 		if (vs) {
@@ -1000,8 +999,8 @@ void vm_unmap_file_beyond(vfs_inode_t *in, uint64_t len)
 			}
 			spin_unlock_irq(&vs->fault_lock, lf);
 			for (int j = 0; j < k; j++) vm_unmap_range(vs, lo[j], hi[j]);
+			vm_destroy(vs);
 		}
-		proc_put(p);
 	}
 	kfree(pids);
 }
@@ -1025,16 +1024,15 @@ int vm_file_vma_count(vfs_inode_t *in, int writable, int stop_at)
 	}
 	spin_unlock_irq(&sched_lock, f);
 	for (int i = 0; i < m && (!stop_at || found < stop_at); i++) {
-		process_t *p = proc_get(pids[i]);
-		vm_space_t *vs = p ? p->vm : NULL;
+		vm_space_t *vs = proc_get_vm(pids[i]);
 		if (vs) {
 			uint64_t lf = spin_lock_irq(&vs->fault_lock);
 			for (vma_t *v = vs->vmas; v && (!stop_at || found < stop_at); v = v->next)
 				found += v->file && v->file->inode == in &&
 				         (!writable || ((v->flags & VMA_SHARED) && (v->flags & VMA_WRITE)));
 			spin_unlock_irq(&vs->fault_lock, lf);
+			vm_destroy(vs);
 		}
-		proc_put(p);
 	}
 	kfree(pids);
 	return found;
