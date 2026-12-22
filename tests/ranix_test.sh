@@ -1298,6 +1298,8 @@ check "c-boottimes"        "OK"                 "$(timeout 30 /bin/test_boottime
 check "c-uptimebase"       "OK"                 "$(timeout 30 /bin/test_uptimebase 2>&1 | last)"
 check "c-nofilehard"       "OK"                 "$(timeout 30 /bin/test_nofilehard 2>&1 | last)"
 check "c-proclimits"       "OK"                 "$(timeout 30 /bin/test_proclimits 2>&1 | last)"
+# > through a link to nothing makes the file it names, where it names it
+check "c-creatlink"        "OK"                 "$(timeout 30 /bin/test_creatlink 2>&1 | last)"
 # the terminal of a process and its foreground group: ps, pgrep -t, w
 check "c-ttynr"            "OK"                 "$(timeout 30 /bin/test_ttynr 2>&1 | last)"
 # who logged in: pam_loginuid writes it, logind and getlogin(3) read it

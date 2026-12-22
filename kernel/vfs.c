@@ -283,7 +283,10 @@ void vfs_inode_free(vfs_inode_t *in)
 typedef struct { vfs_dentry_t *root, *mp; uint32_t id; int ctx; } walk_mnt_t;
 /* at: the mnt_id of the mount the walk ended on (walk_at); home: it ended where
  * it began, at the root of what is mounted there */
-typedef struct { int n, home; vfs_dentry_t *start; uint32_t at; walk_mnt_t mnt[WALK_MNT_MAX]; } walk_mnts_t;
+/* link: the walk failed behind a link that was the path's last name. Its target's
+ * last name is missing (rp says where), ends in a slash, or is out of reach. */
+enum { WALK_LINK_NAME = 1, WALK_LINK_SLASH, WALK_LINK_LOST };
+typedef struct { int n, home, link; vfs_dentry_t *start; uint32_t at; walk_mnt_t mnt[WALK_MNT_MAX]; } walk_mnts_t;
 struct vfs_dirpos {
 	vfs_dentry_t *d;         /* NULL: not cached, see start */
 	vfs_dentry_t *start;     /* where f->path starts, when d is NULL */
@@ -1954,6 +1957,8 @@ typedef struct {
 	int           outside;     /* started above proc_root, at the held directory's top */
 	vfs_dentry_t *start;       /* where rp starts: that top, or proc_root */
 	int           fd_end;      /* ended on an fd link's open file: its mount's flags are fd_mflags */
+	int           last_link;   /* the last name was a link, and the walk follows it */
+	int           link;        /* WALK_LINK_*, once it has failed there */
 	int           keep;        /* a bind's walk: names in directories that cache nothing get
 	                            * a dentry all the same, and the last one a pin (resolve_kept) */
 	unsigned long fd_mflags;
@@ -2350,6 +2355,9 @@ static int walk_fdlink(walk_t *w, vfs_dentry_t *child, const char *end)
 static int walk_symlink(walk_t *w, vfs_dentry_t *child, char *work, const char *end,
                         const char **pp, unsigned long *mflags, int *depth)
 {
+	const char *rest = end;   /* nothing but slashes after it: the last name */
+	while (*rest == '/') rest++;
+	if (!*rest) w->last_link = 1;
 	if (++*depth > 40) {                    /* Linux's MAXSYMLINKS */
 		spin_unlock_irq(&vfs_lock, w->f);
 		walk_fail(ELOOP);
@@ -2434,6 +2442,7 @@ static int walk_init(walk_t *w, const char *path, char *rp, char **workp)
 	w->rp = rp;
 	w->rl = 0;
 	w->fd_end = 0;
+	w->last_link = w->link = 0;
 	w->fd_mflags = 0;
 	if (rp) rp[0] = '\0';
 	walk_begin();
@@ -2479,6 +2488,18 @@ static int walk_init(walk_t *w, const char *path, char *rp, char **workp)
 	return 0;
 }
 
+/* name, which ends at end, is not there. Behind a link that was the path's last
+ * name, open(O_CREAT) makes it: rp becomes its path. The lock is dropped. */
+static void walk_missing(walk_t *w, const char *name, int len, const char *end)
+{
+	w->d = NULL;
+	if (!w->last_link) return;
+	const char *rest = end;
+	while (*rest == '/') rest++;
+	w->link = *rest ? WALK_LINK_LOST : *end ? WALK_LINK_SLASH : WALK_LINK_NAME;
+	if (w->link == WALK_LINK_NAME) rp_push(w->rp, &w->rl, name, len);
+}
+
 /* The end of a walk: the mount flags and the path it took, for those who asked,
  * and the volatile dentry moved out of w, which dies with the caller's frame. */
 static vfs_dentry_t *walk_finish(walk_t *w, vfs_dentry_t *reached, unsigned long *mflags, char *rp)
@@ -2489,7 +2510,7 @@ static vfs_dentry_t *walk_finish(walk_t *w, vfs_dentry_t *reached, unsigned long
 		spin_unlock_irq(&vfs_lock, f);
 	}
 	if (rp) {
-		if (!w->d || w->rl < 0) rp[0] = '\0';
+		if ((!w->d && w->link != WALK_LINK_NAME) || w->rl < 0) rp[0] = '\0';
 		else if (w->rl == 0) { rp[0] = '/'; rp[1] = '\0'; }
 	}
 	/* volatile_dentry dies with this frame; callers keep reading d->inode */
@@ -2533,7 +2554,7 @@ static vfs_dentry_t *resolve_walk_ms(const char *path, unsigned long *mflags, ch
 {
 	walk_t w;
 	char *work;
-	if (ms) { ms->n = ms->home = 0; ms->start = NULL; ms->at = 0; }
+	if (ms) { ms->n = ms->home = ms->link = 0; ms->start = NULL; ms->at = 0; }
 	if (walk_init(&w, path, rp, &work)) return NULL;
 	w.keep = keep;
 	const char   *p = work + 1;   /* skip leading '/' */
@@ -2583,7 +2604,7 @@ static vfs_dentry_t *resolve_walk_ms(const char *path, unsigned long *mflags, ch
 		}
 
 		vfs_dentry_t *child = walk_lookup(&w, tmp);
-		if (!child) { w.d = NULL; goto out; }
+		if (!child) { walk_missing(&w, tmp, (int)len, end); goto out; }
 
 		/* follow symlinks — except magic links that are also openable
 		 * objects (nsfs-style, e.g. /proc/<pid>/ns/uts): those carry fops,
@@ -2614,6 +2635,7 @@ out:
 	if (ms) {
 		ms->n = w.d ? w.nmnt : 0;
 		ms->at = walk_at(&w);
+		ms->link = w.link;
 		ms->home = w.d && !w.nmnt && (w.d == w.first || w.d == w.start);
 		ms->start = w.start;
 		memcpy(ms->mnt, w.mnt, sizeof(w.mnt[0]) * (size_t)ms->n);
@@ -5098,6 +5120,39 @@ static int open_create(const char *path, uid_t uid, gid_t gid, mode_t umask, mod
 	return 0;
 }
 
+/* O_CREAT, and the walk found nothing. A last name that is a link is followed to
+ * where it points and the file made there, except with O_EXCL (Linux open(2)):
+ * link is what the walk says of it, WALK_LINK_*, 0 for no link. As open_create. */
+static int open_missing(const char *path, uid_t uid, gid_t gid, mode_t umask, mode_t mode, int flags, int link,
+                        char *rp, int raced, unsigned long mflags, vfs_dentry_t **dp, vfs_inode_t **inp, vfs_inode_t **held)
+{
+	char *at = NULL;   /* the target's path: rp is written again below */
+	if (!(flags & O_EXCL)) {
+		/* /proc/self/fd/N whose file has no name left (unlinked, renamed): Linux
+		 * follows the magic link to the open file and creates nothing. The
+		 * caller (sys_open's reopen on ENOENT) opens it, with its own checks */
+		if (last_is_fdlink(path)) return -ENOENT;
+		/* a loop (LTP creat06), a file among the directories: what the walk says,
+		 * not the EEXIST that creating the link's own name gives */
+		int we = task_current()->walk_err;
+		if (we) return -we;
+		if (link == WALK_LINK_LOST) return -ENOENT;
+		if (link == WALK_LINK_SLASH) return -EISDIR;
+		if (link == WALK_LINK_NAME && rp && rp[0]) {
+			at = pathbuf_get();
+			if (!at) return -ENOMEM;
+			memcpy(at, rp, strlen(rp) + 1);
+		}
+	}
+	int cr = open_create(at ? at : path, uid, gid, umask, mode, rp, raced, mflags, dp, inp, held);
+	if (at) pathbuf_release(at);
+	/* O_EXCL and the name is there, a link the walk could not follow (dangling, or
+	 * /proc/self/fd/N of an unlinked file): EEXIST, not the parent's refusal */
+	vfs_stat_t ls = {0};
+	if (cr < 0 && (flags & O_EXCL) && vfs_lstat(path, &ls) == 0) return -EEXIST;
+	return cr;
+}
+
 static void create_unhold(vfs_inode_t *in)
 {
 	if (in && in->iops && in->iops->create_release) in->iops->create_release(in);
@@ -5276,24 +5331,8 @@ again:;
 	if (!d) {
 		{ int nf = open_nofollow_link(path, flags, opath); if (nf) return nf; }
 		if (!(flags & O_CREAT) || opath) return -ENOENT;
-		/* /proc/self/fd/N whose file has no name left (unlinked, renamed): Linux
-		 * follows the magic link to the open file and creates nothing. The
-		 * caller (sys_open's reopen on ENOENT) opens it, with its own checks */
-		if (!(flags & O_EXCL) && last_is_fdlink(path)) return -ENOENT;
-		/* the last name is a link the walk gave up on as a loop: O_CREAT without
-		 * O_EXCL follows it, so ELOOP, not the EEXIST creating the name gives
-		 * (LTP creat06) */
-		if (!(flags & O_EXCL) && task_current()->walk_err == ELOOP) return -ELOOP;
-
-		int cr = open_create(path, uid, gid, umask, mode, rp, raced, mflags, &d, &inode, &held);
+		int cr = open_missing(path, uid, gid, umask, mode, flags, ms.link, rp, raced, mflags, &d, &inode, &held);
 		if (cr == 1) { raced = 1; goto again; }
-		if (cr && (flags & O_EXCL)) {
-			/* the name is there, a link the walk could not follow (dangling, or
-			 * /proc/self/fd/N of an unlinked file): Linux's O_CREAT|O_EXCL never
-			 * follows the last link, so it is EEXIST, not the parent's refusal */
-			vfs_stat_t ls = {0};
-			if (vfs_lstat(path, &ls) == 0) return -EEXIST;
-		}
 		if (cr) return cr;
 	} else {
 		if ((flags & O_CREAT) && (flags & O_EXCL)) return -EEXIST;
