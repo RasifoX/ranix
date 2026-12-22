@@ -2568,6 +2568,14 @@ static int walk_fdlink(walk_t *w, vfs_dentry_t *child, const char *end)
 	spin_unlock_irq(&vfs_lock, w->f);
 	vfs_file_t *f = lin->iops->link_file(lin);
 	int last = !*rest && f && f->inode && !w->lfile;
+	/* a name below a file: whatever its own name leads to by now, it is no directory */
+	if (f && f->inode && *rest && !S_ISDIR(f->inode->mode)) {
+		fput(f);
+		if (w->prev_volatile) vfs_inode_free(w->prev_volatile);
+		w->prev_volatile = NULL;
+		walk_fail(ENOTDIR);
+		return -1;
+	}
 	if (f && f->at && f->at->d && !w->lfile) {
 		walk_into_dir(w, f);
 		return 1;

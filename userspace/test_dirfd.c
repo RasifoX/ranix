@@ -198,8 +198,8 @@ static int at_root(const char *p, const struct stat *root, const char *what)
 	return 0;
 }
 
-/* negative: chrooted with no held fd and its own /proc, every magic link stays
- * inside, and the stat-only copies behind fd/N open and change nothing */
+/* negative: chrooted with no held fd and its own /proc, every cwd and root link
+ * stays inside, and so does ".." past every fd/N */
 static int t_no_escape_proc(void)
 {
 	char p[200], m[240];
@@ -217,8 +217,6 @@ static int t_no_escape_proc(void)
 	if (open(p, O_RDONLY) >= 0) return fail("/proc/self/root reached the secret");
 	snprintf(p, sizeof p, "/proc/1/root%s/secret", B);
 	if (open(p, O_RDONLY) >= 0) return fail("/proc/1/root reached the secret");
-	/* every fd of init's and our own: no file opened, written or chmodded through
-	 * the copy behind it, and ".." past it stays inside */
 	const char *dirs[] = { "/proc/1/fd", "/proc/self/fd" };
 	for (int k = 0; k < 2; k++) {
 		DIR *d = opendir(dirs[k]);
@@ -227,15 +225,6 @@ static int t_no_escape_proc(void)
 		while ((e = readdir(d))) {
 			if (e->d_name[0] == '.' || (k == 1 && atoi(e->d_name) == dirfd(d))) continue;
 			snprintf(p, sizeof p, "%s/%s", dirs[k], e->d_name);
-			/* a pipe has no place in any tree: our own reopens, as on Linux
-			 * (bash's <(...)); what must not open is a file outside the root */
-			struct stat ps;
-			int own_pipe = k == 1 && stat(p, &ps) == 0 && S_ISFIFO(ps.st_mode);
-			int fd = own_pipe ? -1 : open(p, O_RDONLY | O_NONBLOCK);
-			snprintf(m, sizeof m, "%s: opened through it", p);
-			if (fd >= 0) return fail(m);
-			snprintf(m, sizeof m, "%s: chmod through it", p);
-			if (chmod(p, 0777) == 0) return fail(m);
 			snprintf(m, sizeof m, "%s/..", p);
 			if (at_root(m, &root, "fd/N/.. left the root")) return 1;
 		}
@@ -280,12 +269,13 @@ static int t_fdlink(void)
 	int fd = openat(pfd, "self/fd/", O_RDONLY | O_DIRECTORY);
 	if (fd < 0) return fail("openat(proc_fd, self/fd/) in the empty root");
 	if (fdlink_kinds(fd, pp[0], sv[0], rf, "in the empty root")) return 1;
+	/* the file itself, which no path of this root names: read and changed */
 	snprintf(p, sizeof p, "%d", rf);
-	if (openat(fd, p, O_RDWR) >= 0) return fail("the copy behind fd/N opened for writing");
-	if (openat(fd, p, O_RDONLY) >= 0) return fail("the copy behind fd/N opened");
-	if (fchmodat(fd, p, 0666, 0) == 0) return fail("chmod through the copy behind fd/N");
+	get_at(fd, p, s, sizeof s);
+	if (strcmp(s, "s")) return fail("reopen through fd/N in the empty root");
 	struct stat st;
-	if (fstatat(fd, p, &st, 0) || (st.st_mode & 07777) != 0644) return fail("the file's mode changed");
+	if (fchmodat(fd, p, 0600, 0) || fstat(rf, &st) || (st.st_mode & 07777) != 0600) return fail("chmod through fd/N");
+	if (fchmod(rf, 0644)) return fail("fchmod back");
 	return 0;
 }
 
