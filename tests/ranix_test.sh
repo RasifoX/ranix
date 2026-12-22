@@ -414,6 +414,7 @@ check "c-fbscroll"   "OK"   "$(timeout 20 /bin/test_fbscroll 2>/dev/null | last)
 check "c-fdpath"     "OK"   "$(timeout 10 /bin/test_fdpath 2>&1)"
 check "c-futexrt"    "OK"   "$(timeout 10 /bin/test_futexrt 2>&1)"
 check "c-sigucontext" "OK"   "$(timeout 10 /bin/test_sigucontext 2>&1)"
+check "c-hwcap" "OK"         "$(timeout 20 /bin/test_hwcap 2>&1)"
 check "c-sigframezero" "OK"  "$(timeout 20 /bin/test_sigframezero 2>&1 | last)"
 check "c-sigbadstack" "OK"  "$(timeout 60 /bin/test_sigbadstack 2>&1 | last)"
 check "c-fchdirlong"  "OK"   "$(timeout 10 /bin/test_fchdirlong 2>&1)"

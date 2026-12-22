@@ -9,6 +9,7 @@
 #include <kernel/fdt.h>
 #include <asm/mmu.h>
 #include <asm/cpu.h>
+#include <asm/cpufeature.h>
 #include <arch/aarch64/exceptions.h>
 
 #define PSCI_CPU_ON  0xC4000003UL
@@ -70,6 +71,7 @@ void arch_secondary_init(int cpu_id)
 	cpacr |= (0x3ULL << 20);
 	__asm__ volatile("msr cpacr_el1, %0" :: "r"(cpacr));
 	__asm__ volatile("isb");
+	cpu_features_init(cpu_id);
 }
 
 void arch_smp_ipi_send(int cpu_id)

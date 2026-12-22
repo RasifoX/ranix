@@ -7,6 +7,7 @@
 #include <kernel/lib/string.h>
 #include <kernel/proc.h>
 #include <kernel/errno.h>
+#include <asm/cpufeature.h>
 
 static cpu_context_t early_cpu_ctx;
 
@@ -52,6 +53,7 @@ void arch_cpu_init(void)
 	cpacr |= (0x3ULL << 20);
 	__asm__ volatile("msr cpacr_el1, %0" :: "r"(cpacr));
 	__asm__ volatile("isb");
+	cpu_features_init(0);
 }
 
 cpu_context_t *arch_get_cpu_ctx(void)
@@ -170,20 +172,6 @@ int arch_cas_user(uint32_t *uaddr, uint32_t old, uint32_t new, uint32_t *seen)
 	: [p] "r"(uaddr), [old] "r"(old), [new] "r"(new) : "memory", "cc");
 	*seen = cur;
 	return rc;
-}
-
-/* /proc/cpuinfo after "processor": the Cortex-A72 the boards carry, Linux's
- * arm64 field names */
-void arch_cpuinfo(arch_text_t *t, int cpu)
-{
-	(void)cpu;
-	t->str(t->c, "BogoMIPS\t: 100.00\n");
-	t->str(t->c, "Features\t: fp asimd\n");
-	t->str(t->c, "CPU implementer\t: 0x41\n");
-	t->str(t->c, "CPU architecture: 8\n");
-	t->str(t->c, "CPU variant\t: 0x0\n");
-	t->str(t->c, "CPU part\t: 0xd08\n");
-	t->str(t->c, "CPU revision\t: 3\n\n");
 }
 
 /* exec: the new image starts with no TLS base */

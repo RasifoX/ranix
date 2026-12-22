@@ -11,6 +11,7 @@
 #include <kernel/syscall.h>
 #include <kernel/mm/vm.h>
 #include <asm/cpu.h>
+#include <asm/cpufeature.h>
 #include <asm/mmu.h>
 #include <asm/esr.h>
 
@@ -155,7 +156,12 @@ static void user_fault_log(const arch_context_t *tf, int sig, uint64_t esr, uint
 /* An exception from EL0 that is no system call and no page to bring in */
 static void user_exception(arch_context_t *tf, uint64_t esr, uint64_t far, int resolved)
 {
-	uint32_t ec = ESR_EC(esr);
+	uint32_t ec = ESR_EC(esr), insn;
+	/* reading an ID register (HWCAP_CPUID): undefined at EL0, or its own class
+	 * on CPUs with FEAT_IDST */
+	if ((ec == EC_UNKNOWN || ec == EC_SYSREG) && !(tf->elr & 3) &&
+	    copy_from_user(&insn, (void *)tf->elr, sizeof insn) == 0 && cpu_emulate_mrs(tf, insn))
+		return;
 	if (ec == EC_STEP_EL0) {        /* one instruction of a traced task has run */
 		ptrace_trap(2 /* TRAP_TRACE */);
 		return;

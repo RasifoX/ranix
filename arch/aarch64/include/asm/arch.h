@@ -63,7 +63,11 @@ static inline int arch_hw_random64(uint64_t *out) { (void)out; return 0; }
 
 #define ARCH_AUDIT_ARCH    0xc00000b7u             /* AUDIT_ARCH_AARCH64: seccomp_data.arch */
 #define ARCH_UTS_MACHINE   "aarch64"
-#define ARCH_ELF_HWCAP     3               /* AT_HWCAP: HWCAP_FP | HWCAP_ASIMD */
+/* AT_HWCAP and AT_HWCAP2: what every CPU has and this kernel supports (cpufeature.c) */
+uint64_t arch_elf_hwcap(int word);
+#define ARCH_ELF_HWCAP     arch_elf_hwcap(0)
+#define ARCH_ELF_HWCAP2    arch_elf_hwcap(1)
+#define ARCH_ELF_PLATFORM  "aarch64"               /* AT_PLATFORM */
 #define ARCH_ELF_CLASS     2                       /* ELFCLASS64 */
 #define ARCH_ELF_DATA      1                       /* ELFDATA2LSB */
 /* where an ET_DYN run without an interpreter (a loader itself) goes */

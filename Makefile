@@ -131,6 +131,7 @@ ifeq ($(ARCH),aarch64)
         arch/aarch64/exceptions.c \
         arch/aarch64/irq.c \
         arch/aarch64/cpu.c \
+        arch/aarch64/cpufeature.c \
         arch/aarch64/ptrace.c \
         arch/aarch64/signal.c \
         arch/aarch64/mmu.c \
