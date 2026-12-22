@@ -64,19 +64,18 @@ void board_secondary_irq_init(void)
 	timer_secondary_init();
 }
 
-#include <drivers/block/sdcard.h>
 #include <drivers/irqchip/gicv2m.h>
 #include <drivers/pci/ecam.h>
+#include <drivers/virtio/virtio.h>
 #include <kernel/init.h>
 
 void board_drivers_register(void)
 {
 	pl011_register();
 	timer_register();
+	virtio_mmio_register();
 	gicv2m_init();
-	pci_ecam_init();
-	virtio_blk_init();
-	virtio_net_init();
+	if (pci_ecam_init() == 0) virtio_pci_register();
 }
 
 board_config_t *board_get_config(void) { return &config; }

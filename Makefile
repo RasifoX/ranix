@@ -153,10 +153,13 @@ ifeq ($(ARCH),aarch64)
         drivers/irqchip/arm-timer/arm_timer.c \
         drivers/pci/ecam.c \
         drivers/pci/setup.c \
+        drivers/virtio/queue.c \
+        drivers/virtio/mmio.c \
+        drivers/virtio/pci.c \
+        drivers/virtio/blk.c \
+        drivers/virtio/net.c \
         drivers/mailbox/bcm2711_mbox.c \
         drivers/block/sdhost_pi4.c \
-        drivers/block/virtio_blk.c \
-        drivers/net/virtio_net.c \
         drivers/net/bcmgenet.c
 else ifeq ($(ARCH),mips32)
     # MIPS32r2 big-endian, o32: QEMU's Malta now, the BCM63168 (BMIPS4350)
