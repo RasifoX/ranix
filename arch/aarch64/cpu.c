@@ -4,9 +4,11 @@
  */
 #include <kernel/hal.h>
 #include <kernel/extable.h>
+#include <kernel/fdt.h>
 #include <kernel/lib/string.h>
 #include <kernel/proc.h>
 #include <kernel/errno.h>
+#include <kernel/sync.h>
 #include <asm/cpu.h>
 #include <asm/cpufeature.h>
 #include <asm/io.h>
@@ -58,6 +60,10 @@ void arch_cpu_init(void)
 	__asm__ volatile("msr cpacr_el1, %0" :: "r"(cpacr));
 	__asm__ volatile("isb");
 	cpu_features_init(0);
+	/* Firmware is called with hvc: there is a hypervisor, and it may stop the very
+	 * CPU whose turn it is at a lock (kernel/sync.c). */
+	const fdt_info_t *fi = fdt_get_info();
+	spin_no_line = fi->psci_present && !fi->psci_use_smc;
 }
 
 cpu_context_t *arch_get_cpu_ctx(void)
