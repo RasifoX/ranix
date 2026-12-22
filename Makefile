@@ -203,6 +203,7 @@ else ifeq ($(ARCH),x86_64)
                   -netdev user,id=n2,net=10.0.2.0/24,dhcpstart=10.0.2.16 -device virtio-net-pci,netdev=n2
     QEMU_KERNEL = $(TARGET)
     SRCS_ARCH = \
+        arch/x86_64/absent.c \
         arch/x86_64/cpu.c \
         arch/x86_64/kstack.c \
         arch/x86_64/pci.c \
@@ -292,7 +293,7 @@ ifneq ($(CONFIG_FS_EXT2),y)
     FS_GATED_OFF += kernel/fs/ext2.c kernel/fs/ext4_csum.c kernel/fs/ext4_xattr.c
 endif
 ifneq ($(CONFIG_FS_FAT),y)
-    FS_GATED_OFF += kernel/fs/fat.c
+    FS_GATED_OFF += kernel/fs/fat.c kernel/fs/exfat.c
 endif
 ifneq ($(CONFIG_FS_ISO9660),y)
     FS_GATED_OFF += kernel/fs/iso9660.c
@@ -335,11 +336,44 @@ else ifeq ($(ARCH),x86_64)
     SRCS_SOUND = drivers/sound/hda.c
 endif
 
-SRCS_C   = $(SRCS_KERNEL) $(SRCS_SOUND) $(SRCS_NET) $(SRCS_ARCH) $(SRCS_DRIVERS)
+# Optional parts (Kconfig has the list with what each is): their sources leave the
+# build when .config says "# CONFIG_X is not set", and the names the rest of the
+# kernel uses of them come from kernel/absent.c and arch/*/absent.c, doing nothing.
+# A .config that does not mention an option, one from before it, keeps the part.
+OPT_USB               = drivers/usb/%
+OPT_DRM               = drivers/gpu/drm/%
+OPT_NVIDIA_PROBE      = drivers/gpu/nvidia/%
+OPT_WLAN              = drivers/net/rtw8723.c drivers/net/mt7922% kernel/net/wifi% kernel/net/nl80211.c kernel/net/genetlink.c
+OPT_SOUND             = drivers/sound/hda%
+OPT_LAPTOP            = drivers/platform/% drivers/thermal/% drivers/input/ec_% kernel/power_supply.c
+OPT_INPUT_EVDEV       = drivers/input/input_dev.c drivers/input/input_sysfs.c drivers/input/uinput.c drivers/input/hidjoy.c
+OPT_ATA               = drivers/block/ahci.c drivers/block/ata.c drivers/block/ata_sat.c
+OPT_SCSI_SG           = kernel/scsi_sg.c
+OPT_BLK_DEV_NVME      = drivers/block/nvme.c
+OPT_BLK_DEV_LOOP      = drivers/block/loop.c
+OPT_ZRAM              = drivers/block/zram.c
+OPT_E1000             = drivers/net/e1000.c
+OPT_R8169             = drivers/net/rtl8168%
+OPT_KVM               = arch/x86_64/kvm% arch/x86_64/vmx%
+OPT_SUSPEND           = kernel/suspend.c arch/x86_64/sleep.c arch/x86_64/wakeup.S
+OPT_KEXEC             = kernel/kexec.c
+OPT_BOOT_SPLASH       = kernel/tty/splash.c
+OPT_NETFILTER         = kernel/net/netfilter.c kernel/net/nat.c
+OPT_NETCONSOLE        = kernel/net/netconsole.c
+OPT_COREDUMP          = kernel/coredump.c
+OPT_IO_URING          = kernel/io_uring.c
+OPT_SECURITY_LANDLOCK = kernel/landlock.c
+OPT_RESCUE            = kernel/rescue.c
+OPT_CLAIM             = kernel/claim.c
+OPT_FS_NTFS           = kernel/fs/ntfs%
+OPTIONS  = $(patsubst OPT_%,%,$(filter OPT_%,$(.VARIABLES)))
+LEFT_OUT = $(foreach o,$(OPTIONS),$(if $(filter n,$(CONFIG_$(o))),$(OPT_$(o))))
+
+SRCS_C   = $(filter-out $(LEFT_OUT),$(SRCS_KERNEL) $(SRCS_SOUND) $(SRCS_NET) $(SRCS_ARCH) $(SRCS_DRIVERS))
 
 # i915 GT code ported from Linux (MIT) builds against the LinuxKPI shim headers
 $(BUILD_DIR)/drivers/gpu/drm/i915/%.o: CFLAGS += -Idrivers/gpu/linuxkpi/include -Idrivers/gpu/drm/i915
-SRCS_ASM = $(SRCS_ARCH_ASM)
+SRCS_ASM = $(filter-out $(LEFT_OUT),$(SRCS_ARCH_ASM))
 
 # -fno-strict-aliasing, as Linux: kernel code reads records and frames through
 # pointers of another type, and under strict aliasing the compiler may drop the
@@ -353,9 +387,15 @@ SRCS_ASM = $(SRCS_ARCH_ASM)
 # path forgets. clang before 16 takes the option only with its enabler.
 # tools/gate.sh keeps this in place.
 AUTOINIT := -ftrivial-auto-var-init=zero $(if $(shell $(CC) -Werror -ftrivial-auto-var-init=zero -fsyntax-only -x c /dev/null 2>/dev/null && echo y),,-enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang)
+# CONFIG_CC_OPTIMIZE_FOR_SIZE: smaller code instead of faster.
+# CONFIG_LD_DEAD_CODE_DATA_ELIMINATION: every function and object in a section of
+# its own, and the linker leaves out what nothing refers to; a section that is
+# found by its place, not by name, needs KEEP in the linker script.
+CC_LEVEL    = $(if $(filter y,$(CONFIG_CC_OPTIMIZE_FOR_SIZE)),-Os,-O2)
+GC_SECTIONS = $(filter y,$(CONFIG_LD_DEAD_CODE_DATA_ELIMINATION))
 # __KERNEL__: headers give the kernel its inline per-CPU access; a host test, built without it, stubs the calls
-CFLAGS = -D__KERNEL__ -ffreestanding -nostdlib -nostdinc -O2 -fno-strict-aliasing -Wall -Wformat=2 -Werror=format -Werror=format-nonliteral -Werror=int-conversion -fno-omit-frame-pointer -Wframe-larger-than=2304 -Werror=frame-larger-than $(AUTOINIT) $(ARCH_CFLAGS) $(INCLUDES) -MMD -MP
-LDFLAGS = -nostdlib $(LDFLAGS_ARCH)
+CFLAGS = -D__KERNEL__ -ffreestanding -nostdlib -nostdinc $(CC_LEVEL) $(if $(GC_SECTIONS),-ffunction-sections -fdata-sections) -fno-strict-aliasing -Wall -Wformat=2 -Werror=format -Werror=format-nonliteral -Werror=int-conversion -fno-omit-frame-pointer -Wframe-larger-than=2304 -Werror=frame-larger-than $(AUTOINIT) $(ARCH_CFLAGS) $(INCLUDES) -MMD -MP
+LDFLAGS = -nostdlib $(if $(GC_SECTIONS),--gc-sections) $(LDFLAGS_ARCH)
 
 OBJS  = $(SRCS_C:%.c=$(BUILD_DIR)/%.o)
 
@@ -1144,7 +1184,7 @@ $(BUILD_DIR)/ranix.stage1.elf: $(OBJS) $(LINKER)
 	$(LD) $(LDFLAGS) -T $(LINKER) $(LINK_OBJS) -o $@
 
 $(BUILD_DIR)/ksyms.o: $(BUILD_DIR)/ranix.stage1.elf scripts/gen_ksyms.sh
-	sh scripts/gen_ksyms.sh $< $(ARCH) > $(BUILD_DIR)/ksyms_gen.c.tmp && mv $(BUILD_DIR)/ksyms_gen.c.tmp $(BUILD_DIR)/ksyms_gen.c
+	KALLSYMS=$(CONFIG_KALLSYMS) sh scripts/gen_ksyms.sh $< $(ARCH) > $(BUILD_DIR)/ksyms_gen.c.tmp && mv $(BUILD_DIR)/ksyms_gen.c.tmp $(BUILD_DIR)/ksyms_gen.c
 	$(CC) $(CFLAGS) -c $(BUILD_DIR)/ksyms_gen.c -o $@
 
 $(TARGET): $(OBJS) $(BUILD_DIR)/ksyms.o $(LINKER)

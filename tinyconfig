@@ -3,8 +3,10 @@
 # a shell on ramfs; ext2 stays so a disk root still works. `make tinyconfig`.
 #
 # Stripped vs defconfig: CONFIG_FS_FAT, CONFIG_FS_ISO9660, CONFIG_FS_OVERLAY,
-# CONFIG_FS_TMPFS. NET stays (too deeply wired to gate cleanly today — see
-# Kconfig). The tiny build is not expected to pass the FS/overlay tests.
+# CONFIG_FS_TMPFS, and every optional part (the list at the end: turn on what
+# the machine has). It is built for size. NET stays (too deeply wired to gate
+# cleanly today — see Kconfig). A virtio disk, a virtio network card, a serial
+# console and a PS/2 keyboard work. tests/smallmemboot.sh boots it with 8 MB.
 
 #
 # Tunables (trimmed for footprint)
@@ -49,3 +51,40 @@ CONFIG_FS_EXT2=y
 # CONFIG_FS_ISO9660 is not set
 # CONFIG_FS_OVERLAY is not set
 # CONFIG_FS_TMPFS is not set
+
+#
+# Size
+#
+CONFIG_CC_OPTIMIZE_FOR_SIZE=y
+CONFIG_LD_DEAD_CODE_DATA_ELIMINATION=y
+# CONFIG_KALLSYMS is not set
+
+#
+# Optional parts
+#
+# CONFIG_USB is not set
+# CONFIG_DRM is not set
+# CONFIG_NVIDIA_PROBE is not set
+# CONFIG_WLAN is not set
+# CONFIG_SOUND is not set
+# CONFIG_LAPTOP is not set
+# CONFIG_INPUT_EVDEV is not set
+# CONFIG_ATA is not set
+# CONFIG_SCSI_SG is not set
+# CONFIG_BLK_DEV_NVME is not set
+# CONFIG_BLK_DEV_LOOP is not set
+# CONFIG_ZRAM is not set
+# CONFIG_E1000 is not set
+# CONFIG_R8169 is not set
+# CONFIG_KVM is not set
+# CONFIG_SUSPEND is not set
+# CONFIG_KEXEC is not set
+# CONFIG_BOOT_SPLASH is not set
+# CONFIG_NETFILTER is not set
+# CONFIG_NETCONSOLE is not set
+# CONFIG_COREDUMP is not set
+# CONFIG_IO_URING is not set
+# CONFIG_SECURITY_LANDLOCK is not set
+# CONFIG_RESCUE is not set
+# CONFIG_CLAIM is not set
+# CONFIG_FS_NTFS is not set

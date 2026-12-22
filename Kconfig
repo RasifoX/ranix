@@ -146,7 +146,7 @@ config FS_EXT2
 	default y
 
 config FS_FAT
-	bool "FAT/VFAT read support"
+	bool "FAT/VFAT and exFAT"
 	default y
 	help
 	  Leaf module. When n the source is dropped and fat_register() is
@@ -166,5 +166,145 @@ config FS_TMPFS
 	help
 	  Leaf module. When n, tmpfs mounts fail; anonymous shm falls back to
 	  ramfs.
+
+endmenu
+
+menu "Size"
+
+config CC_OPTIMIZE_FOR_SIZE
+	bool "Optimize for size (-Os) instead of speed (-O2)"
+	default n
+	help
+	  About a quarter less code.
+
+config LD_DEAD_CODE_DATA_ELIMINATION
+	bool "Leave out functions and data nothing refers to"
+	default n
+
+config KALLSYMS
+	bool "Function names in the kernel, for panic reports"
+	default y
+	help
+	  About 125 KB. Without it a panic prints addresses:
+	  llvm-addr2line -e build/ranix.elf names them.
+
+endmenu
+
+menu "Optional parts"
+
+# Without one of these its sources leave the build (Makefile, OPT_*) and what the
+# rest of the kernel calls of it does nothing (kernel/absent.c, arch/*/absent.c).
+
+config USB
+	bool "USB: xHCI and UHCI hosts, storage, keyboards, serial, network"
+	default y
+
+config DRM
+	bool "/dev/dri: display modes, i915, virtio-gpu"
+	default y
+	help
+	  Also makes /sys/dev/char, which udev wants.
+
+config NVIDIA_PROBE
+	bool "Names an NVIDIA GPU at boot"
+	default y
+
+config WLAN
+	bool "Wi-Fi: RTL8723, MT7922, virtual radios, nl80211"
+	default y
+
+config SOUND
+	bool "Intel HD Audio"
+	default y
+
+config LAPTOP
+	bool "Embedded controller, battery, lid, fan, thermal limit"
+	default y
+
+config INPUT_EVDEV
+	bool "/dev/input: evdev nodes and their sysfs"
+	default y
+	help
+	  The console's keyboard works without it.
+
+config ATA
+	bool "AHCI and IDE disks"
+	default y
+
+config SCSI_SG
+	bool "/dev/sg and the SG_IO commands of disks"
+	default y
+
+config BLK_DEV_NVME
+	bool "NVMe disks"
+	default y
+
+config BLK_DEV_LOOP
+	bool "/dev/loop: a file as a disk"
+	default y
+
+config ZRAM
+	bool "/dev/zram0: a compressed disk in memory, for swap"
+	default y
+
+config E1000
+	bool "Intel 8254x network cards (QEMU's and VirtualBox's default)"
+	default y
+
+config R8169
+	bool "Realtek 8168 network cards"
+	default y
+
+config KVM
+	bool "/dev/kvm: virtual machines on Intel VT-x"
+	default y
+
+config SUSPEND
+	bool "Suspend to idle and to RAM"
+	default y
+
+config KEXEC
+	bool "Start another kernel from this one"
+	default y
+
+config BOOT_SPLASH
+	bool "The boot screen of a 'quiet' boot"
+	default y
+
+config NETFILTER
+	bool "Packet filter and masquerading"
+	default y
+	help
+	  Without it no rule can be set, and setting one fails.
+
+config NETCONSOLE
+	bool "The kernel log over UDP"
+	default y
+
+config COREDUMP
+	bool "Core files of crashed processes"
+	default y
+
+config IO_URING
+	bool "io_uring"
+	default y
+
+config SECURITY_LANDLOCK
+	bool "Landlock"
+	default y
+
+config RESCUE
+	bool "The UDP rescue channel and /dev/rescue"
+	default y
+	help
+	  Without it a restart asked with SysRq does not sync first.
+
+config CLAIM
+	bool "/dev/claim: visible claims on resources"
+	default y
+
+config FS_NTFS
+	bool "NTFS"
+	default y
 
 endmenu

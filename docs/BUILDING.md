@@ -43,6 +43,14 @@ is copied from `defconfig`, the full build.
 Edit `.config` by hand to change an option; there is no `menuconfig`. The next
 build regenerates `include/generated/autoconf.h` from it.
 
+`Kconfig` describes the options. The menu "Optional parts" lists what can be left
+out of the build: write `# CONFIG_X is not set`, and the sources of that part
+leave the kernel (the `OPT_X` lines of the Makefile say which) while the calls
+the rest makes to it do nothing (`kernel/absent.c`, `arch/*/absent.c`). An option
+that `.config` does not mention stays in. The menu "Size" has the options that
+make the same kernel smaller. `tinyconfig` uses both: about 1 MB of code instead
+of 2.2 MB. `llvm-size build/ranix.elf` prints what a change saved.
+
 ## Build the kernel
 
 `ARCH` defaults to `aarch64`; give it on every command line.

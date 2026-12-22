@@ -31,6 +31,10 @@ echo "const char ranix_gitrev[]    = \"${git}${dirty}\";"
 echo "const char ranix_builddate[] = \"${date}\";"
 echo "const char ranix_arch[]      = \"${arch}\";"
 
+# CONFIG_KALLSYMS=n: no names (kernel/ksyms_default.c's empty table stays); a
+# panic then prints addresses, for `llvm-addr2line -e build/ranix.elf`.
+[ "${KALLSYMS:-y}" = n ] && exit 0
+
 # A panic without names is hard to read, so a missing tool or an empty table
 # stops the build instead of linking a kernel that cannot name its own code.
 nm=${NM:-llvm-nm}
