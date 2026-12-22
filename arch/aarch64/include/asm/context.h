@@ -13,20 +13,14 @@
  *   248 sp
  *   256 elr
  *   264 spsr
- *   272 q0-q31 (32 * 16 bytes = 512 bytes)
- *   784 fpsr (4 bytes)
- *   788 fpcr (4 bytes)
- *   total size: 792 bytes (aligned to 16)
+ *   total size: 272 bytes (aligned to 16)
+ * The FP/SIMD registers are not in it: they are the task's (arch/aarch64/fpsimd.c).
  */
 typedef struct {
 	uint64_t regs[31];
 	uint64_t sp;
 	uint64_t elr;
 	uint64_t spsr;
-	uint64_t qregs[64]; /* 32 * 128-bit registers as 64 * 64-bit */
-	uint32_t fpsr;
-	uint32_t fpcr;
-	uint64_t _padding_16; /* padding to reach 800 bytes (16-byte aligned) */
 } arch_context_t;
 
 #define ARCH_SPSR_KERNEL_TASK  0x00000005UL  /* EL1h, DAIF=0 */
@@ -385,7 +379,7 @@ typedef struct {
 /* the highest syscall number this ABI has (tables indexed by number) */
 #define ARCH_SYSCALL_NR_MAX  SYS_ARCH_ASESS
 
-/* no FPU image of its own yet: the frame carries what this arch saves */
-#define ARCH_FPU_BYTES 16
+/* the FP/SIMD registers and the CPU that has them (task_fpsimd_t, asm/fpsimd.h) */
+#define ARCH_FPU_BYTES 544
 
 #endif

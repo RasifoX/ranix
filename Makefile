@@ -132,6 +132,7 @@ ifeq ($(ARCH),aarch64)
         arch/aarch64/irq.c \
         arch/aarch64/cpu.c \
         arch/aarch64/cpufeature.c \
+        arch/aarch64/fpsimd.c \
         arch/aarch64/ptrace.c \
         arch/aarch64/signal.c \
         arch/aarch64/mmu.c \
@@ -142,6 +143,7 @@ ifeq ($(ARCH),aarch64)
     SRCS_ARCH_ASM = \
         arch/aarch64/boot.S \
         arch/aarch64/exceptions_asm.S \
+        arch/aarch64/fpsimd_asm.S \
         arch/aarch64/mmu_asm.S \
         arch/aarch64/memory.S
     SRCS_DRIVERS = \

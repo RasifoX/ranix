@@ -13,6 +13,7 @@
 #include <kernel/mm/swap.h>
 #include <kernel/mm/vm.h>
 #include <asm/context.h>
+#include <asm/fpsimd.h>
 #include <asm/sigcontext.h>
 
 #define SA_SIGINFO   4
@@ -42,10 +43,12 @@ static void frame_fill(sigframe_t *f, const arch_context_t *tf, process_t *p, in
 	uc->sp     = tf->sp;
 	uc->pc     = tf->elr;
 	uc->pstate = tf->spsr;
+	const fpsimd_state_t *fp = &task_fpsimd(p)->st;
+	arch_fpu_save(p);
 	f->fpsimd.head = (sigctx_head_t){ FPSIMD_MAGIC, sizeof f->fpsimd };
-	f->fpsimd.fpsr = tf->fpsr;
-	f->fpsimd.fpcr = tf->fpcr;
-	memcpy(f->fpsimd.vregs, tf->qregs, sizeof f->fpsimd.vregs);
+	f->fpsimd.fpsr = fp->fpsr;
+	f->fpsimd.fpcr = fp->fpcr;
+	memcpy(f->fpsimd.vregs, fp->vregs, sizeof f->fpsimd.vregs);
 	if (p->fault_sig == sig) {
 		uc->fault_address = p->fault_addr;
 		if (p->fault_err) {
@@ -122,9 +125,11 @@ void arch_rt_sigreturn(arch_context_t *ctx, process_t *p)
 	ctx->elr  = uc.pc;
 	ctx->spsr = uc.pstate & PSTATE_USER_BITS;
 	if (!pstate_user_ok(uc.pstate) || frame_fpsimd(usp + SIGFRAME_RECORDS, &fp)) goto bad;
-	ctx->fpsr = fp.fpsr;
-	ctx->fpcr = fp.fpcr;
-	memcpy(ctx->qregs, fp.vregs, sizeof ctx->qregs);
+	fpsimd_state_t *st = &task_fpsimd(p)->st;   /* nothing sleeps from here to the load */
+	st->fpsr = fp.fpsr;
+	st->fpcr = fp.fpcr;
+	memcpy(st->vregs, fp.vregs, sizeof st->vregs);
+	arch_fpu_load(p);
 	stack_t ss = { .ss_sp = (void *)uc.ss_sp, .ss_flags = uc.ss_flags, .ss_size = uc.ss_size };
 	sig_altstack_set(p, &ss, uc.sp);   /* a handler may have edited it; an invalid one is left out */
 	return;

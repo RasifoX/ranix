@@ -549,6 +549,10 @@ check "c-threads"    "OK"  "$(timeout 8 /bin/test_threads 2>/dev/null)"
 # FP/SIMD register state across SMP context switch + migration (liblzma gate).
 check "c-fpusmp"     "OK"  "$(timeout 120 /bin/test_fpusmp 2>/dev/null | last)"
 
+# The vector registers and the control word through system calls, switches, moves
+# between CPUs, signals, fork and exec: every register, not only what a loop uses.
+check "c-fpregs"     "OK"  "$(timeout 60 /bin/test_fpregs 2>&1 | tail -1 | cut -c1-2)"
+
 # A blocking futex must not EINTR on an ignored (SIG_IGN) pending signal: Linux
 # only interrupts a blocking syscall for a signal that is actually delivered.
 check "c-futexignsig" "OK" "$(timeout 15 /bin/test_futexignsig 2>/dev/null | last)"
