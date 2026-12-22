@@ -79,6 +79,7 @@ typedef struct {
 #define IFLA_QDISC      6
 #define IFLA_OPERSTATE 16
 #define IFLA_LINKMODE  17
+#define IFLA_PERM_ADDRESS 54
 
 #define IFA_ADDRESS   1
 #define IFA_LOCAL     2
@@ -323,6 +324,9 @@ static void nl_link(nl_out_t *o, netdev_t *d, int ifindex, uint16_t flags)
     nl_attr(o, IFLA_OPERSTATE, &op, 1);
     nl_attr(o, IFLA_LINKMODE, &mode, 1);
     nl_attr(o, IFLA_ADDRESS, d->mac, 6);
+    /* the hardware's own, which netplan and systemd's .link files find a card by */
+    static const uint8_t none[6];
+    if (memcmp(d->perm_mac, none, 6)) nl_attr(o, IFLA_PERM_ADDRESS, d->perm_mac, 6);
     if (lo) nl_attr(o, IFLA_BROADCAST, d->mac, 6);
     else    nl_attr(o, IFLA_BROADCAST, bcast, 6);
     nl_end(o);
@@ -877,6 +881,8 @@ static int nl_set_link(nl_out_t *o, const nl_hdr_t *h, const uint8_t *body, size
      * 95" for every device at every start (Casper, 12-15). Checked first, so a
      * request is applied whole or not at all; anything else stays EOPNOTSUPP. */
     uint32_t mtu = 0;
+    char want[IFNAMSIZ] = { 0 };
+    int rename = 0;
     while (alen >= sizeof(nl_attr_t)) {
         nl_attr_t a;
         memcpy(&a, at, sizeof(a));
@@ -884,7 +890,15 @@ static int nl_set_link(nl_out_t *o, const nl_hdr_t *h, const uint8_t *body, size
         const uint8_t *v = at + sizeof(a);
         size_t vl = a.len - sizeof(a);
         switch (a.type & 0x3fff) {   /* NLA_F_NESTED, NLA_F_NET_BYTEORDER */
-        case IFLA_IFNAME: break;
+        case IFLA_IFNAME: {   /* the name to find it by, or beside an index its new one */
+            if (req.index <= 0) break;
+            size_t w = 0;
+            while (w < vl && v[w]) w++;
+            if (w >= sizeof(want)) return -ERANGE;
+            memcpy(want, v, w);
+            rename = w != 0;
+            break;
+        }
         case IFLA_MTU:
             if (vl < 4) return -EINVAL;
             memcpy(&mtu, v, 4);
@@ -901,6 +915,10 @@ static int nl_set_link(nl_out_t *o, const nl_hdr_t *h, const uint8_t *body, size
         uint32_t adv = (a.len + 3u) & ~3u;
         if (adv >= alen) break;
         at += adv; alen -= adv;
+    }
+    if (rename) {
+        int r = net_rename(d, want);
+        if (r) return r;
     }
     if (mtu) d->mtu = (uint16_t)mtu;
     if (!req.flags && !req.change) return 0;

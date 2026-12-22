@@ -127,7 +127,9 @@ typedef struct {
 typedef struct netdev {
     char        name[IFNAMSIZ];
     int         ifindex;    /* its number in its namespace, 1 for lo; never given again */
+    uint8_t     renamed;    /* root gave it its name (sysfs name_assign_type) */
     uint8_t     mac[6];
+    uint8_t     perm_mac[6];/* the address the hardware came with; zero: it has none */
     uint32_t    ip;     /* host byte order, e.g. 10<<24|0<<16|2<<8|15 */
     uint32_t    gw;
     uint32_t    mask;
@@ -165,6 +167,8 @@ typedef struct netdev {
                                            * (/proc/net/pnp, host byte order) */
     void       *priv;
     struct wifi_if *wif;      /* an 802.11 interface's core state (kernel/net/wifi.c), NULL: wired */
+    const char *driver;       /* its driver's name where that is not the PCI function's (a
+                               * virtio card: "virtio_net" on a "virtio-pci" function) */
     int         sysfs_pci;    /* 1 + (bus << 8 | dev << 3 | fn) of its PCI function, 0 none:
                                * /sys/devices/.../ADDR/net/NAME, else /sys/devices/virtual/net */
 
@@ -237,6 +241,7 @@ net_namespace_t *nsfile_to_net(struct vfs_file *f);
 
 void net_register(netdev_t *dev);
 void netdev_alloc_name(netdev_t *dev, const char *prefix);   /* before net_register */
+int  net_rename(netdev_t *dev, const char *want);            /* root's name for it: 0, -EINVAL, -EEXIST */
 netdev_t *net_dev(int idx);          /* idx-th device in the current namespace */
 netdev_t *net_dev_in(net_namespace_t *ns, int idx);
 netdev_t *net_dev_by_ip(uint32_t ip);

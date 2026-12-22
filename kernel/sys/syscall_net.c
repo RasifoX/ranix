@@ -537,6 +537,7 @@ struct ifreq {
         int            ifru_ifindex;
         int            ifru_qlen;
         int            ifru_mtu;
+        char           ifru_newname[IFNAMSIZ];
         struct { unsigned short sa_family; char sa_data[14]; } ifru_hwaddr;
         struct ifmap_abi ifru_map;
         char          *ifru_data;
@@ -585,11 +586,15 @@ static int net_admin_ok(net_namespace_t *ns) { return net_capable(ns, CAP_NET_AD
 static int sock_ioctl_ifset(net_namespace_t *ns, uint32_t cmd, uint64_t arg)
 {
     if (!net_admin_ok(ns)) return -EPERM;
-    if (cmd != SIOCSIFMTU && cmd != SIOCSIFADDR && cmd != SIOCSIFNETMASK) return -EOPNOTSUPP;
+    if (cmd != SIOCSIFMTU && cmd != SIOCSIFADDR && cmd != SIOCSIFNETMASK && cmd != SIOCSIFNAME) return -EOPNOTSUPP;
     struct ifreq r;
     if (copy_from_user(&r, (void *)(uintptr_t)arg, sizeof(r))) return -EFAULT;
     netdev_t *d = ifr_dev(ns, &r);
     if (!d) return -ENODEV;
+    if (cmd == SIOCSIFNAME) {
+        r.u.ifru_newname[IFNAMSIZ - 1] = '\0';
+        return net_rename(d, r.u.ifru_newname);
+    }
     if (cmd == SIOCSIFMTU) {
         if (r.u.ifru_mtu < 1280 || r.u.ifru_mtu > 1500) return -EINVAL;
         d->mtu = (uint16_t)r.u.ifru_mtu;
@@ -776,25 +781,68 @@ static int sock_ioctl_ifname(net_namespace_t *ns, uint64_t arg)
     return copy_to_user((void *)(uintptr_t)arg, &r, sizeof(r)) ? -EFAULT : 0;
 }
 
-/* SIOCETHTOOL. ETHTOOL_GLINK answers whether the device has a carrier, as
- * every Linux driver does through ethtool_op_get_link. Network managers ask it
- * to learn whether carrier detection works at all: when it fails they take
- * the carrier as always on, so NetworkManager ran DHCP on an unassociated
- * wlan0 and held the boot in NetworkManager-wait-online. A device without a
- * carrier watcher always has a carrier. Commands a driver lacks get
- * EOPNOTSUPP, Linux's answer, which libpcap takes as "not offered". */
-#define ETHTOOL_GLINK_ 0x0000000au
+/* SIOCETHTOOL.
+ * GLINK: whether the device has a carrier, as every Linux driver answers through
+ * ethtool_op_get_link. Network managers ask it to learn whether carrier detection
+ * works at all: when it fails they take the carrier as always on, so
+ * NetworkManager ran DHCP on an unassociated wlan0 and held the boot in
+ * NetworkManager-wait-online. A device without a carrier watcher always has a
+ * carrier.
+ * GDRVINFO: the driver and the place on the bus, for a device of a bus; udev's
+ * .link files and netplan can pick a card by its driver.
+ * GPERMADDR: the address the hardware came with, zeroes where it has none.
+ * Commands a driver lacks get EOPNOTSUPP, Linux's answer, which libpcap takes as
+ * "not offered". */
+#define ETHTOOL_GDRVINFO_  0x00000003u
+#define ETHTOOL_GLINK_     0x0000000au
+#define ETHTOOL_GPERMADDR_ 0x00000020u
+#define ETOOSMALL_         525          /* Linux's own number, no errno.h name in user space */
+struct ethtool_drvinfo_abi {
+    uint32_t cmd;
+    char     driver[32], version[32], fw_version[32], bus_info[32], erom_version[32], reserved2[12];
+    uint32_t n_priv_flags, n_stats, testinfo_len, eedump_len, regdump_len;
+};
+_Static_assert(sizeof(struct ethtool_drvinfo_abi) == 196, "struct ethtool_drvinfo must match the user ABI");
+
+static int ethtool_drvinfo(const netdev_t *d, void *ubuf)
+{
+    int bdf = d->sysfs_pci - 1;
+    if (bdf < 0) return -EOPNOTSUPP;
+    const char *drv = d->driver;
+    if (!drv) drv = pci_func_driver(pci_func_index((uint8_t)(bdf >> 8), (uint8_t)((bdf >> 3) & 31), (uint8_t)(bdf & 7)));
+    if (!drv) return -EOPNOTSUPP;
+    struct ethtool_drvinfo_abi i = { .cmd = ETHTOOL_GDRVINFO_ };
+    char path[256];
+    int n = sysfs_pci_devpath(bdf, path, sizeof path);
+    strncpy(i.driver, drv, sizeof(i.driver) - 1);
+    strncpy(i.version, ranix_uts_release(), sizeof(i.version) - 1);
+    if (n > 12) memcpy(i.bus_info, path + n - 12, 12);   /* "0000:00:03.0", the last directory */
+    return copy_to_user(ubuf, &i, sizeof(i)) ? -EFAULT : 0;
+}
+
 static int sock_ioctl_ethtool(net_namespace_t *ns, uint64_t arg)
 {
     struct ifreq r;
     if (copy_from_user(&r, (void *)(uintptr_t)arg, sizeof(r))) return -EFAULT;
     netdev_t *d = ifr_dev(ns, &r);
     if (!d) return -ENODEV;
-    uint32_t v[2];   /* struct ethtool_value: cmd, data */
-    if (copy_from_user(v, r.u.ifru_data, sizeof(uint32_t))) return -EFAULT;
-    if (v[0] != ETHTOOL_GLINK_) return -EOPNOTSUPP;
-    v[1] = (uint32_t)(d->link_up || !d->link_check);
-    return copy_to_user(r.u.ifru_data, v, sizeof(v)) ? -EFAULT : 0;
+    uint32_t v[2];   /* struct ethtool_value: cmd, data; ethtool_perm_addr: cmd, size */
+    char *u = r.u.ifru_data;
+    if (copy_from_user(v, u, sizeof(uint32_t))) return -EFAULT;
+    switch (v[0]) {
+    case ETHTOOL_GDRVINFO_:
+        return ethtool_drvinfo(d, u);
+    case ETHTOOL_GLINK_:
+        v[1] = (uint32_t)(d->link_up || !d->link_check);
+        return copy_to_user(u, v, sizeof(v)) ? -EFAULT : 0;
+    case ETHTOOL_GPERMADDR_:
+        if (copy_from_user(v, u, sizeof(v))) return -EFAULT;
+        if (v[1] < sizeof(d->perm_mac)) return -ETOOSMALL_;
+        v[1] = sizeof(d->perm_mac);
+        return copy_to_user(u, v, sizeof(v)) || copy_to_user(u + sizeof(v), d->perm_mac, sizeof(d->perm_mac)) ? -EFAULT : 0;
+    default:
+        return -EOPNOTSUPP;
+    }
 }
 
 static int sock_ioctl_vfs(vfs_file_t *file, uint32_t cmd, uint64_t arg)

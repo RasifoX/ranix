@@ -1087,6 +1087,8 @@ int sysfs_relpath(const char *from, const char *to, char *buf, size_t sz);
 vfs_inode_t *sysfs_virtual_lookup(const char *name);
 int sysfs_virtual_readdir(uint32_t idx, vfs_dirent_t *out);
 int sysfs_pci_devpath(int bdf, char *o, int cap);
+struct netdev;
+void sysfs_net_moved(struct netdev *d, const char *old);   /* the "move" event of a renamed interface */
 /* drivers/input/input_sysfs.c: "class/input" or "devices/virtual"; and the
  * 13:M entries of /sys/dev/char, listed after DRM's */
 vfs_inode_t *input_sysfs_root(const char *which);

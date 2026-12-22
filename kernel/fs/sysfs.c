@@ -69,7 +69,7 @@ enum { SF_OSTYPE = 1, SF_OSRELEASE, SF_HOSTNAME, SF_NET_ADDR, SF_NET_MTU, SF_NET
        SF_BLKATTR0 = SF_LOOP0 + 6 /* + an index in the driver's block_device_t.attrs */,
        SF_DISK0 = SF_BLKATTR0 + BLOCK_ATTR_MAX /* + an index in disk_nums: a whole disk's */,
        SF_NET_ATTR0 = SF_DISK0 + 5, SF_NET_ALEN = SF_NET_ATTR0, SF_NET_BCAST, SF_NET_CARRIER, SF_NET_ZERO, SF_NET_ZEROX,
-       SF_NET_DUPLEX, SF_NET_SPEED, SF_NET_FLAGS, SF_NET_TXQLEN, SF_NET_TYPE,
+       SF_NET_DUPLEX, SF_NET_SPEED, SF_NET_FLAGS, SF_NET_TXQLEN, SF_NET_TYPE, SF_NET_NAMEBY,
        SF_NET_STAT0 /* + a netstat_files index: the statistics/ files */ };
 #define SF_LOOP_N 6   /* LOOP_ATTR_* count */
 #define SF_BLKQ_N 8   /* queue/ files, in blkq_names order */
@@ -212,6 +212,9 @@ static int sysfs_net_attr(int type, const netdev_t *d, char *tmp)
 		n = put_str(tmp, lo ? d->admin_down ? "0x8" : "0x9" : d->admin_down ? "0x1002" : "0x1003");
 		break;
 	case SF_NET_TXQLEN:  n = put_str(tmp, "1000"); break;
+	/* who chose the name: 4 user space, by a rename; 2 the kernel, and it is the
+	 * same each time (lo); 1 the kernel, by the order the cards came up in */
+	case SF_NET_NAMEBY:  n = put_u64(tmp, d->renamed ? 4 : lo ? 2 : 1); break;
 	case SF_NET_TYPE:    n = put_str(tmp, lo ? "772" : "1"); break;   /* ARPHRD_LOOPBACK, ARPHRD_ETHER */
 	default: {
 		size_t at = netstat_files[type - SF_NET_STAT0].at;
@@ -219,6 +222,17 @@ static int sysfs_net_attr(int type, const netdev_t *d, char *tmp)
 	}
 	}
 	tmp[n++] = '\n';
+	return n;
+}
+
+/* The keys of an interface's events and its uevent file, Linux's net class's */
+static int sysfs_net_keys(const netdev_t *d, char *o)
+{
+	int n = 0;
+	if (d->wif) n = put_str(o, "DEVTYPE=wlan\n");
+	n += put_str(o + n, "INTERFACE="); n += put_str(o + n, d->name);
+	n += put_str(o + n, "\nIFINDEX="); n += put_u64(o + n, (uint64_t)net_ifindex(d));
+	o[n++] = '\n';
 	return n;
 }
 
@@ -247,13 +261,8 @@ static int sysfs_net_fill(int type, int dev, char *tmp)
 	case SF_NET_IFINDEX:
 		if (d) { n = put_u64(tmp, (uint64_t)net_ifindex(d)); tmp[n++] = '\n'; }
 		break;
-	case SF_NET_UEVENT:   /* Linux's net class keys */
-		if (d) {
-			if (d->wif) n = put_str(tmp, "DEVTYPE=wlan\n");   /* Linux's wlan device type */
-			n += put_str(tmp + n, "INTERFACE="); n += put_str(tmp + n, d->name);
-			n += put_str(tmp + n, "\nIFINDEX="); n += put_u64(tmp + n, (uint64_t)net_ifindex(d));
-			tmp[n++] = '\n';
-		}
+	case SF_NET_UEVENT:
+		if (d) n = sysfs_net_keys(d, tmp);
 		break;
 	case SF_NET_STATE: {
 		n = put_str(tmp, !d || !netdev_usable(d) ? "down\n" : netdev_is_loopback(d) ? "unknown\n" : "up\n");
@@ -496,7 +505,7 @@ static int net_home(const netdev_t *d, char *o, int cap)
 {
 	int n;
 	if (d->sysfs_pci) {
-		n = sysfs_pci_devpath(d->sysfs_pci - 1, o, cap - 16);
+		n = sysfs_pci_devpath(d->sysfs_pci - 1, o, cap - 5 - IFNAMSIZ);
 		if (n < 0) return -1;
 		n += put_str(o + n, "/net/");
 	} else {
@@ -506,6 +515,23 @@ static int net_home(const netdev_t *d, char *o, int cap)
 	n += put_str(o + n, d->name);
 	o[n] = '\0';
 	return n;
+}
+
+/* An interface got another name: Linux's "move", with where it was before.
+ * udev waits for it after it renamed a card and makes its links and records
+ * under the new name. */
+void sysfs_net_moved(netdev_t *d, const char *old)
+{
+	char path[256], env[512];
+	int k = net_home(d, path, sizeof path);
+	if (k < 0) return;
+	int n = put_str(env, "DEVPATH_OLD=");
+	memcpy(env + n, path, (size_t)k - strlen(d->name));    /* the same directory */
+	n += k - (int)strlen(d->name);
+	n += put_str(env + n, old);
+	env[n++] = '\n';
+	n += sysfs_net_keys(d, env + n);
+	uevent_emit("move", path, "net", env, (size_t)n);
 }
 
 /* An event for a block device that has a node (a kernel-only one has nothing
@@ -1815,6 +1841,7 @@ static const struct { const char *name; int type; } netdev_files[] = {
 	{ "carrier", SF_NET_CARRIER }, { "dev_id", SF_NET_ZEROX }, { "dev_port", SF_NET_ZERO }, { "dormant", SF_NET_ZERO },
 	{ "duplex", SF_NET_DUPLEX }, { "speed", SF_NET_SPEED }, { "flags", SF_NET_FLAGS }, { "iflink", SF_NET_IFINDEX },
 	{ "link_mode", SF_NET_ZERO }, { "tx_queue_len", SF_NET_TXQLEN }, { "type", SF_NET_TYPE },
+	{ "name_assign_type", SF_NET_NAMEBY },
 };
 #define NETDEV_NFILES (sizeof(netdev_files) / sizeof(netdev_files[0]))
 static vfs_inode_t *sysfs_netdev_lookup(vfs_inode_t *dir, const char *name)

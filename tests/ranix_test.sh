@@ -1836,6 +1836,8 @@ check "c-ifioctl"      "OK"  "$(timeout 5 /bin/test_ifioctl 2>/dev/null | last)"
 check "c-ethtoolglink" "OK"  "$(timeout 5 /bin/test_ethtoolglink 2>/dev/null | last)"
 check "c-udp6pktinfo"  "OK"  "$(timeout 5 /bin/test_udp6pktinfo 2>/dev/null | last)"
 check "c-linknotify"   "OK"  "$(timeout 10 /bin/test_linknotify 2>/dev/null | last)"
+# another name for the card, as udev gives it one, and the address it came with
+check "c-ifrename"     "ifrename OK"  "$(timeout 30 /bin/test_ifrename 2>/dev/null | last)"
 check "c-tioccons"     "OK"  "$(timeout 10 /bin/test_tioccons 2>/dev/null | last)"
 check "c-splashpolicy" "OK"  "$(timeout 5 /bin/test_splashpolicy 2>/dev/null | last)"
 check "c-unixpollhup"  "OK"  "$(timeout 10 /bin/test_unixpollhup 2>/dev/null | last)"

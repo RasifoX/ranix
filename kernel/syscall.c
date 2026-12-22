@@ -49,6 +49,7 @@
 #include <kernel/net/icmpv6.h>
 #include <kernel/net/tcp.h>
 #include <kernel/net/net.h>
+#include <kernel/pci.h>
 #include <kernel/net/netfilter.h>
 #include <kernel/net/nat.h>
 #include <kernel/net/route.h>

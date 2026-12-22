@@ -266,6 +266,78 @@ void netdev_alloc_name(netdev_t *dev, const char *prefix)
     }
 }
 
+/* A name root may ask for, as on Linux: 1 to 15 characters, none of them a '/',
+ * a ':' or white space, and neither "." nor "..". A '%' is there once, as "%d",
+ * for a number of the kernel's choice; its place, or -1 without one, or -EINVAL. */
+static int netdev_name_check(const char *n)
+{
+    int len = (int)strlen(n), at = -1;
+    if (!len || len >= IFNAMSIZ || !strcmp(n, ".") || !strcmp(n, "..")) return -EINVAL;
+    for (int i = 0; i < len; i++) {
+        if (n[i] == '/' || n[i] == ':' || n[i] == ' ' || (n[i] >= '\t' && n[i] <= '\r')) return -EINVAL;
+        if (n[i] != '%') continue;
+        if (at >= 0 || n[i + 1] != 'd') return -EINVAL;
+        at = i;
+    }
+    return at;
+}
+
+/* want with k in place of its "%d" at at; 0 when that is too long */
+static int netdev_name_number(char out[IFNAMSIZ], const char *want, int at, unsigned k)
+{
+    char dig[10];
+    size_t nd = 0, w = (size_t)at, rest = strlen(want + at + 2);
+    for (unsigned v = k; nd == 0 || v; v /= 10) dig[nd++] = (char)('0' + v % 10);
+    if (w + nd + rest >= IFNAMSIZ) return 0;
+    memset(out, 0, IFNAMSIZ);
+    memcpy(out, want, w);
+    while (nd) out[w++] = dig[--nd];
+    memcpy(out + w, want + at + 2, rest);
+    return 1;
+}
+
+/* the device of ns called n, or NULL. Caller holds devs_lock. */
+static netdev_t *netdev_named(const net_namespace_t *ns, const char *n)
+{
+    for (int i = 0; i < ndevs; i++)
+        if (devs[i]->net_ns == ns && !strcmp(devs[i]->name, n)) return devs[i];
+    return NULL;
+}
+
+/* Another name for dev: udev calls every card by its place in the machine
+ * ("enp3s0"), and the configuration of an installed system knows it by that.
+ * The device may be in use meanwhile, as on Linux since 6.2. Names are read
+ * without devs_lock elsewhere: one read during the change may be a mix of both,
+ * but it always ends (the last byte is zero in either). */
+int net_rename(netdev_t *dev, const char *want)
+{
+    int at = netdev_name_check(want), r = 0;
+    if (at < -1) return at;
+    char to[IFNAMSIZ] = { 0 }, old[IFNAMSIZ];
+    if (at < 0) memcpy(to, want, strlen(want));
+    uint64_t f = spin_lock_irq(&devs_lock);
+    memcpy(old, dev->name, sizeof old);
+    if (at < 0) {
+        netdev_t *o = netdev_named(dev->net_ns, to);
+        if (o && o != dev) r = -EEXIST;
+    } else {
+        unsigned k = 0;
+        do if (!netdev_name_number(to, want, at, k++)) { r = -EINVAL; break; }   /* no room for more digits */
+        while (netdev_named(dev->net_ns, to));
+    }
+    int same = !strcmp(old, to);
+    if (!r && !same) {
+        memcpy(dev->name, to, sizeof to);
+        dev->renamed = 1;
+    }
+    spin_unlock_irq(&devs_lock, f);
+    if (r || same) return r;
+    kprintf(KERN_INFO "%s: renamed from %s\n", to, old);
+    sysfs_net_moved(dev, old);     /* udev goes on with its rules under the new name */
+    netlink_link_notify(dev);
+    return 0;
+}
+
 void net_register(netdev_t *dev)
 {
     /* every device but loopback gets an EUI-64 link-local (fe80::); a real NIC
@@ -273,6 +345,7 @@ void net_register(netdev_t *dev)
      * as Linux's: a hidden link-local on it was a source for ::1 with lo down */
     if (!netdev_is_loopback(dev) && !in6_is_ll(&dev->ip6_ll))
         ipv6_linklocal_from_mac(dev->mac, &dev->ip6_ll);
+    if (dev->poll) memcpy(dev->perm_mac, dev->mac, sizeof(dev->perm_mac));   /* hardware */
 
     uint64_t df = spin_lock_irq(&devs_lock);
     if (ndevs >= devs_cap) {
@@ -871,6 +944,14 @@ void net_dhcp_all(void)
          * rtnetlink, until that round. link_check is the watcher's alone:
          * drivers keep link state in it, so it is not called from here. */
         d->link_up = d->link_check ? 0 : 1;
+        /* an address a driver starts with (virtio's is the one QEMU's user network
+         * gives) is what the kernel's own DHCP falls back to. A system with a
+         * network manager gets its cards without one, as on Linux: on any other
+         * network it is wrong, and so is the default route that came with it. */
+        if (d->ip && !d->static_ip && !net_kernel_configures()) {
+            d->ip = d->gw = d->mask = 0;
+            route4_sync_dev(d);
+        }
         /* A NIC with a carrier watcher (link_check) is configured by the net_link
          * thread, not here — doing both would run two net_dhcp_one at once and
          * race the driver's poll. NICs without link_check (e.g. virtio) have no
