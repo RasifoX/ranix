@@ -141,6 +141,9 @@ int  spin_held_count(void);
 void spin_dump_held(void);
 void spin_note_violation(void *lock, void *pc);
 void spin_report_bad_unlocks(void);
+/* cpu is waiting for a spinlock now. That wait has a verdict of its own, so
+ * whoever watches or waits for cpu leaves it alone. */
+int  spin_waits(int cpu);
 /* interrupt context for the lock checks: the common IRQ dispatch and the timer
  * tick bracket their handlers; in_irq_ctx is 1 inside one */
 void irq_ctx_enter(void);

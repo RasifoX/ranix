@@ -54,7 +54,7 @@ struct lockwait_ops {
 	int      ncpus;
 };
 
-/* *who: the CPU the chain ended at (BUSY), or -1. */
+/* *who: the CPU the chain ended at (BUSY), or -1: the lock is free to take. */
 enum lockwait_verdict lockwait_judge(const void *lock, int self,
                                      const struct lockwait_ops *ops, int *who);
 

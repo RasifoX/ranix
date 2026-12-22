@@ -232,6 +232,8 @@ static void pet_thread(void)
  *                         on nothing while another CPU spins for it: what a
  *                         vCPU off the host CPU looks like. The waiter must
  *                         note the wait and get the lock, not panic
+ *   ranix.wdtest=spinwedge the same, but it never lets go: it runs, so the
+ *                         waiter must panic after a minute, in a guest too
  *   ranix.wdtest=deep     a call chain that runs off this thread's stack
  *                         (x86_64: into the guard page, a named panic)
  *   ranix.wdtest=canary   what a stack overflow leaves at the base of this
@@ -266,9 +268,13 @@ static __attribute__((noinline)) int wdtest_irqdeep(uintptr_t base)
 static mutex_t wdtest_mutex = MUTEX_INIT;
 static spinlock_t wdtest_spin = SPINLOCK_INIT;
 
+static volatile uint32_t wdtest_waiters;
+
+/* On CPU 0 where there are two. Where there are more, one on each CPU between it
+ * and the holder's: CPU 0 then has its tick, which says what goes on meanwhile. */
 static void wdtest_spin_waiter(void)
 {
-	pin_self_to(0);
+	pin_self_to(smp_ncpus == 2 ? 0 : 1 + (int)atomic_fetch_add32(&wdtest_waiters, 1));
 	task_sleep_until(kernel_ticks + TIMER_HZ);   /* the holder takes it first */
 	uint64_t f = spin_lock_irq(&wdtest_spin);
 	spin_unlock_irq(&wdtest_spin, f);
@@ -279,13 +285,13 @@ static void wdtest_spin_waiter(void)
 /* The holder's side: on the last CPU, IRQs off, 35 s of work under the lock
  * (longer than the 10 s at which a waiter asks why, and than the hard lockup
  * detector waits). */
-static __attribute__((noinline)) void wdtest_spinhold(void)
+static __attribute__((noinline)) void wdtest_spinhold(uint64_t secs)
 {
 	if (smp_ncpus < 2) { kprintf(KERN_WARN "wdog: test spinhold needs 2 cpus\n"); return; }
 	pin_self_to(smp_ncpus - 1);
-	proc_create("wdtest-spin", wdtest_spin_waiter);
+	for (int i = 1; i == 1 || i < smp_ncpus - 1; i++) proc_create("wdtest-spin", wdtest_spin_waiter);
 	uint64_t f = spin_lock_irq(&wdtest_spin);
-	uint64_t end = mono_ns() + 35000000000ULL;
+	uint64_t end = mono_ns() + secs * 1000000000ULL;
 	while (mono_ns() < end) { nmi_watchdog_touch(); cpu_relax(); }   /* no lockup of its own: a stopped vCPU counts no cycles */
 	spin_unlock_irq(&wdtest_spin, f);
 	kprintf(KERN_WARN "wdog: test spinhold released\n");
@@ -305,7 +311,8 @@ static void test_thread(void)
 	/* panic and stack need no hardware watchdog to be watched by */
 	while (!wd_boot_finished && strcmp(buf, "panic") != 0 && strcmp(buf, "stack") != 0 &&
 	       strcmp(buf, "canary") != 0 && strcmp(buf, "deep") != 0 && strcmp(buf, "mutex") != 0 &&
-	       strcmp(buf, "irqdeep") != 0 && strcmp(buf, "irqoff") != 0 && strcmp(buf, "spinhold") != 0)
+	       strcmp(buf, "irqdeep") != 0 && strcmp(buf, "irqoff") != 0 && strcmp(buf, "spinhold") != 0 &&
+	       strcmp(buf, "spinwedge") != 0)
 		task_sleep_until(kernel_ticks + TIMER_HZ);
 	task_sleep_until(kernel_ticks + 3 * TIMER_HZ);
 
@@ -332,7 +339,9 @@ static void test_thread(void)
 		mutex_unlock(&wdtest_mutex);
 		kprintf(KERN_WARN "wdog: test mutex released\n");
 	} else if (strcmp(buf, "spinhold") == 0) {
-		wdtest_spinhold();
+		wdtest_spinhold(35);
+	} else if (strcmp(buf, "spinwedge") == 0) {
+		wdtest_spinhold(3600);
 	} else if (strcmp(buf, "deep") == 0) {
 		wdtest_deep(0);
 		kpanic("wdtest: deep: the call chain came back");

@@ -45,4 +45,14 @@ void smp_membarrier(void);
 extern uint8_t **ap_kstacks;                     /* boot stacks of the secondary CPUs */
 void smp_ipi_handler(void);
 
+/* A wait for cpu has run past its limit: is it to blame? 1: no, this is a guest and
+ * the hypervisor is not running that CPU; it goes on where it was when it gets time
+ * again, so the wait has to go on too. The clock cannot tell, and the CPU's own tick
+ * cannot, which is off under most locks whether it runs or not: so it is asked.
+ * 0: it runs, or cannot be asked, or this is bare metal, where a CPU that does not
+ * run is as dead as one that loops. A 0 may have taken a second (ten questions, all
+ * answered: one that has only just come back has had its chance), so look again at
+ * what was waited for. Interrupts may be off, any lock held. */
+int cpu_off_host(int cpu);
+
 #endif

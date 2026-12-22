@@ -134,6 +134,8 @@ struct spin_cpu {
 	void *volatile       held_pc[SPIN_HELD_MAX];
 	volatile int         nheld;   /* may exceed SPIN_HELD_MAX; extras untracked */
 	volatile int         irq_depth;   /* > 0: inside an interrupt handler */
+	volatile uint64_t    wait_turn;   /* when this CPU last looked at how its wait goes */
+	volatile uint64_t    off_told;    /* when a waiter last noted that no host CPU runs this one */
 };
 static DEFINE_PER_CPU(struct spin_cpu, spin_cpus);
 
@@ -161,7 +163,7 @@ int in_irq_ctx(void)
  * printed from the cpu0 tick (spin_report_bad_unlocks), or by a deadlock report.
  * A ring: the newest SPIN_EV_MAX survive a burst, a skipped count says so. */
 enum { SPIN_EV_BAD_UNLOCK, SPIN_EV_IRQS_ON_HELD, SPIN_EV_IRQ_UNSAFE,
-       SPIN_EV_LONG_WAIT, SPIN_EV_WAIT_END };
+       SPIN_EV_LONG_WAIT, SPIN_EV_HOLDER_OFF, SPIN_EV_WAIT_END };
 #define SPIN_EV_MAX 16
 static struct spin_ev {
 	volatile uint32_t seq;    /* index + 1 once the fields are written */
@@ -190,7 +192,8 @@ static void spin_ev_add(int kind, spinlock_t *l, void *pc, void *pc2, int other,
  * SPIN_STUCK_NS without the lock moving the wait-for graph is asked
  * (kernel/lib/lockwait.c). A cycle or a lost ticket, seen twice, is a deadlock
  * and panics; a holder that waits on no lock is only noted. SPIN_GIVEUP_NS is
- * the backstop for a holder that never comes back. */
+ * the backstop for a holder that never comes back: a panic, unless this is a
+ * guest and the hypervisor is not running that CPU (cpu_off_host). */
 #define SPIN_STUCK_NS   10000000000ULL
 #define SPIN_GIVEUP_NS  60000000000ULL
 #define SPIN_STUCK_MAX  (1ULL << 36)   /* backstop if the clock does not move */
@@ -226,6 +229,14 @@ static void spin_print_ev(const struct spin_ev *e)
 		kprintf("; cpu%d has it", e->other);
 		spin_print_pc(" (taken at ", e->pc2);
 		kprintf(") and waits on no lock: a long hold, or a vCPU off the host cpu");
+		break;
+	case SPIN_EV_HOLDER_OFF:
+		kprintf(KERN_WARN "smp: cpu%d waited %lu ms for lock %p", e->cpu,
+		        (unsigned long)e->ms, (void *)e->lock);
+		spin_print_pc(" at ", e->pc);
+		kprintf("; the hypervisor is not running cpu%d", e->other);
+		spin_print_pc(", which took it at ", e->pc2);
+		kprintf(": waiting on, no panic");
 		break;
 	case SPIN_EV_WAIT_END:
 		kprintf(KERN_ERR "smp: cpu%d got lock %p after %lu ms", e->cpu,
@@ -326,12 +337,25 @@ static enum lockwait_verdict spin_judge(spinlock_t *l, int self, int *who)
 	return lockwait_judge(l, self, &ops, who);
 }
 
+int spin_waits(int cpu)
+{
+	const struct spin_cpu *sc = per_cpu_ptr(&spin_cpus, cpu);
+	uint64_t t = sc->wait_turn;
+	return sc->wait && t && (int64_t)(mono_ns() - t) < 5000000000LL;   /* signed: its clock may be a little ahead */
+}
+
 /* Everything the panic needs, from one look at the lock: the verdict was
- * reached on these values, and the line that names the cause must agree. */
+ * reached on these values, and the line that names the cause must agree. One
+ * CPU tells it, however many wait for the lock and come here at the same moment. */
 static void __attribute__((noreturn))
 spin_deadlock(spinlock_t *l, uint32_t my, int self, void *pc, uint64_t ms,
               enum lockwait_verdict v, int who)
 {
+	static volatile uint32_t teller;   /* its id + 1 */
+	uint32_t by = atomic_cmpxchg32(&teller, 0, (uint32_t)self + 1);
+	if (by == (uint32_t)self + 1)   /* the telling itself waits for a lock; the panic screen needs none */
+		kpanic("spinlock deadlock");
+	while (by) { kpanic_stop_check(); nmi_watchdog_touch(); cpu_relax(); }
 	uint32_t head = l->head, tail = l->tail;
 	int owner = l->owner;
 	kprintf(KERN_ERR "smp: cpu%d stuck %lu ms on lock %p (serving=%u next=%u mine=%u) "
@@ -360,9 +384,11 @@ spin_deadlock(spinlock_t *l, uint32_t my, int self, void *pc, uint64_t ms,
 	else if (v == LOCKWAIT_LOST)
 		kprintf(KERN_ERR "  ticket %u is no cpu's and no cpu owns the lock: "
 		        "lost by an unlock without a lock\n", head);
-	else
+	else {
 		kprintf(KERN_ERR "  cpu%d has it and waits on no lock, but in %lu s it never "
 		        "let go\n", who, (unsigned long)(ms / 1000));
+		if (who >= 0) arch_cpu_probe(who);   /* where it runs */
+	}
 	spin_print_evs(spin_ev_n - (spin_ev_n < SPIN_EV_MAX ? spin_ev_n : SPIN_EV_MAX));
 	kpanic(v == LOCKWAIT_BUSY ? "spinlock held too long" : "spinlock deadlock");
 }
@@ -411,9 +437,20 @@ static void spin_note_use(spinlock_t *l, struct spin_cpu *sc, void *pc, int irqs
 /* One wait for a lock, watched: what it last saw move, and when. */
 struct spin_watch {
 	uint64_t spins, t0, noted;
+	uint64_t excused;   /* of the wait, how much its holder is not blamed for */
 	uint32_t seen;
 	int confirm;
 };
+
+/* Noted once a minute for each such CPU, however many wait for it. */
+static void spin_note_off(spinlock_t *l, void *pc, int who, uint64_t ms)
+{
+	volatile uint64_t *told = &per_cpu_ptr(&spin_cpus, who)->off_told;
+	uint64_t now = mono_ns(), last = *told;
+	if (last && now - last < SPIN_GIVEUP_NS) return;
+	if (atomic_cmpxchg64(told, last, now) != last) return;
+	spin_ev_add(SPIN_EV_HOLDER_OFF, l, pc, spin_taken_at(who, l), who, ms);
+}
 
 /* One turn of a wait for ticket my of l: time passes, and a lock that has not
  * moved for long is judged. */
@@ -432,7 +469,11 @@ static void spin_wait_turn(struct spin_watch *w, spinlock_t *l, uint32_t my, int
 	nmi_watchdog_touch();
 	uint64_t now = mono_ns();
 	uint32_t h = l->head;
-	if (!w->t0 || h != w->seen) { w->t0 = now; w->seen = h; w->spins = 0; w->confirm = 0; return; }   /* it moves */
+	this_cpu_ptr(&spin_cpus)->wait_turn = now;
+	if (!w->t0 || h != w->seen) {   /* it moves */
+		w->t0 = now; w->seen = h; w->spins = 0; w->confirm = 0; w->excused = 0;
+		return;
+	}
 	uint64_t waited = now - w->t0;
 	if (waited < SPIN_STUCK_NS && w->spins < SPIN_STUCK_MAX) return;
 	int who;
@@ -442,8 +483,13 @@ static void spin_wait_turn(struct spin_watch *w, spinlock_t *l, uint32_t my, int
 		spin_deadlock(l, my, self, pc, ms, v, who);
 	if (v != LOCKWAIT_BUSY) return;
 	w->confirm = 0;
-	if (waited >= SPIN_GIVEUP_NS || w->spins >= 4 * SPIN_STUCK_MAX)
-		spin_deadlock(l, my, self, pc, ms, v, who);
+	if (waited - w->excused >= SPIN_GIVEUP_NS || w->spins >= 4 * SPIN_STUCK_MAX) {
+		int off = waited >= SPIN_GIVEUP_NS && cpu_off_host(who);
+		if (!off && l->head == h) spin_deadlock(l, my, self, pc, ms, v, who);
+		w->excused = mono_ns() - w->t0; w->spins = 0;
+		if (off) spin_note_off(l, pc, who, ms);
+		return;
+	}
 	if (!w->noted) {
 		w->noted = now;
 		spin_ev_add(SPIN_EV_LONG_WAIT, l, pc, spin_taken_at(who, l), who, ms);

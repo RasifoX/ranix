@@ -251,6 +251,23 @@ void smp_init(void)
 	kprintf(KERN_INFO "smp: %d/%d cpus online\n", smp_ncpus, ncpus);
 }
 
+__attribute__((weak)) int arch_cpu_runs(int cpu, uint64_t ns) { (void)cpu; (void)ns; return -1; }
+
+#define OFF_ASKS   10
+#define OFF_ASK_NS 100000000ULL
+#define OFF_TURNS  (1ULL << 28)   /* if the clock does not move */
+
+int cpu_off_host(int cpu)
+{
+	for (int i = 0; i < OFF_ASKS && spin_no_line && cpu >= 0; i++) {
+		uint64_t t0 = mono_ns();
+		int runs = arch_cpu_runs(cpu, OFF_ASK_NS);
+		if (runs != 1) return runs == 0;
+		for (uint64_t n = 0; mono_ns() - t0 < OFF_ASK_NS && n < OFF_TURNS; n++) cpu_relax();
+	}
+	return 0;
+}
+
 void smp_ipi_resched(int cpu_id)
 {
 	if (cpu_id == (int)arch_get_cpu_ctx()->cpu_id) return;

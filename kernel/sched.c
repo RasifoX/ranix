@@ -374,6 +374,9 @@ static void wd_check(struct wd_seen *w, int i, const char *stop)
 		arch_cpu_probe(i);   /* where it is and why no tick comes, from the CPU itself */
 	}
 	if (now - w->since < WD_PANIC_NS) return;
+	/* It spins for a lock with interrupts off, and no tick comes however well it
+	 * is: the CPU to blame, if any, is the lock's holder. The time starts over. */
+	if (spin_waits(i)) { w->since = now; return; }
 	/* Asked once more before the panic: a vCPU the hypervisor does not run
 	 * is not a wedged CPU (12-21: an Arch image under TCG whose QEMU was
 	 * swapping at its memory cap); the wait starts over, with a line. */

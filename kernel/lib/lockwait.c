@@ -6,10 +6,11 @@
 
 /* The CPU the lock belongs to right now: its recorded owner, else the CPU whose
  * ticket is being served (it has not noticed yet, or is not running). -2: a
- * CPU in the ticket window may hold the served ticket, or one that waits without
- * a ticket can still take the lock. -1: nobody. */
-static int lock_holder(const void *lock, const struct lockwait_ops *ops)
+ * CPU in the ticket window (*in, else -1) may hold the served ticket, or one that
+ * waits without a ticket can still take the lock. -1: nobody. */
+static int lock_holder(const void *lock, const struct lockwait_ops *ops, int *in)
 {
+	*in = -1;
 	int o = ops->owner(lock);
 	if (o >= 0 && o < ops->ncpus) return o;
 	uint32_t head = ops->head(lock);
@@ -18,7 +19,7 @@ static int lock_holder(const void *lock, const struct lockwait_ops *ops)
 		struct lockwait_cpu s;
 		ops->cpu(c, &s);
 		if (s.wait != lock) continue;
-		if (s.ticket_known == LOCKWAIT_TAKING) unknown = 1;
+		if (s.ticket_known == LOCKWAIT_TAKING) { unknown = 1; *in = c; }
 		else if (s.ticket_known == LOCKWAIT_NO_TICKET) unknown |= (int32_t)(ops->tail(lock) - head) >= 0;   /* tail after head: it only grows */
 		else if (s.ticket == head) return c;
 	}
@@ -40,9 +41,9 @@ enum lockwait_verdict lockwait_judge(const void *lock, int self,
 	const void *cur = lock;
 	/* each step moves to another CPU's lock; more steps than CPUs is a loop */
 	for (int step = 0; step <= ops->ncpus; step++) {
-		int h = lock_holder(cur, ops);
+		int in, h = lock_holder(cur, ops, &in);
 		if (h == -1) return LOCKWAIT_LOST;
-		if (h == -2) return LOCKWAIT_BUSY;          /* still inside a lock call */
+		if (h == -2) { *who = in; return LOCKWAIT_BUSY; }   /* still inside a lock call */
 		if (h == self) return LOCKWAIT_CYCLE;        /* back to the waiter */
 		struct lockwait_cpu s;
 		ops->cpu(h, &s);

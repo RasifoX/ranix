@@ -22,6 +22,11 @@ void arch_tick_slow(int slow);                      /* this CPU's timer: TICK_SL
  * 1 it answered (it runs), 0 a vCPU the hypervisor is not running, 2 a CPU that
  * does not run on bare metal, -1 no probe on this arch */
 int  arch_cpu_probe(int cpu);
+/* Does cpu run at all? Asked with an interrupt that nothing masks (x86: an NMI),
+ * so a CPU that loops with interrupts off answers too. 1: it did within ns, 0: it
+ * did not, -1: no such interrupt here. It prints nothing and takes no lock, and
+ * any number of CPUs may ask about the same one. */
+int  arch_cpu_runs(int cpu, uint64_t ns);
 #define TICK_SLOW 10
 void arch_yield(void);
 void arch_idle_init(void);   /* deeper idle states, where the CPU has them */

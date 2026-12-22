@@ -744,6 +744,14 @@ static struct tlb_req *tlb_req_get(int self)
 	}
 }
 
+/* A CPU that has not looked at request r yet, or -1. */
+static int tlb_late(const struct tlb_req *r)
+{
+	for (int i = 0; i < smp_ncpus; i++)
+		if (all_cpus[i] && (all_cpus[i]->tlb_inbox >> (r - tlb_reqs)) & 1) return i;
+	return -1;
+}
+
 /* The other CPUs that have space tag loaded (0: all of them) drop their entries
  * for [start, end), all entries when the range is empty. */
 void arch_tlb_shootdown(uint32_t tag, uint64_t start, uint64_t end)
@@ -786,7 +794,12 @@ void arch_tlb_shootdown(uint32_t tag, uint64_t start, uint64_t end)
 	uint64_t t = 0;
 	while (r && r->left) {
 		cpu_relax();
-		if (++t > 5000000000UL) {
+		if (++t <= 5000000000UL) continue;
+		int late = tlb_late(r);
+		if (cpu_off_host(late)) {
+			kprintf(KERN_WARN "smp: tlb shootdown waits on for cpu%d, which the hypervisor is not running\n", late);
+			t = 0;
+		} else if (r->left) {
 			kprintf(KERN_ERR "smp: tlb shootdown stuck, %u acks pending\n", r->left);
 			r = NULL;
 		}
@@ -810,16 +823,27 @@ void arch_smp_ap_roots(uint64_t *root0, uint64_t *root1)
 }
 
 /*
- * A CPU that takes no tick, asked why (kernel/sched.c wd_check). Time alone
+ * A CPU asked by another whether it runs (arch_cpu_runs), and one that takes no
+ * tick asked why (arch_cpu_probe, for kernel/sched.c wd_check). Time alone
  * cannot tell an IRQ-off loop from a timer that is not armed, a LAPIC whose
  * in-service register blocks the tick, or a vCPU the host does not run. An NMI
  * gets through all of them but the last: the CPU writes down where it was and
  * its timer and interrupt state, and the observer prints it. No answer to the
  * NMI is itself the answer for the last case.
+ *
+ * A question is open while asked is one ahead of answered. Several CPUs may ask
+ * at once: who opens the question sends its NMI, and the answer is for all who
+ * wait. A question left behind by one that gave up stays open, so its NMI is
+ * known when it comes at last. After PROBE_AGAIN_NS another is sent, since the
+ * first can be lost with the CPU's state (S3); spare says there may be two.
  */
 #define MSR_TSC_DEADLINE_RD 0x6E0
+#define PROBE_AGAIN_NS 1000000000ULL
+#define PROBE_TURNS (1ULL << 28)   /* if the clock does not move */
 struct cpu_probe {
-	volatile int want, done, late;   /* late: given up on, its NMI still to come */
+	volatile uint32_t asked, answered;
+	volatile uint64_t sent;      /* the clock at the last NMI */
+	volatile int spare;
 	uint64_t rip, cs, rflags;
 	uint32_t isr[8], irr[8], tpr, ppr, lvt, init, cur;
 	uint64_t dl, tsc, due, now;
@@ -831,8 +855,8 @@ int arch_cpu_probe_nmi(arch_context_t *ctx)
 {
 	struct cpu_probe *p = this_cpu_ptr(&cpu_probes);
 	struct lapic_tick *lt = this_cpu_ptr(&lapic_tick);
-	int late = __atomic_exchange_n(&p->late, 0, __ATOMIC_ACQ_REL);   /* two pending arrive as one */
-	if (!p->want) return late;
+	uint32_t asked = p->asked;
+	if (asked == p->answered) return __atomic_exchange_n(&p->spare, 0, __ATOMIC_ACQ_REL);
 	p->rip = ctx->rip; p->cs = ctx->cs; p->rflags = ctx->rflags;
 	for (int i = 0; i < 8; i++) {
 		p->isr[i] = lapic_read(0x100 + 0x10 * (uint32_t)i);
@@ -846,10 +870,37 @@ int arch_cpu_probe_nmi(arch_context_t *ctx)
 	__asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
 	p->tsc = ((uint64_t)hi << 32) | lo;
 	p->due = lt->due_ns; p->now = mono_ns();
-	p->want = 0;
-	__atomic_thread_fence(__ATOMIC_RELEASE);
-	p->done = 1;
+	__atomic_store_n(&p->answered, asked, __ATOMIC_RELEASE);
 	return 1;
+}
+
+/* 1: cpu answered a question within ns. */
+static int cpu_ask(int cpu, uint64_t ns)
+{
+	struct cpu_probe *p = per_cpu_ptr(&cpu_probes, cpu);
+	uint32_t was = p->answered;
+	uint64_t t0 = mono_ns(), sent = p->sent;
+	int send = 0;
+	if (atomic_cmpxchg32(&p->asked, was, was + 1) == was) {
+		p->sent = t0;
+		send = 1;
+	} else if (t0 - sent > PROBE_AGAIN_NS && atomic_cmpxchg64(&p->sent, sent, t0) == sent) {
+		p->spare = 1;
+		send = 1;
+	}
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	if (send) lapic_icr(cpu_apic_id[cpu], LVT_DM_NMI);   /* delivery mode NMI, vector ignored */
+	for (uint64_t n = 0; __atomic_load_n(&p->answered, __ATOMIC_ACQUIRE) == was; n++) {
+		if (mono_ns() - t0 > ns || n > PROBE_TURNS) return 0;
+		__asm__ volatile("pause" ::: "memory");
+	}
+	return 1;
+}
+
+int arch_cpu_runs(int cpu, uint64_t ns)
+{
+	if ((!lapic && !x2apic) || cpu < 0 || cpu >= smp_ncpus) return -1;
+	return cpu_ask(cpu, ns);
 }
 
 static void cpu_probe_print_vecs(const char *name, const uint32_t *w)
@@ -874,16 +925,7 @@ int arch_cpu_probe(int cpu)
 	int virt = (id[2] >> 31) & 1;
 	struct cpu_probe *p = per_cpu_ptr(&cpu_probes, cpu);
 	for (int s = 0; s < 3; s++) {
-		p->done = 0;
-		__atomic_thread_fence(__ATOMIC_SEQ_CST);
-		p->want = 1;
-		lapic_icr(cpu_apic_id[cpu], LVT_DM_NMI);   /* delivery mode NMI, vector ignored */
-		uint64_t t0 = mono_ns();
-		while (!p->done && mono_ns() - t0 < 100000000ULL) __asm__ volatile("pause" ::: "memory");
-		if (!p->done) {
-			p->late = 1;
-			__atomic_thread_fence(__ATOMIC_SEQ_CST);
-			p->want = 0;
+		if (!cpu_ask(cpu, 100000000ULL)) {
 			kprintf(KERN_ERR "probe: cpu%d did not answer an NMI in 100 ms: not running%s\n", cpu,
 			        virt ? " (a vCPU the hypervisor is not running)" : "");
 			return virt ? 0 : 2;

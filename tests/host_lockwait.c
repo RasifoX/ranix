@@ -75,13 +75,13 @@ int main(void)
 
 	/* the same while cpu2 is between taking a ticket and writing it down */
 	set(&c[2], &a, 0, 0);
-	T(judge(&a, 0, c, 3, &who) == LOCKWAIT_BUSY, "ticket window is not a loss");
+	T(judge(&a, 0, c, 3, &who) == LOCKWAIT_BUSY && who == 2, "ticket window is not a loss, and names its cpu");
 
 	/* waiters without a ticket. cpu1 holds a and waits for b; it has not run since
 	 * b's ticket 5, and others have used b many times: not a loss, b is free */
 	a = (struct lk){ 7, 1, 8 }; b = (struct lk){ 900, -1, 900 };
 	set(&c[0], &a, 8, LOCKWAIT_NO_TICKET); set(&c[1], &b, 5, LOCKWAIT_NO_TICKET); set(&c[2], 0, 0, 0);
-	T(judge(&a, 0, c, 3, &who) == LOCKWAIT_BUSY, "a stopped waiter without a ticket is not a loss");
+	T(judge(&a, 0, c, 3, &who) == LOCKWAIT_BUSY && who == -1, "a stopped waiter without a ticket is not a loss");
 	/* b's ticket 900 is given out and its CPU has not written that down yet */
 	b.tail = 901;
 	T(judge(&a, 0, c, 3, &who) == LOCKWAIT_BUSY, "a lock being taken is not a loss");
