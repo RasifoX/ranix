@@ -1008,6 +1008,29 @@ static void tcp_rx_data(socket_t *s, uint32_t seq, const uint8_t *data, uint16_t
         s->delack_deadline = kernel_ticks + TCP_DELACK_TICKS;
 }
 
+/* What was set on the listener is set on each of its connections, as in Linux, where
+ * the child is a copy (but for SO_PRIORITY, which starts at 0). Without SO_REUSEADDR a server could not be started again
+ * while a connection of the last run was open. */
+static void tcp_child_options(socket_t *c, const socket_t *ls)
+{
+    c->so_reuseaddr   = ls->so_reuseaddr;
+    c->so_reuseport   = ls->so_reuseport;
+    c->so_keepalive   = ls->so_keepalive;
+    c->so_oobinline   = ls->so_oobinline;
+    c->so_broadcast   = ls->so_broadcast;
+    c->so_dontroute   = ls->so_dontroute;
+    c->so_tstamp      = ls->so_tstamp;
+    c->so_linger_on   = ls->so_linger_on;
+    c->so_linger_secs = ls->so_linger_secs;
+    c->so_rcvbuf      = ls->so_rcvbuf;
+    c->so_sndbuf      = ls->so_sndbuf;
+    c->rcv_timeo      = ls->rcv_timeo;
+    c->snd_timeo      = ls->snd_timeo;
+    c->tcp_nodelay    = ls->tcp_nodelay;
+    c->tcp_cork       = ls->tcp_cork;
+    c->cc_cubic       = ls->cc_cubic;
+}
+
 /* A segment for no connection: a SYN to a listener opens one (SYN-ACK sent,
  * socket in SYN_RECV); anything else is answered with a RST. Frees skb. */
 static void tcp_no_socket(netdev_t *dev, skb_t *skb, const tcp_rxkey_t *key, tcp_hdr_t *th,
@@ -1053,7 +1076,7 @@ static void tcp_no_socket(netdev_t *dev, skb_t *skb, const tcp_rxkey_t *key, tcp
         ns->local_port  = dst_port;
         ns->remote_port = src_port;
         ns->port_locked = ls->port_locked;   /* as Linux's clone keeps sk_userlocks */
-        ns->so_tstamp   = ls->so_tstamp;     /* and the socket flags */
+        tcp_child_options(ns, ls);
         ns->ip6_uhops   = ls->ip6_uhops;     /* and its IPv6 options, as Linux's */
         ns->ip6_mhops   = ls->ip6_mhops;     /* tcp_v6_syn_recv_sock copies them */
         ns->ip6_mcast_if = ls->ip6_mcast_if;
