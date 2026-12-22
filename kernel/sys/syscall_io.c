@@ -1045,17 +1045,20 @@ static long sys_fchownat(int d, const char *p, uid_t u, gid_t g, int flags)
  * dirfd + user path into a kernel path for the path-based opens.
  * ───────────────────────────────────────────────────────────────────────── */
 
-static long sys_write(int fd, const void *buf, size_t len)
+static long write_piece(int fd, const void *buf, size_t len)
 {
 	if (!access_ok(buf, len)) return -EFAULT;
 	return vfs_write(fd, buf, len);
 }
 
-static long sys_read(int fd, void *buf, size_t len)
+static long read_piece(int fd, void *buf, size_t len)
 {
 	if (!access_ok(buf, len)) return -EFAULT;
 	return vfs_read(fd, buf, len);
 }
+
+static long sys_write(int fd, const void *buf, size_t len) { return task_io_called(write_piece(fd, buf, len), 1); }
+static long sys_read(int fd, void *buf, size_t len)        { return task_io_called(read_piece(fd, buf, len), 0); }
 
 /* writev to a pipe of at most what the pipe takes atomically (PIPE_BUF_SIZE - 1,
  * pipe_write's rule) is one write, as on Linux: gathered here and written once.
@@ -1150,7 +1153,7 @@ static int writev_record(int fd, const iovec_t *iov, int cnt, long *ret)
 	return 1;
 }
 
-static long sys_writev(int fd, const iovec_t *iov, int cnt)
+static long writev_pieces(int fd, const iovec_t *iov, int cnt)
 {
 	long bad = iov_check(iov, cnt);
 	if (bad) return bad;
@@ -1158,18 +1161,24 @@ static long sys_writev(int fd, const iovec_t *iov, int cnt)
 	long total = 0;
 	if (writev_pipe_atomic(fd, iov, cnt, &total)) return total;
 	if (writev_record(fd, iov, cnt, &total)) return total;
-	if (fd_is_socket(fd)) return sock_writev(fd, iov, cnt);   /* one message, not one per piece */
+	if (fd_is_socket(fd)) {   /* one message, not one per piece */
+		total = sock_writev(fd, iov, cnt);
+		task_io_moved(total, 1);
+		return total;
+	}
 	for (int i = 0; i < cnt; i++) {
 		iovec_t v;
 		if (copy_from_user(&v, &iov[i], sizeof(v)) != 0) return -EFAULT;
 		if (!v.iov_base || v.iov_len == 0) continue;
-		long r = sys_write(fd, v.iov_base, v.iov_len);
+		long r = write_piece(fd, v.iov_base, v.iov_len);
 		if (r < 0) return total ? total : r;
 		total += r;
 		if ((size_t)r < v.iov_len) break;   /* later iovecs must not overtake the gap */
 	}
 	return total;
 }
+
+static long sys_writev(int fd, const iovec_t *iov, int cnt) { return task_io_called(writev_pieces(fd, iov, cnt), 1); }
 
 static long sys_sendfile(int out_fd, int in_fd, long *offset, size_t count)
 {
@@ -1224,10 +1233,10 @@ static long sys_sendfile(int out_fd, int in_fd, long *offset, size_t count)
 		vfs_seek(in_fd, pos, 0);
 		if (copy_to_user(offset, &off, sizeof(off)) != 0 && !sent) return -EFAULT;
 	}
-	return sent ? (long)sent : err;
+	return task_io_called(task_io_called(sent ? (long)sent : err, 0), 1);
 }
 
-static long sys_readv(int fd, const iovec_t *iov, int cnt)
+static long readv_pieces(int fd, const iovec_t *iov, int cnt)
 {
 	long bad = iov_check(iov, cnt);
 	if (bad) return bad;
@@ -1237,13 +1246,15 @@ static long sys_readv(int fd, const iovec_t *iov, int cnt)
 		iovec_t v;
 		if (copy_from_user(&v, &iov[i], sizeof(v)) != 0) return -EFAULT;
 		if (!v.iov_base || v.iov_len == 0) continue;
-		long r = sys_read(fd, v.iov_base, v.iov_len);
+		long r = read_piece(fd, v.iov_base, v.iov_len);
 		if (r < 0) return total ? total : r;
 		total += r;
 		if ((size_t)r < v.iov_len) break;   /* a further read could block with data in hand */
 	}
 	return total;
 }
+
+static long sys_readv(int fd, const iovec_t *iov, int cnt) { return task_io_called(readv_pieces(fd, iov, cnt), 0); }
 
 static long proc_fd_reopen(const char *kp, int flags, int pipes_only);
 

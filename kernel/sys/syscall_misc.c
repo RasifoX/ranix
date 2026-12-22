@@ -473,16 +473,26 @@ static long sys_fgetxattr(int fd, const char *n, void *v, size_t s)
 
 /* ── batch: missing syscalls ─────────────────────────────── */
 
-static long sys_pread64(int fd, void *buf, size_t count, off_t offset)
+static long pread_piece(int fd, void *buf, size_t count, off_t offset)
 {
 	if (!access_ok(buf, count)) return -EFAULT;
 	return vfs_pread(fd, buf, count, offset);
 }
 
-static long sys_pwrite64(int fd, const void *buf, size_t count, off_t offset)
+static long pwrite_piece(int fd, const void *buf, size_t count, off_t offset)
 {
 	if (!access_ok(buf, count)) return -EFAULT;
 	return vfs_pwrite(fd, buf, count, offset);
+}
+
+static long sys_pread64(int fd, void *buf, size_t count, off_t offset)
+{
+	return task_io_called(pread_piece(fd, buf, count, offset), 0);
+}
+
+static long sys_pwrite64(int fd, const void *buf, size_t count, off_t offset)
+{
+	return task_io_called(pwrite_piece(fd, buf, count, offset), 1);
 }
 
 /* mremap(MREMAP_MAYMOVE | MREMAP_FIXED): the range moves to new_addr, whatever
@@ -828,12 +838,14 @@ static long sys_getrusage(int who, void *usage)
 	 * ended ones; THREAD: the caller; CHILDREN: the reaped child processes.
 	 * The counters: ru_maxrss (KB), ru_minflt, ru_majflt, ru_nvcsw, ru_nivcsw. */
 	uint64_t ut, st, mf, jf, vc, ic, rss;
+	task_io_t io;   /* ru_inblock, ru_oublock: 512-byte units of read_bytes and write_bytes */
 	if (who == -1) {
 		ut = p->cutime_ticks; st = p->cstime_ticks;
 		mf = p->cmin_flt; jf = p->cmaj_flt; vc = p->cnvcsw; ic = p->cnivcsw; rss = p->cmaxrss_kb;
+		io = p->cio;
 	} else {
 		uint64_t c[7];
-		proc_rusage_counts(p, who == 1, c);
+		proc_rusage_counts(p, who == 1, c, &io);
 		mf = c[0]; jf = c[1]; vc = c[2]; ic = c[3]; rss = c[4]; ut = c[5]; st = c[6];
 		if (p->vm && (uint64_t)p->vm->rss_hiwater / 1024 > rss) rss = (uint64_t)p->vm->rss_hiwater / 1024;
 	}
@@ -847,7 +859,9 @@ static long sys_getrusage(int who, void *usage)
 	r[4]  = (int64_t)rss;
 	r[8]  = (int64_t)mf;   /* ru_minflt: after ixrss, idrss, isrss */
 	r[9]  = (int64_t)jf;
-	r[16] = (int64_t)vc;   /* after nswap, inblock, oublock, msgsnd, msgrcv, nsignals */
+	r[11] = (int64_t)(io.read_bytes / 512);    /* after nswap */
+	r[12] = (int64_t)(io.write_bytes / 512);
+	r[16] = (int64_t)vc;   /* after msgsnd, msgrcv, nsignals */
 	r[17] = (int64_t)ic;
 	if (copy_to_user(usage, r, sizeof(r)) != 0) return -EFAULT;
 	return 0;
@@ -1777,7 +1791,7 @@ static long sys_copy_file_range(int fd_in, off_t *off_in, int fd_out, off_t *off
 
 	if (off_in  && copy_to_user(off_in,  &in_off,  sizeof(in_off))  != 0) return -EFAULT;
 	if (off_out && copy_to_user(off_out, &out_off, sizeof(out_off)) != 0) return -EFAULT;
-	return (long)done;
+	return task_io_called(task_io_called((long)done, 0), 1);
 }
 
 /* ── system control & odds and ends ──────────────────────────────────────────
@@ -2332,16 +2346,27 @@ static long sys_seccomp(unsigned int op, unsigned int flags, uint64_t args)
 	return -EINVAL;
 }
 
-/* The advice is a hint and changes nothing here, but the call is checked as on
- * Linux: a bad fd, a pipe, an unknown advice or a negative length is an error. */
+/* a range's advice to the file's cache; end 0: to the end of the file */
+static void file_cache_advise(vfs_file_t *f, uint64_t off, uint64_t end, int drop)
+{
+	if (f->inode->fops && f->inode->fops->cache_advise)
+		f->inode->fops->cache_advise(f, off, end ? end : ~0ULL, drop);
+}
+
+/* WILLNEED fetches the range and DONTNEED gives its clean pages back; the other
+ * advice changes nothing here. Checked as on Linux: a bad fd, a pipe, an
+ * unknown advice or a negative length is an error. */
 static long sys_fadvise64(int fd, int64_t off, int64_t len, int advice)
 {
-	(void)off;
-	vfs_file_t *f = fd_get(task_current()->fds, fd);
+	vfs_file_t *f = fget(task_current()->fds, fd);
 	if (!f) return -EBADF;
-	if (f->inode && S_ISFIFO(f->inode->mode)) return -ESPIPE;
-	if (advice < 0 || advice > 5 || len < 0) return -EINVAL;   /* NORMAL..NOREUSE */
-	return 0;
+	long r = 0;
+	if (f->inode && S_ISFIFO(f->inode->mode)) r = -ESPIPE;
+	else if (advice < 0 || advice > 5 || len < 0) r = -EINVAL;   /* NORMAL..NOREUSE */
+	else if ((advice == 3 || advice == 4) && off >= 0)           /* WILLNEED, DONTNEED */
+		file_cache_advise(f, (uint64_t)off, len ? (uint64_t)off + (uint64_t)len : 0, advice == 4);
+	fput(f);
+	return r;
 }
 
 #define PR_GET_KEEPCAPS     7
@@ -2689,8 +2714,10 @@ fill:;
 	 * (/dev/pts/300) keeps its high bits above the major */
 	sx.stx_rdev_major = (uint32_t)(((uint64_t)ks.rdev & 0xfff00) >> 8);
 	sx.stx_rdev_minor = (uint32_t)(((uint64_t)ks.rdev & 0xff) | (((uint64_t)ks.rdev >> 12) & 0xfff00));
-	if ((mask & STATX_DIOALIGN) && S_ISBLK(ks.mode) &&
-	    bdev_dio_align(ks.rdev, &sx.stx_dio_mem_align, &sx.stx_dio_offset_align))
+	/* a file on a disk takes O_DIRECT as its disk does (Linux ext4, xfs) */
+	uint64_t dio_dev = S_ISBLK(ks.mode) ? ks.rdev : S_ISREG(ks.mode) && ks.sdev ? sdev_encode(ks.sdev) : 0;
+	if ((mask & STATX_DIOALIGN) && dio_dev &&
+	    bdev_dio_align(dio_dev, &sx.stx_dio_mem_align, &sx.stx_dio_offset_align))
 		sx.stx_mask |= STATX_DIOALIGN;
 	sx.stx_atime_sec = ks.atime; sx.stx_atime_nsec = ks.atime_nsec;
 	sx.stx_mtime_sec = ks.mtime; sx.stx_mtime_nsec = ks.mtime_nsec;

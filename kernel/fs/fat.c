@@ -368,11 +368,12 @@ static uint32_t fat_run(fat_fs_t *fs, uint32_t clus, uint32_t sec, uint32_t max)
 	return n < max ? n : max;
 }
 
-/* The cluster holding byte *in of clus, once *in has moved past its end. */
-static uint32_t fat_step(fat_fs_t *fs, uint32_t clus, uint64_t *in)
+/* The cluster holding byte *in of clus, once *in has moved past its end; *last
+ * is the one before it, the chain's last when there is none. */
+static uint32_t fat_step(fat_fs_t *fs, uint32_t clus, uint64_t *in, uint32_t *last)
 {
 	uint32_t cb = fs->sec_per_clus * 512;
-	for (; *in >= cb && fat_c_ok(fs, clus); *in -= cb) clus = fat_next(fs, clus);
+	for (; *in >= cb && fat_c_ok(fs, clus); *in -= cb) { *last = clus; clus = fat_next(fs, clus); }
 	return clus;
 }
 
@@ -1106,6 +1107,15 @@ static void fat_hint(fat_priv_t *pv, uint64_t pos, uint32_t clus)
 	if (fat_c_ok(pv->fs, clus) && idx <= 0xFFFFFFFFu) pv->hint = (idx << 32) | clus;
 }
 
+/* I/O ended at byte end, in clus: the next starts there. At the chain's end there
+ * is no clus yet, and the hint is its last cluster: an append kept none and
+ * walked the chain from the start for every piece it wrote. */
+static void fat_hint_end(fat_priv_t *pv, uint64_t end, uint32_t clus, uint32_t last)
+{
+	if (fat_c_ok(pv->fs, clus)) fat_hint(pv, end, clus);
+	else fat_hint(pv, end - 1, last);
+}
+
 /* Count the chain and find its last cluster, once; kept up to date after. */
 static void fat_chain_info(fat_node_t *n)
 {
@@ -1168,8 +1178,9 @@ static ssize_t fat_data_wr(fat_node_t *n, uint64_t pos, const uint8_t *src, size
 		}
 		if (err) break;
 		done += k; in_clus += k;
-		clus = fat_step(fs, clus, &in_clus);
-		fat_hint(n, pos + done, clus);
+		uint32_t last = clus;
+		clus = fat_step(fs, clus, &in_clus, &last);
+		fat_hint_end(n, pos + done, clus, last);
 	}
 	kfree(zeros);
 	return done ? (ssize_t)done : err;
@@ -1250,8 +1261,9 @@ static size_t fat_read_locked(fat_node_t *pv, uint64_t pos, uint8_t *dst, size_t
 			memcpy(dst + done, sec + soff, k);
 		}
 		done += k; in_clus += k;
-		clus = fat_step(fs, clus, &in_clus);
-		fat_hint(pv, pos + done, clus);    /* the next read starts there */
+		uint32_t last = clus;
+		clus = fat_step(fs, clus, &in_clus, &last);
+		fat_hint_end(pv, pos + done, clus, last);
 	}
 	return done;
 }

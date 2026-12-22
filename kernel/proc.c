@@ -609,19 +609,24 @@ static pid_t fork_publish(process_t *child, process_t *parent, struct asess *ent
 	return ret;
 }
 
-void proc_rusage_counts(process_t *p, int thread_only, uint64_t out[7])
+void proc_rusage_counts(process_t *p, int thread_only, uint64_t out[7], task_io_t *io)
 {
-	for (int i = 0; i < 7; i++) out[i] = 0;
+	uint64_t c[7] = { 0 };
+	task_io_t tio = { 0 };
 	uint64_t f = spin_lock_irq(&sched_lock);
 	process_t *hs = proctab[0];
 	for (process_t *t = hs->next; t && t != hs; t = t->next) {
 		if (thread_only ? t != p : t->tgid != p->tgid) continue;
-		out[0] += t->min_flt; out[1] += t->maj_flt; out[2] += t->nvcsw; out[3] += t->nivcsw;
-		if (t->maxrss_kb > out[4]) out[4] = t->maxrss_kb;
-		out[5] += t->utime_ticks; out[6] += t->stime_ticks;
-		if (!thread_only && t->pid == t->tgid) { out[5] += t->dead_utime_ticks; out[6] += t->dead_stime_ticks; }
+		c[0] += t->min_flt; c[1] += t->maj_flt; c[2] += t->nvcsw; c[3] += t->nivcsw;
+		if (t->maxrss_kb > c[4]) c[4] = t->maxrss_kb;
+		c[5] += t->utime_ticks; c[6] += t->stime_ticks;
+		if (!thread_only && t->pid == t->tgid) { c[5] += t->dead_utime_ticks; c[6] += t->dead_stime_ticks; }
+		task_io_add(&tio, &t->io);
+		if (!thread_only) task_io_add(&tio, &t->dead_io);
 	}
 	spin_unlock_irq(&sched_lock, f);
+	if (out) memcpy(out, c, sizeof c);
+	if (io) *io = tio;
 }
 
 /* Release what a half-made forked child holds (not the PCB, not its pid ns). */
@@ -2193,7 +2198,10 @@ void proc_reap(process_t *child)
 		*jf += child->maj_flt + (thread ? 0 : child->cmaj_flt);
 		*vc += child->nvcsw + (thread ? 0 : child->cnvcsw);
 		*ic += child->nivcsw + (thread ? 0 : child->cnivcsw);
+		task_io_add(thread ? &par->dead_io : &par->cio, &child->io);
 		if (!thread) {
+			task_io_add(&par->cio, &child->dead_io);
+			task_io_add(&par->cio, &child->cio);
 			uint64_t kb = child->maxrss_kb > child->cmaxrss_kb ? child->maxrss_kb : child->cmaxrss_kb;
 			if (kb > par->cmaxrss_kb) par->cmaxrss_kb = kb;
 		}

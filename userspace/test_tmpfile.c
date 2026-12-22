@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 RasifoX
 // SPDX-License-Identifier: EUPL-1.2
-/* O_TMPFILE on tmpfs, as Linux: open(dir, O_TMPFILE|O_RDWR) makes a file with
+/* O_TMPFILE on the filesystem of the directory given (/tmp; tmpfs or ext2/3/4), as Linux: open(dir, O_TMPFILE|O_RDWR) makes a file with
  * no name (the directory stays empty), linkat of /proc/self/fd/N with
  * AT_SYMLINK_FOLLOW names it (mode as create gives it, umask applied), with
  * O_EXCL it can never be named (ENOENT), O_TMPFILE needs write access and no
@@ -33,11 +33,13 @@ static int entries(const char *d)
 	return n;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
 	struct statfs sf;
-	if (statfs("/tmp", &sf) || sf.f_type != 0x01021994) { puts("OK"); return 0; }   /* tmpfs only */
-	char dir[] = "/tmp/tmpf.XXXXXX", p[96], q[96];
+	const char *top = argc > 1 ? argv[1] : "/tmp";
+	if (statfs(top, &sf) || (sf.f_type != 0x01021994 && sf.f_type != 0xEF53)) { puts("OK"); return 0; }
+	char dir[64], p[96], q[96];
+	snprintf(dir, sizeof dir, "%s/tmpf.XXXXXX", top);
 	if (!mkdtemp(dir)) FAIL("mkdtemp");
 	umask(022);
 	struct statvfs v0, v1;
@@ -52,8 +54,15 @@ int main(void)
 	snprintf(q, sizeof q, "%s/named", dir);
 	if (linkat(AT_FDCWD, p, AT_FDCWD, q, AT_SYMLINK_FOLLOW)) FAIL("linkat: errno %d", errno);
 	if (stat(q, &st) || st.st_size != 5 || st.st_nlink != 1 || (st.st_mode & 07777) != 0755) FAIL("named: size %ld nlink %ld mode %o", (long)st.st_size, (long)st.st_nlink, st.st_mode & 07777);
+	if (fstat(fd, &st) || st.st_nlink != 1) FAIL("named, the fd says nlink %ld", (long)st.st_nlink);
+	if (chmod(q, 0640) || fstat(fd, &st) || (st.st_mode & 07777) != 0640) FAIL("chmod by the name, mode through the fd %o", st.st_mode & 07777);
+	if (pwrite(fd, "HE", 2, 0) != 2) FAIL("write after it was named");
 	close(fd);
 	if (stat(q, &st)) FAIL("the named file went with its fd");
+	char h[6] = { 0 };
+	int rd = open(q, O_RDONLY);
+	if (rd < 0 || read(rd, h, 5) != 5 || strcmp(h, "HEllo")) FAIL("the named file reads \"%s\"", h);
+	close(rd);
 	unlink(q);
 	/* a plain file open after its unlink has no link left either */
 	fd = open(q, O_CREAT | O_RDWR, 0600);
@@ -86,6 +95,17 @@ int main(void)
 		if (access(q, F_OK)) FAIL("AT_EMPTY_PATH did not name it");
 		unlink(q);
 	}
+	/* one named, taken off its name again, and still open: gone with the fd */
+	fd = open(dir, O_TMPFILE | O_RDWR, 0600);
+	snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
+	if (linkat(AT_FDCWD, p, AT_FDCWD, q, AT_SYMLINK_FOLLOW) || unlink(q)) FAIL("named and unlinked: errno %d", errno);
+	if (linkat(AT_FDCWD, p, AT_FDCWD, q, AT_SYMLINK_FOLLOW) != -1 || errno != ENOENT) FAIL("named again: errno %d", errno);
+	if (write(fd, "x", 1) != 1 || fstat(fd, &st) || st.st_nlink != 0) FAIL("open after its unlink: nlink %ld", (long)st.st_nlink);
+	close(fd);
+	/* "." from inside, as mktemp-like helpers open it (LTP open14) */
+	if (chdir(dir) || (fd = open(".", O_TMPFILE | O_RDWR, 0600)) < 0) FAIL("O_TMPFILE of \".\": errno %d", errno);
+	close(fd);
+	if (chdir("/")) FAIL("chdir");
 	statvfs(dir, &v1);
 	if (v1.f_ffree != v0.f_ffree) FAIL("inodes not given back: %lu free, %lu before", (unsigned long)v1.f_ffree, (unsigned long)v0.f_ffree);
 	rmdir(dir);

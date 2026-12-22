@@ -643,6 +643,7 @@ check "c-vnethdr"         "OK"                 "$(timeout 30 /bin/test_vnethdr 2
 check "c-chrootrm"    "OK"            "$(timeout 120 /bin/test_chrootrm 2>&1 | tail -1)"
 check "c-loopdev"     "OK"            "$(timeout 60 /bin/test_loopdev 2>&1 | tail -1)"
 check "c-fatmix"      "OK"            "$(timeout 120 /bin/test_fatmix 2>&1 | tail -1)"
+check "c-fatappend"   "OK"            "$(timeout 120 /bin/test_fatappend 2>&1 | tail -1)"
 check "c-blkdevcoherent" "OK"         "$(timeout 60 /bin/test_blkdevcoherent 2>&1 | tail -1)"
 check "c-sysdevblk"   "OK"            "$(timeout 60 /bin/test_sysdevblk 2>&1 | tail -1)"
 check "c-procconfig"  "OK"            "$(timeout 30 /bin/test_procconfig 2>&1 | tail -1)"
@@ -1323,6 +1324,10 @@ check "c-emptypathattr"    "OK"                 "$(timeout 30 /bin/test_emptypat
 check "c-mremapfixed"     "OK"                 "$(timeout 30 /bin/test_mremapfixed /mnt2 2>&1 | tail -1)"
 check "c-mincorefile"     "OK"                 "$(timeout 30 /bin/test_mincorefile /mnt2 2>&1 | tail -1)"
 check "c-wronlymap"       "OK"                 "$(timeout 30 /bin/test_wronlymap /mnt2 2>&1 | tail -1)"
+check "c-procio"           "OK"                 "$(timeout 30 /bin/test_procio /mnt2 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+check "c-readaheadcache"   "OK"                 "$(timeout 30 /bin/test_readaheadcache /mnt2 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+check "c-statxdio"         "OK"                 "$(timeout 30 /bin/test_statxdio /mnt2 2>&1 | tail -1)"
+check "c-tmpfile-ext"      "OK"                 "$(timeout 30 /bin/test_tmpfile /mnt2 2>&1 | tail -1)"
 check "c-nodeattr"        "OK"                 "$(timeout 30 /bin/test_nodeattr /mnt2 /dev/nvme0n1 /mnt2 2>&1 | tail -1)"
 # one cached entry per name: a name made and removed while others look it up is
 # gone afterwards (11-24 Casper: a second entry outlived rm -rf build)

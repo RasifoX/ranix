@@ -100,6 +100,15 @@ static int block_cmd(block_device_t *dev, int op, uint64_t lba, void *buf, uint6
     }
 }
 
+/* After a transfer: the CPU to whoever waits for it. A driver whose disk answers
+ * within its first look never sleeps, and a loop of small transfers (a FAT
+ * written sector by sector) kept the CPU for 15 s: Linux's submitter always
+ * waits for a bio, and gives it up there. */
+static void block_pause(void)
+{
+    if (block_may_sleep()) cond_resched();
+}
+
 int block_read(block_device_t *dev, uint64_t lba, void *buf, uint64_t count)
 {
     if (!dev || !dev->read) return -EIO;
@@ -111,6 +120,9 @@ int block_read(block_device_t *dev, uint64_t lba, void *buf, uint64_t count)
     if (r == 0) { dev->nr_reads++; dev->nr_read_secs += count; dev->read_ns += arch_mono_ns() - t0; }
     mutex_unlock(&dev->lock);
     psi_leave(psi);
+    block_pause();
+    /* the caller's, once: not again for the disk under a partition or a loop file */
+    if (r == 0 && !(psi & PSI_IO) && task_current()) task_current()->io.read_bytes += count * BLOCK_SIZE;
     return r;
 }
 
@@ -128,6 +140,7 @@ static int block_write_through(block_device_t *dev, uint64_t lba, const void *bu
     }
     mutex_unlock(&dev->lock);
     psi_leave(psi);
+    block_pause();
     return r;
 }
 
@@ -242,6 +255,7 @@ static ssize_t blkdev_write(vfs_file_t *f, const void *buf, size_t len)
         done += chunk;
     }
     kfree(bulk);
+    task_io_dirtied(done);
     if (!done && len) return err;
     f->pos += (off_t)done;
     return (ssize_t)done;

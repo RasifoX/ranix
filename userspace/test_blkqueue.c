@@ -116,7 +116,7 @@ int main(void)
 	if (d) closedir(d);
 	check("at least one disk with a node", disks > 0);
 
-	/* a regular file: no DIOALIGN claimed here */
+	/* a regular file, on a memory filesystem or a disk (test_statxdio) */
 	struct sx s;
 	check("statx on a file", do_statx("/proc/self/exe", STATX_DIOALIGN, &s) == 0);
 

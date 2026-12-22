@@ -563,6 +563,7 @@ static void bput(ext2_fs_t *fs, bc_ent_t *e)
 static void bc_drop(ext2_fs_t *fs, bc_ent_t *e)
 {
 	bc_unhash(fs, e);
+	if (e->dirty) task_io_cancelled(fs->block_size);
 	e->dead  = 1;
 	e->dirty = 0;
 }
@@ -632,6 +633,7 @@ static void bdirty(ext2_fs_t *fs, bc_ent_t *e)
 {
 	uint64_t f = spin_lock_irq(&fs->cache_lock);
 	if (!e->dead) {
+		if (!e->dirty) task_io_dirtied(fs->block_size);
 		e->dirty = 1;
 		if (!e->ondirty) {
 			e->ondirty = 1;
@@ -1804,8 +1806,7 @@ static vfs_inode_t *ext2_vfs_inode(ext2_fs_t *fs, ext2_inode_priv_t *priv)
 		vi->rdev = raw->i_block[0] ? raw->i_block[0] : raw->i_block[1];
 	if (S_ISREG(vi->mode)) vi->fops = fs->block_size == PAGE_SIZE ? &ext2_fops_paged : &ext2_fops;
 	if (S_ISDIR(vi->mode)) vi->fops = &ext2_dir_fops;
-	if (S_ISFIFO(vi->mode) || S_ISCHR(vi->mode) || S_ISBLK(vi->mode) || (vi->mode & 0170000) == 0140000)
-		vi->i_sb = fs;              /* priv goes to the pipe or driver: how setattr finds the disk inode */
+	vi->i_sb = fs;                  /* whose file it is; where priv goes to a pipe or driver, setattr finds the disk inode by it */
 	if (S_ISFIFO(vi->mode)) {   /* priv is the pipe from here on, not ours */
 		fifo_init_inode(vi);
 		vi->priv_static = 0;
@@ -3396,6 +3397,47 @@ static ssize_t ext2_write(vfs_file_t *f, const void *buf, size_t len)
 	return done ? (ssize_t)done : err;
 }
 
+/* a clean block nobody uses leaves the cache */
+static void bc_drop_clean(ext2_fs_t *fs, uint64_t blkno)
+{
+	uint64_t f = spin_lock_irq(&fs->cache_lock);
+	bc_ent_t *e = bc_find(fs, blkno);
+	page_t *pg = e ? paddr_to_page(VIRT_TO_PHYS((uint64_t)e->buf)) : NULL;
+	int go = e && !e->pins && e->valid && !e->dirty && !(pg && pg->refcount > 1);
+	if (go) bc_unhash(fs, e);
+	spin_unlock_irq(&fs->cache_lock, f);
+	if (go) bc_release(e);
+}
+
+static void ext2_cache_advise(vfs_file_t *f, uint64_t off, uint64_t end, int drop)
+{
+	ext2_inode_priv_t *priv = f->inode->priv;
+	ext2_fs_t *fs = priv->fs;
+	uint64_t size = ino_size(&priv->raw), bs = fs->block_size;
+	if (size > ino_max_blocks(fs) * bs) size = ino_max_blocks(fs) * bs;
+	if (drop) {   /* only whole pages, the last one's end being the file's */
+		off = (off + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+		end = end >= size ? size : end & ~(uint64_t)(PAGE_SIZE - 1);
+	}
+	if (end > size) end = size;
+	if (off >= end) return;
+	uint64_t b = off / bs, last = (end + bs - 1) / bs;
+	/* no more than half the cache: the rest would only push out what came first */
+	if (!drop && last - b > fs->bc_max / 2) last = b + fs->bc_max / 2;
+	for (; b < last && !task_has_actionable_signal(); b++) {
+		int err = 0;
+		uint64_t phys = inode_map_read(fs, &priv->raw, (uint32_t)b, &err);
+		if (err) return;
+		if (phys && drop) bc_drop_clean(fs, phys);
+		else if (phys) {
+			bc_ent_t *e = bget_file(fs, &priv->raw, (uint32_t)b, phys, last - b - 1);
+			if (!e) return;
+			bput(fs, e);
+		}
+		cond_resched();
+	}
+}
+
 /* A page for mmap, carrying one reference for the mapping. A file page is the
  * cached block itself, so every process mapping a library shares it, a private
  * mapping copying only what it writes. A hole or the space past EOF reads as
@@ -4445,7 +4487,36 @@ static int ext2_create_open(vfs_inode_t *dir, const char *name, mode_t mode, vfs
 	return ext2_create_held(dir, name, mode, out);   /* no vnode (no memory): the VFS looks it up */
 }
 
-/* create_open's hold goes: the last one on a removed file frees it, as a close */
+/* O_TMPFILE: a file with no name, held as create_open's is. It is on the orphan
+ * list from the start (a crash frees it at the next mount, by this driver,
+ * Linux or e2fsck); its last close frees it unless linkat named it. This copy
+ * is the file's only one until then, so evict takes it, out of every walk. */
+static int ext2_tmpfile(vfs_inode_t *dir, mode_t mode, vfs_inode_t **out)
+{
+	ext2_inode_priv_t *dpriv = dir->priv;
+	ext2_fs_t *fs = dpriv->fs;
+	int r = 0;
+	mutex_lock(&fs->lock);
+	ext2_inode_priv_t *p = NULL;
+	if (dpriv->dead) r = -ENOENT;
+	else if (!(p = ino_new(fs, dpriv, (uint16_t)(S_IFREG | (mode & 0xFFF)), 0))) r = -ENOSPC;
+	if (!r) {
+		if (fs->geom.incompat & EXT4_INCOMPAT_EXTENTS) ext_tree_init(&p->raw);
+		if (!(*out = ext2_vfs_inode(fs, p))) r = -ENOMEM;
+		else { (*out)->cached = 1; p->opens++; }
+		ino_release(fs, p);   /* held: onto the orphan list; not held: freed */
+	}
+	mutex_unlock(&fs->lock);
+	return r;
+}
+
+static void ext2_evict(vfs_inode_t *vi)
+{
+	vi->cached = 0;
+	vfs_inode_free(vi);
+}
+
+/* create_open's or tmpfile's hold goes: the last one on a removed file frees it, as a close */
 static void ext2_create_release(vfs_inode_t *vi)
 {
 	ext2_inode_priv_t *priv = vi->priv;
@@ -4777,12 +4848,16 @@ static int ext2_link(vfs_inode_t *dir, const char *name, vfs_inode_t *target)
 	if (strlen(name) > 255) return -ENAMETOOLONG;
 	mutex_lock(&fs->lock);
 	/* a file whose last name is gone stays gone: a new name would put an orphan
-	 * back in the tree, and its next unlink would release it twice */
-	int r = dpriv->dead || p->dead || p->raw.i_links_count == 0 || p->orphan ? -2
+	 * back in the tree, and its next unlink would release it twice. An O_TMPFILE
+	 * file never had one: its first takes it off the orphan list. */
+	int gone = p->raw.i_links_count == 0 || p->orphan;
+	int r = dpriv->dead || p->dead || (gone && !(target->linkable && p->orphan)) ? -2
 	      : dir_find(fs, &dpriv->raw, name, NULL) ? -17
 	      : p->raw.i_links_count >= EXT2_LINK_MAX ? -31
 	      : dir_add_entry(fs, dpriv->ino, &dpriv->raw, p->ino, name, mode_ftype(target->mode));
 	if (r == 0) {
+		if (p->orphan) orphan_unlink(fs, p);
+		target->linkable = 0;
 		p->raw.i_links_count++;
 		target->nlink = p->raw.i_links_count;
 		ino_stamp(fs, &p->raw, target, 0);
@@ -5166,6 +5241,7 @@ static vfs_fops_t ext2_fops = {
 	.seek  = ext2_seek,
 	.bmap  = ext2_bmap,
 	.page_cached = ext2_page_cached,   /* 1-2 KB blocks too: mincore, RWF_NOWAIT */
+	.cache_advise = ext2_cache_advise,
 	.mkwrite = ext2_mkwrite,           /* shared mappings here are copies (filecopy) */
 	.fallocate = ext2_fallocate,
 	.punch_hole = ext2_punch_hole,
@@ -5190,6 +5266,7 @@ static vfs_fops_t ext2_fops_paged = {
 	.mmap_page = ext2_mmap_page,
 	.mmap_pages = ext2_mmap_pages,
 	.page_cached = ext2_page_cached,
+	.cache_advise = ext2_cache_advise,
 	.bmap  = ext2_bmap,
 	.extents = ext2_extents,
 	.fallocate = ext2_fallocate,
@@ -5440,6 +5517,7 @@ static vfs_iops_t ext2_iops = {
 	.create   = ext2_create,
 	.create_open    = ext2_create_open,
 	.create_release = ext2_create_release,
+	.tmpfile  = ext2_tmpfile,
 	.mkdir    = ext2_mkdir,
 	.mknod    = ext2_mknod,
 	.unlink   = ext2_unlink,
@@ -5454,6 +5532,7 @@ static vfs_iops_t ext2_iops = {
 	.may_delete   = ext2_may_delete,
 	.fileattr_set = ext2_fileattr_set,
 	.release  = ext2_release,
+	.evict    = ext2_evict,
 };
 
 /* ── writeback ───────────────────────────────────────────────── */
@@ -5623,7 +5702,7 @@ static void ext2_shut(ext2_fs_t *fs)
 }
 
 /* What a copy of a gone filesystem's inode can still do: nothing. */
-static vfs_iops_t ext2_gone_iops;
+static vfs_iops_t ext2_gone_iops = { .evict = ext2_evict };
 
 static void ext2_free(ext2_fs_t *fs)
 {

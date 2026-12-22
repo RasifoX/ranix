@@ -6,6 +6,7 @@
 #define PROC_H
 
 #include <uapi/types.h>
+#include <kernel/errno.h>
 #include <kernel/rlimit.h>
 #include <uapi/limits.h>
 #include <asm/context.h>
@@ -146,6 +147,13 @@ static inline void task_cpus_only(task_cpus_t *m, int cpu)
 	if (cpu >= 0 && cpu < CONFIG_MAX_CPUS) m->bits[cpu / 64] = 1ull << (cpu % 64);
 }
 
+/* what a task's reads and writes come to (/proc/PID/io, as Linux's): bytes and
+ * calls of read(2) and write(2) and their kin, then what reached a disk for it */
+typedef struct {
+	uint64_t rchar, wchar, syscr, syscw;
+	uint64_t read_bytes, write_bytes, cancelled;
+} task_io_t;
+
 typedef struct process {
 	/* ── scheduler / asm-visible ─────────────── */
 	uint64_t        pid;          /* offset 0  */
@@ -178,6 +186,9 @@ typedef struct process {
 	uint64_t        min_flt, maj_flt, nvcsw, nivcsw;
 	uint64_t        cmin_flt, cmaj_flt, cnvcsw, cnivcsw;
 	uint64_t        maxrss_kb, cmaxrss_kb;   /* peak resident set, kept across exec */
+	/* /proc/PID/io: this thread's, the ended threads' (kept by the leader), and
+	 * the reaped children's */
+	task_io_t       io, dead_io, cio;
 	uint64_t        dead_utime_ticks, dead_stime_ticks;   /* the group leader's: its ended threads' time */
 	int             nice;          /* -20..19, default 0 */
 	int             oom_score_adj; /* -1000 (never) .. 1000, /proc/PID/oom_score_adj; inherited */
@@ -599,10 +610,34 @@ int        task_dequeue_signal(process_t *p, uint64_t set, sigqueue_t *si, int *
 void       task_exit(void);
 /* getrusage counters of p (thread_only) or of its thread group (live threads,
  * and the leader's record of ended ones): minflt, majflt, nvcsw, nivcsw,
- * maxrss KB, utime ticks, stime ticks */
-void       proc_rusage_counts(process_t *p, int thread_only, uint64_t out[7]);
+ * maxrss KB, utime ticks, stime ticks; and the I/O. Either may be NULL. */
+void       proc_rusage_counts(process_t *p, int thread_only, uint64_t out[7], task_io_t *io);
 
 process_t *task_current(void);
+
+static inline void task_io_add(task_io_t *to, const task_io_t *of)
+{
+	to->rchar += of->rchar; to->wchar += of->wchar; to->syscr += of->syscr; to->syscw += of->syscw;
+	to->read_bytes += of->read_bytes; to->write_bytes += of->write_bytes; to->cancelled += of->cancelled;
+}
+/* r bytes moved by a read or write call (an error moves none) */
+static inline void task_io_moved(long r, int write)
+{
+	process_t *p = task_current();
+	if (p && r > 0) *(write ? &p->io.wchar : &p->io.rchar) += (uint64_t)r;
+}
+/* one read or write call that got as far as a file; its result passes through */
+static inline long task_io_called(long r, int write)
+{
+	process_t *p = task_current();
+	if (p && r != -EBADF) (*(write ? &p->io.syscw : &p->io.syscr))++;
+	return r;
+}
+/* bytes the task has dirtied that a disk will take: counted here, not when the
+ * flusher writes them (Linux task_io_account_write). Taken back while still
+ * dirty (truncate, unlink) they are cancelled, by whoever did that. */
+static inline void task_io_dirtied(uint64_t n)   { process_t *p = task_current(); if (p) p->io.write_bytes += n; }
+static inline void task_io_cancelled(uint64_t n) { process_t *p = task_current(); if (p) p->io.cancelled += n; }
 /* set p's affinity mask to *m (empty: every CPU), the old one into *old when
  * given; and copy it out. Both under sched_lock, so a mask is never seen half
  * written. */

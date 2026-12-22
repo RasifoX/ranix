@@ -568,7 +568,7 @@ static int fill_proc_stat(char *buf, size_t sz, int pid)
 	 * powered off. */
 	pb_u64(&b, p->kthread ? 0x00200000u : 0); pb_char(&b, ' ');
 	uint64_t c[7];
-	proc_rusage_counts(p, 0, c);
+	proc_rusage_counts(p, 0, c, NULL);
 	/* 10-13: minflt cminflt majflt cmajflt, the thread group's (as Linux) */
 	pb_u64(&b, c[0]);        pb_char(&b, ' ');
 	pb_u64(&b, p->cmin_flt); pb_char(&b, ' ');
@@ -603,6 +603,28 @@ static int fill_proc_stat(char *buf, size_t sz, int pid)
 	pb_u64(&b, vs.start_brk && proc_may_access(pid) ? vs.start_brk : 0);
 	pb_str(&b, " 0 0 0 0 0\n");                                  /* 48-52 */
 	proc_put(p);
+	return (int)(sz - b.rem);
+}
+
+/* /proc/PID/io, as Linux's do_io_accounting: a thread's own, or the process's
+ * with its ended threads and the children it has waited for */
+static int fill_proc_io(char *buf, size_t sz, int pid, int thread)
+{
+	process_t *p = find_proc(pid);
+	if (!p) return 0;
+	task_io_t io;
+	proc_rusage_counts(p, thread, NULL, &io);
+	if (!thread) task_io_add(&io, &p->cio);
+	proc_put(p);
+	const struct { const char *name; uint64_t v; } rows[] = {
+		{ "rchar: ", io.rchar }, { "wchar: ", io.wchar }, { "syscr: ", io.syscr }, { "syscw: ", io.syscw },
+		{ "read_bytes: ", io.read_bytes }, { "write_bytes: ", io.write_bytes },
+		{ "cancelled_write_bytes: ", io.cancelled },
+	};
+	pb_t b = {buf, sz};
+	for (size_t i = 0; i < sizeof rows / sizeof rows[0]; i++) {
+		pb_str(&b, rows[i].name); pb_u64(&b, rows[i].v); pb_char(&b, '\n');
+	}
 	return (int)(sz - b.rem);
 }
 
@@ -1160,6 +1182,8 @@ static int fill_proc_limits(char *buf, size_t sz, int pid);
 #define PROC_F_SYS_KINT_FIRST    175   /* 175..177: kernel.ctrl-alt-del, kernel.sysrq, kernel.cad_pid */
 static int kint_sysctl_get(int i);
 static int kint_sysctl_set(int i, int v);
+#define PROC_F_P_IO              178   /* /proc/PID/io: the whole process's */
+#define PROC_F_T_IO              179   /* /proc/PID/task/TID/io: the thread's */
 #define PROC_F_SYS_TAINTED        95
 #define PROC_F_SYS_RANIX_SPLASH   100
 #define PROC_F_PRESSURE           101  /* 101..103: /proc/pressure/{cpu,memory,io} */
@@ -1313,6 +1337,7 @@ static const struct {
 	{ "maps",    PROC_F_P_MAPS    },
 	{ "smaps",   PROC_F_P_SMAPS   },
 	{ "smaps_rollup", PROC_F_P_SMAPS_ROLLUP },
+	{ "io",      PROC_F_P_IO      },       /* a thread's dir: PROC_F_T_IO */
 	{ "comm",    PROC_F_P_COMM    },
 	{ "statm",   PROC_F_P_STATM   },
 	{ "syscall", PROC_F_P_SYSCALL },
@@ -1597,6 +1622,8 @@ static int procfs_fill(procfs_inode_priv_t *pr, char *tmp, size_t sz)
 	case PROC_F_P_MAPS:   n = fill_proc_maps(tmp,    sz, pr->pid); break;
 	case PROC_F_P_SMAPS:  n = fill_proc_smaps(tmp,   sz, pr->pid, 0); break;
 	case PROC_F_P_SMAPS_ROLLUP: n = fill_proc_smaps(tmp, sz, pr->pid, 1); break;
+	case PROC_F_P_IO:
+	case PROC_F_T_IO:     n = fill_proc_io(tmp, sz, pr->pid, pr->type == PROC_F_T_IO); break;
 	case PROC_F_P_COREFILTER: n = fill_proc_corefilter(tmp, sz, pr->pid); break;
 	case PROC_F_P_LIMITS:     n = fill_proc_limits(tmp, sz, pr->pid); break;
 	case PROC_F_P_COMM:   n = fill_proc_comm(tmp,    sz, pr->pid); break;
@@ -1663,6 +1690,7 @@ static ssize_t procfs_file_read(vfs_file_t *f, void *buf, size_t len)
 	}
 	/* what a task is doing in the kernel: only to who may trace it (Linux lock_trace) */
 	if (pr->type == PROC_F_P_SYSCALL && !procfs_fds_visible(pr->pid)) return -EPERM;
+	if ((pr->type == PROC_F_P_IO || pr->type == PROC_F_T_IO) && !procfs_fds_visible(pr->pid)) return -EACCES;
 	/* kernel addresses: CAP_SYS_ADMIN too, as Linux proc_pid_stack */
 	if (pr->type == PROC_F_P_STACK &&
 	    (!procfs_fds_visible(pr->pid) || !capable_task(task_current(), CAP_SYS_ADMIN))) return -EACCES;
@@ -3805,7 +3833,7 @@ static vfs_inode_t *procfs_piddir_lookup(vfs_inode_t *dir, const char *name)
 	if (!pp) return NULL;
 	vfs_inode_t *in = procfs_piddir_entry(pp->pid, name, pp->thread);
 	if (!in || strcmp(name, "asess") == 0) return in;
-	if (strcmp(name, "syscall") == 0 || strcmp(name, "auxv") == 0 || strcmp(name, "stack") == 0)
+	if (strcmp(name, "syscall") == 0 || strcmp(name, "io") == 0 || strcmp(name, "auxv") == 0 || strcmp(name, "stack") == 0)
 		in->mode = S_IFREG | 0400;
 	procfs_owner(in, pp->pid);
 	/* a task's own fds stay open to it, dumpable or not (Linux
@@ -3863,7 +3891,7 @@ static vfs_inode_t *procfs_piddir_entry(int pid, const char *name, int thread)
 	}
 	for (int i = 0; i < PID_FILES_N; i++) {
 		if (strcmp(pid_files[i].name, name) == 0)
-			return procfs_inode_file(pid, pid_files[i].type);
+			return procfs_inode_file(pid, thread && pid_files[i].type == PROC_F_P_IO ? PROC_F_T_IO : pid_files[i].type);
 	}
 	return NULL;
 }

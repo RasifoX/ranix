@@ -38,6 +38,7 @@
 #include <kernel/sync.h>
 #include <kernel/time.h>
 #include <kernel/errno.h>
+#include <kernel/proc.h>
 
 #define EX_EOC       0xFFFFFFFFu
 #define RUN_MAX      (64 * 1024)          /* bytes moved to or from the device in one go */
@@ -149,6 +150,7 @@ static int wr_sec(exfat_fs_t *fs, uint64_t lba, const uint8_t *buf)
 {
 	if (fs->ro) return -EROFS;
 	int r = block_write(fs->bdev, lba, buf, 1);
+	if (!r) task_io_dirtied(512);
 	return r == 0 ? 0 : r < 0 ? r : -EIO;
 }
 

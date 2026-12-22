@@ -21,13 +21,13 @@ static long iov_at_upto(int fd, const iovec_t *iov, int cnt, off_t pos, int writ
 		if (copy_from_user(&v, &iov[i], sizeof(v)) != 0) return total ? total : -14;
 		if (!v.iov_base || v.iov_len == 0) continue;
 		if (v.iov_len > limit - (size_t)total) v.iov_len = limit - (size_t)total;
-		long r = write ? sys_pwrite64(fd, v.iov_base, v.iov_len, pos + total)
-		               : sys_pread64(fd, v.iov_base, v.iov_len, pos + total);
-		if (r < 0) return total ? total : r;
+		long r = write ? pwrite_piece(fd, v.iov_base, v.iov_len, pos + total)
+		               : pread_piece(fd, v.iov_base, v.iov_len, pos + total);
+		if (r < 0) return task_io_called(total ? total : r, write);
 		total += r;
 		if ((size_t)r < v.iov_len) break;
 	}
-	return total;
+	return task_io_called(total, write);
 }
 
 static long iov_at(int fd, const iovec_t *iov, int cnt, off_t pos, int write)
@@ -258,20 +258,20 @@ static vfs_file_t *fd_file_get(int fd)
 	return f;
 }
 
-/* Ranix reads ahead on its own; the call only says whether it could, as
- * Linux's ksys_readahead: EBADF for no file or one not open for reading,
- * EINVAL for anything but a regular file or a block device (a directory, a
- * pipe, a socket, an event fd...), which Ranix all said yes to (LTP
- * readahead01). */
+/* The range is in the file's cache when the call returns, as far as there is
+ * room (the call only checked its arguments before, and mincore showed nothing
+ * read: LTP readahead02). As Linux's ksys_readahead, EBADF for no file or one
+ * not open for reading, EINVAL for anything but a regular file or a block
+ * device (LTP readahead01). */
 static long sys_readahead(int fd, off_t off, size_t count)
 {
-	(void)off; (void)count;
-	vfs_file_t *f = fd_file(fd);
+	vfs_file_t *f = fd_file_get(fd);   /* held: the read may wait */
 	if (!f) return -EBADF;
-	if ((f->flags & 3) == O_WRONLY) return -EBADF;
 	mode_t m = f->inode->mode;
-	if (!S_ISREG(m) && !S_ISBLK(m)) return -EINVAL;
-	return 0;
+	long r = (f->flags & 3) == O_WRONLY ? -EBADF : !S_ISREG(m) && !S_ISBLK(m) ? -EINVAL : 0;
+	if (!r && off >= 0 && count) file_cache_advise(f, (uint64_t)off, (uint64_t)off + count, 0);
+	fput(f);
+	return r;
 }
 
 /* syncfs(2), unlike sync(2), reports a writeback error, as fsync does: a caller

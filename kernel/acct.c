@@ -90,7 +90,7 @@ static void acct_fill(process_t *p, acct_v3_t *a)
 	process_t *lead = p->pid == p->tgid ? p : proc_get(p->tgid);
 	process_t *g = lead ? lead : p;
 	uint64_t c[7];
-	proc_rusage_counts(p, 0, c);
+	proc_rusage_counts(p, 0, c, NULL);
 	a->ac_flag = (g->execed ? 0 : AFORK) |
 	             (p->killed_by_sig ? AXSIG | ((p->exit_code & 0x80) ? ACORE : 0) : 0);
 #if defined(__MIPSEB__) || defined(__AARCH64EB__)

@@ -4938,8 +4938,8 @@ again:;
 			if (lr) return lr;
 			ll_notrunc = ll_check(d, LANDLOCK_ACCESS_FS_TRUNCATE) != 0;
 		}
-		int tr = open_tmpfile(d, uid, gid, umask, mode, &flags, &inode);
-		if (tr) return tr;
+		{ int tr = open_tmpfile(d, uid, gid, umask, mode, &flags, &held); if (tr) return tr; }
+		inode = held;   /* until open has it, where the filesystem counts opens (create_release) */
 		goto make_file;
 	}
 
@@ -5456,6 +5456,7 @@ ssize_t vfs_read(int fd, void *buf, size_t len)
 		r = (f->inode->fops && f->inode->fops->read)
 		  ? f->inode->fops->read(f, buf, len) : -22; /* EINVAL */
 	if (r > 0) notify_file(f, IN_ACCESS);
+	task_io_moved(r, 0);
 	if (r >= 0 && len) vfs_file_accessed(f);   /* also a read at the end, as filemap_read (LTP mount03) */
 	fput(f);
 	return r;
@@ -5536,6 +5537,7 @@ ssize_t vfs_file_write(vfs_file_t *f, const void *buf, size_t len, off_t *pos)
 		if (r > 0 && S_ISREG(m) && (uint64_t)f->inode->size > was) filecopy_isize_extended(f->inode, was);
 	}
 	if (r > 0) notify_file(f, IN_MODIFY);
+	task_io_moved(r, 1);
 	if (pos) *pos = c.pos;
 	return r;
 }
@@ -5601,6 +5603,7 @@ static ssize_t vfs_pio(int fd, void *buf, size_t len, off_t off, int write)
 		if (r > 0 && write && S_ISREG(f->inode->mode) && (uint64_t)f->inode->size > was) filecopy_isize_extended(f->inode, was);
 	}
 	if (r > 0) notify_file(f, write ? IN_MODIFY : IN_ACCESS);
+	task_io_moved(r, write);
 	if (r >= 0 && len && !write) vfs_file_accessed(f);
 	fput(f);
 	return r;

@@ -117,6 +117,7 @@ void *cgroup_cache_over(void *cg, long *pages) { (void)cg; (void)pages; return N
 int cgroup_is_in_subtree(void *cg, void *ancestor) { return cg == ancestor; }
 pid_t proc_create(const char *name, void (*fn)(void)) { (void)name; (void)fn; return 1; }
 process_t *task_current(void) { return NULL; }
+int task_has_actionable_signal(void) { return 0; }
 uid_t task_fsuid(const struct process *p) { (void)p; return 0; }
 void ranix_walltime(int64_t *sec, int64_t *nsec) { host_now(sec, nsec); }
 
@@ -133,6 +134,14 @@ int fop_kbuf(void) { return BUF_KERNEL; }
 vfs_fops_t *devfs_fops_for_rdev(dev_t rdev, void **priv_out) { (void)rdev; *priv_out = NULL; return NULL; }
 void fifo_init_inode(vfs_inode_t *in) { (void)in; }
 void fifo_free_inode(vfs_inode_t *in) { in->priv = NULL; }
+/* a VFS copy goes as the kernel's does; its priv is the driver's (priv_static) */
+void vfs_inode_free(vfs_inode_t *in)
+{
+	if (!in || in->cached || in->static_inode) return;
+	if (in->iops && in->iops->release) in->iops->release(in);
+	if (in->priv && !in->priv_static) kfree(in->priv);
+	kfree(in);
+}
 void vfs_defer(vfs_deferred_t *d) { d->fn(d); }   /* no walk can be in flight here */
 void vfs_register_fs(const char *name, int (*mount)(vfs_mount_t *, void *)) { (void)name; (void)mount; }
 void vm_unmap_file_beyond(struct vfs_inode *in, uint64_t len) { (void)in; (void)len; }
