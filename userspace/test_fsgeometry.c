@@ -35,6 +35,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "mntdev.h"
 
 static int fails;
 #define FAIL(...) do { printf("FAIL " __VA_ARGS__); printf("\n"); fflush(stdout); fails++; } while (0)
@@ -336,9 +337,9 @@ static int e4_mounts(const char *what, const uint8_t *im, size_t n)
 
 static void case_ext4(void)
 {
-	const char *dk = access("/dev/sda", 0) == 0 ? "/dev/sda" : "/dev/sata0";
+	char dk[64];
 	struct stat ms, rs;
-	if (stat("/mnt", &ms) || stat("/", &rs) || ms.st_dev == rs.st_dev) { puts("SKIP ext4: no ext4 disk at /mnt"); return; }
+	if (stat("/mnt", &ms) || stat("/", &rs) || ms.st_dev == rs.st_dev || mnt_dev("/mnt", dk, sizeof dk)) { puts("SKIP ext4: no ext4 disk at /mnt"); return; }
 	sync();
 	int f = open(dk, O_RDONLY);
 	off_t n = f >= 0 ? lseek(f, 0, SEEK_END) : -1;

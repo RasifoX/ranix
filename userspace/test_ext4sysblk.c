@@ -9,8 +9,10 @@
  * two files are written, the disk is unmounted, one file's extent is pointed
  * at the inode table and the other is turned into an indirect-mapped file
  * whose first block is the block bitmap (inode checksums recomputed), and the
- * disk is mounted again. Usage: test_ext4sysblk (needs the ext4 disk at /mnt,
- * as mini.sh DISK= gives; SKIP without it). Root. */
+ * disk is mounted again. Linux looks at the map when it loads the inode, so
+ * there the open already says EUCLEAN. Usage: test_ext4sysblk (needs an ext4
+ * disk or partition at /mnt; SKIP without it, and /mnt is mounted again
+ * whatever happens). Root. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -23,6 +25,7 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
+#include "mntdev.h"
 
 static int fails;
 #define FAIL(...) do { printf("FAIL " __VA_ARGS__); printf("\n"); fails++; } while (0)
@@ -42,8 +45,8 @@ static uint16_t g16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; 
 static void p32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
 static void p16(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); }
 
-static const char *dev;
-static int fd;
+static char dev[64];
+static int fd = -1;
 static uint8_t sb[1024];
 static uint32_t bs, ipg, isz, fdb, dsz, csum, seed;
 
@@ -91,32 +94,13 @@ static int mk(const char *path, char fill)
 	return (int)st.st_ino;
 }
 
-int main(void)
+/* with /mnt unmounted: point the two files' maps into the metadata; 0, 1 for a
+ * file that is not mapped as expected, -1 after a FAIL line */
+static int spoil(uint32_t ia, uint32_t ib, uint64_t *itabp, uint64_t *bbmpp, uint8_t *before)
 {
-	dev = access("/dev/sda", 0) == 0 ? "/dev/sda" : "/dev/sata0";
-	struct stat ms, rs;
-	if (stat("/mnt", &ms) || stat("/", &rs) || ms.st_dev == rs.st_dev) { puts("SKIP no ext4 disk at /mnt\nOK"); return 0; }
-	struct statvfs sv;
-	if (!statvfs("/mnt", &sv) && (sv.f_flag & ST_RDONLY)) {
-		/* Ranix keeps an unknown disk read-only until it is named: this is
-		 * the test's own disk, named by its first identity line */
-		char idp[64], id[128] = {0};
-		snprintf(idp, sizeof idp, "/sys/block/%s/id", dev + 5);
-		int f = open(idp, O_RDONLY), d = open(dev, O_RDONLY);
-		if (f >= 0 && read(f, id, sizeof id - 1) > 0) id[strcspn(id, "\n")] = 0;
-		if (f >= 0) close(f);
-		if (d < 0 || !id[0] || ioctl(d, 0x12F0 /* BLKRANIXALLOW */, id) || umount("/mnt") || mount(dev, "/mnt", "ext4", 0, NULL)) {
-			printf("SKIP /mnt stays read-only\nOK\n");
-			return 0;
-		}
-		close(d);
-	}
-	int ia = mk("/mnt/sysblk-a", 'a'), ib = mk("/mnt/sysblk-b", 'b');
-	if (ia < 0 || ib < 0) return 1;
-	sync();
-	if (umount("/mnt")) { FAIL("umount: %s", strerror(errno)); return 1; }
 	fd = open(dev, O_RDWR);
-	if (fd < 0 || rd(1024, sb, sizeof sb)) { FAIL("open %s", dev); return 1; }
+	if (fd < 0 || rd(1024, sb, sizeof sb)) { FAIL("open %s", dev); return -1; }
+	if (g16(sb + 0x38) != 0xEF53) { FAIL("%s: no ext4 superblock", dev); return -1; }
 	bs = 1024u << g32(sb + 0x18); ipg = g32(sb + 0x28); fdb = g32(sb + 0x14);
 	isz = g32(sb + 0x4C) ? g16(sb + 0x58) : 128;
 	uint32_t incompat = g32(sb + 0x60), ro = g32(sb + 0x64);
@@ -128,43 +112,69 @@ int main(void)
 	/* the last block of group 0's inode table: no inode of ours is there, so
 	 * nothing but a write through the bad map changes it */
 	uint64_t itab = gd(0, 8, 0x28) + ((uint64_t)ipg * isz + bs - 1) / bs - 1, bbmp = gd(0, 0, 0x20);
-	uint8_t in[1024], meta[4096], before[4096];
-	uint64_t oa = inode_off((uint32_t)ia);
-	if (rd(oa, in, isz)) { FAIL("read inode a"); return 1; }
-	if (!(g32(in + 0x20) & 0x80000) || g16(in + 0x28) != 0xF30A || g16(in + 0x2E) != 0) { puts("SKIP not a depth-0 extent file\nOK"); return 0; }
+	uint8_t in[1024];
+	uint64_t oa = inode_off(ia);
+	if (bs > 4096 || isz > sizeof in) return 1;
+	if (rd(oa, in, isz)) { FAIL("read inode a"); return -1; }
+	if (!(g32(in + 0x20) & 0x80000) || g16(in + 0x28) != 0xF30A || g16(in + 0x2E) != 0) return 1;
 	uint8_t *x = in + 0x28 + 12;              /* the first extent */
 	p32(x + 0, 0); p16(x + 4, 2); p16(x + 6, (uint16_t)(itab >> 32)); p32(x + 8, (uint32_t)itab);
-	inode_csum((uint32_t)ia, in);
-	if (wr(oa, in, isz)) { FAIL("write inode a"); return 1; }
+	inode_csum(ia, in);
+	if (wr(oa, in, isz)) { FAIL("write inode a"); return -1; }
 
 	/* b: an indirect map whose first block is group 0's block bitmap */
-	uint64_t ob = inode_off((uint32_t)ib);
-	if (rd(ob, in, isz)) { FAIL("read inode b"); return 1; }
+	uint64_t ob = inode_off(ib);
+	if (rd(ob, in, isz)) { FAIL("read inode b"); return -1; }
 	p32(in + 0x20, g32(in + 0x20) & ~0x80000u);
 	memset(in + 0x28, 0, 60);
 	p32(in + 0x28, (uint32_t)bbmp);
 	p32(in + 0x04, 4096);                    /* one block */
-	inode_csum((uint32_t)ib, in);
-	if (wr(ob, in, isz)) { FAIL("write inode b"); return 1; }
-	if (rd(itab * bs, before, sizeof before)) { FAIL("read itab"); return 1; }
-	fsync(fd);
-	close(fd);
+	inode_csum(ib, in);
+	if (wr(ob, in, isz)) { FAIL("write inode b"); return -1; }
+	if (rd(itab * bs, before, bs)) { FAIL("read itab"); return -1; }
+	*itabp = itab;
+	*bbmpp = bbmp;
+	return 0;
+}
 
+int main(void)
+{
+	struct stat ms, rs;
+	if (stat("/mnt", &ms) || stat("/", &rs) || ms.st_dev == rs.st_dev || mnt_dev("/mnt", dev, sizeof dev)) { puts("SKIP no ext4 disk at /mnt\nOK"); return 0; }
+	if (mnt_make_rw("/mnt", dev)) { puts("SKIP /mnt stays read-only\nOK"); return 0; }
+	int ia = mk("/mnt/sysblk-a", 'a'), ib = mk("/mnt/sysblk-b", 'b');
+	if (ia < 0 || ib < 0) return 1;
+	sync();
+	if (umount("/mnt")) { FAIL("umount: %s", strerror(errno)); return 1; }
+	uint8_t meta[4096], before[4096];
+	uint64_t itab = 0, bbmp = 0;
+	int r = spoil((uint32_t)ia, (uint32_t)ib, &itab, &bbmp, before);
+	if (fd >= 0) { fsync(fd); close(fd); }
 	if (mount(dev, "/mnt", "ext4", 0, NULL)) { FAIL("mount: %s", strerror(errno)); return 1; }
+	if (r) {
+		unlink("/mnt/sysblk-a");
+		unlink("/mnt/sysblk-b");
+		if (r < 0) return 1;
+		puts("SKIP not a depth-0 extent file\nOK");
+		return 0;
+	}
 	char got[4096];
 	const char *names[2] = { "/mnt/sysblk-a", "/mnt/sysblk-b" };
 	uint64_t where[2] = { itab, bbmp };
 	for (int k = 0; k < 2; k++) {
 		int f = open(names[k], O_RDONLY);
-		if (f < 0) { FAIL("open %s: %s", names[k], strerror(errno)); continue; }
+		if (f < 0) {
+			if (errno != EUCLEAN) FAIL("open %s: %s", names[k], strerror(errno));
+			continue;
+		}
 		ssize_t n = read(f, got, sizeof got);
 		int e = errno;
 		close(f);
 		if (n >= 0) {
 			/* compare with the metadata block it names, read from the device */
 			int dfd = open(dev, O_RDONLY);
-			int same = dfd >= 0 && pread(dfd, meta, sizeof meta, (off_t)(where[k] * bs)) == (ssize_t)sizeof meta &&
-			           n > 0 && !memcmp(meta, got, (size_t)n);
+			int same = dfd >= 0 && pread(dfd, meta, bs, (off_t)(where[k] * bs)) == (ssize_t)bs &&
+			           n > 0 && !memcmp(meta, got, (size_t)n < bs ? (size_t)n : bs);
 			if (dfd >= 0) close(dfd);
 			FAIL("%s read %zd bytes%s, want EUCLEAN", names[k], n, same ? " of filesystem metadata" : "");
 		} else if (e != EUCLEAN) {
@@ -179,8 +189,8 @@ int main(void)
 	sync();
 	if (umount("/mnt")) FAIL("umount 2: %s", strerror(errno));
 	fd = open(dev, O_RDONLY);
-	if (fd < 0 || rd(itab * bs, meta, sizeof meta)) FAIL("read itab 2");
-	else if (memcmp(meta, before, sizeof meta)) FAIL("the inode table block changed through a file's map");
+	if (fd < 0 || rd(itab * bs, meta, bs)) FAIL("read itab 2");
+	else if (memcmp(meta, before, bs)) FAIL("the inode table block changed through a file's map");
 	if (fd >= 0) close(fd);
 	if (mount(dev, "/mnt", "ext4", 0, NULL)) FAIL("mount 2: %s", strerror(errno));
 	unlink(names[0]);

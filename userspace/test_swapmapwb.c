@@ -26,6 +26,7 @@
 #include <sys/stat.h>
 #include <sys/swap.h>
 #include <unistd.h>
+#include "mntdev.h"
 
 #define PG 4096
 #define PAGES 256
@@ -33,29 +34,14 @@
 static sigjmp_buf jb;
 static void on_bus(int s) { (void)s; siglongjmp(jb, 1); }
 
-/* the suite disk is mounted read-only until the kernel is told it is the
- * test's (as test_ovlstatleak) */
-static void disk_rw(const char *dir)
-{
-	struct statvfs sv;
-	if (statvfs(dir, &sv) || !(sv.f_flag & ST_RDONLY)) return;
-	const char *dev = access("/dev/sda", 0) == 0 ? "/dev/sda" : "/dev/sata0";
-	char idp[64], id[128] = {0};
-	snprintf(idp, sizeof idp, "/sys/block/%s/id", dev + 5);
-	int f = open(idp, O_RDONLY), d = open(dev, O_RDONLY);
-	if (f >= 0 && read(f, id, sizeof id - 1) > 0) id[strcspn(id, "\n")] = 0;
-	if (f >= 0) close(f);
-	if (d >= 0 && id[0] && !ioctl(d, 0x12F0 /* BLKRANIXALLOW */, id)) { umount(dir); mount(dev, dir, "ext4", 0, NULL); }
-	if (d >= 0) close(d);
-}
-
 int main(int argc, char **argv)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	const char *dir = argc > 1 && argv[1][0] == '/' && strcmp(argv[1], "/tmp") ? argv[1] : "/mnt";
 	struct stat ms, rs;
 	if (stat(dir, &ms) || stat("/", &rs) || ms.st_dev == rs.st_dev) { puts("SKIP no disk filesystem\nOK"); return 0; }
-	disk_rw(dir);
+	char dev[64];
+	if (!mnt_dev(dir, dev, sizeof dev)) mnt_make_rw(dir, dev);
 	char p[300];
 	snprintf(p, sizeof p, "%s/swapmapwb.%d", dir, getpid());
 	int fd = open(p, O_CREAT | O_TRUNC | O_RDWR, 0600);

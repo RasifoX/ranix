@@ -22,6 +22,7 @@
 #include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "mntdev.h"
 
 #define N 120
 
@@ -47,28 +48,14 @@ static int lsall(void)
 	return n;
 }
 
-static int disk_rw(const char *dev)
-{
-	struct statvfs sv;
-	if (statvfs("/mnt", &sv) || !(sv.f_flag & ST_RDONLY)) return 0;
-	char idp[64], id[128] = {0};
-	snprintf(idp, sizeof idp, "/sys/block/%s/id", dev + 5);
-	int f = open(idp, O_RDONLY), d = open(dev, O_RDONLY);
-	if (f >= 0 && read(f, id, sizeof id - 1) > 0) id[strcspn(id, "\n")] = 0;
-	if (f >= 0) close(f);
-	int r = d < 0 || !id[0] || ioctl(d, 0x12F0 /* BLKRANIXALLOW */, id) || umount("/mnt") || mount(dev, "/mnt", "ext4", 0, NULL);
-	if (d >= 0) close(d);
-	return r ? -1 : 0;
-}
-
 int main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
-	const char *dev = access("/dev/sda", 0) == 0 ? "/dev/sda" : "/dev/sata0";
+	char dev[64];
 	struct stat ms, rs;
-	if (stat("/mnt", &ms) || stat("/", &rs) || ms.st_dev == rs.st_dev) { puts("SKIP no ext4 disk at /mnt\nOK"); return 0; }
+	if (stat("/mnt", &ms) || stat("/", &rs) || ms.st_dev == rs.st_dev || mnt_dev("/mnt", dev, sizeof dev)) { puts("SKIP no ext4 disk at /mnt\nOK"); return 0; }
 	if (live() < 0) { puts("SKIP no kmalloc_live\nOK"); return 0; }
-	if (disk_rw(dev)) { puts("SKIP /mnt stays read-only\nOK"); return 0; }
+	if (mnt_make_rw("/mnt", dev)) { puts("SKIP /mnt stays read-only\nOK"); return 0; }
 	mkdir("/mnt/ovl-l", 0755);
 	char p[64];
 	for (int i = 1; i <= N; i++) {
