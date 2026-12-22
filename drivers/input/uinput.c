@@ -29,6 +29,7 @@
 #include <kernel/board.h>
 #include <kernel/time.h>
 #include <kernel/hal.h>
+#include <kernel/poll.h>
 
 #define UI_VERSION   5
 #define UI_RING      16                 /* events to the program, as Linux's UINPUT_BUFFER_SIZE */
@@ -179,8 +180,7 @@ static void ui_event(void *ctx, uint16_t type, uint16_t code, int32_t value)
 	u->head = (u->head + 1) % UI_RING;
 	if (u->head == u->tail) u->tail = (u->tail + 1) % UI_RING;
 	spin_unlock_irq(&u->qlock, f);
-	wake_up(&u->wq);
-	poll_notify();
+	poll_src_wake(&u->wq, POLLIN_SET);
 }
 
 /* Linux's joydev_match: sticks and pads, not what is a touchpad, a tablet or a
@@ -239,8 +239,7 @@ static void ui_destroy(uinput_t *u)
 	input_dev_gone(u->dev);            /* no event comes from it after this */
 	u->dev = NULL;
 	u->ready = 0;
-	wake_up(&u->wq);
-	poll_notify();
+	poll_src_gone(&u->wq);
 }
 
 /* ---- setup ---- */
@@ -459,11 +458,13 @@ static ssize_t ui_read(vfs_file_t *f, void *buf, size_t len)
 static int ui_poll(vfs_file_t *f)
 {
 	uinput_t *u = f->priv;
-	return (u->head != u->tail ? 0x0001 : 0) | 0x0004;   /* POLLIN, POLLOUT */
+	return (u->head != u->tail ? POLLIN_SET : 0) | POLLOUT_SET;
 }
+static struct poll_src *ui_poll_src(vfs_file_t *f) { return &((uinput_t *)f->priv)->wq; }
 
 static vfs_fops_t ui_fops = {
-	.open = ui_open, .close = ui_close, .read = ui_read, .write = ui_write, .poll = ui_poll, .ioctl = ui_ioctl,
+	.open = ui_open, .close = ui_close, .read = ui_read, .write = ui_write, .ioctl = ui_ioctl,
+	.poll = ui_poll, .poll_src = ui_poll_src,
 };
 
 void uinput_init(void)

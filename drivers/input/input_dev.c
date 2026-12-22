@@ -32,6 +32,7 @@
 #include <kernel/board.h>
 #include <kernel/uevent.h>
 #include <kernel/sleep.h>
+#include <kernel/poll.h>
 
 #define IDEV_MAX  INPUT_DEV_MAX
 #define CL_RING   256
@@ -310,10 +311,7 @@ void input_dev_sync(input_dev_t *d)
 	}
 	d->nframe = 0;
 	spin_unlock_irq(&d->lock, f);
-	if (some) {
-		wake_up(&d->wq);
-		poll_notify();
-	}
+	if (some) poll_src_wake(&d->wq, POLLIN_SET);
 }
 
 void input_dev_gone(input_dev_t *d)
@@ -328,8 +326,7 @@ void input_dev_gone(input_dev_t *d)
 	f = spin_lock_irq(&g_idev_lock);
 	d->present = 0;
 	spin_unlock_irq(&g_idev_lock, f);
-	wake_up(&d->wq);
-	poll_notify();
+	poll_src_gone(&d->wq);
 }
 
 int input_dev_key_held(input_dev_t *d, unsigned code)

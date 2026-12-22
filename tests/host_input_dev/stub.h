@@ -32,18 +32,24 @@
 struct input_event { struct { int64_t tv_sec, tv_usec; } time; uint16_t type, code; int32_t value; };
 typedef struct vfs_inode { void *priv; } vfs_inode_t;
 typedef struct vfs_file { void *priv; int flags; } vfs_file_t;
+struct poll_src;
 typedef struct {
 	int     (*open)(vfs_inode_t *, vfs_file_t *, int);
 	ssize_t (*read)(vfs_file_t *, void *, size_t);
 	int     (*ioctl)(vfs_file_t *, uint32_t, uint64_t);
 	int     (*close)(vfs_file_t *);
 	int     (*poll)(vfs_file_t *);
+	struct poll_src *(*poll_src)(vfs_file_t *);
 	ssize_t (*write)(vfs_file_t *, const void *, size_t);
 	int     takes_async;
 } vfs_fops_t;
 typedef int spinlock_t;
 #define SPINLOCK_INIT 0
-typedef struct { int waiters; } wait_queue_t;
+typedef struct poll_src { int waiters; } wait_queue_t;
+#define POLLIN_SET  0x0041
+#define POLLOUT_SET 0x0104
+#define POLLERR     0x0008
+#define POLLHUP     0x0010
 
 extern uint64_t kernel_ticks;
 extern int stub_locks, stub_wakes, stub_sleeps, stub_hidden[16];
@@ -56,7 +62,8 @@ static inline uint64_t spin_lock_irq(spinlock_t *l) { (*l)++; stub_locks++; retu
 static inline void spin_unlock_irq(spinlock_t *l, uint64_t f) { (void)f; (*l)--; stub_locks--; }
 static inline void wait_queue_init(wait_queue_t *q) { q->waiters = 0; }
 static inline void wake_up(wait_queue_t *q) { (void)q; stub_wakes++; }
-static inline void poll_notify(void) {}
+static inline void poll_src_wake(wait_queue_t *q, uint32_t events) { (void)events; wake_up(q); }
+static inline void poll_src_gone(wait_queue_t *q) { wake_up(q); }
 static inline void sleep_on_locked(wait_queue_t *q, spinlock_t *l, uint64_t f) { (void)q; spin_unlock_irq(l, f); stub_sleeps++; }
 static inline int task_has_actionable_signal(void) { return stub_sleeps > 0; }   /* a sleep "is interrupted" */
 static inline long copy_to_user(void *d, const void *s, size_t n) { memcpy(d, s, n); return 0; }

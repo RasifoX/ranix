@@ -99,7 +99,7 @@ static void t_nodes_and_ioctls(struct input_dev *d)
 	CHECK("gabs x", o->ioctl(&f, IOR('E', 0x40, 24), (uint64_t)(uintptr_t)ai) == 0 && ai[1] == 0 && ai[2] == 255);
 	CHECK("gabs unset axis: zeros", o->ioctl(&f, IOR('E', 0x42, 24), (uint64_t)(uintptr_t)ai) == 0 && ai[2] == 0);
 	CHECK("pad has no grep", o->ioctl(&f, 0x80084503, (uint64_t)(uintptr_t)ai) == -ENOSYS);
-	CHECK("not readable yet", o->poll(&f) == 0x4);
+	CHECK("not readable yet", o->poll(&f) == 0x104);
 	f.flags = O_NONBLOCK;
 	struct input_event e[8];
 	CHECK("eagain", o->read(&f, e, sizeof e) == -EAGAIN);

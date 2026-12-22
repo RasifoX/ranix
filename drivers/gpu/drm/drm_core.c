@@ -26,6 +26,7 @@
 #include <kernel/sync.h>
 #include <kernel/pci.h>
 #include "drm_priv.h"
+#include <kernel/poll.h>
 
 mutex_t      drm_lock    = MUTEX_INIT;
 spinlock_t   drm_ev_lock = SPINLOCK_INIT;
@@ -192,8 +193,7 @@ void drm_event_deliver(drm_pending_t *p)
 	p->next = NULL;
 	if (fp->evq_tail) fp->evq_tail->next = p; else fp->evq = p;
 	fp->evq_tail = p;
-	wake_up(&fp->wq);
-	poll_notify();
+	poll_src_wake(&fp->wq, POLLIN_SET);
 }
 
 /* an event that will never be delivered: give its space back */
@@ -247,10 +247,12 @@ static ssize_t drm_read(vfs_file_t *f, void *buf, size_t len)
 static int drm_poll(vfs_file_t *f)
 {
 	drm_filep_t *fp = f->priv;
-	int r = 0x0004 | 0x0100;                     /* POLLOUT | POLLWRNORM */
-	if (fp && fp->evq) r |= 0x0001 | 0x0040;     /* POLLIN | POLLRDNORM */
-	return r;
+	return POLLOUT_SET | (fp && fp->evq ? POLLIN_SET : 0);
 }
+static struct poll_src *drm_poll_src(vfs_file_t *f) { return f->priv ? &((drm_filep_t *)f->priv)->wq : NULL; }
+
+/* a buffer or a fence that is always ready: nothing changes it */
+static struct poll_src *drm_poll_const(vfs_file_t *f) { (void)f; return NULL; }
 
 /* ── anonymous fds: dma-buf, syncobj, sync_file ─────────────────── */
 
@@ -349,7 +351,7 @@ static int dmabuf_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
 	return -ENOTTY_;
 }
 
-static int dmabuf_poll(vfs_file_t *f) { (void)f; return 0x0001 | 0x0004; }
+static int dmabuf_poll(vfs_file_t *f) { (void)f; return POLLIN | POLLOUT; }
 
 static vfs_fops_t dmabuf_fops = {
 	.mmap_page = dmabuf_mmap_page,
@@ -357,6 +359,7 @@ static vfs_fops_t dmabuf_fops = {
 	.close     = dmabuf_close,
 	.ioctl     = dmabuf_ioctl,
 	.poll      = dmabuf_poll,
+	.poll_src  = drm_poll_const,
 };
 
 /* ── the card / render fd ────────────────────────────────────── */
@@ -720,7 +723,7 @@ static int ioc_syncobj_destroy(drm_filep_t *fp, void *d)
 	return 0;
 }
 
-static int syncfile_poll(vfs_file_t *f) { (void)f; return 0x0001; }
+static int syncfile_poll(vfs_file_t *f) { (void)f; return POLLIN; }
 
 static int syncfile_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
 {
@@ -749,6 +752,7 @@ static int syncfile_close(vfs_file_t *f) { f->inode->priv = NULL; return 0; }
 
 static vfs_fops_t syncfile_fops = {
 	.poll  = syncfile_poll,
+	.poll_src = drm_poll_const,
 	.ioctl = syncfile_ioctl,
 	.close = syncfile_close,
 };
@@ -1059,6 +1063,7 @@ static vfs_fops_t drm_fops = {
 	.close     = drm_close,
 	.read      = drm_read,
 	.poll      = drm_poll,
+	.poll_src  = drm_poll_src,
 	.ioctl     = drm_ioctl,
 	.mmap_page = drm_mmap_page,
 };

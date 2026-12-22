@@ -37,6 +37,7 @@
 #include <kernel/claim.h>
 #include <kernel/errno.h>
 #include <kernel/capabilities.h>
+#include <kernel/poll.h>
 
 
 
@@ -112,7 +113,8 @@ static int sweep_locked(void)
 	return n;
 }
 
-static void changed(void) { poll_notify(); }
+static struct poll_src claim_src = WAIT_QUEUE_INIT;   /* told of every change to the table */
+static void changed(void) { poll_src_wake(&claim_src, POLLIN_SET); }
 
 static int conflicts(const struct claim *c, const char *res, uint32_t flags, const char *holder, uid_t uid)
 {
@@ -474,13 +476,14 @@ static ssize_t cdev_read(vfs_file_t *f, void *buf, size_t len)
 static int cdev_poll(vfs_file_t *f)
 {
 	struct cfile *cf = f->priv;
-	if (!cf || !cf->snap) return 1;
-	if ((size_t)f->pos < cf->snap_len) return 1;
-	return cf->snap_gen != cl_gen;
+	int news = !cf || !cf->snap || (size_t)f->pos < cf->snap_len || cf->snap_gen != cl_gen;
+	return news ? POLLIN_SET : 0;
 }
+static struct poll_src *cdev_poll_src(vfs_file_t *f) { (void)f; return &claim_src; }
 
 static vfs_fops_t claim_fops = {
-	.open = cdev_open, .close = cdev_close, .read = cdev_read, .poll = cdev_poll, .ioctl = cdev_ioctl,
+	.open = cdev_open, .close = cdev_close, .read = cdev_read, .ioctl = cdev_ioctl,
+	.poll = cdev_poll, .poll_src = cdev_poll_src,
 };
 
 /* Expiry and the delayed SIGKILL of STOP, once a second. */

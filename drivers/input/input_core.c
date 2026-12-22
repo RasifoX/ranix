@@ -13,6 +13,7 @@
 #include <kernel/mm/heap.h>
 #include <kernel/time.h>
 #include <kernel/tty/splash.h>
+#include <kernel/poll.h>
 
 int input_keymap = KEYMAP_US;
 static struct input_dev *pwr_dev, *lid_dev;     /* the power button's and the lid's eventN */
@@ -27,12 +28,14 @@ static struct input_event event_buf[EV_BUF_SIZE];
 static int ev_head = 0;
 static int ev_tail = 0;
 static spinlock_t ev_lock = SPINLOCK_INIT;
+static struct poll_src ev_src = WAIT_QUEUE_INIT;    /* event0's readers and pollers */
 
 #include <kernel/board.h>   /* TIMER_HZ: never redefine it locally */
 
 /* ---- input source: hw (a device) or injected (written by software) ---- */
 static volatile int input_source = INPUT_SRC_HW;
 static spinlock_t src_lock = SPINLOCK_INIT;
+static struct poll_src source_src = WAIT_QUEUE_INIT;   /* who polls /dev/input/source */
 static struct {
     uint32_t hw_keys, hw_ptr, inj_keys, inj_ptr, inj_marks;
     uint64_t hw_at, inj_at;           /* kernel_ticks of the last one, 0 = never */
@@ -57,7 +60,7 @@ void input_activity(int src, int pointer)
     st.last = src;
     st.gen++;
     spin_unlock_irq(&src_lock, f);
-    if (src != INPUT_SRC_INJECTED) poll_notify();      /* /dev/input/source readers */
+    if (src != INPUT_SRC_INJECTED) poll_src_wake(&source_src, POLLIN_SET);
 }
 
 static void ev_put(uint16_t type, uint16_t code, int32_t value)   /* ev_lock held */
@@ -98,7 +101,7 @@ void input_report_switch(uint16_t code, int32_t value)
         input_dev_report(lid_dev, EV_SW, code, value);
         input_dev_sync(lid_dev);
     }
-    poll_notify();
+    poll_src_wake(&ev_src, POLLIN_SET);
 }
 
 void input_sync(void)
@@ -106,6 +109,7 @@ void input_sync(void)
     uint64_t f = spin_lock_irq(&ev_lock);
     ev_put(EV_SYN, 0, 0);
     spin_unlock_irq(&ev_lock, f);
+    poll_src_wake(&ev_src, POLLIN_SET);
 }
 
 /* Map ASCII/escape sequences from serial input to evdev keycodes */
@@ -155,39 +159,42 @@ void input_inject_ascii(uint8_t c)
     }
 }
 
+/* up to max of the oldest events: how many */
+static int ev_take(struct input_event *evs, size_t max)
+{
+    size_t n = 0;
+    uint64_t f = spin_lock_irq(&ev_lock);
+    for (; ev_head != ev_tail && n < max; ev_tail = (ev_tail + 1) % EV_BUF_SIZE)
+        evs[n++] = event_buf[ev_tail];
+    spin_unlock_irq(&ev_lock, f);
+    return (int)n;
+}
+
 static ssize_t evdev_read(vfs_file_t *file, void *buf, size_t len)
 {
-    (void)file;
-    if (len < sizeof(struct input_event)) return -22;
-
-    while (ev_head == ev_tail) {
-        if (file->flags & O_NONBLOCK) return -11;
-        if (task_has_actionable_signal()) return -4;
-        task_sleep();
-    }
-
-    /* Drain into a kernel buffer under the IRQ-off lock, then copy_to_user once
-     * outside it — a faulting user store cannot run in the lock window. */
     struct input_event evs[8];
-    int n = 0;
-    uint64_t f = spin_lock_irq(&ev_lock);
-    while (ev_head != ev_tail && n < (int)(sizeof(evs) / sizeof(evs[0])) &&
-           (size_t)(n + 1) * sizeof(struct input_event) <= len) {
-        evs[n++] = event_buf[ev_tail];
-        ev_tail = (ev_tail + 1) % EV_BUF_SIZE;
-    }
-    spin_unlock_irq(&ev_lock, f);
+    size_t max = len / sizeof(evs[0]);
+    if (!max) return -22;
+    if (max > sizeof(evs) / sizeof(evs[0])) max = sizeof(evs) / sizeof(evs[0]);
 
-    if (n && fop_copy_to(buf, evs, (size_t)n * sizeof(struct input_event)))
-        return -14;
-    return n * (int)sizeof(struct input_event);
+    int n = 0;
+    if (file->flags & O_NONBLOCK) {
+        n = ev_take(evs, max);
+        if (!n) return -11;
+    } else {
+        long r = poll_src_wait(&ev_src, POLLIN, (n = ev_take(evs, max)) != 0, POLL_FOREVER);
+        if (r) return r;
+    }
+    if (fop_copy_to(buf, evs, (size_t)n * sizeof(evs[0]))) return -14;
+    return n * (int)sizeof(evs[0]);
 }
 
 static int evdev_poll(vfs_file_t *file)
 {
     (void)file;
-    return (ev_head != ev_tail) ? 1 : 0;
+    return ev_head != ev_tail ? POLLIN_SET : 0;
 }
+static struct poll_src *evdev_poll_src(vfs_file_t *file) { (void)file; return &ev_src; }
 
 /* event0 is no device: the keys of every keyboard, the power key and the lid,
  * merged, for the Ranix desk. It has no /sys entry, so udev and libinput leave it
@@ -245,6 +252,7 @@ static vfs_fops_t evdev_fops = {
     .takes_async = 1,
     .read  = evdev_read,
     .poll  = evdev_poll,
+    .poll_src = evdev_poll_src,
     .ioctl = evdev_ioctl,
 };
 
@@ -335,13 +343,14 @@ static ssize_t src_write(vfs_file_t *f, const void *buf, size_t len)
 static int src_poll(vfs_file_t *f)
 {
     struct srcfile *sf = f->priv;
-    if (!sf || sf->seen_gen == (uint64_t)-1) return 1;
-    if ((size_t)f->pos < sf->len) return 1;
-    return sf->seen_hw != st.hw_gen;
+    int news = !sf || sf->seen_gen == (uint64_t)-1 || (size_t)f->pos < sf->len || sf->seen_hw != st.hw_gen;
+    return news ? POLLIN_SET : 0;
 }
+static struct poll_src *src_poll_src(vfs_file_t *f) { (void)f; return &source_src; }
 
 static vfs_fops_t src_fops = {
-    .open = src_open, .close = src_close, .read = src_read, .write = src_write, .poll = src_poll,
+    .open = src_open, .close = src_close, .read = src_read, .write = src_write,
+    .poll = src_poll, .poll_src = src_poll_src,
 };
 
 /* ---- the power button and the lid: devices of their own, as Linux's ACPI

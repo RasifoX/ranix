@@ -29,6 +29,7 @@
 #include <kernel/lib/string.h>
 #include <kernel/time.h>
 #include <kernel/fb.h>
+#include <kernel/poll.h>
 
 #define PS2_DATA   0x60
 #define PS2_STATUS 0x64
@@ -362,6 +363,8 @@ static void syn_evdev(const uint8_t *p)
 static uint8_t *rawlog;
 static uint32_t raw_max, rawlog_n;
 
+static struct poll_src mice_src = WAIT_QUEUE_INIT;      /* readers and pollers of /dev/input/mice */
+
 static void aux_put(uint8_t a, uint8_t b, uint8_t c)    /* aux_lock held */
 {
     int used = (aux_head - aux_tail + AUX_BUF) % AUX_BUF;
@@ -370,6 +373,7 @@ static void aux_put(uint8_t a, uint8_t b, uint8_t c)    /* aux_lock held */
     aux_buf[aux_head] = b; aux_head = (aux_head + 1) % AUX_BUF;
     aux_buf[aux_head] = c; aux_head = (aux_head + 1) % AUX_BUF;
     aux_packets++;
+    poll_src_wake(&mice_src, POLLIN_SET);
     input_activity(input_get_source(), 1);
 }
 
@@ -440,7 +444,6 @@ static void syn_byte(uint8_t b)
     }
     spin_unlock_irq(&aux_lock, f);
     if (whole) syn_evdev(pk);
-    poll_notify();                      /* or a poller sees it at its 100 ms backstop */
 }
 
 uint32_t ps2_aux_bytes;
@@ -494,7 +497,6 @@ static void aux_byte(uint8_t b)
         int dy = pk[2] ? (int)((pk[0] << 3) & 0x100) - (int)pk[2] : 0;
         mouse_dev_report(ps2_aux_dev, dx, dy, 0, pk[0] & 7);
     }
-    poll_notify();
 }
 
 /* Bytes written into rawkbd/mice come back through the controller like a device's.
@@ -790,23 +792,30 @@ void ps2_kbd_init(void)
 }
 
 /* ---- /dev/input/mice ---- */
+/* up to want bytes of the oldest packets: how many */
+static size_t mice_take(uint8_t *to, size_t want)
+{
+    size_t n = 0;
+    uint64_t f = spin_lock_irq(&aux_lock);
+    for (; aux_head != aux_tail && n < want; aux_tail = (aux_tail + 1) % AUX_BUF)
+        to[n++] = aux_buf[aux_tail];
+    spin_unlock_irq(&aux_lock, f);
+    return n;
+}
+
 static ssize_t mice_read(vfs_file_t *file, void *buf, size_t len)
 {
-    if (len < 3) return -22;
-    while (aux_head == aux_tail) {
-        if (file->flags & O_NONBLOCK) return -11;
-        if (task_has_actionable_signal()) return -4;
-        task_sleep();
-    }
     uint8_t tmp[96];
     size_t n = 0, want = len - len % 3;
+    if (!want) return -22;
     if (want > sizeof tmp) want = sizeof tmp;
-    uint64_t f = spin_lock_irq(&aux_lock);
-    while (aux_head != aux_tail && n < want) {
-        tmp[n++] = aux_buf[aux_tail];
-        aux_tail = (aux_tail + 1) % AUX_BUF;
+    if (file->flags & O_NONBLOCK) {
+        n = mice_take(tmp, want);
+        if (!n) return -11;
+    } else {
+        long r = poll_src_wait(&mice_src, POLLIN, (n = mice_take(tmp, want)) != 0, POLL_FOREVER);
+        if (r) return r;
     }
-    spin_unlock_irq(&aux_lock, f);
     if (fop_copy_to(buf, tmp, n)) return -14;
     return (ssize_t)n;
 }
@@ -814,8 +823,9 @@ static ssize_t mice_read(vfs_file_t *file, void *buf, size_t len)
 static int mice_poll(vfs_file_t *file)
 {
     (void)file;
-    return aux_head != aux_tail;
+    return aux_head != aux_tail ? POLLIN_SET : 0;
 }
+static struct poll_src *mice_poll_src(vfs_file_t *file) { (void)file; return &mice_src; }
 
 /* Absolute mode: the written six-byte packets go straight to a finger state of
  * their own, marked injected. Sent through the controller they shared the IRQ12
@@ -843,7 +853,6 @@ static void inj_abs_bytes(const uint8_t *b, size_t n)
     }
     input_set_source(was);
     spin_unlock_irq(&aux_lock, f);
-    poll_notify();
 }
 
 /* Self-test path, root only: in relative mode each byte written goes to the
@@ -906,6 +915,7 @@ static vfs_fops_t mice_fops = {
     .read  = mice_read,
     .write = mice_write,
     .poll  = mice_poll,
+    .poll_src = mice_poll_src,
 };
 
 /* USB keyboards and mice speak through the same path as the PS/2 ones, so the console,
@@ -978,5 +988,4 @@ void input_usb_mouse(struct input_dev *d, int dx, int dy, int wheel, int buttons
     if (dx || dy || !wheel)
         syn_emit(dx, dy, 0, buttons & 7);
     spin_unlock_irq(&aux_lock, f);
-    poll_notify();
 }

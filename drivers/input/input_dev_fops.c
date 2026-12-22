@@ -122,9 +122,10 @@ static int idev_poll(vfs_file_t *f)
 {
 	ev_client_t *c = f->priv;
 	int in = c->head != c->tail;
-	if (!c->dev->present || c->revoked) return (in && !c->revoked ? 0x0001 : 0) | 0x0008 | 0x0010;   /* POLLERR | POLLHUP */
-	return (in ? 0x0001 : 0) | 0x0004;
+	if (!c->dev->present || c->revoked) return (in && !c->revoked ? POLLIN_SET : 0) | POLLERR | POLLHUP;
+	return (in ? POLLIN_SET : 0) | POLLOUT_SET;
 }
+static struct poll_src *idev_poll_src(vfs_file_t *f) { return &((ev_client_t *)f->priv)->dev->wq; }
 
 /* Copy n bytes of src to the caller, at most the size the request carries.
  * Returns the bytes copied, as Linux's evdev does. */
@@ -209,8 +210,7 @@ static int evd_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
 		if (d->grab == c) d->grab = 0;
 		c->head = c->tail = 0;
 		spin_unlock_irq(&d->lock, fl);
-		wake_up(&d->wq);
-		poll_notify();
+		poll_src_gone(&d->wq);
 		return 0;
 	}
 	case 0x400445a0: {                                                                     /* SCLOCKID */
@@ -301,9 +301,10 @@ static int jsd_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
 static vfs_fops_t evd_fops = {
 	.takes_async = 1,
 	.open = evd_open, .close = idev_close, .read = idev_read, .write = evd_write,
-	.poll = idev_poll, .ioctl = evd_ioctl,
+	.poll = idev_poll, .poll_src = idev_poll_src, .ioctl = evd_ioctl,
 };
 static vfs_fops_t jsd_fops = {
 	.takes_async = 1,
-	.open = jsd_open, .close = idev_close, .read = idev_read, .poll = idev_poll, .ioctl = jsd_ioctl,
+	.open = jsd_open, .close = idev_close, .read = idev_read, .ioctl = jsd_ioctl,
+	.poll = idev_poll, .poll_src = idev_poll_src,
 };
