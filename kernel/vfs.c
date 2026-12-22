@@ -293,6 +293,46 @@ struct vfs_dirpos {
 static uint32_t   walk_gen, walkers[2];
 static grave_t    grave_new, grave_old;
 
+/* Something still names d: a mount (pins), an open directory (holds), or a
+ * dentry whose parent it is (ups). Caller holds grave_lock. */
+static int dentry_used(const vfs_dentry_t *d)
+{
+	return d->pins || d->holds || d->ups;
+}
+
+/* A retired dentry nothing names waits out the walks of the moment, then its
+ * memory goes. Asked at every step that may be the last. Caller holds
+ * grave_lock. */
+static void dentry_to_grave(vfs_dentry_t *d)
+{
+	if (!d->retired || d->graved || dentry_used(d)) return;
+	d->graved = 1;
+	d->grave_next = grave_new.de;
+	grave_new.de = d;
+}
+
+/* a dentry whose parent up was no longer names it. Caller holds grave_lock. */
+static void dentry_let_go_up(vfs_dentry_t *up)
+{
+	up->ups--;
+	dentry_to_grave(up);
+}
+
+/* d's parent becomes up (NULL: none). A dentry holds the one it names as its
+ * parent for as long as it does, as Linux's d_parent: a removed directory that a
+ * task stands in, or that a mount lies on, keeps pointing out to the directory it
+ * was in, and that one may be removed and leave the cache meanwhile. The way up
+ * then read freed memory. Caller holds vfs_lock. */
+static void dentry_set_parent(vfs_dentry_t *d, vfs_dentry_t *up)
+{
+	uint64_t f = spin_lock_irq(&grave_lock);
+	vfs_dentry_t *was = d->parent;
+	if (up) up->ups++;
+	d->parent = up;
+	if (was) dentry_let_go_up(was);
+	spin_unlock_irq(&grave_lock, f);
+}
+
 static void grave_free(grave_t g)
 {
 	while (g.in) {
@@ -319,7 +359,12 @@ static void grave_free(grave_t g)
 	while (g.de) {
 		vfs_dentry_t *d = g.de;
 		g.de = d->grave_next;
-		kfree(d);
+		uint64_t f = spin_lock_irq(&grave_lock);
+		d->graved = 0;
+		int used = dentry_used(d);   /* taken up since: the last to let go brings it back */
+		if (!used && d->parent) dentry_let_go_up(d->parent);
+		spin_unlock_irq(&grave_lock, f);
+		if (!used) kfree(d);
 	}
 	/* inodes of dentries the cache dropped (in_grave 2): a walk that got this far
 	 * may have opened one, and then its last close frees it */
@@ -512,12 +557,7 @@ static void dentry_retire(vfs_dentry_t *d)
 		return;
 	}
 	d->retired = 1;
-	if (d->holds) {                 /* the last close of a directory here frees it */
-		spin_unlock_irq(&grave_lock, f);
-		return;
-	}
-	d->grave_next = grave_new.de;
-	grave_new.de = d;
+	dentry_to_grave(d);
 	spin_unlock_irq(&grave_lock, f);
 }
 
@@ -536,10 +576,17 @@ static int dentry_hold(vfs_dentry_t *d)
 static void dentry_unhold(vfs_dentry_t *d)
 {
 	uint64_t f = spin_lock_irq(&grave_lock);
-	if (--d->holds == 0 && d->retired) {
-		d->grave_next = grave_new.de;
-		grave_new.de = d;
-	}
+	d->holds--;
+	dentry_to_grave(d);
+	spin_unlock_irq(&grave_lock, f);
+}
+
+/* A mount lets go of d, its root or its mountpoint. Caller holds vfs_lock. */
+void vfs_dentry_unpin_locked(vfs_dentry_t *d)
+{
+	uint64_t f = spin_lock_irq(&grave_lock);
+	d->pins--;
+	dentry_to_grave(d);
 	spin_unlock_irq(&grave_lock, f);
 }
 
@@ -789,7 +836,7 @@ static vfs_dentry_t *dentry_child_find(vfs_dentry_t *parent, const char *name)
 
 static void dentry_link(vfs_dentry_t *parent, vfs_dentry_t *d)
 {
-	d->parent = parent;
+	dentry_set_parent(d, parent);
 	d->next   = parent->child;
 	if (d->next) d->next->pprev = &d->next;
 	parent->child = d;
@@ -799,7 +846,8 @@ static void dentry_link(vfs_dentry_t *parent, vfs_dentry_t *d)
 }
 
 /* Out of its parent's child list and the cache order. next is left as it was:
- * the dentry goes to the grave, and nothing follows it from here. */
+ * the dentry goes to the grave, and nothing follows it from here. It goes on
+ * naming its parent (and holding it): a task may stand in it. */
 static void dentry_unlink(vfs_dentry_t *d)
 {
 	if (!d->pprev) return;
@@ -811,12 +859,13 @@ static void dentry_unlink(vfs_dentry_t *d)
 }
 
 /* A leaf no one holds: not a mountpoint or bind root (pins), not a task's root,
- * not open, no name of its being asked for or changed, and its inode a copy lookup
+ * not open, no dentry's parent (a removed one still open counts: ".." leads
+ * here), no name of its being asked for or changed, and its inode a copy lookup
  * can make again. A mount's own root is in no child list (pprev NULL). */
 static int dentry_evictable(vfs_dentry_t *d)
 {
 	vfs_inode_t *in = d->inode;
-	return d->pprev && !d->child && !d->pins && !d->retired && !d->holds && !d->asked &&
+	return d->pprev && !d->child && !d->ups && !d->pins && !d->retired && !d->holds && !d->asked &&
 	       in && in->lookup_copy && !in->open_refs && !in->in_grave && d != root_dentry;
 }
 
@@ -848,7 +897,7 @@ static void dentry_drop_below(vfs_dentry_t *d)
 		while (c->child) c = c->child;
 		if (c == d) return;
 		dentry_unlink(c);
-		if (c->pins) { c->parent = NULL; continue; }
+		if (c->pins) { dentry_set_parent(c, NULL); continue; }
 		dentry_copy_to_grave(c);
 		dentry_retire(c);
 		dentry_count--;
@@ -929,7 +978,7 @@ static vfs_dentry_t *_dentry_create(vfs_dentry_t *parent, const char *name, vfs_
 	if (parent && parent->retired) parent = NULL;        /* dropped meanwhile: nothing would find it */
 
 	d->inode  = inode;
-	d->parent = parent;
+	d->parent = NULL;
 	d->child  = NULL;
 	d->next   = NULL;
 	d->pins   = 0;
@@ -939,6 +988,8 @@ static vfs_dentry_t *_dentry_create(vfs_dentry_t *parent, const char *name, vfs_
 	d->lru_prev = d->lru_next = NULL;
 	d->holds  = 0;
 	d->asked  = 0;
+	d->ups    = 0;
+	d->graved = 0;
 	d->hnext  = NULL;
 	d->hpprev = NULL;
 
@@ -1385,7 +1436,7 @@ void vfs_dentry_pin(vfs_dentry_t *d)
 void vfs_dentry_unpin(vfs_dentry_t *d)
 {
 	uint64_t f = spin_lock_irq(&vfs_lock);
-	d->pins--;
+	vfs_dentry_unpin_locked(d);
 	spin_unlock_irq(&vfs_lock, f);
 }
 
@@ -1583,7 +1634,7 @@ static int dentry_lineage(vfs_dentry_t *d, vfs_objid_t *out, int max)
 	int n = 0, from = 0;
 	uint64_t f = spin_lock_irq(&vfs_lock);
 	for (vfs_dentry_t *c = d; c && n < max;) {
-		out[n].ino = c->inode ? c->inode->ino : 0;
+		out[n].ino = c->inode && !c->retired ? c->inode->ino : 0;   /* a retired one's inode may be freed */
 		out[n].sdev = 0;
 		n++;
 		vfs_mount_t *m = NULL;
@@ -2068,7 +2119,8 @@ static void walk_dotdot(walk_t *w)
 		/* a filesystem's root the walk did not note entering: by the table */
 		vfs_mount_t *m;
 		for (int hop = 0; !up->parent && hop < WALK_MNT_MAX && (m = mount_rooted_at(up)); hop++) up = m->mountpoint;
-		if (up->parent) {
+		/* a directory that was removed is no place to go: it is memory only */
+		if (up->parent && !up->parent->retired) {
 			w->d = up->parent;
 			w->nmnt = n;
 			rp_pop(w->rp, &w->rl);
@@ -3064,7 +3116,7 @@ int vfs_mount_src(const char *path, const char *fstype, void *data, unsigned lon
 		f = spin_lock_irq(&vfs_lock);
 		mnt->under_id = ctx;
 		if (!mp || !mountpoint_ours(mns, mp, ctx, NULL)) {
-			if (mp) mp->pins--;
+			if (mp) vfs_dentry_unpin_locked(mp);
 			spin_unlock_irq(&vfs_lock, f);
 			if (mnt->kill_sb) mnt->kill_sb(mnt->priv);
 			mount_free(mnt);
@@ -3193,7 +3245,7 @@ int vfs_bind(mnt_namespace_t *ns, vfs_dentry_t *mp, vfs_dentry_t *dir, const cha
 	mount_hold_tree(m, dir);
 	uint64_t f = spin_lock_irq(&vfs_lock);
 	if (mp && ns == current_mnt_ns() && !mountpoint_ours(ns, mp, m->under_id, NULL)) {
-		m->root->pins--;
+		vfs_dentry_unpin_locked(m->root);
 		spin_unlock_irq(&vfs_lock, f);
 		if (m->kill_sb) m->kill_sb(m->priv);   /* what mount_hold_tree took */
 		mount_free(m);
@@ -3266,10 +3318,10 @@ static int move_mount_to(vfs_dentry_t *root, uint32_t id, const char *target)
 	size_t i = 0;
 	for (; target[i] && i < sizeof m->mnt_path - 1; i++) m->mnt_path[i] = target[i];
 	m->mnt_path[i] = 0;
-	m->mountpoint->pins--;
+	mp->pins++;
+	vfs_dentry_unpin_locked(m->mountpoint);
 	m->mountpoint = mp;
 	m->orig_inode = mp->inode;
-	mp->pins++;
 	m->path_root = my_root();
 	m->under_id = ctx == m->mnt_id ? 0 : ctx;
 	if (prev) {   /* on top of whatever is mounted there already: first in the table */
@@ -3384,7 +3436,7 @@ static void mount_detached_drop(vfs_mount_t *m)
 	uint64_t f = spin_lock_irq(&vfs_lock);
 	if (!m->detached || m->files) { spin_unlock_irq(&vfs_lock, f); return; }   /* attached meanwhile */
 	detached_unlink(m);
-	if (m->pin_root && m->root) m->root->pins--;   /* the clone's hold on its tree */
+	if (m->pin_root && m->root) vfs_dentry_unpin_locked(m->root);   /* the clone's hold on its tree */
 	void (*kill_sb)(void *) = m->kill_sb;
 	void *priv = m->priv;
 	spin_unlock_irq(&vfs_lock, f);
@@ -4277,8 +4329,8 @@ static int umount_one(const char *path, int detach, int expire)
 	else      mns->mounts = mnt->next;
 	void (*kill_sb)(void *) = mnt->kill_sb;
 	void *priv = mnt->priv;
-	if (mnt->mountpoint) mnt->mountpoint->pins--;
-	if (mnt->pin_root) root->pins--;       /* the bind's hold on its tree */
+	if (mnt->mountpoint) vfs_dentry_unpin_locked(mnt->mountpoint);
+	if (mnt->pin_root) vfs_dentry_unpin_locked(root);       /* the bind's hold on its tree */
 	/* after pivot_root the boot root leaves the table but stays the walk's default */
 	if (root == root_dentry) kill_sb = NULL;
 	/* its copies in the parent's peers and slaves go too */
@@ -6369,7 +6421,7 @@ static int dentry_under(vfs_dentry_t *d, uint64_t ino)
 {
 	int hit = 0;
 	uint64_t f = spin_lock_irq(&vfs_lock);
-	for (vfs_dentry_t *p = d; p && !hit; p = p->parent) hit = p->inode && p->inode->ino == ino;
+	for (vfs_dentry_t *p = d; p && !hit; p = p->parent) hit = p->inode && !p->retired && p->inode->ino == ino;
 	spin_unlock_irq(&vfs_lock, f);
 	return hit;
 }

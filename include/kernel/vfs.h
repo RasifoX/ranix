@@ -526,6 +526,11 @@ typedef struct vfs_dentry {
                                   * after the last one closes; under grave_lock */
     uint32_t           asked;    /* lookups and changes of names in it under way: not evicted;
                                   * under vfs_lock */
+    uint32_t           ups;      /* dentries whose parent this is, in its child list or not (a
+                                  * removed directory still names it): it is not freed
+                                  * under them, so a way up never ends in freed memory; under
+                                  * grave_lock */
+    uint32_t           graved;   /* on a grave list; under grave_lock */
     struct vfs_dentry *hnext, **hpprev;   /* the (parent, name) hash chain, while in a
                                            * child list; under vfs_lock */
     uint32_t           hval;
@@ -771,6 +776,7 @@ void       vfs_root_dup(vfs_dentry_t *d);   /* one more holder of a root already
 void       vfs_root_put(vfs_dentry_t *d);
 vfs_dentry_t *vfs_empty_root(void);           /* an empty root nothing can be made in */
 void       vfs_dentry_unpin(vfs_dentry_t *d);
+void       vfs_dentry_unpin_locked(vfs_dentry_t *d);   /* the same, vfs_lock held */
 void       vfs_dentry_free_tree(vfs_dentry_t *root, int free_inodes);
 /* Per-mount state for a filesystem that keeps none of its own: drops the tree on
  * the last unmount, after release(root_inode) if there is one. */

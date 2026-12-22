@@ -414,8 +414,8 @@ static void unlink_from(mnt_namespace_t *ns, vfs_mount_t *e)
 	for (vfs_mount_t **pp = &ns->mounts; *pp; pp = &(*pp)->next)
 		if (*pp == e) { *pp = e->next; break; }
 	e->next = NULL;
-	if (e->mountpoint) e->mountpoint->pins--;
-	if (e->pin_root && e->root) e->root->pins--;
+	if (e->mountpoint) vfs_dentry_unpin_locked(e->mountpoint);
+	if (e->pin_root && e->root) vfs_dentry_unpin_locked(e->root);
 	__atomic_add_fetch(&ns->event, 1, __ATOMIC_RELAXED);
 }
 

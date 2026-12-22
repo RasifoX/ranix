@@ -766,6 +766,7 @@ check "c-mountprop"    "OK"            "$(timeout 20 /bin/test_mountprop 2>&1 | 
 check "c-mntrootparent" "OK"         "$(timeout 30 /bin/test_mntrootparent 2>&1 | last)"
 check "c-mountwhich" "OK"         "$(timeout 30 /bin/test_mountwhich 2>&1 | last)"
 check "c-mntpeers"     "OK"            "$(timeout 30 /bin/test_mntpeers 2>&1 | last)"
+check "c-mntparent"    "OK"            "$(timeout 60 /bin/test_mntparent 2>&1 | last)"
 check "c-inotifylimits" "OK"           "$(timeout 30 /bin/test_inotifylimits 2>&1 | last)"
 check "c-rusagethreads" "OK"           "$(timeout 20 /bin/test_rusage_threads 2>&1 | last)"
 check "c-threadstat"   "OK"            "$(timeout 20 /bin/test_threadstat 2>&1 | last)"
