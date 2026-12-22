@@ -976,6 +976,8 @@ void copy_creds(process_t *child, const process_t *parent)
 	child->cap_ambient     = parent->cap_ambient;
 	child->cap_bset_dropped = parent->cap_bset_dropped;
 	child->securebits      = parent->securebits;
+	child->loginuid_inv    = parent->loginuid_inv;
+	child->sessionid_inv   = parent->sessionid_inv;
 	child->no_new_privs = parent->no_new_privs;   /* sticky */
 	child->landlock = parent->landlock;           /* a domain only ever narrows */
 	landlock_get(child->landlock);

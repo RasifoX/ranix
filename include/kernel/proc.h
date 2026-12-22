@@ -305,6 +305,8 @@ typedef struct process {
 	uint64_t        cap_inheritable;
 	uint64_t        cap_ambient;     /* PR_CAP_AMBIENT: kept across a non-setuid exec; always within permitted & inheritable */
 	uint64_t        cap_bset_dropped; /* the bounding set, inverted (PR_CAPBSET_DROP): 0 = all, so a zeroed task has the full set */
+	uint32_t        loginuid_inv;    /* who logged in (a kuid), inverted: 0 is nobody, so a zeroed task has none. task_loginuid() */
+	uint32_t        sessionid_inv;   /* and the number of that login, the same way (kernel/audit.h) */
 	uint32_t        securebits;      /* SECBIT_* (PR_SET_SECUREBITS); KEEP_CAPS is PR_SET_KEEPCAPS, cleared by exec */
 	uint8_t         child_subreaper; /* PR_SET_CHILD_SUBREAPER (set on the group leader): adopts orphaned descendants; not inherited, kept across exec */
 	int             exit_code;

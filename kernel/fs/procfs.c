@@ -38,6 +38,7 @@
 
 #include <kernel/nsproxy.h>
 #include <kernel/asess.h>
+#include <kernel/audit.h>
 #include <kernel/cgroup.h>
 #include <kernel/irq.h>
 #include <kernel/hwdiag.h>
@@ -1144,6 +1145,8 @@ typedef struct {
 #define PROC_F_P_SMAPS_ROLLUP 127   /* /proc/PID/smaps_rollup */
 #define PROC_F_P_COREFILTER   128   /* /proc/PID/coredump_filter */
 #define PROC_F_P_LIMITS       131   /* /proc/PID/limits */
+#define PROC_F_P_LOGINUID     190   /* /proc/PID/loginuid */
+#define PROC_F_P_SESSIONID    191   /* /proc/PID/sessionid */
 #define PROC_F_SYS_SHM_NEXT_ID 132   /* /proc/sys/kernel/shm_next_id */
 #define PROC_F_SYS_MSG_NEXT_ID 133   /* /proc/sys/kernel/msg_next_id */
 #define PROC_F_SYS_OSRELEASE   134   /* /proc/sys/kernel/osrelease: uname's release */
@@ -1423,6 +1426,8 @@ static const struct {
 	{ "oom_score_adj", PROC_F_P_OOMADJ },
 	{ "coredump_filter", PROC_F_P_COREFILTER },
 	{ "limits",          PROC_F_P_LIMITS },
+	{ "loginuid",  PROC_F_P_LOGINUID },
+	{ "sessionid", PROC_F_P_SESSIONID },
 	{ "oom_score", PROC_F_P_OOMSCORE },
 	{ "environ",   PROC_F_P_ENVIRON },     /* listed; the lookup makes its own inode */
 	{ "pagemap",   PROC_F_P_PAGEMAP },     /* listed; the lookup makes its own inode */
@@ -1495,6 +1500,21 @@ static int fill_sysvipc_file(int type, char *buf, size_t sz)
 }
 
 static int procfs_fds_visible(int pid);
+
+/* /proc/PID/loginuid (in the reader's user namespace) and sessionid: a number
+ * with no newline, 4294967295 for none, as Linux prints them */
+static int fill_proc_login(char *buf, size_t sz, int type, int pid)
+{
+	process_t *p = find_proc(pid);
+	if (!p) return 0;
+	uint32_t v = type == PROC_F_P_LOGINUID ? task_loginuid(p) : task_sessionid(p);
+	proc_put(p);
+	user_namespace_t *ns = current_user_ns();
+	if (type == PROC_F_P_LOGINUID && v != AUDIT_NONE) v = kuid_has_mapping(ns, v) ? from_kuid(ns, v) : AUDIT_NONE;
+	pb_t b = {buf, sz};
+	pb_u64(&b, v);
+	return (int)(sz - b.rem);
+}
 
 /* /proc/PID/oom_score_adj and oom_score: 0..2000 for the score, the share of
  * memory plus the adjustment */
@@ -1712,6 +1732,8 @@ static int procfs_fill(procfs_inode_priv_t *pr, char *tmp, size_t sz)
 	case PROC_F_P_COREFILTER: n = fill_proc_corefilter(tmp, sz, pr->pid); break;
 	case PROC_F_P_LIMITS:     n = fill_proc_limits(tmp, sz, pr->pid); break;
 	case PROC_F_P_COMM:   n = fill_proc_comm(tmp,    sz, pr->pid); break;
+	case PROC_F_P_LOGINUID:
+	case PROC_F_P_SESSIONID: n = fill_proc_login(tmp, sz, pr->type, pr->pid); break;
 	case PROC_F_NET_DEV:   n = fill_net_dev(tmp,   sz); break;
 	case PROC_F_NET_TCP:   n = fill_net_tcp(tmp,   sz); break;
 	case PROC_F_NET_UDP:   n = fill_net_udp(tmp,   sz); break;
@@ -2174,6 +2196,32 @@ static ssize_t comm_write(int pid, const void *buf, size_t len)
 	return own ? (ssize_t)len : -EINVAL;
 }
 
+/* /proc/PID/loginuid: a task says it for itself only, the whole number in one
+ * write; 4294967295 takes it away. Parsed as Linux's kstrtou32: one plus sign
+ * may lead, one newline may end it. */
+static ssize_t loginuid_write(vfs_file_t *f, int pid, const void *buf, size_t len)
+{
+	process_t *p = find_proc(pid), *me = task_current();
+	if (p) proc_put(p);
+	if (p != me) return -EPERM;
+	if (f->pos) return -EINVAL;
+	char tmp[36], *s = tmp;
+	size_t n = len < sizeof tmp ? len : sizeof tmp - 1;
+	if (fop_copy_from(tmp, buf, n) != 0) return -EFAULT;
+	tmp[n] = '\0';
+	if (*s == '+') s++;
+	if (*s < '0' || *s > '9') return -EINVAL;
+	uint64_t v = 0;
+	for (; *s >= '0' && *s <= '9'; s++)
+		if ((v = v * 10 + (uint64_t)(*s - '0')) > AUDIT_NONE) return -ERANGE;
+	if (*s == '\n') s++;
+	if (*s) return -EINVAL;
+	uint32_t uid = (uint32_t)v;
+	int err = uid_from_user(&uid);   /* AUDIT_NONE stays what it is */
+	if (!err) err = audit_set_loginuid(uid);
+	return err ? err : (ssize_t)len;
+}
+
 /* /proc/PID's writable files */
 static ssize_t procfs_pid_write(vfs_file_t *f, const void *buf, size_t len)
 {
@@ -2183,6 +2231,7 @@ static ssize_t procfs_pid_write(vfs_file_t *f, const void *buf, size_t len)
 	case PROC_F_P_OOMADJ:     return oom_adj_write(pr->pid, buf, len);
 	case PROC_F_P_COREFILTER: return corefilter_write(pr->pid, buf, len);
 	case PROC_F_P_COMM:       return comm_write(pr->pid, buf, len);
+	case PROC_F_P_LOGINUID:   return loginuid_write(f, pr->pid, buf, len);
 	}
 	return -1;
 }
@@ -2685,7 +2734,7 @@ static vfs_inode_t *procfs_inode_file(int pid, int type)
 	if (!in) return NULL;
 	memset(in, 0, sizeof(*in));
 	in->ino     = proc_file_ino(pid, type);
-	in->mode    = S_IFREG | (type == PROC_F_P_OOMADJ || type == PROC_F_P_COREFILTER || type == PROC_F_P_COMM ? 0644 :
+	in->mode    = S_IFREG | (type == PROC_F_P_OOMADJ || type == PROC_F_P_COREFILTER || type == PROC_F_P_COMM || type == PROC_F_P_LOGINUID ? 0644 :
 	                         type == PROC_F_SYSRQ ? 0200 : type == PROC_F_KMSITES ? 0400 : 0444);
 	in->nlink   = 1;
 	in->refcount= 1;
