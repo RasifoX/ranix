@@ -254,6 +254,7 @@ static int fill_mounts(char *buf, size_t sz)
 #include <kernel/board.h>
 #include <kernel/pci.h>
 #include <kernel/fs/procfs.h>
+#include <kernel/fs/procreg.h>
 #include <kernel/errno.h>
 #include <kernel/csprng.h>
 #include <kernel/tty/splash.h>
@@ -4634,13 +4635,13 @@ static vfs_inode_t *procfs_netdir_lookup(vfs_inode_t *dir, const char *name)
 	for (int i = 0; i < NET_FILES_N; i++)
 		if (strcmp(net_files[i].name, name) == 0)
 			return procfs_inode_file(-1, net_files[i].type);
-	return NULL;
+	return procreg_lookup("net", name);
 }
 
 static int procfs_netdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	(void)dir;
-	if (idx >= (uint32_t)NET_FILES_N) return -1;
+	if (idx >= (uint32_t)NET_FILES_N) return procreg_readdir("net", NULL, idx - (uint32_t)NET_FILES_N, idx + 1, out);
 	out->ino      = proc_file_ino(-1, net_files[idx].type);
 	out->mode     = S_IFREG | 0444;
 	out->next_off = idx + 1;
@@ -5343,21 +5344,21 @@ static vfs_inode_t *procfs_sysnetipv4dir_inode(void)
 	return &d;
 }
 
-/* /proc/sys/net — contains core/ */
+/* /proc/sys/net: core, ipv4, ipv6 and what other protocols register (procreg.h) */
 static vfs_inode_t *procfs_sysnetdir_lookup(vfs_inode_t *dir, const char *name)
 {
 	(void)dir;
 	if (strcmp(name, "core") == 0) return procfs_sysnetcoredir_inode();
 	if (strcmp(name, "ipv4") == 0) return procfs_sysnetipv4dir_inode();
 	if (strcmp(name, "ipv6") == 0) return procfs_sysnetipv6dir_inode();
-	return NULL;
+	return procreg_lookup("sys/net", name);
 }
 static int procfs_sysnetdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	(void)dir;
-	static const char *const names[3] = { "core", "ipv4", "ipv6" };
+	static const char *const names[] = { "core", "ipv4", "ipv6", NULL };
 	static const uint64_t inos[3] = { 0xa210, 0xa220, 0xa250 };
-	if (idx > 2) return -1;
+	if (idx > 2) return procreg_readdir("sys/net", names, idx - 3, idx + 1, out);
 	out->ino = inos[idx]; out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
 	memcpy(out->name, names[idx], 5);
 	return 0;
@@ -5863,7 +5864,16 @@ static vfs_inode_t *procfs_root_lookup(vfs_inode_t *dir, const char *name)
 		return procfs_piddir_inode((int)tp->pid);
 	}
 
-	return NULL;
+	return procreg_lookup("", name);
+}
+
+/* The names registered in /proc itself come last: their cookies start past every
+ * task's. */
+#define ROOT_MORE 0x40000000u
+static int procfs_root_more(uint32_t idx, vfs_dirent_t *out)
+{
+	static const char *const has[] = { "net", "sys", NULL };
+	return procreg_readdir("", has, idx, ROOT_MORE + idx + 1, out);
 }
 
 /* What the root lists after its files and before the processes; the numbers are
@@ -5881,6 +5891,7 @@ static int procfs_root_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out
 {
 	(void)dir;
 
+	if (idx >= ROOT_MORE) return procfs_root_more(idx - ROOT_MORE, out);
 	/* static files first */
 	if (idx < ROOT_FILES_N) {
 		out->ino      = proc_file_ino(-1, root_files[idx].type);
@@ -5928,7 +5939,7 @@ static int procfs_root_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out
 			return 0;
 		}
 	}
-	return -1;
+	return procfs_root_more(0, out);
 }
 
 static int procfs_root_stat(vfs_inode_t *in, vfs_stat_t *out)
