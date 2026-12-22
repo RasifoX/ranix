@@ -27,23 +27,29 @@
  *                   is running (a long hold) or not running at all (a stalled
  *                   vCPU); either way it can still release
  *
- * A CPU's slot names the lock it is queued on (NULL when none) and its ticket;
- * ticket_known is 0 in the window between taking a ticket and writing it down,
- * so such a CPU may hold any ticket of that lock. The state is read through
+ * A CPU's slot names the lock it waits for (NULL when none) and its ticket;
+ * ticket_known is LOCKWAIT_TAKING in the window between taking a ticket and
+ * writing it down, so such a CPU may hold any ticket of that lock. One with
+ * LOCKWAIT_NO_TICKET waits without a place in line and takes the lock when it
+ * sees it free: as long as the ticket served is not past the last one given out
+ * it still can, however far the lock has moved on since it last ran. The state is read through
  * ops (live in the kernel, so the caller confirms a verdict by asking again);
  * no locking, no allocation, nothing on the stack per CPU (tests/host_lockwait.c).
  */
 enum lockwait_verdict { LOCKWAIT_BUSY, LOCKWAIT_CYCLE, LOCKWAIT_LOST };
 
+enum { LOCKWAIT_TAKING, LOCKWAIT_TICKET, LOCKWAIT_NO_TICKET };
+
 struct lockwait_cpu {
-	const void *wait;          /* lock queued on, NULL if none */
+	const void *wait;          /* lock waited for, NULL if none */
 	uint32_t    ticket;
-	int         ticket_known;
+	int         ticket_known;  /* one of the above */
 };
 
 struct lockwait_ops {
 	int      (*owner)(const void *lock);   /* holder's cpu, -1 if none recorded */
 	uint32_t (*head)(const void *lock);    /* ticket now served */
+	uint32_t (*tail)(const void *lock);    /* ticket given out next */
 	void     (*cpu)(int cpu, struct lockwait_cpu *out);
 	int      ncpus;
 };

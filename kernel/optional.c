@@ -202,4 +202,5 @@ WEAK uint8_t *arch_kstack_alloc(int order)
 WEAK void arch_kstack_free(uint8_t *ks, int order) { buddy_free(VIRT_TO_PHYS(ks), order); }
 
 /* no hard lockup detector on this arch */
+WEAK void nmi_watchdog_touch(void) {}
 WEAK int nmi_watchdog_counts(uint32_t *out, int max) { (void)out; (void)max; return -1; }

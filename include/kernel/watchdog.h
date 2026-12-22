@@ -11,6 +11,10 @@
  * See docs/watchdog_pstore.md. A platform that has none links the do-nothing
  * defaults in kernel/optional.c. */
 
+/* The hard lockup detector's proof of life for this CPU, as good as a tick: for a
+ * wait that judges by itself how long is too long (kernel/sync.c). */
+void nmi_watchdog_touch(void);
+
 void watchdog_init(void);        /* cmdline + hardware arm; early, before threads */
 void watchdog_start(void);       /* health and pet threads; needs SMP up */
 void watchdog_touch(void);       /* boot path: pet as proof of forward progress */

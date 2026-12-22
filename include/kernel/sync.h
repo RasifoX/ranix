@@ -12,9 +12,10 @@
  * On single-core this degrades to irq disable/enable;
  * the atomic field is ready for SMP (LL/SC on arm, LOCK CMPXCHG on x86).
  */
-/* Ticket spinlock: FIFO-fair. A caller takes a ticket (tail++) and waits until
- * now-serving (head) reaches it, so waiters acquire in arrival order — no
- * starvation under contention, unlike a plain test-and-set. */
+/* Ticket spinlock: a caller takes a ticket (tail++) and waits until now-serving
+ * (head) reaches it, so waiters acquire in arrival order: no starvation under
+ * contention, unlike a plain test-and-set. In a guest there is no line, whoever
+ * sees the lock free takes the next ticket (spin_no_line, kernel/sync.c). */
 typedef struct {
 	volatile uint32_t head;    /* now serving */
 	volatile uint32_t tail;    /* next ticket */
@@ -128,6 +129,7 @@ void poll_block_ns(uint64_t end_ns);   /* to a CLOCK_MONOTONIC instant, ~0 = non
 
 /* lock diagnostics (sync.c) */
 extern volatile int spin_diag_on;
+extern volatile int spin_no_line;    /* a guest: whoever sees a lock free takes it (sync.c) */
 int  spin_held_count(void);
 void spin_dump_held(void);
 void spin_note_violation(void *lock, void *pc);

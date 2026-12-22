@@ -10,6 +10,7 @@
  * CPU idles, so an idle CPU is never suspected). The NMI comes with IRQs off:
  * if the CPU's timer interrupt has not run across NMIWD_STALE of them (10-20 s),
  * the CPU is reported with its registers and stack (panic, so pstore keeps it).
+ * A CPU that spins for a lock is not the stuck one: kernel/sync.c judges the wait.
  *
  * The hardware is asked first: Intel architectural perfmon (CPUID 0xA: a
  * general counter and the core-cycles event), or AMD's core counters (family
@@ -116,6 +117,12 @@ void nmi_watchdog_tick(int cpu)
 	if (!nmiwd_kind || cpu < 0 || cpu >= MAX_CPUS) return;
 	nmiwd_ticks[cpu]++;
 	if (!nmiwd_armed[cpu]) { nmiwd_armed[cpu] = 1; nmiwd_arm(); }
+}
+
+/* a CPU in a wait that has a judge of its own (include/kernel/watchdog.h) */
+void nmi_watchdog_touch(void)
+{
+	if (nmiwd_kind) nmiwd_ticks[arch_get_cpu_ctx()->cpu_id]++;
 }
 
 /* after S3 the counters and the LVT are reset: arm again on the next tick */

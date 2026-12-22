@@ -227,7 +227,7 @@ static void pet_thread(void)
  *                         (x86_64 runs it on the CPU's IRQ stack)
  *   ranix.wdtest=mutex    a lock held 7 s while another thread waits: the
  *                         wait report must name both places in the code
- *   ranix.wdtest=spinhold a spinlock held 20 s, IRQs off, by a CPU that waits
+ *   ranix.wdtest=spinhold a spinlock held 35 s, IRQs off, by a CPU that waits
  *                         on nothing while another CPU spins for it: what a
  *                         vCPU off the host CPU looks like. The waiter must
  *                         note the wait and get the lock, not panic
@@ -275,16 +275,17 @@ static void wdtest_spin_waiter(void)
 	task_exit();
 }
 
-/* The holder's side: on the last CPU, IRQs off, 20 s of work under the lock
- * (longer than the 10 s at which a waiter asks why it still waits). */
+/* The holder's side: on the last CPU, IRQs off, 35 s of work under the lock
+ * (longer than the 10 s at which a waiter asks why, and than the hard lockup
+ * detector waits). */
 static __attribute__((noinline)) void wdtest_spinhold(void)
 {
 	if (smp_ncpus < 2) { kprintf(KERN_WARN "wdog: test spinhold needs 2 cpus\n"); return; }
 	pin_self_to(smp_ncpus - 1);
 	proc_create("wdtest-spin", wdtest_spin_waiter);
 	uint64_t f = spin_lock_irq(&wdtest_spin);
-	uint64_t end = mono_ns() + 20000000000ULL;
-	while (mono_ns() < end) cpu_relax();
+	uint64_t end = mono_ns() + 35000000000ULL;
+	while (mono_ns() < end) { nmi_watchdog_touch(); cpu_relax(); }   /* no lockup of its own: a stopped vCPU counts no cycles */
 	spin_unlock_irq(&wdtest_spin, f);
 	kprintf(KERN_WARN "wdog: test spinhold released\n");
 }

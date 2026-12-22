@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 #include <asm/cpuid.h>
+#include <kernel/sync.h>
 #include <kernel/hal.h>
 #include <kernel/extable.h>
 #include <kernel/kprintf.h>
@@ -225,6 +226,7 @@ void arch_cpu_init(void)
 	 * are kept beside the FXSAVE image; AVX-512 stays off, its state is not saved. */
 	uint32_t ecx1;
 	__asm__ volatile("movl $1, %%eax\n\tcpuid\n" : "=c"(ecx1) :: "eax", "ebx", "edx");
+	spin_no_line = ecx1 >> 31;   /* a hypervisor: it may stop the CPU whose turn it is */
 	int avx = (ecx1 & (1U << 26)) && (ecx1 & (1U << 28));
 	if (avx) cr4_val |= (1ULL << 18);                /* OSXSAVE */
 	__asm__ volatile("mov %0, %%cr4" :: "r"(cr4_val));
