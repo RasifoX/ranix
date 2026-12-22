@@ -11,6 +11,7 @@
 #include <kernel/hal.h>
 #include <kernel/time.h>
 #include <kernel/smp.h>
+#include <asm/arch_timer.h>
 
 static volatile uint64_t ticks = 0;
 static uint32_t timer_hz = 100;
@@ -18,20 +19,8 @@ static uint32_t timer_hz = 100;
 /* This CPU's tick period in counter units: TICK_SLOW times longer while the
  * scheduler has it slowed (sched_tick then adds TICK_SLOW to kernel_ticks, so
  * the hardware must really slow down, or idle time runs ten times fast). */
-static uint64_t cnt_freq(void) {
-    uint64_t freq;
-    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
-    return freq;
-}
-
 static uint64_t tick_period(int slow) {
-    return cnt_freq() / timer_hz * (slow ? TICK_SLOW : 1);
-}
-
-static inline uint64_t cnt_now(void) {
-    uint64_t v;
-    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
-    return v;
+    return arch_timer_freq() / timer_hz * (slow ? TICK_SLOW : 1);
 }
 
 /* The compare register is a one-shot: it is set for whichever comes first,
@@ -40,7 +29,7 @@ static inline uint64_t cnt_now(void) {
 static DEFINE_PER_CPU(uint64_t, tick_due);
 
 static uint64_t ns_to_cnt(uint64_t ns) {   /* rounded up: never before the instant */
-    uint64_t f = cnt_freq();
+    uint64_t f = arch_timer_freq();
     return ns / 1000000000ULL * f + ((ns % 1000000000ULL) * f + 999999999ULL) / 1000000000ULL;
 }
 
@@ -48,14 +37,14 @@ void arch_timer_reprogram(void) {
     uint64_t at = *this_cpu_ptr(&tick_due);
     uint64_t hr = hrtimer_program_at(mono_ns());
     if (hr != ~0ULL) { uint64_t h = ns_to_cnt(hr); if (h < at) at = h; }
-    __asm__ volatile("msr cntv_cval_el0, %0; isb" :: "r"(at));
+    arch_timer_set(at);
 }
 
 void timer_handler(void) {
     ticks++;
     cpu_context_t *c = arch_get_cpu_ctx();
-    uint64_t now = cnt_now(), *due = this_cpu_ptr(&tick_due);
-    uint64_t tol = cnt_freq() / 50000;   /* 20 us: a few us early is the tick */
+    uint64_t now = arch_timer_count(), *due = this_cpu_ptr(&tick_due);
+    uint64_t tol = arch_timer_freq() / 50000;   /* 20 us: a few us early is the tick */
     if (now + tol >= *due) {
         *due += tick_period(c->tick_slow);
         if (*due <= now) *due = now + tick_period(c->tick_slow);   /* fell behind: no burst */
@@ -70,27 +59,20 @@ void timer_handler(void) {
     arch_timer_reprogram();
 }
 
-/* Allow EL0 to read the virtual + physical counters (CNTKCTL_EL1.EL0VCTEN|
- * EL0PCTEN). Per-CPU register — set on every core. Enables fast userspace
- * timing (vDSO-style clock_gettime) without a syscall trap. */
-static void timer_enable_el0_counter(void) {
-    uint64_t v;
-    __asm__ volatile("mrs %0, cntkctl_el1" : "=r"(v));
-    v |= (1u << 0) | (1u << 1);
-    __asm__ volatile("msr cntkctl_el1, %0; isb" :: "r"(v));
-}
-
+/* arch_timer_user_counter: a per-CPU register, set on every core. User programs
+ * read the counter themselves (vDSO-style clock_gettime), without a syscall. */
 void timer_init(uint32_t hz) {
     timer_hz = hz;
-    timer_enable_el0_counter();
+    arch_timer_user_counter();
 
-    *this_cpu_ptr(&tick_due) = cnt_now() + tick_period(0);
+    *this_cpu_ptr(&tick_due) = arch_timer_count() + tick_period(0);
     hrtimer_on = 1;
     arch_timer_reprogram();
-    __asm__ volatile("msr cntv_ctl_el0,  %0" :: "r"((uint64_t)1));
+    arch_timer_enable();
 
+    /* BCM2711: the timer's interrupt goes through the per-core local controller */
     board_config_t *cfg = board_get_config();
-    *(volatile uint32_t *)(cfg->local_base + 0x40) = (1 << 3);
+    if (cfg->local_base) *(volatile uint32_t *)(uintptr_t)(cfg->local_base + 0x40) = (1 << 3);
 
     kprintf(KERN_INFO "timer: arm %d Hz\n", (int)hz);
 }
@@ -99,15 +81,15 @@ uint64_t timer_ticks(void) { return ticks; }
 
 /* this CPU's timer: TICK_SLOW times slower, or back to normal at once */
 void arch_tick_slow(int slow) {
-    *this_cpu_ptr(&tick_due) = cnt_now() + tick_period(slow);
+    *this_cpu_ptr(&tick_due) = arch_timer_count() + tick_period(slow);
     arch_timer_reprogram();
 }
 
 void timer_secondary_init(void) {
-    timer_enable_el0_counter();
-    *this_cpu_ptr(&tick_due) = cnt_now() + tick_period(0);
+    arch_timer_user_counter();
+    *this_cpu_ptr(&tick_due) = arch_timer_count() + tick_period(0);
     arch_timer_reprogram();
-    __asm__ volatile("msr cntv_ctl_el0,  %0" :: "r"((uint64_t)1));
+    arch_timer_enable();
 }
 
 static driver_t timer_driver = {
