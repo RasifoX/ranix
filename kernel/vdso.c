@@ -108,6 +108,9 @@ uint64_t vdso_page(uint64_t off)
 	return off < (uint64_t)vdso_npg ? vdso_phys[off] : 0;
 }
 
+#if defined(ARCH_VDSO_SIGRETURN) && !defined(VDSO_SIGRETURN_OFF)
+#error "the vDSO image lacks the signal trampoline this arch's handlers return through"
+#endif
 uint64_t vdso_sigreturn(const vm_space_t *vs)
 {
 #ifdef VDSO_SIGRETURN_OFF   /* from the image's symbol table, by the build */

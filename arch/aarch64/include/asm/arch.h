@@ -48,6 +48,8 @@ static inline void arch_user_access_end(void)   { __asm__ volatile("" ::: "memor
  * these boards (virtio, the firmware framebuffer) see it coherently */
 static inline void arch_dcache_wb_line(void *p) { (void)p; }
 static inline void arch_dcache_wb_range(void *p, size_t len) { (void)p; (void)len; }
+/* a handler set without SA_RESTORER returns through the vDSO (vdso_sigreturn) */
+#define ARCH_VDSO_SIGRETURN 1
 /* mismatched cache attributes for one physical page are not allowed */
 #define ARCH_ALIAS_MAP_OK  0
 
