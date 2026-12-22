@@ -4,7 +4,7 @@
  * execve of a program whose interpreter (PT_INTERP) is missing fails with
  * ENOENT, as Linux's open_exec of the interpreter: what a shell prints when a
  * glibc program meets a system without glibc. It read EPERM ("Operation not
- * permitted"). An empty interpreter file is EIO, as Linux 5.15. x86_64. FAIL lines,
+ * permitted"). An empty interpreter file is EIO, as Linux 5.15. FAIL lines,
  * then OK or FAIL. */
 #include <elf.h>
 #include <errno.h>
@@ -14,6 +14,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#if defined(__aarch64__)
+#define MACHINE EM_AARCH64
+#else
+#define MACHINE EM_X86_64
+#endif
+
 static int build(const char *path, const char *interp)
 {
 	unsigned char b[4096];
@@ -21,7 +27,7 @@ static int build(const char *path, const char *interp)
 	Elf64_Ehdr *e = (Elf64_Ehdr *)b;
 	memcpy(e->e_ident, ELFMAG, SELFMAG);
 	e->e_ident[EI_CLASS] = ELFCLASS64; e->e_ident[EI_DATA] = ELFDATA2LSB; e->e_ident[EI_VERSION] = EV_CURRENT;
-	e->e_type = ET_EXEC; e->e_machine = EM_X86_64; e->e_version = EV_CURRENT;
+	e->e_type = ET_EXEC; e->e_machine = MACHINE; e->e_version = EV_CURRENT;
 	e->e_entry = 0x400000 + 0x200; e->e_phoff = sizeof *e; e->e_ehsize = sizeof *e;
 	e->e_phentsize = sizeof(Elf64_Phdr); e->e_phnum = 2;
 	Elf64_Phdr *ph = (Elf64_Phdr *)(b + sizeof *e);
