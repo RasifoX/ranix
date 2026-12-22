@@ -4,7 +4,7 @@ echo NT-START
 cat /proc/partitions
 fjord disk list
 mkdir -p /mnt/w
-D=$(ls /dev/ | grep -E '^(nvme0n1|usb0|sata0)p2$' | head -1)
+D=$(ls /dev/ | grep -E '^(nvme0n1p|sd[a-z])3$' | head -1)
 fjord disk mount /dev/$D /mnt/w; echo mount=$?
 echo NT-HASH-START
 fjord disk hash /mnt/w

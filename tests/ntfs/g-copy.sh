@@ -6,7 +6,7 @@ fjord disk list
 S=${SRC:-/dev/nvme0n1p3}
 mkdir -p /mnt/w /mnt/d
 fjord disk mount $S /mnt/w; echo mount=$?
-mount -t ext2 /dev/sata0 /mnt/d; echo dest=$?
+mount -t ext2 /dev/sda /mnt/d; echo dest=$?
 fjord disk copy /mnt/w /mnt/d/kopya 2>&1 | tail -1; echo COPY-RC
 fjord disk copy /mnt/w /mnt/d/kopya --resume 2>&1 | tail -1; echo RESUME-RC $?
 fjord disk verify /mnt/w /mnt/d/kopya > /tmp/v 2>/tmp/e; echo VERIFY-RC $?; tail -1 /tmp/e; grep -c . /tmp/v; grep DIFFERENT /tmp/v | head

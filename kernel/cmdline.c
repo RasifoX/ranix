@@ -5,6 +5,7 @@
 #include <kernel/cmdline.h>
 #include <kernel/lib/string.h>
 #include <kernel/config.h>
+#include <kernel/kprintf.h>
 
 static char _cmdline[CMDLINE_MAX];
 
@@ -12,7 +13,10 @@ void cmdline_init(const char *str)
 {
     if (!str) { _cmdline[0] = '\0'; return; }
     size_t n = strlen(str);
-    if (n >= CMDLINE_MAX) n = CMDLINE_MAX - 1;
+    if (n >= CMDLINE_MAX) {
+        kprintf(KERN_WARN "cmdline: %lu bytes, only the first %d are used\n", (unsigned long)n, CMDLINE_MAX - 1);
+        n = CMDLINE_MAX - 1;
+    }
     memcpy(_cmdline, str, n);
     _cmdline[n] = '\0';
 }

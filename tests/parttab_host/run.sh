@@ -16,12 +16,16 @@ cc -std=gnu11 -O2 -w -fsanitize=address,undefined -Itests/ntfs/shim tests/partta
 S=; [ "$(id -u)" = 0 ] || S="sudo -n"
 $S true 2> /dev/null && $S losetup -f > /dev/null 2>&1 && KERNEL=1 || { KERNEL=0; echo "[parttab] no root: held against util-linux only"; }
 
-# what the running Linux registers for IMG with SS-byte sectors: "number start size"
+# what the running Linux registers for IMG with SS-byte sectors: "number start size".
+# udevd reads a new disk as well and may have Linux scan it once more, which takes
+# the partitions away for a moment: the scan and the reading are done under the
+# device's lock, which udevd respects (systemd's BLOCK_DEVICE_LOCKING)
 linux_says() {
-	local l p; l=$($S losetup -b "$2" -Pf --show "$1") || return 1
-	for p in /sys/class/block/"${l#/dev/}"p*; do
-		[ -e "$p/partition" ] && echo "$(cat "$p/partition") $(cat "$p/start") $(cat "$p/size")"
-	done | sort -n
+	local l; l=$($S losetup -b "$2" -Pf --show "$1") || return 1
+	$S flock "$l" sh -c 'n=0; until blockdev --rereadpt "$1" 2> /dev/null; do n=$((n + 1)); [ $n -lt 100 ] || exit 1; sleep 0.05; done
+		for p in /sys/class/block/"${1#/dev/}"p*; do
+			[ ! -e "$p/partition" ] || echo "$(cat "$p/partition") $(cat "$p/start") $(cat "$p/size")"
+		done' - "$l" | sort -n
 	$S losetup -d "$l"
 }
 

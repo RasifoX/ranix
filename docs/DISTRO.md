@@ -166,9 +166,9 @@ Unknown, being measured:
 - `uname -s` says `Ranix`. A process that has called
   `prctl(PR_RANIX_UNAME_LINUX, 1)` (`<ranix/ranix_prctl.h>`), and every
   process it starts, sees `Linux`. Scripts that test for `Linux` need that.
-- Block devices are not named as on Linux (a SATA disk's partition is
-  `sata0p3`, not `sda3`). Refer to filesystems by UUID, PARTUUID or label,
-  not by device name.
+- Disks and partitions have Linux's names (`sda3`, `nvme0n1p2`, `vda1`). Refer
+  to filesystems by UUID, PARTUUID or label all the same: which disk is `sda`
+  depends on the order they are found in.
 - No loadable modules; `/lib/modules/VERSION` holds only the built-in list.
 - x86_64 needs a 64-bit CPU; aarch64 and mips32 are in the tree, but no
   distribution has been put on them.

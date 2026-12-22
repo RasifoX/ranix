@@ -697,13 +697,13 @@ static void part_set_info(block_device_t *pd, const block_part_info_t *info)
 }
 
 /* The name a partition had before it took Linux's (sata0p0, nvme0n1p0: counted
- * from 0 in the order found), for root= of an older boot entry. */
-static void part_old_name(block_device_t *pd, const block_device_t *parent, int linux_style)
+ * from 0 in the order found, before: how many its disk has already), for root=
+ * of an older boot entry. */
+static void part_old_name(block_device_t *pd, const block_device_t *parent, int linux_style, int before)
 {
     const char *disk = parent->alias[0] ? parent->alias : linux_style ? "" : parent->name;
-    int before = 0, a = 0;
+    int a = 0;
     if (!disk[0]) return;
-    for (int i = 0; i < dev_cnt; i++) before += devices[i]->parent == parent;
     while (disk[a] && a < (int)sizeof(pd->alias) - 5) { pd->alias[a] = disk[a]; a++; }
     pd->alias[a++] = 'p';
     if (before >= 100) { pd->alias[0] = '\0'; return; }
@@ -732,9 +732,13 @@ block_device_t *block_partition_add(block_device_t *parent, uint64_t start_lba,
     /* Probed again (a hot-plug disk given new media): the same name keeps its
      * device, node and index, and takes the new extent. */
     block_device_t *pd = NULL;
+    int before = 0;
     uint64_t f = spin_lock_irq(&block_lock);
-    for (int i = 0; i < dev_cnt && !pd; i++)
-        if (devices[i]->parent == parent && strcmp(devices[i]->name, nm) == 0) pd = devices[i];
+    for (int i = 0; i < dev_cnt && !pd; i++) {
+        if (devices[i]->parent != parent) continue;
+        before++;
+        if (strcmp(devices[i]->name, nm) == 0) pd = devices[i];
+    }
     if (pd) {
         part_priv_t *op = pd->priv;
         op->start = start_lba;
@@ -762,7 +766,7 @@ block_device_t *block_partition_add(block_device_t *parent, uint64_t start_lba,
 
     memset(pd, 0, sizeof(*pd));
     memcpy(pd->name, nm, sizeof(nm));
-    part_old_name(pd, parent, linux_style);
+    part_old_name(pd, parent, linux_style, before);
 
     pd->size_blocks = nr_sectors;
     pd->read        = part_read;
