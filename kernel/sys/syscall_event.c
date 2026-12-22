@@ -227,78 +227,62 @@ static long sys_eventfd2(unsigned int initval, int flags)
 typedef struct {
     int        clockid;
     int        flags;
+    struct timeq_node due;   /* its next expiry (CLOCK_MONOTONIC ns), in timerfd_q while armed and not parked */
     uint64_t   interval_ns;  /* 0 = one-shot */
-    uint64_t   expire_ns;    /* absolute CLOCK_MONOTONIC ns, 0 = disarmed */
-    uint64_t   expirations;  /* accumulated un-read expirations */
-    spinlock_t lock;
+    uint64_t   expirations;  /* not yet read */
+    uint8_t    parked;       /* due again while the last was unread: goes on when that is read */
+    uint8_t    polled;       /* poll, select or epoll has looked at it */
     wait_queue_t rd_wait;
-} timerfd_t;
+} timerfd_t;                 /* all of it under timerfd_lock; poll goes without */
 
-
-static timerfd_t **timerfd_table;
-static int         timerfd_cap;
-static int         timerfd_cnt;
-static spinlock_t  timerfd_lock = SPINLOCK_INIT;
-
-static void timerfd_register(timerfd_t *t)
-{
-    uint64_t f = spin_lock_irq(&timerfd_lock);
-    if (timerfd_cnt >= timerfd_cap) {
-        int nc = timerfd_cap ? timerfd_cap * 2 : 16;
-        timerfd_t **nb = kmalloc((size_t)nc * sizeof(timerfd_t *));
-        if (nb) {
-            memset(nb, 0, (size_t)nc * sizeof(timerfd_t *));
-            if (timerfd_table) {
-                memcpy(nb, timerfd_table,
-                       (size_t)timerfd_cap * sizeof(timerfd_t *));
-                kfree(timerfd_table);
-            }
-            timerfd_table = nb;
-            timerfd_cap   = nc;
-        }
-    }
-    for (int i = 0; i < timerfd_cap; i++) {
-        if (!timerfd_table[i]) { timerfd_table[i] = t; timerfd_cnt++; break; }
-    }
-    spin_unlock_irq(&timerfd_lock, f);
-}
-
-static void timerfd_unregister(timerfd_t *t)
-{
-    uint64_t f = spin_lock_irq(&timerfd_lock);
-    for (int i = 0; i < timerfd_cap; i++) {
-        if (timerfd_table[i] == t) { timerfd_table[i] = NULL; timerfd_cnt--; break; }
-    }
-    spin_unlock_irq(&timerfd_lock, f);
-}
+static struct timeq timerfd_q;
+static spinlock_t   timerfd_lock = SPINLOCK_INIT;
 
 /* From the timer service thread (kernel/sys/syscall_timer.c): count the due
- * expirations, wake readers and pollers, and say when the next one is due. */
+ * expirations, wake readers and pollers, and say when the next one is due. The
+ * lock is held for one at a time; close takes it out under it, then frees it. */
 uint64_t timerfd_run_due(uint64_t now)
 {
-    uint64_t soonest = ~0ULL;
-    uint64_t f = spin_lock_irq(&timerfd_lock);
-    for (int i = 0; i < timerfd_cap; i++) {
-        timerfd_t *t = timerfd_table[i];
-        if (!t || !t->expire_ns) continue;
-        uint64_t tf2 = spin_lock_irq(&t->lock);
-        if (t->expire_ns <= now) {
-            if (t->interval_ns) {   /* every period gone by counts, as Linux */
-                uint64_t late = (now - t->expire_ns) / t->interval_ns;
-                t->expirations += late + 1;
-                t->expire_ns += (late + 1) * t->interval_ns;
-            } else {
-                t->expirations++;
-                t->expire_ns = 0;
-            }
-            wake_up(&t->rd_wait);
-            poll_notify();   /* a poll or epoll on it, not only a read */
+    for (;; cond_resched()) {
+        uint64_t f = spin_lock_irq(&timerfd_lock);
+        struct timeq_node *n = timeq_due(&timerfd_q, now);
+        if (!n) {
+            uint64_t next = timeq_next(&timerfd_q);
+            spin_unlock_irq(&timerfd_lock, f);
+            return next;
         }
-        if (t->expire_ns && t->expire_ns < soonest) soonest = t->expire_ns;
-        spin_unlock_irq(&t->lock, tf2);
+        timerfd_t *t = avl_entry(n, timerfd_t, due);
+        if (t->expirations) {
+            t->parked = 1;
+            timeq_del(&timerfd_q, n);
+        } else {
+            uint64_t times = 1;
+            if (t->interval_ns) {   /* every period gone by counts, as Linux */
+                times += (now - n->at) / t->interval_ns;
+                timeq_set(&timerfd_q, n, n->at + times * t->interval_ns);
+            } else {
+                timeq_del(&timerfd_q, n);
+            }
+            __atomic_store_n(&t->expirations, times, __ATOMIC_SEQ_CST);
+            wake_up(&t->rd_wait);
+            /* a poll or epoll on it, not only a read: either this sees that one
+             * looked, or it sees the expiry */
+            if (__atomic_load_n(&t->polled, __ATOMIC_SEQ_CST)) poll_notify_key(t);
+        }
+        spin_unlock_irq(&timerfd_lock, f);
     }
-    spin_unlock_irq(&timerfd_lock, f);
-    return soonest;
+}
+
+/* A parked one goes on: the periods gone by since count too. Its next expiry, for
+ * ptimer_service_by; ~0 when it was not parked. timerfd_lock held. */
+static uint64_t timerfd_go_on(timerfd_t *t, uint64_t now)
+{
+    if (!t->parked) return ~0ULL;
+    uint64_t times = now > t->due.at ? (now - t->due.at) / t->interval_ns + 1 : 0;
+    t->parked = 0;
+    t->expirations += times;
+    timeq_set(&timerfd_q, &t->due, t->due.at + times * t->interval_ns);
+    return t->due.at;
 }
 
 static ssize_t timerfd_read_vfs(vfs_file_t *file, void *buf, size_t len)
@@ -306,18 +290,20 @@ static ssize_t timerfd_read_vfs(vfs_file_t *file, void *buf, size_t len)
     if (len < 8) return -EINVAL;
     timerfd_t *t = (timerfd_t *)file->inode->priv;
     while (1) {
-        uint64_t f = spin_lock_irq(&t->lock);
+        uint64_t f = spin_lock_irq(&timerfd_lock);
         if (t->expirations > 0) {
+            uint64_t at = timerfd_go_on(t, mono_ns());
             uint64_t val = t->expirations;
             t->expirations = 0;
-            spin_unlock_irq(&t->lock, f);
-            return fop_copy_to(buf, &val, 8) ? -14 : 8;
+            spin_unlock_irq(&timerfd_lock, f);
+            if (at != ~0ULL) ptimer_service_by(at);
+            return fop_copy_to(buf, &val, 8) ? -EFAULT : 8;
         }
         if (file->flags & O_NONBLOCK) {
-            spin_unlock_irq(&t->lock, f);
+            spin_unlock_irq(&timerfd_lock, f);
             return -EAGAIN;
         }
-        sleep_on_locked(&t->rd_wait, &t->lock, f);
+        sleep_on_locked(&t->rd_wait, &timerfd_lock, f);
         if (task_has_actionable_signal()) return -EINTR;
     }
 }
@@ -325,16 +311,16 @@ static ssize_t timerfd_read_vfs(vfs_file_t *file, void *buf, size_t len)
 static int timerfd_poll_vfs(vfs_file_t *file)
 {
     timerfd_t *t = (timerfd_t *)file->inode->priv;
-    uint64_t f = spin_lock_irq(&t->lock);
-    uint64_t exp = t->expirations;
-    spin_unlock_irq(&t->lock, f);
-    return exp ? 0x0001 : 0;
+    __atomic_store_n(&t->polled, 1, __ATOMIC_SEQ_CST);   /* from now on its expiries reach poll_wq */
+    return __atomic_load_n(&t->expirations, __ATOMIC_SEQ_CST) ? 0x0001 : 0;
 }
 
 static int timerfd_close_vfs(vfs_file_t *file)
 {
     timerfd_t   *t  = (timerfd_t *)file->inode->priv;
-    timerfd_unregister(t);
+    uint64_t f = spin_lock_irq(&timerfd_lock);
+    timeq_del(&timerfd_q, &t->due);
+    spin_unlock_irq(&timerfd_lock, f);
     kfree(t);
     file->inode->priv = NULL;   /* vfs_close frees the inode (avoid double free) */
     return 0;
@@ -342,6 +328,7 @@ static int timerfd_close_vfs(vfs_file_t *file)
 
 static vfs_fops_t timerfd_fops = {
     .anon_name = "[timerfd]",
+    .poll_keyed = 1,
     .read  = timerfd_read_vfs,
     .poll  = timerfd_poll_vfs,
     .close = timerfd_close_vfs,
@@ -355,12 +342,12 @@ static long sys_timerfd_create(int clockid, int flags)
     if (clockid != CLOCK_REALTIME && clockid != CLOCK_MONOTONIC && clockid != CLOCK_BOOTTIME)
         return -EINVAL;
     if (flags & ~(O_NONBLOCK | O_CLOEXEC)) return -EINVAL;
+    if (ptimer_service_start()) return -ENOMEM;
     timerfd_t *t = kmalloc(sizeof(*t));
     if (!t) return -ENOMEM;
     memset(t, 0, sizeof(*t));
     t->clockid = clockid;
     t->flags   = flags;
-    t->lock    = (spinlock_t)SPINLOCK_INIT;
     wait_queue_init(&t->rd_wait);
 
     vfs_inode_t *in = kmalloc(sizeof(*in));
@@ -377,14 +364,9 @@ static long sys_timerfd_create(int clockid, int flags)
     f->flags    = anon_file_flags(flags);
     f->refcount = 0;   /* fd_alloc takes the +1; a single close() then frees */
 
-    /* Before the fd exists: a sibling closing it first would free t, and the
-     * registration would leave the tick walking a dangling pointer. */
-    timerfd_register(t);
-
     process_t *p = task_current();
     int fd = fd_alloc(p->fds, f);
     if (fd < 0) {
-        timerfd_unregister(t);
         kfree(f); kfree(in); kfree(t);
         return fd == -1 ? -12 : fd;
     }
@@ -408,6 +390,17 @@ static timerfd_t *fd_to_timerfd(int fd, vfs_file_t **held, long *err)
     return (timerfd_t *)f->inode->priv;
 }
 
+/* t's setting as timerfd_gettime gives it; timerfd_lock held */
+static void timerfd_left(const timerfd_t *t, uint64_t now, linux_itimerspec_t *o)
+{
+    uint64_t left = t->due.queued && t->due.at > now ? t->due.at - now : 0;
+    if (t->parked) left = t->interval_ns - (now > t->due.at ? (now - t->due.at) % t->interval_ns : 0);
+    o->it_value.tv_sec     = (int64_t)(left / 1000000000UL);
+    o->it_value.tv_nsec    = (int64_t)(left % 1000000000UL);
+    o->it_interval.tv_sec  = (int64_t)(t->interval_ns / 1000000000UL);
+    o->it_interval.tv_nsec = (int64_t)(t->interval_ns % 1000000000UL);
+}
+
 static long sys_timerfd_settime(int fd, int flags,
                                 const linux_itimerspec_t *unew,
                                 linux_itimerspec_t *uold)
@@ -425,33 +418,16 @@ static long sys_timerfd_settime(int fd, int flags,
     if (!t) return terr;
 
 
-    uint64_t new_interval_ns = (uint64_t)kn.it_interval.tv_sec * 1000000000UL
-                               + (uint64_t)kn.it_interval.tv_nsec;
-    uint64_t new_value_ns    = (uint64_t)kn.it_value.tv_sec    * 1000000000UL
-                               + (uint64_t)kn.it_value.tv_nsec;
+    uint64_t new_interval_ns = ns_capped(kn.it_interval.tv_sec, kn.it_interval.tv_nsec);
+    uint64_t new_value_ns    = ns_capped(kn.it_value.tv_sec, kn.it_value.tv_nsec);
 
-    uint64_t now = mono_ns();
-    if (uold) {
-        linux_itimerspec_t ko = {{0,0},{0,0}};
-        if (t->expire_ns > now) {
-            uint64_t rem_ns = t->expire_ns - now;
-            ko.it_value.tv_sec  = (int64_t)(rem_ns / 1000000000UL);
-            ko.it_value.tv_nsec = (int64_t)(rem_ns % 1000000000UL);
-        }
-        ko.it_interval.tv_sec  = (int64_t)(t->interval_ns / 1000000000UL);
-        ko.it_interval.tv_nsec = (int64_t)(t->interval_ns % 1000000000UL);
-        if (copy_to_user(uold, &ko, sizeof(ko)) != 0) { fput(tf); return -EFAULT; }
-    }
-
-    uint64_t lf = spin_lock_irq(&t->lock);
-    t->interval_ns = new_interval_ns;
-    t->expirations = 0;
-    if (new_value_ns == 0) {
-        t->expire_ns = 0;  /* disarm */
-    } else if (flags & 1 /* TFD_TIMER_ABSTIME */) {
+    uint64_t now = mono_ns(), at = 0;
+    if (new_value_ns && !(flags & 1 /* TFD_TIMER_ABSTIME */)) {
+        at = now + new_value_ns;
+    } else if (new_value_ns) {
         /* an instant on the timer's own clock; CLOCK_REALTIME moves onto the
          * monotonic one (a later settimeofday does not move it) */
-        uint64_t at = new_value_ns;
+        at = new_value_ns;
         int64_t tno = timens_offset_ns(t->clockid);   /* the namespace's clock to the host's */
         if (tno) at = (int64_t)at > tno ? (uint64_t)((int64_t)at - tno) : now;
         if (t->clockid == CLOCK_REALTIME) {
@@ -463,15 +439,20 @@ static long sys_timerfd_settime(int fd, int flags,
             uint64_t off = (uint64_t)bs * 1000000000UL + (uint64_t)bn;
             at = at > off ? at - off : now;
         }
-        t->expire_ns = at ? at : 1;
-    } else {
-        t->expire_ns = now + new_value_ns;
     }
-    int armed = t->expire_ns != 0;
-    spin_unlock_irq(&t->lock, lf);
+
+    linux_itimerspec_t ko;
+    uint64_t f = spin_lock_irq(&timerfd_lock);
+    timerfd_left(t, now, &ko);
+    t->interval_ns = new_interval_ns;
+    t->expirations = 0;
+    t->parked = 0;
+    if (new_value_ns) timeq_set(&timerfd_q, &t->due, at);
+    else              timeq_del(&timerfd_q, &t->due);   /* disarm */
+    spin_unlock_irq(&timerfd_lock, f);
     fput(tf);
-    if (armed) ptimer_service_kick();
-    return 0;
+    if (new_value_ns) ptimer_service_by(at);
+    return uold && copy_to_user(uold, &ko, sizeof(ko)) ? -EFAULT : 0;
 }
 
 static long sys_timerfd_gettime(int fd, linux_itimerspec_t *ucur)
@@ -481,19 +462,13 @@ static long sys_timerfd_gettime(int fd, linux_itimerspec_t *ucur)
     timerfd_t *t = fd_to_timerfd(fd, &tf, &terr);
     if (!t) return terr;
 
-    linux_itimerspec_t ko = {{0,0},{0,0}};
+    linux_itimerspec_t ko;
     uint64_t now = mono_ns();
-    uint64_t lf = spin_lock_irq(&t->lock);
-    if (t->expire_ns > now) {
-        uint64_t rem_ns = t->expire_ns - now;
-        ko.it_value.tv_sec  = (int64_t)(rem_ns / 1000000000UL);
-        ko.it_value.tv_nsec = (int64_t)(rem_ns % 1000000000UL);
-    }
-    ko.it_interval.tv_sec  = (int64_t)(t->interval_ns / 1000000000UL);
-    ko.it_interval.tv_nsec = (int64_t)(t->interval_ns % 1000000000UL);
-    spin_unlock_irq(&t->lock, lf);
+    uint64_t f = spin_lock_irq(&timerfd_lock);
+    timerfd_left(t, now, &ko);
+    spin_unlock_irq(&timerfd_lock, f);
     fput(tf);   /* ko is a copy: the file may go now */
-    return copy_to_user(ucur, &ko, sizeof(ko)) ? -14 : 0;
+    return copy_to_user(ucur, &ko, sizeof(ko)) ? -EFAULT : 0;
 }
 
 /* ── memfd_create ────────────────────────────────────────── */

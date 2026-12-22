@@ -59,7 +59,8 @@ static void sigq_append_locked(process_t *t, sigqueue_t *q)
 }
 
 /* Pop the oldest queued siginfo for `sig` (head is lowest-signo, FIFO within).
- * Caller holds sched_lock. Returns 1 and fills *out if found. */
+ * Caller holds sched_lock. Returns 1 and fills *out if found, -1 for a timer's
+ * that the timer's new setting made stale: it is off the queue, and nothing. */
 static int sigq_pop_locked(process_t *p, int sig, sigqueue_t *out)
 {
 	sigqueue_t **pp = &p->sigq_head, *prev = NULL;
@@ -70,8 +71,8 @@ static int sigq_pop_locked(process_t *p, int sig, sigqueue_t *out)
 			p->sigq_count--;
 			*out = *q;
 			kfree(q);
-			if (out->si_code == SI_TIMER_ABI) {   /* -1: a stale timer signal, dropped */
-				int o = ptimer_delivered((int)out->si_pid, (uint32_t)out->si_uid);
+			if (out->timer) {   /* its overrun count is taken now, at delivery */
+				int o = ptimer_delivered(p->tgid, (int)out->si_pid, (uint32_t)out->si_uid);
 				if (o < 0) return -1;
 				out->si_uid = (uid_t)o;
 			}
@@ -90,6 +91,13 @@ static int sigq_has_locked(process_t *p, int sig)
 	return 0;
 }
 
+/* An entry of p goes undelivered: its timer, if it is one's, goes on. Caller holds
+ * sched_lock. */
+static void sigq_undelivered(process_t *p, const sigqueue_t *q)
+{
+	if (q->timer) (void)ptimer_delivered(p->tgid, (int)q->si_pid, (uint32_t)q->si_uid);
+}
+
 void sigqueue_drop(process_t *p)
 {
 	uint64_t f = spin_lock_irq(&sched_lock);
@@ -97,8 +105,25 @@ void sigqueue_drop(process_t *p)
 	p->sigq_head = p->sigq_tail = NULL;
 	p->sigq_count = 0;
 	p->sig_from_valid = 0;
+	for (sigqueue_t *t = q; t; t = t->next) sigq_undelivered(p, t);
 	spin_unlock_irq(&sched_lock, f);
 	while (q) { sigqueue_t *n = q->next; kfree(q); q = n; }
+}
+
+/* What is pending of `bits` on t is cancelled. Caller holds sched_lock. */
+void sig_cancel_locked(process_t *t, uint64_t bits)
+{
+	t->sig_pending &= ~bits;
+	t->sig_from_valid &= ~(uint32_t)bits;
+	sigqueue_t **pp = &t->sigq_head, *last = NULL;
+	for (sigqueue_t *q; (q = *pp); ) {
+		if (!(SIG_BIT(q->si_signo) & bits)) { last = q; pp = &q->next; continue; }
+		*pp = q->next;
+		t->sigq_count--;
+		sigq_undelivered(t, q);
+		kfree(q);
+	}
+	t->sigq_tail = last;
 }
 
 #define STOP_SIG_MASK (SIG_BIT(SIGSTOP) | SIG_BIT(SIGTSTP) | \
@@ -110,15 +135,13 @@ void sigqueue_drop(process_t *p)
 static void sig_cont_stop_locked(process_t *t, int sig)
 {
 	if (sig == SIGCONT) {
-		t->sig_pending &= ~STOP_SIG_MASK;
-		sig_from_forget(t, STOP_SIG_MASK);
+		sig_cancel_locked(t, STOP_SIG_MASK);
 		if (t->job_stopped) {
 			t->job_stopped = 0;
 			t->job_continued = 1;
 		}
 	} else if (sig_default_stop(sig)) {
-		t->sig_pending &= ~SIG_BIT(SIGCONT);
-		sig_from_forget(t, SIG_BIT(SIGCONT));
+		sig_cancel_locked(t, SIG_BIT(SIGCONT));
 	}
 }
 
@@ -147,13 +170,6 @@ static int sig_from_take_locked(process_t *t, int sig, sigqueue_t *si)
 	si->si_pid   = f->si_pid;
 	si->si_uid   = f->si_uid;
 	si->si_value = f->si_value;
-	/* a POSIX timer's signal: its overrun count is taken now, at delivery;
-	 * -1 for one the timer's new setting made stale: the caller drops it */
-	if (si->si_code == SI_TIMER_ABI) {
-		int o = ptimer_delivered((int)si->si_pid, (uint32_t)si->si_uid);
-		if (o < 0) return -1;
-		si->si_uid = (uid_t)o;
-	}
 	return 1;
 }
 
@@ -176,6 +192,31 @@ int sig_take_locked(process_t *t, int sig, sigqueue_t *si)
 	if (!have) have = sig_from_take_locked(t, sig, si);
 	sig_bit_settle_locked(t, sig);
 	return have;
+}
+
+/* The signal that process tgid's timer id posted in setting gen is no more to be
+ * delivered (id -1: none of its timers'): the timer was set again or is gone. */
+void task_signal_timer_drop(pid_t tgid, int id, uint32_t gen)
+{
+	uint64_t f = spin_lock_irq(&sched_lock);
+	process_t *s = proctab[0];
+	for (process_t *t = s->next; t && t != s; t = t->next) {
+		if (t->tgid != tgid || !t->sigq_head) continue;
+		sigqueue_t **pp = &t->sigq_head, *last = NULL;
+		for (sigqueue_t *q; (q = *pp); ) {
+			if (!q->timer || (id >= 0 && ((int)q->si_pid != id || (uint32_t)q->si_uid != gen))) {
+				last = q;
+				pp = &q->next;
+				continue;
+			}
+			*pp = q->next;
+			t->sigq_count--;
+			sig_bit_settle_locked(t, q->si_signo);
+			kfree(q);
+		}
+		t->sigq_tail = last;
+	}
+	spin_unlock_irq(&sched_lock, f);
 }
 
 /* SIGCHLD to t for child c's end, filled as Linux does: si_code CLD_EXITED,
@@ -294,18 +335,20 @@ static int target_refuses_locked(process_t *s, process_t *t, int sig)
 	return task_pid_nr_ns(s, t->pid_ns) != 0;   /* the sender is inside */
 }
 
-int task_signal_info(process_t *p, int sig, int si_code, pid_t si_pid,
-                     uid_t si_uid, uint64_t si_value, int thread_directed)
+static int signal_info(process_t *p, int sig, int si_code, pid_t si_pid,
+                       uid_t si_uid, uint64_t si_value, int thread_directed, int timer)
 {
 	if (!p || sig <= 0 || sig > NSIG) return -EINVAL;
 	if (target_refuses_locked(task_current(), p, sig)) return 0;   /* as Linux: no error */
 
-	/* Standard signals coalesce — the bitmask is sufficient and the siginfo is
-	 * synthesized on delivery. Only RT signals queue. */
-	int is_rt = (sig >= SIGRTMIN && sig <= SIGRTMAX);
+	/* Standard signals coalesce: the bit and one record of the sender do. A
+	 * real-time signal queues, and so does every timer's, as Linux: a timer posts
+	 * its next only after the last was delivered, so two timers with one signal
+	 * may not share an instance (the second never fired again). */
+	int queues = timer || (sig >= SIGRTMIN && sig <= SIGRTMAX);
 
 	sigqueue_t *q = NULL;
-	if (is_rt) {
+	if (queues) {
 		q = kmalloc(sizeof(*q));
 		if (!q && si_code != SI_USER) return -EAGAIN;
 	}
@@ -317,9 +360,15 @@ int task_signal_info(process_t *p, int sig, int si_code, pid_t si_pid,
 		q->si_pid   = si_pid;
 		q->si_uid   = si_uid;
 		q->si_value = si_value;
+		q->timer    = timer;
 	}
 
 	uint64_t f = spin_lock_irq(&sched_lock);
+	if (timer && !ptimer_current(p->tgid, (int)si_pid, (uint32_t)si_uid)) {
+		spin_unlock_irq(&sched_lock, f);
+		kfree(q);
+		return 0;
+	}
 
 	process_t *target = p;
 	if (!thread_directed) {
@@ -343,7 +392,7 @@ int task_signal_info(process_t *p, int sig, int si_code, pid_t si_pid,
 	 * EAGAIN past it, where Ranix's fixed 256 let the signals through */
 	uint64_t qcap = target->rlim_set ? target->rlim_cur[RLIMIT_SIGPENDING] : SIGQUEUE_MAX;
 	if (qcap > SIGQUEUE_HARD) qcap = SIGQUEUE_HARD;
-	if (q && target->sigq_count >= qcap) {
+	if (q && !timer && target->sigq_count >= qcap) {   /* a timer's place was counted when it was made */
 		if (si_code != SI_USER) {
 			spin_unlock_irq(&sched_lock, f);
 			kfree(q);
@@ -353,13 +402,25 @@ int task_signal_info(process_t *p, int sig, int si_code, pid_t si_pid,
 		q = NULL;
 	}
 	if (q) sigq_append_locked(target, q);
-	sig_from_note_locked(target, sig, si_code, si_pid, si_uid, si_value);
+	else   sig_from_note_locked(target, sig, si_code, si_pid, si_uid, si_value);
 	target->sig_pending |= SIG_BIT(sig);
 	if (sig == SIGKILL && !target->kill_posted_at) target->kill_posted_at = kernel_ticks ? kernel_ticks : 1;
 	sig_cont_stop_locked(target, sig);
 	sig_wake_locked(target);
 	spin_unlock_irq(&sched_lock, f);
 	return 0;
+}
+
+int task_signal_info(process_t *p, int sig, int si_code, pid_t si_pid,
+                     uid_t si_uid, uint64_t si_value, int thread_directed)
+{
+	return signal_info(p, sig, si_code, si_pid, si_uid, si_value, thread_directed, 0);
+}
+
+/* The signal of p's POSIX timer id, fired in its setting gen. -EAGAIN: no memory. */
+int task_signal_timer(process_t *p, int sig, int id, uint32_t gen, uint64_t si_value, int thread_directed)
+{
+	return signal_info(p, sig, SI_TIMER_ABI, (pid_t)id, (uid_t)gen, si_value, thread_directed, 1);
 }
 
 /* Process-directed signal (kill(2)): POSIX delivers it to *any one* thread of

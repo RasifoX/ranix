@@ -904,6 +904,8 @@ check "c-passsec"      "OK"  "$(timeout 20 /bin/test_passsec 2>&1 | last)"
 check "c-unixdgramq"   "OK"  "$(timeout 20 /bin/test_unixdgramq 2>&1 | last)"
 check "c-hrstale"      "OK"  "$(timeout 30 /bin/test_hrstale 2>&1 | last)"
 check "c-sigqleft"     "OK"  "$(timeout 30 /bin/test_sigqleft 2>&1 | last)"
+MT=$(timeout 60 /bin/test_manytimers 2>&1); echo "$MT" | grep -v "^OK$" | sed 's/^/  manytimers: /'
+check "c-manytimers"   "OK"  "$(echo "$MT" | last)"
 FS=$(timeout 60 /bin/test_finesleep 2>&1); echo "$FS" | grep -v "^OK$" | sed 's/^/  finesleep: /'
 check "c-finesleep"    "OK"  "$(echo "$FS" | last)"
 check "c-fifoopen"     "OK"  "$(timeout 60 /bin/test_fifoopen 2>&1 | last)"

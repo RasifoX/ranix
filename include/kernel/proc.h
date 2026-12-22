@@ -85,6 +85,7 @@ typedef struct sigqueue {
 	int       si_code;
 	pid_t     si_pid;
 	uid_t     si_uid;
+	int       timer;      /* a POSIX timer's: si_pid is its id, si_uid the setting it fired in, until it is taken */
 	uint64_t  si_value;   /* union sigval (sival_int / sival_ptr) */
 } sigqueue_t;
 
@@ -519,6 +520,7 @@ void       itimer_real_set(process_t *p, uint64_t value, uint64_t interval);
 uint64_t   itimer_real_left_ns(const process_t *p);
 void       task_sleep_unlock(spinlock_t *lock, uint64_t lock_flags);
 void       task_wake(process_t *p);
+void       task_wake_locked(process_t *p);   /* the caller holds sched_lock */
 void       task_wake_no_resched(process_t *p);
 int        task_has_actionable_signal(void);
 int        task_has_actionable_signal_but(uint64_t but);
@@ -573,9 +575,12 @@ int        task_is_ns_init(process_t *t);   /* nr 1 of its pid namespace */
  * standard one keeps it unless the signal is already pending.
  * thread_directed != 0 targets the exact thread `p`; otherwise it is process-
  * directed (any eligible thread of p's group). Returns 0 or -EAGAIN on overflow. */
-int        ptimer_delivered(int id, uint32_t gen);   /* a POSIX timer's signal delivered: its overrun count, latched; -1 stale (drop it) */
+int        ptimer_current(pid_t tgid, int id, uint32_t gen);     /* is POSIX timer id still in the setting its signal fired in? */
+int        ptimer_delivered(pid_t tgid, int id, uint32_t gen);   /* a POSIX timer's signal is off the queue: its overrun count, latched; -1 stale (drop it) */
 int        task_signal_info(process_t *p, int sig, int si_code, pid_t si_pid,
                             uid_t si_uid, uint64_t si_value, int thread_directed);
+int        task_signal_timer(process_t *p, int sig, int id, uint32_t gen, uint64_t si_value, int thread_directed);
+void       task_signal_timer_drop(pid_t tgid, int id, uint32_t gen);
 void       sigqueue_drop(process_t *p);   /* free all queued siginfo (exec/exit) */
 /* A standard signal's pending bit was cleared without taking it: drop its sender
  * too, or the next kernel-posted instance would report it. Under sched_lock. */
@@ -601,11 +606,7 @@ int  pidfd_fdinfo(vfs_file_t *f, char *buf, size_t sz);   /* fdinfo Pid:/NSpid: 
 void pidfd_bind(int fd, pid_t pid);    /* pid as the caller numbers it */
 void pidfd_unreserve(int fd);
 int  sig_take_locked(process_t *t, int sig, sigqueue_t *si);   /* one instance off t, its bit with the last: signal.c */
-
-static inline void sig_from_forget(process_t *t, uint64_t bits)
-{
-	t->sig_from_valid &= (uint32_t)~bits;
-}
+void sig_cancel_locked(process_t *t, uint64_t bits);           /* what is pending of bits is dropped */
 /* Job-control background-I/O check for a controlling tty. `tty`/`tty_fops`
  * identify the terminal; `pgrp` is its foreground group. Returns 0 to proceed,
  * 1 to retry (the caller stopped and was continued), or -EIO. `sig` is SIGTTIN

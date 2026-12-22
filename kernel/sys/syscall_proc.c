@@ -1124,21 +1124,29 @@ void ranix_times_at(uint64_t ns, int64_t *msec, int64_t *mnsec, int64_t *rsec, i
 /* CPU time consumed by the current task: process_t.ticks counts timer ticks
  * the task was running on-CPU (sched.c). */
 /* CPU ticks of one thread, or of its whole thread group: the live threads
- * plus what exited threads left on the leader (proc.c folds them there). */
-static uint64_t cpu_ticks_of(process_t *t, int whole_group, int user_only)
+ * plus what exited threads left on the leader (proc.c folds them there).
+ * Caller holds sched_lock. */
+static uint64_t cpu_ticks_locked(process_t *t, int whole_group, int user_only)
 {
 	/* one thread: its own counter. The process: its live threads, and the
 	 * leader's record of the ended ones (dead_utime/dead_stime) */
 	if (!whole_group) return user_only ? t->utime_ticks : t->ticks;
 	uint64_t sum = 0;
 	int tg = t->tgid;
-	uint64_t f = spin_lock_irq(&sched_lock);
 	for (int i = task_next(0); i >= 0; i = task_next(i + 1)) {
 		process_t *q = task_peek_locked(i);
 		if (!q || q->magic != PROC_MAGIC || q->tgid != tg || q->state == PROC_DEAD) continue;
 		sum += q->utime_ticks + (user_only ? 0 : q->stime_ticks);
 		if (q->pid == q->tgid) sum += q->dead_utime_ticks + (user_only ? 0 : q->dead_stime_ticks);
 	}
+	return sum;
+}
+
+static uint64_t cpu_ticks_of(process_t *t, int whole_group, int user_only)
+{
+	if (!whole_group) return cpu_ticks_locked(t, 0, user_only);   /* one word: no lock */
+	uint64_t f = spin_lock_irq(&sched_lock);
+	uint64_t sum = cpu_ticks_locked(t, 1, user_only);
 	spin_unlock_irq(&sched_lock, f);
 	return sum;
 }
@@ -2646,7 +2654,8 @@ static void exec_reset_signals(process_t *p)
 		if (p->sighand->actions[i].sa_handler != (void (*)(int))1 /* SIG_IGN */)
 			p->sighand->actions[i] = (sigaction_t){0};
 	}
-	ptimer_drop(p->tgid);   /* POSIX timers do not survive exec (Linux exit_itimers) */
+	ptimer_drop(p->tgid);   /* POSIX timers do not survive exec (Linux exit_itimers), nor do their signals */
+	task_signal_timer_drop(p->tgid, -1, 0);
 }
 
 /* apply credentials: suid/sgid set to new euid/egid after exec */

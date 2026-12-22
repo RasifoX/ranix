@@ -1703,15 +1703,20 @@ void task_sleep_until(uint64_t deadline) {
 
 /* task_exit -> kernel/proc.c */
 
+/* task_wake for a caller that holds sched_lock */
+void task_wake_locked(process_t *p)
+{
+	if (!p || p->state != PROC_SLEEPING) return;
+	p->state = PROC_READY;
+	p->sleeping_on_queue = 0;
+	if (!p->on_cpu) runqueue_add(p);
+	arch_get_cpu_ctx()->need_resched = 1;
+}
+
 void task_wake(process_t *p)
 {
 	uint64_t f = spin_lock_irq(&sched_lock);
-	if (p && p->state == PROC_SLEEPING) {
-		p->state = PROC_READY;
-		p->sleeping_on_queue = 0;
-		if (!p->on_cpu) runqueue_add(p);
-		arch_get_cpu_ctx()->need_resched = 1;
-	}
+	task_wake_locked(p);
 	spin_unlock_irq(&sched_lock, f);
 }
 

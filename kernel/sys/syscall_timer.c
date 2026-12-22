@@ -3,50 +3,127 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 /*
- * POSIX per-process timers (timer_create and friends). Expiry runs in one kernel
- * thread, not the tick: posting a real-time signal allocates. Times are kept on
- * the monotonic clock, so an absolute CLOCK_REALTIME time is converted when set;
- * a later settimeofday does not move an armed timer. The thread sleeps to the
- * earliest expiry on the one-shot timer (a tick where there is none); with
- * nothing armed it sleeps a second, so arming must wake it: the
- * kick flag and the wait queue, both under ptimer_lock, make that wakeup one a
- * thread between its scan and its sleep cannot miss.
+ * POSIX per-process timers (timer_create and friends), and the service thread that
+ * ends them and the timerfds (syscall_event.c). Expiry is not in the tick: posting
+ * a signal allocates. Times are kept on the monotonic clock, so an absolute
+ * CLOCK_REALTIME time is converted when set; a later settimeofday does not move an
+ * armed timer.
+ *
+ * A process that makes timers has a ptimer_proc: its timers by id, how many there
+ * are and the next id. Whatever is armed, anybody's, is in one queue by when to look
+ * at it, so the service touches what is due and nothing else, however many there
+ * are. It sleeps to the first of them on the one-shot timer (a tick where there is
+ * none) and is woken only for something sooner than it sleeps to.
+ *
+ * A periodic timer that is due again while its signal still waits, or its timerfd is
+ * unread, is parked: out of the queue until the signal is delivered or the timerfd
+ * read, when what it missed is counted from the clock, as on Linux. One of a
+ * nanosecond that nobody attends to kept the service busy for good.
  */
 #include <kernel/sync.h>
+#include <kernel/lib/timeq.h>
 
-#define PTIMER_MAX    256
 #define NS            1000000000ULL
+#define PTIMER_LOOK   10000000ULL   /* ns: how often what nothing tells of is looked at */
 #define SIGEV_SIGNAL_ 0
 #define SIGEV_NONE_   1
 #define SIGEV_THREAD_ 2   /* a signal to the process; the thread is libc's business */
 #define SIGEV_THREAD_ID_ 4
 
+/* an object in a tree of them by number */
+struct by_id { struct avl_node n; int id; };
+
 typedef struct {
-	int      used, id;
+	struct by_id node;        /* among its process's, by timer_t */
+	struct timeq_node look;   /* in ptimer_q while armed and not parked */
 	pid_t    tgid, tid;       /* tid: SIGEV_THREAD_ID's target, else 0 */
 	int      sig, notify, clock;
 	uint64_t value;           /* si_value */
 	pid_t    cpu_tid;         /* a CPU-time timer: the thread (clock 3) or process (2) whose time counts */
 	uint8_t  cpu_user;        /* CPUCLOCK_VIRT: user time only */
+	uint8_t  posted;          /* its signal is, and not yet delivered */
+	uint8_t  parked;          /* came due while its signal waited: goes on when that is delivered */
+	uint8_t  again;           /* its signal is still to be posted: there was no memory */
+	uint64_t cpu_seen;        /* a CPU-time timer's clock when last looked at */
 	uint64_t next_ns;         /* on the timer's clock (monotonic, or CPU time); 0 = disarmed */
 	uint64_t interval_ns;
 	int      overrun;         /* timer_getoverrun: the count its last delivered signal carried */
 	int      overrun_acc;     /* expiries missed since its signal was queued */
-	uint8_t  queued;          /* its signal is posted and not yet delivered */
 	uint32_t gen;             /* its setting: each timer_settime moves it; a signal carries the one it fired in */
 } ptimer_t;
+
+struct ptimer_proc {
+	struct by_id node;        /* in ptimer_procs, by tgid */
+	struct avl_root timers;
+	int count, next_id;
+};
 
 typedef struct { int64_t sec, nsec; } kts_t;
 typedef struct { kts_t interval, value; } kits_t;
 
-static ptimer_t   ptimers[PTIMER_MAX];
-static spinlock_t ptimer_lock = SPINLOCK_INIT;
-static wait_queue_t ptimer_wq = WAIT_QUEUE_INIT;
-static int        ptimer_kick;    /* a timer was armed since the last scan began */
-static int        ptimer_started;
-static int        ptimer_next_id = 1;
+static struct avl_root ptimer_procs;       /* all of these under ptimer_lock, which nests inside sched_lock */
+static struct timeq    ptimer_q;
+static spinlock_t      ptimer_lock = SPINLOCK_INIT;
+static wait_queue_t    ptimer_wq = WAIT_QUEUE_INIT;
+static process_t      *ptimer_task;        /* the service */
+static uint64_t        ptimer_until;       /* it sleeps to this; 0: it is awake */
+static int             ptimer_kick;        /* something was armed since it last began to look */
 
-static ptimer_t *ptimer_find(int id);
+static struct by_id *by_id_find(const struct avl_root *r, int id)
+{
+	struct avl_node *c = r->node;
+	while (c && avl_entry(c, struct by_id, n)->id != id)
+		c = id > avl_entry(c, struct by_id, n)->id ? c->right : c->left;
+	return c ? avl_entry(c, struct by_id, n) : NULL;
+}
+
+/* 0: the number is taken */
+static int by_id_add(struct avl_root *r, struct by_id *b)
+{
+	struct avl_node *parent = NULL, *c = r->node;
+	int right = 0;
+	while (c) {
+		int id = avl_entry(c, struct by_id, n)->id;
+		if (id == b->id) return 0;
+		parent = c;
+		right = b->id > id;
+		c = right ? c->right : c->left;
+	}
+	avl_link(r, &b->n, parent, right, NULL);
+	return 1;
+}
+
+/* Process tgid's timers, and its timer id; NULL if there are none. ptimer_lock held. */
+static struct ptimer_proc *ptimer_proc_of(pid_t tgid)
+{
+	struct by_id *b = by_id_find(&ptimer_procs, (int)tgid);
+	return b ? avl_entry(b, struct ptimer_proc, node) : NULL;
+}
+
+static ptimer_t *ptimer_of(pid_t tgid, int id)
+{
+	struct ptimer_proc *pp = ptimer_proc_of(tgid);
+	struct by_id *b = pp ? by_id_find(&pp->timers, id) : NULL;
+	return b ? avl_entry(b, ptimer_t, node) : NULL;
+}
+
+static ptimer_t *ptimer_find(int id) { return ptimer_of(task_current()->tgid, id); }
+
+/* t leaves its process and the queue; the caller frees it. ptimer_lock held. */
+static void ptimer_unlink(struct ptimer_proc *pp, ptimer_t *t)
+{
+	timeq_del(&ptimer_q, &t->look);
+	avl_erase(&pp->timers, &t->node.n, NULL);
+	pp->count--;
+}
+
+/* s seconds and n nanoseconds, neither negative, in nanoseconds: at most 2^63 - 1, as
+ * Linux. "Never" given as the largest time_t wrapped, and was over at once. */
+static uint64_t ns_capped(int64_t s, int64_t n)
+{
+	const uint64_t max = ~0ULL >> 1;
+	return (uint64_t)s >= max / NS ? max : (uint64_t)s * NS + (uint64_t)n;
+}
 
 static uint64_t ptimer_now(void)
 {
@@ -58,8 +135,8 @@ static uint64_t ptimer_now(void)
 /* CPU-time timers (CLOCK_PROCESS_CPUTIME_ID 2, CLOCK_THREAD_CPUTIME_ID 3), as
  * Linux: they run on the process's or the thread's CPU time. timer_create
  * refused both (LTP timer_settime01-03). CPU time has no instant on the
- * monotonic clock to sleep to, so with one armed the service looks every 10 ms,
- * where Linux looks at each tick. Read without ptimer_lock: sched_lock. */
+ * monotonic clock to sleep to: such a timer is looked at again when its end can
+ * come at the soonest (ptimer_queue). Read without ptimer_lock: sched_lock. */
 static int ptimer_is_cpu(int clock) { return clock == 2 || clock == 3; }
 
 static uint64_t ptimer_cpu_now(int clock, pid_t who, int user)
@@ -68,6 +145,13 @@ static uint64_t ptimer_cpu_now(int clock, pid_t who, int user)
 	uint64_t ticks = p ? cpu_ticks_of(p, clock == 2, user) : 0;
 	proc_put(p);
 	return ticks * (NS / TIMER_HZ);
+}
+
+/* The same for a caller that holds sched_lock. */
+static uint64_t ptimer_cpu_now_locked(const ptimer_t *t)
+{
+	process_t *p = task_peek_locked(t->cpu_tid);
+	return p && p->magic == PROC_MAGIC ? cpu_ticks_locked(p, t->clock == 2, t->cpu_user) * (NS / TIMER_HZ) : 0;
 }
 
 /* now on timer id's clock: CPU time for a CPU-time timer, else monotonic */
@@ -82,20 +166,43 @@ static uint64_t ptimer_clock_now(int id)
 	return ptimer_is_cpu(clock) ? ptimer_cpu_now(clock, who, user) : ptimer_now();
 }
 
-/* The timer service: POSIX timers and timerfds expire here, the thread sleeping
- * to the earliest of them on the one-shot timer, so they fire when set rather
- * than on a tick. Started by the first timer_create or armed timerfd. */
 static void ptimer_thread(void);
 
-static void ptimer_service_kick(void)
+/* The service runs from the first timer_create, timerfd_create or limit on CPU time
+ * on. -ENOMEM: it cannot, and a timer would never end. */
+static int ptimer_service_start(void)
+{
+	static mutex_t starting = MUTEX_INIT;
+	static int started;
+	if (__atomic_load_n(&started, __ATOMIC_ACQUIRE)) return 0;
+	mutex_lock(&starting);
+	if (!started && proc_create("ptimer", ptimer_thread) > 0) __atomic_store_n(&started, 1, __ATOMIC_RELEASE);
+	mutex_unlock(&starting);
+	return started ? 0 : -ENOMEM;
+}
+
+/* Something comes due at `at` that did not before: must the service be woken, not to
+ * sleep past it? ptimer_lock held. */
+static int ptimer_sooner(uint64_t at)
+{
+	int wake = at < ptimer_until;
+	if (wake) ptimer_until = 0;
+	ptimer_kick = 1;
+	return wake;
+}
+
+static void ptimer_service_by(uint64_t at)
 {
 	uint64_t f = spin_lock_irq(&ptimer_lock);
-	int start = !ptimer_started;
-	ptimer_started = 1;
-	ptimer_kick = 1;
+	int wake = ptimer_sooner(at);
 	spin_unlock_irq(&ptimer_lock, f);
-	if (start) proc_create("ptimer", ptimer_thread);
-	else       wake_up(&ptimer_wq);
+	if (wake) task_wake(ptimer_task);
+}
+
+/* The service looks at once: at a leap second that is due, or a limit. */
+static void ptimer_service_kick(void)
+{
+	if (!ptimer_service_start()) ptimer_service_by(0);
 }
 
 /* RLIMIT_CPU, as Linux: past the soft limit a process gets SIGXCPU, once a CPU
@@ -145,111 +252,160 @@ static int rlimit_cpu_scan(void)
 	return watched;
 }
 
-static void ptimer_thread(void)
+/* Queue t by when to look at it next, or take it out when it is not armed; one without
+ * a signal is in no queue, who asks for it brings it up to date. Its own clock is at
+ * `own`. The end of a CPU-time timer cannot come sooner than with every CPU on its
+ * process, or its thread on one: it is looked at then, and one whose process stands
+ * still every PTIMER_LOOK, as nothing tells when that goes on. Returns the time, ~0
+ * for none. ptimer_lock held. */
+static uint64_t ptimer_queue(ptimer_t *t, uint64_t now, uint64_t own)
 {
-	uint64_t rlim_scan_at = 0;
-	for (;;) {
-		uint64_t mono = ptimer_now();
-		ntp_leap_check();   /* a leap second steps the clock even with nobody reading it */
-		if (mono >= rlim_scan_at) {
-			rlim_scan_at = mono + NS;
-			uint32_t g = __atomic_load_n(&ptimer_rlim_gen, __ATOMIC_ACQUIRE);
-			ptimer_rlim_idle = rlimit_cpu_scan() ? g - 1 : g;   /* only the service thread writes it */
-		}
-		uint64_t f = spin_lock_irq(&ptimer_lock);
-		ptimer_kick = 0;
-		spin_unlock_irq(&ptimer_lock, f);
-		uint64_t now = ptimer_now();
-		uint64_t soonest = timerfd_run_due(now);
-		int cpu_armed = 0;
-		for (int i = 0; i < PTIMER_MAX; i++) {
-			uint64_t f = spin_lock_irq(&ptimer_lock);
-			ptimer_t *t = &ptimers[i];
-			ptimer_t c = *t;
-			spin_unlock_irq(&ptimer_lock, f);
-			if (!c.used || !c.next_ns) continue;
-			/* a CPU-time timer's now, read outside ptimer_lock */
-			uint64_t tnow = ptimer_is_cpu(c.clock) ? ptimer_cpu_now(c.clock, c.cpu_tid, c.cpu_user) : now;
-			f = spin_lock_irq(&ptimer_lock);
-			int fire = 0;
-			if (!t->used || t->id != c.id) { spin_unlock_irq(&ptimer_lock, f); continue; }
-			if (t->used && t->next_ns) {
-				if (t->next_ns <= tnow) {
-					/* As Linux: while its signal waits to be delivered the timer
-					 * queues no other, it counts the expiries it misses; the
-					 * delivery takes the count (ptimer_delivered). The count of
-					 * each firing replaced the last, so a handler that ran late
-					 * read the latest firing's, not its own (c-overrun under
-					 * load: 115716 for INT_MAX). */
-					uint64_t late = 0;
-					if (t->interval_ns) {
-						late = (tnow - t->next_ns) / t->interval_ns;
-						t->next_ns += (late + 1) * t->interval_ns;
-					} else {
-						t->next_ns = 0;
-					}
-					if (t->notify == SIGEV_NONE_) {
-						/* no signal: nothing to count against */
-					} else if (t->queued) {
-						uint64_t acc = (uint64_t)t->overrun_acc + late + 1;
-						t->overrun_acc = acc > 0x7fffffff ? 0x7fffffff : (int)acc;
-					} else {
-						t->overrun_acc = late > 0x7fffffff ? 0x7fffffff : (int)late;
-						t->queued = 1;
-						fire = 1;
-					}
-				}
-			}
-			if (t->used && t->next_ns) {
-				if (ptimer_is_cpu(t->clock)) cpu_armed = 1;
-				else if (t->next_ns < soonest) soonest = t->next_ns;
-			}
-			c = *t;
-			spin_unlock_irq(&ptimer_lock, f);
-			if (!fire) continue;
-			process_t *p = proc_get(c.tid ? c.tid : c.tgid);
-			if (p && p->tgid == c.tgid)
-				/* si_uid carries the setting it fired in; delivery puts the overrun there */
-				task_signal_info(p, c.sig, SI_TIMER_ABI, (pid_t)c.id, (uid_t)c.gen,
-				                 c.value, c.tid != 0);
-			proc_put(p);
-		}
-		if (cpu_armed && now + 10000000ULL < soonest) soonest = now + 10000000ULL;
-		/* RLIMIT_CPU is looked at each second whatever else is due: a timerfd
-		 * minutes away set the sleep, and on Casper setrlimit06's child spun
-		 * its 20 s without a signal */
-		if (__atomic_load_n(&ptimer_rlim_gen, __ATOMIC_ACQUIRE) != ptimer_rlim_idle && rlim_scan_at < soonest)
-			soonest = rlim_scan_at;
-		if (__atomic_load_n(&g_leap_at, __ATOMIC_ACQUIRE) && now + NS / 10 < soonest)
-			soonest = now + NS / 10;   /* a leap second due: look 10 times a second */
-		/* A slot armed after it was scanned left ptimer_kick set: scan again.
-		 * Otherwise sleep, released atomically with the lock, so a later arm's
-		 * wake_up finds this thread on the queue. */
-		f = spin_lock_irq(&ptimer_lock);
-		if (ptimer_kick) {
-			spin_unlock_irq(&ptimer_lock, f);
-			continue;
-		}
-		if (soonest == ~0ULL) sleep_on_locked_until(&ptimer_wq, &ptimer_lock, f, kernel_ticks + TIMER_HZ);
-		else                  sleep_on_locked_until_ns(&ptimer_wq, &ptimer_lock, f, soonest);
+	uint64_t at = t->next_ns;
+	if (!at || t->notify == SIGEV_NONE_) {
+		timeq_del(&ptimer_q, &t->look);
+		return ~0ULL;
 	}
+	if (ptimer_is_cpu(t->clock)) {
+		uint64_t left = at > own ? at - own : 0, least = own == t->cpu_seen ? PTIMER_LOOK : NS / TIMER_HZ;
+		if (t->clock == 2) left /= (unsigned)smp_ncpus;
+		t->cpu_seen = own;
+		at = now + (left > least ? left : least);
+	}
+	timeq_set(&ptimer_q, &t->look, at);
+	return at;
 }
 
-/* exec and the end of a process take their timers with them */
-void ptimer_drop(pid_t tgid)
+/* t's clock is at `own`: on to its first expiry after that. How many went by. */
+static uint64_t ptimer_forward(ptimer_t *t, uint64_t own)
 {
+	if (!t->next_ns || t->next_ns > own) return 0;
+	uint64_t n = 1;
+	if (t->interval_ns) n += (own - t->next_ns) / t->interval_ns;
+	t->next_ns = t->interval_ns ? t->next_ns + n * t->interval_ns : 0;
+	return n;
+}
+
+static void ptimer_missed(ptimer_t *t, uint64_t n)
+{
+	n += (uint64_t)t->overrun_acc;
+	t->overrun_acc = n > 0x7fffffff ? 0x7fffffff : (int)n;
+}
+
+/* Post the signal of t, a copy of a timer that fired. Without memory for it the timer
+ * is looked at again soon: it would wait for a delivery that never comes. */
+static void ptimer_post(const ptimer_t *t)
+{
+	process_t *p = proc_get(t->tid ? t->tid : t->tgid);
+	int r = p && p->tgid == t->tgid ? task_signal_timer(p, t->sig, t->node.id, t->gen, t->value, t->tid != 0) : 0;
+	proc_put(p);
+	if (r != -EAGAIN) return;
+	uint64_t now = ptimer_now();
 	uint64_t f = spin_lock_irq(&ptimer_lock);
-	for (int i = 0; i < PTIMER_MAX; i++)
-		if (ptimers[i].used && ptimers[i].tgid == tgid) ptimers[i].used = 0;
+	ptimer_t *o = ptimer_of(t->tgid, t->node.id);
+	if (o && o->gen == t->gen) {
+		o->posted = 0;
+		o->again = 1;
+		timeq_set(&ptimer_q, &o->look, now + PTIMER_LOOK);
+	}
 	spin_unlock_irq(&ptimer_lock, f);
 }
 
-static ptimer_t *ptimer_find(int id)
+/* Every timer that is due by now, one after another. There may be thousands. */
+static void ptimer_run_due(uint64_t now)
 {
-	pid_t tgid = task_current()->tgid;
-	for (int i = 0; i < PTIMER_MAX; i++)
-		if (ptimers[i].used && ptimers[i].id == id && ptimers[i].tgid == tgid) return &ptimers[i];
-	return NULL;
+	for (;; cond_resched()) {
+		ptimer_t c;
+		int post = 0;
+		uint64_t own = now;
+		uint64_t f = spin_lock_irq(&ptimer_lock);
+		struct timeq_node *n = timeq_due(&ptimer_q, now);
+		ptimer_t *t = n ? avl_entry(n, ptimer_t, look) : NULL;
+		if (t && ptimer_is_cpu(t->clock)) {   /* its clock is read without the lock */
+			c = *t;
+			spin_unlock_irq(&ptimer_lock, f);
+			own = ptimer_cpu_now(c.clock, c.cpu_tid, c.cpu_user);
+			f = spin_lock_irq(&ptimer_lock);
+			t = ptimer_of(c.tgid, c.node.id);
+			if (!t || t->gen != c.gen) { spin_unlock_irq(&ptimer_lock, f); continue; }
+		}
+		if (t && t->posted) {
+			t->parked = 1;
+			timeq_del(&ptimer_q, &t->look);
+		} else if (t) {
+			uint64_t times = ptimer_forward(t, own);
+			post = times || t->again;
+			if (times && !t->again) {   /* the first is the signal's own */
+				t->overrun_acc = 0;
+				times--;
+			}
+			ptimer_missed(t, times);
+			t->again = 0;
+			t->posted = post;
+			ptimer_queue(t, now, own);
+			c = *t;
+		}
+		spin_unlock_irq(&ptimer_lock, f);
+		if (!t) return;
+		if (post) ptimer_post(&c);
+	}
+}
+
+static void ptimer_thread(void)
+{
+	uint64_t limits_at = 0;
+	ptimer_task = task_current();   /* nobody wakes it before it sleeps */
+	for (;; cond_resched()) {   /* a timer of a few ns, its signals taken at once, never lets it sleep */
+		uint64_t f = spin_lock_irq(&ptimer_lock);
+		ptimer_kick = 0;
+		ptimer_until = 0;
+		spin_unlock_irq(&ptimer_lock, f);
+		ntp_leap_check();   /* a leap second steps the clock even with nobody reading it */
+		uint64_t now = ptimer_now();
+		if (now >= limits_at) {
+			limits_at = now + NS;
+			uint32_t g = __atomic_load_n(&ptimer_rlim_gen, __ATOMIC_ACQUIRE);
+			ptimer_rlim_idle = rlimit_cpu_scan() ? g - 1 : g;   /* only this thread writes it */
+		}
+		uint64_t until = timerfd_run_due(now);
+		ptimer_run_due(now);
+		/* RLIMIT_CPU is looked at each second whatever else is due: a timerfd
+		 * minutes away set the sleep, and on Casper setrlimit06's child spun
+		 * its 20 s without a signal */
+		if (__atomic_load_n(&ptimer_rlim_gen, __ATOMIC_ACQUIRE) != ptimer_rlim_idle && limits_at < until)
+			until = limits_at;
+		if (__atomic_load_n(&g_leap_at, __ATOMIC_ACQUIRE) && now + NS / 10 < until)
+			until = now + NS / 10;   /* a leap second due: look 10 times a second */
+		now = ptimer_now();
+		f = spin_lock_irq(&ptimer_lock);
+		if (timeq_next(&ptimer_q) < until) until = timeq_next(&ptimer_q);
+		/* Armed since the look began, or due meanwhile: once more. Else sleep,
+		 * the lock let go with it, so whoever arms something sooner finds this
+		 * thread on the queue. */
+		if (ptimer_kick || until <= now) {
+			spin_unlock_irq(&ptimer_lock, f);
+			continue;
+		}
+		ptimer_until = until;
+		if (until == ~0ULL) sleep_on_locked(&ptimer_wq, &ptimer_lock, f);
+		else                sleep_on_locked_until_ns(&ptimer_wq, &ptimer_lock, f, until);
+	}
+}
+
+/* exec and the end of a process take their timers with them. Its last thread calls
+ * this, so a process sees without the lock that it has none when nobody has. */
+void ptimer_drop(pid_t tgid)
+{
+	if (!__atomic_load_n(&ptimer_procs.node, __ATOMIC_RELAXED)) return;
+	uint64_t f = spin_lock_irq(&ptimer_lock);
+	struct ptimer_proc *pp = ptimer_proc_of(tgid);
+	if (pp) avl_erase(&ptimer_procs, &pp->node.n, NULL);
+	for (struct avl_node *n; pp && (n = pp->timers.node); ) {
+		ptimer_t *t = avl_entry(avl_entry(n, struct by_id, n), ptimer_t, node);
+		ptimer_unlink(pp, t);
+		kfree(t);
+	}
+	spin_unlock_irq(&ptimer_lock, f);
+	if (pp) kfree(pp);
 }
 
 static long sys_timer_delete(int id);
@@ -305,16 +461,20 @@ static long sys_timer_create(int clk, const void *usev, int *uid)
 			ev.tid = global;
 		}
 	}
-	ptimer_service_kick();
-	uint64_t f = spin_lock_irq(&ptimer_lock);
-	ptimer_t *t = NULL;
-	for (int i = 0; i < PTIMER_MAX && !t; i++)
-		if (!ptimers[i].used) t = &ptimers[i];
-	if (!t) { spin_unlock_irq(&ptimer_lock, f); return -EAGAIN; }
+	/* its place counts against RLIMIT_SIGPENDING, as Linux: its signal can then
+	 * always be queued */
+	uint64_t max = p->rlim_set ? p->rlim_cur[RLIMIT_SIGPENDING] : SIGQUEUE_MAX;
+	if (max > SIGQUEUE_HARD) max = SIGQUEUE_HARD;
+	if (ptimer_service_start()) return -EAGAIN;
+	ptimer_t *t = kmalloc(sizeof(*t));
+	struct ptimer_proc *pp, *made = kmalloc(sizeof(*made));
+	if (!t || !made) {
+		if (t) kfree(t);
+		if (made) kfree(made);
+		return -EAGAIN;
+	}
 	memset(t, 0, sizeof(*t));
-	t->used = 1;
-	t->id = ptimer_next_id++;
-	if (ptimer_next_id < 0) ptimer_next_id = 1;
+	memset(made, 0, sizeof(*made));
 	t->tgid = p->tgid;
 	t->clock = clk;
 	/* the creating thread or its process, unless the clock named another */
@@ -322,16 +482,36 @@ static long sys_timer_create(int clk, const void *usev, int *uid)
 	t->cpu_user = cpu_user;
 	t->notify = usev ? ev.notify : SIGEV_SIGNAL_;
 	t->sig = usev ? ev.sig : SIGALRM;
-	t->value = usev ? (uint64_t)(uintptr_t)ev.value.p : (uint64_t)t->id;
 	t->tid = (usev && ev.notify == SIGEV_THREAD_ID_) ? ev.tid : 0;
-	int id = t->id;
+	int id = -1;
+	uint64_t f = spin_lock_irq(&ptimer_lock);
+	pp = ptimer_proc_of(p->tgid);
+	if (!pp) {
+		pp = made;
+		made = NULL;
+		pp->node.id = (int)p->tgid;
+		by_id_add(&ptimer_procs, &pp->node);
+	}
+	if ((uint64_t)pp->count < max) {
+		do {   /* the next that is free: they go round after 2^31 */
+			id = t->node.id = pp->next_id;
+			pp->next_id = id == 0x7fffffff ? 0 : id + 1;
+		} while (!by_id_add(&pp->timers, &t->node));
+		pp->count++;
+		t->value = usev ? (uint64_t)(uintptr_t)ev.value.p : (uint64_t)id;
+	}
 	spin_unlock_irq(&ptimer_lock, f);
+	if (made) kfree(made);
+	if (id < 0) { kfree(t); return -EAGAIN; }
 	if (copy_to_user(uid, &id, sizeof(id)) != 0) { sys_timer_delete(id); return -EFAULT; }
 	return 0;
 }
 
+/* t's setting, its clock at now. One that the service does not look at is brought up
+ * to date, as Linux. A nanosecond is left to one that is due: 0 means disarmed. */
 static void ptimer_read(ptimer_t *t, uint64_t now, kits_t *o)
 {
+	if (t->notify == SIGEV_NONE_ || t->parked) ptimer_missed(t, ptimer_forward(t, now));
 	uint64_t left = t->next_ns > now ? t->next_ns - now : (t->next_ns ? 1 : 0);
 	o->interval.sec = (int64_t)(t->interval_ns / NS);
 	o->interval.nsec = (int64_t)(t->interval_ns % NS);
@@ -347,7 +527,7 @@ static long sys_timer_settime(int id, int flags, const kits_t *unew, kits_t *uol
 	if (n.value.sec < 0 || n.value.nsec < 0 || n.value.nsec >= (int64_t)NS ||
 	    n.interval.sec < 0 || n.interval.nsec < 0 || n.interval.nsec >= (int64_t)NS) return -EINVAL;
 	uint64_t now = ptimer_clock_now(id);   /* the timer's own clock */
-	uint64_t val = (uint64_t)n.value.sec * NS + (uint64_t)n.value.nsec;
+	uint64_t val = ns_capped(n.value.sec, n.value.nsec);
 	uint64_t f = spin_lock_irq(&ptimer_lock);
 	ptimer_t *t = ptimer_find(id);
 	if (!t) { spin_unlock_irq(&ptimer_lock, f); return -EINVAL; }
@@ -374,16 +554,19 @@ static long sys_timer_settime(int id, int flags, const kits_t *unew, kits_t *uol
 	} else if (val) {
 		val += now;
 	}
+	int was = t->posted;
+	uint32_t old = t->gen++;
 	t->next_ns = val;
-	t->interval_ns = val ? (uint64_t)n.interval.sec * NS + (uint64_t)n.interval.nsec : 0;
+	t->interval_ns = val ? ns_capped(n.interval.sec, n.interval.nsec) : 0;
 	t->overrun = 0;
 	t->overrun_acc = 0;
-	t->queued = 0;   /* a signal still pending from before latches nothing */
-	t->gen++;        /* and is dropped at delivery (ptimer_delivered) */
-	int kick = t->next_ns != 0;
-	if (kick) ptimer_kick = 1;
+	t->posted = 0;
+	t->parked = 0;
+	t->again = 0;
+	uint64_t at = ptimer_queue(t, ptimer_now(), now);
 	spin_unlock_irq(&ptimer_lock, f);
-	if (kick) wake_up(&ptimer_wq);        /* idle, it sleeps for a second */
+	if (was) task_signal_timer_drop(task_current()->tgid, id, old);   /* the old setting's, not yet delivered */
+	if (at != ~0ULL) ptimer_service_by(at);
 	if (uold && copy_to_user(uold, &o, sizeof(o)) != 0) return -EFAULT;
 	return 0;
 }
@@ -400,24 +583,40 @@ static long sys_timer_gettime(int id, kits_t *ucur)
 	return copy_to_user(ucur, &o, sizeof(o)) == 0 ? 0 : -14;
 }
 
-/* The signal of timer id, fired in setting gen, is being delivered (the signal
- * code, under sched_lock): the expiries it missed meanwhile become its count,
- * for its siginfo and for timer_getoverrun, and the timer may queue its next
- * one. -1: the timer was set again or deleted since it fired, and the signal is
- * dropped, as Linux (posixtimer_deliver_signal). A firing decided just before a
- * timer_settime posted its signal after it, and the next round's handler took
- * it with the new setting's count, 0 (c-overrun once under load). */
-int ptimer_delivered(int id, uint32_t gen)
+/* The signal of process tgid's timer id, fired in setting gen, is off the queue (the
+ * signal code, under sched_lock): the expiries it missed meanwhile become its count,
+ * for its siginfo and for timer_getoverrun, and the timer goes on. -1: the timer was
+ * set again or deleted since it fired, and the signal is dropped, as Linux. */
+int ptimer_delivered(pid_t tgid, int id, uint32_t gen)
 {
-	int r = -1;
+	int r = -1, wake = 0;
 	uint64_t f = spin_lock_irq(&ptimer_lock);
-	ptimer_t *t = ptimer_find(id);
+	ptimer_t *t = ptimer_of(tgid, id);
 	if (t && t->gen == gen) {
-		t->overrun = t->overrun_acc;
+		t->posted = 0;
+		if (t->parked) {
+			t->parked = 0;
+			uint64_t now = ptimer_now(), own = ptimer_is_cpu(t->clock) ? ptimer_cpu_now_locked(t) : now;
+			ptimer_missed(t, ptimer_forward(t, own));
+			wake = ptimer_sooner(ptimer_queue(t, now, own));
+		}
+		r = t->overrun = t->overrun_acc;
 		t->overrun_acc = 0;
-		t->queued = 0;
-		r = t->overrun;
 	}
+	spin_unlock_irq(&ptimer_lock, f);
+	if (wake) task_wake_locked(ptimer_task);
+	return r;
+}
+
+/* May it still be queued (the signal code, under sched_lock)? Not when the timer was
+ * set again or deleted since it fired: whoever did that looked for its signal to drop,
+ * and it was not there yet. A firing decided just before a timer_settime posted its
+ * signal after it, and the next round's handler took it (c-overrun once under load). */
+int ptimer_current(pid_t tgid, int id, uint32_t gen)
+{
+	uint64_t f = spin_lock_irq(&ptimer_lock);
+	ptimer_t *t = ptimer_of(tgid, id);
+	int r = t && t->gen == gen;
 	spin_unlock_irq(&ptimer_lock, f);
 	return r;
 }
@@ -433,9 +632,13 @@ static long sys_timer_getoverrun(int id)
 
 static long sys_timer_delete(int id)
 {
+	pid_t tgid = task_current()->tgid;
 	uint64_t f = spin_lock_irq(&ptimer_lock);
-	ptimer_t *t = ptimer_find(id);
-	if (t) t->used = 0;
+	ptimer_t *t = ptimer_of(tgid, id);
+	if (t) ptimer_unlink(ptimer_proc_of(tgid), t);
 	spin_unlock_irq(&ptimer_lock, f);
-	return t ? 0 : -22;
+	if (!t) return -EINVAL;
+	if (t->posted) task_signal_timer_drop(tgid, id, t->gen);
+	kfree(t);
+	return 0;
 }

@@ -1597,10 +1597,7 @@ static void exit_hangup_session(process_t *p)
 	for (process_t *t = hs->next; t && t != hs; t = t->next) {
 		if (t->ctty == dead_ctty && t->sid == dead_sid && t != p) {
 			t->sig_pending |= SIG_BIT(SIGHUP) | SIG_BIT(SIGCONT);
-			t->sig_pending &= ~(SIG_BIT(SIGTSTP) | SIG_BIT(SIGTTIN) |
-			                    SIG_BIT(SIGTTOU));
-			sig_from_forget(t, SIG_BIT(SIGTSTP) | SIG_BIT(SIGTTIN) |
-			                   SIG_BIT(SIGTTOU));
+			sig_cancel_locked(t, SIG_BIT(SIGTSTP) | SIG_BIT(SIGTTIN) | SIG_BIT(SIGTTOU));
 			if (t->job_stopped) { t->job_stopped = 0; t->job_continued = 1; }
 			if (t->state == PROC_SLEEPING) {
 				t->state = PROC_READY;
