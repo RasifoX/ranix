@@ -3,8 +3,10 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 /* ptrace(2)'s view of an aarch64 thread: user_pt_regs. */
+#include <kernel/hal.h>
 #include <kernel/proc.h>
 #include <kernel/ptrace.h>
+#include <asm/fpsimd.h>
 #include <asm/ptrace.h>
 
 void arch_ptrace_get_regs(const process_t *t, const arch_context_t *c, ptrace_regs_t *ur)
@@ -46,6 +48,19 @@ void arch_ptrace_single_step(arch_context_t *c, int step)
 	else if (step == STEP_NONE) c->spsr &= ~PSTATE_SS;
 }
 
-/* the Q registers are not handed to a tracer yet */
-void *arch_ptrace_fpregs(process_t *t, arch_context_t *c, size_t *len) { (void)t; (void)c; *len = 0; return 0; }
-void  arch_ptrace_fpregs_written(process_t *t, arch_context_t *c) { (void)t; (void)c; }
+/* user_fpsimd_state. A task that stopped a moment ago may still be on its way off its
+ * CPU, with the registers there: the switch puts them into its memory. */
+#define LEAVING_SPINS 100000
+void *arch_ptrace_fpregs(process_t *t, arch_context_t *c, size_t *len)
+{
+	(void)c;
+	for (int n = 0; n < LEAVING_SPINS && __atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE); n++) cpu_relax();
+	*len = sizeof(fpsimd_state_t);
+	return &task_fpsimd(t)->st;
+}
+
+void arch_ptrace_fpregs_written(process_t *t, arch_context_t *c)
+{
+	(void)c;
+	task_fpsimd_changed(t);
+}

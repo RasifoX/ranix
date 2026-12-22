@@ -45,6 +45,7 @@
 #define PTRACE_EVENT_SECCOMP 7
 #define NT_PRSTATUS 1
 #define NT_FPREGSET 2
+#define FPREGS_MAX  528   /* the largest set of an architecture: aarch64's */
 
 /* user_regs_struct as this ABI lays it out (asm/ptrace.h) */
 #include <asm/ptrace.h>
@@ -358,7 +359,7 @@ static int ptrace_set_regs(process_t *tracee, const ptrace_regs_t *ur)
  * as nothing may fault under sched_lock. -EINVAL: no image a tracer can see. */
 static int ptrace_fpregs(process_t *tracee, void *user, size_t *n, int write)
 {
-	uint8_t buf[ARCH_PTRACE_FP_BYTES];
+	uint8_t buf[FPREGS_MAX];
 	uint64_t f;
 	size_t len = 0;
 	if (*n > sizeof buf) *n = sizeof buf;
@@ -367,6 +368,7 @@ static int ptrace_fpregs(process_t *tracee, void *user, size_t *n, int write)
 	if (r) return r;
 	arch_context_t *c = ptrace_frame(tracee);
 	void *fp = c ? arch_ptrace_fpregs(tracee, c, &len) : NULL;
+	KASSERT(len <= sizeof buf);
 	if (*n > len) *n = len;
 	if (fp && write) {
 		memcpy(fp, buf, *n);

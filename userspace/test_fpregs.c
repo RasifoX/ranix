@@ -9,7 +9,8 @@
  * them. The call sleeps on an idle CPU, waits for another program with other values
  * on the same CPU, moves to another CPU, gets a signal whose handler overwrites
  * them, or forks: the child starts with its parent's values, whatever the parent
- * does to its own before the child first runs. exec starts from the reset state. */
+ * does to its own before the child first runs. Or it stops the program for a tracer,
+ * which reads them and puts others in their place. exec starts from the reset state. */
 #define _GNU_SOURCE
 #include <sched.h>
 #include <signal.h>
@@ -17,7 +18,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ptrace.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -65,6 +68,7 @@ static long call(long nr, long a0, long a1, long a2, long a3, const regs_t *in, 
 	  "v29", "v30", "v31");
 	return x0;
 }
+typedef struct { uint64_t v[NVEC][2]; uint32_t flags, ctl, reserved[2]; } user_t;    /* NT_PRFPREG */
 static void control(regs_t *r, unsigned seed) { r->ctl = (seed & 3u) << 22 | (seed & 4u) << 22; r->flags = seed & 0x1f; }
 static uint64_t control_now(void) { uint64_t c; __asm__ volatile("mrs %0, fpcr" : "=r"(c)); return c & CTL_MASK; }
 static void control_set(uint64_t c) { __asm__ volatile("msr fpcr, %0" :: "r"(c)); }
@@ -104,12 +108,16 @@ static long call(long nr, long a0, long a1, long a2, long a3, const regs_t *in, 
 	out->flags = 0;
 	return rax;
 }
+typedef struct { uint8_t x87[24]; uint32_t ctl, ctl_mask; uint8_t st[128]; uint64_t v[NVEC][2]; uint8_t reserved[96]; } user_t;
 static void control(regs_t *r, unsigned seed) { r->ctl = CTL_RESET | (seed & 3u) << 13 | (seed & 4u) << 13 | (seed & 0x1f); r->flags = 0; }
 static uint64_t control_now(void) { uint32_t c; __asm__ volatile("stmxcsr %0" : "=m"(c)); return c & CTL_MASK; }
 static void control_set(uint64_t v) { uint32_t c = (uint32_t)v; __asm__ volatile("ldmxcsr %0" :: "m"(c)); }
 #endif
 
 #ifdef NVEC
+#ifndef NT_PRFPREG
+#define NT_PRFPREG 2
+#endif
 static int fails;
 
 static void fill(regs_t *r, unsigned seed)
@@ -251,6 +259,58 @@ static void test_move(void)
 	pin(0);
 }
 
+/* The tracer is on the program's CPU in one round and on another in the next, so what it
+ * writes has to win over registers that are still in the CPU they were last used on. */
+#define TRACED 60
+static void test_tracer(void)
+{
+	regs_t in, out, seen;
+	user_t u;
+	int st, n = (int)sysconf(_SC_NPROCESSORS_ONLN);
+	pid_t p = fork();
+	if (!p) {
+		ptrace(PTRACE_TRACEME, 0, 0, 0);
+		for (int r = 0; r < TRACED; r++) {
+			fill(&in, 11000 + r);
+			fill(&seen, 12000 + r);
+			call(SYS_kill, getpid(), SIGSTOP, 0, 0, &in, &out);
+			if (differ("what a tracer wrote", r, &seen, &out)) _exit(1);
+		}
+		_exit(0);
+	}
+	for (int r = 0; r < TRACED; r++) {
+		struct iovec v = { &u, sizeof u };
+		if (n > 1) pin(r & 1);
+		if (waitpid(p, &st, 0) != p || !WIFSTOPPED(st)) break;
+		memset(&seen, 0, sizeof seen);
+		if (ptrace(PTRACE_GETREGSET, p, (void *)NT_PRFPREG, &v) || v.iov_len != sizeof u) {
+			printf("FAIL a tracer gets %zu bytes of registers, not %zu\n", v.iov_len, sizeof u);
+			fails++;
+			break;
+		}
+		memcpy(seen.v, u.v, sizeof seen.v);
+		seen.ctl = u.ctl;
+#ifdef __aarch64__
+		seen.flags = u.flags;
+#endif
+		fill(&in, 11000 + r);
+		if (differ("what a tracer reads", r, &in, &seen)) { fails++; break; }
+		fill(&in, 12000 + r);
+		memcpy(u.v, in.v, sizeof u.v);
+		u.ctl = (uint32_t)in.ctl;
+#ifdef __aarch64__
+		u.flags = (uint32_t)in.flags;
+#endif
+		if (ptrace(PTRACE_SETREGSET, p, (void *)NT_PRFPREG, &v)) { printf("FAIL a tracer cannot write them\n"); fails++; break; }
+		ptrace(PTRACE_CONT, p, 0, 0);
+		st = -1;
+	}
+	pin(0);
+	if (fails) kill(p, SIGKILL);
+	if (WIFSTOPPED(st) || st == -1) waitpid(p, &st, 0);
+	if (st && !fails) { printf("FAIL the traced program ended with %#x\n", st); fails++; }
+}
+
 static void test_exec(const char *self)
 {
 	int st;
@@ -277,6 +337,7 @@ int main(int argc, char **argv)
 	test_fork();
 	test_signal();
 	test_move();
+	test_tracer();
 	test_exec(argv[0]);
 	if (fails) return 1;
 	printf("OK\n");
