@@ -549,30 +549,30 @@ void task_signal_pgrp(pid_t pgrp, int sig)
 	spin_unlock_irq(&sched_lock, f);
 }
 
-/* Does group pgrp have a live member in session sid? */
-int task_pgrp_in_session(pid_t pgrp, pid_t sid)
+/* Does t no longer count in its process group and session? A thread does not once
+ * it has ended, a process once it has been waited for, or has ended and nobody will
+ * wait: a group is there until then (POSIX, process group lifetime). A shell puts
+ * the second program of a pipeline in the group of the first when that one may be
+ * done already. */
+static int task_gone(const process_t *t)
+{
+	return (t->state == PROC_DEAD || t->state == PROC_ZOMBIE) && (t->pid != t->tgid || t->reaped || t->autoreap);
+}
+
+/* Has group pgrp a member, in session sid (< 0: any)? */
+static int pgrp_has_member(pid_t pgrp, pid_t sid)
 {
 	uint64_t f = spin_lock_irq(&sched_lock);
 	process_t *sentinel = proctab[0];
 	int found = 0;
-	for (process_t *t = sentinel->next; t && t != sentinel; t = t->next) {
-		if (t->pgrp == pgrp && t->sid == sid && t->state != PROC_DEAD && t->state != PROC_ZOMBIE) { found = 1; break; }
-	}
+	for (process_t *t = sentinel->next; t && t != sentinel && !found; t = t->next)
+		found = t->pgrp == pgrp && (sid < 0 || t->sid == sid) && !task_gone(t);
 	spin_unlock_irq(&sched_lock, f);
 	return found;
 }
 
-/* Some process (a zombie not yet reaped included, as on Linux) is in group pgrp. */
-int task_pgrp_exists(pid_t pgrp)
-{
-	uint64_t f = spin_lock_irq(&sched_lock);
-	process_t *sentinel = proctab[0];
-	int found = 0;
-	for (process_t *t = sentinel->next; t && t != sentinel; t = t->next)
-		if (t->pgrp == pgrp && t->state != PROC_DEAD) { found = 1; break; }
-	spin_unlock_irq(&sched_lock, f);
-	return found;
-}
+int task_pgrp_in_session(pid_t pgrp, pid_t sid) { return pgrp_has_member(pgrp, sid); }
+int task_pgrp_exists(pid_t pgrp)                { return pgrp_has_member(pgrp, -1); }
 
 int task_in_group(process_t *p, gid_t g)
 {
@@ -636,7 +636,8 @@ void task_signal_all_users(int sig)
 
 /* kill(2) to process group pgrp, or with pgrp == 0 to every process except the
  * sender's own and its pid namespace's init. Only tasks the sender's namespace
- * can see count, even for a group that spans namespaces. sig 0 only probes.
+ * can see count, even for a group that spans namespaces; one that has ended and is
+ * not waited for counts too, and gets nothing. sig 0 only probes.
  * Returns 0, -ESRCH (no target) or -EPERM (no target it may signal). */
 int task_kill_many(process_t *s, pid_t pgrp, int sig)
 {
@@ -647,14 +648,15 @@ int task_kill_many(process_t *s, pid_t pgrp, int sig)
 	uint64_t f = spin_lock_irq(&sched_lock);
 	process_t *sentinel = proctab[0];
 	for (process_t *t = sentinel->next; t && t != sentinel; t = t->next) {
-		if (t->state == PROC_DEAD || t->state == PROC_ZOMBIE) continue;
+		if (task_gone(t)) continue;
+		int ended = t->state == PROC_DEAD || t->state == PROC_ZOMBIE;
 		int nr = task_pid_nr_ns(t, ns);
 		if (!nr) continue;
 		if (pgrp ? t->pgrp != pgrp : (nr == 1 || t->tgid == s->tgid)) continue;
 		seen++;
 		if (!signal_may_send(s, t, sig)) continue;
 		sent++;
-		process_t *x = sig && !target_refuses_locked(s, t, sig) ? pgrp_member_target_locked(t, sig) : NULL;
+		process_t *x = sig && !ended && !target_refuses_locked(s, t, sig) ? pgrp_member_target_locked(t, sig) : NULL;
 		if (x) {
 			sig_from_note_locked(x, sig, SI_USER, sig_sender_pid(who, t),
 			                     (uid_t)from_kuid(t->user_ns, s->uid), 0);
@@ -683,7 +685,7 @@ int task_prio_many(process_t *s, int which, uint32_t key, int set, int nice,
 	uint64_t f = spin_lock_irq(&sched_lock);
 	process_t *sentinel = proctab[0];
 	for (process_t *t = sentinel->next; t && t != sentinel; t = t->next) {
-		if (t->state == PROC_DEAD || t->state == PROC_ZOMBIE) continue;
+		if (task_gone(t)) continue;
 		if (!task_pid_nr_ns(t, ns)) continue;
 		if (which == 1 ? (uint32_t)t->pgrp != key : (uint32_t)t->uid != key) continue;
 		if (!set) {
@@ -880,7 +882,7 @@ long tty_check_fg(void *tty, int need_ctty, pid_t nr, pid_t *out)
 	uint64_t f = spin_lock_irq(&sched_lock);
 	process_t *head = proctab[0];
 	for (process_t *t = head->next; t && t != head; t = t->next) {
-		if (t->pgrp != pgrp) continue;
+		if (t->pgrp != pgrp || task_gone(t)) continue;
 		r = t->sid == p->sid ? 0 : -1; /* EPERM */
 		break;
 	}

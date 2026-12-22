@@ -1974,6 +1974,8 @@ check "c-tlbspaces" "OK" "$(timeout 120 /bin/test_tlbspaces 2>&1 | last)"
 # ── interactive shell over a pts (line discipline + job control) ──────────────
 check "c-ptyshell" "OK" "$(timeout 20 /bin/test_ptyshell 2>/dev/null | last)"
 check "tty-pgrp"   "OK" "$(timeout 15 /bin/test_tty_pgrp 2>/dev/null | last)"
+# a group whose leader has ended and is not waited for can still be joined and given the terminal
+check "pgrp-zombie" "OK" "$(timeout 30 /bin/test_pgrpzombie 2>/dev/null | last)"
 check "c-waitnohang" "OK" "$(timeout 60 /bin/test_waitnohang 2>&1 | last)"
 
 # ── curl over loopback (real curl binary, mbedTLS backend) ────────────────────
