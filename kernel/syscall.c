@@ -563,6 +563,7 @@ static long struct_from_user(void *dst, size_t ksize, const void *usrc, size_t u
 #include "sys/syscall_compat.c"
 #include "sys/syscall_time32.c"
 #include "sys/syscall_ids16.c"
+#include "sys/syscall_old32.c"
 
 void syscall_eintr_final(void)
 {

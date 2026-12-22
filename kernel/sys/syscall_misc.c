@@ -1058,11 +1058,8 @@ static long sys_rt_sigpending(uint64_t *uset, size_t sigsetsize)
 	return sigset_to_user_n(uset, pending, sigsetsize) == 0 ? 0 : -14;
 }
 
-static long sys_rt_sigsuspend(const uint64_t *unewmask, size_t sigsetsize)
+static long sigsuspend_with(uint64_t newmask)
 {
-	if (!sigset_size_ok(sigsetsize)) return -EINVAL;   /* as Linux */
-	uint64_t newmask;
-	if (sigset_from_user(&newmask, unewmask) != 0) return -EFAULT;
 	process_t *p = task_current();
 	p->sig_saved_mask = p->sig_mask;
 	p->sig_mask = newmask & ~(SIG_BIT(SIGKILL) | SIG_BIT(SIGSTOP));
@@ -1070,6 +1067,14 @@ static long sys_rt_sigsuspend(const uint64_t *unewmask, size_t sigsetsize)
 	while (!(p->sig_pending & ~p->sig_mask) && !task_must_freeze(p))
 		task_sleep_if(!(p->sig_pending & ~p->sig_mask) && !task_must_freeze(p));
 	return -EINTR;
+}
+
+static long sys_rt_sigsuspend(const uint64_t *unewmask, size_t sigsetsize)
+{
+	if (!sigset_size_ok(sigsetsize)) return -EINVAL;   /* as Linux */
+	uint64_t newmask;
+	if (sigset_from_user(&newmask, unewmask) != 0) return -EFAULT;
+	return sigsuspend_with(newmask);
 }
 
 /* kp is a resolved kernel-absolute path. dev = major:minor for char/block. */
