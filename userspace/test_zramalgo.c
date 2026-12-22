@@ -19,6 +19,7 @@
 
 #define ALGO "/sys/block/zram0/comp_algorithm"
 #define SIZE "/sys/block/zram0/disksize"
+#define RESET "/sys/block/zram0/reset"
 
 static int put(const char *path, const char *v)
 {
@@ -74,7 +75,7 @@ int main(void)
 	unsigned long long orig = 0, compr = 0;
 	if (!get("/sys/block/zram0/mm_stat", buf, sizeof buf)) sscanf(buf, "%llu %llu", &orig, &compr);
 	if (!orig || compr >= orig) { printf("FAIL mm_stat: %llu bytes kept in %llu\n", orig, compr); bad++; }
-	put(SIZE, "0");
+	if ((r = put(RESET, "1"))) { printf("FAIL reset: %s\n", strerror(-r)); bad++; }
 	if ((r = put(ALGO, first))) { printf("FAIL back to %s: %s\n", first, strerror(-r)); bad++; }
 	if (bad) return 1;
 	puts("OK");

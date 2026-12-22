@@ -76,10 +76,5 @@ struct block_device;
 void     zram_init(void);
 int      zram_owns(struct block_device *dev);
 void     zram_discard(struct block_device *dev, uint64_t lba);   /* a page's storage is not needed */
-int      zram_set_disksize(uint64_t bytes);                      /* 0 or -EBUSY/-ENOMEM */
-uint64_t zram_disksize(void);
-void     zram_mm_stat(uint64_t v[8]);                            /* /sys/block/zram0/mm_stat */
-int      zram_algo_show(char *buf, int cap);                     /* comp_algorithm: "[lzr] lz4\n" */
-int      zram_algo_set(const char *name, size_t n);              /* 0, -EINVAL unknown, -EBUSY sized */
 
 #endif

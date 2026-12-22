@@ -18,6 +18,18 @@ struct scsi_req;
  * not). The queue/write_cache file shows it, as Linux's. */
 enum { BLOCK_CACHE_UNSAID, BLOCK_CACHE_THROUGH, BLOCK_CACHE_BACK };
 
+/* A driver's own files in its device's directory (/sys/block/zram0/disksize),
+ * beside the ones every disk has. A file is written whole, the newline of a
+ * shell's echo included. */
+struct block_device;
+typedef struct block_attr {
+    const char *name;
+    uint32_t    mode;   /* permission bits; without show or store the file takes no read or no write */
+    int       (*show)(struct block_device *dev, char *buf, int cap);              /* length or -errno */
+    int       (*store)(struct block_device *dev, const char *val, size_t len);    /* 0 or -errno */
+} block_attr_t;
+#define BLOCK_ATTR_MAX 24
+
 typedef struct block_device {
     char     name[32];
     char     alias[16];   /* the name Ranix gave it before Linux's (sata0, ata1, usb0, sata0p2): root= still finds it */
@@ -75,6 +87,7 @@ typedef struct block_device {
      * "nvme/nvme0"). */
     int      sysfs_pci;
     char     sysfs_dir[64];
+    const block_attr_t *attrs;   /* the driver's own files, ended by one with no name; NULL: none */
 
     /* the drivers carry per-device scratch state and no internal locking, so all
      * access funnels through block_read/block_write which serialize on this.

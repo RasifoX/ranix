@@ -61,11 +61,12 @@ enum { SF_OSTYPE = 1, SF_OSRELEASE, SF_HOSTNAME, SF_NET_ADDR, SF_NET_MTU, SF_NET
        SF_PCI_VENDOR, SF_PCI_DEVICE, SF_PCI_CAPS, SF_PCI_CLASS, SF_PCI_REV, SF_PCI_SVENDOR, SF_PCI_SDEVICE,
        SF_PCI_CONFIG, SF_PCI_RESOURCE, SF_PCI_IRQ, SF_PCI_ENABLE, SF_PCI_BOOTVGA, SF_PCI_MODALIAS, SF_PCI_UEVENT,
        SF_NR_HUGEPAGES, SF_FREE_HUGEPAGES, SF_KEYMAP, SF_VOLUME, SF_TOUCHPAD, SF_BACKLIGHT, SF_CSTATE, SF_LID,
-       SF_ZRAM_DISKSIZE, SF_ZRAM_MMSTAT, SF_ZRAM_ALGO, SF_PSTORE_LOG, SF_PSTORE_INFO, SF_EFI_PLATSIZE,
+       SF_PSTORE_LOG, SF_PSTORE_INFO, SF_EFI_PLATSIZE,
        SF_NET_UEVENT, SF_NET_IFINDEX, SF_PHY_INDEX, SF_PHY_NAME, SF_PHY_ADDR, SF_UEVENT_SEQNUM, SF_TTY_DEV, SF_TTY_UEVENT, SF_TTY_ACTIVE,
        SF_BLKQ0 /* + BLKQ_*: a disk's queue/ files */,
        SF_LOOP0 = SF_BLKQ0 + 8 /* + LOOP_ATTR_*: the loop/ files */,
-       SF_NET_ATTR0 = SF_LOOP0 + 6, SF_NET_ALEN = SF_NET_ATTR0, SF_NET_BCAST, SF_NET_CARRIER, SF_NET_ZERO, SF_NET_ZEROX,
+       SF_BLKATTR0 = SF_LOOP0 + 6 /* + an index in the driver's block_device_t.attrs */,
+       SF_NET_ATTR0 = SF_BLKATTR0 + BLOCK_ATTR_MAX, SF_NET_ALEN = SF_NET_ATTR0, SF_NET_BCAST, SF_NET_CARRIER, SF_NET_ZERO, SF_NET_ZEROX,
        SF_NET_DUPLEX, SF_NET_SPEED, SF_NET_FLAGS, SF_NET_TXQLEN, SF_NET_TYPE,
        SF_NET_STAT0 /* + a netstat_files index: the statistics/ files */ };
 #define SF_LOOP_N 6   /* LOOP_ATTR_* count */
@@ -558,6 +559,28 @@ static int sysfs_blk_fill(int type, int dev, char *tmp)
 	return n;
 }
 
+/* The i-th of disk d's driver's own files, NULL past the end */
+static const block_attr_t *blk_attr(int d, int i)
+{
+	const block_device_t *b = block_device_get(d);
+	const block_attr_t *a = b ? b->attrs : NULL;
+	for (; a && a->name; a++) if (i-- == 0) return a;
+	return NULL;
+}
+
+static ssize_t blk_attr_write(const sysfs_priv_t *pr, const void *buf, size_t len)
+{
+	char val[128];
+	const block_attr_t *a = blk_attr(pr->dev, pr->type - SF_BLKATTR0);
+	if (!a) return -ENODEV;
+	if (!a->store) return -EIO;
+	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
+	if (len > sizeof val) return -EINVAL;
+	if (fop_copy_from(val, buf, len) != 0) return -EFAULT;
+	int r = a->store(block_device_get(pr->dev), val, len);
+	return r ? r : (ssize_t)len;
+}
+
 static ssize_t sysfs_file_read(vfs_file_t *f, void *buf, size_t len)
 {
 	sysfs_priv_t *pr = f->inode->priv;
@@ -640,12 +663,10 @@ static ssize_t sysfs_file_read(vfs_file_t *f, void *buf, size_t len)
 		n = 3; memcpy(tmp, m, 3); break;
 	}
 	case SF_NR_HUGEPAGES:  n = put_u64(tmp, (uint64_t)huge2m_nr_total()); tmp[n++] = '\n'; break;
-	case SF_ZRAM_DISKSIZE: n = put_u64(tmp, zram_disksize()); tmp[n++] = '\n'; break;
-	case SF_ZRAM_ALGO: n = zram_algo_show(tmp, 64); break;
-	case SF_ZRAM_MMSTAT: {
-		uint64_t v[8];
-		zram_mm_stat(v);
-		for (int i = 0; i < 8; i++) { n += put_u64(tmp + n, v[i]); tmp[n++] = i < 7 ? ' ' : '\n'; }
+	case SF_BLKATTR0 ... SF_BLKATTR0 + BLOCK_ATTR_MAX - 1: {
+		const block_attr_t *a = blk_attr(pr->dev, pr->type - SF_BLKATTR0);
+		n = !a ? -ENODEV : !a->show ? -EIO : a->show(block_device_get(pr->dev), tmp, PAGE_SIZE);
+		if (n < 0) { buddy_free(phys, 0); return n; }
 		break;
 	}
 	case SF_FREE_HUGEPAGES: n = put_u64(tmp, (uint64_t)huge2m_nr_free()); tmp[n++] = '\n'; break;
@@ -724,7 +745,8 @@ static ssize_t sysfs_file_write(vfs_file_t *f, const void *buf, size_t len)
 	sysfs_priv_t *pr = f->inode->priv;
 	if (pr && (pr->type == SF_BLK_UEVENT || pr->type == SF_NET_UEVENT || pr->type == SF_TTY_UEVENT || pr->type == SF_PCI_UEVENT))
 		return sysfs_uevent_write(pr, buf, len);
-	if (!pr || (pr->type != SF_BACKLIGHT && pr->type != SF_CSTATE && pr->type != SF_NR_HUGEPAGES && pr->type != SF_KEYMAP && pr->type != SF_VOLUME && pr->type != SF_TOUCHPAD && pr->type != SF_ZRAM_DISKSIZE && pr->type != SF_ZRAM_ALGO && pr->type != SF_BLK_IOFAIL)) return -EINVAL;
+	if (pr && pr->type >= SF_BLKATTR0 && pr->type < SF_BLKATTR0 + BLOCK_ATTR_MAX) return blk_attr_write(pr, buf, len);
+	if (!pr || (pr->type != SF_BACKLIGHT && pr->type != SF_CSTATE && pr->type != SF_NR_HUGEPAGES && pr->type != SF_KEYMAP && pr->type != SF_VOLUME && pr->type != SF_TOUCHPAD && pr->type != SF_BLK_IOFAIL)) return -EINVAL;
 	char kbuf[32];
 	size_t n = len < sizeof(kbuf) ? len : sizeof(kbuf);
 	if (fop_copy_from(kbuf, buf, n) != 0) return -EFAULT;
@@ -739,22 +761,6 @@ static ssize_t sysfs_file_write(vfs_file_t *f, const void *buf, size_t len)
 		__atomic_store_n(&b->io_timeout_fail, (int)v, __ATOMIC_RELAXED);
 		return (ssize_t)len;
 	}   /* io-timeout-fail */
-	if (pr->type == SF_ZRAM_ALGO) {          /* "lz4" or "lzr", while the device is empty */
-		if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
-		int e = zram_algo_set(kbuf, n);
-		return e ? e : (ssize_t)len;
-	}
-	if (pr->type == SF_ZRAM_DISKSIZE) {      /* bytes, with an optional K, M or G */
-		if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
-		uint64_t v = 0; size_t j = 0;
-		if (n > 0 && (kbuf[0] == '\n' || kbuf[0] == ' ')) return (ssize_t)len;   /* a shell's newline, written apart */
-		if (n == 0 || kbuf[0] < '0' || kbuf[0] > '9') return -EINVAL;
-		for (; j < n && kbuf[j] >= '0' && kbuf[j] <= '9' && v < (1ULL << 50); j++) v = v * 10 + (uint64_t)(kbuf[j] - '0');
-		char u = j < n ? (char)(kbuf[j] | 0x20) : 0;
-		if (u == 'k') v <<= 10; else if (u == 'm') v <<= 20; else if (u == 'g') v <<= 30;
-		int e = zram_set_disksize(v);
-		return e ? e : (ssize_t)len;
-	}
 	if (pr->type == SF_VOLUME) {
 		long pct = 0;
 		if (!sysfs_may_turn(SF_VOLUME)) return -1;
@@ -2148,10 +2154,13 @@ static vfs_inode_t *sysfs_blockdev_lookup(vfs_inode_t *dir, const char *name)
 	if (strcmp(name, "loop") == 0 && loop_dir_present(d)) return sysfs_dir(&sysfs_loopdir_iops, d);
 	/* a disk's queue, not a partition's, as Linux */
 	if (strcmp(name, "queue") == 0 && self && !self->parent) return sysfs_dir(&sysfs_queuedir_iops, d);
-	if (zram_owns(block_device_get(d))) {    /* Linux's zram knobs; disksize is root's */
-		if (strcmp(name, "disksize") == 0) return sysfs_file_rw(SF_ZRAM_DISKSIZE, d);
-		if (strcmp(name, "mm_stat") == 0) return sysfs_file(SF_ZRAM_MMSTAT, d);
-		if (strcmp(name, "comp_algorithm") == 0) return sysfs_file_rw(SF_ZRAM_ALGO, d);
+	for (int i = 0; i < BLOCK_ATTR_MAX; i++) {   /* the driver's own (zram's disksize) */
+		const block_attr_t *a = blk_attr(d, i);
+		if (!a) break;
+		if (strcmp(name, a->name) != 0) continue;
+		vfs_inode_t *in = sysfs_file(SF_BLKATTR0 + i, d);
+		if (in) in->mode = S_IFREG | a->mode;
+		return in;
 	}
 	return NULL;
 }
@@ -2180,13 +2189,20 @@ static int sysfs_blockdev_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *
 		put_str(out->name, nm); out->name[strlen(nm)] = '\0';
 		return 0;
 	}
-	/* then a disk's partitions, offset by the file count */
+	/* then the driver's own files, and after room for all of those the disk's partitions */
+	const block_attr_t *a = idx < BLOCKDEV_NFILES + BLOCK_ATTR_MAX ? blk_attr(d, (int)(idx - BLOCKDEV_NFILES)) : NULL;
+	if (a) {
+		out->ino = sys_ino_alloc(); out->mode = S_IFREG | a->mode; out->next_off = idx + 1;
+		put_str(out->name, a->name); out->name[strlen(a->name)] = '\0';
+		return 0;
+	}
 	if (!b || b->parent) return -1;
-	uint32_t j = idx - BLOCKDEV_NFILES;
+	const uint32_t parts = BLOCKDEV_NFILES + BLOCK_ATTR_MAX;
+	uint32_t j = idx < parts ? 0 : idx - parts;
 	int c = block_next_child(b, &j);
 	if (c < 0) return -1;
 	block_device_t *p = block_device_get(c);
-	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = BLOCKDEV_NFILES + j + 1;
+	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = parts + j + 1;
 	put_str(out->name, p->name); out->name[strlen(p->name)] = '\0';
 	return 0;
 }
