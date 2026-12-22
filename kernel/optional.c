@@ -81,9 +81,10 @@ WEAK int arch_frame_step(uintptr_t *fp, uintptr_t *ret)
 {
     uintptr_t f = *fp;
     if (!f || (f & (sizeof(void *) - 1)) || (uint64_t)f < ARCH_KERNEL_VA_MIN) return 0;
-    if (arch_kaddr_unreadable(f) || arch_kaddr_unreadable(f + sizeof(void *))) return 0;
-    uintptr_t up = ((uintptr_t *)f)[0];
-    uintptr_t ra = ((uintptr_t *)f)[1];
+    const uintptr_t *w = (const uintptr_t *)f;
+    if (arch_kaddr_unreadable((uintptr_t)&w[ARCH_FRAME_UP]) || arch_kaddr_unreadable((uintptr_t)&w[ARCH_FRAME_RET])) return 0;
+    uintptr_t up = w[ARCH_FRAME_UP];
+    uintptr_t ra = w[ARCH_FRAME_RET];
     if (!up || (up & (sizeof(void *) - 1)) || up <= f || up - f > 65536) return 0;
     *fp = up;
     *ret = ra;

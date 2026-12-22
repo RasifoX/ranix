@@ -137,9 +137,14 @@ void arch_reset_tls(struct process *p);   /* exec: no TLS base in the new image 
  * keeps none (mips: the saved ra sits wherever each function put it). Every
  * step is checked (pointer-aligned, in kernel space, growing toward the stack
  * base, within 64 KB), so a stale or foreign frame stops the walk instead of
- * faulting it. kernel/optional.c: [fp] the caller's frame, [fp + 1] the return
- * address, in pointer-sized words (x86_64, aarch64). */
+ * faulting it (kernel/optional.c). */
 int arch_frame_step(uintptr_t *fp, uintptr_t *ret);
+/* Where a frame has its caller's frame pointer and its return address, in
+ * pointer-sized words from fp: these are x86_64's and aarch64's. */
+#ifndef ARCH_FRAME_UP
+#define ARCH_FRAME_UP  0
+#define ARCH_FRAME_RET 1
+#endif
 /* addr is a kernel address that must not be read: x86_64, a stack's guard page.
  * The panic screen asks before it reads a stack word (a stack overflow's own
  * panic has its stack pointer in the guard). */

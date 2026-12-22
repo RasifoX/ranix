@@ -217,8 +217,8 @@ int task_backtrace(process_t *p, uint64_t *pcs, int max)
 	if (!p->on_cpu && lo && ctx && (uint64_t)ctx >= lo && (uint64_t)ctx + sizeof *ctx <= hi && max > 0) {
 		pcs[n++] = CTX_PC(ctx);
 		uint64_t fp = CTX_FP(ctx);
-		while (n < max && !(fp & 7) && fp >= lo && fp + 16 <= hi) {
-			uint64_t next = ((uint64_t *)fp)[0], ret = ((uint64_t *)fp)[1];
+		while (n < max && !(fp & 7) && fp >= lo + 16 && fp + 16 <= hi) {
+			uint64_t next = ((uint64_t *)fp)[ARCH_FRAME_UP], ret = ((uint64_t *)fp)[ARCH_FRAME_RET];
 			if (!ret) break;
 			pcs[n++] = ret;
 			if (next <= fp) break;
