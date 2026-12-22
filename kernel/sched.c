@@ -964,11 +964,7 @@ static void runqueue_add(process_t *p)
 	cpu_rq_add(cpu, p);
 	if (cur && cur->pid != 0 && !wake_preempts(p, cur)) return;
 	cpu->need_resched = 1;
-	if (cpu != arch_get_cpu_ctx()) {
-		int cid = (int)cpu->cpu_id;
-		smp_ipi_resched(cid);
-		__asm__ volatile("" ::: "memory");
-	}
+	smp_ipi_resched_locked((int)cpu->cpu_id);
 }
 
 /* p inherits real-time priority prio (0: no more) from the waiters of its PI
@@ -989,7 +985,7 @@ void sched_set_pi_prio(process_t *p, int prio)
 			if (!(moved && cur && (!cur->pid || wake_preempts(p, cur))) &&
 			    !(cur == p && sched_rt_prio(p) < was)) continue;
 			cpu->need_resched = 1;
-			if (cpu != arch_get_cpu_ctx()) smp_ipi_resched((int)cpu->cpu_id);
+			smp_ipi_resched_locked((int)cpu->cpu_id);
 		}
 	}
 	spin_unlock_irq(&sched_lock, f);

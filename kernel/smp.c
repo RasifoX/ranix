@@ -5,6 +5,7 @@
 #include <kernel/kstat.h>
 #include <kernel/smp.h>
 #include <kernel/percpu.h>
+#include <kernel/cpumask.h>
 #include <kernel/hal.h>
 #include <kernel/tick.h>
 #include <kernel/proc.h>
@@ -274,6 +275,29 @@ void smp_ipi_resched(int cpu_id)
 	if (cpu_id < MAX_CPUS && all_cpus[cpu_id])
 		all_cpus[cpu_id]->need_resched = 1;
 	arch_smp_ipi_send(cpu_id);
+}
+
+static DEFINE_PER_CPU(cpumask_t, resched_to);
+
+void smp_ipi_resched_locked(int cpu_id)
+{
+	cpu_context_t *me = arch_get_cpu_ctx();
+	cpumask_t *to = this_cpu_ptr(&resched_to);
+	if (cpu_id == (int)me->cpu_id || cpumask_test_cpu(cpu_id, to)) return;
+	if (all_cpus[cpu_id]) all_cpus[cpu_id]->need_resched = 1;
+	cpumask_set_cpu(cpu_id, to);
+	me->resched_due++;
+}
+
+void smp_ipi_resched_flush(void)
+{
+	cpu_context_t *me = arch_get_cpu_ctx();
+	cpumask_t *to = this_cpu_ptr(&resched_to);
+	for (int i = cpumask_next(0, to); me->resched_due > 0 && i < smp_ncpus; i = cpumask_next(i + 1, to)) {
+		cpumask_clear_cpu(i, to);
+		me->resched_due--;
+		arch_smp_ipi_send(i);
+	}
 }
 
 /* membarrier(2): the reschedule IPI is reused as the barrier vehicle. The

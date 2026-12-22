@@ -36,6 +36,10 @@ void arch_smp_pair_ap(void);
 
 /* Send reschedule IPI to the given CPU (no-op if cpu_id == current cpu) */
 void smp_ipi_resched(int cpu_id);
+/* The same for a caller that holds sched_lock: the interrupt goes once the lock is
+ * free. In a guest sending one is an exit, and the CPU woken wants the lock first. */
+void smp_ipi_resched_locked(int cpu_id);
+void smp_ipi_resched_flush(void);   /* sched_lock was let go, interrupts are still off (sync.c) */
 
 /* Run a full memory barrier on every other online CPU and wait for completion
  * (membarrier(2) MEMBARRIER_CMD_GLOBAL / *_EXPEDITED). The local barrier is the

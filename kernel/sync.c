@@ -666,6 +666,7 @@ int spin_trylock_irq(spinlock_t *l, uint64_t *flags)
 void spin_unlock_irq(spinlock_t *l, uint64_t flags)
 {
 	spin_unlock(l);
+	if (l == &sched_lock && arch_get_cpu_ctx()->resched_due) smp_ipi_resched_flush();
 	irq_restore(flags);
 }
 

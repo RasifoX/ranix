@@ -43,7 +43,7 @@ static void sig_wake_locked(process_t *t)
 	cpu_context_t *self = arch_get_cpu_ctx();
 	for (int i = 0; i < smp_ncpus; i++) {
 		cpu_context_t *c = all_cpus[i];
-		if (c && c != self && c->current == t) { smp_ipi_resched((int)c->cpu_id); break; }
+		if (c && c != self && c->current == t) { smp_ipi_resched_locked((int)c->cpu_id); break; }
 	}
 }
 
