@@ -134,12 +134,17 @@ static int elf_copy_segments(vm_space_t *vm, const elf_src_t *src, const elf64_h
 
 /* Freshly written instructions made visible to every CPU's instruction cache:
  * the pages are recycled from the allocator and may hold another program's code
- * in some core's cache (asm/arch.h; a no-op where the caches are coherent). */
-static void elf_sync_icache(vm_space_t *vm, uint64_t load_start, uint64_t load_end)
+ * in some core's cache (asm/arch.h; a no-op where the caches are coherent).
+ * Only the pages the file's bytes reach: a bss, however large, has none yet. */
+static void elf_sync_icache(vm_space_t *vm, const elf64_hdr_t *hdr, const elf64_phdr_t *phdrs, uint64_t load_bias)
 {
-	for (uint64_t va = load_start & ~(uint64_t)(PAGE_SIZE - 1); va < load_end; va += PAGE_SIZE) {
-		uint64_t pa = arch_vm_get_paddr(vm->root, va);
-		if (pa) arch_sync_icache_page(pa, va);
+	for (uint16_t i = 0; i < hdr->phnum; i++) {
+		if (phdrs[i].type != PT_LOAD) continue;
+		uint64_t at = load_bias + phdrs[i].vaddr, end = at + phdrs[i].filesz;
+		for (uint64_t va = at & ~(uint64_t)(PAGE_SIZE - 1); va < end; va += PAGE_SIZE) {
+			uint64_t pa = arch_vm_get_paddr(vm->root, va);
+			if (pa) arch_sync_icache_page(pa, va);
+		}
 	}
 }
 
@@ -265,7 +270,9 @@ static void elf_register_segments(vm_space_t *vm, const elf64_hdr_t *hdr,
 		uint32_t vmf = VM_USER | VM_READ, vaf = VMA_USER | VMA_ANON | VMA_READ;
 		if (ph->flags & ELF_PF_W) { vmf |= VM_WRITE; vaf |= VMA_WRITE; }
 		if (ph->flags & ELF_PF_X) { vmf |= VM_EXEC;  vaf |= VMA_EXEC; }
-		for (uint64_t va = s; va < e; va += PAGE_SIZE) {
+		/* pages only where the file's bytes reach: the bss past them has none yet */
+		uint64_t fend = (vbase + ph->filesz + pm) & ~pm;
+		for (uint64_t va = s; va < e && va < fend; va += PAGE_SIZE) {
 			uint64_t pa = arch_vm_get_paddr(vm->root, va);
 			if (pa) vm_map(vm, va, pa, vmf);   /* pass 1 gave a shared page the union */
 		}
@@ -377,7 +384,7 @@ static int elf_load_src(vm_space_t *vm, const elf_src_t *src,
 	if (elf_copy_segments(vm, src, hdr, phdrs, load_bias, lazy) != 0) goto fail;
 	elf_register_segments(vm, hdr, phdrs, load_bias);
 
-	elf_sync_icache(vm, load_start, load_end);
+	elf_sync_icache(vm, hdr, phdrs, load_bias);
 
 	uint64_t phdr_va = elf_phdr_va(hdr, phdrs, load_bias);
 

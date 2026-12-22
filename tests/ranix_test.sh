@@ -1064,6 +1064,7 @@ check "c-shmid"            "OK"                 "$(timeout 60 /bin/test_shmid 2>
 check "c-mmaprace"         "OK"                 "$(timeout 120 /bin/test_mmaprace 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-overcommit"       "OK"                 "$(timeout 60 /bin/test_overcommit 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-maplayout" "OK" "$(timeout 30 /bin/test_maplayout 2>&1 | last)"
+check "c-bigbss" "OK" "$(timeout 30 /bin/test_bigbss 2>&1 | last)"
 check "c-unixdgwake"       "OK"                 "$(timeout 60 /bin/test_unixdgwake /tmp 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-unixclose"        "OK"                 "$(timeout 60 /bin/test_unixclose 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-unixname"        "OK"                 "$(timeout 20 /bin/test_unixname 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
