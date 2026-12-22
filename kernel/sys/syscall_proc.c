@@ -2534,7 +2534,7 @@ static long exec_load_interp(process_t *p, vm_space_t *new_vm, const elf_info_t 
 	elf_info_t ii = {0};
 	int irc = elf_load_fd(new_vm, ifd, (size_t)ist.size, en->mmap_base, &ii);
 	vfs_close(ifd);
-	if (irc != 0) return irc == -12 ? -12 : -8;
+	if (irc != 0) return irc == -ENOMEM || irc == -EPERM ? irc : -ENOEXEC;
 
 	en->jump_entry = ii.entry;
 	en->at_base    = en->mmap_base;
@@ -2976,7 +2976,7 @@ static long exec_image(process_t *p, char *kpath, const char *execfn, char * con
 	if (load_rc != 0) {
 		vm_destroy(new_vm);
 		EXEC_STAGE_FREE();
-		return load_rc == -12 ? -12 : -8;
+		return load_rc == -ENOMEM || load_rc == -EPERM ? load_rc : -ENOEXEC;
 	}
 
 	/* entry point and aux values; overridden for dynamic executables */

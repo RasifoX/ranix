@@ -153,7 +153,8 @@ static int stack_may_grow(process_t *p, uint64_t vaddr)
 
 /* A fault below a MAP_GROWSDOWN region grows it down to the faulting page, as
  * Linux expand_stack: if the region under it stays a guard gap (STACK_GUARD_GAP,
- * Linux's 256 pages) away and the region stays within RLIMIT_STACK. fault_lock
+ * Linux's 256 pages) away and the region stays within RLIMIT_STACK, and never
+ * below vm.mmap_min_addr, whoever's it is (Linux expand_downwards). fault_lock
  * held. The grown region, or NULL. Ranix only grew the main stack, so a thread
  * stack mapped MAP_GROWSDOWN (LTP mmap18) faulted with SIGSEGV. */
 static vma_t *growsdown_expand(process_t *p, uint64_t vaddr)
@@ -163,7 +164,7 @@ static vma_t *growsdown_expand(process_t *p, uint64_t vaddr)
 	vma_t *g = vma_first_after_locked(p->vm, vaddr);
 	if (!g || g->vaddr <= vaddr || !(g->flags & VMA_GROWSDOWN)) return NULL;   /* in a region, or none to grow */
 	uint64_t below = g->prev ? g->prev->vaddr + g->prev->size : 0;
-	if (below && vaddr - below < STACK_GUARD_GAP) return NULL;
+	if (vaddr < MMAP_MIN_ADDR || (below && vaddr - below < STACK_GUARD_GAP)) return NULL;
 	uint64_t lim = p->rlim_set ? p->rlim_cur[RLIMIT_STACK] : RLIMIT_STACK_DEFAULT;
 	if (g->vaddr + g->size - vaddr > lim) return NULL;
 	p->vm->mapped += g->vaddr - vaddr;

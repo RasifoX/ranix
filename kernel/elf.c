@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/capabilities.h>
 #include <kernel/errno.h>
 #include <kernel/elf.h>
 #include <kernel/mm/buddy.h>
@@ -86,9 +87,9 @@ static int elf_map_pages(vm_space_t *vm, process_t *cur, uint64_t vstart, uint64
 			vm_map(vm, va, pa, vmflags | VM_READ);
 			continue;
 		}
-		if (cgroup_charge_mem(vm, cur ? cur->cgroup : NULL, PAGE_SIZE) != 0) return -12;
+		if (cgroup_charge_mem(vm, cur ? cur->cgroup : NULL, PAGE_SIZE) != 0) return -ENOMEM;
 		void *page_phys = pmm_alloc_colour(PMM_KEY_VA(va));
-		if (!page_phys) return -1;
+		if (!page_phys) return -ENOMEM;
 		memset((void *)PHYS_TO_VIRT(page_phys), 0, PAGE_SIZE);
 		vm_map(vm, va, (uint64_t)page_phys, vmflags);
 	}
@@ -285,16 +286,16 @@ static int elf_load_src(vm_space_t *vm, const elf_src_t *src,
                         uint64_t load_bias_hint, elf_info_t *out)
 {
 	elf64_hdr_t hdr_buf;
-	if (elf_read_hdr(src, &hdr_buf) != 0) return -1;
+	if (elf_read_hdr(src, &hdr_buf) != 0) return -ENOEXEC;
 	const elf64_hdr_t *hdr = &hdr_buf;
 
-	if (elf_check_header(hdr) != 0) return -1;
+	if (elf_check_header(hdr) != 0) return -ENOEXEC;
 
 	process_t *cur = task_current();
-	int err = -1;
+	int err = -ENOEXEC;
 	size_t ph_bytes = (size_t)hdr->phnum * sizeof(elf64_phdr_t);
 	elf64_phdr_t *phdrs = kmalloc(ph_bytes + (size_t)hdr->phnum * 2 * sizeof(uint64_t));
-	if (!phdrs) return -1;
+	if (!phdrs) return -ENOMEM;
 	uint64_t *lazy = (uint64_t *)(phdrs + hdr->phnum);
 	vfs_file_t *lf = NULL;
 	if (elf_read_phdrs(src, hdr, phdrs) != 0) goto fail;
@@ -325,7 +326,8 @@ static int elf_load_src(vm_space_t *vm, const elf_src_t *src,
 	/* Every PT_LOAD, before anything is mapped, as Linux load_elf_binary: no
 	 * more file than memory, memory inside user space, segments of memsz 0
 	 * included. W+X under the caller's MDWE (PR_SET_MDWE, kept across exec)
-	 * is refused, as Linux refuses that mapping. */
+	 * is refused, as Linux refuses that mapping, and so is a segment below
+	 * vm.mmap_min_addr without CAP_SYS_RAWIO. */
 	for (uint16_t i = 0; i < hdr->phnum; i++) {
 		const elf64_phdr_t *ph = &phdrs[i];
 		if (ph->type != PT_LOAD) continue;
@@ -334,6 +336,7 @@ static int elf_load_src(vm_space_t *vm, const elf_src_t *src,
 		    vb > ARCH_USER_VA_END - ph->memsz)
 			goto fail;
 		if (cur && cur->mdwe && (ph->flags & ELF_PF_W) && (ph->flags & ELF_PF_X)) { err = -EACCES; goto fail; }
+		if (cur && ph->memsz && vb < MMAP_MIN_ADDR && !capable_task(cur, CAP_SYS_RAWIO)) { err = -EPERM; goto fail; }
 	}
 	lf = elf_lazy_file(src);
 	if (elf_lazy_spans(vm, lf, hdr, phdrs, load_bias, lazy) != 0) goto fail;

@@ -265,6 +265,7 @@ again:;
 static long vm_pick_area_locked(process_t *p, size_t len, uint64_t cmask, uint64_t off, uint64_t *vap);   /* syscall_mm.c */
 
 static long mmap_noreplace_check(process_t *p, uint64_t addr, size_t len);   /* syscall_mm.c */
+static long map_allowed(process_t *p, uint64_t addr, size_t len, int prot, int flags);
 
 /* shmat maps the segment's file shared: its pages come on first touch and are
  * the segment's, so every attachment, a fork's too, sees the same bytes. As
@@ -276,6 +277,7 @@ static long sys_shmat(int shmid, const void *shmaddr, int shmflg)
 {
     int rdonly = (shmflg & 010000 /* SHM_RDONLY */) != 0;
     int exec = (shmflg & 0100000 /* SHM_EXEC */) != 0;
+    int remap = (shmflg & 040000 /* SHM_REMAP */) != 0;
     process_t *p = task_current();
     /* at cache colour 0, where the file's page 0 is (pmm_colours), as SHMLBA */
     uint64_t cmask = ((uint64_t)(pmm_colours() - 1) << PAGE_SHIFT) | (PAGE_SIZE - 1);
@@ -284,6 +286,7 @@ static long sys_shmat(int shmid, const void *shmaddr, int shmflg)
         if (!(shmflg & 020000 /* SHM_RND */)) return -EINVAL;
         va &= ~cmask;
     }
+    if (!va && remap) return -EINVAL;   /* no place named to replace what is there */
     uint64_t f = spin_lock_irq(&shm_lock);
     int slot = shm_slot_of(shmid);
     if (slot < 0) {
@@ -305,18 +308,22 @@ static long sys_shmat(int shmid, const void *shmaddr, int shmflg)
     spin_unlock_irq(&shm_lock, f);
 
     long r = 0;
+    int prot = PROT_READ | (rdonly ? 0 : PROT_WRITE) | (exec ? PROT_EXEC : 0);
     mutex_lock(&p->vm->map_lock);   /* from the pick to the mapping, as mmap */
-    if (va) {
-        if (!access_ok((void *)va, size)) r = -EINVAL;
-        else if (!(shmflg & 040000 /* SHM_REMAP */) && mmap_noreplace_check(p, va, size)) r = -EINVAL;
-        else vm_unmap_region(p, va, size);
-    } else {
+    if (va && !remap) {   /* something there, or a range that wraps: EINVAL, as Linux */
+        r = va + size < va ? -EINVAL : mmap_noreplace_check(p, va, size);
+        if (r == -EEXIST) r = -EINVAL;
+    }
+    if (!r) r = map_allowed(p, va, size, prot, MAP_SHARED | (shmaddr ? MAP_FIXED : 0));
+    if (!r && va) {
+        vm_unmap_region(p, va, size);
+    } else if (!r) {
         /* kernel picks address, where mmap would (holes reused: syscall_mm.c) */
         uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
         r = vm_pick_area_locked(p, size, cmask & ~(uint64_t)(PAGE_SIZE - 1), 0, &va);
         spin_unlock_irq(&p->vm->fault_lock, cf);
     }
-    if (!r) r = shmem_file_map(p, va, size, PROT_READ | (rdonly ? 0 : PROT_WRITE) | (exec ? PROT_EXEC : 0), rdonly, file);
+    if (!r) r = shmem_file_map(p, va, size, prot, rdonly, file);
     mutex_unlock(&p->vm->map_lock);
     f = spin_lock_irq(&shm_lock);
     int dest = 0;

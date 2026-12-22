@@ -75,7 +75,9 @@
 #define MAP_LOCKED    0x2000   /* lock+prefault the mapping (mmap-time mlock) */
 #define MAP_POPULATE  0x8000   /* prefault hint — honoured lazily (best-effort) */
 #define MAP_HUGETLB   0x40000
+#define MAP_FIXED_NOREPLACE 0x100000   /* MAP_FIXED, but EEXIST over anything that is there */
 #define MAP_HUGE_SHIFT 26
+#define MAP_HUGE_MASK (0x3FU << MAP_HUGE_SHIFT)   /* log2 of the page size */
 #define MAP_HUGE_1GB  (30 << MAP_HUGE_SHIFT)
 
 /* mmap prot */

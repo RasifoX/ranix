@@ -37,7 +37,7 @@ static void *mm_alloc_page_oom(uint64_t va)
 }
 
 static int anon_commit_refused(uint64_t len);
-static int mmap_over_rlimit(process_t *p, size_t len);
+static long map_allowed(process_t *p, uint64_t addr, size_t len, int prot, int flags);
 static void mm_prefault(process_t *p, uint64_t addr, size_t len);
 
 /* Grow or shrink the heap. addr==0 queries the current break. */
@@ -64,13 +64,15 @@ static uint64_t brk_set(process_t *p, uint64_t addr)
 	}
 	/* The heap is anonymous memory like any other, a region whose pages come
 	 * on first touch (Linux do_brk_flags): growing it commits nothing. It
-	 * passes the checks every new anonymous region does, the overcommit
-	 * heuristic and RLIMIT_AS, and may not reach another mapping. Ranix mapped
-	 * every page here at once, so a few large brk calls by any user filled RAM
-	 * before a page was used. */
+	 * passes the checks every new mapping does and the overcommit heuristic,
+	 * and may not reach another mapping. Ranix mapped every page here at
+	 * once, so a few large brk calls by any user filled RAM before a page was
+	 * used. */
 	if (new_brk > cur) {
 		uint64_t grow = new_brk - cur;
-		if (anon_commit_refused(grow) || mmap_over_rlimit(p, grow)) return was;
+		if (anon_commit_refused(grow) ||
+		    map_allowed(p, cur, grow, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED))
+			return was;
 		uint64_t cf = spin_lock_irq(&vm->fault_lock);
 		int hit = vma_overlaps_locked(vm, cur, new_brk);
 		spin_unlock_irq(&vm->fault_lock, cf);
@@ -250,6 +252,46 @@ static long mmap_noreplace_check(process_t *p, uint64_t addr, size_t len)
 	return 0;
 }
 
+/* What a new mapping of len bytes must pass, whatever call makes it (mmap, shmat,
+ * brk), before anything is changed; at addr with MAP_FIXED or MAP_FIXED_NOREPLACE in
+ * flags. In the order of Linux's do_mmap. (shmat and brk had checks of their own, and
+ * the ones added to mmap since then never reached them.) */
+static long map_allowed(process_t *p, uint64_t addr, size_t len, int prot, int flags)
+{
+	const int fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE);
+	/* vm.max_map_count: past it no mapping is made */
+	if (p->vm && p->vm->map_count > (uint32_t)vm_max_map_count) return -ENOMEM;
+	/* user space only: a PTE over the kernel half would be every space's */
+	if (fixed && addr && !access_ok((void *)addr, len)) return -ENOMEM;
+	if (fixed && addr < MMAP_MIN_ADDR && !capable_task(p, CAP_SYS_RAWIO)) return -EPERM;
+	if ((flags & MAP_FIXED_NOREPLACE) && addr) {
+		long e = mmap_noreplace_check(p, addr, len);
+		if (e) return e;
+	}
+	long ml = mmap_memlock_check(p, len, flags);
+	if (ml) return ml;
+	if (mmap_over_rlimit(p, len)) return -ENOMEM;
+	/* a sealed mapping (mseal) is not replaced */
+	if (fixed && addr && vma_range_sealed(p->vm, addr, addr + ((len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1))))
+		return -EPERM;
+	/* JITs (V8, the JVM, LuaJIT) need W+X by default, as on Linux. A process
+	 * that wants W^X opts in with prctl(PR_SET_MDWE) and keeps it across exec. */
+	if (p->mdwe && (prot & PROT_WRITE) && (prot & PROT_EXEC)) return -EACCES;
+	return 0;
+}
+
+/* MAP_HUGETLB: whole pages of 2 MB, or of 1 GB with MAP_HUGE_1GB, taken at
+ * once. Without access there is nothing to take, and the region is plain. */
+static int mmap_wants_huge(int prot, int flags)
+{
+	return (flags & MAP_HUGETLB) && prot != 0;
+}
+
+static uint64_t mmap_huge_size(int flags)
+{
+	return (flags & MAP_HUGE_MASK) == MAP_HUGE_1GB ? HUGE_1G_SIZE : HUGE_PAGE_SIZE;
+}
+
 /* MAP_HUGETLB | MAP_HUGE_1GB: back the region with 1 GB blocks from the
  * reserved pool, in the process's own high VA window. Eagerly populated. */
 static long mmap_huge_1g(process_t *p, uint64_t addr, size_t len, int prot, int flags, uint32_t vmflags)
@@ -288,9 +330,9 @@ static long mmap_huge_1g(process_t *p, uint64_t addr, size_t len, int prot, int 
 	return (long)va;
 }
 
-/* MAP_HUGETLB: back the region with 2 MB blocks. Both length and address
- * round to the huge-page boundary; pages are populated eagerly so there is
- * no demand-fault path to teach about blocks. */
+/* MAP_HUGETLB: back the region with 2 MB blocks. Length and address are whole
+ * blocks (mmap_generic); pages are populated eagerly so there is no
+ * demand-fault path to teach about blocks. */
 static uint64_t mmap_window_end(void);
 
 static long mmap_huge_2m(process_t *p, uint64_t addr, size_t len, int prot, int flags, uint32_t vmflags)
@@ -794,7 +836,7 @@ static long mmap_generic(uint64_t addr, size_t len, int prot, int flags, int fd,
 		if (f->inode->fops) align = f->inode->fops->mmap_align;
 		secret = f->inode->secretmem;
 		fput(f);
-	}
+	} else if (mmap_wants_huge(prot, flags)) align = mmap_huge_size(flags);
 	if (len == 0 || off + len < off) return -EINVAL;
 	if (!(flags & (MAP_SHARED | MAP_PRIVATE))) return -EINVAL;
 	/* memfd_secret's file, as Linux's secretmem_mmap: shared only, and locked
@@ -808,41 +850,18 @@ static long mmap_generic(uint64_t addr, size_t len, int prot, int flags, int fd,
 	}
 	if ((flags & MAP_FIXED) && (addr & (PAGE_SIZE - 1))) return -EINVAL;
 	if (len >= USER_SPAN) return -ENOMEM;   /* more than all of user space; rounding must not wrap */
-	/* a file mapped in larger units (hugetlbfs): checked before anything is
-	 * unmapped, so a refused MAP_FIXED leaves the old mapping (LTP hugemmap19) */
+	/* mapped in larger units (hugetlbfs, MAP_HUGETLB): checked before anything is
+	 * unmapped, so a refused MAP_FIXED leaves the old mapping (LTP hugemmap19),
+	 * and one that is taken replaces nothing outside its range */
 	if (align > PAGE_SIZE) {
-		if ((off & (align - 1)) || ((flags & MAP_FIXED) && (addr & (align - 1)))) return -EINVAL;
+		int here = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE);
+		if ((off & (align - 1)) || (here && (addr & (align - 1)))) return -EINVAL;
 		len = (len + align - 1) & ~(align - 1);
 	}
 	process_t *p = task_current();
-	if ((flags & (MAP_FIXED | 0x100000 /* MAP_FIXED_NOREPLACE */)) && addr < MMAP_MIN_ADDR &&
-	    !capable_task(p, CAP_SYS_RAWIO))
-		return -EPERM;
-
-	if (mmap_over_rlimit(p, len)) return -ENOMEM;
-	/* vm.max_map_count, as Linux do_mmap: past it no mapping is made */
-	if (p->vm && p->vm->map_count > (uint32_t)vm_max_map_count) return -ENOMEM;
-	long ml = mmap_memlock_check(p, len, flags);
-	if (ml) return ml;
-
-	if ((flags & 0x100000) && addr) {   /* MAP_FIXED_NOREPLACE */
-		long e = mmap_noreplace_check(p, addr, len);
-		if (e) return e;
-		flags |= MAP_FIXED;
-	}
-
-	/* MAP_FIXED maps at a user-chosen address; reject a kernel-range target so it
-	 * cannot write a PTE over the (shared) kernel half of the page tables. */
-	if ((flags & MAP_FIXED) && addr && !access_ok((void *)addr, len)) return -EINVAL;
-	/* nor replace a sealed mapping (mseal) */
-	if ((flags & MAP_FIXED) && addr &&
-	    vma_range_sealed(p->vm, addr, addr + ((len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1))))
-		return -EPERM;
-
-	/* JITs (V8, the JVM, LuaJIT) need W+X by default, as on Linux. A process
-	 * that wants W^X opts in with prctl(PR_SET_MDWE) and keeps it across exec. */
-	if (task_current()->mdwe && (prot & PROT_WRITE) && (prot & PROT_EXEC))
-		return -EACCES;
+	long no = map_allowed(p, addr, len, prot, flags);
+	if (no) return no;
+	if ((flags & MAP_FIXED_NOREPLACE) && addr) flags |= MAP_FIXED;
 
 	uint32_t vmflags = VM_USER;
 	if (prot & PROT_READ)  vmflags |= VM_READ;
@@ -850,11 +869,9 @@ static long mmap_generic(uint64_t addr, size_t len, int prot, int flags, int fd,
 	if (prot & PROT_EXEC)  vmflags |= VM_EXEC;
 
 	if (overcommit_refuses(len, prot, flags)) return -ENOMEM;
-	if ((flags & MAP_HUGETLB) && ((flags >> MAP_HUGE_SHIFT) & 0x3F) == 30 &&
-	    (flags & MAP_ANONYMOUS) && prot != 0)
-		return mmap_huge_1g(p, addr, len, prot, flags, vmflags);
-	if ((flags & MAP_HUGETLB) && (flags & MAP_ANONYMOUS) && prot != 0)
-		return mmap_huge_2m(p, addr, len, prot, flags, vmflags);
+	if ((flags & MAP_ANONYMOUS) && mmap_wants_huge(prot, flags))
+		return align == HUGE_1G_SIZE ? mmap_huge_1g(p, addr, len, prot, flags, vmflags)
+		                             : mmap_huge_2m(p, addr, len, prot, flags, vmflags);
 
 	len = (len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
 	long r = mmap_place(p, addr, len, prot, flags, fd, off, align, vmflags);
