@@ -1667,7 +1667,7 @@ const mq_sysctl_t mq_sysctl[5] = {
     { "msgsize_default", &mq_msgsize_default, 128, MQ_HARD_SIZE },
 };
 
-typedef struct { long mq_flags, mq_maxmsg, mq_msgsize, mq_curmsgs; } mq_attr_t;
+typedef struct { long mq_flags, mq_maxmsg, mq_msgsize, mq_curmsgs, reserved[4]; } mq_attr_t;   /* the reserved ones read as 0 */
 typedef struct { int64_t sec, nsec; } mq_ts_t;
 
 static vfs_fops_t mq_fops;
