@@ -1498,7 +1498,6 @@ hostpowertest:
 	@mkdir -p $(BUILD_DIR)/host
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_sleep.c kernel/lib/sleep_math.c -o $(BUILD_DIR)/host/sleep && $(BUILD_DIR)/host/sleep $(CASPER_DSDT)
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_power.c drivers/platform/casper_bat.c kernel/lib/ps_format.c -o $(BUILD_DIR)/host/power && $(BUILD_DIR)/host/power
-	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_bootmap.c -o $(BUILD_DIR)/host/bootmap && $(BUILD_DIR)/host/bootmap
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_idlist.c kernel/lib/idlist.c -o $(BUILD_DIR)/host/idlist && $(BUILD_DIR)/host/idlist
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_fwcheck.c kernel/lib/fwcheck.c -o $(BUILD_DIR)/host/fwcheck && $(BUILD_DIR)/host/fwcheck
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Itests/host_board -Iinclude tests/host_fdt.c kernel/fdt.c -o $(BUILD_DIR)/host/fdt && $(BUILD_DIR)/host/fdt
@@ -1523,6 +1522,7 @@ hostpowertest:
 	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/fatrw_host/run.sh
 	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/exfatrw_host/run.sh
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_namedir.c kernel/lib/namedir.c -o $(BUILD_DIR)/host/namedir && $(BUILD_DIR)/host/namedir
+	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_memranges.c kernel/lib/memranges.c -o $(BUILD_DIR)/host/memranges && $(BUILD_DIR)/host/memranges
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_rootspec.c kernel/lib/rootspec.c -o $(BUILD_DIR)/host/rootspec && PATH="$$PATH:/sbin:/usr/sbin" TMPDIR=$(abspath $(BUILD_DIR))/host $(BUILD_DIR)/host/rootspec
 	TMPDIR=$(abspath $(BUILD_DIR))/host bash tests/parttab_host/run.sh
 	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/sysnum_audit.sh

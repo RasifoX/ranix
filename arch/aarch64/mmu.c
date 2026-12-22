@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/mm/bootmem.h>
 #include <kernel/mm/mmu.h>
 #include <kernel/mm/vm.h>
 #include <asm/mmu.h>
@@ -147,17 +148,16 @@ void mmu_clean_tables_poc(void)
 
 /* Direct map covers L0_high[256] (boot kernel_l1_high, first 512 GB). To map
  * RAM past 512 GB we hand out more L1 tables, one per extra 512 GB slot, up to
- * L0_high[510] — i.e. ~127 TB; slot 511 stays reserved for ioremap. NOLOAD
- * .bss, so the pool costs nothing in the binary. */
-#define DM_EXTRA_L1S 254   /* L0_high[257..510] */
-static uint64_t dm_pool[DM_EXTRA_L1S][512] __attribute__((aligned(4096)));
+ * L0_high[510] — i.e. ~127 TB; slot 511 stays reserved for ioremap. The tables
+ * are made for the RAM found, from the boot allocator. */
+uint64_t arch_bootmem_reach(void) { return 8ULL << 30; }   /* what mmu_tables_init maps */
 
 /* PHYS_TO_VIRT(p) lands at L0_high index 256 + (p>>39), L1 index (p>>30)&0x1FF.
  * Boot fills only 0-8GB in slot 256; fill the rest up to max_phys with 1GB
  * blocks so all RAM is reachable before the buddy frees it. */
 void arch_map_high_memory(uint64_t max_phys)
 {
-	int used = 0;   /* count of dm_pool tables touched, for the coherency clean */
+	uint64_t *made = NULL;   /* the newest extra table, for the coherency clean */
 	for (uint64_t phys = 8ULL << 30; phys < max_phys; phys += 1ULL << 30) {
 		uint64_t l0i = VIRT_OFFSET_L0_IDX + (phys >> 39);
 		if (l0i > 510) break;                         /* ioremap-region cap */
@@ -169,10 +169,15 @@ void arch_map_high_memory(uint64_t max_phys)
 		} else if (kernel_l0_high[l0i] & PTE_VALID) {
 			l1 = (uint64_t *)PHYS_TO_VIRT(kernel_l0_high[l0i] & ~0xFFFUL);
 		} else {
-			int slot = (int)(l0i - VIRT_OFFSET_L0_IDX - 1);
-			l1 = dm_pool[slot];
+			l1 = bootmem_alloc(PAGE_SIZE);
+			if (!l1) {
+				kprintf(KERN_WARN "mm: no memory for page tables, RAM past %llu GB left unmapped\n",
+				        (unsigned long long)(phys >> 30));
+				break;
+			}
+			if (made) clean_page(made);   /* the one before is complete */
+			made = l1;
 			kernel_l0_high[l0i] = VIRT_TO_PHYS((uint64_t)l1) | PTE_TABLE | PTE_VALID;
-			if (slot + 1 > used) used = slot + 1;
 		}
 		if (l1[l1i] & PTE_VALID) continue;
 		/* High RAM (>=8 GB) is pure direct-map data — no kernel text lives here,
@@ -184,7 +189,6 @@ void arch_map_high_memory(uint64_t max_phys)
 	/* Clean the extra L1 tables (written cacheably here) to PoC, mirroring
 	 * mmu_clean_tables_poc for the boot tables, so a secondary's MMU-on walk
 	 * sees these high-RAM entries. The L0_high page is cleaned by that routine. */
-	for (int s = 0; s < used; s++)
-		clean_page(dm_pool[s]);
+	if (made) clean_page(made);
 	__asm__ volatile("dsb sy; isb" ::: "memory");
 }

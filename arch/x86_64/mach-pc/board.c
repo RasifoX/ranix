@@ -13,6 +13,7 @@
 #include <asm/gdt.h>
 #include <asm/idt.h>
 #include <kernel/board.h>
+#include <kernel/mm/bootmem.h>
 #include <kernel/cmdline.h>
 #include <kernel/kprintf.h>
 #include <kernel/irq.h>
@@ -120,6 +121,23 @@ board_config_t *board_get_config(void) { return &config; }
 void board_foreach_mem_region(void (*cb)(uint64_t, uint64_t, void *), void *ud)
 {
     mb2_foreach_mem_region(cb, ud);
+}
+
+/* Conventional memory, below the kernel: 572 KB, a lot on a machine with 8 MB.
+ * Some BIOSes write into the first megabyte behind the system's back (Linux
+ * leaves all of it alone), so only a machine under 64 MB uses it, and never the
+ * first 64 KB: the interrupt table, the BIOS data area, the page an AP starts on
+ * (smp.c) and the one a CPU wakes from S3 on (asm/sleep.h). */
+static void low_ram(uint64_t b, uint64_t s, void *ud)
+{
+	uint64_t lo = b > 0x10000 ? b : 0x10000, hi = b + s < 0xA0000 ? b + s : 0xA0000;
+	(void)ud;
+	if (lo < hi) bootmem_add(lo, hi - lo);
+}
+
+void arch_bootmem_low(uint64_t ram)
+{
+	if (ram < 64ULL << 20) board_foreach_mem_region(low_ram, NULL);
 }
 
 /* /dev/mem on a PC, as Linux x86's devmem_is_allowed: the first megabyte (the

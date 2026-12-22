@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 #include <kernel/kprintf.h>
+#include <kernel/mm/bootmem.h>
 #include <kernel/mm/mmu.h>
 #include <kernel/mm/vm.h>
 #include <kernel/lib/string.h>
@@ -77,25 +78,27 @@ void mmu_init(void)
 	null_guard_install();
 }
 
-/* Direct map covers PML4[256] (boot pdpt_dm, first 512 GB). To map RAM past
- * 512 GB we hand out more PDPTs from this pool, one per extra 512 GB slot, up
- * to PML4[510] (leaving PML4[511] for kernel text / ioremap) — i.e. ~127 TB in
- * 4-level paging. Beyond that needs 5-level (LA57): a separate, deeper rework.
- * NOLOAD .bss, so the pool costs nothing in the binary. */
-#define DM_EXTRA_PDPTS 254   /* PML4[257..510] */
-static uint64_t dm_pool[DM_EXTRA_PDPTS][512] __attribute__((aligned(4096)));
-
-/* Without 1 GB pages each GB above 4 GB takes a page directory of 2 MB
- * entries. 60 of them reach 64 GB, far past what such machines carry. */
-#define DM_2M_PDS 60
-static uint64_t dm_pd_pool[DM_2M_PDS][512] __attribute__((aligned(4096)));
+/* The boot code's direct map covers PML4[256], the first 512 GB in 1 GB pages, or
+ * 4 GB where the CPU has none. RAM past that needs a page directory pointer
+ * table for each further 512 GB, up to PML4[510] (PML4[511] is kernel text and
+ * ioremap): ~127 TB in 4-level paging; beyond that needs 5-level (LA57), a
+ * separate rework. Without 1 GB pages each GB takes a directory of 2 MB entries.
+ * The tables are made for the RAM found, from the boot allocator. */
 /* set by boot.S from CPUID 80000001h before kernel_main */
 uint32_t x86_nx_hi, x86_gbpages;
+
+uint64_t arch_bootmem_reach(void) { return x86_gbpages ? 512ULL << 30 : 4ULL << 30; }
+
+static int no_table(uint64_t phys)
+{
+	kprintf(KERN_WARN "mm: no memory for page tables, RAM past %llu GB left unmapped\n",
+	        (unsigned long long)(phys >> 30));
+	return 1;
+}
 
 void arch_map_high_memory(uint64_t max_phys)
 {
 	uint64_t nx = (uint64_t)x86_nx_hi << 32;   /* data only, when the CPU has NX */
-	unsigned pds = 0;
 	for (uint64_t phys = 4ULL << 30; phys < max_phys; phys += 1ULL << 30) {
 		uint64_t pml4i = 256 + (phys >> 39);          /* 512 GB per PML4 slot */
 		if (pml4i > 510) break;                       /* VA / kernel-region cap */
@@ -107,7 +110,8 @@ void arch_map_high_memory(uint64_t max_phys)
 		} else if (pml4[pml4i] & 1) {
 			pdpt = (uint64_t *)PHYS_TO_VIRT(pml4[pml4i] & ~0xFFFUL);
 		} else {
-			pdpt = dm_pool[pml4i - 257];
+			pdpt = bootmem_alloc(PAGE_SIZE);
+			if (!pdpt && no_table(phys)) break;
 			pml4[pml4i] = VIRT_TO_PHYS((uint64_t)pdpt) | 0x3UL;  /* P + RW */
 		}
 		if (pdpt[pdpti] & 1) continue;
@@ -115,12 +119,8 @@ void arch_map_high_memory(uint64_t max_phys)
 			pdpt[pdpti] = phys | 0x83UL | nx;         /* P + RW + PS(1GB) */
 			continue;
 		}
-		if (pds == DM_2M_PDS) {
-			kprintf(KERN_WARN "mm: RAM past %llu GB left unmapped (no 1 GB pages)\n",
-			        (unsigned long long)(phys >> 30));
-			break;
-		}
-		uint64_t *pd = dm_pd_pool[pds++];
+		uint64_t *pd = bootmem_alloc(PAGE_SIZE);
+		if (!pd && no_table(phys)) break;
 		for (unsigned i = 0; i < 512; i++)
 			pd[i] = (phys + ((uint64_t)i << 21)) | 0x83UL | nx;   /* P + RW + PS(2MB) */
 		pdpt[pdpti] = VIRT_TO_PHYS((uint64_t)pd) | 0x3UL;
