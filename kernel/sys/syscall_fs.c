@@ -325,6 +325,9 @@ static void fill_linux_stat(linux_stat_t *st, const vfs_stat_t *vs)
 	st->st_dev     = vs->sdev ? sdev_encode(vs->sdev) : 1;
 	st->st_mode    = vs->mode;
 	st->st_ino     = vs->ino;
+#ifdef ABI_STAT_INO32
+	st->st_ino32   = (uint32_t)vs->ino;
+#endif
 	st->st_size    = (int64_t)vs->size;
 	st->st_nlink   = vfs_stat_nlink(vs);
 	st->st_uid     = from_kuid(current_user_ns(), vs->uid);   /* as the caller's namespace names it */
