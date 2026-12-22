@@ -43,6 +43,7 @@
 #include <kernel/sleep.h>
 #include <kernel/smp.h>
 #include <kernel/time.h>
+#include <kernel/watchdog.h>
 #include <drivers/irqchip/pic8259/pic8259.h>
 #include <drivers/irqchip/irqchip.h>
 
@@ -189,6 +190,7 @@ static void cpu_reinit(int cpu)
 void sleep_park_handler(void)
 {
 	int cpu = (int)arch_get_cpu_ctx()->cpu_id;
+	cpu_unwatch();
 	lapic_timer_mask();
 	lapic_eoi();
 	if (park_kind == SLEEP_DEEP) {
@@ -206,6 +208,7 @@ void sleep_park_handler(void)
 	park_wait();
 	park_state[cpu] = 0;
 	lapic_timer_start();
+	cpu_watch();
 }
 
 static void wake_page(sleep_cpu_t *ctx)
@@ -383,13 +386,14 @@ int arch_sleep_enter(int kind, uint64_t *raw_before, uint64_t *raw_after, int64_
 	if (kind == SLEEP_DEEP && !deep_ok) return -EINVAL;
 	if ((int)arch_get_cpu_ctx()->cpu_id != 0) return -EBUSY;
 	uint64_t f = irq_save();
+	cpu_unwatch();
 	lapic_timer_mask();
 	*rtc_before = arch_rtc_read();
 	*raw_before = arch_clock_raw_ns();
 	int w = kind == SLEEP_DEEP ? s3() : s2idle();
 	*raw_after = arch_clock_raw_ns();
 	*rtc_after = arch_rtc_read();
-	if (w < 0) { lapic_timer_start(); irq_restore(f); return w; }
+	if (w < 0) { lapic_timer_start(); cpu_watch(); irq_restore(f); return w; }
 	(void)f;   /* IRQs stay off: suspend.c re-anchors the clock, then turns them on */
 	return w;
 }
@@ -398,6 +402,7 @@ int arch_sleep_enter(int kind, uint64_t *raw_before, uint64_t *raw_after, int64_
 void arch_sleep_after(void)
 {
 	lapic_timer_start();
+	cpu_watch();
 	irq_enable();
 }
 

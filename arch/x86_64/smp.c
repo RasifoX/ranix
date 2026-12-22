@@ -444,7 +444,6 @@ void lapic_resume_cpu(void)
 	if (!lapic) return;
 	x2apic_enter();   /* S3 brings it back as xAPIC */
 	lapic_write(LAPIC_SPIV, lapic_read(LAPIC_SPIV) | 0x100 | 0xFF);
-	nmi_watchdog_resume((int)arch_get_cpu_ctx()->cpu_id);
 	if (arch_get_cpu_ctx()->cpu_id == 0) {
 		lapic_write(LAPIC_LVT_LINT0, LVT_DM_EXTINT);
 		lapic_write(LAPIC_LVT_LINT1, LVT_DM_NMI);

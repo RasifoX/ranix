@@ -22,10 +22,15 @@ the guest half is userspace/test_suspend.c. One boot per mode:
      included; MONOTONIC does not jump, BOOTTIME takes the sleep; every vvar
      period continues the one before to 1 ns except across the suspend
   U  the same across S3 (PIIX4)
+  L  s2idle for 40 s, twice, longer than the hard lockup detector gives a CPU
+     with interrupts off: the parked CPUs spin when the machine has no MWAIT
+  M  the same with four CPUs and MWAIT (-overcommit cpu-pm=on)
 S3 boots have no VGA and no NIC: a device Ranix cannot restore blocks deep.
 
 Usage: python3 tests/suspend.py [MODES]   (after make ARCH=x86_64 iso; QEMU_CMD as
-for make test, with KVM: QEMU_CMD="qemu-system-x86_64 -enable-kvm -cpu host")
+for make test, with KVM: QEMU_CMD="qemu-system-x86_64 -enable-kvm -cpu host").
+SUS_SMP=N gives every mode N CPUs. The detector needs a performance counter: L and
+M say so when there is none (no KVM), and then only show that the sleep works.
 """
 import os, re, shlex, shutil, signal, socket, subprocess, sys, time
 
@@ -34,14 +39,23 @@ os.chdir(ROOT)
 B = "build/suspend"
 QEMU = shlex.split(os.environ.get("QEMU_CMD", "qemu-system-x86_64"))
 results = []
+SMP = ["-smp", os.environ["SUS_SMP"]] if "SUS_SMP" in os.environ else []
 SECS = 4                       # the RTC alarm
+LONG = 40                      # L and M: 24 periods of 2^31 cycles, 19 s at 2.7 GHz, on half a CPU
+
+
+def secs(mode):
+    return LONG if mode in "LM" else SECS
+
 
 GUEST = r'''#!/bin/bash
 mode=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^sus.mode=//p')
 echo "SUS-MODE $mode"
+sleep 2   # the network and its log lines first: they landed inside the lines below
 case $mode in
 B) /bin/test_suspend files ;;
 R) for i in 1 2 3; do /bin/test_suspend sleep freeze %(secs)d; done ;;
+L|M) for i in 1 2; do /bin/test_suspend sleep freeze %(long)d; done; dmesg | grep nmi_watchdog: | sed 's/^/SUS-WD /' ;;
 P|K) /bin/test_suspend sleep freeze 0 ;;
 D) /bin/test_suspend files deep; echo deep > /sys/power/mem_sleep; /bin/test_suspend sleep mem %(secs)d ;;
 W|Q) echo deep > /sys/power/mem_sleep; /bin/test_suspend sleep mem 0 ;;
@@ -52,7 +66,7 @@ esac
 grep '^power ' /proc/hwdiag | sed 's/^/SUS-HW /'
 echo SUS-END
 poweroff -f
-''' % {"secs": SECS}
+''' % {"secs": SECS, "long": LONG}
 
 MODES = {
     #     extra QEMU args                                     cmdline       action when SUS-READY
@@ -64,6 +78,8 @@ MODES = {
     "W": (["-global", "PIIX4_PM.disable_s3=0", "-vga", "none", "-nic", "none"], "ranix.s3=1", "system_wakeup"),
     "T": ([],                                                  "",           None),
     "U": (["-global", "PIIX4_PM.disable_s3=0", "-vga", "none", "-nic", "none"], "ranix.s3=1", None),
+    "L": ([],                                                  "",           None),
+    "M": (["-smp", "4", "-overcommit", "cpu-pm=on"],           "",           None),
     # q35 has its AHCI built in, and Ranix's AHCI driver has no resume: deep is refused, by name
     "A": (["-M", "q35", "-global", "ICH9-LPC.disable_s3=0", "-vga", "none", "-nic", "none"], "ranix.s3=1", None),
     # the S3 path itself on q35, the unused AHCI let through (ranix.s3=force, tests only)
@@ -94,7 +110,7 @@ def boot(mode):
             os.unlink(f)
     p = subprocess.Popen(QEMU + ["-smp", "2", "-m", "2G", "-display", "none", "-no-reboot", "-serial", f"file:{log}",
                                  "-boot", "d", "-cdrom", f"{B}/sus.iso", "-rtc", "base=utc",
-                                 "-monitor", f"unix:{mon},server,nowait"] + extra,
+                                 "-monitor", f"unix:{mon},server,nowait"] + extra + SMP,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     try:
         return drive(p, mon, log, mode, action)
@@ -139,13 +155,13 @@ def drive(p, mon, log, mode, action):
 
     info = {"suspended": False, "ready_host": []}
     cmd(None)
-    cycles = 3 if mode == "R" else 0 if mode in ("B", "A") else 1
+    cycles = 3 if mode == "R" else 2 if mode in "LM" else 0 if mode in ("B", "A") else 1
     for c in range(1, cycles + 1):
         if not wait("SUS-READY", 150, c):
             break
         info["ready_host"].append(time.time())
         # while asleep: does QEMU itself see the guest suspended (S3)?
-        t_end = time.time() + SECS + 3
+        t_end = time.time() + secs(mode) + 3
         while time.time() < t_end and serial().count("SUS-RESULT") + serial().count("SUS-TAIL") < c:
             if "suspended" in cmd("info status"):
                 info["suspended"] = True
@@ -190,7 +206,7 @@ def judge_sleep(mode, out, info, n, kind, wake, host_secs=None):
         check(f"{tag}: success counted", r.get("success") == str(i + 1), r)
         if wake == "rtc":
             check(f"{tag}: BOOTTIME and REALTIME count the sleep ({boot_} / {real} ms)",
-                  SECS * 1000 - 1100 <= boot_ <= SECS * 1000 + 3000 and SECS * 1000 - 1100 <= real <= SECS * 1000 + 3000, r)
+                  secs(mode) * 1000 - 1100 <= boot_ <= secs(mode) * 1000 + 3000 and secs(mode) * 1000 - 1100 <= real <= secs(mode) * 1000 + 3000, r)
         else:
             check(f"{tag}: BOOTTIME and REALTIME count the sleep ({boot_} / {real} ms)", boot_ >= 1000 and real >= 1000, r)
         check(f"{tag}: MONOTONIC does not ({mono} ms, BOOTTIME {boot_})", 0 <= mono < 1500 and boot_ - mono >= 800, r)
@@ -214,7 +230,7 @@ def judge_sleep(mode, out, info, n, kind, wake, host_secs=None):
 
 
 def main():
-    want = sys.argv[1] if len(sys.argv) > 1 else "BRPKDWAQTU"
+    want = sys.argv[1] if len(sys.argv) > 1 else "BRPKDWAQTULM"
     shutil.rmtree(B, ignore_errors=True)
     os.makedirs(B)
     root = f"{B}/root"
@@ -229,7 +245,7 @@ def main():
     shutil.rmtree(root)
     for mode in want:
         out, info = boot(mode)
-        check(f"{mode}: no panic, no fault", not re.search(r"panic|BUG:|page fault in kernel|triple", out, re.I), out[-400:])
+        check(f"{mode}: no panic, no fault", not re.search(r"panic|softlockup|BUG:|page fault in kernel|triple", out, re.I), out[-400:])
         hw = (re.findall(r"^SUS-HW power sleep (.*)$", out, re.M) or [""])[-1]
         kv = dict(x.split("=") for x in hw.split() if "=" in x)
         if mode == "B":
@@ -240,6 +256,10 @@ def main():
         elif mode == "R":
             judge_sleep("R", out, info, 3, "s2idle", "rtc")
             check("R: the wake alarm is spent after it fired", "PM: resume from s2idle" in out, out[-300:])
+        elif mode in ("L", "M"):
+            judge_sleep(mode, out, info, 2, "s2idle", "rtc")
+            if not re.search(r"^SUS-WD .*nmi_watchdog: on", out, re.M):
+                print(f"NOTE: {mode}: no lockup detector on this machine, not tested against it", flush=True)
         elif mode in ("P", "K"):
             judge_sleep(mode, out, info, 1, "s2idle", "power" if mode == "P" else "key")
             if mode == "P":

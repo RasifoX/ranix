@@ -63,4 +63,11 @@ int      wdog_deadline_set(unsigned secs);
  * is off (/proc/interrupts' NMI row) */
 int nmi_watchdog_counts(uint32_t *out, int max);
 
+/* This CPU is about to wait with interrupts off on purpose, for as long as it
+ * takes (parked for a sleep, asleep itself, holding a panic on the screen): the
+ * lockup detector leaves it alone until cpu_watch, which starts it afresh. Both
+ * with interrupts off. Every such wait goes between the two; a panic's has no end. */
+void cpu_unwatch(void);
+void cpu_watch(void);
+
 #endif

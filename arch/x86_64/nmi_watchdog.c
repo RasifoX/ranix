@@ -11,6 +11,8 @@
  * if the CPU's timer interrupt has not run across NMIWD_STALE of them (10-20 s),
  * the CPU is reported with its registers and stack (panic, so pstore keeps it).
  * A CPU that spins for a lock is not the stuck one: kernel/sync.c judges the wait.
+ * One that waits with interrupts off on purpose stops its counter (cpu_unwatch):
+ * not every such wait halts, and a spinning one counts like a wedged one.
  *
  * The hardware is asked first: Intel architectural perfmon (CPUID 0xA: a
  * general counter and the core-cycles event), or AMD's core counters (family
@@ -43,7 +45,7 @@ static int nmiwd_kind;           /* 0 off, 1 Intel, 2 AMD */
 static int nmiwd_intel_v2;       /* the global control MSRs exist (perfmon v2+) */
 static volatile uint64_t nmiwd_ticks[MAX_CPUS], nmiwd_seen[MAX_CPUS];
 static volatile uint32_t nmiwd_stale[MAX_CPUS];
-static volatile uint8_t  nmiwd_armed[MAX_CPUS];
+static volatile uint8_t  nmiwd_armed[MAX_CPUS], nmiwd_paused[MAX_CPUS];
 static volatile uint32_t nmiwd_count[MAX_CPUS];   /* NMIs taken: /proc/ranix/nmi_watchdog */
 
 static inline uint64_t nmiwd_rd(uint32_t m)
@@ -116,7 +118,7 @@ void nmi_watchdog_tick(int cpu)
 {
 	if (!nmiwd_kind || cpu < 0 || cpu >= MAX_CPUS) return;
 	nmiwd_ticks[cpu]++;
-	if (!nmiwd_armed[cpu]) { nmiwd_armed[cpu] = 1; nmiwd_arm(); }
+	if (!nmiwd_armed[cpu] && !nmiwd_paused[cpu]) { nmiwd_armed[cpu] = 1; nmiwd_arm(); }
 }
 
 /* a CPU in a wait that has a judge of its own (include/kernel/watchdog.h) */
@@ -125,10 +127,23 @@ void nmi_watchdog_touch(void)
 	if (nmiwd_kind) nmiwd_ticks[arch_get_cpu_ctx()->cpu_id]++;
 }
 
-/* after S3 the counters and the LVT are reset: arm again on the next tick */
-void nmi_watchdog_resume(int cpu)
+void cpu_unwatch(void)
 {
-	if (cpu >= 0 && cpu < MAX_CPUS) nmiwd_armed[cpu] = 0;
+	int cpu = (int)arch_get_cpu_ctx()->cpu_id;
+	if (!nmiwd_kind || cpu >= MAX_CPUS) return;
+	nmiwd_paused[cpu] = 1;   /* first: an NMI already on its way is still ours */
+	nmiwd_wr(nmiwd_kind == 1 ? INTEL_PERFEVTSEL0 : AMD_PERF_CTL0, 0);
+}
+
+/* Everything is written again: a sleep may have reset the counters and the LVT. */
+void cpu_watch(void)
+{
+	int cpu = (int)arch_get_cpu_ctx()->cpu_id;
+	if (!nmiwd_kind || cpu >= MAX_CPUS || !nmiwd_paused[cpu]) return;
+	nmiwd_seen[cpu] = nmiwd_ticks[cpu];
+	nmiwd_stale[cpu] = 0;
+	nmiwd_paused[cpu] = 0;
+	if (nmiwd_armed[cpu]) nmiwd_arm();
 }
 
 /* the NMIs each CPU has taken, for /proc: proof the counter fires on this
@@ -148,6 +163,7 @@ int nmi_watchdog_nmi(arch_context_t *ctx, int cpu)
 	if (v & (1ULL << 31)) return 0;   /* still counting up to the overflow: someone else's NMI */
 	nmiwd_reload();
 	nmiwd_count[cpu]++;
+	if (nmiwd_paused[cpu]) return 1;
 	uint64_t t = nmiwd_ticks[cpu];
 	if (t != nmiwd_seen[cpu]) { nmiwd_seen[cpu] = t; nmiwd_stale[cpu] = 0; return 1; }
 	if (++nmiwd_stale[cpu] < NMIWD_STALE) return 1;
