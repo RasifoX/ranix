@@ -16,6 +16,7 @@
 #define smp_rmb() __asm__ volatile("sync" ::: "memory")
 #define smp_wmb() __asm__ volatile("sync" ::: "memory")
 #define cpu_relax() __asm__ volatile("" ::: "memory")
+#define ARCH_STACK_ALIGN 8       /* a C function's frame; the ABI has it that way */
 #define arch_flush_icache() arch_flush_icache_all()
 void arch_flush_icache_all(void);
 

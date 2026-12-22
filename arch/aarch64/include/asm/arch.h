@@ -15,6 +15,7 @@
 #define smp_rmb() __asm__ volatile("dsb ishld" ::: "memory")
 #define smp_wmb() __asm__ volatile("dsb ishst" ::: "memory")
 #define cpu_relax() __asm__ volatile("yield" ::: "memory")
+#define ARCH_STACK_ALIGN 16      /* a C function's frame; the ABI has it that way */
 #define arch_flush_icache() __asm__ volatile("dsb ish; ic iallu; dsb ish; isb" ::: "memory")
 
 /* Freshly written instructions at [va, va+len) (a kernel mapping) made visible

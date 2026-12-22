@@ -37,8 +37,16 @@ typedef struct arch_text {
 void arch_cpuinfo(arch_text_t *t, int cpu);   /* one CPU, after its "processor" line */
 void arch_cpu_init(void);
 
-/* Initialize a fresh CPU context for a kernel task. */
+/* Initialize a fresh CPU context for a kernel task: entry finds the stack as a
+ * call would have left it. */
 void arch_context_init(arch_context_t *ctx, void (*entry)(void), uint64_t stack_top);
+
+/* For the first C function on a stack, which assembly or a context made by hand
+ * entered: is its frame on the boundary the ABI promises? The compiler counts on
+ * that when it addresses the stack. On another one code writes to the wrong
+ * bytes of its own arrays, and nothing faults. Says so if it is not. */
+void stack_check_at(uintptr_t frame);
+#define stack_check() stack_check_at((uintptr_t)__builtin_frame_address(0))
 
 /* Initialize a CPU context that will drop to unprivileged mode (EL0 / ring3). */
 void arch_context_init_user(arch_context_t *ctx, uint64_t entry, uint64_t ustack_top);

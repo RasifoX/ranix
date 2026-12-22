@@ -718,5 +718,6 @@ void kernel_main(void)
 
 	watchdog_boot_done();
 
+	stack_check();
 	boot_cpu_idle_loop();
 }

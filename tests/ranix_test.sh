@@ -287,6 +287,7 @@ close_race() {
 check "vfs-close-race"   "0"   "$(close_race)"
 check "proc-ino-unique"  "0"       "$(ls -i /proc /proc/net /proc/1 /proc/sys/kernel 2>/dev/null | awk 'NF==2 {print $1}' | sort | uniq -d | wc -l)"
 check "dmesg-works"      "yes"     "$(dmesg 2>/dev/null | head -1 | grep -q . && echo yes)"
+check "stack-aligned"    "0"       "$(dmesg 2>/dev/null | grep -c '\] stack: ')"
 check "dmesg-format"     "0"       "$(dmesg 2>/dev/null | grep -v -c -E '^\[ *[0-9]+\.[0-9]{6}\] [a-z%][a-z0-9_-]{1,15}: [ -~]+$')"
 check "c-klog"           "OK"      "$(timeout 20 /bin/test_klog 2>/dev/null | tail -1)"
 # the new mount API (fsopen/fsconfig/fsmount/move_mount/open_tree/mount_setattr): systemd 258+ credentials
@@ -1485,6 +1486,7 @@ check "c-epollpwait2" "OK" "$(timeout 8 /bin/test_epollpwait2 2>/dev/null | tail
 check "c-tcp-sha"    "OK"  "$(timeout 60 /bin/test_tcpsha loop 64 2>/dev/null | tail -1)"
 # ~110 s by design (the full retransmit backoff); room for a loaded host
 check "c-tcp-rel"    "OK"  "$(timeout 200 /bin/test_tcprel 2>/dev/null | tail -1)"
+check "c-tcpsack"    "OK"  "$(timeout 30 /bin/test_tcpsack 2>&1 | tail -1)"
 check "c-udp"        "OK"  "$(timeout 10 /bin/test_udp 2>/dev/null)"
 check "c-ping6"      "OK"  "$(timeout 10 /bin/test_ping6 2>/dev/null)"
 check "c-udp6"       "OK"  "$(timeout 10 /bin/test_udp6 2>/dev/null)"

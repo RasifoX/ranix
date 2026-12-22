@@ -12,6 +12,7 @@
 #include <kernel/net/ipv6.h>
 #include <kernel/net/ndp.h>
 #include <kernel/net/route.h>
+#include <kernel/hal.h>
 #include <kernel/errno.h>
 #include <kernel/lib/string.h>
 #include <kernel/mm/heap.h>
@@ -497,6 +498,7 @@ static void net_link_thread(void);   /* carrier hotplug watcher, defined below *
 
 static void net_rx_thread(void)
 {
+    stack_check();   /* every kernel thread starts this way (arch_context_init) */
     net_rx_task = task_current();
     for (;;) {
         net_poll();

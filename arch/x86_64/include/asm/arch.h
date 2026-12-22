@@ -16,6 +16,7 @@
 #define smp_rmb() __asm__ volatile("lfence" ::: "memory")
 #define smp_wmb() __asm__ volatile("sfence" ::: "memory")
 #define cpu_relax() __asm__ volatile("pause" ::: "memory")
+#define ARCH_STACK_ALIGN 16      /* a C function's frame; the ABI has it that way */
 /* the instruction cache snoops stores: nothing to do */
 #define arch_flush_icache() __asm__ volatile("" ::: "memory")
 static inline void arch_sync_icache(uintptr_t va, size_t len) { (void)va; (void)len; }

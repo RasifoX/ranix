@@ -382,6 +382,7 @@ void secondary_cpu_main(int slot)
 	if (ap_boot_sync[slot].go != AP_GO_RUN)
 		ap_park();   /* not counted: stays out of the scheduler (online stays 0) */
 
+	stack_check();
 	cpu->online = 1;   /* only a CPU the boot CPU counts takes work and IPIs */
 	smp_mb();
 	irq_enable();

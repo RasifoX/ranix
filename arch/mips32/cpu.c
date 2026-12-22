@@ -68,7 +68,7 @@ void arch_context_init(arch_context_t *ctx, void (*entry)(void), uint64_t stack_
 	memset(ctx, 0, sizeof(*ctx));
 	ctx->epc = (uint32_t)(uintptr_t)entry;
 	ctx->status = ST_IM | ST_IE | ST_EXL;          /* kernel mode once eret clears EXL */
-	ctx->regs[29] = (uint32_t)stack_top;
+	ctx->regs[29] = (uint32_t)stack_top - 16;      /* o32: the callee's argument save area */
 }
 
 void arch_context_init_user(arch_context_t *ctx, uint64_t entry, uint64_t ustack_top)

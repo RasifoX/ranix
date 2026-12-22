@@ -941,6 +941,14 @@ static process_t *runqueue_pop(void)
 
 /* ── scheduler ───────────────────────────────────────────── */
 
+void stack_check_at(uintptr_t frame)
+{
+	unsigned off = (unsigned)(frame % ARCH_STACK_ALIGN);
+	if (off)
+		kprintf(KERN_ERR "stack: %s on cpu%d starts %u bytes off a %d-byte boundary\n",
+		        task_current()->name, (int)arch_get_cpu_ctx()->cpu_id, off, ARCH_STACK_ALIGN);
+}
+
 static void idle_loop(void)
 {
 	/* Reschedule the instant a task becomes runnable instead of sleeping in

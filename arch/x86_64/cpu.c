@@ -294,13 +294,22 @@ void arch_cpu_init(void)
 	arch_syscall_init();
 }
 
+/* Every stub in exceptions_asm.S calls C right below such a frame, and the frame
+ * lies under a 16-byte aligned top: its size keeps those calls aligned too. */
+_Static_assert(sizeof(arch_context_t) % 16 == 0, "C is called below a trap frame");
+
 void arch_context_init(arch_context_t *ctx, void (*entry)(void), uint64_t stack_top)
 {
 	memset(ctx, 0, sizeof(*ctx));
 	ctx->rip    = (uint64_t)entry;
 	ctx->cs     = GDT_KCODE;
 	ctx->rflags = ARCH_SPSR_KERNEL_TASK;
-	ctx->rsp    = stack_top;
+	/* Where a call would have left it, 8 below a 16-byte boundary. The compiler
+	 * counts on that: it writes byte 12 of an aligned stack array at base | 12.
+	 * With entry on the boundary itself that was byte 4, and the net thread put
+	 * an ACK's SACK option into its timestamp. A Linux peer took the clock it
+	 * read there, dropped every later ACK as old, and the connection stood. */
+	ctx->rsp    = (stack_top & ~15UL) - 8;
 	ctx->ss     = GDT_KDATA;
 }
 
