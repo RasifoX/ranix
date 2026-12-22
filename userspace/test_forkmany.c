@@ -1,10 +1,9 @@
 // SPDX-FileCopyrightText: 2026 RasifoX
 // SPDX-License-Identifier: EUPL-1.2
-/* A file page mapped by more than a thousand processes is still one page: the
- * child forked after them shares it like the first did, MAP_SHARED stores are
- * seen by all, and a private mapping costs it no copies. Ranix took such a page
- * for one pinned by a device and copied it for each further child (LTP
- * msgstress01 ran out of memory). argv[1]: a directory for the file. OK. */
+/* A page mapped by more than a thousand processes is still one page, a file's
+ * and a program's own alike: the child forked after them shares it like the
+ * first did, MAP_SHARED stores are seen by all, and memory it only reads costs
+ * it no copies (LTP msgstress01). argv[1]: a directory for the file. OK. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -49,6 +48,9 @@ int main(int argc, char **argv)
 	volatile char *shared = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	if (priv == MAP_FAILED || shared == MAP_FAILED) FAIL("mmap: errno %d", errno);
 	for (int i = 0; i < SZ; i += 4096) (void)priv[i];
+	char *own = mmap(NULL, SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (own == MAP_FAILED) FAIL("mmap: errno %d", errno);
+	memset(own, 'o', SZ);
 	shared[1] = 1;
 
 	long before = 0;
@@ -58,7 +60,7 @@ int main(int argc, char **argv)
 		if (!kid[n]) { pause(); _exit(0); }
 	}
 	long each = (before - memfree()) / MORE;
-	if (each > 512) FAIL("a child after %d others costs %ld KB, a 1 MB file mapping copied", MANY, each);
+	if (each > 512) FAIL("a child after %d others costs %ld KB, memory it shares with its parent copied", MANY, each);
 	pid_t p = fork();
 	if (!p) { shared[2] = 7; _exit(shared[1] == 1 ? 0 : 1); }
 	if (p < 0 || waitpid(p, &st, 0) != p || st) FAIL("child: %x", st);

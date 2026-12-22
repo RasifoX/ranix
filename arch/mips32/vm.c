@@ -359,7 +359,7 @@ vm_space_t *vm_copy(vm_space_t *vs)
 			}
 			if ((e & SW_USER) && !(e & SW_NOFREE)) {
 				uint64_t pa = PTE_PA(e);
-				if (vm_fork_must_copy(pa)) {
+				if (vm_fork_must_copy(vs, pa)) {
 					uint64_t n = vm_fork_copy_page(pa);
 					if (!n) { spin_unlock_irq(&vs->fault_lock, lf); goto oom; }
 					nt[k] = (e & ~LO_PFN(0xFFFFF000ULL)) | LO_PFN(n);

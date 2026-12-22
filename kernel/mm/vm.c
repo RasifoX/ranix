@@ -886,6 +886,7 @@ uint64_t vm_pin_user_page(uint64_t va, int write)
 			return 0;
 		}
 		if (pg && (!write || (vf & VMA_WRITE))) {
+			vs->has_pinned = 1;
 			pmm_pin((void *)pa);
 			spin_unlock_irq(&vs->fault_lock, lf);
 			return pa;
@@ -920,12 +921,13 @@ int vm_fork_policy(vm_space_t *vs, uint64_t va, fork_cache_t *c)
 
 /* Only a task's own page can part from its device by a write after the fork; a
  * file's or a shared one stays the page both have (Linux copy_present_pte asks
- * PageAnon first). It matters because the pin is read from the reference count:
- * past 1023 processes a library's page looked pinned, and every further child
- * got copies of all its file pages, 370 KB each for a static program, and of
- * shared file mappings too, which then were not shared (LTP msgstress01). */
-int vm_fork_must_copy(uint64_t pa)
+ * PageAnon first), and only a space that pinned a page can have one (Linux
+ * MMF_HAS_PINNED). It matters because the pin is read from the reference count:
+ * past 1023 processes any page looks pinned, and every further child got copies
+ * of all the memory it shared with its parent. */
+int vm_fork_must_copy(const vm_space_t *vs, uint64_t pa)
 {
+	if (!vs->has_pinned) return 0;
 	page_t *pg = paddr_to_page(pa);
 	return pg && (pg->flags & PG_ANON) && pmm_maybe_pinned(pa);
 }

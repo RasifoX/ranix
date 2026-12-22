@@ -607,7 +607,7 @@ static int copy_l2_table(vm_space_t *vs, vm_space_t *new_vs, uint64_t *l2_old, u
 			uint64_t entry = l3_old[k];
 			if ((entry & PTE_USER) && !(entry & PTE_NOFREE)) {
 				uint64_t pa = entry & PA_MASK;
-				if (vm_fork_must_copy(pa)) {
+				if (vm_fork_must_copy(vs, pa)) {
 					uint64_t n = vm_fork_copy_page(pa);
 					if (!n) return -1;
 					l3_new[k] = (entry & ~PA_MASK) | n;
