@@ -2186,8 +2186,10 @@ static void walk_dotdot(walk_t *w)
 		w->d_is_volatile = 0;
 		if (w->prev_volatile) { vfs_inode_free(w->prev_volatile); w->prev_volatile = NULL; }
 		rp_pop(w->rp, &w->rl);
-	} else if (w->d != w->proc_root && w->d != w->root_top) {
-		/* out of each mount whose root this is, the way the walk came in */
+	} else if ((w->nmnt && w->d == w->mnt[w->nmnt - 1].root) || (w->d != w->proc_root && w->d != w->root_top)) {
+		/* out of each mount whose root this is, the way the walk came in (a
+		 * bind of the walk's own root shows the same dentry: in there ".." is
+		 * the bind's, not the end of the way up) */
 		vfs_dentry_t *up = w->d;
 		int n = w->nmnt;
 		while (n && up == w->mnt[n - 1].root) up = w->mnt[--n].mp;
@@ -3851,21 +3853,40 @@ static struct vfs_dirpos *dirpos_new(vfs_dentry_t *d, const walk_mnts_t *ms)
 	return pos;
 }
 
-/* c is the root of a mount pos came in through, or of one in ns: its mountpoint
- * stands for it (name and parent). Only a mount still there counts; a stale
- * entry is compared, never followed. Caller holds vfs_lock. */
-static vfs_dentry_t *dirpos_mountpoint(struct vfs_dirpos *pos, int *n,
-                                       mnt_namespace_t *ns, vfs_dentry_t *c)
+/* c is the root of a mount pos came in through: its mountpoint stands for it
+ * (name and parent). Only a mount still there counts; a stale entry is compared,
+ * never followed. Caller holds vfs_lock. */
+static vfs_dentry_t *dirpos_way_in(struct vfs_dirpos *pos, int *n, mnt_namespace_t *ns, vfs_dentry_t *c)
 {
 	while (*n && c == pos->mnt[*n - 1].root) {
 		vfs_dentry_t *mp = pos->mnt[--*n].mp;
 		for (vfs_mount_t *m = ns->mounts; m; m = m->next)
 			if (m->mountpoint == mp && m->root == c) return mp;
 	}
+	return NULL;
+}
+
+/* the same, or c the root of any mount in ns */
+static vfs_dentry_t *dirpos_mountpoint(struct vfs_dirpos *pos, int *n,
+                                       mnt_namespace_t *ns, vfs_dentry_t *c)
+{
+	vfs_dentry_t *mp = dirpos_way_in(pos, n, ns, c);
+	if (mp) return mp;
 	if (c->pprev) return NULL;   /* in a child list: no mount's own root */
 	for (vfs_mount_t *m = ns->mounts; m; m = m->next)
 		if (m->root == c && m->mountpoint) return m->mountpoint;
 	return NULL;
+}
+
+/* c, the task's root, is also the root of a bind of "/" somewhere else, and pos
+ * came in there: the way on is up that bind, or the path would name the tree
+ * itself and miss what is mounted in the bind alone. systemd looks around its
+ * copy of "/" (/run/systemd/mount-rootfs) by descriptors, and took the host's
+ * /sys/fs/cgroup for one already in the copy: polkit did not start. */
+static vfs_dentry_t *dirpos_root_bind(struct vfs_dirpos *pos, int *n, mnt_namespace_t *ns, vfs_dentry_t *c)
+{
+	if (c != root_dentry || !*n || pos->mnt[*n - 1].id == ns->root_view) return NULL;
+	return dirpos_way_in(pos, n, ns, c);
 }
 
 /* name in front of the path being built backwards at out + *at */
@@ -3913,7 +3934,10 @@ int vfs_file_dirpath(vfs_file_t *f, char *out, vfs_dentry_t **top)
 	*top = NULL;
 	for (int guard = 0; !r; guard++) {
 		if (c->retired || guard > PATH_MAX / 2) r = -2;
-		else if (c == root || c == root_top) break;
+		else if (c == root || c == root_top) {
+			if (!(mp = dirpos_root_bind(pos, &n, ns, c))) break;
+			c = mp;
+		}
 		else if ((mp = dirpos_mountpoint(pos, &n, ns, c))) c = mp;
 		else if (!c->parent || c->parent == c) { *top = c; break; }
 		else if (!(r = path_prepend(out, &at, c->name))) c = c->parent;

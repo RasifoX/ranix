@@ -1266,6 +1266,8 @@ check "c-nsfsmagic"        "OK"                 "$(timeout 10 /bin/test_nsfsmagi
 check "c-nsioctl"          "OK"                 "$(timeout 10 /bin/test_nsioctl 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # a mount made inside a recursive bind covers the copy only (systemd service sandbox)
 check "c-bindctx"          "OK"                 "$(timeout 20 /bin/test_bindctx 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+# a name below a directory descriptor inside a bind of "/" finds that bind's mounts (systemd's sandbox; polkit)
+check "c-binddirfd"        "OK"                 "$(timeout 20 /bin/test_binddirfd 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # generic netlink controller (nlctrl, ENOENT for absent families) and IFA_FLAGS on every address
 check "c-genl"             "OK"                 "$(timeout 10 /bin/test_genl 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # nl80211: Wi-Fi radios and interfaces as NetworkManager/wpa_supplicant find them (none: "no radio")
