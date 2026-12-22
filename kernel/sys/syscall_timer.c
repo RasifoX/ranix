@@ -117,28 +117,32 @@ void ptimer_rlimit_kick(void)
 static int rlimit_cpu_scan(void)
 {
 	pid_t pids[64];
-	int n = 0;
-	uint64_t f = spin_lock_irq(&sched_lock);
-	for (int i = task_next(0); i >= 0 && n < 64; i = task_next(i + 1)) {
-		process_t *q = task_peek_locked(i);
-		if (q && q->magic == PROC_MAGIC && q->state != PROC_DEAD && q->pid == q->tgid &&
-		    q->rlim_set && q->rlim_cur[RLIMIT_CPU] != RLIM_INFINITY)
-			pids[n++] = (pid_t)q->pid;
-	}
-	spin_unlock_irq(&sched_lock, f);
-	for (int i = 0; i < n; i++) {
-		process_t *p = proc_get(pids[i]);
-		if (!p) continue;
-		uint64_t s = cpu_ticks_of(p, 1, 0) / TIMER_HZ;
-		if (p->rlim_max[RLIMIT_CPU] != RLIM_INFINITY && s >= p->rlim_max[RLIMIT_CPU]) {
-			task_signal(p, SIGKILL);
-		} else if (s >= p->rlim_cur[RLIMIT_CPU] && s > p->xcpu_sent) {
-			p->xcpu_sent = (uint32_t)s;
-			task_signal(p, SIGXCPU);
+	int watched = 0, from = 0, n;
+	do {
+		n = 0;
+		uint64_t f = spin_lock_irq(&sched_lock);
+		for (int i; n < 64 && (i = task_next(from)) >= 0; from = i + 1) {
+			process_t *q = task_peek_locked(i);
+			if (q && q->magic == PROC_MAGIC && q->state != PROC_DEAD && q->pid == q->tgid &&
+			    q->rlim_set && q->rlim_cur[RLIMIT_CPU] != RLIM_INFINITY)
+				pids[n++] = (pid_t)q->pid;
 		}
-		proc_put(p);
-	}
-	return n;
+		spin_unlock_irq(&sched_lock, f);
+		for (int i = 0; i < n; i++) {
+			process_t *p = proc_get(pids[i]);
+			if (!p) continue;
+			uint64_t s = cpu_ticks_of(p, 1, 0) / TIMER_HZ;
+			if (p->rlim_max[RLIMIT_CPU] != RLIM_INFINITY && s >= p->rlim_max[RLIMIT_CPU]) {
+				task_signal(p, SIGKILL);
+			} else if (s >= p->rlim_cur[RLIMIT_CPU] && s > p->xcpu_sent) {
+				p->xcpu_sent = (uint32_t)s;
+				task_signal(p, SIGXCPU);
+			}
+			proc_put(p);
+		}
+		watched += n;
+	} while (n == 64);
+	return watched;
 }
 
 static void ptimer_thread(void)
