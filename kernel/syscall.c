@@ -104,7 +104,7 @@ static int resolve_new_path(char *out, int dirfd, const char *upath, int directo
 static long sys_write(int fd, const void *buf, size_t len);
 static long sys_read(int fd, void *buf, size_t len);
 static long sys_writev(int fd, const iovec_t *iov, int cnt);
-static long sys_sendfile(int out_fd, int in_fd, long *offset, size_t count);
+static long sys_sendfile(int out_fd, int in_fd, int64_t *offset, size_t count);
 static long sys_readv(int fd, const iovec_t *iov, int cnt);
 static long sys_open(const char *path, int flags, mode_t mode);
 static long sys_openat(int dirfd, const char *path, int flags, mode_t mode);
@@ -1110,7 +1110,7 @@ static int syscall_files(long n, const long *a, long *ret)
 	/* ── I/O ─────────────────────────────────────────────── */
 	case SYS_ARCH_READ:     *ret = sys_read((int)a[0], (void*)a[1], (size_t)a[2]); break;
 	case SYS_ARCH_WRITE:    *ret = sys_write((int)a[0], (void*)a[1], (size_t)a[2]); break;
-	case SYS_ARCH_SENDFILE: *ret = sys_sendfile((int)a[0], (int)a[1], (long*)a[2], (size_t)a[3]); break;
+	case SYS_ARCH_SENDFILE: *ret = sys_sendfile((int)a[0], (int)a[1], (int64_t*)a[2], (size_t)a[3]); break;
 	case SYS_ARCH_READV:   *ret = sys_readv((int)a[0], (const iovec_t*)a[1], (int)a[2]); break;
 	case SYS_ARCH_WRITEV:  *ret = sys_writev((int)a[0], (const iovec_t*)a[1], (int)a[2]); break;
 	case SYS_ARCH_CLOSE:   *ret = sys_close((int)a[0]); break;

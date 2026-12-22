@@ -1178,7 +1178,8 @@ static long writev_pieces(int fd, const iovec_t *iov, int cnt)
 
 static long sys_writev(int fd, const iovec_t *iov, int cnt) { return task_io_called(writev_pieces(fd, iov, cnt), 1); }
 
-static long sys_sendfile(int out_fd, int in_fd, long *offset, size_t count)
+/* the offset is 64 bits wide whatever a long is (sendfile64 on a 32-bit ABI) */
+static long sys_sendfile(int out_fd, int in_fd, int64_t *offset, size_t count)
 {
 	KBUF(buf, 4096);
 	if (!buf) return -ENOMEM;
@@ -1200,11 +1201,11 @@ static long sys_sendfile(int out_fd, int in_fd, long *offset, size_t count)
 	if (!out || out_rdonly || in_wronly) return -EBADF;
 	if (stream) return -EINVAL;
 	/* With an offset the read starts there and in_fd's own position stays */
-	long pos = 0, start = 0;
+	int64_t pos = 0, start = 0;
 	if (offset) {
 		if (copy_from_user(&start, offset, sizeof(start)) != 0) return -EFAULT;
 		if (start < 0) return -EINVAL;
-		pos = (long)vfs_seek(in_fd, 0, 1);
+		pos = vfs_seek(in_fd, 0, 1);
 		vfs_seek(in_fd, start, 0);
 	}
 	/* /dev/zero to /dev/null never runs dry: stop at Linux's MAX_RW_COUNT and on
@@ -1227,7 +1228,7 @@ static long sys_sendfile(int out_fd, int in_fd, long *offset, size_t count)
 		sent += (size_t)w;
 	}
 	if (offset) {
-		long off = start + (long)sent;
+		int64_t off = start + (int64_t)sent;
 		vfs_seek(in_fd, pos, 0);
 		if (copy_to_user(offset, &off, sizeof(off)) != 0 && !sent) return -EFAULT;
 	}
