@@ -340,17 +340,20 @@ static void vma_clip_locked(vm_space_t *vs, uint64_t va, uint64_t len)
 	}
 }
 
-/* Remove [va, va+len) from the VMA set, trimming or splitting any overlapping
- * VMAs and re-adding the non-overlapping remainders. A fresh mmap (especially
- * MAP_FIXED, which ld.so uses to lay a library's segments over its initial
- * reservation) must replace whatever was there, not leave a stale VMA whose
- * permissions then win the fault lookup. */
-void vma_clip(process_t *p, uint64_t va, uint64_t len)
+/* Unmap [va, va+len): the regions first, trimmed or split where they reach past
+ * it, then the pages. The other way round a sibling's access between the two
+ * found its region still there and got a new page: a read of unmapped memory
+ * answered 0, and that page stayed under whatever was mapped there next. The
+ * files go last, so a segment's pages are out before its last detach. Callers
+ * hold map_lock: nothing else is mapped here until the pages are gone. */
+void vm_unmap_region(process_t *p, uint64_t va, uint64_t len)
 {
 	if (!p->vm) return;
 	uint64_t f = spin_lock_irq(&p->vm->fault_lock);
 	vma_clip_locked(p->vm, va, len);
 	spin_unlock_irq(&p->vm->fault_lock, f);
+	filecopy_drop(p->vm, va, len);   /* a shared copy of a file writes back while its pages are here */
+	vm_unmap_range(p->vm, va, va + len);
 	vma_reap(p->vm);
 }
 
@@ -484,10 +487,10 @@ static uint64_t rng_next(void)
 /* memory-management syscalls (defined in sys/syscall_mm.c, included last) —
  * forward-declared so the other sys/*.c units can call them */
 static long sys_brk(uint64_t addr);
-static void drop_old_pages(process_t *p, uint64_t va, uint64_t len);
 static long sys_mmap(uint64_t addr, size_t len, int prot, int flags, int fd, uint64_t off);
 static long mmap_generic(uint64_t addr, size_t len, int prot, int flags, int fd, uint64_t off);
 static long sys_munmap(uint64_t addr, size_t len);
+static long munmap_locked(process_t *p, uint64_t addr, size_t len);
 static long sys_mprotect(uint64_t addr, size_t len, int prot);
 static long sys_madvise(uint64_t addr, size_t len, int advice);
 static long sys_msync(uint64_t addr, size_t len, int flags);

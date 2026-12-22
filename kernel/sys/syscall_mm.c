@@ -58,8 +58,7 @@ static uint64_t brk_set(process_t *p, uint64_t addr)
 
 	if (new_brk < cur) {
 		/* Shrink: free pages above new_brk, and the heap region with them */
-		vm_unmap_range(vm, new_brk, cur);
-		vma_clip(p, new_brk, cur - new_brk);
+		vm_unmap_region(p, new_brk, cur - new_brk);
 		vm->brk = addr;
 		return addr;
 	}
@@ -87,9 +86,9 @@ static uint64_t brk_set(process_t *p, uint64_t addr)
 static long sys_brk(uint64_t addr)
 {
 	process_t *p = task_current();
-	mutex_lock(&p->vm->brk_lock);
+	mutex_lock(&p->vm->map_lock);
 	uint64_t r = brk_set(p, addr);
-	mutex_unlock(&p->vm->brk_lock);
+	mutex_unlock(&p->vm->map_lock);
 	return (long)r;
 }
 
@@ -127,28 +126,11 @@ static int overcommit_refuses(size_t len, int prot, int flags)
 	return anon_commit_refused(len);
 }
 
-/* Remove whatever a MAP_FIXED mapping lands on. Past a gigabyte the range is
- * walked through the VMAs, since the per-page walk would take seconds. */
 __attribute__((weak)) uint64_t vm_skip_empty(vm_space_t *vs, uint64_t vaddr) { (void)vs; return vaddr; }
 
 static void unmap_span(process_t *p, uint64_t lo, uint64_t hi)
 {
 	vm_unmap_range(p->vm, lo, hi);
-}
-
-static void drop_old_pages(process_t *p, uint64_t va, uint64_t len)
-{
-	filecopy_drop(p->vm, va, len);   /* a shared copy of a file writes back first */
-	if (len <= (1UL << 30)) {
-		unmap_span(p, va, va + len);
-		return;
-	}
-	for (vma_t *m = p->vm->vmas; m; m = m->next) {
-		uint64_t lo = m->vaddr > va ? m->vaddr : va;
-		uint64_t me = m->vaddr + m->size, re = va + len;
-		uint64_t hi = me < re ? me : re;
-		if (lo < hi) unmap_span(p, lo, hi);
-	}
 }
 
 /* Back out a mapping of len bytes charged up front and built as far as v.
@@ -288,7 +270,7 @@ static long mmap_huge_1g(process_t *p, uint64_t addr, size_t len, int prot, int 
 		va = next; p->vm->huge1g_next = next + len;
 		spin_unlock_irq(&p->vm->fault_lock, cf);
 	}
-	if ((flags & MAP_FIXED) && addr) drop_old_pages(p, va, len);
+	if ((flags & MAP_FIXED) && addr) vm_unmap_region(p, va, len);
 	if (cgroup_charge_mem(p->vm, p->cgroup, (long)len) != 0) { cgroup_oom_kill(cgroup_mem_over(p->vm, p->cgroup, (long)len, NULL)); return -ENOMEM; }
 	for (uint64_t v = va; v < va + len; v += HUGE_1G_SIZE) {
 		uint64_t blk = huge1g_alloc();
@@ -325,7 +307,7 @@ static long mmap_huge_2m(process_t *p, uint64_t addr, size_t len, int prot, int 
 		va = next; p->vm->mmap_next = next + len;
 		spin_unlock_irq(&p->vm->fault_lock, cf);
 	}
-	if ((flags & MAP_FIXED) && addr) drop_old_pages(p, va, len);
+	if ((flags & MAP_FIXED) && addr) vm_unmap_region(p, va, len);
 	if (cgroup_charge_mem(p->vm, p->cgroup, (long)len) != 0) { cgroup_oom_kill(cgroup_mem_over(p->vm, p->cgroup, (long)len, NULL)); return -ENOMEM; }
 	for (uint64_t v = va; v < va + len; v += HUGE_PAGE_SIZE) {
 		void *blk = buddy_alloc(9);   /* 2 MB = 512 pages */
@@ -497,7 +479,7 @@ static void mmap_sync_icache(uint64_t pa, uint64_t va) { arch_sync_icache_page(p
  * holds the file and the offset. Taking them all here made a mapping cost its
  * whole size at once: a 2 GB sparse file could not be mapped in 2 GB of RAM
  * (every hole a zero page), and a large one cost its read up front. MAP_FIXED
- * cleared the range before (drop_old_pages). */
+ * cleared the range before (vm_unmap_region). */
 static long mmap_file_pages(const mmap_file_t *m)
 {
 	process_t *p = m->p;
@@ -652,8 +634,7 @@ static long mmap_file_copy(const mmap_file_t *m)
 	int fr;
 	if ((m->flags & MAP_SHARED) && !m->ro_shared && S_ISREG(f->inode->mode) && f->inode->fops->write &&
 	    (fr = filecopy_add(p->vm, va, len, f, m->off)) != 0) {
-		drop_old_pages(p, va, len);
-		vma_clip(p, va, len);
+		vm_unmap_region(p, va, len);
 		return fr;
 	}
 	return (long)va;
@@ -733,7 +714,7 @@ out:
 #define MAP_KNOWN_FLAGS 0xFC1FF973u
 
 /* mmap with flags in the generic numbering: what the kernel's own callers use
- * (mremap). sys_mmap takes the ABI's: mremap passing 0x22 (generic ANONYMOUS|
+ * (mremap), map_lock held. sys_mmap takes the ABI's: mremap passing 0x22 (generic ANONYMOUS|
  * PRIVATE) through it read, on mips, as a file mapping of fd -1: EBADF. */
 static long mmap_generic(uint64_t addr, size_t len, int prot, int flags, int fd, uint64_t off);
 static long mmap_place(process_t *p, uint64_t addr, size_t len, int prot, int flags, int fd,
@@ -745,7 +726,11 @@ static void mm_set_vflag(process_t *p, uint64_t addr, size_t len, uint32_t flag,
 
 static long sys_mmap(uint64_t addr, size_t len, int prot, int flags, int fd, uint64_t off)
 {
-	return mmap_generic(addr, len, prot, arch_mmap_flags(flags), fd, off);   /* the ABI's numbering to the generic one */
+	vm_space_t *vs = task_current()->vm;
+	if (mutex_lock_killable(&vs->map_lock)) return -EINTR;
+	long r = mmap_generic(addr, len, prot, arch_mmap_flags(flags), fd, off);   /* the ABI's numbering to the generic one */
+	mutex_unlock(&vs->map_lock);
+	return r;
 }
 
 /* remap_file_pages(2), as Linux has emulated it since 4.0: the part of a shared
@@ -754,7 +739,7 @@ static long sys_mmap(uint64_t addr, size_t len, int prot, int flags, int fd, uin
  * the range must lie in one shared file mapping (EINVAL). Ranix had no such
  * call (LTP remap_file_pages01/02: ENOSYS). The file goes through a moment's
  * fd so the mapping takes mmap's own path and checks. */
-static long sys_remap_file_pages(uint64_t start, size_t size, int prot, uint64_t pgoff, int flags)
+static long remap_file_pages_locked(uint64_t start, size_t size, int prot, uint64_t pgoff, int flags)
 {
 	if (prot || (flags & ~0x10000 /* MAP_NONBLOCK */)) return -EINVAL;
 	start &= ~(uint64_t)(PAGE_SIZE - 1);
@@ -786,6 +771,15 @@ static long sys_remap_file_pages(uint64_t start, size_t size, int prot, uint64_t
 	long r = mmap_generic(start, size, vprot, MAP_SHARED | MAP_FIXED, fd, pgoff << 12);
 	vfs_close(fd);
 	return r < 0 ? r : 0;
+}
+
+static long sys_remap_file_pages(uint64_t start, size_t size, int prot, uint64_t pgoff, int flags)
+{
+	vm_space_t *vs = task_current()->vm;
+	if (mutex_lock_killable(&vs->map_lock)) return -EINTR;
+	long r = remap_file_pages_locked(start, size, prot, pgoff, flags);
+	mutex_unlock(&vs->map_lock);
+	return r;
 }
 
 static long mmap_generic(uint64_t addr, size_t len, int prot, int flags, int fd, uint64_t off)
@@ -863,13 +857,7 @@ static long mmap_generic(uint64_t addr, size_t len, int prot, int flags, int fd,
 		return mmap_huge_2m(p, addr, len, prot, flags, vmflags);
 
 	len = (len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
-	/* A range the kernel picks is free until it is mapped: held from the pick
-	 * to the mapping, so two threads past the cursor (LTP mallocstress fills the
-	 * window) do not get the same hole and unmap each other's memory. */
-	int picks = !((flags & MAP_FIXED) && addr);
-	if (picks) mutex_lock(&p->vm->map_lock);
 	long r = mmap_place(p, addr, len, prot, flags, fd, off, align, vmflags);
-	if (picks) mutex_unlock(&p->vm->map_lock);
 	if (r >= 0 && secret) mm_set_vflag(p, (uint64_t)r, len, VMA_SECRET | VMA_DONTDUMP, 1);
 	return r;
 }
@@ -882,7 +870,7 @@ static long mmap_place(process_t *p, uint64_t addr, size_t len, int prot, int fl
 	long pr = mmap_pick_va(p, addr, len, flags, off, align, &va);
 	if (pr) return pr;
 	/* a page left under the new one would be lost to its owner and to the allocator */
-	if (flags & MAP_FIXED) drop_old_pages(p, va, len);
+	if (flags & MAP_FIXED) vm_unmap_region(p, va, len);
 
 	long r;
 	if ((flags & MAP_ANONYMOUS) && !(flags & MAP_SHARED))
@@ -916,9 +904,8 @@ static int munmap_splits(process_t *p, uint64_t addr, size_t len)
 	return r;
 }
 
-static long sys_munmap(uint64_t addr, size_t len)
+static long munmap_locked(process_t *p, uint64_t addr, size_t len)
 {
-	process_t *p  = task_current();
 	if (!len || (addr & (PAGE_SIZE - 1))) return -EINVAL;
 	if (len >= USER_SPAN) return -EINVAL;
 	len           = (len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
@@ -928,14 +915,22 @@ static long sys_munmap(uint64_t addr, size_t len)
 	 * vm.max_map_count limit that is ENOMEM and nothing is unmapped (Linux
 	 * do_vmi_align_munmap; LTP munmap04) */
 	if (p->vm && p->vm->map_count >= (uint32_t)vm_max_map_count && munmap_splits(p, addr, len)) return -ENOMEM;
-	drop_old_pages(p, addr, len);                    /* a per-page walk of 512 GB cannot be killed */
 	/* Drop the VMA coverage for exactly [addr, addr+len): trims VMAs the range
 	 * partially overlaps and splits one it punches a hole in, not just the fully
 	 * covered ones. A stale VMA left over a now-unmapped slice would otherwise
 	 * win the fault lookup with the old region's permissions — glibc's malloc and
 	 * ld.so unmap sub-ranges of larger reservations constantly. */
-	vma_clip(p, addr, len);
+	vm_unmap_region(p, addr, len);
 	return 0;
+}
+
+static long sys_munmap(uint64_t addr, size_t len)
+{
+	process_t *p = task_current();
+	if (mutex_lock_killable(&p->vm->map_lock)) return -EINTR;
+	long r = munmap_locked(p, addr, len);
+	mutex_unlock(&p->vm->map_lock);
+	return r;
 }
 
 /* One page of mprotect, decided and written under fault_lock: reclaim may turn

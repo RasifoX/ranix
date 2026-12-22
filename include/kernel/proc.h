@@ -667,7 +667,7 @@ pid_t      proc_exec_argv(const char *name, const void *elf_data, size_t elf_len
                           const char *const *argv);   /* argv NULL-ended, at most 4 */
 void       proc_set_cmdline(process_t *p, const char *block, uint32_t len); /* replace /proc/<pid>/cmdline argv (NUL-separated) */
 void       vma_add(process_t *p, uint64_t vaddr, uint64_t size, uint32_t flags);
-void       vma_clip(process_t *p, uint64_t va, uint64_t len);
+void       vm_unmap_region(process_t *p, uint64_t va, uint64_t len);   /* map_lock held */
 void       vma_add_gaps(process_t *p, uint64_t lo, uint64_t hi, uint32_t flags);
 void       vma_add_gaps_space(vm_space_t *vs, uint64_t lo, uint64_t hi, uint32_t flags);
 struct vfs_file;

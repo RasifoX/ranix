@@ -152,7 +152,6 @@ vm_space_t *vm_create(void)
 	memset(vs, 0, sizeof(*vs));
 	vs->mmap_next = ARCH_USER_MMAP_BASE;
 	vs->huge1g_next = HUGE1G_VA_BASE;
-	vs->brk_lock = (mutex_t)MUTEX_INIT;
 	vs->map_lock = (mutex_t)MUTEX_INIT;
 	vs->fault_lock = (spinlock_t)SPINLOCK_INIT;
 	void *pgd = buddy_alloc(1);                /* 8 KB */

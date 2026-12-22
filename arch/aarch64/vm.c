@@ -135,7 +135,6 @@ vm_space_t *vm_create(void)
 	vs->swap_scan = 0;
 	vs->locked_all = 0;
 	vs->test_hook = 0;
-	vs->brk_lock = (mutex_t)MUTEX_INIT;
 	vs->map_lock = (mutex_t)MUTEX_INIT;
 	vs->fault_lock = (spinlock_t)SPINLOCK_INIT;
 
@@ -476,6 +475,21 @@ uint64_t arch_vm_get_paddr(uint64_t *l0_phys, uint64_t vaddr)
 }
 
 /* User VA is the 512 GB under L0[0]: L1, L2, then the L3 leaf tables. */
+uint64_t vm_next_huge(vm_space_t *vs, uint64_t va, uint64_t end)
+{
+	uint64_t *l1 = (uint64_t *)PHYS_TO_VIRT(user_l1(vs));
+	uint64_t lim = end > (1UL << 39) ? 1UL << 39 : end;   /* as arch_pte_next */
+	for (uint64_t v = va; v < lim; ) {
+		uint64_t e1 = l1[(v >> 30) & 0x1FF];
+		if (!(e1 & PTE_VALID)) { v = (v | ((1UL << 30) - 1)) + 1; continue; }
+		if ((e1 & 3) != 3) return v;
+		uint64_t e2 = ((uint64_t *)PHYS_TO_VIRT(e1 & ~0xFFFUL))[(v >> 21) & 0x1FF];
+		if ((e2 & PTE_VALID) && (e2 & 3) != 3) return v;
+		v = (v | ((1UL << 21) - 1)) + 1;
+	}
+	return end;
+}
+
 uint64_t *arch_pte_next(vm_space_t *vs, uint64_t *va, uint64_t end)
 {
 	uint64_t *l1 = (uint64_t *)PHYS_TO_VIRT(user_l1(vs));
@@ -636,7 +650,6 @@ vm_space_t *vm_copy(vm_space_t *vs)
 	new_vs->swap_scan = 0;
 	new_vs->locked_all = 0;   /* as Linux: mlockall is not inherited */
 	new_vs->test_hook = 0;
-	new_vs->brk_lock = (mutex_t)MUTEX_INIT;
 	new_vs->map_lock = (mutex_t)MUTEX_INIT;
 	new_vs->refcount = 1;
 	new_vs->asid = asid_alloc();

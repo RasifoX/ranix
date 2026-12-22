@@ -602,12 +602,18 @@ int vm_tlb_elsewhere(vm_space_t *vs)
 	return 0;
 }
 
-/* Unmap [lo, hi) a batch at a time: one shootdown for up to VM_UNMAP_BATCH pages
- * instead of one per page. A threaded process giving back a 2 GB heap paid half
- * a million IPI round trips that way, 15 s in the kernel without a yield (found
- * by test_fuzz). arch_pte_next shows only 4 KB entries; huge mappings go through
- * vm_unmap in the second pass, which finds the cleared entries empty and so
- * sends no further IPIs. */
+/* What an architecture may do better. The local flush comes under the same
+ * fault_lock as the clearing: a task that moved to another CPU in between would
+ * leave the stale translations behind. */
+__attribute__((weak)) void arch_pte_drop(vm_space_t *vs, uint64_t va, uint64_t *pte) { arch_pte_set(vs, va, pte, 0); }
+__attribute__((weak)) void arch_tlb_flush_local(vm_space_t *vs, uint64_t lo, uint64_t hi) { (void)vs; (void)lo; (void)hi; }
+__attribute__((weak)) uint64_t vm_next_huge(vm_space_t *vs, uint64_t va, uint64_t end) { (void)vs; (void)va; return end; }
+
+/* Unmap [lo, hi) a batch at a time: one flush here, one shootdown and one visit
+ * to the cgroup's counters for up to VM_UNMAP_BATCH pages instead of one per
+ * page. A threaded process giving back a 2 GB heap paid half a million IPI round
+ * trips that way, 15 s in the kernel without a yield (found by test_fuzz).
+ * arch_pte_next shows only 4 KB entries; the huge mappings go after them. */
 #define VM_UNMAP_BATCH 128
 void vm_unmap_range(vm_space_t *vs, uint64_t lo, uint64_t hi)
 {
@@ -615,28 +621,32 @@ void vm_unmap_range(vm_space_t *vs, uint64_t lo, uint64_t hi)
 	for (uint64_t va = lo; va < hi; ) {
 		uint64_t old[VM_UNMAP_BATCH];
 		int n = 0;
-		uint64_t *pte = NULL;
+		uint64_t *pte = NULL, first = 0, past = 0;
 		uint64_t lf = spin_lock_irq(&vs->fault_lock);
-		while (n < VM_UNMAP_BATCH && (pte = arch_pte_next(vs, &va, hi))) {
-			if (*pte) { old[n++] = *pte; arch_pte_set(vs, va, pte, 0); }
+		for (int look = 0; n < VM_UNMAP_BATCH && look < 4096 && (pte = arch_pte_next(vs, &va, hi)); look++) {
+			if (*pte) {
+				if (!n) first = va;
+				old[n++] = *pte;
+				arch_pte_drop(vs, va, pte);
+				past = va + PAGE_SIZE;
+			}
 			va += PAGE_SIZE;
 		}
+		if (n) arch_tlb_flush_local(vs, first, past);
 		spin_unlock_irq(&vs->fault_lock, lf);
-		if (n && vm_tlb_elsewhere(vs)) arch_tlb_flush_range(vs, lo, va);
+		if (n && vm_tlb_elsewhere(vs)) arch_tlb_flush_range(vs, first, past);
+		int pages = 0;
 		for (int i = 0; i < n; i++) {
 			uint64_t pa = arch_pte_page(old[i]);
-			if (pa) user_page_unmapped(vs, pa);
+			if (pa) old[pages++] = pa;
 			else if (swp_pte_is(old[i])) swap_entry_unmapped(vs, old[i]);
 		}
+		if (pages) user_pages_unmapped(vs, old, pages);
 		cond_resched();
 	}
-	int steps = 0;
-	for (uint64_t v = lo; v < hi; ) {
-		uint64_t nx = vm_skip_empty(vs, v);
-		if (nx > v) { v = nx; continue; }
+	for (uint64_t v = lo; (v = vm_next_huge(vs, v, hi)) < hi; v += PAGE_SIZE) {
 		vm_unmap(vs, v);
-		v += PAGE_SIZE;
-		if ((++steps & 4095) == 0) cond_resched();
+		cond_resched();
 	}
 }
 

@@ -1462,6 +1462,8 @@ check "c-bindtodev"   "OK"  "$(echo "$BD" | tail -1)"
 check "c-unameopt"    "OK"  "$(timeout 20 /bin/test_unameopt 2>&1 | tail -1)"
 IX=$(timeout 60 /bin/test_ifindex 2>&1); echo "$IX" | grep -v "^OK$" | sed 's/^/  ifindex: /'
 check "c-ifindex"     "OK"  "$(echo "$IX" | tail -1)"
+MX=$(timeout 60 /bin/test_munmapmix 2>&1); echo "$MX" | grep -v "^OK$" | sed 's/^/  munmapmix: /'
+check "c-munmapmix"   "OK"  "$(echo "$MX" | tail -1)"
 txp() { sed -n "s/^ *$1://p" /proc/net/dev | awk '{print $10}'; }
 A0=$(txp eth0); A1=$(txp eth1); PI=$(ping -c 3 -W 1 -I eth1 10.0.2.2 2>&1); B0=$(txp eth0); B1=$(txp eth1)
 check "ping-I-eth1"   "yes" "$([ $((B1-A1)) -ge 3 ] && [ $((B0-A0)) -eq 0 ] && echo yes || echo "eth0 +$((B0-A0)) eth1 +$((B1-A1))")"

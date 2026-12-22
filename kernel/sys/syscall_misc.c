@@ -524,7 +524,7 @@ static long mremap_fixed(process_t *p, uint64_t old_addr, size_t old_size, size_
 	int sparse = whole && !v->file && (vfl & VMA_ANON) && !(vfl & VMA_SHARED);
 	spin_unlock_irq(&vs->fault_lock, f);
 	if (!whole) return -EFAULT;
-	if (sys_munmap(new_addr, new_size) < 0) return -ENOMEM;
+	if (munmap_locked(p, new_addr, new_size) < 0) return -ENOMEM;
 	if (by_vma) {
 		f = spin_lock_irq(&vs->fault_lock);
 		v = vs->vmas;   /* again: the lock was dropped */
@@ -537,7 +537,7 @@ static long mremap_fixed(process_t *p, uint64_t old_addr, size_t old_size, size_
 		}
 		spin_unlock_irq(&vs->fault_lock, f);
 		if (!n) return -ENOMEM;
-		sys_munmap(old_addr, old_size);
+		munmap_locked(p, old_addr, old_size);
 		return (long)new_addr;
 	}
 	int prot = (vfl & VMA_READ ? PROT_READ : 0) | (vfl & VMA_WRITE ? PROT_WRITE : 0) |
@@ -546,7 +546,7 @@ static long mremap_fixed(process_t *p, uint64_t old_addr, size_t old_size, size_
 	                       MAP_ANONYMOUS | ((vfl & VMA_SHARED) ? MAP_SHARED : MAP_PRIVATE) | MAP_FIXED, -1, 0);
 	if (na < 0) return na;
 	char *b = kmalloc(PAGE_SIZE);
-	if (!b) { sys_munmap(new_addr, new_size); return -ENOMEM; }
+	if (!b) { munmap_locked(p, new_addr, new_size); return -ENOMEM; }
 	long r = na;
 	size_t n = old_size < new_size ? old_size : new_size;
 	for (size_t off = 0; off < n && r == na; off += PAGE_SIZE) {
@@ -559,8 +559,8 @@ static long mremap_fixed(process_t *p, uint64_t old_addr, size_t old_size, size_
 	/* the copy gets the old protection back before the old goes: a copy that
 	 * stayed writable would widen what the caller mapped */
 	if (r == na && prot != (PROT_READ | PROT_WRITE) && sys_mprotect(new_addr, new_size, prot) < 0) r = -ENOMEM;
-	if (r != na) { sys_munmap(new_addr, new_size); return r; }
-	sys_munmap(old_addr, old_size);
+	if (r != na) { munmap_locked(p, new_addr, new_size); return r; }
+	munmap_locked(p, old_addr, old_size);
 	return (long)new_addr;
 }
 
@@ -590,8 +590,8 @@ static long mremap_grow_file(process_t *p, uint64_t old_addr, size_t old_size, s
 	return r;
 }
 
-static long sys_mremap(uint64_t old_addr, size_t old_size, size_t new_size,
-                       int flags, uint64_t new_addr)
+static long mremap_locked(uint64_t old_addr, size_t old_size, size_t new_size,
+                          int flags, uint64_t new_addr)
 {
 	process_t *p = task_current();
 	/* As Linux's mremap: the flags it knows and an aligned old_addr; then both
@@ -635,7 +635,7 @@ static long sys_mremap(uint64_t old_addr, size_t old_size, size_t new_size,
 	if (flags & 2) return mremap_fixed(p, old_addr, old_size, new_size, flags, new_addr);
 	if (new_size == old_size) return (long)old_addr;
 	if (new_size < old_size) {
-		sys_munmap(old_addr + new_size, old_size - new_size);
+		munmap_locked(p, old_addr + new_size, old_size - new_size);
 		return (long)old_addr;
 	}
 	/* Without MREMAP_MAYMOVE the mapping stays where it is. musl walks down the
@@ -675,7 +675,17 @@ static long sys_mremap(uint64_t old_addr, size_t old_size, size_t new_size,
 	long na = mmap_generic(0, new_size, 0 /* PROT_NONE */, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
 	if (na < 0) return -ENOMEM;
 	long r = mremap_fixed(p, old_addr, old_size, new_size, 3, (uint64_t)na);
-	if (r < 0) sys_munmap((uint64_t)na, new_size);
+	if (r < 0) munmap_locked(p, (uint64_t)na, new_size);
+	return r;
+}
+
+static long sys_mremap(uint64_t old_addr, size_t old_size, size_t new_size,
+                       int flags, uint64_t new_addr)
+{
+	vm_space_t *vs = task_current()->vm;
+	if (mutex_lock_killable(&vs->map_lock)) return -EINTR;
+	long r = mremap_locked(old_addr, old_size, new_size, flags, new_addr);
+	mutex_unlock(&vs->map_lock);
 	return r;
 }
 

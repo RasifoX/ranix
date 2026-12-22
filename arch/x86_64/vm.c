@@ -106,7 +106,6 @@ vm_space_t *vm_create(void)
 	vs->swap_scan = 0;
 	vs->locked_all = 0;
 	vs->test_hook = 0;
-	vs->brk_lock = (mutex_t)MUTEX_INIT;
 	vs->map_lock = (mutex_t)MUTEX_INIT;
 	vs->fault_lock = (spinlock_t)SPINLOCK_INIT;
 
@@ -434,6 +433,38 @@ uint64_t arch_vm_get_paddr(uint64_t *pml4_phys, uint64_t vaddr)
 	return (pt[p1i] & PA_MASK);
 }
 
+void arch_pte_drop(vm_space_t *vs, uint64_t va, uint64_t *pte) { (void)vs; (void)va; *pte = 0; }
+
+/* Past this many pages one CR3 load (user pages are not global) costs less than
+ * an invlpg for each: Linux's tlb_single_page_flush_ceiling. */
+#define TLB_ONE_BY_ONE 33
+void arch_tlb_flush_local(vm_space_t *vs, uint64_t lo, uint64_t hi)
+{
+	(void)vs;
+	if ((hi - lo) / PAGE_SIZE <= TLB_ONE_BY_ONE) {
+		for (uint64_t v = lo; v < hi; v += PAGE_SIZE) __asm__ volatile("invlpg (%0)" :: "r"(v) : "memory");
+		return;
+	}
+	uint64_t cr3;
+	__asm__ volatile("mov %%cr3, %0; mov %0, %%cr3" : "=r"(cr3) :: "memory");
+}
+
+uint64_t vm_next_huge(vm_space_t *vs, uint64_t va, uint64_t end)
+{
+	uint64_t *l4 = (uint64_t *)PHYS_TO_VIRT(user_pml4(vs));
+	for (uint64_t v = va; v < end; ) {
+		uint64_t e4 = l4[(v >> 39) & 0x1FF];
+		if (!(e4 & PTE_P)) { v = (v | ((1UL << 39) - 1)) + 1; continue; }
+		uint64_t e3 = ((uint64_t *)PHYS_TO_VIRT(e4 & ~0xFFFUL))[(v >> 30) & 0x1FF];
+		if (!(e3 & PTE_P)) { v = (v | ((1UL << 30) - 1)) + 1; continue; }
+		if (e3 & PTE_PS) return v;
+		uint64_t e2 = ((uint64_t *)PHYS_TO_VIRT(e3 & ~0xFFFUL))[(v >> 21) & 0x1FF];
+		if ((e2 & PTE_P) && (e2 & PTE_PS)) return v;
+		v = (v | ((1UL << 21) - 1)) + 1;
+	}
+	return end;
+}
+
 uint64_t *arch_pte_next(vm_space_t *vs, uint64_t *va, uint64_t end)
 {
 	uint64_t *l4 = (uint64_t *)PHYS_TO_VIRT(user_pml4(vs));
@@ -623,7 +654,6 @@ vm_space_t *vm_copy(vm_space_t *vs)
 	new_vs->brk = vs->brk;
 	new_vs->swap_scan = 0;
 	new_vs->locked_all = 0; new_vs->test_hook = 0;   /* as Linux: mlockall is not inherited */
-	new_vs->brk_lock = (mutex_t)MUTEX_INIT;
 	new_vs->map_lock = (mutex_t)MUTEX_INIT;
 	new_vs->refcount = 1;
 	new_vs->asid = next_vm_tag();

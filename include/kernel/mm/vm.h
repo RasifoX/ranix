@@ -49,10 +49,10 @@ typedef struct {
 	uint64_t   mmap32_next;/* MAP_32BIT's cursor where the arch has that window (0: its start) */
 	uint64_t   brk;        /* program break: one per address space, not per task */
 	uint64_t   start_brk;  /* where the heap begins (the image's end): brk never goes below */
-	mutex_t    brk_lock;   /* serializes brk; it allocates, so it cannot hold fault_lock */
-	mutex_t    map_lock;   /* held from picking a free range to mapping it (mmap, shmat
-	                        * without an address), as Linux's mmap_lock: past the cursor a
-	                        * hole is found, and two threads must not both get it */
+	mutex_t    map_lock;   /* held while the layout changes (mmap, munmap, mremap, brk,
+	                        * shmat, shmdt), as Linux's mmap_lock: from picking a free
+	                        * range to mapping it, and from taking a region away until
+	                        * its pages are gone. Outside fault_lock; faults never take it */
 	void      *mem_cg;     /* cgroup holding mem_charged, set by the first charge */
 	long       mem_charged;/* bytes this space asked for; the OOM killer's score */
 	long       pt_charged; /* of which page tables, freed with the space */
@@ -86,6 +86,7 @@ typedef struct {
  * swap_pte_free, then the charge if it was the last reference and vs's resident
  * size if it was anonymous */
 void user_page_unmapped(vm_space_t *vs, uint64_t pa);
+void user_pages_unmapped(vm_space_t *vs, const uint64_t *pa, int n);   /* the counters once for all n */
 void swap_entry_unmapped(vm_space_t *vs, uint64_t e);
 
 extern vm_space_t *kernel_vm_space;
@@ -106,6 +107,7 @@ int         vm_file_shared_writable(struct vfs_inode *in);            /* a writa
 int         vm_file_vma_count(struct vfs_inode *in, int writable, int stop_at); /* mappings of in (shared and writable only, if asked), counting to stop_at (0: all) */
 uint64_t    vm_skip_empty(vm_space_t *vs, uint64_t vaddr);
 uint64_t    vm_skip_empty(vm_space_t *vs, uint64_t vaddr);   /* next VA whose page table exists */
+uint64_t    vm_next_huge(vm_space_t *vs, uint64_t va, uint64_t end);   /* next huge mapping, end: none */
 void        vm_activate(void);
 void        vm_set_kernel_pt(uint64_t phys);
 
@@ -166,6 +168,10 @@ uint64_t *arch_pte_find(vm_space_t *vs, uint64_t va);
 void      arch_pte_set(vm_space_t *vs, uint64_t va, uint64_t *pte, uint64_t val);
 int       arch_pte_young(uint64_t *pte);
 uint64_t  arch_pte_page(uint64_t e);
+/* For a batch: arch_pte_drop clears an entry and may leave this CPU's stale one
+ * to arch_tlb_flush_local, called before fault_lock is dropped. */
+void      arch_pte_drop(vm_space_t *vs, uint64_t va, uint64_t *pte);
+void      arch_tlb_flush_local(vm_space_t *vs, uint64_t lo, uint64_t hi);
 /* the user page-table pages of vs below its top level (VmPTE), and its leaf tables
  * that map nothing (fault_lock held; 0 and 0 where the arch does not walk) */
 void      arch_vm_table_stats(vm_space_t *vs, uint64_t *tables, uint64_t *empty_leaves);

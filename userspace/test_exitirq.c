@@ -307,7 +307,7 @@ int main(void)
 		if (!told) printf("     status %x\n", st);
 		if (!ok) fails++;
 		if (how == KILL_SLEEPING) {
-			ok = ms(used.ru_stime) >= ms(used.ru_utime);
+			ok = ms(used.ru_stime) * 4 >= ms(used.ru_utime);   /* faults and the end are the kernel's: more than a fourth, however fast they get */
 			printf("%s its time: %ld ms system, %ld ms user\n", ok ? "ok  " : "FAIL",
 			       ms(used.ru_stime), ms(used.ru_utime));
 			if (!ok) fails++;

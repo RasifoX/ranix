@@ -177,13 +177,20 @@ int anon_page_put(uint64_t pa)
 /* A user page leaves vs's page tables: the charge goes when it was the last
  * reference, the resident size goes either way for an anonymous page (another
  * space keeps it after a fork). A page of the page cache was never charged. */
-void user_page_unmapped(vm_space_t *vs, uint64_t pa)
+void user_pages_unmapped(vm_space_t *vs, const uint64_t *pa, int n)
 {
-	page_t *pg = paddr_to_page(pa);
-	int anon = pg && (pg->flags & PG_ANON);
-	if (anon_page_put(pa)) cgroup_uncharge_mem(vs, PAGE_SIZE);
-	else if (anon) cgroup_unmap_mem(vs, PAGE_SIZE);
+	long gone = 0, kept = 0;
+	for (int i = 0; i < n; i++) {
+		page_t *pg = paddr_to_page(pa[i]);
+		int anon = pg && (pg->flags & PG_ANON);
+		if (anon_page_put(pa[i])) gone += PAGE_SIZE;
+		else if (anon) kept += PAGE_SIZE;
+	}
+	if (gone) cgroup_uncharge_mem(vs, gone);
+	if (kept) cgroup_unmap_mem(vs, kept);
 }
+
+void user_page_unmapped(vm_space_t *vs, uint64_t pa) { user_pages_unmapped(vs, &pa, 1); }
 
 /* The same for a swap slot an entry in vs's tables pointed at. */
 void swap_entry_unmapped(vm_space_t *vs, uint64_t e)

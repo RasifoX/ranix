@@ -305,12 +305,11 @@ static long sys_shmat(int shmid, const void *shmaddr, int shmflg)
     spin_unlock_irq(&shm_lock, f);
 
     long r = 0;
-    int picks = !va;
-    if (picks) mutex_lock(&p->vm->map_lock);   /* from the pick to the mapping, as mmap */
+    mutex_lock(&p->vm->map_lock);   /* from the pick to the mapping, as mmap */
     if (va) {
         if (!access_ok((void *)va, size)) r = -EINVAL;
         else if (!(shmflg & 040000 /* SHM_REMAP */) && mmap_noreplace_check(p, va, size)) r = -EINVAL;
-        else drop_old_pages(p, va, size);
+        else vm_unmap_region(p, va, size);
     } else {
         /* kernel picks address, where mmap would (holes reused: syscall_mm.c) */
         uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
@@ -318,7 +317,7 @@ static long sys_shmat(int shmid, const void *shmaddr, int shmflg)
         spin_unlock_irq(&p->vm->fault_lock, cf);
     }
     if (!r) r = shmem_file_map(p, va, size, PROT_READ | (rdonly ? 0 : PROT_WRITE) | (exec ? PROT_EXEC : 0), rdonly, file);
-    if (picks) mutex_unlock(&p->vm->map_lock);
+    mutex_unlock(&p->vm->map_lock);
     f = spin_lock_irq(&shm_lock);
     int dest = 0;
     if (shm_segs[slot].valid && shm_segs[slot].file == file && shm_segs[slot].seq == seq) {
@@ -337,7 +336,7 @@ static long sys_shmat(int shmid, const void *shmaddr, int shmflg)
  * that segment's file from there on whose offset matches its distance from
  * shmaddr, up to the segment's size (an attachment mprotect split stays one).
  * A segment already removed detaches the same: the mapping knows its file. */
-static long sys_shmdt(const void *shmaddr)
+static long shmdt_locked(const void *shmaddr)
 {
     process_t *p  = task_current();
     uint64_t   va = (uint64_t)shmaddr;
@@ -366,11 +365,17 @@ static long sys_shmdt(const void *shmaddr)
             break;
         }
     spin_unlock_irq(&shm_lock, fl);
-    for (int i = 0; i < n; i++) {
-        drop_old_pages(p, lo[i], hi[i] - lo[i]);
-        vma_clip(p, lo[i], hi[i] - lo[i]);
-    }
+    for (int i = 0; i < n; i++) vm_unmap_region(p, lo[i], hi[i] - lo[i]);
     return 0;
+}
+
+static long sys_shmdt(const void *shmaddr)
+{
+    vm_space_t *vs = task_current()->vm;
+    if (mutex_lock_killable(&vs->map_lock)) return -EINTR;
+    long r = shmdt_locked(shmaddr);
+    mutex_unlock(&vs->map_lock);
+    return r;
 }
 
 
