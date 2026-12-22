@@ -2557,11 +2557,18 @@ static long exec_load_interp(process_t *p, vm_space_t *new_vm, const elf_info_t 
 	return 0;
 }
 
+/* the auxv's pairs at most, as many as /proc/PID/auxv's copy holds; the bytes
+ * the initial stack keeps for them and the padding above */
+#define AUXV_PAIRS_MAX  ((int)(sizeof(((process_t *)0)->saved_auxv) / (2 * sizeof(uint64_t))))
+#define AUXV_STACK_ROOM 512
+_Static_assert(AUXV_PAIRS_MAX * 2 * sizeof(uint64_t) + 16 <= AUXV_STACK_ROOM, "exec_stack_need keeps too little for the auxv");
+
 /* What the assembled initial stack takes at most: strings, execfn, AT_RANDOM,
- * auxv with its padding (512 bytes cover both) and the argv/envp pointers. */
+ * auxv with its padding and the argv/envp pointers. */
 static size_t exec_stack_need(const exec_args_t *a)
 {
-	return (size_t)a->koff + PATH_MAX + 16 + 512 + (size_t)(a->argc + a->envc + 3) * sizeof(uint64_t);
+	return (size_t)a->koff + PATH_MAX + 16 + AUXV_STACK_ROOM +
+	       (size_t)(a->argc + a->envc + 3) * sizeof(uint64_t);
 }
 
 /* the pages need reaches, one more for the ASLR shift of the top (< 4 KB) */
@@ -2699,7 +2706,9 @@ static uint64_t exec_push_auxv(process_t *p, uint8_t *kbuf, uint64_t sp, const e
                                const exec_entry_t *en, uint64_t at_execfn_addr,
                                uint64_t at_random_addr, uint64_t at_platform_addr, int secure_exec)
 {
+	enum { AUX_FIRST = __COUNTER__ + 1 };   /* each PUSH_AUX below counts one on */
 #define PUSH_AUX(k, v) do { \
+	_Static_assert(__COUNTER__ - AUX_FIRST < AUXV_PAIRS_MAX, "more pairs than saved_auxv holds"); \
 	sp -= 2 * UW; \
 	((uword_t *)KB(sp))[0] = (uword_t)(k); \
 	((uword_t *)KB(sp))[1] = (uword_t)(v); \
@@ -2735,7 +2744,6 @@ static uint64_t exec_push_auxv(process_t *p, uint8_t *kbuf, uint64_t sp, const e
 	PUSH_AUX(3,  ei->phdr_va);
 #undef PUSH_AUX
 	uint64_t an = aux_hi - sp;
-	if (an > sizeof(p->saved_auxv)) an = sizeof(p->saved_auxv);
 	memcpy(p->saved_auxv, KB(sp), (size_t)an);
 	p->saved_auxv_len = (uint32_t)an;
 	return sp;
