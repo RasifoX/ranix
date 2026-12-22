@@ -1102,16 +1102,26 @@ static int writev_pipe_atomic(int fd, const iovec_t *iov, int cnt, long *ret)
  * IOV_MAX vectors, and none whose length is negative as the ABI's ssize_t
  * (EINVAL; a sum past it is cut short, not refused). size_t is 32 bits on
  * mips, where (size_t)-1 checked as a 64-bit number passed and the copy failed
- * with EFAULT; readv and writev did not check at all. 0, or -errno. */
-static long iov_check(const iovec_t *iov, int cnt)
+ * with EFAULT; readv and writev did not check at all. Then every piece has to
+ * lie in user space (EFAULT). The descriptor comes before all of it (EBADF).
+ * The bytes asked for, at most Linux's MAX_RW_COUNT, or -errno. */
+static long iov_check(int fd, const iovec_t *iov, int cnt)
 {
+	vfs_file_t *f = fget(task_current()->fds, fd);
+	if (!f) return -EBADF;
+	fput(f);
 	if (cnt < 0 || cnt > 1024) return -EINVAL;   /* IOV_MAX */
+	long total = 0;
+	int outside = 0;
 	for (int i = 0; i < cnt; i++) {
 		iovec_t v;
 		if (copy_from_user(&v, &iov[i], sizeof(v)) != 0) return -EFAULT;
 		if (v.iov_len > ((size_t)-1 >> 1)) return -EINVAL;
+		if (v.iov_len > (size_t)(0x7ffff000L - total)) v.iov_len = (size_t)(0x7ffff000L - total);
+		if (v.iov_len && !access_ok(v.iov_base, v.iov_len)) outside = 1;
+		total += (long)v.iov_len;
 	}
-	return 0;
+	return outside ? -EFAULT : total;
 }
 
 /* A file whose writes are records (fops->write_record): the pieces gathered
@@ -1155,8 +1165,8 @@ static int writev_record(int fd, const iovec_t *iov, int cnt, long *ret)
 
 static long writev_pieces(int fd, const iovec_t *iov, int cnt)
 {
-	long bad = iov_check(iov, cnt);
-	if (bad) return bad;
+	long want = iov_check(fd, iov, cnt);
+	if (want <= 0) return want;
 
 	long total = 0;
 	if (writev_pipe_atomic(fd, iov, cnt, &total)) return total;
@@ -1168,8 +1178,8 @@ static long writev_pieces(int fd, const iovec_t *iov, int cnt)
 	}
 	for (int i = 0; i < cnt; i++) {
 		iovec_t v;
-		if (copy_from_user(&v, &iov[i], sizeof(v)) != 0) return -EFAULT;
-		if (!v.iov_base || v.iov_len == 0) continue;
+		if (copy_from_user(&v, &iov[i], sizeof(v)) != 0) return total ? total : -EFAULT;
+		if (v.iov_len == 0) continue;
 		long r = write_piece(fd, v.iov_base, v.iov_len);
 		if (r < 0) return total ? total : r;
 		total += r;
@@ -1238,14 +1248,14 @@ static long sys_sendfile(int out_fd, int in_fd, long *offset, size_t count)
 
 static long readv_pieces(int fd, const iovec_t *iov, int cnt)
 {
-	long bad = iov_check(iov, cnt);
-	if (bad) return bad;
+	long want = iov_check(fd, iov, cnt);
+	if (want <= 0) return want;
 
 	long total = 0;
 	for (int i = 0; i < cnt; i++) {
 		iovec_t v;
-		if (copy_from_user(&v, &iov[i], sizeof(v)) != 0) return -EFAULT;
-		if (!v.iov_base || v.iov_len == 0) continue;
+		if (copy_from_user(&v, &iov[i], sizeof(v)) != 0) return total ? total : -EFAULT;
+		if (v.iov_len == 0) continue;
 		long r = read_piece(fd, v.iov_base, v.iov_len);
 		if (r < 0) return total ? total : r;
 		total += r;

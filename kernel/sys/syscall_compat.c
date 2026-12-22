@@ -13,13 +13,13 @@ typedef struct { int64_t tv_sec, tv_usec; } ktv_t;
 static long iov_at_upto(int fd, const iovec_t *iov, int cnt, off_t pos, int write, size_t limit)
 {
 	if (pos < 0) return -EINVAL;
-	long bad = iov_check(iov, cnt);   /* syscall_io.c */
-	if (bad) return bad;
+	long want = iov_check(fd, iov, cnt);   /* syscall_io.c */
+	if (want <= 0) return want;
 	long total = 0;
 	for (int i = 0; i < cnt && (size_t)total < limit; i++) {
 		iovec_t v;
 		if (copy_from_user(&v, &iov[i], sizeof(v)) != 0) return total ? total : -14;
-		if (!v.iov_base || v.iov_len == 0) continue;
+		if (v.iov_len == 0) continue;
 		if (v.iov_len > limit - (size_t)total) v.iov_len = limit - (size_t)total;
 		long r = write ? pwrite_piece(fd, v.iov_base, v.iov_len, pos + total)
 		               : pread_piece(fd, v.iov_base, v.iov_len, pos + total);
@@ -73,31 +73,37 @@ static size_t nowait_span(vfs_file_t *f, off_t pos, size_t want)
 	return at >= end ? want : (size_t)(at - (uint64_t)pos);
 }
 
-static size_t iov_bytes(const iovec_t *iov, int cnt)
+/* What preadv2 and pwritev2 check before anything moves, in Linux's order: the
+ * position, the descriptor, the vector, and the flags last (a call of no bytes
+ * is 0 whatever they are). The bytes asked for, or -errno. */
+static long rwf_check(int fd, const iovec_t *iov, int cnt, off_t pos, int flags)
 {
-	size_t n = 0;
-	for (int i = 0; i < cnt; i++) {
-		iovec_t v;
-		if (copy_from_user(&v, &iov[i], sizeof(v)) != 0) break;
-		n += v.iov_len;
+	if (pos < -1) return -EINVAL;
+	long want = iov_check(fd, iov, cnt);
+	if (want <= 0) return want;
+	if (flags & ~RWF_KNOWN) return -EOPNOTSUPP;
+	if (flags & RWF_NOWAIT) {
+		vfs_file_t *f = fd_file_get(fd);
+		if (!f) return -EBADF;
+		int no = nowait_unknown(f);
+		fput(f);
+		if (no) return -EOPNOTSUPP;
 	}
-	return n;
+	return want;
 }
 
 static long sys_preadv2(int fd, const iovec_t *iov, int cnt, off_t pos, int flags)
 {
-	if (flags & ~RWF_KNOWN) return -EOPNOTSUPP;
+	long ask = rwf_check(fd, iov, cnt, pos, flags);
+	if (ask <= 0) return ask;
 	if (!(flags & RWF_NOWAIT)) return pos == -1 ? sys_readv(fd, iov, cnt) : iov_at(fd, iov, cnt, pos, 0);
-	long bad = iov_check(iov, cnt);
-	if (bad) return bad;
 	vfs_file_t *f = fd_file_get(fd);   /* held: the reads below copy to user memory */
 	if (!f) return -EBADF;
-	if (nowait_unknown(f)) { fput(f); return -EOPNOTSUPP; }
 	off_t at = pos == -1 ? f->pos : pos;
-	size_t want = iov_bytes(iov, cnt);
-	size_t span = want ? nowait_span(f, at, want) : 0;
+	size_t want = (size_t)ask;
+	size_t span = nowait_span(f, at, want);
 	long r;
-	if (want && !span) r = -EAGAIN;
+	if (!span) r = -EAGAIN;
 	else if (span == want) r = pos == -1 ? sys_readv(fd, iov, cnt) : iov_at(fd, iov, cnt, pos, 0);   /* all there, or not a cached file (a pipe) */
 	else if (pos != -1) r = iov_at_upto(fd, iov, cnt, pos, 0, span);
 	else {
@@ -109,14 +115,8 @@ static long sys_preadv2(int fd, const iovec_t *iov, int cnt, off_t pos, int flag
 }
 static long sys_pwritev2(int fd, const iovec_t *iov, int cnt, off_t pos, int flags)
 {
-	if (flags & ~RWF_KNOWN) return -EOPNOTSUPP;
-	if (flags & RWF_NOWAIT) {
-		vfs_file_t *f = fd_file_get(fd);
-		if (!f) return -EBADF;
-		int no = nowait_unknown(f);
-		fput(f);
-		if (no) return -EOPNOTSUPP;
-	}
+	long ask = rwf_check(fd, iov, cnt, pos, flags);
+	if (ask <= 0) return ask;
 	return pos == -1 ? sys_writev(fd, iov, cnt) : iov_at(fd, iov, cnt, pos, 1);
 }
 
