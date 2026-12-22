@@ -33,6 +33,7 @@
 #include <kernel/proc.h>
 #include <kernel/hal.h>
 #include <kernel/errno.h>
+#include <kernel/irq.h>
 #include <kernel/lib/string.h>
 #include <kernel/smp.h>        /* all_cpus, smp_ncpus */
 #include <kernel/sync.h>
@@ -157,12 +158,35 @@ static void rseq_cid_put(void)
 }
 
 /* The fixup, then the ids of the CPU the task returns on. -1 on a bad area. */
-static int rseq_resume(arch_context_t *tf, process_t *p)
+static int rseq_try(arch_context_t *tf, process_t *p)
 {
 	p->rseq_resume = 0;
 	if (rseq_fixup(tf, p)) return -1;
 	uint32_t cpu = (uint32_t)arch_get_cpu_ctx()->cpu_id;
 	return rseq_write_ids(p, cpu, 0, rseq_cid_get(p));   /* one NUMA node: 0, as getcpu says */
+}
+
+/* The return to user mode runs with interrupts off, where a page that is not in
+ * (the area or the descriptor out on swap, the descriptor or the signature in a
+ * file page reclaim took) cannot be read, and the access fails like one to a bad
+ * address. So a failure is final only with interrupts on, as Linux does this
+ * work. Reading a page in may switch the task out: it is done again until no
+ * switch came between the ids and the return. */
+static int rseq_resume(arch_context_t *tf, process_t *p)
+{
+	int event = p->rseq_event;
+	int r = rseq_try(tf, p);
+	if (!r || spin_held_count() > 0) return r;
+	uint64_t f = irq_save();
+	do {
+		p->rseq_event |= event;
+		event = p->rseq_event;
+		irq_enable();
+		r = rseq_try(tf, p);
+		irq_save();
+	} while (!r && p->rseq_resume);
+	irq_restore(f);
+	return r;
 }
 
 /* A bad area or descriptor: Linux force_sig(SIGSEGV), a signal the task may
