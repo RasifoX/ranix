@@ -229,7 +229,7 @@ static long reclaim_anon(long want)
 				if (g > 0 && !low && cgroup_vm_protected(vs, 1)) cgroup_vm_low_event(vs);
 				got += g;
 			}
-			vm_destroy(vs);                  /* the pin */
+			vm_space_put(vs);                /* the pin */
 			if (full) break;
 		}
 	}
@@ -253,7 +253,7 @@ long swap_reclaim_cg(void *cg, long want)
 			reclaim_space(vs, want - got, &full);
 			got += (vs->swap_charged - before) / PAGE_SIZE;
 		}
-		if (full || got >= want) { vm_destroy(vs); break; }   /* the walk's reference */
+		if (full || got >= want) { vm_space_put(vs); break; }   /* the walk's reference */
 	}
 	mutex_unlock(&reclaim_lock);
 	return got;

@@ -894,6 +894,7 @@ check "c-sleepers"     "OK"  "$(echo "$SL" | last)"
 PW=$(timeout 90 /bin/test_pidwrap 2>&1); echo "$PW" | grep -v "^OK$" | sed 's/^/  pidwrap: /'
 check "c-pidwrap"      "OK"  "$(echo "$PW" | last)"
 check "c-vmwalk"       "OK"  "$(timeout 30 /bin/test_vmwalk 2>&1 | last)"
+check "c-spaceends"    "OK"  "$(timeout 60 /bin/test_spaceends 2>&1 | last)"
 SF=$(timeout 60 /bin/test_slabfree 2>&1); echo "$SF" | grep -v "^OK$" | sed 's/^/  slabfree: /'
 check "c-slabfree"     "OK"  "$(echo "$SF" | last)"
 check "c-netnsadmin"   "OK"  "$(timeout 20 /bin/test_netnsadmin 2>&1 | last)"

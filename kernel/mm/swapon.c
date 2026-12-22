@@ -276,7 +276,7 @@ static long area_drain(swap_area_t *a, unsigned idx)
 	for (int pass = 0; pass < 4; pass++) {
 		for (vm_space_t *vs = vm_space_next(NULL); vs; vs = vm_space_next(vs)) {
 			int r = unuse_space(vs, idx);
-			if (r) { vm_destroy(vs); return r; }   /* the walk's reference */
+			if (r) { vm_space_put(vs); return r; }   /* the walk's reference */
 		}
 		if (a->inuse == 1 + a->bad) return 0;   /* the header and bad pages only */
 	}

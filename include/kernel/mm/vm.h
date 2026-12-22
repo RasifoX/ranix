@@ -68,6 +68,7 @@ typedef struct vm_space {
 	uint64_t   swap_scan;  /* reclaim's clock hand: the next VA it looks at (kernel/mm/reclaim.c) */
 	uint64_t   swap_drain; /* and swap drain's (kernel/mm/swap.c) */
 	struct vm_space *all_next, *all_prev;   /* the list of every space (kernel/mm/spaces.c) */
+	struct vm_space *end_next;   /* its last reference is a walk's: on that task's spaces_ending */
 	uint32_t   locked_all; /* mlockall: no page of the space is swapped, heap and stack too */
 	uint32_t   membarrier_reg; /* MEMBARRIER_CMD_REGISTER_* bits this space asked for (Linux
 	                            * mm->membarrier_state): kept by fork, gone at exec */
@@ -109,6 +110,7 @@ void        vm_space_add(vm_space_t *vs);     /* complete, and a process lives i
 void        vm_space_del(vm_space_t *vs);     /* its last reference is gone */
 vm_space_t *vm_space_next(vm_space_t *prev);  /* the one after prev (NULL: the first) with a reference; prev's is given back */
 vm_space_t *vm_space_turn(int hand);          /* the one a hand is at, with a reference; the hand moves on */
+void        vm_space_put(vm_space_t *vs);     /* a walk gives its reference back */
 int         vm_space_count(void);
 int         vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags);
 int         vm_map_huge(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags);

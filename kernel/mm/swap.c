@@ -493,7 +493,7 @@ long swap_drain_some(long max)
 		if (!vs) break;
 		got += drain_space(vs, max - got);
 		if (vs->swap_drain >= USER_END) vs->swap_drain = 0;   /* from its start next time round */
-		vm_destroy(vs);
+		vm_space_put(vs);
 	}
 	drain_total += (uint64_t)got;
 	return got;

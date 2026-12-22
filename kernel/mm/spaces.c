@@ -12,8 +12,9 @@
  * exec), and leaves with its last reference. A walk holds a reference to the
  * space it is at, which keeps the place, and no lock in between:
  *	for (vs = vm_space_next(NULL); vs; vs = vm_space_next(vs))
- * One that stops early gives the reference back itself (vm_destroy). */
+ * One that stops early gives the reference back itself (vm_space_put). */
 #include <kernel/mm/vm.h>
+#include <kernel/proc.h>
 #include <kernel/sync.h>
 
 static spinlock_t  spaces_lock = SPINLOCK_INIT;   /* taken inside sched_lock too */
@@ -56,13 +57,37 @@ static int pin(vm_space_t *vs)
 	return n != 0;
 }
 
+/* Give a walk's reference back. With the last one the space ends, and that end can
+ * walk over the spaces too (to count the mappings of a removed segment it had), hold
+ * the last reference of another, and end that: one inside the other, on one stack,
+ * for as many processes as end together. So a task that is ending one puts the next
+ * on a list, and ends them one after another. */
+void vm_space_put(vm_space_t *vs)
+{
+	if (!vs) return;
+	uint32_t n = __atomic_load_n(&vs->refcount, __ATOMIC_RELAXED);
+	while (n > 1)
+		if (__atomic_compare_exchange_n(&vs->refcount, &n, n - 1, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return;
+	/* the only one left: it stays while it is on the list, whoever walks past */
+	process_t *me = task_current();
+	vs->end_next = me->spaces_ending;
+	me->spaces_ending = vs;
+	if (me->ends_spaces) return;
+	me->ends_spaces = 1;
+	while ((vs = me->spaces_ending)) {
+		me->spaces_ending = vs->end_next;
+		vm_destroy(vs);
+	}
+	me->ends_spaces = 0;
+}
+
 vm_space_t *vm_space_next(vm_space_t *prev)
 {
 	uint64_t f = spin_lock_irq(&spaces_lock);
 	vm_space_t *vs = prev ? prev->all_next : first;
 	while (vs && !pin(vs)) vs = vs->all_next;
 	spin_unlock_irq(&spaces_lock, f);
-	vm_destroy(prev);
+	vm_space_put(prev);
 	return vs;
 }
 

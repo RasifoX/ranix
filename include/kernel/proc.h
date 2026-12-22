@@ -175,6 +175,8 @@ typedef struct process {
 	struct process *sched_next;    /* scheduler runqueue list */
 	struct process *wait_next;    /* wait queue list */
 	vm_space_t     *vm;
+	vm_space_t     *spaces_ending;   /* address spaces it still has to end (vm_space_put) */
+	uint8_t         ends_spaces;     /* 1: it is at that */
 
 	/* ── scheduling ──────────────────────────── */
 	int             ticks_remaining;

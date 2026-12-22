@@ -1015,7 +1015,7 @@ int vm_file_vma_count(vfs_inode_t *in, int writable, int stop_at)
 			found += v->file && v->file->inode == in &&
 			         (!writable || ((v->flags & VMA_SHARED) && (v->flags & VMA_WRITE)));
 		spin_unlock_irq(&vs->fault_lock, lf);
-		if (stop_at && found >= stop_at) { vm_destroy(vs); break; }   /* the walk's reference */
+		if (stop_at && found >= stop_at) { vm_space_put(vs); break; }   /* the walk's reference */
 	}
 	return found;
 }
