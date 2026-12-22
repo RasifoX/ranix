@@ -1999,12 +1999,25 @@ static int sock_hops6(const socket_t *s, const netdev_t *dev, const in6_addr_t *
     return s->ip6_uhops ? s->ip6_uhops - 1 : dev->ip6_cnf.hop_limit;
 }
 
+/* A ping socket sends echo requests only, under its own identifier: its port,
+ * picked now if it has none, as Linux's ping sockets do. The replies come back
+ * to it by that identifier (sock_icmp_deliver, sock_icmp6_deliver). */
+static long ping_own(socket_t *s, uint8_t *msg, uint8_t request)
+{
+    if (msg[0] != request || msg[1] != 0) return -EINVAL;
+    if (!s->local_port && !(s->local_port = free_port(s, s->domain))) return -EAGAIN;
+    sock_register(s);
+    msg[4] = (uint8_t)(s->local_port >> 8);
+    msg[5] = (uint8_t)s->local_port;
+    return 0;
+}
+
 /* ICMPv6 echo and friends: checksum the user's message and send it, waiting
  * up to ~1 s for the neighbour to resolve. */
 static long sendto_icmp6(socket_t *s, uint8_t *kb, size_t len, in6_addr_t dst6, netdev_t *txdev)
 {
-    long rr;
-    if (len > SKB_DATA_MAX) len = SKB_DATA_MAX;   /* raw ICMPv6: single skb */
+    long rr = s->type == SOCK_DGRAM ? ping_own(s, kb, ICMP6_ECHO_REQUEST) : 0;
+    if (rr) return rr;
     in6_addr_t src6  = ipv6_src_for(txdev, &dst6);
     icmp6_hdr_t *ih = (icmp6_hdr_t *)kb;
     ih->checksum = 0;
@@ -2017,7 +2030,7 @@ static long sendto_icmp6(socket_t *s, uint8_t *kb, size_t len, in6_addr_t dst6, 
     uint64_t deadline = mono_ns() + 1000000000ULL;   /* ~1s, IRQ-independent */
     rr = -113;   /* EHOSTUNREACH if the neighbour never answers */
     do {
-        skb_t *skb = skb_alloc();
+        skb_t *skb = skb_alloc_big((uint32_t)len);
         if (!skb) { rr = -12; break; }
         memcpy(skb->data, kb, len);
         skb->len = (uint16_t)len;
@@ -2065,15 +2078,15 @@ static long sendto_ipv6(socket_t *s, const void *buf, size_t len, const uint8_t 
         dst6      = s->remote_ip6;
         dst_port6 = s->remote_port;
     }
-    /* UDP datagrams up to the IPv6 max (65487) are fragmented by ipv6_tx;
-     * the ICMPv6 path below copies into one skb and clamps separately. */
-    if (len > 65487) len = 65487;
+    int icmp = s->proto == IPPROTO_ICMPV6 && (s->type == SOCK_RAW || s->type == SOCK_DGRAM);
+    /* What an IPv6 payload holds is fragmented by ipv6_tx; more is EMSGSIZE, as on
+     * Linux. UDP's header takes 8 of it, an ICMPv6 message brings its own along. */
+    if (len > (icmp ? 65535u : 65527u)) return -EMSGSIZE;
     uint8_t *kb = kmalloc(len);
     if (!kb) return -ENOMEM;
     if (copy_from_buf(kb, buf, len, kind) != 0) { kfree(kb); return -EFAULT; }
     /* fail fast if the destination has no route, rather than spinning the
      * resolve loop and returning a misleading ENOSYS */
-    int icmp = s->proto == IPPROTO_ICMPV6 && (s->type == SOCK_RAW || s->type == SOCK_DGRAM);
     netdev_t *txdev = sock_dev6(s, &dst6, scope);
     if (!txdev) { kfree(kb); return -ENODEV; }
     if (!ipv6_reachable(txdev, &dst6)) { kfree(kb); return -EHOSTUNREACH; }
@@ -2082,8 +2095,8 @@ static long sendto_ipv6(socket_t *s, const void *buf, size_t len, const uint8_t 
     /* ICMPv6 over SOCK_RAW *or* SOCK_DGRAM (Linux "ping socket": unprivileged
      * ping uses socket(AF_INET6,SOCK_DGRAM,IPPROTO_ICMPV6)). Both carry a
      * user-built ICMPv6 message; the kernel just checksums and ships it. */
-    if (icmp && len >= sizeof(icmp6_hdr_t)) {
-        rr = sendto_icmp6(s, kb, len, dst6, txdev);
+    if (icmp) {
+        rr = len < sizeof(icmp6_hdr_t) ? -EINVAL : sendto_icmp6(s, kb, len, dst6, txdev);
     } else if (s->type == SOCK_DGRAM) {
         rr = sendto_udp6(s, kb, len, dst6, dst_port6, txdev);
     }
@@ -2121,18 +2134,11 @@ static long sendto_udp4(socket_t *s, uint8_t *kbuf, size_t len, uint32_t dst_ip,
 static long sendto_icmp4(socket_t *s, uint8_t *kbuf, size_t len, uint32_t dst_ip)
 {
     long r = -38;
-    if (len > SKB_DATA_MAX) len = SKB_DATA_MAX;   /* raw ICMP: single skb */
     netdev_t *txdev = sock_route4(s, dst_ip);
     if (net_unreachable4(txdev, dst_ip)) return -ENETUNREACH;
     if (s->type == SOCK_DGRAM) {
-        /* a ping socket sends echo requests only, under its own identifier: its
-         * port, picked now if it has none, as Linux's ping_v4_sendmsg does. The
-         * reply comes back to it by that identifier (sock_icmp_deliver). */
-        if (len < sizeof(icmp_hdr_t) || kbuf[0] != 8 /* ICMP_ECHO */ || kbuf[1] != 0) return -EINVAL;
-        if (!s->local_port && !(s->local_port = free_port(s, AF_INET))) return -EAGAIN;
-        sock_register(s);
-        kbuf[4] = (uint8_t)(s->local_port >> 8);
-        kbuf[5] = (uint8_t)s->local_port;
+        if (len < sizeof(icmp_hdr_t)) return -EINVAL;
+        if ((r = ping_own(s, kbuf, 8 /* ICMP_ECHO */)) != 0) return r;
     }
     if (len >= sizeof(icmp_hdr_t)) {
         icmp_hdr_t *ih = (icmp_hdr_t *)kbuf;
@@ -2144,7 +2150,7 @@ static long sendto_icmp4(socket_t *s, uint8_t *kbuf, size_t len, uint32_t dst_ip
         uint64_t deadline = mono_ns() + 1000000000ULL;   /* ~1s, IRQ-independent */
         r = -113;   /* EHOSTUNREACH if the next hop never resolves */
         do {
-            skb_t *skb = skb_alloc();
+            skb_t *skb = skb_alloc_big((uint32_t)len);
             if (!skb) { r = -12; break; }
             memcpy(skb->data, kbuf, len);
             skb->len = (uint16_t)len;
@@ -2180,11 +2186,9 @@ static long sendto_ipv4(socket_t *s, const void *buf, size_t len, const uint8_t 
         dst_ip = s->remote_ip; dst_port = s->remote_port;
     }
 
-    /* UDP datagrams up to the IPv4 max (65507) are fragmented by ip_tx; a larger
-     * one is EMSGSIZE, as Linux (LTP sendto01 got 0). Other paths (raw ICMP)
-     * still copy into one skb and clamp. */
-    if (len > 65507 && s->type == SOCK_DGRAM && s->proto != 1) return -EMSGSIZE;
-    if (len > 65507) len = 65507;
+    /* What an IPv4 packet can carry is fragmented by ip_tx; more is EMSGSIZE, as
+     * Linux (LTP sendto01 got 0). An ICMP message brings its 8 bytes of header along. */
+    if (len > (s->proto == 1 /* IPPROTO_ICMP */ ? 65515u : 65507u)) return -EMSGSIZE;
     uint8_t *kbuf = kmalloc(len);
     if (!kbuf) return -ENOMEM;
     if (copy_from_buf(kbuf, buf, len, kind) != 0) { kfree(kbuf); return -EFAULT; }

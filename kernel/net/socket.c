@@ -689,19 +689,17 @@ void sock_packet_deliver_out(struct netdev *dev, const uint8_t *frame, uint16_t 
  * (Linux's raw ICMP sockets read it), a ping socket the ICMP message only. */
 static void icmp_queue(socket_t *s, uint32_t src_ip, const void *data, uint16_t len)
 {
-    if (len > SKB_DATA_MAX) len = SKB_DATA_MAX;
-    skb_t *skb = skb_alloc();
+    skb_t *skb = skb_alloc_big(20u + len);
     if (!skb) return;
-    uint16_t total;
+    uint32_t total;
     if (s->type == SOCK_RAW) {
         memset(skb->data, 0, 20);
         skb->data[0] = 0x45;   /* ver=4, ihl=5 */
         skb->data[8] = 64;     /* TTL */
         uint32_t src_net = htonl(src_ip);
         memcpy(skb->data + 12, &src_net, 4);
-        if ((int)len > SKB_DATA_MAX - 20) len = (uint16_t)(SKB_DATA_MAX - 20);
         memcpy(skb->data + 20, data, len);
-        total = (uint16_t)(20 + len);
+        total = 20u + len;
     } else {
         memcpy(skb->data, data, len);
         total = len;
@@ -771,13 +769,15 @@ static void icmp6_queue(socket_t *s, int ifindex, const in6_addr_t *src, const i
 /* Every ICMPv6 message is offered to every raw ICMPv6 socket of the
  * namespace that takes it (RFC 3542 3.1), whether or not the kernel acts on
  * it too: router discovery in NetworkManager (libndp) reads advertisements
- * this way. An echo reply also goes to the first ping socket, as before. */
+ * this way. An echo reply also goes to the ping socket whose request it
+ * answers. */
 void sock_icmp6_deliver(netdev_t *dev, const in6_addr_t *src, const in6_addr_t *dst, uint8_t hops,
                         const void *data, uint32_t len)
 {
     if (len < 1 || len > 0xffff) return;
     uint8_t type = ((const uint8_t *)data)[0];
-    int ping_done = type != ICMP6_ECHO_REPLY;
+    const uint8_t *id = (const uint8_t *)data + 4;       /* whose echo it answers */
+    int ping_done = type != ICMP6_ECHO_REPLY || len < sizeof(icmp6_hdr_t);
     int ifindex = net_ifindex(dev);
     socket_t *m[PK_MATCH_MAX];
     for (int next = 0, n = PK_MATCH_MAX; n == PK_MATCH_MAX; ) {   /* in batches, as above */
@@ -787,7 +787,9 @@ void sock_icmp6_deliver(netdev_t *dev, const in6_addr_t *src, const in6_addr_t *
             socket_t *s = gsock[next];
             if (!s || s->net_ns != dev->net_ns) continue;
             int ping = !ping_done && s->domain == AF_INET6 && s->type == SOCK_DGRAM &&
-                       s->proto == IPPROTO_ICMPV6;
+                       s->proto == IPPROTO_ICMPV6 && s->local_port == (id[0] << 8 | id[1]) &&
+                       (!s->bound_dev || s->bound_dev == dev) &&
+                       (in6_is_unspec(&s->local_ip6) || in6_eq(&s->local_ip6, dst));
             if (!ping && !icmp6_raw_takes(s, dev, src, dst, type)) continue;
             if (ping) ping_done = 1;
             sock_hold(s);
