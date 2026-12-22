@@ -11,6 +11,14 @@ enable_mmu:
 	msr mair_el1, x2
 
 	ldr x2, =0xB7103510		/* T0SZ=16 T1SZ=16 (48-bit VA, 4-level) TG0=4KB TG1=4KB */
+	/* IPS: as many physical address bits as this CPU has (PARange, the same
+	 * coding), up to the 48 a descriptor holds. An address past it faults. */
+	mrs x3, id_aa64mmfr0_el1
+	and x3, x3, #0xf
+	mov x4, #5
+	cmp x3, x4
+	csel x3, x3, x4, lo
+	orr x2, x2, x3, lsl #32
 	msr tcr_el1, x2
 	isb
 
