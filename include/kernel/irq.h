@@ -12,7 +12,18 @@ void irq_init(void);
 /* name: the driver's, as /proc/interrupts shows it ("ahci", "i8042") */
 void irq_register(uint32_t irq, irq_handler_t handler, const char *name);
 void irq_register_chip(uint32_t irq, irq_handler_t handler, const char *name, const char *chip);
-const char *irq_name(uint32_t irq, const char **chip);
+/* A handler for one device on a line others may use too: each one on the line is
+ * called with its arg and looks whether its device asked. The action belongs to
+ * the driver, inside its per-device state, and stays registered for good. */
+typedef struct irq_action {
+    void (*fn)(void *arg);
+    void *arg;
+    const char *name;           /* as /proc/interrupts shows it */
+    struct irq_action *next;
+} irq_action_t;
+void irq_register_shared(uint32_t irq, irq_action_t *a);
+/* The n-th (from 0) registered on irq: its name, NULL past the last. */
+const char *irq_name(uint32_t irq, int n, const char **chip);
 uint32_t irq_slots(void);   /* numbers irq_stat answers for: 0 .. irq_slots()-1 */
 void irq_handle(uint32_t irq);
 uint64_t irq_stat(uint32_t irq, int cpu, uint64_t *handler);

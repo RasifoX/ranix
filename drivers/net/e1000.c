@@ -25,6 +25,7 @@
 #include <kernel/pci.h>
 #include <kernel/sync.h>
 #include <kernel/mm/buddy.h>
+#include <kernel/mm/heap.h>
 #include <kernel/mm/vm.h>
 #include <kernel/lib/string.h>
 #include <kernel/kprintf.h>
@@ -137,7 +138,6 @@ typedef struct {
 typedef struct {
     volatile uint8_t *regs;
     uint8_t  bus, dev, fn;
-    uint16_t did;
 
     e1k_dma_t rx_ring_mem, tx_ring_mem, rx_buf_mem, tx_buf_mem;
     e1k_rx_desc_t *rx_ring;
@@ -153,10 +153,8 @@ typedef struct {
 
     volatile int dead;
     int      link_state;
+    netdev_t nd;
 } e1k_t;
-
-static e1k_t    g_e1k;
-static netdev_t g_e1k_dev;
 
 static inline uint32_t rd32(e1k_t *e, uint32_t off)
 {
@@ -471,73 +469,51 @@ static int e1k_link_check(netdev_t *dev)
 
 /* ── probe ───────────────────────────────────────────────── */
 
-/* eth0 is taken when another NIC (virtio-net, rtl8168) came first */
-static void e1k_pick_name(netdev_t *dev)
+/* One card: its state is its own allocation, so any number of them work */
+static int e1k_probe(const pci_fn_t *f)
 {
-    for (int n = 0; n < 10; n++) {
-        char want[6] = { 'e', 't', 'h', (char)('0' + n), 0, 0 };
-        int used = 0;
-        netdev_t *o;
-        for (int k = 0; (o = net_dev(k)) != NULL; k++)
-            if (!strcmp(o->name, want)) used = 1;
-        if (!used) {
-            memcpy(dev->name, want, 5);
-            return;
-        }
-    }
-    memcpy(dev->name, "eth9", 5);
-}
-
-void e1000_init(void)
-{
-    e1k_t *e = &g_e1k;
-    netdev_t *dev = &g_e1k_dev;
-    static const uint16_t ids[] = { 0x100E /* 82540EM */, 0x100F /* 82545EM */ };
-
-    unsigned k;
-    for (k = 0; k < sizeof ids / sizeof ids[0]; k++)
-        if (pci_find(VENDOR_INTEL, ids[k], &e->bus, &e->dev, &e->fn) == 0) break;
-    if (k == sizeof ids / sizeof ids[0])
-        return;                         /* none: the normal case on real hardware */
-    e->did = ids[k];
-
-    uint32_t bar = pci_read32(e->bus, e->dev, e->fn, PCI_BAR0);
+    uint32_t bar = pci_read32(f->bus, f->dev, f->fn, PCI_BAR0);
     if (bar & 1) {
         kprintf(KERN_ERR "e1000: bar0 is not memory (0x%x), giving up\n", bar);
-        return;
+        return -1;
     }
     uint64_t base = bar & ~0xFUL;
     if ((bar & 0x6) == 0x4)
-        base |= (uint64_t)pci_read32(e->bus, e->dev, e->fn, PCI_BAR0 + 4) << 32;
+        base |= (uint64_t)pci_read32(f->bus, f->dev, f->fn, PCI_BAR0 + 4) << 32;
     if (!base) {
         kprintf(KERN_ERR "e1000: bar0 is unassigned, giving up\n");
-        return;
+        return -1;
     }
+    e1k_t *e = kmalloc(sizeof(*e));
+    if (!e) return -1;
+    memset(e, 0, sizeof(*e));
+    netdev_t *dev = &e->nd;
+    e->bus = f->bus; e->dev = f->dev; e->fn = f->fn;
+
     uint16_t cmd = pci_read16(e->bus, e->dev, e->fn, PCI_COMMAND);
     pci_write16(e->bus, e->dev, e->fn, PCI_COMMAND, cmd | PCI_CMD_MEM | PCI_CMD_MASTER);
 
     e->regs = ioremap(base, 0x20000, VM_READ | VM_WRITE | VM_NOCACHE | VM_DEVICE);
     if (!e->regs) {
         kprintf(KERN_WARN "e1000: ioremap failed\n");
-        return;
+        goto fail;
     }
     if (e1k_reset(e) != 0) {
         kprintf(KERN_ERR "e1000: chip reset timed out, giving up\n");
-        return;
+        goto fail;
     }
     if (e1k_read_mac(e, dev->mac) != 0) {
         kprintf(KERN_ERR "e1000: no valid mac address, giving up\n");
-        return;
+        goto fail;
     }
     if (e1k_rings_init(e) != 0) {
         kprintf(KERN_ERR "e1000: out of memory for rings, giving up\n");
-        e1k_free_all(e);
-        return;
+        goto fail;
     }
     e->tx_lock = (spinlock_t)SPINLOCK_INIT;
     e1k_start(e);
 
-    e1k_pick_name(dev);
+    netdev_alloc_name(dev, "eth");
     dev->ip         = 0;                /* DHCP/SLAAC through the net_link watcher */
     dev->tx         = e1k_tx;
     dev->poll_xmit  = e1k_poll_xmit;
@@ -547,8 +523,20 @@ void e1000_init(void)
     dev->rx_lock    = (spinlock_t)SPINLOCK_INIT;
     dev->sysfs_pci  = 1 + ((e->bus << 8) | (e->dev << 3) | e->fn);
     net_register(dev);
-    pci_set_driver(e->bus, e->dev, e->fn, "e1000");
 
-    kprintf(KERN_INFO "e1000: 8086:%04x at %02x:%02x.%u, polled\n",
-            e->did, e->bus, e->dev, e->fn);
+    kprintf(KERN_INFO "e1000: 8086:%04x at %02x:%02x.%u is %s, polled\n",
+            f->device, e->bus, e->dev, e->fn, dev->name);
+    return 0;
+fail:
+    e1k_free_all(e);
+    kfree(e);
+    return -1;
+}
+
+void e1000_init(void)
+{
+    static const pci_id_t ids[] = { { VENDOR_INTEL, 0x100E }, /* 82540EM */
+                                    { VENDOR_INTEL, 0x100F }, /* 82545EM */ { 0, 0 } };
+    static const pci_driver_t drv = { "e1000", ids, e1k_probe };
+    pci_register_driver(&drv);          /* none: the normal case on real hardware */
 }

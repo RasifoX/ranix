@@ -229,6 +229,7 @@ struct vfs_file;
 net_namespace_t *nsfile_to_net(struct vfs_file *f);
 
 void net_register(netdev_t *dev);
+void netdev_alloc_name(netdev_t *dev, const char *prefix);   /* before net_register */
 netdev_t *net_dev(int idx);          /* idx-th device in the current namespace */
 netdev_t *net_dev_in(net_namespace_t *ns, int idx);
 netdev_t *net_dev_by_ip(uint32_t ip);

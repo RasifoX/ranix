@@ -46,6 +46,19 @@ int pci_func_parent(int i);
  * link and DRIVER= in its uevent. name must stay (a string constant). */
 void pci_set_driver(uint8_t bus, uint8_t devn, uint8_t fn, const char *name);
 const char *pci_func_driver(int i);
+/* A driver by the ids it takes. pci_register_driver calls probe once for every
+ * function that matches and has no driver yet, in bus order; probe allocates
+ * the state of that one device and returns 0 when it took it. A driver written
+ * to this has no "the device": the second card is one more call. Returns how
+ * many it took. */
+typedef struct { uint16_t vendor, device; } pci_id_t;
+typedef struct { uint8_t bus, dev, fn; uint16_t vendor, device; } pci_fn_t;
+typedef struct {
+	const char     *name;     /* Linux's name for the driver, as for pci_set_driver */
+	const pci_id_t *ids;      /* ends with vendor 0 */
+	int           (*probe)(const pci_fn_t *f);
+} pci_driver_t;
+int pci_register_driver(const pci_driver_t *drv);
 int pci_find(uint16_t vendor, uint16_t device, uint8_t *bus, uint8_t *devn, uint8_t *fn);
 int pci_find_nth(uint16_t vendor, uint16_t device, int n, uint8_t *bus, uint8_t *devn, uint8_t *fn);
 int pci_find_class(uint8_t cls, uint8_t sub, uint8_t prog, uint8_t *bus, uint8_t *devn, uint8_t *fn);

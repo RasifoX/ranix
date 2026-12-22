@@ -286,9 +286,9 @@ typedef struct {
     uint16_t       rx_qsz;                  /* queue size in use */
     uint16_t       nbuf;                    /* RX buffers posted */
     uint32_t       irq;
+    irq_action_t   act;
+    netdev_t       dev;
 } vnet_priv_t;
-
-static int g_init_done;
 
 /* A finished RX buffer as the device reports it (used ring id and length):
  * taken only when it names one of the nbuf buffers posted and fits it
@@ -317,9 +317,6 @@ static int vnet_rx_take(netdev_t *dev, uint8_t (*bufs)[VNET_BUF_SZ], uint32_t nb
 }
 
 #ifndef __x86_64__
-
-static vnet_priv_t g_priv;
-static netdev_t    g_dev;
 
 /* ── register accessors ──────────────────────────────────── */
 
@@ -417,18 +414,24 @@ static void vnet_poll(netdev_t *dev)
 /* Top half: ack the device and hand off to the RX softirq thread, which drains
  * the ring via vnet_poll (serialised by net_poll's single-runner guard — running
  * the drain here too would race it on rx_last/rx_avail). */
-static void vnet_irq_handler(void)
+static void vnet_irq_handler(void *arg)
 {
-    vnet_priv_t *p = &g_priv;
+    vnet_priv_t *p = arg;
     vw(p, VNET_IRQ_ACK, vr(p, VNET_IRQ_STATUS));
     net_rx_wake();
 }
 
 /* ── probe ───────────────────────────────────────────────── */
 
-static void virtio_net_setup(volatile uint32_t *regs, uint32_t irq)
+static int virtio_net_setup(volatile uint32_t *regs, uint32_t irq)
 {
-    vnet_priv_t *p = &g_priv;
+    int order = 0;
+    while ((4096u << order) < sizeof(vnet_priv_t)) order++;
+    void *mem = buddy_alloc(order);            /* its RX buffers are the device's to write: contiguous */
+    if (!mem) return -1;
+    vnet_priv_t *p = (vnet_priv_t *)PHYS_TO_VIRT((uint64_t)mem);
+    memset(p, 0, sizeof(*p));
+    netdev_t *dev = &p->dev;
     p->regs = regs;
     p->irq  = irq;
 
@@ -453,7 +456,11 @@ static void virtio_net_setup(volatile uint32_t *regs, uint32_t irq)
     /* setup queues */
     p->rx_qsz = setup_queue(p, 0, &p->rx_desc, &p->rx_avail, &p->rx_used);
     p->tx.qsz = setup_queue(p, 1, &p->tx.desc, &p->tx.avail, &p->tx.used);
-    if (!p->rx_qsz || !p->tx.qsz || vnet_txq_init(&p->tx)) { vw(p, VNET_STATUS, VIRTIO_STATUS_FAILED); return; }
+    if (!p->rx_qsz || !p->tx.qsz || vnet_txq_init(&p->tx)) {
+        vw(p, VNET_STATUS, VIRTIO_STATUS_FAILED);
+        buddy_free((uint64_t)mem, order);
+        return -1;
+    }
     p->nbuf = p->rx_qsz;
 
     /* driver OK */
@@ -461,7 +468,7 @@ static void virtio_net_setup(volatile uint32_t *regs, uint32_t irq)
 
     /* read MAC from Config */
     volatile uint8_t *cfg = (volatile uint8_t *)(regs) + VNET_CONFIG;
-    for (int i = 0; i < 6; i++) g_dev.mac[i] = cfg[i];
+    for (int i = 0; i < 6; i++) dev->mac[i] = cfg[i];
 
     /* pre-fill RX descriptors */
     for (int i = 0; i < p->nbuf; i++) {
@@ -476,21 +483,25 @@ static void virtio_net_setup(volatile uint32_t *regs, uint32_t irq)
     vw(p, VNET_QUEUE_NTFY, 0);
 
     /* register netdev */
-    memcpy(g_dev.name, "eth0", 5);
-    g_dev.ip   = (10u<<24)|(0u<<16)|(2u<<8)|15u; /* QEMU slirp default */
-    g_dev.gw   = (10u<<24)|(0u<<16)|(2u<<8)|2u;
-    g_dev.mask = 0xffffff00u;
-    parse_ip_cmdline(&g_dev);
-    g_dev.tx   = vnet_tx;
-    g_dev.poll = vnet_poll;   /* also the IRQ fallback: net_rx polls every ~10ms */
-    g_dev.priv = p;
-    g_dev.rx_lock = (spinlock_t)SPINLOCK_INIT;
-    net_register(&g_dev);
+    netdev_alloc_name(dev, "eth");
+    if (!strcmp(dev->name, "eth0")) {
+        dev->ip   = (10u<<24)|(0u<<16)|(2u<<8)|15u; /* QEMU slirp default */
+        dev->gw   = (10u<<24)|(0u<<16)|(2u<<8)|2u;
+        dev->mask = 0xffffff00u;
+        parse_ip_cmdline(dev);
+    }
+    dev->tx   = vnet_tx;
+    dev->poll = vnet_poll;   /* also the IRQ fallback: net_rx polls every ~10ms */
+    dev->priv = p;
+    dev->rx_lock = (spinlock_t)SPINLOCK_INIT;
+    net_register(dev);
 
     if (irq) {
-        irq_register(irq, vnet_irq_handler, "virtio-net");
+        p->act = (irq_action_t){ .fn = vnet_irq_handler, .arg = p, .name = "virtio-net" };
+        irq_register_shared(irq, &p->act);
         irqchip_enable_irq(irq);
     }
+    return 0;
 }
 
 /* QEMU virt: virtio_mmio @ 0x0a000000 + 0x200*n → GIC SPI 16+n → INTID 48+n. */
@@ -499,8 +510,8 @@ static void virtio_net_setup(volatile uint32_t *regs, uint32_t irq)
 
 static void probe_mmio(uint64_t phys, uint64_t size, void *ud)
 {
-    (void)size; (void)ud;
-    if (g_init_done) return;
+    int *found = ud;
+    (void)size;
 
     volatile uint32_t *r = (volatile uint32_t *)ioremap(
         phys, 0x200, VM_READ | VM_WRITE | VM_NOCACHE | VM_DEVICE);
@@ -519,14 +530,14 @@ static void probe_mmio(uint64_t phys, uint64_t size, void *ud)
         irq = VNET_MMIO_IRQ0 + (uint32_t)((phys - VNET_MMIO_BASE) / 0x200);
 
     kprintf(KERN_INFO "virtio_net: found at 0x%llx irq=%u\n", phys, irq);
-    virtio_net_setup(r, irq);
-    g_init_done = 1;
+    if (virtio_net_setup(r, irq) == 0) (*found)++;
 }
 
 void virtio_net_init(void)
 {
-    fdt_foreach_node("virtio_mmio", probe_mmio, NULL);
-    if (!g_init_done)
+    int found = 0;
+    fdt_foreach_node("virtio_mmio", probe_mmio, &found);
+    if (!found)
         kprintf(KERN_DEBUG "virtio_net: no device found\n");
 }
 
@@ -547,11 +558,10 @@ void virtio_net_init(void)
 #define VIO_NET_MAC       0x14   /* 6 bytes, device-specific region */
 
 #define VNET_Q_PCI  64
-#define VNET_PCI_MAX 3   /* eth0..eth2: more NICs let QEMU test routing */
 
 /* One virtio-net PCI function: its rings, its buffers, its netdev. */
 typedef struct {
-    uint8_t        rx_bufs[VNET_Q_PCI][VNET_BUF_SZ] __attribute__((aligned(64)));
+    uint8_t      (*rx_bufs)[VNET_BUF_SZ];   /* VNET_Q_PCI of them */
     uint16_t       iobase;
     uint16_t       qsz;       /* the device's RX queue size */
     uint16_t       nbuf;      /* RX buffers posted */
@@ -561,11 +571,9 @@ typedef struct {
     vring_used_t  *rx_used;
     uint16_t       rx_last;
     vnet_txq_t     tx;
+    irq_action_t   act;
     netdev_t       dev;
 } vnet_pci_priv_t;
-
-static vnet_pci_priv_t g_pci[VNET_PCI_MAX];
-static int             g_pci_n;
 
 static int vnet_pci_tx(netdev_t *dev, skb_t *skb)
 {
@@ -603,13 +611,12 @@ static void vnet_pci_poll(netdev_t *dev)
 }
 
 /* Top half: reading the ISR acks/clears the line; the drain runs in the RX
- * softirq thread (vnet_pci_poll via net_poll's single-runner guard). Two NICs
- * may share a line, so every instance's ISR is read. */
-static void vnet_pci_irq_handler(void)
+ * softirq thread (vnet_pci_poll via net_poll's single-runner guard). Several
+ * devices may share the line; zero in the ISR says it was not this one. */
+static void vnet_pci_irq_handler(void *arg)
 {
-    for (int i = 0; i < g_pci_n; i++)
-        inb((uint16_t)(g_pci[i].iobase + VIO_ISR));
-    net_rx_wake();
+    vnet_pci_priv_t *p = arg;
+    if (inb((uint16_t)(p->iobase + VIO_ISR))) net_rx_wake();
 }
 
 /* Legacy PCI: QUEUE_SIZE is read-only, the driver takes the device's size.
@@ -646,10 +653,20 @@ static uint16_t setup_pci_queue(uint16_t iobase, int qidx,
     return qsz;
 }
 
-/* Bring up the n-th virtio-net function as eth<n>. Only eth0 takes the QEMU
- * slirp static default and the ip= cmdline; eth1 waits for DHCP. */
-static void virtio_net_pci_one(int n, uint8_t bus, uint8_t devn, uint8_t fn)
+/* Bring up one virtio-net function. Only eth0 takes the QEMU slirp static
+ * default and the ip= cmdline; the others wait for DHCP. */
+static int vnet_pci_probe(const pci_fn_t *pf)
 {
+    uint8_t bus = pf->bus, devn = pf->dev, fn = pf->fn;
+    vnet_pci_priv_t *p = kmalloc(sizeof(*p));
+    if (!p) return -1;
+    memset(p, 0, sizeof(*p));
+    int order = 0;
+    while ((4096u << order) < VNET_Q_PCI * VNET_BUF_SZ) order++;
+    void *bufs = buddy_alloc(order);
+    if (!bufs) { kfree(p); return -1; }
+    p->rx_bufs = (uint8_t (*)[VNET_BUF_SZ])PHYS_TO_VIRT((uint64_t)bufs);
+
     uint16_t cmd = pci_read16(bus, devn, fn, PCI_COMMAND);
     pci_write16(bus, devn, fn, PCI_COMMAND, cmd | PCI_CMD_IO | PCI_CMD_MASTER);
 
@@ -666,14 +683,15 @@ static void virtio_net_pci_one(int n, uint8_t bus, uint8_t devn, uint8_t fn)
     feat &= ~VNET_F_GUEST_OFFLOADS;
     outl((uint16_t)(iobase + VIO_DRV_FEATURES), feat);
 
-    vnet_pci_priv_t *p = &g_pci[n];
     netdev_t *dev = &p->dev;
     p->iobase = iobase;
     p->qsz = setup_pci_queue(iobase, 0, &p->rx_desc, &p->rx_avail, &p->rx_used);
     p->tx.qsz = setup_pci_queue(iobase, 1, &p->tx.desc, &p->tx.avail, &p->tx.used);
     if (!p->qsz || !p->tx.qsz || vnet_txq_init(&p->tx)) {
-        outb((uint16_t)(iobase + VIO_STATUS), VIRTIO_STATUS_FAILED);
-        return;
+        outb((uint16_t)(iobase + VIO_STATUS), VIRTIO_STATUS_FAILED);   /* a reset device: nothing of p is in its hands */
+        buddy_free((uint64_t)bufs, order);
+        kfree(p);
+        return -1;
     }
     p->nbuf = p->qsz < VNET_Q_PCI ? p->qsz : VNET_Q_PCI;
 
@@ -701,9 +719,8 @@ static void virtio_net_pci_one(int n, uint8_t bus, uint8_t devn, uint8_t fn)
     __asm__ volatile("" ::: "memory");
     outw((uint16_t)(iobase + VIO_QUEUE_NOTIFY), 0);
 
-    memcpy(dev->name, "eth0", 5);
-    dev->name[3] = (char)('0' + n);
-    if (n == 0) {
+    netdev_alloc_name(dev, "eth");
+    if (!strcmp(dev->name, "eth0")) {
         dev->ip   = (10u<<24)|(0u<<16)|(2u<<8)|15u; /* QEMU slirp default */
         dev->gw   = (10u<<24)|(0u<<16)|(2u<<8)|2u;
         dev->mask = 0xffffff00u;
@@ -713,30 +730,23 @@ static void virtio_net_pci_one(int n, uint8_t bus, uint8_t devn, uint8_t fn)
     dev->poll = vnet_pci_poll;   /* also the IRQ fallback: net_rx polls every ~10ms */
     dev->priv = p;
     dev->rx_lock = (spinlock_t)SPINLOCK_INIT;
-    g_pci_n = n + 1;             /* before the IRQ: the handler walks g_pci[0..n] */
     dev->sysfs_pci = 1 + ((bus << 8) | (devn << 3) | fn);
     net_register(dev);
 
     uint8_t line = (uint8_t)pci_read16(bus, devn, fn, PCI_INT_LINE);
     if (line < 16) {
         p->irq = 0x20 + line;
-        irq_register(p->irq, vnet_pci_irq_handler, "virtio-net");
+        p->act = (irq_action_t){ .fn = vnet_pci_irq_handler, .arg = p, .name = "virtio-net" };
+        irq_register_shared(p->irq, &p->act);
         irqchip_enable_irq(p->irq);
     }
+    return 0;
 }
 
 void virtio_net_pci_init(void)
 {
-    uint8_t bus, devn, fn;
-    for (int n = 0; n < VNET_PCI_MAX; n++) {
-        if (pci_find_nth(0x1AF4, 0x1000, n, &bus, &devn, &fn) != 0) break;
-        virtio_net_pci_one(n, bus, devn, fn);
-        pci_set_driver(bus, devn, fn, "virtio-pci");
-    }
-    if (!g_pci_n) {
-        kprintf(KERN_DEBUG "virtio_net: not found on pci\n");
-        return;
-    }
-    g_init_done = 1;
+    static const pci_id_t ids[] = { { 0x1AF4, 0x1000 }, { 0, 0 } };
+    static const pci_driver_t drv = { "virtio-pci", ids, vnet_pci_probe };
+    if (!pci_register_driver(&drv)) kprintf(KERN_DEBUG "virtio_net: not found on pci\n");
 }
 #endif /* __x86_64__ */

@@ -237,6 +237,22 @@ int pci_func_at(int i, uint8_t *b, uint8_t *d, uint8_t *f, uint32_t *id, uint32_
 	return 0;
 }
 
+int pci_register_driver(const pci_driver_t *drv)
+{
+	int took = 0;
+	pci_ensure();
+	for (int i = 0; i < pci_nfuncs; i++) {
+		pci_func_t *p = &pci_funcs[i];
+		pci_fn_t f = { p->b, p->d, p->f, (uint16_t)p->id, (uint16_t)(p->id >> 16) };
+		const pci_id_t *id = drv->ids;
+		while (id->vendor && (id->vendor != f.vendor || id->device != f.device)) id++;
+		if (!id->vendor || pci_func_driver(i) || drv->probe(&f) != 0) continue;
+		pci_set_driver(p->b, p->d, p->f, drv->name);
+		took++;
+	}
+	return took;
+}
+
 int pci_find(uint16_t vendor, uint16_t device, uint8_t *rbus, uint8_t *rdev, uint8_t *rfn)
 {
 	return pci_find_nth(vendor, device, 0, rbus, rdev, rfn);

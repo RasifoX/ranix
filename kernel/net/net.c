@@ -234,6 +234,29 @@ net_namespace_t *net_ns_create(void)
     return ns;
 }
 
+/* The first free PREFIX<n> of the namespace the drivers register in ("eth0",
+ * "eth1", ...), as Linux's dev_alloc_name: a NIC is numbered by what is there
+ * already, whichever driver that came from. */
+void netdev_alloc_name(netdev_t *dev, const char *prefix)
+{
+    for (unsigned n = 0;; n++) {
+        char want[sizeof(dev->name)];
+        char dig[10];
+        size_t w = strlen(prefix), nd = 0;
+        for (unsigned v = n; nd == 0 || v; v /= 10) dig[nd++] = (char)('0' + v % 10);
+        if (w + nd >= sizeof(want)) return;            /* no such name fits: the driver's own stays */
+        memset(want, 0, sizeof(want));
+        memcpy(want, prefix, w);
+        while (nd) want[w++] = dig[--nd];
+        int used = 0;
+        netdev_t *o;
+        for (int k = 0; !used && (o = net_dev(k)) != NULL; k++) used = !strcmp(o->name, want);
+        if (used) continue;
+        memcpy(dev->name, want, sizeof(want));
+        return;
+    }
+}
+
 void net_register(netdev_t *dev)
 {
     /* every device but loopback gets an EUI-64 link-local (fe80::); a real NIC

@@ -13,6 +13,8 @@
 #define IRQ_STAT_CPUS 32
 
 static irq_handler_t handlers[MAX_IRQS];
+static irq_action_t *actions[MAX_IRQS];  /* shared lines: one per device, never removed */
+static spinlock_t    actions_lock = SPINLOCK_INIT;
 static const char   *names[MAX_IRQS];    /* the registering driver's, for /proc/interrupts */
 static const char   *chips[MAX_IRQS];    /* how it arrives: "PCI-MSI", else the line's */
 static uint64_t      counts[MAX_IRQS][IRQ_STAT_CPUS];
@@ -33,12 +35,28 @@ void irq_register(uint32_t irq, irq_handler_t handler, const char *name) {
     irq_register_chip(irq, handler, name, "IRQ");
 }
 
-/* /proc/interrupts: what registered irq, NULL when nothing did */
-const char *irq_name(uint32_t irq, const char **chip)
+/* At the end, so /proc/interrupts lists the devices in probe order. The line may
+ * be live already: irq_handle walks the list without the lock and meets either
+ * the old end or the complete action. */
+void irq_register_shared(uint32_t irq, irq_action_t *a)
+{
+    if (irq >= MAX_IRQS) return;
+    a->next = NULL;
+    uint64_t f = spin_lock_irq(&actions_lock);
+    irq_action_t **p = &actions[irq];
+    while (*p) p = &(*p)->next;
+    __atomic_store_n(p, a, __ATOMIC_RELEASE);
+    spin_unlock_irq(&actions_lock, f);
+}
+
+const char *irq_name(uint32_t irq, int n, const char **chip)
 {
     if (irq >= MAX_IRQS) return NULL;
-    if (chip) *chip = chips[irq];
-    return names[irq];
+    if (chip) *chip = handlers[irq] ? chips[irq] : "IRQ";
+    if (handlers[irq] && n-- == 0) return names[irq];
+    irq_action_t *a = __atomic_load_n(&actions[irq], __ATOMIC_ACQUIRE);
+    while (a && n-- > 0) a = __atomic_load_n(&a->next, __ATOMIC_ACQUIRE);
+    return a ? a->name : NULL;
 }
 
 uint32_t irq_slots(void) { return MAX_IRQS; }
@@ -59,10 +77,12 @@ void irq_handle(uint32_t irq) {
         uint64_t cpu = arch_get_cpu_ctx()->cpu_id;
         counts[irq][cpu < IRQ_STAT_CPUS ? cpu : IRQ_STAT_CPUS - 1]++;
     }
-    if (irq < MAX_IRQS && handlers[irq]) {
+    irq_action_t *a = irq < MAX_IRQS ? __atomic_load_n(&actions[irq], __ATOMIC_ACQUIRE) : NULL;
+    if (irq < MAX_IRQS && (handlers[irq] || a)) {
         arch_get_cpu_ctx()->wd_where = "irq_handle";
         irq_ctx_enter();
-        handlers[irq]();
+        if (handlers[irq]) handlers[irq]();
+        for (; a; a = __atomic_load_n(&a->next, __ATOMIC_ACQUIRE)) a->fn(a->arg);
         irq_ctx_exit();
     } else {
         static unsigned reported;
@@ -76,5 +96,6 @@ uint64_t irq_stat(uint32_t irq, int cpu, uint64_t *handler)
 {
     if (irq >= MAX_IRQS || cpu < 0 || cpu >= IRQ_STAT_CPUS) return 0;
     *handler = (uint64_t)handlers[irq];
+    if (!*handler && actions[irq]) *handler = (uint64_t)actions[irq]->fn;
     return counts[irq][cpu];
 }

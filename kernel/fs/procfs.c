@@ -361,12 +361,13 @@ static int fill_interrupts(char *buf, size_t sz)
 			uint64_t unused;
 			pb_u64_right(&b, irq_stat(irq, c, &unused), 11);
 		}
-		const char *chip = NULL, *name = irq_name(irq, &chip);
+		const char *chip = NULL, *name = irq_name(irq, 0, &chip);
 		if (!name && handler) name = ksym_lookup(handler, &off);
 		pb_str(&b, "  ");
 		pb_str(&b, handler ? (chip ? chip : "IRQ") : "none");
 		pb_str(&b, "      ");
 		pb_str(&b, name ? name : "unhandled");
+		for (int n = 1; (name = irq_name(irq, n, NULL)) != NULL; n++) { pb_str(&b, ", "); pb_str(&b, name); }
 		pb_char(&b, '\n');
 	}
 	for (int e = 0; kstat_row(e); e++) {
