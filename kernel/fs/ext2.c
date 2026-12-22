@@ -240,7 +240,11 @@ typedef struct __attribute__((packed)) {
 /* ── filesystem metadata ─────────────────────────────────────── */
 
 #define EXT2_RA_MAX      CONFIG_BLOCK_READAHEAD /* max transfer, in fs blocks */
-#define EXT2_HASH_BITS   16
+#define BC_RUN_BITS      4                  /* neighbouring blocks that share a lock and a stretch of the hash */
+#define BC_RUN           (1u << BC_RUN_BITS)
+#define BC_LOCKS         64
+#define BC_HASH_BITS_MIN 10
+#define BC_HASH_BITS_MAX 20
 #define EXT2_IHASH_SIZE  4096
 #define EXT2_FLUSH_SECS  5
 #define EXT2_LINK_MAX    32000
@@ -249,14 +253,14 @@ typedef struct __attribute__((packed)) {
 /* One disk block in the write-back cache. buf is a whole page from the buddy
  * allocator, so at a 4 KB block size a mapping can use it directly: the page
  * refcount then tells eviction it is in use. pins counts kernel holders, the
- * dirty list among them. */
+ * dirty list among them, and one for being in the cache: the last one frees it. */
 typedef struct bc_ent {
 	uint64_t        blkno;
 	uint8_t        *buf;
 	struct bc_ent  *hnext;
 	struct bc_ent  *lprev, *lnext;
 	struct bc_ent  *dnext;
-	uint32_t        pins;
+	volatile uint32_t pins;
 	volatile uint8_t valid;
 	uint8_t         failed;
 	uint8_t         dirty;
@@ -264,6 +268,7 @@ typedef struct bc_ent {
 	uint8_t         shared;   /* mapped MAP_SHARED writable: on fs->shared_head, see shared_scan */
 	uint8_t         summed;   /* sum is that of the contents last sent to the disk */
 	uint8_t         dead;     /* out of the cache, freed by the last unpin */
+	uint8_t         used;     /* looked up since eviction last came by */
 	uint8_t         data;     /* file contents: bypasses the journal, reaches disk first */
 	uint32_t        sino;     /* shared: the file it belongs to */
 	uint64_t        sum;
@@ -286,6 +291,8 @@ enum {
 	CSUM_DIR, CSUM_DX,            /* a directory leaf's, an htree root's or node's */
 	CSUM_XATTR,
 };
+
+typedef struct { spinlock_t l; } __attribute__((aligned(64))) bc_lock_t;   /* a cache line each */
 
 struct ext2_fs;
 
@@ -376,9 +383,11 @@ typedef struct ext2_fs {
 	 * [s, e). No file's block pointer may reach into it (ext2_blocks_ok). */
 	struct ext2_zone { uint64_t s, e; } *zones;
 	uint32_t        nzones, zcap;
-	/* block cache; cache_lock is never held across I/O */
+	/* block cache; its locks are never held across I/O */
 	spinlock_t      cache_lock;
+	bc_lock_t      *hlocks;      /* a page of them: BC_LOCKS */
 	bc_ent_t      **hash;
+	uint32_t        hash_bits;
 	bc_ent_t       *lru_head, *lru_tail;
 	bc_ent_t       *dirty_head;  /* metadata */
 	bc_ent_t       *data_head;
@@ -453,18 +462,78 @@ static inline void ext2_free_page(void *p)
 	if (p) buddy_free(VIRT_TO_PHYS((uint64_t)p), 0);
 }
 
-/* ── block cache ─────────────────────────────────────────────── */
+/* ── block cache ───────────────────────────────────────────────
+ * Every read, file fault and name look-up of every CPU finds its blocks here, so
+ * finding one takes only a lock picked by the block's number, one of BC_LOCKS.
+ * Neighbours share it: a run of blocks is found in one go.
+ *
+ * A pin is taken under the block's lock, or by who has one already. An entry
+ * enters and leaves the cache with cache_lock and the block's lock held, in that
+ * order; so either of them keeps a hash chain still, and eviction that sees the
+ * cache's own pin alone under the block's lock has the entry to itself.
+ * cache_lock keeps the rest: the eviction list, the dirty lists, the counts.
+ *
+ * A look-up does not move the entry in the eviction list, it only marks it used:
+ * eviction gives a used entry a second turn. */
 
-static inline uint32_t bc_slot(uint64_t blkno)
+static inline uint32_t bc_group(const ext2_fs_t *fs, uint64_t blkno)
 {
-	return ((uint32_t)blkno * 0x9E3779B1u) >> (32 - EXT2_HASH_BITS);
+	return ((uint32_t)(blkno >> BC_RUN_BITS) * 0x9E3779B1u) >> (32 - (fs->hash_bits - BC_RUN_BITS));
 }
 
+static inline uint32_t bc_slot(const ext2_fs_t *fs, uint64_t blkno)
+{
+	return bc_group(fs, blkno) << BC_RUN_BITS | (uint32_t)(blkno & (BC_RUN - 1));
+}
+
+static inline spinlock_t *bc_lock(const ext2_fs_t *fs, uint64_t blkno)
+{
+	return &fs->hlocks[bc_group(fs, blkno) % BC_LOCKS].l;
+}
+
+/* The block's lock or cache_lock held. */
 static bc_ent_t *bc_find(ext2_fs_t *fs, uint64_t blkno)
 {
-	for (bc_ent_t *e = fs->hash[bc_slot(blkno)]; e; e = e->hnext)
+	for (bc_ent_t *e = fs->hash[bc_slot(fs, blkno)]; e; e = e->hnext)
 		if (e->blkno == blkno) return e;
 	return NULL;
+}
+
+/* One pin more. The mark is written only when it changes: the entries of a hot
+ * directory are read by every CPU. */
+static inline void bc_hold(bc_ent_t *e)
+{
+	atomic_fetch_add32(&e->pins, 1);
+	if (!e->used) e->used = 1;
+}
+
+/* The entry for blkno, pinned, or NULL when it is not in the cache. */
+static bc_ent_t *bc_pin(ext2_fs_t *fs, uint64_t blkno)
+{
+	spinlock_t *l = bc_lock(fs, blkno);
+	uint64_t f = spin_lock_irq(l);
+	bc_ent_t *e = bc_find(fs, blkno);
+	if (e) bc_hold(e);
+	spin_unlock_irq(l, f);
+	return e;
+}
+
+/* The blocks from blkno on that are in the cache and filled, pinned, up to n
+ * and to the first that is not: how many. */
+static uint32_t bc_pin_run(ext2_fs_t *fs, uint64_t blkno, uint32_t n, bc_ent_t **run)
+{
+	uint32_t got = 0;
+	for (int more = 1; more && got < n; ) {
+		spinlock_t *l = bc_lock(fs, blkno + got);
+		uint64_t f = spin_lock_irq(l);
+		do {
+			bc_ent_t *e = bc_find(fs, blkno + got);
+			more = e && e->valid && !e->failed;
+			if (more) { bc_hold(e); run[got++] = e; }
+		} while (more && got < n && ((blkno + got) & (BC_RUN - 1)));
+		spin_unlock_irq(l, f);
+	}
+	return got;
 }
 
 static void lru_unlink(ext2_fs_t *fs, bc_ent_t *e)
@@ -481,13 +550,32 @@ static void lru_front(ext2_fs_t *fs, bc_ent_t *e)
 	fs->lru_head = e;
 }
 
+/* cache_lock and the block's lock held */
 static void bc_unhash(ext2_fs_t *fs, bc_ent_t *e)
 {
-	bc_ent_t **pp = &fs->hash[bc_slot(e->blkno)];
+	bc_ent_t **pp = &fs->hash[bc_slot(fs, e->blkno)];
 	while (*pp != e) pp = &(*pp)->hnext;
 	*pp = e->hnext;
 	lru_unlink(fs, e);
 	fs->bc_pages--;
+}
+
+static int bc_page_mapped(const bc_ent_t *e)
+{
+	page_t *pg = paddr_to_page(VIRT_TO_PHYS((uint64_t)e->buf));
+	return pg && pg->refcount > 1;
+}
+
+/* An entry nobody but the cache holds and no process maps leaves the cache and
+ * is the caller's to release: 1. cache_lock held. */
+static int bc_take(ext2_fs_t *fs, bc_ent_t *e)
+{
+	spinlock_t *l = bc_lock(fs, e->blkno);
+	uint64_t f = spin_lock_irq(l);
+	int idle = e->pins == 1 && e->valid && !bc_page_mapped(e);
+	if (idle) bc_unhash(fs, e);
+	spin_unlock_irq(l, f);
+	return idle;
 }
 
 /* Drops the cache's reference: a page still mapped lives on with its mappers. */
@@ -508,28 +596,31 @@ static uint64_t bc_evict_how(ext2_fs_t *fs, uint64_t want, int try, void *cg)
 	uint64_t f;
 	if (try) { if (!spin_trylock_irq(&fs->cache_lock, &f)) return 0; }
 	else f = spin_lock_irq(&fs->cache_lock);
-	/* A mapped block goes to the front and the walk goes on, so it comes round
-	 * again: the walk ends at want * 64 entries, and at most at one pass over
-	 * the cache. Without that a want of everything (drop_caches) went round the
-	 * mapped blocks forever, cache_lock held and interrupts off, until the hard
-	 * lockup detector took the machine down (Casper, 12-02). */
+	/* A mapped or used block goes to the front and the walk goes on, so it comes
+	 * round again: the walk ends at want * 64 entries, and at most at one pass
+	 * over the cache, or a want of everything (drop_caches) would go round the
+	 * mapped blocks forever with interrupts off. When all it met were used, a
+	 * second walk takes them: an allocation waits for this. */
 	uint64_t limit = want > (uint64_t)-1 / 64 ? (uint64_t)-1 : want * 64;
 	if (limit > fs->bc_pages + 1) limit = fs->bc_pages + 1;
-	for (bc_ent_t *e = fs->lru_tail, *prev; e && got < want && scan < limit; e = prev) {
-		prev = e->lprev;
-		scan++;
-		if (e->pins || !e->valid) continue;
-		if (cg && (!e->cg || !cgroup_is_in_subtree(e->cg, cg))) continue;
-		page_t *pg = paddr_to_page(VIRT_TO_PHYS((uint64_t)e->buf));
-		if (pg && pg->refcount > 1) {   /* mapped, so in use */
-			lru_unlink(fs, e);
-			lru_front(fs, e);
-			continue;
+	for (int spare = want < fs->bc_pages; spare >= 0 && !got; spare--) {
+		scan = 0;
+		for (bc_ent_t *e = fs->lru_tail, *prev; e && got < want && scan < limit; e = prev) {
+			prev = e->lprev;
+			scan++;
+			if (e->pins > 1 || !e->valid) continue;
+			if (cg && (!e->cg || !cgroup_is_in_subtree(e->cg, cg))) continue;
+			if ((spare && e->used) || bc_page_mapped(e)) {
+				e->used = 0;
+				lru_unlink(fs, e);
+				lru_front(fs, e);
+				continue;
+			}
+			if (!bc_take(fs, e)) continue;
+			e->hnext = gone;
+			gone = e;
+			got++;
 		}
-		bc_unhash(fs, e);
-		e->hnext = gone;
-		gone = e;
-		got++;
 	}
 	spin_unlock_irq(&fs->cache_lock, f);
 	while (gone) {
@@ -547,16 +638,8 @@ static uint64_t bc_evict(ext2_fs_t *fs, uint64_t want) { return bc_evict_how(fs,
 static bc_ent_t *bc_lookup(ext2_fs_t *fs, uint64_t blkno, int *fresh, uint64_t key)
 {
 	*fresh = 0;
-	uint64_t f = spin_lock_irq(&fs->cache_lock);
-	bc_ent_t *e = bc_find(fs, blkno);
-	if (e) {
-		e->pins++;
-		lru_unlink(fs, e);
-		lru_front(fs, e);
-		spin_unlock_irq(&fs->cache_lock, f);
-		return e;
-	}
-	spin_unlock_irq(&fs->cache_lock, f);
+	bc_ent_t *e = bc_pin(fs, blkno);
+	if (e) return e;
 
 	uint8_t *pg = ext2_alloc_page_key(key);
 	if (!pg) {
@@ -569,23 +652,25 @@ static bc_ent_t *bc_lookup(ext2_fs_t *fs, uint64_t blkno, int *fresh, uint64_t k
 	memset(n, 0, sizeof(*n));
 	n->blkno = blkno;
 	n->buf   = pg;
-	n->pins  = 1;
+	n->pins  = 2;   /* the cache's and the caller's */
 	n->cg    = cgroup_cache_charge(PAGE_SIZE);   /* whoever brings a block in pays for it */
 
-	f = spin_lock_irq(&fs->cache_lock);
+	uint64_t f = spin_lock_irq(&fs->cache_lock);
+	spinlock_t *l = bc_lock(fs, blkno);
+	uint64_t lf = spin_lock_irq(l);
+	int over = 0;
 	e = bc_find(fs, blkno);
-	if (e) {
-		e->pins++;
-		spin_unlock_irq(&fs->cache_lock, f);
-		bc_release(n);
-		return e;
+	if (e) bc_hold(e);
+	else {
+		bc_ent_t **slot = &fs->hash[bc_slot(fs, blkno)];
+		n->hnext = *slot;
+		*slot = n;
+		lru_front(fs, n);
+		over = ++fs->bc_pages > fs->bc_max;
 	}
-	uint32_t s = bc_slot(blkno);
-	n->hnext = fs->hash[s];
-	fs->hash[s] = n;
-	lru_front(fs, n);
-	int over = ++fs->bc_pages > fs->bc_max;
+	spin_unlock_irq(l, lf);
 	spin_unlock_irq(&fs->cache_lock, f);
+	if (e) { bc_release(n); return e; }   /* another CPU was faster */
 	if (over) bc_evict(fs, 64);
 	/* past its cgroup's memory.max, or well past memory.high: the cgroup's
 	 * own clean blocks make the room, as Linux reclaims a memcg at a charge */
@@ -598,16 +683,18 @@ static bc_ent_t *bc_lookup(ext2_fs_t *fs, uint64_t blkno, int *fresh, uint64_t k
 
 static void bput(ext2_fs_t *fs, bc_ent_t *e)
 {
-	uint64_t f = spin_lock_irq(&fs->cache_lock);
-	int last = --e->pins == 0 && e->dead;
-	spin_unlock_irq(&fs->cache_lock, f);
-	if (last) bc_release(e);
+	(void)fs;
+	if (!atomic_sub_fetch32(&e->pins, 1)) bc_release(e);
 }
 
-/* Take the entry out of the cache. Holders keep what they pinned. */
+/* Take the entry out of the cache. Holders keep what they pinned; the cache's
+ * own pin is the caller's to put once cache_lock is free. cache_lock held. */
 static void bc_drop(ext2_fs_t *fs, bc_ent_t *e)
 {
+	spinlock_t *l = bc_lock(fs, e->blkno);
+	uint64_t f = spin_lock_irq(l);
 	bc_unhash(fs, e);
+	spin_unlock_irq(l, f);
 	if (e->dirty) task_io_cancelled(fs->block_size);
 	e->dead  = 1;
 	e->dirty = 0;
@@ -615,16 +702,11 @@ static void bc_drop(ext2_fs_t *fs, bc_ent_t *e)
 
 static void bc_forget(ext2_fs_t *fs, uint64_t blkno)
 {
-	bc_ent_t *e;
-	int last = 0;
 	uint64_t f = spin_lock_irq(&fs->cache_lock);
-	e = bc_find(fs, blkno);
-	if (e) {
-		bc_drop(fs, e);
-		last = e->pins == 0;
-	}
+	bc_ent_t *e = bc_find(fs, blkno);
+	if (e) bc_drop(fs, e);
 	spin_unlock_irq(&fs->cache_lock, f);
-	if (last) bc_release(e);
+	if (e) bput(fs, e);
 }
 
 static bc_ent_t *bc_ready(ext2_fs_t *fs, bc_ent_t *e)
@@ -638,9 +720,11 @@ static bc_ent_t *bc_finish(ext2_fs_t *fs, bc_ent_t *e, int err)
 {
 	if (err) {
 		uint64_t f = spin_lock_irq(&fs->cache_lock);
+		int in = !e->dead;   /* or it was forgotten while it was read */
 		e->failed = 1;
-		bc_drop(fs, e);
+		if (in) bc_drop(fs, e);
 		spin_unlock_irq(&fs->cache_lock, f);
+		if (in) bput(fs, e);
 	}
 	__atomic_store_n(&e->valid, 1, __ATOMIC_RELEASE);
 	if (err) { bput(fs, e); return NULL; }
@@ -681,7 +765,7 @@ static void bdirty_locked(ext2_fs_t *fs, bc_ent_t *e)   /* cache_lock held */
 	e->dirty = 1;
 	if (e->ondirty) return;
 	e->ondirty = 1;
-	e->pins++;
+	atomic_fetch_add32(&e->pins, 1);
 	if (e->data) {
 		e->dnext = fs->data_head;
 		fs->data_head = e;
@@ -703,17 +787,12 @@ static void bdirty(ext2_fs_t *fs, bc_ent_t *e)
 /* Of n blocks held, the first `changed` are dirty now, and all are let go. */
 static void bput_run(ext2_fs_t *fs, bc_ent_t **e, uint32_t n, uint32_t changed)
 {
-	bc_ent_t *gone = NULL;
-	uint64_t f = spin_lock_irq(&fs->cache_lock);
-	for (uint32_t i = 0; i < n; i++) {
-		if (i < changed) bdirty_locked(fs, e[i]);
-		if (--e[i]->pins == 0 && e[i]->dead) { e[i]->hnext = gone; gone = e[i]; }
+	if (changed) {
+		uint64_t f = spin_lock_irq(&fs->cache_lock);
+		for (uint32_t i = 0; i < changed && i < n; i++) bdirty_locked(fs, e[i]);
+		spin_unlock_irq(&fs->cache_lock, f);
 	}
-	spin_unlock_irq(&fs->cache_lock, f);
-	for (bc_ent_t *x; (x = gone); ) {
-		gone = x->hnext;
-		bc_release(x);
-	}
+	for (uint32_t i = 0; i < n; i++) bput(fs, e[i]);
 }
 
 static void bput_dirty(ext2_fs_t *fs, bc_ent_t *e) { bput_run(fs, &e, 1, 1); }
@@ -947,7 +1026,7 @@ static void shared_add(ext2_fs_t *fs, bc_ent_t *e, uint32_t ino)
 		e->shared = 1;
 		e->summed = 0;
 		e->sino   = ino;
-		e->pins++;
+		atomic_fetch_add32(&e->pins, 1);
 		e->snext = fs->shared_head;
 		fs->shared_head = e;
 	}
@@ -967,9 +1046,8 @@ static void shared_scan(ext2_fs_t *fs, uint32_t ino)
 		bc_ent_t *e = l;
 		l = e->snext;
 		if (ino && e->sino != ino && !e->dead) { *tail = e; tail = &e->snext; continue; }
-		page_t *pg = paddr_to_page(VIRT_TO_PHYS((uint64_t)e->buf));
 		f = spin_lock_irq(&fs->cache_lock);   /* against shared_add: held first, then the flag */
-		int mapped = !e->dead && pg && pg->refcount > 1;
+		int mapped = !e->dead && bc_page_mapped(e);
 		if (!mapped) e->shared = 0;
 		spin_unlock_irq(&fs->cache_lock, f);
 		if (!e->dead) {
@@ -1814,15 +1892,22 @@ static uint64_t inode_map_any(ext2_fs_t *fs, ext2_inode_t *in, uint32_t logical,
 
 /* The written block behind logical and in *run how many blocks from it on lie
  * next to each other on disk (at least 1; an extent tells its length, an
- * indirect map is asked a block at a time). 0 and *run 0: a hole, or a map
- * that could not be read (the caller then asks block by block, which says). */
-static uint64_t inode_map_run(ext2_fs_t *fs, ext2_inode_t *in, uint32_t logical, uint32_t *run)
+ * indirect map is asked a block at a time). 0 and *run 0: a hole, or, with *err
+ * set, a map that could not be read. */
+static uint64_t inode_map_run_err(ext2_fs_t *fs, ext2_inode_t *in, uint32_t logical, uint32_t *run, int *err)
 {
 	if (in->i_flags & EXT4_EXTENTS_FL)
-		return ext4_extent_lookup(fs, in, logical, 0, NULL, run);
-	uint64_t b = inode_map_any(fs, in, logical, 0, NULL);
+		return ext4_extent_lookup(fs, in, logical, 0, err, run);
+	uint64_t b = inode_map_any(fs, in, logical, 0, err);
 	*run = b ? 1 : 0;
 	return b;
+}
+
+/* The same for a caller that takes an unreadable map for a hole and then asks
+ * block by block, which says. */
+static uint64_t inode_map_run(ext2_fs_t *fs, ext2_inode_t *in, uint32_t logical, uint32_t *run)
+{
+	return inode_map_run_err(fs, in, logical, run, NULL);
 }
 
 /* ── VFS inode type ──────────────────────────────────────────── */
@@ -2110,6 +2195,23 @@ static int ext2_fileattr_set(vfs_inode_t *vi, const vfs_fileattr_t *fa)
 
 /* ── ext2 fops: read ─────────────────────────────────────────── */
 
+/* Pin the file's blocks from lbn on, up to n of them, as far as they lie side by
+ * side on disk and are cached. The first is read in when it is not, with up to
+ * left more after it. How many: 0 is a hole, or an error with *err set. */
+static uint32_t bget_file_run(ext2_fs_t *fs, ext2_inode_t *in, uint32_t lbn, uint64_t n, uint64_t left,
+                              bc_ent_t **run, int *err)
+{
+	uint32_t len = 0;
+	uint64_t phys = inode_map_run_err(fs, in, lbn, &len, err);
+	if (!phys || *err) return 0;
+	if (n > len) n = len;
+	uint32_t got = bc_pin_run(fs, phys, n < BC_RUN ? (uint32_t)n : BC_RUN, run);
+	if (got) return got;
+	run[0] = bget_file(fs, in, lbn, phys, left);
+	if (!run[0]) *err = -EIO;
+	return run[0] != NULL;
+}
+
 static ssize_t ext2_read(vfs_file_t *f, void *buf, size_t len)
 {
 	ext2_inode_priv_t *priv = f->inode->priv;
@@ -2125,32 +2227,33 @@ static ssize_t ext2_read(vfs_file_t *f, void *buf, size_t len)
 	size_t  rem  = len;
 	uint64_t pos = (uint64_t)f->pos;
 	uint8_t *zero = NULL;
+	bc_ent_t *run[BC_RUN];
 	int err = -5;
 
 	while (rem > 0) {
 		uint32_t log_blk  = (uint32_t)(pos / fs->block_size);
 		uint32_t blk_off  = (uint32_t)(pos % fs->block_size);
+		uint64_t want     = (blk_off + (uint64_t)rem + fs->block_size - 1) / fs->block_size;
 		int merr = 0;
-		uint64_t phys_blk = inode_map_read(fs, in, log_blk, &merr);
-		size_t copy = fs->block_size - blk_off;
-		if (copy > rem) copy = rem;
+		uint32_t n = bget_file_run(fs, in, log_blk, want, (size - pos - 1) / fs->block_size, run, &merr);
 		if (merr) { err = merr; break; }   /* the map could not be read (EIO) or is bad (EUCLEAN): not a hole's zeros */
-
-		if (!phys_blk) {   /* a hole */
-			if (!zero && !(zero = ext2_alloc_page())) break;
-			memset(zero, 0, copy);
-			if (fop_copy_to((uint8_t *)buf + done, zero, copy) != 0) { err = -14; break; }
-		} else {
-			uint64_t left = (size - pos - 1) / fs->block_size;
-			bc_ent_t *e = bget_file(fs, in, log_blk, phys_blk, left);
-			if (!e) break;
-			int r = fop_copy_to((uint8_t *)buf + done, e->buf + blk_off, copy);
-			bput(fs, e);
-			if (r != 0) { err = -14; break; }
+		if (!n && !zero) {
+			if (!(zero = ext2_alloc_page())) break;
+			memset(zero, 0, fs->block_size);
 		}
-		done += (ssize_t)copy;
-		rem  -= copy;
-		pos  += copy;
+		int bad = 0;
+		for (uint32_t i = 0; i < (n ? n : 1); i++, blk_off = 0) {
+			size_t copy = fs->block_size - blk_off;
+			if (copy > rem) copy = rem;
+			const uint8_t *src = n ? run[i]->buf + blk_off : zero;
+			if (!bad && !(bad = fop_copy_to((uint8_t *)buf + done, src, copy) != 0)) {
+				done += (ssize_t)copy;
+				rem  -= copy;
+				pos  += copy;
+			}
+			if (n) bput(fs, run[i]);
+		}
+		if (bad) { err = -14; break; }
 	}
 
 	ext2_free_page(zero);
@@ -3825,17 +3928,10 @@ static uint32_t file_pages(ext2_fs_t *fs, ext2_inode_t *in, uint64_t pos, size_t
 		uint64_t phys = inode_map_run(fs, in, (uint32_t)lbn, &run);
 		if (!phys) break;
 		if (run > end - lbn) run = (uint32_t)(end - lbn);
-		uint64_t f = spin_lock_irq(&fs->cache_lock);
-		for (; run; run--, lbn++) {
-			bc_ent_t *x = bc_find(fs, phys++);
-			if (!x || !x->valid) break;
-			x->pins++;
-			lru_unlink(fs, x);
-			lru_front(fs, x);
-			e[n++] = x;
-		}
-		spin_unlock_irq(&fs->cache_lock, f);
-		if (run) break;
+		uint32_t got = bc_pin_run(fs, phys, run, e + n);
+		n += got;
+		lbn += got;
+		if (got < run) break;
 	}
 	return n;
 }
@@ -3968,9 +4064,7 @@ static void bc_drop_clean(ext2_fs_t *fs, uint64_t blkno)
 {
 	uint64_t f = spin_lock_irq(&fs->cache_lock);
 	bc_ent_t *e = bc_find(fs, blkno);
-	page_t *pg = e ? paddr_to_page(VIRT_TO_PHYS((uint64_t)e->buf)) : NULL;
-	int go = e && !e->pins && e->valid && !e->dirty && !(pg && pg->refcount > 1);
-	if (go) bc_unhash(fs, e);
+	int go = e && !e->dirty && bc_take(fs, e);
 	spin_unlock_irq(&fs->cache_lock, f);
 	if (go) bc_release(e);
 }
@@ -4030,11 +4124,12 @@ static int ext2_page_cached(vfs_file_t *f, off_t off)
 	for (uint64_t b = first; b < last && b <= 0xFFFFFFFFu; b++) {
 		uint64_t phys = inode_map_block(fs, &priv->raw, (uint32_t)b);
 		if (!phys) continue;   /* a hole */
-		uint64_t fl = spin_lock_irq(&fs->cache_lock);
+		spinlock_t *l = bc_lock(fs, phys);
+		uint64_t fl = spin_lock_irq(l);
 		bc_ent_t *e = bc_find(fs, phys);
 		int r = e && e->valid;
 		if (r && e->dirty) dirty = 1;
-		spin_unlock_irq(&fs->cache_lock, fl);
+		spin_unlock_irq(l, fl);
 		if (!r) return 0;
 	}
 	return dirty ? 2 : 1;   /* 2: cachestat counts it dirty too */
@@ -4164,19 +4259,22 @@ static int ext2_mmap_pages(vfs_file_t *f, const off_t *offs, int n, uint64_t *ph
 		}
 		blk[i] = rphys + (lbn - rlbn);
 	}
-	uint64_t fl = spin_lock_irq(&fs->cache_lock);
-	for (int i = 0; i < n; i++) {
-		bc_ent_t *e = blk[i] ? bc_find(fs, blk[i]) : NULL;
-		if (!e || !e->valid || e->failed || e->dead) continue;
-		uint64_t pa = VIRT_TO_PHYS((uint64_t)e->buf);
-		pmm_hold((void *)pa);
-		e->data = 1;
-		lru_unlink(fs, e);
-		lru_front(fs, e);
-		phys[i] = pa;
-		got++;
+	for (int i = 0; i < n; ) {
+		if (!blk[i]) { i++; continue; }
+		spinlock_t *l = bc_lock(fs, blk[i]);
+		uint64_t fl = spin_lock_irq(l);
+		for (; i < n && blk[i] && bc_lock(fs, blk[i]) == l; i++) {
+			bc_ent_t *e = bc_find(fs, blk[i]);
+			if (!e || !e->valid || e->failed) continue;
+			uint64_t pa = VIRT_TO_PHYS((uint64_t)e->buf);
+			pmm_hold((void *)pa);
+			e->data = 1;
+			if (!e->used) e->used = 1;
+			phys[i] = pa;
+			got++;
+		}
+		spin_unlock_irq(l, fl);
 	}
-	spin_unlock_irq(&fs->cache_lock, fl);
 	return got;
 }
 
@@ -6300,6 +6398,7 @@ static void ext2_free(ext2_fs_t *fs)
 	kfree(fs->zones);
 	kfree(fs->hash);
 	kfree(fs->gd);
+	ext2_free_page((uint8_t *)fs->hlocks);
 	kfree(fs);
 }
 
@@ -6354,10 +6453,7 @@ static int ext2_mapped(ext2_fs_t *fs)
 {
 	int mapped = 0;
 	uint64_t f = spin_lock_irq(&fs->cache_lock);
-	for (bc_ent_t *e = fs->lru_head; e && !mapped; e = e->lnext) {
-		page_t *pg = paddr_to_page(VIRT_TO_PHYS((uint64_t)e->buf));
-		mapped = pg && pg->refcount > 1;
-	}
+	for (bc_ent_t *e = fs->lru_head; e && !mapped; e = e->lnext) mapped = bc_page_mapped(e);
 	spin_unlock_irq(&fs->cache_lock, f);
 	return mapped;
 }
@@ -6640,13 +6736,25 @@ static ext2_fs_t *ext2_fs_new(block_device_t *bdev, const ext2_super_t *sb, uint
 	fs->io_lock     = (mutex_t)MUTEX_INIT;
 	fs->ref_lock    = (spinlock_t)SPINLOCK_INIT;
 	fs->mounts      = 1;   /* the mount being made; a failed one drops it */
-	fs->hash = kmalloc(sizeof(*fs->hash) << EXT2_HASH_BITS);
+	fs->bc_max = buddy_free_pages() / 2;
+	/* four blocks a slot when the cache is full */
+	fs->hash_bits = BC_HASH_BITS_MIN;
+	while (fs->hash_bits < BC_HASH_BITS_MAX && (4ULL << fs->hash_bits) < fs->bc_max) fs->hash_bits++;
+	_Static_assert(BC_LOCKS * sizeof(bc_lock_t) <= PAGE_SIZE, "the locks fit a page");
+	fs->hlocks = (bc_lock_t *)ext2_alloc_page();
+	fs->hash = kmalloc(sizeof(*fs->hash) << fs->hash_bits);
 	size_t ngd = ((size_t)fs->num_groups * fs->desc_size + bs - 1) / bs * sizeof(*fs->gd);
 	fs->gd = kmalloc(ngd);
-	if (!fs->hash || !fs->gd) { kfree(fs->hash); kfree(fs->gd); kfree(fs); return NULL; }
-	memset(fs->hash, 0, sizeof(*fs->hash) << EXT2_HASH_BITS);
+	if (!fs->hash || !fs->hlocks || !fs->gd) {
+		kfree(fs->hash);
+		kfree(fs->gd);
+		ext2_free_page((uint8_t *)fs->hlocks);
+		kfree(fs);
+		return NULL;
+	}
+	memset(fs->hash, 0, sizeof(*fs->hash) << fs->hash_bits);
 	memset(fs->gd, 0, ngd);
-	fs->bc_max = buddy_free_pages() / 2;
+	for (int i = 0; i < BC_LOCKS; i++) fs->hlocks[i].l = (spinlock_t)SPINLOCK_INIT;
 
 	/* one contiguous scratch big enough for a full transfer; if the allocation
 	 * fails, reads and writes fall back to 1 block a command. */

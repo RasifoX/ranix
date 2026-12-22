@@ -150,6 +150,8 @@ int task_has_actionable_signal(void) { return 0; }
 uid_t task_fsuid(const struct process *p) { (void)p; return 0; }
 void ranix_walltime(int64_t *sec, int64_t *nsec) { host_now(sec, nsec); }
 
+uint32_t atomic_fetch_add32(volatile uint32_t *p, uint32_t v) { uint32_t o = *p; *p = o + v; return o; }
+uint32_t atomic_sub_fetch32(volatile uint32_t *p, uint32_t v) { return *p -= v; }
 uint64_t spin_lock_irq(spinlock_t *l) { (void)l; return 0; }
 int spin_trylock_irq(spinlock_t *l, uint64_t *flags) { (void)l; *flags = 0; return 1; }
 void spin_unlock_irq(spinlock_t *l, uint64_t flags) { (void)l; (void)flags; }
