@@ -64,10 +64,10 @@ typedef struct { kts_t interval, value; } kits_t;
 static struct avl_root ptimer_procs;       /* all of these under ptimer_lock, which nests inside sched_lock */
 static struct timeq    ptimer_q;
 static spinlock_t      ptimer_lock = SPINLOCK_INIT;
-static wait_queue_t    ptimer_wq = WAIT_QUEUE_INIT;
 static process_t      *ptimer_task;        /* the service */
 static uint64_t        ptimer_until;       /* it sleeps to this; 0: it is awake */
 static int             ptimer_kick;        /* something was armed since it last began to look */
+static int             ptimer_told;        /* it is to wake: asked under sched_lock as it goes to sleep, so set before task_wake */
 
 static struct by_id *by_id_find(const struct avl_root *r, int id)
 {
@@ -186,7 +186,10 @@ static int ptimer_service_start(void)
 static int ptimer_sooner(uint64_t at)
 {
 	int wake = at < ptimer_until;
-	if (wake) ptimer_until = 0;
+	if (wake) {
+		ptimer_until = 0;
+		ptimer_told = 1;
+	}
 	ptimer_kick = 1;
 	return wake;
 }
@@ -380,16 +383,16 @@ static void ptimer_thread(void)
 		now = ptimer_now();
 		f = spin_lock_irq(&ptimer_lock);
 		if (timeq_next(&ptimer_q) < until) until = timeq_next(&ptimer_q);
-		/* Armed since the look began, or due meanwhile: once more. Else sleep,
-		 * the lock let go with it, so whoever arms something sooner finds this
-		 * thread on the queue. */
+		/* Armed since the look began, or due meanwhile: once more. Else sleep, unless
+		 * whoever arms something sooner has said so by then. */
 		if (ptimer_kick || until <= now) {
 			spin_unlock_irq(&ptimer_lock, f);
 			continue;
 		}
 		ptimer_until = until;
-		if (until == ~0ULL) sleep_on_locked(&ptimer_wq, &ptimer_lock, f);
-		else                sleep_on_locked_until_ns(&ptimer_wq, &ptimer_lock, f, until);
+		ptimer_told = 0;
+		spin_unlock_irq(&ptimer_lock, f);
+		task_sleep_flag_until_ns(&ptimer_told, until == ~0ULL ? 0 : until);
 	}
 }
 
