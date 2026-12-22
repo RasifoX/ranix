@@ -25,6 +25,7 @@
 #include <kernel/kprintf.h>
 #include <kernel/kstat.h>
 #include <kernel/psi.h>
+#include <kernel/sound.h>
 #include <kernel/sysrq.h>
 #include <kernel/sync.h>
 #include <kernel/net/socket.h>
@@ -5861,6 +5862,10 @@ static vfs_inode_t *procfs_root_lookup(vfs_inode_t *dir, const char *name)
 		return procfs_ttydir_inode();
 	if (strcmp(name, "bus") == 0)
 		return &procfs_busdir;
+#if IS_ENABLED(CONFIG_SND)
+	if (strcmp(name, "asound") == 0)
+		return snd_proc_root();
+#endif
 
 	if (strcmp(name, "asess") == 0)
 		return procfs_asessroot_inode();
@@ -5904,6 +5909,9 @@ static const struct { const char *name; uint32_t ino, mode; } root_dirs[] = {
 	{ "sysvipc", 0xa500, S_IFDIR | 0555 },  { "pressure", 0xa600, S_IFDIR | 0555 },
 	{ "thread-self", 0x7ffd, S_IFLNK | 0777 }, { "tty", 0xa700, S_IFDIR | 0555 },
 	{ "bus", 0xa800, S_IFDIR | 0555 },
+#if IS_ENABLED(CONFIG_SND)
+	{ "asound", SND_PROC_INO, S_IFDIR | 0555 },
+#endif
 };
 #define ROOT_DIRS_N (sizeof(root_dirs) / sizeof(root_dirs[0]))
 
