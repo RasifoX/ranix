@@ -391,6 +391,7 @@ pid_t proc_exec_argv(const char *name, const void *elf_data, size_t elf_len, con
 		proctab[0]->next = p;
 		runqueue_add(p);
 		proctab[pid] = p;
+		vm_space_add(p->vm);
 		pidns_attach(p, &init_pid_ns, pid);
 		spin_unlock_irq(&sched_lock, f);
 	}
@@ -603,6 +604,7 @@ static pid_t fork_publish(process_t *child, process_t *parent, struct asess *ent
 	ptrace_follow_fork(parent, child);
 	if (!hold) runqueue_add(child);   /* hold: the caller still writes the child's memory */
 	proctab[pid] = child;
+	vm_space_add(child->vm);
 	pidns_attach(child, target_pidns, pid);
 	/* setns can aim a child at a pid ns the parent cannot see */
 	ret = task_pid_nr_ns(child, current_pid_ns());

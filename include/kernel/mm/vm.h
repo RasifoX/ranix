@@ -33,7 +33,7 @@
 
 #define VM_SPACE_MAGIC 0x564D5350u   /* "VMSP" — set at create, checked at lifecycle ops */
 
-typedef struct {
+typedef struct vm_space {
 	uint64_t  *root;       /* physical address of top-level page table */
 	uint32_t   refcount;   /* number of processes/threads sharing this space */
 	uint32_t   asid;       /* aarch64 TLB tag (1..255; 0 = flush-on-switch); unused on x86 */
@@ -66,6 +66,8 @@ typedef struct {
 	                        * OOM score. mem_charged counts what this space paid for; a page
 	                        * shared at fork is paid by one, freed by another */
 	uint64_t   swap_scan;  /* reclaim's clock hand: the next VA it looks at (kernel/mm/reclaim.c) */
+	uint64_t   swap_drain; /* and swap drain's (kernel/mm/swap.c) */
+	struct vm_space *all_next, *all_prev;   /* the list of every space (kernel/mm/spaces.c) */
 	uint32_t   locked_all; /* mlockall: no page of the space is swapped, heap and stack too */
 	uint32_t   membarrier_reg; /* MEMBARRIER_CMD_REGISTER_* bits this space asked for (Linux
 	                            * mm->membarrier_state): kept by fork, gone at exec */
@@ -85,6 +87,7 @@ typedef struct {
 	/* PR_SET_DUMPABLE of every task in the space (Linux mm->flags), XOR 1 so a
 	 * new space is dumpable (1); kept by fork, set by exec and id changes */
 	uint8_t    dumpable_x;
+	uint8_t    all_on;     /* on the list of every space */
 } vm_space_t;
 
 /* a user page or swap slot leaves vs's tables (kernel/mm/swap.c): anon_page_put or
@@ -100,6 +103,13 @@ vm_space_t *vm_create(void);
 vm_space_t *vm_copy(vm_space_t *vs);
 vm_space_t *vm_get(vm_space_t *vs);   /* increment refcount */
 void        vm_destroy(vm_space_t *vs); /* decrement refcount; free when 0 */
+/* every address space (kernel/mm/spaces.c): the walk over memory */
+enum { VM_HAND_RECLAIM, VM_HAND_DRAIN, VM_HANDS };
+void        vm_space_add(vm_space_t *vs);     /* complete, and a process lives in it */
+void        vm_space_del(vm_space_t *vs);     /* its last reference is gone */
+vm_space_t *vm_space_next(vm_space_t *prev);  /* the one after prev (NULL: the first) with a reference; prev's is given back */
+vm_space_t *vm_space_turn(int hand);          /* the one a hand is at, with a reference; the hand moves on */
+int         vm_space_count(void);
 int         vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags);
 int         vm_map_huge(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags);
 int         vm_map_huge_1g(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags);

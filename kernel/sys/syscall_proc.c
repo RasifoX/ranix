@@ -2822,10 +2822,14 @@ static void exec_switch_vm(process_t *p, vm_space_t *new_vm, const elf_info_t *e
 	 * new space before the task runs in it. */
 	int d = (secure_exec || p->euid != p->uid || p->egid != p->gid) ? suid_dumpable : 1;
 	new_vm->dumpable_x = (uint8_t)(d ^ 1);
-	p->vm        = new_vm;
-	p->vm->brk   = ei->load_end;
-	p->vm->start_brk = ei->load_end;
-	p->vm->mmap_next = en->mmap_base;
+	new_vm->brk       = ei->load_end;
+	new_vm->start_brk = ei->load_end;
+	new_vm->mmap_next = en->mmap_base;
+	/* under sched_lock, as proc_get_vm reads p->vm */
+	uint64_t f = spin_lock_irq(&sched_lock);
+	p->vm = new_vm;
+	vm_space_add(new_vm);
+	spin_unlock_irq(&sched_lock, f);
 	/* a setuid or setgid image keeps no parent-death signal, and its children
 	 * see a new exec generation: their clone-chosen exit signal turns back
 	 * into SIGCHLD (Linux begin_new_exec, do_notify_parent) */

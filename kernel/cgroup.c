@@ -1270,40 +1270,23 @@ static int cg_putlong(char *b, long v)
 }
 
 /* What memory.current holds, split as memory.stat says it (Linux cgroup v2):
- * the spaces of the subtree's tasks paid for their pages (anon) and page
+ * the spaces charged to the subtree paid for their pages (anon) and page
  * tables (pagetables, the kernel's part); the rest is file data, which Ranix
  * charges only for in-memory files (tmpfs, ramfs, memfd, SysV shm: Linux's
- * shmem, inside file). Read past the locks the walk takes, as
- * vm_file_vma_count: the pids first, each space pinned while it is read (a held
- * task still lets go of its space when it exits). */
+ * shmem, inside file). */
 static void cg_mem_split(cgroup_t *cg, long *anon, long *pt, long *file)
 {
 	*anon = *pt = 0;
-	int n = task_count(), m = 0;
-	pid_t *pids = n > 0 ? kmalloc((size_t)n * sizeof *pids) : NULL;
-	if (pids) {
-		uint64_t f = spin_lock_irq(&sched_lock);
-		for (int i = 0; i < n; i++) {
-			process_t *q = task_peek_locked(i);
-			if (q && q->magic == PROC_MAGIC && q->state != PROC_DEAD && q->vm && q->pid == q->tgid) pids[m++] = (pid_t)q->pid;
-		}
-		spin_unlock_irq(&sched_lock, f);
-	}
 	uint64_t f = spin_lock_irq(&cg_lock);
 	long cur = cg->mem_cur;
 	spin_unlock_irq(&cg_lock, f);
-	for (int i = 0; i < m; i++) {
-		vm_space_t *vs = proc_get_vm(pids[i]);
-		if (vs) {
-			f = spin_lock_irq(&cg_lock);
-			int in = 0;
-			for (cgroup_t *c = vs->mem_cg; c && !in; c = c->parent) in = c == cg;
-			if (in) { *pt += vs->pt_charged; *anon += vs->mem_charged - vs->pt_charged; }
-			spin_unlock_irq(&cg_lock, f);
-			vm_destroy(vs);
-		}
+	for (vm_space_t *vs = vm_space_next(NULL); vs; vs = vm_space_next(vs)) {
+		f = spin_lock_irq(&cg_lock);
+		int in = 0;
+		for (cgroup_t *c = vs->mem_cg; c && !in; c = c->parent) in = c == cg;
+		if (in) { *pt += vs->pt_charged; *anon += vs->mem_charged - vs->pt_charged; }
+		spin_unlock_irq(&cg_lock, f);
 	}
-	kfree(pids);
 	if (*anon < 0) *anon = 0;
 	*file = cur - *anon - *pt;
 	if (*file < 0) *file = 0;

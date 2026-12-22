@@ -269,13 +269,9 @@ static int unuse_space(vm_space_t *vs, unsigned idx)
 static long area_drain(swap_area_t *a, unsigned idx)
 {
 	for (int pass = 0; pass < 4; pass++) {
-		int n = task_count();
-		for (int i = 0; i < n; i++) {
-			vm_space_t *vs = proc_get_vm(i);
-			if (!vs) continue;
+		for (vm_space_t *vs = vm_space_next(NULL); vs; vs = vm_space_next(vs)) {
 			int r = unuse_space(vs, idx);
-			vm_destroy(vs);
-			if (r) return r;
+			if (r) { vm_destroy(vs); return r; }   /* the walk's reference */
 		}
 		if (a->inuse == 1 + a->bad) return 0;   /* the header and bad pages only */
 	}

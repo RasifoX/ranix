@@ -989,65 +989,41 @@ void vm_unmap_file_beyond(vfs_inode_t *in, uint64_t len)
 	 * walked every address space, IRQs off a space at a time: 150 us an open,
 	 * LTP writev03 ran each filesystem to its time limit) */
 	if (!__atomic_load_n(&in->vma_maps, __ATOMIC_ACQUIRE)) return;
-	int n = task_count();
-	pid_t *pids = n > 0 ? kmalloc((size_t)n * sizeof *pids) : NULL;
-	if (!pids) return;
-	int m = 0;
-	uint64_t f = spin_lock_irq(&sched_lock);
-	for (int i = 0; i < n; i++) {   /* one per address space: the thread group leaders */
-		process_t *q = task_peek_locked(i);
-		if (q && q->magic == PROC_MAGIC && q->state != PROC_DEAD && q->vm && q->pid == q->tgid) pids[m++] = (pid_t)q->pid;
-	}
-	spin_unlock_irq(&sched_lock, f);
-	for (int i = 0; i < m; i++) {
-		vm_space_t *vs = proc_get_vm(pids[i]);   /* pinned: its task may exit meanwhile */
-		uint64_t lo[8], hi[8];
-		int k = 0;
-		if (vs) {
+	for (vm_space_t *vs = vm_space_next(NULL); vs; vs = vm_space_next(vs)) {
+		uint64_t lo[8], hi[8], from = 0;
+		int k;
+		do {   /* eight mappings at a time, as many times as it takes */
+			k = 0;
 			uint64_t lf = spin_lock_irq(&vs->fault_lock);
 			for (vma_t *v = vs->vmas; v && k < 8; v = v->next) {
-				if (!v->file || v->file->inode != in || v->pgoff + v->size <= cut) continue;
+				if (v->vaddr < from || !v->file || v->file->inode != in || v->pgoff + v->size <= cut) continue;
 				lo[k] = v->vaddr + (cut > v->pgoff ? cut - v->pgoff : 0);
 				hi[k++] = v->vaddr + v->size;
 			}
 			spin_unlock_irq(&vs->fault_lock, lf);
 			for (int j = 0; j < k; j++) vm_unmap_range(vs, lo[j], hi[j]);
-			vm_destroy(vs);
-		}
+			if (k) from = hi[k - 1];
+		} while (k == 8);
 	}
-	kfree(pids);
 }
 
-/* The mappings of inode in across every address space (one per process, its
- * threads share it): only the shared writable ones if writable, and counting
- * stops at stop_at when that is not 0. Takes the scheduler and each space's
- * fault lock in turn: call it holding no lock. A SysV segment's attach count
- * (shm_nattch) is this, as Linux counts a VMA per attachment. */
+/* The mappings of inode in across every address space: only the shared
+ * writable ones if writable, and counting stops at stop_at when that is not 0.
+ * Takes each space's fault lock in turn: call it holding no lock. A SysV
+ * segment's attach count (shm_nattch) is this, as Linux counts a VMA per
+ * attachment. */
 int vm_file_vma_count(vfs_inode_t *in, int writable, int stop_at)
 {
 	if (!__atomic_load_n(&in->vma_maps, __ATOMIC_ACQUIRE)) return 0;
-	int n = task_count(), found = 0;
-	pid_t *pids = n > 0 ? kmalloc((size_t)n * sizeof *pids) : NULL;
-	if (!pids) return 0;
-	int m = 0;
-	uint64_t f = spin_lock_irq(&sched_lock);
-	for (int i = 0; i < n; i++) {
-		process_t *q = task_peek_locked(i);
-		if (q && q->magic == PROC_MAGIC && q->state != PROC_DEAD && q->vm && q->pid == q->tgid) pids[m++] = (pid_t)q->pid;
+	int found = 0;
+	for (vm_space_t *vs = vm_space_next(NULL); vs; vs = vm_space_next(vs)) {
+		uint64_t lf = spin_lock_irq(&vs->fault_lock);
+		for (vma_t *v = vs->vmas; v && (!stop_at || found < stop_at); v = v->next)
+			found += v->file && v->file->inode == in &&
+			         (!writable || ((v->flags & VMA_SHARED) && (v->flags & VMA_WRITE)));
+		spin_unlock_irq(&vs->fault_lock, lf);
+		if (stop_at && found >= stop_at) { vm_destroy(vs); break; }   /* the walk's reference */
 	}
-	spin_unlock_irq(&sched_lock, f);
-	for (int i = 0; i < m && (!stop_at || found < stop_at); i++) {
-		vm_space_t *vs = proc_get_vm(pids[i]);
-		if (vs) {
-			uint64_t lf = spin_lock_irq(&vs->fault_lock);
-			for (vma_t *v = vs->vmas; v && (!stop_at || found < stop_at); v = v->next)
-				found += v->file && v->file->inode == in &&
-				         (!writable || ((v->flags & VMA_SHARED) && (v->flags & VMA_WRITE)));
-			spin_unlock_irq(&vs->fault_lock, lf);
-			vm_destroy(vs);
-		}
-	}
-	kfree(pids);
 	return found;
 }
 

@@ -446,6 +446,7 @@ int vma_add_file_space(vm_space_t *vs, uint64_t va, uint64_t len, uint32_t flags
 void vma_free_space(vm_space_t *vs)
 {
 	if (!vs) return;
+	vm_space_del(vs);   /* first: no walk over the spaces finds it half gone */
 	filecopy_drop(vs, 0, (uint64_t)-1);   /* shared file copies go back first */
 	vma_t *v = vs->vmas;
 	while (v) {

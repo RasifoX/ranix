@@ -42,7 +42,6 @@ int vm_leak_scan = 60;    /* seconds between leak scans; 0 off */
 #define SCAN_BUDGET 2048  /* page-table entries looked at per fault_lock hold */
 
 static mutex_t      reclaim_lock = MUTEX_INIT;   /* one reclaimer walks at a time */
-static unsigned     clock_proc;                  /* the process slot the hand is at */
 static spinlock_t   kswapd_lock = SPINLOCK_INIT;
 static wait_queue_t kswapd_wq = WAIT_QUEUE_INIT;
 static int          kswapd_running;
@@ -219,12 +218,11 @@ static long reclaim_anon(long want)
 	long got = 0;
 	mutex_lock(&reclaim_lock);
 	got += swap_writeback_pending();   /* cache pages whose last mapper let go */
-	int n = task_count(), full = 0;
+	int full = 0;
 	for (int low = 1; low >= 0 && got < want && !full; low--) {
-		for (int i = 0; i < n && got < want; i++) {
-			int slot = (int)(clock_proc++ % (unsigned)(n ? n : 1));
-			vm_space_t *vs = proc_get_vm(slot);
-			if (!vs) continue;
+		for (int n = vm_space_count(); n > 0 && got < want; n--) {
+			vm_space_t *vs = vm_space_turn(VM_HAND_RECLAIM);
+			if (!vs) break;
 			if (!cgroup_vm_protected(vs, low)) {
 				long g = reclaim_space(vs, want - got, &full);
 				/* memory.events' low: taken in spite of memory.low */
@@ -248,18 +246,14 @@ long swap_reclaim_cg(void *cg, long want)
 	if (!swap_active()) return 0;
 	mutex_lock(&reclaim_lock);
 	swap_writeback_pending();
-	int n = task_count();
-	for (int i = 0; i < n && got < want; i++) {
-		vm_space_t *vs = proc_get_vm(i);
-		if (!vs) continue;
+	for (vm_space_t *vs = vm_space_next(NULL); vs; vs = vm_space_next(vs)) {
+		int full = 0;
 		if (cgroup_vm_within(vs, cg)) {
 			long before = vs->swap_charged;
-			int full = 0;
 			reclaim_space(vs, want - got, &full);
 			got += (vs->swap_charged - before) / PAGE_SIZE;
-			if (full) { vm_destroy(vs); break; }
 		}
-		vm_destroy(vs);                  /* the pin */
+		if (full || got >= want) { vm_destroy(vs); break; }   /* the walk's reference */
 	}
 	mutex_unlock(&reclaim_lock);
 	return got;
