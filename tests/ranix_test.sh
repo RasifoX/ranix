@@ -1479,6 +1479,7 @@ UV=$(timeout 120 /bin/test_uvpipe 2>/dev/null); echo "$UV" | grep -vE "^(ok |OK$
 check "c-uvpipe"      "OK" "$(echo "$UV" | last)"
 check "uvpipe-tail"   "node-shape-done" "$(timeout 30 /bin/test_uvpipe node 2000 2>&1 | last)"
 check "c-netlink"     "OK" "$(timeout 30 /bin/test_netlink 2>/dev/null | last)"
+check "c-nlpktinfo"   "OK" "$(timeout 30 /bin/test_nlpktinfo 2>&1 | last)"
 # /proc/net/{tcp,udp,route} addresses read back in the CPU's own order (big-endian modem too)
 check "c-procnetaddr"     "OK"                 "$(timeout 30 /bin/test_procnetaddr 2>&1 | last)"
 # libpcap's capture: a TPACKET_V2 ring on lo, both directions, statistics, a mapping past close

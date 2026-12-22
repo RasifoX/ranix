@@ -1237,9 +1237,11 @@ long netlink_uevent_send(socket_t *s, const void *buf, uint32_t len,
 }
 
 /* SOL_NETLINK: NETLINK_ADD_MEMBERSHIP (1) and NETLINK_DROP_MEMBERSHIP (2) of
- * groups 1..32; the other options are accepted with no effect (1). */
+ * groups 1..32, and NETLINK_PKTINFO (3); the other options are accepted with
+ * no effect (1). */
 long netlink_setsockopt(socket_t *s, int opt, int val)
 {
+    if (opt == NETLINK_PKTINFO) { s->nl_pktinfo = val != 0; return 0; }
     if (opt != 1 && opt != 2) return 1;
     if (val <= 0 || val > NL_GROUPS) return -EINVAL;
     int r = netlink_bind(s, 0, s->nl_groups);   /* joining binds, as Linux */

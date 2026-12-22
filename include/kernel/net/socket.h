@@ -20,6 +20,8 @@ typedef struct process process_t;
 #define AF_NETLINK  16
 #define AF_PACKET   17
 #define NETLINK_ROUTE 0
+#define SOL_NETLINK     270
+#define NETLINK_PKTINFO 3
 #define NETLINK_KOBJECT_UEVENT 15
 #define SOCK_STREAM 1
 #define SOCK_DGRAM  2
@@ -277,6 +279,7 @@ typedef struct socket {
     /* AF_NETLINK */
     uint32_t  nl_pid;           /* bound port id, 0 until bind() or first send */
     uint32_t  nl_groups;        /* joined multicast groups 1..32, as a bit mask */
+    uint8_t   nl_pktinfo;       /* NETLINK_PKTINFO: recvmsg names the group a message went to */
 
     struct net_namespace *net_ns;   /* network namespace this socket lives in */
 
@@ -403,7 +406,7 @@ long netlink_uevent_send(socket_t *s, const void *buf, uint32_t len,
                          uint32_t dst_pid, uint32_t dst_groups);
 void netlink_kernel_multicast(int proto, uint32_t group, const void *data, uint32_t len);
 void netlink_link_notify(netdev_t *d);   /* RTM_NEWLINK to RTNLGRP_LINK */
-/* SOL_NETLINK options: group membership; 1 when opt is not handled here */
+/* SOL_NETLINK options; 1 when opt is not handled here */
 long netlink_setsockopt(socket_t *s, int opt, int val);
 
 /* AF_UNIX send */

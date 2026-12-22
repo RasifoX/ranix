@@ -2913,46 +2913,6 @@ static long sendmsg_kmsg(int fd, k_msghdr m, int flags)
     return total;
 }
 
-/* an empty iovec is how MSG_PEEK|MSG_TRUNC callers size the next datagram */
-static long recvmsg_netlink(socket_t *s, int fd, int flags, void *umsg, k_msghdr m, k_iovec *iov)
-{
-    int mflags = 0;
-    nl_from_t from = { 0 };
-    long r = netlink_recv(s, iov, m.msg_iovlen, flags, sock_nonblocking(fd, flags), &mflags, &from, BUF_USER);
-    if (r < 0) return r;
-    if (m.msg_name) {
-        sockaddr_nl_t a = nl_from_name(&from);
-        uint32_t have = m.msg_namelen < sizeof(a) ? m.msg_namelen : sizeof(a);
-        uint32_t full = sizeof(a);
-        copy_to_user(m.msg_name, &a, have);
-        copy_to_user((char *)umsg + MSG_NAMELEN_OFF, &full, sizeof(full)); /* msg_namelen */
-    }
-    /* SCM_CREDENTIALS with SO_PASSCRED, as Linux's netlink always gives them:
-     * the kernel's are all 0; udev drops a datagram that comes without them.
-     * The ids as the receiver's user namespace numbers them, as Linux's
-     * scm_recv: root outside reads as the overflow id in a namespace that
-     * does not map it. */
-    size_t cused = 0;
-    if (s->so_passcred && m.msg_control) {
-        uint8_t cc[CMSG_ALIGN_(sizeof(k_cmsghdr) + 12)];
-        k_cmsghdr h = { sizeof(k_cmsghdr) + 12, SOL_SOCKET_, 2 /* SCM_CREDENTIALS */ };
-        user_namespace_t *uns = current_user_ns();
-        uint32_t cred[3] = { from.pid ? (uint32_t)pid_to_user(from.pid) : 0,
-                             from_kuid(uns, from.uid), from_kgid(uns, from.gid) };
-        memset(cc, 0, sizeof(cc));
-        memcpy(cc, &h, sizeof(h));
-        memcpy(cc + sizeof(h), cred, sizeof(cred));
-        if (m.msg_controllen >= sizeof(cc)) {
-            if (copy_to_user(m.msg_control, cc, sizeof(cc)) == 0) cused = sizeof(cc);
-        } else {
-            mflags |= 0x08;   /* MSG_CTRUNC */
-        }
-    }
-    copy_to_user((char *)umsg + MSG_CONTROLLEN_OFF, &cused, sizeof(cused));
-    copy_to_user((char *)umsg + MSG_FLAGS_OFF, &mflags, sizeof(mflags));
-    return r;
-}
-
 /* recvmsg's control buffer, filled as Linux's put_cmsg fills it: a message
  * that does not fit is cut to the room left (its cmsg_len says so) and sets
  * MSG_CTRUNC; with no buffer, or less room than a header, nothing is written
@@ -3101,6 +3061,38 @@ static void recvmsg_unix_cmsg(socket_t *s, void *umsg, k_msghdr m,
     }
     if (truncated) o.trunc = 1;
     cmsg_out_done(&o, umsg, msg_trunc ? MSG_TRUNC_ : 0);
+}
+
+/* recvmsg on a netlink socket: the group the message went to with
+ * NETLINK_PKTINFO, and with SO_PASSCRED who sent it. The kernel's credentials
+ * are all 0; udev drops a datagram that comes without them. The ids are what
+ * the receiver's user namespace calls them, as Linux's scm_recv: root outside
+ * reads as the overflow id in one that does not map it. An empty iovec is how
+ * MSG_PEEK|MSG_TRUNC callers size the next datagram. */
+static long recvmsg_netlink(socket_t *s, int fd, int flags, void *umsg, k_msghdr m, k_iovec *iov)
+{
+    int mflags = 0;
+    nl_from_t from = { 0 };
+    long r = netlink_recv(s, iov, m.msg_iovlen, flags, sock_nonblocking(fd, flags), &mflags, &from, BUF_USER);
+    if (r < 0) return r;
+    if (m.msg_name) {
+        sockaddr_nl_t a = nl_from_name(&from);
+        uint32_t have = m.msg_namelen < sizeof(a) ? m.msg_namelen : sizeof(a);
+        uint32_t full = sizeof(a);
+        copy_to_user(m.msg_name, &a, have);
+        copy_to_user((char *)umsg + MSG_NAMELEN_OFF, &full, sizeof(full)); /* msg_namelen */
+    }
+    cmsg_out_t o;
+    cmsg_out_init(&o, &m);
+    if (s->nl_pktinfo) cmsg_put_lv(&o, SOL_NETLINK, NETLINK_PKTINFO, &from.group, sizeof(from.group));
+    if (s->so_passcred) {
+        user_namespace_t *uns = current_user_ns();
+        uint32_t cred[3] = { from.pid ? (uint32_t)pid_to_user(from.pid) : 0,   /* struct ucred */
+                             from_kuid(uns, from.uid), from_kgid(uns, from.gid) };
+        cmsg_put(&o, 2 /* SCM_CREDENTIALS */, cred, sizeof(cred));
+    }
+    cmsg_out_done(&o, umsg, mflags);
+    return r;
 }
 
 /* AF_UNIX: dequeue ourselves so we can coalesce stream data AND pick up any
@@ -3636,7 +3628,7 @@ static long sockopt_ipv6(socket_t *s, int lv, int opt, const void *val, uint32_t
 static long sockopt_family(socket_t *s, int lv, int opt, const void *val, uint32_t len)
 {
 	/* SOL_NETLINK: multicast group membership (kernel/net/netlink.c) */
-	if (s->domain == AF_NETLINK && lv == 270 /* SOL_NETLINK */) return sockopt_netlink(s, opt, val, len);
+	if (s->domain == AF_NETLINK && lv == SOL_NETLINK) return sockopt_netlink(s, opt, val, len);
 	/* SOL_PACKET: versions, the TPACKET_V2 ring, memberships (kernel/net/packet.c) */
 	if (s->domain == AF_PACKET && lv == 263 /* SOL_PACKET */) return packet_setsockopt(s, opt, val, len);
 	if (s->domain == AF_INET6 && (lv == 41 || lv == 58)) return sockopt_ipv6(s, lv, opt, val, len);
@@ -3906,7 +3898,7 @@ static long sys_getsockopt(int fd, int lv, int opt, void *val, uint32_t *len)
 	/* SO_GET_FILTER with a length of 0 asks only for the count: no buffer then */
 	if (s->domain == AF_PACKET && lv == SO_SOL_SOCKET && opt == 26)
 		return sock_filter_getopt(s, val, len, ulen);
-	if (s->domain == AF_NETLINK && lv == 270 /* SOL_NETLINK */ && opt == 9)
+	if (s->domain == AF_NETLINK && lv == SOL_NETLINK && opt == 9)
 		return netlink_list_memberships(s, val, len, ulen);
 	if (lv == SO_SOL_SOCKET && opt == SO_PEERGROUPS)   /* a short buffer, even NULL, learns the size */
 		return (int32_t)ulen < 0 ? -EINVAL : sock_peergroups_get(s, val, len, ulen);
@@ -4000,6 +3992,8 @@ static long sys_getsockopt(int fd, int lv, int opt, void *val, uint32_t *len)
 		out = s->v6only;
 	} else if (lv == 41 && s->domain == AF_INET6 && ipv6_int_getopt(s, opt, &out) == 0) {
 		/* out set */
+	} else if (lv == SOL_NETLINK && opt == NETLINK_PKTINFO && s->domain == AF_NETLINK) {
+		out = s->nl_pktinfo;
 	} else {
 		return -ENOPROTOOPT;
 	}
