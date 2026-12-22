@@ -3151,7 +3151,23 @@ static int procfs_pidlink_readlink(vfs_inode_t *in, char *buf, size_t sz)
 	return 0;
 }
 
-static vfs_iops_t procfs_pidlink_iops = { .readlink = procfs_pidlink_readlink };
+/* exe leads to the image's open file itself (Linux proc_exe_link). cwd and root
+ * go by their text. */
+static vfs_file_t *procfs_pidlink_file(vfs_inode_t *in)
+{
+	procfs_pidlink_priv_t *pr = in->priv;
+	if (!pr || pr->kind != PIDLINK_EXE || !procfs_fds_visible(pr->pid)) return NULL;
+	vm_space_t *vm = proc_get_vm((pid_t)(pr->pid ? pr->pid : (int)task_current()->pid));
+	if (!vm) return NULL;
+	vfs_file_t *f = vm->exe_file;   /* as long as vm is: only exec sets it, before vm is anyone's */
+	if (f) atomic_fetch_add32((volatile uint32_t *)&f->refcount, 1);
+	vm_destroy(vm);
+	return f;
+}
+
+static vfs_iops_t procfs_pidlink_iops = {
+	.readlink = procfs_pidlink_readlink, .link_file = procfs_pidlink_file,
+};
 
 static vfs_inode_t *procfs_pidlink_inode(int pid, int kind)
 {

@@ -638,6 +638,8 @@ static void fork_vm_carry(vm_space_t *child, const vm_space_t *parent)
 	child->vdso = parent->vdso;
 	child->membarrier_reg = parent->membarrier_reg;
 	child->dumpable_x = parent->dumpable_x;
+	child->exe_file = parent->exe_file;
+	if (child->exe_file) atomic_fetch_add32((volatile uint32_t *)&child->exe_file->refcount, 1);
 }
 
 /* The clone flags a caller may not use: 0, or the error. Checked in do_fork,

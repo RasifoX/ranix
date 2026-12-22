@@ -772,7 +772,6 @@ int        vfs_may_write(vfs_inode_t *in);   /* 0, or -13: DAC for the current t
 int        vfs_may_open(vfs_inode_t *in, int acc);
 int        vfs_open_exec(const char *path);   /* execve's read-only open of the image, needing execute permission */   /* 0, or -13: may the current task open in with O_ACCMODE acc */
 void       vfs_remove_privs(vfs_inode_t *in);   /* a write by one without CAP_FSETID: S_ISUID/S_ISGID go, as Linux file_remove_privs */
-int        vfs_open_iflags_refused(const vfs_inode_t *in, int flags);   /* 0, or -EPERM: Linux may_open on immutable / append-only */
 int        vfs_may_enter(vfs_inode_t *dir);  /* 0, or -13: search permission on dir */
 int        vfs_may_search(vfs_inode_t *dir); /* 1, or 0 and the syscall reports EACCES */
 void       vfs_walk_refuse(int err);         /* a lookup/readlink refusing a name it has: the syscall says err, not ENOENT */

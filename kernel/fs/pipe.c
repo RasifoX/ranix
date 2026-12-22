@@ -13,6 +13,7 @@
 #include <kernel/hal.h>
 #include <kernel/cgroup.h>
 #include <kernel/errno.h>
+#include <kernel/fscred.h>
 #include <kernel/capabilities.h>
 
 
@@ -676,7 +677,9 @@ int vfs_pipe(int pipefd[2])
     memset(inode, 0, sizeof(*inode));
     static volatile uint32_t pipe_ino;   /* pipefs: each pipe its own, as fstat and /proc/<pid>/fd show */
     inode->ino    = 0x60000000ULL + atomic_fetch_add32(&pipe_ino, 1);
-    inode->mode   = S_IFIFO | 0666;
+    inode->mode   = S_IFIFO | 0600;   /* its maker's, as Linux: who else opens fd/N of it needs the right */
+    inode->uid    = task_fsuid(task_current());
+    inode->gid    = task_fsgid(task_current());
     inode->fops   = &pipe_fops;
     inode->priv   = pipe;
     inode->refcount = 2;

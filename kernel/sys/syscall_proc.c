@@ -3010,6 +3010,7 @@ static long exec_image(process_t *p, char *kpath, const char *execfn, char * con
 
 	elf_info_t ei = {0};
 	int load_rc = elf_load_fd(new_vm, fd, (size_t)st.size, 0, &ei);
+	new_vm->exe_file = fget_raw(p->fds, fd);
 	vfs_close(fd);
 	if (load_rc != 0) {
 		vm_destroy(new_vm);

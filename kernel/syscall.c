@@ -461,6 +461,8 @@ void vma_free_space(vm_space_t *vs)
 	vs->map_count = 0;
 	vs->mapped = 0;
 	vma_reap(vs);
+	fput(vs->exe_file);
+	vs->exe_file = NULL;
 }
 
 /* exit/getpid → sys/syscall_proc.c; reboot/syslog/utimensat → sys/syscall_misc.c */

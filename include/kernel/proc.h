@@ -437,6 +437,11 @@ typedef struct process {
 	 * handed out: freed at syscall exit unless an open took it (vfs.c) */
 	struct vfs_inode *vol_pending[32];
 	uint8_t         nvol;
+	/* the open file the walk behind resolved ended on, by a /proc link to it
+	 * (NULL: by name), and every such file of this syscall, held to its end */
+	struct vfs_file *resolved_file;
+	struct vfs_file *walk_files[4];
+	uint8_t         nwalk_files;
 	int             exiting;       /* in task_exit: a pending SIGKILL has done its job */
 	struct net_namespace  *net_ns;
 

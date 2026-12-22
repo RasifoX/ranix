@@ -1255,8 +1255,6 @@ static long readv_pieces(int fd, const iovec_t *iov, int cnt)
 
 static long sys_readv(int fd, const iovec_t *iov, int cnt) { return task_io_called(readv_pieces(fd, iov, cnt), 0); }
 
-static long proc_fd_reopen(const char *kp, int flags, int pipes_only);
-
 static long open_resolved(char *kpath, int slash, int flags, mode_t mode);
 
 /* open(2) and openat(2) share open_resolved; each keeps its own one path
@@ -1270,125 +1268,6 @@ static long sys_open(const char *path, int flags, mode_t mode)
 	int r = resolve_path_slash(kpath, AT_FDCWD, path, &slash);
 	if (r) return r;
 	return open_resolved(kpath, slash, flags, mode);
-}
-
-/* May open(/proc/self/fd/N, flags) make a new open of of's file? The reopen
- * path is reached exactly where the walk could not check again (an unlinked
- * file, a path from another root, another process's /proc entry), so this is
- * that check, as Linux's may_open makes it on the file the magic link names:
- * the caller's own permission on the inode for the access it asks (O_TRUNC
- * asks for write), and what the open file's mount and inode say for any write
- * (EROFS, ETXTBSY), exactly what a walk to the file would check at its end.
- * The original open's mode does not count, nor its O_APPEND (that belongs to
- * the open file description; Linux keeps appending only for an append-only
- * inode, which Ranix has not): a read-only descriptor reopens read-write when
- * the caller may write the file itself, and never when it may not, so a
- * descriptor of root's file handed to a user gives the user nothing it could
- * not have opened by name. Directory search on the way is not checked: holding
- * the descriptor is the proof (Linux the same). /proc/<pid>/mem and the other
- * ptrace-gated files check the caller again at every read and write.
- * 0 or the errno. (Ranix has no O_PATH; if it gets one, an O_PATH original
- * allows nothing here, while flags & 3 would read it as RDONLY.) */
-static int reopen_check(vfs_file_t *of, int flags)
-{
-	int want = flags & 3;
-	int writes = want != O_RDONLY || (flags & O_TRUNC);
-	if (flags & O_DIRECTORY) return -ENOTDIR;                 /* only regular files come here */
-	if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) return -EEXIST;
-	if (writes && (of->mnt_flags & MS_RDONLY) && vfs_ro_applies(of->inode->mode)) return -EROFS;
-	if (writes && vfs_inode_write_busy(of->inode)) return -ETXTBSY;   /* swap's blocks, a running image */
-	int r = vfs_may_open(of->inode, (flags & O_TRUNC) && want == O_RDONLY ? O_RDWR : want);
-	if (!r) r = vfs_open_iflags_refused(of->inode, flags);
-	if (!r) {   /* Landlock: the rights the open asks, on the file's own path */
-		uint64_t ll = (want != O_WRONLY ? LANDLOCK_ACCESS_FS_READ_FILE : 0) |
-		              (want != O_RDONLY ? LANDLOCK_ACCESS_FS_WRITE_FILE : 0) |
-		              ((flags & O_TRUNC) ? LANDLOCK_ACCESS_FS_TRUNCATE : 0);
-		r = vfs_ll_check_file(of, ll);
-	}
-	return r;
-}
-
-/* /proc/self/fd/N opens the file itself, not a path to it: a memfd has none, an
- * unlinked file has none left. O_CREAT without O_EXCL comes here too (the VFS
- * makes nothing for a procfs fd link) and opens the file, as on Linux. */
-static long proc_fd_reopen(const char *kp, int flags, int pipes_only)
-{
-	const char *p = kp;
-	process_t *cur = task_current();
-	/* devfs's links to /proc/self/fd/0..2 (a pipe on the fd has no path to follow) */
-	if (!strcmp(p, "/dev/stdin")) p = "0";
-	else if (!strcmp(p, "/dev/stdout")) p = "1";
-	else if (!strcmp(p, "/dev/stderr")) p = "2";
-	else if (strncmp(p, "/dev/fd/", 8) == 0) {   /* the standard link to /proc/self/fd */
-		p += 8;
-	} else if (strncmp(p, "/proc/", 6) != 0) {
-		return -ENOENT;
-	} else if (strncmp(p + 6, "self/fd/", 8) == 0) {
-		p += 14;
-	} else {
-		p += 6;
-		long pid = 0;
-		while (*p >= '0' && *p <= '9') pid = pid * 10 + (*p++ - '0');
-		if (pid != task_vpid(cur) && pid != (long)cur->tgid) return -ENOENT;
-		if (strncmp(p, "/fd/", 4) != 0) return -ENOENT;
-		p += 4;
-	}
-	int n = 0;
-	if (*p < '0' || *p > '9') return -ENOENT;
-	while (*p >= '0' && *p <= '9') n = n * 10 + (*p++ - '0');
-	if (*p) return -ENOENT;
-	/* pinned: a sibling thread's close must not free it (and its inode) under us */
-	vfs_file_t *of = fget_raw(cur->fds, n);
-	if (!of) return -ENOENT;
-	/* a file, or a pipe or FIFO: a new open of the same, as Linux */
-	if (!of->inode || !(S_ISREG(of->inode->mode) || S_ISFIFO(of->inode->mode))) { fput(of); return -ENOENT; }
-	/* after ENXIO only a pipe or a memfd: that is the open naming no file of
-	 * this tree (a chroot's copy behind fd/N), and it stays refused. A memfd
-	 * has no name in any tree either, and Linux reopens it this way (LTP
-	 * memfd_create01: open(/proc/self/fd/N) was ENXIO) */
-	if (pipes_only && !S_ISFIFO(of->inode->mode) && !of->inode->memfd) { fput(of); return -ENXIO; }
-	int anon = vfs_is_anon_pipe(of->inode);   /* frees its own inode: no open count on it */
-	int deny = reopen_check(of, flags);
-	if (deny) { fput(of); return deny; }
-	if (flags & O_TRUNC) {                  /* allowed above: the file itself is truncated */
-		vfs_inode_t *in = of->inode;
-		/* a memfd sealed against shrinking refuses it, as Linux (shmem_setattr:
-		 * the size seals; F_SEAL_WRITE alone lets a truncate through) */
-		int tr = vfs_seal_resize(in, 0) ? -EPERM : 0;
-		if (!tr) tr = in->iops && in->iops->truncate ? in->iops->truncate(in, 0) : 0;
-		if (tr) { fput(of); return tr; }
-	}
-	vfs_file_t *f = kmalloc(sizeof(*f));
-	if (!f) { fput(of); return -ENOMEM; }
-	memset(f, 0, sizeof(*f));
-	f->inode = of->inode;
-	f->flags = flags & ~O_OPEN_ONLY;   /* O_CLOEXEC is the fd's, set below */
-	/* the same file on the same mount: its st_dev (fstat), read-only mount,
-	 * name and root, and its own hold on the block device (file_free drops it) */
-	f->mnt_flags   = of->mnt_flags;
-	f->sdev        = of->sdev;
-	f->opened_root = of->opened_root;
-	memcpy(f->path, of->path, sizeof(f->path));
-	f->bdev = of->bdev;
-	if (f->bdev) block_get(f->bdev);
-	if (!anon) atomic_fetch_add32((volatile uint32_t *)&f->inode->open_refs, 1);
-	vfs_file_t *keep = anon ? of : 0;    /* a pipe: its end held until the count is taken */
-	if (!anon) fput(of);                 /* the new open holds the inode now */
-	/* a new open of the file: its filesystem counts it as one, close uncounts it */
-	vfs_fops_t *ops = f->inode->fops;
-	int orc = ops && ops->open ? ops->open(f->inode, f, f->flags) : 0;
-	int fd = orc ? orc : fd_alloc(cur->fds, f);
-	if (keep) fput(keep);
-	if (fd < 0) {
-		vfs_inode_t *in = f->inode;          /* a pipe's close clears f->inode */
-		if (!orc && ops && ops->close) ops->close(f);
-		if (!anon) vfs_inode_put(in);        /* the file may have been closed meanwhile */
-		if (f->bdev) block_put(f->bdev);
-		kfree(f);
-		return fd == -1 ? -12 : fd;
-	}
-	if (flags & 02000000) fd_set_cloexec(cur->fds, fd, 1);
-	return fd;
 }
 
 static long sys_openat(int dirfd, const char *path, int flags, mode_t mode)
@@ -1415,13 +1294,7 @@ static long open_resolved(char *kpath, int slash, int flags, mode_t mode)
 		flags &= ~O_NOFOLLOW;   /* "link/" is what the link names */
 		flags |= O_DIRECTORY;
 	}
-	long fd = vfs_open(kpath, flags, mode);
-	if (fd == -2 || fd == -1 || fd == -ENXIO) {   /* ENXIO: maybe the link names a pipe */
-		long re = proc_fd_reopen(kpath, flags, fd == -ENXIO);
-		if (fd == -ENXIO && re == -ENOENT) return fd;
-		if (re != -2) return re;
-	}
-	return fd;
+	return vfs_open(kpath, flags, mode);
 }
 
 static long sys_close(int fd)

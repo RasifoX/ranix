@@ -1534,6 +1534,7 @@ for _i in 1 2 3 4 5 6 7 8 9 10; do [ "$(_g6)" = 1 ] && [ "$(_r6)" = 1 ] && break
 check "slaac-down-up"     "00|11"              "$_sd|$(_g6)$(_r6)"
 check "c-autobind"    "OK" "$(timeout 20 /bin/test_autobind 2>&1 | last)"
 check "c-fdlink"      "OK" "$(timeout 10 /bin/test_fdlink 2>&1 | last)"
+check "c-exelink"     "OK" "$(timeout 20 /bin/test_exelink 2>&1 | last)"
 check "c-pingsock"    "OK" "$(timeout 15 /bin/test_pingsock 2>&1 | last)"
 check "c-tapmany"     "OK" "$(timeout 15 /bin/test_tapmany 2>&1 | last)"
 check "c-meminfo"     "OK" "$(timeout 60 /bin/test_meminfo /mnt 2>&1 | last)"

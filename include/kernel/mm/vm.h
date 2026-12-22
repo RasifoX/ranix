@@ -89,6 +89,10 @@ typedef struct vm_space {
 	 * new space is dumpable (1); kept by fork, set by exec and id changes */
 	uint8_t    dumpable_x;
 	uint8_t    all_on;     /* on the list of every space */
+	/* the open file of the image running here, what /proc/PID/exe leads to
+	 * (Linux mm->exe_file): set by exec, kept by fork, let go with the space.
+	 * NULL for one the kernel loaded from memory */
+	struct vfs_file *exe_file;
 } vm_space_t;
 
 /* a user page or swap slot leaves vs's tables (kernel/mm/swap.c): anon_page_put or
