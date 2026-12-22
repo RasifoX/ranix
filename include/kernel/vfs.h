@@ -384,6 +384,12 @@ typedef struct {
     /* A writable mapping reaching `end` makes the file that long first (hugetlbfs,
      * as Linux's hugetlbfs_file_mmap). 0, or -errno to refuse the mapping. */
     int (*mmap_extend)(struct vfs_file *file, uint64_t end);
+    /* Asked before any mapping of [off, off + len) is made, by a file whose
+     * offsets mean something each (a sound stream's ring and its two pages): 0,
+     * VFS_MAP_NOWRITE for one that only reads, now and after any mprotect, or
+     * -errno to refuse it. rd and wr: what the mapping is to allow. */
+#define VFS_MAP_NOWRITE 1
+    int (*mmap_check)(struct vfs_file *file, uint64_t off, uint64_t len, int rd, int wr);
     /* Mappings of this file go in units of this many bytes (a power of two, a
      * hugetlbfs page): the offset and a MAP_FIXED address must be multiples of
      * it (EINVAL), the length is rounded up to it, the address chosen is one.

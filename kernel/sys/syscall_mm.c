@@ -745,6 +745,14 @@ static long mmap_file(process_t *p, uint64_t va, size_t len, int prot, int flags
 	                  .flags = flags, .ro_shared = ro_shared, .vmflags = vmflags,
 	                  .noexec = (f->mnt_flags & MS_NOEXEC) != 0 };
 	const vfs_fops_t *ops = f->inode->fops;
+	if (ops && ops->mmap_check) {
+		if ((r = ops->mmap_check(f, off, len, prot & PROT_READ, prot & PROT_WRITE)) < 0) goto out;
+		if (r == VFS_MAP_NOWRITE) {
+			m.ro_shared = 1;
+			m.prot &= ~PROT_WRITE;
+			m.vmflags &= ~(uint32_t)VM_WRITE;
+		}
+	}
 	if (ops && ops->mmap_extend && (prot & PROT_WRITE) && (r = ops->mmap_extend(f, off + len)) < 0) goto out;
 	if (ops && ops->mmap_page)
 		r = mmap_file_pages(&m);
