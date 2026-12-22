@@ -340,90 +340,81 @@ static void fill_linux_stat(linux_stat_t *st, const vfs_stat_t *vs)
 	st->st_ctime_sec = vs->ctime; st->st_ctime_nsec = vs->ctime_nsec;
 }
 
-static long sys_fstat(int fd, linux_stat_t *st);
+static long fd_getattr(int fd, vfs_stat_t *vs);   /* syscall_io.c */
 
-/* stat() through /proc/<self>/fd/N of a file with no path (pipe, socket,
- * eventfd, memfd): the link names no file to follow, so stat the open file
- * itself, as Linux's magic links do. Chromium's sandbox fstatat()s every
- * entry of /proc/self/fd and CHECKs that it works. -2 when kp is not one. */
-static long proc_fd_stat(const char *kp, linux_stat_t *st)
+/* The descriptor N when kp is /proc/<self>/fd/N, else -1: a file with no path
+ * (pipe, socket, eventfd, memfd) is what such a link names, as Linux's magic
+ * links do. Chromium's sandbox fstatat()s every entry of /proc/self/fd and
+ * CHECKs that it works. */
+static int proc_fd_number(const char *kp)
 {
 	const char *p = kp;
 	process_t *cur = task_current();
-	if (strncmp(p, "/proc/", 6) != 0) return -ENOENT;
+	if (strncmp(p, "/proc/", 6) != 0) return -1;
 	p += 6;
 	if (strncmp(p, "self/fd/", 8) == 0) {
 		p += 8;
 	} else {
 		long pid = 0;
 		while (*p >= '0' && *p <= '9') pid = pid * 10 + (*p++ - '0');
-		if (pid != task_vpid(cur) && pid != (long)cur->tgid) return -ENOENT;
-		if (strncmp(p, "/fd/", 4) != 0) return -ENOENT;
+		if (pid != task_vpid(cur) && pid != (long)cur->tgid) return -1;
+		if (strncmp(p, "/fd/", 4) != 0) return -1;
 		p += 4;
 	}
 	int n = 0;
-	if (*p < '0' || *p > '9') return -ENOENT;
+	if (*p < '0' || *p > '9') return -1;
 	while (*p >= '0' && *p <= '9') n = n * 10 + (*p++ - '0');
-	if (*p || !fd_get_raw(cur->fds, n)) return -ENOENT;
-	return sys_fstat(n, st);
+	return *p ? -1 : n;
+}
+
+/* What every form of stat says of a path: of a last symlink itself with
+ * nofollow, though "link/" follows it, as Linux. */
+static long path_getattr(int dirfd, const char *path, int nofollow, vfs_stat_t *vs)
+{
+	PATHBUF(kp);
+	if (!kp) return -ENOMEM;
+	int slash;
+	int r = resolve_path_slash(kp, dirfd, path, &slash);
+	if (r) return r;
+	memset(vs, 0, sizeof *vs);
+	if (nofollow && !slash) return vfs_lstat(kp, vs) ? -ENOENT : 0;
+	if (vfs_stat(kp, vs) != 0) {
+		int fd = proc_fd_number(kp);
+		if (fd < 0 || fd_getattr(fd, vs) != 0) return -ENOENT;
+	}
+	return slash && !S_ISDIR(vs->mode) ? -ENOTDIR : 0;
+}
+
+static long stat_out(linux_stat_t *st, const vfs_stat_t *vs)
+{
+	linux_stat_t ks;
+	fill_linux_stat(&ks, vs);
+	return copy_to_user(st, &ks, sizeof(ks)) ? -EFAULT : 0;
 }
 
 static long sys_stat_path(const char *path, linux_stat_t *st)
 {
-	if (!st) return -EFAULT;
-	PATHBUF(kp);
-	if (!kp) return -ENOMEM;
-	int slash;
-	int r = resolve_path_slash(kp, AT_FDCWD, path, &slash);
-	if (r) return r;
-	vfs_stat_t vs = {0};
-	if (vfs_stat(kp, &vs) != 0) return proc_fd_stat(kp, st);
-	if (!S_ISDIR(vs.mode) && slash) return -ENOTDIR;
-	linux_stat_t ks;
-	fill_linux_stat(&ks, &vs);
-	return copy_to_user(st, &ks, sizeof(ks)) ? -14 : 0;
+	vfs_stat_t vs;
+	long r = path_getattr(AT_FDCWD, path, 0, &vs);
+	return r ? r : stat_out(st, &vs);
 }
 
-/* lstat: same as stat but does not follow a final symlink. */
 static long sys_lstat_path(const char *path, linux_stat_t *st)
 {
-	if (!st) return -EFAULT;
-	PATHBUF(kp);
-	if (!kp) return -ENOMEM;
-	int slash;                           /* "link/" follows the link, as Linux */
-	int r = resolve_path_slash(kp, AT_FDCWD, path, &slash);
-	if (r) return r;
-	vfs_stat_t vs = {0};
-	if ((slash ? vfs_stat(kp, &vs) : vfs_lstat(kp, &vs)) != 0) return -ENOENT;
-	if (slash && !S_ISDIR(vs.mode)) return -ENOTDIR;
-	linux_stat_t ks;
-	fill_linux_stat(&ks, &vs);
-	return copy_to_user(st, &ks, sizeof(ks)) ? -14 : 0;
+	vfs_stat_t vs;
+	long r = path_getattr(AT_FDCWD, path, 1, &vs);
+	return r ? r : stat_out(st, &vs);
 }
 
 static long sys_newfstatat(int dirfd, const char *path, linux_stat_t *st, int flags)
 {
 	/* as vfs_statx: an unknown flag is EINVAL (LTP fstatat01: 9999 was taken) */
 	if (flags & ~(AT_SYMLINK_NOFOLLOW | 0x800 /* NO_AUTOMOUNT */ | AT_EMPTY_PATH | 0x6000 /* sync type */)) return -EINVAL;
-	if (!st) return -EFAULT;
-	PATHBUF(kp);
-	if (!kp) return -ENOMEM;
-	if (flags & AT_EMPTY_PATH) {
-		/* stat the fd itself */
-		if (strncpy_from_user(kp, path, 2) >= 0 && kp[0] == '\0')
-			return sys_fstat(dirfd, st);
-	}
-	int slash;
-	int r = resolve_path_slash(kp, dirfd, path, &slash);
-	if (r) return r;
-	vfs_stat_t vs = {0};
-	int nofollow = (flags & AT_SYMLINK_NOFOLLOW) && !slash;
-	int sr = nofollow ? vfs_lstat(kp, &vs) : vfs_stat(kp, &vs);
-	if (sr != 0) return nofollow ? -2 : proc_fd_stat(kp, st);
-	if (slash && !S_ISDIR(vs.mode)) return -ENOTDIR;
-	linux_stat_t ks;
-	fill_linux_stat(&ks, &vs);
-	return copy_to_user(st, &ks, sizeof(ks)) ? -14 : 0;
+	vfs_stat_t vs;
+	char c[2];
+	int empty = (flags & AT_EMPTY_PATH) && strncpy_from_user(c, path, 2) >= 0 && !c[0];
+	long r = empty ? fd_getattr(dirfd, &vs) : path_getattr(dirfd, path, flags & AT_SYMLINK_NOFOLLOW, &vs);
+	return r ? r : stat_out(st, &vs);
 }
 
 /* R_OK=4 W_OK=2 X_OK=1 equal the FS_MAY_* bits. access() asks for the REAL

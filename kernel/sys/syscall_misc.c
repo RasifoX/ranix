@@ -2667,6 +2667,14 @@ static long sys_statx(int dirfd, const char *path, int flags, unsigned int mask,
 		char tmp[2];
 		if (strncpy_from_user(tmp, path, 2) >= 0 && tmp[0] == '\0') {
 			process_t *p = task_current();
+			if (dirfd == AT_FDCWD) {   /* the current directory */
+				fs_path_t *cwd = fs_cwd_get(p->fs);
+				int r = vfs_stat(cwd->s, &ks);
+				mnt_root = vfs_path_mount_root(cwd->s, &mnt_id) == 1;
+				fs_path_put(cwd);
+				if (r) return -ENOENT;
+				goto fill;
+			}
 			vfs_file_t *f = (p && p->fds) ? fget_raw(p->fds, dirfd) : NULL;   /* held, as fstat */
 			if (!f || !f->inode) { if (f) fput(f); return -EBADF; }
 			vfs_inode_getattr(f->inode, &ks);   /* as fstat: the filesystem's times too */

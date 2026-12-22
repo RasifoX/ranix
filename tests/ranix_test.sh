@@ -1654,6 +1654,7 @@ check "c-losttick"         "OK"                 "$(timeout 40 /bin/test_losttick
 check "c-timercreate"      "OK"                 "$(timeout 30 /bin/test_timercreate 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-lockthread" "OK"       "$(timeout 10 /bin/test_lockthread 2>/dev/null)"
 check "c-procfdstat" "OK"       "$(timeout 10 /bin/test_procfdstat 2>/dev/null)"
+check "c-statways"   "OK"       "$(timeout 10 /bin/test_statways 2>&1 | tail -1)"
 check "c-scmcred"    "OK"       "$(timeout 10 /bin/test_scmcred 2>/dev/null)"
 check "c-scmcredns"  "OK"       "$(timeout 10 /bin/test_scmcredns 2>/dev/null | last)"
 check "c-nlcredns"   "OK"       "$(timeout 10 /bin/test_nlcredns 2>/dev/null | last)"

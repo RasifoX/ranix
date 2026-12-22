@@ -1458,32 +1458,28 @@ static long sys_lseek(int fd, off_t off, int whence)
 	return (long)vfs_seek(fd, off, whence);
 }
 
-static long sys_fstat(int fd, linux_stat_t *st)
+/* the attributes of an open file; of the current directory for AT_FDCWD */
+static long fd_getattr(int fd, vfs_stat_t *vs)
 {
-	process_t  *p = task_current();
+	process_t *p = task_current();
+	if (fd == AT_FDCWD) {
+		fs_path_t *cwd = fs_cwd_get(p->fs);
+		int r = vfs_stat(cwd->s, vs);
+		fs_path_put(cwd);
+		return r ? -ENOENT : 0;
+	}
 	vfs_file_t *f = fget_raw(p->fds, fd);
 	if (!f) return -EBADF;
-	linux_stat_t ks;
-	memset(&ks, 0, sizeof(ks));
-
-	vfs_stat_t vs;
-	vfs_inode_getattr(f->inode, &vs);   /* as stat: procfs needs its mode through fstat too */
-
-	uint32_t f_sdev = f->sdev;
+	vfs_inode_getattr(f->inode, vs);   /* as stat: procfs needs its mode through fstat too */
+	vs->sdev = f->sdev;
 	fput(f);
-	ks.st_atime_sec = vs.atime; ks.st_atime_nsec = vs.atime_nsec;
-	ks.st_mtime_sec = vs.mtime; ks.st_mtime_nsec = vs.mtime_nsec;
-	ks.st_ctime_sec = vs.ctime; ks.st_ctime_nsec = vs.ctime_nsec;
-	ks.st_dev     = f_sdev ? sdev_encode(f_sdev) : 1;
-	ks.st_rdev    = vs.rdev;
-	ks.st_mode    = vs.mode;
-	ks.st_ino     = vs.ino;
-	ks.st_size    = (int64_t)vs.size;
-	ks.st_nlink   = vfs_stat_nlink(&vs);
-	ks.st_uid     = from_kuid(current_user_ns(), vs.uid);   /* as the caller's namespace names it */
-	ks.st_gid     = from_kgid(current_user_ns(), vs.gid);
-	ks.st_blksize = vfs_stat_blksize(&vs);
-	ks.st_blocks  = vfs_stat_blocks(&vs);
-	return copy_to_user(st, &ks, sizeof(ks)) ? -14 : 0;
+	return 0;
+}
+
+static long sys_fstat(int fd, linux_stat_t *st)
+{
+	vfs_stat_t vs;
+	long r = fd < 0 ? -EBADF : fd_getattr(fd, &vs);
+	return r ? r : stat_out(st, &vs);
 }
 
