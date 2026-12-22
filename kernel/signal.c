@@ -8,6 +8,7 @@
 #include <kernel/rseq.h>
 #include <kernel/cgroup.h>
 #include <kernel/irq.h>
+#include <kernel/syscall.h>
 
 /* ── signal delivery ─────────────────────────────────────────────────────────
  * The kernel side of POSIX signals: posting a signal to a task (task_signal /
@@ -1038,9 +1039,12 @@ void signal_dispatch(arch_context_t *tf)
 	/* rseq: after a switch away (here too, if a stop slept above). A bad area
 	 * leaves a forced SIGSEGV, which goes out now, before user mode, as on Linux */
 	if (p && CTX_FROM_USER(tf) && rseq_user_return(tf, p)) signal_dispatch_one(tf);
-	/* interrupted by a signal that ran no handler: nobody should see the EINTR */
-	if (p && p->sys_intr) {
-		p->sys_intr = 0;
+	/* Interrupted by a signal that ran no handler: nobody should see the EINTR.
+	 * Only on the user frame: a job stop sleeps inside this function, and the
+	 * way back from that sleep passes here with a kernel frame. */
+	if (p && p->sys_intr && CTX_FROM_USER(tf)) {
+		p->resume_end = p->sys_end;
+		p->sys_intr = SYSINTR_FINAL;
 		syscall_rewind(tf, p);
 	}
 	/* a pc or sp the CPU cannot return to (x86_64: non-canonical, which iretq
@@ -1250,11 +1254,12 @@ static void signal_dispatch_one(arch_context_t *tf)
 
 	if (sig_no_handler(tf, p, sig, handler)) return;
 	arch_get_cpu_ctx()->wd_where = "sig:frame";
+	p->resume_end = 0;   /* the handler's own calls start afresh */
 
 	if (p->sys_intr) {
-		int always = p->sys_intr == 2;
-		p->sys_intr = 0;
-		if (always || (sa->sa_flags & SA_RESTART)) syscall_rewind(tf, p);
+		int kind = p->sys_intr;
+		p->sys_intr = SYSINTR_FINAL;
+		if (kind == SYSINTR_ALWAYS || (kind == SYSINTR_SA && (sa->sa_flags & SA_RESTART))) syscall_rewind(tf, p);
 	}
 
 	/* an interrupted rseq critical section restarts: the frame saves abort_ip.

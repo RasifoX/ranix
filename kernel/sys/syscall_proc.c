@@ -520,7 +520,7 @@ static long futex_deadline(int op, int cmd, linux_timespec_t *timeout, int64_t *
 			int64_t ns, nn; mono_time(&ns, &nn);
 			int64_t now_ns = ns * 1000000000LL + nn;
 			int64_t want   = kts.tv_sec * 1000000000LL + kts.tv_nsec;
-			end_ns = (cmd == 9) ? want : now_ns + want;
+			end_ns = (cmd == 9) ? want : (int64_t)wait_end_resume((uint64_t)(now_ns + want));
 			/* FUTEX_CLOCK_REALTIME: that instant is wall-clock time (glibc's
 			 * pthread_cond_timedwait), decades past the boot clock: move it onto
 			 * mono_time, or the wait never times out. */
@@ -1517,7 +1517,7 @@ static long sleep_for(const linux_timespec_t *kts, linux_timespec_t *urem)
 	/* a huge span must saturate: a wrapped end returns at once */
 	int huge = (uint64_t)k.tv_sec >= (uint64_t)-1 / 2 / 1000000000ULL;
 	uint64_t want = huge ? (uint64_t)-1 / 2 : (uint64_t)k.tv_sec * 1000000000ULL + (uint64_t)k.tv_nsec;
-	uint64_t end = mono_ns() + want;
+	uint64_t end = wait_end_resume(mono_ns() + want);
 	for (;;) {
 		uint64_t now = mono_ns();
 		if (now >= end) return 0;

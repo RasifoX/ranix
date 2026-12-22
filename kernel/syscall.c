@@ -536,8 +536,6 @@ void syscall_eintr_final(void)
 	task_current()->sys_eintr_final = 1;
 }
 
-/* SA_RESTART restarts a call a signal interrupted, except those that exist to wait
- * for a signal or a deadline: those report EINTR whatever the handler's flags. */
 /* The call a number reaches: an older number (o32's time32 forms, truncate64,
  * the pread pair...) as the call that replaced it, for rules that go by the
  * call, whatever number reached it (asm/syscall_legacy.h). */
@@ -551,10 +549,23 @@ long syscall_successor(long n)
 	return n;
 }
 
-static int syscall_restartable(long n)
+/* What becomes of a call that a signal interrupted, as Linux's ERESTART codes
+ * and signal(7) sort them: SYSINTR_FINAL reports EINTR always, SYSINTR_NOHAND
+ * goes on when no handler ran (a stop and a continue), SYSINTR_SA also after a
+ * handler with SA_RESTART. */
+static int syscall_restart_kind(long n)
 {
 	n = syscall_successor(n);
 	switch (n) {
+#ifdef SYS_ARCH_EPOLL_WAIT
+	case SYS_ARCH_EPOLL_WAIT:
+#endif
+	case SYS_ARCH_EPOLL_PWAIT:
+	case SYS_ARCH_EPOLL_PWAIT2:
+	case SYS_ARCH_RT_SIGTIMEDWAIT:
+	case SYS_ARCH_SEMOP:
+	case SYS_ARCH_SEMTIMEDOP:
+		return SYSINTR_FINAL;
 #ifdef SYS_ARCH_PAUSE
 	case SYS_ARCH_PAUSE:
 #endif
@@ -564,24 +575,28 @@ static int syscall_restartable(long n)
 #ifdef SYS_ARCH_SELECT
 	case SYS_ARCH_SELECT:
 #endif
-#ifdef SYS_ARCH_EPOLL_WAIT
-	case SYS_ARCH_EPOLL_WAIT:
-#endif
 	case SYS_ARCH_PPOLL:
 	case SYS_ARCH_PSELECT6:
-	case SYS_ARCH_EPOLL_PWAIT:
 	case SYS_ARCH_NANOSLEEP:
 	case SYS_ARCH_CLOCK_NANOSLEEP:
 	case SYS_ARCH_RT_SIGSUSPEND:
-	case SYS_ARCH_RT_SIGTIMEDWAIT:
-	case SYS_ARCH_SEMOP:
-	case SYS_ARCH_SEMTIMEDOP:
 	case SYS_ARCH_MSGRCV:
 	case SYS_ARCH_MSGSND:
-		return 0;
+		return SYSINTR_NOHAND;
 	default:
-		return 1;
+		return SYSINTR_SA;
 	}
+}
+
+/* The end of a wait that may be entered again after a signal without a handler:
+ * the instant the first entry worked out, not a whole span from now. */
+uint64_t wait_end_resume(uint64_t end)
+{
+	process_t *p = task_current();
+	if (p->resume_end) end = p->resume_end;
+	p->resume_end = 0;
+	p->sys_end = end;
+	return end;
 }
 
 /* ── seccomp BPF (cBPF subset) ───────────────────────────────────────────────
@@ -1475,7 +1490,7 @@ void syscall_handle(arch_context_t *ctx)
 	 * signal_dispatch): catch an overflow from the previous kernel path before
 	 * this syscall builds more frames on a already-clobbered stack. */
 	kstack_check();
-	{ process_t *cur = task_current(); if (cur) { cur->uctx = ctx; cur->in_syscall = 1; cur->last_syscall = (int)CTX_SYSCALL_N(ctx); } }   /* ptrace task_pt_regs: syscalls always enter from user */
+	{ process_t *cur = task_current(); if (cur) { cur->uctx = ctx; cur->in_syscall = 1; cur->sys_end = 0; cur->last_syscall = (int)CTX_SYSCALL_N(ctx); } }   /* ptrace task_pt_regs: syscalls always enter from user */
 	long n    = (long)CTX_SYSCALL_N(ctx);
 	long arg0 = (long)CTX_SYSCALL_ARG0(ctx);
 	long arg1 = (long)CTX_SYSCALL_ARG1(ctx);
@@ -1542,9 +1557,10 @@ void syscall_handle(arch_context_t *ctx)
 	slowsys_exit(n, ret, sargs, ss_s, ss_ns);
 	CTX_SYSCALL_RET(ctx, ret);
 	task_current()->ctx = ctx;
-	if (ret == -EINTR && syscall_restartable(n) && !task_current()->sys_eintr_final) {
+	task_current()->resume_end = 0;   /* for this entry only, whether it waited or not */
+	if (ret == -EINTR && !task_current()->sys_eintr_final) {
 		process_t *cur = task_current();
-		cur->sys_intr = cur->sys_nointr ? 2 : 1;
+		cur->sys_intr = cur->sys_nointr ? SYSINTR_ALWAYS : syscall_restart_kind(n);
 		cur->sys_arg0 = (uint64_t)arg0;
 	}
 	task_current()->sys_eintr_final = 0;

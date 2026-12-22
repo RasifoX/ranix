@@ -450,13 +450,23 @@ static void pb_ns_ids(pb_t *b, const char *label, process_t *t)
 	pb_char(b, '\n');
 }
 
+/* 'T' for a task in a job-control stop, 't' in a ptrace stop, else 0 (Linux
+ * task_state_array): it sleeps there, but on no event of its own. */
+static char proc_stop_char(const process_t *p)
+{
+	if (p->state != PROC_SLEEPING) return 0;
+	return p->ptrace_stop ? 't' : p->job_stopped ? 'T' : 0;
+}
+
 static int fill_proc_status(char *buf, size_t sz, int pid)
 {
 	process_t *p = find_proc(pid);
 	pb_t b = {buf, sz};
 	if (!p) { pb_str(&b, "Name:\t(gone)\n"); return (int)(sz - b.rem); }
 	pb_str(&b, "Name:\t"); pb_str(&b, p->name); pb_char(&b, '\n');
-	const char *st = (p->state == PROC_SLEEPING) ? "S (sleeping)"
+	const char *st = proc_stop_char(p) == 'T' ? "T (stopped)"
+	               : proc_stop_char(p) == 't' ? "t (tracing stop)"
+	               : (p->state == PROC_SLEEPING) ? "S (sleeping)"
 	               : (p->state == PROC_ZOMBIE || p->state == PROC_DEAD) ? "Z (zombie)"
 	               : "R (running)";
 	pb_str(&b, "State:\t"); pb_str(&b, st); pb_char(&b, '\n');
@@ -538,7 +548,8 @@ static int fill_proc_stat(char *buf, size_t sz, int pid)
 	if (!p) { pb_u64(&b, (uint64_t)pid); pb_str(&b, " (gone) Z 0\n"); return (int)(sz - b.rem); }
 	/* /proc/PID/stat: the fields ps/top actually read (state, pgrp, session,
 	 * nice, num_threads, vsize, rss) carry real values; the rest stay 0. */
-	char st = (p->state == PROC_SLEEPING) ? 'S'
+	char st = proc_stop_char(p) ? proc_stop_char(p)
+	        : (p->state == PROC_SLEEPING) ? 'S'
 	        : (p->state == PROC_ZOMBIE)   ? 'Z'
 	        : (p->state == PROC_DEAD)     ? 'X' : 'R';
 	int prio = (p->rt_priority > 0) ? -(1 + p->rt_priority) : 20;

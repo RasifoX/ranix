@@ -217,10 +217,12 @@ typedef struct process {
 	int             in_syscall;       /* 1 while executing a syscall (kernel CPU time) */
 	uint8_t         fop_kbuf;         /* BUF_KERNEL while a kernel caller runs file I/O on its own memory (hal.h) */
 	uint8_t         kthread;          /* a kernel thread, never exec'd: PF_KTHREAD in /proc/PID/stat */
-	uint8_t         sys_intr;             /* the syscall just ending returned EINTR, restartable (2: restarts whatever SA_RESTART says) */
+	uint8_t         sys_intr;             /* the syscall just ending returned EINTR: when it restarts (SYSINTR_*) */
 	uint8_t         sys_nointr;           /* its EINTR restarts under any handler (Linux ERESTARTNOINTR) */
 	uint8_t         pagefault_off;        /* user page faults not taken (pagefault_disable): a copy fails with EFAULT */
 	uint8_t         sys_eintr_final;      /* its EINTR is the answer, not a restart (syscall_eintr_final) */
+	uint64_t        sys_end;              /* the instant its wait ends (wait_end_resume), 0: it has none */
+	uint64_t        resume_end;           /* set for the call about to be entered again: it goes on to this instant */
 	uint64_t        sys_arg0;             /* its first argument, which aarch64's return overwrites */
 	int             fault_sig;            /* a synchronous fault's signal, until delivered */
 	int             fault_code;           /* si_code */

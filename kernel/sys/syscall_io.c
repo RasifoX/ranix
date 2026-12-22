@@ -254,6 +254,7 @@ static long sys_poll(linux_pollfd_t *fds, uint64_t nfds, int timeout_ms)
 
 static long do_poll(linux_pollfd_t *fds, uint64_t nfds, uint64_t end)
 {
+	end = wait_end_resume(end);
 	/* nfds is unbounded user input: bound it before the size multiplication */
 	if (nfds > FD_MAX) return -EINVAL;
 	if (nfds && !access_ok(fds, nfds * sizeof(linux_pollfd_t))) return -EFAULT;
@@ -305,6 +306,7 @@ static long do_poll(linux_pollfd_t *fds, uint64_t nfds, uint64_t end)
 #define SEL_BITS (8 * sizeof(unsigned long))
 static long select_until(int nfds, void *readfds, void *writefds, void *exceptfds, uint64_t end)
 {
+	end = wait_end_resume(end);
 	if (nfds < 0) return -EINVAL;
 	fd_table_t *ft = task_current()->fds;  /* past the table nothing can be open (Linux max_fds) */
 	if (ft && nfds > ft->cap) nfds = ft->cap;
