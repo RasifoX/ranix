@@ -69,6 +69,8 @@ typedef struct ep_item {
 
 struct ep_list { ep_item_t *volatile first, *last; };
 
+#define EP_ROW_MAX 5   /* epolls in a row, each watched by the next: as on Linux */
+
 /* The watches of an epoll by descriptor number, EP_LEAF to a piece */
 #define EP_LEAF 64
 struct ep_leaf { ep_item_t *slot[EP_LEAF]; };
@@ -86,8 +88,10 @@ struct epoll {
 	uint32_t         refs;          /* its open file, and each file release at work on it */
 	uid_count_t     *user;          /* whose watches these are */
 	struct ep_nest  *inner, *outer; /* epolls it watches, epolls that watch it: nest_mtx */
-	uint32_t         walk;          /* chain_from has been here, */
-	int              walk_len;      /*   and found this */
+	/* what the last walk that came by here found (nest_walk): */
+	uint32_t         walk_down, walk_up;
+	int              below;         /* the longest row of epolls from here down */
+	uint16_t         rows[EP_ROW_MAX];   /* how many rows of 1, 2, ... epolls go up from here */
 };
 
 /* ── the ready list, under mtx ── */
@@ -442,8 +446,7 @@ struct ep_nest {
 	struct ep_nest  *out_next, **out_pprev;   /* inner->outer */
 };
 static mutex_t nest_mtx = MUTEX_INIT;
-
-#define EP_CHAIN_MAX 5   /* epolls in a row, as on Linux: each wake goes up through all of them */
+static uint32_t nest_walk;   /* one number for each walk, so that it asks an epoll once */
 
 static void nest_link(ep_item_t *it, struct ep_nest *n)
 {
@@ -465,29 +468,102 @@ static void nest_unlink(ep_item_t *it)
 	kfree(n);
 }
 
-/* The longest row of epolls that starts at ep and goes up to who watches it, or down to
- * what it watches; more than EP_CHAIN_MAX if it comes by stop. Each is asked once a walk. */
-static int chain_from(struct epoll *ep, int up, const struct epoll *stop, uint32_t walk)
+/* An event of a file goes up every row of epolls above it, and the rows multiply with each
+ * level. So there is a limit for one file: rows of 2, 3, 4 and 5 epolls (Linux's numbers;
+ * how many watch the file itself is limited by their owners' watches only). */
+static const uint16_t rows_max[EP_ROW_MAX] = { 0xffff, 500, 100, 50, 10 };
+
+/* n gets the rows of more too, each longer by so many; 0: too many */
+static int rows_add(uint16_t *n, const uint16_t *more, int longer)
 {
-	if (ep == stop) return EP_CHAIN_MAX + 1;
-	if (ep->walk == walk) return ep->walk_len;
-	int most = 0;
-	for (struct ep_nest *n = up ? ep->outer : ep->inner; n; n = up ? n->out_next : n->in_next) {
-		int len = chain_from(up ? n->outer : n->inner, up, stop, walk);
-		if (len > most) most = len;
+	int ok = 1;
+	for (int i = EP_ROW_MAX; i-- > longer;) {
+		unsigned sum = n[i] + more[i - longer];
+		n[i] = (uint16_t)(sum > 1000 ? 1000 : sum);
+		if (n[i] > rows_max[i]) ok = 0;
 	}
-	ep->walk     = walk;
-	ep->walk_len = most + 1;
-	return most + 1;
+	return ok;
 }
 
-/* May ep watch in? nest_mtx held. */
+/* The rows from ep up to an epoll that nobody watches. This and all below: nest_mtx held. */
+static const uint16_t *rows_up(struct epoll *ep, uint32_t walk)
+{
+	if (ep->walk_up == walk) return ep->rows;
+	uint16_t n[EP_ROW_MAX] = { !ep->outer };
+	for (struct ep_nest *w = ep->outer; w; w = w->out_next) rows_add(n, rows_up(w->outer, walk), 1);
+	memcpy(ep->rows, n, sizeof(n));
+	ep->walk_up = walk;
+	return ep->rows;
+}
+
+/* Are the rows above f few enough, with those of one more watch (NULL: none)? */
+static int file_rows_ok(vfs_file_t *f, const uint16_t *more, uint32_t walk)
+{
+	uint16_t n[EP_ROW_MAX] = { 0 };
+	int ok = !more || rows_add(n, more, 0);
+	uint64_t fl = spin_lock_irq(file_lock(f));
+	for (ep_item_t *it = f->watches; it && ok; it = it->fnext) ok = rows_add(n, rows_up(it->ep, walk), 0);
+	spin_unlock_irq(file_lock(f), fl);
+	return ok;
+}
+
+/* ... above every file that ep and the epolls below it watch? */
+static int rows_below_ok(struct epoll *ep, uint32_t walk)
+{
+	uint16_t n[EP_ROW_MAX] = { 0 };
+	if (ep->walk_down == walk) return 1;
+	ep->walk_down = walk;
+	int ok = rows_add(n, rows_up(ep, walk), 0);   /* a file only ep watches has these */
+	mutex_lock(&ep->mtx);
+	for (unsigned i = 0; ok && i < ep->nleaf; i++) {
+		for (int k = 0; ok && ep->leaf[i] && k < EP_LEAF; k++)
+			for (ep_item_t *it = ep->leaf[i]->slot[k]; ok && it; it = it->same_fd)
+				if (!it->nest && (it->fnext || it->fpprev != &it->file->watches)) ok = file_rows_ok(it->file, NULL, walk);
+		cond_resched();
+	}
+	mutex_unlock(&ep->mtx);
+	for (struct ep_nest *w = ep->inner; ok && w; w = w->in_next) ok = rows_below_ok(w->inner, walk);
+	return ok;
+}
+
+/* ep is to watch f: not if that makes too many rows. ep's mtx held. */
+static long rows_check(struct epoll *ep, vfs_file_t *f)
+{
+	struct epoll *in = file_epoll(f);
+	uint32_t walk = ++nest_walk;
+	const uint16_t *up = rows_up(ep, walk);
+	if (!in) return file_rows_ok(f, up, walk) ? 0 : -EINVAL;
+	/* in's rows, as if ep watched it already */
+	uint16_t n[EP_ROW_MAX] = { 0 };
+	rows_add(n, up, 1);
+	for (struct ep_nest *w = in->outer; w; w = w->out_next) rows_add(n, rows_up(w->outer, walk), 1);
+	memcpy(in->rows, n, sizeof(n));
+	in->walk_up = walk;
+	return rows_below_ok(in, walk) ? 0 : -EINVAL;
+}
+
+/* The longest row from ep down to what it watches; more than EP_ROW_MAX if it comes by stop */
+static int row_down(struct epoll *ep, const struct epoll *stop, uint32_t walk)
+{
+	if (ep == stop) return EP_ROW_MAX + 1;
+	if (ep->walk_down == walk) return ep->below;
+	int most = 0;
+	for (struct ep_nest *n = ep->inner; n; n = n->in_next) {
+		int len = row_down(n->inner, stop, walk);
+		if (len > most) most = len;
+	}
+	ep->walk_down = walk;
+	return ep->below = most + 1;
+}
+
+/* ep is to watch in: not in a circle, and not too many in a row */
 static long nest_check(struct epoll *ep, struct epoll *in)
 {
-	static uint32_t walk;
-	int above = chain_from(ep, 1, NULL, ++walk);
-	int below = chain_from(in, 0, ep, ++walk);
-	return above + below > EP_CHAIN_MAX ? -ELOOP : 0;
+	uint32_t walk = ++nest_walk;
+	const uint16_t *up = rows_up(ep, walk);
+	int above = EP_ROW_MAX;
+	while (!up[above - 1]) above--;
+	return above + row_down(in, ep, walk) > EP_ROW_MAX ? -ELOOP : 0;
 }
 
 /* ── the calls ── */
@@ -623,16 +699,19 @@ static long ctl_locked(struct epoll *ep, int op, int fd, vfs_file_t *f, const li
 	}
 }
 
-/* f is an epoll itself: links between epolls change one at a time */
+/* f is an epoll itself, or ep is watched and gets a new file: links between epolls change
+ * one at a time */
 static long ctl_nested(struct epoll *ep, int op, int fd, vfs_file_t *f, const linux_epoll_event_t *ev)
 {
+	struct epoll *in = file_epoll(f);
 	struct ep_nest *nest = NULL;
-	if (op == EPOLL_CTL_ADD && !(nest = kmalloc(sizeof(*nest)))) return -ENOMEM;
+	if (in && op == EPOLL_CTL_ADD && !(nest = kmalloc(sizeof(*nest)))) return -ENOMEM;
 	mutex_lock(&nest_mtx);
-	long r = nest ? nest_check(ep, file_epoll(f)) : 0;
+	long r = nest ? nest_check(ep, in) : 0;
 	if (!r) {
 		mutex_lock(&ep->mtx);
-		r = ctl_locked(ep, op, fd, f, ev, nest);
+		if (op == EPOLL_CTL_ADD && !item_find(ep, f, fd)) r = rows_check(ep, f);
+		if (!r) r = ctl_locked(ep, op, fd, f, ev, nest);
 		mutex_unlock(&ep->mtx);
 	}
 	mutex_unlock(&nest_mtx);
@@ -650,12 +729,15 @@ long sys_epoll_ctl(int epfd, int op, int fd, linux_epoll_event_t *uev)
 	if (!f) r = -EBADF;
 	else if (!file_can_poll(f)) r = -EPERM;
 	else if (f == ef || !file_epoll(ef)) r = -EINVAL;
-	else if (file_epoll(f)) r = ctl_nested(file_epoll(ef), op, fd, f, &ev);
 	else {
 		struct epoll *ep = file_epoll(ef);
-		mutex_lock(&ep->mtx);
-		r = ctl_locked(ep, op, fd, f, &ev, NULL);
-		mutex_unlock(&ep->mtx);
+		if (file_epoll(f) || (op == EPOLL_CTL_ADD && __atomic_load_n(&ep->outer, __ATOMIC_RELAXED)))
+			r = ctl_nested(ep, op, fd, f, &ev);
+		else {
+			mutex_lock(&ep->mtx);
+			r = ctl_locked(ep, op, fd, f, &ev, NULL);
+			mutex_unlock(&ep->mtx);
+		}
 	}
 	if (f) fput(f);
 	if (ef) fput(ef);
