@@ -283,15 +283,16 @@ void vm_fault_quiet(int on) { fault_quiet = on; }
 
 /* The page at vaddr is out on swap (e, read under fault_lock, which the
  * caller holds): drop the lock and read it in. A PROT_NONE region stays out,
- * and so does a page the kernel touched under a spinlock: reading may sleep. */
-static int fault_swapped(process_t *p, uint64_t vaddr, uint64_t e, int is_write, uint64_t lf, int may_sleep)
+ * and so does a page the kernel touched under a spinlock: reading may sleep.
+ * A write to a page others still hold faults again and copies. */
+static int fault_swapped(process_t *p, uint64_t vaddr, uint64_t e, uint64_t lf, int may_sleep)
 {
 	int readable = may_sleep;
 	vma_t *v = vma_find_locked(p->vm, vaddr);
 	if (v) readable &= vma_mappable(v);
 	spin_unlock_irq(&p->vm->fault_lock, lf);
 	if (!readable) return -1;
-	int r = swap_fault(p->vm, vaddr, e, is_write);
+	int r = swap_fault(p->vm, vaddr, e, 0);
 	if (r == 0) p->maj_flt++;
 	return r;
 }
@@ -499,7 +500,7 @@ static int fault_resolve(process_t *p, uint64_t vaddr, int is_write, int may_kil
 
 	if (!paddr) {
 		uint64_t *pte = arch_pte_find(p->vm, vaddr);
-		if (pte && swp_pte_is(*pte)) return fault_swapped(p, vaddr, *pte, is_write, lf, may_sleep);
+		if (pte && swp_pte_is(*pte)) return fault_swapped(p, vaddr, *pte, lf, may_sleep);
 		vma_t *fv = file_vma_at(p->vm, vaddr);
 		if (fv) return fault_file(p->vm, fv, vaddr, is_write, lf, may_sleep);
 		ret = fault_not_present(p, vaddr, may_kill);
@@ -716,8 +717,9 @@ int vm_handle_fault_irq(uint64_t vaddr, int is_write, int irqs_on)
 		if (last || (ret != FAULT_NOMEM && ret != FAULT_MEMCG)) break;
 		unsigned psi = psi_enter(PSI_MEM);   /* a fault that waits for reclaim */
 		if (ret == FAULT_MEMCG) {
-			void *over = cgroup_mem_over(p->vm, p->cgroup, PAGE_SIZE);
-			if (over) swap_reclaim_cg(over, 64);   /* none: someone else's uncharge made room */
+			long pages;   /* all it is over by: page tables, or a memory.max set lower, may have taken it far past */
+			void *over = cgroup_mem_over(p->vm, p->cgroup, PAGE_SIZE, &pages);
+			if (over) swap_reclaim_cg(over, pages + 63);   /* none: someone else's uncharge made room */
 		} else {
 			swap_reclaim(32, RECLAIM_ANON);
 		}
@@ -727,14 +729,14 @@ int vm_handle_fault_irq(uint64_t vaddr, int is_write, int irqs_on)
 	/* without swap the cgroup's page cache is what can make room: its clean
 	 * blocks, then its dirty ones once the flusher has written them */
 	for (int pass = 0; ret == FAULT_MEMCG && may_sleep && !swap_active() && pass < CACHE_WAIT_PASSES; pass++) {
-		void *over = cgroup_mem_over(p->vm, p->cgroup, PAGE_SIZE);
+		void *over = cgroup_mem_over(p->vm, p->cgroup, PAGE_SIZE, NULL);
 		if (over && !cgroup_cache_room(over)) break;
 		ret = fault_resolve(p, vaddr, is_write, 1, may_sleep);
 	}
 	if (ret == FAULT_MEMCG) {
 		/* the cgroup could not make room: an OOM in it, as Linux's memcg OOM.
 		 * The group kill walks the task list: only with no lock held. */
-		void *over = may_sleep ? cgroup_mem_over(p->vm, p->cgroup, PAGE_SIZE) : NULL;
+		void *over = may_sleep ? cgroup_mem_over(p->vm, p->cgroup, PAGE_SIZE, NULL) : NULL;
 		if (over) {
 			cgroup_mem_event(over, CG_MEV_OOM);           /* memory.events */
 			ret = fault_memcg_oom(p, vaddr, is_write, over);
@@ -776,7 +778,7 @@ size_t vm_access_remote(vm_space_t *vs, uint64_t va, void *kbuf, size_t n, int w
 		if (vf & VMA_SECRET) { spin_unlock_irq(&vs->fault_lock, lf); break; }
 		if (!pg) {
 			spin_unlock_irq(&vs->fault_lock, lf);
-			if (!pa && swap_fault_at(vs, pgva) == 1) continue;   /* was out on swap: read in, again */
+			if (!pa && swap_fault_at(vs, pgva, 1) == 1) continue;   /* was out on swap: read in, again */
 			if (!pa && file_fault_at(vs, pgva)) continue;          /* a file page not touched yet */
 			break;
 		}

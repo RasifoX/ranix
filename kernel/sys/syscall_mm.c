@@ -289,7 +289,7 @@ static long mmap_huge_1g(process_t *p, uint64_t addr, size_t len, int prot, int 
 		spin_unlock_irq(&p->vm->fault_lock, cf);
 	}
 	if ((flags & MAP_FIXED) && addr) drop_old_pages(p, va, len);
-	if (cgroup_charge_mem(p->vm, p->cgroup, (long)len) != 0) { cgroup_oom_kill(cgroup_mem_over(p->vm, p->cgroup, (long)len)); return -ENOMEM; }
+	if (cgroup_charge_mem(p->vm, p->cgroup, (long)len) != 0) { cgroup_oom_kill(cgroup_mem_over(p->vm, p->cgroup, (long)len, NULL)); return -ENOMEM; }
 	for (uint64_t v = va; v < va + len; v += HUGE_1G_SIZE) {
 		uint64_t blk = huge1g_alloc();
 		if (!blk || vm_map_huge_1g(p->vm, v, blk, vmflags) != 0) {
@@ -326,7 +326,7 @@ static long mmap_huge_2m(process_t *p, uint64_t addr, size_t len, int prot, int 
 		spin_unlock_irq(&p->vm->fault_lock, cf);
 	}
 	if ((flags & MAP_FIXED) && addr) drop_old_pages(p, va, len);
-	if (cgroup_charge_mem(p->vm, p->cgroup, (long)len) != 0) { cgroup_oom_kill(cgroup_mem_over(p->vm, p->cgroup, (long)len)); return -ENOMEM; }
+	if (cgroup_charge_mem(p->vm, p->cgroup, (long)len) != 0) { cgroup_oom_kill(cgroup_mem_over(p->vm, p->cgroup, (long)len, NULL)); return -ENOMEM; }
 	for (uint64_t v = va; v < va + len; v += HUGE_PAGE_SIZE) {
 		void *blk = buddy_alloc(9);   /* 2 MB = 512 pages */
 		if (!blk || vm_map_huge(p->vm, v, (uint64_t)blk, vmflags) != 0) {
@@ -1280,7 +1280,7 @@ static void mm_fill(process_t *p, uint64_t addr, size_t len, int zero_fill)
 		if (!vfl) { va = vma_next_after(p, va); continue; }
 		if (!(vfl & (VMA_READ | VMA_WRITE | VMA_EXEC))) continue;   /* PROT_NONE; write implies read */
 		if (arch_vm_get_paddr(p->vm->root, va)) continue;
-		if (swap_fault_at(p->vm, va) != 0) continue;   /* was out on swap: read back in */
+		if (swap_fault_at(p->vm, va, 0) != 0) continue;   /* was out on swap: read back in */
 		if (!zero_fill) continue;
 		if (cgroup_charge_mem(p->vm, p->cgroup, PAGE_SIZE) != 0) return;
 		void *pg = mm_alloc_page_oom(va);
@@ -1608,7 +1608,7 @@ static long madv_remote(vm_space_t *vs, uint64_t addr, size_t len, int advice)
 	case MADV_COLD:     r = mm_lru_check(vs, addr, len); break;
 	case MADV_PAGEOUT:  r = mm_lru_check(vs, addr, len); if (!r) swap_pageout(vs, addr, end); break;
 	case MADV_WILLNEED:
-		for (uint64_t va = addr; va < end; va += PAGE_SIZE) swap_fault_at(vs, va);
+		for (uint64_t va = addr; va < end; va += PAGE_SIZE) swap_fault_at(vs, va, 0);
 		break;
 	default:            break;   /* COLLAPSE: not modelled, as for the caller's own */
 	}

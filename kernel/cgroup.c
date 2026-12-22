@@ -609,8 +609,20 @@ void cgroup_swap_out(vm_space_t *vm, long n)
 	spin_unlock_irq(&cg_lock, f);
 }
 
-/* Back in RAM. It may take the cgroup a page over memory.max, as a page table
- * does; the next fault there makes room again. */
+/* A page coming back is a charge like any other: over memory.max the fault
+ * makes room first (Linux mem_cgroup_swapin_charge). Let in unasked, 32 MB read
+ * back under an 8 MB limit left the cgroup 24 MB over it, and the next write
+ * found more to reclaim than its tries could and was killed with swap free. */
+int cgroup_swap_in_over(vm_space_t *vm, long n)
+{
+	uint64_t f = spin_lock_irq(&cg_lock);
+	int over = vm->mem_cg && vm->swap_charged >= n && cg_over(vm->mem_cg, n);
+	spin_unlock_irq(&cg_lock, f);
+	return over;
+}
+
+/* Back in RAM. Two faults at once, or one that had to come in, may take the
+ * cgroup over memory.max, as a page table does; the next fault there makes room. */
 void cgroup_swap_in(vm_space_t *vm, long n)
 {
 	uint64_t f = spin_lock_irq(&cg_lock);
@@ -637,14 +649,14 @@ int cgroup_uncharge_swap(vm_space_t *vm, long n)
 }
 
 /* The nearest cgroup, from vm's own up, that a charge of n would take over its
- * memory.max: the one whose subtree must make room. */
-void *cgroup_mem_over(vm_space_t *vm, void *cgp, long n)
+ * memory.max: the one whose subtree must make room, and by how many pages. */
+void *cgroup_mem_over(vm_space_t *vm, void *cgp, long n, long *pages)
 {
+	long by = 0;
 	uint64_t f = spin_lock_irq(&cg_lock);
-	cgroup_t *cg = vm->mem_cg ? vm->mem_cg : cgp ? (cgroup_t *)cgp : &cgroup_root, *over = NULL;
-	for (cgroup_t *c = cg; c && !over; c = c->parent)
-		if (c->mem_max >= 0 && c->mem_cur + n > c->mem_max) over = c;
+	cgroup_t *over = cg_over_by(vm->mem_cg ? vm->mem_cg : cgp ? (cgroup_t *)cgp : &cgroup_root, n, 0, &by);
 	spin_unlock_irq(&cg_lock, f);
+	if (pages) *pages = by;
 	return over;
 }
 

@@ -38,8 +38,10 @@ void swap_pte_dup(uint64_t e);        /* fork copied a swap entry */
 int  swap_pte_free(uint64_t e);       /* a swap entry left a page table; 1: its page is gone */
 int  anon_page_put(uint64_t pa);      /* pmm_free for a user page; 1: gone, swap cache too */
 void anon_page_mark(uint64_t pa);     /* a private anonymous page: it may be swapped */
-int  swap_fault(vm_space_t *vs, uint64_t va, uint64_t e, int is_write);   /* 0, or -1 */
-int  swap_fault_at(vm_space_t *vs, uint64_t va);   /* swap the page at va in if it is out: 1 in, 0 not out, -1 */
+/* 0, -1, or FAULT_MEMCG: no room for it under the cgroup's memory.max (force: it
+ * comes in all the same, for a caller that cannot make room or do without) */
+int  swap_fault(vm_space_t *vs, uint64_t va, uint64_t e, int force);
+int  swap_fault_at(vm_space_t *vs, uint64_t va, int force);   /* swap the page at va in if it is out: 1 in, 0 not out, -1 */
 int  swap_pte_at(vm_space_t *vs, uint64_t va);     /* 1: the page at va is out on swap */
 void swap_in_all(vm_space_t *vs);                  /* read every page vs has out back in (mlockall) */
 int  swap_user_retry(uint64_t uaddr, size_t len);  /* a user access with IRQs off failed: read

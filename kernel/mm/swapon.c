@@ -261,7 +261,7 @@ static int unuse_space(vm_space_t *vs, unsigned idx)
 		if (va >= USER_END) return 0;
 		if (fatal_signal_pending(task_current())) return -EINTR;
 		/* a page that cannot come in (PROT_NONE, no memory) stays: swapoff ends EBUSY */
-		if (e && swap_fault(vs, at, e, 0) != 0) va = at + PAGE_SIZE;
+		if (e && swap_fault(vs, at, e, 1) != 0) va = at + PAGE_SIZE;
 	}
 }
 

@@ -400,9 +400,9 @@ static int swap_install(vm_space_t *vs, uint64_t va, uint64_t e, uint64_t pa)
 	return 1;
 }
 
-int swap_fault(vm_space_t *vs, uint64_t va, uint64_t e, int is_write)
+int swap_fault(vm_space_t *vs, uint64_t va, uint64_t e, int force)
 {
-	(void)is_write;   /* a write to a shared page faults again and copies */
+	if (!force && cgroup_swap_in_over(vs, PAGE_SIZE)) return FAULT_MEMCG;
 	uint64_t pa = 0;
 	unsigned psi = psi_enter(PSI_MEM);         /* a swap-in is a memory stall */
 	int r = swap_in_page(e, &pa, va);
@@ -430,7 +430,7 @@ int swap_user_retry(uint64_t uaddr, size_t len)
 	uint64_t f = irq_save();
 	irq_enable();
 	for (uint64_t va = uaddr & PAGE_MASK; va < uaddr + len; va += PAGE_SIZE)
-		if (swap_fault_at(p->vm, va) == 1) got = 1;
+		if (swap_fault_at(p->vm, va, 1) == 1) got = 1;
 	irq_restore(f);
 	return got;
 }
@@ -449,14 +449,14 @@ void swap_in_all(vm_space_t *vs)
 			va += PAGE_SIZE;
 		}
 		spin_unlock_irq(&vs->fault_lock, lf);
-		if (e && swap_fault(vs, at, e, 0) != 0) va = at + PAGE_SIZE;   /* cannot: go on */
+		if (e && swap_fault(vs, at, e, 1) != 0) va = at + PAGE_SIZE;   /* cannot: go on */
 	}
 }
 
 /* Swap drain (kswapd, Ranix): read pages that are out back in while memory is
  * plentiful, a few at a time, so swap empties without a swapoff or a reboot.
  * The hand goes round the processes as reclaim's clock does; a page that cannot
- * come in (PROT_NONE, an I/O error) is passed over. */
+ * come in (PROT_NONE, an I/O error, a cgroup at memory.max) is passed over. */
 static int      drain_proc;
 static uint64_t drain_va, drain_total;
 
@@ -507,7 +507,7 @@ int swap_pte_at(vm_space_t *vs, uint64_t va)
 	return out;
 }
 
-int swap_fault_at(vm_space_t *vs, uint64_t va)
+int swap_fault_at(vm_space_t *vs, uint64_t va, int force)
 {
 	va &= PAGE_MASK;
 	uint64_t lf = spin_lock_irq(&vs->fault_lock);
@@ -515,5 +515,5 @@ int swap_fault_at(vm_space_t *vs, uint64_t va)
 	uint64_t e = pte ? *pte : 0;
 	spin_unlock_irq(&vs->fault_lock, lf);
 	if (!swp_pte_is(e)) return 0;
-	return swap_fault(vs, va, e, 0) == 0 ? 1 : -1;
+	return swap_fault(vs, va, e, force) == 0 ? 1 : -1;
 }

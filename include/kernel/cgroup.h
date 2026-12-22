@@ -42,9 +42,10 @@ void cgroup_vm_release(vm_space_t *vm);     /* last reference gone */
 /* memory.swap.current: a page of vm's that goes out moves its charge to swap
  * and back when it comes in, so a cgroup at memory.max makes room by swapping */
 void cgroup_swap_out(vm_space_t *vm, long n);
+int  cgroup_swap_in_over(vm_space_t *vm, long n);   /* n back from swap would pass memory.max */
 void cgroup_swap_in(vm_space_t *vm, long n);
 int  cgroup_uncharge_swap(vm_space_t *vm, long n);  /* 1: it was charged as swap */
-void *cgroup_mem_over(vm_space_t *vm, void *cg, long n);   /* the cgroup a charge of n would exceed, or NULL */
+void *cgroup_mem_over(vm_space_t *vm, void *cg, long n, long *pages);   /* the cgroup a charge of n would exceed, or NULL; by how many pages */
 int  cgroup_vm_within(vm_space_t *vm, void *cg);          /* vm is charged inside cg's subtree */
 void cgroup_handle_high(void);   /* the current task over memory.high: reclaim, then throttle (may sleep) */
 /* the page cache: a page charged to the current task's cgroup, which is held

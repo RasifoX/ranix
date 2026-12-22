@@ -380,7 +380,16 @@ static void t_memcg(void)
 		int cur = read_int("/cgroup/swapcg/memory.current");
 		int sw = read_int("/cgroup/swapcg/memory.swap.current");
 		size_t bad = bad_pages(p, pages, 11);   /* reading back swaps in, and out again */
-		dprintf(pfd[1], "%d %d %zu\n", cur, sw, bad);
+		int back = read_int("/cgroup/swapcg/memory.current");
+		fill(p, pages, 12);                     /* and it can still write */
+		bad += bad_pages(p, pages, 12);
+		/* half the limit: more to give back than one try's worth */
+		snprintf(b, sizeof b, "%ld", max / 2);
+		put_file("/cgroup/swapcg/memory.max", b);
+		fill(p, pages, 13);
+		bad += bad_pages(p, pages, 13);
+		int low = read_int("/cgroup/swapcg/memory.current");
+		dprintf(pfd[1], "%d %d %zu %d %d\n", cur, sw, bad, back, low);
 		_exit(0);
 	}
 	close(pfd[1]);
@@ -391,9 +400,11 @@ static void t_memcg(void)
 	char line[96] = { 0 };
 	ssize_t n = read(pfd[0], line, sizeof line - 1);
 	close(pfd[0]);
-	int cur = -1, sw = -1; size_t bad = 1;
-	if (n > 0) sscanf(line, "%d %d %zu", &cur, &sw, &bad);
+	int cur = -1, sw = -1, back = -1, low = -1; size_t bad = 1;
+	if (n > 0) sscanf(line, "%d %d %zu %d %d", &cur, &sw, &bad, &back, &low);
 	CHECK(cur >= 0 && cur <= max + (2L << 20), "memory.current %d after 32 MB, limit %ld", cur, max);
+	CHECK(back >= 0 && back <= max + (2L << 20), "memory.current %d after reading it all back, limit %ld", back, max);
+	CHECK(low >= 0 && low <= max / 2 + (2L << 20), "memory.current %d after the limit went to %ld", low, max / 2);
 	CHECK(sw >= 16L << 20, "memory.swap.current %d, want most of the 32 MB", sw);
 	CHECK(bad == 0, "%zu pages came back wrong", bad);
 	CHECK(read_int("/cgroup/swapcg/memory.swap.current") == 0, "memory.swap.current %d after exit",
