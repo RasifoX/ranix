@@ -1744,6 +1744,7 @@ check "c-epollet"     "OK" "$(timeout 40 /bin/test_epollet 2>&1 | last)"
 check "c-scmfds"      "OK" "$(timeout 15 /bin/test_scmfds 2>&1 | last)"
 check "c-avx"         "OK" "$(timeout 30 /bin/test_avx 2>&1 | tail -1 | cut -c1-2)"
 check "c-dsp"         "OK" "$(timeout 15 /bin/test_dsp 2>&1 | last)"
+check "c-dspptr"      "OK" "$(timeout 20 /bin/test_dspptr 2>&1 | last)"
 # the test VM's first HDA controller has no codec, its second has the output one
 # (as an Acer Nitro: the GPU's HDMI controller first, the Realtek behind the AMD one):
 # the driver must go on to the second

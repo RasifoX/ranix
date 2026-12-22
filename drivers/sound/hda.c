@@ -149,6 +149,7 @@ static spinlock_t verb_lock = SPINLOCK_INIT;   /* one verb in the rings at a tim
 static uint32_t wpos;            /* next byte to write, modulo RING */
 static uint64_t written, played; /* totals, bytes */
 static uint64_t accepted;        /* bytes taken from the writer: its own clock never jumps */
+static uint64_t told;            /* how much of it GETOPTR's ptr has shown as heard */
 static uint32_t frag_bytes = CHUNK, frag_count = NCHUNK - 1;   /* what the program asked for */
 static uint32_t lastpos;
 static int running, opened, held;  /* held: SETTRIGGER stopped output, the data waits */
@@ -476,7 +477,7 @@ static void drain(void)
 static void stop(void)
 {
 	uint64_t fl = spin_lock_irq(&lock);
-	accepted = 0;                    /* a reset starts ALSA's pointer over at zero */
+	accepted = told = 0;             /* a reset starts ALSA's pointer over at zero */
 	held = 0;
 	idle_since = 0;
 	if (running) {
@@ -596,17 +597,24 @@ static int hda_ioctl(vfs_file_t *f, uint32_t c, uint64_t arg)
 	case DSP_GETOPTR: {
 		/* What the program has written and been heard. It never passes what was
 		 * written, also when the ring ran on with silence: ALSA's delay is that
-		 * difference and Firefox asserts it is not negative. */
+		 * difference and Firefox asserts it is not negative.
+		 * ptr is a place in the buffer: a whole buffer heard between two looks is
+		 * the same place again, and ALSA's oss plugin, which reads nothing else,
+		 * then waits for good for room it has. So one look never shows a whole
+		 * buffer; the next one shows the rest. */
 		int o[3];
 		uint32_t limit = frag_bytes * frag_count;
 		uint64_t fl = spin_lock_irq(&lock);
 		track();
 		uint64_t inflight = written > played ? written - played : 0;
 		uint64_t heard = accepted > inflight ? accepted - inflight : 0;
+		uint64_t most = told + limit - (uint32_t)chans * 2;
+		told = heard < most ? heard : most;
+		uint32_t at = (uint32_t)(told % limit);
 		spin_unlock_irq(&lock, fl);
 		o[0] = (int)heard;
 		o[1] = (int)(heard / frag_bytes);
-		o[2] = (int)(heard % limit);
+		o[2] = (int)at;
 		return copy_to_user((void *)arg, o, sizeof o) ? -14 : 0;
 	}
 	default:
@@ -631,7 +639,7 @@ static int hda_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 	int busy = opened;
 	if (!busy) opened = 1;
 	if (!busy) {
-		accepted = 0;
+		accepted = told = 0;
 		frag_bytes = CHUNK;
 		frag_count = NCHUNK - 1;
 	}
