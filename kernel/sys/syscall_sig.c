@@ -249,10 +249,12 @@ static long sys_rt_sigtimedwait(const uint64_t *uset, void *uinfo, const linux_t
 			}
 			break;
 		}
+		/* the time is up: that is the answer, also with another signal pending.
+		 * A zero timeout does not wait, so nothing can interrupt it. */
+		if (late) { ret = -EAGAIN; break; }
 		/* one of set that came after the look is no interruption: unblocked, it
 		 * counted as one, and the call gave EINTR with its signal pending */
 		if (task_has_actionable_signal_but(set)) { ret = -EINTR; break; }
-		if (late) { ret = -EAGAIN; break; }
 		/* one of set posted between the look above and here is seen there */
 		task_sleep_unless_sigs_until_ns(set, uto ? end : 0);
 	}

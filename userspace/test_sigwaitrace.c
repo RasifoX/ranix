@@ -10,12 +10,14 @@
  * every round, so some sends land between the child's look and its sleep.
  * A child that misses it is ended by its alarm. 3000 rounds each of kill,
  * sigqueue and a timed wait (which must return the signal within a second, not
- * at its timeout). OK. */
+ * at its timeout). A zero timeout does not wait: under a storm of another signal,
+ * with a handler, it still says EAGAIN and never EINTR. OK. */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <signal.h>
 #include <unistd.h>
+#include <errno.h>
 #include <time.h>
 #include <sys/wait.h>
 
@@ -60,6 +62,32 @@ static int round_one(int how, int jitter)
 	return WEXITSTATUS(st) ? -3 : 0;
 }
 
+static volatile sig_atomic_t storm;
+static void on_usr2(int sig) { (void)sig; storm++; }
+
+/* how many of the polls said anything but EAGAIN */
+static int poll_in_storm(void)
+{
+	struct timespec none = { 0, 0 };
+	sigset_t s;
+	sigemptyset(&s);
+	sigaddset(&s, SIGUSR1);
+	sigprocmask(SIG_BLOCK, &s, NULL);
+	signal(SIGUSR2, on_usr2);
+	pid_t me = getpid(), c = fork();
+	if (c == 0) for (;;) if (kill(me, SIGUSR2)) _exit(0);
+	if (c < 0) return -1;
+	int wrong = 0;
+	time_t end = time(NULL) + 10;
+	while (storm < 20000 && time(NULL) < end)
+		if (sigtimedwait(&s, NULL, &none) != -1 || errno != EAGAIN) wrong++;
+	kill(c, SIGKILL);
+	while (waitpid(c, NULL, 0) < 0 && errno == EINTR) ;
+	signal(SIGUSR2, SIG_DFL);
+	sigprocmask(SIG_UNBLOCK, &s, NULL);
+	return wrong;
+}
+
 int main(void)
 {
 	static const char *const name[3] = { "kill", "sigqueue", "sigtimedwait" };
@@ -77,6 +105,8 @@ int main(void)
 			fails++;
 		}
 	}
+	int wrong = poll_in_storm();
+	if (wrong) { printf("FAIL zero timeout: %d not EAGAIN\n", wrong); fails++; }
 	puts(fails ? "FAIL" : "OK");
 	return 0;
 }
