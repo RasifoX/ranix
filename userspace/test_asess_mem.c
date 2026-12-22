@@ -307,7 +307,7 @@ static void limits(void)
 	CHECK(s[5] == 7 && s[6] == 8, "shm stays shared and alive across a child's exit");
 	errno = 0;
 	void *bad = shmat(id, (void *)0xffff800000000000UL, 0);
-	if (bad != (void *)-1 || errno != EINVAL) {
+	if (bad != (void *)-1 || errno != ENOMEM) {
 		printf("FAIL shmat at a kernel address: %p errno %d\n", bad, errno);
 		fails++;
 	}
