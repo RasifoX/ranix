@@ -15,6 +15,7 @@
 #include <kernel/errno.h>
 #include <kernel/fscred.h>
 #include <kernel/capabilities.h>
+#include <kernel/poll.h>
 
 
 typedef struct {
@@ -43,9 +44,7 @@ typedef struct {
     wait_queue_t  wr_wait;
     wait_queue_t  open_wait;   /* FIFO open rendezvous (wait for the other end) */
     vfs_file_t   *async_rd;    /* the read end that asked for O_ASYNC, told when data comes */
-    uint64_t      in_gen;      /* data arrived or the last writer left: an EPOLLIN edge */
-    uint64_t      out_gen;     /* a page came free or the last reader left: an EPOLLOUT edge */
-    uint8_t       polled;      /* poll, select or epoll has looked at it: readiness changes go to poll_wq */
+    struct poll_src src;       /* who polls either end */
     /* pipe2(O_DIRECT), Linux's packet mode: each write of up to PIPE_BUF is one
      * packet, a read takes one packet and drops what did not fit; at most
      * PIPE_PKT_MAX packets wait, as Linux's 16 pipe buffers */
@@ -62,25 +61,6 @@ typedef struct {
 static inline pipe_t *file_pipe(const vfs_file_t *file)
 {
     return file->priv ? file->priv : file->inode->priv;
-}
-
-/* Readiness changes reach poll_wq only for a pipe someone polls. poll_notify_key
- * walks every poller in the system under one IRQs-off lock; a pipe nobody polls
- * (a shell pipeline, ctxsw's ping-pong) paid that on every write and read.
- * polled is set under pipe->lock by pipe_poll and pipe_poll_gens, which every
- * poller runs before it sleeps, and read after the writer's own pipe->lock
- * section: a poller that looked first is seen, one that looks later sees the data. */
-static inline void pipe_notify(pipe_t *pipe)
-{
-    if (__atomic_load_n(&pipe->polled, __ATOMIC_ACQUIRE)) poll_notify_key(pipe);
-}
-
-/* The sleeper queued itself under pipe->lock (sleep_on_locked), and the change it
- * waits for was made under pipe->lock just before: a queue seen empty after that
- * section has nobody to wake, and anyone queued is woken outside pipe->lock. */
-static inline void pipe_wake(wait_queue_t *q)
-{
-    if (__atomic_load_n(&q->first, __ATOMIC_ACQUIRE)) wake_up(q);
 }
 
 /* /proc/sys/fs/pipe-max-size: what F_SETPIPE_SZ grants without CAP_SYS_RESOURCE */
@@ -180,10 +160,9 @@ static void ring_taken(pipe_t *pipe, uint32_t n)
     pipe->count -= n;
     /* the read that makes it writable again is the writer's edge */
     int now_writable = !was_writable && pipe_writable(pipe);
-    if (now_writable) pipe->out_gen++;
     spin_unlock_irq(&pipe->lock, f);
-    pipe_wake(&pipe->wr_wait);
-    if (now_writable) pipe_notify(pipe);   /* an epoll/poll writer waits on poll_wq, not wr_wait */
+    wake_up(&pipe->wr_wait);
+    if (now_writable) poll_src_wake(&pipe->src, POLLOUT_SET);
 }
 
 /* n bytes were copied into the ring at head: they are the readers' now, in
@@ -199,11 +178,10 @@ static void ring_given(pipe_t *pipe, uint32_t n)
     }
     pipe->head = (pipe->head + n) & (pipe->size - 1);
     pipe->count += n;
-    pipe->in_gen++;
     vfs_file_t *async_rd = pipe->async_rd;
     spin_unlock_irq(&pipe->lock, f);
-    pipe_wake(&pipe->rd_wait);
-    pipe_notify(pipe);
+    wake_up(&pipe->rd_wait);
+    poll_src_wake(&pipe->src, POLLIN_SET);
     vfs_file_sigio(async_rd);
 }
 
@@ -385,6 +363,15 @@ static ssize_t pipe_write(vfs_file_t *file, const void *buf, size_t len)
     return (ssize_t)written;
 }
 
+/* The last reader or writer of a pipe left: its other side hears of it. pipe->lock held. */
+static void pipe_side_gone(pipe_t *pipe)
+{
+    if (!pipe->readers == !pipe->writers) return;
+    wake_up(&pipe->rd_wait);
+    wake_up(&pipe->wr_wait);
+    poll_src_gone(&pipe->src);
+}
+
 /* The pipe's inode is the pipe's own (cached = 1): the last end frees it here.
  * So no end's file may reach it after this returns: the other end may be
  * closing on another CPU and free it the moment the lock drops. file->inode is
@@ -399,13 +386,10 @@ static int pipe_close(vfs_file_t *file)
     uint64_t f = spin_lock_irq(&pipe->lock);
 
     int acc = file->flags & 3;           /* O_RDWR: a reopened end counts as both */
-    if (acc != O_WRONLY && pipe->readers > 0) { if (--pipe->readers == 0) pipe->out_gen++; }
-    if (acc != O_RDONLY && pipe->writers > 0) { if (--pipe->writers == 0) pipe->in_gen++; }
+    if (acc != O_WRONLY && pipe->readers > 0) pipe->readers--;
+    if (acc != O_RDONLY && pipe->writers > 0) pipe->writers--;
     if (pipe->async_rd == file) pipe->async_rd = NULL;
-
-    wake_up(&pipe->rd_wait);
-    wake_up(&pipe->wr_wait);
-    poll_notify();
+    pipe_side_gone(pipe);
 
     if (pipe->readers == 0 && pipe->writers == 0) {
         spin_unlock_irq(&pipe->lock, f);
@@ -419,43 +403,34 @@ static int pipe_close(vfs_file_t *file)
     return 0;
 }
 
-static void pipe_poll_gens(vfs_file_t *file, uint64_t *in_gen, uint64_t *out_gen)
-{
-    pipe_t *pipe = file_pipe(file);
-    if (!pipe) { *in_gen = *out_gen = 0; return; }
-    if (!__atomic_load_n(&pipe->polled, __ATOMIC_ACQUIRE)) {   /* set under the lock: see pipe_notify */
-        uint64_t f = spin_lock_irq(&pipe->lock);
-        pipe->polled = 1;
-        spin_unlock_irq(&pipe->lock, f);
-    }
-    *in_gen  = __atomic_load_n(&pipe->in_gen, __ATOMIC_RELAXED);
-    *out_gen = __atomic_load_n(&pipe->out_gen, __ATOMIC_RELAXED);
-}
-
 static int pipe_poll(vfs_file_t *file)
 {
     pipe_t *pipe = file_pipe(file);
     uint64_t f = spin_lock_irq(&pipe->lock);
-    pipe->polled = 1;   /* pipe_notify: from now on its changes reach poll_wq */
     uint32_t avail = pipe->count;
-    uint32_t free  = pipe->size - avail;
+    int room = pipe_writable(pipe);
     spin_unlock_irq(&pipe->lock, f);
     int acc = file->flags & 3;
     int r = 0;
     if (acc != O_WRONLY) {
-        if (avail > 0) r |= 0x0001; /* POLLIN  */
+        if (avail > 0) r |= POLLIN_SET;
         /* no writer: POLLHUP, and POLLIN only while data is left, as Linux's
          * pipe_poll (LTP poll03). poll and epoll report POLLHUP unasked and
          * select counts it readable, so a reader still sees its EOF. */
-        if (pipe->writers == 0) r |= 0x0010;
+        if (pipe->writers == 0) r |= POLLHUP;
     }
     if (acc != O_RDONLY) {
         /* writable with a page free, as Linux's page-sized slots give (and
          * POSIX's PIPE_BUF): a half-read full pipe is not writable yet */
-        if (free >= PIPE_BUF_SIZE || free == pipe->size) r |= 0x0004; /* POLLOUT, as pipe_writable */
-        if (pipe->readers == 0) r |= 0x0008; /* POLLERR: write end with no reader */
+        if (room) r |= POLLOUT_SET;
+        if (pipe->readers == 0) r |= POLLERR; /* write end with no reader */
     }
     return r;
+}
+
+static struct poll_src *pipe_poll_src(vfs_file_t *file)
+{
+    return &file_pipe(file)->src;
 }
 
 #define FIONREAD 0x541B
@@ -491,14 +466,13 @@ static int pipe_open_again(vfs_inode_t *in, vfs_file_t *file, int flags)
 int vfs_is_anon_pipe(const vfs_inode_t *in) { return in && in->fops == &pipe_fops; }
 
 static vfs_fops_t pipe_fops = {
-    .poll_keyed = 1,
     .takes_async = 1,
     .open  = pipe_open_again,
     .read  = pipe_read,
     .write = pipe_write,
     .close = pipe_close,
     .poll  = pipe_poll,
-    .poll_gens = pipe_poll_gens,
+    .poll_src = pipe_poll_src,
     .ioctl = pipe_ioctl,
 };
 
@@ -552,6 +526,7 @@ static pipe_t *fifo_get(vfs_inode_t *in)
         wait_queue_init(&made->rd_wait);
         wait_queue_init(&made->wr_wait);
         wait_queue_init(&made->open_wait);
+        poll_src_init(&made->src);
         made->fifo_sb  = in->i_sb;
         made->fifo_ino = in->ino;
         made->fifo_gen = gen;
@@ -634,27 +609,24 @@ static int fifo_close(vfs_file_t *file)
     file->priv = NULL;
     uint64_t f = spin_lock_irq(&pipe->lock);
     int acc = file->flags & 3;
-    if (acc != O_WRONLY && pipe->readers > 0 && --pipe->readers == 0) pipe->out_gen++;
+    if (acc != O_WRONLY && pipe->readers > 0) pipe->readers--;
+    if (acc != O_RDONLY && pipe->writers > 0) pipe->writers--;
     if (pipe->async_rd == file) pipe->async_rd = NULL;
-    if (acc != O_RDONLY && pipe->writers > 0 && --pipe->writers == 0) pipe->in_gen++;
-    wake_up(&pipe->rd_wait);
-    wake_up(&pipe->wr_wait);
+    pipe_side_gone(pipe);
     wake_up(&pipe->open_wait);
     spin_unlock_irq(&pipe->lock, f);
-    poll_notify();
     fifo_put(pipe);
     return 0;
 }
 
 static vfs_fops_t fifo_fops = {
-    .poll_keyed = 1,
     .takes_async = 1,
     .open  = fifo_open,
     .read  = pipe_read,
     .write = pipe_write,
     .close = fifo_close,
     .poll  = pipe_poll,
-    .poll_gens = pipe_poll_gens,
+    .poll_src = pipe_poll_src,
     .ioctl = pipe_ioctl,
 };
 
@@ -680,6 +652,7 @@ int vfs_pipe(int pipefd[2], int flags)
     pipe->wr_mutex = (mutex_t)MUTEX_INIT;
     wait_queue_init(&pipe->rd_wait);
     wait_queue_init(&pipe->wr_wait);
+    poll_src_init(&pipe->src);
 
     vfs_inode_t *inode = kmalloc(sizeof(*inode));
     if (!inode) {
@@ -920,8 +893,8 @@ long pipe_fcntl_size(vfs_file_t *file, int set, unsigned long arg)
     pipe->order  = order;
     pipe->tail   = 0;
     pipe->head   = pipe->count % size;
-    pipe->out_gen++;
     wake_up(&pipe->wr_wait);
+    poll_src_wake(&pipe->src, POLLOUT_SET);
     spin_unlock_irq(&pipe->lock, f);
     mutex_unlock(&pipe->rd_mutex);
     mutex_unlock(&pipe->wr_mutex);
@@ -930,7 +903,6 @@ long pipe_fcntl_size(vfs_file_t *file, int set, unsigned long arg)
     cgroup_file_release(oldcg, old_size);   /* no owner: nothing was charged for it */
     if (grow < 0) pipe_account(pipe->acct_uid, grow);
     pipe->acct_pages = 1u << order;
-    poll_notify_key(pipe);
     return size;
 }
 
