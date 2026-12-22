@@ -37,6 +37,7 @@
 #include <kernel/net/net.h>
 #include <kernel/net/udp.h>
 #include <kernel/mm/heap.h>
+#include <kernel/mm/pages.h>
 #include <kernel/fs/devfs.h>
 #include <uapi/rescue.h>
 #include <kernel/sysrq.h>
@@ -144,7 +145,7 @@ static void make_nonce(uint8_t out[16])
 /* ── replies ───────────────────────────────────────────────────────────────── */
 #define RBUF_MAX   (48 * 1024)
 #define CHUNK      1100
-static char rbuf[RBUF_MAX];            /* serialized by net_poll's single runner */
+static char *rbuf;                     /* serialized by net_poll's single runner; made with the first key */
 
 static void send_raw(netdev_t *dev, uint32_t ip, uint16_t port, const char *s, size_t n)
 {
@@ -470,7 +471,7 @@ int rescue_udp_rx(netdev_t *dev, uint32_t src_ip, uint16_t src_port, const uint8
 	{ int i = 0; for (; i < 23 && cmd[i]; i++) st_last_cmd[i] = cmd[i]; st_last_cmd[i] = 0; }
 	kprintf(KERN_WARN "rescue: '%s' from %u.%u.%u.%u%s\n", st_last_cmd, src_ip >> 24, (src_ip >> 16) & 255,
 	        (src_ip >> 8) & 255, src_ip & 255, key == rx_tkey ? " (test key)" : "");
-	kout_t o; kout_init(&o, rbuf, sizeof rbuf);
+	kout_t o; kout_init(&o, rbuf, RBUF_MAX);
 	run_cmd(&o, cmd);
 	char nh[33]; hexenc(nh, nv, 16);
 	send_body(dev, src_ip, src_port, key, nh, rbuf, o.len);
@@ -523,11 +524,16 @@ static ssize_t rdev_write(vfs_file_t *f, const void *buf, size_t len)
 	int test = strncmp(b, "testkey ", 8) == 0;
 	const char *h = test ? b + 8 : (strncmp(b, "key ", 4) == 0 ? b + 4 : 0);
 	if (!h || strlen(h) != 64 || hexdec(k, h, 32)) return -EINVAL;
+	/* the replies' buffer now, not when a command comes: memory may be what is wrong then */
+	char *fresh = rbuf ? NULL : pages_zalloc(RBUF_MAX);
+	if (!rbuf && !fresh) return -ENOMEM;
 	uint64_t fl = spin_lock_irq(&rx_lock);
+	if (!rbuf) { rbuf = fresh; fresh = NULL; }
 	if (test) { memcpy(rx_tkey, k, 32); rx_tkey_until = kernel_ticks + 120 * TIMER_HZ; }
 	else      { memcpy(rx_key, k, 32); rx_key_set = 1; }
 	for (int i = 0; i < NNONCE; i++) rx_nonce[i].until = 0;
 	spin_unlock_irq(&rx_lock, fl);
+	pages_free(fresh, RBUF_MAX);           /* another writer brought one first */
 	memset(k, 0, sizeof k);
 	kprintf(KERN_INFO "rescue: %s loaded, udp port %d\n", test ? "test key (120 s)" : "key", RESCUE_PORT);
 	return (ssize_t)want;

@@ -10,6 +10,7 @@
 #include <kernel/mm/buddy.h>
 #include <kernel/mm/heap.h>
 #include <kernel/mm/mmu.h>
+#include <kernel/mm/pages.h>
 #include <kernel/mm/pmm.h>
 #include <kernel/sync.h>
 #include <asm/mmu.h>
@@ -337,14 +338,18 @@ static void kb_sym(kmt_buf_t *b, void *a)
     if (nm) { kb_s(b, nm); kb_s(b, "+"); kb_x(b, off); }
     else kb_x(b, (uint64_t)a);
 }
-static struct { void *by[4]; uint64_t n, bytes; } kmt_site[KMT_SITES];
+typedef struct { void *by[4]; uint64_t n, bytes; } kmt_site_t;
+static kmt_site_t *kmt_site;      /* 192 KB, made by the first report; kmt_lock */
 int kmt_report(char *buf, size_t sz)
 {
     kmt_buf_t b = { buf, sz };
     if (!kmt_tab) { kb_s(&b, "kmtrack off (boot with ranix.kmtrack)\n"); return (int)(sz - b.rem); }
     uint64_t other = 0, nsite = 0;
+    kmt_site_t *fresh = kmt_site ? NULL : pages_zalloc(KMT_SITES * sizeof(kmt_site_t));
+    if (!kmt_site && !fresh) { kb_s(&b, "no memory for the summary\n"); return (int)(sz - b.rem); }
     uint64_t f = spin_lock_irq(&kmt_lock);
-    memset(kmt_site, 0, sizeof kmt_site);
+    if (!kmt_site) { kmt_site = fresh; fresh = NULL; }
+    memset(kmt_site, 0, KMT_SITES * sizeof(kmt_site_t));
     for (uint64_t i = 0; i <= kmt_mask; i++) {
         kmt_ent_t *e = &kmt_tab[i];
         if (!e->ptr) continue;
@@ -359,6 +364,7 @@ int kmt_report(char *buf, size_t sz)
     }
     uint64_t used = kmt_used, dropped = kmt_dropped;
     spin_unlock_irq(&kmt_lock, f);
+    pages_free(fresh, KMT_SITES * sizeof(kmt_site_t));   /* another report made it first */
     kb_s(&b, "live "); kb_u(&b, used, 0); kb_s(&b, " sites "); kb_u(&b, nsite, 0);
     kb_s(&b, " other "); kb_u(&b, other, 0); kb_s(&b, " dropped "); kb_u(&b, dropped, 0); kb_s(&b, "\n");
     for (int line = 0; line < 60 && b.rem > 200; line++) {     /* the 60 largest, by count */

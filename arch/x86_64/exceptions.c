@@ -186,13 +186,15 @@ void exc_dispatch(arch_context_t *ctx)
 /* ---- sampling profiler: where the CPUs are, at every timer interrupt ----
  * /dev/prof: write 1 to start (the buffer empties), 0 to stop, read the samples:
  * 24 bytes each: rip, caller, pid, cpu. For finding what eats a live machine. */
+#include <kernel/errno.h>
 #include <kernel/fs/devfs.h>
+#include <kernel/mm/pages.h>
 #include <kernel/proc.h>
 #include <kernel/vfs.h>
 #include <asm/cpu.h>
 #define PROF_N (1U << 16)
 typedef struct { uint64_t rip, caller; uint32_t pid; uint32_t cpu; } prof_t;
-static prof_t prof_buf[PROF_N];
+static prof_t *prof_buf;       /* 1.5 MB, made at the first start and kept for the readers */
 static volatile uint32_t prof_n;
 static volatile int prof_on;
 
@@ -271,7 +273,7 @@ void prof_sample(arch_context_t *ctx)
 static ssize_t prof_read(vfs_file_t *f, void *buf, size_t len)
 {
 	size_t have = (size_t)prof_n * sizeof(prof_t);
-	if (have > sizeof prof_buf) have = sizeof prof_buf;
+	if (have > PROF_N * sizeof(prof_t)) have = PROF_N * sizeof(prof_t);
 	if ((size_t)f->pos >= have) return 0;
 	if (len > have - (size_t)f->pos) len = have - (size_t)f->pos;
 	if (fop_copy_to(buf, (uint8_t *)prof_buf + f->pos, len)) return -14;
@@ -285,6 +287,12 @@ static ssize_t prof_write(vfs_file_t *f, const void *buf, size_t len)
 	char c = 0;
 	if (len && fop_copy_from(&c, buf, 1)) return -14;
 	/* '1' starts, '0' stops; anything else (the newline of echo, written apart) leaves it */
+	if (c == '1' && !prof_buf) {
+		prof_t *b = pages_zalloc(PROF_N * sizeof(prof_t)), *had = NULL;
+		if (!b) return -ENOMEM;
+		if (!__atomic_compare_exchange_n(&prof_buf, &had, b, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+			pages_free(b, PROF_N * sizeof(prof_t));   /* another writer was as quick */
+	}
 	if (c == '1') { prof_n = 0; prof_on = 1; } else if (c == '0') prof_on = 0;
 	return (ssize_t)len;
 }
