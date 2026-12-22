@@ -371,7 +371,8 @@ typedef struct {
     int write_record; /* one write is one record (/dev/kmsg): writev hands it all
                        * the pieces at once, as Linux's write_iter, not one each */
     int no_poll;      /* no poll method on Linux either: epoll_ctl ADD is EPERM (file_can_poll false) */
-    int poll_keyed;   /* its readiness changes come through poll_notify_key(inode->priv) */
+    int poll_keyed;   /* 1: its readiness changes come through poll_notify_key(inode->priv);
+                        * 2: the poll method names their key itself (poll_note_key) */
     int takes_async;  /* O_ASYNC can be set on it: a pipe, socket, terminal, input device
                        * (on Linux: has a fasync method). Elsewhere FIOASYNC is ENOTTY and
                        * F_SETFL ignores the flag */

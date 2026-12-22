@@ -215,6 +215,16 @@ static long sys_ioctl(int fd, uint32_t cmd, uint64_t arg)
 
 typedef struct { int fd; short events; short revents; } linux_pollfd_t;
 
+/* What a file is ready for, from its poll fop (always ready without one). The
+ * sleep that may follow depends on the keys noted on the way. */
+static int file_poll_bits(vfs_file_t *f)
+{
+	if (!f->inode || !f->inode->fops || !f->inode->fops->poll) return 0x0005;
+	int keyed = f->inode->fops->poll_keyed;
+	if (keyed != 2) poll_note_key(keyed ? f->inode->priv : NULL);
+	return f->inode->fops->poll(f);
+}
+
 static int fd_poll_bits(int fd)
 {
 	process_t  *p = task_current();
@@ -224,11 +234,7 @@ static int fd_poll_bits(int fd)
 		if (fd == 0) return uart_has_data() ? 0x0001 : 0;
 		return POLLNVAL;
 	}
-	int bits = 0x0005; /* regular file: always readable+writable */
-	if (f->inode->fops && f->inode->fops->poll) {
-		poll_note_key(f->inode->fops->poll_keyed ? f->inode->priv : NULL);
-		bits = f->inode->fops->poll(f);
-	}
+	int bits = file_poll_bits(f);
 	fput(f);
 	return bits;
 }
@@ -712,14 +718,6 @@ static long sys_epoll_ctl(int epfd, int op, int fd, linux_epoll_event_t *uevent)
 	if (target) fput(target);
 	fput(held);
 	return r;
-}
-
-/* What the watch's file is ready for, from its poll fop (always ready without one) */
-static int file_poll_bits(vfs_file_t *f)
-{
-	if (!f->inode || !f->inode->fops || !f->inode->fops->poll) return 0x0005;
-	poll_note_key(f->inode->fops->poll_keyed ? f->inode->priv : NULL);
-	return f->inode->fops->poll(f);
 }
 
 /* One watch looked at: the events to report (0 for none). ep->lock is not
