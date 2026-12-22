@@ -59,7 +59,11 @@ config PIPE_BUF_SIZE
 
 config CMDLINE_MAX
 	int "Kernel command line max length (bytes)"
-	default 512
+	default 2048
+	help
+	  Linux's COMMAND_LINE_SIZE on x86. A distribution's own line plus the
+	  partitions ranix.disk.rw names (45 bytes each) goes past 512, and what
+	  is past the end is lost without a word.
 
 config FUTEX_SLOTS
 	int "Max simultaneous futex waiters"
