@@ -314,6 +314,7 @@ fail:
 	fs_put(p->fs);
 	sighand_put(p->sighand);
 	if (p->kstack) kstack_free(p->kstack);
+	proc_free_parts(p);
 	buddy_free(VIRT_TO_PHYS(p), PCB_ORDER);
 	return -1;
 }
