@@ -94,6 +94,10 @@ typedef struct cpu_context {
 
 /* Get the current CPU's context structure. Implemented in arch/ */
 cpu_context_t *arch_get_cpu_ctx(void);
+#if defined(__KERNEL__) && defined(ARCH_CPU_CTX)
+/* inline in the kernel; the arch's function of that name stays for assembly */
+extern inline __attribute__((gnu_inline)) cpu_context_t *arch_get_cpu_ctx(void) { return ARCH_CPU_CTX(); }
+#endif
 
 /* SMP: how many CPUs the firmware lists (ACPI MADT, device tree); readies
  * what the secondaries need before they start */

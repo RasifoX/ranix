@@ -617,6 +617,9 @@ void       task_exit(void);
 void       proc_rusage_counts(process_t *p, int thread_only, uint64_t out[7], task_io_t *io);
 
 process_t *task_current(void);
+#if defined(__KERNEL__) && defined(ARCH_CURRENT)
+extern inline __attribute__((gnu_inline)) process_t *task_current(void) { return ARCH_CURRENT(); }
+#endif
 
 static inline void task_io_add(task_io_t *to, const task_io_t *of)
 {

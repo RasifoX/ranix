@@ -23,6 +23,26 @@ static inline void arch_sync_icache(uintptr_t va, size_t len) { (void)va; (void)
 /* the caches are coherent with every reader: nothing to write back */
 static inline void arch_clean_dcache(uintptr_t va, size_t len) { (void)va; (void)len; }
 
+/* This CPU's context and the task it runs, one load each (cpu_context_t's first
+ * two words). volatile: a task may be on another CPU after any switch. */
+#define ARCH_CPU_CTX()  ({ void *c_; __asm__ volatile("movq %%gs:0, %0" : "=r"(c_)); c_; })
+#define ARCH_CURRENT()  ({ void *t_; __asm__ volatile("movq %%gs:8, %0" : "=r"(t_)); t_; })
+
+/* Interrupts off and back. STI or CLI by the saved flag, not POPF, which is
+ * microcoded and costs as much as a locked instruction. */
+#define ARCH_IRQ_INLINE 1
+static inline uint64_t arch_irq_save(void)
+{
+	uint64_t flags;
+	__asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) :: "memory");
+	return flags;
+}
+static inline void arch_irq_restore(uint64_t flags)
+{
+	if (flags & 0x200) __asm__ volatile("sti" ::: "memory");   /* IF */
+	else __asm__ volatile("cli" ::: "memory");
+}
+
 static inline void arch_user_access_begin(void) { __asm__ volatile("" ::: "memory"); }
 static inline void arch_user_access_end(void)   { __asm__ volatile("" ::: "memory"); }
 

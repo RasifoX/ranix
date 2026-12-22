@@ -1151,9 +1151,10 @@ static long sys_getegid(void) { return (long)from_kgid(current_user_ns(), task_c
 static long sys_getppid(void)
 {
 	process_t *p = task_current();
-	process_t *parent = proc_get(p->ppid);
-	long r = parent ? (long)task_pid_nr_ns(parent, current_pid_ns()) : 0;
-	proc_put(parent);
+	pid_namespace_t *ns = current_pid_ns();
+	uint64_t f = spin_lock_irq(&sched_lock);
+	long r = (long)task_pid_nr_ns(proc_find_locked(p->ppid), ns);   /* 0 for none */
+	spin_unlock_irq(&sched_lock, f);
 	return r;
 }
 static long sys_gettid(void)  { return (long)task_vpid(task_current()); }

@@ -1608,6 +1608,7 @@ void vfs_task_exit(process_t *p)
 
 void vfs_volatile_release(process_t *p)
 {
+	if (!p->nvol) return;   /* only p adds to its list */
 	for (;;) {
 		/* taken off the list under the lock: from then on no other free finds
 		 * it there, and one still on it has not been freed by anyone */

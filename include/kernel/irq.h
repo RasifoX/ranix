@@ -36,5 +36,12 @@ void irq_disable(void);
 uint64_t irq_save(void);
 void irq_restore(uint64_t flags);
 int  irq_enabled(void);   /* 1 when this CPU takes interrupts now (arch) */
+#ifdef __KERNEL__
+#include <asm/arch.h>
+#ifdef ARCH_IRQ_INLINE
+extern inline __attribute__((gnu_inline)) uint64_t irq_save(void) { return arch_irq_save(); }
+extern inline __attribute__((gnu_inline)) void irq_restore(uint64_t flags) { arch_irq_restore(flags); }
+#endif
+#endif
 
 #endif

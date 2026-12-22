@@ -64,9 +64,7 @@ int pci_msi_attach(uint8_t bus, uint8_t dev, uint8_t fn, irq_handler_t h, const 
 
 uint64_t irq_save(void)
 {
-	uint64_t flags;
-	__asm__ volatile("pushfq; pop %0; cli" : "=r"(flags));
-	return flags;
+	return arch_irq_save();
 }
 
 int irq_enabled(void)
@@ -78,5 +76,5 @@ int irq_enabled(void)
 
 void irq_restore(uint64_t flags)
 {
-	__asm__ volatile("push %0; popfq" :: "r"(flags) : "memory");
+	arch_irq_restore(flags);
 }

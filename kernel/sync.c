@@ -476,9 +476,12 @@ void spin_lock(spinlock_t *l)
 void spin_unlock(spinlock_t *l)
 {
 	if (spin_alone) return;   /* taken without a ticket, or never to be released */
+	/* Only the holder moves head: a store with release ordering hands over, no
+	 * locked instruction. The critical section is visible before it. */
+	uint32_t next = l->head + 1;
 	if (!spin_diag_on) {
 		l->owner = -1;
-		atomic_fetch_add32(&l->head, 1);
+		__atomic_store_n(&l->head, next, __ATOMIC_RELEASE);
 		return;
 	}
 	int self = (int)arch_get_cpu_ctx()->cpu_id;
@@ -498,15 +501,18 @@ void spin_unlock(spinlock_t *l)
 			}
 		if (sc->nheld > 0) sc->nheld--;
 	}
-	/* Advance now-serving to hand the lock to the next ticket in FIFO order.
-	 * atomic_fetch_add32 carries release ordering (stlxr / lock xadd), so the
-	 * critical section's writes are visible before the next waiter proceeds.
-	 * The owner is cleared after the hand-over, and only if the next holder has
-	 * not written its own yet: in between the lock reads as held by a CPU that
-	 * waits on nothing, never as nobody's, which the wait verdict would take
-	 * for a lost ticket if this vCPU stalled right there. */
-	atomic_fetch_add32(&l->head, 1);
-	atomic_cmpxchg32((volatile uint32_t *)&l->owner, (uint32_t)owner, (uint32_t)-1);
+	/* The owner is cleared before the hand-over, so the next holder's own is
+	 * never written over. In between the lock is nobody's with its ticket
+	 * served, which the wait verdict would take for a lost ticket if this vCPU
+	 * stalled right there: this CPU says it is inside a call on it, as while
+	 * it takes a ticket. */
+	spinlock_t *ow = sc->wait; uint32_t ot = sc->wait_ticket; int ok = sc->wait_known;
+	sc->wait_known = 0; sc->wait = l;
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+	l->owner = -1;
+	__atomic_store_n(&l->head, next, __ATOMIC_RELEASE);
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+	sc->wait = ow; sc->wait_ticket = ot; sc->wait_known = ok;
 }
 
 uint64_t spin_lock_irq(spinlock_t *l)

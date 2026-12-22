@@ -339,7 +339,8 @@ SRCS_ASM = $(SRCS_ARCH_ASM)
 # path forgets. clang before 16 takes the option only with its enabler.
 # tools/gate.sh keeps this in place.
 AUTOINIT := -ftrivial-auto-var-init=zero $(if $(shell $(CC) -Werror -ftrivial-auto-var-init=zero -fsyntax-only -x c /dev/null 2>/dev/null && echo y),,-enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang)
-CFLAGS = -ffreestanding -nostdlib -nostdinc -O2 -fno-strict-aliasing -Wall -Wformat=2 -Werror=format -Werror=format-nonliteral -Werror=int-conversion -fno-omit-frame-pointer -Wframe-larger-than=2304 -Werror=frame-larger-than $(AUTOINIT) $(ARCH_CFLAGS) $(INCLUDES) -MMD -MP
+# __KERNEL__: headers give the kernel its inline per-CPU access; a host test, built without it, stubs the calls
+CFLAGS = -D__KERNEL__ -ffreestanding -nostdlib -nostdinc -O2 -fno-strict-aliasing -Wall -Wformat=2 -Werror=format -Werror=format-nonliteral -Werror=int-conversion -fno-omit-frame-pointer -Wframe-larger-than=2304 -Werror=frame-larger-than $(AUTOINIT) $(ARCH_CFLAGS) $(INCLUDES) -MMD -MP
 LDFLAGS = -nostdlib $(LDFLAGS_ARCH)
 
 OBJS  = $(SRCS_C:%.c=$(BUILD_DIR)/%.o)

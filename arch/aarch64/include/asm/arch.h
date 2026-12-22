@@ -37,6 +37,9 @@ static inline void arch_clean_dcache(uintptr_t va, size_t len)
 	__asm__ volatile("dsb sy" ::: "memory");
 }
 
+/* this CPU's context (volatile: a task may be on another CPU after any switch) */
+#define ARCH_CPU_CTX()  ({ void *c_; __asm__ volatile("mrs %0, tpidr_el1" : "=r"(c_)); c_; })
+
 /* PAN enforcement is not on yet: the hooks every user access goes through */
 static inline void arch_user_access_begin(void) { __asm__ volatile("" ::: "memory"); }
 static inline void arch_user_access_end(void)   { __asm__ volatile("" ::: "memory"); }
