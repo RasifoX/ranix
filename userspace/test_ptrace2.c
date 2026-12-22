@@ -134,6 +134,29 @@ static int t_events(void)
 	return 0;
 }
 
+/* the words a tracer reads and writes are longs of the ABI, the event's message
+ * too: what stands behind one stays (the raw calls: libc's store in a local) */
+static volatile long word[3] = { 1, 2, 3 };
+
+static int t_words(void)
+{
+	pid_t c = fork();
+	if (c == 0) {
+		ptrace(PTRACE_TRACEME, 0, 0, 0);
+		raise(SIGSTOP);
+		_exit(word[1] == 20 && word[2] == 3 ? 0 : 13);
+	}
+	WANT(waitpid(c, &st, 0) == c && WSTOPSIG(st) == SIGSTOP);
+	long v[2] = { -1, -1 };
+	WANT(syscall(SYS_ptrace, (long)PTRACE_PEEKDATA, (long)c, &word[0], v) == 0 && v[0] == 1 && v[1] == -1);
+	WANT(syscall(SYS_ptrace, (long)PTRACE_POKEDATA, (long)c, &word[1], 20L) == 0);
+	v[0] = v[1] = -1;
+	WANT(syscall(SYS_ptrace, (long)PTRACE_GETEVENTMSG, (long)c, 0L, v) == 0 && v[1] == -1);
+	WANT(ptrace(PTRACE_CONT, c, 0, 0) == 0);
+	WANT(waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+	return 0;
+}
+
 /* The target is the tracer's sibling: wait must work without being its parent */
 static int t_attach(void)
 {
@@ -163,7 +186,7 @@ int main(int argc, char **argv)
 {
 	if (argc > 1 && !strcmp(argv[1], "exit0")) return 0;   /* the program t_events runs */
 	alarm(25);
-	if (t_syscalls() || t_signals() || t_events() || t_attach()) return 1;
+	if (t_syscalls() || t_words() || t_signals() || t_events() || t_attach()) return 1;
 	puts("OK");
 	return 0;
 }

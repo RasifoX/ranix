@@ -409,9 +409,11 @@ static long ptrace_info_req(process_t *p, process_t *tracee, long request, uint6
 		tracee->ptrace_options = (int)data;
 		return 0;
 
-	case PTRACE_GETEVENTMSG:
+	case PTRACE_GETEVENTMSG: {
 		if (tracee->tracer != (pid_t)p->pid) return -ESRCH;
-		return copy_to_user((void *)data, &tracee->ptrace_msg, sizeof(uint64_t)) ? -14 : 0;
+		unsigned long msg = (unsigned long)tracee->ptrace_msg;   /* the ABI's long */
+		return copy_to_user((void *)data, &msg, sizeof(msg)) ? -14 : 0;
+	}
 
 	case PTRACE_GETSIGINFO: {
 		if (tracee->tracer != (pid_t)p->pid) return -ESRCH;
@@ -620,8 +622,9 @@ static long ptrace_run_req(process_t *p, process_t *tracee, long request, uint64
 	}
 }
 
-/* Read or write one word of the tracee's memory; EIO where there is none, or
- * none a debugger may reach (Linux generic_ptrace_peekdata). */
+/* Read or write one word of the tracee's memory, a long of the ABI: a 32-bit
+ * debugger's breakpoint leaves the instruction after it alone. EIO where there
+ * is none, or none a debugger may reach (Linux generic_ptrace_peekdata). */
 static long ptrace_mem_req(process_t *p, process_t *tracee, long request, uint64_t addr, uint64_t data)
 {
 	switch (request) {
@@ -630,7 +633,7 @@ static long ptrace_mem_req(process_t *p, process_t *tracee, long request, uint64
 		if (tracee->tracer != (pid_t)p->pid) return -ESRCH;
 		vm_space_t *vm = proc_get_vm((pid_t)tracee->pid);   /* pinned */
 		if (!vm) return -ESRCH;
-		uint64_t val = 0;
+		unsigned long val = 0;
 		size_t got = vm_access_remote(vm, addr, &val, sizeof(val), 0);
 		vm_destroy(vm);
 		if (got != sizeof(val)) return -EIO;
@@ -645,9 +648,10 @@ static long ptrace_mem_req(process_t *p, process_t *tracee, long request, uint64
 		if (tracee->tracer != (pid_t)p->pid) return -ESRCH;
 		vm_space_t *vm = proc_get_vm((pid_t)tracee->pid);   /* pinned */
 		if (!vm) return -ESRCH;
-		size_t put = vm_access_remote(vm, addr, &data, sizeof(data), 1);
+		unsigned long val = (unsigned long)data;
+		size_t put = vm_access_remote(vm, addr, &val, sizeof(val), 1);
 		vm_destroy(vm);
-		return put == sizeof(data) ? 0 : -EIO;
+		return put == sizeof(val) ? 0 : -EIO;
 	}
 
 	default:
