@@ -110,16 +110,9 @@ void input_kbd_set_lockflags(uint8_t f)
 }
 
 /* The laptop's own sound keys: what a key does outside the console, by keycode */
-static void vol_mute(void)
-{
-    static int muted_at;
-    if (sound_volume()) { muted_at = sound_volume(); sound_set_volume(0); }
-    else sound_set_volume(muted_at ? muted_at : 60);
-}
-static void vol_down(void) { sound_set_volume(sound_volume() > 5 ? sound_volume() - 5 : 0); }
-static void vol_up(void)   { sound_set_volume(sound_volume() < 95 ? sound_volume() + 5 : 100); }
-static const struct { uint16_t code; void (*fn)(void); } key_actions[] = {
-    { 113 /* KEY_MUTE */, vol_mute }, { 114 /* KEY_VOLUMEDOWN */, vol_down }, { 115 /* KEY_VOLUMEUP */, vol_up },
+static const struct { uint16_t code, key; } key_actions[] = {
+    { 113 /* KEY_MUTE */, SOUND_KEY_MUTE }, { 114 /* KEY_VOLUMEDOWN */, SOUND_KEY_DOWN },
+    { 115 /* KEY_VOLUMEUP */, SOUND_KEY_UP },
 };
 
 /* One key for the console and event0, from any keyboard: what it types is the
@@ -131,7 +124,7 @@ static void kbd_console_key(uint16_t code, int down)
     vt_kbd_keycode(code, down);          /* K_MEDIUMRAW */
     if (down)
         for (unsigned i = 0; i < sizeof key_actions / sizeof key_actions[0]; i++)
-            if (key_actions[i].code == code) key_actions[i].fn();
+            if (key_actions[i].code == code) sound_key(key_actions[i].key);
     vt_kbd_event(code, down);
 }
 
