@@ -3369,6 +3369,7 @@ static long sys_getpeername(int fd, void *uaddr, uint32_t *addrlen)
 #define SO_BROADCAST    6
 #define SO_LINGER      13
 #define SO_PASSCRED    16
+#define SO_PASSSEC     34
 #define SO_PEERGROUPS  59   /* the peer's supplementary groups (AF_UNIX) */
 #define SO_PASSPIDFD   76   /* recvmsg gives the sender as a pidfd (SCM_PIDFD) */
 #define SO_PEERPIDFD   77   /* a pidfd of the peer (AF_UNIX) */
@@ -3728,6 +3729,7 @@ static long sys_setsockopt(int fd, int lv, int opt, const void *val, uint32_t le
 		case SO_ERROR: case SO_TYPE: case SO_ACCEPTCONN: case SO_PROTOCOL: case SO_DOMAIN:
 			return -ENOPROTOOPT;   /* read-only */
 		case SO_PASSCRED:   s->so_passcred = iv ? 1 : 0; return 0;
+		case SO_PASSSEC:    s->so_passsec = iv ? 1 : 0; return 0;
 		case SO_PASSPIDFD:  s->so_passpidfd = iv ? 1 : 0; return 0;
 		case SO_TIMESTAMP_OLD: case SO_TIMESTAMPNS_OLD:
 		case SO_TIMESTAMP_NEW: case SO_TIMESTAMPNS_NEW:
@@ -3974,6 +3976,7 @@ static long sys_getsockopt(int fd, int lv, int opt, void *val, uint32_t *len)
 		case SO_KEEPALIVE:  out = s->so_keepalive; break;
 		case SO_NO_CHECK:   out = s->so_no_check; break;
 		case SO_PASSCRED:   out = s->so_passcred; break;
+		case SO_PASSSEC:    out = s->so_passsec; break;
 		case SO_PASSPIDFD:  out = s->so_passpidfd; break;
 		case SO_TIMESTAMP_OLD: case SO_TIMESTAMPNS_OLD:
 		case SO_TIMESTAMP_NEW: case SO_TIMESTAMPNS_NEW:
@@ -4064,7 +4067,14 @@ static long sys_accept4(int fd, void *ua, uint32_t *al, int fl)
     /* dequeue under the lock — the net RX thread enqueues under it concurrently */
     socket_t *ns = sock_acceptq_take_locked(ls);
     spin_unlock_irq(&ls->recv_lock, af);
-    if (ls->domain == AF_UNIX) wake_up(&ls->accept_wq);   /* a connect() waiting for room */
+    if (ls->domain == AF_UNIX) {
+        wake_up(&ls->accept_wq);   /* a connect() waiting for room */
+        /* what the listener asks of each message, its connections ask too, from
+         * the first one on (Linux unix_sock_inherit_flags) */
+        ns->so_passcred  |= ls->so_passcred;
+        ns->so_passsec   |= ls->so_passsec;
+        ns->so_passpidfd |= ls->so_passpidfd;
+    }
 
     /* fill peer addr if requested */
     long nr = 0;

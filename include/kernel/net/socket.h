@@ -214,6 +214,8 @@ typedef struct socket {
     uint32_t  snd_timeo;        /* SO_SNDTIMEO in ticks, 0 = block forever */
     int       so_error;         /* pending error, read-and-cleared by SO_ERROR */
     uint8_t   so_passcred;      /* SO_PASSCRED as set; read back by getsockopt (crashpad checks it) */
+    uint8_t   so_passsec;       /* SO_PASSSEC as set: no security module labels tasks here, so there is
+                                 * no SCM_SECURITY to give, as on Linux without one */
     uint8_t   so_oobinline, so_broadcast, so_dontroute;   /* set, read back, no effect here */
     uint8_t   so_tstamp;        /* receive timestamps asked for: SO_TS_* bits */
     int       so_priority;
