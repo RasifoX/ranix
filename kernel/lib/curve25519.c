@@ -188,19 +188,20 @@ static void fe_sqr_mul(fe_t *o, const fe_t *a, int n, const fe_t *b)
 /* 1 / z = z^(p - 2), p - 2 = (2^250 - 1) 2^5 + 11. xN stands for z^(2^N - 1). */
 static void fe_invert(fe_t *o, const fe_t *z)
 {
-	fe_t z2, z9, z11, x5, x10, x20, x40, x50, x100, x200, x250;
-	fe_sqr(&z2, z);
-	fe_sqr_mul(&z9, &z2, 2, z);
-	fe_mul(&z11, &z9, &z2);
-	fe_sqr_mul(&x5, &z11, 1, &z9);
-	fe_sqr_mul(&x10, &x5, 5, &x5);
-	fe_sqr_mul(&x20, &x10, 10, &x10);
-	fe_sqr_mul(&x40, &x20, 20, &x20);
-	fe_sqr_mul(&x50, &x40, 10, &x10);
-	fe_sqr_mul(&x100, &x50, 50, &x50);
-	fe_sqr_mul(&x200, &x100, 100, &x100);
-	fe_sqr_mul(&x250, &x200, 50, &x50);
-	fe_sqr_mul(o, &x250, 5, &z11);
+	struct { fe_t z2, z9, z11, x5, x10, x20, x40, x50, x100, x200, x250; } p;
+	fe_sqr(&p.z2, z);
+	fe_sqr_mul(&p.z9, &p.z2, 2, z);
+	fe_mul(&p.z11, &p.z9, &p.z2);
+	fe_sqr_mul(&p.x5, &p.z11, 1, &p.z9);
+	fe_sqr_mul(&p.x10, &p.x5, 5, &p.x5);
+	fe_sqr_mul(&p.x20, &p.x10, 10, &p.x10);
+	fe_sqr_mul(&p.x40, &p.x20, 20, &p.x20);
+	fe_sqr_mul(&p.x50, &p.x40, 10, &p.x10);
+	fe_sqr_mul(&p.x100, &p.x50, 50, &p.x50);
+	fe_sqr_mul(&p.x200, &p.x100, 100, &p.x100);
+	fe_sqr_mul(&p.x250, &p.x200, 50, &p.x50);
+	fe_sqr_mul(o, &p.x250, 5, &p.z11);
+	ct_wipe(&p, sizeof(p));
 }
 
 typedef struct { fe_t x1, x2, z2, x3, z3, a, b, c, d, e; } ladder_t;

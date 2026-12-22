@@ -6,7 +6,10 @@
 #define CT_H
 
 /* Helpers for code that handles secrets: no branch and no memory index may
- * depend on one, and a secret does not stay behind on the stack. */
+ * depend on one, and what a function keeps of one (a key, a state, a key stream, a
+ * table of powers) it clears before it returns. Not cleared are the operands of a
+ * single multiplication, which the next one overwrites, and the copies a compiler
+ * makes in registers and spill slots, which C cannot reach. */
 #ifdef HOST_TEST
 #include <stddef.h>
 #include <stdint.h>

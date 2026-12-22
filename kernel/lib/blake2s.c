@@ -55,6 +55,8 @@ static void compress(blake2s_t *s, const uint8_t *p, uint32_t last)
 		mix(v, 3, 4, 9,  14, m[o[14]], m[o[15]]);
 	}
 	for (int i = 0; i < 8; i++) s->h[i] ^= v[i] ^ v[i + 8];
+	ct_wipe(m, sizeof(m));          /* a key, when the block was one */
+	ct_wipe(v, sizeof(v));
 }
 
 void blake2s_init(blake2s_t *s, size_t outlen, const void *key, size_t keylen)
