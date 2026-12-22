@@ -15,8 +15,8 @@
 
 struct input_event {
 	struct {
-		int64_t tv_sec;
-		int64_t tv_usec;
+		long tv_sec;    /* the ABI's long: 16 bytes in all on a 32-bit one, 24 on a 64-bit one */
+		long tv_usec;
 	} time;
 	uint16_t type;
 	uint16_t code;
