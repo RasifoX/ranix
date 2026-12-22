@@ -26,7 +26,8 @@ if [ -n "$ASAN" ]; then SAN="-fsanitize=address -fno-omit-frame-pointer"; ASAN_O
 sh "$T/scripts/genconfig.sh" "$T/defconfig" "$O/inc/generated/autoconf.h" "$O/auto.conf"
 K="-std=gnu11 -ffreestanding -nostdinc -O1 -g -fno-strict-aliasing -w -I$T/include -I$T/drivers -I$T -I$T/arch/$A/include -I$O/inc"
 objs=
-for f in kernel/fs/ext2.c kernel/fs/ext4_csum.c kernel/fs/ext4_xattr.c kernel/lib/crc32c.c tests/ext4rw_host/kstubs.c \
+for f in kernel/fs/ext2.c kernel/fs/ext4_csum.c kernel/fs/ext4_xattr.c kernel/lib/acl.c kernel/lib/crc32c.c \
+         tests/ext4rw_host/kstubs.c \
          tests/ext4rw_host/scenario.c tests/ext4rw_host/extents.c tests/ext4rw_host/xattrs.c; do
 	$CC $K $SAN -c "$T/$f" -o "$O/$(basename "$f" .c).o"
 	objs="$objs $O/$(basename "$f" .c).o"
@@ -72,6 +73,11 @@ fs() {   # name mkfs-command...: one filesystem, all stages
 		n=$((n + 1))
 	done
 	[ $n -gt 10 ] || bad "only $n attributes to compare"
+	stage "$img" acl
+	# debugfs reads the disk's version 1 and gives version 2, without the ids of the
+	# entries that have none
+	debugfs -R "ea_get -f $W/ea /inh/f system.posix_acl_access" "$img" >/dev/null 2>&1
+	[ "$(od -An -v -tx1 "$W/ea" | tr -d ' \n')" = 0200000001000600000000000200070007000000040005000000000010000400000000002000000000000000 ] || bad "/inh/f's ACL on the disk: $(od -An -tx1 "$W/ea")"
 	also=
 	# One block for two files: debugfs shares none, so its own is given to a second
 	# file and counted twice (without checksums only: it cannot redo them).
@@ -95,7 +101,7 @@ fs() {   # name mkfs-command...: one filesystem, all stages
 	fi
 	"$@" "$W/small" 8M >/dev/null 2>&1
 	stage "$W/small" full
-	echo "[$name] linux random full: e2fsck clean, checksums match, debugfs reads the same $n values$also"
+	echo "[$name] linux random acl full: e2fsck clean, checksums match, debugfs reads the same $n values$also"
 }
 
 pids=

@@ -42,6 +42,8 @@ int   fs_capable(const fs_cred_t *c, uid_t iuid, gid_t igid, int cap);
 /* Linux generic_permission: mask (FS_MAY_*) against mode, then the DAC
  * capabilities. 0 or -EACCES. */
 int   fs_permission(const fs_cred_t *c, mode_t mode, uid_t iuid, gid_t igid, int mask);
+/* its second half: what the mode bits or an ACL refuse, do the DAC capabilities give? */
+int   fs_cap_override(const fs_cred_t *c, mode_t mode, uid_t iuid, gid_t igid, int mask);
 /* the current task owns the inode or holds CAP_FOWNER over it */
 int   fs_owner_or_capable(uid_t iuid, gid_t igid);
 /* setfsuid moved the fsuid away from or back to 0: the filesystem

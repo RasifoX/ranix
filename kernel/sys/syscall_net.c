@@ -987,6 +987,8 @@ static int unix_may_connect(const char *kp)
     if (vfs_stat(kp, &vs) != 0 || (vs.mode & 0170000) != 0140000) return 0;
     fs_cred_t c;
     fs_cred_task(task_current(), &c);
+    vfs_dentry_t *d = vs.has_acl ? vfs_dentry_resolve(kp) : NULL;
+    if (d && d->inode) return vfs_inode_permission(&c, d->inode, FS_MAY_WRITE);
     return fs_permission(&c, vs.mode, vs.uid, vs.gid, FS_MAY_WRITE);
 }
 

@@ -295,10 +295,9 @@ static int xattr_ns(const char *name)
 	if (!strncmp(name, "user.", 5))     return 1;
 	if (!strncmp(name, "trusted.", 8))  return 2;
 	if (!strncmp(name, "security.", 9)) return 2;
-	/* system.* (POSIX ACLs): Ranix has no ACLs, so no filesystem takes them,
-	 * as on Linux mounted noacl: EOPNOTSUPP for everyone. cp -p reads that
-	 * as "no ACL" and uses chmod; the EPERM it got made apt-key, as _apt,
-	 * fail to copy the archive keyrings, and apt update reject Debian. */
+	/* of system.* the POSIX ACLs alone; a filesystem without them says so
+	 * itself (EOPNOTSUPP, for everyone: cp -p reads it as "no ACL") */
+	if (vfs_is_acl(name)) return 3;
 	return 0; /* unknown namespace → EOPNOTSUPP */
 }
 
@@ -333,7 +332,8 @@ static void xattr_put(vfs_inode_t *in, int own) { if (own) vfs_inode_free(in); }
  *   - no change on an immutable or append-only inode (EPERM);
  *   - security.*: anyone reads; a change needs CAP_SETFCAP for
  *     security.capability, CAP_SYS_ADMIN for the rest (EPERM);
- *   - system.*: not here at all (no ACLs): EOPNOTSUPP, see xattr_ns;
+ *   - system.posix_acl_*: anyone reads; the owner or CAP_FOWNER changes them
+ *     (vfs_acl_setxattr);
  *   - trusted.*: CAP_SYS_ADMIN, without it a change is EPERM and a read finds
  *     nothing (ENODATA);
  *   - user.*: only on regular files and directories (elsewhere EPERM, ENODATA);
@@ -342,8 +342,9 @@ static void xattr_put(vfs_inode_t *in, int own) { if (own) vfs_inode_free(in); }
 static int xattr_permission(vfs_inode_t *in, const char *name, int wr)
 {
 	process_t *cp = task_current();
-	if (!xattr_ns(name)) return -EOPNOTSUPP;   /* system.*, unknown */
+	if (!xattr_ns(name)) return -EOPNOTSUPP;
 	if (wr && (IS_IMMUTABLE(in) || IS_APPEND(in))) return -EPERM;
+	if (vfs_is_acl(name)) return 0;
 	if (!strncmp(name, "security.", 9)) {
 		int cap = !strcmp(name, "security.capability") ? CAP_SETFCAP : CAP_SYS_ADMIN;
 		return !wr || !cp || capable_task(cp, cap) ? 0 : -EPERM;
@@ -391,11 +392,11 @@ out:
 
 static long xattr_get_inode(vfs_inode_t *in, const char *kname, void *uval, size_t size)
 {
-	if (size == 0) return vfs_inode_getxattr(in, kname, NULL, 0);
+	if (size == 0) return vfs_xattr_get(in, kname, NULL, 0);
 	if (size > XATTR_VALUE_MAX) size = XATTR_VALUE_MAX;
 	void *kv = kmalloc(size);
 	if (!kv) return -ENOMEM;
-	ssize_t r = vfs_inode_getxattr(in, kname, kv, size);
+	ssize_t r = vfs_xattr_get(in, kname, kv, size);
 	if (r >= 0 && copy_to_user(uval, kv, (size_t)r) != 0) r = -14;
 	kfree(kv);
 	return r;
@@ -1075,9 +1076,9 @@ static long do_mknod(const char *kp, mode_t mode, uint64_t dev)
 {
 	int type = mode & 0xF000;
 	if (type == 0x1000 /* S_IFIFO */) return vfs_mkfifo(kp, mode);
-	/* the umask applies to every node, as Linux; a socket node needs no CAP_MKNOD
-	 * (vfs_mknod) and was refused with EINVAL (LTP mknod07 wants EACCES, EROFS) */
-	mode_t perm = mode & 07777 & ~fs_umask_of(task_current());
+	/* a socket node needs no CAP_MKNOD (vfs_mknod) and was refused with EINVAL
+	 * (LTP mknod07 wants EACCES, EROFS) */
+	mode_t perm = mode & 07777;
 	if (type == 0x2000 /* S_IFCHR */ || type == 0x6000 /* S_IFBLK */)
 		return vfs_mknod(kp, (mode_t)type | perm, (dev_t)dev);
 	if (type == 0xC000 /* S_IFSOCK */) return vfs_mknod(kp, (mode_t)type | perm, 0);

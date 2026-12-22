@@ -4,9 +4,10 @@
  * A file's owner copying its permissions as cp -p does: the POSIX ACL
  * attribute (system.posix_acl_access) is set (Linux with ACLs) or not
  * supported (EOPNOTSUPP: a filesystem without them, and cp falls back to
- * chmod), never refused with EPERM. Ranix has no ACLs and said EPERM to
+ * chmod), never refused with EPERM. Ranix had no ACLs then and said EPERM to
  * anyone but root: apt-key, run as _apt, failed to copy the archive keyrings
  * and Debian's apt update called every repository signature invalid.
+ * What an ACL does is in test_posixacl.c.
  * Root; runs the check as an unprivileged user. FAIL lines, then OK or FAIL. */
 #define _GNU_SOURCE
 #include <errno.h>

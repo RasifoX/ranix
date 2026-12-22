@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 #include <kernel/vfs.h>
+#include <kernel/vfs_acl.h>
 #include <kernel/hal.h>
 #include <kernel/kprintf.h>
 #include <kernel/mm/buddy.h>
@@ -486,6 +487,7 @@ typedef struct devfs_entry {
 	uid_t               uid;     /* root unless chown'd (udev, logind's seat ACLs) */
 	int                 hidden;  /* hardware gone: not looked up, not listed */
 	uint64_t            ino;     /* given once (devfs_entry_ino), the same in lookup and readdir */
+	vfs_inode_t        *ea;      /* holds its extended attributes and ACL, NULL: never had one */
 } devfs_entry_t;
 
 
@@ -653,6 +655,8 @@ static vfs_inode_t *devfs_inode_for(devfs_entry_t *e)
 	in->priv_static = 1; /* e->priv is caller/driver-owned, not this inode's to free */
 	in->iops = attr_major_of(e->rdev) ? &devfs_node_iops   /* its owner is live (pts) */
 	                                  : &devfs_plain_iops;
+	in->posixacl = in->iops == &devfs_plain_iops;
+	if (e->ea) vfs_inode_copy_acl(in, e->ea);
 	return in;
 }
 
@@ -854,22 +858,70 @@ static vfs_iops_t devfs_node_iops = { .stat = devfs_stat };
  * input, /dev/kvm group kvm, /dev/dri/card* group video, by the names in the
  * distribution's /etc/group; the change was lost, and with it the desktop's
  * access to the keyboard and the GPU (Casper Debian, 12-15). */
+static devfs_entry_t *devfs_entry_of(const vfs_inode_t *in)
+{
+	for (devfs_entry_t *e = devfs_list; e; e = e->next)
+		if (e->ino == in->ino) return e;
+	return NULL;
+}
+
+/* Extended attributes and the ACL are kept there too, on an in-core list whose
+ * inode only holds it: logind gives the seat's user the sound cards, /dev/kvm and
+ * the GPU by an ACL (udev's uaccess), as on Linux's devtmpfs. */
+static int devfs_node_setxattr(vfs_inode_t *in, devfs_entry_t *e, const vfs_iattr_t *a)
+{
+	vfs_inode_t *ea = __atomic_load_n(&e->ea, __ATOMIC_ACQUIRE), *none = NULL;
+	if (!ea) {
+		if (!(ea = kmalloc(sizeof(*ea)))) return -ENOMEM;
+		memset(ea, 0, sizeof(*ea));
+		if (!__atomic_compare_exchange_n(&e->ea, &none, ea, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+			kfree(ea);
+			ea = none;   /* another task's was first */
+		}
+	}
+	vfs_iattr_t x = *a;
+	x.valid &= ATTR_XATTR_SET | ATTR_XATTR_REMOVE;
+	int r = vfs_iattr_apply(ea, &x);
+	if (!r) vfs_inode_copy_acl(in, ea);
+	return r;
+}
+
 static int devfs_node_setattr(vfs_inode_t *in, const vfs_iattr_t *a)
 {
-	int r = vfs_iattr_apply(in, a);
-	if (r || !(a->valid & (ATTR_MODE | ATTR_UID | ATTR_GID))) return r;
+	devfs_entry_t *e = devfs_entry_of(in);
+	vfs_iattr_t rest = *a;
+	rest.valid &= ~(uint32_t)(ATTR_XATTR_SET | ATTR_XATTR_REMOVE);
+	if (rest.valid != a->valid) {
+		int r = e ? devfs_node_setxattr(in, e, a) : -ENOENT;
+		if (r) return r;
+	}
+	vfs_iattr_apply(in, &rest);
+	if (!e || !(a->valid & (ATTR_MODE | ATTR_UID | ATTR_GID))) return 0;
 	uint64_t f = spin_lock_irq(&devfs_add_lock);
-	for (devfs_entry_t *e = devfs_list; e; e = e->next)
-		if (e->ino == in->ino) {
-			e->uid = in->uid;
-			e->gid = in->gid;
-			e->mode = (e->mode & 0xF000) | (in->mode & 07777);
-			break;
-		}
+	e->uid = in->uid;
+	e->gid = in->gid;
+	e->mode = (e->mode & 0xF000) | (in->mode & 07777);
 	spin_unlock_irq(&devfs_add_lock, f);
 	return 0;
 }
-static vfs_iops_t devfs_plain_iops = { .setattr = devfs_node_setattr };
+
+static ssize_t devfs_node_getxattr(vfs_inode_t *in, const char *name, void *val, size_t size)
+{
+	devfs_entry_t *e = devfs_entry_of(in);
+	return e && e->ea ? vfs_inode_getxattr(e->ea, name, val, size) : -ENODATA;
+}
+
+static ssize_t devfs_node_listxattr(vfs_inode_t *in, char *list, size_t size)
+{
+	devfs_entry_t *e = devfs_entry_of(in);
+	return e && e->ea ? vfs_inode_listxattr(e->ea, list, size) : 0;
+}
+
+static vfs_iops_t devfs_plain_iops = {
+	.setattr   = devfs_node_setattr,
+	.getxattr  = devfs_node_getxattr,
+	.listxattr = devfs_node_listxattr,
+};
 void devfs_set_major_attr(unsigned major, void (*attr)(dev_t rdev, vfs_stat_t *out))
 {
 	attr_major = major;
@@ -923,6 +975,7 @@ static int devfs_static_has(vfs_inode_t *dir, const char *name)
 {
 	vfs_inode_t *in = lower_lookup(dir, name);
 	if (!in) return 0;
+	vfs_inode_free_xattrs(in);
 	kfree(in);   /* a fresh copy whose priv the inode does not own */
 	return 1;
 }

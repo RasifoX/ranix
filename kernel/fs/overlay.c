@@ -4,6 +4,7 @@
  */
 #include <kernel/fs/overlay.h>
 #include <kernel/vfs.h>
+#include <kernel/vfs_acl.h>
 #include <kernel/proc.h>
 #include <kernel/mm/heap.h>
 #include <kernel/lib/string.h>
@@ -46,6 +47,8 @@ static vfs_iops_t ovl_iops;
 static vfs_fops_t ovl_fops;
 static vfs_fops_t ovl_dir_fops;
 
+static vfs_inode_t *active_inode(ovl_inode_t *oi) { return oi->upper ? oi->upper : oi->lower; }
+
 /* a whiteout is a char device with rdev 0 (overlayfs convention) */
 static int is_whiteout(vfs_inode_t *in)
 {
@@ -82,7 +85,76 @@ static vfs_inode_t *ovl_make_inode(ovl_sb_t *sb, vfs_inode_t *upper, vfs_inode_t
 	vi->iops     = &ovl_iops;
 	vi->fops     = S_ISDIR(real->mode) ? &ovl_dir_fops : &ovl_fops;
 	vi->no_cache = 1;   /* merged view is computed per lookup, never cached */
+	/* what is made here is made in the upper layer, by its rules (the umask) */
+	vfs_inode_t *top = sb->upper_root ? sb->upper_root : real;
+	vi->posixacl = top->posixacl;
+	vfs_inode_copy_acl(vi, real);
 	return vi;
+}
+
+/* ── extended attributes ─────────────────────────────────────
+ * The layers have them; trusted.overlay.* is an overlay's own and not shown. */
+static int ovl_private(const char *name) { return !strncmp(name, "trusted.overlay.", 16); }
+
+static ssize_t ovl_getxattr(vfs_inode_t *in, const char *name, void *val, size_t size)
+{
+	return ovl_private(name) ? -EOPNOTSUPP : vfs_inode_getxattr(active_inode(in->priv), name, val, size);
+}
+
+/* All of in's names in memory of its own, *n their length or the error */
+static char *names_dup(vfs_inode_t *in, ssize_t *n)
+{
+	char *l = NULL;
+	do {   /* again when one was added between the two calls */
+		if (l) kfree(l);
+		l = NULL;
+		if ((*n = vfs_inode_listxattr(in, NULL, 0)) <= 0) return NULL;
+		if (!(l = kmalloc((size_t)*n))) { *n = -ENOMEM; return NULL; }
+		*n = vfs_inode_listxattr(in, l, (size_t)*n);
+	} while (*n == -ERANGE);
+	return l;
+}
+
+static ssize_t ovl_listxattr(vfs_inode_t *in, char *list, size_t size)
+{
+	ssize_t n, out = 0;
+	char *all = names_dup(active_inode(in->priv), &n);
+	for (ssize_t i = 0, l; i < n; i += l) {
+		l = (ssize_t)strlen(all + i) + 1;
+		if (ovl_private(all + i)) continue;
+		if (size && (size_t)(out + l) > size) { n = -ERANGE; break; }
+		if (size) memcpy(list + out, all + i, (size_t)l);
+		out += l;
+	}
+	if (all) kfree(all);
+	return n < 0 ? n : out;
+}
+
+/* A copy has the attributes and ACLs of what it is a copy of, and not those its
+ * new directory's default ACL gave it. */
+static int copy_up_xattrs(vfs_inode_t *nu, vfs_inode_t *lo)
+{
+	static const char *const acls[] = { XATTR_ACL_ACCESS, XATTR_ACL_DEFAULT };
+	int r = 0;
+	for (int i = 0; i < 2; i++) {
+		vfs_iattr_t a = { .valid = ATTR_XATTR_REMOVE, .xname = acls[i] };
+		if (vfs_inode_getxattr(nu, acls[i], NULL, 0) > 0) vfs_inode_setattr(nu, &a);
+	}
+	ssize_t n;
+	char *all = names_dup(lo, &n);
+	for (ssize_t i = 0; i < n && !r; i += (ssize_t)strlen(all + i) + 1) {
+		ssize_t vl = ovl_private(all + i) ? -ENODATA : vfs_inode_getxattr(lo, all + i, NULL, 0);
+		if (vl < 0) continue;
+		char *v = kmalloc((size_t)vl + 1);
+		if (!v) { r = -ENOMEM; break; }
+		if (vl) vl = vfs_inode_getxattr(lo, all + i, v, (size_t)vl);
+		vfs_iattr_t a = { .valid = ATTR_XATTR_SET, .xname = all + i, .xval = v, .xlen = vl > 0 ? (size_t)vl : 0 };
+		if (vl >= 0) r = vfs_inode_setattr(nu, &a);
+		if (r == -EOPNOTSUPP) r = 0;   /* the upper filesystem has no place for it */
+		kfree(v);
+	}
+	if (all) kfree(all);
+	return r ? r : n < 0 ? (int)n : 0;
 }
 
 /* ── copy-up ─────────────────────────────────────────────── */
@@ -92,8 +164,10 @@ static vfs_inode_t *ovl_make_inode(ovl_sb_t *sb, vfs_inode_t *upper, vfs_inode_t
  * group, every permission bit (set-id ones too) and times. One rule for every
  * kind that is copied up. It runs after the data, so nothing the copy writes
  * can take a set-id bit away. */
-static int copy_up_attr(vfs_inode_t *nu, const vfs_inode_t *lo)
+static int copy_up_attr(vfs_inode_t *nu, vfs_inode_t *lo)
 {
+	int r = copy_up_xattrs(nu, lo);
+	if (r) return r;
 	vfs_iattr_t a;
 	memset(&a, 0, sizeof a);
 	a.valid = ATTR_MODE | ATTR_UID | ATTR_GID | ATTR_ATIME | ATTR_MTIME;
@@ -116,7 +190,7 @@ static void copy_up_undo(vfs_inode_t *up, const char *name, vfs_inode_t *nu, int
 
 /* Create dir `name` in upper_parent as a copy of lower and return its inode.
  * Made 0700 and given lower's attributes once it is there. */
-static vfs_inode_t *upper_copy_dir(vfs_inode_t *upper_parent, const char *name, const vfs_inode_t *lower)
+static vfs_inode_t *upper_copy_dir(vfs_inode_t *upper_parent, const char *name, vfs_inode_t *lower)
 {
 	if (!upper_parent || !upper_parent->iops || !upper_parent->iops->lookup) return NULL;
 	vfs_inode_t *ex = upper_parent->iops->lookup(upper_parent, name);
@@ -158,8 +232,6 @@ static int copy_up_file(ovl_inode_t *oi)
 }
 
 /* ── file ops (delegate to the active layer) ─────────────── */
-
-static vfs_inode_t *active_inode(ovl_inode_t *oi) { return oi->upper ? oi->upper : oi->lower; }
 
 /* An open overlay file: the layer it reads from, and what that layer's own
  * open left in its file (ext2 counts open files there, and its close uncounts
@@ -480,20 +552,27 @@ static int ovl_truncate(vfs_inode_t *inode, off_t len)
 static int ovl_setattr(vfs_inode_t *in, const vfs_iattr_t *a)
 {
 	ovl_inode_t *oi = in->priv;
-	vfs_iattr_apply(in, a);
-	if (!oi->upper && a->valid == ATTR_ATIME) return 0;   /* a read's atime does not copy up, as Linux's ovl_update_time */
-	if (!oi->upper) {
-		int r = S_ISDIR(in->mode) ? dir_copy_up(oi) : S_ISREG(in->mode) ? copy_up_file(oi) : 0;
-		if (r) return -ENOSPC;
-		if (!oi->upper) return 0;
-	}
-	return vfs_inode_setattr(oi->upper, a);
+	const uint32_t ea = ATTR_XATTR_SET | ATTR_XATTR_REMOVE;
+	if ((a->valid & ea) && ovl_private(a->xname)) return -EOPNOTSUPP;
+	/* a read's atime does not copy up, as Linux's ovl_update_time */
+	if (!oi->upper && a->valid != ATTR_ATIME &&
+	    (S_ISDIR(in->mode) ? dir_copy_up(oi) : S_ISREG(in->mode) ? copy_up_file(oi) : 0))
+		return -ENOSPC;
+	int r = oi->upper ? vfs_inode_setattr(oi->upper, a) : 0;
+	if (r) return r;
+	vfs_iattr_t rest = *a;
+	rest.valid &= ~ea;
+	vfs_iattr_apply(in, &rest);
+	vfs_inode_copy_acl(in, active_inode(oi));
+	return 0;
 }
 
 static vfs_iops_t ovl_iops = {
 	.fsync    = ovl_fsync,
 	.release  = ovl_release,
 	.setattr  = ovl_setattr,
+	.getxattr = ovl_getxattr,
+	.listxattr = ovl_listxattr,
 	.lookup   = ovl_lookup,
 	.create   = ovl_create,
 	.mkdir    = ovl_mkdir,

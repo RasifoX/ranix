@@ -198,6 +198,7 @@ typedef struct {
     uint8_t  blocks_known;   /* else st_blocks is derived from the size (vfs_stat_blocks) */
     uint8_t  unlinked;       /* no name left (open after unlink, O_TMPFILE): st_nlink is 0 */
     uint8_t  rmdir_own;      /* a directory whose filesystem decides if rmdir may take it (inode's) */
+    uint8_t  has_acl;        /* mode is not all: vfs_inode_permission has to be asked */
     uint32_t blksize;        /* st_blksize: the filesystem's block (Linux i_blkbits); 0: 4096 */
     uint64_t attributes;     /* statx STATX_ATTR_* the file has, and those its filesystem can report */
     uint64_t attributes_mask;
@@ -471,6 +472,8 @@ typedef struct vfs_inode {
     uint32_t     exec_files; /* running images read from it as they are touched (kernel/elf.c,
                               * vfs_deny_write): no new writer, ETXTBSY, as Linux's */
     void        *xattrs;    /* extended attributes: vfs_xattr_t list (NULL if none) */
+    struct vfs_acl *acl;    /* the access ACL in force, NULL: none (kernel/vfs_acl.h) */
+    uint8_t      posixacl;  /* the filesystem keeps ACLs and takes the umask off itself (Linux IS_POSIXACL) */
     int64_t      atime, mtime, ctime;
     uint32_t     atime_nsec, mtime_nsec, ctime_nsec;
     void        *flock_ex;   /* vfs_file holding an exclusive flock, or NULL */
@@ -1019,8 +1022,13 @@ int     vfs_inode_setxattr(vfs_inode_t *in, const char *name, const void *val, s
 ssize_t vfs_inode_getxattr(vfs_inode_t *in, const char *name, void *val, size_t size);
 ssize_t vfs_inode_listxattr(vfs_inode_t *in, char *list, size_t size);
 int     vfs_inode_removexattr(vfs_inode_t *in, const char *name);
-/* setxattr, and removexattr with flags -1, on any filesystem; stamps ctime */
+/* The calls, on any filesystem and with ACLs: getxattr; setxattr, and removexattr with
+ * flags -1, which stamp ctime. Who may was asked before. */
+ssize_t vfs_xattr_get(vfs_inode_t *in, const char *name, void *val, size_t size);
 int     vfs_xattr_change(vfs_inode_t *in, const char *name, const void *val, size_t len, int flags);
+void    vfs_iattr_ctime(vfs_iattr_t *a);   /* and ctime, now */
+/* mode without S_ISGID when the caller is neither in in's group nor has CAP_FSETID */
+mode_t  vfs_sgid_allowed(vfs_inode_t *in, mode_t mode);
 void    vfs_inode_free_xattrs(vfs_inode_t *in);
 
 /* A filesystem type. fill makes a mount of it: 0, or -errno, which mount(2)

@@ -31,11 +31,11 @@ if [ -n "$EXT4RW_ASAN" ]; then SAN="-fsanitize=address -fno-omit-frame-pointer";
 # the driver as the kernel builds it: its own headers, freestanding
 sh "$T/scripts/genconfig.sh" "$T/defconfig" "$O/inc/generated/autoconf.h" "$O/auto.conf"
 K="-std=gnu11 -ffreestanding -nostdinc -O1 -g -fno-strict-aliasing -w -I$T/include -I$T/drivers -I$T -I$T/arch/$A/include -I$O/inc"
-for f in kernel/fs/ext2.c kernel/fs/ext4_csum.c kernel/fs/ext4_xattr.c kernel/lib/crc32c.c tests/ext4rw_host/kstubs.c tests/ext4rw_host/scenario.c tests/ext4rw_host/extents.c tests/ext4rw_host/xattrs.c; do
+for f in kernel/fs/ext2.c kernel/fs/ext4_csum.c kernel/fs/ext4_xattr.c kernel/lib/acl.c kernel/lib/crc32c.c tests/ext4rw_host/kstubs.c tests/ext4rw_host/scenario.c tests/ext4rw_host/extents.c tests/ext4rw_host/xattrs.c; do
 	$CC $K $SAN -c "$T/$f" -o "$O/$(basename "$f" .c).o"
 done
 $CC -std=gnu11 -O1 -g -Wall $SAN -c "$D/hostio.c" -o "$O/hostio.o"
-$CC $SAN -Wl,--wrap=crc32c_update "$O"/ext2.o "$O"/ext4_csum.o "$O"/ext4_xattr.o "$O"/crc32c.o "$O"/kstubs.o "$O"/scenario.o "$O"/extents.o "$O"/xattrs.o "$O"/hostio.o -o "$O/ext4rw"
+$CC $SAN -Wl,--wrap=crc32c_update "$O"/ext2.o "$O"/ext4_csum.o "$O"/ext4_xattr.o "$O"/acl.o "$O"/crc32c.o "$O"/kstubs.o "$O"/scenario.o "$O"/extents.o "$O"/xattrs.o "$O"/hostio.o -o "$O/ext4rw"
 $CC -std=gnu11 -O2 -Wall "$D/cutpower.c" -o "$O/cutpower"
 $CC -std=gnu11 -O2 -Wall -DHOST_TEST -I"$T" -I"$T/include" "$T/tests/host_ext4csum.c" "$T/kernel/fs/ext4_csum.c" \
 	"$T/kernel/lib/crc32c.c" -o "$O/ext4csum"
@@ -65,6 +65,13 @@ echo small > "$O/small"
 	echo "cd /"
 } > "$O/populate"
 
+# EXT4RW_ONLY="PATTERN...": the filesystems so named, for several runs side by side
+only() {
+	[ -n "$EXT4RW_ONLY" ] || return 0
+	set -f; for w in $EXT4RW_ONLY; do case $1 in $w) set +f; return 0 ;; esac; done
+	set +f; return 1
+}
+
 fails=0
 fsck_clean() {   # image what
 	if ! e2fsck -fn "$1" > "$O/fsck.out" 2>&1; then
@@ -72,6 +79,7 @@ fsck_clean() {   # image what
 	fi
 }
 variant() {   # name mode mkfs-command...
+	only "$1" || return 0
 	name=$1 mode=$2; shift 2
 	img="$O/$name.img"
 	if ! "$@" "$img" 64M >/dev/null 2>&1; then echo "[$name] skipped: $* not supported here"; return 0; fi
@@ -143,6 +151,7 @@ drv() {   # img mode [expected exit status]: the driver, its output kept short
 }
 
 linuxvar() {   # name file: an image Linux made and mounted
+	only "$1" || return 0
 	src="$JV/$2"; img="$O/$1.img"
 	[ -f "$src" ] || { echo "[$1] skipped: no $src"; return 0; }
 	cp "$src" "$img"
@@ -185,6 +194,7 @@ region() {   # img start which: the N blocks at start equal this file?
 
 # the pending log is replayed at mount, then the namespace scenario runs on top
 jtx_variant() {   # name version mkfs-args
+	only "$1" || return 0
 	name=$1 ver=$2; shift 2
 	jtx_make "$name" "$ver" 2 "$@" || { echo "[$name] skipped"; return 0; }
 	echo "[$name]"
@@ -203,6 +213,7 @@ jtx_variant() {   # name version mkfs-args
 # the commit checksum of the second transaction is wrong: it and nothing after it is
 # replayed; the first is
 jbad_commit() {   # name version mkfs-args
+	only "$1" || return 0
 	name=$1 ver=$2; shift 2
 	jtx_make "$name" "$ver" 2 "$@" || { echo "[$name] skipped"; return 0; }
 	echo "[$name]"
@@ -227,6 +238,7 @@ jbad_commit() {   # name version mkfs-args
 # one data block's copy in the log is damaged: Linux skips that block, replays the
 # rest and fails the recovery (the log stays for e2fsck)
 jbad_tag() {   # name version mkfs-args
+	only "$1" || return 0
 	name=$1 ver=$2; shift 2
 	jtx_make "$name" "$ver" 1 "$@" || { echo "[$name] skipped"; return 0; }
 	echo "[$name]"
@@ -263,6 +275,7 @@ nwrong() {   # img: of the N blocks tx1 wrote at B, how many differ
 # checksummed log: the log Ranix wrote is checked, replayed by e2fsck (Linux's
 # jbd2 code) and by Ranix's own mount
 jcrash() {   # name n source-image-or-mkfs-args...
+	only "$1" || return 0
 	name=$1 n=$2; shift 2
 	img="$O/$name.img"
 	if [ "$1" = "-" ]; then
@@ -363,6 +376,7 @@ want_depth() {   # img name path min [max]
 }
 
 estages() {   # name mkfs-args size: the stages, with the depth the tree must have between them
+	only "$1" || return 0
 	name=$1 size=$2; shift 2
 	img="$O/x-$name.img"
 	"$@" "$img" "$size" >/dev/null 2>&1 || { echo "[$name] skipped: $* not supported here"; return 0; }
@@ -394,6 +408,7 @@ estages() {   # name mkfs-args size: the stages, with the depth the tree must ha
 # stop short without losing what was written; unwritten blocks that need a tree
 # block to be split off fail cleanly
 efull() {   # name mkfs-args
+	only "$1" || return 0
 	name=$1; shift
 	img="$O/x-$name.img"
 	"$@" "$img" 8M >/dev/null 2>&1 || { echo "[$name] skipped"; return 0; }
@@ -405,6 +420,7 @@ efull() {   # name mkfs-args
 
 # files Linux made: adopted into the model, then written over, grown, cut
 elinux() {   # name image
+	only "$1" || return 0
 	src="$JV/$2"; img="$O/x-$1.img"
 	[ -f "$src" ] || { echo "[$1] skipped: no $src"; return 0; }
 	cp "$src" "$img"
@@ -473,6 +489,7 @@ cut_check() {   # img what promises...
 	"$O/cutpower" check "$O/files" "$@" || { echo "FAIL: $cw: an fsync's promise is broken"; fails=$((fails + 1)); return 1; }
 }
 ecut() {   # name mode[@of how many of the last writes and flushes, else all] size mkfs-command...
+	only "$1" || return 0
 	name=$1 stage=${2%@*} last=${2#*@} size=$3; shift 3
 	img="$O/c-$name.img"
 	"$@" "$img" "$size" >/dev/null 2>&1 || { echo "[$name] skipped: $* not supported here"; return 0; }

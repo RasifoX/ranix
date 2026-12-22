@@ -20,6 +20,7 @@
 #include <kernel/cgroup.h>
 #include <kernel/elf.h>
 #include <kernel/vfs.h>
+#include <kernel/vfs_acl.h>
 #include <kernel/sysvipc.h>
 #include <kernel/cmdline.h>
 #include <kernel/hal.h>

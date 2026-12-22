@@ -1055,6 +1055,11 @@ check "c-ext2uid"         "OK"                 "$(timeout 30 /bin/test_ext2uid /
 # extended attributes are on the disk: there after a remount, through every name
 XA=$(timeout 30 /bin/test_extxattr /dev/nvme0n1 /mnt2 2>&1); echo "$XA" | grep FAIL: | sed 's/^/  extxattr: /'
 check "c-extxattr"        "OK"                 "$(echo "$XA" | last)"
+# POSIX ACLs: what they grant, what chmod and a default ACL do; kept on the disk, and in memory
+PA=$(timeout 60 /bin/test_posixacl /mnt2 /dev/nvme0n1 ext2 2>&1); echo "$PA" | grep FAIL: | sed 's/^/  posixacl: /'
+check "c-posixacl"        "OK"                 "$(echo "$PA" | last)"
+check "c-posixacl-tmp"    "OK"                 "$(timeout 60 /bin/test_posixacl /tmp 2>&1 | last)"
+check "c-posixacl-dev"    "OK"                 "$(timeout 60 /bin/test_posixacl /dev 2>&1 | last)"
 check "c-mounttwice"      "OK"                 "$(timeout 30 /bin/test_mounttwice /dev/nvme0n1 /mnt2 2>&1 | last)"
 check "c-preadrace-ext2" "OK"                 "$(timeout 60 /bin/test_preadrace /mnt2 1 2>&1 | last)"
 # mapped pages go to the disk when they changed, not at every flush

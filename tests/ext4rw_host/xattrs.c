@@ -14,9 +14,12 @@
  *          change through one leaves the other as it was
  *   old    /e0 and /e28: large inodes whose i_extra_isize is 0 (their room was never
  *          used) and 28 (attributes start inside what the driver keeps of an inode)
+ *   acl    a directory's default ACL and what is made in it; one ACL in every copy
+ *          of an inode; there again after a remount
  *   full   no free block: what does not fit in the inode is ENOSPC, and nothing
  *          has changed */
 #include <kernel/vfs.h>
+#include <kernel/vfs_acl.h>
 #include <kernel/block.h>
 #include <kernel/fs/ext2.h>
 #include <kernel/lib/string.h>
@@ -239,6 +242,46 @@ static void shared_stage(void)
 	CHECK(get(a, "user.big") == 4, "not from the one", 0);
 }
 
+/* user::rwx user:7:rwx group::r-x mask::rwx other::r-- */
+static const uint8_t dflt[] = { 2,0,0,0, 1,0,7,0,255,255,255,255, 2,0,7,0,7,0,0,0, 4,0,5,0,255,255,255,255,
+                                16,0,7,0,255,255,255,255, 32,0,4,0,255,255,255,255 };
+/* what is left of it for a file asked for with 0640: owner rw-, mask r--, other --- ... */
+static const uint8_t f640[] = { 2,0,0,0, 1,0,6,0,255,255,255,255, 2,0,7,0,7,0,0,0, 4,0,5,0,255,255,255,255,
+                                16,0,4,0,255,255,255,255, 32,0,0,0,255,255,255,255 };
+
+static int acl_is(vfs_inode_t *vi, const void *x, size_t n)
+{
+	return vi->acl && vi->acl->len == n && !memcmp(vi->acl->x, x, n);
+}
+
+static void acl_stage(void)
+{
+	CHECK(R->iops->mkdir(R, "inh", 0755) == 0 && R->iops->mkdir(R, "zero", 0) == 0, "mkdir", 0);
+	vfs_inode_t *d = look("inh"), *z = look("zero");
+	CHECK((z->mode & 07777) == 0, "mkdir with mode 0", z->mode);
+	CHECK(set(d, XATTR_ACL_DEFAULT, dflt, sizeof dflt, 0) == 0 && !d->acl, "a default ACL checks nobody", 0);
+	CHECK(d->iops->create(d, "f", 0640) == 0 && d->iops->mkdir(d, "sub", 0777) == 0 &&
+	      d->iops->mknod(d, "p", 0010640, 0) == 0 && d->iops->symlink(d, "l", "x") == 0, "make in it", 0);
+	vfs_inode_t *f = d->iops->lookup(d, "f"), *f2 = d->iops->lookup(d, "f"), *sub = d->iops->lookup(d, "sub"),
+	            *p = d->iops->lookup(d, "p"), *l = d->iops->lookup(d, "l");
+	CHECK((f->mode & 07777) == 0640 && acl_is(f, f640, sizeof f640), "a file's mode and ACL", f->mode);
+	CHECK((p->mode & 07777) == 0640 && acl_is(p, f640, sizeof f640), "a fifo's", p->mode);
+	CHECK((sub->mode & 07777) == 0774 && acl_is(sub, dflt, sizeof dflt), "a directory's", sub->mode);
+	CHECK(get(sub, XATTR_ACL_DEFAULT) == (ssize_t)sizeof dflt && !memcmp(got, dflt, sizeof dflt), "and its default", 0);
+	CHECK(!l->acl && l->iops->listxattr(l, NULL, 0) == 0, "a link has none", 0);
+	/* through one copy, for all */
+	CHECK(set(f, XATTR_ACL_ACCESS, dflt, sizeof dflt, 0) == 0 && acl_is(f2, dflt, sizeof dflt), "the other copy", 0);
+	CHECK(rm(f2, XATTR_ACL_ACCESS) == 0 && !f->acl && !f2->acl, "gone from both", 0);
+	CHECK(set(f, XATTR_ACL_ACCESS, f640, sizeof f640, 0) == 0, "set again", 0);
+	remount();
+	d = look("inh");
+	f = d->iops->lookup(d, "f");
+	p = d->iops->lookup(d, "p");
+	CHECK(acl_is(f, f640, sizeof f640) && acl_is(p, f640, sizeof f640), "after a remount", 0);
+	CHECK(get(d, XATTR_ACL_DEFAULT) == (ssize_t)sizeof dflt && !d->acl, "the default one too", 0);
+	CHECK(d->iops->unlink(d, "p") == 0 && d->iops->unlink(d, "l") == 0, "unlink", 0);
+}
+
 static void old_stage(void)
 {
 	static const char *const f[2] = { "e0", "e28" };
@@ -265,8 +308,15 @@ static void full_stage(uint32_t bs)
 	vfs_file_t f;
 	memset(&f, 0, sizeof f);
 	memset(big, 'B', sizeof big);
-	CHECK(R->iops->create(R, "f", 0644) == 0 && R->iops->create(R, "fill", 0644) == 0, "create", 0);
-	vfs_inode_t *vi = look("f"), *fill = look("fill");
+	CHECK(R->iops->create(R, "f", 0644) == 0 && R->iops->create(R, "fill", 0644) == 0 &&
+	      R->iops->mkdir(R, "d", 0755) == 0, "create", 0);
+	vfs_inode_t *vi = look("f"), *fill = look("fill"), *d = look("d");
+	CHECK(set(d, XATTR_ACL_DEFAULT, dflt, sizeof dflt, 0) == 0, "a default ACL", 0);
+	for (int i = 0; i < 14; i++) {   /* room in d for the names below */
+		static char nm[8] = "r00";
+		nm[1] = (char)('0' + i / 10); nm[2] = (char)('0' + i % 10);
+		CHECK(d->iops->create(d, nm, 0600) == 0 && d->iops->unlink(d, nm) == 0, "make room", i);
+	}
 	CHECK(set(vi, "user.big", big, blen, 0) == 0 && set(vi, "user.small", "s", 1, 0) == 0, "set with room", 0);
 	f.inode = fill;
 	CHECK(fill->fops->open(fill, &f, O_RDWR) == 0, "open", 0);
@@ -277,6 +327,10 @@ static void full_stage(uint32_t bs)
 	vfs_inode_t *g = look("g");
 	int r = set(g, "user.big", big, blen, 0);
 	CHECK(r == -ENOSPC && get(g, "user.big") == -ENODATA, "no block for it", r);
+	/* made there with its ACL, or not at all (no block for it: no file, nothing lost) */
+	r = d->iops->create(d, "h", 0640);
+	vfs_inode_t *h = d->iops->lookup(d, "h");
+	CHECK(r == 0 ? h && acl_is(h, f640, sizeof f640) : r == -ENOSPC && !h, "a new file and its ACL", r);
 	/* in place: its block is its own, no other is needed */
 	CHECK(set(vi, "user.big", "less", 4, XATTR_REPLACE) == 0, "replace on a full disk", 0);
 	CHECK(set(vi, "user.big", big, blen, 0) == 0 || get(vi, "user.big") == 4, "or it stays as it was", 0);
@@ -296,6 +350,7 @@ int ext4rw_xattr_stage(uint64_t sectors)
 	if (!strcmp(st, "linux")) linux_stage();
 	else if (!strcmp(st, "random")) random_stage(sf.bsize);
 	else if (!strcmp(st, "shared")) shared_stage();
+	else if (!strcmp(st, "acl")) acl_stage();
 	else if (!strcmp(st, "old")) old_stage();
 	else if (!strcmp(st, "full")) full_stage(sf.bsize);
 	else CHECK(0, "no such stage", 0);

@@ -110,14 +110,9 @@ int fs_capable(const fs_cred_t *c, uid_t iuid, gid_t igid, int cap)
 	return kuid_has_mapping(c->ns, iuid) && kgid_has_mapping(c->ns, igid);
 }
 
-int fs_permission(const fs_cred_t *c, mode_t mode, uid_t iuid, gid_t igid, int mask)
+int fs_cap_override(const fs_cred_t *c, mode_t mode, uid_t iuid, gid_t igid, int mask)
 {
-	int shift;
 	mask &= FS_MAY_READ | FS_MAY_WRITE | FS_MAY_EXEC;
-	if (c->uid == iuid) shift = 6;   /* the owner gets the owner bits only */
-	else shift = fs_in_group(c, igid) ? 3 : 0;
-	if ((((mode & 0777) >> shift) & (unsigned)mask) == (unsigned)mask) return 0;
-
 	if (S_ISDIR(mode)) {
 		/* directories: read and search by CAP_DAC_READ_SEARCH, anything by DAC_OVERRIDE */
 		if (!(mask & FS_MAY_WRITE) && fs_capable(c, iuid, igid, CAP_DAC_READ_SEARCH)) return 0;
@@ -128,6 +123,15 @@ int fs_permission(const fs_cred_t *c, mode_t mode, uid_t iuid, gid_t igid, int m
 	if ((!(mask & FS_MAY_EXEC) || (mode & 0111)) && fs_capable(c, iuid, igid, CAP_DAC_OVERRIDE))
 		return 0;
 	return -EACCES;
+}
+
+int fs_permission(const fs_cred_t *c, mode_t mode, uid_t iuid, gid_t igid, int mask)
+{
+	unsigned want = (unsigned)mask & (FS_MAY_READ | FS_MAY_WRITE | FS_MAY_EXEC);
+	/* the owner gets the owner bits only */
+	int shift = c->uid == iuid ? 6 : fs_in_group(c, igid) ? 3 : 0;
+	if ((((mode & 0777) >> shift) & want) == want) return 0;
+	return fs_cap_override(c, mode, iuid, igid, mask);
 }
 
 int fs_owner_or_capable(uid_t iuid, gid_t igid)

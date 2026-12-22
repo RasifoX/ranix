@@ -401,14 +401,16 @@ static long sys_newfstatat(int dirfd, const char *path, linux_stat_t *st, int fl
 
 /* R_OK=4 W_OK=2 X_OK=1 equal the FS_MAY_* bits. access() asks for the REAL
  * uid/gid, with capabilities only when the real uid is 0; AT_EACCESS asks for
- * the task as it is (fsuid/fsgid, effective capabilities), as Linux. */
-static long access_mode(const vfs_stat_t *vs, int mode, int flags)
+ * the task as it is (fsuid/fsgid, effective capabilities), as Linux. acl_of: the
+ * inode, if it has an ACL. */
+static long access_mode(const vfs_stat_t *vs, vfs_inode_t *acl_of, int mode, int flags)
 {
 	if (mode & ~7) return -EINVAL;
 	if (mode == 0) return 0;                        /* F_OK: exists */
 	fs_cred_t c;
 	if (flags & AT_EACCESS) fs_cred_task(task_current(), &c);
 	else fs_cred_access(task_current(), &c);
+	if (acl_of) return vfs_inode_permission(&c, acl_of, mode);
 	return fs_permission(&c, vs->mode, vs->uid, vs->gid, mode);
 }
 
@@ -424,7 +426,9 @@ static long access_check(const char *kp, int mode, int flags)
 		unsigned long fl = (flags & AT_SYMLINK_NOFOLLOW) ? vfs_parent_mnt_flags(kp) : vfs_path_mnt_flags(kp);
 		if (fl & MS_RDONLY) return -EROFS;
 	}
-	return access_mode(&vs, mode, flags);
+	/* a link has no ACL, so the one that has is what kp leads to */
+	vfs_dentry_t *d = vs.has_acl ? vfs_dentry_resolve(kp) : NULL;
+	return access_mode(&vs, d ? d->inode : NULL, mode, flags);
 }
 
 /* faccessat2(fd, "", mode, AT_EMPTY_PATH): the open file itself (the cwd for AT_FDCWD) */
@@ -435,17 +439,15 @@ static long access_fd(int fd, int mode, int flags)
 	if (fd == AT_FDCWD) {
 		fs_path_t *cwd = fs_cwd_get(p->fs);
 		int r = vfs_stat(cwd->s, &vs);
+		vfs_dentry_t *d = !r && vs.has_acl ? vfs_dentry_resolve(cwd->s) : NULL;
 		fs_path_put(cwd);
-		if (r) return -ENOENT;
-	} else {
-		vfs_file_t *f = fget_raw(p->fds, fd);
-		if (!f) return -EBADF;
-		vs.mode = f->inode->mode;
-		vs.uid  = f->inode->uid;
-		vs.gid  = f->inode->gid;
-		fput(f);
+		return r ? -ENOENT : access_mode(&vs, d ? d->inode : NULL, mode, flags);
 	}
-	return access_mode(&vs, mode, flags);
+	vfs_file_t *f = fget_raw(p->fds, fd);
+	if (!f) return -EBADF;
+	long r = access_mode(NULL, f->inode, mode, flags);
+	fput(f);
+	return r;
 }
 
 static long sys_access(const char *path, int mode)

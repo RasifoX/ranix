@@ -7,6 +7,9 @@
  * ext2.c is; what needs the host's C library is in hostio.c, behind host_*.
  * One thread: locks are no-ops, a block is valid the moment it is read. */
 #include <kernel/vfs.h>
+#include <kernel/vfs_acl.h>
+#include <kernel/lib/acl.h>
+#include <kernel/errno.h>
 #include <kernel/block.h>
 #include <kernel/mm/heap.h>
 #include <kernel/mm/buddy.h>
@@ -184,6 +187,7 @@ void vfs_inode_free(vfs_inode_t *in)
 {
 	if (!in || in->cached || in->static_inode) return;
 	if (in->iops && in->iops->release) in->iops->release(in);
+	vfs_inode_set_acl(in, NULL);
 	if (in->priv && !in->priv_static) kfree(in->priv);
 	kfree(in);
 }
@@ -213,6 +217,31 @@ int vfs_iattr_apply(vfs_inode_t *in, const vfs_iattr_t *a)
 	if (a->valid & ATTR_ATIME) { in->atime = a->atime; in->atime_nsec = a->atime_nsec; }
 	if (a->valid & ATTR_MTIME) { in->mtime = a->mtime; in->mtime_nsec = a->mtime_nsec; }
 	if (a->valid & ATTR_CTIME) { in->ctime = a->ctime; in->ctime_nsec = a->ctime_nsec; }
+	return 0;
+}
+
+/* ACLs (kernel/vfs_acl.c) with the real rules (kernel/lib/acl.c); no umask here */
+vfs_acl_t *vfs_acl_new(const void *x, size_t len)
+{
+	vfs_acl_t *a = kmalloc(sizeof *a + len);
+	a->refs = 1;
+	a->len = (uint32_t)len;
+	memcpy(a->x, x, len);
+	return a;
+}
+void vfs_acl_put(vfs_acl_t *a) { if (a && !--a->refs) kfree(a); }
+void vfs_inode_set_acl(vfs_inode_t *in, vfs_acl_t *a)
+{
+	if (a) a->refs++;
+	vfs_acl_put(in->acl);
+	in->acl = a;
+}
+int vfs_acl_inherit(const void *dflt, size_t len, mode_t *mode, vfs_acl_t **acc)
+{
+	uint32_t m = *mode;
+	*acc = len ? vfs_acl_new(dflt, len) : NULL;
+	if (*acc && acl_limit((*acc)->x, len, &m)) { vfs_acl_put(*acc); *acc = NULL; }
+	*mode = m;
 	return 0;
 }
 

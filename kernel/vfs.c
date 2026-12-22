@@ -25,6 +25,7 @@
 #include <kernel/cgroup.h>
 #include <kernel/errno.h>
 #include <kernel/fscred.h>
+#include <kernel/vfs_acl.h>
 #include <kernel/capabilities.h>
 #include <kernel/time.h>
 #include <kernel/rlimit.h>
@@ -82,6 +83,7 @@ static spinlock_t xattr_lock = SPINLOCK_INIT;
 void vfs_inode_free_xattrs(vfs_inode_t *in)
 {
 	if (!in) return;
+	if (in->acl) vfs_inode_set_acl(in, NULL);
 	vfs_xattr_t *x = in->xattrs;
 	in->xattrs = NULL;
 	while (x) {
@@ -93,9 +95,8 @@ void vfs_inode_free_xattrs(vfs_inode_t *in)
 	}
 }
 
-int vfs_inode_setxattr(vfs_inode_t *in, const char *name, const void *val, size_t len, int flags)
+static int xattr_list_set(vfs_inode_t *in, const char *name, const void *val, size_t len, int flags)
 {
-	if (!in || !name || !name[0]) return -EINVAL;
 	uint64_t f = spin_lock_irq(&xattr_lock);
 	vfs_xattr_t *x = in->xattrs, *prev = NULL;
 	while (x) { if (strcmp(x->name, name) == 0) break; prev = x; x = x->next; }
@@ -130,6 +131,17 @@ int vfs_inode_setxattr(vfs_inode_t *in, const char *name, const void *val, size_
 	in->xattrs = nx;
 	spin_unlock_irq(&xattr_lock, f);
 	return 0;
+}
+
+int vfs_inode_setxattr(vfs_inode_t *in, const char *name, const void *val, size_t len, int flags)
+{
+	if (!in || !name || !name[0]) return -EINVAL;
+	if (strcmp(name, XATTR_ACL_ACCESS)) return xattr_list_set(in, name, val, len, flags);
+	vfs_acl_t *a = vfs_acl_new(val, len);   /* what the permission checks read */
+	int r = a ? xattr_list_set(in, name, val, len, flags) : -ENOMEM;
+	if (!r) vfs_inode_set_acl(in, a);
+	vfs_acl_put(a);
+	return r;
 }
 
 ssize_t vfs_inode_getxattr(vfs_inode_t *in, const char *name, void *val, size_t size)
@@ -211,6 +223,7 @@ int vfs_inode_removexattr(vfs_inode_t *in, const char *name)
 			if (x->value) kfree(x->value);
 			kfree(x);
 			spin_unlock_irq(&xattr_lock, f);
+			if (!strcmp(name, XATTR_ACL_ACCESS)) vfs_inode_set_acl(in, NULL);
 			return 0;
 		}
 		prev = x; x = x->next;
@@ -673,7 +686,7 @@ static int vfs_check_perm(vfs_inode_t *inode, int accmode, uid_t uid, gid_t gid)
 	fs_cred_task(task_current(), &c);
 	c.uid = uid;
 	c.gid = gid;
-	return fs_permission(&c, inode->mode, inode->uid, inode->gid, accmode);
+	return vfs_inode_permission(&c, inode, accmode);
 }
 
 /* May the current task open in with access acc (O_RDONLY/O_WRONLY/O_RDWR)?
@@ -5621,7 +5634,6 @@ static int sgid_strip(mode_t dmode, gid_t dgid, mode_t mode)
  * and S_ISGID when it means set-group-ID (group execute set) or the writer is
  * outside the file's group. It is done as
  * notify_change with ATTR_FORCE: no permission check, append-only too. */
-static void iattr_stamp_ctime(vfs_iattr_t *a);
 void vfs_remove_privs(vfs_inode_t *in)
 {
 	if (!in || !S_ISREG(in->mode) || !(in->mode & (S_ISUID | S_ISGID))) return;
@@ -5636,17 +5648,18 @@ void vfs_remove_privs(vfs_inode_t *in)
 	}
 	if (m == (in->mode & 07777)) return;
 	vfs_iattr_t a = { .valid = ATTR_MODE, .mode = m };
-	iattr_stamp_ctime(&a);
+	vfs_iattr_ctime(&a);
 	if (in->iops && in->iops->setattr) in->iops->setattr(in, &a);
 	else vfs_iattr_apply(in, &a);
 }
 
 /* Linux vfs_prepare_mode: S_ISGID is judged before the umask, which may take
- * the group execute bit away (LTP creat09 with umask S_IXGRP kept it). */
+ * the group execute bit away (LTP creat09 with umask S_IXGRP kept it). A filesystem
+ * with ACLs takes the umask off itself, if the directory has no default ACL. */
 static mode_t prepare_mode(const vfs_inode_t *dir, mode_t mode, mode_t umask)
 {
 	if (dir && sgid_strip(dir->mode, dir->gid, mode)) mode &= ~(mode_t)S_ISGID;
-	return mode & ~umask;
+	return dir && dir->posixacl ? mode : mode & ~umask;
 }
 
 gid_t vfs_new_inode_gid(mode_t dmode, gid_t dgid, mode_t *mode)
@@ -6121,7 +6134,7 @@ int vfs_mkdir(const char *path, mode_t mode)
 	if (pr) { kfree(dir_path); return pr; }
 	if (!parent->inode->iops->mkdir) { kfree(dir_path); return -1; }   /* EPERM, as Linux */
 
-	mode_t cmode = mode & ~fs_umask_of((struct process *)p);
+	mode_t cmode = prepare_mode(parent->inode, mode | S_IFDIR, fs_umask_of((struct process *)p)) & ~(mode_t)S_IFDIR;
 	uint32_t ended = name_ended(parent->inode, dname);
 	int mr = dir_dead(parent->inode) ? -ENOENT : parent->inode->iops->mkdir(parent->inode, dname, cmode);
 	if (mr != 0) { kfree(dir_path); return mr < -1 ? mr : -1; }   /* a racing mkdir -p needs EEXIST */
@@ -6231,6 +6244,7 @@ int vfs_mknod(const char *path, mode_t mode, dev_t dev)
 	if (pr) { kfree(dir_path); return pr; }
 
 	uint32_t ended = name_ended(parent->inode, fname);
+	mode = prepare_mode(parent->inode, mode, fs_umask_of((struct process *)p));
 	int r = dir_dead(parent->inode) ? -ENOENT : parent->inode->iops->mknod(parent->inode, fname, mode, dev);
 	if (r != 0) { kfree(dir_path); return r; }
 	vfs_inode_t *in = parent->inode->iops->lookup(parent->inode, fname);
@@ -6382,6 +6396,7 @@ int vfs_inode_getattr(vfs_inode_t *in, vfs_stat_t *out)
 	}
 	if (in->deferred_unlink && !S_ISDIR(out->mode) && !in->nlink) out->unlinked = 1;
 	out->rmdir_own = in->rmdir_own;
+	out->has_acl = in->acl != NULL;
 	if (!out->blocks_known && S_ISREG(out->mode) && in->fops && in->fops->alloc_bytes) {
 		out->blocks = (in->fops->alloc_bytes(in) + 511) / 512;
 		out->blocks_known = 1;
@@ -6765,7 +6780,7 @@ int vfs_inode_setattr(vfs_inode_t *in, const vfs_iattr_t *a)
 	return vfs_iattr_apply(in, a);
 }
 
-static void iattr_stamp_ctime(vfs_iattr_t *a)
+void vfs_iattr_ctime(vfs_iattr_t *a)
 {
 	int64_t s, n;
 	ranix_walltime(&s, &n);
@@ -6774,17 +6789,32 @@ static void iattr_stamp_ctime(vfs_iattr_t *a)
 	a->ctime_nsec = (uint32_t)n;
 }
 
+ssize_t vfs_xattr_get(vfs_inode_t *in, const char *name, void *val, size_t size)
+{
+	return vfs_is_acl(name) ? vfs_acl_getxattr(in, name, val, size) : vfs_inode_getxattr(in, name, val, size);
+}
+
 int vfs_xattr_change(vfs_inode_t *in, const char *name, const void *val, size_t len, int flags)
 {
+	if (vfs_is_acl(name)) return vfs_acl_setxattr(in, name, flags < 0 ? NULL : val, len);
 	vfs_iattr_t a = { .valid = flags < 0 ? ATTR_XATTR_REMOVE : ATTR_XATTR_SET,
 	                  .xname = name, .xval = val, .xlen = len, .xflags = flags };
-	iattr_stamp_ctime(&a);
+	vfs_iattr_ctime(&a);
 	return vfs_inode_setattr(in, &a);
 }
 
 static int current_owns(vfs_inode_t *in)
 {
 	return fs_owner_or_capable(in->uid, in->gid);
+}
+
+mode_t vfs_sgid_allowed(vfs_inode_t *in, mode_t mode)
+{
+	if (!(mode & S_ISGID)) return mode;
+	process_t *p = task_current();
+	fs_cred_t c;
+	fs_cred_task(p, &c);
+	return fs_in_group(&c, in->gid) || capable_task(p, CAP_FSETID) ? mode : mode & ~(mode_t)S_ISGID;
 }
 
 /* the owner, or CAP_FOWNER (Linux inode_owner_or_capable) */
@@ -6799,15 +6829,13 @@ int vfs_chmod_inode(vfs_inode_t *in, mode_t mode)
 	/* a set-group-ID bit only from a member of the file's group or CAP_FSETID,
 	 * dropped quietly otherwise, as Linux setattr_copy (LTP chmod05: the owner,
 	 * outside the group, kept it on a directory) */
-	if (mode & S_ISGID) {
-		process_t *p = task_current();
-		fs_cred_t c;
-		fs_cred_task(p, &c);
-		if (!fs_in_group(&c, in->gid) && !capable_task(p, CAP_FSETID)) mode &= ~(mode_t)S_ISGID;
-	}
-	vfs_iattr_t a = { .valid = ATTR_MODE, .mode = mode };
-	iattr_stamp_ctime(&a);
-	return vfs_inode_setattr(in, &a);
+	vfs_iattr_t a = { .valid = ATTR_MODE, .mode = vfs_sgid_allowed(in, mode) };
+	void *acl;
+	vfs_iattr_ctime(&a);
+	int r = vfs_acl_chmod(in, &a, &acl);
+	if (!r) r = vfs_inode_setattr(in, &a);
+	if (acl) kfree(acl);
+	return r;
 }
 
 /* utimensat: naming a time takes ownership; setting "now" only write access */
@@ -6821,7 +6849,7 @@ int vfs_utimes_inode(vfs_inode_t *in, vfs_iattr_t *a, int explicit_times)
 		int wr = vfs_check_perm(in, MAY_WRITE, task_fsuid(p), task_fsgid(p));
 		if (wr) return wr == -EPERM ? wr : -EACCES;
 	}
-	iattr_stamp_ctime(a);
+	vfs_iattr_ctime(a);
 	return vfs_inode_setattr(in, a);
 }
 
@@ -6872,7 +6900,7 @@ int vfs_chown_inode(vfs_inode_t *in, uid_t uid, gid_t gid)
 	a.mode = chown_kept_mode(in, &c);
 	if (uid != (uid_t)-1) a.valid |= ATTR_UID;
 	if (gid != (gid_t)-1) a.valid |= ATTR_GID;
-	iattr_stamp_ctime(&a);
+	vfs_iattr_ctime(&a);
 	return vfs_inode_setattr(in, &a);
 }
 

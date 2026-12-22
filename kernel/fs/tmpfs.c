@@ -6,6 +6,7 @@
 #include <kernel/fscred.h>
 #include <kernel/fs/pagefile.h>
 #include <kernel/vfs.h>
+#include <kernel/vfs_acl.h>
 #include <kernel/hal.h>
 #include <kernel/proc.h>
 #include <kernel/mm/buddy.h>
@@ -107,7 +108,15 @@ static void sb_uncharge_inode(tmpfs_sb_t *sb)
 	spin_unlock_irq(&sb->lock, f);
 }
 
-static vfs_inode_t *tmpfs_inode_alloc(tmpfs_sb_t *sb, const vfs_inode_t *dir, mode_t mode)
+/* an inode that got no name */
+static void tmpfs_inode_drop(vfs_inode_t *in)
+{
+	sb_uncharge_inode(in->i_sb);
+	vfs_inode_free_xattrs(in);
+	kfree(in);
+}
+
+static vfs_inode_t *tmpfs_inode_alloc(tmpfs_sb_t *sb, vfs_inode_t *dir, mode_t mode)
 {
 	gid_t gid = vfs_new_inode_gid(dir ? dir->mode : 0, dir ? dir->gid : 0, &mode);   /* a setgid dir's group */
 	if (sb_charge_inode(sb) != 0) return NULL;
@@ -132,6 +141,11 @@ static vfs_inode_t *tmpfs_inode_alloc(tmpfs_sb_t *sb, const vfs_inode_t *dir, mo
 	int64_t s, ns; ranix_walltime(&s, &ns);
 	in->atime = in->mtime = in->ctime = s;
 	in->atime_nsec = in->mtime_nsec = in->ctime_nsec = (uint32_t)ns;
+	in->posixacl = 1;
+	if (dir && vfs_acl_init(dir, in) != 0) {   /* a default ACL's share, or the umask */
+		tmpfs_inode_drop(in);
+		return NULL;
+	}
 	return in;
 }
 
@@ -202,12 +216,12 @@ static int tmpfs_create_locked(vfs_inode_t *dir, const char *name, mode_t mode)
 	vfs_inode_t *in = tmpfs_inode_alloc(dir->i_sb, dir, mode | S_IFREG);
 	if (!in) return -ENOSPC;   /* out of inodes */
 	pagefile_t *pf = pagefile_new(&sb_limit, dir->i_sb);
-	if (!pf) { sb_uncharge_inode(dir->i_sb); kfree(in); return -ENOMEM; }
+	if (!pf) { tmpfs_inode_drop(in); return -ENOMEM; }
 	in->priv = pf;
 	in->fops = &tmpfs_fops;
 	in->iops = &tmpfs_iops;
 
-	if (!dir_new_entry(rd, name, in)) { pagefile_evict(pf); sb_uncharge_inode(dir->i_sb); kfree(in); return -ENOMEM; }
+	if (!dir_new_entry(rd, name, in)) { pagefile_evict(pf); tmpfs_inode_drop(in); return -ENOMEM; }
 	return 0;
 }
 
@@ -218,7 +232,7 @@ static int tmpfs_tmpfile_locked(vfs_inode_t *dir, mode_t mode, vfs_inode_t **out
 	vfs_inode_t *in = tmpfs_inode_alloc(dir->i_sb, dir, mode | S_IFREG);
 	if (!in) return -ENOSPC;
 	pagefile_t *pf = pagefile_new(&sb_limit, dir->i_sb);
-	if (!pf) { sb_uncharge_inode(dir->i_sb); kfree(in); return -ENOMEM; }
+	if (!pf) { tmpfs_inode_drop(in); return -ENOMEM; }
 	in->priv = pf;
 	in->fops = &tmpfs_fops;
 	in->iops = &tmpfs_iops;
@@ -247,7 +261,7 @@ static int tmpfs_mknod_locked(vfs_inode_t *dir, const char *name, mode_t mode, d
 		in->fops = devfs_fops_for_rdev(dev, &dpriv);
 		in->priv = dpriv;
 	}
-	if (!dir_new_entry(rd, name, in)) { sb_uncharge_inode(dir->i_sb); kfree(in); return -ENOMEM; }
+	if (!dir_new_entry(rd, name, in)) { tmpfs_inode_drop(in); return -ENOMEM; }
 	return 0;
 }
 
@@ -261,13 +275,13 @@ static int tmpfs_mkdir_locked(vfs_inode_t *dir, const char *name, mode_t mode)
 	vfs_inode_t *in = tmpfs_inode_alloc(dir->i_sb, dir, mode | S_IFDIR);
 	if (!in) return -ENOSPC;
 	tmpfs_dir_t *nrd = kmalloc(sizeof(*nrd));
-	if (!nrd) { sb_uncharge_inode(dir->i_sb); kfree(in); return -ENOMEM; }
+	if (!nrd) { tmpfs_inode_drop(in); return -ENOMEM; }
 	memset(nrd, 0, sizeof(*nrd));
 	in->priv = nrd;
 	in->iops = &tmpfs_iops;
 	in->fops = &tmpfs_dir_fops;
 
-	if (!dir_new_entry(rd, name, in)) { kfree(nrd); sb_uncharge_inode(dir->i_sb); kfree(in); return -ENOMEM; }
+	if (!dir_new_entry(rd, name, in)) { kfree(nrd); tmpfs_inode_drop(in); return -ENOMEM; }
 	dir->nlink++;
 	return 0;
 }
@@ -426,13 +440,13 @@ static int tmpfs_symlink_locked(vfs_inode_t *dir, const char *name, const char *
 	if (!in) return -ENOSPC;
 	int tlen = 0; while (target[tlen]) tlen++;
 	char *t = kmalloc(tlen + 1);
-	if (!t) { sb_uncharge_inode(dir->i_sb); kfree(in); return -ENOMEM; }
+	if (!t) { tmpfs_inode_drop(in); return -ENOMEM; }
 	for (int i = 0; i <= tlen; i++) t[i] = target[i];
 	in->priv = t;
 	in->size = tlen;
 	in->iops = &tmpfs_iops;
 
-	if (!dir_new_entry(rd, name, in)) { kfree(t); sb_uncharge_inode(dir->i_sb); kfree(in); return -ENOMEM; }
+	if (!dir_new_entry(rd, name, in)) { kfree(t); tmpfs_inode_drop(in); return -ENOMEM; }
 	return 0;
 }
 

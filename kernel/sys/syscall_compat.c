@@ -226,7 +226,7 @@ static int cachestat_allowed(vfs_file_t *f)
 	if ((f->flags & 3) != O_RDONLY || fs_owner_or_capable(in->uid, in->gid)) return 1;
 	fs_cred_t c;
 	fs_cred_task(task_current(), &c);
-	return fs_permission(&c, in->mode, in->uid, in->gid, FS_MAY_WRITE) == 0;
+	return vfs_inode_permission(&c, in, FS_MAY_WRITE) == 0;
 }
 
 static long sys_cachestat(int fd, const struct cachestat_range_u *urange,

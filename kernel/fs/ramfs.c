@@ -6,6 +6,7 @@
 #include <kernel/fscred.h>
 #include <kernel/fs/pagefile.h>
 #include <kernel/vfs.h>
+#include <kernel/vfs_acl.h>
 #include <kernel/hal.h>
 #include <kernel/proc.h>
 #include <kernel/mm/buddy.h>
@@ -101,7 +102,14 @@ static spinlock_t  ino_lock   = SPINLOCK_INIT;
 static spinlock_t  dir_lock   = SPINLOCK_INIT;
 static vfs_iops_t  ramfs_iops;   /* forward declaration */
 
-static vfs_inode_t *ramfs_inode_alloc(const vfs_inode_t *dir, mode_t mode)
+/* an inode that got no name */
+static void ramfs_inode_drop(vfs_inode_t *in)
+{
+	vfs_inode_free_xattrs(in);
+	kfree(in);
+}
+
+static vfs_inode_t *ramfs_inode_alloc(vfs_inode_t *dir, mode_t mode)
 {
 	gid_t gid = vfs_new_inode_gid(dir ? dir->mode : 0, dir ? dir->gid : 0, &mode);   /* a setgid dir's group */
 	vfs_inode_t *in = kmalloc(sizeof(*in));
@@ -120,6 +128,11 @@ static vfs_inode_t *ramfs_inode_alloc(const vfs_inode_t *dir, mode_t mode)
 	int64_t s, ns; ranix_walltime(&s, &ns);
 	in->atime = in->mtime = in->ctime = s;
 	in->atime_nsec = in->mtime_nsec = in->ctime_nsec = (uint32_t)ns;
+	in->posixacl = 1;
+	if (dir && vfs_acl_init(dir, in) != 0) {   /* a default ACL's share, or the umask */
+		ramfs_inode_drop(in);
+		return NULL;
+	}
 	return in;
 }
 
@@ -166,12 +179,12 @@ static int ramfs_create_locked(vfs_inode_t *dir, const char *name, mode_t mode)
 	if (!in) return -1;
 
 	pagefile_t *pf = pagefile_new(&ramfs_limit, NULL);
-	if (!pf) { kfree(in); return -1; }
+	if (!pf) { ramfs_inode_drop(in); return -1; }
 	in->priv = pf;
 	in->fops = &ramfs_fops;
 	in->iops = &ramfs_iops;
 
-	if (!rd_add(rd, name, in)) { pagefile_evict(pf); kfree(in); return -1; }
+	if (!rd_add(rd, name, in)) { pagefile_evict(pf); ramfs_inode_drop(in); return -1; }
 	return 0;
 }
 
@@ -194,7 +207,7 @@ static int ramfs_mknod_locked(vfs_inode_t *dir, const char *name, mode_t mode, d
 		in->fops = devfs_fops_for_rdev(dev, &dpriv);  /* NULL → open fails (no driver) */
 		in->priv = dpriv;
 	}
-	if (!rd_add(rd, name, in)) { kfree(in); return -1; }
+	if (!rd_add(rd, name, in)) { ramfs_inode_drop(in); return -1; }
 	return 0;
 }
 
@@ -209,13 +222,13 @@ static int ramfs_mkdir_locked(vfs_inode_t *dir, const char *name, mode_t mode)
 	if (!in) return -1;
 
 	ramfs_dir_t *nrd = kmalloc(sizeof(*nrd));
-	if (!nrd) { kfree(in); return -1; }
+	if (!nrd) { ramfs_inode_drop(in); return -1; }
 	memset(nrd, 0, sizeof(*nrd));
 	in->priv = nrd;
 	in->iops = &ramfs_iops;
 	in->fops = &ramfs_dir_fops;
 
-	if (!rd_add(rd, name, in)) { kfree(nrd); kfree(in); return -1; }
+	if (!rd_add(rd, name, in)) { kfree(nrd); ramfs_inode_drop(in); return -1; }
 	dir->nlink++;
 	return 0;
 }
@@ -374,13 +387,13 @@ static int ramfs_symlink_locked(vfs_inode_t *dir, const char *name, const char *
 
 	int tlen = 0; while (target[tlen]) tlen++;
 	char *t = kmalloc(tlen + 1);
-	if (!t) { kfree(in); return -1; }
+	if (!t) { ramfs_inode_drop(in); return -1; }
 	for (int i = 0; i <= tlen; i++) t[i] = target[i];
 	in->priv = t;
 	in->size = tlen;
 	in->iops = &ramfs_iops;
 
-	if (!rd_add(rd, name, in)) { kfree(t); kfree(in); return -1; }
+	if (!rd_add(rd, name, in)) { kfree(t); ramfs_inode_drop(in); return -1; }
 	return 0;
 }
 
@@ -530,7 +543,7 @@ vfs_inode_t *ramfs_dir_new(void)
 	vfs_inode_t *in = ramfs_inode_alloc(NULL, S_IFDIR | 0755);
 	if (!in) return NULL;
 	ramfs_dir_t *rd = kmalloc(sizeof(*rd));
-	if (!rd) { kfree(in); return NULL; }
+	if (!rd) { ramfs_inode_drop(in); return NULL; }
 	memset(rd, 0, sizeof(*rd));
 	in->uid  = 0;
 	in->gid  = 0;
@@ -548,7 +561,7 @@ vfs_inode_t *ramfs_create_anon(void)
 	vfs_inode_t *in = ramfs_inode_alloc(NULL, S_IFREG | 0600);
 	if (!in) return NULL;
 	pagefile_t *pf = pagefile_new(&ramfs_limit, NULL);
-	if (!pf) { kfree(in); return NULL; }
+	if (!pf) { ramfs_inode_drop(in); return NULL; }
 	pagefile_set_shmem(pf);   /* memfd, shared anonymous memory, SysV shm: Linux's shmem */
 	in->priv = pf;
 	in->fops = &ramfs_fops;

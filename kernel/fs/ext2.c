@@ -4,6 +4,7 @@
  */
 #include <kernel/mm/vm.h>
 #include <kernel/vfs.h>
+#include <kernel/vfs_acl.h>
 #include <kernel/fscred.h>
 #include <kernel/capabilities.h>
 #include <kernel/hal.h>
@@ -327,6 +328,9 @@ typedef struct ext2_inode_priv {
 	uint32_t        home_off;
 	struct ext2_inode_priv *cnext, **cprev;
 	uint64_t        marked;   /* the tick of the last write's mark, see write_mark */
+	vfs_acl_t      *acl;      /* its access ACL once acl_known, on every vfs_inode too */
+	uint8_t         acl_known;
+	uint8_t         ea_none;  /* seen to have no attributes: most files, nothing to open */
 } ext2_inode_priv_t;
 
 /* A vfs_inode of ours: the VFS frees it with kfree, so it comes first. */
@@ -1886,6 +1890,8 @@ static void iforget(ext2_fs_t *fs, ext2_inode_priv_t *p)
 {
 	if (p->home) ino_store(fs, p);   /* the next one with its number comes after it */
 	dh_drop(fs, p);   /* its names, if it was a large directory */
+	vfs_acl_put(p->acl);
+	p->acl = NULL;
 	ext2_inode_priv_t **pp = &fs->ihash[p->ino % EXT2_IHASH_SIZE];
 	while (*pp != p) pp = &(*pp)->hnext;
 	*pp = p->hnext;
@@ -1931,8 +1937,10 @@ static void vn_fill(ext2_fs_t *fs, const ext2_inode_t *raw, vfs_inode_t *vi)
 static int ino_write(ext2_fs_t *fs, ext2_inode_priv_t *p)
 {
 	uint64_t f = spin_lock_irq(&fs->vn_lock);
-	for (ext2_vnode_t *v = p->vnodes; v; v = v->next)
+	for (ext2_vnode_t *v = p->vnodes; v; v = v->next) {
 		vn_fill(fs, &p->raw, &v->vi);
+		if (v->vi.acl != p->acl) vfs_inode_set_acl(&v->vi, p->acl);
+	}
 	spin_unlock_irq(&fs->vn_lock, f);
 	if (p->home) return 0;
 	if (!(p->home = inode_block(fs, p->ino, &p->home_off))) return -1;
@@ -1954,13 +1962,17 @@ static void ext2_release(vfs_inode_t *vi)
 	spin_unlock_irq(&p->fs->vn_lock, f);
 }
 
+static int acl_load(ext2_fs_t *fs, ext2_inode_priv_t *p);
+
 static vfs_inode_t *ext2_vfs_inode(ext2_fs_t *fs, ext2_inode_priv_t *priv)
 {
 	ext2_inode_t *raw = &priv->raw;
-	ext2_vnode_t *vn = kmalloc(sizeof(*vn));
+	ext2_vnode_t *vn = acl_load(fs, priv) ? NULL : kmalloc(sizeof(*vn));
 	if (!vn) return NULL;
 	memset(vn, 0, sizeof(*vn));
 	vfs_inode_t *vi = &vn->vi;
+	vi->posixacl = 1;
+	if (priv->acl) vfs_inode_set_acl(vi, priv->acl);
 
 	vi->ino      = priv->ino;
 	vn_fill(fs, raw, vi);
@@ -3504,6 +3516,7 @@ static int ea_open(ext2_fs_t *fs, ext2_inode_priv_t *p, ea_ctx_t *x)
 		if (!bad) x->blk_n = ext4_ea_in_block(x->be->buf, fs->block_size, &x->blk);
 		if (!bad) bad = x->blk_n < 0 || (x->blk_n > 0 && !ext4_ea_sane(&x->blk));
 	}
+	p->ea_none = !bad && x->in_n <= 0 && !x->at;
 	if (!bad) return 0;
 	kprintf(KERN_ERR "ext2: the attributes of inode %u are damaged, run e2fsck\n", p->ino);
 	return -EUCLEAN;
@@ -3528,7 +3541,7 @@ static ssize_t ea_get(ext2_fs_t *fs, ext2_inode_priv_t *p, const char *name, voi
 	int index = ext4_ea_split(name, &rest);
 	ea_ctx_t x;
 	ext4_ea_t ea;
-	if (index < 0) return -ENODATA;
+	if (index < 0 || p->ea_none) return -ENODATA;
 	ssize_t r = ea_open(fs, p, &x);
 	if (!r && !ea_find(&x, index, rest, &ea)) r = -ENODATA;
 	if (!r && ea_is_acl(index)) {
@@ -3549,6 +3562,7 @@ static ssize_t ea_get(ext2_fs_t *fs, ext2_inode_priv_t *p, const char *name, voi
 static ssize_t ea_list(ext2_fs_t *fs, ext2_inode_priv_t *p, char *list, size_t size)
 {
 	ea_ctx_t x;
+	if (p->ea_none) return 0;
 	ssize_t r = ea_open(fs, p, &x);
 	size_t n = 0;
 	for (int i = 0; !r && i < 2; i++) {
@@ -3655,6 +3669,7 @@ static int ea_put(ext2_fs_t *fs, ext2_inode_priv_t *p, ea_ctx_t *x, int index, c
 	if (!r && (to_blk || (had && !had_in))) r = ea_block_store(fs, p, x, lb, nb + to_blk);
 	if (!r && (to_in || had_in)) ea_inode_store(fs, p, x, li, ni + to_in);
 	kfree(li);
+	if (!r && val) p->ea_none = 0;
 	return r;
 }
 
@@ -3666,17 +3681,20 @@ static int ino_setxattr(ext2_fs_t *fs, ext2_inode_priv_t *p, const vfs_iattr_t *
 	const void *val = remove ? NULL : a->xval ? a->xval : "";
 	size_t len = remove ? 0 : a->xlen;
 	void *acl = NULL;
+	vfs_acl_t *now = NULL;   /* the access ACL this makes the one in force */
 	ea_ctx_t x;
 	ext4_ea_t ea;
+	int r = 0;
 	if (index < 0 || strlen(rest) > EXT4_EA_NAME_MAX) return -EOPNOTSUPP;
+	if (!remove && index == EXT4_EA_ACL_ACCESS && !(now = vfs_acl_new(val, len))) return -ENOMEM;
 	if (!remove && ea_is_acl(index)) {
-		if (!(acl = kmalloc(len ? len : 1))) return -ENOMEM;
-		int n = ext4_acl_to_disk(val, len, acl, len);
-		if (n < 0) { kfree(acl); return -EINVAL; }
+		int n = (acl = kmalloc(len ? len : 1)) ? ext4_acl_to_disk(val, len, acl, len) : -1;
+		if (n < 0) r = acl ? -EINVAL : -ENOMEM;
 		val = acl;
-		len = (size_t)n;
+		len = n < 0 ? 0 : (size_t)n;
 	}
-	int r = ea_open(fs, p, &x);
+	memset(&x, 0, sizeof(x));
+	if (!r) r = ea_open(fs, p, &x);
 	if (!r) {
 		int had = ea_find(&x, index, rest, &ea);
 		if (had && !remove && (a->xflags & XATTR_CREATE)) r = -EEXIST;
@@ -3685,7 +3703,65 @@ static int ino_setxattr(ext2_fs_t *fs, ext2_inode_priv_t *p, const vfs_iattr_t *
 	}
 	ea_close(fs, &x);
 	if (acl) kfree(acl);
+	if (!r && index == EXT4_EA_ACL_ACCESS) {   /* ino_write gives it to every copy */
+		vfs_acl_put(p->acl);
+		p->acl = now;
+		p->acl_known = 1;
+		now = NULL;
+	}
+	vfs_acl_put(now);
 	if (!r && !remove && !fs->ext_attr) { fs->ext_attr = 1; fs->sb_dirty = 1; }
+	return r;
+}
+
+/* An attribute's value in memory of its own; NULL with *n the length or error */
+static uint8_t *ea_dup(ext2_fs_t *fs, ext2_inode_priv_t *p, const char *name, ssize_t *n)
+{
+	*n = ea_get(fs, p, name, NULL, 0);
+	uint8_t *v = *n > 0 ? kmalloc((size_t)*n) : NULL;
+	if (*n > 0) *n = v ? ea_get(fs, p, name, v, (size_t)*n) : -ENOMEM;
+	return v;
+}
+
+/* p's access ACL, read when its first vfs_inode is made: the walk asks for it with
+ * spinlocks held. One that cannot be read grants nothing. */
+static int acl_load(ext2_fs_t *fs, ext2_inode_priv_t *p)
+{
+	ssize_t n;
+	if (p->acl_known) return 0;
+	uint8_t *v = S_ISLNK(p->raw.i_mode) ? (n = -ENODATA, NULL) : ea_dup(fs, p, XATTR_ACL_ACCESS, &n);
+	if (n == -ENOMEM) return -ENOMEM;
+	if (n != -ENODATA) p->acl = vfs_acl_new(v, n > 0 ? (size_t)n : 0);
+	if (v) kfree(v);
+	if (n != -ENODATA && !p->acl) return -ENOMEM;
+	p->acl_known = 1;
+	return 0;
+}
+
+/* A new inode's ACLs, and what they or the umask leave of its mode */
+static int acl_inherit(ext2_fs_t *fs, ext2_inode_priv_t *dp, ext2_inode_priv_t *p)
+{
+	ssize_t n;
+	mode_t m = p->raw.i_mode;
+	vfs_acl_t *acc = NULL;
+	if (S_ISLNK(m)) return 0;
+	uint8_t *d = ea_dup(fs, dp, XATTR_ACL_DEFAULT, &n);
+	int r = n < 0 && n != -ENODATA ? (int)n : vfs_acl_inherit(d, n > 0 ? (size_t)n : 0, &m, &acc);
+	if (!r) p->raw.i_mode = (uint16_t)m;
+	vfs_iattr_t a = { .valid = ATTR_XATTR_SET, .xname = XATTR_ACL_ACCESS };
+	if (!r && acc) {
+		a.xval = acc->x;
+		a.xlen = acc->len;
+		r = ino_setxattr(fs, p, &a);
+	}
+	if (!r && d && S_ISDIR(m)) {
+		a.xname = XATTR_ACL_DEFAULT;
+		a.xval = d;
+		a.xlen = (size_t)n;
+		r = ino_setxattr(fs, p, &a);
+	}
+	vfs_acl_put(acc);
+	if (d) kfree(d);
 	return r;
 }
 
@@ -4947,6 +5023,12 @@ static ext2_inode_priv_t *ino_new(ext2_fs_t *fs, ext2_inode_priv_t *dp, uint16_t
 	ino_stamp(fs, &p->raw, NULL, 1);
 	p->raw.i_atime = p->raw.i_mtime;
 	p->raw.i_atime_extra = p->raw.i_mtime_extra;
+	p->ea_none = p->acl_known = 1;
+	if (acl_inherit(fs, dp, p) != 0) {   /* no room for them */
+		p->raw.i_links_count = 0;
+		ino_release(fs, p);
+		return NULL;
+	}
 	return p;
 }
 
@@ -5045,7 +5127,7 @@ static int ext2_mkdir(vfs_inode_t *dir, const char *name, mode_t mode)
 	if (dpriv->dead) { r = -ENOENT; goto out; }   /* a removed directory takes no names */
 	if (dir_find(fs, &dpriv->raw, name, NULL)) { r = -17; goto out; }
 	if (dpriv->raw.i_links_count >= EXT2_LINK_MAX) { r = -31; goto out; }
-	ext2_inode_priv_t *p = ino_new(fs, dpriv, (uint16_t)(S_IFDIR | (mode & 0xFFF ? mode & 0xFFF : 0755)), 2);
+	ext2_inode_priv_t *p = ino_new(fs, dpriv, (uint16_t)(S_IFDIR | (mode & 0xFFF)), 2);
 	if (!p) { r = -28; goto out; }
 
 	/* Allocate and write first block with . and .. */
@@ -5943,6 +6025,7 @@ static int ext2_node_setattr(vfs_inode_t *vi, const vfs_iattr_t *a)
 	mutex_lock(&fs->lock);
 	ext2_inode_priv_t *p = node_priv(fs, vi);
 	int r = p ? ino_setattr(fs, p, vi, a) : -ENOENT;
+	if (!r && vi->acl != p->acl) vfs_inode_set_acl(vi, p->acl);   /* it is on no list */
 	mutex_unlock(&fs->lock);
 	return r;
 }
