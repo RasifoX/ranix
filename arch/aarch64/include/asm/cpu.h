@@ -11,6 +11,7 @@
 #include <uapi/types.h>
 
 void exception_vectors(void);                    /* exceptions_asm.S */
+void exceptions_init(void);                      /* this CPU takes its exceptions there */
 void secondary_trampoline(void);                 /* boot.S */
 
 #endif

@@ -3,22 +3,24 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 #include <drivers/irqchip/irqchip.h>
-#include <arch/aarch64/exceptions.h>
 #include <kernel/irq.h>
 #include <kernel/kprintf.h>
 #include <kernel/board.h>
+#include <kernel/hal.h>
+#include <asm/cpu.h>
 
 static uint64_t gicd_base;
 static uint64_t gicc_base;
-static uint64_t local_irq_src0_addr;
+static uint64_t local_irq_src0_addr;   /* BCM2711's per-core controller; 0: the board has none */
 
-#define GICD(off) (*(volatile uint32_t *)(gicd_base + (off)))
-#define GICC(off) (*(volatile uint32_t *)(gicc_base + (off)))
+#define GICD(off) (*(volatile uint32_t *)(uintptr_t)(gicd_base + (off)))
+#define GICC(off) (*(volatile uint32_t *)(uintptr_t)(gicc_base + (off)))
 
 void irqchip_init(uint64_t dist_base, uint64_t cpu_base) {
     gicd_base = dist_base;
     gicc_base = cpu_base;
-    local_irq_src0_addr = board_get_config()->local_base + 0x60;
+    uint64_t local = board_get_config()->local_base;
+    local_irq_src0_addr = local ? local + 0x60 : 0;
 
     exceptions_init();
 
@@ -68,16 +70,15 @@ void irq_dispatch(uint32_t hint) {
 
     /* BCM2711: per-core timer IRQs come via local controller, not GIC.
      * Each core has its own IRQ-source register (local_base + 0x60 + 4*core). */
-    uint64_t mpidr;
-    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
-    uint32_t cpu = (uint32_t)(mpidr & 0xff);
-    uint32_t src = *(volatile uint32_t *)(local_irq_src0_addr + 4 * cpu);
+    if (!local_irq_src0_addr) return;
+    uint32_t cpu = arch_get_cpu_ctx()->cpu_id;
+    uint32_t src = *(volatile uint32_t *)(uintptr_t)(local_irq_src0_addr + 4 * cpu);
     if (src & (1 << 3))
         irq_handle(27);
 }
 
 void irqchip_secondary_init(uint64_t cpu_base) {
-    volatile uint32_t *cc = (volatile uint32_t *)cpu_base;
+    volatile uint32_t *cc = (volatile uint32_t *)(uintptr_t)cpu_base;
     cc[0x004 / 4] = 0xF0;  /* GICC_PMR */
     cc[0x000 / 4] = 1;      /* GICC_CTRL: enable */
     /* Enable PPI 27 (virtual timer) and SGI 0 — banked per-CPU in ISENABLER0 */
