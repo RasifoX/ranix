@@ -701,6 +701,7 @@ check "c-scmleak"      "OK"            "$(timeout 60 /bin/test_scmleak 2>&1 | la
 check "c-unixbuf"     "OK"            "$(timeout 60 /bin/test_unixbuf 2>&1 | last)"
 check "c-sockzero"     "OK"            "$(timeout 40 /bin/test_sockzero 2>&1 | last)"
 check "c-ramfsfull"    "OK"            "$(timeout 120 /bin/test_ramfsfull 2>&1 | last)"
+check "c-shmroom"      "OK"            "$(timeout 60 /bin/test_shmroom 2>&1 | last)"
 check "c-kmsglen"      "OK"            "$(timeout 30 /bin/test_kmsglen 2>&1 | last)"
 check "c-syslogcap"     "OK"            "$(timeout 30 /bin/test_syslogcap 2>&1 | last)"
 check "c-klogname"      "OK"            "$(timeout 30 /bin/test_klogname 2>&1 | last)"

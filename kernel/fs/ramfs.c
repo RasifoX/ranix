@@ -58,7 +58,13 @@ static int ramfs_charge(void *ctx, uint64_t n)
 
 static void ramfs_uncharge(void *ctx, uint64_t n) { (void)ctx; (void)n; }
 
-static const pagefile_limit_t ramfs_limit = { ramfs_charge, ramfs_uncharge };
+/* A mapping's first touch is not asked for the reserve: it cannot be told
+ * ENOSPC, only killed. Shared anonymous memory, SysV segments and memfds are
+ * such files and program memory at once, and Linux gives them pages while it
+ * has any (its internal shmem mount has no size). With the disk cache full and
+ * busy a program got SIGBUS with 92 of 1477 MB free: Wine, at the first drawing
+ * into the segment it shares with the X server. */
+static const pagefile_limit_t ramfs_limit = { ramfs_charge, ramfs_uncharge, .reserve = 1 };
 
 typedef struct ramfs_entry {
 	namedir_node_t      node;    /* first: a node is its entry */

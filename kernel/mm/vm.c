@@ -346,7 +346,8 @@ static uint64_t file_read_page(vfs_file_t *f, uint64_t off, uint64_t uva, int *i
  * on every try), and only then the OOM killer. QEMU's display buffer, a memfd,
  * faulted on a laptop whose cache was full of a test image just written: the
  * fault had no retry, and QEMU died of SIGSEGV (Casper, 12-19). With memory
- * to spare the file itself said no (tmpfs size=): that is SIGBUS, not a wait. */
+ * to spare the file itself said no (tmpfs size=, not ramfs's reserve, which a
+ * mapping is not asked for): that is SIGBUS, not a wait. */
 #define FILE_PAGE_WAITS  100   /* 20 ms each: two flusher passes */
 static uint64_t fault_file_retry(vfs_file_t *f, uint64_t off, int swrite)
 {

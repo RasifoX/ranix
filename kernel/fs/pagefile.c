@@ -113,15 +113,21 @@ static void pf_uncharge(pagefile_t *pf, uint64_t n, uint64_t data)
 	pf->charged -= n;
 }
 
+/* What a new page is for: the index, a write's data, a mapping's first touch,
+ * or data whose bytes the caller charged with the limit already (fallocate
+ * charges the whole range at once, so ENOSPC leaves nothing behind). */
+typedef enum { PF_INDEX, PF_WRITE, PF_TOUCH, PF_PAID } pf_use_t;
+
 /* a zeroed, charged page; 0 with *err set when it cannot be had. A data page
- * takes the cache colour of its index, where every mapping of it lands.
- * is_data 2: a data page whose bytes the caller charged with the limit already
- * (fallocate charges the whole range at once, so ENOSPC leaves nothing behind). */
-static uint64_t pf_new_page(pagefile_t *pf, int *err, int is_data, uint64_t idx)
+ * takes the cache colour of its index, where every mapping of it lands. */
+static uint64_t pf_new_page(pagefile_t *pf, int *err, pf_use_t use, uint64_t idx)
 {
+	int is_data = use != PF_INDEX;
 	uint64_t data = is_data ? PAGE_SIZE : 0;
 	*err = -28; /* ENOSPC */
-	if (pf->limit && is_data == 1 && pf->limit->charge(pf->limit_ctx, data) != 0) return 0;
+	if (pf->limit && (use == PF_WRITE || (use == PF_TOUCH && !pf->limit->reserve)) &&
+	    pf->limit->charge(pf->limit_ctx, data) != 0)
+		return 0;
 	pf_data_add(pf, (int64_t)data);
 	if (cgroup_charge_file(&pf->cg, (long)pf->charged, PAGE_SIZE) != 0) {
 		pf_uncharge(pf, 0, data);
@@ -148,7 +154,7 @@ static uint64_t *pf_slot(pagefile_t *pf, uint64_t idx, int *err)
 	while (idx >> (FANOUT_BITS * pf->height)) {
 		uint64_t n = 0;
 		if (pf->root) {
-			n = pf_new_page(pf, err, 0, 0);
+			n = pf_new_page(pf, err, PF_INDEX, 0);
 			if (!n) return NULL;
 			slots(n)[0] = pf->root;
 		}
@@ -161,7 +167,7 @@ static uint64_t *pf_slot(pagefile_t *pf, uint64_t idx, int *err)
 	uint64_t *slot = &pf->root;
 	for (int l = pf->height; l > 0; l--) {
 		if (!*slot) {
-			uint64_t n = pf_new_page(pf, err, 0, 0);
+			uint64_t n = pf_new_page(pf, err, PF_INDEX, 0);
 			if (!n) return NULL;
 			pf_publish(pf, slot, n);
 		}
@@ -170,12 +176,12 @@ static uint64_t *pf_slot(pagefile_t *pf, uint64_t idx, int *err)
 	return slot;
 }
 
-static uint64_t pf_get_page(pagefile_t *pf, uint64_t idx, int *err)
+static uint64_t pf_get_page(pagefile_t *pf, uint64_t idx, int *err, pf_use_t use)
 {
 	uint64_t *slot = pf_slot(pf, idx, err);
 	if (!slot) return 0;
 	if (!*slot) {
-		uint64_t n = pf_new_page(pf, err, 1, idx);
+		uint64_t n = pf_new_page(pf, err, use, idx);
 		if (!n) return 0;
 		pf_publish(pf, slot, n);
 	}
@@ -305,7 +311,7 @@ ssize_t pagefile_write(vfs_file_t *f, const void *buf, size_t len)
 
 	while (done < len) {
 		uint64_t pa = pf_find(pf, pos >> PAGE_SHIFT);
-		if (!pa) pa = pf_get_page(pf, pos >> PAGE_SHIFT, &err);
+		if (!pa) pa = pf_get_page(pf, pos >> PAGE_SHIFT, &err, PF_WRITE);
 		if (!pa) break;
 
 		uint32_t off = (uint32_t)(pos & (PAGE_SIZE - 1));
@@ -349,7 +355,7 @@ uint64_t pagefile_mmap(vfs_file_t *f, off_t off)
 	if ((uint64_t)off < in->size) {
 		uint64_t idx = (uint64_t)off >> PAGE_SHIFT;
 		pa = pf_find(pf, idx);
-		if (!pa) pa = pf_get_page(pf, idx, &err);
+		if (!pa) pa = pf_get_page(pf, idx, &err, PF_TOUCH);
 		if (pa) pmm_hold((void *)pa);
 	}
 	pf_leave(pf);
@@ -521,7 +527,7 @@ int pagefile_fallocate(vfs_inode_t *in, int mode, uint64_t off, uint64_t len)
 	if (missing && pf->limit && pf->limit->charge(pf->limit_ctx, missing * PAGE_SIZE) != 0) goto out;
 
 	for (; got < missing; got++) {
-		uint64_t pa = pf_new_page(pf, &err, 2, first);
+		uint64_t pa = pf_new_page(pf, &err, PF_PAID, first);
 		if (!pa) { pf_chain_drop(pf, chain, missing - got - 1); goto out; }
 		*(uint64_t *)PHYS_TO_VIRT(pa) = chain;
 		chain = pa;

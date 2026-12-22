@@ -15,6 +15,10 @@
 typedef struct {
 	int  (*charge)(void *ctx, uint64_t n);    /* 0 ok, nonzero: over the limit */
 	void (*uncharge)(void *ctx, uint64_t n);
+	/* memory kept free for the rest of the system, not a size: asked of a write
+	 * and fallocate, which can be told ENOSPC, and not of a mapping's first
+	 * touch, which gets its page as private memory does (it has no such answer) */
+	int  reserve;
 } pagefile_limit_t;
 
 typedef struct pagefile pagefile_t;
