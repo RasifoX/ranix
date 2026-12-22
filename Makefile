@@ -442,7 +442,7 @@ VDSO_CC = $(if $(VDSO_HAVE_MUSL),$(MUSL_CC),clang --target=$(CLANG_TARGET)-linux
 VDSO_NM = $(if $(VDSO_HAVE_MUSL),$(MUSL_CC:gcc=nm),llvm-nm)
 $(VDSO_SO): vdso/vdso.c vdso/vdso_$(ARCH).lds vdso/vdso_layout.lds include/uapi/vdso.h
 	@mkdir -p $(BUILD_DIR)
-	$(VDSO_CC) -shared -fPIC -fno-stack-protector -nostdlib -O2 -Iinclude \
+	$(VDSO_CC) -ffreestanding -shared -fPIC -fno-stack-protector -nostdlib -O2 -Iinclude \
 	    -Wl,--version-script=vdso/vdso_$(ARCH).lds -Wl,-T,vdso/vdso_layout.lds \
 	    -Wl,-soname,linux-vdso.so.1 -Wl,--hash-style=both -Wl,-Bsymbolic \
 	    -Wl,-z,max-page-size=4096 -o $@ vdso/vdso.c
