@@ -451,23 +451,18 @@ static long sys_ppoll(linux_pollfd_t *fds, uint64_t nfds,
 #define EPOLL_CTL_DEL 2
 #define EPOLL_CTL_MOD 3
 
-/* struct epoll_event as the ABI has it: packed (12 bytes) only on x86_64, as
- * Linux's EPOLL_PACKED; elsewhere data aligns to 8 (16 bytes). Packed on mips
- * and aarch64, the second event's events field read the first one's data. */
-#if defined(__x86_64__)
-#define EPOLL_LAYOUT __attribute__((packed))
-#else
-#define EPOLL_LAYOUT
+/* struct epoll_event as the ABI has it: data aligned to 8, 16 bytes in all, but
+ * packed (12) where asm/arch.h says so (x86_64, Linux's EPOLL_PACKED). Packed
+ * everywhere, the second event's events field read the first one's data. */
+#ifndef ARCH_EPOLL_EVENT_BYTES
+#define ARCH_EPOLL_EVENT_BYTES 16
 #endif
 typedef struct {
 	uint32_t events;
+	uint8_t  _pad[ARCH_EPOLL_EVENT_BYTES - 12];
 	uint64_t data;
-} EPOLL_LAYOUT linux_epoll_event_t;
-#if defined(__x86_64__)
-_Static_assert(sizeof(linux_epoll_event_t) == 12, "x86_64's epoll_event is packed");
-#else
-_Static_assert(sizeof(linux_epoll_event_t) == 16, "epoll_event: data aligned to 8");
-#endif
+} __attribute__((packed, aligned(4))) linux_epoll_event_t;
+_Static_assert(sizeof(linux_epoll_event_t) == ARCH_EPOLL_EVENT_BYTES, "struct epoll_event");
 
 /* An epoll watches (file, fd) pairs, as Linux's epitems: the open file is the
  * thing watched, the number only names it. A watch holds no reference on its

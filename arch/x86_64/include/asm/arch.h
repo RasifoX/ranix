@@ -75,6 +75,7 @@ int arch_hw_random64(uint64_t *out);
 /* where an ET_DYN run without an interpreter (a loader itself) goes */
 #define ARCH_ELF_LOADER_BASE 0x100000000ULL
 #define ARCH_ELF_MACHINE   62                      /* EM_X86_64 */
+#define ARCH_EPOLL_EVENT_BYTES 12                  /* struct epoll_event is packed */
 /* the lowest kernel virtual address: a pointer below it is not the kernel's */
 #define ARCH_KERNEL_VA_MIN 0xFFFF000000000000UL
 #define ARCH_IOREMAP_BASE  0xFFFFFFFFC0000000UL
