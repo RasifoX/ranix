@@ -479,6 +479,10 @@ static pid_t fork_publish(process_t *child, process_t *parent, struct asess *ent
 		spin_unlock_irq(&sched_lock, f);
 		return -EINTR;
 	}
+	if (target_pidns->dead) {   /* its init is gone (pid_namespaces(7)) */
+		spin_unlock_irq(&sched_lock, f);
+		return -ENOMEM;
+	}
 	/* Charged under sched_lock, with the publish below: proc_move_cgroup
 	 * holds it too, so parent->cgroup cannot change between the two. */
 	if (asess_fork(child, parent, enter) != 0) {
@@ -805,14 +809,6 @@ static void reap_dead_threads(void)
 		if (!z) return;
 		proc_reap(z);
 	}
-}
-
-/* c's parent p is dying with c still to be freed by it: the reaper waits for c
- * instead. sched_lock held. */
-static void reparent_autoreap(process_t *p, process_t *c)
-{
-	c->autoreap = 0;
-	if (p->sighand && p->sighand->autoreap_zombies > 0 && c->state == PROC_ZOMBIE) p->sighand->autoreap_zombies--;
 }
 
 /* Free p's children that ended while it ignored SIGCHLD (task_exit marked them
@@ -1655,6 +1651,37 @@ static void exit_release(process_t *p)
 	__atomic_store_n(&p->oom_victim, 0, __ATOMIC_RELEASE);   /* its memory is back (oom_victim_pending) */
 }
 
+static int task_ended(const process_t *t)
+{
+	return t->state == PROC_DEAD || t->state == PROC_ZOMBIE;
+}
+
+/* Under sched_lock: parent hears of c's end: the process's (ended), or that of a
+ * traced thread of it. It is woken, and gets c's exit signal, a traced thread's
+ * being SIGCHLD. A parent that ignores SIGCHLD, or asks SA_NOCLDWAIT, leaves no
+ * zombie to wait for, as Linux's do_notify_parent (SIG_IGN: no signal either).
+ * Ranix kept it, and a parent that polled for it to go waited for ever (LTP
+ * getrusage03). */
+static void tell_parent(process_t *parent, process_t *c, int ended)
+{
+	int ign = 0;
+	if (parent->state == PROC_SLEEPING) {
+		parent->state = PROC_READY;
+		if (!parent->on_cpu) runqueue_add(parent);
+		arch_get_cpu_ctx()->need_resched = 1;
+	}
+	if (ended && !c->tracer && c->exit_signal == 0 && parent->sighand) {
+		sigaction_t *sa = &parent->sighand->actions[SIGCHLD - 1];
+		ign = (uintptr_t)sa->sa_handler == 1;   /* SIG_IGN */
+		c->autoreap = (uint8_t)(ign || (sa->sa_flags & 2 /* SA_NOCLDWAIT */));
+		/* sched_retire_dead counts one that is still on its CPU */
+		if (c->autoreap && c->state == PROC_ZOMBIE) parent->sighand->autoreap_zombies++;
+	}
+	if (ign) return;
+	if (ended) sig_post_exit_locked(parent, c);
+	else sig_post_chld_locked(parent, c);
+}
+
 /* Under sched_lock: wake the tracer, then the parent with SIGCHLD. */
 static void exit_notify(process_t *p, int group_left)
 {
@@ -1667,43 +1694,24 @@ static void exit_notify(process_t *p, int group_left)
 		sig_post_chld_locked(t, p);
 	}
 	/* A thread is nobody's child: no wakeup, no SIGCHLD. The process ends with its
-	 * last thread, which need not be the leader. */
+	 * last thread, which need not be the leader; what the parent hears of, and waits
+	 * for, is the leader all the same. */
 	if (!group_left || p->tracer) {
 		process_t *parent = (p->ppid < proc_cnt) ? proctab[p->ppid] : NULL;
-		if (parent) {
-			if (parent->state == PROC_SLEEPING) {
-				parent->state = PROC_READY;
-				if (!parent->on_cpu) runqueue_add(parent);
-				arch_get_cpu_ctx()->need_resched = 1;
-			}
-			/* the process's end sends its exit signal; a traced thread's, SIGCHLD.
-			 * A parent that ignores SIGCHLD, or asks SA_NOCLDWAIT, leaves no zombie
-			 * to wait for, as Linux's do_notify_parent (SIG_IGN: no signal either).
-			 * Ranix kept it, and a parent that polled for it to go waited for ever
-			 * (LTP getrusage03). */
-			int auto_ = 0;
-			if (!group_left && !p->tracer && p->exit_signal == 0 && parent->sighand) {
-				sigaction_t *sa = &parent->sighand->actions[SIGCHLD - 1];
-				int ign = (uintptr_t)sa->sa_handler == 1;   /* SIG_IGN */
-				auto_ = ign || (sa->sa_flags & 2 /* SA_NOCLDWAIT */);
-				p->autoreap = (uint8_t)auto_;
-				if (ign) auto_ = 2;
-			}
-			if (auto_ == 2) ;   /* ignored: nothing to post */
-			else if (!group_left) sig_post_exit_locked(parent, p);
-			else sig_post_chld_locked(parent, p);
-		}
+		process_t *leader = group_left ? NULL : task_peek_locked((int)p->tgid);
+		if (parent) tell_parent(parent, leader ? leader : p, !group_left);
 		wake_group_waiters(p->ppid);
 	}
 }
 
 /* A pid namespace's init dying takes the whole namespace down: SIGKILL
- * every remaining member (standard CLONE_NEWPID semantics). Under sched_lock. */
+ * every remaining task that has a number in it, those of the namespaces made
+ * inside it too (pid_namespaces(7)). Under sched_lock. */
 static void exit_kill_pidns(process_t *p, pid_namespace_t *exit_pidns)
 {
 	exit_pidns->dead = 1;
 	for (process_t *c = proctab[0]->next; c && c != proctab[0]; c = c->next)
-		if (c != p && c->pid_ns == exit_pidns) {
+		if (c != p && c->pid_ns && task_pid_nr_ns(c, exit_pidns)) {
 			c->sig_pending |= SIG_BIT(SIGKILL);
 			if (c->state == PROC_SLEEPING) {
 				c->state = PROC_READY;
@@ -1745,22 +1753,54 @@ static void init_exit_check(const process_t *p)
 	kpanic(msg);
 }
 
-/* The nearest live ancestor of p in c's pid ns marked PR_SET_CHILD_SUBREAPER,
- * which adopts the orphan c instead of the ns's reaper (Linux find_new_reaper),
- * or NULL. sched_lock held: it guards the ppid links and the flag. An exiting
- * ancestor has left its ns (pid_ns NULL) or is DEAD/ZOMBIE: skipped. */
-static process_t *subreaper_of(process_t *p, process_t *c, pid_namespace_t *cns,
-                               process_t *sentinel, int hops_max)
+/* Who inherits the children of the dying p, those that have ended included: the
+ * nearest live ancestor in p's own pid namespace ns that is marked
+ * PR_SET_CHILD_SUBREAPER, else that namespace's init, else the machine's. It is
+ * p's place that counts, not the child's: a container's init has a namespace of
+ * its own and goes to the supervisor outside that had it made, and a child that
+ * has ended is in none. sched_lock held: it guards the ppid links, the mark and
+ * ns->reaper. */
+static process_t *heir_of(process_t *p, pid_namespace_t *ns)
 {
-	process_t *a = cns ? task_peek_locked((int)p->ppid) : NULL;
-	for (int hops = 0; a && a != sentinel && a != c && hops < hops_max; hops++) {
-		if (a->pid_ns && a->pid_ns != cns) break;   /* above c's ns */
-		if (a->pid_ns && a->state != PROC_DEAD && a->state != PROC_ZOMBIE && a->child_subreaper)
-			return a;
-		if (a == cns->reaper || a->ppid <= 0) break;   /* ns init: nothing above it counts */
+	process_t *init = ns && ns->reaper ? ns->reaper : task_peek_locked(1);
+	process_t *a = task_peek_locked((int)p->ppid);
+	for (int hops = proc_cnt; a && a != init && a->pid > 0 && hops > 0; hops--) {
+		if ((a->pid_ns ? a->pid_ns : a->pid_ns_left) != ns) break;   /* above p's namespace */
+		/* a process whose first thread has ended is there until the last has */
+		if (a->child_subreaper && (!task_ended(a) || a->outlived)) return a;
 		a = task_peek_locked((int)a->ppid);
 	}
-	return NULL;
+	return init;
+}
+
+/* sched_lock held: the dying p, the last of its process, leaves its children to
+ * their heir, who hears of one that has ended as if it ended now. */
+static void leave_children(process_t *p, pid_namespace_t *ns)
+{
+	process_t *heir = heir_of(p, ns), *list = proctab[0];
+	int walk = 0, told = 0;
+	for (process_t *c = list->next; c && c != list; c = c->next) {
+		if (++walk > proc_cnt + 8)
+			kpanic("task_exit: process list cycle (corrupt ->next)");
+		if (c->ppid != (pid_t)p->tgid || c->tgid == p->tgid) continue;
+		c->ppid = heir ? (pid_t)heir->pid : 0;
+		c->exit_signal = 0;   /* the heir hears SIGCHLD (Linux reparent_leader) */
+		if (c->pdeathsig > 0 && c->pdeathsig <= NSIG) {
+			sig_add_locked(c, SIG_BIT(c->pdeathsig));
+			if (c->state == PROC_SLEEPING) {
+				c->state = PROC_READY;
+				if (!c->on_cpu) runqueue_add(c);
+			}
+		}
+		if (!heir || c->pid != c->tgid || !task_ended(c) || c->outlived) continue;
+		if (!c->autoreap) {
+			tell_parent(heir, c, 1);
+			told = 1;
+		} else if (c->state == PROC_ZOMBIE && heir->sighand) {
+			heir->sighand->autoreap_zombies++;   /* p ignored it: no child to wait for, and it stays so */
+		}
+	}
+	if (told) wake_group_waiters((pid_t)heir->pid);
 }
 
 /* Re-entry guard: a process already exiting (a second fatal signal, or resumed
@@ -1811,18 +1851,13 @@ void task_exit(void)
 
 	exit_user_state(p);
 
-	/* If this is a pid namespace's init (nr 1), capture that before detaching
-	 * so the reparent section can tear the namespace down; hold an extra ref so
-	 * it survives the put below. */
-	pid_namespace_t *exit_pidns = p->pid_ns;
-	int exit_is_reaper = exit_pidns && exit_pidns != &init_pid_ns && task_vpid(p) == 1;
-	if (exit_is_reaper) pid_ns_get(exit_pidns);
+	pid_namespace_t *ns = p->pid_ns;
 	pidns_detach(p);
 	if (p->pid_ns_new) { pid_ns_put(p->pid_ns_new); p->pid_ns_new = NULL; }
-	pid_ns_put(p->pid_ns);
-	p->pid_ns = NULL;
 	{
 		uint64_t cf = spin_lock_irq(&sched_lock);
+		p->pid_ns = NULL;        /* left, but held until proc_reap: a zombie is told by its */
+		p->pid_ns_left = ns;     /* number in it, and who inherits p's children is found in it */
 		cgroup_exit(p);
 		spin_unlock_irq(&sched_lock, cf);
 	}
@@ -1848,55 +1883,28 @@ void task_exit(void)
 	p->state = PROC_DEAD;
 	itimer_real_set(p, 0, 0);
 
-	/* Reparent orphaned children to init (pid 1) */
-	process_t *init_proc = (proc_cnt > 1 && proctab[1]) ? proctab[1] : NULL;
-	process_t *sentinel2 = proctab[0];
-	int walk = 0, walk_max = proc_cnt + 8;
+	process_t *sentinel2 = proctab[0], *leader = task_peek_locked((int)p->tgid);
 	int group_left = 0;   /* children stay with the group until its last thread goes */
 	for (process_t *c = sentinel2->next; c && c != sentinel2; c = c->next)
-		if (c != p && c->tgid == p->tgid && c->state != PROC_DEAD && c->state != PROC_ZOMBIE) {
+		if (c != p && c->tgid == p->tgid && !task_ended(c)) {
 			group_left = 1;
 			break;
 		}
+	if (leader && (p == leader || !group_left)) leader->outlived = (uint8_t)group_left;
 	exit_free_tracees(p);
 	if (!group_left) {
+		/* a pid namespace ends with its init (nr 1), whichever of its threads was the last */
+		int ns_ends = ns && ns->reaper && ns->reaper->tgid == p->tgid;
+		if (ns_ends) ns->reaper = NULL;
 		ptimer_drop(p->tgid);
+		leave_children(p, ns);
+		if (ns_ends) exit_kill_pidns(p, ns);
 	}
-	for (process_t *c = sentinel2->next; c && c != sentinel2; c = c->next) {
-		if (++walk > walk_max)
-			kpanic("task_exit: process list cycle (corrupt ->next)");
-		if (!group_left && c->ppid == (pid_t)p->tgid && c != p && c->tgid != p->tgid) {
-			/* orphans reparent to the reaper (nr 1) of their own pid ns */
-			pid_namespace_t *cns = c->pid_ns;
-			process_t *reaper = (cns && cns != &init_pid_ns && cns->reaper && cns->reaper != c &&
-			                     cns->reaper != p)
-			                  ? cns->reaper : init_proc;
-			process_t *sub = subreaper_of(p, c, cns, sentinel2, walk_max);
-			if (sub) reaper = sub;
-			c->ppid = reaper ? (pid_t)reaper->pid : 0;
-			c->exit_signal = 0;   /* the reaper hears SIGCHLD (Linux reparent_leader) */
-			if (c->autoreap) reparent_autoreap(p, c);
-			if (c->pdeathsig > 0 && c->pdeathsig <= NSIG) {
-				sig_add_locked(c, SIG_BIT(c->pdeathsig));
-				if (c->state == PROC_SLEEPING) {
-					c->state = PROC_READY;
-					if (!c->on_cpu) runqueue_add(c);
-				}
-			}
-			if ((c->state == PROC_DEAD || c->state == PROC_ZOMBIE) && reaper)
-				sig_add_locked(reaper, SIG_BIT(SIGCHLD));
-		}
-	}
-
-	if (exit_is_reaper) exit_kill_pidns(p, exit_pidns);
-
 	exit_notify(p, group_left);
 	if (!group_left) poll_wake_later(exit_later(p->tgid), POLLIN_SET);   /* its pidfds are readable now */
 
 	spin_unlock_irq(&sched_lock, f);
 	poll_run_later();   /* should this task lose the CPU here, for good, the tick does it */
-
-	if (exit_is_reaper) pid_ns_put(exit_pidns);   /* drop the teardown ref */
 
 	arch_yield();
 }
@@ -1927,17 +1935,6 @@ process_t *proc_find_child(pid_t ppid, pid_namespace_t *ns, int nr)
 /* A thread is not a child: wait(-1) must neither return one nor block on one. */
 #define WAITABLE(c) (((c)->pid == (c)->tgid || (c)->tracer) && !(c)->autoreap)
 
-/* A leader gone by pthread_exit: its process lives on until the last thread ends,
- * and wait sees none of it before that. sched_lock held. */
-static int group_running(process_t *leader)
-{
-	if (leader->pid != leader->tgid) return 0;
-	for (process_t *t = proctab[0]->next; t && t != proctab[0]; t = t->next)
-		if (t != leader && t->tgid == leader->tgid &&
-		    t->state != PROC_DEAD && t->state != PROC_ZOMBIE)
-			return 1;
-	return 0;
-}
 /* wait sees its children and the tasks it traces, which may be nobody's child of it */
 #define WAIT_MINE(c, ppid, me) (((c)->ppid == (ppid) && WAITABLE(c)) || (c)->tracer == (pid_t)(me)->pid)
 
@@ -2001,7 +1998,7 @@ void proc_find_zombie_or_sleep(pid_t ppid, process_t *parent, pid_t pgrp, int wi
 	for (process_t *c = sentinel->next; c && c != sentinel; c = c->next) {
 		if (WAIT_MINE(c, ppid, parent) && (pgrp < 0 || c->pgrp == pgrp)) {
 			int ev = 0;
-			int held = (c->tracer && c->tracer != (pid_t)parent->pid) || group_running(c);
+			int held = (c->tracer && c->tracer != (pid_t)parent->pid) || c->outlived;
 			if (c->tracer == (pid_t)parent->pid && c->ptrace_stop && !c->ptrace_stop_reported) {
 				if (!keep) c->ptrace_stop_reported = 1;
 				ev = 5;
@@ -2053,12 +2050,13 @@ int proc_check_or_sleep(process_t *child, process_t *parent, int will_sleep, int
 	/* another thread's wait reaped it first: it is gone (Linux: ECHILD). Two
 	 * waits on one pid both reaped it, freed the process twice, and two new
 	 * processes shared its memory, which looped the process list (CPython's
-	 * asyncio subprocess tests froze the machine) */
-	if (child->state == PROC_ZOMBIE && child->reaped) {
+	 * asyncio subprocess tests froze the machine). One the parent ignores is
+	 * nobody's to wait for either. */
+	if (child->state == PROC_ZOMBIE && (child->reaped || child->autoreap)) {
 		spin_unlock_irq(&sched_lock, f);
 		return -2;
 	}
-	int zombie = (child->state == PROC_ZOMBIE) && !group_running(child) &&
+	int zombie = (child->state == PROC_ZOMBIE) && !child->outlived &&
 	             !(child->tracer && child->tracer != (pid_t)parent->pid);
 	int ptrace = !zombie && child->ptrace_stop && !child->ptrace_stop_reported &&
 	             child->tracer == (pid_t)parent->pid;
@@ -2149,6 +2147,7 @@ void proc_reap(process_t *child)
 	 */
 	if (child->kstack)
 		kstack_free(child->kstack);
+	pid_ns_put(child->pid_ns_left);
 	if (free_now) {
 		proc_free_parts(child);
 		child->magic = 0;   /* poison before free: trips a later use-after-free */

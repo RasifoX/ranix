@@ -332,6 +332,8 @@ typedef struct process {
 	int             reaped;        /* 1 if waitpid has already returned this child */
 	uint8_t         autoreap;      /* its parent ignores SIGCHLD (SIG_IGN, SA_NOCLDWAIT): no
 	                                * wait sees it, the parent frees it (proc_reap_auto) */
+	uint8_t         outlived;      /* of a first thread: it has ended and others of its process
+	                                * have not, so there is no zombie to wait for yet */
 
 	/* ── arch TLS base (FS_BASE on x86_64, TPIDR_EL0 on AArch64) ── */
 	uint64_t        tls_base;
@@ -424,6 +426,7 @@ typedef struct process {
 	 * (unshare CLONE_NEWPID), and its nr in each ancestor ns */
 	struct pid_namespace *pid_ns;
 	struct pid_namespace *pid_ns_new;
+	struct pid_namespace *pid_ns_left;  /* pid_ns, once the task has left it: held until proc_reap */
 	struct { struct pid_namespace *ns; int nr; } pidnrs[PIDNS_MAX_LEVEL];
 	int                   pid_levels;
 	struct user_namespace *user_ns;

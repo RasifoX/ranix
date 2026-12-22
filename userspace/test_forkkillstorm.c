@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -38,13 +39,18 @@ static int round_(void)
 	if (read(p[0], &z, 1) != 1) return -1;
 	close(p[0]);
 	usleep(100000);
-	for (int i = 0; i < 10000; i++) { if (kill(-lead, SIGKILL) && errno == ESRCH) break; usleep(1000); }
-	waitpid(lead, NULL, 0);
-	return kill(-lead, 0) && errno == ESRCH ? 0 : 1;
+	/* a dead task is of its group until it has been waited for, and all of them are ours */
+	for (int i = 0; i < 10000; i++) {
+		if (kill(-lead, SIGKILL) && errno == ESRCH) return 0;
+		while (waitpid(-1, NULL, WNOHANG) > 0) ;
+		usleep(1000);
+	}
+	return 1;
 }
 
 int main(void)
 {
+	if (prctl(PR_SET_CHILD_SUBREAPER, 1)) { perror("FAIL PR_SET_CHILD_SUBREAPER"); return 1; }
 	for (int r = 0; r < 10; r++) {
 		int e = round_();
 		if (e) { printf("FAIL round %d: %s\n", r, e < 0 ? "setup" : "tasks of the group outlived kill(-pgrp, SIGKILL)"); return 1; }

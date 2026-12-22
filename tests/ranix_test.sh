@@ -65,6 +65,7 @@ check "c-processvm"         "OK"                 "$(timeout 30 /bin/test_process
 check "c-oldcalls"          "OK"                 "$(timeout 30 /bin/test_oldcalls 2>&1 | last)"
 check "c-abiwidth"          "OK"                 "$(timeout 60 /bin/test_abiwidth 2>&1 | last)"
 check "c-subreaper"         "OK"                 "$(timeout 30 /bin/test_subreaper 2>&1 | last)"
+check "c-orphans"           "OK"                 "$(timeout 60 /bin/test_orphans 2>&1 | last)"
 check "c-ltpsmall"          "OK"                 "$(timeout 60 /bin/test_ltpsmall 2>&1 | last)"
 check "c-ltpsmall2"         "OK"                 "$(timeout 60 /bin/test_ltpsmall2 2>&1 | last)"
 check "c-iflags-tmpfs"      "OK"                 "$(cd /tmp && timeout 60 /bin/test_ltpsmall2 /tmp 2>&1 | last)"

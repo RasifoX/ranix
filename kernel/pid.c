@@ -138,7 +138,6 @@ void pidns_detach(process_t *p)
 		int nr = p->pidnrs[i].nr;
 		if (c && c != &init_pid_ns && c->map && nr > 0 && nr < c->map_cap)
 			c->map[nr] = NULL;
-		if (c && c->reaper == p) c->reaper = NULL;
 	}
 	/* the numbers stay: wait reports a zombie to its parent by them */
 	spin_unlock_irq(&pidns_lock, f);
