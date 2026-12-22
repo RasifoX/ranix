@@ -27,6 +27,7 @@
  * must never flag. Only blocks that opt in via hung_watch are timed out.
  * ─────────────────────────────────────────────────────────────────────────── */
 
+#include <kernel/percpu.h>
 #include <kernel/proc.h>
 #include <kernel/hungtask.h>
 #include <kernel/hal.h>
@@ -140,7 +141,7 @@ struct hung_cpu_snap {
 	int        pid, state, sys, rq, rqn, slow, resched, on_cpu;
 	uint64_t   wd;
 };
-static struct hung_cpu_snap hung_snap[MAX_CPUS];   /* hung_task_check runs on one CPU at a time */
+static DEFINE_PER_CPU(struct hung_cpu_snap, hung_snap);   /* hung_task_check runs on one CPU at a time */
 
 /* Under sched_lock: where p is queued and current (-1: nowhere), and, when
  * cpus is set, every CPU's state into hung_snap. Returns the CPUs copied. */
@@ -154,9 +155,9 @@ static int hung_snapshot(process_t *p, int *queued_on, int *current_on, int cpus
 			if (q == p) { where = i; break; }
 	}
 	for (int i = 0; i < smp_ncpus; i++) if (all_cpus[i] && all_cpus[i]->current == p) cur = i;
-	for (int i = 0; cpus && i < smp_ncpus && i < MAX_CPUS; i++) {
+	for (int i = 0; cpus && i < smp_ncpus; i++) {
 		cpu_context_t *c = all_cpus[i];
-		struct hung_cpu_snap *s = &hung_snap[i];
+		struct hung_cpu_snap *s = per_cpu_ptr(&hung_snap, i);
 		memset(s, 0, sizeof(*s));
 		s->pid = -1; s->state = -1; s->sys = -1;
 		if (!c) continue;
@@ -179,7 +180,7 @@ static int hung_snapshot(process_t *p, int *queued_on, int *current_on, int cpus
 /* Drop the pins hung_snapshot took on the first n CPUs' current tasks. */
 static void hung_snap_put(int n)
 {
-	for (int i = 0; i < n; i++) { proc_put(hung_snap[i].cur); hung_snap[i].cur = NULL; }
+	for (int i = 0; i < n; i++) { proc_put(per_cpu(hung_snap, i).cur); per_cpu(hung_snap, i).cur = NULL; }
 }
 
 /* Loud, marked, greppable. Distinct from a panic: a hung task is a diagnosis, not
@@ -199,7 +200,7 @@ static void hung_report(process_t *p, uint64_t stalled_ticks)
 		HLOG("hung: in_rq=%d on_cpu=%d queued_on=%d current_on=%d\n",
 		        (int)p->in_rq, (int)p->on_cpu, where, cur);
 		for (int i = 0; i < n; i++) {
-			struct hung_cpu_snap *s = &hung_snap[i];
+			struct hung_cpu_snap *s = per_cpu_ptr(&hung_snap, i);
 			if (!all_cpus[i]) continue;
 			HLOG("hung: cpu%d current pid=%d (%s) state=%d syscall=%d rq=%d slow=%d resched=%d wd=%lu\n", i,
 			        s->pid, s->cur ? s->cur->name : "-", s->state,
@@ -231,7 +232,7 @@ static void hung_snapshot_selftest(void)
 	int where, cur, bad = 0, ncpu = 0, nidle = 0;
 	int n = hung_snapshot(&t, &where, &cur, 1);
 	for (int i = 0; i < n; i++) {
-		struct hung_cpu_snap *s = &hung_snap[i];
+		struct hung_cpu_snap *s = per_cpu_ptr(&hung_snap, i);
 		if (!all_cpus[i]) continue;
 		ncpu++;
 		if (s->rq < 4096 && s->rq != s->rqn) bad |= 1;
@@ -247,7 +248,7 @@ static void hung_snapshot_selftest(void)
 	}
 	hung_snap_put(n);
 	if (where != -1 || cur != -1) bad |= 4;
-	if (n != smp_ncpus && n < MAX_CPUS) bad |= 8;
+	if (n != smp_ncpus) bad |= 8;
 	if (bad) kprintf(KERN_ERR "hung: snapshot selftest FAILED bad=%d cpus=%d idle=%d\n", bad, ncpu, nidle);
 	else     kprintf(KERN_INFO "hung: snapshot selftest ok cpus=%d idle=%d\n", ncpu, nidle);
 }

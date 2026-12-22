@@ -81,8 +81,11 @@ SECTIONS
     }
 
     .bss (NOLOAD) : {
-        . = ALIGN(16);
+        . = ALIGN(4096);
         __bss_start = .;
+        __percpu_start = .;             /* kernel/percpu.h */
+        *(.bss.percpu)
+        __percpu_end = .;
         *(.bss .bss.*)
         *(.mbox_buf)                    /* mailbox buffer, see bcm2711_mbox.c */
         *(COMMON)

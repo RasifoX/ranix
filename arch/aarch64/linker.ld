@@ -63,9 +63,12 @@ SECTIONS {
         *(.data)
     }
 
-    . = ALIGN(8);
+    . = ALIGN(4096);
     __bss_start = .;
     .bss (NOLOAD) : {
+        __percpu_start = .;         /* kernel/percpu.h */
+        *(.bss.percpu)
+        __percpu_end = .;
         *(.bss)
     }
     . = ALIGN(8);

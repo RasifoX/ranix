@@ -36,6 +36,7 @@
  * (Documentation/virt/kvm/api.rst). FreeBSD's vmm (sys/amd64/vmm/intel, BSD)
  * was the model for the control-MSR adjustment. No Linux source was read. */
 
+#include <kernel/percpu.h>
 #include <asm/kvm.h>
 #include <asm/vmx.h>
 #include <asm/cpu.h>
@@ -78,8 +79,8 @@ static struct {
 } vmx;
 
 /* per CPU: the VMXON region and whether the CPU is in VMX operation */
-static uint64_t vmxon_page[MAX_CPUS];
-static uint8_t  vmx_live[MAX_CPUS];
+static DEFINE_PER_CPU(uint64_t, vmxon_page);
+static DEFINE_PER_CPU(uint8_t, vmx_live);
 
 static int this_cpu(void) { return (int)arch_get_cpu_ctx()->cpu_id; }
 
@@ -166,12 +167,12 @@ int vmx_probe(void)
 	vmx.cr4_fixed1 = vmx_rdmsr(MSR_IA32_VMX_CR4_FIXED1);
 
 	/* the VMXON regions now, while allocating may still sleep */
-	for (int i = 0; i < smp_ncpus && i < MAX_CPUS; i++) {
+	for (int i = 0; i < smp_ncpus; i++) {
 		uint64_t pg = (uint64_t)buddy_alloc(0);
 		if (!pg) return -ENOMEM;
 		memset((void *)PHYS_TO_VIRT(pg), 0, PAGE_SIZE);
 		*(uint32_t *)PHYS_TO_VIRT(pg) = vmx.rev;
-		vmxon_page[i] = pg;
+		per_cpu(vmxon_page, i) = pg;
 	}
 	msr_bitmap_build();   /* once, before any vcpu copies vmx.cpu */
 	return 0;
@@ -179,14 +180,14 @@ int vmx_probe(void)
 
 void vmx_cpu_reset(int cpu)
 {
-	if (cpu >= 0 && cpu < MAX_CPUS) vmx_live[cpu] = 0;
+	if (percpu_present(cpu)) per_cpu(vmx_live, cpu) = 0;
 }
 
 /* Put this CPU in VMX operation if it is not yet. Interrupts are off. */
 static int vmx_cpu_on(int cpu)
 {
-	if (vmx_live[cpu]) return 0;
-	if (cpu >= MAX_CPUS || !vmxon_page[cpu]) return -ENODEV;
+	if (per_cpu(vmx_live, cpu)) return 0;
+	if (!per_cpu(vmxon_page, cpu)) return -ENODEV;
 	uint64_t fc = vmx_rdmsr(MSR_IA32_FEATURE_CONTROL);
 	if (!(fc & FEATURE_CONTROL_LOCK))
 		vmx_wrmsr(MSR_IA32_FEATURE_CONTROL, fc | FEATURE_CONTROL_VMX | FEATURE_CONTROL_LOCK);
@@ -198,12 +199,12 @@ static int vmx_cpu_on(int cpu)
 	uint64_t cr4_old = read_cr4();
 	uint64_t cr4 = (cr4_old | vmx.cr4_fixed0) & vmx.cr4_fixed1;
 	__asm__ volatile("mov %0, %%cr4" :: "r"(cr4));
-	if (vmx_on(vmxon_page[cpu])) {
+	if (vmx_on(per_cpu(vmxon_page, cpu))) {
 		__asm__ volatile("mov %0, %%cr4" :: "r"(cr4_old));
 		kprintf(KERN_ERR "kvm: VMXON failed on cpu %d\n", cpu);
 		return -EIO;
 	}
-	vmx_live[cpu] = 1;
+	per_cpu(vmx_live, cpu) = 1;
 	return 0;
 }
 

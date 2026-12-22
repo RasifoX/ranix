@@ -19,6 +19,7 @@
  * even while a secondary CPU is perfectly healthy.
  */
 
+#include <kernel/percpu.h>
 #include <uapi/types.h>
 #include <kernel/board.h>
 #include <kernel/cmdline.h>
@@ -52,7 +53,7 @@ static volatile int wd_stop_pets;
 static volatile int wd_boot_finished;
 static volatile int wd_reported_stale;
 
-static volatile uint64_t canary_beat[MAX_CPUS];
+static DEFINE_PER_CPU(volatile uint64_t, canary_beat);
 static volatile uint32_t canary_next;
 
 static unsigned parse_uint(const char *s, int *ok)
@@ -122,7 +123,7 @@ void watchdog_boot_done(void)
 {
 	if (!wd_armed) return;
 	uint64_t now = wd_now_ms();
-	for (int i = 0; i < smp_ncpus; i++) canary_beat[i] = now;
+	for (int i = 0; i < smp_ncpus; i++) per_cpu(canary_beat, i) = now;
 	wd_hw->pet();
 	smp_mb();
 	wd_boot_finished = 1;
@@ -143,7 +144,7 @@ static void canary_thread(void)
 	for (;;) {
 		/* Stamp the CPU we really ran on: a mis-pinned canary must not vouch
 		 * for a CPU it never touched. */
-		canary_beat[arch_get_cpu_ctx()->cpu_id] = wd_now_ms();
+		*this_cpu_ptr(&canary_beat) = wd_now_ms();
 		task_sleep_until(kernel_ticks + TIMER_HZ);
 	}
 }
@@ -153,7 +154,7 @@ static int cpus_dispatching(uint64_t now)
 	for (int i = 0; i < smp_ncpus; i++) {
 		cpu_context_t *c = all_cpus[i];
 		if (!c || !c->online) continue;
-		uint64_t beat = canary_beat[i];
+		uint64_t beat = per_cpu(canary_beat, i);
 		uint64_t age = now > beat ? now - beat : 0;
 		if (age > wd_stale_ms) {
 			if (!wd_reported_stale) {
@@ -388,7 +389,7 @@ void watchdog_wake(void)
 {
 	if (!wd_armed) return;
 	uint64_t now = wd_now_ms();
-	for (int i = 0; i < smp_ncpus; i++) canary_beat[i] = now;
+	for (int i = 0; i < smp_ncpus; i++) per_cpu(canary_beat, i) = now;
 	wd_hw->start(wd_secs);
 	smp_mb();
 	wd_stop_pets = 0;
@@ -443,7 +444,7 @@ void watchdog_start(void)
 
 	uint64_t now = wd_now_ms();
 	for (int i = 0; i < smp_ncpus; i++) {
-		canary_beat[i] = now;
+		per_cpu(canary_beat, i) = now;
 		proc_create("wd_canary", canary_thread);
 	}
 	proc_create("wd_pet", pet_thread);

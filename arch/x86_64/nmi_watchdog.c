@@ -18,6 +18,7 @@
  * general counter and the core-cycles event), or AMD's core counters (family
  * 0x10 on, or under a hypervisor only with PerfCtrExtCore). Otherwise, or with
  * ranix.nmi_watchdog=0, it stays off and says so at boot. */
+#include <kernel/percpu.h>
 #include <kernel/cmdline.h>
 #include <kernel/kprintf.h>
 #include <kernel/kout.h>
@@ -43,10 +44,13 @@
 
 static int nmiwd_kind;           /* 0 off, 1 Intel, 2 AMD */
 static int nmiwd_intel_v2;       /* the global control MSRs exist (perfmon v2+) */
-static volatile uint64_t nmiwd_ticks[MAX_CPUS], nmiwd_seen[MAX_CPUS];
-static volatile uint32_t nmiwd_stale[MAX_CPUS];
-static volatile uint8_t  nmiwd_armed[MAX_CPUS], nmiwd_paused[MAX_CPUS];
-static volatile uint32_t nmiwd_count[MAX_CPUS];   /* NMIs taken: /proc/ranix/nmi_watchdog */
+struct nmiwd {
+	volatile uint64_t ticks, seen;
+	volatile uint32_t stale;
+	volatile uint32_t count;     /* NMIs taken: /proc/ranix/nmi_watchdog */
+	volatile uint8_t  armed, paused;
+};
+static DEFINE_PER_CPU(struct nmiwd, nmiwd);
 
 static inline uint64_t nmiwd_rd(uint32_t m)
 {
@@ -116,34 +120,35 @@ static void nmiwd_arm(void)
  * counter is armed on the first one */
 void nmi_watchdog_tick(int cpu)
 {
-	if (!nmiwd_kind || cpu < 0 || cpu >= MAX_CPUS) return;
-	nmiwd_ticks[cpu]++;
-	if (!nmiwd_armed[cpu] && !nmiwd_paused[cpu]) { nmiwd_armed[cpu] = 1; nmiwd_arm(); }
+	if (!nmiwd_kind || !percpu_present(cpu)) return;
+	struct nmiwd *w = per_cpu_ptr(&nmiwd, cpu);
+	w->ticks++;
+	if (!w->armed && !w->paused) { w->armed = 1; nmiwd_arm(); }
 }
 
 /* a CPU in a wait that has a judge of its own (include/kernel/watchdog.h) */
 void nmi_watchdog_touch(void)
 {
-	if (nmiwd_kind) nmiwd_ticks[arch_get_cpu_ctx()->cpu_id]++;
+	if (nmiwd_kind) this_cpu_ptr(&nmiwd)->ticks++;
 }
 
 void cpu_unwatch(void)
 {
-	int cpu = (int)arch_get_cpu_ctx()->cpu_id;
-	if (!nmiwd_kind || cpu >= MAX_CPUS) return;
-	nmiwd_paused[cpu] = 1;   /* first: an NMI already on its way is still ours */
+	if (!nmiwd_kind) return;
+	this_cpu_ptr(&nmiwd)->paused = 1;   /* first: an NMI already on its way is still ours */
 	nmiwd_wr(nmiwd_kind == 1 ? INTEL_PERFEVTSEL0 : AMD_PERF_CTL0, 0);
 }
 
 /* Everything is written again: a sleep may have reset the counters and the LVT. */
 void cpu_watch(void)
 {
-	int cpu = (int)arch_get_cpu_ctx()->cpu_id;
-	if (!nmiwd_kind || cpu >= MAX_CPUS || !nmiwd_paused[cpu]) return;
-	nmiwd_seen[cpu] = nmiwd_ticks[cpu];
-	nmiwd_stale[cpu] = 0;
-	nmiwd_paused[cpu] = 0;
-	if (nmiwd_armed[cpu]) nmiwd_arm();
+	if (!nmiwd_kind) return;
+	struct nmiwd *w = this_cpu_ptr(&nmiwd);
+	if (!w->paused) return;
+	w->seen = w->ticks;
+	w->stale = 0;
+	w->paused = 0;
+	if (w->armed) nmiwd_arm();
 }
 
 /* the NMIs each CPU has taken, for /proc: proof the counter fires on this
@@ -151,22 +156,23 @@ void cpu_watch(void)
 int nmi_watchdog_counts(uint32_t *out, int max)
 {
 	int n = 0;
-	for (int i = 0; i < smp_ncpus && i < max && i < MAX_CPUS; i++) out[n++] = nmiwd_count[i];
+	for (int i = 0; i < smp_ncpus && i < max; i++) out[n++] = per_cpu(nmiwd, i).count;
 	return nmiwd_kind ? n : -1;
 }
 
 /* An NMI: 1 when it was this counter's (handled), 0 when it was not ours. */
 int nmi_watchdog_nmi(arch_context_t *ctx, int cpu)
 {
-	if (!nmiwd_kind || cpu < 0 || cpu >= MAX_CPUS || !nmiwd_armed[cpu]) return 0;
+	if (!nmiwd_kind || !percpu_present(cpu) || !per_cpu(nmiwd, cpu).armed) return 0;
+	struct nmiwd *w = per_cpu_ptr(&nmiwd, cpu);
 	uint64_t v = nmiwd_rd(nmiwd_kind == 1 ? INTEL_PMC0 : AMD_PERF_CTR0);
 	if (v & (1ULL << 31)) return 0;   /* still counting up to the overflow: someone else's NMI */
 	nmiwd_reload();
-	nmiwd_count[cpu]++;
-	if (nmiwd_paused[cpu]) return 1;
-	uint64_t t = nmiwd_ticks[cpu];
-	if (t != nmiwd_seen[cpu]) { nmiwd_seen[cpu] = t; nmiwd_stale[cpu] = 0; return 1; }
-	if (++nmiwd_stale[cpu] < NMIWD_STALE) return 1;
+	w->count++;
+	if (w->paused) return 1;
+	uint64_t t = w->ticks;
+	if (t != w->seen) { w->seen = t; w->stale = 0; return 1; }
+	if (++w->stale < NMIWD_STALE) return 1;
 	static char msg[64];
 	kout_t o;
 	kout_init(&o, msg, sizeof msg);

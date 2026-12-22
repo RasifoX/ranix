@@ -38,6 +38,7 @@
 #include <kernel/irq.h>
 #include <kernel/kprintf.h>
 #include <kernel/lib/string.h>
+#include <kernel/mm/pages.h>
 #include <kernel/pci.h>
 #include <kernel/proc.h>
 #include <kernel/sleep.h>
@@ -57,7 +58,7 @@ volatile int sleep_timer_fired;
 static volatile int park_hold;
 static volatile int park_state[MAX_CPUS];   /* 0 running, 1 parked, 2 back from S3 */
 static int park_kind;
-static sleep_cpu_t cpu_save[MAX_CPUS];
+static sleep_cpu_t *cpu_save;       /* one for each CPU, made by probe() where S3 can be entered */
 
 static acpi_sleep_info_t SI;
 static int si_ok, deep_ok, probed;
@@ -92,6 +93,8 @@ static void probe(void)
 	else if (sleep_wake_end - sleep_wake_start > 0x1000) deep_why = "wake page longer than a page";
 	else if (!(cmdline_get("ranix.s3", v, sizeof v) && (!strcmp(v, "1") || !strcmp(v, "force"))))
 		deep_why = "a test feature for now: ranix.s3=1";
+	else if (!(cpu_save = pages_zalloc((size_t)smp_ncpus * sizeof(*cpu_save))))
+		deep_why = "no memory for the CPUs' state";
 	else { deep_ok = 1; deep_why = ""; }
 	kprintf(KERN_INFO "sleep: s2idle; deep (S3) %s%s; firmware low-power S0 idle %u\n",
 	        deep_ok ? "available" : "off, ", deep_why, (unsigned)((SI.fadt_flags >> 21) & 1));

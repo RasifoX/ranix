@@ -4,6 +4,7 @@
  */
 #include <kernel/kstat.h>
 #include <kernel/smp.h>
+#include <kernel/percpu.h>
 #include <kernel/hal.h>
 #include <kernel/tick.h>
 #include <kernel/proc.h>
@@ -211,6 +212,10 @@ void smp_init(void)
 	uint64_t take_ms = ap_take_wait_ms();
 	for (int slot = 1; slot < ncpus; slot++) {
 		int id = smp_ncpus;
+		if (percpu_add(id)) {
+			kprintf(KERN_WARN "smp: no memory for cpu%d's data, %d cpus not started\n", id, ncpus - slot);
+			break;
+		}
 		if (arch_smp_cpu_assign(id, slot)) {
 			kprintf(KERN_WARN "smp: cpu ids cannot skip a cpu left out here, %d more not started\n",
 			        ncpus - slot);
@@ -345,6 +350,7 @@ void secondary_cpu_main(int slot)
 	memset(cpu, 0, sizeof(*cpu));
 	cpu->self         = cpu;
 	cpu->cpu_id       = (uint64_t)cpu_id;
+	cpu->pcpu_off     = percpu_off[cpu_id];
 	cpu->magic        = 0xCAFEBABE;
 	cpu->irq_stack    = ap_irq_stacks[slot] + KSTACK_SIZE;
 

@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/percpu.h>
 #include <drivers/irqchip/arm_timer.h>
 #include <kernel/board.h>
 #include <kernel/kprintf.h>
@@ -36,7 +37,7 @@ static inline uint64_t cnt_now(void) {
 /* The compare register is a one-shot: it is set for whichever comes first,
  * this CPU's next tick (kept at absolute times, no drift) or its earliest fine
  * wakeup (hrtimer_next, CLOCK_MONOTONIC ns = the counter scaled). */
-static uint64_t tick_due[MAX_CPUS];
+static DEFINE_PER_CPU(uint64_t, tick_due);
 
 static uint64_t ns_to_cnt(uint64_t ns) {   /* rounded up: never before the instant */
     uint64_t f = cnt_freq();
@@ -44,7 +45,7 @@ static uint64_t ns_to_cnt(uint64_t ns) {   /* rounded up: never before the insta
 }
 
 void arch_timer_reprogram(void) {
-    uint64_t at = tick_due[arch_get_cpu_ctx()->cpu_id];
+    uint64_t at = *this_cpu_ptr(&tick_due);
     uint64_t hr = hrtimer_program_at(mono_ns());
     if (hr != ~0ULL) { uint64_t h = ns_to_cnt(hr); if (h < at) at = h; }
     __asm__ volatile("msr cntv_cval_el0, %0; isb" :: "r"(at));
@@ -53,7 +54,7 @@ void arch_timer_reprogram(void) {
 void timer_handler(void) {
     ticks++;
     cpu_context_t *c = arch_get_cpu_ctx();
-    uint64_t now = cnt_now(), *due = &tick_due[c->cpu_id];
+    uint64_t now = cnt_now(), *due = this_cpu_ptr(&tick_due);
     uint64_t tol = cnt_freq() / 50000;   /* 20 us: a few us early is the tick */
     if (now + tol >= *due) {
         *due += tick_period(c->tick_slow);
@@ -83,7 +84,7 @@ void timer_init(uint32_t hz) {
     timer_hz = hz;
     timer_enable_el0_counter();
 
-    tick_due[arch_get_cpu_ctx()->cpu_id] = cnt_now() + tick_period(0);
+    *this_cpu_ptr(&tick_due) = cnt_now() + tick_period(0);
     hrtimer_on = 1;
     arch_timer_reprogram();
     __asm__ volatile("msr cntv_ctl_el0,  %0" :: "r"((uint64_t)1));
@@ -98,13 +99,13 @@ uint64_t timer_ticks(void) { return ticks; }
 
 /* this CPU's timer: TICK_SLOW times slower, or back to normal at once */
 void arch_tick_slow(int slow) {
-    tick_due[arch_get_cpu_ctx()->cpu_id] = cnt_now() + tick_period(slow);
+    *this_cpu_ptr(&tick_due) = cnt_now() + tick_period(slow);
     arch_timer_reprogram();
 }
 
 void timer_secondary_init(void) {
     timer_enable_el0_counter();
-    tick_due[arch_get_cpu_ctx()->cpu_id] = cnt_now() + tick_period(0);
+    *this_cpu_ptr(&tick_due) = cnt_now() + tick_period(0);
     arch_timer_reprogram();
     __asm__ volatile("msr cntv_ctl_el0,  %0" :: "r"((uint64_t)1));
 }

@@ -705,6 +705,7 @@ if [ "$kvm_out" = "SKIP" ]; then
 else
     [ "$(echo "$kvm_out" | tail -1)" = "OK" ] || echo "$kvm_out" | head -20
     check "c-kvm"     "OK"            "$(echo "$kvm_out" | last)"
+    check "c-iopermkvm" "OK"          "$(timeout 30 /bin/test_iopermkvm 2>&1 | last)"
 fi
 # what a guest leaves of the CPU it ran on: selectors, the GDT, open ports
 kvm_out="$(timeout 30 /bin/test_kvmhost 2>&1 | tail -1)"

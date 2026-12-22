@@ -5,6 +5,7 @@
 #include <kernel/kstat.h>
 #include <kernel/hal.h>
 #include <kernel/smp.h>
+#include <kernel/percpu.h>
 #include <kernel/kprintf.h>
 #include <kernel/mm/vm.h>
 #include <kernel/mm/mmu.h>
@@ -246,7 +247,13 @@ static void lapic_timer_calibrate(void)
  * (hrtimer_next). Ticks keep their absolute times, so they do not drift; a
  * timer interrupt that comes for a wakeup does no tick work. Without such a
  * clock the timer stays periodic and sleeps end on the tick. */
-static uint8_t  lapic_oneshot[MAX_CPUS];   /* per CPU: a CPU still periodic must not be re-armed */
+struct lapic_tick {
+	uint64_t due_ns;    /* its next tick */
+	uint64_t set_for;   /* what the timer is set for; 0: nothing, or it has gone off */
+	uint8_t  oneshot;   /* a CPU still periodic must not be re-armed */
+	uint8_t  dl;        /* its LVT is in TSC-deadline mode */
+};
+static DEFINE_PER_CPU(struct lapic_tick, lapic_tick);
 
 /* TSC-deadline mode (SDM 10.5.4.1): the timer fires when the TSC reaches the
  * value written to IA32_TSC_DEADLINE, so an end is set in one write with
@@ -258,7 +265,7 @@ static uint8_t  lapic_oneshot[MAX_CPUS];   /* per CPU: a CPU still periodic must
 #define MSR_TSC_DEADLINE   0x6E0
 #define LVT_TSC_DEADLINE   (2U << 17)
 static int tsc_deadline;   /* 0 not decided, 1 used, -1 not */
-static uint8_t lapic_dl[MAX_CPUS];   /* per CPU: its LVT is in TSC-deadline mode */
+
 
 static int tsc_deadline_errata(void)
 {
@@ -308,8 +315,6 @@ static int tsc_deadline_ok(void)
 	return tsc_deadline > 0;
 }
 static uint64_t lapic_cnt_per_ms;          /* local timer counts per ms of mono_ns, measured */
-static uint64_t tick_due_ns[MAX_CPUS];
-static uint64_t lapic_at[MAX_CPUS];        /* what this CPU's timer is set for; 0: nothing, or it has gone off */
 
 static uint64_t tick_period_ns(void)
 {
@@ -318,22 +323,22 @@ static uint64_t tick_period_ns(void)
 
 void arch_timer_reprogram(void)
 {
-	uint64_t cpu = arch_get_cpu_ctx()->cpu_id;
-	if (!lapic_oneshot[cpu]) return;
-	uint64_t now = mono_ns(), due = tick_due_ns[cpu], hr = hrtimer_program_at(now);
+	struct lapic_tick *lt = this_cpu_ptr(&lapic_tick);
+	if (!lt->oneshot) return;
+	uint64_t now = mono_ns(), due = lt->due_ns, hr = hrtimer_program_at(now);
 	uint64_t at = hr < due ? hr : due;
 	/* set for it already: most sleeps end after the next tick, and setting it is
 	 * an exit to the hypervisor in a guest */
-	if (at == lapic_at[cpu] && at > now) return;
-	lapic_at[cpu] = at;
+	if (at == lt->set_for && at > now) return;
+	lt->set_for = at;
 	uint64_t delta = at > now ? at - now : 0;
 	if (delta < 2000) delta = 2000;   /* not sooner than the interrupt can be taken */
-	if (!lapic_dl[cpu] && tsc_deadline_ok()) {   /* this CPU's first end since the TSC is the clock */
+	if (!lt->dl && tsc_deadline_ok()) {   /* this CPU's first end since the TSC is the clock */
 		lapic_write(LAPIC_LVT_TIMER, VEC_LAPIC_TIMER | LVT_TSC_DEADLINE);
 		__asm__ volatile("mfence" ::: "memory");   /* the LVT write before the deadline (SDM 10.5.4.1) */
-		lapic_dl[cpu] = 1;
+		lt->dl = 1;
 	}
-	if (lapic_dl[cpu]) {
+	if (lt->dl) {
 		/* the store that set this end must be seen before the timer (Linux: an
 		 * MFENCE; LFENCE pair before the WRMSR, which does not order them) */
 		__asm__ volatile("mfence; lfence" ::: "memory");
@@ -372,12 +377,12 @@ static int lapic_go_oneshot(void)
 {
 	if (!tsc_now_ns() && !hpet_now_ns()) return 0;
 	if (!lapic_cnt_per_ms) lapic_measure_rate();   /* once, on the first CPU to switch */
-	uint64_t cpu = arch_get_cpu_ctx()->cpu_id;
-	tick_due_ns[cpu] = mono_ns() + tick_period_ns();
-	lapic_oneshot[cpu] = 1;
+	struct lapic_tick *lt = this_cpu_ptr(&lapic_tick);
+	lt->due_ns = mono_ns() + tick_period_ns();
+	lt->oneshot = 1;
 	hrtimer_on = 1;
-	lapic_dl[cpu] = 0;
-	lapic_at[cpu] = 0;
+	lt->dl = 0;
+	lt->set_for = 0;
 	lapic_write(LAPIC_LVT_TIMER, VEC_LAPIC_TIMER);   /* one-shot; arch_timer_reprogram moves it to TSC-deadline */
 	arch_timer_reprogram();
 	return 1;
@@ -398,8 +403,9 @@ void lapic_timer_start(void)
 void arch_tick_slow(int slow)
 {
 	if (!lapic || !lapic_timer_initcnt) return;
-	if (lapic_oneshot[arch_get_cpu_ctx()->cpu_id]) {   /* tick_slow is already set: the next tick moves */
-		tick_due_ns[arch_get_cpu_ctx()->cpu_id] = mono_ns() + tick_period_ns();
+	struct lapic_tick *lt = this_cpu_ptr(&lapic_tick);
+	if (lt->oneshot) {   /* tick_slow is already set: the next tick moves */
+		lt->due_ns = mono_ns() + tick_period_ns();
 		arch_timer_reprogram();
 		return;
 	}
@@ -426,8 +432,9 @@ void lapic_bsp_tick_takeover(void)
 
 void lapic_timer_mask(void)
 {
-	lapic_dl[arch_get_cpu_ctx()->cpu_id] = 0;
-	lapic_at[arch_get_cpu_ctx()->cpu_id] = 0;
+	struct lapic_tick *lt = this_cpu_ptr(&lapic_tick);
+	lt->dl = 0;
+	lt->set_for = 0;
 	if (lapic) lapic_write(LAPIC_LVT_TIMER, LVT_MASKED);
 }
 
@@ -436,8 +443,9 @@ void lapic_timer_mask(void)
 void lapic_sleep_arm(uint64_t ns)
 {
 	if (!lapic || !lapic_cnt_per_ms) return;
-	lapic_dl[arch_get_cpu_ctx()->cpu_id] = 0;   /* a count again */
-	lapic_at[arch_get_cpu_ctx()->cpu_id] = 0;
+	struct lapic_tick *lt = this_cpu_ptr(&lapic_tick);
+	lt->dl = 0;   /* a count again */
+	lt->set_for = 0;
 	lapic_write(LAPIC_LVT_TIMER, ns ? VEC_LAPIC_TIMER : LVT_MASKED);
 	lapic_write(LAPIC_TIMER_DIV, 0x3);
 	uint64_t cnt = ns * lapic_cnt_per_ms / 1000000ULL;
@@ -489,16 +497,17 @@ void lapic_timer_irq(void)
 		lapic_write(LAPIC_EOI, 0);
 		return;
 	}
-	if (!lapic_oneshot[c->cpu_id]) {
+	struct lapic_tick *lt = this_cpu_ptr(&lapic_tick);
+	if (!lt->oneshot) {
 		if (c->cpu_id == 0) tick_notify();
 		else tick_notify_local();
 		if (lapic_timer_initcnt) lapic_go_oneshot();   /* the clock may have come since */
 		lapic_write(LAPIC_EOI, 0);
 		return;
 	}
-	lapic_at[c->cpu_id] = 0;
+	lt->set_for = 0;
 	uint64_t now = mono_ns();
-	uint64_t *due = &tick_due_ns[c->cpu_id];
+	uint64_t *due = &lt->due_ns;
 	if (now + 20000 >= *due) {   /* the tick (a few us early is the tick, not a second interrupt) */
 		*due += tick_period_ns();
 		if (*due <= now) *due = now + tick_period_ns();   /* fell behind: no burst */
@@ -815,14 +824,13 @@ struct cpu_probe {
 	uint32_t isr[8], irr[8], tpr, ppr, lvt, init, cur;
 	uint64_t dl, tsc, due, now;
 };
-static struct cpu_probe cpu_probes[MAX_CPUS];
+static DEFINE_PER_CPU(struct cpu_probe, cpu_probes);
 
 /* NMI path (exc_dispatch): 1 when the NMI was a probe's. */
 int arch_cpu_probe_nmi(arch_context_t *ctx)
 {
-	int cpu = (int)arch_get_cpu_ctx()->cpu_id;
-	if (cpu < 0 || cpu >= MAX_CPUS) return 0;
-	struct cpu_probe *p = &cpu_probes[cpu];
+	struct cpu_probe *p = this_cpu_ptr(&cpu_probes);
+	struct lapic_tick *lt = this_cpu_ptr(&lapic_tick);
 	int late = __atomic_exchange_n(&p->late, 0, __ATOMIC_ACQ_REL);   /* two pending arrive as one */
 	if (!p->want) return late;
 	p->rip = ctx->rip; p->cs = ctx->cs; p->rflags = ctx->rflags;
@@ -833,11 +841,11 @@ int arch_cpu_probe_nmi(arch_context_t *ctx)
 	p->tpr = lapic_read(0x080); p->ppr = lapic_read(0x0A0);
 	p->lvt = lapic_read(LAPIC_LVT_TIMER);
 	p->init = lapic_read(LAPIC_TIMER_INIT); p->cur = lapic_read(LAPIC_TIMER_CUR);
-	p->dl = lapic_dl[cpu] ? msr_get(MSR_TSC_DEADLINE_RD) : 0;
+	p->dl = lt->dl ? msr_get(MSR_TSC_DEADLINE_RD) : 0;
 	uint32_t lo, hi;
 	__asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
 	p->tsc = ((uint64_t)hi << 32) | lo;
-	p->due = tick_due_ns[cpu]; p->now = mono_ns();
+	p->due = lt->due_ns; p->now = mono_ns();
 	p->want = 0;
 	__atomic_thread_fence(__ATOMIC_RELEASE);
 	p->done = 1;
@@ -860,11 +868,11 @@ static void cpu_probe_print_vecs(const char *name, const uint32_t *w)
  * the host does not run, and the guest cannot wedge or mend that. */
 int arch_cpu_probe(int cpu)
 {
-	if ((!lapic && !x2apic) || cpu < 0 || cpu >= smp_ncpus || cpu >= MAX_CPUS) return -1;
+	if ((!lapic && !x2apic) || cpu < 0 || cpu >= smp_ncpus) return -1;
 	uint32_t id[4];
 	x86_cpuid(1, 0, id);
 	int virt = (id[2] >> 31) & 1;
-	struct cpu_probe *p = &cpu_probes[cpu];
+	struct cpu_probe *p = per_cpu_ptr(&cpu_probes, cpu);
 	for (int s = 0; s < 3; s++) {
 		p->done = 0;
 		__atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -890,7 +898,7 @@ int arch_cpu_probe(int cpu)
 		cpu_probe_print_vecs("isr", p->isr);
 		cpu_probe_print_vecs("irr", p->irr);
 		kprintf(" lvt=%x init=%u cur=%u", p->lvt, p->init, p->cur);
-		if (lapic_dl[cpu])
+		if (per_cpu(lapic_tick, cpu).dl)
 			kprintf(" deadline %s%ld kcycles", p->dl ? "in " : "off ",
 			        p->dl ? (long)((int64_t)(p->dl - p->tsc) / 1000) : 0L);
 		kprintf(" tick due in %ld us\n", (long)((int64_t)(p->due - p->now) / 1000));

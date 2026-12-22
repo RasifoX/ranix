@@ -11,6 +11,7 @@
 #include <kernel/ksyms.h>
 #include <kernel/kout.h>
 #include <kernel/smp.h>
+#include <kernel/percpu.h>
 #include <kernel/time.h>
 #include <kernel/proc.h>
 #include <kernel/errno.h>
@@ -134,25 +135,25 @@ struct spin_cpu {
 	volatile int         nheld;   /* may exceed SPIN_HELD_MAX; extras untracked */
 	volatile int         irq_depth;   /* > 0: inside an interrupt handler */
 };
-static struct spin_cpu spin_cpus[MAX_CPUS];
+static DEFINE_PER_CPU(struct spin_cpu, spin_cpus);
 
 /* Interrupt context as the lock checks see it: the common IRQ dispatch
  * (irq_handle) and the timer tick bracket their handlers with these. */
 void irq_ctx_enter(void)
 {
-	if (spin_diag_on) spin_cpus[arch_get_cpu_ctx()->cpu_id].irq_depth++;
+	if (spin_diag_on) this_cpu_ptr(&spin_cpus)->irq_depth++;
 }
 
 void irq_ctx_exit(void)
 {
 	if (!spin_diag_on) return;
-	struct spin_cpu *sc = &spin_cpus[arch_get_cpu_ctx()->cpu_id];
+	struct spin_cpu *sc = this_cpu_ptr(&spin_cpus);
 	if (sc->irq_depth > 0) sc->irq_depth--;
 }
 
 int in_irq_ctx(void)
 {
-	return spin_diag_on && spin_cpus[arch_get_cpu_ctx()->cpu_id].irq_depth > 0;
+	return spin_diag_on && this_cpu_ptr(&spin_cpus)->irq_depth > 0;
 }
 
 /* Lock notes: discipline violations and long waits. kprintf may take the very
@@ -262,7 +263,7 @@ void spin_dump_held(void)
 {
 	if (!spin_diag_on) return;
 	int c = arch_get_cpu_ctx()->cpu_id;
-	struct spin_cpu *sc = &spin_cpus[c];
+	struct spin_cpu *sc = this_cpu_ptr(&spin_cpus);
 	for (int i = 0; i < sc->nheld && i < SPIN_HELD_MAX; i++) {
 		kprintf(KERN_ERR "  cpu%d holds %p", c, (void *)sc->held[i]);
 		spin_print_pc(" taken at ", sc->held_pc[i]);
@@ -273,7 +274,7 @@ void spin_dump_held(void)
 int spin_held_count(void)
 {
 	if (!spin_diag_on) return 0;
-	return spin_cpus[arch_get_cpu_ctx()->cpu_id].nheld;
+	return this_cpu_ptr(&spin_cpus)->nheld;
 }
 
 /* Record a lock-discipline violation found outside spin_unlock: IRQs enabled
@@ -294,8 +295,8 @@ void spin_report_bad_unlocks(void)
 /* Where cpu took l, from its held list; NULL when not recorded. */
 static void *spin_taken_at(int cpu, spinlock_t *l)
 {
-	if (cpu < 0 || cpu >= MAX_CPUS) return NULL;
-	struct spin_cpu *sc = &spin_cpus[cpu];
+	if (!percpu_present(cpu)) return NULL;
+	struct spin_cpu *sc = per_cpu_ptr(&spin_cpus, cpu);
 	int nh = sc->nheld < SPIN_HELD_MAX ? sc->nheld : SPIN_HELD_MAX;
 	for (int i = 0; i < nh; i++)
 		if (sc->held[i] == l) return sc->held_pc[i];
@@ -313,9 +314,10 @@ static uint32_t lw_head(const void *l) { return ((const spinlock_t *)l)->head; }
 static uint32_t lw_tail(const void *l) { return ((const spinlock_t *)l)->tail; }
 static void lw_cpu(int c, struct lockwait_cpu *out)
 {
-	out->wait = spin_cpus[c].wait;
-	out->ticket = spin_cpus[c].wait_ticket;
-	out->ticket_known = spin_cpus[c].wait_known;
+	struct spin_cpu *sc = per_cpu_ptr(&spin_cpus, c);
+	out->wait = sc->wait;
+	out->ticket = sc->wait_ticket;
+	out->ticket_known = sc->wait_known;
 }
 
 static enum lockwait_verdict spin_judge(spinlock_t *l, int self, int *who)
@@ -338,7 +340,7 @@ spin_deadlock(spinlock_t *l, uint32_t my, int self, void *pc, uint64_t ms,
 	kprintf(" (last mark %s)\n", arch_get_cpu_ctx()->wd_where ?
 	        (const char *)arch_get_cpu_ctx()->wd_where : "?");
 	for (int c = 0; c < spin_ncpus(); c++) {
-		struct spin_cpu *sc = &spin_cpus[c];
+		struct spin_cpu *sc = per_cpu_ptr(&spin_cpus, c);
 		if (sc->wait) {
 			kprintf(KERN_ERR "  cpu%d waits %p ticket %u%s", c, (void *)sc->wait,
 			        sc->wait_ticket, sc->wait_known == LOCKWAIT_TICKET ? "" :
@@ -505,7 +507,7 @@ static void spin_lock_at(spinlock_t *l, void *pc, int irqs_on)
 		return;
 	}
 	int self = (int)arch_get_cpu_ctx()->cpu_id;
-	struct spin_cpu *sc = &spin_cpus[self];
+	struct spin_cpu *sc = this_cpu_ptr(&spin_cpus);
 	/* With a ticket: whatever runs on this CPU before our turn and takes the same lock
 	 * lines up behind our own ticket, and our ticket is then served to a CPU
 	 * that is not looking. Catch it here, not seconds later. */
@@ -548,7 +550,7 @@ void spin_unlock(spinlock_t *l)
 		return;
 	}
 	int self = (int)arch_get_cpu_ctx()->cpu_id;
-	struct spin_cpu *sc = &spin_cpus[self];
+	struct spin_cpu *sc = this_cpu_ptr(&spin_cpus);
 	int owner = l->owner;
 	if (owner != self) {
 		/* the unlock that breaks the lock is named here, at its call */
@@ -589,7 +591,7 @@ int spin_trylock_irq(spinlock_t *l, uint64_t *flags)
 {
 	uint64_t f = irq_save();
 	if (spin_alone) { *flags = f; return 1; }
-	struct spin_cpu *sc = spin_diag_on ? &spin_cpus[arch_get_cpu_ctx()->cpu_id] : NULL;
+	struct spin_cpu *sc = spin_diag_on ? this_cpu_ptr(&spin_cpus) : NULL;
 	spinlock_t *ow = NULL; uint32_t ot = 0; int ok = 0;
 	if (sc) {   /* the ticket window, as in spin_lock_at */
 		ow = sc->wait; ot = sc->wait_ticket; ok = sc->wait_known;

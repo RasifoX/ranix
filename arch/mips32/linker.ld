@@ -34,6 +34,10 @@ SECTIONS {
     __bss_start = .;
     .bss (NOLOAD) : {
         *(.bss.boot)
+        . = ALIGN(4096);
+        __percpu_start = .;         /* kernel/percpu.h */
+        *(.bss.percpu)
+        __percpu_end = .;
         *(.sbss .sbss.*) *(.scommon)
         *(.bss .bss.*) *(COMMON)
     }

@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/percpu.h>
 #include <kernel/kstat.h>
 #include <kernel/board.h>
 #include <kernel/ksyms.h>
@@ -215,18 +216,18 @@ static int on_this_stack(uint64_t a, uint64_t n)
  * Say where it is, from the interrupted frame, every 5 s while it lasts. */
 static void softlockup_check(arch_context_t *ctx)
 {
-	static struct { process_t *p; uint64_t sw, since, told; } st[64];
-	cpu_context_t *c = arch_get_cpu_ctx();
+	struct on { process_t *p; uint64_t sw, since, told; };
+	static DEFINE_PER_CPU(struct on, on);
+	struct on *st = this_cpu_ptr(&on);
 	process_t *p = task_current();
-	int i = (int)c->cpu_id & 63;
-	if (!p || !p->pid || (ctx->cs & 3)) { st[i].p = NULL; return; }
-	if (st[i].p != p || st[i].sw != p->hung_switches) {
-		st[i].p = p; st[i].sw = p->hung_switches; st[i].since = kernel_ticks; st[i].told = 0;
+	if (!p || !p->pid || (ctx->cs & 3)) { st->p = NULL; return; }
+	if (st->p != p || st->sw != p->hung_switches) {
+		st->p = p; st->sw = p->hung_switches; st->since = kernel_ticks; st->told = 0;
 		return;
 	}
-	uint64_t held = kernel_ticks - st[i].since;
-	if (held < 5 * TIMER_HZ || held - st[i].told < 5 * TIMER_HZ) return;
-	st[i].told = held;
+	uint64_t held = kernel_ticks - st->since;
+	if (held < 5 * TIMER_HZ || held - st->told < 5 * TIMER_HZ) return;
+	st->told = held;
 	uint64_t r1 = 0, r2 = 0, fp = ctx->rbp;
 	if (on_this_stack(fp, 16)) {
 		r1 = ((uint64_t *)fp)[1];
@@ -234,7 +235,8 @@ static void softlockup_check(arch_context_t *ctx)
 		if (f2 > fp && on_this_stack(f2, 16)) r2 = ((uint64_t *)f2)[1];
 	}
 	kprintf(KERN_ERR "softlockup: cpu%d pid %d (%s) in the kernel for %lu s at %p <- %p <- %p\n",
-	        i, (int)p->pid, p->name, (unsigned long)(held / TIMER_HZ), (void *)ctx->rip, (void *)r1, (void *)r2);
+	        (int)arch_get_cpu_ctx()->cpu_id, (int)p->pid, p->name, (unsigned long)(held / TIMER_HZ),
+	        (void *)ctx->rip, (void *)r1, (void *)r2);
 }
 
 void prof_sample(arch_context_t *ctx)

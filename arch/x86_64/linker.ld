@@ -72,6 +72,11 @@ SECTIONS
     /* The stack stays inside the section: GRUB places modules right after the
      * last PT_LOAD byte, so anything past it lands on the initramfs. */
     .bss (NOLOAD) : {
+        /* the boot CPU's per-CPU data (kernel/percpu.h): page aligned, as
+         * the other CPUs' copies are */
+        __percpu_start = .;
+        *(.bss.percpu)
+        __percpu_end = .;
         *(.bss*)
         *(COMMON)
         . = ALIGN(8);

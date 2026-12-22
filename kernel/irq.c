@@ -5,19 +5,17 @@
 #include <kernel/irq.h>
 #include <kernel/kprintf.h>
 #include <kernel/hal.h>
+#include <kernel/percpu.h>
 #include <kernel/sync.h>
 
 #define MAX_IRQS 128
-
-/* Per-CPU so the hot path needs no atomics; further CPUs share the last column. */
-#define IRQ_STAT_CPUS 32
 
 static irq_handler_t handlers[MAX_IRQS];
 static irq_action_t *actions[MAX_IRQS];  /* shared lines: one per device, never removed */
 static spinlock_t    actions_lock = SPINLOCK_INIT;
 static const char   *names[MAX_IRQS];    /* the registering driver's, for /proc/interrupts */
 static const char   *chips[MAX_IRQS];    /* how it arrives: "PCI-MSI", else the line's */
-static uint64_t      counts[MAX_IRQS][IRQ_STAT_CPUS];
+static DEFINE_PER_CPU(uint64_t [MAX_IRQS], counts);   /* so the hot path needs no atomics */
 
 void irq_init(void) {
     for (int i = 0; i < MAX_IRQS; i++)
@@ -84,10 +82,7 @@ __attribute__((weak)) void pci_msix_detach(uint8_t bus, uint8_t dev, uint8_t fn,
 }
 
 void irq_handle(uint32_t irq) {
-    if (irq < MAX_IRQS) {
-        uint64_t cpu = arch_get_cpu_ctx()->cpu_id;
-        counts[irq][cpu < IRQ_STAT_CPUS ? cpu : IRQ_STAT_CPUS - 1]++;
-    }
+    if (irq < MAX_IRQS) (*this_cpu_ptr(&counts))[irq]++;
     irq_action_t *a = irq < MAX_IRQS ? __atomic_load_n(&actions[irq], __ATOMIC_ACQUIRE) : NULL;
     if (irq < MAX_IRQS && (handlers[irq] || a)) {
         arch_get_cpu_ctx()->wd_where = "irq_handle";
@@ -105,8 +100,8 @@ void irq_handle(uint32_t irq) {
 /* /proc/interrupts: 0 past the last line; *handler is 0 for an unclaimed one */
 uint64_t irq_stat(uint32_t irq, int cpu, uint64_t *handler)
 {
-    if (irq >= MAX_IRQS || cpu < 0 || cpu >= IRQ_STAT_CPUS) return 0;
+    if (irq >= MAX_IRQS || !percpu_present(cpu)) return 0;
     *handler = (uint64_t)handlers[irq];
     if (!*handler && actions[irq]) *handler = (uint64_t)actions[irq]->fn;
-    return counts[irq][cpu];
+    return per_cpu(counts, cpu)[irq];
 }

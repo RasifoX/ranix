@@ -91,6 +91,7 @@ typedef struct cpu_context {
 	void    *cid_vm;
 	uint32_t cid;
 	uint64_t tlb_inbox;   /* x86_64: shootdown requests this CPU has yet to answer, a bit per slot (smp.c) */
+	uintptr_t pcpu_off;    /* to this CPU's per-CPU data (kernel/percpu.h); 0 on the boot CPU */
 } cpu_context_t;
 
 /* Get the current CPU's context structure. Implemented in arch/ */

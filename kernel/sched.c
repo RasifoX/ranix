@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/percpu.h>
 #include <kernel/kstat.h>
 #include <kernel/mm/filecopy.h>
 #include <kernel/sleep.h>   /* clock_boottime_ns: a task's start (proc.c) */
@@ -389,7 +390,7 @@ static void wd_check(struct wd_seen *w, int i, const char *stop)
 /* Runs on CPU0 only, every 2.5 s. */
 static void sched_watchdog(void)
 {
-	static struct wd_seen seen[MAX_CPUS];
+	static DEFINE_PER_CPU(struct wd_seen, seen);
 	static unsigned n;
 	static int warm;
 
@@ -397,11 +398,11 @@ static void sched_watchdog(void)
 	if (warm < 2) {
 		warm++;
 		for (int i = 0; i < smp_ncpus; i++)
-			if (all_cpus[i]) seen[i].ticks = all_cpus[i]->wd_ticks;
+			if (all_cpus[i]) per_cpu(seen, i).ticks = all_cpus[i]->wd_ticks;
 		return;
 	}
 	for (int i = 0; i < smp_ncpus; i++)
-		wd_check(&seen[i], i, "cpu wedged (watchdog)");
+		wd_check(per_cpu_ptr(&seen, i), i, "cpu wedged (watchdog)");
 }
 
 void tick_notify(void)
@@ -476,18 +477,18 @@ void sched_tick_local(void)
  * lock-free. */
 static void sched_watchdog_remote(void)
 {
-	static struct wd_seen seen[MAX_CPUS];
+	static DEFINE_PER_CPU(struct wd_seen, seen);
 	static unsigned n, warm;
 
 	if (++n % (TIMER_HZ * 5 / 4) != 0) return;
 	if (warm < 2) {
 		warm++;
 		for (int i = 0; i < smp_ncpus; i++)
-			if (all_cpus[i]) seen[i].ticks = all_cpus[i]->wd_ticks;
+			if (all_cpus[i]) per_cpu(seen, i).ticks = all_cpus[i]->wd_ticks;
 		return;
 	}
 	for (int i = 0; i < smp_ncpus; i++)
-		wd_check(&seen[i], i, "cpu wedged (cross-cpu watchdog)");
+		wd_check(per_cpu_ptr(&seen, i), i, "cpu wedged (cross-cpu watchdog)");
 }
 
 void tick_notify_local(void)
@@ -1443,10 +1444,11 @@ void task_sleep_unlock(spinlock_t *lock, uint64_t lock_flags) {
  * later sleep, or goes, when it comes to the front. The entry is on the CPU the
  * task last slept so on (fine_cpu, written by the task alone); sleeping on another
  * it takes it along, hence the lock, which nests inside sched_lock. */
-static struct fine_cpu { spinlock_t lock; struct timeq q; } fine[MAX_CPUS];
+struct fine_cpu { spinlock_t lock; struct timeq q; };
+static DEFINE_PER_CPU(struct fine_cpu, fine);
 int hrtimer_on;
 
-static struct fine_cpu *fine_mine(void) { return &fine[arch_get_cpu_ctx()->cpu_id]; }
+static struct fine_cpu *fine_mine(void) { return this_cpu_ptr(&fine); }
 
 /* The first entry a task still waits for; q->lock held. */
 static struct timeq_node *fine_first(struct fine_cpu *q)
@@ -1485,7 +1487,7 @@ static process_t *fine_due(struct fine_cpu *q, uint64_t now)
 /* A task that ends, or that sleeps on another CPU from now on: its entry goes. */
 static void fine_drop(process_t *t)
 {
-	struct fine_cpu *q = &fine[t->fine_cpu];
+	struct fine_cpu *q = per_cpu_ptr(&fine, t->fine_cpu);
 	uint64_t f = spin_lock_irq(&q->lock);
 	timeq_del(&q->q, &t->fine_q);
 	spin_unlock_irq(&q->lock, f);
@@ -1533,7 +1535,7 @@ void sched_note_wake_ns(uint64_t end)
 		fine_drop(c);
 		c->fine_cpu = cpu;
 	}
-	struct fine_cpu *q = &fine[cpu];
+	struct fine_cpu *q = per_cpu_ptr(&fine, cpu);
 	uint64_t f = spin_lock_irq(&q->lock);
 	c->wake_ns = end;
 	int sooner = !c->fine_q.queued || end < c->fine_q.at;
@@ -1556,7 +1558,7 @@ void sched_note_wake_ns(uint64_t end)
 #define EARLY_MAX 1000000ULL
 static uint64_t hr_early_ns = 300000ULL;     /* learned below */
 static uint64_t hr_early_late = 250000ULL;   /* decaying maximum of that lateness */
-static uint64_t hr_early_at[MAX_CPUS];      /* this CPU's early interrupt, 0 = none set */
+static DEFINE_PER_CPU(uint64_t, hr_early_at);   /* this CPU's early interrupt, 0 = none set */
 
 /* When this CPU's timer should go off for its earliest fine wakeup: ahead of
  * it, so an idle CPU is awake (spinning in sched_idle_wait) when it comes; the
@@ -1564,20 +1566,19 @@ static uint64_t hr_early_at[MAX_CPUS];      /* this CPU's early interrupt, 0 = n
  * is otherwise woken late (in a guest, measured 260 us). */
 uint64_t hrtimer_program_at(uint64_t now)
 {
-	uint64_t next = hrtimer_next(), cpu = arch_get_cpu_ctx()->cpu_id;
-	hr_early_at[cpu] = 0;
+	uint64_t next = hrtimer_next(), *at = this_cpu_ptr(&hr_early_at);
+	*at = 0;
 	if (next == ~0ULL) return next;
 	if (next <= now + hr_early_ns) return next;
-	hr_early_at[cpu] = next - hr_early_ns;
-	return hr_early_at[cpu];
+	return *at = next - hr_early_ns;
 }
 
 /* From the timer interrupt: an early interrupt came this late; learn from it. */
 static void hr_early_learn(uint64_t now)
 {
-	uint64_t cpu = arch_get_cpu_ctx()->cpu_id, at = hr_early_at[cpu];
+	uint64_t *early = this_cpu_ptr(&hr_early_at), at = *early;
 	if (!at || now < at) return;
-	hr_early_at[cpu] = 0;
+	*early = 0;
 	uint64_t late = now - at;
 	if (late > EARLY_MAX) late = EARLY_MAX;
 	hr_early_late -= hr_early_late / 16;
@@ -1592,7 +1593,7 @@ static void hr_early_learn(uint64_t now)
  * governor does. On bare metal a pipe and a loopback TCP round trip waking
  * the other CPU were 1.4x and 2x Linux with C6 on every idle. */
 #define IDLE_DEEP_MIN 400000ULL     /* ns */
-static uint64_t idle_avg_ns[MAX_CPUS];
+static DEFINE_PER_CPU(uint64_t, idle_avg_ns);
 
 void sched_idle_wait(volatile int *flag, int deep)
 {
@@ -1604,15 +1605,12 @@ void sched_idle_wait(volatile int *flag, int deep)
 			return;
 		}
 	}
-	int cpu = (int)arch_get_cpu_ctx()->cpu_id;
-	uint64_t *avg = cpu < MAX_CPUS ? &idle_avg_ns[cpu] : NULL;
+	uint64_t *avg = this_cpu_ptr(&idle_avg_ns);
 	/* a timer due sooner than the deep state pays for itself also stays shallow */
-	int shallow = (avg && *avg < IDLE_DEEP_MIN) || (next != ~0ULL && next > now && next - now < IDLE_DEEP_MIN);
+	int shallow = *avg < IDLE_DEEP_MIN || (next != ~0ULL && next > now && next - now < IDLE_DEEP_MIN);
 	arch_idle_deep(flag, deep && !shallow);
-	if (avg) {
-		uint64_t took = mono_ns() - now;
-		*avg = *avg - *avg / 8 + took / 8;
-	}
+	uint64_t took = mono_ns() - now;
+	*avg = *avg - *avg / 8 + took / 8;
 }
 
 /* Sleep to a CLOCK_MONOTONIC instant (or a signal). With a one-shot timer the

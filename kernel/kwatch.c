@@ -13,6 +13,7 @@
  * channel serves (kernel/rescue.c), and in counters a test asserts stay at 0.
  * ─────────────────────────────────────────────────────────────────────────── */
 
+#include <kernel/percpu.h>
 #include <kernel/proc.h>
 #include <kernel/hungtask.h>
 #include <kernel/kwatch.h>
@@ -48,29 +49,29 @@ static void kw_note(char kind, process_t *p, uint32_t secs)
 	spin_unlock_irq(&kw_lock, f);
 }
 
-static struct { process_t *task; uint64_t sw, since, waited; uint8_t told; } kw_cpu[MAX_CPUS];
+static DEFINE_PER_CPU(struct { process_t *task; uint64_t sw; uint64_t since; uint64_t waited; uint8_t told; }, kw_cpu);
 
 /* From sched_tick_local on every CPU, for the task the tick interrupted. */
 void kwatch_tick_local(process_t *cur, cpu_context_t *cc)
 {
 	int c = (int)cc->cpu_id;
-	if (c < 0 || c >= MAX_CPUS) return;
-	if (!cur || !cur->pid || !cur->in_syscall) { kw_cpu[c].task = NULL; return; }
-	if (kw_cpu[c].task != cur || kw_cpu[c].sw != cur->hung_switches) {
-		kw_cpu[c].task = cur; kw_cpu[c].sw = cur->hung_switches;
-		kw_cpu[c].since = kernel_ticks; kw_cpu[c].waited = 0; kw_cpu[c].told = 0;
+	__auto_type k = this_cpu_ptr(&kw_cpu);
+	if (!cur || !cur->pid || !cur->in_syscall) { k->task = NULL; return; }
+	if (k->task != cur || k->sw != cur->hung_switches) {
+		k->task = cur; k->sw = cur->hung_switches;
+		k->since = kernel_ticks; k->waited = 0; k->told = 0;
 		return;
 	}
 	/* Only a stall someone pays for: another task queued here, or the task killed.
 	 * Timed in kernel_ticks, not in this CPU's tick count: a guest or a slowed
 	 * tick delivers fewer local ticks than wall time passes. */
 	int dead = (cur->sig_pending & SIG_BIT(SIGKILL)) != 0;
-	if (!(cc->rq_head || dead)) { kw_cpu[c].waited = 0; return; }
-	if (!kw_cpu[c].waited) kw_cpu[c].waited = kernel_ticks ? kernel_ticks : 1;
-	if (!kw_cpu[c].told && kernel_ticks - kw_cpu[c].waited >= (uint64_t)KW_STALL_SECS * TIMER_HZ) {
-		kw_cpu[c].told = 1;
+	if (!(cc->rq_head || dead)) { k->waited = 0; return; }
+	if (!k->waited) k->waited = kernel_ticks ? kernel_ticks : 1;
+	if (!k->told && kernel_ticks - k->waited >= (uint64_t)KW_STALL_SECS * TIMER_HZ) {
+		k->told = 1;
 		kwatch_kstall_count++;
-		uint32_t secs = (uint32_t)((kernel_ticks - kw_cpu[c].since) / TIMER_HZ);
+		uint32_t secs = (uint32_t)((kernel_ticks - k->since) / TIMER_HZ);
 		kw_note('S', cur, secs);
 		kprintf(KERN_ERR "kstall: cpu%d pid=%d (%s) in syscall %d for %u s without yielding%s\n",
 		        c, (int)cur->pid, cur->name, cur->last_syscall, secs,
@@ -163,10 +164,10 @@ void kwatch_report(kout_t *o, int with_bt)
 		if (with_bt) kwatch_backtrace(t, o);
 		proc_put(t);
 	}
-	for (int c = 0; c < smp_ncpus && c < MAX_CPUS; c++) {
-		process_t *t = kw_cpu[c].task;
-		if (!t || now - kw_cpu[c].since < 2 * TIMER_HZ) continue;
+	for (int c = 0; c < smp_ncpus; c++) {
+		__auto_type k = per_cpu_ptr(&kw_cpu, c);
+		if (!k->task || now - k->since < 2 * TIMER_HZ) continue;
 		kout_s(o, "cpu"); kout_u(o, (uint64_t)c); kout_s(o, " in-syscall-without-yield s=");
-		kout_u(o, (now - kw_cpu[c].since) / TIMER_HZ); kout_c(o, '\n');
+		kout_u(o, (now - k->since) / TIMER_HZ); kout_c(o, '\n');
 	}
 }

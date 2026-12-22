@@ -6,9 +6,10 @@
  * own row, so a count is a plain increment; readers add the rows up. */
 #include <kernel/kstat.h>
 #include <kernel/hal.h>
+#include <kernel/percpu.h>
 #include <kernel/smp.h>
 
-static uint64_t counts[MAX_CPUS][KSTAT_NR];
+static DEFINE_PER_CPU(uint64_t [KSTAT_NR], counts);
 
 static const struct { const char *row, *desc; } rows[KSTAT_ROWS] = {
 	[KSTAT_NMI] = { "NMI", "Non-maskable interrupts" },
@@ -20,22 +21,21 @@ static const struct { const char *row, *desc; } rows[KSTAT_ROWS] = {
 
 void kstat_inc(int ev)
 {
-	cpu_context_t *c = arch_get_cpu_ctx();
-	uint64_t cpu = c ? c->cpu_id : 0;
-	if (ev < 0 || ev >= KSTAT_NR || cpu >= MAX_CPUS) return;
-	__atomic_store_n(&counts[cpu][ev], counts[cpu][ev] + 1, __ATOMIC_RELAXED);
+	if (ev < 0 || ev >= KSTAT_NR || !arch_get_cpu_ctx()) return;
+	uint64_t *n = &(*this_cpu_ptr(&counts))[ev];
+	__atomic_store_n(n, *n + 1, __ATOMIC_RELAXED);
 }
 
 uint64_t kstat_cpu(int ev, int cpu)
 {
-	if (ev < 0 || ev >= KSTAT_NR || cpu < 0 || cpu >= MAX_CPUS) return 0;
-	return __atomic_load_n(&counts[cpu][ev], __ATOMIC_RELAXED);
+	if (ev < 0 || ev >= KSTAT_NR || !percpu_present(cpu)) return 0;
+	return __atomic_load_n(&per_cpu(counts, cpu)[ev], __ATOMIC_RELAXED);
 }
 
 uint64_t kstat_sum(int ev)
 {
 	uint64_t s = 0;
-	for (int c = 0; c < MAX_CPUS; c++) s += kstat_cpu(ev, c);
+	for (int c = 0; c < smp_ncpus; c++) s += kstat_cpu(ev, c);
 	return s;
 }
 
