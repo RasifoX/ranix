@@ -17,6 +17,16 @@ static uint64_t local_irq_src0_addr;   /* BCM2711's per-core controller; 0: the 
 #define GICD(off) (*(volatile uint32_t *)(uintptr_t)(gicd_base + (off)))
 #define GICC(off) (*(volatile uint32_t *)(uintptr_t)(gicc_base + (off)))
 
+#define GIC_CPUS 8                     /* what version 2 has room for */
+static uint8_t cpu_bit[GIC_CPUS];      /* each CPU's place in the lists of targets */
+
+/* The first eight target registers are each CPU's own and say which one it is; a GIC
+ * for a single CPU has zeros there. */
+static uint8_t own_bit(void) {
+    uint32_t v = GICD(0x800);
+    return v & 0xFF ? (uint8_t)v : 1;
+}
+
 void irqchip_init(uint64_t dist_base, uint64_t cpu_base) {
     gicd_base = dist_base;
     gicc_base = cpu_base;
@@ -32,12 +42,13 @@ void irqchip_init(uint64_t dist_base, uint64_t cpu_base) {
 
     GICD(0x180) = 0xFFFF0000;
     GICD(0x280) = 0xFFFFFFFF;
+    cpu_bit[0] = own_bit();
 
     for (int i = 0; i < 32; i++)
         GICD(0x400 + i * 4) = 0xA0A0A0A0;
 
     for (int i = 8; i < 32; i++)
-        GICD(0x800 + i * 4) = 0x01010101;
+        GICD(0x800 + i * 4) = 0x01010101u * cpu_bit[0];
 
     GICD(0x000) = 1;
 
@@ -82,6 +93,8 @@ void irqchip_secondary_init(uint64_t cpu_base) {
     volatile uint32_t *cc = (volatile uint32_t *)(uintptr_t)cpu_base;
     cc[0x004 / 4] = 0xF0;  /* GICC_PMR */
     cc[0x000 / 4] = 1;      /* GICC_CTRL: enable */
+    uint64_t cpu = arch_get_cpu_ctx()->cpu_id;
+    if (cpu < GIC_CPUS) cpu_bit[cpu] = own_bit();
     /* Enable PPI 27 (virtual timer) and SGI 0 — banked per-CPU in ISENABLER0 */
     GICD(0x100) |= (1u << 27) | (1u << 0);
 }
@@ -97,6 +110,11 @@ void irqchip_set_edge(uint32_t irq, int edge) {
     uint32_t reg = 0xC00 + (irq / 16) * 4, bit = 2u << (irq % 16 * 2);
     if (irq < 32) return;
     GICD(reg) = edge ? GICD(reg) | bit : GICD(reg) & ~bit;
+}
+
+/* GICD_SGIR: interrupt 0 to the CPUs in the list */
+void irqchip_ipi(int cpu_id) {
+    if (cpu_id >= 0 && cpu_id < GIC_CPUS) GICD(0xF00) = (uint32_t)cpu_bit[cpu_id] << 16;
 }
 
 /* The GIC's binding: kind (0 shared, 1 private to a CPU), number within its

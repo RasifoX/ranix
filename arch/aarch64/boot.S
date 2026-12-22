@@ -2,6 +2,61 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <generated/autoconf.h>
+
+/* A CPU's own name: the affinity fields of its MPIDR (asm/cpu.h: MPIDR_AFFINITY) */
+.macro cpu_affinity to, tmp
+	mrs	\to, mpidr_el1
+	ldr	\tmp, =0xff00ffffff
+	and	\to, \to, \tmp
+.endm
+
+/* A CPU that has EL2 starts there. It goes on at \to in EL1, which gets the machine as
+ * it is: the CPU's own identity, the counters without an offset, FP registers that do
+ * not trap, and the registers of a GICv3's CPU interface where there is one. */
+.macro leave_el2 to
+	mrs	x1, CurrentEL
+	cmp	x1, #(2 << 2)
+	b.ne	\to
+	mov	x1, #(1 << 31)			/* HCR_EL2.RW: EL1 is 64-bit */
+	msr	hcr_el2, x1
+	mrs	x1, midr_el1
+	msr	vpidr_el2, x1
+	mrs	x1, mpidr_el1
+	msr	vmpidr_el2, x1
+	mov	x1, #3				/* EL1PCTEN and EL1PCEN */
+	msr	cnthctl_el2, x1
+	msr	cntvoff_el2, xzr
+	mov	x1, #0x33ff			/* only the bits that are one by definition */
+	msr	cptr_el2, x1
+	msr	hstr_el2, xzr
+	msr	vttbr_el2, xzr			/* one VMID: a TLB flush reaches every CPU */
+	mrs	x1, id_aa64dfr0_el1		/* debug exceptions and all event counters to EL1 */
+	ubfx	x1, x1, #8, #4
+	sub	x1, x1, #1			/* 0 and 15: no counters */
+	cmp	x1, #14
+	mov	x1, #0
+	b.hs	8f
+	mrs	x1, pmcr_el0
+	ubfx	x1, x1, #11, #5
+8:	msr	mdcr_el2, x1
+	mrs	x1, id_aa64pfr0_el1
+	ubfx	x1, x1, #24, #4
+	cbz	x1, 9f
+	mrs	x1, s3_4_c12_c9_5		/* ICC_SRE_EL2: SRE, and Enable for EL1 */
+	orr	x1, x1, #1
+	orr	x1, x1, #8
+	msr	s3_4_c12_c9_5, x1
+	isb
+	msr	s3_4_c12_c11_0, xzr		/* ICH_HCR_EL2: nothing virtual */
+9:	msr	sctlr_el1, xzr			/* the MMU off; the rest comes with it (mmu_asm.S) */
+	mov	x1, #0x3c5			/* EL1h, everything masked */
+	msr	spsr_el2, x1
+	adr	x1, \to
+	msr	elr_el2, x1
+	eret
+.endm
+
 .section ".text.boot"
 .global _start
 
@@ -31,39 +86,13 @@ _start_code:
 	 * affinity (Aff3.Aff2.Aff1.Aff0) is zero — masking only Aff0 (the old
 	 * `& 3`) would also pass cluster1-core0 et al. on a multi-cluster part and
 	 * boot two "primaries". MPIDR_HWID_BITMASK = 0xff00ffffff (Linux). */
-	mrs  x1, mpidr_el1
-	movz x2, #0xffff
-	movk x2, #0x00ff, lsl #16
-	movk x2, #0x00ff, lsl #32
-	and  x1, x1, x2
+	cpu_affinity x1, x2
 	cbz  x1, 2f
 1:	wfe
 	b    1b
 
 2:
-	/* ── drop from EL2 → EL1 if needed ─────────────────── */
-	mrs x0, CurrentEL
-	lsr x0, x0, #2
-	cmp x0, #2
-	b.ne .Lel1_entry
-
-	mov x0, #(1 << 31)
-	msr hcr_el2, x0
-
-	mov x0, #0
-	msr sctlr_el1, x0
-
-	mov x0, #0x3c5
-	msr spsr_el2, x0
-
-	adr x0, .Lel1_entry
-	msr elr_el2, x0
-
-	mov x0, #3
-	msr cnthctl_el2, x0
-	msr cntvoff_el2, xzr
-
-	eret
+	leave_el2 .Lel1_entry
 
 .Lel1_entry:
 	mov x0, #1
@@ -107,53 +136,46 @@ _start_code:
 
 /*
  * Secondary CPU trampoline — runs at physical address with MMU off.
- * x0 = cpu_id (passed as PSCI context_id)
  */
 .section ".text.boot", "ax"
 .global secondary_trampoline
 secondary_trampoline:
-	/* Drop EL2 → EL1 if needed (same as primary) */
-	mrs x1, CurrentEL
-	lsr x1, x1, #2
-	cmp x1, #2
-	b.ne .Lsec_el1
-
-	mov x1, #(1 << 31)
-	msr hcr_el2, x1
-	mov x1, #0
-	msr sctlr_el1, x1       /* known-clean EL1 state (EE=0 etc.), like primary */
-	mov x1, #0x3c5
-	msr spsr_el2, x1
-	adr x1, .Lsec_el1
-	msr elr_el2, x1
-	mov x1, #3
-	msr cnthctl_el2, x1
-	msr cntvoff_el2, xzr
-
 #ifdef BOARD_RASPI4
 	/* Cortex-A72: join the SMP coherency domain (CPUECTLR_EL1.SMPEN, bit 6)
 	 * while still at EL2 — EL1 access to this impl-def register traps into
 	 * our empty EL2 vector. Must run before enable_mmu so the cacheable
 	 * page-table walk sees the primary's tables. Real-hardware only. */
+	mrs x1, CurrentEL
+	cmp x1, #(2 << 2)
+	b.ne .Lsec_el1
 	mrs x1, S3_1_C15_C2_1
 	orr x1, x1, #(1 << 6)
 	msr S3_1_C15_C2_1, x1
 	isb
 #endif
-
-	eret
+	leave_el2 .Lsec_el1
 
 .Lsec_el1:
 	mov x9, #1
 	msr spsel, x9
 	isb
 
-	/* Derive cpu_id from MPIDR Aff0 (core number). Works for both PSCI
-	 * (QEMU virt) and spin-table (real Pi4) entry — spin-table does not
-	 * pass a context_id in x0, so MPIDR is the reliable source. Aff0 is
-	 * 0..3 on both BCM2711 (single cluster) and QEMU virt. */
-	mrs x20, mpidr_el1
-	and x20, x20, #0xff
+	/* Which slot is this CPU's? The one with its name (smp.c). PSCI could hand
+	 * the number over, a spin table cannot. A CPU that is not in there was not
+	 * asked for, and stays here. */
+	cpu_affinity x21, x9
+	adrp x10, cpu_slots
+	add  x10, x10, :lo12:cpu_slots
+	mov  x20, #1
+1:	ldr  x9, [x10, x20, lsl #3]
+	cmp  x9, x21
+	b.eq 3f
+	add  x20, x20, #1
+	cmp  x20, #CONFIG_MAX_CPUS
+	b.lo 1b
+2:	wfe
+	b    2b
+3:
 
 	/* Disable MMU + caches to a known state before (re)configuring them.
 	 * The firmware armstub may hand the secondary over with the MMU and/or
@@ -166,7 +188,7 @@ secondary_trampoline:
 	msr sctlr_el1, x3
 	isb
 
-	/* Read boot params from ap_boot_sync[cpu_id]:
+	/* Read boot params from ap_boot_sync[slot]:
 	 * struct ap_boot_sync layout (40 bytes per entry):
 	 *   offset 0:  ttbr0_phys (u64)
 	 *   offset 8:  ttbr1_phys (u64)
@@ -179,7 +201,7 @@ secondary_trampoline:
 	adr  x10, ap_boot_sync
 	mov  x11, #40
 	mul  x11, x20, x11
-	add  x10, x10, x11   /* x10 = &ap_boot_sync[cpu_id] */
+	add  x10, x10, x11   /* x10 = &ap_boot_sync[slot] */
 
 	ldr  x0, [x10, #0]   /* ttbr0_phys */
 	ldr  x1, [x10, #8]   /* ttbr1_phys */
@@ -209,7 +231,7 @@ secondary_trampoline:
 	ldr  x1, =0xFFFF800000000000
 	add  sp, sp, x1
 
-	mov  x0, x20         /* cpu_id */
+	mov  x0, x20         /* slot */
 	ldr  x9, =secondary_cpu_main
 	br   x9
 

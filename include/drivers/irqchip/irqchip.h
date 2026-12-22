@@ -14,5 +14,6 @@ void irqchip_set_edge(uint32_t irq, int edge);    /* before it is enabled: a pul
  * words): kernel/irq.c's number for it, its trigger set; -1: not one of its */
 int  irqchip_dt_irq(const void *spec, uint32_t cells);
 void irqchip_secondary_init(uint64_t cpu_base);   /* GIC CPU interface of a secondary CPU */
+void irqchip_ipi(int cpu_id);                     /* interrupt 0 on that CPU */
 
 #endif

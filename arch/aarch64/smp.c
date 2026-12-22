@@ -7,55 +7,96 @@
 #include <kernel/kprintf.h>
 #include <kernel/board.h>
 #include <kernel/fdt.h>
+#include <kernel/lib/string.h>
+#include <drivers/irqchip/irqchip.h>
 #include <asm/mmu.h>
 #include <asm/cpu.h>
 #include <asm/cpufeature.h>
 #include <asm/tlb.h>
-#include <arch/aarch64/exceptions.h>
 
 #define PSCI_CPU_ON  0xC4000003UL
-#define GICD_SGIR    0xF00
+#define NO_CPU       (~0UL)
 
-void arch_smp_boot_cpu(int cpu_id)
+/* The CPUs by slot (kernel/smp.c): the one that booted, then the others in the device
+ * tree's order, each by the affinity fields of its MPIDR. A secondary CPU looks its slot
+ * up here with its MMU off (boot.S), so the table is where .bss.boot is. */
+__attribute__((section(".bss.boot"))) uint64_t cpu_slots[MAX_CPUS];
+static uint64_t slot_release[MAX_CPUS];      /* a spin table's entry; 0: PSCI starts it */
+static uint64_t cpu_affinity[MAX_CPUS];      /* by CPU number */
+
+uint64_t arch_cpu_affinity(int cpu_id) { return cpu_affinity[cpu_id]; }
+
+uint64_t arch_cpu_affinity_self(void)
+{
+	uint64_t m;
+	__asm__ volatile("mrs %0, mpidr_el1" : "=r"(m));
+	return m & MPIDR_AFFINITY;
+}
+
+/* The device tree's CPU nodes. The page tables must be in memory, not just in this
+ * CPU's cache, before a secondary walks them with its caches off. */
+int arch_smp_cpu_count(void)
+{
+	int n = 1, cpus = fdt_find(fdt_next(-1), "cpus");
+	uint64_t me = arch_cpu_affinity_self();
+	for (int i = 0; i < MAX_CPUS; i++) cpu_slots[i] = NO_CPU;
+	cpu_slots[0] = cpu_affinity[0] = me;
+	for (int c = fdt_child(cpus, -1); c >= 0 && n < MAX_CPUS; c = fdt_child(cpus, c)) {
+		uint32_t len;
+		const char *type = fdt_prop(c, "device_type", NULL), *status = fdt_prop(c, "status", NULL);
+		const void *reg = fdt_prop(c, "reg", &len);
+		if (!type || strcmp(type, "cpu") || !reg || (len != 4 && len != 8)) continue;
+		if (status && strncmp(status, "fail", 4) == 0) continue;     /* "disabled" waits to be started */
+		uint64_t affinity = fdt_cells(reg, len / 4) & MPIDR_AFFINITY;
+		if (affinity == me) continue;
+		const void *release = fdt_prop(c, "cpu-release-addr", &len);
+		slot_release[n] = release && (len == 4 || len == 8) ? fdt_cells(release, len / 4) : 0;
+		cpu_slots[n++] = affinity;
+	}
+	arch_clean_dcache((uintptr_t)cpu_slots, sizeof cpu_slots);
+	mmu_clean_tables_poc();
+	if (tlb_cpus_init(n)) kprintf(KERN_WARN "smp: no memory for TLB tags, every switch flushes\n");
+	return n;
+}
+
+int arch_smp_cpu_assign(int id, int slot)
+{
+	cpu_affinity[id] = cpu_slots[slot];
+	return 0;
+}
+
+void arch_smp_boot_cpu(int slot)
 {
 	uint64_t entry_phys = (uint64_t)secondary_trampoline;
 
 	/* Prefer the spin-table release address the firmware actually published
 	 * in the DTB (dynamic, per-board); fall back to the board's static hint. */
-	uint64_t rel = 0;
-	if (cpu_id >= 0 && cpu_id < 8) {
-		fdt_info_t *fi = fdt_get_info();
-		if (fi && fi->cpu_release[cpu_id])
-			rel = fi->cpu_release[cpu_id];
-		else
-			rel = board_get_config()->smp_release_addr[cpu_id];
-	}
+	const board_config_t *board = board_get_config();
+	const size_t hints = sizeof board->smp_release_addr / sizeof board->smp_release_addr[0];
+	uint64_t rel = slot_release[slot];
+	if (!rel && (size_t)slot < hints) rel = board->smp_release_addr[slot];
 
 	if (rel) {
 		/* Spin-table (some Pi4 firmware): the secondary spins with caches/MMU
 		 * off, polling its release address. Publish the entry point to the
 		 * point of coherency, then wake it with SEV. */
-		volatile uint64_t *slot = (volatile uint64_t *)PHYS_TO_VIRT(rel);
-		*slot = entry_phys;
-		__asm__ volatile("dc cvac, %0\n dsb sy\n sev\n" :: "r"(slot) : "memory");
+		volatile uint64_t *at = (volatile uint64_t *)PHYS_TO_VIRT(rel);
+		*at = entry_phys;
+		__asm__ volatile("dc cvac, %0\n dsb sy\n sev\n" :: "r"(at) : "memory");
 		return;
 	}
 
 	/* PSCI CPU_ON. Conduit comes from the DTB /psci method: real Pi4 firmware
 	 * provides PSCI at EL3 via SMC; QEMU virt uses HVC. (Ranix took over EL2,
 	 * so hvc on Pi4 would trap into our own empty EL2 vector — must use smc.) */
-	fdt_info_t *fi = fdt_get_info();
-	int use_smc = fi && fi->psci_use_smc;
-	uint64_t mpidr      = (uint64_t)cpu_id;
-	uint64_t context_id = (uint64_t)cpu_id;
 	register uint64_t r0 __asm__("x0") = PSCI_CPU_ON;
-	register uint64_t r1 __asm__("x1") = mpidr;
+	register uint64_t r1 __asm__("x1") = cpu_slots[slot];
 	register uint64_t r2 __asm__("x2") = entry_phys;
-	register uint64_t r3 __asm__("x3") = context_id;
-	if (use_smc)
-		__asm__ volatile("smc #0" :: "r"(r0), "r"(r1), "r"(r2), "r"(r3) : "memory");
+	register uint64_t r3 __asm__("x3") = 0;
+	if (fdt_get_info()->psci_use_smc)
+		__asm__ volatile("smc #0" : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3) :: "memory");
 	else
-		__asm__ volatile("hvc #0" :: "r"(r0), "r"(r1), "r"(r2), "r"(r3) : "memory");
+		__asm__ volatile("hvc #0" : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3) :: "memory");
 }
 
 void arch_secondary_init(int cpu_id)
@@ -75,17 +116,11 @@ void arch_secondary_init(int cpu_id)
 	cpu_features_init(cpu_id);
 }
 
+/* what this CPU stored before (a queued task, a flag) is there when the other looks */
 void arch_smp_ipi_send(int cpu_id)
 {
-	board_config_t *cfg = board_get_config();
-	uint64_t gicd = cfg->gic_dist_base;
-	if (!gicd) return;
-	/* dsb ish: ensure all preceding stores (rq_head etc.) reach all CPUs
-	 * before the SGI fires and the target reads them. */
-	__asm__ volatile("dsb ish" ::: "memory");
-	uint32_t val = ((1u << cpu_id) << 16) | 0;
-	*(volatile uint32_t *)(gicd + GICD_SGIR) = val;
-	__asm__ volatile("dsb sy" ::: "memory");
+	__asm__ volatile("dsb ishst" ::: "memory");
+	irqchip_ipi(cpu_id);
 }
 
 /* No NMI here: the ordinary IPI, which a CPU spinning with interrupts off does
@@ -100,16 +135,6 @@ void arch_smp_stop_others(void)
 void arch_smp_ipi_ack(void)
 {
 	/* EOI for SGI is handled by the GIC irq_dispatch path */
-}
-
-/* the device tree's CPU nodes; the page tables must be in memory, not just in
- * this CPU's cache, before a secondary walks them with its caches off */
-int arch_smp_cpu_count(void)
-{
-	mmu_clean_tables_poc();
-	int n = (int)fdt_get_info()->num_cpus;
-	if (tlb_cpus_init(n > 0 ? n : 1)) kprintf(KERN_WARN "smp: no memory for TLB tags, every switch flushes\n");
-	return n;
 }
 
 /* the 4-level L0 roots the trampoline loads into TTBR0/TTBR1 */
