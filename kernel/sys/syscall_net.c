@@ -505,7 +505,6 @@ static ssize_t sock_write_vfs(vfs_file_t *file, const void *buf, size_t len)
 #define IFF_RUNNING   0x40
 #define IFF_MULTICAST 0x1000
 
-#define IFNAMSIZ 16
 #define ARPHRD_ETHER    1
 #define ARPHRD_LOOPBACK 772
 
@@ -542,13 +541,13 @@ struct ifconf {
 };
 _Static_assert(sizeof(struct ifconf) == 2 * sizeof(void *), "struct ifconf must match the user ABI");
 
-static netdev_t *ifr_dev(const struct ifreq *r)
+static netdev_t *ifr_dev(net_namespace_t *ns, const struct ifreq *r)
 {
     char name[IFNAMSIZ];
     memcpy(name, r->ifr_name, IFNAMSIZ);
     name[IFNAMSIZ - 1] = '\0';
     for (int i = 0; ; i++) {
-        netdev_t *d = net_dev(i);
+        netdev_t *d = net_dev_in(ns, i);
         if (!d) return NULL;
         if (strcmp(d->name, name) == 0) return d;
     }
@@ -564,34 +563,22 @@ static short ifr_flags(const netdev_t *d)
     return f;
 }
 
-/* A capability over this network namespace (Linux ns_capable(net->user_ns)):
- * the machine's, or for a namespace made inside a user namespace, the caller's
- * own set there (a rootless container sets up its loopback). */
-static int net_cap_ok(int cap)
-{
-    process_t *p = task_current();
-    if (capable_task(p, cap)) return 1;
-    net_namespace_t *ns = current_net_ns();
-    user_namespace_t *own = ns && ns->owner ? ns->owner : &init_user_ns;
-    user_namespace_t *mine = p->user_ns ? p->user_ns : &init_user_ns;
-    if (own == &init_user_ns) return 0;
-    for (user_namespace_t *u = own; u; u = u->parent)
-        if (u == mine) return cap_has(p->cap_effective, cap);
-    return 0;
-}
+static int net_cap_ok(int cap) { return net_capable(current_net_ns(), cap); }
 
-static int net_admin_ok(void) { return net_cap_ok(CAP_NET_ADMIN); }
+/* The interface ioctls below act on ns, the socket's namespace, and ask for the
+ * capability over that one, as Linux's sock_net(sk): the caller may have left it. */
+static int net_admin_ok(net_namespace_t *ns) { return net_capable(ns, CAP_NET_ADMIN); }
 
 /* SIOCSIFMTU: used for IPv4 fragmentation; no device here carries more than
  * 1500, and IPv6 needs 1280 (EINVAL outside). Other set ioctls stay refused
  * (SIOCSIFFLAGS is in sock_ioctl_ifreq). */
-static int sock_ioctl_ifset(uint32_t cmd, uint64_t arg)
+static int sock_ioctl_ifset(net_namespace_t *ns, uint32_t cmd, uint64_t arg)
 {
-    if (!net_admin_ok()) return -EPERM;
+    if (!net_admin_ok(ns)) return -EPERM;
     if (cmd != SIOCSIFMTU && cmd != SIOCSIFADDR && cmd != SIOCSIFNETMASK) return -EOPNOTSUPP;
     struct ifreq r;
     if (copy_from_user(&r, (void *)(uintptr_t)arg, sizeof(r))) return -EFAULT;
-    netdev_t *d = ifr_dev(&r);
+    netdev_t *d = ifr_dev(ns, &r);
     if (!d) return -ENODEV;
     if (cmd == SIOCSIFMTU) {
         if (r.u.ifru_mtu < 1280 || r.u.ifru_mtu > 1500) return -EINVAL;
@@ -635,13 +622,12 @@ struct rtentry_abi {
 _Static_assert(sizeof(struct rtentry_abi) == (sizeof(long) == 8 ? 120 : 84),
                "struct rtentry must match the user ABI");
 
-static int sock_ioctl_rt(uint32_t cmd, uint64_t arg)
+static int sock_ioctl_rt(net_namespace_t *ns, uint32_t cmd, uint64_t arg)
 {
-    if (!net_admin_ok()) return -EPERM;
+    if (!net_admin_ok(ns)) return -EPERM;
     struct rtentry_abi e;
     if (copy_from_user(&e, (void *)(uintptr_t)arg, sizeof(e))) return -EFAULT;
     if (e.rt_dst.sin_family != AF_INET) return -EAFNOSUPPORT;
-    net_namespace_t *ns = current_net_ns();
     route4_t r;
     memset(&r, 0, sizeof(r));
     r.mask = (e.rt_flags & RTF_HOST_) ? 0xffffffffu : ntohl(e.rt_genmask.sin_addr);
@@ -668,11 +654,11 @@ static int sock_ioctl_rt(uint32_t cmd, uint64_t arg)
     return route4_add_user(ns, &r, 0, RT_ADD);
 }
 
-static int sock_ioctl_ifreq(uint32_t cmd, uint64_t arg)
+static int sock_ioctl_ifreq(net_namespace_t *ns, uint32_t cmd, uint64_t arg)
 {
     struct ifreq r;
     if (copy_from_user(&r, (void *)(uintptr_t)arg, sizeof(r))) return -EFAULT;
-    netdev_t *d = ifr_dev(&r);
+    netdev_t *d = ifr_dev(ns, &r);
     if (!d) return -ENODEV;
     switch (cmd) {
     case SIOCGIFADDR: {
@@ -708,15 +694,10 @@ static int sock_ioctl_ifreq(uint32_t cmd, uint64_t arg)
         memset(&r.u, 0, sizeof(r.u));
         r.u.ifru_mtu = (int)netdev_mtu(d);
         break;
-    case SIOCGIFINDEX: {
+    case SIOCGIFINDEX:
         memset(&r.u, 0, sizeof(r.u));
-        for (int i = 0; ; i++) {
-            netdev_t *e = net_dev(i);
-            if (!e) return -ENODEV;
-            if (e == d) { r.u.ifru_ifindex = i + 1; break; }
-        }
+        r.u.ifru_ifindex = net_ifindex(d);
         break;
-    }
     case SIOCGIFTXQLEN:
         memset(&r.u, 0, sizeof(r.u));   /* no queueing discipline: qlen stays 0 */
         break;
@@ -724,7 +705,7 @@ static int sock_ioctl_ifreq(uint32_t cmd, uint64_t arg)
         /* only IFF_UP acts; the other bits describe the device, they are not
          * switches here. CAP_NET_ADMIN over the namespace: this cuts or
          * restores a network (a user namespace's root has its own netns'). */
-        if (!net_admin_ok()) return -EPERM;
+        if (!net_admin_ok(ns)) return -EPERM;
         return net_set_admin_up(d, (r.u.ifru_flags & IFF_UP) != 0);
     case SIOCGIFHWADDR:
         memset(&r.u, 0, sizeof(r.u));
@@ -741,7 +722,7 @@ static int sock_ioctl_ifreq(uint32_t cmd, uint64_t arg)
 
 /* SIOCGIFCONF: fill the caller's buffer with one struct ifreq (name + IPv4
  * addr) per interface, and report the byte count actually used. */
-static int sock_ioctl_ifconf(uint64_t arg)
+static int sock_ioctl_ifconf(net_namespace_t *ns, uint64_t arg)
 {
     struct ifconf c;
     if (copy_from_user(&c, (void *)(uintptr_t)arg, sizeof(c))) return -EFAULT;
@@ -749,7 +730,7 @@ static int sock_ioctl_ifconf(uint64_t arg)
     int cap   = (int)(c.ifc_len / (int)sizeof(struct ifreq));
     int used  = 0;
     for (int i = 0; ; i++) {
-        netdev_t *d = net_dev(i);
+        netdev_t *d = net_dev_in(ns, i);
         if (!d) break;
         if (ureq) {                       /* NULL buffer → just size the request */
             if (used >= cap) break;
@@ -773,12 +754,12 @@ static int sock_ioctl_ifconf(uint64_t arg)
  * namespace, ENODEV for none. glibc's if_indextoname and NetworkManager ask it
  * before every ethtool call: without it NetworkManager took carrier
  * detection as unsupported even with ETHTOOL_GLINK answered. */
-static int sock_ioctl_ifname(uint64_t arg)
+static int sock_ioctl_ifname(net_namespace_t *ns, uint64_t arg)
 {
     struct ifreq r;
     if (copy_from_user(&r, (void *)(uintptr_t)arg, sizeof(r))) return -EFAULT;
     int idx = r.u.ifru_ifindex;
-    netdev_t *d = idx > 0 ? net_dev(idx - 1) : NULL;
+    netdev_t *d = net_dev_by_index(ns, idx);
     if (!d) return -ENODEV;
     memset(r.ifr_name, 0, IFNAMSIZ);
     strncpy(r.ifr_name, d->name, IFNAMSIZ - 1);
@@ -793,11 +774,11 @@ static int sock_ioctl_ifname(uint64_t arg)
  * carrier watcher always has a carrier. Commands a driver lacks get
  * EOPNOTSUPP, Linux's answer, which libpcap takes as "not offered". */
 #define ETHTOOL_GLINK_ 0x0000000au
-static int sock_ioctl_ethtool(uint64_t arg)
+static int sock_ioctl_ethtool(net_namespace_t *ns, uint64_t arg)
 {
     struct ifreq r;
     if (copy_from_user(&r, (void *)(uintptr_t)arg, sizeof(r))) return -EFAULT;
-    netdev_t *d = ifr_dev(&r);
+    netdev_t *d = ifr_dev(ns, &r);
     if (!d) return -ENODEV;
     uint32_t v[2];   /* struct ethtool_value: cmd, data */
     if (copy_from_user(v, r.u.ifru_data, sizeof(uint32_t))) return -EFAULT;
@@ -814,18 +795,18 @@ static int sock_ioctl_vfs(vfs_file_t *file, uint32_t cmd, uint64_t arg)
     case SIOCGIFADDR: case SIOCGIFNETMASK: case SIOCGIFFLAGS: case SIOCGIFBRDADDR:
     case SIOCGIFMTU:  case SIOCGIFINDEX:   case SIOCGIFHWADDR:
     case SIOCGIFTXQLEN: case SIOCSIFFLAGS:
-        return sock_ioctl_ifreq(cmd, arg);
+        return sock_ioctl_ifreq(s->net_ns, cmd, arg);
     case SIOCSIFADDR: case SIOCSIFNETMASK: case SIOCSIFMTU:
     case SIOCSIFNAME:  case SIOCSIFHWADDR: case SIOCSIFTXQLEN:
-        return sock_ioctl_ifset(cmd, arg);
+        return sock_ioctl_ifset(s->net_ns, cmd, arg);
     case SIOCGIFCONF:
-        return sock_ioctl_ifconf(arg);
+        return sock_ioctl_ifconf(s->net_ns, arg);
     case SIOCADDRT: case SIOCDELRT:
-        return sock_ioctl_rt(cmd, arg);
+        return sock_ioctl_rt(s->net_ns, cmd, arg);
     case SIOCGIFNAME:
-        return sock_ioctl_ifname(arg);
+        return sock_ioctl_ifname(s->net_ns, arg);
     case 0x8946:   /* SIOCETHTOOL */
-        return sock_ioctl_ethtool(arg);
+        return sock_ioctl_ethtool(s->net_ns, arg);
     case FIONREAD: {   /* Linux SIOCINQ: a stream's (and seqpacket's) queue, a datagram's next */
         if (s->type == SOCK_STREAM && s->tcp_state == TCP_LISTEN) return -EINVAL;
         int all = s->type == SOCK_STREAM || s->unix_seqpacket;
@@ -1307,7 +1288,7 @@ typedef struct {
 
 static netdev_t *packet_dev(socket_t *s, int ifindex)
 {
-    return ifindex > 0 ? net_dev_in(s->net_ns, ifindex - 1) : NULL;
+    return net_dev_by_index(s->net_ns, ifindex);
 }
 
 /* PACKET_VNET_HDR on send (Linux packet_snd_vnet_parse): a struct
@@ -1385,11 +1366,11 @@ static int inet_proto_ok(int domain, int type, int proto)
  * as Linux), multicast, broadcast, or an address or subnet broadcast of a
  * device in this namespace. Ranix took any (LTP bind01: a non-local address
  * succeeded, EADDRNOTAVAIL is Linux's). */
-static int ipv4_bindable(uint32_t ip)
+static int ipv4_bindable(net_namespace_t *ns, uint32_t ip)
 {
     if (ip == 0 || (ip >> 24) == 127 || (ip >> 28) == 0xE || ip == 0xFFFFFFFFu) return 1;
     for (int i = 0; ; i++) {
-        netdev_t *d = net_dev(i);
+        netdev_t *d = net_dev_in(ns, i);
         if (!d) return 0;
         if (d->ip && (d->ip == ip || (d->mask && (d->ip | ~d->mask) == ip))) return 1;
     }
@@ -1397,9 +1378,9 @@ static int ipv4_bindable(uint32_t ip)
 
 /* IPv6's: any, multicast, or an address a device of this namespace holds
  * (::1 only while lo has it), as Linux inet6_bind's ipv6_chk_addr */
-static int ipv6_bindable(const in6_addr_t *a)
+static int ipv6_bindable(net_namespace_t *ns, const in6_addr_t *a)
 {
-    return in6_is_unspec(a) || in6_is_mcast(a) || ipv6_addr_dev(current_net_ns(), a) != NULL;
+    return in6_is_unspec(a) || in6_is_mcast(a) || ipv6_addr_dev(ns, a) != NULL;
 }
 
 static long sys_socket(int domain, int type, int proto)
@@ -1576,7 +1557,7 @@ static long sys_bind(int fd, const void *uaddr, uint32_t addrlen)
             sock_register(s);
             return 0;
         }
-        if (!s->ip_freebind && !ipv6_bindable(&sa6.sin6_addr)) return -EADDRNOTAVAIL;
+        if (!s->ip_freebind && !ipv6_bindable(s->net_ns, &sa6.sin6_addr)) return -EADDRNOTAVAIL;
         if (port && port < 1024 && !capable_task(task_current(), CAP_NET_BIND_SERVICE)) return -EACCES;
         s->port_locked = port != 0;
         if (!port && !(port = free_port(s, AF_INET6))) return -EADDRINUSE;   /* then listen() and getsockname() have one */
@@ -1590,7 +1571,7 @@ static long sys_bind(int fd, const void *uaddr, uint32_t addrlen)
     sockaddr_in_t sa;
     if (addrlen < sizeof(sa)) return -EINVAL;
     if (copy_from_user(&sa, uaddr, sizeof(sa)) != 0) return -EFAULT;
-    if (!s->ip_freebind && !ipv4_bindable(ntohl(sa.sin_addr))) return -EADDRNOTAVAIL;   /* first, as Linux */
+    if (!s->ip_freebind && !ipv4_bindable(s->net_ns, ntohl(sa.sin_addr))) return -EADDRNOTAVAIL;   /* first, as Linux */
     uint16_t port = ntohs(sa.sin_port);
     if (port && port < 1024 && !capable_task(task_current(), CAP_NET_BIND_SERVICE)) return -EACCES;
     s->port_locked = port != 0;
@@ -1932,14 +1913,6 @@ static long sendto_v4mapped(socket_t *s, const uint8_t *ka)
     return 0;
 }
 
-/* The device of the namespace with this interface index, or NULL. */
-static netdev_t *net_dev_by_index(int idx)
-{
-    netdev_t *d;
-    for (int i = 0; idx > 0 && (d = net_dev(i)); i++)
-        if (net_ifindex(d) == idx) return d;
-    return NULL;
-}
 
 /* Where an IPv6 datagram of s to dst leaves, as Linux's raw and datagram
  * sends choose: a link-local or multicast destination's scope id names the
@@ -1947,9 +1920,9 @@ static netdev_t *net_dev_by_index(int idx)
  * route. NULL: the scope id names no interface. */
 static netdev_t *sock_dev6(socket_t *s, const in6_addr_t *dst, uint32_t scope)
 {
-    if (scope && (in6_is_ll(dst) || in6_is_mcast(dst))) return net_dev_by_index((int)scope);
+    if (scope && (in6_is_ll(dst) || in6_is_mcast(dst))) return net_dev_by_index(s->net_ns, (int)scope);
     if (!s->bound_dev && in6_is_mcast(dst) && s->ip6_mcast_if) {
-        netdev_t *d = net_dev_by_index(s->ip6_mcast_if);
+        netdev_t *d = net_dev_by_index(s->net_ns, s->ip6_mcast_if);
         if (d) return d;
     }
     return net_route_dev6(dst, s->bound_dev);
@@ -2263,7 +2236,7 @@ static long ipv6_membership(socket_t *s, int opt, const void *val, uint32_t len)
     if (len < sizeof(m)) return -EINVAL;
     if (!val || copy_from_user(&m, val, sizeof(m)) != 0) return -EFAULT;
     if (!in6_is_mcast(&m.addr)) return -EINVAL;
-    if (m.ifindex && !net_dev_by_index(m.ifindex)) return -ENODEV;
+    if (m.ifindex && !net_dev_by_index(s->net_ns, m.ifindex)) return -ENODEV;
     struct ip6_group *grown = NULL;
     for (;;) {
         uint64_t f = spin_lock_irq(&gsock_lock);
@@ -3532,7 +3505,7 @@ static int sockopt_known(socket_t *s, int lv, int opt)
  * packets are not filtered by device. */
 static long sock_bind_dev(socket_t *s, netdev_t *d)
 {
-	if (s->bound_dev && !net_cap_ok(CAP_NET_RAW)) return -EPERM;   /* over this network namespace */
+	if (s->bound_dev && !net_capable(s->net_ns, CAP_NET_RAW)) return -EPERM;   /* over this network namespace */
 	s->bound_dev = d;
 	if (d) s->dev = d;
 	return 0;
@@ -3545,10 +3518,8 @@ static long sock_bind_to_index(socket_t *s, const void *val, uint32_t len)
 	if (copy_from_user(&idx, val, sizeof(int)) != 0) return -EFAULT;
 	if (idx < 0) return -EINVAL;
 	if (!idx) return sock_bind_dev(s, NULL);
-	netdev_t *d;
-	for (int i = 0; (d = net_dev(i)); i++)
-		if (net_ifindex(d) == idx) return sock_bind_dev(s, d);
-	return -ENODEV;
+	netdev_t *d = net_dev_by_index(s->net_ns, idx);
+	return d ? sock_bind_dev(s, d) : -ENODEV;
 }
 
 static long sock_bind_to_device(socket_t *s, const void *val, uint32_t len)
@@ -3559,7 +3530,7 @@ static long sock_bind_to_device(socket_t *s, const void *val, uint32_t len)
 	if (len && copy_from_user(name, val, len) != 0) return -EFAULT;
 	if (!name[0]) return sock_bind_dev(s, NULL);
 	netdev_t *d;
-	for (int i = 0; (d = net_dev(i)); i++)
+	for (int i = 0; (d = net_dev_in(s->net_ns, i)); i++)
 		if (strcmp(d->name, name) == 0) break;
 	if (!d) return -ENODEV;
 	return sock_bind_dev(s, d);
@@ -3618,7 +3589,7 @@ static long ipv6_int_setopt(socket_t *s, int opt, int iv)
 		return 0;
 	case 17:            /* IPV6_MULTICAST_IF */
 		if (s->type == SOCK_STREAM) return -ENOPROTOOPT;
-		if (iv && !net_dev_by_index(iv)) return -ENODEV;
+		if (iv && !net_dev_by_index(s->net_ns, iv)) return -ENODEV;
 		s->ip6_mcast_if = iv;
 		return 0;
 	case 19:            /* IPV6_MULTICAST_LOOP */
@@ -3774,7 +3745,7 @@ static long sys_setsockopt(int fd, int lv, int opt, const void *val, uint32_t le
 	if (lv == 0 /* IPPROTO_IP */ && (opt == 35 || opt == 36 || opt == 42 || opt == 45))
 		return ip_membership(s, opt, val, len);
 	if (lv == 0 /* IPPROTO_IP */ && (opt == 15 /* IP_FREEBIND */ || opt == 19 /* IP_TRANSPARENT */)) {
-		if (opt == 19 && iv && !net_cap_ok(CAP_NET_ADMIN)) return -EPERM;   /* Linux: CAP_NET_RAW or ADMIN */
+		if (opt == 19 && iv && !net_capable(s->net_ns, CAP_NET_ADMIN)) return -EPERM;   /* Linux: CAP_NET_RAW or ADMIN */
 		s->ip_freebind = iv ? 1 : 0;
 		return 0;
 	}

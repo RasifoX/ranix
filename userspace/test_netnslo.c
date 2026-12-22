@@ -7,10 +7,14 @@
  * set up; 127/8 bindable all along. bubblewrap's setup (RTM_NEWADDR
  * 127.0.0.1/8 with CREATE|EXCL, then RTM_NEWLINK IFF_UP) must succeed; plain
  * "ip link set lo up" gives it 127.0.0.1/8 and ::1 itself; setting it down
- * again keeps 127.0.0.1 and its local routes and drops ::1. Each case runs in
+ * again keeps 127.0.0.1 and its local routes and drops ::1. All of it also for
+ * an ordinary user, whose user namespace owns the network namespace (a rootless
+ * container, a browser's sandbox); on a socket of the machine's own network the
+ * same user gets EPERM, from outside and from inside. Each case runs in
  * a child of its own namespace. Measured on Linux 5.15 the same way. Prints OK. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <sched.h>
 #include <stdio.h>
 #include <string.h>
@@ -19,6 +23,7 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <linux/netlink.h>
@@ -104,9 +109,11 @@ static int bind4(unsigned ip)
 }
 
 /* send one request and return the ack's error (0, or a positive errno) */
+static int g_nl = -1;       /* a socket to ask on, instead of a new one */
+
 static int nl_request(void *msg, unsigned len)
 {
-	int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+	int fd = g_nl >= 0 ? dup(g_nl) : socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
 	struct sockaddr_nl k = { .nl_family = AF_NETLINK };
 	if (sendto(fd, msg, len, 0, (void *)&k, sizeof(k)) != (ssize_t)len) { close(fd); return -1; }
 	char buf[4096];
@@ -233,10 +240,37 @@ static void case_plain_up(void)
 	up_works();
 }
 
-static int run(void (*fn)(void))
+static void put(const char *path, const char *text)
+{
+	int f = open(path, O_WRONLY);
+	CHECK(f >= 0 && write(f, text, strlen(text)) == (ssize_t)strlen(text), "write %s", path);
+	if (f >= 0) close(f);
+}
+
+/* become uid 1000, then root of an own user and network namespace */
+static void ordinary_user(void)
+{
+	if (getuid() == 0) CHECK(setgid(1000) == 0 && setuid(1000) == 0, "become an ordinary user");
+	prctl(PR_SET_DUMPABLE, 1);          /* its /proc files are its own again */
+	char map[32];
+	int uid = getuid(), gid = getgid();
+	g_nl = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+	CHECK(bwrap_up() == EPERM, "the machine's lo is not an ordinary user's");
+	if (unshare(CLONE_NEWUSER | CLONE_NEWNET)) { printf("FAIL: unshare(NEWUSER|NEWNET) errno %d\n", errno); _exit(1); }
+	put("/proc/self/setgroups", "deny");
+	snprintf(map, sizeof(map), "0 %d 1", uid); put("/proc/self/uid_map", map);
+	snprintf(map, sizeof(map), "0 %d 1", gid); put("/proc/self/gid_map", map);
+	CHECK(bwrap_up() == EPERM, "nor on a socket of the machine's network, as root of a user namespace");
+	close(g_nl);
+	g_nl = -1;
+}
+
+static int run(void (*fn)(void), int rootless)
 {
 	pid_t p = fork();
 	if (p == 0) {
+		if (rootless) ordinary_user();
+		else
 		if (unshare(CLONE_NEWNET)) { printf("FAIL: unshare(CLONE_NEWNET) errno %d\n", errno); _exit(1); }
 		fn();
 		fflush(stdout);
@@ -250,8 +284,11 @@ static int run(void (*fn)(void))
 int main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
-	int ok = run(case_bwrap);
-	ok &= run(case_plain_up);
+	int ok = 1;
+	for (int rootless = getuid() != 0; rootless < 2; rootless++) {
+		ok &= run(case_bwrap, rootless);
+		ok &= run(case_plain_up, rootless);
+	}
 	int f = lo_flags();
 	if (!(f & IFF_UP)) { printf("FAIL: the first namespace's lo is up\n"); ok = 0; }
 	printf(ok ? "OK\n" : "FAIL\n");

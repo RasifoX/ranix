@@ -316,7 +316,6 @@ uint32_t packet_filter_run(socket_t *s, struct netdev *dev, int ifindex, const u
 uint64_t packet_ring_mmap(socket_t *s, uint64_t off);     /* page of the ring, held for the map */
 int      packet_ring_readable(socket_t *s);
 void     packet_ring_free(socket_t *s);
-int       net_dev_ifindex(struct netdev *dev);   /* 1-based, in its namespace; 0 if gone */
 void      sock_put(socket_t *s);    /* refcount--; frees the socket at 0 (NULL-safe) */
 /* AF_UNIX connections (unix_peer above) */
 int       unix_link(socket_t *s, socket_t *fresh);   /* make them peers; -EISCONN when s has one */

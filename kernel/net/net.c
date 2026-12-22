@@ -19,6 +19,7 @@
 #include <kernel/kprintf.h>
 #include <kernel/proc.h>
 #include <kernel/sync.h>
+#include <kernel/capabilities.h>
 #include <kernel/user_namespace.h>
 #include <kernel/nsproxy.h>
 #include <kernel/cgroup.h>
@@ -137,6 +138,12 @@ net_namespace_t *current_net_ns(void)
     return (p && p->net_ns) ? p->net_ns : &init_net_ns;
 }
 
+int net_capable(net_namespace_t *ns, int cap)
+{
+    process_t *p = task_current();
+    return capable_task(p, cap) || ns_capable_task(p, ns ? ns->owner : NULL, cap);
+}
+
 net_namespace_t *net_ns_get(net_namespace_t *ns)
 {
     if (!ns) ns = &init_net_ns;
@@ -155,6 +162,7 @@ static void netdev_unregister(netdev_t *dev)
         if (devs[i] == dev) {
             for (int j = i; j < ndevs - 1; j++) devs[j] = devs[j + 1];
             ndevs--;
+            dev->ifindex = 0;
             break;
         }
     spin_unlock_irq(&devs_lock, f);
@@ -283,6 +291,12 @@ void net_register(netdev_t *dev)
         memset(&dev->ip6_ll, 0, sizeof(dev->ip6_ll));
         if (dev == &dev->net_ns->lo) memset(&dev->ip6, 0, sizeof(dev->ip6));
     }
+    /* a number of its own, which stays when others go: a place in the table
+     * would hand a device's number to the next one. lo is 1, as on Linux. */
+    net_namespace_t *ns = dev->net_ns;
+    if (dev == &ns->lo) dev->ifindex = 1;
+    else dev->ifindex = ns->last_ifindex < 1 ? 2 : ns->last_ifindex + 1;
+    if (dev->ifindex > ns->last_ifindex) ns->last_ifindex = dev->ifindex;
     devs[ndevs++] = dev;
     spin_unlock_irq(&devs_lock, df);
     route4_sync_dev(dev);   /* a driver's static address is routed at once */
@@ -305,12 +319,13 @@ netdev_t *net_dev_in(net_namespace_t *ns, int idx)
 
 netdev_t *net_dev(int idx) { return net_dev_in(current_net_ns(), idx); }
 
-int net_ifindex(const netdev_t *dev)
+int net_ifindex(const netdev_t *dev) { return dev->ifindex; }
+
+netdev_t *net_dev_by_index(net_namespace_t *ns, int ifindex)
 {
-    netdev_t *d;
-    for (int i = 0; (d = net_dev_in(dev->net_ns, i)); i++)
-        if (d == dev) return i + 1;
-    return 0;
+    for (int i = 0; ifindex > 0 && i < ndevs; i++)
+        if (devs[i]->net_ns == ns && devs[i]->ifindex == ifindex) return devs[i];
+    return NULL;
 }
 
 /* the device of namespace ns that has address ip: a router's own addresses on

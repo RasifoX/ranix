@@ -607,15 +607,6 @@ volatile uint32_t packet_socks;
  * many there are (the 17th tcpdump or ping socket got nothing before). */
 #define PK_MATCH_MAX 16
 
-int net_dev_ifindex(struct netdev *dev)
-{
-    for (int i = 0; ; i++) {
-        netdev_t *d = net_dev_in(dev->net_ns, i);
-        if (!d) return 0;
-        if (d == dev) return i + 1;
-    }
-}
-
 static void packet_queue(socket_t *s, netdev_t *dev, int ifindex, const uint8_t *frame, uint16_t len,
                          int outgoing)
 {
@@ -674,7 +665,7 @@ static void packet_deliver(struct netdev *dev, const uint8_t *frame, uint16_t le
             m[n++] = s;
         }
         spin_unlock_irq(&gsock_lock, f);
-        if (n && ifindex < 0) ifindex = net_dev_ifindex(dev);
+        if (n && ifindex < 0) ifindex = net_ifindex(dev);
         for (int i = 0; i < n; i++) {
             if (!m[i]->pk_ifindex || m[i]->pk_ifindex == ifindex)
                 packet_queue(m[i], dev, ifindex, frame, len, outgoing);

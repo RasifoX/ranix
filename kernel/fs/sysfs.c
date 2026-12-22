@@ -7,7 +7,7 @@
  * tooling looks for, built like procfs (dir inodes carry lookup/readdir iops,
  * file inodes carry a read fop). Currently exposes:
  *   /sys/kernel/{ostype,osrelease,hostname}
- *   /sys/class/net/<dev>/{address,mtu,operstate}   (one dir per registered netdev)
+ *   /sys/class/net/<dev>/{address,mtu,operstate,...}   (one dir per registered netdev)
  *   /sys/class/power_supply/<name>/...              (kernel/power_supply.c)
  * Directory entries are generated on demand from the live netdev list, so lo
  * and eth0 appear automatically.
@@ -63,7 +63,10 @@ enum { SF_OSTYPE = 1, SF_OSRELEASE, SF_HOSTNAME, SF_NET_ADDR, SF_NET_MTU, SF_NET
        SF_ZRAM_DISKSIZE, SF_ZRAM_MMSTAT, SF_ZRAM_ALGO, SF_PSTORE_LOG, SF_PSTORE_INFO, SF_EFI_PLATSIZE,
        SF_NET_UEVENT, SF_NET_IFINDEX, SF_PHY_INDEX, SF_PHY_NAME, SF_PHY_ADDR, SF_UEVENT_SEQNUM, SF_TTY_DEV, SF_TTY_UEVENT, SF_TTY_ACTIVE,
        SF_BLKQ0 /* + BLKQ_*: a disk's queue/ files */,
-       SF_LOOP0 = SF_BLKQ0 + 6 /* + LOOP_ATTR_*: the loop/ files */ };
+       SF_LOOP0 = SF_BLKQ0 + 6 /* + LOOP_ATTR_*: the loop/ files */,
+       SF_NET_ATTR0 = SF_LOOP0 + 6, SF_NET_ALEN = SF_NET_ATTR0, SF_NET_BCAST, SF_NET_CARRIER, SF_NET_ZERO, SF_NET_ZEROX,
+       SF_NET_DUPLEX, SF_NET_SPEED, SF_NET_FLAGS, SF_NET_TXQLEN, SF_NET_TYPE,
+       SF_NET_STAT0 /* + a netstat_files index: the statistics/ files */ };
 #define SF_LOOP_N 6   /* LOOP_ATTR_* count */
 #define SF_BLKQ_N 6   /* queue/ files, in blkq_names order */
 
@@ -88,7 +91,7 @@ static vfs_iops_t sysfs_root_iops, sysfs_kernel_iops, sysfs_class_iops,
                   sysfs_pci_iops, sysfs_pcidev_iops, sysfs_pcidev_entry_iops,
                   sysfs_mm_iops, sysfs_thp_iops, sysfs_hugepages_iops,
                   sysfs_hugepages2m_iops, sysfs_pstore_iops, sysfs_loopdir_iops, sysfs_queuedir_iops,
-                  sysfs_devroot_iops, sysfs_devblock_iops, sysfs_blkpath_iops, sysfs_vblock_iops, sysfs_netgrp_iops,
+                  sysfs_devroot_iops, sysfs_devblock_iops, sysfs_blkpath_iops, sysfs_vblock_iops, sysfs_netgrp_iops, sysfs_netstat_iops,
                   sysfs_classblock_iops, sysfs_firmware_iops, sysfs_efi_iops, sysfs_empty_iops,
                   sysfs_module_iops,
                   sysfs_ttyclass_iops, sysfs_ttydev_iops,
@@ -175,11 +178,55 @@ static int sysfs_phy_fill(int type, int idx, char *tmp)
 	return n;
 }
 
-/* /sys/class/net/<dev>/{address,mtu,operstate} */
+/* statistics/: Linux's 24 names; at: the counter in netdev_t, 0 for what no
+ * driver here counts */
+#define NSTAT(n) { #n, __builtin_offsetof(netdev_t, n) }
+static const struct { const char *name; size_t at; } netstat_files[] = {
+	NSTAT(rx_packets), NSTAT(tx_packets), NSTAT(rx_bytes), NSTAT(tx_bytes), { "rx_errors", 0 }, { "tx_errors", 0 },
+	NSTAT(rx_dropped), NSTAT(tx_dropped), { "multicast", 0 }, { "collisions", 0 }, { "rx_length_errors", 0 },
+	{ "rx_over_errors", 0 }, { "rx_crc_errors", 0 }, { "rx_frame_errors", 0 }, { "rx_fifo_errors", 0 },
+	{ "rx_missed_errors", 0 }, { "tx_aborted_errors", 0 }, { "tx_carrier_errors", 0 }, { "tx_fifo_errors", 0 },
+	{ "tx_heartbeat_errors", 0 }, { "tx_window_errors", 0 }, { "rx_compressed", 0 }, { "tx_compressed", 0 },
+	{ "rx_nohandler", 0 },
+};
+#undef NSTAT
+#define NETSTAT_NFILES (sizeof(netstat_files) / sizeof(netstat_files[0]))
+
+/* The plain attributes and the counters. As Linux: a device set down has no
+ * carrier to tell (EINVAL), nor has one whose driver knows no speed or duplex. */
+static int sysfs_net_attr(int type, const netdev_t *d, char *tmp)
+{
+	int n = 0, lo = netdev_is_loopback(d);
+	switch (type) {
+	case SF_NET_ALEN:    n = put_u64(tmp, sizeof(d->mac)); break;
+	case SF_NET_BCAST:   n = put_str(tmp, lo ? "00:00:00:00:00:00" : "ff:ff:ff:ff:ff:ff"); break;
+	case SF_NET_CARRIER:
+		if (d->admin_down) return -EINVAL;
+		n = put_u64(tmp, (uint64_t)netdev_usable(d));
+		break;
+	case SF_NET_ZERO:    n = put_str(tmp, "0"); break;
+	case SF_NET_ZEROX:   n = put_str(tmp, "0x0"); break;
+	case SF_NET_DUPLEX: case SF_NET_SPEED: return -EINVAL;
+	case SF_NET_FLAGS:   /* IFF_UP, IFF_LOOPBACK or IFF_BROADCAST | IFF_MULTICAST: what root set, without the running state */
+		n = put_str(tmp, lo ? d->admin_down ? "0x8" : "0x9" : d->admin_down ? "0x1002" : "0x1003");
+		break;
+	case SF_NET_TXQLEN:  n = put_str(tmp, "1000"); break;
+	case SF_NET_TYPE:    n = put_str(tmp, lo ? "772" : "1"); break;   /* ARPHRD_LOOPBACK, ARPHRD_ETHER */
+	default: {
+		size_t at = netstat_files[type - SF_NET_STAT0].at;
+		n = put_u64(tmp, at ? *(const volatile uint64_t *)((const char *)d + at) : 0);
+	}
+	}
+	tmp[n++] = '\n';
+	return n;
+}
+
+/* /sys/class/net/<dev>/{address,mtu,operstate,...} */
 static int sysfs_net_fill(int type, int dev, char *tmp)
 {
-	netdev_t *d = net_dev(dev);
+	netdev_t *d = net_dev_by_index(current_net_ns(), dev);
 	int n = 0;
+	if (type >= SF_NET_ATTR0) return d ? sysfs_net_attr(type, d, tmp) : -ENODEV;
 	switch (type) {
 	case SF_NET_ADDR: {
 		if (d) {
@@ -193,7 +240,9 @@ static int sysfs_net_fill(int type, int dev, char *tmp)
 		}
 		break;
 	}
-	case SF_NET_MTU:   n = put_str(tmp, "1500\n"); break;
+	case SF_NET_MTU:
+		if (d) { n = put_u64(tmp, netdev_mtu(d)); tmp[n++] = '\n'; }
+		break;
 	case SF_NET_IFINDEX:
 		if (d) { n = put_u64(tmp, (uint64_t)net_ifindex(d)); tmp[n++] = '\n'; }
 		break;
@@ -206,7 +255,7 @@ static int sysfs_net_fill(int type, int dev, char *tmp)
 		}
 		break;
 	case SF_NET_STATE: {
-		n = put_str(tmp, d && !netdev_usable(d) ? "down\n" : "up\n");
+		n = put_str(tmp, !d || !netdev_usable(d) ? "down\n" : netdev_is_loopback(d) ? "unknown\n" : "up\n");
 		break;
 	}
 	}
@@ -538,7 +587,9 @@ static ssize_t sysfs_file_read(vfs_file_t *f, void *buf, size_t len)
 
 	switch (pr->type) {
 	case SF_NET_ADDR: case SF_NET_MTU: case SF_NET_STATE: case SF_NET_IFINDEX: case SF_NET_UEVENT:
+	case SF_NET_ATTR0 ... SF_NET_STAT0 + NETSTAT_NFILES - 1:
 		n = sysfs_net_fill(pr->type, pr->dev, tmp);
+		if (n < 0) { buddy_free(phys, 0); return n; }
 		break;
 	case SF_PHY_INDEX: case SF_PHY_NAME: case SF_PHY_ADDR: n = sysfs_phy_fill(pr->type, pr->dev, tmp); break;
 	case SF_UEVENT_SEQNUM: n = put_u64(tmp, uevent_seqnum()); tmp[n++] = '\n'; break;
@@ -668,7 +719,7 @@ static ssize_t sysfs_uevent_write(sysfs_priv_t *pr, const void *buf, size_t len)
 		path[k] = '\0';
 		subsys = "tty";
 	} else {
-		netdev_t *d = net_dev(pr->dev);
+		netdev_t *d = net_dev_by_index(current_net_ns(), pr->dev);
 		if (!d) return -ENODEV;
 		n = sysfs_net_fill(SF_NET_UEVENT, pr->dev, env);
 		if (net_home(d, path, sizeof path) < 0) return -ENODEV;
@@ -1637,7 +1688,7 @@ static vfs_inode_t *sysfs_netgrp_lookup(vfs_inode_t *dir, const char *name)
 	for (int i = 0; pr; i++) {
 		netdev_t *d = net_dev(i);
 		if (!d) break;
-		if (d->sysfs_pci == pr->dev && strcmp(d->name, name) == 0) return sysfs_dir(&sysfs_netdev_iops, i);
+		if (d->sysfs_pci == pr->dev && strcmp(d->name, name) == 0) return sysfs_dir(&sysfs_netdev_iops, net_ifindex(d));
 	}
 	return NULL;
 }
@@ -1658,18 +1709,38 @@ static int net_on_pci(int pci1)
 	return 0;
 }
 
-/* ── a netdev's own directory: address, mtu, operstate, ifindex, uevent ── */
+static vfs_inode_t *sysfs_netstat_lookup(vfs_inode_t *dir, const char *name)
+{
+	sysfs_priv_t *pr = dir->priv;
+	for (unsigned i = 0; pr && i < NETSTAT_NFILES; i++)
+		if (strcmp(netstat_files[i].name, name) == 0) return sysfs_file(SF_NET_STAT0 + (int)i, pr->dev);
+	return NULL;
+}
+static int sysfs_netstat_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	(void)dir;
+	if (idx >= NETSTAT_NFILES) return -1;
+	out->ino = sys_ino_alloc(); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
+	put_str(out->name, netstat_files[idx].name); out->name[strlen(netstat_files[idx].name)] = '\0';
+	return 0;
+}
+
+/* ── a netdev's own directory ── */
 static const struct { const char *name; int type; } netdev_files[] = {
 	{ "address", SF_NET_ADDR }, { "mtu", SF_NET_MTU }, { "operstate", SF_NET_STATE },
 	{ "ifindex", SF_NET_IFINDEX }, { "uevent", SF_NET_UEVENT }, { "subsystem", 0 }, { "device", 0 },
-	{ "phy80211", 0 }, { "wireless", 0 },
+	{ "phy80211", 0 }, { "wireless", 0 }, { "statistics", 0 },
+	{ "addr_assign_type", SF_NET_ZERO }, { "addr_len", SF_NET_ALEN }, { "broadcast", SF_NET_BCAST },
+	{ "carrier", SF_NET_CARRIER }, { "dev_id", SF_NET_ZEROX }, { "dev_port", SF_NET_ZERO }, { "dormant", SF_NET_ZERO },
+	{ "duplex", SF_NET_DUPLEX }, { "speed", SF_NET_SPEED }, { "flags", SF_NET_FLAGS }, { "iflink", SF_NET_IFINDEX },
+	{ "link_mode", SF_NET_ZERO }, { "tx_queue_len", SF_NET_TXQLEN }, { "type", SF_NET_TYPE },
 };
 #define NETDEV_NFILES (sizeof(netdev_files) / sizeof(netdev_files[0]))
 static vfs_inode_t *sysfs_netdev_lookup(vfs_inode_t *dir, const char *name)
 {
 	sysfs_priv_t *pr = dir->priv;
 	int dev = pr ? pr->dev : 0;
-	netdev_t *d = net_dev(dev);
+	netdev_t *d = net_dev_by_index(current_net_ns(), dev);
 	char me[256], to[256];
 	if (!d || net_home(d, me, sizeof me) < 0) return NULL;
 	if (strcmp(name, "subsystem") == 0) return sysfs_link(me, "/class/net");
@@ -1686,6 +1757,7 @@ static vfs_inode_t *sysfs_netdev_lookup(vfs_inode_t *dir, const char *name)
 		ph[k] = '\0';
 		return sysfs_link(me, ph);
 	}
+	if (strcmp(name, "statistics") == 0) return sysfs_dir(&sysfs_netstat_iops, dev);
 	if (d->wif && strcmp(name, "wireless") == 0) return sysfs_dir(&sysfs_empty_iops, -1);
 	for (unsigned i = 0; i < NETDEV_NFILES; i++)
 		if (netdev_files[i].type && strcmp(netdev_files[i].name, name) == 0)
@@ -1695,7 +1767,7 @@ static vfs_inode_t *sysfs_netdev_lookup(vfs_inode_t *dir, const char *name)
 static int sysfs_netdev_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	sysfs_priv_t *pr = dir->priv;
-	netdev_t *d = net_dev(pr ? pr->dev : -1);
+	netdev_t *d = pr ? net_dev_by_index(current_net_ns(), pr->dev) : NULL;
 	for (;; idx++) {   /* device: on PCI only; phy80211, wireless: Wi-Fi only */
 		if (idx >= NETDEV_NFILES) return -1;
 		const char *nm = netdev_files[idx].name;
@@ -1706,7 +1778,7 @@ static int sysfs_netdev_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *ou
 	int t = netdev_files[idx].type;
 	out->ino = sys_ino_alloc(); out->next_off = idx + 1;
 	out->mode = !t ? S_IFLNK | 0777 : t == SF_NET_UEVENT ? S_IFREG | 0644 : S_IFREG | 0444;
-	if (strcmp(netdev_files[idx].name, "wireless") == 0) out->mode = S_IFDIR | 0555;
+	if (strcmp(netdev_files[idx].name, "wireless") == 0 || strcmp(netdev_files[idx].name, "statistics") == 0) out->mode = S_IFDIR | 0555;
 	put_str(out->name, netdev_files[idx].name);
 	out->name[strlen(netdev_files[idx].name)] = '\0';
 	return 0;
@@ -2265,6 +2337,7 @@ static vfs_iops_t sysfs_devroot_iops  = { .lookup = sysfs_devroot_lookup,  .read
 static vfs_iops_t sysfs_devblock_iops = { .lookup = sysfs_devblock_lookup, .readdir = sysfs_devblock_readdir };
 static vfs_iops_t sysfs_blkpath_iops  = { .lookup = sysfs_blkpath_lookup,  .readdir = sysfs_blkpath_readdir  };
 static vfs_iops_t sysfs_vblock_iops   = { .lookup = sysfs_vblock_lookup,   .readdir = sysfs_vblock_readdir   };
+static vfs_iops_t sysfs_netstat_iops  = { .lookup = sysfs_netstat_lookup,  .readdir = sysfs_netstat_readdir  };
 static vfs_iops_t sysfs_netgrp_iops   = { .lookup = sysfs_netgrp_lookup,   .readdir = sysfs_netgrp_readdir   };
 static vfs_iops_t sysfs_classblock_iops = { .lookup = sysfs_classblock_lookup, .readdir = sysfs_classblock_readdir };
 static vfs_iops_t sysfs_devices_iops  = { .lookup = sysfs_devices_lookup,  .readdir = sysfs_devices_readdir  };

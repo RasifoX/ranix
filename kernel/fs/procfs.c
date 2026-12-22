@@ -4887,28 +4887,20 @@ static vfs_inode_t *procfs_sysnetcoredir_inode(void)
 typedef struct { int which; int attr; int v6; } procfs_conf_priv_t;   /* which: ifindex, ALL or DEFAULT */
 typedef struct { int which; int v6; } procfs_confdir_priv_t;
 
-static netdev_t *conf_dev(net_namespace_t *ns, int ifindex)
-{
-	for (int i = 0; ; i++) {
-		netdev_t *d = net_dev_in(ns, i);
-		if (!d) return NULL;
-		if (net_ifindex(d) == ifindex) return d;
-	}
-}
 static int *conf_value(int which, int attr)
 {
 	net_namespace_t *ns = current_net_ns();
 	if (attr == CONF_FWD) return which == CONF_ALL ? &ns->ip_forward : NULL;
 	if (which == CONF_ALL) return &ns->conf_all_tag;
 	if (which == CONF_DEFAULT) return &ns->conf_default_tag;
-	netdev_t *d = conf_dev(ns, which);
+	netdev_t *d = net_dev_by_index(ns, which);
 	return d ? &d->conf_tag : NULL;
 }
 static ip6_cnf_t *conf6_set(net_namespace_t *ns, int which)
 {
 	if (which == CONF_ALL) return &ns->ip6_cnf_all;
 	if (which == CONF_DEFAULT) return &ns->ip6_cnf_default;
-	netdev_t *d = conf_dev(ns, which);
+	netdev_t *d = net_dev_by_index(ns, which);
 	return d ? &d->ip6_cnf : NULL;
 }
 static int *conf6_field(ip6_cnf_t *c, int attr)
@@ -4958,7 +4950,7 @@ static int procfs_conf6_write(int which, int attr, long x)
 	case CONF6_TEMPADDR: if (x > 0) return -EOPNOTSUPP; break;
 	case CONF6_DISABLE:
 		if (which >= 0) {
-			netdev_t *d = conf_dev(ns, which);
+			netdev_t *d = net_dev_by_index(ns, which);
 			if (!d) return -ENODEV;
 			ipv6_dev_set_disabled(d, (int)x);
 			return 0;

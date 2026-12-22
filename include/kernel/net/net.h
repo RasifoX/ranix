@@ -122,8 +122,11 @@ typedef struct {
 } ip6_cnf_t;
 #define IP6_CNF_INIT { .accept_ra = 1, .disable_ipv6 = 0, .hop_limit = 64, .use_tempaddr = 0 }
 
+#define IFNAMSIZ 16      /* an interface name with its NUL, as Linux */
+
 typedef struct netdev {
-    char        name[8];
+    char        name[IFNAMSIZ];
+    int         ifindex;    /* its number in its namespace, 1 for lo; never given again */
     uint8_t     mac[6];
     uint32_t    ip;     /* host byte order, e.g. 10<<24|0<<16|2<<8|15 */
     uint32_t    gw;
@@ -204,6 +207,7 @@ typedef struct { char path[108]; int pathlen; struct socket *sock; uint32_t sdev
 typedef struct net_namespace {
     int           refcount;
     unsigned long inum;
+    int           last_ifindex;       /* the highest number given out */
     netdev_t      lo;                 /* this namespace's private loopback */
     unix_bind_t  *unix_reg;           /* unix_reg_cap entries, under syscall_net.c's unix_reg_lock */
     int           unix_reg_cap;
@@ -221,6 +225,9 @@ typedef struct net_namespace {
 extern net_namespace_t init_net_ns;
 extern unix_bind_t init_unix_reg[UNIX_REG_FIRST];
 net_namespace_t *current_net_ns(void);
+/* The caller holds cap over network namespace ns (Linux ns_capable(net->user_ns)):
+ * the machine's, or for one made inside a user namespace, its own set there. */
+int net_capable(net_namespace_t *ns, int cap);
 net_namespace_t *net_ns_get(net_namespace_t *ns);
 void             net_ns_put(net_namespace_t *ns);
 net_namespace_t *net_ns_create(void);   /* new ns with its own loopback */
@@ -234,7 +241,8 @@ netdev_t *net_dev(int idx);          /* idx-th device in the current namespace *
 netdev_t *net_dev_in(net_namespace_t *ns, int idx);
 netdev_t *net_dev_by_ip(uint32_t ip);
 netdev_t *net_dev_by_ip_in(net_namespace_t *ns, uint32_t ip);
-int       net_ifindex(const netdev_t *dev);   /* 1-based, within its namespace */
+int       net_ifindex(const netdev_t *dev);   /* 0: not registered */
+netdev_t *net_dev_by_index(net_namespace_t *ns, int ifindex);
 int       net_set_admin_up(netdev_t *dev, int up);   /* root's link up/down */
 netdev_t *net_default_dev(void);     /* real NIC if present, else loopback */
 /* Egress device for a destination; oif != NULL (SO_BINDTODEVICE) restricts the

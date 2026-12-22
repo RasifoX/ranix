@@ -4,8 +4,8 @@
  */
 /* ── AF_NETLINK / NETLINK_ROUTE ──────────────────────────────────────────────
  * An rtnetlink view of one namespace's netdevs: enough for `ip a`, `ip r`,
- * `ip link` and getifaddrs(). Root (CAP_NET_ADMIN) may also change two things:
- * IPv4 routes (`ip route add|del|replace|change`) and a link's up/down state
+ * `ip link` and getifaddrs(). CAP_NET_ADMIN over the socket's network namespace
+ * may also change two things: IPv4 routes (`ip route add|del|replace|change`) and a link's up/down state
  * (`ip link set X up|down`); every other change is refused as unsupported.
  * A request is answered in full during the send, so "dump state" is just
  * datagrams on the socket's receive queue. Of rtnetlink's notifications only
@@ -126,7 +126,6 @@ typedef struct {
 #define PROTO_UNSPEC     0
 #define RTNH_F_LINKDOWN_ 0x10
 
-#define NL_MTU      1500        /* what SIOCGIFMTU reports for every device */
 #define NL_MSG_MAX  128         /* longest single message built below */
 #define NL_RCV_MAX  (256 * 1024)/* reply backlog: past this a request gets ENOBUFS */
 
@@ -318,9 +317,9 @@ static void nl_link(nl_out_t *o, netdev_t *d, int ifindex, uint16_t flags)
     nl_begin(o, RTM_NEWLINK, flags);
     nl_put(o, &m, sizeof(m));
     nl_attr(o, IFLA_IFNAME, d->name, (uint16_t)(strlen(d->name) + 1));
-    nl_attr_u32(o, IFLA_MTU, NL_MTU);
+    nl_attr_u32(o, IFLA_MTU, netdev_mtu(d));
     nl_attr(o, IFLA_QDISC, "noqueue", 8);
-    uint8_t op = up ? OPER_UP : OPER_DOWN, mode = 0;
+    uint8_t op = !up ? OPER_DOWN : lo ? 0 /* unknown, as Linux: it has no carrier */ : OPER_UP, mode = 0;
     nl_attr(o, IFLA_OPERSTATE, &op, 1);
     nl_attr(o, IFLA_LINKMODE, &mode, 1);
     nl_attr(o, IFLA_ADDRESS, d->mac, 6);
@@ -544,10 +543,10 @@ static int nl_get_link(nl_out_t *o, const uint8_t *body, size_t blen)
     const char *name = nl_find(body + sizeof(req), blen - sizeof(req), IFLA_IFNAME, &nlen);
     netdev_t *d;
     for (int i = 0; (d = net_dev_in(ns, i)); i++) {
-        if (req.index ? req.index == i + 1
+        if (req.index ? req.index == net_ifindex(d)
                       : (name && nlen && strlen(d->name) + 1 == nlen &&
                          memcmp(d->name, name, nlen) == 0)) {
-            nl_link(o, d, i + 1, 0);
+            nl_link(o, d, net_ifindex(d), 0);
             return 0;
         }
     }
@@ -861,7 +860,7 @@ static int nl_set_link(nl_out_t *o, const nl_hdr_t *h, const uint8_t *body, size
     const char *name = nl_find(at, alen, IFLA_IFNAME, &nlen);
     netdev_t *d = NULL;
     if (req.index > 0) {
-        d = net_dev_in(ns, req.index - 1);
+        d = net_dev_by_index(ns, req.index);
     } else if (name && nlen) {
         netdev_t *e;
         for (int i = 0; (e = net_dev_in(ns, i)); i++)
@@ -917,9 +916,9 @@ static void nl_dump(nl_out_t *o, uint16_t type, int family)
     if (type == RTM_GETROUTE && family == AF_INET) { nl_done(o); return; }
     for (int i = 0; (d = net_dev_in(o->s->net_ns, i)) && !o->err; i++) {
         if (type == RTM_GETLINK) {
-            nl_link(o, d, i + 1, NLF_MULTI);
+            nl_link(o, d, net_ifindex(d), NLF_MULTI);
         } else if (type == RTM_GETADDR) {
-            nl_dump_addrs(o, d, i + 1, family);
+            nl_dump_addrs(o, d, net_ifindex(d), family);
         }
     }
     if (type == RTM_GETROUTE && family != AF_INET && !o->err) nl_dump_routes6(o);
@@ -952,7 +951,7 @@ static void nl_handle(nl_out_t *o, const nl_hdr_t *h, const uint8_t *body, size_
 
     if ((h->flags & NLF_REQUEST) && h->type >= NLT_RT_FIRST) {
         if (((h->type - NLT_RT_FIRST) & 3) != RTM_KIND_GET) {
-            if (!capable_task(task_current(), CAP_NET_ADMIN)) err = -EPERM;
+            if (!net_capable(o->s->net_ns, CAP_NET_ADMIN)) err = -EPERM;   /* a rootless container's own too */
             else if (h->type == RTM_NEWROUTE) err = nl_new_route(o, h, body, blen);
             else if (h->type == RTM_DELROUTE) err = nl_del_route(o, body, blen);
             else if (h->type == RTM_NEWADDR || h->type == RTM_DELADDR)
@@ -1206,7 +1205,7 @@ long netlink_uevent_send(socket_t *s, const void *buf, uint32_t len,
 {
     int r = netlink_bind(s, 0, s->nl_groups);
     if (r) return r;
-    if (dst_groups && !capable_task(task_current(), CAP_NET_ADMIN)) return -EPERM;
+    if (dst_groups && !net_capable(s->net_ns, CAP_NET_ADMIN)) return -EPERM;
     process_t *p = task_current();
     int32_t pid = p ? (int32_t)p->tgid : 0;
     uint32_t uid = p ? p->uid : 0, gid = p ? p->gid : 0;
