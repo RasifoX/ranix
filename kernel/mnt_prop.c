@@ -59,12 +59,26 @@ static uint32_t group_next;
 
 static uint32_t group_new(void) { return ++group_next; }
 
+/* Is d in the tree of directories below top? Inside one filesystem: its root
+ * has no parent (see mount_below for the mounts below a mount). */
 static int dentry_below(const vfs_dentry_t *d, const vfs_dentry_t *top)
 {
 	for (int i = 0; d && i < PROP_DEPTH; i++) {
 		if (d == top) return 1;
 		if (d->parent == d) return 0;
 		d = d->parent;
+	}
+	return 0;
+}
+
+/* Is the mount o somewhere below the directory top: on it, or on a mount that
+ * is? Up from o's mountpoint; at its filesystem's root the way on is that
+ * mount's own mountpoint in ns, as the table has it now. */
+static int mount_below(mnt_namespace_t *ns, const vfs_mount_t *o, const vfs_dentry_t *top)
+{
+	for (int hop = 0; o && o->mountpoint && hop < PROP_DEPTH; hop++) {
+		if (dentry_below(o->mountpoint, top)) return 1;
+		o = mnt_prop_holder(ns, o->mountpoint, o->under_id, o);
 	}
 	return 0;
 }
@@ -158,7 +172,7 @@ void mnt_prop_change_tree(mnt_namespace_t *ns, vfs_mount_t *m, unsigned long typ
 	mnt_prop_change(m, type);
 	if (!rec) return;
 	for (vfs_mount_t *o = ns->mounts; o; o = o->next)
-		if (o != m && o->mountpoint && dentry_below(o->mountpoint, m->root)) mnt_prop_change(o, type);
+		if (o != m && mount_below(ns, o, m->root)) mnt_prop_change(o, type);
 }
 
 void mnt_prop_bind_from(vfs_mount_t *b, const vfs_mount_t *src)
@@ -229,14 +243,14 @@ static void tree_gather(prop_ctx_t *x, mnt_namespace_t *ns, vfs_mount_t *c)
 	vfs_mount_t *below[PROP_TREE], *out[8];
 	int n = 0, nout = 0;
 	for (vfs_mount_t *m = ns->mounts; m && n < PROP_TREE - 1; m = m->next)
-		if (m != c && m->mountpoint && dentry_below(m->mountpoint, c->root)) below[n++] = m;
+		if (m != c && mount_below(ns, m, c->root)) below[n++] = m;
 	x->ntree = 1;
 	x->tree[0] = c;
 	for (int i = n - 1; i >= 0; i--) {   /* the table is newest first */
 		vfs_mount_t *m = below[i];
 		int seen = !m->under_id || m->under_id == c->under_id, skip = 0;
 		for (int j = 0; j < x->ntree && !seen; j++) seen = mnt_prop_view(x->tree[j]) == m->under_id;
-		for (int j = 0; j < nout && !skip; j++) skip = dentry_below(m->mountpoint, out[j]->root);
+		for (int j = 0; j < nout && !skip; j++) skip = mount_below(ns, m, out[j]->root);
 		if (!seen || skip) continue;
 		if (m->unbindable) { if (nout < 8) out[nout++] = m; continue; }
 		x->tree[x->ntree++] = m;

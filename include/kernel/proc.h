@@ -445,6 +445,8 @@ typedef struct process {
 	int             walking;       /* this syscall has walked a path; see the deferred frees in vfs.c */
 	char           *walk_anchor[2]; /* this syscall's dirfd paths; see walk_anchored in vfs.c */
 	struct vfs_dentry *walk_top;   /* this syscall's held directory above the root; see vfs_walk_from */
+	const void     *walk_end;      /* the dentry its last walk ended at (compared, never followed), */
+	uint32_t        walk_mnt;      /* and the mnt_id of the mount it came there through (walked_mnt in vfs.c) */
 	uint8_t         walk_kinds;    /* this syscall's path starts: 1 the root, 2 walk_top */
 	uint32_t        walk_gen;
 

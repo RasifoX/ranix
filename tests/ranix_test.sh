@@ -763,6 +763,8 @@ check "c-ipforward" "OK"               "$(timeout 20 /bin/test_ipforward 2>&1 | 
 check "c-martian" "OK"                 "$(timeout 20 /bin/test_martian 2>&1 | last)"
 check "c-capambient"   "OK"            "$(timeout 20 /bin/test_capambient 2>&1 | last)"
 check "c-mountprop"    "OK"            "$(timeout 20 /bin/test_mountprop 2>&1 | last)"
+check "c-mntrootparent" "OK"         "$(timeout 30 /bin/test_mntrootparent 2>&1 | last)"
+check "c-mountwhich" "OK"         "$(timeout 30 /bin/test_mountwhich 2>&1 | last)"
 check "c-mntpeers"     "OK"            "$(timeout 30 /bin/test_mntpeers 2>&1 | last)"
 check "c-inotifylimits" "OK"           "$(timeout 30 /bin/test_inotifylimits 2>&1 | last)"
 check "c-rusagethreads" "OK"           "$(timeout 20 /bin/test_rusage_threads 2>&1 | last)"
