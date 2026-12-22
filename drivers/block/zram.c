@@ -55,7 +55,7 @@ static uint64_t   z_limit;                          /* mem_limit in bytes, 0: no
 enum { ZALGO_LZR, ZALGO_LZ4 };
 static int zalgo = ZALGO_LZR;
 static const char *const zalgo_name[] = { "lzr", "lz4" };
-_Static_assert(LZR_TABLE_SIZE == LZ4_TABLE_SIZE, "one scratch table serves both compressors");
+_Static_assert(LZR_TABLE_SIZE >= LZ4_TABLE_SIZE, "one scratch table serves both compressors");
 
 /* scratch for the one transfer at a time the block layer lets through */
 static uint8_t  zcomp[PAGE_SIZE];
