@@ -35,11 +35,11 @@
 #define P32(b, o) (*(uint32_t *)((b) + (o)))
 #define P64(b, o) (*(uint64_t *)((b) + (o)))
 
-void arch_sig_setup_frame(arch_context_t *tf, process_t *p, int sig, void (*handler)(int),
+int arch_sig_setup_frame(arch_context_t *tf, process_t *p, int sig, void (*handler)(int),
                           const sigaction_t *sa, const sigqueue_t *si, uint64_t old_mask)
 {
 	uint32_t usp = (uint32_t)(sig_frame_sp(p, sa->sa_flags, tf->regs[29]) - F_SIZE) & ~7u;
-	if (!access_ok((void *)(uintptr_t)usp, F_SIZE)) sig_kill_badframe(p);
+	if (!access_ok((void *)(uintptr_t)usp, F_SIZE)) return -1;
 	uint8_t kf[F_SIZE] __attribute__((aligned(8)));
 	memset(kf, 0, sizeof kf);
 	P32(kf, F_CODE)     = 0x24020000u | SYS_ARCH_RT_SIGRETURN;   /* li v0, rt_sigreturn */
@@ -55,7 +55,7 @@ void arch_sig_setup_frame(arch_context_t *tf, process_t *p, int sig, void (*hand
 	P32(kf, F_UC + UC_MASK + 4) = (uint32_t)(old_mask >> 32);   /* then 33-64 */
 	if (copy_to_user((void *)(uintptr_t)usp, kf, sizeof kf) != 0 &&
 	    !(swap_user_retry(usp, sizeof kf) && copy_to_user((void *)(uintptr_t)usp, kf, sizeof kf) == 0))
-		sig_kill_badframe(p);
+		return -1;
 	arch_sync_icache(usp + F_CODE, 8);   /* the return code was just written */
 	tf->regs[29] = usp;
 	tf->regs[4]  = (uint32_t)sig;
@@ -64,6 +64,7 @@ void arch_sig_setup_frame(arch_context_t *tf, process_t *p, int sig, void (*hand
 	tf->regs[31] = usp + F_CODE;
 	tf->regs[25] = (uint32_t)(uintptr_t)handler;   /* t9: o32 calls through it */
 	tf->epc      = (uint32_t)(uintptr_t)handler;
+	return 0;
 }
 
 void arch_rt_sigreturn(arch_context_t *ctx, process_t *p)

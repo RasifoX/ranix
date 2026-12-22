@@ -37,7 +37,7 @@ static void sig_fill_ucontext(arch_context_t *tf, process_t *p, int sig, uint8_t
 }
 
 /* Build the handler frame on the user stack and point tf at the handler. */
-void arch_sig_setup_frame(arch_context_t *tf, process_t *p, int sig, void (*handler)(int),
+int arch_sig_setup_frame(arch_context_t *tf, process_t *p, int sig, void (*handler)(int),
                             const sigaction_t *sa, const sigqueue_t *si, uint64_t old_mask)
 {
 	int siginfo_wanted = (sa->sa_flags & 4) != 0;   /* SA_SIGINFO */
@@ -78,9 +78,9 @@ void arch_sig_setup_frame(arch_context_t *tf, process_t *p, int sig, void (*hand
 	 * 8-mod-16 entry; usp+168 is 16-aligned. */
 	uint64_t usp = ((sig_frame_sp(p, sa->sa_flags, tf->rsp - 128) & ~15UL) - 1496);
 	/* Bad/overflowed user sp: writing the frame would fault in the kernel and
-	 * panic. Force-kill with SIGSEGV instead. */
+	 * panic. The caller forces a SIGSEGV instead. */
 	if (!access_ok((void *)usp, 1496)) {   /* a lazy page is fine: copy_to_user below faults it in */
-		sig_kill_badframe(p);
+		return -1;
 	}
 	/* Staged in the kernel: a frame on a read-only stack passes the mapped check
 	 * above and would fault on a raw store. */
@@ -118,7 +118,7 @@ void arch_sig_setup_frame(arch_context_t *tf, process_t *p, int sig, void (*hand
 	usp = uframe;
 	if (copy_to_user((void *)usp, kframe, sizeof(kframe)) != 0 &&
 	    !(swap_user_retry(usp, sizeof(kframe)) && copy_to_user((void *)usp, kframe, sizeof(kframe)) == 0)) {
-		sig_kill_badframe(p);
+		return -1;
 	}
 	tf->rsp                  = usp;
 	tf->rdi                  = (uint64_t)sig;
@@ -128,6 +128,7 @@ void arch_sig_setup_frame(arch_context_t *tf, process_t *p, int sig, void (*hand
 	}
 	tf->rip                  = (uint64_t)handler;
 	tf->rflags              &= ~(0x400UL | 0x100UL);   /* the handler starts with DF and TF clear (SysV ABI, Linux) */
+	return 0;
 }
 
 void arch_rt_sigreturn(arch_context_t *ctx, process_t *p)

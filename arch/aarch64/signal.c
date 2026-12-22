@@ -13,7 +13,7 @@
 #define SA_SIGINFO 4
 
 /* Build the handler frame on the user stack and point tf at the handler. */
-void arch_sig_setup_frame(arch_context_t *tf, process_t *p, int sig, void (*handler)(int),
+int arch_sig_setup_frame(arch_context_t *tf, process_t *p, int sig, void (*handler)(int),
                             const sigaction_t *sa, const sigqueue_t *si, uint64_t old_mask)
 {
 	int siginfo_wanted = (sa->sa_flags & 4) != 0;   /* SA_SIGINFO */
@@ -36,9 +36,9 @@ void arch_sig_setup_frame(arch_context_t *tf, process_t *p, int sig, void (*hand
 	 */
 	uint64_t usp = (sig_frame_sp(p, sa->sa_flags, tf->sp) - 864) & ~15UL;
 	/* If the user stack can't hold the frame (bad/overflowed sp), writing it
-	 * would fault in EL1 and panic. Linux force_sigsegv's the task instead. */
+	 * would fault in EL1 and panic. The caller forces a SIGSEGV instead. */
 	if (!access_ok((void *)usp, 864)) {   /* a lazy page is fine: copy_to_user below faults it in */
-		sig_kill_badframe(p);
+		return -1;
 	}
 	/* Staged in the kernel: a frame on a read-only stack passes the mapped check
 	 * above and would fault on a raw store. */
@@ -62,7 +62,7 @@ void arch_sig_setup_frame(arch_context_t *tf, process_t *p, int sig, void (*hand
 	usp = uframe;
 	if (copy_to_user((void *)usp, kframe, sizeof(kframe)) != 0 &&
 	    !(swap_user_retry(usp, sizeof(kframe)) && copy_to_user((void *)usp, kframe, sizeof(kframe)) == 0)) {
-		sig_kill_badframe(p);
+		return -1;
 	}
 	tf->sp                   = usp;
 	tf->regs[30]             = sa->sa_restorer ? (uint64_t)sa->sa_restorer
@@ -73,6 +73,7 @@ void arch_sig_setup_frame(arch_context_t *tf, process_t *p, int sig, void (*hand
 		tf->regs[2] = 0;           /* ucontext * (unused by RT sigqueue clients) */
 	}
 	tf->elr                  = (uint64_t)handler;
+	return 0;
 }
 
 void arch_rt_sigreturn(arch_context_t *ctx, process_t *p)

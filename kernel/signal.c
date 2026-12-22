@@ -1058,15 +1058,6 @@ void signal_dispatch(arch_context_t *tf)
 	}
 }
 
-/* The frame could not be written to the user stack: the task dies of SIGSEGV
- * (Linux force_sigsegv), it does not fault in the kernel. */
-void sig_kill_badframe(process_t *p)
-{
-	p->exit_code = SIGSEGV; p->killed_by_sig = 1;
-	arch_get_cpu_ctx()->wd_where = "sig:badframe";
-	task_exit();
-}
-
 /* siginfo_t as the ABI lays it out (asm/signal.h may move these): signo at 0,
  * errno and code after it, the union past them. Generic and 64-bit: errno 4,
  * code 8, union 16 (a long aligns it). mips o32: code 4, errno 8, union 12;
@@ -1269,7 +1260,8 @@ static void signal_dispatch_one(arch_context_t *tf)
 
 	/* Deliver to user handler: redirect the trap frame */
 	/* Block this signal during handler execution; save old mask for restore */
-	uint64_t old_mask = p->sig_mask_saved ? p->sig_saved_mask : p->sig_mask;
+	uint64_t mask = p->sig_mask, old_mask = p->sig_mask_saved ? p->sig_saved_mask : mask;
+	int saved = p->sig_mask_saved;
 	p->sig_mask_saved = 0;
 	if (!(sa->sa_flags & SA_NODEFER)) p->sig_mask |= SIG_BIT(sig);
 	p->sig_mask |= sa->sa_mask;
@@ -1278,6 +1270,16 @@ static void signal_dispatch_one(arch_context_t *tf)
 	 * again for ever, and no SIGTERM ends the process */
 	if (sa->sa_flags & SA_RESETHAND) sa->sa_handler = NULL;
 
-	arch_sig_setup_frame(tf, p, sig, handler, sa, &si, old_mask);
+	if (arch_sig_setup_frame(tf, p, sig, handler, sa, &si, old_mask)) {
+		/* No room for the frame (a bad or read-only stack): the handler does not
+		 * run and its mask is not taken, the task gets a SIGSEGV (Linux's
+		 * force_sigsegv). Its handler may run, on a stack of its own or once the
+		 * first one can be written again (LTP signal06); one that has no frame
+		 * either is back to default, which ends the task. */
+		p->sig_mask = mask;
+		p->sig_mask_saved = saved;
+		task_force_sig(SIGSEGV, sig == SIGSEGV);
+		rseq_bad = 1;
+	}
 	if (rseq_bad) signal_dispatch_one(tf);
 }
