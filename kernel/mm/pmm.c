@@ -7,7 +7,8 @@
 #include <kernel/sync.h>
 #include <kernel/kprintf.h>
 
-uint64_t pmm_init(uint64_t base, uint64_t limit) { return buddy_init(base, limit); }
+uint64_t pmm_map_size(uint64_t limit) { return buddy_map_size(limit); }
+void     pmm_init(uint64_t map, uint64_t limit) { buddy_init(map, limit); }
 void     pmm_free_region(uint64_t addr, uint64_t size) { buddy_add_region(addr, size); }
 void    *pmm_alloc(void)   { return buddy_alloc(0); }
 

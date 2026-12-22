@@ -15,6 +15,7 @@
 #include <kernel/mm/heap.h>
 #include <kernel/mm/mmu.h>
 #include <kernel/mm/pmm.h>
+#include <kernel/mm/bootmap.h>
 #include <kernel/mm/buddy.h>
 #include <kernel/mm/vm.h>
 #include <kernel/mm/hugetlb.h>
@@ -106,33 +107,11 @@ static void _pmm_max(uint64_t b, uint64_t s, void *ud)
 	c->n++;
 }
 
-/* First free physical page after the kernel image, the initrd, the boot
- * framebuffer and the board's reserved region. */
-static uint64_t pmm_first_free(uint64_t fb_phys, uint64_t fb_size)
-{
-	uint64_t start = ((uint64_t)&__kernel_phys_end + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
-
-	if (boot_initrd_start && boot_initrd_start < start + 0x200000) {
-		uint64_t rd_end = (boot_initrd_start + boot_initrd_size + PAGE_SIZE - 1) & PAGE_MASK;
-		if (rd_end > start) start = rd_end;
-	}
-	if (fb_phys && fb_phys < start + 0x200000) {
-		uint64_t fb_end = (fb_phys + fb_size + PAGE_SIZE - 1) & PAGE_MASK;
-		if (fb_end > start) start = fb_end;
-	}
-	/* Board-specific reserved region (e.g. multiboot2 info on x86_64) must be
-	 * skipped before buddy_init writes metadata into that memory. */
-	uint64_t rsv_phys; uint32_t rsv_sz;
-	board_get_reserved(&rsv_phys, &rsv_sz);
-	if (rsv_phys && rsv_sz) {
-		uint64_t rsv_end = (rsv_phys + rsv_sz + PAGE_SIZE - 1) & PAGE_MASK;
-		if (rsv_end > start) start = rsv_end;
-	}
-	return start;
-}
-
-/* Fill exc[] with the ranges the allocator must never hand out: framebuffer,
- * initrd, device tree, board reserved region. Returns how many. */
+/* What the boot loader left in RAM, into exc[]: the framebuffer, the initramfs,
+ * the device tree, the board's own block (on a PC the multiboot2 information:
+ * command line, memory map, RSDP). ACPI's and EFI's tables are not in the RAM
+ * the board reports. This one list says both where the page map may not lie and
+ * which pages the allocator never hands out. Returns how many. */
 static int pmm_boot_exclusions(uint64_t exc[8][2], uint64_t fb_phys, uint64_t fb_size,
                                uint64_t max_limit)
 {
@@ -181,8 +160,7 @@ static int hugepages_1g_wanted(void)
  * The window is excluded from the buddy add so those blocks are never
  * handed out, so nothing is carved unless ranix.hugepages1g=N asks: a pool
  * nobody uses took 4 GB of an 8 GB laptop. Without it 1G mmap returns ENOMEM. */
-static int pmm_carve_1g_pool(uint64_t exc[8][2], int n_exc, uint64_t free_start,
-                             uint64_t *pool_lo_out, int *hp_blocks_out)
+static int pmm_carve_1g_pool(uint64_t exc[8][2], int n_exc, uint64_t free_start)
 {
 	int hp_want = hugepages_1g_wanted();
 	struct _big_ctx bc = { 0, 0 };
@@ -203,21 +181,19 @@ static int pmm_carve_1g_pool(uint64_t exc[8][2], int n_exc, uint64_t free_start,
 			n_exc++;
 		}
 	}
-	*pool_lo_out = pool_lo;
-	*hp_blocks_out = hp_blocks;
 	return n_exc;
 }
 
 /* Persistent log: keep its fixed RAM region away from the allocator. It must
  * survive this boot's use of memory or the next boot reads garbage. */
-static int pmm_keep_pstore(uint64_t exc[8][2], int n_exc, uint64_t free_start,
-                           uint64_t pool_lo, int hp_blocks)
+static int pmm_keep_pstore(uint64_t exc[8][2], int n_exc, uint64_t free_start)
 {
 	uint64_t ps_base, ps_size;
 	if (pstore_region(free_start, &ps_base, &ps_size) == 0) {
-		uint64_t pool_end = pool_lo + (uint64_t)hp_blocks * HUGE_1G_SIZE;
-		if (n_exc >= 8 || (hp_blocks > 0 && ps_base < pool_end &&
-		                   ps_base + ps_size > pool_lo)) {
+		int hit = n_exc >= 8;
+		for (int i = 0; i < n_exc; i++)
+			hit |= ps_base < exc[i][1] && ps_base + ps_size > exc[i][0];
+		if (hit) {
 			kprintf(KERN_WARN "pstore: region lost to a reservation, no persistent log\n");
 			pstore_cancel();
 		} else {
@@ -257,33 +233,54 @@ static void pmm_check_top(uint64_t max_limit)
 		        (void *)top, (void *)resolved);
 }
 
+/* The page map's place: 16 bytes for every page of memory (32 MB for 8 GB),
+ * written before the allocator exists. The boot loader leaves the initramfs,
+ * the device tree and its own block wherever the firmware's memory map had
+ * room, often some MB behind the kernel, so the map takes the first place in RAM
+ * that has none of them under it. */
+struct _map_ctx { uint64_t lo, size, at; uint64_t (*exc)[2]; int n_exc; };
+static void _pmm_map_fit(uint64_t b, uint64_t s, void *ud)
+{
+	struct _map_ctx *c = ud;
+	uint64_t at = boot_fit(b, s, c->lo, c->size, c->exc, c->n_exc);
+	if (at < c->at) c->at = at;
+}
+
 static void setup_physical_memory(uint64_t fb_phys, uint64_t fb_size,
                                   board_config_t *cfg)
 {
-	uint64_t start = pmm_first_free(fb_phys, fb_size);
+	uint64_t start = ((uint64_t)&__kernel_phys_end + PAGE_SIZE - 1) & PAGE_MASK;
 
 	struct _max_ctx mc = { cfg->mem_base + cfg->mem_size, 1 };
 	board_foreach_mem_region(_pmm_max, &mc);
 	uint64_t max_limit = mc.max;
 
-	uint64_t meta_size = pmm_init(start, max_limit);
-	uint64_t free_start = start + meta_size;
-
 	uint64_t exc[8][2] = {0};
 	int n_exc = pmm_boot_exclusions(exc, fb_phys, fb_size, max_limit);
-
-	uint64_t pool_lo;
-	int hp_blocks;
-	n_exc = pmm_carve_1g_pool(exc, n_exc, free_start, &pool_lo, &hp_blocks);
-	n_exc = pmm_keep_pstore(exc, n_exc, free_start, pool_lo, hp_blocks);
 	pmm_sort_exclusions(exc, n_exc);
 
-	/* Map high RAM (1GB huge pages, no buddy dep) before freeing it */
+	/* Map high RAM (1GB huge pages, no buddy dep) before the page map or the
+	 * buddy touches it */
 	arch_map_high_memory(max_limit);
+
+	struct _map_ctx map = { start, pmm_map_size(max_limit), BOOT_NOFIT, exc, n_exc };
+	board_foreach_mem_region(_pmm_map_fit, &map);
+	if (map.at == BOOT_NOFIT)
+		kpanic("No free stretch of memory holds the page map.");
+	kprintf(KERN_DEBUG "mm: page map 0x%llx-0x%llx\n",
+	        (unsigned long long)map.at, (unsigned long long)(map.at + map.size));
+	pmm_init(map.at, max_limit);
+	exc[n_exc][0] = map.at;
+	exc[n_exc][1] = map.at + map.size;
+	n_exc++;
+
+	n_exc = pmm_carve_1g_pool(exc, n_exc, map.at + map.size);
+	n_exc = pmm_keep_pstore(exc, n_exc, start);
+	pmm_sort_exclusions(exc, n_exc);
 
 	pmm_check_top(max_limit);
 
-	struct _pmm_ctx ac = { free_start, 0, (uint64_t)-1, {{{0}}}, n_exc, 0 };
+	struct _pmm_ctx ac = { start, 0, (uint64_t)-1, {{{0}}}, n_exc, 0 };
 	for (int i = 0; i < n_exc; i++) {
 		ac.exc[i][0] = exc[i][0];
 		ac.exc[i][1] = exc[i][1];

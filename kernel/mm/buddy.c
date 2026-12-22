@@ -423,19 +423,24 @@ void buddy_add_region(uint64_t addr, uint64_t size)
 	}
 }
 
-uint64_t buddy_init(uint64_t base, uint64_t limit)
+/* the pages the map covers: every page number below the end of memory */
+static uint64_t map_pages(uint64_t limit)
 {
-	uint64_t total_pages = limit >> PAGE_SHIFT;
-	if (total_pages >= BUDDY_NIL) {
+	uint64_t n = limit >> PAGE_SHIFT;
+	return n < BUDDY_NIL ? n : BUDDY_NIL - 1;
+}
+
+uint64_t buddy_map_size(uint64_t limit)
+{
+	return (map_pages(limit) * sizeof(page_t) + PAGE_SIZE - 1) & PAGE_MASK;
+}
+
+void buddy_init(uint64_t base, uint64_t limit)
+{
+	uint64_t total_pages = map_pages(limit);
+	if (total_pages < limit >> PAGE_SHIFT)
 		kprintf(KERN_WARN "mm: %llu GB of memory, only the first 16 TB are used\n",
 		        (unsigned long long)(limit >> 30));
-		total_pages = BUDDY_NIL - 1;
-	}
-
-	uint64_t mem_map_sz = total_pages * sizeof(page_t);
-	uint64_t meta_pages = (mem_map_sz + PAGE_SIZE - 1) >> PAGE_SHIFT;
-
-	if (meta_pages >= total_pages) return 0;
 
 	mem_map = (page_t *)PHYS_TO_VIRT(base);
 
@@ -444,9 +449,7 @@ uint64_t buddy_init(uint64_t base, uint64_t limit)
 	_free_pages = 0;
 
 	for (int i = 0; i < BUDDY_MAX_ORDER; i++) free_list[i] = BUDDY_NIL;
-	memset(mem_map, 0, mem_map_sz);
-
-	return meta_pages << PAGE_SHIFT;
+	memset(mem_map, 0, buddy_map_size(limit));
 }
 
 uint64_t buddy_free_pages(void)

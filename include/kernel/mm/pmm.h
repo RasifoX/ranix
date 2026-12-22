@@ -40,7 +40,8 @@ _Static_assert(sizeof(page_t) == 16, "page_t is paid for every page of memory");
 
 extern page_t *mem_map;
 
-uint64_t pmm_init(uint64_t mem_start, uint64_t mem_limit);
+uint64_t pmm_map_size(uint64_t mem_limit);   /* of mem_map, whole pages */
+void pmm_init(uint64_t map, uint64_t mem_limit);
 void pmm_free_region(uint64_t addr, uint64_t size);
 void *pmm_alloc(void);
 int  pmm_free(void *page);   /* 1 if that was the last reference */
