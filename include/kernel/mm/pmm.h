@@ -28,6 +28,7 @@ typedef struct page {
 #define PG_SWAPCACHE  (1 << 3)   /* in the swap cache; .swap names its slot */
 #define PG_SWAPREAD   (1 << 4)   /* being read from swap: wait on swap_wait */
 #define PG_SWAPWRITE  (1 << 5)   /* being written to swap: stays in the cache meanwhile */
+#define PG_UNSTAMPED  (1 << 6)   /* free since boot, never touched: no poison stamp to check (kernel/mm/buddy.c) */
 
 extern page_t *mem_map;
 

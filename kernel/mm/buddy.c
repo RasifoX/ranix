@@ -52,13 +52,22 @@ static void buddy_poison(uint64_t addr, int ord)
 		*(volatile uint64_t *)PHYS_TO_VIRT(addr + (i << PAGE_SHIFT)) = BUDDY_POISON;
 }
 
+/* A page given to the allocator at boot carries no stamp until it is first freed
+ * (PG_UNSTAMPED): nobody has had it, so nobody can write to it late, and one
+ * store in each page would make a guest touch all of its memory before it runs
+ * anything: every VM cost its host its full size (1023 MB of 1024 at rest, where
+ * Linux had 124). The caller owns the block, so its flags are its own to change. */
 static int buddy_poison_ok(uint64_t addr, int ord)
 {
-	uint64_t npg = 1ul << ord;
-	for (uint64_t i = 0; i < npg; i++)
-		if (*(volatile uint64_t *)PHYS_TO_VIRT(addr + (i << PAGE_SHIFT)) != BUDDY_POISON)
-			return 0;
-	return 1;
+	uint64_t npg = 1ul << ord, p = pidx(addr);
+	int ok = 1;
+	for (uint64_t i = 0; i < npg; i++) {
+		if (p + i < _npages && (mem_map[p + i].flags & PG_UNSTAMPED))
+			mem_map[p + i].flags &= ~PG_UNSTAMPED;
+		else if (*(volatile uint64_t *)PHYS_TO_VIRT(addr + (i << PAGE_SHIFT)) != BUDDY_POISON)
+			ok = 0;
+	}
+	return ok;
 }
 
 page_t *paddr_to_page(uint64_t p)
@@ -154,7 +163,7 @@ static void *buddy_take_locked(uint64_t p, int ord)
 		uint64_t idx = (addr + (i << PAGE_SHIFT)) >> PAGE_SHIFT;
 		if (idx < _npages) {
 			mem_map[idx].refcount = 1;
-			mem_map[idx].flags &= PG_MANAGED;
+			mem_map[idx].flags &= PG_MANAGED | PG_UNSTAMPED;   /* the check takes the mark */
 		}
 	}
 	return (void *)addr;
@@ -344,7 +353,7 @@ void *buddy_alloc(int ord)
 				uint64_t p = mag->pg[--mag->n];
 				uint64_t addr = paddr(p);
 				if (p < _npages) {
-					mem_map[p].flags &= PG_MANAGED;   /* clears PG_CACHED */
+					mem_map[p].flags &= PG_MANAGED | PG_UNSTAMPED;   /* clears PG_CACHED */
 					mem_map[p].refcount = 1;
 				}
 				int bad = !buddy_poison_ok(addr, 0);
@@ -386,7 +395,7 @@ void buddy_add_region(uint64_t addr, uint64_t size)
 
 	for (uint64_t a = addr; a < end; a += PAGE_SIZE) {
 		uint64_t idx = pidx(a);
-		if (idx < _npages) { mem_map[idx].flags |= PG_MANAGED; _managed++; }
+		if (idx < _npages) { mem_map[idx].flags |= PG_MANAGED | PG_UNSTAMPED; _managed++; }
 	}
 
 	while (addr < end) {
@@ -397,7 +406,10 @@ void buddy_add_region(uint64_t addr, uint64_t size)
 				break;
 			o--;
 		}
-		buddy_free(addr, o);
+		/* not buddy_free: that stamps the pages, and these have no stamp to keep */
+		uint64_t f = spin_lock_irq(&buddy_lock);
+		buddy_free_locked(addr, o);
+		spin_unlock_irq(&buddy_lock, f);
 		addr += (uint64_t)PAGE_SIZE << o;
 	}
 }
@@ -457,7 +469,7 @@ void *buddy_alloc_colour(uint32_t colour, uint32_t mask)
 			mag->pg[i] = mag->pg[--mag->n];
 			uint64_t addr = paddr(p);
 			if (p < _npages) {
-				mem_map[p].flags &= PG_MANAGED;   /* clears PG_CACHED */
+				mem_map[p].flags &= PG_MANAGED | PG_UNSTAMPED;   /* clears PG_CACHED */
 				mem_map[p].refcount = 1;
 			}
 			int bad = !buddy_poison_ok(addr, 0);
@@ -493,7 +505,7 @@ void *buddy_alloc_colour(uint32_t colour, uint32_t mask)
 			uint64_t kp = pidx((uint64_t)r);
 			blk_order[kp] = 0;
 			mem_map[kp].refcount = 1;
-			mem_map[kp].flags &= PG_MANAGED;
+			mem_map[kp].flags &= PG_MANAGED | PG_UNSTAMPED;
 		}
 	}
 	spin_unlock_irq(&buddy_lock, f);
