@@ -70,6 +70,15 @@ int pci_find_class_nth(uint8_t cls, uint8_t sub, uint8_t prog, int n, uint8_t *b
 int     pci_cap_ids(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t *ids, int max);
 uint8_t pci_find_cap(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t cap_id);
 int pci_msi_enable(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t vector);   /* x86_64 */
+/* One MSI message, addr and data as the platform's interrupt controller takes
+ * them, enabled; -1 when the function has no MSI or cannot reach addr */
+int pci_msi_write(uint8_t bus, uint8_t dev, uint8_t fn, uint64_t addr, uint16_t data);
+/* The bytes a BAR decodes (is64: with the one after it), 0 for none: found by
+ * writing it, so its device's decoding is off meanwhile and it is put back. */
+uint64_t pci_bar_size(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg, int is64);
+/* kernel/irq.c's number for the line the function's interrupt pin is wired to, as
+ * the platform has it; -1: no pin, or a line that goes nowhere */
+int  arch_pci_intx(uint8_t bus, uint8_t dev, uint8_t fn);
 #define PCI_CAP_PM    0x01   /* power management */
 #define PCI_CAP_MSI   0x05
 #define PCI_CAP_VNDR  0x09   /* vendor-specific (virtio modern) */
@@ -79,10 +88,14 @@ int pci_msi_enable(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t vector);   /* x
 #define PCI_VENDOR_ID   0x00
 #define PCI_DEVICE_ID   0x02
 #define PCI_COMMAND     0x04
+#define PCI_CLASS       0x08   /* revision, then the class code's three bytes */
+#define PCI_HEADER      0x0C   /* header type in bits 16-22, bit 23: several functions */
 #define PCI_BAR0        0x10
 #define PCI_BAR1        0x14
 #define PCI_BAR5        0x24
 #define PCI_INT_LINE    0x3C   /* IRQ line (low byte), int pin (next byte) */
+
+#define PCI_CLASS_HOST  0x0600 /* a host bridge: class and subclass */
 
 #define PCI_CMD_IO      0x01
 #define PCI_CMD_MEM     0x02

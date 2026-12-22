@@ -11,6 +11,7 @@ void idt_init(void);
 void idt_set_gate(uint8_t vec, void *handler, uint8_t flags);
 
 /* exception/irq vector assignments */
+#define VEC_PIC_FIRST 0x20  /* the two 8259s: sixteen lines */
 #define VEC_TIMER    0x20
 #define VEC_MSI_FIRST 0x30   /* fixed: the RTL8168 */
 #define VEC_MSI_LAST  0x3F   /* above FIRST up to here: handed out by pci_msi_attach and pci_msix_attach */

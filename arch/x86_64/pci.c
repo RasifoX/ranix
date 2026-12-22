@@ -5,6 +5,7 @@
 /* PCI configuration space through the PC's port pair 0xCF8/0xCFC
  * (configuration mechanism #1). */
 #include <kernel/pci.h>
+#include <asm/idt.h>
 #include <asm/io.h>
 
 #define PCI_ADDR 0xCF8
@@ -32,6 +33,15 @@ void arch_pci_cfg_write8(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg, uint
 {
 	outl(PCI_ADDR, pci_addr(bus, dev, fn, reg));
 	outb((uint16_t)(PCI_DATA + (reg & 3)), v);
+}
+
+/* The firmware wrote the 8259's line into the function; the line's vector */
+#define PIC_LINES 16
+
+int arch_pci_intx(uint8_t bus, uint8_t dev, uint8_t fn)
+{
+	uint8_t line = (uint8_t)pci_read16(bus, dev, fn, PCI_INT_LINE);
+	return line < PIC_LINES ? VEC_PIC_FIRST + line : -1;
 }
 
 /* /proc/ioports on a PC, as Linux x86 lays it out (its PNP and legacy

@@ -141,6 +141,7 @@ WEAK void arch_pci_cfg_write8(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg,
 {
 	(void)bus; (void)dev; (void)fn; (void)reg; (void)v;
 }
+WEAK int arch_pci_intx(uint8_t bus, uint8_t dev, uint8_t fn) { (void)bus; (void)dev; (void)fn; return -1; }
 
 /* termios and ioctl numbers in the generic layout: nothing to convert */
 WEAK int termios_to_user(void *u, const uint8_t *k, int two)

@@ -69,25 +69,52 @@ static uint8_t pci_rom_reg(const pci_func_t *p)
  * at enumeration: decode is off meanwhile (a write through a half-sized BAR
  * would land elsewhere) and so are interrupts on this CPU, and a host bridge,
  * which decodes for the whole machine, is not touched (mmio_always_on). */
-static uint64_t pci_bar_probe(const pci_func_t *p, uint8_t reg, uint32_t mask, int is64)
+#define BAR_MASK 0xFFFFFFFFu
+#define ROM_MASK 0xFFFFF800u   /* the expansion ROM's register: address bits and no flags */
+
+static uint64_t pci_bar_probe(uint8_t b, uint8_t d, uint8_t f, uint8_t reg, uint32_t mask, int is64)
 {
-	uint32_t lo = pci_read32(p->b, p->d, p->f, reg), hi = 0, slo, shi = 0xFFFFFFFFu;
-	pci_write32(p->b, p->d, p->f, reg, mask);
-	slo = pci_read32(p->b, p->d, p->f, reg);
-	pci_write32(p->b, p->d, p->f, reg, lo);
+	uint32_t lo = pci_read32(b, d, f, reg), hi, slo, shi = 0xFFFFFFFFu;
+	pci_write32(b, d, f, reg, mask);
+	slo = pci_read32(b, d, f, reg);
+	pci_write32(b, d, f, reg, lo);
 	if (is64) {
-		hi = pci_read32(p->b, p->d, p->f, (uint8_t)(reg + 4));
-		pci_write32(p->b, p->d, p->f, (uint8_t)(reg + 4), 0xFFFFFFFFu);
-		shi = pci_read32(p->b, p->d, p->f, (uint8_t)(reg + 4));
-		pci_write32(p->b, p->d, p->f, (uint8_t)(reg + 4), hi);
+		hi = pci_read32(b, d, f, (uint8_t)(reg + 4));
+		pci_write32(b, d, f, (uint8_t)(reg + 4), 0xFFFFFFFFu);
+		shi = pci_read32(b, d, f, (uint8_t)(reg + 4));
+		pci_write32(b, d, f, (uint8_t)(reg + 4), hi);
 	}
-	(void)hi;
-	uint32_t keep = reg == pci_rom_reg(p) ? 0xFFFFF800u : (lo & 1) ? 0xFFFFFFFCu : 0xFFFFFFF0u;
+	int io = mask == BAR_MASK && (lo & 1);
+	uint32_t keep = mask == ROM_MASK ? ROM_MASK : io ? 0xFFFFFFFCu : 0xFFFFFFF0u;
 	uint64_t bits = ((uint64_t)shi << 32) | (slo & keep);
-	if (!(lo & 1) || reg == pci_rom_reg(p)) { if (!is64) bits |= 0xFFFFFFFF00000000ull; }
-	else bits = (bits & 0xFFFFu) | 0xFFFFFFFFFFFF0000ull;   /* I/O: 16 address bits */
-	if (!(slo & keep)) return 0;
+	if (io) bits = (bits & 0xFFFFu) | 0xFFFFFFFFFFFF0000ull;   /* 16 address bits */
+	/* a 64-bit BAR of 4 GB and more answers in its upper half alone */
+	if (!(slo & keep) && (!is64 || !shi)) return 0;
 	return ~bits + 1;
+}
+
+/* The function's decoding off, and its command register as it was */
+static uint16_t pci_decode_off(uint8_t b, uint8_t d, uint8_t f)
+{
+	uint16_t cmd = pci_read16(b, d, f, PCI_COMMAND);
+	if (cmd & (PCI_CMD_IO | PCI_CMD_MEM))
+		pci_write16(b, d, f, PCI_COMMAND, (uint16_t)(cmd & ~(PCI_CMD_IO | PCI_CMD_MEM)));
+	return cmd;
+}
+
+static void pci_decode_back(uint8_t b, uint8_t d, uint8_t f, uint16_t cmd)
+{
+	if (cmd & (PCI_CMD_IO | PCI_CMD_MEM)) pci_write16(b, d, f, PCI_COMMAND, cmd);
+}
+
+uint64_t pci_bar_size(uint8_t b, uint8_t d, uint8_t f, uint8_t reg, int is64)
+{
+	uint64_t fl = irq_save();
+	uint16_t cmd = pci_decode_off(b, d, f);
+	uint64_t size = pci_bar_probe(b, d, f, reg, BAR_MASK, is64);
+	pci_decode_back(b, d, f, cmd);
+	irq_restore(fl);
+	return size;
 }
 
 static void pci_size_bars(pci_func_t *p)
@@ -96,14 +123,12 @@ static void pci_size_bars(pci_func_t *p)
 	if (hdr > 1 || (p->cls >> 16) == 0x0600) return;   /* cardbus, host bridge */
 	int nbar = hdr == 0 ? 6 : 2;
 	uint64_t fl = irq_save();
-	uint16_t cmd = pci_read16(p->b, p->d, p->f, PCI_COMMAND);
-	if (cmd & (PCI_CMD_IO | PCI_CMD_MEM))
-		pci_write16(p->b, p->d, p->f, PCI_COMMAND, (uint16_t)(cmd & ~(PCI_CMD_IO | PCI_CMD_MEM)));
+	uint16_t cmd = pci_decode_off(p->b, p->d, p->f);
 	for (int i = 0; i < nbar; i++) {
 		uint8_t reg = (uint8_t)(PCI_BAR0 + 4 * i);
 		uint32_t v = pci_read32(p->b, p->d, p->f, reg);
 		int is64 = !(v & 1) && ((v >> 1) & 3) == 2 && i + 1 < nbar;
-		uint64_t sz = pci_bar_probe(p, reg, 0xFFFFFFFFu, is64);
+		uint64_t sz = pci_bar_probe(p->b, p->d, p->f, reg, BAR_MASK, is64);
 		if (sz) {
 			uint64_t base = (v & 1) ? (v & 0xFFFFFFFCu) : (v & 0xFFFFFFF0u);
 			if (is64) base |= (uint64_t)pci_read32(p->b, p->d, p->f, (uint8_t)(reg + 4)) << 32;
@@ -115,12 +140,12 @@ static void pci_size_bars(pci_func_t *p)
 	}
 	uint8_t rom = pci_rom_reg(p);
 	uint32_t rv = pci_read32(p->b, p->d, p->f, rom);
-	uint64_t rsz = pci_bar_probe(p, rom, 0xFFFFF800u, 0);
-	if (rsz && (rv & 0xFFFFF800u)) {
-		p->res[PCI_RES_ROM].start = rv & 0xFFFFF800u; p->res[PCI_RES_ROM].size = rsz;
+	uint64_t rsz = pci_bar_probe(p->b, p->d, p->f, rom, ROM_MASK, 0);
+	if (rsz && (rv & ROM_MASK)) {
+		p->res[PCI_RES_ROM].start = rv & ROM_MASK; p->res[PCI_RES_ROM].size = rsz;
 		p->res[PCI_RES_ROM].flags = PCI_RES_MEM | PCI_RES_READONLY;
 	}
-	if (cmd & (PCI_CMD_IO | PCI_CMD_MEM)) pci_write16(p->b, p->d, p->f, PCI_COMMAND, cmd);
+	pci_decode_back(p->b, p->d, p->f, cmd);
 	irq_restore(fl);
 	/* An IDE controller in compatibility mode decodes the ISA addresses, not
 	 * its BARs: those are its regions, fixed (Linux's pci_setup_device) */
@@ -339,3 +364,26 @@ uint8_t pci_find_cap(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t cap_id)
 	return 0;
 }
 
+/* The MSI capability (PCI Local Bus Specification 3.0, 6.8.1): its address
+ * takes one or two words, by a bit of its control, and the data follows. */
+#define MSI_CTRL       0x02
+#define MSI_ADDR_LO    0x04
+#define MSI_ADDR_HI    0x08
+#define MSI_DATA_32    0x08
+#define MSI_DATA_64    0x0C
+#define MSI_CTRL_EN    0x0001
+#define MSI_CTRL_MME   0x0070      /* how many vectors: 0 is one */
+#define MSI_CTRL_64BIT 0x0080
+
+int pci_msi_write(uint8_t bus, uint8_t dev, uint8_t fn, uint64_t addr, uint16_t data)
+{
+	uint8_t cap = pci_find_cap(bus, dev, fn, PCI_CAP_MSI);
+	if (!cap) return -1;
+	uint16_t ctrl = pci_read16(bus, dev, fn, (uint8_t)(cap + MSI_CTRL));
+	if (!(ctrl & MSI_CTRL_64BIT) && addr >> 32) return -1;
+	pci_write32(bus, dev, fn, (uint8_t)(cap + MSI_ADDR_LO), (uint32_t)addr);
+	if (ctrl & MSI_CTRL_64BIT) pci_write32(bus, dev, fn, (uint8_t)(cap + MSI_ADDR_HI), (uint32_t)(addr >> 32));
+	pci_write16(bus, dev, fn, (uint8_t)(cap + (ctrl & MSI_CTRL_64BIT ? MSI_DATA_64 : MSI_DATA_32)), data);
+	pci_write16(bus, dev, fn, (uint8_t)(cap + MSI_CTRL), (uint16_t)((ctrl & ~MSI_CTRL_MME) | MSI_CTRL_EN));
+	return 0;
+}
