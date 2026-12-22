@@ -30,9 +30,30 @@
  *
  * DMA goes through a physically-contiguous bounce buffer, so callers' buffers
  * need not be contiguous or DMA-aligned.
+ *
+ * A register access is slow (about a microsecond on real hardware, an exit to
+ * the host in a guest), so an ordinary command makes one, the write that issues
+ * it. Its end is read in memory, from the register FIS the controller stores
+ * before it raises the interrupt; the registers are looked at after an error,
+ * for a command that ends without that FIS, and when the wait grows long.
  */
 
 #define GHC_AE   (1u << 31)
+/* PxIS: a task file error; a fatal error of the link or the host bus, which ends
+ * the command with no FIS; a link error the controller got over by itself */
+#define PxIS_TFES (1u << 30)
+#define PxIS_LOST ((1u << 27) | (1u << 28) | (1u << 29))
+#define PxIS_INFS (1u << 26)
+
+#define ATA_BSY   0x80         /* the status register */
+#define ATA_DF    0x20
+#define ATA_DRQ   0x08
+#define ATA_ERR   0x01
+
+#define FB_D2H    0x40         /* register FIS in the received FIS area */
+#define FIS_D2H   0x34
+#define FIS_I     0x40         /* it ends a command (a device's signature after a reset has it clear) */
+
 #define PxCMD_ST  (1u << 0)
 #define PxCMD_FRE (1u << 4)
 #define PxCMD_FR  (1u << 14)
@@ -56,6 +77,7 @@
  * (SD_TIMEOUT). 10 s timed out a read on a host running three emulated
  * machines, and the error reached systemd as a page of zeros. */
 #define AHCI_CMD_TIMEOUT_NS 30000000000ULL
+#define AHCI_SPIN_NS  20000ULL   /* the issuer watches this long before it sleeps */
 #define BOUNCE_ORDER  5       /* 128 KB = 256 sectors per transfer */
 #define BOUNCE_BYTES  (1u << (12 + BOUNCE_ORDER))
 
@@ -64,6 +86,7 @@ struct ahci_port;
 typedef struct ahci_hba {
 	volatile uint32_t *abar;   /* HBA MMIO (ioremap'd) */
 	int       msi;             /* < 0: no MSI, every command is polled */
+	int       nslots;          /* CAP.NCS: command slots of a port */
 	struct ahci_port *port[32];
 	struct ahci_hba  *next;
 } ahci_hba_t;
@@ -79,6 +102,11 @@ typedef struct ahci_port {
 	uint8_t  *ctab;            /* command table (virt) */
 	uint64_t  bounce_phys;
 	uint8_t  *bounce;
+	volatile uint32_t *d2h;    /* the register FIS as received: type, flags, status, error */
+	int       slot;            /* the last one used; see ahci_next_slot */
+	int       ready;           /* the last command ended well: nothing in the registers to clear */
+	int       no_fis;          /* a command ended without its FIS: ends are read in the registers */
+	uint32_t  irq_bad;         /* PxIS error bits the interrupt handler took (wlock) */
 
 	/* /proc/hwdiag. The driver does not retry itself: a timeout comes back as
 	 * -ETIMEDOUT and kernel/block.c resets the port (ahci_recover) and sends
@@ -133,7 +161,89 @@ static void ahci_port_recover(ahci_t *a)
 	p[0x18 / 4] |= PxCMD_ST;
 }
 
-/* Issue one ATA command on slot 0 and wait for completion. write picks the
+/* PxSERR, noted for /proc/hwdiag and cleared */
+static void ahci_note_serr(ahci_t *a)
+{
+	volatile uint32_t *p = port_reg(a);
+	uint32_t serr = p[0x30 / 4];
+	if (!serr) return;
+	a->serr_bits |= serr;
+	if (serr & SERR_LINK_BAD) a->n_serr++;
+	p[0x30 / 4] = serr;
+}
+
+/* The slot for the next command. The controller clears a slot's PxCI bit after it
+ * has stored the FIS that ends the command, and a bit written while still set is a
+ * command lost; the slots are taken in turn, so that one is long clear when it
+ * comes round again, and the register is asked once a round. -1: still busy. */
+static int ahci_next_slot(ahci_t *a)
+{
+	int s = a->slot + 1;
+	if (s >= a->hba->nslots) {
+		s = 0;
+		for (uint64_t g = 0; port_reg(a)[0x38 / 4]; )
+			if (++g > AHCI_POLL_MAX) return -1;
+	}
+	return a->slot = s;
+}
+
+/* The commands that end with a register FIS. A PIO one that reads ends with its
+ * data; what SG_IO sends is not looked into. */
+static int ahci_ends_with_fis(uint8_t command)
+{
+	return command == ATA_READ_DMA || command == ATA_WRITE_DMA || command == ATA_FLUSH_EXT;
+}
+
+/* The status the FIS brought, 0 while it is not here. A controller may store it a
+ * byte at a time (QEMU does), the type before the status, and a device at the end
+ * of a command always has some bit set: without one, it is still on its way. */
+static uint8_t ahci_fis_status(const ahci_t *a)
+{
+	uint32_t v = *a->d2h;
+	uint8_t st = (uint8_t)(v >> 16);
+	if ((v & 0xFF) != FIS_D2H || !(v >> 8 & FIS_I) || (st & (ATA_BSY | ATA_DRQ))) return 0;
+	__atomic_thread_fence(__ATOMIC_ACQUIRE);   /* the data it speaks of came before it */
+	return st;
+}
+
+/* Has the command in this slot ended: 0 no, 1 well, -EIO with an error,
+ * -ETIMEDOUT if the link or the bus lost it (block.c resets the port and sends
+ * it again). fis: its FIS says so; regs: ask the registers as well. */
+static int ahci_ended(ahci_t *a, int slot, int fis, int regs)
+{
+	volatile uint32_t *p = port_reg(a);
+	uint8_t st = fis ? ahci_fis_status(a) : 0;
+	if (st) return st & (ATA_ERR | ATA_DF) ? -EIO : 1;
+	uint32_t bad = __atomic_load_n(&a->irq_bad, __ATOMIC_ACQUIRE);
+	if (!regs && !bad) return 0;
+	bad |= p[0x10 / 4];
+	if (bad & PxIS_TFES) return -EIO;
+	if (bad & PxIS_LOST) return -ETIMEDOUT;
+	if (p[0x38 / 4] & (1u << slot)) return 0;
+	/* PxCI is cleared after the FIS is stored, and reading it let every write
+	 * before that arrive: a FIS that is not here now comes late or never. The
+	 * next command could take it for its own, so none is waited for again. */
+	if (fis && !ahci_fis_status(a)) {
+		a->no_fis = 1;
+		kprintf(KERN_WARN "ahci: port %d: a command ended without its FIS, using the registers\n", a->port);
+	}
+	return p[0x20 / 4] & (ATA_ERR | ATA_DF) ? -EIO : 1;                /* PxTFD */
+}
+
+/* A command that did not end well: note why, and make the port take the next */
+static int ahci_cmd_failed(ahci_t *a, int rc, uint64_t lba)
+{
+	a->ready = 0;
+	ahci_note_serr(a);
+	if (rc == -ETIMEDOUT) {
+		a->n_timeout++;
+		kprintf(KERN_ERR "ahci: %s lba=%lu\n", a->irq_bad & PxIS_LOST ? "lost to a bus or link error," : "timeout", (unsigned long)lba);
+	} else a->n_err++;
+	ahci_port_recover(a);
+	return rc == -ETIMEDOUT ? rc : -1;
+}
+
+/* Issue one ATA command and wait for completion. write picks the
  * PRDT direction; prd_count sectors move through the bounce (data already in
  * it for a write). The registers go as tf gives them. */
 static int ahci_cmd_raw(ahci_t *a, const ata_taskfile_t *tf, uint32_t count, int write)
@@ -141,16 +251,13 @@ static int ahci_cmd_raw(ahci_t *a, const ata_taskfile_t *tf, uint32_t count, int
 	volatile uint32_t *p = port_reg(a);
 	uint64_t lba = tf->lba;
 
-	p[0x10 / 4] = (uint32_t)-1;   /* PxIS: clear */
-	uint32_t serr = p[0x30 / 4];
-	if (serr) {
-		a->serr_bits |= serr;
-		if (serr & SERR_LINK_BAD) a->n_serr++;
-	}
-	p[0x30 / 4] = (uint32_t)-1;   /* PxSERR: clear */
+	int slot = ahci_next_slot(a);
+	if (slot < 0) { a->n_busy++; a->ready = 0; kprintf(KERN_ERR "ahci: slots busy lba=%lu\n", (unsigned long)lba); return -ETIMEDOUT; }
+	int fis_ends = !a->no_fis && ahci_ends_with_fis(tf->command);
+	*a->d2h = 0;
 
-	/* command header[0] */
-	uint32_t *hdr = (uint32_t *)PHYS_TO_VIRT(a->clb_phys);
+	/* its command header */
+	uint32_t *hdr = (uint32_t *)PHYS_TO_VIRT(a->clb_phys) + slot * 8;
 	hdr[0] = (5) | (write ? (1u << 6) : 0) | ((count ? 1u : 0u) << 16);   /* CFL=5 dwords, W, PRDTL */
 	hdr[1] = 0;                                            /* PRDByteCount */
 	hdr[2] = (uint32_t)a->ctab_phys;
@@ -180,47 +287,49 @@ static int ahci_cmd_raw(ahci_t *a, const ata_taskfile_t *tf, uint32_t count, int
 	prdt[2] = 0;
 	if (count) prdt[3] = (count * 512u) - 1;   /* byte count - 1 */
 
-	/* wait until not busy, then issue slot 0. The bounds are in register reads,
-	 * about a microsecond each on real hardware, so roughly ten seconds. */
+	/* wait until not busy, then issue. The bounds are in register reads, about a
+	 * microsecond each on real hardware, so roughly ten seconds. */
 	uint64_t g = 0;
-	while (p[0x20 / 4] & 0x88) {                       /* PxTFD BSY|DRQ */
+	while (!a->ready && (p[0x20 / 4] & 0x88)) {        /* PxTFD BSY|DRQ */
 		if (++g > AHCI_POLL_MAX) { a->n_busy++; kprintf(KERN_ERR "ahci: busy lba=%lu\n", (unsigned long)lba); return -ETIMEDOUT; }
 	}
-	p[0x10 / 4] = p[0x10 / 4];              /* PxIS is write-1-to-clear: drop stale errors */
-	p[0x38 / 4] = 1;                        /* PxCI: slot 0 */
+	if (!a->ready) {                                   /* what an earlier command left */
+		ahci_note_serr(a);
+		uint64_t f = spin_lock_irq(&a->wlock);
+		p[0x10 / 4] = (uint32_t)-1;
+		a->irq_bad = 0;
+		spin_unlock_irq(&a->wlock, f);
+	}
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);           /* the tables before the doorbell */
+	p[0x38 / 4] = 1u << slot;                          /* PxCI */
 
 	/* Completion. A cached read is back in microseconds, so a short spin
 	 * first; then, with the interrupt, the issuer sleeps and the CPU is free.
 	 * It spun the whole time with interrupts off: dpkg on Casper spent 94% of
 	 * its samples in this loop, the other CPUs waited on the lock, and a ^C
 	 * was not taken until the disk was done (12-19). */
-	g = 0;
 	int sleepy = a->hba->msi >= 0 && sched_running_now() && irq_was_on();
-	uint64_t end = sleepy ? mono_ns() + AHCI_CMD_TIMEOUT_NS : 0;
-	while (p[0x38 / 4] & 1) {
-		if (p[0x10 / 4] & (1u << 30)) { a->n_err++; ahci_port_recover(a); return -1; }   /* PxIS TFES: task file error */
-		if (sleepy && ++g > 2000) {
-			uint64_t f = spin_lock_irq(&a->wlock);
-			if (!(p[0x38 / 4] & 1)) { spin_unlock_irq(&a->wlock, f); break; }
-			a->n_sleep++;
-			/* 2 ms at most: a lost interrupt costs no more than that */
-			sleep_on_locked_until_ns(&a->wq, &a->wlock, f, mono_ns() + 2000000ULL);
-			if (mono_ns() > end) {
-				a->n_timeout++;
-				kprintf(KERN_ERR "ahci: timeout lba=%lu\n", (unsigned long)lba);
-				ahci_port_recover(a);
-				return -ETIMEDOUT;
-			}
+	uint64_t start = sleepy ? mono_ns() : 0;
+	int rc;
+	g = 0;
+	while (!(rc = ahci_ended(a, slot, fis_ends, !fis_ends || (!sleepy && g % 16 == 0)))) {
+		if (!sleepy) {
+			if (++g > AHCI_POLL_MAX) { rc = -ETIMEDOUT; break; }
+			cpu_relax();
 			continue;
 		}
-		if (!sleepy && ++g > AHCI_POLL_MAX) {
-			a->n_timeout++;
-			kprintf(KERN_ERR "ahci: timeout lba=%lu\n", (unsigned long)lba);
-			ahci_port_recover(a);
-			return -ETIMEDOUT;
-		}
+		uint64_t now = mono_ns();
+		if (now - start < AHCI_SPIN_NS) { cpu_relax(); continue; }
+		if (now - start > AHCI_CMD_TIMEOUT_NS) { rc = -ETIMEDOUT; break; }
+		uint64_t f = spin_lock_irq(&a->wlock);
+		if ((rc = ahci_ended(a, slot, fis_ends, !fis_ends))) { spin_unlock_irq(&a->wlock, f); break; }
+		a->n_sleep++;
+		/* 2 ms at most, then the registers: a lost interrupt costs no more than that */
+		sleep_on_locked_until_ns(&a->wq, &a->wlock, f, now + 2000000ULL);
+		if ((rc = ahci_ended(a, slot, fis_ends, !fis_ends || mono_ns() - now >= 2000000ULL))) break;
 	}
-	if (p[0x20 / 4] & 0x01) { a->n_err++; return -1; }      /* PxTFD ERR */
+	if (rc < 0) return ahci_cmd_failed(a, rc, lba);
+	a->ready = 1;
 	return 0;
 }
 
@@ -302,6 +411,7 @@ static int ahci_recover(block_device_t *dev)
 	volatile uint32_t *p = port_reg(a);
 	mutex_lock(&a->lock);
 	a->n_reset++;
+	a->ready = 0;
 	p[0x18 / 4] &= ~PxCMD_ST;
 	uint64_t end = mono_ns() + 500000000ULL;                 /* CR drops within 500 ms (AHCI 10.1.2) */
 	while ((p[0x18 / 4] & PxCMD_CR) && mono_ns() < end) cpu_relax();
@@ -437,9 +547,12 @@ static void ahci_irq(void)
 			ahci_t *a = is & (1u << i) ? h->port[i] : NULL;
 			if (!a) continue;
 			volatile uint32_t *p = port_reg(a);
-			p[0x10 / 4] = p[0x10 / 4] & ~(1u << 30);     /* the issuer reads TFES itself */
-			a->n_irq++;
 			uint64_t f = spin_lock_irq(&a->wlock);
+			uint32_t st = p[0x10 / 4];
+			p[0x10 / 4] = st;
+			if (st & (PxIS_INFS | PxIS_LOST)) ahci_note_serr(a);
+			a->n_irq++;
+			a->irq_bad |= st & (PxIS_TFES | PxIS_LOST);  /* the issuer's to judge */
 			wake_up(&a->wq);
 			spin_unlock_irq(&a->wlock, f);
 		}
@@ -492,6 +605,8 @@ static ahci_t *ahci_port_start(ahci_hba_t *h, int i)
 	a->ctab        = (uint8_t *)PHYS_TO_VIRT(a->ctab_phys);
 	a->bounce_phys = (uint64_t)bnc;
 	a->bounce      = (uint8_t *)PHYS_TO_VIRT((uint64_t)bnc);
+	a->d2h         = (volatile uint32_t *)PHYS_TO_VIRT(a->fb_phys + FB_D2H);
+	a->slot        = -1;
 
 	volatile uint32_t *p = port_reg(a);
 	p[0x18 / 4] &= ~(PxCMD_ST | PxCMD_FRE);                /* stop */
@@ -561,6 +676,7 @@ static int ahci_probe(const pci_fn_t *f)
 	 * as CAP.NP says, or up to the last one implemented */
 	uint32_t pi = h->abar[0x0C / 4];         /* ports implemented */
 	int nports = (int)(h->abar[0] & 0x1F) + 1, disks = 0;
+	h->nslots = (int)((h->abar[0] >> 8) & 0x1F) + 1;
 	for (int i = 0; i < 32; i++) if ((pi & (1u << i)) && i >= nports) nports = i + 1;
 	uint64_t sectors[32];
 	for (int i = 0; i < 32; i++) {
@@ -589,7 +705,8 @@ static int ahci_probe(const pci_fn_t *f)
 			if (!h->port[i]) continue;
 			volatile uint32_t *p = port_reg(h->port[i]);
 			p[0x10 / 4] = (uint32_t)-1;
-			p[0x14 / 4] = 0x0Fu | (1u << 30);   /* PxIE: DHRE PSE DSE SDBE TFEE */
+			/* PxIE: DHRE PSE DSE SDBE, and the errors */
+			p[0x14 / 4] = 0x0Fu | PxIS_TFES | PxIS_LOST | PxIS_INFS;
 		}
 		h->abar[0x08 / 4] = (uint32_t)-1;
 		h->msi = vec;
