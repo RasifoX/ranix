@@ -1956,6 +1956,8 @@ check "smp-nproc"     "4"  "$(nproc)"
 check "c-rlimit"      "OK"            "$(timeout 10 /bin/test_rlimit 2>/dev/null)"
 check "c-affinity2"   "OK"            "$(timeout 12 /bin/test_affinity2 2>/dev/null)"
 check "c-affinityrace" "OK" "$(timeout 40 /bin/test_affinityrace 2>&1 | last)"
+# idle CPUs sleep while a task waits for another CPU, and take one that may move
+check "c-idlecpus"    "OK"            "$(timeout 30 /bin/test_idlecpus 2>/dev/null | last)"
 check "smp-affinity-nproc" "4" \
     "$(timeout 5 /bin/test_affinity 2>/dev/null | grep '^nproc=' | sed 's/nproc=//')"
 check "smp-threads-ok" "OK" \

@@ -389,7 +389,7 @@ void secondary_cpu_main(int slot)
 		ap_park();   /* not counted: stays out of the scheduler (online stays 0) */
 
 	stack_check();
-	cpu->online = 1;   /* only a CPU the boot CPU counts takes work and IPIs */
+	sched_cpu_online();   /* only a CPU the boot CPU counts takes work and IPIs */
 	smp_mb();
 	irq_enable();
 

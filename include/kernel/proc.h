@@ -783,6 +783,9 @@ extern int64_t kstack_bytes;                 /* task kernel stacks given out: /p
 uint8_t *arch_kstack_alloc(int order);
 void     arch_kstack_free(uint8_t *ks, int order);
 void cond_resched(void);
+void sched_cpu_online(void);                     /* from each secondary's start: it takes work from now on */
+int  sched_any_queued(void);                     /* is a task queued on any CPU? A hint, without a lock */
+int  sched_next_busy(int cpu);                   /* the next CPU after cpu that runs a task, -1: none; a hint as well */
 void sched_bsp_wake(void);                       /* from the BSP's idle loop */
 
 /* proc.c */

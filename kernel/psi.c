@@ -89,12 +89,10 @@ static void psi_average(uint64_t window)
  * are heap objects that stay mapped. */
 void psi_tick(uint64_t ticks)
 {
-	int some_cpu = 0, busy_mem = 0, busy_io = 0;
-	for (int i = 0; i < smp_ncpus; i++) {
-		cpu_context_t *c = all_cpus[i];
-		if (!c) continue;
-		if (c->rq_head) { some_cpu = 1; busy_mem = busy_io = 1; }   /* runnable: not stalled */
-		process_t *cur = c->current;
+	int some_cpu = sched_any_queued();
+	int busy_mem = some_cpu, busy_io = some_cpu;   /* runnable: not stalled */
+	for (int i = -1; !(busy_mem && busy_io) && (i = sched_next_busy(i)) >= 0; ) {
+		process_t *cur = all_cpus[i] ? all_cpus[i]->current : NULL;
 		if (cur && cur->pid) {
 			if (!(cur->psi & PSI_MEM)) busy_mem = 1;
 			if (!(cur->psi & PSI_IO))  busy_io = 1;

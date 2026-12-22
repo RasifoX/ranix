@@ -434,6 +434,21 @@ static void cpu_time_charge(cpu_context_t *cc, process_t *current)
 	else cc->idle_ticks += cc->tick_slow ? TICK_SLOW : 1;
 }
 
+/* From an idle CPU's tick: is there a task it should take? While a queue is not
+ * empty, one CPU a tick looks through them, and only one that finds a task it may
+ * run goes to schedule(), out of its slow tick. All of them went, at every tick,
+ * for as long as a task waited for the CPU it is bound to or was woken for. */
+static int idle_may_take(int self);
+static int idle_looks(cpu_context_t *cc)
+{
+	static volatile uint64_t looked __attribute__((aligned(64)));   /* when the last one did */
+	if (cc->rq_head) return 1;
+	if (!sched_any_queued()) return 0;
+	uint64_t was = looked, now = mono_ns();
+	if (now - was < 1000000000ULL / TIMER_HZ || atomic_cmpxchg64(&looked, was, now) != was) return 0;
+	return idle_may_take((int)cc->cpu_id);
+}
+
 /* Per-CPU tick: scheduler accounting only, no global bookkeeping. Runs on
  * every CPU from its own local timer; the global walk (kernel_ticks, sleeper
  * wakeups, itimers, watchdog) stays on the BSP's tick_notify. */
@@ -461,13 +476,8 @@ void sched_tick_local(void)
 	if (current->pid != 0) {
 		if (--current->ticks_remaining <= 0)
 			arch_get_cpu_ctx()->need_resched = 1;
-	} else {
-		/* Idle: anything queued anywhere is work this CPU could steal */
-		for (int i = 0; i < smp_ncpus; i++)
-			if (all_cpus[i] && all_cpus[i]->rq_head) {
-				arch_get_cpu_ctx()->need_resched = 1;
-				break;
-			}
+	} else if (idle_looks(cc)) {
+		cc->need_resched = 1;
 	}
 }
 
@@ -684,7 +694,57 @@ int sched_rt_prio(const process_t *p)
 }
 static inline int is_rt(const process_t *p) { return sched_rt_prio(p) > 0; }
 
+/* The CPUs that run their idle task, and those with tasks queued. A CPU's bit follows
+ * its task and its queue; whoever reads the words takes no lock and gets a hint. A
+ * wake-up finds a CPU with nothing to do in a few words, and an idle CPU a queue to
+ * take from, without a look into the context of every CPU. 64 CPUs share a cache
+ * line, no more, and a bit that stays as it is costs them no write. */
+typedef struct { volatile uint32_t half[2] __attribute__((aligned(64))); } cpu_line_t;
+static cpu_line_t cpus_idle[TASK_CPU_LONGS], cpus_queued[TASK_CPU_LONGS];
+
+static inline uint64_t cpus_word(const cpu_line_t *m, int w)
+{
+	return m[w].half[0] | (uint64_t)m[w].half[1] << 32;
+}
+
+static void cpus_mark(cpu_line_t *m, int cpu, int on)
+{
+	volatile uint32_t *h = &m[cpu / 64].half[cpu / 32 % 2];
+	uint32_t bit = 1u << (cpu % 32);
+	if (!(*h & bit) == !on) return;
+	if (on) atomic_or32(h, bit);
+	else    atomic_and32(h, ~bit);
+}
+
+/* Is a task queued on any CPU? Needs no lock. */
+int sched_any_queued(void)
+{
+	for (int w = 0; w < TASK_CPU_LONGS; w++) if (cpus_word(cpus_queued, w)) return 1;
+	return 0;
+}
+
+/* The first CPU after `cpu` that is not in its idle task, -1 when there is none.
+ * Needs no lock. */
+int sched_next_busy(int cpu)
+{
+	while (++cpu < smp_ncpus) {
+		uint64_t busy = ~cpus_word(cpus_idle, cpu / 64) >> (cpu % 64);
+		if (busy) {
+			cpu += __builtin_ctzll(busy);
+			return cpu < smp_ncpus ? cpu : -1;
+		}
+		cpu |= 63;
+	}
+	return -1;
+}
+
 /* Per-CPU runqueue helpers — caller must hold sched_lock */
+
+static void cpu_rq_count(cpu_context_t *cpu, int more)
+{
+	cpu->rq_n += more;
+	cpus_mark(cpus_queued, (int)cpu->cpu_id, cpu->rq_head != NULL);
+}
 
 /* Order: real-time tasks first, higher priority first, in arrival order within
  * one priority (SCHED_FIFO/RR); then normal tasks by run_recent, the least used
@@ -699,7 +759,6 @@ static void cpu_rq_add(cpu_context_t *cpu, process_t *p)
 	}
 	if (p->in_rq) return;   /* already queued — guard against double-enqueue corruption */
 	p->in_rq = 1;
-	cpu->rq_n++;
 	p->sched_next = NULL;
 	process_t *prev = NULL, *q = cpu->rq_head;
 	if (is_rt(p)) {
@@ -711,6 +770,7 @@ static void cpu_rq_add(cpu_context_t *cpu, process_t *p)
 	p->sched_next = q;
 	if (prev) prev->sched_next = p; else cpu->rq_head = p;
 	if (!q) cpu->rq_tail = p;
+	cpu_rq_count(cpu, 1);
 }
 
 static process_t *cpu_rq_pop(cpu_context_t *cpu)
@@ -734,7 +794,7 @@ static process_t *cpu_rq_pop(cpu_context_t *cpu)
 	if (!cpu->rq_head) cpu->rq_tail = NULL;
 	p->sched_next = NULL;
 	p->in_rq = 0;
-	cpu->rq_n--;
+	cpu_rq_count(cpu, -1);
 	return p;
 }
 
@@ -778,22 +838,27 @@ void task_set_dumpable(process_t *p, int d)
 	spin_unlock_irq(&sched_lock, f);
 }
 
-/* pop the first queued task allowed on self_id (work-stealing respects
- * sched_setaffinity: a pinned task must not be dragged onto a forbidden CPU) */
+/* the first queued task allowed on self_id, and the one before it (work-stealing
+ * respects sched_setaffinity: a pinned task must not be dragged onto a forbidden CPU) */
+static process_t *cpu_rq_find(cpu_context_t *cpu, int self_id, process_t **prev)
+{
+	process_t *p = cpu->rq_head;
+	for (*prev = NULL; p && !cpu_allowed(p, self_id); p = p->sched_next) *prev = p;
+	return p;
+}
+
+/* pop that one */
 static process_t *cpu_rq_steal(cpu_context_t *cpu, int self_id)
 {
-	process_t *prev = NULL;
-	for (process_t *p = cpu->rq_head; p; prev = p, p = p->sched_next) {
-		if (!cpu_allowed(p, self_id)) continue;
-		if (prev) prev->sched_next = p->sched_next;
-		else cpu->rq_head = p->sched_next;
-		if (cpu->rq_tail == p) cpu->rq_tail = prev;
-		p->sched_next = NULL;
-		p->in_rq = 0;
-		cpu->rq_n--;
-		return p;
-	}
-	return NULL;
+	process_t *prev, *p = cpu_rq_find(cpu, self_id, &prev);
+	if (!p) return NULL;
+	if (prev) prev->sched_next = p->sched_next;
+	else cpu->rq_head = p->sched_next;
+	if (cpu->rq_tail == p) cpu->rq_tail = prev;
+	p->sched_next = NULL;
+	p->in_rq = 0;
+	cpu_rq_count(cpu, -1);
+	return p;
 }
 
 /* take p out of cpu's queue: 1 if it was there */
@@ -806,7 +871,7 @@ static int cpu_rq_take(cpu_context_t *cpu, process_t *p)
 	if (cpu->rq_tail == p) cpu->rq_tail = prev;
 	p->sched_next = NULL;
 	p->in_rq = 0;
-	cpu->rq_n--;
+	cpu_rq_count(cpu, -1);
 	return 1;
 }
 
@@ -826,6 +891,31 @@ static int wake_preempts(const process_t *p, const process_t *cur)
 	return run_recent_now(p) + WAKE_GRAN < run_recent_now(cur);
 }
 
+/* Has this CPU nothing to do and nothing queued, and may p run on it? */
+static int cpu_free(process_t *p, int cpu)
+{
+	uint64_t m = cpus_word(cpus_idle, cpu / 64) & ~cpus_word(cpus_queued, cpu / 64);
+	return (m >> (cpu % 64) & 1) && cpu_allowed(p, cpu) && all_cpus[cpu]->online;
+}
+
+/* A free CPU for p: home if it is one, else the one p ran on last (what it used is in
+ * that CPU's caches), else the first. NULL: every CPU it may run on has something. */
+static cpu_context_t *pick_free_cpu(process_t *p, cpu_context_t *home)
+{
+	if (home && cpu_free(p, (int)home->cpu_id)) return home;
+	if (cpu_free(p, p->last_cpu)) return all_cpus[p->last_cpu];
+	int bound = task_cpus_any(&p->cpu_affinity);
+	for (int w = 0; w < TASK_CPU_LONGS; w++) {
+		uint64_t m = cpus_word(cpus_idle, w) & ~cpus_word(cpus_queued, w);
+		if (bound) m &= p->cpu_affinity.bits[w];
+		for (; m; m &= m - 1) {
+			cpu_context_t *c = all_cpus[w * 64 + __builtin_ctzll(m)];
+			if (c && c->online) return c;
+		}
+	}
+	return NULL;
+}
+
 /* Pick the least-loaded online CPU the task is allowed on (both arches —
  * without this, x86 piled every task onto the CPU that forked it). Among equals:
  * `home` (a preempted task stays where it ran rather than wait behind another
@@ -833,8 +923,9 @@ static int wake_preempts(const process_t *p, const process_t *cur)
  * (the first CPU before, so every wakeup on a full machine landed on CPU 0). */
 static cpu_context_t *pick_cpu(process_t *p, cpu_context_t *home)
 {
-	cpu_context_t *best = NULL;
+	cpu_context_t *best = pick_free_cpu(p, home);
 	int best_len = 0, best_rank = 0;
+	if (best) return best;
 	for (int i = 0; i < smp_ncpus; i++) {
 		cpu_context_t *c = all_cpus[i];
 		if (!c || !c->online || !cpu_allowed(p, i)) continue;
@@ -899,6 +990,28 @@ void sched_set_pi_prio(process_t *p, int prio)
 	spin_unlock_irq(&sched_lock, f);
 }
 
+/* The next CPU after i, other than self, that has tasks queued; -1: none */
+static int next_queued(int i, int self)
+{
+	while (++i < smp_ncpus) {
+		uint64_t m = cpus_word(cpus_queued, i / 64) >> (i % 64);
+		if (!m) { i |= 63; continue; }
+		i += __builtin_ctzll(m);
+		if (i != self && i < smp_ncpus && all_cpus[i]->online) return i;
+	}
+	return -1;
+}
+
+/* Is a task queued on another CPU that this one may run? */
+static int idle_may_take(int self)
+{
+	process_t *p = NULL, *prev;
+	uint64_t f = spin_lock_irq(&sched_lock);
+	for (int i = -1; !p && (i = next_queued(i, self)) >= 0; ) p = cpu_rq_find(all_cpus[i], self, &prev);
+	spin_unlock_irq(&sched_lock, f);
+	return p != NULL;
+}
+
 /* Pop from current CPU; if empty, try work-stealing */
 static process_t *runqueue_pop(void)
 {
@@ -911,14 +1024,16 @@ static process_t *runqueue_pop(void)
 	 * A lone runnable task on a busy CPU must not starve this idle one. */
 	cpu_context_t *victim = NULL;
 	int max_len = 0;
-	for (int i = 0; i < smp_ncpus; i++) {
-		cpu_context_t *c = all_cpus[i];
-		if (!c || !c->online || c == cpu) continue;
-		int l = cpu_rq_len(c);
-		if (l > max_len) { victim = c; max_len = l; }
+	for (int i = -1; (i = next_queued(i, self_id)) >= 0; ) {
+		int l = cpu_rq_len(all_cpus[i]);
+		if (l > max_len) { victim = all_cpus[i]; max_len = l; }
 	}
 	if (!victim) return NULL;
-	return cpu_rq_steal(victim, self_id);
+	p = cpu_rq_steal(victim, self_id);
+	/* all it has is bound elsewhere: the others may have one that is not */
+	for (int i = -1; !p && (i = next_queued(i, self_id)) >= 0; )
+		if (all_cpus[i] != victim) p = cpu_rq_steal(all_cpus[i], self_id);
+	return p;
 }
 
 
@@ -951,6 +1066,16 @@ static void idle_loop(void)
 			arch_idle_halt(&c->need_resched);
 		}
 	}
+}
+
+/* On a CPU that sits in its idle task: it takes work from here on. */
+void sched_cpu_online(void)
+{
+	cpu_context_t *c = arch_get_cpu_ctx();
+	uint64_t f = spin_lock_irq(&sched_lock);
+	cpus_mark(cpus_idle, (int)c->cpu_id, 1);
+	c->online = 1;
+	spin_unlock_irq(&sched_lock, f);
 }
 
 void sched_init(void)
@@ -986,6 +1111,7 @@ void sched_init(void)
 	cpu->need_resched = 0;
 	cpu->idle         = p;
 	all_cpus[0]       = cpu;
+	cpus_mark(cpus_idle, 0, 1);
 
 	/* without it nothing can run; carrying on would write through NULL */
 	if (proctab_grow()) kpanic("sched: no memory for the process table");
@@ -1080,11 +1206,7 @@ static void load_sample(void)
 static int bsp_may_slow(void)
 {
 	if (kernel_ticks % TICK_SLOW) return 0;
-	for (int i = 0; i < smp_ncpus; i++) {
-		cpu_context_t *c = all_cpus[i];
-		if (!c) continue;
-		if (c->rq_head || (c->current && c->current->pid)) return 0;
-	}
+	if (sched_any_queued() || sched_next_busy(-1) >= 0) return 0;
 	uint64_t f = spin_lock_irq(&sched_lock);
 	uint64_t alarm = timeq_next(&itimers);
 	spin_lock(&sleepers_lock);
@@ -1277,9 +1399,7 @@ static int sched_keep_prev(process_t *prev, cpu_context_t *cpu)
 	}
 	if (!h) {
 		if (prev->ticks_remaining > 0) return 1;
-		for (int i = 0; i < smp_ncpus; i++)   /* slice over: work queued elsewhere goes first */
-			if (all_cpus[i] && all_cpus[i] != cpu && all_cpus[i]->rq_head) return 0;
-		return 1;
+		return !sched_any_queued();   /* slice over: work queued elsewhere goes first */
 	}
 	return !is_rt(h) && run_recent_now(prev) < run_recent_now(h);
 }
@@ -1368,6 +1488,7 @@ void schedule(void)
 	sched_retire_dead(prev, cpu);
 
 	cpu->current = next;
+	cpus_mark(cpus_idle, (int)cpu->cpu_id, next->pid == 0);
 	next->hung_switches++;
 	/* IMPORTANT: update the syscall kstack pointer */
 	cpu->kstack_top = next->kstack + kstack_size_val;
