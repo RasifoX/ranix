@@ -196,19 +196,15 @@ void arch_rt_sigreturn(arch_context_t *ctx, process_t *p)
 	ctx->rdi = g[8];  ctx->rsi = g[9];  ctx->rbp = g[10]; ctx->rbx = g[11];
 	ctx->rdx = g[12]; ctx->rax = g[13]; ctx->rcx = g[14]; ctx->rsp = g[15];
 	ctx->rip = g[16];
-	/* ring 3 selectors; one that names no code or stack of ring 3 ends the
-	 * task on the way out (arch_user_frame_ok) */
+	/* ring 3 selectors; one that names no code or stack of ring 3 is SIGSEGV
+	 * on the way out */
 	ctx->cs = (g[18] & 0xffff) | 3;
 	ctx->ss = g[18] >> 48 | 3;
-	if (ctx->cs == GDT_USER_CS && !(flags & UC_STRICT_RESTORE_SS) && !seg_frame_ok(ctx)) ctx->ss = GDT_USER_DS;
+	if (ctx->cs == GDT_USER_CS && !(flags & UC_STRICT_RESTORE_SS) && !seg_stack_ok((uint16_t)ctx->ss)) ctx->ss = GDT_USER_DS;
 	ctx->rflags = (g[17] & 0x00000CD5UL) | 0x202UL;
 	p->sig_mask = umask & ~(SIG_BIT(SIGKILL) | SIG_BIT(SIGSTOP));
 }
 
-/* iretq faults in ring 0 on a non-canonical rip or rsp, on a selector ring 3
- * cannot run on, and on a rip past a 32-bit segment */
-int arch_user_frame_ok(const arch_context_t *tf)
-{
-	if ((tf->rip | tf->rsp) >> 47) return 0;
-	return (tf->cs == GDT_USER_CS && tf->ss == GDT_USER_DS) || seg_frame_ok(tf);
-}
+/* IRETQ itself says what it does not take, and the program gets its SIGSEGV
+ * (exceptions_asm.S) */
+int arch_user_frame_ok(const arch_context_t *tf) { (void)tf; return 1; }

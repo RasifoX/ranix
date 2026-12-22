@@ -611,6 +611,7 @@ check "c-execbusy"        "OK"                 "$(timeout 30 /bin/test_execbusy 
 check "c-domainname"      "OK"                 "$(timeout 30 /bin/test_domainname 2>&1 | last)"
 check "c-modifyldt"       "OK"                 "$(timeout 30 /bin/test_modifyldt 2>&1 | last)"
 check "c-seg32"           "OK"                 "$(timeout 60 /bin/test_seg32 2>&1 | last)"
+check "c-segsel"          "OK"                 "$(timeout 120 /bin/test_segsel 2>&1 | last)"
 check "c-movepages"       "OK"                 "$(timeout 30 /bin/test_movepages 2>&1 | last)"
 check "c-processmadvise"  "OK"                 "$(timeout 30 /bin/test_processmadvise 2>&1 | last)"
 check "c-memfdsecret"     "OK"                 "$(timeout 30 /bin/test_memfdsecret 2>&1 | last)"

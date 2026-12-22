@@ -30,7 +30,8 @@ void seg_forget(void);                           /* the registers changed behind
 void seg_changed(struct process *p);             /* p's copy was written */
 void seg_after_guest(struct process *p);
 void seg_fork(struct process *child, struct process *parent);
-int  seg_frame_ok(const arch_context_t *tf);     /* iretq would take tf to ring 3 */
+int  seg_stack_ok(uint16_t ss);
+uint16_t seg_load_gs(uint16_t sel);              /* exceptions_asm.S */
 
 /* smp.c: local APIC and AP bring-up */
 extern uint32_t cpu_apic_id[];

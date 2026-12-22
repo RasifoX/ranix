@@ -252,20 +252,71 @@ int ptrace_may_access(process_t *t)
 	return task_dumpable(t) == 1;   /* SUID_DUMP_USER: 2 ("as root") is no more open than 0 */
 }
 
+/* A stopped tracee's registers are all in its task once it has left its CPU.
+ * It says that it stopped a moment before that, and a signal brings it back
+ * for an instant: a register request waits until it is away, and holds
+ * sched_lock while it copies, under which no task comes or goes. -ESRCH, and
+ * the lock not held, when the tracee is not stopped, as Linux. */
+static int ptrace_hold(process_t *tracee, uint64_t *flags)
+{
+	for (;;) {
+		*flags = spin_lock_irq(&sched_lock);
+		int stopped = tracee->ptrace_in_syscall;
+		if (stopped && !tracee->on_cpu) return 0;
+		spin_unlock_irq(&sched_lock, *flags);
+		if (!stopped) return -ESRCH;
+		yield();
+	}
+}
+
+static arch_context_t *ptrace_frame(process_t *tracee) { return tracee->uctx ? tracee->uctx : tracee->ctx; }
+
 static int ptrace_get_regs(process_t *tracee, ptrace_regs_t *ur)
 {
-	arch_context_t *c = tracee->uctx ? tracee->uctx : tracee->ctx;
-	if (!c) return -EIO;
+	uint64_t f;
+	int r = ptrace_hold(tracee, &f);
+	if (r) return r;
+	arch_context_t *c = ptrace_frame(tracee);
 	__builtin_memset(ur, 0, sizeof(*ur));
-	arch_ptrace_get_regs(tracee, c, ur);
-	return 0;
+	if (c) arch_ptrace_get_regs(tracee, c, ur);
+	spin_unlock_irq(&sched_lock, f);
+	return c ? 0 : -EIO;
 }
 
 static int ptrace_set_regs(process_t *tracee, const ptrace_regs_t *ur)
 {
-	arch_context_t *c = tracee->uctx ? tracee->uctx : tracee->ctx;
-	if (!c) return -EIO;
-	return arch_ptrace_set_regs(tracee, c, ur);   /* sanitized as rt_sigreturn: never kernel mode */
+	uint64_t f;
+	int r = ptrace_hold(tracee, &f);
+	if (r) return r;
+	arch_context_t *c = ptrace_frame(tracee);
+	r = c ? arch_ptrace_set_regs(tracee, c, ur) : -EIO;   /* sanitized as rt_sigreturn: never kernel mode */
+	spin_unlock_irq(&sched_lock, f);
+	return r;
+}
+
+/* At most *n bytes of the FP registers, to or from user memory by way of buf,
+ * as nothing may fault under sched_lock. -EINVAL: no image a tracer can see. */
+static int ptrace_fpregs(process_t *tracee, void *user, size_t *n, int write)
+{
+	uint8_t buf[512];
+	uint64_t f;
+	size_t len = 0;
+	if (*n > sizeof buf) *n = sizeof buf;
+	if (write && copy_from_user(buf, user, *n) != 0) return -EFAULT;
+	int r = ptrace_hold(tracee, &f);
+	if (r) return r;
+	arch_context_t *c = ptrace_frame(tracee);
+	void *fp = c ? arch_ptrace_fpregs(tracee, c, &len) : NULL;
+	if (*n > len) *n = len;
+	if (fp && write) {
+		memcpy(fp, buf, *n);
+		arch_ptrace_fpregs_written(tracee, c);
+	} else if (fp) {
+		memcpy(buf, fp, *n);
+	}
+	spin_unlock_irq(&sched_lock, f);
+	if (!fp) return -EINVAL;
+	return write || copy_to_user(user, buf, *n) == 0 ? 0 : -EFAULT;
 }
 
 static long ptrace_regset(process_t *tracee, uint64_t type, uint64_t uiov, int write)
@@ -286,18 +337,8 @@ static long ptrace_regset(process_t *tracee, uint64_t type, uint64_t uiov, int w
 		return copy_to_user((void *)uiov, &iov, sizeof(iov)) ? -14 : 0;
 	}
 	if (type == NT_FPREGSET) {
-		arch_context_t *c = tracee->uctx ? tracee->uctx : tracee->ctx;
-		size_t fl = 0;
-		void *fp = c ? arch_ptrace_fpregs(tracee, c, &fl) : NULL;
-		if (!fp) return -EINVAL;               /* no FP image a tracer can see */
-		uint64_t n = iov.len < fl ? iov.len : fl;
-		if (write) {
-			if (copy_from_user(fp, iov.base, n) != 0) return -EFAULT;
-			arch_ptrace_fpregs_written(tracee, c);
-			return 0;
-		}
-		if (copy_to_user(iov.base, fp, n) != 0) return -EFAULT;
-		iov.len = n;
+		int r = ptrace_fpregs(tracee, iov.base, &iov.len, write);
+		if (r || write) return r;
 		return copy_to_user((void *)uiov, &iov, sizeof(iov)) ? -14 : 0;
 	}
 	return -EINVAL;
@@ -353,26 +394,22 @@ static long ptrace_regs_req(process_t *p, process_t *tracee, long request, uint6
 	case PTRACE_SETFPREGS: {
 		if (!ARCH_PTRACE_USER_AREA) return -ENOSYS;
 		if (tracee->tracer != (pid_t)p->pid) return -ESRCH;
-		arch_context_t *c = tracee->uctx ? tracee->uctx : tracee->ctx;
-		if (!c) return -EIO;
-		size_t fl = 0;
-		void *fp = arch_ptrace_fpregs(tracee, c, &fl);
-		if (!fp) return -EIO;
-		if (request == PTRACE_GETFPREGS)
-			return copy_to_user((void *)data, fp, fl) ? -14 : 0;
-		if (copy_from_user(fp, (void *)data, fl) != 0) return -EFAULT;
-		arch_ptrace_fpregs_written(tracee, c);
-		return 0;
+		size_t n = ~(size_t)0;   /* all of them */
+		int r = ptrace_fpregs(tracee, (void *)data, &n, request == PTRACE_SETFPREGS);
+		return r == -EINVAL ? -EIO : r;
 	}
 
 	case PTRACE_PEEKUSER: {
 #ifdef ARCH_PTRACE_REGNO_USER
 		{   /* by register number (mips): one word, as the ABI's long */
 			if (tracee->tracer != (pid_t)p->pid) return -ESRCH;
-			arch_context_t *c = tracee->uctx ? tracee->uctx : tracee->ctx;
-			if (!c) return -EIO;
+			uint64_t f;
 			uint32_t w = 0;
-			long r = arch_ptrace_peekusr(tracee, c, addr, &w);
+			long r = ptrace_hold(tracee, &f);
+			if (r) return r;
+			arch_context_t *c = ptrace_frame(tracee);
+			r = c ? arch_ptrace_peekusr(tracee, c, addr, &w) : -EIO;
+			spin_unlock_irq(&sched_lock, f);
 			if (r) return r;
 			return copy_to_user((void *)data, &w, sizeof(w)) ? -14 : 0;
 		}
@@ -400,9 +437,13 @@ static long ptrace_regs_req(process_t *p, process_t *tracee, long request, uint6
 #ifdef ARCH_PTRACE_REGNO_USER
 		{
 			if (tracee->tracer != (pid_t)p->pid) return -ESRCH;
-			arch_context_t *c = tracee->uctx ? tracee->uctx : tracee->ctx;
-			if (!c) return -EIO;
-			return arch_ptrace_pokeusr(tracee, c, addr, (uint32_t)data);
+			uint64_t f;
+			long r = ptrace_hold(tracee, &f);
+			if (r) return r;
+			arch_context_t *c = ptrace_frame(tracee);
+			r = c ? arch_ptrace_pokeusr(tracee, c, addr, (uint32_t)data) : -EIO;
+			spin_unlock_irq(&sched_lock, f);
+			return r;
 		}
 #endif
 		if (!ARCH_PTRACE_USER_AREA) return -ENOSYS;

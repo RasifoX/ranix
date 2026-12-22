@@ -145,9 +145,11 @@ void gdt_init(int cpu_id)
 	cpu_gdtr[cpu_id].limit = sizeof(cpu_gdt[0]) - 1;
 	cpu_gdtr[cpu_id].base  = (uint64_t)d;
 
-	/* ds and es null: the kernel uses neither */
+	/* ds and es null: the kernel uses neither. No LDT: a selector that asks
+	 * for one names nothing (ldt.c). */
 	__asm__ volatile(
 		"lgdt %0\n"
+		"lldt %w1\n"
 		"mov %w1, %%ds\n"
 		"mov %w1, %%es\n"
 		"mov %w2, %%ss\n"

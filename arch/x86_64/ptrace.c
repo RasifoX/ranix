@@ -30,7 +30,8 @@ void arch_ptrace_get_regs(const process_t *t, const arch_context_t *c, ptrace_re
 }
 
 /* A selector is 16 bits, and ring 3's or null: Linux's EIO for any other. One
- * that names nothing is taken; the task ends when it runs on it. */
+ * that names nothing is taken: the task's cs or ss is SIGSEGV when it goes
+ * on, the others read as null. */
 static int sel_bad(uint64_t sel) { return (uint16_t)sel && (sel & 3) != 3; }
 
 int arch_ptrace_set_regs(process_t *t, arch_context_t *c, const ptrace_regs_t *ur)

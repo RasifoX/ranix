@@ -20,6 +20,7 @@
 #include <kernel/hal.h>
 #include <kernel/irq.h>
 #include <kernel/errno.h>
+#include <kernel/extable.h>
 #include <asm/cpu.h>
 #include <asm/gdt.h>
 
@@ -29,38 +30,32 @@
 /* a descriptor's access rights as LAR gives them */
 #define AR_USER  0xF000u       /* present, ring 3, a segment: not a gate or a table */
 #define AR_CODE  0x0800u
-#define AR_RW    0x0200u       /* data: writable; code: readable */
-#define AR_LONG  0x200000u     /* 64-bit code */
+#define AR_RW    0x0200u       /* data: writable */
 
-#define SEG_READ(reg)      ({ uint32_t v_; __asm__ volatile("mov %%" #reg ", %0" : "=r"(v_)); (uint16_t)v_; })
-#define SEG_LOAD(reg, sel) __asm__ volatile("mov %0, %%" #reg :: "r"((uint32_t)(sel)))
+#define SEG_READ(reg) ({ uint32_t v_; __asm__ volatile("mov %%" #reg ", %0" : "=r"(v_)); (uint16_t)v_; })
 
-static uint32_t seg_rights(uint32_t sel)
+/* The selectors a program or its tracer chose: whether one names a segment,
+ * and one ring 3 may use, is the CPU's to say, at the load. One it refuses
+ * faults there and becomes null, as on Linux. The value is what the register
+ * holds then. gs has seg_load_gs (exceptions_asm.S). */
+#define SEG_LOAD(reg, sel) ({ \
+	uint32_t v_ = (uint16_t)(sel); \
+	__asm__ volatile("1:	mov %0, %%" #reg "\n" \
+	                 "	jmp 3f\n" \
+	                 "2:	xor %0, %0\n" \
+	                 "	jmp 1b\n" \
+	                 "3:\n" \
+	                 _ASM_EXTABLE("1b", "2b") : "+r"(v_) :: "cc"); \
+	(uint16_t)v_; })
+
+/* Is ss a stack for ring 3: data it can write? */
+int seg_stack_ok(uint16_t ss)
 {
 	uint32_t ar = 0;   /* no such descriptor for ring 3: left as it is */
-	__asm__ volatile("lar %1, %0" : "+r"(ar) : "r"((sel & 0xffff) | 3) : "cc");
-	return ar;
-}
-
-/* sel, if ring 3 could load it into ds, es, fs or gs, else null. The kernel
- * loads only what the user could, so its load does not fault. */
-static uint16_t seg_data(uint16_t sel)
-{
-	if (sel <= 3) return sel;
-	uint32_t ar = seg_rights(sel);
-	return (ar & AR_USER) == AR_USER && (!(ar & AR_CODE) || (ar & AR_RW)) ? sel : 0;
-}
-
-/* Would iretq take tf to ring 3? cs is code there and holds rip, ss is data
- * that can be written. */
-int seg_frame_ok(const arch_context_t *tf)
-{
-	uint32_t cs = seg_rights((uint32_t)tf->cs), ss = seg_rights((uint32_t)tf->ss), limit = 0;
-	if ((cs & (AR_USER | AR_CODE)) != (AR_USER | AR_CODE)) return 0;
-	if ((ss & (AR_USER | AR_CODE | AR_RW)) != (AR_USER | AR_RW) || (tf->ss & 3) != 3) return 0;
-	if (cs & AR_LONG) return 1;
-	__asm__ volatile("lsl %1, %0" : "+r"(limit) : "r"((uint32_t)tf->cs) : "cc");
-	return tf->rip <= limit;
+	__asm__ volatile("1:	lar %1, %0\n"
+	                 "2:\n"
+	                 _ASM_EXTABLE("1b", "2b") : "+r"(ar) : "r"((uint32_t)ss | 3) : "cc");
+	return (ar & (AR_USER | AR_CODE | AR_RW)) == (AR_USER | AR_RW);
 }
 
 static uint64_t base_read(uint32_t msr)
@@ -77,21 +72,14 @@ static void base_write(uint32_t msr, uint64_t v)
 
 static void fs_set(cpu_context_t *c, uint16_t sel, uint64_t base)
 {
-	sel = seg_data(sel);
-	if (sel > 3 || SEG_READ(fs) != sel) SEG_LOAD(fs, sel);
+	if (sel > 3 || SEG_READ(fs) != sel) sel = SEG_LOAD(fs, sel);
 	if (sel <= 3 && (base || !c->fs_zero)) base_write(MSR_FS_BASE, base);
 	c->fs_zero = sel <= 3 && !base;
 }
 
-/* gs is loaded with the user's base swapped in, or the load would replace the
- * kernel's. Interrupts are off (their entry goes by the interrupted cs, the
- * NMI's looks at the base); the fence is for old AMD cores, whose swapgs does
- * not wait for the load before it. */
 static void gs_set(cpu_context_t *c, uint16_t sel, uint64_t base)
 {
-	sel = seg_data(sel);
-	if (sel > 3 || SEG_READ(gs) != sel)
-		__asm__ volatile("swapgs\n\tmov %0, %%gs\n\tmfence\n\tswapgs" :: "r"((uint32_t)sel) : "memory");
+	if (sel > 3 || SEG_READ(gs) != sel) sel = seg_load_gs(sel);
 	if (sel <= 3 && (base || !c->gs_zero)) base_write(MSR_KERNEL_GS_BASE, base);
 	c->gs_zero = sel <= 3 && !base;
 }
@@ -99,9 +87,8 @@ static void gs_set(cpu_context_t *c, uint16_t sel, uint64_t base)
 /* p's, whatever the registers hold. Interrupts off. */
 static void seg_load(cpu_context_t *c, process_t *p)
 {
-	uint16_t ds = seg_data(p->user_ds), es = seg_data(p->user_es);
-	if (ds > 3 || SEG_READ(ds) != ds) SEG_LOAD(ds, ds);
-	if (es > 3 || SEG_READ(es) != es) SEG_LOAD(es, es);
+	if (p->user_ds > 3 || SEG_READ(ds) != p->user_ds) SEG_LOAD(ds, p->user_ds);
+	if (p->user_es > 3 || SEG_READ(es) != p->user_es) SEG_LOAD(es, p->user_es);
 	if (p->tls_base) p->user_fs = 0;   /* a base of its own (CLONE_SETTLS): no selector */
 	fs_set(c, p->user_fs, p->tls_base);
 	gs_set(c, p->user_gs, p->user_gs_base);

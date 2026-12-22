@@ -46,7 +46,10 @@ void idt_init(void)
 
 	for (int i = 0; i < 20; i++)
 		idt_set_gate(i, exc_stubs[i], 0x8E);  /* present, ring0, interrupt gate */
-	idt_set_gate(3, exc_stub_3, 0xEE);  /* #BP: DPL=3 so a ring-3 int3 traps (gdb breakpoints) */
+	/* What a program may call by int n: these two (int3 is gdb's breakpoint,
+	 * into 32-bit code's) and the system call below. Any other n is SIGSEGV. */
+	idt_set_gate(3, exc_stub_3, 0xEE);
+	idt_set_gate(4, exc_stub_4, 0xEE);
 	idt[8].ist = 1;   /* #DF on its own stack (gdt.c): a kernel stack overflow is reported, not a triple fault */
 	idt_set_gate(2, exc_stub_nmi, 0x8E);
 	idt[2].ist = 2;   /* NMI on its own stack: it can land on the syscall entry's user stack */
@@ -65,7 +68,7 @@ void idt_init(void)
 	idt_set_gate(VEC_MSI_FIRST, irq_stub_30, 0x8E);
 	idt_set_gate(VEC_MSI_LAST,  irq_stub_31, 0x8E);
 
-	idt_set_gate(VEC_YIELD,   irq_stub_yield,   0xEE);
+	idt_set_gate(VEC_YIELD,   irq_stub_yield,   0x8E);
 	idt_set_gate(VEC_SYSCALL, irq_stub_syscall, 0xEE);
 	idt_set_gate(0xF0,        irq_stub_ipi,       0x8E);  /* SMP reschedule IPI */
 	idt_set_gate(0xF1,        irq_stub_lapic,     0x8E);  /* per-CPU LAPIC timer */

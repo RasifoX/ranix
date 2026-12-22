@@ -6,6 +6,7 @@
 #include <kernel/board.h>
 #include <kernel/ksyms.h>
 #include <kernel/hal.h>
+#include <kernel/lib/string.h>
 #include <asm/context.h>
 #include <asm/gdt.h>
 #include <asm/idt.h>
@@ -70,6 +71,18 @@ static void nmi_report(void)
 	uint32_t n = nmi_unclaimed, was = told;
 	if (n == was || !__sync_bool_compare_and_swap(&told, was, n)) return;
 	kprintf(KERN_WARN "nmi: %u NMI%s for no known reason, going on\n", n - was, n - was == 1 ? "" : "s");
+}
+
+/* The IRETQ to ring 3 faulted (exceptions_asm.S): tf holds the program's
+ * registers and the fault, tf->rsp is where the refused rip, cs, rflags, rsp
+ * and ss lie. Put together they are the frame of a fault the program made
+ * itself. The two overlap. */
+arch_context_t *iretq_refused(arch_context_t *tf)
+{
+	const uint64_t regs = __builtin_offsetof(arch_context_t, r15), rip = __builtin_offsetof(arch_context_t, rip);
+	arch_context_t *uf = (arch_context_t *)(tf->rsp - rip);
+	memmove((uint8_t *)uf + regs, (uint8_t *)tf + regs, rip - regs);
+	return uf;
 }
 
 void exc_dispatch(arch_context_t *ctx)

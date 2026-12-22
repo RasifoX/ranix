@@ -77,6 +77,36 @@
 	popq  %rax
 .endm
 
+/* The way to ring 3, for every path: rsp at the frame's rip, the program's
+ * registers in place, interrupts off. The IRETQ is where the CPU looks at the
+ * cs, ss and rip it is to take. What it refuses faults there, in ring 0, and
+ * common_exc makes that the program's own fault. */
+to_user:
+	swapgs
+iretq_to_user:
+	iretq
+
+/* uint16_t seg_load_gs(uint16_t sel): gs, loaded with the program's base
+ * swapped in, as the load replaces the base in use. Returns what gs holds
+ * then: null, when the CPU refused sel. Interrupts are off (their entry goes
+ * by the interrupted cs, the NMI's looks at the base); the fence is for old
+ * AMD cores, whose swapgs does not wait for the load before it. */
+.global seg_load_gs
+seg_load_gs:
+	movzwl %di, %eax
+1:	swapgs
+gs_load:
+	movl %eax, %gs
+	mfence
+	swapgs
+	ret
+2:	xorl %eax, %eax
+	jmp 1b
+	.pushsection .__ex_table, "a"
+	.balign 8
+	.quad gs_load, 2b
+	.popsection
+
 .macro exc_no_err vec
 .global exc_stub_\vec
 exc_stub_\vec:
@@ -130,9 +160,11 @@ exc_stub_nmi:
 common_exc:
 	/* Before save_context: [RSP+0]=vec [RSP+8]=err [RSP+16]=RIP [RSP+24]=CS */
 	testq $3, 24(%rsp)
-	jz 1f
+	jz .exc_from_kernel
 	swapgs
-1:	save_context
+.exc_save:
+	save_context
+.exc_frame:
 	/* A fault can nest a syscall/IRQ return path that is mid-flight once syscall
 	 * bodies run IRQ-on (e.g. signal_dispatch growing the user stack). That outer
 	 * path relies on task->ctx pointing at ITS frame. Save the caller's ctx (r14,
@@ -151,9 +183,27 @@ common_exc:
 	restore_context
 	addq $16, %rsp
 	testq $3, 8(%rsp)           /* returning to user? */
-	jz 2f
+	jnz to_user
+	iretq
+
+/* A fault in ring 0. Two instructions there run with the program's gs base in
+ * place and take what the program chose: the load of its gs, which goes on at
+ * its fixup, and the IRETQ to ring 3. The latter's fault is the program's, at
+ * the rip in the frame that was refused; all its other registers are still in
+ * the CPU, and go under that frame (iretq_refused). */
+.exc_from_kernel:
+	cmpq $iretq_to_user, 16(%rsp)
+	je 1f
+	cmpq $gs_load, 16(%rsp)
+	jne .exc_save
 	swapgs
-2:	iretq
+	jmp .exc_save
+1:	swapgs
+	save_context
+	movq %rsp, %rdi
+	call iretq_refused
+	movq %rax, %rsp
+	jmp .exc_frame
 
 /* common helper for hardware IRQs (PIC 0x20-0x2F) */
 common_irq:
@@ -209,9 +259,8 @@ common_irq:
 	restore_context
 	addq $16, %rsp
 	testq $3, 8(%rsp)
-	jz 2f
-	swapgs
-2:	iretq
+	jnz to_user
+	iretq
 
 .irq_ret_kernel:
 	/* Restore the interrupted kernel path's ctx (r14) so a later fork copies
@@ -325,9 +374,8 @@ syscall_entry:
 	/* schedule above may have switched to a kernel task's frame: swapping for it
 	 * too would run it on the GS base a process set with arch_prctl */
 	testq $3, 8(%rsp)
-	jz 2f
-	swapgs
-2:	iretq
+	jnz to_user
+	iretq
 
 /* SYSCALL in 32-bit code, where AMD CPUs have it (on Intel's it is #UD):
  * ENOSYS. Nothing here needs a stack or the kernel's gs: the CPU left the way
@@ -366,9 +414,8 @@ irq_stub_yield:
 	restore_context
 	addq $16, %rsp
 	testq $3, 8(%rsp)
-	jz 2f
-	swapgs
-2:	iretq
+	jnz to_user
+	iretq
 
 /* Per-CPU LAPIC timer — vector 0xF1 */
 .global irq_stub_lapic
@@ -411,9 +458,8 @@ irq_stub_lapic:
 	restore_context
 	addq $16, %rsp
 	testq $3, 8(%rsp)
-	jz 2f
-	swapgs
-2:	iretq
+	jnz to_user
+	iretq
 
 .lapic_ret_kernel:
 	call task_current
@@ -456,9 +502,8 @@ irq_stub_ipi:
 	restore_context
 	addq $16, %rsp
 	testq $3, 8(%rsp)
-	jz 2f
-	swapgs
-2:	iretq
+	jnz to_user
+	iretq
 
 .ipi_ret_kernel:
 	call task_current
@@ -483,9 +528,8 @@ irq_stub_sleeppark:
 	restore_context
 	addq $16, %rsp
 	testq $3, 8(%rsp)
-	jz 2f
-	swapgs
-2:	iretq
+	jnz to_user
+	iretq
 
 /* TLB shootdown IPI — vector 0xF2. Flushes the local TLB and acks. Never
  * reschedules and never touches task->ctx, so it is safe to take while the
@@ -503,6 +547,5 @@ irq_stub_tlbshoot:
 	restore_context
 	addq $16, %rsp
 	testq $3, 8(%rsp)
-	jz 2f
-	swapgs
-2:	iretq
+	jnz to_user
+	iretq

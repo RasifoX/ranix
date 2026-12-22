@@ -1065,8 +1065,8 @@ void signal_dispatch(arch_context_t *tf)
 		p->sys_intr = SYSINTR_FINAL;
 		syscall_rewind(tf, p);
 	}
-	/* a pc or sp the CPU cannot return to (x86_64: non-canonical, which iretq
-	 * faults on in ring 0), chosen through sigaction, sigreturn, ptrace or clone */
+	/* a pc or sp the CPU cannot return to and the arch cannot recover from
+	 * there, chosen through sigaction, sigreturn, ptrace or clone */
 	if (p && CTX_FROM_USER(tf) && !arch_user_frame_ok(tf)) {
 		p->exit_code = SIGSEGV; p->killed_by_sig = 1;
 		arch_get_cpu_ctx()->wd_where = "sig:badframe";
