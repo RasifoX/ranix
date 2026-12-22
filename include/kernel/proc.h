@@ -16,6 +16,7 @@
 #include <kernel/pid_namespace.h>
 #include <kernel/user_namespace.h>
 #include <kernel/fs_struct.h>
+#include <kernel/lib/timeq.h>
 
 #define PROC_NAME_MAX  256
 #define TASK_COMM_LEN  16           /* a task's name with its NUL, as Linux: process_t.name */
@@ -226,9 +227,8 @@ typedef struct process {
 	sig_from_t      sig_from[SIGRTMIN - 1];
 
 	/* ── interval timers ───────────────────────── */
-	uint64_t        itimer_value;     /* ITIMER_REAL: ticks until next SIGALRM (0 = off), from
-	                                   * itimer_deadline_ns at the last tick: for readers only */
-	uint64_t        itimer_deadline_ns;   /* when it fires, on mono_ns (0 = off): the timer itself */
+	uint64_t        itimer_deadline_ns;   /* ITIMER_REAL: when it fires, on mono_ns (0 = off) */
+	struct timeq_node itimer_q;           /* its place among all armed ones (kernel/sched.c) */
 	uint64_t        itimer_interval;  /* reload value (0 = one-shot) */
 	uint64_t        vtimer_value;     /* ITIMER_VIRTUAL: user-CPU ticks until SIGVTALRM */
 	uint64_t        vtimer_interval;
@@ -346,6 +346,7 @@ typedef struct process {
 	/* ── wait queue tracking ──────────────────── */
 	int             sleeping_on_queue; /* 1 when sleeping via sleep_on/sleep_on_locked */
 	uint64_t        wake_deadline;     /* tick to wake at (0 = none); for timed sleeps */
+	struct timeq_node sleep_q;         /* its place among the timed sleepers, never later than wake_deadline (kernel/sched.c) */
 	uint64_t        wake_ns;           /* fine end (CLOCK_MONOTONIC ns) while armed, 0 = none */
 	uint64_t        poll_seen, poll_seen_any;   /* event counts when this task last armed */
 #define POLL_KEYS 16
@@ -501,12 +502,9 @@ void task_sleep_locked(uint64_t irq_flags);
 	if (cond) task_sleep_locked(f_); \
 	else spin_unlock_irq(&sched_lock, f_); \
 } while (0)
-/* Lower the sched_tick deadline-sweep gate to `deadline` (ticks). Callers that
- * arm p->wake_deadline must call this so the sweep doesn't sleep past it. */
+/* Whoever sets the current task's wake_deadline calls this right after: it puts
+ * the task where the tick finds it by then. */
 void       sched_note_wake_deadline(uint64_t deadline);
-/* Adjust the count of armed ITIMER_REAL timers when itimer_value transitions
- * between 0 and non-0. Caller holds sched_lock. */
-void       sched_itimer_account(uint64_t old_val, uint64_t new_val);
 /* ITIMER_REAL, held as a deadline on the monotonic clock as Linux's hrtimer:
  * counted down by ticks it fell behind real time (ticks get lost) and fired
  * late. Under sched_lock: arm (value 0 disarms) with value and interval in

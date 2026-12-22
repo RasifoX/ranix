@@ -1546,7 +1546,7 @@ static long sys_setitimer(int which, const itimerval_t *new_v, itimerval_t *old_
     process_t *p = task_current();
     uint64_t *value, *interval;
     switch (which) {
-    case 0: value = &p->itimer_value; interval = &p->itimer_interval; break; /* REAL    → SIGALRM   */
+    case 0: value = NULL; interval = &p->itimer_interval; break;             /* REAL    → SIGALRM, a deadline */
     case 1: value = &p->vtimer_value; interval = &p->vtimer_interval; break; /* VIRTUAL → SIGVTALRM */
     case 2: value = &p->ptimer_value; interval = &p->ptimer_interval; break; /* PROF    → SIGPROF   */
     default: return -EINVAL;

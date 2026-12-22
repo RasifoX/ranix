@@ -491,106 +491,80 @@ void tick_notify_local(void)
 
 volatile uint64_t kernel_ticks  = 0;
 
-/* Bounded tick: instead of scanning every process each tick, two gates tell
- * sched_tick whether the O(n) walk can have any work.
+/* What the tick has to end or signal, by when it is due (kernel/lib/timeq.h), so
+ * it looks at the tasks whose time has come and at no other.
  *
- *  sched_next_wake — earliest armed wake_deadline (0 = none). Arming only ever
- *  lowers it (sched_note_wake_deadline), so it is never later than the true
- *  earliest deadline: a deadline can't be missed. Stale-low at worst costs one
- *  walk that recomputes it exactly. Updated lock-free (CAS-min) so poll_block,
- *  which arms wake_deadline under poll_wq.lock rather than sched_lock, can use it.
+ *  sleepers  timed sleeps, by the tick they end at (t->wake_deadline). A task
+ *            woken early leaves its entry; its next timed sleep, mostly a later
+ *            one, only changes wake_deadline, and the entry, coming up early,
+ *            moves there (sleeper_due). So a wait whose timeout hardly ever comes,
+ *            the common kind, costs a comparison to arm and nothing to end, and
+ *            however many there were, the queue holds one entry a task.
+ *  itimers   ITIMER_REAL, by mono_ns; under sched_lock.
  *
- *  sched_itimer_armed — count of processes with itimer_value != 0 (ITIMER_REAL).
- *  itimer_value is a per-tick countdown, so its decrement loop must run while any
- *  are armed; the count is maintained at every transition under sched_lock. */
-static volatile uint64_t sched_next_wake;
-static int               sched_itimer_armed;
+ * sleepers_lock nests inside sched_lock; poll_block and others arm without it. */
+static struct timeq sleepers, itimers;
+static spinlock_t   sleepers_lock = SPINLOCK_INIT;
 
-/* Timed sleepers in a min-heap by deadline, so the tick wakes the due ones without
- * walking every process under sched_lock: with thousands of processes that walk,
- * once a tick, held the lock all other CPUs need. Entries are not removed when a
- * sleeper wakes early; a popped entry counts only if its task, found again by pid,
- * is the same one and still has a deadline that has come. Full: the old walk takes
- * over until the heap has drained. */
-#define DH_CAP 16384
-static struct dh_ent { process_t *t; uint64_t d; int pid; } dh[DH_CAP];
-static int dh_n, dh_over;
-static spinlock_t dh_lock = SPINLOCK_INIT;
-
-static void dh_push(process_t *t, uint64_t d)
+/* The next sleeper whose deadline has come, its deadline cleared; NULL when no
+ * more are due. Cleared by compare and swap: a task woken early may be arming
+ * its next sleep on another CPU right now, and storing 0 over that took its end
+ * away for good. If it has, its own sched_note_wake_deadline queues it again.
+ * Caller holds sched_lock. */
+static process_t *sleeper_due(uint64_t now)
 {
-	uint64_t f = spin_lock_irq(&dh_lock);
-	if (dh_n >= DH_CAP) { dh_over = 1; spin_unlock_irq(&dh_lock, f); return; }
-	int i = dh_n++;
-	while (i > 0) {
-		int up = (i - 1) / 2;
-		if (dh[up].d <= d) break;
-		dh[i] = dh[up];
-		i = up;
+	process_t *t = NULL;
+	struct timeq_node *n;
+	uint64_t f = spin_lock_irq(&sleepers_lock);
+	while (!t && (n = timeq_due(&sleepers, now))) {
+		process_t *c = avl_entry(n, process_t, sleep_q);
+		uint64_t d = __atomic_load_n(&c->wake_deadline, __ATOMIC_RELAXED);
+		if (d > now) { timeq_set(&sleepers, n, d); continue; }
+		timeq_del(&sleepers, n);
+		if (d && atomic_cmpxchg64(&c->wake_deadline, d, 0) == d) t = c;
 	}
-	dh[i] = (struct dh_ent){t, d, (int)t->pid};
-	spin_unlock_irq(&dh_lock, f);
+	spin_unlock_irq(&sleepers_lock, f);
+	return t;
 }
 
-/* Take up to max due entries. Caller holds sched_lock (dh_lock nests inside). */
-static int dh_pop_due(uint64_t now, struct dh_ent *out, int max)
+/* A task leaves the pid table: nothing may find it through the queues (sched_lock held). */
+static void sched_timers_drop(process_t *t)
 {
-	int n = 0;
-	uint64_t f = spin_lock_irq(&dh_lock);
-	while (dh_n && dh[0].d <= now && n < max) {
-		out[n++] = dh[0];
-		struct dh_ent last = dh[--dh_n];
-		int i = 0;
-		for (;;) {
-			int a = 2 * i + 1, b = a + 1, m = i;
-			uint64_t md = last.d;
-			if (a < dh_n && dh[a].d < md) { m = a; md = dh[a].d; }
-			if (b < dh_n && dh[b].d < md) { m = b; }
-			if (m == i) break;
-			dh[i] = dh[m];
-			i = m;
-		}
-		if (dh_n) dh[i] = last;
-	}
-	if (!dh_n) dh_over = 0;
-	spin_unlock_irq(&dh_lock, f);
-	return n;
+	uint64_t f = spin_lock_irq(&sleepers_lock);
+	timeq_del(&sleepers, &t->sleep_q);
+	spin_unlock_irq(&sleepers_lock, f);
+	timeq_del(&itimers, &t->itimer_q);
+}
+
+/* The BSP's tick is the clock; slowed while all is idle, it would come up to a
+ * slow tick late for something due sooner: bring it back. */
+static void bsp_kick(void)
+{
+	cpu_context_t *b = all_cpus[0];
+	if (!b || !b->tick_slow) return;
+	b->need_resched = 1;
+	if (arch_get_cpu_ctx() != b) smp_ipi_resched(0);
 }
 
 void sched_note_wake_deadline(uint64_t deadline)
 {
-	if (!deadline) return;
 	process_t *me = task_current();
-	if (me && me->pid) dh_push(me, deadline);
-	/* a slow BSP would wake this sleeper up to a slow tick late */
-	cpu_context_t *b = all_cpus[0];
-	if (b && b->tick_slow && deadline <= kernel_ticks + 2 * TICK_SLOW) {
-		b->need_resched = 1;
-		if (arch_get_cpu_ctx() != b) {
-			smp_ipi_resched(0);
-		}
-	}
-	uint64_t cur;
-	do {
-		cur = sched_next_wake;
-		if (cur && cur <= deadline) return;
-	} while (atomic_cmpxchg64(&sched_next_wake, cur, deadline) != cur);
-}
-
-void sched_itimer_account(uint64_t old_val, uint64_t new_val)
-{
-	if (!old_val && new_val)      sched_itimer_armed++;
-	else if (old_val && !new_val) sched_itimer_armed--;
+	if (!deadline || !me || !me->pid) return;
+	uint64_t f = spin_lock_irq(&sleepers_lock);
+	if (!me->sleep_q.queued || deadline < me->sleep_q.at) timeq_set(&sleepers, &me->sleep_q, deadline);
+	spin_unlock_irq(&sleepers_lock, f);
+	if (deadline <= kernel_ticks + 2 * TICK_SLOW) bsp_kick();
 }
 
 #define NS_PER_TICK (1000000000ULL / TIMER_HZ)
 
 void itimer_real_set(process_t *p, uint64_t value, uint64_t interval)
 {
-	sched_itimer_account(p->itimer_value, value);
-	p->itimer_value = value;
 	p->itimer_interval = interval;
 	p->itimer_deadline_ns = value ? mono_ns() + value * NS_PER_TICK : 0;
+	if (!value) { timeq_del(&itimers, &p->itimer_q); return; }
+	timeq_set(&itimers, &p->itimer_q, p->itimer_deadline_ns);
+	if (value <= 2 * TICK_SLOW) bsp_kick();
 }
 
 uint64_t itimer_real_left_ns(const process_t *p)
@@ -600,27 +574,37 @@ uint64_t itimer_real_left_ns(const process_t *p)
 	return p->itimer_deadline_ns > now ? p->itimer_deadline_ns - now : 1000;   /* due, not yet sent: Linux's 1 us */
 }
 
-/* The tick's part: fire a due ITIMER_REAL, reload an interval one from where it
- * was due (skipping what it missed, one SIGALRM for them as Linux), else keep
- * itimer_value (ticks left, rounded up) for whoever reads it. 1: fired.
- * Under sched_lock. */
-static int itimer_real_tick(process_t *t, uint64_t now)
+/* A sleeper the tick ends (sched_lock held). */
+static void tick_wake(process_t *t)
 {
-	if (now < t->itimer_deadline_ns) {
-		t->itimer_value = (t->itimer_deadline_ns - now + NS_PER_TICK - 1) / NS_PER_TICK;
-		return 0;
+	if (t->state != PROC_SLEEPING) return;
+	t->state = PROC_READY;
+	if (!t->on_cpu) runqueue_add(t);
+	arch_get_cpu_ctx()->need_resched = 1;
+}
+
+/* The tick's part: SIGALRM for every ITIMER_REAL that is due, an interval one
+ * set again from where it was due (skipping what it missed, one SIGALRM for them
+ * as Linux). Under sched_lock. */
+static void itimers_tick(void)
+{
+	if (!itimers.first) return;
+	uint64_t now = mono_ns();
+	struct timeq_node *n;
+	while ((n = timeq_due(&itimers, now))) {
+		process_t *t = avl_entry(n, process_t, itimer_q);
+		if (t->itimer_interval) {
+			uint64_t step = t->itimer_interval * NS_PER_TICK, d = t->itimer_deadline_ns + step;
+			if (d <= now) d += ((now - d) / step + 1) * step;
+			t->itimer_deadline_ns = d;
+			timeq_set(&itimers, n, d);
+		} else {
+			t->itimer_deadline_ns = 0;
+			timeq_del(&itimers, n);
+		}
+		t->sig_pending |= SIG_BIT(SIGALRM);
+		tick_wake(t);
 	}
-	if (t->itimer_interval) {
-		uint64_t step = t->itimer_interval * NS_PER_TICK, d = t->itimer_deadline_ns + step;
-		if (d <= now) d += ((now - d) / step + 1) * step;
-		t->itimer_deadline_ns = d;
-		t->itimer_value = (d - now + NS_PER_TICK - 1) / NS_PER_TICK;
-	} else {
-		t->itimer_deadline_ns = 0;
-		t->itimer_value = 0;
-		sched_itimer_armed--;
-	}
-	return 1;
 }
 
 /* How much CPU a task has used lately: run_recent, +16 a tick it runs, halved
@@ -1089,23 +1073,26 @@ static void load_sample(void)
 }
 
 /* The BSP's tick is the clock, so it was never slowed; but at 1 kHz it keeps the
- * whole package out of its deep sleep states. With every CPU idle, nothing due
- * within a slow tick and no itimer counting, it runs TICK_SLOW times slower and
+ * whole package out of its deep sleep states. With every CPU idle and nothing due
+ * within two slow ticks, it runs TICK_SLOW times slower and
  * kernel_ticks moves TICK_SLOW at a time (kept aligned, so modulo users still
  * fire). Anything that needs it sooner brings it back. */
 static int bsp_may_slow(void)
 {
-	if (dh_over || sched_itimer_armed || kernel_ticks % TICK_SLOW) return 0;
+	if (kernel_ticks % TICK_SLOW) return 0;
 	for (int i = 0; i < smp_ncpus; i++) {
 		cpu_context_t *c = all_cpus[i];
 		if (!c) continue;
 		if (c->rq_head || (c->current && c->current->pid)) return 0;
 	}
-	int ok;
-	uint64_t f = spin_lock_irq(&dh_lock);
-	ok = !dh_n || dh[0].d > kernel_ticks + 2 * TICK_SLOW;
-	spin_unlock_irq(&dh_lock, f);
-	return ok;
+	uint64_t f = spin_lock_irq(&sched_lock);
+	uint64_t alarm = timeq_next(&itimers);
+	spin_lock(&sleepers_lock);
+	uint64_t wake = timeq_next(&sleepers);
+	spin_unlock(&sleepers_lock);
+	spin_unlock_irq(&sched_lock, f);
+	return wake > kernel_ticks + 2 * TICK_SLOW &&
+	       (alarm == ~0ULL || alarm > mono_ns() + 2 * TICK_SLOW * NS_PER_TICK);
 }
 
 static void bsp_fast(cpu_context_t *c)
@@ -1158,66 +1145,9 @@ void sched_tick(void)
 		arch_get_cpu_ctx()->need_resched = 1;
 	}
 
-	/* Bounded: skip the O(n) walk unless an ITIMER_REAL is counting down or a
-	 * sleeper's deadline has come due. The "wake every sleeper and re-check"
-	 * blanket is gone — every blocking primitive is event-driven (woken by its
-	 * producer) or deadline-armed. */
-	int do_itimer   = sched_itimer_armed > 0;
-	int do_deadline = dh_over && sched_next_wake && kernel_ticks >= sched_next_wake;
-	/* due sleepers in batches of 16: a 64-entry batch was 1.5 KB of the frame
-	 * this timer interrupt adds to whichever task stack it lands on */
-	for (int n = 16; !dh_over && n == 16; ) {
-		struct dh_ent due[16];
-		n = dh_pop_due(kernel_ticks, due, 16);
-		for (int i = 0; i < n; i++) {
-			process_t *t = due[i].t;
-			if (due[i].pid <= 0 || due[i].pid >= proc_cnt || proctab[due[i].pid] != t) continue;
-			if (!t->wake_deadline || kernel_ticks < t->wake_deadline) continue;
-			t->wake_deadline = 0;
-			if (t->state == PROC_SLEEPING) {
-				t->state = PROC_READY;
-				if (!t->on_cpu) runqueue_add(t);
-				arch_get_cpu_ctx()->need_resched = 1;
-			}
-		}
-	}
-	if (do_itimer || do_deadline) {
-		uint64_t next_wake = 0;   /* recompute the deadline gate while we walk */
-		uint64_t itimer_now = 0;   /* one clock read per tick, on the first armed timer */
-		process_t *sentinel = proctab[0];
-		for (process_t *t = sentinel->next; t && t != sentinel; t = t->next) {
-			if (do_itimer && t->itimer_deadline_ns) {
-				if (!itimer_now) itimer_now = mono_ns();
-				if (itimer_real_tick(t, itimer_now)) {
-					t->sig_pending |= (1ULL << (14 - 1));
-					if (t->state == PROC_SLEEPING) {
-						t->state = PROC_READY;
-						if (!t->on_cpu) runqueue_add(t);
-						arch_get_cpu_ctx()->need_resched = 1;
-					}
-				}
-			}
-			if (t->wake_deadline) {
-				if (kernel_ticks >= t->wake_deadline) {
-					t->wake_deadline = 0;
-					if (t->state == PROC_SLEEPING) {
-						t->state = PROC_READY;
-						if (!t->on_cpu) runqueue_add(t);
-						arch_get_cpu_ctx()->need_resched = 1;
-					}
-				} else if (!next_wake || t->wake_deadline < next_wake) {
-					next_wake = t->wake_deadline;
-				}
-			}
-		}
-		/* Publish the recomputed gate, but never raise it above a deadline a
-		 * concurrent poll_block (arms outside sched_lock) lowered it to mid-walk. */
-		uint64_t cur;
-		do {
-			cur = sched_next_wake;
-			if (cur && (!next_wake || cur < next_wake)) break;
-		} while (atomic_cmpxchg64(&sched_next_wake, cur, next_wake) != cur);
-	}
+	/* every other sleeper is woken by whoever it waits for */
+	for (process_t *t; (t = sleeper_due(kernel_ticks)); ) tick_wake(t);
+	itimers_tick();
 
 	spin_unlock_irq(&sched_lock, f);
 }
@@ -1534,7 +1464,8 @@ void task_sleep_unlock(spinlock_t *lock, uint64_t lock_flags) {
  * dropped (hr_compact); still full, the tick deadline, armed as well, ends the
  * sleep. */
 #define HR_CAP 64
-static struct hr_q { struct dh_ent e[HR_CAP]; int n; } hrq[MAX_CPUS];
+struct hr_ent { process_t *t; uint64_t d; int pid; };
+static struct hr_q { struct hr_ent e[HR_CAP]; int n; } hrq[MAX_CPUS];
 int hrtimer_on;
 
 static struct hr_q *hr_mine(void) { return &hrq[arch_get_cpu_ctx()->cpu_id]; }
@@ -1554,7 +1485,7 @@ static void hr_compact(struct hr_q *q)
 {
 	int m = 0;
 	for (int i = 0; i < q->n; i++) {
-		struct dh_ent e = q->e[i];
+		struct hr_ent e = q->e[i];
 		process_t *t = e.t;
 		if (e.pid <= 0 || e.pid >= proc_cnt || proctab[e.pid] != t) continue;
 		if (t->wake_ns != e.d || t->state != PROC_SLEEPING) continue;
@@ -1564,7 +1495,7 @@ static void hr_compact(struct hr_q *q)
 	}
 	q->n = 0;
 	for (int i = 0; i < m; i++) {   /* re-insert in place: slot n <= i is already read */
-		struct dh_ent e = q->e[i];
+		struct hr_ent e = q->e[i];
 		int k = q->n++;
 		while (k > 0 && q->e[(k - 1) / 2].d > e.d) { q->e[k] = q->e[(k - 1) / 2]; k = (k - 1) / 2; }
 		q->e[k] = e;
@@ -1577,13 +1508,13 @@ static int hr_push(struct hr_q *q, process_t *t, uint64_t d)
 	if (q->n >= HR_CAP) return -1;
 	int i = q->n++;
 	while (i > 0 && q->e[(i - 1) / 2].d > d) { q->e[i] = q->e[(i - 1) / 2]; i = (i - 1) / 2; }
-	q->e[i] = (struct dh_ent){ t, d, (int)t->pid };
+	q->e[i] = (struct hr_ent){ t, d, (int)t->pid };
 	return i == 0;   /* 1: the new earliest */
 }
 
-static struct dh_ent hr_pop(struct hr_q *q)
+static struct hr_ent hr_pop(struct hr_q *q)
 {
-	struct dh_ent top = q->e[0], last = q->e[--q->n];
+	struct hr_ent top = q->e[0], last = q->e[--q->n];
 	int i = 0;
 	for (;;) {
 		int a = 2 * i + 1, b = a + 1, m = i;
@@ -1620,7 +1551,7 @@ void hrtimer_run(uint64_t now)
 	if (!q->n || q->e[0].d > now) return;
 	uint64_t f = spin_lock_irq(&sched_lock);
 	while (q->n && q->e[0].d <= now) {
-		struct dh_ent e = hr_pop(q);
+		struct hr_ent e = hr_pop(q);
 		process_t *t = e.t;
 		if (e.pid <= 0 || e.pid >= proc_cnt || proctab[e.pid] != t) continue;
 		if (t->wake_ns != e.d || t->state != PROC_SLEEPING) continue;

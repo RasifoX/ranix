@@ -1937,7 +1937,7 @@ void task_exit(void)
 		p->utime_ticks = p->stime_ticks = 0;
 	}
 	p->state = PROC_DEAD;
-	if (p->itimer_value || p->itimer_deadline_ns) itimer_real_set(p, 0, 0);
+	itimer_real_set(p, 0, 0);
 
 	/* Reparent orphaned children to init (pid 1) */
 	process_t *init_proc = (proc_cnt > 1 && proctab[1]) ? proctab[1] : NULL;
@@ -2185,6 +2185,7 @@ void proc_reap(process_t *child)
 	uint64_t f = spin_lock_irq(&sched_lock);
 	if (cpid >= 0 && cpid < proc_cnt)
 		proctab[cpid] = NULL;
+	sched_timers_drop(child);
 
 	process_t **p = &proctab[0]->next;
 	while (*p && *p != child)
