@@ -5,7 +5,8 @@
 /* Sequential reads coalesce into far fewer device transfers than sectors moved,
  * proving the block-layer readahead prefetches contiguous runs. Reads the
  * seeded /mnt/seq.dat while watching the parent disk's /sys/block/<dev>/stat
- * counters. Runs only where a real disk is mounted at /mnt. */
+ * counters. What an earlier read left in the page cache is dropped first. Runs
+ * only where a real disk is mounted at /mnt. */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <string.h>
@@ -52,6 +53,7 @@ int main(void)
 
 	int fd = open("/mnt/seq.dat", O_RDONLY);
 	CHECK(fd >= 0);
+	posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
 	char buf[4096];
 	long long total = 0, n;
 	while ((n = read(fd, buf, sizeof(buf))) > 0) total += n;

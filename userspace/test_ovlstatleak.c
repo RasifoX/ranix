@@ -48,6 +48,19 @@ static int lsall(void)
 	return n;
 }
 
+/* what this run or an unfinished one before it left: the overlay would keep
+ * /mnt busy, and the upper layer's whiteout hides a file from the next run */
+static void clean(void)
+{
+	char p[64];
+	umount("/tmp/ovm");
+	for (int i = 1; i <= N; i++) { snprintf(p, sizeof p, "/mnt/ovl-l/f%d", i); unlink(p); }
+	rmdir("/mnt/ovl-l");
+	unlink("/tmp/ovu/f1");
+	rmdir("/tmp/ovw/work");
+	rmdir("/tmp/ovu"); rmdir("/tmp/ovw"); rmdir("/tmp/ovm");
+}
+
 int main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
@@ -56,6 +69,8 @@ int main(void)
 	if (stat("/mnt", &ms) || stat("/", &rs) || ms.st_dev == rs.st_dev || mnt_dev("/mnt", dev, sizeof dev)) { puts("SKIP no ext4 disk at /mnt\nOK"); return 0; }
 	if (live() < 0) { puts("SKIP no kmalloc_live\nOK"); return 0; }
 	if (mnt_make_rw("/mnt", dev)) { puts("SKIP /mnt stays read-only\nOK"); return 0; }
+	atexit(clean);
+	clean();
 	mkdir("/mnt/ovl-l", 0755);
 	char p[64];
 	for (int i = 1; i <= N; i++) {
@@ -80,7 +95,7 @@ int main(void)
 	if (pipe(pp)) return 1;
 	pid_t c = fork();
 	if (c == 0) {
-		if (setgid(65534) || setuid(65534)) _exit(1);
+		if (setgid(65534) || setuid(65534)) _exit(1);   /* every way out is _exit: clean() is the parent's */
 		long r[3];
 		r[0] = live();
 		for (int k = 1; k <= 2; k++) {
@@ -97,9 +112,6 @@ int main(void)
 	if (read(pp[0], out, sizeof out) != sizeof out) { puts("FAIL child"); return 1; }
 	waitpid(c, NULL, 0);
 	printf("round 1 kmalloc_live %+ld, round 2 %+ld, readdir names %d\n", out[0], out[1], names);
-	umount("/tmp/ovm");
-	for (int i = 1; i <= N; i++) { snprintf(p, sizeof p, "/mnt/ovl-l/f%d", i); unlink(p); }
-	rmdir("/mnt/ovl-l");
 	if (out[1] > 1000) { printf("FAIL the second round kept %ld allocations: lookups through the overlay leak\n", out[1]); return 1; }
 	puts("OK");
 	return 0;
