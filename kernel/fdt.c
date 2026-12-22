@@ -137,7 +137,7 @@ int fdt_by_phandle(uint32_t phandle)
     return n;
 }
 
-static int node_enabled(int node)
+int fdt_enabled(int node)
 {
     const char *s = fdt_prop(node, "status", NULL);
     return !s || strcmp(s, "okay") == 0 || strcmp(s, "ok") == 0;
@@ -149,7 +149,7 @@ int fdt_find_compatible(int after, const char *compat)
         uint32_t len, i = 0;
         const char *list = fdt_prop(n, "compatible", &len);
         while (list && i < len && strcmp(list + i, compat) != 0) i += (uint32_t)strlen(list + i) + 1;
-        if (list && i < len && node_enabled(n)) return n;
+        if (list && i < len && fdt_enabled(n)) return n;
     }
     return -1;
 }
@@ -205,12 +205,16 @@ static int node_name_match(const char *node, const char *name)
     return strncmp(node, name, n) == 0 && (node[n] == '\0' || node[n] == '@');
 }
 
-static int top_node(const char *name, int after)
+static int find_child(int parent, const char *name, int after)
 {
-    int root = fdt_next(-1), n = fdt_child(root, after);
-    while (n >= 0 && !node_name_match(fdt_name(n), name)) n = fdt_child(root, n);
+    int n = fdt_child(parent, after);
+    while (n >= 0 && !node_name_match(fdt_name(n), name)) n = fdt_child(parent, n);
     return n;
 }
+
+int fdt_find(int parent, const char *name) { return find_child(parent, name, -1); }
+
+static int top_node(const char *name, int after) { return find_child(fdt_next(-1), name, after); }
 
 const void *fdt_get_prop(const char *path, const char *prop_name, uint32_t *out_len)
 {
@@ -299,20 +303,26 @@ static void parse_info(void)
 
 /* ── public API ──────────────────────────────────────────── */
 
+int fdt_open(void *dtb_addr)
+{
+    const fdt_header_t *hdr = dtb_addr;
+    if (!hdr || be32(&hdr->magic) != FDT_MAGIC) return -1;
+    _dtb = dtb_addr;
+    _dtb_phys = (uint64_t)(uintptr_t)dtb_addr;
+    return 0;
+}
+
 int fdt_init(void *dtb_addr)
 {
     if (!dtb_addr)
         return -1;
 
-    fdt_header_t *hdr = (fdt_header_t *)dtb_addr;
-    if (be32(&hdr->magic) != FDT_MAGIC) {
+    if (fdt_open(dtb_addr) != 0) {
     #ifndef __x86_64__
-    	kprintf(KERN_ERR "fdt: bad magic: 0x%x\n", be32(&hdr->magic));
+    	kprintf(KERN_ERR "fdt: bad magic: 0x%x\n", be32(dtb_addr));
     #endif
     	return -1;
     }
-    _dtb = dtb_addr;
-    _dtb_phys = (uint64_t)(uintptr_t)dtb_addr;
 
     parse_info();
 

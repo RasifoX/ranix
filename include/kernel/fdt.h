@@ -45,6 +45,7 @@ typedef struct {
     char     compatible[64];
 } fdt_info_t;
 
+int         fdt_open(void *dtb_addr);            /* the tree readable by its nodes and no more, for a board's console */
 int         fdt_init(void *dtb_addr);
 fdt_info_t *fdt_get_info(void);
 void        fdt_foreach_mem_region(void (*cb)(uint64_t, uint64_t, void *), void *ud);
@@ -58,6 +59,8 @@ int         fdt_next(int node);                  /* in the tree's order; after -
 int         fdt_parent(int node);
 int         fdt_child(int parent, int after);    /* its first child (after -1), or the one past after */
 const char *fdt_name(int node);                  /* with its unit address */
+int         fdt_find(int parent, const char *name);  /* its first child of that name, unit address aside */
+int         fdt_enabled(int node);               /* no status, or "okay" */
 int         fdt_by_phandle(uint32_t phandle);
 int         fdt_find_compatible(int after, const char *compat);   /* past after, enabled ones only */
 const void *fdt_prop(int node, const char *name, uint32_t *len);
