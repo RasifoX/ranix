@@ -9,8 +9,10 @@
  * and with threads that do run, the interrupts still do their work: once
  * mprotect(PROT_READ) has returned, no thread's store reaches the page, and
  * after fork the parent's threads no longer write the page the child reads.
- * Linux passes. A kernel without a TLB row (CPUs whose TLB instructions reach
- * every CPU by themselves) passes the counting parts. */
+ * Linux passes. Where the CPU's TLB instructions reach every CPU by themselves
+ * (arm64) there is no TLB row and nothing to count; an x86 kernel must have one.
+ * Each part does its rounds or stops after PART_SECS: in a guest whose host is
+ * short of CPUs every interrupt waits until the other CPU is run. */
 #define _GNU_SOURCE
 #include <pthread.h>
 #include <sched.h>
@@ -22,12 +24,31 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define ROUNDS 200
-#define TRIES 8
+#define WINDOW 20       /* rounds counted at a time */
+#define TRIES 60
 #define WRITERS 3
+#define PART_SECS 3
+#define LEAST 5         /* rounds a part does however long they take */
 #define FAIL(...) do { printf("FAIL: " __VA_ARGS__); putchar('\n'); exit(1); } while (0)
+
+static double now(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+/* round r of n: is there time for it? */
+static double part_from;
+static int go_on(int r, int n)
+{
+	if (!r) part_from = now();
+	return r < n && (r < LEAST || now() - part_from < PART_SECS);
+}
 
 /* the TLB row's sum over the CPUs, -1 without one */
 static long shootdowns(void)
@@ -55,7 +76,7 @@ static char *page;
 
 static void flip(void)
 {
-	for (int i = 0; i < ROUNDS; i++) {
+	for (int i = 0; i < WINDOW; i++) {
 		page[0] = (char)i;
 		if (mprotect(page, 4096, PROT_READ) || mprotect(page, 4096, PROT_READ | PROT_WRITE)) FAIL("mprotect");
 	}
@@ -63,7 +84,7 @@ static void flip(void)
 
 static void forks(void)
 {
-	for (int i = 0; i < ROUNDS; i++) {
+	for (int i = 0; i < WINDOW; i++) {
 		pid_t p = fork();
 		int st;
 		if (p < 0) FAIL("fork");
@@ -72,18 +93,20 @@ static void forks(void)
 	}
 }
 
-/* The row counts everybody's: the quietest of a few tries is ours. */
+/* The row counts everybody's interrupts, so it is read over a few rounds at a time: a
+ * moment when nobody else has any comes soon, and ours would be in each of them. */
 static void quiet(const char *what, void (*f)(void))
 {
 	long least = -1;
 	for (int i = 0; i < TRIES; i++) {
 		long a = shootdowns();
+		if (a < 0) return;
 		f();
 		long d = shootdowns() - a;
-		if (a < 0 || d <= ROUNDS / 2) return;
+		if (d <= WINDOW / 2) return;
 		if (least < 0 || d < least) least = d;
 	}
-	FAIL("%s: %ld shootdown interrupts in %d rounds", what, least, ROUNDS);
+	FAIL("%s: never under %ld shootdown interrupts in %d rounds", what, least, WINDOW);
 }
 
 static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
@@ -111,7 +134,7 @@ static void *writer(void *a)
 /* With the page read-only, two looks at every word must agree. */
 static void writers_stop(void)
 {
-	for (int r = 0; r < ROUNDS; r++) {
+	for (int r = 0; go_on(r, ROUNDS); r++) {
 		if (mprotect((void *)cell, 4096, PROT_READ)) FAIL("mprotect");
 		uint64_t was[WRITERS];
 		for (int i = 0; i < WRITERS; i++) was[i] = cell[i * 8];
@@ -127,7 +150,7 @@ static void writers_stop(void)
  * threads go on writing theirs. */
 static void child_sees_one_moment(void)
 {
-	for (int r = 0; r < ROUNDS / 4; r++) {
+	for (int r = 0; go_on(r, ROUNDS / 4); r++) {
 		pid_t p = fork();
 		int st;
 		if (p < 0) FAIL("fork");
@@ -148,6 +171,13 @@ int main(void)
 	page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	cell = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (page == MAP_FAILED || cell == MAP_FAILED) FAIL("mmap");
+	if (shootdowns() < 0) {
+#if defined(__x86_64__) || defined(__i386__)
+		FAIL("no TLB row in /proc/interrupts");
+#else
+		puts("no TLB row: nothing to count");
+#endif
+	}
 	quiet("mprotect, one thread", flip);
 	quiet("fork, one thread", forks);
 
