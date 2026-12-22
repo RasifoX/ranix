@@ -398,9 +398,8 @@ static long access_check(const char *kp, int mode, int flags)
 	vfs_stat_t vs = {0};
 	int sr = (flags & AT_SYMLINK_NOFOLLOW) ? vfs_lstat(kp, &vs) : vfs_stat(kp, &vs);
 	if (sr != 0) return -ENOENT;
-	/* a write to a file, directory or link on a read-only mount is EROFS,
-	 * before any permission bit and for root too (Linux inode_permission) */
-	if ((mode & 2) && (S_ISREG(vs.mode) || S_ISDIR(vs.mode) || S_ISLNK(vs.mode))) {
+	/* before any permission bit and for root too (Linux inode_permission) */
+	if ((mode & 2) && vfs_ro_applies(vs.mode)) {
 		unsigned long fl = (flags & AT_SYMLINK_NOFOLLOW) ? vfs_parent_mnt_flags(kp) : vfs_path_mnt_flags(kp);
 		if (fl & MS_RDONLY) return -EROFS;
 	}
@@ -458,12 +457,13 @@ static long sys_truncate(const char *path, off_t len)
 	if (!kp) return -ENOMEM;
 	int r = resolve_path_existing(kp, AT_FDCWD, path);
 	if (r) return r;
-	if (vfs_path_mnt_flags(kp) & MS_RDONLY) return -EROFS;
+	unsigned long mfl = vfs_path_mnt_flags(kp);
 	vfs_dentry_t *de = vfs_dentry_resolve(kp);
 	if (!de || !de->inode) return -ENOENT;
-	if (vfs_dentry_readonly(de)) return -EROFS;
 	vfs_inode_t *in = de->inode;
 	if (S_ISDIR(in->mode)) return -EISDIR;
+	if (!S_ISREG(in->mode)) return -EINVAL;
+	if ((mfl & MS_RDONLY) || vfs_dentry_readonly(de)) return -EROFS;
 	r = vfs_may_write(in);
 	if (!r) r = vfs_ll_check_dentry(de, LANDLOCK_ACCESS_FS_TRUNCATE);
 	if (r) return r;

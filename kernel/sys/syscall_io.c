@@ -1306,7 +1306,7 @@ static int reopen_check(vfs_file_t *of, int flags)
 	int writes = want != O_RDONLY || (flags & O_TRUNC);
 	if (flags & O_DIRECTORY) return -ENOTDIR;                 /* only regular files come here */
 	if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) return -EEXIST;
-	if (writes && (of->mnt_flags & MS_RDONLY)) return -EROFS;
+	if (writes && (of->mnt_flags & MS_RDONLY) && vfs_ro_applies(of->inode->mode)) return -EROFS;
 	if (writes && vfs_inode_write_busy(of->inode)) return -ETXTBSY;   /* swap's blocks, a running image */
 	int r = vfs_may_open(of->inode, (flags & O_TRUNC) && want == O_RDONLY ? O_RDWR : want);
 	if (!r) r = vfs_open_iflags_refused(of->inode, flags);

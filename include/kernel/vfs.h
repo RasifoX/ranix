@@ -990,6 +990,11 @@ vfs_dentry_t *vfs_dentry_create(vfs_dentry_t *parent, const char *name, vfs_inod
 /* extended attributes — generic per-inode key/value store */
 #define XATTR_CREATE  1   /* fail (EEXIST) if the attribute already exists */
 #define XATTR_REPLACE 2   /* fail (ENODATA) if the attribute does not exist */
+/* A read-only mount keeps files, directories and links from being written. A
+ * device, FIFO or socket on it only names something that is elsewhere: it opens
+ * for writing as on any mount (sandboxes give programs a read-only /dev). */
+static inline int vfs_ro_applies(uint32_t mode) { return S_ISREG(mode) || S_ISDIR(mode) || S_ISLNK(mode); }
+
 int     vfs_inode_setxattr(vfs_inode_t *in, const char *name, const void *val, size_t len, int flags);
 ssize_t vfs_inode_getxattr(vfs_inode_t *in, const char *name, void *val, size_t size);
 ssize_t vfs_inode_listxattr(vfs_inode_t *in, char *list, size_t size);

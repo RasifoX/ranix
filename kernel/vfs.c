@@ -1717,7 +1717,7 @@ static void mount_unhold(vfs_mount_t *m)
  * held by an open file): sb_prepare_remount_readonly says EBUSY while any is. */
 static void mount_writer_take(vfs_file_t *f)
 {
-	if (!f->mnt || (f->flags & O_PATH) || !(f->flags & 3)) return;
+	if (!f->mnt || (f->flags & O_PATH) || !(f->flags & 3) || !vfs_ro_applies(f->inode->mode)) return;
 	atomic_fetch_add32((volatile uint32_t *)&f->mnt->writers, 1);
 	f->mnt_writer = 1;
 }
@@ -4934,7 +4934,7 @@ static int open_refused(vfs_inode_t *inode, int flags, unsigned long mflags, int
 }
 
 static int open_create(const char *path, uid_t uid, gid_t gid, mode_t umask, mode_t mode,
-                       char *rp, int raced, vfs_dentry_t **dp, vfs_inode_t **inp, vfs_inode_t **held)
+                       char *rp, int raced, unsigned long mflags, vfs_dentry_t **dp, vfs_inode_t **inp, vfs_inode_t **held)
 {
 	/* find parent directory */
 	const char *fname;
@@ -4951,7 +4951,7 @@ static int open_create(const char *path, uid_t uid, gid_t gid, mode_t umask, mod
 	}
 	if (!parent || !parent->inode || !parent->inode->iops) { kfree(dir_path); return -ENOENT; }
 	if (not_dir(parent)) { kfree(dir_path); return -ENOTDIR; }
-	if (vfs_dentry_readonly(parent)) { kfree(dir_path); return -EROFS; } /* EROFS */
+	if ((mflags & MS_RDONLY) || vfs_dentry_readonly(parent)) { kfree(dir_path); return -EROFS; }
 
 	int pr = vfs_check_perm(parent->inode, MAY_WRITE | MAY_EXEC, uid, gid);
 	if (!pr) pr = ll_check(parent, LANDLOCK_ACCESS_FS_MAKE_REG);
@@ -5148,14 +5148,8 @@ again:;
 		d = opath_link_dir(path);
 		goto make_file;
 	}
-	if (mflags & MS_RDONLY) {
-		int acc = flags & 3;
-		if (acc == O_WRONLY || acc == O_RDWR || (flags & (O_CREAT | O_TRUNC))) {
-			if (vfs_dentry_is_volatile(d)) vfs_inode_free(d->inode);
-			return -EROFS;
-		}
-	}
 	if (tmpfile) {
+		if (mflags & MS_RDONLY) return -EROFS;
 		/* Landlock: the nameless file is opened beneath d, by its access mode
 		 * (MAKE_REG is open_tmpfile's own check) */
 		if (task_current() && task_current()->landlock && d) {
@@ -5182,7 +5176,7 @@ again:;
 		 * (LTP creat06) */
 		if (!(flags & O_EXCL) && task_current()->walk_err == ELOOP) return -ELOOP;
 
-		int cr = open_create(path, uid, gid, umask, mode, rp, raced, &d, &inode, &held);
+		int cr = open_create(path, uid, gid, umask, mode, rp, raced, mflags, &d, &inode, &held);
 		if (cr == 1) { raced = 1; goto again; }
 		if (cr && (flags & O_EXCL)) {
 			/* the name is there, a link the walk could not follow (dangling, or
@@ -5204,11 +5198,15 @@ again:;
 			if (vfs_lstat(path, &ls) == 0 && S_ISLNK(ls.mode)) return -ELOOP;
 		}
 		int acc = flags & 3; /* O_ACCMODE */
-		if ((acc != 0 || (flags & O_TRUNC)) && vfs_dentry_readonly(d)) return -EROFS;
-		if ((acc != 0 || (flags & O_TRUNC)) && inode->swapfile) return -ETXTBSY;   /* swap owns its blocks */
 		/* O_TRUNC is a write, even with O_RDONLY (Linux build_open_flags, may_open) */
 		int trunc = (flags & O_TRUNC) != 0;
 		if (S_ISDIR(inode->mode) && (acc == 1 || acc == 2 || trunc)) return -EISDIR;
+		if ((acc != 0 || trunc) && vfs_ro_applies(inode->mode) &&
+		    ((mflags & MS_RDONLY) || vfs_dentry_readonly(d))) {
+			if (vfs_dentry_is_volatile(d)) vfs_inode_free(inode);
+			return -EROFS;
+		}
+		if ((acc != 0 || trunc) && inode->swapfile) return -ETXTBSY;   /* swap owns its blocks */
 		/* O_CREAT names a file: a directory there, or a link to one, is EISDIR
 		 * even for reading (Linux, LTP open11) */
 		if (S_ISDIR(inode->mode) && (flags & O_CREAT)) return -EISDIR;
