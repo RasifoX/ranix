@@ -29,4 +29,7 @@ typedef struct {
 	uint64_t __unused[3];
 } linux_stat_t;
 
+/* struct semid64_ds here has a spare word after each time (kernel/sysvipc.h) */
+#define ARCH_SEMID_TIME_PAD(name) uint64_t name;
+
 #endif

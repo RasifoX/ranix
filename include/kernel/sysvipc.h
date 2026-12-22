@@ -6,6 +6,7 @@
 #define KERNEL_SYSVIPC_H
 
 #include <uapi/types.h>
+#include <asm/stat.h>   /* the ABI's exceptions to the generic layouts */
 
 struct vfs_inode;
 
@@ -24,7 +25,7 @@ typedef struct {
 } sysvipc_row_t;
 
 /* The 64-bit layouts of struct ipc64_perm (48 bytes), shmid64_ds, semid64_ds and
- * msqid64_ds, as x86_64 and aarch64 have them: what kernel/sys/syscall_ipc.c
+ * msqid64_ds, as the generic ABI has them: what kernel/sys/syscall_ipc.c
  * fills and reads. An ABI that lays them out its own way (mips o32) converts at
  * the user boundary: arch_ipc_ds_out / arch_ipc_ds_in, kind SYSVIPC_*; 0 or
  * -EFAULT. The default copies them as they are (kernel/optional.c). */
@@ -45,12 +46,17 @@ typedef struct {
     uint64_t   _u4, _u5;
 } shmid_ds_t;
 
+/* x86_64's semid64_ds has a spare word after each time (asm/stat.h), the
+ * generic one has none */
+#ifndef ARCH_SEMID_TIME_PAD
+#define ARCH_SEMID_TIME_PAD(name)
+#endif
 typedef struct {
     ipc_perm_t sem_perm;
     int64_t    sem_otime;
-    uint64_t   _u1;
+    ARCH_SEMID_TIME_PAD(_u1)
     int64_t    sem_ctime;
-    uint64_t   _u2;
+    ARCH_SEMID_TIME_PAD(_u2)
     uint64_t   sem_nsems;
     uint64_t   _u3, _u4;
 } semid_ds_t;
