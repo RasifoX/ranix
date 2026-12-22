@@ -78,7 +78,10 @@
  * (SD_TIMEOUT). 10 s timed out a read on a host running three emulated
  * machines, and the error reached systemd as a page of zeros. */
 #define AHCI_CMD_TIMEOUT_NS 30000000000ULL
-#define AHCI_SPIN_NS  20000ULL   /* the issuer watches this long before it sleeps */
+#define AHCI_SPIN_NS  20000ULL   /* the issuer watches this long before it sleeps, where that pays */
+#define AHCI_SIZES    10         /* no data, then a power of two sectors: up to 256 */
+#define AHCI_PAYS     64         /* of 256: one watched command in four ended meanwhile */
+#define AHCI_LOOK     16         /* where it does not, one command in so many is watched, to see a change */
 #define BOUNCE_ORDER  5       /* 128 KB = 256 sectors per transfer */
 #define BOUNCE_BYTES  (1u << (12 + BOUNCE_ORDER))
 
@@ -130,6 +133,9 @@ typedef struct ahci_port {
 	spinlock_t   wlock;
 	wait_queue_t wq;
 	uint64_t     n_irq, n_sleep;
+	/* Reads and writes by size: of 256 watched, how many ended while they were (a
+	 * moving average), and the commands since the last one watched. */
+	struct { uint16_t quick; uint8_t since; } watch[2][AHCI_SIZES];
 
 	/* One command slot and one bounce buffer: one transfer at a time. A mutex,
 	 * as the issuer may sleep for its completion; the block layer calls in
@@ -246,6 +252,21 @@ static int ahci_cmd_failed(ahci_t *a, int rc, uint64_t lba)
 	return rc == -ETIMEDOUT ? rc : -1;
 }
 
+/* How long to watch for the end of this command. A disk that answers later than
+ * that costs a CPU for nothing: it is only looked at now and then. */
+static uint64_t ahci_watch_ns(ahci_t *a, int write, int size)
+{
+	if (a->watch[write][size].quick < AHCI_PAYS && ++a->watch[write][size].since < AHCI_LOOK) return 0;
+	a->watch[write][size].since = 0;
+	return AHCI_SPIN_NS;
+}
+
+static void ahci_watched(ahci_t *a, int write, int size, int ended)
+{
+	uint16_t *q = &a->watch[write][size].quick;
+	*q = (uint16_t)(*q - *q / 8 + (ended ? 32 : 0));
+}
+
 /* Issue one ATA command and wait for completion. write picks the
  * PRDT direction; count sectors move to or from data, a physical address: the
  * bounce, or where the caller has them. The registers go as tf gives them. */
@@ -307,12 +328,13 @@ static int ahci_cmd_raw(ahci_t *a, const ata_taskfile_t *tf, uint32_t count, int
 	p[0x38 / 4] = 1u << slot;                          /* PxCI */
 
 	/* Completion. A cached read is back in microseconds, so a short spin
-	 * first; then, with the interrupt, the issuer sleeps and the CPU is free.
+	 * first where it pays; then, with the interrupt, the issuer sleeps and the CPU is free.
 	 * It spun the whole time with interrupts off: dpkg on Casper spent 94% of
 	 * its samples in this loop, the other CPUs waited on the lock, and a ^C
 	 * was not taken until the disk was done (12-19). */
 	int sleepy = a->hba->irq >= 0 && sched_running_now() && irq_was_on();
-	uint64_t start = sleepy ? mono_ns() : 0;
+	int size = count ? 32 - __builtin_clz(count) : 0, slept = 0;
+	uint64_t start = sleepy ? mono_ns() : 0, watch = sleepy ? ahci_watch_ns(a, write, size) : 0;
 	int rc;
 	g = 0;
 	while (!(rc = ahci_ended(a, slot, fis_ends, !fis_ends || (!sleepy && g % 16 == 0)))) {
@@ -322,16 +344,18 @@ static int ahci_cmd_raw(ahci_t *a, const ata_taskfile_t *tf, uint32_t count, int
 			continue;
 		}
 		uint64_t now = mono_ns();
-		if (now - start < AHCI_SPIN_NS) { cpu_relax(); continue; }
+		if (now - start < watch) { cpu_relax(); continue; }
 		if (now - start > AHCI_CMD_TIMEOUT_NS) { rc = -ETIMEDOUT; break; }
 		uint64_t f = spin_lock_irq(&a->wlock);
 		if ((rc = ahci_ended(a, slot, fis_ends, !fis_ends))) { spin_unlock_irq(&a->wlock, f); break; }
 		a->n_sleep++;
+		slept = 1;
 		/* 2 ms at most, then the registers: a lost interrupt costs no more than that */
 		sleep_on_locked_until_ns(&a->wq, &a->wlock, f, now + 2000000ULL);
 		if ((rc = ahci_ended(a, slot, fis_ends, !fis_ends || mono_ns() - now >= 2000000ULL))) break;
 	}
 	if (rc < 0) return ahci_cmd_failed(a, rc, lba);
+	if (watch) ahci_watched(a, write, size, !slept);
 	a->ready = 1;
 	return 0;
 }
