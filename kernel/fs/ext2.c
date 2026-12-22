@@ -6471,7 +6471,10 @@ int ext2_mount(vfs_mount_t *mnt, void *data)
 
 void ext2_register(void)
 {
-	vfs_register_fs("ext2", ext2_mount);
-	vfs_register_fs("ext3", ext2_mount);   /* ext2 with a journal, which this replays */
-	vfs_register_fs("ext4", ext2_mount);   /* ext4 is ext2-compatible */
+	static vfs_fstype_t types[] = {
+		{ .name = "ext2", .props = FS_ON_DISK, .fill = ext2_mount },
+		{ .name = "ext3", .props = FS_ON_DISK, .fill = ext2_mount },   /* ext2 with a journal, which this replays */
+		{ .name = "ext4", .props = FS_ON_DISK, .fill = ext2_mount },   /* ext4 is ext2-compatible */
+	};
+	for (size_t i = 0; i < sizeof types / sizeof types[0]; i++) vfs_register_fstype(&types[i]);
 }

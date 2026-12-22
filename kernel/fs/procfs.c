@@ -846,11 +846,7 @@ static int fill_proc_filesystems(char *buf, size_t sz)
 	for (int i = 0; ; i++) {
 		const char *name = vfs_fstype_name(i);
 		if (!name) break;
-		/* block-backed filesystems omit the "nodev" tag */
-		static const char *const BLK[] = {"ext2", "ext3", "ext4", "vfat", "fat", "msdos", "exfat", "ntfs", "iso9660", "iso", NULL};
-		int blk = 0;
-		for (int k = 0; BLK[k]; k++) blk |= !strcmp(name, BLK[k]);
-		if (!blk) pb_str(&b, "nodev");
+		if (!(vfs_fstype_props(name) & FS_ON_DISK)) pb_str(&b, "nodev");
 		pb_char(&b, '\t');
 		pb_str(&b, name);
 		pb_char(&b, '\n');

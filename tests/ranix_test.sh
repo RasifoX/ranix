@@ -295,6 +295,7 @@ check "c-klog"           "OK"      "$(timeout 20 /bin/test_klog 2>/dev/null | ta
 # the new mount API (fsopen/fsconfig/fsmount/move_mount/open_tree/mount_setattr): systemd 258+ credentials
 check "c-mountapiargs"   "OK"      "$(timeout 20 /bin/test_mountapiargs 2>&1 | grep -E '^(FAIL|OK)' | tail -5 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-newmount"       "OK"      "$(timeout 20 /bin/test_newmount 2>&1 | grep -E '^(FAIL|OK)' | tail -5 | tr '\n' ' ' | sed 's/ *$//')"
+check "c-mountdata"      "OK"      "$(timeout 30 /bin/test_mountdata 2>&1 | grep -E '^(FAIL|OK)' | tail -5 | tr '\n' ' ' | sed 's/ *$//')"
 # hung-task detector (khungtaskd): the boot self-test drives it against a
 # synthetic blocked task and emits a marker. Prove DETECTION works (the loud
 # report fired) without any task actually wedging the kernel.

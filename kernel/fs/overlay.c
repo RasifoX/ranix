@@ -11,6 +11,7 @@
 #include <kernel/sync.h>
 #include <kernel/errno.h>
 #include <kernel/fs_struct.h>
+#include <kernel/pathbuf.h>
 
 /*
  * overlayfs — read-through union of a read-only lower and a writable upper.
@@ -505,24 +506,21 @@ static vfs_iops_t ovl_iops = {
 
 /* ── mount ───────────────────────────────────────────────── */
 
-/* extract opt=VALUE (value terminated by ',' or end) into out */
+/* The value of option key, up to its ',' or the end, in out: 1, 0 when it is
+ * not given, or -ENAMETOOLONG when out has no room for all of it */
 static int get_opt(const char *opts, const char *key, char *out, size_t sz)
 {
-	if (!opts) return -1;
 	size_t klen = strlen(key);
-	const char *p = opts;
-	while (*p) {
-		if (strncmp(p, key, klen) == 0 && p[klen] == '=') {
-			p += klen + 1;
-			size_t i = 0;
-			while (*p && *p != ',' && i < sz - 1) out[i++] = *p++;
-			out[i] = '\0';
-			return 0;
-		}
-		while (*p && *p != ',') p++;
-		while (*p == ',') p++;
+	for (const char *p = opts, *e; p && *p; p = *e ? e + 1 : e) {
+		for (e = p; *e && *e != ','; e++) ;
+		if (strncmp(p, key, klen) != 0 || p[klen] != '=') continue;
+		p += klen + 1;
+		if ((size_t)(e - p) >= sz) return -ENAMETOOLONG;
+		memcpy(out, p, (size_t)(e - p));
+		out[e - p] = '\0';
+		return 1;
 	}
-	return -1;
+	return 0;
 }
 
 static void ovl_get_sb(void *priv)
@@ -549,13 +547,13 @@ static void ovl_kill_sb(void *priv)
 
 /* A layer named relative to the mounter's cwd, as Linux's kern_path on the
  * option: made absolute here (LTP gives "lowerdir=mntpoint/lower" and every
- * overlay test it has broke with EINVAL). 0, or -1 when it does not fit. */
+ * overlay test it has broke with EINVAL). 0, or -ENAMETOOLONG. */
 static int ovl_abs(char *path, size_t sz)
 {
 	if (path[0] == '/') return 0;
 	fs_path_t *cwd = fs_cwd_get(task_current()->fs);
 	size_t cl = strlen(cwd->s), pl = strlen(path);
-	int r = -1;
+	int r = -ENAMETOOLONG;
 	if (cl + 1 + pl < sz) {
 		memmove(path + cl + 1, path, pl + 1);
 		memcpy(path, cwd->s, cl);
@@ -567,24 +565,32 @@ static int ovl_abs(char *path, size_t sz)
 	return r;
 }
 
+/* The directory option key names: 1 and its dentry in *d, 0 when it is not
+ * given, or why there is none (-ENOENT, -EINVAL for a file, ...) */
+static int ovl_layer(const char *opts, const char *key, vfs_dentry_t **d)
+{
+	PATHBUF(path);
+	*d = NULL;
+	if (!path) return -ENOMEM;
+	int r = get_opt(opts, key, path, PATH_MAX);
+	if (r > 0 && ovl_abs(path, PATH_MAX)) r = -ENAMETOOLONG;
+	if (r <= 0) return r;
+	*d = vfs_dentry_resolve(path);
+	if (!*d || !(*d)->inode) return -ENOENT;
+	return S_ISDIR((*d)->inode->mode) ? 1 : -EINVAL;
+}
+
+/* lowerdir=, and upperdir= for one that can be written. workdir= is taken and
+ * not used: no rename needs a second directory yet. */
 int overlay_mount(vfs_mount_t *mnt, void *data)
 {
-	char lower[192], upper[192], work[192];
-	if (get_opt((const char *)data, "lowerdir", lower, sizeof(lower)) != 0) return -1;
-	int have_upper = (get_opt((const char *)data, "upperdir", upper, sizeof(upper)) == 0);
-	(void)get_opt((const char *)data, "workdir", work, sizeof(work));   /* parsed; unused (no rename-exchange yet) */
-	if (ovl_abs(lower, sizeof(lower)) || (have_upper && ovl_abs(upper, sizeof(upper)))) return -1;
-
-	vfs_dentry_t *ld = vfs_dentry_resolve(lower);
-	if (!ld || !ld->inode || !S_ISDIR(ld->inode->mode)) return -1;
-	vfs_dentry_t *ud = NULL;
-	if (have_upper) {
-		ud = vfs_dentry_resolve(upper);
-		if (!ud || !ud->inode || !S_ISDIR(ud->inode->mode)) return -1;
-	}
+	vfs_dentry_t *ld, *ud;
+	int r = ovl_layer(data, "lowerdir", &ld);
+	if (r <= 0) return r ? r : -EINVAL;
+	if ((r = ovl_layer(data, "upperdir", &ud)) < 0) return r;
 
 	ovl_sb_t *sb = kmalloc(sizeof(*sb));
-	if (!sb) return -1;
+	if (!sb) return -ENOMEM;
 	memset(sb, 0, sizeof(*sb));
 	sb->lock = (spinlock_t)SPINLOCK_INIT;
 	sb->refcount = 1;
@@ -592,10 +598,10 @@ int overlay_mount(vfs_mount_t *mnt, void *data)
 	sb->upper_root = ud ? ud->inode : NULL;
 
 	vfs_inode_t *root = ovl_make_inode(sb, sb->upper_root, sb->lower_root, sb->upper_root, "");
-	if (!root) { kfree(sb); return -1; }
+	if (!root) { kfree(sb); return -ENOMEM; }
 
 	vfs_dentry_t *root_dentry = vfs_dentry_create(NULL, "/", root);
-	if (!root_dentry) { kfree(root->priv); kfree(root); kfree(sb); return -1; }
+	if (!root_dentry) { kfree(root->priv); kfree(root); kfree(sb); return -ENOMEM; }
 
 	/* the layers' inodes stay referenced until the last unmount */
 	sb->lower_dent = ld;

@@ -177,6 +177,7 @@ void vfs_inode_free(vfs_inode_t *in)
 }
 void vfs_defer(vfs_deferred_t *d) { d->fn(d); }   /* no walk can be in flight here */
 void vfs_register_fs(const char *name, int (*mount)(vfs_mount_t *, void *)) { (void)name; (void)mount; }
+void vfs_register_fstype(vfs_fstype_t *ft) { (void)ft; }
 void vm_unmap_file_beyond(struct vfs_inode *in, uint64_t len) { (void)in; (void)len; }
 gid_t vfs_new_inode_gid(mode_t dmode, gid_t dgid, mode_t *mode) { (void)dmode; (void)mode; return dgid; }
 

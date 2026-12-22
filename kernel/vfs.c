@@ -2449,35 +2449,38 @@ static void notify_file(vfs_file_t *f, uint32_t mask)
 
 /* ── filesystem type registry ────────────────────────────── */
 
-typedef struct vfs_fstype {
-	const char        *name;
-	int               (*fill)(vfs_mount_t *mnt, void *data);
-	struct vfs_fstype *next;
-} vfs_fstype_t;
-
 static vfs_fstype_t *fstype_list = NULL;
 
-/* Is fstype a filesystem this kernel has (what /proc/filesystems lists)? */
-int vfs_fstype_known(const char *name)
+/* The type named name, or NULL. A type once registered stays. */
+static const vfs_fstype_t *fstype_find(const char *name)
 {
 	uint64_t f = spin_lock_irq(&vfs_lock);
-	int known = 0;
-	for (vfs_fstype_t *ft = fstype_list; ft && !known; ft = ft->next)
-		known = strcmp(ft->name, name) == 0;
+	const vfs_fstype_t *ft = fstype_list;
+	while (ft && strcmp(ft->name, name) != 0) ft = ft->next;
 	spin_unlock_irq(&vfs_lock, f);
-	return known;
+	return ft;
+}
+
+int vfs_fstype_props(const char *name)
+{
+	const vfs_fstype_t *ft = fstype_find(name);
+	return ft ? (int)ft->props : -ENODEV;
+}
+
+void vfs_register_fstype(vfs_fstype_t *ft)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	ft->next    = fstype_list;
+	fstype_list = ft;
+	spin_unlock_irq(&vfs_lock, f);
 }
 
 void vfs_register_fs(const char *name, int (*fill)(vfs_mount_t *, void *))
 {
 	vfs_fstype_t *ft = kmalloc(sizeof(*ft));
 	if (!ft) return;
-	ft->name = name;
-	ft->fill = fill;
-	uint64_t f = spin_lock_irq(&vfs_lock);
-	ft->next    = fstype_list;
-	fstype_list = ft;
-	spin_unlock_irq(&vfs_lock, f);
+	*ft = (vfs_fstype_t){ .name = name, .fill = fill };
+	vfs_register_fstype(ft);
 }
 
 const char *vfs_fstype_name(int idx)
@@ -2716,24 +2719,16 @@ static void mount_set_source(vfs_mount_t *m, const char *source, void *data)
 }
 
 /* A filled mount of fstype with no place in any tree yet; NULL on failure, and
- * then *err (if given) -EBUSY when the disk is another's. */
+ * then *err says why: no such type (ENODEV), the disk is another's (EBUSY), or
+ * what the filesystem said. */
 static vfs_mount_t *mount_alloc(const char *path, const char *fstype, void *data, unsigned long flags,
                                 const char *source, int *err)
 {
-	uint64_t f = spin_lock_irq(&vfs_lock);
-
-	int (*fill)(vfs_mount_t *, void *) = NULL;
-	for (vfs_fstype_t *ft = fstype_list; ft; ft = ft->next) {
-		if (strcmp(ft->name, fstype) == 0) {
-			fill = ft->fill;
-			break;
-		}
-	}
-	spin_unlock_irq(&vfs_lock, f);
-	if (!fill) return NULL;
+	const vfs_fstype_t *ft = fstype_find(fstype);
+	if (!ft) { *err = -ENODEV; return NULL; }
 
 	vfs_mount_t *mnt = kmalloc(sizeof(*mnt));
-	if (!mnt) return NULL;
+	if (!mnt) { *err = -ENOMEM; return NULL; }
 	/* Own the fstype string: callers may pass a stack buffer (userspace mount(2)
 	 * via syscall) as well as static literals (kernel mounts). */
 	int _fl = 0; while (fstype && fstype[_fl] && _fl < 31) { mnt->fstype_name[_fl] = fstype[_fl]; _fl++; }
@@ -2775,12 +2770,12 @@ static vfs_mount_t *mount_alloc(const char *path, const char *fstype, void *data
 	/* The disk is the filesystem's from before it is read: an exclusive opener
 	 * (mkfs) has it alone, and a mounted one is not given to such an opener. */
 	block_device_t *bd = data && block_is_device(data) ? data : NULL;
-	if (bd && block_fs_claim(bd)) { kfree(mnt); if (err) *err = -EBUSY; return NULL; }
-	int fr = fill(mnt, data);
+	if (bd && block_fs_claim(bd)) { kfree(mnt); *err = -EBUSY; return NULL; }
+	int fr = ft->fill(mnt, data);
 	if (fr) {
 		if (bd) block_fs_put(bd);
 		kfree(mnt);
-		if (err && fr == -EBUSY) *err = fr;
+		*err = fr == -1 ? -EINVAL : fr;
 		return NULL;
 	}
 	mnt->bdev = bd;
@@ -2835,7 +2830,7 @@ int vfs_mount_flags(const char *path, const char *fstype, void *data, unsigned l
 int vfs_mount_src(const char *path, const char *fstype, void *data, unsigned long flags,
                   const char *source)
 {
-	int err = -1;
+	int err;
 	vfs_mount_t *mnt = mount_alloc(path, fstype, data, flags, source, &err);
 	if (!mnt) return err;
 
@@ -2853,7 +2848,7 @@ int vfs_mount_src(const char *path, const char *fstype, void *data, unsigned lon
 			spin_unlock_irq(&vfs_lock, f);
 			if (mnt->kill_sb) mnt->kill_sb(mnt->priv);
 			mount_free(mnt);
-			return -1;
+			return mp ? -EINVAL : -ENOENT;
 		}
 		mnt->mountpoint  = mp;
 		mnt->orig_inode  = mp->inode;
@@ -2879,8 +2874,9 @@ int vfs_mount_src(const char *path, const char *fstype, void *data, unsigned lon
  * allocated, as Linux keeps rootfs underneath. Boot only, before init. */
 int vfs_mount_root(const char *fstype, void *data, unsigned long flags, const char *source)
 {
-	vfs_mount_t *mnt = mount_alloc("/", fstype, data, flags, source, NULL);
-	if (!mnt) return -1;
+	int err;
+	vfs_mount_t *mnt = mount_alloc("/", fstype, data, flags, source, &err);
+	if (!mnt) return err;
 	mnt_namespace_t *mns = current_mnt_ns();
 	uint64_t f = spin_lock_irq(&vfs_lock);
 	boot_mounts = mns->mounts;
@@ -2897,7 +2893,8 @@ int vfs_mount_root(const char *fstype, void *data, unsigned long flags, const ch
 vfs_mount_t *vfs_mount_at(mnt_namespace_t *ns, vfs_dentry_t *mp, const char *path,
                           const char *fstype, void *data, unsigned long flags)
 {
-	vfs_mount_t *mnt = mount_alloc(path, fstype, data, flags, NULL, NULL);
+	int err;
+	vfs_mount_t *mnt = mount_alloc(path, fstype, data, flags, NULL, &err);
 	if (!mnt) return NULL;
 	uint64_t f = spin_lock_irq(&vfs_lock);
 	mnt->mountpoint = mp;
@@ -3104,7 +3101,7 @@ vfs_mount_t *vfs_mount_new_detached(const char *fstype, void *data, unsigned lon
 {
 	vfs_mount_t *m = mount_alloc("", fstype, data, flags, source, err);
 	if (!m) return NULL;
-	if (!m->root) { mount_release(m); return NULL; }
+	if (!m->root) { mount_release(m); *err = -EINVAL; return NULL; }
 	detached_link(m);
 	return m;
 }

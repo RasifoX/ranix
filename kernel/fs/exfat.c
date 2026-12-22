@@ -1660,5 +1660,6 @@ bad:
 
 void exfat_register(void)
 {
-	vfs_register_fs("exfat", exfat_mount);
+	static vfs_fstype_t type = { .name = "exfat", .props = FS_ON_DISK, .fill = exfat_mount };
+	vfs_register_fstype(&type);
 }

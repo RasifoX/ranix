@@ -432,5 +432,6 @@ fail:
 
 void ntfs_register(void)
 {
-	vfs_register_fs("ntfs", ntfs_mount);
+	static vfs_fstype_t type = { .name = "ntfs", .props = FS_ON_DISK, .fill = ntfs_mount };
+	vfs_register_fstype(&type);
 }

@@ -206,6 +206,9 @@ int iso9660_mount(vfs_mount_t *mnt, void *data)
 
 void iso9660_register(void)
 {
-	vfs_register_fs("iso9660", iso9660_mount);
-	vfs_register_fs("iso", iso9660_mount);
+	static vfs_fstype_t types[] = {
+		{ .name = "iso9660", .props = FS_ON_DISK, .fill = iso9660_mount },
+		{ .name = "iso", .props = FS_ON_DISK, .fill = iso9660_mount },
+	};
+	for (size_t i = 0; i < sizeof types / sizeof types[0]; i++) vfs_register_fstype(&types[i]);
 }

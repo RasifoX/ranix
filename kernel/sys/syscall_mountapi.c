@@ -64,14 +64,18 @@
  * CMD_RECONFIGURE; after a failed command nothing (EBUSY). */
 enum { CTX_PARAMS, CTX_MADE, CTX_RECONF, CTX_FAILED };
 
+/* A parameter's key and its value, each with its NUL, as Linux takes them */
+#define FSCONFIG_STR_MAX 256
+
 /* a filesystem context: what fsopen (or fspick) gives */
 typedef struct {
 	mutex_t      lock;           /* one command at a time, as Linux's fc->uapi_mutex */
 	int          phase;
 	char         fstype[32];
-	char         source[128];
+	char         source[FSCONFIG_STR_MAX];
 	int          has_source;
-	char         opts[256];      /* the options as mount(2)'s data string: "size=1M,mode=0700" */
+	char        *opts;           /* the options as mount(2)'s data string, "size=1M,mode=0700",
+	                              * MOUNT_OPTS_MAX of it from the first on; NULL before that */
 	size_t       optlen;
 	int          ro;             /* "ro" 1, "rw" -1, neither 0 */
 	vfs_mount_t *m;              /* made (CMD_CREATE) or picked (fspick), held */
@@ -83,6 +87,7 @@ static int fsctx_close(vfs_file_t *f)
 	if (!c) return 0;
 	f->inode->priv = NULL;
 	if (c->m) vfs_mount_ctx_put(c->m);
+	kfree(c->opts);
 	kfree(c);
 	return 0;
 }
@@ -133,14 +138,6 @@ static int mount_api_allowed(void)
 	return 0;
 }
 
-static int fstype_is_block(const char *t)
-{
-	static const char *const bl[] = { "ext2", "ext3", "ext4", "vfat", "fat", "msdos", "exfat", "iso9660", "iso", "ntfs" };
-	for (unsigned i = 0; i < sizeof bl / sizeof bl[0]; i++)
-		if (!strcmp(t, bl[i])) return 1;
-	return 0;
-}
-
 static long sys_fsopen(const char *ufsname, unsigned int flags)
 {
 	if (flags & ~FSOPEN_CLOEXEC) return -EINVAL;
@@ -150,7 +147,7 @@ static long sys_fsopen(const char *ufsname, unsigned int flags)
 	long n = strncpy_from_user(name, ufsname, sizeof name);
 	if (n < 0) return -EFAULT;
 	if (n >= (long)sizeof name) return -ENODEV;
-	if (!vfs_fstype_known(name)) return -ENODEV;
+	if (vfs_fstype_props(name) < 0) return -ENODEV;
 	fs_ctx_t *c = kmalloc(sizeof(*c));
 	if (!c) return -ENOMEM;
 	memset(c, 0, sizeof(*c));
@@ -168,7 +165,8 @@ static int fsctx_add_opt(fs_ctx_t *c, const char *key, const char *val)
 {
 	size_t kl = strlen(key), vl = val ? strlen(val) : 0;
 	size_t need = (c->optlen ? 1 : 0) + kl + (val ? 1 + vl : 0);
-	if (c->optlen + need >= sizeof c->opts) return -EINVAL;
+	if (c->optlen + need >= MOUNT_OPTS_MAX) return -EINVAL;
+	if (!c->opts && !(c->opts = kmalloc(MOUNT_OPTS_MAX))) return -ENOMEM;
 	if (c->optlen) c->opts[c->optlen++] = ',';
 	memcpy(c->opts + c->optlen, key, kl); c->optlen += kl;
 	if (val) { c->opts[c->optlen++] = '='; memcpy(c->opts + c->optlen, val, vl); c->optlen += vl; }
@@ -201,13 +199,12 @@ static int fsctx_create(fs_ctx_t *c)
 	c->phase = CTX_FAILED;
 	unsigned long fl = c->ro > 0 ? MS_RDONLY : 0;
 	void *data = c->optlen ? c->opts : NULL;
-	if (fstype_is_block(c->fstype)) {
+	if (vfs_fstype_props(c->fstype) & FS_ON_DISK) {
 		block_device_t *bd = fsctx_disk(c, &err);
 		if (!bd) return err;
 		if (bd->ro_user && !(fl & MS_RDONLY)) return -EACCES;
 		data = bd;
 	}
-	err = -EINVAL;
 	vfs_mount_t *m = vfs_mount_new_detached(c->fstype, data, mnt_flags_of(fl), c->source, &err);
 	if (!m) return err;
 	vfs_mount_hold(m);
@@ -223,7 +220,6 @@ static void fsctx_clean(fs_ctx_t *c)
 	c->phase = CTX_RECONF;
 	c->ro = c->has_source = 0;
 	c->optlen = 0;
-	c->opts[0] = '\0';
 }
 
 /* CMD_RECONFIGURE of a mounted or picked one, as a remount: the filesystem's
@@ -309,7 +305,7 @@ static long sys_fsconfig(int fd, unsigned int cmd, const char *ukey, const void 
 	fs_ctx_t *c = fsctx_get(fd, &f);
 	if (!f) return -EBADF;
 	if (!c) { fput(f); return -EINVAL; }
-	char key[64], val[sizeof c->source] = "";
+	char key[FSCONFIG_STR_MAX], val[FSCONFIG_STR_MAX] = "";
 	long r = 0;
 	if (ukey) {
 		long n = strncpy_from_user(key, ukey, sizeof key);

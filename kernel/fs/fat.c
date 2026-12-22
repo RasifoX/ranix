@@ -1902,7 +1902,10 @@ int fat_mount(vfs_mount_t *mnt, void *data)
 
 void fat_register(void)
 {
-	vfs_register_fs("vfat", fat_mount);
-	vfs_register_fs("fat",  fat_mount);
-	vfs_register_fs("msdos", fat_mount);
+	static vfs_fstype_t types[] = {
+		{ .name = "vfat", .props = FS_ON_DISK, .fill = fat_mount },
+		{ .name = "fat", .props = FS_ON_DISK, .fill = fat_mount },
+		{ .name = "msdos", .props = FS_ON_DISK, .fill = fat_mount },
+	};
+	for (size_t i = 0; i < sizeof types / sizeof types[0]; i++) vfs_register_fstype(&types[i]);
 }

@@ -1149,6 +1149,18 @@ static vfs_dentry_t *mount_point_lookup(const char *ktarget)
 	return d && d->inode ? d : NULL;
 }
 
+/* mount(2)'s data as an option string, up to a page with its NUL (Linux takes
+ * no more), into kopts of that size. 1: it is there, 0: none given, -errno:
+ * not readable, or longer. */
+#define MOUNT_OPTS_MAX PAGE_SIZE
+static long mount_opts_in(const void *data, char *kopts)
+{
+	if (!data) return 0;
+	long n = strncpy_from_user(kopts, data, MOUNT_OPTS_MAX);
+	if (n < 0) return -EFAULT;
+	return n < (long)MOUNT_OPTS_MAX ? 1 : -EINVAL;
+}
+
 /* The tree a bind or a move is of. None named, or "", is EINVAL, not a path
  * that is not there. */
 static int mount_source_path(const char *source, char *ksrc)
@@ -1162,7 +1174,7 @@ static int mount_source_path(const char *source, char *ksrc)
 /* mount(2) of a disk filesystem: source names the block device ("/dev/usb0"),
  * which becomes the fill data, and what /proc/mounts shows as the source */
 static long mount_block_fs(const char *source, const char *ktarget, const char *fsname,
-                           unsigned long mflags, const void *data, vfs_dentry_t *mpd)
+                           unsigned long mflags, const char *opts, vfs_dentry_t *mpd)
 {
 	char ksrc[256];
 	if (!source) return -EINVAL;   /* no source given (Linux: EINVAL); a bad pointer is EFAULT */
@@ -1192,12 +1204,10 @@ static long mount_block_fs(const char *source, const char *ktarget, const char *
 	if (bd->ro_user && !(mflags & MS_RDONLY)) return -EACCES;
 	/* -o offset=BYTES: a filesystem further into the device, as losetup -o
 	 * would give. A device of its own, so the bytes before it stay out of reach. */
-	char kopt[32];
-	if (data && strncpy_from_user(kopt, data, sizeof(kopt)) >= 0 &&
-	    strncmp(kopt, "offset=", 7) == 0) {
+	if (opts && strncmp(opts, "offset=", 7) == 0) {
 		static int slices;
 		uint64_t off = 0;
-		for (const char *p = kopt + 7; *p >= '0' && *p <= '9'; p++) off = off * 10 + (uint64_t)(*p - '0');
+		for (const char *p = opts + 7; *p >= '0' && *p <= '9'; p++) off = off * 10 + (uint64_t)(*p - '0');
 		uint64_t lba = off / BLOCK_SIZE;
 		if (!off || (off % BLOCK_SIZE) || lba >= bd->size_blocks || slices >= 99) return -EINVAL;
 		bd = block_partition_add(bd, lba, bd->size_blocks - lba, ++slices, NULL);
@@ -1207,12 +1217,12 @@ static long mount_block_fs(const char *source, const char *ktarget, const char *
 	if (!S_ISDIR(mpd->inode->mode)) return -ENOTDIR;
 	/* ... and the same filesystem on the same mount point is EBUSY */
 	if (vfs_mounted_here(ktarget, bd)) return -EBUSY;
-	int r = vfs_mount_src(ktarget, fsname, bd, mflags, ksrc);
-	return r == 0 || r == -EBUSY ? r : -22;
+	return vfs_mount_src(ktarget, fsname, bd, mflags, ksrc);
 }
 
+/* opts: mount(2)'s data (mount_opts_in), NULL without any */
 static long sys_mount_in(const char *source, const char *target, const char *fstype,
-                         unsigned long flags, const void *data, char *ktarget, char *ksrc)
+                         unsigned long flags, const char *opts, char *ktarget, char *ksrc)
 {
 	char kfstype[64];
 	int tr = resolve_path(ktarget, AT_FDCWD, target);
@@ -1238,14 +1248,7 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 	 * bind, change of type, move, else a new mount. What the others would need
 	 * is ignored, so MS_BIND | MS_PRIVATE is a bind (container runtimes pass
 	 * that) and not a type change with a flag too many. */
-	if (flags & MS_REMOUNT) {
-		char kopts[256];   /* the filesystem's own options, new values for some */
-		const char *op = NULL;
-		if (data && strncpy_from_user(kopts, data, sizeof(kopts)) < 0) return -EFAULT;
-		if (data) op = kopts;
-		int rr = vfs_remount(ktarget, flags, op);
-		return rr == -EBUSY ? rr : rr == 0 ? 0 : -22;
-	}
+	if (flags & MS_REMOUNT) return vfs_remount(ktarget, flags, opts);   /* opts: new values for some */
 
 	/* mount --bind DIR TARGET: the same tree seen at a second place, as chroots and
 	 * containers build their /dev, /home and sockets. Mounts are kept per
@@ -1297,30 +1300,15 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 	 * type alike: cgroup (v1), binfmt_misc, pstore, efivarfs, securityfs and
 	 * configfs answered 0 having mounted nothing, and systemd, not finding the
 	 * mount it was told was made, failed with a protocol error. */
-	const char *fsname = kfstype;
-	if (!vfs_fstype_known(fsname)) return -ENODEV;
-
-	/* block-backed filesystems take a block_device as the fill data; resolve
-	 * source ("/dev/usb0") to its registered device. */
-	if (strcmp(fsname, "ext2") == 0 || strcmp(fsname, "ext3") == 0 || strcmp(fsname, "ext4") == 0 ||
-	    strcmp(fsname, "vfat") == 0 || strcmp(fsname, "fat") == 0 || strcmp(fsname, "msdos") == 0 ||
-	    strcmp(fsname, "exfat") == 0 || strcmp(fsname, "iso9660") == 0 || strcmp(fsname, "iso") == 0 ||
-	    strcmp(fsname, "ntfs") == 0) {
-		return mount_block_fs(source, ktarget, fsname, mflags, data, mpd);
-	}
-
-	/* mount options string (tmpfs size=, overlay lowerdir/upperdir/workdir).
-	 * The fill callback consumes it synchronously, so a stack copy suffices. */
-	char kdata[256];
-	const char *kdp = NULL;
-	if (data && strncpy_from_user(kdata, data, sizeof(kdata)) >= 0) kdp = kdata;
+	int props = vfs_fstype_props(kfstype);
+	if (props < 0) return props;
+	if (props & FS_ON_DISK) return mount_block_fs(source, ktarget, kfstype, mflags, opts, mpd);
 
 	/* the source as given, Linux's mnt_devname: "tmpfs", "overlay"; none given is "none" */
 	char kname[128] = "none";
 	if (source && strncpy_from_user(kname, source, sizeof(kname)) < 0) return -EFAULT;
 	kname[sizeof(kname) - 1] = '\0';
-	int r = vfs_mount_src(ktarget, fsname, (void *)kdp, mflags, kname);
-	return r == 0 ? 0 : -22;
+	return vfs_mount_src(ktarget, kfstype, (void *)opts, mflags, kname);
 }
 
 static long sys_mount(const char *source, const char *target, const char *fstype,
@@ -1330,15 +1318,17 @@ static long sys_mount(const char *source, const char *target, const char *fstype
 	 * are now: taken off whole, or its bits read as MS_PRIVATE and MS_SLAVE.
 	 * bubblewrap still passes it. */
 	if ((flags & MS_MGC_MSK) == MS_MGC_VAL) flags &= ~MS_MGC_MSK;
-	char *buf = kmalloc(2 * PATH_MAX);
+	char *buf = kmalloc(2 * PATH_MAX + MOUNT_OPTS_MAX);
 	if (!buf) return -ENOMEM;
-	/* a bad name is EFAULT whatever the call would do with it */
+	/* a bad name is EFAULT whatever the call would do with it, and so are bad options */
 	if ((fstype && strncpy_from_user(buf, fstype, PATH_MAX) < 0) ||
 	    (source && strncpy_from_user(buf, source, PATH_MAX) < 0)) {
 		kfree(buf);
 		return -EFAULT;
 	}
-	long r = sys_mount_in(source, target, fstype, flags, data, buf, buf + PATH_MAX);
+	char *opts = buf + 2 * PATH_MAX;
+	long r = mount_opts_in(data, opts);
+	if (r >= 0) r = sys_mount_in(source, target, fstype, flags, r ? opts : NULL, buf, buf + PATH_MAX);
 	kfree(buf);
 	return r;
 }

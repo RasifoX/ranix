@@ -985,8 +985,19 @@ ssize_t vfs_inode_listxattr(vfs_inode_t *in, char *list, size_t size);
 int     vfs_inode_removexattr(vfs_inode_t *in, const char *name);
 void    vfs_inode_free_xattrs(vfs_inode_t *in);
 
-void vfs_register_fs(const char *name, int (*mount)(vfs_mount_t *, void *));
-int        vfs_fstype_known(const char *name);   /* listed in /proc/filesystems */
+/* A filesystem type. fill makes a mount of it: 0, or -errno, which mount(2)
+ * gives its caller (-1, no reason, is EINVAL). data is the block device of an
+ * FS_ON_DISK type, the option string of another, or NULL without options. */
+#define FS_ON_DISK 1   /* its source names a block device */
+typedef struct vfs_fstype {
+	const char        *name;
+	unsigned           props;     /* FS_* */
+	int              (*fill)(vfs_mount_t *mnt, void *data);
+	struct vfs_fstype *next;      /* the registry's */
+} vfs_fstype_t;
+void vfs_register_fstype(vfs_fstype_t *ft);   /* ft is kept: a static */
+void vfs_register_fs(const char *name, int (*fill)(vfs_mount_t *, void *));   /* a type with no properties */
+int  vfs_fstype_props(const char *name);      /* FS_*, or -ENODEV: this kernel has no such type */
 int  vfs_file_is_socket(vfs_file_t *f);          /* sys/syscall_net.c */
 long net_sendmsg_fd(int fd, const void *umsg, int flags);   /* sendmsg(2), for io_uring; sys/syscall_net.c */
 long net_recvmsg_fd(int fd, void *umsg, int flags);         /* recvmsg(2), for io_uring */
