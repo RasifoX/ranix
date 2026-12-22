@@ -1045,10 +1045,18 @@ static vfs_fops_t ptmx_fops = {
 	.open = ptmx_open, .read = master_read, .write = master_write,
 	.ioctl = master_ioctl, .poll = master_poll, .close = master_close,
 };
+static void pts_ctty_info(void *tty, uint32_t *dev, pid_t *fg)
+{
+	pty_t *p = tty;
+	*dev = (uint32_t)pts_rdev(p->index);
+	*fg = p->fg_pgrp;
+}
+
 static vfs_fops_t pts_fops = {
 	.takes_async = 1,
 	.open = pts_open, .read = slave_read, .write = slave_write,
 	.ioctl = slave_ioctl, .poll = slave_poll, .close = slave_close,
+	.ctty_info = pts_ctty_info,
 };
 
 vfs_fops_t *pts_fops_ptr(void) { return &pts_fops; }

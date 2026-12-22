@@ -84,6 +84,12 @@ static void pb_u64(pb_t *b, uint64_t v)
 	for (int j = i - 1; j >= 0; j--) pb_char(b, tmp[j]);
 }
 
+static void pb_i64(pb_t *b, int64_t v)
+{
+	if (v < 0) { pb_char(b, '-'); v = -v; }
+	pb_u64(b, (uint64_t)v);
+}
+
 static void pb_u64kib(pb_t *b, uint64_t bytes)
 {
 	pb_u64(b, bytes / 1024);
@@ -603,7 +609,13 @@ static int fill_proc_stat(char *buf, size_t sz, int pid, int thread)
 	pb_u64(&b, p->ppid);           pb_char(&b, ' ');            /* 4: ppid */
 	pb_u64(&b, (uint64_t)p->pgrp); pb_char(&b, ' ');            /* 5: pgrp */
 	pb_u64(&b, (uint64_t)p->sid);  pb_char(&b, ' ');            /* 6: session */
-	pb_str(&b, "0 -1 ");                                        /* 7-8: tty_nr tpgid */
+	uint32_t tty = 0;
+	pid_t fg = -1;
+	uint64_t f = spin_lock_irq(&sched_lock);                    /* a hangup takes the terminal away under it */
+	if (p->ctty && p->ctty_fops && p->ctty_fops->ctty_info) p->ctty_fops->ctty_info(p->ctty, &tty, &fg);
+	spin_unlock_irq(&sched_lock, f);
+	pb_u64(&b, tty);               pb_char(&b, ' ');            /* 7: tty_nr, 0 for none */
+	pb_i64(&b, fg);                pb_char(&b, ' ');            /* 8: tpgid */
 	/* 9: flags. PF_KTHREAD is how systemd (is_kernel_thread), ps and pkill
 	 * tell a kernel thread: without it systemd-shutdown sent SIGKILL to
 	 * net_rx, usbd, ext2_flush... and waited for them, and Casper never
@@ -1441,12 +1453,6 @@ static const struct {
 #pragma weak wdog_deadline_set
 #define PROCFS_MAX_ORDER 8   /* 4 KB << 8 = 1 MB: the most one /proc file renders */
 #define PROCFS_MAPS_ORDER 12 /* 16 MB for maps and smaps: 65530 mappings (vm.max_map_count) fit */
-
-static void pb_i64(pb_t *b, int64_t v)
-{
-	if (v < 0) { pb_char(b, '-'); v = -v; }
-	pb_u64(b, (uint64_t)v);
-}
 
 /* /proc/sysvipc/{shm,sem,msg}: one line per object, the columns Linux prints */
 static int fill_sysvipc(char *buf, size_t sz, int kind)

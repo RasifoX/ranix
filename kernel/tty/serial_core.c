@@ -643,6 +643,13 @@ static int serial_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
 	return -ENOTTY;
 }
 
+static void serial_ctty_info(void *tty, uint32_t *dev, pid_t *fg)
+{
+	uart_port_t *p = tty;
+	*dev = (uint32_t)p->major << 8 | (uint32_t)p->minor;
+	*fg = p->ln.fg_pgrp;
+}
+
 static vfs_fops_t serial_fops = {
 	.open  = serial_open,
 	.close = serial_close,
@@ -650,6 +657,7 @@ static vfs_fops_t serial_fops = {
 	.write = serial_write,
 	.poll  = serial_poll,
 	.ioctl = serial_ioctl,
+	.ctty_info = serial_ctty_info,
 };
 
 /* ---- /proc/tty/drivers ---- */

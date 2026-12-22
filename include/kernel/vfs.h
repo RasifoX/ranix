@@ -346,6 +346,9 @@ typedef struct {
     int     (*path_hold)(struct vfs_inode *inode, struct vfs_file *file, int flags);
     int     (*path_release)(struct vfs_file *file);
     int     (*poll)(struct vfs_file *file); /* 1=readable, 0=not */
+    /* a terminal's, for tty as process->ctty holds it: the device number stat
+     * shows and the foreground process group; called with sched_lock held */
+    void    (*ctty_info)(void *tty, uint32_t *dev, pid_t *fg);
     /* optional, for edge-triggered epoll: counters of "data arrived" and "space
      * freed" for this file, so an edge comes only from its own direction */
     void    (*poll_gens)(struct vfs_file *file, uint64_t *in_gen, uint64_t *out_gen);

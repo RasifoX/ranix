@@ -775,6 +775,13 @@ static int tty_close(vfs_file_t *f)
     return 0;
 }
 
+static void tty_ctty_info(void *tty, uint32_t *dev, pid_t *fg)
+{
+    tty_t *t = tty;
+    *dev = 0x0400u | (uint32_t)t->vt;
+    *fg = t->fg_pgrp;
+}
+
 static vfs_fops_t tty_fops = {
     .takes_async = 1,
     .open  = tty_open,
@@ -783,6 +790,7 @@ static vfs_fops_t tty_fops = {
     .write = tty_write,
     .poll  = tty_poll,
     .ioctl = tty_ioctl,
+    .ctty_info = tty_ctty_info,
 };
 
 /* /dev/tty — the calling process's controlling terminal. Routes read/write/
