@@ -275,7 +275,6 @@ else ifeq ($(ARCH),x86_64)
         drivers/net/mt7922_hw.c \
         drivers/net/mt7922_fw.c \
         drivers/net/mt7922_mcu.c \
-        drivers/sound/hda.c \
         drivers/gpu/nvidia/nv_chip.c \
         drivers/gpu/nvidia/nv_probe.c
 endif
@@ -324,7 +323,17 @@ SRCS_KERNEL = $(filter-out kernel/proc.c kernel/signal.c,$(wildcard kernel/*.c))
     drivers/input/uinput.c \
     drivers/input/hidjoy.c
 
-SRCS_C   = $(SRCS_KERNEL) $(SRCS_NET) $(SRCS_ARCH) $(SRCS_DRIVERS)
+# Sound: /dev/dsp alone, or with CONFIG_SND the core with ALSA's devices and its drivers
+ifeq ($(CONFIG_SND),y)
+    SRCS_SOUND = $(wildcard drivers/sound/snd_*.c)
+    ifeq ($(ARCH),x86_64)
+        SRCS_SOUND += $(wildcard drivers/sound/hda_*.c)
+    endif
+else ifeq ($(ARCH),x86_64)
+    SRCS_SOUND = drivers/sound/hda.c
+endif
+
+SRCS_C   = $(SRCS_KERNEL) $(SRCS_SOUND) $(SRCS_NET) $(SRCS_ARCH) $(SRCS_DRIVERS)
 
 # i915 GT code ported from Linux (MIT) builds against the LinuxKPI shim headers
 $(BUILD_DIR)/drivers/gpu/drm/i915/%.o: CFLAGS += -Idrivers/gpu/linuxkpi/include -Idrivers/gpu/drm/i915

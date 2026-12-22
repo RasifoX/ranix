@@ -1,0 +1,32 @@
+One converter for two speakers and a headphone jack: one volume, a switch for each
+Expect: channels=2 capture=0 outs=3 ins=0
+Vendor Id: 0x1e5e0001
+Default PCM:
+    rates [0x60]: 44100 48000
+    bits [0x2]: 16
+Default Amp-In caps: N/A
+Default Amp-Out caps: N/A
+Node 0x02 [Audio Output] wcaps 0xd: Stereo Amp-Out
+  Amp-Out caps: ofs=0x7f, nsteps=0x7f, stepsize=0x02, mute=1
+  Amp-Out vals:  [0xff 0xff]
+Node 0x0a [Pin Complex] wcaps 0x40018d: Stereo Amp-Out
+  Amp-Out caps: ofs=0x00, nsteps=0x00, stepsize=0x00, mute=1
+  Amp-Out vals:  [0x80 0x80]
+  Pincap 0x0000001c: OUT HP Detect
+  Pin Default 0x0321101f: [Jack] HP Out at Ext Left
+  Connection: 1
+     0x02
+Node 0x0b [Pin Complex] wcaps 0x40010d: Stereo Amp-Out
+  Amp-Out caps: ofs=0x00, nsteps=0x00, stepsize=0x00, mute=1
+  Amp-Out vals:  [0x80 0x80]
+  Pincap 0x00010010: OUT EAPD
+  Pin Default 0x90170110: [Fixed] Speaker at Int N/A
+  Connection: 1
+     0x02
+Node 0x0c [Pin Complex] wcaps 0x40010d: Stereo Amp-Out
+  Amp-Out caps: ofs=0x00, nsteps=0x00, stepsize=0x00, mute=1
+  Amp-Out vals:  [0x80 0x80]
+  Pincap 0x00010010: OUT EAPD
+  Pin Default 0x90170111: [Fixed] Speaker at Int N/A
+  Connection: 1
+     0x02

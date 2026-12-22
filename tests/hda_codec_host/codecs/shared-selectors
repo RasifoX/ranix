@@ -1,0 +1,39 @@
+Three capture converters and two selectors: two of them can listen to different things
+Expect: channels=2 capture=2 outs=1 ins=2
+Vendor Id: 0x1e5e0003
+Default PCM:
+    rates [0x60]: 44100 48000
+    bits [0x2]: 16
+Default Amp-In caps: ofs=0x4a, nsteps=0x50, stepsize=0x03, mute=1
+Default Amp-Out caps: ofs=0x4a, nsteps=0x4a, stepsize=0x03, mute=1
+Node 0x10 [Audio Output] wcaps 0x5: Stereo Amp-Out
+  Amp-Out vals:  [0x80 0x80]
+Node 0x14 [Audio Input] wcaps 0x100103: Stereo Amp-In
+  Amp-In vals:  [0x80 0x80] [0x00 0x00]
+  Connection: 2
+     0x17* 0x18
+Node 0x15 [Audio Input] wcaps 0x100103: Stereo Amp-In
+  Amp-In vals:  [0x80 0x80] [0x00 0x00]
+  Connection: 2
+     0x17* 0x18
+Node 0x16 [Audio Input] wcaps 0x100103: Stereo Amp-In
+  Amp-In vals:  [0x80 0x80] [0x00 0x00]
+  Connection: 2
+     0x17* 0x18
+Node 0x17 [Audio Selector] wcaps 0x300101: Stereo
+  Connection: 2
+     0x1a* 0x1b
+Node 0x18 [Audio Selector] wcaps 0x300101: Stereo
+  Connection: 2
+     0x1a* 0x1b
+Node 0x19 [Pin Complex] wcaps 0x400181: Stereo
+  Pincap 0x00000014: OUT Detect
+  Pin Default 0x01014010: [Jack] Line Out at Ext Rear
+  Connection: 1
+     0x10
+Node 0x1a [Pin Complex] wcaps 0x400081: Stereo
+  Pincap 0x00000024: IN Detect
+  Pin Default 0x01813060: [Jack] Line In at Ext Rear
+Node 0x1b [Pin Complex] wcaps 0x400081: Stereo
+  Pincap 0x00000024: IN Detect
+  Pin Default 0x01a19040: [Jack] Mic at Ext Rear

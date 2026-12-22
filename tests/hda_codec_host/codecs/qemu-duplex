@@ -1,0 +1,31 @@
+QEMU's hda-duplex: a converter with the volume, straight to one jack, each way
+Expect: channels=2 capture=1 outs=1 ins=1
+Vendor Id: 0x1af40022
+Subsystem Id: 0x1af40022
+Default PCM:
+    rates [0x1fc]: 16000 22050 32000 44100 48000 88200 96000
+    bits [0x2]: 16
+Default Amp-In caps: N/A
+Default Amp-Out caps: N/A
+Node 0x02 [Audio Output] wcaps 0x1d: Stereo Amp-Out
+  Amp-Out caps: ofs=0x4a, nsteps=0x4a, stepsize=0x03, mute=1
+  Amp-Out vals:  [0x4a 0x4a]
+  PCM:
+    rates [0x1fc]: 16000 22050 32000 44100 48000 88200 96000
+    bits [0x2]: 16
+Node 0x03 [Pin Complex] wcaps 0x400101: Stereo
+  Pincap 0x00000010: OUT
+  Pin Default 0x00014010: [Jack] Line Out at Ext N/A
+  Connection: 1
+     0x02
+Node 0x04 [Audio Input] wcaps 0x10011b: Stereo Amp-In
+  Amp-In caps: ofs=0x4a, nsteps=0x4a, stepsize=0x03, mute=1
+  Amp-In vals:  [0x4a 0x4a]
+  PCM:
+    rates [0x1fc]: 16000 22050 32000 44100 48000 88200 96000
+    bits [0x2]: 16
+  Connection: 1
+     0x05
+Node 0x05 [Pin Complex] wcaps 0x400001: Stereo
+  Pincap 0x00000020: IN
+  Pin Default 0x00815020: [Jack] Line In at Ext N/A

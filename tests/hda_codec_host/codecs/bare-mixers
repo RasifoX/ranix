@@ -1,0 +1,53 @@
+Mixers with no amplifiers of their own, at the outputs and before the capture converter: what
+feeds them has to be shut
+Expect: channels=2 capture=1 outs=1 ins=2
+Vendor Id: 0x1e5e0002
+Default PCM:
+    rates [0x60]: 44100 48000
+    bits [0x2]: 16
+Default Amp-In caps: N/A
+Default Amp-Out caps: ofs=0x17, nsteps=0x1f, stepsize=0x05, mute=1
+Node 0x02 [Audio Output] wcaps 0x1: Stereo
+Node 0x03 [Audio Input] wcaps 0x100101: Stereo
+  Connection: 1
+     0x04
+Node 0x04 [Audio Mixer] wcaps 0x200101: Stereo
+  Connection: 2
+     0x05 0x06
+Node 0x05 [Audio Selector] wcaps 0x300105: Stereo Amp-Out
+  Amp-Out vals:  [0x00 0x00]
+  Connection: 1
+     0x12
+Node 0x06 [Audio Selector] wcaps 0x300105: Stereo Amp-Out
+  Amp-Out vals:  [0x00 0x00]
+  Connection: 1
+     0x13
+Node 0x07 [Audio Mixer] wcaps 0x200101: Stereo
+  Connection: 3
+     0x08 0x09 0x0a
+Node 0x08 [Audio Selector] wcaps 0x300105: Stereo Amp-Out
+  Amp-Out vals:  [0x80 0x80]
+  Connection: 1
+     0x02
+Node 0x09 [Audio Selector] wcaps 0x300105: Stereo Amp-Out
+  Amp-Out vals:  [0x00 0x00]
+  Connection: 1
+     0x12
+Node 0x0a [Audio Mixer] wcaps 0x200101: Stereo
+  Connection: 1
+     0x0b
+Node 0x0b [Audio Selector] wcaps 0x300105: Stereo Amp-Out
+  Amp-Out vals:  [0x00 0x00]
+  Connection: 1
+     0x13
+Node 0x11 [Pin Complex] wcaps 0x400181: Stereo
+  Pincap 0x0000001c: OUT HP Detect
+  Pin Default 0x0221401f: [Jack] HP Out at Ext Front
+  Connection: 1
+     0x07
+Node 0x12 [Pin Complex] wcaps 0x400081: Stereo
+  Pincap 0x00000024: IN Detect
+  Pin Default 0x02a19050: [Jack] Mic at Ext Front
+Node 0x13 [Pin Complex] wcaps 0x400081: Stereo
+  Pincap 0x00000024: IN Detect
+  Pin Default 0x01813060: [Jack] Line In at Ext Rear

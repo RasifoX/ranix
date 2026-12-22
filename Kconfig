@@ -125,6 +125,20 @@ config NET
 
 endmenu
 
+menu "Sound"
+
+config SND
+	bool "ALSA sound (experimental)"
+	default n
+	help
+	  Sound as alsa-lib, PipeWire and PulseAudio use it: /dev/snd and
+	  /proc/asound, with recording, several rates and every codec of an
+	  HD Audio controller, and /dev/dsp and /dev/mixer over the same
+	  streams. When n, an older driver offers /dev/dsp and /dev/mixer for
+	  playback only.
+
+endmenu
+
 menu "Filesystems"
 
 config FS_EXT2

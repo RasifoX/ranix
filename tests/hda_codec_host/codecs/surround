@@ -1,0 +1,66 @@
+A desktop board: three line outputs as one 5.1 set, a headphone jack at the front with its own converter,
+two microphones and a line input; the outputs' amplifiers go to +12 dB, the pins are in no order
+Expect: channels=6 capture=2 outs=4 ins=3
+Vendor Id: 0x1e5e0051
+Default PCM:
+    rates [0x7ff]: all
+    bits [0xe]: 16 20 24
+Default Amp-In caps: N/A
+Default Amp-Out caps: ofs=0x17, nsteps=0x1f, stepsize=0x05, mute=1
+Node 0x02 [Audio Output] wcaps 0x5: Stereo Amp-Out
+  Amp-Out vals:  [0x80 0x80]
+Node 0x03 [Audio Output] wcaps 0x5: Stereo Amp-Out
+  Amp-Out vals:  [0x80 0x80]
+Node 0x04 [Audio Output] wcaps 0x5: Stereo Amp-Out
+  Amp-Out vals:  [0x80 0x80]
+Node 0x05 [Audio Output] wcaps 0x5: Stereo Amp-Out
+  Amp-Out vals:  [0x80 0x80]
+Node 0x06 [Audio Input] wcaps 0x100101: Stereo
+  Connection: 1
+     0x08
+Node 0x07 [Audio Input] wcaps 0x100101: Stereo
+  Connection: 1
+     0x09
+Node 0x08 [Audio Selector] wcaps 0x30010d: Stereo Amp-Out
+  Amp-Out caps: ofs=0x00, nsteps=0x0f, stepsize=0x05, mute=1
+  Amp-Out vals:  [0x80 0x80]
+  Connection: 3
+     0x14* 0x15 0x16
+Node 0x09 [Audio Selector] wcaps 0x30010d: Stereo Amp-Out
+  Amp-Out caps: ofs=0x00, nsteps=0x0f, stepsize=0x05, mute=1
+  Amp-Out vals:  [0x80 0x80]
+  Connection: 3
+     0x14* 0x15 0x16
+Node 0x10 [Pin Complex] wcaps 0x400181: Stereo
+  Pincap 0x00000014: OUT Detect
+  Pin Default 0x01016012: [Jack] Line Out at Ext Rear
+  Connection: 4
+     0x02* 0x03 0x04 0x05
+Node 0x11 [Pin Complex] wcaps 0x400181: Stereo
+  Pincap 0x00000014: OUT Detect
+  Pin Default 0x01014010: [Jack] Line Out at Ext Rear
+  Connection: 4
+     0x02* 0x03 0x04 0x05
+Node 0x12 [Pin Complex] wcaps 0x400181: Stereo
+  Pincap 0x00000014: OUT Detect
+  Pin Default 0x01011011: [Jack] Line Out at Ext Rear
+  Connection: 4
+     0x02* 0x03 0x04 0x05
+Node 0x13 [Pin Complex] wcaps 0x400181: Stereo
+  Pincap 0x0000001c: OUT HP Detect
+  Pin Default 0x0221401f: [Jack] HP Out at Ext Front
+  Connection: 4
+     0x02* 0x03 0x04 0x05
+Node 0x14 [Pin Complex] wcaps 0x400083: Stereo Amp-In
+  Amp-In caps: ofs=0x00, nsteps=0x03, stepsize=0x27, mute=0
+  Amp-In vals:  [0x00 0x00]
+  Pincap 0x00003724: IN Detect
+  Pin Default 0x01a19040: [Jack] Mic at Ext Rear
+Node 0x15 [Pin Complex] wcaps 0x400083: Stereo Amp-In
+  Amp-In caps: ofs=0x00, nsteps=0x03, stepsize=0x27, mute=0
+  Amp-In vals:  [0x00 0x00]
+  Pincap 0x00003724: IN Detect
+  Pin Default 0x02a19050: [Jack] Mic at Ext Front
+Node 0x16 [Pin Complex] wcaps 0x400081: Stereo
+  Pincap 0x00000024: IN Detect
+  Pin Default 0x01813060: [Jack] Line In at Ext Rear

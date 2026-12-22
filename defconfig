@@ -33,6 +33,11 @@ CONFIG_SKB_SCM_MAX=128
 CONFIG_NET=y
 
 #
+# Sound
+#
+# CONFIG_SND is not set
+
+#
 # Filesystems
 #
 CONFIG_FS_EXT2=y
