@@ -129,6 +129,10 @@ __attribute__((weak)) int arch_smp_cpu_assign(int id, int slot)
 	return id == slot ? 0 : -1;
 }
 
+__attribute__((weak)) void arch_smp_pair_reset(void) { }
+__attribute__((weak)) void arch_smp_pair_boot(int cpu) { (void)cpu; }
+__attribute__((weak)) void arch_smp_pair_ap(void) { }
+
 static uint64_t ap_take_wait_ms(void)
 {
 	char b[16];
@@ -150,6 +154,7 @@ static int smp_start_ap(int i, uint64_t take_ms)
 	 * must reach memory first, where the caches don't do that themselves */
 	arch_clean_dcache((uintptr_t)&ap_boot_sync[i], sizeof(ap_boot_sync[i]));
 
+	arch_smp_pair_reset();
 	arch_smp_boot_cpu(i);
 
 	uint64_t end = mono_ns() + take_ms * 1000000ULL;
@@ -166,6 +171,7 @@ static int smp_start_ap(int i, uint64_t take_ms)
 		kprintf(KERN_WARN "smp: cpu slot %d started but did not finish its setup, left out\n", i);
 		return -1;
 	}
+	arch_smp_pair_boot(ap_boot_sync[i].cpu_id);
 	ap_boot_sync[i].go = AP_GO_RUN;
 	return 1;
 }
@@ -381,6 +387,7 @@ void secondary_cpu_main(int slot)
 	smp_mb();
 
 	ap_boot_sync[slot].ready = 1;
+	arch_smp_pair_ap();
 	__asm__ volatile("" ::: "memory");
 
 	while (ap_boot_sync[slot].go == AP_GO_WAIT)

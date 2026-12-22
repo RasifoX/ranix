@@ -424,6 +424,8 @@ static uint64_t kvm_clock_mult(void)
 void tsc_calibrate(void)
 {
 	uint32_t r[4];
+	if (!tsc_cpus_agree())
+		return;
 	x86_cpuid(0x80000007U, 0, r);
 	uint32_t d = r[3];
 	if (!(d & (1U << 8)) && hpet_base) {

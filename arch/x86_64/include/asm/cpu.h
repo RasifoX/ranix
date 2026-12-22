@@ -75,6 +75,7 @@ void acpi_reset(void);
 /* acpi.c: clock sources */
 extern uint64_t tsc_mult;
 void     tsc_calibrate(void);
+int      tsc_cpus_agree(void);      /* 0: the CPUs' counters differ and could not be set right */
 uint64_t tsc_now_ns(void);
 uint64_t tsc_ns_at(uint64_t tsc);   /* the clock at a TSC value already read */
 uint64_t tsc_at_ns(uint64_t ns);    /* and back: the TSC value at a clock time */

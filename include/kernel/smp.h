@@ -28,6 +28,11 @@ void secondary_cpu_main(int slot);
 /* Map logical cpu id to the CPU of firmware slot (IPI routing); 0 or -1 if the
  * arch cannot give that slot that id. Weak default: only id == slot. */
 int arch_smp_cpu_assign(int id, int slot);
+/* What the boot CPU and a CPU that has just started do together before that CPU
+ * runs anything (x86: compare their time-stamp counters). */
+void arch_smp_pair_reset(void);
+void arch_smp_pair_boot(int cpu);
+void arch_smp_pair_ap(void);
 
 /* Send reschedule IPI to the given CPU (no-op if cpu_id == current cpu) */
 void smp_ipi_resched(int cpu_id);

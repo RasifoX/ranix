@@ -894,6 +894,7 @@ check "c-sleepmin"      "OK"  "$(timeout 20 /bin/test_sleepmin 2>&1 | last)"
 check "c-epolletdir"   "OK"  "$(timeout 10 /bin/test_epolletdir 2>&1 | last)"
 check "c-sleepprec"    "OK"  "$(timeout 20 /bin/test_sleepprec 2>&1 | last)"
 check "c-clockfast"    "OK"  "$(timeout 20 /bin/test_clockfast 2>&1 | last)"
+check "c-clockcpus"    "OK"  "$(timeout 30 /bin/test_clockcpus 2>&1 | last)"
 check "c-sleeptail"    "OK"  "$(timeout 20 /bin/test_sleeptail 2>&1 | last)"
 CR=$(timeout 20 /bin/test_vvarepoch 2>&1); echo "$CR" | grep -v "^OK$" | sed 's/^/  vvarepoch: /'
 check "c-vvarepoch"    "OK"  "$(echo "$CR" | last)"
