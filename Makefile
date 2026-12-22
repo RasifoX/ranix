@@ -1509,6 +1509,7 @@ hostpowertest:
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_timeq.c kernel/lib/timeq.c kernel/lib/avl.c -o $(BUILD_DIR)/host/timeq && $(BUILD_DIR)/host/timeq
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_ktimer.c kernel/lib/timeq.c kernel/lib/avl.c -lpthread -o $(BUILD_DIR)/host/ktimer && $(BUILD_DIR)/host/ktimer
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_crc32c.c kernel/lib/crc32c.c -o $(BUILD_DIR)/host/crc32c && $(BUILD_DIR)/host/crc32c
+	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_csum.c kernel/lib/csum.c -o $(BUILD_DIR)/host/csum && $(BUILD_DIR)/host/csum
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_crypto.c $(HOST_CRYPTO_SRCS) -o $(BUILD_DIR)/host/crypto && $(BUILD_DIR)/host/crypto
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -U__SIZEOF_INT128__ -I. -Iinclude tests/host_crypto.c $(HOST_CRYPTO_SRCS) -o $(BUILD_DIR)/host/crypto32 && $(BUILD_DIR)/host/crypto32
 	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/crypto_ct.sh
