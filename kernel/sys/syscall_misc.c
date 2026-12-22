@@ -819,6 +819,12 @@ static long sys_fchdir(int fd)
 	if (!f) return -EBADF;
 	if (!f->inode || (f->inode->mode & 0xF000) != 0x4000) return -ENOTDIR;
 	if (vfs_may_enter(f->inode)) return -EACCES;   /* as chdir() */
+	/* where it is now, seen from the caller's root: it may have been opened under
+	 * another. One that is not below this root goes by the path it was opened at. */
+	PATHBUF(at);
+	if (!at) return -ENOMEM;
+	vfs_dentry_t *top = NULL;
+	if (vfs_file_dirpath(f, at, &top) == 0 && !top) return fs_set_cwd(p->fs, at);
 	const char *fp = f->lpath ? f->lpath : f->path;   /* lpath: too long for path[] */
 	if (fp[0] != '/') return -ENOTDIR;
 	return fs_set_cwd(p->fs, fp);
