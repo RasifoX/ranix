@@ -358,23 +358,16 @@ OBJS += $(SRCS_ASM:%.S=$(BUILD_DIR)/%.o)
 DEPS  = $(SRCS_C:%.c=$(BUILD_DIR)/%.d) $(SRCS_ASM:%.S=$(BUILD_DIR)/%.d)
 -include $(DEPS)
 
-BUSYBOX_APK_aarch64 = https://dl-cdn.alpinelinux.org/alpine/v3.21/main/aarch64/busybox-static-1.37.0-r14.apk
-BUSYBOX_APK_x86_64  = https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64/busybox-static-1.37.0-r14.apk
-
-# apk.static (statically-linked musl apk-tools) + a tiny target package and its
-# only dependency (musl). Fetched on the HOST at build time and shipped into the
-# initramfs so the package-install path can be exercised on-device, offline.
-APK_BASE          = https://dl-cdn.alpinelinux.org/alpine/v3.21/main/$(ARCH)
-APK_TOOLS_APK     = $(APK_BASE)/apk-tools-static-2.14.6-r3.apk
-APK_MUSL_APK      = $(APK_BASE)/musl-1.2.5-r11.apk
-APK_TREE_APK      = $(APK_BASE)/tree-2.2.1-r0.apk
-# Alpine's package-signing public keys. Shipped into /etc/apk/keys so a live
-# `apk add` verifies the signed APKINDEX + packages without --allow-untrusted.
-APK_KEYS_APK      = $(APK_BASE)/alpine-keys-2.5-r0.apk
-# Mozilla CA bundle (extracted from Alpine's ca-certificates-bundle apk) shipped
-# to /etc/ssl/certs so a live `apk add` over HTTPS verifies the mirror's TLS cert
-# (apk-tools' OpenSSL looks under OPENSSLDIR=/etc/ssl).
-APK_CACERTS_APK   = $(APK_BASE)/ca-certificates-bundle-20261020-r0.apk
+# Alpine's packages, fetched on the HOST at build time in the version the
+# repository has today, checked against its index: busybox-static; apk.static
+# (statically-linked musl apk-tools) with a tiny target package and its only
+# dependency (musl), shipped into the initramfs so the package-install path can
+# be exercised on-device, offline; the package-signing public keys, shipped into
+# /etc/apk/keys so a live `apk add` verifies the signed APKINDEX + packages
+# without --allow-untrusted; and the Mozilla CA bundle, shipped to /etc/ssl/certs
+# so a live `apk add` over HTTPS verifies the mirror's TLS cert (apk-tools'
+# OpenSSL looks under OPENSSLDIR=/etc/ssl).
+FETCH_APK = python3 -I scripts/fetch-apk.py $(ARCH)
 
 # Debian (glibc) package path: dpkg + a tiny target package (hello) and the
 # runtime-library closure, fetched as .deb files on the HOST at build time and
@@ -640,19 +633,9 @@ apk-static: $(APK_STATIC_BIN)
 
 $(APK_STATIC_BIN):
 	@mkdir -p $(APK_DIR)
-	@if [ ! -f "$(APK_DIR)/apk-tools-static.apk" ]; then \
-		echo "Downloading apk-tools-static for $(ARCH)..."; \
-		wget -q "$(APK_TOOLS_APK)" -O "$(APK_DIR)/apk-tools-static.apk" || \
-		    { rm -f "$(APK_DIR)/apk-tools-static.apk"; echo "ERROR: apk-tools-static download failed"; exit 1; }; \
-	fi
-	@if [ ! -f "$(APK_DIR)/musl.apk" ]; then \
-		wget -q "$(APK_MUSL_APK)" -O "$(APK_DIR)/musl.apk" || \
-		    { rm -f "$(APK_DIR)/musl.apk"; echo "ERROR: musl.apk download failed"; exit 1; }; \
-	fi
-	@if [ ! -f "$(APK_DIR)/tree.apk" ]; then \
-		wget -q "$(APK_TREE_APK)" -O "$(APK_DIR)/tree.apk" || \
-		    { rm -f "$(APK_DIR)/tree.apk"; echo "ERROR: tree.apk download failed"; exit 1; }; \
-	fi
+	@for p in apk-tools-static musl tree; do \
+		[ -s "$(APK_DIR)/$$p.apk" ] || $(FETCH_APK) $$p "$(APK_DIR)/$$p.apk" || exit 1; \
+	done
 	@tar xzf "$(APK_DIR)/apk-tools-static.apk" -C "$(APK_DIR)" sbin/apk.static 2>/dev/null
 	@cp "$(APK_DIR)/sbin/apk.static" "$@"
 	@chmod +x "$@"
@@ -663,11 +646,7 @@ $(APK_STATIC_BIN):
 # signs the v3.21 APKINDEX, so a live `apk add` verifies without --allow-untrusted.
 $(APK_KEYS_DIR):
 	@mkdir -p "$(APK_DIR)"
-	@if [ ! -f "$(APK_DIR)/alpine-keys.apk" ]; then \
-		echo "Downloading alpine-keys for $(ARCH)..."; \
-		wget -q "$(APK_KEYS_APK)" -O "$(APK_DIR)/alpine-keys.apk" || \
-		    { rm -f "$(APK_DIR)/alpine-keys.apk"; echo "ERROR: alpine-keys download failed"; exit 1; }; \
-	fi
+	@[ -s "$(APK_DIR)/alpine-keys.apk" ] || $(FETCH_APK) alpine-keys "$(APK_DIR)/alpine-keys.apk"
 	@rm -rf "$@" "$(APK_DIR)/usr" && mkdir -p "$@"
 	@gzip -dc "$(APK_DIR)/alpine-keys.apk" 2>/dev/null | \
 	    tar x -C "$(APK_DIR)" usr/share/apk/keys 2>/dev/null
@@ -677,11 +656,7 @@ $(APK_KEYS_DIR):
 # the initramfs so live HTTPS package fetches verify the mirror certificate.
 $(APK_CACERTS):
 	@mkdir -p "$(APK_DIR)"
-	@if [ ! -f "$(APK_DIR)/ca-certificates-bundle.apk" ]; then \
-		echo "Downloading ca-certificates-bundle for $(ARCH)..."; \
-		wget -q "$(APK_CACERTS_APK)" -O "$(APK_DIR)/ca-certificates-bundle.apk" || \
-		    { rm -f "$(APK_DIR)/ca-certificates-bundle.apk"; echo "ERROR: ca-certificates download failed"; exit 1; }; \
-	fi
+	@[ -s "$(APK_DIR)/ca-certificates-bundle.apk" ] || $(FETCH_APK) ca-certificates-bundle "$(APK_DIR)/ca-certificates-bundle.apk"
 	@tar xzf "$(APK_DIR)/ca-certificates-bundle.apk" -C "$(APK_DIR)" etc/ssl/certs/ca-certificates.crt 2>/dev/null
 	@cp "$(APK_DIR)/etc/ssl/certs/ca-certificates.crt" "$@"
 
@@ -804,12 +779,7 @@ $(BUILD_DIR)/initramfs.cpio: $(USER_CORE_BINS) $(if $(DEMO),,$(USER_TEST_BINS)) 
 	@cp $(LDSO_SRC) $(BUILD_DIR)/initramfs/lib/$(LDSO_NAME)
 	@if [ -z "$(DEMO)" ]; then cp userspace/libfoo.so $(BUILD_DIR)/initramfs/lib/; fi
 	@if [ ! -s "$(BUSYBOX_APK_CACHED)" ]; then \
-		echo "Downloading busybox for $(ARCH)..."; \
-		if [ "$(ARCH)" = "aarch64" ]; then \
-			wget -q "$(BUSYBOX_APK_aarch64)" -O "$(BUSYBOX_APK_CACHED)" || { rm -f "$(BUSYBOX_APK_CACHED)"; echo "ERROR: busybox aarch64 download failed"; exit 1; }; \
-		else \
-			wget -q "$(BUSYBOX_APK_x86_64)"  -O "$(BUSYBOX_APK_CACHED)" || { rm -f "$(BUSYBOX_APK_CACHED)"; echo "ERROR: busybox x86_64 download failed";  exit 1; }; \
-		fi; \
+		$(FETCH_APK) busybox-static "$(BUSYBOX_APK_CACHED)" && \
 		mkdir -p "$(BUSYBOX_EXTRACT)" && \
 		tar xzf "$(BUSYBOX_APK_CACHED)" -C "$(BUSYBOX_EXTRACT)" 2>/dev/null; \
 	fi
