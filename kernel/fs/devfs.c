@@ -238,6 +238,7 @@ static int urandom_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
 }
 
 static vfs_fops_t urandom_fops = {
+	.takes_async = 1,
 	.read  = urandom_read,
 	.write = null_write,
 	.ioctl = urandom_ioctl,

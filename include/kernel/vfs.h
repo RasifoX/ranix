@@ -363,6 +363,9 @@ typedef struct {
                        * the pieces at once, as Linux's write_iter, not one each */
     int no_poll;      /* no poll method on Linux either: epoll_ctl ADD is EPERM (file_can_poll false) */
     int poll_keyed;   /* its readiness changes come through poll_notify_key(inode->priv) */
+    int takes_async;  /* O_ASYNC can be set on it: a pipe, socket, terminal, input device
+                       * (on Linux: has a fasync method). Elsewhere FIOASYNC is ENOTTY and
+                       * F_SETFL ignores the flag */
     int      mmap_cacheable; /* 1: mmap() backing is normal write-back RAM owned by the inode
                               *    (ramfs/tmpfs/hugetlbfs) — map cacheable + NOFREE so a per-mapping
                               *    unmap never frees the file's buffer. 0: device memory, map NOCACHE.
@@ -964,6 +967,7 @@ static inline int vfs_inode_write_busy(const vfs_inode_t *in)
 	return in->swapfile || __atomic_load_n(&in->exec_files, __ATOMIC_SEQ_CST);
 }
 void pipe_fcntl_async(vfs_file_t *file);                            /* O_ASYNC changed on a pipe end */
+int vfs_file_set_async(vfs_file_t *file, int on);                   /* O_ASYNC on or off; -ENOTTY: not on this file */
 void vfs_file_sigio(vfs_file_t *file);
 void vfs_dnotify_flush(vfs_file_t *f, void *owner_fds);   /* fd closed: end its F_NOTIFY watch */                              /* tell an O_ASYNC file's owner */
 extern unsigned long pipe_max_size;                                 /* /proc/sys/fs/pipe-max-size */

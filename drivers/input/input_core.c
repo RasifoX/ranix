@@ -242,6 +242,7 @@ static int evdev_ioctl(vfs_file_t *file, uint32_t cmd, uint64_t arg)
 }
 
 static vfs_fops_t evdev_fops = {
+    .takes_async = 1,
     .read  = evdev_read,
     .poll  = evdev_poll,
     .ioctl = evdev_ioctl,

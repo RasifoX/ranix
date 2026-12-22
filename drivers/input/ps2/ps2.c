@@ -905,6 +905,7 @@ static ssize_t rawpad_read(vfs_file_t *file, void *buf, size_t len)
 static vfs_fops_t rawpad_fops = { .read = rawpad_read };
 
 static vfs_fops_t mice_fops = {
+    .takes_async = 1,
     .read  = mice_read,
     .write = mice_write,
     .poll  = mice_poll,

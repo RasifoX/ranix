@@ -772,6 +772,7 @@ static int tty_close(vfs_file_t *f)
 }
 
 static vfs_fops_t tty_fops = {
+    .takes_async = 1,
     .open  = tty_open,
     .close = tty_close,
     .read  = tty_read,
@@ -840,6 +841,7 @@ static int ctty_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 }
 
 static vfs_fops_t ctty_dev_fops = {
+    .takes_async = 1,
     .open  = ctty_open,
     .read  = ctty_read,
     .write = ctty_write,

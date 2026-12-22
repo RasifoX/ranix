@@ -664,7 +664,7 @@ static long sys_dup3(int oldfd, int newfd, int flags)
 #define F_SETFD    2
 #define F_GETFL    3
 #define F_SETFL    4
-#define SETFL_MASK (O_APPEND | O_NONBLOCK | O_ASYNC)
+#define SETFL_MASK (O_APPEND | O_NONBLOCK)   /* and O_ASYNC, by vfs_file_set_async */
 #define F_DUPFD_CLOEXEC 1030
 #define F_GETLK    5
 #define F_SETLK    6
@@ -952,13 +952,13 @@ static long sys_fcntl(int fd, int cmd, uint64_t arg)
 		return f ? (long)f->flags : -9;
 	}
 	case F_SETFL: {
-		vfs_file_t *f = fd_get_raw(p->fds, fd);
+		vfs_file_t *f = fget_raw(p->fds, fd);
 		if (!f) return -EBADF;
 		/* the access mode is fixed at open: pipe_close keys off it to tell a
 		 * reader from a writer */
-		int was = f->flags;
 		f->flags = (f->flags & ~SETFL_MASK) | ((int)arg & SETFL_MASK);
-		if ((was ^ f->flags) & O_ASYNC) pipe_fcntl_async(f);
+		vfs_file_set_async(f, ((int)arg & O_ASYNC) != 0);   /* where it cannot be: ignored, as Linux */
+		fput(f);
 		return 0;
 	}
 	case F_GETLK:

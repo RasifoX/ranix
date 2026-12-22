@@ -1016,6 +1016,7 @@ static int inotify_ioctl_vfs(vfs_file_t *file, uint32_t cmd, uint64_t arg)
 
 static vfs_fops_t inotify_fops = {
     .anon_name = "inotify",
+    .takes_async = 1,
     .read  = inotify_read_vfs,
     .poll  = inotify_poll_vfs,
     .ioctl = inotify_ioctl_vfs,

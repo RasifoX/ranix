@@ -867,6 +867,7 @@ static uint64_t sock_mmap_vfs(vfs_file_t *f, off_t off)
 
 static vfs_fops_t sock_fops = {
     .poll_keyed = 1,
+    .takes_async = 1,
     .mmap  = sock_mmap_vfs,
     .mmap_cacheable = 1,
     .poll_gens = sock_poll_gens,

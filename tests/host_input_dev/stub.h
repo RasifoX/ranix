@@ -39,6 +39,7 @@ typedef struct {
 	int     (*close)(vfs_file_t *);
 	int     (*poll)(vfs_file_t *);
 	ssize_t (*write)(vfs_file_t *, const void *, size_t);
+	int     takes_async;
 } vfs_fops_t;
 typedef int spinlock_t;
 #define SPINLOCK_INIT 0

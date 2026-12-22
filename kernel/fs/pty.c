@@ -1041,10 +1041,12 @@ static void pty_test_gap(void)
 }
 
 static vfs_fops_t ptmx_fops = {
+	.takes_async = 1,
 	.open = ptmx_open, .read = master_read, .write = master_write,
 	.ioctl = master_ioctl, .poll = master_poll, .close = master_close,
 };
 static vfs_fops_t pts_fops = {
+	.takes_async = 1,
 	.open = pts_open, .read = slave_read, .write = slave_write,
 	.ioctl = slave_ioctl, .poll = slave_poll, .close = slave_close,
 };

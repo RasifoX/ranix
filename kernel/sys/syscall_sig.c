@@ -83,6 +83,17 @@ static long tkill_task(process_t *t, int sig)
 	return task_signal_info(t, sig, SI_TKILL, pid, uid, 0, 1);
 }
 
+/* O_ASYNC on or off, by fcntl(F_SETFL) or ioctl(FIOASYNC) */
+int vfs_file_set_async(vfs_file_t *f, int on)
+{
+	if (!on == !(f->flags & O_ASYNC)) return 0;
+	if (!f->inode || !f->inode->fops || !f->inode->fops->takes_async) return -ENOTTY;
+	if (on) __atomic_fetch_or(&f->flags, O_ASYNC, __ATOMIC_ACQ_REL);
+	else    __atomic_fetch_and(&f->flags, ~O_ASYNC, __ATOMIC_ACQ_REL);
+	pipe_fcntl_async(f);
+	return 0;
+}
+
 /* O_ASYNC: the open file is ready, and its owner (F_SETOWN) hears so by the
  * signal F_SETSIG chose, SIGIO by default. */
 void vfs_file_sigio(vfs_file_t *f)

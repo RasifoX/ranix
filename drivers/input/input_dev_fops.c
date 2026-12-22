@@ -299,9 +299,11 @@ static int jsd_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
 }
 
 static vfs_fops_t evd_fops = {
+	.takes_async = 1,
 	.open = evd_open, .close = idev_close, .read = idev_read, .write = evd_write,
 	.poll = idev_poll, .ioctl = evd_ioctl,
 };
 static vfs_fops_t jsd_fops = {
+	.takes_async = 1,
 	.open = jsd_open, .close = idev_close, .read = idev_read, .poll = idev_poll, .ioctl = jsd_ioctl,
 };

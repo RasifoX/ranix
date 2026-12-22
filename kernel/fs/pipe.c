@@ -457,6 +457,7 @@ int vfs_is_anon_pipe(const vfs_inode_t *in) { return in && in->fops == &pipe_fop
 
 static vfs_fops_t pipe_fops = {
     .poll_keyed = 1,
+    .takes_async = 1,
     .open  = pipe_open_again,
     .read  = pipe_read,
     .write = pipe_write,
@@ -546,6 +547,7 @@ static int fifo_close(vfs_file_t *file)
 
 static vfs_fops_t fifo_fops = {
     .poll_keyed = 1,
+    .takes_async = 1,
     .open  = fifo_open,
     .read  = pipe_read,
     .write = pipe_write,

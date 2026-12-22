@@ -20,6 +20,7 @@
 #define FIONCLEX   0x5450
 #define FIOCLEX    0x5451
 #define FIONBIO    0x5421
+#define FIOASYNC   0x5452
 #define FIONREAD   0x541B
 
 static pid_t tty_fg_pgrp = 1;
@@ -131,6 +132,11 @@ static long sys_ioctl(int fd, uint32_t cmd, uint64_t arg)
 				if (on) f->flags |=  O_NONBLOCK;
 				else    f->flags &= ~O_NONBLOCK;
 			}
+			break;
+		}
+		case FIOASYNC: {   /* nginx sets it on the socket to each worker, or starts none */
+			int on;
+			r = copy_from_user(&on, (void *)(uintptr_t)arg, sizeof(on)) ? -EFAULT : vfs_file_set_async(f, on != 0);
 			break;
 		}
 		case FIOCLEX:
