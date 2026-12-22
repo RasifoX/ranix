@@ -1493,20 +1493,6 @@ int proc_root_under(const void *top)
 	return found;
 }
 
-void proc_wait(pid_t pid)
-{
-	while (1) {
-		uint64_t f = spin_lock_irq(&sched_lock);
-		process_t *p = (pid < 0 || pid >= proc_cnt) ? NULL : proctab[pid];
-		if (!p || p->state == PROC_DEAD || p->state == PROC_ZOMBIE) {
-			spin_unlock_irq(&sched_lock, f);
-			break;
-		}
-		spin_unlock_irq(&sched_lock, f);
-		poll_arm();
-		poll_block((uint64_t)-1);
-	}
-}
 
 /*
  * Called from assembly after the stack switch (mov sp, x0) in irq_handler and

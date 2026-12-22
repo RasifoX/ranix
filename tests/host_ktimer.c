@@ -35,6 +35,7 @@ static uint64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC
 static uint64_t spin_lock_irq(spinlock_t *l) { pthread_mutex_lock(l); return 0; }
 static void spin_unlock_irq(spinlock_t *l, uint64_t f) { (void)f; pthread_mutex_unlock(l); }
 static void wake_up(wait_queue_t *q) { pthread_cond_broadcast(&q->cv); }
+static void wq_wake(wait_queue_t *q) { if (q->tasks) wake_up(q); }
 /* sleeps with the lock let go in one step, and comes back without it */
 static void sleep_on_locked_until_ns(wait_queue_t *q, spinlock_t *l, uint64_t f, uint64_t end)
 {

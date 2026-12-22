@@ -95,44 +95,42 @@ int  mutex_lock_killable(mutex_t *m);
 void mutex_unlock(mutex_t *m);
 
 /*
- * wait_queue — allows tasks to sleep until a condition is met.
+ * wait_queue: the tasks that sleep until an object changes, and the poll, select
+ * and epoll sets that watch it. All of it is in kernel/poll.c and kernel/poll.h.
  */
-typedef struct wait_queue {
-	spinlock_t      lock;
-	struct process *tasks;   /* head of task list */
+struct poll_ent;
+typedef struct poll_src {
+	spinlock_t       lock;
+	uint32_t         want;          /* events that someone on the list asks for (or did, before leaving); 0: it is empty */
+	struct poll_ent *first, *last;
 } wait_queue_t;
 
-#define WAIT_QUEUE_INIT  { SPINLOCK_INIT, 0 }
+#define WAIT_QUEUE_INIT  { SPINLOCK_INIT, 0, 0, 0 }
 
 void wait_queue_init(wait_queue_t *q);
-void sleep_on(wait_queue_t *q);
 /* sleep_on_locked: atomically add to wait queue and release *lock before sleeping.
- * Prevents the lost-wakeup race when the wake condition is checked under *lock. */
+ * Prevents the lost-wakeup race when the wake condition is checked under *lock.
+ * Returns on a wake_up or a signal, or at once if a signal is already there. */
 void sleep_on_locked(wait_queue_t *q, spinlock_t *lock, uint64_t irq_flags);
 /* ... and also wake at tick `deadline` (0: no deadline) */
 void sleep_on_locked_until(wait_queue_t *q, spinlock_t *lock, uint64_t irq_flags, uint64_t deadline);
 void sleep_on_locked_until_ns(wait_queue_t *q, spinlock_t *lock, uint64_t irq_flags, uint64_t end_ns);
-void wake_up(wait_queue_t *q);
+void wake_up(wait_queue_t *q);   /* everyone on it; with nobody there, a barrier and a load */
 /* wake_up for a waker that has just dropped the lock the sleepers check their
  * condition under (sleep_on_locked's): one who missed the change is on the
- * queue by then, so an empty queue is left alone without taking its lock. */
+ * queue by then, so with nobody there a load is enough. */
 static inline void wq_wake(wait_queue_t *q)
 {
-	if (__atomic_load_n(&q->tasks, __ATOMIC_ACQUIRE)) wake_up(q);
+	if (__atomic_load_n(&q->want, __ATOMIC_ACQUIRE)) wake_up(q);
 }
 
-/* poll/select/epoll: poll_block() sleeps until poll_notify() or the deadline;
- * producers call poll_notify() when an fd's readiness changes. */
+/* Until each file has its own head (kernel/poll.h): these share one, poll_unnamed. A
+ * blocking call arms before its try, and sleeps to the next poll_notify() after that */
 void poll_notify(void);
-void poll_arm(void);                 /* call before scanning the fds */
-void poll_arm_scan(void);
-void poll_notify_key(const void *key);
-/* how many times key was notified (shared by keys that hash alike: a
- * collision only costs a spare edge): a file's own edge counter for EPOLLET */
-uint64_t poll_key_gen(const void *key);
-void poll_note_key(const void *key);
+static inline void poll_notify_key(const void *key) { (void)key; poll_notify(); }
+static inline void poll_note_key(const void *key) { (void)key; }
+void poll_arm(void);
 void poll_block(uint64_t deadline);
-void poll_block_ns(uint64_t end_ns);   /* to a CLOCK_MONOTONIC instant, ~0 = none */
 
 /* lock diagnostics (sync.c) */
 extern volatile int spin_diag_on;
@@ -151,7 +149,5 @@ void irq_ctx_exit(void);
 int  in_irq_ctx(void);
 void atomic_selftest(void);                      /* boot self-test */
 void spin_selftest(void);                        /* boot self-test of the lock checks */
-
-extern volatile uint64_t poll_gen;               /* counts readiness changes */
 
 #endif

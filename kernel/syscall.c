@@ -8,6 +8,7 @@
 #include <kernel/acct.h>
 #include <kernel/pathbuf.h>
 #include <kernel/syscall.h>
+#include <kernel/syscall_poll.h>
 #include <kernel/psi.h>
 #include <kernel/rseq.h>
 #include <kernel/eventfd.h>

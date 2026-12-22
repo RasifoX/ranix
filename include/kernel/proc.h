@@ -173,7 +173,6 @@ typedef struct process {
 	char            name[PROC_NAME_MAX]; /* offset 40 */
 	struct process *next;         /* global process list */
 	struct process *sched_next;    /* scheduler runqueue list */
-	struct process *wait_next;    /* wait queue list */
 	vm_space_t     *vm;
 	vm_space_t     *spaces_ending;   /* address spaces it still has to end (vm_space_put) */
 	uint8_t         ends_spaces;     /* 1: it is at that */
@@ -356,11 +355,7 @@ typedef struct process {
 	uint64_t        wake_ns;           /* fine end (CLOCK_MONOTONIC ns) while armed, 0 = none */
 	struct timeq_node fine_q;          /* its place among those of CPU fine_cpu, never later than wake_ns while armed */
 	int             fine_cpu;
-	uint64_t        poll_seen, poll_seen_any;   /* event counts when this task last armed */
-#define POLL_KEYS 16
-	const void     *poll_keys[POLL_KEYS];       /* what its poll is watching */
-	uint64_t        poll_kseen[POLL_KEYS];
-	int             poll_nk;                    /* -1: everything */
+	uint64_t        poll_seen;         /* poll_arm */
 	pid_t           vfork_waiter;               /* a vfork child: the parent waiting for its exec or exit */
 	volatile int    vfork_pending;              /* a vfork parent: the child has not let go yet */
 	int             oom_victim;                 /* killed for memory, not gone yet */
@@ -753,7 +748,7 @@ int        proc_thread_count(pid_t tgid);
 /* fn on each other live thread of p's group, sched_lock held by the caller;
  * stops at and returns the first thread fn answers nonzero for, else NULL */
 process_t *proc_other_threads_locked(process_t *p, int (*fn)(process_t *t, void *arg), void *arg);
-void       proc_wait(pid_t pid);
+
 int        proc_root_under(const void *top);
 void       proc_reap(process_t *child);
 void       proc_reap_auto(process_t *p);   /* its process's ignored children, gone to zombie */

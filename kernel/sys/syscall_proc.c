@@ -310,9 +310,6 @@ static long sys_setns(int fd, int nstype)
 
 /* ── time syscalls ───────────────────────────────────────── */
 
-typedef struct { int64_t tv_sec; int64_t tv_nsec; } linux_timespec_t;
-typedef struct { int64_t tv_sec; int64_t tv_usec; } linux_timeval_t;
-
 /* ── futex ───────────────────────────────────────────────────── */
 
 #define FUTEX_WAIT         0

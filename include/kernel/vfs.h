@@ -351,13 +351,15 @@ typedef struct {
      * O_PATH holds the inode: fexecve/execveat of it). Optional. */
     int     (*path_hold)(struct vfs_inode *inode, struct vfs_file *file, int flags);
     int     (*path_release)(struct vfs_file *file);
-    int     (*poll)(struct vfs_file *file); /* 1=readable, 0=not */
+    int     (*poll)(struct vfs_file *file); /* what it is ready for now, POLL* bits; none: always ready */
+    /* the head that is told when that changes (kernel/poll.h). It lives as long as
+     * the open file. None: the file shares poll_unnamed and is looked at again every
+     * 100 ms. */
+    struct poll_src *(*poll_src)(struct vfs_file *file);
+    void    (*poll_gens)(struct vfs_file *file, uint64_t *in_gen, uint64_t *out_gen);   /* not used any more */
     /* a terminal's, for tty as process->ctty holds it: the device number stat
      * shows and the foreground process group; called with sched_lock held */
     void    (*ctty_info)(void *tty, uint32_t *dev, pid_t *fg);
-    /* optional, for edge-triggered epoll: counters of "data arrived" and "space
-     * freed" for this file, so an edge comes only from its own direction */
-    void    (*poll_gens)(struct vfs_file *file, uint64_t *in_gen, uint64_t *out_gen);
     int     (*punch_hole)(struct vfs_inode *in, uint64_t off, uint64_t len);   /* fallocate PUNCH_HOLE */
     int     (*fallocate)(struct vfs_inode *in, int mode, uint64_t off, uint64_t len);   /* fallocate mode 0 / KEEP_SIZE: real space or an error; none: EOPNOTSUPP */
     off_t   (*seek_data)(struct vfs_inode *in, off_t off, int hole);   /* SEEK_DATA (0) / SEEK_HOLE (1); none: the whole file is data */
@@ -525,7 +527,7 @@ typedef struct vfs_file {
     int          deny_write; /* counted in its inode's exec_files (vfs_deny_write) */
     struct vfs_mount *mnt;   /* the mount entry it was opened through, counted in its files */
     uint32_t     hup_gen;    /* a serial terminal: its hangup count when this was opened, 0 not counted */
-    uint32_t     epoll_refs; /* epoll watches on it: its last fput takes them out (epoll_file_release) */
+    struct ep_item *watches; /* what epolls watch of it: its last fput takes them out (epoll_file_release) */
 } vfs_file_t;
 
 /* ── directory entry (path tree node) ───────────────────── */
@@ -946,6 +948,7 @@ fd_table_t *fd_table_create(void);
 fd_table_t *fd_table_copy(fd_table_t *old);
 int         fd_table_over_nr_open(fd_table_t *t);   /* an open fd at or past fs.nr_open: a copy would be EMFILE */
 void        epoll_file_release(vfs_file_t *f);   /* the file's last fput: out of every epoll */
+int         fd_table_own(fd_table_t *t);         /* the caller's, and nobody else has it: no lock, no reference needed for a look */
 int         fd_table_unshare(fd_table_t **tp);   /* a shared table becomes the caller's own copy; 0 or -ENOMEM */
 #define CLONE_FILES 0x00000400   /* share the fd table (Linux value) */
 void       fd_table_keep_only(fd_table_t *t, const int *keep, int n);

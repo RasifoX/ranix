@@ -88,4 +88,9 @@ int  arch_sock_type(int t);
 void arch_sockopt(int *level, int *opt);
 void arch_getsockopt_result(int level, int opt, void *uval);
 
+/* poll(2)'s bits for room to write: POLLWRNORM is POLLOUT here, and POLLWRBAND
+ * has the number that POLLWRNORM has elsewhere */
+#define ARCH_POLLWRNORM 0x0004
+#define ARCH_POLLWRBAND 0x0100
+
 #endif

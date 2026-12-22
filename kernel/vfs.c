@@ -4956,7 +4956,7 @@ void fd_free(fd_table_t *t, int fd)
  * lock. So the lookup needs neither the lock nor its IRQs-off stretch, as
  * Linux's __fget_light. A sharer leaving lowers the count only after it is
  * done with the table. ctxsw_rtt spent ~0.6 us a round trip in these locks. */
-static inline int fd_table_own(fd_table_t *t)
+int fd_table_own(fd_table_t *t)
 {
 	return __atomic_load_n(&t->refcount, __ATOMIC_ACQUIRE) == 1 &&
 	       task_current() && task_current()->fds == t;
@@ -5072,7 +5072,7 @@ void fput(vfs_file_t *f)
 	if (!kmem_is_block(f)) { fput_bad(f, 1); return; }
 	if (__atomic_load_n(&f->refcount, __ATOMIC_ACQUIRE) == 0) { fput_bad(f, 0); return; }
 	if (atomic_sub_fetch32((volatile uint32_t *)&f->refcount, 1) != 0) return;
-	if (__atomic_load_n(&f->epoll_refs, __ATOMIC_ACQUIRE)) epoll_file_release(f);
+	if (__atomic_load_n(&f->watches, __ATOMIC_ACQUIRE)) epoll_file_release(f);
 	lease_release(f);
 	if (f->write_counted) atomic_sub_fetch32((volatile uint32_t *)&f->inode->write_refs, 1);
 	vfs_flock_release(f);

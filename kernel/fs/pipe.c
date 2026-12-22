@@ -80,7 +80,7 @@ static inline void pipe_notify(pipe_t *pipe)
  * section has nobody to wake, and anyone queued is woken outside pipe->lock. */
 static inline void pipe_wake(wait_queue_t *q)
 {
-    if (__atomic_load_n(&q->tasks, __ATOMIC_ACQUIRE)) wake_up(q);
+    if (__atomic_load_n(&q->first, __ATOMIC_ACQUIRE)) wake_up(q);
 }
 
 /* /proc/sys/fs/pipe-max-size: what F_SETPIPE_SZ grants without CAP_SYS_RESOURCE */

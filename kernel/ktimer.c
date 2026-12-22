@@ -68,7 +68,7 @@ static void ktimer_thread(void)
 		}
 		f = spin_lock_irq(&kt_lock);
 		kt_running = NULL;
-		if (kt_done.tasks) wake_up(&kt_done);
+		wq_wake(&kt_done);
 	}
 }
 

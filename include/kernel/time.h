@@ -12,6 +12,10 @@
 #include <uapi/types.h>
 #include <kernel/board.h>
 
+/* the ABI's, 64-bit fields everywhere (a 32-bit ABI's own are in syscall_time32.c) */
+typedef struct { int64_t tv_sec; int64_t tv_nsec; } linux_timespec_t;
+typedef struct { int64_t tv_sec; int64_t tv_usec; } linux_timeval_t;
+
 extern volatile uint64_t kernel_ticks;           /* kernel/sched.c */
 
 int32_t clock_tai_offset(void);                  /* CLOCK_TAI - CLOCK_REALTIME in s, as adjtimex set it */
