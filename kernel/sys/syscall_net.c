@@ -2210,17 +2210,17 @@ static long ip_membership(socket_t *s, int opt, const void *val, uint32_t len)
         g = (uint32_t)sa[4] << 24 | (uint32_t)sa[5] << 16 | (uint32_t)sa[6] << 8 | sa[7];
     }
     if ((g >> 28) != 0xE) return -EINVAL;
-    int at = -1;
+    int at = -1, join = opt == 35 || opt == 42;
+    long r = 0;
+    uint64_t f = spin_lock_irq(&gsock_lock);
     for (int i = 0; i < s->mc4_n; i++) if (s->mc4[i] == g) at = i;
-    if (opt == 35 || opt == 42) {
-        if (at >= 0) return -EADDRINUSE;
-        if (s->mc4_n >= 20) return -ENOBUFS;
-        s->mc4[s->mc4_n++] = g;
-        return 0;
-    }
-    if (at < 0) return -EADDRNOTAVAIL;
-    s->mc4[at] = s->mc4[--s->mc4_n];
-    return 0;
+    if (join && at >= 0) r = -EADDRINUSE;
+    else if (join && s->mc4_n >= sizeof(s->mc4) / sizeof(s->mc4[0])) r = -ENOBUFS;
+    else if (join) s->mc4[s->mc4_n++] = g;
+    else if (at < 0) r = -EADDRNOTAVAIL;
+    else s->mc4[at] = s->mc4[--s->mc4_n];
+    spin_unlock_irq(&gsock_lock, f);
+    return r;
 }
 
 /* IPV6_JOIN_GROUP / IPV6_LEAVE_GROUP (struct ipv6_mreq: the group, then the

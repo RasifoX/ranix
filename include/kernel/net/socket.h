@@ -224,7 +224,7 @@ typedef struct socket {
     uint8_t   v4mapped;
     uint8_t   v6only;           /* IPV6_V6ONLY: a "::" listener takes no IPv4 */
     uint8_t   ip_freebind;      /* IP_FREEBIND/IP_TRANSPARENT: bind to an address not (yet) ours */
-    uint8_t   mc4_n;            /* IPv4 multicast groups joined (bookkeeping: nothing is received yet) */
+    uint8_t   mc4_n;            /* IPv4 multicast groups joined, under gsock_lock (nothing is received yet) */
     uint32_t  mc4[20];          /* host order; 20 is Linux's igmp_max_memberships */
     /* AF_INET6 (RFC 3542, ipv6(7), icmp6(7)) */
     uint32_t  icmp6_filt[8];    /* raw ICMPv6 ICMP6_FILTER: a set bit blocks that type, none set passes all */
