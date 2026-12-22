@@ -1273,8 +1273,10 @@ static long setgroups_from(int size, const void *list, size_t idsz)
 		l->refs = 1;
 		l->n = size;
 		long r = copy_from_user(l->gid, list, (size_t)size * idsz) ? -EFAULT : 0;
-		if (idsz == 2)   /* widened in place, from the last one down */
-			for (int i = size; i-- > 0; ) l->gid[i] = ((const uint16_t *)l->gid)[i];
+		if (idsz == 2) {   /* widened in place, from the last one down; 65535 is -1, which is nobody */
+			const uint16_t *g = (const uint16_t *)l->gid;
+			for (int i = size; i-- > 0; ) l->gid[i] = g[i] == 0xffff ? (gid_t)-1 : g[i];
+		}
 		for (int i = 0; !r && i < size; i++) {
 			l->gid[i] = make_kgid(current_user_ns(), l->gid[i]);
 			if (l->gid[i] == (gid_t)-1) r = -EINVAL;
