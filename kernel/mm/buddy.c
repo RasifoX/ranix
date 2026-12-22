@@ -218,7 +218,8 @@ static void *buddy_alloc_locked(int ord) { return buddy_carve_locked(ord, 1); }
  *   - poison: parking poisons the page, taking it verifies the stamp — the same
  *     use-after-free-write detection a buddy round-trip gives.
  *   - double-free: PG_CACHED marks a parked page (global, so a cross-CPU double
- *     free is caught too); set on park, cleared on take.
+ *     free is caught too); set on park, cleared on take. PG_FREE marks one that
+ *     has gone on to the free lists.
  * Fast-path access runs with IRQs off so a nested IRQ alloc can't corrupt the
  * CPU's LIFO; no global lock is taken.
  */
@@ -260,9 +261,10 @@ void buddy_free(uint64_t addr, int ord)
 		buddy_mag_t *mag = this_mag();
 		if (mag) {
 			uint64_t p = pidx(addr);
-			if (p < _npages && (mem_map[p].flags & PG_CACHED)) {
+			uint32_t was = p < _npages ? mem_map[p].flags & (PG_CACHED | PG_FREE) : 0;
+			if (was) {
 				irq_restore(fl);
-				kprintf(KERN_ERR "mm: double free at 0x%llx ord=0, cached\n", addr);
+				kprintf(KERN_ERR "mm: double free at 0x%llx ord=0, %s\n", addr, was & PG_CACHED ? "cached" : "already free");
 				return;
 			}
 			if (mag->n == MAG_DEPTH) {
