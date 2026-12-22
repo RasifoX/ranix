@@ -795,7 +795,7 @@ void arch_smp_ap_roots(uint64_t *root0, uint64_t *root1)
  */
 #define MSR_TSC_DEADLINE_RD 0x6E0
 struct cpu_probe {
-	volatile int want, done;
+	volatile int want, done, late;   /* late: given up on, its NMI still to come */
 	uint64_t rip, cs, rflags;
 	uint32_t isr[8], irr[8], tpr, ppr, lvt, init, cur;
 	uint64_t dl, tsc, due, now;
@@ -806,8 +806,10 @@ static struct cpu_probe cpu_probes[MAX_CPUS];
 int arch_cpu_probe_nmi(arch_context_t *ctx)
 {
 	int cpu = (int)arch_get_cpu_ctx()->cpu_id;
-	if (cpu < 0 || cpu >= MAX_CPUS || !cpu_probes[cpu].want) return 0;
+	if (cpu < 0 || cpu >= MAX_CPUS) return 0;
 	struct cpu_probe *p = &cpu_probes[cpu];
+	int late = __atomic_exchange_n(&p->late, 0, __ATOMIC_ACQ_REL);   /* two pending arrive as one */
+	if (!p->want) return late;
 	p->rip = ctx->rip; p->cs = ctx->cs; p->rflags = ctx->rflags;
 	for (int i = 0; i < 8; i++) {
 		p->isr[i] = lapic_read(0x100 + 0x10 * (uint32_t)i);
@@ -856,6 +858,8 @@ int arch_cpu_probe(int cpu)
 		uint64_t t0 = mono_ns();
 		while (!p->done && mono_ns() - t0 < 100000000ULL) __asm__ volatile("pause" ::: "memory");
 		if (!p->done) {
+			p->late = 1;
+			__atomic_thread_fence(__ATOMIC_SEQ_CST);
 			p->want = 0;
 			kprintf(KERN_ERR "probe: cpu%d did not answer an NMI in 100 ms: not running%s\n", cpu,
 			        virt ? " (a vCPU the hypervisor is not running)" : "");

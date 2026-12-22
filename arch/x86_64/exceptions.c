@@ -48,14 +48,33 @@ static uint64_t read_cr2(void)
 	return v;
 }
 
+/* An NMI is a message to the CPU, never the fault of what it interrupts. One
+ * nobody claims is counted, and said at the next tick (the console's lock may be
+ * held under this one), and the CPU goes on, as Linux does. It went down the
+ * path of a program's fault: a probe's NMI that a busy host delivered late
+ * killed whatever ran there with SIGSEGV, init included. */
+static volatile uint32_t nmi_unclaimed;
+
+static void nmi_dispatch(arch_context_t *ctx)
+{
+	kpanic_stop_check();   /* another CPU panicked and stops this one (arch_smp_stop_others) */
+	kstat_inc(KSTAT_NMI);
+	if (nmi_watchdog_nmi(ctx, (int)arch_get_cpu_ctx()->cpu_id)) return;   /* the hard lockup detector's */
+	if (arch_cpu_probe_nmi(ctx)) return;
+	__atomic_fetch_add(&nmi_unclaimed, 1, __ATOMIC_RELAXED);
+}
+
+static void nmi_report(void)
+{
+	static uint32_t told;
+	uint32_t n = nmi_unclaimed, was = told;
+	if (n == was || !__sync_bool_compare_and_swap(&told, was, n)) return;
+	kprintf(KERN_WARN "nmi: %u NMI%s for no known reason, going on\n", n - was, n - was == 1 ? "" : "s");
+}
+
 void exc_dispatch(arch_context_t *ctx)
 {
-	/* another CPU panicked and stops this one (arch_smp_stop_others) */
-	if (ctx->vector == 2) kpanic_stop_check();
-	if (ctx->vector == 2) kstat_inc(KSTAT_NMI);
-	/* the hard lockup detector's NMI; any other NMI is reported as before */
-	if (ctx->vector == 2 && nmi_watchdog_nmi(ctx, (int)arch_get_cpu_ctx()->cpu_id)) return;
-	if (ctx->vector == 2 && arch_cpu_probe_nmi(ctx)) return;
+	if (ctx->vector == 2) { nmi_dispatch(ctx); return; }
 
 	if ((ctx->cs & 3) == 3) {
 		process_t *cur = task_current();
@@ -208,6 +227,7 @@ static void softlockup_check(arch_context_t *ctx)
 void prof_sample(arch_context_t *ctx)
 {
 	nmi_watchdog_tick((int)arch_get_cpu_ctx()->cpu_id);
+	nmi_report();
 	softlockup_check(ctx);
 	if (!prof_on) return;
 	uint32_t i = __sync_fetch_and_add(&prof_n, 1);
