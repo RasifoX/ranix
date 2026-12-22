@@ -2947,6 +2947,26 @@ void mnt_ns_set_root(mnt_namespace_t *ns, vfs_dentry_t *root)
 	vfs_root_put(was);
 }
 
+/* A new entry showing what m shows, with holds of its own on the tree and the
+ * filesystem. The files open through m stay m's: the copy starts with none, so
+ * it may be unmounted or made read-only whoever writes through m (Linux counts
+ * each vfsmount). Caller holds vfs_lock. */
+static vfs_mount_t *mount_dup_locked(const vfs_mount_t *m)
+{
+	vfs_mount_t *nm = kmalloc(sizeof(*nm));
+	if (!nm) return NULL;
+	*nm = *m;
+	nm->fstype = nm->fstype_name;   /* this copy's own buffer */
+	if (nm->get_sb) nm->get_sb(nm->priv);
+	if (nm->bdev) block_fs_get(nm->bdev);
+	if (nm->mountpoint) nm->mountpoint->pins++;
+	if (nm->pin_root) nm->root->pins++;
+	nm->files = nm->writers = nm->ctx_holds = 0;
+	nm->gone = nm->detached = nm->expire_mark = 0;
+	nm->next = NULL;
+	return nm;
+}
+
 mnt_namespace_t *mnt_ns_clone(mnt_namespace_t *old, struct user_namespace *owner)
 {
 	if (!old) old = &init_mnt_ns;
@@ -2967,17 +2987,10 @@ mnt_namespace_t *mnt_ns_clone(mnt_namespace_t *old, struct user_namespace *owner
 	vfs_mount_t **tail = &ns->mounts;
 	uint64_t f = spin_lock_irq(&vfs_lock);
 	for (vfs_mount_t *m = old->mounts; m; m = m->next) {
-		vfs_mount_t *nm = kmalloc(sizeof(*nm));
+		vfs_mount_t *nm = mount_dup_locked(m);
 		if (!nm) continue;
-		*nm = *m;
-		nm->fstype = nm->fstype_name;   /* re-point to this copy's own buffer */
-		if (nm->get_sb) nm->get_sb(nm->priv);   /* shared sb gains a reference */
-		if (nm->bdev) block_fs_get(nm->bdev);
-		if (nm->mountpoint) nm->mountpoint->pins++;
-		if (nm->pin_root)   nm->root->pins++;
 		vfs_mount_sb_link(nm);
 		if (to_slave && nm->prop_group) { nm->prop_master = nm->prop_group; nm->prop_group = 0; }
-		nm->next = NULL;
 		*tail    = nm;
 		tail     = &nm->next;
 	}
@@ -4473,18 +4486,8 @@ static int umount_one(const char *path, int detach, int expire)
 
 vfs_mount_t *vfs_mount_copy_locked(const vfs_mount_t *m)
 {
-	vfs_mount_t *nm = kmalloc(sizeof(*nm));
-	if (!nm) return NULL;
-	*nm = *m;
-	nm->fstype = nm->fstype_name;
-	if (nm->get_sb) nm->get_sb(nm->priv);
-	if (nm->bdev) block_fs_get(nm->bdev);
-	if (nm->mountpoint) nm->mountpoint->pins++;
-	if (nm->pin_root) nm->root->pins++;
-	nm->mnt_id = __atomic_add_fetch(&mnt_id_next, 1, __ATOMIC_SEQ_CST);
-	nm->files = nm->writers = nm->ctx_holds = 0;
-	nm->gone = nm->detached = nm->expire_mark = 0;
-	nm->next = NULL;
+	vfs_mount_t *nm = mount_dup_locked(m);
+	if (nm) nm->mnt_id = __atomic_add_fetch(&mnt_id_next, 1, __ATOMIC_SEQ_CST);
 	return nm;
 }
 
