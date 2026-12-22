@@ -1207,6 +1207,8 @@ check "c-sysfsopen"        "OK"                 "$(timeout 10 /bin/test_sysfsope
 # the sysfs device tree: PCI functions nested in /sys/devices/pci0000:BB, card0 under its
 # function, /sys/class/drm/card0 and /sys/dev/char/226:0 links into it (udev parent walk)
 check "c-sysfstree"        "OK"                 "$(timeout 30 /bin/test_sysfstree 2>&1 | last)"
+# every device is found by its number in /sys/dev: systemd goes by it at each daemon-reload
+check "c-sysdevnum"        "OK"                 "$(timeout 10 /bin/test_sysdevnum 2>&1 | last)"
 # /dev/mem: a PC's first megabyte (page 0 too) maps, RAM above is EPERM (Xorg vesa)
 check "c-devmem-pc"        "OK"                 "$(timeout 10 /bin/test_devmem_pc 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # /proc/ioports and /proc/iomem as Linux: PCI windows, BARs, zeros for a user (Xorg read a NULL FILE)

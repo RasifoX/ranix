@@ -12,7 +12,7 @@
  *       eventN/{dev,uevent,subsystem@,device@ -> ../../inputK}   jsN/ for a joystick
  *   /sys/devices/virtual/input/mice/{dev,uevent,subsystem@}
  *   /sys/class/input/{inputK,eventN,jsN,mice}@ -> ../../devices/virtual/input/...
- *   /sys/dev/char/13:M@ (from drivers/gpu/drm/drm_sysfs.c's dev/char directory)
+ *   /sys/dev/char/13:M@ (eventN, jsN and mice; from drivers/gpu/drm/drm_sysfs.c's dev/char directory)
  *
  * eventN's uevent is MAJOR=13, MINOR=64+N, DEVNAME=input/eventN; inputK's is
  * PRODUCT, NAME, PHYS, PROP, EV, KEY, ... MODALIAS (drivers/input/input_dev.c
@@ -49,7 +49,7 @@ enum {
 	F_CEV, F_CKEY, F_CREL, F_CABS, F_CMSC, F_CLED, F_CSND, F_CFF, F_CSW,
 	F_EDEV, F_EUEVENT, F_JDEV, F_JUEVENT, F_MDEV, F_MUEVENT,
 	L_FIRST,
-	L_SUBSYS = L_FIRST, L_SUBSYS_NODE, L_CLASS_INPUT, L_CLASS_EVENT, L_CLASS_JS, L_CLASS_MICE, L_DEVICE, L_DEVCHAR,
+	L_SUBSYS = L_FIRST, L_SUBSYS_NODE, L_CLASS_INPUT, L_CLASS_EVENT, L_CLASS_JS, L_CLASS_MICE, L_DEVICE,
 };
 
 #define PRIV(kind, slot, num) ((uint64_t)(kind) | (uint64_t)(slot) << 8 | (uint64_t)(uint32_t)(num) << 16)
@@ -160,32 +160,26 @@ static int dev_entry(int kind, uint32_t i, char *name, uint64_t *priv)
 		for (int w = 0; w < 3; w++) {
 			if (w == 2 && !js) continue;
 			if (kind == K_VINPUT && w) continue;              /* devices/virtual/input: inputK only */
-			if (kind == K_DEV && w != 1) continue;            /* dev/char: the event nodes */
+			if (kind == K_DEV && w == 0) continue;            /* dev/char: what has a number */
 			if (k++ != i) continue;
-			if (kind == K_DEV) {
-				cat(name, "13:", 64 + ev);
-				*priv = PRIV(L_DEVCHAR, s, num);
-			} else if (w == 0) {
+			if (w == 0) {
 				cat(name, "input", num);
 				*priv = PRIV(kind == K_CLASS ? L_CLASS_INPUT : K_INPUT, s, num);
 			} else if (w == 1) {
-				cat(name, "event", ev);
+				if (kind == K_DEV) cat(name, "13:", 64 + ev);
+				else cat(name, "event", ev);
 				*priv = PRIV(L_CLASS_EVENT, s, num);
 			} else {
-				cat(name, "js", ev - 1);
+				cat(name, kind == K_DEV ? "13:" : "js", ev - 1);
 				*priv = PRIV(L_CLASS_JS, s, num);
 			}
 			return 0;
 		}
 	}
-	if (kind == K_CLASS || kind == K_VINPUT) {               /* then mice */
-		if (k == i) {
-			strcpy(name, "mice");
-			*priv = PRIV(kind == K_CLASS ? L_CLASS_MICE : K_MICE, 0, 0);
-			return 0;
-		}
-	}
-	return -1;
+	if (k != i) return -1;
+	strcpy(name, kind == K_DEV ? "13:63" : "mice");            /* then mice */
+	*priv = PRIV(kind == K_VINPUT ? K_MICE : L_CLASS_MICE, 0, 0);
+	return 0;
 }
 
 /* inputK's own entries: the fixed files, then eventN and jsN */
@@ -289,11 +283,6 @@ static int link_readlink(vfs_inode_t *in, char *buf, size_t sz)
 	case L_DEVICE:
 		if (!d) return -ENOENT;
 		n = cat(t, "../../input", input_dev_number(d));
-		break;
-	case L_DEVCHAR:
-		if (!d) return -ENOENT;
-		n = cat(t, "../../devices/virtual/input/input", input_dev_number(d));
-		n += cat(t + n, "/event", input_dev_event_index(d));
 		break;
 	default:
 		return -ENOENT;

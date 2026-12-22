@@ -95,7 +95,7 @@ static vfs_iops_t sysfs_root_iops, sysfs_kernel_iops, sysfs_class_iops,
                   sysfs_pci_iops, sysfs_pcidev_iops, sysfs_pcidev_entry_iops,
                   sysfs_mm_iops, sysfs_thp_iops, sysfs_hugepages_iops,
                   sysfs_hugepages2m_iops, sysfs_pstore_iops, sysfs_loopdir_iops, sysfs_queuedir_iops,
-                  sysfs_devroot_iops, sysfs_devblock_iops, sysfs_blkpath_iops, sysfs_vblock_iops, sysfs_netgrp_iops, sysfs_netstat_iops,
+                  sysfs_devroot_iops, sysfs_devblock_iops, sysfs_devchar_iops, sysfs_blkpath_iops, sysfs_vblock_iops, sysfs_netgrp_iops, sysfs_netstat_iops,
                   sysfs_classblock_iops, sysfs_firmware_iops, sysfs_efi_iops, sysfs_empty_iops,
                   sysfs_module_iops,
                   sysfs_ttyclass_iops, sysfs_ttydev_iops,
@@ -2240,7 +2240,7 @@ static int sysfs_blockdev_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *
 	return 0;
 }
 
-/* ── /sys/dev: block/MAJ:MIN links into /sys/devices, char from DRM ──
+/* ── /sys/dev: block/MAJ:MIN and char/MAJ:MIN, a link to each device with a number ──
  * Linux's /sys/dev/block (drivers/base/core.c, device_create_sys_dev_entry):
  * util-linux (losetup -a, lsblk), udev and libblkid find a device's sysfs
  * directory from its st_rdev here. */
@@ -2248,7 +2248,7 @@ static vfs_inode_t *sysfs_devroot_lookup(vfs_inode_t *dir, const char *name)
 {
 	(void)dir;
 	if (strcmp(name, "block") == 0) return sysfs_dir(&sysfs_devblock_iops, -1);
-	if (strcmp(name, "char") == 0) return drm_sysfs_root("dev/char");
+	if (strcmp(name, "char") == 0) return sysfs_dir(&sysfs_devchar_iops, -1);
 	return NULL;
 }
 static int sysfs_devroot_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
@@ -2292,6 +2292,54 @@ static int sysfs_devblock_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *
 		return 0;
 	}
 	return -1;
+}
+/* "MAJ:MIN" of terminal i, or 0 past the last */
+static int devchar_tty_name(int i, char *o)
+{
+	unsigned maj, min;
+	if (!sysfs_tty_at(i, &maj, &min)) return 0;
+	int n = put_u64(o, maj);
+	o[n++] = ':';
+	n += put_u64(o + n, min);
+	o[n] = '\0';
+	return n;
+}
+/* /sys/dev/char: the terminals, then what DRM and the input nodes list. systemd
+ * looks for each of its devices here again on a daemon-reload: without ttyS0's
+ * number the device was gone to it, and serial-getty@ttyS0 with it, so installing
+ * a package ended the login on the serial line. */
+static vfs_inode_t *sysfs_devchar_lookup(vfs_inode_t *dir, const char *name)
+{
+	(void)dir;
+	char t[64];
+	for (int i = 0; devchar_tty_name(i, t); i++) {
+		if (strcmp(t, name)) continue;
+		int n = put_str(t, "/class/tty/");
+		n += put_str(t + n, sysfs_tty_at(i, NULL, NULL));
+		t[n] = '\0';
+		return sysfs_link("/dev/char", t);
+	}
+	vfs_inode_t *rest = drm_sysfs_root("dev/char");
+	if (!rest) return NULL;
+	vfs_inode_t *in = rest->iops->lookup(rest, name);
+	vfs_inode_free(rest);
+	return in;
+}
+static int sysfs_devchar_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	(void)dir;
+	if (devchar_tty_name((int)idx, out->name)) {
+		out->ino = sys_ino_alloc(); out->mode = S_IFLNK | 0777; out->next_off = idx + 1;
+		return 0;
+	}
+	uint32_t ttys = 0;
+	while (sysfs_tty_at((int)ttys, NULL, NULL)) ttys++;
+	vfs_inode_t *rest = drm_sysfs_root("dev/char");
+	if (!rest) return -1;
+	int r = rest->iops->readdir(rest, idx - ttys, out);
+	vfs_inode_free(rest);
+	if (r == 0) out->next_off = idx + 1;
+	return r;
 }
 /* /sys/class/block: every disk and partition by name */
 static vfs_inode_t *sysfs_classblock_lookup(vfs_inode_t *dir, const char *name)
@@ -2418,6 +2466,7 @@ static vfs_iops_t sysfs_queuedir_iops = { .lookup = sysfs_queuedir_lookup, .read
 static vfs_iops_t sysfs_blockdev_iops = { .lookup = sysfs_blockdev_lookup, .readdir = sysfs_blockdev_readdir };
 static vfs_iops_t sysfs_devroot_iops  = { .lookup = sysfs_devroot_lookup,  .readdir = sysfs_devroot_readdir  };
 static vfs_iops_t sysfs_devblock_iops = { .lookup = sysfs_devblock_lookup, .readdir = sysfs_devblock_readdir };
+static vfs_iops_t sysfs_devchar_iops  = { .lookup = sysfs_devchar_lookup,  .readdir = sysfs_devchar_readdir  };
 static vfs_iops_t sysfs_blkpath_iops  = { .lookup = sysfs_blkpath_lookup,  .readdir = sysfs_blkpath_readdir  };
 static vfs_iops_t sysfs_vblock_iops   = { .lookup = sysfs_vblock_lookup,   .readdir = sysfs_vblock_readdir   };
 static vfs_iops_t sysfs_netstat_iops  = { .lookup = sysfs_netstat_lookup,  .readdir = sysfs_netstat_readdir  };
