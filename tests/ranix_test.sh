@@ -901,8 +901,11 @@ check "c-hugetlbfs"  "OK"  "$(timeout 20 /bin/test_hugetlbfs 2>/dev/null | last)
 check "c-hugepunch"  "OK"  "$(timeout 20 /bin/test_hugepunch 2>&1 | last)"
 check "c-pty"        "OK"  "$(timeout 8 /bin/test_pty 2>/dev/null)"
 check "c-jobctl"     "OK"  "$(timeout 25 /bin/test_jobctl 2>/dev/null | last)"
-# GPT + ext4: only where a virtio-blk disk is attached (x86_64 test target)
-if ls /sys/block 2>/dev/null | grep -qE 'vda|sata'; then
+# The x86_64 test machine always has these two disks. A block below that does not
+# find its disk leaves all its checks out, so a missing or renamed one fails here.
+[ "$(uname -m)" = x86_64 ] && check "test-disks" "sda nvme0n1" "$(echo $(for d in sda nvme0n1; do [ -b /dev/$d ] && echo $d; done))"
+# GPT + ext4: only where a SATA or virtio-blk disk is attached (x86_64 test target)
+if [ -b /dev/sda ] || [ -b /dev/vda ]; then
 check "gpt-ext4"     "ranix-gpt-ok" "$(cat /mnt/hello.txt 2>/dev/null)"
 check "ext4-write"   "ranix-w64"    "$(echo -n ranix-w64 > /mnt/wtest.txt 2>/dev/null; cat /mnt/wtest.txt 2>/dev/null)"
 check "c-compatfs"   "OK"           "$(timeout 20 /bin/test_compatfs /mnt 2>/dev/null | last)"
