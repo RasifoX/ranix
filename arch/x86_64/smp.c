@@ -309,6 +309,7 @@ static int tsc_deadline_ok(void)
 }
 static uint64_t lapic_cnt_per_ms;          /* local timer counts per ms of mono_ns, measured */
 static uint64_t tick_due_ns[MAX_CPUS];
+static uint64_t lapic_at[MAX_CPUS];        /* what this CPU's timer is set for; 0: nothing, or it has gone off */
 
 static uint64_t tick_period_ns(void)
 {
@@ -321,6 +322,10 @@ void arch_timer_reprogram(void)
 	if (!lapic_oneshot[cpu]) return;
 	uint64_t now = mono_ns(), due = tick_due_ns[cpu], hr = hrtimer_program_at(now);
 	uint64_t at = hr < due ? hr : due;
+	/* set for it already: most sleeps end after the next tick, and setting it is
+	 * an exit to the hypervisor in a guest */
+	if (at == lapic_at[cpu] && at > now) return;
+	lapic_at[cpu] = at;
 	uint64_t delta = at > now ? at - now : 0;
 	if (delta < 2000) delta = 2000;   /* not sooner than the interrupt can be taken */
 	if (!lapic_dl[cpu] && tsc_deadline_ok()) {   /* this CPU's first end since the TSC is the clock */
@@ -372,6 +377,7 @@ static int lapic_go_oneshot(void)
 	lapic_oneshot[cpu] = 1;
 	hrtimer_on = 1;
 	lapic_dl[cpu] = 0;
+	lapic_at[cpu] = 0;
 	lapic_write(LAPIC_LVT_TIMER, VEC_LAPIC_TIMER);   /* one-shot; arch_timer_reprogram moves it to TSC-deadline */
 	arch_timer_reprogram();
 	return 1;
@@ -421,6 +427,7 @@ void lapic_bsp_tick_takeover(void)
 void lapic_timer_mask(void)
 {
 	lapic_dl[arch_get_cpu_ctx()->cpu_id] = 0;
+	lapic_at[arch_get_cpu_ctx()->cpu_id] = 0;
 	if (lapic) lapic_write(LAPIC_LVT_TIMER, LVT_MASKED);
 }
 
@@ -430,6 +437,7 @@ void lapic_sleep_arm(uint64_t ns)
 {
 	if (!lapic || !lapic_cnt_per_ms) return;
 	lapic_dl[arch_get_cpu_ctx()->cpu_id] = 0;   /* a count again */
+	lapic_at[arch_get_cpu_ctx()->cpu_id] = 0;
 	lapic_write(LAPIC_LVT_TIMER, ns ? VEC_LAPIC_TIMER : LVT_MASKED);
 	lapic_write(LAPIC_TIMER_DIV, 0x3);
 	uint64_t cnt = ns * lapic_cnt_per_ms / 1000000ULL;
@@ -488,6 +496,7 @@ void lapic_timer_irq(void)
 		lapic_write(LAPIC_EOI, 0);
 		return;
 	}
+	lapic_at[c->cpu_id] = 0;
 	uint64_t now = mono_ns();
 	uint64_t *due = &tick_due_ns[c->cpu_id];
 	if (now + 20000 >= *due) {   /* the tick (a few us early is the tick, not a second interrupt) */
