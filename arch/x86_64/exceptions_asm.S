@@ -237,31 +237,17 @@ irq_stub 2c; irq_stub 2d; irq_stub 2e; irq_stub 2f
 irq_stub 30   /* VEC_MSI_FIRST */
 irq_stub 31   /* VEC_MSI_LAST */
 
+/* int $0x80: the same call by the older instruction. The CPU built the lower
+ * half of the frame and the gate masked interrupts; from the finished trapframe
+ * on it is syscall_entry's path, so nothing the one does is missing in the
+ * other. */
 .global irq_stub_syscall
 irq_stub_syscall:
-	testq $3, 8(%rsp)
-	jz 1f
-	swapgs
-1:	pushq $0
+	swapgs                      /* the gate's callers are user mode */
+	pushq $0
 	pushq $0x80
 	save_context
-	movq %rsp, %r15
-	call task_current
-	movq %r15, 16(%rax)
-	movq %rsp, %rdi
-	call syscall_handle
-	
-	movq %rsp, %rdi
-	call signal_dispatch
-
-	call sched_get_current_ctx
-	movq %rax, %rsp
-	restore_context
-	addq $16, %rsp
-	testq $3, 8(%rsp)
-	jz 2f
-	swapgs
-2:	iretq
+	jmp .syscall_frame
 
 /* syscall instruction entry: RAX=nr, RCX=user_rip, R11=user_rflags, RSP=user_rsp */
 .section .text
@@ -283,6 +269,7 @@ syscall_entry:
 	pushq $0x80                    /* vector */
 	save_context
 
+.syscall_frame:
 	movq %rsp, %r15
 	call task_current
 	movq %r15, 16(%rax)            /* task->ctx = rsp */
