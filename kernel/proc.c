@@ -1005,6 +1005,7 @@ static pid_t proc_clone_task(uint64_t newsp, uint64_t tls, uint32_t *ctid, uint3
 	reap_dead_threads();
 	process_t *parent = task_current();
 	long err = -12;   /* out of memory, not the EPERM a bare -1 would read as */
+	arch_save_tls(parent);   /* a program may have set it without a system call */
 	void *pcb_phys = buddy_alloc(PCB_ORDER);
 	if (!pcb_phys) return -ENOMEM;
 	process_t *child  = (process_t *)PHYS_TO_VIRT(pcb_phys);
