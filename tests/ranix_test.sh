@@ -696,6 +696,7 @@ AF=$(timeout 30 /bin/test_arpfail 2>&1); echo "$AF" | grep -v "^OK$" | sed 's/^/
 check "c-arpfail"         "OK"                 "$(echo "$AF" | tail -1)"
 check "c-arpcheck"        "OK"                 "$(timeout 60 /bin/test_arpcheck 2>&1 | tail -1)"
 check "c-neighqueue"      "OK"                 "$(timeout 60 /bin/test_neighqueue 2>&1 | tail -1)"
+check "c-neighrace"       "OK"                 "$(timeout 60 /bin/test_neighrace 2>&1 | tail -1)"
 check "c-netqueue"        "OK"                 "$(timeout 120 /bin/test_netqueue 2>&1 | tail -1)"
 check "c-rxcsum"          "OK"                 "$(timeout 60 /bin/test_rxcsum 2>&1 | tail -1)"
 check "c-pagetables"      "OK"                 "$(timeout 60 /bin/test_pagetables 2>&1 | tail -1)"

@@ -7,6 +7,7 @@
 #include <kernel/fdt.h>
 #include <kernel/mm/vm.h>
 #include <kernel/mm/buddy.h>
+#include <kernel/mm/heap.h>
 #include <kernel/mm/pmm.h>
 #include <kernel/lib/string.h>
 #include <kernel/kprintf.h>
@@ -153,6 +154,7 @@ typedef struct {
 
 #define VRING_DESC_F_NEXT  1
 #define VRING_DESC_F_WRITE 2
+#define VRING_AVAIL_F_NO_INTERRUPT 1
 
 /* ── virtio-net header (prepended to each packet) ────────── */
 typedef struct {
@@ -169,6 +171,105 @@ typedef struct {
 #define VNET_HDR_SZ_PCI  10                          /* PCI without MRG_RXBUF */
 #define VNET_BUF_SZ      (VNET_HDR_SZ + 1514)
 
+/* ── transmit queue ──────────────────────────────────────────
+ * One for both transports. Every packet has its own pair of descriptors, the
+ * (empty) virtio header and the skb itself, which the device reads in place and
+ * which is freed once the device is done with it. Any CPU sends, so the ring is
+ * only touched under its lock. The device raises no interrupt for a finished
+ * packet: the next send and the RX thread's poll collect them. */
+#if defined(__aarch64__)
+#define vnet_mb() __asm__ volatile("dsb sy" ::: "memory")
+#else
+#define vnet_mb() __asm__ volatile("" ::: "memory")   /* x86: the notify that follows orders the rest */
+#endif
+
+#define VNET_TX_SPINS 100000   /* a full ring is waited on this long, then the packet is dropped */
+
+typedef struct {
+    spinlock_t     lock;
+    vring_desc_t  *desc;
+    vring_avail_t *avail;
+    vring_used_t  *used;
+    skb_t        **skb;    /* by slot: descriptors 2 * slot and the one after */
+    uint16_t      *free;   /* slots not in use, a stack */
+    uint16_t       qsz, slots, nfree, last;
+} vnet_txq_t;
+
+static const virtio_net_hdr_t vnet_tx_hdr;   /* no offload asked for: all zero */
+
+/* the ring is set up (desc, avail, used, qsz): the rest; 0, -1 when it cannot be had */
+static int vnet_txq_init(vnet_txq_t *q)
+{
+    q->lock = (spinlock_t)SPINLOCK_INIT;
+    q->slots = q->qsz / 2;
+    q->last = 0;
+    q->skb = q->slots ? kmalloc(q->slots * (sizeof(*q->skb) + sizeof(*q->free))) : NULL;
+    if (!q->skb) return -1;
+    q->free = (uint16_t *)(q->skb + q->slots);
+    for (uint16_t i = 0; i < q->slots; i++) { q->skb[i] = NULL; q->free[i] = i; }
+    q->nfree = q->slots;
+    q->avail->flags = VRING_AVAIL_F_NO_INTERRUPT;
+    return 0;
+}
+
+/* under q->lock: what the device has sent, as a list. An entry that names no
+ * packet of ours is passed over. */
+static skb_t *vnet_txq_done(vnet_txq_t *q)
+{
+    skb_t *done = NULL;
+    vnet_mb();
+    for (uint16_t end = q->used->idx; q->last != end; q->last++) {
+        uint32_t id = q->used->ring[q->last % q->qsz].id, slot = id / 2;
+        if ((id & 1) || slot >= q->slots || !q->skb[slot]) continue;
+        q->skb[slot]->next = done;
+        done = q->skb[slot];
+        q->skb[slot] = NULL;
+        q->free[q->nfree++] = (uint16_t)slot;
+    }
+    return done;
+}
+
+static void vnet_free_list(skb_t *s)
+{
+    while (s) { skb_t *n = s->next; skb_free(s); s = n; }
+}
+
+static void vnet_txq_reap(vnet_txq_t *q)
+{
+    uint64_t f = spin_lock_irq(&q->lock);
+    skb_t *done = vnet_txq_done(q);
+    spin_unlock_irq(&q->lock, f);
+    vnet_free_list(done);
+}
+
+/* skb goes on the ring with a hdr-byte header before it; 0 and the caller
+ * notifies the device, or -1 when it was dropped. */
+static int vnet_txq_put(vnet_txq_t *q, skb_t *skb, uint32_t hdr)
+{
+    if (skb->len + VNET_HDR_SZ > VNET_BUF_SZ) { skb_free(skb); return -1; }
+    for (int i = 0; i < VNET_TX_SPINS; i++) {
+        uint64_t f = spin_lock_irq(&q->lock);
+        skb_t *done = vnet_txq_done(q);
+        int room = q->nfree > 0;
+        if (room) {
+            uint16_t slot = q->free[--q->nfree], d = (uint16_t)(2 * slot);
+            q->skb[slot] = skb;
+            q->desc[d] = (vring_desc_t){ VIRT_TO_PHYS((uint64_t)&vnet_tx_hdr), hdr, VRING_DESC_F_NEXT, (uint16_t)(d + 1) };
+            q->desc[d + 1] = (vring_desc_t){ VIRT_TO_PHYS((uint64_t)skb->data), skb->len, 0, 0 };
+            q->avail->ring[q->avail->idx % q->qsz] = d;
+            vnet_mb();
+            q->avail->idx++;
+            vnet_mb();
+        }
+        spin_unlock_irq(&q->lock, f);
+        vnet_free_list(done);
+        if (room) return 0;
+        cpu_relax();
+    }
+    skb_free(skb);
+    return -1;
+}
+
 /* ── driver state ────────────────────────────────────────── */
 
 typedef struct {
@@ -181,14 +282,8 @@ typedef struct {
     uint8_t        rx_bufs[VNET_Q][VNET_BUF_SZ];
     uint16_t       rx_last;
 
-    /* TX vring */
-    vring_desc_t  *tx_desc;
-    vring_avail_t *tx_avail;
-    vring_used_t  *tx_used;
-    uint8_t        tx_buf[VNET_BUF_SZ];    /* one TX in flight at a time */
-    uint16_t       tx_last;
-
-    uint16_t       rx_qsz, tx_qsz;          /* queue sizes in use */
+    vnet_txq_t     tx;
+    uint16_t       rx_qsz;                  /* queue size in use */
     uint16_t       nbuf;                    /* RX buffers posted */
     uint32_t       irq;
 } vnet_priv_t;
@@ -276,34 +371,8 @@ static uint16_t setup_queue(vnet_priv_t *p, int qidx,
 static int vnet_tx(netdev_t *dev, skb_t *skb)
 {
     vnet_priv_t *p = (vnet_priv_t *)dev->priv;
-
-    if (skb->len + VNET_HDR_SZ > VNET_BUF_SZ) { skb_free(skb); return -1; }
-
-    /* build TX buffer: virtio_net_hdr + packet */
-    uint8_t *buf = p->tx_buf;
-    memset(buf, 0, VNET_HDR_SZ);
-    memcpy(buf + VNET_HDR_SZ, skb->data, skb->len);
-    uint32_t total = (uint32_t)(VNET_HDR_SZ + skb->len);
-    skb_free(skb);
-
-    uint16_t di = p->tx_last % p->tx_qsz;
-    p->tx_desc[di].addr  = VIRT_TO_PHYS(buf);
-    p->tx_desc[di].len   = total;
-    p->tx_desc[di].flags = 0;
-
-    p->tx_avail->ring[p->tx_avail->idx % p->tx_qsz] = di;
-    __asm__ volatile("dsb sy" ::: "memory");
-    p->tx_avail->idx++;
-    __asm__ volatile("dsb sy" ::: "memory");
-
+    if (vnet_txq_put(&p->tx, skb, VNET_HDR_SZ)) return -1;
     vw(p, VNET_QUEUE_NTFY, 1);   /* notify TX queue (index 1) */
-
-    /* poll for completion */
-    for (int i = 0; i < 10000; i++) {
-        __asm__ volatile("dsb sy" ::: "memory");
-        if (p->tx_used->idx != p->tx_last) break;
-    }
-    p->tx_last = p->tx_used->idx;
     return 0;
 }
 
@@ -313,6 +382,7 @@ static void vnet_poll(netdev_t *dev)
 {
     vnet_priv_t *p = (vnet_priv_t *)dev->priv;
     if (!p) return;
+    vnet_txq_reap(&p->tx);
 
     __asm__ volatile("dsb sy" ::: "memory");
 
@@ -382,8 +452,8 @@ static void virtio_net_setup(volatile uint32_t *regs, uint32_t irq)
 
     /* setup queues */
     p->rx_qsz = setup_queue(p, 0, &p->rx_desc, &p->rx_avail, &p->rx_used);
-    p->tx_qsz = setup_queue(p, 1, &p->tx_desc, &p->tx_avail, &p->tx_used);
-    if (!p->rx_qsz || !p->tx_qsz) { vw(p, VNET_STATUS, VIRTIO_STATUS_FAILED); return; }
+    p->tx.qsz = setup_queue(p, 1, &p->tx.desc, &p->tx.avail, &p->tx.used);
+    if (!p->rx_qsz || !p->tx.qsz || vnet_txq_init(&p->tx)) { vw(p, VNET_STATUS, VIRTIO_STATUS_FAILED); return; }
     p->nbuf = p->rx_qsz;
 
     /* driver OK */
@@ -482,20 +552,15 @@ void virtio_net_init(void)
 /* One virtio-net PCI function: its rings, its buffers, its netdev. */
 typedef struct {
     uint8_t        rx_bufs[VNET_Q_PCI][VNET_BUF_SZ] __attribute__((aligned(64)));
-    uint8_t        tx_buf[VNET_BUF_SZ]               __attribute__((aligned(64)));
     uint16_t       iobase;
     uint16_t       qsz;       /* the device's RX queue size */
-    uint16_t       tx_qsz;    /* and TX */
     uint16_t       nbuf;      /* RX buffers posted */
     uint32_t       irq;
     vring_desc_t  *rx_desc;
     vring_avail_t *rx_avail;
     vring_used_t  *rx_used;
     uint16_t       rx_last;
-    vring_desc_t  *tx_desc;
-    vring_avail_t *tx_avail;
-    vring_used_t  *tx_used;
-    uint16_t       tx_last;
+    vnet_txq_t     tx;
     netdev_t       dev;
 } vnet_pci_priv_t;
 
@@ -505,32 +570,8 @@ static int             g_pci_n;
 static int vnet_pci_tx(netdev_t *dev, skb_t *skb)
 {
     vnet_pci_priv_t *p = (vnet_pci_priv_t *)dev->priv;
-
-    if (skb->len + VNET_HDR_SZ_PCI > VNET_BUF_SZ) { skb_free(skb); return -1; }
-
-    memset(p->tx_buf, 0, VNET_HDR_SZ_PCI);
-    memcpy(p->tx_buf + VNET_HDR_SZ_PCI, skb->data, skb->len);
-    uint32_t total = (uint32_t)(VNET_HDR_SZ_PCI + skb->len);
-    skb_free(skb);
-
-    uint16_t qsz = p->tx_qsz;
-    uint16_t di = 0;   /* always use descriptor slot 0 for single TX */
-    p->tx_desc[di].addr  = VIRT_TO_PHYS((uint64_t)p->tx_buf);
-    p->tx_desc[di].len   = total;
-    p->tx_desc[di].flags = 0;
-
-    p->tx_avail->ring[p->tx_avail->idx % qsz] = di;
-    __asm__ volatile("" ::: "memory");
-    p->tx_avail->idx++;
-    __asm__ volatile("" ::: "memory");
-
+    if (vnet_txq_put(&p->tx, skb, VNET_HDR_SZ_PCI)) return -1;
     outw((uint16_t)(p->iobase + VIO_QUEUE_NOTIFY), 1);
-
-    for (int i = 0; i < 100000; i++) {
-        cpu_relax();
-        if (p->tx_used->idx != p->tx_last) break;
-    }
-    p->tx_last = p->tx_used->idx;
     return 0;
 }
 
@@ -538,6 +579,7 @@ static void vnet_pci_poll(netdev_t *dev)
 {
     vnet_pci_priv_t *p = (vnet_pci_priv_t *)dev->priv;
     if (!p) return;
+    vnet_txq_reap(&p->tx);
 
     __asm__ volatile("" ::: "memory");
 
@@ -628,8 +670,8 @@ static void virtio_net_pci_one(int n, uint8_t bus, uint8_t devn, uint8_t fn)
     netdev_t *dev = &p->dev;
     p->iobase = iobase;
     p->qsz = setup_pci_queue(iobase, 0, &p->rx_desc, &p->rx_avail, &p->rx_used);
-    p->tx_qsz = setup_pci_queue(iobase, 1, &p->tx_desc, &p->tx_avail, &p->tx_used);
-    if (!p->qsz || !p->tx_qsz) {
+    p->tx.qsz = setup_pci_queue(iobase, 1, &p->tx.desc, &p->tx.avail, &p->tx.used);
+    if (!p->qsz || !p->tx.qsz || vnet_txq_init(&p->tx)) {
         outb((uint16_t)(iobase + VIO_STATUS), VIRTIO_STATUS_FAILED);
         return;
     }
