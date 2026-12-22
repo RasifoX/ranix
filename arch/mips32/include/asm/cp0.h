@@ -23,13 +23,14 @@
 #define CP0_PRID      15
 #define CP0_CONFIG    16
 
-#define ST_IE    0x00000001u
-#define ST_EXL   0x00000002u
-#define ST_ERL   0x00000004u
-#define ST_KSU_U 0x00000010u
-#define ST_IM    0x0000ff00u
-#define ST_BEV   0x00400000u
-#define ST_CU0   0x10000000u
+/* The status bits have no u suffix: the assembly files use them, and the assembler does not take one */
+#define ST_IE    0x00000001
+#define ST_EXL   0x00000002
+#define ST_ERL   0x00000004
+#define ST_KSU_U 0x00000010
+#define ST_IM    0x0000ff00
+#define ST_BEV   0x00400000
+#define ST_CU0   0x10000000
 
 #define CAUSE_EXC(c) (((c) >> 2) & 0x1f)
 #define CAUSE_IP(c)  (((c) >> 8) & 0xff)
