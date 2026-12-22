@@ -36,6 +36,7 @@ for f in kernel/fs/ext2.c kernel/fs/ext4_csum.c kernel/lib/crc32c.c tests/ext4rw
 done
 $CC -std=gnu11 -O1 -g -Wall $SAN -c "$D/hostio.c" -o "$O/hostio.o"
 $CC $SAN "$O"/ext2.o "$O"/ext4_csum.o "$O"/crc32c.o "$O"/kstubs.o "$O"/scenario.o "$O"/extents.o "$O"/hostio.o -o "$O/ext4rw"
+$CC -std=gnu11 -O2 -Wall "$D/cutpower.c" -o "$O/cutpower"
 $CC -std=gnu11 -O2 -Wall -DHOST_TEST -I"$T" -I"$T/include" "$T/tests/host_ext4csum.c" "$T/kernel/fs/ext4_csum.c" \
 	"$T/kernel/lib/crc32c.c" -o "$O/ext4csum"
 $CC -std=gnu11 -O2 -Wall -DHOST_TEST -I"$T" -I"$T/include" "$T/tests/host_jbd2csum.c" "$T/kernel/lib/crc32c.c" -o "$O/jbd2csum"
@@ -434,6 +435,65 @@ jcrash crash-falloc-write-1k 1 -b 1024
 XCRASH=; unset EXT4RW_MODELDIR
 elinux linux-x-1k linux-ext4-1024.img
 elinux linux-x-4k linux-ext4-4096.img
+
+# ---- power cuts: a run's writes, flushes and promises go to a log, and the disk is
+# put together as it may be after any number of them: what was flushed is there, of
+# what was written since each piece or not (cutpower.c). With the filesystem's log
+# replayed, once by e2fsck and nothing else, once by Ranix's own mount, e2fsck -fn must
+# find nothing to repair, every checksum must match, and what an fsync that had
+# returned promised must be in the files.
+CUTS=${EXT4RW_CUTS:-10}   # more of them for a longer look
+cut_check() {   # img what promises...
+	ci=$1 cw=$2; shift 2
+	fsck_clean "$ci" "$cw" || return 1
+	if dumpe2fs -h "$ci" 2>/dev/null | grep -q metadata_csum; then
+		"$O/ext4csum" "$ci" > "$O/cs.out" 2>&1 || true
+		tail -n 1 "$O/cs.out" | grep -q "^ext4csum: OK" || { echo "FAIL: $cw: checksums:"; tail -n 5 "$O/cs.out"; fails=$((fails + 1)); return 1; }
+	fi
+	[ "$stage" != csum ] || return 0
+	rm -rf "$O/files"; mkdir "$O/files"
+	debugfs -R "rdump / $O/files" "$ci" >/dev/null 2>&1
+	"$O/cutpower" check "$O/files" "$@" || { echo "FAIL: $cw: an fsync's promise is broken"; fails=$((fails + 1)); return 1; }
+}
+ecut() {   # name mode[@of how many of the last writes and flushes, else all] size mkfs-command...
+	name=$1 stage=${2%@*} last=${2#*@} size=$3; shift 3
+	img="$O/c-$name.img"
+	"$@" "$img" "$size" >/dev/null 2>&1 || { echo "[$name] skipped: $* not supported here"; return 0; }
+	[ "$stage" = csum ] && debugfs -w -f "$O/populate" "$img" >/dev/null 2>&1
+	cp "$img" "$O/before.img"
+	echo "[$name]"
+	unset EXT4RW_MODELDIR
+	EXT4RW_LOG="$O/writes.log" "$O/ext4rw" "$img" "$stage" > "$O/drv.out" 2>&1 || { echo "FAIL: [$name] $stage:"; sed 's/^/  /' "$O/drv.out"; fails=$((fails + 1)); return 0; }
+	n=$("$O/cutpower" "$O/writes.log") k=0 replayed=0
+	{ [ "$last" != "$stage" ] && [ "$last" -lt "$n" ]; } || last=$n
+	while [ $k -le $CUTS ]; do
+		c=$((n - last + last * k / CUTS))
+		cp "$O/before.img" "$img"
+		p=$("$O/cutpower" "$O/writes.log" "$img" $c $k)
+		cp "$img" "$O/own.img"
+		dumpe2fs -h "$img" 2>/dev/null | grep -q needs_recovery && replayed=$((replayed + 1))
+		e2fsck -E journal_only -y "$img" >/dev/null 2>&1 || true
+		cut_check "$img" "[$name] cut after $c of $n, replayed by e2fsck" $p || return 0
+		"$O/ext4rw" "$O/own.img" mountonly > "$O/drv.out" 2>&1 || { echo "FAIL: [$name] cut after $c of $n: Ranix's mount:"; sed 's/^/  /' "$O/drv.out"; fails=$((fails + 1)); return 0; }
+		cut_check "$O/own.img" "[$name] cut after $c of $n, replayed by Ranix" $p || return 0
+		k=$((k + 1))
+	done
+	echo "  $((CUTS + 1)) power cuts in the last $last of $n writes and flushes ($replayed left a log to replay): clean, checksums match, promises kept"
+}
+ecut cut-promise-1k ext:promise 16M mkfs.ext4 -q -F -b 1024
+ecut cut-promise-4k ext:promise 32M mkfs.ext4 -q -F -b 4096
+ecut cut-logend-1k  ext:logend  16M mkfs.ext4 -q -F -b 1024
+ecut cut-logend-4k  ext:logend  32M mkfs.ext4 -q -F -b 4096
+ecut cut-removed-1k ext:removed 16M mkfs.ext4 -q -F -b 1024
+ecut cut-removed-4k ext:removed 32M mkfs.ext4 -q -F -b 4096
+ecut cut-reuse-1k   ext:reuse   32M mkfs.ext4 -q -F -b 1024
+ecut cut-full1-1k   ext:full1   16M mkfs.ext4 -q -F -b 1024
+ecut cut-full1-ext3 ext:full1   16M mkfs.ext3 -q -F -b 1024
+ecut cut-full2-1k   ext:full2@40 16M mkfs.ext4 -q -F -b 1024
+ecut cut-full3-1k   ext:full3@120 16M mkfs.ext4 -q -F -b 1024
+ecut cut-full3-ext3 ext:full3@120 16M mkfs.ext3 -q -F -b 1024
+ecut cut-names-1k   csum        64M mkfs.ext4 -q -F -b 1024
+ecut cut-names-4k   csum        64M mkfs.ext4 -q -F -b 4096
 
 if [ $fails -ne 0 ]; then echo "ext4rw: $fails FAILED"; exit 1; fi
 echo "ext4rw: OK"

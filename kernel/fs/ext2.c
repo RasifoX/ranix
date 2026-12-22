@@ -270,10 +270,15 @@ typedef struct bc_ent {
 
 struct ext2_fs;
 
-/* Blocks freed since the last commit. Reusing one earlier would let new contents
- * land on a block the on-disk metadata still gives to the old file. */
-#define EXT2_PEND_MAX 4096
-typedef struct { uint64_t start; uint32_t len; } ext2_pend_t;
+/* Blocks freed since the last commit, pages of them, the newest first. Reusing one
+ * earlier would let new contents land on a block the on-disk metadata still gives
+ * to the old file. */
+typedef struct ext2_pend {
+	struct ext2_pend *next;
+	uint32_t          n;
+	struct { uint64_t start; uint32_t len; } e[];
+} ext2_pend_t;
+#define EXT2_PEND_N ((PAGE_SIZE - sizeof(ext2_pend_t)) / sizeof(((ext2_pend_t *)0)->e[0]))
 
 struct ext2_vnode;
 struct ext2_dirhash;
@@ -346,7 +351,6 @@ typedef struct ext2_fs {
 	bc_ent_t       *shared_head;   /* pages a shared writable mapping may be storing into */
 	uint64_t        bc_pages, bc_max, bc_dirty, bc_meta;
 	ext2_pend_t    *pend;
-	uint32_t        npend;
 	uint32_t        last_orphan;
 	uint32_t        free_ops;   /* blocks freed: every so many, a chance to yield */
 	int             err;         /* first write error, reported by the next sync */
@@ -948,8 +952,12 @@ static uint32_t jtag_csum(const ext2_fs_t *fs, uint32_t seq, const uint8_t *data
 	return crc32c_update(c, data + 4, fs->block_size - 4);
 }
 
+/* The log's superblock: the block and the transaction a replay starts from, start 0
+ * for none. After a commit that filled the log to its last block the next one goes
+ * to the first: a start past the end is a damaged log to everyone's recovery. */
 static int jsb_store(ext2_fs_t *fs, uint32_t start, uint32_t seq)
 {
+	if (start == fs->jlen) start = fs->jfirst;
 	put_be32(fs->jsb + JSB_START, start);
 	put_be32(fs->jsb + JSB_SEQUENCE, seq);
 	if (fs->jcsum) put_be32(fs->jsb + JSB_CSUM, jsb_csum(fs->jsb));
@@ -1102,12 +1110,19 @@ static void block_clear(ext2_fs_t *fs, uint64_t blkno)
 	bput(fs, be);
 }
 
+static int pend_any(const ext2_fs_t *fs) { return fs->pend->n || fs->pend->next; }
+
 static void pend_apply(ext2_fs_t *fs)
 {
-	for (uint32_t i = 0; i < fs->npend; i++)
-		for (uint32_t k = 0; k < fs->pend[i].len; k++)
-			block_clear(fs, fs->pend[i].start + k);
-	fs->npend = 0;
+	for (ext2_pend_t *p = fs->pend; p; p = fs->pend) {
+		for (uint32_t i = 0; i < p->n; i++)
+			for (uint32_t k = 0; k < p->e[i].len; k++)
+				block_clear(fs, p->e[i].start + k);
+		p->n = 0;
+		if (!p->next) return;
+		fs->pend = p->next;
+		ext2_free_page(p);
+	}
 }
 
 /* ranix.fscrash=S, a test aid: reset S seconds after mount, inside a commit, which
@@ -1116,7 +1131,9 @@ static uint64_t fscrash_tick;
 
 /* The blocks of a commit to their homes, from the copy the commit was written
  * from: taken under fs->lock, so exactly this commit (a change made since
- * dirties the block for the next one), and written without it; the next commit
+ * dirties the block for the next one), and written without it. A block freed
+ * since goes too: until the next commit this one is what the disk holds, and it
+ * names that block, which nobody can have written to meanwhile. The next commit
  * waits on fs->flush_lock, which the caller holds. With fs->lock kept across
  * the log and these writes, every open() on a USB stick waited for them all
  * (Nitro 29a). Consecutive blocks go in one command. */
@@ -1126,9 +1143,8 @@ static void home_write(ext2_fs_t *fs, uint32_t n, const uint8_t *c)
 	uint32_t bs = fs->block_size;
 	int crash = fscrash_tick && kernel_ticks >= fscrash_tick;
 	for (uint32_t i = 0; i < n;) {
-		if (fs->jm[i]->dead) { i++; continue; }
 		uint32_t k = 1;
-		while (i + k < n && !fs->jm[i + k]->dead && fs->jm[i + k]->blkno == fs->jm[i]->blkno + k) k++;
+		while (i + k < n && fs->jm[i + k]->blkno == fs->jm[i]->blkno + k) k++;
 		if (crash && i <= n / 2 && n / 2 < i + k) board_reset();   /* committed, half home */
 		if (block_write(fs->bdev, fs->jm[i]->blkno * fs->sectors_per_block, c + (size_t)i * bs,
 		                (uint64_t)k * fs->sectors_per_block)) {
@@ -1141,10 +1157,27 @@ static void home_write(ext2_fs_t *fs, uint32_t n, const uint8_t *c)
 	for (uint32_t i = 0; i < n; i++) bput(fs, fs->jm[i]);
 }
 
+/* The list without the blocks freed since they were put on it. Caller holds
+ * fs->lock: nothing the metadata says now names them. */
+static bc_ent_t *bc_live(ext2_fs_t *fs, bc_ent_t *l)
+{
+	bc_ent_t *live = NULL, **t = &live;
+	while (l) {
+		bc_ent_t *e = l;
+		l = e->dnext;
+		if (e->dead) { bput(fs, e); continue; }
+		*t = e;
+		t = &e->dnext;
+	}
+	*t = NULL;
+	return live;
+}
+
 /* Metadata reaches the disk in place, journalled if there is a log. */
 static void flush_meta(ext2_fs_t *fs, bc_ent_t *l)
 {
 	uint32_t n = 0;
+	l = bc_live(fs, l);
 	if (!l) { mutex_unlock(&fs->lock); return; }
 	if (fs->jmap) {
 		l = bc_sort(l);
@@ -1202,7 +1235,6 @@ static void flush_meta(ext2_fs_t *fs, bc_ent_t *l)
 				for (uint32_t i = 0; i < n; i++) {
 					bc_ent_t *e = fs->jm[i];
 					if (crash && i == n / 2) board_reset();   /* committed, half home */
-					if (e->dead) { bput(fs, e); continue; }
 					if (c && (c == rmax || run[c - 1]->blkno + 1 != e->blkno)) {
 						flush_run(fs, run, c);
 						c = 0;
@@ -2186,7 +2218,11 @@ static uint32_t block_take(ext2_fs_t *fs, uint32_t g, uint32_t goal)
 	return got;
 }
 
-static uint32_t alloc_block(ext2_fs_t *fs, uint32_t pref_group)
+/* meta: metadata reaches its place only after the commit, so when nothing else is
+ * left it may have a block freed since the last one. File contents (and what
+ * fallocate sets aside for them) are written before it, onto what the disk still
+ * gives to the old file: for them those blocks are not free yet, frees_commit first. */
+static uint32_t alloc_block(ext2_fs_t *fs, uint32_t pref_group, int meta)
 {
 	if (fs->goal > fs->first_data_block && fs->goal < fs->total_blocks) {
 		uint64_t rel = fs->goal - fs->first_data_block;
@@ -2194,15 +2230,32 @@ static uint32_t alloc_block(ext2_fs_t *fs, uint32_t pref_group)
 		                        (uint32_t)(rel % fs->blocks_per_group));
 		if (b) { fs->goal = (uint64_t)b + 1; return b; }
 	}
-	for (int retry = 0; retry < 2; retry++) {
-		for (uint32_t gi = 0; gi < fs->num_groups; gi++) {
-			uint32_t b = block_take(fs, (pref_group + gi) % fs->num_groups, 0);
-			if (b) { fs->goal = (uint64_t)b + 1; return b; }
-		}
-		if (!fs->npend) break;
-		pend_apply(fs);    /* a nearly full disk, where ENOSPC is the worse answer */
+	for (uint32_t gi = 0; gi < fs->num_groups; gi++) {
+		uint32_t b = block_take(fs, (pref_group + gi) % fs->num_groups, 0);
+		if (b) { fs->goal = (uint64_t)b + 1; return b; }
 	}
-	return 0;
+	if (!meta || !pend_any(fs)) return 0;
+	ext2_pend_t *p = fs->pend;
+	if (!p->n) {
+		fs->pend = p->next;
+		ext2_free_page(p);
+		p = fs->pend;
+	}
+	/* the bitmap still has it as in use, which it now is again */
+	uint32_t b = (uint32_t)(p->e[p->n - 1].start + --p->e[p->n - 1].len);
+	if (!p->e[p->n - 1].len) p->n--;
+	fs->free_blocks--;
+	fs->sb_dirty = 1;
+	return b;
+}
+
+/* The disk is full but for blocks freed since the last commit: make one, after which
+ * they are anyone's. 1 if another try makes sense. Caller holds no lock. */
+#define FULL_TRIES 3   /* others may be quicker to take them */
+static int frees_commit(ext2_fs_t *fs)
+{
+	ext2_flush(fs, -1);
+	return !fs->aborted && !fs->frozen;
 }
 
 static void free_block(ext2_fs_t *fs, uint64_t blkno)
@@ -2218,12 +2271,21 @@ static void free_block(ext2_fs_t *fs, uint64_t blkno)
 	}
 	fs->free_blocks++;
 	fs->sb_dirty = 1;
-	if (fs->npend) {
-		ext2_pend_t *l = &fs->pend[fs->npend - 1];
-		if (l->start + l->len == blkno) { l->len++; return; }
+	ext2_pend_t *p = fs->pend;
+	if (p->n && p->e[p->n - 1].start + p->e[p->n - 1].len == blkno) { p->e[p->n - 1].len++; return; }
+	if (p->n == EXT2_PEND_N) {
+		ext2_pend_t *more = (ext2_pend_t *)ext2_alloc_page();
+		if (more) {
+			more->n = 0;
+			more->next = p;
+			fs->pend = more;
+		} else {
+			pend_apply(fs);   /* no memory at all: reused too early rather than never */
+		}
+		p = fs->pend;
 	}
-	if (fs->npend == EXT2_PEND_MAX) pend_apply(fs);
-	fs->pend[fs->npend++] = (ext2_pend_t){ blkno, 1 };
+	p->e[p->n].start = blkno;
+	p->e[p->n++].len = 1;
 }
 
 static uint32_t alloc_inode(ext2_fs_t *fs, uint32_t pref_group, int isdir)
@@ -2314,7 +2376,7 @@ static bc_ent_t *ino_zero_block(ext2_fs_t *fs, uint64_t phys, uint32_t lbn);
  * are set up by their callers through the journal and are not touched here. */
 static uint32_t leaf_alloc(ext2_fs_t *fs, uint32_t pg, uint32_t key, int data)
 {
-	uint32_t b = alloc_block(fs, pg);
+	uint32_t b = alloc_block(fs, pg, !data);
 	if (b && data) {
 		bc_ent_t *z = ino_zero_block(fs, b, key);
 		if (z) bput(fs, z);
@@ -2329,7 +2391,7 @@ static uint32_t inode_alloc_ind1(ext2_fs_t *fs, ext2_inode_t *in, uint32_t pg, u
 	uint8_t *tmp = ext2_alloc_page();
 	if (!tmp) return 0;
 	if (!in->i_block[12]) {
-		uint32_t ib = alloc_block(fs, pg);
+		uint32_t ib = alloc_block(fs, pg, 1);
 		if (!ib) { ext2_free_page(tmp); return 0; }
 		memset(tmp, 0, fs->block_size);
 		in->i_block[12] = ib;
@@ -2358,7 +2420,7 @@ static uint32_t inode_alloc_ind2(ext2_fs_t *fs, ext2_inode_t *in, uint32_t pg, u
 	uint8_t *t1 = ext2_alloc_page(), *t2 = ext2_alloc_page();
 	if (!t1 || !t2) { ext2_free_page(t1); ext2_free_page(t2); return 0; }
 	if (!in->i_block[13]) {
-		uint32_t ib = alloc_block(fs, pg);
+		uint32_t ib = alloc_block(fs, pg, 1);
 		if (!ib) { ext2_free_page(t1); ext2_free_page(t2); return 0; }
 		memset(t1, 0, fs->block_size);
 		in->i_block[13] = ib;
@@ -2370,7 +2432,7 @@ static uint32_t inode_alloc_ind2(ext2_fs_t *fs, ext2_inode_t *in, uint32_t pg, u
 	uint32_t *l1 = (uint32_t *)t1;
 	uint32_t l1i = lbn / ppp, l2i = lbn % ppp;
 	if (!l1[l1i]) {
-		uint32_t ib = alloc_block(fs, pg);
+		uint32_t ib = alloc_block(fs, pg, 1);
 		if (!ib) { ext2_free_page(t1); ext2_free_page(t2); return 0; }
 		memset(t2, 0, fs->block_size);
 		l1[l1i] = ib;
@@ -2402,7 +2464,7 @@ static uint32_t inode_alloc_ind3(ext2_fs_t *fs, ext2_inode_t *in, uint32_t pg, u
 		ext2_free_page(t1); ext2_free_page(t2); ext2_free_page(t3); return 0;
 	}
 	if (!in->i_block[14]) {
-		uint32_t ib = alloc_block(fs, pg);
+		uint32_t ib = alloc_block(fs, pg, 1);
 		if (!ib) { ext2_free_page(t1); ext2_free_page(t2); ext2_free_page(t3); return 0; }
 		memset(t1, 0, fs->block_size);
 		in->i_block[14] = ib;
@@ -2416,7 +2478,7 @@ static uint32_t inode_alloc_ind3(ext2_fs_t *fs, ext2_inode_t *in, uint32_t pg, u
 	uint32_t l2i = (lbn / ppp) % ppp;
 	uint32_t l3i = lbn % ppp;
 	if (!l1[l1i]) {
-		uint32_t ib = alloc_block(fs, pg);
+		uint32_t ib = alloc_block(fs, pg, 1);
 		if (!ib) { ext2_free_page(t1); ext2_free_page(t2); ext2_free_page(t3); return 0; }
 		memset(t2, 0, fs->block_size);
 		l1[l1i] = ib;
@@ -2428,7 +2490,7 @@ static uint32_t inode_alloc_ind3(ext2_fs_t *fs, ext2_inode_t *in, uint32_t pg, u
 	}
 	uint32_t *l2 = (uint32_t *)t2;
 	if (!l2[l2i]) {
-		uint32_t ib = alloc_block(fs, pg);
+		uint32_t ib = alloc_block(fs, pg, 1);
 		if (!ib) { ext2_free_page(t1); ext2_free_page(t2); ext2_free_page(t3); return 0; }
 		memset(t3, 0, fs->block_size);
 		l2[l2i] = ib;
@@ -2550,7 +2612,7 @@ static uint64_t ext_append(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *in, uint32
 		if (lbn < last->ee_block + ext_len(last)) goto out;   /* only ever past the end */
 		fs->goal = ext_start(last) + ext_len(last);           /* contiguous, so one extent */
 	}
-	if (!(b = alloc_block(fs, pg))) goto out;
+	if (!(b = alloc_block(fs, pg, 1))) goto out;
 	if (last && last->ee_len < 32768 && b == ext_start(last) + last->ee_len && lbn == last->ee_block + last->ee_len) {
 		last->ee_len++;
 	} else if (leaf->eh_entries < leaf->eh_max) {
@@ -2559,7 +2621,7 @@ static uint64_t ext_append(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *in, uint32
 		/* the leaf is full: the extent goes in a new leaf block */
 		ext4_eh_t *parent = depth ? ph[depth - 1] : NULL;
 		if (parent && parent->eh_entries >= parent->eh_max) goto undo;
-		bc_ent_t *ne = (nb = alloc_block(fs, pg)) ? bnew(fs, nb) : NULL;
+		bc_ent_t *ne = (nb = alloc_block(fs, pg, 1)) ? bnew(fs, nb) : NULL;
 		if (!ne) goto undo;
 		memset(ne->buf, 0, fs->block_size);
 		ext4_eh_t *nh = (ext4_eh_t *)ne->buf;
@@ -2779,7 +2841,7 @@ static void ext_leaf_insert(ext4_eh_t *h, int at, uint64_t lbn, uint32_t len, ui
 /* A new tree block: zeroed, with the header of an empty node of that depth */
 static bc_ent_t *ext_new_node(ext2_fs_t *fs, uint32_t ino, int depth, uint64_t *nb)
 {
-	*nb = alloc_block(fs, (ino - 1) / fs->inodes_per_group);
+	*nb = alloc_block(fs, (ino - 1) / fs->inodes_per_group, 1);
 	if (!*nb) return NULL;
 	bc_ent_t *e = bnew(fs, *nb);
 	if (!e) { free_block(fs, *nb); return NULL; }
@@ -2992,7 +3054,7 @@ static int ext_map_write(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *in, uint32_t
 	}
 	if (x) fs->goal = ext_start(x) + ext_len(x);   /* the block after the extent before it, as Linux's goal */
 	ext_path_put(fs, &p);
-	uint64_t b = alloc_block(fs, (ino - 1) / fs->inodes_per_group);
+	uint64_t b = alloc_block(fs, (ino - 1) / fs->inodes_per_group, 0);
 	if (!b) return -ENOSPC;
 	ext_prezero(fs, b, lbn);   /* zeroed before the extent links it, see leaf_alloc */
 	if ((r = ext_insert_run(fs, ino, in, lbn, b, 1, 0))) {
@@ -3148,7 +3210,7 @@ static int ext_remove_range(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *in, uint6
 /* ── fallocate: unwritten extents ── */
 
 typedef struct { uint32_t lbn, len; } ext_run_t;
-typedef struct { ext_run_t *v; uint32_t n, cap; } ext_runs_t;
+typedef struct { ext_run_t *v; uint32_t n, cap; int wait; } ext_runs_t;   /* wait: a commit may free enough */
 
 /* What this call allocated, so a failure can give it back. Neighbours are one run. */
 static int runs_add(ext_runs_t *r, uint32_t lbn, uint32_t len)
@@ -3194,8 +3256,8 @@ static int ext_alloc_hole(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *in, uint32_
 	uint64_t rp = 0;
 	int r = 0;
 	while (lbn < to) {
-		uint64_t b = alloc_block(fs, pg);
-		if (!b) { r = -ENOSPC; break; }
+		uint64_t b = alloc_block(fs, pg, 0);
+		if (!b) { r = -ENOSPC; runs->wait = pend_any(fs); break; }
 		if (rn && (b != rp + rn || rn >= EXT_UNWRIT_MAX_LEN)) {
 			r = ext_flush_run(fs, ino, in, rl, rp, rn, runs);
 			rn = 0;
@@ -3339,7 +3401,7 @@ static ssize_t ext2_write(vfs_file_t *f, const void *buf, size_t len)
 	if (pos >= limit) return -EFBIG;
 	if (len > limit - pos) len = (size_t)(limit - pos);
 	size_t done = 0;
-	int err = 0;
+	int err = 0, full = 0;
 
 	while (done < len) {
 		uint32_t lbn   = (uint32_t)(pos / fs->block_size);
@@ -3367,8 +3429,11 @@ static ssize_t ext2_write(vfs_file_t *f, const void *buf, size_t len)
 			}
 			ino_write(fs, priv);   /* a failed alloc may have linked indirects or split the tree */
 		}
+		int wait = er == -ENOSPC && pend_any(fs);
 		mutex_unlock(&fs->lock);
+		if (wait && full++ < FULL_TRIES && frees_commit(fs)) continue;
 		if (!phys) { err = er ? er : -ENOSPC; break; }
+		full = 0;
 
 		if (!e) e = chunk == fs->block_size ? bnew_key(fs, phys, lbn) : bget_key(fs, phys, lbn);
 		if (!e) { err = -5; break; }
@@ -3482,7 +3547,8 @@ static int ext2_mkwrite(vfs_inode_t *vi, uint64_t off, uint64_t len)
 {
 	ext2_inode_priv_t *priv = vi->priv;
 	ext2_fs_t *fs = priv->fs;
-	int r = 0;
+	int r = 0, full = 0, wait = 0;
+again:
 	mutex_lock(&fs->lock);
 	uint64_t size = ino_size(&priv->raw);
 	uint64_t end = len > size - off || off > size ? size : off + len;
@@ -3497,9 +3563,10 @@ static int ext2_mkwrite(vfs_inode_t *vi, uint64_t off, uint64_t len)
 			}
 			ino_write(fs, priv);   /* a failed alloc may have linked indirects or split the tree */
 		}
-		if (!phys) { r = er ? er : -ENOSPC; break; }
+		if (!phys) { r = er ? er : -ENOSPC; wait = r == -ENOSPC && pend_any(fs); break; }
 	}
 	mutex_unlock(&fs->lock);
+	if (wait && full++ < FULL_TRIES && frees_commit(fs)) { r = wait = 0; goto again; }
 	return r;
 }
 
@@ -3531,14 +3598,18 @@ static uint64_t ext2_mmap_page(vfs_file_t *f, off_t off, int shared_write)
 		if (shared_write) mutex_unlock(&fs->lock);
 		return 0;
 	}
-	if (inside && !phys && shared_write) {
-		ino_block_for_write(fs, priv, lbn, &phys, &created);
+	for (int full = 0; inside && !phys && shared_write; full++) {
+		int er = ino_block_for_write(fs, priv, lbn, &phys, &created);
 		if (created) {   /* with the pointer, as in ext2_write */
 			bc_ent_t *z = phys ? ino_zero_block(fs, phys, lbn) : NULL;
 			if (z) bput(fs, z);
 			ino_write(fs, priv);
 		}
-		if (!phys) { mutex_unlock(&fs->lock); return 0; }
+		if (phys) break;
+		int wait = er == -ENOSPC && pend_any(fs);
+		mutex_unlock(&fs->lock);
+		if (!wait || full == FULL_TRIES || !frees_commit(fs)) return 0;
+		mutex_lock(&fs->lock);
 	}
 	if (!phys) {
 		uint8_t *pg = ext2_alloc_page_key(lbn);
@@ -5165,7 +5236,9 @@ static int ext2_fallocate(vfs_inode_t *vi, int mode, uint64_t off, uint64_t len)
 	uint64_t end = off + len;
 	if (!len) return -EINVAL;
 	if (end < off || end > ino_max_blocks(fs) * fs->block_size) return -EFBIG;
-	ext_runs_t runs = { NULL, 0, 0 };
+	int full = 0;
+again:;
+	ext_runs_t runs = { 0 };
 	mutex_lock(&fs->lock);
 	int r = priv->dead ? -ENOENT : ext_fallocate(fs, priv->ino, in, off / fs->block_size,
 	                                             (end + fs->block_size - 1) / fs->block_size, &runs);
@@ -5182,6 +5255,7 @@ static int ext2_fallocate(vfs_inode_t *vi, int mode, uint64_t off, uint64_t len)
 	if (ino_write(fs, priv) && !r) r = -EIO;
 	mutex_unlock(&fs->lock);
 	kfree(runs.v);
+	if (runs.wait && full++ < FULL_TRIES && frees_commit(fs)) goto again;
 	return r;
 }
 
@@ -5746,7 +5820,7 @@ static void ext2_free(ext2_fs_t *fs)
 	ext2_free_page(fs->jbuf);
 	kfree(fs->jmap);
 	kfree(fs->jm);
-	kfree(fs->pend);
+	for (ext2_pend_t *p = fs->pend; p; p = fs->pend) { fs->pend = p->next; ext2_free_page(p); }
 	kfree(fs->zones);
 	kfree(fs->hash);
 	kfree(fs);
@@ -6323,8 +6397,10 @@ int ext2_mount(vfs_mount_t *mnt, void *data)
 		mnt->flags |= MS_RDONLY;
 	if (why && !bdev->ro) kprintf(KERN_INFO "ext2: %s: read-only: %s\n", bdev->name, why);
 	fs->rdonly = !!(mnt->flags & MS_RDONLY);
-	fs->pend = kmalloc(EXT2_PEND_MAX * sizeof(*fs->pend));
+	fs->pend = (ext2_pend_t *)ext2_alloc_page();
 	if (!fs->pend) { ext2_free_page(sb_buf); kfree(fs->hash); kfree(fs); return -1; }
+	fs->pend->n = 0;
+	fs->pend->next = NULL;
 	ext2_free_page(sb_buf);
 
 	ext2_log_start(fs, mnt, compat, jinum, incompat);

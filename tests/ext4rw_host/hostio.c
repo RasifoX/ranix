@@ -8,7 +8,8 @@
  *                       plain (expects rw, htree index dropped), ro (expects ro),
  *                       linux (as csum, on a disk Linux mounted), mountonly (a
  *                       mount that must replay the log, one change, unmount)
- *   EXT4RW_CRASH=n      end the run at the n-th commit, half written home */
+ *   EXT4RW_CRASH=n      end the run at the n-th commit, half written home
+ *   EXT4RW_LOG=FILE     every write, flush and promise in order, for cutpower.c */
 #define _GNU_SOURCE
 #include <stdarg.h>
 #include <stdint.h>
@@ -22,6 +23,7 @@
 static int img_fd = -1;
 static uint64_t img_size;
 static int quiet_log;
+static FILE *wlog;
 
 int ext4rw_scenario(uint64_t sectors, int mode);
 
@@ -34,9 +36,46 @@ void *host_alloc(uint64_t bytes, uint64_t align)
 
 void host_free(void *p) { free(p); }
 
+/* EXT4RW_LOG: (kind, a, b), a write's bytes after it. 'W' offset length, 'F' a
+ * flush, 'M' stage's own numbers: what an fsync that returned has promised */
+static void log_rec(uint64_t kind, uint64_t a, uint64_t b, const void *data, uint64_t n)
+{
+	uint64_t h[3] = { kind, a, b };
+	if (!wlog) return;
+	if (fwrite(h, sizeof h, 1, wlog) != 1 || (n && fwrite(data, n, 1, wlog) != 1)) { perror("EXT4RW_LOG"); exit(3); }
+}
+void host_flush(void) { log_rec('F', 0, 0, NULL, 0); }
+void host_mark(uint64_t a, uint64_t b) { log_rec('M', a, b, NULL, 0); }
+
+/* Whether a commit has filled the log to its last block: the superblock written
+ * after it has the next one start at the log's first block, or (damage) past the end. */
+static int committed, log_full;
+static uint32_t be32_at(const uint8_t *b) { return (uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 8 | b[3]; }
+static void log_watch(const uint8_t *b)
+{
+	if (be32_at(b) != 0xC03B3998u) return;
+	uint32_t type = be32_at(b + 4), len = be32_at(b + 16), first = be32_at(b + 20), start = be32_at(b + 28);
+	if (type == 2) committed = 1;
+	if (type != 4) return;
+	if (committed && (start == first || start >= len)) log_full = 1;
+	committed = 0;
+}
+int host_log_full(void) { return log_full; }
+
+/* The power goes: the run ends here, nothing more written, nothing unmounted. */
+void host_power_off(int failed)
+{
+	if (wlog && fclose(wlog)) { perror("EXT4RW_LOG"); exit(2); }
+	exit(failed ? 1 : 0);
+}
+
 int host_io(int write, uint64_t off, void *buf, uint64_t len)
 {
 	if (off + len > img_size) return -5;
+	if (write) {
+		log_watch(buf);
+		log_rec('W', off, len, buf, len);
+	}
 	ssize_t r = write ? pwrite(img_fd, buf, len, (off_t)off) : pread(img_fd, buf, len, (off_t)off);
 	return r == (ssize_t)len ? 0 : -5;
 }
@@ -117,7 +156,9 @@ int main(int argc, char **argv)
 	if (img_fd < 0) { perror(argv[1]); return 2; }
 	img_size = (uint64_t)lseek(img_fd, 0, SEEK_END);
 	quiet_log = getenv("EXT4RW_QUIET") != NULL;
+	if (getenv("EXT4RW_LOG") && !(wlog = fopen(getenv("EXT4RW_LOG"), "w"))) { perror("EXT4RW_LOG"); return 2; }
 	int r = ext4rw_scenario(img_size / 512, mode);
+	if (wlog && fclose(wlog)) { perror("EXT4RW_LOG"); return 2; }
 	if (fsync(img_fd)) r = 1;
 	close(img_fd);
 	return r;

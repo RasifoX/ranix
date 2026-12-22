@@ -18,14 +18,20 @@
 #include <kernel/lib/string.h>
 #include <kernel/mm/heap.h>
 #include <kernel/errno.h>
+#include "promise.h"
 
 void host_say(const char *msg);
+void host_mark(uint64_t a, uint64_t b);
+int  host_log_full(void);
+void host_power_off(int failed);
+extern void (*host_meanwhile)(void);
 const char *host_stage(void);
 long host_model_load(const char *name, void **data);
 int  host_model_save(const char *name, const void *data, size_t size);
 int  host_noext(void);
 int  host_crash_after(void);
 int  ext2_sync_all(void);
+int  ext2_sync_inode_fs(vfs_inode_t *in);
 extern volatile uint64_t kernel_ticks;
 
 #define MAXM 8
@@ -288,6 +294,190 @@ static void st_new(void)
 	mf_write(d, 100, 1);                /* an overwrite, a block in the middle */
 	mf_write(d, 150000, 3000);
 	CHECK(a->vi->size == 0, "an empty file", a->vi->size);
+}
+
+/* What fsync promises, for the power cuts of run.sh: see promise.h. Meanwhile
+ * directories and split extent trees come and go, so that blocks pass from
+ * metadata to file contents and back. */
+static void p_write(vfs_inode_t *vi, uint64_t off, uint32_t len, uint32_t kind, uint64_t promise)
+{
+	vfs_file_t f;
+	memset(&f, 0, sizeof f);
+	f.inode = vi;
+	CHECK(vi->fops->open(vi, &f, O_RDWR) == 0, "open", kind);
+	f.pos = (off_t)off;
+	CHECK(vi->fops->write(&f, wbuf, len) == (ssize_t)len, "write", kind);
+	vi->fops->close(&f);
+	if (!kind) return;
+	CHECK(ext2_sync_inode_fs(vi) == 0 && block_flush_all() == 0, "fsync", kind);
+	host_mark(kind, promise);
+}
+
+static const char *p_name(const char *pre, uint32_t i)
+{
+	static char name[16];
+	size_t n = strlen(pre);
+	memcpy(name, pre, n);
+	name[n] = (char)('0' + i / 100 % 10); name[n + 1] = (char)('0' + i / 10 % 10); name[n + 2] = (char)('0' + i % 10); name[n + 3] = 0;
+	return name;
+}
+
+static vfs_inode_t *p_create(vfs_inode_t *dir, const char *pre, uint32_t i)
+{
+	CHECK(dir->iops->create(dir, p_name(pre, i), 0644) == 0, "create", i);
+	return look(dir, p_name(pre, i));
+}
+
+static void p_unlink(vfs_inode_t *dir, const char *pre, uint32_t i)
+{
+	CHECK(dir->iops->unlink(dir, p_name(pre, i)) == 0, "unlink", i);
+}
+
+static void st_promise(void)
+{
+	uint32_t wal = 0;
+	CHECK(R->iops->create(R, "p_wal", 0644) == 0 && R->iops->create(R, "p_db", 0644) == 0, "create", 0);
+	vfs_inode_t *w = look(R, "p_wal"), *db = look(R, "p_db");
+	for (uint32_t i = 1; i <= 48; i++) {
+		uint32_t n = 1 + rnd() % 6000;
+		for (uint32_t k = 0; k < n; k++) wbuf[k] = wal_byte(wal + k);
+		p_write(w, wal, n, PROMISE_WAL, wal + n);
+		wal += n;
+		memcpy(wbuf, &i, 4);
+		for (uint32_t k = 4; k < DB_PSIZE; k++) wbuf[k] = db_byte(i, k);
+		p_write(db, (uint64_t)db_page(i) * DB_PSIZE, DB_PSIZE, PROMISE_DB, i);
+		for (uint32_t k = 0; k < new_size(i); k++) wbuf[k] = new_byte(i, k);
+		p_write(p_create(R, "p", i), 0, new_size(i), PROMISE_NEW, i);
+		if (i % 4 == 1) {   /* a directory of files in pieces: every other block, so each has a tree block */
+			CHECK(R->iops->mkdir(R, "churn", 0755) == 0, "mkdir", i);
+			vfs_inode_t *c = look(R, "churn");
+			for (uint32_t k = 0; k < 6; k++) {
+				vfs_inode_t *v = p_create(c, "c", k);
+				for (uint32_t b = 0; b < 8; b++) p_write(v, (uint64_t)b * 2 * bsz, bsz, 0, 0);
+			}
+		} else if (i % 4 == 3) {
+			vfs_inode_t *c = look(R, "churn");
+			char name[] = "c000";
+			for (uint32_t k = 0; k < 6; k++) { name[3] = (char)('0' + k); CHECK(c->iops->unlink(c, name) == 0, "unlink", k); }
+			CHECK(R->iops->unlink(R, "churn") == 0, "rmdir", i);
+		}
+	}
+}
+
+/* The next ones end with the power going, for run.sh's cuts: what is on the disk by
+ * then must stand by itself. */
+static void power_off(void) { host_power_off(fails); }
+static void sync_disk(void) { CHECK(ext2_sync_all() == 0 && block_flush_all() == 0, "sync", 0); }
+
+/* Appends, each fsynced, until a commit ends on the log's last block. The next one
+ * will start at the log's first block, and a replay must look for it there. */
+static void st_logend(void)
+{
+	CHECK(R->iops->create(R, "p_wal", 0644) == 0, "create", 0);
+	vfs_inode_t *w = look(R, "p_wal");
+	for (uint32_t i = 0, at = 0; i < 5000 && !host_log_full(); i++) {
+		uint32_t n = 1 + rnd() % 3000;
+		for (uint32_t k = 0; k < n; k++) wbuf[k] = wal_byte(at + k);
+		p_write(w, at, n, PROMISE_WAL, at + n);
+		at += n;
+	}
+	CHECK(host_log_full(), "a commit that ends on the log's last block", 0);
+	power_off();
+}
+
+/* Files with a tree block each, in a directory, all removed by somebody else while
+ * the commit that has them is on its way to the log. The disk holds that commit
+ * until the next one: it must have them whole, tree and directory blocks too. */
+/* n files in a directory, each with a hole after every block, so with a tree block;
+ * between: a file that takes a block after each of theirs, so none are neighbours */
+static uint32_t ntrees;
+static void trees_make(uint32_t n, vfs_inode_t *between)
+{
+	CHECK(R->iops->mkdir(R, "trees", 0755) == 0, "mkdir", 0);
+	vfs_inode_t *d = look(R, "trees");
+	for (uint32_t i = 0; i < n; i++) {
+		vfs_inode_t *v = p_create(d, "f", i);
+		for (uint32_t b = 0; b < 8; b++) {
+			p_write(v, (uint64_t)b * 2 * bsz, bsz, 0, 0);
+			if (between) p_write(between, (uint64_t)(i * 8 + b) * bsz, bsz, 0, 0);
+		}
+	}
+	ntrees = n;
+}
+
+static void trees_remove(void)
+{
+	vfs_inode_t *d = look(R, "trees");
+	for (uint32_t i = 0; i < ntrees; i++) p_unlink(d, "f", i);
+	CHECK(R->iops->unlink(R, "trees") == 0, "rmdir", 0);
+}
+
+static void st_removed(void)
+{
+	trees_make(40, NULL);
+	host_meanwhile = trees_remove;
+	sync_disk();
+	CHECK(!host_meanwhile, "a commit", 0);
+	power_off();
+}
+
+/* More than 5000 pieces are removed at once and a file grows that ends where they
+ * begin. The power goes with the new contents written and the commit not: the disk
+ * still has what was removed, so none of its blocks may be in use again. */
+static void st_reuse(void)
+{
+	vfs_inode_t *g = p_create(R, "grows", 0);
+	p_write(g, 0, bsz, 0, 0);
+	trees_make(600, p_create(R, "between", 0));
+	sync_disk();
+	trees_remove();
+	p_write(g, bsz, 64 * bsz, 0, 0);
+	host_meanwhile = power_off;
+	ext2_sync_all();
+	CHECK(0, "a commit to cut", 0);
+}
+
+/* On a full disk what was just removed is all there is to have, trees, directory and
+ * contents. Whoever comes next must not have it on the disk before the removal is:
+ *   full1  contents, and the power goes in the first commit after the removal
+ *   full2  metadata, which may take those blocks at once and is written after the
+ *          commit; the cuts go through that commit
+ *   full3  contents, fsynced one file after another: what was metadata in the log
+ *          a commit ago is theirs now, and no replay may write over it */
+static void st_full(int how)
+{
+	enum { WHOLE = 8 };
+	for (uint32_t i = 1; i <= WHOLE; i++) {
+		for (uint32_t k = 0; k < WHOLE_SIZE; k++) wbuf[k] = new_byte(i, k);
+		p_write(p_create(R, "w", i), 0, WHOLE_SIZE, 0, 0);
+	}
+	trees_make(40, NULL);
+	vfs_inode_t *v = p_create(R, "fill", 0), *g = p_create(R, "p", 1);
+	vfs_file_t f;
+	memset(&f, 0, sizeof f);
+	f.inode = v;
+	v->fops->open(v, &f, O_RDWR);
+	while (v->fops->write(&f, wbuf, sizeof wbuf) > 0) ;
+	v->fops->close(&f);
+	sync_disk();
+	host_mark(PROMISE_WHOLE, WHOLE);
+	trees_remove();
+	for (uint32_t i = 1; i <= WHOLE; i++) p_unlink(R, "w", i);
+	if (how == 1) {
+		host_meanwhile = power_off;
+		p_write(g, 0, sizeof wbuf, 0, 0);
+		ext2_sync_all();
+		CHECK(0, "a commit to cut", 0);
+	} else if (how == 2) {
+		for (uint32_t i = 0; i < 30; i++) CHECK(R->iops->mkdir(R, p_name("d", i), 0755) == 0, "mkdir on a full disk", i);
+		sync_disk();
+	} else {
+		for (uint32_t i = 1; i <= 12; i++) {
+			for (uint32_t k = 0; k < new_size(i); k++) wbuf[k] = new_byte(i, k);
+			p_write(i > 1 ? p_create(R, "p", i) : g, 0, new_size(i), PROMISE_NEW, i);
+		}
+	}
+	power_off();
 }
 
 /* two files growing a block at a time in turn: neither is contiguous, a tree of
@@ -598,6 +788,11 @@ static void st_write_full(void)
 static int run_stage(const char *s)
 {
 	if (!strcmp(s, "new")) st_new();
+	else if (!strcmp(s, "promise")) st_promise();
+	else if (!strcmp(s, "logend")) st_logend();
+	else if (!strcmp(s, "removed")) st_removed();
+	else if (!strcmp(s, "reuse")) st_reuse();
+	else if (!strncmp(s, "full", 4)) st_full(s[4] - '0');
 	else if (!strcmp(s, "interleave")) st_interleave();
 	else if (!strcmp(s, "random")) st_random();
 	else if (!strcmp(s, "overwrite")) st_overwrite();
