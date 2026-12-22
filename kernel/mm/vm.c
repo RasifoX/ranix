@@ -221,6 +221,40 @@ int vm_leaf_kernel_shared(vm_space_t *vs, uint64_t va)
 	return pte && !swp_pte_is(*pte) && !arch_pte_page(*pte);
 }
 
+/* The page at va takes the rights its region has now: with none (PROT_NONE)
+ * its entry is closed, and what it holds stays. A page others hold (fork, the
+ * file cache) stays read-only in a private mapping: the write fault copies.
+ * fault_lock held. 0: done, or out on swap; 1: nothing there. */
+int vm_protect_page(vm_space_t *vs, uint64_t va)
+{
+	uint64_t pa = arch_vm_get_paddr(vs->root, va);
+	if (!pa) {
+		uint64_t *pte = arch_pte_find(vs, va);
+		return !(pte && swp_pte_is(*pte));
+	}
+	vma_t *m = vma_find_locked(vs, va);
+	uint32_t mf = m ? m->flags : 0;
+	uint32_t fl = VM_USER | ((mf & VMA_READ) ? VM_READ : 0) | ((mf & VMA_WRITE) ? VM_WRITE : 0) | ((mf & VMA_EXEC) ? VM_EXEC : 0);
+	if (mf & VMA_HUGE_1G) {   /* never split: the whole block, at its first page */
+		if (va & (HUGE_1G_SIZE - 1)) return 0;
+		if (!(mf & VMA_SHARED) && huge1g_refcount(pa) > 1) fl &= ~(uint32_t)VM_WRITE;
+		vm_map_huge_1g(vs, va, pa, fl);
+		return 0;
+	}
+	if (fl & VM_WRITE) {
+		page_t *pg = paddr_to_page(pa);
+		int shared = pg && pg->refcount > 1;
+		/* a shared copy's page goes writable through its first store, one that
+		 * may be a copy other CPUs do not see yet (cow_flushing) at its next
+		 * write, and the kernel's own page (vDSO) never in place */
+		if ((mf & VMA_MKWRITE) ||
+		    (!(mf & VMA_SHARED) && (shared || vs->cow_flushing || vm_leaf_kernel_shared(vs, va))))
+			fl &= ~(uint32_t)VM_WRITE;
+	}
+	vm_map(vs, va, pa, fl);
+	return 0;
+}
+
 /* Write to a page shared after fork: copy it, map the copy, and hand back the old
  * page (*cow_old) to free once fault_lock is dropped. The copy is writable at once
  * where no other thread runs. Else it is handed back (*copy) for cow_flushed to
@@ -513,9 +547,22 @@ static int fault_resolve(process_t *p, uint64_t vaddr, int is_write, int may_kil
 		goto out;
 	}
 
-	/* A read that found the page present lost the race to a sibling's fault on
-	 * the same page: the handlers only come here for a not-present read. */
-	if (!is_write) { ret = 0; goto out; }
+	/* A read that found the page there lost the race to a sibling's fault on
+	 * the same page: the handlers only come here for a not-present read. Or the
+	 * page is closed (PROT_NONE): refused, unless its region allows access by
+	 * now, a sibling's mprotect not having come to this page yet. A write needs
+	 * no such look: its region's rights decide below, open or closed. */
+	if (!is_write) {
+		ret = 0;
+		if (arch_vm_closed(p->vm, vaddr)) {
+			vma_t *cv = vma_find_locked(p->vm, vaddr);
+			if (cv && vma_mappable(cv))
+				vm_protect_page(p->vm, (cv->flags & VMA_HUGE_1G) ? vaddr & HUGE_1G_MASK : vaddr);
+			else
+				ret = -1;
+		}
+		goto out;
+	}
 
 	/* Find the VMA covering this page. VMA_SHARED is mapped writable directly
 	 * (not COW'd). A write to a page whose VMA lacks VMA_WRITE is a real
@@ -767,9 +814,13 @@ int vm_handle_fault_irq(uint64_t vaddr, int is_write, int irqs_on)
  * map under that space's fault_lock. Nothing is dereferenced by user address, so
  * an unmapped or read-only target page cannot fault the kernel, and a write
  * breaks COW in the target rather than reaching its fork relatives. Returns the
- * bytes copied. Device memory has no direct-map alias and stops the copy. */
-size_t vm_access_remote(vm_space_t *vs, uint64_t va, void *kbuf, size_t n, int write)
+ * bytes copied. Device memory has no direct-map alias and stops the copy. A
+ * PROT_NONE page reads and writes as any, and stays closed, unless the caller
+ * asks for no more than the program itself may do (VM_REMOTE_PLAIN: Linux's
+ * access without FOLL_FORCE). */
+size_t vm_access_remote(vm_space_t *vs, uint64_t va, void *kbuf, size_t n, int how)
 {
+	int write = how & VM_REMOTE_WRITE;
 	process_t *cur = task_current();
 	size_t done = 0;
 	while (done < n) {
@@ -789,7 +840,8 @@ size_t vm_access_remote(vm_space_t *vs, uint64_t va, void *kbuf, size_t n, int w
 		 * refuses get_user_pages on secretmem), so no ptrace, /proc/<pid>/mem
 		 * or process_vm_readv, not even of oneself */
 		/* nor the vvar page, which is the kernel's own (Linux: VM_PFNMAP) */
-		if ((vf & VMA_SECRET) || (vf & (VMA_VDSO | VMA_NOWRITE)) == (VMA_VDSO | VMA_NOWRITE)) {
+		if ((vf & VMA_SECRET) || (vf & (VMA_VDSO | VMA_NOWRITE)) == (VMA_VDSO | VMA_NOWRITE) ||
+		    ((how & VM_REMOTE_PLAIN) && !(vf & (write ? VMA_WRITE : VMA_READ)))) {
 			spin_unlock_irq(&vs->fault_lock, lf);
 			break;
 		}
@@ -830,7 +882,7 @@ size_t vm_access_remote(vm_space_t *vs, uint64_t va, void *kbuf, size_t n, int w
 				memcpy((void *)PHYS_TO_VIRT(np), (void *)PHYS_TO_VIRT(pa), PAGE_SIZE);
 				anon_page_mark((uint64_t)np);
 				/* stays read-only: the target's own next write takes the normal path */
-				uint32_t mf = VM_USER | VM_READ | ((vf & VMA_EXEC) ? VM_EXEC : 0);
+				uint32_t mf = VM_USER | (arch_vm_closed(vs, pgva) ? 0 : VM_READ | ((vf & VMA_EXEC) ? VM_EXEC : 0));
 				if (vm_map(vs, pgva, (uint64_t)np, mf) != 0) {
 					pmm_free(np);
 					cgroup_uncharge_mem(vs, PAGE_SIZE);

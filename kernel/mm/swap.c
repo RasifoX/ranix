@@ -381,15 +381,14 @@ static void sync_icache(uint64_t pa, uint64_t va)
 }
 
 /* Under vs->fault_lock: map pa where swap entry e is. Our reference on pa
- * becomes the mapping's. 1 done, 0 the entry changed meanwhile, -1 a PROT_NONE
- * region: a present page there could not be kept out of reach, so the page
- * stays out on swap, contents kept (swapoff then refuses with EBUSY). */
+ * becomes the mapping's. 1 done, 0 the entry changed meanwhile. In a PROT_NONE
+ * region the page comes in closed: nobody asks for it but swapoff, a debugger
+ * and the drain (fault_swapped refuses the program itself). */
 static int swap_install(vm_space_t *vs, uint64_t va, uint64_t e, uint64_t pa)
 {
 	uint64_t *pte = arch_pte_find(vs, va);
 	if (!pte || *pte != e) return 0;
 	uint32_t vf = vma_flags_at(vs, va);
-	if (!(vf & (VMA_READ | VMA_WRITE | VMA_EXEC))) return -1;   /* PROT_NONE only: write and exec imply read */
 	arch_pte_set(vs, va, pte, 0);
 	uint64_t f = spin_lock_irq(&swap_lock);
 	swap_area_t *a = area_of(e);
@@ -398,7 +397,7 @@ static int swap_install(vm_space_t *vs, uint64_t va, uint64_t e, uint64_t pa)
 		cache_trim(a, swp_slot(e));
 	}
 	spin_unlock_irq(&swap_lock, f);
-	uint32_t mf = VM_USER | VM_READ;
+	uint32_t mf = VM_USER | ((vf & (VMA_READ | VMA_WRITE | VMA_EXEC)) ? VM_READ : 0);   /* write and exec imply read */
 	if (vf & VMA_EXEC) { mf |= VM_EXEC; sync_icache(pa, va); }
 	/* a page others still hold is read-only: a write takes the COW path */
 	if ((vf & VMA_WRITE) && paddr_to_page(pa)->refcount == 1) mf |= VM_WRITE;
@@ -419,8 +418,7 @@ int swap_fault(vm_space_t *vs, uint64_t va, uint64_t e, int force)
 	int moved = !pte || *pte != e;
 	int done = (r == 0) ? swap_install(vs, va, e, pa) : 0;
 	spin_unlock_irq(&vs->fault_lock, lf);
-	if (r == 0 && done <= 0 && anon_page_put(pa)) cgroup_uncharge_unmapped(vs, PAGE_SIZE);   /* unmapped meanwhile, which took it off the resident size */
-	if (done < 0) return -1;                  /* PROT_NONE: stays out */
+	if (r == 0 && !done && anon_page_put(pa)) cgroup_uncharge_unmapped(vs, PAGE_SIZE);   /* unmapped meanwhile, which took it off the resident size */
 	if (r == 0 || moved) return 0;            /* mapped, or someone else resolved it */
 	return -1;                                /* no memory, an I/O error, or a bad entry */
 }
@@ -463,7 +461,7 @@ void swap_in_all(vm_space_t *vs)
 /* Swap drain (kswapd, Ranix): read pages that are out back in while memory is
  * plentiful, a few at a time, so swap empties without a swapoff or a reboot.
  * The hand goes round the spaces as reclaim's clock does; a page that cannot
- * come in (PROT_NONE, an I/O error, a cgroup at memory.max) is passed over. */
+ * come in (an I/O error, a cgroup at memory.max) is passed over. */
 static uint64_t drain_total;
 
 static long drain_space(vm_space_t *vs, long max)

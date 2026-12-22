@@ -968,32 +968,12 @@ static long sys_munmap(uint64_t addr, size_t len)
 /* One page of mprotect, decided and written under fault_lock: reclaim may turn
  * any present entry into a swap entry (kernel/mm/reclaim.c), and a page read
  * without the lock and mapped back after that would be mapped while freed.
- * 0: remapped, or out on swap; 1: nothing there. A page others hold (fork,
- * the file cache) stays read-only in a private mapping: the write fault copies. */
-static int mprotect_pte(process_t *p, uint64_t va, uint32_t fl)
+ * 0: remapped, or out on swap; 1: nothing there. */
+static int mprotect_pte(process_t *p, uint64_t va)
 {
-	int empty = 0;
 	swap_test_race(p->vm, va);   /* test kernels: reclaim strikes here (PR_RANIX_TEST_HOOK) */
 	uint64_t lf = spin_lock_irq(&p->vm->fault_lock);
-	uint64_t pa = arch_vm_get_paddr(p->vm->root, va);
-	if (pa) {
-		page_t *pg = (fl & VM_WRITE) ? paddr_to_page(pa) : NULL;
-		if (pg && pg->refcount > 1) {
-			vma_t *m = vma_find_locked(p->vm, va);   /* fault_lock held */
-			if (m && !(m->flags & VMA_SHARED)) fl &= ~(uint32_t)VM_WRITE;
-		}
-		if (fl & VM_WRITE) {   /* a shared copy's page goes writable through its first store */
-			vma_t *m = vma_find_locked(p->vm, va);
-			if (m && (m->flags & VMA_MKWRITE)) fl &= ~(uint32_t)VM_WRITE;
-			/* the kernel's own page (vDSO) is never made writable in place */
-			if (!(m && (m->flags & VMA_SHARED)) && vm_leaf_kernel_shared(p->vm, va))
-				fl &= ~(uint32_t)VM_WRITE;
-		}
-		vm_map(p->vm, va, pa, fl);
-	} else {
-		uint64_t *pte = arch_pte_find(p->vm, va);
-		empty = !(pte && swp_pte_is(*pte));
-	}
+	int empty = vm_protect_page(p->vm, va);
 	spin_unlock_irq(&p->vm->fault_lock, lf);
 	return empty;
 }
@@ -1025,6 +1005,10 @@ static long mprotect_refused_locked(process_t *p, uint64_t addr, size_t len, int
 		if (v->flags & VMA_SEALED) return -EPERM;   /* mseal, before anything else (Linux) */
 	for (vma_t *v = vma_first_after_locked(p->vm, addr); v && v->vaddr < addr + len; v = v->next) {
 		if (v->flags & never) return -EACCES;
+		/* a 1 GB page has one protection (Linux hugetlb_vm_op_split) */
+		uint64_t lo = addr > v->vaddr ? addr : v->vaddr;
+		uint64_t hi = addr + len < v->vaddr + v->size ? addr + len : v->vaddr + v->size;
+		if ((v->flags & VMA_HUGE_1G) && ((lo | hi) & (HUGE_1G_SIZE - 1))) return -EINVAL;
 		if (full && (v->vaddr < addr || v->vaddr + v->size > addr + len)) return -ENOMEM;
 	}
 	return 0;
@@ -1044,11 +1028,6 @@ static long sys_mprotect(uint64_t addr, size_t len, int prot)
 	 * that wants W^X opts in with prctl(PR_SET_MDWE) and keeps it across exec. */
 	if (task_current()->mdwe && (prot & PROT_WRITE) && (prot & PROT_EXEC))
 		return -EACCES;
-
-	uint32_t vmflags = VM_USER;
-	if (prot & PROT_READ)  vmflags |= VM_READ;
-	if (prot & PROT_WRITE) vmflags |= VM_WRITE;
-	if (prot & PROT_EXEC)  vmflags |= VM_EXEC;
 
 	/* Update VMA permissions BEFORE touching the PTEs, under the space's
 	 * fault_lock. With the VMA list shared across threads, a sibling faulting
@@ -1084,13 +1063,12 @@ static long sys_mprotect(uint64_t addr, size_t len, int prot)
 	spin_unlock_irq(&p->vm->fault_lock, vf);
 
 	/* PTEs are updated after the VMA flags are already published, one page at
-	 * a time under fault_lock (mprotect_pte; vm_unmap takes it itself).
+	 * a time under fault_lock (mprotect_pte).
 	 * A sibling faulting in the gap sees the new VMA prot: if the page is still
-	 * mapped a read just succeeds, and once it is unmapped the PROT_NONE VMA
-	 * denies the refault — never a fresh zero page into a protected region. */
+	 * open a read just succeeds, and once it is closed (PROT_NONE: the page and
+	 * what it holds stay) the VMA denies the access. */
 	for (uint64_t va = addr; va < addr + len; va += PAGE_SIZE) {
-		if (prot == 0 && arch_vm_get_paddr(p->vm->root, va)) { vm_unmap(p->vm, va); continue; }
-		if (prot == 0 ? swap_pte_at(p->vm, va) : mprotect_pte(p, va, vmflags) == 0)
+		if (mprotect_pte(p, va) == 0)
 			continue;   /* remapped, or out on swap: it comes back with the VMA's new protection */
 		{
 			/* An untouched anonymous page faults in with the VMA's new
@@ -1115,7 +1093,7 @@ static long sys_mprotect(uint64_t addr, size_t len, int prot)
 			uint64_t end = m_end < addr + len ? m_end : addr + len;
 			for (uint64_t x = va + PAGE_SIZE; x < end; x += PAGE_SIZE) {
 				if ((end - x) > (1UL << 30)) break;   /* huge reservation: assume untouched */
-				mprotect_pte(p, x, vmflags);
+				mprotect_pte(p, x);
 			}
 			va = end - PAGE_SIZE;
 		}

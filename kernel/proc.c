@@ -591,7 +591,7 @@ static void fork_undo(process_t *child)
 static void fork_start_settid(process_t *child, uint32_t *ctid)
 {
 	uint32_t v = (uint32_t)task_vpid(child);
-	vm_access_remote(child->vm, (uint64_t)(uintptr_t)ctid, &v, sizeof(v), 1);
+	vm_access_remote(child->vm, (uint64_t)(uintptr_t)ctid, &v, sizeof(v), VM_REMOTE_WRITE | VM_REMOTE_PLAIN);
 	uint64_t f = spin_lock_irq(&sched_lock);
 	runqueue_add(child);
 	spin_unlock_irq(&sched_lock, f);

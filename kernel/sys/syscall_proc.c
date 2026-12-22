@@ -3229,9 +3229,9 @@ static long sys_process_vm(pid_t pid, const iovec_t *uliov, unsigned long lcnt,
 			size_t got;
 			if (write) {
 				if (copy_from_user(tmp, (void *)lva, n) != 0) { faulted = 1; break; }
-				got = vm_access_remote(tvm, rva, tmp, n, 1);
+				got = vm_access_remote(tvm, rva, tmp, n, VM_REMOTE_WRITE | VM_REMOTE_PLAIN);
 			} else {
-				got = vm_access_remote(tvm, rva, tmp, n, 0);
+				got = vm_access_remote(tvm, rva, tmp, n, VM_REMOTE_PLAIN);
 				if (got && copy_to_user((void *)lva, tmp, got) != 0) { faulted = 1; break; }
 			}
 			lo += got; ro += got; total += (long)got;

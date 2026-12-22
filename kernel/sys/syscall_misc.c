@@ -542,7 +542,9 @@ static long mremap_fixed(process_t *p, uint64_t old_addr, size_t old_size, size_
 	for (size_t off = 0; off < n && r == na; off += PAGE_SIZE) {
 		if (sparse && !arch_vm_get_paddr(vs->root, old_addr + off) && !swap_pte_at(vs, old_addr + off))
 			continue;
-		if (copy_from_user(b, (const void *)(old_addr + off), PAGE_SIZE) != 0) r = -EFAULT;
+		/* a PROT_NONE page moves with what it holds, though the program may not read it */
+		if (copy_from_user(b, (const void *)(old_addr + off), PAGE_SIZE) != 0 &&
+		    vm_access_remote(vs, old_addr + off, b, PAGE_SIZE, 0) != PAGE_SIZE) r = -EFAULT;
 		else if (copy_to_user((void *)(new_addr + off), b, PAGE_SIZE) != 0) r = -ENOMEM;
 	}
 	kfree(b);

@@ -39,6 +39,15 @@
 #define PA_2M_MASK  0x000FFFFFFFE00000UL
 #define PA_1G_MASK  0x000FFFFFC0000000UL
 
+/* A page of a PROT_NONE mapping stays where it is, its entry closed: not
+ * present, so no access gets through; the address inverted, so none is
+ * speculated either (L1TF), as in a swap entry; the other bits as they were.
+ * Bits 0 and 1 clear tell it from a swap entry. pte_open is the view of an
+ * entry for whoever asks which page it holds. */
+static inline int      pte_closed(uint64_t e) { return e && !(e & (PTE_P | SWP_PTE_MARK)); }
+static inline uint64_t pte_close(uint64_t e)  { return (e & ~(PTE_P | PTE_W)) ^ PA_MASK; }
+static inline uint64_t pte_open(uint64_t e)   { return pte_closed(e) ? (e ^ PA_MASK) | PTE_P : e; }
+
 
 /* 5-level paging flag, cached in the high half. The raw boot symbol (la57)
  * lives at a low VA reachable only through the identity map (pml4[0]), which user
@@ -167,16 +176,17 @@ void vm_destroy(vm_space_t *vs)
 		uint64_t l3_phys = l4[i] & ~0xFFFUL;
 		uint64_t *l3 = (uint64_t *)PHYS_TO_VIRT(l3_phys);
 		for (int j = 0; j < 512; j++) {
-			if (!(l3[j] & PTE_P)) continue;
-			if (l3[j] & PTE_PS) {
-				if (l3[j] & PTE_U) {                                 /* 1GB block */
-					if (huge1g_refcount(l3[j] & PA_1G_MASK) == 1) freed += HUGE_1G_SIZE;
-					huge1g_put(l3[j] & PA_1G_MASK);
+			uint64_t e3 = pte_open(l3[j]);
+			if (!(e3 & PTE_P)) continue;
+			if (e3 & PTE_PS) {
+				if (e3 & PTE_U) {                                    /* 1GB block */
+					if (huge1g_refcount(e3 & PA_1G_MASK) == 1) freed += HUGE_1G_SIZE;
+					huge1g_put(e3 & PA_1G_MASK);
 				}
 				continue;
 			}
 
-			uint64_t l2_phys = l3[j] & ~0xFFFUL;
+			uint64_t l2_phys = e3 & ~0xFFFUL;
 			uint64_t *l2 = (uint64_t *)PHYS_TO_VIRT(l2_phys);
 			for (int k = 0; k < 512; k++) {
 				if (!(l2[k] & PTE_P)) continue;
@@ -193,12 +203,14 @@ void vm_destroy(vm_space_t *vs)
 				uint64_t l1_phys = l2[k] & ~0xFFFUL;
 				uint64_t *l1 = (uint64_t *)PHYS_TO_VIRT(l1_phys);
 				for (int l = 0; l < 512; l++) {
-					if (!(l1[l] & PTE_P)) {
-						if (swp_pte_is(l1[l])) freed += PAGE_SIZE * swap_pte_free(l1[l]);
-						continue;
+					uint64_t e1 = l1[l];
+					if (!(e1 & PTE_P)) {
+						if (swp_pte_is(e1)) freed += PAGE_SIZE * swap_pte_free(e1);
+						if (!pte_closed(e1)) continue;
+						e1 = pte_open(e1);
 					}
-					if ((l1[l] & PTE_U) && !(l1[l] & PTE_NOFREE)) {
-						freed += PAGE_SIZE * anon_page_put(l1[l] & PA_MASK);
+					if ((e1 & PTE_U) && !(e1 & PTE_NOFREE)) {
+						freed += PAGE_SIZE * anon_page_put(e1 & PA_MASK);
 					}
 				}
 				free_table(l1_phys, vs);
@@ -231,6 +243,7 @@ static uint64_t get_or_alloc(vm_space_t *vs, uint64_t table_phys, uint64_t idx, 
 			uint64_t *pt_virt = (uint64_t *)PHYS_TO_VIRT(pt_phys);
 			for (int j = 0; j < PT_ENTRIES; j++)
 				pt_virt[j] = (base + (uint64_t)j * 0x1000) | attr;
+			if (attr & PTE_U) huge2m_account(-1);   /* 512 small pages from here on */
 			table[idx] = pt_phys | PTE_P | PTE_W | PTE_U;
 			/* flush TLB — whole CR3 reload since we're changing a huge entry */
 			__asm__ volatile("mov %%cr3, %%rax; mov %%rax, %%cr3" ::: "rax", "memory");
@@ -240,6 +253,7 @@ static uint64_t get_or_alloc(vm_space_t *vs, uint64_t table_phys, uint64_t idx, 
 		table[idx] |= eflags & PTE_U;
 		return table[idx] & ~0xFFFUL;
 	}
+	if (pte_closed(table[idx])) return 0;   /* a closed 1 GB page: no table takes its place */
 	uint64_t child_phys = alloc_table(vs);
 	if (!child_phys) return 0;
 	cgroup_charge_table(vs);
@@ -271,11 +285,12 @@ int vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 	 * first access stops while the CPU sets the bit in memory, which takes
 	 * longer than mapping the page did. */
 	entry |= PTE_A | ((flags & VM_WRITE) ? PTE_D : 0);
-	uint64_t old = pt[(vaddr >> 12) & 0x1FF];
+	uint64_t old = pte_open(pt[(vaddr >> 12) & 0x1FF]);
 	/* a remap of the same page (mprotect, a fault going writable) keeps its owner
 	 * and, for device memory, its cache type */
 	if ((old & PTE_P) && (old & PA_MASK) == (paddr & PA_MASK))
 		entry |= old & (PTE_NOFREE | PTE_PWT | PTE_PCD);
+	if (vm_no_access(flags)) entry = pte_close(entry);
 	pt[(vaddr >> 12) & 0x1FF] = entry;
 	/* a page mapped over a swapped-out one replaces it: the slot goes */
 	if (swp_pte_is(old)) swap_entry_unmapped(vs, old);
@@ -333,6 +348,7 @@ int vm_map_huge_1g(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flag
 	if (flags & VM_NOCACHE) entry |= PTE_PWT | PTE_PCD;
 	if (flags & VM_WC)      entry |= PTE_PWT;   /* PAT 1 is WC, see arch_pat_init */
 	if (!(flags & VM_EXEC)) entry |= PTE_NX_IF_ANY;
+	if (vm_no_access(flags)) entry = pte_close(entry);
 	pdp[(vaddr >> 30) & 0x1FF] = entry;
 
 	__asm__ volatile("invlpg (%0)" :: "r"(vaddr) : "memory");
@@ -348,7 +364,7 @@ uint64_t vm_skip_empty(vm_space_t *vs, uint64_t vaddr)
 	uint64_t e4 = l4[(vaddr >> 39) & 0x1FF];
 	if (!(e4 & PTE_P)) return (vaddr | ((1UL << 39) - 1)) + 1;
 	uint64_t *pdp = (uint64_t *)PHYS_TO_VIRT(e4 & ~0xFFFUL);
-	uint64_t e3 = pdp[(vaddr >> 30) & 0x1FF];
+	uint64_t e3 = pte_open(pdp[(vaddr >> 30) & 0x1FF]);
 	if (!(e3 & PTE_P)) return (vaddr | ((1UL << 30) - 1)) + 1;
 	if (e3 & PTE_PS) return vaddr;
 	uint64_t *pd = (uint64_t *)PHYS_TO_VIRT(e3 & ~0xFFFUL);
@@ -367,7 +383,7 @@ void vm_unmap(vm_space_t *vs, uint64_t vaddr)
 	uint64_t *l4 = (uint64_t *)PHYS_TO_VIRT(user_pml4(vs));
 	if (l4[(vaddr >> 39) & 0x1FF] & PTE_P) {
 		uint64_t *pdp = (uint64_t *)PHYS_TO_VIRT(l4[(vaddr >> 39) & 0x1FF] & ~0xFFFUL);
-		uint64_t pdpe = pdp[(vaddr >> 30) & 0x1FF];
+		uint64_t pdpe = pte_open(pdp[(vaddr >> 30) & 0x1FF]);
 		if ((pdpe & PTE_P) && (pdpe & PTE_PS)) {
 			/* 1 GB block */
 			if (pdpe & PTE_U) huge1g = pdpe & PA_1G_MASK;
@@ -382,7 +398,7 @@ void vm_unmap(vm_space_t *vs, uint64_t vaddr)
 				__asm__ volatile("invlpg (%0)" :: "r"(vaddr) : "memory");
 			} else if (pde & PTE_P) {
 				uint64_t *pt = (uint64_t *)PHYS_TO_VIRT(pde & ~0xFFFUL);
-				pte = pt[(vaddr >> 12) & 0x1FF];
+				pte = pte_open(pt[(vaddr >> 12) & 0x1FF]);
 				pt[(vaddr >> 12) & 0x1FF] = 0;
 				__asm__ volatile("invlpg (%0)" :: "r"(vaddr) : "memory");
 			}
@@ -429,16 +445,25 @@ uint64_t arch_vm_get_paddr(uint64_t *pml4_phys, uint64_t vaddr)
 	if (!(pml4[p4i] & PTE_P)) return 0;
 	uint64_t *pdp = (uint64_t *)PHYS_TO_VIRT(pml4[p4i] & ~0xFFFUL);
 
-	if (!(pdp[p3i] & PTE_P)) return 0;
-	if (pdp[p3i] & PTE_PS) return (pdp[p3i] & PA_1G_MASK) | (vaddr & 0x3FFFFFFFUL);
+	uint64_t e3 = pte_open(pdp[p3i]);
+	if (!(e3 & PTE_P)) return 0;
+	if (e3 & PTE_PS) return (e3 & PA_1G_MASK) | (vaddr & 0x3FFFFFFFUL);
 
-	uint64_t *pd = (uint64_t *)PHYS_TO_VIRT(pdp[p3i] & ~0xFFFUL);
+	uint64_t *pd = (uint64_t *)PHYS_TO_VIRT(e3 & ~0xFFFUL);
 	if (!(pd[p2i] & PTE_P)) return 0;
 	if (pd[p2i] & PTE_PS) return (pd[p2i] & PA_2M_MASK) | (vaddr & 0x1FFFFFUL);
 
 	uint64_t *pt = (uint64_t *)PHYS_TO_VIRT(pd[p2i] & ~0xFFFUL);
-	if (!(pt[p1i] & PTE_P)) return 0;
-	return (pt[p1i] & PA_MASK);
+	uint64_t e1 = pte_open(pt[p1i]);
+	return (e1 & PTE_P) ? e1 & PA_MASK : 0;
+}
+
+int arch_vm_closed(vm_space_t *vs, uint64_t va)
+{
+	uint64_t *pte = arch_pte_find(vs, va);
+	if (pte) return pte_closed(*pte);
+	uint64_t e4 = ((uint64_t *)PHYS_TO_VIRT(user_pml4(vs)))[(va >> 39) & 0x1FF];   /* a 1 GB page */
+	return (e4 & PTE_P) && pte_closed(((uint64_t *)PHYS_TO_VIRT(e4 & ~0xFFFUL))[(va >> 30) & 0x1FF]);
 }
 
 void arch_pte_drop(vm_space_t *vs, uint64_t va, uint64_t *pte) { (void)vs; (void)va; *pte = 0; }
@@ -463,7 +488,7 @@ uint64_t vm_next_huge(vm_space_t *vs, uint64_t va, uint64_t end)
 	for (uint64_t v = va; v < end; ) {
 		uint64_t e4 = l4[(v >> 39) & 0x1FF];
 		if (!(e4 & PTE_P)) { v = (v | ((1UL << 39) - 1)) + 1; continue; }
-		uint64_t e3 = ((uint64_t *)PHYS_TO_VIRT(e4 & ~0xFFFUL))[(v >> 30) & 0x1FF];
+		uint64_t e3 = pte_open(((uint64_t *)PHYS_TO_VIRT(e4 & ~0xFFFUL))[(v >> 30) & 0x1FF]);
 		if (!(e3 & PTE_P)) { v = (v | ((1UL << 30) - 1)) + 1; continue; }
 		if (e3 & PTE_PS) return v;
 		uint64_t e2 = ((uint64_t *)PHYS_TO_VIRT(e3 & ~0xFFFUL))[(v >> 21) & 0x1FF];
@@ -539,6 +564,7 @@ int arch_pte_young(uint64_t *pte)
 
 uint64_t arch_pte_page(uint64_t e)
 {
+	e = pte_open(e);
 	if ((e & PTE_P) && (e & PTE_U) && !(e & PTE_NOFREE)) return e & PA_MASK;
 	return 0;
 }
@@ -577,19 +603,21 @@ static int copy_leaf_table(vm_space_t *vs, vm_space_t *nvs, uint64_t *l1_old, ui
                            uint64_t va, int any, fork_cache_t *fc)
 {
 	for (int l = 0; l < 512; l++, va += PAGE_SIZE) {
-		uint64_t entry = l1_old[l];
+		uint64_t entry = l1_old[l], e = entry;
 		if (!entry) continue;
 		if (any && vm_fork_policy(vs, va, fc) != FORK_SHARE) continue;
 		if (!(entry & PTE_P)) {
 			if (swp_pte_is(entry)) { swap_pte_dup(entry); l1_new[l] = entry; nvs->fork_shared++; }
-			continue;
+			if (!pte_closed(entry)) continue;
+			e = pte_open(entry);   /* shared as any page, closed in both */
 		}
-		if ((entry & PTE_U) && !(entry & PTE_NOFREE)) {
-			uint64_t pa = entry & PA_MASK;
+		if ((e & PTE_U) && !(e & PTE_NOFREE)) {
+			uint64_t pa = e & PA_MASK;
 			if (vm_fork_must_copy(vs, pa)) {
 				uint64_t n = vm_fork_copy_page(pa);
 				if (!n) return -1;
-				l1_new[l] = (entry & ~PA_MASK) | n;
+				e = (e & ~PA_MASK) | n;
+				l1_new[l] = pte_closed(entry) ? pte_close(e) : e;
 				nvs->fork_copied++;
 				continue;
 			}
@@ -708,9 +736,10 @@ vm_space_t *vm_copy(vm_space_t *vs)
 		l4_new[i] = l3_new_phys | eflags;
 
 		for (int j = 0; j < 512; j++) {
-			if (!(l3_old[j] & PTE_P)) continue;
+			uint64_t e3 = pte_open(l3_old[j]);
+			if (!(e3 & PTE_P)) continue;
 			uint64_t va3 = ((uint64_t)i << 39) | ((uint64_t)j << 30);
-			if (l3_old[j] & PTE_PS) {
+			if (e3 & PTE_PS) {
 				/* 1 GB block: COW it — write-protect both, bump the pool
 				 * refcount, copy the entry. A write fault copies the 1 GB. */
 				if (any && vm_fork_policy(vs, va3, &fc) != FORK_SHARE) continue;
@@ -718,7 +747,7 @@ vm_space_t *vm_copy(vm_space_t *vs)
 				if (entry & PTE_U) {
 					entry &= ~PTE_W;
 					l3_old[j] = entry;
-					huge1g_get(entry & PA_1G_MASK);
+					huge1g_get(e3 & PA_1G_MASK);
 				}
 				l3_new[j] = entry;
 				continue;

@@ -2539,7 +2539,7 @@ static ssize_t procfs_mem_rw(vfs_file_t *f, void *ubuf, size_t len, int write)
 		size_t got;
 		if (write) {
 			if (fop_copy_from(tmp, (char *)ubuf + done, n) != 0) break;
-			got = vm_access_remote(vm, vaddr + done, tmp, n, 1);
+			got = vm_access_remote(vm, vaddr + done, tmp, n, VM_REMOTE_WRITE);
 		} else {
 			got = vm_access_remote(vm, vaddr + done, tmp, n, 0);
 			if (got && fop_copy_to((char *)ubuf + done, tmp, got) != 0) break;
@@ -2586,7 +2586,7 @@ static ssize_t procfs_environ_read(vfs_file_t *f, void *ubuf, size_t len)
 	size_t done = 0;
 	while (done < len) {
 		size_t n = len - done; if (n > sizeof(tmp)) n = sizeof(tmp);
-		size_t got = vm_access_remote(vm, at + done, tmp, n, 0);
+		size_t got = vm_access_remote(vm, at + done, tmp, n, VM_REMOTE_PLAIN);
 		if (got && fop_copy_to((char *)ubuf + done, tmp, got) != 0) {
 			vm_destroy(vm);
 			return done ? (ssize_t)done : -EFAULT;

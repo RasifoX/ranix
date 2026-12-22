@@ -28,6 +28,15 @@
 #define PA_2M_MASK  0x0000FFFFFFE00000UL
 #define PA_1G_MASK  0x0000FFFFC0000000UL
 
+/* A page of a PROT_NONE mapping stays where it is, its entry closed: not
+ * valid, so no access gets through, all bits but the two of its type as they
+ * were. Those two clear tell it from a swap entry. The view of an entry for
+ * whoever asks which page it holds: page_open for a leaf table's entry,
+ * block_open for one a level or two up. */
+static inline int      pte_closed(uint64_t e) { return e && !(e & 3); }
+static inline uint64_t page_open(uint64_t e)  { return pte_closed(e) ? e | 3 : e; }
+static inline uint64_t block_open(uint64_t e) { return pte_closed(e) ? e | PTE_VALID : e; }
+
 /* Execute-never bits for a leaf. User pages are never privileged-executable
  * (PXN: no ret2usr), and unprivileged-executable only when VM_EXEC. Kernel
  * mappings (ioremap/device) are never executable from either level. */
@@ -52,7 +61,8 @@ static uint64_t leaf_attr(uint32_t flags)
 /* Another entry at *pte, for the page or block that translates va in vs. One that
  * maps something else than a valid one before it does (another address, or a table
  * for a block) may only follow once no TLB holds the old one: the architecture
- * calls it break-before-make, and without it two CPUs could use both at once.
+ * calls it break-before-make, and without it two CPUs could use both at once. A
+ * closed entry (PROT_NONE) maps nothing, so it follows at once, as fewer rights do.
  * Kernel addresses are changed in place: this very code may run through them. */
 static void entry_replace(vm_space_t *vs, uint64_t va, uint64_t *pte, uint64_t val)
 {
@@ -60,7 +70,7 @@ static void entry_replace(vm_space_t *vs, uint64_t va, uint64_t *pte, uint64_t v
 	if (!(old & PTE_VALID)) {
 		*(volatile uint64_t *)pte = val;
 		tlb_entry_added();
-	} else if (((old ^ val) & what) && va < ARCH_KERNEL_VA_MIN) {
+	} else if ((val & PTE_VALID) && ((old ^ val) & what) && va < ARCH_KERNEL_VA_MIN) {
 		*(volatile uint64_t *)pte = 0;
 		tlb_drop(vs, va);
 		*(volatile uint64_t *)pte = val;
@@ -179,17 +189,18 @@ void vm_destroy(vm_space_t *vs)
 	uint64_t *l1 = (uint64_t *)PHYS_TO_VIRT(l1_phys);
 
 	for (int i = 0; i < PT_ENTRIES; i++) {
-		if (!(l1[i] & PTE_VALID)) continue;
-		if ((l1[i] & 3) != 3) {
+		uint64_t e1 = block_open(l1[i]);
+		if (!(e1 & PTE_VALID)) continue;
+		if ((e1 & 3) != 3) {
 			/* 1 GB L1 block */
-			if (l1[i] & PTE_USER) {
-				if (huge1g_refcount(l1[i] & PA_1G_MASK) == 1) freed += HUGE_1G_SIZE;
-				huge1g_put(l1[i] & PA_1G_MASK);
+			if (e1 & PTE_USER) {
+				if (huge1g_refcount(e1 & PA_1G_MASK) == 1) freed += HUGE_1G_SIZE;
+				huge1g_put(e1 & PA_1G_MASK);
 			}
 			continue;
 		}
 
-		uint64_t l2_phys = l1[i] & ~0xFFFUL;
+		uint64_t l2_phys = e1 & ~0xFFFUL;
 		uint64_t *l2 = (uint64_t *)PHYS_TO_VIRT(l2_phys);
 		for (int j = 0; j < 512; j++) {
 			if (!(l2[j] & PTE_VALID)) continue;
@@ -208,17 +219,19 @@ void vm_destroy(vm_space_t *vs)
 			uint64_t *l3 = (uint64_t *)PHYS_TO_VIRT(l3_phys);
 			int is_user_l3 = 0;
 			for (int k = 0; k < 512; k++) {
-				if (!(l3[k] & PTE_VALID)) {
-					if (swp_pte_is(l3[k])) {
+				uint64_t e = l3[k];
+				if (!(e & PTE_VALID)) {
+					if (swp_pte_is(e)) {
 						is_user_l3 = 1;
-						freed += PAGE_SIZE * swap_pte_free(l3[k]);
+						freed += PAGE_SIZE * swap_pte_free(e);
 					}
-					continue;
+					if (!pte_closed(e)) continue;
+					e = page_open(e);
 				}
-				if (l3[k] & PTE_USER) {
+				if (e & PTE_USER) {
 					is_user_l3 = 1;
-					if (!(l3[k] & PTE_NOFREE))
-						freed += PAGE_SIZE * anon_page_put(l3[k] & PA_MASK);
+					if (!(e & PTE_NOFREE))
+						freed += PAGE_SIZE * anon_page_put(e & PA_MASK);
 				}
 			}
 			/* Don't free kernel-inherited L3 tables (e.g. framebuffer split).
@@ -247,7 +260,7 @@ int vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 	uint64_t l3i = (vaddr >> 12) & 0x1FF;
 
 	uint64_t l2_phys;
-	if (l1[l1i] & PTE_VALID) {
+	if (block_open(l1[l1i]) & PTE_VALID) {
 		if ((l1[l1i] & 3) != 3) return -1;
 		l2_phys = l1[l1i] & ~0xFFFUL;
 	} else {
@@ -272,6 +285,7 @@ int vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 			uint64_t *l3_virt = (uint64_t *)PHYS_TO_VIRT(l3_phys);
 			for (int j = 0; j < PT_ENTRIES; j++)
 				l3_virt[j] = (base + (uint64_t)j * PAGE_SIZE) | attr;
+			if (blk & PTE_USER) huge2m_account(-1);   /* 512 small pages from here on */
 			smp_wmb();   /* its pages before it */
 			entry_replace(vs, vaddr, &l2[l2i], l3_phys | L12_TABLE);
 		} else {
@@ -287,7 +301,7 @@ int vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 	uint64_t *l3 = (uint64_t *)PHYS_TO_VIRT(l3_phys);
 
 	uint64_t attr = leaf_attr(flags);
-	uint64_t old = l3[l3i];
+	uint64_t old = page_open(l3[l3i]);
 	/* a remap of the same page (mprotect, a fault going writable) keeps its owner
 	 * and, for device memory, its memory type */
 	if ((old & PTE_VALID) && (old & PA_MASK) == (paddr & PA_MASK)) {
@@ -295,7 +309,8 @@ int vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 		attr = (attr & ~mt) | (old & (mt | PTE_NOFREE));
 	}
 
-	entry_replace(vs, vaddr, &l3[l3i], (paddr & ~0xFFFUL) | L3_PAGE | attr);
+	uint64_t entry = (paddr & ~0xFFFUL) | L3_PAGE | attr;
+	entry_replace(vs, vaddr, &l3[l3i], vm_no_access(flags) ? entry & ~3UL : entry);
 	/* a page mapped over a swapped-out one replaces it: the slot goes */
 	if (swp_pte_is(old)) swap_entry_unmapped(vs, old);
 	return 0;
@@ -311,7 +326,7 @@ int vm_map_huge(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 	uint64_t l2i = (vaddr >> 21) & 0x1FF;
 
 	uint64_t l2_phys;
-	if (l1[l1i] & PTE_VALID) {
+	if (block_open(l1[l1i]) & PTE_VALID) {
 		if ((l1[l1i] & 3) != 3) return -1;
 		l2_phys = l1[l1i] & ~0xFFFUL;
 	} else {
@@ -346,7 +361,7 @@ int vm_map_huge_1g(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flag
 
 	if ((l1[l1i] & PTE_VALID) && (l1[l1i] & 3) == 3) return -1;  /* a table is there */
 
-	entry_replace(vs, vaddr, &l1[l1i], (paddr & ~0x3FFFFFFFUL) | PTE_VALID | leaf_attr(flags));
+	entry_replace(vs, vaddr, &l1[l1i], (paddr & ~0x3FFFFFFFUL) | (vm_no_access(flags) ? 0 : PTE_VALID) | leaf_attr(flags));
 	return 0;
 }
 
@@ -364,9 +379,10 @@ void vm_unmap(vm_space_t *vs, uint64_t vaddr)
 	uint64_t l1p = l1_for(vs, vaddr, 0);
 	if (!l1p) { spin_unlock_irq(&vs->fault_lock, lf); return; }
 	uint64_t *l1 = (uint64_t *)PHYS_TO_VIRT(l1p);
-	if ((l1[l1i] & PTE_VALID) && (l1[l1i] & 3) != 3) {
+	uint64_t e1 = block_open(l1[l1i]);
+	if ((e1 & PTE_VALID) && (e1 & 3) != 3) {
 		/* 1 GB L1 block */
-		if (l1[l1i] & PTE_USER) huge1g = l1[l1i] & PA_1G_MASK;
+		if (e1 & PTE_USER) huge1g = e1 & PA_1G_MASK;
 		*(volatile uint64_t *)&l1[l1i] = 0;
 		tlb_drop(vs, vaddr);
 		spin_unlock_irq(&vs->fault_lock, lf);
@@ -386,7 +402,7 @@ void vm_unmap(vm_space_t *vs, uint64_t vaddr)
 				tlb_drop(vs, vaddr);
 			} else {
 				uint64_t *l3 = (uint64_t *)PHYS_TO_VIRT(l2[l2i] & ~0xFFFUL);
-				pte = l3[l3i];
+				pte = page_open(l3[l3i]);
 				*(volatile uint64_t *)&l3[l3i] = 0;
 				if (pte & PTE_VALID) tlb_drop(vs, vaddr);
 			}
@@ -421,16 +437,25 @@ uint64_t arch_vm_get_paddr(uint64_t *l0_phys, uint64_t vaddr)
 	uint64_t l2i = (vaddr >> 21) & 0x1FF;
 	uint64_t l3i = (vaddr >> 12) & 0x1FF;
 
-	if (!(l1[l1i] & PTE_VALID)) return 0;
-	if ((l1[l1i] & 3) != 3) return (l1[l1i] & PA_1G_MASK) | (vaddr & 0x3FFFFFFFUL);
+	uint64_t e1 = block_open(l1[l1i]);
+	if (!(e1 & PTE_VALID)) return 0;
+	if ((e1 & 3) != 3) return (e1 & PA_1G_MASK) | (vaddr & 0x3FFFFFFFUL);
 
-	uint64_t *l2 = (uint64_t *)PHYS_TO_VIRT(l1[l1i] & ~0xFFFUL);
+	uint64_t *l2 = (uint64_t *)PHYS_TO_VIRT(e1 & ~0xFFFUL);
 	if (!(l2[l2i] & PTE_VALID)) return 0;
 	if ((l2[l2i] & 3) != 3) return (l2[l2i] & PA_2M_MASK) | (vaddr & 0x1FFFFFUL);
 
 	uint64_t *l3 = (uint64_t *)PHYS_TO_VIRT(l2[l2i] & ~0xFFFUL);
-	if (!(l3[l3i] & PTE_VALID)) return 0;
-	return (l3[l3i] & PA_MASK);
+	uint64_t e3 = page_open(l3[l3i]);
+	return (e3 & PTE_VALID) ? e3 & PA_MASK : 0;
+}
+
+int arch_vm_closed(vm_space_t *vs, uint64_t va)
+{
+	uint64_t *pte = arch_pte_find(vs, va);
+	if (pte) return pte_closed(*pte);
+	return va < (1UL << 39) &&   /* a 1 GB page */
+	       pte_closed(((uint64_t *)PHYS_TO_VIRT(user_l1(vs)))[(va >> 30) & 0x1FF]);
 }
 
 /* User VA is the 512 GB under L0[0]: L1, L2, then the L3 leaf tables. */
@@ -439,7 +464,7 @@ uint64_t vm_next_huge(vm_space_t *vs, uint64_t va, uint64_t end)
 	uint64_t *l1 = (uint64_t *)PHYS_TO_VIRT(user_l1(vs));
 	uint64_t lim = end > (1UL << 39) ? 1UL << 39 : end;   /* as arch_pte_next */
 	for (uint64_t v = va; v < lim; ) {
-		uint64_t e1 = l1[(v >> 30) & 0x1FF];
+		uint64_t e1 = block_open(l1[(v >> 30) & 0x1FF]);
 		if (!(e1 & PTE_VALID)) { v = (v | ((1UL << 30) - 1)) + 1; continue; }
 		if ((e1 & 3) != 3) return v;
 		uint64_t e2 = ((uint64_t *)PHYS_TO_VIRT(e1 & ~0xFFFUL))[(v >> 21) & 0x1FF];
@@ -491,6 +516,7 @@ int arch_pte_young(uint64_t *pte)
 
 uint64_t arch_pte_page(uint64_t e)
 {
+	e = page_open(e);
 	if ((e & 3) == 3 && (e & PTE_USER) && !(e & PTE_NOFREE)) return e & PA_MASK;
 	return 0;
 }
@@ -525,17 +551,18 @@ static int copy_l2_table(vm_space_t *vs, vm_space_t *new_vs, uint64_t *l2_old, u
 		l2_new[j] = l3_new_phys | L12_TABLE;
 		for (int k = 0; k < 512; k++) {
 			if (any && l3_old[k] && vm_fork_policy(vs, va2 | ((uint64_t)k << 12), fc) != FORK_SHARE) continue;
-			if (!(l3_old[k] & PTE_VALID)) {
-				if (swp_pte_is(l3_old[k])) {   /* out on swap: both point at the slot */
-					swap_pte_dup(l3_old[k]);
-					l3_new[k] = l3_old[k];
+			uint64_t entry = l3_old[k], e = entry;
+			if (!(entry & PTE_VALID)) {
+				if (swp_pte_is(entry)) {   /* out on swap: both point at the slot */
+					swap_pte_dup(entry);
+					l3_new[k] = entry;
 					new_vs->fork_shared++;
 				}
-				continue;
+				if (!pte_closed(entry)) continue;
+				e = page_open(entry);   /* shared as any page, closed in both */
 			}
-			uint64_t entry = l3_old[k];
-			if ((entry & PTE_USER) && !(entry & PTE_NOFREE)) {
-				uint64_t pa = entry & PA_MASK;
+			if ((e & PTE_USER) && !(e & PTE_NOFREE)) {
+				uint64_t pa = e & PA_MASK;
 				if (vm_fork_must_copy(vs, pa)) {
 					uint64_t n = vm_fork_copy_page(pa);
 					if (!n) return -1;
@@ -613,9 +640,10 @@ vm_space_t *vm_copy(vm_space_t *vs)
 	/* Walk the whole 512 GB user L1: low user mappings live in the first two
 	 * 1 GB slots, 1 GB hugepages in their own high window. Empty slots skip. */
 	for (int i = 0; i < PT_ENTRIES; i++) {
-		if (!(l1_old[i] & PTE_VALID)) continue;
+		uint64_t e1 = block_open(l1_old[i]);
+		if (!(e1 & PTE_VALID)) continue;
 		uint64_t va1 = (uint64_t)i << 30;
-		if ((l1_old[i] & 3) != 3) {
+		if ((e1 & 3) != 3) {
 			/* 1 GB L1 block: COW it — write-protect both + bump pool refcount;
 			 * a write fault copies the whole 1 GB. */
 			if (any && vm_fork_policy(vs, va1, &fc) != FORK_SHARE) continue;

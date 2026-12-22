@@ -30,7 +30,7 @@ int user_pages_mapped(const void *addr, size_t n)
 	uint64_t pg  = (uint64_t)addr & PAGE_MASK;
 	uint64_t end = ((uint64_t)addr + n - 1) & PAGE_MASK;
 	for (; pg <= end; pg += PAGE_SIZE) {
-		if (!arch_vm_get_paddr(p->vm->root, pg))
+		if (!arch_vm_get_paddr(p->vm->root, pg) || arch_vm_closed(p->vm, pg))
 			return 0;
 	}
 	return 1;

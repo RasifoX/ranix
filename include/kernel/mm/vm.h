@@ -118,6 +118,9 @@ vm_space_t *vm_space_next(vm_space_t *prev);  /* the one after prev (NULL: the f
 vm_space_t *vm_space_turn(int hand);          /* the one a hand is at, with a reference; the hand moves on */
 void        vm_space_put(vm_space_t *vs);     /* a walk gives its reference back */
 int         vm_space_count(void);
+/* A user page mapped with no access at all (PROT_NONE) stays with its entry
+ * closed: out of reach, its contents and its owner as they were. */
+static inline int vm_no_access(uint32_t flags) { return (flags & VM_USER) && !(flags & (VM_READ | VM_WRITE | VM_EXEC)); }
 int         vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags);
 int         vm_map_huge(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags);
 int         vm_map_huge_1g(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags);
@@ -139,7 +142,10 @@ void       *ioremap(uint64_t phys_addr, size_t size, uint32_t flags);
 int         vm_handle_fault(uint64_t vaddr, int is_write);   /* as from interrupts off: never sleeps */
 int         vm_handle_fault_irq(uint64_t vaddr, int is_write, int irqs_on);
 void        vm_fault_quiet(int on);   /* no error log for an expected kernel fault */
-size_t      vm_access_remote(vm_space_t *vs, uint64_t va, void *kbuf, size_t n, int write);
+int         vm_protect_page(vm_space_t *vs, uint64_t va);   /* the page there takes its region's rights */
+#define VM_REMOTE_WRITE 1
+#define VM_REMOTE_PLAIN 2   /* only what the program could do itself; without it, as a debugger */
+size_t      vm_access_remote(vm_space_t *vs, uint64_t va, void *kbuf, size_t n, int how);
 /* A page of the caller's space held for a device that reaches it by physical
  * address (KVM guest memory): physical address or 0. Unpin with the same space. */
 uint64_t    vm_pin_user_page(uint64_t va, int write);
@@ -177,7 +183,8 @@ void arch_tlb_flush_range(vm_space_t *vs, uint64_t start, uint64_t end);
  * and must be shot down (vm.c) */
 int  vm_tlb_elsewhere(vm_space_t *vs);
 
-uint64_t arch_vm_get_paddr(uint64_t *root, uint64_t vaddr);
+uint64_t arch_vm_get_paddr(uint64_t *root, uint64_t vaddr);   /* a closed page's too */
+int      arch_vm_closed(vm_space_t *vs, uint64_t va);         /* its page is there, out of reach (PROT_NONE) */
 
 /* Leaf (4 KB) page-table entries, for swap (kernel/mm/swap.c). Callers hold
  * vs->fault_lock. arch_pte_next: the entry for the first page at or above *va

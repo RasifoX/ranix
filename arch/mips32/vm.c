@@ -53,6 +53,12 @@
 #define LO_PFN(pa)  ((((uint64_t)(pa) >> 12) << 6) << 32)
 #define PTE_PA(e)   (((((e) >> 32) >> 6) & 0xFFFFFu) << 12)
 
+/* A page of a PROT_NONE mapping stays where it is, its entry closed: present
+ * clear, so the refill handler loads nothing, and the swap mark (bit 1) clear
+ * too. pte_open is the view of an entry for whoever asks which page it holds. */
+static inline int      pte_closed(uint64_t e) { return e && !(e & (SW_PRESENT | SWP_PTE_MARK)); }
+static inline uint64_t pte_open(uint64_t e)   { return pte_closed(e) ? e | SW_PRESENT : e; }
+
 uintptr_t mips_pgd_current;                   /* kseg0 address of the live directory */
 static uint64_t empty_pt[PT_ENTRIES] __attribute__((aligned(4096)));
 static uint32_t kernel_pgd[PGD_ENTRIES] __attribute__((aligned(8192)));
@@ -188,7 +194,8 @@ void vm_destroy(vm_space_t *vs)
 			uint64_t e = t[k];
 			if (!(e & SW_PRESENT)) {
 				if (swp_pte_is(e)) freed += PAGE_SIZE * swap_pte_free(e);
-				continue;
+				if (!pte_closed(e)) continue;
+				e = pte_open(e);
 			}
 			if ((e & SW_USER) && !(e & SW_NOFREE))
 				freed += PAGE_SIZE * anon_page_put(PTE_PA(e));
@@ -208,12 +215,12 @@ int vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 {
 	uint64_t *pte = pte_of(vs, (uint32_t)vaddr, 1);
 	if (!pte) return -1;
-	uint64_t old = *pte;
+	uint64_t old = pte_open(*pte);
 	uint64_t e = make_pte(paddr & ~0xFFFULL, flags);
 	/* a remap of the same page keeps its owner and its cache attribute */
 	if ((old & SW_PRESENT) && PTE_PA(old) == (paddr & ~0xFFFULL))
 		e = (e & ~(LO_C(7) | SW_NOFREE)) | (old & (LO_C(7) | SW_NOFREE));
-	*pte = e;
+	*pte = vm_no_access(flags) ? e & ~SW_PRESENT : e;
 	if (swp_pte_is(old)) swap_entry_unmapped(vs, old);
 	tlb_flush_page((uint32_t)vaddr);
 	if (flags & VM_USER) {   /* the kernel's view of the page reaches memory, the old user lines go */
@@ -245,7 +252,7 @@ void vm_unmap(vm_space_t *vs, uint64_t vaddr)
 	uint64_t *pte = pte_of(vs, (uint32_t)vaddr, 0);
 	uint64_t e = 0;
 	if (pte) {
-		e = *pte;
+		e = pte_open(*pte);
 		if (e & SW_PRESENT) mips_cache_user_page((uint32_t)vaddr, PTE_PA(e), 1);   /* user-colour lines out before the page is freed */
 		*pte = 0;
 		tlb_flush_page((uint32_t)vaddr);
@@ -265,8 +272,14 @@ uint64_t arch_vm_get_paddr(uint64_t *root_phys, uint64_t vaddr)
 	if (va >= 0x80000000u && va < 0xC0000000u) return va & 0x1FFFFFFFu;   /* kseg0/1 */
 	uint32_t d = pgd[va >> 21];
 	if (pt_empty(d)) return 0;
-	uint64_t e = ((uint64_t *)(uintptr_t)d)[(va >> 12) & (PT_ENTRIES - 1)];
+	uint64_t e = pte_open(((uint64_t *)(uintptr_t)d)[(va >> 12) & (PT_ENTRIES - 1)]);
 	return (e & SW_PRESENT) ? PTE_PA(e) : 0;
+}
+
+int arch_vm_closed(vm_space_t *vs, uint64_t va)
+{
+	uint64_t *pte = arch_pte_find(vs, va);
+	return pte && pte_closed(*pte);
 }
 
 uint64_t *arch_pte_next(vm_space_t *vs, uint64_t *va, uint64_t end)
@@ -302,6 +315,7 @@ int arch_pte_young(uint64_t *pte) { (void)pte; return 0; }
 
 uint64_t arch_pte_page(uint64_t e)
 {
+	e = pte_open(e);
 	if ((e & SW_PRESENT) && (e & SW_USER) && !(e & SW_NOFREE)) return PTE_PA(e);
 	return 0;
 }
@@ -355,7 +369,7 @@ vm_space_t *vm_copy(vm_space_t *vs)
 			if (any && vm_fork_policy(vs, va, &fc) != FORK_SHARE) continue;
 			if (!(e & SW_PRESENT)) {
 				if (swp_pte_is(e)) { swap_pte_dup(e); nt[k] = e; nv->fork_shared++; }
-				continue;
+				if (!pte_closed(e)) continue;   /* else shared as any page, closed in both */
 			}
 			if ((e & SW_USER) && !(e & SW_NOFREE)) {
 				uint64_t pa = PTE_PA(e);

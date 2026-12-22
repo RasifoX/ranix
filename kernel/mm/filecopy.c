@@ -229,7 +229,7 @@ void filecopy_isize_extended(vfs_inode_t *in, uint64_t was)
 		uint64_t pa = arch_vm_get_paddr(e->vs->root, va);
 		vma_t *v = vma_find_locked(e->vs, va);
 		int done = pa && v && (v->flags & VMA_MKWRITE);
-		if (done) vm_map(e->vs, va, pa, VM_USER | VM_READ | ((v->flags & VMA_EXEC) ? VM_EXEC : 0));
+		if (done) vm_protect_page(e->vs, va);   /* its region's rights, less the write (VMA_MKWRITE) */
 		spin_unlock_irq(&e->vs->fault_lock, lf);
 		if (done) arch_tlb_flush_range(e->vs, va, va + PAGE_SIZE);   /* other CPUs drop the writable entry */
 	}

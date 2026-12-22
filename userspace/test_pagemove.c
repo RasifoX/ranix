@@ -8,7 +8,9 @@
  *             threads store counters all over them, and none may ever go back
  *   fork      a write to a page shared with a child copies it; a store made to the
  *             copy by one thread is seen by another that saw a later store
- * Needs 3 CPUs for the second. Prints OK, or FAIL with what was lost. */
+ *   protect   the same, while one more thread gives the page the rights it has
+ *             (mprotect), which must not open the copy early
+ * Needs 3 CPUs for the second, 4 for the third. Prints OK, or FAIL with what was lost. */
 #define _GNU_SOURCE
 #include <pthread.h>
 #include <signal.h>
@@ -110,12 +112,23 @@ static void *storer(void *a)            /* stores to the copy, then says so */
 	return NULL;
 }
 
-static int forked(double secs)
+static void *protector(void *a)         /* its mprotect meets the copy being made */
+{
+	(void)a;
+	for (long i = 0; i < PAGES; i++) {
+		while (turn < i + 1) ;
+		for (volatile int k = 0; k < (i & 31) * 8; k++) ;
+		mprotect(shared + i * PG, PG, PROT_READ | PROT_WRITE);
+	}
+	return NULL;
+}
+
+static int forked(double secs, int protect)
 {
 	int rounds = 0;
 	double end = now() + secs;
 	while (now() < end && !stale) {
-		pthread_t t[2];
+		pthread_t t[3];
 		int hold[2];
 		char c;
 		shared = area(BIG);
@@ -126,6 +139,7 @@ static int forked(double secs)
 		turn = went = 0; stop = 0;
 		pthread_create(&t[0], NULL, toucher, NULL);
 		pthread_create(&t[1], NULL, storer, NULL);
+		if (protect) pthread_create(&t[2], NULL, protector, NULL);
 		for (long i = 0; i < PAGES; i++) {
 			volatile long *w = (volatile long *)(shared + i * PG);
 			ready = w[1];   /* the old page, in this CPU's TLB */
@@ -133,20 +147,22 @@ static int forked(double secs)
 			while (__atomic_load_n(&went, __ATOMIC_SEQ_CST) != i + 1) ;
 			if (w[1] != 1) stale++;
 		}
-		pthread_join(t[0], NULL); pthread_join(t[1], NULL);
+		for (int i = 0; i < 2 + protect; i++) pthread_join(t[i], NULL);
 		close(hold[0]); close(hold[1]);
 		waitpid(kid, NULL, 0);
 		munmap(shared, BIG);
 		rounds++;
 	}
-	printf("fork: %d rounds of %d pages, %ld stores not seen\n", rounds, PAGES, stale);
+	printf("%s: %d rounds of %d pages, %ld stores not seen\n", protect ? "protect" : "fork", rounds, PAGES, stale);
 	return stale != 0;
 }
 
 int main(void)
 {
 	int bad = collapse(5);
-	if (sysconf(_SC_NPROCESSORS_ONLN) >= 3) bad |= forked(5);
+	long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+	if (cpus >= 3) bad |= forked(5, 0);
+	if (cpus >= 4) bad |= forked(5, 1);
 	puts(bad ? "FAIL" : "OK");
 	return bad;
 }

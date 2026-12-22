@@ -661,7 +661,7 @@ static long ptrace_mem_req(process_t *p, process_t *tracee, long request, uint64
 		vm_space_t *vm = proc_get_vm((pid_t)tracee->pid);   /* pinned */
 		if (!vm) return -ESRCH;
 		unsigned long val = (unsigned long)data;
-		size_t put = vm_access_remote(vm, addr, &val, sizeof(val), 1);
+		size_t put = vm_access_remote(vm, addr, &val, sizeof(val), VM_REMOTE_WRITE);
 		vm_destroy(vm);
 		return put == sizeof(val) ? 0 : -EIO;
 	}

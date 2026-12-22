@@ -167,7 +167,7 @@ static long sys_mincore(uint64_t addr, size_t len, uint8_t *uvec)
 	vm_space_t *vm = task_current()->vm;
 	for (size_t i = 0; i < pages; i++) {
 		uint64_t va = addr + i * PAGE_SIZE;
-		uint8_t in = user_pages_mapped((void *)va, 1) ? 1 : 0;
+		uint8_t in = arch_vm_get_paddr(vm->root, va) ? 1 : 0;   /* a PROT_NONE page too */
 		if (!in) {
 			int known = 0;
 			vfs_file_t *file = NULL;

@@ -22,7 +22,9 @@
  *   futex    FUTEX_WAIT on a word reclaim keeps sending out
  *   busy     an active swap file or device refuses write/truncate/fallocate (ETXTBSY)
  *   lockall  mlockall keeps heap and stack in RAM
- *   protnone PROT_NONE pages out keep their contents; swapoff says EBUSY
+ *   protnone PROT_NONE pages out: swapoff brings them in, still out of reach,
+ *            and they hold what they held once opened again; ones in memory go out,
+ *            and /proc/self/mem reads them there
  *   memcg    a cgroup with memory.max 8 MB writes 32 MB: it swaps instead of dying,
  *            memory.current stays near the limit, memory.swap.current holds the rest
  *   drain    (Ranix) with RAM to spare, pages left out come back by themselves
@@ -107,11 +109,17 @@ static int mkswap_fd(int fd, uint64_t bytes)
 	return pwrite(fd, h, PG, 0) == (ssize_t)PG ? 0 : -1;
 }
 
+/* no size again: Linux has a file for it, Ranix also takes a size of 0 */
+static int zram_reset(void)
+{
+	return put_file("/sys/block/zram0/reset", "1") == 0 ? 0 : put_file("/sys/block/zram0/disksize", "0");
+}
+
 static int zram_up(long mb)
 {
 	char b[32];
 	sys_swapoff(ZRAM);
-	put_file("/sys/block/zram0/disksize", "0");
+	zram_reset();
 	snprintf(b, sizeof b, "%ldM", mb);
 	if (put_file("/sys/block/zram0/disksize", b) != 0) { CHECK(0, "disksize %s", b); return -1; }
 	int fd = open(ZRAM, O_RDWR);
@@ -124,7 +132,7 @@ static int zram_up(long mb)
 static void zram_down(void)
 {
 	CHECK(sys_swapoff(ZRAM) == 0, "swapoff " ZRAM);
-	CHECK(put_file("/sys/block/zram0/disksize", "0") == 0, "disksize 0");
+	CHECK(zram_reset() == 0, "zram reset");
 }
 
 /* ── the pattern: even pages compress (a few words), odd pages do not ── */
@@ -445,7 +453,7 @@ static void t_off(void)
 	CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "child's pages wrong after swapoff");
 	CHECK(swap_total_kb() == 0, "SwapTotal %ld after swapoff", swap_total_kb());
 	munmap(p, pages * PG);
-	CHECK(put_file("/sys/block/zram0/disksize", "0") == 0, "disksize 0");
+	CHECK(zram_reset() == 0, "zram reset");
 }
 
 static void t_perm(void)
@@ -743,10 +751,26 @@ static void t_protnone(void)
 	fill(p, pages, 111);
 	madvise(p, pages * PG, MADV_PAGEOUT);
 	CHECK(mprotect(p, pages * PG, PROT_NONE) == 0, "mprotect NONE");
-	errno = 0;
-	CHECK(sys_swapoff(ZRAM) == -1 && errno == EBUSY, "swapoff with PROT_NONE pages out not EBUSY");
+	CHECK(vm_swap_kb() > 0, "no page is out");
+	CHECK(sys_swapoff(ZRAM) == 0, "swapoff with PROT_NONE pages out: %s", strerror(errno));
+	CHECK(vm_swap_kb() == 0, "VmSwap %ld kB after swapoff", vm_swap_kb());
+	int pfd[2] = {-1, -1};
+	CHECK(pipe(pfd) == 0 && write(pfd[1], p, 1) == -1 && errno == EFAULT, "a PROT_NONE page can be read after swapoff");
+	close(pfd[0]); close(pfd[1]);
 	CHECK(mprotect(p, pages * PG, PROT_READ | PROT_WRITE) == 0, "mprotect RW");
 	CHECK(bad_pages(p, pages, 111) == 0, "PROT_NONE pages lost across swapoff");
+	CHECK(zram_reset() == 0, "zram reset");
+
+	if (zram_up(32)) return;
+	mprotect(p, pages * PG, PROT_NONE);
+	madvise(p, pages * PG, MADV_PAGEOUT);
+	CHECK(vm_swap_kb() > 0, "PROT_NONE pages do not go out");
+	uint64_t v = 0;
+	int fd = open("/proc/self/mem", O_RDONLY);
+	CHECK(pread(fd, &v, sizeof v, (off_t)(uintptr_t)(p + 3 * PG)) == sizeof v && v == word(3, 0, 111), "/proc/self/mem of a page out reads %lx", (unsigned long)v);
+	close(fd);
+	CHECK(mprotect(p, pages * PG, PROT_READ | PROT_WRITE) == 0, "mprotect RW");
+	CHECK(bad_pages(p, pages, 111) == 0, "PROT_NONE pages lost when they went out");
 	munmap(p, pages * PG);
 	zram_down();
 }
