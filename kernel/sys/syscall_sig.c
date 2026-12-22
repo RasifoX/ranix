@@ -13,28 +13,40 @@
  * sigaction_t are already in scope.
  * ───────────────────────────────────────────────────────────────────────── */
 
+/* The action for sig: *old is what it was, then it is *new; either may be NULL.
+ * SIGKILL's and SIGSTOP's can be asked for, not changed, and no handler blocks
+ * the two. */
+static long do_sigaction(int sig, sigaction_t *new, sigaction_t *old)
+{
+	if (sig <= 0 || sig > NSIG || (new && (sig == SIGKILL || sig == SIGSTOP))) return -EINVAL;
+	sigaction_t *k = &task_current()->sighand->actions[sig - 1];
+	if (old) *old = *k;
+	if (new) {
+		new->sa_mask &= ~(SIG_BIT(SIGKILL) | SIG_BIT(SIGSTOP));
+		*k = *new;
+	}
+	return 0;
+}
+
 static long sys_rt_sigaction(int sig, const sigaction_t *act, sigaction_t *oldact, size_t sigsetsize)
 {
 	/* exactly the kernel's sigset_t, as Linux: any other size was taken, a
 	 * size of -1 too (LTP rt_sigaction03: 150 failures) */
-	if (sig <= 0 || sig > NSIG || !sigset_size_ok(sigsetsize)) return -EINVAL;
-	if (sig == SIGKILL || sig == SIGSTOP) return -EINVAL;   /* uncatchable */
+	if (!sigset_size_ok(sigsetsize)) return -EINVAL;
 
 	/* struct sigaction as the ABI lays it out (asm/signal.h), into and out of
-	 * the kernel's own form; the first 64 signals of a larger sa_mask */
-	process_t *p = task_current();
+	 * the kernel's own form; the first 64 signals of a larger sa_mask. The new
+	 * one is read first: both may be the same buffer. */
 	uint8_t ubuf[ARCH_SIGACTION_USIZE];
-	if (oldact) {
-		arch_sigaction_out(ubuf, &p->sighand->actions[sig - 1]);
-		if (copy_to_user(oldact, ubuf, sizeof ubuf) != 0)
-			return -EFAULT;
-	}
+	sigaction_t new = { 0 }, old;
 	if (act) {
-		if (copy_from_user(ubuf, act, sizeof ubuf) != 0)
-			return -EFAULT;
-		arch_sigaction_in(&p->sighand->actions[sig - 1], ubuf);
+		if (copy_from_user(ubuf, act, sizeof ubuf) != 0) return -EFAULT;
+		arch_sigaction_in(&new, ubuf);
 	}
-	return 0;
+	long r = do_sigaction(sig, act ? &new : NULL, oldact ? &old : NULL);
+	if (r || !oldact) return r;
+	arch_sigaction_out(ubuf, &old);
+	return copy_to_user(oldact, ubuf, sizeof ubuf) ? -EFAULT : 0;
 }
 
 static long sys_rt_sigprocmask(int how, const uint64_t *set, uint64_t *oldset, size_t sigsetsize)
