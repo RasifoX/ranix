@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 #include <drivers/serial/uart.h>
+#include <drivers/serial/pl011.h>
 #include <drivers/irqchip/irqchip.h>
 #include <drivers/irqchip/arm_timer.h>
 #include <drivers/mailbox/mbox.h>
@@ -85,7 +86,7 @@ void board_irq_init(void)
 
 void board_drivers_register(void)
 {
-	/* already initialized early */
+	pl011_register();          /* running since board_early_init; read from the tick */
 	pi4_sd_init();
 	bcmgenet_init();
 }

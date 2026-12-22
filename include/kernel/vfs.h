@@ -490,6 +490,7 @@ typedef struct vfs_file {
     const void  *owner_asess;           /* and their asess, compared only */
     int          deny_write; /* counted in its inode's exec_files (vfs_deny_write) */
     struct vfs_mount *mnt;   /* the mount entry it was opened through, counted in its files */
+    uint32_t     hup_gen;    /* a serial terminal: its hangup count when this was opened, 0 not counted */
     uint32_t     epoll_refs; /* epoll watches on it: its last fput takes them out (epoll_file_release) */
 } vfs_file_t;
 

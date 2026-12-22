@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 #include <kernel/kexec.h>
+#include <kernel/tty/serial_core.h>
 #include <kernel/pathbuf.h>
 #include <kernel/pid_namespace.h>
 #include <kernel/capabilities.h>
@@ -177,14 +178,16 @@ static __attribute__((unused)) long sys_sysfs(int option, uint64_t a1, uint64_t 
 }
 
 /* vhangup(2): needs CAP_SYS_TTY_CONFIG. Detaches the caller's controlling tty
- * from every process holding it (tty_hangup). The SIGHUP/SIGCONT to the
- * foreground group is not sent: that pgrp lives in the tty driver, not
- * reachable from here, so only the detach half of a hangup is done. */
+ * from every process holding it (tty_hangup). A serial port is hung up whole:
+ * its foreground group is told and files open on it are dead (a getty does this
+ * to be alone on the line). For the others the SIGHUP/SIGCONT is not sent: that
+ * pgrp lives in the tty driver, not reachable from here, so only the detach half
+ * of a hangup is done. */
 static __attribute__((unused)) long sys_vhangup(void)
 {
 	process_t *p = task_current();
 	if (!capable_task(p, CAP_SYS_TTY_CONFIG)) return -EPERM;
-	if (p->ctty) tty_hangup(p->ctty, 0);
+	if (p->ctty && !serial_vhangup(p->ctty)) tty_hangup(p->ctty, 0);
 	return 0;
 }
 

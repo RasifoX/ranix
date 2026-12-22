@@ -5,6 +5,7 @@
 #include <kernel/termios_abi.h>
 #include <kernel/tty/tty_core.h>
 #include <kernel/tty/fb_tty.h>
+#include <kernel/tty/serial_core.h>
 #include <kernel/tty/splash.h>
 #include <kernel/kprintf.h>
 #include <drivers/serial/uart.h>
@@ -122,8 +123,9 @@ static tty_t *file_tty(vfs_file_t *f)
 
 /* may_sleep: from a program's write (not an interrupt's echo). A VT behind
  * only keeps the text on its own screen; the serial line mirrors the one in
- * front, as it did the single console. */
-static void tty_out(tty_t *t, const char *s, int len, int may_sleep)
+ * front, as it did the single console, until a program opens that port for
+ * itself. cons: written to /dev/console. */
+static void tty_out(tty_t *t, const char *s, int len, int may_sleep, int cons)
 {
     if (t->vt != fb_tty_active()) {
         fb_tty_write_vt(t->vt, s, (size_t)len);
@@ -133,12 +135,12 @@ static void tty_out(tty_t *t, const char *s, int len, int may_sleep)
     /* on the screen now: a keystroke's echo waited in the dirty region until
      * the next write (the serial input path flushed, the keyboard's did not) */
     fb_tty_flush();
-    uart_tty_write(s, (size_t)len, may_sleep);
+    if (serial_console_mirror(cons)) uart_tty_write(s, (size_t)len, may_sleep);
 }
 
 static void tty_echo_str(tty_t *t, const char *s, int len)
 {
-    tty_out(t, s, len, 0);
+    tty_out(t, s, len, 0, 0);
 }
 
 static void tty_echo_char(tty_t *t, char c)
@@ -361,9 +363,11 @@ static void tty_poll_uart(void)
     uint64_t rf;
     if (!tty_rx_begin(&rf)) return;
     while (uart_has_data()) {
-        tty_input_char(uart_getc());
+        char c = uart_getc();
+        if (!serial_console_input(c)) tty_input_char(c);
         got = 1;
     }
+    serial_console_input_done();
     tty_rx_end(rf);
     if (got) fb_tty_flush();
 }
@@ -537,7 +541,7 @@ static ssize_t tty_write_local(vfs_file_t *f, const void *buf, size_t len)
             for (size_t i = 0; i < 3; i++) carry[i] = p[emit + i];
             carry_n = 3;
         }
-        tty_out(t, p, (int)emit, 1);
+        tty_out(t, p, (int)emit, 1, file_is_console(f));
         off += want;
     }
     fb_tty_flush();

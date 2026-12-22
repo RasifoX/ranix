@@ -47,6 +47,7 @@
 #include <kernel/vdso.h>
 #include <kernel/watchdog.h>
 #include <kernel/sysvipc.h>
+#include <kernel/tty/serial_core.h>
 #include <kernel/psi.h>
 #include <kernel/rlimit.h>
 #include <kernel/fs/textsnap.h>
@@ -1197,6 +1198,8 @@ static int kint_sysctl_set(int i, int v);
 #define PROC_F_P_PAGEMAP          65
 #define PROC_F_SYSVIPC_SHM        58   /* 58..60: /proc/sysvipc/{shm,sem,msg} */
 #define PROC_F_SYSVIPC_MSG        60
+#define PROC_F_TTY_DRIVERS        180
+#define PROC_F_TTY_LDISCS         181
 static const char *const ipc_limit_names[] = { "shmmax", "shmmni", "shmall", "msgmax", "msgmnb", "msgmni" };
 
 /* kernel.kptr_restrict: 0 = show kernel pointers, 1 = hide from non-root, 2 =
@@ -1537,6 +1540,8 @@ static int fill_sysctl(char *tmp, size_t sz, int type)
 	case PROC_F_SYS_RANIX_SPLASH: n = splash_ctl_read(tmp, sz); break;
 	case PROC_F_SYS_RANIX_NETCON: n = netconsole_show(tmp, (int)sz); break;
 	case PROC_F_SYS_RANIX_DEADLINE: { pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)(wdog_deadline_left ? wdog_deadline_left() : 0)); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
+	case PROC_F_TTY_DRIVERS: n = serial_drivers(tmp, (int)sz); break;
+	case PROC_F_TTY_LDISCS: { pb_t b = {tmp,sz}; pb_str(&b,"n_tty       0\n"); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_IPC_FIRST ... PROC_F_SYSVIPC_MSG:
 		n = fill_sysvipc_file(type, tmp, sz); break;
 	case PROC_F_SYS_SHM_NEXT_ID: case PROC_F_SYS_MSG_NEXT_ID: {
@@ -5417,6 +5422,40 @@ static vfs_inode_t *procfs_sysvipcdir_inode(void)
 	return &d;
 }
 
+/* /proc/tty: which terminal is which device. ps reads drivers to name them */
+static const char *const procfs_tty_names[] = { "drivers", "ldiscs" };
+static vfs_inode_t *procfs_ttydir_lookup(vfs_inode_t *dir, const char *name)
+{
+	(void)dir;
+	for (int i = 0; i < 2; i++)
+		if (strcmp(procfs_tty_names[i], name) == 0)
+			return procfs_inode_file(-1, PROC_F_TTY_DRIVERS + i);
+	return NULL;
+}
+static int procfs_ttydir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	(void)dir;
+	if (idx >= 2) return -1;
+	out->ino = proc_file_ino(-1, PROC_F_TTY_DRIVERS + (int)idx); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
+	memcpy(out->name, procfs_tty_names[idx], strlen(procfs_tty_names[idx]) + 1);
+	return 0;
+}
+static vfs_iops_t procfs_ttydir_iops = {
+	.lookup  = procfs_ttydir_lookup,
+	.readdir = procfs_ttydir_readdir,
+	.stat    = procfs_syssubdir_stat,
+};
+static vfs_inode_t *procfs_ttydir_inode(void)
+{
+	static vfs_inode_t d; static int init = 0;
+	if (!init) {
+		memset(&d, 0, sizeof(d)); d.ino = 0xa700; d.mode = S_IFDIR | 0555;
+		d.nlink = 2; d.refcount = 1; d.iops = &procfs_ttydir_iops;
+		d.fops = &procfs_dir_fops; d.cached = 1; d.static_inode = 1; init = 1;
+	}
+	return &d;
+}
+
 /* /proc/pressure: stall information (kernel/psi.c), in PSI_RES_* order */
 static const char *const pressure_names[] = { "cpu", "memory", "io" };
 static vfs_inode_t *procfs_pressuredir_lookup(vfs_inode_t *dir, const char *name)
@@ -5605,6 +5644,8 @@ static vfs_inode_t *procfs_root_lookup(vfs_inode_t *dir, const char *name)
 		return procfs_sysvipcdir_inode();
 	if (strcmp(name, "pressure") == 0)
 		return procfs_pressuredir_inode();
+	if (strcmp(name, "tty") == 0)
+		return procfs_ttydir_inode();
 
 	if (strcmp(name, "asess") == 0)
 		return procfs_asessroot_inode();
@@ -5631,6 +5672,16 @@ static vfs_inode_t *procfs_root_lookup(vfs_inode_t *dir, const char *name)
 	return NULL;
 }
 
+/* What the root lists after its files and before the processes; the numbers are
+ * the ones of the inodes procfs_root_lookup hands out */
+static const struct { const char *name; uint32_t ino, mode; } root_dirs[] = {
+	{ "self", 0x7ffe, S_IFLNK | 0777 },     { "net", 0x9000, S_IFDIR | 0555 },
+	{ "sys", 0xa000, S_IFDIR | 0555 },      { "asess", 0xb000, S_IFDIR | 0555 },
+	{ "sysvipc", 0xa500, S_IFDIR | 0555 },  { "pressure", 0xa600, S_IFDIR | 0555 },
+	{ "thread-self", 0x7ffd, S_IFLNK | 0777 }, { "tty", 0xa700, S_IFDIR | 0555 },
+};
+#define ROOT_DIRS_N (sizeof(root_dirs) / sizeof(root_dirs[0]))
+
 static int procfs_root_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	(void)dir;
@@ -5648,74 +5699,14 @@ static int procfs_root_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out
 	}
 	idx -= ROOT_FILES_N;
 
-	/* "self" entry */
-	if (idx == 0) {
-		out->ino      = 0x7ffe;
-		out->mode     = S_IFLNK | 0777;
-		out->next_off = ROOT_FILES_N + 1;
-		out->name[0] = 's'; out->name[1] = 'e'; out->name[2] = 'l';
-		out->name[3] = 'f'; out->name[4] = '\0';
+	if (idx < ROOT_DIRS_N) {
+		out->ino      = root_dirs[idx].ino;
+		out->mode     = root_dirs[idx].mode;
+		out->next_off = ROOT_FILES_N + idx + 1;
+		memcpy(out->name, root_dirs[idx].name, strlen(root_dirs[idx].name) + 1);
 		return 0;
 	}
-	idx--;
-
-	/* "net" dir entry */
-	if (idx == 0) {
-		out->ino      = 0x9000;
-		out->mode     = S_IFDIR | 0555;
-		out->next_off = ROOT_FILES_N + 2;
-		out->name[0] = 'n'; out->name[1] = 'e'; out->name[2] = 't';
-		out->name[3] = '\0';
-		return 0;
-	}
-	idx--;
-
-	/* "sys" dir entry */
-	if (idx == 0) {
-		out->ino      = 0xa000;
-		out->mode     = S_IFDIR | 0555;
-		out->next_off = ROOT_FILES_N + 3;
-		out->name[0] = 's'; out->name[1] = 'y'; out->name[2] = 's';
-		out->name[3] = '\0';
-		return 0;
-	}
-	idx--;
-
-	if (idx == 0) {
-		out->ino      = 0xb000;
-		out->mode     = S_IFDIR | 0555;
-		out->next_off = ROOT_FILES_N + 4;
-		memcpy(out->name, "asess", 6);
-		return 0;
-	}
-	idx--;
-
-	if (idx == 0) {
-		out->ino      = 0xa500;
-		out->mode     = S_IFDIR | 0555;
-		out->next_off = ROOT_FILES_N + 5;
-		memcpy(out->name, "sysvipc", 8);
-		return 0;
-	}
-	idx--;
-
-	if (idx == 0) {
-		out->ino      = 0xa600;
-		out->mode     = S_IFDIR | 0555;
-		out->next_off = ROOT_FILES_N + 6;
-		memcpy(out->name, "pressure", 9);
-		return 0;
-	}
-	idx--;
-
-	if (idx == 0) {
-		out->ino      = 0x7ffd;
-		out->mode     = S_IFLNK | 0777;
-		out->next_off = ROOT_FILES_N + 7;
-		memcpy(out->name, "thread-self", 12);
-		return 0;
-	}
-	idx--;
+	idx -= ROOT_DIRS_N;
 
 	/* per-process dirs: the idx-th process visible in the caller's pid namespace,
 	 * named by its pid as seen in that namespace (vnr). */
@@ -5734,7 +5725,7 @@ static int procfs_root_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out
 		{
 			out->ino      = 0x8000 + (uint64_t)vnr * 100 + 50;
 			out->mode     = S_IFDIR | 0555;
-			out->next_off = ROOT_FILES_N + 7 + (uint32_t)i + 1;
+			out->next_off = ROOT_FILES_N + ROOT_DIRS_N + (uint32_t)i + 1;
 			char tmp[16]; int ti = 0;
 			uint32_t v = (uint32_t)vnr;
 			if (v == 0) { tmp[ti++] = '0'; }

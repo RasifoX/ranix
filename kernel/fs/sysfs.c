@@ -12,6 +12,7 @@
  * Directory entries are generated on demand from the live netdev list, so lo
  * and eth0 appear automatically.
  * ───────────────────────────────────────────────────────────────────────── */
+#include <kernel/tty/serial_core.h>
 #include <kernel/ksyms.h>
 #include <kernel/vfs.h>
 #include <kernel/proc.h>
@@ -101,12 +102,8 @@ static vfs_fops_t sysfs_file_fops;
 static int net_on_pci(int pci1);
 static vfs_inode_t *blk_path_lookup(int pci1, const char *pre, int plen, const char *name);
 static int blk_path_readdir(int pci1, const char *pre, int plen, uint32_t k, vfs_dirent_t *out);
-static const struct { const char *name; uint8_t maj, min; } sysfs_ttys[] = {
-	{ "console", 5, 1 }, { "tty", 5, 0 }, { "ptmx", 5, 2 }, { "tty0", 4, 0 },
-	{ "tty1", 4, 1 }, { "tty2", 4, 2 }, { "tty3", 4, 3 }, { "tty4", 4, 4 }, { "tty5", 4, 5 }, { "tty6", 4, 6 },
-};
-#define SYSFS_NTTYS (int)(sizeof sysfs_ttys / sizeof sysfs_ttys[0])
 static int sysfs_tty_fill(int type, int i, char *tmp);
+static const char *sysfs_tty_at(int i, unsigned *maj, unsigned *min);
 #define SYSFS_SEEN ((void *)1)   /* vfs_file_t.priv of a sysfs file read since open */
 static vfs_fops_t sysfs_dir_fops = { 0 };
 
@@ -715,7 +712,7 @@ static ssize_t sysfs_uevent_write(sysfs_priv_t *pr, const void *buf, size_t len)
 		n = sysfs_tty_fill(SF_TTY_UEVENT, pr->dev, env);
 		if (n <= 0) return -ENODEV;
 		int k = put_str(path, "/devices/virtual/tty/");
-		k += put_str(path + k, sysfs_ttys[pr->dev].name);
+		k += put_str(path + k, sysfs_tty_at(pr->dev, NULL, NULL));
 		path[k] = '\0';
 		subsys = "tty";
 	} else {
@@ -1590,27 +1587,52 @@ static int sysfs_class_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out
 
 /* ── /sys/class/tty: the console's terminals, as Linux names them ─
  * console (5:1), tty (5:0), tty0 (4:0, the foreground VT), tty1..tty6 (4:N),
- * ptmx (5:2). console/active says which terminals the kernel's console is on,
- * "tty0" on a PC without console=, and tty0/active the foreground VT. systemd's
+ * ptmx (5:2), and the serial ports. console/active says which terminals the
+ * kernel's console is on (console=, "tty0" without one) and tty0/active the
+ * foreground VT. systemd's
  * getty generator reads console/active: unreadable, it took the machine for a
  * container and started console-getty beside getty@tty1, two logins reading
  * one terminal, each getting half the keys. */
 
+/* the i'th terminal's name and number: the fixed ones, then the serial ports the
+ * drivers found; NULL past the last */
+static const char *sysfs_tty_at(int i, unsigned *maj, unsigned *min)
+{
+	static const struct { const char *name; uint8_t maj, min; } fixed[] = {
+		{ "console", 5, 1 }, { "tty", 5, 0 }, { "ptmx", 5, 2 }, { "tty0", 4, 0 },
+		{ "tty1", 4, 1 }, { "tty2", 4, 2 }, { "tty3", 4, 3 }, { "tty4", 4, 4 }, { "tty5", 4, 5 }, { "tty6", 4, 6 },
+	};
+	const int n = (int)(sizeof fixed / sizeof fixed[0]);
+	if (i < 0) return NULL;
+	if (i < n) {
+		if (maj) *maj = fixed[i].maj;
+		if (min) *min = fixed[i].min;
+		return fixed[i].name;
+	}
+	const uart_port_t *p = serial_port_nth(i - n);
+	if (!p) return NULL;
+	if (maj) *maj = p->major;
+	if (min) *min = p->minor;
+	return p->name;
+}
+
 static int sysfs_tty_fill(int type, int i, char *tmp)
 {
-	if (i < 0 || i >= SYSFS_NTTYS) return 0;
+	unsigned maj, min;
+	const char *name = sysfs_tty_at(i, &maj, &min);
+	if (!name) return 0;
 	int n = 0;
 	if (type == SF_TTY_DEV) {
-		n = put_u64(tmp, sysfs_ttys[i].maj); tmp[n++] = ':';
-		n += put_u64(tmp + n, sysfs_ttys[i].min); tmp[n++] = '\n';
+		n = put_u64(tmp, maj); tmp[n++] = ':';
+		n += put_u64(tmp + n, min); tmp[n++] = '\n';
 	} else if (type == SF_TTY_UEVENT) {
-		n = put_str(tmp, "MAJOR="); n += put_u64(tmp + n, sysfs_ttys[i].maj);
-		n += put_str(tmp + n, "\nMINOR="); n += put_u64(tmp + n, sysfs_ttys[i].min);
-		n += put_str(tmp + n, "\nDEVNAME="); n += put_str(tmp + n, sysfs_ttys[i].name);
+		n = put_str(tmp, "MAJOR="); n += put_u64(tmp + n, maj);
+		n += put_str(tmp + n, "\nMINOR="); n += put_u64(tmp + n, min);
+		n += put_str(tmp + n, "\nDEVNAME="); n += put_str(tmp + n, name);
 		tmp[n++] = '\n';
 	} else if (type == SF_TTY_ACTIVE) {
-		/* the console is on tty0; tty0/active names the VT in front */
-		if (strcmp(sysfs_ttys[i].name, "console") == 0) n = put_str(tmp, "tty0\n");
+		/* the console's terminals, console= in its order; tty0/active names the VT in front */
+		if (strcmp(name, "console") == 0) n = serial_consoles(tmp, 100);
 		else { n = put_str(tmp, "tty"); n += put_u64(tmp + n, (uint64_t)fb_tty_active()); tmp[n++] = '\n'; }
 	}
 	return n;
@@ -1618,24 +1640,30 @@ static int sysfs_tty_fill(int type, int i, char *tmp)
 static vfs_inode_t *sysfs_ttyclass_lookup(vfs_inode_t *dir, const char *name)
 {
 	(void)dir;
-	for (int i = 0; i < SYSFS_NTTYS; i++)
-		if (strcmp(name, sysfs_ttys[i].name) == 0) return sysfs_dir(&sysfs_ttydev_iops, i);
+	const char *t;
+	for (int i = 0; (t = sysfs_tty_at(i, NULL, NULL)); i++)
+		if (strcmp(name, t) == 0) return sysfs_dir(&sysfs_ttydev_iops, i);
 	return NULL;
 }
 static int sysfs_ttyclass_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	(void)dir;
-	if (idx >= (uint32_t)SYSFS_NTTYS) return -1;
+	const char *t = sysfs_tty_at((int)idx, NULL, NULL);
+	if (!t) return -1;
 	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
-	put_str(out->name, sysfs_ttys[idx].name); out->name[strlen(sysfs_ttys[idx].name)] = '\0';
+	put_str(out->name, t); out->name[strlen(t)] = '\0';
 	return 0;
 }
-static int tty_has_active(int i) { return i == 0 || strcmp(sysfs_ttys[i].name, "tty0") == 0; }
+static int tty_has_active(int i)
+{
+	const char *t = sysfs_tty_at(i, NULL, NULL);
+	return t && (strcmp(t, "console") == 0 || strcmp(t, "tty0") == 0);
+}
 static vfs_inode_t *sysfs_ttydev_lookup(vfs_inode_t *dir, const char *name)
 {
 	sysfs_priv_t *pr = dir->priv;
 	int i = pr ? pr->dev : -1;
-	if (i < 0 || i >= SYSFS_NTTYS) return NULL;
+	if (!sysfs_tty_at(i, NULL, NULL)) return NULL;
 	if (strcmp(name, "dev") == 0) return sysfs_file(SF_TTY_DEV, i);
 	if (strcmp(name, "uevent") == 0) return sysfs_file_rw(SF_TTY_UEVENT, i);   /* udevadm trigger writes it */
 	if (strcmp(name, "active") == 0 && tty_has_active(i)) return sysfs_file(SF_TTY_ACTIVE, i);
@@ -1646,7 +1674,7 @@ static int sysfs_ttydev_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *ou
 	sysfs_priv_t *pr = dir->priv;
 	int i = pr ? pr->dev : -1;
 	static const char *const files[] = { "dev", "uevent", "active" };
-	uint32_t nf = (i >= 0 && i < SYSFS_NTTYS && tty_has_active(i)) ? 3 : 2;
+	uint32_t nf = tty_has_active(i) ? 3 : 2;
 	if (idx >= nf) return -1;
 	out->ino = sys_ino_alloc(); out->mode = idx == 1 ? S_IFREG | 0644 : S_IFREG | 0444; out->next_off = idx + 1;
 	put_str(out->name, files[idx]); out->name[strlen(files[idx])] = '\0';

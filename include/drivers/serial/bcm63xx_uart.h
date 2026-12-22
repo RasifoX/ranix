@@ -7,7 +7,7 @@
 #include <uapi/types.h>
 
 void bcm63xx_uart_setup(uintptr_t kseg1_base);
-void bcm63xx_uart_register(void);
+void bcm63xx_uart_register(void);   /* /dev/ttyS0 */
 void bcm63xx_uart_poll(void);   /* RX from the tick */
 
 #endif
