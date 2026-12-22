@@ -48,6 +48,17 @@ static inline uint64_t read_cnt(void)
 #endif
 }
 
+/* Between a look at vvar's sequence number and the values it guards: the reads
+ * stay in this order. x86_64 keeps loads in order by itself. */
+static inline void read_order(void)
+{
+#if defined(__aarch64__)
+	__asm__ volatile("dmb ishld" ::: "memory");
+#else
+	__asm__ volatile("" ::: "memory");
+#endif
+}
+
 static inline long vsyscall2(long n, long a, long b)
 {
 #if defined(__aarch64__)
@@ -84,7 +95,7 @@ int VNAME(clock_gettime)(int clk, struct vts *ts)
 	for (;;) {
 		uint32_t s = v->seq;
 		if (s & 1u) continue;
-		__asm__ volatile("" ::: "memory");
+		read_order();
 		int64_t sec  = mono ? v->mono_sec : v->real_sec;
 		int64_t nsec = mono ? v->mono_nsec : v->real_nsec;
 		if (clk == 7) { sec += v->boot_off_sec; nsec += v->boot_off_nsec; }   /* BOOTTIME: + time asleep */
@@ -95,7 +106,7 @@ int VNAME(clock_gettime)(int clk, struct vts *ts)
 			return (int)vsyscall2(SYS_clock_gettime_, clk, (long)ts);
 		uint64_t delta = read_cnt() - v->cnt_base;
 		nsec += (int64_t)((delta * v->cnt_mult) >> v->cnt_shift);
-		__asm__ volatile("" ::: "memory");
+		read_order();
 		if (v->seq != s) continue;
 		sec  += nsec / 1000000000;
 		nsec %= 1000000000;

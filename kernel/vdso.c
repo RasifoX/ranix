@@ -170,7 +170,7 @@ static void vdso_refresh(void)
 	ranix_times_at(ns, &ms, &mn, &rs, &rn);
 
 	vvar_k->seq++;                       /* → odd */
-	__asm__ volatile("" ::: "memory");
+	smp_wmb();
 	vvar_k->cnt_base  = cnt;
 	vvar_k->cnt_mult  = cnt_mult;
 	vvar_k->cnt_shift = cnt_shift;
@@ -184,7 +184,7 @@ static void vdso_refresh(void)
 	/* asleep: the counter is about to be reset (S3) or re-anchored, so the vDSO
 	 * takes the system call until the first refresh after the resume */
 	if (vdso_asleep) vvar_k->cnt_valid = 0;
-	__asm__ volatile("" ::: "memory");
+	smp_wmb();
 	vvar_k->seq++;                       /* → even */
 	spin_unlock_irq(&vdso_lock, f);
 }
