@@ -45,6 +45,20 @@
 #include <sys/prctl.h>
 #include "new_sysnr.h"
 
+/* The generic table has these no more: number -1, ENOSYS. The lists keep their
+ * order on every machine, since the seed picks by index. */
+#ifndef SYS_open
+enum {
+	SYS_open = -1, SYS_stat = -1, SYS_lstat = -1, SYS_access = -1, SYS_mkdir = -1, SYS_rmdir = -1,
+	SYS_unlink = -1, SYS_rename = -1, SYS_link = -1, SYS_symlink = -1, SYS_readlink = -1,
+	SYS_chmod = -1, SYS_chown = -1, SYS_dup2 = -1, SYS_poll = -1, SYS_select = -1, SYS_epoll_wait = -1,
+	SYS_fork = -1, SYS_pause = -1
+};
+#endif
+#ifndef SYS_renameat
+#define SYS_renameat (-1)
+#endif
+
 #define CALLS_PER_BATCH 2000
 #define NFDS            24
 #define WORKDIR         "/tmp/fz"

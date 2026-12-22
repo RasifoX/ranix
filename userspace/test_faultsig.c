@@ -84,6 +84,38 @@ static int arm64_faults(void)
 	WANT(got_sig == 0);
 	return 0;
 }
+#elif defined(__riscv)
+#define UD() __asm__ volatile(".word 0xc0001073")   /* a write to a read-only CSR */
+static void skip(int s, siginfo_t *si, void *ucv)
+{
+	(void)s; (void)si;
+	((ucontext_t *)ucv)->uc_mcontext.__gregs[0] += 4;
+	got_sig = -1;
+}
+
+static int riscv_faults(void)
+{
+	catch(SIGTRAP); catch(SIGBUS);
+	got_sig = 0;
+	if (!sigsetjmp(jb, 1)) { __asm__ volatile("ebreak"); WANT(0); }
+	WANT(got_sig == SIGTRAP && got_code == TRAP_BRKPT && got_addr);
+
+	/* plain loads may be misaligned, a reservation may not; the address is the
+	 * instruction's */
+	static uint64_t w[4];
+	uint32_t v;
+	got_sig = 0;
+	if (!sigsetjmp(jb, 1)) { __asm__ volatile("lw %0, (%1)" : "=r"(v) : "r"((char *)w + 5)); }
+	WANT(got_sig == 0);
+	if (!sigsetjmp(jb, 1)) { __asm__ volatile("lr.w %0, (%1)" : "=r"(v) : "r"((char *)w + 2)); WANT(0); }
+	WANT(got_sig == SIGBUS && got_code == BUS_ADRALN && got_addr);
+
+	/* a supervisor's registers are none of a program's */
+	got_sig = 0;
+	if (!sigsetjmp(jb, 1)) { __asm__ volatile("csrr %0, 0x100" : "=r"(v)); WANT(0); }
+	WANT(got_sig == SIGILL && got_code == ILL_ILLOPC);
+	return 0;
+}
 #elif defined(__mips__)
 #define UD() __asm__ volatile(".word 0xec000000")   /* opcode 59: reserved in MIPS32 r1/r2 */
 #else
@@ -144,9 +176,11 @@ int main(void)
 	WANT(got_addr != NULL);
 #if defined(__aarch64__)
 	WANT(arm64_faults() == 0);
+#elif defined(__riscv)
+	WANT(riscv_faults() == 0);
 #endif
 
-#if defined(__x86_64__)              /* aarch64 integer division does not trap */
+#if defined(__x86_64__)              /* integer division does not trap elsewhere */
 	got_sig = 0;
 	if (!sigsetjmp(jb, 1)) { volatile int x = seven / zero; (void)x; WANT(0); }
 	WANT(got_sig == SIGFPE && got_code == FPE_INTDIV);

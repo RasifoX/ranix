@@ -43,8 +43,10 @@ int main(void)
 	int file = open("/tmp/epollerr", O_CREAT | O_RDWR, 0600);
 	int dir = open("/tmp", O_RDONLY | O_DIRECTORY);
 
+#ifdef SYS_epoll_create
 	errno = 0; want("epoll_create(0)", syscall(SYS_epoll_create, 0), EINVAL);
 	errno = 0; want("epoll_create(-1)", syscall(SYS_epoll_create, -1), EINVAL);
+#endif
 	errno = 0; want("epoll_create1(-1)", syscall(SYS_epoll_create1, -1), EINVAL);
 	errno = 0; want("epoll_create1(CLOEXEC+1)", syscall(SYS_epoll_create1, EPOLL_CLOEXEC + 1), EINVAL);
 

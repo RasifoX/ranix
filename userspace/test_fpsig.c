@@ -117,6 +117,32 @@ int main(void)
 				break;
 			}
 	}
+#elif defined(__riscv)
+	for (int round = 0; round < 80 && !bad; round++) {
+		unsigned long t0 = ticks;
+		unsigned long tmp;
+		__asm__ volatile(
+			"fld f0, 0(%[in])\n fld f1, 8(%[in])\n fld f2, 16(%[in])\n fld f3, 24(%[in])\n"
+			"fld f4, 32(%[in])\n fld f5, 40(%[in])\n fld f6, 48(%[in])\n fld f7, 56(%[in])\n"
+			"1:\n"
+			"ld %[tmp], (%[tick])\n"
+			"sub %[tmp], %[tmp], %[t0]\n"
+			"sltiu %[tmp], %[tmp], 40\n"
+			"bnez %[tmp], 1b\n"
+			"fsd f0, 0(%[out])\n fsd f1, 8(%[out])\n fsd f2, 16(%[out])\n fsd f3, 24(%[out])\n"
+			"fsd f4, 32(%[out])\n fsd f5, 40(%[out])\n fsd f6, 48(%[out])\n fsd f7, 56(%[out])\n"
+			: [tmp] "=&r"(tmp)
+			: [in] "r"(in), [out] "r"(out), [tick] "r"(&ticks), [t0] "r"(t0)
+			: "f0","f1","f2","f3","f4","f5","f6","f7","memory");
+
+		for (int i = 0; i < 8; i++)
+			if (out[i] != in[i]) {
+				printf("FP-CORRUPT round=%d f%d got=%f want=%f ticks=%lu\n",
+				       round, i, out[i], in[i], ticks);
+				bad = 1;
+				break;
+			}
+	}
 #else
 	(void)in; (void)out;
 #endif

@@ -5,8 +5,8 @@
 /* seccomp actions as on Linux, the ones Chromium's sandbox is built on:
  * - RET_TRAP: the syscall does not run; SIGSYS arrives with si_code SYS_SECCOMP,
  *   si_errno the filter's data, si_syscall, si_arch and si_call_addr just past
- *   the syscall instruction; the context holds rax = the syscall number (Linux
- *   rolls the call back); what the handler leaves in rax is the result.
+ *   the syscall instruction; the context holds the syscall number (Linux rolls
+ *   the call back); what the handler leaves in the result register is the result.
  *   Blocked or ignored, SIGSYS kills (it is forced).
  * - RET_TRACE with no tracer: ENOSYS. RET_LOG: runs. RET_ERRNO(0): returns 0.
  * - The most restrictive action of all filters wins (TRAP over ERRNO).
@@ -39,10 +39,45 @@ struct sock_fprog { unsigned short len; struct sock_filter *filter; };
 #define LOG      0x7ffc0000u
 #define ALLOW    0x7fff0000u
 
+/* the calls the generic table has under another name */
+#ifdef SYS_unlink
+#define UNLINK(path) SYS_unlink, path
+#define NR_UNLINK    SYS_unlink
+#else
+#define UNLINK(path) SYS_unlinkat, AT_FDCWD, path, 0
+#define NR_UNLINK    SYS_unlinkat
+#endif
+
+/* This machine's AUDIT_ARCH_*; and in a signal's context the call's number and
+ * place, and the register its result comes in, which holds the first argument
+ * before that where it is the same one. */
+#if defined(__x86_64__)
+#define ARCH     0xc000003eu
+#define CTX_NR(uc)  (uc)->uc_mcontext.gregs[REG_RAX]
+#define CTX_PC(uc)  (uc)->uc_mcontext.gregs[REG_RIP]
+#define CTX_RET(uc) (uc)->uc_mcontext.gregs[REG_RAX]
+#define PAST_CALL(p) ((p)[-2] == 0x0f && (p)[-1] == 0x05)
+#elif defined(__aarch64__)
+#define ARCH     0xc00000b7u
+#define CTX_NR(uc)  (uc)->uc_mcontext.regs[8]
+#define CTX_PC(uc)  (uc)->uc_mcontext.pc
+#define CTX_RET(uc) (uc)->uc_mcontext.regs[0]
+#define PAST_CALL(p) (((uint32_t *)(p))[-1] == 0xd4000001u)   /* svc #0 */
+#elif defined(__riscv)
+#define ARCH     0xc00000f3u
+#define CTX_NR(uc)  (uc)->uc_mcontext.__gregs[17]
+#define CTX_PC(uc)  (uc)->uc_mcontext.__gregs[0]
+#define CTX_RET(uc) (uc)->uc_mcontext.__gregs[10]
+#define PAST_CALL(p) ((p)[-4] == 0x73 && !(p)[-3] && !(p)[-2] && !(p)[-1])   /* ecall */
+#elif defined(__mips__)
+#define ARCH     0x00000008u
+#define PAST_CALL(p) ((((uint32_t *)(p))[-1] & 0xfc00003fu) == 0x0000000cu)   /* SPECIAL, function 0x0c */
+#endif
+
 static volatile int got, code, err, nr;
 static volatile unsigned arch;
-static volatile uintptr_t call, rip;
-static volatile long rax;
+static volatile uintptr_t call, pc;
+static volatile long num;
 
 static void on_sys(int sig, siginfo_t *si, void *uc)
 {
@@ -53,11 +88,11 @@ static void on_sys(int sig, siginfo_t *si, void *uc)
 	arch = si->si_arch;
 	call = (uintptr_t)si->si_call_addr;
 	/* as Linux (syscall_rollback): the context holds the call as it was made,
-	 * rax the syscall number and rip si_call_addr (Chromium checks both) */
-#if defined(__x86_64__)
-	rax = ((ucontext_t *)uc)->uc_mcontext.gregs[REG_RAX];
-	rip = ((ucontext_t *)uc)->uc_mcontext.gregs[REG_RIP];
-	((ucontext_t *)uc)->uc_mcontext.gregs[REG_RAX] = 4242;
+	 * its number where it goes and the pc si_call_addr (Chromium checks both) */
+#ifdef CTX_NR
+	num = (long)CTX_NR((ucontext_t *)uc);
+	pc = (uintptr_t)CTX_PC((ucontext_t *)uc);
+	CTX_RET((ucontext_t *)uc) = 4242;
 #else
 	(void)uc;
 #endif
@@ -78,11 +113,11 @@ static const char *trap_child(void)
 	if (fd < 0) return "create";
 	close(fd);
 	struct sock_filter f[] = {
-		LD_ARCH, { 0x15, 1, 0, 0xc000003eu }, RET(0),   /* not x86_64: kill */
+		LD_ARCH, { 0x15, 1, 0, ARCH }, RET(0),   /* another machine's calls: kill */
 		LD_NR,
 		IF(SYS_getppid, TRAP | 0x42),
-		IF(SYS_unlink, TRAP | 7),
-		IF(SYS_getpgrp, TRACE),
+		IF(NR_UNLINK, TRAP | 7),
+		IF(SYS_getpgid, TRACE),
 		IF(SYS_getuid, LOG),
 		IF(SYS_getpid, ERRNO | 0),
 		IF(SYS_getsid, ERRNO | EACCES),
@@ -102,28 +137,21 @@ static const char *trap_child(void)
 	if (code != 1) return "TRAP: si_code is not SYS_SECCOMP";
 	if (err != 0x42) return "TRAP: si_errno is not the filter's data";
 	if (nr != SYS_getppid) return "TRAP: si_syscall";
-#if defined(__x86_64__)
-	if (r != 4242) return "TRAP: rax from the handler is not the result";
-	if (arch != 0xc000003eu) return "TRAP: si_arch";
-	if (rax != SYS_getppid) return "TRAP: rax in the context is not the syscall number";
-	if (rip != call) return "TRAP: rip in the context is not si_call_addr";
-	if (!call || ((unsigned char *)call)[-2] != 0x0f || ((unsigned char *)call)[-1] != 0x05)
-		return "TRAP: si_call_addr is not just past a syscall instruction";
-#elif defined(__mips__)
-	(void)r;
-	if (arch != 0x00000008u) return "TRAP: si_arch (AUDIT_ARCH_MIPS)";
-	/* the 'syscall' instruction (SPECIAL, function 0x0c) just before it */
-	if (!call || (((uint32_t *)call)[-1] & 0xfc00003fu) != 0x0000000cu)
-		return "TRAP: si_call_addr is not just past a syscall instruction";
+	if (arch != ARCH) return "TRAP: si_arch";
+#ifdef CTX_NR
+	if (r != 4242) return "TRAP: the result register from the handler is not the result";
+	if (num != SYS_getppid) return "TRAP: no syscall number in the context";
+	if (pc != call) return "TRAP: the pc in the context is not si_call_addr";
 #else
 	(void)r;
 #endif
+	if (!call || !PAST_CALL((unsigned char *)call)) return "TRAP: si_call_addr is not just past a syscall instruction";
 	got = 0;
-	syscall(SYS_unlink, path);
+	syscall(UNLINK(path));
 	if (got != SIGSYS || err != 7) return "TRAP on unlink: no SIGSYS";
 	if (access(path, F_OK)) return "TRAP: the trapped unlink ran";
 	errno = 0;
-	if (syscall(SYS_getpgrp) != -1 || errno != ENOSYS) return "TRACE without a tracer: not ENOSYS";
+	if (syscall(SYS_getpgid, 0) != -1 || errno != ENOSYS) return "TRACE without a tracer: not ENOSYS";
 	if (syscall(SYS_getuid) != (long)getuid()) return "LOG: did not run";
 	if (syscall(SYS_getpid) != 0) return "ERRNO(0): did not return 0";
 	if (syscall(SYS_getsid, 0) != -1 || errno != EACCES) return "ERRNO(EACCES)";

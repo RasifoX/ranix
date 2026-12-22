@@ -38,8 +38,12 @@
 int main(void)
 {
 	/* EFAULT, not the -1 of a raw copy_to_user result */
+#ifdef SYS_stat   /* the calls the generic table has no more */
 	ERR(EFAULT, syscall(SYS_stat, "/", BAD));
 	ERR(EFAULT, syscall(SYS_lstat, "/", BAD));
+	ERR(EFAULT, syscall(SYS_time, BAD));
+	ERR(EINVAL, syscall(SYS_select, -1, 0, 0, 0, 0));
+#endif
 	ERR(EFAULT, syscall(SYS_newfstatat, AT_FDCWD, "/", BAD, 0));
 	ERR(EFAULT, syscall(SYS_statx, AT_FDCWD, "/", 0, 0, BAD));
 	ERR(EFAULT, syscall(SYS_uname, BAD));
@@ -50,7 +54,6 @@ int main(void)
 	ERR(EFAULT, syscall(SYS_statfs, "/", BAD));
 	ERR(EFAULT, syscall(SYS_getcwd, BAD, 4096));
 	ERR(EFAULT, syscall(SYS_pipe2, BAD, 0));
-	ERR(EFAULT, syscall(SYS_time, BAD));
 	ERR(EFAULT, syscall(SYS_prctl, 16 /*GET_NAME*/, BAD));
 	ERR(EFAULT, syscall(SYS_prctl, 15 /*SET_NAME*/, BAD));
 
@@ -78,7 +81,7 @@ int main(void)
 	nts.tv_sec = 0; nts.tv_nsec = 2000000000L;
 	ERR(EINVAL, nanosleep(&nts, NULL));
 	ERR(EINVAL, syscall(SYS_clock_nanosleep, 99, 0, &nts, 0));
-	ERR(EINVAL, syscall(SYS_select, -1, 0, 0, 0, 0));
+	ERR(EINVAL, syscall(SYS_pselect6, -1, 0, 0, 0, 0, 0));
 	ERR(EINVAL, syscall(SYS_tkill, -1, 0));
 	ERR(EINVAL, syscall(SYS_mmap, 0, 4096, 3, MAP_ANONYMOUS, -1, 0));   /* neither shared nor private */
 	ERR(EINVAL, syscall(SYS_mmap, 0, 4096, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 1L));

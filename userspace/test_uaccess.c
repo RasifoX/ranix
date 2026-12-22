@@ -108,14 +108,21 @@ static void t_longpath(void)
 	errno = 0; CHECK(setxattr(lp, "user.x", "", 0, 0) == -1);
 	errno = 0; CHECK(listxattr(lp, NULL, 0) == -1);
 	errno = 0; CHECK(removexattr(lp, "user.x") == -1);
+	errno = 0; CHECK(syscall(SYS_mknodat, AT_FDCWD, lp, 0100644, 0) == -1);
+#ifdef SYS_mknod
 	errno = 0; CHECK(syscall(SYS_mknod, lp, 0100644, 0) == -1);
+#endif
 }
 
 static void t_counts(void)
 {
 	struct pollfd pf = { 0, POLLIN, 0 };
 	/* nfds*8 wraps to 8: one element copied, 2^61 walked */
+	struct timespec now = { 0, 0 };
+	errno = 0; CHECK(syscall(SYS_ppoll, &pf, (1ULL << 61) + 1, &now, NULL, 8) == -1 && errno == EINVAL);
+#ifdef SYS_poll
 	errno = 0; CHECK(syscall(SYS_poll, &pf, (1ULL << 61) + 1, 0) == -1 && errno == EINVAL);
+#endif
 	errno = 0; CHECK(fcntl(0, F_DUPFD, -100000) == -1 && errno == EINVAL);
 	errno = 0; CHECK(syscall(SYS_shmget, 0, ~0ULL - 8192, 0600) == -1);
 	errno = 0; CHECK(syscall(SYS_mmap, 0, ~0ULL - 100, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == -1);

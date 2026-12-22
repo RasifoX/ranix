@@ -225,7 +225,7 @@ int main(int argc, char **argv)
 	r = read_as_nobody(f, "secret");
 	if (r != 0) result("lchown-dir", 0, "setup: nobody could not read inside its own dir");
 	else {
-		long lc = syscall(SYS_lchown, d, 0, 0);
+		long lc = lchown(d, 0, 0);
 		r = read_as_nobody(f, NULL);
 		result("lchown-dir", lc == 0 && r == 1, lc ? "lchown failed" : r == 0 ? "nobody still enters a dir lchowned to root" : "unexpected error");
 	}

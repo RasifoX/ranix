@@ -21,12 +21,7 @@
 #include <unistd.h>
 #include <pthread.h>
 #include <sys/mman.h>
-
-#ifdef __aarch64__
-#define SYS_SCHED_SETAFFINITY 122
-#else
-#define SYS_SCHED_SETAFFINITY 203
-#endif
+#include <sys/syscall.h>
 
 #define NREADERS 3
 #define VALUE_A  0xC0FFEE42u
@@ -38,7 +33,7 @@ static volatile int saw_change[NREADERS];
 static void pin(int cpu)
 {
 	uint64_t mask = 1ULL << cpu;
-	syscall(SYS_SCHED_SETAFFINITY, 0, sizeof(mask), &mask);
+	syscall(SYS_sched_setaffinity, 0, sizeof(mask), &mask);
 }
 
 static void *reader(void *arg)

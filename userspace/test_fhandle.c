@@ -52,10 +52,11 @@ static int obh(int mfd, struct fh *f, int flags)
 
 static uint64_t mnt_id_of(const char *p)
 {
-	struct statx sx;
-	memset(&sx, 0, sizeof(sx));
-	if (syscall(SYS_statx, AT_FDCWD, p, 0, 0x1000 /* STATX_MNT_ID */, &sx) != 0) return 0;
-	return (sx.stx_mask & 0x1000) ? sx.stx_mnt_id : 0;
+	/* struct statx by offsets: a C library's can lack stx_mnt_id */
+	uint64_t sx[32];
+	memset(sx, 0, sizeof(sx));
+	if (syscall(SYS_statx, AT_FDCWD, p, 0, 0x1000 /* STATX_MNT_ID */, sx) != 0) return 0;
+	return *(uint32_t *)sx & 0x1000 ? sx[0x90 / 8] : 0;
 }
 
 static int in_mountinfo(int id)

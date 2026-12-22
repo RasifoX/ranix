@@ -8,19 +8,12 @@
 #include <string.h>
 #include <unistd.h>
 #include <pthread.h>
-
-#ifdef __aarch64__
-#define SYS_SCHED_GETAFFINITY 123
-#define SYS_SCHED_SETAFFINITY 122
-#else
-#define SYS_SCHED_GETAFFINITY 204
-#define SYS_SCHED_SETAFFINITY 203
-#endif
+#include <sys/syscall.h>
 
 static int get_nproc(void)
 {
     uint64_t mask = 0;
-    long r = syscall(SYS_SCHED_GETAFFINITY, 0, sizeof(mask), &mask);
+    long r = syscall(SYS_sched_getaffinity, 0, sizeof(mask), &mask);
     if (r < 0) return -1;
     int n = 0;
     for (int i = 0; i < 64; i++)

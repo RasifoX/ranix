@@ -8,6 +8,10 @@
  * no LDT; both are accepted. Linux's ABI returns an int in eax with the upper
  * half clear, so an error is not a negative long: the result is taken as an
  * int and checked for that too. It was ENOSYS. Prints OK or FAIL lines. */
+#ifndef __x86_64__
+#include <stdio.h>
+int main(void) { puts("OK"); return 0; }   /* no LDT here */
+#else
 #define _GNU_SOURCE
 #include <errno.h>
 #include <stdio.h>
@@ -82,3 +86,4 @@ int main(void)
 	if (!fails) printf("OK\n");
 	return fails != 0;
 }
+#endif
