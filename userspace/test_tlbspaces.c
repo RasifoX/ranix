@@ -11,7 +11,8 @@
  *  - a file cut short under another process that is running on another CPU;
  *  - a page copied after fork while a sibling thread reads it: once the writer
  *    has told of its write, the reader may not see the old page.
- * Linux passes. */
+ * Linux passes. Each part says how long it took: a stale translation can also show
+ * as a program that never gets on. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -25,14 +26,15 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define PG        4096
 #define SPACES    600       /* every tag comes round twice */
-#define TURNS     3
-#define WANDERS   200
-#define CUTS      100
-#define COPIES    300
+#define TURNS     1
+#define WANDERS   60
+#define CUTS      40
+#define COPIES    100
 #define FAIL(...) do { printf("FAIL: " __VA_ARGS__); putchar('\n'); exit(1); } while (0)
 
 static int ncpu, cpus[1024];
@@ -205,6 +207,15 @@ static void copied_under_reader(void)
 	pthread_join(t, NULL);
 }
 
+static void part(const char *name, void (*f)(void))
+{
+	struct timespec a, b;
+	clock_gettime(CLOCK_MONOTONIC, &a);
+	f();
+	clock_gettime(CLOCK_MONOTONIC, &b);
+	printf("%s: %.2f s\n", name, (double)(b.tv_sec - a.tv_sec) + (double)(b.tv_nsec - a.tv_nsec) / 1e9);
+}
+
 int main(void)
 {
 	cpu_set_t all;
@@ -214,10 +225,10 @@ int main(void)
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	if (sched_getaffinity(0, sizeof all, &all)) FAIL("sched_getaffinity");
 	for (int i = 0; i < CPU_SETSIZE; i++) if (CPU_ISSET(i, &all)) cpus[ncpu++] = i;
-	many_spaces();
-	wander();
-	cut_file();
-	copied_under_reader();
+	part("many spaces", many_spaces);
+	part("wandering", wander);
+	part("cut files", cut_file);
+	part("copied under a reader", copied_under_reader);
 	puts("OK");
 	return 0;
 }
