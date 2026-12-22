@@ -43,6 +43,7 @@
 #include <asm/cpu.h>
 #include <kernel/tty/tty_core.h>
 #include <kernel/vdso.h>
+#include <kernel/syscall.h>
 #include <kernel/mm/swap.h>
 #include <kernel/input_dev.h>
 
@@ -479,7 +480,7 @@ static int start_init_script(const char *path, const uint8_t *buf, size_t len)
 	const char *argv[4] = { interp, *arg ? arg : path, *arg ? path : NULL, NULL };
 	if (!cmdline_has("quiet"))
 		kprintf(KERN_INFO "init: starting %s through %s\n", path, interp);
-	pid_t pid = proc_exec_argv(interp, ibuf, ilen, argv);
+	pid_t pid = proc_exec_argv(interp, ibuf, ilen, argv, exec_first_stack);
 	kfree(ibuf);
 	return pid < 0 ? -ENOEXEC : 0;
 }
@@ -500,7 +501,7 @@ static int run_init(const char *path)
 	} else {
 		if (!cmdline_has("quiet"))
 			kprintf(KERN_INFO "init: starting %s\n", path);
-		r = proc_exec(path, buf, len) < 0 ? -ENOEXEC : 0;
+		r = proc_exec_argv(path, buf, len, NULL, exec_first_stack) < 0 ? -ENOEXEC : 0;
 	}
 	kfree(buf);
 	return r;

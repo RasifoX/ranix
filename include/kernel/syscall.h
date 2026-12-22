@@ -19,7 +19,11 @@ void syscall_eintr_final(void);
 #define SYSINTR_ALWAYS 2   /* whatever ran (ERESTARTNOINTR) */
 #define SYSINTR_NOHAND 3   /* only when no handler ran (ERESTARTNOHAND, ERESTART_RESTARTBLOCK) */
 uint64_t wait_end_resume(uint64_t end);
-long kernel_execve(const char *path, char * const argv[], char * const envp[]);
+/* the proc_stack_fn (kernel/proc.h) that gives a program what execve does */
+struct process;
+struct elf_info;
+long exec_first_stack(struct process *p, const char *execfn, const char *const *argv,
+                      const struct elf_info *ei, uint64_t at_base, uint64_t *sp);
 
 /* slow-syscall tracer (syscall.c) */
 extern int slowsys_on;

@@ -203,94 +203,6 @@ static void init_load_interp(process_t *p, const elf_info_t *ei, uint64_t *jump_
 	}
 }
 
-/* The user stack. -1: out of memory. */
-static int init_map_stack(process_t *p)
-{
-	for (int i = 0; i < ARCH_USER_STACK_PAGES; i++) {
-		uint64_t sva = ARCH_USER_STACK_TOP - (uint64_t)(ARCH_USER_STACK_PAGES - i) * PAGE_SIZE;
-		void *spage_phys = pmm_alloc_colour(PMM_KEY_VA(sva));
-		if (!spage_phys) return -1;
-		memset((void *)PHYS_TO_VIRT(spage_phys), 0, PAGE_SIZE);
-		vm_map(p->vm, sva, (uint64_t)spage_phys, VM_USER | VM_READ | VM_WRITE);
-	}
-	return 0;
-}
-
-/* argv = { name } or the given one, no envp, a short auxv: written straight
- * into the new address space while it is switched in; ctx enters at jump_entry. */
-#define INIT_ARGV_MAX 4
-static void init_build_stack(process_t *p, const process_t *current, const char *name,
-                             const char *const *argv,
-                             const elf_info_t *ei, uint64_t jump_entry, uint64_t at_base,
-                             arch_context_t *ctx)
-{
-	/* Switch to new VM to write to user stack */
-	vm_space_t *old_vm = current->vm;
-	arch_vm_switch((uint64_t)p->vm->root, p->vm->asid);
-
-	uint64_t sp = ARCH_USER_STACK_TOP;
-	sp &= ~15ULL;
-
-	sp -= 16;
-	uint64_t at_random = sp;
-	csprng_bytes((void *)(uintptr_t)at_random, 16);
-
-	size_t nlen_full = 0;
-	while (name[nlen_full] && nlen_full < PATH_MAX - 1) nlen_full++;
-	sp -= nlen_full + 1;
-	memcpy((char *)(uintptr_t)sp, name, nlen_full);
-	((char *)(uintptr_t)sp)[nlen_full] = '\0';
-	uint64_t at_execfn = sp;
-
-	/* the arguments, last first; argv[0] is the name when none are given */
-	uint64_t argp[INIT_ARGV_MAX];
-	int argc = 0;
-	while (argv && argc < INIT_ARGV_MAX && argv[argc]) argc++;
-	for (int i = argc - 1; i >= 0; i--) {
-		size_t l = 0;
-		while (argv[i][l] && l < PATH_MAX - 1) l++;
-		sp -= l + 1;
-		memcpy((char *)(uintptr_t)sp, argv[i], l);
-		((char *)(uintptr_t)sp)[l] = '\0';
-		argp[i] = sp;
-	}
-	if (!argc) { argp[0] = at_execfn; argc = 1; }
-
-	sp &= ~15ULL;
-	/* 16 auxv words, envp NULL, argv NULL, argc pointers and argc: padded so
-	 * the whole is a multiple of 16 bytes and sp ends 16-byte aligned */
-	{
-		unsigned per16 = 16 / sizeof(unsigned long);
-		unsigned words = 19 + (unsigned)argc;
-		sp -= ((per16 - words % per16) % per16) * sizeof(unsigned long);
-	}
-
-	/* auxv, envp, argv, argc: words of the user ABI's long (4 bytes on a
-	 * 32-bit CPU), aligned above */
-#define PUTW(v) do { sp -= sizeof(unsigned long); *(unsigned long *)(uintptr_t)sp = (unsigned long)(v); } while (0)
-#define PUTAUX(k, v) do { PUTW(v); PUTW(k); } while (0)
-	PUTAUX(0, 0);                    /* AT_NULL */
-	PUTAUX(9, ei->entry);            /* AT_ENTRY */
-	PUTAUX(7, at_base);              /* AT_BASE */
-	PUTAUX(6, PAGE_SIZE);            /* AT_PAGESZ */
-	PUTAUX(5, ei->phnum);            /* AT_PHNUM */
-	PUTAUX(4, ei->phentsize);        /* AT_PHENT */
-	PUTAUX(3, ei->phdr_va);          /* AT_PHDR */
-	PUTAUX(25, at_random);           /* AT_RANDOM */
-	PUTW(0);                         /* envp NULL */
-	PUTW(0);                         /* argv NULL */
-	for (int i = argc - 1; i >= 0; i--) PUTW(argp[i]);
-	PUTW(argc);
-#undef PUTAUX
-#undef PUTW
-
-	arch_context_init_user(ctx, jump_entry, sp);
-	arch_fpu_init(p);   /* loaded when it is first switched to */
-
-	if (old_vm) arch_vm_switch((uint64_t)old_vm->root, old_vm->asid);
-	else arch_vm_switch((uint64_t)kernel_vm_space->root, 0);
-}
-
 /* ranix.uname=linux: uname -s says "Linux" to init and so to all it starts. An
  * installed distribution is written for that name (CMake takes any other for an
  * unknown system); its boot entry asks for it (scripts/grub/40_ranix). */
@@ -303,7 +215,10 @@ static int init_uname_linux(void)
 	return 0;
 }
 
-pid_t proc_exec_argv(const char *name, const void *elf_data, size_t elf_len, const char *const *argv)
+/* argv NULL: { name }. stack builds the initial stack, for which exec's code is
+ * a layer above this one. */
+pid_t proc_exec_argv(const char *name, const void *elf_data, size_t elf_len, const char *const *argv,
+                     proc_stack_fn stack)
 {
 	void *pcb_phys = buddy_alloc(PCB_ORDER);
 	if (!pcb_phys) return -1;
@@ -343,7 +258,8 @@ pid_t proc_exec_argv(const char *name, const void *elf_data, size_t elf_len, con
 	uint64_t at_base    = 0;
 	if (ei.interp[0]) init_load_interp(p, &ei, &jump_entry, &at_base);
 
-	if (init_map_stack(p)) goto fail;
+	uint64_t sp;
+	if (stack(p, name, argv, &ei, at_base, &sp)) goto fail;
 
 	p->kstack = kstack_alloc();
 	if (!p->kstack) goto fail;
@@ -351,14 +267,9 @@ pid_t proc_exec_argv(const char *name, const void *elf_data, size_t elf_len, con
 	uint8_t *ksp = p->kstack + kstack_size_val;
 	arch_context_t *ctx = (arch_context_t *)(ksp - sizeof(arch_context_t));
 
-	init_build_stack(p, current, name, argv, &ei, jump_entry, at_base, ctx);
-
+	arch_context_init_user(ctx, jump_entry, sp);
+	arch_fpu_init(p);   /* loaded when it is first switched to */
 	p->ctx = ctx;
-	/* the stack's region; the image's and the interpreter's segments are regions
-	 * already, each with its own permissions (elf.c, elf_register_segments) */
-	p->vm->stack_top = ARCH_USER_STACK_TOP;
-	vma_add(p, ARCH_USER_STACK_TOP - (uint64_t)ARCH_USER_STACK_PAGES * PAGE_SIZE,
-	        (uint64_t)ARCH_USER_STACK_PAGES * PAGE_SIZE, VMA_STACK_FLAGS);
 
 	p->fds = fd_table_create();
 	/* pid 1 is handed fd 0/1/2 = /dev/console by the kernel — a
@@ -405,11 +316,6 @@ fail:
 	if (p->kstack) kstack_free(p->kstack);
 	buddy_free(VIRT_TO_PHYS(p), PCB_ORDER);
 	return -1;
-}
-
-pid_t proc_exec(const char *name, const void *elf_data, size_t elf_len)
-{
-	return proc_exec_argv(name, elf_data, elf_len, NULL);
 }
 
 static void reap_dead_threads(void);

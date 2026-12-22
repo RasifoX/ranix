@@ -55,7 +55,7 @@ typedef struct {
 #define ELF_PF_W  0x2
 #define ELF_PF_R  0x4
 
-typedef struct {
+typedef struct elf_info {
 	uint64_t entry;
 	uint64_t load_end;
 	uint64_t phdr_va;    /* AT_PHDR: virtual address of program headers */

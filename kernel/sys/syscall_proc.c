@@ -2546,6 +2546,20 @@ static long exec_load_interp(process_t *p, vm_space_t *new_vm, const elf_info_t 
 	return 0;
 }
 
+/* What the assembled initial stack takes at most: strings, execfn, AT_RANDOM,
+ * auxv with its padding (512 bytes cover both) and the argv/envp pointers. */
+static size_t exec_stack_need(const exec_args_t *a)
+{
+	return (size_t)a->koff + PATH_MAX + 16 + 512 + (size_t)(a->argc + a->envc + 3) * sizeof(uint64_t);
+}
+
+/* the pages need reaches, one more for the ASLR shift of the top (< 4 KB) */
+static int exec_stack_pages(size_t need)
+{
+	int top = (int)((need + PAGE_SIZE - 1) / PAGE_SIZE) + 1;
+	return top > ARG_WIN_PAGES ? ARG_WIN_PAGES : top;
+}
+
 #define EXEC_STACK_ROOM (128UL << 10)   /* what a new stack has below its arguments before it grows (Linux: 128 KB) */
 
 /* Map the user stack; remember the phys of the top ARG_WIN_PAGES pages so the
@@ -2854,6 +2868,7 @@ static void exec_switch_vm(process_t *p, vm_space_t *new_vm, const elf_info_t *e
 		filecopy_sync(old_vm, 0, (uint64_t)-1);   /* written before anyone waits on the exec: see exit */
 		vm_destroy(old_vm);
 	}
+
 }
 
 /* The staged stack into the new stack's pages, through the direct map. They
@@ -3003,16 +3018,12 @@ static long exec_image(process_t *p, char *kpath, const char *execfn, char * con
 	 * 4 GB, so the window starts past it */
 	if (!ei.interp[0] && ei.load_bias) en.mmap_base += ei.load_bias;
 
-	/* Reject before anything changes if the assembled initial stack — strings +
-	 * execfn + AT_RANDOM + auxv + the argv/envp pointer vectors — would not fit
-	 * the arg window. Beyond this the KB() mask would wrap and silently corrupt;
-	 * -E2BIG matches Linux. ~512 bytes covers auxv+padding. */
-	size_t need = (size_t)a.koff + PATH_MAX + 16 + 512 +
-	              (size_t)(a.argc + a.envc + 3) * sizeof(uint64_t);
+	/* Reject before anything changes a stack that would not fit the arg window:
+	 * beyond it the KB() mask would wrap and silently corrupt; -E2BIG matches
+	 * Linux. */
+	size_t need = exec_stack_need(&a);
 	if (need >= ARG_WIN_BYTES) { vm_destroy(new_vm); EXEC_STAGE_FREE(); return -E2BIG; }
-	/* the pages need reaches, one more for the ASLR shift of the top (< 4 KB) */
-	int top = (int)((need + PAGE_SIZE - 1) / PAGE_SIZE) + 1;
-	if (top > ARG_WIN_PAGES) top = ARG_WIN_PAGES;
+	int top = exec_stack_pages(need);
 
 	uint64_t argpg[ARG_WIN_PAGES];
 	if ((ei.interp[0] && (r = exec_load_interp(p, new_vm, &ei, &en)) != 0) ||
@@ -3059,6 +3070,76 @@ static long exec_image(process_t *p, char *kpath, const char *execfn, char * con
 
 	exec_start_context(p, en.jump_entry, sp);
 	return 0;
+}
+
+/* ── the first program ───────────────────────────────────────────────────────
+ * PID 1's image is loaded by proc_exec_argv, which has no caller in user mode;
+ * its stack, auxv, environment and vDSO are what execve gives any program. */
+
+/* Linux's envp_init */
+static const char *const first_envp[] = { "HOME=/", "TERM=linux" };
+#define FIRST_ENVC ((int)(sizeof(first_envp) / sizeof(first_envp[0])))
+
+/* argv and envp of kernel strings, staged as exec_stage_args leaves a user's */
+static long exec_stage_kernel(exec_args_t *a, const char *const *argv, int argc)
+{
+	memset(a, 0, sizeof *a);
+	size_t len = 0;
+	for (int i = 0; i < argc; i++) len += strlen(argv[i]) + 1;
+	for (int i = 0; i < FIRST_ENVC; i++) len += strlen(first_envp[i]) + 1;
+	if (len > ARG_STR_MAX) return -E2BIG;
+	a->kstrs = kmalloc(len);
+	a->kargv = kmalloc((size_t)(argc + 1) * sizeof(char *));
+	a->kenvp = kmalloc((size_t)(FIRST_ENVC + 1) * sizeof(char *));
+	if (!a->kstrs || !a->kargv || !a->kenvp) { exec_args_free(a); return -ENOMEM; }
+	for (int i = 0; i < argc + FIRST_ENVC; i++) {
+		const char *str = i < argc ? argv[i] : first_envp[i - argc];
+		size_t n = strlen(str) + 1;
+		char *at = a->kstrs + a->koff;
+		memcpy(at, str, n);
+		if (i < argc) a->kargv[i] = at;
+		else          a->kenvp[i - argc] = at;
+		a->koff += (int)n;
+		if (i == argc - 1) a->argv_bytes = a->koff;
+	}
+	a->argc = argc;
+	a->envc = FIRST_ENVC;
+	return 0;
+}
+
+/* The proc_stack_fn for proc_exec_argv: p's stack and vDSO in p->vm. */
+long exec_first_stack(process_t *p, const char *execfn, const char *const *argv,
+                      const elf_info_t *ei, uint64_t at_base, uint64_t *sp)
+{
+	const char *const self[] = { execfn, NULL };
+	if (!argv) argv = self;
+	int argc = 0;
+	while (argv[argc]) argc++;
+	exec_args_t a;
+	long r = exec_stage_kernel(&a, argv, argc);
+	if (r) return r;
+	proc_set_cmdline(p, a.kstrs, (uint32_t)a.argv_bytes);
+
+	size_t need = exec_stack_need(&a);
+	if (need >= ARG_WIN_BYTES) { exec_args_free(&a); return -E2BIG; }
+	int top = exec_stack_pages(need);
+	uint64_t argpg[ARG_WIN_PAGES];
+	uint64_t *uargv = kmalloc((size_t)(a.argc + 1) * sizeof(uint64_t));
+	uint64_t *uenvp = kmalloc((size_t)(a.envc + 1) * sizeof(uint64_t));
+	uint8_t  *kwin = NULL, *kbuf = exec_stack_buf(top, &kwin);
+	r = uargv && uenvp && kbuf ? exec_map_stack(p, p->vm, argpg, top) : -ENOMEM;
+	if (r == 0) r = vdso_map(p->vm);
+	if (r == 0) {
+		exec_entry_t en = { .at_base = at_base };
+		*sp = exec_fill_stack(p, kwin, uargv, uenvp, &a, execfn, ei, &en, 0, 0);   /* frees a */
+		exec_copy_stack(argpg, kwin, (int)((*sp - ARG_BASE) / PAGE_SIZE));
+	} else {
+		exec_args_free(&a);
+	}
+	kfree(kbuf);
+	kfree(uargv);
+	kfree(uenvp);
+	return r;
 }
 #undef KB
 #undef ARG_BASE

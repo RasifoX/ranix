@@ -677,9 +677,12 @@ void       arch_fpu_save(process_t *p);     /* the registers into p->fpu (p is c
 void       arch_fpu_load(process_t *p);     /* p->fpu into the registers */
 void       arch_fpu_init(process_t *p);     /* the reset state */
 void       arch_fpu_switch(process_t *prev, process_t *next);
-pid_t      proc_exec(const char *name, const void *elf_data, size_t elf_len);
+/* the initial stack of a program the kernel starts: 0 and *sp, or -errno */
+struct elf_info;
+typedef long (*proc_stack_fn)(process_t *p, const char *execfn, const char *const *argv,
+                              const struct elf_info *ei, uint64_t at_base, uint64_t *sp);
 pid_t      proc_exec_argv(const char *name, const void *elf_data, size_t elf_len,
-                          const char *const *argv);   /* argv NULL-ended, at most 4 */
+                          const char *const *argv, proc_stack_fn stack);   /* argv NULL-ended */
 void       proc_set_cmdline(process_t *p, const char *block, uint32_t len); /* replace /proc/<pid>/cmdline argv (NUL-separated) */
 void       vma_add(process_t *p, uint64_t vaddr, uint64_t size, uint32_t flags);
 void       vm_unmap_region(process_t *p, uint64_t va, uint64_t len);   /* map_lock held */
