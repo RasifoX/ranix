@@ -245,8 +245,9 @@ int pci_register_driver(const pci_driver_t *drv)
 		pci_func_t *p = &pci_funcs[i];
 		pci_fn_t f = { p->b, p->d, p->f, (uint16_t)p->id, (uint16_t)(p->id >> 16) };
 		const pci_id_t *id = drv->ids;
-		while (id->vendor && (id->vendor != f.vendor || id->device != f.device)) id++;
-		if (!id->vendor || pci_func_driver(i) || drv->probe(&f) != 0) continue;
+		while (id && id->vendor && (id->vendor != f.vendor || id->device != f.device)) id++;
+		int match = id ? id->vendor != 0 : (p->cls >> 8) == drv->cls;
+		if (!match || pci_func_driver(i) || drv->probe(&f) != 0) continue;
 		pci_set_driver(p->b, p->d, p->f, drv->name);
 		took++;
 	}
