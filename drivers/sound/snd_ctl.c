@@ -165,7 +165,6 @@ void snd_ctl_notify(snd_card_t *c, uint32_t mask, const snd_elem_t *e, uint32_t 
 		if (!f->subscribed) continue;
 		file_tell(f, mask, &id, &spare);
 		wake_up(&f->wait);
-		poll_notify_key(f);
 	}
 	spin_unlock_irq(&ctl_ev_lock, fl);
 	while (spare) { ctl_event_t *v = spare; spare = v->next; kfree(v); }
@@ -241,10 +240,11 @@ static ssize_t ctl_read(vfs_file_t *file, void *buf, size_t len)
 static int ctl_poll(vfs_file_t *file)
 {
 	snd_ctl_file_t *f = file->priv;
-	poll_note_key(f);
 	if (f->card->gone) return SND_POLL_ERR;
 	return f->subscribed && f->first ? SND_POLL_IN : 0;
 }
+
+static wait_queue_t *ctl_poll_src(vfs_file_t *file) { return &((snd_ctl_file_t *)file->priv)->wait; }
 
 /* ---- the element ioctls ---- */
 
@@ -722,11 +722,10 @@ void snd_ctl_gone(snd_card_t *c)
 	uint64_t fl = spin_lock_irq(&ctl_ev_lock);
 	for (snd_ctl_file_t *f = c->ctl_files; f; f = f->next) {
 		wake_up(&f->wait);
-		poll_notify_key(f);
 	}
 	spin_unlock_irq(&ctl_ev_lock, fl);
 }
 
 vfs_fops_t snd_ctl_fops = {
-	.open = ctl_open, .close = ctl_close, .read = ctl_read, .poll = ctl_poll, .poll_keyed = 2, .ioctl = ctl_ioctl,
+	.open = ctl_open, .close = ctl_close, .read = ctl_read, .poll = ctl_poll, .poll_src = ctl_poll_src, .ioctl = ctl_ioctl,
 };

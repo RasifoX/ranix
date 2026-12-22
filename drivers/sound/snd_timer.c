@@ -100,8 +100,7 @@ struct snd_timer *snd_timer_for_sub(snd_sub_t *s)
 
 static void user_wake(tuser_t *u)
 {
-	wake_up(&u->wait);
-	poll_notify_key(u);
+	wake_up(&u->wait);   /* who reads and who polls */
 }
 
 void snd_timer_drop(struct snd_timer *t)
@@ -491,12 +490,13 @@ static ssize_t timer_read(vfs_file_t *file, void *buf, size_t len)
 static int timer_poll(vfs_file_t *file)
 {
 	tuser_t *u = file->priv;
-	poll_note_key(u);
 	return (u->qused ? SND_POLL_IN : 0) | (u->lost_clock ? SND_POLL_ERR : 0);
 }
 
+static wait_queue_t *timer_poll_src(vfs_file_t *file) { return &((tuser_t *)file->priv)->wait; }
+
 static vfs_fops_t timer_fops = {
-	.open = timer_open, .close = timer_close, .read = timer_read, .poll = timer_poll, .poll_keyed = 2, .ioctl = timer_ioctl,
+	.open = timer_open, .close = timer_close, .read = timer_read, .poll = timer_poll, .poll_src = timer_poll_src, .ioctl = timer_ioctl,
 };
 
 void snd_timer_init(void)

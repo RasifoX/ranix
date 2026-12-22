@@ -152,5 +152,6 @@ struct poll_src *file_poll_src(struct vfs_file *f);
  * POLL_UNNAMED_NS to look again. New code names its head. */
 #define POLL_UNNAMED_NS 100000000ULL
 extern struct poll_src poll_unnamed;
+void poll_notify(void);
 
 #endif

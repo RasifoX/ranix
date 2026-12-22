@@ -124,14 +124,6 @@ static inline void wq_wake(wait_queue_t *q)
 	if (__atomic_load_n(&q->want, __ATOMIC_ACQUIRE)) wake_up(q);
 }
 
-/* Until each file has its own head (kernel/poll.h): these share one, poll_unnamed. A
- * blocking call arms before its try, and sleeps to the next poll_notify() after that */
-void poll_notify(void);
-static inline void poll_notify_key(const void *key) { (void)key; poll_notify(); }
-static inline void poll_note_key(const void *key) { (void)key; }
-void poll_arm(void);
-void poll_block(uint64_t deadline);
-
 /* lock diagnostics (sync.c) */
 extern volatile int spin_diag_on;
 extern volatile int spin_no_line;    /* a guest: whoever sees a lock free takes it (sync.c) */

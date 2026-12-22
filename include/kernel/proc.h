@@ -355,7 +355,6 @@ typedef struct process {
 	uint64_t        wake_ns;           /* fine end (CLOCK_MONOTONIC ns) while armed, 0 = none */
 	struct timeq_node fine_q;          /* its place among those of CPU fine_cpu, never later than wake_ns while armed */
 	int             fine_cpu;
-	uint64_t        poll_seen;         /* poll_arm */
 	pid_t           vfork_waiter;               /* a vfork child: the parent waiting for its exec or exit */
 	volatile int    vfork_pending;              /* a vfork parent: the child has not let go yet */
 	int             oom_victim;                 /* killed for memory, not gone yet */

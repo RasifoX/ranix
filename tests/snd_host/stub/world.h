@@ -61,7 +61,7 @@ typedef struct {
 	ssize_t (*write)(struct vfs_file *f, const void *buf, size_t len);
 	int (*ioctl)(struct vfs_file *f, uint32_t cmd, uint64_t arg);
 	int (*poll)(struct vfs_file *f);
-	int poll_keyed;
+	wait_queue_t *(*poll_src)(struct vfs_file *f);
 	uint64_t (*mmap_page)(struct vfs_file *f, off_t off, int shared_write);
 	int (*mmap_check)(struct vfs_file *f, uint64_t off, uint64_t len, int rd, int wr);
 #define VFS_MAP_NOWRITE 1
@@ -94,8 +94,6 @@ void sleep_on_locked(wait_queue_t *q, spinlock_t *l, uint64_t fl);
 void sleep_on_locked_until_ns(wait_queue_t *q, spinlock_t *l, uint64_t fl, uint64_t end);
 void task_sleep_until(uint64_t tick);
 void ksleep_ms(unsigned ms);
-void poll_note_key(const void *key);
-void poll_notify_key(const void *key);
 task_t *task_current(void);
 int  task_has_actionable_signal(void);
 int  proc_create(const char *name, void (*fn)(void));

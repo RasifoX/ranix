@@ -101,6 +101,7 @@ typedef struct {
 	uint32_t rate;
 	int      frag_log2, frag_count, subdivide;   /* as asked, 0: not */
 	oss_stream_t st[2];
+	wait_queue_t polled;                  /* who polls either stream */
 	uint8_t *in, *out;                    /* a chunk before and after conversion */
 } oss_file_t;
 
@@ -676,7 +677,6 @@ static int dsp_poll(vfs_file_t *file)
 		oss_stream_t *st = &f->st[d];
 		uint64_t waiting, room;
 		if (!st->s) continue;
-		poll_note_key(st->s);
 		if (st->s->state == SND_ST_DISCONNECTED) { bits |= SND_POLL_ERR; continue; }
 		if (!st->ready) { bits |= d == SND_PLAYBACK ? SND_POLL_OUT : 0; continue; }
 		stream_look(f, st, &waiting, &room);
@@ -685,12 +685,21 @@ static int dsp_poll(vfs_file_t *file)
 	return bits;
 }
 
+static wait_queue_t *dsp_poll_src(vfs_file_t *file) { return &((oss_file_t *)file->priv)->polled; }
+
 /* ---- open and close ---- */
+
+static void tells(snd_sub_t *s, wait_queue_t *q)
+{
+	uint64_t fl = spin_lock_irq(&snd_lock);
+	s->also = q;
+	spin_unlock_irq(&snd_lock, fl);
+}
 
 static void file_free(oss_file_t *f)
 {
 	for (int d = 0; d < 2; d++)
-		if (f->st[d].s) snd_sub_close(f->st[d].s);
+		if (f->st[d].s) { tells(f->st[d].s, NULL); snd_sub_close(f->st[d].s); }
 	kfree(f->in);
 	kfree(f->out);
 	kfree(f);
@@ -703,6 +712,7 @@ static int dsp_open(vfs_inode_t *in, vfs_file_t *file, int flags)
 	if (!f) return -ENOMEM;
 	f->in = kmalloc(CHUNK + sizeof f->st[0].part);
 	f->out = kmalloc(CHUNK * 4);
+	wait_queue_init(&f->polled);
 	f->channels = 1;                             /* as the interface starts: 8 kHz, mono, 8 bits */
 	f->rate = 8000;
 	for (int i = 0; i < NFORMATS; i++) if (oss_formats[i].fmt == SND_FMT_U8) f->fmt = i;
@@ -717,6 +727,8 @@ static int dsp_open(vfs_inode_t *in, vfs_file_t *file, int flags)
 		if (want[d]) r = f->pcm->nsubs[d] ? snd_sub_open(f->pcm, d, O_NONBLOCK, &f->st[d].s) : -ENODEV;
 	snd_card_put(c);
 	if (r) { file_free(f); return r; }
+	for (int d = 0; d < 2; d++)
+		if (f->st[d].s) tells(f->st[d].s, &f->polled);
 	file->priv = f;
 	return 0;
 }
@@ -733,7 +745,7 @@ static int dsp_close(vfs_file_t *file)
 
 static vfs_fops_t dsp_fops = {
 	.open = dsp_open, .close = dsp_close, .read = dsp_read, .write = dsp_write, .ioctl = dsp_ioctl,
-	.poll = dsp_poll, .poll_keyed = 2,
+	.poll = dsp_poll, .poll_src = dsp_poll_src,
 };
 
 /* ---- the nodes ---- */

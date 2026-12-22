@@ -223,7 +223,10 @@ void wait_queue_init(wait_queue_t *q) { q->wakes = 0; }
 void wake_up(wait_queue_t *q)
 {
 	q->wakes++;
-	for (sim_task_t *t = tasks; t; t = t->next) if (t->on == q) t->ready = 1;
+	for (sim_task_t *t = tasks; t; t = t->next) {
+		if (t->on == q) t->ready = 1;
+		for (int i = 0; i < t->nkeys; i++) if (t->keys[i] == q) { t->told = 1; if (!t->polls) t->ready = 1; }
+	}
 }
 
 void sleep_on_locked_until_ns(wait_queue_t *q, spinlock_t *l, uint64_t fl, uint64_t end)
@@ -236,17 +239,6 @@ void sleep_on_locked_until_ns(wait_queue_t *q, spinlock_t *l, uint64_t fl, uint6
 void sleep_on_locked(wait_queue_t *q, spinlock_t *l, uint64_t fl) { sleep_on_locked_until_ns(q, l, fl, NEVER); }
 void task_sleep_until(uint64_t tick) { sleep_here(NULL, tick * 1000000); }
 void ksleep_ms(unsigned ms) { sleep_here(NULL, now + ms * 1000000ull); }
-
-void poll_note_key(const void *key)
-{
-	if (cur->polls && cur->nkeys < KEYS_MAX) cur->keys[cur->nkeys++] = key;
-}
-
-void poll_notify_key(const void *key)
-{
-	for (sim_task_t *t = tasks; t; t = t->next)
-		for (int i = 0; i < t->nkeys; i++) if (t->keys[i] == key) { t->told = 1; if (!t->polls) t->ready = 1; }
-}
 
 task_t *task_current(void) { return &cur->t; }
 int  task_has_actionable_signal(void) { return 0; }
@@ -499,7 +491,7 @@ int prog_ioctl(int fd, unsigned long cmd, ...)
 	return PROG(r);
 }
 
-/* A task that polls sleeps until one of the keys its files named is told of, as the
+/* A task that polls sleeps until one of the lists its files named is woken, as the
  * kernel does it: a driver that forgets to tell leaves it asleep. */
 int prog_poll(struct pollfd *p, nfds_t n, int ms)
 {
@@ -507,10 +499,11 @@ int prog_poll(struct pollfd *p, nfds_t n, int ms)
 	moment(500);
 	for (;;) {
 		int hits = 0;
-		cur->polls = 1;                  /* looking, not asleep; a key told of from here on counts */
+		cur->polls = 1;                  /* looking, not asleep; a wake from here on counts */
 		cur->nkeys = cur->told = 0;
 		for (nfds_t i = 0; i < n; i++) {
 			vfs_file_t *f = fget(NULL, p[i].fd);
+			if (f && f->inode->fops->poll_src && cur->nkeys < KEYS_MAX) cur->keys[cur->nkeys++] = f->inode->fops->poll_src(f);
 			int r = !f ? POLLNVAL : f->inode->fops->poll ? f->inode->fops->poll(f) : POLLIN | POLLOUT;
 			if (f) fput(f);
 			p[i].revents = (short)(r & (p[i].events | POLLERR | POLLHUP | POLLNVAL));

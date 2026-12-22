@@ -356,7 +356,6 @@ typedef struct {
      * the open file. None: the file shares poll_unnamed and is looked at again every
      * 100 ms. */
     struct poll_src *(*poll_src)(struct vfs_file *file);
-    void    (*poll_gens)(struct vfs_file *file, uint64_t *in_gen, uint64_t *out_gen);   /* not used any more */
     /* a terminal's, for tty as process->ctty holds it: the device number stat
      * shows and the foreground process group; called with sched_lock held */
     void    (*ctty_info)(void *tty, uint32_t *dev, pid_t *fg);
@@ -373,8 +372,6 @@ typedef struct {
     int write_record; /* one write is one record (/dev/kmsg): writev hands it all
                        * the pieces at once, as Linux's write_iter, not one each */
     int no_poll;      /* no poll method on Linux either: epoll_ctl ADD is EPERM (file_can_poll false) */
-    int poll_keyed;   /* 1: its readiness changes come through poll_notify_key(inode->priv);
-                        * 2: the poll method names their key itself (poll_note_key) */
     int takes_async;  /* O_ASYNC can be set on it: a pipe, socket, terminal, input device
                        * (on Linux: has a fasync method). Elsewhere FIOASYNC is ENOTTY and
                        * F_SETFL ignores the flag */

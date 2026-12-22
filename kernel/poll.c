@@ -236,22 +236,7 @@ void sleep_on_locked_until(wait_queue_t *q, spinlock_t *lock, uint64_t irq_flags
 
 struct poll_src poll_unnamed = WAIT_QUEUE_INIT;
 
-static volatile uint64_t poll_told;
-
-void poll_notify(void)
-{
-	__atomic_add_fetch(&poll_told, 1, __ATOMIC_SEQ_CST);
-	wake_up(&poll_unnamed);
-}
-
-void poll_arm(void) { task_current()->poll_seen = __atomic_load_n(&poll_told, __ATOMIC_SEQ_CST); }
-
-void poll_block(uint64_t deadline)
-{
-	uint64_t seen = task_current()->poll_seen, now = kernel_ticks, end = mono_ns() + POLL_UNNAMED_NS;
-	if (deadline < now + TIMER_HZ / 10) end = mono_ns() + (deadline > now ? deadline - now : 0) * (1000000000ULL / TIMER_HZ);
-	poll_src_wait(&poll_unnamed, POLL_ANY, __atomic_load_n(&poll_told, __ATOMIC_SEQ_CST) != seen, end);
-}
+void poll_notify(void) { wake_up(&poll_unnamed); }
 
 uint32_t file_poll_bits(vfs_file_t *f)
 {

@@ -99,11 +99,11 @@ void snd_sub_publish(snd_sub_t *s)
 	__atomic_store_n(&p->state, s->state, __ATOMIC_RELEASE);
 }
 
-/* Whoever polls the stream: a file's poll key is its substream (pcm_open) */
+/* Whoever reads, writes or polls the stream. Under snd_lock (s->also) */
 void snd_sub_wake(snd_sub_t *s)
 {
 	wake_up(&s->wait);
-	poll_notify_key(s);
+	if (s->also) wake_up(s->also);
 }
 
 /* ---- silence past the program's data ---- */
@@ -211,8 +211,8 @@ static int position_settle(snd_sub_t *s, int moved)
 		sub_xrun(s);                     /* with frames still on their way to the ear it is not dry yet */
 		return -EPIPE;
 	}
-	if (s->want ? avail >= s->want : avail >= min) snd_sub_wake(s);
-	else if (avail >= min) poll_notify_key(s);
+	/* who reads or writes may want more than who polls: it looks and sleeps again */
+	if (avail >= min || (s->want && avail >= s->want)) snd_sub_wake(s);
 	return 0;
 }
 

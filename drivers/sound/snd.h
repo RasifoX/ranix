@@ -31,8 +31,8 @@
 #include "snd_abi.h"
 
 #define SND_CARDS     8          /* cards at a time */
-#define SND_POLL_IN   0x0001     /* what a poll method answers, poll(2)'s bits */
-#define SND_POLL_OUT  0x0004
+#define SND_POLL_IN   0x0041     /* what a poll method answers, poll(2)'s bits */
+#define SND_POLL_OUT  0x0104
 #define SND_POLL_ERR  0x0008
 #define SND_PCM_SUBS  8          /* substreams of one direction of a PCM device, at most */
 
@@ -205,7 +205,8 @@ typedef struct snd_sub {
 	uint64_t want;                   /* read and write wait for this many frames, 0: nobody does */
 	uint64_t quiet_from, quiet_len;  /* silence written past the program's position */
 	uint32_t xruns;
-	wait_queue_t wait;
+	wait_queue_t wait;               /* who reads, writes or polls it */
+	wait_queue_t *also;              /* told too: a /dev/dsp file polls both its streams on one head */
 	struct snd_sub *link;            /* ring of the streams that start and stop together; itself when alone */
 	struct snd_timer *timer;         /* its period clock in /dev/snd/timer */
 } snd_sub_t;

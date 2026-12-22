@@ -453,7 +453,6 @@ static int pcm_poll(vfs_file_t *f)
 {
 	snd_sub_t *s = ((pcm_file_t *)f->priv)->s;
 	int ok = s->dir == SND_CAPTURE ? SND_POLL_IN : SND_POLL_OUT, r;
-	poll_note_key(s);
 	uint64_t fl = spin_lock_irq(&snd_lock);
 	if (snd_sub_running(s)) snd_sub_sync(s);
 	uint64_t avail = s->boundary ? snd_sub_avail(s) : 0;
@@ -470,6 +469,8 @@ static int pcm_poll(vfs_file_t *f)
 	spin_unlock_irq(&snd_lock, fl);
 	return r;
 }
+
+static wait_queue_t *pcm_poll_src(vfs_file_t *f) { return &((pcm_file_t *)f->priv)->s->wait; }
 
 static int put_int(void *arg, int32_t v) { return copy_to_user(arg, &v, sizeof v) ? -EFAULT : 0; }
 
@@ -598,5 +599,5 @@ static int pcm_mmap_check(vfs_file_t *f, uint64_t off, uint64_t len, int rd, int
 
 vfs_fops_t snd_pcm_fops = {
 	.open = pcm_open, .close = pcm_close, .read = pcm_read, .write = pcm_write, .ioctl = pcm_ioctl,
-	.poll = pcm_poll, .poll_keyed = 2, .mmap_page = pcm_mmap_page, .mmap_check = pcm_mmap_check,
+	.poll = pcm_poll, .poll_src = pcm_poll_src, .mmap_page = pcm_mmap_page, .mmap_check = pcm_mmap_check,
 };

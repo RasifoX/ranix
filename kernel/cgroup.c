@@ -42,6 +42,7 @@
 #include <kernel/config.h>
 #include <kernel/board.h>
 #include <kernel/fs/textsnap.h>
+#include <kernel/poll.h>
 
 
 typedef struct cgroup {
@@ -970,6 +971,7 @@ static void cg_ev_announce(char *path, int l, const char *rel, int pos, const ch
 
 /* Announces the noted changes with no lock held, a tenth of a second at most
  * after them: inotify takes its own locks and allocates. */
+static struct poll_src cg_ev_src = WAIT_QUEUE_INIT;   /* who polls cgroup.events or memory.events, of any cgroup */
 static void cg_events_thread(void)
 {
 	enum { PATH_SZ = 4096 };   /* PATH_MAX: what a watch can name */
@@ -977,7 +979,7 @@ static void cg_events_thread(void)
 	for (;;) {
 		task_sleep_until(kernel_ticks + (TIMER_HZ / 10 ? TIMER_HZ / 10 : 1));
 		if (!mnts || !path || !rel || !cg_ev_list) continue;
-		poll_notify();   /* the counts went up when the changes were noted */
+		poll_src_wake(&cg_ev_src, POLLPRI | POLLERR);   /* the counts went up when the changes were noted */
 		int nm = vfs_mount_paths_of("cgroup2", mnts, 4096);
 		for (;;) {
 			int pos, removed;
@@ -1515,13 +1517,18 @@ static const uint32_t *cg_file_seq(const cg_priv_t *pr)
  * there is a change this open has not read */
 static int cg_file_poll(vfs_file_t *f)
 {
-	int bits = 0x0145;   /* IN|OUT|RDNORM|WRNORM */
+	int bits = POLLIN_SET | POLLOUT_SET;
 	cg_priv_t *pr = f->inode->priv;
 	const uint32_t *seq = cg_file_seq(pr);
 	const cg_open_t *o = f->priv;
 	if (pr->gen != pr->cg->gen || (seq && (!o || o->seen != (uint64_t)__atomic_load_n(seq, __ATOMIC_ACQUIRE) + 1)))
-		bits |= 0x0002 | 0x0008;   /* PRI|ERR */
+		bits |= POLLPRI | POLLERR;
 	return bits;
+}
+
+static struct poll_src *cg_file_poll_src(vfs_file_t *f)
+{
+	return cg_file_seq(f->inode->priv) ? &cg_ev_src : NULL;
 }
 
 static ssize_t cg_file_read(vfs_file_t *f, void *buf, size_t len)
@@ -1699,7 +1706,7 @@ static ssize_t cg_file_write(vfs_file_t *f, const void *buf, size_t len)
 
 static vfs_iops_t cg_file_iops = { .setattr = cg_setattr };
 static vfs_fops_t cg_file_fops = { .open = cg_file_open, .read = cg_file_read, .write = cg_file_write,
-                                   .close = cg_file_close, .poll = cg_file_poll };
+                                   .close = cg_file_close, .poll = cg_file_poll, .poll_src = cg_file_poll_src };
 
 static uint16_t cg_file_mode(int file)
 {
