@@ -143,7 +143,7 @@ static spinlock_t vdso_lock = SPINLOCK_INIT;
 static void vdso_update(void)            /* the tick callback */
 {
 	/* between updates the counter carries it; without one, every tick counts */
-	if (cnt_valid && kernel_ticks % (TIMER_HZ / 100)) return;
+	if (cnt_valid && !tick_every(TIMER_HZ / 100)) return;
 	vdso_refresh();
 }
 

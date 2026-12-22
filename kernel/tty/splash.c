@@ -264,7 +264,7 @@ static void reveal_locked(int asked)
 static void splash_tick(void)
 {
 	if (state != SPL_BOOT && state != SPL_DOWN) return;
-	if (kernel_ticks % 10) return;           /* a hundred looks a second are plenty */
+	if (!tick_every(10)) return;           /* a hundred looks a second are plenty */
 	uint64_t f = spin_lock_irq(&splash_lock);
 	int visible = fb_tty_get_cover() && !fb_tty_get_graphics();
 	if (err_flag || (esc_flag && visible)) {

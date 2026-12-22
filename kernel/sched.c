@@ -1232,12 +1232,33 @@ void sched_bsp_wake(void)            /* from the BSP's idle loop, on need_resche
 	bsp_fast(arch_get_cpu_ctx());
 }
 
+/* How far kernel_ticks goes at this tick. The interrupt says that a tick is over, the
+ * clock how many are: a guest's CPU that the host did not run took one for all it
+ * missed, and a slow tick cut short was none, so that 6 s were 5 s of ticks and every
+ * timeout counted in them came late. Never backwards. */
+uint64_t tick_step = 1;
+static uint64_t ticks_gone(int slow)
+{
+	static int64_t zero_ns = 0x7fffffffffffffffLL;   /* what the clock said at tick 0; not known yet */
+	uint64_t step = slow ? TICK_SLOW : 1, now = mono_ns();
+	int64_t at = (int64_t)(now - (kernel_ticks + step) * NS_PER_TICK);   /* tick 0, were this one on time */
+	if (!now) return step;
+	if (at <= zero_ns) {   /* the first look, or the ticks ran ahead of the clock */
+		zero_ns = at;
+		return step;
+	}
+	return step + (uint64_t)(at - zero_ns) / NS_PER_TICK;
+}
+
 void sched_tick(void)
 {
+	static uint64_t load_at = 5 * TIMER_HZ;
 	{
 		cpu_context_t *bc = arch_get_cpu_ctx();
-		psi_tick(bc->tick_slow ? TICK_SLOW : 1);
-		kernel_ticks += bc->tick_slow ? TICK_SLOW : 1;
+		uint64_t gone = ticks_gone(bc->tick_slow);
+		psi_tick(gone);
+		tick_step = gone;
+		kernel_ticks += gone;
 		if (bc->tick_slow && !bsp_may_slow()) bsp_fast(bc);
 		else if (!bc->tick_slow && (!task_current() || !task_current()->pid)) {
 			if (++bc->idle_run >= 32 && bsp_may_slow()) {
@@ -1248,8 +1269,10 @@ void sched_tick(void)
 			bc->idle_run = 0;
 		}
 	}
-	if (kernel_ticks % (5 * TIMER_HZ) == 0)
+	if (kernel_ticks >= load_at) {
+		load_at = kernel_ticks + 5 * TIMER_HZ;
 		load_sample();
+	}
 	arch_get_cpu_ctx()->wd_ticks++;   /* watchdog heartbeat (timer-IRQ driven) */
 	process_t *current = task_current();
 	if (!current) return;

@@ -17,6 +17,9 @@ typedef struct { int64_t tv_sec; int64_t tv_nsec; } linux_timespec_t;
 typedef struct { int64_t tv_sec; int64_t tv_usec; } linux_timeval_t;
 
 extern volatile uint64_t kernel_ticks;           /* kernel/sched.c */
+extern uint64_t tick_step;                       /* by how many the last tick moved it */
+/* in a tick's callback: whether a multiple of n has gone by with this tick */
+static inline int tick_every(unsigned n) { return kernel_ticks % n < tick_step; }
 
 int32_t clock_tai_offset(void);                  /* CLOCK_TAI - CLOCK_REALTIME in s, as adjtimex set it */
 uint64_t mono_ns(void);                          /* kernel/sys/syscall_proc.c */

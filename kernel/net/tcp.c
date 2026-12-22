@@ -1742,7 +1742,7 @@ static int tcp_timer_due(const socket_t *s, uint64_t now)
 void tcp_tick(void)
 {
     /* walks every socket: 100 times a second is plenty */
-    if (kernel_ticks % (TIMER_HZ / 100))
+    if (!tick_every(TIMER_HZ / 100))
         return;
     for (int i = 0; i < gsock_cap; i++) {
         /* Read + pin the slot under gsock_lock: a concurrent close runs
