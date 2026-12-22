@@ -753,6 +753,8 @@ check "c-neighrace"       "OK"                 "$(timeout 60 /bin/test_neighrace
 check "c-netqueue"        "OK"                 "$(timeout 120 /bin/test_netqueue 2>&1 | last)"
 # a frame from outside is taken in at once while the machine sends packets to itself
 check "c-netload"         "OK"                 "$(timeout 60 /bin/test_netload 2>&1 | last)"
+# a received frame interrupts at once, by a message of its own
+check "c-netirq"          "OK"                 "$(timeout 60 /bin/test_netirq 2>&1 | last)"
 check "c-rxcsum"          "OK"                 "$(timeout 60 /bin/test_rxcsum 2>&1 | last)"
 check "c-pagetables"      "OK"                 "$(timeout 60 /bin/test_pagetables 2>&1 | last)"
 check "c-memavail"        "OK"                 "$(timeout 60 /bin/test_memavail 2>&1 | last)"
