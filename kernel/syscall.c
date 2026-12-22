@@ -1116,6 +1116,7 @@ static int syscall_files(long n, const long *a, long *ret)
 	case SYS_ARCH_MKDIRAT:  *ret = sys_mkdirat((int)a[0], (const char*)a[1], (mode_t)a[2]); break;
 	case SYS_ARCH_UNLINKAT: *ret = sys_unlinkat((int)a[0], (const char*)a[1], (int)a[2]); break;
 	case SYS_ARCH_RENAMEAT: *ret = sys_renameat((int)a[0], (const char*)a[1], (int)a[2], (const char*)a[3]); break;
+	case SYS_ARCH_TRUNCATE:  *ret = sys_truncate((const char*)a[0], (off_t)a[1]); break;
 	case SYS_ARCH_FTRUNCATE: *ret = sys_ftruncate((int)a[0], (off_t)a[1]); break;
 	case SYS_ARCH_FCHMOD:   *ret = sys_fchmod((int)a[0], (mode_t)a[1]); break;
 	case SYS_ARCH_FCHMODAT: *ret = sys_fchmodat((int)a[0], (const char*)a[1], (mode_t)a[2]); break;
@@ -1228,7 +1229,6 @@ static int syscall_process(arch_context_t *ctx, long n, const long *a, long *ret
 	case SYS_ARCH_GET_ROBUST_LIST: *ret = sys_get_robust_list((pid_t)a[0], (void**)a[1], (size_t*)a[2]); break;
 	case SYS_ARCH_RT_SIGACTION: *ret = sys_rt_sigaction((int)a[0], (const sigaction_t*)a[1], (sigaction_t*)a[2], (size_t)a[3]); break;
 	case SYS_ARCH_RT_SIGPROCMASK: *ret = sys_rt_sigprocmask((int)a[0], (const uint64_t*)a[1], (uint64_t*)a[2], (size_t)a[3]); break;
-	case SYS_ARCH_VFORK:  *ret = sys_vfork(0, 0); break;
 #ifdef SYS_ARCH_FORK
 	case SYS_ARCH_FORK:   *ret = sys_fork(); break;
 #endif
@@ -1424,8 +1424,8 @@ static int syscall_events_ipc(long n, const long *a, long *ret)
 #ifdef SYS_ARCH_USTAT
 	case SYS_ARCH_USTAT:     *ret = sys_ustat((unsigned int)a[0], (void*)a[1]); break;
 	case SYS_ARCH_SYSFS:     *ret = sys_sysfs((int)a[0], (uint64_t)a[1], (uint64_t)a[2]); break;
-	case SYS_ARCH_VHANGUP:   *ret = sys_vhangup(); break;
 #endif
+	case SYS_ARCH_VHANGUP:   *ret = sys_vhangup(); break;
 #ifdef SYS_ARCH_STATFS64
 	case SYS_ARCH_STATFS64:  *ret = sys_statfs((const char*)a[0], (unsigned long)a[1], (void*)a[2]); break;
 	case SYS_ARCH_FSTATFS64: *ret = sys_fstatfs((int)a[0], (unsigned long)a[1], (void*)a[2]); break;

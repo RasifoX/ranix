@@ -89,6 +89,7 @@ typedef struct {
 #define SYS_ARCH_MOUNT             40
 #define SYS_ARCH_STATFS            43
 #define SYS_ARCH_FSTATFS           44
+#define SYS_ARCH_TRUNCATE          45
 #define SYS_ARCH_FTRUNCATE         46
 #define SYS_ARCH_FALLOCATE         47
 #define SYS_ARCH_FACCESSAT         48
@@ -102,7 +103,7 @@ typedef struct {
 #define SYS_ARCH_FCHOWN            55
 #define SYS_ARCH_OPENAT            56
 #define SYS_ARCH_CLOSE             57
-#define SYS_ARCH_VFORK             58
+#define SYS_ARCH_VHANGUP           58
 #define SYS_ARCH_PIPE2             59
 #define SYS_ARCH_GETDENTS64        61
 #define SYS_ARCH_LSEEK             62
@@ -256,6 +257,7 @@ typedef struct {
 #define SYS_ARCH_UMASK             166
 #define SYS_ARCH_PRCTL             167
 #define SYS_ARCH_GETTIMEOFDAY      169
+#define SYS_ARCH_SETTIMEOFDAY      170
 #define SYS_ARCH_GETPID            172
 #define SYS_ARCH_GETPPID           173
 #define SYS_ARCH_GETUID            174
@@ -355,7 +357,6 @@ typedef struct {
 #define SYS_ARCH_IO_URING_SETUP    425
 #define SYS_ARCH_IO_URING_ENTER    426
 #define SYS_ARCH_IO_URING_REGISTER 427
-#define SYS_ARCH_FORK              1079 /* not a real AArch64 syscall; clone handles it */
 
 /* The generic ABI has none of the legacy calls (kernel/asess.c's allow table);
  * -1 is a number no call has */
