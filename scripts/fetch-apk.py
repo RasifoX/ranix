@@ -9,7 +9,8 @@ the newest build of a stable branch, so a version written down here would stop
 downloading with the next one. The file is checked against the index (sha1 of
 its control part) and the control part (sha256 of the data) before it becomes
 OUT. The index is kept beside OUT for an hour, for the next package; when it
-names a file that is gone meanwhile, a new one is fetched, once.
+names a file that is gone meanwhile, a new one is fetched, once. APK_MIRROR in
+the environment names another mirror.
 """
 import base64
 import hashlib
@@ -22,7 +23,7 @@ import urllib.error
 import urllib.request
 import zlib
 
-BASE = 'https://dl-cdn.alpinelinux.org/alpine/v3.21/main/'
+BASE = os.environ.get('APK_MIRROR', 'https://dl-cdn.alpinelinux.org/alpine/v3.21/main/')
 
 
 def get(url):
@@ -48,9 +49,9 @@ def members(data):
         data = data[size:]
 
 
-def index(arch, path):
-    """name -> (version, checksum) of the repository's packages."""
-    if not os.path.exists(path) or time.time() - os.path.getmtime(path) > 3600:
+def index(arch, path, new=False):
+    """name -> (version, checksum) of the repository's packages; new: as they are now."""
+    if new or not os.path.exists(path) or time.time() - os.path.getmtime(path) > 3600:
         put(path, get(BASE + arch + '/APKINDEX.tar.gz'))
     with tarfile.open(path) as t:
         text = t.extractfile('APKINDEX').read().decode()
@@ -77,8 +78,7 @@ def download(arch, name, listing):
     except urllib.error.HTTPError as e:
         if e.code != 404:
             raise
-    os.unlink(listing)
-    version, checksum = index(arch, listing)[name]
+    version, checksum = index(arch, listing, new=True)[name]   # over the old one: another fetch may read it
     return version, checksum, get(url % version)
 
 
@@ -105,5 +105,5 @@ try:
         versions(sys.argv[2:])
     else:
         fetch(*sys.argv[1:])
-except (OSError, KeyError, ValueError) as e:
+except (OSError, EOFError, LookupError, ValueError, tarfile.TarError, zlib.error) as e:   # not a package, or cut short
     sys.exit('ERROR: %s: %r' % (' '.join(sys.argv[1:3]), e))

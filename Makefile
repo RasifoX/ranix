@@ -1485,6 +1485,11 @@ cmdlinedoc:
 	@sh tests/cmdline_doc.sh
 .PHONY: cmdlinedoc
 
+# scripts/fetch-apk.py against a mirror of its own: no network
+fetchapktest:
+	@python3 -I tests/host_fetchapk.py
+.PHONY: fetchapktest
+
 # the AEAD, hash and key exchange of kernel/lib, built twice: with 128-bit integers and without
 HOST_CRYPTO_SRCS = kernel/lib/chacha20.c kernel/lib/poly1305.c kernel/lib/chacha20poly1305.c kernel/lib/blake2s.c kernel/lib/curve25519.c
 
