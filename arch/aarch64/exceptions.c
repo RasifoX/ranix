@@ -2,131 +2,209 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
-    #include <arch/aarch64/exceptions.h>
-    #include <kernel/kprintf.h>
-    #include <kernel/proc.h>
-    #include <kernel/hal.h>
-    #include <kernel/extable.h>
-    #include <kernel/mm/vm.h>
-    #include <asm/cpu.h>
+#include <arch/aarch64/exceptions.h>
+#include <kernel/kprintf.h>
+#include <kernel/proc.h>
+#include <kernel/hal.h>
+#include <kernel/extable.h>
+#include <kernel/ptrace.h>
+#include <kernel/syscall.h>
+#include <kernel/mm/vm.h>
+#include <asm/cpu.h>
+#include <asm/mmu.h>
+#include <asm/esr.h>
 
+void exceptions_init(void)
+{
+	uint64_t vbar = (uint64_t)exception_vectors;
+	if (vbar & 0x7FF)
+		kpanic("vector table not 2048-byte aligned");
+	__asm__ volatile("msr vbar_el1, %0; isb" :: "r"(vbar));
+	/* the debug registers come up with any value, and their lock closed: open
+	 * it, with no breakpoint, watchpoint or step on, so a step can be armed */
+	__asm__ volatile("msr mdscr_el1, xzr\n msr osdlr_el1, xzr\n msr oslar_el1, xzr\n isb");
+}
 
-    void exceptions_init(void)
-    {
-        uint64_t vbar = (uint64_t)exception_vectors;
-        if (vbar & 0x7FF)
-            kpanic("vector table not 2048-byte aligned");
-        __asm__ volatile("msr vbar_el1, %0; isb" :: "r"(vbar));
-    }
+/* ESR_EL1 exception class descriptions */
+static const char *ec_name(uint32_t ec)
+{
+	switch (ec) {
+	case EC_UNKNOWN:   return "undefined instruction";
+	case EC_WFX:       return "WF* trap";
+	case EC_FP_ACCESS: return "SVE/SIMD access";
+	case EC_ILLEGAL:   return "illegal execution state";
+	case EC_SVC64:     return "SVC (AArch64)";
+	case EC_SYSREG:    return "system register access";
+	case EC_IABT_EL0:  return "instruction abort (EL0)";
+	case EC_IABT_EL1:  return "instruction abort (EL1)";
+	case EC_PC_ALIGN:  return "PC alignment fault";
+	case EC_DABT_EL0:  return "data abort (EL0)";
+	case EC_DABT_EL1:  return "data abort (EL1)";
+	case EC_SP_ALIGN:  return "SP alignment fault";
+	case EC_FP_EXC:    return "floating-point exception";
+	case EC_SERROR:    return "SError";
+	case EC_BP_EL0:    return "breakpoint (EL0)";
+	case EC_BP_EL1:    return "breakpoint (EL1)";
+	case EC_STEP_EL0:  return "software step (EL0)";
+	case EC_STEP_EL1:  return "software step (EL1)";
+	case EC_WP_EL0:    return "watchpoint (EL0)";
+	case EC_WP_EL1:    return "watchpoint (EL1)";
+	case EC_BRK64:     return "BRK";
+	default:           return "unknown";
+	}
+}
 
-    /* ESR_EL1 exception class descriptions */
-    static const char *ec_name(uint32_t ec)
-    {
-        switch (ec) {
-        case 0x01: return "WF* trap";
-        case 0x07: return "SVE/SIMD access";
-        case 0x0E: return "illegal execution state";
-        case 0x15: return "SVC (AArch64)";
-        case 0x20: return "instruction abort (EL0)";
-        case 0x21: return "instruction abort (EL1)";
-        case 0x22: return "PC alignment fault";
-        case 0x24: return "data abort (EL0)";
-        case 0x25: return "data abort (EL1)";
-        case 0x26: return "SP alignment fault";
-        case 0x30: return "breakpoint (EL0)";
-        case 0x31: return "breakpoint (EL1)";
-        case 0x32: return "software step (EL0)";
-        case 0x33: return "software step (EL1)";
-        case 0x34: return "watchpoint (EL0)";
-        case 0x35: return "watchpoint (EL1)";
-        default:   return "unknown";
-        }
-    }
+/* An abort the memory code can answer: a page that is not there, or a write
+ * to one mapped read-only (copy on write). A read or a fetch refused on a page
+ * that is there stays refused: coming back for it would fault for ever.
+ * Returns vm_handle_fault_irq's answer. */
+static int abort_resolve(arch_context_t *tf, uint64_t esr, uint64_t far)
+{
+	/* cache maintenance reports itself as a write; it needs only read access */
+	int is_write = (esr & ESR_WNR) && !(esr & ESR_CM) && ESR_EC(esr) != EC_IABT_EL0;
+	if (!FSC_IS_TRANSLATION(esr) && !(FSC_IS_PERMISSION(esr) && is_write)) return -1;
+	uint64_t t0 = slowsys_on > 0 ? slowsys_ns() : 0;
+	int r = vm_handle_fault_irq(far, is_write, (tf->spsr & PSTATE_I) == 0);
+	if (t0) { process_t *p = task_current(); if (p) { p->ss_faults++; p->ss_fault_ns += slowsys_ns() - t0; } }
+	return r;
+}
 
-    void sync_dispatch(arch_context_t *tf)
-    {
-        uint64_t esr, elr, far;
-        __asm__ volatile("mrs %0, esr_el1"  : "=r"(esr));
-        __asm__ volatile("mrs %0, elr_el1"  : "=r"(elr));
-        __asm__ volatile("mrs %0, far_el1"  : "=r"(far));
+/* The signal an exception from EL0 stands for */
+typedef struct {
+	int sig, code;
+	uint64_t addr;   /* si_addr */
+	uint64_t esr;    /* what the frame's esr_context says; 0: no record */
+} user_fault_t;
 
-        uint32_t ec  = (uint32_t)(esr >> 26) & 0x3F;
-        uint32_t iss = (uint32_t)(esr & 0x1FFFFFF);
+/* A data or instruction abort the memory code refused */
+static user_fault_t abort_signal(uint64_t esr, uint64_t far, int resolved)
+{
+	user_fault_t f = { SIGSEGV, SEGV_MAPERR, far, esr };
+	uint32_t fsc = ESR_FSC(esr);
+	if (far >= ARCH_USER_VA_END) {
+		/* nothing about the kernel's addresses: always "not mapped" at level 0 */
+		uint64_t keep = ESR_EC(esr) == EC_IABT_EL0 ? 0 : ESR_CM | ESR_WNR;
+		f.esr = (esr & (ESR_EC_MASK | ESR_IL | keep)) | FSC_TRANSLATION_L0;
+	} else if (resolved == VM_FAULT_SIGBUS) {
+		f.sig = SIGBUS; f.code = 2 /* BUS_ADRERR */;             /* past a file's end */
+	} else if (fsc == FSC_ALIGNMENT) {
+		f.sig = SIGBUS; f.code = 1 /* BUS_ADRALN */;
+	} else if (fsc == FSC_EXTERNAL || fsc == FSC_PARITY) {
+		f.sig = SIGBUS; f.code = 3 /* BUS_OBJERR */;
+	} else {
+		f.code = vm_segv_code(task_current()->vm, far, FSC_IS_PERMISSION(esr));
+	}
+	return f;
+}
 
-        int fault_bus = 0;   /* past a regular file's end: SIGBUS, as x86 (c1232) */
-        if (ec == 0x20 || ec == 0x24 || ec == 0x25) {
-            int is_write = (iss & (1 << 6)) != 0;
-            uint32_t dfsc = iss & 0x3F;
-            /* Translation fault (0x04-0x07) or Permission fault (0x0C-0x0F) */
-            if ((dfsc >= 0x04 && dfsc <= 0x07) || (dfsc >= 0x0C && dfsc <= 0x0F)) {
-                int fr = vm_handle_fault_irq(far, is_write, (tf->spsr & 0x80) == 0);   /* PSTATE.I */
-                if (fr == 0) return;
-                fault_bus = fr == VM_FAULT_SIGBUS;
-            }
-        }
+/* FPE_ code of a trapped floating-point exception (ESR: which are valid, and which) */
+static int fpe_code(uint64_t esr)
+{
+	if (!(esr & (1UL << 23))) return 14;   /* FPE_FLTUNK: the CPU does not say */
+	if (esr & 1)  return 7;    /* FPE_FLTINV */
+	if (esr & 2)  return 3;    /* FPE_FLTDIV */
+	if (esr & 4)  return 4;    /* FPE_FLTOVF */
+	if (esr & 8)  return 5;    /* FPE_FLTUND */
+	if (esr & 16) return 6;    /* FPE_FLTRES */
+	return 14;
+}
 
-        process_t *p = task_current();
+static user_fault_t user_fault(arch_context_t *tf, uint64_t esr, uint64_t far, int resolved)
+{
+	switch (ESR_EC(esr)) {
+	case EC_IABT_EL0:
+	case EC_DABT_EL0:
+		return abort_signal(esr, far, resolved);
+	case EC_PC_ALIGN:
+		return (user_fault_t){ SIGBUS, 1 /* BUS_ADRALN */, far, esr };
+	case EC_SP_ALIGN:   /* far_el1 says nothing for this one */
+		return (user_fault_t){ SIGBUS, 1 /* BUS_ADRALN */, tf->sp, esr };
+	case EC_BRK64:
+		return (user_fault_t){ SIGTRAP, 1 /* TRAP_BRKPT */, tf->elr, 0 };
+	case EC_BP_EL0:
+		return (user_fault_t){ SIGTRAP, 4 /* TRAP_HWBKPT */, tf->elr, 0 };
+	case EC_WP_EL0:
+		return (user_fault_t){ SIGTRAP, 4 /* TRAP_HWBKPT */, far, 0 };
+	case EC_FP_EXC:
+		return (user_fault_t){ SIGFPE, fpe_code(esr), tf->elr, 0 };
+	default:            /* undefined, privileged, or of an extension that is not on */
+		return (user_fault_t){ SIGILL, 1 /* ILL_ILLOPC */, tf->elr, 0 };
+	}
+}
 
-        /* Classify by the faulting exception level (SPSR), NOT by the ELR value:
-         * a kernel control-flow corruption can branch to a low (user-range)
-         * address, and keying off "elr < kernel base" would misreport that EL1
-         * fault as a user segfault and kill a random process instead of panicking.
-         * EL0 fault → the process's signal (task_force_fault); EL1 → fall through
-         * to panic_report. */
-        if ((tf->spsr & 0xF) == 0) {
-            /* the signal first: the log names it */
-            int sig = SIGSEGV, code = 0x80;   /* SI_KERNEL */
-            uint64_t addr = far;
-            if (ec == 0x20 || ec == 0x24) {
-                uint32_t dfsc = iss & 0x3F;
-                code = (dfsc >= 0x0C && dfsc <= 0x0F) ? 2 /* SEGV_ACCERR */ : 1 /* SEGV_MAPERR */;
-                if (fault_bus) { sig = SIGBUS; code = 2 /* BUS_ADRERR */; }
-            } else if (ec == 0x22 || ec == 0x26) {
-                sig = SIGBUS;  code = 1 /* BUS_ADRALN */;
-            } else if (ec == 0x00 || ec == 0x0E) {
-                sig = SIGILL;  code = 1 /* ILL_ILLOPC */;  addr = elr;
-            } else if (ec == 0x3C) {
-                sig = SIGTRAP; code = 1 /* TRAP_BRKPT */;  addr = elr;
-            }
-            kprintf(KERN_WARN "fault: %s pid=%d (%s) elr=0x%llx far=0x%llx ec=0x%x iss=0x%x\n",
-                    sig_fault_label(sig), (int)p->pid, p->name, elr, far, ec, iss);
-            kprintf(KERN_WARN "fault: x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx\n",
-                    tf->regs[0], tf->regs[1], tf->regs[2], tf->regs[3]);
-            kprintf(KERN_WARN "fault: x20=0x%llx x21=0x%llx fp=0x%llx lr=0x%llx sp=0x%llx\n",
-                    tf->regs[20], tf->regs[21], tf->regs[29], tf->regs[30], tf->sp);
-            {
-              uint64_t fpa = (p && p->vm) ? arch_vm_get_paddr(p->vm->root, far & ~0xFFFUL) : 0;
-              int hasvma = 0;
-              for (vma_t *v = (p && p->vm) ? p->vm->vmas : 0; v; v = v->next)
-                  if (far >= v->vaddr && far < v->vaddr + v->size) { hasvma = 1; break; }
-              kprintf(KERN_WARN "fault: far pte_pa=0x%llx vma=%d\n", fpa, hasvma); }
-            /* Walk frame pointer chain to get call stack */
-            uint64_t fp = tf->regs[29];
-            for (int _i = 0; _i < 6 && fp && fp < 0xFFFF000000000000UL && (fp & 7) == 0; _i++) {
-                /* The faulting fp may itself be the bad pointer — never deref it
-                 * blind, or the stack walk faults in EL1 and turns a survivable
-                 * user segfault into a kernel panic. */
-                if (!access_ok((void *)fp, 16) || !user_pages_mapped((void *)fp, 16)) break;
-                uaccess_begin();
-                uint64_t saved_fp  = *(uint64_t *)fp;
-                uint64_t saved_lr  = *(uint64_t *)(fp + 8);
-                uaccess_end();
-                kprintf(KERN_WARN "fault: frame[%d] fp=0x%llx lr=0x%llx\n", _i, saved_fp, saved_lr);
-                if (!saved_fp || saved_fp == fp) break;
-                fp = saved_fp;
-            }
-            task_force_fault(tf, sig, code, addr, esr, ec);
-            return;
-        }
+/* What a program that dies of a fault was doing */
+static void user_fault_log(const arch_context_t *tf, int sig, uint64_t esr, uint64_t far)
+{
+	process_t *p = task_current();
+	kprintf(KERN_WARN "fault: %s pid=%d (%s) elr=0x%llx far=0x%llx esr=0x%llx (%s)\n",
+	        sig_fault_label(sig), (int)p->pid, p->name, tf->elr, far, esr, ec_name(ESR_EC(esr)));
+	kprintf(KERN_WARN "fault: x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx\n",
+	        tf->regs[0], tf->regs[1], tf->regs[2], tf->regs[3]);
+	kprintf(KERN_WARN "fault: x8=0x%llx fp=0x%llx lr=0x%llx sp=0x%llx\n",
+	        tf->regs[8], tf->regs[29], tf->regs[30], tf->sp);
+	uint64_t fp = tf->regs[29];
+	for (int i = 0; i < 6; i++) {   /* the callers, by the frame records */
+		uint64_t rec[2];
+		if ((fp & 7) || copy_from_user(rec, (void *)fp, sizeof rec)) break;
+		kprintf(KERN_WARN "fault: frame[%d] fp=0x%llx lr=0x%llx\n", i, rec[0], rec[1]);
+		if (rec[0] <= fp) break;
+		fp = rec[0];
+	}
+}
 
-        unsigned long fixup = search_extable(elr);
-        if (fixup) {
-            tf->elr = fixup;
-            return;
-        }
+/* An exception from EL0 that is no system call and no page to bring in */
+static void user_exception(arch_context_t *tf, uint64_t esr, uint64_t far, int resolved)
+{
+	uint32_t ec = ESR_EC(esr);
+	if (ec == EC_STEP_EL0) {        /* one instruction of a traced task has run */
+		ptrace_trap(2 /* TRAP_TRACE */);
+		return;
+	}
+	if (ec == EC_BRK64 && ptrace_trap(1 /* TRAP_BRKPT */)) return;
 
-        panic_report(ec_name(ec), tf);
-    }
+	user_fault_t f = user_fault(tf, esr, far, resolved);
+	if (task_fault_fatal(f.sig)) user_fault_log(tf, f.sig, esr, far);
+	task_force_fault(tf, f.sig, f.code, f.addr, f.esr, ec);
+}
+
+void sync_dispatch(arch_context_t *tf)
+{
+	uint64_t esr, far;
+	__asm__ volatile("mrs %0, esr_el1" : "=r"(esr));
+	__asm__ volatile("mrs %0, far_el1" : "=r"(far));
+	uint32_t ec = ESR_EC(esr);
+	int resolved = -1;
+
+	/* The exception level it came from (SPSR) decides, NOT the ELR's value: a
+	 * kernel control-flow corruption can branch to a low (user-range) address,
+	 * and that EL1 fault must panic, not kill whatever process runs. */
+	if (CTX_FROM_USER(tf)) task_current()->uctx = tf;
+
+	if (ec == EC_IABT_EL0 || ec == EC_DABT_EL0 || ec == EC_DABT_EL1) {
+		resolved = abort_resolve(tf, esr, far);
+		if (resolved == 0) return;
+	}
+	if (CTX_FROM_USER(tf)) {
+		user_exception(tf, esr, far, resolved);
+		return;
+	}
+
+	unsigned long fixup = search_extable(tf->elr);
+	if (fixup) {
+		tf->elr = fixup;
+		return;
+	}
+	panic_report(ec_name(ec), tf);
+}
+
+/* An exception no vector is meant to take: an SError (the machine's own report
+ * of a lost write or a memory error), an FIQ, or AArch32 code. */
+void bad_vector(arch_context_t *tf)
+{
+	uint64_t esr;
+	__asm__ volatile("mrs %0, esr_el1" : "=r"(esr));
+	panic_report(ec_name(ESR_EC(esr)), tf);
+}
 
 /* ── panic screen: what a fault looks like here ─────────────────────────── */
 static uint64_t panic_esr, panic_far;

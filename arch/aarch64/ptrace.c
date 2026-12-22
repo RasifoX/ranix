@@ -21,14 +21,25 @@ int arch_ptrace_set_regs(process_t *t, arch_context_t *c, const ptrace_regs_t *u
 	for (int i = 0; i < 31; i++) c->regs[i] = ur->regs[i];
 	c->sp   = ur->sp;
 	c->elr  = ur->pc;
-	/* keep only NZCV; force EL0t + IRQs-enabled so SETREGS can't make the
-	 * tracee eret into EL1 (local root). Same sanitize as rt_sigreturn. */
-	c->spsr = ur->pstate & 0xF0000000UL;
+	/* EL0 with interrupts on, whatever was written: SETREGS must not make the
+	 * tracee eret into EL1. The same bits as rt_sigreturn keeps. */
+	c->spsr = ur->pstate & PSTATE_USER_BITS;
 	return 0;
 }
 
-/* software step (MDSCR_EL1.SS) is not wired yet: TODO */
-void arch_ptrace_single_step(arch_context_t *c, int on) { (void)c; (void)on; }
+/* Software step: with MDSCR_EL1.SS on, an eret to EL0 with PSTATE.SS set runs
+ * one instruction and traps. The register is this CPU's, so each return to user
+ * mode (all of them pass here) sets it for the task that returns. */
+#define MDSCR_SS 1UL
+void arch_ptrace_single_step(arch_context_t *c, int on)
+{
+	uint64_t m, want;
+	__asm__ volatile("mrs %0, mdscr_el1" : "=r"(m));
+	want = on ? m | MDSCR_SS : m & ~MDSCR_SS;
+	if (want != m) __asm__ volatile("msr mdscr_el1, %0; isb" :: "r"(want));
+	if (on) c->spsr |= PSTATE_SS;
+	else    c->spsr &= ~PSTATE_SS;
+}
 
 /* the Q registers are not handed to a tracer yet */
 void *arch_ptrace_fpregs(process_t *t, arch_context_t *c, size_t *len) { (void)t; (void)c; *len = 0; return 0; }

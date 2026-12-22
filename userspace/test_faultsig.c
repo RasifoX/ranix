@@ -50,6 +50,40 @@ static void skip(int s, siginfo_t *si, void *ucv)
 	uc->uc_mcontext.gregs[REG_RIP] += 2;
 	got_sig = -1;
 }
+#elif defined(__aarch64__)
+#define UD() __asm__ volatile(".inst 0x00000000")
+static void skip(int s, siginfo_t *si, void *ucv)
+{
+	(void)s; (void)si;
+	((ucontext_t *)ucv)->uc_mcontext.pc += 4;
+	got_sig = -1;
+}
+
+static int arm64_faults(void)
+{
+	catch(SIGTRAP); catch(SIGBUS);
+	got_sig = 0;
+	if (!sigsetjmp(jb, 1)) { __asm__ volatile("brk #7"); WANT(0); }
+	WANT(got_sig == SIGTRAP && got_code == TRAP_BRKPT && got_addr);
+
+	static uint64_t w[4];
+	void *odd = (char *)w + 4;
+	got_sig = 0;
+	if (!sigsetjmp(jb, 1)) { uint64_t v; __asm__ volatile("ldxr %0, [%1]" : "=r"(v) : "r"(odd)); WANT(0); }
+	WANT(got_sig == SIGBUS && got_code == BUS_ADRALN && got_addr == odd);
+
+	void *pc = (void *)((uintptr_t)skip + 2);
+	got_sig = 0;
+	if (!sigsetjmp(jb, 1)) { __asm__ volatile("br %0" :: "r"(pc)); WANT(0); }
+	WANT(got_sig == SIGBUS && got_code == BUS_ADRALN && got_addr == pc);
+
+	/* cache maintenance reports itself as a write; a read-only page takes it */
+	char *ro = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	got_sig = 0;
+	if (!sigsetjmp(jb, 1)) __asm__ volatile("dc cvau, %0\n dsb ish\n ic ivau, %0\n dsb ish\n isb" :: "r"(ro + 128));
+	WANT(got_sig == 0);
+	return 0;
+}
 #elif defined(__mips__)
 #define UD() __asm__ volatile(".word 0xec000000")   /* opcode 59: reserved in MIPS32 r1/r2 */
 #else
@@ -85,9 +119,32 @@ int main(void)
 	if (!sigsetjmp(jb, 1)) { ro[8] = 1; WANT(0); }
 	WANT(got_sig == SIGSEGV && got_code == SEGV_ACCERR && got_addr == ro + 8);
 
+	/* mapped, only not for this: a guard page, and data run as code. The second
+	 * came back to the instruction for ever on aarch64. Nothing is said about
+	 * the kernel's addresses. */
+	char *no = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	got_sig = 0;
+	if (!sigsetjmp(jb, 1)) { (void)*(volatile char *)(no + 4); WANT(0); }
+	WANT(got_sig == SIGSEGV && got_code == SEGV_ACCERR && got_addr == no + 4);
+#ifndef __mips__                     /* no execute bit there */
+	char *data = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	data[0] = 1;
+	got_sig = 0;
+	if (!sigsetjmp(jb, 1)) { ((void (*)(void))data)(); WANT(0); }
+	WANT(got_sig == SIGSEGV && got_code == SEGV_ACCERR && got_addr == data);
+	char *kern = (char *)0xffff800000001000UL;
+	got_sig = 0;
+	if (!sigsetjmp(jb, 1)) { (void)*(volatile char *)kern; WANT(0); }
+	WANT(got_sig == SIGSEGV && got_code == SEGV_MAPERR && got_addr == kern);
+#endif
+
 	got_sig = 0;
 	if (!sigsetjmp(jb, 1)) { UD(); WANT(0); }
 	WANT(got_sig == SIGILL);
+	WANT(got_addr != NULL);
+#if defined(__aarch64__)
+	WANT(arm64_faults() == 0);
+#endif
 
 #if defined(__x86_64__)              /* aarch64 integer division does not trap */
 	got_sig = 0;
@@ -100,7 +157,7 @@ int main(void)
 	if (!sigsetjmp(jb, 1)) { *(volatile int *)0x10 = 1; WANT(0); }
 	WANT(got_sig == SIGSEGV);
 
-#if defined(__x86_64__)              /* aarch64 passes no ucontext yet */
+#ifndef __mips__
 	struct sigaction sa;
 	memset(&sa, 0, sizeof sa);
 	sa.sa_sigaction = skip;

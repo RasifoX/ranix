@@ -9,5 +9,6 @@
 
 void exceptions_init(void);
 void sync_dispatch(arch_context_t *tf);
+void bad_vector(arch_context_t *tf);
 
 #endif

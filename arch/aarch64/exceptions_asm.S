@@ -346,5 +346,9 @@ sync_handler:
 	restore_trapframe
 	eret
 
+/* an SError, an FIQ, or an exception from AArch32: nothing to resume, say so */
 default_handler:
-	b default_handler
+	save_trapframe
+	mov  x0, sp
+	bl   bad_vector
+	b    .
