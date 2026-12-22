@@ -909,7 +909,7 @@ int task_has_actionable_signal_but(uint64_t but)
 	return 0;
 }
 
-static void signal_dispatch_one(arch_context_t *tf);
+static int signal_dispatch_one(arch_context_t *tf);
 
 /* Take the lowest signal of `set` pending on p, or left on its thread group when
  * every thread blocked it. Returns it, 0 if none; *have says si was filled in. */
@@ -1052,7 +1052,9 @@ void signal_dispatch(arch_context_t *tf)
 		cgroup_handle_high();
 		irq_restore(irqf);
 	}
-	signal_dispatch_one(tf);
+	/* a task that slept in a stop has had signals meanwhile, the SIGKILL that ended
+	 * the stop among them: on to user mode it went on to its next call first */
+	while (signal_dispatch_one(tf)) ;
 	p = task_current();
 	/* rseq: after a switch away (here too, if a stop slept above). A bad area
 	 * leaves a forced SIGSEGV, which goes out now, before user mode, as on Linux */
@@ -1230,13 +1232,15 @@ static int sig_no_handler(arch_context_t *tf, process_t *p, int sig, void (*hand
 }
 
 
-static void signal_dispatch_one(arch_context_t *tf)
+/* One signal on the way to user mode. 1: it left the frame as it was (ignored,
+ * dropped by the tracer, a stop that is over), so another may go out now. */
+static int signal_dispatch_one(arch_context_t *tf)
 {
 	arch_get_cpu_ctx()->wd_where = "signal_dispatch";
 	/* Only deliver signals when returning to user space */
-	if (!CTX_FROM_USER(tf)) return;
+	if (!CTX_FROM_USER(tf)) return 0;
 	process_t *p = task_current();
-	if (!p) return;
+	if (!p) return 0;
 
 	/* Catch a kernel-stack overflow in the same trap that caused it. */
 	kstack_check();
@@ -1252,19 +1256,19 @@ static void signal_dispatch_one(arch_context_t *tf)
 
 	sigqueue_t si;
 	int sig = sig_take_next(p, &si);
-	if (!sig) return;
+	if (!sig) return 0;
 
 	/* A traced task shows the tracer each signal first; stops have their own path */
 	if (p->tracer && sig != SIGKILL && !(sig == SIGSTOP || sig_default_stop(sig))) {
 		int s2 = ptrace_signal_stop(tf, sig, &si);   /* fills si for s2 */
-		if (!s2) return;              /* the tracer dropped it */
+		if (!s2) return 1;            /* the tracer dropped it */
 		sig = s2;
 	}
 
 	sigaction_t *sa = &p->sighand->actions[sig - 1];
 	void (*handler)(int) = sa->sa_handler;
 
-	if (sig_no_handler(tf, p, sig, handler)) return;
+	if (sig_no_handler(tf, p, sig, handler)) return 1;
 	arch_get_cpu_ctx()->wd_where = "sig:frame";
 	p->resume_end = 0;   /* the handler's own calls start afresh */
 
@@ -1306,4 +1310,5 @@ static void signal_dispatch_one(arch_context_t *tf)
 		rseq_bad = 1;
 	}
 	if (rseq_bad) signal_dispatch_one(tf);
+	return 0;
 }

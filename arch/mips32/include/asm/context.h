@@ -38,6 +38,7 @@ typedef struct {
  * with a3 = 1 */
 void mips_syscall_ret(arch_context_t *ctx, long v);
 #define CTX_SYSCALL_RET(ctx, v) mips_syscall_ret((ctx), (long)(v))
+#define CTX_SYSCALL_RESULT(ctx) ((long)(ctx)->regs[2])   /* what a call its tracer skips returns */
 #define CTX_SYSCALL_IP(ctx)     ((ctx)->epc)   /* just past the syscall instruction */
 /* the return register as the call was made: v0 held the number */
 #define CTX_SYSCALL_ROLLBACK(nr, arg0)  (nr)

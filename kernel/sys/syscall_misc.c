@@ -2381,15 +2381,15 @@ static long seccomp_install(process_t *p, uint64_t fprog_uptr, unsigned flags)
 
 /* SECCOMP_GET_ACTION_AVAIL: 0 when a filter can return the action and get what it
  * stands for. libseccomp asks before it builds a filter, and systemd's
- * SystemCallFilter= starts no service without KILL_PROCESS. TRACE and USER_NOTIF
- * can be returned too, but nobody would hear them here: not available. */
+ * SystemCallFilter= starts no service without KILL_PROCESS. USER_NOTIF can be
+ * returned too, but nobody would hear it here: not available. */
 static long seccomp_action_avail(uint64_t uptr)
 {
 	uint32_t act;
 	if (copy_from_user(&act, (void *)(uintptr_t)uptr, sizeof act)) return -EFAULT;
 	switch (act) {
 	case SECCOMP_RET_KILL_PROCESS: case SECCOMP_RET_KILL_THREAD: case SECCOMP_RET_TRAP:
-	case SECCOMP_RET_ERRNO: case SECCOMP_RET_LOG: case SECCOMP_RET_ALLOW:
+	case SECCOMP_RET_ERRNO: case SECCOMP_RET_TRACE: case SECCOMP_RET_LOG: case SECCOMP_RET_ALLOW:
 		return 0;
 	}
 	return -EOPNOTSUPP;

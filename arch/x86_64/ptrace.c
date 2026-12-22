@@ -57,6 +57,7 @@ int arch_ptrace_set_regs(process_t *t, arch_context_t *c, const ptrace_regs_t *u
 	 * grant I/O privilege in the tracee. */
 	c->rflags = (ur->eflags & 0x00000CD5UL) | 0x202UL;
 	c->rsp = ur->rsp;
+	if (t->in_syscall) t->last_syscall = (int)ur->orig_rax;   /* the call about to run; -1: none */
 	return 0;
 }
 

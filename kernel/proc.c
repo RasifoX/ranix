@@ -1803,12 +1803,14 @@ static void exit_kill_pidns(process_t *p, pid_namespace_t *exit_pidns)
 		}
 }
 
-/* Under sched_lock: whatever p was tracing runs free. */
+/* Under sched_lock: whatever p was tracing runs free, or dies with it if it
+ * asked for that (PTRACE_O_EXITKILL). */
 static void exit_free_tracees(process_t *p)
 {
 	for (process_t *c = proctab[0]->next; c && c != proctab[0]; c = c->next)
 		if (c->tracer == (pid_t)p->pid) {       /* its tracer is gone: run free */
 			c->tracer = 0;
+			if (c->ptrace_options & PTRACE_O_EXITKILL) c->sig_pending |= SIG_BIT(SIGKILL);
 			c->ptrace_opts = c->ptrace_options = 0;
 			c->ptrace_stop = 0;
 			c->ptrace_in_syscall = 0;
@@ -1877,10 +1879,11 @@ void task_exit(void)
 	tty_task_gone(p->pid);
 	if (p->state == PROC_DEAD || p->state == PROC_ZOMBIE) exit_again(p);
 	init_exit_check(p);
-	p->exiting = 1;
-	vfork_release(p);
 	if (p->killed_by_sig && !p->group_exiting)
 		task_group_exit(p, p->exit_code, 1);
+	ptrace_exit_stop(p);
+	p->exiting = 1;
+	vfork_release(p);
 	/* release the process's fcntl record locks: they are the thread group's,
 	 * so only the last thread using its fd table lets them go */
 	if (!p->fds || (int32_t)p->fds->refcount <= 1)

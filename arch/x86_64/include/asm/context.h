@@ -45,6 +45,7 @@ typedef struct {
 #define CTX_SYSCALL_ARG4(ctx)   ((ctx)->r8)
 #define CTX_SYSCALL_ARG5(ctx)   ((ctx)->r9)
 #define CTX_SYSCALL_RET(ctx, v) ((ctx)->rax = (uint64_t)(long)(v))
+#define CTX_SYSCALL_RESULT(ctx) ((long)(ctx)->rax)   /* what a call its tracer skips returns */
 #define CTX_SYSCALL_IP(ctx)     ((ctx)->rip)   /* just past the syscall instruction */
 /* the return register as the call was made (Linux syscall_rollback): rax held the number */
 #define CTX_SYSCALL_ROLLBACK(nr, arg0)  (nr)

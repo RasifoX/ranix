@@ -3196,6 +3196,7 @@ static long sys_vfork(uint64_t newsp, uint64_t flags)
 	         /* Chromium shares its root; namespace flags make them as fork does */
 	         : (long)proc_fork(flags & (CLONE_FS | CLONE_NEW_ANY), newsp);
 	if (pid < 0) { p->vfork_pending = 0; return pid; }
+	ptrace_event_stop(p);            /* before the wait: the tracer is to let the child go first */
 	while (!task_has_actionable_signal()) {
 		/* checked under the lock task_wake takes, so the release cannot slip
 		 * between the test and the sleep; no deadline, no tick sweep */
@@ -3204,6 +3205,7 @@ static long sys_vfork(uint64_t newsp, uint64_t flags)
 		task_sleep_locked(f);
 	}
 	p->vfork_pending = 0;
+	ptrace_vfork_done(p);
 	return pid;
 }
 

@@ -19,8 +19,8 @@ void arch_ptrace_get_regs(const process_t *t, const arch_context_t *c, ptrace_re
 
 int arch_ptrace_set_regs(process_t *t, arch_context_t *c, const ptrace_regs_t *ur)
 {
-	(void)t;
 	for (int i = 1; i < 32; i++) if (i != 26 && i != 27) c->regs[i] = ur->regs[i];
+	if (t->in_syscall) t->last_syscall = (int)c->regs[2];   /* v0 is the call about to run */
 	c->lo = ur->lo; c->hi = ur->hi; c->epc = ur->epc;
 	c->status = ST_IM | ST_IE | ST_EXL | ST_KSU_U;   /* never kernel mode */
 	return 0;

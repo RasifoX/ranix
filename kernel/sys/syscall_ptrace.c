@@ -32,10 +32,17 @@
 #define PTRACE_O_TRACEVFORK   4
 #define PTRACE_O_TRACECLONE   8
 #define PTRACE_O_TRACEEXEC    0x10
+#define PTRACE_O_TRACEVFORKDONE 0x20
+#define PTRACE_O_TRACEEXIT    0x40
+#define PTRACE_O_TRACESECCOMP 0x80
+#define PTRACE_O_MASK         (0xff | PTRACE_O_EXITKILL | PTRACE_O_SUSPEND_SECCOMP)
 #define PTRACE_EVENT_FORK  1
 #define PTRACE_EVENT_VFORK 2
 #define PTRACE_EVENT_CLONE 3
 #define PTRACE_EVENT_EXEC  4
+#define PTRACE_EVENT_VFORK_DONE 5
+#define PTRACE_EVENT_EXIT  6
+#define PTRACE_EVENT_SECCOMP 7
 #define NT_PRSTATUS 1
 #define NT_FPREGSET 2
 
@@ -133,9 +140,9 @@ static void ptrace_report(process_t *p, int status, int kind)
 	p->ptrace_stop          = kind;
 	p->ptrace_stop_reported = 0;
 	p->ptrace_si.si_signo   = status & 0x7f;
-	p->ptrace_si.si_code    = 0;
-	p->ptrace_si.si_pid     = 0;
-	p->ptrace_si.si_uid     = 0;
+	p->ptrace_si.si_code    = status;      /* which stop it is, as Linux's ptrace_notify */
+	p->ptrace_si.si_pid     = pid_to_user((pid_t)p->pid);
+	p->ptrace_si.si_uid     = p->uid;
 	p->ptrace_si.si_value   = 0;
 	ptrace_do_stop(p);
 	p->ptrace_stop          = 0;
@@ -143,16 +150,20 @@ static void ptrace_report(process_t *p, int status, int kind)
 	p->ptrace_stop_sig      = 0;
 }
 
+/* The event a fork, clone or exec left for its tracer */
+void ptrace_event_stop(process_t *p)
+{
+	int ev = p->ptrace_event;
+	p->ptrace_event = 0;
+	if (ev && p->tracer) ptrace_report(p, SIGTRAP | (ev << 8), 1);
+}
+
 static void ptrace_stop_check(arch_context_t *ctx, int is_exit)
 {
 	(void)ctx;
 	process_t *p = task_current();
 	if (!p->tracer) return;
-	if (is_exit && p->ptrace_event) {            /* fork, clone or exec just finished */
-		int ev = p->ptrace_event;
-		p->ptrace_event = 0;
-		ptrace_report(p, SIGTRAP | (ev << 8), 1);
-	}
+	if (is_exit) ptrace_event_stop(p);
 	if (p->ptrace_opts != 1) return;
 	ptrace_report(p, SIGTRAP | ((p->ptrace_options & PTRACE_O_TRACESYSGOOD) ? 0x80 : 0), is_exit ? 2 : 1);
 }
@@ -160,13 +171,18 @@ static void ptrace_stop_check(arch_context_t *ctx, int is_exit)
 /* New task of a traced one: the tracer follows it if asked, and it starts stopped */
 void ptrace_follow(process_t *parent, process_t *child, int kind, int event)
 {
-	if (!parent->tracer || !(parent->ptrace_options & kind)) return;
+	if (!parent->tracer) return;
+	parent->ptrace_msg    = (uint64_t)child->pid;   /* VFORK_DONE's too, which can be asked for alone */
+	if (parent->vfork_pending) {                    /* a vfork is neither of the others, as on Linux */
+		kind  = PTRACE_O_TRACEVFORK;
+		event = PTRACE_EVENT_VFORK;
+	}
+	if (!(parent->ptrace_options & kind)) return;
 	child->tracer         = parent->tracer;
 	child->ptrace_options = parent->ptrace_options;
 	child->ptrace_opts    = parent->ptrace_opts;
 	child->sig_pending   |= SIG_BIT(SIGSTOP);
 	parent->ptrace_event  = event;
-	parent->ptrace_msg    = (uint64_t)child->pid;
 }
 
 void ptrace_follow_fork(process_t *parent, process_t *child)
@@ -184,6 +200,37 @@ void ptrace_exec_done(process_t *p)
 	if (!p->tracer) return;
 	if (p->ptrace_options & PTRACE_O_TRACEEXEC) p->ptrace_event = PTRACE_EVENT_EXEC;
 	else task_signal(p, SIGTRAP);
+}
+
+/* A traced task on its way out stops once more, with the status its wait will
+ * give as the message and its memory and registers still there. The SIGKILL that
+ * brought it here (a fatal one, a sibling's exit_group) has done its work and
+ * would end the stop at once; a new one still does. */
+void ptrace_exit_stop(process_t *p)
+{
+	if (!p->tracer || !(p->ptrace_options & PTRACE_O_TRACEEXIT)) return;
+	uint64_t f = spin_lock_irq(&sched_lock);
+	p->sig_pending &= ~SIG_BIT(SIGKILL);
+	spin_unlock_irq(&sched_lock, f);
+	p->ptrace_msg = (uint64_t)(p->killed_by_sig ? p->exit_code & 0xFF : (p->exit_code & 0xFF) << 8);
+	ptrace_report(p, SIGTRAP | (PTRACE_EVENT_EXIT << 8), 1);
+}
+
+/* The parent of a vfork, its child gone on: the child is the message still */
+void ptrace_vfork_done(process_t *p)
+{
+	if (p->tracer && (p->ptrace_options & PTRACE_O_TRACEVFORKDONE))
+		ptrace_report(p, SIGTRAP | (PTRACE_EVENT_VFORK_DONE << 8), 1);
+}
+
+/* A filter said SECCOMP_RET_TRACE, with data: the tracer sees the call before it
+ * runs and may change it. 0: nobody asked for that. */
+static int ptrace_seccomp_stop(process_t *p, uint32_t data)
+{
+	if (!p->tracer || !(p->ptrace_options & PTRACE_O_TRACESECCOMP)) return 0;
+	p->ptrace_msg = data;
+	ptrace_report(p, SIGTRAP | (PTRACE_EVENT_SECCOMP << 8), 1);
+	return 1;
 }
 
 /* The siginfo to deliver after a signal-delivery-stop (Linux ptrace_signal):
@@ -350,6 +397,11 @@ static long ptrace_info_req(process_t *p, process_t *tracee, long request, uint6
 	switch (request) {
 	case PTRACE_SETOPTIONS:
 		if (tracee->tracer != (pid_t)p->pid) return -ESRCH;
+		if (data & ~(uint64_t)PTRACE_O_MASK) return -EINVAL;
+		/* checkpointing's: only for one who may, and is under no filter itself */
+		if ((data & PTRACE_O_SUSPEND_SECCOMP) &&
+		    (!capable_task(p, CAP_SYS_ADMIN) || p->seccomp_mode || (p->ptrace_options & PTRACE_O_SUSPEND_SECCOMP)))
+			return -EPERM;
 		tracee->ptrace_options = (int)data;
 		return 0;
 

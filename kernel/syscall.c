@@ -760,12 +760,16 @@ static void seccomp_kill(process_t *p, int thread_only)
 /* seccomp: filter the syscall before dispatch. STRICT allows only
  * read/write/exit/sigreturn; FILTER runs the installed BPF program. A session
  * is gated first, so no filter a task installs can change the gate's answer.
- * 1: the syscall is not run, and *ret is its result. */
+ * 1: the syscall is not run, and *ret is its result. GATE_TRACE: a filter wants
+ * the tracer asked, with *ret as the message. */
+#define GATE_TRACE 2
 static int syscall_gate(process_t *sc, uint64_t ip, long n, const long *a, long *ret)
 {
 	if (sc->asess && !asess_syscall_allowed(sc, n, a[0], a[1], a[2])) {
 		*ret = -1;   /* EPERM */
 		return 1;
+	} else if (sc->ptrace_options & PTRACE_O_SUSPEND_SECCOMP) {
+		return 0;
 	} else if (sc->seccomp_mode == 1) {
 		if (n != SYS_ARCH_READ && n != SYS_ARCH_WRITE && n != SYS_ARCH_EXIT &&
 		    n != SYS_ARCH_EXIT_GROUP && n != SYS_ARCH_RT_SIGRETURN) {
@@ -788,8 +792,10 @@ static int syscall_gate(process_t *sc, uint64_t ip, long n, const long *a, long 
 			*ret = CTX_SYSCALL_ROLLBACK(n, a[0]);
 			task_force_seccomp(ip, (int)n, SECCOMP_AUDIT_ARCH, (int)data);
 			return 1;
-		case SECCOMP_RET_TRACE:   /* no tracer or listener here */
-		case SECCOMP_RET_USER_NOTIF:
+		case SECCOMP_RET_TRACE:
+			*ret = (long)data;
+			return GATE_TRACE;
+		case SECCOMP_RET_USER_NOTIF:   /* no listener here */
 			*ret = -38;
 			return 1;
 		case SECCOMP_RET_KILL_THREAD:
@@ -1504,6 +1510,53 @@ static int syscall_legacy(arch_context_t *ctx, long n, const long *a, long *ret)
 	return 1;
 }
 
+#ifdef SYS_ARCH_INDIRECT
+/* syscall(n, ...) as a call of its own (mips o32 4000): n with the rest */
+static void syscall_indirect(long *n, long *a)
+{
+	if (*n != SYS_ARCH_INDIRECT || a[0] == SYS_ARCH_INDIRECT) return;
+	*n = a[0];
+	for (int i = 0; i < 5; i++) a[i] = a[i + 1];
+	a[5] = 0;
+}
+#else
+static void syscall_indirect(long *n, long *a) { (void)n; (void)a; }
+#endif
+
+/* The call as its tracer left it: number and arguments again. 1: the tracer made
+ * the number -1, no call runs and *ret is what it put in the return register. */
+static int syscall_refetch(arch_context_t *ctx, long *n, long *a, long *ret)
+{
+	long was = *n;
+	*n   = task_current()->last_syscall;
+	a[0] = (long)CTX_SYSCALL_ARG0(ctx);
+	a[1] = (long)CTX_SYSCALL_ARG1(ctx);
+	a[2] = (long)CTX_SYSCALL_ARG2(ctx);
+	a[3] = (long)CTX_SYSCALL_ARG3(ctx);
+	a[4] = (long)CTX_SYSCALL_ARG4(ctx);
+	a[5] = (long)CTX_SYSCALL_ARG5(ctx);
+	if (*n == -1 && was != -1) {
+		*ret = CTX_SYSCALL_RESULT(ctx);
+		return 1;
+	}
+	syscall_indirect(n, a);
+	return 0;
+}
+
+/* SECCOMP_RET_TRACE: the tracer's turn, then the call it left goes through the
+ * gate again (it may be another one), where TRACE now lets it run. ENOSYS if no
+ * tracer asked for these. */
+static int syscall_gate_traced(arch_context_t *ctx, long *n, long *a, long *ret)
+{
+	process_t *p = task_current();
+	uint32_t data = (uint32_t)*ret;
+	*ret = -ENOSYS;
+	if (!ptrace_seccomp_stop(p, data) || (p->sig_pending & SIG_BIT(SIGKILL))) return 1;
+	if (syscall_refetch(ctx, n, a, ret)) return 1;
+	int g = syscall_gate(p, CTX_SYSCALL_IP(ctx), *n, a, ret);
+	return g == GATE_TRACE ? 0 : g;
+}
+
 void syscall_handle(arch_context_t *ctx)
 {
 	int64_t ss_s = 0, ss_ns = 0;
@@ -1527,19 +1580,20 @@ void syscall_handle(arch_context_t *ctx)
 	task_current()->walk_denied = 0;
 	task_current()->walk_err = 0;
 	CTX_SYSCALL_ENTERED(ctx);
+	int traced = task_current()->tracer != 0;
 	ptrace_stop_check(ctx, 0);
 
-#ifdef SYS_ARCH_INDIRECT
-	/* syscall(n, ...) as a call of its own (mips o32 4000): n with the rest */
-	if (n == SYS_ARCH_INDIRECT && arg0 != SYS_ARCH_INDIRECT) {
-		n = arg0; arg0 = arg1; arg1 = arg2; arg2 = arg3; arg3 = arg4; arg4 = arg5; arg5 = 0;
-	}
-#endif
 	long sargs[6] = { arg0, arg1, arg2, arg3, arg4, arg5 };
-	int sec_skip = syscall_gate(task_current(), CTX_SYSCALL_IP(ctx), n, sargs, &ret);
+	int sec_skip = 0;
+	if (!traced) syscall_indirect(&n, sargs);
+	else if (task_current()->sig_pending & SIG_BIT(SIGKILL)) sec_skip = 1;   /* killed in the stop: no call */
+	else sec_skip = syscall_refetch(ctx, &n, sargs, &ret);
+	if (!sec_skip) sec_skip = syscall_gate(task_current(), CTX_SYSCALL_IP(ctx), n, sargs, &ret);
+
+	if (sec_skip == GATE_TRACE) sec_skip = syscall_gate_traced(ctx, &n, sargs, &ret);
 
 	vfs_file_t *fd0_pin = (!sec_skip && syscall_takes_fd0(n))
-	                    ? fget_raw(task_current()->fds, (int)arg0) : NULL;
+	                    ? fget_raw(task_current()->fds, (int)sargs[0]) : NULL;
 
 	if (!sec_skip && n == SYS_ARCH_RT_SIGRETURN) {
 		/* returns directly (no ret value), but must still clear in_syscall. Its
@@ -1583,7 +1637,7 @@ void syscall_handle(arch_context_t *ctx)
 	if (ret == -EINTR && !task_current()->sys_eintr_final) {
 		process_t *cur = task_current();
 		cur->sys_intr = cur->sys_nointr ? SYSINTR_ALWAYS : syscall_restart_kind(n);
-		cur->sys_arg0 = (uint64_t)arg0;
+		cur->sys_arg0 = (uint64_t)sargs[0];
 	}
 	task_current()->sys_eintr_final = 0;
 	task_current()->sys_nointr = 0;
