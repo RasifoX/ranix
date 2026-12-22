@@ -188,6 +188,7 @@ void vm_destroy(vm_space_t *vs)
 	uint64_t l1_phys = user_l1(vs);   /* under L0[0] */
 	uint64_t *l1 = (uint64_t *)PHYS_TO_VIRT(l1_phys);
 
+	/* the user half is all this space's own, a table whose pages went before too */
 	for (int i = 0; i < PT_ENTRIES; i++) {
 		uint64_t e1 = block_open(l1[i]);
 		if (!(e1 & PTE_VALID)) continue;
@@ -217,26 +218,17 @@ void vm_destroy(vm_space_t *vs)
 
 			uint64_t l3_phys = l2[j] & ~0xFFFUL;
 			uint64_t *l3 = (uint64_t *)PHYS_TO_VIRT(l3_phys);
-			int is_user_l3 = 0;
 			for (int k = 0; k < 512; k++) {
 				uint64_t e = l3[k];
 				if (!(e & PTE_VALID)) {
-					if (swp_pte_is(e)) {
-						is_user_l3 = 1;
-						freed += PAGE_SIZE * swap_pte_free(e);
-					}
+					if (swp_pte_is(e)) freed += PAGE_SIZE * swap_pte_free(e);
 					if (!pte_closed(e)) continue;
 					e = page_open(e);
 				}
-				if (e & PTE_USER) {
-					is_user_l3 = 1;
-					if (!(e & PTE_NOFREE))
-						freed += PAGE_SIZE * anon_page_put(e & PA_MASK);
-				}
+				if ((e & PTE_USER) && !(e & PTE_NOFREE))
+					freed += PAGE_SIZE * anon_page_put(e & PA_MASK);
 			}
-			/* Don't free kernel-inherited L3 tables (e.g. framebuffer split).
-			 * They are shared via the private L2 copy and must not be recycled. */
-			if (is_user_l3) free_table(l3_phys, vs);
+			free_table(l3_phys, vs);
 		}
 		free_table(l2_phys, vs);
 	}
