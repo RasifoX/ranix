@@ -64,7 +64,9 @@ static void mips_fault(arch_context_t *tf, uint32_t exc, int user)
 		int sig = SIGSEGV, code = 1;   /* SEGV_MAPERR */
 		uint64_t addr = va;
 		switch (exc) {
-		case EXC_MOD:  code = 2; break;                        /* SEGV_ACCERR */
+		case EXC_MOD: case EXC_TLBL: case EXC_TLBS:
+			code = vm_segv_code(p->vm, va, exc == EXC_MOD);   /* MOD: there, but read-only */
+			break;
 		case EXC_ADEL: case EXC_ADES: sig = SIGBUS; code = 1; break;   /* BUS_ADRALN */
 		case EXC_RI:   case EXC_CPU: sig = SIGILL; code = 1; addr = tf->epc; break;
 		case EXC_BP:   sig = SIGTRAP; code = 1; addr = tf->epc; break;
