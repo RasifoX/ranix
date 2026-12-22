@@ -29,6 +29,7 @@ void    rtc_init(void);                          /* read the RTC into the wall c
 int64_t arch_rtc_read(void);                     /* board code: RTC as Unix seconds */
 void    arch_rtc_write(int64_t epoch_sec);
 
-uint64_t timerfd_run_due(uint64_t now_ns);       /* kernel/sys/syscall_event.c: fire due timerfds, next end or ~0 */
+struct timer_turn;
+uint64_t timerfd_run_due(uint64_t now_ns, struct timer_turn *turn);   /* kernel/sys/syscall_event.c: fire due timerfds, next end or ~0 */
 
 #endif

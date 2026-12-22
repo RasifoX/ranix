@@ -234,9 +234,9 @@ static spinlock_t   timerfd_lock = SPINLOCK_INIT;
 /* From the timer service thread (kernel/sys/syscall_timer.c): count the due
  * expirations, wake readers and pollers, and say when the next one is due. The
  * lock is held for one at a time; close takes it out under it, then frees it. */
-uint64_t timerfd_run_due(uint64_t now)
+uint64_t timerfd_run_due(uint64_t now, struct timer_turn *turn)
 {
-    for (;; cond_resched()) {
+    for (;; timer_turn_more(turn)) {
         uint64_t f = spin_lock_irq(&timerfd_lock);
         struct timeq_node *n = timeq_due(&timerfd_q, now);
         if (!n) {

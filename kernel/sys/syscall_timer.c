@@ -21,6 +21,7 @@
  * nanosecond that nobody attends to kept the service busy for good.
  */
 #include <kernel/sync.h>
+#include <kernel/ktimer.h>
 #include <kernel/lib/timeq.h>
 
 #define NS            1000000000ULL
@@ -316,9 +317,9 @@ static void ptimer_post(const ptimer_t *t)
 }
 
 /* Every timer that is due by now, one after another. There may be thousands. */
-static void ptimer_run_due(uint64_t now)
+static void ptimer_run_due(uint64_t now, struct timer_turn *turn)
 {
-	for (;; cond_resched()) {
+	for (;; timer_turn_more(turn)) {
 		ptimer_t c;
 		int post = 0;
 		uint64_t own = now;
@@ -358,8 +359,10 @@ static void ptimer_run_due(uint64_t now)
 static void ptimer_thread(void)
 {
 	uint64_t limits_at = 0;
+	struct timer_turn turn = { 0 };
+	timer_turn_new(&turn);
 	ptimer_task = task_current();   /* nobody wakes it before it sleeps */
-	for (;; cond_resched()) {   /* a timer of a few ns, its signals taken at once, never lets it sleep */
+	for (;; timer_turn_more(&turn)) {   /* a timer of a few ns, its signals taken at once, never lets it sleep */
 		uint64_t f = spin_lock_irq(&ptimer_lock);
 		ptimer_kick = 0;
 		ptimer_until = 0;
@@ -371,8 +374,8 @@ static void ptimer_thread(void)
 			uint32_t g = __atomic_load_n(&ptimer_rlim_gen, __ATOMIC_ACQUIRE);
 			ptimer_rlim_idle = rlimit_cpu_scan() ? g - 1 : g;   /* only this thread writes it */
 		}
-		uint64_t until = timerfd_run_due(now);
-		ptimer_run_due(now);
+		uint64_t until = timerfd_run_due(now, &turn);
+		ptimer_run_due(now, &turn);
 		/* RLIMIT_CPU is looked at each second whatever else is due: a timerfd
 		 * minutes away set the sleep, and on Casper setrlimit06's child spun
 		 * its 20 s without a signal */
@@ -393,6 +396,7 @@ static void ptimer_thread(void)
 		ptimer_told = 0;
 		spin_unlock_irq(&ptimer_lock, f);
 		task_sleep_flag_until_ns(&ptimer_told, until == ~0ULL ? 0 : until);
+		timer_turn_new(&turn);
 	}
 }
 

@@ -38,4 +38,12 @@ static inline int ktimer_armed(const ktimer_t *t) { return __atomic_load_n(&t->a
 /* ns until it runs, 0 when it is due or not armed */
 uint64_t ktimer_left(const ktimer_t *t);
 
+/* The place among the tasks of a thread that others' timers wait for: real-time, so
+ * that a busy machine does not make it late; when work is due faster than it can do
+ * it, a normal task until it has caught up: whoever set the timers must not own the
+ * CPU by them. The thread itself calls these, with no lock held. */
+struct timer_turn { uint64_t since; int rt; };   /* since: it last slept, as far as it knows */
+void timer_turn_new(struct timer_turn *s);       /* it starts, or has slept */
+void timer_turn_more(struct timer_turn *s);      /* it goes on to the next piece of work */
+
 #endif
