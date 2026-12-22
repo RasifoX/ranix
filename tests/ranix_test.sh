@@ -1959,6 +1959,7 @@ check "c-tlbshoot" "OK" \
 check "c-truncrun" "OK" "$(timeout 60 /bin/test_truncrun 2>&1 | last)"
 check "c-ptereplace" "OK" "$(timeout 60 /bin/test_ptereplace 2>&1 | last)"
 check "c-tlbquiet" "OK" "$(timeout 60 /bin/test_tlbquiet 2>&1 | last)"
+check "c-tlbspaces" "OK" "$(timeout 120 /bin/test_tlbspaces 2>&1 | last)"
 
 # ── interactive shell over a pts (line discipline + job control) ──────────────
 check "c-ptyshell" "OK" "$(timeout 20 /bin/test_ptyshell 2>/dev/null | last)"

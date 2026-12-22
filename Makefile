@@ -136,6 +136,7 @@ ifeq ($(ARCH),aarch64)
         arch/aarch64/signal.c \
         arch/aarch64/mmu.c \
         arch/aarch64/vm.c \
+        arch/aarch64/tlb.c \
         arch/aarch64/smp.c \
         $(MACH_DIR)/board.c
     SRCS_ARCH_ASM = \

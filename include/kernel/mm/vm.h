@@ -36,7 +36,9 @@
 typedef struct vm_space {
 	uint64_t  *root;       /* physical address of top-level page table */
 	uint32_t   refcount;   /* number of processes/threads sharing this space */
-	uint32_t   asid;       /* aarch64 TLB tag (1..255; 0 = flush-on-switch); unused on x86 */
+	uint32_t   asid;       /* what marks its TLB entries: x86_64 vm_tag, aarch64 the ASID */
+	uint64_t   tlb_tag;    /* aarch64: a number no other space has had, and who may hold */
+	int        tlb_cpu;    /*  entries under it (arch/aarch64/tlb.c) */
 	spinlock_t fault_lock; /* serializes fault resolution + the cursors below among shared threads */
 	struct vma *vmas;      /* mapped regions in address order; shared by all threads of this space */
 	struct avl_root vma_tree; /* the same regions by address (vma_find_locked) */
@@ -162,14 +164,14 @@ int         vm_fork_must_copy(const vm_space_t *vs, uint64_t pa);
 uint64_t    vm_fork_copy_page(uint64_t pa);
 void        vm_unpin_user_page(vm_space_t *vs, uint64_t pa);
 
-/* arch-specific: load page table into hardware. asid is the address space's
- * TLB tag on aarch64 (0 forces a flush); ignored on x86_64. */
+/* arch-specific: load the running task's page tables into hardware, asid being its
+ * space's; the kernel's and 0 when it has no space. */
 void arch_vm_switch(uint64_t root_phys, uint32_t asid);
 
 /* Cross-CPU TLB shootdown after a PTE downgrade (unmap / COW write-protect /
- * mprotect). On x86_64 a software IPI flushes the other online CPUs; on
- * aarch64 the broadcast TLBI in vm.c already covers all cores, so this is a
- * no-op. Must NOT be called while holding vs->fault_lock. */
+ * mprotect), of [start, end) or, when that is empty, of all of vs. x86_64 sends
+ * a software IPI to the CPUs that run vs; aarch64 has an instruction that
+ * reaches them. Must NOT be called while holding vs->fault_lock. */
 void arch_tlb_flush_range(vm_space_t *vs, uint64_t start, uint64_t end);
 /* before freeing a page vs mapped: 1 if another CPU may translate through vs now
  * and must be shot down (vm.c) */

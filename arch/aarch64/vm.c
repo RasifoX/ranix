@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/hal.h>
 #include <kernel/mm/vm.h>
 #include <kernel/sync.h>
 #include <kernel/mm/buddy.h>
@@ -14,6 +15,7 @@
 #include <kernel/kprintf.h>
 #include <kernel/bug.h>
 #include <asm/mmu.h>
+#include <asm/tlb.h>
 
 #define PT_ENTRIES  512
 #define L12_TABLE   (PTE_VALID | PTE_TABLE)
@@ -35,6 +37,42 @@ static inline uint64_t pte_xn(uint32_t flags)
 	return PTE_PXN | ((flags & VM_EXEC) ? 0 : PTE_UXN);
 }
 
+/* a leaf's or block's attributes; write-combining is Normal-NC here */
+static uint64_t leaf_attr(uint32_t flags)
+{
+	uint64_t attr = PTE_ATTR_NORMAL;
+	if (flags & (VM_NOCACHE | VM_WC)) attr = PTE_ATTR_NORMAL_NC;
+	if (flags & VM_DEVICE)      attr = PTE_ATTR_DEVICE;
+	if (flags & VM_USER)        attr |= PTE_USER | PTE_NG;
+	if (!(flags & VM_WRITE))    attr |= PTE_RO;
+	if (flags & VM_NOFREE)      attr |= PTE_NOFREE;   /* shared page: don't free on teardown */
+	return attr | pte_xn(flags) | PTE_AF;
+}
+
+/* Another entry at *pte, for the page or block that translates va in vs. One that
+ * maps something else than a valid one before it does (another address, or a table
+ * for a block) may only follow once no TLB holds the old one: the architecture
+ * calls it break-before-make, and without it two CPUs could use both at once.
+ * Kernel addresses are changed in place: this very code may run through them. */
+static void entry_replace(vm_space_t *vs, uint64_t va, uint64_t *pte, uint64_t val)
+{
+	uint64_t old = *pte, what = PTE_VALID | PTE_TABLE | PA_MASK;
+	if (!(old & PTE_VALID)) {
+		*(volatile uint64_t *)pte = val;
+		tlb_entry_added();
+	} else if (((old ^ val) & what) && va < ARCH_KERNEL_VA_MIN) {
+		*(volatile uint64_t *)pte = 0;
+		tlb_drop(vs, va);
+		*(volatile uint64_t *)pte = val;
+		tlb_entry_added();
+	} else {
+		/* other rights: where they grew, a CPU that still has the old entry
+		 * faults, finds this one and goes on; where they shrank, the caller
+		 * goes on to arch_tlb_flush_range */
+		*(volatile uint64_t *)pte = val;
+		tlb_drop_here(vs, va);
+	}
+}
 
 /* a table of vs, NULL for a space's top level, L0 (pt_pages_add, vm.h) */
 static uint64_t alloc_table(vm_space_t *vs)
@@ -42,6 +80,7 @@ static uint64_t alloc_table(vm_space_t *vs)
 	void *p = buddy_alloc(0);
 	if (!p) return 0;
 	memset((void *)PHYS_TO_VIRT(p), 0, PAGE_SIZE);
+	smp_wmb();   /* empty before an entry leads another CPU's walk to it */
 	pt_pages_add(vs, 1);
 	return (uint64_t)p;
 }
@@ -72,45 +111,6 @@ static uint64_t l1_for(vm_space_t *vs, uint64_t vaddr, int alloc)
 	if (!l1) return 0;
 	l0[l0i] = l1 | L12_TABLE;
 	return l1;
-}
-
-/*
- * ASID allocator (8-bit, TCR_EL1.AS=0). Each live user address space gets a
- * unique tag 1..255 so context switches need no TLB flush. ASID 0 is the
- * "flush-on-switch" sentinel: the kernel space and the rare pool-exhausted
- * fallback use it, so two spaces can never alias under one tag.
- *
- * On free we broadcast `tlbi aside1is` for the tag, dropping its entries on
- * every CPU before it can be reused — this is what keeps reuse safe on SMP
- * without Linux's generation/reserved-asid machinery.
- */
-#define ASID_MAX 256
-static uint64_t asid_bitmap[ASID_MAX / 64];   /* bit i set = ASID i in use */
-static spinlock_t asid_lock = SPINLOCK_INIT;
-
-static uint32_t asid_alloc(void)
-{
-	uint64_t f = spin_lock_irq(&asid_lock);
-	for (int i = 1; i < ASID_MAX; i++) {        /* 0 reserved as sentinel */
-		if (!(asid_bitmap[i >> 6] & (1UL << (i & 63)))) {
-			asid_bitmap[i >> 6] |= (1UL << (i & 63));
-			spin_unlock_irq(&asid_lock, f);
-			return (uint32_t)i;
-		}
-	}
-	spin_unlock_irq(&asid_lock, f);
-	return 0;   /* pool exhausted → flush-on-switch fallback */
-}
-
-static void asid_free(uint32_t asid)
-{
-	if (asid == 0) return;
-	/* drop this tag's TLB entries on every CPU so a future reuse is clean */
-	__asm__ volatile("dsb ishst\n tlbi aside1is, %0\n dsb ish\n isb"
-	                 :: "r"((uint64_t)asid << 48) : "memory");
-	uint64_t f = spin_lock_irq(&asid_lock);
-	asid_bitmap[asid >> 6] &= ~(1UL << (asid & 63));
-	spin_unlock_irq(&asid_lock, f);
 }
 
 vm_space_t *vm_create(void)
@@ -150,7 +150,7 @@ vm_space_t *vm_create(void)
 	vs->root = (uint64_t *)l0_phys;
 
 	vs->refcount = 1;
-	vs->asid = asid_alloc();
+	tlb_new_space(vs);
 	vs->magic = VM_SPACE_MAGIC;
 	return vs;
 }
@@ -170,8 +170,6 @@ void vm_destroy(vm_space_t *vs)
 	if (atomic_sub_fetch32(&vs->refcount, 1) > 0) return;
 
 	vma_free_space(vs);   /* last thread gone — the address space's regions die with it */
-
-	asid_free(vs->asid);   /* invalidates this tag's TLB entries on all CPUs */
 
 	if (!vs->root) { vs->magic = 0; buddy_free(VIRT_TO_PHYS(vs), 0); return; }
 
@@ -274,10 +272,8 @@ int vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 			uint64_t *l3_virt = (uint64_t *)PHYS_TO_VIRT(l3_phys);
 			for (int j = 0; j < PT_ENTRIES; j++)
 				l3_virt[j] = (base + (uint64_t)j * PAGE_SIZE) | attr;
-			l2[l2i] = l3_phys | L12_TABLE;
-			uint64_t va2m = vaddr & ~0x1FFFFFUL;
-			__asm__ volatile("dsb ishst; tlbi vaae1is, %0; dsb ish; isb"
-			                 :: "r"(va2m >> 12) : "memory");
+			smp_wmb();   /* its pages before it */
+			entry_replace(vs, vaddr, &l2[l2i], l3_phys | L12_TABLE);
 		} else {
 			l3_phys = l2[l2i] & ~0xFFFUL;
 		}
@@ -290,13 +286,7 @@ int vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 
 	uint64_t *l3 = (uint64_t *)PHYS_TO_VIRT(l3_phys);
 
-	uint64_t attr = PTE_ATTR_NORMAL;
-	if (flags & (VM_NOCACHE | VM_WC)) attr = PTE_ATTR_NORMAL_NC;   /* write-combining is Normal-NC here */
-	if (flags & VM_DEVICE)      attr = PTE_ATTR_DEVICE;
-	if (flags & VM_USER)        attr |= PTE_USER | PTE_NG;
-	if (!(flags & VM_WRITE))    attr |= PTE_RO;
-	if (flags & VM_NOFREE)      attr |= PTE_NOFREE;   /* shared page: don't free on teardown */
-	attr |= pte_xn(flags);
+	uint64_t attr = leaf_attr(flags);
 	uint64_t old = l3[l3i];
 	/* a remap of the same page (mprotect, a fault going writable) keeps its owner
 	 * and, for device memory, its memory type */
@@ -305,17 +295,9 @@ int vm_map(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 		attr = (attr & ~mt) | (old & (mt | PTE_NOFREE));
 	}
 
-	l3[l3i] = (paddr & ~0xFFFUL) | L3_PAGE | attr;
+	entry_replace(vs, vaddr, &l3[l3i], (paddr & ~0xFFFUL) | L3_PAGE | attr);
 	/* a page mapped over a swapped-out one replaces it: the slot goes */
 	if (swp_pte_is(old)) swap_entry_unmapped(vs, old);
-
-	__asm__ volatile(
-		"dsb ishst\n"
-		"tlbi vaae1is, %0\n"
-		"dsb ish\n"
-		"isb\n"
-		:: "r"(vaddr >> 12)
-	);
 	return 0;
 }
 
@@ -339,22 +321,17 @@ int vm_map_huge(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flags)
 		l1[l1i] = l2_phys | L12_TABLE;
 	}
 
-	uint64_t attr = PTE_ATTR_NORMAL;
-	if (flags & (VM_NOCACHE | VM_WC)) attr = PTE_ATTR_NORMAL_NC;   /* write-combining is Normal-NC here */
-	if (flags & VM_DEVICE)   attr = PTE_ATTR_DEVICE;
-	if (flags & VM_USER)     attr |= PTE_USER | PTE_NG;
-	if (!(flags & VM_WRITE)) attr |= PTE_RO;
-	attr |= pte_xn(flags);
-
-	/* L2 block descriptor: valid + bit[1]=0 (block, not table) + AF. */
+	/* L2 block descriptor: valid + bit[1]=0 (block, not table) */
 	uint64_t *l2 = (uint64_t *)PHYS_TO_VIRT(l2_phys);
 	uint64_t old = l2[l2i];
-	l2[l2i] = (paddr & ~0x1FFFFFUL) | PTE_VALID | PTE_AF | attr;
-
-	__asm__ volatile("dsb ishst; tlbi vaae1is, %0; dsb ish; isb"
-	                 :: "r"((vaddr & ~0x1FFFFFUL) >> 12) : "memory");
-	/* replacing a 4K leaf table (THP collapse): reclaim the orphaned table */
-	if ((old & PTE_VALID) && (old & 3) == 3) free_table(old & ~0xFFFUL, vs);
+	if ((old & 3) == L12_TABLE) {
+		/* in place of a table of pages (THP collapse), which goes: with it,
+		 * from every TLB, all that was read through it */
+		*(volatile uint64_t *)&l2[l2i] = 0;
+		tlb_drop_space(vs);
+		free_table(old & ~0xFFFUL, vs);
+	}
+	entry_replace(vs, vaddr, &l2[l2i], (paddr & ~0x1FFFFFUL) | PTE_VALID | leaf_attr(flags));
 	if (flags & VM_USER) huge2m_account(1);
 	return 0;
 }
@@ -369,17 +346,7 @@ int vm_map_huge_1g(vm_space_t *vs, uint64_t vaddr, uint64_t paddr, uint32_t flag
 
 	if ((l1[l1i] & PTE_VALID) && (l1[l1i] & 3) == 3) return -1;  /* a table is there */
 
-	uint64_t attr = PTE_ATTR_NORMAL;
-	if (flags & (VM_NOCACHE | VM_WC)) attr = PTE_ATTR_NORMAL_NC;   /* write-combining is Normal-NC here */
-	if (flags & VM_DEVICE)   attr = PTE_ATTR_DEVICE;
-	if (flags & VM_USER)     attr |= PTE_USER | PTE_NG;
-	if (!(flags & VM_WRITE)) attr |= PTE_RO;
-	attr |= pte_xn(flags);
-
-	l1[l1i] = (paddr & ~0x3FFFFFFFUL) | PTE_VALID | PTE_AF | attr;
-
-	__asm__ volatile("dsb ishst; tlbi vaae1is, %0; dsb ish; isb"
-	                 :: "r"((vaddr & ~0x3FFFFFFFUL) >> 12) : "memory");
+	entry_replace(vs, vaddr, &l1[l1i], (paddr & ~0x3FFFFFFFUL) | PTE_VALID | leaf_attr(flags));
 	return 0;
 }
 
@@ -400,9 +367,8 @@ void vm_unmap(vm_space_t *vs, uint64_t vaddr)
 	if ((l1[l1i] & PTE_VALID) && (l1[l1i] & 3) != 3) {
 		/* 1 GB L1 block */
 		if (l1[l1i] & PTE_USER) huge1g = l1[l1i] & PA_1G_MASK;
-		l1[l1i] = 0;
-		__asm__ volatile("dsb ishst; tlbi vaae1is, %0; dsb ish; isb"
-		                 :: "r"((vaddr & ~0x3FFFFFFFUL) >> 12) : "memory");
+		*(volatile uint64_t *)&l1[l1i] = 0;
+		tlb_drop(vs, vaddr);
 		spin_unlock_irq(&vs->fault_lock, lf);
 		if (huge1g) {
 			if (huge1g_refcount(huge1g) == 1) cgroup_uncharge_mem(vs, HUGE_1G_SIZE);
@@ -416,20 +382,13 @@ void vm_unmap(vm_space_t *vs, uint64_t vaddr)
 			if ((l2[l2i] & 3) != 3) {
 				/* 2 MB block */
 				if (l2[l2i] & PTE_USER) huge_base = l2[l2i] & PA_2M_MASK;
-				l2[l2i] = 0;
-				__asm__ volatile("dsb ishst; tlbi vaae1is, %0; dsb ish; isb"
-				                 :: "r"((vaddr & ~0x1FFFFFUL) >> 12) : "memory");
+				*(volatile uint64_t *)&l2[l2i] = 0;
+				tlb_drop(vs, vaddr);
 			} else {
 				uint64_t *l3 = (uint64_t *)PHYS_TO_VIRT(l2[l2i] & ~0xFFFUL);
 				pte = l3[l3i];
-				l3[l3i] = 0;
-				__asm__ volatile(
-					"dsb ishst\n"
-					"tlbi vaae1is, %0\n"
-					"dsb ish\n"
-					"isb\n"
-					:: "r"(vaddr >> 12)
-				);
+				*(volatile uint64_t *)&l3[l3i] = 0;
+				if (pte & PTE_VALID) tlb_drop(vs, vaddr);
 			}
 		}
 	}
@@ -515,9 +474,10 @@ uint64_t *arch_pte_find(vm_space_t *vs, uint64_t va)
 
 void arch_pte_set(vm_space_t *vs, uint64_t va, uint64_t *pte, uint64_t val)
 {
-	(void)vs;
-	*pte = val;
-	__asm__ volatile("dsb ishst; tlbi vaae1is, %0; dsb ish; isb" :: "r"(va >> 12) : "memory");
+	uint64_t old = *pte;
+	*(volatile uint64_t *)pte = val;
+	if (old & PTE_VALID) tlb_drop_here(vs, va);
+	else tlb_entry_added();
 }
 
 /* The access flag is set by the kernel at map time and never cleared (no
@@ -533,37 +493,6 @@ uint64_t arch_pte_page(uint64_t e)
 {
 	if ((e & 3) == 3 && (e & PTE_USER) && !(e & PTE_NOFREE)) return e & PA_MASK;
 	return 0;
-}
-
-/* The PTE-downgrade paths in this file already broadcast `tlbi ...is`
- * (inner-shareable), which the hardware propagates to every core, so a
- * software cross-CPU shootdown is unnecessary here. */
-void arch_tlb_flush_range(vm_space_t *vs, uint64_t start, uint64_t end)
-{
-	(void)vs; (void)start; (void)end;
-}
-
-void arch_vm_switch(uint64_t root_phys, uint32_t asid)
-{
-	/* Load TTBR0 with the space's ASID in [63:48]. User PTEs are non-global
-	 * (PTE_NG), so they are tagged by ASID and a switch between two tagged
-	 * spaces needs NO TLB flush — the tags keep their entries apart. Only the
-	 * ASID-0 sentinel (kernel / pool-exhausted fallback) flushes, since
-	 * untagged spaces could otherwise alias. Reuse of a freed tag is made safe
-	 * by the broadcast tlbi in asid_free(). */
-	uint64_t ttbr = root_phys | ((uint64_t)asid << 48);
-	if (asid != 0) {
-		__asm__ volatile("msr ttbr0_el1, %0\n isb\n" :: "r"(ttbr));
-	} else {
-		__asm__ volatile(
-			"msr ttbr0_el1, %0\n"
-			"isb\n"
-			"tlbi vmalle1\n"
-			"dsb nsh\n"
-			"isb\n"
-			:: "r"(ttbr)
-		);
-	}
 }
 
 /* fork, one 1 GB slot at va: its 2 MB blocks COW (read-only in both, one
@@ -652,7 +581,7 @@ vm_space_t *vm_copy(vm_space_t *vs)
 	new_vs->test_hook = 0;
 	new_vs->map_lock = (mutex_t)MUTEX_INIT;
 	new_vs->refcount = 1;
-	new_vs->asid = asid_alloc();
+	tlb_new_space(new_vs);
 	new_vs->fault_lock = (spinlock_t)SPINLOCK_INIT;
 	new_vs->magic = VM_SPACE_MAGIC;
 	new_vs->fork_copied = 0;
@@ -714,7 +643,7 @@ vm_space_t *vm_copy(vm_space_t *vs)
 
 	spin_unlock_irq(&vs->fault_lock, lf);
 
-	__asm__ volatile("dsb ishst; tlbi vmalle1is; dsb ish; isb" ::: "memory");
+	tlb_drop_space(vs);   /* the parent's pages are read-only now */
 
 	return new_vs;
 

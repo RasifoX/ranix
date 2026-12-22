@@ -10,6 +10,7 @@
 #include <asm/mmu.h>
 #include <asm/cpu.h>
 #include <asm/cpufeature.h>
+#include <asm/tlb.h>
 #include <arch/aarch64/exceptions.h>
 
 #define PSCI_CPU_ON  0xC4000003UL
@@ -106,7 +107,9 @@ void arch_smp_ipi_ack(void)
 int arch_smp_cpu_count(void)
 {
 	mmu_clean_tables_poc();
-	return (int)fdt_get_info()->num_cpus;
+	int n = (int)fdt_get_info()->num_cpus;
+	if (tlb_cpus_init(n > 0 ? n : 1)) kprintf(KERN_WARN "smp: no memory for TLB tags, every switch flushes\n");
+	return n;
 }
 
 /* the 4-level L0 roots the trampoline loads into TTBR0/TTBR1 */
