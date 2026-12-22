@@ -543,14 +543,11 @@ uint64_t arch_pte_page(uint64_t e)
 	return 0;
 }
 
-/* Shoot down the other CPUs after a PTE downgrade. invlpg/CR3 are CPU-local,
- * so a sibling thread on another CPU in the same address space keeps a stale
- * TLB entry until forced to flush. range is currently flush-everything (a CR3
- * reload on each target); per-page invlpg can come later if it matters. */
+/* The other CPUs that run vs drop [start, end) (all of it when empty) after a
+ * PTE downgrade; this one has flushed its own TLB already. */
 void arch_tlb_flush_range(vm_space_t *vs, uint64_t start, uint64_t end)
 {
-	(void)vs; (void)start; (void)end;
-	arch_tlb_shootdown_all();
+	if (vm_tlb_elsewhere(vs)) arch_tlb_shootdown(vs->asid, start, end);
 }
 
 void arch_vm_switch(uint64_t root_phys, uint32_t asid)
@@ -563,6 +560,7 @@ void arch_vm_switch(uint64_t root_phys, uint32_t asid)
 	__asm__ volatile("mov %%cr3, %0" : "=r"(cur));
 	if ((cur & ~0xFFFUL) == (root_phys & ~0xFFFUL) && arch_get_cpu_ctx()->vm_tag == asid)
 		return;
+	/* the tag first: a shootdown looks at it to tell who needs the interrupt */
 	arch_get_cpu_ctx()->vm_tag = asid;
 	__asm__ volatile("mov %0, %%cr3" :: "r"(root_phys) : "memory");
 }

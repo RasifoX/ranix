@@ -90,6 +90,7 @@ typedef struct cpu_context {
 	 * holds, and the id; NULL when it holds none (kernel/rseq.c) */
 	void    *cid_vm;
 	uint32_t cid;
+	uint64_t tlb_inbox;   /* x86_64: shootdown requests this CPU has yet to answer, a bit per slot (smp.c) */
 } cpu_context_t;
 
 /* Get the current CPU's context structure. Implemented in arch/ */

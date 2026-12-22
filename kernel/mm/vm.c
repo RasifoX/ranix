@@ -597,25 +597,15 @@ out:
 	return ret;
 }
 
-/* Another CPU may still translate through vs: a thread of it runs there, or the
- * CPU ran it last and kept its TLB (x86 arch_vm_switch skips the CR3 reload when
- * the same space comes back, and an idle CPU keeps the last one). A single-threaded
- * process that migrated away from a CPU and back, past an unmap done meanwhile
- * without a shootdown, wrote through the stale entry into the freed page: kernel
- * heap pages zeroed under the syscall fuzzer. */
+/* May another CPU translate through vs now? Not when its only thread is the
+ * caller: a CPU that thread ran on before has switched to another space, or to
+ * the kernel's when it went idle (vm_activate), and drops the entries when it
+ * comes back. A space that is not the caller's may be running anywhere, one
+ * thread or not. */
 int vm_tlb_elsewhere(vm_space_t *vs)
 {
-	if (vs->refcount > 1) return 1;   /* a sibling thread may run there now: shoot down */
-	/* One thread, running here: the others only kept the space's entries from
-	 * before. Forgetting their tag makes their next switch to it reload CR3,
-	 * which flushes; no IPI. */
-	cpu_context_t *self = arch_get_cpu_ctx();
-	for (int i = 0; i < smp_ncpus && i < MAX_CPUS; i++) {
-		cpu_context_t *c = all_cpus[i];
-		if (c && c != self && c->vm_tag == vs->asid)
-			__atomic_store_n(&c->vm_tag, 0, __ATOMIC_RELEASE);
-	}
-	return 0;
+	process_t *p = task_current();
+	return vs->refcount > 1 || !p || p->vm != vs;
 }
 
 /* What an architecture may do better. The local flush comes under the same

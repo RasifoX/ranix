@@ -659,115 +659,122 @@ void arch_smp_ipi_ack(void)
 
 /*
  * Cross-CPU TLB shootdown (vector 0xF2). x86 invlpg/CR3 are CPU-local, so a
- * PTE downgrade (unmap, COW write-protect, mprotect) leaves sibling CPUs
- * running in the same address space with stale TLB entries until they happen
- * to reload CR3. A sibling thread on another CPU never does (arch_vm_switch
- * skips the reload for an unchanged root), so it can keep writing through a
- * stale writable entry. The shootdown forces every other online CPU to flush.
+ * PTE downgrade (unmap, COW write-protect, mprotect) leaves the CPUs that run
+ * other threads of the address space with stale TLB entries, and such a thread
+ * could keep writing through one. Each of those CPUs is interrupted and drops
+ * the entries before the caller goes on.
  *
- * Deadlock-safety mirrors the aarch64 IRQ-on model: the body runs IRQ-on, so a
- * sibling sitting in its own syscall takes the IPI and acks promptly; the only
- * IRQ-off windows are short spin_lock_irq sections, so an ack is always bounded.
- * The single shootdown lock keeps one broadcast in flight, so the waiter never
- * has to ack a peer while waiting. Callers MUST NOT hold vs->fault_lock here: a
- * sibling spinning IRQ-off on that lock could not ack — issue the shootdown only
- * after the lock is dropped.
+ * Only they are: a CPU's vm_tag names the space its CR3 has loaded, and one that
+ * loads the space later starts without its entries (arch_vm_switch). The tag is
+ * written before CR3, and read here after the page table was changed, so a CPU
+ * not seen with the tag walks the changed table.
+ *
+ * Requests of different CPUs do not wait for each other. A request sits in a
+ * slot of its own; every CPU has an inbox, a word with a bit per slot. A target
+ * takes the whole word at once, flushes, and counts itself off in each slot it
+ * found there; an inbox that was not empty has its interrupt on the way already.
+ *
+ * The body runs with interrupts on: a CPU that waits here still answers the
+ * others, and a target with interrupts off is in a short spin_lock_irq section.
+ * Callers MUST NOT hold a spinlock a target may be spinning on with interrupts
+ * off (vs->fault_lock above all): it could not answer.
  */
 #define VEC_TLB_SHOOTDOWN 0xF2
+#define TLB_SLOTS         64    /* the bits of an inbox */
+#define TLB_PAGES_MAX     32    /* more pages than this: the whole TLB goes, cheaper than one by one */
 
-static spinlock_t tlb_shoot_lock;
-static cpumask_t tlb_ack_mask;
+static struct tlb_req {
+	volatile uint32_t busy;
+	volatile uint32_t left;     /* targets that have not flushed yet */
+	uint32_t          tag;      /* the space, or 0 for the kernel's own mappings */
+	uint64_t          start, end;
+} __attribute__((aligned(64))) tlb_reqs[TLB_SLOTS];
 
-/* Atomically clear one bit in a cpumask word (the targets ack concurrently). */
-static void cpumask_atomic_clear(int cpu, cpumask_t *m)
+static void tlb_flush_local(void)
 {
-	volatile uint64_t *w = &m->bits[cpu / BITS_PER_LONG];
-	uint64_t bit = 1ULL << (cpu % BITS_PER_LONG);
-	uint64_t old;
-	do { old = *w; } while (atomic_cmpxchg64(w, old, old & ~bit) != old);
+	uint64_t cr3;
+	__asm__ volatile("mov %%cr3, %0; mov %0, %%cr3" : "=r"(cr3) :: "memory");
 }
 
-/* Vector 0xF2 handler: flush the whole non-global TLB (CR3 reload) and ack. */
+/* Vector 0xF2 handler: drop what the requests in this CPU's inbox name. */
 void tlb_shootdown_handler(void)
 {
 	kstat_inc(KSTAT_TLB);
-	uint64_t cr3;
-	__asm__ volatile("mov %%cr3, %0; mov %0, %%cr3" : "=r"(cr3) :: "memory");
-	int self = (int)arch_get_cpu_ctx()->cpu_id;
-	cpumask_atomic_clear(self, &tlb_ack_mask);
+	cpu_context_t *c = arch_get_cpu_ctx();
+	uint64_t in = __atomic_exchange_n(&c->tlb_inbox, 0, __ATOMIC_SEQ_CST), m;
+	int whole = 0;
+	for (m = in; m && !whole; m &= m - 1) {
+		const struct tlb_req *r = &tlb_reqs[__builtin_ctzll(m)];
+		if (r->tag && r->tag != c->vm_tag) continue;   /* switched away since: CR3 was loaded */
+		whole = r->end <= r->start || r->end - r->start > TLB_PAGES_MAX * PAGE_SIZE;
+		for (uint64_t va = r->start; !whole && va < r->end; va += PAGE_SIZE)
+			__asm__ volatile("invlpg (%0)" :: "r"(va) : "memory");
+	}
+	if (whole) tlb_flush_local();
+	for (m = in; m; m &= m - 1)
+		atomic_sub_fetch32(&tlb_reqs[__builtin_ctzll(m)].left, 1);
 	if (lapic) lapic_write(LAPIC_EOI, 0);
 }
 
-static void tlb_ipi_send(int cpu_id)
+/* A free slot, taken. Each CPU has at most one request out, so only a machine
+ * with more CPUs than slots can find them all in use. */
+static struct tlb_req *tlb_req_get(int self)
 {
-	/* Wait for any prior IPI to leave the ICR (delivery-status, bit 12) so we
-	 * don't overwrite an in-flight command. */
-	lapic_icr(cpu_apic_id[cpu_id], ICR_FIXED | VEC_TLB_SHOOTDOWN);
+	for (uint32_t i = (uint32_t)self;; i++) {
+		struct tlb_req *r = &tlb_reqs[i % TLB_SLOTS];
+		if (!r->busy && !__atomic_exchange_n(&r->busy, 1, __ATOMIC_ACQUIRE)) return r;
+		cpu_relax();
+	}
 }
 
-void arch_tlb_shootdown_all(void)
+/* The other CPUs that have space tag loaded (0: all of them) drop their entries
+ * for [start, end), all entries when the range is empty. */
+void arch_tlb_shootdown(uint32_t tag, uint64_t start, uint64_t end)
 {
 	if (!lapic || smp_ncpus <= 1) return;
 
-	/* Hold the shootdown lock with IRQs ENABLED: while another CPU holds it and
-	 * waits for our ack, we must keep taking its 0xF2 IPI. spin_lock spins with
-	 * the caller's IRQ state, so enabling them first means a contending shootdown
-	 * cannot deadlock us (each would otherwise spin IRQ-off, neither able to ack
-	 * the other). The 0xF2 handler is lock-free, so taking it mid-spin is safe. */
 	uint64_t f = irq_save();
 	/* Turning IRQs on under a caller's IRQ-off spinlock lets the timer tick
 	 * take that same lock on this CPU. Callers must drop such locks first. */
-	{
-		if (!(f & 0x200) && spin_held_count() > 0) {
-			spin_note_violation(&tlb_shoot_lock, __builtin_return_address(0));
-			static int told;
-			if (told++ < 3) {          /* who holds what: the note alone names only us */
-				kprintf(KERN_ERR "tlb: shootdown with IRQs off under a lock, from %p %p\n",
-				        __builtin_return_address(0), __builtin_return_address(1));
-				spin_dump_held();
-			}
+	if (!(f & 0x200) && spin_held_count() > 0) {
+		spin_note_violation(tlb_reqs, __builtin_return_address(0));
+		static int told;
+		if (told++ < 3) {          /* who holds what: the note alone names only us */
+			kprintf(KERN_ERR "tlb: shootdown with IRQs off under a lock, from %p %p\n",
+			        __builtin_return_address(0), __builtin_return_address(1));
+			spin_dump_held();
 		}
 	}
 	irq_enable();
-	spin_lock(&tlb_shoot_lock);
+	smp_mb();      /* the changed page table before the tags */
 
 	int self = (int)arch_get_cpu_ctx()->cpu_id;
-	cpumask_t mask;
-	cpumask_clear(&mask);
+	struct tlb_req *r = NULL;
 	for (int i = 0; i < smp_ncpus; i++) {
-		if (i == self || !all_cpus[i] || !all_cpus[i]->online) continue;
-		cpumask_set_cpu(i, &mask);
+		cpu_context_t *c = all_cpus[i];
+		if (i == self || !c || !c->online) continue;
+		if (tag && __atomic_load_n(&c->vm_tag, __ATOMIC_RELAXED) != tag) continue;
+		if (!r) {
+			r = tlb_req_get(self);
+			r->tag = tag; r->start = start & PAGE_MASK; r->end = end; r->left = 0;
+		}
+		atomic_fetch_add32(&r->left, 1);
+		if (!__atomic_fetch_or(&c->tlb_inbox, 1ULL << (r - tlb_reqs), __ATOMIC_SEQ_CST))
+			lapic_icr(cpu_apic_id[i], ICR_FIXED | VEC_TLB_SHOOTDOWN);
 	}
-	if (cpumask_empty(&mask)) { spin_unlock(&tlb_shoot_lock); irq_restore(f); return; }
-
-	tlb_ack_mask = mask;
-	smp_mb();
-	/* The ICR is a single per-LAPIC register written as a HI+LO pair. Send with
-	 * IRQs masked so a nested IPI send (e.g. a timer-driven resched IPI) can't
-	 * clobber the dest/vector between our two writes and misdeliver — or drop —
-	 * the shootdown. The send is a handful of writes; a target waiting for our
-	 * ack just spins those few cycles. */
-	uint64_t sf = irq_save();
-	int cpu;
-	for_each_cpu(cpu, &mask)
-		tlb_ipi_send(cpu);
-	irq_restore(sf);
-
-	/* We hold the only shootdown lock, so no peer broadcast can be in flight and
-	 * we owe no ack while waiting. A target re-enables IRQs within a bounded
-	 * spin_lock_irq window (or is already IRQ-on in its syscall body / idle
-	 * halt), so this always completes; the large guard only avoids a hard wedge
-	 * during bring-up. */
+	/* A target answers within a bounded spin_lock_irq window, or at once in user
+	 * mode, a syscall's body or an idle halt; the guard only avoids a hard wedge
+	 * during bring-up. A slot given up on is never used again: its late target
+	 * would count itself off in somebody else's request. */
 	uint64_t t = 0;
-	while (!cpumask_empty(&tlb_ack_mask)) {
-		__asm__ volatile("pause" ::: "memory");
+	while (r && r->left) {
+		cpu_relax();
 		if (++t > 5000000000UL) {
-			kprintf(KERN_ERR "smp: tlb shootdown stuck, %d acks pending\n",
-			        cpumask_weight(&tlb_ack_mask));
-			break;
+			kprintf(KERN_ERR "smp: tlb shootdown stuck, %u acks pending\n", r->left);
+			r = NULL;
 		}
 	}
-	spin_unlock(&tlb_shoot_lock);
+	if (r) __atomic_store_n(&r->busy, 0, __ATOMIC_RELEASE);
 	irq_restore(f);
 }
 

@@ -161,7 +161,7 @@ uint8_t *arch_kstack_alloc(int order)
 		/* every clean slot is used: one shootdown makes the dirty ones clean.
 		 * It wants IRQs on and no lock held. */
 		spin_unlock_irq(&ks_lock, f);
-		arch_tlb_shootdown_all();
+		arch_tlb_shootdown(0, 0, 0);
 		f = spin_lock_irq(&ks_lock);
 		for (uint32_t w = 0; w < KS_MAX_SLOTS / 64; w++) { ks_clean[w] |= ks_dirty[w]; ks_dirty[w] = 0; }
 		ks_ndirty = 0;

@@ -39,7 +39,7 @@ extern char trampoline_start[], trampoline_end[];   /* trampoline.S */
 uint32_t lapic_self_id(void);
 void lapic_eoi(void);
 void lapic_bsp_tick_takeover(void);
-void arch_tlb_shootdown_all(void);
+void arch_tlb_shootdown(uint32_t tag, uint64_t start, uint64_t end);   /* smp.c */
 void idt_load(void);                             /* idt.c */
 
 /* multiboot2.c */
