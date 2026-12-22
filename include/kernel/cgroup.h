@@ -65,10 +65,14 @@ int  cgroup_oom_group_kill(void *task_cg, void *over_cg); /* memory.oom.group: 1
 void *cgroup_session_create(const char *name, long mem_max, long pids_max, long avail, long reserve);
 void cgroup_put(void *cg);
 void cgroup_mem_usage(void *cg, long *cur, long *max);
-int  cgroup_migrate(void *from, void *to, long n, vm_space_t *vm);  /* 0, -1 over pids.max */
+int  cgroup_migrate(void *from, void *to, long n, long stopped, vm_space_t *vm);  /* 0, -1 over pids.max */
 int  cgroup_is_in_subtree(void *cg, void *ancestor);  /* 1 if cg == ancestor or below */
 void cgroup_oom_kill(void *over_cg);        /* SIGKILL biggest task in subtree (sched.c) */
-int  cgroup_frozen(void *cg);               /* 1 if cg or an ancestor is frozen */
+int  cgroup_freezing(const void *cg);       /* cgroup.freeze is 1 in cg or an ancestor */
+/* The task stands still from begin to end, so a freezing cgroup need not wait
+ * for it. runs = 0: it goes straight on to user mode, where a freeze stops it. */
+void cgroup_stop_begin(struct process *p);
+void cgroup_stop_end(struct process *p, int runs);
 int  cgroup_cpu_weight(void *cg);           /* cpu.weight (1..10000, 100 = baseline) */
 
 /* cgroup namespace */

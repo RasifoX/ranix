@@ -249,7 +249,7 @@ typedef struct process {
 	uint64_t        fault_addr, fault_err, fault_trap;
 	uint64_t        fault_value;          /* si_value: SIGSYS's syscall | arch << 32 */
 	int             fault_errno;          /* si_errno: SIGSYS's SECCOMP_RET_DATA */
-	uint8_t         in_freeze;        /* stopped by cgroup.freeze on the way to user mode */
+	uint8_t         cg_stopped;       /* stands still, counted in its cgroups' nr_stopped */
 	uint8_t         in_wait;          /* asleep in wait: any thread of the group may be woken by a child */
 	int             last_syscall;     /* arch syscall number last entered (watchdog/diag) */
 	uint64_t        ss_exit_ns;       /* ranix.slowsys: last syscall exit, time in faults since, */
@@ -560,6 +560,8 @@ int        task_prio_many(process_t *s, int which, uint32_t key, int set, int ni
                           int may_any, int lower_ok, long *out);   /* PRIO_PGRP / PRIO_USER */
 void       task_kill_session(struct asess *s);
 /* cgroup.kill: SIGKILL every task whose cgroup within() puts under cg */
+void       task_kick_cgroup(void *cg);   /* cgroup.freeze changed: its tasks look now */
+int        task_must_freeze(const process_t *p);   /* leave a wait: p's cgroup freezes and p has not stopped */
 void       task_kill_cgroup(void *cg, int (*within)(const void *task_cg, const void *cg), int oom);
 /* The calling task as a signal to t names it: its thread group id in t's pid
  * namespace (0 if not visible there) and its real uid in t's user namespace. */
@@ -744,7 +746,6 @@ int        proc_root_under(const void *top);
 void       proc_reap(process_t *child);
 void       proc_reap_auto(process_t *p);   /* its process's ignored children, gone to zombie */
 void       proc_wake_waiters(pid_t tgid);
-void       proc_wake_frozen(void);
 void       proc_wake_tracer(process_t *p);
 void       proc_find_zombie(pid_t ppid, process_t **out_child, int *out_any_alive);
 

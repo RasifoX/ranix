@@ -696,8 +696,8 @@ static long sys_mremap(uint64_t old_addr, size_t old_size, size_t new_size,
 static long sys_pause(void)
 {
 	process_t *p = task_current();
-	while (!(p->sig_pending & ~p->sig_mask))
-		task_sleep_if(!(p->sig_pending & ~p->sig_mask));
+	while (!(p->sig_pending & ~p->sig_mask) && !task_must_freeze(p))
+		task_sleep_if(!(p->sig_pending & ~p->sig_mask) && !task_must_freeze(p));
 	return -EINTR;
 }
 
@@ -1069,8 +1069,8 @@ static long sys_rt_sigsuspend(const uint64_t *unewmask, size_t sigsetsize)
 	p->sig_saved_mask = p->sig_mask;
 	p->sig_mask = newmask & ~(SIG_BIT(SIGKILL) | SIG_BIT(SIGSTOP));
 	p->sig_mask_saved = 1;   /* the handler must run under newmask */
-	while (!(p->sig_pending & ~p->sig_mask))
-		task_sleep_if(!(p->sig_pending & ~p->sig_mask));
+	while (!(p->sig_pending & ~p->sig_mask) && !task_must_freeze(p))
+		task_sleep_if(!(p->sig_pending & ~p->sig_mask) && !task_must_freeze(p));
 	return -EINTR;
 }
 

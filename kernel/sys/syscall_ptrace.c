@@ -59,9 +59,11 @@ static void ptrace_do_stop(process_t *p)
 		proc_put(tracer);
 	}
 	/* resumed by the tracer's task_wake (PTRACE_CONT) or a signal */
+	cgroup_stop_begin(p);
 	while (p->ptrace_in_syscall && p->tracer && !(p->sig_pending & SIG_BIT(SIGKILL)))
 		task_sleep_if(p->ptrace_in_syscall && p->tracer &&
 		              !(p->sig_pending & SIG_BIT(SIGKILL)));
+	cgroup_stop_end(p, 1);
 	p->ptrace_in_syscall = 0;
 }
 
@@ -86,10 +88,12 @@ void ptrace_group_stop(int sig)
 	/* Stay stopped until the tracer continues us (clears ptrace_stop) or detaches
 	 * (clears tracer); a fatal SIGKILL also breaks out to terminate. A spurious
 	 * wake (another posted signal) must not un-stop us — re-check and re-sleep. */
+	cgroup_stop_begin(p);
 	while (p->ptrace_stop && p->tracer &&
 	       !(p->sig_pending & SIG_BIT(SIGKILL)))
 		task_sleep_if(p->ptrace_stop && p->tracer &&
 		              !(p->sig_pending & SIG_BIT(SIGKILL)));
+	cgroup_stop_end(p, 1);
 	p->ptrace_in_syscall    = 0;
 	p->ptrace_stop          = 0;
 	p->ptrace_stop_reported = 0;

@@ -1099,18 +1099,21 @@ int proc_move_cgroup(process_t *t, void *cg)
 	process_t *head = proctab[0];
 	void *from = NULL;
 	vm_space_t *vm = NULL;
-	long n = 0;
+	long n = 0, stopped = 0;
 	for (process_t *c = head->next; c && c != head; c = c->next) {
 		if (c->tgid != t->tgid || !c->cgroup) continue;
 		from = c->cgroup;
 		if (c->vm) vm = c->vm;
 		n++;
+		stopped += c->cg_stopped;
 	}
-	int r = !n ? -3 : from == cg ? 0 : cgroup_migrate(from, cg, n, vm);
+	int r = !n ? -3 : from == cg ? 0 : cgroup_migrate(from, cg, n, stopped, vm);
 	if (r == 0)
 		for (process_t *c = head->next; c && c != head; c = c->next)
 			if (c->tgid == t->tgid && c->cgroup) c->cgroup = cg;
+	int look = r == 0 && n && cgroup_freezing(from) != cgroup_freezing(cg);
 	spin_unlock_irq(&sched_lock, f);
+	if (look) task_kick_cgroup(cg);   /* into a frozen cgroup, or out of one */
 	return r;
 }
 

@@ -3294,6 +3294,7 @@ static long sys_vfork(uint64_t newsp, uint64_t flags)
 	         : (long)proc_fork(flags & (CLONE_FS | CLONE_NEW_ANY), newsp);
 	if (pid < 0) { p->vfork_pending = 0; return pid; }
 	ptrace_event_stop(p);            /* before the wait: the tracer is to let the child go first */
+	cgroup_stop_begin(p);            /* a freeze does not end this wait: the parent stands still in it */
 	while (!task_has_actionable_signal()) {
 		/* checked under the lock task_wake takes, so the release cannot slip
 		 * between the test and the sleep; no deadline, no tick sweep */
@@ -3301,6 +3302,7 @@ static long sys_vfork(uint64_t newsp, uint64_t flags)
 		if (!p->vfork_pending) { spin_unlock_irq(&sched_lock, f); break; }
 		task_sleep_locked(f);
 	}
+	cgroup_stop_end(p, 0);
 	p->vfork_pending = 0;
 	ptrace_vfork_done(p);
 	return pid;

@@ -915,18 +915,6 @@ static void slowsys_exit(long n, long ret, const long *a, int64_t ss_s, int64_t 
 	sc->ss_exit_ns = (uint64_t)(e_s * 1000000000LL + e_ns); sc->ss_faults = 0; sc->ss_fault_ns = 0; sc->ss_prevnr = (int)n;
 }
 
-/* cgroup.freeze: the scheduler stops whoever it picks, so a task that never
- * sleeps here would run on. A tick catches one running in user mode. */
-static void syscall_freeze_wait(void)
-{
-	process_t *cur = task_current();
-	while (cgroup_frozen(cur->cgroup) && !(cur->sig_pending & SIG_BIT(SIGKILL))) {
-		cur->in_freeze = 1;                            /* proc_wake_frozen ends it */
-		task_sleep_if(cgroup_frozen(cur->cgroup));
-		cur->in_freeze = 0;
-	}
-}
-
 /* Flags clone(2) and clone3(2) act on (Linux values). */
 #define CLONE_VM       0x00000100
 #define CLONE_THREAD   0x00010000
@@ -1665,7 +1653,6 @@ void syscall_handle(arch_context_t *ctx)
 	}
 	task_current()->sys_eintr_final = 0;
 	task_current()->sys_nointr = 0;
-	syscall_freeze_wait();
 	/* a kernel caller's buffer kind ends with its call (hal.h): user code never
 	 * runs with its buffers taken for the kernel's */
 	if (task_current()->fop_kbuf) {

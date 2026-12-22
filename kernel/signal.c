@@ -646,6 +646,23 @@ void task_kill_cgroup(void *cg, int (*within)(const void *task_cg, const void *c
 	spin_unlock_irq(&sched_lock, f);
 }
 
+int task_must_freeze(const process_t *p)
+{
+	return cgroup_freezing(p->cgroup) && !p->cg_stopped && !p->exiting;
+}
+
+/* cgroup.freeze changed for cg and below it: every task there leaves its sleep
+ * and looks (task_must_freeze, freeze_wait), a running one at once */
+void task_kick_cgroup(void *cg)
+{
+	uint64_t f = spin_lock_irq(&sched_lock);
+	process_t *sentinel = proctab[0];
+	for (process_t *t = sentinel->next; t && t != sentinel; t = t->next)
+		if (t->state != PROC_DEAD && t->state != PROC_ZOMBIE && t->cgroup && cgroup_within(t->cgroup, cg))
+			sig_wake_locked(t);
+	spin_unlock_irq(&sched_lock, f);
+}
+
 /* SIGKILL every member of an agent session. */
 void task_kill_session(struct asess *s)
 {
@@ -685,8 +702,10 @@ static void job_stop_self(int sig)
 	 * as Linux's ptrace_attach re-traps a stopped task (JOBCTL_TRAP_STOP).
 	 * Asleep here, an attached task never reported a stop and the tracer's
 	 * waitpid waited for ever (attach racing a SIGCONT after a detach). */
+	cgroup_stop_begin(p);
 	while (p->job_stopped && !p->tracer && !(p->sig_pending & SIG_BIT(SIGKILL)))
 		task_sleep_if(p->job_stopped && !p->tracer && !(p->sig_pending & SIG_BIT(SIGKILL)));
+	cgroup_stop_end(p, 0);
 	p->job_stopped = 0;
 }
 
@@ -733,6 +752,7 @@ int tty_jobctl_check(void *tty, vfs_fops_t *tty_fops, pid_t fg_pgrp, int sig)
 	 * SIGCONT resumes it (Linux's tty_check_change). */
 	task_signal_pgrp(p->pgrp, sig);
 	job_stop_self(sig);
+	cgroup_stop_end(p, 1);   /* on with the I/O, not to user mode */
 	return 1;
 }
 
@@ -890,6 +910,7 @@ int task_has_actionable_signal_but(uint64_t but)
 {
 	process_t *p = task_current();
 	if (!p->sighand) return 1;           /* exiting: a driver's close must not wait on */
+	if (task_must_freeze(p)) return 1;   /* a stop, as SIGSTOP's: the call goes on after the thaw */
 	uint64_t mask = p->sig_pending & ~p->sig_mask & ~but;
 	while (mask) {
 		int sig = __builtin_ctzll(mask) + 1;
@@ -910,6 +931,7 @@ int task_has_actionable_signal_but(uint64_t but)
 }
 
 static int signal_dispatch_one(arch_context_t *tf);
+static void freeze_wait(arch_context_t *tf, process_t *p);
 
 /* Take the lowest signal of `set` pending on p, or left on its thread group when
  * every thread blocked it. Returns it, 0 if none; *have says si was filled in. */
@@ -1053,8 +1075,11 @@ void signal_dispatch(arch_context_t *tf)
 		irq_restore(irqf);
 	}
 	/* a task that slept in a stop has had signals meanwhile, the SIGKILL that ended
-	 * the stop among them: on to user mode it went on to its next call first */
-	while (signal_dispatch_one(tf)) ;
+	 * the stop among them: on to user mode it went on to its next call first. Its
+	 * cgroup may have been frozen too, which holds the signals back. */
+	do {
+		if (p && CTX_FROM_USER(tf)) freeze_wait(tf, p);
+	} while (signal_dispatch_one(tf));
 	p = task_current();
 	/* rseq: after a switch away (here too, if a stop slept above). A bad area
 	 * leaves a forced SIGSEGV, which goes out now, before user mode, as on Linux */
@@ -1177,6 +1202,56 @@ static int init_ignores(process_t *p, int sig, void (*handler)(int))
 	return !handler && sig != SIGKILL && sig != SIGSTOP && p->fault_sig != sig && task_is_ns_init(p);
 }
 
+/* The default action that ends the process */
+static void sig_die(arch_context_t *tf, process_t *p, int sig)
+{
+	/* nothing returns to tf: interrupts on, as task_exit has them, for the core file too */
+	irq_enable();
+	p->killed_by_sig  = 1;
+	/* 0x80 in a signal death's status is WCOREDUMP */
+	p->exit_code      = sig | (coredump(p, sig, tf) ? 0x80 : 0);
+	arch_get_cpu_ctx()->wd_where = "sig:kill";
+	task_exit();
+}
+
+static int sig_default_core(int sig)
+{
+	return sig == SIGQUIT || sig == SIGILL || sig == SIGTRAP || sig == SIGABRT || sig == SIGBUS ||
+	       sig == SIGFPE || sig == SIGSEGV || sig == SIGXCPU || sig == SIGXFSZ || sig == SIGSYS;
+}
+
+/* The pending signal that ends p even while its cgroup is frozen, 0 if none:
+ * SIGKILL, or one left at its default that kills without a core file, which
+ * Linux turns into SIGKILL as it is sent. Every other signal waits for the thaw. */
+static int sig_ends_frozen(process_t *p)
+{
+	if (fatal_signal_pending(p)) return SIGKILL;
+	if (p->tracer) return 0;
+	for (uint64_t m = p->sig_pending & ~p->sig_mask; m; m &= m - 1) {
+		int sig = __builtin_ctzll(m) + 1;
+		void (*h)(int) = p->sighand->actions[sig - 1].sa_handler;
+		if (!h && sig_default_kill(sig) && !sig_default_core(sig) && !init_ignores(p, sig, h)) return sig;
+	}
+	return 0;
+}
+
+/* The freezer's stop (kernel/cgroup.c), on the way to user mode and before any
+ * signal is taken */
+static void freeze_wait(arch_context_t *tf, process_t *p)
+{
+	int sig = 0;
+	if (!p->cg_stopped && !cgroup_freezing(p->cgroup)) return;
+	cgroup_stop_begin(p);
+	arch_get_cpu_ctx()->wd_where = "cgroup:frozen";
+	while (p->cg_stopped) {
+		while (cgroup_freezing(p->cgroup) && !(sig = sig_ends_frozen(p)))
+			task_sleep_if(cgroup_freezing(p->cgroup) && !sig_ends_frozen(p));
+		cgroup_stop_end(p, sig != 0);
+	}
+	p->ctx = tf;   /* sleeping saved a deeper frame there */
+	if (sig && !fatal_signal_pending(p)) sig_die(tf, p, sig);
+}
+
 static int sig_no_handler(arch_context_t *tf, process_t *p, int sig, void (*handler)(int))
 {
 	if (init_ignores(p, sig, handler)) return 1;
@@ -1216,16 +1291,7 @@ static int sig_no_handler(arch_context_t *tf, process_t *p, int sig, void (*hand
 
 	/* SIG_DFL = 0 or NULL */
 	if (!handler) {
-		if (sig_default_kill(sig)) {
-			/* nothing returns to tf: interrupts on, as task_exit has them,
-			 * for the core file too */
-			irq_enable();
-			p->killed_by_sig  = 1;
-			/* 0x80 in a signal death's status is WCOREDUMP */
-			p->exit_code      = sig | (coredump(p, sig, tf) ? 0x80 : 0);
-			arch_get_cpu_ctx()->wd_where = "sig:kill";
-			task_exit();
-		}
+		if (sig_default_kill(sig)) sig_die(tf, p, sig);
 		return 1;
 	}
 	return 0;

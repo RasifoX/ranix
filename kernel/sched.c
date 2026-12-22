@@ -155,18 +155,6 @@ static void wake_group_waiters(pid_t tgid)
 		}
 }
 
-/* A thaw: each sleeper rechecks its own cgroup, so waking too many is harmless. */
-void proc_wake_frozen(void)
-{
-	uint64_t f = spin_lock_irq(&sched_lock);
-	for (process_t *c = proctab[0]->next; c && c != proctab[0]; c = c->next)
-		if (c->in_freeze && c->state == PROC_SLEEPING) {
-			c->state = PROC_READY;
-			if (!c->on_cpu) runqueue_add(c);
-		}
-	spin_unlock_irq(&sched_lock, f);
-}
-
 /* A tracer waits like a parent, and is usually not one */
 void proc_wake_tracer(process_t *p)
 {
@@ -722,18 +710,6 @@ static void cpu_rq_add(cpu_context_t *cpu, process_t *p)
 	if (!q) cpu->rq_tail = p;
 }
 
-/* At the back regardless of order: sched_pick_next passes over a frozen task
- * this way (queued by order it could come back first and hide the rest). */
-static void cpu_rq_append(cpu_context_t *cpu, process_t *p)
-{
-	if (p->in_rq) return;
-	p->in_rq = 1;
-	cpu->rq_n++;
-	p->sched_next = NULL;
-	if (cpu->rq_tail) cpu->rq_tail->sched_next = p; else cpu->rq_head = p;
-	cpu->rq_tail = p;
-}
-
 static process_t *cpu_rq_pop(cpu_context_t *cpu)
 {
 	if (!cpu->rq_head) return NULL;
@@ -1214,7 +1190,7 @@ void sched_requeue_prev(void)
 	spin_unlock_irq(&sched_lock, f);
 }
 
-/* Pop the next runnable task: skip dead ones and requeue frozen ones.
+/* Pop the next runnable task, skipping dead ones.
  * NULL when nothing can run (the caller picks the idle task). */
 static inline process_t *sched_pick_next(cpu_context_t *cpu)
 {
@@ -1227,25 +1203,6 @@ static inline process_t *sched_pick_next(cpu_context_t *cpu)
 	while (next && (next->state == PROC_DEAD || next->state == PROC_ZOMBIE)) {
 		next->on_cpu = 0;
 		next = runqueue_pop();
-	}
-	/* cgroup.freeze: requeue a frozen process and try the next, bounded by the
-	 * runqueue length so an all-frozen runqueue falls through to idle. */
-	if (next && next->pid != 0) {
-		int budget = cpu_rq_len(cpu) + 1;
-		while (next && next->pid != 0 && cgroup_frozen(next->cgroup) && budget-- > 0) {
-			next->on_cpu = 0;
-			cpu_rq_append(cpu, next);
-			next = runqueue_pop();
-			while (next && (next->state == PROC_DEAD || next->state == PROC_ZOMBIE)) {
-				next->on_cpu = 0;
-				next = runqueue_pop();
-			}
-		}
-		if (next && next->pid != 0 && cgroup_frozen(next->cgroup)) {
-			next->on_cpu = 0;
-			cpu_rq_append(cpu, next);
-			next = NULL;
-		}
 	}
 	return next;
 }
@@ -1307,7 +1264,7 @@ static int sched_slice(process_t *p)
 static int sched_keep_prev(process_t *prev, cpu_context_t *cpu)
 {
 	if (prev->state != PROC_RUNNING || !prev->pid || prev->yielding || prev->exiting) return 0;
-	if (!cpu_allowed(prev, (int)cpu->cpu_id) || cgroup_frozen(prev->cgroup)) return 0;
+	if (!cpu_allowed(prev, (int)cpu->cpu_id)) return 0;
 	process_t *h = cpu->rq_head;
 	if (is_rt(prev)) {
 		int next = h ? sched_rt_prio(h) : 0, own = sched_rt_prio(prev);

@@ -62,13 +62,17 @@ typedef struct cgroup {
 	long            zswap_max;  /* memory.zswap.max: kept (Ranix has no zswap), -1 = max */
 	uint8_t         zswap_wb;   /* memory.zswap.writeback: kept, default 1 */
 	uint8_t         oom_group;  /* memory.oom.group: an OOM kill takes the whole cgroup */
-	int             frozen;     /* cgroup.freeze: 1 = this subtree is frozen */
+	long            nr_stopped; /* of nr_procs, the tasks that stand still: p->cg_stopped */
+	uint8_t         freeze;     /* cgroup.freeze as written */
+	uint8_t         freezing;   /* freeze here or in an ancestor: its tasks stop before user mode */
+	uint8_t         frozen;     /* cgroup.events' frozen as last noted (cg_all_stopped) */
 	int             cpu_weight; /* cpu.weight: 1..10000, default 100 */
 	uint8_t         subtree;    /* cgroup.subtree_control: CG_C_* its children get */
 	uint8_t         removed;    /* rmdir took it: gone from the tree, still held by what charges it */
 	uint8_t         populated;  /* cgroup.events' populated as last noted (nr_procs > 0) */
 	uint8_t         ev_pending; /* on cg_ev_list, its change not yet announced */
 	uint8_t         ev_files;   /* which of its files changed: CG_EVF_* */
+	uint32_t        ev_seq[2];  /* changes to cgroup.events, memory.events: what a poller compares */
 	uint64_t        mem_ev[CG_MEV_N];   /* memory.events: low, high, max, oom, oom_kill, oom_group_kill */
 	struct cgroup  *ev_next;
 	/* chown/chmod of its files (index CG_*) and its directory (CG_OWN_DIR), kept
@@ -154,6 +158,7 @@ static cgroup_t *cg_alloc(cgroup_t *parent, const char *name, long mem_max, long
 	cg->gen        = gen;
 	f = spin_lock_irq(&cg_lock);
 	cg->id = cg_next_id++;
+	cg->freezing = cg->frozen = parent->freezing;   /* made in a frozen subtree, and empty: frozen */
 	parent->refs++;
 	cg->sibling = parent->children;
 	parent->children = cg;
@@ -748,12 +753,9 @@ int cgroup_cpu_weight(void *cgp)
 	return cg->cpu_weight ? cg->cpu_weight : 100;
 }
 
-/* a process is frozen if its cgroup or any ancestor has cgroup.freeze set */
-int cgroup_frozen(void *cgp)
+int cgroup_freezing(const void *cgp)
 {
-	for (cgroup_t *c = cgp ? (cgroup_t *)cgp : &cgroup_root; c; c = c->parent)
-		if (c->frozen) return 1;
-	return 0;
+	return cgp && __atomic_load_n(&((const cgroup_t *)cgp)->freezing, __ATOMIC_ACQUIRE);
 }
 
 /* ── cgroup namespace ──────────────────────────────────────── */
@@ -856,6 +858,7 @@ enum { CG_EVF_EVENTS = 1, CG_EVF_MEMORY = 2 };
 static void cg_ev_queue(cgroup_t *c, uint8_t file)
 {
 	c->ev_files |= file;
+	__atomic_add_fetch(&c->ev_seq[file == CG_EVF_MEMORY], 1, __ATOMIC_RELEASE);
 	if (c->ev_pending) return;
 	c->ev_pending = 1;
 	c->refs++;
@@ -863,15 +866,75 @@ static void cg_ev_queue(cgroup_t *c, uint8_t file)
 	cg_ev_list = c;
 }
 
+/* cgroup.events' frozen: asked to freeze, and every task of the subtree has
+ * stopped. An empty one is there at once. */
+static int cg_all_stopped(const cgroup_t *c)
+{
+	return c->freezing && c->nr_stopped == c->nr_procs;
+}
+
 /* cg_lock held, and often sched_lock too (fork, exit, migrate): only noted here */
 static void cg_flip_note(cgroup_t *start)
 {
 	for (cgroup_t *c = start; c && c->parent; c = c->parent) {   /* the root has no cgroup.events */
-		uint8_t now = c->nr_procs > 0;
-		if (now == c->populated) continue;
-		c->populated = now;
+		uint8_t pop = c->nr_procs > 0, frz = (uint8_t)cg_all_stopped(c);
+		if (pop == c->populated && frz == c->frozen) continue;
+		c->populated = pop;
+		c->frozen = frz;
 		cg_ev_queue(c, CG_EVF_EVENTS);
 	}
+}
+
+/* ── freezer ───────────────────────────────────────────────────
+ * A freezing cgroup's task stops on its way to user mode (freeze_wait in
+ * kernel/signal.c), never inside the kernel, where it may hold a lock others
+ * wait for: one asleep in a call leaves it as for a signal and enters it again
+ * after the thaw. A task stopped by a signal or its tracer, or waiting for its
+ * vfork child, stands still already and counts as stopped too. */
+
+/* sched_lock held: it keeps p in its cgroup */
+static void cg_stopped_set(process_t *p, int stopped)
+{
+	cgroup_t *cg = p->cgroup;
+	if (!cg || p->cg_stopped == stopped) return;
+	spin_lock(&cg_lock);
+	p->cg_stopped = (uint8_t)stopped;
+	for (cgroup_t *c = cg; c; c = c->parent) c->nr_stopped += stopped ? 1 : -1;
+	cg_flip_note(cg);
+	spin_unlock(&cg_lock);
+}
+
+void cgroup_stop_begin(process_t *p)
+{
+	uint64_t f = spin_lock_irq(&sched_lock);
+	cg_stopped_set(p, 1);
+	spin_unlock_irq(&sched_lock, f);
+}
+
+/* p goes on. runs = 0: only as far as freeze_wait, so in a freezing cgroup it
+ * stays counted, and cgroup.events does not say 0 and 1 again in between. */
+void cgroup_stop_end(process_t *p, int runs)
+{
+	uint64_t f = spin_lock_irq(&sched_lock);
+	if (runs || !cgroup_freezing(p->cgroup)) cg_stopped_set(p, 0);
+	spin_unlock_irq(&sched_lock, f);
+}
+
+static void cg_set_freeze(cgroup_t *top, uint8_t on)
+{
+	uint64_t f = spin_lock_irq(&cg_lock);
+	top->freeze = on;
+	for (cgroup_t *c = top;;) {
+		uint8_t v = c->freeze || (c->parent && c->parent->freezing);
+		__atomic_store_n(&c->freezing, v, __ATOMIC_RELEASE);
+		cg_flip_note(c);
+		if (c->children) { c = c->children; continue; }
+		while (c != top && !c->sibling) c = c->parent;
+		if (c == top) break;
+		c = c->sibling;
+	}
+	spin_unlock_irq(&cg_lock, f);
+	task_kick_cgroup(top);
 }
 
 /* memory.events, as Linux's memcg_memory_event: the count goes up in the
@@ -914,6 +977,7 @@ static void cg_events_thread(void)
 	for (;;) {
 		task_sleep_until(kernel_ticks + (TIMER_HZ / 10 ? TIMER_HZ / 10 : 1));
 		if (!mnts || !path || !rel || !cg_ev_list) continue;
+		poll_notify();   /* the counts went up when the changes were noted */
 		int nm = vfs_mount_paths_of("cgroup2", mnts, 4096);
 		for (;;) {
 			int pos, removed;
@@ -992,7 +1056,10 @@ void cgroup_cancel_fork(void *cgp)
 
 void cgroup_exit(struct process *p)
 {
-	if (p->cgroup) { cg_uncharge((cgroup_t *)p->cgroup); p->cgroup = NULL; }
+	if (!p->cgroup) return;
+	cg_stopped_set(p, 0);
+	cg_uncharge((cgroup_t *)p->cgroup);
+	p->cgroup = NULL;
 }
 
 static void cg_add_procs(cgroup_t *cg, long n)
@@ -1000,9 +1067,10 @@ static void cg_add_procs(cgroup_t *cg, long n)
 	for (cgroup_t *c = cg; c; c = c->parent) c->nr_procs += n;
 }
 
-/* Move n tasks and the charges of their address space. Their count leaves first,
- * so an ancestor of both cgroups is not counted twice against its limit. */
-int cgroup_migrate(void *fromp, void *top, long n, vm_space_t *vm)
+/* Move n tasks, stopped of them standing still, and the charges of their address
+ * space. Their count leaves first, so an ancestor of both cgroups is not counted
+ * twice against its limit. */
+int cgroup_migrate(void *fromp, void *top, long n, long stopped, vm_space_t *vm)
 {
 	cgroup_t *from = fromp, *to = top;
 	uint64_t f = spin_lock_irq(&cg_lock);
@@ -1014,6 +1082,8 @@ int cgroup_migrate(void *fromp, void *top, long n, vm_space_t *vm)
 			return -1;
 		}
 	cg_add_procs(to, n);
+	for (cgroup_t *c = from; c; c = c->parent) c->nr_stopped -= stopped;
+	for (cgroup_t *c = to; c; c = c->parent) c->nr_stopped += stopped;
 	to->refs += (uint32_t)n;
 	for (long i = 0; i < n; i++) cg_put_locked(from);
 	if (vm) {
@@ -1051,12 +1121,12 @@ static const char *cg_files[] = { "cgroup.procs", "pids.max", "pids.current", "c
                                   "memory.events" };
 _Static_assert(sizeof cg_files / sizeof *cg_files == CG_NFILES, "a name per cgroupfs file");
 
-/* cgroup.kill and the memory limits and protections are not in the root, as
- * Linux's (CFTYPE_NOT_ON_ROOT): the root's memory is the machine's. The
- * pressure files are, as Linux's. */
+/* cgroup.kill, cgroup.freeze and the memory limits and protections are not in
+ * the root, as Linux's (CFTYPE_NOT_ON_ROOT): the root's memory is the machine's,
+ * and nobody would be left to thaw it. The pressure files are, as Linux's. */
 static int cg_file_shown(const cgroup_t *cg, int file)
 {
-	return cg->parent || (file != CG_KILL && file != CG_EVENTS && file != CG_MEM_EVENTS &&
+	return cg->parent || (file != CG_KILL && file != CG_FREEZE && file != CG_EVENTS && file != CG_MEM_EVENTS &&
 	                      (file < CG_MEM_MIN || file > CG_OOM_GROUP));
 }
 
@@ -1202,8 +1272,9 @@ static int cg_setattr(vfs_inode_t *in, const vfs_iattr_t *a)
  * (textsnap), and for cgroup.procs who opened it: a migration is checked with
  * the opener's credentials, not the writer's (Linux 1756d7994ad8,
  * CVE-2021-4197: an fd an unprivileged task opened and a privileged one wrote
- * moved tasks past delegation). opener: 1 | opener is root (2) | euid << 2 */
-typedef struct { uintptr_t opener; textsnap_t text; } cg_open_t;
+ * moved tasks past delegation). opener: 1 | opener is root (2) | euid << 2.
+ * seen: the change count (ev_seq) of the text last read, plus 1. */
+typedef struct { uintptr_t opener; textsnap_t text; uint64_t seen; } cg_open_t;
 
 static cg_open_t *cg_open_of(vfs_file_t *f)
 {
@@ -1401,7 +1472,7 @@ static int cg_file_fill(void *arg, char *tmp, size_t sz)
 		n = cg_putlong(tmp, pr->cg->swap_cur); tmp[n++] = '\n';
 		break;
 	case CG_FREEZE:
-		tmp[n++] = pr->cg->frozen ? '1' : '0'; tmp[n++] = '\n';
+		tmp[n++] = pr->cg->freeze ? '1' : '0'; tmp[n++] = '\n';
 		break;
 	case CG_EVENTS:   /* Linux's: whether a task is in the subtree, whether it is frozen */
 		memcpy(tmp, "populated ", 10); n = 10;
@@ -1434,12 +1505,33 @@ static int cg_file_fill(void *arg, char *tmp, size_t sz)
 
 #define CG_TEXT_MAX_ORDER 8   /* 4 KB << 8 = 1 MB: over 100000 pids in one cgroup.procs */
 
+/* The change count of a file whose changes are announced, else NULL */
+static const uint32_t *cg_file_seq(const cg_priv_t *pr)
+{
+	return pr->file == CG_EVENTS ? &pr->cg->ev_seq[0] : pr->file == CG_MEM_EVENTS ? &pr->cg->ev_seq[1] : NULL;
+}
+
+/* As Linux's kernfs: always readable and writable, and POLLPRI | POLLERR while
+ * there is a change this open has not read */
+static int cg_file_poll(vfs_file_t *f)
+{
+	int bits = 0x0145;   /* IN|OUT|RDNORM|WRNORM */
+	cg_priv_t *pr = f->inode->priv;
+	const uint32_t *seq = cg_file_seq(pr);
+	const cg_open_t *o = f->priv;
+	if (pr->gen != pr->cg->gen || (seq && (!o || o->seen != (uint64_t)__atomic_load_n(seq, __ATOMIC_ACQUIRE) + 1)))
+		bits |= 0x0002 | 0x0008;   /* PRI|ERR */
+	return bits;
+}
+
 static ssize_t cg_file_read(vfs_file_t *f, void *buf, size_t len)
 {
 	cg_priv_t *pr = f->inode->priv;
 	if (pr->gen != pr->cg->gen) return -ENODEV;
 	cg_open_t *o = cg_open_of(f);
 	if (!o) return -ENOMEM;
+	const uint32_t *seq = cg_file_seq(pr);
+	if (seq && f->pos == 0) o->seen = (uint64_t)__atomic_load_n(seq, __ATOMIC_ACQUIRE) + 1;
 	return textsnap_read(&o->text, f, buf, len, cg_file_fill, pr, CG_TEXT_MAX_ORDER);
 }
 
@@ -1570,8 +1662,11 @@ static ssize_t cg_file_write(vfs_file_t *f, const void *buf, size_t len)
 	/* pressure triggers (a "some 150000 1000000" written to poll on) are not kept */
 	if (pr->file >= CG_CPU_PRESSURE && pr->file <= CG_IO_PRESSURE) return -EOPNOTSUPP;
 	if (pr->file == CG_FREEZE) {
-		pr->cg->frozen = (kb[0] == '1');
-		if (!pr->cg->frozen) proc_wake_frozen();
+		const char *s = kb + cg_strip(kb);
+		unsigned long long v;
+		if (cg_parse_ull(&s, &v) || *s) return -EINVAL;
+		if (v > 1) return -ERANGE;
+		cg_set_freeze(pr->cg, (uint8_t)v);
 		return (ssize_t)len;
 	}
 	if (pr->file == CG_CPU_WEIGHT) {
@@ -1604,7 +1699,7 @@ static ssize_t cg_file_write(vfs_file_t *f, const void *buf, size_t len)
 
 static vfs_iops_t cg_file_iops = { .setattr = cg_setattr };
 static vfs_fops_t cg_file_fops = { .open = cg_file_open, .read = cg_file_read, .write = cg_file_write,
-                                   .close = cg_file_close };
+                                   .close = cg_file_close, .poll = cg_file_poll };
 
 static uint16_t cg_file_mode(int file)
 {
