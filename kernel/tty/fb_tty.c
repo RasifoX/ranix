@@ -878,11 +878,12 @@ void fb_tty_get_cursor_vt(int n, int *col, int *row)
 
 /* Bring VT n in front: its whole shadow to the screen. Not while a program
  * owns the pixels (KD_GRAPHICS) or the boot screen covers them: the switch
- * still happens, and shows when text comes back. 0, or -ENXIO / -ENOMEM. */
+ * still happens, and shows when text comes back. So it does with no framebuffer
+ * at all, on a machine whose one display is a DRM device: a display server
+ * waits there to be in front as on any other. 0, or -ENXIO / -ENOMEM. */
 int fb_tty_switch(int n)
 {
     if (n < 1 || n > FB_TTY_VTS) return -6;
-    if (!_fb) return 0;
     int r = vc_ensure(n);
     if (r) return r;
     uint64_t f = spin_lock_irq(&fb_tty_lock);
@@ -892,7 +893,7 @@ int fb_tty_switch(int n)
         _cursor_on_fb = 0;
         _blink_state = 1;
         _blink_ticks = 0;
-        if (!_graphics && !_covered) {
+        if (_fb && !_graphics && !_covered) {
             flush_all();
             _dirty_y0 = _fb->height;
             _dirty_y1 = 0;
