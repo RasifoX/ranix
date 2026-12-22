@@ -426,6 +426,15 @@ static int unix_by_name(const socket_t *s)
            (!s->unix_peer || s->unix_peer_left);
 }
 
+/* The name of the one at the other end: a connection's, or where connect() sent
+ * a datagram socket. Its length; 0: it has none. */
+static uint32_t unix_peer_name(const socket_t *s, const char **name)
+{
+    int here = s->unix_peer && !s->unix_peer_left;
+    *name = here ? s->unix_peer->unix_path : s->unix_dst;
+    return here ? (uint32_t)unix_name_len(s->unix_peer) : s->unix_dst_len;
+}
+
 static long unix_send_user(socket_t *s, const void *buf, size_t len, int nonblock, int kind)
 {
     if (unix_by_name(s)) return unix_dgram_user(s, buf, len, nonblock, kind, NULL, 0);   /* connect()ed name */
@@ -1618,6 +1627,12 @@ static long connect_unix(socket_t *s, const void *uaddr, uint32_t addrlen, int n
     uint32_t copylen = addrlen < sizeof(su) ? addrlen : sizeof(su);
     if (copy_from_user(&su, uaddr, copylen) != 0) return -EFAULT;
     int dgram = s->type == SOCK_DGRAM && !s->unix_seqpacket;
+    if (su.sun_family != AF_UNIX) {   /* names nobody: a datagram socket sends to none any more */
+        if (!dgram) return -EINVAL;
+        s->unix_dst_len = 0;
+        s->unix_peer_left = 1;
+        return 0;
+    }
     if (s->unix_peer && !dgram) return -EISCONN;
     if (s->tcp_state == TCP_LISTEN) return -EINVAL;
     int pathlen;
@@ -1832,8 +1847,10 @@ static long sys_connect(int fd, const void *uaddr, uint32_t addrlen)
         if (s->connect_inprog) return connect_tcp_answer(s, nonblock, -EALREADY);
         if (s->tcp_state != TCP_CLOSED) return -EISCONN;
     }
-    /* the two branches below store into different halves of socket_t */
-    if ((family == AF_UNIX) != (s->domain == AF_UNIX)) return -EAFNOSUPPORT;
+    /* the two kinds store into different halves of socket_t */
+    if (s->domain == AF_UNIX && (family == AF_UNIX || family == 0))
+        return connect_unix(s, uaddr, addrlen, nonblock);
+    if (family == AF_UNIX || s->domain == AF_UNIX) return -EAFNOSUPPORT;
     if (family == AF_INET6 && s->domain != AF_INET6) return -EAFNOSUPPORT;
     /* Linux tcp_v4_connect/ip4_datagram_connect and tcp_v6_connect: an inet
      * socket takes its own family (AF_UNSPEC, 0, disconnects); UDPv6 also
@@ -1842,9 +1859,6 @@ static long sys_connect(int fd, const void *uaddr, uint32_t addrlen)
     if ((s->domain == AF_INET || s->domain == AF_INET6) && family != 0 && family != s->domain &&
         !(s->domain == AF_INET6 && s->type == SOCK_DGRAM && family == AF_INET))
         return -EAFNOSUPPORT;
-
-    if (family == AF_UNIX)
-        return connect_unix(s, uaddr, addrlen, nonblock);
 
     long pr = connect_set_peer(s, ka, addrlen, family);
     if (pr) return pr;
@@ -2349,25 +2363,17 @@ static long recvfrom_netlink(socket_t *s, void *buf, size_t len, int flags, int 
     return r;
 }
 
-/* Stream recv: the sender's address, written once per call. */
-static void recv_stream_name(socket_t *s, skb_t *skb, void *uaddr, uint32_t *klen)
+/* Stream recv with data to give: an AF_UNIX peer's name, into room bytes at
+ * uaddr. TCP gives none (as Linux): getpeername() tells it. */
+static void recv_stream_name(const socket_t *s, void *uaddr, uint32_t *klen, uint32_t room)
 {
-    if (s->v4mapped) {
-        sockaddr_in6_t sa6; memset(&sa6, 0, sizeof(sa6));
-        sa6.sin6_family = AF_INET6; in6_set_v4mapped(&sa6.sin6_addr, skb->src_ip);
-        sa6.sin6_port = htons(skb->src_port);
-        sock_name_put(uaddr, &sa6, sizeof(sa6), klen);
-    } else if (s->domain == AF_INET6) {
-        sockaddr_in6_t sa6; memset(&sa6, 0, sizeof(sa6));
-        sa6.sin6_family = AF_INET6; sa6.sin6_addr = skb->src_ip6;
-        sa6.sin6_port = htons(s->remote_port);
-        sock_name_put(uaddr, &sa6, sizeof(sa6), klen);
-    } else {
-        sockaddr_in_t sa; memset(&sa, 0, sizeof(sa));
-        sa.sin_family = AF_INET; sa.sin_addr = htonl(skb->src_ip);
-        sa.sin_port = htons(skb->src_port);
-        sock_name_put(uaddr, &sa, sizeof(sa), klen);
-    }
+    const char *name;
+    uint32_t len = s->domain == AF_UNIX ? unix_peer_name(s, &name) : 0;
+    if (!uaddr || !klen || !len) return;
+    sockaddr_un_t su = { .sun_family = AF_UNIX };
+    memcpy(su.sun_path, name, len);
+    *klen = room;
+    sock_name_put(uaddr, &su, (uint32_t)sizeof(su.sun_family) + len, klen);
 }
 
 /* when a received skb was made (CLOCK_REALTIME), for SO_TIMESTAMP, and for
@@ -2450,6 +2456,8 @@ static long recvfrom_stream(socket_t *s, const k_iovec *iov, uint64_t niov, int 
                             int peek)
 {
     size_t len = iov_total(iov, niov);
+    uint32_t room = klen ? *klen : 0;
+    if (klen) *klen = 0;   /* no name unless recv_stream_name() has one */
     /* nothing asked for: 0 at once, the data left queued (Linux). The copy
      * loop below takes nothing for 0, and the "data came in" check after it
      * would send it round again for good. */
@@ -2460,13 +2468,12 @@ static long recvfrom_stream(socket_t *s, const k_iovec *iov, uint64_t niov, int 
     if (peek && (!(pk = kmalloc(pcap)) || !(hdr = kmalloc(sizeof *hdr)))) return -ENOMEM;
     while (1) {
         size_t total = 0;
-        int got_addr = 0;
         if (peek) {
             size_t full;
             long n = sock_peek_copy(s, pk, pcap, 1, &full, hdr);
             if (n > 0) {
                 if (iov_put(iov, niov, 0, pk, (size_t)n) != 0) return -14;
-                if (uaddr && klen) recv_stream_name(s, hdr, uaddr, klen);
+                recv_stream_name(s, uaddr, klen, room);
                 if (ts) ts_take(ts, hdr);
                 return n;
             }
@@ -2485,10 +2492,6 @@ static long recvfrom_stream(socket_t *s, const k_iovec *iov, uint64_t niov, int 
                 skb_free(skb);
                 return total ? (long)total : -14;
             }
-            if (uaddr && klen && !got_addr) {
-                recv_stream_name(s, skb, uaddr, klen);
-                got_addr = 1;
-            }
             if (ts) ts_take(ts, skb);
             total += n;
             if (n < skb->len) {                     /* buf full: requeue remainder */
@@ -2502,6 +2505,7 @@ static long recvfrom_stream(socket_t *s, const k_iovec *iov, uint64_t niov, int 
             skb_free(skb);
         }
         if (total > 0) {
+            recv_stream_name(s, uaddr, klen, room);
             tcp_rx_consumed(s, (uint32_t)total);
             return (long)total;
         }
@@ -2635,7 +2639,9 @@ static long recvfrom_dgram(socket_t *s, const k_iovec *iov, uint64_t niov, int n
          * Rust's Command::spawn waits on such a pair for exec to close it; without
          * this VS Code's proxy resolver (gsettings monitor) hung the main process. */
         if (s->domain == AF_UNIX && s->unix_seqpacket && sock_at_eof(s)) {
-            spin_unlock_irq(&s->recv_lock, f); return 0;
+            spin_unlock_irq(&s->recv_lock, f);
+            if (klen) *klen = 0;
+            return 0;
         }
         if (nonblock) { spin_unlock_irq(&s->recv_lock, f); return -EAGAIN; }
         if (rcv_deadline && kernel_ticks >= rcv_deadline) {
@@ -3098,8 +3104,9 @@ static void recvmsg_unix_cmsg(socket_t *s, void *umsg, k_msghdr m,
 }
 
 /* AF_UNIX: dequeue ourselves so we can coalesce stream data AND pick up any
- * passed files (SCM_RIGHTS) the consumed skbs carry. */
-static long recvmsg_unix(socket_t *s, int fd, int flags, void *umsg, k_msghdr m, k_iovec *iov)
+ * passed files (SCM_RIGHTS) the consumed skbs carry. *klen: the room for the
+ * sender's name, then the name's length, 0 when it has none. */
+static long recvmsg_unix(socket_t *s, int fd, int flags, void *umsg, k_msghdr m, k_iovec *iov, uint32_t *klen)
 {
     int nonblock = sock_nonblocking(fd, flags);
     if (flags & MSG_PEEK_) {
@@ -3107,8 +3114,8 @@ static long recvmsg_unix(socket_t *s, int fd, int flags, void *umsg, k_msghdr m,
          * credentials come with the read that takes them */
         int mf = 0;
         long r = s->type == SOCK_STREAM
-               ? recvfrom_stream(s, iov, m.msg_iovlen, nonblock, NULL, NULL, 0, NULL, 1)
-               : recvfrom_dgram(s, iov, m.msg_iovlen, nonblock, flags, &mf, NULL, NULL, 0, NULL);
+               ? recvfrom_stream(s, iov, m.msg_iovlen, nonblock, m.msg_name, klen, 0, NULL, 1)
+               : recvfrom_dgram(s, iov, m.msg_iovlen, nonblock, flags, &mf, m.msg_name, klen, 0, NULL);
         if (r >= 0 && mf && copy_to_user((char *)umsg + MSG_FLAGS_OFF, &mf, sizeof mf) != 0) return -EFAULT;
         return r;
     }
@@ -3124,6 +3131,8 @@ static long recvmsg_unix(socket_t *s, int fd, int flags, void *umsg, k_msghdr m,
     skb_tstamp_t ts = { 0, 0, 0 };
     int msg_trunc = 0;
     size_t full = 0;   /* a cut datagram's real length */
+    uint32_t room = *klen;
+    *klen = 0;
 
     /* a datagram socket takes one message even into no room: it waits for one
      * (or EAGAIN), as Linux, and an empty one is how descriptors travel alone */
@@ -3158,6 +3167,8 @@ static long recvmsg_unix(socket_t *s, int fd, int flags, void *umsg, k_msghdr m,
             cr_pid = skb->cred_pid; cr_uid = skb->cred_uid; cr_gid = skb->cred_gid;
             cr_tick = skb->cred_tick;
             ts.sec = skb->tstamp_sec; ts.nsec = skb->tstamp_nsec; ts.set = 1;
+            if (s->type == SOCK_STREAM) recv_stream_name(s, m.msg_name, klen, room);
+            else { *klen = room; recv_dgram_name(s, skb, m.msg_name, klen); }
         }
 
         size_t off = 0;                                  /* scatter into iovecs */
@@ -3232,15 +3243,17 @@ static long sys_recvmsg(int fd, void *umsg, int flags)
     if (s && s->domain == AF_NETLINK) {
         return recvmsg_netlink(s, fd, flags, umsg, m, iov);
     }
+    uint32_t nl = m.msg_namelen;
     if (s && s->domain == AF_UNIX) {
         if (m.msg_iovlen == 0 && s->type == SOCK_STREAM) return 0;
-        return recvmsg_unix(s, fd, flags, umsg, m, iov);
+        long r = recvmsg_unix(s, fd, flags, umsg, m, iov, &nl);
+        if (r >= 0 && m.msg_name) copy_to_user((char *)umsg + MSG_NAMELEN_OFF, &nl, sizeof(nl));
+        return r;
     }
 
     /* TCP and UDP: scattered over all the iovecs, checked above. A datagram
      * socket takes a packet even into no room at all, and says it was cut. */
     if (iov_total(iov, m.msg_iovlen) == 0 && (!s || s->type == SOCK_STREAM)) return 0;
-    uint32_t nl = m.msg_namelen;
     int mflags = 0;
     skb_tstamp_t ts = { 0, 0, 0 };
     long r = do_recviov(fd, iov, m.msg_iovlen, flags, &mflags, m.msg_name, m.msg_name ? &nl : (uint32_t *)0, &ts);
@@ -3265,15 +3278,14 @@ static long sock_name6(const in6_addr_t *ip, uint16_t port, void *uaddr, uint32_
     return sock_name_put_u(uaddr, &sa, sizeof(sa), ulen);
 }
 
-/* AF_UNIX: the family, then as much of the name as was bound */
-static long sock_name_unix(const socket_t *s, void *uaddr, uint32_t *ulen)
+/* AF_UNIX: the family, then the name; len 0: it has none */
+static long sock_name_unix(const char *name, uint32_t len, void *uaddr, uint32_t *ulen)
 {
     sockaddr_un_t su;
     memset(&su, 0, sizeof(su));
     su.sun_family = AF_UNIX;
-    uint32_t pl = s ? (uint32_t)unix_name_len(s) : 0;
-    if (pl) memcpy(su.sun_path, s->unix_path, pl);
-    return sock_name_put_u(uaddr, &su, (uint32_t)sizeof(su.sun_family) + pl, ulen);
+    memcpy(su.sun_path, name, len);
+    return sock_name_put_u(uaddr, &su, (uint32_t)sizeof(su.sun_family) + len, ulen);
 }
 
 static long sys_getsockname(int fd, void *uaddr, uint32_t *uaddrlen)
@@ -3281,7 +3293,7 @@ static long sys_getsockname(int fd, void *uaddr, uint32_t *uaddrlen)
     socket_t *s = fd_to_sock(fd);
     if (!s) return sock_fd_err(fd);
     if (s->domain == AF_NETLINK) return nl_name_to_user(s, uaddr, uaddrlen, 0);
-    if (s->domain == AF_UNIX) return sock_name_unix(s, uaddr, uaddrlen);
+    if (s->domain == AF_UNIX) return sock_name_unix(s->unix_path, (uint32_t)unix_name_len(s), uaddr, uaddrlen);
     if (s->domain == AF_PACKET) {
         sockaddr_ll_t a;
         memset(&a, 0, sizeof(a));
@@ -3317,8 +3329,10 @@ static long sys_getpeername(int fd, void *uaddr, uint32_t *addrlen)
     if (!s) return sock_fd_err(fd);
     if (s->domain == AF_NETLINK) return nl_name_to_user(s, uaddr, addrlen, 1);
     if (s->domain == AF_UNIX) {
-        if (!s->unix_peer || s->unix_peer_left) return -ENOTCONN;
-        return sock_name_unix(s->unix_peer, uaddr, addrlen);
+        const char *name;
+        uint32_t len = unix_peer_name(s, &name);
+        if (!len && (!s->unix_peer || s->unix_peer_left)) return -ENOTCONN;
+        return sock_name_unix(name, len, uaddr, addrlen);
     }
     /* no peer: ENOTCONN, as Linux. An unconnected UDP socket answered
      * 0.0.0.0:0, and asyncio took its server socket for a connected one and
@@ -4062,7 +4076,9 @@ static long sys_accept4(int fd, void *ua, uint32_t *al, int fl)
     long nr = 0;
     if (ua) {
         if (ls->domain == AF_UNIX) {
-            nr = sock_name_unix(NULL, ua, al);
+            const char *name;
+            uint32_t len = unix_peer_name(ns, &name);
+            nr = sock_name_unix(name, len, ua, al);
         } else if (ns->v4mapped) {
             in6_addr_t a;
             in6_set_v4mapped(&a, ns->remote_ip);

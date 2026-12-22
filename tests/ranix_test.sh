@@ -1070,6 +1070,7 @@ check "c-bsspeek" "OK" "$(timeout 20 /bin/test_bsspeek 2>&1 | last)"
 check "c-unixdgwake"       "OK"                 "$(timeout 60 /bin/test_unixdgwake /tmp 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-unixclose"        "OK"                 "$(timeout 60 /bin/test_unixclose 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-unixname"        "OK"                 "$(timeout 20 /bin/test_unixname 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+check "c-unixpeer"        "OK"                 "$(timeout 20 /bin/test_unixpeer 2>&1 | last)"
 check "c-writemapfault"    "OK"                 "$(timeout 90 /bin/test_writemapfault /mnt2 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 # a rate-limited line's summary shows the text, not its format ("%s" reached a tester's screen);
 # an unknown key prints sysrq's help, one line in KERN_CONT pieces (" %s"): the limiter keeps or
