@@ -1149,46 +1149,65 @@ static long sys_mprotect(uint64_t addr, size_t len, int prot)
  * present anonymous 4K pages into one 2 MB block, preserving contents. Shared
  * (post-fork) or partly-unmapped spans are skipped. Reuses the 2 MB block
  * machinery, so the result COW-splits/unmaps/frees like any hugepage. */
-/* The span [va, va + 2 MB) lies in one private, writable, anonymous mapping.
- * fault_lock held: the mapping and its protection are as they are now. */
-static int thp_span_ok_locked(process_t *p, uint64_t va)
+/* The span [va, va + 2 MB) lies in one private, writable, anonymous mapping:
+ * the vm_map flags of its pages, else 0. fault_lock held: the mapping and its
+ * protection are as they are now. */
+static uint32_t thp_span_locked(process_t *p, uint64_t va)
 {
 	vma_t *v = vma_find_locked(p->vm, va);
-	return v && va + HUGE_PAGE_SIZE <= v->vaddr + v->size &&
-	       (v->flags & VMA_ANON) && (v->flags & VMA_WRITE) && !(v->flags & VMA_SHARED);
+	if (!v || va + HUGE_PAGE_SIZE > v->vaddr + v->size ||
+	    !(v->flags & VMA_ANON) || !(v->flags & VMA_WRITE) || (v->flags & VMA_SHARED)) return 0;
+	return VM_USER | VM_READ | VM_WRITE | (v->flags & VMA_EXEC ? VM_EXEC : 0);
+}
+
+/* First half of a collapse: every page of the span read-only, with the entry
+ * each got in pte[]. A thread that writes to one meanwhile faults and makes its
+ * entry writable again, which the second half sees. Returns how many it did: it
+ * stops at one that is absent, out on swap or shared (the ones before it go
+ * writable at the next write). */
+static int thp_freeze(process_t *p, uint64_t va, uint64_t *pte)
+{
+	uint64_t lf = spin_lock_irq(&p->vm->fault_lock);
+	uint32_t flags = thp_span_locked(p, va);
+	int n = 0;
+	for (; flags && n < 512; n++) {
+		uint64_t v = va + (uint64_t)n * PAGE_SIZE, pa = arch_vm_get_paddr(p->vm->root, v);
+		page_t *pg = pa ? paddr_to_page(pa) : NULL;
+		if (!pg || pg->refcount != 1 || vm_map(p->vm, v, pa, flags & ~VM_WRITE) != 0) break;
+		pte[n] = *arch_pte_find(p->vm, v);
+	}
+	spin_unlock_irq(&p->vm->fault_lock, lf);
+	return n;
 }
 
 static void thp_collapse(process_t *p, uint64_t va)
 {
-	{
-		uint64_t lf = spin_lock_irq(&p->vm->fault_lock);
-		int span = thp_span_ok_locked(p, va);
-		spin_unlock_irq(&p->vm->fault_lock, lf);
-		if (!span) return;
-	}
-
-	/* Check, copy and replace under fault_lock: reclaim may turn any of these
-	 * entries into a swap entry in between, and a page read without the lock
-	 * could be one already freed. The old pages go once the TLBs are flushed. */
-	uint64_t *old = kmalloc(512 * sizeof(uint64_t));
-	if (!old) return;
-	if (cgroup_charge_mem(p->vm, p->cgroup, HUGE_PAGE_SIZE) != 0) { kfree(old); return; }
+	uint64_t *pte = kmalloc(2 * 512 * sizeof(uint64_t));
+	if (!pte) return;
+	uint64_t *old = pte + 512;
+	/* The pages are copied only when no CPU can write to them any more: the
+	 * other threads of the process keep running, and a store through a stale
+	 * translation, made after its page was copied, was lost. */
+	int frozen = thp_freeze(p, va, pte);
+	if (frozen) arch_tlb_flush_range(p->vm, va, va + HUGE_PAGE_SIZE);
+	if (frozen < 512 || cgroup_charge_mem(p->vm, p->cgroup, HUGE_PAGE_SIZE) != 0) { kfree(pte); return; }
 	void *blk = buddy_alloc(9);   /* 2 MB */
 	int ok = blk != NULL;
 	swap_test_race(p->vm, va);   /* test kernels: reclaim strikes here (PR_RANIX_TEST_HOOK) */
+	/* Check, copy and replace under fault_lock: what is no longer as it was
+	 * frozen has been written, unmapped, shared or swapped out since. The old
+	 * pages go once the TLBs are flushed. */
 	uint64_t lf = spin_lock_irq(&p->vm->fault_lock);
-	/* again under the lock: a sibling may have unmapped or write-protected the
-	 * span while the block was allocated */
-	ok = ok && thp_span_ok_locked(p, va);
+	uint32_t flags = thp_span_locked(p, va);
+	ok = ok && flags;
 	for (int j = 0; ok && j < 512; j++) {
-		uint64_t pa = arch_vm_get_paddr(p->vm->root, va + (uint64_t)j * PAGE_SIZE);
-		page_t *pg = pa ? paddr_to_page(pa) : NULL;
-		ok = pg && pg->refcount == 1;            /* absent, out on swap or shared: skip */
-		if (ok) {
-			old[j] = pa;
+		uint64_t *e = arch_pte_find(p->vm, va + (uint64_t)j * PAGE_SIZE);
+		old[j] = arch_vm_get_paddr(p->vm->root, va + (uint64_t)j * PAGE_SIZE);
+		page_t *pg = e && *e == pte[j] && old[j] ? paddr_to_page(old[j]) : NULL;
+		ok = pg && pg->refcount == 1;
+		if (ok)
 			memcpy((void *)PHYS_TO_VIRT((uint64_t)blk + (uint64_t)j * PAGE_SIZE),
-			       (void *)PHYS_TO_VIRT(pa), PAGE_SIZE);
-		}
+			       (void *)PHYS_TO_VIRT(old[j]), PAGE_SIZE);
 	}
 	/* empty the leaf entries (each drops from this CPU's TLB), then the 2 MB
 	 * entry replaces their table, which vm_map_huge frees */
@@ -1196,22 +1215,22 @@ static void thp_collapse(process_t *p, uint64_t va)
 		uint64_t v = va + (uint64_t)j * PAGE_SIZE;
 		arch_pte_set(p->vm, v, arch_pte_find(p->vm, v), 0);
 	}
-	if (ok && vm_map_huge(p->vm, va, (uint64_t)blk, VM_USER | VM_READ | VM_WRITE) != 0) {
+	if (ok && vm_map_huge(p->vm, va, (uint64_t)blk, flags) != 0) {
 		for (int j = 0; j < 512; j++)            /* no 2 MB entry: the pages go back */
-			vm_map(p->vm, va + (uint64_t)j * PAGE_SIZE, old[j], VM_USER | VM_READ | VM_WRITE);
+			vm_map(p->vm, va + (uint64_t)j * PAGE_SIZE, old[j], flags);
 		ok = 0;
 	}
 	spin_unlock_irq(&p->vm->fault_lock, lf);
 	if (!ok) {
 		if (blk) buddy_free((uint64_t)blk, 9);
 		cgroup_uncharge_mem(p->vm, HUGE_PAGE_SIZE);
-		kfree(old);
+		kfree(pte);
 		return;
 	}
 	arch_tlb_flush_range(p->vm, va, va + HUGE_PAGE_SIZE);
 	for (int j = 0; j < 512; j++)
 		user_page_unmapped(p->vm, old[j]);
-	kfree(old);
+	kfree(pte);
 }
 
 /* Locate the anonymous VMA covering [va, va+PAGE_SIZE). Huge VMAs are excluded:

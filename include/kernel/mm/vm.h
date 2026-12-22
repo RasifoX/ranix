@@ -51,6 +51,8 @@ typedef struct {
 	uint64_t   mmap32_next;/* MAP_32BIT's cursor where the arch has that window (0: its start) */
 	uint64_t   brk;        /* program break: one per address space, not per task */
 	uint64_t   start_brk;  /* where the heap begins (the image's end): brk never goes below */
+	uint32_t   cow_flushing; /* copies of shared pages mapped while other CPUs may still read the
+	                        * old page (under fault_lock): none goes writable without a flush */
 	mutex_t    map_lock;   /* held while the layout changes (mmap, munmap, mremap, brk,
 	                        * shmat, shmdt), as Linux's mmap_lock: from picking a free
 	                        * range to mapping it, and from taking a region away until

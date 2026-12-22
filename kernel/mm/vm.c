@@ -226,12 +226,14 @@ int vm_leaf_kernel_shared(vm_space_t *vs, uint64_t va)
 	return pte && !swp_pte_is(*pte) && !arch_pte_page(*pte);
 }
 
-/* Write to a page shared after fork: copy it, map the copy writable, and hand
- * back the old page (*cow_old) to free once fault_lock is dropped. */
+/* Write to a page shared after fork: copy it, map the copy, and hand back the old
+ * page (*cow_old) to free once fault_lock is dropped. The copy is writable at once
+ * where no other thread runs. Else it is handed back (*copy) for cow_flushed to
+ * make so: a thread would write to it while another CPU still read the old page. */
 static inline int fault_cow_copy(process_t *p, uint64_t vaddr, uint64_t paddr, uint32_t cow_exec,
-                                 uint64_t *cow_old, int may_kill)
+                                 uint64_t *cow_old, uint64_t *copy, int may_kill)
 {
-	int ret = -1;
+	int ret = -1, threads = p->vm->refcount > 1;
 	if (cgroup_charge_mem(p->vm, p->cgroup, PAGE_SIZE) != 0)   /* over memory.max */
 		return FAULT_MEMCG;
 	void *new_p = vm_alloc_page_oom(vaddr, may_kill);
@@ -240,18 +242,32 @@ static inline int fault_cow_copy(process_t *p, uint64_t vaddr, uint64_t paddr, u
 	anon_page_mark((uint64_t)new_p);   /* the copy is this space's own */
 	if (cow_exec)
 		arch_sync_icache_page((uint64_t)new_p, vaddr);
-	if (vm_map(p->vm, vaddr, (uint64_t)new_p, VM_USER | VM_READ | VM_WRITE | cow_exec) == 0) {
-		/* A multithreaded space shares this page table across CPUs: a sibling
-		 * thread may hold a stale writable TLB entry for the old page. Defer the
-		 * free and shoot the other CPUs down past fault_lock — a sibling spinning
+	if (vm_map(p->vm, vaddr, (uint64_t)new_p, VM_USER | VM_READ | (threads ? 0 : VM_WRITE) | cow_exec) == 0) {
+		/* The free and the shootdown come past fault_lock: a sibling spinning
 		 * for the lock IRQ-off must be able to ack the IPI. */
 		*cow_old = paddr;
+		if (threads) { *copy = (uint64_t)new_p; p->vm->cow_flushing++; }
 		ret = 0;
 	} else {
 		pmm_free(new_p);
 		cgroup_uncharge_mem(p->vm, PAGE_SIZE);
 	}
 	return ret;
+}
+
+/* Make the other CPUs let go of what they read at va before, then let the copy
+ * there go writable, unless it was unmapped, protected, shared or swapped out
+ * meanwhile. done: this caller mapped it (cow_flushing counts it). */
+static void cow_flushed(vm_space_t *vs, uint64_t va, uint64_t copy, uint32_t cow_exec, int done)
+{
+	arch_tlb_flush_range(vs, va, va + PAGE_SIZE);
+	uint64_t lf = spin_lock_irq(&vs->fault_lock);
+	vma_t *v = vma_find_locked(vs, va);
+	page_t *pg = paddr_to_page(copy);
+	if (v && (v->flags & VMA_WRITE) && arch_vm_get_paddr(vs->root, va) == copy && pg && pg->refcount == 1)
+		vm_map(vs, va, copy, VM_USER | VM_READ | VM_WRITE | cow_exec);
+	vs->cow_flushing -= done;
+	spin_unlock_irq(&vs->fault_lock, lf);
 }
 
 /* Set around a fault the kernel causes on purpose (the null page selftest):
@@ -489,6 +505,8 @@ static int fault_resolve(process_t *p, uint64_t vaddr, int is_write, int may_kil
 	uint64_t paddr = arch_vm_get_paddr(p->vm->root, vaddr);
 	int ret = -1;
 	uint64_t cow_old = 0;   /* old COW page to free + shoot down after fault_lock */
+	uint64_t copy = 0;      /* the page to go writable after the shootdown */
+	int copied = 1;         /* it is this fault's own copy */
 
 	if (!paddr) {
 		uint64_t *pte = arch_pte_find(p->vm, vaddr);
@@ -552,24 +570,30 @@ static int fault_resolve(process_t *p, uint64_t vaddr, int is_write, int may_kil
 	 * writable private mapping gets its own copy and the page stays where it
 	 * is; with no mapping that allows the write, it is SIGSEGV, as Linux. */
 	if (vm_leaf_kernel_shared(p->vm, vaddr)) {
-		if (in_vma) ret = fault_cow_copy(p, vaddr, paddr, cow_exec, &cow_old, may_kill);
+		if (in_vma) ret = fault_cow_copy(p, vaddr, paddr, cow_exec, &cow_old, &copy, may_kill);
 		cow_old = 0;
 		goto out;
 	}
 
 	if (pg->refcount > 1) {
-		ret = fault_cow_copy(p, vaddr, paddr, cow_exec, &cow_old, may_kill);
+		ret = fault_cow_copy(p, vaddr, paddr, cow_exec, &cow_old, &copy, may_kill);
+	} else if (p->vm->cow_flushing) {
+		/* perhaps a sibling's copy whose shootdown is still under way: waiting
+		 * for it could take long (it may be preempted), another does no harm */
+		copy = paddr;
+		copied = 0;
+		ret = 0;
 	} else {
 		ret = vm_map(p->vm, vaddr, paddr, VM_USER | VM_READ | VM_WRITE | cow_exec);
 	}
 
 out:
 	spin_unlock_irq(&p->vm->fault_lock, lf);
-	if (cow_old) {
-		if (vm_tlb_elsewhere(p->vm))
-			arch_tlb_flush_range(p->vm, vaddr, vaddr + PAGE_SIZE);
-		user_page_unmapped(p->vm, cow_old);
-	}
+	if (copy)
+		cow_flushed(p->vm, vaddr, copy, cow_exec, copied);
+	else if (cow_old && vm_tlb_elsewhere(p->vm))
+		arch_tlb_flush_range(p->vm, vaddr, vaddr + PAGE_SIZE);
+	if (cow_old) user_page_unmapped(p->vm, cow_old);
 	return ret;
 }
 
@@ -769,6 +793,7 @@ size_t vm_access_remote(vm_space_t *vs, uint64_t va, void *kbuf, size_t n, int w
 		if (!access_ok((void *)a, chunk)) break;
 
 		uint64_t cow_old = 0;
+		int copied = 0;
 		uint64_t lf = spin_lock_irq(&vs->fault_lock);
 		uint64_t pa = arch_vm_get_paddr(vs->root, pgva);
 		page_t *pg = pa ? paddr_to_page(pa) : NULL;
@@ -818,6 +843,8 @@ size_t vm_access_remote(vm_space_t *vs, uint64_t va, void *kbuf, size_t n, int w
 					spin_unlock_irq(&vs->fault_lock, lf);
 					break;
 				}
+				vs->cow_flushing++;
+				copied = 1;
 				cow_old = kpage ? 0 : pa;   /* the kernel's page stays its own */
 				pa = (uint64_t)np;
 			}
@@ -830,9 +857,12 @@ size_t vm_access_remote(vm_space_t *vs, uint64_t va, void *kbuf, size_t n, int w
 			memcpy((uint8_t *)kbuf + done, (uint8_t *)PHYS_TO_VIRT(pa) + off, chunk);
 		}
 		spin_unlock_irq(&vs->fault_lock, lf);
-		if (cow_old) {
+		if (copied) {
 			arch_tlb_flush_range(vs, pgva, pgva + PAGE_SIZE);
-			user_page_unmapped(vs, cow_old);
+			lf = spin_lock_irq(&vs->fault_lock);
+			vs->cow_flushing--;
+			spin_unlock_irq(&vs->fault_lock, lf);
+			if (cow_old) user_page_unmapped(vs, cow_old);
 		}
 		done += chunk;
 	}
