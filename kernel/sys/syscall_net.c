@@ -248,7 +248,7 @@ static long tcp_stream_tx(socket_t *s, const void *buf, size_t len, int nonblock
     uint8_t *kbuf = kmalloc(TCP_HOLD_MAX + (len < TCP_COPY_MAX ? len : TCP_COPY_MAX));
     if (!kbuf) return -ENOMEM;
     size_t held = s->tcp_hold_len ? tcp_hold_take(s, kbuf) : 0;
-    size_t done = 0;
+    size_t done = 0, took = held;
     long err = 0;
     while ((done < len || held) && !err) {
         size_t n = len - done < TCP_COPY_MAX ? len - done : TCP_COPY_MAX;
@@ -276,8 +276,8 @@ static long tcp_stream_tx(socket_t *s, const void *buf, size_t len, int nonblock
             if (held) { size_t h = mine < held ? mine : held; held -= h; mine -= h; }
             done += mine;
         }
-        held = 0;
     }
+    if (took) tcp_hold_done(s, kbuf + took - held, (uint32_t)held);
     kfree(kbuf);
     return done || !len ? (long)done : err;
 }

@@ -52,6 +52,7 @@ int tcp_send(socket_t *s, const void *data, uint16_t len);
 int tcp_hold_put(socket_t *s, const void *k, uint32_t n, uint8_t **spare);
 uint32_t tcp_hold_take(socket_t *s, uint8_t *dst);
 
+void     tcp_hold_done(socket_t *s, const uint8_t *left, uint32_t n);
 /* Can tcp_send take a full segment now? Sleep until it can, or -4 on a signal. */
 int tcp_can_send(const socket_t *s);
 int tcp_send_wait(socket_t *s);

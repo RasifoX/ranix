@@ -1410,7 +1410,7 @@ int tcp_send(socket_t *s, const void *data, uint16_t len)
 int tcp_hold_put(socket_t *s, const void *k, uint32_t n, uint8_t **spare)
 {
     uint64_t tl = spin_lock_irq(&tcp_lock);
-    int ok = (s->tcp_state == TCP_ESTABLISHED || s->tcp_state == TCP_CLOSE_WAIT) &&
+    int ok = (s->tcp_state == TCP_ESTABLISHED || s->tcp_state == TCP_CLOSE_WAIT) && !s->tcp_hold_out &&
              s->tcp_hold_len + n <= TCP_HOLD_MAX && s->tcp_hold_len + n < s->snd_mss;
     if (ok && !s->tcp_hold) { s->tcp_hold = *spare; *spare = NULL; }
     if (ok && s->tcp_hold) {
@@ -1422,20 +1422,35 @@ int tcp_hold_put(socket_t *s, const void *k, uint32_t n, uint8_t **spare)
     return ok && s->tcp_hold;
 }
 
-/* the held bytes, moved to dst (TCP_HOLD_MAX); their count */
+/* the held bytes, moved to dst (TCP_HOLD_MAX); their count. Not 0: the caller owes
+ * tcp_hold_done. */
 uint32_t tcp_hold_take(socket_t *s, uint8_t *dst)
 {
     uint64_t tl = spin_lock_irq(&tcp_lock);
     uint32_t n = s->tcp_hold_len;
-    if (n) memcpy(dst, s->tcp_hold, n);
+    if (n) { memcpy(dst, s->tcp_hold, n); s->tcp_hold_out = 1; }
     s->tcp_hold_len = 0;
     s->tcp_hold_deadline = 0;
     spin_unlock_irq(&tcp_lock, tl);
     return n;
 }
 
+/* the last n of the bytes taken did not go out (the window is shut, a signal came):
+ * an earlier send said they would, so they are held again, and go as the window opens */
+void tcp_hold_done(socket_t *s, const uint8_t *left, uint32_t n)
+{
+    uint64_t tl = spin_lock_irq(&tcp_lock);
+    if (n && s->tcp_hold) {
+        memcpy(s->tcp_hold, left, n);
+        s->tcp_hold_len = n;
+        s->tcp_hold_deadline = kernel_ticks + 1;
+    }
+    s->tcp_hold_out = 0;
+    spin_unlock_irq(&tcp_lock, tl);
+}
+
 /* under tcp_lock: send what is held, as far as the window lets */
-static void tcp_hold_flush_locked(socket_t *s);
+static void tcp_hold_flush_locked(socket_t *s, int end);
 
 static int tcp_send_locked(socket_t *s, const void *data, uint16_t len, uint64_t tl)
 {
@@ -1483,7 +1498,9 @@ static int tcp_send_locked(socket_t *s, const void *data, uint16_t len, uint64_t
     return (int)seglen;
 }
 
-static void tcp_hold_flush_locked(socket_t *s)
+/* end: the FIN comes next, so all of it is queued even past the window; what the peer
+ * has no room for yet is sent again like a lost segment */
+static void tcp_hold_flush_locked(socket_t *s, int end)
 {
     if (!s->tcp_hold_len) { s->tcp_hold_deadline = 0; return; }
     if (s->tcp_state != TCP_ESTABLISHED && s->tcp_state != TCP_CLOSE_WAIT) {
@@ -1493,8 +1510,10 @@ static void tcp_hold_flush_locked(socket_t *s)
     uint32_t in_flight = s->snd_nxt - s->snd_una;
     uint32_t wnd = s->cwnd < s->snd_wnd ? s->cwnd : s->snd_wnd;
     uint32_t n = s->tcp_hold_len;
-    if (in_flight >= wnd) { s->tcp_hold_deadline = kernel_ticks + 1; return; }   /* the window, later */
-    if (n > wnd - in_flight) n = wnd - in_flight;
+    if (!end) {
+        if (in_flight >= wnd) { s->tcp_hold_deadline = kernel_ticks + 1; return; }   /* the window, later */
+        if (n > wnd - in_flight) n = wnd - in_flight;
+    }
     if (seg_enqueue(s, TCP_ACK | TCP_PSH, s->snd_nxt, s->tcp_hold, (uint16_t)n) != 0) {
         s->tcp_hold_deadline = kernel_ticks + 1;
         return;
@@ -1508,7 +1527,7 @@ static void tcp_hold_flush_locked(socket_t *s)
 
 static void tcp_send_fin(socket_t *s, int next_state)
 {
-    tcp_hold_flush_locked(s);   /* MSG_MORE bytes go before the end */
+    tcp_hold_flush_locked(s, 1);   /* MSG_MORE bytes go before the end */
     if (seg_enqueue(s, TCP_FIN | TCP_ACK, s->snd_nxt, NULL, 0) != 0) {
         tcp_tx_seg(s, TCP_RST | TCP_ACK, s->snd_nxt, s->rcv_nxt, NULL, 0);
         tcp_closed(s, 12);
@@ -1656,7 +1675,7 @@ void tcp_tick(void)
             continue;
         }
         if (s->tcp_hold_deadline && kernel_ticks >= s->tcp_hold_deadline)
-            tcp_hold_flush_locked(s);   /* MSG_MORE held 200 ms: out it goes */
+            tcp_hold_flush_locked(s, 0);   /* MSG_MORE held 200 ms: out it goes */
         if (s->linger_deadline && kernel_ticks >= s->linger_deadline)
             tcp_closed(s, 0);
         if (s->persist_deadline && kernel_ticks >= s->persist_deadline)
