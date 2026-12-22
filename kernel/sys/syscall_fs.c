@@ -1247,7 +1247,9 @@ static void gid_sort(gid_t *a, int n)
 	}
 }
 
-static long sys_setgroups(int size, const gid_t *list) {
+/* list: size ids of idsz bytes, 4 or an older call's 2 */
+static long setgroups_from(int size, const void *list, size_t idsz)
+{
 	process_t *p = task_current();
 	/* CAP_SETGID in the caller's user namespace, as Linux's may_setgroups; it
 	 * asked euid == 0, so a root that dropped the capability kept the right and
@@ -1263,7 +1265,9 @@ static long sys_setgroups(int size, const gid_t *list) {
 		if (!(l = kmalloc(sizeof(*l) + (size_t)size * sizeof(gid_t)))) return -ENOMEM;
 		l->refs = 1;
 		l->n = size;
-		long r = copy_from_user(l->gid, list, (size_t)size * sizeof(gid_t)) ? -EFAULT : 0;
+		long r = copy_from_user(l->gid, list, (size_t)size * idsz) ? -EFAULT : 0;
+		if (idsz == 2)   /* widened in place, from the last one down */
+			for (int i = size; i-- > 0; ) l->gid[i] = ((const uint16_t *)l->gid)[i];
 		for (int i = 0; !r && i < size; i++) {
 			l->gid[i] = make_kgid(current_user_ns(), l->gid[i]);
 			if (l->gid[i] == (gid_t)-1) r = -EINVAL;
@@ -1274,6 +1278,8 @@ static long sys_setgroups(int size, const gid_t *list) {
 	groups_set(p, l);
 	return 0;
 }
+
+static long sys_setgroups(int size, const gid_t *list) { return setgroups_from(size, list, sizeof *list); }
 
 /* RLIMIT_NOFILE's hard default: 4096, as Linux INR_OPEN_MAX (the soft one is
  * FD_MAX, 1024 as INR_OPEN_CUR). It was FD_MAX too, so no unprivileged program

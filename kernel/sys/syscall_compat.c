@@ -153,6 +153,16 @@ static long sys_utime(const char *path, const int64_t *ubuf)
 }
 #endif
 
+/* nice(2), for the ABIs that kept it: an increment, and EPERM where
+ * setpriority says EACCES */
+static __attribute__((unused)) long sys_nice(int inc)
+{
+	if (inc < -40) inc = -40;
+	if (inc > 40) inc = 40;
+	long r = sys_setpriority(0, 0, task_current()->nice + inc);
+	return r == -EACCES ? -EPERM : r;
+}
+
 static long sys_mincore(uint64_t addr, size_t len, uint8_t *uvec)
 {
 	if (addr & (PAGE_SIZE - 1)) return -EINVAL;

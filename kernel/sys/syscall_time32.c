@@ -247,3 +247,57 @@ static T32_UNUSED long sys_wait4_time32(pid_t pid, int *status, int options, voi
 	if (r > 0 && ru && rusage_out32(ru, a) != 0) return -EFAULT;
 	return r;
 }
+
+/* waitid never got a *_time64 form: its rusage is the 32-bit one on every
+ * 32-bit ABI. Written only when a child was there, and the handler does not say
+ * whether one was: staged from what the caller's struct holds, it goes back as
+ * it was if nothing was written. */
+static T32_UNUSED long sys_waitid_time32(int idtype, int id, void *infop, int options, void *ru)
+{
+	uintptr_t a = t32_stage(4) - 256;
+	if (ru) {
+		int32_t n[18];
+		int64_t w[18];
+		if (copy_from_user(n, ru, sizeof n) != 0) return -EFAULT;
+		for (int i = 0; i < 18; i++) w[i] = n[i];
+		if (copy_to_user((void *)a, w, sizeof w) != 0) return -EFAULT;
+	}
+	long r = sys_waitid(idtype, id, infop, options, T32_PTR(a, ru));
+	if (r == 0 && ru && rusage_out32(ru, a) != 0) return -EFAULT;
+	return r;
+}
+
+static T32_UNUSED long sys_utimes_time32(int dfd, const char *path, const void *tv)
+{
+	uintptr_t a = t32_stage(0);
+	T32_IN(a, tv, 2);
+	return utimes_common(dfd, path, T32_PTR(a, tv));
+}
+
+static T32_UNUSED long sys_recvmmsg_time32(int fd, void *uvec, uint32_t vlen, int flags, void *ts)
+{
+	uintptr_t a = t32_stage(0);
+	T32_IN(a, ts, 1);
+	long r = sys_recvmmsg(fd, uvec, vlen, flags, T32_PTR(a, ts));
+	if (r > 0 && ts && t32_out(ts, a, 1) != 0) return -EFAULT;
+	return r;
+}
+
+/* the older sendfile's offset is a long too: a file past 2 GB is EOVERFLOW, and
+ * a copy ends there */
+static T32_UNUSED long sys_sendfile_off32(int out_fd, int in_fd, int32_t *offset, size_t count)
+{
+	uintptr_t a = t32_stage(0);
+	int32_t o;
+	int64_t at;
+	if (!offset) return sys_sendfile(out_fd, in_fd, NULL, count);
+	if (copy_from_user(&o, offset, sizeof o) != 0) return -EFAULT;
+	if (o == 0x7fffffff) return -EOVERFLOW;
+	if (o >= 0 && count > (size_t)(0x7fffffff - o)) count = (size_t)(0x7fffffff - o);
+	at = o;
+	if (copy_to_user((void *)a, &at, sizeof at) != 0) return -EFAULT;
+	long r = sys_sendfile(out_fd, in_fd, (int64_t *)a, count);
+	if (copy_from_user(&at, (const void *)a, sizeof at) != 0) return -EFAULT;
+	o = (int32_t)at;
+	return copy_to_user(offset, &o, sizeof o) != 0 ? -EFAULT : r;
+}
