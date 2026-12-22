@@ -1205,6 +1205,7 @@ check "c-execnointerp"     "OK"                 "$(timeout 10 /bin/test_execnoin
 check "c-evdev"            "OK"                 "$(timeout 30 /bin/test_evdev 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-uinput"            "OK"                 "$(timeout 30 /bin/test_uinput 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-vtkbd"            "OK"                 "$(timeout 30 /bin/test_vtkbd 2>&1 </dev/null | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+check "c-vtcolors"         "OK"                 "$(timeout 30 /bin/test_vtcolors 2>&1 </dev/null | last)"
 check "c-fbwrite"          "OK"                 "$(timeout 30 /bin/test_fbwrite 2>/dev/null </dev/null | last)"
 # attaching to a task stopped by SIGSTOP reports a stop (no endless waitpid)
 check "c-attachstopped"    "OK"                 "$(timeout 30 /bin/test_attachstopped 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"

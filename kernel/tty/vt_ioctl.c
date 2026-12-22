@@ -33,6 +33,8 @@
 #define KD_GRAPHICS      1
 #define KD_TEXT0         2
 #define KD_TEXT1         3
+#define GIO_CMAP         0x4B70
+#define PIO_CMAP         0x4B71
 #define VT_OPENQRY       0x5600
 #define VT_GETMODE       0x5601
 #define VT_SETMODE       0x5602
@@ -158,6 +160,20 @@ static int tioclinux(uint64_t arg)
 	return -EINVAL;
 }
 
+/* the 16 text colours of every VT: setvtrgb */
+static int vt_cmap(uint32_t cmd, uint64_t arg, int perm)
+{
+	uint8_t rgb[FB_TTY_CMAP];
+	if (cmd == GIO_CMAP) {
+		fb_tty_get_cmap(rgb);
+		return put_bytes(arg, rgb, sizeof rgb);
+	}
+	if (!perm) return -EPERM;
+	if (copy_from_user(rgb, (void *)(uintptr_t)arg, sizeof rgb)) return -EFAULT;
+	fb_tty_set_cmap(rgb);
+	return 0;
+}
+
 /* Bring VT n in front (Linux's change_console): from a VT_PROCESS VT only
  * after its owner releases it, never from a VT_AUTO one in KD_GRAPHICS. */
 int vt_switch(int n)
@@ -206,6 +222,10 @@ int vt_ioctl(int vt, uint32_t cmd, uint64_t arg, int *ret)
 		*ret = put_bytes(arg, &mode, sizeof mode);
 		return 1;
 	}
+	case GIO_CMAP:
+	case PIO_CMAP:
+		*ret = vt_cmap(cmd, arg, perm);
+		return 1;
 	case KIOCSOUND:
 	case KDMKTONE:
 		/* no PC speaker driver: Linux answers 0 when no input device beeps */

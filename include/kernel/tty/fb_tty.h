@@ -35,4 +35,9 @@ int  fb_tty_switch(int n);                       /* bring VT n in front */
 void fb_tty_write_vt(int n, const char *buf, size_t len);   /* n 0: the one in front */
 void fb_tty_get_cursor_vt(int n, int *col, int *row);
 
+/* The 16 text colours of every VT, red, green and blue of each (GIO_CMAP, PIO_CMAP) */
+#define FB_TTY_CMAP 48
+void fb_tty_get_cmap(u8 *rgb);
+void fb_tty_set_cmap(const u8 *rgb);
+
 #endif

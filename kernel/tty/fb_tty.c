@@ -47,6 +47,7 @@ static u32  _cols, _rows;
 #define ESC_SCS0  4   /* ESC ( : the next byte names G0's set */
 #define ESC_SCS1  5   /* ESC ) : G1's */
 #define ESC_HASH  6   /* ESC # : one byte, ignored (DECALN) */
+#define ESC_PAL   7   /* ESC ] P : seven hex digits, a colour's number and its red, green and blue */
 #define MAX_PARAMS 8
 
 /* What a character cell shows: its glyph's number, its ink and its paper (as
@@ -79,6 +80,8 @@ typedef struct {
     int  sv, sv_bold, sv_rev, sv_gl;
     u8   g[2], gl;
     int  wrap_pending, reverse;
+    u32  ansi16[16];          /* its 16 colours (cmap, ESC ] P) */
+    u32  def_fg, def_bg;      /* text that names no colour */
 } vc_t;
 static vc_t vcs[FB_TTY_VTS + 1];
 static vc_t *A = &vcs[1];   /* on the screen */
@@ -96,6 +99,9 @@ static vc_t *V = &vcs[1];   /* being written (LOCK HELD); A outside a write */
 #define _csi_colon      (V->csi_colon)
 #define utf8_state      (V->u8_state)
 #define utf8_cp         (V->u8_cp)
+#define _ansi16         (V->ansi16)
+#define _def_fg         (V->def_fg)
+#define _def_bg         (V->def_bg)
 
 /* the text: every vc_t, which one is in front, what changed. LOCK HELD, below,
  * is this one. Taken inside pix_lock, never around it. */
@@ -112,17 +118,64 @@ static u32          _filled;                 /* cells blanked since the lock was
 static int  _blink_ticks = 0;
 static int  _blink_state = 1;
 
-/* default colours (each VT has its own current ones) */
 #define RGB(r, g, b) ((u32)(u8)(r) << 16 | (u32)(u8)(g) << 8 | (u8)(b))
-static const u32 _def_fg = RGB(0xFF, 0xFF, 0xFF);
-static const u32 _def_bg = RGB(0x00, 0x00, 0x00);
 
-static const u32 _ansi16[16] = {
-    RGB(0x1C,0x1C,0x1C), RGB(0xCC,0x00,0x00), RGB(0x4E,0x9A,0x06), RGB(0xC4,0xA0,0x00),
-    RGB(0x34,0x65,0xA4), RGB(0x75,0x50,0x7B), RGB(0x06,0x98,0x9A), RGB(0xD3,0xD7,0xCF),
-    RGB(0x55,0x57,0x53), RGB(0xEF,0x29,0x29), RGB(0x8A,0xE2,0x34), RGB(0xFC,0xE9,0x4F),
-    RGB(0x72,0x9F,0xCF), RGB(0xAD,0x7F,0xA8), RGB(0x34,0xE2,0xE2), RGB(0xEE,0xEE,0xEC),
+/* The 16 colours of ECMA-48's SGR, red, green and blue: as built in, and as
+ * PIO_CMAP (setvtrgb) last set them for every VT. ESC ] P changes one of a single
+ * VT and ESC ] R takes that back (console_codes(4)). Text on the screen keeps the
+ * colour it was written in. */
+static const u8 cmap_boot[FB_TTY_CMAP] = {
+    0x1C,0x1C,0x1C, 0xCC,0x00,0x00, 0x4E,0x9A,0x06, 0xC4,0xA0,0x00,
+    0x34,0x65,0xA4, 0x75,0x50,0x7B, 0x06,0x98,0x9A, 0xD3,0xD7,0xCF,
+    0x55,0x57,0x53, 0xEF,0x29,0x29, 0x8A,0xE2,0x34, 0xFC,0xE9,0x4F,
+    0x72,0x9F,0xCF, 0xAD,0x7F,0xA8, 0x34,0xE2,0xE2, 0xEE,0xEE,0xEC,
 };
+static u8  cmap[FB_TTY_CMAP];
+static int cmap_set;        /* cmap holds one; until then cmap_boot is in force */
+
+/* what v writes in now, and had saved, in one colour goes on in another */
+static void vc_recolour(vc_t *v, u32 was, u32 now)
+{
+    u32 *use[] = { &v->cur_fg, &v->cur_bg, &v->sv_fg, &v->sv_bg };
+    for (int i = 0; i < 4; i++)
+        if (*use[i] == was) *use[i] = now;
+}
+
+/* LOCK HELD: colour i of v. Plain text is colour 7 on colour 0, but a pure white
+ * and black for as long as those two are as built in. */
+static void vc_colour(vc_t *v, int i, const u8 *rgb)
+{
+    u32 c = RGB(rgb[0], rgb[1], rgb[2]);
+    vc_recolour(v, v->ansi16[i], c);
+    v->ansi16[i] = c;
+    if (i != 7 && i != 0) return;
+    u32 *def = i ? &v->def_fg : &v->def_bg;
+    if (memcmp(rgb, cmap_boot + 3 * i, 3) == 0) c = i ? RGB(0xFF, 0xFF, 0xFF) : RGB(0, 0, 0);
+    vc_recolour(v, *def, c);
+    *def = c;
+}
+
+/* LOCK HELD: all of v's as they are for every VT */
+static void vc_colours(vc_t *v)
+{
+    for (int i = 0; i < 16; i++) vc_colour(v, i, (cmap_set ? cmap : cmap_boot) + 3 * i);
+}
+
+void fb_tty_get_cmap(u8 *rgb)
+{
+    uint64_t f = spin_lock_irq(&fb_tty_lock);
+    memcpy(rgb, cmap_set ? cmap : cmap_boot, FB_TTY_CMAP);
+    spin_unlock_irq(&fb_tty_lock, f);
+}
+
+void fb_tty_set_cmap(const u8 *rgb)
+{
+    uint64_t f = spin_lock_irq(&fb_tty_lock);
+    memcpy(cmap, rgb, FB_TTY_CMAP);
+    cmap_set = 1;
+    for (int n = 1; n <= FB_TTY_VTS; n++) vc_colours(&vcs[n]);
+    spin_unlock_irq(&fb_tty_lock, f);
+}
 
 static inline cell_t *vrow(const vc_t *v, u32 r) { return v->cells + (size_t)v->map[r] * _cols; }
 
@@ -705,11 +758,11 @@ static void vc_setup(vc_t *v, void *mem)
     v->map = (u16 *)(v->cells + (size_t)_rows * _cols);
     v->cur_col = 0; v->cur_row = 0;
     v->cursor_visible = 1;
-    v->cur_fg = _def_fg; v->cur_bg = _def_bg; v->bold = 0;
+    v->cur_fg = v->def_fg; v->cur_bg = v->def_bg; v->bold = 0;
     v->esc_state = ESC_NONE; v->csi_n = 0; v->csi_private = 0;
     v->u8_state = 0; v->u8_cp = 0;
     for (u32 r = 0; r < _rows; r++) v->map[r] = (u16)r;
-    for (u32 i = 0; i < _rows * _cols; i++) v->cells[i] = CELL(0, 0, _def_bg);
+    for (u32 i = 0; i < _rows * _cols; i++) v->cells[i] = CELL(0, 0, v->def_bg);
 }
 
 static void *vc_mem(void) { return kmalloc(((size_t)_cols * sizeof(cell_t) + sizeof(u16)) * _rows); }
@@ -732,6 +785,7 @@ void fb_tty_init(fb_info_t *fb)
         _fb = NULL;                          /* no room: no text console */
         return;
     }
+    for (int n = 1; n <= FB_TTY_VTS; n++) vc_colours(&vcs[n]);
     vc_setup(A, mem);
     D.y = FONT_H;
     D.cur_row = NO_ROW;
@@ -773,6 +827,7 @@ static void _putchar_locked(unsigned char u)
             for (int i = 0; i < MAX_PARAMS; i++) _csi_params[i] = 0;
         } else if (u == ']') {
             _esc_state = ESC_OSC;
+            _csi_n = 0;
         } else if (u == '(' || u == ')') {
             _esc_state = u == '(' ? ESC_SCS0 : ESC_SCS1;
         } else if (u == '#') {
@@ -826,8 +881,28 @@ static void _putchar_locked(unsigned char u)
         return;
     }
 
+    if (_esc_state == ESC_PAL) {
+        int d = u >= '0' && u <= '9' ? u - '0' : (u | 0x20) >= 'a' && (u | 0x20) <= 'f' ? (u | 0x20) - 'a' + 10 : -1;
+        if (d >= 0) _csi_params[_csi_n++] = d;
+        if (_csi_n == 7) {
+            const int *c = _csi_params;
+            const u8 rgb[3] = { (u8)(c[1] << 4 | c[2]), (u8)(c[3] << 4 | c[4]), (u8)(c[5] << 4 | c[6]) };
+            vc_colour(V, c[0], rgb);
+        }
+        if (d < 0 || _csi_n == 7) _esc_state = ESC_NONE;
+        return;
+    }
+
     if (_esc_state == ESC_OSC) {
-        if (u == 0x07 || u == 0x9C) {
+        int first = _csi_n == 0;
+        _csi_n = 1;
+        if (first && u == 'P') {          /* the Linux console's own two: they have no end */
+            _esc_state = ESC_PAL;
+            _csi_n = 0;
+        } else if (first && u == 'R') {
+            vc_colours(V);
+            _esc_state = ESC_NONE;
+        } else if (u == 0x07 || u == 0x9C) {
             _esc_state = ESC_NONE;
         } else if (u == 0x1B) {
             _esc_state = ESC_ESC;
