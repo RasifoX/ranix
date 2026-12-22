@@ -4547,12 +4547,15 @@ int vfs_fsync_inode(vfs_inode_t *in)
 	/* only what has storage behind it: a pipe, socket or character device is
 	 * EINVAL, as Linux says for a file with no fsync (LTP fsync03) */
 	if (!S_ISREG(in->mode) && !S_ISDIR(in->mode) && !S_ISBLK(in->mode)) return -EINVAL;
+	if (in->iops && in->iops->fsync) return in->iops->fsync(in);
+	if (S_ISBLK(in->mode) && block_is_device(in->priv)) return block_flush(in->priv);
 	int r = 0;
 #if IS_ENABLED(CONFIG_FS_EXT2)
 	/* the filesystem the file is on, not every mount: one small file's fsync
 	 * wrote back both partitions of a slow USB stick (Nitro 29a froze) */
-	r = ext2_sync_inode_fs(in);
-	if (r > 0) r = 0;                     /* not on ext2 */
+	r = ext2_sync_inode_fs(in);           /* its disk's cache too, and no other disk's */
+	if (r <= 0) return r;
+	r = 0;                                /* not on ext2 */
 #else
 	(void)in;
 #endif

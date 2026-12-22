@@ -38,8 +38,10 @@ typedef struct usb_bot {
 	uint64_t  cmd_phys;
 	uint8_t  *data;             /* the data stage */
 	uint64_t  data_phys;
+	uint8_t   write_back;       /* a volatile write cache, on (mode page 8) */
 	uint32_t  data_max;         /* its size, a multiple of 4096 */
 	uint32_t  tag, blk;
+	uint32_t  wait_ms;          /* bulk's time limit for a slow command; 0: the controller's own */
 	char      serial[48];
 	struct usb_bot_disk *disk;  /* the block device it backs, NULL if none */
 } usb_bot_t;

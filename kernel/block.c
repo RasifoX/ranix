@@ -413,22 +413,36 @@ static vfs_fops_t blkdev_fops = {
 };
 
 /* Filesystems write through, so a drive cache flush is what makes data durable.
- * The dirty flag keeps fsync on RAM filesystems from touching any disk. */
+ * The dirty flag keeps a second fsync, and one on a RAM filesystem, from
+ * sending a flush with nothing behind it. */
+int block_flush(block_device_t *dev)
+{
+    if (!dev) return 0;
+    while (dev->parent) dev = dev->parent;
+    if (!dev->flush) return 0;
+    int rc = 0;
+    /* a second caller must not see dirty clear before this flush has finished,
+     * and I/O must queue behind it: a drive flush can take long enough to look
+     * like a deadlock to anything spinning on the device */
+    unsigned psi = psi_enter(PSI_IO);
+    mutex_lock(&dev->lock);
+    if (dev->dirty) {
+        dev->dirty = 0;
+        if (block_cmd(dev, BIO_FLUSH, 0, NULL, 0) != 0) { dev->dirty = 1; rc = -EIO; }
+    }
+    mutex_unlock(&dev->lock);
+    psi_leave(psi);
+    return rc;
+}
+
 int block_flush_all(void)
 {
     int rc = 0;
     for (int i = 0; i < dev_cnt; i++) {
         block_device_t *bd = devices[i];
-        if (!bd->flush) continue;
-        /* a second caller must not see dirty clear before this flush has finished,
-         * and I/O must queue behind it: a drive flush can take long enough to look
-         * like a deadlock to anything spinning on the device */
-        mutex_lock(&bd->lock);
-        if (bd->dirty) {
-            bd->dirty = 0;
-            if (block_cmd(bd, BIO_FLUSH, 0, NULL, 0) != 0) { bd->dirty = 1; if (!rc) rc = -5; }
-        }
-        mutex_unlock(&bd->lock);
+        if (bd->parent || bd->stacked) continue;
+        int r = block_flush(bd);
+        if (r && !rc) rc = r;
     }
     return rc;
 }
@@ -571,6 +585,16 @@ int block_device_register(block_device_t *dev)
     if (dev->ro && dev->drv_write)
         kprintf(KERN_INFO "block: %s read-only until allowed\n", dev->name);
 
+    /* A cache nobody can drain loses what fsync promised at the next power cut,
+     * and nothing says so before that (virtio-blk accepted F_FLUSH and never
+     * sent one). */
+    if (dev->parent) dev->cache = dev->parent->cache;
+    else if (dev->cache == BLOCK_CACHE_UNSAID)
+        kprintf(KERN_WARN "block: %s: its driver does not say whether it caches writes\n", dev->name);
+    else if (dev->cache == BLOCK_CACHE_BACK && !dev->flush)
+        kprintf(KERN_WARN "block: %s caches writes and its driver cannot flush them: fsync is not safe\n",
+                dev->name);
+
     dev->lock     = (mutex_t)MUTEX_INIT;
     dev->nr_reads = dev->nr_read_secs = dev->nr_writes = dev->nr_write_secs = dev->read_ns = dev->write_ns = 0;
 
@@ -669,6 +693,7 @@ block_device_t *block_partition_add(block_device_t *parent, uint64_t start_lba,
         memset(pd->part_type, 0, sizeof(pd->part_type));
         pd->part_uuid[0] = '\0';
         pd->lba_size = parent->lba_size;
+        pd->cache = parent->cache;
         memcpy(pd->gpt_disk, parent->gpt_disk, sizeof(pd->gpt_disk));
         if (info) {
             for (n = 0; info->name[n] && n < BLOCK_PART_NAME_MAX; n++) pd->part_name[n] = info->name[n];

@@ -498,12 +498,12 @@ void ahci_init(void)
 	p[0x18 / 4] |= PxCMD_FRE;
 	p[0x18 / 4] |= PxCMD_ST;                               /* start */
 
-	/* IDENTIFY → sector count (words 100-103, 48-bit LBA) */
-	uint64_t sectors = 0;
+	uint64_t sectors = 0;       /* IDENTIFY words 100-103, 48-bit LBA */
 	if (ahci_cmd(&g_ahci, ATA_IDENTIFY, 0, 1, 0) == 0) {
 		uint16_t *id = (uint16_t *)g_ahci.bounce;
 		memcpy(g_ahci.id, id, sizeof g_ahci.id);
 		g_ahci.id_ok = 1;
+		g_dev.cache = ata_id_write_cache(id) ? BLOCK_CACHE_BACK : BLOCK_CACHE_THROUGH;
 		sectors = (uint64_t)id[100] | ((uint64_t)id[101] << 16) |
 		          ((uint64_t)id[102] << 32) | ((uint64_t)id[103] << 48);
 		if (!sectors) sectors = id[60] | ((uint32_t)id[61] << 16);   /* 28-bit fallback */

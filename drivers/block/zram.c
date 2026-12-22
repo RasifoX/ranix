@@ -269,6 +269,7 @@ void zram_init(void)
 	memcpy(zram_dev.name, "zram0", 6);
 	zram_dev.read = zram_read;
 	zram_dev.write = zram_write;
+	zram_dev.cache = BLOCK_CACHE_THROUGH;   /* RAM: nothing behind it to flush to */
 	if (block_device_register(&zram_dev) != 0) return;
 	zram_dev.ro = 0;   /* RAM, not a disk: nothing on it to protect from a write */
 }

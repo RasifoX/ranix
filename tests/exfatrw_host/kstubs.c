@@ -48,7 +48,7 @@ int block_write(block_device_t *dev, uint64_t lba, const void *buf, uint64_t cou
 	return host_io(1, lba * 512, (void *)buf, count * 512);
 }
 
-int block_flush_all(void) { return 0; }
+int block_flush(block_device_t *dev) { (void)dev; return 0; }
 void board_reset(void) { host_die("board_reset"); }
 
 /* "physical" addresses are host pointers seen through the direct map */

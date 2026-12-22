@@ -1020,7 +1020,7 @@ static int jcommit(ext2_fs_t *fs, bc_ent_t **m, uint32_t n, const uint8_t *copy)
 	if (!jfits(fs, n)) return 1;
 	if (fs->jhead + need > fs->jlen) {
 		/* the log restarts over old transactions: nothing may still point at them */
-		if (jsb_store(fs, fs->jfirst, fs->jseq) || block_flush_all()) return -EIO;
+		if (jsb_store(fs, fs->jfirst, fs->jseq) || block_flush(fs->bdev)) return -EIO;
 		fs->jhead = fs->jfirst;
 	}
 	uint32_t pos = fs->jhead, i = 0;
@@ -1066,7 +1066,7 @@ static int jcommit(ext2_fs_t *fs, bc_ent_t **m, uint32_t n, const uint8_t *copy)
 		}
 	}
 	/* the commit block alone decides whether the transaction exists */
-	if (jrun_flush(&jr) || block_flush_all()) return -EIO;
+	if (jrun_flush(&jr) || block_flush(fs->bdev)) return -EIO;
 	memset(d, 0, bs);
 	put_be32(d, JBD_MAGIC);
 	put_be32(d + 4, JBD_COMMIT);
@@ -1080,7 +1080,7 @@ static int jcommit(ext2_fs_t *fs, bc_ent_t **m, uint32_t n, const uint8_t *copy)
 	put_be32(d + JC_SEC + 4, (uint32_t)fs->jctime);
 	put_be32(d + JC_SEC + 8, (uint32_t)nsec);
 	if (fs->jcsum) jblk_csum_set(fs, d, JC_CSUM);   /* h_chksum_type and size stay 0 */
-	if (jwrite(fs, pos++, d) || block_flush_all()) return -EIO;
+	if (jwrite(fs, pos++, d) || block_flush(fs->bdev)) return -EIO;
 	fs->jhead = pos;
 	fs->jseq++;
 	return 0;
@@ -1213,7 +1213,7 @@ static void flush_meta(ext2_fs_t *fs, bc_ent_t *l)
 					for (uint32_t i = 0; i < n; i++) bput(fs, fs->jm[i]);
 					return;
 				}
-				if (block_flush_all() && !fs->err) fs->err = -5;
+				if (block_flush(fs->bdev) && !fs->err) fs->err = -5;
 				if (jsb_store(fs, fs->jhead, fs->jseq) && !fs->err) fs->err = -5;
 				return;
 			}
@@ -1243,7 +1243,7 @@ static void flush_meta(ext2_fs_t *fs, bc_ent_t *l)
 				}
 				if (c) flush_run(fs, run, c);
 				mutex_unlock(&fs->lock);
-				if (block_flush_all() && !fs->err) fs->err = -5;
+				if (block_flush(fs->bdev) && !fs->err) fs->err = -5;
 				/* the log is spent; the next flush makes this durable too */
 				if (jsb_store(fs, fs->jhead, fs->jseq) && !fs->err) fs->err = -5;
 				return;
@@ -1260,7 +1260,7 @@ static void flush_meta(ext2_fs_t *fs, bc_ent_t *l)
 /* Ordered mode: file data first, without blocking the namespace for what may be
  * hundreds of megabytes, then under fs->lock what slipped in, and the metadata
  * that points at it. jcommit's device flush covers the data too. Without a log,
- * everything is durable once a following block_flush_all returns.
+ * everything is durable once a following block_flush returns.
  * shared_of: whose shared mappings to look through, 0 all, a file's inode number
  * (its fsync), -1 none. */
 static void ext2_flush(ext2_fs_t *fs, int64_t shared_of)
@@ -5666,9 +5666,10 @@ int ext2_sync_inode_fs(vfs_inode_t *in)
 	if (!fs) return 1;
 	int r = 0;
 	ext2_flush(fs, ((ext2_inode_priv_t *)in->priv)->ino);
+	int b = block_flush(fs->bdev);        /* data written over in place made no commit */
 	if (fs->err) { r = fs->err; fs->err = 0; }
 	if (fs->aborted && !r) r = -5;
-	return r;
+	return r ? r : b;
 }
 
 /* What the superblock says about how this mount ended. Direct, as the log is
@@ -5708,9 +5709,9 @@ static void ext2_seal(ext2_fs_t *fs)
 		fs->frozen = 1;
 		if (fs->aborted) { mutex_unlock(&fs->flush_lock); return; }
 		/* empty log first: e2fsck refuses one with no recovery flag */
-		if (fs->jmap) { jsb_store(fs, 0, fs->jseq); block_flush_all(); }
+		if (fs->jmap) { jsb_store(fs, 0, fs->jseq); block_flush(fs->bdev); }
 		sb_state(fs, 1);
-		block_flush_all();
+		block_flush(fs->bdev);
 	}
 	mutex_unlock(&fs->flush_lock);
 }
@@ -6101,7 +6102,7 @@ static int jrecover(ext2_fs_t *fs)
 	fs->jmap = NULL;           /* straight home, not into the log being replayed */
 	ext2_flush(fs, 0);
 	fs->jmap = jm;
-	if (block_flush_all()) return -1;
+	if (block_flush(fs->bdev)) return -1;
 	if (bad) {
 		/* Linux fails the recovery too, and leaves the log for e2fsck */
 		kprintf(KERN_ERR "ext2: log replay skipped %u blocks with a wrong checksum\n", bad);
@@ -6109,7 +6110,7 @@ static int jrecover(ext2_fs_t *fs)
 	}
 	/* the next commits must not be mistaken for what was just replayed */
 	fs->jseq = end + 1;
-	if (jsb_store(fs, 0, fs->jseq) || block_flush_all()) return -1;
+	if (jsb_store(fs, 0, fs->jseq) || block_flush(fs->bdev)) return -1;
 	kprintf(KERN_INFO "ext2: log replayed, %u blocks in %u transactions\n", n, end - seq);
 	return 0;
 }
@@ -6251,7 +6252,7 @@ static void ext2_log_start(ext2_fs_t *fs, vfs_mount_t *mnt, uint32_t compat, uin
 	} else {
 		sb_state(fs, 0);
 		/* the recovery flag first: e2fsck refuses a live log without it */
-		if (block_flush_all()) kprintf(KERN_ERR "ext2: flush failed at mount\n");
+		if (block_flush(fs->bdev)) kprintf(KERN_ERR "ext2: flush failed at mount\n");
 		if (fs->jmap && jsb_store(fs, fs->jfirst, fs->jseq)) {
 			kfree(fs->jmap);
 			fs->jmap = NULL;

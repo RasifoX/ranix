@@ -16,8 +16,8 @@
  * (0xC1) of 15 UTF-16 units each, all under one SetChecksum. Names are compared
  * through the volume's Up-case table.
  *
- * Writes go straight to the device (no cache of our own), so fsync has nothing
- * left to flush here. One mutex per mount (fs->lock) serialises everything that
+ * Writes go straight to the device (no cache of our own), so fsync has only
+ * the disk's cache to flush. One mutex per mount (fs->lock) serialises everything that
  * reads or changes the bitmap, the FAT, a directory or a file's chain.
  *
  * A file's identity is its entry set. All the vfs_inodes of one entry share one
@@ -1460,7 +1460,14 @@ static int exfat_statfs(vfs_inode_t *vi, vfs_statfs_t *out)
 	return 0;
 }
 
+static int exfat_fsync(vfs_inode_t *in)
+{
+	exfat_node_t *n = in->priv;
+	return n ? block_flush(n->fs->bdev) : 0;
+}
+
 static vfs_iops_t exfat_iops = {
+	.fsync    = exfat_fsync,
 	.lookup   = exfat_lookup,
 	.readdir  = exfat_readdir,
 	.create   = exfat_create,

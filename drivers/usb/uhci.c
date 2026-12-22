@@ -402,7 +402,7 @@ static int uhci_bot_bulk(usb_bot_t *b, int in, uint64_t phys, uint32_t len, uint
 			i++;
 		}
 		if (i >= n) break;
-		if (usb_now() - start > 5000 * USB_NS_PER_MS) break;   /* a stick may take its time */
+		if (usb_now() - start > (b->wait_ms ? b->wait_ms : 5000) * USB_NS_PER_MS) break;   /* a stick may take its time */
 		uhci_wait_step();
 	}
 	h->bulk->elem = L_T;

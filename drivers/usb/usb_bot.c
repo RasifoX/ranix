@@ -214,6 +214,45 @@ static int bot_write(block_device_t *dev, uint64_t lba, const void *buf, uint64_
 	return rc;
 }
 
+#define BOT_FLUSH_MS 60000   /* Linux's SD_FLUSH_TIMEOUT: a disk emptying its cache */
+
+/* SYNCHRONIZE CACHE(10), the whole disk */
+static int bot_flush(block_device_t *dev)
+{
+	static const uint8_t cdb[10] = {0x35};
+	usb_bot_disk_t *k = dev->priv;
+	int rc = 0;
+	k->ops->lock();
+	usb_bot_t *b = k->dev;
+	if (!b) rc = -1;
+	else if (b->write_back) {
+		b->wait_ms = BOT_FLUSH_MS;
+		rc = bot_command(b, cdb, 10, 0, 0, 0);
+		b->wait_ms = 0;
+	}
+	k->ops->unlock();
+	return rc;
+}
+
+/* The caching mode page (8) of MODE SENSE(6): does the disk hold writes in a
+ * volatile cache (WCE). All pages in 192 bytes is what Linux and Windows ask a
+ * USB disk; one that shows no such page, as most sticks, writes through. */
+static int bot_write_back(usb_bot_t *b)
+{
+	static const uint8_t cdb[6] = {0x1A, 0, 0x3F, 0, 192, 0};
+	memset(b->data, 0, 192);
+	if (bot_command(b, cdb, 6, 1, 192, 0) != 0) return 0;
+	uint32_t end = b->data[0] + 1u, at = 4u + b->data[3];   /* header, block descriptors */
+	if (end > 192) end = 192;
+	while (at + 3 <= end) {
+		const uint8_t *pg = b->data + at;
+		if ((pg[0] & 0x7F) == 8) return (pg[2] & 4) != 0;
+		if ((pg[0] & 0x40) && at + 4 > end) break;
+		at += pg[0] & 0x40 ? 4u + ((uint32_t)pg[2] << 8 | pg[3]) : 2u + pg[1];
+	}
+	return 0;
+}
+
 /* last block and block size from READ CAPACITY (10, else 16); 0 when usable */
 static int bot_capacity(usb_bot_t *b, uint64_t *last_out, uint32_t *bsz_out)
 {
@@ -277,6 +316,7 @@ int usb_bot_attach(usb_bot_t *b)
 	uint32_t bsz;
 	if (bot_capacity(b, &last, &bsz) != 0) return -1;
 	b->blk = bsz;
+	b->write_back = (uint8_t)bot_write_back(b);
 
 	usb_bot_disk_t *k = disk_name();
 	if (!k) {
@@ -287,6 +327,7 @@ int usb_bot_attach(usb_bot_t *b)
 	block_device_t *bd = &k->bd;
 	bd->size_blocks = (last + 1) * (bsz / 512);
 	bd->lba_size = bsz;
+	bd->cache = b->write_back ? BLOCK_CACHE_BACK : BLOCK_CACHE_THROUGH;
 	memcpy(bd->serial, b->serial, sizeof(bd->serial));
 	b->disk = k;
 	k->dev = b;
@@ -303,6 +344,7 @@ int usb_bot_attach(usb_bot_t *b)
 		bd->alias[n] = '\0';
 		bd->read  = bot_read;
 		bd->write = bot_write;
+		bd->flush = bot_flush;
 		bd->priv  = k;
 		block_device_register(bd);
 		k->registered = 1;

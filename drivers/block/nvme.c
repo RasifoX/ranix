@@ -309,6 +309,7 @@ void nvme_init(void)
 	c.cdw10 = 1;
 	if (q_submit(&n->admin, &c) != 0) { kprintf(KERN_ERR "nvme: identify ctrl failed\n"); return; }
 	block_copy_serial(g_dev.serial, sizeof(g_dev.serial), (const char *)id + 4, 20);
+	g_dev.cache = id[525] & 1 ? BLOCK_CACHE_BACK : BLOCK_CACHE_THROUGH;   /* VWC: a volatile write cache */
 
 	/* IDENTIFY namespace 1 (CNS=0) */
 	memset(id, 0, 4096);

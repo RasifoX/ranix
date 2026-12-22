@@ -33,6 +33,7 @@
 #include <kernel/proc.h>
 #include <kernel/pci.h>
 #include <kernel/block.h>
+#include <kernel/scsi.h>
 #include <kernel/lib/string.h>
 #include <kernel/kprintf.h>
 #include <kernel/errno.h>
@@ -378,6 +379,7 @@ static void probe_drive(ata_channel_t *c, int slave)
 	d->dev.read = ata_read;
 	d->dev.write = ata_write;
 	d->dev.flush = ata_flush;
+	d->dev.cache = ata_id_write_cache(id) ? BLOCK_CACHE_BACK : BLOCK_CACHE_THROUGH;
 	d->dev.priv = d;
 	if (block_device_register(&d->dev) != 0) return;
 	ndisks++;

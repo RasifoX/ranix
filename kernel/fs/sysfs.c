@@ -64,12 +64,12 @@ enum { SF_OSTYPE = 1, SF_OSRELEASE, SF_HOSTNAME, SF_NET_ADDR, SF_NET_MTU, SF_NET
        SF_ZRAM_DISKSIZE, SF_ZRAM_MMSTAT, SF_ZRAM_ALGO, SF_PSTORE_LOG, SF_PSTORE_INFO, SF_EFI_PLATSIZE,
        SF_NET_UEVENT, SF_NET_IFINDEX, SF_PHY_INDEX, SF_PHY_NAME, SF_PHY_ADDR, SF_UEVENT_SEQNUM, SF_TTY_DEV, SF_TTY_UEVENT, SF_TTY_ACTIVE,
        SF_BLKQ0 /* + BLKQ_*: a disk's queue/ files */,
-       SF_LOOP0 = SF_BLKQ0 + 6 /* + LOOP_ATTR_*: the loop/ files */,
+       SF_LOOP0 = SF_BLKQ0 + 8 /* + LOOP_ATTR_*: the loop/ files */,
        SF_NET_ATTR0 = SF_LOOP0 + 6, SF_NET_ALEN = SF_NET_ATTR0, SF_NET_BCAST, SF_NET_CARRIER, SF_NET_ZERO, SF_NET_ZEROX,
        SF_NET_DUPLEX, SF_NET_SPEED, SF_NET_FLAGS, SF_NET_TXQLEN, SF_NET_TYPE,
        SF_NET_STAT0 /* + a netstat_files index: the statistics/ files */ };
 #define SF_LOOP_N 6   /* LOOP_ATTR_* count */
-#define SF_BLKQ_N 6   /* queue/ files, in blkq_names order */
+#define SF_BLKQ_N 8   /* queue/ files, in blkq_names order */
 
 static int put_u64(char *o, uint64_t v)
 {
@@ -403,15 +403,17 @@ static ssize_t pstore_log_read(vfs_file_t *f, void *buf, size_t len)
  * block/blk-sysfs.c gives it. The logical block is the device's (lba_size, 512
  * when unset); Ranix's drivers do not tell a larger physical block or a preferred
  * size, so those are the logical block and 0, as Linux says for such a device.
- * dma_alignment is Linux's default mask, 511: a buffer on a 512-byte boundary. */
+ * dma_alignment is Linux's default mask, 511: a buffer on a 512-byte boundary.
+ * write_cache is what the driver said (block.h); no driver writes with FUA. */
 static const char *const blkq_names[SF_BLKQ_N] = { "logical_block_size", "physical_block_size",
-	"hw_sector_size", "minimum_io_size", "optimal_io_size", "dma_alignment" };
+	"hw_sector_size", "minimum_io_size", "optimal_io_size", "dma_alignment", "write_cache", "fua" };
 static int sysfs_blkq_fill(int which, int dev, char *tmp)
 {
 	block_device_t *b = block_device_get(dev);
 	if (!b) return 0;
+	if (which == 6) return put_str(tmp, b->cache == BLOCK_CACHE_BACK ? "write back\n" : "write through\n");
 	uint64_t lb = b->lba_size ? b->lba_size : 512;
-	uint64_t v = which == 4 ? 0 : which == 5 ? 511 : lb;
+	uint64_t v = which == 4 || which == 7 ? 0 : which == 5 ? 511 : lb;
 	int n = put_u64(tmp, v);
 	tmp[n++] = '\n';
 	return n;

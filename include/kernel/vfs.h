@@ -240,6 +240,7 @@ typedef struct {
     int               (*create_open)(struct vfs_inode *dir, const char *name, mode_t mode, struct vfs_inode **out);
     void              (*create_release)(struct vfs_inode *inode);
     int               (*statfs)(struct vfs_inode *inode, vfs_statfs_t *out);
+    int               (*fsync)(struct vfs_inode *in);   /* what was written to in, a file or directory, on stable storage */
     void              (*evict)(struct vfs_inode *inode); /* free a deferred-unlink inode at last close */
     int               (*setattr)(struct vfs_inode *in, const struct vfs_iattr *a);  /* NULL: in-core edit only */
     /* chattr flags (Linux fileattr): get fills *fa (flags in FS_*_FL, mask = the bits this

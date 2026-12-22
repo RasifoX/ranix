@@ -92,4 +92,11 @@ typedef struct ata_port_ops {
 /* Answer rq for an ATA disk (block_device_t.scsi of an ATA driver calls this). */
 int ata_sat_command(struct block_device *dev, const ata_port_ops_t *ops, scsi_req_t *rq);
 
+/* IDENTIFY words 85 and 87: the drive's write cache is on. For what is reported
+ * only: SET FEATURES can turn it on later, so the drive is flushed either way. */
+static inline int ata_id_write_cache(const uint16_t *id)
+{
+    return (id[87] & 0xC000) == 0x4000 && (id[85] & (1u << 5));
+}
+
 #endif

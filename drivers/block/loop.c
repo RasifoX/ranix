@@ -140,6 +140,14 @@ static int loop_write(block_device_t *bd, uint64_t lba, const void *buf, uint64_
 	return 0;
 }
 
+/* The device's writes are the file's: durable once the file is (Linux's
+ * lo_req_flush is an fsync of it too). */
+static int loop_flush(block_device_t *bd)
+{
+	loop_t *lo = loop_of(bd);
+	return lo->file ? vfs_fsync_inode(lo->file->inode) : 0;
+}
+
 static void loop_set_size(loop_t *lo)
 {
 	lo->bd.size_blocks = lo->file ? loop_backing_bytes(lo) / BLOCK_SIZE : 0;
@@ -378,6 +386,9 @@ static int loop_add(int n)
 	lo->bd.name[k] = '\0';
 	lo->bd.read = loop_read;
 	lo->bd.write = loop_write;
+	lo->bd.flush = loop_flush;
+	lo->bd.cache = BLOCK_CACHE_BACK;
+	lo->bd.stacked = 1;
 	lo->bd.ioctl = loop_ioctl;
 	lo->bd.last_close = loop_last_close;
 	lo->bd.priv = lo;

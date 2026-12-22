@@ -13,6 +13,11 @@ struct scsi_req;
 #define BLOCK_SIZE 512
 #define BLOCK_PART_NAME_MAX 36   /* GPT entry name, in UTF-16 code units */
 
+/* Whether a completed write may still sit in the device's own volatile cache:
+ * every driver says it before it registers (block.c warns about one that does
+ * not). The queue/write_cache file shows it, as Linux's. */
+enum { BLOCK_CACHE_UNSAID, BLOCK_CACHE_THROUGH, BLOCK_CACHE_BACK };
+
 typedef struct block_device {
     char     name[32];
     char     alias[16];   /* the name Ranix gave it before Linux's (sata0, ata1, usb0, sata0p2): root= still finds it */
@@ -23,7 +28,10 @@ typedef struct block_device {
      * read-only flag. The driver's own routine moves to drv_write, private to block.c. */
     int (*write)(struct block_device *dev, uint64_t block, const void *buf, uint64_t count);
     int (*drv_write)(struct block_device *dev, uint64_t block, const void *buf, uint64_t count);
-    int (*flush)(struct block_device *dev);   /* drain the drive cache; NULL if none */
+    int (*flush)(struct block_device *dev);   /* completed writes to stable storage; NULL: they already are */
+    uint8_t cache;                            /* BLOCK_CACHE_*; a partition has its disk's */
+    uint8_t stacked;                          /* its storage is a file on another device (loop): flush
+                                               * takes that file's filesystem's locks */
     /* After a command timed out: bring the link and the device back (ahci:
      * COMRESET, as libata EH), so block.c can send it again; NULL: none */
     int (*recover)(struct block_device *dev);
@@ -119,7 +127,13 @@ void block_device_rebind(block_device_t *dev);
  * these rather than dev->read/dev->write directly. */
 int  block_read(block_device_t *dev, uint64_t lba, void *buf, uint64_t count);
 int  block_write(block_device_t *dev, uint64_t lba, const void *buf, uint64_t count);
-int  block_flush_all(void);   /* make completed writes durable; first error wins */
+/* Completed writes to dev (a disk, or a partition: its disk) made durable. What a
+ * filesystem or an fsync wants: another disk's cache, or its failure, is none of
+ * its business. */
+int  block_flush(block_device_t *dev);
+/* The same for every disk; first error wins. sync(2), shutdown. A stacked device
+ * is left out, as the caller may hold the locks of the filesystem below it. */
+int  block_flush_all(void);
 
 typedef struct {
     const char    *name;        /* NUL-terminated GPT label */

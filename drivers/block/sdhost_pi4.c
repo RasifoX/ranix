@@ -300,6 +300,7 @@ void pi4_sd_init(void)
 	g_sd_dev.size_blocks = 0;
 	g_sd_dev.read        = pi4_sd_read;
 	g_sd_dev.write       = pi4_sd_write;
+	g_sd_dev.cache       = BLOCK_CACHE_THROUGH;   /* the SD 6.0 cache is off until a host turns it on */
 	g_sd_dev.priv        = &g_sd;
 
 	if (block_device_register(&g_sd_dev) == 0)

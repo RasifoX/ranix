@@ -14,8 +14,8 @@
  * name is a run of 0x0F-attribute entries (UTF-16, in reverse) preceding the 8.3
  * entry.
  *
- * Writes go straight to the device (no cache of our own), so fsync has nothing
- * left to flush here. One mutex per mount (fs->lock) serialises everything that
+ * Writes go straight to the device (no cache of our own), so fsync has only
+ * the disk's cache to flush. One mutex per mount (fs->lock) serialises everything that
  * reads or changes the FAT, a directory or a file's chain.
  *
  * A file's identity is its 8.3 directory entry. All the vfs_inodes of one entry
@@ -1714,7 +1714,14 @@ static int fat_statfs(vfs_inode_t *vi, vfs_statfs_t *out)
 	return 0;
 }
 
+static int fat_fsync(vfs_inode_t *in)
+{
+	fat_priv_t *n = in->priv;
+	return n ? block_flush(n->fs->bdev) : 0;
+}
+
 static vfs_iops_t fat_iops = {
+	.fsync    = fat_fsync,
 	.lookup   = fat_lookup,
 	.readdir  = fat_readdir,
 	.create   = fat_create,

@@ -414,7 +414,7 @@ PY_VER             = 3.12.3
 PY_XY              = 3.12
 PY_SRC_URL         = https://www.python.org/ftp/python/$(PY_VER)/Python-$(PY_VER).tgz
 
-.PHONY: all clean qemu image initramfs bash-static curl python apk-static test persisttest oomboottest dfboottest kcanaryboottest kdeepboottest irqdeepboottest reclaimboottest slowusbboottest kmutexboottest kspinholdboottest panicstopboottest nmistrayboottest ideboottest serialstallboottest scriptinitboottest rootboottest oldcpuboottest e1000boottest multidevboottest bootscreentest acpieventstest suspendtest hostpowertest hostnvtest hostwifitest safeboottest flakehunt vdso defconfig tinyconfig
+.PHONY: all clean qemu image initramfs bash-static curl python apk-static test persisttest oomboottest dfboottest kcanaryboottest kdeepboottest irqdeepboottest reclaimboottest slowusbboottest kmutexboottest kspinholdboottest panicstopboottest nmistrayboottest ideboottest serialstallboottest scriptinitboottest rootboottest oldcpuboottest e1000boottest multidevboottest blockflushboottest bootscreentest acpieventstest suspendtest hostpowertest hostnvtest hostwifitest safeboottest flakehunt vdso defconfig tinyconfig
 
 # Switch the active .config to a committed preset and drop the stale generated
 # files so the next build regenerates them. defconfig = full build; tinyconfig =
@@ -1464,6 +1464,9 @@ e1000boottest:
 # Several disks and network cards of one kind in one machine, all in use at once
 multidevboottest:
 	@bash tests/multidevboot.sh
+
+blockflushboottest:
+	@bash tests/blockflushboot.sh
 # The screen while booting and shutting down (quiet boot screen, Esc, errors,
 # the first message on the classic console): four short QEMU boots.
 bootscreentest: iso

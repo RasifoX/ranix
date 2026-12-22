@@ -54,14 +54,17 @@ int block_write(block_device_t *dev, uint64_t lba, const void *buf, uint64_t cou
 /* Runs once, at the next flush: in a commit that is after its blocks and before its
  * commit block, where fs->lock is free and another thread may have its turn. */
 void (*host_meanwhile)(void);
-int block_flush_all(void)
+int block_flush(block_device_t *dev)
 {
+	(void)dev;
 	void (*f)(void) = host_meanwhile;
 	host_flush();
 	host_meanwhile = NULL;
 	if (f) f();
 	return 0;
 }
+int block_flush_all(void) { return block_flush(NULL); }
+
 /* EXT4RW_CRASH=n: the n-th commit that reaches its in-place writes ends the
  * program there, as the ranix.fscrash test does a machine: logged, half home. */
 void board_reset(void)

@@ -120,11 +120,6 @@ static int bulk_xfer_ms(usb_dev_t *d, int in, uint64_t phys, uint32_t len, uint3
 	return XFER_ERROR;
 }
 
-static int bulk_xfer(usb_dev_t *d, int in, uint64_t phys, uint32_t len, uint32_t *got)
-{
-	return bulk_xfer_ms(d, in, phys, len, got, XFER_MS);
-}
-
 /* After a stall the endpoint is Halted, after a timeout it still holds our TD: either
  * way move its dequeue pointer past what we queued, and clear the device side. */
 static void ep_recover(usb_dev_t *d, int in, int stalled)

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 #include <kernel/block.h>
+#include <kernel/errno.h>
 #include <kernel/hal.h>
 #include <kernel/pci.h>
 #include <kernel/lib/string.h>
@@ -68,6 +69,9 @@ typedef struct {
 /* ── blk request header ──────────────────────────────────────── */
 #define VIRTIO_BLK_T_IN   0   /* read */
 #define VIRTIO_BLK_T_OUT  1   /* write */
+#define VIRTIO_BLK_T_FLUSH 4  /* completed writes to stable storage (needs F_FLUSH) */
+
+#define VIRTIO_BLK_F_FLUSH (1u << 9)   /* the device may cache writes, and takes T_FLUSH */
 
 typedef struct {
 	uint32_t type;
@@ -78,6 +82,7 @@ typedef struct {
 /* ── driver state ────────────────────────────────────────────── */
 
 #define VBLK_MAX_SECT 128   /* 64 KB a request: within QEMU's seg_max / size_max */
+#define VBLK_WAIT_NS  120000000000ULL   /* a flush may push a host's whole page cache to a slow disk */
 
 /* One disk. Its rings, bounce buffer and lock (block.c's, per device) are its
  * own, so requests to different disks run side by side. */
@@ -93,6 +98,7 @@ typedef struct {
 	uint8_t *data;           /* bounce buffer, VBLK_MAX_SECT sectors */
 
 	uint16_t last_used_idx;
+	int      failed;         /* a request was never answered: no more are sent */
 	block_device_t dev;
 } vblk_priv_t;
 
@@ -126,57 +132,81 @@ static int vblk_used_moved(void *arg)
 	return *(volatile uint16_t *)&p->used->idx != p->last_used_idx;
 }
 
+/* Send the request in req_page, with len bytes of the bounce buffer as its data
+ * (0: none, a flush), and wait for the device's answer. */
+static int vblk_request(vblk_priv_t *p, uint32_t type, uint64_t lba, uint32_t len)
+{
+	if (p->failed) return -EIO;
+	virtio_blk_req_t *hdr  = (virtio_blk_req_t *)p->req_page;
+	uint8_t          *stat = p->req_page + 16;
+	hdr->type   = type;
+	hdr->ioprio = 0;
+	hdr->sector = lba;
+	*stat       = 0xFF;
+
+	uint64_t phys_req = VIRT_TO_PHYS((uint64_t)p->req_page);
+	int n = 0;
+	p->desc[n].addr  = phys_req;               /* header: the device reads it */
+	p->desc[n].len   = 16;
+	p->desc[n].flags = VRING_DESC_F_NEXT;
+	p->desc[n].next  = 1;
+	n++;
+	if (len) {
+		p->desc[n].addr  = VIRT_TO_PHYS((uint64_t)p->data);
+		p->desc[n].len   = len;                /* read by the device on a write */
+		p->desc[n].flags = VRING_DESC_F_NEXT | (type == VIRTIO_BLK_T_IN ? VRING_DESC_F_WRITE : 0);
+		p->desc[n].next  = 2;
+		n++;
+	}
+	p->desc[n].addr  = phys_req + 16;          /* status: the device writes it */
+	p->desc[n].len   = 1;
+	p->desc[n].flags = VRING_DESC_F_WRITE;
+	p->desc[n].next  = 0;
+
+	uint16_t avail_idx = p->avail->idx;
+	p->avail->ring[avail_idx % p->qsz] = 0;
+	__asm__ volatile("" ::: "memory");
+	p->avail->idx = (uint16_t)(avail_idx + 1);
+	__asm__ volatile("" ::: "memory");
+	vio_outw(p->iobase, VIRTIO_QUEUE_NOTIFY, 0);
+
+	/* a short spin, then sleep (block_wait): a CPU spinning here starves
+	 * the host thread that serves the queue (12-21: 5-15 s per request in
+	 * a loaded TCG boot, softlockups the whole time) */
+	if (block_wait(vblk_used_moved, p, VBLK_WAIT_NS) != 0) {
+		/* The device still owns the buffers. Its late answer would pass for the
+		 * next request's, with the wrong data: there is no next request. */
+		p->failed = 1;
+		kprintf(KERN_ERR "virtio_blk: %s: no answer (type %u, lba %llu), disk given up\n",
+		        p->dev.name, type, lba);
+		return -EIO;
+	}
+	p->last_used_idx = p->used->idx;
+	__asm__ volatile("" ::: "memory");
+	if (*stat != 0) {
+		kprintf(KERN_ERR "virtio_blk: %s: %s error lba=%llu status=%u\n", p->dev.name,
+		        type == VIRTIO_BLK_T_FLUSH ? "flush" : type == VIRTIO_BLK_T_OUT ? "write" : "read", lba, *stat);
+		return -EIO;
+	}
+	return 0;
+}
+
 static int vblk_xfer(vblk_priv_t *p, int write, uint64_t lba, uint8_t *buf, uint64_t count)
 {
 	while (count) {
 		uint32_t n = count < VBLK_MAX_SECT ? (uint32_t)count : VBLK_MAX_SECT;
-		virtio_blk_req_t *hdr  = (virtio_blk_req_t *)p->req_page;
-		uint8_t          *stat = p->req_page + 16;
-		hdr->type   = write ? VIRTIO_BLK_T_OUT : VIRTIO_BLK_T_IN;
-		hdr->ioprio = 0;
-		hdr->sector = lba;
-		*stat       = 0xFF;
 		if (write) memcpy(p->data, buf, (size_t)n * 512);
-
-		uint64_t phys_req  = VIRT_TO_PHYS((uint64_t)p->req_page);
-		uint64_t phys_data = VIRT_TO_PHYS((uint64_t)p->data);
-		p->desc[0].addr  = phys_req;               /* header: the device reads it */
-		p->desc[0].len   = 16;
-		p->desc[0].flags = VRING_DESC_F_NEXT;
-		p->desc[0].next  = 1;
-		p->desc[1].addr  = phys_data;              /* data: read by the device on a write */
-		p->desc[1].len   = n * 512;
-		p->desc[1].flags = VRING_DESC_F_NEXT | (write ? 0 : VRING_DESC_F_WRITE);
-		p->desc[1].next  = 2;
-		p->desc[2].addr  = phys_req + 16;          /* status: the device writes it */
-		p->desc[2].len   = 1;
-		p->desc[2].flags = VRING_DESC_F_WRITE;
-		p->desc[2].next  = 0;
-
-		uint16_t avail_idx = p->avail->idx;
-		p->avail->ring[avail_idx % p->qsz] = 0;
-		__asm__ volatile("" ::: "memory");
-		p->avail->idx = (uint16_t)(avail_idx + 1);
-		__asm__ volatile("" ::: "memory");
-		vio_outw(p->iobase, VIRTIO_QUEUE_NOTIFY, 0);
-
-		/* a short spin, then sleep (block_wait): a CPU spinning here starves
-		 * the host thread that serves the queue (12-21: 5-15 s per request in
-		 * a loaded TCG boot, softlockups the whole time) */
-		if (block_wait(vblk_used_moved, p, 30000000000ULL) != 0) {
-			kprintf(KERN_ERR "virtio_blk: %s: timeout lba=%llu\n", p->dev.name, lba);
-			return -1;
-		}
-		p->last_used_idx = p->used->idx;
-		__asm__ volatile("" ::: "memory");
-		if (*stat != 0) {
-			kprintf(KERN_ERR "virtio_blk: %s: %s error lba=%llu status=%u\n", p->dev.name, write ? "write" : "read", lba, *stat);
-			return -1;
-		}
+		int r = vblk_request(p, write ? VIRTIO_BLK_T_OUT : VIRTIO_BLK_T_IN, lba, n * 512);
+		if (r) return r;
 		if (!write) memcpy(buf, p->data, (size_t)n * 512);
 		lba += n; buf += (size_t)n * 512; count -= n;
 	}
 	return 0;
+}
+
+static int vblk_flush(block_device_t *dev)
+{
+	return vblk_request(dev->priv, VIRTIO_BLK_T_FLUSH, 0, 0);
 }
 
 static int vblk_read(block_device_t *dev, uint64_t lba, void *buf, uint64_t count)
@@ -222,8 +252,10 @@ static int vblk_probe(const pci_fn_t *f)
 	vio_outb(iobase, VIRTIO_STATUS, VIRTIO_STATUS_ACK);
 	vio_outb(iobase, VIRTIO_STATUS, VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER);
 
-	/* accept all device features */
-	uint32_t features = vio_inw(iobase, VIRTIO_DEV_FEATURES);
+	/* Only what this driver does may be accepted: it said yes to everything,
+	 * F_FLUSH too, so the host cached writes and waited for a flush that never
+	 * came. A device that does not offer F_FLUSH writes through. */
+	uint32_t features = vio_inw(iobase, VIRTIO_DEV_FEATURES) & VIRTIO_BLK_F_FLUSH;
 	vio_outl(iobase, VIRTIO_DRV_FEATURES, features);
 
 	/* capacity (2 x 32-bit little-endian, device-specific region at +0x14) */
@@ -269,6 +301,8 @@ static int vblk_probe(const pci_fn_t *f)
 	d->size_blocks = capacity;
 	d->read        = vblk_read;
 	d->write       = vblk_write;
+	d->flush       = features & VIRTIO_BLK_F_FLUSH ? vblk_flush : NULL;
+	d->cache       = features & VIRTIO_BLK_F_FLUSH ? BLOCK_CACHE_BACK : BLOCK_CACHE_THROUGH;
 	d->priv        = p;
 	if (block_device_register(d) != 0) return -1;   /* the device is live: its memory stays */
 	ndisks++;

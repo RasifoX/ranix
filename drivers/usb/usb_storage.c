@@ -53,7 +53,7 @@ static void string_serial(usb_dev_t *d, uint8_t index)
 
 static int xhci_bot_bulk(usb_bot_t *b, int in, uint64_t phys, uint32_t len, uint32_t *got)
 {
-	int rc = bulk_xfer(b->hc, in, phys, len, got);
+	int rc = bulk_xfer_ms(b->hc, in, phys, len, got, b->wait_ms ? b->wait_ms : XFER_MS);
 	return rc == XFER_OK ? USB_BOT_XFER_OK : rc == XFER_STALL ? USB_BOT_XFER_STALL : USB_BOT_XFER_ERROR;
 }
 
