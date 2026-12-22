@@ -900,6 +900,10 @@ _g=$(tail -1 /tmp/c-schedfair.out); check "c-schedfair"    "OK"  "$_g"
 [ "$_g" = OK ] || fail_dump c-schedfair /tmp/c-schedfair.out
 rm -f /tmp/c-wakepreempt.out /tmp/c-schedfair.out
 check "c-rtwake"       "OK"  "$(timeout 60 /bin/test_rtwake 2>&1 | last)"
+timeout 60 /bin/test_crowd 0.5 > /tmp/c-crowd.out 2>&1
+_g=$(tail -1 /tmp/c-crowd.out); check "c-crowd"        "OK"  "$_g"
+[ "$_g" = OK ] || fail_dump c-crowd /tmp/c-crowd.out
+rm -f /tmp/c-crowd.out
 check "c-bigmmap"    "OK"  "$(timeout 20 /bin/test_bigmmap 2>/dev/null)"
 check "c-mremap"     "OK"  "$(timeout 10 /bin/test_mremap 2>/dev/null | last)"
 check "c-mmapchurn"  "OK"  "$(timeout 20 /bin/test_mmapchurn 2>/dev/null | last)"

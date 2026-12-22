@@ -1303,6 +1303,8 @@ static inline process_t *sched_pick_next(cpu_context_t *cpu)
  * When switching away from a dead process: defer kstack freeing until
  * after the stack switch (mov sp,x0), then mark it PROC_ZOMBIE so
  * proc_reap knows schedule() has completed and process_t is safe to free.
+ * That may be as soon as sched_lock is let go, before this CPU has switched stacks:
+ * prev is marked as off the CPU here, and sched_requeue_prev gets nothing to do.
  * Wake the parent again — it may have found PROC_DEAD too early.
  */
 static inline void sched_retire_dead(process_t *prev, cpu_context_t *cpu)
@@ -1310,6 +1312,8 @@ static inline void sched_retire_dead(process_t *prev, cpu_context_t *cpu)
 	if (prev->state == PROC_DEAD && prev->pid != 0 && prev->kstack) {
 		cpu->dying_kstack       = prev->kstack;
 		cpu->dying_kstack_order = kstack_order_val;
+		cpu->pending_requeue    = NULL;
+		prev->on_cpu = 0;
 		prev->kstack = NULL;
 		prev->state  = PROC_ZOMBIE;
 		if (prev->pid != prev->tgid && !prev->tracer) dead_threads++;
@@ -1395,7 +1399,7 @@ void schedule(void)
 	cpu_context_t *cpu = arch_get_cpu_ctx();
 	BUG_ON(cpu->magic != 0xCAFEBABE);   /* per-CPU area / GS-base corruption tripwire */
 
-	/* Always pass prev to sched_requeue_prev to clear on_cpu */
+	/* Always pass prev to sched_requeue_prev to clear on_cpu (a dead one: sched_retire_dead) */
 	cpu->pending_requeue = prev;
 
 	/* SIGKILL can land after a task decided to sleep and before it marked itself:
