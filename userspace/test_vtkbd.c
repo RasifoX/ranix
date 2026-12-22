@@ -5,13 +5,15 @@
  * K_RAW scancodes and K_OFF silence, KDGKBENT/KDSKBENT, KDGKBSENT/KDSKBSENT,
  * the accent table and a dead key, KDGKBLED/KDSKBLED, KDGKBMETA, VT_OPENQRY,
  * VT_GETSTATE, VT_GETMODE/VT_SETMODE, VT_RELDISP, VT_ACTIVATE, VT_WAITACTIVE,
- * VT_DISALLOCATE, TIOCLINUX, and a raw mode given back when its owner dies.
+ * VT_DISALLOCATE, TIOCLINUX, KDSIGACCEPT (Alt+Up sends the signal asked for),
+ * and a raw mode given back when its owner dies.
  * Keys go in as scancodes through /dev/input/rawkbd (they come back from the
  * i8042 like a keyboard's), what the tty delivers is read from tty0.
  * Prints OK. */
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -28,6 +30,7 @@
 #define KDSKBENT 0x4B47
 #define KDGKBSENT 0x4B48
 #define KDSKBSENT 0x4B49
+#define KDSIGACCEPT 0x4B4E
 #define KDGKBMETA 0x4B62
 #define KDGKBLED 0x4B64
 #define KDSKBLED 0x4B65
@@ -119,6 +122,24 @@ static int setent(int t, int i, unsigned short v)
 	return ioctl(tty, KDSKBENT, &e);
 }
 
+static volatile sig_atomic_t asked;
+static void on_asked(int sig) { asked = sig; }
+
+/* KeyboardSignal (Alt+Up on the default map): the one process that asked with
+ * KDSIGACCEPT gets its signal, and the console no bytes */
+static void keyboard_signal(void)
+{
+	static const unsigned char alt_up[] = { 0x38, 0xE0, 0x48, 0xE0, 0xC8, 0xB8 };
+	want_r("KDSIGACCEPT 0", ioctl(tty, KDSIGACCEPT, 0), EINVAL);
+	want_r("KDSIGACCEPT SIGKILL", ioctl(tty, KDSIGACCEPT, SIGKILL), EINVAL);
+	want_r("KDSIGACCEPT 65", ioctl(tty, KDSIGACCEPT, 65), EINVAL);
+	signal(SIGWINCH, on_asked);
+	want_r("KDSIGACCEPT SIGWINCH", ioctl(tty, KDSIGACCEPT, SIGWINCH), 0);
+	keys_give("Alt+Up", alt_up, 6, "", 0);
+	if (asked != SIGWINCH) { printf("FAIL: Alt+Up sent signal %d\n", (int)asked); fails++; }
+	signal(SIGWINCH, SIG_DFL);
+}
+
 int main(void)
 {
 	tty = open("/dev/tty0", O_RDONLY | O_NONBLOCK | O_NOCTTY);
@@ -143,7 +164,7 @@ int main(void)
 		{0, 30, 0x0b61}, {1, 30, 0x0b41}, {4, 30, 0x0001}, {8, 30, 0x0861}, {12, 30, 0x0801},
 		{0, 2, 0x0031}, {1, 2, 0x0021}, {0, 42, 0x0700}, {0, 29, 0x0702}, {0, 56, 0x0703},
 		{0, 58, 0x0207}, {0, 28, 0x0201}, {0, 59, 0x0100}, {8, 59, 0x0500}, {0, 88, 0x010b},
-		{0, 71, 0x0307}, {0, 103, 0x0603}, {0, 100, 0x0701}, {0, 0, 0x0200},
+		{0, 71, 0x0307}, {0, 103, 0x0603}, {8, 103, 0x0212}, {0, 100, 0x0701}, {0, 0, 0x0200},
 		{255, 0, 0x027f}, {255, 30, 0x0200}, {0, 200, 0x0200},
 	};
 	for (unsigned i = 0; i < sizeof e / sizeof e[0]; i++) {
@@ -260,6 +281,8 @@ int main(void)
 	keys_give("a with CapsLock", a, 2, "A", 1);
 	want_r("KDSKBLED off", ioctl(tty, KDSKBLED, 0), 0);
 	want_r("KDSKBLED 0x88", ioctl(tty, KDSKBLED, 0x88), EINVAL);
+
+	keyboard_signal();
 
 	/* the built-in Turkish map: the key right of 0 types '-' */
 	int k = open("/sys/kernel/keymap", O_WRONLY);

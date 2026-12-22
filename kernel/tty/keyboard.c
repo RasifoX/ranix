@@ -58,6 +58,7 @@
 #define KDSKBMODE    0x4B45
 #define KDGKBENT     0x4B46
 #define KDSKBENT     0x4B47
+#define KDSIGACCEPT  0x4B4E
 #define KDGKBSENT    0x4B48
 #define KDSKBSENT    0x4B49
 #define KDGKBDIACR   0x4B4A
@@ -247,6 +248,21 @@ static void lock_toggle(uint8_t bit, int repeat)
 	if (!repeat) input_kbd_set_lockflags(input_kbd_lockflags() ^ bit);
 }
 
+/* KDSIGACCEPT: the process that hears of the KeyboardSignal key (Alt+Up), and
+ * by which signal; one for all consoles, the last to ask, as Linux's
+ * vt_spawn_con. systemd starts kbrequest.target on it. */
+static pid_t spawn_pid;
+static int spawn_sig;
+
+static void vt_kbd_spawn(void)
+{
+	pid_t pid = __atomic_load_n(&spawn_pid, __ATOMIC_ACQUIRE);
+	process_t *p = pid ? proc_get(pid) : NULL;
+	if (!p) return;
+	task_signal_group(p, __atomic_load_n(&spawn_sig, __ATOMIC_RELAXED));
+	proc_put(p);
+}
+
 /* Linux k_spec's fn_handler, those that mean something on this console */
 static void spec_key(int val, int repeat)
 {
@@ -264,8 +280,9 @@ static void spec_key(int val, int repeat)
 	case KVAL(K_COMPOSE):   dead_key_next = 1; break;
 	case KVAL(K_DECRCONSOLE): switch_rel(-1); break;
 	case KVAL(K_INCRCONSOLE): switch_rel(1); break;
+	case KVAL(K_SPAWNCONSOLE): vt_kbd_spawn(); break;
 	/* Show_Registers/Memory/State, Break, Scroll (no scrollback here),
-	 * Last_Console, SAK, Spawn_Console: not kept */
+	 * Last_Console, SAK: not kept */
 	default: break;
 	}
 }
@@ -594,6 +611,13 @@ int vt_kbd_ioctl(int vt, uint32_t cmd, uint64_t arg, int perm, int *ret)
 		input_kbd_set_lockflags((uint8_t)(arg & 7));
 		*ret = 0;
 		return 1;
+	case KDSIGACCEPT:
+		if (!perm || !capable_task(task_current(), CAP_KILL)) { *ret = -EPERM; return 1; }
+		if (arg < 1 || arg > NSIG || arg == SIGKILL) { *ret = -EINVAL; return 1; }
+		__atomic_store_n(&spawn_sig, (int)arg, __ATOMIC_RELAXED);
+		__atomic_store_n(&spawn_pid, (pid_t)task_current()->tgid, __ATOMIC_RELEASE);
+		*ret = 0;
+		return 1;
 	case KDGETLED:   /* the lights follow the lock flags (no KDSETLED override) */
 		*ret = put_byte(arg, input_kbd_lockflags());
 		return 1;
@@ -612,5 +636,6 @@ void vt_kbd_task_gone(pid_t pid)
 			back = 1;
 		}
 	spin_unlock_irq(&kbd_lock, f);
+	if (spawn_pid == pid) spawn_pid = 0;
 	if (back) tty_flush_input();   /* scancodes nobody will read, not keys for the shell */
 }

@@ -61,6 +61,7 @@
 #define K_COMPOSE    K(KT_SPEC, 14)
 #define K_DECRCONSOLE K(KT_SPEC, 16)
 #define K_INCRCONSOLE K(KT_SPEC, 17)
+#define K_SPAWNCONSOLE K(KT_SPEC, 18)   /* KeyboardSignal: the signal KDSIGACCEPT asked for */
 #define K_BARENUMLOCK K(KT_SPEC, 19)
 #define K_LASTCONS   K(KT_SPEC, 6)
 
