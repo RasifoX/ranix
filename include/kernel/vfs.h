@@ -253,6 +253,11 @@ typedef struct {
     int               (*fsync)(struct vfs_inode *in);   /* what was written to in, a file or directory, on stable storage */
     void              (*evict)(struct vfs_inode *inode); /* free a deferred-unlink inode at last close */
     int               (*setattr)(struct vfs_inode *in, const struct vfs_iattr *a);  /* NULL: in-core edit only */
+    /* Extended attributes a filesystem keeps itself: one's value, all names (each with
+     * its NUL); size 0 asks for the length. setattr stores them (ATTR_XATTR_SET and
+     * _REMOVE). NULL: they are on the inode's in-core list. */
+    ssize_t           (*getxattr)(struct vfs_inode *in, const char *name, void *val, size_t size);
+    ssize_t           (*listxattr)(struct vfs_inode *in, char *list, size_t size);
     /* chattr flags (Linux fileattr): get fills *fa (flags in FS_*_FL, mask = the bits this
      * inode takes); set stores fa->flags, already checked against mask and permissions */
     int               (*fileattr_get)(struct vfs_inode *in, struct vfs_fileattr *fa);
@@ -1014,6 +1019,8 @@ int     vfs_inode_setxattr(vfs_inode_t *in, const char *name, const void *val, s
 ssize_t vfs_inode_getxattr(vfs_inode_t *in, const char *name, void *val, size_t size);
 ssize_t vfs_inode_listxattr(vfs_inode_t *in, char *list, size_t size);
 int     vfs_inode_removexattr(vfs_inode_t *in, const char *name);
+/* setxattr, and removexattr with flags -1, on any filesystem; stamps ctime */
+int     vfs_xattr_change(vfs_inode_t *in, const char *name, const void *val, size_t len, int flags);
 void    vfs_inode_free_xattrs(vfs_inode_t *in);
 
 /* A filesystem type. fill makes a mount of it: 0, or -errno, which mount(2)

@@ -21,6 +21,7 @@ extern uint64_t host_writes;
 extern volatile uint64_t kernel_ticks;
 int  host_crash_after(void);
 int  ext4rw_ext_stage(uint64_t sectors);   /* extents.c */
+int  ext4rw_xattr_stage(uint64_t sectors); /* xattrs.c */
 int  host_noext(void);                     /* EXT4RW_NOEXT: a filesystem without extents */
 
 static int fails;
@@ -141,6 +142,7 @@ int ext4rw_scenario(uint64_t sectors, int mode)
 	static block_device_t dev;
 	static vfs_mount_t mnt;
 	if (mode == 6) return ext4rw_ext_stage(sectors);   /* extent files: extents.c */
+	if (mode == 7) return ext4rw_xattr_stage(sectors); /* extended attributes: xattrs.c */
 	memcpy(dev.name, "image", 6);
 	dev.size_blocks = sectors;
 	if (ext2_mount(&mnt, &dev)) { host_say("FAIL: mount\n"); return 1; }

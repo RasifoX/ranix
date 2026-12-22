@@ -135,6 +135,7 @@ int vfs_inode_setxattr(vfs_inode_t *in, const char *name, const void *val, size_
 ssize_t vfs_inode_getxattr(vfs_inode_t *in, const char *name, void *val, size_t size)
 {
 	if (!in || !name) return -EINVAL;
+	if (in->iops && in->iops->getxattr) return in->iops->getxattr(in, name, val, size);
 	uint64_t f = spin_lock_irq(&xattr_lock);
 	for (vfs_xattr_t *x = in->xattrs; x; x = x->next) {
 		if (strcmp(x->name, name) != 0) continue;
@@ -149,12 +150,37 @@ ssize_t vfs_inode_getxattr(vfs_inode_t *in, const char *name, void *val, size_t 
 	return -ENODATA;
 }
 
+/* The names a filesystem lists itself, without trusted.* unless asked for */
+static ssize_t fs_listxattr(vfs_inode_t *in, char *list, size_t size, int trusted)
+{
+	char *all = NULL;
+	ssize_t n;
+	do {   /* again when a name was added between the two calls */
+		kfree(all);
+		all = NULL;
+		if ((n = in->iops->listxattr(in, NULL, 0)) <= 0) return n;
+		if (!(all = kmalloc((size_t)n))) return -ENOMEM;
+		n = in->iops->listxattr(in, all, (size_t)n);
+	} while (n == -ERANGE);
+	size_t out = 0, l;
+	for (ssize_t i = 0; i < n; i += (ssize_t)l) {
+		l = strlen(all + i) + 1;
+		if (!trusted && !strncmp(all + i, "trusted.", 8)) continue;
+		if (size && out + l > size) { n = -ERANGE; break; }
+		if (size) memcpy(list + out, all + i, l);
+		out += l;
+	}
+	kfree(all);
+	return n < 0 ? n : (ssize_t)out;
+}
+
 /* trusted.* names are listed only to CAP_SYS_ADMIN, as Linux simple_xattr_list */
 ssize_t vfs_inode_listxattr(vfs_inode_t *in, char *list, size_t size)
 {
 	if (!in) return -EINVAL;
 	process_t *p = task_current();
 	int trusted = !p || capable_task(p, CAP_SYS_ADMIN);
+	if (in->iops && in->iops->listxattr) return fs_listxattr(in, list, size, trusted);
 #define XATTR_HIDDEN(x) (!trusted && !strncmp((x)->name, "trusted.", 8))
 	uint64_t f = spin_lock_irq(&xattr_lock);
 	size_t total = 0;
@@ -6706,16 +6732,17 @@ int vfs_readdir(const char *path, uint32_t idx, vfs_dirent_t *out)
 
 int vfs_iattr_apply(vfs_inode_t *in, const vfs_iattr_t *a)
 {
+	/* the attribute first: only it can be refused, and then nothing has changed */
+	int r = 0;
+	if (a->valid & ATTR_XATTR_SET) r = vfs_inode_setxattr(in, a->xname, a->xval, a->xlen, a->xflags);
+	else if (a->valid & ATTR_XATTR_REMOVE) r = vfs_inode_removexattr(in, a->xname);
+	if (r) return r;
 	if (a->valid & ATTR_MODE)  in->mode = (in->mode & 0xF000) | (a->mode & 07777);
 	if (a->valid & ATTR_UID)   in->uid = a->uid;
 	if (a->valid & ATTR_GID)   in->gid = a->gid;
 	if (a->valid & ATTR_ATIME) { in->atime = a->atime; in->atime_nsec = a->atime_nsec; }
 	if (a->valid & ATTR_MTIME) { in->mtime = a->mtime; in->mtime_nsec = a->mtime_nsec; }
 	if (a->valid & ATTR_CTIME) { in->ctime = a->ctime; in->ctime_nsec = a->ctime_nsec; }
-	if (a->valid & ATTR_XATTR_SET)
-		return vfs_inode_setxattr(in, a->xname, a->xval, a->xlen, a->xflags);
-	if (a->valid & ATTR_XATTR_REMOVE)
-		return vfs_inode_removexattr(in, a->xname);
 	return 0;
 }
 
@@ -6745,6 +6772,14 @@ static void iattr_stamp_ctime(vfs_iattr_t *a)
 	a->valid |= ATTR_CTIME;
 	a->ctime = s;
 	a->ctime_nsec = (uint32_t)n;
+}
+
+int vfs_xattr_change(vfs_inode_t *in, const char *name, const void *val, size_t len, int flags)
+{
+	vfs_iattr_t a = { .valid = flags < 0 ? ATTR_XATTR_REMOVE : ATTR_XATTR_SET,
+	                  .xname = name, .xval = val, .xlen = len, .xflags = flags };
+	iattr_stamp_ctime(&a);
+	return vfs_inode_setattr(in, &a);
 }
 
 static int current_owns(vfs_inode_t *in)

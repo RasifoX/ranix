@@ -311,8 +311,7 @@ static long fsetxattr_file(vfs_file_t *f, const char *n, const void *v, size_t s
 		if (!kv) return -ENOMEM;
 		if (copy_from_user(kv, v, s) != 0) { kfree(kv); return -EFAULT; }
 	}
-	vfs_iattr_t a = { .valid = ATTR_XATTR_SET, .xname = kname, .xval = kv, .xlen = s, .xflags = flags };
-	int r = vfs_inode_setattr(f->inode, &a);
+	int r = vfs_xattr_change(f->inode, kname, kv, s, flags);
 	if (kv) kfree(kv);
 	return r;
 }
@@ -335,10 +334,7 @@ static long sys_fremovexattr(int fd, const char *n)
 	if (!r && !xattr_ns(kname)) r = -EOPNOTSUPP;
 	if (!r && (f->mnt_flags & MS_RDONLY)) r = -EROFS;
 	if (!r) r = xattr_permission(f->inode, kname, 1);
-	if (!r) {
-		vfs_iattr_t a = { .valid = ATTR_XATTR_REMOVE, .xname = kname };
-		r = vfs_inode_setattr(f->inode, &a);
-	}
+	if (!r) r = vfs_xattr_change(f->inode, kname, NULL, 0, -1);
 	fput(f);
 	return r;
 }

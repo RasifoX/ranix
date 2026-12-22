@@ -286,7 +286,7 @@ SRCS_NET = $(wildcard kernel/net/*.c)
 # kernel still links). Anything not listed here is always built.
 FS_GATED_OFF =
 ifneq ($(CONFIG_FS_EXT2),y)
-    FS_GATED_OFF += kernel/fs/ext2.c kernel/fs/ext4_csum.c
+    FS_GATED_OFF += kernel/fs/ext2.c kernel/fs/ext4_csum.c kernel/fs/ext4_xattr.c
 endif
 ifneq ($(CONFIG_FS_FAT),y)
     FS_GATED_OFF += kernel/fs/fat.c
@@ -1497,6 +1497,7 @@ hostpowertest:
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_lz4.c kernel/lib/lz4.c -o $(BUILD_DIR)/host/lz4 && $(BUILD_DIR)/host/lz4
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_ext4csum.c kernel/fs/ext4_csum.c kernel/lib/crc32c.c -o $(BUILD_DIR)/host/ext4csum && TMPDIR=$(abspath $(BUILD_DIR))/host $(BUILD_DIR)/host/ext4csum
 	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/ext4rw_host/run.sh
+	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/ext4rw_host/attrs.sh
 	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/fatrw_host/run.sh
 	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/exfatrw_host/run.sh
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_namedir.c kernel/lib/namedir.c -o $(BUILD_DIR)/host/namedir && $(BUILD_DIR)/host/namedir

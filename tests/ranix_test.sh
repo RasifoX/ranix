@@ -1052,6 +1052,9 @@ check "ext2-multi-iso"    "ranix-mnt2-w|ranix-gpt-ok" "$(cat /mnt2/w2.txt 2>/dev
 # 32-bit owners on ext2: the high half lives in the inode's osd2 (Linux), so a
 # uid or gid past 65535 survives a remount (CPython test_posix.test_chown)
 check "c-ext2uid"         "OK"                 "$(timeout 30 /bin/test_ext2uid /dev/nvme0n1 /mnt2 2>&1 | last)"
+# extended attributes are on the disk: there after a remount, through every name
+XA=$(timeout 30 /bin/test_extxattr /dev/nvme0n1 /mnt2 2>&1); echo "$XA" | grep FAIL: | sed 's/^/  extxattr: /'
+check "c-extxattr"        "OK"                 "$(echo "$XA" | last)"
 check "c-mounttwice"      "OK"                 "$(timeout 30 /bin/test_mounttwice /dev/nvme0n1 /mnt2 2>&1 | last)"
 check "c-preadrace-ext2" "OK"                 "$(timeout 60 /bin/test_preadrace /mnt2 1 2>&1 | last)"
 # mapped pages go to the disk when they changed, not at every flush

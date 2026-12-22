@@ -155,9 +155,10 @@ int host_model_save(const char *name, const void *data, size_t size)
 
 int main(int argc, char **argv)
 {
-	if (argc != 3) { fprintf(stderr, "usage: %s IMAGE csum|plain|ro|linux|mountonly|ext:STAGE\n", argv[0]); return 2; }
+	if (argc != 3) { fprintf(stderr, "usage: %s IMAGE csum|plain|ro|linux|mountonly|ext:STAGE|attr:STAGE\n", argv[0]); return 2; }
 	if (!strncmp(argv[2], "ext:", 4)) { stage_name = argv[2] + 4; argv[2] = "ext"; }
-	int mode = !strcmp(argv[2], "ext") ? 6 :!strcmp(argv[2], "csum") ? 0 : !strcmp(argv[2], "plain") ? 1 : !strcmp(argv[2], "ro") ? 2 :
+	if (!strncmp(argv[2], "attr:", 5)) { stage_name = argv[2] + 5; argv[2] = "attr"; }
+	int mode = !strcmp(argv[2], "attr") ? 7 : !strcmp(argv[2], "ext") ? 6 :!strcmp(argv[2], "csum") ? 0 : !strcmp(argv[2], "plain") ? 1 : !strcmp(argv[2], "ro") ? 2 :
 	           !strcmp(argv[2], "linux") ? 3 : !strcmp(argv[2], "mountonly") ? 4 : !strcmp(argv[2], "badlog") ? 5 : -1;
 	if (mode < 0) { fprintf(stderr, "ext4rw: mode %s?\n", argv[2]); return 2; }
 	img_fd = open(argv[1], O_RDWR);

@@ -22,6 +22,7 @@
 #include <kernel/fs/devfs.h>
 #include <kernel/fs/ext2.h>
 #include <kernel/fs/ext4_csum.h>
+#include <kernel/fs/ext4_xattr.h>
 #include <kernel/lib/crc32c.h>
 #include <kernel/errno.h>
 #include <kernel/csprng.h>
@@ -242,6 +243,7 @@ typedef struct __attribute__((packed)) {
 #define EXT2_IHASH_SIZE  4096
 #define EXT2_FLUSH_SECS  5
 #define EXT2_LINK_MAX    32000
+#define EXT4_COMPAT_EXT_ATTR 0x8
 
 /* One disk block in the write-back cache. buf is a whole page from the buddy
  * allocator, so at a 4 KB block size a mapping can use it directly: the page
@@ -349,6 +351,7 @@ typedef struct ext2_fs {
 	uint64_t        free_blocks, free_inodes;  /* in core, written out by a flush */
 	uint32_t        reserved_blocks;
 	int             sb_dirty;
+	int             ext_attr; /* COMPAT_EXT_ATTR, set with the first attribute stored */
 	uint64_t        goal;     /* wanted next block, keeps a file contiguous */
 	/* ext4 metadata_csum: every metadata block written carries its checksum,
 	 * computed as Linux does (kernel/fs/ext4_csum.c); csum_seed is the
@@ -845,6 +848,7 @@ static void sb_store(ext2_fs_t *fs)
 		sb->s_free_blocks_count_hi = (uint32_t)(fs->free_blocks >> 32);
 	sb->s_free_inodes_count = (uint32_t)fs->free_inodes;
 	sb->s_last_orphan = fs->last_orphan;
+	if (fs->ext_attr) sb->s_feature_compat |= EXT4_COMPAT_EXT_ATTR;
 	if (fs->csum) ext4_sb_csum_set((uint8_t *)sb);
 	bput_dirty(fs, e);
 }
@@ -3460,6 +3464,231 @@ static void xattr_release(ext2_fs_t *fs, ext2_inode_t *in)
 	bput(fs, e);
 }
 
+/* ── extended attributes ──────────────────────────────────────────
+ * kernel/fs/ext4_xattr.c knows their format. Here are the two places they are
+ * kept in: the inode's slot in the inode table, past its fixed part, and the block
+ * i_file_acl names. An attribute goes into the inode while it fits and into the
+ * block otherwise, as Linux puts it. Caller holds fs->lock throughout. */
+#define EA_EXTRA 32   /* i_extra_isize of an inode that never had one: up to i_projid */
+
+typedef struct {
+	bc_ent_t      *ie, *be;       /* the slot's block; the attribute block, NULL: none */
+	uint8_t       *slot;
+	ext4_ea_area_t in, blk;
+	int            in_n, blk_n;   /* 1: attributes there, 0: none yet, -1: no such place */
+	uint64_t       at;            /* the attribute block's number, 0: none */
+} ea_ctx_t;
+
+static void ea_close(ext2_fs_t *fs, ea_ctx_t *x)
+{
+	if (x->be) bput(fs, x->be);
+	if (x->ie) bput(fs, x->ie);
+}
+
+/* Open p's two places. One that is damaged fails the call, so that nothing is
+ * read from it or written over it. ea_close either way. */
+static int ea_open(ext2_fs_t *fs, ext2_inode_priv_t *p, ea_ctx_t *x)
+{
+	uint32_t off, extra = p->raw.i_extra_isize;
+	memset(x, 0, sizeof(*x));
+	x->blk_n = -1;
+	if (!(x->ie = inode_block(fs, p->ino, &off))) return -EIO;
+	x->slot = x->ie->buf + off;
+	x->in_n = ext4_ea_in_inode(x->slot, fs->inode_size, extra ? extra : EA_EXTRA, &x->in);
+	if (!extra && x->in_n > 0) x->in_n = 0;   /* room nobody used: its bytes mean nothing */
+	int bad = x->in_n > 0 && !ext4_ea_sane(&x->in);
+	x->at = ino_file_acl(fs, &p->raw);
+	if (x->at && !bad) {
+		bad = !ext2_blocks_ok(fs, x->at, 1);
+		if (!bad && !(x->be = bget(fs, x->at))) return -EIO;
+		if (!bad) x->blk_n = ext4_ea_in_block(x->be->buf, fs->block_size, &x->blk);
+		if (!bad) bad = x->blk_n < 0 || (x->blk_n > 0 && !ext4_ea_sane(&x->blk));
+	}
+	if (!bad) return 0;
+	kprintf(KERN_ERR "ext2: the attributes of inode %u are damaged, run e2fsck\n", p->ino);
+	return -EUCLEAN;
+}
+
+static int ea_find(const ea_ctx_t *x, int index, const char *rest, ext4_ea_t *ea)
+{
+	size_t nlen = strlen(rest);
+	for (uint32_t pos = 0; x->in_n > 0 && ext4_ea_next(&x->in, &pos, ea); )
+		if (ext4_ea_is(ea, index, (const uint8_t *)rest, nlen)) return 1;
+	for (uint32_t pos = 0; x->blk_n > 0 && ext4_ea_next(&x->blk, &pos, ea); )
+		if (ext4_ea_is(ea, index, (const uint8_t *)rest, nlen)) return 1;
+	return 0;
+}
+
+static int ea_is_acl(int index) { return index == EXT4_EA_ACL_ACCESS || index == EXT4_EA_ACL_DEFAULT; }
+
+/* size 0 asks for the length only */
+static ssize_t ea_get(ext2_fs_t *fs, ext2_inode_priv_t *p, const char *name, void *val, size_t size)
+{
+	const char *rest;
+	int index = ext4_ea_split(name, &rest);
+	ea_ctx_t x;
+	ext4_ea_t ea;
+	if (index < 0) return -ENODATA;
+	ssize_t r = ea_open(fs, p, &x);
+	if (!r && !ea_find(&x, index, rest, &ea)) r = -ENODATA;
+	if (!r && ea_is_acl(index)) {
+		r = ext4_acl_from_disk(ea.val, ea.len, NULL, 0);
+		if (r < 0) r = -EUCLEAN;
+		else if (size && (size_t)r > size) r = -ERANGE;
+		else if (size) ext4_acl_from_disk(ea.val, ea.len, val, size);
+	} else if (!r) {
+		r = (ssize_t)ea.len;
+		if (size && ea.len > size) r = -ERANGE;
+		else if (size) memcpy(val, ea.val, ea.len);
+	}
+	ea_close(fs, &x);
+	return r;
+}
+
+/* Every name with a prefix we know, each closed by its NUL */
+static ssize_t ea_list(ext2_fs_t *fs, ext2_inode_priv_t *p, char *list, size_t size)
+{
+	ea_ctx_t x;
+	ssize_t r = ea_open(fs, p, &x);
+	size_t n = 0;
+	for (int i = 0; !r && i < 2; i++) {
+		ext4_ea_t ea;
+		for (uint32_t pos = 0; (i ? x.blk_n : x.in_n) > 0 && ext4_ea_next(i ? &x.blk : &x.in, &pos, &ea); ) {
+			const char *prefix = ext4_ea_prefix(ea.index);
+			if (!prefix) continue;
+			size_t pl = strlen(prefix), l = pl + ea.nlen + 1;
+			if (size && n + l > size) { r = -ERANGE; break; }
+			if (size) {
+				memcpy(list + n, prefix, pl);
+				memcpy(list + n + pl, ea.name, ea.nlen);
+				list[n + l - 1] = '\0';
+			}
+			n += l;
+		}
+	}
+	ea_close(fs, &x);
+	return r ? r : (ssize_t)n;
+}
+
+/* A place's attributes but the named one, read from a copy: ext4_ea_store is to
+ * write them over the place itself. */
+static int ea_gather(const ext4_ea_area_t *a, uint8_t *copy, ext4_ea_t *out, int index, const char *rest)
+{
+	ext4_ea_area_t c = *a;
+	int n = 0;
+	memcpy(copy, a->base, a->end);
+	c.base = copy;
+	for (uint32_t pos = 0; ext4_ea_next(&c, &pos, &out[n]); )
+		if (!ext4_ea_is(&out[n], index, (const uint8_t *)rest, strlen(rest))) n++;
+	return n;
+}
+
+/* The attribute block now holds these. One that other inodes use too stays as it
+ * is, with a user less, and p gets its own. Fails with nothing changed. */
+static int ea_block_store(ext2_fs_t *fs, ext2_inode_priv_t *p, ea_ctx_t *x, ext4_ea_t *ea, int n)
+{
+	ext2_inode_t *in = &p->raw;
+	if (!n) { xattr_release(fs, in); return 0; }
+	int own = x->be && ext4_ea_refs(x->be->buf) <= 1;
+	uint64_t at = x->at;
+	bc_ent_t *e = x->be;
+	if (!own) {
+		fs->goal = 0;
+		if (!(at = alloc_block(fs, (p->ino - 1) / fs->inodes_per_group, 1))) return -ENOSPC;
+		if (!(e = bnew(fs, at))) { free_block(fs, at); return -ENOMEM; }
+		ext4_ea_block_init(e->buf, fs->block_size);
+		xattr_release(fs, in);
+		in->i_file_acl_lo = (uint32_t)at;
+		in->i_osd2[2] = in->i_osd2[3] = 0;
+		in->i_blocks_lo += fs->sectors_per_block;
+	}
+	ext4_ea_area_t a;
+	ext4_ea_in_block(e->buf, fs->block_size, &a);
+	ext4_ea_store(&a, ea, n);
+	if (fs->csum) ext4_xattr_block_csum_set(fs->csum_seed, at, e->buf, fs->block_size);
+	bdirty(fs, e);
+	if (!own) bput(fs, e);
+	return 0;
+}
+
+static void ea_inode_store(ext2_fs_t *fs, ext2_inode_priv_t *p, ea_ctx_t *x, ext4_ea_t *ea, int n)
+{
+	ext2_inode_t *in = &p->raw;
+	if (!in->i_extra_isize) {
+		memset((uint8_t *)in + 128, 0, sizeof(*in) - 128);
+		in->i_extra_isize = EA_EXTRA;
+	}
+	ext4_ea_store(&x->in, ea, n);
+	/* raw is the slot's first 160 bytes and goes over them at every write: when the
+	 * attributes start before that (an i_extra_isize of 28), raw has some of them */
+	uint32_t from = 128u + in->i_extra_isize;
+	if (from < sizeof(*in)) memcpy((uint8_t *)in + from, x->slot + from, sizeof(*in) - from);
+	bdirty(fs, x->ie);
+}
+
+/* Give the named attribute this value (NULL: take it away; len 0 is a value too).
+ * Fails with nothing changed. The caller writes the inode. */
+static int ea_put(ext2_fs_t *fs, ext2_inode_priv_t *p, ea_ctx_t *x, int index, const char *rest,
+                  const void *val, size_t len)
+{
+	ext4_ea_t e;
+	int had = ea_find(x, index, rest, &e), had_in = had && e.in_inode, cap = 2, r = 0;
+	for (uint32_t pos = 0; x->in_n > 0 && ext4_ea_next(&x->in, &pos, &e); ) cap++;
+	for (uint32_t pos = 0; x->blk_n > 0 && ext4_ea_next(&x->blk, &pos, &e); ) cap++;
+	uint32_t in_sz = x->in_n > 0 ? x->in.end : 0, blk_sz = x->blk_n > 0 ? x->blk.end : 0;
+	ext4_ea_t *li = kmalloc((size_t)cap * sizeof(*li) + in_sz + blk_sz);
+	if (!li) return -ENOMEM;
+	uint8_t *copy = (uint8_t *)(li + cap);
+	int ni = in_sz ? ea_gather(&x->in, copy, li, index, rest) : 0;
+	ext4_ea_t *lb = li + ni + 1;
+	int nb = blk_sz ? ea_gather(&x->blk, copy + in_sz, lb, index, rest) : 0;
+	int to_in = 0, to_blk = 0;
+	if (val) {
+		const ext4_ea_area_t whole = { .first = EXT4_EA_BLOCK_HEAD, .end = fs->block_size, .block = 1 };
+		e = (ext4_ea_t){ .index = (uint8_t)index, .nlen = (uint8_t)strlen(rest),
+		                 .name = (const uint8_t *)rest, .val = val, .len = (uint32_t)len };
+		li[ni] = lb[nb] = e;
+		to_in = x->in_n >= 0 && ext4_ea_fits(&x->in, li, ni + 1);
+		to_blk = !to_in;
+		if (to_blk && !ext4_ea_fits(&whole, lb, nb + 1)) r = -ENOSPC;
+	}
+	if (!r && (to_blk || (had && !had_in))) r = ea_block_store(fs, p, x, lb, nb + to_blk);
+	if (!r && (to_in || had_in)) ea_inode_store(fs, p, x, li, ni + to_in);
+	kfree(li);
+	return r;
+}
+
+/* The attribute part of a setattr */
+static int ino_setxattr(ext2_fs_t *fs, ext2_inode_priv_t *p, const vfs_iattr_t *a)
+{
+	const char *rest;
+	int remove = !(a->valid & ATTR_XATTR_SET), index = ext4_ea_split(a->xname, &rest);
+	const void *val = remove ? NULL : a->xval ? a->xval : "";
+	size_t len = remove ? 0 : a->xlen;
+	void *acl = NULL;
+	ea_ctx_t x;
+	ext4_ea_t ea;
+	if (index < 0 || strlen(rest) > EXT4_EA_NAME_MAX) return -EOPNOTSUPP;
+	if (!remove && ea_is_acl(index)) {
+		if (!(acl = kmalloc(len ? len : 1))) return -ENOMEM;
+		int n = ext4_acl_to_disk(val, len, acl, len);
+		if (n < 0) { kfree(acl); return -EINVAL; }
+		val = acl;
+		len = (size_t)n;
+	}
+	int r = ea_open(fs, p, &x);
+	if (!r) {
+		int had = ea_find(&x, index, rest, &ea);
+		if (had && !remove && (a->xflags & XATTR_CREATE)) r = -EEXIST;
+		else if (!had && (remove || (a->xflags & XATTR_REPLACE))) r = -ENODATA;
+		else r = ea_put(fs, p, &x, index, rest, val, len);
+	}
+	ea_close(fs, &x);
+	if (acl) kfree(acl);
+	if (!r && !remove && !fs->ext_attr) { fs->ext_attr = 1; fs->sb_dirty = 1; }
+	return r;
+}
+
 /* The block a write of file block lbn goes to, allocated if the file has none
  * there (an unwritten extent's block is made written). *created: the block's
  * contents are not on the disk yet, the caller zeroes it, and the inode is to be
@@ -5222,24 +5451,35 @@ out:
 	return r;
 }
 
-static int ext2_setattr(vfs_inode_t *vi, const vfs_iattr_t *a)
+/* A metadata change of p, in vi and on the disk. The attribute first: it is the
+ * only part that can be refused. Caller holds fs->lock. */
+static int ino_setattr(ext2_fs_t *fs, ext2_inode_priv_t *p, vfs_inode_t *vi, const vfs_iattr_t *a)
 {
-	int r = vfs_iattr_apply(vi, a);
-	if (r || !(a->valid & (ATTR_MODE | ATTR_UID | ATTR_GID | ATTR_ATIME | ATTR_MTIME | ATTR_CTIME)))
-		return r;
-	ext2_inode_priv_t *priv = vi->priv;
-	ext2_fs_t *fs = priv->fs;
-	ext2_inode_t *in = &priv->raw;
+	ext2_inode_t *in = &p->raw;
+	vfs_iattr_t rest = *a;
+	rest.valid &= ~(uint32_t)(ATTR_XATTR_SET | ATTR_XATTR_REMOVE);
+	if (rest.valid != a->valid) {
+		int r = ino_setxattr(fs, p, a);
+		if (r) return r;
+	}
+	vfs_iattr_apply(vi, &rest);
 	int ns = has_nsec(fs, in);
-	mutex_lock(&fs->lock);
-	if (priv->dead) { mutex_unlock(&fs->lock); return -ENOENT; }   /* its slot may be another file's */
 	if (a->valid & ATTR_MODE) in->i_mode = (uint16_t)((in->i_mode & 0xF000) | (vi->mode & 0xFFF));
 	if (a->valid & ATTR_UID)  ino_set_uid(in, vi->uid);
 	if (a->valid & ATTR_GID)  ino_set_gid(in, vi->gid);
 	if (a->valid & ATTR_ATIME) { in->i_atime = (uint32_t)vi->atime; if (ns) in->i_atime_extra = vi->atime_nsec << 2; }
 	if (a->valid & ATTR_MTIME) { in->i_mtime = (uint32_t)vi->mtime; if (ns) in->i_mtime_extra = vi->mtime_nsec << 2; }
 	if (a->valid & ATTR_CTIME) { in->i_ctime = (uint32_t)vi->ctime; if (ns) in->i_ctime_extra = vi->ctime_nsec << 2; }
-	r = ino_write(fs, priv) ? -5 : 0;
+	return ino_write(fs, p) ? -EIO : 0;
+}
+
+static int ext2_setattr(vfs_inode_t *vi, const vfs_iattr_t *a)
+{
+	ext2_inode_priv_t *priv = vi->priv;
+	ext2_fs_t *fs = priv->fs;
+	mutex_lock(&fs->lock);
+	/* dead: its slot may be another file's */
+	int r = priv->dead ? -ENOENT : ino_setattr(fs, priv, vi, a);
 	mutex_unlock(&fs->lock);
 	return r;
 }
@@ -5674,37 +5914,60 @@ static int ext2_fifo_stat(vfs_inode_t *vi, vfs_stat_t *out)
 static ext2_fs_t *ext2_all;
 static spinlock_t ext2_all_spin;
 
-/* chmod, chown and utimes of a FIFO, device node or socket on ext2. Their priv
- * is the pipe's or the driver's, so the change reached only this in-core copy
- * and was gone at the next lookup: Fjord's control socket, chmod'ed 0666 on an
- * ext2 test root, read back 0755 (Linux writes it to the inode). The disk inode
- * is found by number on the filesystem the copy was made from (i_sb), if that
- * is still mounted. */
+/* A FIFO's, device node's or socket's priv is the pipe's or the driver's: its disk
+ * inode is found by number on the filesystem the copy was made from (i_sb), if
+ * that is still mounted. */
+static ext2_fs_t *node_fs(const vfs_inode_t *vi)
+{
+	ext2_fs_t *fs = NULL;
+	uint64_t f = spin_lock_irq(&ext2_all_spin);
+	for (ext2_fs_t *x = ext2_all; x; x = x->next) if (x == vi->i_sb) fs = x;
+	spin_unlock_irq(&ext2_all_spin, f);
+	return fs;
+}
+
+static ext2_inode_priv_t *node_priv(ext2_fs_t *fs, const vfs_inode_t *vi)
+{
+	ext2_inode_priv_t *p = iget(fs, (uint32_t)vi->ino);
+	return p && !p->dead && p->raw.i_links_count ? p : NULL;
+}
+
+/* chmod, chown, utimes and attributes of one: the change reached only this in-core
+ * copy and was gone at the next lookup (Fjord's control socket, chmod'ed 0666 on
+ * an ext2 test root, read back 0755; Linux writes it to the inode). */
 static int ext2_node_setattr(vfs_inode_t *vi, const vfs_iattr_t *a)
 {
-	int r = vfs_iattr_apply(vi, a);
-	if (r || !(a->valid & (ATTR_MODE | ATTR_UID | ATTR_GID | ATTR_ATIME | ATTR_MTIME | ATTR_CTIME)))
-		return r;
-	ext2_fs_t *fs = vi->i_sb;
-	int live = 0;
-	uint64_t f = spin_lock_irq(&ext2_all_spin);
-	for (ext2_fs_t *x = ext2_all; x; x = x->next) if (x == fs) live = 1;
-	spin_unlock_irq(&ext2_all_spin, f);
-	if (!fs || !live || fs->rdonly) return fs && live ? -EROFS : 0;
+	ext2_fs_t *fs = node_fs(vi);
+	if (!fs) return vfs_iattr_apply(vi, a);
+	if (fs->rdonly) return -EROFS;
 	mutex_lock(&fs->lock);
-	ext2_inode_priv_t *p = iget(fs, (uint32_t)vi->ino);
-	if (!p || p->dead || !p->raw.i_links_count) { mutex_unlock(&fs->lock); return -ENOENT; }
-	ext2_inode_t *in = &p->raw;
-	int ns = has_nsec(fs, in);
-	if (a->valid & ATTR_MODE) in->i_mode = (uint16_t)((in->i_mode & 0xF000) | (vi->mode & 0xFFF));
-	if (a->valid & ATTR_UID)  ino_set_uid(in, vi->uid);
-	if (a->valid & ATTR_GID)  ino_set_gid(in, vi->gid);
-	if (a->valid & ATTR_ATIME) { in->i_atime = (uint32_t)vi->atime; if (ns) in->i_atime_extra = vi->atime_nsec << 2; }
-	if (a->valid & ATTR_MTIME) { in->i_mtime = (uint32_t)vi->mtime; if (ns) in->i_mtime_extra = vi->mtime_nsec << 2; }
-	if (a->valid & ATTR_CTIME) { in->i_ctime = (uint32_t)vi->ctime; if (ns) in->i_ctime_extra = vi->ctime_nsec << 2; }
-	r = ino_write(fs, p) ? -5 : 0;
+	ext2_inode_priv_t *p = node_priv(fs, vi);
+	int r = p ? ino_setattr(fs, p, vi, a) : -ENOENT;
 	mutex_unlock(&fs->lock);
 	return r;
+}
+
+/* Attributes are read from the disk for every kind of file; list: the names */
+static ssize_t vi_ea(vfs_inode_t *vi, const char *name, void *buf, size_t size, int list)
+{
+	int ours = vi->iops == &ext2_iops;
+	ext2_fs_t *fs = ours ? ((ext2_inode_priv_t *)vi->priv)->fs : node_fs(vi);
+	if (!fs) return -ENODATA;
+	mutex_lock(&fs->lock);
+	ext2_inode_priv_t *p = ours ? vi->priv : node_priv(fs, vi);
+	ssize_t r = !p || p->dead ? -ENOENT : list ? ea_list(fs, p, buf, size) : ea_get(fs, p, name, buf, size);
+	mutex_unlock(&fs->lock);
+	return r;
+}
+
+static ssize_t ext2_getxattr(vfs_inode_t *vi, const char *name, void *val, size_t size)
+{
+	return vi_ea(vi, name, val, size, 0);
+}
+
+static ssize_t ext2_listxattr(vfs_inode_t *vi, char *list, size_t size)
+{
+	return vi_ea(vi, NULL, list, size, 1);
 }
 
 /* A FIFO's priv is its pipe: its buffer pages go with it (fifo_free_inode, as
@@ -5719,6 +5982,8 @@ static void ext2_fifo_release(vfs_inode_t *vi)
 static vfs_iops_t ext2_fifo_iops = {
 	.stat = ext2_fifo_stat,
 	.setattr = ext2_node_setattr,
+	.getxattr = ext2_getxattr,
+	.listxattr = ext2_listxattr,
 	.release = ext2_fifo_release,
 };
 
@@ -5732,6 +5997,8 @@ static int ext2_dev_stat(vfs_inode_t *vi, vfs_stat_t *out)
 static vfs_iops_t ext2_dev_iops = {
 	.stat = ext2_dev_stat,
 	.setattr = ext2_node_setattr,
+	.getxattr = ext2_getxattr,
+	.listxattr = ext2_listxattr,
 };
 
 static int ext2_readlink(vfs_inode_t *vi, char *buf, size_t bufsize)
@@ -5801,6 +6068,8 @@ static vfs_iops_t ext2_iops = {
 	.symlink  = ext2_symlink,
 	.truncate = ext2_truncate,
 	.setattr  = ext2_setattr,
+	.getxattr = ext2_getxattr,
+	.listxattr = ext2_listxattr,
 	.fileattr_get = ext2_fileattr_get,
 	.may_delete   = ext2_may_delete,
 	.fileattr_set = ext2_fileattr_set,

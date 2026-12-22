@@ -382,8 +382,7 @@ static long xattr_set(int dfd, const char *upath, int at, const char *uname, con
 		if (!kv) { r = -ENOMEM; goto out; }
 		if (copy_from_user(kv, uval, size) != 0) { r = -EFAULT; goto out; }
 	}
-	vfs_iattr_t a = { .valid = ATTR_XATTR_SET, .xname = kname, .xval = kv, .xlen = size, .xflags = flags };
-	r = vfs_inode_setattr(in, &a);
+	r = vfs_xattr_change(in, kname, kv, size, flags);
 out:
 	if (kv) kfree(kv);
 	xattr_put(in, own);
@@ -453,10 +452,7 @@ static long xattr_remove(int dfd, const char *p, int at, const char *n)
 	vfs_inode_t *in = xattr_resolve(dfd, p, at, kpath, &ro, &own);
 	if (!in) return own ? own : -ENOENT;
 	long r = ro ? -EROFS : xattr_permission(in, kname, 1);
-	if (!r) {
-		vfs_iattr_t a = { .valid = ATTR_XATTR_REMOVE, .xname = kname };
-		r = vfs_inode_setattr(in, &a);
-	}
+	if (!r) r = vfs_xattr_change(in, kname, NULL, 0, -1);
 	xattr_put(in, own);
 	return r;
 }
