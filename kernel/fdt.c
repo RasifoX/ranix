@@ -6,6 +6,7 @@
  * chapters 2 and 5), read in place: before paging and before any allocator. A
  * node is the offset of its record in the structure block, -1 for none. */
 #include <kernel/fdt.h>
+#include <kernel/csprng.h>
 #include <kernel/kprintf.h>
 #include <kernel/lib/string.h>
 #include <kernel/init.h>
@@ -348,4 +349,13 @@ void fdt_remap(void)
 uint32_t fdt_get_size(void)
 {
     return _dtb ? HDR(totalsize) : 0;
+}
+
+void fdt_take_rng_seed(void)
+{
+    uint32_t len;
+    void *seed = (void *)(uintptr_t)fdt_prop(top_node("chosen", -1), "rng-seed", &len);
+    if (!seed) return;
+    csprng_add_entropy(seed, len);
+    memset(seed, 0, len);
 }

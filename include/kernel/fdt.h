@@ -53,6 +53,7 @@ void       *fdt_get_base(void);
 uint32_t    fdt_get_size(void);
 uint64_t    fdt_get_phys(void);
 void        fdt_remap(void);
+void        fdt_take_rng_seed(void);                /* /chosen's rng-seed: into the generator, and out of the tree */
 
 /* The tree by nodes: a node is an int, -1 for none. */
 int         fdt_next(int node);                  /* in the tree's order; after -1: the root */

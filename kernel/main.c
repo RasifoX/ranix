@@ -660,6 +660,7 @@ void kernel_main(void)
 	panic_test_if_asked();
 
 	csprng_init();
+	fdt_take_rng_seed();
 	mount_early_filesystems();
 	initrd_init();
 	WD_BOOT_PROGRESS();

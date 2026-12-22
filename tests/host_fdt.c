@@ -14,6 +14,9 @@
 #include <kernel/fdt.h>
 
 uint64_t boot_initrd_start, boot_initrd_size;
+static uint8_t mixed[64];
+static size_t nmixed;
+void csprng_add_entropy(const void *data, size_t len) { if (len <= sizeof mixed) memcpy(mixed, data, len); nmixed += len; }
 
 static int fails, checks;
 #define T(cond, ...) do { checks++; if (!(cond)) { printf("FAIL %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); fails++; } } while (0)
@@ -56,6 +59,7 @@ static uint32_t build(void)
 	str("model", "test,board");
 	begin("chosen");
 	cells("linux,initrd-start", 1, 0x48000000); cells("linux,initrd-end", 2, 0, 0x48001000);
+	str("bootargs", "quiet"); cells("rng-seed", 4, 1, 2, 3, 0xF0000004); str("stdout-path", "/soc");
 	end();
 	begin("memory@40000000"); cells("reg", 8, 0, 0x40000000, 0, 0x1000000, 1, 0, 0, 0x2000000); end();
 	begin("memory@200000000"); cells("reg", 4, 2, 0, 1, 0); end();
@@ -143,6 +147,19 @@ static void test_info(void)
 	T(c[0] == 2, "%llu nodes named memory", (unsigned long long)c[0]);
 }
 
+static void test_seed(void)
+{
+	static const uint8_t want[16] = { 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0xF0, 0, 0, 4 }, none[16];
+	uint32_t len = 0;
+	nmixed = 0;
+	fdt_take_rng_seed();
+	T(nmixed == 16 && !memcmp(mixed, want, 16), "%zu bytes of seed", nmixed);
+	const void *left = fdt_get_prop("chosen", "rng-seed", &len);
+	T(left && len == 16 && !memcmp(left, none, 16), "the seed is still in the tree");
+	T(!strcmp(fdt_get_prop("chosen", "bootargs", NULL), "quiet") && !strcmp(fdt_get_prop("chosen", "stdout-path", NULL), "/soc"),
+	  "its neighbours changed");
+}
+
 /* everything a walk can do; the count keeps the calls from being dropped */
 static int walk_all(void)
 {
@@ -154,6 +171,7 @@ static int walk_all(void)
 		k += fdt_child(n, -1) >= 0;
 	}
 	fdt_foreach_mem_region(count_node, c);
+	fdt_take_rng_seed();
 	k += fdt_find_compatible(-1, "v,deep") >= 0;
 	return k;
 }
@@ -187,6 +205,7 @@ int main(void)
 	test_nodes();
 	test_reg();
 	test_info();
+	test_seed();
 	test_damaged(total);
 	printf(fails ? "fdt: %d of %d checks FAILED\n" : "fdt: ok (%d failed of %d)\n", fails, checks);
 	return fails != 0;
