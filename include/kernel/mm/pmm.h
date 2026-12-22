@@ -12,16 +12,21 @@
 #define PAGE_SIZE 4096
 #endif
 
+/* One of these for every page of physical memory, so its size is a tax on all of
+ * it: 16 bytes, 4 MB per GB (0.4%; Linux's struct page is 64). It was 24 with the
+ * free blocks' orders and a bitmap in arrays of their own, 6.6 MB per GB. */
 typedef struct page {
 	uint32_t refcount;
-	uint32_t flags;
+	uint32_t flags;           /* PG_* below */
 	union {
-		uint64_t free_next;   /* buddy free-list link (page index; valid only while free) */
+		struct { uint32_t free_next, free_prev; };   /* free-list links, page numbers: the buddy's while the page
+		                                              * is free, else its owner's (a slab page's list) */
 		uint64_t swap;        /* PG_SWAPCACHE: the swap entry of its slot (kernel/mm/swap.c) */
 	};
-	uint64_t free_prev;
 } page_t;
+_Static_assert(sizeof(page_t) == 16, "page_t is paid for every page of memory");
 
+/* flags: bits 0-15 the page's state, 16-23 free, 24-31 its owner's own (the heap: a slab's class) */
 #define PG_MANAGED  (1 << 0)
 #define PG_CACHED   (1 << 1)   /* order-0 page parked in a per-CPU buddy magazine */
 #define PG_ANON       (1 << 2)   /* private anonymous page: may be swapped (kernel/mm/swap.c) */
@@ -29,6 +34,9 @@ typedef struct page {
 #define PG_SWAPREAD   (1 << 4)   /* being read from swap: wait on swap_wait */
 #define PG_SWAPWRITE  (1 << 5)   /* being written to swap: stays in the cache meanwhile */
 #define PG_UNSTAMPED  (1 << 6)   /* free since boot, never touched: no poison stamp to check (kernel/mm/buddy.c) */
+#define PG_FREE       (1 << 7)   /* first page of a block on the buddy's free lists, of the order in PG_ORDER */
+#define PG_ORDER_SHIFT 8
+#define PG_ORDER      (15 << PG_ORDER_SHIFT)
 
 extern page_t *mem_map;
 

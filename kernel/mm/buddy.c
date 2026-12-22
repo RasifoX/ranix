@@ -17,12 +17,11 @@
 /* Free list is a doubly-linked list of page INDICES, with the next/prev links
  * stored in mem_map[] metadata — NOT in the free pages' own content. This makes
  * the allocator immune to a use-after-free *write* corrupting the free list
- * (which would otherwise hand the same page to two owners and cascade). */
-#define BUDDY_NIL (~0ULL)
+ * (which would otherwise hand the same page to two owners and cascade). The
+ * indices are 32 bits wide: 16 TB of memory, and buddy_init takes no more. */
+#define BUDDY_NIL 0xFFFFFFFFu
 
-static uint64_t    free_list[BUDDY_MAX_ORDER]; /* page index of head, BUDDY_NIL = empty */
-static uint8_t     *blk_order;
-static uint8_t     *free_bm;
+static uint32_t    free_list[BUDDY_MAX_ORDER]; /* page index of head, BUDDY_NIL = empty */
 static uint64_t    _base;
 static uint64_t    _npages;
 static uint64_t    _managed;
@@ -32,9 +31,21 @@ static uint64_t  _free_pages;
 
 page_t *mem_map = NULL;
 
-static void bm_set(uint64_t p) { free_bm[p >> 3] |=  (1 << (p & 7)); }
-static void bm_clr(uint64_t p) { free_bm[p >> 3] &= ~(1 << (p & 7)); }
-static int  bm_get(uint64_t p) { return  free_bm[p >> 3] &  (1 << (p & 7)); }
+/* A free block's first page says so, and its order, in its flags. Only a page the
+ * buddy holds is written here (under buddy_lock); a neighbour looked at for a
+ * merge may be someone's, changing its own bits meanwhile, but never PG_FREE. */
+_Static_assert(BUDDY_MAX_ORDER - 1 <= PG_ORDER >> PG_ORDER_SHIFT, "a block's order must fit PG_ORDER");
+static void blk_set_free(uint64_t p, int ord)
+{
+	mem_map[p].flags = (mem_map[p].flags & ~(uint32_t)PG_ORDER) | PG_FREE | ((uint32_t)ord << PG_ORDER_SHIFT);
+}
+static void blk_clr_free(uint64_t p) { mem_map[p].flags &= ~(uint32_t)(PG_FREE | PG_ORDER); }
+static int  blk_is_free(uint64_t p)  { return (__atomic_load_n(&mem_map[p].flags, __ATOMIC_RELAXED) & PG_FREE) != 0; }
+static int  blk_free_at(uint64_t p, int ord)
+{
+	uint32_t fl = __atomic_load_n(&mem_map[p].flags, __ATOMIC_RELAXED);
+	return (fl & (PG_FREE | PG_ORDER)) == (PG_FREE | ((uint32_t)ord << PG_ORDER_SHIFT));
+}
 
 static uint64_t pidx(uint64_t addr) { return (addr - _base) >> PAGE_SHIFT; }
 static uint64_t paddr(uint64_t p)   { return _base + (p << PAGE_SHIFT); }
@@ -88,8 +99,8 @@ static void push(int ord, uint64_t p)
 	mem_map[p].free_prev = BUDDY_NIL;
 	mem_map[p].free_next = free_list[ord];
 	if (free_list[ord] != BUDDY_NIL)
-		mem_map[free_list[ord]].free_prev = p;
-	free_list[ord] = p;
+		mem_map[free_list[ord]].free_prev = (uint32_t)p;
+	free_list[ord] = (uint32_t)p;
 }
 
 static uint64_t pop(int ord)
@@ -103,7 +114,7 @@ static uint64_t pop(int ord)
 
 static void list_remove(int ord, uint64_t p)
 {
-	uint64_t nx = mem_map[p].free_next, pv = mem_map[p].free_prev;
+	uint32_t nx = mem_map[p].free_next, pv = mem_map[p].free_prev;
 	if (pv != BUDDY_NIL) mem_map[pv].free_next = nx;
 	else                 free_list[ord] = nx;
 	if (nx != BUDDY_NIL) mem_map[nx].free_prev = pv;
@@ -123,16 +134,15 @@ static void buddy_free_locked(uint64_t addr, int ord)
 
 	while (ord < BUDDY_MAX_ORDER - 1) {
 		uint64_t buddy = p ^ (1ul << ord);
-		if (buddy >= _npages || !bm_get(buddy) || blk_order[buddy] != (uint8_t)ord)
+		if (buddy >= _npages || !blk_free_at(buddy, ord))
 			break;
-		bm_clr(buddy);
+		blk_clr_free(buddy);
 		list_remove(ord, buddy);
 		p = (p < buddy) ? p : buddy;
 		ord++;
 	}
 
-	bm_set(p);
-	blk_order[p] = (uint8_t)ord;
+	blk_set_free(p, ord);
 	push(ord, p);
 }
 
@@ -155,8 +165,6 @@ static void buddy_check_taken(void *r, int ord)
 static void *buddy_take_locked(uint64_t p, int ord)
 {
 	uint64_t addr = paddr(p);
-	blk_order[p] = (uint8_t)ord;
-
 	uint64_t npg = 1ul << ord;
 	_free_pages -= npg;
 	for (uint64_t i = 0; i < npg; i++) {
@@ -183,13 +191,12 @@ static void *buddy_carve_locked(int ord, int quiet)
 
 	uint64_t p = pop(o);
 	uint64_t addr = paddr(p);
-	bm_clr(p);
+	blk_clr_free(p);
 
 	while (o-- > ord) {
 		uint64_t half   = addr + ((uint64_t)PAGE_SIZE << o);
 		uint64_t half_p = pidx(half);
-		bm_set(half_p);
-		blk_order[half_p] = (uint8_t)o;
+		blk_set_free(half_p, o);
 		push(o, half_p);
 	}
 
@@ -283,9 +290,10 @@ void buddy_free(uint64_t addr, int ord)
 	buddy_poison(addr, ord);
 	uint64_t f = spin_lock_irq(&buddy_lock);
 	uint64_t p = pidx(addr);
-	/* Double-free guard: a block already on the free list at this order would
-	 * be pushed twice → the same page handed to two allocators. Catch + refuse. */
-	if (p < _npages && bm_get(p) && blk_order[p] == (uint8_t)ord) {
+	/* Double-free guard: a block already on a free list, at this order or
+	 * another, would be pushed twice → the same page handed to two allocators.
+	 * Catch + refuse. */
+	if (p < _npages && blk_is_free(p)) {
 		spin_unlock_irq(&buddy_lock, f);
 		kprintf(KERN_ERR "mm: double free at 0x%llx ord=%d, already free\n", addr, ord);
 		return;
@@ -392,6 +400,7 @@ void buddy_add_region(uint64_t addr, uint64_t size)
 {
 	uint64_t end = (addr + size) & ~(uint64_t)(PAGE_SIZE - 1);
 	addr = (addr + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+	if (end > paddr(_npages)) end = paddr(_npages);   /* past what mem_map describes */
 
 	for (uint64_t a = addr; a < end; a += PAGE_SIZE) {
 		uint64_t idx = pidx(a);
@@ -417,28 +426,25 @@ void buddy_add_region(uint64_t addr, uint64_t size)
 uint64_t buddy_init(uint64_t base, uint64_t limit)
 {
 	uint64_t total_pages = limit >> PAGE_SHIFT;
+	if (total_pages >= BUDDY_NIL) {
+		kprintf(KERN_WARN "mm: %llu GB of memory, only the first 16 TB are used\n",
+		        (unsigned long long)(limit >> 30));
+		total_pages = BUDDY_NIL - 1;
+	}
 
-	uint64_t blk_order_sz = total_pages * sizeof(uint8_t);
-	uint64_t free_bm_sz   = (total_pages + 7) / 8;
-	uint64_t mem_map_sz   = total_pages * sizeof(page_t);
-
-	uint64_t meta_sz    = blk_order_sz + free_bm_sz + mem_map_sz;
-	uint64_t meta_pages = (meta_sz + PAGE_SIZE - 1) >> PAGE_SHIFT;
+	uint64_t mem_map_sz = total_pages * sizeof(page_t);
+	uint64_t meta_pages = (mem_map_sz + PAGE_SIZE - 1) >> PAGE_SHIFT;
 
 	if (meta_pages >= total_pages) return 0;
 
-	blk_order = (uint8_t *)PHYS_TO_VIRT(base);
-	free_bm   = (uint8_t *)PHYS_TO_VIRT(base + blk_order_sz);
-	mem_map   = (page_t *)PHYS_TO_VIRT(base + blk_order_sz + free_bm_sz);
+	mem_map = (page_t *)PHYS_TO_VIRT(base);
 
 	_base       = 0;
 	_npages     = total_pages;
 	_free_pages = 0;
 
 	for (int i = 0; i < BUDDY_MAX_ORDER; i++) free_list[i] = BUDDY_NIL;
-	memset(blk_order, 0, blk_order_sz);
-	memset(free_bm,   0, free_bm_sz);
-	memset(mem_map,   0, mem_map_sz);
+	memset(mem_map, 0, mem_map_sz);
 
 	return meta_pages << PAGE_SHIFT;
 }
@@ -486,7 +492,7 @@ void *buddy_alloc_colour(uint32_t colour, uint32_t mask)
 	for (int n = 0; p != BUDDY_NIL && n < 64; p = mem_map[p].free_next, n++) {
 		if ((p & mask) != colour) continue;
 		list_remove(0, p);
-		bm_clr(p);
+		blk_clr_free(p);
 		r = buddy_take_locked(p, 0);
 		break;
 	}
@@ -503,7 +509,6 @@ void *buddy_alloc_colour(uint32_t colour, uint32_t mask)
 		}
 		if (r) {   /* the kept page: an order-0 block of its own */
 			uint64_t kp = pidx((uint64_t)r);
-			blk_order[kp] = 0;
 			mem_map[kp].refcount = 1;
 			mem_map[kp].flags &= PG_MANAGED | PG_UNSTAMPED;
 		}
