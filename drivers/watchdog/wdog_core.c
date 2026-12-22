@@ -31,6 +31,7 @@
 #include <kernel/pstore.h>
 #include <kernel/smp.h>
 #include <kernel/sync.h>
+#include <kernel/sysrq.h>
 #include <kernel/lib/string.h>
 #include <kernel/watchdog.h>
 #include <kernel/time.h>
@@ -346,15 +347,29 @@ static void test_thread(void)
 
 /* ranix.deadline=N: reset N seconds after boot, whatever userspace is doing. The
  * TCO only proves the kernel schedules; a hung script on a machine nobody can
- * reach leaves the kernel healthy and the watchdog fed forever. */
+ * reach leaves the kernel healthy and the watchdog fed forever.
+ *
+ * The disks are the owner's: what was written reaches them first and their file
+ * systems are left clean, by the emergency worker (a tick cannot wait for a
+ * disk). That thread is not there yet early in the boot, and a dead disk can
+ * keep it waiting, so this tick resets by itself DEADLINE_SYNC_SECS later. */
+#define DEADLINE_SYNC_SECS 15
 static volatile uint64_t deadline_tick;
+static uint64_t deadline_reset_tick;
 
 static void deadline_check(void)
 {
-	if (!deadline_tick || kernel_ticks < deadline_tick) return;
+	uint64_t now = kernel_ticks;
+	if (deadline_reset_tick && now >= deadline_reset_tick) {
+		kprintf(KERN_WARN "wdog: the disks did not sync in %d s, resetting\n", DEADLINE_SYNC_SECS);
+		deadline_reset_tick = 0;
+		board_reset();
+	}
+	if (!deadline_tick || now < deadline_tick) return;
 	deadline_tick = 0;
-	kprintf(KERN_WARN "wdog: deadline reached, resetting\n");
-	board_reset();
+	deadline_reset_tick = now + DEADLINE_SYNC_SECS * TIMER_HZ;
+	kprintf(KERN_WARN "wdog: deadline reached, syncing the disks and resetting\n");
+	emergency_act(EMERG_REBOOT, DEADLINE_SYNC_SECS);
 }
 
 /* Suspend (kernel/suspend.c). Asleep, nothing pets: the timer is halted, and

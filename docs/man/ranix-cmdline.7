@@ -218,7 +218,12 @@ without it.
 Restart this long after a panic; 0 waits for the power button.
 .TP
 .BI ranix.deadline= SECONDS
-Restart if the boot has not finished in time.
+Restart this long after the start, whatever programs are doing, unless one
+writes 0 to
+.I /proc/sys/kernel/ranix_deadline
+first: a machine nobody can reach comes back from a boot that never got far
+enough. What was written reaches the disks before the restart, which waits at
+most 15 seconds for them.
 .TP
 .BI ranix.watchdog= VALUE
 Hardware watchdog setting.
