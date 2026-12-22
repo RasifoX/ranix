@@ -55,6 +55,9 @@ static inline int arch_crc32c(uint32_t *crc, const void *buf, size_t len) { (voi
 /* where an ET_DYN run without an interpreter (a loader itself) goes */
 #define ARCH_ELF_LOADER_BASE 0x20000000ULL
 #define ARCH_ELF_MACHINE   8                       /* EM_MIPS */
+#ifdef __MIPSEL__
+#define ARCH_KEXEC_MACHINE 10                      /* Linux's KEXEC_ARCH_MIPS_LE */
+#endif
 #define ARCH_KERNEL_VA_MIN 0x80000000UL
 #define ARCH_IOREMAP_BASE  0xC0000000UL            /* kseg2: mapped kernel space */
 

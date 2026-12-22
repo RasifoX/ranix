@@ -128,15 +128,10 @@ static long load_segment(kexec_seg_t *s, const kexec_user_seg_t *u, const kexec_
 #define KEXEC_ON_CRASH   0x1UL
 #define KEXEC_FLAGS      0xfUL
 #define KEXEC_ARCH_MASK  0xffff0000UL
-#if defined(__x86_64__)
-#define KEXEC_ARCH_SELF  (62UL << 16)    /* EM_X86_64 */
-#elif defined(__aarch64__)
-#define KEXEC_ARCH_SELF  (183UL << 16)   /* EM_AARCH64 */
-#elif defined(__mips__) && defined(__MIPSEL__)
-#define KEXEC_ARCH_SELF  (10UL << 16)    /* Linux's KEXEC_ARCH_MIPS_LE */
-#else
-#define KEXEC_ARCH_SELF  (8UL << 16)     /* EM_MIPS */
+#ifndef ARCH_KEXEC_MACHINE
+#define ARCH_KEXEC_MACHINE ARCH_ELF_MACHINE
 #endif
+#define KEXEC_ARCH_SELF  ((unsigned long)ARCH_KEXEC_MACHINE << 16)
 
 long sys_kexec_load(unsigned long entry, unsigned long nr, const void *segs, unsigned long flags)
 {
