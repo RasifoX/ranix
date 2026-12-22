@@ -49,6 +49,8 @@ def code_lines(p):
     out, inc = [], False
     for i, l in enumerate(open(p, errors='replace'), 1):
         s, j, res = l.rstrip('\n'), 0, ''
+        if (not inc and '/' not in s) or (inc and '*/' not in s):    # most lines: no comment opens or ends
+            out.append((i, '' if inc else s)); continue
         while j < len(s):
             if inc:
                 k = s.find('*/', j)
@@ -60,7 +62,10 @@ def code_lines(p):
                 k = j + 1
                 while k < len(s) and s[k] != '"': k += 2 if s[k] == '\\' else 1
                 res += s[j:k + 1]; j = k + 1
-            else: res += s[j]; j += 1
+            else:
+                k = j + 1
+                while k < len(s) and s[k] not in '/"': k += 1
+                res += s[j:k]; j = k
         out.append((i, res))
     return out
 
@@ -224,6 +229,7 @@ for q in sorted(t for t in tracked if t and t != 'tools/gate.sh' and not t.start
     if True:
         try: txt = open(q, encoding='utf-8').read()
         except (OSError, UnicodeDecodeError): continue
+        maybe = [(what, rx) for what, rx in SECRET if re.search(rx, txt, re.M)]    # few files have any
         if q.endswith('.py'):
             try: compile(txt, q, 'exec', dont_inherit=True)
             except (SyntaxError, ValueError) as e: secret_bad.append(f'syntax\t{q}:{getattr(e, "lineno", 0)}   ({getattr(e, "msg", e)})')
@@ -234,7 +240,7 @@ for q in sorted(t for t in tracked if t and t != 'tools/gate.sh' and not t.start
         for i, l in enumerate(txt.split('\n'), 1):
             if l.startswith(('<' * 7 + ' ', '>' * 7 + ' ', '|' * 7 + ' ')):
                 secret_bad.append(f'merge\t{q}:{i}   (merge conflict marker: resolve the conflict)')
-            for what, rx in SECRET:
+            for what, rx in maybe:
                 m = re.search(rx, l)
                 if not m: continue
                 if what == 'private e-mail' and ('Copyright' in l or m.group(0) in SECRET_OK): continue
