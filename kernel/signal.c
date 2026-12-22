@@ -1038,14 +1038,16 @@ int task_dequeue_signal(process_t *p, uint64_t set, sigqueue_t *si, int *have)
 /* The task's own instruction faulted. It cannot go on past the fault, so unlike a
  * posted signal this one is not optional: blocked or ignored, it takes the default
  * action. A handler runs as usual, and may fix the cause or longjmp away. */
-/* A synchronous fault's siginfo: si_addr shares si_pid and si_uid */
+/* A synchronous fault's siginfo: si_addr lies where si_pid is, over si_uid too when
+ * a pointer is 8 bytes; SIGSYS's _syscall and _arch follow it at once. */
 static void fault_siginfo(process_t *p, sigqueue_t *si)
 {
+	int wide = sizeof(void *) == 8;
 	si->si_code = p->fault_code;
-	si->si_pid  = (pid_t)(uint32_t)p->fault_addr;
-	si->si_uid  = (uid_t)(p->fault_addr >> 32);
 	si->si_errno = p->fault_errno;
-	si->si_value = p->fault_value;   /* SIGSYS: _syscall, _arch */
+	si->si_pid  = (pid_t)(uint32_t)p->fault_addr;
+	si->si_uid  = (uid_t)(wide ? p->fault_addr >> 32 : p->fault_value);
+	si->si_value = wide ? p->fault_value : p->fault_value >> 32;
 }
 
 /* Blocked or ignored, a forced signal takes its default action. Caller holds
