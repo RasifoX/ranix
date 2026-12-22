@@ -2,6 +2,28 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+/* SCTLR_EL1 in full: its value out of reset is the CPU maker's or the firmware's.
+ * Everything not named here is off. */
+#define SCTLR_M     (1 << 0)    /* MMU */
+#define SCTLR_C     (1 << 2)    /* data cache */
+#define SCTLR_SA    (1 << 3)    /* a misaligned stack pointer faults, at EL1 */
+#define SCTLR_SA0   (1 << 4)    /*  and at EL0 */
+#define SCTLR_EOS   (1 << 11)   /* an exception return synchronizes, and an entry */
+#define SCTLR_EIS   (1 << 22)
+#define SCTLR_I     (1 << 12)   /* instruction cache */
+#define SCTLR_DZE   (1 << 14)   /* programs may: dc zva, which memset clears with, */
+#define SCTLR_UCT   (1 << 15)   /*  read ctr_el0 (cache line sizes), */
+#define SCTLR_nTWI  (1 << 16)   /*  wfi and */
+#define SCTLR_nTWE  (1 << 18)   /*  wfe, which spin loops wait with, */
+#define SCTLR_UCI   (1 << 26)   /*  clean and invalidate caches (__clear_cache) */
+#define SCTLR_TSCXT (1 << 20)   /* scxtnum_el0 traps */
+#define SCTLR_SPAN  (1 << 23)   /* an exception leaves PSTATE.PAN as it is */
+#define SCTLR_nTLSMD (1 << 28)  /* 32-bit load and store multiple as ever */
+#define SCTLR_LSMAOE (1 << 29)
+#define SCTLR_ON (SCTLR_M | SCTLR_C | SCTLR_SA | SCTLR_SA0 | SCTLR_EOS | SCTLR_EIS | \
+	SCTLR_I | SCTLR_DZE | SCTLR_UCT | SCTLR_nTWI | SCTLR_nTWE | SCTLR_UCI | \
+	SCTLR_TSCXT | SCTLR_SPAN | SCTLR_nTLSMD | SCTLR_LSMAOE)
+
 .section ".text.boot", "ax"
 .global enable_mmu
 
@@ -31,12 +53,7 @@ enable_mmu:
 	dsb sy
 	isb
 
-	mrs x2, sctlr_el1
-	orr x2, x2, #(1 << 0)       /* M: MMU enable */
-	orr x2, x2, #(1 << 2)       /* C: data cache */
-	orr x2, x2, #(1 << 12)      /* I: instruction cache */
-	orr x2, x2, #(1 << 15)      /* UCT: EL0 read of CTR_EL0 (cache-line size) */
-	orr x2, x2, #(1 << 26)      /* UCI: EL0 cache maintenance (__clear_cache for R+X) */
+	ldr x2, =SCTLR_ON
 	msr sctlr_el1, x2
 	isb
 
