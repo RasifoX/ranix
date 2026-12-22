@@ -902,6 +902,8 @@ check "c-pksafe"       "OK"  "$(timeout 30 /bin/test_pksafe 2>&1 | last)"
 check "c-passsec"      "OK"  "$(timeout 20 /bin/test_passsec 2>&1 | last)"
 check "c-unixdgramq"   "OK"  "$(timeout 20 /bin/test_unixdgramq 2>&1 | last)"
 check "c-hrstale"      "OK"  "$(timeout 30 /bin/test_hrstale 2>&1 | last)"
+FS=$(timeout 60 /bin/test_finesleep 2>&1); echo "$FS" | grep -v "^OK$" | sed 's/^/  finesleep: /'
+check "c-finesleep"    "OK"  "$(echo "$FS" | last)"
 check "c-fifoopen"     "OK"  "$(timeout 60 /bin/test_fifoopen 2>&1 | last)"
 check "c-unixrebind"   "OK"  "$(timeout 20 /bin/test_unixrebind 2>&1 | last)"
 check "c-msghdr"       "OK"  "$(timeout 20 /bin/test_msghdr 2>&1 | last)"

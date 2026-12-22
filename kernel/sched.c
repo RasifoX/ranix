@@ -514,6 +514,7 @@ volatile uint64_t kernel_ticks  = 0;
  * sleepers_lock nests inside sched_lock; poll_block and others arm without it. */
 static struct timeq sleepers, itimers;
 static spinlock_t   sleepers_lock = SPINLOCK_INIT;
+static void fine_drop(process_t *t);
 
 /* The next sleeper whose deadline has come, its deadline cleared; NULL when no
  * more are due. Cleared by compare and swap: a task woken early may be arming
@@ -543,6 +544,7 @@ static void sched_timers_drop(process_t *t)
 	timeq_del(&sleepers, &t->sleep_q);
 	spin_unlock_irq(&sleepers_lock, f);
 	timeq_del(&itimers, &t->itimer_q);
+	fine_drop(t);
 }
 
 /* The BSP's tick is the clock; slowed while all is idle, it would come up to a
@@ -1435,76 +1437,58 @@ void task_sleep_unlock(spinlock_t *lock, uint64_t lock_flags) {
 }
 
 /* ── fine wakeups ────────────────────────────────────────────────────────────
- * Per CPU and touched only by that CPU with interrupts off: a sleeper arms on
- * the CPU it sleeps from (under sched_lock), and that CPU's timer interrupt
- * fires it. Entries are not removed on an early wake; a popped one counts only
- * for the same task, still sleeping, with the same end. Full: stale entries are
- * dropped (hr_compact); still full, the tick deadline, armed as well, ends the
- * sleep. */
-#define HR_CAP 64
-struct hr_ent { process_t *t; uint64_t d; int pid; };
-static struct hr_q { struct hr_ent e[HR_CAP]; int n; } hrq[MAX_CPUS];
+ * Ends of sleeps in ns, by the CPU slept on, whose one-shot timer is set for the
+ * first of them. As with the sleepers (above): a task has one entry however often
+ * it sleeps, and woken early it leaves the entry, which moves to the end of a
+ * later sleep, or goes, when it comes to the front. The entry is on the CPU the
+ * task last slept so on (fine_cpu, written by the task alone); sleeping on another
+ * it takes it along, hence the lock, which nests inside sched_lock. */
+static struct fine_cpu { spinlock_t lock; struct timeq q; } fine[MAX_CPUS];
 int hrtimer_on;
 
-static struct hr_q *hr_mine(void) { return &hrq[arch_get_cpu_ctx()->cpu_id]; }
+static struct fine_cpu *fine_mine(void) { return &fine[arch_get_cpu_ctx()->cpu_id]; }
+
+/* The first entry a task still waits for; q->lock held. */
+static struct timeq_node *fine_first(struct fine_cpu *q)
+{
+	struct timeq_node *n;
+	while ((n = q->q.first)) {
+		uint64_t d = __atomic_load_n(&avl_entry(n, process_t, fine_q)->wake_ns, __ATOMIC_RELAXED);
+		if (d == n->at) break;
+		if (d) timeq_set(&q->q, n, d);
+		else   timeq_del(&q->q, n);
+	}
+	return n;
+}
 
 uint64_t hrtimer_next(void)
 {
-	struct hr_q *q = hr_mine();
-	return q->n ? q->e[0].d : ~0ULL;
+	struct fine_cpu *q = fine_mine();
+	uint64_t f = spin_lock_irq(&q->lock);
+	struct timeq_node *n = fine_first(q);
+	uint64_t at = n ? n->at : ~0ULL;
+	spin_unlock_irq(&q->lock, f);
+	return at;
 }
 
-/* Full: drop the entries that can no longer fire (their task woke early and
- * left them, or is gone) and repeats (a task that sleeps again to the same end,
- * as the timer thread does towards a far timer), then rebuild the heap. Without
- * this a far end woken early 64 times filled the queue until it came due, and
- * every fine sleep on the CPU ended on the tick meanwhile. */
-static void hr_compact(struct hr_q *q)
+/* The next task here whose end has come, taken out; NULL: no more. Under sched_lock. */
+static process_t *fine_due(struct fine_cpu *q, uint64_t now)
 {
-	int m = 0;
-	for (int i = 0; i < q->n; i++) {
-		struct hr_ent e = q->e[i];
-		process_t *t = e.t;
-		if (e.pid <= 0 || e.pid >= proc_cnt || proctab[e.pid] != t) continue;
-		if (t->wake_ns != e.d || t->state != PROC_SLEEPING) continue;
-		int dup = 0;
-		for (int j = 0; j < m && !dup; j++) dup = q->e[j].t == t && q->e[j].d == e.d;
-		if (!dup) q->e[m++] = e;
-	}
-	q->n = 0;
-	for (int i = 0; i < m; i++) {   /* re-insert in place: slot n <= i is already read */
-		struct hr_ent e = q->e[i];
-		int k = q->n++;
-		while (k > 0 && q->e[(k - 1) / 2].d > e.d) { q->e[k] = q->e[(k - 1) / 2]; k = (k - 1) / 2; }
-		q->e[k] = e;
-	}
+	uint64_t f = spin_lock_irq(&q->lock);
+	struct timeq_node *n = fine_first(q);
+	if (n && n->at > now) n = NULL;
+	if (n) timeq_del(&q->q, n);
+	spin_unlock_irq(&q->lock, f);
+	return n ? avl_entry(n, process_t, fine_q) : NULL;
 }
 
-static int hr_push(struct hr_q *q, process_t *t, uint64_t d)
+/* A task that ends, or that sleeps on another CPU from now on: its entry goes. */
+static void fine_drop(process_t *t)
 {
-	if (q->n >= HR_CAP) hr_compact(q);
-	if (q->n >= HR_CAP) return -1;
-	int i = q->n++;
-	while (i > 0 && q->e[(i - 1) / 2].d > d) { q->e[i] = q->e[(i - 1) / 2]; i = (i - 1) / 2; }
-	q->e[i] = (struct hr_ent){ t, d, (int)t->pid };
-	return i == 0;   /* 1: the new earliest */
-}
-
-static struct hr_ent hr_pop(struct hr_q *q)
-{
-	struct hr_ent top = q->e[0], last = q->e[--q->n];
-	int i = 0;
-	for (;;) {
-		int a = 2 * i + 1, b = a + 1, m = i;
-		uint64_t md = last.d;
-		if (a < q->n && q->e[a].d < md) { m = a; md = q->e[a].d; }
-		if (b < q->n && q->e[b].d < md) m = b;
-		if (m == i) break;
-		q->e[i] = q->e[m];
-		i = m;
-	}
-	if (q->n) q->e[i] = last;
-	return top;
+	struct fine_cpu *q = &fine[t->fine_cpu];
+	uint64_t f = spin_lock_irq(&q->lock);
+	timeq_del(&q->q, &t->fine_q);
+	spin_unlock_irq(&q->lock, f);
 }
 
 /* The timer woke this CPU for t; if it is idle and t may run here, run it here.
@@ -1525,14 +1509,10 @@ static void hr_early_learn(uint64_t now);
 void hrtimer_run(uint64_t now)
 {
 	hr_early_learn(now);
-	struct hr_q *q = hr_mine();
-	if (!q->n || q->e[0].d > now) return;
+	if (hrtimer_next() > now) return;
 	uint64_t f = spin_lock_irq(&sched_lock);
-	while (q->n && q->e[0].d <= now) {
-		struct hr_ent e = hr_pop(q);
-		process_t *t = e.t;
-		if (e.pid <= 0 || e.pid >= proc_cnt || proctab[e.pid] != t) continue;
-		if (t->wake_ns != e.d || t->state != PROC_SLEEPING) continue;
+	for (process_t *t; (t = fine_due(fine_mine(), now)); ) {
+		if (t->state != PROC_SLEEPING) continue;   /* just woken by another */
 		t->wake_ns = 0;
 		t->wake_deadline = 0;   /* the tick backstop has nothing left to do */
 		t->state = PROC_READY;
@@ -1543,14 +1523,24 @@ void hrtimer_run(uint64_t now)
 }
 
 /* The current task, about to sleep (interrupts off), also ends at `end` on its
- * CPU's one-shot timer. Without one, or with the queue full, its tick deadline
- * alone ends it. */
+ * CPU's one-shot timer. Without one its tick deadline alone ends it. */
 void sched_note_wake_ns(uint64_t end)
 {
 	if (!hrtimer_on) return;
 	process_t *c = task_current();
+	int cpu = (int)arch_get_cpu_ctx()->cpu_id;
+	if (c->fine_cpu != cpu) {
+		fine_drop(c);
+		c->fine_cpu = cpu;
+	}
+	struct fine_cpu *q = &fine[cpu];
+	uint64_t f = spin_lock_irq(&q->lock);
 	c->wake_ns = end;
-	if (hr_push(hr_mine(), c, end) == 1) arch_timer_reprogram();
+	int sooner = !c->fine_q.queued || end < c->fine_q.at;
+	if (sooner) timeq_set(&q->q, &c->fine_q, end);
+	sooner = sooner && q->q.first == &c->fine_q;
+	spin_unlock_irq(&q->lock, f);
+	if (sooner) arch_timer_reprogram();
 }
 
 /* The idle loop's wait. A fine wakeup due within hr_early_ns is waited for by
