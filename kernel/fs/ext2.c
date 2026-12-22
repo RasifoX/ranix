@@ -266,7 +266,23 @@ typedef struct bc_ent {
 	uint64_t        sum;
 	struct bc_ent  *snext;
 	void           *cg;       /* the cgroup its page is charged to (held), NULL: none */
+	uint32_t        csum_of, csum_inos;   /* for the checksum it is due, see CSUM_* */
+	uint8_t         csum_due;
 } bc_ent_t;
+
+/* metadata_csum: the checksum a changed metadata block is due before it goes to
+ * the disk (csum_due), and what csum_of holds for it. Each change used to compute
+ * it at once, over the whole block: every block given to a file cost 4 KB of
+ * crc32c for the one bit in the bitmap and 4 KB for the extent grown by one, most
+ * of the time it took to fill a disk. */
+enum {
+	CSUM_NONE,
+	CSUM_BBITMAP, CSUM_IBITMAP,   /* a bitmap's: kept in the descriptor of group csum_of */
+	CSUM_INODES,                  /* an inode table block's: a bit in csum_inos each, counted from inode csum_of */
+	CSUM_EXTENT,                  /* an extent tree block's: csum_of is the seed of its inode, here and below */
+	CSUM_DIR, CSUM_DX,            /* a directory leaf's, an htree root's or node's */
+	CSUM_XATTR,
+};
 
 struct ext2_fs;
 
@@ -656,6 +672,17 @@ static void bdirty(ext2_fs_t *fs, bc_ent_t *e)
 	spin_unlock_irq(&fs->cache_lock, f);
 }
 
+/* bdirty for a block with a checksum: it is due from now on (csum_fill). Caller
+ * holds fs->lock. */
+static void bdirty_csum(ext2_fs_t *fs, bc_ent_t *e, uint8_t due, uint32_t of)
+{
+	if (fs->csum) {
+		e->csum_due = due;
+		e->csum_of  = of;
+	}
+	bdirty(fs, e);
+}
+
 static int read_block(ext2_fs_t *fs, uint64_t blkno, void *buf)
 {
 	if (blkno == 0) { memset(buf, 0, fs->block_size); return 0; }
@@ -693,16 +720,68 @@ static bc_ent_t *bc_sort(bc_ent_t *h)
 	return head.dnext;
 }
 
-static void flush_run(ext2_fs_t *fs, bc_ent_t **run, uint32_t n)
+static ext2_bgd_t *bgd_get(ext2_fs_t *fs, uint32_t group, bc_ent_t **ep);
+
+/* The checksum block e is due, over what it holds now. Caller holds fs->lock,
+ * under which metadata changes, until it has written the block or copied it. */
+static void csum_fill(ext2_fs_t *fs, bc_ent_t *e)
+{
+	uint8_t *b = e->buf, *gd;
+	uint32_t bs = fs->block_size, of = e->csum_of, seed = fs->csum_seed;
+	bc_ent_t *ge;
+	int bad = 0;
+	switch (e->csum_due) {
+	case CSUM_NONE:
+		return;
+	case CSUM_BBITMAP:
+	case CSUM_IBITMAP:
+		/* a block bitmap's covers clusters_per_group bits, an inode bitmap's
+		 * inodes_per_group. The descriptor changed along with the bitmap, so it
+		 * is in the same commit, and its own checksum comes last. */
+		if (!(gd = (uint8_t *)bgd_get(fs, of, &ge))) return;
+		if (e->csum_due == CSUM_BBITMAP)
+			ext4_gd_block_bitmap_csum_set(gd, fs->desc_size, ext4_bitmap_csum(seed, b, fs->blocks_per_group / 8));
+		else
+			ext4_gd_inode_bitmap_csum_set(gd, fs->desc_size, ext4_bitmap_csum(seed, b, fs->inodes_per_group / 8));
+		ext4_gd_csum_set(seed, of, gd, fs->desc_size);
+		bdirty(fs, ge);
+		bput(fs, ge);
+		break;
+	case CSUM_INODES:   /* over the whole on-disk inode, the in-inode xattr space included */
+		for (; e->csum_inos; e->csum_inos &= e->csum_inos - 1) {
+			uint32_t i = (uint32_t)__builtin_ctz(e->csum_inos);
+			ext4_inode_csum_set(seed, of + i, b + i * fs->inode_size, fs->inode_size);
+		}
+		break;
+	case CSUM_EXTENT: ext4_extent_block_csum_set(of, b, bs); break;
+	case CSUM_DIR:    bad = ext4_dirblock_csum_set(of, b, bs); break;
+	case CSUM_DX:     bad = ext4_dx_csum_set(of, b, bs); break;
+	case CSUM_XATTR:  ext4_xattr_block_csum_set(seed, e->blkno, b, bs); break;
+	}
+	if (bad) kprintf(KERN_WARN "ext2: directory block %lu has no checksum %s, run e2fsck\n",
+	                 (unsigned long)e->blkno, e->csum_due == CSUM_DX ? "in its index" : "tail");
+	e->csum_due = CSUM_NONE;
+}
+
+/* meta: metadata going to its place without a log and without fs->lock. What
+ * changes meanwhile is due a checksum again, so the run is copied under the lock
+ * with its checksums. */
+static void flush_run(ext2_fs_t *fs, bc_ent_t **run, uint32_t n, int meta)
 {
 	uint64_t lba = run[0]->blkno * fs->sectors_per_block;
 	int r;
-	if (n == 1) {
+	if (meta) {
+		mutex_lock(&fs->lock);
+		for (uint32_t i = 0; i < n; i++) csum_fill(fs, run[i]);
+	}
+	if (n == 1 && !(meta && fs->ra_buf)) {
 		r = block_write(fs->bdev, lba, run[0]->buf, fs->sectors_per_block);
+		if (meta) mutex_unlock(&fs->lock);
 	} else {
 		mutex_lock(&fs->io_lock);
 		for (uint32_t i = 0; i < n; i++)
 			memcpy(fs->ra_buf + (size_t)i * fs->block_size, run[i]->buf, fs->block_size);
+		if (meta) mutex_unlock(&fs->lock);
 		r = block_write(fs->bdev, lba, fs->ra_buf, (uint64_t)n * fs->sectors_per_block);
 		mutex_unlock(&fs->io_lock);
 	}
@@ -734,7 +813,7 @@ static void sb_store(ext2_fs_t *fs)
 
 /* Write a list in disk order and in as few commands as possible. A block
  * redirtied meanwhile goes round again, as that write may have missed it. */
-static void flush_list(ext2_fs_t *fs, bc_ent_t *l)
+static void flush_list(ext2_fs_t *fs, bc_ent_t *l, int meta)
 {
 	bc_ent_t *run[EXT2_RA_MAX > 1 ? EXT2_RA_MAX : 1];
 	uint32_t rmax = EXT2_RA_MAX > 1 && fs->ra_buf ? EXT2_RA_MAX : 1;
@@ -750,12 +829,12 @@ static void flush_list(ext2_fs_t *fs, bc_ent_t *l)
 		spin_unlock_irq(&fs->cache_lock, f);
 		if (dead) { bput(fs, e); continue; }
 		if (n && (n == rmax || run[n - 1]->blkno + 1 != e->blkno)) {
-			flush_run(fs, run, n);
+			flush_run(fs, run, n, meta);
 			n = 0;
 		}
 		run[n++] = e;
 	}
-	if (n) flush_run(fs, run, n);
+	if (n) flush_run(fs, run, n, meta);
 }
 
 /* ── pages mapped MAP_SHARED and writable ─────────────────────────
@@ -846,17 +925,16 @@ static void flush_data(ext2_fs_t *fs)
 	fs->data_head = NULL;
 	fs->bc_dirty = 0;
 	spin_unlock_irq(&fs->cache_lock, f);
-	flush_list(fs, l);
+	flush_list(fs, l, 0);
 }
 
 /* ── journal ─────────────────────────────────────────────────── */
 
 static int blk_meta(ext2_fs_t *fs, const ext2_bgd_t *b, uint64_t blk);
-static ext2_bgd_t *bgd_get(ext2_fs_t *fs, uint32_t group, bc_ent_t **ep);
 static uint32_t bgd_free_blocks(ext2_fs_t *fs, const ext2_bgd_t *b);
 static void bgd_set_free_blocks(ext2_fs_t *fs, ext2_bgd_t *b, uint32_t n);
 static bc_ent_t *bbitmap_get(ext2_fs_t *fs, uint32_t g, ext2_bgd_t *bgd, bc_ent_t *be);
-static void bbitmap_dirty(ext2_fs_t *fs, uint32_t g, ext2_bgd_t *bgd, bc_ent_t *be, bc_ent_t *me);
+static void bbitmap_dirty(ext2_fs_t *fs, uint32_t g, bc_ent_t *be, bc_ent_t *me);
 
 /* The jbd2 on-disk format, big-endian, so e2fsck and Linux can replay what we
  * commit. One commit at a time: its metadata is in place and durable before the
@@ -1103,7 +1181,7 @@ static void block_clear(ext2_fs_t *fs, uint64_t blkno)
 		} else {
 			me->buf[bit / 8] &= ~(1u << (bit & 7));
 			bgd_set_free_blocks(fs, bgd, bgd_free_blocks(fs, bgd) + 1);
-			bbitmap_dirty(fs, g, bgd, be, me);
+			bbitmap_dirty(fs, g, be, me);
 		}
 		bput(fs, me);
 	}
@@ -1179,6 +1257,7 @@ static void flush_meta(ext2_fs_t *fs, bc_ent_t *l)
 	uint32_t n = 0;
 	l = bc_live(fs, l);
 	if (!l) { mutex_unlock(&fs->lock); return; }
+	for (bc_ent_t *e = l; e; e = e->dnext) csum_fill(fs, e);
 	if (fs->jmap) {
 		l = bc_sort(l);
 		uint32_t cnt = 0;
@@ -1236,12 +1315,12 @@ static void flush_meta(ext2_fs_t *fs, bc_ent_t *l)
 					bc_ent_t *e = fs->jm[i];
 					if (crash && i == n / 2) board_reset();   /* committed, half home */
 					if (c && (c == rmax || run[c - 1]->blkno + 1 != e->blkno)) {
-						flush_run(fs, run, c);
+						flush_run(fs, run, c, 0);
 						c = 0;
 					}
 					run[c++] = e;
 				}
-				if (c) flush_run(fs, run, c);
+				if (c) flush_run(fs, run, c, 0);
 				mutex_unlock(&fs->lock);
 				if (block_flush(fs->bdev) && !fs->err) fs->err = -5;
 				/* the log is spent; the next flush makes this durable too */
@@ -1254,7 +1333,7 @@ static void flush_meta(ext2_fs_t *fs, bc_ent_t *l)
 		kprintf(KERN_WARN "ext2: %u metadata blocks exceed the log, written unjournalled\n", cnt);
 	}
 	mutex_unlock(&fs->lock);
-	flush_list(fs, l);
+	flush_list(fs, l, 1);
 }
 
 /* Ordered mode: file data first, without blocking the namespace for what may be
@@ -1374,9 +1453,9 @@ static int write_inode(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *in)
 	if (!e) return -1;
 	memcpy(e->buf + off, in,
 	       (fs->inode_size < sizeof(ext2_inode_t)) ? fs->inode_size : sizeof(ext2_inode_t));
-	/* over the whole on-disk inode, the in-inode xattr space past raw included */
-	if (fs->csum) ext4_inode_csum_set(fs->csum_seed, ino, e->buf + off, fs->inode_size);
-	bdirty(fs, e);
+	uint32_t slot = off / fs->inode_size;   /* of 32 at most, 128-byte inodes in a 4 KB block */
+	e->csum_inos |= 1u << slot;
+	bdirty_csum(fs, e, CSUM_INODES, ino - slot);
 	bput(fs, e);
 	return 0;
 }
@@ -2078,33 +2157,18 @@ static void bgd_set_itable_unused(ext2_fs_t *fs, ext2_bgd_t *b, uint32_t n)
 	if (fs->desc_size >= 64) b->bg_itable_unused_hi = (uint16_t)(n >> 16);
 }
 
-/* Group g's descriptor changed: its checksum first, as it goes to disk whole. */
-static void bgd_dirty(ext2_fs_t *fs, uint32_t g, ext2_bgd_t *bgd, bc_ent_t *be)
+/* A bitmap of group g changed, and with it the group's descriptor (in block be),
+ * which counts what is free and holds the bitmap's checksum. */
+static void bbitmap_dirty(ext2_fs_t *fs, uint32_t g, bc_ent_t *be, bc_ent_t *me)
 {
-	if (fs->csum) ext4_gd_csum_set(fs->csum_seed, g, (uint8_t *)bgd, fs->desc_size);
+	bdirty_csum(fs, me, CSUM_BBITMAP, g);
 	bdirty(fs, be);
 }
 
-/* A bitmap of group g changed. Its checksum lives in the descriptor, which
- * therefore changes with it (Linux: ext4_*_bitmap_csum_set, then
- * ext4_group_desc_csum_set). A block bitmap's sum covers clusters_per_group
- * bits, an inode bitmap's inodes_per_group. */
-static void bbitmap_dirty(ext2_fs_t *fs, uint32_t g, ext2_bgd_t *bgd, bc_ent_t *be, bc_ent_t *me)
+static void ibitmap_dirty(ext2_fs_t *fs, uint32_t g, bc_ent_t *be, bc_ent_t *me)
 {
-	if (fs->csum)
-		ext4_gd_block_bitmap_csum_set((uint8_t *)bgd, fs->desc_size,
-		                              ext4_bitmap_csum(fs->csum_seed, me->buf, fs->blocks_per_group / 8));
-	bdirty(fs, me);
-	bgd_dirty(fs, g, bgd, be);
-}
-
-static void ibitmap_dirty(ext2_fs_t *fs, uint32_t g, ext2_bgd_t *bgd, bc_ent_t *be, bc_ent_t *me)
-{
-	if (fs->csum)
-		ext4_gd_inode_bitmap_csum_set((uint8_t *)bgd, fs->desc_size,
-		                              ext4_bitmap_csum(fs->csum_seed, me->buf, fs->inodes_per_group / 8));
-	bdirty(fs, me);
-	bgd_dirty(fs, g, bgd, be);
+	bdirty_csum(fs, me, CSUM_IBITMAP, g);
+	bdirty(fs, be);
 }
 
 static int bgd_loc(void *ctx, uint32_t g, uint64_t loc[3])
@@ -2143,7 +2207,7 @@ static bc_ent_t *bbitmap_get(ext2_fs_t *fs, uint32_t g, ext2_bgd_t *bgd, bc_ent_
 		}
 		bgd_set_free_blocks(fs, bgd, (uint32_t)nfree);
 		bgd->bg_flags &= (uint16_t)~EXT4_BG_BLOCK_UNINIT;
-		bbitmap_dirty(fs, g, bgd, be, me);
+		bbitmap_dirty(fs, g, be, me);
 	}
 	ext2_free_page(tmp);
 	return me;
@@ -2202,13 +2266,13 @@ static uint32_t block_take(ext2_fs_t *fs, uint32_t g, uint32_t goal)
 		/* a damaged bitmap must not hand out the inode table */
 		kprintf(KERN_ERR "ext2: bitmap of group %u frees metadata, run e2fsck\n", g);
 		me->buf[i / 8] |= (1u << (i & 7));
-		bbitmap_dirty(fs, g, bgd, be, me);
+		bbitmap_dirty(fs, g, be, me);
 	}
 	uint32_t got = 0;
 	if (i < lim && !(me->buf[i / 8] & (1u << (i & 7)))) {
 		me->buf[i / 8] |= (1u << (i & 7));
 		bgd_set_free_blocks(fs, bgd, bgd_free_blocks(fs, bgd) - 1);
-		bbitmap_dirty(fs, g, bgd, be, me);
+		bbitmap_dirty(fs, g, be, me);
 		fs->free_blocks--;
 		fs->sb_dirty = 1;
 		got = g * fs->blocks_per_group + fs->first_data_block + i;
@@ -2303,7 +2367,7 @@ static uint32_t alloc_inode(ext2_fs_t *fs, uint32_t pref_group, int isdir)
 			/* never a reserved inode, such as the journal's */
 			kprintf(KERN_ERR "ext2: inode bitmap frees reserved inode %u, run e2fsck\n", i + 1);
 			me->buf[i / 8] |= (1u << (i & 7));
-			ibitmap_dirty(fs, g, bgd, be, me);
+			ibitmap_dirty(fs, g, be, me);
 			i = first_clear(me->buf, i + 1, fs->inodes_per_group);
 		}
 		uint32_t ino = 0;
@@ -2325,7 +2389,7 @@ static uint32_t alloc_inode(ext2_fs_t *fs, uint32_t pref_group, int isdir)
 			}
 			bgd->bg_free_inodes_count_lo--;
 			if (isdir) bgd->bg_used_dirs_count_lo++;
-			ibitmap_dirty(fs, g, bgd, be, me);
+			ibitmap_dirty(fs, g, be, me);
 			fs->free_inodes--;
 			fs->sb_dirty = 1;
 			ino = g * fs->inodes_per_group + i + 1;
@@ -2355,7 +2419,7 @@ static void free_inode(ext2_fs_t *fs, uint32_t ino, int isdir)
 		me->buf[bit / 8] &= ~(1u << (bit & 7));
 		bgd->bg_free_inodes_count_lo++;
 		if (isdir && bgd->bg_used_dirs_count_lo) bgd->bg_used_dirs_count_lo--;
-		ibitmap_dirty(fs, g, bgd, be, me);
+		ibitmap_dirty(fs, g, be, me);
 		bput(fs, me);
 		fs->free_inodes++;
 		fs->sb_dirty = 1;
@@ -2574,8 +2638,7 @@ static void ext_put(ext4_extent_t *x, uint32_t lbn, uint64_t b)
 
 static void ext_block_dirty(ext2_fs_t *fs, uint32_t ino, const ext2_inode_t *in, bc_ent_t *e)
 {
-	if (fs->csum) ext4_extent_block_csum_set(ino_seed(fs, ino, in), e->buf, fs->block_size);
-	bdirty(fs, e);
+	bdirty_csum(fs, e, CSUM_EXTENT, ino_seed(fs, ino, in));
 }
 
 /* Logical block lbn, past every block mapped, of an extent-mapped inode gets a
@@ -3346,8 +3409,7 @@ static void xattr_release(ext2_fs_t *fs, ext2_inode_t *in)
 		return;
 	}
 	h[1]--;
-	if (fs->csum) ext4_xattr_block_csum_set(fs->csum_seed, acl, e->buf, fs->block_size);
-	bdirty(fs, e);
+	bdirty_csum(fs, e, CSUM_XATTR, 0);
 	bput(fs, e);
 }
 
@@ -3389,6 +3451,26 @@ static bc_ent_t *ino_zero_block(ext2_fs_t *fs, uint64_t phys, uint32_t lbn)
 	return e;
 }
 
+/* File block lbn's page, pinned, if the file has the block and the cache what is in it.
+ * Pinned while it is the file's, it is the file's or nobody's after that, whatever a
+ * truncate does. */
+static bc_ent_t *file_page(ext2_fs_t *fs, ext2_inode_t *in, uint32_t lbn)
+{
+	mutex_lock(&fs->lock);
+	uint64_t phys = inode_map_block(fs, in, lbn);
+	uint64_t f = spin_lock_irq(&fs->cache_lock);
+	bc_ent_t *e = phys ? bc_find(fs, phys) : NULL;
+	if (e && !e->valid) e = NULL;
+	if (e) {
+		e->pins++;
+		lru_unlink(fs, e);
+		lru_front(fs, e);
+	}
+	spin_unlock_irq(&fs->cache_lock, f);
+	mutex_unlock(&fs->lock);
+	return e;
+}
+
 static ssize_t ext2_write(vfs_file_t *f, const void *buf, size_t len)
 {
 	if (!len) return 0;
@@ -3411,13 +3493,26 @@ static ssize_t ext2_write(vfs_file_t *f, const void *buf, size_t len)
 		uint32_t chunk = fs->block_size - boff;
 		if (chunk > (uint32_t)(len - done)) chunk = (uint32_t)(len - done);
 
-		/* The bytes are fetched before anything changes: the caller's memory may
+		/* Over what the file has, and the cache too, the bytes go where they belong at
+		 * once. A fault leaves those before it there, as with Linux, and none past the
+		 * end of the file, where a later extension must find zeros. */
+		bc_ent_t *e = pos + chunk <= ino_size(in) ? file_page(fs, in, lbn) : NULL;
+		if (e) {
+			long bad = fop_copy_from(e->buf + boff, src + done, chunk);
+			e->data = 1;
+			bdirty(fs, e);
+			bput(fs, e);
+			if (bad) { err = -14; break; }
+			pos  += chunk;
+			done += chunk;
+			continue;
+		}
+		/* Else the bytes are fetched before anything changes: the caller's memory may
 		 * fault, on this very file even, and a fault half way changes nothing. */
 		if (chunk > sizeof few && !page && !(page = ext2_alloc_page())) { err = -ENOMEM; break; }
 		uint8_t *got = chunk > sizeof few ? page : few;
 		if (fop_copy_from(got, src + done, chunk) != 0) { err = -14; break; }
 
-		bc_ent_t *e = NULL;
 		mutex_lock(&fs->lock);
 		uint64_t phys;
 		int created, fresh = 0;
@@ -3768,18 +3863,25 @@ static uint32_t dir_ino(const ext2_inode_t *dir)
 	return ((const ext2_inode_priv_t *)((const char *)dir - __builtin_offsetof(ext2_inode_priv_t, raw)))->ino;
 }
 
-/* Block lbn of directory dino is about to go to disk: its checksum, in the
- * tail of a leaf, in the dx_tail of an htree root or node (Linux's
- * ext4_handle_dirty_dirblock / ext4_handle_dirty_dx_node). */
-static void dir_block_csum(ext2_fs_t *fs, uint32_t dino, const ext2_inode_t *dir, uint32_t lbn, uint8_t *buf)
+/* Block lbn of directory dino changed. Its checksum goes in the tail of a leaf,
+ * in the dx_tail of an htree root or node (Linux's ext4_handle_dirty_dirblock /
+ * ext4_handle_dirty_dx_node). */
+static void dir_block_dirty(ext2_fs_t *fs, uint32_t dino, const ext2_inode_t *dir, uint32_t lbn, bc_ent_t *e)
 {
-	if (!fs->csum) return;
-	uint32_t seed = ino_seed(fs, dino, dir);
-	const ext2_dirent_t *de = (const ext2_dirent_t *)buf;
+	const ext2_dirent_t *de = (const ext2_dirent_t *)e->buf;
 	int dx = (dir->i_flags & EXT4_INDEX_FL) && (lbn == 0 || (!de->inode && de->rec_len == fs->block_size));
-	if (dx ? ext4_dx_csum_set(seed, buf, fs->block_size) : ext4_dirblock_csum_set(seed, buf, fs->block_size))
-		kprintf(KERN_WARN "ext2: directory %u block %u has no checksum %s, run e2fsck\n",
-		        dino, lbn, dx ? "in its index" : "tail");
+	bdirty_csum(fs, e, dx ? CSUM_DX : CSUM_DIR, ino_seed(fs, dino, dir));
+}
+
+/* the same for new contents of the whole block, which is phys on disk */
+static void dir_block_write(ext2_fs_t *fs, uint32_t dino, const ext2_inode_t *dir, uint32_t lbn,
+                            uint64_t phys, const uint8_t *buf)
+{
+	bc_ent_t *e = bnew(fs, phys);
+	if (!e) return;
+	memcpy(e->buf, buf, fs->block_size);
+	dir_block_dirty(fs, dino, dir, lbn, e);
+	bput(fs, e);
 }
 
 /* The largest record a new name could take in a directory block: what
@@ -4056,8 +4158,7 @@ static int dir_drop_index(ext2_fs_t *fs, uint32_t dino, ext2_inode_t *dir)
 			continue;                             /* a leaf */
 		}
 		ext4_dirent_tail_init(blk, bs);
-		dir_block_csum(fs, dino, dir, lbn, blk);
-		write_block(fs, phys, blk);
+		dir_block_write(fs, dino, dir, lbn, phys, blk);
 	}
 	ext2_free_page(blk);
 	return 0;
@@ -4116,8 +4217,7 @@ static int dir_add_entry(ext2_fs_t *fs, uint32_t dir_ino, ext2_inode_t *dir_in,
 				de->name_len  = nlen;
 				de->file_type = ftype;
 				memcpy(de->name, name, nlen);
-				dir_block_csum(fs, dir_ino, dir_in, lbn, blk);
-				write_block(fs, phys, blk);
+				dir_block_write(fs, dir_ino, dir_in, lbn, phys, blk);
 				if (dh && (dh_insert(fs, dh, dh_name_hash(name, nlen), lbn * fs->block_size + off) ||
 				           dh_set_room(fs, dh, lbn, dh_block_room(fs, blk))))
 					dh_drop(fs, dp);
@@ -4145,8 +4245,7 @@ static int dir_add_entry(ext2_fs_t *fs, uint32_t dir_ino, ext2_inode_t *dir_in,
 	de->file_type = ftype;
 	memcpy(de->name, name, nlen);
 	if (fs->csum) ext4_dirent_tail_init(blk, fs->block_size);
-	dir_block_csum(fs, dir_ino, dir_in, nblk, blk);
-	write_block(fs, phys, blk);
+	dir_block_write(fs, dir_ino, dir_in, nblk, phys, blk);
 
 	dir_in->i_size_lo = (uint32_t)(dsz + fs->block_size);
 	if (dh && (dh_set_room(fs, dh, nblk, (uint16_t)(end - need)) ||
@@ -4195,8 +4294,7 @@ static uint32_t dir_remove_entry(ext2_fs_t *fs, ext2_inode_t *dir_in, const char
 					de->inode = 0; /* mark as deleted */
 				}
 				/* a leaf only, so an htree stays valid, as with Linux's ext4 */
-				dir_block_csum(fs, dp->ino, dir_in, lbn, blk);
-				write_block(fs, phys, blk);
+				dir_block_write(fs, dp->ino, dir_in, lbn, phys, blk);
 				if (dh && !only) {   /* the hash said there was no such name */
 					kprintf(KERN_ERR "ext2: directory %u: hash missed '%s' on removal\n", dp->ino, name);
 					dh_drop(fs, dp);
@@ -4661,9 +4759,7 @@ static int ext2_mkdir(vfs_inode_t *dir, const char *name, mode_t mode)
 	dotdot->name[0]   = '.';
 	dotdot->name[1]   = '.';
 	if (fs->csum) ext4_dirent_tail_init(e->buf, fs->block_size);
-	dir_block_csum(fs, p->ino, &p->raw, 0, e->buf);
-
-	bdirty(fs, e);
+	dir_block_dirty(fs, p->ino, &p->raw, 0, e);
 	bput(fs, e);
 
 	p->raw.i_size_lo = fs->block_size;
@@ -4734,8 +4830,7 @@ static int dir_retarget(ext2_fs_t *fs, ext2_inode_t *dir, const char *name, uint
 			    memcmp(de->name, name, nlen) == 0) {
 				de->inode = ino;
 				de->file_type = ftype;
-				dir_block_csum(fs, dir_ino(dir), dir, lbn, e->buf);
-				bdirty(fs, e);
+				dir_block_dirty(fs, dir_ino(dir), dir, lbn, e);
 				bput(fs, e);
 				return 0;
 			}
@@ -4798,8 +4893,7 @@ static void dir_set_dotdot(ext2_fs_t *fs, ext2_inode_priv_t *p, uint32_t parent)
 		ext2_dirent_t *dd = (ext2_dirent_t *)(e->buf + first);
 		dd->inode = parent;
 		/* in an htree this is the root, whose dx_tail sum covers .. too */
-		dir_block_csum(fs, p->ino, &p->raw, 0, e->buf);
-		bdirty(fs, e);
+		dir_block_dirty(fs, p->ino, &p->raw, 0, e);
 	}
 	bput(fs, e);
 }

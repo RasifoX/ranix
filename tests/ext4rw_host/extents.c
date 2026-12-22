@@ -26,6 +26,7 @@ int  host_log_full(void);
 void host_power_off(int failed);
 extern void (*host_meanwhile)(void), (*host_unlocked)(void);
 extern int  host_fault;
+extern uint64_t host_writes, host_summed;
 const char *host_stage(void);
 long host_model_load(const char *name, void **data);
 int  host_model_save(const char *name, const void *data, size_t size);
@@ -297,6 +298,44 @@ static void st_new(void)
 	CHECK(a->vi->size == 0, "an empty file", a->vi->size);
 }
 
+/* A checksum is of what goes to the disk, so what is summed follows the blocks
+ * written, not the changes made to them: a file written in one go, then 200 made.
+ * Summed at every change, the block bitmap alone came to more than the file. */
+static void sums_since(uint64_t w0, uint64_t s0, const char *what)
+{
+	CHECK(ext2_sync_all() == 0, "sync", 0);
+	uint64_t w = (host_writes - w0) * 512, s = host_summed - s0;
+	if (s * 4 < w) return;
+	host_say(what); host_say(": ");
+	CHECK(0, "bytes summed for every 100 written, 25 at most", s * 100 / (w ? w : 1));
+}
+
+static void st_sums(void)
+{
+	mfile_t *m = mf_new("e_sums");
+	uint64_t w0 = host_writes, s0 = host_summed;
+	while (m->n < 12u << 20) mf_write(m, m->n, sizeof wbuf);
+	sums_since(w0, s0, "a file of 12 MB");
+	mf_trunc(m, 0);
+	char name[] = "s000";
+	w0 = host_writes; s0 = host_summed;
+	for (int i = 0; i < 200; i++) {
+		name[1] = (char)('0' + i / 100); name[2] = (char)('0' + i / 10 % 10); name[3] = (char)('0' + i % 10);
+		CHECK(R->iops->create(R, name, 0644) == 0, "create", i);
+		vfs_file_t f;
+		memset(&f, 0, sizeof f);
+		f.inode = look(R, name);
+		f.inode->fops->open(f.inode, &f, O_RDWR);
+		CHECK(f.inode->fops->write(&f, wbuf, 16384) == 16384, "write", i);
+		f.inode->fops->close(&f);
+	}
+	sums_since(w0, s0, "200 files made");
+	for (int i = 0; i < 200; i++) {
+		name[1] = (char)('0' + i / 100); name[2] = (char)('0' + i / 10 % 10); name[3] = (char)('0' + i % 10);
+		CHECK(R->iops->unlink(R, name) == 0, "unlink", i);
+	}
+}
+
 /* What fsync promises, for the power cuts of run.sh: see promise.h. Meanwhile
  * directories and split extent trees come and go, so that blocks pass from
  * metadata to file contents and back. */
@@ -538,6 +577,30 @@ static void st_fault(void)
 	host_fault = 1;
 	w = mf_pwrite(m, m->n + 5 * bsz, b, bsz);
 	CHECK(w == -EFAULT, "a write far past the end that faults", w);
+	mf_compare(m);
+
+	/* A block in memory may have the bytes before the fault, and only those. */
+	m = mf_new("e_fault");
+	mf_write(m, 0, 3 * bsz + 10);
+	mf_compare(m);
+	host_fault = 2;
+	w = mf_pwrite(m, 0, b, 2 * bsz);
+	CHECK(w == (long)bsz, "a write over memory that faults in its second block", w);
+	vfs_file_t f;
+	memset(&f, 0, sizeof f);
+	f.inode = m->vi;
+	f.pos = (off_t)bsz;
+	CHECK(m->vi->fops->read(&f, rbuf, bsz) == (ssize_t)bsz, "read", 0);
+	for (uint32_t i = 0; i < bsz; i++) {
+		if (rbuf[i] == b[bsz + i]) m->d[bsz + i] = rbuf[i];
+		else if (rbuf[i] != m->d[bsz + i]) { CHECK(0, "a byte that is neither the write's nor the file's", i); break; }
+	}
+	mf_compare(m);
+	/* across the end: what is past it stays zeros for the file to grow over */
+	host_fault = 1;
+	w = mf_pwrite(m, 3 * bsz + 5, b, bsz - 5);
+	CHECK(w == -EFAULT, "a write across the end that faults", w);
+	mf_trunc(m, 4 * bsz);
 	mf_compare(m);
 }
 
@@ -904,6 +967,7 @@ static void st_write_full(void)
 static int run_stage(const char *s)
 {
 	if (!strcmp(s, "new")) st_new();
+	else if (!strcmp(s, "sums")) st_sums();
 	else if (!strcmp(s, "promise")) st_promise();
 	else if (!strcmp(s, "logend")) st_logend();
 	else if (!strcmp(s, "removed")) st_removed();

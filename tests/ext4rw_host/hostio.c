@@ -44,7 +44,9 @@ static void log_rec(uint64_t kind, uint64_t a, uint64_t b, const void *data, uin
 	if (!wlog) return;
 	if (fwrite(h, sizeof h, 1, wlog) != 1 || (n && fwrite(data, n, 1, wlog) != 1)) { perror("EXT4RW_LOG"); exit(3); }
 }
-void host_flush(void) { log_rec('F', 0, 0, NULL, 0); }
+static uint64_t unflushed;   /* writes since the last flush */
+static int      early;
+void host_flush(void) { unflushed = 0; log_rec('F', 0, 0, NULL, 0); }
 void host_mark(uint64_t a, uint64_t b) { log_rec('M', a, b, NULL, 0); }
 
 /* Whether a commit has filled the log to its last block: the superblock written
@@ -55,7 +57,12 @@ static void log_watch(const uint8_t *b)
 {
 	if (be32_at(b) != 0xC03B3998u) return;
 	uint32_t type = be32_at(b + 4), len = be32_at(b + 16), first = be32_at(b + 20), start = be32_at(b + 28);
-	if (type == 2) committed = 1;
+	if (type == 2) {
+		committed = 1;
+		/* What it commits, contents too, must be there before it. No cut shows this
+		 * by chance: a log without some of its blocks fails its checksums. */
+		if (unflushed && !early++) printf("FAIL: a commit block goes to the disk with %llu writes before it not flushed\n", (unsigned long long)unflushed);
+	}
 	if (type != 4) return;
 	if (committed && (start == first || start >= len)) log_full = 1;
 	committed = 0;
@@ -66,7 +73,7 @@ int host_log_full(void) { return log_full; }
 void host_power_off(int failed)
 {
 	if (wlog && fclose(wlog)) { perror("EXT4RW_LOG"); exit(2); }
-	exit(failed ? 1 : 0);
+	exit(failed || early ? 1 : 0);
 }
 
 int host_io(int write, uint64_t off, void *buf, uint64_t len)
@@ -74,6 +81,7 @@ int host_io(int write, uint64_t off, void *buf, uint64_t len)
 	if (off + len > img_size) return -5;
 	if (write) {
 		log_watch(buf);
+		unflushed++;
 		log_rec('W', off, len, buf, len);
 	}
 	ssize_t r = write ? pwrite(img_fd, buf, len, (off_t)off) : pread(img_fd, buf, len, (off_t)off);
@@ -157,7 +165,7 @@ int main(int argc, char **argv)
 	img_size = (uint64_t)lseek(img_fd, 0, SEEK_END);
 	quiet_log = getenv("EXT4RW_QUIET") != NULL;
 	if (getenv("EXT4RW_LOG") && !(wlog = fopen(getenv("EXT4RW_LOG"), "w"))) { perror("EXT4RW_LOG"); return 2; }
-	int r = ext4rw_scenario(img_size / 512, mode);
+	int r = ext4rw_scenario(img_size / 512, mode) || early;
 	if (wlog && fclose(wlog)) { perror("EXT4RW_LOG"); return 2; }
 	if (fsync(img_fd)) r = 1;
 	close(img_fd);

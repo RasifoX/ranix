@@ -36,6 +36,14 @@ int   host_crash_after(void);
 
 volatile uint64_t kernel_ticks;
 uint64_t host_writes;   /* sectors written: a read-only mount must leave it 0 */
+uint64_t host_summed;   /* bytes that went through crc32c (run.sh links with --wrap) */
+
+uint32_t __real_crc32c_update(uint32_t crc, const void *buf, size_t len);
+uint32_t __wrap_crc32c_update(uint32_t crc, const void *buf, size_t len)
+{
+	host_summed += len;
+	return __real_crc32c_update(crc, buf, len);
+}
 
 int block_read(block_device_t *dev, uint64_t lba, void *buf, uint64_t count)
 {

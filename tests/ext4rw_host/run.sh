@@ -5,7 +5,7 @@
 # after its writes e2fsck -fn must find nothing and tests/host_ext4csum.c must
 # match every metadata checksum. Images from mkfs.ext4 (metadata_csum, 1k and
 # 4k blocks, a checksum seed, the orphan file if this mkfs has it), ext4
-# without checksums, ext3; and two that must stay read-only and untouched.
+# without checksums, without a log, ext3; and two that must stay read-only and untouched.
 # Needs e2fsprogs; SKIP without. TMPDIR: where the images go.
 set -e
 D=$(cd "$(dirname "$0")" && pwd)
@@ -35,7 +35,7 @@ for f in kernel/fs/ext2.c kernel/fs/ext4_csum.c kernel/lib/crc32c.c tests/ext4rw
 	$CC $K $SAN -c "$T/$f" -o "$O/$(basename "$f" .c).o"
 done
 $CC -std=gnu11 -O1 -g -Wall $SAN -c "$D/hostio.c" -o "$O/hostio.o"
-$CC $SAN "$O"/ext2.o "$O"/ext4_csum.o "$O"/crc32c.o "$O"/kstubs.o "$O"/scenario.o "$O"/extents.o "$O"/hostio.o -o "$O/ext4rw"
+$CC $SAN -Wl,--wrap=crc32c_update "$O"/ext2.o "$O"/ext4_csum.o "$O"/crc32c.o "$O"/kstubs.o "$O"/scenario.o "$O"/extents.o "$O"/hostio.o -o "$O/ext4rw"
 $CC -std=gnu11 -O2 -Wall "$D/cutpower.c" -o "$O/cutpower"
 $CC -std=gnu11 -O2 -Wall -DHOST_TEST -I"$T" -I"$T/include" "$T/tests/host_ext4csum.c" "$T/kernel/fs/ext4_csum.c" \
 	"$T/kernel/lib/crc32c.c" -o "$O/ext4csum"
@@ -95,6 +95,8 @@ variant ext4-1k       csum  mkfs.ext4 -q -F -b 1024
 variant ext4-4k       csum  mkfs.ext4 -q -F -b 4096
 variant ext4-seed     csum  mkfs.ext4 -q -F -b 1024 -O metadata_csum_seed
 variant ext4-orphanfile csum mkfs.ext4 -q -F -b 1024 -O orphan_file,metadata_csum_seed
+variant ext4-nolog    csum  mkfs.ext4 -q -F -b 4096 -O ^has_journal
+variant ext4-nolog-1k csum  mkfs.ext4 -q -F -b 1024 -O ^has_journal
 variant ext4-nocsum   plain mkfs.ext4 -q -F -b 1024 -O ^metadata_csum,^uninit_bg
 variant ext3          plain mkfs.ext3 -q -F -b 1024
 variant ext4-quota    ro    mkfs.ext4 -q -F -b 1024 -O quota
@@ -368,7 +370,7 @@ estages() {   # name mkfs-args size: the stages, with the depth the tree must ha
 	BSZ=$(dumpe2fs -h "$img" 2>/dev/null | awk '/^Block size:/ { print $3 }')
 	echo "[$name]"
 	case $name in ext3*) export EXT4RW_NOEXT=1 ;; *) unset EXT4RW_NOEXT ;; esac
-	estage "$img" "$name" new || return 0
+	estage "$img" "$name" new sums || return 0
 	if [ -z "$EXT4RW_NOEXT" ]; then
 		fl=extent
 		debugfs -R "stat /e_5k" "$img" 2>/dev/null | grep -q "Flags: 0x80000" || fl=none
@@ -415,6 +417,7 @@ elinux() {   # name image
 estages ext4x-1k       64M mkfs.ext4 -q -F -b 1024
 estages ext4x-4k       64M mkfs.ext4 -q -F -b 4096
 estages ext4x-seed-1k  64M mkfs.ext4 -q -F -b 1024 -O metadata_csum_seed
+estages ext4x-nolog    64M mkfs.ext4 -q -F -b 4096 -O ^has_journal
 estages ext4x-nocsum   64M mkfs.ext4 -q -F -b 1024 -O ^metadata_csum,^uninit_bg
 estages ext3x-1k       64M mkfs.ext3 -q -F -b 1024
 # a full disk, and a file that another thread cuts in the middle of a write to it
