@@ -2381,6 +2381,17 @@ static vfs_fops_t procfs_dir_fops = { 0 };
 static uint64_t   proc_ino_next = 1ULL << 32;
 static spinlock_t proc_ino_lock = SPINLOCK_INIT;
 
+/* A name that is a number as this directory would list it: digits, no zero in
+ * front, no more than an int holds. Else -1. */
+static int proc_name_num(const char *name)
+{
+	int64_t v = 0;
+	if (name[0] == '0' && name[1]) return -1;
+	const char *c = name;
+	for (; *c >= '0' && *c <= '9' && v <= 0x7fffffff; c++) v = v * 10 + (*c - '0');
+	return c == name || *c || v > 0x7fffffff ? -1 : (int)v;
+}
+
 static uint64_t proc_ino_alloc(void)
 {
 	uint64_t f = spin_lock_irq(&proc_ino_lock);
@@ -2727,11 +2738,10 @@ static vfs_inode_t *procfs_fddir_lookup(vfs_inode_t *dir, const char *name)
 {
 	procfs_fddir_priv_t *pp = dir->priv;
 	int pid = pp ? pp->pid : 0;
-	int fd_n = 0; const char *s = name;
-	if (!*s) return NULL;
+	int fd_n = proc_name_num(name);
+	if (!*name) return NULL;
 	if (!procfs_fds_visible(pid)) { vfs_walk_refuse(EACCES); return NULL; }   /* Linux: EACCES */
-	while (*s >= '0' && *s <= '9') { fd_n = fd_n * 10 + (*s - '0'); s++; }
-	if (*s) return NULL;
+	if (fd_n < 0) return NULL;
 	int self = (pid == 0);
 	fd_table_t *fds = self ? task_current()->fds : proc_get_fds((pid_t)pid);
 	if (!fds) return NULL;
@@ -2937,11 +2947,10 @@ static vfs_inode_t *procfs_fdinfodir_lookup(vfs_inode_t *dir, const char *name)
 {
 	procfs_fddir_priv_t *pp = dir->priv;
 	int pid = pp ? pp->pid : 0;
-	int fd_n = 0; const char *s = name;
-	if (!*s) return NULL;
+	int fd_n = proc_name_num(name);
+	if (!*name) return NULL;
 	if (!procfs_fds_visible(pid)) { vfs_walk_refuse(EACCES); return NULL; }
-	while (*s >= '0' && *s <= '9') { fd_n = fd_n * 10 + (*s - '0'); s++; }
-	if (*s) return NULL;
+	if (fd_n < 0) return NULL;
 	fd_table_t *fds = procfs_fds_get(pid);
 	if (!fds) return NULL;
 	vfs_inode_t *ret = fd_get_raw(fds, fd_n) ? procfs_fdinfo_inode(pid, fd_n) : NULL;
@@ -4054,12 +4063,8 @@ static vfs_inode_t *procfs_taskdir_lookup(vfs_inode_t *dir, const char *name)
 {
 	procfs_piddir_priv_t *pp = dir->priv;
 	if (!pp) return NULL;
-	int tid = 0;
-	for (const char *c = name; *c; c++) {
-		if (*c < '0' || *c > '9') return NULL;
-		tid = tid * 10 + (*c - '0');
-	}
-	process_t *t = proc_get((pid_t)tid);
+	int tid = proc_name_num(name);
+	process_t *t = tid > 0 ? proc_get((pid_t)tid) : NULL;
 	if (!t) return NULL;
 	/* a thread that has exited is gone from task/, though its slot may wait
 	 * to be reaped: Chromium stops a thread and polls for task/<tid> to vanish */
@@ -5739,10 +5744,10 @@ static vfs_inode_t *procfs_root_lookup(vfs_inode_t *dir, const char *name)
 		}
 
 	/* numeric PID dirs: the name is a pid as seen in the caller's pid namespace;
-	 * translate it to the global task (and reject pids not visible in this ns). */
-	int vnr = 0; const char *p = name;
-	while (*p >= '0' && *p <= '9') { vnr = vnr * 10 + (*p - '0'); p++; }
-	if (*p == '\0' && p != name) {
+	 * translate it to the global task (and reject pids not visible in this ns).
+	 * The idle task, pid 0, is none: it runs when no process does. */
+	int vnr = proc_name_num(name);
+	if (vnr > 0) {
 		process_t *tp = pidns_find(current_pid_ns(), vnr);
 		if (!tp) return NULL;
 		return procfs_piddir_inode((int)tp->pid);
@@ -5801,6 +5806,7 @@ static int procfs_root_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out
 		if (vnr <= 0) {
 			if (cur_ns != &init_pid_ns) continue;   /* not visible in this ns */
 			vnr = (int)p->pid;                      /* root ns sees every task */
+			if (vnr <= 0) continue;                 /* but the idle one, as the lookup */
 		}
 		{
 			out->ino      = 0x8000 + (uint64_t)vnr * 100 + 50;
@@ -5808,8 +5814,7 @@ static int procfs_root_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out
 			out->next_off = ROOT_FILES_N + ROOT_DIRS_N + (uint32_t)i + 1;
 			char tmp[16]; int ti = 0;
 			uint32_t v = (uint32_t)vnr;
-			if (v == 0) { tmp[ti++] = '0'; }
-			else { char rev[10]; int ri = 0; while (v) { rev[ri++] = '0' + (v % 10); v /= 10; } for (int j = ri-1; j >= 0; j--) tmp[ti++] = rev[j]; }
+			{ char rev[10]; int ri = 0; while (v) { rev[ri++] = '0' + (v % 10); v /= 10; } for (int j = ri-1; j >= 0; j--) tmp[ti++] = rev[j]; }
 			memcpy(out->name, tmp, ti); out->name[ti] = '\0';
 			return 0;
 		}
