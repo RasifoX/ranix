@@ -47,6 +47,7 @@ check "c-ptsmode"           "OK"                 "$(timeout 30 /bin/test_ptsmode
 check "c-loadavg"           "OK"                 "$(timeout 30 /bin/test_loadavg 2>&1 | last)"
 check "c-loadavgfields"     "OK"                 "$(timeout 30 /bin/test_loadavgfields 2>&1 | last)"
 check "c-autoreap"          "OK"                 "$(timeout 30 /bin/test_autoreap 2>&1 | last)"
+check "c-waitkthread"       "OK"                 "$(timeout 30 /bin/test_waitkthread 2>&1 | last)"
 check "c-vforkvm"           "OK"                 "$(timeout 30 /bin/test_vforkvm 2>&1 | last)"
 check "c-memfdhuge"         "OK"                 "$(timeout 30 /bin/test_memfdhuge 2>&1 | last)"
 check "c-niceshare"         "OK"                 "$(timeout 30 /bin/test_niceshare 2>&1 | last)"

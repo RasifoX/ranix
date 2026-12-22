@@ -88,11 +88,13 @@ pid_t proc_create(const char *name, void (*fn)(void))
 	p->start_tick = kernel_ticks;
 	p->start_boot_ns = clock_boottime_ns();
 
-	process_t *current = task_current();
-	p->ppid  = current ? current->pid : 0;
+	/* Nobody's child and root's, whoever's call it is that needs the thread
+	 * (Linux: kthreadd's). As a child of that program it never exits: the
+	 * program's wait() for its last child would not return. */
+	p->ppid  = 0;
 	p->state = PROC_READY;
-	p->uid   = current ? current->uid : 0;
-	p->gid   = current ? current->gid : 0;
+	p->uid   = 0;
+	p->gid   = 0;
 	p->entry = fn;
 	p->kthread = 1;   /* until an exec makes it a program (init) */
 	p->ticks_remaining = sched_quantum_val;
