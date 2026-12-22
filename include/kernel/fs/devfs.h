@@ -28,6 +28,11 @@ void devfs_set_hidden(const char *name, int hidden);
 /* a node added at run time (a pty's /dev/pts/N), hidden until shown; never removed */
 void *devfs_node_add(const char *name, mode_t mode, dev_t rdev, vfs_fops_t *fops);
 void  devfs_node_set_hidden(void *node, int hidden);
+/* A node of a device that comes and goes (kernel/device.c); path is copied. Its
+ * fops find the device by the inode's rdev: an inode or a mknod copy can outlive
+ * the device. devfs_del takes the node away if path still is device rdev. */
+void devfs_add(const char *path, mode_t mode, gid_t gid, dev_t rdev, vfs_fops_t *fops);
+void devfs_del(const char *path, dev_t rdev);
 /* stat of the nodes of a major asks attr for their owner and mode (a pty's
  * slave: whoever opened its master, 0620 group tty, as devpts) */
 void devfs_set_major_attr(unsigned major, void (*attr)(dev_t rdev, vfs_stat_t *out));

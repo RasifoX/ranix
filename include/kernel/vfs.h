@@ -1068,6 +1068,8 @@ int drm_sysfs_platform(void);
  * directory of PCI function bdf (bus << 8 | dev << 3 | fn) in /sys/devices,
  * its length or -1 */
 vfs_inode_t *sysfs_link(const char *from, const char *to);
+/* the text of that link into buf: 0 or -ENAMETOOLONG */
+int sysfs_relpath(const char *from, const char *to, char *buf, size_t sz);
 /* kernel/fs/sysfs.c: /sys/devices/virtual's entries past input/ (block, net) */
 vfs_inode_t *sysfs_virtual_lookup(const char *name);
 int sysfs_virtual_readdir(uint32_t idx, vfs_dirent_t *out);

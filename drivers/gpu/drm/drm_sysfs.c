@@ -29,6 +29,7 @@
 #include <kernel/proc.h>
 #include <kernel/capabilities.h>
 #include <kernel/uevent.h>
+#include <kernel/device.h>
 #include "drm_priv.h"
 #include "i915/ranix_gt.h"
 
@@ -170,7 +171,10 @@ static vfs_inode_t *dir_lookup(vfs_inode_t *dir, const char *name)
 	const child_t *c = children(d, &n);
 	for (int i = 0; i < n; i++)
 		if (strcmp(child_name(&c[i]), name) == 0) return c[i].node >= L_FIRST ? mk_link(d, c[i].node) : mk(c[i].node);
-	if (d == N_DEVCHAR) return input_sysfs_devchar_lookup(name);   /* 13:M */
+	if (d == N_DEVCHAR) {                  /* 13:M, then what kernel/device.c's devices added */
+		vfs_inode_t *in = input_sysfs_devchar_lookup(name);
+		return in ? in : sysfs_dev_lookup("/dev/char", name);
+	}
 	return NULL;
 }
 
@@ -179,7 +183,11 @@ static int dir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 	int n;
 	const child_t *c = children((int)(uintptr_t)dir->priv, &n);
 	if ((int)idx >= n && (int)(uintptr_t)dir->priv == N_DEVCHAR) {   /* then the input nodes */
-		if (input_sysfs_devchar_readdir(idx - (uint32_t)n, out) != 0) return -1;
+		uint32_t at = idx - (uint32_t)n, ni = 0;
+		if (input_sysfs_devchar_readdir(at, out) != 0) {
+			while (input_sysfs_devchar_readdir(ni, out) == 0) ni++;
+			if (sysfs_dev_readdir("/dev/char", at - ni, out) != 0) return -1;
+		}
 		out->next_off = idx + 1;
 		return 0;
 	}

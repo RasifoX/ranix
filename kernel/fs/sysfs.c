@@ -46,6 +46,7 @@
 #include <kernel/mm/swap.h>
 #include <kernel/sleep.h>
 #include <kernel/uevent.h>
+#include <kernel/device.h>
 
 /* the PS/2 touchpad exists only on x86: weak, so NULL on arm */
 #pragma weak ps2_aux_report
@@ -1263,6 +1264,14 @@ static int parse_bdf(const char *s)
 	return pci_bdf_index(bdf) < 0 ? -1 : bdf;
 }
 
+/* a listing's entry idx taken from another list (r: that one's answer): the
+ * next one is idx + 1 here */
+static int after(int r, uint32_t idx, vfs_dirent_t *out)
+{
+	if (r == 0) out->next_off = idx + 1;
+	return r;
+}
+
 /* The function's directory below /sys: "/devices/pci0000:RR/<bridge>/.../<addr>",
  * its bridges outermost first. A loop of bridges (bus numbers a firmware got
  * wrong) is cut where it closes. Length, or -1 when it does not fit in cap. */
@@ -1290,7 +1299,7 @@ int sysfs_pci_devpath(int bdf, char *o, int cap)
  * "/a/b"): up to the nearest directory that holds both and lies above to,
  * then down. So card0's device link is "../../../0000:00:02.0", not "../..":
  * programs take the function's address from the link's last name. */
-static int sysfs_relpath(const char *from, const char *to, char *buf, size_t sz)
+int sysfs_relpath(const char *from, const char *to, char *buf, size_t sz)
 {
 	int nf = 0, nt = 0, common = 0;
 	for (const char *p = from; *p; p++) nf += *p == '/';
@@ -1502,8 +1511,15 @@ static int pcifn_slot(int bdf, int k, uint32_t *mode, char *name)
 		put_bdf(name, pci_bdf_at(j));
 		return 1;
 	}
+	/* the disks' directories, then what the devices of kernel/device.c added (sound/) */
 	vfs_dirent_t de;
-	if (blk_path_readdir(bdf + 1, "", 0, (uint32_t)(j - nf), &de)) return -1;
+	uint32_t at = (uint32_t)(j - nf), nb = 0;
+	if (blk_path_readdir(bdf + 1, "", 0, at, &de)) {
+		char dir[256];
+		while (!blk_path_readdir(bdf + 1, "", 0, nb, &de)) nb++;
+		if (sysfs_pci_devpath(bdf, dir, sizeof dir) < 0 || sysfs_dev_readdir(dir, at - nb, &de)) return -1;
+		*mode = de.mode;
+	}
 	memcpy(name, de.name, strlen(de.name) + 1);
 	return 1;
 }
@@ -1535,7 +1551,8 @@ static vfs_inode_t *sysfs_pcidev_entry_lookup(vfs_inode_t *dir, const char *name
 	int kid = parse_bdf(name);
 	if (kid >= 0 && pci_func_parent(pci_bdf_index(kid)) == pci_bdf_index(bdf))
 		return sysfs_dir(&sysfs_pcidev_entry_iops, kid);
-	return blk_path_lookup(bdf + 1, "", 0, name);   /* the way down to its disks */
+	vfs_inode_t *in = blk_path_lookup(bdf + 1, "", 0, name);   /* the way down to its disks */
+	return in ? in : sysfs_dev_lookup(me, name);
 }
 static int sysfs_pcidev_entry_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
@@ -1609,13 +1626,13 @@ static vfs_inode_t *sysfs_class_lookup(vfs_inode_t *dir, const char *name)
 	if (strcmp(name, "input") == 0) return input_sysfs_root("class/input");
 	if (strcmp(name, "tty") == 0) return sysfs_dir(&sysfs_ttyclass_iops, -1);
 	if (strcmp(name, "ieee80211") == 0) return sysfs_dir(&sysfs_phyclass_iops, -1);
-	return NULL;
+	return sysfs_dev_lookup("/class", name);
 }
 static int sysfs_class_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	(void)dir;
 	const char *names[] = { "net", "drm", "power_supply", "rtc", "block", "input", "tty", "ieee80211" };
-	if (idx >= 8) return -1;
+	if (idx >= 8) return after(sysfs_dev_readdir("/class", idx - 8, out), idx, out);
 	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
 	put_str(out->name, names[idx]); out->name[strlen(names[idx])] = '\0';
 	return 0;
@@ -2082,11 +2099,11 @@ vfs_inode_t *sysfs_virtual_lookup(const char *name)
 	if (strcmp(name, "block") == 0) return sysfs_dir(&sysfs_vblock_iops, -1);
 	if (strcmp(name, "net") == 0)   return sysfs_dir(&sysfs_netgrp_iops, 0);
 	if (strcmp(name, "ieee80211") == 0) return sysfs_dir(&sysfs_phyhome_iops, -1);
-	return NULL;
+	return sysfs_dev_lookup("/devices/virtual", name);
 }
 int sysfs_virtual_readdir(uint32_t idx, vfs_dirent_t *out)
 {
-	if (idx >= 3) return -1;
+	if (idx >= 3) return sysfs_dev_readdir("/devices/virtual", idx - 3, out);
 	out->ino = sys_ino_alloc(); out->mode = S_IFDIR | 0555;
 	put_str(out->name, virtual_names[idx]); out->name[strlen(virtual_names[idx])] = '\0';
 	return 0;

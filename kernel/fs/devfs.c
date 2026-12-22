@@ -586,6 +586,37 @@ void devfs_node_set_hidden(void *node, int hidden)
 	__atomic_store_n(&((devfs_entry_t *)node)->hidden, hidden, __ATOMIC_RELEASE);
 }
 
+/* The entry stays when its device leaves, hidden, and is taken again by the next
+ * device of that name: lookups walk the list without a lock, and the names a
+ * machine ever has are few. */
+void devfs_add(const char *path, mode_t mode, gid_t gid, dev_t rdev, vfs_fops_t *fops)
+{
+	size_t l = strlen(path);
+	uint64_t f = spin_lock_irq(&devfs_add_lock);
+	devfs_entry_t *e = devfs_list;
+	while (e && !(e->hidden && strcmp(e->name, path) == 0)) e = e->next;
+	spin_unlock_irq(&devfs_add_lock, f);
+	if (!e) {
+		char *name = kmalloc(l + 1);
+		if (!name) return;
+		memcpy(name, path, l + 1);
+		if (!(e = devfs_node_add(name, mode, rdev, fops))) { kfree(name); return; }
+	}
+	e->mode = mode;
+	e->uid = 0;
+	e->gid = gid;
+	e->rdev = rdev;
+	e->fops = fops;
+	e->ino = 0;                            /* another device: another inode number */
+	devfs_node_set_hidden(e, 0);
+}
+
+void devfs_del(const char *path, dev_t rdev)
+{
+	for (devfs_entry_t *e = devfs_list; e; e = e->next)
+		if (!e->hidden && e->rdev == rdev && strcmp(e->name, path) == 0) devfs_node_set_hidden(e, 1);
+}
+
 void devfs_set_hidden(const char *name, int hidden)
 {
 	for (devfs_entry_t *e = devfs_list; e; e = e->next)
@@ -602,7 +633,7 @@ void devfs_register_device(const char *name, mode_t mode, dev_t rdev, vfs_fops_t
 vfs_fops_t *devfs_fops_for_rdev(dev_t rdev, void **priv_out)
 {
 	for (devfs_entry_t *e = devfs_list; e; e = e->next)
-		if (e->rdev == rdev && (S_ISCHR(e->mode) || S_ISBLK(e->mode))) {
+		if (e->rdev == rdev && !e->hidden && (S_ISCHR(e->mode) || S_ISBLK(e->mode))) {
 			if (priv_out) *priv_out = e->priv;
 			return e->fops;
 		}
