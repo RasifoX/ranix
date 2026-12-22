@@ -190,8 +190,12 @@ def fail_main():
             say("BFERR a tmpfs file's fsync: %s" % e)
     m = mmap.mmap(os.open(top + "/k0", os.O_RDWR), 4096)
     for i in range(5):
+        os.pwrite(usb, os.urandom(4096), RAW)
         m[0:8] = os.urandom(8)
+        try:
             m.flush()
+        except OSError as e:
+            bad += 1
             say("BFERR other-disk msync %d: %s" % (i, e))
     try:
         os.fsync(usb)

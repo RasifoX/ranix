@@ -21,6 +21,8 @@
 #   merge   a merge conflict marker left in a file (a line opening with seven < or > and a space)
 #   stray   a patch or editor leftover (*.orig, *.rej, *.bak, *~, *.swp, .#*): a copy of a source
 #           that nobody builds or reads goes stale and gets published
+#   syntax  a Python or shell script that does not parse: a boot test that dies on its first line
+#           reads as one nobody ran
 #   init    the kernel CFLAGS lost -ftrivial-auto-var-init=zero, or kernel code opts a variable
 #           out of it (__attribute__((uninitialized))): stack bytes could reach user space
 #   overwrite with GATE_BASE=<tree before the change>: a userspace/test_*.c that exists in both trees
@@ -222,6 +224,13 @@ for q in sorted(t for t in tracked if t and t != 'tools/gate.sh' and not t.start
     if True:
         try: txt = open(q, encoding='utf-8').read()
         except (OSError, UnicodeDecodeError): continue
+        if q.endswith('.py'):
+            try: compile(txt, q, 'exec', dont_inherit=True)
+            except (SyntaxError, ValueError) as e: secret_bad.append(f'syntax\t{q}:{getattr(e, "lineno", 0)}   ({getattr(e, "msg", e)})')
+        elif q.endswith('.sh'):
+            sh = 'bash' if 'bash' in txt.split('\n', 1)[0] else 'sh'
+            e = subprocess.run([sh, '-n'], input=txt, capture_output=True, text=True)
+            if e.returncode: secret_bad.append(f'syntax\t{q}   ({e.stderr.strip().splitlines()[0] if e.stderr.strip() else "does not parse"})')
         for i, l in enumerate(txt.split('\n'), 1):
             if l.startswith(('<' * 7 + ' ', '>' * 7 + ' ', '|' * 7 + ' ')):
                 secret_bad.append(f'merge\t{q}:{i}   (merge conflict marker: resolve the conflict)')
