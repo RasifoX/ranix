@@ -1087,22 +1087,17 @@ static long do_mknod(const char *kp, mode_t mode, uint64_t dev)
 	return -EINVAL; /* not a node type */
 }
 
-static long sys_mknod(const char *path, mode_t mode, uint64_t dev)
-{
-	PATHBUF(kp);
-	if (!kp) return -ENOMEM;
-	int r = resolve_path(kp, -100 /*AT_FDCWD*/, path);
-	if (r) return r;
-	return do_mknod(kp, mode, dev);
-}
-
 static long sys_mknodat(int dirfd, const char *path, mode_t mode, uint64_t dev)
 {
 	PATHBUF(kp);
 	if (!kp) return -ENOMEM;
-	int r = resolve_path(kp, dirfd, path);
-	if (r) return r;
-	return do_mknod(kp, mode, dev);
+	int r = resolve_new_path(kp, dirfd, path, 0);
+	return r ? r : do_mknod(kp, mode, dev);
+}
+
+static long sys_mknod(const char *path, mode_t mode, uint64_t dev)
+{
+	return sys_mknodat(AT_FDCWD, path, mode, dev);
 }
 
 /* acct(2): name a file to append a record to for every process that ends in
@@ -1698,35 +1693,6 @@ static long sys_fallocate(int fd, int mode, off_t offset, off_t len)
 		return -EPERM;   /* a memfd sealed against growing */
 	vfs_remove_privs(in);   /* Linux file_modified: an allocation is a write */
 	return in->fops->fallocate(in, mode, (uint64_t)offset, (uint64_t)len);
-}
-
-#define RENAME_NOREPLACE 1
-#define RENAME_EXCHANGE  2
-#define RENAME_WHITEOUT  4
-
-static long sys_renameat2(int odfd, const char *op, int ndfd, const char *np, unsigned int flags)
-{
-	if (flags & ~(unsigned)(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT)) return -EINVAL;
-	if ((flags & RENAME_NOREPLACE) && (flags & RENAME_EXCHANGE)) return -EINVAL;
-	/* as Linux do_renameat2: a whiteout with an exchange is an invalid request
-	 * (EINVAL) before it is an unsupported one (LTP renameat201 case 6) */
-	if ((flags & RENAME_WHITEOUT) && (flags & RENAME_EXCHANGE)) return -EINVAL;
-	if (flags & RENAME_WHITEOUT) return -EOPNOTSUPP;   /* no overlay whiteouts */
-	if (!flags) return sys_renameat(odfd, op, ndfd, np);
-
-	/* NOREPLACE and EXCHANGE are one step in the filesystem (vfs_rename_flags):
-	 * the exchange was three renames through a temporary name, so a crash or
-	 * another task could see one name gone, and every error read ENOENT */
-	char *ko = kmalloc(PATH_MAX);
-	char *kn = kmalloc(PATH_MAX);
-	long ret;
-	int r;
-	if (!ko || !kn) ret = -ENOMEM;
-	else if ((r = resolve_path(ko, odfd, op)) || (r = resolve_path(kn, ndfd, np))) ret = r;
-	else ret = vfs_rename_flags(ko, kn, (flags & RENAME_EXCHANGE) ? VFS_RENAME_EXCHANGE : VFS_RENAME_NOREPLACE);
-	kfree(ko);
-	kfree(kn);
-	return ret;
 }
 
 static long sys_copy_file_range(int fd_in, off_t *off_in, int fd_out, off_t *off_out,

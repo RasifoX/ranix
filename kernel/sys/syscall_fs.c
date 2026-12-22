@@ -70,29 +70,35 @@ static int dirfd_base(process_t *p, int dirfd, char *base, vfs_dentry_t **top)
 /* resolve a (possibly dirfd-relative) user path to an absolute kernel path.
  * `out` must hold PATH_MAX bytes. A relative path is joined onto its base in a
  * heap scratch buffer so this stays a single PATH_MAX stack frame. */
-/* *slash (if given): did the caller's path end in '/'? resolve_path trims it
- * (mkdir, rename and the rest want the name), but a trailing slash also says
- * "a directory": Linux LOOKUP_DIRECTORY makes "file/" ENOTDIR for open and
- * stat, and open("new/", O_CREAT) EISDIR. 0 for "/" itself. Read off the copy
- * made here: copying the user's path a second time to look at its last byte
- * cost open and stat 250 ns each (c1023). */
-static int resolve_path_slash(char *out, int dirfd, const char *upath, int *slash)
+/* *end (if given): how the caller's path ends. The path is trimmed (mkdir, rename
+ * and the rest want the name), but its end says more: "x/" can only be a directory
+ * (Linux LOOKUP_DIRECTORY), and "." , ".." and "/" name no entry, so nothing there
+ * can be made, removed or renamed. Read off the copy made here: copying the user's
+ * path a second time to look at its last byte cost open and stat 250 ns each (c1023). */
+enum { PATH_END_SLASH = 1, PATH_END_DOT = 2, PATH_END_DOTDOT = 4, PATH_END_ROOT = 8 };
+#define PATH_END_NO_NAME (PATH_END_DOT | PATH_END_DOTDOT | PATH_END_ROOT)
+
+static int path_end_trim(char *p)
 {
-	if (slash) *slash = 0;
+	int end = path_trim_trailing_slash(p) ? PATH_END_SLASH : 0;
+	int n = (int)strlen(p);
+	if (n > 2 && p[n - 1] == '.' && p[n - 2] == '.' && p[n - 3] == '/') return end | PATH_END_DOTDOT;
+	if (n > 1 && p[n - 1] == '.' && p[n - 2] == '/') return end | PATH_END_DOT;
+	if (n == 1 && p[0] == '/') return PATH_END_ROOT;
+	if (p[0] == '.') return end | (n == 1 ? PATH_END_DOT : n == 2 && p[1] == '.' ? PATH_END_DOTDOT : 0);
+	return end;
+}
+
+static int resolve_path_end(char *out, int dirfd, const char *upath, int *end)
+{
+	*end = 0;
 	int r = copy_path_from_user(out, upath);
 	if (r) return r;
 	/* "" names nothing; joined onto the base it would silently mean the cwd */
 	if (!out[0]) return -ENOENT;
 	process_t *p = task_current();
-	if (out[0] == '/') {
-		int cut = path_trim_trailing_slash(out);
-		if (slash) *slash = cut;
-		return vfs_walk_from(p, NULL);
-	}
-	{
-		int n = (int)strlen(out);
-		if (slash) *slash = n > 0 && out[n - 1] == '/';
-	}
+	*end = path_end_trim(out);
+	if (out[0] == '/') return vfs_walk_from(p, NULL);
 	char *tmp = pathbuf_get();          /* the cache, as kp itself */
 	if (!tmp) return -ENOMEM;
 	vfs_dentry_t *top = NULL;
@@ -105,55 +111,79 @@ static int resolve_path_slash(char *out, int dirfd, const char *upath, int *slas
 	}
 	if (!r) r = vfs_walk_from(p, top);
 	int blen = r ? 0 : (int)strlen(tmp), plen = (int)strlen(out);
-	if (!r && blen + 1 + plen >= PATH_MAX) r = -36;
+	if (!r && blen + 1 + plen >= PATH_MAX) r = -ENAMETOOLONG;
 	if (r) { pathbuf_release(tmp); return r; }
 	if (blen == 0 || tmp[blen - 1] != '/') tmp[blen++] = '/';
 	memcpy(tmp + blen, out, plen);
 	tmp[blen + plen] = '\0';
 	memcpy(out, tmp, blen + plen + 1);
 	pathbuf_release(tmp);
-	path_trim_trailing_slash(out);
 	return 0;
 }
 
+/* The path as open, stat and the like take it: they look at the file once and
+ * check for themselves what a slash asks (*slash). */
+static int resolve_path_slash(char *out, int dirfd, const char *upath, int *slash)
+{
+	int end, r = resolve_path_end(out, dirfd, upath, &end);
+	*slash = end & PATH_END_SLASH;
+	return r;
+}
+
+/* "x/" of a file that is there: a directory, or a link to one, which is then the
+ * directory itself even to a call that takes a link as it is (lchown, readlink). */
+static int path_as_directory(char *path)
+{
+	vfs_stat_t vs = {0};
+	if (vfs_lstat(path, &vs) != 0) return -ENOENT;
+	if (!S_ISLNK(vs.mode)) return S_ISDIR(vs.mode) ? 0 : -ENOTDIR;
+	if (vfs_stat(path, &vs) != 0) return -ENOENT;
+	if (!S_ISDIR(vs.mode)) return -ENOTDIR;
+	PATHBUF(real);
+	if (!real) return -ENOMEM;
+	if (vfs_real_path(path, real) == 0) memcpy(path, real, strlen(real) + 1);
+	return 0;
+}
+
+/* A path to a file that is there, which is what most calls take: "file/" is
+ * ENOTDIR before anything else. Each call checked it on its own or not at all:
+ * access("sh/") said yes, and systemd v247's $PATH search, which counts on ENOTDIR
+ * there, found no command; acct("file/") took the file. */
 static int resolve_path(char *out, int dirfd, const char *upath)
 {
-	return resolve_path_slash(out, dirfd, upath, NULL);
+	int end, r = resolve_path_end(out, dirfd, upath, &end);
+	return r || !(end & PATH_END_SLASH) ? r : path_as_directory(out);
 }
 
-/* For the calls that act on a file that is there (access, chmod, chown,
- * truncate): a trailing slash says "a directory", so "file/" is ENOTDIR before
- * anything else, as Linux's LOOKUP_DIRECTORY. Each call checked it on its own
- * (open, stat) or not at all: access("sh/") said yes, and systemd v247's $PATH
- * search, which counts on ENOTDIR there, found no command. */
-static int resolve_path_existing(char *out, int dirfd, const char *upath)
+/* stat of the directory the last name of path is in; ENOTDIR when it is none */
+static int parent_stat(char *path, vfs_stat_t *vs)
 {
-	int slash = 0;
-	int r = resolve_path_slash(out, dirfd, upath, &slash);
-	if (r || !slash) return r;
+	char *name = strrchr(path, '/');
+	char *cut = name == path ? path + 1 : name, c = *cut;
+	*cut = '\0';
+	int r = vfs_stat(path, vs) != 0 ? -ENOENT : S_ISDIR(vs->mode) ? 0 : -ENOTDIR;
+	*cut = c;
+	return r;
+}
+
+/* A name to make (mkdir, mknod, symlink, link). "new/" is no name for anything but
+ * a directory, and what ends in "." or ".." is there already. */
+static int resolve_new_path(char *out, int dirfd, const char *upath, int directory)
+{
+	int end, r = resolve_path_end(out, dirfd, upath, &end);
+	if (r || !end || (end == PATH_END_SLASH && directory)) return r;
 	vfs_stat_t vs = {0};
-	if (vfs_stat(out, &vs) == 0 && !S_ISDIR(vs.mode)) return -ENOTDIR;
-	return 0;
+	return vfs_lstat(out, &vs) == 0 ? -EEXIST : -ENOENT;
 }
 
 /* ── fs syscalls ─────────────────────────────────────────── */
-
-static long sys_mkdir(const char *path, mode_t mode)
-{
-	PATHBUF(kp);
-	if (!kp) return -ENOMEM;
-	int r = resolve_path(kp, AT_FDCWD, path);
-	if (r) return r;
-	return vfs_mkdir(kp, mode);
-}
 
 static long sys_mkdirat(int dirfd, const char *path, mode_t mode)
 {
 	PATHBUF(kp);
 	if (!kp) return -ENOMEM;
-	int r = resolve_path(kp, dirfd, path);
-	if (r) return r;
-	return vfs_mkdir(kp, mode);
+	int r = resolve_new_path(kp, dirfd, path, 1);
+	return r ? r : vfs_mkdir(kp, mode);
 }
 
 /* A directory holds only "." and ".." when empty. The cursor belongs to the
@@ -171,127 +201,121 @@ static int dir_is_empty(const char *kp)
 	return r == -ENOTDIR ? -ENOTDIR : 1;
 }
 
-static long sys_unlink(const char *path)
+/* what vfs_remove says, a failure without a reason as ENOENT */
+static long remove_name(const char *kp, int directory)
 {
-	PATHBUF(kp);
-	if (!kp) return -ENOMEM;
-	int r = resolve_path(kp, AT_FDCWD, path);
-	if (r) return r;
-	vfs_stat_t vs = {0};
-	if (vfs_lstat(kp, &vs) != 0) return -ENOENT;
-	if (S_ISDIR(vs.mode)) return -EISDIR;
-	r = vfs_remove(kp, 0);
+	int r = vfs_remove(kp, directory);
 	return r == -EROFS || r == -EBUSY || r == -EACCES || r == -EPERM || r == -ENOTDIR || r == -EISDIR || r == -ENOTEMPTY
 	       ? r : (r == 0 ? 0 : -ENOENT);
 }
 
-/* Linux do_rmdir: a last component "." is EINVAL and ".." is ENOTEMPTY, judged
- * on the path as written (trailing slashes aside) before any lookup. The path
- * was resolved first, and on ext2 rmdir(".") removed the directory the caller
- * stood in; on tmpfs it was ENOENT. 0 when neither. */
-static int rmdir_dots(const char *upath)
+static long unlink_path(int dirfd, const char *path)
 {
 	PATHBUF(kp);
 	if (!kp) return -ENOMEM;
-	int r = copy_path_from_user(kp, upath);
+	int end, r = resolve_path_end(kp, dirfd, path, &end);
 	if (r) return r;
-	path_trim_trailing_slash(kp);
-	const char *last = strrchr(kp, '/');
-	last = last ? last + 1 : kp;
-	if (!strcmp(last, ".")) return -EINVAL;
-	if (!strcmp(last, "..")) return -ENOTEMPTY;
-	return 0;
+	vfs_stat_t vs = {0};
+	if (vfs_lstat(kp, &vs) != 0) return -ENOENT;
+	if (S_ISDIR(vs.mode)) return -EISDIR;
+	if (end & PATH_END_SLASH) return -ENOTDIR;   /* a link too: the name goes, not what it leads to */
+	return remove_name(kp, 0);
+}
+
+static long rmdir_path(int dirfd, const char *path)
+{
+	PATHBUF(kp);
+	if (!kp) return -ENOMEM;
+	int end, r = resolve_path_end(kp, dirfd, path, &end);
+	if (r) return r;
+	vfs_stat_t vs = {0};
+	if (vfs_lstat(kp, &vs) != 0) return -ENOENT;
+	/* On ext2 rmdir(".") removed the directory the caller stood in; on tmpfs it
+	 * was ENOENT. */
+	if (end & PATH_END_NO_NAME) return end & PATH_END_DOT ? -EINVAL : end & PATH_END_DOTDOT ? -ENOTEMPTY : -EBUSY;
+	if (!S_ISDIR(vs.mode)) return -ENOTDIR;
+	/* the name goes from its parent's mount: a filesystem mounted on the
+	 * directory is the directory's EBUSY, not EROFS (LTP rmdir02) */
+	if (vfs_parent_mnt_flags(kp) & MS_RDONLY) return -EROFS;
+	vfs_stat_t ps = {0};   /* a mount point is EBUSY before its mounted tree's emptiness counts */
+	if (parent_stat(kp, &ps) == 0 && ps.sdev != vs.sdev) return -EBUSY;
+	if (!vs.rmdir_own) { int e = dir_is_empty(kp); if (e < 0) return e; if (!e) return -ENOTEMPTY; }
+	return remove_name(kp, 1);
 }
 
 static long sys_unlinkat(int dirfd, const char *path, int flags)
 {
 	if (flags & ~AT_REMOVEDIR) return -EINVAL;
-	if (flags & AT_REMOVEDIR) {
-		int d = rmdir_dots(path);
-		if (d) return d;
-	}
-	PATHBUF(kp);
-	if (!kp) return -ENOMEM;
-	int r = resolve_path(kp, dirfd, path);
+	return flags & AT_REMOVEDIR ? rmdir_path(dirfd, path) : unlink_path(dirfd, path);
+}
+
+#define RENAME_NOREPLACE 1
+#define RENAME_EXCHANGE  2
+#define RENAME_WHITEOUT  4
+
+/* What the ends of rename's two paths forbid (Linux do_renameat2): "." and ".."
+ * are never moved or replaced, and "x/" is no name for anything but a directory.
+ * Only looked at when a path ends in one of these. */
+static int rename_ends(char *ko, int oend, char *kn, int nend, unsigned flags)
+{
+	vfs_stat_t os = {0}, ns = {0}, dir = {0};
+	int old = vfs_lstat(ko, &os) == 0, new = vfs_lstat(kn, &ns) == 0;
+	int r = old ? 0 : parent_stat(ko, &dir);
+	if (!r && !new) r = parent_stat(kn, &dir);
 	if (r) return r;
-	vfs_stat_t vs = {0};
-	if (vfs_lstat(kp, &vs) != 0) return -ENOENT;
-	if (flags & AT_REMOVEDIR) {
-		if (!S_ISDIR(vs.mode)) return -ENOTDIR;
-		if (vfs_path_mnt_flags(kp) & MS_RDONLY) return -EROFS;
-		if (!vs.rmdir_own) { int e = dir_is_empty(kp); if (e < 0) return e; if (!e) return -ENOTEMPTY; }
-	} else {
-		if (S_ISDIR(vs.mode)) return -EISDIR;
-	}
-	r = vfs_remove(kp, (flags & AT_REMOVEDIR) != 0);
-	return r == -EROFS || r == -EBUSY || r == -EACCES || r == -EPERM || r == -ENOTDIR || r == -EISDIR || r == -ENOTEMPTY
-	       ? r : (r == 0 ? 0 : -ENOENT);
+	if (oend & PATH_END_NO_NAME) return -EBUSY;
+	if (nend & PATH_END_NO_NAME) return flags & RENAME_NOREPLACE ? -EEXIST : -EBUSY;
+	if (!old || (!new && (flags & RENAME_EXCHANGE))) return -ENOENT;
+	if (new && (flags & RENAME_NOREPLACE)) return -EEXIST;
+	/* the new name takes what the old one is, or, in an exchange, keeps its own */
+	int to_dir = flags & RENAME_EXCHANGE ? S_ISDIR(ns.mode) : S_ISDIR(os.mode);
+	if ((oend & PATH_END_SLASH) && !S_ISDIR(os.mode)) return -ENOTDIR;
+	if ((nend & PATH_END_SLASH) && !to_dir) return -ENOTDIR;
+	return 0;
 }
 
 /* rename takes two paths; stage them on the heap so the kernel-stack frame
- * stays a single pointer pair, not 2×PATH_MAX. */
-static long sys_rename(const char *old, const char *new)
+ * stays a single pointer pair, not 2×PATH_MAX. flags: RENAME_*, checked.
+ * NOREPLACE and EXCHANGE are one step in the filesystem (vfs_rename_flags): the
+ * exchange was three renames through a temporary name, so a crash or another task
+ * could see one name gone, and every error read ENOENT */
+static long rename_paths(int olddirfd, const char *old, int newdirfd, const char *new, unsigned flags)
 {
 	char *ko = kmalloc(PATH_MAX);
 	if (!ko) return -ENOMEM;
 	char *kn = kmalloc(PATH_MAX);
 	if (!kn) { kfree(ko); return -ENOMEM; }
-	long ret;
-	int r;
-	if ((r = resolve_path(ko, AT_FDCWD, old)) || (r = resolve_path(kn, AT_FDCWD, new)))
-		ret = r;
-	else
-		ret = vfs_rename(ko, kn);
+	int oend, nend = 0;
+	long ret = resolve_path_end(ko, olddirfd, old, &oend);
+	if (!ret) ret = resolve_path_end(kn, newdirfd, new, &nend);
+	if (!ret && (oend | nend)) ret = rename_ends(ko, oend, kn, nend, flags);
+	if (!ret) ret = vfs_rename_flags(ko, kn, flags & RENAME_EXCHANGE ? VFS_RENAME_EXCHANGE
+	                                       : flags & RENAME_NOREPLACE ? VFS_RENAME_NOREPLACE : 0);
 	kfree(ko); kfree(kn);
 	return ret;
 }
 
 static long sys_renameat(int olddirfd, const char *old, int newdirfd, const char *newp)
 {
-	char *ko = kmalloc(PATH_MAX);
-	if (!ko) return -ENOMEM;
-	char *kn = kmalloc(PATH_MAX);
-	if (!kn) { kfree(ko); return -ENOMEM; }
-	long ret;
-	int r;
-	if ((r = resolve_path(ko, olddirfd, old)) || (r = resolve_path(kn, newdirfd, newp)))
-		ret = r;
-	else
-		ret = vfs_rename(ko, kn);
-	kfree(ko); kfree(kn);
-	return ret;
+	return rename_paths(olddirfd, old, newdirfd, newp, 0);
 }
 
-static long sys_rmdir(const char *path)
+static long sys_renameat2(int olddirfd, const char *old, int newdirfd, const char *newp, unsigned int flags)
 {
-	int d = rmdir_dots(path);
-	if (d) return d;
-	PATHBUF(kp);
-	if (!kp) return -ENOMEM;
-	int r = resolve_path(kp, AT_FDCWD, path);
-	if (r) return r;
-	vfs_stat_t vs = {0};
-	if (vfs_lstat(kp, &vs) != 0) return -ENOENT;
-	if (!S_ISDIR(vs.mode)) return -ENOTDIR;
-	/* the name goes from its parent's mount: a filesystem mounted on the
-	 * directory is the directory's EBUSY, not EROFS (LTP rmdir02) */
-	if (vfs_parent_mnt_flags(kp) & MS_RDONLY) return -EROFS;
-	{   /* a mount point is EBUSY before its mounted tree's emptiness counts */
-		vfs_stat_t ps = {0};
-		size_t l = strlen(kp);
-		char *par = kmalloc_buf(l + 4);
-		if (par) {
-			memcpy(par, kp, l); memcpy(par + l, "/..", 4);
-			int busy = vfs_stat(par, &ps) == 0 && ps.sdev != vs.sdev;
-			kfree(par);
-			if (busy) return -EBUSY;
-		}
-	}
-	if (!vs.rmdir_own) { int e = dir_is_empty(kp); if (e < 0) return e; if (!e) return -ENOTEMPTY; }
-	r = vfs_remove(kp, 1);
-	return r == -EROFS || r == -EBUSY || r == -EACCES || r == -EPERM || r == -ENOTDIR || r == -EISDIR || r == -ENOTEMPTY
-	       ? r : (r == 0 ? 0 : -ENOENT);
+	if (flags & ~(unsigned)(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT)) return -EINVAL;
+	/* as Linux do_renameat2: a target that must not be there cannot be exchanged,
+	 * and a whiteout with an exchange is an invalid request (EINVAL) before it is
+	 * an unsupported one (LTP renameat201 case 6) */
+	if ((flags & RENAME_EXCHANGE) && (flags & (RENAME_NOREPLACE | RENAME_WHITEOUT))) return -EINVAL;
+	if (flags & RENAME_WHITEOUT) return -EOPNOTSUPP;   /* no overlay whiteouts */
+	return rename_paths(olddirfd, old, newdirfd, newp, flags);
 }
+
+/* the calls from before the *at ones, on the machines that have them */
+static long sys_mkdir(const char *path, mode_t mode) { return sys_mkdirat(AT_FDCWD, path, mode); }
+static long sys_unlink(const char *path) { return unlink_path(AT_FDCWD, path); }
+static long sys_rmdir(const char *path) { return rmdir_path(AT_FDCWD, path); }
+static long sys_rename(const char *old, const char *newp) { return rename_paths(AT_FDCWD, old, AT_FDCWD, newp, 0); }
 
 /* ── stat syscalls ───────────────────────────────────────── */
 
@@ -454,7 +478,7 @@ static long sys_access(const char *path, int mode)
 {
 	PATHBUF(kp);
 	if (!kp) return -ENOMEM;
-	int r = resolve_path_existing(kp, AT_FDCWD, path);
+	int r = resolve_path(kp, AT_FDCWD, path);
 	if (r) return r;
 	return access_check(kp, mode, 0);
 }
@@ -468,7 +492,7 @@ static long sys_faccessat(int dirfd, const char *path, int mode, int flags)
 	if (flags & AT_EMPTY_PATH) {
 		if (strncpy_from_user(kp, path, 2) >= 0 && kp[0] == '\0') return access_fd(dirfd, mode, flags);
 	}
-	int r = resolve_path_existing(kp, dirfd, path);
+	int r = resolve_path(kp, dirfd, path);
 	if (r) return r;
 	return access_check(kp, mode, flags);
 }
@@ -478,7 +502,7 @@ static long sys_truncate(const char *path, off_t len)
 	if (len < 0) return -EINVAL;
 	PATHBUF(kp);
 	if (!kp) return -ENOMEM;
-	int r = resolve_path_existing(kp, AT_FDCWD, path);
+	int r = resolve_path(kp, AT_FDCWD, path);
 	if (r) return r;
 	unsigned long mfl = vfs_path_mnt_flags(kp);
 	vfs_dentry_t *de = vfs_dentry_resolve(kp);

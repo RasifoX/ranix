@@ -2187,6 +2187,9 @@ static long sys_execve(const char *path, char * const argv[], char * const envp[
 	char *kp = kmalloc(PATH_MAX);
 	if (!kp) return -ENOMEM;
 	int r = copy_path_from_user(kp, path);
+	size_t n = r ? 0 : strlen(kp);
+	/* "prog/": nothing, no directory, or one, which does not run */
+	if (n > 1 && kp[n - 1] == '/' && !(r = resolve_path(kp, AT_FDCWD, path))) r = -EACCES;
 	if (r) { kfree(kp); return r; }
 	return do_execve(kp, argv, envp);
 }

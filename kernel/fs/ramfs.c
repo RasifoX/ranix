@@ -232,7 +232,7 @@ static int ramfs_mkdir_locked(vfs_inode_t *dir, const char *name, mode_t mode)
 	ramfs_dir_t *rd = dir->priv;
 	if (!rd) return -1;
 
-	if (rd_find(rd, name)) return -1;
+	if (rd_find(rd, name)) return -EEXIST;
 
 	vfs_inode_t *in = ramfs_inode_alloc(dir, mode | S_IFDIR);
 	if (!in) return -1;
@@ -394,7 +394,7 @@ static int ramfs_symlink_locked(vfs_inode_t *dir, const char *name, const char *
 	ramfs_dir_t *rd = dir->priv;
 	if (!rd) return -1;
 
-	if (rd_find(rd, name)) return -1;
+	if (rd_find(rd, name)) return -EEXIST;
 
 	vfs_inode_t *in = ramfs_inode_alloc(dir, S_IFLNK | 0777);
 	if (!in) return -1;

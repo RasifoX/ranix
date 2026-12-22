@@ -893,21 +893,6 @@ static long sys_epoll_pwait2(int epfd, linux_epoll_event_t *uevents, int maxeven
 
 /* ── symlink / readlink ───────────────────────────────────── */
 
-static long sys_symlink(const char *t, const char *lp)
-{
-	char *kt = kmalloc(PATH_MAX);
-	if (!kt) return -ENOMEM;
-	char *klp = kmalloc(PATH_MAX);
-	if (!klp) { kfree(kt); return -ENOMEM; }
-	long ret;
-	int r;
-	if ((r = copy_path_from_user(kt, t)) || (r = resolve_path(klp, AT_FDCWD, lp)))
-		ret = r;
-	else
-		ret = vfs_symlink(kt, klp);
-	kfree(kt); kfree(klp);
-	return ret;
-}
 static long sys_symlinkat(const char *t, int d, const char *lp)
 {
 	char *kt = kmalloc(PATH_MAX);
@@ -916,13 +901,15 @@ static long sys_symlinkat(const char *t, int d, const char *lp)
 	if (!klp) { kfree(kt); return -ENOMEM; }
 	long ret;
 	int r;
-	if ((r = copy_path_from_user(kt, t)) || (r = resolve_path(klp, d, lp)))
+	if ((r = copy_path_from_user(kt, t)) || (r = resolve_new_path(klp, d, lp, 0)))
 		ret = r;
 	else
 		ret = vfs_symlink(kt, klp);
 	kfree(kt); kfree(klp);
 	return ret;
 }
+static long sys_symlink(const char *t, const char *lp) { return sys_symlinkat(t, AT_FDCWD, lp); }
+
 static long sys_linkat(int od, const char *o, int nd, const char *n, int f)
 {
 	if (f & ~(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH)) return -EINVAL;
@@ -939,14 +926,14 @@ static long sys_linkat(int od, const char *o, int nd, const char *n, int f)
 		vfs_file_t *fl = fget_raw(task_current()->fds, od);
 		if (fl && fl->inode && fl->inode->linkable) {
 			ret = !capable_task(task_current(), CAP_DAC_READ_SEARCH) ? -ENOENT
-			    : (r = resolve_path(kn, nd, n)) ? r : vfs_link_file(fl, kn);
+			    : (r = resolve_new_path(kn, nd, n, 0)) ? r : vfs_link_file(fl, kn);
 			fput(fl);
 			kfree(ko); kfree(kn);
 			return ret;
 		}
 		if (fl) fput(fl);
 	}
-	if ((r = resolve_path(ko, od, o)) || (r = resolve_path(kn, nd, n)))
+	if ((r = resolve_path(ko, od, o)) || (r = resolve_new_path(kn, nd, n, 0)))
 		ret = r;
 	else {
 		ret = vfs_link(ko, kn, (f & AT_SYMLINK_FOLLOW) != 0);
@@ -961,7 +948,7 @@ static long sys_chmod(const char *p, mode_t m)
 {
 	PATHBUF(kp);
 	if (!kp) return -ENOMEM;
-	int r = resolve_path_existing(kp, AT_FDCWD, p);
+	int r = resolve_path(kp, AT_FDCWD, p);
 	if (r) return r;
 	return vfs_chmod(kp, m);
 }
@@ -979,7 +966,7 @@ static long sys_fchmodat(int d, const char *p, mode_t m)
 {
 	PATHBUF(kp);
 	if (!kp) return -ENOMEM;
-	int r = resolve_path_existing(kp, d, p);
+	int r = resolve_path(kp, d, p);
 	if (r) return r;
 	return vfs_chmod(kp, m);
 }
@@ -994,7 +981,7 @@ static long sys_chown(const char *p, uid_t u, gid_t g)
 	if (chown_ids_in(&u, &g)) return -EINVAL;
 	PATHBUF(kp);
 	if (!kp) return -ENOMEM;
-	int r = resolve_path_existing(kp, AT_FDCWD, p);
+	int r = resolve_path(kp, AT_FDCWD, p);
 	if (r) return r;
 	return vfs_chown(kp, u, g);
 }
@@ -1039,7 +1026,7 @@ static long sys_fchownat(int d, const char *p, uid_t u, gid_t g, int flags)
 	if (empty_path_attr(d, p, flags, 0, 0, u, g, &er)) return er;
 	PATHBUF(kp);
 	if (!kp) return -ENOMEM;
-	int r = resolve_path_existing(kp, d, p);
+	int r = resolve_path(kp, d, p);
 	if (r) return r;
 	return (flags & AT_SYMLINK_NOFOLLOW) ? vfs_lchown(kp, u, g) : vfs_chown(kp, u, g);
 }
@@ -1422,13 +1409,14 @@ static long sys_openat(int dirfd, const char *path, int flags, mode_t mode)
 static long open_resolved(char *kpath, int slash, int flags, mode_t mode)
 {
 	if (slash) {
-		/* "name/" is a directory: O_CREAT (which makes files) is EISDIR, or
-		 * ENOTDIR where a file already is; otherwise it must open a directory */
+		/* "name/" is a directory. O_CREAT makes files: EISDIR whatever is there, a
+		 * file too, once the directory it would go in is found */
 		if (flags & O_CREAT) {
 			vfs_stat_t vs = {0};
-			if (vfs_stat(kpath, &vs) != 0 || S_ISDIR(vs.mode)) return -EISDIR;
-			return -ENOTDIR;
+			int r = parent_stat(kpath, &vs);
+			return r ? r : -EISDIR;
 		}
+		flags &= ~O_NOFOLLOW;   /* "link/" is what the link names */
 		flags |= O_DIRECTORY;
 	}
 	long fd = vfs_open(kpath, flags, mode);

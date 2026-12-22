@@ -1010,13 +1010,19 @@ static int unix_path_reachable(const sockaddr_un_t *su, int connecting)
     fs_path_put(cwd);
     memcpy(kp + n, su->sun_path, slen);
     kp[n + slen] = '\0';
+    int end = path_end_trim(kp);
     int r = vfs_path_searchable(kp);
+    /* bind: a name that ends in "/", "." or ".." is taken or cannot be made */
+    if (!r && !connecting && end) {
+        vfs_stat_t vs = {0};
+        r = vfs_lstat(kp, &vs) == 0 ? -EADDRINUSE : -ENOENT;
+    }
     if (!r && connecting) {
         /* no file by that name: ENOENT, as Linux's unix_find_bsd; refused is
          * for a name that is there with nobody listening (asyncio tells the
          * two apart: test_create_unix_connection_pathlike) */
         vfs_stat_t vs = {0};
-        r = vfs_stat(kp, &vs) != 0 ? -ENOENT : unix_may_connect(kp);
+        r = vfs_stat(kp, &vs) != 0 ? -ENOENT : end && !S_ISDIR(vs.mode) ? -ENOTDIR : unix_may_connect(kp);
     }
     kfree(kp);
     return r;

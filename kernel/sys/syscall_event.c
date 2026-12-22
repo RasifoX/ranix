@@ -1096,9 +1096,9 @@ static long inotify_add_watch_inst(inotify_t *inst, const char *upath, uint32_t 
     if (!kpath) return -ENOMEM;
     int rp = resolve_path(kpath, AT_FDCWD, upath);
     if (rp) { kfree(kpath); return rp; }
-    path_normalize(kpath);   /* "." is the directory: events carry canonical paths */
     long ar = access_check(kpath, 4, AT_EACCESS);     /* a watch reads the directory's names */
     if (ar) { kfree(kpath); return ar; }
+    path_normalize(kpath);   /* "." is the directory: events carry canonical paths */
     vfs_stat_t st;
     uint32_t sdev = vfs_stat(kpath, &st) == 0 ? st.sdev : 0;
     inot_watch_t *nw = kmalloc(sizeof(*nw));

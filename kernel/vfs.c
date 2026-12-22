@@ -2653,24 +2653,25 @@ static vfs_dentry_t *resolve_walk_ms(const char *path, unsigned long *mflags, ch
 		size_t len = (size_t)i;
 		if (len == 0) break;
 
-		/* handle . and .. */
-		if (len == 1 && tmp[0] == '.') { p = end; continue; }
-		if (len == 2 && tmp[0] == '.' && tmp[1] == '.') {
-			walk_dotdot(&w);
-			p = end; continue;
-		}
-
-		/* A path component can only be resolved against a directory. Descending
-		 * into a non-directory (e.g. "/file/x") is ENOTDIR — and crucially, a
-		 * filesystem's lookup op may reinterpret the inode's private data by type
-		 * (ramfs reads it as a dir entry list), so calling it on a regular file
-		 * walks file bytes as a pointer chain and faults. Reject here. */
+		/* A path component can only be resolved against a directory, "." and ".."
+		 * too ("file/." was the file). Descending into a non-directory (e.g.
+		 * "/file/x") is ENOTDIR — and crucially, a filesystem's lookup op may
+		 * reinterpret the inode's private data by type (ramfs reads it as a dir
+		 * entry list), so calling it on a regular file walks file bytes as a
+		 * pointer chain and faults. Reject here. */
 		int notdir = w.d->inode && !S_ISDIR(w.d->inode->mode);
 		if (notdir || (!walk_anchored(work, end, w.outside) && !vfs_may_search(w.d->inode))) {
 			spin_unlock_irq(&vfs_lock, w.f);
 			if (notdir) walk_fail(ENOTDIR);
 			if (w.prev_volatile) { vfs_inode_free(w.prev_volatile); w.prev_volatile = NULL; }
 			w.d = NULL; goto out;
+		}
+
+		/* handle . and .. */
+		if (len == 1 && tmp[0] == '.') { p = end; continue; }
+		if (len == 2 && tmp[0] == '.' && tmp[1] == '.') {
+			walk_dotdot(&w);
+			p = end; continue;
 		}
 
 		vfs_dentry_t *child = walk_lookup(&w, tmp);

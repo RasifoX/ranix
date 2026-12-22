@@ -910,6 +910,8 @@ check "c-selectx"      "OK"  "$(timeout 20 /bin/test_selectx 2>&1 | last)"
 check "c-epolletsock"  "OK"  "$(timeout 30 /bin/test_epolletsock 2>&1 | last)"
 check "c-cpuclock"     "OK"  "$(timeout 30 /bin/test_cpuclock 2>&1 | last)"
 check "c-trailslash"   "OK"  "$(timeout 20 /bin/test_trailslash 2>&1 | last)"
+PE=$(timeout 60 /bin/test_pathend /tmp /dev 2>&1); echo "$PE" | grep FAIL: | sed 's/^/  pathend: /'
+check "c-pathend"         "OK"       "$(echo "$PE" | last)"
 check "c-execmask"     "OK"  "$(timeout 20 /bin/test_execmask 2>&1 | last)"
 check "c-killexec"        "OK"                 "$(timeout 60 /bin/test_killexec /bin/sleep 2>&1 | last)"
 check "c-waitrace"        "OK"                 "$(timeout 60 /bin/test_waitrace 2>&1 | last)"

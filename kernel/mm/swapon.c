@@ -228,6 +228,11 @@ static vfs_file_t *open_kernel(const char *kpath, long *err)
 	vfs_file_t *f = fget(p->fds, fd);
 	vfs_close(fd);
 	if (!f) *err = -EBADF;
+	else if (S_ISDIR(f->inode->mode)) {   /* as the open for writing that Linux makes */
+		fput(f);
+		f = NULL;
+		*err = -EISDIR;
+	}
 	return f;
 }
 
