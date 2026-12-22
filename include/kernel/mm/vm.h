@@ -203,7 +203,7 @@ uint64_t  arch_pte_page(uint64_t e);
 void      arch_pte_drop(vm_space_t *vs, uint64_t va, uint64_t *pte);
 void      arch_tlb_flush_local(vm_space_t *vs, uint64_t lo, uint64_t hi);
 /* the user page-table pages of vs below its top level (VmPTE), and its leaf tables
- * that map nothing (fault_lock held; 0 and 0 where the arch does not walk) */
+ * that map nothing (fault_lock held) */
 void      arch_vm_table_stats(vm_space_t *vs, uint64_t *tables, uint64_t *empty_leaves);
 
 /* vm.mmap_min_addr: nothing is mapped below it for a task without

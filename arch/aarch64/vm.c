@@ -482,6 +482,29 @@ uint64_t *arch_pte_next(vm_space_t *vs, uint64_t *va, uint64_t end)
 	return NULL;
 }
 
+/* The user page-table pages of vs below its top level (/proc/PID/status VmPTE),
+ * and how many of its leaf tables map nothing (fault_lock held). */
+void arch_vm_table_stats(vm_space_t *vs, uint64_t *tables, uint64_t *empty_leaves)
+{
+	uint64_t n = 1, e = 0;   /* the L1; the L0 is not counted, as Linux's VmPTE */
+	uint64_t *l1 = (uint64_t *)PHYS_TO_VIRT(user_l1(vs));
+	for (int i = 0; i < PT_ENTRIES; i++) {
+		if ((l1[i] & 3) != L12_TABLE) continue;
+		n++;
+		uint64_t *l2 = (uint64_t *)PHYS_TO_VIRT(l1[i] & ~0xFFFUL);
+		for (int j = 0; j < PT_ENTRIES; j++) {
+			if ((l2[j] & 3) != L12_TABLE) continue;
+			n++;
+			uint64_t *l3 = (uint64_t *)PHYS_TO_VIRT(l2[j] & ~0xFFFUL);
+			int used = 0;
+			for (int k = 0; k < PT_ENTRIES && !used; k++) used = l3[k] != 0;
+			if (!used) e++;
+		}
+	}
+	*tables = n;
+	*empty_leaves = e;
+}
+
 uint64_t *arch_pte_find(vm_space_t *vs, uint64_t va)
 {
 	uint64_t v = va & PAGE_MASK;

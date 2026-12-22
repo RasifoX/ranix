@@ -296,6 +296,24 @@ uint64_t *arch_pte_next(vm_space_t *vs, uint64_t *va, uint64_t end)
 	return NULL;
 }
 
+/* The user page-table pages of vs below its top level (/proc/PID/status VmPTE),
+ * and how many of them map nothing (fault_lock held). */
+void arch_vm_table_stats(vm_space_t *vs, uint64_t *tables, uint64_t *empty_leaves)
+{
+	uint64_t n = 0, e = 0;
+	uint32_t *pgd = pgd_of(vs);
+	for (uint32_t i = 0; i < (ARCH_USER_VA_END >> 21); i++) {
+		if (pt_empty(pgd[i])) continue;
+		n++;
+		uint64_t *t = (uint64_t *)(uintptr_t)pgd[i];
+		int used = 0;
+		for (int k = 0; k < PT_ENTRIES && !used; k++) used = t[k] != 0;
+		if (!used) e++;
+	}
+	*tables = n;
+	*empty_leaves = e;
+}
+
 uint64_t *arch_pte_find(vm_space_t *vs, uint64_t va)
 {
 	uint64_t v = va & PAGE_MASK;
