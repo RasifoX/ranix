@@ -16,6 +16,7 @@
 #include <asm/mmu.h>
 #include <kernel/init.h>
 #include <kernel/irq.h>
+#include <drivers/irqchip/irqchip.h>
 #include <kernel/proc.h>
 #include <kernel/time.h>
 #include <kernel/errno.h>
@@ -85,7 +86,8 @@ struct ahci_port;
 
 typedef struct ahci_hba {
 	volatile uint32_t *abar;   /* HBA MMIO (ioremap'd) */
-	int       msi;             /* < 0: no MSI, every command is polled */
+	int       irq;             /* < 0: no interrupt, every command is polled */
+	irq_action_t line;         /* on the shared line, where it has no message */
 	int       nslots;          /* CAP.NCS: command slots of a port */
 	struct ahci_port *port[32];
 	struct ahci_hba  *next;
@@ -308,7 +310,7 @@ static int ahci_cmd_raw(ahci_t *a, const ata_taskfile_t *tf, uint32_t count, int
 	 * It spun the whole time with interrupts off: dpkg on Casper spent 94% of
 	 * its samples in this loop, the other CPUs waited on the lock, and a ^C
 	 * was not taken until the disk was done (12-19). */
-	int sleepy = a->hba->msi >= 0 && sched_running_now() && irq_was_on();
+	int sleepy = a->hba->irq >= 0 && sched_running_now() && irq_was_on();
 	uint64_t start = sleepy ? mono_ns() : 0;
 	int rc;
 	g = 0;
@@ -542,7 +544,7 @@ static void ahci_diag(hw_out_t *o)
 static void ahci_irq(void)
 {
 	for (ahci_hba_t *h = hbas; h; h = h->next) {
-		uint32_t is = h->msi >= 0 ? h->abar[0x08 / 4] : 0;
+		uint32_t is = h->irq >= 0 ? h->abar[0x08 / 4] : 0;
 		for (int i = 0; is && i < 32; i++) {
 			ahci_t *a = is & (1u << i) ? h->port[i] : NULL;
 			if (!a) continue;
@@ -560,6 +562,22 @@ static void ahci_irq(void)
 		if (is) h->abar[0x08 / 4] = is;
 		if (is == 0xFFFFFFFFu) break;                        /* the controller is gone from the bus */
 	}
+}
+
+static void ahci_line_irq(void *arg) { (void)arg; ahci_irq(); }
+
+/* The line the firmware routed, by its legacy number: a controller without
+ * messages is from the days of those. -1: none. */
+static int ahci_line_attach(ahci_hba_t *h, const pci_fn_t *f)
+{
+	uint8_t line = (uint8_t)pci_read16(f->bus, f->dev, f->fn, PCI_INT_LINE);
+	if (!line || line >= 16) return -1;
+	int irq = 0x20 + line;
+	h->line = (irq_action_t){ .fn = ahci_line_irq, .arg = h, .name = "ahci" };
+	pci_write16(f->bus, f->dev, f->fn, PCI_COMMAND, pci_read16(f->bus, f->dev, f->fn, PCI_COMMAND) & ~PCI_CMD_INTX_OFF);
+	irq_register_shared((uint32_t)irq, &h->line);
+	irqchip_enable_irq((uint32_t)irq);
+	return irq;
 }
 
 #if defined(__x86_64__)
@@ -664,7 +682,7 @@ static int ahci_probe(const pci_fn_t *f)
 	ahci_hba_t *h = abar ? kmalloc(sizeof(*h)) : NULL;
 	if (!h) return -1;
 	memset(h, 0, sizeof(*h));
-	h->msi = -1;                             /* polled until the interrupt is set up below */
+	h->irq = -1;                             /* polled until the interrupt is set up below */
 	h->abar = (volatile uint32_t *)ioremap(abar, 0x2000, VM_READ | VM_WRITE | VM_NOCACHE | VM_DEVICE);
 	if (!h->abar) { kfree(h); return -1; }
 	/* Firmware need not leave these on, and without bus mastering DMA never runs. */
@@ -699,7 +717,10 @@ static int ahci_probe(const pci_fn_t *f)
 	ahci_hba_t **end = &hbas;
 	while (*end) end = &(*end)->next;
 	*end = h;
+	const char *by = "MSI";
 	int vec = pci_msi_attach(f->bus, f->dev, f->fn, ahci_irq, "ahci");
+	if (vec < 0) { by = "MSI-X"; vec = pci_msix_attach(f->bus, f->dev, f->fn, 0, ahci_irq, "ahci"); }
+	if (vec < 0) { by = "its interrupt line"; vec = ahci_line_attach(h, f); }
 	if (vec >= 0) {
 		for (int i = 0; i < 32; i++) {
 			if (!h->port[i]) continue;
@@ -709,10 +730,10 @@ static int ahci_probe(const pci_fn_t *f)
 			p[0x14 / 4] = 0x0Fu | PxIS_TFES | PxIS_LOST | PxIS_INFS;
 		}
 		h->abar[0x08 / 4] = (uint32_t)-1;
-		h->msi = vec;
+		h->irq = vec;
 		h->abar[0x04 / 4] |= 1u << 1;               /* GHC.IE */
 	}
-	kprintf(KERN_INFO "ahci: completion by %s\n", vec >= 0 ? "MSI" : "polling");
+	kprintf(KERN_INFO "ahci: completion by %s\n", vec >= 0 ? by : "polling");
 
 	for (int i = 0; i < 32; i++) {
 		ahci_t *a = h->port[i];
