@@ -131,14 +131,15 @@ void exc_dispatch(arch_context_t *ctx)
 
 	/* Debug traps: single-step (#DB) or breakpoint (#BP, int3). A traced ring-3
 	 * process reports a SIGTRAP stop; a stray #DB just resumes (don't panic).
-	 * TF is re-armed by ptrace_apply_singlestep on the way back to user. */
+	 * After a stop signal_dispatch comes last: what was sent to the process
+	 * meanwhile is taken before it runs on, and TF is re-armed there too. */
 	if (ctx->vector == 1) {
-		if ((ctx->cs & 3) == 3) ptrace_trap(2 /* TRAP_TRACE */);
-		ptrace_apply_singlestep(ctx);
+		if ((ctx->cs & 3) == 3 && ptrace_trap(2 /* TRAP_TRACE */)) signal_dispatch(ctx);
+		else ptrace_apply_singlestep(ctx);
 		return;
 	}
 	if (ctx->vector == 3 && (ctx->cs & 3) == 3) {
-		if (ptrace_trap(0x80 /* SI_KERNEL: int3 */)) { ptrace_apply_singlestep(ctx); return; }
+		if (ptrace_trap(0x80 /* SI_KERNEL: int3 */)) { signal_dispatch(ctx); return; }
 	}
 
 	/* Ring-3 fault: the program's signal, which is the end of it without a handler */
