@@ -198,13 +198,14 @@ typedef struct socket {
     uint8_t   so_reuseport;
     uint8_t   so_keepalive;
     uint8_t   tcp_nodelay;      /* disable Nagle: send small segments immediately */
+    uint8_t   tcp_cork;         /* TCP_CORK: every send is held as if it had MSG_MORE */
     uint8_t  *udp_cork;         /* UDP MSG_MORE: the datagram still being built (kmalloc) */
     volatile uint64_t poll_events;   /* this socket's own notifications: EPOLLET edges (sock_notify) */
     uint32_t  udp_cork_len;
     uint8_t  *tcp_hold;         /* TCP MSG_MORE: bytes held for the next send (TCP_HOLD_MAX, kmalloc) */
     uint32_t  tcp_hold_len;
-    uint64_t  tcp_hold_deadline;   /* tick by which held bytes go out anyway (200 ms) */
     uint8_t   tcp_hold_out;     /* a sender has them in hand (tcp_hold_take): nobody holds more meanwhile */
+    uint64_t  tcp_hold_deadline;   /* tick by which held bytes go out anyway (200 ms) */
     uint32_t  so_rcvbuf;        /* receive buffer size (bytes): bounds a datagram queue */
     uint32_t  so_sndbuf;        /* advisory send buffer size (bytes) */
     uint32_t  rcv_timeo;        /* SO_RCVTIMEO in ticks, 0 = block forever */

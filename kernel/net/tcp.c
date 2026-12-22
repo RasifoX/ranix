@@ -1525,6 +1525,13 @@ static void tcp_hold_flush_locked(socket_t *s, int end)
     s->tcp_hold_deadline = s->tcp_hold_len ? kernel_ticks + 1 : 0;
 }
 
+void tcp_hold_flush(socket_t *s)
+{
+    uint64_t tl = spin_lock_irq(&tcp_lock);
+    tcp_hold_flush_locked(s, 0);
+    spin_unlock_irq(&tcp_lock, tl);
+}
+
 static void tcp_send_fin(socket_t *s, int next_state)
 {
     tcp_hold_flush_locked(s, 1);   /* MSG_MORE bytes go before the end */

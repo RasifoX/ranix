@@ -282,12 +282,12 @@ static long tcp_stream_tx(socket_t *s, const void *buf, size_t len, int nonblock
     return done || !len ? (long)done : err;
 }
 
-/* TCP MSG_MORE: hold a small send for the next (tcp_hold_put). 1 with *r set when held. */
+/* TCP MSG_MORE, and any send with TCP_CORK set: hold a small one for the next
+ * (tcp_hold_put). 1 with *r set when held. */
 static int tcp_more_hold(socket_t *s, const void *buf, size_t len, int flags, int kind, long *r)
 {
-    if (!(flags & 0x8000 /* MSG_MORE */) || s->type != SOCK_STREAM || s->domain == AF_UNIX ||
-        !len || len >= TCP_HOLD_MAX)
-        return 0;
+    if (!(flags & 0x8000 /* MSG_MORE */) && !s->tcp_cork) return 0;
+    if (s->type != SOCK_STREAM || s->domain == AF_UNIX || !len || len >= TCP_HOLD_MAX) return 0;
     uint8_t *k = kmalloc(len), *spare = s->tcp_hold ? NULL : kmalloc(TCP_HOLD_MAX);
     int held = 0;
     if (k && (s->tcp_hold || spare) && copy_from_buf(k, buf, len, kind) == 0)
@@ -465,6 +465,8 @@ static ssize_t sock_write_vfs(vfs_file_t *file, const void *buf, size_t len)
     if (s->type == SOCK_STREAM || (s->domain == AF_UNIX && s->type == SOCK_DGRAM)) {
         /* write() always raises SIGPIPE on EPIPE, as Linux */
         if (s->domain == AF_UNIX) return sock_epipe(unix_send_user(s, buf, len, file->flags & O_NONBLOCK, kind), 0);
+        long held;
+        if (tcp_more_hold(s, buf, len, 0, kind, &held)) return held;
         return sock_epipe(tcp_stream_tx(s, buf, len, file->flags & O_NONBLOCK, kind), 0);
     }
     if (s->domain == AF_PACKET) return packet_sendto(s, buf, len, NULL, 0, kind);
@@ -3352,6 +3354,7 @@ static long sys_getpeername(int fd, void *uaddr, uint32_t *addrlen)
 #define SO_BINDTOIFINDEX 62
 #define SO_IPPROTO_TCP  6
 #define SO_TCP_NODELAY  1
+#define SO_TCP_CORK     3
 #define SO_TCP_INFO    11
 /* options accepted as no-ops: settable but with no behavioral effect here.
  * Returning success (not ENOPROTOOPT) matches Linux for these known opts. */
@@ -3473,7 +3476,7 @@ static int sockopt_known(socket_t *s, int lv, int opt)
 	case SO_SOL_SOCKET:  return opt >= 1 && opt <= 80;
 	case 0:              return opt >= 1 && opt <= 52;      /* IP_TOS .. IP_LOCAL_PORT_RANGE */
 	case 41:             return opt >= 1 && opt <= 80;      /* IPV6_* */
-	case SO_IPPROTO_TCP: return opt == SO_TCP_NODELAY || (opt >= 4 && opt <= 6);
+	case SO_IPPROTO_TCP: return opt == SO_TCP_NODELAY || (opt >= SO_TCP_CORK && opt <= 6);
 	case 17:             return opt == 1 || (opt >= 100 && opt <= 104);   /* UDP_CORK, UDP_ENCAP..UDP_GRO */
 	}
 	return 0;
@@ -3625,6 +3628,20 @@ static long sockopt_family(socket_t *s, int lv, int opt, const void *val, uint32
 	return 1;
 }
 
+/* setsockopt TCP_CORK and TCP_NODELAY. No cork any more, or no delay even under one
+ * that stays (tcp(7)): what is held goes out now. */
+static void tcp_set_holding(socket_t *s, int opt, int on)
+{
+    if (opt == SO_TCP_CORK) s->tcp_cork = on;
+    else                    s->tcp_nodelay = on;
+    if (on == (opt == SO_TCP_CORK) || !s->tcp_hold_len) return;
+    process_t *self = task_current();
+    self->net_lo_inline = 1;
+    tcp_hold_flush(s);
+    self->net_lo_inline = 0;
+    net_lo_drain();
+}
+
 static long sys_setsockopt(int fd, int lv, int opt, const void *val, uint32_t len)
 {
 	socket_t *s = fd_to_sock(fd);
@@ -3718,7 +3735,7 @@ static long sys_setsockopt(int fd, int lv, int opt, const void *val, uint32_t le
 			return -ENOPROTOOPT;
 		}
 	} else if (lv == SO_IPPROTO_TCP) {
-		if (opt == SO_TCP_NODELAY) { s->tcp_nodelay = iv ? 1 : 0; return 0; }
+		if (opt == SO_TCP_NODELAY || opt == SO_TCP_CORK) { tcp_set_holding(s, opt, iv != 0); return 0; }
 		/* TCP_KEEPIDLE/KEEPINTVL/KEEPCNT: keepalive timing, accepted (Chromium
 		 * sets them on every connection and logs ENOPROTOOPT) */
 		if (opt >= 4 && opt <= 6) return iv > 0 ? 0 : -22;
@@ -3962,6 +3979,7 @@ static long sys_getsockopt(int fd, int lv, int opt, void *val, uint32_t *len)
 		}
 	} else if (lv == SO_IPPROTO_TCP) {
 		if (opt == SO_TCP_NODELAY) out = s->tcp_nodelay;
+		else if (opt == SO_TCP_CORK) out = s->tcp_cork;
 		else return -ENOPROTOOPT;
 	} else if (lv == 41 && opt == 26 && (s->domain == AF_INET6 || s->v4mapped)) {
 		out = s->v6only;
