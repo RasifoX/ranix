@@ -46,17 +46,19 @@ static long futex(int *w, int op, int v, const struct timespec *to)
 }
 
 /* ns lost per ms on this CPU: the gaps between clock reads longer than 1.5 us,
- * the least of 40 windows of 10 ms (other work only ever adds to one) */
+ * the least of 250 windows of 2 ms. Other work only ever adds to one; windows
+ * this short still fit between two turns of others on a host with many guests. */
 static long lost_per_ms(void)
 {
 	long best = -1;
-	for (int w = 0; w < 40; w++) {
+	for (int w = 0; w < 250; w++) {
 		uint64_t t0 = now_ns(), t = t0, n, lost = 0;
-		while ((n = now_ns()) - t0 < 10000000) {
+		while ((n = now_ns()) - t0 < 2000000) {
 			if (n - t > 1500) lost += n - t;
 			t = n;
 		}
-		long per = (long)(lost / 10);
+		if (n - t0 > 4000000) continue;   /* away in the middle of it */
+		long per = (long)(lost / 2);
 		if (best < 0 || per < best) best = per;
 	}
 	return best;
