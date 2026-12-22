@@ -407,7 +407,7 @@ static inline uint8_t *ext2_alloc_page_key(uint64_t key)
 	return p ? (uint8_t *)PHYS_TO_VIRT((uint64_t)p) : NULL;
 }
 
-static inline void ext2_free_page(uint8_t *p)
+static inline void ext2_free_page(void *p)
 {
 	if (p) buddy_free(VIRT_TO_PHYS((uint64_t)p), 0);
 }
@@ -3402,6 +3402,7 @@ static ssize_t ext2_write(vfs_file_t *f, const void *buf, size_t len)
 	if (len > limit - pos) len = (size_t)(limit - pos);
 	size_t done = 0;
 	int err = 0, full = 0;
+	uint8_t few[256], *page = NULL;
 
 	while (done < len) {
 		uint32_t lbn   = (uint32_t)(pos / fs->block_size);
@@ -3409,22 +3410,37 @@ static ssize_t ext2_write(vfs_file_t *f, const void *buf, size_t len)
 		uint32_t chunk = fs->block_size - boff;
 		if (chunk > (uint32_t)(len - done)) chunk = (uint32_t)(len - done);
 
+		/* The bytes are fetched before anything changes: the caller's memory may
+		 * fault, on this very file even, and a fault half way changes nothing. */
+		if (chunk > sizeof few && !page && !(page = ext2_alloc_page())) { err = -ENOMEM; break; }
+		uint8_t *got = chunk > sizeof few ? page : few;
+		if (fop_copy_from(got, src + done, chunk) != 0) { err = -14; break; }
+
 		bc_ent_t *e = NULL;
 		mutex_lock(&fs->lock);
 		uint64_t phys;
-		int created;
+		int created, fresh = 0;
 		int er = ino_block_for_write(fs, priv, lbn, &phys, &created);
+		/* pinned while it is the file's: a truncate may free it once the lock goes */
+		if (phys && phys < fs->total_blocks) e = bc_lookup(fs, phys, &fresh, lbn);
 		if (created) {
-			if (phys) {
-				/* All one transaction, as a commit can fall anywhere in this loop:
-				 * the pointer, a size reaching it (fsck rejects blocks past EOF)
-				 * and zeros for the block, or the log would expose old contents. */
-				e = ino_zero_block(fs, phys, lbn);
-				if (ino_size(in) < (uint64_t)lbn * fs->block_size) {
-					uint64_t sz = (uint64_t)lbn * fs->block_size;
-					in->i_size_lo   = (uint32_t)sz;
-					in->i_size_high = (uint32_t)(sz >> 32);
-					f->inode->size  = (off_t)sz;
+			/* All one transaction, as a commit can fall anywhere in this loop: the
+			 * pointer, the block's bytes, zeros around them (or the log would expose
+			 * old contents) and a size that covers them. A block linked before its
+			 * bytes and the size were there was past the end of the file in that
+			 * commit, which fsck takes for damage. */
+			if (e && !fresh) e = bc_ready(fs, e);
+			if (e) {
+				memset(e->buf, 0, boff);
+				memcpy(e->buf + boff, got, chunk);
+				memset(e->buf + boff + chunk, 0, fs->block_size - boff - chunk);
+				if (fresh) bc_finish(fs, e, 0);
+				e->data = 1;
+				bdirty(fs, e);
+				if (ino_size(in) < pos + chunk) {
+					in->i_size_lo   = (uint32_t)(pos + chunk);
+					in->i_size_high = (uint32_t)((pos + chunk) >> 32);
+					f->inode->size  = (off_t)(pos + chunk);
 				}
 			}
 			ino_write(fs, priv);   /* a failed alloc may have linked indirects or split the tree */
@@ -3435,16 +3451,24 @@ static ssize_t ext2_write(vfs_file_t *f, const void *buf, size_t len)
 		if (!phys) { err = er ? er : -ENOSPC; break; }
 		full = 0;
 
-		if (!e) e = chunk == fs->block_size ? bnew_key(fs, phys, lbn) : bget_key(fs, phys, lbn);
+		if (e && !created) {
+			int whole = chunk == fs->block_size;
+			if (!fresh) e = bc_ready(fs, e);
+			else if (!whole) e = bc_finish(fs, e, block_read(fs->bdev, phys * fs->sectors_per_block,
+			                                                 e->buf, fs->sectors_per_block));
+			if (e) {
+				memcpy(e->buf + boff, got, chunk);
+				if (fresh && whole) bc_finish(fs, e, 0);
+				e->data = 1;
+				bdirty(fs, e);
+			}
+		}
 		if (!e) { err = -5; break; }
-		e->data = 1;
-		int r = fop_copy_from(e->buf + boff, src + done, chunk);
-		bdirty(fs, e);
 		bput(fs, e);
-		if (r != 0) { err = -14; break; }
 		pos  += chunk;
 		done += chunk;
 	}
+	ext2_free_page(page);
 
 	mutex_lock(&fs->lock);
 	/* only a write that wrote something moves the end: one that failed at its

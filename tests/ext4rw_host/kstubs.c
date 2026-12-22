@@ -135,11 +135,30 @@ void ranix_walltime(int64_t *sec, int64_t *nsec) { host_now(sec, nsec); }
 uint64_t spin_lock_irq(spinlock_t *l) { (void)l; return 0; }
 int spin_trylock_irq(spinlock_t *l, uint64_t *flags) { (void)l; *flags = 0; return 1; }
 void spin_unlock_irq(spinlock_t *l, uint64_t flags) { (void)l; (void)flags; }
-void mutex_lock(mutex_t *m) { (void)m; }
-void mutex_unlock(mutex_t *m) { (void)m; }
+/* With the last mutex let go another thread may have its turn: host_unlocked, once,
+ * unless it sets itself again. */
+static int held;
+void (*host_unlocked)(void);
+void mutex_lock(mutex_t *m) { (void)m; held++; }
+void mutex_unlock(mutex_t *m)
+{
+	void (*f)(void) = host_unlocked;
+	(void)m;
+	if (--held || !f) return;
+	host_unlocked = NULL;
+	f();
+}
 
 long copy_to_buf(void *dst, const void *src, size_t n, int kind) { (void)kind; memcpy(dst, src, n); return 0; }
-long copy_from_buf(void *dst, const void *src, size_t n, int kind) { (void)kind; memcpy(dst, src, n); return 0; }
+/* The host_fault-th copy from now finds half of the caller's memory gone. */
+int host_fault;
+long copy_from_buf(void *dst, const void *src, size_t n, int kind)
+{
+	int bad = host_fault && --host_fault == 0;
+	(void)kind;
+	memcpy(dst, src, bad ? n / 2 : n);
+	return bad ? -1 : 0;
+}
 int fop_kbuf(void) { return BUF_KERNEL; }
 
 vfs_fops_t *devfs_fops_for_rdev(dev_t rdev, void **priv_out) { (void)rdev; *priv_out = NULL; return NULL; }

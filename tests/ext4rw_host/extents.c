@@ -24,7 +24,8 @@ void host_say(const char *msg);
 void host_mark(uint64_t a, uint64_t b);
 int  host_log_full(void);
 void host_power_off(int failed);
-extern void (*host_meanwhile)(void);
+extern void (*host_meanwhile)(void), (*host_unlocked)(void);
+extern int  host_fault;
 const char *host_stage(void);
 long host_model_load(const char *name, void **data);
 int  host_model_save(const char *name, const void *data, size_t size);
@@ -480,6 +481,121 @@ static void st_full(int how)
 	power_off();
 }
 
+/* Files that have trees of extents, grown, filled and cut, and a commit at every
+ * point where another thread could make one. Whichever of them is the last on the
+ * disk, no file has a block past its end. */
+static unsigned turns;
+static void turn_commit(void)
+{
+	CHECK(ext2_sync_all() == 0, "a commit between two steps", turns);
+	turns++;
+	host_unlocked = turn_commit;
+}
+
+static void st_grow(void)
+{
+	mfile_t *a = mf_new("g_a"), *b = mf_new("g_b"), *h = mf_new("g_h"), *k = mf_new("g_k");
+	for (uint32_t i = 0; i < 12; i++) {   /* in turn: pieces of a block */
+		mf_write(a, a->n, bsz);
+		mf_write(b, b->n, bsz);
+	}
+	host_unlocked = turn_commit;
+	for (uint32_t i = 0; i < 6; i++) {
+		mf_write(a, a->n, 3 * bsz + 100);
+		mf_write(b, b->n + (i & 1) * 2 * bsz, 2 * bsz);              /* over a hole every other time */
+		mf_write(h, (uint64_t)(i * 5 + 3) * bsz + 10, bsz + 50);     /* a hole on both sides */
+		if (!i) mf_falloc(k, FALLOC_KEEP, 0, 40 * bsz);
+		mf_write(k, (uint64_t)(i * 6 + 4) * bsz - 7, bsz);           /* into what is unwritten past the end */
+	}
+	mf_trunc(a, 20 * bsz + 5);
+	mf_trunc(b, b->n + 3 * bsz);
+	mf_write(b, b->n - bsz, 3 * bsz);
+	host_unlocked = NULL;
+	CHECK(turns > 100, "commits between steps", turns);
+	for (int i = 0; i < nmf; i++) mf_compare(&mf[i]);
+	power_off();
+}
+
+/* The caller's memory faults half way through a copy: the call has done the blocks
+ * before it and nothing else, neither moved the end nor touched the block. The
+ * stage starts with nothing of the file in memory. */
+static void st_fault(void)
+{
+	mfile_t *m = mf_new("e_ia");
+	uint64_t end = m->n;
+	static uint8_t b[4 * 4096];
+	for (size_t i = 0; i < sizeof b; i++) b[i] = (uint8_t)(rnd() | 1);
+	host_fault = 1;
+	long w = mf_pwrite(m, 2 * bsz, b, 2 * bsz);
+	CHECK(w == -EFAULT, "a write that faults in its first block", w);
+	host_fault = 2;
+	w = mf_pwrite(m, 7 * bsz, b, 2 * bsz);
+	CHECK(w == (long)bsz, "a write that faults in its second block", w);
+	mf_compare(m);
+	host_fault = 3;
+	w = mf_pwrite(m, end, b, 4 * bsz);
+	CHECK(w == (long)(2 * bsz - end % bsz), "a write past the end that faults in its third block", w);
+	host_fault = 1;
+	w = mf_pwrite(m, m->n + 5 * bsz, b, bsz);
+	CHECK(w == -EFAULT, "a write far past the end that faults", w);
+	mf_compare(m);
+}
+
+/* A full disk, and a file on it that another thread cuts to nothing between two
+ * steps of a write to it, while a second file is written. Each has its own bytes. */
+static mfile_t *cut_file, *other;
+static int      cut_at;
+static uint8_t  tbuf[4096];
+static void turn_cut(void)
+{
+	if (cut_at-- > 0) { host_unlocked = turn_cut; return; }
+	CHECK(cut_file->vi->iops->truncate(cut_file->vi, 0) == 0, "truncate between two steps", 0);
+	ext2_sync_all();
+	while (mf_pwrite(other, other->n, tbuf, bsz) == (long)bsz) ;
+}
+
+static void st_cut(void)
+{
+	static uint8_t was[8 * 4096], now[8 * 4096], got[8 * 4096];
+	vfs_inode_t *v = p_create(R, "fill", 0);
+	vfs_file_t f;
+	memset(&f, 0, sizeof f);
+	for (int at = 0; at < 10; at++) {
+		mfile_t *a = mf_new(p_name("c_a", (uint32_t)at)), *t = mf_new(p_name("c_t", (uint32_t)at));
+		memset(was, 0x11 + at, sizeof was);
+		memset(now, 0x51 + at, sizeof now);
+		memset(tbuf, 0x91 + at, sizeof tbuf);
+		CHECK(mf_pwrite(a, 0, was, 6 * bsz) == (long)(6 * bsz), "write", at);
+		f.inode = v;
+		v->fops->open(v, &f, O_RDWR);
+		f.pos = v->size;
+		while (v->fops->write(&f, wbuf, bsz) > 0) ;   /* those six are all there is to have */
+		v->fops->close(&f);
+		ext2_sync_all();
+		cut_file = a; other = t; cut_at = at;
+		host_unlocked = turn_cut;
+		mf_pwrite(a, 0, now, 6 * bsz);
+		CHECK(!host_unlocked || at > 6, "the file was cut", at);
+		host_unlocked = NULL;
+		/* of the file itself each byte is the write's or was cut away */
+		m_size(a, a->vi->size);
+		f.inode = a->vi; f.pos = 0;
+		a->vi->fops->open(a->vi, &f, 0);
+		ssize_t n = a->vi->fops->read(&f, got, sizeof got);
+		a->vi->fops->close(&f);
+		CHECK(n == (ssize_t)a->n, "read of the cut file", n);
+		for (ssize_t i = 0; i < n; i++)
+			if (got[i] && got[i] != now[i]) { CHECK(0, "a byte that is neither the write's nor cut away", i); break; }
+		if (n > 0) memcpy(a->d, got, (size_t)n);
+		mf_compare(t);
+		mf_trunc(a, 0);
+		mf_trunc(t, 0);
+		CHECK(R->iops->unlink(R, a->name) == 0 && R->iops->unlink(R, t->name) == 0, "unlink", at);
+		nmf -= 2;
+	}
+	CHECK(R->iops->unlink(R, "fill000") == 0, "unlink", 0);
+}
+
 /* two files growing a block at a time in turn: neither is contiguous, a tree of
  * a leaf per few dozen blocks, deep enough for two levels of index */
 static void st_interleave(void)
@@ -793,6 +909,9 @@ static int run_stage(const char *s)
 	else if (!strcmp(s, "removed")) st_removed();
 	else if (!strcmp(s, "reuse")) st_reuse();
 	else if (!strncmp(s, "full", 4)) st_full(s[4] - '0');
+	else if (!strcmp(s, "grow")) st_grow();
+	else if (!strcmp(s, "fault")) st_fault();
+	else if (!strcmp(s, "cut")) st_cut();
 	else if (!strcmp(s, "interleave")) st_interleave();
 	else if (!strcmp(s, "random")) st_random();
 	else if (!strcmp(s, "overwrite")) st_overwrite();

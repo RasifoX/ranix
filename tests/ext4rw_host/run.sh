@@ -381,7 +381,7 @@ estages() {   # name mkfs-args size: the stages, with the depth the tree must ha
 	if [ -z "$EXT4RW_NOEXT" ]; then
 		if [ "$BSZ" = 1024 ]; then want_depth "$img" "$name" /e_ia 2 || return 0; else want_depth "$img" "$name" /e_ia 1 || return 0; fi
 	fi
-	estage "$img" "$name" random overwrite trunc1 trunc2 trunc3 || return 0
+	estage "$img" "$name" random overwrite fault trunc1 trunc2 trunc3 || return 0
 	estage "$img" "$name" trunc4 || return 0
 	[ -z "$EXT4RW_NOEXT" ] && { want_depth "$img" "$name" /e_ia 0 0 || return 0; }
 	estage "$img" "$name" trunc5 falloc falloc_write falloc_punch || return 0
@@ -417,8 +417,22 @@ estages ext4x-4k       64M mkfs.ext4 -q -F -b 4096
 estages ext4x-seed-1k  64M mkfs.ext4 -q -F -b 1024 -O metadata_csum_seed
 estages ext4x-nocsum   64M mkfs.ext4 -q -F -b 1024 -O ^metadata_csum,^uninit_bg
 estages ext3x-1k       64M mkfs.ext3 -q -F -b 1024
+# a full disk, and a file that another thread cuts in the middle of a write to it
+ecutfile() {   # name mkfs-args
+	name=$1; shift
+	img="$O/x-$name.img"
+	"$@" "$img" 8M >/dev/null 2>&1 || { echo "[$name] skipped"; return 0; }
+	MD="$O/models-$name"; rm -rf "$MD"; mkdir -p "$MD"; export EXT4RW_MODELDIR="$MD"
+	echo "[$name]"
+	estage "$img" "$name" cut || true
+	unset EXT4RW_MODELDIR
+}
+
 efull ext4-full-1k mkfs.ext4 -q -F -b 1024
 efull ext4-full-4k mkfs.ext4 -q -F -b 4096
+ecutfile ext4-cut-1k mkfs.ext4 -q -F -b 1024
+ecutfile ext4-cut-4k mkfs.ext4 -q -F -b 4096
+ecutfile ext3-cut-1k mkfs.ext3 -q -F -b 1024
 # a crash in the middle of extent writes, truncates and fallocates: the log that is
 # left must replay to a clean filesystem (e2fsck -fy, then Ranix's own mount)
 XSTAGES="new interleave"; XCRASH=random
@@ -492,6 +506,8 @@ ecut cut-full1-ext3 ext:full1   16M mkfs.ext3 -q -F -b 1024
 ecut cut-full2-1k   ext:full2@40 16M mkfs.ext4 -q -F -b 1024
 ecut cut-full3-1k   ext:full3@120 16M mkfs.ext4 -q -F -b 1024
 ecut cut-full3-ext3 ext:full3@120 16M mkfs.ext3 -q -F -b 1024
+ecut cut-grow-1k    ext:grow    16M mkfs.ext4 -q -F -b 1024
+ecut cut-grow-4k    ext:grow    32M mkfs.ext4 -q -F -b 4096
 ecut cut-names-1k   csum        64M mkfs.ext4 -q -F -b 1024
 ecut cut-names-4k   csum        64M mkfs.ext4 -q -F -b 4096
 
