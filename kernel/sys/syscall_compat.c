@@ -39,8 +39,11 @@ static long sys_preadv(int fd, const iovec_t *iov, int cnt, off_t pos)  { return
 static long sys_pwritev(int fd, const iovec_t *iov, int cnt, off_t pos) { return iov_at(fd, iov, cnt, pos, 1); }
 
 /* offset -1 means the file position. The RWF_ flags Linux knows (HIPRI..ATOMIC)
- * are hints here; any other bit is EOPNOTSUPP, as on Linux. */
+ * are hints here, but for NOWAIT and a write's DSYNC and SYNC; any other bit is
+ * EOPNOTSUPP, as on Linux. */
 #define RWF_KNOWN  0x7f
+#define RWF_DSYNC  0x02
+#define RWF_SYNC   0x04
 #define RWF_NOWAIT 0x08
 
 /* RWF_NOWAIT on a read, as Linux's IOCB_NOWAIT: of want bytes at pos, how many
@@ -117,7 +120,12 @@ static long sys_pwritev2(int fd, const iovec_t *iov, int cnt, off_t pos, int fla
 {
 	long ask = rwf_check(fd, iov, cnt, pos, flags);
 	if (ask <= 0) return ask;
-	return pos == -1 ? sys_writev(fd, iov, cnt) : iov_at(fd, iov, cnt, pos, 1);
+	long r = pos == -1 ? sys_writev(fd, iov, cnt) : iov_at(fd, iov, cnt, pos, 1);
+	if (r > 0 && (flags & (RWF_DSYNC | RWF_SYNC))) {
+		vfs_file_t *f = fd_file_get(fd);
+		if (f) { r = vfs_write_synced(f, r, 1); fput(f); }
+	}
+	return r;
 }
 
 static long utimes_common(int dirfd, const char *path, const ktv_t *utv)

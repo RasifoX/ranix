@@ -4563,6 +4563,17 @@ int vfs_fsync_inode(vfs_inode_t *in)
 	return r ? r : b;
 }
 
+/* O_DSYNC and O_SYNC, or sync (pwritev2's RWF_DSYNC, RWF_SYNC): what was just
+ * written is on stable storage before the caller hears of it, as Linux's
+ * generic_write_sync. r is the write's result, an fsync error replaces it. */
+ssize_t vfs_write_synced(vfs_file_t *f, ssize_t r, int sync)
+{
+	if (r <= 0 || !(sync || (f->flags & O_DSYNC))) return r;
+	if (!S_ISREG(f->inode->mode) && !S_ISBLK(f->inode->mode)) return r;
+	int e = vfs_fsync_inode(f->inode);
+	return e ? e : r;
+}
+
 vfs_file_t *fget(fd_table_t *t, int fd)
 {
 	vfs_file_t *f = fget_raw(t, fd);
@@ -5604,6 +5615,7 @@ ssize_t vfs_file_write(vfs_file_t *f, const void *buf, size_t len, off_t *pos)
 	}
 	if (r > 0) notify_file(f, IN_MODIFY);
 	task_io_moved(r, 1);
+	r = vfs_write_synced(f, r, 0);
 	if (pos) *pos = c.pos;
 	return r;
 }
@@ -5671,6 +5683,7 @@ static ssize_t vfs_pio(int fd, void *buf, size_t len, off_t off, int write)
 	if (r > 0) notify_file(f, write ? IN_MODIFY : IN_ACCESS);
 	task_io_moved(r, write);
 	if (r >= 0 && len && !write) vfs_file_accessed(f);
+	if (write) r = vfs_write_synced(f, r, 0);
 	fput(f);
 	return r;
 }

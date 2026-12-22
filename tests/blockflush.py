@@ -48,6 +48,9 @@ def raw_cases(k, dev):
     w = lambda f, i: os.pwrite(f, buf, RAW + i * 4096)
     case(k, "raw-fsync", lambda i: (w(fd, i), os.fsync(fd)))
     case(k, "raw-fdatasync", lambda i: (w(fd, i), os.fdatasync(fd)))
+    fs = os.open(dev, os.O_RDWR | os.O_DSYNC)
+    case(k, "raw-odsync", lambda i: w(fs, i))
+    os.close(fs)
     os.close(fd)
 
 def fs_cases(k, top):
@@ -60,6 +63,13 @@ def fs_cases(k, top):
     case(k, "ext4-fsync", lambda i: (w(fd, i), os.fsync(fd)))
     case(k, "ext4-fdatasync", lambda i: (w(fd, i), os.fdatasync(fd)))
     case(k, "ext4-append-fsync", lambda i: (os.pwrite(fd, buf, (N + i) * 4096), os.fsync(fd)))
+    for name, fl in (("odsync", os.O_DSYNC), ("osync", os.O_SYNC)):
+        h = os.open(f, os.O_RDWR | fl)
+        case(k, "ext4-" + name, lambda i: w(h, i))
+        case(k, "ext4-%s-write" % name, lambda i: os.write(h, buf))
+        os.close(h)
+    case(k, "ext4-rwf-dsync", lambda i: os.pwritev(fd, [buf], i * 4096, os.RWF_DSYNC))
+    case(k, "ext4-rwf-sync", lambda i: os.pwritev(fd, [buf], i * 4096, os.RWF_SYNC))
     case(k, "ext4-sync", lambda i: (w(fd, i), os.sync()))
     case(k, "ext4-syncfs", lambda i: (w(fd, i), libc.syncfs(fd)))
     d = os.open(top, os.O_RDONLY)

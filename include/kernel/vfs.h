@@ -63,6 +63,12 @@
 #ifndef O_NONBLOCK
 #define O_NONBLOCK  0x800
 #endif
+#ifndef O_DSYNC
+#define O_DSYNC     0x1000     /* each write is on stable storage before it returns */
+#endif
+#ifndef O_SYNC
+#define O_SYNC      0x101000   /* the same with all metadata; contains O_DSYNC on every Linux ABI */
+#endif
 #ifndef O_DIRECT
 #define O_DIRECT    0x10000   /* the generic (aarch64) value; pipes: packet mode */
 #endif
@@ -843,6 +849,7 @@ int        vfs_stat(const char *path, vfs_stat_t *out);
 int        vfs_link_file(vfs_file_t *f, const char *newpath);   /* AT_EMPTY_PATH of an O_TMPFILE file */
 void       vfs_inode_unorphan(vfs_inode_t *in);                  /* an O_TMPFILE file named */
 int        vfs_fsync_inode(vfs_inode_t *in);                       /* fsync(2)'s write-back of one file */
+ssize_t    vfs_write_synced(vfs_file_t *f, ssize_t r, int sync);   /* after a write that gave r: the O_DSYNC (or sync) part */
 int        vfs_inode_getattr(vfs_inode_t *in, vfs_stat_t *out);   /* zeroed, then the filesystem's stat (or the inode's fields) */
 uint64_t   vfs_stat_blocks(const vfs_stat_t *vs);                 /* st_blocks */
 static inline uint32_t vfs_stat_blksize(const vfs_stat_t *vs) { return vs->blksize ? vs->blksize : 4096; }

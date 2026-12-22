@@ -7,6 +7,8 @@
 
 /* open(2) flags as MIPS's ABI numbers them (most differ from the generic ones) */
 #define O_APPEND    0x0008
+#define O_DSYNC     0x0010
+#define O_SYNC      0x4010
 #define O_NONBLOCK  0x0080
 #define O_ASYNC     0x1000   /* FASYNC */
 #define O_CREAT     0x0100
