@@ -451,7 +451,7 @@ static void grave_advance(void)
 static void walk_begin(void)
 {
 	process_t *p = task_current();
-	if (!p || !p->in_syscall || p->walking) return;
+	if (!p || !(p->in_syscall || p->walk_to_exit) || p->walking) return;
 	uint64_t f = spin_lock_irq(&grave_lock);
 	p->walking = 1;
 	p->walk_gen = walk_gen;

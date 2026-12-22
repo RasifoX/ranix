@@ -392,6 +392,7 @@ int coredump(process_t *proc, int sig, arch_context_t *tf)
 	if (as_root && core_pattern[0] != '/') return 0;
 
 	char path[256];
+	proc->walk_to_exit = 1;
 	if (!core_path(proc, sig, path, sizeof(path))) return 0;
 
 	int nv = 0;
