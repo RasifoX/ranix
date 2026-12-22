@@ -59,6 +59,22 @@ static void on_usr2(int sig, siginfo_t *si, void *v)
 	g_rdx = uc->uc_mcontext.gregs[REG_RDX];
 }
 
+/* what Wine does on an exception: the selectors as the registers have them go
+ * into the context, and rip past the instruction. Dropped, it faults forever */
+static volatile int traps;
+
+static void on_ill(int sig, siginfo_t *si, void *v)
+{
+	ucontext_t *uc = v;
+	unsigned short sel[4] = { 0, 0, 0, 0 };   /* cs gs fs ss */
+	(void)sig; (void)si;
+	if (++traps > 3) { static const char m[] = "FAIL the context a handler changed was not restored\n"; write(1, m, sizeof m - 1); _exit(1); }
+	__asm__ volatile("mov %%cs, %0; mov %%ss, %1" : "=r"(sel[0]), "=r"(sel[3]));
+	memcpy(&uc->uc_mcontext.gregs[REG_CSGSFS], sel, sizeof sel);
+	uc->uc_mcontext.gregs[REG_RIP] += 2;
+	uc->uc_mcontext.gregs[REG_RBX] = 0x5a5a;
+}
+
 int main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
@@ -98,6 +114,13 @@ int main(void)
 	if (r != 0 || g_rax != 0 || g_r12 != 0x1234567890UL || g_rdi != (unsigned long)getpid() || g_rdx != SIGUSR2) {
 		printf("FAIL gregs: rax=%#lx r12=%#lx rdi=%lu rdx=%lu\n", g_rax, g_r12, g_rdi, g_rdx); fails++;
 	}
+
+	/* 4: a handler's changes hold whatever selectors it wrote */
+	sa.sa_sigaction = on_ill;
+	sigaction(SIGILL, &sa, NULL);
+	unsigned long b = 1;
+	__asm__ volatile("ud2" : "+b"(b) : : "memory", "cc");
+	if (traps != 1 || b != 0x5a5a) { printf("FAIL sigill: %d traps, rbx=%#lx\n", traps, b); fails++; }
 
 	if (!fails) printf("OK\n");
 	return fails ? 1 : 0;

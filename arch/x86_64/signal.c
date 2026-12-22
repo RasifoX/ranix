@@ -13,12 +13,17 @@
 
 #define SA_SIGINFO 4
 
+/* uc_flags: csgsfs holds ss too, and it is restored as it is */
+#define UC_SIGCONTEXT_SS     2
+#define UC_STRICT_RESTORE_SS 4
+
 /* ucontext_t: flags, link, stack (SS_DISABLE), mcontext gregs[23] in
  * REG_R8..REG_CR2 order, fpregs → the fxsave area, sigmask */
 static void sig_fill_ucontext(arch_context_t *tf, process_t *p, int sig, uint8_t *uc,
                               uint64_t uframe, uint64_t old_mask)
 {
 	memset(uc, 0, 432);
+	*(uint64_t *)uc = UC_SIGCONTEXT_SS | UC_STRICT_RESTORE_SS;
 	*(int32_t  *)(uc + 24) = 2;                      /* uc_stack.ss_flags = SS_DISABLE */
 	uint64_t *g = (uint64_t *)(uc + 40);
 	g[0]  = tf->r8;  g[1]  = tf->r9;  g[2]  = tf->r10; g[3]  = tf->r11;
@@ -26,7 +31,7 @@ static void sig_fill_ucontext(arch_context_t *tf, process_t *p, int sig, uint8_t
 	g[8]  = tf->rdi; g[9]  = tf->rsi; g[10] = tf->rbp; g[11] = tf->rbx;
 	g[12] = tf->rdx; g[13] = tf->rax; g[14] = tf->rcx; g[15] = tf->rsp;
 	g[16] = tf->rip; g[17] = tf->rflags;
-	g[18] = 0x33;                                    /* csgsfs: user cs */
+	g[18] = 0x33 | 0x2bUL << 48;                     /* csgsfs: user cs, gs and fs 0, ss */
 	if (p->fault_sig == sig) {
 		g[19] = p->fault_err;  g[20] = p->fault_trap;  g[22] = p->fault_addr;
 		p->fault_sig = 0;
@@ -176,11 +181,14 @@ void arch_rt_sigreturn(arch_context_t *ctx, process_t *p)
 	/* A handler edits the ucontext it was given: a JIT moves rip past a trapping
 	 * instruction, Go injects a call. That copy is what the program sees as its
 	 * registers, so it wins over the frame's. Frame base + 808, as in signal.c. */
-	uint64_t g[19], umask;
-	if (copy_from_user(g, (void *)(base - 8 + 808 + 40), sizeof(g)) != 0 ||
+	uint64_t g[19], umask, flags;
+	if (copy_from_user(&flags, (void *)(base - 8 + 808), sizeof(flags)) != 0 ||
+	    copy_from_user(g, (void *)(base - 8 + 808 + 40), sizeof(g)) != 0 ||
 	    copy_from_user(&umask, (void *)(base - 8 + 808 + 296), sizeof(umask)) != 0 ||
-	    g[18] != 0x33)
+	    !(flags & UC_SIGCONTEXT_SS))
 		return;   /* no ucontext: a frame built by hand, not by delivery */
+	/* csgsfs is not looked at: a program is always on the 64-bit segments, and
+	 * Wine writes the selectors it read from the registers there */
 	ctx->r8  = g[0];  ctx->r9  = g[1];  ctx->r10 = g[2];  ctx->r11 = g[3];
 	ctx->r12 = g[4];  ctx->r13 = g[5];  ctx->r14 = g[6];  ctx->r15 = g[7];
 	ctx->rdi = g[8];  ctx->rsi = g[9];  ctx->rbp = g[10]; ctx->rbx = g[11];
