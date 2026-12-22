@@ -47,28 +47,72 @@ static int     auto_prio = -1;             /* areas without a priority: -2, -3, 
 
 static uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 
+/* The file's runs on its disk, in file order. extents gives them all in one
+ * walk of the block map; a filesystem without it (exfat) is asked by sector. */
+typedef struct {
+	vfs_file_t   *f;
+	vfs_extent_t *v;      /* from extents, NULL when bmap is asked */
+	int           n, i;
+} file_runs_t;
+
+static int runs_open(file_runs_t *r, vfs_file_t *f, uint64_t end)
+{
+	const vfs_fops_t *op = f->inode->fops;
+	*r = (file_runs_t){ .f = f };
+	if (!op->extents) return 0;
+	int n = op->extents(f, 0, end, NULL, 0);
+	if (n <= 0) return n ? n : -EINVAL;
+	r->v = vzalloc((uint64_t)n * sizeof(*r->v));
+	if (!r->v) return -ENOMEM;
+	int got = op->extents(f, 0, end, r->v, (uint32_t)n);
+	r->n = got < n ? got : n;
+	return got < 0 ? got : 0;
+}
+
+/* The run holding byte pos, which only grows between calls: 0, or -EINVAL for a hole. */
+static int runs_at(file_runs_t *r, void *bdev, uint64_t pos, uint64_t end, vfs_extent_t *e)
+{
+	if (r->v) {
+		while (r->i < r->n && r->v[r->i].logical + r->v[r->i].length <= pos) r->i++;
+		if (r->i >= r->n || r->v[r->i].logical > pos) return -EINVAL;
+		*e = r->v[r->i];
+		return 0;
+	}
+	void *dev = NULL;
+	uint64_t at = r->f->inode->fops->bmap(r->f, pos, &dev), len = BLOCK_SIZE;
+	if (!at || dev != bdev) return -EINVAL;
+	while (pos + len < end && r->f->inode->fops->bmap(r->f, pos + len, &dev) == at + len / BLOCK_SIZE) len += BLOCK_SIZE;
+	*e = (vfs_extent_t){ .logical = pos, .physical = at * BLOCK_SIZE, .length = len };
+	return 0;
+}
+
 /* The sector of each page of a file. A hole refuses the file (-EINVAL); a
  * page whose blocks lie apart on the disk is left unused, as a bad page, the
  * header page too (it is never a slot, and area_header reads it through the
  * file), as Linux's generic_swapfile_activate skips such pages. */
 static int file_map(swap_area_t *a, vfs_file_t *f)
 {
+	uint64_t end = a->pages * PAGE_SIZE;
+	file_runs_t runs;
+	vfs_extent_t e = {0};
 	a->lba = vzalloc(a->pages * sizeof(uint64_t));
 	if (!a->lba) return -ENOMEM;
-	for (uint64_t s = 0; s < a->pages; s++) {
-		void *dev = NULL;
-		uint64_t first = f->inode->fops->bmap(f, s * PAGE_SIZE, &dev);
-		if (!first || dev != a->bdev) return -EINVAL;
+	int r = runs_open(&runs, f, end);
+	for (uint64_t s = 0; !r && s < a->pages; s++) {
+		uint64_t pos = s * PAGE_SIZE, stop = pos + PAGE_SIZE, first = 0;
 		int whole = 1;
-		for (uint64_t k = 1; k < PAGE_SIZE / BLOCK_SIZE; k++) {
-			uint64_t at = f->inode->fops->bmap(f, s * PAGE_SIZE + k * BLOCK_SIZE, &dev);
-			if (!at) return -EINVAL;
-			if (at != first + k) whole = 0;
+		for (uint64_t at = pos; at < stop && !r; at = e.logical + e.length) {
+			if (at >= e.logical + e.length) r = runs_at(&runs, a->bdev, at, end, &e);
+			if (r) break;
+			uint64_t disk = e.physical + (at - e.logical);
+			if (at == pos) first = disk;
+			else if (disk != first + (at - pos)) whole = 0;
 		}
 		if (!whole && s > 0 && !a->count[s]) { a->count[s] = 0xFFFFFFFFu; a->inuse++; a->bad++; }
-		a->lba[s] = first;
+		a->lba[s] = first / BLOCK_SIZE;
 	}
-	return 0;
+	vfree(runs.v);
+	return r;
 }
 
 /* Where the area lives and how big it may be. */

@@ -80,6 +80,7 @@ typedef struct fat_fs {
 	/* one cached sector of the first FAT */
 	uint32_t  fc_idx;
 	int       fc_ok;
+	int       fc_dirty;        /* fc_buf is newer than the disk (fat_fc_flush) */
 	uint8_t   fc_buf[512];
 	mutex_t     lock;
 	spinlock_t  vn_lock;       /* the node lists and each node's vnodes; taken under lock, never around it */
@@ -149,12 +150,36 @@ static int fat_rd_sec(fat_fs_t *fs, uint64_t lba, uint8_t *buf)
 	return block_read(fs->bdev, lba, buf, 1);   /* range check, the device lock, the counters */
 }
 
-static int fat_wr_sec(fat_fs_t *fs, uint64_t lba, const uint8_t *buf)
+static int fat_put_secs(fat_fs_t *fs, uint64_t lba, const uint8_t *buf, uint32_t n)
 {
 	if (fs->ro) return -EROFS;
-	int r = block_write(fs->bdev, lba, buf, 1);
+	int r = block_write(fs->bdev, lba, buf, n);
 	return r == 0 ? 0 : r < 0 ? r : -EIO;
 }
+
+/* The FAT sector in fc_buf, if it changed, to every copy, as Linux keeps them in
+ * step. A run of entries changes one sector many times and goes out once: when
+ * another FAT sector is needed, before any other sector is written (so nothing
+ * on the disk names a cluster whose entry is not there yet) and at the end of
+ * each operation (fat_commit). */
+static int fat_fc_flush(fat_fs_t *fs)
+{
+	if (!fs->fc_dirty) return 0;
+	fs->fc_dirty = 0;
+	for (uint32_t i = 0; i < fs->num_fats; i++) {
+		int r = fat_put_secs(fs, fs->fat_lba + (uint64_t)i * fs->fat_sz + fs->fc_idx, fs->fc_buf, 1);
+		if (r) { fs->fc_ok = 0; return r; }
+	}
+	return 0;
+}
+
+static int fat_wr_secs(fat_fs_t *fs, uint64_t lba, const uint8_t *buf, uint32_t n)
+{
+	int r = fat_fc_flush(fs);
+	return r ? r : fat_put_secs(fs, lba, buf, n);
+}
+
+static int fat_wr_sec(fat_fs_t *fs, uint64_t lba, const uint8_t *buf) { return fat_wr_secs(fs, lba, buf, 1); }
 
 static int64_t now_secs(void)
 {
@@ -211,20 +236,12 @@ static void unix2fat(int64_t t, uint16_t *date, uint16_t *time)
 static int fat_fc_load(fat_fs_t *fs, uint64_t idx)
 {
 	if (fs->fc_ok && fs->fc_idx == idx) return 0;
+	int r = fat_fc_flush(fs);
+	if (r) return r;
 	fs->fc_ok = 0;
 	if (idx >= fs->fat_sz || fat_rd_sec(fs, fs->fat_lba + idx, fs->fc_buf) != 0) return -EIO;
 	fs->fc_idx = (uint32_t)idx;
 	fs->fc_ok = 1;
-	return 0;
-}
-
-/* the cached sector to every FAT copy, as Linux keeps them in step */
-static int fat_fc_store(fat_fs_t *fs)
-{
-	for (uint32_t i = 0; i < fs->num_fats; i++) {
-		int r = fat_wr_sec(fs, fs->fat_lba + (uint64_t)i * fs->fat_sz + fs->fc_idx, fs->fc_buf);
-		if (r) { fs->fc_ok = 0; return r; }
-	}
 	return 0;
 }
 
@@ -270,7 +287,8 @@ static int fat_mod(fat_fs_t *fs, uint64_t off, uint8_t mask, uint8_t bits)
 	if (r) return r;
 	uint8_t *p = &fs->fc_buf[off % 512];
 	*p = (uint8_t)((*p & mask) | bits);
-	return fat_fc_store(fs);
+	fs->fc_dirty = 1;
+	return 0;
 }
 
 /* set one FAT entry in every copy (FAT32 keeps the top 4 bits as they were) */
@@ -292,7 +310,8 @@ static int fat_put(fat_fs_t *fs, uint32_t clus, uint32_t val)
 	uint8_t *p = fs->fc_buf + off % 512;
 	if (fs->type == 32) wr32(p, (rd32(p) & 0xF0000000u) | (val & 0x0FFFFFFF));
 	else wr16(p, val);
-	return fat_fc_store(fs);
+	fs->fc_dirty = 1;
+	return 0;
 }
 
 static uint32_t fat_eoc_val(fat_fs_t *fs) { return fs->type == 32 ? 0x0FFFFFFF : fs->type == 16 ? 0xFFFF : 0xFFF; }
@@ -338,6 +357,25 @@ static void fat_free_chain(fat_fs_t *fs, uint32_t clus)
 	fs->info_dirty = 1;
 }
 
+#define FAT_IO_SECS 128u   /* at most this many sectors in one command: 64 KB */
+
+/* How many sectors from sector sec of clus on lie one after another on the disk,
+ * at most max: the chain's next clusters count while each follows the last. */
+static uint32_t fat_run(fat_fs_t *fs, uint32_t clus, uint32_t sec, uint32_t max)
+{
+	uint32_t n = fs->sec_per_clus - sec;
+	while (n < max && fat_c_ok(fs, clus + 1) && fat_next(fs, clus) == clus + 1) { clus++; n += fs->sec_per_clus; }
+	return n < max ? n : max;
+}
+
+/* The cluster holding byte *in of clus, once *in has moved past its end. */
+static uint32_t fat_step(fat_fs_t *fs, uint32_t clus, uint64_t *in)
+{
+	uint32_t cb = fs->sec_per_clus * 512;
+	for (; *in >= cb && fat_c_ok(fs, clus); *in -= cb) clus = fat_next(fs, clus);
+	return clus;
+}
+
 static int fat_zero_clus(fat_fs_t *fs, uint32_t clus)
 {
 	uint8_t z[512];
@@ -354,6 +392,7 @@ static int fat_zero_clus(fat_fs_t *fs, uint32_t clus)
 static void fat_commit(fat_fs_t *fs)
 {
 	uint8_t s[512];
+	fat_fc_flush(fs);
 	if (!fs->info_dirty || !fs->fsinfo_sec || fs->ro) { fs->info_dirty = 0; return; }
 	fs->info_dirty = 0;
 	if (fat_rd_sec(fs, fs->fsinfo_sec, s) != 0) return;
@@ -1093,42 +1132,51 @@ static uint64_t fat_cover(fat_node_t *n, uint64_t end)
 	return (uint64_t)n->nclus * cb < end ? (uint64_t)n->nclus * cb : end;
 }
 
-/* Bytes [pos, pos+len) of the chain, which must cover them: from src (user memory
- * when user), or zeros when src is NULL. Returns bytes done, or an error if none. */
-static ssize_t fat_data_wr(fat_node_t *n, uint64_t pos, const void *src, size_t len, int user)
+/* Bytes [pos, pos+len) of the chain, which must cover them: from the kernel's src,
+ * or zeros when src is NULL. Whole sectors go out a run at a time. Returns bytes
+ * done, or an error if none. */
+static ssize_t fat_data_wr(fat_node_t *n, uint64_t pos, const uint8_t *src, size_t len)
 {
 	fat_fs_t *fs = n->fs;
-	uint32_t clus_bytes = fs->sec_per_clus * 512;
 	size_t done = 0;
 	uint8_t sec[512];
 	int err = 0;
-	uint32_t clus = fat_clus_at(n, pos);
-	uint64_t in_clus = pos % clus_bytes;
+	uint32_t clus = fat_clus_at(n, pos), most = FAT_IO_SECS;
+	uint64_t in_clus = pos % (fs->sec_per_clus * 512);
+	uint8_t *zeros = NULL;
+	if (!src && len >= 1024) {
+		uint64_t want = len / 512;
+		if (want < most) most = (uint32_t)want;
+		zeros = kmalloc_buf(most * 512);
+		if (!zeros) return -ENOMEM;
+		memset(zeros, 0, most * 512);
+	}
 
-	while (done < len && clus >= 2 && fat_c_ok(fs, clus)) {
-		uint64_t base = clus_to_lba(fs, clus);
-		while (in_clus < clus_bytes && done < len) {
-			uint32_t s = (uint32_t)(in_clus / 512), soff = in_clus % 512, k = 512 - soff;
+	while (done < len && fat_c_ok(fs, clus)) {
+		uint32_t s = (uint32_t)(in_clus / 512), soff = in_clus % 512, k = 512 - soff;
+		uint64_t lba = clus_to_lba(fs, clus) + s, whole = (len - done) / 512;
+		if (!soff && whole && (src || zeros)) {
+			uint32_t secs = fat_run(fs, clus, s, whole < most ? (uint32_t)whole : most);
+			err = fat_wr_secs(fs, lba, src ? src + done : zeros, secs);
+			k = secs * 512;
+		} else {
 			if (k > len - done) k = (uint32_t)(len - done);
-			if (k < 512 && fat_rd_sec(fs, base + s, sec) != 0) { err = -EIO; goto out; }   /* a partial sector keeps the rest */
-			if (!src) memset(sec + soff, 0, k);
-			else if (user) { if (fop_copy_from(sec + soff, (const uint8_t *)src + done, k) != 0) { err = -EFAULT; goto out; } }
-			else memcpy(sec + soff, (const uint8_t *)src + done, k);
-			err = fat_wr_sec(fs, base + s, sec);
-			if (err) goto out;
-			done += k; in_clus += k;
+			if (k < 512 && fat_rd_sec(fs, lba, sec) != 0) { err = -EIO; break; }   /* a partial sector keeps the rest */
+			if (src) memcpy(sec + soff, src + done, k);
+			else memset(sec + soff, 0, k);
+			err = fat_wr_sec(fs, lba, sec);
 		}
-		if (in_clus < clus_bytes) { fat_hint(n, pos + done, clus); break; }
-		in_clus = 0;
-		clus = fat_next(fs, clus);
+		if (err) break;
+		done += k; in_clus += k;
+		clus = fat_step(fs, clus, &in_clus);
 		fat_hint(n, pos + done, clus);
 	}
-out:
+	kfree(zeros);
 	return done ? (ssize_t)done : err;
 }
 
 /* fs->lock held */
-static ssize_t fat_write_locked(fat_node_t *n, uint64_t pos, const void *buf, size_t len, int user)
+static ssize_t fat_write_locked(fat_node_t *n, uint64_t pos, const void *buf, size_t len)
 {
 	if (n->dead && !n->orphan) return -ENOENT;
 	if (pos >= 0xFFFFFFFFu) return -EFBIG;
@@ -1137,10 +1185,10 @@ static ssize_t fat_write_locked(fat_node_t *n, uint64_t pos, const void *buf, si
 	if (end <= pos) return -ENOSPC;
 	if (end < pos + len) len = (size_t)(end - pos);
 	if (pos > n->size) {                                /* the gap reads as zeros */
-		ssize_t z = fat_data_wr(n, n->size, NULL, (size_t)(pos - n->size), 0);
+		ssize_t z = fat_data_wr(n, n->size, NULL, (size_t)(pos - n->size));
 		if (z < 0) return z;
 	}
-	ssize_t w = fat_data_wr(n, pos, buf, len, user);
+	ssize_t w = fat_data_wr(n, pos, buf, len);
 	if (w > 0) {
 		if (pos + (uint64_t)w > n->size) n->size = (uint32_t)(pos + (uint64_t)w);
 		n->mt = now_secs();
@@ -1167,7 +1215,7 @@ static ssize_t fat_write(vfs_file_t *f, const void *buf, size_t len)
 		size_t k = len - done < chunk ? len - done : chunk;
 		if (fop_copy_from(kb, (const uint8_t *)buf + done, k) != 0) { r = -EFAULT; break; }
 		mutex_lock(&fs->lock);
-		r = fat_write_locked(n, (uint64_t)f->pos, kb, k, 0);
+		r = fat_write_locked(n, (uint64_t)f->pos, kb, k);
 		mutex_unlock(&fs->lock);
 		if (r <= 0) break;
 		f->pos += (off_t)r;
@@ -1185,29 +1233,25 @@ static size_t fat_read_locked(fat_node_t *pv, uint64_t pos, uint8_t *dst, size_t
 	if (pos >= pv->size) return 0;
 	if (pos + len > pv->size) len = (size_t)(pv->size - pos);
 
-	uint32_t clus_bytes = fs->sec_per_clus * 512;
 	size_t   done = 0;
 	uint8_t  sec[512];
 	uint32_t clus = fat_clus_at(pv, pos);    /* the cluster holding pos */
-	uint64_t in_clus = pos % clus_bytes;
+	uint64_t in_clus = pos % (fs->sec_per_clus * 512);
 	while (done < len && fat_c_ok(fs, clus)) {
-		uint64_t base = clus_to_lba(fs, clus);
-		while (in_clus < clus_bytes && done < len) {
-			uint32_t s = (uint32_t)(in_clus / 512);
-			if (fat_rd_sec(fs, base + s, sec) != 0) return done;
-			uint32_t soff = in_clus % 512;
-			uint32_t n = 512 - soff;
-			if (n > len - done) n = (uint32_t)(len - done);
-			memcpy(dst + done, sec + soff, n);
-			done += n; in_clus += n;
+		uint32_t s = (uint32_t)(in_clus / 512), soff = in_clus % 512, k = 512 - soff;
+		uint64_t lba = clus_to_lba(fs, clus) + s, whole = (len - done) / 512;
+		if (!soff && whole) {              /* whole sectors, a run at a time */
+			uint32_t secs = fat_run(fs, clus, s, whole < FAT_IO_SECS ? (uint32_t)whole : FAT_IO_SECS);
+			if (block_read(fs->bdev, lba, dst + done, secs) != 0) break;
+			k = secs * 512;
+		} else {
+			if (k > len - done) k = (uint32_t)(len - done);
+			if (fat_rd_sec(fs, lba, sec) != 0) break;
+			memcpy(dst + done, sec + soff, k);
 		}
-		if (in_clus < clus_bytes) {        /* done inside this cluster */
-			fat_hint(pv, pos + done, clus);
-			break;
-		}
-		in_clus = 0;
-		clus = fat_next(fs, clus);
-		fat_hint(pv, pos + done, clus);    /* pos + done starts the cluster after */
+		done += k; in_clus += k;
+		clus = fat_step(fs, clus, &in_clus);
+		fat_hint(pv, pos + done, clus);    /* the next read starts there */
 	}
 	return done;
 }
@@ -1273,7 +1317,7 @@ static int fat_truncate_locked(fat_node_t *n, off_t len)
 	if ((uint64_t)len > old) {
 		uint64_t end = fat_cover(n, (uint64_t)len);
 		if (end < (uint64_t)len) { fat_shrink(n, old); fat_commit(n->fs); return -ENOSPC; }
-		ssize_t z = fat_data_wr(n, old, NULL, (size_t)len - old, 0);
+		ssize_t z = fat_data_wr(n, old, NULL, (size_t)len - old);
 		if (z < 0) { fat_shrink(n, old); fat_commit(n->fs); return (int)z; }
 		n->size = (uint32_t)len;
 	} else fat_shrink(n, (uint32_t)len);
@@ -1682,6 +1726,7 @@ static uint64_t fat_bmap(vfs_file_t *f, uint64_t pos, void **bdev)
 	uint32_t cb = fs->sec_per_clus * 512;
 	mutex_lock(&fs->lock);
 	uint32_t clus = pos < pv->size ? fat_clus_at(pv, pos) : 0;
+	if (clus) fat_hint(pv, pos, clus);   /* asked block after block, not a walk from the start each time */
 	mutex_unlock(&fs->lock);
 	*bdev = fs->bdev;
 	return clus ? clus_to_lba(fs, clus) + (pos % cb) / 512 : 0;
