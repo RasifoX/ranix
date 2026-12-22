@@ -5,7 +5,7 @@
 # before each, on every disk of the known sizes. The host (blockflushhost.py)
 # reads each drive's flush counter at the BFMARK lines, so what is counted is
 # what reached the device, not what the kernel says it did.
-import ctypes, fcntl, os, struct, sys, time
+import ctypes, fcntl, mmap, os, struct, sys, time
 
 N = 8
 SIZES = {"virtio": 48, "sata": 49, "usb": 50, "nvme": 51, "vfat": 52}   # MiB: how a disk is told apart
@@ -72,6 +72,12 @@ def fs_cases(k, top):
     case(k, "ext4-rwf-sync", lambda i: os.pwritev(fd, [buf], i * 4096, os.RWF_SYNC))
     case(k, "ext4-sync", lambda i: (w(fd, i), os.sync()))
     case(k, "ext4-syncfs", lambda i: (w(fd, i), libc.syncfs(fd)))
+    m = mmap.mmap(fd, N * 4096)
+    def ms(i):
+        m[i * 4096:i * 4096 + 8] = os.urandom(8)
+        m.flush()
+    case(k, "ext4-msync", ms)
+    m.close()
     d = os.open(top, os.O_RDONLY)
     case(k, "ext4-dir-fsync", lambda i: (os.close(os.open("%s/d%d" % (top, i), os.O_CREAT | os.O_WRONLY)), os.fsync(d)))
     os.close(d)
@@ -145,6 +151,12 @@ def fat_case(k, top):
     fd = os.open(top + "/f", os.O_RDWR | os.O_CREAT, 0o644)
     os.write(fd, bytes(N * 4096))
     case(k, "vfat-fsync", lambda i: (os.pwrite(fd, os.urandom(4096), i * 4096), os.fsync(fd)))
+    m = mmap.mmap(fd, N * 4096)
+    def ms(i):
+        m[i * 4096:i * 4096 + 8] = os.urandom(8)
+        m.flush()
+    case(k, "vfat-msync", ms)
+    m.close()
     os.close(fd)
 
 def fail_main():
@@ -176,6 +188,11 @@ def fail_main():
         except OSError as e:
             bad += 1
             say("BFERR a tmpfs file's fsync: %s" % e)
+    m = mmap.mmap(os.open(top + "/k0", os.O_RDWR), 4096)
+    for i in range(5):
+        m[0:8] = os.urandom(8)
+            m.flush()
+            say("BFERR other-disk msync %d: %s" % (i, e))
     try:
         os.fsync(usb)
         say("BFERR the failing disk's own fsync said 0")

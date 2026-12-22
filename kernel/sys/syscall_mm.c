@@ -1798,33 +1798,53 @@ static long sys_munlockall(void)
 	return 0;
 }
 
+#define MS_ASYNC      1
+#define MS_INVALIDATE 2
+#define MS_SYNC       4
+
+/* As Linux, a mapping at a time: a gap is ENOMEM once the rest is done, and
+ * MS_INVALIDATE on a locked mapping EBUSY (its pages may not be dropped: LTP
+ * msync03). MS_SYNC is an fsync of each file mapped shared here, so an error of
+ * that file or its disk is the caller's to hear, and no other disk's is. */
+static long msync_range(process_t *p, uint64_t addr, uint64_t end, int flags)
+{
+	long gap = 0;
+	for (uint64_t va = addr, next; va < end; va = next) {
+		vfs_file_t *f = NULL;
+		uint64_t off;
+		next = end;
+		uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
+		vma_t *v = p->vm->vmas;
+		for (; v && !(va >= v->vaddr && va < v->vaddr + v->size); v = v->next)
+			if (v->vaddr > va && v->vaddr < next) next = v->vaddr;
+		int vf = v ? v->flags : 0;
+		if (v) {
+			next = v->vaddr + v->size;
+			f = v->file;
+			if (f) atomic_fetch_add32((volatile uint32_t *)&f->refcount, 1);   /* held past the lock: fsync sleeps */
+		}
+		spin_unlock_irq(&p->vm->fault_lock, cf);
+		long r = 0;
+		if (!v) gap = -ENOMEM;
+		else if ((flags & MS_INVALIDATE) && (vf & VMA_LOCKED)) r = -EBUSY;
+		else if ((flags & MS_SYNC) && (vf & VMA_SHARED)) {
+			if (!f) f = filecopy_file_at(p->vm, va, &off);
+			if (f && f->inode && (S_ISREG(f->inode->mode) || S_ISBLK(f->inode->mode))) r = vfs_fsync_inode(f->inode);
+		}
+		if (f) fput(f);
+		if (r) return r;
+	}
+	return gap;
+}
+
 static long sys_msync(uint64_t addr, size_t len, int flags)
 {
-	/* MS_ASYNC=1 MS_INVALIDATE=2 MS_SYNC=4; SYNC and ASYNC are mutually exclusive */
-	if (flags & ~0x7) return -EINVAL;
-	if ((flags & 1) && (flags & 4)) return -EINVAL;
+	if (flags & ~(MS_ASYNC | MS_INVALIDATE | MS_SYNC)) return -EINVAL;
+	if ((flags & MS_ASYNC) && (flags & MS_SYNC)) return -EINVAL;
 	if (addr & 0xFFF) return -EINVAL;   /* must be page-aligned */
 	process_t *p = task_current();
 	uint64_t end = addr + ((len + 0xFFF) & ~0xFFFULL);
 	if (end < addr) return -ENOMEM;     /* wraps: past every mapping */
-	/* As Linux, a mapping at a time under fault_lock: a gap is ENOMEM, and
-	 * MS_INVALIDATE on a locked mapping EBUSY (its pages may not be dropped:
-	 * LTP msync03). It went a page at a time over the whole VMA list, unlocked,
-	 * so a huge length took as long as its page count. */
-	int r = 0;
-	uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
-	for (uint64_t va = addr; va < end && !r; ) {
-		vma_t *v = p->vm->vmas;
-		while (v && !(va >= v->vaddr && va < v->vaddr + v->size)) v = v->next;
-		if (!v) r = -ENOMEM;
-		else if ((flags & 2) && (v->flags & VMA_LOCKED)) r = -EBUSY;
-		else va = v->vaddr + v->size;
-	}
-	spin_unlock_irq(&p->vm->fault_lock, cf);
-	if (r) return r;
-	if (flags & 5) filecopy_sync(p->vm, addr, end - addr);   /* MS_SYNC, MS_ASYNC */
-#if IS_ENABLED(CONFIG_FS_EXT2)
-	if (flags & 4) ext2_sync_all();   /* the disk cache is write-back */
-#endif
-	return 0;
+	if (flags & (MS_ASYNC | MS_SYNC)) filecopy_sync(p->vm, addr, end - addr);
+	return msync_range(p, addr, end, flags);
 }
