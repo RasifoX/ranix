@@ -77,6 +77,15 @@ def fs_cases(k, top):
     os.close(d)
     os.close(fd)
 
+def overlay_case(k, top):
+    for d in ("lower", "upper", "work", "merged"):
+        os.makedirs("%s/%s" % (top, d), exist_ok=True)
+    mount("overlay", top + "/merged", "overlay", "lowerdir=%s/lower,upperdir=%s/upper,workdir=%s/work" % (top, top, top))
+    fd = os.open(top + "/merged/f", os.O_RDWR | os.O_CREAT, 0o644)
+    case(k, "overlay-fsync", lambda i: (os.write(fd, os.urandom(4096)), os.fsync(fd)))
+    os.close(fd)
+    libc.umount2((top + "/merged").encode(), 0)
+
 def loop_case(k, top):
     img = os.open(top + "/loop.img", os.O_RDWR | os.O_CREAT, 0o644)
     os.pwrite(img, bytes(1 << 20), 0)
@@ -158,6 +167,15 @@ def fail_main():
             say("BFERR other-disk fsync %d: %s" % (i, e))
         if i % 5 == 4:
             os.sync()
+    with open("/dev/shm/bf" if os.path.isdir("/dev/shm") else "/tmp/bf", "w") as t:
+        t.write("x")
+        t.flush()
+        os.pwrite(usb, os.urandom(4096), RAW)
+        try:
+            os.fsync(t.fileno())
+        except OSError as e:
+            bad += 1
+            say("BFERR a tmpfs file's fsync: %s" % e)
     try:
         os.fsync(usb)
         say("BFERR the failing disk's own fsync said 0")
@@ -193,7 +211,7 @@ def main():
             say("BFERR %s mount %s" % (k, e))
             continue
         (fat_case if k == "vfat" else fs_cases)(k, top)
-        for fn in (loop_case, loopfs_case):
+        for fn in (overlay_case, loop_case, loopfs_case):
             if k == "virtio":
                 try:
                     fn(k, top)

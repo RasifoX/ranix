@@ -295,6 +295,13 @@ static int ovl_fallocate(vfs_inode_t *inode, int mode, uint64_t off, uint64_t le
 	return r;
 }
 
+/* The file's data is the upper layer's; one still only below has nothing new. */
+static int ovl_fsync(vfs_inode_t *inode)
+{
+	ovl_inode_t *oi = inode->priv;
+	return oi->upper ? vfs_fsync_inode(oi->upper) : 0;
+}
+
 static vfs_fops_t ovl_fops = { .open = ovl_open, .close = ovl_close,
 	.path_hold = ovl_path_hold, .path_release = ovl_path_release, .read = ovl_read, .write = ovl_write,
                                .fallocate = ovl_fallocate };
@@ -483,6 +490,7 @@ static int ovl_setattr(vfs_inode_t *in, const vfs_iattr_t *a)
 }
 
 static vfs_iops_t ovl_iops = {
+	.fsync    = ovl_fsync,
 	.release  = ovl_release,
 	.setattr  = ovl_setattr,
 	.lookup   = ovl_lookup,
