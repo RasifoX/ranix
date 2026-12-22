@@ -59,6 +59,7 @@ static long sock_eof_rc(socket_t *s)
     if (s->domain == AF_UNIX && !s->unix_peer && !s->unix_rd_eof)
         return s->unix_seqpacket ? -ENOTCONN : s->type == SOCK_STREAM ? -EINVAL : 0;
     if (s->domain == AF_UNIX || s->rcv_end) return 0;
+    smp_rmb();          /* after the state that brought us here (tcp_closed) */
     if (!s->so_error)   /* no stream to end: a listener, or never connected */
         return s->tcp_state == TCP_LISTEN || (!s->remote_port && !s->rd_shut) ? -ENOTCONN : 0;
     long e = s->so_error;
@@ -172,8 +173,7 @@ static int sock_close_vfs(vfs_file_t *file)
 
     if (s->type == SOCK_STREAM &&
         s->tcp_state != TCP_CLOSED && s->tcp_state != TCP_LISTEN) {
-        tcp_close(s);
-        if (!tcp_orphan(s)) {
+        if (!tcp_release(s)) {
             in->priv = NULL;
             return 0;
         }
@@ -192,6 +192,15 @@ static void unix_dequeued(socket_t *s)
     if (s->domain == AF_UNIX && s->unix_peer) sock_notify(s->unix_peer);
 }
 
+/* A TCP socket refused, over or never begun: hung up, with its error until someone
+ * takes it, and readable if there was a peer. The bits are all some clients look at
+ * (libcups took a refused connection for one that went through). */
+static int tcp_over_poll(const socket_t *s)
+{
+    smp_rmb();   /* after the state that says so (tcp_closed) */
+    return 0x0014 | (s->so_error ? 0x0008 : 0) | (s->remote_port ? 0x2001 : 0);
+}
+
 static int sock_poll_vfs(vfs_file_t *file)
 {
     socket_t *s = (socket_t *)file->inode->priv;
@@ -208,11 +217,7 @@ static int sock_poll_vfs(vfs_file_t *file)
     if (s->domain != AF_UNIX && s->type == SOCK_STREAM) {
         /* on its way: neither readable nor writable, until connect has its answer */
         if (s->tcp_state == TCP_SYN_SENT || s->tcp_state == TCP_SYN_RECV) return 0;
-        /* refused, over or never begun: hung up, with its error until someone takes
-         * it, and readable if there was a peer. The bits are all some clients look
-         * at (libcups took a refused connection for one that went through). */
-        if (s->tcp_state == TCP_CLOSED)
-            return 0x0014 | (s->so_error ? 0x0008 : 0) | (s->remote_port ? 0x2001 : 0);
+        if (s->tcp_state == TCP_CLOSED) return tcp_over_poll(s);
     }
     uint64_t f = spin_lock_irq(&s->recv_lock);
     int has_data = (s->recv_head != NULL);
@@ -237,6 +242,8 @@ static int sock_poll_vfs(vfs_file_t *file)
               !unix_peer_open(s) ? 0x0010 : 0;
     if (s->domain != AF_UNIX && rdhup && s->tcp_state != TCP_ESTABLISHED && s->tcp_state != TCP_CLOSE_WAIT)
         hup = 0x0010;   /* both ways ended */
+    if (s->domain != AF_UNIX && s->type == SOCK_STREAM && s->tcp_state == TCP_CLOSED)
+        return tcp_over_poll(s);   /* while we looked: the bits above may lack its error */
     return ((has_data || eof) ? 0x0001 : 0) | out | rdhup | hup;
 }
 
@@ -3779,7 +3786,7 @@ static long sys_setsockopt(int fd, int lv, int opt, const void *val, uint32_t le
 		if (len < sizeof(l)) return -EINVAL;
 		if (!val || copy_from_user(l, val, sizeof(l)) != 0) return -EFAULT;
 		s->so_linger_on = l[0] ? 1 : 0;
-		s->so_linger_secs = l[1] < 0 ? 0 : l[1];   /* kept; close does not wait here */
+		s->so_linger_secs = l[1] < 0 ? 0 : l[1];   /* 0: close resets; else kept, close does not wait */
 		return 0;
 	}
 	if (sockopt_known(s, lv, opt)) {
@@ -4279,7 +4286,7 @@ static long sys_shutdown(int fd, int how)
             unix_wake_reader(s);
             sock_notify(s);
         }
-        if (how != 0 /* SHUT_RD */) tcp_close(s);   /* a FIN says we stopped sending */
+        if (how != 0 /* SHUT_RD */) tcp_shutdown(s);   /* a FIN says we stopped sending */
     }
     return 0;
 }

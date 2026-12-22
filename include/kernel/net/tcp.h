@@ -58,11 +58,11 @@ void     tcp_hold_done(socket_t *s, const uint8_t *left, uint32_t n);
 int tcp_can_send(const socket_t *s);
 int tcp_send_wait(socket_t *s);
 
-/* Called by close() and shutdown() — send FIN */
-int tcp_close(socket_t *s);
+/* shutdown(SHUT_WR): send FIN */
+void tcp_shutdown(socket_t *s);
 
-/* Called by close() after tcp_close: 1 if the caller frees the socket */
-int tcp_orphan(socket_t *s);
+/* The last close(): a FIN, or a RST when data was lost. 1 if the caller frees the socket */
+int tcp_release(socket_t *s);
 
 /* getsockopt(TCP_INFO): Linux's struct tcp_info as the C libraries have it, as much
  * of it as buflen takes; returns the bytes written into buf. */

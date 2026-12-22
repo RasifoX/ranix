@@ -12,6 +12,7 @@
 #include <kernel/lib/string.h>
 #include <kernel/mm/heap.h>
 #include <kernel/kprintf.h>
+#include <kernel/hal.h>
 #include <kernel/sync.h>
 #include <kernel/proc.h>
 #include <kernel/time.h>
@@ -570,8 +571,11 @@ static void tcp_closed(socket_t *s, int err)
 {
     tcp_syn_done(s);
     if (err) s->so_error = err;
+    smp_wmb();   /* who sees the end sees its error (tcp_over_poll, sock_eof_rc) */
     s->tcp_state = TCP_CLOSED;
     s->linger_deadline = 0;
+    s->tcp_hold_len = s->tcp_hold_out = 0;   /* held for this peer, not for the next one */
+    s->tcp_hold_deadline = 0;
     seg_clear(s);
     tcp_wake_connect(s);
     tcp_wake_recv(s);
@@ -1500,7 +1504,7 @@ uint32_t tcp_hold_take(socket_t *s, uint8_t *dst)
 void tcp_hold_done(socket_t *s, const uint8_t *left, uint32_t n)
 {
     uint64_t tl = spin_lock_irq(&tcp_lock);
-    if (n && s->tcp_hold) {
+    if (n && s->tcp_hold && s->tcp_hold_out) {   /* else the connection is over */
         memcpy(s->tcp_hold, left, n);
         s->tcp_hold_len = n;
         s->tcp_hold_deadline = kernel_ticks + 1;
@@ -1605,22 +1609,43 @@ static void tcp_send_fin(socket_t *s, int next_state)
     s->tcp_state = next_state;
 }
 
-int tcp_close(socket_t *s)
+static void tcp_end_locked(socket_t *s)
 {
-    uint64_t tl = spin_lock_irq(&tcp_lock);
     if (s->tcp_state == TCP_ESTABLISHED)       tcp_send_fin(s, TCP_FIN_WAIT1);
     else if (s->tcp_state == TCP_CLOSE_WAIT)   tcp_send_fin(s, TCP_LAST_ACK);
     else if (s->tcp_state == TCP_SYN_SENT)     tcp_closed(s, 0);
-    spin_unlock_irq(&tcp_lock, tl);
-    return 0;
 }
 
-/* The last file reference is gone, tcp_close has run. Returns 1 if the connection
- * is over and the caller frees the socket; otherwise tcp_tick owns it from here,
- * so unacked data and the FIN keep being retransmitted. */
-int tcp_orphan(socket_t *s)
+void tcp_shutdown(socket_t *s)
 {
     uint64_t tl = spin_lock_irq(&tcp_lock);
+    tcp_end_locked(s);
+    spin_unlock_irq(&tcp_lock, tl);
+}
+
+/* The connection is over here and now; a peer that still counts on it gets a RST.
+ * One that has sent its own end and only waits for ours to arrive gets it if data of
+ * its was lost. */
+static void tcp_abort(socket_t *s, int lost)
+{
+    int st = s->tcp_state;
+    if (st == TCP_ESTABLISHED || st == TCP_CLOSE_WAIT || st == TCP_FIN_WAIT1 || st == TCP_FIN_WAIT2 ||
+        st == TCP_SYN_RECV || (lost && (st == TCP_CLOSING || st == TCP_LAST_ACK)))
+        tcp_tx_seg(s, TCP_RST | TCP_ACK, s->snd_nxt, s->rcv_nxt, NULL, 0);
+    if (st != TCP_CLOSED) tcp_closed(s, 0);
+}
+
+/* The last file reference is gone. Data the program left unread is lost, and the
+ * peer must hear that (RFC 2525, 2.17): a reset, not the end of the stream.
+ * SO_LINGER without a time asks for one too. Returns 1 if the connection is over and
+ * the caller frees the socket; otherwise tcp_tick owns it from here, so unacked data
+ * and the FIN keep being retransmitted. */
+int tcp_release(socket_t *s)
+{
+    uint64_t tl = spin_lock_irq(&tcp_lock);
+    int now = s->so_linger_on && !s->so_linger_secs;
+    if ((s->rcv_buffered || now) && s->tcp_state != TCP_TIME_WAIT) tcp_abort(s, s->rcv_buffered != 0);
+    else tcp_end_locked(s);
     if (s->tcp_state == TCP_CLOSED) { spin_unlock_irq(&tcp_lock, tl); return 1; }
     s->orphan = 1;
     if (s->tcp_state == TCP_FIN_WAIT2 && !s->linger_deadline)
@@ -1650,11 +1675,7 @@ int tcp_disconnect(socket_t *s)
         tcp_listener_abort(s);
     } else {
         uint64_t tl = spin_lock_irq(&tcp_lock);
-        int st = s->tcp_state;
-        if (st == TCP_ESTABLISHED || st == TCP_CLOSE_WAIT || st == TCP_FIN_WAIT1 ||
-            st == TCP_FIN_WAIT2 || st == TCP_SYN_RECV)
-            tcp_tx_seg(s, TCP_RST | TCP_ACK, s->snd_nxt, s->rcv_nxt, NULL, 0);
-        if (st != TCP_CLOSED) tcp_closed(s, 0);
+        tcp_abort(s, 0);
         spin_unlock_irq(&tcp_lock, tl);
     }
     uint64_t f = spin_lock_irq(&s->recv_lock);
