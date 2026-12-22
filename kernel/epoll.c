@@ -327,14 +327,16 @@ static struct epoll *file_epoll(const vfs_file_t *f)
 }
 
 /* fs.epoll.max_user_watches: what one user may watch in all its epolls */
-unsigned long epoll_max_user_watches;
+static long max_user_watches = -1;   /* nobody has set it or asked for it yet */
 static uid_counts_t epoll_users = UID_COUNTS_INIT;
 
-static unsigned long watches_allowed(void)
+void epoll_set_max_watches(long n) { max_user_watches = n; }
+
+long epoll_max_watches(void)
 {
-	if (!epoll_max_user_watches)   /* as Linux: 4% of the memory */
-		epoll_max_user_watches = buddy_total_pages() * PAGE_SIZE / 25 / sizeof(ep_item_t);
-	return epoll_max_user_watches;
+	if (max_user_watches < 0)   /* as Linux: 4% of the memory */
+		max_user_watches = (long)(buddy_total_pages() * PAGE_SIZE / 25 / sizeof(ep_item_t));
+	return max_user_watches;
 }
 
 /* Where the watches of number fd hang; NULL: no memory. mtx held. */
@@ -373,7 +375,7 @@ static void nest_unlink(ep_item_t *it);
 /* f, not watched under fd yet, is from now on. nest: for f an epoll. mtx held. */
 static long item_add(struct epoll *ep, vfs_file_t *f, int fd, const linux_epoll_event_t *ev, struct ep_nest *nest)
 {
-	if (uid_count_add(ep->user, 1) > (long)watches_allowed()) {
+	if (uid_count_add(ep->user, 1) > epoll_max_watches()) {
 		uid_count_add(ep->user, -1);
 		return -ENOSPC;
 	}

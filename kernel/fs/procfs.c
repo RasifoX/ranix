@@ -8,6 +8,7 @@
 #include <kernel/smp.h>
 #include <kernel/fscred.h>
 #include <kernel/vfs.h>
+#include <kernel/syscall_poll.h>
 #include <kernel/eventfd.h>
 #include <kernel/sleep.h>
 #include <kernel/proc.h>
@@ -1278,6 +1279,7 @@ static int kint_sysctl_set(int i, int v);
 #define PROC_F_TTY_LDISCS         181
 #define PROC_F_INPUT_DEVICES      182
 #define PROC_F_INPUT_HANDLERS     183
+#define PROC_F_SYS_EPOLL_WATCHES  260   /* /proc/sys/fs/epoll/max_user_watches */
 static const char *const ipc_limit_names[] = { "shmmax", "shmmni", "shmall", "msgmax", "msgmnb", "msgmni" };
 
 /* kernel.kptr_restrict: 0 = show kernel pointers, 1 = hide from non-root, 2 =
@@ -1631,6 +1633,7 @@ static int fill_sysctl(char *tmp, size_t sz, int type)
 		                  inotify_max_queued_events;
 		pb_t b = {tmp,sz}; pb_u64(&b, v); pb_char(&b,'\n'); n=(int)(sz-b.rem);
 	} break;
+	case PROC_F_SYS_EPOLL_WATCHES: { pb_t b = {tmp,sz}; pb_u64(&b, (uint64_t)epoll_max_watches()); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_KINT_FIRST: case PROC_F_SYS_KINT_FIRST + 1: case PROC_F_SYS_KINT_FIRST + 2:
 		{ pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)(int64_t)kint_sysctl_get(type - PROC_F_SYS_KINT_FIRST)); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_SYS_MQ_FIRST: case PROC_F_SYS_MQ_FIRST + 1: case PROC_F_SYS_MQ_FIRST + 2:
@@ -2024,6 +2027,15 @@ static ssize_t sysctl_write_inotify(int type, const void *buf, size_t len)
 
 static ssize_t sysctl_write_root_int(const char *buf, size_t len, long max, int *out);
 
+/* fs.epoll.max_user_watches: root; 0: nobody may watch anything more */
+static ssize_t sysctl_write_epoll(const void *buf, size_t len)
+{
+	int v = -1;
+	ssize_t r = sysctl_write_root_int(buf, len, 0x7fffffff, &v);
+	if (v >= 0) epoll_set_max_watches(v);
+	return r;
+}
+
 /* kernel.ctrl-alt-del, kernel.sysrq (plain ints) and kernel.cad_pid (a pid
  * as the reader's namespace numbers it; a write names a task that must
  * exist, ESRCH otherwise, as Linux's proc_do_cad_pid) */
@@ -2321,6 +2333,7 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 		return r;
 	}
 	if (pr->type >= PROC_F_SYS_INOTIFY_FIRST && pr->type <= PROC_F_SYS_INOTIFY_FIRST + 2) return sysctl_write_inotify(pr->type, buf, len);
+	if (pr->type == PROC_F_SYS_EPOLL_WATCHES) return sysctl_write_epoll(buf, len);
 	if ((unsigned)(pr->type - PROC_F_SYS_KEYS_FIRST) < SYS_KEYS_N) return sysctl_write_keys(pr->type - PROC_F_SYS_KEYS_FIRST, buf, len);
 	if (pr->type == PROC_F_SYS_PTY_MAX) {   /* kernel.pty.max: root, 0..the build's limit */
 		int v = pty_sysctl_max();
@@ -4791,6 +4804,7 @@ static vfs_inode_t *procfs_sysfile_inode(int type)
 	           type == PROC_F_SYS_PIPE_MAX ||
 	           type == PROC_F_SYS_PIPE_USER_SOFT || type == PROC_F_SYS_PIPE_USER_HARD ||
 	           (type >= PROC_F_SYS_INOTIFY_FIRST && type <= PROC_F_SYS_INOTIFY_FIRST + 2) ||
+	           type == PROC_F_SYS_EPOLL_WATCHES ||
 	           (type >= PROC_F_SYS_MQ_FIRST && type <= PROC_F_SYS_MQ_FIRST + 4) ||
 	           (type >= PROC_F_SYS_KEYS_FIRST && type < PROC_F_SYS_KEYS_FIRST + SYS_KEYS_N) ||
 	           type == PROC_F_SYS_IP_FORWARD ||
@@ -5429,6 +5443,30 @@ static vfs_inode_t *procfs_sysinotifydir_inode(void)
 	return &d;
 }
 
+/* /proc/sys/fs/epoll */
+static vfs_inode_t *procfs_sysepolldir_lookup(vfs_inode_t *dir, const char *name)
+{
+	(void)dir;
+	return strcmp(name, "max_user_watches") == 0 ? procfs_sysfile_inode(PROC_F_SYS_EPOLL_WATCHES) : NULL;
+}
+static int procfs_sysepolldir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	(void)dir;
+	if (idx) return -1;
+	out->ino = proc_file_ino(-1, PROC_F_SYS_EPOLL_WATCHES); out->mode = S_IFREG | 0644; out->next_off = 1;
+	memcpy(out->name, "max_user_watches", 17);
+	return 0;
+}
+static vfs_iops_t procfs_sysepolldir_iops = {
+	.lookup  = procfs_sysepolldir_lookup,
+	.readdir = procfs_sysepolldir_readdir,
+	.stat    = procfs_syssubdir_stat,
+};
+static vfs_inode_t procfs_sysepolldir = {
+	.ino = 0xa330, .mode = S_IFDIR | 0555, .nlink = 2, .refcount = 1, .iops = &procfs_sysepolldir_iops,
+	.fops = &procfs_dir_fops, .cached = 1, .static_inode = 1,
+};
+
 /* /proc/sys/fs/mqueue */
 static vfs_inode_t *procfs_sysmqdir_lookup(vfs_inode_t *dir, const char *name)
 {
@@ -5472,6 +5510,7 @@ static vfs_inode_t *procfs_sysfsdir_lookup(vfs_inode_t *dir, const char *name)
 			return procfs_sysfile_inode(sys_fs_files[i].type);
 	if (strcmp(name, "inotify") == 0) return procfs_sysinotifydir_inode();
 	if (strcmp(name, "mqueue") == 0) return procfs_sysmqdir_inode();
+	if (strcmp(name, "epoll") == 0) return &procfs_sysepolldir;
 	return NULL;
 }
 static int procfs_sysfsdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
@@ -5487,7 +5526,12 @@ static int procfs_sysfsdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t 
 		memcpy(out->name, "mqueue", 7);
 		return 0;
 	}
-	if (idx > (uint32_t)SYS_FS_N + 1) return -1;
+	if (idx == (uint32_t)SYS_FS_N + 2) {
+		out->ino = 0xa330; out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
+		memcpy(out->name, "epoll", 6);
+		return 0;
+	}
+	if (idx > (uint32_t)SYS_FS_N + 2) return -1;
 	out->ino = proc_file_ino(-1, sys_fs_files[idx].type); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
 	const char *n = sys_fs_files[idx].name;
 	int nlen = 0; while (n[nlen]) nlen++;

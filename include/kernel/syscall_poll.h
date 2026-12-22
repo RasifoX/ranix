@@ -43,6 +43,9 @@ long sys_ppoll(linux_pollfd_t *fds, uint64_t nfds, linux_timespec_t *ts, void *s
 long sys_select(int nfds, void *r, void *w, void *e, linux_timeval_t *tv);
 long sys_pselect6(int nfds, void *r, void *w, void *e, linux_timespec_t *ts, void *sigarg);
 
+long epoll_max_watches(void);         /* fs.epoll.max_user_watches */
+void epoll_set_max_watches(long n);
+
 long sys_epoll_create1(int flags);
 long sys_epoll_ctl(int epfd, int op, int fd, linux_epoll_event_t *uev);
 long sys_epoll_pwait(int epfd, linux_epoll_event_t *uev, int max, int timeout_ms, void *sigmask, size_t sigsetsize);
