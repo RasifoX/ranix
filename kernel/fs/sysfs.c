@@ -66,11 +66,13 @@ enum { SF_OSTYPE = 1, SF_OSRELEASE, SF_HOSTNAME, SF_NET_ADDR, SF_NET_MTU, SF_NET
        SF_BLKQ0 /* + BLKQ_*: a disk's queue/ files */,
        SF_LOOP0 = SF_BLKQ0 + 8 /* + LOOP_ATTR_*: the loop/ files */,
        SF_BLKATTR0 = SF_LOOP0 + 6 /* + an index in the driver's block_device_t.attrs */,
-       SF_NET_ATTR0 = SF_BLKATTR0 + BLOCK_ATTR_MAX, SF_NET_ALEN = SF_NET_ATTR0, SF_NET_BCAST, SF_NET_CARRIER, SF_NET_ZERO, SF_NET_ZEROX,
+       SF_DISK0 = SF_BLKATTR0 + BLOCK_ATTR_MAX /* + an index in disk_nums: a whole disk's */,
+       SF_NET_ATTR0 = SF_DISK0 + 5, SF_NET_ALEN = SF_NET_ATTR0, SF_NET_BCAST, SF_NET_CARRIER, SF_NET_ZERO, SF_NET_ZEROX,
        SF_NET_DUPLEX, SF_NET_SPEED, SF_NET_FLAGS, SF_NET_TXQLEN, SF_NET_TYPE,
        SF_NET_STAT0 /* + a netstat_files index: the statistics/ files */ };
 #define SF_LOOP_N 6   /* LOOP_ATTR_* count */
 #define SF_BLKQ_N 8   /* queue/ files, in blkq_names order */
+#define SF_DISK_N 5   /* disk_nums */
 
 static int put_u64(char *o, uint64_t v)
 {
@@ -420,8 +422,30 @@ static int sysfs_blkq_fill(int which, int dev, char *tmp)
 	return n;
 }
 
+/* What a whole disk says about how it may be used, one number a file. libblkid
+ * reads ext_range before it looks into a disk and leaves out one that has none:
+ * "mount UUID=" and findfs then find a disk only by udev's link, which is not
+ * there yet when a boot remounts its root. range counts the device numbers after
+ * the disk's own that are kept for its partitions: none here, as for NVMe on Linux. */
+#define DISK_MAX_PARTS 256
+static uint64_t disk_range(const block_device_t *b)     { (void)b; return 0; }
+static uint64_t disk_ext_range(const block_device_t *b) { return b->no_part ? 1 : DISK_MAX_PARTS; }
+static uint64_t disk_partscan(const block_device_t *b)  { return !b->no_part && !b->no_scan; }
+static uint64_t disk_removable(const block_device_t *b) { return b->removable; }
+static uint64_t disk_seq(const block_device_t *b)       { return __atomic_load_n(&b->diskseq, __ATOMIC_RELAXED); }
+static const struct { const char *name; uint64_t (*get)(const block_device_t *); } disk_nums[SF_DISK_N] = {
+	{ "range", disk_range }, { "ext_range", disk_ext_range }, { "partscan", disk_partscan },
+	{ "removable", disk_removable }, { "diskseq", disk_seq },
+};
+static int disk_num_of(const char *name)
+{
+	for (int i = 0; i < SF_DISK_N; i++) if (strcmp(name, disk_nums[i].name) == 0) return i;
+	return -1;
+}
+
 /* A block device's uevent keys, as its uevent file shows them: the numbers,
- * the /dev name, disk or partition (with its number). Under 128 bytes. */
+ * the /dev name, disk or partition (with its number), and which disk stands
+ * behind the name (diskseq). Under 128 bytes. */
 static int blk_uevent_env(const block_device_t *b, char *tmp)
 {
 	int n = 0;
@@ -431,8 +455,10 @@ static int blk_uevent_env(const block_device_t *b, char *tmp)
 		tmp[n++] = '\n';
 	}
 	n += put_str(tmp + n, "DEVNAME="); n += put_str(tmp + n, b->name);
-	n += put_str(tmp + n, b->parent ? "\nDEVTYPE=partition\nPARTN=" : "\nDEVTYPE=disk\n");
-	if (b->parent) { n += put_u64(tmp + n, (uint64_t)b->part_no); tmp[n++] = '\n'; }
+	n += put_str(tmp + n, b->parent ? "\nDEVTYPE=partition\nDISKSEQ=" : "\nDEVTYPE=disk\nDISKSEQ=");
+	n += put_u64(tmp + n, disk_seq(b->parent ? b->parent : b));
+	if (b->parent) { n += put_str(tmp + n, "\nPARTN="); n += put_u64(tmp + n, (uint64_t)b->part_no); }
+	tmp[n++] = '\n';
 	return n;
 }
 
@@ -624,6 +650,10 @@ static ssize_t sysfs_file_read(vfs_file_t *f, void *buf, size_t len)
 		break;
 	case SF_BLKQ0 ... SF_BLKQ0 + SF_BLKQ_N - 1:
 		n = sysfs_blkq_fill(pr->type - SF_BLKQ0, pr->dev, tmp);
+		break;
+	case SF_DISK0 ... SF_DISK0 + SF_DISK_N - 1:
+		n = put_u64(tmp, disk_nums[pr->type - SF_DISK0].get(block_device_get(pr->dev)));
+		tmp[n++] = '\n';
 		break;
 	case SF_LOOP0 ... SF_LOOP0 + SF_LOOP_N - 1:
 		n = loop_attr(block_device_get(pr->dev), pr->type - SF_LOOP0, tmp, 4096);
@@ -2147,8 +2177,10 @@ static vfs_inode_t *sysfs_blockdev_lookup(vfs_inode_t *dir, const char *name)
 	if (self && !self->parent && strcmp(name, "io-timeout-fail") == 0) return sysfs_file_rw(SF_BLK_IOFAIL, d);
 	if (self && self->parent && strcmp(name, "partition") == 0) return sysfs_file(SF_BLK_PARTNO, d);
 	if (self && self->parent && strcmp(name, "start") == 0) return sysfs_file(SF_BLK_START, d);
-	if (self && !self->parent) {   /* a disk's partitions */
-		int c = block_index_of(self, name);
+	if (self && !self->parent) {   /* a disk's own numbers, and its partitions */
+		int c = disk_num_of(name);
+		if (c >= 0) return sysfs_file(SF_DISK0 + c, d);
+		c = block_index_of(self, name);
 		if (c >= 0) return sysfs_dir(&sysfs_blockdev_iops, c);
 	}
 	if (strcmp(name, "loop") == 0 && loop_dir_present(d)) return sysfs_dir(&sysfs_loopdir_iops, d);
@@ -2166,7 +2198,8 @@ static vfs_inode_t *sysfs_blockdev_lookup(vfs_inode_t *dir, const char *name)
 }
 /* what a listing shows, Linux's names first; ro_denied and id are Ranix's own */
 static const char *blockdev_files[] = { "size", "stat", "ro", "dev", "uevent", "subsystem", "device", "loop", "queue",
-                                        "partition", "start", "ro_denied", "id", "io-timeout-fail" };
+                                        "partition", "start", "range", "ext_range", "partscan", "removable", "diskseq",
+                                        "ro_denied", "id", "io-timeout-fail" };
 #define BLOCKDEV_NFILES (sizeof(blockdev_files) / sizeof(blockdev_files[0]))
 static int sysfs_blockdev_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
@@ -2180,7 +2213,7 @@ static int sysfs_blockdev_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *
 		if (!strcmp(nm, "loop") && !loop_dir_present(d)) continue;
 		if (!strcmp(nm, "queue") && !(b && !b->parent)) continue;
 		if ((!strcmp(nm, "partition") || !strcmp(nm, "start")) && !(b && b->parent)) continue;
-		if (!strcmp(nm, "io-timeout-fail") && !(b && !b->parent)) continue;
+		if ((!strcmp(nm, "io-timeout-fail") || disk_num_of(nm) >= 0) && !(b && !b->parent)) continue;
 		out->ino = sys_ino_alloc();
 		out->mode = !strcmp(nm, "loop") || !strcmp(nm, "queue") ? S_IFDIR | 0555
 		          : !strcmp(nm, "subsystem") || !strcmp(nm, "device") ? S_IFLNK | 0777

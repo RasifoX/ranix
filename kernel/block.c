@@ -294,6 +294,7 @@ static ssize_t blkdev_write(vfs_file_t *f, const void *buf, size_t len)
 #define BLK_RA_DEFAULT_PAGES 32UL   /* Linux VM_READAHEAD_PAGES: 128 KiB */
 #define BLKGETSIZE     0x1260
 #define BLKSSZGET      0x1268
+#define BLKGETDISKSEQ  0x80081280u   /* _IOR(0x12, 128, __u64) */
 #define BLKGETSIZE64   0x80081272u
 #define BLKRANIXALLOW  0x12F0
 #define BLK_ID_MAX     64
@@ -333,6 +334,10 @@ static int blkdev_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
     }
     case BLKGETSIZE64: {
         uint64_t v = bd->size_blocks * BLOCK_SIZE;
+        return copy_to_user(ua, &v, sizeof(v)) ? -14 : 0;
+    }
+    case BLKGETDISKSEQ: {
+        uint64_t v = (bd->parent ? bd->parent : bd)->diskseq;
         return copy_to_user(ua, &v, sizeof(v)) ? -14 : 0;
     }
     case BLKSSZGET: {
@@ -597,6 +602,12 @@ static int gate_write(block_device_t *dev, uint64_t lba, const void *buf, uint64
     return block_write(dev, lba, buf, count);
 }
 
+void block_new_medium(block_device_t *dev)
+{
+    static uint64_t last;
+    __atomic_store_n(&dev->diskseq, __atomic_add_fetch(&last, 1, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+}
+
 int block_device_register(block_device_t *dev)
 {
     /* Before the device can be seen: protection is on from its first moment. */
@@ -619,6 +630,7 @@ int block_device_register(block_device_t *dev)
     dev->lock     = (mutex_t)MUTEX_INIT;
     dev->nr_reads = dev->nr_read_secs = dev->nr_writes = dev->nr_write_secs = dev->read_ns = dev->write_ns = 0;
     dev->nr_flushes = dev->flush_ns = 0;
+    if (!dev->parent) block_new_medium(dev);
 
     /* the number is the device's from here on: its node, st_rdev and
      * /sys/block/NAME/dev, /sys/dev/block/MAJ:MIN all say the same */
@@ -881,6 +893,7 @@ void block_device_rebind(block_device_t *dev)
     dev->dirty = 0;
     dev->nr_reads = dev->nr_read_secs = dev->nr_writes = dev->nr_write_secs = dev->read_ns = dev->write_ns = 0;
     dev->nr_flushes = dev->flush_ns = 0;
+    if (!dev->parent) block_new_medium(dev);
     dev->ro = !rw_allowed(dev);
     spin_unlock_irq(&block_lock, f);
 }

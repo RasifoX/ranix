@@ -153,6 +153,12 @@ static void loop_set_size(loop_t *lo)
 	lo->bd.size_blocks = lo->file ? loop_backing_bytes(lo) / BLOCK_SIZE : 0;
 }
 
+static void loop_flags(loop_t *lo, uint32_t flags)
+{
+	lo->flags = flags;
+	lo->bd.no_scan = !(flags & LO_FLAGS_PARTSCAN);
+}
+
 /* Drop the file. Caller holds loop_ctl. */
 static void loop_unbind(loop_t *lo)
 {
@@ -161,7 +167,7 @@ static void loop_unbind(loop_t *lo)
 	lo->file = NULL;
 	lo->bd.size_blocks = 0;
 	lo->offset = lo->sizelimit = 0;
-	lo->flags = 0;
+	loop_flags(lo, 0);
 	lo->file_name[0] = '\0';
 	lo->bd.lba_size = 0;
 	lo->bd.ro = 0;
@@ -188,7 +194,8 @@ static int loop_bind(loop_t *lo, int fd, uint32_t flags)
 	mutex_lock(&lo->bd.lock);
 	if (lo->file) { mutex_unlock(&lo->bd.lock); fput(f); return -EBUSY; }
 	lo->file = f;
-	lo->flags = flags;
+	loop_flags(lo, flags);
+	block_new_medium(&lo->bd);
 	lo->bd.ro = (flags & LO_FLAGS_READ_ONLY) != 0;
 	lo->bd.ro_user = 0;
 	loop_set_size(lo);
@@ -218,7 +225,7 @@ static int info64_set(loop_t *lo, const struct loop_info64 *i)
 	mutex_lock(&lo->bd.lock);
 	lo->offset    = i->lo_offset;
 	lo->sizelimit = i->lo_sizelimit;
-	lo->flags     = (lo->flags & ~LO_CLEARABLE) | (i->lo_flags & LO_SETTABLE);
+	loop_flags(lo, (lo->flags & ~LO_CLEARABLE) | (i->lo_flags & LO_SETTABLE));
 	memcpy(lo->file_name, i->lo_file_name, LO_NAME_SIZE);
 	lo->file_name[LO_NAME_SIZE - 1] = '\0';
 	loop_set_size(lo);
@@ -393,6 +400,7 @@ static int loop_add(int n)
 	lo->bd.last_close = loop_last_close;
 	lo->bd.priv = lo;
 	lo->bd.devno = (LOOP_MAJOR << 8) | (uint32_t)n;
+	loop_flags(lo, 0);
 	if (block_device_register(&lo->bd) != 0) { kfree(lo); return -ENOMEM; }
 	lo->bd.ro = 0;   /* a file's bytes: the file's own permissions guard it */
 	loops[n] = lo;

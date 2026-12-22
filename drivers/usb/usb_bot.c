@@ -302,6 +302,7 @@ int usb_bot_attach(usb_bot_t *b)
 		kprintf(KERN_INFO "%s: lun 0 is not a disk (type %u)\n", b->ops->name, b->data[0] & 0x1F);
 		return -1;
 	}
+	uint8_t rmb = b->data[1] >> 7;               /* the medium comes out: a card reader, most sticks */
 	uint8_t tur[6] = {0};
 	for (int t = 0; t < 25; t++) {               /* five seconds for a drive to wake */
 		int r = bot_command(b, tur, 6, 0, 0, 0);
@@ -327,6 +328,7 @@ int usb_bot_attach(usb_bot_t *b)
 	block_device_t *bd = &k->bd;
 	bd->size_blocks = (last + 1) * (bsz / 512);
 	bd->lba_size = bsz;
+	bd->removable = rmb;
 	bd->cache = b->write_back ? BLOCK_CACHE_BACK : BLOCK_CACHE_THROUGH;
 	memcpy(bd->serial, b->serial, sizeof(bd->serial));
 	b->disk = k;

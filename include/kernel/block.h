@@ -88,6 +88,10 @@ typedef struct block_device {
     int      sysfs_pci;
     char     sysfs_dir[64];
     const block_attr_t *attrs;   /* the driver's own files, ended by one with no name; NULL: none */
+    uint8_t  removable;   /* the medium comes out and the drive stays (a card reader, SCSI's RMB) */
+    uint8_t  no_part;     /* takes no partitions: zram */
+    uint8_t  no_scan;     /* could, but is not looked at for any: a loop device without LO_FLAGS_PARTSCAN */
+    uint64_t diskseq;     /* a disk's, new with every medium: block_new_medium */
 
     /* the drivers carry per-device scratch state and no internal locking, so all
      * access funnels through block_read/block_write which serialize on this.
@@ -118,6 +122,10 @@ typedef struct block_device {
 } block_device_t;
 
 int  block_device_register(block_device_t *dev);
+/* Another disk stands behind dev from here on (a loop device's file, a stick put
+ * back): it gets the next sequence number, which is never used twice. So whoever
+ * kept only the name can tell that it is no longer the same disk. */
+void block_new_medium(block_device_t *dev);
 int  block_is_device(const void *p);
 #define BLOCK_STAT_FIELDS 17
 void block_stat(const block_device_t *dev, uint64_t f[BLOCK_STAT_FIELDS]);   /* as /sys/block/.../stat and /proc/diskstats have them */

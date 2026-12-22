@@ -447,6 +447,7 @@ void zram_init(void)
 	zram_dev.write = zram_write;
 	zram_dev.cache = BLOCK_CACHE_THROUGH;   /* RAM: nothing behind it to flush to */
 	zram_dev.attrs = zram_attrs;
+	zram_dev.no_part = 1;
 	if (block_device_register(&zram_dev) != 0) return;
 	zram_dev.ro = 0;   /* RAM, not a disk: nothing on it to protect from a write */
 }

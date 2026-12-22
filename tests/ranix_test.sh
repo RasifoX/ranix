@@ -1846,6 +1846,7 @@ check "c-swap-busybox" "16380 OK" "$(echo 16M > /sys/block/zram0/disksize && mks
 check "c-zramalgo" "OK" "$(timeout 60 /bin/test_zramalgo 2>&1 | last)"
 # all of zram's files: the limit, the reset and the counters zram-generator and zramctl use
 check "c-zramattrs" "OK" "$(timeout 60 /bin/test_zramattrs 2>&1 | last)"
+check "c-diskattrs" "OK" "$(timeout 60 /bin/test_diskattrs 2>&1 | last)"
 # a socket filter on a UDP socket runs on each datagram (NetworkManager's DHCP renewals)
 check "c-udpfilter" "OK" "$(timeout 30 /bin/test_udpfilter 2>&1 | last)"
 
