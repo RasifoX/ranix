@@ -27,18 +27,29 @@ typedef struct {
     uint32_t class_idx;
 } heap_header_t;
 
-/* Per-page slab metadata, stored in chunk 0 of each slab page. */
-typedef struct {
+/* Per-page slab metadata, stored in chunk 0 of each slab page: 32 bytes at
+ * most, the smallest chunk. A page keeps its own free chunks and is on its
+ * class's list while it has any, so a chunk comes and goes, and an empty page
+ * is given back, in the same few steps however much is free. */
+typedef struct slab_page_hdr {
     uint32_t page_magic;
-    uint32_t class_idx;
-    uint32_t free_count;   /* chunks currently on the free list */
-    uint32_t total_count;  /* usable chunks per page (= N-1 slots) */
+    uint8_t  class_idx;
+    uint16_t free_count;   /* chunks on the free list below */
+    slab_node_t *free;
+    struct slab_page_hdr *next, *prev;   /* the class's pages with a free chunk */
 } slab_page_hdr_t;
+_Static_assert(sizeof(slab_page_hdr_t) <= 32, "a slab page's header must fit its smallest chunk");
 
 #define NUM_CLASSES 7
 static size_t size_classes[NUM_CLASSES] = { 32, 64, 128, 256, 512, 1024, 2048 };
-static slab_node_t *free_lists[NUM_CLASSES];
+/* Pages with a free chunk, the one to take from first. A page that comes to be
+ * more than half free goes to the end, so that it empties while fuller ones are
+ * filled up. */
+static slab_page_hdr_t *avail_first[NUM_CLASSES], *avail_last[NUM_CLASSES];
 static spinlock_t heap_lock = SPINLOCK_INIT;
+int64_t heap_slab_pages;   /* pages the classes hold: /proc/vmstat kmalloc_slab_pages (Ranix) */
+
+static inline unsigned slab_total(uint32_t cls) { return (unsigned)(PAGE_SIZE / size_classes[cls]) - 1; }
 
 /* Freed large blocks of the small orders wait here for the next request of the
  * same order instead of going back to the buddy allocator: a path buffer
@@ -50,7 +61,7 @@ static int large_cached[LARGE_CACHE_ORDERS];
 
 /* One empty slab page per class stays: a class whose last object comes and goes
  * (one inode per walk) would otherwise take and give back a page each time */
-static void *spare_page[NUM_CLASSES];
+static slab_page_hdr_t *empty_page[NUM_CLASSES];
 
 static inline slab_page_hdr_t *page_hdr_of(void *ptr)
 {
@@ -59,7 +70,23 @@ static inline slab_page_hdr_t *page_hdr_of(void *ptr)
 
 void heap_init(void) {
     for (int i = 0; i < NUM_CLASSES; i++)
-        free_lists[i] = NULL;
+        avail_first[i] = avail_last[i] = empty_page[i] = NULL;
+}
+
+/* heap_lock held for these two */
+static void avail_link(slab_page_hdr_t *ph, uint32_t cls, int at_end)
+{
+    slab_page_hdr_t *before = at_end ? avail_last[cls] : NULL, *after = at_end ? NULL : avail_first[cls];
+    ph->prev = before;
+    ph->next = after;
+    if (before) before->next = ph; else avail_first[cls] = ph;
+    if (after) after->prev = ph; else avail_last[cls] = ph;
+}
+
+static void avail_unlink(slab_page_hdr_t *ph, uint32_t cls)
+{
+    if (ph->prev) ph->prev->next = ph->next; else avail_first[cls] = ph->next;
+    if (ph->next) ph->next->prev = ph->prev; else avail_last[cls] = ph->prev;
 }
 
 /* Blocks given out and not yet freed, and their bytes as the allocator counts
@@ -86,11 +113,32 @@ size_t kmalloc_footprint(size_t size)
     return b;
 }
 
-static void slab_link_check(slab_node_t *chunk, uint32_t cls);   /* below, by the free ring */
-static void slab_list_cycle_check(uint32_t cls);
-/* the lowest and highest slab page made (heap_lock): a free chunk's link must
- * fall between them before its page header is read */
-static uint64_t slab_lo = ~0ULL, slab_hi;
+static void slab_link_check(slab_page_hdr_t *ph, slab_node_t *chunk, uint32_t cls);   /* below, by the free ring */
+
+/* A new page for a class, every chunk on its free list, on no list itself yet.
+ * Taken with no lock held. */
+static slab_page_hdr_t *slab_page_new(uint32_t cls)
+{
+    cpu_context_t *cc = mm_reclaim_ready ? arch_get_cpu_ctx() : NULL;
+    if (cc) cc->no_reclaim++;   /* kmalloc_raw reclaims and tries again */
+    void *page_phys = pmm_alloc();
+    if (cc) cc->no_reclaim--;
+    if (!page_phys) return NULL;
+    uint8_t *p = (uint8_t *)PHYS_TO_VIRT(page_phys);
+    slab_page_hdr_t *phdr = (slab_page_hdr_t *)p;
+    size_t chunk = size_classes[cls];
+    slab_node_t *list = NULL;
+    for (size_t j = PAGE_SIZE / chunk - 1; j >= 1; j--) {   /* the first chunk ends up first */
+        slab_node_t *node = (slab_node_t *)(p + j * chunk);
+        node->next = list;
+        list = node;
+    }
+    phdr->page_magic = SLAB_PAGE_MAGIC;
+    phdr->class_idx  = (uint8_t)cls;
+    phdr->free_count = (uint16_t)slab_total(cls);
+    phdr->free       = list;
+    return phdr;
+}
 
 static void *kmalloc_raw_once(size_t size) {
     /* user-derived sizes reach here: the header add and the order loop below
@@ -99,73 +147,39 @@ static void *kmalloc_raw_once(size_t size) {
 
     size_t total = size + sizeof(heap_header_t);
 
-    uint64_t f = spin_lock_irq(&heap_lock);
-
     /* Fast path: slab allocator for small objects */
-    for (int i = 0; i < NUM_CLASSES; i++) {
+    for (uint32_t i = 0; i < NUM_CLASSES; i++) {
         if (total > size_classes[i]) continue;
-
-        if (free_lists[i]) {
-            slab_node_t *node = free_lists[i];
-            slab_link_check(node, (uint32_t)i);
-            free_lists[i] = node->next;
-
-            slab_page_hdr_t *phdr = page_hdr_of(node);
-            if (phdr->page_magic == SLAB_PAGE_MAGIC)
-                phdr->free_count--;
-
+        uint64_t f = spin_lock_irq(&heap_lock);
+        slab_page_hdr_t *phdr = avail_first[i];
+        if (!phdr) {
             spin_unlock_irq(&heap_lock, f);
-            heap_header_t *hdr = (heap_header_t *)node;
-            hdr->magic = HEAP_MAGIC;
-            hdr->class_idx = (uint32_t)i;
-            heap_live_add(1, size_classes[i]);
-            return (void *)(hdr + 1);
+            phdr = slab_page_new(i);
+            if (!phdr) return NULL;
+            f = spin_lock_irq(&heap_lock);
+            avail_link(phdr, i, 0);
+            heap_slab_pages++;
         }
-
-        /* Allocate a new page; chunk 0 is the page header */
-        cpu_context_t *cc = mm_reclaim_ready ? arch_get_cpu_ctx() : NULL;
-        if (cc) cc->no_reclaim++;   /* heap_lock held: a reclaim's kfree would wait on it */
-        void *page_phys = pmm_alloc();
-        if (cc) cc->no_reclaim--;
-        if (!page_phys) { spin_unlock_irq(&heap_lock, f); return NULL; }
-
-        size_t chunk  = size_classes[i];
-        size_t count  = PAGE_SIZE / chunk;   /* total slots */
-        size_t usable = count - 1;           /* slots 1..N-1 are user data */
-
-        uint8_t *p = (uint8_t *)PHYS_TO_VIRT(page_phys);
-
-        slab_page_hdr_t *phdr = (slab_page_hdr_t *)p;
-        if ((uint64_t)phdr < slab_lo) slab_lo = (uint64_t)phdr;
-        if ((uint64_t)phdr + PAGE_SIZE > slab_hi) slab_hi = (uint64_t)phdr + PAGE_SIZE;
-        phdr->page_magic  = SLAB_PAGE_MAGIC;
-        phdr->class_idx   = (uint32_t)i;
-        phdr->total_count = (uint32_t)usable;
-        phdr->free_count  = (uint32_t)(usable - 1); /* 1 slot goes to caller */
-
-        /* slot 1 → caller */
-        heap_header_t *hdr = (heap_header_t *)(p + chunk);
-        hdr->magic     = HEAP_MAGIC;
-        hdr->class_idx = (uint32_t)i;
-
-        /* slots 2..N-1 → free list */
-        for (size_t j = 2; j < count; j++) {
-            slab_node_t *node = (slab_node_t *)(p + j * chunk);
-            node->next = free_lists[i];
-            free_lists[i] = node;
-        }
-
+        slab_node_t *node = phdr->free;
+        slab_link_check(phdr, node, i);
+        phdr->free = node->next;
+        if (phdr == empty_page[i]) empty_page[i] = NULL;
+        if (--phdr->free_count == 0) avail_unlink(phdr, i);
         spin_unlock_irq(&heap_lock, f);
-        heap_live_add(1, chunk);
+        heap_header_t *hdr = (heap_header_t *)node;
+        hdr->magic = HEAP_MAGIC;
+        hdr->class_idx = i;
+        heap_live_add(1, size_classes[i]);
         return (void *)(hdr + 1);
     }
 
     /* Slow path: buddy allocator for large objects */
     int ord = 0;
     while (((size_t)PAGE_SIZE << ord) < total) ord++;
-    if (ord >= BUDDY_MAX_ORDER) { spin_unlock_irq(&heap_lock, f); return NULL; }
+    if (ord >= BUDDY_MAX_ORDER) return NULL;
 
     heap_header_t *hdr;
+    uint64_t f = spin_lock_irq(&heap_lock);
     if (ord < LARGE_CACHE_ORDERS && large_cached[ord]) {
         hdr = large_cache[ord][--large_cached[ord]];
         spin_unlock_irq(&heap_lock, f);
@@ -187,9 +201,8 @@ static void *kmalloc_raw_once(size_t size) {
     return (void *)(hdr + 1);
 }
 
-/* The heap allocates its pages under heap_lock, where no reclaim may run (its
- * kfree would wait on that lock): when that failed, give back clean cache out
- * here, with no lock held, and try once more. fork's structures come from here. */
+/* When there was no page, give back clean cache out here and try again. fork's
+ * structures come from here. */
 static void *kmalloc_raw(size_t size) {
     void *p = kmalloc_raw_once(size);
     if (p || !mm_reclaim_ready) return p;
@@ -386,22 +399,18 @@ static void heap_say_sym(const char *pre, void *p)
 	else    kprintf(KERN_ERR "%s%p", pre, p);
 }
 
-/* A free chunk's link, checked before it is followed (heap_lock held). A link
- * that is not a chunk of the same class means the chunk was written after its
- * free; following it faulted later, far from the culprit (a kfree in task_exit
- * read a kernel stack address). Stop here and name the code that freed the
+/* A free chunk's link, checked before it is followed (heap_lock held): it leads
+ * to another chunk of the same page, or nowhere from the page's last free one.
+ * Anything else means the chunk was written after its free; following it
+ * faulted later, far from the culprit (a kfree in task_exit read a kernel stack
+ * address), or went round for ever. Stop here and name the code that freed the
  * chunk: the writer holds a pointer to what that code freed. */
-static void slab_link_check(slab_node_t *chunk, uint32_t cls)
+static void slab_link_check(slab_page_hdr_t *ph, slab_node_t *chunk, uint32_t cls)
 {
-	uint64_t v = (uint64_t)chunk->next;
-	if (!v) return;
-	/* a link to itself passes every range check but loops the list for ever: a
-	 * structure that starts with a list head made the freed chunk point at itself */
-	int ok = (v & 7) == 0 && v >= slab_lo && v < slab_hi && v != (uint64_t)chunk;
-	if (ok) {
-		slab_page_hdr_t *ph = page_hdr_of((void *)v);
-		ok = ph->page_magic == SLAB_PAGE_MAGIC && ph->class_idx == cls;
-	}
+	uint64_t v = (uint64_t)chunk->next, off = v - (uint64_t)ph;
+	int ok = !v ? ph->free_count == 1
+	            : ph->free_count > 1 && off < PAGE_SIZE && off >= size_classes[cls] &&
+	              (off & (size_classes[cls] - 1)) == 0 && v != (uint64_t)chunk;
 	if (ok) return;
 	void *by[3] = {0};
 	for (uint32_t k = 1; k <= FREE_RING && k <= free_at; k++) {
@@ -425,45 +434,13 @@ void heap_test_selflink(void)
 {
 	void *keep = kmalloc(200), *p = kmalloc(200);   /* keep holds the page */
 	if (!keep || !p) { kfree(keep); kfree(p); return; }
-	kfree(p);   /* now the head of its class's free list */
+	kfree(p);   /* now the first free chunk of its page */
 	slab_node_t *n = (slab_node_t *)((heap_header_t *)p - 1);
 	n->next = n;
-	kfree(kmalloc(200));
+	void **got = NULL, **g;   /* its page need not be the first to be taken from */
+	for (int i = 0; i < 4096 && (g = kmalloc(200)); i++) { *g = got; got = g; }
+	while ((g = got)) { got = *g; kfree(g); }
 	kfree(keep);
-}
-
-/* Brent's cycle search over one class's free list (heap_lock held): a chunk
- * written after its free can link back into the list, and the page-return walk
- * in kfree then never ends with interrupts off, wedging every CPU that waits for
- * this one (12-20 Casper: a cross-CPU watchdog panic with no culprit named).
- * Found, the chunk where the loop closes is reported like any bad link. */
-static void slab_list_cycle_check(uint32_t cls)
-{
-	slab_node_t *slow = free_lists[cls], *fast = slow;
-	uint64_t power = 1, lam = 1;
-	if (!fast) return;
-	for (fast = fast->next; fast; fast = fast->next) {
-		if (fast == slow) break;
-		if (lam == power) { slow = fast; power <<= 1; lam = 0; }
-		lam++;
-	}
-	if (!fast) return;
-	/* slow is on the loop: find the chunk whose link closes it */
-	slab_node_t *c = slow;
-	while (c->next != slow) c = c->next;
-	void *by[3] = {0};
-	for (uint32_t k = 1; k <= FREE_RING && k <= free_at; k++) {
-		uint32_t j = (free_at - k) % FREE_RING;
-		if (free_ring[j].ptr == (void *)((heap_header_t *)slow + 1)) {
-			by[0] = free_ring[j].by; by[1] = free_ring[j].by1; by[2] = free_ring[j].by2;
-			break;
-		}
-	}
-	kprintf(KERN_ERR "heap: free list of class %u (%u bytes) loops: %p links back to %p, freed by",
-	        cls, (unsigned)size_classes[cls], (void *)c, (void *)slow);
-	heap_say_sym(" ", by[0]); heap_say_sym(" <- ", by[1]); heap_say_sym(" <- ", by[2]);
-	kprintf(KERN_ERR "\n");
-	kpanic("heap: a free chunk was written after its free");
 }
 
 void heap_trace_init(void)
@@ -547,54 +524,33 @@ void kfree(void *ptr) {
             buddy_free(VIRT_TO_PHYS(hdr), ord);
         }
         return;
-    } else if (hdr->magic == HEAP_MAGIC) {
-        uint32_t i = hdr->class_idx;
-        if (i >= NUM_CLASSES) {
-            kpanic("kfree: invalid SLAB class index");
-        }
+    }
+
+    slab_page_hdr_t *phdr = page_hdr_of(hdr);
+    uint32_t i = hdr->class_idx;
+    slab_node_t *node = (slab_node_t *)hdr;
+    if (hdr->magic == HEAP_MAGIC && i < NUM_CLASSES && phdr->page_magic == SLAB_PAGE_MAGIC && phdr->class_idx == i &&
+        phdr->free_count < slab_total(i) && node != phdr->free) {
         heap_live_add(-1, -(int64_t)size_classes[i]);
-
-        /* Return chunk to free list */
-        slab_node_t *node = (slab_node_t *)hdr;
-        if (node == free_lists[i]) {   /* freed twice in a row: its header already held the link */
-            spin_unlock_irq(&heap_lock, f);
-            kprintf(KERN_ERR "mm: kfree of a free chunk %p by %p, %p\n", ptr, ARCH_RETURN_ADDRESS(0), ARCH_RETURN_ADDRESS(1));
-            return;
+        node->next = phdr->free;
+        phdr->free = node;
+        unsigned n = ++phdr->free_count, all = slab_total(i);
+        if (n == 1) {
+            avail_link(phdr, i, 0);         /* it was full */
+        } else if (n == all / 2 + 1 && phdr != avail_last[i]) {
+            avail_unlink(phdr, i);
+            avail_link(phdr, i, 1);
         }
-        node->next = free_lists[i];
-        free_lists[i] = node;
-
-        /* Update per-page free count */
-        slab_page_hdr_t *phdr = page_hdr_of(hdr);
-        if (phdr->page_magic == SLAB_PAGE_MAGIC && phdr->class_idx == i) {
-            phdr->free_count++;
-
-            if (phdr->free_count == phdr->total_count) {
-                /* All usable chunks are free. One such page per class stays,
-                 * chunks and all, unless the one kept is itself empty. */
-                slab_page_hdr_t *sp = spare_page[i];
-                if (!sp || sp == phdr || sp->free_count != sp->total_count) {
-                    spare_page[i] = phdr;
-                    spin_unlock_irq(&heap_lock, f);
-                    return;
-                }
-                /* Return page to PMM.
-                 * Walk free list and remove every chunk belonging to this page. */
-                uint64_t page_base = (uint64_t)phdr;
-                slab_list_cycle_check(i);
-                slab_node_t **prev = &free_lists[i];
-                while (*prev) {
-                    slab_link_check(*prev, i);
-                    uint64_t addr = (uint64_t)*prev;
-                    if ((addr & ~(uint64_t)(PAGE_SIZE - 1)) == page_base)
-                        *prev = (*prev)->next;
-                    else
-                        prev = &(*prev)->next;
-                }
+        if (n == all) {
+            if (empty_page[i]) {            /* one stays: this one goes back */
+                avail_unlink(phdr, i);
+                phdr->page_magic = 0;
+                heap_slab_pages--;
                 spin_unlock_irq(&heap_lock, f);
-                pmm_free((void *)VIRT_TO_PHYS(page_base));
+                pmm_free((void *)VIRT_TO_PHYS((uint64_t)phdr));
                 return;
             }
+            empty_page[i] = phdr;
         }
     } else {
         /* Most often a second free of a block that is still free: leaving it alone
