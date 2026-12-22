@@ -11,7 +11,6 @@
 #include <kernel/mm/pmm.h>
 #include <kernel/lib/string.h>
 #include <kernel/kprintf.h>
-#include <kernel/cmdline.h>
 #include <kernel/irq.h>
 #include <drivers/irqchip/irqchip.h>
 #include <asm/mmu.h>
@@ -22,67 +21,6 @@
 #include <asm/io.h>
 #include <kernel/init.h>
 #endif
-
-static int parse_ipv4(const char *s, unsigned *a, unsigned *b, unsigned *c, unsigned *d)
-{
-    unsigned v[4] = {0,0,0,0};
-    int i = 0;
-    while (i < 4) {
-        while (*s >= '0' && *s <= '9') { v[i] = v[i]*10 + (unsigned)(*s++ - '0'); }
-        if (v[i] > 255) return -1;
-        i++;
-        if (i < 4) { if (*s != '.') return -1; s++; }
-    }
-    *a = v[0]; *b = v[1]; *c = v[2]; *d = v[3];
-    return 0;
-}
-
-/* Parse ip=<addr>/<prefix>/<gw> cmdline into dev fields.
- * prefix can be CIDR (e.g. 24) or dotted mask (e.g. 255.255.255.0).
- * Second and third fields are optional; missing fields keep defaults. */
-static void parse_ip_cmdline(netdev_t *dev)
-{
-    char buf[64];
-    if (!cmdline_get("ip", buf, sizeof(buf))) return;
-
-    unsigned a, b, c, d;
-    char *p = buf;
-    if (parse_ipv4(p, &a, &b, &c, &d) != 0) return;
-    dev->ip = (a << 24) | (b << 16) | (c << 8) | d;
-
-    while (*p && *p != '/') p++;
-    if (*p != '/') return;
-    p++;
-
-    /* prefix field: CIDR integer or dotted mask */
-    if (*p >= '0' && *p <= '9') {
-        /* check if it's a bare integer (CIDR) or dotted */
-        const char *q = p;
-        while (*q >= '0' && *q <= '9') q++;
-        if (*q == '/' || *q == '\0') {
-            /* CIDR prefix length */
-            unsigned prefix = 0;
-            while (*p >= '0' && *p <= '9') prefix = prefix * 10 + (unsigned)(*p++ - '0');
-            if (prefix <= 32)
-                dev->mask = prefix ? (~0u << (32 - prefix)) : 0u;
-        } else {
-            /* dotted mask */
-            unsigned ma, mb, mc, md;
-            if (parse_ipv4(p, &ma, &mb, &mc, &md) == 0) {
-                dev->mask = (ma << 24) | (mb << 16) | (mc << 8) | md;
-                while (*p && *p != '/') p++;
-            }
-        }
-    }
-
-    while (*p && *p != '/') p++;
-    if (*p != '/') return;
-    p++;
-
-    unsigned ga, gb, gc, gd;
-    if (parse_ipv4(p, &ga, &gb, &gc, &gd) == 0)
-        dev->gw = (ga << 24) | (gb << 16) | (gc << 8) | gd;
-}
 
 /*
  * virtio-net MMIO (legacy transport, spec 0.9/1.0 MMIO).
@@ -543,12 +481,6 @@ static int virtio_net_setup(volatile uint32_t *regs, uint32_t irq)
 
     /* register netdev */
     netdev_alloc_name(dev, "eth");
-    if (!strcmp(dev->name, "eth0")) {
-        dev->ip   = (10u<<24)|(0u<<16)|(2u<<8)|15u; /* QEMU slirp default */
-        dev->gw   = (10u<<24)|(0u<<16)|(2u<<8)|2u;
-        dev->mask = 0xffffff00u;
-        parse_ip_cmdline(dev);
-    }
     dev->tx   = vnet_tx;
     dev->poll = vnet_poll;   /* also the IRQ fallback: net_rx polls every ~10ms */
     dev->priv = p;
@@ -709,8 +641,7 @@ static uint16_t setup_pci_queue(uint16_t iobase, int qidx,
     return qsz;
 }
 
-/* Bring up one virtio-net function. Only eth0 takes the QEMU slirp static
- * default and the ip= cmdline; the others wait for DHCP. */
+/* Bring up one virtio-net function. */
 static int vnet_pci_probe(const pci_fn_t *pf)
 {
     uint8_t bus = pf->bus, devn = pf->dev, fn = pf->fn;
@@ -767,12 +698,6 @@ static int vnet_pci_probe(const pci_fn_t *pf)
     outw((uint16_t)(iobase + VIO_QUEUE_NOTIFY), 0);
 
     netdev_alloc_name(dev, "eth");
-    if (!strcmp(dev->name, "eth0")) {
-        dev->ip   = (10u<<24)|(0u<<16)|(2u<<8)|15u; /* QEMU slirp default */
-        dev->gw   = (10u<<24)|(0u<<16)|(2u<<8)|2u;
-        dev->mask = 0xffffff00u;
-        parse_ip_cmdline(dev);
-    }
     dev->tx   = vnet_pci_tx;
     dev->poll = vnet_pci_poll;   /* also the IRQ fallback: net_rx polls every ~10ms */
     dev->priv = p;

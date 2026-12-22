@@ -372,7 +372,7 @@ void net_register(netdev_t *dev)
     if (dev->ifindex > ns->last_ifindex) ns->last_ifindex = dev->ifindex;
     devs[ndevs++] = dev;
     spin_unlock_irq(&devs_lock, df);
-    route4_sync_dev(dev);   /* a driver's static address is routed at once */
+    route4_sync_dev(dev);   /* an address it already has is routed at once */
     netconsole_attach(dev);
     kprintf(KERN_INFO "net: registered %s ip=%u.%u.%u.%u mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
         dev->name,
@@ -840,17 +840,58 @@ static void write_resolv_conf(uint32_t dns)
  * externally managed and never finish, so NetworkManager-wait-online held the
  * boot for 60 s (Casper's Debian 12, 12-20). Without root= (Ranix's own
  * initramfs) nobody else will, so the kernel does. ip=dhcp|on|any|both and
- * ip=off|none say so either way. Decided once, at the first configuration. */
+ * ip=off|none say so either way, ip=ADDR[/PREFIX|/MASK[/GATEWAY]] gives eth0
+ * that address. Drivers register their cards without one. Decided once, at the
+ * first configuration. */
 static int net_autoconf = -1;
+
+/* a.b.c.d at *s, *s after it; 0, or -1 */
+static int ip4_parse(const char **s, uint32_t *out)
+{
+    uint32_t a = 0;
+    for (int i = 0; i < 4; i++) {
+        uint32_t v = 0;
+        int n = 0;
+        if (i && *(*s)++ != '.') return -1;
+        for (; **s >= '0' && **s <= '9' && n < 3; n++) v = v * 10 + (uint32_t)(*(*s)++ - '0');
+        if (!n || v > 255) return -1;
+        a = a << 8 | v;
+    }
+    *out = a;
+    return 0;
+}
+
+/* ip=ADDR...: 1 and the address, 0 when ip= says anything else */
+static int ip_cmdline(uint32_t *ip, uint32_t *mask, uint32_t *gw)
+{
+    char v[64];
+    const char *p = v;
+    *mask = 0xffffff00u;
+    *gw = 0;
+    if (!cmdline_get("ip", v, sizeof v) || ip4_parse(&p, ip) != 0) return 0;
+    if (*p == '/') {
+        const char *q = ++p;
+        if (ip4_parse(&q, mask) == 0) p = q;
+        else {
+            uint32_t n = 0;
+            while (*p >= '0' && *p <= '9' && n <= 32) n = n * 10 + (uint32_t)(*p++ - '0');
+            if (n > 32) return 0;
+            *mask = n ? ~0u << (32 - n) : 0;
+        }
+    }
+    if (*p == '/' && (p++, ip4_parse(&p, gw) != 0)) return 0;
+    return *p == '\0';
+}
 
 static int net_kernel_configures(void)
 {
     if (net_autoconf >= 0) return net_autoconf;
-    char v[16];
+    char v[64];
     if (cmdline_get("ip", v, sizeof v)) {
         net_autoconf = !(strcmp(v, "off") == 0 || strcmp(v, "none") == 0);
-        if (strcmp(v, "dhcp") && strcmp(v, "on") && strcmp(v, "any") && strcmp(v, "both") && net_autoconf)
-            kprintf(KERN_WARN "net: ip=%s: only dhcp, on, any, both, off and none are known; taking dhcp\n", v);
+        uint32_t ip, mask, gw;
+        if (strcmp(v, "dhcp") && strcmp(v, "on") && strcmp(v, "any") && strcmp(v, "both") && net_autoconf && !ip_cmdline(&ip, &mask, &gw))
+            kprintf(KERN_WARN "net: ip=%s: only dhcp, on, any, both, off, none and ADDR/PREFIX/GATEWAY are known; taking dhcp\n", v);
     } else {
         net_autoconf = !rootfs_wanted();
     }
@@ -859,14 +900,18 @@ static int net_kernel_configures(void)
     return net_autoconf;
 }
 
-/* Configure one NIC: DHCPv4 (falling back to its driver static IP) + IPv6
+/* Configure one NIC: DHCPv4, or eth0's address from ip=, + IPv6
  * stateless autoconfig (RS → SLAAC). Reused by boot and the link watcher. */
 static void net_dhcp_one(netdev_t *d, int can_sleep)
 {
     if (!d || !d->poll || netdev_is_loopback(d)) return;
     if (!net_kernel_configures()) return;
 
-    uint32_t dns = 0;
+    uint32_t dns = 0, ip, mask, gw;
+    if (!d->static_ip && !d->ip && strcmp(d->name, "eth0") == 0 && ip_cmdline(&ip, &mask, &gw)) {
+        d->gw = gw;
+        net_addr4_set(d, ip, mask);
+    }
     if (d->static_ip) {
         /* an address root gave is kept: Linux has no DHCP of its own either */
     } else if (dhcp_configure(d, &dns, can_sleep) == 0) {
