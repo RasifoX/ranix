@@ -2166,6 +2166,16 @@ struct sock_filter { uint16_t code; uint8_t jt, jf; uint32_t k; };
 #define BPF_JGE  0x30
 #define BPF_JSET 0x40
 #define BPF_MEMWORDS    16              /* scratch cells M[0..15] */
+/* what a filter returns: an action, with data in the low 16 bits */
+#define SECCOMP_RET_KILL_PROCESS 0x80000000u
+#define SECCOMP_RET_KILL_THREAD  0x00000000u
+#define SECCOMP_RET_TRAP         0x00030000u
+#define SECCOMP_RET_ERRNO        0x00050000u
+#define SECCOMP_RET_USER_NOTIF   0x7fc00000u
+#define SECCOMP_RET_TRACE        0x7ff00000u
+#define SECCOMP_RET_LOG          0x7ffc0000u
+#define SECCOMP_RET_ALLOW        0x7fff0000u
+
 #define SECCOMP_DATA_SIZE 64            /* sizeof(struct seccomp_data) */
 
 /* An instruction seccomp allows at all (operands are checked by the caller). */
@@ -2259,6 +2269,7 @@ struct seccomp_filter {
 	volatile uint32_t refs;
 	unsigned len;
 	unsigned path_len;              /* cost of running this node and all older ones */
+	int log;                        /* SECCOMP_FILTER_FLAG_LOG: what it refuses goes to the log */
 	struct sock_filter insns[];
 };
 
@@ -2288,6 +2299,7 @@ static long seccomp_set_strict(process_t *p)
 }
 
 #define SECCOMP_FILTER_FLAG_TSYNC       1u
+#define SECCOMP_FILTER_FLAG_LOG         2u
 #define SECCOMP_FILTER_FLAG_SPEC_ALLOW  4u    /* no seccomp-forced mitigation here: nothing to skip */
 #define SECCOMP_FILTER_FLAG_TSYNC_ESRCH 16u
 
@@ -2344,6 +2356,7 @@ static long seccomp_install(process_t *p, uint64_t fprog_uptr, unsigned flags)
 	flt->refs     = 1;
 	flt->len      = fp.len;
 	flt->path_len = path_len;
+	flt->log      = (flags & SECCOMP_FILTER_FLAG_LOG) != 0;
 
 	long ret = 0;
 	uint64_t f = spin_lock_irq(&sched_lock);
@@ -2365,16 +2378,33 @@ static long seccomp_install(process_t *p, uint64_t fprog_uptr, unsigned flags)
 	return ret;
 }
 
+/* SECCOMP_GET_ACTION_AVAIL: 0 when a filter can return the action and get what it
+ * stands for. libseccomp asks before it builds a filter, and systemd's
+ * SystemCallFilter= starts no service without KILL_PROCESS. TRACE and USER_NOTIF
+ * can be returned too, but nobody would hear them here: not available. */
+static long seccomp_action_avail(uint64_t uptr)
+{
+	uint32_t act;
+	if (copy_from_user(&act, (void *)(uintptr_t)uptr, sizeof act)) return -EFAULT;
+	switch (act) {
+	case SECCOMP_RET_KILL_PROCESS: case SECCOMP_RET_KILL_THREAD: case SECCOMP_RET_TRAP:
+	case SECCOMP_RET_ERRNO: case SECCOMP_RET_LOG: case SECCOMP_RET_ALLOW:
+		return 0;
+	}
+	return -EOPNOTSUPP;
+}
+
 static long sys_seccomp(unsigned int op, unsigned int flags, uint64_t args)
 {
 	process_t *p = task_current();
 	const unsigned known = SECCOMP_FILTER_FLAG_TSYNC | SECCOMP_FILTER_FLAG_SPEC_ALLOW |
-	                       SECCOMP_FILTER_FLAG_TSYNC_ESRCH;
+	                       SECCOMP_FILTER_FLAG_LOG | SECCOMP_FILTER_FLAG_TSYNC_ESRCH;
 	if (op == 0) return flags ? -22 : seccomp_set_strict(p);   /* SECCOMP_SET_MODE_STRICT */
 	if (op == 1) {                                              /* SECCOMP_SET_MODE_FILTER */
-		if (flags & ~known) return -EINVAL;   /* LOG, NEW_LISTENER: not here */
+		if (flags & ~known) return -EINVAL;   /* NEW_LISTENER: not here */
 		return seccomp_install(p, args, flags);
 	}
+	if (op == 2) return flags ? -EINVAL : seccomp_action_avail(args);   /* SECCOMP_GET_ACTION_AVAIL */
 	return -EINVAL;
 }
 

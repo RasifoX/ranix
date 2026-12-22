@@ -621,13 +621,13 @@ static long seccomp_action(uint32_t r)
 static int seccomp_rank(uint32_t r)
 {
 	switch (r & 0xffff0000u) {
-	case 0x00000000u: return 1;   /* KILL_THREAD */
-	case 0x00030000u: return 2;   /* TRAP */
-	case 0x00050000u: return 3;   /* ERRNO */
-	case 0x7fc00000u: return 4;   /* USER_NOTIF */
-	case 0x7ff00000u: return 5;   /* TRACE */
-	case 0x7ffc0000u: return 6;   /* LOG */
-	case 0x7fff0000u: return 7;   /* ALLOW */
+	case SECCOMP_RET_KILL_THREAD: return 1;
+	case SECCOMP_RET_TRAP: return 2;
+	case SECCOMP_RET_ERRNO: return 3;
+	case SECCOMP_RET_USER_NOTIF: return 4;
+	case SECCOMP_RET_TRACE: return 5;
+	case SECCOMP_RET_LOG: return 6;
+	case SECCOMP_RET_ALLOW: return 7;
 	default:          return 0;   /* KILL_PROCESS, unknown */
 	}
 }
@@ -708,6 +708,17 @@ static long seccomp_run_filter(const struct seccomp_filter *flt, const struct se
 	return 0;   /* fell off the end without RET → kill */
 }
 
+/* A kill and SECCOMP_RET_LOG always say so in the kernel log; another refusal
+ * does when its filter was installed with SECCOMP_FILTER_FLAG_LOG */
+static void seccomp_log(const process_t *p, const struct seccomp_data *d, uint32_t act, int asked)
+{
+	int rank = seccomp_rank(act);
+	if (!asked && rank > seccomp_rank(SECCOMP_RET_KILL_THREAD) && rank != seccomp_rank(SECCOMP_RET_LOG)) return;
+	kprintf(KERN_INFO "seccomp: pid=%llu comm=\"%s\" syscall=%u arch=%x ip=%llx action=%x\n",
+	        (unsigned long long)p->pid, p->name, d->nr, d->arch,
+	        (unsigned long long)d->instruction_pointer, act);
+}
+
 /* Every filter in the chain runs; the highest-ranked action wins, and among
  * equals the newest filter's (its data). */
 static uint32_t seccomp_run_chain(process_t *p, uint64_t ip, long nr,
@@ -718,11 +729,13 @@ static uint32_t seccomp_run_chain(process_t *p, uint64_t ip, long nr,
 	d.args[0]=(uint64_t)a0; d.args[1]=(uint64_t)a1; d.args[2]=(uint64_t)a2;
 	d.args[3]=(uint64_t)a3; d.args[4]=(uint64_t)a4; d.args[5]=(uint64_t)a5;
 
-	uint32_t act = 0x7fff0000u;   /* ALLOW */
+	uint32_t act = SECCOMP_RET_ALLOW;
+	int log = 0;
 	for (const struct seccomp_filter *f = p->seccomp_filter; f; f = f->prev) {
 		uint32_t r = (uint32_t)seccomp_run_filter(f, &d);
-		if (seccomp_rank(r) < seccomp_rank(act)) act = r;
+		if (seccomp_rank(r) < seccomp_rank(act)) { act = r; log = f->log; }
 	}
+	if ((act & 0xffff0000u) != SECCOMP_RET_ALLOW) seccomp_log(p, &d, act, log);
 	return act;
 }
 
@@ -756,23 +769,23 @@ static int syscall_gate(process_t *sc, uint64_t ip, long n, const long *a, long 
 		uint32_t r = seccomp_run_chain(sc, ip, n, a[0], a[1], a[2], a[3], a[4], a[5]);
 		uint32_t data = r & 0xffffu;
 		switch (r & 0xffff0000u) {
-		case 0x7fff0000u:            /* ALLOW */
-		case 0x7ffc0000u:            /* LOG */
+		case SECCOMP_RET_ALLOW:
+		case SECCOMP_RET_LOG:
 			return 0;
-		case 0x00050000u:            /* ERRNO: -data, at most MAX_ERRNO; 0 is success */
+		case SECCOMP_RET_ERRNO:   /* -data, at most MAX_ERRNO; 0 is success */
 			/* data is the filter's errno in the ABI's own numbers, returned
 			 * as it is: on mips 77 came back as whatever 77 renumbers to */
 			*ret = -(long)arch_errno_generic((int)(data > 4095 ? 4095 : data));
 			return 1;
-		case 0x00030000u:            /* TRAP: not run, rolled back, SIGSYS on the way out */
+		case SECCOMP_RET_TRAP:    /* not run, rolled back, SIGSYS on the way out */
 			*ret = CTX_SYSCALL_ROLLBACK(n, a[0]);
 			task_force_seccomp(ip, (int)n, SECCOMP_AUDIT_ARCH, (int)data);
 			return 1;
-		case 0x7ff00000u:            /* TRACE, USER_NOTIF: no tracer or listener here */
-		case 0x7fc00000u:
+		case SECCOMP_RET_TRACE:   /* no tracer or listener here */
+		case SECCOMP_RET_USER_NOTIF:
 			*ret = -38;
 			return 1;
-		case 0x00000000u:            /* KILL_THREAD */
+		case SECCOMP_RET_KILL_THREAD:
 			seccomp_kill(sc, 1);
 			return 1;
 		default:                     /* KILL_PROCESS, unknown */
