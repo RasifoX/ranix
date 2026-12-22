@@ -3,10 +3,12 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 #include <drivers/serial/pl011.h>
-#include <drivers/irqchip/irqchip.h>
 #include <drivers/irqchip/arm_timer.h>
+#include <drivers/irqchip/gic.h>
+#include <drivers/irqchip/irqchip.h>
 #include <drivers/serial/uart.h>
 #include <kernel/board.h>
+#include <kernel/fdt.h>
 #include <kernel/hal.h>
 #include <kernel/irq.h>
 #include <kernel/mm/vm.h>
@@ -45,11 +47,23 @@ int board_fb_alloc(fb_info_t *out)
 	return -1;
 }
 
+/* A GICv2: where the device tree has it, or else where QEMU's board does */
+static void gicv2_init(void)
+{
+	const uint32_t flags = VM_READ | VM_WRITE | VM_NOCACHE | VM_DEVICE;
+	uint64_t pa;
+	int node = fdt_find_compatible(-1, "arm,cortex-a15-gic");
+	if (node < 0) node = fdt_find_compatible(-1, "arm,gic-400");
+	if (node >= 0 && fdt_reg(node, 0, &pa, NULL) == 0) config.gic_dist_base = pa;
+	if (node >= 0 && fdt_reg(node, 1, &pa, NULL) == 0) config.gic_cpu_base = pa;
+	config.gic_dist_base = (uint64_t)ioremap(config.gic_dist_base, 0x1000, flags);
+	config.gic_cpu_base  = (uint64_t)ioremap(config.gic_cpu_base,  0x2000, flags);
+	irqchip_init(config.gic_dist_base, config.gic_cpu_base);
+}
+
 void board_irq_init(void)
 {
-	config.gic_dist_base = (uint64_t)ioremap(config.gic_dist_base, 0x1000, VM_READ | VM_WRITE | VM_NOCACHE | VM_DEVICE);
-	config.gic_cpu_base  = (uint64_t)ioremap(config.gic_cpu_base,  0x2000, VM_READ | VM_WRITE | VM_NOCACHE | VM_DEVICE);
-	irqchip_init(config.gic_dist_base, config.gic_cpu_base);
+	if (gicv3_init() != 0) gicv2_init();
 	irq_register(27, timer_handler, "arch_timer");
 	irqchip_enable_irq(27);
 	timer_init(TIMER_HZ);
@@ -80,8 +94,6 @@ void board_drivers_register(void)
 }
 
 board_config_t *board_get_config(void) { return &config; }
-
-#include <kernel/fdt.h>
 
 struct _fmr { void (*cb)(uint64_t, uint64_t, void *); void *ud; int n; };
 static void _fmr_wrap(uint64_t b, uint64_t s, void *ud)

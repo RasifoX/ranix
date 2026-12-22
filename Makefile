@@ -150,6 +150,7 @@ ifeq ($(ARCH),aarch64)
         drivers/tty/serial/pl011/pl011.c \
         drivers/irqchip/gic400/gic400.c \
         drivers/irqchip/gicv2m/gicv2m.c \
+        drivers/irqchip/gicv3/gicv3.c \
         drivers/irqchip/arm-timer/arm_timer.c \
         drivers/pci/ecam.c \
         drivers/pci/setup.c \

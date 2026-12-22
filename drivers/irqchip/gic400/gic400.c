@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <drivers/irqchip/gic.h>
 #include <drivers/irqchip/irqchip.h>
 #include <kernel/irq.h>
 #include <kernel/kprintf.h>
@@ -60,7 +61,7 @@ void irqchip_init(uint64_t dist_base, uint64_t cpu_base) {
     kprintf(KERN_INFO "irq: gic v2\n");
 }
 
-void irqchip_enable_irq(uint32_t irq) {
+static void v2_enable(uint32_t irq) {
     uint32_t reg = 0x400 + (irq / 4) * 4;
     uint32_t shift = (irq % 4) * 8;
     uint32_t val = gicd(reg);
@@ -70,9 +71,7 @@ void irqchip_enable_irq(uint32_t irq) {
     gicd_set(0x100 + (irq / 32) * 4, 1u << (irq % 32));     /* zeros change nothing there */
 }
 
-void irq_dispatch(uint32_t hint) {
-    (void)hint;
-
+static void v2_dispatch(void) {
     /* Try GIC first — covers PPIs (e.g. virtual timer on virt) and SPIs */
     uint32_t iar = gicc(0x00C);
     uint32_t irq = iar & 0x3FF;
@@ -91,9 +90,9 @@ void irq_dispatch(uint32_t hint) {
         irq_handle(27);
 }
 
-void irqchip_secondary_init(uint64_t cpu_base) {
-    reg_write32(cpu_base + 0x004, 0xF0);  /* GICC_PMR */
-    reg_write32(cpu_base + 0x000, 1);     /* GICC_CTRL: enable */
+static void v2_cpu_init(void) {
+    gicc_set(0x004, 0xF0);  /* GICC_PMR */
+    gicc_set(0x000, 1);     /* GICC_CTRL: enable */
     uint64_t cpu = arch_get_cpu_ctx()->cpu_id;
     if (cpu < GIC_CPUS) cpu_bit[cpu] = own_bit();
     /* Enable PPI 27 (virtual timer) and SGI 0 — banked per-CPU in ISENABLER0 */
@@ -101,22 +100,38 @@ void irqchip_secondary_init(uint64_t cpu_base) {
 }
 
 /* a level nobody lowers would interrupt forever */
-void irqchip_mask_unhandled(uint32_t irq) {
+static void v2_mask(uint32_t irq) {
     gicd_set(0x180 + (irq / 32) * 4, 1u << (irq % 32));
 }
 
 /* GICD_ICFGR: two bits for each interrupt, the upper one says edge. The first 32
  * are fixed in hardware or shared between the CPUs. */
-void irqchip_set_edge(uint32_t irq, int edge) {
+static void v2_set_edge(uint32_t irq, int edge) {
     uint32_t reg = 0xC00 + (irq / 16) * 4, bit = 2u << (irq % 16 * 2);
     if (irq < 32) return;
     gicd_set(reg, edge ? gicd(reg) | bit : gicd(reg) & ~bit);
 }
 
 /* GICD_SGIR: interrupt 0 to the CPUs in the list */
-void irqchip_ipi(int cpu_id) {
+static void v2_ipi(int cpu_id) {
     if (cpu_id >= 0 && cpu_id < GIC_CPUS) gicd_set(0xF00, (uint32_t)cpu_bit[cpu_id] << 16);
 }
+
+static const gic_ops_t v2 = {
+    .enable = v2_enable, .mask = v2_mask, .set_edge = v2_set_edge,
+    .ipi = v2_ipi, .cpu_init = v2_cpu_init, .dispatch = v2_dispatch,
+};
+
+/* ── whichever version the machine has ──────────────────── */
+
+const gic_ops_t *gic = &v2;
+
+void irqchip_enable_irq(uint32_t irq) { gic->enable(irq); }
+void irqchip_mask_unhandled(uint32_t irq) { gic->mask(irq); }
+void irqchip_set_edge(uint32_t irq, int edge) { gic->set_edge(irq, edge); }
+void irqchip_ipi(int cpu_id) { gic->ipi(cpu_id); }
+void irqchip_secondary_init(uint64_t cpu_base) { (void)cpu_base; gic->cpu_init(); }
+void irq_dispatch(uint32_t hint) { (void)hint; gic->dispatch(); }
 
 /* The GIC's binding: kind (0 shared, 1 private to a CPU), number within its
  * kind, then the trigger (1 and 2 edges, 4 and 8 levels) */
@@ -126,6 +141,6 @@ int irqchip_dt_irq(const void *spec, uint32_t cells) {
     uint32_t trigger = (uint32_t)fdt_cells((const uint8_t *)spec + 8, 1);
     if (kind > 1 || n >= (kind ? 16 : 988)) return -1;
     uint32_t irq = n + (kind ? 16 : 32);
-    irqchip_set_edge(irq, (trigger & 3) != 0);
+    gic->set_edge(irq, (trigger & 3) != 0);
     return (int)irq;
 }
