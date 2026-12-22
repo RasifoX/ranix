@@ -27,6 +27,10 @@
 #ifndef RLIMIT_NPROC
 #define RLIMIT_NPROC   6
 #endif
+/* no limit, in the two longs of getrlimit and setrlimit (mips has a smaller one) */
+#ifndef ARCH_RLIM_INFINITY
+#define ARCH_RLIM_INFINITY (~0UL)
+#endif
 /* /proc/sys/fs/nr_open: the most RLIMIT_NOFILE's hard limit may be (Linux's 1048576) */
 extern int fs_nr_open;
 

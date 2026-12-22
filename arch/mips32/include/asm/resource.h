@@ -13,5 +13,6 @@
 #define RLIMIT_RSS     7
 #define RLIMIT_NPROC   8
 #define RLIMIT_MEMLOCK 9
+#define ARCH_RLIM_INFINITY 0x7fffffffUL
 
 #endif

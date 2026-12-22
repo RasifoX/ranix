@@ -1366,19 +1366,24 @@ static long do_setrlimit(process_t *p, int res, uint64_t cur, uint64_t max)
 	return 0;
 }
 
+/* struct rlimit is two longs of the ABI: a limit that does not fit reads as none */
+static unsigned long rlim_out(uint64_t v) { return v >= ARCH_RLIM_INFINITY ? ARCH_RLIM_INFINITY : (unsigned long)v; }
+static uint64_t rlim_in(unsigned long v) { return v >= ARCH_RLIM_INFINITY ? RLIM_INFINITY : v; }
+
 static long sys_getrlimit(int res, void *rlim) {
-	if (!access_ok(rlim, 16)) return -EFAULT;
+	unsigned long pair[2];
+	if (!access_ok(rlim, sizeof pair)) return -EFAULT;
 	if (res < 0 || res >= RLIM_NLIMITS) return -EINVAL;
 	process_t *p = task_current();
 	rlimit_seed(p);
-	uint64_t pair[2] = { p->rlim_cur[res], p->rlim_max[res] };
-	return copy_to_user(rlim, pair, 16) == 0 ? 0 : -14;
+	pair[0] = rlim_out(p->rlim_cur[res]);
+	pair[1] = rlim_out(p->rlim_max[res]);
+	return copy_to_user(rlim, pair, sizeof pair) == 0 ? 0 : -14;
 }
 static long sys_setrlimit(int res, const void *rlim) {
-	if (!access_ok(rlim, 16)) return -EFAULT;
-	uint64_t pair[2];
-	if (copy_from_user(pair, rlim, 16)) return -EFAULT;
-	return do_setrlimit(task_current(), res, pair[0], pair[1]);
+	unsigned long pair[2];
+	if (!access_ok(rlim, sizeof pair) || copy_from_user(pair, rlim, sizeof pair)) return -EFAULT;
+	return do_setrlimit(task_current(), res, rlim_in(pair[0]), rlim_in(pair[1]));
 }
 static long sys_getpgrp(void) { return (long)pid_to_user(task_current()->pgrp); }
 static long sys_getpgid(pid_t pid) {
