@@ -440,11 +440,13 @@ vdso: $(VDSO_SO)
 VDSO_HAVE_MUSL = $(shell command -v $(MUSL_CC) 2>/dev/null)
 VDSO_CC = $(if $(VDSO_HAVE_MUSL),$(MUSL_CC),clang --target=$(CLANG_TARGET)-linux-gnu -fuse-ld=lld)
 VDSO_NM = $(if $(VDSO_HAVE_MUSL),$(MUSL_CC:gcc=nm),llvm-nm)
+# MIPS orders .dynsym by its GOT, which .gnu.hash cannot describe
+VDSO_HASH = $(if $(filter mips%,$(ARCH)),sysv,both)
 $(VDSO_SO): vdso/vdso.c vdso/vdso_$(ARCH).lds vdso/vdso_layout.lds include/uapi/vdso.h
 	@mkdir -p $(BUILD_DIR)
 	$(VDSO_CC) -ffreestanding -shared -fPIC -fno-stack-protector -nostdlib -O2 -Iinclude \
 	    -Wl,--version-script=vdso/vdso_$(ARCH).lds -Wl,-T,vdso/vdso_layout.lds \
-	    -Wl,-soname,linux-vdso.so.1 -Wl,--hash-style=both -Wl,-Bsymbolic \
+	    -Wl,-soname,linux-vdso.so.1 -Wl,--hash-style=$(VDSO_HASH) -Wl,-Bsymbolic \
 	    -Wl,-z,max-page-size=4096 -o $@ vdso/vdso.c
 	@echo "[OK] $@ ($$($(VDSO_NM) -D $@ 2>/dev/null | grep -c @@) vDSO symbols, no relocs)"
 
