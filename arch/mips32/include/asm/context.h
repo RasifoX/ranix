@@ -235,6 +235,10 @@ void mips_syscall_ret(arch_context_t *ctx, long v);
 #define SYS_ARCH_CACHESTAT             4451
 #define SYS_ARCH_STATMOUNT             4457
 #define SYS_ARCH_LISTMOUNT             4458
+#define SYS_ARCH_SETXATTRAT            4463
+#define SYS_ARCH_GETXATTRAT            4464
+#define SYS_ARCH_LISTXATTRAT           4465
+#define SYS_ARCH_REMOVEXATTRAT         4466
 #define SYS_ARCH_LSM_GET_SELF_ATTR     4459
 #define SYS_ARCH_LSM_SET_SELF_ATTR     4460
 #define SYS_ARCH_LSM_LIST_MODULES      4461

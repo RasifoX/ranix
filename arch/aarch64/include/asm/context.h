@@ -184,6 +184,10 @@ typedef struct {
 #define SYS_ARCH_CACHESTAT             451
 #define SYS_ARCH_STATMOUNT             457
 #define SYS_ARCH_LISTMOUNT             458
+#define SYS_ARCH_SETXATTRAT            463
+#define SYS_ARCH_GETXATTRAT            464
+#define SYS_ARCH_LISTXATTRAT           465
+#define SYS_ARCH_REMOVEXATTRAT         466
 #define SYS_ARCH_LSM_GET_SELF_ATTR     459
 #define SYS_ARCH_LSM_SET_SELF_ATTR     460
 #define SYS_ARCH_LSM_LIST_MODULES      461

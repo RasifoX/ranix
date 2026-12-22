@@ -363,6 +363,67 @@ static long sys_flistxattr(int fd, char *ulist, size_t size)
 	return r;
 }
 
+/* setxattrat, getxattrat, listxattrat, removexattrat (Linux 6.13): the path calls
+ * from a directory's descriptor. With AT_EMPTY_PATH and no path (NULL or "") they
+ * are the calls by descriptor, or act on the cwd for AT_FDCWD. The value's place
+ * comes in a struct that may grow. */
+#define XATTR_ARGS_SIZE_VER0 16
+
+struct xattr_args_k { uint64_t value; uint32_t size, flags; };
+
+static long xattr_args_in(const void *uargs, size_t usize, struct xattr_args_k *a)
+{
+	return usize < XATTR_ARGS_SIZE_VER0 ? -EINVAL : struct_from_user(a, sizeof *a, uargs, usize);
+}
+
+/* Which form a call has: 1 dfd's own file, 0 a path, or an error. AT_EMPTY_PATH
+ * stays in *at for the cwd alone, as xattr_resolve reads it. */
+static long xattrat_form(int dfd, const char *upath, int *at)
+{
+	if (*at & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) return -EINVAL;
+	int empty = (*at & AT_EMPTY_PATH) ? upath_empty(upath) : 0;
+	if (empty < 0) return empty;
+	if (!empty) *at &= ~AT_EMPTY_PATH;
+	return empty && dfd != AT_FDCWD;
+}
+
+static long sys_setxattrat(int dfd, const char *p, int at, const char *n, const void *uargs, size_t usize)
+{
+	struct xattr_args_k a;
+	long r = xattr_args_in(uargs, usize, &a);
+	if (r) return r;
+	const void *v = (const void *)(uintptr_t)a.value;
+	r = xattrat_form(dfd, p, &at);
+	if (r) return r < 0 ? r : sys_fsetxattr(dfd, n, v, a.size, (int)a.flags);
+	return xattr_set(dfd, p, at, n, v, a.size, (int)a.flags);
+}
+
+static long sys_getxattrat(int dfd, const char *p, int at, const char *n, const void *uargs, size_t usize)
+{
+	struct xattr_args_k a;
+	long r = xattr_args_in(uargs, usize, &a);
+	if (r) return r;
+	if (a.flags) return -EINVAL;
+	void *v = (void *)(uintptr_t)a.value;
+	r = xattrat_form(dfd, p, &at);
+	if (r) return r < 0 ? r : sys_fgetxattr(dfd, n, v, a.size);
+	return xattr_get(dfd, p, at, n, v, a.size);
+}
+
+static long sys_listxattrat(int dfd, const char *p, int at, char *ulist, size_t size)
+{
+	long r = xattrat_form(dfd, p, &at);
+	if (r) return r < 0 ? r : sys_flistxattr(dfd, ulist, size);
+	return xattr_list(dfd, p, at, ulist, size);
+}
+
+static long sys_removexattrat(int dfd, const char *p, int at, const char *n)
+{
+	long r = xattrat_form(dfd, p, &at);
+	if (r) return r < 0 ? r : sys_fremovexattr(dfd, n);
+	return xattr_remove(dfd, p, at, n);
+}
+
 /* As Linux: a negative pid is EINVAL, an unknown one ESRCH; SCHED_FIFO has no
  * slice (0), every other policy the default one */
 static long sys_sched_rr_get_interval(pid_t pid, int64_t *uts)

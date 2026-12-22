@@ -1476,6 +1476,10 @@ static int syscall_events_ipc(long n, const long *a, long *ret)
 	case SYS_ARCH_LISTXATTR: *ret = sys_listxattr((const char*)a[0],(char*)a[1],(size_t)a[2]); break;
 	case SYS_ARCH_LLISTXATTR:*ret = sys_llistxattr((const char*)a[0],(char*)a[1],(size_t)a[2]); break;
 	case SYS_ARCH_REMOVEXATTR:*ret = sys_removexattr((const char*)a[0],(const char*)a[1]); break;
+	case SYS_ARCH_SETXATTRAT: *ret = sys_setxattrat((int)a[0], (const char *)a[1], (int)a[2], (const char *)a[3], (const void *)a[4], (size_t)a[5]); break;
+	case SYS_ARCH_GETXATTRAT: *ret = sys_getxattrat((int)a[0], (const char *)a[1], (int)a[2], (const char *)a[3], (const void *)a[4], (size_t)a[5]); break;
+	case SYS_ARCH_LISTXATTRAT: *ret = sys_listxattrat((int)a[0], (const char *)a[1], (int)a[2], (char *)a[3], (size_t)a[4]); break;
+	case SYS_ARCH_REMOVEXATTRAT: *ret = sys_removexattrat((int)a[0], (const char *)a[1], (int)a[2], (const char *)a[3]); break;
 	case SYS_ARCH_PTRACE:    *ret = sys_ptrace((long)a[0], (pid_t)a[1], (uint64_t)a[2], (uint64_t)a[3]); break;
 	/* SysV IPC */
 	case SYS_ARCH_SHMGET:   *ret = sys_shmget((key_t)a[0], (size_t)a[1], (int)a[2]); break;
