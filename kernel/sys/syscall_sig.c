@@ -212,6 +212,7 @@ static long sys_rt_sigtimedwait(const uint64_t *uset, void *uinfo, const linux_t
 	for (;;) {
 		sigqueue_t si;
 		int have = 0, sig = 0;
+		int late = uto && mono_ns() >= end;   /* read before the last look */
 		sig = task_dequeue_signal(p, set, &si, &have);
 		if (sig) {
 			ret = sig;
@@ -225,8 +226,10 @@ static long sys_rt_sigtimedwait(const uint64_t *uset, void *uinfo, const linux_t
 			}
 			break;
 		}
-		if (task_has_actionable_signal()) { ret = -4; break; }
-		if (uto && mono_ns() >= end) { ret = -11; break; }
+		/* one of set that came after the look is no interruption: unblocked, it
+		 * counted as one, and the call gave EINTR with its signal pending */
+		if (task_has_actionable_signal_but(set)) { ret = -EINTR; break; }
+		if (late) { ret = -EAGAIN; break; }
 		/* one of set posted between the look above and here is seen there */
 		task_sleep_unless_sigs_until_ns(set, uto ? end : 0);
 	}

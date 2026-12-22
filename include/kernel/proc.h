@@ -508,6 +508,7 @@ void       task_sleep_unlock(spinlock_t *lock, uint64_t lock_flags);
 void       task_wake(process_t *p);
 void       task_wake_no_resched(process_t *p);
 int        task_has_actionable_signal(void);
+int        task_has_actionable_signal_but(uint64_t but);
 /* Kill-always-wins (kernel/kwatch.c). fatal_signal_pending:
  * p must die (SIGKILL posted, its group is exiting). kloop_should_stop: for long or
  * data-driven kernel loops; yields when the tick asks and returns 1 when the caller

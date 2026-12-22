@@ -865,11 +865,14 @@ uint64_t sig_frame_sp(process_t *p, unsigned long sa_flags, uint64_t sp)
 }
 #define SA_RESETHAND 0x80000000UL
 
-int task_has_actionable_signal(void)
+int task_has_actionable_signal(void) { return task_has_actionable_signal_but(0); }
+
+/* the same, leaving the signals of `but` out: ones the caller takes itself */
+int task_has_actionable_signal_but(uint64_t but)
 {
 	process_t *p = task_current();
 	if (!p->sighand) return 1;           /* exiting: a driver's close must not wait on */
-	uint64_t mask = p->sig_pending & ~p->sig_mask;
+	uint64_t mask = p->sig_pending & ~p->sig_mask & ~but;
 	while (mask) {
 		int sig = __builtin_ctzll(mask) + 1;
 		mask &= mask - 1;
