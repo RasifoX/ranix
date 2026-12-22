@@ -549,7 +549,7 @@ static ssize_t sysfs_file_read(vfs_file_t *f, void *buf, size_t len)
 	case SF_PCI_CLASS ... SF_PCI_UEVENT:
 		n = sysfs_pci_more(pr->type, pr->dev, tmp);
 		break;
-	case SF_OSTYPE:    n = put_str(tmp, "Ranix\n");  break;
+	case SF_OSTYPE:    n = put_str(tmp, task_current()->uname_linux ? "Linux\n" : "Ranix\n");  break;
 	case SF_EFI_PLATSIZE: n = put_u64(tmp, (uint64_t)firmware_booted_efi()); tmp[n++] = '\n'; break;
 	case SF_OSRELEASE: n = put_str(tmp, ranix_uts_release()); n += put_str(tmp + n, "\n"); break;
 	case SF_HOSTNAME:  n = put_str(tmp, current_uts()->nodename); tmp[n++] = '\n'; break;

@@ -150,6 +150,10 @@ Treat a matching USB network gadget as RNDIS.
 .TP
 .BI netdrop= N
 Test kernels: drop incoming packets (fault injection).
+.TP
+.BI mac80211_hwsim.radios= N
+Make N simulated Wi-Fi radios that hear each other, for testing without a card;
+as the module option of the same name on Linux.
 .SS Disks
 .TP
 .BI ranix.disk.rw= LIST
@@ -193,6 +197,21 @@ gives to programs (glibc and others check it); Ranix's own version stays in
 .B uname -v
 and
 .IR /proc/version .
+.TP
+.BR ranix.uname=linux " | " ranix.uname=ranix
+What
+.B uname -s
+and
+.I /proc/sys/kernel/ostype
+say to init and everything it starts. The default is
+.BR Ranix .
+Build tools and scripts of an installed distribution choose by this name, so
+its boot entry asks for
+.BR Linux .
+.TP
+.BI smp.ap_wait_ms= N
+How long the boot waits for each further processor to come up before it goes on
+without it.
 .SS Watchdogs, panics and reports
 .TP
 .BI panic= SECONDS

@@ -298,6 +298,18 @@ static void init_build_stack(process_t *p, const process_t *current, const char 
 	else arch_vm_switch((uint64_t)kernel_vm_space->root, 0);
 }
 
+/* ranix.uname=linux: uname -s says "Linux" to init and so to all it starts. An
+ * installed distribution is written for that name (CMake takes any other for an
+ * unknown system); its boot entry asks for it (scripts/grub/40_ranix). */
+static int init_uname_linux(void)
+{
+	char v[8];
+	if (!cmdline_get("ranix.uname", v, sizeof v)) return 0;
+	if (strcmp(v, "linux") == 0) return 1;
+	if (strcmp(v, "ranix")) kprintf(KERN_WARN "ranix.uname=%s: only linux and ranix are known; taking ranix\n", v);
+	return 0;
+}
+
 pid_t proc_exec_argv(const char *name, const void *elf_data, size_t elf_len, const char *const *argv)
 {
 	void *pcb_phys = buddy_alloc(PCB_ORDER);
@@ -308,6 +320,7 @@ pid_t proc_exec_argv(const char *name, const void *elf_data, size_t elf_len, con
 	p->magic = PROC_MAGIC;
 	p->start_tick = kernel_ticks;
 	p->start_boot_ns = clock_boottime_ns();
+	p->uname_linux = init_uname_linux();
 	p->sighand = sighand_alloc(NULL);
 	if (!p->sighand) { buddy_free(VIRT_TO_PHYS(p), PCB_ORDER); return -1; }
 

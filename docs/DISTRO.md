@@ -77,6 +77,7 @@ Options a distribution will meet (all in the tree at the time of writing):
 | `ranix.disk.rw=LIST` | the disks that may be written: `serial:<drive serial>`, `gptdisk:<GUID>`, `partuuid:<GUID>`, comma separated; `all` for throwaway VMs |
 | `ranix.noautomount`, `ranix.safe` | do not mount any disk at boot |
 | `ranix.linux_release=R` | what `uname -r` says |
+| `ranix.uname=linux` | `uname -s` and `/proc/sys/kernel/ostype` say `Linux` to init and all it starts. CMake, autoconf and many scripts choose by that name; without it they take the system for an unknown one. `40_ranix` adds it (`GRUB_RANIX_UNAME=ranix` in `/etc/default/grub` leaves it out) |
 | `ranix.kbd=tr` | Turkish Q keyboard on the console |
 | `ranix.splash=0` | no boot splash |
 

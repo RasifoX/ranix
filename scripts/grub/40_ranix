@@ -12,6 +12,10 @@
 # Optional, in /etc/default/grub:
 #   GRUB_CMDLINE_RANIX="..."      more Ranix command line options
 #   GRUB_RANIX_ROOT_RW=false      do not open the root partition for writing
+#   GRUB_RANIX_UNAME=ranix        let uname -s say "Ranix". By default it says
+#                                 "Linux" to the installed distribution, whose
+#                                 build tools and scripts choose by that name;
+#                                 uname -r and -v still name Ranix
 # Ranix keeps every disk read-only unless ranix.disk.rw names it, so by default
 # the entry names the root partition there (GPT partitions only: the kernel
 # knows a partition by its GPT partition GUID).
@@ -55,6 +59,9 @@ if [ "${GRUB_RANIX_ROOT_RW:-true}" = "true" ]; then
 	esac
 fi
 
+uname_arg="ranix.uname=linux"
+[ "${GRUB_RANIX_UNAME}" = "ranix" ] && uname_arg=
+
 for kernel in $(ls -1 "$bootdir"/ranix-* 2>/dev/null | sort -r -V); do
 	[ -f "$kernel" ] || continue
 	base=$(basename "$kernel")
@@ -73,7 +80,7 @@ for kernel in $(ls -1 "$bootdir"/ranix-* 2>/dev/null | sort -r -V); do
 		prepare_grub_to_access_device "${GRUB_DEVICE_BOOT}" | grub_add_tab
 	fi
 	echo "	echo	'Loading Ranix ${version} ...'"
-	args="${root_arg} ro${rw_arg:+ $rw_arg}${GRUB_CMDLINE_RANIX:+ $GRUB_CMDLINE_RANIX}"
+	args="${root_arg} ro${rw_arg:+ $rw_arg}${uname_arg:+ $uname_arg}${GRUB_CMDLINE_RANIX:+ $GRUB_CMDLINE_RANIX}"
 	echo "	multiboot2	${rel_dir}/${base} ${args}"
 	if [ -n "$initrd" ]; then
 		echo "	module2	${rel_dir}/${initrd}"
