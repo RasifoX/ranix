@@ -154,46 +154,41 @@ static vma_t *growsdown_expand(process_t *p, uint64_t vaddr)
 	return g;
 }
 
-/* Nothing mapped at vaddr: the first touch of an anonymous region's page, one
- * dropped since (MADV_DONTNEED), or a stack growing. A zero page, with the
- * region's own protection. -1, for SIGSEGV, outside any such region or in a
- * PROT_NONE one. */
+/* The page of region v at vaddr that nobody has touched yet, or that was dropped
+ * since (MADV_DONTNEED): zeros in anonymous memory, the kernel's own page in the
+ * vDSO, with the region's protection. Charged to cg. -1 in any other region and
+ * in a PROT_NONE one. fault_lock held. */
+static int region_first_page(vm_space_t *vs, void *cg, const vma_t *v, uint64_t vaddr, int may_kill)
+{
+	if (!vma_mappable(v)) return -1;
+	uint32_t mf = VM_USER | VM_READ | ((v->flags & VMA_EXEC) ? VM_EXEC : 0);
+	if (v->flags & VMA_VDSO) {   /* a write faults again, and copies */
+		uint64_t kpg = vdso_page(v->pgoff + (vaddr - v->vaddr));
+		return kpg ? vm_map(vs, vaddr, kpg, mf | VM_NOFREE) : -1;
+	}
+	if (!(v->flags & VMA_ANON)) return -1;
+	if (v->flags & VMA_WRITE) mf |= VM_WRITE;
+	if (cgroup_charge_mem(vs, cg, PAGE_SIZE) != 0) return FAULT_MEMCG;   /* over memory.max */
+	void *pg = vm_alloc_page_oom(vaddr, may_kill);
+	if (!pg) {
+		cgroup_uncharge_mem(vs, PAGE_SIZE);
+		return may_kill ? -1 : FAULT_NOMEM;
+	}
+	memset((void *)PHYS_TO_VIRT(pg), 0, PAGE_SIZE);
+	if (!(v->flags & VMA_SHARED)) anon_page_mark((uint64_t)pg);   /* a private page: it may go to swap */
+	if (vm_map(vs, vaddr, (uint64_t)pg, mf) == 0) return 0;
+	buddy_free((uint64_t)pg, 0);
+	cgroup_uncharge_mem(vs, PAGE_SIZE);
+	return -1;
+}
+
+/* Nothing mapped at vaddr: a region's first page there, or a stack growing.
+ * -1, for SIGSEGV, outside any region that has such pages. */
 static inline int fault_not_present(process_t *p, uint64_t vaddr, int may_kill)
 {
-	int ret = -1;
-	uint32_t mf = 0;
-	int anon = 1;   /* a private page: it may go to swap */
 	vma_t *v = vma_find_locked(p->vm, vaddr);
 	if (!v) v = growsdown_expand(p, vaddr);
-	if (v && (v->flags & VMA_VDSO) && vma_mappable(v)) {   /* a write faults again, and copies */
-		uint64_t kpg = vdso_page(v->pgoff + (vaddr - v->vaddr));
-		return kpg ? vm_map(p->vm, vaddr, kpg, VM_USER | VM_READ | VM_NOFREE | ((v->flags & VMA_EXEC) ? VM_EXEC : 0)) : -1;
-	}
-	if (v && (v->flags & VMA_ANON) && vma_mappable(v)) {
-		mf = VM_USER | VM_READ;
-		if (v->flags & VMA_WRITE) mf |= VM_WRITE;
-		if (v->flags & VMA_EXEC)  mf |= VM_EXEC;
-		anon = !(v->flags & VMA_SHARED);
-	}
-	if (mf) {
-		if (cgroup_charge_mem(p->vm, p->cgroup, PAGE_SIZE) != 0)   /* over memory.max */
-			return FAULT_MEMCG;
-		void *pg = vm_alloc_page_oom(vaddr, may_kill);
-		if (pg) {
-			memset((void *)PHYS_TO_VIRT(pg), 0, PAGE_SIZE);
-			if (anon) anon_page_mark((uint64_t)pg);
-			if (vm_map(p->vm, vaddr, (uint64_t)pg, mf) == 0) {
-				ret = 0;
-			} else {
-				buddy_free((uint64_t)pg, 0);
-				cgroup_uncharge_mem(p->vm, PAGE_SIZE);
-			}
-		} else {
-			cgroup_uncharge_mem(p->vm, PAGE_SIZE);
-			if (!may_kill) ret = FAULT_NOMEM;
-		}
-	}
-	return ret;
+	return v ? region_first_page(p->vm, p->cgroup, v, vaddr, may_kill) : -1;
 }
 
 	/* 1 GB hugepage COW: copy the whole block (hugetlb pages are
@@ -798,7 +793,15 @@ size_t vm_access_remote(vm_space_t *vs, uint64_t va, void *kbuf, size_t n, int w
 			break;
 		}
 		if (!pg) {
+			/* memory its owner has not touched yet: zeros to read, which need no
+			 * page (a core dump reads all of it), and a page to write to */
+			uint64_t *pte = arch_pte_find(vs, pgva);
+			int fresh = !pa && hv && vma_mappable(hv) && !(pte && swp_pte_is(*pte));
+			int zeros = fresh && !write && (vf & VMA_ANON);
+			int in = fresh && !zeros && region_first_page(vs, cur->cgroup, hv, pgva, 1) == 0;
 			spin_unlock_irq(&vs->fault_lock, lf);
+			if (zeros) { memset((uint8_t *)kbuf + done, 0, chunk); done += chunk; continue; }
+			if (in) continue;
 			if (!pa && swap_fault_at(vs, pgva, 1) == 1) continue;   /* was out on swap: read in, again */
 			if (!pa && file_fault_at(vs, pgva)) continue;          /* a file page not touched yet */
 			break;
