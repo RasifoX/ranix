@@ -1444,6 +1444,7 @@ void schedule(void)
 	if (next != prev) { rseq_switch_out(prev); kstat_inc(KSTAT_CTXT); }   /* /proc/stat ctxt: switches made */
 	next->state = PROC_RUNNING;
 	next->on_cpu = 1;
+	next->last_cpu = (int)cpu->cpu_id;
 	next->ticks_remaining = sched_slice(next);
 
 	arch_save_tls(prev);

@@ -462,6 +462,34 @@ static char proc_stop_char(const process_t *p)
 	return p->ptrace_stop ? 't' : p->job_stopped ? 'T' : 0;
 }
 
+/* The CPUs a task may use, as Linux prints a mask: hex in groups of 32 CPUs, the
+ * highest first, as wide as the CPUs there are; and as a list of ranges. */
+static void pb_cpumask(pb_t *b, const task_cpus_t *m)
+{
+	static const char hx[] = "0123456789abcdef";
+	for (int i = (smp_ncpus + 3) / 4 - 1; i >= 0; i--) {
+		int v = 0;
+		for (int cpu = i * 4; cpu < i * 4 + 4 && cpu < smp_ncpus; cpu++)
+			v |= task_cpus_allows(m, cpu) << (cpu % 4);
+		pb_char(b, hx[v]);
+		if (i && i % 8 == 0) pb_char(b, ',');
+	}
+}
+
+static void pb_cpulist(pb_t *b, const task_cpus_t *m)
+{
+	const char *sep = "";
+	for (int cpu = 0; cpu < smp_ncpus; cpu++) {
+		if (!task_cpus_allows(m, cpu)) continue;
+		int last = cpu;
+		while (last + 1 < smp_ncpus && task_cpus_allows(m, last + 1)) last++;
+		pb_str(b, sep); pb_u64(b, (uint64_t)cpu);
+		if (last > cpu) { pb_char(b, '-'); pb_u64(b, (uint64_t)last); }
+		sep = ",";
+		cpu = last;
+	}
+}
+
 static int fill_proc_status(char *buf, size_t sz, int pid)
 {
 	process_t *p = find_proc(pid);
@@ -543,11 +571,21 @@ static int fill_proc_status(char *buf, size_t sz, int pid)
 	/* Linux's next line: what prctl(PR_SET_NO_NEW_PRIVS) set (LTP prctl06) */
 	pb_str(&b, "NoNewPrivs:\t"); pb_u64(&b, p->no_new_privs ? 1 : 0); pb_char(&b, '\n');
 	pb_str(&b, "Seccomp:\t"); pb_u64(&b, (uint64_t)p->seccomp_mode); pb_char(&b, '\n');
+	task_cpus_t cpus;
+	task_affinity_read(p, &cpus);
+	pb_str(&b, "Cpus_allowed:\t");      pb_cpumask(&b, &cpus); pb_char(&b, '\n');
+	pb_str(&b, "Cpus_allowed_list:\t"); pb_cpulist(&b, &cpus); pb_char(&b, '\n');
+	/* this task's own, in the process's directory too (Linux) */
+	pb_str(&b, "voluntary_ctxt_switches:\t");    pb_u64(&b, p->nvcsw);  pb_char(&b, '\n');
+	pb_str(&b, "nonvoluntary_ctxt_switches:\t"); pb_u64(&b, p->nivcsw); pb_char(&b, '\n');
 	proc_put(p);
 	return (int)(sz - b.rem);
 }
 
-static int fill_proc_stat(char *buf, size_t sz, int pid)
+/* thread: the file is task/TID/stat, which counts that thread alone. The process's
+ * directory counts the whole group, its ended threads included, whichever thread
+ * the directory is named by. */
+static int fill_proc_stat(char *buf, size_t sz, int pid, int thread)
 {
 	process_t *p = find_proc(pid);
 	pb_t b = {buf, sz};
@@ -558,7 +596,7 @@ static int fill_proc_stat(char *buf, size_t sz, int pid)
 	        : (p->state == PROC_SLEEPING) ? 'S'
 	        : (p->state == PROC_ZOMBIE)   ? 'Z'
 	        : (p->state == PROC_DEAD)     ? 'X' : 'R';
-	int prio = (p->rt_priority > 0) ? -(1 + p->rt_priority) : 20;
+	int prio = (p->rt_priority > 0) ? -(1 + p->rt_priority) : 20 + p->nice;
 	pb_u64(&b, p->pid); pb_str(&b, " ("); pb_str(&b, p->name); pb_str(&b, ") ");
 	pb_char(&b, st); pb_char(&b, ' ');                          /* 3: state */
 	pb_u64(&b, p->ppid);           pb_char(&b, ' ');            /* 4: ppid */
@@ -571,17 +609,14 @@ static int fill_proc_stat(char *buf, size_t sz, int pid)
 	 * powered off. */
 	pb_u64(&b, p->kthread ? 0x00200000u : 0); pb_char(&b, ' ');
 	uint64_t c[7];
-	proc_rusage_counts(p, 0, c, NULL);
-	/* 10-13: minflt cminflt majflt cmajflt, the thread group's (as Linux) */
+	proc_rusage_counts(p, thread, c, NULL);
+	/* 10-13: minflt cminflt majflt cmajflt */
 	pb_u64(&b, c[0]);        pb_char(&b, ' ');
 	pb_u64(&b, p->cmin_flt); pb_char(&b, ' ');
 	pb_u64(&b, c[1]);        pb_char(&b, ' ');
 	pb_u64(&b, p->cmaj_flt); pb_char(&b, ' ');
-	/* 14-15: the process's time for its leader (ended threads included, as ps
-	 * and top read it), a thread's own for a thread */
-	int leader = p->pid == p->tgid;
-	pb_u64(&b, TICKS_USER(leader ? c[5] : p->utime_ticks)); pb_char(&b, ' ');   /* 14: utime  */
-	pb_u64(&b, TICKS_USER(leader ? c[6] : p->stime_ticks)); pb_char(&b, ' ');   /* 15: stime  */
+	pb_u64(&b, TICKS_USER(c[5])); pb_char(&b, ' ');                         /* 14: utime  */
+	pb_u64(&b, TICKS_USER(c[6])); pb_char(&b, ' ');                         /* 15: stime  */
 	pb_u64(&b, TICKS_USER(p->cutime_ticks)); pb_char(&b, ' ');              /* 16: cutime */
 	pb_u64(&b, TICKS_USER(p->cstime_ticks)); pb_char(&b, ' ');              /* 17: cstime */
 	if (prio < 0) { pb_char(&b, '-'); pb_u64(&b, (uint64_t)(-prio)); }       else pb_u64(&b, (uint64_t)prio);
@@ -599,7 +634,11 @@ static int fill_proc_stat(char *buf, size_t sz, int pid)
 	}
 	pb_u64(&b, vs.vm); pb_char(&b, ' ');    /* 23: vsize (bytes) */
 	pb_u64(&b, vs.rss / PAGE_SIZE); pb_char(&b, ' '); /* 24: rss (pages) */
-	pb_str(&b, "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 ");   /* 25-46 */
+	pb_str(&b, "0 0 0 0 0 0 0 0 0 0 0 0 0 0 ");               /* 25-38 */
+	pb_u64(&b, (uint64_t)p->last_cpu); pb_char(&b, ' ');       /* 39: processor */
+	pb_u64(&b, (uint64_t)p->rt_priority); pb_char(&b, ' ');    /* 40: rt_priority */
+	pb_u64(&b, (uint64_t)p->sched_policy); pb_char(&b, ' ');   /* 41: policy */
+	pb_str(&b, "0 0 0 0 0 ");                                  /* 42-46 */
 	/* 47: start_brk, the lowest break brk(2) accepts (a C library may have
 	 * moved the break before main: brk(0) is not it). Linux shows it to a
 	 * reader that may trace the task, 0 to others. */
@@ -1204,6 +1243,7 @@ static int kint_sysctl_get(int i);
 static int kint_sysctl_set(int i, int v);
 #define PROC_F_P_IO              178   /* /proc/PID/io: the whole process's */
 #define PROC_F_T_IO              179   /* /proc/PID/task/TID/io: the thread's */
+#define PROC_F_T_STAT            222   /* /proc/PID/task/TID/stat: the thread's */
 #define PROC_F_SYS_TAINTED        95
 #define PROC_F_SYS_RANIX_SPLASH   100
 #define PROC_F_PRESSURE           101  /* 101..103: /proc/pressure/{cpu,memory,io} */
@@ -1366,7 +1406,7 @@ static const struct {
 	int         type;
 } pid_files[] = {
 	{ "status",  PROC_F_P_STATUS  },
-	{ "stat",    PROC_F_P_STAT    },
+	{ "stat",    PROC_F_P_STAT    },       /* a thread's dir: PROC_F_T_STAT */
 	{ "cmdline", PROC_F_P_CMDLINE },
 	{ "maps",    PROC_F_P_MAPS    },
 	{ "smaps",   PROC_F_P_SMAPS   },
@@ -1653,7 +1693,8 @@ static int procfs_fill(procfs_inode_priv_t *pr, char *tmp, size_t sz)
 	case PROC_F_PARTITIONS: n = fill_partitions(tmp, sz); break;
 	case PROC_F_DISKSTATS: n = fill_diskstats(tmp, sz); break;
 	case PROC_F_P_STATUS: n = fill_proc_status(tmp, sz, pr->pid); break;
-	case PROC_F_P_STAT:   n = fill_proc_stat(tmp,   sz, pr->pid); break;
+	case PROC_F_P_STAT:
+	case PROC_F_T_STAT:   n = fill_proc_stat(tmp, sz, pr->pid, pr->type == PROC_F_T_STAT); break;
 	case PROC_F_P_STATM:  n = fill_proc_statm(tmp,  sz, pr->pid); break;
 	case PROC_F_P_OOMADJ:
 	case PROC_F_P_OOMSCORE: n = fill_proc_oom(tmp, pr->type, pr->pid); break;
@@ -3929,6 +3970,12 @@ static vfs_inode_t *procfs_piddir_lookup(vfs_inode_t *dir, const char *name)
 	return in;
 }
 
+/* A file that says one thing of a process and another of one thread, in task/TID */
+static int thread_file(int type)
+{
+	return type == PROC_F_P_IO ? PROC_F_T_IO : type == PROC_F_P_STAT ? PROC_F_T_STAT : type;
+}
+
 static vfs_inode_t *procfs_piddir_entry(int pid, const char *name, int thread)
 {
 	/* as Linux, a thread's dir has no task/: task/TID/task/TID/... recursed
@@ -3969,7 +4016,7 @@ static vfs_inode_t *procfs_piddir_entry(int pid, const char *name, int thread)
 	}
 	for (int i = 0; i < PID_FILES_N; i++) {
 		if (strcmp(pid_files[i].name, name) == 0)
-			return procfs_inode_file(pid, thread && pid_files[i].type == PROC_F_P_IO ? PROC_F_T_IO : pid_files[i].type);
+			return procfs_inode_file(pid, thread ? thread_file(pid_files[i].type) : pid_files[i].type);
 	}
 	return NULL;
 }

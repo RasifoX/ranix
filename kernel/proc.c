@@ -611,20 +611,29 @@ static pid_t fork_publish(process_t *child, process_t *parent, struct asess *ent
 	return ret;
 }
 
+/* one task's own part of what proc_rusage_counts gives; under sched_lock */
+static void rusage_add(uint64_t c[7], task_io_t *io, const process_t *t)
+{
+	c[0] += t->min_flt; c[1] += t->maj_flt; c[2] += t->nvcsw; c[3] += t->nivcsw;
+	if (t->maxrss_kb > c[4]) c[4] = t->maxrss_kb;
+	c[5] += t->utime_ticks; c[6] += t->stime_ticks;
+	task_io_add(io, &t->io);
+}
+
 void proc_rusage_counts(process_t *p, int thread_only, uint64_t out[7], task_io_t *io)
 {
 	uint64_t c[7] = { 0 };
 	task_io_t tio = { 0 };
 	uint64_t f = spin_lock_irq(&sched_lock);
 	process_t *hs = proctab[0];
-	for (process_t *t = hs->next; t && t != hs; t = t->next) {
-		if (thread_only ? t != p : t->tgid != p->tgid) continue;
-		c[0] += t->min_flt; c[1] += t->maj_flt; c[2] += t->nvcsw; c[3] += t->nivcsw;
-		if (t->maxrss_kb > c[4]) c[4] = t->maxrss_kb;
-		c[5] += t->utime_ticks; c[6] += t->stime_ticks;
-		if (!thread_only && t->pid == t->tgid) { c[5] += t->dead_utime_ticks; c[6] += t->dead_stime_ticks; }
-		task_io_add(&tio, &t->io);
-		if (!thread_only) task_io_add(&tio, &t->dead_io);
+	if (thread_only) rusage_add(c, &tio, p);
+	else for (process_t *t = hs->next; t && t != hs; t = t->next) {
+		if (t->tgid != p->tgid) continue;
+		rusage_add(c, &tio, t);
+		if (t->pid != t->tgid) continue;
+		c[0] += t->dead_min_flt; c[1] += t->dead_maj_flt; c[2] += t->dead_nvcsw; c[3] += t->dead_nivcsw;
+		c[5] += t->dead_utime_ticks; c[6] += t->dead_stime_ticks;
+		task_io_add(&tio, &t->dead_io);
 	}
 	spin_unlock_irq(&sched_lock, f);
 	if (out) memcpy(out, c, sizeof c);
@@ -2197,15 +2206,20 @@ void proc_reap(process_t *child)
 			par->cutime_ticks += child->utime_ticks + child->dead_utime_ticks + child->cutime_ticks;
 			par->cstime_ticks += child->stime_ticks + child->dead_stime_ticks + child->cstime_ticks;
 		}
-		/* getrusage: a thread's counters are its group's own, a child's (and
-		 * its reaped children's) go to RUSAGE_CHILDREN */
+		/* getrusage: a thread's counters are its group's (dead_*), a child's (its
+		 * ended threads' and its reaped children's too) go to RUSAGE_CHILDREN */
 		int thread = child->pid != child->tgid;
-		uint64_t *mf = thread ? &par->min_flt : &par->cmin_flt, *jf = thread ? &par->maj_flt : &par->cmaj_flt;
-		uint64_t *vc = thread ? &par->nvcsw : &par->cnvcsw, *ic = thread ? &par->nivcsw : &par->cnivcsw;
-		*mf += child->min_flt + (thread ? 0 : child->cmin_flt);
-		*jf += child->maj_flt + (thread ? 0 : child->cmaj_flt);
-		*vc += child->nvcsw + (thread ? 0 : child->cnvcsw);
-		*ic += child->nivcsw + (thread ? 0 : child->cnivcsw);
+		if (thread) {
+			par->dead_min_flt += child->min_flt;
+			par->dead_maj_flt += child->maj_flt;
+			par->dead_nvcsw   += child->nvcsw;
+			par->dead_nivcsw  += child->nivcsw;
+		} else {
+			par->cmin_flt += child->min_flt + child->dead_min_flt + child->cmin_flt;
+			par->cmaj_flt += child->maj_flt + child->dead_maj_flt + child->cmaj_flt;
+			par->cnvcsw   += child->nvcsw + child->dead_nvcsw + child->cnvcsw;
+			par->cnivcsw  += child->nivcsw + child->dead_nivcsw + child->cnivcsw;
+		}
 		task_io_add(thread ? &par->dead_io : &par->cio, &child->io);
 		if (!thread) {
 			task_io_add(&par->cio, &child->dead_io);

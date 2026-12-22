@@ -188,10 +188,12 @@ typedef struct process {
 	uint64_t        stime_ticks;    /* ticks spent in kernel (syscalls) */
 	uint64_t        cutime_ticks;   /* reaped children's user time (times(2)) */
 	uint64_t        cstime_ticks;   /* reaped children's system time */
-	/* getrusage counters: this thread's, and (c*) the reaped children's. A
-	 * thread that ends adds its own to its group leader's. */
+	/* getrusage counters: this thread's, (c*) the reaped children's, and (dead_*,
+	 * the group leader's) those of the group's ended threads, kept apart from the
+	 * leader's own: RUSAGE_THREAD and /proc/PID/task/PID do not show them. */
 	uint64_t        min_flt, maj_flt, nvcsw, nivcsw;
 	uint64_t        cmin_flt, cmaj_flt, cnvcsw, cnivcsw;
+	uint64_t        dead_min_flt, dead_maj_flt, dead_nvcsw, dead_nivcsw;
 	uint64_t        maxrss_kb, cmaxrss_kb;   /* peak resident set, kept across exec */
 	/* /proc/PID/io: this thread's, the ended threads' (kept by the leader), and
 	 * the reaped children's */
@@ -355,6 +357,7 @@ typedef struct process {
 	int             oom_victim;                 /* killed for memory, not gone yet */
 	int             on_cpu;            /* 1 when currently executing on a CPU, protects against wake-up race condition */
 	int             in_rq;             /* 1 when queued in a CPU runqueue (guards double-enqueue) */
+	int             last_cpu;          /* where it runs or ran last */
 	unsigned        psi;               /* PSI_MEM/PSI_IO while stalled (kernel/psi.c) */
 
 	/* ── signal alternate stack ───────────────── */

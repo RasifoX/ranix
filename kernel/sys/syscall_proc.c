@@ -3258,12 +3258,12 @@ static void fill_wait_rusage(void *urusage, process_t *child)
 	r[2] = (int64_t)(st / hz); r[3] = (int64_t)((st % hz) * (1000000 / hz));
 	/* the counters, the child's and its reaped descendants' (getrusage order) */
 	r[4]  = (int64_t)(child->maxrss_kb > child->cmaxrss_kb ? child->maxrss_kb : child->cmaxrss_kb);
-	r[8]  = (int64_t)(child->min_flt + child->cmin_flt);
-	r[9]  = (int64_t)(child->maj_flt + child->cmaj_flt);
+	r[8]  = (int64_t)(child->min_flt + child->dead_min_flt + child->cmin_flt);
+	r[9]  = (int64_t)(child->maj_flt + child->dead_maj_flt + child->cmaj_flt);
 	r[11] = (int64_t)((child->io.read_bytes + child->dead_io.read_bytes + child->cio.read_bytes) / 512);
 	r[12] = (int64_t)((child->io.write_bytes + child->dead_io.write_bytes + child->cio.write_bytes) / 512);
-	r[16] = (int64_t)(child->nvcsw + child->cnvcsw);
-	r[17] = (int64_t)(child->nivcsw + child->cnivcsw);
+	r[16] = (int64_t)(child->nvcsw + child->dead_nvcsw + child->cnvcsw);
+	r[17] = (int64_t)(child->nivcsw + child->dead_nivcsw + child->cnivcsw);
 	copy_to_user(urusage, r, sizeof(r));
 }
 
