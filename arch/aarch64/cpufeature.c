@@ -92,7 +92,7 @@ void cpu_features_init(int cpu)
 
 	uint64_t f = spin_lock_irq(&lock);
 	if (cpu >= 0 && cpu < MAX_CPUS) midr[cpu] = m;
-	hwcap[0] = hwcap[1] = 0;
+	uint64_t words[2] = { 0, 0 };
 	for (unsigned i = 0; i < NCAPS; i++) {
 		const struct cap *c = &caps[i];
 		if (c->reg != NO_FIELD) {
@@ -102,13 +102,16 @@ void cpu_features_init(int cpu)
 			id_safe[c->reg] = (id_safe[c->reg] & ~(15UL << c->shift)) | (uint64_t)(v & 15) << c->shift;
 			if (v < c->min) continue;
 		}
-		hwcap[c->word] |= 1UL << c->bit;
+		words[c->word] |= 1UL << c->bit;
 	}
+	/* each word at once: an exec on another CPU reads them without the lock */
+	__atomic_store_n(&hwcap[0], words[0], __ATOMIC_RELAXED);
+	__atomic_store_n(&hwcap[1], words[1], __ATOMIC_RELAXED);
 	seen = 1;
 	spin_unlock_irq(&lock, f);
 }
 
-uint64_t arch_elf_hwcap(int word) { return hwcap[word]; }
+uint64_t arch_elf_hwcap(int word) { return __atomic_load_n(&hwcap[word], __ATOMIC_RELAXED); }
 
 int cpu_has_hwcap(int word, int bit) { return (hwcap[word] >> bit) & 1; }
 
