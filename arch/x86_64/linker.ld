@@ -19,6 +19,11 @@ SECTIONS
         KEEP(*(.multiboot2))
     }
 
+    /* the PVH entry (boot.S), found through a PT_NOTE program header */
+    .note.pvh : {
+        KEEP(*(.note.pvh))
+    }
+
     .text.boot : {
         *(.text.boot)
     }

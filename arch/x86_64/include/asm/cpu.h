@@ -43,9 +43,7 @@ void arch_tlb_shootdown(uint32_t tag, uint64_t start, uint64_t end);   /* smp.c 
 void idt_load(void);                             /* idt.c */
 
 /* multiboot2.c */
-int  mb2_get_fb(fb_info_t *out);
-void mb2_foreach_mem_region(void (*cb)(uint64_t, uint64_t, void *), void *ud);
-void mb2_get_reserved(uint64_t *base, uint32_t *size);
+
 
 /* acpi.c */
 int  acpi_detect_cpus(void);

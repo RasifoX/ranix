@@ -63,7 +63,9 @@ Other targets:
     make clean
 
 The kernel is a multiboot2 ELF. On x86_64 it is loaded by GRUB's `multiboot2`
-command, not by `linux`: it has no Linux bzImage header and no EFI stub.
+command, not by `linux`: it has no Linux bzImage header and no EFI stub. A
+virtual machine monitor can also start it without a boot loader, through its
+PVH entry (Xen's direct boot ABI, `arch/x86_64/pvh.c`): `qemu -kernel` does.
 
 ## Install
 
@@ -122,7 +124,7 @@ and, where there is more than one, `BOARD`:
 
 | ARCH | BOARD | Output | State |
 |---|---|---|---|
-| `x86_64` | (one) | `build/ranix.elf` (multiboot2) | main target |
+| `x86_64` | (one) | `build/ranix.elf` (multiboot2, PVH) | main target |
 | `aarch64` | `raspi4` (default) | `build/ranix.elf`; `make image` -> `kernel8.img` | in the tree, not working yet (README) |
 | `aarch64` | `virt` | `build/ranix.elf` and `build/ranix.bin` | as above |
 | `mips32` | `malta` (default) | `build/ranix.elf` | in the tree |
@@ -145,7 +147,15 @@ x86_64, with the test userland:
 
 Quit QEMU with `Ctrl-A` then `X`.
 
-Your own kernel and initramfs, through GRUB (as `make iso` does):
+Your own kernel and initramfs, without a boot loader:
+
+    qemu-system-x86_64 -enable-kvm -cpu host -m 2G -serial stdio \
+        -kernel build/ranix.elf -initrd my-initramfs.cpio -append "quiet"
+
+This starts faster and needs less memory than GRUB, but there is no
+framebuffer: the console is the serial port.
+
+The same through GRUB (as `make iso` does):
 
     mkdir -p iso/boot/grub
     cp build/ranix.elf iso/boot/ranix.elf

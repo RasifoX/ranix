@@ -98,6 +98,27 @@ static void test_mb2(void)
 	T(fw_fb_size(4096, 1024, 0, 32) == 0, "no rows");
 }
 
+static void p64(uint8_t *b, uint64_t v) { p32(b, (uint32_t)v); p32(b + 4, (uint32_t)(v >> 32)); }
+
+static void test_pvh(void)
+{
+	uint8_t b[56] = { 0 };
+	fw_pvh_t p;
+	T(!fw_pvh_info(b, &p), "PVH start info without its magic");
+	p32(b, 0x336ec578); p32(b + 4, 1);
+	p32(b + 12, 2); p64(b + 16, 0x1000);
+	p64(b + 24, 0x2000); p64(b + 32, 0x100000000ULL + 0xf5a0);
+	p64(b + 40, 0x3000); p32(b + 48, 7);
+	T(fw_pvh_info(b, &p), "PVH start info");
+	T(p.nmod == 2 && p.mod == 0x1000 && p.cmdline == 0x2000 && p.rsdp == 0x10000f5a0ULL && p.map == 0x3000 && p.nmap == 7, "its fields");
+	p32(b + 4, 0);
+	T(fw_pvh_info(b, &p) && !p.map && !p.nmap && p.nmod == 2, "version 0 has no memory map");
+	p32(b + 4, 2); p32(b + 48, 0xFFFFFFFFu);
+	T(fw_pvh_info(b, &p) && !p.nmap, "a memory map of 2^32-1 entries is not walked");
+	p32(b + 48, 7); p64(b + 40, 0); p64(b + 16, 0);
+	T(fw_pvh_info(b, &p) && !p.nmap && !p.nmod, "lists without an address are empty");
+}
+
 static uint8_t sum(const uint8_t *p, int n) { uint8_t s = 0; while (n--) s = (uint8_t)(s + *p++); return s; }
 
 static void test_acpi(void)
@@ -162,6 +183,7 @@ static void test_virtio(void)
 int main(void)
 {
 	test_mb2();
+	test_pvh();
 	test_acpi();
 	test_virtio();
 	printf(fails ? "host_fwcheck: %d of %d FAIL\n" : "host_fwcheck: OK, %d checks\n", fails ? fails : checks, checks);

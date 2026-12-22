@@ -13,6 +13,7 @@
 
 static uint32_t g16(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8; }
 static uint32_t g32(const uint8_t *p) { return g16(p) | g16(p + 2) << 16; }
+static uint64_t g64(const uint8_t *p) { return g32(p) | (uint64_t)g32(p + 4) << 32; }
 
 /* ── multiboot2 ── */
 
@@ -66,6 +67,25 @@ int fw_mb2_string_ok(const uint8_t *s, uint32_t len)
 	for (uint32_t i = 0; i < len; i++)
 		if (!s[i]) return 1;
 	return 0;
+}
+
+/* ── PVH ── */
+
+int fw_pvh_info(const uint8_t *b, fw_pvh_t *p)
+{
+	memset(p, 0, sizeof *p);
+	if (g32(b) != 0x336ec578) return 0;       /* "xEn3", the E's top bit set */
+	p->nmod    = g32(b + 12);
+	p->mod     = g64(b + 16);
+	p->cmdline = g64(b + 24);
+	p->rsdp    = g64(b + 32);
+	if (g32(b + 4) >= 1) {
+		p->map  = g64(b + 40);
+		p->nmap = g32(b + 48);
+	}
+	if (!p->map || p->nmap > FW_PVH_MAP_MAX) p->nmap = 0;
+	if (!p->mod || p->nmod > FW_PVH_MAP_MAX) p->nmod = 0;
+	return 1;
 }
 
 uint32_t fw_fb_size(uint32_t pitch, uint32_t width, uint32_t height, uint32_t bpp)

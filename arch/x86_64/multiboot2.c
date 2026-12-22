@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 #include <asm/bios.h>
+#include <asm/bootinfo.h>
 #include <uapi/types.h>
 #include <kernel/kprintf.h>
 #include <kernel/fb.h>
@@ -61,14 +62,27 @@ typedef struct {
 static fb_info_t mb2_fb;
 static int mb2_fb_valid = 0;
 
-static uint64_t _mmap_base = 0;
-static uint32_t _mmap_entry_sz = 0;
-static uint32_t _mmap_count = 0;
 /* the RAM ranges, kept: the boot loader's map is not mapped once the kernel
  * runs, and /dev/mem asks after boot which pages are RAM */
-#define MB2_RAM_MAX 128
-static uint64_t _ram[MB2_RAM_MAX][2];
+#define BOOT_RAM_MAX 128
+static uint64_t _ram[BOOT_RAM_MAX][2];
 static uint32_t _ram_n;
+
+void boot_ram_add(uint64_t addr, uint64_t len, uint64_t *top)
+{
+    if (!len || addr + len < addr) return;        /* empty, or wraps */
+    if (addr + len > *top) *top = addr + len;
+    if (_ram_n == BOOT_RAM_MAX) return;
+    _ram[_ram_n][0] = addr;
+    _ram[_ram_n][1] = len;
+    _ram_n++;
+}
+
+void boot_ram_foreach(void (*cb)(uint64_t, uint64_t, void *), void *ud)
+{
+    for (uint32_t i = 0; i < _ram_n; i++)
+        cb(_ram[i][0], _ram[i][1], ud);
+}
 
 static int _mb2_efi;   /* the loader said EFI */
 static int _mb2_efi_bits;   /* 32 or 64: which EFI system table tag came */
@@ -84,13 +98,15 @@ int mb2_get_fb(fb_info_t *out)
 }
 
 
-static uint64_t _mb2_base = 0;
-static uint32_t _mb2_size = 0;
+static uint64_t _kept_base = 0;
+static uint32_t _kept_size = 0;
 
-void mb2_get_reserved(uint64_t *base, uint32_t *size) { *base = _mb2_base; *size = _mb2_size; }
+void boot_reserved_get(uint64_t *base, uint32_t *size) { *base = _kept_base; *size = _kept_size; }
+void boot_reserved_set(uint64_t base, uint32_t size)   { _kept_base = base; _kept_size = size; }
 
 static uint64_t _rsdp_phys = 0;
 static uint32_t _rsdp_len;
+void boot_rsdp_set(uint64_t phys, uint32_t len) { _rsdp_phys = phys; _rsdp_len = len; }
 uint64_t mb2_get_rsdp(void) { return _rsdp_phys; }
 uint32_t mb2_get_rsdp_len(void) { return _rsdp_len; }
 
@@ -104,20 +120,10 @@ int x86_bios_numlock(void)
 static void mb2_mmap(const fw_mb2_tag_t *t, uint64_t *max_ram)
 {
     uint32_t esz = 0, count = fw_mb2_mmap(t, &esz);
-    if (!count) return;
-    _mmap_base     = (uint64_t)(t->body + 8);
-    _mmap_entry_sz = esz;
-    _mmap_count    = count;
     for (uint32_t i = 0; i < count; i++) {
         mb2_mmap_entry_t e;
         memcpy(&e, t->body + 8 + (uint64_t)i * esz, sizeof e);
-        if (e.type != 1 || e.len == 0 || e.addr + e.len < e.addr) continue;   /* not RAM, or wraps */
-        if (e.addr + e.len > *max_ram) *max_ram = e.addr + e.len;
-        if (_ram_n < MB2_RAM_MAX) {
-            _ram[_ram_n][0] = e.addr;
-            _ram[_ram_n][1] = e.len;
-            _ram_n++;
-        }
+        if (e.type == 1) boot_ram_add(e.addr, e.len, max_ram);
     }
 }
 
@@ -156,8 +162,7 @@ void multiboot2_parse(uint64_t ptr, uint64_t *mem_size_out)
     const uint8_t *info = (const uint8_t *)ptr;
     uint32_t total_size = ((const mb2_info_t *)info)->total_size;
     if (total_size > FW_MB2_INFO_MAX) total_size = FW_MB2_INFO_MAX;
-    _mb2_base = ptr;
-    _mb2_size = total_size;
+    boot_reserved_set(ptr, total_size);
 
     uint64_t max_ram = 0;
     uint32_t off = 8;
@@ -188,10 +193,8 @@ void multiboot2_parse(uint64_t ptr, uint64_t *mem_size_out)
              * re-reads through the direct map. New (v2) wins if both present;
              * one that does not check out is not taken. */
             if (!fw_acpi_rsdp_ok(t.body, t.len)) continue;
-            if (_rsdp_phys == 0 || t.type == MB2_TAG_TYPE_ACPI_NEW) {
-                _rsdp_phys = (uint64_t)t.body;
-                _rsdp_len  = t.len;
-            }
+            if (_rsdp_phys == 0 || t.type == MB2_TAG_TYPE_ACPI_NEW)
+                boot_rsdp_set((uint64_t)t.body, t.len);
         } else if (t.type == MB2_TAG_TYPE_FRAMEBUFFER) {
             mb2_framebuffer(&t);
         }
@@ -199,10 +202,4 @@ void multiboot2_parse(uint64_t ptr, uint64_t *mem_size_out)
 
     if (max_ram > 0)
         *mem_size_out = max_ram;
-}
-
-void mb2_foreach_mem_region(void (*cb)(uint64_t, uint64_t, void *), void *ud)
-{
-    for (uint32_t i = 0; i < _ram_n; i++)
-        cb(_ram[i][0], _ram[i][1], ud);
 }

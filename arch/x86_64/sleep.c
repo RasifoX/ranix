@@ -25,6 +25,7 @@
  * FACS waking vector at the wake page, SLP_TYP then SLP_EN.
  */
 #include <uapi/types.h>
+#include <asm/bootinfo.h>
 #include <asm/cpu.h>
 #include <asm/gdt.h>
 #include <asm/kvm.h>
@@ -80,7 +81,7 @@ static void probe(void)
 	if (acpi_sleep_info(&SI)) { deep_why = "no ACPI PM1 blocks"; return; }
 	si_ok = 1;
 	int usable = 0;
-	mb2_foreach_mem_region(page_ok, &usable);
+	boot_ram_foreach(page_ok, &usable);
 	int r = SI.dsdt ? acpi_sleep_type(SI.dsdt, SI.dsdt_len, 3, &s3_a, &s3_b) : SLEEP_TYPE_NONE;
 	char v[8];   /* "force": 4 bytes cut it to "for" and q35's S3 test never slept deep */
 	if (r == SLEEP_TYPE_NONE)              deep_why = "no \\_S3_ in the DSDT";

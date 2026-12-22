@@ -10,6 +10,7 @@
 #include <drivers/serial/uart16550/uart16550.h>
 #include <drivers/irqchip/pic8259/pic8259.h>
 #include <drivers/irqchip/pit/pit.h>
+#include <asm/bootinfo.h>
 #include <asm/gdt.h>
 #include <asm/idt.h>
 #include <kernel/board.h>
@@ -33,12 +34,11 @@ static board_config_t config = {
 	.fb_height = 0,
 };
 
-void multiboot2_parse(uint64_t ptr, uint64_t *mem_size_out);
-
 void board_early_init(void)
 {
 	uart16550_init();
-	multiboot2_parse(_dtb_ptr, &config.mem_size);
+	if (_pvh_info) pvh_parse(_pvh_info, &config.mem_size);
+	else multiboot2_parse(_dtb_ptr, &config.mem_size);
 }
 
 
@@ -120,7 +120,7 @@ board_config_t *board_get_config(void) { return &config; }
 
 void board_foreach_mem_region(void (*cb)(uint64_t, uint64_t, void *), void *ud)
 {
-    mb2_foreach_mem_region(cb, ud);
+    boot_ram_foreach(cb, ud);
 }
 
 /* Conventional memory, below the kernel: 572 KB, a lot on a machine with 8 MB.
@@ -150,7 +150,7 @@ int arch_devmem_allowed(uint64_t pa)
 
 void board_get_reserved(uint64_t *base, uint32_t *size)
 {
-    mb2_get_reserved(base, size);
+    boot_reserved_get(base, size);
 }
 
 static uint8_t inb_port(uint16_t port)

@@ -20,8 +20,19 @@ mb2_start:
 	.word 0; .word 0; .long 8
 mb2_end:
 
+/* The entry without a boot loader (pvh.c), named in an ELF note: 32-bit protected
+ * mode, flat segments, paging off, ebx = physical address of the start info. */
+.section ".note.pvh", "a", @note
+.balign 4
+	.long 4, 8, 18            /* name and value size, XEN_ELFNOTE_PHYS32_ENTRY */
+	.asciz "Xen"
+	.quad _start_pvh
+
 .section ".text.boot"
 .code32
+_start_pvh:
+	mov  %ebx, _pvh_info
+	xor  %ebx, %ebx           /* no multiboot2 information; on into _start */
 .global _start
 _start:
 	cli
@@ -262,6 +273,8 @@ la57_enabled: .skip 8
 .balign 8
 .global _dtb_ptr
 _dtb_ptr: .quad 0
+.global _pvh_info
+_pvh_info: .quad 0
 
 .global gdt32
 gdt32:

@@ -45,6 +45,20 @@ int      fw_mb2_string_ok(const uint8_t *s, uint32_t len);
  * (a pitch shorter than a row, a size past 4 GiB) */
 uint32_t fw_fb_size(uint32_t pitch, uint32_t width, uint32_t height, uint32_t bpp);
 
+/* ── PVH start info (arch/x86_64/pvh.c) ── */
+#define FW_PVH_MAP_MAX 1024          /* far above any monitor's memory map */
+
+typedef struct {
+	uint64_t cmdline, rsdp;      /* physical addresses, 0: not given */
+	uint64_t map, mod;           /* nmap entries of 24 bytes, nmod of 32 */
+	uint32_t nmap, nmod;
+} fw_pvh_t;
+
+/* The start info at b (40 bytes of it readable, 56 from version 1 on): 1 and *p,
+ * or 0 when its magic is not there. Version 0 has no memory map; a list without
+ * an address or longer than any real one counts as empty. */
+int      fw_pvh_info(const uint8_t *b, fw_pvh_t *p);
+
 /* ── ACPI ── */
 #define FW_ACPI_HDR 36               /* every system description table's header */
 
