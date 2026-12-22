@@ -1507,8 +1507,8 @@ static long sys_waitid(int idtype, int id, void *infop, int options, void *rusag
 	return 0;
 }
 
-/* 1 when the pipe end fd would block for `want` (poll bits) now */
-static int splice_pipe_would_block(int fd, int want)
+/* 1 when fd would block for `want` (poll bits) now; one that cannot be polled never does */
+static int splice_would_block(int fd, int want)
 {
 	vfs_file_t *f = fget(task_current()->fds, fd);
 	if (!f) return 0;
@@ -1517,10 +1517,11 @@ static int splice_pipe_would_block(int fd, int want)
 	return !(r & want);
 }
 
+#define SPLICE_F_NONBLOCK 2
+
 static long sys_splice(int fd_in, off_t *off_in, int fd_out, off_t *off_out,
                        size_t len, unsigned int flags)
 {
-	(void)flags;
 	KBUF(buf, 4096);
 	if (!buf) return -ENOMEM;
 	size_t done = 0;
@@ -1562,14 +1563,19 @@ static long sys_splice(int fd_in, off_t *off_in, int fd_out, off_t *off_out,
 	if (off_in  && copy_from_user(&oin,  off_in,  sizeof(oin))  != 0) return -EFAULT;
 	if (off_out && copy_from_user(&oout, off_out, sizeof(oout)) != 0) return -EFAULT;
 	if (oin < 0 || oout < 0) return -EINVAL;
+	/* the flag is about the pipe; the other end goes by its own O_NONBLOCK */
+	if ((flags & SPLICE_F_NONBLOCK) && len &&
+	    ((pin && splice_would_block(fd_in, 0x0019)) || (pout && splice_would_block(fd_out, 0x000c))))
+		return -EAGAIN;
 	/* an endless source and sink must stay killable */
 	if (len > 0x7ffff000UL) len = 0x7ffff000UL;
 	while (done < len) {
 		if (task_has_actionable_signal()) { if (done == 0) return -EINTR; break; }
 		cond_resched();   /* the kernel is not preemptible: a long copy shares the CPU */
-		/* as on Linux, once something moved, return rather than wait on the pipe */
-		if (done && ((pin && splice_pipe_would_block(fd_in, 0x0011)) ||
-		             (pout && splice_pipe_would_block(fd_out, 0x000c)))) break;
+		/* once something moved, return rather than wait for more: from the
+		 * pipe, or from a socket or a terminal */
+		if (done && (splice_would_block(fd_in, 0x0019) ||
+		             (pout && splice_would_block(fd_out, 0x000c)))) break;
 		size_t chunk = len - done;
 		if (chunk > 4096) chunk = 4096;
 		if (off_in) vfs_seek(fd_in, oin, 0);
@@ -1587,8 +1593,6 @@ static long sys_splice(int fd_in, off_t *off_in, int fd_out, off_t *off_out,
 	if (off_out && copy_to_user(off_out, &oout, sizeof(oout)) != 0) return -EFAULT;
 	return (long)done;
 }
-
-#define SPLICE_F_NONBLOCK 2
 
 /* One pipe end's I/O, SPLICE_F_NONBLOCK making it non-blocking whatever the
  * end's own O_NONBLOCK: through a copy of the open file, as vfs_pio does. */
