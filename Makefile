@@ -784,6 +784,8 @@ $(BUILD_DIR)/initramfs.cpio: $(USER_CORE_BINS) $(if $(DEMO),,$(USER_TEST_BINS)) 
 		tar xzf "$(BUSYBOX_APK_CACHED)" -C "$(BUSYBOX_EXTRACT)" 2>/dev/null; \
 	fi
 	@cp "$(BUSYBOX_EXTRACT)/bin/busybox.static" $(BUILD_DIR)/initramfs/bin/busybox
+	@# what the image was made of on this day, for whoever reads a test's result later
+	@python3 -I scripts/fetch-apk.py --versions "$(BUSYBOX_APK_CACHED)" "$(APK_DIR)"/*.apk > $(BUILD_DIR)/initramfs/etc/alpine-packages
 	@chmod +x $(BUILD_DIR)/initramfs/bin/busybox
 	@for cmd in sh ls cat touch mkdir rmdir rm cp mv ln chmod grep sed find \
 	            ps kill df free top head tail wc echo printf vi \
