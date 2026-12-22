@@ -7,6 +7,8 @@
  *  shared    a child's unshare -m copy is a peer: mounts and umounts both ways
  *  slave     MS_SLAVE in the child: the parent's mounts and umounts arrive,
  *            the child's stay
+ *  setattr   the same slave, asked with mount_setattr(MOUNT_ATTR_PROPAGATION)
+ *            (statmount gives the same type, group and master as mountinfo)
  *  private   MS_PRIVATE in the child: nothing either way
  *  userns    a copy for a new user namespace receives only (CL_SHARED_TO_SLAVE)
  *  unbind    an unbindable mount refuses a bind (EINVAL), mountinfo says so
@@ -68,6 +70,28 @@ static long mi_field(const char *mp, const char *tag)
 static void say(int fd, char c) { if (write(fd, &c, 1) != 1) fails++; }
 static char hear(int fd) { char c = 0; return read(fd, &c, 1) == 1 ? c : 0; }
 
+struct mount_attr_k { uint64_t attr_set, attr_clr, propagation, userns_fd; };
+
+/* statmount's (457) propagation of the mount path is the root of: type, peer
+ * group, master (struct statmount offsets 72, 80, 88). 1: a kernel without
+ * statmount (before Linux 6.8), nothing to check; -1: no answer */
+static int sm_prop(const char *path, uint64_t v[3])
+{
+	unsigned char sx[256], sm[1024];
+	uint64_t id;
+	memset(sx, 0, sizeof sx);
+	if (syscall(SYS_statx, AT_FDCWD, path, 0, 0x4000 /* STATX_MNT_ID_UNIQUE */, sx)) return -1;
+	uint32_t got;
+	memcpy(&got, sx, sizeof got);
+	if (!(got & 0x4000)) return 1;
+	memcpy(&id, sx + 0x90, sizeof id);
+	struct { uint32_t size, spare; uint64_t mnt_id, param; } r = { 24, 0, id, 0x2 /* MNT_BASIC */ };
+	memset(sm, 0, sizeof sm);
+	if (syscall(457, &r, sm, sizeof sm, 0)) return errno == ENOSYS ? 1 : -1;
+	memcpy(v, sm + 72, 3 * sizeof v[0]);
+	return 0;
+}
+
 /* the child's half of a parent/child exchange over a shared arena: its copy
  * is made, typed, then each side mounts, checks, and unmounts */
 static int child_side(const char *type, int in, int out)
@@ -85,6 +109,10 @@ static int child_side(const char *type, int in, int out)
 	}
 	if (!strcmp(type, "slave")) bad |= mount(NULL, A, NULL, MS_SLAVE, NULL) != 0;
 	if (!strcmp(type, "private")) bad |= mount(NULL, A, NULL, MS_PRIVATE, NULL) != 0;
+	if (!strcmp(type, "setattr")) {
+		struct mount_attr_k at = { 0, 0, MS_SLAVE, 0 };
+		bad |= syscall(442, AT_FDCWD, A, 0, &at, sizeof at) != 0;
+	}
 	if (bad) { printf("FAIL %s type change errno %d\n", type, errno); return 1; }
 	int down = strcmp(type, "private") != 0;
 	say(out, 'r');
@@ -133,6 +161,9 @@ static void kinds(void)
 {
 	long g = mi_field(A, "shared:");
 	if (g <= 0) { FAIL("arena not shared in mountinfo (%ld)", g); return; }
+	uint64_t v[3];
+	int sr = sm_prop(A, v);
+	if (sr < 0 || (!sr && (v[0] != MS_SHARED || v[1] != (uint64_t)g || v[2]))) FAIL("statmount of the arena: %llx %llu", (unsigned long long)v[0], (unsigned long long)v[1]);
 	pid_t pid = fork();
 	if (pid == 0) {
 		int bad = 0;
@@ -140,6 +171,10 @@ static void kinds(void)
 		if (mi_field(A, "shared:") != g) { printf("FAIL copy not a peer (shared:%ld)\n", mi_field(A, "shared:")); bad = 1; }
 		mount(NULL, A, NULL, MS_SLAVE, NULL);
 		if (mi_field(A, "master:") != g || mi_field(A, "shared:") != 0) { printf("FAIL slave not master:%ld\n", g); bad = 1; }
+		uint64_t v[3];
+		int sr = sm_prop(A, v);
+		if (sr < 0 || (!sr && (v[0] != MS_SLAVE || v[1] || v[2] != (uint64_t)g)))
+			{ printf("FAIL statmount of the slave: %llx %llu %llu\n", (unsigned long long)v[0], (unsigned long long)v[1], (unsigned long long)v[2]); bad = 1; }
 		mount(NULL, A, NULL, MS_SHARED, NULL);   /* shared and slave at once */
 		long g2 = mi_field(A, "shared:");
 		if (g2 <= 0 || g2 == g || mi_field(A, "master:") != g) { printf("FAIL shared slave (%ld)\n", g2); bad = 1; }
@@ -272,6 +307,7 @@ int main(void)
 	kinds();
 	pair("shared");
 	pair("slave");
+	pair("setattr");
 	pair("private");
 	pair("userns");
 	bindpeer();

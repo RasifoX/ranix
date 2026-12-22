@@ -11,8 +11,8 @@
  * once made, the mount. fsmount turns a made one into a detached mount and an
  * O_PATH fd on its root; move_mount puts that in the mount table. The
  * detached mounts themselves are kernel/vfs.c's (vfs_mount_new_detached and
- * the rest). Ranix keeps no peer groups (see mount(2)'s MS_PROPAGATION), so
- * MOVE_MOUNT_SET_GROUP is EINVAL and a propagation type is taken as private.
+ * the rest). mount_setattr's propagation type is mount(2)'s (kernel/mnt_prop.c);
+ * MOVE_MOUNT_SET_GROUP and MOVE_MOUNT_BENEATH are EINVAL.
  * Included from kernel/syscall.c.
  */
 
@@ -59,16 +59,22 @@
 #define AT_NO_AUTOMOUNT_        0x800
 #define MOUNT_ATTR_SIZE_VER0    32
 
+/* What a context takes next, as Linux's fc->phase: its parameters, then
+ * CMD_CREATE; made, only fsmount; mounted or picked, parameters again, then
+ * CMD_RECONFIGURE; after a failed command nothing (EBUSY). */
+enum { CTX_PARAMS, CTX_MADE, CTX_RECONF, CTX_FAILED };
+
 /* a filesystem context: what fsopen (or fspick) gives */
 typedef struct {
 	mutex_t      lock;           /* one command at a time, as Linux's fc->uapi_mutex */
+	int          phase;
 	char         fstype[32];
 	char         source[128];
+	int          has_source;
 	char         opts[256];      /* the options as mount(2)'s data string: "size=1M,mode=0700" */
 	size_t       optlen;
 	int          ro;             /* "ro" 1, "rw" -1, neither 0 */
 	vfs_mount_t *m;              /* made (CMD_CREATE) or picked (fspick), held */
-	int          picked, mounted;
 } fs_ctx_t;
 
 static int fsctx_close(vfs_file_t *f)
@@ -170,98 +176,152 @@ static int fsctx_add_opt(fs_ctx_t *c, const char *key, const char *val)
 	return 0;
 }
 
+/* The disk a context's source names, by its /dev name as mount(2) finds it;
+ * *err says why not: no source, no such path, no block device */
+static block_device_t *fsctx_disk(const fs_ctx_t *c, int *err)
+{
+	*err = -EINVAL;
+	if (!c->has_source) return NULL;
+	const char *name = c->source;
+	for (const char *p = c->source; *p; p++)
+		if (*p == '/') name = p + 1;
+	block_device_t *bd = block_device_find(name);
+	if (bd && !bd->kernel_only) return bd;
+	vfs_stat_t st;
+	*err = c->source[0] != '/' || vfs_stat(c->source, &st) ? -ENOENT : S_ISBLK(st.mode) ? -ENXIO : -ENOTBLK;
+	return NULL;
+}
+
 /* CMD_CREATE: the filesystem made, detached, held by the context */
 static int fsctx_create(fs_ctx_t *c)
 {
-	if (c->m || c->picked) return -EBUSY;
+	if (c->phase != CTX_PARAMS) return -EBUSY;
+	int err = mount_api_allowed();
+	if (err) return err;
+	c->phase = CTX_FAILED;
 	unsigned long fl = c->ro > 0 ? MS_RDONLY : 0;
 	void *data = c->optlen ? c->opts : NULL;
 	if (fstype_is_block(c->fstype)) {
-		/* the source names the device, as mount(2): by its /dev name */
-		const char *name = c->source;
-		for (const char *p = c->source; *p; p++)
-			if (*p == '/') name = p + 1;
-		block_device_t *bd = block_device_find(name);
-		if (!bd || bd->kernel_only) return -ENOENT;
+		block_device_t *bd = fsctx_disk(c, &err);
+		if (!bd) return err;
 		if (bd->ro_user && !(fl & MS_RDONLY)) return -EACCES;
 		data = bd;
 	}
-	int err = -EINVAL;
+	err = -EINVAL;
 	vfs_mount_t *m = vfs_mount_new_detached(c->fstype, data, mnt_flags_of(fl), c->source, &err);
 	if (!m) return err;
 	vfs_mount_hold(m);
 	vfs_mount_ctx_hold(m);
 	c->m = m;
+	c->phase = CTX_MADE;
 	return 0;
 }
 
-/* CMD_RECONFIGURE: what a context changes of a made or picked mount, its
- * read-only state ("ro"/"rw"); the filesystem's own options stay as made */
+/* the parameters are used up; the next ones are for a reconfigure */
+static void fsctx_clean(fs_ctx_t *c)
+{
+	c->phase = CTX_RECONF;
+	c->ro = c->has_source = 0;
+	c->optlen = 0;
+	c->opts[0] = '\0';
+}
+
+/* CMD_RECONFIGURE of a mounted or picked one, as a remount: the filesystem's
+ * own options where it can change them (vfs_mount_t.remount_sb), then "ro"/"rw" */
 static int fsctx_reconfigure(fs_ctx_t *c)
 {
-	if (!c->m || (!c->mounted && !c->picked)) return -EBUSY;
-	int r = 0;
-	if (c->ro > 0) r = vfs_mount_set_flags(c->m, MS_RDONLY, 0);
-	else if (c->ro < 0) r = vfs_mount_set_flags(c->m, 0, MS_RDONLY);
+	if (c->phase != CTX_RECONF) return -EBUSY;
+	int r = mount_api_allowed();
+	if (!r && c->optlen) r = vfs_mount_remount_opts(c->m, c->opts);
+	if (!r && c->ro > 0) r = vfs_mount_set_flags(c->m, MS_RDONLY, 0);
+	else if (!r && c->ro < 0) r = vfs_mount_set_flags(c->m, 0, MS_RDONLY);
+	if (r) c->phase = CTX_FAILED;
+	else fsctx_clean(c);
 	return r;
+}
+
+/* What each command takes, by which arguments are given (Linux fsconfig) */
+static int fsconfig_args_ok(unsigned int cmd, const char *key, const void *val, int aux)
+{
+	switch (cmd) {
+	case FSCONFIG_SET_FLAG:         return key && !val && !aux;
+	case FSCONFIG_SET_STRING:       return key && val && !aux;
+	case FSCONFIG_SET_BINARY:       return key && val && aux > 0 && aux <= 1024 * 1024;
+	case FSCONFIG_SET_PATH:
+	case FSCONFIG_SET_PATH_EMPTY:   return key && val && (aux == AT_FDCWD || aux >= 0);
+	case FSCONFIG_SET_FD:           return key && !val && aux >= 0;
+	case FSCONFIG_CMD_CREATE:
+	case FSCONFIG_CMD_CREATE_EXCL:
+	case FSCONFIG_CMD_RECONFIGURE:  return !key && !val && !aux;
+	}
+	return 0;
+}
+
+/* The value of a parameter, checked as its kind and, for a string, in val */
+static int fsconfig_value(unsigned int cmd, const void *uval, int aux, char *val, size_t cap)
+{
+	if (cmd == FSCONFIG_SET_FD) {
+		vfs_file_t *f = fget(task_current()->fds, aux);
+		if (!f) return -EBADF;
+		fput(f);
+	} else if (cmd == FSCONFIG_SET_BINARY) {
+		if (!access_ok(uval, (size_t)aux)) return -EFAULT;
+	} else if (cmd != FSCONFIG_SET_FLAG) {
+		long n = strncpy_from_user(val, uval, cap);
+		if (n < 0) return -EFAULT;
+		if (cmd == FSCONFIG_SET_STRING) return n >= (long)cap ? -EINVAL : 0;
+		if (!n && cmd == FSCONFIG_SET_PATH) return -ENOENT;
+	}
+	return 0;
+}
+
+/* The flags every filesystem has, by name alone: whatever kind of value comes
+ * with one is not looked at, as on Linux (vfs_parse_sb_flag). 1: it was one. */
+static int fsctx_sb_flag(fs_ctx_t *c, const char *key)
+{
+	static const char *const nothing[] = {   /* writes are as Ranix does them */
+		"sync", "async", "dirsync", "lazytime", "nolazytime", "mand", "nomand", "silent" };
+	if (!strcmp(key, "ro")) { c->ro = 1; return 1; }
+	if (!strcmp(key, "rw")) { c->ro = -1; return 1; }
+	for (unsigned i = 0; i < sizeof nothing / sizeof nothing[0]; i++)
+		if (!strcmp(key, nothing[i])) return 1;
+	return 0;
+}
+
+static int fsctx_param(fs_ctx_t *c, unsigned int cmd, const char *key, const char *val)
+{
+	if (c->phase != CTX_PARAMS && c->phase != CTX_RECONF) return -EBUSY;
+	if (fsctx_sb_flag(c, key)) return 0;
+	if (cmd != FSCONFIG_SET_FLAG && cmd != FSCONFIG_SET_STRING) return -EINVAL;   /* no option here takes one */
+	if (strcmp(key, "source")) return fsctx_add_opt(c, key, cmd == FSCONFIG_SET_STRING ? val : NULL);
+	if (cmd != FSCONFIG_SET_STRING || c->has_source) return -EINVAL;
+	memcpy(c->source, val, strlen(val) + 1);
+	c->has_source = 1;
+	return 0;
 }
 
 static long sys_fsconfig(int fd, unsigned int cmd, const char *ukey, const void *uval, int aux)
 {
-	char key[64], val[128];
-	int hk = 0, hv = 0;
-	if (ukey) {
-		long n = strncpy_from_user(key, ukey, sizeof key);
-		if (n < 0) return -EFAULT;
-		if (n >= (long)sizeof key) return -EINVAL;
-		hk = 1;
-	}
-	switch (cmd) {   /* each command's arguments, as Linux's fsconfig checks them */
-	case FSCONFIG_SET_FLAG:
-		if (!hk || uval || aux) return -EINVAL;
-		break;
-	case FSCONFIG_SET_STRING: {
-		if (!hk || !uval || aux) return -EINVAL;
-		long n = strncpy_from_user(val, uval, sizeof val);
-		if (n < 0) return -EFAULT;
-		if (n >= (long)sizeof val) return -EINVAL;
-		hv = 1;
-		break;
-	}
-	case FSCONFIG_SET_BINARY: case FSCONFIG_SET_PATH: case FSCONFIG_SET_PATH_EMPTY: case FSCONFIG_SET_FD:
-		if (!hk) return -EINVAL;
-		break;
-	case FSCONFIG_CMD_CREATE: case FSCONFIG_CMD_CREATE_EXCL: case FSCONFIG_CMD_RECONFIGURE:
-		if (hk || uval || aux) return -EINVAL;
-		break;
-	default:
-		return -EOPNOTSUPP;
-	}
+	if (fd < 0) return -EINVAL;
+	if (cmd > FSCONFIG_CMD_CREATE_EXCL) return -EOPNOTSUPP;
+	if (!fsconfig_args_ok(cmd, ukey, uval, aux)) return -EINVAL;
 	vfs_file_t *f;
 	fs_ctx_t *c = fsctx_get(fd, &f);
 	if (!f) return -EBADF;
-	long r = 0;
 	if (!c) { fput(f); return -EINVAL; }
-	mutex_lock(&c->lock);
-	if (cmd == FSCONFIG_CMD_CREATE || cmd == FSCONFIG_CMD_CREATE_EXCL) r = fsctx_create(c);
-	else if (cmd == FSCONFIG_CMD_RECONFIGURE) r = fsctx_reconfigure(c), c->ro = 0;
-	else if (cmd != FSCONFIG_SET_FLAG && cmd != FSCONFIG_SET_STRING) r = -EINVAL;   /* no parameter here takes one */
-	else if (!strcmp(key, "source")) {
-		if (!hv) r = -EINVAL;
-		else if (c->m && !c->picked) r = -EBUSY;
-		else { size_t l = strlen(val); if (l >= sizeof c->source) l = sizeof c->source - 1; memcpy(c->source, val, l); c->source[l] = 0; }
-	} else if (!strcmp(key, "ro") || !strcmp(key, "rw")) {
-		if (hv) r = -EINVAL;
-		else c->ro = key[1] == 'o' ? 1 : -1;
-	} else if (!strcmp(key, "sync") || !strcmp(key, "async") || !strcmp(key, "dirsync") ||
-	           !strcmp(key, "lazytime") || !strcmp(key, "nolazytime") || !strcmp(key, "silent")) {
-		if (hv) r = -EINVAL;   /* superblock flags with nothing to change here: writes are as Ranix does them */
-	} else if (c->m) {
-		r = -EBUSY;            /* made already: only ro/rw reach it (fsctx_reconfigure) */
-	} else {
-		r = fsctx_add_opt(c, key, hv ? val : NULL);
+	char key[64], val[sizeof c->source] = "";
+	long r = 0;
+	if (ukey) {
+		long n = strncpy_from_user(key, ukey, sizeof key);
+		r = n < 0 ? -EFAULT : n >= (long)sizeof key ? -EINVAL : fsconfig_value(cmd, uval, aux, val, sizeof val);
 	}
-	mutex_unlock(&c->lock);
+	if (!r) {
+		mutex_lock(&c->lock);
+		if (cmd == FSCONFIG_CMD_CREATE || cmd == FSCONFIG_CMD_CREATE_EXCL) r = fsctx_create(c);
+		else if (cmd == FSCONFIG_CMD_RECONFIGURE) r = fsctx_reconfigure(c);
+		else r = fsctx_param(c, cmd, key, val);
+		mutex_unlock(&c->lock);
+	}
 	fput(f);
 	return r;
 }
@@ -287,47 +347,73 @@ static long attr_to_ms(uint64_t attr, unsigned long *ms)
 
 static long sys_fsmount(int fsfd, unsigned int flags, unsigned int attr_flags)
 {
+	int ar = mount_api_allowed();
+	if (ar) return ar;
 	if (flags & ~FSMOUNT_CLOEXEC) return -EINVAL;
 	unsigned long ms;
 	long r = attr_to_ms(attr_flags, &ms);
 	if (r) return r;
-	int ar = mount_api_allowed();
-	if (ar) return ar;
 	vfs_file_t *f;
 	fs_ctx_t *c = fsctx_get(fsfd, &f);
 	if (!f) return -EBADF;
 	if (!c) { fput(f); return -EINVAL; }
 	mutex_lock(&c->lock);
-	if (c->picked || c->mounted) r = -EBUSY;
-	else if (!c->m) r = -EINVAL;   /* nothing made yet */
+	if (!c->m) r = -EINVAL;   /* nothing made yet */
+	else if (c->phase != CTX_MADE) r = -EBUSY;
 	else {
 		if (c->m->flags & MS_RDONLY) ms |= MS_RDONLY;   /* a read-only filesystem stays so */
 		r = vfs_mount_set_flags(c->m, ms, ~0UL);
 		if (!r) r = vfs_mount_fd(c->m, flags & FSMOUNT_CLOEXEC);
-		if (r >= 0) c->mounted = 1;
+		if (r >= 0) fsctx_clean(c);
 	}
 	mutex_unlock(&c->lock);
 	fput(f);
 	return r;
 }
 
+/* Is the caller's path ""? A NULL one counts. 1, 0, or -EFAULT. (Not
+ * strncpy_from_user with room for one: that ends any string at "", and a mount
+ * was then looked for by the directory fd alone.) */
+static int upath_empty(const char *upath)
+{
+	char c;
+	if (!upath) return 1;
+	return copy_from_user(&c, upath, 1) ? -EFAULT : c == '\0';
+}
+
+/* The path of what fd names itself, for AT_EMPTY_PATH: a directory from where
+ * it stands now, another file by its opening path, AT_FDCWD's the cwd */
+static long mountapi_fd_path(int fd, char *out)
+{
+	process_t *p = task_current();
+	if (fd == AT_FDCWD) {
+		fs_path_t *cwd = fs_cwd_get(p->fs);
+		memcpy(out, cwd->s, strlen(cwd->s) + 1);
+		fs_path_put(cwd);
+		return vfs_walk_from(p, NULL);
+	}
+	vfs_dentry_t *top;
+	long r = dirfd_base(p, fd, out, &top);
+	if (!r) {
+		vfs_walk_anchor(p, out);
+		return vfs_walk_from(p, top);
+	}
+	if (r != -ENOTDIR) return r;
+	vfs_file_t *f = fget_raw(p->fds, fd);
+	if (!f) return -EBADF;
+	r = f->path[0] == '/' ? 0 : -EINVAL;
+	if (!r) memcpy(out, f->path, strlen(f->path) + 1);
+	fput(f);
+	return r;
+}
+
 /* A path argument with its *at flags, absolute in out (PATH_MAX); empty with
- * AT_EMPTY_PATH: dfd's own path (a directory or an O_PATH file) */
+ * AT_EMPTY_PATH: what dfd names itself (an O_PATH file too) */
 static long mountapi_path(int dfd, const char *upath, int empty_ok, char *out)
 {
-	if (empty_ok) {
-		char c0 = 1;
-		if (upath && strncpy_from_user(&c0, upath, 1) < 0) return -EFAULT;
-		if (!upath || c0 == '\0') {
-			vfs_file_t *f = fget_raw(task_current()->fds, dfd);   /* O_PATH files too */
-			if (!f) return -EBADF;
-			long r = f->path[0] == '/' ? 0 : -EINVAL;
-			if (!r) memcpy(out, f->path, strlen(f->path) + 1);
-			fput(f);
-			return r;
-		}
-	}
-	return resolve_path(out, dfd, upath);
+	int e = empty_ok ? upath_empty(upath) : 0;
+	if (e < 0) return e;
+	return e ? mountapi_fd_path(dfd, out) : resolve_path(out, dfd, upath);
 }
 
 /* With AT_EMPTY_PATH and "": the mount dfd's file is the root of (attached or
@@ -337,11 +423,9 @@ static long mountapi_path(int dfd, const char *upath, int empty_ok, char *out)
  * credentials mount made the whole system unable to run a program. */
 static vfs_mount_t *mountapi_fd_mount(int dfd, const char *upath, int empty_ok, long *err)
 {
-	*err = 0;
-	if (!empty_ok) return NULL;
-	char c0 = 1;
-	if (upath && strncpy_from_user(&c0, upath, 1) < 0) { *err = -EFAULT; return NULL; }
-	if (upath && c0) return NULL;
+	int e = empty_ok ? upath_empty(upath) : 0;
+	*err = e < 0 ? e : 0;
+	if (e <= 0 || dfd == AT_FDCWD) return NULL;
 	vfs_file_t *f = fget_raw(task_current()->fds, dfd);
 	if (!f) { *err = -EBADF; return NULL; }
 	vfs_mount_t *m = f->mnt;
@@ -351,37 +435,55 @@ static vfs_mount_t *mountapi_fd_mount(int dfd, const char *upath, int empty_ok, 
 	return m;
 }
 
+/* The mount a dfd and path name the root of, held: ENOENT for nothing there,
+ * EINVAL for something else than a mount's root (a link itself, too) */
+static vfs_mount_t *mountapi_mount(int dfd, const char *upath, int empty_ok, int nofollow, long *err)
+{
+	vfs_mount_t *m = mountapi_fd_mount(dfd, upath, empty_ok, err);
+	if (m || *err) return m;
+	*err = -ENOMEM;
+	PATHBUF(kp);
+	if (!kp || (*err = mountapi_path(dfd, upath, empty_ok, kp))) return NULL;
+	vfs_stat_t st;
+	if ((nofollow ? vfs_lstat(kp, &st) : vfs_stat(kp, &st)) != 0) *err = -ENOENT;
+	else if (nofollow && S_ISLNK(st.mode)) *err = -EINVAL;
+	else if (!(m = vfs_mount_rooted(kp))) *err = -EINVAL;
+	return m;
+}
+
+/* The mount point move_mount names, in kdst by its real path, as mount(2)
+ * records it. A link is not followed without MOVE_MOUNT_T_SYMLINKS: it is no
+ * place for a directory. */
+static long move_mount_target(int dfd, const char *upath, unsigned int flags, char *kdst)
+{
+	long r = mountapi_path(dfd, upath, flags & MOVE_MOUNT_T_EMPTY_PATH, kdst);
+	if (r) return r;
+	vfs_stat_t st;
+	if (!(flags & MOVE_MOUNT_T_SYMLINKS) && vfs_lstat(kdst, &st) == 0 && S_ISLNK(st.mode)) return -ENOTDIR;
+	PATHBUF(real);
+	if (real && vfs_real_path(kdst, real) == 0) memcpy(kdst, real, strlen(real) + 1);
+	return 0;
+}
+
 static long sys_move_mount(int from_dfd, const char *from_path, int to_dfd, const char *to_path, unsigned int flags)
 {
-	if (flags & ~MOVE_MOUNT__MASK) return -EINVAL;
-	if (flags & (MOVE_MOUNT_SET_GROUP | MOVE_MOUNT_BENEATH)) return -EINVAL;   /* no peer groups; no beneath */
 	int ar = mount_api_allowed();
 	if (ar) return ar;
-	char *buf = kmalloc(2 * PATH_MAX);
-	if (!buf) return -ENOMEM;
-	char *ksrc = buf, *kdst = buf + PATH_MAX;
-	long r = mountapi_path(to_dfd, to_path, flags & MOVE_MOUNT_T_EMPTY_PATH, kdst);
-	if (!r) {   /* the mount point by its real path, as mount(2) records it */
-		PATHBUF(real);
-		if (real && vfs_real_path(kdst, real) == 0) memcpy(kdst, real, strlen(real) + 1);
-	}
-	/* from a detached mount's fd (fsmount, open_tree CLONE): it goes into the table */
-	vfs_file_t *ff = NULL;
-	char c0 = 1;
-	if (!r && (flags & MOVE_MOUNT_F_EMPTY_PATH) && (!from_path || (strncpy_from_user(&c0, from_path, 1) >= 0 && !c0)))
-		ff = fget_raw(task_current()->fds, from_dfd);   /* fsmount's fd is O_PATH */
-	int fd_is_root = ff && ff->mnt && ff->mnt->root && ff->mnt->root->inode == ff->inode;
-	if (!r && fd_is_root && ff->mnt->detached) {
-		r = vfs_mount_attach(ff->mnt, kdst);
-	} else if (!r && fd_is_root && !ff->mnt->gone && ff->mnt->mnt_path[0] == '/') {
-		r = vfs_move_mount(ff->mnt->mnt_path, kdst);   /* the fd's mount, wherever it is now */
-	} else if (!r) {
-		/* an attached mount by its path (or its fd's): as mount(MS_MOVE) */
-		r = mountapi_path(from_dfd, from_path, flags & MOVE_MOUNT_F_EMPTY_PATH, ksrc);
-		if (!r) r = vfs_move_mount(ksrc, kdst);
-	}
-	if (ff) fput(ff);
-	kfree(buf);
+	if (flags & ~MOVE_MOUNT__MASK) return -EINVAL;
+	if (flags & (MOVE_MOUNT_SET_GROUP | MOVE_MOUNT_BENEATH)) return -EINVAL;   /* neither is done here */
+	PATHBUF(kdst);
+	if (!kdst) return -ENOMEM;
+	/* What moves, then where to, as Linux looks them up; something that is no
+	 * mount's root is refused only when the target is there. */
+	long ferr;
+	vfs_mount_t *m = mountapi_mount(from_dfd, from_path, flags & MOVE_MOUNT_F_EMPTY_PATH,
+	                                !(flags & MOVE_MOUNT_F_SYMLINKS), &ferr);
+	if (!m && ferr != -EINVAL) return ferr;
+	vfs_walk_done(task_current());   /* m is held: the target's walk starts afresh, from its own root */
+	long r = move_mount_target(to_dfd, to_path, flags, kdst);
+	if (!r && !m) r = vfs_dentry_resolve(kdst) ? ferr : -ENOENT;
+	else if (!r) r = m->detached ? vfs_mount_attach(m, kdst) : vfs_move_mount_of(m, kdst);
+	if (m) vfs_mount_put(m);
 	return r;
 }
 
@@ -398,6 +500,7 @@ static long sys_open_tree(int dfd, const char *upath, unsigned int flags)
 	if (fm) {   /* a mount's root by its fd: that mount, not the path "/" */
 		if (!(flags & OPEN_TREE_CLONE)) { r = vfs_mount_fd(fm, cloexec); vfs_mount_put(fm); return r; }
 		int ar = mount_api_allowed();
+		if (!ar && fm->unbindable) ar = -EINVAL;
 		vfs_mount_t *m = ar ? NULL : vfs_mount_clone_detached_at(fm->root, fm->flags);
 		vfs_mount_put(fm);
 		if (ar) return ar;
@@ -415,6 +518,7 @@ static long sys_open_tree(int dfd, const char *upath, unsigned int flags)
 		return vfs_open(kp, O_PATH | (cloexec ? O_CLOEXEC : 0) | ((flags & AT_SYMLINK_NOFOLLOW) ? O_NOFOLLOW : 0), 0);
 	int ar = mount_api_allowed();
 	if (ar) return ar;
+	if (vfs_mount_unbindable_at(kp)) return -EINVAL;
 	vfs_mount_t *m = vfs_mount_clone_detached(kp, vfs_path_mnt_flags(kp));
 	if (!m) return -ENOENT;
 	vfs_mount_hold(m);   /* across the fd's making: none would free it meanwhile */
@@ -425,20 +529,12 @@ static long sys_open_tree(int dfd, const char *upath, unsigned int flags)
 
 static long sys_fspick(int dfd, const char *upath, unsigned int flags)
 {
-	if (flags & ~(FSPICK_CLOEXEC | FSPICK_SYMLINK_NOFOLLOW | FSPICK_NO_AUTOMOUNT | FSPICK_EMPTY_PATH)) return -EINVAL;
 	int ar = mount_api_allowed();
 	if (ar) return ar;
+	if (flags & ~(FSPICK_CLOEXEC | FSPICK_SYMLINK_NOFOLLOW | FSPICK_NO_AUTOMOUNT | FSPICK_EMPTY_PATH)) return -EINVAL;
 	long r;
-	vfs_mount_t *m = mountapi_fd_mount(dfd, upath, flags & FSPICK_EMPTY_PATH, &r);
-	if (r) return r;
-	if (!m) {
-		PATHBUF(kp);
-		if (!kp) return -ENOMEM;
-		r = mountapi_path(dfd, upath, flags & FSPICK_EMPTY_PATH, kp);
-		if (r) return r;
-		m = vfs_mount_rooted(kp);
-		if (!m) return -EINVAL;   /* Linux: the path must be a mount's root */
-	}
+	vfs_mount_t *m = mountapi_mount(dfd, upath, flags & FSPICK_EMPTY_PATH, flags & FSPICK_SYMLINK_NOFOLLOW, &r);
+	if (!m) return r;
 	fs_ctx_t *c = kmalloc(sizeof(*c));
 	if (!c) { vfs_mount_put(m); return -ENOMEM; }
 	memset(c, 0, sizeof(*c));
@@ -449,18 +545,24 @@ static long sys_fspick(int dfd, const char *upath, unsigned int flags)
 	memcpy(c->fstype, m->fstype_name, l);
 	memcpy(c->source, m->source, sizeof c->source - 1 < sizeof m->source ? sizeof c->source - 1 : sizeof m->source);
 	c->m = m;
-	c->picked = 1;
+	c->phase = CTX_RECONF;
 	vfs_mount_ctx_hold(m);
 	int fd = fsctx_fd(c, flags & FSPICK_CLOEXEC);
 	if (fd < 0) { vfs_mount_ctx_put(m); kfree(c); }
 	return fd;
 }
 
-static long sys_mount_setattr(int dfd, const char *upath, unsigned int flags, const void *uattr, size_t usize)
+/* struct mount_attr as asked for: mount flags to set and to clear, and a
+ * propagation type or 0 */
+typedef struct { unsigned long set, clr, prop; } mount_change_t;
+
+/* Read and checked as Linux's mount_setattr does; 1: it asks for nothing */
+static long mount_attr_in(const void *uattr, size_t usize, mount_change_t *ch)
 {
-	if (flags & ~(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW | AT_RECURSIVE_ | AT_NO_AUTOMOUNT_)) return -EINVAL;
+	if (usize > PAGE_SIZE) return -E2BIG;
 	if (usize < MOUNT_ATTR_SIZE_VER0) return -EINVAL;
-	if (usize > 4096) return -E2BIG;
+	int ar = mount_api_allowed();
+	if (ar) return ar;
 	uint64_t a[4];   /* attr_set, attr_clr, propagation, userns_fd */
 	if (copy_from_user(a, uattr, sizeof a)) return -EFAULT;
 	for (size_t i = sizeof a; i < usize; i++) {   /* a newer struct's fields: only zeros, as copy_struct_from_user */
@@ -469,33 +571,40 @@ static long sys_mount_setattr(int dfd, const char *upath, unsigned int flags, co
 		if (z) return -E2BIG;
 	}
 	uint64_t set = a[0], clr = a[1], prop = a[2];
+	if (!set && !clr && !prop) return 1;
 	if ((set | clr) & ~(uint64_t)MOUNT_ATTR_ALL) return -EINVAL;
 	if ((set | clr) & MOUNT_ATTR_IDMAP) return -EINVAL;
 	if (prop && prop != MS_PRIVATE && prop != MS_SLAVE && prop != MS_SHARED && prop != MS_UNBINDABLE) return -EINVAL;
 	/* the atime: changed only as a whole, clearing MOUNT_ATTR__ATIME (Linux build_mount_kattr) */
 	if ((set & MOUNT_ATTR__ATIME) && (clr & MOUNT_ATTR__ATIME) != MOUNT_ATTR__ATIME) return -EINVAL;
-	unsigned long sms, cms;
-	long r = attr_to_ms(set, &sms);
-	if (!r) r = attr_to_ms(clr & ~(uint64_t)MOUNT_ATTR__ATIME, &cms);
+	long r = attr_to_ms(set, &ch->set);
+	if (!r) r = attr_to_ms(clr & ~(uint64_t)MOUNT_ATTR__ATIME, &ch->clr);
 	if (r) return r;
-	cms &= ~MS_RELATIME;   /* attr_to_ms's default, not a request */
-	if (!(set & MOUNT_ATTR__ATIME) && !(clr & MOUNT_ATTR__ATIME)) sms &= ~MS_RELATIME;
-	if ((clr & MOUNT_ATTR__ATIME) == MOUNT_ATTR__ATIME) cms |= MS_ATIME_MASK;
-	int ar = mount_api_allowed();
-	if (ar) return ar;
-	vfs_mount_t *m = mountapi_fd_mount(dfd, upath, flags & AT_EMPTY_PATH, &r);
-	if (r) return r;
-	if (!m) {
-		PATHBUF(kp);
-		if (!kp) return -ENOMEM;
-		r = mountapi_path(dfd, upath, flags & AT_EMPTY_PATH, kp);
-		if (r) return r;
-		m = vfs_mount_rooted(kp);
-		if (!m) return -EINVAL;
-	}
-	r = (flags & AT_RECURSIVE_) ? vfs_mount_set_flags_below(m, sms, cms) : vfs_mount_set_flags(m, sms, cms);
+	ch->clr &= ~MS_RELATIME;   /* attr_to_ms's default, not a request */
+	if (!(set & MOUNT_ATTR__ATIME) && !(clr & MOUNT_ATTR__ATIME)) ch->set &= ~MS_RELATIME;
+	if ((clr & MOUNT_ATTR__ATIME) == MOUNT_ATTR__ATIME) ch->clr |= MS_ATIME_MASK;
+	ch->prop = (unsigned long)prop;
+	return 0;
+}
+
+static long mount_change(vfs_mount_t *m, const mount_change_t *ch, int rec)
+{
+	long r = rec ? vfs_mount_set_flags_below(m, ch->set, ch->clr) : vfs_mount_set_flags(m, ch->set, ch->clr);
+	if (!r && ch->prop) vfs_mount_set_propagation_of(m, ch->prop, rec);
+	return r;
+}
+
+static long sys_mount_setattr(int dfd, const char *upath, unsigned int flags, const void *uattr, size_t usize)
+{
+	if (flags & ~(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW | AT_RECURSIVE_ | AT_NO_AUTOMOUNT_)) return -EINVAL;
+	mount_change_t ch;
+	long r = mount_attr_in(uattr, usize, &ch);
+	if (r) return r < 0 ? r : 0;
+	vfs_mount_t *m = mountapi_mount(dfd, upath, flags & AT_EMPTY_PATH, flags & AT_SYMLINK_NOFOLLOW, &r);
+	if (!m) return r;
+	r = mount_change(m, &ch, (flags & AT_RECURSIVE_) != 0);
 	vfs_mount_put(m);
-	return r;   /* the propagation: none to keep (no peer groups), as mount(2) */
+	return r;
 }
 
 /* the calls by number: one number on every arch */
@@ -506,7 +615,7 @@ static long sys_mount_setattr(int dfd, const char *upath, unsigned int flags, co
  * CAP_SYS_ADMIN (EPERM). statmount fills the parts of struct statmount the
  * request mask asks for that Ranix has, and says which in its mask:
  * the superblock's device, magic and flags, the mount's IDs, attributes and
- * propagation (always private here: Ranix keeps no peer groups), the strings
+ * propagation (its type, peer group, master, propagate_from), the strings
  * fs type, mount root, mount point and source, and the supported mask. Mount
  * options as text, the namespace ID, fs subtype, option arrays and ID maps are
  * not there, so never set in mask. The strings follow the 512-byte struct;
@@ -605,8 +714,13 @@ static void statmount_fill(struct statmount_k *sm, const vfs_mount_stat_t *ms, u
 		               ((fl & MS_NOATIME) ? MOUNT_ATTR_NOATIME : (fl & MS_STRICTATIME) ? MOUNT_ATTR_STRICTATIME : 0) |
 		               ((fl & MS_NODIRATIME) ? MOUNT_ATTR_NODIRATIME : 0) |
 		               ((fl & MS_NOSYMFOLLOW) ? MOUNT_ATTR_NOSYMFOLLOW : 0);
-		sm->mnt_propagation = MS_PRIVATE;
+		sm->mnt_propagation = (ms->peer_group ? MS_SHARED : 0) | (ms->master ? MS_SLAVE : 0) |
+		                      (ms->unbindable ? MS_UNBINDABLE : 0);
+		if (!sm->mnt_propagation) sm->mnt_propagation = MS_PRIVATE;
+		sm->mnt_peer_group = ms->peer_group;
+		sm->mnt_master = ms->master;
 	}
+	if (want & STATMOUNT_PROPAGATE_FROM) sm->propagate_from = ms->propagate_from;
 	if (want & STATMOUNT_SUPPORTED_MASK) sm->supported_mask = STATMOUNT_HAVE;
 	sm->mask = want & (STATMOUNT_SB_BASIC | STATMOUNT_MNT_BASIC | STATMOUNT_PROPAGATE_FROM |
 	                   STATMOUNT_SUPPORTED_MASK);

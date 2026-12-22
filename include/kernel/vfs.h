@@ -518,6 +518,10 @@ typedef struct vfs_mount {
     void              *priv;
     void             (*kill_sb)(void *priv);   /* umount destructor (tmpfs/overlay); may be NULL */
     void             (*get_sb)(void *priv);    /* bump sb refcount when a namespace clones the mount */
+    int              (*remount_sb)(void *priv, const char *opts);   /* new options for a made
+                                                * filesystem (mount -o remount, fsconfig): 0 or
+                                                * -errno, nothing changed then. Under vfs_lock;
+                                                * may be NULL: it has none to change */
     int              (*busy)(void *priv);      /* umount asks: nonzero while still in use. Under
                                                 * vfs_lock, so it must not sleep; may be NULL */
     vfs_inode_t       *orig_inode;
@@ -621,7 +625,7 @@ int        vfs_mount(const char *path, const char *fstype, void *data);
 int        vfs_mount_flags(const char *path, const char *fstype, void *data, unsigned long flags);
 int        vfs_mount_src(const char *path, const char *fstype, void *data, unsigned long flags,
                          const char *source);   /* source: what /proc/mounts shows, NULL: default */
-int        vfs_remount(const char *path, unsigned long flags);
+int        vfs_remount(const char *path, unsigned long flags, const char *opts);   /* opts: the filesystem's own, or NULL */
 int        vfs_mount_root(const char *fstype, void *data, unsigned long flags,
                           const char *source);   /* root=: the disk becomes /, boot only */
 void vfs_file_accessed(struct vfs_file *f);   /* a read moves its atime (relatime etc.) */
@@ -675,7 +679,9 @@ void             vfs_mount_hold(vfs_mount_t *m);
 void             vfs_mount_put(vfs_mount_t *m);        /* a detached one goes with its last holder */
 void             vfs_mount_ctx_hold(vfs_mount_t *m);   /* a hold already taken becomes a context's */
 void             vfs_mount_ctx_put(vfs_mount_t *m);    /* a context's hold, released */
+int              vfs_move_mount_of(vfs_mount_t *m, const char *target);   /* vfs_move_mount of a held mount */
 int              vfs_mount_set_flags(vfs_mount_t *m, unsigned long set, unsigned long clr);   /* -EBUSY */
+int              vfs_mount_remount_opts(vfs_mount_t *m, const char *opts);   /* its filesystem's options (remount_sb) */
 int              vfs_mount_set_flags_below(vfs_mount_t *m, unsigned long set, unsigned long clr);   /* and its submounts */
 /* pivot_root moved the caller's root from old_root to new_root (at knew; put_old
  * at kold, both from old_root; NULL old_root: the boot root): the mount paths
@@ -689,6 +695,7 @@ vfs_dentry_t    *vfs_follow_in(mnt_namespace_t *ns, vfs_dentry_t *d);
  * mount whose root path is, with rec the mounts below it too: -EINVAL when
  * path is no mount's root */
 int        vfs_mount_set_propagation(const char *path, unsigned long type, int rec);
+void       vfs_mount_set_propagation_of(vfs_mount_t *m, unsigned long type, int rec);   /* of a held mount */
 int        vfs_mount_unbindable_at(const char *path);   /* 1: the mount holding path refuses binds */
 int        vfs_umount(const char *path, int detach);   /* detach: MNT_DETACH, users keep what they hold */
 int        vfs_umount_expire(const char *path);        /* MNT_EXPIRE: -EAGAIN on the first call, then as vfs_umount */
@@ -761,6 +768,8 @@ typedef struct vfs_mount_stat {
     char          point[256];
     char          fstype[32];
     char          source[128];
+    uint32_t      peer_group, master, propagate_from;   /* mountinfo's shared:, master:, propagate_from: (0: none) */
+    int           unbindable;
 } vfs_mount_stat_t;
 /* The mount of the caller's namespace with mountinfo ID id: 0, or -ENOENT. */
 int        vfs_mount_stat(uint32_t id, vfs_mount_stat_t *out);

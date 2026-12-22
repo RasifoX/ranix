@@ -290,6 +290,7 @@ check "dmesg-works"      "yes"     "$(dmesg 2>/dev/null | head -1 | grep -q . &&
 check "dmesg-format"     "0"       "$(dmesg 2>/dev/null | grep -v -c -E '^\[ *[0-9]+\.[0-9]{6}\] [a-z%][a-z0-9_-]{1,15}: [ -~]+$')"
 check "c-klog"           "OK"      "$(timeout 20 /bin/test_klog 2>/dev/null | tail -1)"
 # the new mount API (fsopen/fsconfig/fsmount/move_mount/open_tree/mount_setattr): systemd 258+ credentials
+check "c-mountapiargs"   "OK"      "$(timeout 20 /bin/test_mountapiargs 2>&1 | grep -E '^(FAIL|OK)' | tail -5 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-newmount"       "OK"      "$(timeout 20 /bin/test_newmount 2>&1 | grep -E '^(FAIL|OK)' | tail -5 | tr '\n' ' ' | sed 's/ *$//')"
 # hung-task detector (khungtaskd): the boot self-test drives it against a
 # synthetic blocked task and emits a marker. Prove DETECTION works (the loud

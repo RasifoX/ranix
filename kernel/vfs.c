@@ -2743,6 +2743,7 @@ static vfs_mount_t *mount_alloc(const char *path, const char *fstype, void *data
 	mnt->priv       = data;
 	mnt->kill_sb    = NULL;
 	mnt->get_sb     = NULL;
+	mnt->remount_sb = NULL;
 	mnt->busy       = NULL;
 	mnt->pin_root   = 0;
 	mnt->ro_lock    = 0;
@@ -2816,6 +2817,14 @@ vfs_dentry_t *vfs_dentry_resolve_kept(const char *path)
 	return resolve_ctx_keep(path, &ctx, 1);
 }
 
+/* Is mp in a tree the caller's namespace shows? A new mount goes nowhere else
+ * (Linux check_mnt): a detached mount's own tree goes with its last fd, and
+ * another namespace's is that one's. Caller holds vfs_lock. */
+static int mountpoint_ours(mnt_namespace_t *ns, const vfs_dentry_t *mp, uint32_t ctx, const vfs_mount_t *m)
+{
+	return mnt_prop_holder(ns, mp, ctx, m) != NULL;
+}
+
 int vfs_mount_flags(const char *path, const char *fstype, void *data, unsigned long flags)
 {
 	return vfs_mount_src(path, fstype, data, flags, NULL);
@@ -2839,8 +2848,9 @@ int vfs_mount_src(const char *path, const char *fstype, void *data, unsigned lon
 		vfs_dentry_t *mp = resolve_ctx(path, &ctx);
 		f = spin_lock_irq(&vfs_lock);
 		mnt->under_id = ctx;
-		if (!mp || vfs_dentry_is_volatile(mp)) {
+		if (!mp || vfs_dentry_is_volatile(mp) || !mountpoint_ours(mns, mp, ctx, NULL)) {
 			spin_unlock_irq(&vfs_lock, f);
+			if (mnt->kill_sb) mnt->kill_sb(mnt->priv);
 			mount_free(mnt);
 			return -1;
 		}
@@ -2918,6 +2928,7 @@ static void mount_hold_tree(vfs_mount_t *m, vfs_dentry_t *d)
 		m->get_sb  = src->get_sb;
 		m->kill_sb = src->kill_sb;
 		m->busy    = src->busy;
+		m->remount_sb = src->remount_sb;
 		m->get_sb(m->priv);
 	}
 	m->sdev = src ? src->sdev : __atomic_add_fetch(&sdev_next, 1, __ATOMIC_SEQ_CST);
@@ -2965,6 +2976,13 @@ int vfs_bind(mnt_namespace_t *ns, vfs_dentry_t *mp, vfs_dentry_t *dir, const cha
 	if (mp && ns == current_mnt_ns() && path[0] == '/') resolve_ctx(path, &m->under_id);
 	mount_hold_tree(m, dir);
 	uint64_t f = spin_lock_irq(&vfs_lock);
+	if (mp && ns == current_mnt_ns() && !mountpoint_ours(ns, mp, m->under_id, NULL)) {
+		m->root->pins--;
+		spin_unlock_irq(&vfs_lock, f);
+		if (m->kill_sb) m->kill_sb(m->priv);   /* what mount_hold_tree took */
+		mount_free(m);
+		return -EINVAL;
+	}
 	mnt_prop_bind_from(m, mnt_prop_holder(current_mnt_ns(), dir, 0, m));
 	if (mp) {
 		m->mountpoint = mp;
@@ -2983,18 +3001,32 @@ int vfs_bind(mnt_namespace_t *ns, vfs_dentry_t *mp, vfs_dentry_t *dir, const cha
  * below with it (their paths renamed). Linux's do_move_mount without peer
  * groups: src must be a mount point, not the root (EINVAL), and target not
  * inside the tree being moved (ELOOP). Ranix took MS_MOVE and did nothing (LTP mount06). */
+static int move_mount_to(vfs_dentry_t *root, const vfs_mount_t *which, const char *target);
+
 int vfs_move_mount(const char *src, const char *target)
 {
 	vfs_dentry_t *root = vfs_dentry_resolve(src);
+	return root ? move_mount_to(root, NULL, target) : -ENOENT;
+}
+
+/* move_mount(2) of an attached mount it found already: m, held by the caller */
+int vfs_move_mount_of(vfs_mount_t *m, const char *target)
+{
+	return move_mount_to(m->root, m, target);
+}
+
+/* root's mount to target: the entry which, or NULL for the newest one of root */
+static int move_mount_to(vfs_dentry_t *root, const vfs_mount_t *which, const char *target)
+{
 	uint32_t ctx;
 	vfs_dentry_t *mp = resolve_ctx(target, &ctx);
-	if (!root || !mp || !mp->inode) return -ENOENT;
-	if (!S_ISDIR(mp->inode->mode)) return -ENOTDIR;
+	if (!mp || !mp->inode) return -ENOENT;
+	if (S_ISDIR(mp->inode->mode) != (root->inode && S_ISDIR(root->inode->mode))) return -ENOTDIR;
 	mnt_namespace_t *ns = current_mnt_ns();
 	uint64_t f = spin_lock_irq(&vfs_lock);
 	vfs_mount_t *prev = NULL, *m = ns->mounts;
-	while (m && !(m->root == root && m->mountpoint)) { prev = m; m = m->next; }
-	int bad = m ? 0 : -EINVAL;
+	while (m && !(m->root == root && m->mountpoint && (!which || m == which))) { prev = m; m = m->next; }
+	int bad = m && mountpoint_ours(ns, mp, ctx, m) ? 0 : -EINVAL;
 	char old[256];
 	size_t ol = m ? strlen(m->mnt_path) : 0;
 	if (m) memcpy(old, m->mnt_path, ol + 1);
@@ -3188,7 +3220,10 @@ static int vfs_mount_attach_at(vfs_mount_t *m, vfs_dentry_t *mp, uint32_t ctx, c
 	if (S_ISDIR(m->root->inode->mode) != S_ISDIR(mp->inode->mode)) return -ENOTDIR;
 	mnt_namespace_t *ns = current_mnt_ns();
 	uint64_t f = spin_lock_irq(&vfs_lock);
-	if (!m->detached) { spin_unlock_irq(&vfs_lock, f); return -EINVAL; }   /* attached already */
+	if (!m->detached || !mountpoint_ours(ns, mp, ctx, m)) {   /* attached already, or nowhere to go */
+		spin_unlock_irq(&vfs_lock, f);
+		return -EINVAL;
+	}
 	detached_unlink(m);
 	m->under_id = ctx;
 	m->mountpoint = mp;
@@ -3222,6 +3257,14 @@ vfs_mount_t *vfs_mount_rooted(const char *path)
 /* mount_setattr / fsconfig(RECONFIGURE): the mount flags set and cleared, as a
  * remount: read-only is EBUSY while a file through it is open for writing,
  * and a mount locked read-only stays so. */
+int vfs_mount_remount_opts(vfs_mount_t *m, const char *opts)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	int r = m->remount_sb ? m->remount_sb(m->priv, opts) : 0;
+	spin_unlock_irq(&vfs_lock, f);
+	return r;
+}
+
 int vfs_mount_set_flags(vfs_mount_t *m, unsigned long set, unsigned long clr)
 {
 	uint64_t f = spin_lock_irq(&vfs_lock);
@@ -3411,20 +3454,19 @@ static vfs_dentry_t *my_root(void)
 static int mount_reachable(vfs_mount_t *m)
 {
 	vfs_dentry_t *root = my_root();
-	if (m->root == root || m->mountpoint == root) return 1;
-	if (!m->mountpoint) return root == root_dentry;    /* hangs from the boot root */
-	vfs_dentry_t *c = m->mountpoint;
-	for (int steps = 0; c && steps < 512; steps++) {
+	mnt_namespace_t *ns = current_mnt_ns();
+	/* the mount each hangs on is told by its view too: a tree bound below
+	 * itself has the root it hangs under for its own, and going by the root
+	 * alone it was its own parent, round and round, and not listed */
+	for (int steps = 0; m && steps < 512; steps++) {
+		if (m->root == root || m->mountpoint == root) return 1;
+		if (!m->mountpoint) return root == root_dentry;    /* hangs from the boot root */
+		vfs_mount_t *up = mnt_prop_holder(ns, m->mountpoint, m->under_id, m);
+		vfs_dentry_t *c = m->mountpoint;
+		while (c != root && !(up && c == up->root) && c->parent && c->parent != c) c = c->parent;
 		if (c == root) return 1;
-		vfs_mount_t *up = mount_rooted_at(c);
-		if (up) {
-			if (up->root == root) return 1;
-			if (!up->mountpoint) return root == root_dentry;
-			c = up->mountpoint;
-			continue;
-		}
-		if (!c->parent || c->parent == c) return c == root || root == root_dentry;
-		c = c->parent;
+		if (!up) return root == root_dentry;
+		m = up;
 	}
 	return 0;
 }
@@ -3684,6 +3726,10 @@ int vfs_mount_stat(uint32_t id, vfs_mount_stat_t *out)
 		if (!out->shown) out->point[0] = '\0';
 		strncpy(out->fstype, m->fstype ? m->fstype : "none", sizeof out->fstype - 1);
 		strncpy(out->source, m->source[0] ? m->source : out->fstype, sizeof out->source - 1);
+		out->peer_group     = m->prop_group;
+		out->master         = m->prop_master;
+		out->propagate_from = mnt_prop_dominating(ns, m);
+		out->unbindable     = m->unbindable;
 	}
 	spin_unlock_irq(&vfs_lock, f);
 	return m ? 0 : -ENOENT;
@@ -3827,7 +3873,7 @@ unsigned long vfs_parent_mnt_flags(const char *path)
 	return fl;
 }
 
-int vfs_remount(const char *path, unsigned long flags)
+int vfs_remount(const char *path, unsigned long flags, const char *opts)
 {
 	if (!path || path[0] != '/') return -EINVAL;
 	vfs_dentry_t *top = vfs_dentry_resolve(path);   /* follows the mount */
@@ -3846,6 +3892,11 @@ int vfs_remount(const char *path, unsigned long flags)
 			if (o == m || (!(flags & MS_BIND) && m->sdev && o->sdev == m->sdev))
 				w += __atomic_load_n(&o->writers, __ATOMIC_ACQUIRE);
 		if (w) { spin_unlock_irq(&vfs_lock, f); return -EBUSY; }
+	}
+	/* the filesystem's own options, but not for one mount entry alone (MS_BIND) */
+	if (m && opts && !(flags & MS_BIND) && m->remount_sb) {
+		int r = m->remount_sb(m->priv, opts);
+		if (r) { spin_unlock_irq(&vfs_lock, f); return r; }
 	}
 	/* as Linux do_remount: what the mount keeps of the flags, the atime ones
 	 * left as they were when none is given */
@@ -4064,6 +4115,17 @@ int vfs_mount_set_propagation(const char *path, unsigned long type, int rec)
 	if (!m) return -EINVAL;   /* not a mount's root (Linux do_change_type) */
 	vfs_mounts_changed_in(ns);
 	return 0;
+}
+
+/* mount_setattr's propagation: of the mount m, and with rec of those below it.
+ * A detached one is in no table, so nothing is mounted below it. */
+void vfs_mount_set_propagation_of(vfs_mount_t *m, unsigned long type, int rec)
+{
+	mnt_namespace_t *ns = current_mnt_ns();
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	mnt_prop_change_tree(ns, m, type, rec && !m->detached);
+	spin_unlock_irq(&vfs_lock, f);
+	vfs_mounts_changed_in(ns);
 }
 
 int vfs_mount_unbindable_at(const char *path)

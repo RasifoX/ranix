@@ -266,7 +266,7 @@ static int root_try_types(block_device_t *bd, const char *list, unsigned long fl
 		*e = '\0';
 		/* writable underneath, read-only at the mount: see the top of this file */
 		if (vfs_fstype_index(p) >= 0 && vfs_mount_root(p, bd, fl & ~MS_RDONLY, src) == 0) {
-			if (fl & MS_RDONLY) vfs_remount("/", fl);
+			if (fl & MS_RDONLY) vfs_remount("/", fl, NULL);
 			*type = p;
 			return 0;
 		}

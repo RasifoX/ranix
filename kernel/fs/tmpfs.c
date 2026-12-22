@@ -38,6 +38,7 @@ typedef struct {
 	uint64_t    used_inodes;
 	spinlock_t  lock;
 	uint32_t    refcount;   /* mounts sharing this sb across cloned namespaces */
+	int         noswap;     /* mounted with it: a remount may not turn it on (as Linux) */
 	int         dead;       /* last mount gone: the last inode frees the sb */
 	vfs_dentry_t *root;
 } tmpfs_sb_t;
@@ -680,6 +681,41 @@ static void tmpfs_kill_sb(void *priv)
 	tmpfs_drop_name(root);
 }
 
+/* the data limit, and with it one inode per data page plus headroom */
+static void sb_set_limits(tmpfs_sb_t *sb, uint64_t want, uint64_t ram)
+{
+	sb->max_bytes  = want ? want : (ram / 2);
+	if (sb->max_bytes > ram) sb->max_bytes = ram;          /* never promise more than RAM */
+	sb->max_inodes = sb->max_bytes / PAGE_SIZE + 16;
+	if (sb->max_inodes < 64) sb->max_inodes = 64;
+}
+
+static int has_opt(const char *opts, const char *name)
+{
+	size_t n = strlen(name);
+	for (const char *p = opts; p && (p = strstr(p, name)); p += n)
+		if ((p == opts || p[-1] == ',') && (!p[n] || p[n] == ',')) return 1;
+	return 0;
+}
+
+/* remount (mount -o remount,size=, fsconfig CMD_RECONFIGURE): a new size=, not
+ * below what is in use; noswap only where it was mounted with it. mode=, uid=
+ * and gid= are the root directory's from the mount on, as on Linux. */
+static int tmpfs_remount(void *priv, const char *opts)
+{
+	tmpfs_sb_t *sb = priv;
+	if (has_opt(opts, "noswap") && !sb->noswap) return -EINVAL;
+	uint64_t ram = buddy_total_pages() * (uint64_t)PAGE_SIZE;
+	uint64_t want = parse_size_opt(opts, ram);
+	if (!want) return 0;
+	int r = 0;
+	uint64_t f = spin_lock_irq(&sb->lock);
+	if (want < sb->used_bytes) r = -EINVAL;
+	else sb_set_limits(sb, want, ram);
+	spin_unlock_irq(&sb->lock, f);
+	return r;
+}
+
 int tmpfs_mount(vfs_mount_t *mnt, void *data)
 {
 	tmpfs_sb_t *sb = kmalloc(sizeof(*sb));
@@ -690,10 +726,8 @@ int tmpfs_mount(vfs_mount_t *mnt, void *data)
 
 	uint64_t ram = buddy_total_pages() * (uint64_t)PAGE_SIZE;
 	uint64_t want = parse_size_opt((const char *)data, ram);
-	sb->max_bytes  = want ? want : (ram / 2);
-	if (sb->max_bytes > ram) sb->max_bytes = ram;          /* never promise more than RAM */
-	sb->max_inodes = sb->max_bytes / PAGE_SIZE + 16;       /* one per data page, plus headroom */
-	if (sb->max_inodes < 64) sb->max_inodes = 64;
+	sb_set_limits(sb, want, ram);
+	sb->noswap = has_opt((const char *)data, "noswap");
 
 	vfs_inode_t *root_inode = tmpfs_inode_alloc(sb, NULL, S_IFDIR | parse_mode_opt((const char *)data));
 	if (!root_inode) { kfree(sb); return -1; }
@@ -715,6 +749,7 @@ int tmpfs_mount(vfs_mount_t *mnt, void *data)
 	mnt->priv    = sb;
 	mnt->kill_sb = tmpfs_kill_sb;
 	mnt->get_sb  = tmpfs_get_sb;
+	mnt->remount_sb = tmpfs_remount;
 	return 0;
 }
 

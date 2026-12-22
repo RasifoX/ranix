@@ -1221,8 +1221,14 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 		return vfs_mount_set_propagation(ktarget, type, (flags & MS_REC) != 0);
 	}
 
-	if (flags & MS_REMOUNT)
-		{ int rr = vfs_remount(ktarget, flags); return rr == -EBUSY ? rr : rr == 0 ? 0 : -22; }
+	if (flags & MS_REMOUNT) {
+		char kopts[256];   /* the filesystem's own options, new values for some */
+		const char *op = NULL;
+		if (data && strncpy_from_user(kopts, data, sizeof(kopts)) < 0) return -EFAULT;
+		if (data) op = kopts;
+		int rr = vfs_remount(ktarget, flags, op);
+		return rr == -EBUSY ? rr : rr == 0 ? 0 : -22;
+	}
 
 	if (flags & 0x2000 /* MS_MOVE */) {
 		int sr = resolve_path(ksrc, AT_FDCWD, source);
