@@ -219,7 +219,7 @@ static int nl_queue(socket_t *s, skb_t *skb, int bounded)
     s->recv_waiter = NULL;
     spin_unlock_irq(&s->recv_lock, f);
     if (w) task_wake(w);
-    sock_notify(s);
+    sock_ready(s, POLLIN_SET);
     return 0;
 }
 

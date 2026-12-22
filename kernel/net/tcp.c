@@ -952,7 +952,8 @@ static void tcp_ack_in(socket_t *s, uint32_t ack, const tcp_hdr_t *th, uint8_t h
             s->retx_deadline = kernel_ticks + s->rto;
         }
     }
-    if (s->poll_out_blocked && tcp_can_send(s)) { s->poll_out_blocked = 0; sock_notify(s); }
+    smp_mb();   /* the new window, then the mark: sock_poll_vfs sets the mark, then looks at the window */
+    if (s->poll_out_blocked && tcp_can_send(s)) { s->poll_out_blocked = 0; sock_ready(s, POLLOUT_SET); }
     tcp_wake_sender(s);
 }
 
@@ -1153,7 +1154,7 @@ static int tcp_to_accept_queue(socket_t *s)
         sock_acceptq_add_locked(ls, s);
         spin_unlock_irq(&ls->recv_lock, af);
         wake_up(&ls->accept_wq);
-        sock_notify(ls);
+        sock_ready(ls, POLLIN_SET);
         tcp_syn_done(s);
         return 1;
     }

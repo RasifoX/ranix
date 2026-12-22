@@ -275,7 +275,7 @@ int packet_ring_put(socket_t *s, netdev_t *dev, int ifindex, const uint8_t *fram
 	s->recv_waiter = NULL;
 	spin_unlock_irq(&s->recv_lock, f);
 	if (w) task_wake(w);
-	sock_notify(s);
+	sock_ready(s, POLLIN_SET);
 	return 1;
 }
 

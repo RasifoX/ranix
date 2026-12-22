@@ -145,10 +145,7 @@ static int sock_close_vfs(vfs_file_t *file)
     vfs_inode_t *in = file->inode;
 
     if (s->domain == AF_UNIX) {
-        if (s->unix_bound) {
-            unix_reg_remove(s);
-            poll_notify();   /* a sender waiting for room in this one looks again */
-        }
+        if (s->unix_bound) unix_reg_remove(s);
         if (s->tcp_state == TCP_LISTEN) {
             /* a listener's unaccepted connections go with it, as Linux's
              * unix_release_sock: each client sees its end closed, and a
@@ -185,11 +182,13 @@ static int sock_close_vfs(vfs_file_t *file)
     return 0;
 }
 
-/* A reader took from s's queue: a sender to it waiting for room (blocked in
- * unix_send_wait or in poll for POLLOUT) looks again. Only the key is used. */
+/* A reader took from s's queue: whoever waits for room in it looks again, its peer (in
+ * unix_send_wait, or in poll for POLLOUT) and those who send to it by name */
 static void unix_dequeued(socket_t *s)
 {
-    if (s->domain == AF_UNIX && s->unix_peer) sock_notify(s->unix_peer);
+    if (s->domain != AF_UNIX) return;
+    if (s->unix_peer) sock_ready(s->unix_peer, POLLOUT_SET);
+    if (s->type != SOCK_STREAM) sock_ready(s, SOCK_ROOM);
 }
 
 /* A TCP socket refused, over or never begun: hung up, with its error until someone
@@ -198,7 +197,8 @@ static void unix_dequeued(socket_t *s)
 static int tcp_over_poll(const socket_t *s)
 {
     smp_rmb();   /* after the state that says so (tcp_closed) */
-    return 0x0014 | (s->so_error ? 0x0008 : 0) | (s->remote_port ? 0x2001 : 0);
+    return POLLOUT_SET | POLLHUP | (s->so_error ? POLLERR : 0) |
+           (s->remote_port ? POLLIN_SET | POLLRDHUP : 0);
 }
 
 static int sock_poll_vfs(vfs_file_t *file)
@@ -212,7 +212,7 @@ static int sock_poll_vfs(vfs_file_t *file)
         uint64_t lf = spin_lock_irq(&s->recv_lock);
         int ready = (s->accept_head != NULL);
         spin_unlock_irq(&s->recv_lock, lf);
-        return ready ? 0x0001 : 0;
+        return ready ? POLLIN_SET : 0;
     }
     if (s->domain != AF_UNIX && s->type == SOCK_STREAM) {
         /* on its way: neither readable nor writable, until connect has its answer */
@@ -223,29 +223,32 @@ static int sock_poll_vfs(vfs_file_t *file)
     int has_data = (s->recv_head != NULL);
     spin_unlock_irq(&s->recv_lock, f);
     if (s->domain == AF_PACKET && s->pk_ring) has_data = packet_ring_readable(s);
-    int out = 0x0004;
+    int out = POLLOUT_SET;
     if (s->domain != AF_UNIX && s->type == SOCK_STREAM &&
         (s->tcp_state == TCP_ESTABLISHED || s->tcp_state == TCP_CLOSE_WAIT) && !tcp_can_send(s)) {
         s->poll_out_blocked = 1;
-        out = tcp_can_send(s) ? 0x0004 : 0;   /* an ACK may have just gone by */
+        smp_mb();
+        if (!tcp_can_send(s)) out = 0;   /* else an ACK has just gone by */
     }
     if (s->domain == AF_UNIX && !unix_can_send(s)) out = 0;   /* the peer's queue is full */
     /* the read side is closed (own SHUT_RD, or the peer's FIN or SHUT_WR):
      * POLLRDHUP, as Linux gives for a stream socket */
     int eof = sock_at_eof(s);
-    int rdhup = eof && s->type == SOCK_STREAM ? 0x2000 : 0;
+    int rdhup = eof && s->type == SOCK_STREAM ? POLLRDHUP : 0;
     /* a unix stream or seqpacket socket without a peer (it closed, or there was
      * never one) is hung up: POLLHUP, as Linux's unix_poll gives once the
      * connection is in TCP_CLOSE. plymouth --wait watches for it to learn that
      * plymouthd quit; without it the boot waited in plymouth-quit-wait forever. */
     int hup = s->domain == AF_UNIX && (s->type == SOCK_STREAM || s->unix_seqpacket) &&
-              !unix_peer_open(s) ? 0x0010 : 0;
+              !unix_peer_open(s) ? POLLHUP : 0;
     if (s->domain != AF_UNIX && rdhup && s->tcp_state != TCP_ESTABLISHED && s->tcp_state != TCP_CLOSE_WAIT)
-        hup = 0x0010;   /* both ways ended */
+        hup = POLLHUP;   /* both ways ended */
     if (s->domain != AF_UNIX && s->type == SOCK_STREAM && s->tcp_state == TCP_CLOSED)
         return tcp_over_poll(s);   /* while we looked: the bits above may lack its error */
-    return ((has_data || eof) ? 0x0001 : 0) | out | rdhup | hup;
+    return ((has_data || eof) ? POLLIN_SET : 0) | out | rdhup | hup;
 }
+
+static struct poll_src *sock_poll_src(vfs_file_t *file) { return &((socket_t *)file->inode->priv)->src; }
 
 /* All of it on a blocking socket, as much as fits otherwise. A buffer the size of
  * the request would be copied again for every short return of one segment. */
@@ -390,6 +393,14 @@ static ssize_t sock_read_vfs(vfs_file_t *file, void *buf, size_t len)
 
 #define UNIX_DGRAM_MAX 65535UL   /* skb->len is 16 bits */
 
+/* Until cond holds: 0, or -EINTR. What a send needs is room in the queue, which the
+ * head tells of, and the sender's memory budget, which comes back without a word. */
+#define unix_wait_room(src, events, cond) ({                                             \
+    long w_;                                                                             \
+    do w_ = poll_src_wait(src, events, cond, mono_ns() + POLL_UNNAMED_NS);               \
+    while (w_ == -ETIMEDOUT);                                                            \
+    w_; })
+
 /* One packet per skb. A stream goes on until all of it is queued; at the budget a
  * blocking sender waits for its reader to free some, like a full send buffer. */
 static long unix_send_wait(socket_t *s, const uint8_t *kb, size_t len, int nonblock)
@@ -403,13 +414,10 @@ static long unix_send_wait(socket_t *s, const uint8_t *kb, size_t len, int nonbl
         once = 0;
         size_t n = s->type != SOCK_STREAM ? len - done
                  : (len - done < SKB_DATA_MAX ? len - done : SKB_DATA_MAX);
-        poll_arm();   /* before the try: room, or the peer's close, that comes after it is not slept through */
         int r = unix_send(s, kb + done, (uint16_t)n);
-        if (r == -11) {
-            if (nonblock) return done ? (long)done : -11;
-            if (task_has_actionable_signal()) return done ? (long)done : -4;
-            poll_block((uint64_t)-1);
-            continue;
+        if (r == -EAGAIN && !nonblock) {
+            long w = unix_wait_room(&s->src, POLLOUT, (r = unix_send(s, kb + done, (uint16_t)n)) != -EAGAIN);
+            if (w) r = (int)w;
         }
         if (r < 0) return done ? (long)done : r;
         done += (size_t)r;
@@ -914,15 +922,6 @@ static int sock_ioctl_vfs(vfs_file_t *file, uint32_t cmd, uint64_t arg)
     }
 }
 
-/* EPOLLET edges: a socket changes when someone notifies its key (data in, room
- * out, a connection, a shutdown), not when anything else in the system does.
- * One counter for both directions: Linux too reports the full mask on any
- * wakeup of the socket. */
-static void sock_poll_gens(vfs_file_t *f, uint64_t *in_gen, uint64_t *out_gen)
-{
-    socket_t *s = (socket_t *)f->inode->priv;
-    *in_gen = *out_gen = s ? __atomic_load_n(&s->poll_events, __ATOMIC_SEQ_CST) : 0;
-}
 
 /* mmap of a packet socket: its PACKET_RX_RING, a page at a time, each held by
  * the mapping (munmap frees it, the ring's own goes with the socket) */
@@ -934,15 +933,14 @@ static uint64_t sock_mmap_vfs(vfs_file_t *f, off_t off)
 }
 
 static vfs_fops_t sock_fops = {
-    .poll_keyed = 1,
     .takes_async = 1,
     .mmap  = sock_mmap_vfs,
     .mmap_cacheable = 1,
-    .poll_gens = sock_poll_gens,
     .read  = sock_read_vfs,
     .write = sock_write_vfs,
     .close = sock_close_vfs,
     .poll  = sock_poll_vfs,
+    .poll_src = sock_poll_src,
     .ioctl = sock_ioctl_vfs,
 };
 
@@ -1243,27 +1241,21 @@ static long unix_dgram_user(socket_t *s, const void *buf, size_t len, int nonblo
     int err = 0;
     socket_t *t = unix_dgram_target(s, path, pathlen, &err);
     long r = err;
-    if (t) {
-        for (;;) {   /* its queue full: wait for room, as unix_send_wait */
-            poll_arm();   /* before the try: a close between them is not missed */
-            r = unix_send_to(s, t, kb, (uint16_t)len);
-            if (r != -11 || nonblock) break;
-            if (task_has_actionable_signal()) { r = -4; break; }
-            poll_block((uint64_t)-1);
-            /* The receiver may have gone while this waited, its queue never
-             * to drain (LTP sendmsg02's clients waited for ever). As Linux's
-             * restart: by name, look the name up again (a socket bound there
-             * since takes it, none is ECONNREFUSED); connect()ed, a peer gone
-             * is ECONNREFUSED. */
-            int e2 = 0;
-            socket_t *now = unix_dgram_target(s, path, pathlen, &e2);
-            if (now == t) { sock_put(now); continue; }
-            sock_put(t);
-            t = ka ? now : NULL;
-            if (!ka && now) sock_put(now);
-            if (!t) { r = ka ? e2 : -ECONNREFUSED; break; }
+    while (t) {
+        r = unix_send_to(s, t, kb, (uint16_t)len);
+        if (r == -EAGAIN && !nonblock) {   /* its queue is full */
+            long w = unix_wait_room(&t->src, SOCK_ROOM, (r = unix_send_to(s, t, kb, (uint16_t)len)) != -EAGAIN);
+            if (w) r = w;
         }
-        if (t) sock_put(t);
+        /* The receiver may have closed meanwhile, its queue never to drain (LTP
+         * sendmsg02's clients waited for ever). As Linux's restart: by name, look the
+         * name up again (a socket bound there since takes it, none is ECONNREFUSED);
+         * connect()ed, a peer gone is ECONNREFUSED. */
+        int gone = r == -ECONNREFUSED && ka && t->unix_closed;
+        sock_put(t);
+        if (!gone) break;
+        t = unix_dgram_target(s, path, pathlen, &err);
+        if (!t) r = err;
     }
     kfree(kb);
     return r;
@@ -1787,7 +1779,7 @@ static long connect_unix(socket_t *s, const void *uaddr, uint32_t addrlen, int n
     sock_hold(ls);
     spin_unlock_irq(&unix_reg_lock, rf);
     wake_up(&ls->accept_wq);
-    sock_notify(ls);   /* a server that polls its listener: it heard of a client up to 100 ms late */
+    sock_ready(ls, POLLIN_SET);
     sock_put(ls);
     return 0;
 }

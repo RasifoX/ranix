@@ -9,6 +9,7 @@
 #include <kernel/lib/string.h>
 #include <kernel/net/net.h>
 #include <kernel/sync.h>
+#include <kernel/poll.h>
 
 struct process;
 typedef struct process process_t;
@@ -205,7 +206,7 @@ typedef struct socket {
     uint8_t   tcp_nodelay;      /* disable Nagle: send small segments immediately */
     uint8_t   tcp_cork;         /* TCP_CORK: every send is held as if it had MSG_MORE */
     uint8_t  *udp_cork;         /* UDP MSG_MORE: the datagram still being built (kmalloc) */
-    volatile uint64_t poll_events;   /* this socket's own notifications: EPOLLET edges (sock_notify) */
+    struct poll_src src;        /* who polls it: sock_ready */
     uint32_t  udp_cork_len;
     uint8_t  *tcp_hold;         /* TCP MSG_MORE: bytes held for the next send (TCP_HOLD_MAX, kmalloc) */
     uint32_t  tcp_hold_len;
@@ -424,16 +425,17 @@ int unix_can_send(socket_t *s);
 int unix_send_scm(socket_t *s, const void *data, uint16_t len, void **files, int nfiles);
 int unix_send_scm_to(socket_t *s, socket_t *peer, const void *data, uint16_t len, void **files, int nfiles);
 
-/* A change on the socket a poller should hear of (data in, room out, a
- * connection, a shutdown): counted on the socket itself, so an edge-triggered
- * epoll sees this socket's events only. The shared poll key counters are
- * hashed into buckets: another file in the same bucket (a pipe) looked like an
- * edge here (test_epolletsock, 1 in 200 on Casper). */
-static inline void sock_notify(socket_t *s)
-{
-    __atomic_add_fetch(&s->poll_events, 1, __ATOMIC_SEQ_CST);
-    poll_notify_key(s);
-}
+/* The events (POLL*, kernel/poll.h) that may have come true on the socket, told after
+ * the change is made: data in is POLLIN_SET, room to send POLLOUT_SET. Each one told is
+ * an edge for EPOLLET, so what did not change is not told. */
+static inline void sock_ready(socket_t *s, uint32_t events) { poll_src_wake(&s->src, events); }
+
+/* Any of them: connected, refused, shut down, an error */
+static inline void sock_notify(socket_t *s) { sock_ready(s, POLL_ANY); }
+
+/* An event of our own, above the ABI's: the queue of an AF_UNIX datagram socket has
+ * room again. Who sends to it by name waits for it on the socket itself. */
+#define SOCK_ROOM 0x10000u
 
 /* readv/writev on a socket go the message path: one datagram for all pieces */
 struct vfs_file;

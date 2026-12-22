@@ -124,6 +124,7 @@ socket_t *sock_alloc(int domain, int type, int proto)
     memset(s, 0, sizeof(*s));
     wait_queue_init(&s->accept_wq);
     wait_queue_init(&s->conn_wait);
+    poll_src_init(&s->src);
     s->refcount = 1;
     s->domain = domain;
     s->type   = type;
@@ -221,7 +222,7 @@ void sock_acceptq_untake(socket_t *ls, socket_t *c)
     __atomic_store_n(&ls->acceptq_len, ls->acceptq_len + 1, __ATOMIC_RELAXED);
     spin_unlock_irq(&ls->recv_lock, f);
     wake_up(&ls->accept_wq);   /* another accept() may have found the queue empty meanwhile */
-    sock_notify(ls);
+    sock_ready(ls, POLLIN_SET);
 }
 
 socket_t *sock_acceptq_detach_locked(socket_t *ls)
@@ -274,7 +275,7 @@ void sock_queue_skb(socket_t *s, skb_t *skb)
     process_t *w = recvq_add_locked(s, skb);
     spin_unlock_irq(&s->recv_lock, f);
     if (w) task_wake(w);
-    sock_notify(s);
+    sock_ready(s, POLLIN_SET);
 }
 
 /* A datagram socket (UDP, ping, raw ICMP) queues only what fits in its
@@ -295,7 +296,7 @@ static int sock_queue_dgram(socket_t *s, skb_t *skb)
     process_t *w = recvq_add_locked(s, skb);
     spin_unlock_irq(&s->recv_lock, f);
     if (w) task_wake(w);
-    sock_notify(s);
+    sock_ready(s, POLLIN_SET);
     return 0;
 }
 
@@ -340,6 +341,7 @@ void unix_close(socket_t *s)
     s->rcv_buffered = 0;
     spin_unlock_irq(&s->recv_lock, f);
     while (q) { skb_t *n = q->next; skb_free(q); q = n; }
+    poll_src_gone(&s->src);   /* who waits to send to it by name finds it closed */
     socket_t *peer = s->unix_peer;
     if (peer) {
         unix_wake_reader(peer);
@@ -422,7 +424,7 @@ static int unix_queue_skb(socket_t *s, socket_t *t, skb_t *skb)
     process_t *w = recvq_add_locked(t, skb);
     spin_unlock_irq(&t->recv_lock, f);
     if (w) task_wake(w);
-    sock_notify(t);   /* a poll()/epoll waiter hears it too */
+    sock_ready(t, POLLIN_SET);
     return 0;
 }
 
