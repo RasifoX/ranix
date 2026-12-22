@@ -131,6 +131,7 @@ static inline uint32_t sdev_decode(uint64_t dev)   /* new_decode_dev */
 #define MS_NOEXEC  0x0008
 #define MS_REMOUNT 0x0020
 #define MS_BIND    0x1000
+#define MS_MOVE    0x2000
 #define MS_NOSYMFOLLOW 0x0100   /* a symlink on it is not followed: ELOOP */
 #define MS_NOATIME     0x0400
 #define MS_NODIRATIME  0x0800
@@ -143,6 +144,7 @@ static inline uint32_t sdev_decode(uint64_t dev)   /* new_decode_dev */
 #define MS_KEPT (MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOSYMFOLLOW | MS_NOATIME | MS_NODIRATIME | MS_STRICTATIME)
 static inline unsigned long mnt_flags_of(unsigned long flags)
 {
+	if (flags & MS_STRICTATIME) flags &= ~(unsigned long)MS_NOATIME;   /* asked for both: every access counts */
 	return (flags & MS_KEPT) | ((flags & (MS_NOATIME | MS_STRICTATIME)) ? 0 : MS_RELATIME);
 }
 #define MS_SILENT  0x8000
@@ -151,6 +153,9 @@ static inline unsigned long mnt_flags_of(unsigned long flags)
 #define MS_PRIVATE    (1UL << 18)
 #define MS_SLAVE      (1UL << 19)
 #define MS_SHARED     (1UL << 20)
+#define MS_NOUSER     (1UL << 31)   /* the kernel's own mounts: refused from a program */
+#define MS_MGC_VAL    0xC0ED0000UL
+#define MS_MGC_MSK    0xFFFF0000UL
 #define MS_PROPAGATION (MS_UNBINDABLE | MS_PRIVATE | MS_SLAVE | MS_SHARED)
 
 struct vfs_inode;

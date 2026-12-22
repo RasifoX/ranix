@@ -3604,8 +3604,8 @@ static void mt_put_opts(mtab_out_t *o, unsigned long fl)
 	if (fl & MS_NOEXEC) mt_put(o, ",noexec");
 	if (fl & MS_NOSYMFOLLOW) mt_put(o, ",nosymfollow");
 	if (fl & MS_NOATIME) mt_put(o, ",noatime");
-	else if (!(fl & MS_STRICTATIME)) mt_put(o, ",relatime");
 	if (fl & MS_NODIRATIME) mt_put(o, ",nodiratime");
+	if (!(fl & (MS_NOATIME | MS_STRICTATIME))) mt_put(o, ",relatime");
 }
 
 /* mountinfo's optional fields: the peer group, the master, the nearest group

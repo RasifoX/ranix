@@ -44,6 +44,7 @@ check "c-vforkvm"           "OK"                 "$(timeout 30 /bin/test_vforkvm
 check "c-memfdhuge"         "OK"                 "$(timeout 30 /bin/test_memfdhuge 2>&1 | tail -1)"
 check "c-niceshare"         "OK"                 "$(timeout 30 /bin/test_niceshare 2>&1 | tail -1)"
 check "c-msmove"            "OK"                 "$(timeout 30 /bin/test_msmove 2>&1 | tail -1)"
+check "c-mountdecode"       "OK"                 "$(timeout 30 /bin/test_mountdecode 2>&1 | tail -1)"
 check "c-remapfp"           "OK"                 "$(timeout 30 /bin/test_remapfp 2>&1 | tail -1)"
 check "c-processvm"         "OK"                 "$(timeout 30 /bin/test_processvm 2>&1 | tail -1)"
 check "c-oldcalls"          "OK"                 "$(timeout 30 /bin/test_oldcalls 2>&1 | tail -1)"

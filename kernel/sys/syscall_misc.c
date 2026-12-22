@@ -1136,6 +1136,16 @@ static vfs_dentry_t *mount_point_lookup(const char *ktarget)
 	return d && d->inode ? d : NULL;
 }
 
+/* The tree a bind or a move is of. None named, or "", is EINVAL, not a path
+ * that is not there. */
+static int mount_source_path(const char *source, char *ksrc)
+{
+	char c;
+	if (!source) return -EINVAL;
+	if (copy_from_user(&c, source, 1)) return -EFAULT;
+	return c ? resolve_path(ksrc, AT_FDCWD, source) : -EINVAL;
+}
+
 /* mount(2) of a disk filesystem: source names the block device ("/dev/usb0"),
  * which becomes the fill data, and what /proc/mounts shows as the source */
 static long mount_block_fs(const char *source, const char *ktarget, const char *fsname,
@@ -1196,6 +1206,12 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 	if (tr) return tr;
 	vfs_dentry_t *mpd = mount_point_lookup(ktarget);
 	if (!mpd) return task_current()->walk_denied ? -EACCES : -ENOENT;
+	/* the names first, then the flags, then the right: Linux's order */
+	if (flags & MS_NOUSER) return -EINVAL;
+	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
+	/* Landlock: a confined task changes no mount (one over an allowed path
+	 * would bring any tree there), as Linux's hook_sb_mount */
+	if (task_current()->landlock) return -EPERM;
 	/* The target by the path its walk took, links resolved, as Linux records
 	 * the mount point: systemd mounts on /proc/self/fd/N (mount_nofollow) and
 	 * then finds the mount in mountinfo, and a remount or umount by the
@@ -1203,6 +1219,43 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 	{
 		PATHBUF(real);
 		if (real && vfs_real_path(ktarget, real) == 0) memcpy(ktarget, real, strlen(real) + 1);
+	}
+
+	/* One call does one thing, and the first of these it names is it: remount,
+	 * bind, change of type, move, else a new mount. What the others would need
+	 * is ignored, so MS_BIND | MS_PRIVATE is a bind (container runtimes pass
+	 * that) and not a type change with a flag too many. */
+	if (flags & MS_REMOUNT) {
+		char kopts[256];   /* the filesystem's own options, new values for some */
+		const char *op = NULL;
+		if (data && strncpy_from_user(kopts, data, sizeof(kopts)) < 0) return -EFAULT;
+		if (data) op = kopts;
+		int rr = vfs_remount(ktarget, flags, op);
+		return rr == -EBUSY ? rr : rr == 0 ? 0 : -22;
+	}
+
+	/* mount --bind DIR TARGET: the same tree seen at a second place, as chroots and
+	 * containers build their /dev, /home and sockets. Mounts are kept per
+	 * dentry, so the mounts below the source show at the target either way
+	 * (MS_REC or not). A file binds onto a file (systemd's ProtectHostname=
+	 * binds /proc/sys/kernel/hostname onto itself, InaccessiblePaths= an empty
+	 * node over a file); a directory onto a file or the reverse is ENOTDIR,
+	 * as Linux's graft_tree. A tree on an unbindable mount is EINVAL. The new
+	 * place has the options of the mount its source is on (nosuid stays
+	 * nosuid); the call's own are for a remount of it to give. */
+	if (flags & MS_BIND) {
+		int sr = mount_source_path(source, ksrc);
+		if (sr) return sr;
+		if (vfs_mount_unbindable_at(ksrc)) return -EINVAL;
+		/* kept: a cgroupfs or /proc/PID name gets a dentry the mount can hold */
+		vfs_dentry_t *src = vfs_dentry_resolve_kept(ksrc);
+		vfs_dentry_t *mp = src ? vfs_dentry_resolve_kept(ktarget) : NULL;
+		long br = !src || !mp || !src->inode || !mp->inode ? -ENOENT
+		        : S_ISDIR(src->inode->mode) != S_ISDIR(mp->inode->mode) ? -ENOTDIR
+		        : vfs_bind(current_mnt_ns(), mp, src, ktarget, vfs_path_mnt_flags(ksrc));
+		if (mp) vfs_dentry_unpin(mp);
+		if (src) vfs_dentry_unpin(src);
+		return br;
 	}
 
 	/* mount --make-{private,slave,unbindable,shared}[r]: source and fstype
@@ -1216,41 +1269,10 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 		return vfs_mount_set_propagation(ktarget, type, (flags & MS_REC) != 0);
 	}
 
-	if (flags & MS_REMOUNT) {
-		char kopts[256];   /* the filesystem's own options, new values for some */
-		const char *op = NULL;
-		if (data && strncpy_from_user(kopts, data, sizeof(kopts)) < 0) return -EFAULT;
-		if (data) op = kopts;
-		int rr = vfs_remount(ktarget, flags, op);
-		return rr == -EBUSY ? rr : rr == 0 ? 0 : -22;
-	}
-
-	if (flags & 0x2000 /* MS_MOVE */) {
-		int sr = resolve_path(ksrc, AT_FDCWD, source);
+	if (flags & MS_MOVE) {
+		int sr = mount_source_path(source, ksrc);
 		if (sr) return sr;
 		return vfs_move_mount(ksrc, ktarget);
-	}   /* the atime flags are kept unless given */
-
-	/* mount --bind DIR TARGET: the same tree seen at a second place, as chroots and
-	 * containers build their /dev, /home and sockets. Mounts are kept per
-	 * dentry, so the mounts below the source show at the target either way
-	 * (MS_REC or not). A file binds onto a file (systemd's ProtectHostname=
-	 * binds /proc/sys/kernel/hostname onto itself, InaccessiblePaths= an empty
-	 * node over a file); a directory onto a file or the reverse is ENOTDIR,
-	 * as Linux's graft_tree. A tree on an unbindable mount is EINVAL. */
-	if (flags & 0x1000 /* MS_BIND */) {
-		int sr = resolve_path(ksrc, AT_FDCWD, source);
-		if (sr) return sr;
-		if (vfs_mount_unbindable_at(ksrc)) return -EINVAL;
-		/* kept: a cgroupfs or /proc/PID name gets a dentry the mount can hold */
-		vfs_dentry_t *src = vfs_dentry_resolve_kept(ksrc);
-		vfs_dentry_t *mp = src ? vfs_dentry_resolve_kept(ktarget) : NULL;
-		long br = !src || !mp || !src->inode || !mp->inode ? -ENOENT
-		        : S_ISDIR(src->inode->mode) != S_ISDIR(mp->inode->mode) ? -ENOTDIR
-		        : vfs_bind(current_mnt_ns(), mp, src, ktarget, mnt_flags_of(flags));
-		if (mp) vfs_dentry_unpin(mp);
-		if (src) vfs_dentry_unpin(src);
-		return br;
 	}
 
 	if (!fstype) return -EINVAL;   /* a new mount names its type (Linux do_new_mount) */
@@ -1291,12 +1313,18 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 static long sys_mount(const char *source, const char *target, const char *fstype,
                       unsigned long flags, const void *data)
 {
-	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
-	/* Landlock: a confined task changes no mount (one over an allowed path
-	 * would bring any tree there), as Linux's hook_sb_mount */
-	if (task_current()->landlock) return -EPERM;
+	/* The magic number every caller had to pass before Linux 2.4 sits where flags
+	 * are now: taken off whole, or its bits read as MS_PRIVATE and MS_SLAVE.
+	 * bubblewrap still passes it. */
+	if ((flags & MS_MGC_MSK) == MS_MGC_VAL) flags &= ~MS_MGC_MSK;
 	char *buf = kmalloc(2 * PATH_MAX);
 	if (!buf) return -ENOMEM;
+	/* a bad name is EFAULT whatever the call would do with it */
+	if ((fstype && strncpy_from_user(buf, fstype, PATH_MAX) < 0) ||
+	    (source && strncpy_from_user(buf, source, PATH_MAX) < 0)) {
+		kfree(buf);
+		return -EFAULT;
+	}
 	long r = sys_mount_in(source, target, fstype, flags, data, buf, buf + PATH_MAX);
 	kfree(buf);
 	return r;
