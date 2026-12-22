@@ -119,6 +119,22 @@ int VNAME(clock_getres)(int clk, struct vts *ts)
 	return (int)vsyscall2(SYS_clock_getres_, clk, (long)ts);
 }
 
+/* Where a signal handler without a restorer returns to (glibc sets none here).
+ * libgcc's unwinder and gdb know a signal frame by these two instructions; the
+ * nop is for an unwinder that looks up the function at the return address - 1. */
+#if defined(__aarch64__)
+__asm__(
+"	.text\n"
+"	.balign	16\n"
+"	nop\n"
+"	.global	__kernel_rt_sigreturn\n"
+"	.type	__kernel_rt_sigreturn, %function\n"
+"__kernel_rt_sigreturn:\n"
+"	mov	x8, #139\n"
+"	svc	#0\n"
+"	.size	__kernel_rt_sigreturn, . - __kernel_rt_sigreturn\n");
+#endif
+
 #if defined(__x86_64__)
 long __vdso_time(long *tp)
 {

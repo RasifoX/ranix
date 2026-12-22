@@ -1537,8 +1537,6 @@ typedef struct {
 #endif
 } abi_stack_t;
 
-#define SS_AUTODISARM_ (1U << 31)
-
 static long sys_sigaltstack(const stack_t *uss_, stack_t *uoss_, uint64_t usp)
 {
 	const abi_stack_t *uss = (const abi_stack_t *)uss_;
@@ -1560,17 +1558,7 @@ static long sys_sigaltstack(const stack_t *uss_, stack_t *uoss_, uint64_t usp)
 		if (copy_from_user(&us, uss, sizeof us) != 0)
 			return -EFAULT;
 		stack_t ss = { .ss_sp = us.ss_sp, .ss_flags = us.ss_flags, .ss_size = us.ss_size };
-		if (on) return -EPERM;   /* cannot swap the stack being run on */
-		int mode = (int)((unsigned)ss.ss_flags & ~SS_AUTODISARM_);
-		if (mode != 0 && mode != SS_ONSTACK && mode != SS_DISABLE) return -EINVAL;
-		if (mode == SS_DISABLE) {
-			p->altstack.ss_flags = SS_DISABLE;
-			p->altstack.ss_sp    = NULL;
-			p->altstack.ss_size  = 0;
-		} else {
-			if (ss.ss_size < 2048) return -ENOMEM;   /* < MINSIGSTKSZ */
-			p->altstack = ss;
-		}
+		return sig_altstack_set(p, &ss, usp);
 	}
 	return 0;
 }

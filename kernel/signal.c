@@ -863,6 +863,24 @@ uint64_t sig_frame_sp(process_t *p, unsigned long sa_flags, uint64_t sp)
 	if (sp >= lo && sp - lo < size) return sp;
 	return lo + size;
 }
+
+/* The task's alternate stack becomes *ss: sigaltstack(2), and rt_sigreturn on
+ * the ABIs whose frame carries it. 0, or -errno with the old one kept; EPERM
+ * while usp runs on the old one. */
+long sig_altstack_set(process_t *p, const stack_t *ss, uint64_t usp)
+{
+	uint64_t lo = (uint64_t)p->altstack.ss_sp;
+	if (p->altstack.ss_size && usp >= lo && usp - lo < p->altstack.ss_size) return -EPERM;
+	int mode = (int)((unsigned)ss->ss_flags & ~SS_AUTODISARM);
+	if (mode != 0 && mode != SS_ONSTACK && mode != SS_DISABLE) return -EINVAL;
+	if (mode == SS_DISABLE) {
+		p->altstack = (stack_t){ .ss_flags = SS_DISABLE };
+		return 0;
+	}
+	if (ss->ss_size < ARCH_MINSIGSTKSZ) return -ENOMEM;
+	p->altstack = *ss;
+	return 0;
+}
 #define SA_RESETHAND 0x80000000UL
 
 int task_has_actionable_signal(void) { return task_has_actionable_signal_but(0); }

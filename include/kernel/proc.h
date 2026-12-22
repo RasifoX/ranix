@@ -108,6 +108,12 @@ typedef struct {
 
 #define SS_ONSTACK  1
 #define SS_DISABLE  2
+#define SS_AUTODISARM (1U << 31)
+
+/* the smallest alternate stack taken: the ABI's MINSIGSTKSZ (asm/signal.h) */
+#ifndef ARCH_MINSIGSTKSZ
+#define ARCH_MINSIGSTKSZ 2048
+#endif
 
 typedef enum {
 	PROC_RUNNING  = 0,

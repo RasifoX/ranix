@@ -453,6 +453,7 @@ $(BUILD_DIR)/vdso_image.h: $(VDSO_SO)
 	@printf 'static const unsigned char vdso_image[] = {\n' > $@
 	@od -An -v -tx1 $(VDSO_SO) | sed 's/[0-9a-f][0-9a-f]/0x&,/g' >> $@
 	@printf '};\nstatic const unsigned long vdso_image_len = sizeof(vdso_image);\n' >> $@
+	@$(VDSO_NM) -D $(VDSO_SO) | sed -n 's/^\([0-9a-f]*\) T __\(kernel\|vdso\)_rt_sigreturn.*/#define VDSO_SIGRETURN_OFF 0x\1UL/p' >> $@
 
 $(BUILD_DIR)/kernel/vdso.o: $(BUILD_DIR)/vdso_image.h
 

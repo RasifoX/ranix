@@ -32,6 +32,16 @@ typedef struct {
 #define ARCH_SPSR_KERNEL_TASK  0x00000005UL  /* EL1h, DAIF=0 */
 #define ARCH_SPSR_USER_TASK    0x00000000UL  /* EL0t, I=0 F=0 (all unmasked) */
 
+/* PSTATE from user memory (a signal frame, a tracer's registers) on its way to
+ * SPSR_EL1: EL0 owns the condition flags, TCO, DIT, SSBS and BTYPE. The mode
+ * and the interrupt masks are the kernel's; a value that sets one is refused
+ * where the interface can say so, and never reaches the CPU. */
+#define PSTATE_USER_BITS       0xF3001C00UL
+#define PSTATE_BTYPE_TCO       0x02000C00UL  /* cleared where a new function starts */
+#define PSTATE_I               (1UL << 7)    /* IRQs masked */
+#define PSTATE_SS              (1UL << 21)   /* software step: run one instruction, then trap */
+#define pstate_user_ok(v)      (((v) & 0x3DFUL) == 0)   /* M[4:0] EL0t, DAIF clear */
+
 /* syscall register convention (aarch64 ABI) */
 #define CTX_SYSCALL_N(ctx)      ((ctx)->regs[8])
 #define CTX_SYSCALL_ARG0(ctx)   ((ctx)->regs[0])

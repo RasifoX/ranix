@@ -16,6 +16,7 @@ void vdso_init(void);
 void vdso_map(vm_space_t *vs);
 void vdso_sleep(int asleep);        /* kernel/suspend.c: vDSO takes the syscall while asleep */
 void vdso_time_changed(void);       /* refresh the vvar after a clock step */
+uint64_t vdso_sigreturn(void);      /* user address of the image's signal trampoline, 0 where it has none */
 /* pa is the vvar page: read-only in every space, never written from user space */
 int  vdso_vvar_page(uint64_t pa);
 

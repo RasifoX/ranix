@@ -41,6 +41,8 @@
 #define SIGPOLL    SIGIO
 #define SIGSTKFLT_ABI 1   /* the ABI has SIGSTKFLT */
 
+#define ARCH_MINSIGSTKSZ 5120   /* the signal frame alone is 4.7 KB (asm/sigcontext.h) */
+
 /* struct sigaction in the ABI's layout is the kernel's own (sigaction_t:
  * handler, flags, restorer, the first 64 bits of the mask), and so are the
  * SA_ flag values: a plain copy each way */

@@ -87,6 +87,15 @@ void vdso_map(vm_space_t *vm)
 		       VM_USER | VM_READ | VM_EXEC | VM_NOFREE);
 }
 
+uint64_t vdso_sigreturn(void)
+{
+#ifdef VDSO_SIGRETURN_OFF   /* from the image's symbol table, by the build */
+	return VDSO_VADDR + VDSO_SIGRETURN_OFF;
+#else
+	return 0;
+#endif
+}
+
 int vdso_vvar_page(uint64_t pa) { return vvar_phys && pa == vvar_phys; }
 
 static inline uint64_t hw_counter(void) { return arch_counter(); }

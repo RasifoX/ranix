@@ -16,6 +16,7 @@
 #include <kernel/mm/pmm.h>
 #include <kernel/mm/buddy.h>
 #include <kernel/sysvipc.h>
+#include <kernel/sigframe.h>
 #include <kernel/errno.h>
 #include <kernel/lib/string.h>
 #include <kernel/proc.h>
@@ -104,6 +105,9 @@ WEAK long arch_ipc_ds_in(int kind, void *kds, const void *ubuf)
 {
 	return copy_from_user(kds, ubuf, ipc_ds_size(kind)) ? -EFAULT : 0;
 }
+
+/* a frame that fits the ABI's MINSIGSTKSZ (include/kernel/sigframe.h) */
+WEAK unsigned long arch_sigframe_max(void) { return ARCH_MINSIGSTKSZ; }
 
 /* no hardware watchdog timer (include/kernel/watchdog.h) */
 WEAK const wdog_hw_t *board_watchdog(int asked) { (void)asked; return NULL; }
