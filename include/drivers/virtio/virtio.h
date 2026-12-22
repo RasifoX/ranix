@@ -100,6 +100,7 @@ int  virtio_net_attach(virtio_dev_t *d);
 /* A device window on a bus without discovery, as the board's description lists
  * it: 0 when a device was there and has a driver. */
 int  virtio_mmio_probe(uint64_t pa, uint64_t size, uint32_t irq);
+void virtio_mmio_register(void);             /* every window the device tree lists */
 void virtio_pci_register(void);              /* the functions on the PCI buses that have a driver */
 
 #endif

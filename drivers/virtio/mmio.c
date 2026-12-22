@@ -7,7 +7,9 @@
  * empty one answers with device type 0. Version 1 is the interface of before
  * 1.0 (4.2.4), still what QEMU's virt machines give unless told otherwise;
  * version 2 is the standard's. */
+#include <drivers/irqchip/irqchip.h>
 #include <drivers/virtio/virtio.h>
+#include <kernel/fdt.h>
 #include <kernel/hal.h>
 #include <kernel/irq.h>
 #include <kernel/kprintf.h>
@@ -139,4 +141,17 @@ int virtio_mmio_probe(uint64_t pa, uint64_t size, uint32_t irq)
 		return -1;
 	}
 	return virtio_probe(&d);
+}
+
+/* Every window the device tree lists, in its order. QEMU's virt machines fill
+ * them so that the first disk in the tree is the one Linux calls vda, too. */
+void virtio_mmio_register(void)
+{
+	uint64_t pa, size;
+	uint32_t len;
+	for (int n = -1; (n = fdt_find_compatible(n, "virtio,mmio")) >= 0; ) {
+		const void *spec = fdt_prop(n, "interrupts", &len);
+		int irq = spec ? irqchip_dt_irq(spec, len / 4) : -1;
+		if (fdt_reg(n, 0, &pa, &size) == 0) virtio_mmio_probe(pa, size, irq > 0 ? (uint32_t)irq : 0);
+	}
 }
