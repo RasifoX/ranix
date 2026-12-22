@@ -14,6 +14,7 @@
  * mountpoint), its holds taken as a namespace copy takes them, in no table
  * yet and with a mountinfo ID of its own. NULL: no memory. */
 vfs_mount_t *vfs_mount_copy_locked(const vfs_mount_t *m);
+void vfs_mount_sb_link(vfs_mount_t *m);   /* the copy counts for its filesystem */
 
 /* The view a mount made inside m lives in (vfs_mount_t.under_id): m's own ID
  * when m is a bind of a tree into another place, else the view m lives in. */

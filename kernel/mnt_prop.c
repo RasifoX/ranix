@@ -367,6 +367,7 @@ static int tree_copy(prop_ctx_t *x, const prop_cand_t *c)
 		vfs_mount_t *nm = vfs_mount_copy_locked(src);
 		cp[i] = nm;
 		if (!nm) continue;
+		vfs_mount_sb_link(nm);
 		nm->under_id = key;
 		if (i == 0) path_under(nm->mnt_path, c->t->mnt_path, src->mountpoint, c->t->root);
 		else if (cp[0]) path_under(nm->mnt_path, cp[0]->mnt_path, src->mountpoint, x->tree[0]->root);

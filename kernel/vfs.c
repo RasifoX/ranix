@@ -1614,6 +1614,37 @@ static void *dentry_bdev_get(vfs_dentry_t *d)
 static uint32_t sdev_next = 16;
 static uint32_t mnt_id_next = 20;   /* mountinfo IDs, as Linux's mnt_id_ida hands them out */
 
+/* Every mount there is, in any table, detached or kept by an open file, by the
+ * filesystem it shows. When the last one of a filesystem goes, the filesystem
+ * is unmounted, whatever paths and namespaces it was seen at. */
+#define SB_MOUNTS_N 64
+static vfs_mount_t *sb_mounts[SB_MOUNTS_N];
+static spinlock_t   sb_mounts_lock = SPINLOCK_INIT;   /* innermost */
+void (*vfs_sb_gone_hook)(uint32_t sdev);
+
+/* m, new or copied from another, has its sdev for good */
+void vfs_mount_sb_link(vfs_mount_t *m)
+{
+	vfs_mount_t **b = &sb_mounts[m->sdev % SB_MOUNTS_N];
+	uint64_t f = spin_lock_irq(&sb_mounts_lock);
+	m->sb_next  = *b;
+	m->sb_pprev = b;
+	if (*b) (*b)->sb_pprev = &m->sb_next;
+	*b = m;
+	spin_unlock_irq(&sb_mounts_lock, f);
+}
+
+static void mount_sb_unlink(vfs_mount_t *m)
+{
+	uint64_t f = spin_lock_irq(&sb_mounts_lock);
+	*m->sb_pprev = m->sb_next;
+	if (m->sb_next) m->sb_next->sb_pprev = m->sb_pprev;
+	vfs_mount_t *o = sb_mounts[m->sdev % SB_MOUNTS_N];
+	while (o && o->sdev != m->sdev) o = o->sb_next;
+	spin_unlock_irq(&sb_mounts_lock, f);
+	if (!o && vfs_sb_gone_hook) vfs_sb_gone_hook(m->sdev);
+}
+
 static uint32_t dentry_sdev(vfs_dentry_t *d)
 {
 	mnt_namespace_t *ns = current_mnt_ns();
@@ -2902,6 +2933,7 @@ mnt_namespace_t *mnt_ns_clone(mnt_namespace_t *old, struct user_namespace *owner
 		if (nm->bdev) block_fs_get(nm->bdev);
 		if (nm->mountpoint) nm->mountpoint->pins++;
 		if (nm->pin_root)   nm->root->pins++;
+		vfs_mount_sb_link(nm);
 		if (to_slave && nm->prop_group) { nm->prop_master = nm->prop_group; nm->prop_group = 0; }
 		nm->next = NULL;
 		*tail    = nm;
@@ -2914,6 +2946,7 @@ mnt_namespace_t *mnt_ns_clone(mnt_namespace_t *old, struct user_namespace *owner
 
 static void mount_release(vfs_mount_t *m)
 {
+	mount_sb_unlink(m);
 	if (m->bdev) block_fs_put(m->bdev);
 	kfree(m);
 }
@@ -3060,6 +3093,7 @@ static vfs_mount_t *mount_alloc(const char *path, const char *fstype, void *data
 		return NULL;
 	}
 	mnt->bdev = bd;
+	vfs_mount_sb_link(mnt);
 	return mnt;
 }
 
@@ -3222,6 +3256,7 @@ static void mount_hold_tree(vfs_mount_t *m, vfs_dentry_t *d)
 		m->get_sb(m->priv);
 	}
 	m->sdev = src ? src->sdev : __atomic_add_fetch(&sdev_next, 1, __ATOMIC_SEQ_CST);
+	vfs_mount_sb_link(m);
 	m->mnt_id = __atomic_add_fetch(&mnt_id_next, 1, __ATOMIC_SEQ_CST);
 	if (src) memcpy(m->source, src->source, sizeof(m->source));   /* Linux: a bind shows its source's device */
 	else mount_set_source(m, NULL, NULL);

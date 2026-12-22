@@ -638,6 +638,7 @@ check "c-fsuidfork"       "OK"                 "$(timeout 30 /bin/test_fsuidfork
 check "c-mremapfile-ext"   "OK"                 "$(timeout 30 /bin/test_mremapfile /mnt 2>&1 | last)"
 check "c-mremapfile-shm"   "OK"                 "$(timeout 30 /bin/test_mremapfile /dev/shm 2>&1 | last)"
 check "c-inotifyumount"   "OK"                 "$(timeout 30 /bin/test_inotifyumount 2>&1 | last)"
+check "c-unmwatch"        "OK"                 "$(timeout 30 /bin/test_unmwatch 2>&1 | last)"
 check "c-membarreg"       "OK"                 "$(timeout 30 /bin/test_membarreg 2>&1 | last)"
 check "c-fcwb-ext"        "OK"                 "$(timeout 60 /bin/test_fcwb /mnt 2>&1 | last)"
 # a memfd takes the room the clean disk cache holds before a write is refused

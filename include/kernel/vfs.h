@@ -567,6 +567,7 @@ typedef struct vfs_mount {
                                        * where it was made, not where its dentry first appears.
                                        * Compared, never followed. NULL: by its dentry */
     void              *bdev;          /* block device under it, counted in its users; else NULL */
+    struct vfs_mount  *sb_next, **sb_pprev;   /* the mounts by filesystem (sb_mounts) */
     uint32_t           sdev;          /* st_dev of everything on it, SDEV_MKDEV form: its disk's number,
                                        * else major 0; a bind shares its source's */
     uint32_t           mnt_id;        /* mountinfo's mount ID, fixed for the entry's life */
@@ -878,6 +879,7 @@ uint64_t   vfs_stat_blocks(const vfs_stat_t *vs);                 /* st_blocks *
 static inline uint32_t vfs_stat_blksize(const vfs_stat_t *vs) { return vs->blksize ? vs->blksize : 4096; }
 uint32_t   vfs_stat_nlink(const vfs_stat_t *vs);                  /* st_nlink */
 int        vfs_lstat(const char *path, vfs_stat_t *out);
+extern void (*vfs_sb_gone_hook)(uint32_t sdev);   /* the last mount of a filesystem went (no lock held) */
 uint32_t vfs_path_sdev(const char *path);   /* sdev of the filesystem path is on */
 uint32_t vfs_path_mnt_id(const char *path); /* mountinfo ID of the mount holding it; 0 none */
 int        vfs_readdir(const char *path, uint32_t idx, vfs_dirent_t *out);

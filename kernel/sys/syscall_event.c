@@ -604,6 +604,7 @@ typedef struct inot_watch {
     struct inot_watch *next;
     int      wd;
     uint32_t mask;
+    uint32_t sdev;      /* the filesystem it is on */
     char    *path;      /* canonical; a PATH_MAX buffer, a move rewrites it */
 } inot_watch_t;
 
@@ -1023,11 +1024,14 @@ static vfs_fops_t inotify_fops = {
     .close = inotify_close_vfs,
 };
 
+static void inotify_sb_gone(uint32_t sdev);
+
 static long sys_inotify_init1(int flags)
 {
     if (flags & ~(O_NONBLOCK | O_CLOEXEC)) return -EINVAL;
     /* register the VFS hook on first call */
     if (!vfs_inotify_hook) vfs_inotify_hook = inotify_deliver_event;
+    if (!vfs_sb_gone_hook) vfs_sb_gone_hook = inotify_sb_gone;
     process_t *p = task_current();
 
     inotify_t *inst = kmalloc(sizeof(*inst));
@@ -1095,6 +1099,8 @@ static long inotify_add_watch_inst(inotify_t *inst, const char *upath, uint32_t 
     path_normalize(kpath);   /* "." is the directory: events carry canonical paths */
     long ar = access_check(kpath, 4, AT_EACCESS);     /* a watch reads the directory's names */
     if (ar) { kfree(kpath); return ar; }
+    vfs_stat_t st;
+    uint32_t sdev = vfs_stat(kpath, &st) == 0 ? st.sdev : 0;
     inot_watch_t *nw = kmalloc(sizeof(*nw));
     if (!nw) { kfree(kpath); return -ENOMEM; }
 
@@ -1120,6 +1126,7 @@ static long inotify_add_watch_inst(inotify_t *inst, const char *upath, uint32_t 
     }
     nw->wd   = inst->wd_next++;
     nw->mask = mask;
+    nw->sdev = sdev;
     nw->path = kpath;
     inot_filter_count(kpath, 1);
     nw->next = inst->watches;
@@ -1131,20 +1138,19 @@ static long inotify_add_watch_inst(inotify_t *inst, const char *upath, uint32_t 
     return wd;
 }
 
-/* A filesystem went away from mp (canonical): every watch on it or below it
- * ends with IN_UNMOUNT then IN_IGNORED, as Linux's fsnotify_unmount_inodes. A
- * reader of such a watch waited for ever (LTP inotify03). */
-static void inotify_unmount(const char *mp)
+/* The last mount of a filesystem went: every watch on it ends with IN_UNMOUNT
+ * then IN_IGNORED, as Linux's fsnotify_unmount_inodes. A reader of such a watch
+ * waited for ever (LTP inotify03). One unmount among several, or in another
+ * namespace, ends none: systemd lost its watches on cgroup.events to the
+ * sandboxes of its services. */
+static void inotify_sb_gone(uint32_t sdev)
 {
-    size_t ml = strlen(mp);
-    if (ml == 1) ml = 0;   /* "/": everything is below it */
     uint64_t pl = spin_lock_irq(&inot_pool_lock);
     for (inotify_t *inst = inot_list; inst; inst = inst->next) {
         uint64_t f = spin_lock_irq(&inst->lock);
         for (inot_watch_t **pp = &inst->watches; *pp; ) {
             inot_watch_t *wt = *pp;
-            int on = strncmp(wt->path, mp, ml) == 0 && (wt->path[ml] == '\0' || wt->path[ml] == '/');
-            if (!on) { pp = &wt->next; continue; }
+            if (wt->sdev != sdev) { pp = &wt->next; continue; }
             inot_queue(inst, wt->wd, IN_UNMOUNT, 0, NULL);
             inot_queue(inst, wt->wd, IN_IGNORED, 0, NULL);
             *pp = wt->next;
