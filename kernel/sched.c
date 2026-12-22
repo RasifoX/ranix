@@ -69,19 +69,39 @@ static int         proc_cnt  = 0;
  * long after any lockless reader of it is done, and the new one is published
  * before proc_cnt can pass the old size. */
 static process_t **proctab_prev;
+/* One bit per slot, set while a task is there: behind the table, in the same
+ * memory. The table keeps its largest size, so once the pids have gone round a
+ * walk slot by slot looks at 32768 of them to find a handful of tasks
+ * (task_next). */
+static unsigned long *proctab_used;
+#define LONG_BITS (8 * (int)sizeof(long))
 
 static int proctab_grow(void)
 {
 	int new_cap = proc_cap ? proc_cap * 2 : PROCTAB_INIT_CAP;
-	process_t **nb = kmalloc((size_t)new_cap * sizeof(process_t *));
+	size_t slots = (size_t)new_cap * sizeof(process_t *), bits = (size_t)new_cap / 8;
+	process_t **nb = kmalloc(slots + bits);
 	if (!nb) return -1;
-	if (proctab) memcpy(nb, proctab, (size_t)proc_cap * sizeof(process_t *));
-	memset(nb + proc_cap, 0, (size_t)(new_cap - proc_cap) * sizeof(process_t *));
+	memset(nb, 0, slots + bits);
+	unsigned long *used = (unsigned long *)(nb + new_cap);
+	if (proctab) {
+		memcpy(nb, proctab, (size_t)proc_cap * sizeof(process_t *));
+		memcpy(used, proctab_used, (size_t)proc_cap / 8);
+	}
 	kfree(proctab_prev);
 	proctab_prev = proctab;
 	__atomic_store_n(&proctab, nb, __ATOMIC_RELEASE);
+	__atomic_store_n(&proctab_used, used, __ATOMIC_RELEASE);
 	proc_cap = new_cap;
 	return 0;
+}
+
+/* p (or nobody) has the pid from now on. sched_lock held. */
+static void proctab_set(int pid, process_t *p)
+{
+	proctab[pid] = p;
+	unsigned long bit = 1UL << (pid % LONG_BITS), *w = &proctab_used[pid / LONG_BITS];
+	*w = p ? *w | bit : *w & ~bit;
 }
 
 static int proctab_ensure(void)
@@ -105,7 +125,8 @@ static int alloc_pid(void)
 	if (proc_cnt < lim && proctab_ensure() == 0) {
 		last_pid = proc_cnt;
 		kstat_inc(KSTAT_FORKS);
-		return proc_cnt++;
+		__atomic_store_n(&proc_cnt, last_pid + 1, __ATOMIC_RELEASE);   /* after the table that holds it */
+		return last_pid;
 	}
 	/* wrap: below pid_max only, which root may have lowered under pids in use
 	 * (they stay; new ones come from below it, as Linux) */
@@ -989,7 +1010,7 @@ void sched_init(void)
 
 	/* without it nothing can run; carrying on would write through NULL */
 	if (proctab_grow()) kpanic("sched: no memory for the process table");
-	proctab[0] = p;
+	proctab_set(0, p);
 	proc_cnt   = 2;   /* pid 1 stays free for init; kernel threads start before it */
 
 	{
@@ -1798,19 +1819,34 @@ process_t *task_current(void)
 	return arch_get_cpu_ctx()->current;
 }
 
-int        task_count(void)   { return proc_cnt; }   /* the pid table's size: an index bound, not a count */
+/* The first pid at or after i that a task has, -1 when none follows. How to go
+ * over all tasks: for (int i = task_next(0); i >= 0; i = task_next(i + 1)).
+ * Holding sched_lock the walk is exact; without it a task that comes or goes
+ * meanwhile may be missed or gone when looked at, no other. */
+int task_next(int i)
+{
+	int n = __atomic_load_n(&proc_cnt, __ATOMIC_ACQUIRE);
+	const unsigned long *used = __atomic_load_n(&proctab_used, __ATOMIC_ACQUIRE);
+	if (i < 0) i = 0;
+	while (i < n) {
+		unsigned long w = __atomic_load_n(&used[i / LONG_BITS], __ATOMIC_RELAXED) >> (i % LONG_BITS);
+		if (w) {
+			i += __builtin_ctzll(w);
+			return i < n ? i : -1;
+		}
+		i += LONG_BITS - i % LONG_BITS;
+	}
+	return -1;
+}
 /* Linux nr_threads: every task that exists, threads and zombies not yet
  * reaped included, the idle tasks (pid 0) not. /proc/loadavg's total and
- * sysinfo's procs; the table's size counted every pid ever handed out. */
+ * sysinfo's procs. */
 int task_nr_threads(void)
-{	/* the task list, under the lock that changes it */
+{
 	int n = 0;
-	uint64_t fl = spin_lock_irq(&sched_lock);
-	for (process_t *p = proctab[0]->next; p && p != proctab[0]; p = p->next)
-		if (p->pid > 0) n++;
-	spin_unlock_irq(&sched_lock, fl);
+	for (int i = task_next(1); i >= 0; i = task_next(i + 1)) n++;
 	return n;
-}	/* task_nr_threads */
+}
 int task_last_pid(void) { return __atomic_load_n(&last_pid, __ATOMIC_RELAXED); }
 
 process_t *task_get(int i)

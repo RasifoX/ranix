@@ -96,8 +96,7 @@ static void kwatch_backtrace(process_t *p, kout_t *o)
 /* From hung_task_check (~every 5 s): SIGKILL posted and the task still here. */
 void kwatch_kill_sweep(uint64_t now)
 {
-	int n = task_count();
-	for (int i = 0; i < n; i++) {
+	for (int i = task_next(0); i >= 0; i = task_next(i + 1)) {
 		uint64_t f = spin_lock_irq(&sched_lock);
 		process_t *p = task_peek_locked(i), *victim = NULL;
 		uint32_t secs = 0;
@@ -146,8 +145,8 @@ void kwatch_report(kout_t *o, int with_bt)
 		kout_s(o, " secs="); kout_u(o, ev[i].secs); kout_c(o, '\n');
 	}
 	uint64_t now = kernel_ticks;
-	int nt = task_count(), shown = 0;
-	for (int i = 0; i < nt && shown < 16; i++) {
+	int shown = 0;
+	for (int i = task_next(0); i >= 0 && shown < 16; i = task_next(i + 1)) {
 		f = spin_lock_irq(&sched_lock);
 		process_t *p = task_peek_locked(i), *t = NULL;
 		if (p && p->magic == PROC_MAGIC && p->pid && p->state != PROC_ZOMBIE && p->state != PROC_DEAD &&

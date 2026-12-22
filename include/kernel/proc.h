@@ -658,7 +658,7 @@ static inline void task_io_cancelled(uint64_t n) { process_t *p = task_current()
 void task_affinity_swap(process_t *p, const task_cpus_t *m, task_cpus_t *old);
 void task_affinity_read(process_t *p, task_cpus_t *out);
 
-int        task_count(void);
+int        task_next(int i);        /* the first pid in use at or after i, or -1: the way over all tasks */
 int        task_nr_threads(void);   /* tasks that exist (Linux nr_threads) */
 int        task_last_pid(void);     /* the global pid handed out last */
 void       copy_creds(process_t *child, const process_t *parent);   /* ids, groups, caps, limits */

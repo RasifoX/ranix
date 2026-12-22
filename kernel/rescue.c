@@ -287,7 +287,7 @@ static void cmd_ping(kout_t *o)
 	int64_t ws, wn; ranix_walltime(&ws, &wn);
 	kout_s(o, "ok uptime_s="); kout_u(o, kernel_ticks / TIMER_HZ);
 	kout_s(o, " wall="); kout_i(o, ws);
-	kout_s(o, " tasks="); kout_u(o, (uint64_t)task_count());
+	kout_s(o, " tasks="); kout_u(o, (uint64_t)task_nr_threads());
 	kout_s(o, " unkillable="); kout_u(o, kwatch_unkillable_count);
 	kout_s(o, " kstall="); kout_u(o, kwatch_kstall_count);
 	kout_s(o, " sync="); kout_s(o, rx_sync_state == 2 ? "done" : rx_sync_state == 1 ? "running" : "never");
@@ -300,8 +300,7 @@ static void cmd_ping(kout_t *o)
 static void cmd_ps(kout_t *o)
 {
 	kout_s(o, "PID TGID PPID UID ST INSYS SYSCALL CPU_S KILLED NAME\n");
-	int n = task_count();
-	for (int i = 0; i < n; i++) {
+	for (int i = task_next(0); i >= 0; i = task_next(i + 1)) {
 		uint64_t f = spin_lock_irq(&sched_lock);
 		process_t *p = task_peek_locked(i);
 		if (!p || p->magic != PROC_MAGIC) { spin_unlock_irq(&sched_lock, f); continue; }

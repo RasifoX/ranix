@@ -880,6 +880,8 @@ check "c-futexprec"    "OK"  "$(timeout 20 /bin/test_futexprec 2>&1 | last)"
 check "c-timerprec"    "OK"  "$(timeout 20 /bin/test_timerprec 2>&1 | last)"
 SL=$(timeout 60 /bin/test_sleepers 2>&1); echo "$SL" | grep -v "^OK$" | sed 's/^/  sleepers: /'
 check "c-sleepers"     "OK"  "$(echo "$SL" | last)"
+PW=$(timeout 90 /bin/test_pidwrap 2>&1); echo "$PW" | grep -v "^OK$" | sed 's/^/  pidwrap: /'
+check "c-pidwrap"      "OK"  "$(echo "$PW" | last)"
 check "c-vmwalk"       "OK"  "$(timeout 30 /bin/test_vmwalk 2>&1 | last)"
 check "c-netnsadmin"   "OK"  "$(timeout 20 /bin/test_netnsadmin 2>&1 | last)"
 check "c-nsowner"      "OK"  "$(timeout 30 /bin/test_nsowner 2>&1 | last)"

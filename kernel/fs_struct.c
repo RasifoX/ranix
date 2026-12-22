@@ -157,10 +157,8 @@ static void fs_move_cwds_in(void *root, const void *mnt_ns, const char *old, con
 {
 	size_t on = strlen(old);
 	if (on <= 1) return;               /* "/" is never renamed */
-	int n = task_count();
-	for (int i = 0; i < n; i++) {
-		process_t *t = task_get(i);
-		process_t *p = t ? proc_get(t->pid) : NULL;
+	for (int i = task_next(0); i >= 0; i = task_next(i + 1)) {
+		process_t *p = proc_get(i);
 		if (!p) continue;
 		int ours = !mnt_ns || (p->mnt_ns ? (const void *)p->mnt_ns : (const void *)&init_mnt_ns) == mnt_ns;
 		fs_struct_t *fs = ours ? fs_of_task(p) : NULL;

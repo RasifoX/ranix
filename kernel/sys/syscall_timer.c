@@ -117,9 +117,9 @@ void ptimer_rlimit_kick(void)
 static int rlimit_cpu_scan(void)
 {
 	pid_t pids[64];
-	int n = 0, cnt = task_count();
+	int n = 0;
 	uint64_t f = spin_lock_irq(&sched_lock);
-	for (int i = 0; i < cnt && n < 64; i++) {
+	for (int i = task_next(0); i >= 0 && n < 64; i = task_next(i + 1)) {
 		process_t *q = task_peek_locked(i);
 		if (q && q->magic == PROC_MAGIC && q->state != PROC_DEAD && q->pid == q->tgid &&
 		    q->rlim_set && q->rlim_cur[RLIMIT_CPU] != RLIM_INFINITY)

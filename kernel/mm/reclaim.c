@@ -381,8 +381,7 @@ static void leak_scan_tick(void)
 	int ntell = 0;
 	leak_gen++;
 	uint64_t f = spin_lock_irq(&sched_lock);
-	int n = task_count();
-	for (int i = 0; i < n; i++) {
+	for (int i = task_next(0); i >= 0; i = task_next(i + 1)) {
 		process_t *p = task_peek_locked(i);
 		vm_space_t *vs = p ? p->vm : NULL;
 		if (!vs || p->pid != p->tgid || vs->leak_gen == leak_gen) continue;   /* a space once */

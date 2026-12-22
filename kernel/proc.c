@@ -129,7 +129,7 @@ pid_t proc_create(const char *name, void (*fn)(void))
 	p->next = proctab[0]->next;
 	proctab[0]->next = p;
 	runqueue_add(p);
-	proctab[pid] = p;
+	proctab_set(pid, p);
 	pidns_attach(p, &init_pid_ns, pid);
 	spin_unlock_irq(&sched_lock, f);
 	return p->pid;
@@ -390,7 +390,7 @@ pid_t proc_exec_argv(const char *name, const void *elf_data, size_t elf_len, con
 		p->next = proctab[0]->next;
 		proctab[0]->next = p;
 		runqueue_add(p);
-		proctab[pid] = p;
+		proctab_set(pid, p);
 		vm_space_add(p->vm);
 		pidns_attach(p, &init_pid_ns, pid);
 		spin_unlock_irq(&sched_lock, f);
@@ -603,7 +603,7 @@ static pid_t fork_publish(process_t *child, process_t *parent, struct asess *ent
 	proctab[0]->next = child;
 	ptrace_follow_fork(parent, child);
 	if (!hold) runqueue_add(child);   /* hold: the caller still writes the child's memory */
-	proctab[pid] = child;
+	proctab_set(pid, child);
 	vm_space_add(child->vm);
 	pidns_attach(child, target_pidns, pid);
 	/* setns can aim a child at a pid ns the parent cannot see */
@@ -1035,7 +1035,7 @@ static pid_t thread_publish(process_t *child, process_t *parent, int as_process,
 	seccomp_fork(child, parent);
 	child->next      = proctab[0]->next;
 	proctab[0]->next = child;
-	proctab[pid] = child;
+	proctab_set(pid, child);
 	pidns_attach(child, parent->pid_ns ? parent->pid_ns : &init_pid_ns, pid);
 	pid_t vtid = task_vpid(child);
 	spin_unlock_irq(&sched_lock, f);
@@ -1446,9 +1446,9 @@ int proc_thread_count(pid_t tgid)
 {
 	int n = 0;
 	uint64_t f = spin_lock_irq(&sched_lock);
-	for (int i = 0; i < proc_cnt; i++) {
+	for (int i = task_next(0); i >= 0; i = task_next(i + 1)) {
 		process_t *p = proctab[i];
-		if (p && p->tgid == tgid && p->state != PROC_DEAD && p->state != PROC_ZOMBIE) n++;
+		if (p->tgid == tgid && p->state != PROC_DEAD && p->state != PROC_ZOMBIE) n++;
 	}
 	spin_unlock_irq(&sched_lock, f);
 	return n ? n : 1;
@@ -1475,9 +1475,9 @@ int oom_victim_pending(void *cg)
 	int r = 0;
 	process_t *me = task_current();
 	uint64_t f = spin_lock_irq(&sched_lock);
-	for (int i = 2; i < proc_cnt && r != 2; i++) {
+	for (int i = task_next(2); i >= 0 && r != 2; i = task_next(i + 1)) {
 		process_t *p = proctab[i];
-		if (!p || p->magic != PROC_MAGIC || !p->oom_victim) continue;
+		if (p->magic != PROC_MAGIC || !p->oom_victim) continue;
 		/* a victim is pending until its memory is back: exit_release clears
 		 * oom_victim after vm_destroy, not when it lets go of p->vm (a large
 		 * space takes a while to free, and the next kill took a bystander) */
@@ -1503,9 +1503,9 @@ process_t *oom_select_victim(void *cg, long *charged)
 	uint64_t f = spin_lock_irq(&sched_lock);
 	process_t *best = NULL;
 	long best_mem = -1;
-	for (int i = 2; i < proc_cnt; i++) {
+	for (int i = task_next(2); i >= 0; i = task_next(i + 1)) {
 		process_t *p = proctab[i];
-		if (!p || !p->vm || p->magic != PROC_MAGIC) continue;
+		if (!p->vm || p->magic != PROC_MAGIC) continue;
 		if (p->state == PROC_DEAD || p->state == PROC_ZOMBIE) continue;
 		if (p->sig_pending & bit) continue;   /* already condemned, will free soon */
 		if (p->oom_score_adj <= -1000) continue;   /* asked never to be chosen */
@@ -1530,9 +1530,9 @@ void oom_kill_victim(process_t *v)
 	if (!v) return;
 	uint64_t f = spin_lock_irq(&sched_lock);
 	vm_space_t *vm = v->vm;
-	for (int i = 0; i < proc_cnt; i++) {
+	for (int i = task_next(0); i >= 0; i = task_next(i + 1)) {
 		process_t *t = proctab[i];
-		if (!t || t->magic != PROC_MAGIC || (t != v && (!vm || t->vm != vm))) continue;
+		if (t->magic != PROC_MAGIC || (t != v && (!vm || t->vm != vm))) continue;
 		if (t->state == PROC_DEAD || t->state == PROC_ZOMBIE) continue;
 		t->sig_pending |= SIG_BIT(SIGKILL);
 		t->oom_victim = 1;
@@ -1554,9 +1554,9 @@ int fs_shared_outside_group(process_t *p)
 	if (!fs || fs->users <= 1) return 0;
 	int found = 0;
 	uint64_t f = spin_lock_irq(&sched_lock);
-	for (int i = 1; i < proc_cnt && !found; i++) {
+	for (int i = task_next(1); i >= 0 && !found; i = task_next(i + 1)) {
 		process_t *t = proctab[i];
-		if (!t || t->state == PROC_DEAD || t->state == PROC_ZOMBIE) continue;
+		if (t->state == PROC_DEAD || t->state == PROC_ZOMBIE) continue;
 		found = t->fs == fs && t->tgid != p->tgid;
 	}
 	spin_unlock_irq(&sched_lock, f);
@@ -1568,9 +1568,9 @@ int proc_root_under(const void *top)
 {
 	int found = 0;
 	uint64_t f = spin_lock_irq(&sched_lock);
-	for (int i = 1; i < proc_cnt && !found; i++) {
+	for (int i = task_next(1); i >= 0 && !found; i = task_next(i + 1)) {
 		process_t *p = proctab[i];
-		if (!p || p->state == PROC_DEAD || p->state == PROC_ZOMBIE) continue;
+		if (p->state == PROC_DEAD || p->state == PROC_ZOMBIE) continue;
 		for (vfs_dentry_t *d = fs_root_of((struct process *)p); d && !found; d = d->parent)
 			found = d == top;
 	}
@@ -2186,7 +2186,7 @@ void proc_reap(process_t *child)
 
 	uint64_t f = spin_lock_irq(&sched_lock);
 	if (cpid >= 0 && cpid < proc_cnt)
-		proctab[cpid] = NULL;
+		proctab_set(cpid, NULL);
 	sched_timers_drop(child);
 
 	process_t **p = &proctab[0]->next;

@@ -1127,7 +1127,7 @@ int cgroup_proc_cgroups(char *buf, size_t sz)
  * makes the answer as stale as the caller's view) */
 static int cg_has_own_tasks(const cgroup_t *cg)
 {
-	for (int i = 0; i < task_count(); i++) {
+	for (int i = task_next(0); i >= 0; i = task_next(i + 1)) {
 		process_t *p = task_get(i);
 		if (p && (cgroup_t *)p->cgroup == cg) return 1;
 	}
@@ -1419,7 +1419,7 @@ static int cg_file_fill(void *arg, char *tmp, size_t sz)
 		n = cg_put_ctrls(tmp, pr->cg->subtree);
 		break;
 	default: /* cgroup.procs: pids whose cgroup is exactly this one */
-		for (int i = 0; i < task_count(); i++) {
+		for (int i = task_next(0); i >= 0; i = task_next(i + 1)) {
 			process_t *p = task_get(i);
 			if (p && (pid_t)p->pid == (pid_t)p->tgid && (cgroup_t *)p->cgroup == pr->cg) {
 				int nr = task_pid_nr_ns(p, current_pid_ns());

@@ -3820,8 +3820,7 @@ static int fill_asess_tasks(uint64_t id, char *buf, size_t sz)
 	if (asess_view(id, &v) != 0) return 0;
 	pb_t b = { buf, sz };
 	pid_namespace_t *ns = current_pid_ns();
-	int n = task_count();
-	for (int i = 0; i < n; i++) {
+	for (int i = task_next(0); i >= 0; i = task_next(i + 1)) {
 		process_t *p = task_get(i);
 		if (!p || asess_id_of(p) != id) continue;
 		int nr = task_pid_nr_ns(p, ns);
@@ -4144,9 +4143,8 @@ static int procfs_taskdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *
 {
 	procfs_piddir_priv_t *pp = dir->priv;
 	int tgid = pp ? pp->pid : 0;
-	int cnt = task_count();
 	uint32_t seen = 0;
-	for (int i = 0; i < cnt; i++) {
+	for (int i = task_next(0); i >= 0; i = task_next(i + 1)) {
 		process_t *p = task_get(i);
 		if (!p) continue;
 		if (p->tgid != (pid_t)tgid) continue;
@@ -4172,8 +4170,8 @@ static int procfs_taskdir_stat(vfs_inode_t *in, vfs_stat_t *out)
 {
 	procfs_piddir_priv_t *pp = in->priv;
 	int tgid = pp ? pp->pid : 0;
-	int cnt = task_count(), n = 0;
-	for (int i = 0; i < cnt; i++) {
+	int n = 0;
+	for (int i = task_next(0); i >= 0; i = task_next(i + 1)) {
 		process_t *p = task_get(i);
 		if (!p || p->tgid != (pid_t)tgid) continue;
 		if (p->state == PROC_DEAD || p->state == PROC_ZOMBIE) continue;
@@ -5827,7 +5825,6 @@ static const struct { const char *name; uint32_t ino, mode; } root_dirs[] = {
 static int procfs_root_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	(void)dir;
-	int n_proc = task_count();
 
 	/* static files first */
 	if (idx < ROOT_FILES_N) {
@@ -5855,7 +5852,7 @@ static int procfs_root_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out
 	pid_namespace_t *cur_ns = current_pid_ns();
 	/* idx is the cookie of the last call: a place in the task table, so a
 	 * listing is one pass and not one pass per entry */
-	for (int i = (int)idx; i < n_proc; i++) {
+	for (int i = task_next((int)idx); i >= 0; i = task_next(i + 1)) {
 		process_t *p = task_get(i);
 		if (!p) continue;
 		if (p->tgid && p->tgid != p->pid) continue;  /* threads: /proc/<pid>/task */

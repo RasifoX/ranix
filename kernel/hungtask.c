@@ -263,8 +263,8 @@ void hung_task_check(void)
 	if (!snap_tested) { snap_tested = 1; hung_snapshot_selftest(); }
 
 	uint64_t now = kernel_ticks;
-	int n = task_count(), shown = 0, more = 0;
-	for (int i = 0; i < n; i++) {
+	int shown = 0, more = 0;
+	for (int i = task_next(0); i >= 0; i = task_next(i + 1)) {
 		uint64_t f = spin_lock_irq(&sched_lock);
 		process_t *p = task_peek_locked(i);
 		uint64_t stalled = (p && p->magic == PROC_MAGIC) ? hung_eval(p, now, to) : 0;

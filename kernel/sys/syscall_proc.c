@@ -1130,9 +1130,9 @@ static uint64_t cpu_ticks_of(process_t *t, int whole_group, int user_only)
 	 * leader's record of the ended ones (dead_utime/dead_stime) */
 	if (!whole_group) return user_only ? t->utime_ticks : t->ticks;
 	uint64_t sum = 0;
-	int n = task_count(), tg = t->tgid;
+	int tg = t->tgid;
 	uint64_t f = spin_lock_irq(&sched_lock);
-	for (int i = 0; i < n; i++) {
+	for (int i = task_next(0); i >= 0; i = task_next(i + 1)) {
 		process_t *q = task_peek_locked(i);
 		if (!q || q->magic != PROC_MAGIC || q->tgid != tg || q->state == PROC_DEAD) continue;
 		sum += q->utime_ticks + (user_only ? 0 : q->stime_ticks);
