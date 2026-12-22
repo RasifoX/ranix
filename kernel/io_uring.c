@@ -30,6 +30,7 @@
 #include <kernel/board.h>
 #include <kernel/mm/pmm.h>
 #include <kernel/errno.h>
+#include <kernel/poll.h>
 
 #define IORING_MAX_ENTRIES 4096
 #define UIO_MAXIOV   1024         /* Linux's vector limit */
@@ -165,8 +166,22 @@ static uint64_t io_ring_mmap(vfs_file_t *f, off_t off)
 	return io_ring_page((uint64_t)r->ring_phys + d);
 }
 
+/* Readable with a completion to take, writable with room for a submission. The
+ * program moves two of the four indexes itself, in the memory it shares. */
+static int io_ring_poll(vfs_file_t *f)
+{
+	io_ring_t *r = (io_ring_t *)f->priv;
+	int bits = 0;
+	if (*r->cq_tail != *r->cq_head) bits |= POLLIN_SET;
+	if (*r->sq_tail - *r->sq_head < r->sq_entries) bits |= POLLOUT_SET;
+	return bits;
+}
+static struct poll_src *io_ring_poll_src(vfs_file_t *f) { return &((io_ring_t *)f->priv)->cq_wait; }
+
 static vfs_fops_t io_ring_fops = {
 	.anon_name = "[io_uring]",
+	.poll  = io_ring_poll,
+	.poll_src = io_ring_poll_src,
 	.close = io_ring_close,
 	.mmap  = io_ring_mmap,
 	.mmap_cacheable  = 1,

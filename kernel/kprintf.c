@@ -22,6 +22,7 @@
 #include <asm/context.h>
 #include <kernel/time.h>
 #include <kernel/errno.h>
+#include <kernel/poll.h>
 
 typedef __builtin_va_list va_list;
 #define va_start(v, l) __builtin_va_start(v, l)
@@ -95,6 +96,11 @@ void klog_grow(void)
     line_end_pos = l; line_ring = lines;
     spin_unlock_irq(&kprintf_lock, f);
 }
+
+/* Who waits for the next line (/dev/kmsg). kprintf runs anywhere, under any lock, so
+ * it only leaves the wake for poll_run_later. */
+static poll_later_t log_later = POLL_LATER_INIT;
+struct poll_src *kprintf_poll_src(void) { return &log_later.src; }
 
 /* the record number of the line whose '\n' is at end (kprintf_lock held) */
 static uint64_t line_seq(uint64_t end)
@@ -276,6 +282,7 @@ static void _emit(char c)
     log_head = (log_head + 1) % log_size;
     if (log_len < log_size) log_len++;
     log_total++;
+    if (c == '\n') poll_wake_later(&log_later, POLLIN_SET);
     pstore_putc(c);
     netconsole_putc(c, kprintf_unlocked);
 }

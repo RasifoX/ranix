@@ -1766,7 +1766,11 @@ static int procfs_fill(procfs_inode_priv_t *pr, char *tmp, size_t sz)
 
 /* What an open /proc file keeps (f->priv): the rendered text read so far
  * (procfs_file_read), and for mounts the change count it has seen. */
-typedef struct { textsnap_t text; uint32_t event; unsigned long ns; } procfs_snap_t;
+typedef struct {
+	textsnap_t       text;
+	uint32_t         event;
+	mnt_namespace_t *mnt_ns;   /* mounts: whose table it watches, held */
+} procfs_snap_t;
 
 static procfs_snap_t *procfs_snap(vfs_file_t *f)
 {
@@ -1792,8 +1796,10 @@ static int procfs_fill_text(void *arg, char *buf, size_t sz)
 
 static int procfs_file_close(vfs_file_t *f)
 {
-	procfs_snap_text_drop(f->priv);
-	kfree(f->priv);
+	procfs_snap_t *sn = f->priv;
+	procfs_snap_text_drop(sn);
+	if (sn) mnt_ns_put(sn->mnt_ns);
+	kfree(sn);
 	f->priv = NULL;
 	return 0;
 }
@@ -2400,12 +2406,14 @@ static int procfs_file_open(vfs_inode_t *in, vfs_file_t *f, int flags)
  * and would not start when epoll refused the file (EPERM). */
 static procfs_snap_t *procfs_snap(vfs_file_t *f);
 static int procfs_sysctl_poll(vfs_file_t *f);
+static struct poll_src *procfs_sysctl_poll_src(vfs_file_t *f);
 static vfs_fops_t procfs_fops = {
 	.open  = procfs_file_open,
 	.read  = procfs_file_read,
 	.write = procfs_sysctl_write,
 	.close = procfs_file_close,
 	.poll  = procfs_sysctl_poll,
+	.poll_src = procfs_sysctl_poll_src,
 };
 
 /* A task's own files (/proc/<pid>/maps, status, ...) have no poll method on
@@ -2436,20 +2444,22 @@ static int procfs_sysctl_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 }
 static int procfs_sysctl_poll(vfs_file_t *f)
 {
-	int bits = 0x0145;   /* IN|OUT|RDNORM|WRNORM */
+	int bits = POLLIN_SET | POLLOUT_SET;
 	if (procfs_sys_is_uts(f) && f->priv) {
 		procfs_snap_t *sn = f->priv;
 		uint32_t now = __atomic_load_n(&uts_proc_event, __ATOMIC_ACQUIRE);
-		if (sn->event != now) { sn->event = now; bits |= 0x0002 | 0x0008; }   /* PRI|ERR */
+		if (sn->event != now) { sn->event = now; bits |= POLLPRI | POLLERR; }
 	}
 	return bits;
 }
+static struct poll_src *procfs_sysctl_poll_src(vfs_file_t *f) { return procfs_sys_is_uts(f) ? &uts_proc_src : NULL; }
 static vfs_fops_t procfs_sysctl_fops = {
 	.open  = procfs_sysctl_open,
 	.read  = procfs_file_read,
 	.write = procfs_sysctl_write,
 	.close = procfs_file_close,
 	.poll  = procfs_sysctl_poll,
+	.poll_src = procfs_sysctl_poll_src,
 };
 
 /* /proc/<pid>/mounts and mountinfo: readable always, and POLLPRI | POLLERR
@@ -2460,41 +2470,32 @@ static int procfs_mounts_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 	(void)in; (void)flags;
 	procfs_snap_t *sn = procfs_snap(f);
 	if (!sn) return -ENOMEM;
-	sn->event = vfs_mounts_event();
-	sn->ns = vfs_mounts_ns_id();
+	sn->mnt_ns = mnt_ns_get(current_mnt_ns());
+	sn->event  = sn->mnt_ns->event;
 	return 0;
 }
 
 static int procfs_mounts_poll(vfs_file_t *f)
 {
-	uint32_t now = vfs_mounts_event();
-	unsigned long ns = vfs_mounts_ns_id();
-	int r = 0x0001;   /* POLLIN */
 	procfs_snap_t *sn = f->priv;
-	if (sn && (sn->event != now || sn->ns != ns)) {   /* a setns since: another table */
-		sn->event = now;
-		sn->ns = ns;
-		r |= 0x0002 | 0x0008;   /* POLLPRI | POLLERR */
-	}
-	return r;
+	if (!sn || !sn->mnt_ns) return POLLIN_SET;
+	uint32_t now = sn->mnt_ns->event;
+	if (sn->event == now) return POLLIN_SET;
+	sn->event = now;
+	return POLLIN_SET | POLLPRI | POLLERR;
 }
 
-/* The EPOLLET edge of a mounts file is a change to its namespace's table, as
- * Linux wakes only ns->poll then: the file reads as always readable, so with
- * any wakeup counted as an edge libmount's watch (systemd's) woke for every
- * change in every other namespace. */
-static void procfs_mounts_poll_gens(vfs_file_t *f, uint64_t *in_gen, uint64_t *out_gen)
+static struct poll_src *procfs_mounts_poll_src(vfs_file_t *f)
 {
-	(void)f;
-	*in_gen = ((uint64_t)vfs_mounts_ns_id() << 32) ^ vfs_mounts_event();
-	*out_gen = 0;
+	procfs_snap_t *sn = f->priv;
+	return sn && sn->mnt_ns ? &sn->mnt_ns->changed : NULL;
 }
 
 static vfs_fops_t procfs_mounts_fops = {
 	.open  = procfs_mounts_open,
 	.read  = procfs_file_read,
 	.poll  = procfs_mounts_poll,
-	.poll_gens = procfs_mounts_poll_gens,
+	.poll_src = procfs_mounts_poll_src,
 	.close = procfs_file_close,
 };
 

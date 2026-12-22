@@ -23,6 +23,7 @@
 #include <kernel/time.h>
 #include <kernel/board.h>
 #include <kernel/mm/pmm.h>
+#include <kernel/poll.h>
 
 /*
  * devfs — virtual device filesystem at /dev.
@@ -366,12 +367,13 @@ static ssize_t kmsg_write(vfs_file_t *f, const void *buf, size_t len)
 
 /* POLLIN|POLLRDNORM while a record waits, POLLERR|POLLPRI as well once the
  * ring has overtaken the reader, nothing otherwise (Linux devkmsg_poll; no
- * POLLOUT there either). Not woken by the log: the poll backstop re-checks. */
+ * POLLOUT there either). */
 static int kmsg_poll(vfs_file_t *f)
 {
 	int r = kprintf_line_ready((uint64_t)f->pos);
-	return r == 2 ? 0x0001 | 0x0040 | 0x0008 | 0x0002 : r ? 0x0001 | 0x0040 : 0;
+	return r == 2 ? POLLIN_SET | POLLERR | POLLPRI : r ? POLLIN_SET : 0;
 }
+static struct poll_src *kmsg_poll_src(vfs_file_t *f) { (void)f; return kprintf_poll_src(); }
 
 /* Linux's devkmsg_llseek: SEEK_SET 0 the oldest record, SEEK_END (and
  * SEEK_DATA) past the newest, so a reader takes only what comes next
@@ -390,6 +392,7 @@ static vfs_fops_t kmsg_fops = {
 	.write = kmsg_write,
 	.write_record = 1,   /* systemd writev()s "<30>", "systemd", "[1]: ", text: one line */
 	.poll  = kmsg_poll,
+	.poll_src = kmsg_poll_src,
 };
 
 /* ── /dev/rtc0 ───────────────────────────────────────────────── */

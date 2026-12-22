@@ -377,7 +377,7 @@ static int tree_copy(prop_ctx_t *x, const prop_cand_t *c)
 		c->ns->mounts = nm;
 		made++;
 	}
-	if (made) __atomic_add_fetch(&c->ns->event, 1, __ATOMIC_RELAXED);
+	if (made) vfs_mounts_changed_in(c->ns);
 	return made;
 }
 
@@ -417,7 +417,7 @@ static void unlink_from(mnt_namespace_t *ns, vfs_mount_t *e)
 	e->next = NULL;
 	if (e->mountpoint) vfs_dentry_unpin_locked(e->mountpoint);
 	if (e->pin_root && e->root) vfs_dentry_unpin_locked(e->root);
-	__atomic_add_fetch(&ns->event, 1, __ATOMIC_RELAXED);
+	vfs_mounts_changed_in(ns);
 }
 
 /* Every view that a mount related to p sees d in gets its copy of c taken

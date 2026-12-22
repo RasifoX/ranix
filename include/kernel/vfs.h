@@ -695,6 +695,7 @@ typedef struct mnt_namespace {
     unsigned long  inum;
     struct vfs_mount *mounts;
     volatile uint32_t event;   /* mount table changes in this namespace (mountinfo poll) */
+    struct poll_src   changed; /* and who waits for one */
     struct mnt_namespace *ns_next;   /* every table, from init_mnt_ns (vfs_lock) */
     struct vfs_dentry *root;   /* its "/" as pivot_root last made it (held, vfs_root_get);
                                 * NULL: the boot root. setns() moves a joiner there */
@@ -754,10 +755,8 @@ int        vfs_umount(const char *path, int detach);   /* detach: MNT_DETACH, us
 int        vfs_umount_expire(const char *path);        /* MNT_EXPIRE: -EAGAIN on the first call, then as vfs_umount */
 int        vfs_mounted_here(const char *path, void *bdev);   /* 1: bdev is already mounted at path */
 /* the mount table changed (mount, umount): /proc/<pid>/mounts and mountinfo
- * pollers see EPOLLPRI; vfs_mounts_event counts the changes */
+ * pollers see EPOLLPRI */
 void       vfs_mounts_changed(void);
-uint32_t   vfs_mounts_event(void);          /* the caller's namespace's count */
-unsigned long vfs_mounts_ns_id(void);       /* the caller's namespace, for that count */
 void       vfs_mounts_changed_in(mnt_namespace_t *ns);
 void       vfs_inode_free(vfs_inode_t *in);    /* a lookup result no dentry took; no-op if cached */
 /* Something a path walk may still be reading. fn(d) runs once every syscall that

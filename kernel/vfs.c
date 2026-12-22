@@ -12,6 +12,7 @@
 #include <kernel/mm/heap.h>
 #include <kernel/landlock.h>
 #include <kernel/sync.h>
+#include <kernel/poll.h>
 #include <kernel/lib/string.h>
 #include <kernel/kprintf.h>
 #include <kernel/nsproxy.h>
@@ -3075,7 +3076,7 @@ int vfs_fstype_count(void)
 
 /* MNT_NS_INIT_INO (Linux 6.18 nsfs.h): systemd 262 tells the initial mount
  * namespace by it, and machine-id-commit's switch back failed with EUCLEAN */
-mnt_namespace_t init_mnt_ns = { .refcount = 1, .inum = 0xEFFFFFF8UL, .mounts = NULL };
+mnt_namespace_t init_mnt_ns = { .refcount = 1, .inum = 0xEFFFFFF8UL, .mounts = NULL, .changed = WAIT_QUEUE_INIT };
 
 /* Where a filesystem type is mounted, in every mount namespace: the paths, each
  * once, NUL-separated in out (cap bytes); their count. For a filesystem that
@@ -3182,6 +3183,7 @@ mnt_namespace_t *mnt_ns_clone(mnt_namespace_t *old, struct user_namespace *owner
 	ns->inum     = ns_inum_alloc();
 	ns->mounts   = NULL;
 	ns->event    = 0;
+	poll_src_init(&ns->changed);
 	ns->root     = mnt_ns_root_get(old);
 	ns->owner    = user_ns_get(owner);
 	ns->root_view = old->root_view;   /* the copies keep their mnt_ids */
@@ -3964,6 +3966,7 @@ mnt_namespace_t *mnt_ns_rooted(vfs_dentry_t *root, unsigned long flags)
 	ns->inum     = ns_inum_alloc();
 	ns->mounts   = m;
 	ns->event    = 0;
+	poll_src_init(&ns->changed);
 	ns->root     = vfs_root_get(root) ? root : NULL;
 	ns->owner    = NULL;
 	ns->root_view = 0;
@@ -4551,12 +4554,11 @@ int vfs_sdev_fstype(uint32_t sdev, char *out, size_t n)
  * which re-read the table without end and never finished starting units. */
 void vfs_mounts_changed_in(mnt_namespace_t *ns)
 {
-	if (ns) __atomic_add_fetch(&ns->event, 1, __ATOMIC_RELAXED);
-	poll_notify();
+	if (!ns) return;
+	__atomic_add_fetch(&ns->event, 1, __ATOMIC_RELAXED);
+	poll_src_wake(&ns->changed, POLLPRI | POLLERR);
 }
 void vfs_mounts_changed(void) { vfs_mounts_changed_in(current_mnt_ns()); }
-uint32_t vfs_mounts_event(void) { mnt_namespace_t *ns = current_mnt_ns(); return ns ? ns->event : 0; }
-unsigned long vfs_mounts_ns_id(void) { mnt_namespace_t *ns = current_mnt_ns(); return ns ? ns->inum : 0; }
 
 /* Add d (1 or -1) to the pins that other tables' copies of this table's
  * mounts hold (the same root on the same mountpoint, as unshare and clone
@@ -4662,7 +4664,6 @@ static int umount_one(const char *path, int detach, int expire)
 		if (gone[i]->get_sb && gone[i]->kill_sb) gone[i]->kill_sb(gone[i]->priv);   /* the copy's count */
 		mount_free(gone[i]);
 	}
-	if (ngone) poll_notify();
 	return 0;
 }
 

@@ -53,6 +53,8 @@ size_t kprintf_log_len(void);
 uint64_t kprintf_log_total(void);
 long   kprintf_read_line(uint64_t *pos, char *dst, size_t max, uint64_t *seq);   /* /dev/kmsg; seq: the line's record number */
 int    kprintf_line_ready(uint64_t pos);   /* /dev/kmsg poll: 1 a line, 2 overrun, 0 none */
+struct poll_src;
+struct poll_src *kprintf_poll_src(void);   /* told of each line (kernel/poll.h) */
 
 /* /proc/sys/kernel/dmesg_restrict (procfs.c): when set, only a privileged task
  * may read the kernel log ring; the boot log carries addresses and device

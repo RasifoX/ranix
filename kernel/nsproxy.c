@@ -6,6 +6,7 @@
 #include <kernel/proc.h>
 #include <kernel/mm/heap.h>
 #include <kernel/sync.h>
+#include <kernel/poll.h>
 #include <kernel/lib/string.h>
 #include <kernel/user_namespace.h>
 #include <kernel/capabilities.h>
@@ -16,6 +17,12 @@
  * 0xEFFFFFFC. With Ranix's own numbers systemd took every boot for a container
  * ("Running in a pid namespace") and started console-getty beside getty@tty1. */
 volatile uint32_t uts_proc_event;
+struct poll_src uts_proc_src = WAIT_QUEUE_INIT;
+void uts_proc_notify(void)
+{
+	__atomic_add_fetch(&uts_proc_event, 1, __ATOMIC_SEQ_CST);
+	poll_src_wake(&uts_proc_src, POLLPRI | POLLERR);
+}
 
 uts_namespace_t init_uts_ns = {
 	.refcount   = 1,
