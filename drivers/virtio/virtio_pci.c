@@ -51,7 +51,6 @@
 #define S_FAILED     0x80
 #define F_VERSION_1  (1ULL << 32)
 #define NO_VECTOR    0xFFFF
-#define PCI_CMD_INTX_OFF 0x400
 
 #define mb() __asm__ volatile("mfence" ::: "memory")
 

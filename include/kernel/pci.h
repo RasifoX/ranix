@@ -87,5 +87,6 @@ int pci_msi_enable(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t vector);   /* x
 #define PCI_CMD_IO      0x01
 #define PCI_CMD_MEM     0x02
 #define PCI_CMD_MASTER  0x04
+#define PCI_CMD_INTX_OFF 0x400   /* the shared interrupt line stays quiet */
 
 #endif

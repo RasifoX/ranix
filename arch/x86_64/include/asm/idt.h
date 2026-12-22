@@ -13,7 +13,7 @@ void idt_set_gate(uint8_t vec, void *handler, uint8_t flags);
 /* exception/irq vector assignments */
 #define VEC_TIMER    0x20
 #define VEC_MSI_FIRST 0x30   /* fixed: the RTL8168 */
-#define VEC_MSI_LAST  0x31   /* above FIRST up to here: handed out by pci_msi_attach */
+#define VEC_MSI_LAST  0x3F   /* above FIRST up to here: handed out by pci_msi_attach and pci_msix_attach */
 #define VEC_YIELD    0x40
 #define VEC_SYSCALL  0x80
 
@@ -37,7 +37,7 @@ extern void irq_stub_28(void); extern void irq_stub_29(void);
 extern void irq_stub_2a(void); extern void irq_stub_2b(void);
 extern void irq_stub_2c(void); extern void irq_stub_2d(void);
 extern void irq_stub_2e(void); extern void irq_stub_2f(void);
-extern void irq_stub_30(void); extern void irq_stub_31(void);
+extern void *const irq_stubs_msi[VEC_MSI_LAST - VEC_MSI_FIRST + 1];
 extern void irq_stub_yield(void);
 extern void irq_stub_syscall(void);
 extern void irq_stub_ipi(void);

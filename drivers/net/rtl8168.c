@@ -182,7 +182,6 @@
 #define PCI_REV_CLASS   0x08
 #define PCI_BAR2        0x18
 #define PCI_BAR3        0x1C
-#define PCI_CMD_INTX_OFF 0x0400
 
 #define PM_CSR          0x04    /* from the PM capability */
 #define PM_STATE_MASK   0x0003

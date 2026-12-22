@@ -284,8 +284,20 @@ irq_stub 20; irq_stub 21; irq_stub 22; irq_stub 23
 irq_stub 24; irq_stub 25; irq_stub 26; irq_stub 27
 irq_stub 28; irq_stub 29; irq_stub 2a; irq_stub 2b
 irq_stub 2c; irq_stub 2d; irq_stub 2e; irq_stub 2f
-irq_stub 30   /* VEC_MSI_FIRST */
-irq_stub 31   /* VEC_MSI_LAST */
+irq_stub 30; irq_stub 31; irq_stub 32; irq_stub 33   /* VEC_MSI_FIRST on */
+irq_stub 34; irq_stub 35; irq_stub 36; irq_stub 37
+irq_stub 38; irq_stub 39; irq_stub 3a; irq_stub 3b
+irq_stub 3c; irq_stub 3d; irq_stub 3e; irq_stub 3f   /* to VEC_MSI_LAST */
+
+.section .rodata
+.balign 8
+.global irq_stubs_msi
+irq_stubs_msi:
+	.quad irq_stub_30, irq_stub_31, irq_stub_32, irq_stub_33
+	.quad irq_stub_34, irq_stub_35, irq_stub_36, irq_stub_37
+	.quad irq_stub_38, irq_stub_39, irq_stub_3a, irq_stub_3b
+	.quad irq_stub_3c, irq_stub_3d, irq_stub_3e, irq_stub_3f
+.text
 
 /* int $0x80: the same call by the older instruction. The CPU built the lower
  * half of the frame and the gate masked interrupts; from the finished trapframe

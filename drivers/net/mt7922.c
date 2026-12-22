@@ -54,7 +54,6 @@
 #define FW_MAX   (4u << 20)
 
 #define VENDOR_MEDIATEK  0x14c3
-#define PCI_CMD_INTX_OFF 0x0400
 #define PM_CSR           0x04
 
 static const uint16_t mt_ids[] = { 0x0616, 0x7922 };

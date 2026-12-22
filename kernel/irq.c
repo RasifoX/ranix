@@ -72,6 +72,17 @@ __attribute__((weak)) int pci_msi_attach(uint8_t bus, uint8_t dev, uint8_t fn, i
     return -1;
 }
 
+__attribute__((weak)) int pci_msix_attach(uint8_t bus, uint8_t dev, uint8_t fn, uint32_t entry, irq_handler_t h, const char *name)
+{
+    (void)bus; (void)dev; (void)fn; (void)entry; (void)h; (void)name;
+    return -1;
+}
+
+__attribute__((weak)) void pci_msix_detach(uint8_t bus, uint8_t dev, uint8_t fn, int vec)
+{
+    (void)bus; (void)dev; (void)fn; (void)vec;
+}
+
 void irq_handle(uint32_t irq) {
     if (irq < MAX_IRQS) {
         uint64_t cpu = arch_get_cpu_ctx()->cpu_id;

@@ -65,8 +65,8 @@ void idt_init(void)
 	for (int i = 0; i < 16; i++)
 		idt_set_gate(0x20 + i, irq_stubs[i], 0x8E);
 
-	idt_set_gate(VEC_MSI_FIRST, irq_stub_30, 0x8E);
-	idt_set_gate(VEC_MSI_LAST,  irq_stub_31, 0x8E);
+	for (int i = VEC_MSI_FIRST; i <= VEC_MSI_LAST; i++)
+		idt_set_gate((uint8_t)i, irq_stubs_msi[i - VEC_MSI_FIRST], 0x8E);
 
 	idt_set_gate(VEC_YIELD,   irq_stub_yield,   0x8E);
 	idt_set_gate(VEC_SYSCALL, irq_stub_syscall, 0xEE);
