@@ -11,9 +11,12 @@
 #include <uapi/types.h>
 #include <asm/context.h>
 
-#define smp_mb()  __asm__ volatile("dsb ish" ::: "memory")
-#define smp_rmb() __asm__ volatile("dsb ishld" ::: "memory")
-#define smp_wmb() __asm__ volatile("dsb ishst" ::: "memory")
+/* Order, not completion: dmb. Of the outer shareable domain, which holds the
+ * devices that read our memory as well as the CPUs: drivers order their rings
+ * with the same three. */
+#define smp_mb()  __asm__ volatile("dmb osh" ::: "memory")
+#define smp_rmb() __asm__ volatile("dmb oshld" ::: "memory")
+#define smp_wmb() __asm__ volatile("dmb oshst" ::: "memory")
 #define cpu_relax() __asm__ volatile("yield" ::: "memory")
 #define ARCH_STACK_ALIGN 16      /* a C function's frame; the ABI has it that way */
 #define arch_flush_icache() __asm__ volatile("dsb ish; ic iallu; dsb ish; isb" ::: "memory")
