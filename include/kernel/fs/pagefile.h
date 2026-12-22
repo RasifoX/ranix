@@ -37,8 +37,12 @@ int      pagefile_punch(vfs_inode_t *in, uint64_t off, uint64_t len);   /* fallo
 int      pagefile_fallocate(vfs_inode_t *in, int mode, uint64_t off, uint64_t len);   /* fallocate mode 0 / KEEP_SIZE */
 off_t    pagefile_seek_data(vfs_inode_t *in, off_t off, int hole);      /* lseek SEEK_DATA/SEEK_HOLE */
 uint64_t pagefile_alloc_bytes(vfs_inode_t *in);                         /* st_blocks */
+uint64_t pagefile_present(vfs_inode_t *in, uint64_t first, uint64_t last);   /* mincore, cachestat */
 uint64_t pagefile_mmap_page(vfs_file_t *f, off_t off, int shared_write);   /* the fault path's */
 int      pagefile_open(vfs_inode_t *inode, vfs_file_t *file, int flags);
 int      pagefile_truncate(vfs_inode_t *inode, off_t len);
+
+/* Are the file's data the pages of a pagefile? */
+static inline int pagefile_is(const vfs_inode_t *in) { return in->fops && in->fops->mmap_page == pagefile_mmap_page; }
 
 #endif

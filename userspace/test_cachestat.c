@@ -5,8 +5,8 @@
  * the file, a range past the end counts nothing, a pipe has no pages, flags
  * other than 0 are EINVAL, a bad range pointer EFAULT, a bad fd EBADF, and
  * since 6.10 a caller who could not write the file (read-only fd, not the
- * owner, no write permission) gets EPERM. A file in memory (tmpfs) is all
- * cached; on a disk (DIR, argv[1], when not /tmp) the pages just written are
+ * owner, no write permission) gets EPERM. A file in memory (tmpfs) is cached
+ * but for its holes; on a disk (DIR, argv[1], when not /tmp) the pages just written are
  * cached and dirty, and none dirty after fsync. Ranix answered ENOSYS. OK. */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -55,6 +55,10 @@ static int in_memory(void)
 	if (cstat(fd, 4095, 2, &c) || c.nr_cache != 2) FAIL("two pages across: %llu", (unsigned long long)c.nr_cache);
 	if (cstat(fd, 1 << 20, 0, &c) || c.nr_cache != 0) FAIL("past the end: %llu", (unsigned long long)c.nr_cache);
 	if (cstat(fd, 4096, ~0ULL, &c) || c.nr_cache != 2) FAIL("to the end, huge len: %llu", (unsigned long long)c.nr_cache);
+	/* pages 3 to 5119 a hole, one page written behind it, the size far past that */
+	if (pwrite(fd, "x", 1, 5120 * 4096L) != 1 || ftruncate(fd, 1L << 36)) FAIL("growing it: %s", strerror(errno));
+	if (cstat(fd, 0, 0, &c) || c.nr_cache != 4) FAIL("with holes: %llu of 4", (unsigned long long)c.nr_cache);
+	if (cstat(fd, 3 * 4096, 1000 * 4096, &c) || c.nr_cache != 0) FAIL("in a hole: %llu", (unsigned long long)c.nr_cache);
 
 	struct range r = { 0, 0 };
 	if (syscall(NR_CACHESTAT, fd, &r, &c, 1) != -1 || errno != EINVAL) FAIL("flags 1: %s", strerror(errno));

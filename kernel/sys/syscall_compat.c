@@ -159,6 +159,15 @@ static __attribute__((unused)) long sys_nice(int inc)
 	return r == -EACCES ? -EPERM : r;
 }
 
+/* Is the page of the file at off in memory? A filesystem that cannot say: no. */
+static int file_page_in(vfs_file_t *f, off_t off)
+{
+	vfs_inode_t *in = f->inode;
+	uint64_t i = (uint64_t)off >> PAGE_SHIFT;
+	if (in->fops && in->fops->page_cached) return in->fops->page_cached(f, off) != 0;
+	return pagefile_is(in) && pagefile_present(in, i, i + 1);
+}
+
 static long sys_mincore(uint64_t addr, size_t len, uint8_t *uvec)
 {
 	if (addr & (PAGE_SIZE - 1)) return -EINVAL;
@@ -177,8 +186,7 @@ static long sys_mincore(uint64_t addr, size_t len, uint8_t *uvec)
 				known = va >= v->vaddr && va < v->vaddr + v->size;
 				/* a file's page this mapping has not touched may be in memory
 				 * all the same: ask the file (mapped lazily since c1057) */
-				if (known && v->file && !(v->flags & VMA_ANON) && v->file->inode &&
-				    v->file->inode->fops && v->file->inode->fops->page_cached) {
+				if (known && v->file && !(v->flags & VMA_ANON) && v->file->inode) {
 					file = v->file;
 					__atomic_add_fetch(&file->refcount, 1, __ATOMIC_SEQ_CST);
 					foff = (off_t)(v->pgoff + (va - v->vaddr));
@@ -187,7 +195,7 @@ static long sys_mincore(uint64_t addr, size_t len, uint8_t *uvec)
 			spin_unlock_irq(&vm->fault_lock, f);
 			if (!known && !swap_pte_at(vm, va)) return -ENOMEM;   /* nothing mapped there */
 			if (file) {
-				in = file->inode->fops->page_cached(file, foff) ? 1 : 0;
+				in = (uint8_t)file_page_in(file, foff);
 				fput(file);
 			}
 		}
@@ -198,9 +206,9 @@ static long sys_mincore(uint64_t addr, size_t len, uint8_t *uvec)
 
 /* cachestat(2), as Linux 6.5: of the file's pages in [off, off + len) (len 0:
  * to the end), how many are in memory and how many of those are dirty. A file
- * with page_cached asks it (2: cached and dirty); a regular file without one
- * lives in memory (tmpfs, ramfs), every page inside its size cached; anything
- * else has no pages. Writes here are synchronous and evicted pages leave no
+ * with page_cached asks it (2: cached and dirty); one that lives in memory
+ * (tmpfs, ramfs, memfd) counts the pages it holds; of a regular file that
+ * cannot say, every page inside its size counts; anything else has no pages. Writes here are synchronous and evicted pages leave no
  * record, so nr_writeback, nr_evicted and nr_recently_evicted are 0. flags is
  * reserved (EINVAL), a hugetlbfs file EOPNOTSUPP, and as Linux 6.10 only a
  * caller who could write the file (opened for writing, its owner, or write
@@ -216,6 +224,7 @@ static long cachestat_count(vfs_file_t *f, uint64_t first, uint64_t last, struct
 	uint64_t end = ((uint64_t)in->size - 1) / PAGE_SIZE;
 	if (last > end) last = end;
 	if (first > last) return 0;
+	if (pagefile_is(in)) { cs->nr_cache = pagefile_present(in, first, last + 1); return 0; }
 	if (!in->fops || !in->fops->page_cached) { cs->nr_cache = last - first + 1; return 0; }
 	for (uint64_t i = first; i <= last; i++) {
 		if (!((i - first + 1) & 1023) && task_has_actionable_signal()) return -EINTR;

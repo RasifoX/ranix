@@ -6,12 +6,19 @@
  * had faulted in was not resident for a mapping that had not touched it (LTP
  * mincore04). Here: a 4-page file mlock'ed through MAP_SHARED, all resident;
  * then a child locks a fresh file through its own mapping and the parent's
- * untouched private mapping of it reports all 4. Usage: test_mincorefile DIR
- * (ext2 with 4 KB blocks). OK. */
+ * untouched private mapping of it reports all 4. Memory with no disk behind it
+ * says the same: what a child stored to in a file of /tmp, a memfd, shared
+ * anonymous memory and a SysV segment is resident for the parent, and a page
+ * nobody stored to is not. Usage: test_mincorefile DIR (ext2 with 4 KB blocks).
+ * OK. */
+#define _GNU_SOURCE
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ipc.h>
 #include <sys/mman.h>
+#include <sys/shm.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -24,6 +31,44 @@ static int resident(void *a, size_t len)
 	int r = 0;
 	for (int i = 0; i < N; i++) r += v[i] & 1;
 	return r;
+}
+
+enum { TMP, MEMFD, ANON, SYSV, KINDS };
+static const char *const kind[KINDS] = { "a file of /tmp", "a memfd", "shared anonymous memory", "a SysV segment" };
+
+static char *in_memory(int k, size_t len)
+{
+	int fd = -1;
+	if (k == SYSV) {
+		int id = shmget(IPC_PRIVATE, len, IPC_CREAT | 0600);
+		char *m = shmat(id, NULL, 0);
+		shmctl(id, IPC_RMID, NULL);
+		return m;
+	}
+	if (k == TMP) { fd = open("/tmp/mincore-c", O_RDWR | O_CREAT | O_TRUNC, 0600); unlink("/tmp/mincore-c"); }
+	if (k == MEMFD) fd = (int)syscall(SYS_memfd_create, "mincore", 0);
+	if (k != ANON && ftruncate(fd, (off_t)len)) return MAP_FAILED;
+	char *m = mmap(0, len, PROT_READ | PROT_WRITE, MAP_SHARED | (k == ANON ? MAP_ANONYMOUS : 0), fd, 0);
+	if (fd >= 0) close(fd);
+	return m;
+}
+
+/* the child stores to pages 1 and 3 of its mapping, the parent has touched none */
+static int stored_by_child(int k, size_t len)
+{
+	unsigned char v[N] = { 0 };
+	int st = -1;
+	char *m = in_memory(k, len);
+	if (m == MAP_FAILED) { printf("FAIL mapping %s\n", kind[k]); return 1; }
+	pid_t c = fork();
+	if (!c) { m[len / N] = 1; m[3 * (len / N)] = 1; _exit(0); }
+	waitpid(c, &st, 0);
+	if (st || mincore(m, len, v) || (v[0] & 1) || !(v[1] & 1) || (v[2] & 1) || !(v[3] & 1)) {
+		printf("FAIL %s: pages 1 and 3 stored to by a child, resident %d %d %d %d\n",
+		       kind[k], v[0] & 1, v[1] & 1, v[2] & 1, v[3] & 1);
+		return 1;
+	}
+	return munmap(m, len) && k != SYSV;
 }
 
 int main(int argc, char **argv)
@@ -66,6 +111,9 @@ int main(int argc, char **argv)
 	munmap(mb, len); close(fb);
 	unlink(a); unlink(b);
 	if (rb != N) { printf("FAIL pages a child locked: %d of %d resident for the parent\n", rb, N); return 1; }
+	int bad = 0;
+	for (int k = 0; k < KINDS; k++) bad |= stored_by_child(k, len);
+	if (bad) return 1;
 	puts("OK");
 	return 0;
 }

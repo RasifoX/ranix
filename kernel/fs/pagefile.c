@@ -491,6 +491,25 @@ static uint64_t pf_count_present(pagefile_t *pf, uint64_t first, uint64_t last)
 	return n;
 }
 
+/* How many of its pages [first, last) the file holds; a hole has none until it is
+ * written or mapped. One index page at a time under the lock, so a large file
+ * keeps nobody waiting. */
+uint64_t pagefile_present(vfs_inode_t *in, uint64_t first, uint64_t last)
+{
+	pagefile_t *pf = in->priv;
+	uint64_t n = 0;
+	while (pf && first < last) {
+		uint64_t l = spin_lock_irq(&pf->lock);
+		uint64_t i = first >> (FANOUT_BITS * pf->height) ? PF_NONE : pf_next(pf->root, pf->height, 0, first, 1);
+		uint64_t end = i | (FANOUT - 1);
+		if (i < last) n += pf_count_present(pf, i, end < last ? end + 1 : last);
+		spin_unlock_irq(&pf->lock, l);
+		if (i >= last || end >= last) break;
+		first = end + 1;
+	}
+	return n;
+}
+
 /* Pages of a chain not yet in the tree go back, and with them the limit and
  * cgroup charges taken for them. spare: pages charged to the limit but never
  * allocated. */
