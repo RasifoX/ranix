@@ -694,7 +694,7 @@ static long sys_dup2(int oldfd, int newfd)
 	if (!src) return -EBADF;
 	if (oldfd == newfd) { fput(src); return newfd; }
 	if (newfd >= p->fds->rlim_nofile) { fput(src); return -EBADF; }
-	if (fd_get_raw(p->fds, newfd)) vfs_close(newfd);
+	if (fd_is_open(p->fds, newfd)) vfs_close(newfd);
 	int r = fd_alloc_at(p->fds, src, newfd);
 	fput(src);
 	if (r < 0) return -EMFILE;
@@ -866,7 +866,7 @@ struct f_owner_ex { int type; int pid; };
 
 /* Who an O_ASYNC file signals, and with what. Kept as global pids; read back as
  * the caller's namespace numbers them. */
-static long fcntl_owner_file(vfs_file_t *f, int cmd, uint64_t arg)
+static long fcntl_owner(vfs_file_t *f, int cmd, uint64_t arg)
 {
 	switch (cmd) {
 	case F_SETOWN: {
@@ -905,29 +905,15 @@ static long fcntl_owner_file(vfs_file_t *f, int cmd, uint64_t arg)
 	return -EINVAL;
 }
 
-static long fcntl_owner(int fd, int cmd, uint64_t arg)
-{
-	vfs_file_t *f = fget(task_current()->fds, fd);   /* held across the copies */
-	if (!f) return -EBADF;
-	long r = fcntl_owner_file(f, cmd, arg);
-	fput(f);
-	return r;
-}
-
 /* F_SETLEASE / F_GETLEASE (kernel/vfs.c keeps and breaks them). Taking one
  * needs the file's owner or CAP_LEASE, as Linux. */
-static long fcntl_lease(int fd, int cmd, uint64_t arg)
+static long fcntl_lease(vfs_file_t *f, int cmd, uint64_t arg)
 {
 	process_t *p = task_current();
-	vfs_file_t *f = fget(p->fds, fd);   /* pinned: a sibling close must not free it */
-	if (!f) return -EBADF;
-	long r;
-	if (cmd == F_GETLEASE) r = vfs_lease_get(f);
-	else if (!f->inode || !S_ISREG(f->inode->mode)) r = -EINVAL;
-	else if ((int)arg != 2 && task_fsuid(p) != f->inode->uid && !capable_task(p, CAP_LEASE)) r = -EACCES;
-	else r = vfs_lease_set(f, (int)arg);
-	fput(f);
-	return r;
+	if (cmd == F_GETLEASE) return vfs_lease_get(f);
+	if (!f->inode || !S_ISREG(f->inode->mode)) return -EINVAL;
+	if ((int)arg != 2 && task_fsuid(p) != f->inode->uid && !capable_task(p, CAP_LEASE)) return -EACCES;
+	return vfs_lease_set(f, (int)arg);
 }
 
 /* The ABI's fcntl number as the generic one (asm/fcntl.h names where it differs:
@@ -959,105 +945,70 @@ static int fcntl_cmd_generic(int cmd, int *old32)
  * F_SEAL_WRITE none of it mapped shared and writable (EBUSY). */
 #define F_SEAL_SEAL_  0x0001
 #define F_SEAL_ALL_   0x003f   /* SEAL, SHRINK, GROW, WRITE, FUTURE_WRITE, EXEC */
-static long fcntl_seals(process_t *p, int fd, int cmd, unsigned long arg)
+static long fcntl_seals(vfs_file_t *f, int cmd, unsigned long arg)
 {
-	vfs_file_t *f = fget(p->fds, fd);
-	if (!f) return -EBADF;
 	vfs_inode_t *in = f->inode;
-	long r;
-	if (!in || !in->memfd) r = -EINVAL;
-	else if (cmd == F_GET_SEALS) r = (long)__atomic_load_n(&in->seals, __ATOMIC_ACQUIRE);
-	else if (arg & ~(unsigned long)F_SEAL_ALL_) r = -EINVAL;
-	else if ((f->flags & 3) == O_RDONLY) r = -EPERM;
-	else if (in->seals & F_SEAL_SEAL_) r = -EPERM;
-	else if ((arg & 0x0008 /* F_SEAL_WRITE */) && vm_file_shared_writable(in)) r = -EBUSY;
-	else { __atomic_or_fetch(&in->seals, (uint32_t)arg, __ATOMIC_ACQ_REL); r = 0; }
-	fput(f);
-	return r;
+	if (!in || !in->memfd) return -EINVAL;
+	if (cmd == F_GET_SEALS) return (long)__atomic_load_n(&in->seals, __ATOMIC_ACQUIRE);
+	if (arg & ~(unsigned long)F_SEAL_ALL_) return -EINVAL;
+	if ((f->flags & 3) == O_RDONLY) return -EPERM;
+	if (in->seals & F_SEAL_SEAL_) return -EPERM;
+	if ((arg & 0x0008 /* F_SEAL_WRITE */) && vm_file_shared_writable(in)) return -EBUSY;
+	__atomic_or_fetch(&in->seals, (uint32_t)arg, __ATOMIC_ACQ_REL);
+	return 0;
 }
 
 static long sys_fcntl(int fd, int cmd, uint64_t arg)
 {
 	process_t  *p = task_current();
+	FDGET_RAW(ref, fd);
+	vfs_file_t *f = ref.file;
+	if (!f) return -EBADF;
 	int old32;
 	cmd = fcntl_cmd_generic(cmd, &old32);
 	if (cmd < 0) return -EINVAL;
 	/* on an O_PATH descriptor only the descriptor commands work (Linux) */
-	if (cmd != F_DUPFD && cmd != F_DUPFD_CLOEXEC && cmd != F_GETFD && cmd != F_SETFD &&
-	    cmd != F_GETFL) {
-		vfs_file_t *pf = fd_get_raw(p->fds, fd);
-		if (pf && (pf->flags & O_PATH)) return -EBADF;
-	}
+	if ((f->flags & O_PATH) && cmd != F_DUPFD && cmd != F_DUPFD_CLOEXEC && cmd != F_GETFD &&
+	    cmd != F_SETFD && cmd != F_GETFL) return -EBADF;
 	switch (cmd) {
 	case F_DUPFD:
 	case F_DUPFD_CLOEXEC: {
 		/* dup to first fd >= arg */
 		if ((int)arg < 0) return -EINVAL;
-		vfs_file_t *f = fget_raw(p->fds, fd);
-		if (!f) return -EBADF;
-		int nfd = fd_alloc_from(p->fds, f, (int)arg);
-		fput(f);
-		if (nfd < 0) return -EMFILE;
-		if (cmd == F_DUPFD_CLOEXEC) fd_set_cloexec(p->fds, nfd, 1);
-		return nfd;
+		int nfd = fd_alloc_from(p->fds, f, (int)arg, cmd == F_DUPFD_CLOEXEC);
+		return nfd < 0 ? -EMFILE : nfd;
 	}
-	case F_GETFD: {
-		vfs_file_t *f = fd_get_raw(p->fds, fd);
-		if (!f) return -EBADF;
+	case F_GETFD:
 		return fd_is_cloexec(p->fds, fd) ? FD_CLOEXEC : 0;
-	}
-	case F_SETFD: {
-		if (!fd_get_raw(p->fds, fd)) return -EBADF;
+	case F_SETFD:
 		fd_set_cloexec(p->fds, fd, !!(arg & FD_CLOEXEC));
 		return 0;
-	}
-	case F_GETFL: {
-		vfs_file_t *f = fd_get_raw(p->fds, fd);
-		return f ? (long)f->flags : -9;
-	}
-	case F_SETFL: {
-		vfs_file_t *f = fget_raw(p->fds, fd);
-		if (!f) return -EBADF;
+	case F_GETFL:
+		return (long)f->flags;
+	case F_SETFL:
 		/* the access mode is fixed at open: pipe_close keys off it to tell a
 		 * reader from a writer */
 		f->flags = (f->flags & ~SETFL_MASK) | ((int)arg & SETFL_MASK);
 		vfs_file_set_async(f, ((int)arg & O_ASYNC) != 0);   /* where it cannot be: ignored, as Linux */
-		fput(f);
 		return 0;
-	}
 	case F_GETLK:
 	case F_SETLK:
 	case F_SETLKW:
-	case F_OFD_GETLK: case F_OFD_SETLK: case F_OFD_SETLKW: {
-		/* pinned: F_SETLKW sleeps, and a sibling close() must not free the
-		 * file under it (an OFD lock taken after that would outlive it) */
-		vfs_file_t *f = fget_raw(p->fds, fd);
-		if (!f) return -EBADF;
-		long r = fcntl_lock(f, cmd, arg, old32);
-		fput(f);
-		return r;
-	}
+	case F_OFD_GETLK: case F_OFD_SETLK: case F_OFD_SETLKW:
+		return fcntl_lock(f, cmd, arg, old32);
 	case F_SETOWN: case F_GETOWN: case F_SETSIG: case F_GETSIG:
 	case F_SETOWN_EX: case F_GETOWN_EX:
-		return fcntl_owner(fd, cmd, arg);
+		return fcntl_owner(f, cmd, arg);
 	case F_SETLEASE: case F_GETLEASE:
-		return fcntl_lease(fd, cmd, arg);
-	case F_GETPIPE_SZ: case F_SETPIPE_SZ: {
-		vfs_file_t *f = fget_raw(p->fds, fd);
-		if (!f) return -EBADF;
-		long r = pipe_fcntl_size(f, cmd == F_SETPIPE_SZ, arg);
-		fput(f);
-		return r;
-	}
-	case F_NOTIFY: {
-		vfs_file_t *f = fget_raw(p->fds, fd);
-		if (!f) return -EBADF;
-		long r = (f->flags & O_PATH) ? -EBADF : dnotify_fcntl(f, arg);
-		fput(f);
-		return r;
-	}
-	case F_ADD_SEALS: case F_GET_SEALS: return fcntl_seals(p, fd, cmd, arg);
-	default: return fd_get_raw(p->fds, fd) ? -22 : -9;
+		return fcntl_lease(f, cmd, arg);
+	case F_GETPIPE_SZ: case F_SETPIPE_SZ:
+		return pipe_fcntl_size(f, cmd == F_SETPIPE_SZ, arg);
+	case F_NOTIFY:
+		return dnotify_fcntl(f, arg);
+	case F_ADD_SEALS: case F_GET_SEALS:
+		return fcntl_seals(f, cmd, arg);
+	default:
+		return -EINVAL;
 	}
 }
 

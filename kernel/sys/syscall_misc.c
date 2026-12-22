@@ -477,26 +477,14 @@ static long sys_fgetxattr(int fd, const char *n, void *v, size_t s)
 
 /* ── batch: missing syscalls ─────────────────────────────── */
 
-static long pread_piece(int fd, void *buf, size_t count, off_t offset)
-{
-	if (!access_ok(buf, count)) return -EFAULT;
-	return vfs_pread(fd, buf, count, offset);
-}
-
-static long pwrite_piece(int fd, const void *buf, size_t count, off_t offset)
-{
-	if (!access_ok(buf, count)) return -EFAULT;
-	return vfs_pwrite(fd, buf, count, offset);
-}
-
 static long sys_pread64(int fd, void *buf, size_t count, off_t offset)
 {
-	return task_io_called(pread_piece(fd, buf, count, offset), 0);
+	return task_io_called(access_ok(buf, count) ? vfs_pread(fd, buf, count, offset) : -EFAULT, 0);
 }
 
 static long sys_pwrite64(int fd, const void *buf, size_t count, off_t offset)
 {
-	return task_io_called(pwrite_piece(fd, buf, count, offset), 1);
+	return task_io_called(access_ok(buf, count) ? vfs_pwrite(fd, buf, count, offset) : -EFAULT, 1);
 }
 
 /* mremap(MREMAP_MAYMOVE | MREMAP_FIXED): the range moves to new_addr, whatever
@@ -785,10 +773,8 @@ static long sys_flock(int fd, int operation)
 
 static long sys_fsync(int fd)
 {
-	process_t *p = task_current();
-	vfs_file_t *f = (p && p->fds) ? fd_get(p->fds, fd) : NULL;
-	if (!f) return -EBADF;
-	return vfs_fsync_inode(f->inode);
+	FDGET(f, fd);
+	return f.file ? vfs_fsync_inode(f.file->inode) : -EBADF;
 }
 static long sys_fdatasync(int fd) { return sys_fsync(fd); }
 
@@ -802,20 +788,19 @@ static long sys_sync_file_range(int fd, off_t offset, off_t nbytes, unsigned int
 {
 	if (flags & ~7u) return -EINVAL;
 	if (offset < 0 || nbytes < 0 || (uint64_t)offset + (uint64_t)nbytes > 0x7fffffffffffffffULL) return -EINVAL;
-	process_t *p = task_current();
-	vfs_file_t *f = (p && p->fds) ? fd_get(p->fds, fd) : NULL;
-	if (!f) return -EBADF;
-	mode_t m = f->inode->mode;
+	FDGET(f, fd);
+	if (!f.file) return -EBADF;
+	mode_t m = f.file->inode->mode;
 	if (!S_ISREG(m) && !S_ISDIR(m) && !S_ISBLK(m) && !S_ISLNK(m)) return -ESPIPE;
 	if (!flags) return 0;   /* nothing asked for */
-	return S_ISLNK(m) ? 0 : vfs_fsync_inode(f->inode);
+	return S_ISLNK(m) ? 0 : vfs_fsync_inode(f.file->inode);
 }
 
 static long sys_fchdir(int fd)
 {
 	process_t *p = task_current();
-	if (!p->fds) return -EBADF;
-	vfs_file_t *f = fd_get_raw(p->fds, fd);
+	FDGET_RAW(ref, fd);
+	vfs_file_t *f = ref.file;
 	if (!f) return -EBADF;
 	if (!f->inode || (f->inode->mode & 0xF000) != 0x4000) return -ENOTDIR;
 	if (vfs_may_enter(f->inode)) return -EACCES;   /* as chdir() */
@@ -1512,8 +1497,8 @@ static long sys_fallocate(int fd, int mode, off_t offset, off_t len)
 	if (mode & ~(FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE)) return -EOPNOTSUPP;
 	if ((mode & FALLOC_FL_PUNCH_HOLE) && !(mode & FALLOC_FL_KEEP_SIZE)) return -EOPNOTSUPP;
 
-	process_t  *p = task_current();
-	vfs_file_t *f = fd_get(p->fds, fd);
+	FDGET(ref, fd);
+	vfs_file_t *f = ref.file;
 	if (!f || !f->inode) return -EBADF;
 	if ((f->flags & 3) == O_RDONLY) return -EBADF;   /* not open for writing */
 	vfs_inode_t *in = f->inode;
@@ -1549,9 +1534,9 @@ static long sys_copy_file_range(int fd_in, off_t *off_in, int fd_out, off_t *off
 {
 	if (flags) return -EINVAL;   /* no flags defined */
 	/* Linux: both ends regular files, in open for reading, out for writing */
-	process_t *p = task_current();
-	vfs_file_t *fi = fget(p->fds, fd_in);
-	vfs_file_t *fo = fget(p->fds, fd_out);
+	FDGET(rin, fd_in);
+	FDGET(rout, fd_out);
+	vfs_file_t *fi = rin.file, *fo = rout.file;
 	/* Linux order: a missing fd, then generic_file_rw_checks (directory EISDIR,
 	 * anything but a regular file EINVAL), then the open modes (EBADF) */
 	int nofd = !fi || !fo;
@@ -1572,8 +1557,6 @@ static long sys_copy_file_range(int fd_in, off_t *off_in, int fd_out, off_t *off
 	int swap = reg && (fi->inode->swapfile || fo->inode->swapfile);
 	int immut = reg && IS_IMMUTABLE(fo->inode);
 	off_t in_pos = fi ? fi->pos : 0, out_pos = fo ? fo->pos : 0;
-	if (fi) fput(fi);
-	if (fo) fput(fo);
 	if (nofd) return -EBADF;
 	if (dir) return -EISDIR;
 	if (!reg) return -EINVAL;
@@ -1609,16 +1592,17 @@ static long sys_copy_file_range(int fd_in, off_t *off_in, int fd_out, off_t *off
 		cond_resched();
 		size_t chunk = len - done; if (chunk > 4096) chunk = 4096;
 		int kb = fop_kbuf_enter();   /* buf is the kernel's */
-		long r = off_in ? vfs_pread(fd_in, buf, chunk, in_off) : vfs_read(fd_in, buf, chunk);
-		long w = r <= 0 ? 0 : off_out ? vfs_pwrite(fd_out, buf, (size_t)r, out_off) : vfs_write(fd_out, buf, (size_t)r);
+		long r = off_in ? vfs_file_pread(fi, buf, chunk, in_off) : vfs_file_read(fi, buf, chunk);
+		long w = r <= 0 ? 0 : off_out ? vfs_file_pwrite(fo, buf, (size_t)r, out_off)
+		                              : vfs_file_write(fo, buf, (size_t)r, NULL);
 		fop_kbuf_leave(kb);
 		if (r <= 0) { if (done == 0 && r < 0) return r; break; }
 		if (w < 0) {
-			if (!off_in) vfs_seek(fd_in, in_off, SEEK_SET);   /* give back what was read */
+			if (!off_in) vfs_file_seek(fi, in_off, SEEK_SET);   /* give back what was read */
 			if (done == 0) return w;
 			break;
 		}
-		if (w < r && !off_in) vfs_seek(fd_in, in_off + w, SEEK_SET);   /* give back what was read but not written */
+		if (w < r && !off_in) vfs_file_seek(fi, in_off + w, SEEK_SET);   /* give back what was read but not written */
 		in_off  += w;
 		out_off += w;
 		done    += (size_t)w;

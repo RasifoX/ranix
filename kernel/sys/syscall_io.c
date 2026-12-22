@@ -565,8 +565,8 @@ static epoll_t *epfd_get(int epfd, vfs_file_t **held)
 /* Why epfd_get failed: no such fd, or one that is not an epoll */
 static long epfd_errno(int epfd)
 {
-	process_t *p = task_current();
-	return p->fds && fd_get(p->fds, epfd) ? -EINVAL : -EBADF;
+	FDGET(f, epfd);
+	return f.file ? -EINVAL : -EBADF;
 }
 
 static int file_is_epoll(vfs_file_t *f) { return f && f->inode && f->inode->fops == &epoll_fops; }
@@ -947,8 +947,8 @@ static long sys_chmod(const char *p, mode_t m)
 }
 static long sys_fchmod(int fd, mode_t m)
 {
-	process_t *proc = task_current();
-	vfs_file_t *f = fd_get(proc->fds, fd);
+	FDGET(ref, fd);
+	vfs_file_t *f = ref.file;
 	if (!f || !f->inode) return -EBADF;
 	if (f->mnt_flags & MS_RDONLY) return -EROFS;
 	return vfs_chmod_inode(f->inode, m);
@@ -980,8 +980,8 @@ static long sys_chown(const char *p, uid_t u, gid_t g)
 }
 static long sys_fchown(int fd, uid_t u, gid_t g)
 {
-	process_t *proc = task_current();
-	vfs_file_t *f = (proc && proc->fds) ? fd_get(proc->fds, fd) : NULL;
+	FDGET(ref, fd);
+	vfs_file_t *f = ref.file;
 	if (!f || !f->inode) return -EBADF;
 	if (chown_ids_in(&u, &g)) return -EINVAL;
 	if (f->mnt_flags & MS_RDONLY) return -EROFS;
@@ -1026,39 +1026,29 @@ static long sys_fchownat(int d, const char *p, uid_t u, gid_t g, int flags)
 
 /* ── read / write / open / stat ──────────────────────────────────────────────
  * Thin wrappers over the VFS: validate the user pointer, then call vfs_*.
- * writev/readv loop over iovecs reusing the single-buffer paths; sendfile
- * copies in-kernel between two fds. resolve_path (sys/syscall_fs.c) turns a
+ * writev/readv loop over iovecs on one file; sendfile copies in-kernel between
+ * two. resolve_path (sys/syscall_fs.c) turns a
  * dirfd + user path into a kernel path for the path-based opens.
  * ───────────────────────────────────────────────────────────────────────── */
 
-static long write_piece(int fd, const void *buf, size_t len)
+static long sys_write(int fd, const void *buf, size_t len)
 {
-	if (!access_ok(buf, len)) return -EFAULT;
-	return vfs_write(fd, buf, len);
+	return task_io_called(access_ok(buf, len) ? vfs_write(fd, buf, len) : -EFAULT, 1);
 }
 
-static long read_piece(int fd, void *buf, size_t len)
+static long sys_read(int fd, void *buf, size_t len)
 {
-	if (!access_ok(buf, len)) return -EFAULT;
-	return vfs_read(fd, buf, len);
+	return task_io_called(access_ok(buf, len) ? vfs_read(fd, buf, len) : -EFAULT, 0);
 }
-
-static long sys_write(int fd, const void *buf, size_t len) { return task_io_called(write_piece(fd, buf, len), 1); }
-static long sys_read(int fd, void *buf, size_t len)        { return task_io_called(read_piece(fd, buf, len), 0); }
 
 /* writev to a pipe of at most what the pipe takes atomically (PIPE_BUF_SIZE - 1,
  * pipe_write's rule) is one write, as on Linux: gathered here and written once.
  * Written iovec by iovec, a reader could take the first part and close the pipe
  * before the rest came, and the writer died of SIGPIPE although its whole record
  * was sent (musl's printf ends a line with a two-iovec writev). 1: handled. */
-static int writev_pipe_atomic(int fd, const iovec_t *iov, int cnt, long *ret)
+static int writev_pipe_atomic(vfs_file_t *f, const iovec_t *iov, int cnt, long *ret)
 {
-	process_t *p = task_current();
-	vfs_file_t *f = fget(p->fds, fd);
-	if (!f) return 0;
-	int fifo = f->inode && S_ISFIFO(f->inode->mode);
-	fput(f);
-	if (!fifo || cnt < 2 || cnt > 8) return 0;   /* stdio uses 2 */
+	if (!f->inode || !S_ISFIFO(f->inode->mode) || cnt < 2 || cnt > 8) return 0;   /* stdio uses 2 */
 
 	iovec_t v[8];
 	size_t total = 0;
@@ -1079,7 +1069,7 @@ static int writev_pipe_atomic(int fd, const iovec_t *iov, int cnt, long *ret)
 		}
 		off += v[i].iov_len;
 	}
-	*ret = vfs_kwrite_fd(fd, kbuf, total);
+	*ret = vfs_file_kwrite(f, kbuf, total);
 	kfree(kbuf);
 	return 1;
 }
@@ -1091,11 +1081,9 @@ static int writev_pipe_atomic(int fd, const iovec_t *iov, int cnt, long *ret)
  * with EFAULT; readv and writev did not check at all. Then every piece has to
  * lie in user space (EFAULT). The descriptor comes before all of it (EBADF).
  * The bytes asked for, at most Linux's MAX_RW_COUNT, or -errno. */
-static long iov_check(int fd, const iovec_t *iov, int cnt)
+static long iov_check(const vfs_file_t *f, const iovec_t *iov, int cnt)
 {
-	vfs_file_t *f = fget(task_current()->fds, fd);
 	if (!f) return -EBADF;
-	fput(f);
 	if (cnt < 0 || cnt > 1024) return -EINVAL;   /* IOV_MAX */
 	long total = 0;
 	int outside = 0;
@@ -1116,13 +1104,9 @@ static long iov_check(int fd, const iovec_t *iov, int cnt)
  * its own kmsg record, and four console lines. Up to 64 KiB (a record file
  * refuses more anyway). Returns 1 when it handled the call (*ret set). */
 #define WRITEV_RECORD_MAX 65536
-static int writev_record(int fd, const iovec_t *iov, int cnt, long *ret)
+static int writev_record(vfs_file_t *f, const iovec_t *iov, int cnt, long *ret)
 {
-	vfs_file_t *f = fget(task_current()->fds, fd);
-	if (!f) return 0;
-	int rec = f->inode && f->inode->fops && f->inode->fops->write_record;
-	fput(f);
-	if (!rec || cnt < 2) return 0;
+	if (!f->inode || !f->inode->fops || !f->inode->fops->write_record || cnt < 2) return 0;
 	size_t total = 0;
 	for (int i = 0; i < cnt; i++) {
 		iovec_t v;
@@ -1144,21 +1128,21 @@ static int writev_record(int fd, const iovec_t *iov, int cnt, long *ret)
 		}
 		off += v.iov_len;
 	}
-	*ret = vfs_kwrite_fd(fd, kbuf, off);
+	*ret = vfs_file_kwrite(f, kbuf, off);
 	kfree(kbuf);
 	return 1;
 }
 
-static long writev_pieces(int fd, const iovec_t *iov, int cnt)
+static long writev_pieces(vfs_file_t *f, const iovec_t *iov, int cnt)
 {
-	long want = iov_check(fd, iov, cnt);
+	long want = iov_check(f, iov, cnt);
 	if (want <= 0) return want;
 
 	long total = 0;
-	if (writev_pipe_atomic(fd, iov, cnt, &total)) return total;
-	if (writev_record(fd, iov, cnt, &total)) return total;
-	if (fd_is_socket(fd)) {   /* one message, not one per piece */
-		total = sock_writev(fd, iov, cnt);
+	if (writev_pipe_atomic(f, iov, cnt, &total)) return total;
+	if (writev_record(f, iov, cnt, &total)) return total;
+	if (vfs_file_is_socket(f)) {   /* one message, not one per piece */
+		total = sock_writev(f, iov, cnt);
 		task_io_moved(total, 1);
 		return total;
 	}
@@ -1166,7 +1150,7 @@ static long writev_pieces(int fd, const iovec_t *iov, int cnt)
 		iovec_t v;
 		if (copy_from_user(&v, &iov[i], sizeof(v)) != 0) return total ? total : -EFAULT;
 		if (v.iov_len == 0) continue;
-		long r = write_piece(fd, v.iov_base, v.iov_len);
+		long r = access_ok(v.iov_base, v.iov_len) ? vfs_file_write(f, v.iov_base, v.iov_len, NULL) : -EFAULT;
 		if (r < 0) return total ? total : r;
 		total += r;
 		if ((size_t)r < v.iov_len) break;   /* later iovecs must not overtake the gap */
@@ -1174,40 +1158,42 @@ static long writev_pieces(int fd, const iovec_t *iov, int cnt)
 	return total;
 }
 
-static long sys_writev(int fd, const iovec_t *iov, int cnt) { return task_io_called(writev_pieces(fd, iov, cnt), 1); }
+static long sys_writev(int fd, const iovec_t *iov, int cnt)
+{
+	FDGET(f, fd);
+	return task_io_called(writev_pieces(f.file, iov, cnt), 1);
+}
 
 /* the offset is 64 bits wide whatever a long is (sendfile64 on a 32-bit ABI) */
 static long sys_sendfile(int out_fd, int in_fd, int64_t *offset, size_t count)
 {
 	size_t sent = 0;
 	long err = 0;
-	process_t *p = task_current();
-	vfs_file_t *in = fget(p->fds, in_fd);
-	if (!in) return -EBADF;
+	FDGET(rin, in_fd);
+	FDGET(rout, out_fd);
+	vfs_file_t *in = rin.file, *out = rout.file;
+	if (!in || !out) return -EBADF;
 	/* bytes read from these cannot be put back if the write side then fails */
 	mode_t m = in->inode->mode;
 	int stream = !S_ISREG(m) && !S_ISBLK(m) && !S_ISCHR(m);
 	int in_wronly = (in->flags & 3) == O_WRONLY;
-	fput(in);
-	vfs_file_t *out = fget(p->fds, out_fd);
-	mode_t om = out ? out->inode->mode : 0;   /* access mode as vfs_write checks it */
-	int out_rdonly = out && (S_ISREG(om) || S_ISBLK(om) || S_ISCHR(om) || S_ISFIFO(om)) &&
+	mode_t om = out->inode->mode;   /* access mode as vfs_write checks it */
+	int out_rdonly = (S_ISREG(om) || S_ISBLK(om) || S_ISCHR(om) || S_ISFIFO(om)) &&
 	                 (out->flags & 3) == O_RDONLY;
-	int message = out && vfs_file_takes_messages(out);
-	if (out) fput(out);
-	if (!out || out_rdonly || in_wronly) return -EBADF;
+	if (out_rdonly || in_wronly) return -EBADF;
 	if (stream) return -EINVAL;
 	/* a call sends one message: 20000 bytes for a UDP socket went as five */
+	int message = vfs_file_takes_messages(out);
 	size_t unit = !message ? 4096 : count && count < SPLICE_MSG_MAX ? count : SPLICE_MSG_MAX;
 	KBUF(buf, unit);
 	if (!buf) return -ENOMEM;
-	/* With an offset the read starts there and in_fd's own position stays */
+	/* With an offset the read starts there and in's own position stays */
 	int64_t pos = 0, start = 0;
 	if (offset) {
 		if (copy_from_user(&start, offset, sizeof(start)) != 0) return -EFAULT;
 		if (start < 0) return -EINVAL;
-		pos = vfs_seek(in_fd, 0, 1);
-		vfs_seek(in_fd, start, 0);
+		pos = vfs_file_seek(in, 0, 1);
+		vfs_file_seek(in, start, 0);
 	}
 	/* /dev/zero to /dev/null never runs dry: stop at Linux's MAX_RW_COUNT and on
 	 * a signal, or this loop cannot be killed */
@@ -1217,13 +1203,13 @@ static long sys_sendfile(int out_fd, int in_fd, int64_t *offset, size_t count)
 		cond_resched();   /* the kernel is not preemptible: a long copy shares the CPU */
 		size_t n = count - sent;
 		if (n > unit) n = unit;
-		long r = vfs_kread_fd(in_fd, buf, n);
+		long r = vfs_file_kread(in, buf, n);
 		if (r <= 0) { err = r; break; }
-		long w = vfs_kwrite_fd(out_fd, buf, (size_t)r);
+		long w = vfs_file_kwrite(out, buf, (size_t)r);
 		if (w < r) {
 			if (w < 0) err = w;
 			else sent += (size_t)w;
-			vfs_seek(in_fd, (w < 0 ? 0 : w) - r, 1);
+			vfs_file_seek(in, (w < 0 ? 0 : w) - r, 1);
 			break;
 		}
 		sent += (size_t)w;
@@ -1231,15 +1217,15 @@ static long sys_sendfile(int out_fd, int in_fd, int64_t *offset, size_t count)
 	}
 	if (offset) {
 		int64_t off = start + (int64_t)sent;
-		vfs_seek(in_fd, pos, 0);
+		vfs_file_seek(in, pos, 0);
 		if (copy_to_user(offset, &off, sizeof(off)) != 0 && !sent) return -EFAULT;
 	}
 	return task_io_called(task_io_called(sent ? (long)sent : err, 0), 1);
 }
 
-static long readv_pieces(int fd, const iovec_t *iov, int cnt)
+static long readv_pieces(vfs_file_t *f, const iovec_t *iov, int cnt)
 {
-	long want = iov_check(fd, iov, cnt);
+	long want = iov_check(f, iov, cnt);
 	if (want <= 0) return want;
 
 	long total = 0;
@@ -1247,7 +1233,7 @@ static long readv_pieces(int fd, const iovec_t *iov, int cnt)
 		iovec_t v;
 		if (copy_from_user(&v, &iov[i], sizeof(v)) != 0) return total ? total : -EFAULT;
 		if (v.iov_len == 0) continue;
-		long r = read_piece(fd, v.iov_base, v.iov_len);
+		long r = access_ok(v.iov_base, v.iov_len) ? vfs_file_read(f, v.iov_base, v.iov_len) : -EFAULT;
 		if (r < 0) return total ? total : r;
 		total += r;
 		if ((size_t)r < v.iov_len) break;   /* a further read could block with data in hand */
@@ -1255,7 +1241,11 @@ static long readv_pieces(int fd, const iovec_t *iov, int cnt)
 	return total;
 }
 
-static long sys_readv(int fd, const iovec_t *iov, int cnt) { return task_io_called(readv_pieces(fd, iov, cnt), 0); }
+static long sys_readv(int fd, const iovec_t *iov, int cnt)
+{
+	FDGET(f, fd);
+	return task_io_called(readv_pieces(f.file, iov, cnt), 0);
+}
 
 static long open_resolved(char *kpath, int slash, int flags, mode_t mode);
 
@@ -1320,7 +1310,7 @@ static long sys_close_range(unsigned int first, unsigned int last, unsigned int 
 	unsigned int hi  = (last >= cap) ? (cap ? cap - 1 : 0) : last;
 	for (unsigned int fd = first; fd < cap && fd <= hi; fd++) {
 		if (flags & 4u) {                       /* CLOSE_RANGE_CLOEXEC */
-			if (fd_get_raw(p->fds, (int)fd)) fd_set_cloexec(p->fds, (int)fd, 1);
+			if (fd_is_open(p->fds, (int)fd)) fd_set_cloexec(p->fds, (int)fd, 1);
 		} else {
 			vfs_close((int)fd);                 /* already-closed fds return -1, ignored */
 		}

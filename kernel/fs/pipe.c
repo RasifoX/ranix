@@ -664,16 +664,7 @@ void fifo_init_inode(vfs_inode_t *in)
     in->priv = NULL;   /* the pipe is its open files' */
 }
 
-/* pipe2(O_DIRECT): fd is either end; the pipe takes packets from now on */
-int vfs_pipe_set_packet(int fd)
-{
-    vfs_file_t *f = fd_get(task_current()->fds, fd);
-    if (!f || !f->inode || f->inode->fops != &pipe_fops) return -EBADF;
-    ((pipe_t *)f->inode->priv)->packet = 1;
-    return 0;
-}
-
-int vfs_pipe(int pipefd[2])
+int vfs_pipe(int pipefd[2], int flags)
 {
     pipe_t *pipe = kmalloc(sizeof(*pipe));
     if (!pipe) return -1;
@@ -683,6 +674,7 @@ int vfs_pipe(int pipefd[2])
     pipe->buffer = (uint8_t *)PHYS_TO_VIRT(buf_phys);
     pipe->readers = 1;
     pipe->writers = 1;
+    pipe->packet = (flags & O_DIRECT) != 0;
     pipe->lock = (spinlock_t)SPINLOCK_INIT;
     pipe->rd_mutex = (mutex_t)MUTEX_INIT;
     pipe->wr_mutex = (mutex_t)MUTEX_INIT;
@@ -719,12 +711,14 @@ int vfs_pipe(int pipefd[2])
 
     memset(rf, 0, sizeof(*rf));
     rf->inode = inode;
-    rf->flags = O_RDONLY;
+    rf->flags = O_RDONLY | (flags & O_NONBLOCK);
     rf->refcount = 0;
 
     memset(wf, 0, sizeof(*wf));
     wf->inode = inode;
-    wf->flags = O_WRONLY;
+    /* O_DIRECT, a packet pipe (Linux 3.4): only the write end carries the flag, as
+     * in Linux's create_pipe_files (F_GETFL shows it there, not on the read end) */
+    wf->flags = O_WRONLY | (flags & (O_NONBLOCK | O_DIRECT));
     wf->refcount = 0;
 
     /* Both ends in the table or neither. The results were not looked at: past
@@ -732,7 +726,7 @@ int vfs_pipe(int pipefd[2])
      * buffer, inode and files were never freed, so a process at its limit
      * calling pipe() in a loop ate kernel memory until the machine had none. */
     process_t *p = task_current();
-    int r0 = fd_alloc(p->fds, rf);
+    int r0 = fd_alloc_from(p->fds, rf, 0, flags & O_CLOEXEC);
     if (r0 < 0) {
         pipe_buffer_undo(pipe);
         kfree(pipe);
@@ -741,7 +735,7 @@ int vfs_pipe(int pipefd[2])
         kfree(wf);
         return r0;
     }
-    int r1 = fd_alloc(p->fds, wf);
+    int r1 = fd_alloc_from(p->fds, wf, 0, flags & O_CLOEXEC);
     if (r1 < 0) {
         /* the read end is in the table: take it back and let it go as any close
          * would (fput: pipe_close drops the reader); the write end never was in

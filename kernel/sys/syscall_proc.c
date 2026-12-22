@@ -1672,10 +1672,10 @@ static int exec_src_fd(process_t *p, vfs_file_t *src);
 
 /* Linux deny_write_access: a file someone has open for writing does not run
  * (ETXTBSY, LTP execve04). Ranix read such an image in at once instead. */
-static int exec_text_busy(process_t *p, int fd)
+static int exec_text_busy(int fd)
 {
-	vfs_file_t *xf = fd_get(p->fds, fd);
-	return xf && xf->inode && __atomic_load_n(&xf->inode->write_refs, __ATOMIC_ACQUIRE) != 0;
+	FDGET(xf, fd);
+	return xf.file && xf.file->inode && __atomic_load_n(&xf.file->inode->write_refs, __ATOMIC_ACQUIRE) != 0;
 }
 
 /* ── pidfd (glibc 2.36+) ─────────────────────────────────────────────────────
@@ -2485,10 +2485,11 @@ static int exec_scrub_env(char **kenvp, int envc)
 /* /proc/<pid>/exe names the file itself, symlinks followed (Linux d_path):
  * a program run as /proc/self/exe, as Chromium starts its helpers, must
  * still find its $ORIGIN libraries next to the real binary. */
-static void exec_real_path(process_t *p, int fd, char exe_real[PROC_NAME_MAX])
+static void exec_real_path(int fd, char exe_real[PROC_NAME_MAX])
 {
 	exe_real[0] = '\0';
-	vfs_file_t *ef = fd_get_raw(p->fds, fd);
+	FDGET_RAW(ref, fd);
+	const vfs_file_t *ef = ref.file;
 	const char *rp = ef ? (ef->lpath ? ef->lpath : ef->path) : NULL;
 	size_t rl = rp ? strlen(rp) : 0;
 	if (rp && rp[0] == '/' && rl < PROC_NAME_MAX)
@@ -3008,9 +3009,9 @@ static long exec_image(process_t *p, char *kpath, const char *execfn, char * con
 
 	int fd = src ? exec_src_fd(p, src) : vfs_open_exec(kpath);   /* an execute-only file runs (LTP prctl06) */
 	if (fd < 0) { EXEC_STAGE_FREE(); return fd < -1 ? fd : -ENOENT; }
-	if (exec_text_busy(p, fd)) { vfs_close(fd); EXEC_STAGE_FREE(); return -ETXTBSY; }
+	if (exec_text_busy(fd)) { vfs_close(fd); EXEC_STAGE_FREE(); return -ETXTBSY; }
 	char exe_real[PROC_NAME_MAX];
-	exec_real_path(p, fd, exe_real);
+	exec_real_path(fd, exe_real);
 
 	/* build new address space */
 	vm_space_t *new_vm = vm_create();
@@ -3333,26 +3334,8 @@ static long sys_pipe2(int *pipefd, int flags)
 {
 	if (flags & ~(O_NONBLOCK | O_CLOEXEC | O_DIRECT)) return -EINVAL;
 	int kfds[2];
-	int pr = vfs_pipe(kfds);
+	int pr = vfs_pipe(kfds, flags);
 	if (pr != 0) return pr == -24 ? -24 : pr == -ENFILE ? -ENFILE : -12;
-	process_t *p = task_current();
-	if (flags & O_NONBLOCK) {
-		for (int i = 0; i < 2; i++) {
-			vfs_file_t *f = fd_get(p->fds, kfds[i]);
-			if (f) f->flags |= O_NONBLOCK;
-		}
-	}
-	if (flags & O_CLOEXEC) {
-		fd_set_cloexec(p->fds, kfds[0], 1);
-		fd_set_cloexec(p->fds, kfds[1], 1);
-	}
-	/* O_DIRECT: a packet pipe (Linux 3.4). As Linux's create_pipe_files only the
-	 * write end carries the flag (F_GETFL shows it there, not on the read end) */
-	if (flags & O_DIRECT) {
-		vfs_pipe_set_packet(kfds[1]);
-		vfs_file_t *f = fd_get(p->fds, kfds[1]);
-		if (f) f->flags |= O_DIRECT;
-	}
 	if (copy_to_user(pipefd, kfds, sizeof(int) * 2) != 0) {
 		vfs_close(kfds[0]);
 		vfs_close(kfds[1]);

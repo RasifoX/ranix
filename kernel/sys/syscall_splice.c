@@ -11,7 +11,6 @@
 
 /* The end of a splice that is no pipe. */
 typedef struct {
-	int fd;
 	vfs_file_t *f;
 	int message;    /* a socket whose reads and writes are messages: each goes in one piece */
 	off_t *pos;     /* where to read or write; NULL: at the file's own position, which moves */
@@ -21,7 +20,7 @@ static long splice_file_io(const splice_file_t *e, uint8_t *run, size_t n, int w
 {
 	int k = fop_kbuf_enter();   /* run is the kernel's memory */
 	long r = write  ? vfs_file_write(e->f, run, n, e->pos) :
-	         e->pos ? vfs_pread(e->fd, run, n, *e->pos) : vfs_read(e->fd, run, n);
+	         e->pos ? vfs_file_pread(e->f, run, n, *e->pos) : vfs_file_read(e->f, run, n);
 	fop_kbuf_leave(k);
 	if (r > 0 && e->pos && !write) *e->pos += r;
 	return r;
@@ -151,14 +150,15 @@ static long sys_splice(int fd_in, off_t *off_in, int fd_out, off_t *off_out,
 	if (len > SPLICE_MAX) len = SPLICE_MAX;
 	int nonblock = flags & SPLICE_F_NONBLOCK;   /* of the pipe: the other file waits as its own flag says */
 	off_t *user = off_in ? off_in : off_out, pos = 0;
-	process_t *p = task_current();
-	vfs_file_t *fi = fget(p->fds, fd_in), *fo = fget(p->fds, fd_out);
+	FDGET(rin, fd_in);
+	FDGET(rout, fd_out);
+	vfs_file_t *fi = rin.file, *fo = rout.file;
 	long r = splice_check(fi, fo, off_in != NULL, off_out != NULL);
 	if (!r && user && copy_from_user(&pos, user, sizeof(pos)) != 0) r = -EFAULT;
 	if (!r && pos < 0) r = -EINVAL;
 	if (!r) {
 		int out = pipe_of(fi) != NULL;
-		splice_file_t e = { .fd = out ? fd_out : fd_in, .f = out ? fo : fi, .pos = user ? &pos : NULL };
+		splice_file_t e = { .f = out ? fo : fi, .pos = user ? &pos : NULL };
 		e.message = vfs_file_takes_messages(e.f);
 		if (out && pipe_of(fo))                       r = splice_pipes(fi, fo, len, nonblock);
 		else if (out)                                 r = splice_from_pipe(fi, &e, len, nonblock);
@@ -166,8 +166,6 @@ static long sys_splice(int fd_in, off_t *off_in, int fd_out, off_t *off_out,
 		else                                          r = splice_to_pipe(&e, fo, len, nonblock);
 		if (user && copy_to_user(user, &pos, sizeof(pos)) != 0) r = -EFAULT;
 	}
-	if (fi) fput(fi);
-	if (fo) fput(fo);
 	return r;
 }
 
@@ -186,8 +184,9 @@ static ssize_t pipe_end_io(vfs_file_t *f, void *buf, size_t len, int write, unsi
  * had no tee (ENOSYS: LTP tee01-02). */
 static long sys_tee(int fd_in, int fd_out, size_t len, unsigned int flags)
 {
-    process_t *p = task_current();
-    vfs_file_t *fi = fget(p->fds, fd_in), *fo = fget(p->fds, fd_out);
+    FDGET(rin, fd_in);
+    FDGET(rout, fd_out);
+    vfs_file_t *fi = rin.file, *fo = rout.file;
     long r;
     if (!fi || !fo || (fi->flags & 3) == O_WRONLY || (fo->flags & 3) == O_RDONLY) r = -EBADF;
     else if (!pipe_of(fi) || !pipe_of(fo) || pipe_of(fi) == pipe_of(fo)) r = -EINVAL;
@@ -202,8 +201,6 @@ static long sys_tee(int fd_in, int fd_out, size_t len, unsigned int flags)
         }
         kfree(k);
     }
-    if (fi) fput(fi);
-    if (fo) fput(fo);
     return r;
 }
 
@@ -214,8 +211,9 @@ static long sys_tee(int fd_in, int fd_out, size_t len, unsigned int flags)
 static long sys_vmsplice(int fd, const void *uiov, unsigned long nr, unsigned int flags)
 {
     if (nr > 1024) return -EINVAL;
-    vfs_file_t *f = fget(task_current()->fds, fd);
-    if (!f || !pipe_of(f)) { if (f) fput(f); return -EBADF; }
+    FDGET(ref, fd);
+    vfs_file_t *f = ref.file;
+    if (!f || !pipe_of(f)) return -EBADF;
     int write = (f->flags & 3) != O_RDONLY;
     long done = 0, r = 0;
     for (unsigned long i = 0; i < nr; i++) {
@@ -245,6 +243,5 @@ static long sys_vmsplice(int fd, const void *uiov, unsigned long nr, unsigned in
         done += r;
         if ((size_t)r < v.len) break;
     }
-    fput(f);
     return done ? done : r;
 }

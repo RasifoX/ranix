@@ -10,10 +10,10 @@
 typedef struct { int64_t tv_sec, tv_usec; } ktv_t;
 
 /* At most limit bytes (~0: all) of the vector at pos. */
-static long iov_at_upto(int fd, const iovec_t *iov, int cnt, off_t pos, int write, size_t limit)
+static long iov_at_upto(vfs_file_t *f, const iovec_t *iov, int cnt, off_t pos, int write, size_t limit)
 {
 	if (pos < 0) return -EINVAL;
-	long want = iov_check(fd, iov, cnt);   /* syscall_io.c */
+	long want = iov_check(f, iov, cnt);   /* syscall_io.c */
 	if (want <= 0) return want;
 	long total = 0;
 	for (int i = 0; i < cnt && (size_t)total < limit; i++) {
@@ -21,8 +21,9 @@ static long iov_at_upto(int fd, const iovec_t *iov, int cnt, off_t pos, int writ
 		if (copy_from_user(&v, &iov[i], sizeof(v)) != 0) return total ? total : -14;
 		if (v.iov_len == 0) continue;
 		if (v.iov_len > limit - (size_t)total) v.iov_len = limit - (size_t)total;
-		long r = write ? pwrite_piece(fd, v.iov_base, v.iov_len, pos + total)
-		               : pread_piece(fd, v.iov_base, v.iov_len, pos + total);
+		long r = !access_ok(v.iov_base, v.iov_len) ? -EFAULT
+		       : write ? vfs_file_pwrite(f, v.iov_base, v.iov_len, pos + total)
+		               : vfs_file_pread(f, v.iov_base, v.iov_len, pos + total);
 		if (r < 0) return task_io_called(total ? total : r, write);
 		total += r;
 		if ((size_t)r < v.iov_len) break;
@@ -30,9 +31,18 @@ static long iov_at_upto(int fd, const iovec_t *iov, int cnt, off_t pos, int writ
 	return task_io_called(total, write);
 }
 
+/* The whole vector, at pos or (pos -1) at the file's position */
+static long iov_file(vfs_file_t *f, const iovec_t *iov, int cnt, off_t pos, int write)
+{
+	if (pos != -1) return iov_at_upto(f, iov, cnt, pos, write, ~(size_t)0);
+	return task_io_called(write ? writev_pieces(f, iov, cnt) : readv_pieces(f, iov, cnt), write);
+}
+
 static long iov_at(int fd, const iovec_t *iov, int cnt, off_t pos, int write)
 {
-	return iov_at_upto(fd, iov, cnt, pos, write, ~(size_t)0);
+	if (pos < 0) return -EINVAL;
+	FDGET(f, fd);
+	return iov_file(f.file, iov, cnt, pos, write);
 }
 
 static long sys_preadv(int fd, const iovec_t *iov, int cnt, off_t pos)  { return iov_at(fd, iov, cnt, pos, 0); }
@@ -51,8 +61,6 @@ static long sys_pwritev(int fd, const iovec_t *iov, int cnt, off_t pos) { return
  * page that would need the disk; past the end counts as there (the read stops
  * there by itself). A pipe or a socket: no limit. LTP preadv203: a cache-cold
  * read must come back short or EAGAIN, not wait. */
-static vfs_file_t *fd_file(int fd);
-static vfs_file_t *fd_file_get(int fd);
 
 /* A regular file whose filesystem cannot say what is in memory (vfat, tmpfs
  * with its swap, /proc) does not take RWF_NOWAIT: EOPNOTSUPP, as Linux's files
@@ -79,53 +87,41 @@ static size_t nowait_span(vfs_file_t *f, off_t pos, size_t want)
 /* What preadv2 and pwritev2 check before anything moves, in Linux's order: the
  * position, the descriptor, the vector, and the flags last (a call of no bytes
  * is 0 whatever they are). The bytes asked for, or -errno. */
-static long rwf_check(int fd, const iovec_t *iov, int cnt, off_t pos, int flags)
+static long rwf_check(const vfs_file_t *f, const iovec_t *iov, int cnt, off_t pos, int flags)
 {
 	if (pos < -1) return -EINVAL;
-	long want = iov_check(fd, iov, cnt);
+	long want = iov_check(f, iov, cnt);
 	if (want <= 0) return want;
 	if (flags & ~RWF_KNOWN) return -EOPNOTSUPP;
-	if (flags & RWF_NOWAIT) {
-		vfs_file_t *f = fd_file_get(fd);
-		if (!f) return -EBADF;
-		int no = nowait_unknown(f);
-		fput(f);
-		if (no) return -EOPNOTSUPP;
-	}
+	if ((flags & RWF_NOWAIT) && nowait_unknown(f)) return -EOPNOTSUPP;
 	return want;
 }
 
 static long sys_preadv2(int fd, const iovec_t *iov, int cnt, off_t pos, int flags)
 {
-	long ask = rwf_check(fd, iov, cnt, pos, flags);
+	FDGET(ref, fd);
+	vfs_file_t *f = ref.file;
+	long ask = rwf_check(f, iov, cnt, pos, flags);
 	if (ask <= 0) return ask;
-	if (!(flags & RWF_NOWAIT)) return pos == -1 ? sys_readv(fd, iov, cnt) : iov_at(fd, iov, cnt, pos, 0);
-	vfs_file_t *f = fd_file_get(fd);   /* held: the reads below copy to user memory */
-	if (!f) return -EBADF;
+	if (!(flags & RWF_NOWAIT)) return iov_file(f, iov, cnt, pos, 0);
 	off_t at = pos == -1 ? f->pos : pos;
 	size_t want = (size_t)ask;
 	size_t span = nowait_span(f, at, want);
-	long r;
-	if (!span) r = -EAGAIN;
-	else if (span == want) r = pos == -1 ? sys_readv(fd, iov, cnt) : iov_at(fd, iov, cnt, pos, 0);   /* all there, or not a cached file (a pipe) */
-	else if (pos != -1) r = iov_at_upto(fd, iov, cnt, pos, 0, span);
-	else {
-		r = iov_at_upto(fd, iov, cnt, at, 0, span);
-		if (r > 0) f->pos = at + r;
-	}
-	fput(f);
+	if (!span) return -EAGAIN;
+	if (span == want) return iov_file(f, iov, cnt, pos, 0);   /* all there, or not a cached file (a pipe) */
+	long r = iov_at_upto(f, iov, cnt, at, 0, span);
+	if (pos == -1 && r > 0) f->pos = at + r;
 	return r;
 }
+
 static long sys_pwritev2(int fd, const iovec_t *iov, int cnt, off_t pos, int flags)
 {
-	long ask = rwf_check(fd, iov, cnt, pos, flags);
+	FDGET(ref, fd);
+	vfs_file_t *f = ref.file;
+	long ask = rwf_check(f, iov, cnt, pos, flags);
 	if (ask <= 0) return ask;
-	long r = pos == -1 ? sys_writev(fd, iov, cnt) : iov_at(fd, iov, cnt, pos, 1);
-	if (r > 0 && (flags & (RWF_DSYNC | RWF_SYNC))) {
-		vfs_file_t *f = fd_file_get(fd);
-		if (f) { r = vfs_write_synced(f, r, 1); fput(f); }
-	}
-	return r;
+	long r = iov_file(f, iov, cnt, pos, 1);
+	return r > 0 && (flags & (RWF_DSYNC | RWF_SYNC)) ? vfs_write_synced(f, r, 1) : r;
 }
 
 static long utimes_common(int dirfd, const char *path, const ktv_t *utv)
@@ -230,6 +226,15 @@ static long cachestat_count(vfs_file_t *f, uint64_t first, uint64_t last, struct
 	return 0;
 }
 
+/* The file of an fd of ours with an inode behind it, released with fput */
+static vfs_file_t *fd_file_get(int fd)
+{
+	process_t *p = task_current();
+	vfs_file_t *f = (p && p->fds) ? fget(p->fds, fd) : NULL;
+	if (f && !f->inode) { fput(f); f = NULL; }
+	return f;
+}
+
 static int cachestat_allowed(vfs_file_t *f)
 {
 	vfs_inode_t *in = f->inode;
@@ -258,24 +263,6 @@ static long sys_cachestat(int fd, const struct cachestat_range_u *urange,
 	return copy_to_user(ucs, &cs, sizeof cs) != 0 ? -EFAULT : 0;
 }
 
-static vfs_file_t *fd_file(int fd)
-{
-	process_t *p = task_current();
-	vfs_file_t *f = (p && p->fds) ? fd_get(p->fds, fd) : NULL;
-	return (f && f->inode) ? f : NULL;
-}
-
-/* fd_file with a reference, released with fput: a call that copies from or to
- * user memory (which may fault and sleep) keeps its file while a sibling
- * thread closes the fd, as Linux's fdget */
-static vfs_file_t *fd_file_get(int fd)
-{
-	process_t *p = task_current();
-	vfs_file_t *f = (p && p->fds) ? fget(p->fds, fd) : NULL;
-	if (f && !f->inode) { fput(f); f = NULL; }
-	return f;
-}
-
 /* The range is in the file's cache when the call returns, as far as there is
  * room (the call only checked its arguments before, and mincore showed nothing
  * read: LTP readahead02). As Linux's ksys_readahead, EBADF for no file or one
@@ -296,7 +283,8 @@ static long sys_readahead(int fd, off_t off, size_t count)
  * that installs a file (ranix-boot) must learn that it did not reach the disk. */
 static long sys_syncfs(int fd)
 {
-	if (!fd_file(fd)) return -EBADF;
+	FDGET(f, fd);
+	if (!f.file || !f.file->inode) return -EBADF;
 	int r = 0;
 #if IS_ENABLED(CONFIG_FS_EXT2)
 	r = ext2_sync_all();

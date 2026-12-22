@@ -11,10 +11,9 @@ static void unix_reg_remove(socket_t *s); /* forward */
 #define MSG_PEEK_    0x02   /* look at the queue, leave it as it is */
 
 /* A nonblocking fd must not sleep in recv* any more than in read(). */
-static int sock_nonblocking(int fd, int flags)
+static int sock_nonblocking(const vfs_file_t *f, int flags)
 {
-    vfs_file_t *f = fd_get(task_current()->fds, fd);
-    return (flags & MSG_DONTWAIT) || (f && (f->flags & O_NONBLOCK));
+    return (flags & MSG_DONTWAIT) || (f->flags & O_NONBLOCK);
 }
 
 /* ::ffff:a.b.c.d → a.b.c.d (host order) */
@@ -949,10 +948,16 @@ int vfs_file_takes_messages(vfs_file_t *f)
     return s && s->type != SOCK_STREAM;
 }
 
-/* The errno for a fd that fd_to_sock refused */
-static long sock_fd_err(int fd)
+/* The socket of a file a call holds (FDGET); NULL: no file, or not a socket's */
+static socket_t *file_sock(const vfs_file_t *f)
 {
-    return fd_get(task_current()->fds, fd) ? -88 /* ENOTSOCK */ : -9;
+    return f && f->inode && f->inode->fops == &sock_fops ? (socket_t *)f->inode->priv : NULL;
+}
+
+/* The errno for a file that file_sock refused */
+static long sock_fd_err(const vfs_file_t *f)
+{
+    return f ? -ENOTSOCK : -EBADF;
 }
 
 /* Fill a user sockaddr: at most the caller's *klen bytes, and *klen becomes the
@@ -984,14 +989,6 @@ static long sock_name_put_u(void *uaddr, const void *sa, uint32_t sz, uint32_t *
     if ((int)l < 0) return -EINVAL;
     if (sock_name_put(uaddr, sa, sz, &l) != 0) return -EFAULT;
     return copy_to_user(ulen, &l, sizeof(l)) ? -14 : 0;
-}
-
-static socket_t *fd_to_sock(int fd)
-{
-    process_t  *p = task_current();
-    vfs_file_t *f = fd_get(p->fds, fd);
-    if (!f || !f->inode || f->inode->fops != &sock_fops) return NULL;
-    return (socket_t *)f->inode->priv;
 }
 
 static int sock_to_fd(socket_t *s, int sflags)
@@ -1548,8 +1545,9 @@ static uint16_t free_port(socket_t *s, int domain)
 static long sys_bind(int fd, const void *uaddr, uint32_t addrlen)
 {
     (void)addrlen;
-    socket_t *s = fd_to_sock(fd);
-    if (!s) return sock_fd_err(fd);
+    FDGET(f, fd);
+    socket_t *s = file_sock(f.file);
+    if (!s) return sock_fd_err(f.file);
 
     if (s->domain == AF_NETLINK) {
         sockaddr_nl_t a;
@@ -1881,12 +1879,10 @@ static long connect_tcp_answer(socket_t *s, int nonblock, long waiting)
 
 static long sys_connect(int fd, const void *uaddr, uint32_t addrlen)
 {
-    process_t  *cp = task_current();
-    vfs_file_t *cfile = fd_get(cp->fds, fd);
-    if (!cfile) return -EBADF;
-    if (!cfile->inode || cfile->inode->fops != &sock_fops) return -ENOTSOCK;
-    socket_t *s = (socket_t *)cfile->inode->priv;
-    int nonblock = (cfile->flags & O_NONBLOCK) ? 1 : 0;
+    FDGET(f, fd);
+    socket_t *s = file_sock(f.file);
+    if (!s) return sock_fd_err(f.file);
+    int nonblock = sock_nonblocking(f.file, 0);
 
     uint8_t ka[SOCK_ADDR_MAX];
     uint16_t family = 0;
@@ -2391,17 +2387,25 @@ static int udp_cork_send(socket_t *s, int nonblock, const void *buf, size_t len,
     return 1;
 }
 
+static long sendto_file(vfs_file_t *f, const void *buf, size_t len, int flags,
+                        const void *uaddr, uint32_t addrlen)
+{
+    socket_t *s = file_sock(f);
+    if (!s) return sock_fd_err(f);
+    if (sock_oob_refused(s, flags)) return -EOPNOTSUPP;
+    if (!access_ok(buf, len)) return -EFAULT;
+    int nonblock = sock_nonblocking(f, flags);
+    long cr;
+    if (udp_cork_send(s, nonblock, buf, len, flags, uaddr, addrlen, &cr)) return cr;
+    if (tcp_more_hold(s, buf, len, flags, BUF_USER, &cr)) return cr;
+    return sock_epipe(sock_sendto(s, nonblock, buf, len, uaddr, addrlen, BUF_USER), flags);
+}
+
 static long sys_sendto(int fd, const void *buf, size_t len, int flags,
                        const void *uaddr, uint32_t addrlen)
 {
-    socket_t *s = fd_to_sock(fd);
-    if (!s) return sock_fd_err(fd);
-    if (sock_oob_refused(s, flags)) return -EOPNOTSUPP;
-    if (!access_ok(buf, len)) return -EFAULT;
-    long cr;
-    if (udp_cork_send(s, sock_nonblocking(fd, flags), buf, len, flags, uaddr, addrlen, &cr)) return cr;
-    if (tcp_more_hold(s, buf, len, flags, BUF_USER, &cr)) return cr;
-    return sock_epipe(sock_sendto(s, sock_nonblocking(fd, flags), buf, len, uaddr, addrlen, BUF_USER), flags);
+    FDGET(f, fd);
+    return sendto_file(f.file, buf, len, flags, uaddr, addrlen);
 }
 
 /* klen: kernel copy of the caller's name length, NULL when no name is wanted */
@@ -2736,12 +2740,12 @@ static long recv_flags_refused(const socket_t *s, int flags)
     return 0;
 }
 
-static long do_recviov(int fd, const k_iovec *iov, uint64_t niov, int flags, int *mflags,
+static long do_recviov(vfs_file_t *f, const k_iovec *iov, uint64_t niov, int flags, int *mflags,
                        void *uaddr, uint32_t *klen, skb_tstamp_t *ts)
 {
-    int nonblock = sock_nonblocking(fd, flags);
-    socket_t *s = fd_to_sock(fd);
-    if (!s) return sock_fd_err(fd);
+    socket_t *s = file_sock(f);
+    if (!s) return sock_fd_err(f);
+    int nonblock = sock_nonblocking(f, flags);
     long rf = recv_flags_refused(s, flags);
     if (rf) return rf;
     uint64_t rcv_deadline = s->rcv_timeo ? kernel_ticks + s->rcv_timeo : 0;
@@ -2753,27 +2757,28 @@ static long do_recviov(int fd, const k_iovec *iov, uint64_t niov, int flags, int
     return recvfrom_dgram(s, iov, niov, nonblock, flags, mflags, uaddr, klen, rcv_deadline, ts);
 }
 
-static long do_recvfrom(int fd, void *buf, size_t len, int flags, void *uaddr, uint32_t *klen)
+static long recvfrom_file(vfs_file_t *f, void *buf, size_t len, int flags, void *uaddr, uint32_t *klen)
 {
-    socket_t *s = fd_to_sock(fd);
-    if (!s) return sock_fd_err(fd);
+    socket_t *s = file_sock(f);
+    if (!s) return sock_fd_err(f);
     if (!access_ok(buf, len)) return -EFAULT;
 
     if (s->domain == AF_NETLINK) {
-        return recvfrom_netlink(s, buf, len, flags, sock_nonblocking(fd, flags), uaddr, klen);
+        return recvfrom_netlink(s, buf, len, flags, sock_nonblocking(f, flags), uaddr, klen);
     }
     k_iovec v = { buf, len };
-    return do_recviov(fd, &v, 1, flags, NULL, uaddr, klen, NULL);
+    return do_recviov(f, &v, 1, flags, NULL, uaddr, klen, NULL);
 }
 
 static long sys_recvfrom(int fd, void *buf, size_t len, int flags,
                          void *uaddr, uint32_t *addrlen)
 {
-    if (!uaddr || !addrlen) return do_recvfrom(fd, buf, len, flags, NULL, NULL);
+    FDGET(f, fd);
+    if (!uaddr || !addrlen) return recvfrom_file(f.file, buf, len, flags, NULL, NULL);
     uint32_t l;
     if (copy_from_user(&l, addrlen, sizeof(l)) != 0) return -EFAULT;
     if ((int)l < 0) return -EINVAL;
-    long r = do_recvfrom(fd, buf, len, flags, uaddr, &l);
+    long r = recvfrom_file(f.file, buf, len, flags, uaddr, &l);
     if (r >= 0 && copy_to_user(addrlen, &l, sizeof(l)) != 0) return -EFAULT;
     return r;
 }
@@ -2806,9 +2811,9 @@ typedef struct { size_t cmsg_len; int cmsg_level; int cmsg_type; } k_cmsghdr;
  * on UDP arrived as two datagrams (LTP sendmmsg01). AF_UNIX without a name goes
  * through its peer's queue and may wait; the rest (UDP, raw, packet, a named
  * AF_UNIX send) through sock_sendto with kernel data. */
-static long sendmsg_gather(socket_t *ns, int fd, int flags, const k_msghdr *m, const k_iovec *iov)
+static long sendmsg_gather(socket_t *s, int nonblock, int flags, const k_msghdr *m, const k_iovec *iov)
 {
-    int unix_peer = ns->domain == AF_UNIX && !m->msg_name;
+    int unix_peer = s->domain == AF_UNIX && !m->msg_name;
     size_t want = 0;
     for (uint64_t i = 0; i < m->msg_iovlen; i++) want += (size_t)iov[i].len;
     if (want > (unix_peer ? UNIX_DGRAM_MAX : 65535)) return -EMSGSIZE;
@@ -2821,37 +2826,39 @@ static long sendmsg_gather(socket_t *ns, int fd, int flags, const k_msghdr *m, c
     }
     long r;
     if (unix_peer) {
-        vfs_file_t *sf = fd_get(task_current()->fds, fd);
-        int nb = sock_nonblocking(fd, flags) || (sf && (sf->flags & O_NONBLOCK));
         /* A datagram socket connect()ed to a name has no peer object: glibc's
          * syslog and logger send header and text as two pieces to /dev/log,
          * and took ENOTCONN, so every syslog line was lost or (LOG_CONS) went
          * to the console. The gathered message goes by the name, as send() does. */
-        r = unix_by_name(ns) ? unix_dgram_user(ns, kb, dl, nb, BUF_KERNEL, NULL, 0)
-                             : unix_send_wait(ns, kb, dl, nb);
-    } else if (!tcp_more_hold(ns, kb, dl, flags, BUF_KERNEL, &r)) {
-        r = sock_sendto(ns, sock_nonblocking(fd, flags), kb, dl, m->msg_name, m->msg_namelen, BUF_KERNEL);
+        r = unix_by_name(s) ? unix_dgram_user(s, kb, dl, nonblock, BUF_KERNEL, NULL, 0)
+                            : unix_send_wait(s, kb, dl, nonblock);
+    } else if (!tcp_more_hold(s, kb, dl, flags, BUF_KERNEL, &r)) {
+        r = sock_sendto(s, nonblock, kb, dl, m->msg_name, m->msg_namelen, BUF_KERNEL);
     }
     kfree(kb);
     return r;
 }
 
-static long sendmsg_impl(int fd, const void *umsg, int flags);
+static long sendmsg_kmsg(vfs_file_t *f, k_msghdr m, int flags);
+
+/* sendmsg(2) on a file the caller holds: also sendmmsg's each message, and
+ * io_uring's SENDMSG, run in the submitter, so its root, credentials and fd table
+ * apply, as a worker inheriting them does on Linux (CVE-2020-29373: io_uring past
+ * a chroot). net_recvmsg_file the same. */
+long net_sendmsg_file(vfs_file_t *f, const void *umsg, int flags)
+{
+    socket_t *s = file_sock(f);
+    if (!s) return sock_fd_err(f);
+    if (sock_oob_refused(s, flags)) return -EOPNOTSUPP;
+    k_msghdr m;
+    if (copy_from_user(&m, umsg, sizeof(m)) != 0) return -EFAULT;
+    return sock_epipe(sendmsg_kmsg(f, m, flags), flags);
+}
 
 static long sys_sendmsg(int fd, const void *umsg, int flags)
 {
-    socket_t *s = fd_to_sock(fd);
-    if (s && sock_oob_refused(s, flags)) return -EOPNOTSUPP;
-    return sock_epipe(sendmsg_impl(fd, umsg, flags), flags);
-}
-
-static long sendmsg_kmsg(int fd, k_msghdr m, int flags);
-
-static long sendmsg_impl(int fd, const void *umsg, int flags)
-{
-    k_msghdr m;
-    if (copy_from_user(&m, umsg, sizeof(m)) != 0) return -EFAULT;
-    return sendmsg_kmsg(fd, m, flags);
+    FDGET(f, fd);
+    return net_sendmsg_file(f.file, umsg, flags);
 }
 
 /* writev on a socket: one message of all the pieces, as Linux's
@@ -2859,24 +2866,22 @@ static long sendmsg_impl(int fd, const void *umsg, int flags)
  * socket sent one datagram per piece: systemd's executor reports a resolved
  * user as writev(uid, gid, unit) and PID 1 took the 4-byte first datagram for
  * a short message, so every User= service failed with 217/USER. */
-long sock_writev(int fd, const void *uiov, int cnt)
+long sock_writev(vfs_file_t *f, const void *uiov, int cnt)
 {
     k_msghdr m;
     memset(&m, 0, sizeof(m));
     m.msg_iov = (void *)uiov;
     m.msg_iovlen = (uint64_t)cnt;
-    return sock_epipe(sendmsg_kmsg(fd, m, 0), 0);
+    return sock_epipe(sendmsg_kmsg(f, m, 0), 0);
 }
 
-static long sendmsg_kmsg(int fd, k_msghdr m, int flags)
+static long sendmsg_kmsg(vfs_file_t *f, k_msghdr m, int flags)
 {
-    /* the fd first: an empty message to a bad fd is EBADF, not a send of
-     * nothing (LTP sendmmsg02 got 1 for fd -1) */
-    socket_t *s0 = fd_to_sock(fd);
-    if (!s0) return sock_fd_err(fd);
+    socket_t *s = file_sock(f);
+    if (!s) return sock_fd_err(f);
     /* no data: nothing to send on a stream; a unix datagram is still one
      * message, empty, and may carry descriptors (systemd's send_one_fd) */
-    if (m.msg_iovlen == 0 && !(s0->domain == AF_UNIX && s0->type != SOCK_STREAM)) return 0;
+    if (m.msg_iovlen == 0 && !(s->domain == AF_UNIX && s->type != SOCK_STREAM)) return 0;
     /* Linux: a name of length 0 is no name, a longer one is cut to the maximum */
     if (m.msg_namelen == 0) m.msg_name = NULL;
     if (m.msg_iovlen > 1024 || (int)m.msg_namelen < 0) return m.msg_iovlen > 1024 ? -EMSGSIZE : -EINVAL;   /* Linux UIO_MAXIOV; a negative name length */
@@ -2884,8 +2889,7 @@ static long sendmsg_kmsg(int fd, k_msghdr m, int flags)
     if (m.msg_iovlen > 64) {
         /* A stream may take part of it: the caller sends the rest. Firefox's IPC
          * gathers long messages from hundreds of pieces. */
-        socket_t *t = fd_to_sock(fd);
-        if (m.msg_iovlen > 1024 || !t || t->type != SOCK_STREAM) return -EINVAL;
+        if (m.msg_iovlen > 1024 || s->type != SOCK_STREAM) return -EINVAL;
         m.msg_iovlen = 64;
     }
     k_iovec iov[64];
@@ -2895,15 +2899,13 @@ static long sendmsg_kmsg(int fd, k_msghdr m, int flags)
     for (uint64_t i = 0; i < m.msg_iovlen; i++)
         if (!access_ok(iov[i].base, (size_t)iov[i].len)) return -EFAULT;
 
-    socket_t *ns = fd_to_sock(fd);
-    if (ns && ns->domain == AF_NETLINK)
-        return nl_sendv(ns, iov, m.msg_iovlen, m.msg_name, m.msg_namelen, BUF_USER);
+    if (s->domain == AF_NETLINK)
+        return nl_sendv(s, iov, m.msg_iovlen, m.msg_name, m.msg_namelen, BUF_USER);
 
     /* SCM_RIGHTS fd-passing — AF_UNIX only: collect the sender's files, hold an
      * in-flight reference on each, and deliver them with the data in one skb. */
     if (m.msg_control && m.msg_controllen >= sizeof(k_cmsghdr)) {
-        socket_t *s = fd_to_sock(fd);
-        if (s && s->domain == AF_UNIX) {
+        if (s->domain == AF_UNIX) {
             uint8_t cb[sizeof(k_cmsghdr) + SKB_SCM_MAX * sizeof(int)];
             size_t clen = m.msg_controllen < sizeof(cb) ? m.msg_controllen : sizeof(cb);
             if (copy_from_user(cb, m.msg_control, clen) != 0) return -EFAULT;
@@ -2964,14 +2966,13 @@ static long sendmsg_kmsg(int fd, k_msghdr m, int flags)
     }
 
     /* a message socket's pieces are one message (sendmsg_gather) */
-    if (ns && ns->type != SOCK_STREAM && m.msg_iovlen > 1) return sendmsg_gather(ns, fd, flags, &m, iov);
+    if (s->type != SOCK_STREAM && m.msg_iovlen > 1)
+        return sendmsg_gather(s, sock_nonblocking(f, flags), flags, &m, iov);
 
     long total = 0;
     for (uint64_t i = 0; i < m.msg_iovlen; i++) {
         if (iov[i].len == 0) continue;
-        long r = ns
-               ? sys_sendto(fd, iov[i].base, (size_t)iov[i].len, flags, m.msg_name, m.msg_namelen)
-               : vfs_write(fd, iov[i].base, (size_t)iov[i].len);
+        long r = sendto_file(f, iov[i].base, (size_t)iov[i].len, flags, m.msg_name, m.msg_namelen);
         if (r < 0) return total ? total : r;
         total += r;
         if ((uint64_t)r < iov[i].len) break;   /* short write: stop */
@@ -3022,8 +3023,9 @@ static int cmsg_put(cmsg_out_t *o, int type, const void *data, size_t dlen)
 /* Descriptors this receive installed whose numbers never reached the caller
  * (its control buffer could not take them): taken back, as Linux's
  * receive_fd_user installs one only after its number is written. Only the
- * file this receive put there is removed. */
-static void cmsg_fds_undo(fd_table_t *t, const int *fds, const vfs_file_t *const *files, int n)
+ * file this receive put there is removed; the caller holds it, so that no other
+ * file can be at its address. */
+static void cmsg_fds_undo(fd_table_t *t, const int *fds, vfs_file_t *const *files, int n)
 {
     for (int i = 0; i < n; i++) {
         vfs_file_t *f = fd_remove_same(t, fds[i], files[i]);
@@ -3101,29 +3103,26 @@ static void recvmsg_unix_cmsg(socket_t *s, void *umsg, k_msghdr m,
         if (!o.ctl || o.room < sizeof(k_cmsghdr) + sizeof(int)) o.trunc = 1;
         else {
             int pfd = pidfd_open_since((pid_t)cr_pid, cr_tick, 0);
-            vfs_file_t *pf = pfd >= 0 ? fd_get_raw(task_current()->fds, pfd) : NULL;
-            if (cmsg_put(&o, 4 /* SCM_PIDFD */, &pfd, sizeof(pfd)) && pf)
-                cmsg_fds_undo(task_current()->fds, &pfd, (const vfs_file_t *const *)&pf, 1);
+            FDGET(pf, pfd);
+            if (cmsg_put(&o, 4 /* SCM_PIDFD */, &pfd, sizeof(pfd)) && pf.file)
+                cmsg_fds_undo(task_current()->fds, &pfd, &pf.file, 1);
         }
     }
     if (ncf > 0) {                                       /* install fds + build cmsg */
         process_t *p = task_current();
         int maxfds = (o.ctl && o.room >= sizeof(k_cmsghdr))
                    ? (int)((o.room - sizeof(k_cmsghdr)) / sizeof(int)) : 0;
-        int newfds[SKB_SCM_MAX]; const vfs_file_t *newf[SKB_SCM_MAX]; int nf = 0;
+        int newfds[SKB_SCM_MAX]; vfs_file_t *newf[SKB_SCM_MAX]; int nf = 0;
         for (int i = 0; i < ncf; i++) {
             vfs_file_t *vf = (vfs_file_t *)cfiles[i];
-            if (p->asess && !asess_file_allowed(vf)) { vfs_file_put(vf); truncated = 1; }
-            else if (nf < maxfds) {
-                int nfd = fd_alloc(p->fds, vf);
-                if (nfd >= 0) { newfds[nf] = nfd; newf[nf++] = vf; }
-                else truncated = 1;                      /* no room in the table: MSG_CTRUNC, as Linux */
-                vfs_file_put(vf);
-            }
+            /* no room in the buffer or the table: MSG_CTRUNC, as Linux */
+            int nfd = nf < maxfds && !(p->asess && !asess_file_allowed(vf)) ? fd_alloc(p->fds, vf) : -1;
+            if (nfd >= 0) { newfds[nf] = nfd; newf[nf++] = vf; }
             else { vfs_file_put(vf); truncated = 1; }
         }
         if (nf > 0 && cmsg_put(&o, SCM_RIGHTS_, newfds, (size_t)nf * sizeof(int)))
             cmsg_fds_undo(p->fds, newfds, newf, nf);
+        for (int i = 0; i < nf; i++) vfs_file_put(newf[i]);
     }
     if (truncated) o.trunc = 1;
     cmsg_out_done(&o, umsg, msg_trunc ? MSG_TRUNC_ : 0);
@@ -3135,11 +3134,11 @@ static void recvmsg_unix_cmsg(socket_t *s, void *umsg, k_msghdr m,
  * the receiver's user namespace calls them, as Linux's scm_recv: root outside
  * reads as the overflow id in one that does not map it. An empty iovec is how
  * MSG_PEEK|MSG_TRUNC callers size the next datagram. */
-static long recvmsg_netlink(socket_t *s, int fd, int flags, void *umsg, k_msghdr m, k_iovec *iov)
+static long recvmsg_netlink(socket_t *s, int nonblock, int flags, void *umsg, k_msghdr m, k_iovec *iov)
 {
     int mflags = 0;
     nl_from_t from = { 0 };
-    long r = netlink_recv(s, iov, m.msg_iovlen, flags, sock_nonblocking(fd, flags), &mflags, &from, BUF_USER);
+    long r = netlink_recv(s, iov, m.msg_iovlen, flags, nonblock, &mflags, &from, BUF_USER);
     if (r < 0) return r;
     if (m.msg_name) {
         sockaddr_nl_t a = nl_from_name(&from);
@@ -3164,9 +3163,8 @@ static long recvmsg_netlink(socket_t *s, int fd, int flags, void *umsg, k_msghdr
 /* AF_UNIX: dequeue ourselves so we can coalesce stream data AND pick up any
  * passed files (SCM_RIGHTS) the consumed skbs carry. *klen: the room for the
  * sender's name, then the name's length, 0 when it has none. */
-static long recvmsg_unix(socket_t *s, int fd, int flags, void *umsg, k_msghdr m, k_iovec *iov, uint32_t *klen)
+static long recvmsg_unix(socket_t *s, int nonblock, int flags, void *umsg, k_msghdr m, k_iovec *iov, uint32_t *klen)
 {
-    int nonblock = sock_nonblocking(fd, flags);
     if (flags & MSG_PEEK_) {
         /* the bytes (or the first datagram) left queued; passed descriptors and
          * credentials come with the read that takes them */
@@ -3274,8 +3272,10 @@ static long recvmsg_unix(socket_t *s, int fd, int flags, void *umsg, k_msghdr m,
     return (long)((msg_trunc && (flags & MSG_TRUNC_)) ? full : total);
 }
 
-static long sys_recvmsg(int fd, void *umsg, int flags)
+long net_recvmsg_file(vfs_file_t *f, void *umsg, int flags)
 {
+    socket_t *s = file_sock(f);
+    if (!s) return sock_fd_err(f);
     k_msghdr m;
     if (copy_from_user(&m, umsg, sizeof(m)) != 0) return -EFAULT;
     size_t zerolen = 0; int zero32 = 0;
@@ -3283,8 +3283,7 @@ static long sys_recvmsg(int fd, void *umsg, int flags)
     if (copy_to_user((char *)umsg + MSG_FLAGS_OFF, &zero32, sizeof(zero32)) != 0) return -EFAULT; /* msg_flags */
     if (m.msg_iovlen > 1024 || (int)m.msg_namelen < 0) return m.msg_iovlen > 1024 ? -EMSGSIZE : -EINVAL;   /* Linux UIO_MAXIOV; a negative name length */
     if (m.msg_iovlen > 64) {
-        socket_t *t = fd_to_sock(fd);
-        if (m.msg_iovlen > 1024 || !t || t->type != SOCK_STREAM) return -EINVAL;
+        if (m.msg_iovlen > 1024 || s->type != SOCK_STREAM) return -EINVAL;
         m.msg_iovlen = 64;
     }
     k_iovec iov[64];
@@ -3295,35 +3294,39 @@ static long sys_recvmsg(int fd, void *umsg, int flags)
     for (uint64_t i = 0; i < m.msg_iovlen; i++)
         if (!access_ok(iov[i].base, (size_t)iov[i].len)) return -EFAULT;
 
-    socket_t *s = fd_to_sock(fd);
-    if (s) { long rf = recv_flags_refused(s, flags); if (rf) return rf; }
+    { long rf = recv_flags_refused(s, flags); if (rf) return rf; }
 
-    if (s && s->domain == AF_NETLINK) {
-        return recvmsg_netlink(s, fd, flags, umsg, m, iov);
-    }
+    int nonblock = sock_nonblocking(f, flags);
+    if (s->domain == AF_NETLINK) return recvmsg_netlink(s, nonblock, flags, umsg, m, iov);
     uint32_t nl = m.msg_namelen;
-    if (s && s->domain == AF_UNIX) {
+    if (s->domain == AF_UNIX) {
         if (m.msg_iovlen == 0 && s->type == SOCK_STREAM) return 0;
-        long r = recvmsg_unix(s, fd, flags, umsg, m, iov, &nl);
+        long r = recvmsg_unix(s, nonblock, flags, umsg, m, iov, &nl);
         if (r >= 0 && m.msg_name) copy_to_user((char *)umsg + MSG_NAMELEN_OFF, &nl, sizeof(nl));
         return r;
     }
 
     /* TCP and UDP: scattered over all the iovecs, checked above. A datagram
      * socket takes a packet even into no room at all, and says it was cut. */
-    if (iov_total(iov, m.msg_iovlen) == 0 && (!s || s->type == SOCK_STREAM)) return 0;
+    if (iov_total(iov, m.msg_iovlen) == 0 && s->type == SOCK_STREAM) return 0;
     int mflags = 0;
     skb_tstamp_t ts = { 0, 0, 0 };
-    long r = do_recviov(fd, iov, m.msg_iovlen, flags, &mflags, m.msg_name, m.msg_name ? &nl : (uint32_t *)0, &ts);
+    long r = do_recviov(f, iov, m.msg_iovlen, flags, &mflags, m.msg_name, m.msg_name ? &nl : (uint32_t *)0, &ts);
     if (r >= 0 && m.msg_name) copy_to_user((char *)umsg + MSG_NAMELEN_OFF, &nl, sizeof(nl));
     if (r >= 0) {
         cmsg_out_t o;
         cmsg_out_init(&o, &m);
-        if (ts.set && s) cmsg_put_tstamp(&o, s, ts.sec, ts.nsec);   /* UDP, TCP, raw, packet */
-        if (ts.set && s) cmsg_put_ip6(&o, s, &ts);
+        if (ts.set) cmsg_put_tstamp(&o, s, ts.sec, ts.nsec);   /* UDP, TCP, raw, packet */
+        if (ts.set) cmsg_put_ip6(&o, s, &ts);
         cmsg_out_done(&o, umsg, mflags);
     }
     return r;
+}
+
+static long sys_recvmsg(int fd, void *umsg, int flags)
+{
+    FDGET(f, fd);
+    return net_recvmsg_file(f.file, umsg, flags);
 }
 
 static long sock_name6(const in6_addr_t *ip, uint16_t port, void *uaddr, uint32_t *ulen)
@@ -3348,8 +3351,9 @@ static long sock_name_unix(const char *name, uint32_t len, void *uaddr, uint32_t
 
 static long sys_getsockname(int fd, void *uaddr, uint32_t *uaddrlen)
 {
-    socket_t *s = fd_to_sock(fd);
-    if (!s) return sock_fd_err(fd);
+    FDGET(f, fd);
+    socket_t *s = file_sock(f.file);
+    if (!s) return sock_fd_err(f.file);
     if (s->domain == AF_NETLINK) return nl_name_to_user(s, uaddr, uaddrlen, 0);
     if (s->domain == AF_UNIX) return sock_name_unix(s->unix_path, (uint32_t)unix_name_len(s), uaddr, uaddrlen);
     if (s->domain == AF_PACKET) {
@@ -3383,8 +3387,9 @@ static long sys_getsockname(int fd, void *uaddr, uint32_t *uaddrlen)
 
 static long sys_getpeername(int fd, void *uaddr, uint32_t *addrlen)
 {
-    socket_t *s = fd_to_sock(fd);
-    if (!s) return sock_fd_err(fd);
+    FDGET(f, fd);
+    socket_t *s = file_sock(f.file);
+    if (!s) return sock_fd_err(f.file);
     if (s->domain == AF_NETLINK) return nl_name_to_user(s, uaddr, addrlen, 1);
     if (s->domain == AF_UNIX) {
         const char *name;
@@ -3718,8 +3723,9 @@ static void tcp_set_holding(socket_t *s, int opt, int on)
 
 static long sys_setsockopt(int fd, int lv, int opt, const void *val, uint32_t len)
 {
-	socket_t *s = fd_to_sock(fd);
-	if (!s) return sock_fd_err(fd); /* EBADF */
+	FDGET(f, fd);
+	socket_t *s = file_sock(f.file);
+	if (!s) return sock_fd_err(f.file);
 
 	if (lv == SOL_RANIX_FILTER && opt == NF_RULE) {
 		if (!capable_task(task_current(), CAP_NET_ADMIN)) return -EPERM;
@@ -3957,8 +3963,9 @@ static long sock_cookie_get(socket_t *s, void *val, uint32_t *len, uint32_t ulen
 
 static long sys_getsockopt(int fd, int lv, int opt, void *val, uint32_t *len)
 {
-	socket_t *s = fd_to_sock(fd);
-	if (!s) return sock_fd_err(fd);            /* EBADF */
+	FDGET(f, fd);
+	socket_t *s = file_sock(f.file);
+	if (!s) return sock_fd_err(f.file);
 	if (!len) return -EFAULT;
 
 	uint32_t ulen;
@@ -4076,8 +4083,9 @@ static long sys_getsockopt(int fd, int lv, int opt, void *val, uint32_t *len)
 
 static long sys_listen(int fd, int bl)
 {
-    socket_t *s = fd_to_sock(fd);
-    if (!s) return sock_fd_err(fd);
+    FDGET(f, fd);
+    socket_t *s = file_sock(f.file);
+    if (!s) return sock_fd_err(f.file);
     if (s->type != SOCK_STREAM && !s->unix_seqpacket) return -EOPNOTSUPP;
     if (s->domain == AF_UNIX && s->unix_peer) return -EINVAL;   /* a connected socket cannot also accept */
     if (s->domain != AF_UNIX && (s->connect_inprog || (s->tcp_state != TCP_CLOSED && s->tcp_state != TCP_LISTEN)))
@@ -4107,17 +4115,16 @@ static long sys_listen(int fd, int bl)
 
 static long sys_accept4(int fd, void *ua, uint32_t *al, int fl)
 {
-    process_t *lp = task_current();
-    vfs_file_t *lf = fd_get(lp->fds, fd);
+    FDGET(lf, fd);
+    if (!lf.file) return -EBADF;
     if (fl & ~(SOCK_CLOEXEC | SOCK_NONBLOCK)) return -EINVAL;
-    if (!lf) return -EBADF;
-    if (!lf->inode || lf->inode->fops != &sock_fops) return -ENOTSOCK;
-    socket_t *ls = (socket_t *)lf->inode->priv;
+    socket_t *ls = file_sock(lf.file);
+    if (!ls) return -ENOTSOCK;
     /* a datagram socket has no connections to accept: EOPNOTSUPP, as Linux
      * (LTP accept01 got EINVAL); an AF_UNIX seqpacket one does */
     if (ls->type == SOCK_DGRAM && !ls->unix_seqpacket) return -EOPNOTSUPP;
     if (ls->tcp_state != TCP_LISTEN) return -EINVAL;
-    int nonblock = (lf->flags & O_NONBLOCK) ? 1 : 0;
+    int nonblock = sock_nonblocking(lf.file, 0);
 
     /* wait for a completed connection: the enqueue (tcp_input, unix connect)
      * happens under recv_lock and wakes accept_wq after, and sleep_on_locked
@@ -4180,10 +4187,12 @@ typedef struct { k_msghdr hdr; unsigned int len; } k_mmsghdr;
 
 static long sys_sendmmsg(int fd, void *uvec, uint32_t vlen, int flags)
 {
+    FDGET(f, fd);
+    if (!file_sock(f.file)) return sock_fd_err(f.file);
     if (vlen > UIO_MAXIOV) vlen = UIO_MAXIOV;
     for (uint32_t i = 0; i < vlen; i++) {
         char *h = (char *)uvec + (size_t)i * MMSG_SIZE;
-        long r = sys_sendmsg(fd, h, flags);
+        long r = net_sendmsg_file(f.file, h, flags);
         if (r < 0) return i ? (long)i : r;
         uint32_t n = (uint32_t)r;
         if (copy_to_user(h + MMSG_LEN_OFF, &n, sizeof(n)) != 0) return i ? (long)i : -14;
@@ -4209,7 +4218,9 @@ static long sys_recvmmsg(int fd, void *uvec, uint32_t vlen, int flags, linux_tim
         end = (uint64_t)ts.tv_sec >= room / 1000000000ULL ? 0x7fffffffffffffffULL
             : now + (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
     }
-    if (!fd_to_sock(fd)) return sock_fd_err(fd);
+    FDGET(f, fd);
+    socket_t *s = file_sock(f.file);
+    if (!s) return sock_fd_err(f.file);
     if (vlen > UIO_MAXIOV) vlen = UIO_MAXIOV;
     int waitforone = flags & MSG_WAITFORONE_;
     flags &= ~MSG_WAITFORONE_;
@@ -4217,7 +4228,7 @@ static long sys_recvmmsg(int fd, void *uvec, uint32_t vlen, int flags, linux_tim
     long r = 0;
     while (got < vlen) {
         char *h = (char *)uvec + (size_t)got * MMSG_SIZE;
-        if ((r = sys_recvmsg(fd, h, flags)) < 0) break;
+        if ((r = net_recvmsg_file(f.file, h, flags)) < 0) break;
         uint32_t n = (uint32_t)r;
         if (copy_to_user(h + MMSG_LEN_OFF, &n, sizeof(n)) != 0) { r = -EFAULT; break; }
         r = 0;
@@ -4230,18 +4241,16 @@ static long sys_recvmmsg(int fd, void *uvec, uint32_t vlen, int flags, linux_tim
             if (!left) break;
         }
     }
-    if (got && r < 0 && r != -EAGAIN && r != -EINTR) {
-        socket_t *s = fd_to_sock(fd);
-        if (s) s->so_error = (int)-r;
-    }
+    if (got && r < 0 && r != -EAGAIN && r != -EINTR) s->so_error = (int)-r;
     if (uts && copy_to_user(uts, &ts, sizeof(ts)) != 0) return -EFAULT;
     return got ? (long)got : r;
 }
 
 static long sys_shutdown(int fd, int how)
 {
-    socket_t *s = fd_to_sock(fd);
-    if (!s) return sock_fd_err(fd);
+    FDGET(f, fd);
+    socket_t *s = file_sock(f.file);
+    if (!s) return sock_fd_err(f.file);
     if (how < 0 || how > 2) return -EINVAL;
     /* as Linux's inet_shutdown: a socket in TCP_CLOSE (a stream not connected
      * or done, a datagram one never connect()ed) is ENOTCONN (LTP shutdown02;
@@ -4353,13 +4362,3 @@ out:
     kfree(kp); kfree(parent_path); kfree(kbuf);
     return ret;
 }
-
-
-/* sendmsg(2) and recvmsg(2) as io_uring's SENDMSG and RECVMSG run them: in
- * the submitter, so its root, credentials and fd table apply, as a worker
- * inheriting them does on Linux (CVE-2020-29373: io_uring past a chroot) */
-long net_sendmsg_fd(int fd, const void *umsg, int flags) { return sys_sendmsg(fd, umsg, flags); }
-long net_recvmsg_fd(int fd, void *umsg, int flags)       { return sys_recvmsg(fd, umsg, flags); }
-
-/* the fd is a socket: readv/writev take the message path (kernel/sys/syscall_io.c) */
-int fd_is_socket(int fd) { return fd_to_sock(fd) != NULL; }

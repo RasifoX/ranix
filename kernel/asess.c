@@ -266,9 +266,11 @@ int asess_prepare_child(process_t *c, asess_t *s)
 	/* c->fds is private now, so no sibling of the caller can swap a file in
 	 * behind this check */
 	for (uint32_t i = 0; i < s->nkeep; i++) {
-		vfs_file_t *f = fd_get_raw(c->fds, s->keep[i]);
+		vfs_file_t *f = fget_raw(c->fds, s->keep[i]);
 		if (!f) return -EBADF;
-		if (!asess_file_allowed(f)) return -EINVAL;
+		int allowed = asess_file_allowed(f);
+		fput(f);
+		if (!allowed) return -EINVAL;
 	}
 
 	c->uid = c->euid = c->suid = s->uid;

@@ -430,7 +430,7 @@ static inline void sock_notify(socket_t *s)
 }
 
 /* readv/writev on a socket go the message path: one datagram for all pieces */
-int  fd_is_socket(int fd);
-long sock_writev(int fd, const void *uiov, int cnt);
+struct vfs_file;
+long sock_writev(struct vfs_file *f, const void *uiov, int cnt);
 
 #endif

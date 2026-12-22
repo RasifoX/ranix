@@ -49,9 +49,6 @@ long sys_modify_ldt(int func, void *ptr, unsigned long bytecount);   /* arch/x86
 	case SYS_ARCH_TIME_SYSCALL: *ret = sys_time_syscall((long*)a[0]); break; \
 	case SYS_ARCH_GETDENTS:    *ret = sys_getdents((int)a[0], (void*)a[1], (size_t)a[2]); break;
 
-/* legacy calls that take an fd first (syscall_takes_fd) */
-#define ARCH_SYSCALL_LEGACY_FD_CASES   case SYS_ARCH_EPOLL_WAIT: case SYS_ARCH_GETDENTS:
-
 /* legacy calls that exist to wait (slowsys leaves them out) */
 #define ARCH_SYSCALL_LEGACY_WAIT_CASES \
 	case SYS_ARCH_POLL: case SYS_ARCH_SELECT: case SYS_ARCH_PAUSE: case SYS_ARCH_EPOLL_WAIT:

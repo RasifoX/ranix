@@ -1140,8 +1140,8 @@ static void inotify_sb_gone(uint32_t sdev)
 /* the watch ends with an IN_IGNORED, as on Linux */
 static long sys_inotify_rm_watch(int ifd, int wd)
 {
-    process_t  *p = task_current();
-    vfs_file_t *ff = fd_get(p->fds, ifd);
+    FDGET(ref, ifd);
+    vfs_file_t *ff = ref.file;
     if (!ff || !ff->inode || ff->inode->fops != &inotify_fops) return -EBADF;
     inotify_t *inst = (inotify_t *)ff->inode->priv;
     if (!inst) return -EBADF;
@@ -1276,7 +1276,8 @@ static long sys_signalfd4(int fd, const uint64_t *umask, size_t sigsetsize, int 
         /* a new mask for an existing signalfd, as Linux: the flags stay as the
          * fd was made, and the fd itself comes back (LTP signalfd01 got 0);
          * an fd that is not a signalfd is EINVAL, not EBADF (signalfd02) */
-        vfs_file_t *f = fd_get(p->fds, fd);
+        FDGET(ref, fd);
+        vfs_file_t *f = ref.file;
         if (!f) return -EBADF;
         if (!f->inode || f->inode->fops != &signalfd_fops) return -EINVAL;
         ((signalfd_t *)f->inode->priv)->mask = kmask;

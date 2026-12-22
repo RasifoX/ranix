@@ -2174,7 +2174,8 @@ static long sys_mq_notify(int mqdes, const void *usev)
         if (ev.notify == 0 && (ev.sig < 0 || ev.sig > NSIG)) return -EINVAL;
         if (ev.notify == 2) {
             if (copy_from_user(cookie, ev.value.p, NOTIFY_COOKIE_) != 0) return -EFAULT;
-            ns = fd_to_sock(ev.sig);
+            FDGET(nf, ev.sig);
+            ns = file_sock(nf.file);
             if (!ns || ns->domain != AF_NETLINK) return -EBADF;
             sock_hold(ns);
         }

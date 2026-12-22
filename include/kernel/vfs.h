@@ -860,14 +860,22 @@ void       vfs_posix_drop_pid_inode(void *inode, int pid);
 void       vfs_posix_drop_ofd(vfs_file_t *f);
 ssize_t    vfs_read(int fd, void *buf, size_t len);
 ssize_t    vfs_write(int fd, const void *buf, size_t len);
-ssize_t    vfs_file_write(vfs_file_t *f, const void *buf, size_t len, off_t *pos);   /* write(2)'s checks; pos NULL: f->pos */
 off_t      vfs_seek(int fd, off_t off, int whence);
 ssize_t vfs_pread(int fd, void *buf, size_t len, off_t off);          /* the shared position untouched */
 ssize_t vfs_pwrite(int fd, const void *buf, size_t len, off_t off);
+/* the same calls, with all their checks, on a file the caller holds */
+ssize_t    vfs_file_read(vfs_file_t *f, void *buf, size_t len);
+ssize_t    vfs_file_write(vfs_file_t *f, const void *buf, size_t len, off_t *pos);   /* pos NULL: f->pos */
+ssize_t    vfs_file_pread(vfs_file_t *f, void *buf, size_t len, off_t off);
+ssize_t    vfs_file_pwrite(vfs_file_t *f, const void *buf, size_t len, off_t off);
+off_t      vfs_file_seek(vfs_file_t *f, off_t off, int whence);
 /* The same on the kernel's own memory (hal.h, "File operation buffers"): the
- * file operation of an open file, and read/write of a descriptor */
+ * file operation of an open file, read/write of one a call holds, and of a
+ * descriptor */
 ssize_t    vfs_kread(vfs_file_t *f, void *kbuf, size_t len);
 ssize_t    vfs_kwrite(vfs_file_t *f, const void *kbuf, size_t len);
+ssize_t    vfs_file_kread(vfs_file_t *f, void *kbuf, size_t len);
+ssize_t    vfs_file_kwrite(vfs_file_t *f, const void *kbuf, size_t len);
 ssize_t    vfs_kread_fd(int fd, void *kbuf, size_t len);
 ssize_t    vfs_kwrite_fd(int fd, const void *kbuf, size_t len);
 int        vfs_mkdir(const char *path, mode_t mode);
@@ -942,19 +950,34 @@ void        fd_table_put(fd_table_t *t);    /* decrement refcount; destroy when 
 void        fd_table_destroy(fd_table_t *t); /* unconditional destroy (legacy) */
 int         fd_alloc(fd_table_t *t, vfs_file_t *f);
 int         fd_alloc_at(fd_table_t *t, vfs_file_t *f, int fd);
-int         fd_alloc_from(fd_table_t *t, vfs_file_t *f, int start);
+int         fd_alloc_from(fd_table_t *t, vfs_file_t *f, int start, int cloexec);   /* the first free number from start on */
 void        fd_free(fd_table_t *t, int fd);
-/* fd_get and fget refuse an O_PATH descriptor (NULL, so the caller says EBADF),
+/* The file of a descriptor. There is no way to it without a hold: a call may
+ * sleep, and another thread may close the descriptor or give its number to
+ * another file meanwhile.
+ *	FDGET(f, fd);
+ *	if (!f.file) return -EBADF;
+ * holds the file of the caller's own fd while f is in scope, and lets go at every
+ * way out of it. A call looks its descriptor up once and passes the file on. It
+ * counts nothing when no thread shares the table: only the caller could close the
+ * descriptor then (Linux's fdget). A file kept longer, or one of another table,
+ * takes fget, released with fput.
+ * FDGET and fget refuse an O_PATH descriptor (NULL, so the caller says EBADF),
  * as Linux's fdget does: reading, writing, mapping, listing, locking and
  * ioctl go through them. The _raw forms take O_PATH too, for what Linux allows
  * on one: fstat(at)/statx, fstatfs, fchdir, dup, fcntl's descriptor commands,
  * the directory of an *at call, execveat, /proc/<pid>/fd, SCM_RIGHTS, kcmp. */
-vfs_file_t *fd_get(fd_table_t *t, int fd);
-vfs_file_t *fget(fd_table_t *t, int fd);   /* fd_get + take a reference; release with fput */
-vfs_file_t *fd_get_raw(fd_table_t *t, int fd);
+typedef struct { vfs_file_t *file; int counted; } fdref_t;
+fdref_t     fdget(int fd);
+fdref_t     fdget_raw(int fd);
+#define FDGET(name, fd)     fdref_t name __attribute__((cleanup(fdput))) = fdget(fd)
+#define FDGET_RAW(name, fd) fdref_t name __attribute__((cleanup(fdput))) = fdget_raw(fd)
+vfs_file_t *fget(fd_table_t *t, int fd);
 vfs_file_t *fget_raw(fd_table_t *t, int fd);
+int         fd_is_open(fd_table_t *t, int fd);   /* whether fd names a file, an O_PATH one too: now, not a moment later */
 vfs_file_t *vfs_file_reopen(vfs_file_t *of, int flags);   /* a new description of of's file; fput */
 void        fput(vfs_file_t *f);           /* drop a fget reference (frees the file at refcount 0) */
+static inline void fdput(fdref_t *r) { if (r->counted) fput(r->file); }
 vfs_file_t *fd_remove(fd_table_t *t, int fd); /* atomically detach fd; caller fputs the result */
 vfs_file_t *fd_remove_same(fd_table_t *t, int fd, const vfs_file_t *f); /* the same, only while fd still holds f */
 
@@ -979,8 +1002,7 @@ static inline void fd_set_cloexec(fd_table_t *t, int fd, int v)
 }
 
 /* pipe IPC */
-int vfs_pipe(int pipefd[2]);
-int vfs_pipe_set_packet(int fd);   /* pipe2(O_DIRECT): the pipe of fd takes packets */
+int vfs_pipe(int pipefd[2], int flags);   /* pipe2's flags */
 long pipe_fcntl_size(vfs_file_t *file, int set, unsigned long arg);   /* F_GETPIPE_SZ/F_SETPIPE_SZ */
 /* A program's image, read from f as its pages are touched: from here no one may
  * open the file for writing or truncate it (ETXTBSY) until f is let go. 1 when
@@ -1057,8 +1079,8 @@ int  vfs_file_is_socket(vfs_file_t *f);          /* sys/syscall_net.c */
  * at most SPLICE_MSG_MAX bytes, 15 pages, as Linux does. */
 int  vfs_file_takes_messages(vfs_file_t *f);
 #define SPLICE_MSG_MAX 61440
-long net_sendmsg_fd(int fd, const void *umsg, int flags);   /* sendmsg(2), for io_uring; sys/syscall_net.c */
-long net_recvmsg_fd(int fd, void *umsg, int flags);         /* recvmsg(2), for io_uring */
+long net_sendmsg_file(vfs_file_t *f, const void *umsg, int flags);   /* sendmsg(2), for io_uring; sys/syscall_net.c */
+long net_recvmsg_file(vfs_file_t *f, void *umsg, int flags);         /* recvmsg(2), for io_uring */
 
 /* filesystems without a header of their own, registered by vfs_init() */
 void fat_register(void);

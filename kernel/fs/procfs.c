@@ -2857,7 +2857,7 @@ static vfs_inode_t *procfs_fddir_lookup(vfs_inode_t *dir, const char *name)
 	int self = (pid == 0);
 	fd_table_t *fds = self ? task_current()->fds : proc_get_fds((pid_t)pid);
 	if (!fds) return NULL;
-	vfs_inode_t *ret = fd_get_raw(fds, fd_n) ? procfs_fdlink_inode(pid, fd_n) : NULL;
+	vfs_inode_t *ret = fd_is_open(fds, fd_n) ? procfs_fdlink_inode(pid, fd_n) : NULL;
 	if (!self) fd_table_put(fds);
 	return ret;
 }
@@ -2881,7 +2881,7 @@ static void procfs_fds_put(int pid, fd_table_t *fds)
 static int procfs_fd_from(fd_table_t *fds, uint32_t pos)
 {
 	for (int i = (int)pos; i < fds->cap; i++)
-		if (fd_get_raw(fds, i)) return i;
+		if (fd_is_open(fds, i)) return i;
 	return -1;
 }
 
@@ -3065,7 +3065,7 @@ static vfs_inode_t *procfs_fdinfodir_lookup(vfs_inode_t *dir, const char *name)
 	if (fd_n < 0) return NULL;
 	fd_table_t *fds = procfs_fds_get(pid);
 	if (!fds) return NULL;
-	vfs_inode_t *ret = fd_get_raw(fds, fd_n) ? procfs_fdinfo_inode(pid, fd_n) : NULL;
+	vfs_inode_t *ret = fd_is_open(fds, fd_n) ? procfs_fdinfo_inode(pid, fd_n) : NULL;
 	procfs_fds_put(pid, fds);
 	return ret;
 }

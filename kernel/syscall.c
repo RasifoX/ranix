@@ -837,42 +837,6 @@ static int syscall_gate(process_t *sc, uint64_t ip, long n, const long *a, long 
 	return 0;
 }
 
-/* Syscalls whose first argument is a fd. Their handlers look the file up and may
- * sleep with it, while a sibling thread can close the fd: the dispatcher holds a
- * reference for the whole call, so the file outlives every path through them. */
-static int syscall_takes_fd0(long n)
-{
-	switch (n) {
-	case SYS_ARCH_READ: case SYS_ARCH_WRITE: case SYS_ARCH_READV: case SYS_ARCH_WRITEV:
-	case SYS_ARCH_LSEEK: case SYS_ARCH_IOCTL: case SYS_ARCH_FCNTL: case SYS_ARCH_FSTAT:
-	case SYS_ARCH_GETDENTS64: case SYS_ARCH_FTRUNCATE: case SYS_ARCH_FCHMOD:
-	case SYS_ARCH_FCHOWN: case SYS_ARCH_FSYNC: case SYS_ARCH_FDATASYNC:
-	case SYS_ARCH_SYNC_FILE_RANGE: case SYS_ARCH_FCHDIR: case SYS_ARCH_FLOCK:
-	case SYS_ARCH_FSTATFS: case SYS_ARCH_FGETXATTR: case SYS_ARCH_PREAD64:
-#ifdef SYS_ARCH_FSTATFS64
-	case SYS_ARCH_FSTATFS64:
-#endif
-	case SYS_ARCH_PWRITE64: case SYS_ARCH_SENDFILE: case SYS_ARCH_SENDTO:
-	case SYS_ARCH_RECVFROM: case SYS_ARCH_SENDMSG: case SYS_ARCH_RECVMSG:
-	case SYS_ARCH_SENDMMSG: case SYS_ARCH_RECVMMSG: case SYS_ARCH_CONNECT:
-	case SYS_ARCH_BIND: case SYS_ARCH_LISTEN: case SYS_ARCH_ACCEPT: case SYS_ARCH_ACCEPT4:
-	case SYS_ARCH_SHUTDOWN: case SYS_ARCH_GETSOCKNAME: case SYS_ARCH_GETPEERNAME:
-	case SYS_ARCH_SETSOCKOPT: case SYS_ARCH_GETSOCKOPT: case SYS_ARCH_EPOLL_CTL:
-	case SYS_ARCH_EPOLL_PWAIT: case SYS_ARCH_TIMERFD_SETTIME: case SYS_ARCH_TIMERFD_GETTIME:
-	case SYS_ARCH_SIGNALFD4: case SYS_ARCH_INOTIFY_ADD_WATCH: case SYS_ARCH_INOTIFY_RM_WATCH:
-	case SYS_ARCH_MQ_TIMEDSEND: case SYS_ARCH_MQ_TIMEDRECEIVE: case SYS_ARCH_MQ_GETSETATTR:
-	case SYS_ARCH_MQ_NOTIFY:
-	case SYS_ARCH_SPLICE: case SYS_ARCH_COPY_FILE_RANGE: case SYS_ARCH_FALLOCATE:
-	case SYS_ARCH_TEE: case SYS_ARCH_VMSPLICE:
-	case SYS_ARCH_IO_URING_ENTER: case SYS_ARCH_IO_URING_REGISTER:
-	case SYS_ARCH_PIDFD_SEND_SIGNAL: case SYS_ARCH_SETNS:
-	ARCH_SYSCALL_LEGACY_FD_CASES
-		return 1;
-	default:
-		return 0;
-	}
-}
-
 /* ranix.slowsys on the command line: log each syscall that held its caller
  * longer than 150 ms, except the ones that exist to wait. A trace for "where
  * does this program spend its time" without stopping it under ptrace. */
@@ -1625,9 +1589,6 @@ void syscall_handle(arch_context_t *ctx)
 
 	if (sec_skip == GATE_TRACE) sec_skip = syscall_gate_traced(ctx, &n, sargs, &ret);
 
-	vfs_file_t *fd0_pin = (!sec_skip && syscall_takes_fd0(n))
-	                    ? fget_raw(task_current()->fds, (int)sargs[0]) : NULL;
-
 	if (!sec_skip && is_sigreturn(n)) {
 		/* returns directly (no ret value), but must still clear in_syscall. Its
 		 * exit stop is a tracer's like any other call's: strace pairs entry and
@@ -1647,8 +1608,6 @@ void syscall_handle(arch_context_t *ctx)
 		syscall_missing(n);
 		ret = -ENOSYS;
 	}
-
-	if (fd0_pin) fput(fd0_pin);
 
 	/* Every caller reports a failed walk as ENOENT; the walk noted why. A session
 	 * keeps that answer: what it may not search is simply not in its view. */

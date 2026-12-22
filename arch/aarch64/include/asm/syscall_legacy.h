@@ -8,7 +8,6 @@
 /* The generic ABI (aarch64) kept no legacy calls: nothing to add to
  * kernel/syscall.c's dispatch */
 #define ARCH_SYSCALL_LEGACY
-#define ARCH_SYSCALL_LEGACY_FD_CASES
 #define ARCH_SYSCALL_LEGACY_WAIT_CASES
 
 #endif

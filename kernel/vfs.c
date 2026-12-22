@@ -2420,7 +2420,7 @@ static vfs_dentry_t *walk_lookup(walk_t *w, const char *name)
 }
 
 /* What an fd link of procfs names, as a copy of the open file's attributes for
- * stat. Strictly read-only: open (vfs_open_fds_rp) and link (vfs_link) refuse
+ * stat. Strictly read-only: open (open_path) and link (vfs_link) refuse
  * it, and every attribute change through it is EPERM. */
 static int snapshot_setattr(vfs_inode_t *in, const vfs_iattr_t *a)
 {
@@ -3651,9 +3651,10 @@ static int move_mount_to(vfs_dentry_t *root, uint32_t id, const char *target)
  * in the caller's table; if its last holder goes first, the filesystem goes
  * with it, as Linux's dissolve_on_fput. */
 static vfs_mount_t *mount_at_spot(const char *path, mount_spot_t s);
-static int open_install(fd_table_t *fds, vfs_dentry_t *d, vfs_inode_t *inode, int flags,
-                        unsigned long mflags, int opath, int tmpfile, const char *path,
-                        const char *rp, walk_mnts_t *msp);
+static int open_file(vfs_file_t **fp, vfs_dentry_t *d, vfs_inode_t *inode, int flags,
+                     unsigned long mflags, int opath, int tmpfile, const char *path,
+                     const char *rp, walk_mnts_t *msp, int notrunc, vfs_mount_t *on);
+static int fd_install(fd_table_t *t, vfs_file_t *f, int cloexec);
 
 static void detached_link(vfs_mount_t *m)
 {
@@ -3759,20 +3760,9 @@ int vfs_mount_fd(vfs_mount_t *m, int cloexec)
 	walk_mnts_t ms;
 	memset(&ms, 0, sizeof ms);
 	int flags = O_PATH | (S_ISDIR(m->root->inode->mode) ? O_DIRECTORY : 0);
-	int fd = open_install(p->fds, m->root, m->root->inode, flags, m->flags, 1, 0, "/", NULL, &ms);
-	if (fd < 0) return fd;
-	vfs_file_t *f = fd_get_raw(p->fds, fd);   /* O_PATH: fd_get would not give it */
-	if (f) {
-		uint64_t fl = spin_lock_irq(&vfs_lock);
-		vfs_mount_t *old = f->mnt;
-		f->mnt = m;
-		m->files++;
-		f->sdev = m->sdev;
-		spin_unlock_irq(&vfs_lock, fl);
-		if (old) mount_unhold(old);
-	}
-	fd_set_cloexec(p->fds, fd, cloexec ? 1 : 0);
-	return fd;
+	vfs_file_t *f;
+	int r = open_file(&f, m->root, m->root->inode, flags, m->flags, 1, 0, "/", NULL, &ms, 0, m);
+	return r ? r : fd_install(p->fds, f, cloexec);
 }
 
 static int vfs_mount_attach_at(vfs_mount_t *m, vfs_dentry_t *mp, uint32_t ctx, const char *target);
@@ -4879,7 +4869,9 @@ void fd_table_keep_only(fd_table_t *t, const int *keep, int n)
 	}
 }
 
-int fd_alloc_from(fd_table_t *t, vfs_file_t *f, int start)
+/* f at the first free number from start on: the table takes over the caller's hold.
+ * With none free (-EMFILE) or no memory the caller still has it. */
+static int fd_take(fd_table_t *t, vfs_file_t *f, int start, int cloexec)
 {
 	if (start < 0) return -EINVAL;
 	uint64_t fl = spin_lock_irq(&t->lock);
@@ -4889,7 +4881,7 @@ int fd_alloc_from(fd_table_t *t, vfs_file_t *f, int start)
 			if (!BM_TST(t->open_bm, i)) {
 				t->files[i] = f;
 				BM_SET(t->open_bm, i);
-				atomic_fetch_add32((volatile uint32_t *)&f->refcount, 1);
+				if (cloexec) BM_SET(t->cloexec, i); else BM_CLR(t->cloexec, i);
 				spin_unlock_irq(&t->lock, fl);
 				return i;
 			}
@@ -4899,9 +4891,27 @@ int fd_alloc_from(fd_table_t *t, vfs_file_t *f, int start)
 	}
 }
 
+int fd_alloc_from(fd_table_t *t, vfs_file_t *f, int start, int cloexec)
+{
+	atomic_fetch_add32((volatile uint32_t *)&f->refcount, 1);
+	int fd = fd_take(t, f, start, cloexec);
+	if (fd < 0) atomic_sub_fetch32((volatile uint32_t *)&f->refcount, 1);
+	return fd;
+}
+
 int fd_alloc(fd_table_t *t, vfs_file_t *f)
 {
-	return fd_alloc_from(t, f, 0);
+	return fd_alloc_from(t, f, 0, 0);
+}
+
+/* The caller's hold on f becomes a descriptor's. Whatever is still to be done to f
+ * is done before this: from here on any thread may use it, or close it. With no
+ * descriptor to be had f goes. The fd or -errno. */
+static int fd_install(fd_table_t *t, vfs_file_t *f, int cloexec)
+{
+	int fd = fd_take(t, f, 0, cloexec);
+	if (fd < 0) fput(f);
+	return fd;
 }
 
 int fd_alloc_at(fd_table_t *t, vfs_file_t *f, int fd)
@@ -4941,20 +4951,43 @@ static inline int fd_table_own(fd_table_t *t)
 	       task_current() && task_current()->fds == t;
 }
 
-vfs_file_t *fd_get_raw(fd_table_t *t, int fd)
+static inline vfs_file_t *fd_slot(const fd_table_t *t, int fd)
 {
-	if (!t || fd < 0 || fd >= t->cap) return NULL;
-	if (fd_table_own(t)) return BM_TST(t->open_bm, fd) ? t->files[fd] : NULL;
-	uint64_t fl = spin_lock_irq(&t->lock);
-	vfs_file_t *f = BM_TST(t->open_bm, fd) ? t->files[fd] : NULL;
-	spin_unlock_irq(&t->lock, fl);
-	return f;
+	return fd >= 0 && fd < t->cap && BM_TST(t->open_bm, fd) ? t->files[fd] : NULL;
 }
 
-vfs_file_t *fd_get(fd_table_t *t, int fd)
+/* The file of the caller's own fd, held till fdput. A table nobody else holds
+ * needs no count: nothing but the caller takes a descriptor out of it, and the
+ * caller is in this call (fd_table_own). */
+fdref_t fdget_raw(int fd)
 {
-	vfs_file_t *f = fd_get_raw(t, fd);
-	return f && (f->flags & O_PATH) ? NULL : f;
+	fd_table_t *t = task_current()->fds;
+	fdref_t r = { NULL, 0 };
+	if (!t) return r;
+	if (fd_table_own(t)) { r.file = fd_slot(t, fd); return r; }
+	r.file = fget_raw(t, fd);
+	r.counted = r.file != NULL;
+	return r;
+}
+
+fdref_t fdget(int fd)
+{
+	fdref_t r = fdget_raw(fd);
+	if (r.file && (r.file->flags & O_PATH)) {
+		fdput(&r);
+		r = (fdref_t){ NULL, 0 };
+	}
+	return r;
+}
+
+int fd_is_open(fd_table_t *t, int fd)
+{
+	if (!t) return 0;
+	if (fd_table_own(t)) return fd_slot(t, fd) != NULL;
+	uint64_t fl = spin_lock_irq(&t->lock);
+	int open = fd_slot(t, fd) != NULL;
+	spin_unlock_irq(&t->lock, fl);
+	return open;
 }
 
 int vfs_deny_write(vfs_file_t *f)
@@ -5003,14 +5036,6 @@ static void open_count_writer(vfs_inode_t *in, vfs_file_t *f)
 {
 	atomic_fetch_add32((volatile uint32_t *)&in->write_refs, 1);
 	f->write_counted = 1;
-}
-
-/* vfs_open's failure after the inode was held: let go of what it took */
-static void open_fail(vfs_inode_t *in, vfs_file_t *f)
-{
-	if (f->write_counted) atomic_sub_fetch32((volatile uint32_t *)&in->write_refs, 1);
-	vfs_inode_put(in);
-	file_free(f);
 }
 
 /* A put of a file already freed, or of one whose count is already 0: a
@@ -5090,18 +5115,18 @@ vfs_file_t *vfs_file_reopen(vfs_file_t *of, int flags)
 	return f;
 }
 
-/* fd_get + take a reference, atomically under the table lock, so a sibling
- * close() can't free the file while a blocking read/write holds it. */
+/* The file of fd in t with a reference, taken under the table lock, so a sibling's
+ * close() can't free the file between the look and the count. */
 vfs_file_t *fget_raw(fd_table_t *t, int fd)
 {
 	if (!t) return NULL;
 	if (fd_table_own(t)) {   /* the owner, alone: no lock (fd_table_own) */
-		vfs_file_t *f = (fd >= 0 && fd < t->cap && BM_TST(t->open_bm, fd)) ? t->files[fd] : NULL;
+		vfs_file_t *f = fd_slot(t, fd);
 		if (f) atomic_fetch_add32((volatile uint32_t *)&f->refcount, 1);
 		return f;
 	}
 	uint64_t fl = spin_lock_irq(&t->lock);
-	vfs_file_t *f = (fd >= 0 && fd < t->cap && BM_TST(t->open_bm, fd)) ? t->files[fd] : NULL;
+	vfs_file_t *f = fd_slot(t, fd);
 	if (f) atomic_fetch_add32((volatile uint32_t *)&f->refcount, 1);
 	spin_unlock_irq(&t->lock, fl);
 	return f;
@@ -5213,8 +5238,8 @@ static void vfs_canon_path(const char *in, char *out, size_t outsz)
 	*o = '\0';
 }
 
-static int vfs_open_fds_rp(fd_table_t *fds, uid_t uid, gid_t gid, mode_t umask,
-                           const char *path, int flags, mode_t mode, char *rp);
+static int open_path(vfs_file_t **fp, uid_t uid, gid_t gid, mode_t umask,
+                     const char *path, int flags, mode_t mode, char *rp);
 int vfs_open_fds(fd_table_t *fds, uid_t uid, gid_t gid, mode_t umask,
                  const char *path, int flags, mode_t mode)
 {
@@ -5222,9 +5247,10 @@ int vfs_open_fds(fd_table_t *fds, uid_t uid, gid_t gid, mode_t umask,
 
 	/* where the walk really went, for f->path: see resolve_walk_rp */
 	char *rp = path[0] == '/' ? kmalloc_buf(PATH_MAX) : NULL;
-	int ret = vfs_open_fds_rp(fds, uid, gid, umask, path, flags, mode, rp);
-	if (rp) kfree(rp);
-	return ret;
+	vfs_file_t *f;
+	int r = open_path(&f, uid, gid, umask, path, flags, mode, rp);
+	kfree(rp);
+	return r ? r : fd_install(fds, f, flags & O_CLOEXEC);
 }
 
 /* The inode path's last name is, the name itself rather than where a link
@@ -5487,21 +5513,25 @@ static void file_set_tmpfile_path(vfs_file_t *f, const char *dir, uint64_t ino)
 	if (tp) kfree(tp);
 }
 
-/* The open file for inode, put in fds: the last part of every open (a found
- * file, a created one, an O_PATH link, an O_TMPFILE file). */
-static int open_install(fd_table_t *fds, vfs_dentry_t *d, vfs_inode_t *inode, int flags,
-                        unsigned long mflags, int opath, int tmpfile, const char *path,
-                        const char *rp, walk_mnts_t *msp)
+/* The open file for inode, in *fp and held: the last part of every open (a found
+ * file, a created one, an O_PATH link, an O_TMPFILE file). notrunc: ftruncate
+ * through it is refused (Landlock). on: the mount it is on when the walk cannot
+ * tell, a detached one. */
+static int open_file(vfs_file_t **fp, vfs_dentry_t *d, vfs_inode_t *inode, int flags,
+                     unsigned long mflags, int opath, int tmpfile, const char *path,
+                     const char *rp, walk_mnts_t *msp, int notrunc, vfs_mount_t *on)
 {
 	vfs_file_t *f = kmalloc(sizeof(*f));
 	if (!f) return -ENOMEM;
 	memset(f, 0, sizeof(*f));
 	f->inode    = inode;
 	f->flags    = flags & ~O_OPEN_ONLY;   /* fops->open below is given them all */
-	f->refcount = 0; /* incremented by fd_alloc */
+	f->refcount = 1;
+	f->ll_notrunc = notrunc;
 	f->bdev     = d ? dentry_bdev_get(d) : NULL;
-	f->sdev     = d ? dentry_sdev(d) : 0;
-	f->mnt      = d ? dentry_mount_hold(d, msp->at) : NULL;
+	f->sdev     = on ? on->sdev : d ? dentry_sdev(d) : 0;
+	f->mnt      = on ? on : d ? dentry_mount_hold(d, msp->at) : NULL;
+	if (on) vfs_mount_hold(on);
 	f->mnt_flags = mflags | (f->mnt ? f->mnt->flags & MS_RDONLY : 0);
 	mount_writer_take(f);
 	vfs_file_t *jf = jumped_file(d);
@@ -5516,7 +5546,7 @@ static int open_install(fd_table_t *fds, vfs_dentry_t *d, vfs_inode_t *inode, in
 	if (tmpfile) vfs_inode_orphan(inode);   /* nameless: it goes with its last file, a failed open below included */
 	if (open_write_refused(inode, flags, opath)) { vfs_inode_put(inode); file_free(f); return -ETXTBSY; }
 	if (!S_ISREG(inode->mode) && !S_ISDIR(inode->mode)) vfs_walk_done(task_current());
-	{ int lb = open_lease_break(inode, flags, opath); if (lb) { open_fail(inode, f); return lb; } }
+	{ int lb = open_lease_break(inode, flags, opath); if (lb) { vfs_inode_put(inode); file_free(f); return lb; } }
 
 	int orc = (!opath && inode->fops && inode->fops->open) ? inode->fops->open(inode, f, flags) : 0;
 	if (opath && S_ISREG(inode->mode) && inode->fops && inode->fops->path_hold) {
@@ -5529,22 +5559,16 @@ static int open_install(fd_table_t *fds, vfs_dentry_t *d, vfs_inode_t *inode, in
 		return orc;
 	}
 
+	if (flags & O_TRUNC) vfs_remove_privs(inode);   /* the open cut it: a write */
 	if (!opath && (flags & 3)) open_count_writer(inode, f);
-	int fd = fd_alloc(fds, f);
-	if (fd < 0) {
-		/* open ran, so its state (a pty pair, a fifo end) needs close */
-		if (!opath && inode->fops && inode->fops->close) inode->fops->close(f);
-		if (f->path_held && inode->fops->path_release) inode->fops->path_release(f);
-		open_fail(inode, f);
-		return fd;
-	}
-	if (flags & O_CLOEXEC) BM_SET(fds->cloexec, fd);
 	if (!opath) notify_file(f, IN_OPEN);
-	return fd;
+	*fp = f;
+	return 0;
 }
 
-static int vfs_open_fds_rp(fd_table_t *fds, uid_t uid, gid_t gid, mode_t umask,
-                           const char *path, int flags, mode_t mode, char *rp)
+/* path opened: the file in *fp, held, or -errno */
+static int open_path(vfs_file_t **fp, uid_t uid, gid_t gid, mode_t umask,
+                     const char *path, int flags, mode_t mode, char *rp)
 {
 	vfs_inode_t  *inode = NULL;
 	vfs_inode_t  *held = NULL;   /* create_open's hold on a file this call made */
@@ -5639,14 +5663,11 @@ checked:
 
 	{ int rf = open_refused(inode, flags, mflags, opath); if (rf) { create_unhold(held); return rf; } }
 make_file:;
-	int ir = open_install(fds, d, inode, flags, mflags, opath, tmpfile, path, rp, &ms);
-	if (ir >= 0 && existed && (flags & O_TRUNC)) vfs_remove_privs(inode);   /* a write */
-	create_unhold(held);   /* installed, the file holds it now; failed, it goes (orphaned: freed) */
-	if (ir >= 0 && ll_notrunc) {
-		vfs_file_t *nf = fd_get(fds, ir);
-		if (nf) nf->ll_notrunc = 1;
-	}
-	return ir;
+	/* a file this call made has nothing to cut, and keeps the mode it was given */
+	int r = open_file(fp, d, inode, existed ? flags : flags & ~O_TRUNC, mflags, opath, tmpfile,
+	                  path, rp, &ms, ll_notrunc, NULL);
+	create_unhold(held);   /* opened, the file holds it now; failed, it goes (orphaned: freed) */
+	return r;
 }
 
 /* ── File leases: fcntl F_SETLEASE ──
@@ -6071,11 +6092,8 @@ void vfs_file_accessed(vfs_file_t *f)
 	vfs_inode_setattr(in, &a);
 }
 
-ssize_t vfs_read(int fd, void *buf, size_t len)
+ssize_t vfs_file_read(vfs_file_t *f, void *buf, size_t len)
 {
-	process_t  *p = task_current();
-	vfs_file_t *f = fget(p->fds, fd);   /* hold a ref so a sibling close can't free it mid-read */
-	if (!f) return -EBADF;
 	ssize_t r;
 	mode_t m = f->inode->mode;
 	/* Only vfs_open files have these types, so their access mode is real. Without
@@ -6090,8 +6108,13 @@ ssize_t vfs_read(int fd, void *buf, size_t len)
 	if (r > 0) notify_file(f, IN_ACCESS);
 	task_io_moved(r, 0);
 	if (r >= 0 && len) vfs_file_accessed(f);   /* also a read at the end, as filemap_read (LTP mount03) */
-	fput(f);
 	return r;
+}
+
+ssize_t vfs_read(int fd, void *buf, size_t len)
+{
+	FDGET(f, fd);
+	return f.file ? vfs_file_read(f.file, buf, len) : -EBADF;
 }
 
 /* RLIMIT_FSIZE, as Linux: a regular file grows no further than the limit; a
@@ -6177,12 +6200,8 @@ ssize_t vfs_file_write(vfs_file_t *f, const void *buf, size_t len, off_t *pos)
 
 ssize_t vfs_write(int fd, const void *buf, size_t len)
 {
-	process_t  *p = task_current();
-	vfs_file_t *f = fget(p->fds, fd);
-	if (!f) return -EBADF;
-	ssize_t r = vfs_file_write(f, buf, len, NULL);
-	fput(f);
-	return r;
+	FDGET(f, fd);
+	return f.file ? vfs_file_write(f.file, buf, len, NULL) : -EBADF;
 }
 
 /* pread and pwrite: I/O at a given offset that leaves the file's position as
@@ -6195,12 +6214,9 @@ ssize_t vfs_write(int fd, const void *buf, size_t len)
  * The I/O goes through a copy of the open file with a position of its own: the
  * filesystem sees the same inode, flags and private data, and the shared
  * position is never touched. A file with its own seek sets the copy's. */
-static ssize_t vfs_pio(int fd, void *buf, size_t len, off_t off, int write)
+static ssize_t vfs_file_pio(vfs_file_t *f, void *buf, size_t len, off_t off, int write)
 {
 	if (off < 0) return -EINVAL;
-	process_t  *p = task_current();
-	vfs_file_t *f = fget(p->fds, fd);
-	if (!f) return -EBADF;
 	ssize_t r;
 	mode_t m = f->inode->mode;
 	vfs_file_t c;
@@ -6239,8 +6255,17 @@ static ssize_t vfs_pio(int fd, void *buf, size_t len, off_t off, int write)
 	task_io_moved(r, write);
 	if (r >= 0 && len && !write) vfs_file_accessed(f);
 	if (write) r = vfs_write_synced(f, r, 0);
-	fput(f);
 	return r;
+}
+
+ssize_t vfs_file_pread(vfs_file_t *f, void *buf, size_t len, off_t off)        { return vfs_file_pio(f, buf, len, off, 0); }
+ssize_t vfs_file_pwrite(vfs_file_t *f, const void *buf, size_t len, off_t off) { return vfs_file_pio(f, (void *)buf, len, off, 1); }
+
+static ssize_t vfs_pio(int fd, void *buf, size_t len, off_t off, int write)
+{
+	if (off < 0) return -EINVAL;   /* before the descriptor is looked at, as Linux */
+	FDGET(f, fd);
+	return f.file ? vfs_file_pio(f.file, buf, len, off, write) : -EBADF;
 }
 
 ssize_t vfs_pread(int fd, void *buf, size_t len, off_t off)         { return vfs_pio(fd, buf, len, off, 0); }
@@ -6250,15 +6275,13 @@ ssize_t vfs_pwrite(int fd, const void *buf, size_t len, off_t off)  { return vfs
 #define VFS_KBUF(call) ({ int k_ = fop_kbuf_enter(); ssize_t r_ = (call); fop_kbuf_leave(k_); r_; })
 ssize_t vfs_kread(vfs_file_t *f, void *kbuf, size_t len)        { return VFS_KBUF(f->inode->fops->read(f, kbuf, len)); }
 ssize_t vfs_kwrite(vfs_file_t *f, const void *kbuf, size_t len) { return VFS_KBUF(f->inode->fops->write(f, kbuf, len)); }
+ssize_t vfs_file_kread(vfs_file_t *f, void *kbuf, size_t len)        { return VFS_KBUF(vfs_file_read(f, kbuf, len)); }
+ssize_t vfs_file_kwrite(vfs_file_t *f, const void *kbuf, size_t len) { return VFS_KBUF(vfs_file_write(f, kbuf, len, NULL)); }
 ssize_t vfs_kread_fd(int fd, void *kbuf, size_t len)            { return VFS_KBUF(vfs_read(fd, kbuf, len)); }
 ssize_t vfs_kwrite_fd(int fd, const void *kbuf, size_t len)     { return VFS_KBUF(vfs_write(fd, kbuf, len)); }
 
-off_t vfs_seek(int fd, off_t off, int whence)
+off_t vfs_file_seek(vfs_file_t *f, off_t off, int whence)
 {
-	process_t  *p = task_current();
-	vfs_file_t *f = fd_get(p->fds, fd);
-	if (!f) return -EBADF;
-
 	/* pipes are not seekable; a character device only when its driver says how
 	 * (Linux: /dev/null, zero and full answer 0) */
 	if (f->inode && (f->inode->mode & 0170000) == 0010000) return -ESPIPE;   /* S_IFIFO */
@@ -6295,6 +6318,12 @@ off_t vfs_seek(int fd, off_t off, int whence)
 	if (newpos < 0) return -EINVAL;
 	f->pos = newpos;
 	return newpos;
+}
+
+off_t vfs_seek(int fd, off_t off, int whence)
+{
+	FDGET(f, fd);
+	return f.file ? vfs_file_seek(f.file, off, whence) : -EBADF;
 }
 
 int vfs_mkdir(const char *path, mode_t mode)
