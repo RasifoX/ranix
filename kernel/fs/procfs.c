@@ -2245,7 +2245,7 @@ static ssize_t procfs_pid_write(vfs_file_t *f, const void *buf, size_t len)
 	case PROC_F_P_COMM:       return comm_write(pr->pid, buf, len);
 	case PROC_F_P_LOGINUID:   return loginuid_write(f, pr->pid, buf, len);
 	}
-	return -1;
+	return -EINVAL;   /* read only: root may open it to write, there is nothing to write with */
 }
 
 static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)

@@ -440,13 +440,14 @@ static int hugetlbfs_truncate(vfs_inode_t *inode, off_t len)
 	return 0;
 }
 
+/* The pool is every mount's: a mount without a limit of its own counts nothing */
 static int hugetlbfs_statfs(vfs_inode_t *inode, vfs_statfs_t *out)
 {
 	(void)inode;
 	out->bsize   = HUGE_2M_SIZE;
-	out->blocks  = (uint64_t)huge2m_nr_total();
-	out->bfree   = (uint64_t)huge2m_nr_free();
-	out->bavail  = out->bfree;
+	out->blocks  = 0;
+	out->bfree   = 0;
+	out->bavail  = 0;
 	out->files   = 0;
 	out->ffree   = 0;
 	out->namelen = 255;

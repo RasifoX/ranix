@@ -389,7 +389,9 @@ check "c-shebang"     "OK"            "$(timeout 12 /bin/test_shebang 2>/dev/nul
 
 # ── 25. statfs / df ───────────────────────────────────────────
 check "df-has-rows"  "2"    "$(df / 2>/dev/null | wc -l | tr -d ' ')"
-check "df-nonzero"   "1"    "$(df / 2>/dev/null | awk 'NR==2{print ($2>0)?1:0}')"
+mkdir -p /tmp/dfm && mount -t tmpfs -o size=1m t /tmp/dfm   # the root may be a ramfs, which counts no blocks
+check "df-nonzero"   "1"    "$(df /tmp/dfm 2>/dev/null | awk 'NR==2{print ($2>0)?1:0}')"
+umount /tmp/dfm; rmdir /tmp/dfm
 check "c-tmpfs"      "OK"   "$(timeout 10 /bin/test_tmpfs 2>/dev/null)"
 check "c-tmpfsown"   "OK"   "$(timeout 10 /bin/test_tmpfsown 2>&1 | last)"
 check "c-devattr"    "OK"   "$(timeout 10 /bin/test_devattr 2>&1 | last)"
