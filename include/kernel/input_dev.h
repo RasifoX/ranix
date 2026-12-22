@@ -123,6 +123,7 @@ void uinput_init(void);
 /* The device's text as Linux's input core writes it: for sysfs and uevents */
 int input_dev_bitmap_text(char *out, const uint64_t *bits, int nbits);   /* "402000002 3803078f800d001 ..." */
 int input_dev_uevent_text(struct input_dev *d, char *out, int cap);      /* inputK's uevent */
+int input_dev_proc_devices(char *out, int cap);                          /* /proc/bus/input/devices */
 int input_dev_modalias(struct input_dev *d, char *out, int cap);         /* "input:b0011v0001..." */
 
 #endif

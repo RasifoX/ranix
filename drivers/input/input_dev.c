@@ -437,10 +437,30 @@ int input_dev_modalias(input_dev_t *d, char *o, int cap)
 }
 
 /* input_dev_uevent: the keys inputK's uevent file and events carry */
+/* What the device can do, a line per type it has: "EV=120013", each after pre */
+static int put_bitmaps(input_dev_t *d, char *o, int cap, int n, const char *pre)
+{
+	const input_dev_info_t *in = &d->info;
+	const uint64_t prop = in->propbits, rel = in->relbits, msc = in->mscbits, led = in->ledbits, sw = in->swbits;
+	const struct { const char *name; int type; const uint64_t *bits; int max; } maps[] = {
+		{ "PROP=", -1, &prop, 0x1f },              { "EV=", -1, &d->evbits, 0x1f },
+		{ "KEY=", EV_KEY, in->keybits, 0x2ff },    { "REL=", INPUT_EV_REL, &rel, 0x0f },
+		{ "ABS=", EV_ABS, &in->absbits, 0x3f },    { "MSC=", INPUT_EV_MSC, &msc, 0x07 },
+		{ "LED=", INPUT_EV_LED, &led, 0x0f },      { "SW=", INPUT_EV_SW, &sw, 0x10 },
+	};
+	char b[256];
+	for (unsigned i = 0; i < sizeof(maps) / sizeof(maps[0]); i++) {
+		if (maps[i].type >= 0 && !(d->evbits >> maps[i].type & 1)) continue;
+		input_dev_bitmap_text(b, maps[i].bits, maps[i].max);
+		n = put_s(o, cap, n, pre); n = put_s(o, cap, n, maps[i].name);
+		n = put_s(o, cap, n, b);   n = put_s(o, cap, n, "\n");
+	}
+	return n;
+}
+
 int input_dev_uevent_text(input_dev_t *d, char *o, int cap)
 {
 	const input_dev_info_t *in = &d->info;
-	char b[256];
 	int n = put_s(o, cap, 0, "PRODUCT=");
 	n = put_hex(o, cap, n, in->bustype, 0, 1); n = put_s(o, cap, n, "/");
 	n = put_hex(o, cap, n, in->vendor, 0, 1);  n = put_s(o, cap, n, "/");
@@ -449,36 +469,8 @@ int input_dev_uevent_text(input_dev_t *d, char *o, int cap)
 	n = put_s(o, cap, n, "\nNAME=\""); n = put_s(o, cap, n, in->name); n = put_s(o, cap, n, "\"\n");
 	if (in->phys[0]) { n = put_s(o, cap, n, "PHYS=\""); n = put_s(o, cap, n, in->phys); n = put_s(o, cap, n, "\"\n"); }
 	if (in->uniq[0]) { n = put_s(o, cap, n, "UNIQ=\""); n = put_s(o, cap, n, in->uniq); n = put_s(o, cap, n, "\"\n"); }
-	uint64_t v = in->propbits;
-	input_dev_bitmap_text(b, &v, 0x1f);
-	n = put_s(o, cap, n, "PROP="); n = put_s(o, cap, n, b);
-	input_dev_bitmap_text(b, &d->evbits, 0x1f);
-	n = put_s(o, cap, n, "\nEV="); n = put_s(o, cap, n, b);
-	if (d->evbits >> EV_KEY & 1) {
-		input_dev_bitmap_text(b, in->keybits, 0x2ff);
-		n = put_s(o, cap, n, "\nKEY="); n = put_s(o, cap, n, b);
-	}
-	if (d->evbits >> INPUT_EV_REL & 1) {
-		v = in->relbits; input_dev_bitmap_text(b, &v, 0x0f);
-		n = put_s(o, cap, n, "\nREL="); n = put_s(o, cap, n, b);
-	}
-	if (d->evbits >> EV_ABS & 1) {
-		v = in->absbits; input_dev_bitmap_text(b, &v, 0x3f);
-		n = put_s(o, cap, n, "\nABS="); n = put_s(o, cap, n, b);
-	}
-	if (d->evbits >> INPUT_EV_MSC & 1) {
-		v = in->mscbits; input_dev_bitmap_text(b, &v, 0x07);
-		n = put_s(o, cap, n, "\nMSC="); n = put_s(o, cap, n, b);
-	}
-	if (d->evbits >> INPUT_EV_LED & 1) {
-		v = in->ledbits; input_dev_bitmap_text(b, &v, 0x0f);
-		n = put_s(o, cap, n, "\nLED="); n = put_s(o, cap, n, b);
-	}
-	if (d->evbits >> INPUT_EV_SW & 1) {
-		v = in->swbits; input_dev_bitmap_text(b, &v, 0x10);
-		n = put_s(o, cap, n, "\nSW="); n = put_s(o, cap, n, b);
-	}
-	n = put_s(o, cap, n, "\nMODALIAS=");
+	n = put_bitmaps(d, o, cap, n, "");
+	n = put_s(o, cap, n, "MODALIAS=");
 	n += input_dev_modalias(d, o + n, cap - n);
 	n = put_s(o, cap, n, "\n");
 	o[n] = 0;
@@ -498,6 +490,40 @@ int input_dev_node_uevent(input_dev_t *d, int js, char *o, int cap)
 	n = put_s(o, cap, n, "\n");
 	o[n] = 0;
 	return n;
+}
+
+int input_dev_devpath(input_dev_t *d, int node, char *o, int cap);
+
+/* /proc/bus/input/devices: a paragraph per device, the text programs older than
+ * /sys/class/input look an event node up in. cap when it did not all fit. */
+int input_dev_proc_devices(char *o, int cap)
+{
+	int n = 0;
+	for (int s = 0; s < IDEV_MAX; s++) {
+		input_dev_t *d = input_dev_slot(s);
+		if (!d) continue;
+		const input_dev_info_t *in = &d->info;
+		char path[64];
+		int keys = 0;
+		for (int w = 0; w < 4; w++) keys |= in->keybits[w] != 0;   /* below BTN_MISC: a keyboard's */
+		input_dev_devpath(d, 0, path, sizeof path);
+		n = put_s(o, cap, n, "I: Bus=");    n = put_hex(o, cap, n, in->bustype, 0, 4);
+		n = put_s(o, cap, n, " Vendor=");   n = put_hex(o, cap, n, in->vendor, 0, 4);
+		n = put_s(o, cap, n, " Product=");  n = put_hex(o, cap, n, in->product, 0, 4);
+		n = put_s(o, cap, n, " Version=");  n = put_hex(o, cap, n, in->version, 0, 4);
+		n = put_s(o, cap, n, "\nN: Name=\""); n = put_s(o, cap, n, in->name);
+		n = put_s(o, cap, n, "\"\nP: Phys=");  n = put_s(o, cap, n, in->phys);
+		n = put_s(o, cap, n, "\nS: Sysfs=");   n = put_s(o, cap, n, path);
+		n = put_s(o, cap, n, "\nU: Uniq=");    n = put_s(o, cap, n, in->uniq);
+		n = put_s(o, cap, n, "\nH: Handlers=");
+		if (keys) n = put_s(o, cap, n, "kbd ");
+		n = put_s(o, cap, n, d->ev_name + 6); n = put_s(o, cap, n, " ");
+		if (in->joystick) { n = put_s(o, cap, n, d->js_name + 6); n = put_s(o, cap, n, " "); }
+		n = put_s(o, cap, n, "\n");
+		n = put_bitmaps(d, o, cap, n, "B: ");
+		n = put_s(o, cap, n, "\n");
+	}
+	return n >= cap - 1 ? cap : n;
 }
 
 /* The device's place in /sys/devices, as its events name it */

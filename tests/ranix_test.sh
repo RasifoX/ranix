@@ -1768,6 +1768,7 @@ check "c-waitid"       "OK"  "$(echo "$CR" | last)"
 CR=$(timeout 10 /bin/test_kcmp 2>&1); echo "$CR" | grep -v "^OK$" | sed 's/^/  kcmp: /'
 check "c-kcmp"         "OK"  "$(echo "$CR" | last)"
 check "c-devnodes"     "OK"  "$(timeout 5 /bin/test_devnodes 2>/dev/null | last)"
+check "c-procinput"    "OK"  "$(timeout 10 /bin/test_procinput 2>&1 | last | cut -c1-2)"
 
 # ── swap: zram and a swap file, pages out and back ──
 CR=$(timeout 90 /bin/test_swap zram 2>&1); echo "$CR" | grep -v "^OK$" | sed 's/^/  swap-zram: /'

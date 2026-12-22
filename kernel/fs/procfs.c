@@ -47,6 +47,7 @@
 #include <kernel/vdso.h>
 #include <kernel/watchdog.h>
 #include <kernel/sysvipc.h>
+#include <kernel/input_dev.h>
 #include <kernel/tty/serial_core.h>
 #include <kernel/psi.h>
 #include <kernel/rlimit.h>
@@ -1196,6 +1197,8 @@ static int kint_sysctl_set(int i, int v);
 #define PROC_F_SYSVIPC_MSG        60
 #define PROC_F_TTY_DRIVERS        180
 #define PROC_F_TTY_LDISCS         181
+#define PROC_F_INPUT_DEVICES      182
+#define PROC_F_INPUT_HANDLERS     183
 static const char *const ipc_limit_names[] = { "shmmax", "shmmni", "shmall", "msgmax", "msgmnb", "msgmni" };
 
 /* kernel.kptr_restrict: 0 = show kernel pointers, 1 = hide from non-root, 2 =
@@ -1538,6 +1541,13 @@ static int fill_sysctl(char *tmp, size_t sz, int type)
 	case PROC_F_SYS_RANIX_DEADLINE: { pb_t b = {tmp,sz}; pb_u64(&b,(uint64_t)(wdog_deadline_left ? wdog_deadline_left() : 0)); pb_char(&b,'\n'); n=(int)(sz-b.rem); } break;
 	case PROC_F_TTY_DRIVERS: n = serial_drivers(tmp, (int)sz); break;
 	case PROC_F_TTY_LDISCS: { pb_t b = {tmp,sz}; pb_str(&b,"n_tty       0\n"); n=(int)(sz-b.rem); } break;
+	case PROC_F_INPUT_DEVICES: n = input_dev_proc_devices(tmp, (int)sz); break;
+	case PROC_F_INPUT_HANDLERS: {   /* what listens to the devices, and its nodes' first minor */
+		pb_t b = {tmp,sz};
+		pb_str(&b, "N: Number=0 Name=kbd\nN: Number=1 Name=mousedev Minor=32\n"
+		           "N: Number=2 Name=evdev Minor=64\nN: Number=3 Name=joydev Minor=0\n");
+		n = (int)(sz - b.rem);
+	} break;
 	case PROC_F_SYS_IPC_FIRST ... PROC_F_SYSVIPC_MSG:
 		n = fill_sysvipc_file(type, tmp, sz); break;
 	case PROC_F_SYS_SHM_NEXT_ID: case PROC_F_SYS_MSG_NEXT_ID: {
@@ -5452,6 +5462,56 @@ static vfs_inode_t *procfs_ttydir_inode(void)
 	return &d;
 }
 
+/* /proc/bus holds input/, and that the input devices and what listens to them */
+static const char *const procfs_input_names[] = { "devices", "handlers" };
+static vfs_inode_t *procfs_inputdir_lookup(vfs_inode_t *dir, const char *name)
+{
+	(void)dir;
+	for (int i = 0; i < 2; i++)
+		if (strcmp(procfs_input_names[i], name) == 0)
+			return procfs_inode_file(-1, PROC_F_INPUT_DEVICES + i);
+	return NULL;
+}
+static int procfs_inputdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	(void)dir;
+	if (idx >= 2) return -1;
+	out->ino = proc_file_ino(-1, PROC_F_INPUT_DEVICES + (int)idx); out->mode = S_IFREG | 0444; out->next_off = idx + 1;
+	memcpy(out->name, procfs_input_names[idx], strlen(procfs_input_names[idx]) + 1);
+	return 0;
+}
+static vfs_iops_t procfs_inputdir_iops = {
+	.lookup  = procfs_inputdir_lookup,
+	.readdir = procfs_inputdir_readdir,
+	.stat    = procfs_syssubdir_stat,
+};
+static vfs_inode_t procfs_inputdir = {
+	.ino = 0xa810, .mode = S_IFDIR | 0555, .nlink = 2, .refcount = 1, .iops = &procfs_inputdir_iops,
+	.fops = &procfs_dir_fops, .cached = 1, .static_inode = 1,
+};
+static vfs_inode_t *procfs_busdir_lookup(vfs_inode_t *dir, const char *name)
+{
+	(void)dir;
+	return strcmp(name, "input") == 0 ? &procfs_inputdir : NULL;
+}
+static int procfs_busdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	(void)dir;
+	if (idx) return -1;
+	out->ino = procfs_inputdir.ino; out->mode = procfs_inputdir.mode; out->next_off = 1;
+	memcpy(out->name, "input", 6);
+	return 0;
+}
+static vfs_iops_t procfs_busdir_iops = {
+	.lookup  = procfs_busdir_lookup,
+	.readdir = procfs_busdir_readdir,
+	.stat    = procfs_syssubdir_stat,
+};
+static vfs_inode_t procfs_busdir = {
+	.ino = 0xa800, .mode = S_IFDIR | 0555, .nlink = 3, .refcount = 1, .iops = &procfs_busdir_iops,
+	.fops = &procfs_dir_fops, .cached = 1, .static_inode = 1,
+};
+
 /* /proc/pressure: stall information (kernel/psi.c), in PSI_RES_* order */
 static const char *const pressure_names[] = { "cpu", "memory", "io" };
 static vfs_inode_t *procfs_pressuredir_lookup(vfs_inode_t *dir, const char *name)
@@ -5642,6 +5702,8 @@ static vfs_inode_t *procfs_root_lookup(vfs_inode_t *dir, const char *name)
 		return procfs_pressuredir_inode();
 	if (strcmp(name, "tty") == 0)
 		return procfs_ttydir_inode();
+	if (strcmp(name, "bus") == 0)
+		return &procfs_busdir;
 
 	if (strcmp(name, "asess") == 0)
 		return procfs_asessroot_inode();
@@ -5675,6 +5737,7 @@ static const struct { const char *name; uint32_t ino, mode; } root_dirs[] = {
 	{ "sys", 0xa000, S_IFDIR | 0555 },      { "asess", 0xb000, S_IFDIR | 0555 },
 	{ "sysvipc", 0xa500, S_IFDIR | 0555 },  { "pressure", 0xa600, S_IFDIR | 0555 },
 	{ "thread-self", 0x7ffd, S_IFLNK | 0777 }, { "tty", 0xa700, S_IFDIR | 0555 },
+	{ "bus", 0xa800, S_IFDIR | 0555 },
 };
 #define ROOT_DIRS_N (sizeof(root_dirs) / sizeof(root_dirs[0]))
 
