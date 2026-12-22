@@ -4,6 +4,7 @@
  */
 #include <kernel/vfs.h>
 #include <kernel/fb.h>
+#include <kernel/tty/fb_tty.h>
 #include <kernel/lib/string.h>
 #include <kernel/mm/mmu.h>
 #include <kernel/fs/devfs.h>
@@ -119,6 +120,7 @@ static ssize_t fbdev_read(vfs_file_t *file, void *buf, size_t len)
 	uint64_t total = global_fb.fb_size, p = (uint64_t)file->pos;
 	if (!global_fb.fb || p >= total) return 0;
 	if (len > total - p) len = (size_t)(total - p);
+	fb_tty_drain();      /* the console's text as of now */
 	if (fop_copy_to(buf, (uint8_t *)global_fb.fb + p, len)) return -EFAULT;
 	file->pos += (off_t)len;
 	return (ssize_t)len;

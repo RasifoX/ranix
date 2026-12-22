@@ -195,7 +195,10 @@ int vt_ioctl(int vt, uint32_t cmd, uint64_t arg, int *ret)
 		if (arg != KD_TEXT && arg != KD_GRAPHICS) { *ret = -EINVAL; return 1; }
 		kd_mode[v] = (uint8_t)arg;
 		kd_owner[v] = arg == KD_GRAPHICS ? (pid_t)cur->pid : 0;
-		if (v == fb_tty_active()) fb_tty_set_graphics(arg == KD_GRAPHICS);
+		if (v == fb_tty_active()) {
+			fb_tty_set_graphics(arg == KD_GRAPHICS);
+			fb_tty_drain();             /* the text is back when this returns, as on Linux */
+		}
 		*ret = 0;
 		return 1;
 	case KDGETMODE: {

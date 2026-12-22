@@ -620,6 +620,7 @@ static void panic_enter(const char *msg)
     }
     panic_stop_others(me);       /* nothing else may move while the state is shown */
     kprintf_unlocked = 1;
+    fb_tty_sync();               /* every line on the screen before the next step */
     splash_panic();              /* no CPU's tick may paint over the panic screen */
     panic_reset_begin(msg);      /* before anything that can wedge or fault */
     suppress_ts = 1;

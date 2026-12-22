@@ -29,6 +29,7 @@
 #include <kernel/vfs.h>
 #include <kernel/config.h>
 #include <kernel/kprintf.h>
+#include <kernel/tty/fb_tty.h>
 #include <kernel/capabilities.h>
 #include <kernel/kout.h>
 #include <kernel/lib/sha256.h>
@@ -226,6 +227,7 @@ static void rescue_worker(void)
 			ext2_shutdown_all();
 #endif
 			block_flush_all();
+			fb_tty_sync();
 			kprintf(KERN_WARN "rescue: synced in %lu ms, %s\n", (unsigned long)rx_sync_ms,
 			        a == ACT_POWEROFF ? "power off" : "reset");
 			if (a == ACT_POWEROFF) board_poweroff();

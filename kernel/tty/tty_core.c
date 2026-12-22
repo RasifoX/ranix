@@ -726,6 +726,10 @@ static int tty_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
     /* TCXONC knows TCOOFF, TCOON, TCIOFF and TCION (0-3); Linux says EINVAL to
      * anything else (CPython's test_termios.test_tcflow_errors) */
     if (cmd == 0x540A && arg > 3) return -EINVAL;
+    if (cmd == 0x5409 && arg) {              /* TCSBRK, nonzero: tcdrain */
+        if (t->vt == fb_tty_active()) fb_tty_drain();
+        return 0;
+    }
     switch (cmd) {           /* line control with nothing to act on, as the pty */
     case 0x5409: case 0x540A:                /* TCSBRK, TCXONC */
     case 0x540C: case 0x540D:                /* TIOCEXCL, TIOCNXCL */

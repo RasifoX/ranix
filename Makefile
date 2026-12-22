@@ -1506,6 +1506,7 @@ hostpowertest:
 	cc -std=gnu11 -Wall -Wextra -I. tests/host_ec_hotkey.c drivers/input/ec_hotkey.c -o $(BUILD_DIR)/host/ec_hotkey && $(BUILD_DIR)/host/ec_hotkey
 	cc -std=gnu11 -Wall -Wextra -I. -Itests/host_input_dev tests/host_input_dev.c drivers/input/input_dev.c -o $(BUILD_DIR)/host/input_dev && $(BUILD_DIR)/host/input_dev
 	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/casper_ec_host/run.sh
+	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/fbcon_host/run.sh
 
 # Host test of the NVIDIA probe (drivers/gpu/nvidia): PCI/MMIO model of the Casper's
 # GeForce 940MX and of an RTX 4050 Laptop; QEMU has no NVIDIA GPU.

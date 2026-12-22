@@ -10,8 +10,20 @@
 #include <kernel/board.h>
 #include <kernel/sync.h>
 #include <kernel/tick.h>
+#include <kernel/time.h>
+#include <kernel/proc.h>
 #include <kernel/cmdline.h>
 #include <kernel/tty/splash.h>
+
+/* Text is kept as cells, eight bytes each. Who writes changes cells and is
+ * done: one short lock, no pixel. A thread draws, at most FRAME_NS apart: it
+ * compares the cells with what the screen shows and makes the pixels of those
+ * that differ, a row of pixels at a time, the lock given back between two. So
+ * a line of text costs its writer its characters and not the screen, a flood
+ * of lines costs the pictures an eye can see of it, and interrupts are never
+ * held off for longer than one row of pixels takes. The screen's memory is
+ * only written: reading it back is slow (write-combining, over a bus).
+ * Before the thread runs, and in a panic, whoever writes draws, at once. */
 
 /* The glyphs are Spleen 8x16. On a big screen (2560x1440 and up) each glyph
  * pixel is drawn as a 2x2 block, so the text stays as large to the eye as on
@@ -22,13 +34,9 @@ static u32 _scale = 1;
 #define FONT_W  (GLYPH_W * _scale)
 #define FONT_H  (GLYPH_H * _scale)
 
-/* _fb is what the console draws into: the real framebuffer when it has 32-bit
- * pixels, otherwise a 32-bit view (_virt) whose rows are converted to the
- * screen's 24- or 16-bit pixels (_hw) as they are copied out. Old VBE BIOSes
- * (Intel G31 and the like) often offer only 24-bit modes. */
+/* The screen. Its pixels may have 32, 24 or 16 bits: old VBE BIOSes (Intel G31
+ * and the like) often offer only 24-bit modes. */
 static fb_info_t *_fb;
-static fb_info_t *_hw;
-static fb_info_t  _virt;
 static u32  _cols, _rows;
 
 /* ANSI escape state */
@@ -41,17 +49,22 @@ static u32  _cols, _rows;
 #define ESC_HASH  6   /* ESC # : one byte, ignored (DECALN) */
 #define MAX_PARAMS 8
 
-/* One virtual terminal's screen (tty1 to tty6): its text in a shadow of the
- * screen's size, cursor, colours and escape parser. Only the active one is
- * drawn; a write to another updates its shadow, and a switch shows it whole.
- * The shadow's text rows are a ring: a scroll moves top (pixel rows, a
- * multiple of FONT_H) and blanks one row, where it copied the whole shadow up
- * (1.2 MB per line at 640x480, with interrupts off). Pixel rows below the last
- * whole text row are not in the ring. VT 1's shadow is made at boot, the
- * others on first use. */
+/* What a character cell shows: its glyph's number, its ink and its paper (as
+ * 0xRRGGBB). A blank has no ink, so two blanks on the same paper are equal. */
+typedef u64 cell_t;
+#define CELL(g, ink, paper) ((u64)(g) << 48 | (u64)((g) ? (ink) : 0) << 24 | (paper))
+#define CELL_INVERT  0xFFFFFFFFFFFFULL   /* the cursor: both colours turned */
+#define CELL_UNKNOWN (~0ULL)             /* on the screen: anything */
+
+/* One virtual terminal's screen (tty1 to tty6): its cells, cursor, colours and
+ * escape parser. Only the active one is drawn. A text row is found through
+ * map, so a scroll, of the whole screen or of a region, moves numbers and
+ * blanks the new rows; no text is copied. VT 1's cells are made at boot, the
+ * others' on first use. */
 typedef struct {
-    u8  *pix;                 /* the shadow */
-    u32  top, cur_col, cur_row;
+    cell_t *cells;
+    u16 *map;                 /* text row -> row of cells */
+    u32  cur_col, cur_row;
     int  cursor_visible;
     u32  cur_fg, cur_bg;
     int  bold;
@@ -63,15 +76,13 @@ typedef struct {
      * wrap of the last column, reverse video. */
     u32  scr_top, scr_bot;
     u32  sv_col, sv_row, sv_fg, sv_bg;
-    int  sv_bold, sv_rev, sv_gl;
+    int  sv, sv_bold, sv_rev, sv_gl;
     u8   g[2], gl;
     int  wrap_pending, reverse;
 } vc_t;
 static vc_t vcs[FB_TTY_VTS + 1];
 static vc_t *A = &vcs[1];   /* on the screen */
 static vc_t *V = &vcs[1];   /* being written (LOCK HELD); A outside a write */
-#define shadow          (V->pix)
-#define _top            (V->top)
 #define _cur_col        (V->cur_col)
 #define _cur_row        (V->cur_row)
 #define _cursor_visible (V->cursor_visible)
@@ -86,229 +97,338 @@ static vc_t *V = &vcs[1];   /* being written (LOCK HELD); A outside a write */
 #define utf8_state      (V->u8_state)
 #define utf8_cp         (V->u8_cp)
 
-/* LOCK HELD: logical pixel row y of the shadow */
-static inline u8 *srow(u32 y)
-{
-    u32 ring = _rows * FONT_H;
-    if (y < ring) { y += _top; if (y >= ring) y -= ring; }
-    return shadow + (size_t)y * _fb->pitch;
-}
-static u32  _dirty_y0, _dirty_y1;
-
+/* the text: every vc_t, which one is in front, what changed. LOCK HELD, below,
+ * is this one. Taken inside pix_lock, never around it. */
 static spinlock_t fb_tty_lock = SPINLOCK_INIT;
 
-/* cursor state — drawn directly on fb, not in shadow (the active VT's) */
-static u32           _cursor_fb_col   = 0;
-static u32           _cursor_fb_row   = 0;
-static int           _cursor_on_fb    = 0;
-static int           _blink_ticks     = 0;
-static int           _blink_state     = 1;
-static volatile int  _blink_dirty     = 0;
+/* What the drawer has to look at again: a bit for each text row in front. */
+#define DIRTY_WORDS 32                   /* 1024 rows of text */
+static u32          _dirty[DIRTY_WORDS];
+static int          _dirty_all, _repaint;    /* _repaint: nothing on the screen is as we left it */
+static volatile int _due;                    /* something is there to draw, since tick _due_since */
+static uint64_t     _due_since;
+static u32          _filled;                 /* cells blanked since the lock was taken */
 
-/* KD_GRAPHICS: a program owns the pixels. Text still lands in the shadow and
- * reaches the screen when text mode comes back. */
-static int           _graphics        = 0;
-
-/* Covered: the boot screen (splash.c) owns the pixels. Text lands in the
- * shadow as always and shows when the cover is lifted (Esc, an error). */
-static int           _covered         = 0;
+static int  _blink_ticks = 0;
+static int  _blink_state = 1;
 
 /* default colours (each VT has its own current ones) */
-static u32 _def_fg = 0xFFFFFFFF;
-static u32 _def_bg = 0xFF000000;
+#define RGB(r, g, b) ((u32)(u8)(r) << 16 | (u32)(u8)(g) << 8 | (u8)(b))
+static const u32 _def_fg = RGB(0xFF, 0xFF, 0xFF);
+static const u32 _def_bg = RGB(0x00, 0x00, 0x00);
 
-static inline u32 make_px(u8 r, u8 g, u8 b)
+static const u32 _ansi16[16] = {
+    RGB(0x1C,0x1C,0x1C), RGB(0xCC,0x00,0x00), RGB(0x4E,0x9A,0x06), RGB(0xC4,0xA0,0x00),
+    RGB(0x34,0x65,0xA4), RGB(0x75,0x50,0x7B), RGB(0x06,0x98,0x9A), RGB(0xD3,0xD7,0xCF),
+    RGB(0x55,0x57,0x53), RGB(0xEF,0x29,0x29), RGB(0x8A,0xE2,0x34), RGB(0xFC,0xE9,0x4F),
+    RGB(0x72,0x9F,0xCF), RGB(0xAD,0x7F,0xA8), RGB(0x34,0xE2,0xE2), RGB(0xEE,0xEE,0xEC),
+};
+
+static inline cell_t *vrow(const vc_t *v, u32 r) { return v->cells + (size_t)v->map[r] * _cols; }
+
+/* LOCK HELD, all of these */
+static inline void row_dirty(u32 r) { _dirty[r / 32] |= 1u << (r % 32); }
+
+static void cells_fill(cell_t *c, u32 n)
 {
-    return 0xFF000000u
-         | ((u32)r << _fb->red_shift)
-         | ((u32)g << _fb->green_shift)
-         | ((u32)b << _fb->blue_shift);
-}
-#define RGB(r,g,b) make_px((r),(g),(b))
-
-static u32 _ansi16[16]; /* populated in fb_tty_init after _fb is set */
-
-
-
-/* one 32-bit console pixel (0xAARRGGBB in _virt's layout) as the screen wants it */
-static void hw_put(u8 *dst, u32 px)
-{
-    u32 r = (px >> 16) & 0xff, g = (px >> 8) & 0xff, b = px & 0xff;
-    if (_hw->depth == 24) {
-        u32 v = r << _hw->red_shift | g << _hw->green_shift | b << _hw->blue_shift;
-        dst[0] = (u8)v; dst[1] = (u8)(v >> 8); dst[2] = (u8)(v >> 16);
-    } else {   /* 16 (5-6-5) or 15 (5-5-5) bits */
-        u32 gb = _hw->depth == 16 ? 6 : 5;
-        u16 v = (u16)((r >> 3) << _hw->red_shift | (g >> (8 - gb)) << _hw->green_shift |
-                      (b >> 3) << _hw->blue_shift);
-        dst[0] = (u8)v; dst[1] = (u8)(v >> 8);
-    }
+    cell_t blank = CELL(0, 0, _cur_bg);
+    for (u32 i = 0; i < n; i++) c[i] = blank;
+    _filled += n;
 }
 
-/* LOCK HELD: shadow pixels x0..x0+n of row y to the screen */
-static void hw_row(u32 y, u32 x0, u32 n, u32 invert)
+static void put_cell(u32 col, u32 row, u32 cp)
 {
-    u32 bpp = (_hw->depth + 7) / 8;
-    const u32 *src = (const u32 *)srow(y) + x0;
-    u8 *dst = (u8 *)_hw->fb + y * _hw->pitch + x0 * bpp;
-    for (u32 x = 0; x < n; x++, dst += bpp) hw_put(dst, src[x] ^ invert);
+    u32 g = spleen_index(cp);
+    vrow(V, row)[col] = V->reverse ? CELL(g, _cur_bg, _cur_fg) : CELL(g, _cur_fg, _cur_bg);
+    if (V == A) row_dirty(row);
 }
 
-/* LOCK HELD */
-static void flush_region(u32 y_start, u32 y_end)
+/* ── the drawer ────────────────────────────────────────────── */
+
+/* The screen's memory and who it belongs to. All that writes pixels is
+ * draw_step(), under this lock and for one row of pixels: whoever takes the
+ * screen has it alone once it has had the lock. */
+static spinlock_t pix_lock = SPINLOCK_INIT;
+
+/* KD_GRAPHICS: a program owns the pixels. Text still lands in the cells and
+ * reaches the screen when text mode comes back. */
+static volatile int _graphics = 0;
+
+/* Covered: the boot screen (splash.c) owns the pixels. Text lands in the
+ * cells as always and shows when the cover is lifted (Esc, an error). */
+static volatile int _covered = 0;
+
+#define NO_ROW (~0u)
+static struct {
+    cell_t *shown;            /* what the screen has */
+    cell_t *want;             /* the text row being drawn ... */
+    u32     row, y, x0, x1;   /* ... from its pixel row y on (FONT_H: done), the cells x0..x1-1 */
+    u32     edge;             /* the next pixel row whose margin is still to be blanked */
+    u32     cur_row, cur_col; /* where the cursor is drawn, NO_ROW: nowhere */
+    u8     *line;             /* one row of pixels, as the screen wants them */
+} D;
+
+static wait_queue_t draw_wq = WAIT_QUEUE_INIT;
+static volatile int sync_draw = 1;       /* no thread: whoever writes draws */
+
+/* a colour as a pixel of the screen */
+static u32 px(u32 rgb)
 {
-    if (y_end > _fb->height) y_end = _fb->height;
-    if (y_start >= y_end) return;
-    if (_fb != _hw) {
-        for (u32 y = y_start; y < y_end; y++) hw_row(y, 0, _fb->width, 0);
-        return;
-    }
-    /* the ring wraps once at most: two runs */
-    while (y_start < y_end) {
-        u32 ring = _rows * FONT_H, n = y_end - y_start;
-        if (y_start < ring && _top) {
-            u32 phys = y_start + _top >= ring ? y_start + _top - ring : y_start + _top;
-            u32 until_wrap = phys < _top ? ring - y_start : ring - phys;
-            if (n > until_wrap) n = until_wrap;
+    u32 r = rgb >> 16 & 0xFF, g = rgb >> 8 & 0xFF, b = rgb & 0xFF;
+    if (_fb->depth >= 24)
+        return (_fb->depth == 32 ? 0xFF000000u : 0) | r << _fb->red_shift | g << _fb->green_shift | b << _fb->blue_shift;
+    u32 gb = _fb->depth == 16 ? 6 : 5;   /* 5-6-5 or 5-5-5 */
+    return (r >> 3) << _fb->red_shift | (g >> (8 - gb)) << _fb->green_shift | (b >> 3) << _fb->blue_shift;
+}
+
+/* PIX HELD: n bytes of D.line to pixel x of pixel row y */
+static void line_out(u32 x, u32 y, size_t n)
+{
+    memcpy((u8 *)_fb->fb + (size_t)y * _fb->pitch + (size_t)x * ((_fb->depth + 7) / 8), D.line, n);
+}
+
+/* PIX HELD: the next row of pixels of the text row in D.want */
+static void draw_line(void)
+{
+    u32 bpp = (_fb->depth + 7) / 8, gy = D.y / _scale, ink = 0, paper = 0;
+    u64 colours = CELL_UNKNOWN;
+    u8 *o = D.line;
+    for (u32 c = D.x0; c < D.x1; c++) {
+        cell_t w = D.want[c];
+        if (colours != (w & CELL_INVERT)) {
+            colours = w & CELL_INVERT;
+            ink = px((u32)(w >> 24) & 0xFFFFFF);
+            paper = px((u32)w & 0xFFFFFF);
         }
-        memcpy((u8 *)_fb->fb + (size_t)y_start * _fb->pitch, srow(y_start), (size_t)n * _fb->pitch);
-        y_start += n;
+        u32 bits = spleen_glyphs[w >> 48][gy];
+        if (bpp == 4 && _scale == 1) {
+            u32 *p = (u32 *)o, d = ink ^ paper;
+            for (u32 x = 0; x < GLYPH_W; x++) p[x] = paper ^ (d & -(bits >> (7 - x) & 1));
+            o += GLYPH_W * 4;
+            continue;
+        }
+        for (u32 x = 0; x < FONT_W; x++) {
+            u32 v = bits & (0x80 >> (x / _scale)) ? ink : paper;
+            for (u32 k = 0; k < bpp; k++) *o++ = (u8)(v >> (8 * k));
+        }
+    }
+    line_out(D.x0 * FONT_W, D.row * FONT_H + D.y, (size_t)(o - D.line));
+    D.y++;
+}
+
+/* PIX HELD: what the cells leave free at the right and at the bottom, black */
+static void edge_line(void)
+{
+    u32 x = D.edge < _rows * FONT_H ? _cols * FONT_W : 0;
+    size_t n = (size_t)(_fb->width - x) * ((_fb->depth + 7) / 8);
+    memset(D.line, 0, n);
+    line_out(x, D.edge, n);
+    D.edge++;
+}
+
+/* PIX HELD: a text row that changed, looked for from the last one on and round.
+ * 0: there is none. */
+static int next_row(void)
+{
+    uint64_t f = spin_lock_irq(&fb_tty_lock);
+    if (_repaint) {
+        _repaint = 0;
+        _dirty_all = 1;
+        memset(D.shown, 0xFF, (size_t)_rows * _cols * sizeof(cell_t));
+        D.edge = _cols * FONT_W < _fb->width ? 0 : _rows * FONT_H;
+        D.cur_row = NO_ROW;
+    }
+    if (_dirty_all) {
+        _dirty_all = 0;
+        memset(_dirty, 0xFF, sizeof(_dirty));
+    }
+    u32 r = D.row, n = 0;
+    do r = r + 1 < _rows ? r + 1 : 0;
+    while (!(_dirty[r / 32] >> (r % 32) & 1) && ++n < _rows);
+    if (n < _rows) {
+        _dirty[r / 32] &= ~(1u << (r % 32));
+        memcpy(D.want, vrow(A, r), _cols * sizeof(cell_t));
+        if (D.cur_row == r) D.cur_row = NO_ROW;
+        if (A->cur_row == r && A->cursor_visible && _blink_state) {
+            if (D.cur_row != NO_ROW) row_dirty(D.cur_row);   /* it is still drawn there */
+            D.cur_row = r;
+            D.cur_col = A->cur_col;
+            D.want[D.cur_col] ^= CELL_INVERT;
+        }
+    }
+    spin_unlock_irq(&fb_tty_lock, f);
+    if (n >= _rows) return 0;
+    cell_t *s = D.shown + (size_t)r * _cols;
+    u32 a = 0, b = _cols;
+    while (a < b && s[a] == D.want[a]) a++;
+    while (b > a && s[b - 1] == D.want[b - 1]) b--;
+    memcpy(s + a, D.want + a, (b - a) * sizeof(cell_t));
+    D.row = r;
+    D.x0 = a;
+    D.x1 = b;
+    D.y = a < b ? 0 : FONT_H;
+    return 1;
+}
+
+/* One step of the drawing, by whoever calls: a row of pixels out, or a row of
+ * text looked at. 0: the screen shows the text, or is not ours. */
+static int draw_step(void)
+{
+    uint64_t f = spin_lock_irq(&pix_lock);
+    int more = !_graphics && !_covered;
+    if (more) {
+        if (D.y < FONT_H) draw_line();
+        else if (next_row()) ;
+        else if (D.edge < _fb->height) edge_line();
+        else more = 0;
+    }
+    spin_unlock_irq(&pix_lock, f);
+    return more;
+}
+
+/* What has changed until now, to the screen: what is left of the round under way
+ * and one more, the margins included. A program that never stops writing does
+ * not keep us longer; what it wrote meanwhile stays due. */
+static void draw_now(void)
+{
+    _due = 0;
+    u32 n = 4 * (_fb->height + _rows);
+    while (n && draw_step()) n--;
+    if (!n) _due = 1;
+}
+
+/* LOCK HELD: there is something to draw. The cursor may have moved: the row it
+ * is drawn in, the row it is in. */
+static void want_drawn(void)
+{
+    if (_graphics || _covered) return;       /* all of it is drawn when the screen comes back */
+    if (D.cur_row != NO_ROW) row_dirty(D.cur_row);
+    row_dirty(A->cur_row);
+    if (!_due) { _due_since = kernel_ticks; _due = 1; }
+}
+
+#define FRAME_NS    16666667ULL          /* pictures of a flood: no more often than a screen shows them */
+#define REST_MAX_NS 250000000ULL
+
+/* The drawer. After a picture it rests three times as long as it took, so a
+ * screen that is slow to write leaves the CPU to the work whose text it shows. */
+static void draw_thread(void)
+{
+    for (;;) {
+        uint64_t f = spin_lock_irq(&fb_tty_lock);
+        while (!_due) {
+            sleep_on_locked(&draw_wq, &fb_tty_lock, f);
+            f = spin_lock_irq(&fb_tty_lock);
+        }
+        spin_unlock_irq(&fb_tty_lock, f);
+        uint64_t t = mono_ns();
+        draw_now();
+        uint64_t end = mono_ns(), rest = 3 * (end - t);
+        if (rest > REST_MAX_NS) rest = REST_MAX_NS;
+        if (end - t + rest < FRAME_NS) rest = FRAME_NS - (end - t);
+        task_sleep_until_ns(end + rest);
     }
 }
 
-/* LOCK HELD */
-static void flush_all(void)
+/* The boot is over: from here on the thread draws. */
+void fb_tty_start(void)
 {
-    if (_fb != _hw) { flush_region(0, _fb->height); return; }
-    flush_region(0, _fb->height);
+    if (_fb && sync_draw && proc_create("fbcon", draw_thread) > 0) sync_draw = 0;
 }
 
-/* LOCK HELD */
-static void cursor_erase_from_fb(void)
+/* The end (a panic, a machine being switched off): no thread will run again, so
+ * whoever writes draws. */
+void fb_tty_sync(void)
 {
-    if (!_cursor_on_fb || !_fb || _graphics || _covered || V != A) return;
-    u32 px = _cursor_fb_col * FONT_W;
-    u32 py = _cursor_fb_row * FONT_H;
-    for (u32 y = 0; y < FONT_H && py + y < _fb->height; y++) {
-        if (_fb != _hw) { hw_row(py + y, px, FONT_W, 0); continue; }
-        u32 *dst = (u32 *)((u8 *)_fb->fb + (py + y) * _fb->pitch) + px;
-        u32 *src = (u32 *)srow(py + y) + px;
-        for (u32 x = 0; x < FONT_W; x++) dst[x] = src[x];
+    sync_draw = 1;
+}
+
+/* What was written so far is on the screen when this returns, unless a program
+ * or the boot screen has it (tcdrain, a read of /dev/fb0). */
+void fb_tty_drain(void)
+{
+    if (!_fb) return;
+    uint64_t f = spin_lock_irq(&fb_tty_lock);
+    want_drawn();                            /* a cursor that moved, too */
+    spin_unlock_irq(&fb_tty_lock, f);
+    draw_now();
+}
+
+/* The text is complete for now: have it drawn. */
+void fb_tty_flush(void)
+{
+    if (!_fb) return;
+    uint64_t f = spin_lock_irq(&fb_tty_lock);
+    want_drawn();
+    spin_unlock_irq(&fb_tty_lock, f);
+    if (sync_draw) draw_now();
+    else if (_due) wake_up(&draw_wq);
+}
+
+/* PIX HELD, the screen about to be someone else's: our cursor does not stay in
+ * the picture. */
+static void cursor_off(void)
+{
+    if (D.cur_row == NO_ROW || !D.want) return;
+    D.row = D.cur_row;
+    D.x0 = D.cur_col;
+    D.x1 = D.x0 + 1;
+    D.want[D.x0] = D.shown[(size_t)D.row * _cols + D.x0] ^ CELL_INVERT;
+    for (D.y = 0; D.y < FONT_H; ) draw_line();
+    D.cur_row = NO_ROW;
+}
+
+/* who has the pixels: *who is _graphics or _covered. 1: that changed */
+static int screen_give(volatile int *who, int on)
+{
+    uint64_t f = spin_lock_irq(&pix_lock);
+    int was = *who;
+    if (on && !_graphics && !_covered) cursor_off();
+    *who = on;
+    spin_unlock_irq(&pix_lock, f);
+    if (was == on) return 0;
+    if (!on) {
+        f = spin_lock_irq(&fb_tty_lock);
+        _repaint = 1;                        /* it is as they left it */
+        spin_unlock_irq(&fb_tty_lock, f);
+        fb_tty_flush();
     }
-    _cursor_on_fb = 0;
+    return 1;
 }
 
-/* LOCK HELD */
-static void cursor_draw_on_fb(void)
-{
-    if (!_cursor_visible || !_fb || !_blink_state || _graphics || _covered || V != A) return;
-    u32 px = _cur_col * FONT_W;
-    u32 py = _cur_row * FONT_H;
-    for (u32 y = 0; y < FONT_H && py + y < _fb->height; y++) {
-        if (_fb != _hw) { hw_row(py + y, px, FONT_W, 0x00FFFFFF); continue; }
-        u32 *line = (u32 *)((u8 *)_fb->fb + (py + y) * _fb->pitch) + px;
-        for (u32 x = 0; x < FONT_W; x++) line[x] ^= 0x00FFFFFF;
-    }
-    _cursor_fb_col = _cur_col;
-    _cursor_fb_row = _cur_row;
-    _cursor_on_fb  = 1;
-}
-
-/* LOCK HELD */
-static void dirty_flush_locked(void)
-{
-    if (!_fb || _graphics || _covered) return;
-    if (_cursor_visible) {
-        u32 py = _cur_row * FONT_H;
-        if (py < _dirty_y0) _dirty_y0 = py;
-        if (py + FONT_H > _dirty_y1) _dirty_y1 = py + FONT_H;
-    }
-    if (_dirty_y1 > _dirty_y0) {
-        cursor_erase_from_fb();
-        flush_region(_dirty_y0, _dirty_y1);
-        cursor_draw_on_fb();
-    }
-    _dirty_y0 = _fb->height;
-    _dirty_y1 = 0;
-}
-
-/* LOCK HELD */
-static void scroll_up(void)
-{
-    u32 row_bytes = FONT_H * _fb->pitch;
-    _top += FONT_H;
-    if (_top >= _rows * FONT_H) _top = 0;
-    u64 bg = (u64)_cur_bg | ((u64)_cur_bg << 32);
-    u64 *last = (u64 *)srow((_rows - 1) * FONT_H);   /* the old top row, contiguous */
-    u32 count = row_bytes / 8;
-    for (u32 i = 0; i < count; i++) last[i] = bg;
-    /* dirty region covers entire screen after a scroll */
-    if (V == A) { _dirty_y0 = 0; _dirty_y1 = _fb->height; }
-}
-
-/* LOCK HELD */
-static void draw_glyph(u32 col, u32 row, u32 cp)
-{
-    const u8 *glyph = spleen_lookup(cp);
-    u32 fg = V->reverse ? _cur_bg : _cur_fg, bg = V->reverse ? _cur_fg : _cur_bg;
-    u32 px = col * FONT_W;
-    u32 py = row * FONT_H;
-    for (u32 y = 0; y < FONT_H; y++) {
-        u32 *line = (u32 *)srow(py + y);
-        u8 bits = glyph[y / _scale];
-        for (u32 x = 0; x < FONT_W; x++)
-            line[px + x] = (bits & (0x80 >> (x / _scale))) ? fg : bg;
-    }
-    if (V != A) return;   /* a background VT: only its shadow */
-    if (py < _dirty_y0) _dirty_y0 = py;
-    if (py + FONT_H > _dirty_y1) _dirty_y1 = py + FONT_H;
-}
-
-/* ── rows and cells, moved in the shadow ── LOCK HELD */
+/* ── rows and cells ── LOCK HELD */
 static u32 reg_bot(void) { return V->scr_bot && V->scr_bot < _rows ? V->scr_bot : _rows - 1; }
 static u32 reg_top(void) { return V->scr_top < reg_bot() ? V->scr_top : 0; }
 
-static void rows_dirty(u32 r0, u32 r1)   /* text rows r0..r1 */
-{
-    if (V != A) return;
-    if (r0 * FONT_H < _dirty_y0) _dirty_y0 = r0 * FONT_H;
-    if ((r1 + 1) * FONT_H > _dirty_y1) _dirty_y1 = (r1 + 1) * FONT_H;
-}
-
-static void row_copy(u32 dst, u32 src)
-{
-    for (u32 y = 0; y < FONT_H; y++)
-        memcpy(srow(dst * FONT_H + y), srow(src * FONT_H + y), (size_t)_cols * FONT_W * 4);
-}
-
-/* cells c0..c1-1 of row r to the background, as an erase leaves them */
+/* cells c0..c1-1 of row r to the background, as an erase leaves them (reverse
+ * video has no part in it, as in Linux) */
 static void cells_blank(u32 r, u32 c0, u32 c1)
 {
     if (c1 > _cols) c1 = _cols;
-    for (u32 y = 0; y < FONT_H; y++) {
-        u32 *line = (u32 *)srow(r * FONT_H + y);
-        for (u32 x = c0 * FONT_W; x < c1 * FONT_W; x++) line[x] = _cur_bg;
+    if (c0 < c1) cells_fill(vrow(V, r) + c0, c1 - c0);
+    if (V == A) row_dirty(r);
+}
+
+/* the region's rows top..bot up (down) by n, n blank rows at its bottom (top) */
+static void region_move(u32 top, u32 bot, u32 n, int up)
+{
+    u32 rows = bot - top + 1;
+    if (n > rows) n = rows;
+    u16 *m = V->map + top;
+    while (n--) {
+        u16 freed = up ? m[0] : m[rows - 1];
+        if (up) memmove(m, m + 1, (rows - 1) * sizeof(*m));
+        else    memmove(m + 1, m, (rows - 1) * sizeof(*m));
+        m[up ? rows - 1 : 0] = freed;
+        cells_blank(up ? bot : top, 0, _cols);
     }
-    rows_dirty(r, r);
+    if (V != A) return;
+    if (rows == _rows) _dirty_all = 1;
+    else for (u32 r = top; r <= bot; r++) row_dirty(r);
 }
 
-/* the region's rows top..bot up by n, n blank rows at its bottom */
-static void region_up(u32 top, u32 bot, u32 n)
-{
-    if (n > bot - top + 1) n = bot - top + 1;
-    if (top == 0 && bot == _rows - 1) { while (n--) scroll_up(); return; }   /* the ring */
-    for (u32 r = top; r + n <= bot; r++) row_copy(r, r + n);
-    for (u32 r = bot + 1 - n; r <= bot; r++) cells_blank(r, 0, _cols);
-    rows_dirty(top, bot);
-}
-
-static void region_down(u32 top, u32 bot, u32 n)
-{
-    if (n > bot - top + 1) n = bot - top + 1;
-    for (u32 r = bot; r >= top + n; r--) row_copy(r, r - n);
-    for (u32 r = top; r < top + n; r++) cells_blank(r, 0, _cols);
-    rows_dirty(top, bot);
-}
+static void region_up(u32 top, u32 bot, u32 n)   { region_move(top, bot, n, 1); }
+static void region_down(u32 top, u32 bot, u32 n) { region_move(top, bot, n, 0); }
 
 /* line feed: down a row, at the region's bottom the region scrolls */
 static void do_index(void)
@@ -328,11 +448,9 @@ static void cells_shift(int right, u32 n)
 {
     u32 c = _cur_col;
     if (n > _cols - c) n = _cols - c;
-    for (u32 y = 0; y < FONT_H; y++) {
-        u32 *line = (u32 *)srow(_cur_row * FONT_H + y);
-        if (right) memmove(line + (c + n) * FONT_W, line + c * FONT_W, (size_t)(_cols - c - n) * FONT_W * 4);
-        else       memmove(line + c * FONT_W, line + (c + n) * FONT_W, (size_t)(_cols - c - n) * FONT_W * 4);
-    }
+    cell_t *l = vrow(V, _cur_row);
+    if (right) memmove(l + c + n, l + c, (size_t)(_cols - c - n) * sizeof(*l));
+    else       memmove(l + c, l + c + n, (size_t)(_cols - c - n) * sizeof(*l));
     if (right) cells_blank(_cur_row, c, c + n);
     else       cells_blank(_cur_row, _cols - n, _cols);
 }
@@ -350,13 +468,14 @@ static void save_cursor(void)
 {
     V->sv_col = _cur_col; V->sv_row = _cur_row; V->sv_fg = _cur_fg; V->sv_bg = _cur_bg;
     V->sv_bold = _bold; V->sv_rev = V->reverse; V->sv_gl = V->gl;
+    V->sv = 1;
 }
 
 static void restore_cursor(void)
 {
     _cur_col = V->sv_col < _cols ? V->sv_col : _cols - 1;
     _cur_row = V->sv_row < _rows ? V->sv_row : _rows - 1;
-    if (V->sv_fg || V->sv_bg) { _cur_fg = V->sv_fg; _cur_bg = V->sv_bg; }
+    if (V->sv) { _cur_fg = V->sv_fg; _cur_bg = V->sv_bg; }
     _bold = V->sv_bold; V->reverse = V->sv_rev; V->gl = (u8)V->sv_gl;
     V->wrap_pending = 0;
 }
@@ -392,7 +511,7 @@ static void put_codepoint(u32 cp)
          * that writes the bottom right cell (every whiptail and dialog box) must
          * not scroll the screen up a line under it. */
         if (V->wrap_pending) { V->wrap_pending = 0; _cur_col = 0; do_index(); }
-        draw_glyph(_cur_col, _cur_row, cp);
+        put_cell(_cur_col, _cur_row, cp);
         if (_cur_col + 1 >= _cols) V->wrap_pending = 1;
         else _cur_col++;
     }
@@ -473,8 +592,7 @@ static void execute_csi(char cmd)
     int p1 = (_csi_n > 1) ? _csi_params[1] : 0;
 
     if (_csi_private) {
-        if (cmd == 'h' && p0 == 25) { _cursor_visible = 1; cursor_draw_on_fb(); }
-        if (cmd == 'l' && p0 == 25) { cursor_erase_from_fb(); _cursor_visible = 0; }
+        if (p0 == 25 && (cmd == 'h' || cmd == 'l')) _cursor_visible = cmd == 'h';
         return;
     }
 
@@ -509,32 +627,20 @@ static void execute_csi(char cmd)
     }
     case 'J': {
         if (p0 == 2 || p0 == 3) {
-            u32 shadow_size = _fb->pitch * _fb->height;
-            u64 bg = (u64)_cur_bg | ((u64)_cur_bg << 32);
-            u64 *ptr = (u64 *)shadow;
-            for (u32 i = 0; i < shadow_size / 8; i++) ptr[i] = bg;
-            _top = 0;
-            if (V == A) { _dirty_y0 = 0; _dirty_y1 = _fb->height; }
+            /* and what else is on the screen goes: a picture written to /dev/fb0 */
+            cells_fill(V->cells, _rows * _cols);
+            if (V == A) _repaint = 1;
             _cur_col = 0; _cur_row = 0;
         } else if (p0 == 0) {
-            for (u32 c = _cur_col; c < _cols; c++) draw_glyph(c, _cur_row, ' ');
-            for (u32 r = _cur_row + 1; r < _rows; r++)
-                for (u32 c = 0; c < _cols; c++) draw_glyph(c, r, ' ');
+            cells_blank(_cur_row, _cur_col, _cols);
+            for (u32 r = _cur_row + 1; r < _rows; r++) cells_blank(r, 0, _cols);
         } else if (p0 == 1) {
-            for (u32 r = 0; r < _cur_row; r++)
-                for (u32 c = 0; c < _cols; c++) draw_glyph(c, r, ' ');
-            for (u32 c = 0; c <= _cur_col; c++) draw_glyph(c, _cur_row, ' ');
+            for (u32 r = 0; r < _cur_row; r++) cells_blank(r, 0, _cols);
+            cells_blank(_cur_row, 0, _cur_col + 1);
         }
         break;
     }
-    case 'K': {
-        u32 from, to;
-        if (p0 == 0)      { from = _cur_col; to = _cols; }
-        else if (p0 == 1) { from = 0; to = _cur_col + 1; }
-        else              { from = 0; to = _cols; }
-        for (u32 c = from; c < to; c++) draw_glyph(c, _cur_row, ' ');
-        break;
-    }
+    case 'K': cells_blank(_cur_row, p0 ? 0 : _cur_col, p0 == 1 ? _cur_col + 1 : _cols); break;
     case 'm': handle_sgr(); return;   /* keeps a pending wrap */
     case 'n': break;  /* DSR ignored — busybox uses TIOCGWINSZ */
     case 'G': case '`': {   /* column, absolute */
@@ -581,7 +687,7 @@ static void execute_csi(char cmd)
     }
 }
 
-void fb_tty_tick(void);
+static void fb_tty_tick(void);
 
 /* 1 below 2560x1440, 2 from there; ranix.fontscale=N (1-3) overrides. */
 static u32 pick_scale(const fb_info_t *fb)
@@ -592,50 +698,48 @@ static u32 pick_scale(const fb_info_t *fb)
     return (fb->width >= 2560 && fb->height >= 1440) ? 2 : 1;
 }
 
+/* LOCK HELD: a fresh VT's state around the memory of its cells and map */
+static void vc_setup(vc_t *v, void *mem)
+{
+    v->cells = mem;
+    v->map = (u16 *)(v->cells + (size_t)_rows * _cols);
+    v->cur_col = 0; v->cur_row = 0;
+    v->cursor_visible = 1;
+    v->cur_fg = _def_fg; v->cur_bg = _def_bg; v->bold = 0;
+    v->esc_state = ESC_NONE; v->csi_n = 0; v->csi_private = 0;
+    v->u8_state = 0; v->u8_cp = 0;
+    for (u32 r = 0; r < _rows; r++) v->map[r] = (u16)r;
+    for (u32 i = 0; i < _rows * _cols; i++) v->cells[i] = CELL(0, 0, _def_bg);
+}
+
+static void *vc_mem(void) { return kmalloc(((size_t)_cols * sizeof(cell_t) + sizeof(u16)) * _rows); }
+
 void fb_tty_init(fb_info_t *fb)
 {
-    _hw = fb;
-    if (fb->depth != 32) {
-        _virt = *fb;
-        _virt.depth = 32;
-        _virt.pitch = fb->width * 4;
-        _virt.red_shift = 16; _virt.green_shift = 8; _virt.blue_shift = 0;
-        _virt.set_virt_offset = 0;   /* panning moves the screen's own rows */
-        fb = &_virt;
+    _scale = pick_scale(fb);
+    _fb    = fb;
+    _cols  = fb->width  / FONT_W;
+    _rows  = fb->height / FONT_H;
+    if (_rows > DIRTY_WORDS * 32) _rows = DIRTY_WORDS * 32;
+
+    void *mem = vc_mem();
+    D.shown = kmalloc((size_t)_rows * _cols * sizeof(cell_t));
+    D.want  = kmalloc((size_t)_cols * sizeof(cell_t));
+    D.line  = kmalloc((size_t)fb->width * 4);
+    if (!_cols || !_rows || !mem || !D.shown || !D.want || !D.line) {
+        kfree(mem); kfree(D.shown); kfree(D.want); kfree(D.line);
+        D.shown = D.want = NULL;
+        _fb = NULL;                          /* no room: no text console */
+        return;
     }
-    _fb       = fb;
-    _scale    = pick_scale(fb);
-    _cols     = fb->width  / FONT_W;
-    _rows     = fb->height / FONT_H;
-    _cur_col  = 0;
-    _cur_row  = 0;
-    _dirty_y0 = fb->height;
-    _dirty_y1 = 0;
-
-    /* Build ANSI palette using actual framebuffer channel layout */
-    _ansi16[0]  = RGB(0x1C,0x1C,0x1C); _ansi16[1]  = RGB(0xCC,0x00,0x00);
-    _ansi16[2]  = RGB(0x4E,0x9A,0x06); _ansi16[3]  = RGB(0xC4,0xA0,0x00);
-    _ansi16[4]  = RGB(0x34,0x65,0xA4); _ansi16[5]  = RGB(0x75,0x50,0x7B);
-    _ansi16[6]  = RGB(0x06,0x98,0x9A); _ansi16[7]  = RGB(0xD3,0xD7,0xCF);
-    _ansi16[8]  = RGB(0x55,0x57,0x53); _ansi16[9]  = RGB(0xEF,0x29,0x29);
-    _ansi16[10] = RGB(0x8A,0xE2,0x34); _ansi16[11] = RGB(0xFC,0xE9,0x4F);
-    _ansi16[12] = RGB(0x72,0x9F,0xCF); _ansi16[13] = RGB(0xAD,0x7F,0xA8);
-    _ansi16[14] = RGB(0x34,0xE2,0xE2); _ansi16[15] = RGB(0xEE,0xEE,0xEC);
-
-    _def_fg = RGB(0xFF,0xFF,0xFF);
-    _def_bg = RGB(0x00,0x00,0x00);
-    _cur_fg = _def_fg;
-    _cur_bg = _def_bg;
-
-    u32 shadow_size = fb->pitch * fb->height;
-    shadow = kmalloc(shadow_size);
-    if (!shadow) return;
-    _cursor_visible = 1;
-    _blink_state = 1;
+    vc_setup(A, mem);
+    D.y = FONT_H;
+    D.cur_row = NO_ROW;
     /* Quiet boot: the boot screen paints next, and a black frame in between
-     * would flicker. The shadow is cleared all the same. */
+     * would flicker. */
     _covered = splash_wanted();
-    fb_tty_clear_shadow();
+    _repaint = 1;
+    fb_tty_flush();
     tick_register(fb_tty_tick);
 }
 
@@ -658,14 +762,6 @@ void fb_tty_get_cursor(int *col, int *row)
     if (col) *col = (int)_cur_col;
     if (row) *row = (int)_cur_row;
 }
-
-void fb_tty_flush(void)
-{
-    uint64_t f = spin_lock_irq(&fb_tty_lock);
-    dirty_flush_locked();
-    spin_unlock_irq(&fb_tty_lock, f);
-}
-
 
 /* LOCK HELD */
 static void _putchar_locked(unsigned char u)
@@ -767,24 +863,29 @@ static void _putchar_locked(unsigned char u)
     }
 }
 
-void fb_tty_putchar(char c)
+/* Text for v (NULL: the VT in front when it begins). The lock is given back in
+ * between: a long write holds nobody else up, nor interrupts off. */
+#define HOLD_CHARS 256
+#define HOLD_CELLS 16384
+static void vt_put(vc_t *v, const char *buf, size_t len)
 {
-    if (!_fb) return;
-    uint64_t f = spin_lock_irq(&fb_tty_lock);
-    _putchar_locked((unsigned char)c);
-    spin_unlock_irq(&fb_tty_lock, f);
-    if (c == '\n') fb_tty_flush();
+    for (size_t i = 0; i < len; ) {
+        uint64_t f = spin_lock_irq(&fb_tty_lock);
+        if (!v) v = A;
+        if (!v->cells) { spin_unlock_irq(&fb_tty_lock, f); return; }
+        V = v;
+        _filled = 0;
+        size_t end = len - i > HOLD_CHARS ? i + HOLD_CHARS : len;
+        while (i < end && _filled < HOLD_CELLS) _putchar_locked((unsigned char)buf[i++]);
+        V = A;
+        spin_unlock_irq(&fb_tty_lock, f);
+    }
 }
-
-void fb_tty_puts(const char *s) { while (*s) fb_tty_putchar(*s++); }
 
 void fb_tty_write(const char *buf, size_t len)
 {
     if (!_fb) return;   /* no framebuffer: an escape sequence must not reach _fb */
-    uint64_t f = spin_lock_irq(&fb_tty_lock);
-    for (size_t i = 0; i < len; i++)
-        _putchar_locked((unsigned char)buf[i]);
-    spin_unlock_irq(&fb_tty_lock, f);
+    vt_put(NULL, buf, len);
 }
 
 /* A kernel line for the VT in front. new_line: buf begins a kernel line,
@@ -807,39 +908,29 @@ void fb_tty_kernel_write(const char *buf, size_t len, int new_line)
     _esc_state = esc;
     utf8_state = u8s;
     utf8_cp = u8cp;
-    if (len && buf[len - 1] == '\n') dirty_flush_locked();
+    int line = len && buf[len - 1] == '\n';
+    if (line) want_drawn();
     spin_unlock_irq(&fb_tty_lock, f);
+    /* The thread is woken by the next tick, not from here: a kernel line can
+     * come from anywhere, the scheduler with its locks held as well. */
+    if (line && sync_draw) draw_now();
 }
 
 /* ── virtual terminals ─────────────────────────────────────── */
 
-/* LOCK HELD: a fresh VT's state around a blank shadow sh */
-static void vc_setup(vc_t *v, u8 *sh)
-{
-    v->pix = sh;
-    v->top = 0; v->cur_col = 0; v->cur_row = 0;
-    v->cursor_visible = 1;
-    v->cur_fg = _def_fg; v->cur_bg = _def_bg; v->bold = 0;
-    v->esc_state = ESC_NONE; v->csi_n = 0; v->csi_private = 0;
-    v->u8_state = 0; v->u8_cp = 0;
-    u64 bg = (u64)_def_bg | ((u64)_def_bg << 32);
-    u64 *p = (u64 *)sh;
-    for (u32 i = 0; i < _fb->pitch * _fb->height / 8; i++) p[i] = bg;
-}
-
-/* VT n's shadow, made on first use (outside the lock: it may sleep). 0, or
+/* VT n's cells, made on first use (outside the lock: it may sleep). 0, or
  * -ENOMEM when there is no room for one more screen. */
 static int vc_ensure(int n)
 {
     if (!_fb) return 0;
-    if (vcs[n].pix) return 0;
-    u8 *sh = kmalloc(_fb->pitch * _fb->height);
-    if (!sh) return -12;
+    if (vcs[n].cells) return 0;
+    void *mem = vc_mem();
+    if (!mem) return -12;
     uint64_t f = spin_lock_irq(&fb_tty_lock);
-    int used = vcs[n].pix == 0;
-    if (used) vc_setup(&vcs[n], sh);
+    int used = !vcs[n].cells;
+    if (used) vc_setup(&vcs[n], mem);
     spin_unlock_irq(&fb_tty_lock, f);
-    if (!used) kfree(sh);
+    if (!used) kfree(mem);
     return 0;
 }
 
@@ -852,21 +943,13 @@ int fb_tty_vt_ready(int n)
 int fb_tty_active(void) { return (int)(A - vcs); }
 
 /* Text for VT n (0: the one in front). Behind, it only changes that VT's
- * shadow; in front it shows as any console write. */
+ * cells; in front it shows as any console write. */
 void fb_tty_write_vt(int n, const char *buf, size_t len)
 {
     if (!_fb) return;
     if (n < 0 || n > FB_TTY_VTS) return;
     if (n && vc_ensure(n)) return;            /* no room: that VT shows nothing */
-    uint64_t f = spin_lock_irq(&fb_tty_lock);
-    vc_t *v = n ? &vcs[n] : A;
-    if (v->pix) {
-        V = v;
-        for (size_t i = 0; i < len; i++)
-            _putchar_locked((unsigned char)buf[i]);
-        V = A;
-    }
-    spin_unlock_irq(&fb_tty_lock, f);
+    vt_put(n ? &vcs[n] : NULL, buf, len);
 }
 
 void fb_tty_get_cursor_vt(int n, int *col, int *row)
@@ -876,7 +959,7 @@ void fb_tty_get_cursor_vt(int n, int *col, int *row)
     if (row) *row = (int)v->cur_row;
 }
 
-/* Bring VT n in front: its whole shadow to the screen. Not while a program
+/* Bring VT n in front: its text to the screen. Not while a program
  * owns the pixels (KD_GRAPHICS) or the boot screen covers them: the switch
  * still happens, and shows when text comes back. So it does with no framebuffer
  * at all, on a machine whose one display is a DRM device: a display server
@@ -888,19 +971,13 @@ int fb_tty_switch(int n)
     if (r) return r;
     uint64_t f = spin_lock_irq(&fb_tty_lock);
     if (&vcs[n] != A) {
-        cursor_erase_from_fb();
         A = V = &vcs[n];
-        _cursor_on_fb = 0;
+        _dirty_all = 1;
         _blink_state = 1;
         _blink_ticks = 0;
-        if (_fb && !_graphics && !_covered) {
-            flush_all();
-            _dirty_y0 = _fb->height;
-            _dirty_y1 = 0;
-            cursor_draw_on_fb();
-        }
     }
     spin_unlock_irq(&fb_tty_lock, f);
+    fb_tty_flush();
     return 0;
 }
 
@@ -934,138 +1011,62 @@ size_t fb_tty_console_tail(char *out, size_t cap)
 /* LOCK NOT HELD. A panic or a program's exit may land here: text wins. */
 void fb_tty_set_graphics(int on)
 {
-    if (!_fb) return;
-    int back = 0, taken = 0;
-    uint64_t f = spin_lock_irq(&fb_tty_lock);
-    if (_graphics && !on) {
-        _graphics = 0;
-        _cursor_on_fb = 0;
-        back = 1;
-        if (!_covered) {
-            flush_all();
-            _dirty_y0 = _fb->height;
-            _dirty_y1 = 0;
-            cursor_draw_on_fb();
-        }
-    } else if (on && !_graphics) {
-        cursor_erase_from_fb();
-        _graphics = 1;
-        taken = 1;
-    }
-    spin_unlock_irq(&fb_tty_lock, f);
+    if (!_fb || !screen_give(&_graphics, !!on)) return;
     /* outside the lock: the boot screen paints, or lets the desktop have it */
-    if (taken) splash_display_taken();
-    if (back) splash_display_back();
+    if (on) splash_display_taken();
+    else    splash_display_back();
 }
 
 /* LOCK NOT HELD. on: stop drawing text (the boot screen paints); off: the
- * text the shadow holds comes back. Not while a program owns the pixels. */
+ * text comes back. Not while a program owns the pixels. */
 void fb_tty_set_cover(int on)
 {
-    if (!_fb) return;
-    uint64_t f = spin_lock_irq(&fb_tty_lock);
-    if (on && !_covered) {
-        cursor_erase_from_fb();
-        _covered = 1;
-    } else if (!on && _covered) {
-        _covered = 0;
-        if (!_graphics) {
-            _cursor_on_fb = 0;
-            flush_all();
-            _dirty_y0 = _fb->height;
-            _dirty_y1 = 0;
-            cursor_draw_on_fb();
-        }
-    }
-    spin_unlock_irq(&fb_tty_lock, f);
+    if (_fb) screen_give(&_covered, !!on);
 }
 
 int fb_tty_get_cover(void) { return _covered; }
 
 int fb_tty_get_graphics(void) { return _graphics; }
 
-/* The shadow blank, the cursor home; the screen is left alone. */
-void fb_tty_clear_shadow(void)
-{
-    if (!_fb) return;
-    uint64_t f = spin_lock_irq(&fb_tty_lock);
-    u32 shadow_size = _fb->pitch * _fb->height;
-    u64 bg = (u64)_def_bg | ((u64)_def_bg << 32);
-    u64 *p = (u64 *)shadow;
-    for (u32 i = 0; i < shadow_size / 8; i++) p[i] = bg;
-    _top = 0;
-    _cur_col  = 0;
-    _cur_row  = 0;
-    _dirty_y0 = _fb->height;
-    _dirty_y1 = 0;
-    if (!_covered && !_graphics) { flush_all(); cursor_draw_on_fb(); }
-    spin_unlock_irq(&fb_tty_lock, f);
-}
-
+/* An empty screen, whoever had it: a panic clears to show itself, over the
+ * boot screen and a desktop too. */
 void fb_tty_clear(void)
 {
     if (!_fb) return;
-    uint64_t f = spin_lock_irq(&fb_tty_lock);
-    _graphics = 0;                 /* the panic path clears to show itself */
-    _covered  = 0;                 /* over the boot screen too */
-    u32 shadow_size = _fb->pitch * _fb->height;
-    u64 bg = (u64)_def_bg | ((u64)_def_bg << 32);
-    u64 *p = (u64 *)shadow;
-    for (u32 i = 0; i < shadow_size / 8; i++) p[i] = bg;
-    _top = 0;
+    uint64_t f = spin_lock_irq(&pix_lock);
+    _graphics = 0;
+    _covered  = 0;
+    spin_unlock_irq(&pix_lock, f);
+    f = spin_lock_irq(&fb_tty_lock);
+    V = A;                         /* a panic may have cut a write to another VT */
     _cur_col  = 0;
     _cur_row  = 0;
     _cur_fg   = _def_fg;
     _cur_bg   = _def_bg;
     _bold     = 0;
-    _dirty_y0 = _fb->height;
-    _dirty_y1 = 0;
-    flush_all();
-    cursor_draw_on_fb();
+    cells_fill(V->cells, _rows * _cols);
+    _repaint  = 1;
     spin_unlock_irq(&fb_tty_lock, f);
+    fb_tty_flush();
 }
 
-void fb_tty_show_cursor(int show)
+/* The boot CPU's timer: the cursor blinks, kernel lines wake the drawer. If
+ * that has had no turn for a second (every CPU busy with real-time work, a
+ * scheduler that is stuck), the text gets on the screen from here, a little
+ * at a time. */
+static void fb_tty_tick(void)
 {
-    uint64_t f = spin_lock_irq(&fb_tty_lock);
-    if (!show) cursor_erase_from_fb();
-    _cursor_visible = show;
-    if (show) cursor_draw_on_fb();
-    spin_unlock_irq(&fb_tty_lock, f);
-}
-
-void fb_tty_erase_eol(void)
-{
-    if (!_fb) return;
-    uint64_t f = spin_lock_irq(&fb_tty_lock);
-    u32 saved = _cur_col;
-    for (u32 c = _cur_col; c < _cols; c++) draw_glyph(c, _cur_row, ' ');
-    _cur_col = saved;
-    spin_unlock_irq(&fb_tty_lock, f);
-}
-
-void fb_tty_tick(void)
-{
-    if (!_cursor_visible || !_fb || _graphics || _covered) return;
-    uint64_t f = spin_lock_irq(&fb_tty_lock);
-    if (++_blink_ticks < (TIMER_HZ / 2)) {
+    if (_graphics || _covered) return;
+    if (++_blink_ticks >= TIMER_HZ / 2) {
+        uint64_t f = spin_lock_irq(&fb_tty_lock);
+        _blink_ticks = 0;
+        _blink_state ^= 1;
+        if (A->cursor_visible) want_drawn();
         spin_unlock_irq(&fb_tty_lock, f);
-        return;
+        if (sync_draw && _due) draw_now();
     }
-    _blink_ticks = 0;
-    _blink_state ^= 1;
-    _blink_dirty = 1;
-    cursor_erase_from_fb();
-    cursor_draw_on_fb();
-    spin_unlock_irq(&fb_tty_lock, f);
+    if (!_due || sync_draw) return;
+    wake_up(&draw_wq);
+    if (kernel_ticks - _due_since > TIMER_HZ)
+        for (int i = 0; i < 4; i++) draw_step();
 }
-
-void fb_tty_set_col(u32 col)
-{
-    uint64_t f = spin_lock_irq(&fb_tty_lock);
-    cursor_erase_from_fb();
-    _cur_col = col;
-    cursor_draw_on_fb();
-    spin_unlock_irq(&fb_tty_lock, f);
-}
-

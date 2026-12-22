@@ -713,6 +713,7 @@ void kernel_main(void)
 	WD_BOOT_PROGRESS();
 	splash_progress(40);            /* init carries on: /proc/sys/kernel/ranix_splash */
 
+	fb_tty_start();                 /* until here whoever wrote a line drew it: a boot that stops shows where */
 	start_init();
 
 	watchdog_boot_done();

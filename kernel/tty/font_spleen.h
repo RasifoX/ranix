@@ -1163,17 +1163,20 @@ static const u8 spleen_glyphs[995][16] = {
     {0x01, 0x03, 0x06, 0x0C, 0x18, 0x30, 0x60, 0xC0, 0xC0, 0x60, 0x30, 0x18, 0x0C, 0x06, 0x03, 0x01}, /* U+E0B3 */
 };
 
-static inline const u8 *spleen_lookup(u32 cp)
+/* the number of cp's glyph; 0, the space, when there is none */
+static inline u32 spleen_index(u32 cp)
 {
-    int lo = 0, hi = 995 - 1;
+    if (cp - 0x20 < 0x60) return cp - 0x20;      /* the table begins with these */
+    int lo = 0, hi = SPLEEN_NGLYPHS - 1;
     while (lo <= hi) {
         int mid = (lo + hi) >> 1;
-        if (spleen_cps[mid] == cp) return spleen_glyphs[mid];
+        if (spleen_cps[mid] == cp) return (u32)mid;
         if (spleen_cps[mid] < cp) lo = mid + 1;
         else hi = mid - 1;
     }
-    /* fallback: space glyph */
-    return spleen_glyphs[0];
+    return 0;
 }
+
+static inline const u8 *spleen_lookup(u32 cp) { return spleen_glyphs[spleen_index(cp)]; }
 
 #endif

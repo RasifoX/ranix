@@ -15,6 +15,7 @@
 #include <kernel/claim.h>
 #include <kernel/sysrq.h>
 #include <kernel/kprintf.h>
+#include <kernel/tty/fb_tty.h>
 #include <kernel/smp.h>
 #include <kernel/csprng.h>
 #include <kernel/errno.h>
@@ -1889,6 +1890,7 @@ static long sys_reboot(int magic1, int magic2, int cmd, void *arg)
 	ext2_shutdown_all();   /* only now: the commands above leave the system running */
 #endif
 	block_flush_all();
+	fb_tty_sync();         /* no thread's turn comes after this line */
 	kprintf(KERN_INFO "reboot: system going down\n");
 	if (kexec) return kexec_execute();
 	if ((uint32_t)cmd != 0x01234567u) /* HALT, POWER_OFF */
