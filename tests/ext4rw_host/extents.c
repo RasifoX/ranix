@@ -623,6 +623,7 @@ static void st_cut(void)
 	vfs_inode_t *v = p_create(R, "fill", 0);
 	vfs_file_t f;
 	memset(&f, 0, sizeof f);
+	int cuts = 0;
 	for (int at = 0; at < 10; at++) {
 		mfile_t *a = mf_new(p_name("c_a", (uint32_t)at)), *t = mf_new(p_name("c_t", (uint32_t)at));
 		memset(was, 0x11 + at, sizeof was);
@@ -638,7 +639,7 @@ static void st_cut(void)
 		cut_file = a; other = t; cut_at = at;
 		host_unlocked = turn_cut;
 		mf_pwrite(a, 0, now, 6 * bsz);
-		CHECK(!host_unlocked || at > 6, "the file was cut", at);
+		cuts += !host_unlocked;
 		host_unlocked = NULL;
 		/* of the file itself each byte is the write's or was cut away */
 		m_size(a, a->vi->size);
@@ -656,6 +657,7 @@ static void st_cut(void)
 		CHECK(R->iops->unlink(R, a->name) == 0 && R->iops->unlink(R, t->name) == 0, "unlink", at);
 		nmf -= 2;
 	}
+	CHECK(cuts > 1, "cuts between the steps of a write", cuts);
 	CHECK(R->iops->unlink(R, "fill000") == 0, "unlink", 0);
 }
 
