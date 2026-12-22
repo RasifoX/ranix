@@ -744,10 +744,20 @@ static int plock_would_deadlock(pid_t me, pid_t holder)
 	return 0;
 }
 
-/* The old struct flock of a 32-bit ABI (mips o32): a 32-bit off_t, l_sysid,
- * padding. Read into the 64-bit one; written back from it, EOVERFLOW when the
- * answer does not fit, as Linux's compat path. */
-typedef struct { int16_t l_type, l_whence; int32_t l_start, l_len, l_sysid, l_pid, pad[4]; } k_flock32;
+/* The old struct flock of a 32-bit ABI: a 32-bit off_t, and on mips o32 l_sysid
+ * and padding. Read into the 64-bit one; written back from it, EOVERFLOW when
+ * the answer does not fit, as Linux's compat path. */
+typedef struct {
+	int16_t l_type, l_whence;
+	int32_t l_start, l_len;
+#ifdef ABI_FLOCK32_SYSID
+	int32_t l_sysid;
+#endif
+	int32_t l_pid;
+#ifdef ABI_FLOCK32_SYSID
+	int32_t pad[4];
+#endif
+} k_flock32;
 
 static int flock_in(k_flock *fl, uint64_t arg, int old32)
 {

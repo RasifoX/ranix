@@ -31,5 +31,6 @@
 #define ABI_F_SETLK64  34
 #define ABI_F_SETLKW64 35
 #define ABI_FLOCK32    1
+#define ABI_FLOCK32_SYSID 1   /* o32's has l_sysid after l_len, and padding */
 
 #endif
