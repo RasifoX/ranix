@@ -89,6 +89,7 @@ typedef struct ahci_hba {
 	int       irq;             /* < 0: no interrupt, every command is polled */
 	irq_action_t line;         /* on the shared line, where it has no message */
 	int       nslots;          /* CAP.NCS: command slots of a port */
+	int       dma64;           /* CAP.S64A: it takes addresses above 4 GB */
 	struct ahci_port *port[32];
 	struct ahci_hba  *next;
 } ahci_hba_t;
@@ -246,9 +247,9 @@ static int ahci_cmd_failed(ahci_t *a, int rc, uint64_t lba)
 }
 
 /* Issue one ATA command and wait for completion. write picks the
- * PRDT direction; prd_count sectors move through the bounce (data already in
- * it for a write). The registers go as tf gives them. */
-static int ahci_cmd_raw(ahci_t *a, const ata_taskfile_t *tf, uint32_t count, int write)
+ * PRDT direction; count sectors move to or from data, a physical address: the
+ * bounce, or where the caller has them. The registers go as tf gives them. */
+static int ahci_cmd_raw(ahci_t *a, const ata_taskfile_t *tf, uint32_t count, int write, uint64_t data)
 {
 	volatile uint32_t *p = port_reg(a);
 	uint64_t lba = tf->lba;
@@ -284,8 +285,8 @@ static int ahci_cmd_raw(ahci_t *a, const ata_taskfile_t *tf, uint32_t count, int
 
 	/* PRDT entry at ctab + 0x80 */
 	uint32_t *prdt = (uint32_t *)(a->ctab + 0x80);
-	prdt[0] = (uint32_t)a->bounce_phys;
-	prdt[1] = (uint32_t)(a->bounce_phys >> 32);
+	prdt[0] = (uint32_t)data;
+	prdt[1] = (uint32_t)(data >> 32);
 	prdt[2] = 0;
 	if (count) prdt[3] = (count * 512u) - 1;   /* byte count - 1 */
 
@@ -340,7 +341,7 @@ static int ahci_cmd_f(ahci_t *a, uint8_t cmd, uint8_t feature, uint8_t devbits,
 {
 	ata_taskfile_t tf = { .command = cmd, .feature = feature, .device = devbits,
 	                      .lba = lba, .count = (uint16_t)count };
-	return ahci_cmd_raw(a, &tf, count, write);
+	return ahci_cmd_raw(a, &tf, count, write, a->bounce_phys);
 }
 
 static int ahci_cmd(ahci_t *a, uint8_t cmd, uint64_t lba, uint32_t count, int write)
@@ -372,15 +373,27 @@ static int ahci_read(block_device_t *dev, uint64_t lba, void *buf, uint64_t coun
 	return 0;
 }
 
+/* Where the controller finds len bytes at p itself, 0 if it cannot: they are in
+ * the direct map, so in one piece, and it reads whole words, above 4 GB only with
+ * CAP.S64A. Reads keep the bounce: a late one must not land in memory given back. */
+static uint64_t ahci_dma_addr(const ahci_t *a, const void *p, uint64_t len)
+{
+	uint64_t phys = (uint64_t)p - DIRECT_MAP_BASE;
+	if ((uint64_t)p >= DIRECT_MAP_END || (uint64_t)p < DIRECT_MAP_BASE || (phys & 1)) return 0;
+	return a->hba->dma64 || phys + len <= 1ULL << 32 ? phys : 0;
+}
+
 static int ahci_write(block_device_t *dev, uint64_t lba, const void *buf, uint64_t count)
 {
 	ahci_t *a = dev->priv;
 	const uint8_t *in = buf;
 	while (count) {
 		uint32_t n = count > (BOUNCE_BYTES / 512) ? (BOUNCE_BYTES / 512) : (uint32_t)count;
+		uint64_t data = ahci_dma_addr(a, in, n * 512u);
+		ata_taskfile_t tf = { .command = ATA_WRITE_DMA, .device = 0x40, .lba = lba, .count = (uint16_t)n };
 		mutex_lock(&a->lock);
-		memcpy(a->bounce, in, n * 512u);
-		int rc = ahci_cmd(a, ATA_WRITE_DMA, lba, n, 1);
+		if (!data) { memcpy(a->bounce, in, n * 512u); data = a->bounce_phys; }
+		int rc = ahci_cmd_raw(a, &tf, n, 1, data);
 		mutex_unlock(&a->lock);
 		if (rc != 0) return rc == -ETIMEDOUT ? rc : -EIO;
 		in += n * 512u; lba += n; count -= n;
@@ -447,7 +460,7 @@ static int ahci_sat_exec(void *priv, ata_taskfile_t *tf, int prot, void *buf, ui
 	mutex_lock(&a->lock);
 	memset(fb + 0x20, 0, 0x34);                      /* PIO setup (0x20) and register (0x40) FIS */
 	uint64_t keep_err = a->n_err;                    /* a refused command is not a media error */
-	int rc = ahci_cmd_raw(a, tf, prot == ATA_PROT_NODATA ? 0 : nsect, 0);
+	int rc = ahci_cmd_raw(a, tf, prot == ATA_PROT_NODATA ? 0 : nsect, 0, a->bounce_phys);
 	a->n_err = keep_err;
 	const uint8_t *r = fb[0x40] == 0x34 ? fb + 0x40 : fb[0x20] == 0x5F ? fb + 0x20 : NULL;
 	if (r) {
@@ -695,6 +708,7 @@ static int ahci_probe(const pci_fn_t *f)
 	uint32_t pi = h->abar[0x0C / 4];         /* ports implemented */
 	int nports = (int)(h->abar[0] & 0x1F) + 1, disks = 0;
 	h->nslots = (int)((h->abar[0] >> 8) & 0x1F) + 1;
+	h->dma64 = h->abar[0] >> 31;
 	for (int i = 0; i < 32; i++) if ((pi & (1u << i)) && i >= nports) nports = i + 1;
 	uint64_t sectors[32];
 	for (int i = 0; i < 32; i++) {

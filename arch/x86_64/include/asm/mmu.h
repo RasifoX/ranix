@@ -9,11 +9,12 @@
 
 #define VIRT_OFFSET      0xFFFFFFFF80000000UL   /* kernel text link offset */
 #define DIRECT_MAP_BASE  0xFFFF800000000000UL   /* physical 0..N at this VA */
+#define DIRECT_MAP_END   0xFFFF900000000000UL
 
 /* All dynamic allocations (buddy, PMM) are accessed through the direct map. */
 #define PHYS_TO_VIRT(p)  ((uint64_t)(p) + DIRECT_MAP_BASE)
 /* Kernel-text statics (VA >= 0xFFFFFFFF80000000) use VIRT_OFFSET; direct-map
- * pointers (VA in [DIRECT_MAP_BASE, 0xFFFF900000000000)) use DIRECT_MAP_BASE. */
+ * pointers (VA in [DIRECT_MAP_BASE, DIRECT_MAP_END)) use DIRECT_MAP_BASE. */
 #define VIRT_TO_PHYS(v)  ((uint64_t)(v) >= 0xFFFFFFFF80000000UL \
                           ? (uint64_t)(v) - 0xFFFFFFFF80000000UL \
                           : (uint64_t)(v) - DIRECT_MAP_BASE)
