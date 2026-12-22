@@ -48,6 +48,15 @@
 
 /* user_regs_struct as this ABI lays it out (asm/ptrace.h) */
 #include <asm/ptrace.h>
+#ifndef ARCH_PTRACE_STEPS                 /* 0: the CPU has no single step */
+#define ARCH_PTRACE_STEPS 1
+#endif
+#ifndef ARCH_NT_FPREGS                    /* the regset the FP image is, and its size */
+#define ARCH_NT_FPREGS NT_FPREGSET
+#endif
+#ifndef ARCH_PTRACE_FP_BYTES
+#define ARCH_PTRACE_FP_BYTES 512
+#endif
 
 static void ptrace_do_stop(process_t *p)
 {
@@ -349,7 +358,7 @@ static int ptrace_set_regs(process_t *tracee, const ptrace_regs_t *ur)
  * as nothing may fault under sched_lock. -EINVAL: no image a tracer can see. */
 static int ptrace_fpregs(process_t *tracee, void *user, size_t *n, int write)
 {
-	uint8_t buf[512];
+	uint8_t buf[ARCH_PTRACE_FP_BYTES];
 	uint64_t f;
 	size_t len = 0;
 	if (*n > sizeof buf) *n = sizeof buf;
@@ -387,7 +396,7 @@ static long ptrace_regset(process_t *tracee, uint64_t type, uint64_t uiov, int w
 		iov.len = n;
 		return copy_to_user((void *)uiov, &iov, sizeof(iov)) ? -14 : 0;
 	}
-	if (type == NT_FPREGSET) {
+	if (type == ARCH_NT_FPREGS) {
 		int r = ptrace_fpregs(tracee, iov.base, &iov.len, write);
 		if (r || write) return r;
 		return copy_to_user((void *)uiov, &iov, sizeof(iov)) ? -14 : 0;
@@ -606,6 +615,7 @@ static long ptrace_run_req(process_t *p, process_t *tracee, long request, uint64
 		if (tracee->tracer != (pid_t)p->pid)
 			return -ESRCH;
 		if (data > NSIG) return -EIO;   /* it indexes the signal actions on delivery */
+		if (request == PTRACE_SINGLESTEP && !ARCH_PTRACE_STEPS) return -EIO;
 		tracee->ptrace_opts          = (request == PTRACE_SYSCALL) ? 1 : 0;
 		tracee->single_step          = (request == PTRACE_SINGLESTEP) ? 1 : 0;
 		tracee->ptrace_inject        = (int)data;
@@ -659,6 +669,29 @@ static long ptrace_mem_req(process_t *p, process_t *tracee, long request, uint64
 	}
 }
 
+/* What only this ABI asks for (asm/ptrace.h: 32-bit ARM): the FP registers whole
+ * by numbers of its own, and the thread pointer. */
+static long ptrace_abi_req(process_t *p, process_t *tracee, long request, uint64_t data)
+{
+#ifdef ARCH_PTRACE_GETFP
+	if (tracee->tracer != (pid_t)p->pid) return -ESRCH;
+	if (request == ARCH_PTRACE_GETFP || request == ARCH_PTRACE_SETFP) {
+		size_t n = ~(size_t)0;   /* all of them */
+		return ptrace_fpregs(tracee, (void *)data, &n, request == ARCH_PTRACE_SETFP);
+	}
+	if (request == ARCH_PTRACE_GETTLS) {
+		uint64_t f;
+		if (ptrace_hold(tracee, &f)) return -ESRCH;
+		unsigned long tp = (unsigned long)tracee->tls_base;
+		spin_unlock_irq(&sched_lock, f);
+		return copy_to_user((void *)data, &tp, sizeof(tp)) ? -EFAULT : 0;
+	}
+#else
+	(void)p; (void)tracee; (void)request; (void)data;
+#endif
+	return -ENOSYS;
+}
+
 static long ptrace_req(process_t *p, process_t *tracee, long request, uint64_t addr, uint64_t data)
 {
 	switch (request) {
@@ -693,7 +726,7 @@ static long ptrace_req(process_t *p, process_t *tracee, long request, uint64_t a
 		return ptrace_mem_req(p, tracee, request, addr, data);
 
 	default:
-		return -ENOSYS;
+		return ptrace_abi_req(p, tracee, request, data);
 	}
 }
 
