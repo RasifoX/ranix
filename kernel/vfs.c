@@ -327,6 +327,9 @@ typedef struct { vfs_dentry_t *root, *mp; uint32_t id; int ctx; } walk_mnt_t;
 /* link: the walk failed behind a link that was the path's last name. Its target's
  * last name is missing (rp says where), ends in a slash, or is out of reach. */
 enum { WALK_LINK_NAME = 1, WALK_LINK_SLASH, WALK_LINK_LOST };
+/* how to walk: for a bind (walk_t.keep), and ending on a last name that is a link
+ * instead of following it ("link/" is followed all the same) */
+enum { WALK_KEEP = 1, WALK_NOFOLLOW = 2 };
 typedef struct { int n, home, link; vfs_dentry_t *start; uint32_t at; walk_mnt_t mnt[WALK_MNT_MAX]; } walk_mnts_t;
 struct vfs_dirpos {
 	vfs_dentry_t *d;         /* NULL: not cached, see start */
@@ -2805,7 +2808,7 @@ static vfs_dentry_t *walk_finish(walk_t *w, vfs_dentry_t *reached, unsigned long
 }
 
 static vfs_dentry_t *resolve_walk_ms(const char *path, unsigned long *mflags, char *rp,
-                                     walk_mnts_t *ms, int keep);
+                                     walk_mnts_t *ms, int how);
 static vfs_dentry_t *resolve_walk_rp(const char *path, unsigned long *mflags, char *rp)
 {
 	return resolve_walk_ms(path, mflags, rp, NULL, 0);
@@ -2820,16 +2823,16 @@ int vfs_real_path(const char *path, char *out)
 	return d && out[0] == '/' ? 0 : -1;
 }
 
-/* With ms set, also the mounts the walk ended inside (for vfs_dirpos). With
- * keep, see resolve_kept. */
+/* With ms set, also the mounts the walk ended inside (for vfs_dirpos). how: the
+ * WALK_ flags. */
 static vfs_dentry_t *resolve_walk_ms(const char *path, unsigned long *mflags, char *rp,
-                                     walk_mnts_t *ms, int keep)
+                                     walk_mnts_t *ms, int how)
 {
 	walk_t w;
 	char *work;
 	if (ms) { ms->n = ms->home = ms->link = 0; ms->start = NULL; ms->at = 0; }
 	if (walk_init(&w, path, rp, &work)) return NULL;
-	w.keep = keep;
+	w.keep = how & WALK_KEEP;
 	const char   *p = work + 1;   /* skip leading '/' */
 	int symlink_depth = 0;
 	vfs_dentry_t *reached = w.d;
@@ -2884,7 +2887,7 @@ static vfs_dentry_t *resolve_walk_ms(const char *path, unsigned long *mflags, ch
 		 * objects (nsfs-style, e.g. /proc/<pid>/ns/uts): those carry fops,
 		 * so resolve to the link itself and let open() act on the object
 		 * rather than following its text. */
-		if (S_ISLNK(child->inode->mode) && !child->inode->fops) {
+		if (S_ISLNK(child->inode->mode) && !child->inode->fops && (*end || !(how & WALK_NOFOLLOW))) {
 			int fr = child->inode->iops && child->inode->iops->link_file ?
 			         walk_fdlink(&w, child, end) : 0;
 			if (fr < 0) { w.d = NULL; goto out; }
@@ -2902,7 +2905,7 @@ static vfs_dentry_t *resolve_walk_ms(const char *path, unsigned long *mflags, ch
 
 	/* prev_volatile (if set) is the FINAL component's inode — freed by vfs_close */
 	if (w.lfile && !walk_at_file(&w, w.lfile)) w.d = NULL;   /* the name is another file's now */
-	if (keep && w.d && w.d != &w.volatile_dentry) w.d->pins++;   /* the caller's, until its mount pins it */
+	if (w.keep && w.d && w.d != &w.volatile_dentry) w.d->pins++;   /* the caller's, until its mount pins it */
 	spin_unlock_irq(&vfs_lock, w.f);
 out:
 	if (w.lfile) walk_link_end(&w);
@@ -3364,7 +3367,7 @@ static vfs_dentry_t *resolve_ctx_keep(const char *path, uint32_t *ctx, int keep)
 	*ctx = 0;
 	if (!ms) return NULL;
 	ms->n = 0;
-	vfs_dentry_t *d = resolve_walk_ms(path, NULL, NULL, ms, keep);
+	vfs_dentry_t *d = resolve_walk_ms(path, NULL, NULL, ms, keep ? WALK_KEEP : 0);
 	if (d) *ctx = walk_view(ms);
 	kfree(ms);
 	if (keep && vfs_dentry_is_volatile(d)) d = NULL;   /* nothing to keep it in (a bare fd link) */
@@ -5260,70 +5263,10 @@ int vfs_open_fds(fd_table_t *fds, uid_t uid, gid_t gid, mode_t umask,
 	return r ? r : fd_install(fds, f, flags & O_CLOEXEC);
 }
 
-/* The inode path's last name is, the name itself rather than where a link
- * there points: O_PATH | O_NOFOLLOW opens a symlink as itself (Linux). NULL
- * when the parent or the name is missing or the parent cannot be searched. */
-static vfs_inode_t *lookup_last_nofollow(const char *path)
-{
-	const char *fname;
-	char *pp = vfs_parent_alloc(path, &fname);
-	if (!pp) return NULL;
-	if (!fname[0] || (fname[0] == '.' && (!fname[1] || (fname[1] == '.' && !fname[2])))) {
-		kfree(pp);
-		return NULL;
-	}
-	vfs_dentry_t *parent = vfs_dentry_resolve(pp);
-	vfs_inode_t *pin = parent ? parent->inode : NULL;
-	kfree(pp);
-	if (!pin) return NULL;
-	vfs_inode_t *in = NULL;
-	if (S_ISDIR(pin->mode) && pin->iops && pin->iops->lookup && vfs_may_search(pin))
-		in = pin->iops->lookup(pin, fname);
-	if (!pin->cached) vfs_inode_free(pin);
-	return in;
-}
-
-/* An O_PATH link's file stands in its directory, on that directory's mount:
- * it takes the mount, st_dev and read-only state from there, as a Linux O_PATH
- * link's path does. With none, statx() gave no STATX_MNT_ID, and systemd 258+
- * (which opens each .wants/ link so) took that for an old kernel and loaded
- * no units at all (EUNATCH). NULL when the directory is gone. */
-static char *vfs_parent_alloc(const char *path, const char **name);
-static vfs_dentry_t *opath_link_dir(const char *path)
-{
-	const char *lname;
-	char *dir = vfs_parent_alloc(path, &lname);
-	if (!dir) return NULL;
-	vfs_dentry_t *d = vfs_dentry_resolve(dir);
-	kfree(dir);
-	return d;
-}
-
-/* O_PATH | O_NOFOLLOW on a symlink: the link's own inode, else NULL */
-static vfs_inode_t *opath_link(const char *path, int flags)
-{
-	if ((flags & (O_PATH | O_NOFOLLOW)) != (O_PATH | O_NOFOLLOW)) return NULL;
-	vfs_inode_t *li = lookup_last_nofollow(path);
-	if (li && S_ISLNK(li->mode)) return li;
-	if (li && !li->cached) vfs_inode_free(li);
-	return NULL;
-}
-
 /* O_CREAT of a name the walk did not find: make it in its parent directory.
  * 0 with *dp and *inp set; 1 when someone made it meanwhile (the caller walks
  * again, once); else -errno. */
 static mode_t prepare_mode(const vfs_inode_t *dir, mode_t mode, mode_t umask);   /* below */
-
-/* vfs_open of a name the walk found nothing behind: with O_NOFOLLOW the last
- * name being a link is ELOOP, as Linux, also when the link dangles (LTP
- * openat02: a relative target that resolves nowhere said ENOENT). O_PATH
- * opens the link itself, and O_CREAT|O_EXCL never follows it (EEXIST below). */
-static int open_nofollow_link(const char *path, int flags, int opath)
-{
-	if (opath || !(flags & O_NOFOLLOW) || ((flags & O_CREAT) && (flags & O_EXCL))) return 0;
-	vfs_stat_t ls = {0};
-	return vfs_lstat(path, &ls) == 0 && S_ISLNK(ls.mode) ? -ELOOP : 0;
-}
 
 /* Linux may_open's inode-flag rules for a file that is there: O_TRUNC is a write
  * (immutable: EPERM; the plain write modes meet vfs_check_perm), and an append-only
@@ -5408,9 +5351,9 @@ static int open_create(const char *path, uid_t uid, gid_t gid, mode_t umask, mod
 	return 0;
 }
 
-/* O_CREAT, and the walk found nothing. A last name that is a link is followed to
- * where it points and the file made there, except with O_EXCL (Linux open(2)):
- * link is what the walk says of it, WALK_LINK_*, 0 for no link. As open_create. */
+/* O_CREAT, and the walk found nothing. A last name that is a link was followed to
+ * where it points and the file is made there (not with O_EXCL, whose walk stops at
+ * the link, Linux open(2)): link is what the walk says of it, WALK_LINK_*, 0 for no link. As open_create. */
 static int open_missing(const char *path, uid_t uid, gid_t gid, mode_t umask, mode_t mode, int flags, int link,
                         char *rp, int raced, unsigned long mflags, vfs_dentry_t **dp, vfs_inode_t **inp, vfs_inode_t **held)
 {
@@ -5430,9 +5373,6 @@ static int open_missing(const char *path, uid_t uid, gid_t gid, mode_t umask, mo
 	}
 	int cr = open_create(at ? at : path, uid, gid, umask, mode, rp, raced, mflags, dp, inp, held);
 	if (at) pathbuf_release(at);
-	/* O_EXCL and the name is there, a dangling link: EEXIST, not the parent's refusal */
-	vfs_stat_t ls = {0};
-	if (cr < 0 && (flags & O_EXCL) && vfs_lstat(path, &ls) == 0) return -EEXIST;
 	return cr;
 }
 
@@ -5588,21 +5528,15 @@ static int open_path_rp(vfs_file_t **fp, uid_t uid, gid_t gid, mode_t umask,
 	if (tmpfile && !tmpfile_flags_ok(flags)) return -EINVAL;
 	if (tmpfile) opath = 0;
 	if (opath) flags &= O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
-	vfs_inode_t *as_link = tmpfile ? NULL : opath_link(path, flags);
+	/* a last name that is a link is not followed: O_PATH opens the link itself, any
+	 * other open is refused, and to O_EXCL it is there */
+	int nofollow = (flags & O_NOFOLLOW) || (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL);
+	int how = nofollow && !tmpfile ? WALK_NOFOLLOW : 0;
 again:;
 	/* the one walk gives the mount's flags too (a missing name: those of the
 	 * directory it would be made in) */
 	unsigned long mflags = 0;
-	vfs_dentry_t *d = as_link ? NULL : resolve_walk_ms(path, &mflags, rp, &ms, 0);
-	if (as_link) {
-		inode = as_link;
-		if (flags & O_DIRECTORY) { if (!inode->cached) vfs_inode_free(inode); return -ENOTDIR; }
-		memset(&ms, 0, sizeof ms);
-		rp = NULL;                          /* the link's own name, not where it points */
-		d = opath_link_dir(path);
-		ms.at = walked_mnt(d);
-		goto make_file;
-	}
+	vfs_dentry_t *d = resolve_walk_ms(path, &mflags, rp, &ms, how);
 	if (tmpfile) {
 		if (mflags & MS_RDONLY) return -EROFS;
 		/* Landlock: the nameless file is opened beneath d, by its access mode
@@ -5620,7 +5554,6 @@ again:;
 	}
 
 	if (!d) {
-		{ int nf = open_nofollow_link(path, flags, opath); if (nf) return nf; }
 		if (!(flags & O_CREAT) || opath) return -ENOENT;
 		int cr = open_missing(path, uid, gid, umask, mode, flags, ms.link, rp, raced, mflags, &d, &inode, &held);
 		if (cr == 1) { raced = 1; goto again; }
@@ -5630,12 +5563,7 @@ again:;
 		inode = d->inode;
 		if (!inode) return -ENOENT; /* negative dentry — no backing inode, ENOENT */
 		if (opath) goto checked;            /* no access is asked for: nothing to check */
-		if (flags & O_NOFOLLOW) {
-			/* note: vfs_lstat re-resolves and may mutate the dentry tree, so
-			 * cache inode above before calling it. */
-			vfs_stat_t ls = {0};
-			if (vfs_lstat(path, &ls) == 0 && S_ISLNK(ls.mode)) return -ELOOP;
-		}
+		if (how && S_ISLNK(inode->mode)) return flags & O_DIRECTORY ? -ENOTDIR : -ELOOP;
 		int acc = flags & 3; /* O_ACCMODE */
 		/* O_TRUNC is a write, even with O_RDONLY (Linux build_open_flags, may_open) */
 		int trunc = (flags & O_TRUNC) != 0;

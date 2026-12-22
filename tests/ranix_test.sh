@@ -1445,6 +1445,7 @@ check "c-lchownro"         "OK"                 "$(timeout 30 /bin/test_lchownro
 check "c-chmodsgid"        "OK"                 "$(timeout 30 /bin/test_chmodsgid /mnt2 2>&1 | last)"
 check "c-readlinkat2"      "OK"                 "$(timeout 30 /bin/test_readlinkat2 /mnt2 2>&1 | last)"
 check "c-nofollowdangle"   "OK"                 "$(timeout 30 /bin/test_nofollowdangle /mnt2 2>&1 | last)"
+check "c-openlast"     "OK"                 "$(timeout 30 /bin/test_openlast 2>&1 | last)"
 check "c-udpcork"          "OK"                 "$(timeout 30 /bin/test_udpcork 2>&1 | last)"
 check "c-scmdgram"         "OK"                 "$(timeout 30 /bin/test_scmdgram /mnt2 2>&1 | last)"
 check "c-sockerrno2"       "OK"                 "$(timeout 30 /bin/test_sockerrno2 2>&1 | last)"
