@@ -1496,7 +1496,7 @@ static int fat_mkdir(vfs_inode_t *dirv, const char *name, mode_t mode)
 	return r;
 }
 
-static int fat_unlink(vfs_inode_t *dirv, const char *name)
+static int fat_remove(vfs_inode_t *dirv, const char *name, int want_dir)
 {
 	int r;
 	fat_node_t *dir = fat_dir_node(dirv, &r);
@@ -1506,7 +1506,9 @@ static int fat_unlink(vfs_inode_t *dirv, const char *name)
 	if (!e) return -ENOMEM;
 	mutex_lock(&fs->lock);
 	r = fat_find(fs, dir, name, e);
-	if (r == 0 && (e->de[11] & ATTR_DIR_BIT)) {
+	int isdir = r == 0 && (e->de[11] & ATTR_DIR_BIT);
+	if (r == 0 && want_dir >= 0 && want_dir != isdir) r = isdir ? -EISDIR : -ENOTDIR;
+	if (r == 0 && isdir) {
 		fat_node_t *tn = fat_node_for(fs, e->lba, e->off, e->de);
 		if (!tn) r = -ENOMEM;
 		else if (!fat_dir_empty(fs, tn, e + 1)) r = -ENOTEMPTY;
@@ -1518,6 +1520,8 @@ static int fat_unlink(vfs_inode_t *dirv, const char *name)
 	kfree(e);
 	return r;
 }
+
+static int fat_unlink(vfs_inode_t *dirv, const char *name) { return fat_remove(dirv, name, -1); }
 
 /* a moved directory's ".." names its new parent (0 for the root) */
 static int fat_set_dotdot(fat_fs_t *fs, uint32_t dclus, fat_node_t *parent)
@@ -1728,6 +1732,7 @@ static vfs_iops_t fat_iops = {
 	.create   = fat_create,
 	.mkdir    = fat_mkdir,
 	.unlink   = fat_unlink,
+	.remove   = fat_remove,
 	.rename   = fat_rename,
 	.rename2  = fat_rename2,
 	.truncate = fat_truncate,

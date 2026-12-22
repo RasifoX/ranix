@@ -595,6 +595,7 @@ check "c-recvzero"    "OK"            "$(timeout 40 /bin/test_recvzero 2>&1 | la
 check "c-splicerule"  "OK"            "$(timeout 40 /bin/test_splicerule 2>&1 | last)"
 check "c-rmdirrace"   "OK"            "$(timeout 40 /bin/test_rmdirrace 2>&1 | last)"
 check "c-rmdirrace-shm" "OK"           "$(timeout 40 /bin/test_rmdirrace /dev/shm 2>&1 | last)"
+check "c-rmdirrace-ext2" "OK"          "$(timeout 40 /bin/test_rmdirrace /mnt2 2>&1 | last)"
 check "c-deaddir"     "OK"            "$(timeout 40 /bin/test_deaddir 2>&1 | last)"
 check "c-brkbig"      "OK"            "$(timeout 60 /bin/test_brkbig 2>&1 | last)"
 timeout 60 /bin/test_renameloop > /tmp/c-renameloop.out 2>&1

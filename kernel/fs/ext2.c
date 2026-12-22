@@ -5337,14 +5337,16 @@ static int dir_under(ext2_fs_t *fs, ext2_inode_priv_t *dir, uint32_t ino)
 	return 1;   /* a loop already on disk: refuse */
 }
 
-/* Remove name from dpriv and drop the link it held. Caller holds fs->lock. */
-static int ext2_remove(ext2_fs_t *fs, ext2_inode_priv_t *dpriv, vfs_inode_t *dir, const char *name)
+/* Remove name from dpriv and drop the link it held. want_dir: 1 only a
+ * directory, 0 only another kind, -1 either. Caller holds fs->lock. */
+static int ext2_remove(ext2_fs_t *fs, ext2_inode_priv_t *dpriv, vfs_inode_t *dir, const char *name, int want_dir)
 {
 	uint32_t ino = dir_find(fs, &dpriv->raw, name, NULL);
 	if (!ino) return -ENOENT;
 	ext2_inode_priv_t *p = iget(fs, ino);
 	if (!p) return -EIO;
 	int isdir = S_ISDIR(p->raw.i_mode);
+	if (want_dir >= 0 && want_dir != isdir) return isdir ? -EISDIR : -ENOTDIR;
 	if (isdir && !dir_empty(fs, &p->raw)) return -ENOTEMPTY;
 
 	dir_remove_entry(fs, &dpriv->raw, name);
@@ -5356,15 +5358,17 @@ static int ext2_remove(ext2_fs_t *fs, ext2_inode_priv_t *dpriv, vfs_inode_t *dir
 	return 0;
 }
 
-static int ext2_unlink(vfs_inode_t *dir, const char *name)
+static int ext2_remove_name(vfs_inode_t *dir, const char *name, int want_dir)
 {
 	ext2_inode_priv_t *dpriv = dir->priv;
 	ext2_fs_t *fs = dpriv->fs;
 	mutex_lock(&fs->lock);
-	int r = dpriv->dead ? -ENOENT : ext2_remove(fs, dpriv, dir, name);
+	int r = dpriv->dead ? -ENOENT : ext2_remove(fs, dpriv, dir, name, want_dir);
 	mutex_unlock(&fs->lock);
 	return r;
 }
+
+static int ext2_unlink(vfs_inode_t *dir, const char *name) { return ext2_remove_name(dir, name, -1); }
 
 /* a moved directory's .. (the block's second entry) names its new parent */
 static void dir_set_dotdot(ext2_fs_t *fs, ext2_inode_priv_t *p, uint32_t parent)
@@ -6163,6 +6167,7 @@ static vfs_iops_t ext2_iops = {
 	.mkdir    = ext2_mkdir,
 	.mknod    = ext2_mknod,
 	.unlink   = ext2_unlink,
+	.remove   = ext2_remove_name,
 	.statfs   = ext2_statfs,
 	.rename   = ext2_rename,
 	.link     = ext2_link,

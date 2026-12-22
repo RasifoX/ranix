@@ -1271,7 +1271,7 @@ static int ent_dir_empty(exfat_fs_t *fs, const dent_t *d)
 	return dir_empty_ent(&t);
 }
 
-static int exfat_unlink(vfs_inode_t *dirv, const char *name)
+static int exfat_remove(vfs_inode_t *dirv, const char *name, int want_dir)
 {
 	int r;
 	exfat_node_t *dir = dir_node(dirv, &r);
@@ -1284,13 +1284,17 @@ static int exfat_unlink(vfs_inode_t *dirv, const char *name)
 	if (r == -EINVAL) r = -ENOENT;
 	mutex_lock(&fs->lock);
 	if (!r) r = dir_find(fs, dir, nm, d);
-	if (!r && (rd16(d->fe + 4) & EX_ATTR_DIR) && !ent_dir_empty(fs, d)) r = -ENOTEMPTY;
+	int isdir = !r && (rd16(d->fe + 4) & EX_ATTR_DIR);
+	if (!r && want_dir >= 0 && want_dir != isdir) r = isdir ? -EISDIR : -ENOTDIR;
+	if (!r && isdir && !ent_dir_empty(fs, d)) r = -ENOTEMPTY;
 	if (!r) r = rm_set(fs, dir, d);
 	if (!r) node_touch(dir);
 	mutex_unlock(&fs->lock);
 	kfree(nm); kfree(d);
 	return r;
 }
+
+static int exfat_unlink(vfs_inode_t *dirv, const char *name) { return exfat_remove(dirv, name, -1); }
 
 /* what rename may do to its target, as Linux: kinds must match, a directory
  * target must be empty */
@@ -1474,6 +1478,7 @@ static vfs_iops_t exfat_iops = {
 	.create   = exfat_create,
 	.mkdir    = exfat_mkdir,
 	.unlink   = exfat_unlink,
+	.remove   = exfat_remove,
 	.rename   = exfat_rename,
 	.rename2  = exfat_rename2,
 	.truncate = exfat_truncate,
