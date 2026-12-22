@@ -939,11 +939,17 @@ static int sig_default_kill(int sig)
 #define SA_NODEFER   0x40000000UL
 #define SA_RESTART   0x10000000UL
 
+/* The length of the instruction that made the call: one for the whole ABI, unless
+ * it goes by the frame's state (ARM and Thumb code: asm/context.h). */
+#ifndef CTX_SYSCALL_INSN_LEN
+#define CTX_SYSCALL_INSN_LEN(tf) ARCH_SYSCALL_INSN_LEN
+#endif
+
 /* Back up over the syscall instruction, so the task enters the call again on its
  * way out of the handler. The argument registers are still as the call found them. */
 static void syscall_rewind(arch_context_t *tf, process_t *p)
 {
-	CTX_SYSCALL_IP(tf) -= ARCH_SYSCALL_INSN_LEN;
+	CTX_SYSCALL_IP(tf) -= CTX_SYSCALL_INSN_LEN(tf);
 	CTX_SYSCALL_RET(tf, CTX_SYSCALL_ROLLBACK(p->last_syscall, p->sys_arg0));
 }
 #define SA_ONSTACK   0x08000000UL
