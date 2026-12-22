@@ -1497,6 +1497,16 @@ static int syscall_events_ipc(long n, const long *a, long *ret)
 	return 1;
 }
 
+/* an ABI from before real-time signals has a second one, for the frame of a
+ * handler without SA_SIGINFO (arch_rt_sigreturn tells the two apart) */
+static inline int is_sigreturn(long n)
+{
+#ifdef SYS_ARCH_SIGRETURN
+	if (n == SYS_ARCH_SIGRETURN) return 1;
+#endif
+	return n == SYS_ARCH_RT_SIGRETURN;
+}
+
 /* The syscall entry from both arches: gate, dispatch by number, then the
  * bookkeeping every return to user mode needs. */
 /* The calls only this arch's ABI still has (open, stat, pipe...): each one
@@ -1610,7 +1620,7 @@ void syscall_handle(arch_context_t *ctx)
 	vfs_file_t *fd0_pin = (!sec_skip && syscall_takes_fd0(n))
 	                    ? fget_raw(task_current()->fds, (int)sargs[0]) : NULL;
 
-	if (!sec_skip && n == SYS_ARCH_RT_SIGRETURN) {
+	if (!sec_skip && is_sigreturn(n)) {
 		/* returns directly (no ret value), but must still clear in_syscall. Its
 		 * exit stop is a tracer's like any other call's: strace pairs entry and
 		 * exit stops by counting, and one missing shifted every later result
