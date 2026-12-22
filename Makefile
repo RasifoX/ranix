@@ -345,6 +345,13 @@ LDFLAGS = -nostdlib $(LDFLAGS_ARCH)
 
 OBJS  = $(SRCS_C:%.c=$(BUILD_DIR)/%.o)
 
+# Library files that not every kernel needs: linked when something calls them, left
+# out when nothing does. No function in them may replace a WEAK one: the linker
+# keeps the weak one then, without a word.
+SRCS_LIB = kernel/lib/poly1305.c kernel/lib/chacha20poly1305.c kernel/lib/blake2s.c kernel/lib/curve25519.c
+OBJS_LIB = $(SRCS_LIB:%.c=$(BUILD_DIR)/%.o)
+LINK_OBJS = $(filter-out $(OBJS_LIB),$(OBJS)) --start-lib $(OBJS_LIB) --end-lib
+
 # /proc/config.gz: the Linux options Ranix answers to (kernel/linux.config) and
 # its architecture's, gzip'ed without a timestamp so the build is reproducible
 IKCONFIG_ARCH = $(if $(filter x86_64,$(ARCH)),X86_64,$(if $(filter mips32,$(ARCH)),MIPS,ARM64))
@@ -1120,7 +1127,7 @@ userspace/test_tls: userspace/test_tls.c $(MBEDTLS_A)
 # left in place booted to nothing, as an incremental build once did (KUYRUK 12-06).
 $(BUILD_DIR)/ranix.stage1.elf: $(OBJS) $(LINKER)
 	@mkdir -p $(dir $@)
-	$(LD) $(LDFLAGS) -T $(LINKER) $(OBJS) -o $@
+	$(LD) $(LDFLAGS) -T $(LINKER) $(LINK_OBJS) -o $@
 
 $(BUILD_DIR)/ksyms.o: $(BUILD_DIR)/ranix.stage1.elf scripts/gen_ksyms.sh
 	sh scripts/gen_ksyms.sh $< $(ARCH) > $(BUILD_DIR)/ksyms_gen.c.tmp && mv $(BUILD_DIR)/ksyms_gen.c.tmp $(BUILD_DIR)/ksyms_gen.c
@@ -1128,7 +1135,7 @@ $(BUILD_DIR)/ksyms.o: $(BUILD_DIR)/ranix.stage1.elf scripts/gen_ksyms.sh
 
 $(TARGET): $(OBJS) $(BUILD_DIR)/ksyms.o $(LINKER)
 	@mkdir -p $(dir $@)
-	$(LD) $(LDFLAGS) -T $(LINKER) $(OBJS) $(BUILD_DIR)/ksyms.o -o $@
+	$(LD) $(LDFLAGS) -T $(LINKER) $(LINK_OBJS) $(BUILD_DIR)/ksyms.o -o $@
 	@if [ "$(ARCH)" = "aarch64" ] && [ "$(BOARD)" != "raspi4" ]; then \
 		llvm-objcopy -O binary $@ $(BUILD_DIR)/ranix.bin; \
 	fi
