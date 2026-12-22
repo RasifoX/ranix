@@ -504,9 +504,9 @@ static long sys_pwrite64(int fd, const void *buf, size_t count, off_t offset)
 /* mremap(MREMAP_MAYMOVE | MREMAP_FIXED): the range moves to new_addr, whatever
  * its size. It used to be taken only when growing and then ignored new_addr, and
  * a same-size move returned old_addr untouched: LTP mremap06 read another page's
- * data through it. A shared file mapping moves as a VMA, pages refault from the
- * file at the same offset; anything else is copied into a mapping of the same
- * protection at new_addr. Linux: EINVAL without MAYMOVE, unaligned, overlap. */
+ * data through it. A shared file mapping and the vDSO move as a VMA, their pages
+ * come again by the same offset; anything else is copied into a mapping of the
+ * same protection at new_addr. Linux: EINVAL without MAYMOVE, unaligned, overlap. */
 static long mremap_fixed(process_t *p, uint64_t old_addr, size_t old_size, size_t new_size,
                          int flags, uint64_t new_addr)
 {
@@ -520,7 +520,7 @@ static long mremap_fixed(process_t *p, uint64_t old_addr, size_t old_size, size_
 	while (v && !(old_addr >= v->vaddr && old_addr < v->vaddr + v->size)) v = v->next;
 	int whole = v && old_addr + old_size <= v->vaddr + v->size;
 	uint32_t vfl = v ? v->flags : 0;
-	int by_vma = whole && v->file && !(vfl & VMA_ANON) && (vfl & VMA_SHARED);
+	int by_vma = whole && ((vfl & VMA_VDSO) || (v->file && !(vfl & VMA_ANON) && (vfl & VMA_SHARED)));
 	/* private anonymous memory: a page never touched is a zero page to come,
 	 * at the new place as at the old, so only the pages there are copied
 	 * (copying every one faulted in all of an untouched reservation) */
@@ -532,11 +532,12 @@ static long mremap_fixed(process_t *p, uint64_t old_addr, size_t old_size, size_
 		f = spin_lock_irq(&vs->fault_lock);
 		v = vs->vmas;   /* again: the lock was dropped */
 		while (v && !(old_addr >= v->vaddr && old_addr < v->vaddr + v->size)) v = v->next;
-		vma_t *n = (v && v->file && old_addr + old_size <= v->vaddr + v->size)
+		vma_t *n = (v && (v->file || (v->flags & VMA_VDSO)) && old_addr + old_size <= v->vaddr + v->size)
 		           ? vma_add_locked(vs, new_addr, new_size, v->flags) : NULL;
 		if (n) {
-			vma_file_attach(n, v->file);
+			if (v->file) vma_file_attach(n, v->file);
 			n->pgoff = v->pgoff + (old_addr - v->vaddr);
+			if (vs->vdso >= old_addr && vs->vdso < old_addr + old_size) vs->vdso += new_addr - old_addr;   /* the image */
 		}
 		spin_unlock_irq(&vs->fault_lock, f);
 		if (!n) return -ENOMEM;
@@ -618,7 +619,7 @@ static long mremap_locked(uint64_t old_addr, size_t old_size, size_t new_size,
 		/* the mappings are read under fault_lock: a sibling's munmap frees them */
 		uint64_t lf = spin_lock_irq(&p->vm->fault_lock);
 		vma_t *v = vma_find_locked(p->vm, old_addr);
-		int have = v != NULL, gap = 0;
+		int have = v != NULL, gap = 0, fixed = v && (v->flags & VMA_VDSO) && new_size > old_size;   /* no more of it to show */
 		/* Linux merges neighbouring anonymous mappings into one; Ranix keeps
 		 * them apart (a grow in place adds one), so the old range may run on
 		 * through mappings that touch: only a gap in it is EFAULT. */
@@ -629,7 +630,7 @@ static long mremap_locked(uint64_t old_addr, size_t old_size, size_t new_size,
 		}
 		spin_unlock_irq(&p->vm->fault_lock, lf);
 		if (!have && !arch_vm_get_paddr(p->vm->root, old_addr) && !swap_pte_at(p->vm, old_addr)) return -EFAULT;
-		if (gap) return -EFAULT;
+		if (gap || fixed) return -EFAULT;
 	}
 	/* a sealed mapping (mseal) neither moves, shrinks nor grows, and a move
 	 * cannot land on one */

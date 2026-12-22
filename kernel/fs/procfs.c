@@ -921,8 +921,7 @@ static void pb_addr(pb_t *b, uint64_t x)
 static const char *vma_name(const vm_space_t *vs, const vma_t *v)
 {
 	uint64_t end = v->vaddr + v->size;
-	if (vs->vdso && v->vaddr == vs->vdso) return "[vdso]";
-	if (vs->vdso && end == vs->vdso) return "[vvar]";
+	if (v->flags & VMA_VDSO) return (v->flags & VMA_NOWRITE) ? "[vvar]" : "[vdso]";
 	if (vs->stack_top && v->vaddr < vs->stack_top && end >= vs->stack_top) return "[stack]";
 	if (v->vaddr < vs->brk && end > vs->start_brk) return "[heap]";
 	return NULL;
