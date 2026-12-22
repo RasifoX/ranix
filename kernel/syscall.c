@@ -1558,6 +1558,17 @@ static int syscall_gate_traced(arch_context_t *ctx, long *n, long *a, long *ret)
 	return g == GATE_TRACE ? 0 : g;
 }
 
+/* A call that is not there is told to the log once per number: a program that
+ * tries a new one and falls back does so again and again. Numbers past the map
+ * share its bits, so nobody fills the log by counting up. */
+static void syscall_missing(long n)
+{
+	static uint64_t said[16];
+	unsigned bit = (unsigned long)n % (64 * (sizeof said / sizeof said[0]));
+	if (__atomic_fetch_or(&said[bit / 64], 1ull << (bit % 64), __ATOMIC_RELAXED) & (1ull << (bit % 64))) return;
+	kprintf(KERN_WARN "syscall: unimplemented %ld (pid=%llu)\n", n, task_current()->pid);
+}
+
 void syscall_handle(arch_context_t *ctx)
 {
 	int64_t ss_s = 0, ss_ns = 0;
@@ -1612,8 +1623,7 @@ void syscall_handle(arch_context_t *ctx)
 	    !syscall_legacy(ctx, n, sargs, &ret) && !syscall_mountapi(n, sargs, &ret) &&
 	    !syscall_numa(n, sargs, &ret) && !syscall_futex2(n, sargs, &ret) &&
 	    !syscall_lsm(n, sargs, &ret) && !syscall_module(n, sargs, &ret)) {
-		kprintf(KERN_WARN "syscall: unimplemented %ld (pid=%llu)\n",
-		        n, task_current()->pid);
+		syscall_missing(n);
 		ret = -ENOSYS;
 	}
 
