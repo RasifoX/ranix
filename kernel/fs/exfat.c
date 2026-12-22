@@ -1469,6 +1469,7 @@ static int exfat_fsync(vfs_inode_t *in)
 static vfs_iops_t exfat_iops = {
 	.fsync    = exfat_fsync,
 	.lookup   = exfat_lookup,
+	.spellings = 1,
 	.readdir  = exfat_readdir,
 	.create   = exfat_create,
 	.mkdir    = exfat_mkdir,

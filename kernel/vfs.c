@@ -53,12 +53,6 @@ uint32_t vfs_inotify_cookie;
 
 static spinlock_t vfs_lock = SPINLOCK_INIT;
 static int dentry_count = 0;
-/* Bumped under vfs_lock by every unlink and rename once the filesystem has
- * taken the name away. A lookup runs unlocked: if this moved meanwhile, what
- * it found may be a name that is gone, and caching it would leave a dentry for
- * it, one that outlives the inode once the file loses its last name (Linux
- * keeps the directory locked across lookup, rename and unlink instead). */
-static uint32_t dentry_names_seq;
 static int dentry_max_val = DENTRY_MAX;
 
 int vfs_dentry_count(void) { return dentry_count; }
@@ -779,12 +773,12 @@ static void dentry_unlink(vfs_dentry_t *d)
 }
 
 /* A leaf no one holds: not a mountpoint or bind root (pins), not a task's root,
- * not open, and its inode a copy lookup can make again. A mount's own root is in
- * no child list (pprev NULL). */
+ * not open, no name of its being asked for or changed, and its inode a copy lookup
+ * can make again. A mount's own root is in no child list (pprev NULL). */
 static int dentry_evictable(vfs_dentry_t *d)
 {
 	vfs_inode_t *in = d->inode;
-	return d->pprev && !d->child && !d->pins && !d->retired && !d->holds &&
+	return d->pprev && !d->child && !d->pins && !d->retired && !d->holds && !d->asked &&
 	       in && in->lookup_copy && !in->open_refs && !in->in_grave && d != root_dentry;
 }
 
@@ -829,6 +823,13 @@ static void dentry_evict(vfs_dentry_t *d)
 	dentry_copy_to_grave(d);
 	dentry_retire(d);
 	dentry_count--;
+}
+
+/* d's name is gone: out of the cache, with all below it. Caller holds vfs_lock. */
+static void dentry_let_go(vfs_dentry_t *d)
+{
+	dentry_drop_below(d);
+	dentry_evict(d);
 }
 
 /* Drop up to want of the oldest evictable dentries, looking at no more than eight
@@ -899,6 +900,7 @@ static vfs_dentry_t *_dentry_create(vfs_dentry_t *parent, const char *name, vfs_
 	d->pprev  = NULL;
 	d->lru_prev = d->lru_next = NULL;
 	d->holds  = 0;
+	d->asked  = 0;
 	d->hnext  = NULL;
 	d->hpprev = NULL;
 
@@ -952,29 +954,191 @@ static void create_test_pause(void)
 	hook_pause(8);
 }
 
-/* dentry_names_seq before a create asks the filesystem: what dentry_cache_new
- * compares against */
-static uint32_t names_seq_now(void)
+/* ── names that change ───────────────────────────────────────
+ * A lookup asks its filesystem without vfs_lock, and so does a remove or a
+ * rename; what the filesystem said or did reaches the dentry cache afterwards.
+ * For the two to agree a name has turns. Whoever takes a name away, or gives it to
+ * another file, holds its turn from before the filesystem is asked until the
+ * cache says the same, and the next one waits. A lookup takes no turn as long as
+ * nobody else does: it notes how many have ended, asks, and only when one is held
+ * by then, or has ended since, waits for a turn of its own and asks again. So no
+ * dentry outlives its name (and the inode, once the file has lost its last name:
+ * a file evicted under a cached name, then thousands of frees of its memory),
+ * and a lookup is not hindered by names that change elsewhere. (Linux keeps the
+ * whole directory locked across each of these.)
+ *
+ * A directory is its filesystem and inode number here: one walk has it by its
+ * dentry, another by a copy of its inode. A task that holds one turn waits for a
+ * second only in a rename, and renames go one at a time. A filesystem is asked
+ * with a turn held, and vfs_lock is taken under one, never the other way round. */
+typedef struct name_turn {
+	const void       *fs;        /* the directory: i_sb and ino */
+	uint64_t          ino;
+	const char       *name;      /* "": all in it (iops->spellings) */
+	process_t        *task;
+	int               held;
+	int               waited;    /* it has slept: those that came later let it go first */
+	volatile int      asleep;
+	struct name_turn *next;      /* in its bucket, oldest first */
+	/* a change's, not a lookup's */
+	vfs_dentry_t     *dir;       /* the directory in the cache, if it is there */
+	vfs_dentry_t     *out;       /* the name's dentries, out of the cache meanwhile */
+} name_turn_t;
+
+#define NAME_BITS  (DHASH_BITS < 10 ? DHASH_BITS : 10)
+#define NAME_SPINS 64            /* looks before a waiter sleeps: most changes take microseconds */
+typedef struct {
+	name_turn_t *turns;      /* held and waited for */
+	uint32_t     ended;      /* changes that ended, of any name that falls here */
+} name_bucket_t;
+static name_bucket_t name_buckets[1u << NAME_BITS];   /* under vfs_lock */
+
+static const char *name_key(const vfs_inode_t *dir, const char *name)
 {
-	return __atomic_load_n(&dentry_names_seq, __ATOMIC_ACQUIRE);
+	return dir->iops && dir->iops->spellings ? "" : name;
 }
 
-/* Cache a name a create just made, as walk_lookup caches one it found: only if
- * no name in the cache was removed or renamed since seq was read before the
- * create, and no remove is under way in parent. Otherwise the name may be gone
- * already (an unlink or rmdir of the same name, racing between the create and
- * here: rmdir takes whatever the name holds by then), and a dentry made now
- * would outlive it, naming the freed inode to every later walk (rmdirrace on
- * Casper: a file evicted under a cached name, then thousands of frees of its
- * memory and a panic in fput). NULL: not cached; the next lookup asks the
- * filesystem again. */
-static vfs_dentry_t *dentry_cache_new(vfs_dentry_t *parent, const char *name, vfs_inode_t *in, uint32_t seq)
+static name_bucket_t *name_bucket(const void *fs, uint64_t ino, const char *key)
+{
+	uint64_t h = (1469598103934665603ULL ^ (uint64_t)(uintptr_t)fs) + ino * 0x9e3779b97f4a7c15ULL;
+	for (; *key; key++) { h ^= (uint8_t)*key; h *= 1099511628211ULL; }   /* FNV-1a */
+	return &name_buckets[(h ^ (h >> 32)) & ((1u << NAME_BITS) - 1)];
+}
+
+static int name_turn_same(const name_turn_t *a, const name_turn_t *b)
+{
+	return a->ino == b->ino && a->fs == b->fs && strcmp(a->name, b->name) == 0;
+}
+
+/* Is the turn t asks for held by another task, or due to one before it? Caller
+ * holds vfs_lock. */
+static int name_turn_taken(const name_bucket_t *b, const name_turn_t *t)
+{
+	int older = 1;
+	for (const name_turn_t *o = b->turns; o; o = o->next) {
+		if (o == t) older = 0;
+		else if ((o->held ? o->task != t->task : older && o->waited) && name_turn_same(o, t)) return 1;
+	}
+	return 0;
+}
+
+static void name_turn_leave(name_bucket_t *b, name_turn_t *t)
+{
+	name_turn_t **pp = &b->turns;
+	while (*pp != t) pp = &(*pp)->next;
+	*pp = t->next;
+	for (name_turn_t *o = b->turns; o; o = o->next) {   /* those asleep look again */
+		if (!o->asleep || !name_turn_same(o, t)) continue;
+		o->asleep = 0;
+		task_wake(o->task);
+	}
+}
+
+/* Wait for the turn on name in dir and hold it. Caller holds vfs_lock (*f its
+ * flags), let go while it waits. name stays readable while the turn is held.
+ * 0, or -EINTR: the task is being killed, and holds nothing. */
+static int name_turn_take(name_turn_t *t, const vfs_inode_t *dir, const char *name, uint64_t *f)
+{
+	*t = (name_turn_t){ .fs = dir->i_sb, .ino = dir->ino, .name = name_key(dir, name), .task = task_current() };
+	name_bucket_t *b = name_bucket(t->fs, t->ino, t->name);
+	name_turn_t **tail = &b->turns;
+	while (*tail) tail = &(*tail)->next;
+	*tail = t;
+	for (int looks = 0; name_turn_taken(b, t); looks++) {
+		if (looks >= NAME_SPINS) t->waited = t->asleep = 1;
+		spin_unlock_irq(&vfs_lock, *f);
+		if (t->asleep) task_sleep_if(t->asleep && !fatal_signal_pending(t->task));
+		else yield();
+		*f = spin_lock_irq(&vfs_lock);
+		if (fatal_signal_pending(t->task)) { name_turn_leave(b, t); return -EINTR; }
+	}
+	t->held = 1;
+	t->asleep = 0;
+	return 0;
+}
+
+/* The holder is done. changed: the name may not be what it was. Caller holds vfs_lock. */
+static void name_turn_end(name_turn_t *t, int changed)
+{
+	name_bucket_t *b = name_bucket(t->fs, t->ino, t->name);
+	if (changed) __atomic_store_n(&b->ended, b->ended + 1, __ATOMIC_RELEASE);
+	name_turn_leave(b, t);
+}
+
+/* How many changes have ended: read before the filesystem is asked to make name in
+ * dir, for dentry_cache_new */
+static uint32_t name_ended(const vfs_inode_t *dir, const char *name)
+{
+	return __atomic_load_n(&name_bucket(dir->i_sb, dir->ino, name_key(dir, name))->ended, __ATOMIC_ACQUIRE);
+}
+
+/* Is a change of key, in directory dir and bucket b, under way? Caller holds vfs_lock. */
+static int name_changing(const name_bucket_t *b, const vfs_inode_t *dir, const char *key)
+{
+	const name_turn_t t = { .fs = dir->i_sb, .ino = dir->ino, .name = key };
+	for (const name_turn_t *o = b->turns; o; o = o->next)
+		if (o->held && name_turn_same(o, &t)) return 1;
+	return 0;
+}
+
+/* name in d, a directory that caches names and has this one not: its filesystem is
+ * asked, and what it has is cached and returned. Caller holds vfs_lock (*f its
+ * flags), let go while the filesystem is asked; d stays in the cache meanwhile,
+ * unless it loses its own name: nothing would find a dentry made under it then, and
+ * the answer is *bare, for the caller alone. NULL without one: no such name, or the
+ * task is being killed. */
+static vfs_dentry_t *name_ask(vfs_dentry_t *d, const char *name, uint64_t *f, vfs_inode_t **bare)
+{
+	vfs_inode_t *dir = d->inode, *in = NULL;
+	vfs_dentry_t *child = NULL;
+	const char *key = name_key(dir, name);
+	name_bucket_t *b = name_bucket(dir->i_sb, dir->ino, key);
+	name_turn_t t;
+	int turn = 0;
+	*bare = NULL;
+	d->asked++;
+	for (;;) {
+		uint32_t ended = b->ended;
+		if (turn || !name_changing(b, dir, key)) {
+			spin_unlock_irq(&vfs_lock, *f);
+			in = dir->iops->lookup(dir, name);
+			*f = spin_lock_irq(&vfs_lock);
+			if (!in || turn || (b->ended == ended && !name_changing(b, dir, key))) break;
+			spin_unlock_irq(&vfs_lock, *f);
+			vfs_inode_free(in);   /* it may name a file that has left this name */
+			in = NULL;
+			*f = spin_lock_irq(&vfs_lock);
+		}
+		if (name_turn_take(&t, dir, name, f) != 0) { walk_fail(EINTR); break; }
+		turn = 1;
+		if ((child = dentry_child_find(d, name))) break;   /* one that waited before this did it */
+	}
+	if (in && d->retired) {
+		*bare = in;
+	} else if (in) {
+		child = dentry_child_find(d, name);   /* another walk may have been quicker */
+		if (!child) child = _dentry_create(d, name, in);
+		if (!child || child->inode != in) vfs_inode_free(in);
+	}
+	if (turn) name_turn_end(&t, 0);
+	d->asked--;
+	return child;
+}
+
+/* Cache a name a create just made, as name_ask caches one it found: only if no
+ * change of it has ended since ended was read before the create (name_ended), and
+ * none is under way. Otherwise the name may be gone already (an unlink or rmdir of
+ * the same name, racing between the create and here: rmdir takes whatever the
+ * name holds by then). NULL: not cached; the next lookup asks the filesystem. */
+static vfs_dentry_t *dentry_cache_new(vfs_dentry_t *parent, const char *name, vfs_inode_t *in, uint32_t ended)
 {
 	create_test_pause();
 	if (!parent || vfs_dentry_is_volatile(parent)) return NULL;
 	uint64_t f = spin_lock_irq(&vfs_lock);
 	vfs_dentry_t *d = NULL;
-	if (seq == dentry_names_seq && !parent->unlinking) {
+	const char *key = name_key(parent->inode, name);
+	const name_bucket_t *b = name_bucket(parent->inode->i_sb, parent->inode->ino, key);
+	if (!parent->retired && b->ended == ended && !name_changing(b, parent->inode, key)) {
 		d = dentry_child_find(parent, name);   /* one dentry per name, as vfs_dentry_create */
 		if (!d) d = _dentry_create(parent, name, in);
 	}
@@ -987,115 +1151,130 @@ static vfs_dentry_t *dentry_cache_new(vfs_dentry_t *parent, const char *name, vf
  * Caller holds vfs_lock. */
 static void dentry_drop_name(vfs_dentry_t *parent, const char *name)
 {
-	for (vfs_dentry_t *d; (d = dentry_child_find(parent, name)); ) {
-		dentry_unlink(d);
-		dentry_drop_below(d);
-		dentry_copy_to_grave(d);
-		dentry_retire(d);
-		dentry_count--;
-	}
+	for (vfs_dentry_t *d; (d = dentry_child_find(parent, name)); ) dentry_let_go(d);
 }
 
-/* A filesystem may free a file's inode inside the remove itself (tmpfs puts a
- * name-less inode in the grave at once). A walk that finds the name in the
- * cache after that, and before the cache drops it, would start too late for the
- * grave to wait on it. So the name leaves the cache first, and no lookup caches
- * it again (parent->unlinking) until the filesystem has answered: a walk then
- * either began before the remove (the grave waits for it) or finds no name.
- * Returns the detached dentries, for names_settle. */
 /* Test kernels only (PR_RANIX_TEST_HOOK bit 4): 200 ms between a rename's
  * filesystem answer and its dentry update, so a walk lands there for certain. */
 static void rename_test_pause(void)
 {
-	process_t *c = task_current();
-	if (!c || !c->vm || !(c->vm->test_hook & 4)) return;
-	uint64_t end = mono_ns() + 200000000ULL;
-	while (mono_ns() < end) task_sleep_until_ns(end);
+	hook_pause(4);
 }
 
-/* The cached dentry of the directory a volatile parent stands for: a walk that
- * found the directory uncached (its lookup raced name changes past its retries)
- * holds a volatile slot, while another walk may have cached the same directory
- * meanwhile, names under it too. Among the children of the slot's real parent,
- * the one with the same inode. NULL: none cached. Caller holds vfs_lock. */
+/* The cached dentry of the directory p stands for: p itself, unless a walk served
+ * it uncached (a volatile slot) or the cache has dropped it since the walk. Then
+ * another walk may have cached the directory again, names under it too: among
+ * the children of the directory above, the one with the same inode number. NULL:
+ * none. Caller holds vfs_lock. */
 static vfs_dentry_t *names_real(vfs_dentry_t *p)
 {
-	if (!p || !vfs_dentry_is_volatile(p)) return p;
+	int vol = vfs_dentry_is_volatile(p);
+	if (!vol && !p->retired) return p;
 	vfs_dentry_t *up = p->parent;
-	if (!up || vfs_dentry_is_volatile(up)) return NULL;
+	if (!up || vfs_dentry_is_volatile(up) || up->retired) return NULL;
+	if (!vol) {
+		vfs_dentry_t *c = dentry_child_find(up, p->name);
+		return c && c->inode && c->inode->ino == p->inode->ino && c->inode->i_sb == p->inode->i_sb ? c : NULL;
+	}
 	for (vfs_dentry_t *c = up->child; c; c = c->next)
 		if (c->inode == p->inode && !c->retired) return c;
 	return NULL;
 }
 
-static vfs_dentry_t *names_detach(vfs_dentry_t *parent, const char *name)
+/* t holds the turn on name in dir (NULL: not in the cache): its dentries leave the
+ * cache until names_settle. A filesystem may free a file's inode inside the remove itself
+ * (tmpfs puts a name-less inode in the grave at once). A walk that found the
+ * name in the cache after that, and before the cache dropped it, would start too
+ * late for the grave to wait on it; now a walk either began before the remove
+ * (the grave waits for it) or waits for the turn. Caller holds vfs_lock. */
+static void names_out(name_turn_t *t, vfs_dentry_t *dir, const char *name)
 {
-	vfs_dentry_t *out = NULL;
-	if (!parent) return NULL;
-	uint64_t f = spin_lock_irq(&vfs_lock);
-	dentry_names_seq++;   /* a volatile parent too: a create racing this caches nothing */
-	int vol = vfs_dentry_is_volatile(parent);
-	vfs_dentry_t *real = names_real(parent);
-	/* the directory's cached names go even when the caller reached it uncached:
-	 * left there, one would outlive the remove and name the freed inode to every
-	 * later walk (rmdirrace on Casper: a cached x under /tmp/rmdirrace while the
-	 * rmdir that took x had walked to the directory uncached) */
-	if (!vol) parent->unlinking++;
-	for (vfs_dentry_t *d; real && (d = dentry_child_find(real, name)); ) {
+	t->dir = dir;
+	if (!dir) return;
+	dir->asked++;
+	for (vfs_dentry_t *d; (d = dentry_child_find(dir, name)); ) {
 		dentry_unlink(d);
-		d->next = out;
-		out = d;
+		d->next = t->out;
+		t->out = d;
 	}
-	spin_unlock_irq(&vfs_lock, f);
-	return out;
 }
 
-/* The filesystem answered: gone, the detached dentries go to the grave (and any
- * cached since, which only vfs_dentry_create can have made); kept, they go back. */
-static void names_settle_locked(vfs_dentry_t *parent, const char *name, vfs_dentry_t *list, int gone)
+/* Caller holds vfs_lock. */
+static int dentry_tree_pinned(vfs_dentry_t *root)
 {
-	if (!parent) return;
-	dentry_names_seq++;
-	int vol = vfs_dentry_is_volatile(parent);
-	while (list) {
-		vfs_dentry_t *d = list;
-		list = d->next;
+	vfs_dentry_t *d = root;
+	for (;;) {
+		if (d->pins) return 1;
+		if (d->child) { d = d->child; continue; }
+		while (d != root && !d->next) d = d->parent;
+		if (d == root) return 0;
+		d = d->next;
+	}
+}
+
+/* Is name in dir a mountpoint? In a directory that caches nothing, a name is kept
+ * only for a mount (walk_kept): one on a file below a cgroup holds the cgroup's
+ * directory too, which an rmdir would otherwise drop from under the mount. Caller
+ * holds vfs_lock. */
+static int name_pinned(vfs_dentry_t *dir, const char *name)
+{
+	vfs_dentry_t *c = dentry_child_find(dir, name);
+	return c && (c->pins || (dir->inode && dir->inode->no_cache && dentry_tree_pinned(c)));
+}
+
+/* Take the turn on name in directory in and its dentries out of the cache, before the
+ * filesystem is asked to take the name away. parent is the dentry a walk found
+ * in by, NULL if that is no longer known. -EBUSY: a mount is on the name; -EINTR:
+ * the task is being killed. */
+static int names_detach(name_turn_t *t, vfs_inode_t *in, vfs_dentry_t *parent, const char *name)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	int r = name_turn_take(t, in, name, &f);
+	vfs_dentry_t *dir = r || !parent ? NULL : names_real(parent);
+	if (dir && name_pinned(dir, name)) {
+		name_turn_end(t, 0);
+		r = -EBUSY;
+	}
+	if (!r) names_out(t, dir, name);
+	spin_unlock_irq(&vfs_lock, f);
+	return r;
+}
+
+/* The filesystem answered. gone: the name's dentries go to the grave; else they
+ * are back where they were. The turn ends. */
+static void names_settle_locked(name_turn_t *t, int gone)
+{
+	vfs_dentry_t *dir = t->dir;
+	for (vfs_dentry_t *d; (d = t->out); ) {
+		t->out = d->next;
 		d->next = NULL;
 		/* a removed name's inode copy goes with it: it was kept for ever (an
 		 * ext2 vnode and its in-core inode per unlink or rmdir, whose dead list
 		 * every later inode allocation walked: 16000 mkdir+rmdir took 0.4 s,
 		 * then 14 s, then 29 s on one mount) */
-		/* kept: back where names_detach took it, unless its inode went meanwhile.
-		 * Two removes of one name detach in turn; the first to reach the
-		 * filesystem takes the name, the other fails and would put back a
-		 * dentry naming the inode the first one freed (rmdirrace on Casper:
-		 * child rmdir won, the parent's rmdir relinked x, every later open of
-		 * x freed the inode's memory again). A disk filesystem's copy carries
-		 * no such mark, and its file says ENOENT once freed (ext2 priv->dead). */
-		int keep = !gone && d->inode && !d->inode->deferred_unlink;
-		if (keep) dentry_link(vol ? d->parent : parent, d);
-		else { dentry_drop_below(d); dentry_copy_to_grave(d); dentry_retire(d); dentry_count--; }
+		if (!gone && !dir->retired && d->inode && !d->inode->deferred_unlink) dentry_link(dir, d);
+		else dentry_let_go(d);
 	}
-	/* gone: whatever is cached under the name now names nothing, a dentry the
-	 * real directory got while the caller held it volatile included */
-	vfs_dentry_t *real = names_real(parent);
-	if (gone && real) dentry_drop_name(real, name);
-	if (!vol) parent->unlinking--;
+	if (dir) {
+		if (gone && *t->name) dentry_drop_name(dir, t->name);   /* one kept for a mount since (walk_kept) */
+		dir->asked--;
+	}
+	name_turn_end(t, 1);
 }
 
-static void names_settle(vfs_dentry_t *parent, const char *name, vfs_dentry_t *list, int gone)
+static void names_settle(name_turn_t *t, int gone)
 {
 	uint64_t f = spin_lock_irq(&vfs_lock);
-	names_settle_locked(parent, name, list, gone);
+	names_settle_locked(t, gone);
 	spin_unlock_irq(&vfs_lock, f);
 }
 
-/* Cache a name just made (seq: names_seq_now() before the create); in is let
- * go unless the cache took it. */
-static void dentry_adopt(vfs_dentry_t *parent, const char *name, vfs_inode_t *in, uint32_t seq)
+/* Cache a name just made (ended: name_ended's before the create); in is let go
+ * unless the cache took it. */
+static void dentry_adopt(vfs_dentry_t *parent, const char *name, vfs_inode_t *in, uint32_t ended)
 {
 	if (!in) return;
-	dentry_cache_new(parent, name, in, seq);
+	dentry_cache_new(parent, name, in, ended);
 	if (!in->cached) vfs_inode_free(in);
 }
 
@@ -1170,19 +1349,6 @@ void vfs_dentry_unpin(vfs_dentry_t *d)
 	uint64_t f = spin_lock_irq(&vfs_lock);
 	d->pins--;
 	spin_unlock_irq(&vfs_lock, f);
-}
-
-/* Caller holds vfs_lock. */
-static int dentry_tree_pinned(vfs_dentry_t *root)
-{
-	vfs_dentry_t *d = root;
-	for (;;) {
-		if (d->pins) return 1;
-		if (d->child) { d = d->child; continue; }
-		while (d != root && !d->next) d = d->parent;
-		if (d == root) return 0;
-		d = d->next;
-	}
 }
 
 /* Free the dentries of a dead mount, depth first but without recursion: a tree
@@ -1914,33 +2080,25 @@ static vfs_dentry_t *walk_lookup(walk_t *w, const char *name)
 		if (w->prev_volatile) { vfs_inode_free(w->prev_volatile); w->prev_volatile = NULL; }
 		return NULL;
 	}
-	vfs_inode_t *dir_inode = d->inode;
+	vfs_inode_t *dir_inode = d->inode, *in;
 	int parent_was_volatile = w->d_is_volatile;
-	int cacheable = !parent_was_volatile && !dir_inode->no_cache, tries = 0;
-again:;
-	uint32_t seq = dentry_names_seq;
-	spin_unlock_irq(&vfs_lock, w->f);
-	/* dir_inode may equal prev_volatile — do NOT free until after lookup */
-	vfs_inode_t *in = dir_inode->iops->lookup(dir_inode, name);
-	/* The parent's volatile inode: kept for "..", else let go (lookup is done with it) */
-	if (w->prev_volatile) {
-		if (parent_was_volatile && w->prev_volatile == dir_inode) walk_vpush(w, dir_inode);
-		else vfs_inode_free(w->prev_volatile);
-		w->prev_volatile = NULL;
-	}
-	w->f = spin_lock_irq(&vfs_lock);
-	if (in && cacheable && (seq != dentry_names_seq || d->unlinking)) {
-		/* an unlink or rename ran meanwhile: the answer may name a file
-		 * that has left this name; ask again (d is real, so it stays).
-		 * Renames that never stop do not hold the walk up: past a few
-		 * tries the answer serves this walk alone, uncached. */
-		if (++tries < 8) {
-			spin_unlock_irq(&vfs_lock, w->f);
-			vfs_inode_free(in);
-			w->f = spin_lock_irq(&vfs_lock);
-			goto again;
-		}
+	int cacheable = !parent_was_volatile && !dir_inode->no_cache;
+	if (cacheable) {
+		child = name_ask(d, name, &w->f, &in);
+		if (w->prev_volatile) { vfs_inode_free(w->prev_volatile); w->prev_volatile = NULL; }
+		if (child) return child;
 		cacheable = 0;
+	} else {
+		spin_unlock_irq(&vfs_lock, w->f);
+		/* dir_inode may equal prev_volatile — do NOT free until after lookup */
+		in = dir_inode->iops->lookup(dir_inode, name);
+		/* The parent's volatile inode: kept for "..", else let go (lookup is done with it) */
+		if (w->prev_volatile) {
+			if (parent_was_volatile && w->prev_volatile == dir_inode) walk_vpush(w, dir_inode);
+			else vfs_inode_free(w->prev_volatile);
+			w->prev_volatile = NULL;
+		}
+		w->f = spin_lock_irq(&vfs_lock);
 	}
 	if (!in) {
 		spin_unlock_irq(&vfs_lock, w->f);
@@ -1950,8 +2108,8 @@ again:;
 	 * /proc): asked for every walk, as the directory wants, but kept as one
 	 * dentry, so a bind mount on it (systemd's ProtectKernelTunables=,
 	 * ProtectHostname=) is found again. */
-	if (!cacheable && !parent_was_volatile && in->dcache_ok) cacheable = 1;
-	if (!cacheable && !parent_was_volatile) {
+	if (dir_inode->no_cache && !parent_was_volatile && in->dcache_ok) cacheable = 1;
+	if (!cacheable && !parent_was_volatile && dir_inode->no_cache) {
 		vfs_dentry_t *k = walk_kept(w, d, name, in);
 		if (k) {
 			vfs_inode_free(in);
@@ -2353,26 +2511,11 @@ vfs_dentry_t *vfs_dentry_child(vfs_dentry_t *dir, const char *name)
 	if (!di || di->no_cache || !di->iops || !di->iops->lookup) return NULL;
 	uint64_t f = spin_lock_irq(&vfs_lock);
 	vfs_dentry_t *c = dentry_child_find(dir, name);
+	vfs_inode_t *in = NULL;
+	if (!c) c = name_ask(dir, name, &f, &in);
 	spin_unlock_irq(&vfs_lock, f);
-	if (c) return c;
-
-	for (int tries = 0; tries < 8; tries++) {
-		uint32_t seq = __atomic_load_n(&dentry_names_seq, __ATOMIC_ACQUIRE);
-		vfs_inode_t *in = di->iops->lookup(di, name);
-		if (!in) return NULL;
-		f = spin_lock_irq(&vfs_lock);
-		if (seq != dentry_names_seq || dir->unlinking) {   /* see dentry_names_seq: ask again */
-			spin_unlock_irq(&vfs_lock, f);
-			vfs_inode_free(in);
-			continue;
-		}
-		c = dentry_child_find(dir, name);
-		if (c) vfs_inode_free(in);
-		else if (!(c = _dentry_create(dir, name, in))) vfs_inode_free(in);   /* unlinked meanwhile */
-		spin_unlock_irq(&vfs_lock, f);
-		return c;
-	}
-	return NULL;
+	if (in) vfs_inode_free(in);
+	return c;
 }
 
 vfs_dentry_t *vfs_dentry_resolve(const char *path)
@@ -2841,10 +2984,11 @@ int vfs_mount_src(const char *path, const char *fstype, void *data, unsigned lon
 	} else {
 		spin_unlock_irq(&vfs_lock, f);
 		uint32_t ctx;
-		vfs_dentry_t *mp = resolve_ctx(path, &ctx);
+		vfs_dentry_t *mp = resolve_ctx_keep(path, &ctx, 1);   /* pinned: no remove comes in between */
 		f = spin_lock_irq(&vfs_lock);
 		mnt->under_id = ctx;
-		if (!mp || vfs_dentry_is_volatile(mp) || !mountpoint_ours(mns, mp, ctx, NULL)) {
+		if (!mp || !mountpoint_ours(mns, mp, ctx, NULL)) {
+			if (mp) mp->pins--;
 			spin_unlock_irq(&vfs_lock, f);
 			if (mnt->kill_sb) mnt->kill_sb(mnt->priv);
 			mount_free(mnt);
@@ -2852,7 +2996,6 @@ int vfs_mount_src(const char *path, const char *fstype, void *data, unsigned lon
 		}
 		mnt->mountpoint  = mp;
 		mnt->orig_inode  = mp->inode;
-		mp->pins++;
 		/* No inode splice: path resolution follows mounts per-namespace
 		 * (follow_mounts). Point the mounted root's parent at the
 		 * mountpoint's parent so ".." crosses back out of the mount. */
@@ -4802,7 +4945,7 @@ static int open_create(const char *path, uid_t uid, gid_t gid, mode_t umask, mod
 	mode_t cmode = prepare_mode(parent->inode, mode, umask);
 	/* /proc, /sys and friends have no create */
 	if (!parent->inode->iops->create) { kfree(dir_path); return -EACCES; }
-	uint32_t seq = names_seq_now();
+	uint32_t ended = name_ended(parent->inode, fname);
 	vfs_inode_t *inode = NULL;
 	const vfs_iops_t *dio = parent->inode->iops;
 	int cr = dir_dead(parent->inode) ? -ENOENT
@@ -4822,7 +4965,7 @@ static int open_create(const char *path, uid_t uid, gid_t gid, mode_t umask, mod
 	/* if a walk cached the new name first, the cache keeps its own copy and the
 	 * file this one (uncached: the file lets it go on close). The cached copy is
 	 * held by nothing here, so an unlink could free it under the file. */
-	*dp = dentry_cache_new(parent, fname, inode, seq);
+	*dp = dentry_cache_new(parent, fname, inode, ended);
 	/* not cached (a remove raced the create): the file still opens, as on Linux
 	 * a file unlinked before open returns; its mount, device and flags are the
 	 * parent's, the directory it was made in */
@@ -5758,12 +5901,12 @@ int vfs_mkdir(const char *path, mode_t mode)
 	if (!parent->inode->iops->mkdir) { kfree(dir_path); return -1; }   /* EPERM, as Linux */
 
 	mode_t cmode = mode & ~fs_umask_of((struct process *)p);
-	uint32_t seq = names_seq_now();
+	uint32_t ended = name_ended(parent->inode, dname);
 	int mr = dir_dead(parent->inode) ? -ENOENT : parent->inode->iops->mkdir(parent->inode, dname, cmode);
 	if (mr != 0) { kfree(dir_path); return mr < -1 ? mr : -1; }   /* a racing mkdir -p needs EEXIST */
 
 	vfs_inode_t *in = parent->inode->iops->lookup(parent->inode, dname);
-	dentry_adopt(parent, dname, in, seq);
+	dentry_adopt(parent, dname, in, ended);
 	if (vfs_inotify_hook && vfs_inotify_users)
 		vfs_inotify_hook(dir_path, 0x00000100 /*IN_CREATE*/ | IN_ISDIR, dname);
 	kfree(dir_path);
@@ -5792,11 +5935,11 @@ int vfs_mkfifo(const char *path, mode_t mode)
 	if (pr) { kfree(dir_path); return pr; }
 
 	mode_t cmode = (prepare_mode(parent->inode, mode & 07777, fs_umask_of((struct process *)p)) & 07777) | S_IFIFO;
-	uint32_t seq = names_seq_now();
+	uint32_t ended = name_ended(parent->inode, fname);
 	int r = dir_dead(parent->inode) ? -ENOENT : parent->inode->iops->mknod(parent->inode, fname, cmode, 0);
 	if (r != 0) { kfree(dir_path); return r; }
 	vfs_inode_t *in = parent->inode->iops->lookup(parent->inode, fname);
-	dentry_adopt(parent, fname, in, seq);
+	dentry_adopt(parent, fname, in, ended);
 	kfree(dir_path);
 	return 0;
 }
@@ -5824,14 +5967,14 @@ int vfs_mkreg(const char *path, mode_t mode)
 	if (!pr) pr = ll_check(parent, LANDLOCK_ACCESS_FS_MAKE_REG);
 	if (pr) { kfree(dir_path); return pr; }
 	mode_t cmode = prepare_mode(parent->inode, mode & 07777, fs_umask_of((struct process *)p));
-	uint32_t seq = names_seq_now();
+	uint32_t ended = name_ended(parent->inode, fname);
 	vfs_inode_t *held = NULL;
 	int r = dir_dead(parent->inode) ? -ENOENT
 	      : dio->create_open && dio->create_release ? dio->create_open(parent->inode, fname, cmode, &held)
 	      : dio->create(parent->inode, fname, cmode);
 	if (r != 0) { kfree(dir_path); return r < -1 ? r : -EIO; }
 	vfs_inode_t *in = parent->inode->iops->lookup(parent->inode, fname);
-	dentry_adopt(parent, fname, in, seq);
+	dentry_adopt(parent, fname, in, ended);
 	if (held) create_unhold(held);
 	if (vfs_inotify_hook) vfs_inotify_hook(dir_path, 0x00000100 /*IN_CREATE*/, fname);
 	kfree(dir_path);
@@ -5866,25 +6009,13 @@ int vfs_mknod(const char *path, mode_t mode, dev_t dev)
 	if (!pr) pr = ll_check(parent, ll_make_right(mode));   /* a unix socket's bind comes here too */
 	if (pr) { kfree(dir_path); return pr; }
 
-	uint32_t seq = names_seq_now();
+	uint32_t ended = name_ended(parent->inode, fname);
 	int r = dir_dead(parent->inode) ? -ENOENT : parent->inode->iops->mknod(parent->inode, fname, mode, dev);
 	if (r != 0) { kfree(dir_path); return r; }
 	vfs_inode_t *in = parent->inode->iops->lookup(parent->inode, fname);
-	dentry_adopt(parent, fname, in, seq);
+	dentry_adopt(parent, fname, in, ended);
 	kfree(dir_path);
 	return 0;
-}
-
-static int dentry_child_pinned(vfs_dentry_t *dir, const char *name)
-{
-	uint64_t f = spin_lock_irq(&vfs_lock);
-	vfs_dentry_t *c = dentry_child_find(dir, name);
-	/* in a directory that caches nothing, a name is kept only for a mount
-	 * (walk_kept): one on a file below a cgroup holds the cgroup's directory
-	 * too, which an rmdir would otherwise drop from under the mount */
-	int pinned = c && (c->pins || (dir->inode && dir->inode->no_cache && dentry_tree_pinned(c)));
-	spin_unlock_irq(&vfs_lock, f);
-	return pinned;
 }
 
 int vfs_unlink(const char *path)
@@ -5921,16 +6052,18 @@ int vfs_remove(const char *path, int want_dir)
 		pr = ll_check(parent, right);
 	}
 	if (pr) { kfree(dir_path); return pr; }
-	if (dentry_child_pinned(parent, fname)) { kfree(dir_path); return -EBUSY; } /* EBUSY */
-	pr = delete_denied(parent->inode, fname);
+	name_turn_t going;
+	pr = names_detach(&going, parent->inode, parent, fname);
 	if (pr) { kfree(dir_path); return pr; }
+	/* what is refused, told and removed from here on is one and the same file */
+	pr = delete_denied(parent->inode, fname);
+	if (pr) { names_settle(&going, 0); kfree(dir_path); return pr; }
 
 	uint32_t isdir = 0;
 	if (vfs_inotify_hook && vfs_inotify_users && parent->inode->iops->lookup) {
 		vfs_inode_t *vi = parent->inode->iops->lookup(parent->inode, fname);
 		if (vi) { isdir = S_ISDIR(vi->mode) ? IN_ISDIR : 0; if (!vi->cached) vfs_inode_free(vi); }
 	}
-	vfs_dentry_t *detached = names_detach(parent, fname);
 	hook_pause(16);   /* test kernels: a second remove of the name lands here */
 	int r = want_dir >= 0 && parent->inode->iops->remove
 	        ? parent->inode->iops->remove(parent->inode, fname, want_dir)
@@ -5938,7 +6071,7 @@ int vfs_remove(const char *path, int want_dir)
 	/* Every filesystem names a missing name -ENOENT; -1 is EPERM. The VFS used to
 	 * guess (a name still there after the call: EPERM), and a name re-created by
 	 * a racing task turned a plain ENOENT into EPERM (rmdirrace on ramfs). */
-	names_settle(parent, fname, detached, r == 0);
+	names_settle(&going, r == 0);
 	if (r == 0 && vfs_inotify_hook) {
 		/* a file's link count changed (IN_ATTRIB), its name went, then the file */
 		if (!isdir && vfs_inotify_users) vfs_inotify_hook(path, IN_ATTRIB, NULL);
@@ -5998,12 +6131,12 @@ int vfs_symlink(const char *target, const char *linkpath)
 
 	vfs_stat_t ls = {0};
 	if (vfs_lstat(linkpath, &ls) == 0) return -EEXIST;   /* filesystems report it as a bare -1 */
-	uint32_t seq = names_seq_now();
+	uint32_t ended = name_ended(parent->inode, fname);
 	int sr = dir_dead(parent->inode) ? -ENOENT : parent->inode->iops->symlink(parent->inode, fname, target);
 	if (sr) return sr < -1 ? sr : -5;
 
 	vfs_inode_t *in = parent->inode->iops->lookup(parent->inode, fname);
-	dentry_adopt(parent, fname, in, seq);
+	dentry_adopt(parent, fname, in, ended);
 	return 0;
 }
 
@@ -6176,32 +6309,32 @@ static int dentry_under(vfs_dentry_t *d, uint64_t ino, vfs_dentry_t *top)
 	return hit;
 }
 
-/* RENAME_EXCHANGE's names after the filesystem swapped them: each cached
- * dentry takes the other's name and parent, tasks standing in either directory
- * follow it, and inotify hears both moves. The two lists were detached before
- * the swap (names_detach), under rename_dir_lock. */
-static void rename_exchange_commit(vfs_dentry_t *op, const char *on, vfs_dentry_t *a,
-                                   vfs_dentry_t *np, const char *nn, vfs_dentry_t *b)
+/* The dentries of a name, out of the cache for a rename, come to be name in dir;
+ * they go if dir is not in the cache (or NULL). Caller holds vfs_lock. */
+static void names_move(vfs_dentry_t *list, vfs_dentry_t *dir, const char *name)
+{
+	for (vfs_dentry_t *d; (d = list); ) {
+		list = d->next;
+		d->next = NULL;
+		int n = 0;
+		while (name[n] && n < 255) n++;
+		memcpy(d->name, name, n);
+		d->name[n] = '\0';
+		if (dir && !dir->retired) dentry_link(dir, d);
+		else dentry_let_go(d);
+	}
+}
+
+/* The filesystem made the rename: the moved dentry takes the target's place, and
+ * what was there goes, or for RENAME_EXCHANGE takes the other's. */
+static void rename_settle(name_turn_t *from, const char *on, name_turn_t *to, const char *nn, int xchg)
 {
 	uint64_t f = spin_lock_irq(&vfs_lock);
-	dentry_names_seq++;
-	struct { vfs_dentry_t *list, *to; const char *name; } mv[2] = { { a, np, nn }, { b, op, on } };
-	for (int k = 0; k < 2; k++) {
-		vfs_dentry_t *list = mv[k].list;
-		while (list) {
-			vfs_dentry_t *d = list;
-			list = d->next;
-			d->next = NULL;
-			int n = 0;
-			while (mv[k].name[n] && n < 254) n++;
-			memcpy(d->name, mv[k].name, n);
-			d->name[n] = '\0';
-			if (mv[k].to && !vfs_dentry_is_volatile(mv[k].to)) dentry_link(mv[k].to, d);
-			else { dentry_drop_below(d); dentry_copy_to_grave(d); dentry_retire(d); dentry_count--; }
-		}
-	}
-	names_settle_locked(op, on, NULL, 0);
-	names_settle_locked(np, nn, NULL, 0);
+	names_move(to->out, xchg ? from->dir : NULL, on);
+	names_move(from->out, to->dir, nn);
+	to->out = from->out = NULL;
+	names_settle_locked(to, 0);
+	names_settle_locked(from, 0);
 	spin_unlock_irq(&vfs_lock, f);
 }
 
@@ -6235,12 +6368,10 @@ static void rename_exchange_notify(const char *old_path, const char *new_path, i
 	}
 }
 
-/* A rename the filesystem made: tasks in a moved directory follow it, inotify
- * hears the move, the target's cached name goes and the moved dentry takes it. */
-static void rename_commit(const char *old_path, const char *new_path, int moving_dir,
-                          const char *old_dir, const char *old_name, const char *new_dir,
-                          const char *new_name, vfs_dentry_t *old_parent, vfs_dentry_t *new_parent,
-                          int same_dir, vfs_dentry_t *tdetached)
+/* A rename the filesystem made: tasks in a moved directory follow it, and inotify
+ * hears the move. */
+static void rename_notify(const char *old_path, const char *new_path, int moving_dir,
+                          const char *old_dir, const char *old_name, const char *new_dir, const char *new_name)
 {
 	if (moving_dir) fs_rename_cwds(fs_root_of(task_current()), old_path, new_path);
 	if (vfs_inotify_hook && vfs_inotify_users) {
@@ -6250,30 +6381,6 @@ static void rename_commit(const char *old_path, const char *new_path, int moving
 		vfs_inotify_hook(new_dir, 0x00000080 /*IN_MOVED_TO*/   | isdir, new_name);
 		/* MOVE_SELF's name is where it went: watches on and under it follow */
 		vfs_inotify_hook(old_path, IN_MOVE_SELF, new_path);
-	}
-	{
-		uint64_t f = spin_lock_irq(&vfs_lock);
-		/* the target's name goes and the moved dentry takes it in one hold of
-		 * the lock: in between, a walk could cache the new name a second time */
-		names_settle_locked(new_parent, new_name, tdetached, 1);
-		dentry_names_seq++;
-		/* detach the moved dentry from its old parent's child list (a volatile
-		 * parent keeps none, and the slot may hold the new parent by now) */
-		vfs_dentry_t *d = old_parent ? dentry_child_find(old_parent, old_name) : NULL;
-		if (d) {
-			int nlen = 0;
-			while (new_name[nlen] && nlen < 254) nlen++;
-			dhash_remove(d);   /* hashed by its name: rehashed under the new one */
-			memcpy(d->name, new_name, nlen);
-			d->name[nlen] = '\0';
-			if (!same_dir) {
-				dentry_unlink(d);
-				dentry_link(new_parent, d);
-			} else {
-				dhash_insert(d);
-			}
-		}
-		spin_unlock_irq(&vfs_lock, f);
 	}
 }
 
@@ -6360,44 +6467,30 @@ int vfs_rename_flags(const char *old_path, const char *new_path, unsigned flags)
 		size_t nl = strlen(new_path);
 		if (strncmp(new_path, old_path, nl) == 0 && old_path[nl] == '/') { ret = -EINVAL; goto out; }
 		if (target_dir && !same_dir && dentry_under(old_parent, tst.ino, old_mnt)) { ret = -EINVAL; goto out; }
-		if (dentry_child_pinned(old_parent, old_name)) { ret = -EBUSY; goto out; }
 	}
-	if (dentry_child_pinned(new_parent, new_name)) { ret = -EBUSY; goto out; }
+	/* one rename at a time takes turns: no two wait for each other's second */
+	name_turn_t from, to;
+	ret = names_detach(&from, old_in, old_vol ? NULL : old_parent, old_name);
+	if (ret) goto out;
+	ret = names_detach(&to, new_in, new_parent, new_name);
+	if (ret) { names_settle(&from, 0); goto out; }
 	/* Linux vfs_rename: may_delete of the source and of a target that exists */
-	if (old_in->iops && new_in->iops) {
-		ret = delete_denied(old_in, old_name);
-		if (!ret) ret = delete_denied(new_in, new_name);
-		if (ret) goto out;
-	}
-
-	if (!old_in->iops || !old_in->iops->rename) { ret = -ENOSYS; goto out; }
-	if (flags && !old_in->iops->rename2) { ret = -EINVAL; goto out; }
-
-	if (xchg) {
-		vfs_dentry_t *a = names_detach(old_parent, old_name);
-		vfs_dentry_t *b = names_detach(new_parent, new_name);
-		ret = dir_dead(new_in) || dir_dead(old_in) ? -ENOENT
-		    : old_in->iops->rename2(old_in, old_name, new_in, new_name, flags);
-		if (ret) {
-			names_settle(new_parent, new_name, b, 0);
-			names_settle(old_parent, old_name, a, 0);
-			goto out;
-		}
-		rename_exchange_commit(old_vol ? NULL : old_parent, old_name, a, new_parent, new_name, b);
-		rename_exchange_notify(old_path, new_path, moving_dir, target_dir, old_dir, old_name, new_dir, new_name);
+	ret = delete_denied(old_in, old_name);
+	if (!ret) ret = delete_denied(new_in, new_name);
+	if (!ret && (!old_in->iops || !old_in->iops->rename)) ret = -ENOSYS;
+	if (!ret && flags && !old_in->iops->rename2) ret = -EINVAL;
+	if (!ret && (dir_dead(new_in) || (xchg && dir_dead(old_in)))) ret = -ENOENT;
+	if (!ret) ret = flags ? old_in->iops->rename2(old_in, old_name, new_in, new_name, flags)
+	                      : old_in->iops->rename(old_in, old_name, new_in, new_name);
+	if (ret) {
+		names_settle(&to, 0);
+		names_settle(&from, 0);
 		goto out;
 	}
-
-	/* an overwritten target's inode may be freed inside the rename: its name
-	 * leaves the cache first (names_detach) */
-	vfs_dentry_t *tdetached = names_detach(new_parent, new_name);
-	ret = dir_dead(new_in) ? -ENOENT
-	    : flags ? old_in->iops->rename2(old_in, old_name, new_in, new_name, flags)
-	    : old_in->iops->rename(old_in, old_name, new_in, new_name);
-	if (ret) names_settle(new_parent, new_name, tdetached, 0);
-	else rename_test_pause();
-	if (ret == 0) rename_commit(old_path, new_path, moving_dir, old_dir, old_name, new_dir, new_name,
-	                            old_vol ? NULL : old_parent, new_parent, same_dir, tdetached);
+	rename_test_pause();
+	if (xchg) rename_exchange_notify(old_path, new_path, moving_dir, target_dir, old_dir, old_name, new_dir, new_name);
+	else rename_notify(old_path, new_path, moving_dir, old_dir, old_name, new_dir, new_name);
+	rename_settle(&from, old_name, &to, new_name, xchg);
 out:
 	if (dir_locked) mutex_unlock(&rename_dir_lock);
 	put_walked(old_in);

@@ -1723,6 +1723,7 @@ static int fat_fsync(vfs_inode_t *in)
 static vfs_iops_t fat_iops = {
 	.fsync    = fat_fsync,
 	.lookup   = fat_lookup,
+	.spellings = 1,
 	.readdir  = fat_readdir,
 	.create   = fat_create,
 	.mkdir    = fat_mkdir,

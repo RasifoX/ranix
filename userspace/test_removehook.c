@@ -3,11 +3,11 @@
 /* Two removes of one name at once: one made slow on purpose between taking the
  * name's dentries out of the cache and asking the filesystem (test kernel:
  * ranix.test_hooks, PR_RANIX_TEST_HOOK bit 16), the other done meanwhile by
- * another process. The second takes the name; the slow one then fails, and
- * must not put the dentry it took back: that dentry names the inode the other
- * remove freed, and every later walk of the name reached freed memory (the
- * rmdirrace crash on Casper: a panic in fput after thousands of frees of one
- * inode). After both, the name is gone and can be made again. rmdir and unlink,
+ * another process. One of them takes the name, the other says ENOENT, and must
+ * not put a dentry back: it would name the inode the first one freed, and every
+ * later walk of the name reached freed memory (the rmdirrace crash on Casper: a
+ * panic in fput after thousands of frees of one inode). After both, the name is
+ * gone and can be made again. rmdir and unlink,
  * in the directory given as argv[1] (tmpfs /dev/shm and ramfs /tmp in the
  * suite). Prints OK or FAIL lines. */
 #define _GNU_SOURCE
@@ -36,18 +36,19 @@ static void one(int dir)
 	struct stat st;
 	CHECK(lstat(name, &st) == 0, "%s: the name is not there", what);   /* cached now */
 	pid_t slow = fork();
-	if (slow == 0) {   /* the slow remove: it loses the race and fails */
+	if (slow == 0) {
 		if (prctl(PR_RANIX_TEST_HOOK, HOOK_REMOVE_PAUSE, 0, 0, 0) != 0) _exit(3);
 		int r = dir ? rmdir(name) : unlink(name);
 		_exit(r == 0 ? 0 : errno == ENOENT ? 1 : 2);
 	}
 	struct timespec ts = { 0, 60 * 1000 * 1000 };   /* the slow one sits in its pause */
 	nanosleep(&ts, NULL);
-	int r = dir ? rmdir(name) : unlink(name);
-	CHECK(r == 0, "%s: the fast remove: %s", what, strerror(errno));
+	int r = dir ? rmdir(name) : unlink(name), err = r ? errno : 0;
 	int ws = 0;
 	waitpid(slow, &ws, 0);
-	CHECK(WIFEXITED(ws) && WEXITSTATUS(ws) == 1, "%s: the slow remove should fail ENOENT (status %d)", what, WEXITSTATUS(ws));
+	int s = WIFEXITED(ws) ? WEXITSTATUS(ws) : -1;
+	CHECK((!err && s == 1) || (err == ENOENT && s == 0),
+	      "%s: one takes the name and the other says ENOENT: the fast one %s, the slow one's status %d", what, strerror(err), s);
 	CHECK(lstat(name, &st) == -1 && errno == ENOENT, "%s: the removed name is still found (a dentry put back over a freed inode)", what);
 	int fd = open(name, O_CREAT | O_EXCL | O_RDWR, 0644);
 	CHECK(fd >= 0, "%s: making the name again: %s", what, strerror(errno));

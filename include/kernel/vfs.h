@@ -262,6 +262,8 @@ typedef struct {
     void              (*release)(struct vfs_inode *in); /* this in-core copy is being freed; may run under vfs_lock */
     struct vfs_file  *(*link_file)(struct vfs_inode *link); /* a link to an open file (procfs fd/N):
                                                               * that file, pinned (fput), or NULL */
+    int               spellings;   /* a file goes by several names here (any case; FAT's short
+                                    * ones): a change of one is waited for by all in the directory */
 } vfs_iops_t;
 
 /* A metadata change. Every chmod, chown, utimens and xattr write comes through
@@ -515,8 +517,8 @@ typedef struct vfs_dentry {
     struct vfs_dentry *lru_prev, *lru_next;   /* cache order, newest first; under vfs_lock */
     uint32_t           holds;    /* open directories standing here: not evicted, and freed
                                   * after the last one closes; under grave_lock */
-    uint32_t           unlinking;   /* removes of a child name in flight: no lookup
-                                     * caches a child meanwhile; under vfs_lock */
+    uint32_t           asked;    /* lookups and changes of names in it under way: not evicted;
+                                  * under vfs_lock */
     struct vfs_dentry *hnext, **hpprev;   /* the (parent, name) hash chain, while in a
                                            * child list; under vfs_lock */
     uint32_t           hval;
