@@ -153,7 +153,8 @@ Your own kernel and initramfs, without a boot loader:
         -kernel build/ranix.elf -initrd my-initramfs.cpio -append "quiet"
 
 This starts faster and needs less memory than GRUB, but there is no
-framebuffer: the console is the serial port.
+framebuffer: the console is the serial port. `tests/smallmemboot.sh` boots a
+`make tinyconfig` kernel this way with 8 MB of memory.
 
 The same through GRUB (as `make iso` does):
 
