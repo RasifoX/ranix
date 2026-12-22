@@ -550,7 +550,6 @@ static long sys_shmctl(int shmid, int cmd, void *buf)
 
 typedef struct {
     int16_t  val;         /* 0..SEMVMX */
-    uint16_t ncnt, zcnt;  /* sleepers waiting for it to grow, to reach 0 */
     int      pid;         /* the last to change it */
 } sem_t;
 
@@ -566,8 +565,7 @@ typedef struct {
     gid_t    cgid;
     int64_t  otime, ctime;
     uint32_t seq;         /* bumped per semget: tells a reused slot from ours */
-    int      wq_ready;
-    wait_queue_t wq;      /* every sleeper on any semaphore of the array */
+    struct sem_wait *waiting;   /* the semops that could not go yet, oldest first */
     sem_t    sems[SEM_NSEMS_MAX];
 } sem_arr_t;
 
@@ -619,9 +617,6 @@ static long sys_semget(key_t key, int nsems, int semflg)
             held += sem_arrs[i].valid && sem_arrs[i].ipc_ns == current_ipc();
         if (held >= SEM_NS_MAX) { spin_unlock_irq(&sem_lock, f); return -ENOSPC; }
     }
-    /* the wait queue survives reuse: a sleeper woken by IPC_RMID may still be
-     * unlinking itself from it */
-    if (!sem_arrs[slot].wq_ready) { wait_queue_init(&sem_arrs[slot].wq); sem_arrs[slot].wq_ready = 1; }
     uint32_t seq = ipc_seq_take(&sem_seq);
     __builtin_memset(sem_arrs[slot].sems, 0, sizeof(sem_arrs[slot].sems));
     sem_arrs[slot].seq    = seq;
@@ -678,6 +673,61 @@ static void sem_undo_clear_locked(int semid, uint32_t seq, int semnum)
             }
 }
 
+/* A semop as it waits. Whoever makes it possible does it, under sem_lock, and
+ * leaves the result here: what the waiter waited for has then happened, whatever
+ * comes next. Ranix woke it to look for itself, so a parent that lowered a
+ * barrier to 0 and removed it sent its children away with EIDRM (dbench). */
+typedef struct sem_wait {
+    struct sem_wait *next;
+    const sembuf_t  *sops;
+    size_t           nsops;
+    int              undo;
+    process_t       *me;
+    int              pid;
+    sem_undo_t      *spare;     /* an undo entry it may take */
+    int              blocked;   /* the op it waits on, for GETNCNT and GETZCNT */
+    long             result;    /* SEM_WAITS until it is done */
+    wait_queue_t     wq;
+} sem_wait_t;
+
+#define SEM_WAITS 1
+
+static long sem_try(sem_arr_t *arr, sem_wait_t *w);
+
+/* A value of arr changed (sem_lock held): do all that can go now, in the order
+ * they came; one that changes a value may let an older one go. */
+static void sem_settle(sem_arr_t *arr)
+{
+    for (sem_wait_t **at = &arr->waiting, *w; (w = *at); ) {
+        long r = sem_try(arr, w);
+        if (r == SEM_WAITS) { at = &w->next; continue; }
+        *at = w->next;
+        w->result = r;
+        wake_up(&w->wq);   /* it cannot leave before sem_lock is ours no more */
+        if (r == 0) at = &arr->waiting;
+    }
+}
+
+/* The array goes (sem_lock held) */
+static void sem_remove(sem_arr_t *arr)
+{
+    arr->valid = 0;
+    for (sem_wait_t *w = arr->waiting, *next; w; w = next) {
+        next = w->next;
+        w->result = -EIDRM;
+        wake_up(&w->wq);
+    }
+    arr->waiting = NULL;
+}
+
+static int sem_waiters(const sem_arr_t *arr, int semnum, int forzero)
+{
+    int n = 0;
+    for (const sem_wait_t *w = arr->waiting; w; w = w->next)
+        n += w->sops[w->blocked].sem_num == semnum && (w->sops[w->blocked].sem_op == 0) == forzero;
+    return n;
+}
+
 /* Make sure p's group has a list (make) and take a hold on it for a new task.
  * A list made now is set on every thread of the group, which shares it. */
 struct sem_undo_list *sem_undo_share(process_t *parent, int make)
@@ -720,97 +770,104 @@ void sem_undo_put(process_t *p)
             arr->sems[i].pid = (int)p->tgid;
             any = 1;
         }
-        if (any) { arr->otime = ipc_now(); wake_up(&arr->wq); }
+        if (any) { arr->otime = ipc_now(); sem_settle(arr); }
     }
     spin_unlock_irq(&sem_lock, f);
     while (u) { sem_undo_t *n = u->next; kfree(u); u = n; }
     kfree(l);
 }
 
-/* semop's wait-and-apply loop; *spare is an undo entry it may take */
-static long sem_op_run(int id, const sembuf_t *sops, size_t nsops, int alter, int undo,
-                       process_t *me, sem_undo_t **spare, uint64_t deadline)
+/* Do w's ops, all or none: 0, SEM_WAITS (w->blocked says on which) or an error.
+ * sem_lock held. */
+static long sem_try(sem_arr_t *arr, sem_wait_t *w)
 {
-    int semid = ipc_id_slot(id);           /* the slot; the id's sequence must stay its array's */
-    uint32_t seq = ipc_id_seq(id);
-    int first = 1;
-    if (semid < 0 || semid >= SEM_MAX) return -EINVAL;
-    while (1) {
-        uint64_t f = spin_lock_irq(&sem_lock);
-        sem_arr_t *arr = &sem_arrs[semid];
-        if (!arr->valid || arr->ipc_ns != current_ipc() || arr->seq != seq) {
-            spin_unlock_irq(&sem_lock, f);
-            return first ? -EINVAL : -EIDRM;   /* removed while we slept */
+    const sembuf_t *sops = w->sops;
+    /* in order on a copy: two ops on one semaphore see each other */
+    int vals[SEM_NSEMS_MAX];
+    for (int i = 0; i < arr->nsems; i++) vals[i] = arr->sems[i].val;
+    for (size_t i = 0; i < w->nsops; i++) {
+        int n = sops[i].sem_num;
+        if (n >= arr->nsems) return -EFBIG;
+        int v = vals[n] + sops[i].sem_op;
+        if (sops[i].sem_op == 0 ? vals[n] != 0 : v < 0) {
+            w->blocked = (int)i;
+            return sops[i].sem_flg & IPC_NOWAIT ? -EAGAIN : SEM_WAITS;
         }
-        first = 0;
-        if (!ipc_may_c(arr->uid, arr->gid, arr->cuid, arr->cgid, arr->mode, alter ? 2 : 4)) {
-            spin_unlock_irq(&sem_lock, f); return -EACCES;
+        if (v > SEMVMX) return -ERANGE;
+        vals[n] = v;
+    }
+    struct sem_undo_list *l = w->undo ? w->me->semundo : NULL;
+    if (l) {
+        /* the adjustments must fit too (Linux: ERANGE past SEMAEM) */
+        int semid = (int)(arr - sem_arrs);
+        sem_undo_t *u = l->head;
+        while (u && !(u->semid == semid && u->seq == arr->seq)) u = u->next;
+        int16_t adj[SEM_NSEMS_MAX];
+        if (u) __builtin_memcpy(adj, u->adj, sizeof(adj)); else __builtin_memset(adj, 0, sizeof(adj));
+        for (size_t i = 0; i < w->nsops; i++) {
+            if (!(sops[i].sem_flg & SEM_UNDO)) continue;
+            int a = adj[sops[i].sem_num] - sops[i].sem_op;
+            if (a < -SEMAEM - 1 || a > SEMAEM) return -ERANGE;
+            adj[sops[i].sem_num] = (int16_t)a;
         }
+        if (!u) {
+            u = w->spare; w->spare = NULL;
+            u->semid = semid; u->seq = arr->seq;
+            u->next = l->head;
+            l->head = u;
+        }
+        __builtin_memcpy(u->adj, adj, sizeof(adj));
+    }
+    for (int i = 0; i < arr->nsems; i++) arr->sems[i].val = (int16_t)vals[i];
+    for (size_t i = 0; i < w->nsops; i++) arr->sems[sops[i].sem_num].pid = w->pid;
+    arr->otime = ipc_now();
+    return 0;
+}
 
-        /* Apply the ops in order to a copy: two ops on one semaphore see each
-         * other, and nothing changes unless all of them can go. */
-        int vals[SEM_NSEMS_MAX];
-        for (int i = 0; i < arr->nsems; i++) vals[i] = arr->sems[i].val;
-        int blocked = -1;
-        for (size_t i = 0; i < nsops; i++) {
-            int n = sops[i].sem_num;
-            if (n >= arr->nsems) { spin_unlock_irq(&sem_lock, f); return -EFBIG; } /* EFBIG */
-            int v = vals[n] + sops[i].sem_op;
-            if (sops[i].sem_op == 0 ? vals[n] != 0 : v < 0) { blocked = (int)i; break; }
-            if (v > SEMVMX) { spin_unlock_irq(&sem_lock, f); return -ERANGE; }   /* ERANGE */
-            vals[n] = v;
-        }
-        if (blocked < 0 && undo) {
-            /* the adjustments must fit too (Linux: ERANGE past SEMAEM) */
-            sem_undo_t *u = me->semundo ? me->semundo->head : NULL;
-            while (u && !(u->semid == semid && u->seq == seq)) u = u->next;
-            int16_t adj[SEM_NSEMS_MAX];
-            if (u) __builtin_memcpy(adj, u->adj, sizeof(adj)); else __builtin_memset(adj, 0, sizeof(adj));
-            for (size_t i = 0; i < nsops; i++) {
-                if (!(sops[i].sem_flg & SEM_UNDO)) continue;
-                int a = adj[sops[i].sem_num] - sops[i].sem_op;
-                if (a < -SEMAEM - 1 || a > SEMAEM) { spin_unlock_irq(&sem_lock, f); return -ERANGE; }
-                adj[sops[i].sem_num] = (int16_t)a;
-            }
-            if (!u && me->semundo) {
-                u = *spare; *spare = NULL;
-                __builtin_memset(u, 0, sizeof(*u));
-                u->semid = semid; u->seq = seq;
-                u->next = me->semundo->head;
-                me->semundo->head = u;
-            }
-            if (u) __builtin_memcpy(u->adj, adj, sizeof(adj));
-        }
-        if (blocked < 0) {
-            for (int i = 0; i < arr->nsems; i++) arr->sems[i].val = (int16_t)vals[i];
-            for (size_t i = 0; i < nsops; i++) arr->sems[sops[i].sem_num].pid = ipc_pid();
-            arr->otime = ipc_now();
-            wake_up(&arr->wq);
-            spin_unlock_irq(&sem_lock, f);
-            return 0;
-        }
-        if (sops[blocked].sem_flg & IPC_NOWAIT) {
-            spin_unlock_irq(&sem_lock, f);
-            return -EAGAIN;
-        }
+/* Wait in arr's line for w to be done, a signal or the deadline (0: none).
+ * sem_lock held, and dropped. */
+static long sem_wait_done(sem_arr_t *arr, sem_wait_t *w, uint64_t deadline, uint64_t f)
+{
+    wait_queue_init(&w->wq);
+    w->result = SEM_WAITS;
+    w->next = NULL;
+    sem_wait_t **at = &arr->waiting;
+    while (*at) at = &(*at)->next;
+    *at = w;
+    while (w->result == SEM_WAITS) {
+        long r = 0;
         /* semtimedop: past its time it gives up, EAGAIN, as Linux */
         if (deadline) {
             int64_t ms, mn;
             mono_time(&ms, &mn);
-            if ((uint64_t)ms * 1000000000ULL + (uint64_t)mn >= deadline) { spin_unlock_irq(&sem_lock, f); return -EAGAIN; }
+            if ((uint64_t)ms * 1000000000ULL + (uint64_t)mn >= deadline) r = -EAGAIN;
         }
-        /* counted for GETNCNT/GETZCNT while asleep; queued before sem_lock
-         * drops, so a change after this wakes us */
-        sem_t *bs = &arr->sems[sops[blocked].sem_num];
-        int forzero = sops[blocked].sem_op == 0;
-        if (forzero) bs->zcnt++; else bs->ncnt++;
-        if (deadline) sleep_on_locked_until_ns(&arr->wq, &sem_lock, f, deadline);
-        else sleep_on_locked(&arr->wq, &sem_lock, f);
+        if (!r && task_has_actionable_signal()) r = -EINTR;
+        if (r) {
+            for (at = &arr->waiting; *at != w; ) at = &(*at)->next;
+            *at = w->next;
+            w->result = r;
+            break;
+        }
+        if (deadline) sleep_on_locked_until_ns(&w->wq, &sem_lock, f, deadline);
+        else sleep_on_locked(&w->wq, &sem_lock, f);
         f = spin_lock_irq(&sem_lock);
-        if (arr->valid && arr->seq == seq) { if (forzero) bs->zcnt--; else bs->ncnt--; }
-        spin_unlock_irq(&sem_lock, f);
-        if (task_has_actionable_signal()) return -EINTR;
     }
+    spin_unlock_irq(&sem_lock, f);
+    return w->result;
+}
+
+static long sem_op_run(int id, sem_wait_t *w, int alter, uint64_t deadline)
+{
+    uint64_t f = spin_lock_irq(&sem_lock);
+    int slot = sem_slot_of(id);
+    if (slot < 0) { spin_unlock_irq(&sem_lock, f); return -EINVAL; }
+    sem_arr_t *arr = &sem_arrs[slot];
+    long r = ipc_may_c(arr->uid, arr->gid, arr->cuid, arr->cgid, arr->mode, alter ? 2 : 4) ? sem_try(arr, w) : -EACCES;
+    if (r == SEM_WAITS) return sem_wait_done(arr, w, deadline, f);
+    if (r == 0 && alter) sem_settle(arr);
+    spin_unlock_irq(&sem_lock, f);
+    return r;
 }
 
 static long sem_timedop(int semid, const sembuf_t *usops, size_t nsops, uint64_t deadline);
@@ -849,8 +906,10 @@ static long sem_timedop(int semid, const sembuf_t *usops, size_t nsops, uint64_t
     }
     sem_undo_t *spare = undo ? kmalloc(sizeof(*spare)) : NULL;
     if (undo && !spare) return -ENOMEM;
-    long r = sem_op_run(semid, sops, nsops, alter, undo, me, &spare, deadline);
-    if (spare) kfree(spare);
+    if (spare) __builtin_memset(spare, 0, sizeof(*spare));
+    sem_wait_t w = { .sops = sops, .nsops = nsops, .undo = undo, .me = me, .pid = ipc_pid(), .spare = spare };
+    long r = sem_op_run(semid, &w, alter, deadline);
+    if (w.spare) kfree(w.spare);
     return r;
 }
 
@@ -920,12 +979,12 @@ static long sys_semctl(int semid, int semnum, int cmd, uint64_t arg)
         arr->sems[semnum].pid = ipc_pid();
         sem_undo_clear_locked(semid, arr->seq, semnum);   /* a set value owes nothing back */
         arr->ctime = ipc_now();
-        wake_up(&arr->wq);   /* sleepers recheck their whole op list */
+        sem_settle(arr);
         break;
     case GETVAL:  ret = arr->sems[semnum].val;  break;
     case GETPID:  ret = arr->sems[semnum].pid;  break;
-    case GETNCNT: ret = arr->sems[semnum].ncnt; break;
-    case GETZCNT: ret = arr->sems[semnum].zcnt; break;
+    case GETNCNT: ret = sem_waiters(arr, semnum, 0); break;
+    case GETZCNT: ret = sem_waiters(arr, semnum, 1); break;
     case GETALL: {
         int16_t vals[SEM_NSEMS_MAX];
         for (int i = 0; i < arr->nsems; i++) vals[i] = arr->sems[i].val;
@@ -948,7 +1007,7 @@ static long sys_semctl(int semid, int semnum, int cmd, uint64_t arg)
         for (int i = 0; i < nsems; i++) arr->sems[i].val = (int16_t)vals[i];
         sem_undo_clear_locked(semid, arr->seq, -1);
         arr->ctime = ipc_now();
-        wake_up(&arr->wq);
+        sem_settle(arr);
         break;
     }
     case IPC_STAT: case SEM_STAT: case SEM_STAT_ANY:
@@ -969,9 +1028,7 @@ static long sys_semctl(int semid, int semnum, int cmd, uint64_t arg)
         break;
     case IPC_RMID:
         if (!ipc_owner(arr->uid, arr->cuid)) { ret = -EPERM; break; }
-        arr->valid = 0;
-        /* a sleeper finds the array gone; nobody else would ever wake it */
-        wake_up(&arr->wq);
+        sem_remove(arr);
         break;
     default:
         ret = -22;
@@ -1006,10 +1063,11 @@ typedef struct sysv_msg {
 typedef struct {
     key_t      key;
     int        removed;      /* IPC_RMID came: sleepers leave with EIDRM */
-    int        refs;         /* sleepers holding it past the lock */
+    int        refs;         /* senders asleep holding it past the lock */
     long       count;
     sysv_msg_t *head, *tail;
-    wait_queue_t snd_wait, rcv_wait;
+    wait_queue_t snd_wait;
+    struct msg_rcv *receivers;   /* asleep, oldest first */
     ipc_namespace_t *ipc_ns;
     uid_t      uid;
     gid_t      gid;
@@ -1021,6 +1079,22 @@ typedef struct {
     uint64_t   qbytes, cbytes;   /* the queue's byte limit, bytes in it */
     uint32_t   seq;              /* its id's sequence number (ipc_buildid) */
 } msgq_t;
+
+/* A msgrcv as it waits, on the sleeper's stack: the sender puts the message in
+ * its hands, under msgq_lock, so an IPC_RMID right after the msgsnd no longer
+ * takes it away, nor a msgrcv that came later (Ranix only woke it to look). */
+typedef struct msg_rcv {
+    struct msg_rcv *next;
+    long            msgtyp;
+    size_t          msgsz;
+    int             msgflg;
+    int             pid;
+    sysv_msg_t     *m;
+    long            err;    /* MSG_WAITS until it has m or an error */
+    wait_queue_t    wq;
+} msg_rcv_t;
+
+#define MSG_WAITS 1
 
 static msgq_t   **msg_tab;
 static int        msg_cap;
@@ -1126,7 +1200,6 @@ again:;
     msgq_t *q = fresh;
     memset(q, 0, sizeof(*q));
     wait_queue_init(&q->snd_wait);
-    wait_queue_init(&q->rcv_wait);
     q->key = key;
     q->ipc_ns = current_ipc();
     q->uid = q->cuid = task_current()->euid; q->gid = q->cgid = task_current()->egid;
@@ -1138,6 +1211,45 @@ again:;
     msg_next_id = -1;
     spin_unlock_irq(&msgq_lock, f);
     return ipc_buildid(q->seq, slot);
+}
+
+/* does msgrcv(msgtyp, msgflg) take a message of this type */
+static int msg_matches(long mtype, long msgtyp, int msgflg)
+{
+    if (msgtyp == 0) return 1;
+    if (msgtyp < 0) return mtype <= -msgtyp;
+    return msgflg & MSG_EXCEPT ? mtype != msgtyp : mtype == msgtyp;
+}
+
+/* w's wait is over (msgq_lock held: it cannot leave before that is dropped) */
+static void msg_rcv_done(msg_rcv_t *w, sysv_msg_t *m, long err)
+{
+    w->m = m;
+    w->err = err;
+    wake_up(&w->wq);
+}
+
+/* Every receiver asleep leaves with err (msgq_lock held) */
+static void msg_receivers_end(msgq_t *q, long err)
+{
+    for (msg_rcv_t *w = q->receivers, *next; w; w = next) { next = w->next; msg_rcv_done(w, NULL, err); }
+    q->receivers = NULL;
+}
+
+/* Give m to the first receiver waiting for its like; 0: there is none. One it is
+ * too long for leaves with E2BIG and the next is asked, as Linux. msgq_lock held. */
+static int msg_hand_over(msgq_t *q, sysv_msg_t *m)
+{
+    for (msg_rcv_t **at = &q->receivers, *w; (w = *at); ) {
+        if (!msg_matches(m->mtype, w->msgtyp, w->msgflg)) { at = &w->next; continue; }
+        *at = w->next;
+        if (m->len > w->msgsz && !(w->msgflg & MSG_NOERROR)) { msg_rcv_done(w, NULL, -E2BIG); continue; }
+        q->rtime = ipc_now();
+        q->lrpid = w->pid;
+        msg_rcv_done(w, m, 0);
+        return 1;
+    }
+    return 0;
 }
 
 static long sys_msgsnd(int msqid, const void *msgp, size_t msgsz, int msgflg)
@@ -1158,15 +1270,14 @@ static long sys_msgsnd(int msqid, const void *msgp, size_t msgsz, int msgflg)
         if (!ipc_may_c(q->uid, q->gid, q->cuid, q->cgid, q->mode, 2)) { spin_unlock_irq(&msgq_lock, f); kfree(m); return -EACCES; }
         /* room in bytes and in messages, both counted against msg_qbytes (Linux msg_fits) */
         if (q->cbytes + msgsz <= q->qbytes && (uint64_t)q->count + 1 <= q->qbytes) {
-            if (q->tail) q->tail->next = m; else q->head = m;
-            q->tail = m;
-            q->count++;
-            q->cbytes += msgsz;
             q->stime = ipc_now();
             q->lspid = ipc_pid();
-            /* under the lock: past it an IPC_RMID with no sleeper frees q (the
-             * order msgq_lock, then the wait queue's, is sleep_on_locked's) */
-            wake_up(&q->rcv_wait);
+            if (!msg_hand_over(q, m)) {
+                if (q->tail) q->tail->next = m; else q->head = m;
+                q->tail = m;
+                q->count++;
+                q->cbytes += msgsz;
+            }
             spin_unlock_irq(&msgq_lock, f);
             return 0;
         }
@@ -1186,10 +1297,7 @@ static sysv_msg_t *msgq_pick(msgq_t *q, long msgtyp, int msgflg, sysv_msg_t **pr
 {
     sysv_msg_t *best = NULL, *bprev = NULL, *prev = NULL;
     for (sysv_msg_t *m = q->head; m; prev = m, m = m->next) {
-        int match = msgtyp == 0 ? 1
-                  : msgtyp > 0 ? ((msgflg & MSG_EXCEPT) ? m->mtype != msgtyp : m->mtype == msgtyp)
-                  : m->mtype <= -msgtyp;
-        if (!match) continue;
+        if (!msg_matches(m->mtype, msgtyp, msgflg)) continue;
         if (msgtyp >= 0) { best = m; bprev = prev; break; }
         if (!best || m->mtype < best->mtype) { best = m; bprev = prev; }
     }
@@ -1226,6 +1334,38 @@ static long msgrcv_copy(int msqid, void *msgp, size_t msgsz, long msgtyp, int ms
     return r;
 }
 
+/* m, taken from the queue, to its receiver: a fault copying it out loses it, as Linux's */
+static long msg_copy_out(sysv_msg_t *m, void *msgp, size_t msgsz)
+{
+    size_t copy = m->len > msgsz ? msgsz : m->len;
+    long r = (long)copy;
+    if (copy_to_user(msgp, &m->mtype, sizeof(long)) != 0 ||
+        (copy && copy_to_user((char *)msgp + sizeof(long), m->data, copy) != 0)) r = -EFAULT;
+    kfree(m);
+    return r;
+}
+
+/* Wait in q's line for a message, the queue's end or a signal. msgq_lock held,
+ * and dropped; q is not looked at once w has left its line. */
+static void msg_rcv_wait(msgq_t *q, msg_rcv_t *w, uint64_t f)
+{
+    wait_queue_init(&w->wq);
+    msg_rcv_t **at = &q->receivers;
+    while (*at) at = &(*at)->next;
+    *at = w;
+    while (w->err == MSG_WAITS) {
+        if (task_has_actionable_signal()) {
+            for (at = &q->receivers; *at != w; ) at = &(*at)->next;
+            *at = w->next;
+            w->err = -EINTR;
+            break;
+        }
+        sleep_on_locked(&w->wq, &msgq_lock, f);
+        f = spin_lock_irq(&msgq_lock);
+    }
+    spin_unlock_irq(&msgq_lock, f);
+}
+
 static long sys_msgrcv(int msqid, void *msgp, size_t msgsz, long msgtyp, int msgflg)
 {
     if (msqid < 0 || (long)msgsz < 0) return -EINVAL;
@@ -1245,22 +1385,17 @@ static long sys_msgrcv(int msqid, void *msgp, size_t msgsz, long msgtyp, int msg
             q->cbytes -= m->len;
             q->rtime = ipc_now();
             q->lrpid = ipc_pid();
-            wake_up(&q->snd_wait);   /* under the lock, as msgsnd's */
+            /* under the lock: past it an IPC_RMID with no sleeper frees q (the
+             * order msgq_lock, then the wait queue's, is sleep_on_locked's) */
+            wake_up(&q->snd_wait);
             spin_unlock_irq(&msgq_lock, f);
-            /* taken: a fault copying it out loses it, as Linux's */
-            size_t copy = m->len > msgsz ? msgsz : m->len;
-            long r = (long)copy;
-            if (copy_to_user(msgp, &m->mtype, sizeof(long)) != 0 ||
-                (copy && copy_to_user((char *)msgp + sizeof(long), m->data, copy) != 0)) r = -EFAULT;
-            kfree(m);
-            return r;
+            return msg_copy_out(m, msgp, msgsz);
         }
         if (msgflg & IPC_NOWAIT) { spin_unlock_irq(&msgq_lock, f); return -ENOMSG; }
-        q->refs++;
-        sleep_on_locked(&q->rcv_wait, &msgq_lock, f);
-        f = spin_lock_irq(&msgq_lock);
-        if (msgq_unhold(q, f)) return -EIDRM;
-        if (task_has_actionable_signal()) return -EINTR;
+        msg_rcv_t w = { .msgtyp = msgtyp, .msgsz = msgsz, .msgflg = msgflg, .pid = ipc_pid(), .err = MSG_WAITS };
+        msg_rcv_wait(q, &w, f);
+        if (w.m) return msg_copy_out(w.m, msgp, msgsz);
+        if (w.err != -EAGAIN) return w.err;   /* EAGAIN: IPC_SET, the permissions may be others */
     }
 }
 
@@ -1311,8 +1446,8 @@ static long sys_msgctl(int msqid, int cmd, void *buf)
         msg_tab[slot] = NULL;
         q->removed = 1;
         int held = q->refs;
-        wake_up(&q->snd_wait);   /* the sleepers leave with EIDRM; the last frees it */
-        wake_up(&q->rcv_wait);
+        msg_receivers_end(q, -EIDRM);
+        wake_up(&q->snd_wait);   /* the senders leave with EIDRM; the last frees it */
         spin_unlock_irq(&msgq_lock, f);
         if (!held) msgq_free(q);
         return 0;
@@ -1341,6 +1476,7 @@ static long sys_msgctl(int msqid, int cmd, void *buf)
         q->mode   = (q->mode & ~0777) | (int)(ds.msg_perm.mode & 0777);
         q->qbytes = ds.msg_qbytes;
         q->ctime  = ipc_now();
+        msg_receivers_end(q, -EAGAIN);
         wake_up(&q->snd_wait);   /* a larger limit may let a sender in */
         spin_unlock_irq(&msgq_lock, f);
         return 0;
@@ -2156,7 +2292,7 @@ static void ipc_ns_destroy(ipc_namespace_t *ns)
 
     f = spin_lock_irq(&sem_lock);
     for (int i = 0; i < SEM_MAX; i++)
-        if (sem_arrs[i].valid && sem_arrs[i].ipc_ns == ns) sem_arrs[i].valid = 0;
+        if (sem_arrs[i].valid && sem_arrs[i].ipc_ns == ns) sem_remove(&sem_arrs[i]);
     spin_unlock_irq(&sem_lock, f);
 
     mq_ns_drop(ns);
@@ -2168,7 +2304,7 @@ static void ipc_ns_destroy(ipc_namespace_t *ns)
         for (int i = 0; i < msg_cap && !q; i++)
             if (msg_tab[i] && msg_tab[i]->ipc_ns == ns) { q = msg_tab[i]; msg_tab[i] = NULL; q->removed = 1; }
         int held = q ? q->refs : 0;
-        if (q) { wake_up(&q->snd_wait); wake_up(&q->rcv_wait); }
+        if (q) { msg_receivers_end(q, -EIDRM); wake_up(&q->snd_wait); }
         spin_unlock_irq(&msgq_lock, f);
         if (!q) break;
         if (!held) msgq_free(q);
