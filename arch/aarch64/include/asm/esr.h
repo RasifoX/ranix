@@ -8,7 +8,8 @@
 /* ESR_EL1, what an exception was for (Arm ARM, D17.2.37): the class in bits
  * 31:26, IL in bit 25, and the class's own syndrome below. */
 
-#define ESR_EC(esr)   ((uint32_t)((esr) >> 26) & 0x3F)
+#define ESR_EC_SHIFT  26
+#define ESR_EC(esr)   ((uint32_t)((esr) >> ESR_EC_SHIFT) & 0x3F)
 #define ESR_EC_MASK   (0x3FUL << 26)
 #define ESR_IL        (1UL << 25)
 

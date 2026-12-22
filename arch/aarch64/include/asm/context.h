@@ -7,20 +7,16 @@
 
 #include <uapi/types.h>
 
-/*
- * offsets used by exceptions_asm.S (hardcoded):
- *   0   x0-x30
- *   248 sp
- *   256 elr
- *   264 spsr
- *   total size: 272 bytes (aligned to 16)
- * The FP/SIMD registers are not in it: they are the task's (arch/aarch64/fpsimd.c).
- */
+/* What exceptions_asm.S saves of the code it interrupts, or of a task that gives the
+ * CPU up inside the kernel (then only x19-x30, sp, elr and spsr are filled in). Its
+ * offsets are in asm/offsets.h; the size is a multiple of 16, as sp has to be. The
+ * FP/SIMD registers are not in it: they are the task's (arch/aarch64/fpsimd.c). */
 typedef struct {
 	uint64_t regs[31];
 	uint64_t sp;
 	uint64_t elr;
 	uint64_t spsr;
+	uint64_t link[2];   /* a frame record, {x29, elr} of what was interrupted; zero from user mode */
 } arch_context_t;
 
 #define ARCH_SPSR_KERNEL_TASK  0x00000005UL  /* EL1h, DAIF=0 */

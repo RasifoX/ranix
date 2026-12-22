@@ -7,6 +7,7 @@
 #include <kernel/lib/string.h>
 #include <kernel/proc.h>
 #include <kernel/errno.h>
+#include <asm/cpu.h>
 #include <asm/cpufeature.h>
 #include <asm/io.h>
 
@@ -42,7 +43,7 @@ void arch_yield(void)
 {
 	process_t *c = task_current();
 	if (c) c->yielding = 1;
-	__asm__ volatile("svc #0");
+	arch_switch_out();
 }
 
 void arch_cpu_init(void)

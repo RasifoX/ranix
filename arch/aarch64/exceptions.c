@@ -7,6 +7,7 @@
 #include <kernel/proc.h>
 #include <kernel/hal.h>
 #include <kernel/extable.h>
+#include <kernel/irq.h>
 #include <kernel/ptrace.h>
 #include <kernel/syscall.h>
 #include <kernel/mm/vm.h>
@@ -14,6 +15,20 @@
 #include <asm/cpufeature.h>
 #include <asm/mmu.h>
 #include <asm/esr.h>
+#include <asm/offsets.h>
+
+#define AT(type, field, offset) _Static_assert(__builtin_offsetof(type, field) == (offset), #type "." #field ": asm/offsets.h")
+AT(cpu_context_t, current, CPU_CURRENT);
+AT(cpu_context_t, irq_stack, CPU_IRQ_STACK);
+AT(cpu_context_t, need_resched, CPU_NEED_RESCHED);
+AT(process_t, ctx, TASK_CTX);
+AT(arch_context_t, regs[19], FRAME_X19);
+AT(arch_context_t, regs[30], FRAME_LR);
+AT(arch_context_t, sp, FRAME_SP);
+AT(arch_context_t, elr, FRAME_PC);
+AT(arch_context_t, spsr, FRAME_PSTATE);
+AT(arch_context_t, link, FRAME_LINK);
+_Static_assert(sizeof(arch_context_t) == FRAME_SIZE && !(FRAME_SIZE & 15), "FRAME_SIZE: asm/offsets.h");
 
 void exceptions_init(void)
 {
@@ -180,14 +195,17 @@ void sync_dispatch(arch_context_t *tf)
 	__asm__ volatile("mrs %0, far_el1" : "=r"(far));
 	uint32_t ec = ESR_EC(esr);
 	int resolved = -1;
+	process_t *p = task_current();   /* none yet for a fault early in the boot */
 
 	/* The exception level it came from (SPSR) decides, NOT the ELR's value: a
 	 * kernel control-flow corruption can branch to a low (user-range) address,
 	 * and that EL1 fault must panic, not kill whatever process runs. */
-	if (CTX_FROM_USER(tf)) task_current()->uctx = tf;
+	if (CTX_FROM_USER(tf)) p->uctx = p->ctx = tf;
 
 	if (ec == EC_IABT_EL0 || ec == EC_DABT_EL0 || ec == EC_DABT_EL1) {
+		arch_context_t *ctx = p ? p->ctx : NULL;
 		resolved = abort_resolve(tf, esr, far);
+		if (p) p->ctx = ctx;     /* a wait for the disk in there left its own */
 		if (resolved == 0) return;
 	}
 	if (CTX_FROM_USER(tf)) {
@@ -201,6 +219,18 @@ void sync_dispatch(arch_context_t *tf)
 		return;
 	}
 	panic_report(ec_name(ec), tf);
+}
+
+/* An interrupt. While its handlers run the task's context is the frame it came in on,
+ * where the tick looks for what it interrupted; then it is again what the code that
+ * goes on left there. */
+void irq_entry(arch_context_t *tf)
+{
+	process_t *p = task_current();
+	arch_context_t *ctx = p->ctx;
+	p->ctx = tf;
+	irq_dispatch(0);
+	p->ctx = ctx;
 }
 
 /* An exception no vector is meant to take: an SError (the machine's own report
