@@ -131,7 +131,7 @@ static long sys_create_ruleset(const struct landlock_ruleset_attr *uattr, size_t
 	if (!f) { kfree(in); kfree(rs); return -ENOMEM; }
 	memset(f, 0, sizeof *f);
 	f->inode = in;
-	f->flags = O_RDWR | O_CLOEXEC;
+	f->flags = O_RDWR;
 	process_t *p = task_current();
 	int fd = fd_alloc(p->fds, f);
 	if (fd < 0) { kfree(f); kfree(in); kfree(rs); return fd == -1 ? -ENOMEM : fd; }

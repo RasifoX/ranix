@@ -948,7 +948,7 @@ static int sock_to_fd(socket_t *s, int sflags)
     memset(f, 0, sizeof(*f));
     f->inode    = in;
     f->refcount = 0;   /* fd_alloc takes the +1, like vfs_open; a single close() then frees */
-    if (sflags & SOCK_NONBLOCK) f->flags |= O_NONBLOCK;
+    f->flags    = O_RDWR | (sflags & SOCK_NONBLOCK ? O_NONBLOCK : 0);   /* fdopen(3) asks F_GETFL which way it is open */
 
     process_t *p = task_current();
     int fd = fd_alloc(p->fds, f);

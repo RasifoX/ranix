@@ -84,6 +84,10 @@
 #ifndef O_CLOEXEC
 #define O_CLOEXEC   0x80000
 #endif
+/* What an open acts on and is then done with: the open file does not keep them,
+ * so F_GETFL and /proc/PID/fdinfo never show them, whichever call opened it.
+ * O_CLOEXEC is the descriptor's, kept in its table. */
+#define O_OPEN_ONLY (O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC | O_CLOEXEC)
 /* f_flags of an anonymous-inode file (eventfd, timerfd, signalfd, epoll,
  * inotify): Linux opens them O_RDWR, plus O_NONBLOCK if asked. */
 #define anon_file_flags(fl) (O_RDWR | ((fl) & O_NONBLOCK))

@@ -1373,8 +1373,7 @@ static long proc_fd_reopen(const char *kp, int flags, int pipes_only)
 	if (!f) { fput(of); return -ENOMEM; }
 	memset(f, 0, sizeof(*f));
 	f->inode = of->inode;
-	/* what stays with the open file; O_CLOEXEC is the fd's, set below */
-	f->flags = flags & ~(02000000 | O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC);
+	f->flags = flags & ~O_OPEN_ONLY;   /* O_CLOEXEC is the fd's, set below */
 	/* the same file on the same mount: its st_dev (fstat), read-only mount,
 	 * name and root, and its own hold on the block device (file_free drops it) */
 	f->mnt_flags   = of->mnt_flags;

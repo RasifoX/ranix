@@ -4653,7 +4653,7 @@ vfs_file_t *vfs_file_reopen(vfs_file_t *of, int flags)
 	if (!f) return NULL;
 	memset(f, 0, sizeof(*f));   /* pos, lpath, at, the counted flags: none of of's */
 	f->inode       = of->inode;
-	f->flags       = flags & ~(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC);
+	f->flags       = flags & ~O_OPEN_ONLY;
 	f->mnt_flags   = of->mnt_flags;
 	f->sdev        = of->sdev;
 	f->opened_root = of->opened_root;
@@ -5076,7 +5076,7 @@ static int open_install(fd_table_t *fds, vfs_dentry_t *d, vfs_inode_t *inode, in
 	if (!f) return -ENOMEM;
 	memset(f, 0, sizeof(*f));
 	f->inode    = inode;
-	f->flags    = flags & ~O_CLOEXEC; /* cloexec is per-fd, stored in fd_table */
+	f->flags    = flags & ~O_OPEN_ONLY;   /* fops->open below is given them all */
 	f->mnt_flags = mflags | (d && vfs_dentry_readonly(d) ? MS_RDONLY : 0);
 	f->refcount = 0; /* incremented by fd_alloc */
 	f->bdev     = d ? dentry_bdev_get(d) : NULL;

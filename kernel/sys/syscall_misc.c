@@ -1533,13 +1533,10 @@ static long sys_splice(int fd_in, off_t *off_in, int fd_out, off_t *off_out,
 	process_t *p = task_current();
 	vfs_file_t *fi = fget(p->fds, fd_in);
 	vfs_file_t *fo = fget(p->fds, fd_out);
-	/* the access mode counts first for every file but a socket's (which carries
-	 * none), as Linux's do_splice checks FMODE_READ/FMODE_WRITE before anything
-	 * else: a directory or an inotify descriptor as the target is EBADF */
-#define SPLICE_MODED(f) ((f)->inode && !vfs_file_is_socket(f))
-	int bad = !fi || !fo || (SPLICE_MODED(fi) && (fi->flags & 3) == O_WRONLY) ||
-	          (SPLICE_MODED(fo) && (fo->flags & 3) == O_RDONLY);
-#undef SPLICE_MODED
+	/* the access mode counts first, as Linux's do_splice checks FMODE_READ and
+	 * FMODE_WRITE before anything else: a directory or an inotify descriptor as
+	 * the target is EBADF */
+	int bad = !fi || !fo || (fi->flags & 3) == O_WRONLY || (fo->flags & 3) == O_RDONLY;
 	/* a file with no inode of its own (epoll, eventfd, timerfd, signalfd, a
 	 * pidfd, io_uring...) has no splice_read or splice_write: EINVAL, as Linux,
 	 * at once. Ranix went on to wait on the empty pipe at the other end, for

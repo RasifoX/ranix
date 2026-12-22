@@ -403,6 +403,7 @@ RL=$(timeout 120 /bin/test_rename_vleak 2>&1); echo "$RL" | grep -v "^OK$" | sed
 check "c-rename-vleak" "OK" "$(echo "$RL" | last)"
 check "c-unlinkopen" "OK"   "$(timeout 10 /bin/test_unlinkopen 2>/dev/null)"
 check "c-openflags"  "OK"   "$(timeout 10 /bin/test_openflags 2>/dev/null)"
+check "c-getflags"   "OK"   "$(timeout 20 /bin/test_getflags 2>&1 | last)"
 check "c-rename2"    "OK"   "$(timeout 10 /bin/test_rename2 2>/dev/null)"
 check "c-mmapshared" "OK"   "$(timeout 10 /bin/test_mmapshared 2>/dev/null)"
 check "c-devshare"   "OK"   "$(timeout 10 /bin/test_devshare 2>/dev/null)"
