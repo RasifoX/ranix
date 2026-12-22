@@ -386,8 +386,8 @@ static int spin_site_slot(spinlock_t *l)
 		int s = (int)((h >> 55) + k) % SPIN_SITE_SLOTS;
 		spinlock_t *cur = spin_site[s].lock;
 		if (cur == l) return s;
-		if (!cur && atomic_cmpxchg64((volatile uint64_t *)&spin_site[s].lock, 0,
-		                             (uint64_t)(uintptr_t)l) == 0)
+		if (!cur && __atomic_compare_exchange_n(&spin_site[s].lock, &cur, l, 0,
+		                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
 			return s;
 		if (spin_site[s].lock == l) return s;
 	}
