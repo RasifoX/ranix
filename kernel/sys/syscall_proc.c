@@ -147,7 +147,7 @@ static long sys_unshare(unsigned long flags)
 	}
 	if (flags & CLONE_NEWNET) {
 		/* moves the caller into a new network namespace (only loopback) */
-		net_namespace_t *ns = net_ns_create();
+		net_namespace_t *ns = net_ns_create(p->user_ns);
 		if (!ns) return -ENOMEM;
 		net_ns_put(p->net_ns);
 		p->net_ns = ns;

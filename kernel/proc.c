@@ -543,7 +543,7 @@ static int fork_namespaces(process_t *child, process_t *parent, uint64_t clone_f
 		child->mnt_ns = mnt_ns_get(parent->mnt_ns);
 	}
 	if (clone_flags & CLONE_NEWNET) {
-		child->net_ns = net_ns_create();
+		child->net_ns = net_ns_create(child->user_ns);
 		if (!child->net_ns) return -1;
 	} else {
 		child->net_ns = net_ns_get(parent->net_ns);

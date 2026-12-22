@@ -213,7 +213,7 @@ static void net_ns_reap(void)
     }
 }
 
-net_namespace_t *net_ns_create(void)
+net_namespace_t *net_ns_create(struct user_namespace *owner)
 {
     net_namespace_t *ns = kmalloc(sizeof(*ns));
     if (!ns) return NULL;
@@ -224,7 +224,7 @@ net_namespace_t *net_ns_create(void)
     ns->unix_reg_cap = UNIX_REG_FIRST;
     ns->refcount = 1;
     ns->inum     = ns_inum_alloc();
-    ns->owner = user_ns_get(current_user_ns());   /* unshare(USER|NET): the new user ns */
+    ns->owner = user_ns_get(owner);
     /* IPv4's all/default settings are inherited from the first namespace, as
      * Linux does with net.core.devconf_inherit_init_net at 0 (LTP clone09) */
     ns->conf_all_tag     = init_net_ns.conf_all_tag;

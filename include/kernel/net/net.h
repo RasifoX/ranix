@@ -230,7 +230,7 @@ net_namespace_t *current_net_ns(void);
 int net_capable(net_namespace_t *ns, int cap);
 net_namespace_t *net_ns_get(net_namespace_t *ns);
 void             net_ns_put(net_namespace_t *ns);
-net_namespace_t *net_ns_create(void);   /* new ns with its own loopback */
+net_namespace_t *net_ns_create(struct user_namespace *owner);   /* new, with its own loopback; owner's root runs it */
 
 struct vfs_file;
 net_namespace_t *nsfile_to_net(struct vfs_file *f);
