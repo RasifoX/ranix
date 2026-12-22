@@ -425,7 +425,7 @@ typedef struct vfs_inode {
     void        *i_sb;      /* per-mount superblock (tmpfs/overlay); NULL otherwise */
     uint32_t     refcount;
     uint32_t     open_refs;       /* live open file descriptions referencing this inode */
-    struct process *vol_task;     /* whose syscall-end list holds it (vol_lock), or NULL:
+    struct process *vol_task;     /* whose syscall-end list holds it (grave_lock), or NULL:
                                    * a free by any task takes it off that list */
     uint32_t     deferred_unlink; /* no name left; evict once out of every file and walk */
     uint8_t      linkable;  /* an O_TMPFILE file opened without O_EXCL: linkat may give it a name (Linux I_LINKABLE) */
@@ -733,10 +733,10 @@ typedef struct vfs_deferred {
 } vfs_deferred_t;
 void       vfs_defer(vfs_deferred_t *d);
 void       vfs_inode_orphan(vfs_inode_t *in);
+void       vfs_inode_put(vfs_inode_t *in);     /* an open (open_refs) lets go; the last one frees */
 int        vfs_dir_dead(const vfs_inode_t *dir);   /* its name is gone (rmdir): no new names, no listing */  /* last name gone: iops->evict follows, in time */
 struct process;
 void       vfs_walk_done(struct process *p);
-void       vfs_volatile_release(struct process *p);
 void       vfs_task_exit(struct process *p);
 int        vfs_ll_check_file(vfs_file_t *f, uint64_t want);   /* Landlock on an open file, by its path */
 int        vfs_ll_check_dentry(vfs_dentry_t *d, uint64_t want);

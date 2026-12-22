@@ -451,7 +451,7 @@ static void kswapd(void)
 long swap_test_hook_set(uint64_t on)
 {
 	process_t *p = task_current();
-	if (!cmdline_has("ranix.test_hooks") || on > 63 || !p || !p->vm) return -EINVAL;
+	if (!cmdline_has("ranix.test_hooks") || on > 127 || !p || !p->vm) return -EINVAL;
 	if (on & 32) heap_test_selflink();
 	p->vm->test_hook = (uint32_t)on;
 	return 0;

@@ -1570,8 +1570,7 @@ void syscall_handle(arch_context_t *ctx)
 	if (task_current()->asess && !sec_skip && (ret == -EROFS || ret == -ENETUNREACH))
 		asess_note_refusal(task_current(), n, ret == -EROFS ? ASESS_RULE_FS : ASESS_RULE_NET);
 
-	vfs_walk_done(task_current());
-	vfs_volatile_release(task_current());
+	vfs_task_exit(task_current());
 	slowsys_exit(n, ret, sargs, ss_s, ss_ns);
 	CTX_SYSCALL_RET(ctx, ret);
 	task_current()->ctx = ctx;

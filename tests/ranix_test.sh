@@ -1375,6 +1375,7 @@ check "c-nodeattr"        "OK"                 "$(timeout 30 /bin/test_nodeattr 
 check "c-fifoleak-ext2"   "OK"                 "$(timeout 60 /bin/test_fifoleak /mnt2 2>&1 | last)"
 check "c-dentrydup-ext2"  "OK"                 "$(timeout 60 /bin/test_dentrydup /mnt2 3 2>&1 | last)"
 check "c-dentrydup-tmp"   "OK"                 "$(timeout 60 /bin/test_dentrydup /tmp 2 2>&1 | last)"
+check "c-walkfree"        "OK"                 "$(timeout 60 /bin/test_walkfree 3 2>&1 | last)"
 # fsync, rename and overwrite promises under four writers; /mnt also commits through its jbd2 log
 check "ext4-log-active"   "yes"                "$(dmesg | grep -q 'ext2: log active' && echo yes)"
 check "c-fscrash-log-1k"  "OK"                 "$(mkdir -p /mnt/fsc; timeout 40 /bin/test_fscrash smoke /mnt/fsc 3 2>&1 | tail -1 | cut -c1-2; rm -rf /mnt/fsc)"

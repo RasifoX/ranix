@@ -192,14 +192,12 @@ int vfs_inode_removexattr(vfs_inode_t *in, const char *name)
 	return -ENODATA;
 }
 
-/* Free an in-core inode no dentry, pipe or static table owns. A filesystem
- * that tracks its copies hears of it through iops->release, so this is the one
- * way to free a lookup's result. */
-static void volatile_forget(vfs_inode_t *in);
-void vfs_inode_free(vfs_inode_t *in)
+/* Free an inode the caller has claimed (inode_claim), or has to itself. A
+ * filesystem that tracks its copies hears of it through iops->release, so this
+ * is the one way to free a lookup's result. */
+static void inode_free_claimed(vfs_inode_t *in)
 {
-	if (!in || in->cached || in->static_inode) return; /* cached=1: owned by dentry tree, pipe, or static */
-	volatile_forget(in);           /* freed by hand: not again at syscall exit */
+	if (in->static_inode) return;
 	/* An inode whose own private pointer is no heap block, though it says it
 	 * owns it: in is not an inode any more (freed, its memory someone else's).
 	 * Report who freed it and leave it alone rather than free foreign memory. */
@@ -228,6 +226,49 @@ void vfs_inode_free(vfs_inode_t *in)
 typedef struct { vfs_inode_t *in; vfs_dentry_t *de; vfs_deferred_t *call; vfs_inode_t *fr; } grave_t;
 
 static spinlock_t grave_lock = SPINLOCK_INIT;
+
+/* ── an inode is freed by one owner ──────────────────────────
+ * What can keep an inode: the dentry cache or its filesystem (cached), open
+ * files (open_refs), the grave (in_grave), and the syscall whose walk found it
+ * uncached (vol_task: on that task's list, freed at the syscall's end if nothing
+ * else has it by then). Each lets go under grave_lock, and in that same section
+ * finds out whether it was the last. If it was, it claims the inode there: off
+ * the task's list it goes, so nobody else reaches it, and only then, with the
+ * lock dropped, is it freed. Dropping a hold in one section and judging in
+ * another leaves a gap in which a second one can judge the same.
+ *
+ * Taking an open (open_refs + 1) needs no lock: whoever does it has the inode
+ * by one of the holds above, or by a walk the grave waits for.
+ *
+ * Lock order: vfs_lock, a filesystem's directory lock, then grave_lock. No
+ * other lock is taken inside grave_lock, and nothing is allocated or freed. */
+
+/* in goes off the list of the syscall that found it. Caller holds grave_lock. */
+static void vol_remove_locked(process_t *p, vfs_inode_t *in)
+{
+	for (int i = 0; i < p->nvol; i++)
+		if (p->vol_pending[i] == in) { p->vol_pending[i] = p->vol_pending[--p->nvol]; break; }
+	in->vol_task = NULL;
+}
+
+/* The caller has let go of in: 1 when nothing else keeps it, and then it is the
+ * caller's alone, to free once the lock is dropped. Caller holds grave_lock. */
+static int inode_claim(vfs_inode_t *in)
+{
+	if (in->open_refs || in->cached || in->in_grave) return 0;
+	if (in->vol_task) vol_remove_locked(in->vol_task, in);
+	return 1;
+}
+
+/* Free an inode the caller has to itself: a lookup's answer it did not pass on. */
+void vfs_inode_free(vfs_inode_t *in)
+{
+	if (!in || in->cached || in->static_inode) return; /* cached=1: owned by dentry tree, pipe, or static */
+	uint64_t f = spin_lock_irq(&grave_lock);
+	if (in->vol_task) vol_remove_locked(in->vol_task, in);
+	spin_unlock_irq(&grave_lock, f);
+	inode_free_claimed(in);
+}
 
 /* Where an open directory stands: its dentry (held, see dentry_hold) and the
  * mounts the walk that opened it came in through, innermost last, so that ".."
@@ -262,17 +303,15 @@ static void grave_free(grave_t g)
 		/* a walk that got this far opened it: the last close comes back here */
 		uint64_t f = spin_lock_irq(&grave_lock);
 		int opened = in->open_refs != 0;
-		if (opened) in->in_grave = 0;
-		spin_unlock_irq(&grave_lock, f);
+		in->in_grave = 0;
+		/* the filesystem frees it, not vfs_inode_free, and has it cached until
+		 * then: the grave was what kept it, so the claim looks past cached */
 		if (!opened) {
+			if (in->vol_task) vol_remove_locked(in->vol_task, in);
 			in->in_grave = 7;        /* poison: a later retire of freed memory shows */
-			/* the filesystem frees it (kfree, not vfs_inode_free): off any
-			 * task's syscall-end list first, or that list keeps a pointer to
-			 * memory the next allocation reuses (a tmpfs name's inode, then a
-			 * socket's, freed at the walker's syscall end: LTP sendmsg02) */
-			volatile_forget(in);
-			in->iops->evict(in);
 		}
+		spin_unlock_irq(&grave_lock, f);
+		if (!opened) in->iops->evict(in);
 	}
 	while (g.de) {
 		vfs_dentry_t *d = g.de;
@@ -285,11 +324,11 @@ static void grave_free(grave_t g)
 		vfs_inode_t *in = g.fr;
 		g.fr = in->grave_next;
 		uint64_t f = spin_lock_irq(&grave_lock);
-		int opened = in->open_refs != 0;
 		in->in_grave = 0;
 		in->cached = 0;
+		int mine = inode_claim(in);
 		spin_unlock_irq(&grave_lock, f);
-		if (!opened) vfs_inode_free(in);
+		if (mine) inode_free_claimed(in);
 	}
 	/* last: a filesystem freed here may be what the inodes above evicted into */
 	while (g.call) {
@@ -515,30 +554,26 @@ static int dir_dead(const vfs_inode_t *dir)
 
 int vfs_dir_dead(const vfs_inode_t *dir) { return dir_dead(dir); }
 
-/* A file lets go of its inode. Returns 1 when the caller must free the inode:
- * this was the last open, no dentry holds it (cached 0) and the grave does not
- * take it. The count and the cached test are one step under grave_lock: the
- * dentry cache drops an inode (grave_free: cached = 0, then free unless open)
- * under the same lock, so exactly one of the two frees it. (Unlocked, a close
- * that took open_refs to 0 and only then read cached could see the 0 the cache
- * had just written after freeing it, and free it again: "kfree bad ptr", with
- * the freed inode's memory already someone else's.) */
-static int vfs_inode_drop_open(vfs_inode_t *in)
+/* An open lets go of its inode (a file's last close, an open that failed), and
+ * frees it if that was the last hold (see inode_claim); a nameless one goes to
+ * the grave. */
+void vfs_inode_put(vfs_inode_t *in)
 {
-	if (!in) return 0;
+	if (!in) return;
 	uint64_t f = spin_lock_irq(&grave_lock);
 	if (in->open_refs == 0) {                   /* a file that never counted as an open */
-		int free_it = !in->cached;
+		int mine = inode_claim(in);
 		spin_unlock_irq(&grave_lock, f);
-		return free_it;
+		if (mine) inode_free_claimed(in);
+		return;
 	}
 	int last = atomic_sub_fetch32((volatile uint32_t *)&in->open_refs, 1) == 0;
 	int orphan = in->iops && in->iops->evict && in->deferred_unlink;
 	if (last && orphan) inode_retire_if_idle(in);
-	int free_it = last && !orphan && !in->cached;
+	int mine = last && !orphan && inode_claim(in);
 	spin_unlock_irq(&grave_lock, f);
 	if (orphan) grave_advance();
-	return free_it;
+	if (mine) inode_free_claimed(in);
 }
 
 /* ── permission check ────────────────────────────────────── */
@@ -1333,7 +1368,7 @@ void vfs_root_dup(vfs_dentry_t *d)
 void vfs_root_put(vfs_dentry_t *d)
 {
 	if (!d) return;
-	if (vfs_inode_drop_open(d->inode)) vfs_inode_free(d->inode);
+	vfs_inode_put(d->inode);
 	dentry_unhold(d);
 }
 
@@ -1364,15 +1399,13 @@ void vfs_dentry_free_tree(vfs_dentry_t *root, int free_inodes)
 		vfs_dentry_t *up = d == root ? NULL : d->parent;
 		dentry_unlink(d);
 		if (free_inodes && d->inode) {
-			/* as in vfs_inode_drop_open: cached and open_refs are decided
-			 * together under grave_lock, so this and a last close never both
-			 * free the inode (lock order vfs_lock -> grave_lock, as dentry_retire) */
+			/* the tree lets go: an open file or the grave may still have it */
 			vfs_inode_t *in = d->inode;
 			uint64_t g = spin_lock_irq(&grave_lock);
 			if (!in->static_inode) in->cached = 0;   /* a fixed one stays, in other mounts too */
-			int free_it = !in->open_refs;
+			int mine = inode_claim(in);
 			spin_unlock_irq(&grave_lock, g);
-			if (free_it) vfs_inode_free(in);
+			if (mine) inode_free_claimed(in);
 		}
 		dentry_retire(d);
 		dentry_count--;
@@ -1723,47 +1756,27 @@ static vfs_dentry_t *volatile_slot(void)
  * Now the walk notes each one here, and the syscall's end frees every one no
  * open took (open_refs) and nobody freed meanwhile (vfs_inode_free takes it
  * off the list), as the grave decides for a dropped dentry's inode. */
-/* The lists and each inode's vol_task change only under vol_lock. An inode on
- * one task's list can be freed by another task: a walk's inode is the
- * filesystem's, and an unlink elsewhere drops it. The free took it off only
- * its own task's list, so the walker's kept a stale pointer, and at its
- * syscall's end freed whatever had been made at that address since: a socket's
- * inode in use (LTP sendmsg02: a client's sendto waited on a full queue while
- * the server unlinked and re-made the name; "kfree bad ptr ... by fput"). */
-static spinlock_t vol_lock = SPINLOCK_INIT;
-
-static void vol_remove_locked(process_t *p, vfs_inode_t *in)
-{
-	for (int i = 0; i < p->nvol; i++)
-		if (p->vol_pending[i] == in) { p->vol_pending[i] = p->vol_pending[--p->nvol]; break; }
-	in->vol_task = NULL;
-}
-
+/* The lists and each inode's vol_task change only under grave_lock: an inode on
+ * one task's list can be freed by another (a walk's inode is the filesystem's,
+ * and an unlink elsewhere drops it), which takes it off as it claims it. */
 static void volatile_pending(vfs_inode_t *in)
 {
 	process_t *p = task_current();
 	if (!p || !in) return;
-	uint64_t f = spin_lock_irq(&vol_lock);
+	uint64_t f = spin_lock_irq(&grave_lock);
 	if (in->vol_task == NULL && p->nvol < (int)(sizeof p->vol_pending / sizeof p->vol_pending[0])) {
 		p->vol_pending[p->nvol++] = in;
 		in->vol_task = p;
 	}
 	/* already on a list (this task's, or another's that will free it), or the
 	 * list full (a syscall of 32+ walks): the rest stay the caller's, as before */
-	spin_unlock_irq(&vol_lock, f);
-}
-
-/* in is being freed: off whichever task's list holds it */
-static void volatile_forget(vfs_inode_t *in)
-{
-	uint64_t f = spin_lock_irq(&vol_lock);
-	if (in->vol_task) vol_remove_locked(in->vol_task, in);
-	spin_unlock_irq(&vol_lock, f);
+	spin_unlock_irq(&grave_lock, f);
 }
 
 /* At syscall exit and task exit (not at vfs_walk_done's other calls: an open
  * that may block leaves the walk early while its syscall still uses what it
  * resolved). */
+static void vfs_volatile_release(process_t *p);
 void vfs_task_exit(process_t *p)
 {
 	/* the list first: while p still counts as walking, the grave frees none
@@ -1772,22 +1785,21 @@ void vfs_task_exit(process_t *p)
 	vfs_walk_done(p);
 }
 
-void vfs_volatile_release(process_t *p)
+static void vfs_volatile_release(process_t *p)
 {
 	if (!p->nvol) return;   /* only p adds to its list */
 	for (;;) {
-		/* taken off the list under the lock: from then on no other free finds
-		 * it there, and one still on it has not been freed by anyone */
-		uint64_t vf = spin_lock_irq(&vol_lock);
-		if (!p->nvol) { spin_unlock_irq(&vol_lock, vf); break; }
+		/* one still on the list has not been claimed by anyone; once off it,
+		 * it is not looked at again unless this claimed it */
+		uint64_t f = spin_lock_irq(&grave_lock);
+		if (!p->nvol) { spin_unlock_irq(&grave_lock, f); break; }
 		vfs_inode_t *in = p->vol_pending[p->nvol - 1];
 		vol_remove_locked(p, in);
-		spin_unlock_irq(&vol_lock, vf);   /* not held with grave_lock: vfs_inode_free takes vol_lock */
-		uint64_t f = spin_lock_irq(&grave_lock);
-		int keep = in->open_refs != 0 || in->cached || in->in_grave;
+		int mine = inode_claim(in);
 		spin_unlock_irq(&grave_lock, f);
+		hook_pause(64);   /* test kernels: whatever is decided above holds however long this takes */
 		if (p->resolved.inode == in) p->resolved.inode = NULL;
-		if (!keep) vfs_inode_free(in);
+		if (mine) inode_free_claimed(in);
 	}
 }
 
@@ -4584,7 +4596,7 @@ static void open_count_writer(vfs_inode_t *in, vfs_file_t *f)
 static void open_fail(vfs_inode_t *in, vfs_file_t *f)
 {
 	if (f->write_counted) atomic_sub_fetch32((volatile uint32_t *)&in->write_refs, 1);
-	vfs_inode_drop_open(in);
+	vfs_inode_put(in);
 	file_free(f);
 }
 
@@ -4624,8 +4636,7 @@ void fput(vfs_file_t *f)
 	}
 	else if (f->path_held && f->inode->fops->path_release) f->inode->fops->path_release(f);
 	deny_write_end(f);
-	if (vfs_inode_drop_open(f->inode))
-		vfs_inode_free(f->inode);
+	vfs_inode_put(f->inode);
 	file_free(f);
 }
 
@@ -4656,7 +4667,7 @@ vfs_file_t *vfs_file_reopen(vfs_file_t *of, int flags)
 	atomic_fetch_add32((volatile uint32_t *)&f->inode->open_refs, 1);
 	vfs_fops_t *ops = f->inode->fops;
 	if (ops && ops->open && ops->open(f->inode, f, f->flags) != 0) {
-		vfs_inode_drop_open(f->inode);
+		vfs_inode_put(f->inode);
 		if (f->bdev) block_fs_put(f->bdev);
 		mount_writer_drop(f);
 		mount_unhold(f->mnt);
@@ -5080,7 +5091,7 @@ static int open_install(fd_table_t *fds, vfs_dentry_t *d, vfs_inode_t *inode, in
 	/* held from here; only an open that may block for good (FIFO, device) leaves the walk */
 	atomic_fetch_add32((volatile uint32_t *)&inode->open_refs, 1);
 	if (tmpfile) vfs_inode_orphan(inode);   /* nameless: it goes with its last file, a failed open below included */
-	if (open_write_refused(inode, flags, opath)) { vfs_inode_drop_open(inode); file_free(f); return -ETXTBSY; }
+	if (open_write_refused(inode, flags, opath)) { vfs_inode_put(inode); file_free(f); return -ETXTBSY; }
 	if (!S_ISREG(inode->mode) && !S_ISDIR(inode->mode)) vfs_walk_done(task_current());
 	{ int lb = open_lease_break(inode, flags, opath); if (lb) { open_fail(inode, f); return lb; } }
 
@@ -5090,7 +5101,7 @@ static int open_install(fd_table_t *fds, vfs_dentry_t *d, vfs_inode_t *inode, in
 		if (!orc) f->path_held = 1;
 	}
 	if (orc != 0) {
-		vfs_inode_drop_open(inode);
+		vfs_inode_put(inode);
 		file_free(f);
 		return orc;
 	}
@@ -5336,7 +5347,7 @@ int vfs_lease_break_truncate(vfs_inode_t *in)
 	atomic_fetch_add32((volatile uint32_t *)&in->open_refs, 1);
 	vfs_walk_done(task_current());
 	int r = lease_break_inner(in, 1, 0);
-	if (vfs_inode_drop_open(in)) vfs_inode_free(in);
+	vfs_inode_put(in);
 	return r;
 }
 
@@ -5611,8 +5622,7 @@ void vfs_file_put(vfs_file_t *f)
 		}
 		else if (f->path_held && f->inode->fops->path_release) f->inode->fops->path_release(f);
 		deny_write_end(f);
-		if (vfs_inode_drop_open(f->inode))
-			vfs_inode_free(f->inode);
+		vfs_inode_put(f->inode);
 		file_free(f);
 	}
 }

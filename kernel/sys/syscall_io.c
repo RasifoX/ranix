@@ -1394,7 +1394,7 @@ static long proc_fd_reopen(const char *kp, int flags, int pipes_only)
 	if (fd < 0) {
 		vfs_inode_t *in = f->inode;          /* a pipe's close clears f->inode */
 		if (!orc && ops && ops->close) ops->close(f);
-		if (!anon) atomic_sub_fetch32((volatile uint32_t *)&in->open_refs, 1);
+		if (!anon) vfs_inode_put(in);        /* the file may have been closed meanwhile */
 		if (f->bdev) block_put(f->bdev);
 		kfree(f);
 		return fd == -1 ? -12 : fd;

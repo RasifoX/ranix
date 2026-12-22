@@ -546,8 +546,7 @@ static long anon_file_install(vfs_inode_t *in, vfs_file_t *f, int cloexec)
     atomic_fetch_add32((volatile uint32_t *)&in->open_refs, 1);
     int fd = fd_alloc(p->fds, f);
     if (fd < 0) {
-        atomic_sub_fetch32((volatile uint32_t *)&in->open_refs, 1);
-        in->iops->evict(in);
+        vfs_inode_put(in);   /* nameless: it goes with its last open */
         kfree(f);
         return fd == -1 ? -12 : fd;
     }
