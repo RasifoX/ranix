@@ -1453,9 +1453,10 @@ static long sys_close_range(unsigned int first, unsigned int last, unsigned int 
 	return 0;
 }
 
-static long sys_lseek(int fd, off_t off, int whence)
+/* the new position, or an error: 64 bits on every CPU, which a long is not */
+static off_t sys_lseek(int fd, off_t off, int whence)
 {
-	return (long)vfs_seek(fd, off, whence);
+	return vfs_seek(fd, off, whence);
 }
 
 /* the attributes of an open file; of the current directory for AT_FDCWD */

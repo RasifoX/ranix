@@ -109,7 +109,7 @@ static long sys_readv(int fd, const iovec_t *iov, int cnt);
 static long sys_open(const char *path, int flags, mode_t mode);
 static long sys_openat(int dirfd, const char *path, int flags, mode_t mode);
 static long sys_close(int fd);
-static long sys_lseek(int fd, off_t off, int whence);
+static off_t sys_lseek(int fd, off_t off, int whence);
 static long sys_fstat(int fd, linux_stat_t *st);
 
 /* VMAs describe the address space, not a single thread, so they live on the
@@ -1120,7 +1120,10 @@ static int syscall_files(long n, const long *a, long *ret)
 	case SYS_ARCH_QUOTACTL:    *ret = sys_quotactl((unsigned int)a[0], (const char*)a[1], (uint32_t)a[2], (void*)a[3]); break;
 	case SYS_ARCH_ACCT:        *ret = sys_acct((const char*)a[0]); break;
 	case SYS_ARCH_QUOTACTL_FD: *ret = sys_quotactl_fd((unsigned int)a[0], (unsigned int)a[1], (uint32_t)a[2], (void*)a[3]); break;
-	case SYS_ARCH_LSEEK:   *ret = sys_lseek((int)a[0], (off_t)a[1], (int)a[2]); break;
+	case SYS_ARCH_LSEEK: {   /* the position moves even where a long cannot say it (Linux) */
+		off_t at = sys_lseek((int)a[0], (off_t)a[1], (int)a[2]);
+		*ret = (long)at == at ? (long)at : -EOVERFLOW;
+		break; }
 	case SYS_ARCH_IOCTL:   *ret = sys_ioctl((int)a[0], (uint32_t)a[1], (uint64_t)a[2]); break;
 	case SYS_ARCH_DUP:     *ret = sys_dup((int)a[0]); break;
 	case SYS_ARCH_DUP3:    *ret = sys_dup3((int)a[0], (int)a[1], (int)a[2]); break;
