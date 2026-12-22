@@ -1466,6 +1466,9 @@ cmdlinedoc:
 	@sh tests/cmdline_doc.sh
 .PHONY: cmdlinedoc
 
+# the AEAD, hash and key exchange of kernel/lib, built twice: with 128-bit integers and without
+HOST_CRYPTO_SRCS = kernel/lib/chacha20.c kernel/lib/poly1305.c kernel/lib/chacha20poly1305.c kernel/lib/blake2s.c kernel/lib/curve25519.c
+
 hostpowertest:
 	@mkdir -p $(BUILD_DIR)/host
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_sleep.c kernel/lib/sleep_math.c -o $(BUILD_DIR)/host/sleep && $(BUILD_DIR)/host/sleep $(CASPER_DSDT)
@@ -1477,6 +1480,9 @@ hostpowertest:
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_tcpmss.c -o $(BUILD_DIR)/host/tcpmss && $(BUILD_DIR)/host/tcpmss
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_avl.c kernel/lib/avl.c -o $(BUILD_DIR)/host/avl && $(BUILD_DIR)/host/avl
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_crc32c.c kernel/lib/crc32c.c -o $(BUILD_DIR)/host/crc32c && $(BUILD_DIR)/host/crc32c
+	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_crypto.c $(HOST_CRYPTO_SRCS) -o $(BUILD_DIR)/host/crypto && $(BUILD_DIR)/host/crypto
+	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -U__SIZEOF_INT128__ -I. -Iinclude tests/host_crypto.c $(HOST_CRYPTO_SRCS) -o $(BUILD_DIR)/host/crypto32 && $(BUILD_DIR)/host/crypto32
+	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/crypto_ct.sh
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_ext4csum.c kernel/fs/ext4_csum.c kernel/lib/crc32c.c -o $(BUILD_DIR)/host/ext4csum && TMPDIR=$(abspath $(BUILD_DIR))/host $(BUILD_DIR)/host/ext4csum
 	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/ext4rw_host/run.sh
 	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/fatrw_host/run.sh
