@@ -622,9 +622,7 @@ socket_t *tcp_sock_find(struct net_namespace *ns, uint32_t local_ip, uint16_t lo
                         uint32_t remote_ip, uint16_t remote_port)
 {
     uint64_t f = spin_lock_irq(&gsock_lock);
-    for (int i = 0; i < gsock_cap; i++) {
-        socket_t *s = gsock[i];
-        if (!s) continue;
+    for (socket_t *s = sock_conn_chain(local_port, remote_port); s; s = s->conn_next) {
         if (s->net_ns != ns) continue;
         if (s->type != SOCK_STREAM) continue;
         if (s->local_port  != local_port)  continue;
@@ -656,9 +654,7 @@ socket_t *tcp_sock_find6(struct net_namespace *ns, uint16_t local_port,
                          const in6_addr_t *remote_ip6, uint16_t remote_port)
 {
     uint64_t f = spin_lock_irq(&gsock_lock);
-    for (int i = 0; i < gsock_cap; i++) {
-        socket_t *s = gsock[i];
-        if (!s) continue;
+    for (socket_t *s = sock_conn_chain(local_port, remote_port); s; s = s->conn_next) {
         if (s->net_ns != ns) continue;
         if (s->type != SOCK_STREAM) continue;
         if (s->domain != AF_INET6) continue;
@@ -678,9 +674,7 @@ socket_t *tcp_sock_find6(struct net_namespace *ns, uint16_t local_port,
 socket_t *tcp_listen_find(struct net_namespace *ns, uint16_t local_port, int domain)
 {
     uint64_t f = spin_lock_irq(&gsock_lock);
-    for (int i = 0; i < gsock_cap; i++) {
-        socket_t *s = gsock[i];
-        if (!s) continue;
+    for (socket_t *s = sock_conn_chain(local_port, 0); s; s = s->conn_next) {
         if (s->net_ns != ns) continue;
         if (s->type != SOCK_STREAM) continue;
         if (s->domain != domain) continue;
@@ -693,9 +687,8 @@ socket_t *tcp_listen_find(struct net_namespace *ns, uint16_t local_port, int dom
     /* none for IPv4: an IPv6 listener on "::" takes it too, unless IPV6_V6ONLY */
     if (domain == AF_INET) {
         static const in6_addr_t any6;
-        for (int i = 0; i < gsock_cap; i++) {
-            socket_t *s = gsock[i];
-            if (!s || s->net_ns != ns || s->type != SOCK_STREAM) continue;
+        for (socket_t *s = sock_conn_chain(local_port, 0); s; s = s->conn_next) {
+            if (s->net_ns != ns || s->type != SOCK_STREAM) continue;
             if (s->domain != AF_INET6 || s->v6only || s->tcp_state != TCP_LISTEN) continue;
             if (s->local_port != local_port) continue;
             if (memcmp(&s->local_ip6, &any6, sizeof(any6)) != 0) continue;

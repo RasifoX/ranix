@@ -37,28 +37,65 @@ static void gsock_ensure(void)
     gsock = nb; gsock_cap = nc;
 }
 
+/* TCP asks for a segment's socket by its ports. A scan of gsock[] for each one
+ * made every packet pay for every connection closed in the last seconds. */
+#define CONN_BUCKETS 4096
+static socket_t *conn_hash[CONN_BUCKETS];
+static int gsock_low;   /* no free slot below this one */
+
+static socket_t **conn_bucket(uint16_t local_port, uint16_t remote_port)
+{
+    uint32_t k = ((uint32_t)local_port << 16 | remote_port) * 2654435761u;   /* 2^32 / golden ratio */
+    return &conn_hash[k >> 20];
+}
+
+socket_t *sock_conn_chain(uint16_t local_port, uint16_t remote_port)
+{
+    return *conn_bucket(local_port, remote_port);
+}
+
+static void conn_unhash(socket_t *s)
+{
+    if (!s->conn_at) return;
+    *s->conn_at = s->conn_next;
+    if (s->conn_next) s->conn_next->conn_at = s->conn_at;
+    s->conn_next = NULL;
+    s->conn_at = NULL;
+}
+
+static void conn_rehash(socket_t *s)
+{
+    conn_unhash(s);
+    if (s->type != SOCK_STREAM || !s->local_port) return;
+    socket_t **pp = conn_bucket(s->local_port, s->tcp_state == TCP_LISTEN ? 0 : s->remote_port);
+    while (*pp) pp = &(*pp)->conn_next;
+    *pp = s;
+    s->conn_at = pp;
+}
+
+/* Into the table, if it is not there yet. connect and listen call it with the
+ * ports they settled on, which is when a stream socket can be found by them. */
 void sock_register(socket_t *s)
 {
     uint64_t f = spin_lock_irq(&gsock_lock);
-    for (int i = 0; i < gsock_cap; i++)
-        if (gsock[i] == s) { spin_unlock_irq(&gsock_lock, f); return; }  /* already registered */
-    /* find empty slot */
-    for (int i = 0; i < gsock_cap; i++) {
-        if (!gsock[i]) { gsock[i] = s; gsock_cnt++; spin_unlock_irq(&gsock_lock, f); return; }
+    if (!s->gslot) {
+        gsock_ensure();
+        while (gsock_low < gsock_cap && gsock[gsock_low]) gsock_low++;
+        if (gsock_low < gsock_cap) { gsock[gsock_low] = s; s->gslot = ++gsock_low; gsock_cnt++; }
     }
-    /* no empty slot — grow, then take the first freshly-added slot */
-    gsock_ensure();
-    for (int i = 0; i < gsock_cap; i++) {
-        if (!gsock[i]) { gsock[i] = s; gsock_cnt++; break; }
-    }
+    if (s->gslot) conn_rehash(s);
     spin_unlock_irq(&gsock_lock, f);
 }
 
 void sock_unregister(socket_t *s)
 {
     uint64_t f = spin_lock_irq(&gsock_lock);
-    for (int i = 0; i < gsock_cap; i++) {
-        if (gsock[i] == s) { gsock[i] = NULL; gsock_cnt--; break; }
+    conn_unhash(s);
+    if (s->gslot) {
+        gsock[s->gslot - 1] = NULL;
+        if (s->gslot - 1 < gsock_low) gsock_low = s->gslot - 1;
+        s->gslot = 0;
+        gsock_cnt--;
     }
     spin_unlock_irq(&gsock_lock, f);
 }

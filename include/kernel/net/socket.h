@@ -141,6 +141,8 @@ typedef struct socket {
     uint8_t     ts_ok;          /* both ends negotiated timestamps (RFC 7323) */
     uint8_t     rcv_refused;    /* in-order data refused for budget: window reads 0 */
     uint8_t     orphan;         /* no file holds it: tcp_tick frees it when it ends */
+    int         gslot;          /* its place in gsock[], from 1; 0: not registered (gsock_lock) */
+    struct socket *conn_next, **conn_at;   /* SOCK_STREAM: its chain by ports, and what points to it (gsock_lock) */
     uint8_t     poll_out_blocked; /* tcp_send said -11: poll waits on an opening */
     uint8_t     probes;         /* zero-window probes unanswered */
     uint8_t     persist_n;      /* zero-window probes sent, for the backoff */
@@ -387,6 +389,9 @@ int       gsock_count(void);
 extern socket_t **gsock;
 extern int        gsock_cap;
 extern spinlock_t gsock_lock;
+/* The registered stream sockets whose ports may be these, oldest first: a listener
+ * has remote_port 0. The chain is by a hash, so look at the ports. Under gsock_lock. */
+socket_t *sock_conn_chain(uint16_t local_port, uint16_t remote_port);
 
 /* TCP data delivery */
 int  sock_tcp_deliver(socket_t *s, const void *data, uint16_t len);
