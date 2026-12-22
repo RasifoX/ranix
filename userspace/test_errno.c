@@ -89,7 +89,8 @@ int main(void)
 	ERR(EINVAL, syscall(SYS_munmap, 0x10001, 4096));
 	ERR(EINVAL, syscall(SYS_munmap, 0x10000, 0));
 	ERR(EINVAL, syscall(SYS_mprotect, 0x10001, 4096, 1));
-	ERR(EINVAL, syscall(SYS_epoll_ctl, epoll_create1(0), 99, 0, BAD));
+	ERR(EFAULT, syscall(SYS_epoll_ctl, epoll_create1(0), 99, 0, BAD));   /* the event is read before the operation is looked at */
+	ERR(EINVAL, syscall(SYS_epoll_ctl, epoll_create1(0), 99, 0, (long[2]){0}));
 
 	/* the path class */
 	ERR(ENOENT, open("", O_RDONLY));
