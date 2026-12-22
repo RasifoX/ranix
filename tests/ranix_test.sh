@@ -613,6 +613,7 @@ check "c-fcwb-ext"        "OK"                 "$(timeout 60 /bin/test_fcwb /mnt
 check "c-memfdroom"       "OK"                 "$(timeout 120 /bin/test_memfdroom /mnt 2>&1 | tail -1)"
 check "c-fcwb-shm"        "OK"                 "$(timeout 60 /bin/test_fcwb /dev/shm 2>&1 | tail -1)"
 check "c-procexitrace"    "OK"                 "$(timeout 60 /bin/test_procexitrace 5 2>&1 | tail -1)"
+check "c-memstatrace"     "OK"                 "$(timeout 60 /bin/test_memstatrace 5 2>&1 | tail -1)"
 check "c-remountro"       "OK"                 "$(timeout 30 /bin/test_remountro 2>&1 | tail -1)"
 check "c-blkuevent"       "OK"                 "$(timeout 30 /bin/test_blkuevent 2>&1 | tail -1)"
 check "c-uevent"          "OK"                 "$(timeout 60 /bin/test_uevent 2>&1 | tail -1)"

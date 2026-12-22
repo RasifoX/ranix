@@ -395,7 +395,7 @@ static process_t *find_proc(int pid)
  * meanwhile) and its VMA list walked under fault_lock. Reading p->vm in place
  * panicked the kernel when a /proc/PID/maps read met the exit. */
 typedef struct {
-	uint64_t vm, rss, lck, swap, brk, grow_scans, grow_kb, pte, pte_empty;
+	uint64_t vm, rss, lck, swap, brk, start_brk, grow_scans, grow_kb, pte, pte_empty;
 	int      has;   /* the task had an address space */
 } proc_vmst_t;
 
@@ -413,19 +413,13 @@ static void proc_vm_stats(process_t *p, proc_vmst_t *s, int want_swap)
 	long n = vs->rss - vs->pt_charged;   /* resident: what it was charged for, less its page tables */
 	s->rss = n > 0 ? (uint64_t)n : 0;
 	s->brk = vs->brk;
+	s->start_brk = vs->start_brk;
 	arch_vm_table_stats(vs, &s->pte, &s->pte_empty);
 	s->grow_scans = vs->leak_streak;   /* Ranix leak scan: scans in a row it grew at, and by how much */
 	s->grow_kb = vs->leak_streak && vs->leak_last > vs->leak_from ? (uint64_t)(vs->leak_last - vs->leak_from) >> 10 : 0;
 	spin_unlock_irq(&vs->fault_lock, lf);
 	if (want_swap) s->swap = swap_vm_bytes(vs);   /* takes fault_lock itself */
 	vm_destroy(vs);
-}
-
-static uint64_t proc_vm_bytes(process_t *p)
-{
-	proc_vmst_t s;
-	proc_vm_stats(p, &s, 0);
-	return s.vm;
 }
 
 /* Resident: what the space was charged for (pages faulted in or allocated up front),
@@ -578,20 +572,21 @@ static int fill_proc_stat(char *buf, size_t sz, int pid)
 	if (p->nice < 0) { pb_char(&b, '-'); pb_u64(&b, (uint64_t)(-p->nice)); } else pb_u64(&b, (uint64_t)p->nice);
 	pb_char(&b, ' ');                                           /* 19: nice */
 	pb_u64(&b, (uint64_t)proc_thread_count(p->tgid)); pb_char(&b, ' ');  /* 20: num_threads */
-	uint64_t vm_bytes = proc_vm_bytes(p);
+	proc_vmst_t vs;
+	proc_vm_stats(p, &vs, 0);
 	pb_str(&b, "0 ");                                           /* 21: itrealvalue */
 	{   /* 22: starttime, USER_HZ ticks since boot on CLOCK_BOOTTIME as the reader
 	     * sees it (Linux: timens_add_boottime_ns(start_boottime)), as /proc/uptime is */
 		int64_t st = (int64_t)p->start_boot_ns + timens_offset_ns(7 /* CLOCK_BOOTTIME */);
 		pb_u64(&b, st > 0 ? (uint64_t)st / (1000000000ULL / USER_HZ) : 0); pb_char(&b, ' ');
 	}
-	pb_u64(&b, vm_bytes); pb_char(&b, ' '); /* 23: vsize (bytes) */
-	pb_u64(&b, proc_rss_bytes(p) / PAGE_SIZE); pb_char(&b, ' '); /* 24: rss (pages) */
+	pb_u64(&b, vs.vm); pb_char(&b, ' ');    /* 23: vsize (bytes) */
+	pb_u64(&b, vs.rss / PAGE_SIZE); pb_char(&b, ' '); /* 24: rss (pages) */
 	pb_str(&b, "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 ");   /* 25-46 */
 	/* 47: start_brk, the lowest break brk(2) accepts (a C library may have
 	 * moved the break before main: brk(0) is not it). Linux shows it to a
 	 * reader that may trace the task, 0 to others. */
-	pb_u64(&b, p->vm && proc_may_access(pid) ? p->vm->start_brk : 0);
+	pb_u64(&b, vs.start_brk && proc_may_access(pid) ? vs.start_brk : 0);
 	pb_str(&b, " 0 0 0 0 0\n");                                  /* 48-52 */
 	proc_put(p);
 	return (int)(sz - b.rem);

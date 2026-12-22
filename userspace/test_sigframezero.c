@@ -7,7 +7,8 @@
  * of it is zero or the user's own, never bytes the kernel left on its stack.
  * The handler runs on an alternate stack that the test fills with zeros first;
  * after each signal, no 8-byte word of that stack may hold a kernel address
- * (0xffff8... and up: user space never sees one there). A handler without
+ * (0xffff8... and up: user space never sees one there; the last 64 KB are small
+ * negative numbers, such as the -72 glibc keeps in a register to reach errno). A handler without
  * SA_SIGINFO, then one with it, each after a few different system calls that
  * leave their own data on the kernel stack. First failure or OK. */
 #define _GNU_SOURCE
@@ -44,7 +45,7 @@ static int scan(const char *how, int k)
 {
 	int bad = 0;
 	for (size_t i = 0; i < ALT / 8; i++)
-		if (alt[i] >= 0xffff800000000000ull) {
+		if (alt[i] >= 0xffff800000000000ull && alt[i] < 0xffffffffffff0000ull) {
 			if (bad++ < 4) printf("FAIL %s (round %d): frame word at +%zu holds %#llx, a kernel address\n",
 			                      how, k, i * 8, (unsigned long long)alt[i]);
 		}

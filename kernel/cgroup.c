@@ -1230,7 +1230,8 @@ static int cg_putlong(char *b, long v)
  * tables (pagetables, the kernel's part); the rest is file data, which Ranix
  * charges only for in-memory files (tmpfs, ramfs, memfd, SysV shm: Linux's
  * shmem, inside file). Read past the locks the walk takes, as
- * vm_file_vma_count: the pids first, each task held while its space is read. */
+ * vm_file_vma_count: the pids first, each space pinned while it is read (a held
+ * task still lets go of its space when it exits). */
 static void cg_mem_split(cgroup_t *cg, long *anon, long *pt, long *file)
 {
 	*anon = *pt = 0;
@@ -1248,16 +1249,15 @@ static void cg_mem_split(cgroup_t *cg, long *anon, long *pt, long *file)
 	long cur = cg->mem_cur;
 	spin_unlock_irq(&cg_lock, f);
 	for (int i = 0; i < m; i++) {
-		process_t *p = proc_get(pids[i]);
-		vm_space_t *vs = p ? p->vm : NULL;
+		vm_space_t *vs = proc_get_vm(pids[i]);
 		if (vs) {
 			f = spin_lock_irq(&cg_lock);
 			int in = 0;
 			for (cgroup_t *c = vs->mem_cg; c && !in; c = c->parent) in = c == cg;
 			if (in) { *pt += vs->pt_charged; *anon += vs->mem_charged - vs->pt_charged; }
 			spin_unlock_irq(&cg_lock, f);
+			vm_destroy(vs);
 		}
-		proc_put(p);
 	}
 	kfree(pids);
 	if (*anon < 0) *anon = 0;
