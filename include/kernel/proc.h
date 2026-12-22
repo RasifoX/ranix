@@ -226,7 +226,7 @@ typedef struct process {
 	uint64_t        vtimer_interval;
 	uint64_t        ptimer_value;     /* ITIMER_PROF: user+sys-CPU ticks until SIGPROF */
 	uint64_t        ptimer_interval;
-	int             in_syscall;       /* 1 while executing a syscall (kernel CPU time) */
+	int             in_syscall;       /* 1 while executing a syscall */
 	uint8_t         fop_kbuf;         /* BUF_KERNEL while a kernel caller runs file I/O on its own memory (hal.h) */
 	uint8_t         kthread;          /* a kernel thread, never exec'd: PF_KTHREAD in /proc/PID/stat */
 	uint8_t         sys_intr;             /* the syscall just ending returned EINTR: when it restarts (SYSINTR_*) */

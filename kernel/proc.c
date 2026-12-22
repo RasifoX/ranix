@@ -1850,22 +1850,31 @@ static process_t *subreaper_of(process_t *p, process_t *c, pid_namespace_t *cns,
 	return NULL;
 }
 
+/* Re-entry guard: a process already exiting (a second fatal signal, or resumed
+ * from a runqueue while dying) does not run the teardown again. It leaves the
+ * CPU and never returns. */
+static void exit_again(process_t *p)
+{
+	for (;;) {
+		uint64_t f = spin_lock_irq(&sched_lock);
+		p->state = PROC_DEAD;
+		spin_unlock_irq(&sched_lock, f);
+		arch_yield();
+	}
+}
+
+/* The end of the current task, whatever brought it here: exit(2), a signal's
+ * default action, another thread's exit_group, a kernel thread that is done.
+ * It gives the memory back and waits for locks and disks, and nothing returns
+ * to the caller, so interrupts are on from here. The return to user mode, where
+ * a signal ends a task, holds them off. */
 void task_exit(void)
 {
 	process_t *p = task_current();
 	KASSERT(p->magic == PROC_MAGIC);
+	irq_enable();
 	tty_task_gone(p->pid);
-	/* Re-entry guard: if this process is already exiting (e.g. a second
-	 * fatal signal, or it was resumed from a runqueue while dying), do not
-	 * run the teardown again — just leave the CPU and never return. */
-	if (p->state == PROC_DEAD || p->state == PROC_ZOMBIE) {
-		for (;;) {
-			uint64_t gf = spin_lock_irq(&sched_lock);
-			p->state = PROC_DEAD;
-			spin_unlock_irq(&sched_lock, gf);
-			arch_yield();
-		}
-	}
+	if (p->state == PROC_DEAD || p->state == PROC_ZOMBIE) exit_again(p);
 	init_exit_check(p);
 	p->exiting = 1;
 	vfork_release(p);

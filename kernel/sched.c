@@ -1031,12 +1031,15 @@ void sched_init(void)
 
 /* Charge the running process's CPU-time interval timers for this tick.
  * ITIMER_PROF counts every tick the process is current (user + kernel time);
- * ITIMER_VIRTUAL counts only ticks spent in user mode (not in a syscall).
+ * ITIMER_VIRTUAL counts only ticks spent in user mode.
  * Caller holds no lock; runs in timer-IRQ context with the process current. */
 static void itimer_charge_cpu(process_t *p)
 {
 	if (!p || p->pid == 0) return;
-	int in_user = !p->in_syscall;
+	/* what the tick interrupted: every arch's interrupt entry leaves its frame in
+	 * p->ctx. A page fault, or a task ended by a signal, is kernel time as well,
+	 * outside any system call. */
+	int in_user = CTX_FROM_USER(p->ctx);
 	/* user/system CPU-time split for times(2) and cputime clocks. Lock-free:
 	 * a process is current on at most one CPU, so only this CPU writes these. */
 	if (in_user) p->utime_ticks++; else p->stime_ticks++;

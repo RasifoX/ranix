@@ -1194,6 +1194,9 @@ static int sig_no_handler(arch_context_t *tf, process_t *p, int sig, void (*hand
 	/* SIG_DFL = 0 or NULL */
 	if (!handler) {
 		if (sig_default_kill(sig)) {
+			/* nothing returns to tf: interrupts on, as task_exit has them,
+			 * for the core file too */
+			irq_enable();
 			p->killed_by_sig  = 1;
 			/* 0x80 in a signal death's status is WCOREDUMP */
 			p->exit_code      = sig | (coredump(p, sig, tf) ? 0x80 : 0);

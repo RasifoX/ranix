@@ -566,6 +566,7 @@ check "c-deadline"    "OK"            "$(timeout 8 /bin/test_deadline 2>&1 | tai
 check "c-splash"      "OK"            "$(timeout 8 /bin/test_splash 2>&1 | tail -1)"
 # Agent+human: kill always wins, rescue channel, claims
 check "c-killwins"    "OK"            "$(timeout 60 /bin/test_killwins 2>&1 | tail -1)"
+check "c-exitirq"     "OK"            "$(timeout 60 /bin/test_exitirq 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-kwatch"      "OK"            "$(timeout 40 /bin/test_killwins kwatch 2>&1 | tail -1)"
 check "c-rescue"      "OK"            "$(timeout 30 /bin/test_rescue 2>&1 | tail -1)"
 check "c-claim"       "OK"            "$(timeout 40 /bin/test_claim 2>&1 | tail -1)"

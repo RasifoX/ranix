@@ -1519,11 +1519,11 @@ void syscall_handle(arch_context_t *ctx)
 	                    ? fget_raw(task_current()->fds, (int)arg0) : NULL;
 
 	if (!sec_skip && n == SYS_ARCH_RT_SIGRETURN) {
-		/* returns directly (no ret value), but must still clear in_syscall or
-		 * CPU-time accounting stays stuck in "kernel". Its exit stop is a tracer's
-		 * like any other call's: strace pairs entry and exit stops by counting,
-		 * and one missing shifted every later result (wait4 = 61). The restored
-		 * frame is no call, so orig_rax reads -1 there, as Linux sets it. */
+		/* returns directly (no ret value), but must still clear in_syscall. Its
+		 * exit stop is a tracer's like any other call's: strace pairs entry and
+		 * exit stops by counting, and one missing shifted every later result
+		 * (wait4 = 61). The restored frame is no call, so orig_rax reads -1
+		 * there, as Linux sets it. */
 		sys_rt_sigreturn(ctx); task_current()->in_syscall = 0;
 		task_current()->last_syscall = -1;
 		ptrace_stop_check(ctx, 1);
