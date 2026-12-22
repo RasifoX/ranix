@@ -399,8 +399,8 @@ static void vmcs_setup(kvm_vcpu_t *v)
 
 	vmwrite(HOST_CS_SELECTOR, GDT_KCODE);
 	vmwrite(HOST_SS_SELECTOR, GDT_KDATA);
-	vmwrite(HOST_DS_SELECTOR, GDT_KDATA);
-	vmwrite(HOST_ES_SELECTOR, GDT_KDATA);
+	vmwrite(HOST_DS_SELECTOR, 0);
+	vmwrite(HOST_ES_SELECTOR, 0);
 	vmwrite(HOST_FS_SELECTOR, 0);
 	vmwrite(HOST_GS_SELECTOR, 0);
 	vmwrite(HOST_TR_SELECTOR, GDT_TSS);
@@ -1038,6 +1038,7 @@ static int run_loaded(kvm_vcpu_t *v)
 	/* the VMM's own FPU state is live in the registers (task switches keep it):
 	 * put it away before the guest's goes in, and take it back after */
 	arch_fpu_save(task_current());
+	arch_save_tls(task_current());   /* its ds, es, fs and gs: an exit does not bring them back */
 	fpu_load(v);
 	v->guest_cpu = cpu;
 	smp_mb();   /* guest_cpu before ept_gen: see kvm_vm_quiesce */
@@ -1085,6 +1086,7 @@ static int run_loaded(kvm_vcpu_t *v)
 	run_report(v);
 	fpu_save(v);
 	arch_fpu_load(task_current());
+	seg_after_guest(task_current());
 	vmcs_put(v, f);
 	return ret;
 }

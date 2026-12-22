@@ -208,6 +208,7 @@ else ifeq ($(ARCH),x86_64)
         arch/x86_64/hwdiag.c \
         arch/x86_64/irq.c \
         arch/x86_64/gdt.c \
+        arch/x86_64/segment.c \
         arch/x86_64/ioperm.c \
         arch/x86_64/ldt.c \
         arch/x86_64/idt.c \

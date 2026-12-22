@@ -265,8 +265,7 @@ static int ptrace_set_regs(process_t *tracee, const ptrace_regs_t *ur)
 {
 	arch_context_t *c = tracee->uctx ? tracee->uctx : tracee->ctx;
 	if (!c) return -EIO;
-	arch_ptrace_set_regs(c, ur);   /* sanitized as rt_sigreturn: never kernel mode */
-	return 0;
+	return arch_ptrace_set_regs(tracee, c, ur);   /* sanitized as rt_sigreturn: never kernel mode */
 }
 
 static long ptrace_regset(process_t *tracee, uint64_t type, uint64_t uiov, int write)
@@ -403,7 +402,7 @@ static long ptrace_regs_req(process_t *p, process_t *tracee, long request, uint6
 			if (tracee->tracer != (pid_t)p->pid) return -ESRCH;
 			arch_context_t *c = tracee->uctx ? tracee->uctx : tracee->ctx;
 			if (!c) return -EIO;
-			return arch_ptrace_pokeusr(c, addr, (uint32_t)data);
+			return arch_ptrace_pokeusr(tracee, c, addr, (uint32_t)data);
 		}
 #endif
 		if (!ARCH_PTRACE_USER_AREA) return -ENOSYS;

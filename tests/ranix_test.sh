@@ -598,6 +598,7 @@ check "c-itimerreal"      "OK"                 "$(timeout 30 /bin/test_itimerrea
 check "c-execbusy"        "OK"                 "$(timeout 30 /bin/test_execbusy 2>&1 | tail -1)"
 check "c-domainname"      "OK"                 "$(timeout 30 /bin/test_domainname 2>&1 | tail -1)"
 check "c-modifyldt"       "OK"                 "$(timeout 30 /bin/test_modifyldt 2>&1 | tail -1)"
+check "c-seg32"           "OK"                 "$(timeout 60 /bin/test_seg32 2>&1 | tail -1)"
 check "c-movepages"       "OK"                 "$(timeout 30 /bin/test_movepages 2>&1 | tail -1)"
 check "c-processmadvise"  "OK"                 "$(timeout 30 /bin/test_processmadvise 2>&1 | tail -1)"
 check "c-memfdsecret"     "OK"                 "$(timeout 30 /bin/test_memfdsecret 2>&1 | tail -1)"
@@ -677,6 +678,13 @@ if [ "$kvm_out" = "SKIP" ]; then
 else
     [ "$(echo "$kvm_out" | tail -1)" = "OK" ] || echo "$kvm_out" | head -20
     check "c-kvm"     "OK"            "$(echo "$kvm_out" | tail -1)"
+fi
+# what a guest leaves of the CPU it ran on: selectors, the GDT, open ports
+kvm_out="$(timeout 30 /bin/test_kvmhost 2>&1 | tail -1)"
+if [ "$kvm_out" = "SKIP" ]; then
+    echo "SKIP: c-kvmhost (no VMX)"
+else
+    check "c-kvmhost" "OK"            "$kvm_out"
 fi
 check "c-peercred"    "OK"            "$(timeout 10 /bin/test_peercred 2>&1 | tail -1)"
 check "c-peergroups"  "OK"            "$(timeout 30 /bin/test_peergroups 2>&1 | tail -1)"

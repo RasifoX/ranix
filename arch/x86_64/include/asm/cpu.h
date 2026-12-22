@@ -10,19 +10,27 @@
  * for calls it already makes under #if defined(__x86_64__). */
 
 #include <uapi/types.h>
+#include <asm/context.h>
 #include <kernel/fb.h>
 
 /* cpu.c */
 extern uint8_t avx_on;
 extern uint8_t smep_on;
-void arch_tls_set(uint64_t fs, uint64_t kgs);   /* user FS and parked GS bases, written only on a change */
-void arch_tls_forget(void);
-int  x86_kstack_guard_hit(uint64_t va);          /* va is in a kernel stack's guard page (kstack.c) */                      /* the MSRs changed behind the per-CPU cache */
+int  x86_kstack_guard_hit(uint64_t va);          /* va is in a kernel stack's guard page (kstack.c) */
 void syscall_entry(void);                        /* exceptions_asm.S */
+void syscall_entry32(void);
 void arch_syscall_init(void);
 void arch_pat_init(void);
 void arch_hwp_init(void);
 void arch_idle_init(void);
+
+/* segment.c: the user's ds, es, fs and gs */
+struct process;
+void seg_forget(void);                           /* the registers changed behind its back */
+void seg_changed(struct process *p);             /* p's copy was written */
+void seg_after_guest(struct process *p);
+void seg_fork(struct process *child, struct process *parent);
+int  seg_frame_ok(const arch_context_t *tf);     /* iretq would take tf to ring 3 */
 
 /* smp.c: local APIC and AP bring-up */
 extern uint32_t cpu_apic_id[];

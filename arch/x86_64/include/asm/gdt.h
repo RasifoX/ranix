@@ -5,17 +5,22 @@
 #ifndef ASM_GDT_H
 #define ASM_GDT_H
 
+/* Segment selectors. The user's are part of the ABI: programs compare cs with
+ * 0x33 and 0x23 (gdb, Wine), and jump to them. The kernel's own are not. */
+#define GDT_NULL       0x00
+#define GDT_KCODE      0x08
+#define GDT_KDATA      0x10
+#define GDT_USER32_CS  0x23   /* index 4: 32-bit code */
+#define GDT_USER_DS    0x2B   /* index 5: data and stack, for both */
+#define GDT_USER_CS    0x33   /* index 6: 64-bit code. SYSRET counts on this order */
+#define GDT_TSS        0x40   /* index 8 and 9: the 64-bit TSS */
+#define GDT_ENTRIES    16     /* 10-11 an LDT, 12-14 thread-local segments: empty so far */
+
+#ifndef __ASSEMBLER__
 #include <uapi/types.h>
 
 void gdt_init(int cpu_id);
-
-/* segment selectors */
-#define GDT_NULL    0x00
-#define GDT_KCODE   0x08
-#define GDT_KDATA   0x10
-#define GDT_UCODE   0x18   /* ring3 code */
-#define GDT_UDATA   0x20   /* ring3 data */
-#define GDT_TSS     0x28   /* 64-bit TSS (16-byte descriptor at index 5) */
+void gdt_reload(void);        /* gdt.c: the limits a VM exit changed */
 
 void tss_set_rsp0(uint64_t rsp0);
 
@@ -23,5 +28,6 @@ void tss_set_rsp0(uint64_t rsp0);
 void tss_io_bitmap_load(const uint8_t *bits, uint32_t bytes, uint32_t was);   /* arch/x86_64/gdt.c */
 struct process;
 void io_bitmap_switch(struct process *p);   /* arch/x86_64/ioperm.c */
+#endif
 
 #endif

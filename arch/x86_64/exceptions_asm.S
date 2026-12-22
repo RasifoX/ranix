@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 #include <generated/autoconf.h>
+#include <asm/gdt.h>
 
 /* Call fn on this CPU's IRQ stack (cpu_context.irq_stack, %gs:24) when the
  * interrupt came from the kernel: the task's stack may then be deep in a
@@ -260,10 +261,10 @@ syscall_entry:
 	movq %gs:16, %rsp
 
 	/* build trapframe */
-	pushq $0x23                    /* ss */
+	pushq $GDT_USER_DS             /* ss */
 	pushq %gs:48                   /* rsp (the saved user rsp) */
 	pushq %r11                     /* rflags */
-	pushq $0x1B                    /* cs */
+	pushq $GDT_USER_CS             /* cs */
 	pushq %rcx                     /* rip */
 	pushq $0                       /* error */
 	pushq $0x80                    /* vector */
@@ -327,6 +328,14 @@ syscall_entry:
 	jz 2f
 	swapgs
 2:	iretq
+
+/* SYSCALL in 32-bit code, where AMD CPUs have it (on Intel's it is #UD):
+ * ENOSYS. Nothing here needs a stack or the kernel's gs: the CPU left the way
+ * back in rcx and r11, with interrupts off. */
+.global syscall_entry32
+syscall_entry32:
+	movq $-38, %rax
+	sysretl
 
 .global irq_stub_yield
 irq_stub_yield:

@@ -23,6 +23,7 @@
 #include <kernel/irq.h>
 #include <kernel/smp.h>
 #include <asm/gdt.h>
+#include <asm/cpu.h>
 
 #define IO_BITMAP_BITS (TSS_IO_BITMAP_BYTES * 8)
 
@@ -74,6 +75,7 @@ void arch_task_fork(process_t *child, const process_t *parent)
 	if (b) atomic_fetch_add32((volatile uint32_t *)&b->ref, 1);
 	child->io_bitmap = b;
 	child->iopl_emul = parent->iopl_emul;
+	seg_fork(child, (process_t *)parent);
 }
 
 void arch_task_release(process_t *p)

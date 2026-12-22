@@ -17,11 +17,13 @@ void arch_ptrace_get_regs(const process_t *t, const arch_context_t *c, ptrace_re
 	ur->epc = c->epc; ur->badvaddr = c->badvaddr; ur->status = c->status; ur->cause = c->cause;
 }
 
-void arch_ptrace_set_regs(arch_context_t *c, const ptrace_regs_t *ur)
+int arch_ptrace_set_regs(process_t *t, arch_context_t *c, const ptrace_regs_t *ur)
 {
+	(void)t;
 	for (int i = 1; i < 32; i++) if (i != 26 && i != 27) c->regs[i] = ur->regs[i];
 	c->lo = ur->lo; c->hi = ur->hi; c->epc = ur->epc;
 	c->status = ST_IM | ST_IE | ST_EXL | ST_KSU_U;   /* never kernel mode */
+	return 0;
 }
 
 /* no hardware single step on these cores: TODO (Linux breaks at the next pc) */
@@ -74,17 +76,16 @@ long arch_ptrace_peekusr(const process_t *t, const arch_context_t *c, uint64_t r
 	return 0;
 }
 
-long arch_ptrace_pokeusr(arch_context_t *c, uint64_t regno, uint32_t val)
+long arch_ptrace_pokeusr(process_t *t, arch_context_t *c, uint64_t regno, uint32_t val)
 {
 	ptrace_regs_t ur;
 	memset(&ur, 0, sizeof ur);
-	arch_ptrace_get_regs(NULL, c, &ur);
+	arch_ptrace_get_regs(t, c, &ur);
 	if (regno < 32) ur.regs[regno] = val;
 	else if (regno == MIPS_PC) ur.epc = val;
 	else if (regno == MIPS_MMHI) ur.hi = val;
 	else if (regno == MIPS_MMLO) ur.lo = val;
 	else if (regno < 64 || regno == 69) return 0;   /* FP: no context to write */
 	else return -EIO;
-	arch_ptrace_set_regs(c, &ur);
-	return 0;
+	return arch_ptrace_set_regs(t, c, &ur);
 }

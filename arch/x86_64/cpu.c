@@ -16,51 +16,6 @@
 uint8_t avx_on;                     /* read by the entry stubs */
 uint8_t smep_on;                    /* the boot CPU turned SMEP on: so does every AP */
 
-#define MSR_FS_BASE 0xC0000100U
-
-/* The user's FS base and (in the kernel, put aside by swapgs) GS base live in
- * MSRs. A task's own values are p->tls_base and p->user_gs_base: they change
- * only through arch_prctl, exec and clone, never behind the kernel's back
- * (FSGSBASE is off). So a switch reads nothing, and writes an MSR only when
- * the next task's value differs from what this CPU holds. Under a hypervisor
- * that traps these MSRs (Ranix's own KVM does) every access is a VM exit: a
- * thread switch cost one rdmsr and two wrmsr, three exits, 4.6 us in a guest
- * against 0.8 us on the bare machine. */
-#define MSR_KERNEL_GS_BASE 0xC0000102U
-
-static void tls_msr_write(uint32_t msr, uint64_t v)
-{
-	__asm__ volatile("wrmsr" :: "c"(msr), "a"((uint32_t)v), "d"((uint32_t)(v >> 32)));
-}
-
-void arch_tls_set(uint64_t fs, uint64_t kgs)
-{
-	cpu_context_t *c = arch_get_cpu_ctx();
-	if (!c->tls_cached || c->fs_cached != fs) tls_msr_write(MSR_FS_BASE, fs);
-	if (!c->tls_cached || c->kgs_cached != kgs) tls_msr_write(MSR_KERNEL_GS_BASE, kgs);
-	c->fs_cached = fs;
-	c->kgs_cached = kgs;
-	c->tls_cached = 1;
-}
-
-/* the MSRs were written behind the cache (CPU bring-up): forget it */
-void arch_tls_forget(void)
-{
-	arch_get_cpu_ctx()->tls_cached = 0;
-}
-
-void arch_save_tls(process_t *p)
-{
-	(void)p;   /* p->tls_base is always the task's: nothing to read back */
-}
-
-void arch_restore_tls(process_t *p)
-{
-	arch_tls_set(p->tls_base, p->user_gs_base);
-	io_bitmap_switch(p);   /* arch/x86_64/ioperm.c: its ports, or none */
-}
-
-
 static cpu_context_t early_cpu_ctx;
 static uint8_t early_irq_stack[4096] __attribute__((aligned(16)));
 
@@ -152,50 +107,39 @@ cpu_context_t *arch_get_cpu_ctx(void)
 	return ctx;
 }
 
+static uint64_t msr_read(uint32_t msr)
+{
+	uint32_t lo, hi;
+	__asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+	return ((uint64_t)hi << 32) | lo;
+}
+
+static void msr_write(uint32_t msr, uint64_t v)
+{
+	__asm__ volatile("wrmsr" :: "c"(msr), "a"((uint32_t)v), "d"((uint32_t)(v >> 32)));
+}
+
 void arch_syscall_init(void)
 {
 	/* EFER.SCE — enable syscall/sysret. EFER.NXE is set earlier in the boot/
 	 * trampoline asm, before any NX-tagged PTE is walked. */
-	__asm__ volatile(
-		"movl $0xC0000080, %%ecx\n"
-		"rdmsr\n"
-		"orl  $1, %%eax\n"
-		"wrmsr\n"
-		::: "eax", "ecx", "edx"
-	);
+	msr_write(0xC0000080U, msr_read(0xC0000080U) | 1);
 
-	/* STAR */
-	uint64_t star = (0x18ULL << 48) | (0x08ULL << 32);
-	__asm__ volatile(
-		"movl $0xC0000081, %%ecx\n"
-		"movq %0, %%rax\n"
-		"movq %%rax, %%rdx\n"
-		"shrq $32, %%rdx\n"
-		"wrmsr\n"
-		:: "r"(star) : "rax", "ecx", "rdx"
-	);
-
-	/* LSTAR */
-	uint64_t lstar = (uint64_t)syscall_entry;
-	__asm__ volatile(
-		"movl $0xC0000082, %%ecx\n"
-		"movq %0, %%rax\n"
-		"movq %%rax, %%rdx\n"
-		"shrq $32, %%rdx\n"
-		"wrmsr\n"
-		:: "r"(lstar) : "rax", "ecx", "rdx"
-	);
+	/* STAR: SYSCALL loads KCODE and the KDATA after it, SYSRET the user's three */
+	msr_write(0xC0000081U, (uint64_t)GDT_USER32_CS << 48 | (uint64_t)GDT_KCODE << 32);
+	msr_write(0xC0000082U, (uint64_t)syscall_entry);     /* LSTAR: from 64-bit code */
+	msr_write(0xC0000083U, (uint64_t)syscall_entry32);   /* CSTAR: from 32-bit code */
 
 	/* SFMASK: IF, and every flag user code can hand the kernel at syscall entry.
 	 * TF would trap on the first kernel instruction, still on the user stack with
 	 * the user's GS; DF reverses the kernel's string copies; NT makes iretq fault. */
-	__asm__ volatile(
-		"movl $0xC0000084, %%ecx\n"
-		"movl $0x47700, %%eax\n"
-		"xorl %%edx, %%edx\n"
-		"wrmsr\n"
-		::: "eax", "ecx", "edx"
-	);
+	msr_write(0xC0000084U, 0x47700);
+
+	/* SYSENTER faults while its cs is null. Firmware, or the kernel before a
+	 * kexec, may have left one. */
+	msr_write(0x174U, 0);
+	msr_write(0x175U, 0);
+	msr_write(0x176U, 0);
 }
 
 /* PAT entry 1 (PWT alone, unused otherwise) becomes write-combining. Every CPU
@@ -249,7 +193,7 @@ void arch_cpu_init(void)
 		"wrmsr\n"
 		:: "r"(gs_base) : "rax", "ecx", "rdx"
 	);
-	arch_tls_forget();   /* KERNEL_GS_BASE holds the kernel's now, not a task's */
+	seg_forget();   /* KERNEL_GS_BASE holds the kernel's now, not a task's */
 
 	/* enable SSE and FXSAVE; CR0.WP so ring-0 stores honour the read-only PTE bit.
 	 * Without WP, a kernel write to a COW-write-protected user page (e.g. pipe_read
@@ -317,10 +261,10 @@ void arch_context_init_user(arch_context_t *ctx, uint64_t entry, uint64_t ustack
 {
 	memset(ctx, 0, sizeof(*ctx));
 	ctx->rip    = entry;
-	ctx->cs     = GDT_USER_CODE;
+	ctx->cs     = GDT_USER_CS;
 	ctx->rflags = ARCH_SPSR_USER_TASK;
 	ctx->rsp    = ustack_top;
-	ctx->ss     = GDT_USER_DATA;
+	ctx->ss     = GDT_USER_DS;
 	/* the FPU's reset state is the task's (arch_fpu_init), not the frame's */
 }
 
@@ -546,46 +490,6 @@ void arch_cpuinfo(arch_text_t *t, int cpu)
 	cpuinfo_features(t, 0);
 	t->str(t->c, "bogomips\t: 2000.00\n");
 	cpuinfo_features(t, 1);
-}
-
-/* arch_prctl(2): the FS and GS bases a thread's TLS sits on */
-#define ARCH_SET_GS 0x1001
-#define ARCH_SET_FS 0x1002
-
-long sys_arch_prctl(int code, uint64_t addr)
-{
-	/* wrmsr #GPs in ring 0 on a non-canonical base */
-	if ((code == ARCH_SET_FS || code == ARCH_SET_GS) && !access_ok((void *)addr, 0)) return -1;
-	process_t *me = task_current();
-	if (code == ARCH_SET_FS) {
-		me->tls_base = addr;
-		arch_tls_set(me->tls_base, me->user_gs_base);
-		return 0;
-	}
-	if (code == ARCH_SET_GS) {
-		/* When kernel is running, USER GS is stored in KERNEL_GS_BASE MSR. */
-		me->user_gs_base = addr;
-		arch_tls_set(me->tls_base, me->user_gs_base);
-		return 0;
-	}
-	/* the bases back, as Linux; CPUID is always allowed here (GET 1), and
-	 * turning it off needs CPUID faulting, which Ranix does not use: ENODEV,
-	 * as Linux without X86_FEATURE_CPUID_FAULT (LTP arch_prctl01) */
-	if (code == 0x1003 /* ARCH_GET_FS */ || code == 0x1004 /* ARCH_GET_GS */) {
-		uint64_t v = code == 0x1003 ? me->tls_base : me->user_gs_base;
-		return copy_to_user((void *)addr, &v, sizeof v) ? -EFAULT : 0;
-	}
-	if (code == 0x1011 /* ARCH_GET_CPUID */) return 1;
-	if (code == 0x1012 /* ARCH_SET_CPUID */) return -ENODEV;
-	return -EINVAL;
-}
-
-/* exec: the new image starts with no TLS bases */
-void arch_reset_tls(process_t *p)
-{
-	p->user_gs_base = 0;
-	p->tls_base = 0;
-	arch_tls_set(0, 0);
 }
 
 /* monotonic ns from the TSC, else the HPET; 0 with neither */

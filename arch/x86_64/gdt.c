@@ -9,26 +9,6 @@
 #include <kernel/mm/buddy.h>
 #include <asm/mmu.h>
 
-struct gdt_entry {
-	uint16_t limit_lo;
-	uint16_t base_lo;
-	uint8_t  base_mid;
-	uint8_t  access;
-	uint8_t  gran;
-	uint8_t  base_hi;
-} __attribute__((packed));
-
-struct tss_desc {
-	uint16_t limit_lo;
-	uint16_t base_lo;
-	uint8_t  base_mid;
-	uint8_t  flags1;
-	uint8_t  flags2;
-	uint8_t  base_hi;
-	uint32_t base_upper;
-	uint32_t reserved;
-} __attribute__((packed));
-
 struct gdtr {
 	uint16_t limit;
 	uint64_t base;
@@ -54,11 +34,18 @@ struct tss64 {
 #define TSS_IOPB_VALID   ((uint16_t)__builtin_offsetof(struct tss64, io_bitmap))
 #define TSS_IOPB_INVALID ((uint16_t)0xffff)
 
-/* GDT layout: 5 regular + 1 TSS (16-byte) = 56 bytes */
-static struct {
-	struct gdt_entry entries[5];
-	struct tss_desc  tssd;
-} __attribute__((packed)) cpu_gdt[MAX_CPUS];
+/* One table per CPU, laid out as gdt.h numbers the selectors. The user's
+ * segments are flat, 32-bit code and data with the whole 4 GB, and marked
+ * accessed already, so loading one does not write here. */
+static struct { uint64_t d[GDT_ENTRIES]; } __attribute__((aligned(64))) cpu_gdt[MAX_CPUS];
+
+static const uint64_t gdt_flat[GDT_ENTRIES] = {
+	[GDT_KCODE >> 3]      = 0x00209A0000000000ULL,
+	[GDT_KDATA >> 3]      = 0x0000920000000000ULL,
+	[GDT_USER32_CS >> 3]  = 0x00CFFB000000FFFFULL,
+	[GDT_USER_DS >> 3]    = 0x00CFF3000000FFFFULL,
+	[GDT_USER_CS >> 3]    = 0x00AFFB000000FFFFULL,
+};
 
 static struct tss64 cpu_tss[MAX_CPUS];
 
@@ -91,6 +78,8 @@ static uint64_t nmi_stack_top(int cpu_id)
 	return (uint64_t)PHYS_TO_VIRT(pa) + DF_STACK_SIZE;
 }
 static struct gdtr  cpu_gdtr[MAX_CPUS];
+static uint8_t      tr_short[MAX_CPUS];   /* TR's limit ends before the I/O bitmap (gdt_reload) */
+static void tr_load(int c);
 
 void tss_set_rsp0(uint64_t rsp0)
 {
@@ -124,28 +113,27 @@ void tss_io_bitmap_load(const uint8_t *bits, uint32_t bytes, uint32_t was)
 	memcpy(t->io_bitmap, bits, bytes);
 	if (was > bytes) memset(t->io_bitmap + bytes, 0xff, was - bytes);
 	t->iopb = TSS_IOPB_VALID;
+	if (tr_short[c]) { tr_load(c); tr_short[c] = 0; }
+}
+
+/* TR from the table, with the limit written there. LTR takes a TSS that is
+ * not busy and marks it so. */
+static void tr_load(int c)
+{
+	cpu_gdt[c].d[GDT_TSS >> 3] &= ~(2ULL << 40);
+	__asm__ volatile("ltr %w0" :: "r"(GDT_TSS));
 }
 
 void gdt_init(int cpu_id)
 {
 	if ((unsigned)cpu_id >= MAX_CPUS) cpu_id = 0;
 
-	cpu_gdt[cpu_id].entries[0] = (struct gdt_entry){ 0 };
-	cpu_gdt[cpu_id].entries[1] = (struct gdt_entry){ .access = 0x9A, .gran = 0x20 };
-	cpu_gdt[cpu_id].entries[2] = (struct gdt_entry){ .access = 0x92 };
-	cpu_gdt[cpu_id].entries[3] = (struct gdt_entry){ .access = 0xFA, .gran = 0x20 };
-	cpu_gdt[cpu_id].entries[4] = (struct gdt_entry){ .access = 0xF2 };
-
-	uint64_t base = (uint64_t)&cpu_tss[cpu_id];
-	uint32_t lim  = sizeof(struct tss64) - 1;
-	cpu_gdt[cpu_id].tssd.limit_lo   = lim & 0xFFFF;
-	cpu_gdt[cpu_id].tssd.base_lo    = base & 0xFFFF;
-	cpu_gdt[cpu_id].tssd.base_mid   = (base >> 16) & 0xFF;
-	cpu_gdt[cpu_id].tssd.flags1     = 0x89;
-	cpu_gdt[cpu_id].tssd.flags2     = (uint8_t)((lim >> 16) & 0x0F);
-	cpu_gdt[cpu_id].tssd.base_hi    = (base >> 24) & 0xFF;
-	cpu_gdt[cpu_id].tssd.base_upper = (base >> 32) & 0xFFFFFFFF;
-	cpu_gdt[cpu_id].tssd.reserved   = 0;
+	uint64_t *d = cpu_gdt[cpu_id].d;
+	memcpy(d, gdt_flat, sizeof(gdt_flat));
+	uint64_t base = (uint64_t)&cpu_tss[cpu_id], lim = sizeof(struct tss64) - 1;
+	d[GDT_TSS >> 3] = (lim & 0xFFFF) | (base & 0xFFFFFF) << 16 | 0x89ULL << 40 |
+	                  (lim >> 16 & 0xF) << 48 | (base >> 24 & 0xFF) << 56;
+	d[(GDT_TSS >> 3) + 1] = base >> 32;
 
 	cpu_tss[cpu_id].iopb = TSS_IOPB_INVALID;
 	memset(cpu_tss[cpu_id].io_bitmap, 0xff, sizeof(cpu_tss[cpu_id].io_bitmap));
@@ -155,21 +143,33 @@ void gdt_init(int cpu_id)
 		cpu_tss[cpu_id].ist[1] = nmi_stack_top(cpu_id);
 
 	cpu_gdtr[cpu_id].limit = sizeof(cpu_gdt[0]) - 1;
-	cpu_gdtr[cpu_id].base  = (uint64_t)&cpu_gdt[cpu_id];
+	cpu_gdtr[cpu_id].base  = (uint64_t)d;
 
+	/* ds and es null: the kernel uses neither */
 	__asm__ volatile(
 		"lgdt %0\n"
-		"mov $0x10, %%ax\n"
-		"mov %%ax, %%ds\n"
-		"mov %%ax, %%es\n"
-		"mov %%ax, %%ss\n"
-		"pushq $0x08\n"
+		"mov %w1, %%ds\n"
+		"mov %w1, %%es\n"
+		"mov %w2, %%ss\n"
+		"pushq %3\n"
 		"lea 1f(%%rip), %%rax\n"
 		"pushq %%rax\n"
 		"lretq\n"
 		"1:\n"
-		"mov $0x28, %%ax\n"
-		"ltr %%ax\n"
-		:: "m"(cpu_gdtr[cpu_id]) : "rax", "memory"
+		:: "m"(cpu_gdtr[cpu_id]), "r"(0), "r"(GDT_KDATA), "i"(GDT_KCODE) : "rax", "memory"
 	);
+	tr_load(cpu_id);
+	tr_short[cpu_id] = 0;
+}
+
+/* After a VM exit, which loads GDTR and TR with limits of its own (SDM
+ * 27.5.2: 0xffff and 0x67). The table's comes back at once. TR's cuts the I/O
+ * bitmap off and LTR is slow, so that waits for a task that has ports. */
+void gdt_reload(void)
+{
+	int c = tss_cpu();
+	if (c < 0) return;
+	__asm__ volatile("lgdt %0" :: "m"(cpu_gdtr[c]));
+	if (cpu_tss[c].iopb == TSS_IOPB_VALID) tr_load(c);
+	else tr_short[c] = 1;
 }

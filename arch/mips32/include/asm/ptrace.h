@@ -25,7 +25,7 @@ typedef struct {
 #define ARCH_PTRACE_PT_REGS64  1
 struct process;
 long arch_ptrace_peekusr(const struct process *t, const arch_context_t *c, uint64_t regno, uint32_t *out);
-long arch_ptrace_pokeusr(arch_context_t *c, uint64_t regno, uint32_t val);
+long arch_ptrace_pokeusr(struct process *t, arch_context_t *c, uint64_t regno, uint32_t val);
 void arch_ptrace_pt_regs_out(const ptrace_regs_t *ur, uint64_t pt[38]);
 void arch_ptrace_pt_regs_in(ptrace_regs_t *ur, const uint64_t pt[38]);
 
@@ -33,7 +33,7 @@ struct process;
 /* the tracee's saved user context read into / written from user_regs_struct;
  * a write is sanitized as rt_sigreturn is, so it can never reach kernel mode */
 void arch_ptrace_get_regs(const struct process *t, const arch_context_t *c, ptrace_regs_t *ur);
-void arch_ptrace_set_regs(arch_context_t *c, const ptrace_regs_t *ur);
+int  arch_ptrace_set_regs(struct process *t, arch_context_t *c, const ptrace_regs_t *ur);   /* or -EIO */
 /* single-step on the next return to user mode (or not) */
 void arch_ptrace_single_step(arch_context_t *c, int on);
 /* the FP register image a tracer sees, and its size; NULL when there is none */

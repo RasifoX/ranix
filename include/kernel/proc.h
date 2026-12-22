@@ -323,6 +323,8 @@ typedef struct process {
 	/* ── arch TLS base (FS_BASE on x86_64, TPIDR_EL0 on AArch64) ── */
 	uint64_t        tls_base;
 	uint64_t        user_gs_base;   /* x86_64 arch_prctl(ARCH_SET_GS); Wine keeps its TEB here */
+	uint16_t        user_ds, user_es, user_fs, user_gs;   /* x86_64: the selectors, while it is off the CPU */
+	uint16_t        seg_cpu;        /* x86_64: 1 + the CPU that loaded them last, 0: load them (segment.c) */
 
 	/* ── the user's FPU/vector state, while it is off the CPU ─────────────
 	 * Saved and loaded at a task switch only (arch_fpu_switch): the kernel

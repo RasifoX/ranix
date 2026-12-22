@@ -15,14 +15,16 @@ void arch_ptrace_get_regs(const process_t *t, const arch_context_t *c, ptrace_re
 	ur->pstate = c->spsr;
 }
 
-void arch_ptrace_set_regs(arch_context_t *c, const ptrace_regs_t *ur)
+int arch_ptrace_set_regs(process_t *t, arch_context_t *c, const ptrace_regs_t *ur)
 {
+	(void)t;
 	for (int i = 0; i < 31; i++) c->regs[i] = ur->regs[i];
 	c->sp   = ur->sp;
 	c->elr  = ur->pc;
 	/* keep only NZCV; force EL0t + IRQs-enabled so SETREGS can't make the
 	 * tracee eret into EL1 (local root). Same sanitize as rt_sigreturn. */
 	c->spsr = ur->pstate & 0xF0000000UL;
+	return 0;
 }
 
 /* software step (MDSCR_EL1.SS) is not wired yet: TODO */

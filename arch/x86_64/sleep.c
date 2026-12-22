@@ -170,11 +170,14 @@ static void park_wait(void)
 	}
 }
 
-/* The TSS, IDT, syscall MSRs, PAT, HWP and the local APIC of a CPU back from S3. */
+/* The TSS, IDT, syscall MSRs, PAT, HWP and the local APIC of a CPU back from
+ * S3, and the segment registers of the program it was running. */
 static void cpu_reinit(int cpu)
 {
 	vmx_cpu_reset(cpu);   /* S3 took it out of VMX operation */
 	gdt_init(cpu);
+	seg_forget();
+	arch_restore_tls(task_current());
 	idt_load();
 	arch_syscall_init();
 	arch_pat_init();
@@ -189,6 +192,7 @@ void sleep_park_handler(void)
 	lapic_timer_mask();
 	lapic_eoi();
 	if (park_kind == SLEEP_DEEP) {
+		arch_save_tls(task_current());
 		if (sleep_save_cpu(&cpu_save[cpu]) == 0) {
 			park_state[cpu] = 1;
 			__asm__ volatile("wbinvd" ::: "memory");
@@ -336,6 +340,7 @@ static int s3(void)
 	outw_(SI.pm1a_evt, PM1_WAK_STS | PM1_RTC | PM1_PWRBTN);
 	outw_(pm1_en(), (uint16_t)(en_before | PM1_PWRBTN | (alarm_at ? PM1_RTC : 0)));
 
+	arch_save_tls(task_current());
 	if (sleep_save_cpu(&cpu_save[0]) == 0) {
 		__asm__ volatile("wbinvd" ::: "memory");
 		uint16_t a = (uint16_t)((inw_(SI.pm1a_cnt) & ~0x3C00u) | ((unsigned)s3_a << 10));

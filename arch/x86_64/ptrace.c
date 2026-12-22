@@ -6,7 +6,10 @@
  * the FXSAVE image. */
 #include <kernel/proc.h>
 #include <asm/ptrace.h>
+#include <asm/cpu.h>
 #include <kernel/errno.h>
+
+#define USER_TOP 0x00007FFFFFFFF000ULL
 
 void arch_ptrace_get_regs(const process_t *t, const arch_context_t *c, ptrace_regs_t *ur)
 {
@@ -17,14 +20,31 @@ void arch_ptrace_get_regs(const process_t *t, const arch_context_t *c, ptrace_re
 	ur->rsi = c->rsi; ur->rdi = c->rdi;
 	ur->orig_rax = (t->in_syscall || t->ptrace_stop == 2)
 	             ? (uint64_t)(long)t->last_syscall : (uint64_t)-1;
-	/* Linux's selectors, not ours: gdb tells 64-bit from 32-bit by the value of cs */
-	ur->rip = c->rip; ur->cs  = 0x33;  ur->eflags  = c->rflags;
-	ur->rsp = c->rsp; ur->ss  = 0x2b;
+	/* gdb tells 64-bit from 32-bit code by the value of cs */
+	ur->rip = c->rip; ur->cs  = c->cs;  ur->eflags  = c->rflags;
+	ur->rsp = c->rsp; ur->ss  = c->ss;
+	ur->ds  = t->user_ds; ur->es = t->user_es;
+	ur->fs  = t->user_fs; ur->gs = t->user_gs;
 	ur->fs_base = t->tls_base;
+	ur->gs_base = t->user_gs_base;
 }
 
-void arch_ptrace_set_regs(arch_context_t *c, const ptrace_regs_t *ur)
+/* A selector is 16 bits, and ring 3's or null: Linux's EIO for any other. One
+ * that names nothing is taken; the task ends when it runs on it. */
+static int sel_bad(uint64_t sel) { return (uint16_t)sel && (sel & 3) != 3; }
+
+int arch_ptrace_set_regs(process_t *t, arch_context_t *c, const ptrace_regs_t *ur)
 {
+	if (sel_bad(ur->cs) || sel_bad(ur->ss) || !(uint16_t)ur->cs || !(uint16_t)ur->ss ||
+	    sel_bad(ur->ds) || sel_bad(ur->es) || sel_bad(ur->fs) || sel_bad(ur->gs) ||
+	    ur->fs_base >= USER_TOP || ur->gs_base >= USER_TOP)
+		return -EIO;
+	c->cs = (uint16_t)ur->cs; c->ss = (uint16_t)ur->ss;
+	t->user_ds = (uint16_t)ur->ds; t->user_es = (uint16_t)ur->es;
+	t->user_fs = (uint16_t)ur->fs; t->user_gs = (uint16_t)ur->gs;
+	t->tls_base     = t->user_fs ? 0 : ur->fs_base;   /* a selector brings its own base */
+	t->user_gs_base = t->user_gs ? 0 : ur->gs_base;
+	seg_changed(t);
 	c->r15 = ur->r15; c->r14 = ur->r14; c->r13 = ur->r13; c->r12 = ur->r12;
 	c->rbp = ur->rbp; c->rbx = ur->rbx;
 	c->r11 = ur->r11; c->r10 = ur->r10; c->r9  = ur->r9;  c->r8  = ur->r8;
@@ -36,6 +56,7 @@ void arch_ptrace_set_regs(arch_context_t *c, const ptrace_regs_t *ur)
 	 * grant I/O privilege in the tracee. */
 	c->rflags = (ur->eflags & 0x00000CD5UL) | 0x202UL;
 	c->rsp = ur->rsp;
+	return 0;
 }
 
 void arch_ptrace_single_step(arch_context_t *c, int on)
@@ -72,7 +93,6 @@ void arch_ptrace_fpregs_written(process_t *t, arch_context_t *c)
  * with the user's GS (CVE-2018-8897; LTP ptrace09 reset Casper when they were
  * armed). Until that entry exists a debugger's watchpoint stays silent, as before. */
 #define DR6_RESERVED 0xFFFF0FF0ULL
-#define USER_TOP     0x00007FFFFFFFF000ULL
 
 static int dr7_slot_ok(uint64_t dr7, int i, uint64_t addr)
 {

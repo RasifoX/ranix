@@ -36,9 +36,6 @@ typedef struct {
 #define ARCH_SPSR_KERNEL_TASK  0x202UL   /* RFLAGS kernel: IF=1 */
 #define ARCH_SPSR_USER_TASK    0x202UL   /* RFLAGS user:   IF=1 */
 
-#define GDT_USER_CODE  0x1BUL   /* 0x18 | RPL3 */
-#define GDT_USER_DATA  0x23UL   /* 0x20 | RPL3 */
-
 /* syscall register convention (x86_64 ABI) */
 #define CTX_SYSCALL_N(ctx)      ((ctx)->rax)
 #define CTX_SYSCALL_ARG0(ctx)   ((ctx)->rdi)

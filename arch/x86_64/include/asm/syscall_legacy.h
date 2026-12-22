@@ -8,7 +8,7 @@
 /* The calls x86_64's ABI keeps from before the *at and generic forms. Expanded
  * inside kernel/syscall.c's dispatch, so each is the same kernel function its
  * successor reaches; a, ret and the sys_* helpers are that file's. */
-long sys_arch_prctl(int code, uint64_t addr);   /* arch/x86_64/cpu.c */
+long sys_arch_prctl(int code, uint64_t addr);   /* arch/x86_64/segment.c */
 long sys_ioperm(unsigned long from, unsigned long num, int turn_on);   /* arch/x86_64/ioperm.c */
 long sys_iopl(unsigned int level);
 long sys_modify_ldt(int func, void *ptr, unsigned long bytecount);   /* arch/x86_64/ldt.c */

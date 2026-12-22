@@ -10,12 +10,14 @@
 #include <kernel/lib/string.h>
 #include <kernel/mm/swap.h>
 #include <asm/context.h>
+#include <asm/cpu.h>
+#include <asm/gdt.h>
 
 #define SA_SIGINFO 4
 
-/* uc_flags: csgsfs holds ss too, and it is restored as it is */
-#define UC_SIGCONTEXT_SS     2
-#define UC_STRICT_RESTORE_SS 4
+/* uc_flags */
+#define UC_SIGCONTEXT_SS     2   /* csgsfs holds ss, and sigreturn takes it */
+#define UC_STRICT_RESTORE_SS 4   /* as it is, even one that cannot be loaded */
 
 /* ucontext_t: flags, link, stack (SS_DISABLE), mcontext gregs[23] in
  * REG_R8..REG_CR2 order, fpregs → the fxsave area, sigmask */
@@ -23,7 +25,7 @@ static void sig_fill_ucontext(arch_context_t *tf, process_t *p, int sig, uint8_t
                               uint64_t uframe, uint64_t old_mask)
 {
 	memset(uc, 0, 432);
-	*(uint64_t *)uc = UC_SIGCONTEXT_SS | UC_STRICT_RESTORE_SS;
+	*(uint64_t *)uc = UC_SIGCONTEXT_SS | (tf->cs == GDT_USER_CS ? UC_STRICT_RESTORE_SS : 0);
 	*(int32_t  *)(uc + 24) = 2;                      /* uc_stack.ss_flags = SS_DISABLE */
 	uint64_t *g = (uint64_t *)(uc + 40);
 	g[0]  = tf->r8;  g[1]  = tf->r9;  g[2]  = tf->r10; g[3]  = tf->r11;
@@ -31,7 +33,7 @@ static void sig_fill_ucontext(arch_context_t *tf, process_t *p, int sig, uint8_t
 	g[8]  = tf->rdi; g[9]  = tf->rsi; g[10] = tf->rbp; g[11] = tf->rbx;
 	g[12] = tf->rdx; g[13] = tf->rax; g[14] = tf->rcx; g[15] = tf->rsp;
 	g[16] = tf->rip; g[17] = tf->rflags;
-	g[18] = 0x33 | 0x2bUL << 48;                     /* csgsfs: user cs, gs and fs 0, ss */
+	g[18] = (tf->cs & 0xffff) | tf->ss << 48;        /* csgsfs: cs, gs and fs (0, as Linux), ss */
 	if (p->fault_sig == sig) {
 		g[19] = p->fault_err;  g[20] = p->fault_trap;  g[22] = p->fault_addr;
 		p->fault_sig = 0;
@@ -132,6 +134,8 @@ int arch_sig_setup_frame(arch_context_t *tf, process_t *p, int sig, void (*handl
 		tf->rdx = usp + 808;   /* ucontext_t * */
 	}
 	tf->rip                  = (uint64_t)handler;
+	tf->cs                   = GDT_USER_CS;            /* 64-bit code, whatever was interrupted */
+	tf->ss                   = GDT_USER_DS;
 	tf->rflags              &= ~(0x400UL | 0x100UL);   /* the handler starts with DF and TF clear (SysV ABI, Linux) */
 	return 0;
 }
@@ -187,19 +191,24 @@ void arch_rt_sigreturn(arch_context_t *ctx, process_t *p)
 	    copy_from_user(&umask, (void *)(base - 8 + 808 + 296), sizeof(umask)) != 0 ||
 	    !(flags & UC_SIGCONTEXT_SS))
 		return;   /* no ucontext: a frame built by hand, not by delivery */
-	/* csgsfs is not looked at: a program is always on the 64-bit segments, and
-	 * Wine writes the selectors it read from the registers there */
 	ctx->r8  = g[0];  ctx->r9  = g[1];  ctx->r10 = g[2];  ctx->r11 = g[3];
 	ctx->r12 = g[4];  ctx->r13 = g[5];  ctx->r14 = g[6];  ctx->r15 = g[7];
 	ctx->rdi = g[8];  ctx->rsi = g[9];  ctx->rbp = g[10]; ctx->rbx = g[11];
 	ctx->rdx = g[12]; ctx->rax = g[13]; ctx->rcx = g[14]; ctx->rsp = g[15];
 	ctx->rip = g[16];
+	/* ring 3 selectors; one that names no code or stack of ring 3 ends the
+	 * task on the way out (arch_user_frame_ok) */
+	ctx->cs = (g[18] & 0xffff) | 3;
+	ctx->ss = g[18] >> 48 | 3;
+	if (ctx->cs == GDT_USER_CS && !(flags & UC_STRICT_RESTORE_SS) && !seg_frame_ok(ctx)) ctx->ss = GDT_USER_DS;
 	ctx->rflags = (g[17] & 0x00000CD5UL) | 0x202UL;
 	p->sig_mask = umask & ~(SIG_BIT(SIGKILL) | SIG_BIT(SIGSTOP));
 }
 
-/* iretq faults in ring 0 on a non-canonical rip or rsp */
+/* iretq faults in ring 0 on a non-canonical rip or rsp, on a selector ring 3
+ * cannot run on, and on a rip past a 32-bit segment */
 int arch_user_frame_ok(const arch_context_t *tf)
 {
-	return ((tf->rip | tf->rsp) >> 47) == 0;
+	if ((tf->rip | tf->rsp) >> 47) return 0;
+	return (tf->cs == GDT_USER_CS && tf->ss == GDT_USER_DS) || seg_frame_ok(tf);
 }

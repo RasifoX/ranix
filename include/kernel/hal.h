@@ -81,10 +81,10 @@ typedef struct cpu_context {
 	uint32_t            idle_run;       /* idle ticks in a row */
 	int                 rq_n;           /* tasks on rq: counted, not walked, under sched_lock */
 	uint32_t vm_tag;                    /* address space whose TLB entries this CPU may hold */
-	/* x86_64: the user FS base and the parked user GS base this CPU's MSRs
-	 * hold, when tls_cached is set: a switch writes them only on a change */
-	int      tls_cached;
-	uint64_t fs_cached, kgs_cached;
+	/* x86_64: whose ds, es, fs and gs the registers hold (NULL: nobody's),
+	 * and whether the fs and gs bases there are zero (arch/x86_64/segment.c) */
+	struct process *seg_task;
+	uint8_t  fs_zero, gs_zero;
 	int      no_reclaim;   /* > 0: an allocation failing here must not reclaim (the heap holds its lock) */
 	/* rseq mm_cid: the address space whose concurrency id the task running here
 	 * holds, and the id; NULL when it holds none (kernel/rseq.c) */
@@ -115,7 +115,8 @@ void arch_secondary_init(int cpu_id);
 /* Update the kernel stack pointer used on privilege transitions (TSS.RSP0 / SP_EL1). */
 void arch_set_user_kstack(uint64_t kstack_top);
 
-/* TLS base register save/restore (FS_BASE on x86_64, TPIDR_EL0 on AArch64) */
+/* TLS base register save/restore (TPIDR_EL0 on AArch64; on x86_64 FS_BASE and
+ * the data segment registers it goes with) */
 struct process;
 void arch_save_tls(struct process *p);
 void arch_restore_tls(struct process *p);
