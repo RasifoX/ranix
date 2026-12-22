@@ -84,7 +84,8 @@ typedef struct block_device {
     uint64_t   nr_read_secs; /* sectors moved by those transfers */
     uint64_t   nr_writes;     /* device write transfers issued */
     uint64_t   nr_write_secs; /* sectors written by those transfers */
-    uint64_t   read_ns, write_ns; /* time spent in the driver; the device lock
+    uint64_t   nr_flushes;
+    uint64_t   read_ns, write_ns, flush_ns; /* time spent in the driver; the device lock
                                    * serializes transfers, so their sum is busy time */
 
     /* Mounts and open device nodes. A partition counts on its disk too, so a disk
@@ -105,6 +106,8 @@ typedef struct block_device {
 
 int  block_device_register(block_device_t *dev);
 int  block_is_device(const void *p);
+#define BLOCK_STAT_FIELDS 17
+void block_stat(const block_device_t *dev, uint64_t f[BLOCK_STAT_FIELDS]);   /* as /sys/block/.../stat and /proc/diskstats have them */
 void block_get(block_device_t *dev);
 /* A filesystem's hold on its device: block_fs_claim when it is mounted (-EBUSY
  * while an exclusive opener has it), block_fs_get for each further holder of an

@@ -249,6 +249,8 @@ check "proc-modules-ok"  "0"       "$(cat /proc/modules | wc -l)"
 check "proc-kthread-flag" "2097152 0"  "$(awk '{print $9}' /proc/2/stat) $(awk '{print $9}' /proc/self/stat)"
 check "proc-partitions"  "1"       "$(cat /proc/partitions | head -1 | grep -c name)"
 check "proc-diskstats"   "ok"      "$(cat /proc/diskstats >/dev/null 2>&1 && echo ok)"
+# each disk's reads are what its stat file in sysfs says (read before and after: the root is in use), and some disk was read
+check "proc-diskstats-sys" "ok"    "$(for d in /sys/block/*; do n=${d##*/}; read a x < $d/stat; b=$(awk -v n=$n '$3 == n { print $4 }' /proc/diskstats); read c x < $d/stat; [ -n "$b" ] && [ "$b" -ge "$a" ] && [ "$b" -le "$c" ] || echo "$n: $a $b $c"; done | head -3 | grep . || awk '$4 { r = 1 } END { print r ? "ok" : "all zero" }' /proc/diskstats)"
 # A /proc file keeps one inode number: stat twice gives the same, and the directory
 # listing gives that number too. cp and find rely on it (cp skips a file whose
 # inode changes under it).

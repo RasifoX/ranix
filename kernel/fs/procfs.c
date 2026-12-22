@@ -1238,6 +1238,12 @@ static int fill_swaps(char *buf, size_t sz)
 	return swap_proc_swaps(buf, sz);
 }
 
+/* a disk's major and minor, as the first columns of partitions and diskstats */
+static void pb_diskno(pb_t *b, const block_device_t *d)
+{
+	pb_str(b, "   "); pb_u64(b, d->devno >> 8); pb_str(b, " "); pb_u64(b, d->devno & 0xff); pb_str(b, " ");
+}
+
 /* /proc/partitions — registered block devices (lsblk/fdisk/df probe this).
  * #blocks is in 1 KiB units; size_blocks counts 512-byte sectors. */
 static int fill_partitions(char *buf, size_t sz)
@@ -1248,25 +1254,29 @@ static int fill_partitions(char *buf, size_t sz)
 	for (int i = 0; i < n; i++) {
 		block_device_t *d = block_device_get(i);
 		if (!d || !d->size_blocks) continue;   /* a pulled disk, a partition no longer there */
-		pb_str(&b, "   8 "); pb_u64(&b, (uint64_t)i); pb_str(&b, " ");
+		pb_diskno(&b, d);
 		pb_u64(&b, d->size_blocks / 2); pb_str(&b, " ");
 		pb_str(&b, d->name); pb_char(&b, '\n');
 	}
 	return (int)(sz - b.rem);
 }
 
-/* /proc/diskstats — one line per block device (iostat/df probe it). We don't
- * track per-device I/O counters yet, so the 11 stat fields are zero. */
+/* /proc/diskstats: a line per disk and partition, the fields of its stat file in
+ * sysfs behind its number and name (iostat, sar, vmstat -d, df). It said 0 for
+ * all of them. */
 static int fill_diskstats(char *buf, size_t sz)
 {
 	pb_t b = {buf, sz};
 	int n = block_device_count();
 	for (int i = 0; i < n; i++) {
 		block_device_t *d = block_device_get(i);
-		if (!d) continue;
-		pb_str(&b, "   8 "); pb_u64(&b, (uint64_t)i); pb_str(&b, " ");
+		if (!d || (d->parent && !d->size_blocks)) continue;   /* a partition no longer there */
+		uint64_t f[BLOCK_STAT_FIELDS];
+		block_stat(d, f);
+		pb_diskno(&b, d);
 		pb_str(&b, d->name);
-		pb_str(&b, " 0 0 0 0 0 0 0 0 0 0 0\n");
+		for (int k = 0; k < BLOCK_STAT_FIELDS; k++) { pb_char(&b, ' '); pb_u64(&b, f[k]); }
+		pb_char(&b, '\n');
 	}
 	return (int)(sz - b.rem);
 }

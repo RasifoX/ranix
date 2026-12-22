@@ -158,6 +158,25 @@ int block_write(block_device_t *dev, uint64_t lba, const void *buf, uint64_t cou
     return block_write_through(dev, lba, buf, count);
 }
 
+/* A disk's counters as Linux's 17 fields (Documentation/block/stat.rst): reads,
+ * merges, sectors, ms; the same for writes; in flight, busy ms, weighted ms;
+ * four for discard, which no driver has; flushes and their ms. Times round up so
+ * any transfer shows: LTP tst_dev_bytes_written takes io_ticks == 0 as a broken
+ * stat file. */
+static uint64_t ms_up(uint64_t ns) { return (ns + 999999) / 1000000; }
+
+void block_stat(const block_device_t *dev, uint64_t f[BLOCK_STAT_FIELDS])
+{
+    const uint64_t v[BLOCK_STAT_FIELDS] = {
+        dev->nr_reads,  0, dev->nr_read_secs,  ms_up(dev->read_ns),
+        dev->nr_writes, 0, dev->nr_write_secs, ms_up(dev->write_ns),
+        0, ms_up(dev->read_ns + dev->write_ns + dev->flush_ns),
+        ms_up(dev->read_ns) + ms_up(dev->write_ns) + ms_up(dev->flush_ns),
+        0, 0, 0, 0, dev->nr_flushes, ms_up(dev->flush_ns),
+    };
+    memcpy(f, v, sizeof(v));
+}
+
 static block_device_t **devices;
 static int              dev_cnt = 0;
 static int              dev_cap = 0;
@@ -428,7 +447,9 @@ int block_flush(block_device_t *dev)
     mutex_lock(&dev->lock);
     if (dev->dirty) {
         dev->dirty = 0;
+        uint64_t t0 = arch_mono_ns();
         if (block_cmd(dev, BIO_FLUSH, 0, NULL, 0) != 0) { dev->dirty = 1; rc = -EIO; }
+        else { dev->nr_flushes++; dev->flush_ns += arch_mono_ns() - t0; }
     }
     mutex_unlock(&dev->lock);
     psi_leave(psi);
@@ -597,6 +618,7 @@ int block_device_register(block_device_t *dev)
 
     dev->lock     = (mutex_t)MUTEX_INIT;
     dev->nr_reads = dev->nr_read_secs = dev->nr_writes = dev->nr_write_secs = dev->read_ns = dev->write_ns = 0;
+    dev->nr_flushes = dev->flush_ns = 0;
 
     /* the number is the device's from here on: its node, st_rdev and
      * /sys/block/NAME/dev, /sys/dev/block/MAJ:MIN all say the same */
@@ -703,6 +725,7 @@ block_device_t *block_partition_add(block_device_t *parent, uint64_t start_lba,
         pd->ro = parent->ro && !rw_allowed(pd);
         pd->dirty = 0;
         pd->nr_reads = pd->nr_read_secs = pd->nr_writes = pd->nr_write_secs = pd->read_ns = pd->write_ns = 0;
+        pd->nr_flushes = pd->flush_ns = 0;
         pd->size_blocks = nr_sectors;          /* last: until here it read as empty */
         spin_unlock_irq(&block_lock, f);
         return pd;
@@ -843,6 +866,7 @@ void block_device_rebind(block_device_t *dev)
     dev->part_uuid[0] = '\0';
     dev->dirty = 0;
     dev->nr_reads = dev->nr_read_secs = dev->nr_writes = dev->nr_write_secs = dev->read_ns = dev->write_ns = 0;
+    dev->nr_flushes = dev->flush_ns = 0;
     dev->ro = !rw_allowed(dev);
     spin_unlock_irq(&block_lock, f);
 }
