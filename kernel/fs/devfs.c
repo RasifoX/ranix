@@ -725,12 +725,6 @@ static int devfs_subdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *ou
 	return -1;
 }
 
-static vfs_iops_t devfs_subdir_iops = {
-	.lookup  = devfs_subdir_lookup,
-	.readdir = devfs_subdir_readdir,
-	.stat    = devfs_stat,
-};
-
 static vfs_iops_t devfs_symlink_iops; /* forward */
 
 static vfs_inode_t *devfs_symlink_inode(const devfs_symlink_t *sl)
@@ -911,108 +905,150 @@ static vfs_fops_t devfs_dir_fops = { 0 };
  * live in one ramfs directory shared by every devfs mount, as devtmpfs is one
  * instance; the kernel's own names above stay as they are and cannot be
  * replaced or removed (EEXIST, EPERM). Directories made here are plain ramfs
- * ones, so everything below them is ramfs's. */
-static vfs_inode_t *devfs_upper;
+ * ones, so everything below them is ramfs's.
+ *
+ * The kernel's own directories (dri, input, snd...) take names the same way,
+ * udev's by-path and by-id among them: what was made in one is in a directory
+ * of devfs_subs called the same. Not pts, whose names are the PTYs. */
+static vfs_inode_t *devfs_upper, *devfs_subs;
 static spinlock_t   devfs_upper_lock = SPINLOCK_INIT;
 
 static vfs_iops_t devfs_root_iops;
 
-/* one of the kernel's names (the lookup's copy is dropped again) */
+/* the kernel's own name in dir, the root or one of its directories */
+static vfs_inode_t *lower_lookup(vfs_inode_t *dir, const char *name)
+{
+	return dir->iops == &devfs_root_iops ? devfs_lookup(dir, name) : devfs_subdir_lookup(dir, name);
+}
+
+static int lower_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	return dir->iops == &devfs_root_iops ? devfs_readdir(dir, idx, out) : devfs_subdir_readdir(dir, idx, out);
+}
+
+/* is it one of the kernel's names? (the lookup's copy is dropped again) */
 static int devfs_static_has(vfs_inode_t *dir, const char *name)
 {
-	vfs_inode_t *in = devfs_lookup(dir, name);
+	vfs_inode_t *in = lower_lookup(dir, name);
 	if (!in) return 0;
 	kfree(in);   /* a fresh copy whose priv the inode does not own */
 	return 1;
 }
 
-static vfs_inode_t *upper_of(vfs_inode_t *dir)
+/* The ramfs directory with what was made in dir; make: there from now on. A
+ * directory further down is a ramfs one itself. NULL: none. */
+static vfs_inode_t *upper_of(vfs_inode_t *dir, int make)
 {
-	return dir && dir->iops == &devfs_root_iops ? devfs_upper : dir;
+	if (dir->iops == &devfs_root_iops) return devfs_upper;
+	if (dir->iops != &devfs_subdir_iops) return dir;
+	const char *ref = dir->priv;
+	char name[32];
+	size_t n = 0;
+	while (ref[n] && ref[n] != '/') n++;
+	if (!devfs_subs || n >= sizeof(name) || (n == 3 && !memcmp(ref, "pts", 3))) return NULL;
+	memcpy(name, ref, n);
+	name[n] = '\0';
+	vfs_inode_t *up = devfs_subs->iops->lookup(devfs_subs, name);
+	if (up || !make) return up;
+	devfs_subs->iops->mkdir(devfs_subs, name, 0755);   /* or another task has just */
+	return devfs_subs->iops->lookup(devfs_subs, name);
 }
 
-static vfs_inode_t *devfs_root_lookup(vfs_inode_t *dir, const char *name)
+static vfs_inode_t *devfs_dir_lookup(vfs_inode_t *dir, const char *name)
 {
-	vfs_inode_t *in = devfs_lookup(dir, name);
-	if (in || !devfs_upper) return in;
-	return devfs_upper->iops->lookup(devfs_upper, name);
+	vfs_inode_t *in = lower_lookup(dir, name), *up;
+	if (in || !(up = upper_of(dir, 0))) return in;
+	in = up->iops->lookup(up, name);
+	if (in) in->dcache_ok = 1;   /* a ramfs inode, one for all: unlike the nodes beside it */
+	return in;
 }
 
-static int devfs_root_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+static int devfs_dir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
-	if (devfs_readdir(dir, idx, out) == 0) return 0;
-	if (!devfs_upper) return -1;
+	if (lower_readdir(dir, idx, out) == 0) return 0;
+	vfs_inode_t *up = upper_of(dir, 0);
+	if (!up) return -1;
 	uint32_t n = 0;   /* the kernel's names come first */
 	vfs_dirent_t tmp;
-	while (devfs_readdir(dir, n, &tmp) == 0) n++;
+	while (lower_readdir(dir, n, &tmp) == 0) n++;
 	if (idx < n) return -1;
-	int r = devfs_upper->iops->readdir(devfs_upper, idx - n, out);
+	int r = up->iops->readdir(up, idx - n, out);
 	if (r == 0) out->next_off += n;
 	return r;
 }
 
-static int devfs_root_create(vfs_inode_t *dir, const char *name, mode_t mode)
+/* where a new name goes: err is why not */
+static vfs_inode_t *upper_for_new(vfs_inode_t *dir, const char *name, int *err)
 {
-	if (devfs_static_has(dir, name)) return -EEXIST;
-	return devfs_upper->iops->create(devfs_upper, name, mode);
-}
-static int devfs_root_mkdir(vfs_inode_t *dir, const char *name, mode_t mode)
-{
-	if (devfs_static_has(dir, name)) return -EEXIST;
-	return devfs_upper->iops->mkdir(devfs_upper, name, mode);
-}
-static int devfs_root_mknod(vfs_inode_t *dir, const char *name, mode_t mode, dev_t dev)
-{
-	if (devfs_static_has(dir, name)) return -EEXIST;
-	return devfs_upper->iops->mknod(devfs_upper, name, mode, dev);
-}
-static int devfs_root_symlink(vfs_inode_t *dir, const char *name, const char *target)
-{
-	if (devfs_static_has(dir, name)) return -EEXIST;
-	return devfs_upper->iops->symlink(devfs_upper, name, target);
-}
-static int devfs_root_link(vfs_inode_t *dir, const char *name, vfs_inode_t *target)
-{
-	if (devfs_static_has(dir, name)) return -EEXIST;
-	return devfs_upper->iops->link(devfs_upper, name, target);
-}
-static int devfs_root_unlink(vfs_inode_t *dir, const char *name)
-{
-	if (devfs_static_has(dir, name)) return -EPERM;
-	return devfs_upper->iops->unlink(devfs_upper, name);
-}
-static int devfs_root_remove(vfs_inode_t *dir, const char *name, int want_dir)
-{
-	if (devfs_static_has(dir, name)) return -EPERM;
-	return devfs_upper->iops->remove(devfs_upper, name, want_dir);
-}
-static int devfs_root_rename2(vfs_inode_t *od, const char *on, vfs_inode_t *nd, const char *nn, unsigned fl)
-{
-	if ((od->iops == &devfs_root_iops && devfs_static_has(od, on)) ||
-	    (nd->iops == &devfs_root_iops && devfs_static_has(nd, nn)))
-		return -EPERM;
-	vfs_inode_t *a = upper_of(od), *b = upper_of(nd);
-	return fl ? devfs_upper->iops->rename2(a, on, b, nn, fl) : devfs_upper->iops->rename(a, on, b, nn);
-}
-static int devfs_root_rename(vfs_inode_t *od, const char *on, vfs_inode_t *nd, const char *nn)
-{
-	return devfs_root_rename2(od, on, nd, nn, 0);
+	*err = -EEXIST;
+	if (devfs_static_has(dir, name)) return NULL;
+	*err = -EPERM;
+	return upper_of(dir, 1);
 }
 
-static vfs_iops_t devfs_root_iops = {
-	.lookup  = devfs_root_lookup,
-	.readdir = devfs_root_readdir,
-	.stat    = devfs_stat,
-	.create  = devfs_root_create,
-	.mkdir   = devfs_root_mkdir,
-	.mknod   = devfs_root_mknod,
-	.symlink = devfs_root_symlink,
-	.link    = devfs_root_link,
-	.unlink  = devfs_root_unlink,
-	.remove  = devfs_root_remove,
-	.rename  = devfs_root_rename,
-	.rename2 = devfs_root_rename2,
-};
+static int devfs_dir_create(vfs_inode_t *dir, const char *name, mode_t mode)
+{
+	int err;
+	vfs_inode_t *up = upper_for_new(dir, name, &err);
+	return up ? up->iops->create(up, name, mode) : err;
+}
+static int devfs_dir_mkdir(vfs_inode_t *dir, const char *name, mode_t mode)
+{
+	int err;
+	vfs_inode_t *up = upper_for_new(dir, name, &err);
+	return up ? up->iops->mkdir(up, name, mode) : err;
+}
+static int devfs_dir_mknod(vfs_inode_t *dir, const char *name, mode_t mode, dev_t dev)
+{
+	int err;
+	vfs_inode_t *up = upper_for_new(dir, name, &err);
+	return up ? up->iops->mknod(up, name, mode, dev) : err;
+}
+static int devfs_dir_symlink(vfs_inode_t *dir, const char *name, const char *target)
+{
+	int err;
+	vfs_inode_t *up = upper_for_new(dir, name, &err);
+	return up ? up->iops->symlink(up, name, target) : err;
+}
+static int devfs_dir_link(vfs_inode_t *dir, const char *name, vfs_inode_t *target)
+{
+	int err;
+	vfs_inode_t *up = upper_for_new(dir, name, &err);
+	return up ? up->iops->link(up, name, target) : err;
+}
+static int devfs_dir_unlink(vfs_inode_t *dir, const char *name)
+{
+	if (devfs_static_has(dir, name)) return -EPERM;
+	vfs_inode_t *up = upper_of(dir, 0);
+	return up ? up->iops->unlink(up, name) : -ENOENT;
+}
+static int devfs_dir_remove(vfs_inode_t *dir, const char *name, int want_dir)
+{
+	if (devfs_static_has(dir, name)) return -EPERM;
+	vfs_inode_t *up = upper_of(dir, 0);
+	return up ? up->iops->remove(up, name, want_dir) : -ENOENT;
+}
+static int devfs_layered(vfs_inode_t *dir) { return dir->iops == &devfs_root_iops || dir->iops == &devfs_subdir_iops; }
+static int devfs_dir_rename2(vfs_inode_t *od, const char *on, vfs_inode_t *nd, const char *nn, unsigned fl)
+{
+	if ((devfs_layered(od) && devfs_static_has(od, on)) || (devfs_layered(nd) && devfs_static_has(nd, nn)))
+		return -EPERM;
+	vfs_inode_t *a = upper_of(od, 0), *b = upper_of(nd, 1);
+	if (!a) return -ENOENT;
+	if (!b) return -EPERM;
+	return fl ? a->iops->rename2(a, on, b, nn, fl) : a->iops->rename(a, on, b, nn);
+}
+static int devfs_dir_rename(vfs_inode_t *od, const char *on, vfs_inode_t *nd, const char *nn)
+{
+	return devfs_dir_rename2(od, on, nd, nn, 0);
+}
+
+#define DEVFS_DIR_IOPS { \
+	.lookup  = devfs_dir_lookup,  .readdir = devfs_dir_readdir, .stat    = devfs_stat, \
+	.create  = devfs_dir_create,  .mkdir   = devfs_dir_mkdir,   .mknod   = devfs_dir_mknod, \
+	.symlink = devfs_dir_symlink, .link    = devfs_dir_link,    .unlink  = devfs_dir_unlink, \
+	.remove  = devfs_dir_remove,  .rename  = devfs_dir_rename,  .rename2 = devfs_dir_rename2, }
+static vfs_iops_t devfs_root_iops = DEVFS_DIR_IOPS, devfs_subdir_iops = DEVFS_DIR_IOPS;
 
 /* The /dev of an agent session. The list applies to the mount, not to the caller,
  * and each mount keeps its own dentries, so a name cached by the host's /dev
@@ -1052,6 +1088,17 @@ static vfs_iops_t devfs_session_iops = {
 
 /* ── mount ────────────────────────────────────────────────────── */
 
+/* one of the ramfs directories every devfs mount shares, made once */
+static vfs_inode_t *devfs_shared_dir(vfs_inode_t **at)
+{
+	vfs_inode_t *up = *at ? NULL : ramfs_dir_new();
+	uint64_t f = spin_lock_irq(&devfs_upper_lock);
+	if (!*at) { *at = up; up = NULL; }
+	spin_unlock_irq(&devfs_upper_lock, f);
+	if (up) { kfree(up->priv); kfree(up); }
+	return *at;
+}
+
 int devfs_mount(vfs_mount_t *mnt, void *data)
 {
 	vfs_inode_t *root_inode = kmalloc(sizeof(*root_inode));
@@ -1063,13 +1110,9 @@ int devfs_mount(vfs_mount_t *mnt, void *data)
 	root_inode->refcount= 1;
 	int session = data && strcmp(data, ASESS_MOUNT_OPT) == 0;
 	root_inode->iops    = session ? &devfs_session_iops : &devfs_root_iops;
-	if (!session) {   /* the shared directory of names root makes, once */
-		vfs_inode_t *up = devfs_upper ? NULL : ramfs_dir_new();
-		uint64_t f = spin_lock_irq(&devfs_upper_lock);
-		if (!devfs_upper) { devfs_upper = up; up = NULL; }
-		spin_unlock_irq(&devfs_upper_lock, f);
-		if (up) { kfree(up->priv); kfree(up); }
-		if (!devfs_upper) { kfree(root_inode); return -1; }
+	if (!session && (!devfs_shared_dir(&devfs_upper) || !devfs_shared_dir(&devfs_subs))) {
+		kfree(root_inode);
+		return -1;
 	}
 	root_inode->fops    = &devfs_dir_fops;
 
