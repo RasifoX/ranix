@@ -10,6 +10,7 @@
 #include <kernel/kprintf.h>
 #include <kernel/ksyms.h>
 #include <kernel/proc.h>
+#include <kernel/smp.h>
 #include <kernel/pstore.h>
 #include <kernel/net/netconsole.h>
 #include <kernel/tty/fb_tty.h>
@@ -566,6 +567,42 @@ void panic_fault_detail(uint64_t fa, uint64_t sp, int is_write,
  * identically on a monochrome framebuffer and a serial line. Rich enough that a
  * photo of the screen is sufficient to diagnose: symbolized fault site and call
  * trace (kallsyms), full register file, and the exact build identity. */
+/* The panic stops every other CPU where it stands, as Linux's
+ * smp_send_stop: the screen says "state frozen", and a CPU still running
+ * could change the state it shows, fill the log or keep driving a device.
+ * The panicking CPU asks the arch to interrupt the others (an NMI on x86,
+ * which reaches a CPU spinning with interrupts off); each one counts itself
+ * and halts for good. A CPU can stop with a lock held (the screen's, a network
+ * card's), so once all of them answered the locks are open to the one CPU
+ * left (spin_alone); if one did not, it may still run and they stay real. */
+static volatile uint32_t panic_stopper;   /* the panicking CPU's id + 1, once it stops the rest */
+static volatile uint32_t panic_stopped;
+static int               panic_others;    /* CPUs asked to stop */
+
+void kpanic_stop_check(void)
+{
+    uint32_t by = panic_stopper;
+    /* the watchdog's NMI can land on the panicking CPU too: it goes on */
+    if (!by || by == (uint32_t)arch_get_cpu_ctx()->cpu_id + 1) return;
+    irq_disable();
+    atomic_fetch_add32(&panic_stopped, 1);
+    for (;;) arch_halt();
+}
+
+static void panic_stop_others(uint32_t me)
+{
+    panic_others = smp_ncpus - 1;
+    if (panic_others > 0) {
+        panic_stopper = me;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        arch_smp_stop_others();
+        /* a moment for them to answer; the report is written either way */
+        for (uint64_t spin = 0; spin < 200000000ULL && panic_stopped < (uint32_t)panic_others; spin++)
+            cpu_relax();
+    }
+    if (panic_stopped >= (uint32_t)(panic_others > 0 ? panic_others : 0)) spin_alone = 1;
+}
+
 /* Claim the panic for this CPU. A second panic on the same CPU (a fault while
  * painting) resets; another CPU halts quietly and lets the first one finish. */
 static void panic_enter(const char *msg)
@@ -581,6 +618,7 @@ static void panic_enter(const char *msg)
         if (prev == me) panic_reset_nested();
         for (;;) arch_halt();
     }
+    panic_stop_others(me);       /* nothing else may move while the state is shown */
     kprintf_unlocked = 1;
     splash_panic();              /* no CPU's tick may paint over the panic screen */
     panic_reset_begin(msg);      /* before anything that can wedge or fault */
@@ -708,6 +746,8 @@ void panic_report(const char *msg, arch_context_t *ctx)
     kprintf("  who     CPU %llu  PID %d (%s)  last mark %s\n",
             c ? c->cpu_id : 0, p_ok ? (int)p->pid : -1,
             p_ok ? p->name : "?", c && c->wd_where ? c->wd_where : "?");
+    if (panic_others > 0)
+        kprintf("  cpus    %u of %d others stopped\n", (unsigned)panic_stopped, panic_others);
     kprintf("  build   ranix %s [%s] %s  %s\n", ranix_version, ranix_gitrev, ranix_arch, ranix_builddate);
     kprintf("  uptime  %llu.%03llus\n", up_s, up_ms);
 

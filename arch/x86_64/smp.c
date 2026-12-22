@@ -644,6 +644,14 @@ void arch_smp_ipi_send(int cpu_id)
 	lapic_icr(cpu_apic_id[cpu_id], ICR_FIXED | 0xF0);
 }
 
+/* NMI to every CPU but this one (ICR shorthand "all excluding self",
+ * delivery mode NMI): exc_dispatch calls kpanic_stop_check */
+void arch_smp_stop_others(void)
+{
+	if (!lapic) return;
+	lapic_icr(0, 0x000C0000u | 0x400u | ICR_ASSERT);
+}
+
 void arch_smp_ipi_ack(void)
 {
 	if (lapic) lapic_write(LAPIC_EOI, 0);

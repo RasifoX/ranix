@@ -302,6 +302,7 @@ void smp_ipi_membarrier_ack(void)
 /* SGI #0 handler — aarch64 IPI. Shared between resched and membarrier. */
 void smp_ipi_handler(void)
 {
+	kpanic_stop_check();   /* another CPU panicked: does not return */
 	smp_ipi_membarrier_ack();
 	arch_get_cpu_ctx()->need_resched = 1;
 	arch_smp_ipi_ack();

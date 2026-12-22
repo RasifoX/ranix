@@ -49,6 +49,7 @@
 #include <kernel/sysvipc.h>
 #include <kernel/psi.h>
 #include <kernel/rlimit.h>
+#include <kernel/fs/textsnap.h>
 
 /*
  * procfs — virtual filesystem at /proc.
@@ -1331,7 +1332,6 @@ static const struct {
 /* drivers/watchdog/wdog_core.c is x86_64 only: weak, so NULL elsewhere */
 #pragma weak wdog_deadline_left
 #pragma weak wdog_deadline_set
-#define PROCFS_BUF_SIZE 4096
 #define PROCFS_MAX_ORDER 8   /* 4 KB << 8 = 1 MB: the most one /proc file renders */
 #define PROCFS_MAPS_ORDER 12 /* 16 MB for maps and smaps: 65530 mappings (vm.max_map_count) fit */
 
@@ -1615,7 +1615,7 @@ static int procfs_fill(procfs_inode_priv_t *pr, char *tmp, size_t sz)
 
 /* What an open /proc file keeps (f->priv): the rendered text read so far
  * (procfs_file_read), and for mounts the change count it has seen. */
-typedef struct { uint64_t phys; int order; int len; uint32_t event; unsigned long ns; } procfs_snap_t;
+typedef struct { textsnap_t text; uint32_t event; unsigned long ns; } procfs_snap_t;
 
 static procfs_snap_t *procfs_snap(vfs_file_t *f)
 {
@@ -1629,8 +1629,14 @@ static procfs_snap_t *procfs_snap(vfs_file_t *f)
 
 static void procfs_snap_text_drop(procfs_snap_t *sn)
 {
-	if (sn && sn->phys) buddy_free(sn->phys, sn->order);
-	if (sn) { sn->phys = 0; sn->len = 0; }
+	if (sn) textsnap_drop(&sn->text);
+}
+
+/* textsnap's renderer: a file that cannot be rendered reads as empty */
+static int procfs_fill_text(void *arg, char *buf, size_t sz)
+{
+	int n = procfs_fill(arg, buf, sz);
+	return n < 0 ? 0 : n;
 }
 
 static int procfs_file_close(vfs_file_t *f)
@@ -1661,45 +1667,13 @@ static ssize_t procfs_file_read(vfs_file_t *f, void *buf, size_t len)
 
 	/* The file is rendered when it is read from its start and kept with the
 	 * open file; later reads go on from the copy, as Linux's seq_file keeps its
-	 * place. Each read rendered the whole file again and served one slice: a
-	 * process with 20000 mappings read its maps in 12 s, quadratic in their
-	 * number. Into one page first; output that fills it is cut, so render again
-	 * into twice the space, up to the file kind's bound. */
+	 * place (textsnap). Each read rendered the whole file again and served one
+	 * slice: a process with 20000 mappings read its maps in 12 s, quadratic in
+	 * their number. */
 	procfs_snap_t *sn = procfs_snap(f);
 	if (!sn) return -ENOMEM;
-	if (f->pos == 0 || !sn->phys) {
-		procfs_snap_text_drop(sn);
-		int maxo = pr->type == PROC_F_P_MAPS || pr->type == PROC_F_P_SMAPS ? PROCFS_MAPS_ORDER : PROCFS_MAX_ORDER;
-		uint64_t phys = 0;
-		int n = 0, order = 0;
-		for (;; order++) {
-			phys = (uint64_t)buddy_alloc(order);
-			if (!phys) {
-				if (!order) return -1;
-				order--;   /* no room for more: keep what the smaller one held */
-				phys = (uint64_t)buddy_alloc(order);
-				if (!phys) return -ENOMEM;
-				n = procfs_fill(pr, (char *)PHYS_TO_VIRT(phys), (size_t)PROCFS_BUF_SIZE << order);
-				break;
-			}
-			size_t sz = (size_t)PROCFS_BUF_SIZE << order;
-			n = procfs_fill(pr, (char *)PHYS_TO_VIRT(phys), sz);
-			if ((size_t)n < sz || order == maxo) break;
-			buddy_free(phys, order);
-		}
-		sn->phys = phys; sn->order = order; sn->len = n;
-	}
-
-	/* serve from pos */
-	ssize_t ret = 0;
-	if (f->pos < (off_t)sn->len) {
-		size_t avail = (size_t)(sn->len - f->pos);
-		if (len > avail) len = avail;
-		if (fop_copy_to(buf, (char *)PHYS_TO_VIRT(sn->phys) + f->pos, len) != 0) return -EFAULT;
-		f->pos += (off_t)len;
-		ret = (ssize_t)len;
-	}
-	return ret;
+	int maxo = pr->type == PROC_F_P_MAPS || pr->type == PROC_F_P_SMAPS ? PROCFS_MAPS_ORDER : PROCFS_MAX_ORDER;
+	return textsnap_read(&sn->text, f, buf, len, procfs_fill_text, pr, maxo);
 }
 
 /* oom_score_adj: -1000..1000; anyone may make themselves a likelier victim,
@@ -3619,26 +3593,28 @@ static vfs_inode_t *procfs_uidmap_inode(int pid, int is_gid)
 
 /* ── /proc/<pid>/cgroup — cgroup v2 membership ("0::<path>") ── */
 
-static ssize_t procfs_cgroup_read(vfs_file_t *f, void *buf, size_t len)
+static int procfs_cgroup_fill(void *arg, char *buf, size_t sz)
 {
-	procfs_fddir_priv_t *pr = f->inode->priv;
+	procfs_fddir_priv_t *pr = arg;
 	int pid = pr ? pr->pid : 0;
 	process_t *p = pid == 0 ? task_current() : proc_get((pid_t)pid);
-	if (!p) return -1;
-	char tmp[160];
-	tmp[0] = '0'; tmp[1] = ':'; tmp[2] = ':';
-	int n = 3 + cgroup_proc_path(p, tmp + 3, (int)sizeof(tmp) - 4);
-	tmp[n++] = '\n';
+	if (!p) return -ESRCH;
+	memcpy(buf, "0::", 3);
+	int n = cgroup_proc_path(p, buf + 3, (int)sz - 4);   /* a path of any depth */
 	if (pid) proc_put(p);
-	if (f->pos >= (off_t)n) return 0;
-	size_t avail = (size_t)(n - f->pos);
-	if (len > avail) len = avail;
-	if (fop_copy_to(buf, tmp + f->pos, len) != 0) return -EFAULT;
-	f->pos += (off_t)len;
-	return (ssize_t)len;
+	if (n >= (int)sz - 4) return (int)sz;
+	buf[3 + n] = '\n';
+	return 3 + n + 1;
 }
 
-static vfs_fops_t procfs_cgroup_fops = { .read = procfs_cgroup_read };
+static ssize_t procfs_cgroup_read(vfs_file_t *f, void *buf, size_t len)
+{
+	procfs_snap_t *sn = procfs_snap(f);
+	if (!sn) return -ENOMEM;
+	return textsnap_read(&sn->text, f, buf, len, procfs_cgroup_fill, f->inode->priv, PROCFS_MAX_ORDER);
+}
+
+static vfs_fops_t procfs_cgroup_fops = { .read = procfs_cgroup_read, .close = procfs_file_close };
 
 static vfs_inode_t *procfs_cgroup_inode(int pid)
 {

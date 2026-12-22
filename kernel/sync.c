@@ -431,8 +431,11 @@ static void spin_wait_diag(spinlock_t *l, uint32_t my, int self, void *pc)
 	if (noted) spin_ev_add(SPIN_EV_WAIT_END, l, pc, NULL, -1, (mono_ns() - t0) / 1000000ULL);
 }
 
+volatile int spin_alone;
+
 static void spin_lock_at(spinlock_t *l, void *pc, int irqs_on)
 {
+	if (spin_alone) return;
 	if (!spin_diag_on) {
 		/* Fast path must not touch arch_get_cpu_ctx(): locks are taken very early
 		 * in boot before the per-CPU area (x86 GS-base) is set up, and a deref
@@ -472,6 +475,7 @@ void spin_lock(spinlock_t *l)
 
 void spin_unlock(spinlock_t *l)
 {
+	if (spin_alone) return;   /* taken without a ticket, or never to be released */
 	if (!spin_diag_on) {
 		l->owner = -1;
 		atomic_fetch_add32(&l->head, 1);
@@ -515,6 +519,7 @@ uint64_t spin_lock_irq(spinlock_t *l)
 int spin_trylock_irq(spinlock_t *l, uint64_t *flags)
 {
 	uint64_t f = irq_save();
+	if (spin_alone) { *flags = f; return 1; }
 	struct spin_cpu *sc = spin_diag_on ? &spin_cpus[arch_get_cpu_ctx()->cpu_id] : NULL;
 	spinlock_t *ow = NULL; uint32_t ot = 0; int ok = 0;
 	if (sc) {   /* the ticket window, as in spin_lock_at */

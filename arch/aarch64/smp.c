@@ -85,6 +85,15 @@ void arch_smp_ipi_send(int cpu_id)
 	__asm__ volatile("dsb sy" ::: "memory");
 }
 
+/* No NMI here: the ordinary IPI, which a CPU spinning with interrupts off does
+ * not take (smp_ipi_handler calls kpanic_stop_check) */
+void arch_smp_stop_others(void)
+{
+	int me = (int)arch_get_cpu_ctx()->cpu_id;
+	for (int i = 0; i < smp_ncpus; i++)
+		if (i != me) arch_smp_ipi_send(i);
+}
+
 void arch_smp_ipi_ack(void)
 {
 	/* EOI for SGI is handled by the GIC irq_dispatch path */

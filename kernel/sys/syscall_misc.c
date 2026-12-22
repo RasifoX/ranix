@@ -1242,17 +1242,12 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 	if (strncpy_from_user(kfstype, fstype, sizeof(kfstype)) < 0) return -EFAULT;
 	unsigned long mflags = mnt_flags_of(flags);
 
-	/* sysfs/cgroup/devtmpfs etc. → accept silently */
-	const char *fsname = kfstype;
-	if (strcmp(kfstype, "cgroup") == 0)  return 0;
-	if (strcmp(kfstype, "binfmt_misc") == 0) return 0;
-	if (strcmp(kfstype, "pstore") == 0)  return 0;
-	if (strcmp(kfstype, "efivarfs") == 0) return 0;
-	if (strcmp(kfstype, "securityfs") == 0) return 0;
-	if (strcmp(kfstype, "configfs") == 0) return 0;
-
 	/* a type this kernel does not have is ENODEV, as on Linux: tools probe for
-	 * filesystems that way (LTP took xfs and btrfs for present on EINVAL) */
+	 * filesystems that way (LTP took xfs and btrfs for present on EINVAL). Every
+	 * type alike: cgroup (v1), binfmt_misc, pstore, efivarfs, securityfs and
+	 * configfs answered 0 having mounted nothing, and systemd, not finding the
+	 * mount it was told was made, failed with a protocol error. */
+	const char *fsname = kfstype;
 	if (!vfs_fstype_known(fsname)) return -ENODEV;
 
 	/* block-backed filesystems take a block_device as the fill data; resolve

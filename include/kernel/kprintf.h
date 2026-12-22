@@ -59,4 +59,8 @@ int    kprintf_line_ready(uint64_t pos);   /* /dev/kmsg poll: 1 a line, 2 overru
 extern int dmesg_restrict;
 void klog_pstore_beat(uint64_t ticks);
 
+/* Called where arch_smp_stop_others lands: when another CPU has panicked this
+ * one halts for good, otherwise nothing happens. */
+void kpanic_stop_check(void);
+
 #endif

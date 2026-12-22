@@ -24,6 +24,10 @@ typedef struct {
 
 #define SPINLOCK_INIT  { 0, 0, -1, 0 }
 
+/* Set by a panic once every other CPU has halted: one CPU is left, with IRQs
+ * off, so there is nobody to exclude, and a lock a halted CPU (or the fault
+ * itself) left taken would never be released. Every lock then opens at once. */
+extern volatile int spin_alone;
 void spin_lock(spinlock_t *l);
 void spin_unlock(spinlock_t *l);
 

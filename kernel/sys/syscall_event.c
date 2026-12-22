@@ -630,6 +630,57 @@ typedef struct inotify {
     int           overflowed;   /* an IN_Q_OVERFLOW waits in the queue */
 } inotify_t;
 
+/* Which paths some watch is on, as counts per hash slot: an event on a path
+ * whose slot counts 0 has no watch to find, and goes without taking the pool
+ * lock or walking every watch of every instance. Every open, read and exec
+ * made that walk under one lock: four CPUs starting processes spent 37% of
+ * their time in it on Casper's Debian (12-20). A watch counts in the slot of
+ * its path from when it is added to when it is freed, and moves slot when a
+ * rename rewrites its path. Collisions only cost the walk. */
+#define INOT_FILTER_N 4096
+static volatile int32_t inot_filter[INOT_FILTER_N];
+
+static uint32_t inot_slot(const char *p)
+{
+    uint32_t h = 2166136261u;   /* FNV-1a */
+    for (; *p; p++) h = (h ^ (uint8_t)*p) * 16777619u;
+    return h & (INOT_FILTER_N - 1);
+}
+
+static void inot_filter_count(const char *path, int32_t d)
+{
+    __atomic_add_fetch(&inot_filter[inot_slot(path)], d, __ATOMIC_SEQ_CST);
+}
+
+static int inot_maybe_watched(const char *path)
+{
+    return __atomic_load_n(&inot_filter[inot_slot(path)], __ATOMIC_SEQ_CST) != 0;
+}
+
+static void inot_watch_free(inot_watch_t *w)
+{
+    inot_filter_count(w->path, -1);
+    kfree(w->path);
+    kfree(w);
+}
+
+/* Already canonical as path_normalize makes it: absolute, no empty, "." or
+ * ".." component, no trailing slash. Then the filter can be asked before a
+ * copy is made to normalize. */
+static int path_is_canonical(const char *p)
+{
+    if (p[0] != '/') return 0;
+    if (!p[1]) return 1;
+    for (const char *c = p; *c; c++) {
+        if (*c != '/') continue;
+        const char *n = c + 1;
+        if (*n == '/' || *n == '\0') return 0;
+        if (n[0] == '.' && (n[1] == '/' || n[1] == '\0')) return 0;
+        if (n[0] == '.' && n[1] == '.' && (n[2] == '/' || n[2] == '\0')) return 0;
+    }
+    return 1;
+}
+
 /* every live instance; event delivery walks it under inot_pool_lock, then
  * each instance's lock */
 static inotify_t *inot_list;
@@ -670,8 +721,15 @@ static void inotify_deliver_canon(const char *path, uint32_t mask, const char *n
 static void dnotify_deliver(const char *dir, uint32_t mask);
 
 /* watches hold canonical paths ("dir/./x" is "dir/x"), so events are made so too */
+static volatile int dn_used;
+
 static void inotify_deliver_event(const char *path, uint32_t mask, const char *name)
 {
+    /* nothing watches this path or its directory's names: done (a rename
+     * rewrites watches below it, so it always walks) */
+    if ((mask & IN_ALL_EVENTS) != IN_MOVE_SELF && !(name && dn_used) &&
+        path_is_canonical(path) && !inot_maybe_watched(path))
+        return;
     size_t n = strlen(path);
     char *p = n < PATH_MAX ? kmalloc(PATH_MAX) : NULL;
     if (!p) return;
@@ -713,7 +771,6 @@ typedef struct {
 
 static dnotify_t dn_pool[DN_MAX];
 static spinlock_t dn_lock = SPINLOCK_INIT;
-static volatile int dn_used;
 
 /* the inotify event an entry change is, as DN_* (Linux convert_arg, inverted) */
 static uint32_t dn_bits_of(uint32_t ev)
@@ -827,6 +884,7 @@ static void inotify_deliver_canon(const char *path, uint32_t mask, const char *n
     uint32_t ev = mask & IN_ALL_EVENTS;
     uint32_t cookie = (ev & (IN_MOVED_FROM | IN_MOVED_TO)) ? vfs_inotify_cookie : 0;
     size_t pl_len = strlen(path);
+    if (ev != IN_MOVE_SELF && !inot_maybe_watched(path)) return;
     uint64_t pl = spin_lock_irq(&inot_pool_lock);
     for (inotify_t *inst = inot_list; inst; inst = inst->next) {
         uint64_t f = spin_lock_irq(&inst->lock);
@@ -839,8 +897,10 @@ static void inotify_deliver_canon(const char *path, uint32_t mask, const char *n
                 if ((self || below) && name) {
                     size_t nl = strlen(name), rest = strlen(wt->path + pl_len);
                     if (nl + rest < PATH_MAX) {
+                        inot_filter_count(wt->path, -1);
                         memmove(wt->path + nl, wt->path + pl_len, rest + 1);
                         memcpy(wt->path, name, nl);
+                        inot_filter_count(wt->path, 1);
                     }
                 }
                 pp = &wt->next;
@@ -852,8 +912,7 @@ static void inotify_deliver_canon(const char *path, uint32_t mask, const char *n
                 inot_queue(inst, wt->wd, IN_IGNORED, 0, NULL);
                 *pp = wt->next;
                 inst->nwatches--;
-                kfree(wt->path);
-                kfree(wt);
+                inot_watch_free(wt);
                 continue;
             }
             if (wt->mask & ev) inot_queue(inst, wt->wd, mask, cookie, name);
@@ -932,7 +991,7 @@ static int inotify_close_vfs(vfs_file_t *file)
         if (*pp == inst) { *pp = inst->next; break; }
     __atomic_sub_fetch(&vfs_inotify_users, 1, __ATOMIC_RELAXED);
     spin_unlock_irq(&inot_pool_lock, f);
-    for (inot_watch_t *w = inst->watches, *nw; w; w = nw) { nw = w->next; kfree(w->path); kfree(w); }
+    for (inot_watch_t *w = inst->watches, *nw; w; w = nw) { nw = w->next; inot_watch_free(w); }
     for (inot_evt_t *e = inst->head, *ne; e; e = ne) { ne = e->next; kfree(e); }
     kfree(inst);
     return 0;
@@ -1062,6 +1121,7 @@ static long inotify_add_watch_inst(inotify_t *inst, const char *upath, uint32_t 
     nw->wd   = inst->wd_next++;
     nw->mask = mask;
     nw->path = kpath;
+    inot_filter_count(kpath, 1);
     nw->next = inst->watches;
     inst->watches = nw;
     inst->nwatches++;
@@ -1089,8 +1149,7 @@ static void inotify_unmount(const char *mp)
             inot_queue(inst, wt->wd, IN_IGNORED, 0, NULL);
             *pp = wt->next;
             inst->nwatches--;
-            kfree(wt->path);
-            kfree(wt);
+            inot_watch_free(wt);
         }
         spin_unlock_irq(&inst->lock, f);
     }
@@ -1114,8 +1173,7 @@ static long sys_inotify_rm_watch(int ifd, int wd)
         inst->nwatches--;
         inot_queue(inst, wd, IN_IGNORED, 0, NULL);
         spin_unlock_irq(&inst->lock, f);
-        kfree(w->path);
-        kfree(w);
+        inot_watch_free(w);
         return 0;
     }
     spin_unlock_irq(&inst->lock, f);

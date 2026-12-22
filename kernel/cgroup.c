@@ -41,6 +41,7 @@
 #include <kernel/errno.h>
 #include <kernel/config.h>
 #include <kernel/board.h>
+#include <kernel/fs/textsnap.h>
 
 
 typedef struct cgroup {
@@ -797,21 +798,34 @@ unsigned long cgroup_ns_inum(struct cgroup_namespace *ns)
 
 /* /proc/<pid>/cgroup path of p's cgroup, relative to the caller's cgroup ns
  * root. Format component is just the path; caller adds the "0::" prefix. */
+/* The path of c below top ("/a/b", "" for top itself) at any depth: its
+ * length is returned, and it is written to buf, NUL ended, only when it fits
+ * in sz bytes. Built from the end, so no chain of a fixed depth is kept. */
+static int cg_path_below(const cgroup_t *c, const cgroup_t *top, char *buf, int sz)
+{
+	int len = 0;
+	for (const cgroup_t *x = c; x && x != top; x = x->parent) len += 1 + (int)strlen(x->name);
+	if (len >= sz) return len;
+	buf[len] = '\0';
+	int pos = len;
+	for (const cgroup_t *x = c; x && x != top; x = x->parent) {
+		int l = (int)strlen(x->name);
+		pos -= l;
+		memcpy(buf + pos, x->name, (size_t)l);
+		buf[--pos] = '/';
+	}
+	return len;
+}
+
+/* the length; written only when it fits (see cg_path_below) */
 int cgroup_proc_path(process_t *p, char *buf, int sz)
 {
 	cgroup_t *cg     = p && p->cgroup ? (cgroup_t *)p->cgroup : &cgroup_root;
 	cgroup_t *nsroot = current_cgroup_ns()->root;
-	/* collect names from cg up to (not including) nsroot */
-	cgroup_t *chain[16]; int n = 0;
-	for (cgroup_t *c = cg; c && c != nsroot && n < 16; c = c->parent) chain[n++] = c;
-	int pos = 0;
-	if (n == 0) { if (pos < sz - 1) buf[pos++] = '/'; }  /* at the ns root */
-	for (int i = n - 1; i >= 0; i--) {
-		if (pos < sz - 1) buf[pos++] = '/';
-		for (int k = 0; chain[i]->name[k] && pos < sz - 1; k++) buf[pos++] = chain[i]->name[k];
-	}
-	buf[pos] = '\0';
-	return pos;
+	int len = cg_path_below(cg, nsroot, buf, sz);
+	if (len) return len;
+	if (sz > 1) { buf[0] = '/'; buf[1] = '\0'; }   /* at the ns root */
+	return 1;
 }
 
 /* ── cgroup.events ───────────────────────────────────────────────
@@ -882,15 +896,14 @@ static void cg_ev_announce(char *path, int l, const char *rel, int pos, const ch
  * after them: inotify takes its own locks and allocates. */
 static void cg_events_thread(void)
 {
-	char *mnts = kmalloc(4096), *path = kmalloc(1024);
+	enum { PATH_SZ = 4096 };   /* PATH_MAX: what a watch can name */
+	char *mnts = kmalloc(4096), *path = kmalloc(PATH_SZ), *rel = kmalloc(PATH_SZ);
 	for (;;) {
 		task_sleep_until(kernel_ticks + (TIMER_HZ / 10 ? TIMER_HZ / 10 : 1));
-		if (!mnts || !path || !cg_ev_list) continue;
+		if (!mnts || !path || !rel || !cg_ev_list) continue;
 		int nm = vfs_mount_paths_of("cgroup2", mnts, 4096);
 		for (;;) {
-			char rel[512];
-			const char *chain[16];
-			int k = 0, pos = 0, removed;
+			int pos, removed;
 			uint64_t f = spin_lock_irq(&cg_lock);
 			cgroup_t *c = cg_ev_list;
 			if (!c) { spin_unlock_irq(&cg_lock, f); break; }
@@ -898,20 +911,15 @@ static void cg_events_thread(void)
 			c->ev_pending = 0;
 			uint8_t files = c->ev_files;
 			c->ev_files = 0;
-			for (cgroup_t *x = c; x && x->parent && k < 16; x = x->parent) chain[k++] = x->name;
-			for (int j = k - 1; j >= 0; j--) {
-				rel[pos++] = '/';
-				for (int q = 0; chain[j][q] && pos < 480; q++) rel[pos++] = chain[j][q];
-			}
-			rel[pos] = '\0';
-			removed = c->removed;
+			pos = cg_path_below(c, &cgroup_root, rel, PATH_SZ);
+			removed = c->removed || pos >= PATH_SZ;   /* longer than any path a watch has */
 			cg_put_locked(c);
 			spin_unlock_irq(&cg_lock, f);
 			if (removed || !vfs_inotify_hook) continue;
 			/* through every place cgroup2 is mounted: watches are kept by path */
 			for (int i = 0, o = 0; i < nm; i++, o += (int)strlen(mnts + o) + 1) {
 				int l = (int)strlen(mnts + o);
-				if (l + pos + 16 > 1024) continue;
+				if (l + pos + 16 > PATH_SZ) continue;
 				memcpy(path, mnts + o, (size_t)l);
 				if (l == 1) l = 0;   /* mounted at "/" */
 				if (files & CG_EVF_EVENTS) cg_ev_announce(path, l, rel, pos, "cgroup.events");
@@ -1177,19 +1185,42 @@ static int cg_setattr(vfs_inode_t *in, const vfs_iattr_t *a)
 	return 0;
 }
 
-/* cgroup.procs remembers who opened it: a migration is checked with the
- * opener's credentials, not the writer's (Linux 1756d7994ad8, CVE-2021-4197:
- * an fd an unprivileged task opened and a privileged one wrote moved tasks
- * past delegation). priv: 1 | opener is root (2) | opener euid << 2 */
+/* What an open cgroupfs file keeps (f->priv): the text read so far
+ * (textsnap), and for cgroup.procs who opened it: a migration is checked with
+ * the opener's credentials, not the writer's (Linux 1756d7994ad8,
+ * CVE-2021-4197: an fd an unprivileged task opened and a privileged one wrote
+ * moved tasks past delegation). opener: 1 | opener is root (2) | euid << 2 */
+typedef struct { uintptr_t opener; textsnap_t text; } cg_open_t;
+
+static cg_open_t *cg_open_of(vfs_file_t *f)
+{
+	if (!f->priv) {
+		cg_open_t *o = kmalloc(sizeof *o);
+		if (o) memset(o, 0, sizeof *o);
+		f->priv = o;
+	}
+	return f->priv;
+}
+
 static int cg_file_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 {
 	(void)flags;
 	cg_priv_t *pr = in->priv;
+	cg_open_t *o = cg_open_of(f);
+	if (!o) return -ENOMEM;
 	if (pr && pr->file == 0 /* CG_PROCS */) {
 		process_t *me = task_current();
 		int root = capable_task(me, CAP_DAC_OVERRIDE);   /* the capability, not uid 0 */
-		f->priv = (void *)(uintptr_t)(1u | (root ? 2u : 0u) | ((uintptr_t)me->euid << 2));
+		o->opener = 1u | (root ? 2u : 0u) | ((uintptr_t)me->euid << 2);
 	}
+	return 0;
+}
+
+static int cg_file_close(vfs_file_t *f)
+{
+	cg_open_t *o = f->priv;
+	if (o) { textsnap_drop(&o->text); kfree(o); }
+	f->priv = NULL;
 	return 0;
 }
 
@@ -1197,7 +1228,7 @@ static int cg_file_open(vfs_inode_t *in, vfs_file_t *f, int flags)
  * takes write access to cgroup.procs of their common ancestor, for the opener */
 static int cg_migrate_permitted(const vfs_file_t *f, const cgroup_t *src, const cgroup_t *dst)
 {
-	uintptr_t o = (uintptr_t)f->priv;
+	uintptr_t o = f->priv ? ((const cg_open_t *)f->priv)->opener : 0;
 	if (!(o & 1) || (o & 2)) return 1;
 	uid_t euid = (uid_t)(o >> 2);
 	const cgroup_t *com = dst;
@@ -1305,50 +1336,26 @@ static int cg_mem_stat(cgroup_t *cg, char *b)
 	return n;
 }
 
-/* the part of a file's text (tmp, n bytes) at f->pos */
-static ssize_t cg_text_read(vfs_file_t *f, const char *tmp, int n, void *buf, size_t len)
-{
-	if (f->pos >= (off_t)n) return 0;
-	size_t avail = (size_t)(n - f->pos);
-	if (len > avail) len = avail;
-	if (fop_copy_to(buf, tmp + f->pos, len) != 0) return -EFAULT;
-	f->pos += (off_t)len;
-	return (ssize_t)len;
-}
-
 /* cpu.pressure, memory.pressure, io.pressure in /proc/pressure's format. Ranix
  * counts stalls for the whole machine only (kernel/psi.c), so the root shows
  * those numbers, as Linux's root shows the machine's, and a cgroup below it
  * shows zeros: no stall is attributed to it. */
-static ssize_t cg_pressure_read(vfs_file_t *f, cgroup_t *cg, int res, void *buf, size_t len)
+static int cg_pressure_fill(cgroup_t *cg, int res, char *tmp, size_t sz)
 {
-	char tmp[256];
-	int n;
-	if (!cg->parent) n = psi_show(res, tmp, sizeof tmp);
-	else {
-		static const char zero[] = "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
-		                           "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
-		n = (int)sizeof zero - 1;
-		memcpy(tmp, zero, (size_t)n);
-	}
-	return cg_text_read(f, tmp, n, buf, len);
-}
-
-static ssize_t cg_stat_read(vfs_file_t *f, cgroup_t *cg, void *buf, size_t len)
-{
-	char tmp[768];
-	int n = cg_mem_stat(cg, tmp);
-	return cg_text_read(f, tmp, n, buf, len);
+	if (!cg->parent) return psi_show(res, tmp, sz);
+	static const char zero[] = "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
+	                           "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
+	memcpy(tmp, zero, sizeof zero - 1);
+	return (int)sizeof zero - 1;
 }
 
 /* memory.events in Linux's format: a name and a count a line */
-static ssize_t cg_mem_events_read(vfs_file_t *f, cgroup_t *cg, void *buf, size_t len)
+static int cg_mem_events_fill(cgroup_t *cg, char *tmp)
 {
 	static const char *const name[CG_MEV_N] = { "low", "high", "max", "oom", "oom_kill", "oom_group_kill" };
-	char tmp[256];
 	int n = 0;
 	for (int i = 0; i < CG_MEV_N; i++) n += cg_stat_line(tmp + n, name[i], (long)cg->mem_ev[i]);
-	return cg_text_read(f, tmp, n, buf, len);
+	return n;
 }
 
 /* "max" for -1, else the number */
@@ -1361,16 +1368,18 @@ static int cg_put_max(char *b, long v)
 	return n;
 }
 
-static ssize_t cg_file_read(vfs_file_t *f, void *buf, size_t len)
+/* Render one cgroupfs file whole into tmp (sz bytes, a page at least: every
+ * file but cgroup.procs fits one); sz when it did not fit, and textsnap gives
+ * it twice the room. */
+static int cg_file_fill(void *arg, char *tmp, size_t sz)
 {
-	cg_priv_t *pr = f->inode->priv;
-	char tmp[96]; int n = 0;
-	if (pr->gen != pr->cg->gen) return -ENODEV;
-	if (pr->file == CG_MEM_STAT) return cg_stat_read(f, pr->cg, buf, len);
-	if (pr->file == CG_MEM_EVENTS) return cg_mem_events_read(f, pr->cg, buf, len);
+	cg_priv_t *pr = arg;
+	int n = 0;
+	if (pr->file == CG_MEM_STAT) return cg_mem_stat(pr->cg, tmp);
+	if (pr->file == CG_MEM_EVENTS) return cg_mem_events_fill(pr->cg, tmp);
 	if (pr->file >= CG_CPU_PRESSURE && pr->file <= CG_IO_PRESSURE) {
 		static const int res[] = { PSI_RES_CPU, PSI_RES_MEM, PSI_RES_IO };
-		return cg_pressure_read(f, pr->cg, res[pr->file - CG_CPU_PRESSURE], buf, len);
+		return cg_pressure_fill(pr->cg, res[pr->file - CG_CPU_PRESSURE], tmp, sz);
 	}
 	switch (pr->file) {
 	case CG_PIDS_MAX:
@@ -1420,16 +1429,22 @@ static ssize_t cg_file_read(vfs_file_t *f, void *buf, size_t len)
 				int nr = task_pid_nr_ns(p, current_pid_ns());
 				if (nr) { n += cg_putlong(tmp + n, nr); tmp[n++]='\n'; }
 			}
-			if (n > (int)sizeof(tmp) - 24) break;
+			if (n > (int)sz - 24) return (int)sz;   /* a pid and its newline fit no more */
 		}
 		break;
 	}
-	if (f->pos >= (off_t)n) return 0;
-	size_t avail = (size_t)(n - f->pos);
-	if (len > avail) len = avail;
-	if (fop_copy_to(buf, tmp + f->pos, len) != 0) return -EFAULT;
-	f->pos += (off_t)len;
-	return (ssize_t)len;
+	return n;
+}
+
+#define CG_TEXT_MAX_ORDER 8   /* 4 KB << 8 = 1 MB: over 100000 pids in one cgroup.procs */
+
+static ssize_t cg_file_read(vfs_file_t *f, void *buf, size_t len)
+{
+	cg_priv_t *pr = f->inode->priv;
+	if (pr->gen != pr->cg->gen) return -ENODEV;
+	cg_open_t *o = cg_open_of(f);
+	if (!o) return -ENOMEM;
+	return textsnap_read(&o->text, f, buf, len, cg_file_fill, pr, CG_TEXT_MAX_ORDER);
 }
 
 /* A memory size as Linux's page_counter_memparse takes it: "max", or a number
@@ -1592,7 +1607,8 @@ static ssize_t cg_file_write(vfs_file_t *f, const void *buf, size_t len)
 }
 
 static vfs_iops_t cg_file_iops = { .setattr = cg_setattr };
-static vfs_fops_t cg_file_fops = { .open = cg_file_open, .read = cg_file_read, .write = cg_file_write };
+static vfs_fops_t cg_file_fops = { .open = cg_file_open, .read = cg_file_read, .write = cg_file_write,
+                                   .close = cg_file_close };
 
 static uint16_t cg_file_mode(int file)
 {

@@ -50,6 +50,8 @@ static uint64_t read_cr2(void)
 
 void exc_dispatch(arch_context_t *ctx)
 {
+	/* another CPU panicked and stops this one (arch_smp_stop_others) */
+	if (ctx->vector == 2) kpanic_stop_check();
 	if (ctx->vector == 2) kstat_inc(KSTAT_NMI);
 	/* the hard lockup detector's NMI; any other NMI is reported as before */
 	if (ctx->vector == 2 && nmi_watchdog_nmi(ctx, (int)arch_get_cpu_ctx()->cpu_id)) return;
