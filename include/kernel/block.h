@@ -140,8 +140,9 @@ int  block_flush_all(void);
 
 typedef struct {
     const char    *name;        /* NUL-terminated GPT label */
-    const uint8_t *type_guid;   /* 16 bytes */
-    const uint8_t *part_guid;   /* 16 bytes, on-disk order */
+    const uint8_t *type_guid;   /* 16 bytes; NULL in an MBR */
+    const uint8_t *part_guid;   /* 16 bytes, on-disk order; NULL in an MBR */
+    const char    *part_uuid;   /* MBR: the PARTUUID as text, NULL when the disk has no signature */
     int            kernel_only;
 } block_part_info_t;
 
@@ -157,11 +158,15 @@ int  block_device_ids(const block_device_t *dev, char *buf, int cap);
 int  block_allow(block_device_t *dev, const char *id);
 void block_protect(block_device_t *dev);
 
-/* Register a partition slice of parent as "<parent>p<idx>". Reads/writes are
- * offset by start_lba. Shared by the MBR and GPT probers; MBR has no info. */
+/* Register a partition slice of parent under Linux's name for partition part_no
+ * (from 1, its place in the table): sda1, sda5, nvme0n1p2. Reads and writes are
+ * offset by start_lba. Shared by the MBR and GPT probers; info may be NULL. */
 block_device_t *block_partition_add(block_device_t *parent, uint64_t start_lba,
-                                    uint64_t nr_sectors, int idx,
+                                    uint64_t nr_sectors, int part_no,
                                     const block_part_info_t *info);
+/* Numbers for slices that are in no table (mount -o offset=): past every number
+ * a table can give, so such a slice never takes a real partition's name. */
+#define BLOCK_SLICE_NO 600
 
 /* Read dev's partition table, GPT first (it wins over a protective or hybrid
  * MBR), else the MBR. One scan at a time: 0 when partitions were found. */

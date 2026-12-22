@@ -122,10 +122,10 @@ the real init.
 ### Disks
 
 Every disk is read-only under Ranix unless `ranix.disk.rw` names it. A root
-filesystem that must be written needs its partition there, by GPT partition
-GUID (`partuuid:`), drive serial or GPT disk GUID; device names are not
-accepted. MBR partitions have no GUID Ranix knows, so name the whole drive by
-serial. `40_ranix` adds the root partition by default.
+filesystem that must be written needs its partition there, by its PARTUUID
+(`partuuid:`, the GPT partition GUID or an MBR partition's `SSSSSSSS-PP`), drive
+serial or GPT disk GUID; device names are not accepted. `40_ranix` adds the
+root partition by default.
 
 ### Filesystems for `/`
 

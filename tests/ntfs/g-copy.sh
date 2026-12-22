@@ -3,7 +3,7 @@
 echo NT-START
 cat /proc/partitions
 fjord disk list
-S=${SRC:-/dev/nvme0n1p2}
+S=${SRC:-/dev/nvme0n1p3}
 mkdir -p /mnt/w /mnt/d
 fjord disk mount $S /mnt/w; echo mount=$?
 mount -t ext2 /dev/sata0 /mnt/d; echo dest=$?
@@ -13,7 +13,7 @@ fjord disk verify /mnt/w /mnt/d/kopya > /tmp/v 2>/tmp/e; echo VERIFY-RC $?; tail
 grep -vE "^(LINK|LONGNAME|STREAMS|UNREADABLE|LONGPATH) " /mnt/d/kopya/.fjord-disk-report.txt | cut -c1-110 | head -30
 umount /mnt/d; echo umount=$?
 fjord disk unmount /mnt/w
-echo "srcdenied=$(cat /sys/class/block/nvme0n1p2/ro_denied 2>/dev/null) disk=$(cat /sys/class/block/nvme0n1/ro_denied 2>/dev/null)"
+echo "srcdenied=$(cat /sys/class/block/nvme0n1p3/ro_denied 2>/dev/null) disk=$(cat /sys/class/block/nvme0n1/ro_denied 2>/dev/null)"
 dmesg | grep -iE "panic|oops" | head -3
 echo NT-END
 poweroff -f

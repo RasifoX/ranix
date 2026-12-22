@@ -7,7 +7,8 @@
 
 #include <kernel/block.h>
 
-/* Parse MBR of dev, register partitions as sda1, sda2, ... (nvme0n1p0 for a disk name ending in a digit) */
+/* Parse MBR of dev, register its partitions under Linux's names: sda1 to sda4 by table
+ * slot, the logical ones from sda5 (nvme0n1p5 for a disk name ending in a digit) */
 int mbr_probe(block_device_t *dev);
 
 #endif

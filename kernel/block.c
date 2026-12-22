@@ -682,23 +682,51 @@ int block_probe_partitions(block_device_t *dev)
     return r;
 }
 
+/* What the table says about a partition, into pd: before it is registered, so
+ * that the allow list (ranix.disk.rw=partuuid:) is asked with its identity. */
+static void part_set_info(block_device_t *pd, const block_part_info_t *info)
+{
+    memset(pd->part_name, 0, sizeof(pd->part_name));
+    memset(pd->part_type, 0, sizeof(pd->part_type));
+    pd->part_uuid[0] = '\0';
+    if (!info) return;
+    for (int n = 0; info->name && info->name[n] && n < BLOCK_PART_NAME_MAX; n++) pd->part_name[n] = info->name[n];
+    if (info->type_guid) memcpy(pd->part_type, info->type_guid, sizeof(pd->part_type));
+    if (info->part_guid) block_guid_text(info->part_guid, pd->part_uuid);
+    else if (info->part_uuid) memcpy(pd->part_uuid, info->part_uuid, strlen(info->part_uuid) + 1);
+}
+
+/* The name a partition had before it took Linux's (sata0p0, nvme0n1p0: counted
+ * from 0 in the order found), for root= of an older boot entry. */
+static void part_old_name(block_device_t *pd, const block_device_t *parent, int linux_style)
+{
+    const char *disk = parent->alias[0] ? parent->alias : linux_style ? "" : parent->name;
+    int before = 0, a = 0;
+    if (!disk[0]) return;
+    for (int i = 0; i < dev_cnt; i++) before += devices[i]->parent == parent;
+    while (disk[a] && a < (int)sizeof(pd->alias) - 5) { pd->alias[a] = disk[a]; a++; }
+    pd->alias[a++] = 'p';
+    if (before >= 100) { pd->alias[0] = '\0'; return; }
+    if (before >= 10) pd->alias[a++] = (char)('0' + before / 10);
+    pd->alias[a++] = (char)('0' + before % 10);
+    pd->alias[a] = '\0';
+}
+
 block_device_t *block_partition_add(block_device_t *parent, uint64_t start_lba,
-                                    uint64_t nr_sectors, int idx,
+                                    uint64_t nr_sectors, int part_no,
                                     const block_part_info_t *info)
 {
-    /* A disk named as Linux names it and not ending in a digit (sda, vda)
-     * takes Linux's partition names, from 1 with no 'p' (sda1), which udev's
-     * persistent-storage rules and fstabs expect. One ending in a digit
-     * (nvme0n1, zram0) counts from 0 after a 'p', as Ranix always has. */
+    /* Linux's names, which udev's rules, fstabs and people use: the number is
+     * the partition's place in the table (sda1 and sda5 with nothing between),
+     * after a 'p' when the disk's own name ends in a digit (nvme0n1p1). */
     char nm[32];
     int n = 0;
-    while (parent->name[n] && n < 28) { nm[n] = parent->name[n]; n++; }
+    while (parent->name[n] && n < 27) { nm[n] = parent->name[n]; n++; }
     int linux_style = n > 0 && (nm[n - 1] < '0' || nm[n - 1] > '9');
-    int num = linux_style ? idx + 1 : idx;
     if (!linux_style) nm[n++] = 'p';
-    if (num >= 100) nm[n++] = (char)('0' + num / 100 % 10);
-    if (num >= 10)  nm[n++] = (char)('0' + num / 10 % 10);
-    nm[n++] = (char)('0' + num % 10);
+    if (part_no >= 100) nm[n++] = (char)('0' + part_no / 100 % 10);
+    if (part_no >= 10)  nm[n++] = (char)('0' + part_no / 10 % 10);
+    nm[n++] = (char)('0' + part_no % 10);
     nm[n]   = '\0';
 
     /* Probed again (a hot-plug disk given new media): the same name keeps its
@@ -711,17 +739,10 @@ block_device_t *block_partition_add(block_device_t *parent, uint64_t start_lba,
         part_priv_t *op = pd->priv;
         op->start = start_lba;
         pd->part_start = start_lba;
-        memset(pd->part_name, 0, sizeof(pd->part_name));
-        memset(pd->part_type, 0, sizeof(pd->part_type));
-        pd->part_uuid[0] = '\0';
         pd->lba_size = parent->lba_size;
         pd->cache = parent->cache;
         memcpy(pd->gpt_disk, parent->gpt_disk, sizeof(pd->gpt_disk));
-        if (info) {
-            for (n = 0; info->name[n] && n < BLOCK_PART_NAME_MAX; n++) pd->part_name[n] = info->name[n];
-            memcpy(pd->part_type, info->type_guid, sizeof(pd->part_type));
-            if (info->part_guid) block_guid_text(info->part_guid, pd->part_uuid);
-        }
+        part_set_info(pd, info);
         pd->ro = parent->ro && !rw_allowed(pd);
         pd->dirty = 0;
         pd->nr_reads = pd->nr_read_secs = pd->nr_writes = pd->nr_write_secs = pd->read_ns = pd->write_ns = 0;
@@ -741,30 +762,19 @@ block_device_t *block_partition_add(block_device_t *parent, uint64_t start_lba,
 
     memset(pd, 0, sizeof(*pd));
     memcpy(pd->name, nm, sizeof(nm));
-    if (parent->alias[0]) {   /* sata0p0: the old name, counted from 0 */
-        int a = 0;
-        while (parent->alias[a] && a < 10) { pd->alias[a] = parent->alias[a]; a++; }
-        pd->alias[a++] = 'p';
-        if (idx >= 10) pd->alias[a++] = (char)('0' + idx / 10 % 10);
-        pd->alias[a++] = (char)('0' + idx % 10);
-        pd->alias[a] = '\0';
-    }
+    part_old_name(pd, parent, linux_style);
 
     pd->size_blocks = nr_sectors;
     pd->read        = part_read;
     pd->write       = part_write;
     pd->priv        = pp;
     pd->parent      = parent;
-    pd->part_no     = idx + 1;            /* sda1 is the disk's first */
+    pd->part_no     = part_no;
     pd->part_start  = start_lba;
     pd->lba_size    = parent->lba_size;
     memcpy(pd->gpt_disk, parent->gpt_disk, sizeof(pd->gpt_disk));
-    if (info) {
-        for (n = 0; info->name[n] && n < BLOCK_PART_NAME_MAX; n++) pd->part_name[n] = info->name[n];
-        memcpy(pd->part_type, info->type_guid, sizeof(pd->part_type));
-        pd->kernel_only = info->kernel_only;
-        if (info->part_guid) block_guid_text(info->part_guid, pd->part_uuid);
-    }
+    part_set_info(pd, info);
+    pd->kernel_only = info && info->kernel_only;
 
     if (block_device_register(pd) != 0) { kfree(pp); kfree(pd); return NULL; }
     return pd;

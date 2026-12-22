@@ -71,7 +71,15 @@ partitions to the GPT, as Linux does. The entry array is read where the
 header says it is, not at a fixed LBA. A GPT made with 512-byte sectors (every
 image a build script makes) on a disk with 4 KB logical sectors is read in its
 own 512-byte units (`gpt: sda: table in 512-byte sectors on a 4096-byte
-sector disk`). Without a GPT, the MBR's four entries are used.
+sector disk`). Without a GPT, the MBR is used: its four entries and the logical
+partitions of an extended one.
+
+A partition's number is its place in the table, as on Linux: the GPT's entry
+number, 1 to 4 for the MBR's own entries, 5 and up for the logical ones along
+their chain (`sda5` is the swap partition of many BIOS installations). The names
+older kernels gave (`/dev/sata0p0`, counted from 0 in the order found) still
+work in `root=`. `tests/parttab_host/run.sh` compares the result with the running
+Linux and with util-linux on 34 disks.
 
 ## Write protection
 
@@ -98,7 +106,8 @@ and read-write.
 an ext4 disk by name, UUID, PARTUUID and LABEL, ro then remount rw, rw, an
 initramfs `/init` that goes first, a wrong `root=` stopping the boot, a USB
 stick (xHCI) with a hybrid-MBR GPT and a moved entry array, the same image on
-a 4 KB sector stick, a stick plugged in while the kernel waits, and the
-no-init stop.
+a 4 KB sector stick, a stick plugged in while the kernel waits, the no-init
+stop, a logical partition by name and by PARTUUID, and `root=` at the end of a
+1500-byte command line (2048 are kept, as Linux does on x86).
 `make hostpowertest` includes `tests/host_rootspec.c` (the `root=` parser,
 Linux names, file system UUIDs and labels against mkfs images).

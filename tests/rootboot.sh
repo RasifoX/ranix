@@ -24,6 +24,13 @@
 #                                 looking, no rootwait: the default wait finds it
 #   K  an initramfs with no init and no root=: the stop says what was tried,
 #                                 what the initramfs held and init=/rdinit=
+#   L  root=/dev/vda6             a logical partition of an MBR disk, by Linux's
+#                                 number: 5 is the first in the extended one
+#   M  root=PARTUUID=SSSSSSSS-06 rw ranix.disk.rw=partuuid:SSSSSSSS-06   the same
+#                                 by its MBR PARTUUID, and writable by that name
+#   N  root=/dev/sata0p1          the name kernels before Linux's numbers gave
+#                                 the second partition of a SATA disk
+#   O  root= after 1500 bytes of other options (Linux keeps 2048 on x86)
 #
 # Needs gcc (static), mkfs.ext4 with -d, sfdisk, sgdisk, grub-mkrescue, cpio,
 # python3, qemu (KVM if present). Not part of tests/ranix_test.sh: each case is its own boot with
@@ -90,6 +97,15 @@ truncate -s 32M "$B/part.img"
 printf 'label: dos\nlabel-id: 0x5eed1234\nstart=2048, type=83\n' | sfdisk -q "$B/part.img" >/dev/null || exit 1
 dd if="$B/part.fs" of="$B/part.img" bs=1M seek=1 conv=notrunc status=none
 rm -f "$B/part.fs"
+
+# an MBR disk as the Debian installer of old makes it: a primary partition, an
+# extended one, and in that a small logical partition (5) and the root (6)
+mkfs.ext4 -q -F -L rblogical -d "$B/root" "$B/log.fs" 24M || exit 1
+truncate -s 40M "$B/logical.img"
+printf 'label: dos\nlabel-id: 0x5eed5678\nunit: sectors\n1 : start=2048, size=8192, type=83\n2 : start=12288, type=5\n5 : start=14336, size=8192, type=82\n6 : start=24576, size=49152, type=83\n' |
+	sfdisk -q "$B/logical.img" >/dev/null || { echo "[rootboot] FAIL: sfdisk, logical partitions"; exit 1; }
+dd if="$B/log.fs" of="$B/logical.img" bs=512 seek=24576 conv=notrunc status=none
+rm -f "$B/log.fs"
 
 # a USB stick image: GPT, entry array at LBA 64, bios-boot then the root; a
 # hybrid MBR holds partition 1 only (what Ventoy-era tools and some image
@@ -222,6 +238,21 @@ check K "no init anywhere: what was tried and how to choose" "No working init fo
 	"tried   /init \(initramfs\): not there" "tried   /sbin/init: not there" "tried   /bin/sh: not there" \
 	"initramfs [0-9]+ KB, [0-9]+ files" "hint    init=PATH" "rdinit=PATH"
 if grep -aq "Documentation/admin-guide" "$B/K.txt"; then echo "[rootboot] FAIL K: the old hint is still there"; FAIL=$((FAIL+1)); fi
+
+boot L "$B/logical.img" "root=/dev/vda6"
+check L "root= on a logical partition, by Linux's number" "VFS: Mounted root \(ext4 filesystem\) readonly on device" \
+	"ROOTBOOT-OK pid=1" "ROOTBOOT-WRITE erofs"
+
+boot M "$B/logical.img" "root=PARTUUID=5eed5678-06 rw ranix.disk.rw=partuuid:5eed5678-06"
+check M "root=PARTUUID= on a logical partition, writable by that name" "VFS: Mounted root \(ext4 filesystem\) on device" \
+	"ROOTBOOT-OK pid=1" "ROOTBOOT-WRITE rw"
+
+DEV="-device ahci,id=ah -device ide-hd,bus=ah.0,drive=d0" boot N "$B/usb.img" "root=/dev/sata0p1"
+check N "root= by an older Ranix's name for the partition" "VFS: Mounted root \(ext4 filesystem\) readonly on device" "ROOTBOOT-OK pid=1"
+
+pad=$(printf 'pad%03d=0123456789012345678901 ' $(seq 1 50))
+boot O "$B/whole.img" "$pad root=/dev/vda" | cut -c1-200
+check O "root= after ${#pad} bytes of options" "VFS: Mounted root \(ext4 filesystem\) readonly on device" "ROOTBOOT-OK pid=1"
 
 echo "[rootboot] $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

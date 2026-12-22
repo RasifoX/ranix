@@ -161,7 +161,9 @@ Disks are read-only until named here; the root device is always writable.
 LIST is comma separated:
 .BI serial: ID ,
 .BI gptdisk: GUID ,
-.BI partuuid: GUID ,
+.BI partuuid: ID
+(a GPT partition GUID, or an MBR partition's
+.IR SSSSSSSS-PP ),
 or
 .I all
 (throwaway test machines only). Device names are not accepted, because the same

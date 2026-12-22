@@ -23,13 +23,13 @@ int block_read(block_device_t *d, uint64_t lba, void *buf, uint64_t n)
 	return 0;
 }
 
-block_device_t *block_partition_add(block_device_t *p, uint64_t start, uint64_t n, int idx,
+block_device_t *block_partition_add(block_device_t *p, uint64_t start, uint64_t n, int part_no,
                                     const block_part_info_t *info)
 {
 	static block_device_t dummy;
-	(void)idx;
+	if (part_no < 1 || part_no > 255) abort();
 	if (!n || start >= p->size_blocks || n > p->size_blocks - start) abort();
-	if (info && strlen(info->name) > BLOCK_PART_NAME_MAX) abort();
+	if (info && info->name && strlen(info->name) > BLOCK_PART_NAME_MAX) abort();
 	parts++;
 	return &dummy;
 }

@@ -1210,7 +1210,7 @@ static long mount_block_fs(const char *source, const char *ktarget, const char *
 		for (const char *p = opts + 7; *p >= '0' && *p <= '9'; p++) off = off * 10 + (uint64_t)(*p - '0');
 		uint64_t lba = off / BLOCK_SIZE;
 		if (!off || (off % BLOCK_SIZE) || lba >= bd->size_blocks || slices >= 99) return -EINVAL;
-		bd = block_partition_add(bd, lba, bd->size_blocks - lba, ++slices, NULL);
+		bd = block_partition_add(bd, lba, bd->size_blocks - lba, BLOCK_SLICE_NO + ++slices, NULL);
 		if (!bd) return -ENOMEM;
 	}
 	/* Linux do_add_mount: a directory root needs a directory mount point */

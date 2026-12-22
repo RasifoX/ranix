@@ -26,10 +26,11 @@ typedef struct block_device {
 typedef struct {
 	const char *name;
 	const uint8_t *type_guid, *part_guid;
+	const char *part_uuid;
 	int kernel_only;
 } block_part_info_t;
 int block_read(block_device_t *dev, uint64_t lba, void *buf, uint64_t count);
-block_device_t *block_partition_add(block_device_t *parent, uint64_t start, uint64_t n, int idx,
+block_device_t *block_partition_add(block_device_t *parent, uint64_t start, uint64_t n, int part_no,
                                     const block_part_info_t *info);
 void block_guid_text(const uint8_t *g, char *out);
 void block_set_gpt_disk(block_device_t *dev, const char *guid);

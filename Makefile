@@ -1483,6 +1483,7 @@ hostpowertest:
 	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/exfatrw_host/run.sh
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_namedir.c kernel/lib/namedir.c -o $(BUILD_DIR)/host/namedir && $(BUILD_DIR)/host/namedir
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_rootspec.c kernel/lib/rootspec.c -o $(BUILD_DIR)/host/rootspec && PATH="$$PATH:/sbin:/usr/sbin" TMPDIR=$(abspath $(BUILD_DIR))/host $(BUILD_DIR)/host/rootspec
+	TMPDIR=$(abspath $(BUILD_DIR))/host bash tests/parttab_host/run.sh
 	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/sysnum_audit.sh
 	sh tests/sigbit_audit.sh
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_kbd_model.c kernel/tty/kbd_model.c kernel/tty/keymaps.c drivers/input/ps2/set1.c -o $(BUILD_DIR)/host/kbd_model && $(BUILD_DIR)/host/kbd_model
