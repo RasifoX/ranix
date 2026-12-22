@@ -68,6 +68,8 @@ int arch_hw_random64(uint64_t *out);
 #define ARCH_AUDIT_ARCH    0xc000003eu             /* AUDIT_ARCH_X86_64: seccomp_data.arch */
 #define ARCH_UTS_MACHINE   "x86_64"
 #define ARCH_ELF_HWCAP     0               /* AT_HWCAP: x86-64 glibc reads CPUID itself */
+#define ARCH_ELF_HWCAP2    0
+#define ARCH_ELF_PLATFORM  "x86_64"        /* AT_PLATFORM */
 #define ARCH_ELF_CLASS     2                       /* ELFCLASS64 */
 #define ARCH_ELF_DATA      1                       /* ELFDATA2LSB */
 /* where an ET_DYN run without an interpreter (a loader itself) goes */

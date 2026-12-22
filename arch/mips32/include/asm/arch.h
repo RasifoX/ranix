@@ -47,6 +47,8 @@ static inline int arch_crc32c(uint32_t *crc, const void *buf, size_t len) { (voi
 
 #define ARCH_UTS_MACHINE   "mips"
 #define ARCH_ELF_HWCAP     0
+#define ARCH_ELF_HWCAP2    0
+#define ARCH_ELF_PLATFORM  ""                      /* AT_PLATFORM: left out */
 #define ARCH_AUDIT_ARCH    0x00000008u             /* AUDIT_ARCH_MIPS (big-endian, 32) */
 #define ARCH_ELF_CLASS     1                       /* ELFCLASS32 */
 #define ARCH_ELF_DATA      2                       /* ELFDATA2MSB */

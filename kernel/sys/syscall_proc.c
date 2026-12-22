@@ -14,6 +14,7 @@
 #include <kernel/sleep.h>
 #include <kernel/csprng.h>
 #include <kernel/ptrace.h>
+#include <kernel/sigframe.h>
 #include <kernel/errno.h>
 /* ── uname ───────────────────────────────────────────────── */
 
@@ -2670,7 +2671,7 @@ typedef unsigned long uword_t;
  * /proc/<pid>/auxv; returns the new sp */
 static uint64_t exec_push_auxv(process_t *p, uint8_t *kbuf, uint64_t sp, const elf_info_t *ei,
                                const exec_entry_t *en, uint64_t at_execfn_addr,
-                               uint64_t at_random_addr, int secure_exec)
+                               uint64_t at_random_addr, uint64_t at_platform_addr, int secure_exec)
 {
 #define PUSH_AUX(k, v) do { \
 	sp -= 2 * UW; \
@@ -2684,19 +2685,23 @@ static uint64_t exec_push_auxv(process_t *p, uint8_t *kbuf, uint64_t sp, const e
 	 * to syscall-free loops (exposed by c-itimer) is root-caused. The vDSO is
 	 * built, mapped and kept fresh; flip this on once that's fixed. */
 	if (vdso_advertise && p->vm->vdso) PUSH_AUX(33, p->vm->vdso);
+	PUSH_AUX(51, arch_sigframe_max());   /* AT_MINSIGSTKSZ: sysconf(_SC_MINSIGSTKSZ) */
+	if (at_platform_addr) PUSH_AUX(15, at_platform_addr);   /* AT_PLATFORM: ld.so's $PLATFORM */
 	PUSH_AUX(31, at_execfn_addr);
 	PUSH_AUX(25, at_random_addr);
 	PUSH_AUX(23, secure_exec ? 1 : 0);   /* AT_SECURE */
 	PUSH_AUX(28, 32);  /* AT_RSEQ_ALIGN: struct rseq's alignment */
 	PUSH_AUX(27, 28);  /* AT_RSEQ_FEATURE_SIZE: the rseq fields the kernel fills */
-	PUSH_AUX(26, 0);   /* AT_HWCAP2 — no extra feature bits advertised */
+	PUSH_AUX(26, ARCH_ELF_HWCAP2);   /* AT_HWCAP2 */
 	PUSH_AUX(17, USER_HZ);   /* AT_CLKTCK: the unit of times() and /proc's CPU times */
 	PUSH_AUX(16, ARCH_ELF_HWCAP);   /* AT_HWCAP */
-	PUSH_AUX(14, 0);
-	PUSH_AUX(13, 0);
-	PUSH_AUX(12, 0);
-	PUSH_AUX(11, 0);
+	user_namespace_t *ns = current_user_ns();   /* the ids as getuid() and its kin tell them */
+	PUSH_AUX(14, from_kgid(ns, p->egid));
+	PUSH_AUX(13, from_kgid(ns, p->gid));
+	PUSH_AUX(12, from_kuid(ns, p->euid));
+	PUSH_AUX(11, from_kuid(ns, p->uid));
 	PUSH_AUX(9,  ei->entry);
+	PUSH_AUX(8,  0);         /* AT_FLAGS */
 	PUSH_AUX(7,  en->at_base);
 	PUSH_AUX(6,  PAGE_SIZE);
 	PUSH_AUX(5,  ei->phnum);
@@ -2763,10 +2768,17 @@ static uint64_t exec_fill_stack(process_t *p, uint8_t *kbuf, uint64_t *uargv, ui
 	}
 	uint64_t at_execfn_addr = sp;
 
+	uint64_t at_platform_addr = 0;
+	if (sizeof(ARCH_ELF_PLATFORM) > 1) {
+		sp -= sizeof(ARCH_ELF_PLATFORM);
+		memcpy(KB(sp), ARCH_ELF_PLATFORM, sizeof(ARCH_ELF_PLATFORM));
+		at_platform_addr = sp;
+	}
+
 	sp &= ~15ULL;
 
 	uint64_t aux_top = sp;
-	sp = exec_push_auxv(p, kbuf, sp, ei, en, at_execfn_addr, at_random_addr, secure_exec);
+	sp = exec_push_auxv(p, kbuf, sp, ei, en, at_execfn_addr, at_random_addr, at_platform_addr, secure_exec);
 	/* the final sp 16-byte aligned: the auxv moves down by the slack, so the
 	 * padding sits above it — never between envp[] and auxv, where musl would
 	 * read it as AT_NULL */
