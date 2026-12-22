@@ -113,6 +113,13 @@ void sleep_on_locked(wait_queue_t *q, spinlock_t *lock, uint64_t irq_flags);
 void sleep_on_locked_until(wait_queue_t *q, spinlock_t *lock, uint64_t irq_flags, uint64_t deadline);
 void sleep_on_locked_until_ns(wait_queue_t *q, spinlock_t *lock, uint64_t irq_flags, uint64_t end_ns);
 void wake_up(wait_queue_t *q);
+/* wake_up for a waker that has just dropped the lock the sleepers check their
+ * condition under (sleep_on_locked's): one who missed the change is on the
+ * queue by then, so an empty queue is left alone without taking its lock. */
+static inline void wq_wake(wait_queue_t *q)
+{
+	if (__atomic_load_n(&q->tasks, __ATOMIC_ACQUIRE)) wake_up(q);
+}
 
 /* poll/select/epoll: poll_block() sleeps until poll_notify() or the deadline;
  * producers call poll_notify() when an fd's readiness changes. */

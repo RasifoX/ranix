@@ -664,6 +664,7 @@ check "c-mmapthreads-shm" "OK"                 "$(timeout 120 /bin/test_mmapthre
 check "c-staleblock"      "OK"                 "$(timeout 180 /bin/test_staleblock /mnt 3 2>&1 | last)"
 check "c-rwfnowait"       "OK"                 "$(timeout 60 /bin/test_rwfnowait /mnt 2>&1 | last)"
 check "c-tcpisconn"       "OK"                 "$(timeout 60 /bin/test_tcpisconn 2>&1 | last)"
+check "c-connanswer"      "OK"                 "$(timeout 90 /bin/test_connanswer 2>&1 | last)"
 check "c-addrform"        "OK"                 "$(timeout 60 /bin/test_addrform 2>&1 | last)"
 check "c-execfd"          "OK"                 "$(timeout 60 /bin/test_execfd /tmp 2>&1 | last)"
 check "c-vnethdr"         "OK"                 "$(timeout 30 /bin/test_vnethdr 2>&1 | last)"

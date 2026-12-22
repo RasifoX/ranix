@@ -534,32 +534,23 @@ void tcp_rx_consumed(socket_t *s, uint32_t n)
     spin_unlock_irq(&tcp_lock, tl);
 }
 
-/* Wake the connect()/send() sleeper. The caller has already updated tcp_state,
- * the send window and any accept queue, so a waiter that re-checks its condition
- * under recv_lock after we release it sees the new state — the read+clear here
- * happening-after the state write makes a lost wakeup structurally impossible,
- * without locking the whole TCP state machine. */
-static void tcp_wake_connect(socket_t *s)
-{
-    uint64_t f = spin_lock_irq(&s->recv_lock);
-    process_t *w = s->connect_waiter;
-    s->connect_waiter = NULL;
-    spin_unlock_irq(&s->recv_lock, f);
-    if (w) task_wake(w);
-    sock_notify(s);   /* connected (or refused): writable, an EPOLLET edge */
-}
-
-/* A sender blocked on the window (tcp_send_wait) waits on connect_waiter too:
- * an ACK wakes it, and that is all. Through tcp_wake_connect every ACK was a
- * poll notification, an EPOLLOUT edge with nothing new (Linux wakes writers on
- * an ACK only when the send buffer was full: the line above it here). */
+/* Wake who waits in connect() or send() (tcp_send_wait). The caller has already
+ * updated tcp_state, the send window and any accept queue: a waiter that looked
+ * under recv_lock before that is on the queue once the lock has been had, and one
+ * that looks later sees it, without locking the whole TCP state machine. An ACK
+ * does this and no more: as a poll notification each would be an EPOLLOUT edge with
+ * nothing new (Linux wakes writers on an ACK only when the send buffer was full). */
 static void tcp_wake_sender(socket_t *s)
 {
     uint64_t f = spin_lock_irq(&s->recv_lock);
-    process_t *w = s->connect_waiter;
-    s->connect_waiter = NULL;
     spin_unlock_irq(&s->recv_lock, f);
-    if (w) task_wake(w);
+    wq_wake(&s->conn_wait);
+}
+
+static void tcp_wake_connect(socket_t *s)
+{
+    tcp_wake_sender(s);
+    sock_notify(s);   /* connected (or refused): writable, an EPOLLET edge */
 }
 
 static void tcp_wake_recv(socket_t *s)
@@ -599,21 +590,13 @@ int tcp_can_send(const socket_t *s)
  * timeout is a backstop; every path that opens the window wakes this. */
 int tcp_send_wait(socket_t *s)
 {
-    process_t *cur = task_current();
     uint64_t f = spin_lock_irq(&s->recv_lock);
     if (tcp_can_send(s) || (s->tcp_state != TCP_ESTABLISHED && s->tcp_state != TCP_CLOSE_WAIT &&
                             s->tcp_state != TCP_SYN_SENT)) {
         spin_unlock_irq(&s->recv_lock, f);
         return 0;
     }
-    s->connect_waiter = cur;
-    cur->wake_deadline = kernel_ticks + TIMER_HZ;
-    sched_note_wake_deadline(cur->wake_deadline);
-    task_sleep_unlock(&s->recv_lock, f);
-    cur->wake_deadline = 0;
-    f = spin_lock_irq(&s->recv_lock);
-    if (s->connect_waiter == cur) s->connect_waiter = NULL;
-    spin_unlock_irq(&s->recv_lock, f);
+    sleep_on_locked_until(&s->conn_wait, &s->recv_lock, f, kernel_ticks + TIMER_HZ);
     return task_has_actionable_signal() ? -4 : 0;
 }
 
@@ -1386,6 +1369,8 @@ int tcp_connect(socket_t *s)
     s->rcv_nxt   = 0;
     s->snd_wnd   = 1024;
     s->rtx_next  = s->snd_una;
+    s->so_error  = 0;                /* of an earlier attempt; this one's may be here before the SYN's sender is back */
+    s->connect_inprog = 1;
     s->tcp_state = TCP_SYN_SENT;
     spin_unlock_irq(&tcp_lock, tl);
     sock_register(s);
@@ -1400,7 +1385,8 @@ int tcp_connect(socket_t *s)
     tl = spin_lock_irq(&tcp_lock);
     if (s->tcp_state == TCP_SYN_SENT &&   /* still connecting — SYN-ACK may have raced in */
         seg_enqueue(s, TCP_SYN, s->snd_una, NULL, 0) != 0) {
-        tcp_closed(s, 12);
+        tcp_closed(s, 0);
+        s->connect_inprog = 0;
         spin_unlock_irq(&tcp_lock, tl);
         return -ENOMEM;
     }

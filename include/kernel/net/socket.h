@@ -144,8 +144,8 @@ typedef struct socket {
     uint8_t     persist_n;      /* zero-window probes sent, for the backoff */
     uint16_t    snd_mss;        /* payload of a full segment on this connection */
     uint32_t    ts_recent;      /* peer's latest TSval, echoed back as TSecr */
-    process_t  *connect_waiter; /* blocking connect() / send() */
-    uint8_t     connect_inprog; /* nonblocking connect() in flight (EINPROGRESS) */
+    wait_queue_t conn_wait;     /* TCP: who waits for a connect's answer or for the window */
+    uint8_t     connect_inprog; /* TCP: an attempt was made whose answer no connect() gave yet */
 
     /* listen: incoming connection queue, as Linux's sk_ack_backlog against
      * sk_max_ack_backlog (net.core.somaxconn caps it) */

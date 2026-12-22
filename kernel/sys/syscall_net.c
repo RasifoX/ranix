@@ -203,18 +203,14 @@ static int sock_poll_vfs(vfs_file_t *file)
         spin_unlock_irq(&s->recv_lock, lf);
         return ready ? 0x0001 : 0;
     }
-    /* a nonblocking connect() still in handshake is neither readable nor
-     * writable; once it settles (ESTABLISHED or error) the socket becomes
-     * writable so poll(POLLOUT) returns and getsockopt(SO_ERROR) reports it. */
-    if (s->connect_inprog && s->type == SOCK_STREAM) {
-        if (s->tcp_state == TCP_SYN_SENT || s->tcp_state == TCP_SYN_RECV)
-            return 0;
-        /* connect failed: POLLOUT so SO_ERROR is read, and POLLERR|POLLHUP as Linux
-         * gives, which is all some clients look at (libcups: a refused connection
-         * read as connected, then retried thousands of times a second) */
+    if (s->domain != AF_UNIX && s->type == SOCK_STREAM) {
+        /* on its way: neither readable nor writable, until connect has its answer */
+        if (s->tcp_state == TCP_SYN_SENT || s->tcp_state == TCP_SYN_RECV) return 0;
+        /* refused, over or never begun: hung up, with its error until someone takes
+         * it, and readable if there was a peer. The bits are all some clients look
+         * at (libcups took a refused connection for one that went through). */
         if (s->tcp_state == TCP_CLOSED)
-            return 0x0004 | 0x0008 | 0x0010;
-        s->connect_inprog = 0;   /* connected — resume normal readability checks */
+            return 0x0014 | (s->so_error ? 0x0008 : 0) | (s->remote_port ? 0x2001 : 0);
     }
     uint64_t f = spin_lock_irq(&s->recv_lock);
     int has_data = (s->recv_head != NULL);
@@ -237,6 +233,8 @@ static int sock_poll_vfs(vfs_file_t *file)
      * plymouthd quit; without it the boot waited in plymouth-quit-wait forever. */
     int hup = s->domain == AF_UNIX && (s->type == SOCK_STREAM || s->unix_seqpacket) &&
               !unix_peer_open(s) ? 0x0010 : 0;
+    if (s->domain != AF_UNIX && rdhup && s->tcp_state != TCP_ESTABLISHED && s->tcp_state != TCP_CLOSE_WAIT)
+        hup = 0x0010;   /* both ways ended */
     return ((has_data || eof) ? 0x0001 : 0) | out | rdhup | hup;
 }
 
@@ -1777,38 +1775,27 @@ static long connect_set_peer(socket_t *s, const uint8_t *ka, uint32_t addrlen, u
     return 0;
 }
 
-    /* block until ESTABLISHED or RST — event-driven: tcp_input updates tcp_state
-     * then wakes connect_waiter under recv_lock, so registering + re-checking
-     * under the same lock is atomic against the waker (no lost wakeup, no poll). */
-static long connect_tcp_wait(socket_t *s)
+/* What connect says of the attempt under way: its answer, once; `waiting` as long as
+ * there is none and the caller does not wait for it, or not longer than SO_SNDTIMEO.
+ * A wait that this or a signal cuts leaves the attempt going, for the next connect.
+ * tcp_input changes tcp_state, then wakes conn_wait. */
+static long connect_tcp_answer(socket_t *s, int nonblock, long waiting)
 {
-    /* SO_SNDTIMEO bounds a blocking connect, as Linux's sk_sndtimeo: past it the
-     * attempt goes on and connect says EINPROGRESS */
     uint64_t deadline = s->snd_timeo ? kernel_ticks + s->snd_timeo : 0;
-    uint64_t cf = spin_lock_irq(&s->recv_lock);
-    while (s->tcp_state == TCP_SYN_SENT) {
-        if (deadline && kernel_ticks >= deadline) {
-            spin_unlock_irq(&s->recv_lock, cf);
-            s->connect_inprog = 1;
-            return -EINPROGRESS;
-        }
-        s->connect_waiter = task_current();
-        if (deadline) { task_current()->wake_deadline = deadline; sched_note_wake_deadline(deadline); }
-        task_sleep_unlock(&s->recv_lock, cf);
-        task_current()->wake_deadline = 0;
-        if (task_has_actionable_signal()) {
-            cf = spin_lock_irq(&s->recv_lock);
-            s->connect_waiter = NULL;
-            spin_unlock_irq(&s->recv_lock, cf);
-            return -EINTR;
-        }
-        cf = spin_lock_irq(&s->recv_lock);
+    uint64_t f = spin_lock_irq(&s->recv_lock);
+    while (s->tcp_state == TCP_SYN_SENT || s->tcp_state == TCP_SYN_RECV) {
+        long cut = nonblock || (deadline && kernel_ticks >= deadline) ? waiting
+                 : task_has_actionable_signal() ? -EINTR : 0;
+        if (cut) { spin_unlock_irq(&s->recv_lock, f); return cut; }
+        sleep_on_locked_until(&s->conn_wait, &s->recv_lock, f, deadline);
+        f = spin_lock_irq(&s->recv_lock);
     }
-    spin_unlock_irq(&s->recv_lock, cf);
+    s->connect_inprog = 0;
+    spin_unlock_irq(&s->recv_lock, f);
     if (s->tcp_state != TCP_CLOSED) return 0;   /* a quick peer may have closed already */
-    long e = s->so_error ? s->so_error : 111;   /* ECONNREFUSED */
-    s->so_error = 0;
-    return -e;
+    int e = __atomic_exchange_n(&s->so_error, 0, __ATOMIC_ACQ_REL);
+    tcp_disconnect(s);   /* as if it had never been tried */
+    return e ? -e : -ECONNABORTED;
 }
 
 static long sys_connect(int fd, const void *uaddr, uint32_t addrlen)
@@ -1829,20 +1816,17 @@ static long sys_connect(int fd, const void *uaddr, uint32_t addrlen)
 
     if (s->domain == AF_NETLINK)
         return connect_netlink(s, uaddr, addrlen);
-    /* Linux __inet_stream_connect, before the address is looked at: a TCP
-     * socket that is not closed is connected or on its way (EISCONN), one
-     * still handshaking says EALREADY, and the first connect after a
-     * nonblocking one went through says 0. Ranix took the new address over the
-     * connected socket's peer and waited on a handshake that never came
-     * (LTP connect01 timed out on a connected socket whose peer had closed). */
+    /* Linux __inet_stream_connect, before the address is looked at: with an
+     * attempt under way or unanswered this call is about that one (EALREADY, 0 or
+     * its error), and a TCP socket that is not closed says EISCONN. Ranix took the
+     * new address over the connected socket's peer and waited on a handshake that
+     * never came (LTP connect01 timed out on one whose peer had closed). */
     /* AF_UNSPEC on TCP disconnects, whatever the state (Linux checks it first) */
     if (family == 0 && s->type == SOCK_STREAM && (s->domain == AF_INET || s->domain == AF_INET6))
         return tcp_disconnect(s);
-    if (s->type == SOCK_STREAM && (s->domain == AF_INET || s->domain == AF_INET6) &&
-        s->tcp_state != TCP_CLOSED) {
-        if (s->tcp_state == TCP_SYN_SENT || s->tcp_state == TCP_SYN_RECV) return -EALREADY;
-        if (s->connect_inprog && s->tcp_state == TCP_ESTABLISHED) { s->connect_inprog = 0; return 0; }
-        return -EISCONN;
+    if (s->type == SOCK_STREAM && (s->domain == AF_INET || s->domain == AF_INET6)) {
+        if (s->connect_inprog) return connect_tcp_answer(s, nonblock, -EALREADY);
+        if (s->tcp_state != TCP_CLOSED) return -EISCONN;
     }
     /* the two branches below store into different halves of socket_t */
     if ((family == AF_UNIX) != (s->domain == AF_UNIX)) return -EAFNOSUPPORT;
@@ -1889,12 +1873,9 @@ static long sys_connect(int fd, const void *uaddr, uint32_t addrlen)
     int rc = tcp_connect(s);
     if (rc < 0) return rc;
 
-    /* nonblocking connect: the SYN is out — return EINPROGRESS at once. The
-     * result surfaces later via poll(POLLOUT) + getsockopt(SO_ERROR), exactly
-     * as on Linux; tcp_input records it in so_error when the handshake settles. */
-    if (nonblock) { s->connect_inprog = 1; s->so_error = 0; return -EINPROGRESS; }
-
-    return connect_tcp_wait(s);
+    /* the SYN is out. Whoever does not wait hears of the answer, which may be here
+     * already, from poll, SO_ERROR or the next connect */
+    return nonblock ? -EINPROGRESS : connect_tcp_answer(s, 0, -EINPROGRESS);
 }
 
 /* a datagram to ::ffff:a.b.c.d from an IPv6 socket on "::" is IPv4 */
@@ -3957,8 +3938,7 @@ static long sys_getsockopt(int fd, int lv, int opt, void *val, uint32_t *len)
 	if (lv == SO_SOL_SOCKET) {
 		switch (opt) {
 		case SO_TYPE:       out = s->unix_seqpacket ? 5 /* SOCK_SEQPACKET */ : s->type; break;
-		case SO_ERROR:      out = arch_errno_value(s->so_error); s->so_error = 0;
-		                    s->connect_inprog = 0; break;  /* read-and-clear */
+		case SO_ERROR:      out = arch_errno_value(__atomic_exchange_n(&s->so_error, 0, __ATOMIC_ACQ_REL)); break;
 		case SO_ACCEPTCONN: out = (s->tcp_state == TCP_LISTEN); break;
 		case SO_DOMAIN:     out = s->domain; break;
 		case SO_PROTOCOL:   out = sock_protocol(s); break;
@@ -4003,6 +3983,8 @@ static long sys_listen(int fd, int bl)
     if (!s) return sock_fd_err(fd);
     if (s->type != SOCK_STREAM && !s->unix_seqpacket) return -EOPNOTSUPP;
     if (s->domain == AF_UNIX && s->unix_peer) return -EINVAL;   /* a connected socket cannot also accept */
+    if (s->domain != AF_UNIX && (s->connect_inprog || (s->tcp_state != TCP_CLOSED && s->tcp_state != TCP_LISTEN)))
+        return -EINVAL;   /* nor one whose connect is unanswered */
     /* a listener is a door: remember whose (SO_PEERCRED, /proc/net/tcp uid) */
     sock_cred_t cred;
     unix_cred_take(&cred);

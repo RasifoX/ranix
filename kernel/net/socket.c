@@ -86,6 +86,7 @@ socket_t *sock_alloc(int domain, int type, int proto)
     if (!s) return NULL;
     memset(s, 0, sizeof(*s));
     wait_queue_init(&s->accept_wq);
+    wait_queue_init(&s->conn_wait);
     s->refcount = 1;
     s->domain = domain;
     s->type   = type;
