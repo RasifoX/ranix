@@ -37,6 +37,15 @@ int main(void)
 	if (madvise(a, pg, MADV_REMOVE) != -1 || errno != EINVAL) FAIL("REMOVE private anon: errno %d", errno);
 	munmap(a + 2 * pg, pg);
 	if (madvise(a, 4 * pg, MADV_NORMAL) != -1 || errno != ENOMEM) FAIL("hole: errno %d", errno);
+	/* the mapped parts are advised all the same */
+	a[pg] = a[3 * pg] = 'z';
+	if (madvise(a, 4 * pg, MADV_DONTNEED) != -1 || errno != ENOMEM) FAIL("DONTNEED over a hole: errno %d", errno);
+	if (a[pg] || a[3 * pg]) FAIL("DONTNEED over a hole left a mapped page: %d %d", a[pg], a[3 * pg]);
+	/* a mapping that cannot take the advice comes before the hole (LTP madvise02) */
+	char *an = mmap(NULL, 3 * pg, PROT_READ, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	if (an == MAP_FAILED || munmap(an + pg, pg)) FAIL("shared anon");
+	if (madvise(an, 2 * pg, MADV_WIPEONFORK) != -1 || errno != EINVAL) FAIL("WIPEONFORK shared: errno %d, want EINVAL", errno);
+	if (madvise(an + pg, 2 * pg, MADV_WIPEONFORK) != -1 || errno != EINVAL) FAIL("WIPEONFORK, a hole then shared: errno %d, want EINVAL", errno);
 
 	int fd = (int)syscall(SYS_memfd_create, "madv", 0);
 	char buf[8192];
@@ -52,6 +61,15 @@ int main(void)
 	char got[2];
 	if (pread(fd, got, 1, 0) != 1 || got[0] != 0 || sh[0] != 0) FAIL("not punched: %d %d", got[0], sh[0]);
 	if (pread(fd, got, 1, pg) != 1 || got[0] != 'y') FAIL("punched too far");
+	/* REMOVE goes on past a hole */
+	if (pwrite(fd, buf, sizeof buf, 0) != (ssize_t)sizeof buf || ftruncate(fd, 3 * pg)) FAIL("refill");
+	char *sh3 = mmap(NULL, 3 * pg, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (sh3 == MAP_FAILED) FAIL("map");
+	sh3[2 * pg] = 'w';
+	munmap(sh3 + pg, pg);
+	if (madvise(sh3, 3 * pg, MADV_REMOVE) != -1 || errno != ENOMEM) FAIL("REMOVE over a hole: errno %d", errno);
+	if (sh3[0] || sh3[2 * pg]) FAIL("REMOVE over a hole: %d %d left", sh3[0], sh3[2 * pg]);
+	if (pread(fd, got, 1, pg) != 1 || got[0] != 'y') FAIL("REMOVE punched the hole's page");
 	puts("OK");
 	return 0;
 }

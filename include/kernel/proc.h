@@ -257,7 +257,7 @@ typedef struct process {
 	gid_t           gid;   /* rgid */
 	gid_t           egid;  /* effective gid */
 	gid_t           sgid;  /* saved set-gid */
-	gid_t           groups[32]; /* supplementary groups */
+	gid_t          *groups;     /* supplementary groups: a group_list's gids (groups_set) */
 	int             ngroups;
 	int             no_new_privs; /* prctl(PR_SET_NO_NEW_PRIVS): sticky, inherited */
 	struct ll_layer *landlock;    /* Landlock domain, newest layer first; shared with fork's children */
@@ -515,6 +515,19 @@ int        signal_may_send(process_t *sender, process_t *t, int sig);
 struct sig_creds { uid_t uid, euid; const void *asess; int kill_any; };
 int        sig_creds_may_send(const struct sig_creds *c, process_t *t);
 void       task_signal_pgrp_as(const struct sig_creds *c, pid_t pgrp, int sig);
+/* A task's supplementary groups (kernel gids, sorted), shared by the tasks and
+ * sockets that hold it and never changed: setgroups puts another in its place.
+ * No groups is NULL. */
+#define NGROUPS_MAX 65536
+typedef struct group_list {
+	uint32_t refs;
+	int      n;
+	gid_t    gid[];
+} group_list_t;
+group_list_t *groups_get(process_t *p);        /* p's, held; p may be another task, pinned */
+void       groups_put(group_list_t *l);
+void       groups_set(process_t *p, group_list_t *l);   /* takes the caller's hold on l */
+int        groups_has(const process_t *p, gid_t g);     /* p the caller, or not running yet */
 int        task_in_group(process_t *p, gid_t g);   /* egid or a supplementary group */
 int        task_kill_many(process_t *sender, pid_t pgrp, int sig);
 int        task_prio_many(process_t *s, int which, uint32_t key, int set, int nice,

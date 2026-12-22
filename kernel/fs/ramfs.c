@@ -564,6 +564,7 @@ vfs_inode_t *ramfs_create_anon(void)
  * fallocate and hole punching none either (EOPNOTSUPP). The pages stay in the
  * file's own memory, which is never swapped. */
 static vfs_fops_t ramfs_secret_fops = {
+	.no_poll = 1,
 	.open  = pagefile_open,
 	.mmap  = pagefile_mmap,
 	.mmap_page = pagefile_mmap_page,

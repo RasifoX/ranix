@@ -57,6 +57,12 @@ int main(int argc, char **argv)
 	long r = pr2(fd, buf, SZ, 0);
 	if (r != SZ) FAIL("warm read: %ld errno %d", r, r < 0 ? errno : 0);
 	if ((r = pr2(fd, buf, 100, SZ)) != 0) FAIL("read at end: %ld", r);
+	/* tmpfs does not say what is in memory: refused, for a read and a write */
+	int m = (int)syscall(SYS_memfd_create, "rwf", 0);
+	if (m < 0 || write(m, "abc", 3) != 3) FAIL("memfd");
+	if ((r = pr2(m, buf, 3, 0)) != -1 || errno != EOPNOTSUPP) FAIL("tmpfs read: %ld errno %d, want EOPNOTSUPP", r, r < 0 ? errno : 0);
+	struct iovec wv = { buf, 3 };
+	if ((r = syscall(SYS_pwritev2, m, &wv, 1, 0L, 0L, 0x08)) != -1 || errno != EOPNOTSUPP) FAIL("tmpfs write: %ld errno %d, want EOPNOTSUPP", r, r < 0 ? errno : 0);
 	int p[2];
 	if (pipe(p)) FAIL("pipe");
 	if (write(p[1], "xyz", 3) != 3) FAIL("pipe write");

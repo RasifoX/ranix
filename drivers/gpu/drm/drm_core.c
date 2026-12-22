@@ -767,7 +767,7 @@ static int syncobjfd_close(vfs_file_t *f)
 	return 0;
 }
 
-static vfs_fops_t syncobj_fops = { .close = syncobjfd_close };
+static vfs_fops_t syncobj_fops = { .no_poll = 1, .close = syncobjfd_close };
 
 static int ioc_syncobj_handle_to_fd(drm_filep_t *fp, void *d)
 {

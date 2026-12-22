@@ -73,6 +73,7 @@ static int ruleset_close(vfs_file_t *file)
 }
 
 static vfs_fops_t ruleset_fops = {
+	.no_poll = 1,
 	.anon_name = "landlock-ruleset",
 	.close     = ruleset_close,
 };

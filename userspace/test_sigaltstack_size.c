@@ -28,8 +28,23 @@ int main(void)
 		printf("sigaltstack-fail small errno=%d\n", errno);
 		return 0;
 	}
-	ss.ss_sp = NULL; ss.ss_size = sizeof(stk); errno = 0;
-	if (syscall(SYS_sigaltstack, &ss, NULL) != -1 || errno != EINVAL) {
+	/* flags: SS_ONSTACK, SS_DISABLE or none, each with SS_AUTODISARM or not (LTP sigaltstack02) */
+	static const struct { unsigned flags; int err; } f[] = {
+		{ 0, 0 }, { SS_ONSTACK, 0 }, { SS_DISABLE, 0 }, { 1U << 31, 0 }, { SS_ONSTACK | 1U << 31, 0 },
+		{ SS_ONSTACK | SS_DISABLE, EINVAL }, { 4, EINVAL }, { SS_DISABLE | 4, EINVAL }, { 1U << 30, EINVAL }, { ~0U, EINVAL },
+	};
+	ss.ss_size = sizeof(stk);
+	for (unsigned i = 0; i < sizeof f / sizeof f[0]; i++) {
+		ss.ss_flags = (int)f[i].flags; errno = 0;
+		long r = syscall(SYS_sigaltstack, &ss, NULL);
+		if (r != (f[i].err ? -1 : 0) || errno != f[i].err) {
+			printf("sigaltstack-fail flags %x: %ld errno=%d want %d\n", f[i].flags, r, errno, f[i].err);
+			return 0;
+		}
+	}
+	/* an address is not looked at before a signal needs it */
+	ss.ss_flags = 0; ss.ss_sp = NULL; errno = 0;
+	if (syscall(SYS_sigaltstack, &ss, NULL) != 0) {
 		printf("sigaltstack-fail raw null errno=%d\n", errno);
 		return 0;
 	}

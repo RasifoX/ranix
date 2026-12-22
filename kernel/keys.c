@@ -303,13 +303,6 @@ static void slot_set(struct key **slot, struct key *k)
 
 /* ── permissions ──────────────────────────────────────────── */
 
-static int in_groups(process_t *p, gid_t g)
-{
-	for (int i = 0; i < p->ngroups && i < 32; i++)
-		if (p->groups[i] == g) return 1;
-	return 0;
-}
-
 /* Linux key_task_permission: the owner's bits for the owner, else the group's
  * for a member, else the others'; the possessor's bits add to them. There is
  * no capability override. 0 or -EACCES. */
@@ -321,7 +314,7 @@ static int key_perm(process_t *p, const struct key *k, int poss, uint32_t need)
 	if (k->uid == fsuid)
 		kp = k->perm >> 16;
 	else if (k->gid != KEY_NO_GID && (k->perm & KEY_GRP(KP_ALL)) &&
-	         (k->gid == fsgid || in_groups(p, k->gid)))
+	         (k->gid == fsgid || groups_has(p, k->gid)))
 		kp = k->perm >> 8;
 	else
 		kp = k->perm;
@@ -898,7 +891,7 @@ static long kc_chown(process_t *p, int32_t id, uid_t uid, gid_t gid)
 	struct key *k = key_lookup(p, id, LK_CREATE, KP_SETATTR, &poss, &err);
 	if (!k) return err;
 	int priv = (uid != (uid_t)-1 && uid != k->uid) ||
-	           (gid != (gid_t)-1 && gid != k->gid && gid != task_fsgid(p) && !in_groups(p, gid));
+	           (gid != (gid_t)-1 && gid != k->gid && gid != task_fsgid(p) && !groups_has(p, gid));
 	if (priv && !capable_task(p, CAP_SYS_ADMIN)) return -EACCES;
 	if (uid != (uid_t)-1 && uid != k->uid) {
 		/* the new owner takes over the key's quota */

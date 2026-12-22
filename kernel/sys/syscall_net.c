@@ -1653,8 +1653,6 @@ static long connect_netlink(socket_t *s, const void *uaddr, uint32_t addrlen)
 /* The caller's credentials as its AF_UNIX peer will see them, taken now
  * (Linux's init_peercred): connect, listen and socketpair keep them, and they
  * do not follow later setuid or setgroups calls. */
-_Static_assert(sizeof(((process_t *)0)->groups) / sizeof(((process_t *)0)->groups[0]) == SOCK_CRED_NGROUPS,
-               "sock_cred_t holds every supplementary group");
 static void unix_cred_take(sock_cred_t *c)
 {
     process_t *me = task_current();
@@ -1662,9 +1660,7 @@ static void unix_cred_take(sock_cred_t *c)
     c->uid  = me->euid;
     c->gid  = me->egid;
     c->tick = kernel_ticks;
-    int n = me->ngroups < 0 ? 0 : me->ngroups > SOCK_CRED_NGROUPS ? SOCK_CRED_NGROUPS : me->ngroups;
-    c->ngroups = (uint8_t)n;
-    for (int i = 0; i < n; i++) c->groups[i] = me->groups[i];
+    c->groups = groups_get(me);
 }
 
 /* connect() on a unix socket: make the server-side peer and queue it on the listener. */
@@ -1738,8 +1734,11 @@ static long connect_unix(socket_t *s, const void *uaddr, uint32_t addrlen, int n
     peer->unix_peer = s;
     s->unix_peer    = peer;
     /* SO_PEERCRED both ways: the server side sees us, we see the listener */
-    peer->pc_set = 1; unix_cred_take(&peer->pc);
-    s->pc_set = 1;    s->pc = ls->own;
+    unix_cred_take(&peer->pc);
+    peer->pc_set = 1;
+    s->pc = ls->own;
+    if (s->pc.groups) atomic_fetch_add32(&s->pc.groups->refs, 1);
+    s->pc_set = 1;
     peer->tcp_state = TCP_ESTABLISHED;
     s->tcp_state    = TCP_ESTABLISHED;
 
@@ -3894,11 +3893,12 @@ static long sock_peercred_get(const socket_t *s, void *val, uint32_t *len, uint3
 static long sock_peergroups_get(const socket_t *s, void *val, uint32_t *len, uint32_t ulen)
 {
 	if (s->domain != AF_UNIX || !s->pc_set) return -ENODATA;
-	uint32_t need = (uint32_t)s->pc.ngroups * sizeof(uint32_t);
+	const group_list_t *gl = s->pc.groups;
+	uint32_t n = gl ? (uint32_t)gl->n : 0, need = n * sizeof(uint32_t);
 	if (ulen < need) return copy_to_user(len, &need, sizeof need) ? -EFAULT : -ERANGE;
 	user_namespace_t *ns = current_user_ns();
-	for (uint32_t i = 0; i < s->pc.ngroups; i++) {
-		uint32_t g = from_kgid(ns, s->pc.groups[i]);
+	for (uint32_t i = 0; i < n; i++) {
+		uint32_t g = from_kgid(ns, gl->gid[i]);
 		if (copy_to_user((uint32_t *)val + i, &g, sizeof g) != 0) return -EFAULT;
 	}
 	return copy_to_user(len, &need, sizeof need) ? -EFAULT : 0;
@@ -4060,7 +4060,13 @@ static long sys_listen(int fd, int bl)
     if (s->type != SOCK_STREAM && !s->unix_seqpacket) return -EOPNOTSUPP;
     if (s->domain == AF_UNIX && s->unix_peer) return -EINVAL;   /* a connected socket cannot also accept */
     /* a listener is a door: remember whose (SO_PEERCRED, /proc/net/tcp uid) */
-    unix_cred_take(&s->own);
+    sock_cred_t cred;
+    unix_cred_take(&cred);
+    uint64_t rf = spin_lock_irq(&unix_reg_lock);   /* a connect copies it under this lock */
+    group_list_t *was = s->own.groups;
+    s->own = cred;
+    spin_unlock_irq(&unix_reg_lock, rf);
+    groups_put(was);
     if (s->domain == AF_UNIX) {
         s->backlog   = sock_backlog_of(bl);
         s->tcp_state = TCP_LISTEN;
@@ -4157,18 +4163,51 @@ static long sys_sendmmsg(int fd, void *uvec, uint32_t vlen, int flags)
     return (long)vlen;
 }
 
-/* the timeout argument is not honoured: only the first receive may block */
-static long sys_recvmmsg(int fd, void *uvec, uint32_t vlen, int flags)
+#define MSG_WAITFORONE_ 0x10000
+
+/* As Linux: every receive may block, until vlen messages are in, unless
+ * MSG_WAITFORONE makes that the first one only. The timeout is looked at after
+ * each message, so it ends the call when the next one comes too late and never
+ * wakes a receive; the time left goes back to the caller. An error after some
+ * messages is the next call's (SO_ERROR), these are the answer. */
+static long sys_recvmmsg(int fd, void *uvec, uint32_t vlen, int flags, linux_timespec_t *uts)
 {
-    if (vlen > UIO_MAXIOV) vlen = UIO_MAXIOV;
-    for (uint32_t i = 0; i < vlen; i++) {
-        char *h = (char *)uvec + (size_t)i * MMSG_SIZE;
-        long r = sys_recvmsg(fd, h, i ? flags | MSG_DONTWAIT : flags);
-        if (r < 0) return i ? (long)i : r;
-        uint32_t n = (uint32_t)r;
-        if (copy_to_user(h + MMSG_LEN_OFF, &n, sizeof(n)) != 0) return i ? (long)i : -14;
+    linux_timespec_t ts;
+    uint64_t end = 0;
+    if (uts) {
+        if (copy_from_user(&ts, uts, sizeof(ts)) != 0) return -EFAULT;
+        if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000L) return -EINVAL;
+        uint64_t now = mono_ns(), room = 0x7fffffffffffffffULL - now;
+        end = (uint64_t)ts.tv_sec >= room / 1000000000ULL ? 0x7fffffffffffffffULL
+            : now + (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
     }
-    return (long)vlen;
+    if (!fd_to_sock(fd)) return sock_fd_err(fd);
+    if (vlen > UIO_MAXIOV) vlen = UIO_MAXIOV;
+    int waitforone = flags & MSG_WAITFORONE_;
+    flags &= ~MSG_WAITFORONE_;
+    uint32_t got = 0;
+    long r = 0;
+    while (got < vlen) {
+        char *h = (char *)uvec + (size_t)got * MMSG_SIZE;
+        if ((r = sys_recvmsg(fd, h, flags)) < 0) break;
+        uint32_t n = (uint32_t)r;
+        if (copy_to_user(h + MMSG_LEN_OFF, &n, sizeof(n)) != 0) { r = -EFAULT; break; }
+        r = 0;
+        got++;
+        if (waitforone) flags |= MSG_DONTWAIT;
+        if (uts) {
+            uint64_t now = mono_ns(), left = end > now ? end - now : 0;
+            ts.tv_sec  = (int64_t)(left / 1000000000ULL);
+            ts.tv_nsec = (int64_t)(left % 1000000000ULL);
+            if (!left) break;
+        }
+    }
+    if (got && r < 0 && r != -EAGAIN && r != -EINTR) {
+        socket_t *s = fd_to_sock(fd);
+        if (s) s->so_error = (int)-r;
+    }
+    if (uts && copy_to_user(uts, &ts, sizeof(ts)) != 0) return -EFAULT;
+    return got ? (long)got : r;
 }
 
 static long sys_shutdown(int fd, int how)

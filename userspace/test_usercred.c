@@ -55,7 +55,8 @@ static int as_member(void)
 	if (getuid() != 1000 || geteuid() != 1000 || getgid() != 1000 || getegid() != 1000) return 4;
 	gid_t g[8];
 	int n = getgroups(8, g);
-	if (n != 3 || g[0] != GID_VIDEO || g[1] != GID_INPUT || g[2] != GID_AUDIO) return 5;
+	/* in order, whatever order setgroups got, as Linux */
+	if (n != 3 || g[0] != GID_AUDIO || g[1] != GID_INPUT || g[2] != GID_VIDEO) return 5;
 	if (setuid(0) == 0 || errno != EPERM) return 6;
 	if (setgroups(0, NULL) == 0) return 7;
 	char line[256];

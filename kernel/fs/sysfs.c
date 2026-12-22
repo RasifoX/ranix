@@ -637,9 +637,7 @@ static int sysfs_may_turn(int type)
 	gid_t g = sysfs_knob_gid(type);
 	if (capable_task(p, CAP_SYS_ADMIN)) return 1;
 	if (!g || !p) return 0;
-	if (p->egid == g) return 1;
-	for (int i = 0; i < p->ngroups; i++) if (p->groups[i] == g) return 1;
-	return 0;
+	return p->egid == g || groups_has(p, g);
 }
 
 /* A write to a device's uevent file sends its event again (udevadm trigger):

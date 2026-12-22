@@ -14,6 +14,7 @@
 
 extern volatile uint64_t kernel_ticks;           /* kernel/sched.c */
 
+int32_t clock_tai_offset(void);                  /* CLOCK_TAI - CLOCK_REALTIME in s, as adjtimex set it */
 uint64_t mono_ns(void);                          /* kernel/sys/syscall_proc.c */
 void ranix_monotime(int64_t *sec, int64_t *nsec);
 void ranix_walltime(int64_t *sec, int64_t *nsec);

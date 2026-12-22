@@ -119,6 +119,8 @@ void sock_put(socket_t *s)
         packet_ring_free(s);
         __atomic_fetch_sub(&packet_socks, 1, __ATOMIC_RELAXED);
     }
+    groups_put(s->pc.groups);
+    groups_put(s->own.groups);
     kfree(s->filter);   /* packet and netlink sockets take one */
     kfree(s->mc6);
     kfree(s->udp_cork);

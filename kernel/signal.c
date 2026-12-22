@@ -501,10 +501,7 @@ int task_pgrp_exists(pid_t pgrp)
 
 int task_in_group(process_t *p, gid_t g)
 {
-	if (p->egid == g) return 1;
-	for (int i = 0; i < p->ngroups && i < 32; i++)
-		if (p->groups[i] == g) return 1;
-	return 0;
+	return p->egid == g || groups_has(p, g);
 }
 
 /* POSIX kill permission. CAP_KILL counts only from the initial user namespace,

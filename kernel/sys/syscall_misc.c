@@ -717,9 +717,9 @@ static long sys_socketpair(int domain, int type, int protocol, int *sv)
     s0->unix_peer = s1;
     s1->unix_peer = s0;
     /* SO_PEERCRED: both ends belong to the caller */
-    s0->pc_set = s1->pc_set = 1;
     unix_cred_take(&s0->pc);
-    s1->pc = s0->pc;
+    unix_cred_take(&s1->pc);
+    s0->pc_set = s1->pc_set = 1;
     s0->unix_seqpacket = s1->unix_seqpacket = (uint8_t)seqpacket;
     s0->tcp_state = TCP_ESTABLISHED;
     s1->tcp_state = TCP_ESTABLISHED;
@@ -1372,7 +1372,10 @@ static long sys_clock_nanosleep(int clkid, int flags,
 	if (copy_from_user(&k, req, sizeof(k)) != 0) return -EFAULT;
 	if (k.tv_sec < 0 || k.tv_nsec < 0 || k.tv_nsec >= 1000000000L) return -EINVAL;
 	int nowr = 0;
-	if (clkid == CLOCK_REALTIME || clkid == CLOCK_TAI) real_time(&now.tv_sec, &now.tv_nsec);
+	if (clkid == CLOCK_REALTIME || clkid == CLOCK_TAI) {
+		real_time(&now.tv_sec, &now.tv_nsec);
+		if (clkid == CLOCK_TAI) now.tv_sec += clock_tai_offset();
+	}
 	else if (clkid == CLOCK_MONOTONIC || clkid == CLOCK_BOOTTIME) mono_time(&now.tv_sec, &now.tv_nsec);
 	else nowr = -22;
 	if (nowr) return nowr;

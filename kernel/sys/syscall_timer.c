@@ -18,6 +18,7 @@
 #define NS            1000000000ULL
 #define SIGEV_SIGNAL_ 0
 #define SIGEV_NONE_   1
+#define SIGEV_THREAD_ 2   /* a signal to the process; the thread is libc's business */
 #define SIGEV_THREAD_ID_ 4
 
 typedef struct {
@@ -276,7 +277,8 @@ static long sys_timer_create(int clk, const void *usev, int *uid)
 		clk = ptimer_cpu_clock(clk, task_current(), &cpu_who, &cpu_user);
 		if (clk < 0) return clk;
 	}
-	if (clk != CLOCK_REALTIME && clk != CLOCK_MONOTONIC && clk != CLOCK_BOOTTIME && !ptimer_is_cpu(clk))
+	if (clk != CLOCK_REALTIME && clk != CLOCK_MONOTONIC && clk != CLOCK_BOOTTIME && clk != CLOCK_TAI &&
+	    !ptimer_is_cpu(clk))
 		return -EINVAL;
 	/* struct sigevent: union sigval is a pointer wide, so signo sits at 4 on a
 	 * 32-bit ABI (mips o32) and at 8 on a 64-bit one. Read as the 64-bit
@@ -286,7 +288,8 @@ static long sys_timer_create(int clk, const void *usev, int *uid)
 	process_t *p = task_current();
 	if (usev) {
 		if (copy_from_user(&ev, usev, sizeof(ev)) != 0) return -EFAULT;
-		if (ev.notify != SIGEV_SIGNAL_ && ev.notify != SIGEV_NONE_ && ev.notify != SIGEV_THREAD_ID_)
+		if (ev.notify != SIGEV_SIGNAL_ && ev.notify != SIGEV_NONE_ && ev.notify != SIGEV_THREAD_ &&
+		    ev.notify != SIGEV_THREAD_ID_)
 			return -EINVAL;
 		if (ev.notify != SIGEV_NONE_ && (ev.sig <= 0 || ev.sig > NSIG)) return -EINVAL;
 		if (ev.notify == SIGEV_THREAD_ID_) {
@@ -347,9 +350,10 @@ static long sys_timer_settime(int id, int flags, const kits_t *unew, kits_t *uol
 	ptimer_read(t, now, &o);
 	if (val && (flags & 1 /* TIMER_ABSTIME */)) {
 		uint64_t base = now;
-		if (t->clock == CLOCK_REALTIME) {
+		if (t->clock == CLOCK_REALTIME || t->clock == CLOCK_TAI) {
 			int64_t s, ns;
 			real_time(&s, &ns);
+			if (t->clock == CLOCK_TAI) s += clock_tai_offset();
 			base = (uint64_t)s * NS + (uint64_t)ns;
 		} else if (t->clock == CLOCK_BOOTTIME) {   /* + the time spent in suspend */
 			int64_t bs, bn;

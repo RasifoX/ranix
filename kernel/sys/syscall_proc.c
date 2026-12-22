@@ -675,16 +675,16 @@ static long sys_futex_waitv(const struct futex_waitv_u *uw, unsigned nr, unsigne
 	uint64_t f = 0;
 	while (!r) {
 		f = futex_lock_take();
-		unsigned i;
 		uint32_t *miss = NULL;
-		for (i = 0; i < nr && !r && !miss; i++) {   /* every word still holds its value */
+		int missed = 0;   /* not miss itself: a waiter's address may be NULL */
+		for (unsigned i = 0; i < nr && !r && !missed; i++) {   /* every word still holds its value */
 			uint32_t cur, *ua = (uint32_t *)(uintptr_t)w[i].uaddr;
-			if (copy_from_user(&cur, ua, sizeof cur) != 0) miss = ua;
+			if (copy_from_user(&cur, ua, sizeof cur) != 0) { miss = ua; missed = 1; }
 			else if (cur != (uint32_t)w[i].val) r = -EAGAIN;
 		}
-		if (!r && !miss) break;   /* all read and equal: queued below, lock held */
+		if (!r && !missed) break;   /* all read and equal: queued below, lock held */
 		futex_lock_drop(f);
-		if (miss && futex_fault_in(miss, 0)) r = -EFAULT;   /* else read them all again */
+		if (missed && futex_fault_in(miss, 0)) r = -EFAULT;   /* else read them all again */
 	}
 	if (r) { kfree(w); return r; }
 	for (unsigned i = 0; i < nr; i++) {
@@ -1182,8 +1182,9 @@ static long sys_clock_gettime(int clkid, linux_timespec_t *tp)
 	switch (clkid) {
 	case CLOCK_REALTIME:
 	case CLOCK_REALTIME_COARSE:
-	case CLOCK_TAI:                /* no leap-second table → TAI == UTC for now */
+	case CLOCK_TAI:
 		real_time(&k.tv_sec, &k.tv_nsec);
+		if (clkid == CLOCK_TAI) k.tv_sec += clock_tai_offset();
 		break;
 	case CLOCK_MONOTONIC:
 	case CLOCK_BOOTTIME:
@@ -1362,6 +1363,8 @@ static struct {
 	int32_t status, tai;
 } g_ntp = { .maxerror = 16000000, .esterror = 16000000, .constant = 2, .tick = 1000000 / USER_HZ_,
             .status = STA_UNSYNC_ };
+
+int32_t clock_tai_offset(void) { return g_ntp.tai; }   /* 0 until a time daemon sets it, as Linux */
 
 /* the next leap second, for the state and status now: the end of the UTC day */
 static void ntp_leap_arm(void)
@@ -1598,7 +1601,7 @@ static long sys_times(void *buf)
 {
 	if (buf) {
 		process_t *p = task_current();
-		long tms[4];   /* struct tms: four clock_t (long, 32-bit on a 32-bit arch), in ticks (CLK_TCK==TIMER_HZ) */
+		long tms[4];   /* struct tms: four clock_t (long, 32-bit on a 32-bit arch), in USER_HZ ticks, as AT_CLKTCK says */
 		uint64_t c[7] = {0};
 		if (p) proc_rusage_counts(p, 0, c);   /* the whole process, as Linux */
 		tms[0] = (long)TICKS_USER(c[5]);
@@ -2687,7 +2690,7 @@ static uint64_t exec_push_auxv(process_t *p, uint8_t *kbuf, uint64_t sp, const e
 	PUSH_AUX(28, 32);  /* AT_RSEQ_ALIGN: struct rseq's alignment */
 	PUSH_AUX(27, 28);  /* AT_RSEQ_FEATURE_SIZE: the rseq fields the kernel fills */
 	PUSH_AUX(26, 0);   /* AT_HWCAP2 — no extra feature bits advertised */
-	PUSH_AUX(17, TIMER_HZ);
+	PUSH_AUX(17, USER_HZ);   /* AT_CLKTCK: the unit of times() and /proc's CPU times */
 	PUSH_AUX(16, ARCH_ELF_HWCAP);   /* AT_HWCAP */
 	PUSH_AUX(14, 0);
 	PUSH_AUX(13, 0);

@@ -1070,13 +1070,24 @@ static long sys_chroot(const char *path)
 	/* a generated directory has no dentry to hold: an empty root stands in */
 	if (vfs_dentry_is_volatile(d)) d = vfs_empty_root();
 	if (!vfs_root_get(d)) return -ENOENT;   /* removed meanwhile */
-	/* cwd is now relative to the new root; reset to "/" so a path that pointed
-	 * outside the jail can't be reached (simple, escape-safe). Shared under
+	/* The cwd is a path under the root. One inside the new root stays where it
+	 * is, named from there; one outside becomes "/", so that nothing out of the
+	 * jail is reached through it (Linux leaves such a cwd outside). Shared under
 	 * CLONE_FS: the tasks sharing it move with it, as on Linux. */
+	const char *cwd = "/";
+	fs_path_t *was = fs_cwd_get(p->fs);
+	PATHBUF(real);
+	if (real && vfs_real_path(kp, real) == 0) {
+		size_t n = strlen(real);
+		if (n == 1) n = 0;   /* "/" itself */
+		if (strncmp(was->s, real, n) == 0 && was->s[n] == '/') cwd = was->s + n;
+	}
 	vfs_dentry_t *old = p->fs->root;
 	p->fs->root = d;
 	vfs_root_put(old);
-	return fs_set_cwd(p->fs, "/");
+	long ret = fs_set_cwd(p->fs, cwd);
+	fs_path_put(was);
+	return ret;
 }
 
 static long sys_pivot_root(const char *new_root, const char *put_old)
@@ -1159,6 +1170,25 @@ static long sys_getgroups(int size, gid_t *list) {
 	return n;
 }
 
+static void gid_sift(gid_t *a, int i, int n)
+{
+	for (int c; (c = 2 * i + 1) < n; i = c) {
+		if (c + 1 < n && a[c + 1] > a[c]) c++;
+		if (a[i] >= a[c]) return;
+		gid_t t = a[i]; a[i] = a[c]; a[c] = t;
+	}
+}
+
+/* heap sort: n is the caller's, up to 65536 in any order */
+static void gid_sort(gid_t *a, int n)
+{
+	for (int i = n / 2; i-- > 0; ) gid_sift(a, i, n);
+	while (--n > 0) {
+		gid_t t = a[0]; a[0] = a[n]; a[n] = t;
+		gid_sift(a, 0, n);
+	}
+}
+
 static long sys_setgroups(int size, const gid_t *list) {
 	process_t *p = task_current();
 	/* CAP_SETGID in the caller's user namespace, as Linux's may_setgroups; it
@@ -1169,17 +1199,21 @@ static long sys_setgroups(int size, const gid_t *list) {
 	 * (EINVAL if it maps to none), as Linux's userns_may_setgroups and
 	 * make_kgid: the groups count in permission checks as kgids. */
 	if (!user_ns_may_setgroups(p)) return -EPERM;
-	if (size < 0 || size > 32) return -EINVAL;
-	if (size > 0 && !access_ok(list, (size_t)size * sizeof(gid_t))) return -EFAULT;
-	gid_t kg[32];
-	for (int i = 0; i < size; i++) {
-		gid_t g;
-		if (copy_from_user(&g, list + i, sizeof(g))) return -EFAULT;
-		kg[i] = make_kgid(current_user_ns(), g);
-		if (kg[i] == (gid_t)-1) return -EINVAL;
+	if (size < 0 || size > NGROUPS_MAX) return -EINVAL;
+	group_list_t *l = NULL;
+	if (size) {
+		if (!(l = kmalloc(sizeof(*l) + (size_t)size * sizeof(gid_t)))) return -ENOMEM;
+		l->refs = 1;
+		l->n = size;
+		long r = copy_from_user(l->gid, list, (size_t)size * sizeof(gid_t)) ? -EFAULT : 0;
+		for (int i = 0; !r && i < size; i++) {
+			l->gid[i] = make_kgid(current_user_ns(), l->gid[i]);
+			if (l->gid[i] == (gid_t)-1) r = -EINVAL;
+		}
+		if (r) { kfree(l); return r; }
+		gid_sort(l->gid, size);   /* groups_has searches it; getgroups shows this order, as on Linux */
 	}
-	for (int i = 0; i < size; i++) p->groups[i] = kg[i];
-	p->ngroups = size;
+	groups_set(p, l);
 	return 0;
 }
 
@@ -1502,6 +1536,8 @@ typedef struct {
 #endif
 } abi_stack_t;
 
+#define SS_AUTODISARM_ (1U << 31)
+
 static long sys_sigaltstack(const stack_t *uss_, stack_t *uoss_, uint64_t usp)
 {
 	const abi_stack_t *uss = (const abi_stack_t *)uss_;
@@ -1524,12 +1560,13 @@ static long sys_sigaltstack(const stack_t *uss_, stack_t *uoss_, uint64_t usp)
 			return -EFAULT;
 		stack_t ss = { .ss_sp = us.ss_sp, .ss_flags = us.ss_flags, .ss_size = us.ss_size };
 		if (on) return -EPERM;   /* cannot swap the stack being run on */
-		if (ss.ss_flags & SS_DISABLE) {
+		int mode = (int)((unsigned)ss.ss_flags & ~SS_AUTODISARM_);
+		if (mode != 0 && mode != SS_ONSTACK && mode != SS_DISABLE) return -EINVAL;
+		if (mode == SS_DISABLE) {
 			p->altstack.ss_flags = SS_DISABLE;
 			p->altstack.ss_sp    = NULL;
 			p->altstack.ss_size  = 0;
 		} else {
-			if (!ss.ss_sp) return -EINVAL;
 			if (ss.ss_size < 2048) return -ENOMEM;   /* < MINSIGSTKSZ */
 			p->altstack = ss;
 		}

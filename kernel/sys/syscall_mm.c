@@ -1367,14 +1367,13 @@ static long mm_lru_check(vm_space_t *vs, uint64_t addr, size_t len)
 }
 
 static void mm_set_vflag(process_t *p, uint64_t addr, size_t len, uint32_t flag, int on);
-static long madv_fork_check(process_t *p, uint64_t addr, size_t len, int wipe);
 
 /* What Linux's madvise checks on each VMA of the range before acting
  * (madvise_dontneed_free_valid_vma, madvise_remove): DONTNEED and FREE skip
  * nothing locked (EINVAL), FREE takes private anonymous memory only, REMOVE
  * needs a shared mapping of a file it may write (EINVAL locked or no file,
- * EACCES else). Ranix dropped the pages of a locked range and took FREE on a
- * file (LTP madvise02). */
+ * EACCES else), WIPEONFORK takes private anonymous memory only. Ranix dropped
+ * the pages of a locked range and took FREE on a file (LTP madvise02). */
 static long madv_vma_check(process_t *p, uint64_t addr, uint64_t end, int advice)
 {
 	/* after mlockall the heap and stack, which have no VMA, are locked too */
@@ -1392,6 +1391,8 @@ static long madv_vma_check(process_t *p, uint64_t addr, uint64_t end, int advice
 			r = -EINVAL;   /* no file behind it */
 		else if (advice == MADV_REMOVE && (!(fl & VMA_SHARED) || (fl & VMA_NOWRITE)))
 			r = -EACCES;
+		else if (advice == MADV_WIPEONFORK && (!(fl & VMA_ANON) || (fl & VMA_SHARED)))
+			r = -EINVAL;
 	}
 	spin_unlock_irq(&p->vm->fault_lock, cf);
 	return r;
@@ -1409,6 +1410,7 @@ static long madv_remove(process_t *p, uint64_t addr, uint64_t end)
 		int in_vma = 0;
 		uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
 		for (vma_t *v = p->vm->vmas; v; v = v->next) {
+			if (v->vaddr > cur && v->vaddr < stop) stop = v->vaddr;
 			if (cur < v->vaddr || cur >= v->vaddr + v->size) continue;
 			in_vma = 1;
 			if (v->file && v->file->inode) {
@@ -1420,7 +1422,11 @@ static long madv_remove(process_t *p, uint64_t addr, uint64_t end)
 			break;
 		}
 		spin_unlock_irq(&p->vm->fault_lock, cf);
-		if (!in_vma) return -EINVAL;   /* the heap or stack (no VMA): anonymous, no file */
+		if (!in_vma) {
+			if (range_mapped(p->vm, cur, cur + PAGE_SIZE)) return -EINVAL;   /* the heap or stack (no VMA): anonymous, no file */
+			cur = stop;   /* a hole: sys_madvise says so at the end */
+			continue;
+		}
 		if (!f) return -EOPNOTSUPP;
 		vfs_inode_t *in = f->inode;
 		long r = in->fops && in->fops->punch_hole ? in->fops->punch_hole(in, off, stop - cur) : -EOPNOTSUPP;
@@ -1496,6 +1502,8 @@ static int madv_sealed_discard(vm_space_t *vs, uint64_t lo, uint64_t hi, int adv
 	return refuse;
 }
 
+static long madvise_mapped(process_t *p, uint64_t addr, size_t len, int advice);
+
 static long sys_madvise(uint64_t addr, size_t len, int advice)
 {
 	process_t *p = task_current();
@@ -1513,11 +1521,18 @@ static long sys_madvise(uint64_t addr, size_t len, int advice)
 	}
 	uint64_t end = addr + ((len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1));
 	if (end == addr) return 0;
-	/* a hole in the range is ENOMEM (Linux's madvise_walk_vmas) */
-	if (!range_mapped(p->vm, addr, end)) return -ENOMEM;
+	/* what is mapped in the range is judged and advised; a hole in it makes the
+	 * answer ENOMEM only then (Linux's madvise_walk_vmas) */
+	int hole = !range_mapped(p->vm, addr, end);
 	if (madv_sealed_discard(p->vm, addr, end, advice)) return -EPERM;
-	long chk = madv_vma_check(p, addr, end, advice);
-	if (chk) return chk;
+	long r = madv_vma_check(p, addr, end, advice);
+	if (!r) r = madvise_mapped(p, addr, len, advice);
+	return !r && hole ? -ENOMEM : r;
+}
+
+static long madvise_mapped(process_t *p, uint64_t addr, size_t len, int advice)
+{
+	uint64_t end = addr + ((len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1));
 	switch (advice) {
 	case MADV_HUGEPAGE: {
 		uint64_t start = (addr + HUGE_PAGE_SIZE - 1) & HUGE_PAGE_MASK;
@@ -1542,8 +1557,6 @@ static long sys_madvise(uint64_t addr, size_t len, int advice)
 	case MADV_WIPEONFORK:
 	case MADV_KEEPONFORK: {
 		int wipe = advice == MADV_WIPEONFORK || advice == MADV_KEEPONFORK;
-		long r = madv_fork_check(p, addr, len, advice == MADV_WIPEONFORK);
-		if (r) return r;
 		uint64_t span = (len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
 		mm_set_vflag(p, addr, span, wipe ? VMA_WIPEONFORK : VMA_DONTFORK,
 		             advice == MADV_DONTFORK || advice == MADV_WIPEONFORK);
@@ -1676,22 +1689,6 @@ static void mm_set_vflag(process_t *p, uint64_t addr, size_t len, uint32_t flag,
 static void mm_set_locked(process_t *p, uint64_t addr, size_t len, int on)
 {
 	mm_set_vflag(p, addr, len, VMA_LOCKED, on);
-}
-
-/* MADV_WIPEONFORK takes private anonymous memory only (Linux: EINVAL else),
- * and like the other range advice a range with a hole in it is ENOMEM. */
-static long madv_fork_check(process_t *p, uint64_t addr, size_t len, int wipe)
-{
-	uint64_t end = addr + ((len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1));
-	if (!range_mapped(p->vm, addr, end)) return -ENOMEM;
-	if (!wipe) return 0;
-	long r = 0;
-	uint64_t cf = spin_lock_irq(&p->vm->fault_lock);
-	for (vma_t *v = p->vm->vmas; v; v = v->next)
-		if (v->vaddr < end && v->vaddr + v->size > addr && (!(v->flags & VMA_ANON) || (v->flags & VMA_SHARED)))
-			r = -EINVAL;
-	spin_unlock_irq(&p->vm->fault_lock, cf);
-	return r;
 }
 
 /* Linux do_mlock: the range must be mapped, and the space's locked bytes after

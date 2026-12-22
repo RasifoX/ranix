@@ -1293,7 +1293,7 @@ static int syscall_time_net(long n, const long *a, long *ret)
 	case SYS_ARCH_SENDMSG:     *ret = sys_sendmsg((int)a[0], (const void*)a[1], (int)a[2]); break;
 	case SYS_ARCH_RECVMSG:     *ret = sys_recvmsg((int)a[0], (void*)a[1], (int)a[2]); break;
 	case SYS_ARCH_SENDMMSG:    *ret = sys_sendmmsg((int)a[0], (void*)a[1], (uint32_t)a[2], (int)a[3]); break;
-	case SYS_ARCH_RECVMMSG:    *ret = sys_recvmmsg((int)a[0], (void*)a[1], (uint32_t)a[2], (int)a[3]); break;
+	case SYS_ARCH_RECVMMSG:    *ret = sys_recvmmsg((int)a[0], (void*)a[1], (uint32_t)a[2], (int)a[3], (linux_timespec_t*)a[4]); break;
 	case SYS_ARCH_GETSOCKNAME: *ret = sys_getsockname((int)a[0], (void*)a[1], (uint32_t*)a[2]); break;
 	case SYS_ARCH_GETPEERNAME: *ret = sys_getpeername((int)a[0], (void*)a[1], (uint32_t*)a[2]); break;
 	case SYS_ARCH_SETSOCKOPT: {   /* the ABI's SOL_SOCKET/SO_ numbers to the generic ones */

@@ -11,6 +11,8 @@
 #include <kernel/user_namespace.h>
 #include <kernel/vfs.h>
 #include <kernel/errno.h>
+#include <kernel/sync.h>
+#include <kernel/mm/heap.h>
 
 /* the capabilities that follow the fsuid (Linux CAP_FS_MASK) */
 #define CAP_FS_SET ((1ULL << CAP_CHOWN) | (1ULL << CAP_DAC_OVERRIDE) | \
@@ -52,13 +54,53 @@ void fs_cred_access(struct process *p, fs_cred_t *c)
 	c->caps = t->uid == 0 ? t->cap_permitted : 0;
 }
 
+static group_list_t *groups_list(gid_t *gid)
+{
+	return gid ? (group_list_t *)((char *)gid - __builtin_offsetof(group_list_t, gid)) : NULL;
+}
+
+void groups_put(group_list_t *l)
+{
+	if (l && atomic_sub_fetch32(&l->refs, 1) == 0) kfree(l);
+}
+
+/* sched_lock keeps the list from being replaced and freed between the look and
+ * the hold: setgroups changes only its caller's, and /proc reads any task's */
+group_list_t *groups_get(process_t *p)
+{
+	uint64_t f = spin_lock_irq(&sched_lock);
+	group_list_t *l = groups_list(p->groups);
+	if (l) atomic_fetch_add32(&l->refs, 1);
+	spin_unlock_irq(&sched_lock, f);
+	return l;
+}
+
+void groups_set(process_t *p, group_list_t *l)
+{
+	uint64_t f = spin_lock_irq(&sched_lock);
+	group_list_t *old = groups_list(p->groups);
+	p->groups  = l ? l->gid : NULL;
+	p->ngroups = l ? l->n : 0;
+	spin_unlock_irq(&sched_lock, f);
+	groups_put(old);
+}
+
+int groups_has(const process_t *p, gid_t g)
+{
+	int lo = 0, hi = p->ngroups;
+	while (lo < hi) {
+		int mid = lo + (hi - lo) / 2;
+		if (p->groups[mid] == g) return 1;
+		if (p->groups[mid] < g) lo = mid + 1;
+		else hi = mid;
+	}
+	return 0;
+}
+
 int fs_in_group(const fs_cred_t *c, gid_t g)
 {
 	const process_t *t = (const process_t *)c->task;
-	if (c->gid == g) return 1;
-	for (int i = 0; t && i < t->ngroups; i++)
-		if (t->groups[i] == g) return 1;
-	return 0;
+	return c->gid == g || (t && groups_has(t, g));
 }
 
 int fs_capable(const fs_cred_t *c, uid_t iuid, gid_t igid, int cap)

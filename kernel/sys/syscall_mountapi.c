@@ -88,7 +88,7 @@ static ssize_t fsctx_read(vfs_file_t *f, void *buf, size_t len)
 	return -ENODATA;
 }
 
-static vfs_fops_t fsctx_fops = { .close = fsctx_close, .read = fsctx_read, .anon_name = "[fscontext]" };
+static vfs_fops_t fsctx_fops = { .no_poll = 1, .close = fsctx_close, .read = fsctx_read, .anon_name = "[fscontext]" };
 
 static int fsctx_fd(fs_ctx_t *c, int cloexec)
 {

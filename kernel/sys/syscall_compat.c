@@ -46,15 +46,23 @@ static long sys_pwritev(int fd, const iovec_t *iov, int cnt, off_t pos) { return
 /* RWF_NOWAIT on a read, as Linux's IOCB_NOWAIT: of want bytes at pos, how many
  * the file has in memory already (its pages cached, holes too), up to the first
  * page that would need the disk; past the end counts as there (the read stops
- * there by itself). A file with no page_cached fop is all in memory (tmpfs,
- * ramfs) or not a disk's (a pipe, a socket): no limit. LTP preadv203: a
- * cache-cold read must come back short or EAGAIN, not wait. */
+ * there by itself). A pipe or a socket: no limit. LTP preadv203: a cache-cold
+ * read must come back short or EAGAIN, not wait. */
 static vfs_file_t *fd_file(int fd);
 static vfs_file_t *fd_file_get(int fd);
 
+/* A regular file whose filesystem cannot say what is in memory (vfat, tmpfs
+ * with its swap, /proc) does not take RWF_NOWAIT: EOPNOTSUPP, as Linux's files
+ * without FMODE_NOWAIT, and the caller hands the read to a thread that may
+ * wait. Taken as "all there", it waited for the disk. */
+static int nowait_unknown(const vfs_file_t *f)
+{
+	return S_ISREG(f->inode->mode) && !(f->inode->fops && f->inode->fops->page_cached);
+}
+
 static size_t nowait_span(vfs_file_t *f, off_t pos, size_t want)
 {
-	if (!S_ISREG(f->inode->mode) || !f->inode->fops || !f->inode->fops->page_cached || pos < 0)
+	if (!S_ISREG(f->inode->mode) || pos < 0)
 		return want;
 	uint64_t at = (uint64_t)pos, end = want > ~0ULL - at ? ~0ULL : at + want;
 	while (at < end) {
@@ -84,6 +92,7 @@ static long sys_preadv2(int fd, const iovec_t *iov, int cnt, off_t pos, int flag
 	if (bad) return bad;
 	vfs_file_t *f = fd_file_get(fd);   /* held: the reads below copy to user memory */
 	if (!f) return -EBADF;
+	if (nowait_unknown(f)) { fput(f); return -EOPNOTSUPP; }
 	off_t at = pos == -1 ? f->pos : pos;
 	size_t want = iov_bytes(iov, cnt);
 	size_t span = want ? nowait_span(f, at, want) : 0;
@@ -101,6 +110,13 @@ static long sys_preadv2(int fd, const iovec_t *iov, int cnt, off_t pos, int flag
 static long sys_pwritev2(int fd, const iovec_t *iov, int cnt, off_t pos, int flags)
 {
 	if (flags & ~RWF_KNOWN) return -EOPNOTSUPP;
+	if (flags & RWF_NOWAIT) {
+		vfs_file_t *f = fd_file_get(fd);
+		if (!f) return -EBADF;
+		int no = nowait_unknown(f);
+		fput(f);
+		if (no) return -EOPNOTSUPP;
+	}
 	return pos == -1 ? sys_writev(fd, iov, cnt) : iov_at(fd, iov, cnt, pos, 1);
 }
 

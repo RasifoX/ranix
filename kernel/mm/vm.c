@@ -891,6 +891,18 @@ int vm_fork_policy(vm_space_t *vs, uint64_t va, fork_cache_t *c)
 	return FORK_SHARE;
 }
 
+/* Only a task's own page can part from its device by a write after the fork; a
+ * file's or a shared one stays the page both have (Linux copy_present_pte asks
+ * PageAnon first). It matters because the pin is read from the reference count:
+ * past 1023 processes a library's page looked pinned, and every further child
+ * got copies of all its file pages, 370 KB each for a static program, and of
+ * shared file mappings too, which then were not shared (LTP msgstress01). */
+int vm_fork_must_copy(uint64_t pa)
+{
+	page_t *pg = paddr_to_page(pa);
+	return pg && (pg->flags & PG_ANON) && pmm_maybe_pinned(pa);
+}
+
 uint64_t vm_fork_copy_page(uint64_t pa)
 {
 	void *n = pmm_alloc_colour(pa >> PAGE_SHIFT);   /* the child maps it where the parent has it */

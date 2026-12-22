@@ -496,10 +496,12 @@ static int fill_proc_status(char *buf, size_t sz, int pid)
 	/* each group followed by a space, as Linux prints it (crashpad's parser
 	 * insists: "format error: unrecognized Groups format") */
 	pb_str(&b, "Groups:\t");
-	for (int _i = 0; _i < p->ngroups; _i++) {
-		pb_u64(&b, p->groups[_i]);
+	group_list_t *gl = groups_get(p);
+	for (int i = 0; gl && i < gl->n; i++) {
+		pb_u64(&b, gl->gid[i]);
 		pb_char(&b, ' ');
 	}
+	groups_put(gl);
 	pb_char(&b, '\n');
 	proc_vmst_t vst;
 	proc_vm_stats(p, &vst, 1);
@@ -2193,6 +2195,16 @@ static vfs_fops_t procfs_fops = {
 	.poll  = procfs_sysctl_poll,
 };
 
+/* A task's own files (/proc/<pid>/maps, status, ...) have no poll method on
+ * Linux, mounts and mountinfo aside: epoll refuses them, poll finds them ready. */
+static vfs_fops_t procfs_pid_fops = {
+	.no_poll = 1,
+	.open  = procfs_file_open,
+	.read  = procfs_file_read,
+	.write = procfs_sysctl_write,
+	.close = procfs_file_close,
+};
+
 static int procfs_sys_is_uts(vfs_file_t *f)
 {
 	procfs_inode_priv_t *pr = f->inode ? f->inode->priv : NULL;
@@ -2527,7 +2539,8 @@ static vfs_inode_t *procfs_inode_file(int pid, int type)
 	                         type == PROC_F_SYSRQ ? 0200 : type == PROC_F_KMSITES ? 0400 : 0444);
 	in->nlink   = 1;
 	in->refcount= 1;
-	in->fops    = (type == PROC_F_MOUNTS || type == PROC_F_P_MOUNTINFO) ? &procfs_mounts_fops : &procfs_fops;
+	in->fops    = (type == PROC_F_MOUNTS || type == PROC_F_P_MOUNTINFO) ? &procfs_mounts_fops :
+	              pid >= 0 ? &procfs_pid_fops : &procfs_fops;
 	if (type == PROC_F_CONFIGGZ) in->size = (uint64_t)(ikconfig_gz_end - ikconfig_gz);   /* as Linux */
 
 	procfs_inode_priv_t *pr = kmalloc(sizeof(*pr));

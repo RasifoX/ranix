@@ -133,7 +133,8 @@ enum { FORK_SHARE = 0, FORK_SKIP = 1, FORK_WIPE = 2 };
 typedef struct { uint64_t start, end; int pol; } fork_cache_t;
 int         vm_fork_any(vm_space_t *vs);
 int         vm_fork_policy(vm_space_t *vs, uint64_t va, fork_cache_t *c);
-/* A pinned page (pmm_maybe_pinned) the child must not share: its own copy, or 0
+int         vm_fork_must_copy(uint64_t pa);
+/* A pinned page (vm_fork_must_copy) the child must not share: its own copy, or 0
  * when there is no memory. */
 uint64_t    vm_fork_copy_page(uint64_t pa);
 void        vm_unpin_user_page(vm_space_t *vs, uint64_t pa);

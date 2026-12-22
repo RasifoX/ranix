@@ -91,14 +91,13 @@ typedef struct { void *base; size_t len; } k_iovec;   /* the user's struct iovec
 /* A process's credentials as an AF_UNIX peer sees them (Linux's peer_cred):
  * global tgid, effective ids and supplementary groups (kernel ids), and the
  * tick they were taken at, so a later process that reuses the pid is not taken
- * for the peer. SOCK_CRED_NGROUPS is process_t's groups[] size. */
-#define SOCK_CRED_NGROUPS 32
+ * for the peer. */
+struct group_list;
 typedef struct sock_cred {
     int32_t   pid;
     uint32_t  uid, gid;
     uint64_t  tick;
-    uint8_t   ngroups;
-    uint32_t  groups[SOCK_CRED_NGROUPS];
+    struct group_list *groups;   /* held; NULL: none */
 } sock_cred_t;
 
 typedef struct socket {

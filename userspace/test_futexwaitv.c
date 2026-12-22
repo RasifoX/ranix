@@ -58,6 +58,8 @@ int main(void)
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	ts.tv_nsec += 50000000; if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
 	if (waitv(w, 2, 0, &ts, CLOCK_MONOTONIC) != -1 || errno != ETIMEDOUT) FAIL("timeout: errno %d", errno);
+	struct fw nul[2] = { { 0, (uintptr_t)&a, U32 | PRIV, 0 }, { 0, 0, U32 | PRIV, 0 } };   /* LTP futex_waitv01: it waited out the timeout */
+	if (waitv(nul, 2, 0, &ts, CLOCK_MONOTONIC) != -1 || errno != EFAULT) FAIL("a NULL word: errno %d, want EFAULT", errno);
 	if (waitv(w, 2, 1, NULL, 0) != -1 || errno != EINVAL) FAIL("flags 1: errno %d", errno);
 	if (waitv(w, 2, 0, &ts, CLOCK_BOOTTIME) != -1 || errno != EINVAL) FAIL("CLOCK_BOOTTIME: errno %d", errno);
 	w[0].flags = 0x03;   /* 64-bit size */

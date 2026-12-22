@@ -23,6 +23,14 @@ static void proc_cmdline_free(process_t *p)
 	if (p->cmdline) { kfree(p->cmdline); p->cmdline = NULL; p->cmdline_len = 0; }
 }
 
+/* what a PCB still owns when it is freed, with no /proc reader left on it */
+static void proc_free_parts(process_t *p)
+{
+	proc_cmdline_free(p);
+	groups_set(p, NULL);
+	arch_task_release(p);
+}
+
 #define PROC_CMDLINE_MAX 4096   /* Linux caps /proc/<pid>/cmdline at the arg page */
 
 void proc_set_cmdline(process_t *p, const char *block, uint32_t len)
@@ -638,8 +646,7 @@ static void fork_undo(process_t *child)
 	child->landlock = NULL;
 	keys_release(child);
 	fs_put(child->fs);
-	proc_cmdline_free(child);
-	arch_task_release(child);
+	proc_free_parts(child);
 	if (child->vm)     vm_destroy(child->vm);
 	if (child->fds)    fd_table_destroy(child->fds);
 	sighand_put(child->sighand);
@@ -947,8 +954,7 @@ void copy_creds(process_t *child, const process_t *parent)
 	 * setfsuid() caller opened files as its euid (LTP setfsuid04) */
 	child->fsuid = parent->fsuid; child->fs_uid_set = parent->fs_uid_set;
 	child->fsgid = parent->fsgid; child->fs_gid_set = parent->fs_gid_set;
-	child->ngroups = parent->ngroups;
-	memcpy(child->groups, parent->groups, sizeof child->groups);
+	groups_set(child, groups_get((process_t *)parent));
 	child->cap_permitted   = parent->cap_permitted;
 	child->cap_effective   = parent->cap_effective;
 	child->cap_inheritable = parent->cap_inheritable;
@@ -1051,8 +1057,7 @@ static void thread_undo(process_t *child)
 	child->landlock = NULL;
 	keys_release(child);
 	fs_put(child->fs);
-	proc_cmdline_free(child);
-	arch_task_release(child);
+	proc_free_parts(child);
 	if (child->vm) vm_destroy(child->vm);
 	if (child->fds) fd_table_put(child->fds);
 	sighand_put(child->sighand);
@@ -1248,8 +1253,7 @@ void proc_put(process_t *p)
 	int free_now = (--p->refcount == 0 && p->pcb_dead);
 	spin_unlock_irq(&sched_lock, f);
 	if (free_now) {
-		proc_cmdline_free(p);
-		arch_task_release(p);
+		proc_free_parts(p);
 		p->magic = 0;
 		buddy_free(VIRT_TO_PHYS(p), PCB_ORDER);
 	}
@@ -2208,8 +2212,7 @@ void proc_reap(process_t *child)
 	if (child->kstack)
 		kstack_free(child->kstack);
 	if (free_now) {
-		proc_cmdline_free(child);
-		arch_task_release(child);
+		proc_free_parts(child);
 		child->magic = 0;   /* poison before free: trips a later use-after-free */
 		buddy_free(VIRT_TO_PHYS(child), PCB_ORDER);
 	}

@@ -549,7 +549,7 @@ static int copy_leaf_table(vm_space_t *vs, vm_space_t *nvs, uint64_t *l1_old, ui
 		}
 		if ((entry & PTE_U) && !(entry & PTE_NOFREE)) {
 			uint64_t pa = entry & PA_MASK;
-			if (pmm_maybe_pinned(pa)) {
+			if (vm_fork_must_copy(pa)) {
 				uint64_t n = vm_fork_copy_page(pa);
 				if (!n) return -1;
 				l1_new[l] = (entry & ~PA_MASK) | n;
