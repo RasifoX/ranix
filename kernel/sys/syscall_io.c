@@ -267,8 +267,10 @@ static long sys_poll(linux_pollfd_t *fds, uint64_t nfds, int timeout_ms)
 static long do_poll(linux_pollfd_t *fds, uint64_t nfds, uint64_t end)
 {
 	end = wait_end_resume(end);
-	/* nfds is unbounded user input: bound it before the size multiplication */
-	if (nfds > FD_MAX) return -EINVAL;
+	/* nfds is unbounded user input: bound it before the size multiplication, by
+	 * what the task may have open, as Linux */
+	fd_table_t *ft = task_current()->fds;
+	if (nfds > (ft ? (uint64_t)ft->rlim_nofile : FD_MAX)) return -EINVAL;
 	if (nfds && !access_ok(fds, nfds * sizeof(linux_pollfd_t))) return -EFAULT;
 
 	linux_pollfd_t *kfds = NULL;
