@@ -139,6 +139,7 @@ void setup_physical_memory(uint64_t fb_phys, uint64_t fb_size, board_config_t *c
 	for (int i = 0; i < free_ram.n; i++) pmm_free_region(free_ram.r[i].lo, free_ram.r[i].hi - free_ram.r[i].lo);
 	free_ram.n = 0;
 
+	klog_grow();
 	if (lost) kprintf(KERN_WARN "mm: RAM in more than %d pieces, %llu KB not used\n", MEMRANGES, (unsigned long long)(lost >> 10));
 	kprintf(KERN_INFO "mm: %d MB in %d regions, %llu KB free, page array %llu KB\n", (int)(ram >> 20), regions,
 	        (unsigned long long)(left >> 10), (unsigned long long)(meta >> 10));

@@ -19,6 +19,7 @@
 #include <kernel/tty/tty_core.h>
 #include <kernel/tty/keyboard.h>
 #include <kernel/fs/devfs.h>
+#include <kernel/mm/pages.h>
 #include <kernel/sync.h>
 #include <kernel/proc.h>
 #include <kernel/hal.h>
@@ -356,10 +357,10 @@ static void syn_evdev(const uint8_t *p)
 }
 
 /* The last raw packets, 8 bytes each: milliseconds, then the six as received.
- * /dev/input/rawpad gives them to whoever tunes the pointer against a real finger. */
-#define RAW_N 8192
-static uint8_t rawlog[RAW_N * 8];
-static uint32_t rawlog_n;
+ * /dev/input/rawpad gives them to whoever tunes the pointer against a real finger.
+ * Up to 8192 of them, fewer on a machine with less than 128 MB. */
+static uint8_t *rawlog;
+static uint32_t raw_max, rawlog_n;
 
 static void aux_put(uint8_t a, uint8_t b, uint8_t c)    /* aux_lock held */
 {
@@ -424,8 +425,8 @@ static void syn_byte(uint8_t b)
     if (whole) {
         syn_n = 0;
         memcpy(pk, syn_pkt, 6);
-        {
-            uint8_t *r = rawlog + (rawlog_n++ % RAW_N) * 8;
+        if (rawlog) {
+            uint8_t *r = rawlog + (rawlog_n++ % raw_max) * 8;
             uint32_t now = (uint32_t)(kernel_ticks * (1000 / TIMER_HZ));
             r[0] = (uint8_t)now; r[1] = (uint8_t)(now >> 8);
             memcpy(r + 2, syn_pkt, 6);
@@ -775,6 +776,9 @@ void ps2_kbd_init(void)
     /* every mouse's packets, PS/2 and USB alike: there even with no PS/2 mouse */
     devfs_register_device_gid("input/mice", S_IFCHR | 0660, DEVFS_GID_INPUT, 0x0D3F, &mice_fops);
     if (aux_present) {
+        size_t raw = (size_t)ram_share(2048, 4096, 65536);
+        raw_max = (uint32_t)(raw / 8);
+        rawlog = pages_zalloc(raw);
         irq_register(0x2C, aux_irq_handler, "i8042");
         irqchip_enable_irq(0x2C);
         aux_ready = 1;
@@ -887,7 +891,7 @@ static vfs_fops_t rawkbd_fops = { .write = rawkbd_write };
 
 static ssize_t rawpad_read(vfs_file_t *file, void *buf, size_t len)
 {
-    size_t have = (rawlog_n > RAW_N ? RAW_N : rawlog_n) * 8;
+    size_t have = (rawlog_n > raw_max ? raw_max : rawlog_n) * 8;
     if ((size_t)file->pos >= have) return 0;
     if (len > have - (size_t)file->pos) len = have - (size_t)file->pos;
     if (fop_copy_to(buf, rawlog + file->pos, len)) return -14;

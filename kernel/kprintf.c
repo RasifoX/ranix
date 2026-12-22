@@ -18,6 +18,7 @@
 #include <kernel/watchdog.h>
 #include <kernel/lib/string.h>
 #include <kernel/sync.h>
+#include <kernel/mm/pages.h>
 #include <asm/context.h>
 #include <kernel/time.h>
 #include <kernel/errno.h>
@@ -57,26 +58,51 @@ void kprintf_set_fb(void)
 
 /* ── kernel log ring buffer ───────────────────────────────── */
 
-#define LOG_BUF_SIZE (1 << 18)  /* 256 KB */
+/* The first lines, before there is memory, go to a small ring in the image;
+ * klog_grow moves them to one sized by the RAM. Sizes are powers of two, and a
+ * byte's place is its position (log_total) modulo the size. */
+#define LOG_EARLY (1 << 14)
+#define LOG_LINE  16            /* one line number kept for this many bytes of log */
 
-static char   log_buf[LOG_BUF_SIZE];
+static char   log_early[LOG_EARLY];
+static char  *log_buf  = log_early;
+static size_t log_size = LOG_EARLY;
 static size_t log_head = 0;
 static size_t log_len  = 0;
 static uint64_t log_total = 0;   /* bytes ever logged: /dev/kmsg positions count these */
 /* The record number /dev/kmsg gives a line is its count since boot, as Linux's
  * sequence number: journald reads a jump as lost records. Lines are found by
- * the byte position of their '\n' in a ring of the newest LINE_RING of them. */
-#define LINE_RING 16384
-static uint64_t line_end_pos[LINE_RING];
-static uint64_t log_lines = 0;   /* '\n's ever logged */
+ * the byte position of their '\n' in a ring of the newest line_ring of them. */
+static uint64_t  line_early[LOG_EARLY / LOG_LINE];
+static uint64_t *line_end_pos = line_early;
+static size_t    line_ring = LOG_EARLY / LOG_LINE;
+static uint64_t  log_lines = 0;   /* '\n's ever logged */
+
+/* The page allocator runs: a ring for this machine, 1/1024 of its RAM, 16 KB to
+ * 256 KB (all of it from 256 MB on), with what was logged so far. */
+void klog_grow(void)
+{
+    size_t size = (size_t)ram_share(1024, LOG_EARLY, 1 << 18), lines = size / LOG_LINE;
+    if (size <= log_size) return;
+    char *b = pages_zalloc(size);
+    uint64_t *l = pages_zalloc(lines * sizeof(*l));
+    if (!b || !l) { pages_free(b, size); pages_free(l, lines * sizeof(*l)); return; }
+    uint64_t f = spin_lock_irq(&kprintf_lock);
+    for (uint64_t p = log_total - log_len; p < log_total; p++) b[p % size] = log_buf[p % log_size];
+    for (uint64_t n = log_lines > line_ring ? log_lines - line_ring : 0; n < log_lines; n++)
+        l[n % lines] = line_end_pos[n % line_ring];
+    log_buf = b; log_size = size; log_head = (size_t)(log_total % size);
+    line_end_pos = l; line_ring = lines;
+    spin_unlock_irq(&kprintf_lock, f);
+}
 
 /* the record number of the line whose '\n' is at end (kprintf_lock held) */
 static uint64_t line_seq(uint64_t end)
 {
-    uint64_t lo = log_lines > LINE_RING ? log_lines - LINE_RING : 0, hi = log_lines;
+    uint64_t lo = log_lines > line_ring ? log_lines - line_ring : 0, hi = log_lines;
     while (lo < hi) {
         uint64_t mid = lo + (hi - lo) / 2;
-        uint64_t v = line_end_pos[mid % LINE_RING];
+        uint64_t v = line_end_pos[mid % line_ring];
         if (v == end) return mid;
         if (v < end) lo = mid + 1; else hi = mid;
     }
@@ -90,11 +116,11 @@ static size_t read_log_from(char *dst, size_t max, uint64_t from)
 {
     uint64_t have = log_total - from < log_len ? log_total - from : log_len;
     size_t n = have < max ? (size_t)have : max;
-    size_t start = (log_head + LOG_BUF_SIZE - n) % LOG_BUF_SIZE;
-    if (start + n <= LOG_BUF_SIZE) {
+    size_t start = (log_head + log_size - n) % log_size;
+    if (start + n <= log_size) {
         memcpy(dst, log_buf + start, n);
     } else {
-        size_t first = LOG_BUF_SIZE - start;
+        size_t first = log_size - start;
         memcpy(dst, log_buf + start, first);
         memcpy(dst + first, log_buf, n - first);
     }
@@ -140,18 +166,18 @@ long kprintf_read_line(uint64_t *pos, char *dst, size_t max, uint64_t *seq)
     if (*pos < oldest) {
         /* past a wrap the oldest byte may sit inside a line: skip to the next */
         uint64_t p = oldest;
-        while (p < log_total && log_buf[p % LOG_BUF_SIZE] != '\n') p++;
+        while (p < log_total && log_buf[p % log_size] != '\n') p++;
         int fresh = (*pos == 0);
         *pos = p < log_total ? p + 1 : p;
         if (!fresh) { spin_unlock_irq(&kprintf_lock, flags); return -EPIPE; }
     }
     long rc = -EAGAIN;
     uint64_t end = *pos;
-    while (end < log_total && log_buf[end % LOG_BUF_SIZE] != '\n') end++;
+    while (end < log_total && log_buf[end % log_size] != '\n') end++;
     if (end < log_total) {                       /* a whole line */
         size_t n = 0;
         for (uint64_t p = *pos; p < end && n < max; p++)
-            dst[n++] = log_buf[p % LOG_BUF_SIZE];
+            dst[n++] = log_buf[p % log_size];
         *pos = end + 1;
         if (seq) *seq = line_seq(end);
         rc = (long)n;
@@ -172,7 +198,7 @@ int kprintf_line_ready(uint64_t pos)
     } else {
         if (pos < log_total - log_len) pos = log_total - log_len;
         for (uint64_t p = pos; p < log_total; p++)
-            if (log_buf[p % LOG_BUF_SIZE] == '\n') { r = 1; break; }
+            if (log_buf[p % log_size] == '\n') { r = 1; break; }
     }
     spin_unlock_irq(&kprintf_lock, flags);
     return r;
@@ -245,10 +271,10 @@ static void _emit(char c)
         else
             early_con_lost++;
     }
-    if (c == '\n') line_end_pos[log_lines++ % LINE_RING] = log_total;
+    if (c == '\n') line_end_pos[log_lines++ % line_ring] = log_total;
     log_buf[log_head] = c;
-    log_head = (log_head + 1) % LOG_BUF_SIZE;
-    if (log_len < LOG_BUF_SIZE) log_len++;
+    log_head = (log_head + 1) % log_size;
+    if (log_len < log_size) log_len++;
     log_total++;
     pstore_putc(c);
     netconsole_putc(c, kprintf_unlocked);

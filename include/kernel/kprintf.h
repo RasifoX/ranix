@@ -25,6 +25,7 @@
 
 void   kprintf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void   klog_setup(void);           /* once the command line is known */
+void   klog_grow(void);            /* once the page allocator runs: a ring sized by the RAM */
 void   klog_set_console_level(int level);
 int    klog_get_console_level(void);
 int    klog_level_from_linux(int n);     /* Linux console_loglevel (1-8) to a KLOG_ level */

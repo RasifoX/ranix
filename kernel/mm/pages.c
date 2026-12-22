@@ -18,6 +18,13 @@ static void run_free(uint64_t first, uint64_t end)
 	}
 }
 
+uint64_t ram_share(uint32_t part, uint64_t min, uint64_t max)
+{
+	uint64_t want = buddy_total_pages() * PAGE_SIZE / part, n = min;
+	while (n < max && n * 2 <= want) n *= 2;
+	return n;
+}
+
 void *pages_zalloc(size_t bytes)
 {
 	uint64_t n = ((uint64_t)bytes + PAGE_SIZE - 1) >> PAGE_SHIFT;
