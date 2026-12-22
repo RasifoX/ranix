@@ -37,7 +37,7 @@ int main(int argc, char **argv)
 {
 	struct statfs sf;
 	const char *top = argc > 1 ? argv[1] : "/tmp";
-	if (statfs(top, &sf) || (sf.f_type != 0x01021994 && sf.f_type != 0xEF53)) { puts("OK"); return 0; }
+	if (statfs(top, &sf) || (sf.f_type != 0x01021994 && sf.f_type != 0x858458f6 && sf.f_type != 0xEF53)) { puts("OK"); return 0; }
 	char dir[64], p[96], q[96];
 	snprintf(dir, sizeof dir, "%s/tmpf.XXXXXX", top);
 	if (!mkdtemp(dir)) FAIL("mkdtemp");

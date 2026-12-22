@@ -129,6 +129,7 @@ static vfs_inode_t *ramfs_inode_alloc(vfs_inode_t *dir, mode_t mode)
 	in->atime = in->mtime = in->ctime = s;
 	in->atime_nsec = in->mtime_nsec = in->ctime_nsec = (uint32_t)ns;
 	in->posixacl = 1;
+	in->i_sb = dir ? dir->i_sb : in;   /* one tree, one mark: its root */
 	if (dir && vfs_acl_init(dir, in) != 0) {   /* a default ACL's share, or the umask */
 		ramfs_inode_drop(in);
 		return NULL;
@@ -168,6 +169,18 @@ static vfs_inode_t *ramfs_lookup(vfs_inode_t *dir, const char *name)
 	return in;
 }
 
+static vfs_inode_t *ramfs_file_new(vfs_inode_t *dir, mode_t mode)
+{
+	vfs_inode_t *in = ramfs_inode_alloc(dir, mode | S_IFREG);
+	if (!in) return NULL;
+	pagefile_t *pf = pagefile_new(&ramfs_limit, NULL);
+	if (!pf) { ramfs_inode_drop(in); return NULL; }
+	in->priv = pf;
+	in->fops = &ramfs_fops;
+	in->iops = &ramfs_iops;
+	return in;
+}
+
 static int ramfs_create_locked(vfs_inode_t *dir, const char *name, mode_t mode)
 {
 	ramfs_dir_t *rd = dir->priv;
@@ -175,16 +188,19 @@ static int ramfs_create_locked(vfs_inode_t *dir, const char *name, mode_t mode)
 
 	if (rd_find(rd, name)) return -EEXIST;
 
-	vfs_inode_t *in = ramfs_inode_alloc(dir, mode | S_IFREG);
+	vfs_inode_t *in = ramfs_file_new(dir, mode);
 	if (!in) return -1;
+	if (!rd_add(rd, name, in)) { pagefile_evict(in->priv); ramfs_inode_drop(in); return -1; }
+	return 0;
+}
 
-	pagefile_t *pf = pagefile_new(&ramfs_limit, NULL);
-	if (!pf) { ramfs_inode_drop(in); return -1; }
-	in->priv = pf;
-	in->fops = &ramfs_fops;
-	in->iops = &ramfs_iops;
-
-	if (!rd_add(rd, name, in)) { pagefile_evict(pf); ramfs_inode_drop(in); return -1; }
+/* O_TMPFILE, as tmpfs has it: in no directory until linkat names it */
+static int ramfs_tmpfile_locked(vfs_inode_t *dir, mode_t mode, vfs_inode_t **out)
+{
+	vfs_inode_t *in = ramfs_file_new(dir, mode);
+	if (!in) return -ENOMEM;
+	in->nlink = 0;
+	*out = in;
 	return 0;
 }
 
@@ -398,11 +414,13 @@ static int ramfs_symlink_locked(vfs_inode_t *dir, const char *name, const char *
 static int ramfs_link_locked(vfs_inode_t *dir, const char *name, vfs_inode_t *target)
 {
 	if (S_ISDIR(target->mode)) return -EISDIR;
-	if (!target->nlink || target->deferred_unlink) return -ENOENT;   /* no name left to add to */
+	/* no name left to add to, unless it is an O_TMPFILE file made to be named */
+	if ((!target->nlink || target->deferred_unlink) && !target->linkable) return -ENOENT;
 	ramfs_dir_t *rd = dir->priv;
 	if (!rd) return -1;
 	if (rd_find(rd, name)) return -EEXIST;
 	if (!rd_add(rd, name, target)) return -ENOMEM;
+	if (target->linkable && !target->nlink) vfs_inode_unorphan(target);   /* named now: it stays */
 	target->nlink++;
 	return 0;
 }
@@ -424,6 +442,7 @@ static int name params \
 }
 
 DIR_LOCKED(ramfs_create, (vfs_inode_t *d, const char *n, mode_t m), (d, n, m))
+DIR_LOCKED(ramfs_tmpfile, (vfs_inode_t *d, mode_t m, vfs_inode_t **o), (d, m, o))
 DIR_LOCKED(ramfs_mknod, (vfs_inode_t *d, const char *n, mode_t m, dev_t v), (d, n, m, v))
 DIR_LOCKED(ramfs_mkdir, (vfs_inode_t *d, const char *n, mode_t m), (d, n, m))
 DIR_LOCKED(ramfs_unlink, (vfs_inode_t *d, const char *n), (d, n))
@@ -463,6 +482,7 @@ DIR_LOCKED(ramfs_link, (vfs_inode_t *d, const char *n, vfs_inode_t *t), (d, n, t
 static vfs_iops_t ramfs_iops = {
 	.lookup   = ramfs_lookup,
 	.create   = ramfs_create,
+	.tmpfile  = ramfs_tmpfile,
 	.mkdir    = ramfs_mkdir,
 	.mknod    = ramfs_mknod,
 	.unlink   = ramfs_unlink,

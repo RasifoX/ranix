@@ -666,6 +666,11 @@ static int devfs_stat(vfs_inode_t *in, vfs_stat_t *out); /* forward */
 static vfs_fops_t devfs_dir_fops;                        /* forward */
 static vfs_iops_t devfs_subdir_iops;                     /* forward */
 
+/* i_sb of all there is in /dev, whichever mount shows it: these directories and the
+ * ramfs ones with what was made in them are one filesystem (linkat of an O_TMPFILE
+ * file asks) */
+static char devfs_sb;
+
 static vfs_inode_t *devfs_subdir_make(const char *subdir_name)
 {
 	vfs_inode_t *in = kmalloc(sizeof(*in));
@@ -677,6 +682,7 @@ static vfs_inode_t *devfs_subdir_make(const char *subdir_name)
 	in->refcount = 1;
 	in->iops     = &devfs_subdir_iops;
 	in->fops     = &devfs_dir_fops;
+	in->i_sb     = &devfs_sb;
 	in->priv     = (void *)subdir_name;
 	in->priv_static = 1; /* borrows the static subdir name string */
 	/* Asked every time, never from the dentry cache: a node here can be hidden
@@ -1037,6 +1043,11 @@ static int devfs_dir_create(vfs_inode_t *dir, const char *name, mode_t mode)
 	vfs_inode_t *up = upper_for_new(dir, name, &err);
 	return up ? up->iops->create(up, name, mode) : err;
 }
+static int devfs_dir_tmpfile(vfs_inode_t *dir, mode_t mode, vfs_inode_t **out)
+{
+	vfs_inode_t *up = upper_of(dir, 1);
+	return up ? up->iops->tmpfile(up, mode, out) : -EOPNOTSUPP;
+}
 static int devfs_dir_mkdir(vfs_inode_t *dir, const char *name, mode_t mode)
 {
 	int err;
@@ -1091,6 +1102,7 @@ static int devfs_dir_rename(vfs_inode_t *od, const char *on, vfs_inode_t *nd, co
 #define DEVFS_DIR_IOPS { \
 	.lookup  = devfs_dir_lookup,  .readdir = devfs_dir_readdir, .stat    = devfs_stat, \
 	.create  = devfs_dir_create,  .mkdir   = devfs_dir_mkdir,   .mknod   = devfs_dir_mknod, \
+	.tmpfile = devfs_dir_tmpfile, \
 	.symlink = devfs_dir_symlink, .link    = devfs_dir_link,    .unlink  = devfs_dir_unlink, \
 	.remove  = devfs_dir_remove,  .rename  = devfs_dir_rename,  .rename2 = devfs_dir_rename2, }
 static vfs_iops_t devfs_root_iops = DEVFS_DIR_IOPS, devfs_subdir_iops = DEVFS_DIR_IOPS;
@@ -1137,6 +1149,7 @@ static vfs_iops_t devfs_session_iops = {
 static vfs_inode_t *devfs_shared_dir(vfs_inode_t **at)
 {
 	vfs_inode_t *up = *at ? NULL : ramfs_dir_new();
+	if (up) up->i_sb = &devfs_sb;
 	uint64_t f = spin_lock_irq(&devfs_upper_lock);
 	if (!*at) { *at = up; up = NULL; }
 	spin_unlock_irq(&devfs_upper_lock, f);
@@ -1159,6 +1172,7 @@ int devfs_mount(vfs_mount_t *mnt, void *data)
 		kfree(root_inode);
 		return -1;
 	}
+	root_inode->i_sb    = session ? NULL : &devfs_sb;
 	root_inode->fops    = &devfs_dir_fops;
 
 	vfs_dentry_t *root_dentry = vfs_dentry_create(NULL, "/", root_inode);

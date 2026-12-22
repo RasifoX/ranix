@@ -1298,6 +1298,7 @@ check "c-fsyncinval"       "OK"                 "$(timeout 30 /bin/test_fsyncinv
 check "c-madvchk"          "OK"                 "$(timeout 30 /bin/test_madvchk 2>&1 | last)"
 check "c-forkmany"         "OK"                 "$(timeout 60 /bin/test_forkmany /mnt2 2>&1 | last)"
 check "c-tmpfile"          "OK"                 "$(timeout 30 /bin/test_tmpfile 2>&1 | last)"
+check "c-tmpfile-dev"      "OK"                 "$(timeout 30 /bin/test_tmpfile /dev 2>&1 | last)"
 check "c-appendpos"        "OK"                 "$(timeout 30 /bin/test_appendpos 2>&1 | last)"
 check "c-pipefd"           "OK"                 "$(timeout 60 /bin/test_pipefd 2>&1 | last)"
 check "c-pidfdinfo"        "OK"                 "$(timeout 30 /bin/test_pidfdinfo 2>&1 | last)"
