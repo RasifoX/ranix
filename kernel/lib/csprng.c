@@ -2,113 +2,140 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+/* Random numbers: the key stream of ChaCha20 under a key nobody knows, by the rule
+ * of "Fast-key-erasure random-number generators" (D. J. Bernstein, 2017). A request
+ * takes one block. Its first half is the key from then on, so what was given out
+ * cannot be computed again from what is in memory later. The other half is the
+ * request's own: the bytes it asked for, or the key of a stream as long as it
+ * likes. The lock is held for that one block, whatever the length. */
 #include <kernel/csprng.h>
+#include <kernel/errno.h>
 #include <kernel/hal.h>
+#include <kernel/lib/chacha20poly1305.h>
+#include <kernel/lib/ct.h>
+#include <kernel/mm/heap.h>
+#include <kernel/mm/pmm.h>
+#include <kernel/proc.h>
 #include <kernel/sync.h>
-#include <kernel/lib/string.h>
 #include <kernel/time.h>
 
+#define STIR_TICKS 8192              /* fresh entropy as often as this */
+#define READ_MAX   0x7ffff000u       /* the most one read(2) gives */
 
-/* ── arch entropy source ─────────────────────────────────────
- * The arch's free-running counter gives per-call jitter; a hardware RNG, where
- * the CPU has one, gives real entropy (asm/arch.h). */
+static chacha20_t state;             /* w[4] to w[11] are the key */
+static spinlock_t lock = SPINLOCK_INIT;
+static uint64_t   stir_at;           /* kernel_ticks */
+static int        ready;
 
-static uint64_t hw_counter(void) { return arch_counter(); }
+static const uint8_t zeros[CHACHA20_KEY_SIZE];
 
-static int hw_random64(uint64_t *out) { return arch_hw_random64(out); }
-
-/* ── ChaCha20 core ───────────────────────────────────────────── */
-
-#define ROTL32(x, n) (((x) << (n)) | ((x) >> (32 - (n))))
-#define QR(a, b, c, d) \
-	a += b; d ^= a; d = ROTL32(d, 16); \
-	c += d; b ^= c; b = ROTL32(b, 12); \
-	a += b; d ^= a; d = ROTL32(d, 8);  \
-	c += d; b ^= c; b = ROTL32(b, 7)
-
-static void chacha20_block(const uint32_t in[16], uint32_t out[16])
+/* Whatever entropy there is goes into the key: the CPU's random numbers where it
+ * has them (asm/arch.h), and the jitter of its counter in every case, so that two
+ * words differ although the former failed. */
+static void stir(void)
 {
-	for (int i = 0; i < 16; i++) out[i] = in[i];
-	for (int r = 0; r < 10; r++) {
-		QR(out[0], out[4], out[8],  out[12]);
-		QR(out[1], out[5], out[9],  out[13]);
-		QR(out[2], out[6], out[10], out[14]);
-		QR(out[3], out[7], out[11], out[15]);
-		QR(out[0], out[5], out[10], out[15]);
-		QR(out[1], out[6], out[11], out[12]);
-		QR(out[2], out[7], out[8],  out[13]);
-		QR(out[3], out[4], out[9],  out[14]);
+	for (int i = 4; i < 12; i += 2) {
+		uint64_t h;
+		if (!arch_hw_random64(&h)) h = arch_counter() ^ (kernel_ticks << 16);
+		h ^= arch_counter();
+		state.w[i]     ^= (uint32_t)h;
+		state.w[i + 1] ^= (uint32_t)(h >> 32);
 	}
-	for (int i = 0; i < 16; i++) out[i] += in[i];
+	state.w[14] ^= (uint32_t)kernel_ticks;
+	state.w[15] ^= (uint32_t)(arch_counter() >> 17);
+	stir_at = kernel_ticks + STIR_TICKS;
 }
 
-/* ── DRBG state ──────────────────────────────────────────────── */
-
-static uint32_t   drbg_state[16];   /* chacha "constant|key|counter|nonce" */
-static spinlock_t drbg_lock = SPINLOCK_INIT;
-static uint64_t   drbg_reseed_at;   /* kernel_ticks of the next forced reseed */
-static int        drbg_ready;
-
-static const uint32_t SIGMA[4] = { 0x61707865, 0x3320646e, 0x79622d32, 0x6b206574 };
-
-/* fold whatever entropy we can scrape into the key words */
-static void drbg_stir(void)
+static void start(void)
 {
-	uint64_t s[4];
-	for (int i = 0; i < 4; i++) {
-		uint64_t h;
-		if (!hw_random64(&h)) h = hw_counter() ^ (kernel_ticks << 16);
-		/* mix the counter every word so successive RDSEED failures still differ */
-		h ^= hw_counter();
-		s[i] = h;
-	}
-	const uint32_t *w = (const uint32_t *)s;
-	for (int i = 0; i < 8; i++) drbg_state[4 + i] ^= w[i];     /* key */
-	drbg_state[14] ^= (uint32_t)kernel_ticks;
-	drbg_state[15] ^= (uint32_t)(hw_counter() >> 17);
+	chacha20_init(&state, zeros, zeros, 0);
+	for (int i = 0; i < 4; i++) stir();
+	ready = 1;
 }
 
 void csprng_init(void)
 {
-	memcpy(drbg_state, SIGMA, sizeof(SIGMA));
-	for (int i = 4; i < 16; i++) drbg_state[i] = 0;
-	drbg_state[12] = 0;                                        /* block counter */
-	for (int i = 0; i < 4; i++) drbg_stir();                  /* whiten the key */
-	drbg_reseed_at = kernel_ticks + 8192;
-	drbg_ready = 1;
+	uint64_t f = spin_lock_irq(&lock);
+	start();
+	spin_unlock_irq(&lock, f);
 }
 
 void csprng_add_entropy(const void *data, size_t len)
 {
-	if (!data || !len) return;
 	const uint8_t *p = data;
-	uint64_t fl = spin_lock_irq(&drbg_lock);
-	uint8_t *key = (uint8_t *)&drbg_state[4];                  /* 32-byte key region */
-	for (size_t i = 0; i < len; i++) key[i & 31] ^= p[i];
-	spin_unlock_irq(&drbg_lock, fl);
+	if (!p) return;
+	uint64_t f = spin_lock_irq(&lock);
+	for (size_t i = 0; i < len; i++) state.w[4 + i / 4 % 8] ^= (uint32_t)p[i] << i % 4 * 8;
+	spin_unlock_irq(&lock, f);
+}
+
+/* a request's half of a block */
+#define OWN CHACHA20_KEY_SIZE
+static void take(uint8_t own[OWN])
+{
+	uint8_t b[CHACHA20_BLOCK_SIZE];
+	uint64_t f = spin_lock_irq(&lock);
+	if (!ready) start();             /* somebody asks before csprng_init() */
+	if ((int64_t)(kernel_ticks - stir_at) >= 0) stir();
+	chacha20_stream(&state, b, sizeof(b));
+	for (int i = 0; i < 8; i++) state.w[4 + i] = le32_load(b + 4 * i);
+	spin_unlock_irq(&lock, f);
+	memcpy(own, b + sizeof(b) - OWN, OWN);
+	ct_wipe(b, sizeof(b));
 }
 
 void csprng_bytes(void *out, size_t len)
 {
-	uint8_t *o = out;
-	uint64_t fl = spin_lock_irq(&drbg_lock);
-	if (!drbg_ready) { spin_unlock_irq(&drbg_lock, fl); csprng_init(); fl = spin_lock_irq(&drbg_lock); }
-	if ((int64_t)(kernel_ticks - drbg_reseed_at) >= 0) {
-		drbg_stir();
-		drbg_reseed_at = kernel_ticks + 8192;
+	uint8_t own[OWN];
+	take(own);
+	if (len <= OWN) {
+		memcpy(out, own, len);
+	} else {
+		chacha20_t c;
+		chacha20_init(&c, own, zeros, 0);
+		chacha20_stream(&c, out, len);
+		ct_wipe(&c, sizeof(c));
 	}
-	while (len) {
-		uint32_t ks[16];
-		chacha20_block(drbg_state, ks);
-		if (++drbg_state[12] == 0) drbg_state[13]++;          /* 64-bit counter */
-		size_t chunk = len < 64 ? len : 64;
-		memcpy(o, ks, chunk);
-		o += chunk; len -= chunk;
-		/* forward secrecy: re-key from the first 32 bytes of fresh keystream */
-		uint32_t rk[16];
-		chacha20_block(drbg_state, rk);
-		if (++drbg_state[12] == 0) drbg_state[13]++;
-		memcpy(&drbg_state[4], rk, 32);
+	ct_wipe(own, sizeof(own));
+}
+
+/* How many of n bytes reach the caller's buffer. Page by page: one is there or it
+ * is not, so the number is exact. */
+static size_t give(uint8_t *to, const uint8_t *from, size_t n)
+{
+	size_t done = 0;
+	while (done < n) {
+		size_t k = PAGE_SIZE - ((uintptr_t)(to + done) & (PAGE_SIZE - 1));
+		if (k > n - done) k = n - done;
+		if (fop_copy_to(to + done, from + done, k)) break;
+		done += k;
 	}
-	spin_unlock_irq(&drbg_lock, fl);
+	return done;
+}
+
+long csprng_read(void *buf, size_t len)
+{
+	uint8_t own[OWN], few[256], *b = few;
+	size_t cap = sizeof(few), done = 0;
+	chacha20_t c;
+	if (len > READ_MAX) len = READ_MAX;
+	take(own);
+	chacha20_init(&c, own, zeros, 0);
+	if (len > cap && (b = kmalloc(PAGE_SIZE))) cap = PAGE_SIZE;
+	if (!b) b = few;
+	while (done < len) {
+		size_t n = len - done < cap ? len - done : cap, got;
+		if (len > OWN) chacha20_stream(&c, b, n);
+		else           memcpy(b, own, n);
+		got = give((uint8_t *)buf + done, b, n);
+		done += got;
+		if (got < n || done == len) break;
+		cond_resched();
+		if (task_has_actionable_signal()) break;
+	}
+	ct_wipe(b, len < cap ? len : cap);
+	if (b != few) kfree(b);
+	ct_wipe(&c, sizeof(c));
+	ct_wipe(own, sizeof(own));
+	return done || !len ? (long)done : -EFAULT;
 }

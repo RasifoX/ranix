@@ -184,16 +184,7 @@ static vfs_fops_t full_fops = {
 static ssize_t urandom_read(vfs_file_t *f, void *buf, size_t len)
 {
 	(void)f;
-	if (fop_kbuf() && !access_ok(buf, len)) { csprng_bytes(buf, len); return (ssize_t)len; }   /* as zero_read */
-	uint8_t tmp[256];
-	size_t done = 0;
-	while (done < len) {
-		size_t n = len - done < sizeof(tmp) ? len - done : sizeof(tmp);
-		csprng_bytes(tmp, n);
-		if (fop_copy_to((uint8_t *)buf + done, tmp, n) != 0) break;
-		done += n;
-	}
-	return (ssize_t)done;
+	return csprng_read(buf, len);
 }
 
 /* Linux random_ioctl (drivers/char/random.c, 5.18+: the entropy count is 256

@@ -30,6 +30,9 @@ void chacha20_init(chacha20_t *c, const uint8_t key[CHACHA20_KEY_SIZE], const ui
 /* dst = src ^ key stream (dst may be src). A call with a length that is not a
  * multiple of 64 must be the last one for this state. */
 void chacha20_xor(chacha20_t *c, uint8_t *dst, const uint8_t *src, size_t len);
+/* The key stream itself, for random numbers: calls of any length, one after the
+ * other. What is left of a block is not given out. */
+void chacha20_stream(chacha20_t *c, uint8_t *dst, size_t len);
 /* HChaCha20: a new key from a key and the first 16 bytes of a 24-byte nonce. */
 void hchacha20(uint8_t out[CHACHA20_KEY_SIZE], const uint8_t key[CHACHA20_KEY_SIZE], const uint8_t nonce[16]);
 

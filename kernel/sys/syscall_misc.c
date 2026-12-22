@@ -2647,15 +2647,8 @@ static long sys_getrandom(void *buf, size_t len, unsigned int flags)
 {
 	if (flags & ~0x7u) return -EINVAL;   /* unknown flag */
 	if (!access_ok(buf, len)) return -EFAULT;
-	/* the DRBG is seeded at boot, so GRND_RANDOM never blocks here. */
-	for (size_t i = 0; i < len; ) {
-		uint8_t kb[256];
-		size_t chunk = len - i < sizeof(kb) ? len - i : sizeof(kb);
-		csprng_bytes(kb, chunk);
-		if (copy_to_user((uint8_t *)buf + i, kb, chunk) != 0) return -EFAULT;
-		i += chunk;
-	}
-	return (long)len;
+	/* seeded at boot, so GRND_RANDOM never blocks here */
+	return csprng_read(buf, len);
 }
 
 typedef struct {

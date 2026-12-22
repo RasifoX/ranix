@@ -76,6 +76,27 @@ static void test_chacha20(void)
 	}
 }
 
+/* the key stream alone, in one piece and in several */
+static void test_stream(void)
+{
+	static uint8_t zero[3000], a[3000 + 1], b[3000 + 1];
+	uint8_t key[32], nonce[12];
+	for (size_t len = 0; len <= sizeof(zero); len += len < 200 ? 1 : 1 + rnd() % 32) {
+		chacha20_t c, d, e;
+		size_t first = len / 512 / 2 * 512;
+		fill(key, sizeof(key)); fill(nonce, sizeof(nonce));
+		chacha20_init(&c, key, nonce, 5);
+		d = e = c;
+		a[len] = b[len] = 0xa5;
+		chacha20_xor(&c, a, zero, len);
+		chacha20_stream(&d, b, len);
+		T(memcmp(a, b, len + 1) == 0, "a stream of %zu bytes", len);
+		chacha20_stream(&e, b, first);
+		chacha20_stream(&e, b + first, len - first);
+		T(memcmp(a, b, len + 1) == 0, "a stream of %zu bytes in two", len);
+	}
+}
+
 static void test_poly1305(void)
 {
 	uint8_t key[32], nonce[12], text[1024], tag[16], tag2[16], block[64];
@@ -260,6 +281,7 @@ static void test_x25519(int longrun)
 int main(int argc, char **argv)
 {
 	test_chacha20();
+	test_stream();
 	test_poly1305();
 	aead_vectors("RFC 8439 AEAD", v_aead, N(v_aead), chacha20poly1305_seal, chacha20poly1305_open);
 	aead_vectors("XChaCha20-Poly1305", v_xaead, N(v_xaead), xchacha20poly1305_seal, xchacha20poly1305_open);

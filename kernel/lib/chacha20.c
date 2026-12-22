@@ -66,6 +66,12 @@ void chacha20_xor(chacha20_t *c, uint8_t *dst, const uint8_t *src, size_t len)
 	ct_wipe(x, sizeof(x));
 }
 
+void chacha20_stream(chacha20_t *c, uint8_t *dst, size_t len)
+{
+	memset(dst, 0, len);
+	chacha20_xor(c, dst, dst, len);
+}
+
 void hchacha20(uint8_t out[CHACHA20_KEY_SIZE], const uint8_t key[CHACHA20_KEY_SIZE], const uint8_t nonce[16])
 {
 	uint32_t x[16];
