@@ -337,8 +337,12 @@ long sys_poll(linux_pollfd_t *fds, uint64_t nfds, int timeout_ms)
 	return poll_until(fds, nfds, wait_end_ms(timeout_ms));
 }
 
+/* personality(2): what a call was given as its time stays as it was */
+static int times_stay(void) { return !!(task_current()->personality & 0x4000000); }   /* STICKY_TIMEOUTS */
+
 static void end_to_user(linux_timespec_t *uts, uint64_t end)
 {
+	if (times_stay()) return;
 	if (!uts || !end) return;
 	linux_timespec_t left = wait_left(end);
 	(void)!copy_to_user(uts, &left, sizeof(left));
@@ -470,7 +474,7 @@ long sys_select(int nfds, void *r, void *w, void *e, linux_timeval_t *utv)
 		if (bad) return bad;
 	}
 	long ret = select_until(nfds, (void *const[]){ r, w, e }, end);
-	if (utv && end) {
+	if (utv && end && !times_stay()) {
 		linux_timespec_t left = wait_left(end);
 		linux_timeval_t tv = { left.tv_sec, left.tv_nsec / 1000 };
 		(void)!copy_to_user(utv, &tv, sizeof(tv));
