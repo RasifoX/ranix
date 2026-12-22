@@ -599,8 +599,11 @@ void panic_fault_detail(uint64_t fa, uint64_t sp, int is_write,
  * The panicking CPU asks the arch to interrupt the others (an NMI on x86,
  * which reaches a CPU spinning with interrupts off); each one counts itself
  * and halts for good. A CPU can stop with a lock held (the screen's, a network
- * card's), so once all of them answered the locks are open to the one CPU
- * left (spin_alone); if one did not, it may still run and they stay real. */
+ * card's), so once all of them stopped the locks are open to the one CPU left
+ * (spin_alone). One that does not answer is not running where the request cannot
+ * be masked: the host has stopped it, and it takes the request before anything
+ * else when it is back. Where it can be masked (arch_smp_stop_others says 0) that
+ * CPU may still run, and the locks stay real. */
 static volatile uint32_t panic_stopper;   /* the panicking CPU's id + 1, once it stops the rest */
 static volatile uint32_t panic_stopped;
 static int               panic_others;    /* CPUs asked to stop */
@@ -617,16 +620,17 @@ void kpanic_stop_check(void)
 
 static void panic_stop_others(uint32_t me)
 {
+    int sure = 0;   /* a CPU that is late runs nothing of its own any more */
     panic_others = smp_ncpus - 1;
     if (panic_others > 0) {
         panic_stopper = me;
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        arch_smp_stop_others();
+        sure = arch_smp_stop_others();
         /* a moment for them to answer; the report is written either way */
         for (uint64_t spin = 0; spin < 200000000ULL && panic_stopped < (uint32_t)panic_others; spin++)
             cpu_relax();
     }
-    if (panic_stopped >= (uint32_t)(panic_others > 0 ? panic_others : 0)) spin_alone = 1;
+    if (sure || panic_others <= 0 || panic_stopped >= (uint32_t)panic_others) spin_alone = 1;
 }
 
 /* Claim the panic for this CPU. A second panic on the same CPU (a fault while

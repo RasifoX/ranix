@@ -120,7 +120,7 @@ void arch_smp_ipi_send(int cpu_id);
 void arch_smp_ipi_ack(void);
 /* SMP: panic: make every other online CPU call kpanic_stop_check() now, even one
  * spinning with interrupts off (an NMI where the arch has one) */
-void arch_smp_stop_others(void);
+int  arch_smp_stop_others(void);
 /* SMP: secondary CPU arch-level init (called from secondary trampoline) */
 void arch_secondary_init(int cpu_id);
 

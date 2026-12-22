@@ -12,4 +12,4 @@ void arch_smp_boot_cpu(int cpu_id) { (void)cpu_id; }
 void arch_secondary_init(int cpu_id) { (void)cpu_id; }
 void arch_smp_ipi_send(int cpu_id) { (void)cpu_id; }
 void arch_smp_ipi_ack(void) { }
-void arch_smp_stop_others(void) { }   /* one CPU: nothing to stop */
+int  arch_smp_stop_others(void) { return 0; }   /* one CPU: nothing to stop */
