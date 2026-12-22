@@ -47,7 +47,7 @@
 
 typedef struct userial {
 	char       name[12];        /* "ttyACM0": devfs keeps a pointer to it */
-	uint8_t    registered, acm;
+	uint8_t    acm;
 	usb_dev_t *dev;             /* NULL while nothing is plugged in; under the controller lock */
 	us_desc_t  desc;
 	uint8_t    rx_started;      /* the first open queued the IN transfer */
@@ -63,7 +63,7 @@ typedef struct userial {
 	mutex_t      open_lock;     /* open and close as a whole; taken before usb_lock */
 } userial_t;
 
-static userial_t g_ser[US_PORTS];
+static userial_t *g_ser[US_PORTS];   /* made with the port's name, then kept: NULL is free */
 static vfs_fops_t ser_fops;
 
 static int ser_xmit(userial_t *s, const uint8_t *p, uint32_t n);
@@ -92,9 +92,9 @@ static void ser_disc_out(userial_t *s)
 static void ser_echo_out(void)
 {
 	for (int i = 0; i < US_PORTS; i++) {
-		userial_t *s = &g_ser[i];
+		userial_t *s = g_ser[i];
 		uint8_t b[SL_ECHOBUF];
-		if (!s->registered) continue;
+		if (!s) continue;
 		ser_disc_out(s);
 		uint8_t x = __atomic_exchange_n(&s->xchar, 0, __ATOMIC_ACQ_REL);
 		if (x && s->dev) ser_xmit(s, &x, 1);
@@ -208,14 +208,15 @@ static userial_t *ser_slot(int acm)
 {
 	int count = 0;
 	for (int i = 0; i < US_PORTS; i++) {
-		userial_t *s = &g_ser[i];
-		if (!s->registered || s->acm != acm) continue;
+		userial_t *s = g_ser[i];
+		if (!s || s->acm != acm) continue;
 		count++;
 		if (!s->dev && !s->opens) return s;
 	}
 	for (int i = 0; i < US_PORTS; i++) {
-		userial_t *s = &g_ser[i];
-		if (s->registered) continue;
+		if (g_ser[i]) continue;
+		userial_t *s = pages_zalloc(sizeof(*s));   /* 13 KB, its buffers inside */
+		if (!s) return 0;
 		const char *base = acm ? "ttyACM" : "ttyUSB";
 		memcpy(s->name, base, 6);
 		s->name[6] = (char)('0' + count);
@@ -226,7 +227,7 @@ static userial_t *ser_slot(int acm)
 		s->txq = kmalloc(US_TXQ);
 		dev_t rdev = (dev_t)((acm ? 166u : 188u) << 8 | (uint32_t)count);
 		devfs_register_device_gid_priv(s->name, S_IFCHR | 0660, DEVFS_GID_DIALOUT, rdev, &ser_fops, s);
-		s->registered = 1;
+		__atomic_store_n(&g_ser[i], s, __ATOMIC_RELEASE);
 		return s;
 	}
 	return 0;

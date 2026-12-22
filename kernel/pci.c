@@ -6,6 +6,8 @@
 #include <kernel/kprintf.h>
 #include <asm/arch.h>
 #include <kernel/irq.h>
+#include <kernel/lib/string.h>
+#include <kernel/mm/heap.h>
 
 /* Configuration space as the platform reaches it (port I/O on a PC, ECAM
  * elsewhere): arch_pci_cfg_* in the arch or board code, the no-PCI answers of
@@ -45,7 +47,6 @@ void pci_write8(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t reg, uint8_t v)
  * space; under KVM each read is an exit, and the twenty drivers that look
  * for their device spent about 7 s of the boot doing it. Only ids and class
  * are kept; a driver reads everything else live. */
-#define PCI_MAX_FUNCS 512
 typedef struct { uint64_t start, size; uint32_t flags; } pci_res_t;
 /* up: the index of the bridge the function sits behind (its bus is that
  * bridge's secondary bus), -1 on a root bus. driver: the Linux name of the
@@ -54,8 +55,8 @@ typedef struct {
 	uint8_t b, d, f; uint32_t id, cls; pci_res_t res[PCI_NUM_RES];
 	int up, sec; const char *driver;
 } pci_func_t;
-static pci_func_t pci_funcs[PCI_MAX_FUNCS];
-static int pci_nfuncs;
+static pci_func_t *pci_funcs;    /* pci_cap of them; grows while the buses are read, then stays */
+static int pci_nfuncs, pci_cap;
 static volatile int pci_state;   /* 0 not read, 1 being read, 2 read */
 
 /* the expansion ROM's register: 0x30 for a device, 0x38 for a bridge */
@@ -176,6 +177,23 @@ static void pci_link_bridges(void)
 	}
 }
 
+/* Room for entry n; the entries may move. 0 without memory. */
+static int pci_room(int n)
+{
+	if (n < pci_cap) return 1;
+	int cap = pci_cap ? pci_cap * 2 : 16;
+	pci_func_t *t = kmalloc((size_t)cap * sizeof(*t));
+	if (!t) {
+		kprintf(KERN_WARN "pci: no memory for more than %d functions; the rest are not seen\n", n);
+		return 0;
+	}
+	if (n) memcpy(t, pci_funcs, (size_t)n * sizeof(*t));
+	kfree(pci_funcs);
+	pci_funcs = t;
+	pci_cap = cap;
+	return 1;
+}
+
 static void pci_scan(void)
 {
 	int n = 0;
@@ -188,11 +206,7 @@ static void pci_scan(void)
 			for (int f = 0; f < nf; f++) {
 				uint32_t id = f ? pci_read32((uint8_t)b, (uint8_t)d, (uint8_t)f, PCI_VENDOR_ID) : id0;
 				if ((id & 0xFFFF) == 0xFFFF || (id & 0xFFFF) == 0) continue;
-				if (n == PCI_MAX_FUNCS) {
-					kprintf(KERN_WARN "pci: more than %d functions; the rest are not seen\n", PCI_MAX_FUNCS);
-					pci_nfuncs = n;
-					return;
-				}
+				if (!pci_room(n)) { pci_nfuncs = n; return; }
 				pci_funcs[n].b = (uint8_t)b; pci_funcs[n].d = (uint8_t)d; pci_funcs[n].f = (uint8_t)f;
 				pci_funcs[n].id = id;
 				pci_funcs[n].cls = pci_read32((uint8_t)b, (uint8_t)d, (uint8_t)f, 0x08);

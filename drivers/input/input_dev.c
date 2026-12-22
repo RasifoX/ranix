@@ -68,7 +68,7 @@ typedef struct input_dev {
 	int          nframe;
 } input_dev_t;
 
-static input_dev_t g_idev[IDEV_MAX];
+static input_dev_t *g_idev[IDEV_MAX];      /* made when a device first takes the slot, then kept */
 static spinlock_t g_idev_lock = SPINLOCK_INIT;
 static int g_input_seq;                    /* inputK numbers, never reused, as Linux's */
 static vfs_fops_t evd_fops, jsd_fops;
@@ -96,16 +96,20 @@ static void idev_uevent(input_dev_t *d, const char *action);
 
 input_dev_t *input_dev_add(const input_dev_info_t *info)
 {
-	uint64_t f = spin_lock_irq(&g_idev_lock);
-	input_dev_t *d = 0;
+	input_dev_t *fresh = kmalloc(sizeof(*fresh)), *d = 0;
 	int slot = 0;
-	for (int i = 0; i < IDEV_MAX && !d; i++)
-		if (!g_idev[i].present && !g_idev[i].opens) { d = &g_idev[i]; slot = i; }
+	uint64_t f = spin_lock_irq(&g_idev_lock);
+	for (int i = 0; i < IDEV_MAX && !d; i++) {
+		if (!g_idev[i]) { g_idev[i] = fresh; fresh = 0; }
+		if (!g_idev[i]) break;             /* no memory for another */
+		if (!g_idev[i]->present && !g_idev[i]->opens) { d = g_idev[i]; slot = i; }
+	}
 	if (d) {
 		d->present = 1;
 		d->number = g_input_seq++;
 	}
 	spin_unlock_irq(&g_idev_lock, f);
+	kfree(fresh);
 	if (!d) return 0;
 	d->info = *info;
 	d->info.name[sizeof d->info.name - 1] = 0;
@@ -347,8 +351,8 @@ void input_dev_rep(input_dev_t *d, int *delay, int *period)
 void input_dev_set_leds(unsigned leds)
 {
 	for (int i = 0; i < IDEV_MAX; i++) {
-		input_dev_t *d = &g_idev[i];
-		if (!d->present || !d->info.ledbits) continue;
+		input_dev_t *d = g_idev[i];
+		if (!d || !d->present || !d->info.ledbits) continue;
 		for (uint16_t l = 0; l < 3; l++) input_dev_report(d, INPUT_EV_LED, l, leds >> l & 1);
 		input_dev_sync(d);
 	}
@@ -358,8 +362,8 @@ void input_dev_set_leds(unsigned leds)
 
 input_dev_t *input_dev_slot(int slot)
 {
-	if (slot < 0 || slot >= IDEV_MAX || !g_idev[slot].present) return 0;
-	return &g_idev[slot];
+	if (slot < 0 || slot >= IDEV_MAX || !g_idev[slot] || !g_idev[slot]->present) return 0;
+	return g_idev[slot];
 }
 int input_dev_number(input_dev_t *d) { return d->number; }
 int input_dev_event_index(input_dev_t *d) { return d->slot + 1; }
