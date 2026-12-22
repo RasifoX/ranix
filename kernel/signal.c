@@ -99,6 +99,23 @@ static void sigq_undelivered(process_t *p, const sigqueue_t *q)
 	if (q->timer) (void)ptimer_delivered(p->tgid, (int)q->si_pid, (uint32_t)q->si_uid);
 }
 
+/* Who waits for a process's signals (signalfd) is on one of these heads, by the
+ * process's number: they are never freed, and one shared with another process only
+ * means a look too many. Signals are posted under sched_lock, where nobody can be
+ * woken: poll_run_later does it, which each poster calls once the lock is let go. */
+#define SIG_SRCS 32
+static poll_later_t sig_src[SIG_SRCS] = { [0 ... SIG_SRCS - 1] = POLL_LATER_INIT };
+
+static poll_later_t *sig_later(const process_t *p) { return &sig_src[(uint32_t)p->tgid % SIG_SRCS]; }
+
+struct poll_src *signal_src(const process_t *p) { return &sig_later(p)->src; }
+
+void sig_add_locked(process_t *t, uint64_t bits)
+{
+	t->sig_pending |= bits;
+	poll_wake_later(sig_later(t), POLLIN_SET);
+}
+
 void sigqueue_drop(process_t *p)
 {
 	uint64_t f = spin_lock_irq(&sched_lock);
@@ -254,7 +271,7 @@ void sig_post_chld_locked(process_t *t, process_t *c)
 	}
 	sig_from_note_locked(t, SIGCHLD, code, (pid_t)task_pid_nr_ns(c, t->pid_ns), c->uid,
 	                     (uint64_t)(uint32_t)status);
-	t->sig_pending |= SIG_BIT(SIGCHLD);
+	sig_add_locked(t, SIG_BIT(SIGCHLD));
 }
 
 /* c's end, told to its parent t with c's exit signal (clone's choice, else
@@ -278,7 +295,7 @@ void sig_post_exit_locked(process_t *t, process_t *c)
 	if (sig < SIGRTMIN)   /* a real-time one goes without its siginfo */
 		sig_from_note_locked(t, sig, code, (pid_t)task_pid_nr_ns(c, t->pid_ns), c->uid,
 		                     (uint64_t)(uint32_t)status);
-	t->sig_pending |= SIG_BIT(sig);
+	sig_add_locked(t, SIG_BIT(sig));
 }
 
 /* The group leader of the caller, pinned; NULL when the caller leads. */
@@ -310,12 +327,13 @@ void task_signal(process_t *p, int sig)
 	if (!p || sig <= 0 || sig > NSIG || p->kthread) return;   /* see target_refuses_locked */
 	uint64_t f = spin_lock_irq(&sched_lock);
 	if (!sig_dropped_locked(p, sig)) {
-		p->sig_pending |= SIG_BIT(sig);
+		sig_add_locked(p, SIG_BIT(sig));
 		if (sig == SIGKILL && !p->kill_posted_at) p->kill_posted_at = kernel_ticks ? kernel_ticks : 1;
 		sig_cont_stop_locked(p, sig);
 		sig_wake_locked(p);
 	}
 	spin_unlock_irq(&sched_lock, f);
+	poll_run_later();
 }
 
 int fatal_signal_pending(process_t *p)
@@ -426,11 +444,12 @@ static int signal_info(process_t *p, int sig, int si_code, pid_t si_pid,
 	}
 	if (q) sigq_append_locked(target, q);
 	else   sig_from_note_locked(target, sig, si_code, si_pid, si_uid, si_value);
-	target->sig_pending |= SIG_BIT(sig);
+	sig_add_locked(target, SIG_BIT(sig));
 	if (sig == SIGKILL && !target->kill_posted_at) target->kill_posted_at = kernel_ticks ? kernel_ticks : 1;
 	sig_cont_stop_locked(target, sig);
 	sig_wake_locked(target);
 	spin_unlock_irq(&sched_lock, f);
+	poll_run_later();
 	return 0;
 }
 
@@ -458,11 +477,12 @@ void task_signal_group(process_t *leader, int sig)
 	uint64_t f = spin_lock_irq(&sched_lock);
 	process_t *target = group_pick_locked(leader, SIG_BIT(sig));
 	if (!sig_dropped_locked(target, sig)) {
-		target->sig_pending |= SIG_BIT(sig);
+		sig_add_locked(target, SIG_BIT(sig));
 		sig_cont_stop_locked(target, sig);
 		sig_wake_locked(target);
 	}
 	spin_unlock_irq(&sched_lock, f);
+	poll_run_later();
 }
 
 /* A thread other than its group's leader speaks for the group only when the
@@ -551,7 +571,7 @@ void task_signal_pgrp(pid_t pgrp, int sig)
 		if (t->pgrp != pgrp || target_refuses_locked(task_current(), t, sig)) continue;
 		process_t *x = pgrp_member_target_locked(t, sig);
 		if (!x || sig_dropped_locked(x, sig)) continue;
-		x->sig_pending |= SIG_BIT(sig);
+		sig_add_locked(x, SIG_BIT(sig));
 		sig_cont_stop_locked(x, sig);
 		/* wake a blocked member so the signal is actually delivered — Ctrl-C/
 		 * Ctrl-Z to a foreground job stuck in a blocking syscall must fire.
@@ -559,6 +579,7 @@ void task_signal_pgrp(pid_t pgrp, int sig)
 		sig_wake_locked(x);
 	}
 	spin_unlock_irq(&sched_lock, f);
+	poll_run_later();
 }
 
 /* Does t no longer count in its process group and session? A thread does not once
@@ -624,11 +645,12 @@ void task_signal_pgrp_as(const struct sig_creds *c, pid_t pgrp, int sig)
 		if (!sig_creds_may_send(c, t) || target_refuses_locked(task_current(), t, sig)) continue;
 		process_t *x = pgrp_member_target_locked(t, sig);
 		if (!x || sig_dropped_locked(x, sig)) continue;
-		x->sig_pending |= SIG_BIT(sig);
+		sig_add_locked(x, SIG_BIT(sig));
 		sig_cont_stop_locked(x, sig);
 		sig_wake_locked(x);
 	}
 	spin_unlock_irq(&sched_lock, f);
+	poll_run_later();
 }
 
 /* SysRq e and i (Linux send_sig_all): every user process but the global init,
@@ -640,11 +662,12 @@ void task_signal_all_users(int sig)
 	for (process_t *t = sentinel->next; t && t != sentinel; t = t->next) {
 		if (t->state == PROC_DEAD || t->state == PROC_ZOMBIE || t->kthread || t->tgid == 1) continue;
 		if (sig_dropped_locked(t, sig)) continue;
-		t->sig_pending |= SIG_BIT(sig);
+		sig_add_locked(t, SIG_BIT(sig));
 		sig_cont_stop_locked(t, sig);
 		sig_wake_locked(t);
 	}
 	spin_unlock_irq(&sched_lock, f);
+	poll_run_later();
 }
 
 /* kill(2) to process group pgrp, or with pgrp == 0 to every process except the
@@ -673,12 +696,13 @@ int task_kill_many(process_t *s, pid_t pgrp, int sig)
 		if (x && !sig_dropped_locked(x, sig)) {
 			sig_from_note_locked(x, sig, SI_USER, sig_sender_pid(who, t),
 			                     (uid_t)from_kuid(t->user_ns, s->uid), 0);
-			x->sig_pending |= SIG_BIT(sig);
+			sig_add_locked(x, SIG_BIT(sig));
 			sig_cont_stop_locked(x, sig);
 			sig_wake_locked(x);
 		}
 	}
 	spin_unlock_irq(&sched_lock, f);
+	poll_run_later();
 	proc_put(leader);
 	return sent ? 0 : seen ? -1 : -3;
 }
@@ -1054,18 +1078,32 @@ int task_dequeue_signal(process_t *p, uint64_t set, sigqueue_t *si, int *have)
 	int sig = 0;
 	*have = 0;
 	uint64_t f = spin_lock_irq(&sched_lock);
-	process_t *t = p;
-	if (!(p->sig_pending & set))
-		for (process_t *c = proctab[0]->next; c && c != proctab[0]; c = c->next)
-			if (c->tgid == p->tgid && (c->sig_pending & set)) { t = c; break; }
-	uint64_t ready = t->sig_pending & set;
-	if (ready) {
+	for (;;) {
+		process_t *t = p;
+		if (!(p->sig_pending & set))
+			for (process_t *c = proctab[0]->next; c && c != proctab[0]; c = c->next)
+				if (c->tgid == p->tgid && (c->sig_pending & set)) { t = c; break; }
+		uint64_t ready = t->sig_pending & set;
+		if (!ready) break;
 		sig = sig_next(t, ready);
 		*have = sig_take_locked(t, sig, si);
-		if (*have < 0) { *have = 0; sig = 0; }   /* a stale timer signal: none */
+		if (*have >= 0) break;
+		*have = sig = 0;   /* a stale timer's is none, and off the queue: the next one */
 	}
 	spin_unlock_irq(&sched_lock, f);
 	return sig;
+}
+
+/* Has task_dequeue_signal something of set for p? */
+int task_signal_waiting(process_t *p, uint64_t set)
+{
+	if (p->sig_pending & set) return 1;
+	if (p->tgid == (pid_t)p->pid) return 0;
+	uint64_t f = spin_lock_irq(&sched_lock);   /* what every thread blocks waits on the leader */
+	process_t *l = p->tgid > 0 && p->tgid < proc_cnt ? proctab[p->tgid] : NULL;
+	int r = l && (l->sig_pending & set);
+	spin_unlock_irq(&sched_lock, f);
+	return r;
 }
 
 /* The task's own instruction faulted. It cannot go on past the fault, so unlike a

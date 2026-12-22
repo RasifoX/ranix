@@ -611,6 +611,12 @@ void pidfd_bind(int fd, pid_t pid);    /* pid as the caller numbers it */
 void pidfd_unreserve(int fd);
 int  sig_take_locked(process_t *t, int sig, sigqueue_t *si);   /* one instance off t, its bit with the last: signal.c */
 void sig_cancel_locked(process_t *t, uint64_t bits);           /* what is pending of bits is dropped */
+/* Post the signals in bits to t: sched_lock held. Whoever let the lock go calls
+ * poll_run_later (kernel/poll.h) next: it wakes who waits for them in a signalfd */
+void sig_add_locked(process_t *t, uint64_t bits);
+struct poll_src;
+struct poll_src *signal_src(const process_t *p);       /* told of signals posted to p's process */
+struct poll_src *proc_exit_src(pid_t tgid);            /* told when that process has ended */
 /* Job-control background-I/O check for a controlling tty. `tty`/`tty_fops`
  * identify the terminal; `pgrp` is its foreground group. Returns 0 to proceed,
  * 1 to retry (the caller stopped and was continued), or -EIO. `sig` is SIGTTIN
@@ -631,6 +637,7 @@ void       task_force_sig(int sig, int to_default);
 int        task_fault_fatal(int sig);
 const char *sig_fault_label(int sig);   /* "segfault", "bus error"...: the fault log's word for sig */
 int        task_dequeue_signal(process_t *p, uint64_t set, sigqueue_t *si, int *have);
+int        task_signal_waiting(process_t *p, uint64_t set);   /* would that find one? */
 void       task_exit(void);
 /* getrusage counters of p (thread_only) or of its thread group (live threads,
  * and the leader's record of ended ones): minflt, majflt, nvcsw, nivcsw,

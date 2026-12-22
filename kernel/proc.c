@@ -1586,7 +1586,7 @@ static void exit_hangup_session(process_t *p)
 	process_t *hs = proctab[0];
 	for (process_t *t = hs->next; t && t != hs; t = t->next) {
 		if (t->ctty == dead_ctty && t->sid == dead_sid && t != p) {
-			t->sig_pending |= SIG_BIT(SIGHUP) | SIG_BIT(SIGCONT);
+			sig_add_locked(t, SIG_BIT(SIGHUP) | SIG_BIT(SIGCONT));
 			sig_cancel_locked(t, SIG_BIT(SIGTSTP) | SIG_BIT(SIGTTIN) | SIG_BIT(SIGTTOU));
 			if (t->job_stopped) { t->job_stopped = 0; t->job_continued = 1; }
 			if (t->state == PROC_SLEEPING) {
@@ -1598,6 +1598,7 @@ static void exit_hangup_session(process_t *p)
 		}
 	}
 	spin_unlock_irq(&sched_lock, hf);
+	poll_run_later();
 }
 
 /* Let go of the memory, files, signal table and namespaces. The pointers are
@@ -1775,6 +1776,14 @@ static void exit_again(process_t *p)
 	}
 }
 
+/* Who waits for the end of a process (pidfd): as sig_src in signal.c */
+#define EXIT_SRCS 32
+static poll_later_t exit_src[EXIT_SRCS] = { [0 ... EXIT_SRCS - 1] = POLL_LATER_INIT };
+
+static poll_later_t *exit_later(pid_t tgid) { return &exit_src[(uint32_t)tgid % EXIT_SRCS]; }
+
+struct poll_src *proc_exit_src(pid_t tgid) { return &exit_later(tgid)->src; }
+
 /* The end of the current task, whatever brought it here: exit(2), a signal's
  * default action, another thread's exit_group, a kernel thread that is done.
  * It gives the memory back and waits for locks and disks, and nothing returns
@@ -1868,26 +1877,24 @@ void task_exit(void)
 			c->exit_signal = 0;   /* the reaper hears SIGCHLD (Linux reparent_leader) */
 			if (c->autoreap) reparent_autoreap(p, c);
 			if (c->pdeathsig > 0 && c->pdeathsig <= NSIG) {
-				c->sig_pending |= SIG_BIT(c->pdeathsig);
+				sig_add_locked(c, SIG_BIT(c->pdeathsig));
 				if (c->state == PROC_SLEEPING) {
 					c->state = PROC_READY;
 					if (!c->on_cpu) runqueue_add(c);
 				}
 			}
 			if ((c->state == PROC_DEAD || c->state == PROC_ZOMBIE) && reaper)
-				reaper->sig_pending |= SIG_BIT(SIGCHLD);
+				sig_add_locked(reaper, SIG_BIT(SIGCHLD));
 		}
 	}
 
 	if (exit_is_reaper) exit_kill_pidns(p, exit_pidns);
 
 	exit_notify(p, group_left);
+	if (!group_left) poll_wake_later(exit_later(p->tgid), POLLIN_SET);   /* its pidfds are readable now */
 
 	spin_unlock_irq(&sched_lock, f);
-
-	/* the group's last task: a pidfd on it polls readable now (out of
-	 * sched_lock, which waking a poller takes) */
-	if (!group_left) poll_notify_key((const void *)(uintptr_t)p->tgid);
+	poll_run_later();   /* should this task lose the CPU here, for good, the tick does it */
 
 	if (exit_is_reaper) pid_ns_put(exit_pidns);   /* drop the teardown ref */
 

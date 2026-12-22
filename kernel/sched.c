@@ -53,6 +53,7 @@
 #include <kernel/landlock.h>
 #include <kernel/acct.h>
 #include <kernel/sysrq.h>
+#include <kernel/poll.h>
 
 
 static process_t **proctab;
@@ -628,7 +629,7 @@ static void itimers_tick(void)
 			t->itimer_deadline_ns = 0;
 			timeq_del(&itimers, n);
 		}
-		t->sig_pending |= SIG_BIT(SIGALRM);
+		sig_add_locked(t, SIG_BIT(SIGALRM));
 		tick_wake(t);
 	}
 }
@@ -1060,6 +1061,7 @@ static void idle_loop(void)
 	 * or the requeue just before idling (caught on the first iteration). */
 	while (1) {
 		cpu_context_t *c = arch_get_cpu_ctx();
+		poll_run_later();   /* what an interrupt logged: not at the next tick only */
 		if (c->need_resched) {
 			c->need_resched = 0;   /* consume the hint; runqueue is the truth */
 			arch_yield();
@@ -1169,11 +1171,11 @@ static void itimer_charge_cpu(process_t *p)
 	uint64_t f = spin_lock_irq(&sched_lock);   /* set under the lock task_signal uses */
 	if (in_user && p->vtimer_value && --p->vtimer_value == 0) {
 		p->vtimer_value = p->vtimer_interval;
-		p->sig_pending |= (1ULL << (SIGVTALRM - 1));
+		sig_add_locked(p, SIG_BIT(SIGVTALRM));
 	}
 	if (p->ptimer_value && --p->ptimer_value == 0) {
 		p->ptimer_value = p->ptimer_interval;
-		p->sig_pending |= (1ULL << (SIGPROF - 1));
+		sig_add_locked(p, SIG_BIT(SIGPROF));
 	}
 	spin_unlock_irq(&sched_lock, f);
 }
@@ -1276,6 +1278,7 @@ void sched_tick(void)
 	itimers_tick();
 
 	spin_unlock_irq(&sched_lock, f);
+	poll_run_later();
 }
 
 /* process lifecycle (proc_create/exec/fork/vfork/clone/find/wait) -> kernel/proc.c */

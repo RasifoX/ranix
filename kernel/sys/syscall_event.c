@@ -1162,7 +1162,6 @@ static long sys_inotify_rm_watch(int ifd, int wd)
 
 typedef struct {
     uint64_t   mask;    /* signals monitored */
-    int        flags;
 } signalfd_t;
 
 /* signalfd_siginfo: 128-byte struct passed to read() */
@@ -1191,57 +1190,71 @@ typedef struct {
     uint8_t  _pad[28];
 } __attribute__((packed)) signalfd_siginfo_t;
 
+static void signalfd_fill(signalfd_siginfo_t *o, int sig, int have, const sigqueue_t *si)
+{
+    memset(o, 0, sizeof(*o));
+    o->ssi_signo = (uint32_t)sig;
+    if (!have) {
+        o->ssi_code = 0x80;   /* SI_KERNEL: nobody sent it */
+        return;
+    }
+    o->ssi_code = si->si_code;
+    if (si->si_code == SI_TIMER_ABI) {   /* the record keeps the timer and its overruns there */
+        o->ssi_tid     = (uint32_t)si->si_pid;
+        o->ssi_overrun = (uint32_t)si->si_uid;
+    } else {
+        o->ssi_pid = (uint32_t)si->si_pid;
+        o->ssi_uid = (uint32_t)si->si_uid;
+    }
+    if (sig == SIGCHLD) {
+        o->ssi_status = (int32_t)si->si_value;
+    } else {
+        o->ssi_int = (int32_t)si->si_value;
+        o->ssi_ptr = si->si_value;
+    }
+}
+
+/* The signals are the reader's own, not those of whoever made the fd: that one may be
+ * gone while a child still holds it. As many as fit go in one read. */
 static ssize_t signalfd_read_vfs(vfs_file_t *file, void *buf, size_t len)
 {
-    if (len < sizeof(signalfd_siginfo_t)) return -EINVAL;
+    signalfd_siginfo_t info;
     signalfd_t *sfd = (signalfd_t *)file->inode->priv;
-    /* signalfd dequeues signals pending for the *reading* task,
-     * not for whoever created the fd — the creator may have exited and been reaped
-     * while a fork/SCM_RIGHTS child still holds the inherited fd. */
     process_t  *p   = task_current();
+    size_t      max = len / sizeof(info), n = 0;
+    sigqueue_t  si;
+    int         have, sig;
+    if (!max) return -EINVAL;
 
-    while (1) {
-        /* find+clear under sched_lock so the clear can't race (and lose) a bit a
-         * concurrent poster / nested timer tick OR's into sig_pending. */
-        uint64_t sf = spin_lock_irq(&sched_lock);
-        uint64_t pending = p->sig_pending & sfd->mask;
-        int sig = 0, have = 0;
-        sigqueue_t si;
-        if (pending) {
-            sig = 1;
-            while (sig <= 64 && !((pending >> (sig-1)) & 1)) sig++;
-            have = sig_take_locked(p, sig, &si);   /* who sent it, and how */
-            if (have < 0) { have = 0; sig = 0; }   /* a stale timer signal: dropped */
-        }
-        spin_unlock_irq(&sched_lock, sf);
-        if (sig) {
-            signalfd_siginfo_t info;
-            __builtin_memset(&info, 0, sizeof(info));
-            info.ssi_signo = (uint32_t)sig;
-            info.ssi_pid   = (uint32_t)p->pid;
-            if (have) {   /* the sender's record: kill's pid/uid, SIGCHLD's CLD_* and status */
-                info.ssi_code = si.si_code;
-                info.ssi_pid  = (uint32_t)si.si_pid;
-                info.ssi_uid  = (uint32_t)si.si_uid;
-                if (sig == SIGCHLD) info.ssi_status = (int32_t)si.si_value;
-                else { info.ssi_int = (int32_t)si.si_value; info.ssi_ptr = si.si_value; }
-            }
-            return fop_copy_to(buf, &info, sizeof(info)) == 0
-                   ? (ssize_t)sizeof(info) : -14;
-        }
-        if (sfd->flags & O_NONBLOCK) return -EAGAIN;
-        if (task_has_actionable_signal()) return -EINTR;
-        /* event-driven: task_signal wakes the reader when a signal is posted; the
-         * poll_block backstop re-checks otherwise. Off the per-tick blanket wake. */
-        poll_arm();
-        poll_block((uint64_t)-1);
+    if (file->flags & O_NONBLOCK) {
+        sig = task_dequeue_signal(p, sfd->mask, &si, &have);
+        if (!sig) return -EAGAIN;
+    } else {
+        long r = poll_src_wait(signal_src(p), POLLIN,
+                               (sig = task_dequeue_signal(p, sfd->mask, &si, &have)) != 0, POLL_FOREVER);
+        if (r) return r;
     }
+    do {
+        signalfd_fill(&info, sig, have, &si);
+        if (fop_copy_to((uint8_t *)buf + n * sizeof(info), &info, sizeof(info)) != 0) {
+            if (!n) return -EFAULT;
+            break;
+        }
+    } while (++n < max && (sig = task_dequeue_signal(p, sfd->mask, &si, &have)) != 0);
+    return (ssize_t)(n * sizeof(info));
 }
 
 static int signalfd_poll_vfs(vfs_file_t *file)
 {
     signalfd_t *sfd = (signalfd_t *)file->inode->priv;
-    return (task_current()->sig_pending & sfd->mask) ? POLLIN : 0;
+    return task_signal_waiting(task_current(), sfd->mask) ? POLLIN : 0;
+}
+
+/* The process that begins to watch it is the one it watches for, as on Linux */
+static struct poll_src *signalfd_poll_src(vfs_file_t *file)
+{
+    (void)file;
+    return signal_src(task_current());
 }
 
 static int signalfd_close_vfs(vfs_file_t *file)
@@ -1256,6 +1269,7 @@ static vfs_fops_t signalfd_fops = {
     .anon_name = "[signalfd]",
     .read  = signalfd_read_vfs,
     .poll  = signalfd_poll_vfs,
+    .poll_src = signalfd_poll_src,
     .close = signalfd_close_vfs,
 };
 
@@ -1278,13 +1292,13 @@ static long sys_signalfd4(int fd, const uint64_t *umask, size_t sigsetsize, int 
         if (!f) return -EBADF;
         if (!f->inode || f->inode->fops != &signalfd_fops) return -EINVAL;
         ((signalfd_t *)f->inode->priv)->mask = kmask;
+        poll_src_wake(signal_src(p), POLLIN_SET);   /* one of the new ones may be there already */
         return fd;
     }
 
     signalfd_t *sfd = kmalloc(sizeof(*sfd));
     if (!sfd) return -ENOMEM;
-    sfd->mask  = kmask;
-    sfd->flags = flags;
+    sfd->mask = kmask;
 
     vfs_inode_t *in = kmalloc(sizeof(*in));
     if (!in) { kfree(sfd); return -ENOMEM; }

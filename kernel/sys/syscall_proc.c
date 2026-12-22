@@ -1688,17 +1688,20 @@ static int pidfd_close_vfs(vfs_file_t *f) { if (f->inode) f->inode->priv = NULL;
 
 /* POLLIN once every task of the process has exited, it is reaped, or its pid
  * was taken by a later one (the inode's ino holds the tick the fd was opened
- * at). task_exit wakes the pollers through poll_notify_key on the pid, which
- * is also priv, when the group's last task goes. */
+ * at). task_exit tells proc_exit_src when the group's last task goes. */
 static int pidfd_poll(vfs_file_t *f)
 {
 	pid_t pid = f->inode ? (pid_t)(uint64_t)f->inode->priv : 0;
 	process_t *t = pid > 0 ? proc_get(pid) : NULL;
 	int gone = !t || t->start_tick > f->inode->ino || proc_group_exited(pid);
 	if (t) proc_put(t);
-	return gone ? 0x0001 : 0;   /* POLLIN */
+	return gone ? POLLIN_SET : 0;
 }
-static vfs_fops_t pidfd_fops = { .close = pidfd_close_vfs, .poll = pidfd_poll, .poll_keyed = 1,
+static struct poll_src *pidfd_poll_src(vfs_file_t *f)
+{
+	return proc_exit_src(f->inode ? (pid_t)(uint64_t)f->inode->priv : 0);
+}
+static vfs_fops_t pidfd_fops = { .close = pidfd_close_vfs, .poll = pidfd_poll, .poll_src = pidfd_poll_src,
                                  .anon_name = "[pidfd]" };
 
 /* The "Pid:" and "NSpid:" lines of a pidfd's /proc/<pid>/fdinfo, as Linux's
