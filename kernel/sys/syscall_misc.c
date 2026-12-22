@@ -724,8 +724,7 @@ static long sys_socketpair(int domain, int type, int protocol, int *sv)
     socket_t *s1 = sock_alloc(AF_UNIX, type, 0);
     if (!s0 || !s1 || sock_own(s0) || sock_own(s1)) { sock_free(s0); sock_free(s1); return -ENOMEM; }
 
-    s0->unix_peer = s1;
-    s1->unix_peer = s0;
+    unix_link(s0, s1);   /* both new: never refused */
     /* SO_PEERCRED: both ends belong to the caller */
     unix_cred_take(&s0->pc);
     unix_cred_take(&s1->pc);
@@ -735,13 +734,9 @@ static long sys_socketpair(int domain, int type, int protocol, int *sv)
     s1->tcp_state = TCP_ESTABLISHED;
 
     int fd0 = sock_to_fd(s0, sflags);
-    if (fd0 < 0) { sock_free(s0); sock_free(s1); return fd0; }
+    if (fd0 < 0) { unix_close(s0); unix_close(s1); return fd0; }
     int fd1 = sock_to_fd(s1, sflags);
-    if (fd1 < 0) {
-        /* fd0 already allocated; free s1, let fd0 cleanup handle s0 */
-        sock_free(s1); s0->unix_peer = NULL;
-        return fd1;
-    }
+    if (fd1 < 0) { unix_close(s1); vfs_close(fd0); return fd1; }   /* both or none */
 
     int kbuf[2] = { fd0, fd1 };
     if (copy_to_user(sv, kbuf, sizeof(kbuf)) != 0) {

@@ -174,6 +174,18 @@ socket_t *sock_acceptq_take_locked(socket_t *ls)
     return c;
 }
 
+void sock_acceptq_untake(socket_t *ls, socket_t *c)
+{
+    uint64_t f = spin_lock_irq(&ls->recv_lock);
+    c->accept_head = ls->accept_head;
+    ls->accept_head = c;
+    if (!ls->accept_tail) ls->accept_tail = c;
+    __atomic_store_n(&ls->acceptq_len, ls->acceptq_len + 1, __ATOMIC_RELAXED);
+    spin_unlock_irq(&ls->recv_lock, f);
+    wake_up(&ls->accept_wq);   /* another accept() may have found the queue empty meanwhile */
+    sock_notify(ls);
+}
+
 socket_t *sock_acceptq_detach_locked(socket_t *ls)
 {
     socket_t *q = ls->accept_head;
@@ -204,16 +216,24 @@ int sock_charge_skb(socket_t *s, skb_t *skb)
     return 0;
 }
 
-void sock_queue_skb(socket_t *s, skb_t *skb)
+/* skb to the end of s's queue (recv_lock held); returns the reader to wake once
+ * the lock is dropped, or NULL */
+static process_t *recvq_add_locked(socket_t *s, skb_t *skb)
 {
-    uint64_t f = spin_lock_irq(&s->recv_lock);
     skb->next = NULL;
     if (s->recv_tail) s->recv_tail->next = skb;
     else              s->recv_head = skb;
     s->recv_tail = skb;
-    s->rcv_buffered += skb->len;
     process_t *w = s->recv_waiter;
     s->recv_waiter = NULL;
+    return w;
+}
+
+void sock_queue_skb(socket_t *s, skb_t *skb)
+{
+    uint64_t f = spin_lock_irq(&s->recv_lock);
+    s->rcv_buffered += skb->len;
+    process_t *w = recvq_add_locked(s, skb);
     spin_unlock_irq(&s->recv_lock, f);
     if (w) task_wake(w);
     sock_notify(s);
@@ -234,16 +254,62 @@ static int sock_queue_dgram(socket_t *s, skb_t *skb)
         skb_free(skb);
         return -1;
     }
-    skb->next = NULL;
-    if (s->recv_tail) s->recv_tail->next = skb;
-    else              s->recv_head = skb;
-    s->recv_tail = skb;
-    process_t *w = s->recv_waiter;
-    s->recv_waiter = NULL;
+    process_t *w = recvq_add_locked(s, skb);
     spin_unlock_irq(&s->recv_lock, f);
     if (w) task_wake(w);
     sock_notify(s);
     return 0;
+}
+
+/* ── AF_UNIX connections ─────────────────────────────────── */
+
+/* s, connecting, and fresh, which nobody else has yet, become each other's
+ * peer. -EISCONN when s has one: it was connected before, or another thread's
+ * connect() on it was first. */
+int unix_link(socket_t *s, socket_t *fresh)
+{
+    uint64_t f = spin_lock_irq(&s->recv_lock);
+    int taken = s->unix_peer != NULL;
+    if (!taken) {
+        sock_hold(s);
+        sock_hold(fresh);
+        fresh->unix_peer = s;
+        __atomic_store_n(&s->unix_peer, fresh, __ATOMIC_RELEASE);
+    }
+    spin_unlock_irq(&s->recv_lock, f);
+    return taken ? -EISCONN : 0;
+}
+
+void unix_wake_reader(socket_t *s)
+{
+    uint64_t f = spin_lock_irq(&s->recv_lock);
+    process_t *w = s->recv_waiter;
+    s->recv_waiter = NULL;
+    spin_unlock_irq(&s->recv_lock, f);
+    if (w) task_wake(w);
+}
+
+/* The last of s as an open socket: its file is gone, or it never got one. From
+ * here nothing is queued on it; what it had not read goes now, not when its
+ * peer lets the socket go (files passed to it close). The peer's reads end and
+ * its blocked or polling reader and sender look again. */
+void unix_close(socket_t *s)
+{
+    uint64_t f = spin_lock_irq(&s->recv_lock);
+    __atomic_store_n(&s->unix_closed, 1, __ATOMIC_RELEASE);
+    skb_t *q = s->recv_head;
+    s->recv_head = s->recv_tail = NULL;
+    s->rcv_buffered = 0;
+    spin_unlock_irq(&s->recv_lock, f);
+    while (q) { skb_t *n = q->next; skb_free(q); q = n; }
+    socket_t *peer = s->unix_peer;
+    if (peer) {
+        unix_wake_reader(peer);
+        sock_notify(peer);
+        s->unix_peer = NULL;
+        sock_put(peer);
+    }
+    sock_free(s);
 }
 
 /* ── AF_UNIX send ────────────────────────────────────────── */
@@ -298,17 +364,36 @@ static int unix_peer_full(const socket_t *s, socket_t *peer)
 int unix_can_send(socket_t *s)
 {
     socket_t *peer = s->unix_peer;
-    return !peer || !unix_peer_full(s, peer);
+    return !peer || s->unix_peer_left || !unix_peer_full(s, peer);
+}
+
+/* skb to t from s, unless t closed: then it is still the caller's. A stream or
+ * seqpacket connection without its other end is a broken pipe. A datagram finds
+ * nobody there, and an end whose peer that was sends by name from then on, as
+ * Linux's, which lets such a peer go at that send. */
+static int unix_queue_skb(socket_t *s, socket_t *t, skb_t *skb)
+{
+    uint64_t f = spin_lock_irq(&t->recv_lock);
+    if (t->unix_closed) {
+        spin_unlock_irq(&t->recv_lock, f);
+        if (s->type == SOCK_STREAM || s->unix_seqpacket) return -EPIPE;
+        if (s->unix_peer == t) s->unix_peer_left = 1;
+        return -ECONNREFUSED;
+    }
+    t->rcv_buffered += skb->len;
+    process_t *w = recvq_add_locked(t, skb);
+    spin_unlock_irq(&t->recv_lock, f);
+    if (w) task_wake(w);
+    sock_notify(t);   /* a poll()/epoll waiter hears it too */
+    return 0;
 }
 
 int unix_send(socket_t *s, const void *data, uint16_t len)
 {
-    socket_t *peer = s->unix_peer;
     /* never connected: ENOTCONN, no SIGPIPE (Linux unix_stream_sendmsg); a
      * peer that went, or a shutdown, is the broken pipe */
-    if (!peer && !s->pc_set && !s->unix_wr_shut) return -ENOTCONN;
-    if (!peer || s->unix_wr_shut) return -EPIPE;
-    return unix_send_to(s, peer, data, len);
+    if (!s->unix_peer) return s->unix_wr_shut ? -EPIPE : -ENOTCONN;
+    return unix_send_to(s, s->unix_peer, data, len);
 }
 
 /* Queue one message (a stream's piece) on peer: s's peer, or for a datagram
@@ -328,17 +413,17 @@ int unix_send_to(socket_t *s, socket_t *peer, const void *data, uint16_t len)
     memcpy(skb->data, data, len);
     skb->len = len;
     unix_skb_cred(skb);
-    if (whole && s->unix_path_len > 0 && s->unix_path_len <= (int)sizeof(skb->unix_src)) {   /* recvfrom's name */
-        memcpy(skb->unix_src, s->unix_path, (size_t)s->unix_path_len);
-        skb->unix_src_len = (uint8_t)s->unix_path_len;
-    }
+    int nl = whole ? unix_name_len(s) : 0;   /* recvfrom's name */
+    memcpy(skb->unix_src, s->unix_path, (size_t)nl);
+    skb->unix_src_len = (uint8_t)nl;
     void *cg = cgroup_current();
     if (cgroup_charge_to(cg, SKB_TRUESIZE(skb), sock_stream_room(peer)) != 0) {
         skb_free(skb);
         return -EAGAIN;
     }
     skb->cg = cg;
-    sock_queue_skb(peer, skb);
+    int r = unix_queue_skb(s, peer, skb);
+    if (r) { skb_free(skb); return r; }
     return (int)len;
 }
 
@@ -346,9 +431,8 @@ int unix_send_to(socket_t *s, socket_t *peer, const void *data, uint16_t len)
  * On failure the caller drops the held file references. */
 int unix_send_scm(socket_t *s, const void *data, uint16_t len, void **files, int nfiles)
 {
-    socket_t *peer = s->unix_peer;
-    if (!peer) return -EPIPE;
-    return unix_send_scm_to(s, peer, data, len, files, nfiles);
+    if (!s->unix_peer) return s->unix_wr_shut ? -EPIPE : -ENOTCONN;
+    return unix_send_scm_to(s, s->unix_peer, data, len, files, nfiles);
 }
 
 /* The same to a named datagram socket the caller holds (sendmsg by name). */
@@ -373,17 +457,13 @@ int unix_send_scm_to(socket_t *s, socket_t *peer, const void *data, uint16_t len
     for (int i = 0; i < nfiles; i++) skb->scm_files[i] = files[i];
     skb->scm_nfiles = (uint8_t)nfiles;
     unix_inflight_add(skb->scm_files, nfiles);
-
-    uint64_t f = spin_lock_irq(&peer->recv_lock);
-    skb->next = NULL;
-    if (peer->recv_tail) peer->recv_tail->next = skb;
-    else                 peer->recv_head = skb;
-    peer->recv_tail = skb;
-    process_t *w = peer->recv_waiter;
-    peer->recv_waiter = NULL;
-    spin_unlock_irq(&peer->recv_lock, f);
-    if (w) task_wake(w);
-    sock_notify(peer);   /* a poll()/epoll waiter hears it too, as for plain data */
+    int r = unix_queue_skb(s, peer, skb);
+    if (r) {   /* the files stay the caller's */
+        unix_inflight_del(skb->scm_files, nfiles);
+        skb->scm_nfiles = 0;
+        skb_free(skb);
+        return r;
+    }
     return (int)len;
 }
 

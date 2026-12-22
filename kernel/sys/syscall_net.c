@@ -41,7 +41,7 @@ static int sock_at_eof(const socket_t *s)
      * had a peer, and a pair's survivor waits as Linux's does (LTP bind05 read
      * 0 at once); only shutdown ends it. Streams and seqpacket end with the peer. */
     if (s->domain == AF_UNIX && s->type == SOCK_DGRAM && !s->unix_seqpacket) return s->unix_rd_eof;
-    if (s->domain == AF_UNIX) return s->unix_peer == NULL || s->unix_rd_eof;
+    if (s->domain == AF_UNIX) return !unix_peer_open(s) || s->unix_rd_eof;
     return s->type == SOCK_STREAM &&
            (s->rd_shut || s->tcp_state == TCP_CLOSE_WAIT || s->tcp_state == TCP_CLOSED ||
             s->tcp_state == TCP_LAST_ACK   || s->tcp_state == TCP_TIME_WAIT ||
@@ -52,11 +52,11 @@ static int sock_at_eof(const socket_t *s)
  * once; a plain EOF is 0. */
 static long sock_eof_rc(socket_t *s)
 {
-    /* a unix stream or seqpacket socket that was never connected (no peer ever:
-     * pc_set comes with connect, accept and socketpair) has no stream to end:
-     * Linux says EINVAL for a stream, ENOTCONN for seqpacket. Ranix read 0, and
-     * splice from it to a pipe "succeeded" (LTP splice07). */
-    if (s->domain == AF_UNIX && !s->unix_peer && !s->pc_set && !s->unix_rd_eof)
+    /* a unix stream or seqpacket socket that was never connected (no peer ever)
+     * has no stream to end: Linux says EINVAL for a stream, ENOTCONN for
+     * seqpacket. Ranix read 0, and splice from it to a pipe "succeeded" (LTP
+     * splice07). */
+    if (s->domain == AF_UNIX && !s->unix_peer && !s->unix_rd_eof)
         return s->unix_seqpacket ? -ENOTCONN : s->type == SOCK_STREAM ? -EINVAL : 0;
     if (s->domain == AF_UNIX || !s->so_error) return 0;
     long e = s->so_error;
@@ -136,34 +136,13 @@ static long nl_name_to_user(const socket_t *s, void *uaddr, uint32_t *uaddrlen, 
     return copy_to_user(uaddrlen, &full, sizeof(full)) ? -14 : 0;
 }
 
-/* An AF_UNIX stream end goes: its peer sees EOF, a blocked recv or send there
- * wakes. */
-static void unix_unpeer(socket_t *s)
-{
-    socket_t *peer = s->unix_peer;
-    s->unix_peer = NULL;
-    if (peer && peer->unix_peer == s) {
-        peer->unix_peer = NULL;
-        /* wake peer's blocked recv — empty queue + no peer = EOF */
-        uint64_t f = spin_lock_irq(&peer->recv_lock);
-        process_t *w = peer->recv_waiter;
-        peer->recv_waiter = NULL;
-        spin_unlock_irq(&peer->recv_lock, f);
-        if (w) task_wake(w);
-        /* wake peer's blocked send */
-        process_t *sw = peer->connect_waiter;
-        peer->connect_waiter = NULL;
-        if (sw) task_wake(sw);
-    }
-}
-
 static int sock_close_vfs(vfs_file_t *file)
 {
     socket_t    *s  = (socket_t *)file->inode->priv;
     vfs_inode_t *in = file->inode;
 
     if (s->domain == AF_UNIX) {
-        if (s->unix_path_len > 0) {
+        if (s->unix_bound) {
             unix_reg_remove(s);
             poll_notify();   /* a sender waiting for room in this one looks again */
         }
@@ -179,13 +158,11 @@ static int sock_close_vfs(vfs_file_t *file)
             while (q) {
                 socket_t *next = q->accept_head;   /* the list link */
                 q->accept_head = NULL;
-                unix_unpeer(q);
-                sock_free(q);
+                unix_close(q);
                 q = next;
             }
         }
-        unix_unpeer(s);
-        sock_free(s);
+        unix_close(s);
         in->priv = NULL;   /* socket freed; vfs_close frees the inode (avoid double free) */
         unix_gc();         /* a loop of passed sockets may have lost its last way in */
         return 0;
@@ -259,7 +236,7 @@ static int sock_poll_vfs(vfs_file_t *file)
      * connection is in TCP_CLOSE. plymouth --wait watches for it to learn that
      * plymouthd quit; without it the boot waited in plymouth-quit-wait forever. */
     int hup = s->domain == AF_UNIX && (s->type == SOCK_STREAM || s->unix_seqpacket) &&
-              s->unix_peer == NULL ? 0x0010 : 0;
+              !unix_peer_open(s) ? 0x0010 : 0;
     return ((has_data || eof) ? 0x0001 : 0) | out | rdhup | hup;
 }
 
@@ -419,11 +396,11 @@ static long unix_send_wait(socket_t *s, const uint8_t *kb, size_t len, int nonbl
         once = 0;
         size_t n = s->type != SOCK_STREAM ? len - done
                  : (len - done < SKB_DATA_MAX ? len - done : SKB_DATA_MAX);
+        poll_arm();   /* before the try: room, or the peer's close, that comes after it is not slept through */
         int r = unix_send(s, kb + done, (uint16_t)n);
         if (r == -11) {
             if (nonblock) return done ? (long)done : -11;
             if (task_has_actionable_signal()) return done ? (long)done : -4;
-            poll_arm();
             poll_block((uint64_t)-1);
             continue;
         }
@@ -442,11 +419,12 @@ static long unix_send_wait(socket_t *s, const uint8_t *kb, size_t len, int nonbl
 static long unix_dgram_user(socket_t *s, const void *buf, size_t len, int nonblock, int kind,
                             const uint8_t *ka, uint32_t addrlen);   /* below, by the name registry */
 
-/* An AF_UNIX datagram socket with no peer object (not a socketpair, not
- * seqpacket) sends by name, as Linux's do. */
+/* An AF_UNIX datagram socket with no peer object (not a socketpair, or one that
+ * let its peer go; not seqpacket) sends by name, as Linux's do. */
 static int unix_by_name(const socket_t *s)
 {
-    return s->domain == AF_UNIX && s->type == SOCK_DGRAM && !s->unix_seqpacket && !s->unix_peer;
+    return s->domain == AF_UNIX && s->type == SOCK_DGRAM && !s->unix_seqpacket &&
+           (!s->unix_peer || s->unix_peer_left);
 }
 
 static long unix_send_user(socket_t *s, const void *buf, size_t len, int nonblock, int kind)
@@ -1100,7 +1078,7 @@ static net_namespace_t *unix_reg_ns(net_namespace_t *ns, const char *path)
     return path[0] ? &init_net_ns : ns;
 }
 
-static socket_t *unix_reg_find_locked(net_namespace_t *ns, const unix_key_t *k)
+static unix_bind_t *unix_reg_entry_locked(net_namespace_t *ns, const unix_key_t *k)
 {
     ns = unix_reg_ns(ns, k->path);
     unix_bind_t *unix_reg = ns->unix_reg;
@@ -1108,22 +1086,19 @@ static socket_t *unix_reg_find_locked(net_namespace_t *ns, const unix_key_t *k)
         unix_bind_t *b = &unix_reg[i];
         if (!b->sock || !b->pathlen) continue;
         if (k->ino && b->ino) {
-            if (b->ino == k->ino && b->sdev == k->sdev) return b->sock;
+            if (b->ino == k->ino && b->sdev == k->sdev) return b;
             continue;
         }
         if (b->pathlen == k->pathlen && memcmp(b->path, k->path, (size_t)k->pathlen) == 0)
-            return b->sock;
+            return b;
     }
     return NULL;
 }
 
-static socket_t *unix_reg_find(net_namespace_t *ns, const char *path, int pathlen)
+static socket_t *unix_reg_find_locked(net_namespace_t *ns, const unix_key_t *k)
 {
-    unix_key_t k = unix_key(path, pathlen);
-    uint64_t f = spin_lock_irq(&unix_reg_lock);
-    socket_t *found = unix_reg_find_locked(ns, &k);
-    spin_unlock_irq(&unix_reg_lock, f);
-    return found;
+    unix_bind_t *b = unix_reg_entry_locked(ns, k);
+    return b ? b->sock : NULL;
 }
 
 /* The socket a datagram name is bound to, held (sock_put); NULL with *err set:
@@ -1266,38 +1241,38 @@ static int unix_reg_slot_locked(net_namespace_t *ns, uint64_t *f)
     }
 }
 
-static int unix_reg_add(const char *path, int pathlen, socket_t *s)
+/* s takes a name. The name and the registry's entry for it come together, under
+ * the lock: a socket has one of each however many bind()s on it run at once, and
+ * an abstract name has one socket. (Two at once left two entries, and the close
+ * took one: the other named a socket that was gone.) A path is its file's name,
+ * and the caller made that file just now: a socket that would still answer to it
+ * had a file with this inode number before, unlinked since. It keeps its entry
+ * until it closes but answers to nothing more. The same path under another root
+ * is another file, and keeps its socket. -EINVAL: s has a name; -EADDRINUSE:
+ * another socket has this one. */
+static int unix_reg_add(socket_t *s, const char *path, int pathlen)
 {
     net_namespace_t *ns = unix_reg_ns(s->net_ns, path);
-    unix_key_t k = unix_key(path, pathlen);   /* the socket file just made */
+    unix_key_t k = unix_key(path, pathlen);
+    int file = path[0] == '/';
     uint64_t f = spin_lock_irq(&unix_reg_lock);
-    int slot = unix_reg_slot_locked(ns, &f);
-    if (slot >= 0) {
+    int slot = unix_reg_slot_locked(ns, &f);   /* may drop the lock: the checks come after it */
+    int r = slot < 0 ? -ENOMEM                 /* there is no limit, only memory */
+          : s->unix_path_len ? -EINVAL
+          : !file && unix_reg_entry_locked(ns, &k) ? -EADDRINUSE : 0;
+    if (!r) {
+        for (unix_bind_t *b; file && (b = unix_reg_entry_locked(ns, &k)); b->pathlen = 0, b->ino = 0) {}
         unix_bind_t *b = &ns->unix_reg[slot];
         memcpy(b->path, path, (size_t)pathlen);
         b->pathlen = pathlen;
         b->sock    = s;
         b->sdev    = k.sdev;
         b->ino     = k.ino;
+        s->unix_bound = 1;
+        unix_name_set(s, path, pathlen);
     }
     spin_unlock_irq(&unix_reg_lock, f);
-    return slot >= 0 ? 0 : -12; /* ENOMEM: there is no limit, only memory */
-}
-
-/* Sockets registered under path keep their slot (their close frees it) but
- * answer to no name any more. */
-static void unix_reg_unname(net_namespace_t *ns, const char *path, int pathlen)
-{
-    ns = unix_reg_ns(ns, path);
-    uint64_t f = spin_lock_irq(&unix_reg_lock);
-    for (int i = 0; i < ns->unix_reg_cap; i++) {   /* by the name: their file is gone */
-        unix_bind_t *b = &ns->unix_reg[i];
-        if (b->sock && b->pathlen == pathlen && memcmp(b->path, path, (size_t)pathlen) == 0) {
-            b->pathlen = 0;
-            b->ino = 0;
-        }
-    }
-    spin_unlock_irq(&unix_reg_lock, f);
+    return r;
 }
 
 static void unix_reg_remove(socket_t *s)
@@ -1554,9 +1529,7 @@ static long sys_bind(int fd, const void *uaddr, uint32_t addrlen)
         memset(&su, 0, sizeof(su));   /* a short addrlen leaves the rest as stack bytes */
         uint32_t copylen = addrlen < sizeof(su) ? addrlen : sizeof(su);
         if (copy_from_user(&su, uaddr, copylen) != 0) return -EFAULT;
-        /* a second bind would leave the first registry slot behind at close,
-         * pointing at the freed socket */
-        if (s->unix_path_len > 0) return -EINVAL;
+        if (unix_name_len(s)) return -EINVAL;   /* one name for life (unix_reg_add decides between two at once) */
         int pathlen;
         if (su.sun_path[0] == '\0') {
             /* abstract namespace: name is sun_path[0..addrlen-3], includes \0 */
@@ -1569,7 +1542,6 @@ static long sys_bind(int fd, const void *uaddr, uint32_t addrlen)
         int pr = unix_path_reachable(&su, 0);
         if (pr) return pr;
         int made = su.sun_path[0] == '/';
-        if (!made && unix_reg_find(s->net_ns, su.sun_path, pathlen)) return -EADDRINUSE;
         /* The name is a file, as on Linux, and making it is the bind's
          * permission check: no bind takes over an existing name (also not one
          * a closed socket left: EADDRINUSE until it is unlinked) or puts one
@@ -1579,16 +1551,8 @@ static long sys_bind(int fd, const void *uaddr, uint32_t addrlen)
             if (mr == -EEXIST) return -EADDRINUSE;
             if (mr) return mr;
         }
-        memcpy(s->unix_path, su.sun_path, (size_t)pathlen);
-        s->unix_path_len = pathlen;
-        /* The file is new, so a socket still registered under this path lost
-         * its name when that file was unlinked: it no longer answers to it. */
-        if (made) unix_reg_unname(s->net_ns, su.sun_path, pathlen);
-        int r = unix_reg_add(s->unix_path, pathlen, s);
-        if (r) {
-            s->unix_path_len = 0;
-            if (made) vfs_unlink(su.sun_path);
-        }
+        int r = unix_reg_add(s, su.sun_path, pathlen);
+        if (r && made) vfs_unlink(su.sun_path);
         return r;
     }
 
@@ -1670,8 +1634,8 @@ static long connect_unix(socket_t *s, const void *uaddr, uint32_t addrlen, int n
     memset(&su, 0, sizeof(su));   /* a short addrlen leaves the rest as stack bytes */
     uint32_t copylen = addrlen < sizeof(su) ? addrlen : sizeof(su);
     if (copy_from_user(&su, uaddr, copylen) != 0) return -EFAULT;
-    /* a replaced peer would keep pointing here after this socket is freed */
-    if (s->unix_peer) return -EISCONN;
+    int dgram = s->type == SOCK_DGRAM && !s->unix_seqpacket;
+    if (s->unix_peer && !dgram) return -EISCONN;
     if (s->tcp_state == TCP_LISTEN) return -EINVAL;
     int pathlen;
     if (su.sun_path[0] == '\0') {
@@ -1682,13 +1646,14 @@ static long connect_unix(socket_t *s, const void *uaddr, uint32_t addrlen, int n
     }
     int pr = unix_path_reachable(&su, 1);
     if (pr) return pr;
-    if (s->type == SOCK_DGRAM && !s->unix_seqpacket) {   /* by name: only where send() goes, as Linux */
+    if (dgram) {   /* by name: only where send() goes, as Linux */
         int err = 0;
         socket_t *t = unix_dgram_target(s, su.sun_path, pathlen, &err);
         if (!t) return err;
         sock_put(t);
         memcpy(s->unix_dst, su.sun_path, (size_t)pathlen);
         s->unix_dst_len = (uint8_t)pathlen;
+        s->unix_peer_left = 1;   /* a pair's end too: it sends there now */
         return 0;
     }
 
@@ -1697,8 +1662,8 @@ static long connect_unix(socket_t *s, const void *uaddr, uint32_t addrlen, int n
     if (!peer) return -ENOMEM;
     if (sock_own(peer) != 0) { sock_free(peer); return -ENOMEM; }
 
-    /* The listener stays valid only while the registry lock is held: its
-     * close unregisters under this lock before freeing it. */
+    /* The listener is found under the registry lock, which its close takes to
+     * unregister it, and is held for whatever is done past that lock. */
     unix_key_t lk = unix_key(su.sun_path, pathlen);
     uint64_t rf;
     socket_t *ls;
@@ -1730,24 +1695,33 @@ static long connect_unix(socket_t *s, const void *uaddr, uint32_t addrlen, int n
         sock_put(ls);
         if (task_has_actionable_signal()) { sock_free(peer); return -EINTR; }
     }
+    /* the server's side is whole before the link shows it to our threads; a
+     * listen() on s looks at its peer under this lock too */
     peer->unix_seqpacket = s->unix_seqpacket;
-    peer->unix_peer = s;
-    s->unix_peer    = peer;
-    /* SO_PEERCRED both ways: the server side sees us, we see the listener */
-    unix_cred_take(&peer->pc);
+    peer->tcp_state = TCP_ESTABLISHED;
+    unix_name_set(peer, ls->unix_path, ls->unix_path_len);   /* its listener's: what getpeername() tells the client */
+    unix_cred_take(&peer->pc);   /* SO_PEERCRED both ways: it sees us, we see the listener */
     peer->pc_set = 1;
+    int lr = s->tcp_state == TCP_LISTEN ? -EINVAL : unix_link(s, peer);
+    if (lr) {
+        spin_unlock_irq(&unix_reg_lock, rf);
+        sock_free(peer);
+        return lr;
+    }
     s->pc = ls->own;
     if (s->pc.groups) atomic_fetch_add32(&s->pc.groups->refs, 1);
     s->pc_set = 1;
-    peer->tcp_state = TCP_ESTABLISHED;
-    s->tcp_state    = TCP_ESTABLISHED;
+    s->tcp_state = TCP_ESTABLISHED;
 
     /* enqueue peer onto listener's accept queue */
     uint64_t f = spin_lock_irq(&ls->recv_lock);
     sock_acceptq_add_locked(ls, peer);
     spin_unlock_irq(&ls->recv_lock, f);
+    sock_hold(ls);
     spin_unlock_irq(&unix_reg_lock, rf);
     wake_up(&ls->accept_wq);
+    sock_notify(ls);   /* a server that polls its listener: it heard of a client up to 100 ms late */
+    sock_put(ls);
     return 0;
 }
 
@@ -3339,8 +3313,7 @@ static long sock_name_unix(const socket_t *s, void *uaddr, uint32_t *ulen)
     sockaddr_un_t su;
     memset(&su, 0, sizeof(su));
     su.sun_family = AF_UNIX;
-    uint32_t pl = s ? (uint32_t)s->unix_path_len : 0;
-    if (pl > sizeof(su.sun_path)) pl = sizeof(su.sun_path);
+    uint32_t pl = s ? (uint32_t)unix_name_len(s) : 0;
     if (pl) memcpy(su.sun_path, s->unix_path, pl);
     return sock_name_put_u(uaddr, &su, (uint32_t)sizeof(su.sun_family) + pl, ulen);
 }
@@ -3386,7 +3359,7 @@ static long sys_getpeername(int fd, void *uaddr, uint32_t *addrlen)
     if (!s) return sock_fd_err(fd);
     if (s->domain == AF_NETLINK) return nl_name_to_user(s, uaddr, addrlen, 1);
     if (s->domain == AF_UNIX) {
-        if (!s->unix_peer) return -ENOTCONN;
+        if (!s->unix_peer || s->unix_peer_left) return -ENOTCONN;
         return sock_name_unix(s->unix_peer, uaddr, addrlen);
     }
     /* no peer: ENOTCONN, as Linux. An unconnected UDP socket answered
@@ -4063,15 +4036,20 @@ static long sys_listen(int fd, int bl)
     sock_cred_t cred;
     unix_cred_take(&cred);
     uint64_t rf = spin_lock_irq(&unix_reg_lock);   /* a connect copies it under this lock */
+    if (s->domain == AF_UNIX && s->unix_peer) {    /* another thread connected it meanwhile */
+        spin_unlock_irq(&unix_reg_lock, rf);
+        groups_put(cred.groups);
+        return -EINVAL;
+    }
     group_list_t *was = s->own.groups;
     s->own = cred;
-    spin_unlock_irq(&unix_reg_lock, rf);
-    groups_put(was);
     if (s->domain == AF_UNIX) {
         s->backlog   = sock_backlog_of(bl);
         s->tcp_state = TCP_LISTEN;
-        return 0;
     }
+    spin_unlock_irq(&unix_reg_lock, rf);
+    groups_put(was);
+    if (s->domain == AF_UNIX) return 0;
     /* never bound: Linux binds it to the wildcard and a free port (inet_autobind) */
     if (!s->local_port && !(s->local_port = free_port(s, s->domain))) return -EADDRINUSE;
     return tcp_listen(s, bl);
@@ -4129,18 +4107,9 @@ static long sys_accept4(int fd, void *ua, uint32_t *al, int fl)
     }
 
     int nfd = sock_to_fd(ns, fl & (SOCK_CLOEXEC | SOCK_NONBLOCK));
-    if (nfd < 0) { sock_free(ns); return nfd; }
+    if (nfd < 0) { sock_acceptq_untake(ls, ns); return nfd; }   /* no descriptor for it: it stays queued, as on Linux */
     if (nr) { vfs_close(nfd); return nr; }
     return nfd;
-}
-
-static void unix_wake_reader(socket_t *s)
-{
-    uint64_t f = spin_lock_irq(&s->recv_lock);
-    process_t *w = s->recv_waiter;
-    s->recv_waiter = NULL;
-    spin_unlock_irq(&s->recv_lock, f);
-    if (w) task_wake(w);
 }
 
 /* struct mmsghdr: a msghdr and how many bytes went through it. glibc's resolver

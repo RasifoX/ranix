@@ -6,6 +6,7 @@
 #define _KERNEL_NET_SOCKET_H
 
 #include <uapi/types.h>
+#include <kernel/lib/string.h>
 #include <kernel/net/net.h>
 #include <kernel/sync.h>
 
@@ -243,14 +244,24 @@ typedef struct socket {
     struct sk_filter *filter;   /* SO_ATTACH_FILTER (classic BPF), under recv_lock; packet sockets run it */
     uint8_t   filter_locked;    /* SO_LOCK_FILTER: no attach or detach any more */
 
-    /* AF_UNIX: peer socket for socketpair() and path-based connections */
+    /* AF_UNIX: the other end of a connection, from connect() or socketpair().
+     * Set once (unix_link), and each end holds a reference on the other until it
+     * closes itself (unix_close). So a call that has s open may use s->unix_peer
+     * without a lock or a reference of its own, also after that end closed:
+     * unix_closed says so then, and nothing is queued on it any more. */
     struct socket *unix_peer;
+    uint8_t        unix_closed;     /* this end closed; set under its recv_lock */
+    uint8_t        unix_peer_left;  /* a datagram end that sends to its peer no more: the peer closed
+                                     * and a send said so, or connect() named another */
     char           unix_dst[108];   /* a datagram socket connect()ed by name: where send() goes */
     uint8_t        unix_dst_len;
     int            unix_rd_eof;   /* shutdown: reads end once the queue drains */
     int            unix_wr_shut;  /* shutdown: sends fail */
-    char           unix_path[108];  /* bound path; [0]=='\0' → abstract namespace */
-    int            unix_path_len;   /* 0 = not bound, >0 = length of unix_path */
+    /* its name, for life once it has one (unix_name_set): from bind(), or for the
+     * end accept() gives its listener's; [0]=='\0' → abstract namespace */
+    char           unix_path[108];
+    int            unix_path_len;   /* 0 = no name, >0 = length of unix_path (unix_name_len) */
+    uint8_t        unix_bound;      /* the name registry has an entry for it, from its own bind() */
     /* SO_PEERCRED, SO_PEERGROUPS, SO_PEERPIDFD: the peer's credentials, fixed
      * when the connection was made (connect, socketpair), like Linux. own:
      * this end's, set at listen() so a connecting client can be given the
@@ -307,11 +318,32 @@ int      packet_ring_readable(socket_t *s);
 void     packet_ring_free(socket_t *s);
 int       net_dev_ifindex(struct netdev *dev);   /* 1-based, in its namespace; 0 if gone */
 void      sock_put(socket_t *s);    /* refcount--; frees the socket at 0 (NULL-safe) */
+/* AF_UNIX connections (unix_peer above) */
+int       unix_link(socket_t *s, socket_t *fresh);   /* make them peers; -EISCONN when s has one */
+void      unix_close(socket_t *s);   /* s closes: its peer sees the end, its unread data goes */
+void      unix_wake_reader(socket_t *s);
+/* s gets its name; whoever sees the length sees the whole of it */
+static inline void unix_name_set(socket_t *s, const char *name, int len)
+{
+    memcpy(s->unix_path, name, (size_t)len);
+    __atomic_store_n(&s->unix_path_len, len, __ATOMIC_RELEASE);
+}
+static inline int unix_name_len(const socket_t *s)
+{
+    return __atomic_load_n(&s->unix_path_len, __ATOMIC_ACQUIRE);
+}
+/* s has a peer that is still open */
+static inline int unix_peer_open(const socket_t *s)
+{
+    const socket_t *p = __atomic_load_n(&s->unix_peer, __ATOMIC_ACQUIRE);
+    return p && !__atomic_load_n(&p->unix_closed, __ATOMIC_ACQUIRE);
+}
 /* The listen queue, one model for TCP and AF_UNIX streams: */
 extern int net_somaxconn;                           /* net.core.somaxconn */
 int       sock_backlog_of(int backlog);              /* listen()'s argument as kept */
 int       sock_acceptq_full(const socket_t *ls);     /* no room for one more */
 void      sock_acceptq_add_locked(socket_t *ls, socket_t *c);   /* ls->recv_lock held */
+void      sock_acceptq_untake(socket_t *ls, socket_t *c);       /* taken and not accepted: the next one again */
 socket_t *sock_acceptq_take_locked(socket_t *ls);    /* ls->recv_lock held; NULL if empty */
 socket_t *sock_acceptq_detach_locked(socket_t *ls);  /* the whole list, emptied */
 

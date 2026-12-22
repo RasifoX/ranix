@@ -1001,6 +1001,8 @@ check "c-shmid"            "OK"                 "$(timeout 60 /bin/test_shmid 2>
 check "c-mmaprace"         "OK"                 "$(timeout 120 /bin/test_mmaprace 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-overcommit"       "OK"                 "$(timeout 60 /bin/test_overcommit 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-unixdgwake"       "OK"                 "$(timeout 60 /bin/test_unixdgwake /tmp 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+check "c-unixclose"        "OK"                 "$(timeout 60 /bin/test_unixclose 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+check "c-unixname"        "OK"                 "$(timeout 20 /bin/test_unixname 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-writemapfault"    "OK"                 "$(timeout 90 /bin/test_writemapfault /mnt2 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 # a rate-limited line's summary shows the text, not its format ("%s" reached a tester's screen);
 # an unknown key prints sysrq's help, one line in KERN_CONT pieces (" %s"): the limiter keeps or
