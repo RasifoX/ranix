@@ -6563,6 +6563,11 @@ int vfs_remove(const char *path, int want_dir)
 /* write a file from kernel data without going through the fd table */
 int vfs_kernel_install(const char *path, const void *data, size_t len)
 {
+	return vfs_kernel_install_step(path, data, len, len, NULL);
+}
+
+int vfs_kernel_install_step(const char *path, const void *data, size_t len, size_t step, void (*passed)(const void *upto))
+{
 	const char *fname;
 	char *dir_path = vfs_parent_alloc(path, &fname);
 	if (!dir_path) return -ENOMEM;
@@ -6584,9 +6589,15 @@ int vfs_kernel_install(const char *path, const void *data, size_t len)
 	f.pos   = 0;
 	f.flags = O_WRONLY;
 
-	if (vfs_kwrite(&f, data, len) == (ssize_t)len) return 0;
-	vfs_unlink(path);   /* a part of the file is no file, and its pages go back */
-	return -1;
+	for (size_t at = 0, n; at < len; at += n) {
+		n = len - at < step ? len - at : step;
+		if (vfs_kwrite(&f, (const char *)data + at, n) != (ssize_t)n) {
+			vfs_unlink(path);   /* a part of the file is no file, and its pages go back */
+			return -1;
+		}
+		if (passed) passed((const char *)data + at + n);
+	}
+	return 0;
 }
 
 int vfs_symlink(const char *target, const char *linkpath)

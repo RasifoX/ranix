@@ -14,6 +14,7 @@
 
 uint64_t boot_initrd_start = 0;
 uint64_t boot_initrd_size  = 0;
+int      boot_initrd_in_ram;
 
 struct cpio_newc_header {
     char c_magic[6];
@@ -54,12 +55,33 @@ static void inode_apply_meta(const char *path, uint32_t uid, uint32_t gid, uint3
 
 /* A file that would leave the kernel less than this to run on is left out:
  * an initramfs bigger than memory then boots without it, instead of starving
- * everything after it. max(16 MB, 1/32 of memory), in pages. */
+ * everything after it. In pages: 1/8 of a small memory, 16 MB from 128 MB on,
+ * 1/32 of a large one. (16 MB at least left every file out of a 16 MB machine.) */
 static uint64_t initrd_reserve_pages(void)
 {
-    uint64_t r = buddy_total_pages() / 32, min = (16ULL << 20) / PAGE_SIZE;
+    uint64_t all = buddy_total_pages(), r = all / 32, min = (16ULL << 20) / PAGE_SIZE;
+    if (min > all / 8) min = all / 8;
     return r > min ? r : min;
 }
+
+/* The archive's own pages go to the allocator as the reading passes them, also
+ * inside a file: memory holds each file once, not the archive and the files, so
+ * an initramfs boots in half of what it took and leaves nothing behind. The
+ * first and the last page may hold something else the boot loader put there;
+ * they stay. upto: a direct-map address, everything before it has been read. */
+#define INITRD_STEP (64 * 1024)
+static uint64_t initrd_given;
+static void initrd_give_back(uint64_t upto)
+{
+    if (!boot_initrd_in_ram) return;
+    uint64_t pa = VIRT_TO_PHYS(upto) & PAGE_MASK;
+    if (!initrd_given) initrd_given = (boot_initrd_start + PAGE_SIZE - 1) & PAGE_MASK;
+    if (pa <= initrd_given) return;
+    pmm_free_region(initrd_given, pa - initrd_given);
+    initrd_given = pa;
+}
+
+static void initrd_passed(const void *upto) { initrd_give_back((uint64_t)(uintptr_t)upto); }
 
 static unsigned long skipped_files, skipped_bytes;
 static unsigned long initrd_files;            /* installed, for initrd_panic_note */
@@ -68,18 +90,14 @@ static int initrd_bad_magic;
 static void install(const char *path, const uint8_t *data, unsigned int len,
                     uint32_t mode, uint32_t uid, uint32_t gid)
 {
-    /* CPIO contains full paths like "bin/sh". Prepend "/" if missing */
+    /* CPIO contains full paths like "bin/sh": "/" goes before it if missing. A
+     * copy always: the page the name is in may be gone once the data is read. */
     char fullpath[256];
-    if (path[0] != '/') {
-        fullpath[0] = '/';
-        int i = 0;
-        while (path[i] && i < 254) {
-            fullpath[i+1] = path[i];
-            i++;
-        }
-        fullpath[i+1] = '\0';
-        path = fullpath;
-    }
+    int n = 0;
+    if (path[0] != '/') fullpath[n++] = '/';
+    for (; *path && n < 255; path++) fullpath[n++] = *path;
+    fullpath[n] = '\0';
+    path = fullpath;
 
     if ((mode & 0170000) == 0040000) {
         vfs_mkdir(path, mode & 0777);
@@ -91,12 +109,14 @@ static void install(const char *path, const uint8_t *data, unsigned int len,
         vfs_symlink(target, path);
     } else if ((mode & 0170000) == 0100000) {
         uint64_t pages = ((uint64_t)len + PAGE_SIZE - 1) / PAGE_SIZE;
+        /* given back as it is read, the archive makes room for the file itself */
+        if (boot_initrd_in_ram && pages > 2 * INITRD_STEP / PAGE_SIZE) pages = 2 * INITRD_STEP / PAGE_SIZE;
         if (pmm_free_pages() < pages + initrd_reserve_pages()) {
             skipped_files++;
             skipped_bytes += len;
             return;
         }
-        if (vfs_kernel_install(path, data, len) != 0)
+        if (vfs_kernel_install_step(path, data, len, INITRD_STEP, initrd_passed) != 0)
             kprintf(KERN_ERR "initrd: failed to install file: %s\n", path);
     }
     inode_apply_meta(path, uid, gid, mode);
@@ -168,7 +188,9 @@ void initrd_init(void)
         /* Next header is after data, rounded up to 4 bytes */
         ptr = data_offset + filesize;
         ptr = (ptr + 3) & ~3ULL;
+        initrd_give_back(ptr < end ? ptr : end);
     }
+    initrd_give_back(end);
 
     initrd_files = nfiles - skipped_files;
     kprintf(KERN_INFO "initrd: %lu files, %lu bytes\n", nfiles - skipped_files, nbytes - skipped_bytes);

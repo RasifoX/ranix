@@ -18,6 +18,7 @@ extern char     __kernel_phys_start, __kernel_rodata_phys, __kernel_rodata_phys_
 extern uint64_t _dtb_ptr;                        /* boot.S: device tree from firmware */
 extern uint64_t boot_initrd_start;               /* initramfs found by the boot code */
 extern uint64_t boot_initrd_size;
+extern int      boot_initrd_in_ram;              /* all of it lies in RAM the kernel owns (bootmem.c) */
 
 void initrd_init(void);
 void initrd_panic_note(void);                    /* the initramfs, in a line for the panic screen */

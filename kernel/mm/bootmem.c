@@ -118,7 +118,9 @@ void setup_physical_memory(uint64_t fb_phys, uint64_t fb_size, board_config_t *c
 	bootmem_reserve(0, kernel_end);
 	arch_bootmem_low(ram);
 	bootmem_reserve(fb_phys, fb_size);
+	uint64_t had = bootmem_left(), at0 = boot_initrd_start & ~(uint64_t)(PAGE_SIZE - 1);
 	bootmem_reserve(boot_initrd_start, boot_initrd_size);
+	boot_initrd_in_ram = had - bootmem_left() == page_up(boot_initrd_start + boot_initrd_size) - at0;
 	bootmem_reserve(fdt_get_phys(), fdt_get_size());
 	board_get_reserved(&rsv, &rsv_sz);   /* the boot loader's information, on x86_64 */
 	bootmem_reserve(rsv, rsv_sz);

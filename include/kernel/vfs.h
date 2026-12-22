@@ -890,6 +890,10 @@ void       pipe_release(vfs_file_t *end, int write, uint8_t *run, size_t n);
 int        vfs_unlink(const char *path);
 int        vfs_remove(const char *path, int want_dir);   /* unlink (0) / rmdir (1), the kind checked by the fs where it can */
 int        vfs_kernel_install(const char *path, const void *data, size_t len);
+/* the same, written step bytes at a time; passed (NULL: none) is told after each
+ * up to where data has been read, and may give what lies before it away */
+int        vfs_kernel_install_step(const char *path, const void *data, size_t len, size_t step,
+                                   void (*passed)(const void *upto));
 int        vfs_symlink(const char *target, const char *linkpath);
 
 int        vfs_stat(const char *path, vfs_stat_t *out);

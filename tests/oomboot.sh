@@ -1,11 +1,12 @@
 #!/bin/bash
 # SPDX-FileCopyrightText: 2026 RasifoX
 # SPDX-License-Identifier: EUPL-1.2
-# An initramfs bigger than memory must not take the kernel down. The boot
-# initramfs gets a file that cannot fit next to its own archive in a 768 MB
-# machine; the kernel leaves that file out, says so, and boots: /test.sh runs.
-# Before, the half-written file kept every page it got, init could not even be
-# read in, and the boot ended in a panic.
+# An initramfs that does not fit in memory twice must not take the kernel down.
+# The boot initramfs gets a file that cannot lie next to its own archive in a
+# 768 MB machine; the kernel gives the archive's pages back as it reads them, so
+# the file fits after all, and boots: /test.sh runs and finds it. Before, the file
+# was left out; before that the half-written file kept every page it got, init
+# could not even be read in, and the boot ended in a panic.
 #
 # Usage: ARCH=x86_64 bash tests/oomboot.sh   (after make ARCH=x86_64 initramfs build/ranix.elf)
 set -u
@@ -26,8 +27,8 @@ rm -f "$LOG"
 timeout 300 $QEMU -smp 2 -m 768M -display none -no-reboot -serial file:"$LOG" -boot d -cdrom "$B/oom.iso" || true
 rm -rf "$B"
 grep -a "initrd:" "$LOG" | grep -v "buddy out of memory" | head -3
-if grep -aq "OOMBOOT-OK" "$LOG" && ! grep -aq "kernel panic" "$LOG"; then
-	echo "[oomboot] PASS: booted, the file that did not fit was left out"
+if grep -aq "OOMBOOT-OK" "$LOG" && grep -aq "OOMBOOT-FILLER-PRESENT" "$LOG" && ! grep -aq "kernel panic" "$LOG"; then
+	echo "[oomboot] PASS: booted, with the file that does not fit beside its archive"
 	exit 0
 fi
 grep -a -E "stop |where |who " "$LOG" | head -3
