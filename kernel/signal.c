@@ -234,7 +234,7 @@ void signal_sender(process_t *t, pid_t *pid, uid_t *uid)
 
 void task_signal(process_t *p, int sig)
 {
-	if (!p || sig <= 0 || sig > NSIG) return;
+	if (!p || sig <= 0 || sig > NSIG || p->kthread) return;   /* see target_refuses_locked */
 	uint64_t f = spin_lock_irq(&sched_lock);
 	p->sig_pending |= SIG_BIT(sig);
 	if (sig == SIGKILL && !p->kill_posted_at) p->kill_posted_at = kernel_ticks ? kernel_ticks : 1;
@@ -269,9 +269,12 @@ int task_is_ns_init(process_t *t)
  * SIGSTOP reach a namespace's init only from outside it (an ancestor
  * namespace) or from the kernel. Every other signal its handler leaves at
  * SIG_DFL is dropped on delivery (init_ignores). Ctrl-C on the modem's
- * console killed init=/bin/sh and panicked. */
-static int init_refuses_locked(process_t *s, process_t *t, int sig)
+ * console killed init=/bin/sh and panicked.
+ * A kernel thread takes no signal at all, whoever sends it (Linux has them
+ * ignore every one): it never returns to user space to have one delivered. */
+static int target_refuses_locked(process_t *s, process_t *t, int sig)
 {
+	if (t->kthread) return 1;
 	if ((sig != SIGKILL && sig != SIGSTOP) || !s || !task_is_ns_init(t)) return 0;
 	return task_pid_nr_ns(s, t->pid_ns) != 0;   /* the sender is inside */
 }
@@ -280,7 +283,7 @@ int task_signal_info(process_t *p, int sig, int si_code, pid_t si_pid,
                      uid_t si_uid, uint64_t si_value, int thread_directed)
 {
 	if (!p || sig <= 0 || sig > NSIG) return -EINVAL;
-	if (init_refuses_locked(task_current(), p, sig)) return 0;   /* as Linux: no error */
+	if (target_refuses_locked(task_current(), p, sig)) return 0;   /* as Linux: no error */
 
 	/* Standard signals coalesce — the bitmask is sufficient and the siginfo is
 	 * synthesized on delivery. Only RT signals queue. */
@@ -365,7 +368,7 @@ static process_t *group_pick_locked(process_t *p, uint64_t bit)
 
 void task_signal_group(process_t *leader, int sig)
 {
-	if (!leader || sig <= 0 || sig > NSIG) return;
+	if (!leader || sig <= 0 || sig > NSIG || leader->kthread) return;
 	uint64_t f = spin_lock_irq(&sched_lock);
 	process_t *target = group_pick_locked(leader, SIG_BIT(sig));
 	target->sig_pending |= SIG_BIT(sig);
@@ -457,7 +460,7 @@ void task_signal_pgrp(pid_t pgrp, int sig)
 	uint64_t f = spin_lock_irq(&sched_lock);
 	process_t *sentinel = proctab[0];
 	for (process_t *t = sentinel->next; t && t != sentinel; t = t->next) {
-		if (t->pgrp != pgrp || init_refuses_locked(task_current(), t, sig)) continue;
+		if (t->pgrp != pgrp || target_refuses_locked(task_current(), t, sig)) continue;
 		process_t *x = pgrp_member_target_locked(t, sig);
 		if (!x) continue;
 		x->sig_pending |= SIG_BIT(sig);
@@ -533,7 +536,7 @@ void task_signal_pgrp_as(const struct sig_creds *c, pid_t pgrp, int sig)
 	process_t *sentinel = proctab[0];
 	for (process_t *t = sentinel->next; t && t != sentinel; t = t->next) {
 		if (t->pgrp != pgrp) continue;
-		if (!sig_creds_may_send(c, t) || init_refuses_locked(task_current(), t, sig)) continue;
+		if (!sig_creds_may_send(c, t) || target_refuses_locked(task_current(), t, sig)) continue;
 		process_t *x = pgrp_member_target_locked(t, sig);
 		if (!x) continue;
 		x->sig_pending |= SIG_BIT(sig);
@@ -578,7 +581,7 @@ int task_kill_many(process_t *s, pid_t pgrp, int sig)
 		seen++;
 		if (!signal_may_send(s, t, sig)) continue;
 		sent++;
-		process_t *x = sig && !init_refuses_locked(s, t, sig) ? pgrp_member_target_locked(t, sig) : NULL;
+		process_t *x = sig && !target_refuses_locked(s, t, sig) ? pgrp_member_target_locked(t, sig) : NULL;
 		if (x) {
 			sig_from_note_locked(x, sig, SI_USER, sig_sender_pid(who, t),
 			                     (uid_t)from_kuid(t->user_ns, s->uid), 0);
@@ -1153,7 +1156,7 @@ static int sig_take_next(process_t *p, sigqueue_t *si)
 /* The other half of SIGNAL_UNKILLABLE: a namespace's init does not die, stop
  * or dump of a signal it left at SIG_DFL, unless the kernel forced it (a
  * fault: init's SIGSEGV still ends it, and the system with it). SIGKILL and
- * SIGSTOP got here only from outside (init_refuses_locked). */
+ * SIGSTOP got here only from outside (target_refuses_locked). */
 static int init_ignores(process_t *p, int sig, void (*handler)(int))
 {
 	return !handler && sig != SIGKILL && sig != SIGSTOP && p->fault_sig != sig && task_is_ns_init(p);
