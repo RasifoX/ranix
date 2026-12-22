@@ -1181,6 +1181,8 @@ void signal_dispatch(arch_context_t *tf)
 		p->sig_mask = p->sig_saved_mask;
 		p->sig_mask_saved = 0;
 	}
+	/* last: any stop above may be where the tracer asked for a step */
+	ptrace_apply_singlestep(tf);
 }
 
 /* siginfo_t as the ABI lays it out (asm/signal.h may move these): signo at 0,
@@ -1377,9 +1379,6 @@ static int signal_dispatch_one(arch_context_t *tf)
 
 	/* Catch a kernel-stack overflow in the same trap that caused it. */
 	kstack_check();
-
-	/* (Re)arm single-step TF on this user return, independent of signals. */
-	ptrace_apply_singlestep(tf);
 
 	if (p->group_exiting) task_exit();
 	/* children the process ignored, gone. The count is on its sighand: read

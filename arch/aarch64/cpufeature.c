@@ -139,6 +139,7 @@ int cpu_emulate_mrs(arch_context_t *tf, uint32_t insn)
 			v = id_safe[i] | (i == PFR0 ? PFR0_EL0_EL1_64 : 0);
 	if (rt != 31) tf->regs[rt] = v;
 	tf->elr += 4;
+	tf->spsr &= ~PSTATE_SS;      /* and a tracer's step over it is done */
 	return 1;
 }
 

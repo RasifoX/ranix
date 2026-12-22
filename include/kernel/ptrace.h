@@ -9,6 +9,11 @@
 
 #include <kernel/proc.h>
 
+/* process_t.single_step */
+#define STEP_NONE  0
+#define STEP_BEGUN 1      /* it went to user mode for it: the instruction may be done */
+#define STEP_NEW   2      /* the tracer asked after that */
+
 int  ptrace_trap(int si_code);
 void ptrace_apply_singlestep(arch_context_t *ctx);
 int  ptrace_signal_stop(arch_context_t *ctx, int sig, sigqueue_t *q);

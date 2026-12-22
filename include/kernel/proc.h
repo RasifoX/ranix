@@ -391,7 +391,7 @@ typedef struct process {
 	uint64_t        ptrace_msg;           /* PTRACE_GETEVENTMSG */
 	sigqueue_t      ptrace_si;            /* PTRACE_GETSIGINFO */
 	int             ptrace_stop_sig;      /* WSTOPSIG for the current ptrace-stop (0 → SIGTRAP) */
-	int             single_step;          /* PTRACE_SINGLESTEP: trap after each insn (TF on user return) */
+	int             single_step;          /* PTRACE_SINGLESTEP: a trap after one instruction (STEP_*, kernel/ptrace.h) */
 	void           *uctx;                 /* last trap frame entered from ring3 (ptrace task_pt_regs) */
 	uint32_t       *clear_child_tid;
 	struct futex_q *pi_wait;              /* the PI futex it is blocked on (futex_lock) */

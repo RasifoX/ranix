@@ -132,15 +132,15 @@ int ptrace_trap(int si_code)
 }
 
 /* Applied at every return to user mode (from signal_dispatch and exc_dispatch):
- * the single-step state is a per-process flag, not a saved-frame bit, so it
- * survives the scheduler's context save/restore across the ptrace stop. TF is
- * (re)set on whatever frame is about to iret to user — Linux's TIF_SINGLESTEP
- * model; the arch sets its own step bit (aarch64 software-step: TODO). */
+ * the single-step state is the process's, not a saved frame's, so it survives
+ * the switches of a ptrace stop. The arch puts it into whatever frame is about
+ * to go to user mode, and is told a step just asked for from one under way. */
 void ptrace_apply_singlestep(arch_context_t *c)
 {
 	process_t *p = task_current();
 	if (!p || !CTX_FROM_USER(c)) return;   /* only on user returns */
 	arch_ptrace_single_step(c, p->single_step);
+	if (p->single_step) p->single_step = STEP_BEGUN;
 }
 
 static void ptrace_report(process_t *p, int status, int kind)
@@ -617,7 +617,7 @@ static long ptrace_run_req(process_t *p, process_t *tracee, long request, uint64
 		if (data > NSIG) return -EIO;   /* it indexes the signal actions on delivery */
 		if (request == PTRACE_SINGLESTEP && !ARCH_PTRACE_STEPS) return -EIO;
 		tracee->ptrace_opts          = (request == PTRACE_SYSCALL) ? 1 : 0;
-		tracee->single_step          = (request == PTRACE_SINGLESTEP) ? 1 : 0;
+		tracee->single_step          = (request == PTRACE_SINGLESTEP) ? STEP_NEW : STEP_NONE;
 		tracee->ptrace_inject        = (int)data;
 		tracee->ptrace_stop          = 0;
 		tracee->ptrace_stop_reported = 0;

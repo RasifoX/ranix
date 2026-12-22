@@ -4,6 +4,7 @@
  */
 /* ptrace(2)'s view of an aarch64 thread: user_pt_regs. */
 #include <kernel/proc.h>
+#include <kernel/ptrace.h>
 #include <asm/ptrace.h>
 
 void arch_ptrace_get_regs(const process_t *t, const arch_context_t *c, ptrace_regs_t *ur)
@@ -27,18 +28,22 @@ int arch_ptrace_set_regs(process_t *t, arch_context_t *c, const ptrace_regs_t *u
 	return 0;
 }
 
-/* Software step: with MDSCR_EL1.SS on, an eret to EL0 with PSTATE.SS set runs
- * one instruction and traps. The register is this CPU's, so each return to user
- * mode (all of them pass here) sets it for the task that returns. */
+/* Software step: with MDSCR_EL1.SS on, an eret to EL0 with PSTATE.SS set runs one
+ * instruction and traps, and with it clear traps before it runs any. The CPU
+ * clears the bit when the instruction is done, a system call too, and saves it
+ * with the rest of PSTATE. So it is set once for each step asked for and then
+ * left alone: set again after an interrupt or a system call, a second
+ * instruction would run. The register is this CPU's, so each return to user mode
+ * (all of them pass here) sets it for the task that returns. */
 #define MDSCR_SS 1UL
-void arch_ptrace_single_step(arch_context_t *c, int on)
+void arch_ptrace_single_step(arch_context_t *c, int step)
 {
 	uint64_t m, want;
 	__asm__ volatile("mrs %0, mdscr_el1" : "=r"(m));
-	want = on ? m | MDSCR_SS : m & ~MDSCR_SS;
+	want = step != STEP_NONE ? m | MDSCR_SS : m & ~MDSCR_SS;
 	if (want != m) __asm__ volatile("msr mdscr_el1, %0; isb" :: "r"(want));
-	if (on) c->spsr |= PSTATE_SS;
-	else    c->spsr &= ~PSTATE_SS;
+	if (step == STEP_NEW) c->spsr |= PSTATE_SS;
+	else if (step == STEP_NONE) c->spsr &= ~PSTATE_SS;
 }
 
 /* the Q registers are not handed to a tracer yet */

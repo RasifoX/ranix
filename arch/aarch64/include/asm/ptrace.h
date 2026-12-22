@@ -23,7 +23,7 @@ struct process;
 void arch_ptrace_get_regs(const struct process *t, const arch_context_t *c, ptrace_regs_t *ur);
 int  arch_ptrace_set_regs(struct process *t, arch_context_t *c, const ptrace_regs_t *ur);   /* or -EIO */
 /* single-step on the next return to user mode (or not) */
-void arch_ptrace_single_step(arch_context_t *c, int on);
+void arch_ptrace_single_step(arch_context_t *c, int step);
 /* the FP register image a tracer sees, and its size; NULL when there is none */
 void *arch_ptrace_fpregs(struct process *t, arch_context_t *c, size_t *len);
 void  arch_ptrace_fpregs_written(struct process *t, arch_context_t *c);   /* after a tracer wrote it */
