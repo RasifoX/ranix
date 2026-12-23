@@ -1096,10 +1096,8 @@ static long sys_chroot(const char *path)
 		if (n == 1) n = 0;   /* "/" itself */
 		if (strncmp(was->s, real, n) == 0 && was->s[n] == '/') cwd = was->s + n;
 	}
-	vfs_dentry_t *old = p->fs->root;
-	p->fs->root = d;
-	vfs_root_put(old);
-	long ret = fs_set_cwd(p->fs, cwd);
+	long ret = fs_set_root(p->fs, d, cwd);
+	if (ret) vfs_root_put(d);
 	fs_path_put(was);
 	return ret;
 }

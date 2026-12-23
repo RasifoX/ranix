@@ -574,11 +574,13 @@ static int fill_proc_status(char *buf, size_t sz, int pid)
 	pb_str(&b, "VmSwap:\t"); pb_u64(&b, swap_b / 1024); pb_str(&b, " kB\n");
 	pb_str(&b, "Threads:\t"); pb_u64(&b, (uint64_t)proc_thread_count(p->tgid)); pb_char(&b, '\n');
 	uint64_t sigign = 0, sigcgt = 0;
+	uint64_t slf = spin_lock_irq(&sched_lock);   /* its exec and its exit let go of the table under this */
 	for (int _i = 0; p->sighand && _i < NSIG; _i++) {
 		void *h = (void *)p->sighand->actions[_i].sa_handler;
 		if ((uintptr_t)h == 1) sigign |= SIG_BIT(_i + 1);
 		else if (h)            sigcgt |= SIG_BIT(_i + 1);
 	}
+	spin_unlock_irq(&sched_lock, slf);
 	pb_str(&b, "SigPnd:\t"); pb_hex16(&b, p->sig_pending); pb_char(&b, '\n');
 	pb_str(&b, "SigBlk:\t"); pb_hex16(&b, p->sig_mask & ~p->sig_waits);    pb_char(&b, '\n');
 	pb_str(&b, "SigIgn:\t"); pb_hex16(&b, sigign);         pb_char(&b, '\n');

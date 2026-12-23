@@ -126,12 +126,9 @@ static long sys_unshare(unsigned long flags)
 		int e = fd_table_unshare(&p->fds);
 		if (e) return e;
 	}
-	if ((flags & CLONE_FS) && p->fs && p->fs->users > 1) {
-		/* a private copy: chdir and chroot no longer reach the others */
-		fs_struct_t *fs = fs_copy(p->fs);
-		if (!fs) return -ENOMEM;
-		fs_put(p->fs);
-		p->fs = fs;
+	if (flags & CLONE_FS) {   /* a private copy: chdir and chroot no longer reach the others */
+		int e = fs_unshare(p);
+		if (e) return e;
 	}
 	if (flags & CLONE_NEWUSER) {
 		/* moves the caller into a new user namespace and makes it all-powerful
@@ -238,12 +235,7 @@ static void setns_commit(process_t *p, int kind, void *ns)
 	/* like unshare(CLONE_NEWPID): the caller's own pid ns is unchanged; the
 	 * joined ns becomes the ns for its future children */
 	void *old = proc_swap_ns(p, kind, ns);
-	if (kind == PROC_NS_MNT) {
-		vfs_dentry_t *root = mnt_ns_root_get(ns), *was = p->fs->root;
-		p->fs->root = root;
-		vfs_root_put(was);
-		fs_set_cwd(p->fs, "/");
-	}
+	if (kind == PROC_NS_MNT) fs_set_root(p->fs, mnt_ns_root_get(ns), "/");   /* "/" takes no memory: 0 */
 	if (old) ns_put_kind(kind, old);
 }
 

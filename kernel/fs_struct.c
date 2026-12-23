@@ -26,6 +26,22 @@ static fs_path_t *path_new(const char *s, size_t n)
 	return c;
 }
 
+static fs_path_t *path_hold(fs_path_t *c)
+{
+	if (c->ref >= 0) __atomic_add_fetch(&c->ref, 1, __ATOMIC_RELAXED);
+	return c;
+}
+
+/* path as a cwd; NULL: *e says why */
+static fs_path_t *cwd_new(const char *path, int *e)
+{
+	size_t n = strlen(path);
+	*e = -ENAMETOOLONG;
+	if (n + 1 > PATH_MAX) return NULL;
+	*e = -ENOMEM;
+	return n == 1 && path[0] == '/' ? &slash_path : path_new(path, n);
+}
+
 void fs_path_put(fs_path_t *c)
 {
 	if (!c || c->ref < 0) return;
@@ -48,11 +64,27 @@ fs_struct_t *fs_copy(fs_struct_t *old)
 {
 	fs_struct_t *fs = fs_new();
 	if (!fs || !old) return fs;
-	fs->cwd   = fs_cwd_get(old);
+	uint64_t f = spin_lock_irq(&old->lock);   /* a sibling's chroot comes before this or after it */
+	fs->cwd   = path_hold(old->cwd);
 	fs->root  = old->root;      /* held by old: one more holder */
 	vfs_root_dup(fs->root);
 	fs->umask = old->umask;
+	spin_unlock_irq(&old->lock, f);
 	return fs;
+}
+
+int fs_unshare(struct process *p)
+{
+	process_t *t = (process_t *)p;
+	fs_struct_t *old = t->fs;
+	if (!old || old->users <= 1) return 0;
+	fs_struct_t *own = fs_copy(old);
+	if (!own) return -ENOMEM;
+	uint64_t f = spin_lock_irq(&sched_lock);   /* fs_of_task reads it under this */
+	t->fs = own;
+	spin_unlock_irq(&sched_lock, f);
+	fs_put(old);
+	return 0;
 }
 
 fs_struct_t *fs_get(fs_struct_t *fs)
@@ -79,22 +111,36 @@ fs_path_t *fs_cwd_get(fs_struct_t *fs)
 {
 	if (!fs) return &slash_path;
 	uint64_t f = spin_lock_irq(&fs->lock);
-	fs_path_t *c = fs->cwd;
-	if (c->ref >= 0) __atomic_add_fetch(&c->ref, 1, __ATOMIC_RELAXED);
+	fs_path_t *c = path_hold(fs->cwd);
 	spin_unlock_irq(&fs->lock, f);
 	return c;
 }
 
 int fs_set_cwd(fs_struct_t *fs, const char *path)
 {
-	size_t n = strlen(path);
-	if (n + 1 > PATH_MAX) return -ENAMETOOLONG;
-	fs_path_t *c = (n == 1 && path[0] == '/') ? &slash_path : path_new(path, n);
-	if (!c) return -ENOMEM;
+	int e;
+	fs_path_t *c = cwd_new(path, &e);
+	if (!c) return e;
 	uint64_t f = spin_lock_irq(&fs->lock);
 	fs_path_t *old = fs->cwd;
 	fs->cwd = c;
 	spin_unlock_irq(&fs->lock, f);
+	fs_path_put(old);
+	return 0;
+}
+
+int fs_set_root(fs_struct_t *fs, void *root, const char *cwd)
+{
+	int e;
+	fs_path_t *c = cwd_new(cwd, &e);
+	if (!c) return e;
+	uint64_t f = spin_lock_irq(&fs->lock);
+	void *was = fs->root;
+	fs_path_t *old = fs->cwd;
+	fs->root = root;
+	fs->cwd  = c;
+	spin_unlock_irq(&fs->lock, f);
+	vfs_root_put(was);
 	fs_path_put(old);
 	return 0;
 }

@@ -25,7 +25,7 @@ typedef struct fs_path {
 
 typedef struct fs_struct {
 	int        users;
-	spinlock_t lock;   /* users and cwd */
+	spinlock_t lock;   /* users, root and cwd; inside sched_lock */
 	void      *root;   /* vfs_dentry_t*; NULL = the global "/" */
 	fs_path_t *cwd;
 	mode_t     umask;
@@ -41,10 +41,12 @@ fs_struct_t *fs_new(void);                   /* root "/", cwd "/", umask 022 */
 fs_struct_t *fs_copy(fs_struct_t *fs);       /* a private copy; NULL: out of memory */
 fs_struct_t *fs_get(fs_struct_t *fs);
 void         fs_put(fs_struct_t *fs);
+int          fs_unshare(struct process *p);  /* p, the caller, gets a copy of its own; 0, -12 */
 
 fs_path_t   *fs_cwd_get(fs_struct_t *fs);    /* "/" if fs is NULL; release with fs_path_put */
 void         fs_path_put(fs_path_t *c);
 int          fs_set_cwd(fs_struct_t *fs, const char *path);   /* 0, -12, -36 */
+int          fs_set_root(fs_struct_t *fs, void *root, const char *cwd);   /* root, held, is fs's from here on; an error changes nothing */
 void         fs_rename_cwds(void *root, const char *old, const char *new);   /* after a directory rename */
 void         fs_move_cwds(void *root, const void *mnt_ns, const char *old, const char *new);   /* after MS_MOVE */
 

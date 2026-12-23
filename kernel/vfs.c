@@ -4910,7 +4910,9 @@ int fd_table_unshare(fd_table_t **tp)
 	if (fd_table_over_nr_open(t)) return -EMFILE;
 	fd_table_t *own = fd_table_copy(t);
 	if (!own) return -ENOMEM;
+	uint64_t fl = spin_lock_irq(&sched_lock);   /* proc_get_fds reads it under this */
 	*tp = own;
+	spin_unlock_irq(&sched_lock, fl);
 	fd_table_put(t);
 	return 0;
 }
