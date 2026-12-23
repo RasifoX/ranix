@@ -1012,6 +1012,7 @@ check "ext4-statfs"  "OK"           "$(timeout 10 /bin/test_ext4fs 2>/dev/null)"
 check "c-ext4rw"     "OK"           "$(timeout 120 /bin/test_ext4rw /mnt 2>&1 | last)"
 check "c-ext4sysblk"  "OK"           "$(timeout 120 /bin/test_ext4sysblk 2>&1 | last)"
 check "c-fsgeometry"  "OK"           "$(timeout 180 /bin/test_fsgeometry 2>&1 | last)"
+check "c-iso9660" "OK" "$(timeout 30 /bin/test_iso9660 2>&1 | last)"
 check "c-extdepth"   "OK"           "$(timeout 300 /bin/test_extdepth /mnt 2>&1 | last)"
 # sequential reads coalesce into multi-block device transfers via readahead:
 # sectors moved far outnumber transfers issued (see /sys/block/<dev>/stat).

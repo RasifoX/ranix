@@ -22,6 +22,7 @@
 
 /* ── statfs ──────────────────────────────────────────────── */
 #include <kernel/statfs.h>
+#include <kernel/lib/fsopts.h>
 
 
 /* filesystem-type → statfs f_type magic (Linux values, what programs branch on) */
@@ -1170,10 +1171,31 @@ static int mount_source_path(const char *source, char *ksrc)
 	return c ? resolve_path(ksrc, AT_FDCWD, source) : -EINVAL;
 }
 
+/* -o offset=BYTES: a filesystem further into the device, as losetup -o would
+ * give. A device of its own, so the bytes before it stay out of reach. The
+ * option is not the filesystem's: it goes from the string. */
+static int mount_at_offset(block_device_t **bd, char *opts)
+{
+	static int slices;
+	fsopt_t o;
+	uint64_t off;
+	const char *rest = opts;
+	do {
+		if (!fsopt_next(&rest, &o)) return 0;
+	} while (!fsopt_is(&o, "offset"));
+	if (fsopt_num64(&o, 10, ~0ull, &off)) return -EINVAL;
+	uint64_t lba = off / BLOCK_SIZE;
+	if (!off || (off % BLOCK_SIZE) || lba >= (*bd)->size_blocks || slices >= 99) return -EINVAL;
+	*bd = block_partition_add(*bd, lba, (*bd)->size_blocks - lba, BLOCK_SLICE_NO + ++slices, NULL);
+	if (!*bd) return -ENOMEM;
+	memmove(opts + (o.key - opts), rest, strlen(rest) + 1);
+	return 0;
+}
+
 /* mount(2) of a disk filesystem: source names the block device ("/dev/usb0"),
  * which becomes the fill data, and what /proc/mounts shows as the source */
 static long mount_block_fs(const char *source, const char *ktarget, const char *fsname,
-                           unsigned long mflags, const char *opts, vfs_dentry_t *mpd)
+                           unsigned long mflags, char *opts, vfs_dentry_t *mpd)
 {
 	char ksrc[256];
 	if (!source) return -EINVAL;   /* no source given (Linux: EINVAL); a bad pointer is EFAULT */
@@ -1201,17 +1223,8 @@ static long mount_block_fs(const char *source, const char *ktarget, const char *
 	 * read-only (BLKROSET) is EACCES. Ranix's own protection keeps mounting
 	 * the disk read-only instead. */
 	if (bd->ro_user && !(mflags & MS_RDONLY)) return -EACCES;
-	/* -o offset=BYTES: a filesystem further into the device, as losetup -o
-	 * would give. A device of its own, so the bytes before it stay out of reach. */
-	if (opts && strncmp(opts, "offset=", 7) == 0) {
-		static int slices;
-		uint64_t off = 0;
-		for (const char *p = opts + 7; *p >= '0' && *p <= '9'; p++) off = off * 10 + (uint64_t)(*p - '0');
-		uint64_t lba = off / BLOCK_SIZE;
-		if (!off || (off % BLOCK_SIZE) || lba >= bd->size_blocks || slices >= 99) return -EINVAL;
-		bd = block_partition_add(bd, lba, bd->size_blocks - lba, BLOCK_SLICE_NO + ++slices, NULL);
-		if (!bd) return -ENOMEM;
-	}
+	int r = opts ? mount_at_offset(&bd, opts) : 0;
+	if (r) return r;
 	/* Linux do_add_mount: a directory root needs a directory mount point */
 	if (!S_ISDIR(mpd->inode->mode)) return -ENOTDIR;
 	/* ... and the same filesystem on the same mount point is EBUSY */
@@ -1221,7 +1234,7 @@ static long mount_block_fs(const char *source, const char *ktarget, const char *
 
 /* opts: mount(2)'s data (mount_opts_in), NULL without any */
 static long sys_mount_in(const char *source, const char *target, const char *fstype,
-                         unsigned long flags, const char *opts, char *ktarget, char *ksrc)
+                         unsigned long flags, char *opts, char *ktarget, char *ksrc)
 {
 	char kfstype[64];
 	int tr = resolve_path(ktarget, AT_FDCWD, target);

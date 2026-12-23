@@ -3559,6 +3559,7 @@ static void mount_hold_tree(vfs_mount_t *m, vfs_dentry_t *d)
 		m->kill_sb = src->kill_sb;
 		m->busy    = src->busy;
 		m->remount_sb = src->remount_sb;
+		m->sb_ops  = src->sb_ops;
 		m->get_sb(m->priv);
 	}
 	m->sdev = src ? src->sdev : __atomic_add_fetch(&sdev_next, 1, __ATOMIC_SEQ_CST);
@@ -4237,6 +4238,13 @@ static void mt_put_opts(mtab_out_t *o, unsigned long fl)
 	if (!(fl & (MS_NOATIME | MS_STRICTATIME))) mt_put(o, ",relatime");
 }
 
+/* the filesystem's own options, as Linux's show_options */
+static void mt_put_sb(mtab_out_t *o, const vfs_mount_t *m)
+{
+	if (m->sb_ops && m->sb_ops->show && o->pos + 1 < o->sz)
+		o->pos += m->sb_ops->show(m->priv, o->buf + o->pos, o->sz - o->pos);
+}
+
 /* mountinfo's optional fields: the peer group, the master, the nearest group
  * up the masters that this namespace has (when not the master itself), and
  * unbindable */
@@ -4320,12 +4328,15 @@ static size_t vfs_proc_mtab(char *buf, size_t sz, int info)
 			mt_put_prop(&o, mns, m);
 			mt_put(&o, " - "); mt_put(&o, fs); mt_put(&o, " ");
 			mt_put_esc(&o, src);
-			mt_put(&o, m->flags & MS_RDONLY ? " ro\n" : " rw\n");
+			mt_put(&o, m->flags & MS_RDONLY ? " ro" : " rw");
+			mt_put_sb(&o, m);
+			mt_put(&o, "\n");
 		} else {
 			mt_put_esc(&o, src); mt_put(&o, " ");
 			mt_put_esc(&o, path); mt_put(&o, " ");
 			mt_put(&o, fs); mt_put(&o, " ");
 			mt_put_opts(&o, m->flags);
+			mt_put_sb(&o, m);
 			mt_put(&o, " 0 0\n");
 		}
 	}

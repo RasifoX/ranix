@@ -560,6 +560,15 @@ typedef struct vfs_dentry {
 
 /* ── mount ───────────────────────────────────────────────── */
 #define MNT_RO_FS 2   /* vfs_mount_t.ro_lock */
+
+/* What a filesystem with a state of its own per superblock can be asked, beyond
+ * kill_sb. Any of them may be NULL. */
+typedef struct vfs_sb_ops {
+    /* its options as /proc/mounts shows them, each with a comma before it, in
+     * buf (sz bytes): the length. Under vfs_lock. */
+    size_t (*show)(void *priv, char *buf, size_t sz);
+} vfs_sb_ops_t;
+
 typedef struct vfs_mount {
     vfs_dentry_t      *mountpoint;
     vfs_dentry_t      *root;
@@ -574,6 +583,7 @@ typedef struct vfs_mount {
                                                 * may be NULL: it has none to change */
     int              (*busy)(void *priv);      /* umount asks: nonzero while still in use. Under
                                                 * vfs_lock, so it must not sleep; may be NULL */
+    const vfs_sb_ops_t *sb_ops;                /* may be NULL */
     vfs_inode_t       *orig_inode;
     unsigned long      flags;         /* per-mount MS_RDONLY/NOSUID/NODEV/NOEXEC */
     int                pin_root;      /* root belongs to another mount's tree (session views) */
