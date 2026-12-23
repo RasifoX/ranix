@@ -1029,7 +1029,25 @@ long sig_altstack_set(process_t *p, const stack_t *ss, uint64_t usp)
 
 int task_has_actionable_signal(void) { return task_has_actionable_signal_but(0); }
 
-/* the same, leaving the signals of `but` out: ones the caller takes itself */
+/* Will a signal end the current task: SIGKILL, the end of its group, or one it
+ * neither blocks nor handles and whose default is to kill? Linux turns those
+ * into a SIGKILL when they are sent, so they end the waits that others do not. A
+ * tracer sees a signal before it has any effect. */
+int task_has_deadly_signal(void)
+{
+	process_t *p = task_current();
+	if (fatal_signal_pending(p) || !p->sighand) return 1;
+	uint64_t mask = p->tracer ? 0 : p->sig_pending & ~p->sig_mask;
+	while (mask) {
+		int sig = __builtin_ctzll(mask) + 1;
+		mask &= mask - 1;
+		if (!p->sighand->actions[sig - 1].sa_handler && sig_default_kill(sig)) return 1;
+	}
+	return 0;
+}
+
+/* the same as task_has_actionable_signal, leaving the signals of `but` out: ones
+ * the caller takes itself */
 int task_has_actionable_signal_but(uint64_t but)
 {
 	process_t *p = task_current();

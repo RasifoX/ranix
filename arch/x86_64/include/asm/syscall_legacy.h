@@ -22,7 +22,7 @@ long sys_modify_ldt(int func, void *ptr, unsigned long bytecount);   /* arch/x86
 	case SYS_ARCH_SELECT:  *ret = sys_select((int)a[0], (uint64_t*)a[1], (uint64_t*)a[2], (uint64_t*)a[3], (linux_timeval_t*)a[4]); break; \
 	case SYS_ARCH_POLL:    *ret = sys_poll((linux_pollfd_t*)a[0], (uint64_t)a[1], (int)a[2]); break; \
 	case SYS_ARCH_DUP2:    *ret = sys_dup2((int)a[0], (int)a[1]); break; \
-	case SYS_ARCH_VFORK:   *ret = sys_vfork(0, 0); break; \
+	case SYS_ARCH_VFORK:   *ret = sys_vfork(0, CLONE_VM | CLONE_VFORK | SIGCHLD); break; \
 	case SYS_ARCH_MKDIR:   *ret = sys_mkdir((const char*)a[0], (mode_t)a[1]); break; \
 	case SYS_ARCH_RMDIR:   *ret = sys_rmdir((const char*)a[0]); break; \
 	case SYS_ARCH_UNLINK:  *ret = sys_unlink((const char*)a[0]); break; \

@@ -249,7 +249,7 @@ long sys_rseq(void *rseq, uint32_t rseq_len, int flags, uint32_t sig)
 
 void rseq_fork(process_t *child, const process_t *parent, uint64_t clone_flags)
 {
-	if (clone_flags & 0x00000100) return;   /* CLONE_VM: the area is the parent's */
+	if (clone_flags & CLONE_VM) return;   /* the area is the parent's */
 	child->rseq = parent->rseq;
 	child->rseq_len = parent->rseq_len;
 	child->rseq_sig = parent->rseq_sig;

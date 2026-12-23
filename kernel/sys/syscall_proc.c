@@ -3123,7 +3123,7 @@ long exec_first_stack(process_t *p, const char *execfn, const char *const *argv,
 #undef ARG_STR_MAX
 
 /* ── process lifecycle ───────────────────────────────────────────────────────
- * exit, fork/vfork (both give the child its own address space — see vfork note),
+ * exit, fork (the child gets a copy of the memory) and vfork (it shares it),
  * waitpid (reap a child or block until one is reapable), getpid, pipe2, and the
  * x86 arch_prctl (set FS/GS base for TLS). The heavy lifting lives in sched.c
  * (proc_fork, proc_reap, the wait helpers); these are the syscall entry points.
@@ -3248,29 +3248,21 @@ static long sys_process_vm(pid_t pid, const iovec_t *uliov, unsigned long lcnt,
 	return ret;
 }
 
+/* vfork(2), and clone with CLONE_VFORK: the caller sleeps until the child execs
+ * or ends. With CLONE_VM the child runs on the caller's memory, and on its stack
+ * too unless given one (posix_spawn gives one): nothing is copied, however large
+ * the caller, and what the child writes is there afterwards. Two would then run
+ * on one stack if the caller went on early, so only its own death ends the sleep,
+ * as on Linux; other signals wait. flags as clone(2) takes them. */
 static long sys_vfork(uint64_t newsp, uint64_t flags)
 {
-	/* vfork-as-fork: give the child its own address space instead of
-	 * sharing the parent's stack. Sharing is unsafe under SMP — the
-	 * parent and child can run concurrently and corrupt the shared
-	 * user stack. fork semantics are always a valid vfork. The child still
-	 * runs on its own stack when the caller passes one (posix_spawn). */
-	/* The parent still waits, as vfork promises: until the child execs or exits.
-	 * Programs count on it, and a chain of vforks that did not wait multiplies. */
 	process_t *p = task_current();
 	p->vfork_pending = 1;
-	/* clone(CLONE_VM | CLONE_VFORK) with a stack of its own (posix_spawn, LTP
-	 * clone05) shares the memory as Linux does: the child's stack is its own and
-	 * the parent sleeps, so nothing is shared that both use. As a fork, a write
-	 * the child made was lost to the parent (clone05: child_exited stayed 0). */
-	long pid = ((flags & 0x100 /* CLONE_VM */) && newsp && !(flags & CLONE_NEW_ANY))
-	         ? (long)proc_clone_thread_ex(newsp, 0, NULL, NULL, NULL, (int)((flags & 0xC00) | 1), (flags & CLONE_FS) != 0)
-	         /* Chromium shares its root; namespace flags make them as fork does */
-	         : (long)proc_fork(flags & (CLONE_FS | CLONE_NEW_ANY), newsp);
+	long pid = (long)proc_fork((flags & ~(uint64_t)CLONE_PIDFD) | CLONE_KEXITSIG, newsp);
 	if (pid < 0) { p->vfork_pending = 0; return pid; }
 	ptrace_event_stop(p);            /* before the wait: the tracer is to let the child go first */
 	cgroup_stop_begin(p);            /* a freeze does not end this wait: the parent stands still in it */
-	while (!task_has_actionable_signal()) {
+	while (!task_has_deadly_signal()) {
 		/* checked under the lock task_wake takes, so the release cannot slip
 		 * between the test and the sleep; no deadline, no tick sweep */
 		uint64_t f = spin_lock_irq(&sched_lock);
@@ -3278,8 +3270,8 @@ static long sys_vfork(uint64_t newsp, uint64_t flags)
 		task_sleep_locked(f);
 	}
 	cgroup_stop_end(p, 0);
-	p->vfork_pending = 0;
-	ptrace_vfork_done(p);
+	if (p->vfork_pending) vfork_abandon(p);
+	else ptrace_vfork_done(p);
 	return pid;
 }
 

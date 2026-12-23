@@ -515,7 +515,7 @@ static pid_t fork_publish(process_t *child, process_t *parent, struct asess *ent
 	ptrace_follow_fork(parent, child);
 	if (!hold) runqueue_add(child);   /* hold: the caller still writes the child's memory */
 	proctab_set(pid, child);
-	vm_space_add(child->vm);
+	if (child->vm != parent->vm) vm_space_add(child->vm);   /* a vfork child's is on the list already */
 	pidns_attach(child, target_pidns, pid);
 	/* setns can aim a child at a pid ns the parent cannot see */
 	ret = task_pid_nr_ns(child, current_pid_ns());
@@ -663,6 +663,27 @@ static long fork_flags_refused(process_t *parent, uint64_t clone_flags, struct a
 	return 0;
 }
 
+/* The child's memory: with CLONE_VM the parent's own (vfork, posix_spawn: the
+ * parent sleeps, so its stack has one user at a time), else a copy of it, charged
+ * to cg. Outside sched_lock: vm_copy flushes TLBs. 0 or -ENOMEM; what is there by
+ * then goes in fork_undo. */
+static int fork_memory(process_t *child, process_t *parent, uint64_t clone_flags, void *cg)
+{
+	if (clone_flags & CLONE_VM) {
+		child->vm = vm_get(parent->vm);
+		return child->vm ? 0 : -ENOMEM;
+	}
+	child->vm = vm_copy(parent->vm);
+	if (!child->vm) return -ENOMEM;
+	fork_vm_carry(child->vm, parent->vm);
+	if (cgroup_charge_mem(child->vm, cg, child->vm->pt_charged + child->vm->fork_copied * (long)PAGE_SIZE) != 0) {
+		child->vm->pt_charged = 0;
+		return -ENOMEM;
+	}
+	cgroup_note_mapped(child->vm, child->vm->fork_shared * (long)PAGE_SIZE);
+	return fork_copy_vmas(child, parent) ? -ENOMEM : 0;
+}
+
 static pid_t do_fork(uint64_t clone_flags, uint64_t newsp, struct asess *enter, uint32_t *ctid)
 {
 	reap_dead_threads();
@@ -722,29 +743,17 @@ static pid_t do_fork(uint64_t clone_flags, uint64_t newsp, struct asess *enter, 
 
 	proc_set_comm(child, parent->name);
 
-	/* expensive ops: vm_copy (TLB flush), fd dup, VMA list — all outside sched_lock */
-	child->vm = vm_copy(parent->vm);
-	if (!child->vm) goto fail_early;
-	fork_vm_carry(child->vm, parent->vm);
-	if (cgroup_charge_mem(child->vm, enter ? asess_cgroup(enter) : parent->cgroup,
-	                      child->vm->pt_charged + child->vm->fork_copied * (long)PAGE_SIZE) != 0) {
-		child->vm->pt_charged = 0;
-		err = -12;
-		goto fail_early;
-	}
-	cgroup_note_mapped(child->vm, child->vm->fork_shared * (long)PAGE_SIZE);
-
+	if ((err = fork_memory(child, parent, clone_flags, enter ? asess_cgroup(enter) : parent->cgroup)) != 0) goto fail_early;
 	if ((err = fork_fds(child, parent, clone_flags)) != 0) goto fail_early;
+	err = -ENOMEM;
 	child->fs = task_fs_for_child(parent, clone_flags & CLONE_FS);
 	if (!child->fs) goto fail_early;
 	copy_task_state(child, parent, clone_flags);
 
-	if (fork_copy_vmas(child, parent)) goto fail_early;
-
-	child->sighand = sighand_alloc(parent->sighand);   /* fork → private copy */
+	child->sighand = (clone_flags & CLONE_SIGHAND) ? sighand_get(parent->sighand) : sighand_alloc(parent->sighand);
 	if (!child->sighand) goto fail_early;
 	child->sig_mask = parent->sig_mask;
-	child->altstack = parent->altstack;   /* fork keeps it; a thread starts without one */
+	child->altstack = parent->altstack;   /* fork keeps it, and vfork; a thread starts without one */
 	rseq_fork(child, parent, clone_flags);   /* so does the rseq area; a thread registers its own */
 
 	child->kstack = kstack_alloc();
@@ -930,9 +939,6 @@ static pid_t thread_publish(process_t *child, process_t *parent, int as_process,
 	child->pid  = pid;
 	child->tgid = as_process ? pid : parent->tgid;
 	if (as_process) child->ppid = parent->tgid;
-	/* clone(CLONE_VM | CLONE_VFORK) on its own stack: the parent waits for it (sys_vfork) */
-	child->vfork_waiter  = (as_process && parent->vfork_pending) ? parent->pid : 0;
-	child->vfork_pending = 0;
 	if (parent->group_exiting) {   /* created behind task_group_exit's walk */
 		child->group_exiting = 1;
 		child->exit_code     = parent->exit_code;
@@ -1103,7 +1109,7 @@ int proc_move_cgroup(process_t *t, void *cg)
 	for (process_t *c = head->next; c && c != head; c = c->next) {
 		if (c->tgid != t->tgid || !c->cgroup) continue;
 		from = c->cgroup;
-		if (c->vm) vm = c->vm;
+		if (c->vm && !c->vfork_waiter) vm = c->vm;   /* a vfork child's is its parent's and stays */
 		n++;
 		stopped += c->cg_stopped;
 	}
@@ -1509,6 +1515,17 @@ void vfork_release(process_t *c)
 		task_wake(pp);
 		proc_put(pp);
 	}
+}
+
+/* p dies before its vfork child lets go: the child must not wake whoever has p's
+ * number by then. */
+void vfork_abandon(process_t *p)
+{
+	uint64_t f = spin_lock_irq(&sched_lock);
+	for (process_t *c = proctab[0]->next; c && c != proctab[0]; c = c->next)
+		if (c->vfork_waiter == p->pid) c->vfork_waiter = 0;
+	p->vfork_pending = 0;
+	spin_unlock_irq(&sched_lock, f);
 }
 
 /* Is p the last task of its thread group to reach task_exit? Asked once per

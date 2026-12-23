@@ -55,6 +55,7 @@ check "c-autoreap"          "OK"                 "$(timeout 30 /bin/test_autorea
 check "c-waitkthread"       "OK"                 "$(timeout 30 /bin/test_waitkthread 2>&1 | last)"
 check "c-vforkvm"           "OK"                 "$(timeout 30 /bin/test_vforkvm 2>&1 | last)"
 check "c-clonetls"          "OK"                 "$(timeout 30 /bin/test_clonetls 2>&1 | last)"
+check "c-vfork"             "OK"                 "$(timeout 60 /bin/test_vfork 2>&1 | last)"
 check "c-memfdhuge"         "OK"                 "$(timeout 30 /bin/test_memfdhuge 2>&1 | last)"
 check "c-niceshare"         "OK"                 "$(timeout 30 /bin/test_niceshare 2>&1 | last)"
 check "c-msmove"            "OK"                 "$(timeout 30 /bin/test_msmove 2>&1 | last)"

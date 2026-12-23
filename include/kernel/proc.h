@@ -529,6 +529,7 @@ void       task_wake(process_t *p);
 void       task_wake_locked(process_t *p);   /* the caller holds sched_lock */
 void       task_wake_no_resched(process_t *p);
 int        task_has_actionable_signal(void);
+int        task_has_deadly_signal(void);
 int        task_has_actionable_signal_but(uint64_t but);
 /* Kill-always-wins (kernel/kwatch.c). fatal_signal_pending:
  * p must die (SIGKILL posted, its group is exiting). kloop_should_stop: for long or
@@ -593,8 +594,7 @@ void       sigqueue_drop(process_t *p);   /* free all queued siginfo (exec/exit)
 void sig_post_chld_locked(process_t *t, process_t *c);           /* SIGCHLD with CLD_*, pid, uid, status */
 void sig_post_exit_locked(process_t *t, process_t *c);           /* c's exit signal (exit_signal), same siginfo */
 /* clone(2)/clone3(2): the low byte of the flags is the child's exit signal.
- * Kernel-internal forks (fork(2), vfork, spawns) do not set this bit and get
- * SIGCHLD. */
+ * Kernel-internal forks (fork(2), spawns) do not set this bit and get SIGCHLD. */
 /* SEM_UNDO (kernel/sys/syscall_ipc.c): a new thread or CLONE_SYSVSEM child
  * shares its creator's list; a task's exit drops its hold, and the last one
  * applies the adjustments; unshare(CLONE_SYSVSEM) does the same and starts over */
@@ -604,6 +604,10 @@ void sem_undo_put(process_t *p);
 #define CORE_FILTER_DEFAULT 0x33   /* Linux's: anonymous private and shared, ELF headers, hugetlb private */
 static inline unsigned proc_coredump_filter(const struct process *p) { return (unsigned)(p->coredump_filter_x ^ CORE_FILTER_DEFAULT); }
 #define CLONE_KEXITSIG (1ULL << 63)
+#define CLONE_VM       0x00000100   /* these as Linux numbers them */
+#define CLONE_SIGHAND  0x00000800
+#define CLONE_PIDFD    0x00001000
+#define CLONE_VFORK    0x00004000
 #define EXIT_SIG_NONE  0xff
 /* CLONE_PIDFD: an fd made before the child exists, bound to it after */
 int  pidfd_reserve(unsigned int flags);
@@ -798,6 +802,7 @@ void sched_bsp_wake(void);                       /* from the BSP's idle loop */
 int  oom_victim_pending(void *cg);   /* cg NULL: any task; else one in that subtree */
 long oom_badness(process_t *p);   /* the OOM killer's weight of a task (Linux oom_badness) */
 void vfork_release(process_t *p);
+void vfork_abandon(process_t *p);
 /* wait4/waitid options (Linux values; WSTOPPED is WUNTRACED) */
 #define WNOHANG    1
 #define WUNTRACED  2

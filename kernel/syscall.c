@@ -888,16 +888,12 @@ static void slowsys_exit(long n, long ret, const long *a, int64_t ss_s, int64_t 
 }
 
 /* Flags clone(2) and clone3(2) act on (Linux values). */
-#define CLONE_VM       0x00000100
 #define CLONE_THREAD   0x00010000
 #define CLONE_SETTLS   0x00080000
 #define CLONE_PTID     0x00100000 /* CLONE_PARENT_SETTID */
 #define CLONE_CTID     0x00200000 /* CLONE_CHILD_CLEARTID */
 #define CLONE_CSETTID  0x01000000 /* CLONE_CHILD_SETTID */
-#define CLONE_VFORK    0x00004000
-#define CLONE_SIGHAND_ 0x00000800
 #define CLONE_PARENT_  0x00008000
-#define CLONE_PIDFD    0x00001000
 #define CLONE_DETACHED 0x00400000
 #define CLONE_CLEAR_SIGHAND (1ULL << 32)
 #define CLONE_INTO_CGROUP   (1ULL << 33)
@@ -908,8 +904,8 @@ static void slowsys_exit(long n, long ret, const long *a, int64_t ss_s, int64_t 
  * thread. */
 static long clone_flags_check(uint64_t flags)
 {
-	if ((flags & CLONE_SIGHAND_) && !(flags & CLONE_VM)) return -EINVAL;
-	if ((flags & CLONE_THREAD) && !(flags & CLONE_SIGHAND_)) return -EINVAL;
+	if ((flags & CLONE_SIGHAND) && !(flags & CLONE_VM)) return -EINVAL;
+	if ((flags & CLONE_THREAD) && !(flags & CLONE_SIGHAND)) return -EINVAL;
 	if ((flags & CLONE_NEWUSER) && (flags & CLONE_FS)) return -EINVAL;
 	if ((flags & CLONE_PIDFD) && (flags & (CLONE_THREAD | CLONE_DETACHED))) return -EINVAL;
 	return 0;
@@ -1005,7 +1001,7 @@ static long syscall_clone3(const long *a)
 	 * stack is a base with a size */
 	if (flags & ~(0xffffffffULL | CLONE_CLEAR_SIGHAND | CLONE_INTO_CGROUP)) return -EINVAL;
 	if (flags & (CLONE_DETACHED | (0xff & ~0x80ULL))) return -EINVAL;   /* 0x80: CLONE_NEWTIME */
-	if ((flags & (CLONE_SIGHAND_ | CLONE_CLEAR_SIGHAND)) == (CLONE_SIGHAND_ | CLONE_CLEAR_SIGHAND)) return -EINVAL;
+	if ((flags & (CLONE_SIGHAND | CLONE_CLEAR_SIGHAND)) == (CLONE_SIGHAND | CLONE_CLEAR_SIGHAND)) return -EINVAL;
 	if (ca.exit_signal > NSIG) return -EINVAL;
 	if ((flags & (CLONE_THREAD | CLONE_PARENT_)) && ca.exit_signal) return -EINVAL;
 	if (ca.stack ? !ca.stack_size : ca.stack_size != 0) return -EINVAL;
@@ -1049,12 +1045,8 @@ static long syscall_clone3_go(const void *arg)
 	uint64_t newsp = ca.stack + ca.stack_size;   /* clone3 gives stack base+size */
 	if (!access_ok((void *)newsp, 0)) return -EINVAL;
 	if ((flags & CLONE_SETTLS) && !access_ok((void *)ca.tls, 0)) return -EPERM;
-	if (flags & CLONE_VFORK) {
-		/* posix_spawn: a child sharing nothing but running on its own stack
-		 * until it execs. CLONE_THREAD is what marks a real thread; VFORK
-		 * without it is a spawn, so give it a private (COW) space + that stack. */
-		return sys_vfork(newsp, flags);
-	}
+	if (flags & CLONE_VFORK)
+		return sys_vfork(ca.stack ? newsp : 0, flags | (ca.exit_signal & 0xff));
 	/* namespaces for a process that shares the memory, as Linux allows
 	 * (clone09: CLONE_NEWNET | CLONE_VM); not for a thread, and a pid
 	 * namespace only through fork's path, so those stay EINVAL here; and
