@@ -66,9 +66,16 @@ uint8_t input_kbd_leds(void)      /* USB HID order: bit 0 Num, 1 Caps, 2 Scroll 
 
 uint32_t input_kbd_led_gen(void) { return led_gen; }
 
+/* A command to the controller and the byte that goes with it stay together: the
+ * lights' own bytes, from an interrupt on another CPU, came in between, went where
+ * the command said, and the byte meant for it went to the keyboard. */
+static spinlock_t ctl_lock = SPINLOCK_INIT;
+
 static void ps2_led_send(uint8_t b)
 {
+    uint64_t f = spin_lock_irq(&ctl_lock);
     if (wait_write()) outb(0x60, b);
+    spin_unlock_irq(&ctl_lock, f);
 }
 
 static void leds_changed(void)
@@ -613,6 +620,19 @@ static int ctl_cmd(uint8_t c)
     return 1;
 }
 
+/* b back from the controller as if the keyboard (0xD2) or the mouse (0xD3) had sent it */
+static int ctl_loop(uint8_t cmd, uint8_t b)
+{
+    uint64_t f = spin_lock_irq(&ctl_lock);
+    int ok = ctl_cmd(cmd) && wait_write();
+    if (ok) {
+        inj_expect(cmd == 0xD3);
+        outb(PS2_DATA, b);
+    }
+    spin_unlock_irq(&ctl_lock, f);
+    return ok;
+}
+
 static int ctl_read(uint8_t *out)
 {
     for (int i = 0; i < 200000; i++)
@@ -875,9 +895,7 @@ static ssize_t mice_write(vfs_file_t *file, const void *buf, size_t len)
     if (fop_copy_from(tmp, buf, len)) return -14;
     if (aux_absolute) { inj_abs_bytes(tmp, len); return (ssize_t)len; }
     for (size_t i = 0; i < len; i++) {
-        if (!ctl_cmd(0xD3) || !wait_write()) return i ? (ssize_t)i : -5;
-        inj_expect(1);
-        outb(PS2_DATA, tmp[i]);
+        if (!ctl_loop(0xD3, tmp[i])) return i ? (ssize_t)i : -5;
         for (int k = 0; k < 200000 && (inb(PS2_STATUS) & ST_OBF); k++)
             ;                           /* let IRQ12 take it before the next */
     }
@@ -894,9 +912,7 @@ static ssize_t rawkbd_write(vfs_file_t *file, const void *buf, size_t len)
     if (len > sizeof tmp) len = sizeof tmp;
     if (fop_copy_from(tmp, buf, len)) return -14;
     for (size_t i = 0; i < len; i++) {
-        if (!ctl_cmd(0xD2) || !wait_write()) return i ? (ssize_t)i : -5;
-        inj_expect(0);
-        outb(PS2_DATA, tmp[i]);
+        if (!ctl_loop(0xD2, tmp[i])) return i ? (ssize_t)i : -5;
         for (int k = 0; k < 200000 && (inb(PS2_STATUS) & ST_OBF); k++)
             ;
     }
