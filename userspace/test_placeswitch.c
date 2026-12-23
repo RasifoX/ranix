@@ -27,7 +27,7 @@
 #define FD 9   /* the file it holds open */
 
 static struct shared {
-	volatile int stop, ready, fails;
+	volatile int stop, over, ready, fails;   /* stop: the readers; over: the task they look at, once they have gone */
 	volatile pid_t who;
 	volatile long switched, looked;
 	double secs;
@@ -58,7 +58,7 @@ static void changer(int what)
 {
 	sh->who = getpid();
 	sh->ready = 1;
-	for (long n = 0; !sh->stop; n++) {
+	for (long n = 0; !sh->over; n++) {
 		pid_t k = sharer(what, n);
 		if (k < 0) { if (errno != EAGAIN && errno != ENOMEM) FAIL("clone: %s", strerror(errno)); continue; }
 		spin(n % 101 * 20);
@@ -74,7 +74,7 @@ static void changer_exec(long n)
 {
 	sh->who = getpid();
 	sh->ready = 1;
-	if (sh->stop) _exit(0);
+	if (sh->over) _exit(0);
 	while (waitpid(-1, NULL, WNOHANG) > 0) ;
 	if (sharer(CLONE_SIGHAND, n) > 0) sh->switched++;
 	spin(n % 101 * 20);
@@ -117,7 +117,7 @@ static void look_signals(void)
 static void part(const char *name, int what, void (*look)(void))
 {
 	pid_t kid[1 + READERS];
-	sh->stop = sh->ready = 0;
+	sh->stop = sh->over = sh->ready = 0;
 	sh->switched = sh->looked = 0;
 	if ((kid[0] = fork()) == 0) { if (what) changer(what); else changer_exec(0); }
 	for (int r = 0; r < READERS; r++)
@@ -128,10 +128,11 @@ static void part(const char *name, int what, void (*look)(void))
 		}
 	struct timespec t = { 0, 50000000 };
 	for (double s = 0; s < sh->secs && !sh->stop; s += 0.05) nanosleep(&t, NULL);
-	/* the readers first: it stands for as long as they look */
+	/* the readers first: one that has ended has no files and no directory to show */
 	int st = 0;
 	sh->stop = 1;
 	for (int i = READERS; i >= 0; i--) {
+		if (i == 0) sh->over = 1;
 		waitpid(kid[i], &st, 0);
 		if (st) FAIL("%s: a task ended with %#x", name, st);
 	}

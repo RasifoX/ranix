@@ -252,6 +252,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	pid_t kid[1 + READERS];
+	ended();   /* first: Linux frees what the others leave in the background, and counts it until then (ENOSPC) */
 	for (size_t i = 0; i < sizeof kinds / sizeof kinds[0]; i++) {
 		begin();
 		if ((kid[0] = fork()) == 0) switcher(&kinds[i]);
@@ -265,7 +266,6 @@ int main(int argc, char **argv)
 	for (int r = 0; r < READERS; r++) if ((kid[1 + r] = fork()) == 0) prober();
 	end(kid, 1 + READERS);
 	printf("ending: %ld tasks, %ld reads\n", sh->switched, sh->joined);
-	ended();
 	umount2("/tmp/nsswitch", MNT_DETACH);
 	rmdir("/tmp/nsswitch");
 	printf("%s\n", sh->fails ? "FAIL" : "OK");
