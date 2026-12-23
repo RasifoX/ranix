@@ -77,6 +77,7 @@ static int threaded(int fd)
 int main(void)
 {
 	int go[2], done[2];
+	setvbuf(stdout, NULL, _IONBF, 0);   /* the children's FAIL lines too, when stdout is a pipe */
 	mkdir(D, 0755);
 	if (pipe(go) || pipe(done)) { printf("FAIL pipe\n"); return 1; }
 	pid_t c = fork();
