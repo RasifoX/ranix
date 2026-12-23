@@ -2638,8 +2638,6 @@ static int walk_fdlink(walk_t *w, vfs_dentry_t *child, const char *end)
 	/* a socket, an eventfd: open refuses it (ENXIO), but stat shows what it is */
 	if (last && !(in = inode_snapshot(f->inode))) {
 		fput(f);
-		if (w->prev_volatile) vfs_inode_free(w->prev_volatile);
-		w->prev_volatile = NULL;
 		return -1;
 	}
 	if (f) fput(f);
@@ -2886,7 +2884,6 @@ static vfs_dentry_t *resolve_walk_ms(const char *path, unsigned long *mflags, ch
 		const char *end = p + i;
 		if (*end && *end != '/') {              /* a name over NAME_MAX */
 			spin_unlock_irq(&vfs_lock, w.f);
-			if (w.prev_volatile) { vfs_inode_free(w.prev_volatile); w.prev_volatile = NULL; }
 			walk_fail(ENAMETOOLONG);
 			w.d = NULL; goto out;
 		}
@@ -2904,7 +2901,6 @@ static vfs_dentry_t *resolve_walk_ms(const char *path, unsigned long *mflags, ch
 		if (notdir || (!walk_anchored(work, end, w.outside) && !vfs_may_search(w.d->inode))) {
 			spin_unlock_irq(&vfs_lock, w.f);
 			if (notdir) walk_fail(ENOTDIR);
-			if (w.prev_volatile) { vfs_inode_free(w.prev_volatile); w.prev_volatile = NULL; }
 			w.d = NULL; goto out;
 		}
 
@@ -2938,13 +2934,15 @@ static vfs_dentry_t *resolve_walk_ms(const char *path, unsigned long *mflags, ch
 		p = end;
 	}
 
-	/* prev_volatile (if set) is the FINAL component's inode — freed by vfs_close */
+	/* prev_volatile (if set) is the FINAL component's inode, which walk_finish hands on */
 	if (w.lfile && !walk_at_file(&w, w.lfile)) w.d = NULL;   /* the name is another file's now */
 	if (w.keep && w.d && w.d != &w.volatile_dentry) w.d->pins++;   /* the caller's, until its mount pins it */
 	spin_unlock_irq(&vfs_lock, w.f);
 out:
 	if (w.lfile) walk_link_end(&w);
 	walk_vstack_free(&w);   /* the final inode is prev_volatile's, kept apart */
+	if (w.prev_volatile && w.d != &w.volatile_dentry)
+		vfs_inode_free(w.prev_volatile);   /* the walk failed on it: nobody has it */
 	pathbuf_release(work);
 	if (ms) {
 		ms->n = w.d ? w.nmnt : 0;
