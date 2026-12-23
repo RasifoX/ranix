@@ -1195,7 +1195,7 @@ static int mount_at_offset(block_device_t **bd, char *opts)
 /* mount(2) of a disk filesystem: source names the block device ("/dev/usb0"),
  * which becomes the fill data, and what /proc/mounts shows as the source */
 static long mount_block_fs(const char *source, const char *ktarget, const char *fsname,
-                           unsigned long mflags, char *opts, vfs_dentry_t *mpd)
+                           unsigned long mflags, char *opts, int on_dir)
 {
 	char ksrc[256];
 	if (!source) return -EINVAL;   /* no source given (Linux: EINVAL); a bad pointer is EFAULT */
@@ -1226,7 +1226,7 @@ static long mount_block_fs(const char *source, const char *ktarget, const char *
 	int r = opts ? mount_at_offset(&bd, opts) : 0;
 	if (r) return r;
 	/* Linux do_add_mount: a directory root needs a directory mount point */
-	if (!S_ISDIR(mpd->inode->mode)) return -ENOTDIR;
+	if (!on_dir) return -ENOTDIR;
 	/* ... and the same filesystem on the same mount point is EBUSY */
 	if (vfs_mounted_here(ktarget, bd)) return -EBUSY;
 	return vfs_mount_opts(ktarget, fsname, bd, mflags, ksrc, opts);
@@ -1241,6 +1241,7 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 	if (tr) return tr;
 	vfs_dentry_t *mpd = mount_point_lookup(ktarget);
 	if (!mpd) return task_current()->walk_denied ? -EACCES : -ENOENT;
+	int on_dir = S_ISDIR(mpd->inode->mode);   /* now: the next walk may take mpd's place */
 	/* the names first, then the flags, then the right: Linux's order */
 	if (flags & MS_NOUSER) return -EINVAL;
 	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
@@ -1314,7 +1315,7 @@ static long sys_mount_in(const char *source, const char *target, const char *fst
 	 * mount it was told was made, failed with a protocol error. */
 	int props = vfs_fstype_props(kfstype);
 	if (props < 0) return props;
-	if (props & FS_ON_DISK) return mount_block_fs(source, ktarget, kfstype, mflags, opts, mpd);
+	if (props & FS_ON_DISK) return mount_block_fs(source, ktarget, kfstype, mflags, opts, on_dir);
 
 	/* the source as given, Linux's mnt_devname: "tmpfs", "overlay"; none given is "none" */
 	char kname[128] = "none";

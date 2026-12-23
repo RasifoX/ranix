@@ -1173,6 +1173,8 @@ check "c-xattrperm" "OK" "$(timeout 60 /bin/test_xattrperm 2>&1 | grep -E '^(FAI
 check "c-suidclear" "OK" "$(timeout 60 /bin/test_suidclear 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-fdhold" "OK" "$(timeout 60 /bin/test_fdhold 2>&1 | last)"
 check "c-fdpinrace"        "OK"                 "$(timeout 60 /bin/test_fdpinrace 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+check "c-busydir" "OK" "$(timeout 60 /bin/test_busydir 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+check "c-busydir-ext" "OK" "$(timeout 60 /bin/test_busydir /mnt 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-uringwrite" "OK" "$(timeout 60 /bin/test_uringwrite 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-romapforce" "OK" "$(timeout 60 /bin/test_romapforce 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-coreunmap" "OK" "$(timeout 60 /bin/test_coreunmap 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"

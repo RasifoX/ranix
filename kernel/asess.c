@@ -489,12 +489,12 @@ static vfs_dentry_t *view_walk(asess_t *s, const char *rel, int *err)
  * ".." in the path) the slot is returned and the caller refuses it as before. */
 static vfs_dentry_t *resolve_stable(const char *path)
 {
+	vfs_dentry_t *cur = vfs_dentry_resolve("/");   /* first: a walk takes the slot of the one before */
+	int real = cur && !vfs_dentry_is_volatile(cur);
 	vfs_dentry_t *d = vfs_dentry_resolve(path);
-	if (!d || !vfs_dentry_is_volatile(d)) return d;
+	if (!d || !vfs_dentry_is_volatile(d) || !real) return d;
 	vfs_dentry_t *v = d;   /* a no_cache tree has no real dentries: stays volatile */
 	mnt_namespace_t *ns = current_mnt_ns();
-	vfs_dentry_t *cur = vfs_dentry_resolve("/");
-	if (!cur || vfs_dentry_is_volatile(cur)) return v;
 	char name[256];
 	const char *p = path;
 	while (*p) {

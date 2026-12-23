@@ -1981,7 +1981,9 @@ static void file_free(vfs_file_t *f)
 	kfree(f);
 }
 
-/* boot code resolves before the first task exists */
+/* A walk that ends at a name the cache does not hold answers with the task's one
+ * slot, which its next walk takes: what a caller needs after that it reads from
+ * the slot before. Boot code resolves before the first task exists. */
 static vfs_dentry_t boot_volatile;
 
 static vfs_dentry_t *volatile_slot(void)
@@ -3636,7 +3638,10 @@ static int move_mount_to(vfs_dentry_t *root, uint32_t id, const char *target);
 int vfs_move_mount(const char *src, const char *target)
 {
 	mount_spot_t s = resolve_spot(src);
-	return s.top ? move_mount_to(s.top, s.id, target) : -ENOENT;
+	if (!s.top) return -ENOENT;
+	/* no mount's root is in the task's slot, which the next walk takes */
+	if (vfs_dentry_is_volatile(s.top)) return vfs_dentry_resolve(target) ? -EINVAL : -ENOENT;
+	return move_mount_to(s.top, s.id, target);
 }
 
 /* move_mount(2) of an attached mount it found already: m, held by the caller */
@@ -6671,6 +6676,10 @@ int vfs_symlink(const char *target, const char *linkpath)
 	if (!dir_path) return -ENOMEM;
 	if (new_name_too_long(fname)) { kfree(dir_path); return -ENAMETOOLONG; }
 
+	/* before the walk to parent, which may stand in the task's one slot
+	 * (volatile_slot) that the next walk takes */
+	vfs_stat_t ls = {0};
+	int there = vfs_lstat(linkpath, &ls) == 0;
 	vfs_dentry_t *parent = vfs_dentry_resolve(dir_path);
 	kfree(dir_path);
 	if (!parent || !parent->inode || !parent->inode->iops) return -1;
@@ -6681,8 +6690,7 @@ int vfs_symlink(const char *target, const char *linkpath)
 	if (!pr) pr = ll_check(parent, LANDLOCK_ACCESS_FS_MAKE_SYM);
 	if (pr) return pr;
 
-	vfs_stat_t ls = {0};
-	if (vfs_lstat(linkpath, &ls) == 0) return -EEXIST;   /* filesystems report it as a bare -1 */
+	if (there) return -EEXIST;   /* filesystems report it as a bare -1 */
 	uint32_t ended = name_ended(parent->inode, fname);
 	int sr = dir_dead(parent->inode) ? -ENOENT : parent->inode->iops->symlink(parent->inode, fname, target);
 	if (sr) return sr < -1 ? sr : -5;
