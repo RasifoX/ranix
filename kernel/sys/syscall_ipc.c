@@ -1826,7 +1826,7 @@ static long mq_send_k(int fd, const char *umsg, size_t len, uint32_t prio, const
     if ((r = mq_file(fd, &file))) return r;
     mq_t *mq = (mq_t *)file->inode->priv;
     if ((file->flags & 3) == O_RDONLY) { fput(file); return -EBADF; }
-    if ((long)len > mq->msgsize) { fput(file); return -EMSGSIZE; }
+    if (len > (size_t)mq->msgsize) { fput(file); return -EMSGSIZE; }
     mq_msg_t *m = kmalloc(sizeof(*m) + (len ? len : 1));
     if (!m) { fput(file); return -ENOMEM; }
     /* the caller's memory: a syscall argument, not a file operation buffer */
@@ -1860,8 +1860,8 @@ static long mq_receive_k(int fd, char *umsg, size_t len, uint32_t *uprio, const 
     if ((r = mq_file(fd, &file))) return r;
     mq_t *mq = (mq_t *)file->inode->priv;
     if ((file->flags & 3) == O_WRONLY) { fput(file); return -EBADF; }
-    if ((long)len < mq->msgsize) { fput(file); return -EMSGSIZE; }
-    if (!access_ok(umsg, len)) { fput(file); return -EFAULT; }   /* before a message is taken */
+    if (len < (size_t)mq->msgsize) { fput(file); return -EMSGSIZE; }
+    if (!access_ok(umsg, (size_t)mq->msgsize)) { fput(file); return -EFAULT; }   /* before a message is taken; none is longer */
     mq_msg_t *m = NULL;
     uint64_t f = spin_lock_irq(&mq_lock);
     while (!mq->msgs) {

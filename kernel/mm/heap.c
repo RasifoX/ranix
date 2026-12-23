@@ -220,6 +220,8 @@ static void *kmalloc_raw_once(size_t size) {
 static void *kmalloc_raw(size_t size) {
     void *p = kmalloc_raw_once(size);
     if (p || !mm_reclaim_ready) return p;
+    /* no reclaim makes room for these, and the order below would wrap on a huge one */
+    if (size == 0 || size > ((size_t)PAGE_SIZE << BUDDY_MAX_ORDER)) return NULL;
     cpu_context_t *c = arch_get_cpu_ctx();
     if (!c || c->no_reclaim) return NULL;
     int ord = 0;

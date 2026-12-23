@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <mqueue.h>
 
@@ -31,10 +32,22 @@ int main(void)
 
 	char buf[64];
 	ssize_t n = mq_receive(q, buf, sizeof(buf), NULL);
+	int first = n == 5 ? memcmp(buf, "hello", 5) : 1;
 	waitpid(pid, NULL, 0);
+
+	/* a length is unsigned: a huge one is too long to send, and room enough to receive */
+	static const size_t huge[] = { 65, (size_t)1 << (sizeof(size_t) * 8 - 1), (size_t)-1, (size_t)-64 };
+	int bad = 0;
+	for (int i = 0; i < 4; i++) {
+		errno = 0;
+		if (syscall(SYS_mq_timedsend, q, "x", huge[i], 0, NULL) != -1 || errno != EMSGSIZE) bad++;
+		char got[64] = "";
+		if (mq_send(q, "again", 5, 0) || syscall(SYS_mq_timedreceive, q, i ? got : buf, i ? huge[i] : 64, NULL, NULL) != 5) bad++;
+	}
+	if (bad) printf("FAIL: %d of the huge lengths\n", bad);
 	mq_close(q);
 	mq_unlink("/rxt");
 
-	puts(n == 5 && memcmp(buf, "hello", 5) == 0 ? "OK" : "FAIL");
+	puts(n == 5 && !bad && first == 0 ? "OK" : "FAIL");
 	return 0;
 }
