@@ -1487,7 +1487,7 @@ static long sys_socket(int domain, int type, int proto)
     if (!s) return -ENOMEM;
     if (domain == AF_PACKET) __atomic_fetch_add(&packet_socks, 1, __ATOMIC_RELAXED);   /* sock_put takes it back */
     if (sock_own(s) != 0) { sock_free(s); return -ENOMEM; }
-    s->dev = net_default_dev();
+    s->dev = net_default_dev(s->net_ns);
     s->unix_seqpacket = (uint8_t)seqpacket;
     if (domain == AF_PACKET) s->pk_proto = (uint16_t)proto;   /* the ethertype, network order */
     if (type == SOCK_RAW || domain == AF_NETLINK || domain == AF_PACKET) sock_register(s);
@@ -1817,7 +1817,7 @@ static long connect_set_peer(socket_t *s, const uint8_t *ka, uint32_t addrlen, u
         if (s->type == SOCK_DGRAM) {
             /* getaddrinfo probes a source address this way: no route means no such
              * source, not a socket that claims to be somewhere */
-            netdev_t *d6 = net_route_dev6(&s->remote_ip6, s->bound_dev);
+            netdev_t *d6 = net_route_dev6(s->net_ns, &s->remote_ip6, s->bound_dev);
             in6_addr_t src = ipv6_src_for(d6, &s->remote_ip6);
             if (in6_is_unspec(&src)) return -EADDRNOTAVAIL;   /* no source first, as Linux */
             if (!ipv6_reachable(d6, &s->remote_ip6)) return -ENETUNREACH;
@@ -1931,7 +1931,7 @@ static long sys_connect(int fd, const void *uaddr, uint32_t addrlen)
     /* fail fast on an unreachable IPv6 peer (no on-link prefix, no router) so an
      * AF_UNSPEC client falls back to IPv4 instead of blocking on a dropped SYN */
     if (s->domain == AF_INET6) {
-        netdev_t *d6 = net_route_dev6(&s->remote_ip6, s->bound_dev);
+        netdev_t *d6 = net_route_dev6(s->net_ns, &s->remote_ip6, s->bound_dev);
         in6_addr_t src = ipv6_src_for(d6, &s->remote_ip6);
         if (in6_is_unspec(&src)) return -EADDRNOTAVAIL;   /* no source first, as Linux */
         if (!ipv6_reachable(d6, &s->remote_ip6)) {
@@ -1979,7 +1979,7 @@ static netdev_t *sock_dev6(socket_t *s, const in6_addr_t *dst, uint32_t scope)
         netdev_t *d = net_dev_by_index(s->net_ns, s->ip6_mcast_if);
         if (d) return d;
     }
-    return net_route_dev6(dst, s->bound_dev);
+    return net_route_dev6(s->net_ns, dst, s->bound_dev);
 }
 
 /* The hop limit a socket's IPv6 datagram leaves with: its IPV6_MULTICAST_HOPS

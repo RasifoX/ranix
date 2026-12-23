@@ -254,16 +254,16 @@ void netdev_alloc_name(netdev_t *dev, const char *prefix);   /* before net_regis
 int  net_rename(netdev_t *dev, const char *want);            /* root's name for it: 0, -EINVAL, -EEXIST */
 netdev_t *net_dev(int idx);          /* idx-th device in the current namespace */
 netdev_t *net_dev_in(net_namespace_t *ns, int idx);
-netdev_t *net_dev_by_ip(uint32_t ip);
 netdev_t *net_dev_by_ip_in(net_namespace_t *ns, uint32_t ip);
 int       net_ifindex(const netdev_t *dev);   /* 0: not registered */
 netdev_t *net_dev_by_index(net_namespace_t *ns, int ifindex);
 int       net_set_admin_up(netdev_t *dev, int up);   /* root's link up/down */
-netdev_t *net_default_dev(void);     /* real NIC if present, else loopback */
-/* Egress device for a destination; oif != NULL (SO_BINDTODEVICE) restricts the
- * choice to that device. No route: the namespace's loopback = unreachable. */
-netdev_t *net_route_dev(uint32_t dst_ip, netdev_t *oif);
-netdev_t *net_route_dev6(const in6_addr_t *dst, netdev_t *oif);
+netdev_t *net_default_dev(net_namespace_t *ns);     /* real NIC if present, else loopback */
+/* Egress device for a destination in ns, which for a socket is the one it was made
+ * in, wherever its user is now; oif != NULL (SO_BINDTODEVICE) restricts the choice
+ * to that device. No route: the namespace's loopback = unreachable. */
+netdev_t *net_route_dev(net_namespace_t *ns, uint32_t dst_ip, netdev_t *oif);
+netdev_t *net_route_dev6(net_namespace_t *ns, const in6_addr_t *dst, netdev_t *oif);
 /* Loopback as Linux models it: a device of its own type, not an address. A new
  * namespace's is down and has no address; setting it up gives it 127.0.0.1/8
  * and ::1 when it has none; setting it down drops ::1 and keeps 127.0.0.1.

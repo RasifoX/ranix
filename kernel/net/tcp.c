@@ -1421,7 +1421,7 @@ uint32_t tcp_get_info(socket_t *s, void *buf, uint32_t buflen)
 
 int tcp_connect(socket_t *s)
 {
-    s->dev = (s->domain == AF_INET6) ? net_route_dev6(&s->remote_ip6, s->bound_dev)
+    s->dev = (s->domain == AF_INET6) ? net_route_dev6(s->net_ns, &s->remote_ip6, s->bound_dev)
                                      : sock_route4(s, s->remote_ip);
     uint32_t isn = tcp_isn();   /* before tcp_lock: the generator takes its own */
     uint64_t tl = spin_lock_irq(&tcp_lock);

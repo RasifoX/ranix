@@ -1852,6 +1852,7 @@ check "unshare-perm" "OK"        "$(timeout 10 /bin/test_unshare_perm 2>/dev/nul
 check "net-ns"      "netns-ok" "$(timeout 10 /bin/test_netns 2>/dev/null)"
 check "c-netnslo"    "OK"        "$(timeout 15 /bin/test_netnslo 2>&1 | last)"
 check "c-netnsend"   "OK"        "$(timeout 60 /bin/test_netnsend 6 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+check "c-socketns"   "OK"        "$(timeout 60 /bin/test_socketns 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "netns-unix"  "OK"        "$(timeout 15 /bin/test_netns_unix 2>/dev/null | last)"
 check "cgroup-ns"   "cgroupns-ok" "$(timeout 10 /bin/test_cgroupns 2>/dev/null)"
 check "container"     "container-ok" "$(timeout 12 /bin/test_container 2>/dev/null)"
