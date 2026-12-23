@@ -1330,6 +1330,7 @@ check "c-mntbusy"          "OK"                 "$(timeout 30 /bin/test_mntbusy 
 check "c-bindroot"          "OK"                 "$(timeout 30 /bin/test_bindroot 2>&1 | last)"
 # devtmpfs is one filesystem in every mount of it: what one shows stays when another goes, what goes through one is gone from both
 check "c-devtwice"          "OK"                 "$(timeout 30 /bin/test_devtwice 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+check "c-ovlself"          "OK"                 "$(timeout 30 /bin/test_ovlself 2>&1 | last)"
 # an epoll watch with no events reports ERR/HUP; a fired ONESHOT stays silent (logind's tty0/active)
 check "c-epollzero"        "OK"                 "$(timeout 20 /bin/test_epollzero 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # 300 abstract and 300 path Unix sockets bound at once (the table grows; Arch's systemctl got ENOSPC at 64)

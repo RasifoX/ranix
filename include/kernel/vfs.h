@@ -549,7 +549,7 @@ typedef struct vfs_dentry {
     uint32_t           pins;     /* mounts holding this dentry; unlink and umount refuse */
     uint32_t           retired;  /* waiting in the grave: a walk may still read it */
     uint8_t            shared;   /* its filesystem has other trees that show the same inodes, each with
-                                  * dentries of its own (devtmpfs, mounted twice) */
+                                  * dentries of its own (devtmpfs mounted twice, an overlay's upper layer) */
     uint8_t            keeps;    /* and so its inode stays as long as it does: counted in shown */
     struct vfs_dentry *grave_next;   /* its own link: next stays what a walker follows */
     struct vfs_dentry **pprev;   /* the link pointing here (parent->child or a sibling's next); NULL if in no list */
@@ -1076,6 +1076,9 @@ extern unsigned long pipe_user_pages_soft, pipe_user_pages_hard;     /* /proc/sy
  * inode means anything, and a dentry kept past that must not be one. */
 vfs_dentry_t *vfs_dentry_resolve(const char *path);
 vfs_dentry_t *vfs_dentry_resolve_kept(const char *path);   /* pinned: vfs_dentry_unpin; for binds */
+/* names below top come and go by another way too (an overlay's upper layer): what
+ * the cache shows there keeps its inodes, as in a filesystem mounted twice */
+void          vfs_dentry_share(vfs_dentry_t *top);
 /* statx's STATX_ATTR_MOUNT_ROOT: 1 when what path names (links followed) or what
  * f was opened on is the root of a mount, else 0; the mount's mountinfo ID in
  * *mnt_id (0: none). -1: path names nothing. */

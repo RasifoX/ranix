@@ -669,14 +669,33 @@ static int ovl_layer(const char *opts, const char *key, vfs_dentry_t **d)
 	return r;
 }
 
-/* lowerdir=, and upperdir= for one that can be written. workdir= is taken and
- * not used: no rename needs a second directory yet. */
+static int ovl_below(const vfs_dentry_t *d, const vfs_dentry_t *top)
+{
+	while (d && d != top) d = d->parent;
+	return d != NULL;
+}
+
+/* lowerdir=, and upperdir= for one that can be written. workdir= is not used, as
+ * no rename needs a second directory yet; one inside the upper directory, or
+ * around it, is EINVAL as on Linux (ovl_workdir_ok). */
 int overlay_mount(vfs_mount_t *mnt, void *data)
 {
 	vfs_dentry_t *ld, *ud;
 	int r = ovl_layer(data, "lowerdir", &ld);
 	if (r <= 0) return r ? r : -EINVAL;
 	if ((r = ovl_layer(data, "upperdir", &ud)) < 0) { vfs_dentry_unpin(ld); return r; }
+	if (ud) {
+		vfs_dentry_t *wd;
+		r = ovl_layer(data, "workdir", &wd);
+		int inside = r > 0 && (ovl_below(wd, ud) || ovl_below(ud, wd));
+		if (r > 0) vfs_dentry_unpin(wd);
+		if (r < 0 || inside) {
+			vfs_dentry_unpin(ld);
+			vfs_dentry_unpin(ud);
+			return r < 0 ? r : -EINVAL;
+		}
+		vfs_dentry_share(ud);   /* names go from it through the overlay, past its own dentries */
+	}
 
 	ovl_sb_t *sb = kmalloc(sizeof(*sb));
 	vfs_inode_t *root = NULL;

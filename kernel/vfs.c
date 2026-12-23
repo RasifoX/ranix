@@ -1201,6 +1201,18 @@ vfs_dentry_t *vfs_dentry_create(vfs_dentry_t *parent, const char *name, vfs_inod
 	return d;
 }
 
+void vfs_dentry_share(vfs_dentry_t *top)
+{
+	uint64_t f = spin_lock_irq(&vfs_lock);
+	for (vfs_dentry_t *d = top; d; ) {
+		if (!d->shared) { d->shared = 1; dentry_keep(d, d->inode); }
+		if (d->child) { d = d->child; continue; }
+		while (d != top && !d->next) d = d->parent;
+		d = d == top ? NULL : d->next;
+	}
+	spin_unlock_irq(&vfs_lock, f);
+}
+
 /* Test kernels only (PR_RANIX_TEST_HOOK bit 8): 200 ms between a create's
  * filesystem answer and caching the new name, so a remove lands there for certain. */
 static void hook_pause(uint32_t bit)
