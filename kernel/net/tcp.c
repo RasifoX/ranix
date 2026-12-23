@@ -608,16 +608,55 @@ int tcp_send_wait(socket_t *s)
 
 /* ── port allocation ─────────────────────────────────────── */
 
-static uint16_t   next_ephemeral  = 49152;
+#define EPHEMERAL_FIRST 49152
+#define EPHEMERAL_PORTS (65536 - EPHEMERAL_FIRST)
+static uint16_t   next_ephemeral  = EPHEMERAL_FIRST;
 static spinlock_t ephemeral_lock  = SPINLOCK_INIT;
 
 uint16_t alloc_port(void)
 {
     uint64_t f = spin_lock_irq(&ephemeral_lock);
     uint16_t p = next_ephemeral++;
-    if (next_ephemeral == 0) next_ephemeral = 49152;
+    if (next_ephemeral == 0) next_ephemeral = EPHEMERAL_FIRST;
     spin_unlock_irq(&ephemeral_lock, f);
     return p;
+}
+
+static int tcp_same_ends(const socket_t *o, const socket_t *s, uint16_t port)
+{
+    return o->net_ns == s->net_ns && o->domain == s->domain && o->local_port == port && o->remote_port == s->remote_port &&
+           (s->domain == AF_INET6 ? in6_eq(&o->remote_ip6, &s->remote_ip6) : o->remote_ip == s->remote_ip);
+}
+
+/* s gets port as its end of the connection to its peer, unless a socket of its
+ * namespace is in the way: one that is bound to a port we only picked, or a
+ * connection with the same two ends, which would get the answers meant for ours.
+ * One of this machine with itself that only waits out its TIME_WAIT makes room
+ * after a second, as Linux's (tcp_tw_reuse): it is *old, for the caller to free.
+ * tcp_lock is held. */
+static int tcp_claim_port(socket_t *s, uint16_t port, int picked, socket_t **old)
+{
+    uint64_t f = spin_lock_irq(&gsock_lock);
+    socket_t *o = picked ? sock_conn_chain(port, 0) : NULL;
+    while (o && (o->net_ns != s->net_ns || o->local_port != port || (o->remote_port && o->tcp_state != TCP_LISTEN)))
+        o = o->conn_next;
+    if (!o) {
+        o = sock_conn_chain(port, s->remote_port);
+        while (o && (o == s || o->tcp_state == TCP_CLOSED || !tcp_same_ends(o, s, port))) o = o->conn_next;
+        if (o && o->tcp_state == TCP_TIME_WAIT && o->orphan && netdev_is_loopback(s->dev) &&
+            o->linger_deadline + TIMER_HZ <= kernel_ticks + TCP_TIME_WAIT_TICKS) {
+            sock_hold(o);
+            o->tcp_state = TCP_CLOSED;
+            o->orphan = 0;
+            *old = o;
+            o = NULL;
+        }
+    }
+    spin_unlock_irq(&gsock_lock, f);
+    if (o) return 0;
+    s->local_port = port;
+    sock_register(s);
+    return 1;
 }
 
 /* ── socket lookup ───────────────────────────────────────── */
@@ -1424,8 +1463,16 @@ int tcp_connect(socket_t *s)
     s->dev = (s->domain == AF_INET6) ? net_route_dev6(s->net_ns, &s->remote_ip6, s->bound_dev)
                                      : sock_route4(s, s->remote_ip);
     uint32_t isn = tcp_isn();   /* before tcp_lock: the generator takes its own */
-    uint64_t tl = spin_lock_irq(&tcp_lock);
-    if (!s->local_port) s->local_port = alloc_port();
+    int picked = !s->local_port;   /* else it is bound: that port or none */
+    socket_t *old = NULL;
+    uint64_t tl;
+    for (int left = picked ? EPHEMERAL_PORTS : 1; ; left--) {
+        if (!left) return -EADDRNOTAVAIL;
+        tl = spin_lock_irq(&tcp_lock);
+        if (tcp_claim_port(s, picked ? alloc_port() : s->local_port, picked, &old)) break;
+        spin_unlock_irq(&tcp_lock, tl);
+    }
+    if (old) isn = old->snd_nxt + 65537;   /* above all that it sent (RFC 6191) */
     if (s->domain == AF_INET6) s->local_ip6 = ipv6_src_for(s->dev, &s->remote_ip6);
     else if (!s->local_ip)     s->local_ip  = s->dev->ip;
     s->snd_una   = isn;
@@ -1440,7 +1487,7 @@ int tcp_connect(socket_t *s)
     s->connect_inprog = 1;
     s->tcp_state = TCP_SYN_SENT;
     spin_unlock_irq(&tcp_lock, tl);
-    sock_register(s);
+    if (old) { sock_free(old); sock_put(old); }
 
     /* ARP retry loop: ip_tx returns -1 on ARP miss; poll until resolved. Must
      * run WITHOUT tcp_lock — net_poll re-enters tcp_rx which takes it. */
@@ -1699,7 +1746,7 @@ int tcp_disconnect(socket_t *s)
         s->local_port = 0;
         s->local_ip = 0;
         memset(&s->local_ip6, 0, sizeof(s->local_ip6));
-    }
+    } else sock_register(s);   /* bound again and no more: found by that port alone */
     return 0;
 }
 

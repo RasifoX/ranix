@@ -1848,6 +1848,7 @@ check "chroot-escape" "OK"       "$(timeout 10 /bin/test_chroot_escape 2>/dev/nu
 check "netfilter-perm" "OK"      "$(timeout 10 /bin/test_netfilter_perm 2>/dev/null | last)"
 check "c-firewall"     "OK"      "$(timeout 40 /bin/test_firewall 2>/dev/null | last)"
 check "c-tcpspoof"     "OK"      "$(timeout 30 /bin/test_tcpspoof 2>/dev/null | last)"
+check "c-connport"     "OK"      "$(timeout 60 /bin/test_connport 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "setns-perm"   "OK"        "$(timeout 10 /bin/test_setns_perm 2>/dev/null | last)"
 check "unshare-perm" "OK"        "$(timeout 10 /bin/test_unshare_perm 2>/dev/null | last)"
 check "net-ns"      "netns-ok" "$(timeout 10 /bin/test_netns 2>/dev/null)"
