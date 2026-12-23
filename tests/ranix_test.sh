@@ -1176,6 +1176,7 @@ check "c-fdpinrace"        "OK"                 "$(timeout 60 /bin/test_fdpinrac
 check "c-busydir" "OK" "$(timeout 60 /bin/test_busydir 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-busydir-ext" "OK" "$(timeout 60 /bin/test_busydir /mnt 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-rootover" "OK" "$(timeout 60 /bin/test_rootover 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
+check "c-forkrefused" "OK" "$(timeout 60 /bin/test_forkrefused 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-uringwrite" "OK" "$(timeout 60 /bin/test_uringwrite 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-romapforce" "OK" "$(timeout 60 /bin/test_romapforce 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-coreunmap" "OK" "$(timeout 60 /bin/test_coreunmap 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"

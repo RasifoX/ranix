@@ -4847,13 +4847,7 @@ fd_table_t *fd_table_get(fd_table_t *t)
 
 void fd_table_put(fd_table_t *t)
 {
-	if (!t) return;
-	if ((int32_t)atomic_sub_fetch32((volatile uint32_t*)&t->refcount, 1) <= 0) fd_table_destroy(t);
-}
-
-void fd_table_destroy(fd_table_t *t)
-{
-	if (!t) return;
+	if (!t || (int32_t)atomic_sub_fetch32((volatile uint32_t*)&t->refcount, 1) > 0) return;
 	/* refcount hit 0: no other thread shares this table, so no lock needed. */
 	for (int i = 0; i < t->cap; i++)
 		if (t->files[i]) fput(t->files[i]);

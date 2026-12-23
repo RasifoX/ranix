@@ -310,7 +310,7 @@ pid_t proc_exec_argv(const char *name, const void *elf_data, size_t elf_len, con
 
 fail:
 	if (p->vm) vm_destroy(p->vm);
-	if (p->fds) fd_table_destroy(p->fds);
+	fd_table_put(p->fds);
 	fs_put(p->fs);
 	sighand_put(p->sighand);
 	if (p->kstack) kstack_free(p->kstack);
@@ -577,7 +577,7 @@ static void fork_undo(process_t *child)
 	fs_put(child->fs);
 	proc_free_parts(child);
 	if (child->vm)     vm_destroy(child->vm);
-	if (child->fds)    fd_table_destroy(child->fds);
+	fd_table_put(child->fds);   /* the caller's own with CLONE_FILES */
 	sighand_put(child->sighand);
 	if (child->kstack) kstack_free(child->kstack);
 	if (child->uts_ns) uts_ns_put(child->uts_ns);
@@ -997,6 +997,7 @@ static void thread_undo(process_t *child)
 	if (child->user_ns) user_ns_put(child->user_ns);
 	if (child->net_ns) net_ns_put(child->net_ns);
 	if (child->cgroup_ns) cgroup_ns_put(child->cgroup_ns);
+	if (child->semundo) sem_undo_put(child);   /* the group's list, which it never used */
 }
 
 /* ns_flags: CLONE_NEW* for a clone(CLONE_VM) process (never a thread), made as

@@ -1783,7 +1783,7 @@ static long do_execve(char *kpath, char * const argv[], char * const envp[], exe
  * child with more than a pipe's worth to say never finished (LTP's kirk, hung
  * five hours on copy_file_range01). */
 /* the pid is stored inline in priv (not heap), so clear it before teardown
- * frees the inode — otherwise fd_table_destroy would kfree a bogus pointer */
+ * frees the inode — otherwise fd_table_put would kfree a bogus pointer */
 static int pidfd_close_vfs(vfs_file_t *f) { if (f->inode) f->inode->priv = NULL; return 0; }
 
 /* POLLIN once every task of the process has exited, it is reaped, or its pid

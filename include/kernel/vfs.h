@@ -974,7 +974,6 @@ int         fd_table_unshare(fd_table_t **tp);   /* a shared table becomes the c
 void       fd_table_keep_only(fd_table_t *t, const int *keep, int n);
 fd_table_t *fd_table_get(fd_table_t *t);   /* increment refcount, return t */
 void        fd_table_put(fd_table_t *t);    /* decrement refcount; destroy when 0 */
-void        fd_table_destroy(fd_table_t *t); /* unconditional destroy (legacy) */
 int         fd_alloc(fd_table_t *t, vfs_file_t *f);
 int         fd_alloc_at(fd_table_t *t, vfs_file_t *f, int fd);
 int         fd_alloc_from(fd_table_t *t, vfs_file_t *f, int start, int cloexec);   /* the first free number from start on */
