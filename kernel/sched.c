@@ -1300,12 +1300,12 @@ void sched_tick(void)
 	/* Every other sleeper is woken by whoever it waits for. With nothing due the
 	 * lock all CPUs want is left alone; what one of them arms just now is the next
 	 * tick's. */
-	if (!tick_due(0)) return;
-	uint64_t f = spin_lock_irq(&sched_lock);
-	for (process_t *t; (t = sleeper_due(kernel_ticks)); ) tick_wake(t);
-	itimers_tick();
-
-	spin_unlock_irq(&sched_lock, f);
+	if (tick_due(0)) {
+		uint64_t f = spin_lock_irq(&sched_lock);
+		for (process_t *t; (t = sleeper_due(kernel_ticks)); ) tick_wake(t);
+		itimers_tick();
+		spin_unlock_irq(&sched_lock, f);
+	}
 	poll_run_later();
 }
 
