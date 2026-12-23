@@ -610,6 +610,14 @@ static void tick_wake(process_t *t)
 	arch_get_cpu_ctx()->need_resched = 1;
 }
 
+/* Is a sleeper or an ITIMER_REAL due within so many ticks? Asked without a lock. */
+static int tick_due(uint64_t ticks)
+{
+	uint64_t alarm = timeq_next(&itimers);
+	return timeq_next(&sleepers) <= kernel_ticks + ticks ||
+	       (alarm != ~0ULL && alarm <= mono_ns() + ticks * NS_PER_TICK);
+}
+
 /* The tick's part: SIGALRM for every ITIMER_REAL that is due, an interval one
  * set again from where it was due (skipping what it missed, one SIGALRM for them
  * as Linux). Under sched_lock. */
@@ -1209,14 +1217,7 @@ static int bsp_may_slow(void)
 {
 	if (kernel_ticks % TICK_SLOW) return 0;
 	if (sched_any_queued() || sched_next_busy(-1) >= 0) return 0;
-	uint64_t f = spin_lock_irq(&sched_lock);
-	uint64_t alarm = timeq_next(&itimers);
-	spin_lock(&sleepers_lock);
-	uint64_t wake = timeq_next(&sleepers);
-	spin_unlock(&sleepers_lock);
-	spin_unlock_irq(&sched_lock, f);
-	return wake > kernel_ticks + 2 * TICK_SLOW &&
-	       (alarm == ~0ULL || alarm > mono_ns() + 2 * TICK_SLOW * NS_PER_TICK);
+	return !tick_due(2 * TICK_SLOW);
 }
 
 static void bsp_fast(cpu_context_t *c)
@@ -1283,8 +1284,7 @@ void sched_tick(void)
 	itimer_charge_cpu(current);
 	kwatch_tick_local(current, arch_get_cpu_ctx());
 
-	uint64_t f = spin_lock_irq(&sched_lock);
-
+	/* this CPU's own matters: the task on it and its queue */
 	if (current->pid != 0) {
 		if (--current->ticks_remaining <= 0)
 			arch_get_cpu_ctx()->need_resched = 1;
@@ -1292,7 +1292,11 @@ void sched_tick(void)
 		arch_get_cpu_ctx()->need_resched = 1;
 	}
 
-	/* every other sleeper is woken by whoever it waits for */
+	/* Every other sleeper is woken by whoever it waits for. With nothing due the
+	 * lock all CPUs want is left alone; what one of them arms just now is the next
+	 * tick's. */
+	if (!tick_due(0)) return;
+	uint64_t f = spin_lock_irq(&sched_lock);
 	for (process_t *t; (t = sleeper_due(kernel_ticks)); ) tick_wake(t);
 	itimers_tick();
 

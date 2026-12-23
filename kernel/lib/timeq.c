@@ -12,12 +12,18 @@
 
 #define node_of(a) avl_entry(a, struct timeq_node, n)
 
+static void set_first(struct timeq *q, struct timeq_node *t)
+{
+	q->first = t;
+	q->next_inv = t ? ~t->at : 0;
+}
+
 void timeq_del(struct timeq *q, struct timeq_node *t)
 {
 	if (!t->queued) return;
 	if (q->first == t) {
 		struct avl_node *next = avl_next(&t->n);
-		q->first = next ? node_of(next) : NULL;
+		set_first(q, next ? node_of(next) : NULL);
 	}
 	avl_erase(&q->root, &t->n, NULL);
 	t->queued = 0;
@@ -36,5 +42,5 @@ void timeq_set(struct timeq *q, struct timeq_node *t, uint64_t at)
 	t->at = at;
 	t->queued = 1;
 	avl_link(&q->root, &t->n, parent, right, NULL);
-	if (!q->first || at < q->first->at) q->first = t;
+	if (!q->first || at < q->first->at) set_first(q, t);
 }
