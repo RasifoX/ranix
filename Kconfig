@@ -16,6 +16,9 @@ config SCHED_QUANTUM
 config KSTACK_SIZE
 	int "Kernel stack per process (bytes)"
 	default 16384
+	help
+	  A power of two. The debug kernels need 32768: the checks the
+	  compiler adds make every stack frame larger.
 
 config DENTRY_MAX
 	int "Max cached dentries"

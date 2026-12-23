@@ -110,7 +110,7 @@ pid_t proc_create(const char *name, void (*fn)(void))
 	p->fds = fd_table_create();
 	p->fs  = fs_new();
 
-	uint8_t *sp_top = p->kstack + kstack_size_val;
+	uint8_t *sp_top = kstack_top(p);
 	arch_context_t *ctx = (arch_context_t *)(sp_top - sizeof(arch_context_t));
 	arch_context_init(ctx, fn, (uint64_t)sp_top);
 	p->ctx = ctx;
@@ -264,7 +264,7 @@ pid_t proc_exec_argv(const char *name, const void *elf_data, size_t elf_len, con
 	p->kstack = kstack_alloc();
 	if (!p->kstack) goto fail;
 
-	uint8_t *ksp = p->kstack + kstack_size_val;
+	uint8_t *ksp = kstack_top(p);
 	arch_context_t *ctx = (arch_context_t *)(ksp - sizeof(arch_context_t));
 
 	arch_context_init_user(ctx, jump_entry, sp);
@@ -399,7 +399,7 @@ static int fork_copy_vmas(process_t *child, process_t *parent)
  * clone, for a thread), on the stack the caller gave if any. */
 static void new_task_ctx(process_t *child, process_t *parent, uint64_t newsp)
 {
-	uint8_t *ksp = child->kstack + kstack_size_val;
+	uint8_t *ksp = kstack_top(child);
 	arch_context_t *cctx = (arch_context_t *)(ksp - sizeof(arch_context_t));
 	memcpy(cctx, parent->in_syscall ? parent->uctx : parent->ctx, sizeof(arch_context_t));   /* a sleep moves ctx */
 	/* the FPU as the parent has it now: in the registers if it is running here */

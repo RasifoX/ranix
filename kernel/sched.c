@@ -180,8 +180,11 @@ void proc_wake_waiters(pid_t tgid)
 
 #define KSTACK_CANARY 0xDEADBEEFCAFEBABEULL
 
+_Static_assert(KSTACK_SIZE >= 2 * PAGE_SIZE && !(KSTACK_SIZE & (KSTACK_SIZE - 1)),
+               "CONFIG_KSTACK_SIZE must be a power of two, two pages or more");
+/* as configured; kstack_size= on the command line changes both */
 static int kstack_size_val  = KSTACK_SIZE;
-static int kstack_order_val = 2; /* buddy order; 2 = 4 pages = 16384 bytes */
+static int kstack_order_val = __builtin_ctzl(KSTACK_SIZE / PAGE_SIZE);   /* buddy order */
 
 /* Bytes of task kernel stacks given out: /proc/meminfo KernelStack */
 int64_t kstack_bytes;
@@ -194,6 +197,9 @@ static uint8_t *kstack_alloc(void)
 	*(uint64_t *)ks = KSTACK_CANARY;
 	return ks;
 }
+
+/* Where p's stack begins, its highest address */
+uint8_t *kstack_top(const process_t *p) { return p->kstack + kstack_size_val; }
 
 void kstack_free(uint8_t *ks)
 {
@@ -1521,7 +1527,7 @@ void schedule(void)
 	cpu->psi = next->psi;
 	next->hung_switches++;
 	/* IMPORTANT: update the syscall kstack pointer */
-	cpu->kstack_top = next->kstack + kstack_size_val;
+	cpu->kstack_top = kstack_top(next);
 	smp_mb();
 
 	arch_restore_tls(next);
