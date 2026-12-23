@@ -99,8 +99,7 @@ static void wifi_pick_name(char *out)
         nm[k++] = (char)('0' + n % 10);
         nm[k] = '\0';
         int used = 0;
-        for (int i = 0; net_dev(i); i++)
-            if (strcmp(net_dev(i)->name, nm) == 0) { used = 1; break; }
+        for_each_netdev(d, &init_net_ns) used |= !strcmp(d->name, nm);
         if (!used) { memcpy(out, nm, (size_t)k + 1); return; }
     }
     memcpy(out, "wlan", 5);

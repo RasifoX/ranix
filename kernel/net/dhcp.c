@@ -207,8 +207,8 @@ static int dhcp_exchange(netdev_t *dev, uint32_t *out_dns, int can_sleep)
  * has to stay off it for the duration or it swallows the OFFER/ACK. */
 int dhcp_configure(netdev_t *dev, uint32_t *out_dns, int can_sleep)
 {
-	dev->rx_claimed = 1;
+	netdev_rx_claim(dev, 1);
 	int rc = dhcp_exchange(dev, out_dns, can_sleep);
-	dev->rx_claimed = 0;
+	netdev_rx_claim(dev, 0);
 	return rc;
 }

@@ -179,11 +179,13 @@ typedef struct netdev {
 
     /* RX queue — filled by poll, drained by net_poll */
     spinlock_t  rx_lock;
-    volatile int rx_claimed;   /* DHCP owns the RX queue; net_poll must not drain it */
+    volatile int rx_claimed;   /* somebody else empties the RX queue, not net_poll (netdev_rx_claim) */
+    uint32_t    rx_looped;     /* how many of the queued frames were turned round here */
     skb_t      *rx_head;
     skb_t      *rx_tail;
 
     struct net_namespace *net_ns;     /* owning network namespace */
+    struct netdev *ns_next;           /* the next one of its namespace (for_each_netdev) */
     uint16_t    mtu;                  /* SIOCSIFMTU; 0 = the default, 1500 */
     uint8_t     addr_gen_mode;        /* IPv6 IFLA_INET6_ADDR_GEN_MODE, as set over rtnetlink (0 eui64) */
     int         conf_tag;             /* net.ipv4.conf.NAME.tag: a label, as Linux's (no effect) */
@@ -213,6 +215,7 @@ typedef struct net_namespace {
     int           refcount;
     unsigned long inum;
     int           last_ifindex;       /* the highest number given out */
+    netdev_t     *devs;               /* its devices, in the order they came (for_each_netdev) */
     netdev_t      lo;                 /* this namespace's private loopback */
     unix_bind_t  *unix_reg;           /* unix_reg_cap entries, under syscall_net.c's unix_reg_lock */
     int           unix_reg_cap;
@@ -226,6 +229,12 @@ typedef struct net_namespace {
     struct route6 *rt6;               /* root's IPv6 routes: rt6_n of rt6_cap (route6.c) */
     uint32_t      rt6_n, rt6_cap;
 } net_namespace_t;
+
+/* The devices of a namespace the caller holds. One joins at the end and stays as
+ * long as its namespace, so the walk takes no lock. */
+#define for_each_netdev(d, ns) \
+    for (netdev_t *d = __atomic_load_n(&(ns)->devs, __ATOMIC_ACQUIRE); d; \
+         d = __atomic_load_n(&d->ns_next, __ATOMIC_ACQUIRE))
 
 extern net_namespace_t init_net_ns;
 extern unix_bind_t init_unix_reg[UNIX_REG_FIRST];
@@ -304,6 +313,7 @@ void netdev_count_tx(netdev_t *dev, uint32_t len);
 /* Every frame leaves through here, not dev->tx: this is what counts it. */
 int  netdev_tx(netdev_t *dev, skb_t *skb);
 skb_t *netdev_rx_dequeue(netdev_t *dev);
+void netdev_rx_claim(netdev_t *dev, int on);     /* on: the caller empties dev's RX queue, not net_poll */
 
 void net_init(void);
 void net_dhcp_all(void);

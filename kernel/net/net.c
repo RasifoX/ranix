@@ -116,11 +116,13 @@ void skb_free(skb_t *skb)
 
 /* ── netdev registry (dynamic) ───────────────────────────── */
 
+/* Every device of every namespace, for the walks that serve them all: the poller's and
+ * the watcher's. A lookup goes by its namespace's own list (for_each_netdev). */
 #define NETDEV_INIT_CAP 4
 static netdev_t **devs;
 static int        ndevs;
 static int        devs_cap;
-static spinlock_t devs_lock = SPINLOCK_INIT;   /* writers of devs[]; readers walk it bare */
+static spinlock_t devs_lock = SPINLOCK_INIT;   /* devs[] and the namespaces' lists; the poller reads bare */
 
 static int lo_tx(netdev_t *dev, skb_t *skb);   /* defined below */
 
@@ -155,17 +157,29 @@ net_namespace_t *net_ns_get(net_namespace_t *ns)
     return ns;
 }
 
+/* another hold on a namespace found through a device in devs[], unless it is going */
+static int net_ns_tryget(net_namespace_t *ns)
+{
+    uint64_t f = spin_lock_irq(&netns_lock);
+    int alive = ns->refcount > 0;
+    if (alive && ns != &init_net_ns) ns->refcount++;
+    spin_unlock_irq(&netns_lock, f);
+    return alive;
+}
+
 static void netdev_unregister(netdev_t *dev)
 {
     uint64_t f = spin_lock_irq(&devs_lock);
     for (int i = 0; i < ndevs; i++)
         if (devs[i] == dev) {
             for (int j = i; j < ndevs - 1; j++) devs[j] = devs[j + 1];
-            ndevs--;
+            devs[ndevs - 1] = NULL;   /* the poller may still count to here */
+            __atomic_store_n(&ndevs, ndevs - 1, __ATOMIC_RELEASE);
             dev->ifindex = 0;
             break;
         }
     spin_unlock_irq(&devs_lock, f);
+    netdev_rx_claim(dev, 1);  /* what still waits there is net_ns_reap's */
     neighq_forget_dev(dev);   /* nothing held may leave through it later */
 }
 
@@ -258,8 +272,7 @@ void netdev_alloc_name(netdev_t *dev, const char *prefix)
         memcpy(want, prefix, w);
         while (nd) want[w++] = dig[--nd];
         int used = 0;
-        netdev_t *o;
-        for (int k = 0; !used && (o = net_dev(k)) != NULL; k++) used = !strcmp(o->name, want);
+        for_each_netdev(o, &init_net_ns) used |= !strcmp(o->name, want);
         if (used) continue;
         memcpy(dev->name, want, sizeof(want));
         return;
@@ -299,8 +312,7 @@ static int netdev_name_number(char out[IFNAMSIZ], const char *want, int at, unsi
 /* the device of ns called n, or NULL. Caller holds devs_lock. */
 static netdev_t *netdev_named(const net_namespace_t *ns, const char *n)
 {
-    for (int i = 0; i < ndevs; i++)
-        if (devs[i]->net_ns == ns && !strcmp(devs[i]->name, n)) return devs[i];
+    for_each_netdev(d, ns) if (!strcmp(d->name, n)) return d;
     return NULL;
 }
 
@@ -352,11 +364,12 @@ void net_register(netdev_t *dev)
         int nc = devs_cap ? devs_cap * 2 : NETDEV_INIT_CAP;
         netdev_t **nb = kmalloc((size_t)nc * sizeof(netdev_t *));
         if (!nb) { spin_unlock_irq(&devs_lock, df); return; }
-        /* the old array is not freed: a reader may be walking it */
+        /* the old array is not freed: the poller may be walking it */
         if (devs) memcpy(nb, devs, (size_t)ndevs * sizeof(netdev_t *));
-        devs = nb; devs_cap = nc;
+        __atomic_store_n(&devs, nb, __ATOMIC_RELEASE);
+        devs_cap = nc;
     }
-    if (!dev->net_ns) dev->net_ns = current_net_ns();
+    if (!dev->net_ns) dev->net_ns = &init_net_ns;   /* whoever loads the driver, as Linux */
     if (dev != &dev->net_ns->lo) dev->conf_tag = dev->net_ns->conf_default_tag;   /* a new device: its namespace's default */
     dev->ip6_cnf = dev->net_ns->ip6_cnf_default;
     if (dev == &dev->net_ns->lo) dev->ip6_cnf.use_tempaddr = -1;   /* as Linux's loopback */
@@ -370,7 +383,13 @@ void net_register(netdev_t *dev)
     if (dev == &ns->lo) dev->ifindex = 1;
     else dev->ifindex = ns->last_ifindex < 1 ? 2 : ns->last_ifindex + 1;
     if (dev->ifindex > ns->last_ifindex) ns->last_ifindex = dev->ifindex;
-    devs[ndevs++] = dev;
+    /* whole before anybody can see it */
+    dev->ns_next = NULL;
+    netdev_t **end = &ns->devs;
+    while (*end) end = &(*end)->ns_next;
+    __atomic_store_n(end, dev, __ATOMIC_RELEASE);
+    devs[ndevs] = dev;
+    __atomic_store_n(&ndevs, ndevs + 1, __ATOMIC_RELEASE);
     spin_unlock_irq(&devs_lock, df);
     route4_sync_dev(dev);   /* an address it already has is routed at once */
     netconsole_attach(dev);
@@ -384,9 +403,7 @@ void net_register(netdev_t *dev)
 
 netdev_t *net_dev_in(net_namespace_t *ns, int idx)
 {
-    int k = 0;
-    for (int i = 0; i < ndevs; i++)
-        if (devs[i]->net_ns == ns && k++ == idx) return devs[i];
+    for_each_netdev(d, ns) if (idx-- == 0) return d;
     return NULL;
 }
 
@@ -396,8 +413,7 @@ int net_ifindex(const netdev_t *dev) { return dev->ifindex; }
 
 netdev_t *net_dev_by_index(net_namespace_t *ns, int ifindex)
 {
-    for (int i = 0; ifindex > 0 && i < ndevs; i++)
-        if (devs[i]->net_ns == ns && devs[i]->ifindex == ifindex) return devs[i];
+    if (ifindex > 0) for_each_netdev(d, ns) if (d->ifindex == ifindex) return d;
     return NULL;
 }
 
@@ -405,17 +421,13 @@ netdev_t *net_dev_by_index(net_namespace_t *ns, int ifindex)
  * its other links are its, not to be forwarded */
 netdev_t *net_dev_by_ip_in(net_namespace_t *ns, uint32_t ip)
 {
-    for (int i = 0; i < ndevs; i++)
-        if (devs[i]->net_ns == ns && devs[i]->ip == ip) return devs[i];
+    for_each_netdev(d, ns) if (d->ip == ip) return d;
     return NULL;
 }
 
 netdev_t *net_dev_by_ip(uint32_t ip)
 {
-    net_namespace_t *ns = current_net_ns();
-    for (int i = 0; i < ndevs; i++)
-        if (devs[i]->net_ns == ns && devs[i]->ip == ip) return devs[i];
-    return NULL;
+    return net_dev_by_ip_in(current_net_ns(), ip);
 }
 
 /* ── RX queue ────────────────────────────────────────────── */
@@ -456,21 +468,42 @@ void netdev_loop(netdev_t *dev, skb_t *skb)
     netdev_rx_enqueue(dev, skb);
 }
 
+/* Frames turned round here that wait for net_poll, on any device: what a send that
+ * receives its own (net_lo_drain) has to see gone. A NIC's own are the RX thread's. */
+static volatile uint32_t rx_looped_all;
+
+static void rx_looped_add(netdev_t *dev, int n)   /* dev->rx_lock is held */
+{
+    dev->rx_looped += (uint32_t)n;
+    if (!dev->rx_claimed) atomic_fetch_add32(&rx_looped_all, (uint32_t)n);
+}
+
+void netdev_rx_claim(netdev_t *dev, int on)
+{
+    uint64_t f = spin_lock_irq(&dev->rx_lock);
+    if (dev->rx_claimed != on)
+        atomic_fetch_add32(&rx_looped_all, on ? -dev->rx_looped : dev->rx_looped);
+    dev->rx_claimed = on;
+    spin_unlock_irq(&dev->rx_lock, f);
+}
+
 void netdev_rx_enqueue(netdev_t *dev, skb_t *skb)
 {
     atomic_fetch_add64(&dev->rx_packets, 1);
     atomic_fetch_add64(&dev->rx_bytes, skb->len);
     skb->next = NULL;
+    int looped = skb->looped;   /* once queued it is the poller's */
     uint64_t f = spin_lock_irq(&dev->rx_lock);
     if (dev->rx_tail) dev->rx_tail->next = skb;
     else              dev->rx_head = skb;
     dev->rx_tail = skb;
+    if (looped) rx_looped_add(dev, 1);
     spin_unlock_irq(&dev->rx_lock, f);
     /* a loopback frame of a send that drains after itself: no RX thread hop.
      * Through the thread a 1-byte TCP round trip was 4 switches, 28 us under
      * KVM against Linux's 13 us bare; Linux runs it in the
      * sender's softirq. */
-    process_t *p = skb->looped ? task_current() : NULL;
+    process_t *p = looped ? task_current() : NULL;
     if (p && p->net_lo_inline) { p->net_lo_pending = 1; return; }
     net_rx_wake();   /* event-driven: process now (TCP state machine is lock-serialised) */
 }
@@ -497,18 +530,14 @@ void net_lo_drain(void)
     for (;;) {
         p->net_lo_pending = 0;
         net_poll_run(0);
-        int queued = 0;
-        for (int i = 0; i < ndevs && !queued; i++)   /* a turned-round frame: a NIC's own traffic is the thread's */
-            if (devs[i]->rx_head && devs[i]->rx_head->looped && !devs[i]->rx_claimed) queued = 1;
-        if (!p->net_lo_pending && !queued && !net_poll_busy) break;
+        if (!p->net_lo_pending && !__atomic_load_n(&rx_looped_all, __ATOMIC_ACQUIRE) && !net_poll_busy) break;
         if (mono_ns() > give_up) break;
         if (net_poll_busy) cond_resched();   /* the other runner is at it */
     }
     p->net_lo_inline = was;
     /* a drain running on another CPU may have finished its queues before ours
      * went in; then net_poll returned at its busy guard: the thread takes it */
-    for (int i = 0; i < ndevs; i++)
-        if (devs[i]->rx_head) { net_rx_wake(); break; }
+    if (__atomic_load_n(&rx_looped_all, __ATOMIC_ACQUIRE)) net_rx_wake();
 }
 
 skb_t *netdev_rx_dequeue(netdev_t *dev)
@@ -519,6 +548,7 @@ skb_t *netdev_rx_dequeue(netdev_t *dev)
         dev->rx_head = s->next;
         if (!dev->rx_head) dev->rx_tail = NULL;
         s->next = NULL;
+        if (s->looped) rx_looped_add(dev, -1);
     }
     spin_unlock_irq(&dev->rx_lock, f);
     return s;
@@ -549,8 +579,12 @@ static void net_poll_run(int hw)
     net_poll_busy = 1;
     spin_unlock_irq(&net_poll_lock, f);
 
-    for (int i = 0; i < ndevs; i++) {
-        netdev_t *dev = devs[i];
+    /* A device leaves devs[] while this walks it, but is only freed by the reaper
+     * below. One that moved down past i has its turn in the next round, which its
+     * frames or the dead namespace have asked for. */
+    for (int i = 0; i < __atomic_load_n(&ndevs, __ATOMIC_ACQUIRE); i++) {
+        netdev_t *dev = __atomic_load_n(&__atomic_load_n(&devs, __ATOMIC_ACQUIRE)[i], __ATOMIC_ACQUIRE);
+        if (!dev) continue;
         if (hw && dev->poll) dev->poll(dev);
 
         if (dev->rx_claimed) continue;
@@ -648,13 +682,8 @@ static int lo_tx(netdev_t *dev, skb_t *skb)
 netdev_t *net_default_dev(void)
 {
     net_namespace_t *ns = current_net_ns();
-    for (int i = 0; i < ndevs; i++) {
-        netdev_t *d = devs[i];
-        if (d->net_ns == ns && !netdev_is_loopback(d) && d->ip && netdev_usable(d))
-            return d;
-    }
-    for (int i = 0; i < ndevs; i++)
-        if (devs[i]->net_ns == ns && !netdev_is_loopback(devs[i])) return devs[i];
+    for_each_netdev(d, ns) if (!netdev_is_loopback(d) && d->ip && netdev_usable(d)) return d;
+    for_each_netdev(d, ns) if (!netdev_is_loopback(d)) return d;
     return &ns->lo;   /* a namespace always has its own loopback */
 }
 
@@ -943,8 +972,7 @@ volatile int net_boot_done;
 
 void net_dhcp_all(void)
 {
-    for (int i = 0; i < ndevs; i++) {
-        netdev_t *d = devs[i];
+    for_each_netdev(d, &init_net_ns) {   /* where every NIC is */
         if (!d->poll || netdev_is_loopback(d)) continue;
         /* A device with a carrier watcher has no carrier until the watcher's
          * first round (within a second) finds one and configures it; one
@@ -970,6 +998,20 @@ void net_dhcp_all(void)
     net_boot_done = 1;
 }
 
+/* The device at place *i of devs[] or the next whose namespace is not going, that
+ * namespace held for the caller to put; NULL after the last. */
+static netdev_t *netdev_next_held(int *i)
+{
+    netdev_t *d = NULL;
+    uint64_t f = spin_lock_irq(&devs_lock);
+    while (!d && *i < ndevs) {
+        d = devs[(*i)++];
+        if (!net_ns_tryget(d->net_ns)) d = NULL;
+    }
+    spin_unlock_irq(&devs_lock, f);
+    return d;
+}
+
 /* Carrier watcher: link hotplug. A NIC driver exposes link_check(); on a
  * down→up transition (cable replugged) the address config is renewed (DHCP + RS/
  * SLAAC), on up→down the carrier is marked off. NICs without link_check are
@@ -979,9 +1021,9 @@ static void net_link_thread(void)
 {
     for (;;) {
         task_sleep_until(kernel_ticks + TIMER_HZ);   /* ~1s */
-        for (int i = 0; i < ndevs; i++) ipv6_autoconf_expire(devs[i]);
-        for (int i = 0; i < ndevs; i++) {
-            netdev_t *d = devs[i];
+        netdev_t *e;
+        for (int i = 0; (e = netdev_next_held(&i)) != NULL; net_ns_put(e->net_ns)) ipv6_autoconf_expire(e);
+        for_each_netdev(d, &init_net_ns) {
             if (!d->poll || !d->link_check || netdev_is_loopback(d)) continue;
             if (d->admin_down) continue;   /* root took it down: no DHCP, no events */
             int up = d->link_check(d);
