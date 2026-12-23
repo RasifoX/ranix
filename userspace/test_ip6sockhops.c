@@ -40,8 +40,9 @@ static int tap(int ifindex)
 	return p;
 }
 
-/* The hop limit of the first packet the tap sees with this next header and
- * destination port (in the UDP or TCP header), or -1 when none comes in 2 s.
+/* The hop limit of the first packet the tap sees leave with this next header and
+ * destination port (in the UDP or TCP header), or -1 when none comes in 2 s. On lo
+ * it is seen once more as it arrives, which may be after the next drain.
  * syn: for TCP, the flags it must have (SYN 0x02, ACK 0x10) */
 static int seen_hops(int p, int nh, int dport, int syn)
 {
@@ -52,7 +53,7 @@ static int seen_hops(int p, int nh, int dport, int syn)
 		struct sockaddr_ll from;
 		socklen_t fl = sizeof from;
 		ssize_t n = recvfrom(p, b, sizeof b, 0, (struct sockaddr *)&from, &fl);
-		if (n < 40 + 8 || from.sll_protocol != htons(ETH_P_IPV6) || (b[0] >> 4) != 6 || b[6] != nh) continue;
+		if (from.sll_pkttype != PACKET_OUTGOING || n < 40 + 8 || from.sll_protocol != htons(ETH_P_IPV6) || (b[0] >> 4) != 6 || b[6] != nh) continue;
 		if ((b[42] << 8 | b[43]) != dport) continue;
 		if (nh == IPPROTO_TCP && (n < 40 + 14 || (b[40 + 13] & 0x12) != syn)) continue;
 		return b[7];
