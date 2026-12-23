@@ -25,7 +25,7 @@
  * all, as a fork followed by an exit is the common case). Past that the pages
  * go back and the slot is unmapped on this CPU only and marked dirty: another
  * CPU may still hold its old translation. A dirty slot is reused only after
- * one shootdown has flushed every CPU, done for all dirty slots at once when
+ * one shootdown has flushed every CPU, done for all slots dirty by then when
  * the clean ones run out. Nothing touches a dead task's stack in between.
  *
  * Linux has the same idea as CONFIG_VMAP_STACK (vmalloc'd stacks, a cache of
@@ -58,7 +58,8 @@ static uint32_t   ks_nslots, ks_bump;        /* slots past ks_bump were never us
 static uint8_t   *ks_cache[KS_CACHE];        /* freed stacks still mapped */
 static int        ks_ncache;
 static uint64_t   ks_clean[KS_MAX_SLOTS / 64], ks_dirty[KS_MAX_SLOTS / 64];
-static int        ks_ndirty;
+static uint64_t   ks_flush[KS_MAX_SLOTS / 64];   /* dirty when the running shootdown began */
+static int        ks_ndirty, ks_flushing;
 static int        ks_off;                    /* the window could not be set up: direct map */
 
 /* The window's PDPT entry, with a page directory of its own. Called once,
@@ -131,6 +132,29 @@ static void ks_unmap(uint8_t *ks, int pages)
 	ks_ndirty++;
 }
 
+/* Every clean slot is used: one shootdown makes the dirty ones clean. A stack
+ * freed while it runs waits for the next one: a CPU flushed already may have
+ * used it since. Under ks_lock, which is let go meanwhile, as a shootdown wants
+ * IRQs on and no lock held. */
+static void ks_clean_dirty(uint64_t *f)
+{
+	if (ks_flushing) {                  /* another CPU is at it */
+		spin_unlock_irq(&ks_lock, *f);
+		cpu_relax();
+		*f = spin_lock_irq(&ks_lock);
+		return;
+	}
+	ks_flushing = 1;
+	memcpy(ks_flush, ks_dirty, sizeof ks_flush);
+	memset(ks_dirty, 0, sizeof ks_dirty);
+	ks_ndirty = 0;
+	spin_unlock_irq(&ks_lock, *f);
+	arch_tlb_shootdown(0, 0, 0);
+	*f = spin_lock_irq(&ks_lock);
+	for (uint32_t w = 0; w < KS_MAX_SLOTS / 64; w++) ks_clean[w] |= ks_flush[w];
+	ks_flushing = 0;
+}
+
 uint8_t *arch_kstack_alloc(int order)
 {
 	int pages = 1 << order;
@@ -156,17 +180,8 @@ uint8_t *arch_kstack_alloc(int order)
 		spin_unlock_irq(&ks_lock, f);
 		return ks;
 	}
-	int s = ks_slot_get();
-	if (s < 0 && ks_ndirty) {
-		/* every clean slot is used: one shootdown makes the dirty ones clean.
-		 * It wants IRQs on and no lock held. */
-		spin_unlock_irq(&ks_lock, f);
-		arch_tlb_shootdown(0, 0, 0);
-		f = spin_lock_irq(&ks_lock);
-		for (uint32_t w = 0; w < KS_MAX_SLOTS / 64; w++) { ks_clean[w] |= ks_dirty[w]; ks_dirty[w] = 0; }
-		ks_ndirty = 0;
-		s = ks_slot_get();
-	}
+	int s;
+	while ((s = ks_slot_get()) < 0 && (ks_ndirty || ks_flushing)) ks_clean_dirty(&f);
 	if (s < 0) {
 		spin_unlock_irq(&ks_lock, f);
 		return NULL;
