@@ -758,6 +758,7 @@ enum { PROC_NS_UTS = 0, PROC_NS_IPC, PROC_NS_TIME, PROC_NS_MNT, PROC_NS_PID,
 /* pin a target's namespace of the given kind for an ns-link open; NULL if the
  * target is gone or the ns is. Release with the matching xxx_ns_put. */
 void      *proc_get_ns(pid_t pid, int kind);
+void      *proc_swap_ns(process_t *p, int kind, void *ns);
 int        proc_thread_count(pid_t tgid);
 /* fn on each other live thread of p's group, sched_lock held by the caller;
  * stops at and returns the first thread fn answers nonzero for, else NULL */

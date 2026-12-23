@@ -3281,7 +3281,7 @@ static int procfs_nslink_readlink(vfs_inode_t *in, char *buf, size_t sz)
 	if (!pp) return -1;
 	const char *prefix = "";
 	unsigned long inum = nslink_inum(pp->pid, pp->kind, &prefix);
-	if (!*prefix) return -1;
+	if (!*prefix) return -ENOENT;
 
 	char tmp[40]; int i = 0;
 	for (const char *s = prefix; *s; s++) tmp[i++] = *s;
@@ -3311,7 +3311,7 @@ static int procfs_utsns_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 	int pid = pp ? pp->pid : 0;
 	f->priv = pid == 0 ? uts_ns_get(task_current()->uts_ns)
 	                   : proc_get_ns((pid_t)pid, PROC_NS_UTS);
-	if (!f->priv) return -1;
+	if (!f->priv) return -ENOENT;
 	return 0;
 }
 
@@ -3335,7 +3335,7 @@ static int procfs_ipcns_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 	int pid = pp ? pp->pid : 0;
 	f->priv = pid == 0 ? ipc_ns_get(task_current()->ipc_ns)
 	                   : proc_get_ns((pid_t)pid, PROC_NS_IPC);
-	if (!f->priv) return -1;
+	if (!f->priv) return -ENOENT;
 	return 0;
 }
 
@@ -3361,7 +3361,7 @@ static int procfs_timens_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 	process_t *me = task_current();
 	f->priv = pid == 0 ? time_ns_get(children && me->time_ns_new ? me->time_ns_new : me->time_ns)
 	                   : proc_get_ns((pid_t)pid, children ? PROC_NS_TIME_CHILDREN : PROC_NS_TIME);
-	if (!f->priv) return -1;
+	if (!f->priv) return -ENOENT;
 	return 0;
 }
 
@@ -3385,7 +3385,7 @@ static int procfs_mntns_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 	int pid = pp ? pp->pid : 0;
 	f->priv = pid == 0 ? mnt_ns_get(task_current()->mnt_ns)
 	                   : proc_get_ns((pid_t)pid, PROC_NS_MNT);
-	if (!f->priv) return -1;
+	if (!f->priv) return -ENOENT;
 	return 0;
 }
 
@@ -3437,7 +3437,7 @@ static int procfs_pidns_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 	int pid = pp ? pp->pid : 0;
 	f->priv = pid == 0 ? pid_ns_get(task_current()->pid_ns)
 	                   : proc_get_ns((pid_t)pid, PROC_NS_PID);
-	if (!f->priv) return -1;
+	if (!f->priv) return -ENOENT;
 	return 0;
 }
 
@@ -3461,7 +3461,7 @@ static int procfs_userns_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 	int pid = pp ? pp->pid : 0;
 	f->priv = pid == 0 ? user_ns_get(task_current()->user_ns)
 	                   : proc_get_ns((pid_t)pid, PROC_NS_USER);
-	if (!f->priv) return -1;
+	if (!f->priv) return -ENOENT;
 	return 0;
 }
 
@@ -3485,7 +3485,7 @@ static int procfs_netns_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 	int pid = pp ? pp->pid : 0;
 	f->priv = pid == 0 ? net_ns_get(task_current()->net_ns)
 	                   : proc_get_ns((pid_t)pid, PROC_NS_NET);
-	if (!f->priv) return -1;
+	if (!f->priv) return -ENOENT;
 	return 0;
 }
 
@@ -3509,7 +3509,7 @@ static int procfs_cgroupns_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 	int pid = pp ? pp->pid : 0;
 	f->priv = pid == 0 ? cgroup_ns_get(task_current()->cgroup_ns)
 	                   : proc_get_ns((pid_t)pid, PROC_NS_CGROUP);
-	if (!f->priv) return -1;
+	if (!f->priv) return -ENOENT;
 	return 0;
 }
 
@@ -3673,18 +3673,25 @@ static int procfs_off_fmt(char *b, const char *name, long sec, long nsec)
 	return i;
 }
 
+/* whose file this is: /proc/self's is the caller's */
+static pid_t timens_off_pid(const vfs_file_t *f)
+{
+	const procfs_fddir_priv_t *pr = f->inode->priv;
+	return (pid_t)(pr && pr->pid ? pr->pid : (int)task_current()->pid);
+}
+
 static ssize_t procfs_timens_off_read(vfs_file_t *f, void *buf, size_t len)
 {
-	procfs_fddir_priv_t *pr = f->inode->priv;
-	int pid = pr ? pr->pid : 0;
-	process_t *p = pid == 0 ? task_current() : proc_get((pid_t)pid);
-	if (!p) return -1;
-	time_namespace_t *ns = p->time_ns_new ? p->time_ns_new
-	                     : (p->time_ns ? p->time_ns : &init_time_ns);
+	time_namespace_t *ns = proc_get_ns(timens_off_pid(f), PROC_NS_TIME_CHILDREN);
+	if (!ns) {   /* it has ended, and there is nothing to tell, or it is gone */
+		process_t *p = proc_get(timens_off_pid(f));
+		proc_put(p);
+		return p ? 0 : -ESRCH;
+	}
 	char tmp[96]; int n = 0;
 	n += procfs_off_fmt(tmp + n, "monotonic", ns->mono_sec, ns->mono_nsec);
 	n += procfs_off_fmt(tmp + n, "boottime",  ns->boot_sec, ns->boot_nsec);
-	if (pid) proc_put(p);
+	time_ns_put(ns);
 	if (f->pos >= (off_t)n) return 0;
 	size_t avail = (size_t)(n - f->pos);
 	if (len > avail) len = avail;
@@ -3693,25 +3700,13 @@ static ssize_t procfs_timens_off_read(vfs_file_t *f, void *buf, size_t len)
 	return (ssize_t)len;
 }
 
-static ssize_t procfs_timens_off_write(vfs_file_t *f, const void *buf, size_t len)
+/* The lines of a write to timens_offsets, set in ns */
+static int timens_off_set(time_namespace_t *ns, const char *s)
 {
-	procfs_fddir_priv_t *pr = f->inode->priv;
-	int pid = pr ? pr->pid : 0;
-	process_t *p = pid == 0 ? task_current() : proc_get((pid_t)pid);
-	if (!p) return -1;
-	/* offsets may only be set on a pending time ns (one no task has joined) */
-	if (!p->time_ns_new) { if (pid) proc_put(p); return -EACCES; } /* EACCES */
-
-	char kb[128];
-	if (len >= sizeof(kb)) len = sizeof(kb) - 1;
-	if (fop_copy_from(kb, buf, len) != 0) { if (pid) proc_put(p); return -EFAULT; }
-	kb[len] = '\0';
-
 	/* each line "<clock> <sec> <nsec>", the clock by name or by number, as Linux's
 	 * proc_timens_set_offset: monotonic or 1, boottime or 7, anything else
 	 * EINVAL, nsec 0..999999999. The number was not read (LTP writes "1 10 0"):
 	 * the offset stayed 0 (clock_gettime03, sysinfo03, timerfd04). */
-	const char *s = kb;
 	while (*s) {
 		while (*s == ' ' || *s == '\t' || *s == '\n') s++;
 		if (!*s) break;
@@ -3720,7 +3715,7 @@ static ssize_t procfs_timens_off_write(vfs_file_t *f, const void *buf, size_t le
 		size_t nl = (size_t)(s - name);
 		int which = (nl == 9 && !memcmp(name, "monotonic", 9)) || (nl == 1 && name[0] == '1') ? 'm'
 		          : (nl == 8 && !memcmp(name, "boottime", 8)) || (nl == 1 && name[0] == '7') ? 'b' : 0;
-		if (!which) { if (pid) proc_put(p); return -EINVAL; }
+		if (!which) return -EINVAL;
 		while (*s == ' ' || *s == '\t') s++;
 		int neg = 0; if (*s == '-') { neg = 1; s++; }
 		long sec = 0; while (*s >= '0' && *s <= '9') sec = sec * 10 + (*s++ - '0');
@@ -3729,16 +3724,31 @@ static ssize_t procfs_timens_off_write(vfs_file_t *f, const void *buf, size_t le
 		int neg2 = 0; if (*s == '-') { neg2 = 1; s++; }
 		long nsec = 0; while (*s >= '0' && *s <= '9') nsec = nsec * 10 + (*s++ - '0');
 		if (neg2) nsec = -nsec;
-		if (nsec < 0 || nsec >= 1000000000L) { if (pid) proc_put(p); return -EINVAL; }
+		if (nsec < 0 || nsec >= 1000000000L) return -EINVAL;
 		while (*s && *s != '\n') s++;
 
 		vdso_timens_used = 1;
 		vdso_time_changed();   /* monotonic clocks take the syscall from now on */
-		if (which == 'm') { p->time_ns_new->mono_sec = sec; p->time_ns_new->mono_nsec = nsec; }
-		else { p->time_ns_new->boot_sec = sec; p->time_ns_new->boot_nsec = nsec; }
+		if (which == 'm') { ns->mono_sec = sec; ns->mono_nsec = nsec; }
+		else { ns->boot_sec = sec; ns->boot_nsec = nsec; }
 	}
-	if (pid) proc_put(p);
-	return (ssize_t)len;
+	return 0;
+}
+
+static ssize_t procfs_timens_off_write(vfs_file_t *f, const void *buf, size_t len)
+{
+	time_namespace_t *ns = proc_get_ns(timens_off_pid(f), PROC_NS_TIME_CHILDREN);
+	if (!ns) return -ESRCH;
+	/* offsets may only be set on a pending time ns (one no task has joined) */
+	time_namespace_t *now = proc_get_ns(timens_off_pid(f), PROC_NS_TIME);
+	char kb[128];
+	if (len >= sizeof(kb)) len = sizeof(kb) - 1;
+	int e = ns == now ? -EACCES : fop_copy_from(kb, buf, len) != 0 ? -EFAULT : 0;
+	kb[len] = '\0';
+	if (!e) e = timens_off_set(ns, kb);
+	time_ns_put(now);
+	time_ns_put(ns);
+	return e ? e : (ssize_t)len;
 }
 
 static vfs_fops_t procfs_timens_off_fops = {

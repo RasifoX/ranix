@@ -1326,19 +1326,22 @@ fd_table_t *proc_get_fds(pid_t pid)
  * Pin a target's namespace for an ns-link open (/proc/<pid>/ns/<kind>). Same
  * race discipline as proc_get_vm: task_exit steals the ns pointer under
  * sched_lock before xxx_ns_put()ing it, so reading it + xxx_ns_get() here under
- * the lock either refs it first or sees NULL. Release with the matching put.
+ * the lock either refs it first or sees that p has let go of it: NULL then, as
+ * for no such task. A zombie keeps two kinds until it is reaped, as on Linux: the
+ * pid and the user namespace. Release with the matching put.
  */
 void *proc_get_ns(pid_t pid, int kind)
 {
 	uint64_t f = spin_lock_irq(&sched_lock);
 	process_t *p = (pid < 0 || pid >= proc_cnt) ? NULL : proctab[pid];
 	void *ns = NULL;
-	if (p) switch (kind) {
+	int ended = p && !p->fs && !p->kthread;   /* exit_release took fs and them; a kernel thread is in the first ones */
+	if (p && (!ended || kind == PROC_NS_USER || kind == PROC_NS_PID)) switch (kind) {
 	case PROC_NS_UTS:    ns = uts_ns_get(p->uts_ns);       break;
 	case PROC_NS_IPC:    ns = ipc_ns_get(p->ipc_ns);       break;
 	case PROC_NS_TIME:   ns = time_ns_get(p->time_ns);     break;
 	case PROC_NS_MNT:    ns = mnt_ns_get(p->mnt_ns);       break;
-	case PROC_NS_PID:    ns = pid_ns_get(p->pid_ns);       break;
+	case PROC_NS_PID:    ns = pid_ns_get(p->pid_ns ? p->pid_ns : p->pid_ns_left); break;
 	case PROC_NS_USER:   ns = user_ns_get(p->user_ns);     break;
 	case PROC_NS_NET:    ns = net_ns_get(p->net_ns);       break;
 	case PROC_NS_CGROUP: ns = cgroup_ns_get(p->cgroup_ns); break;
@@ -1346,6 +1349,29 @@ void *proc_get_ns(pid_t pid, int kind)
 	}
 	spin_unlock_irq(&sched_lock, f);
 	return ns;
+}
+
+/* p, the caller, changes a namespace (unshare, setns): under the lock its readers
+ * take, as at its exit. ns is p's from here on; the one it had comes back, for
+ * the caller to put when the lock is let go. */
+void *proc_swap_ns(process_t *p, int kind, void *ns)
+{
+	void *old = NULL;
+	uint64_t f = spin_lock_irq(&sched_lock);
+	switch (kind) {
+	case PROC_NS_UTS:    old = p->uts_ns;    p->uts_ns = ns;    break;
+	case PROC_NS_IPC:    old = p->ipc_ns;    p->ipc_ns = ns;    break;
+	case PROC_NS_TIME:   old = p->time_ns;   p->time_ns = ns;   break;
+	case PROC_NS_MNT:    old = p->mnt_ns;    p->mnt_ns = ns;    break;
+	case PROC_NS_USER:   old = p->user_ns;   p->user_ns = ns;   break;
+	case PROC_NS_NET:    old = p->net_ns;    p->net_ns = ns;    break;
+	case PROC_NS_CGROUP: old = p->cgroup_ns; p->cgroup_ns = ns; break;
+	/* the ones its next child gets: its own pid namespace never changes */
+	case PROC_NS_PID:    old = p->pid_ns_new; p->pid_ns_new = ns; break;
+	case PROC_NS_TIME_CHILDREN: old = p->time_ns_new; p->time_ns_new = ns; break;
+	}
+	spin_unlock_irq(&sched_lock, f);
+	return old;
 }
 
 /* Count live threads sharing a thread group (for /proc/<pid>/status Threads). */
@@ -1635,7 +1661,6 @@ static void exit_release(process_t *p)
 	time_namespace_t *dying_time = p->time_ns;    p->time_ns    = NULL;
 	time_namespace_t *dying_tnew = p->time_ns_new; p->time_ns_new = NULL;
 	mnt_namespace_t  *dying_mnt  = p->mnt_ns;     p->mnt_ns     = NULL;
-	user_namespace_t *dying_user = p->user_ns;    p->user_ns    = NULL;
 	net_namespace_t  *dying_net  = p->net_ns;     p->net_ns     = NULL;
 	struct cgroup_namespace *dying_cgns = p->cgroup_ns; p->cgroup_ns = NULL;
 	struct asess *dying_asess = p->asess;         p->asess      = NULL;
@@ -1647,7 +1672,6 @@ static void exit_release(process_t *p)
 	time_ns_put(dying_time);
 	if (dying_tnew) time_ns_put(dying_tnew);
 	mnt_ns_put(dying_mnt);
-	user_ns_put(dying_user);
 	net_ns_put(dying_net);
 	cgroup_ns_put(dying_cgns);
 
@@ -2156,6 +2180,8 @@ void proc_reap(process_t *child)
 			if (kb > par->cmaxrss_kb) par->cmaxrss_kb = kb;
 		}
 	}
+	user_namespace_t *uns = child->user_ns;   /* a zombie has one still; who pinned it may read it under this lock */
+	child->user_ns = NULL;
 	/* defer the PCB free if a /proc reader still holds a proc_get pin */
 	child->pcb_dead = 1;
 	int free_now = (child->refcount == 0);
@@ -2170,6 +2196,7 @@ void proc_reap(process_t *child)
 	if (child->kstack)
 		kstack_free(child->kstack);
 	pid_ns_put(child->pid_ns_left);
+	user_ns_put(uns);
 	if (free_now) {
 		proc_free_parts(child);
 		child->magic = 0;   /* poison before free: trips a later use-after-free */

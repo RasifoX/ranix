@@ -318,7 +318,9 @@ void signal_sender(process_t *t, pid_t *pid, uid_t *uid)
 	process_t *cur = task_current();
 	process_t *leader = sig_sender_leader(cur);
 	*pid = sig_sender_pid(leader ? leader : cur, t);
+	uint64_t f = spin_lock_irq(&sched_lock);   /* t may be changing it (proc_swap_ns), or ending */
 	*uid = (uid_t)from_kuid(t->user_ns, cur->uid);
+	spin_unlock_irq(&sched_lock, f);
 	proc_put(leader);
 }
 

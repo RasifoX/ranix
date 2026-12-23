@@ -60,6 +60,28 @@ static long sys_uname(linux_utsname_t *uts)
 	return copy_to_user(uts, &k, sizeof(k)) ? -14 : 0;
 }
 
+static void ns_put_kind(int kind, void *ns)
+{
+	switch (kind) {
+	case PROC_NS_UTS:    uts_ns_put(ns);    break;
+	case PROC_NS_IPC:    ipc_ns_put(ns);    break;
+	case PROC_NS_TIME:
+	case PROC_NS_TIME_CHILDREN: time_ns_put(ns); break;
+	case PROC_NS_MNT:    mnt_ns_put(ns);    break;
+	case PROC_NS_PID:    pid_ns_put(ns);    break;
+	case PROC_NS_USER:   user_ns_put(ns);   break;
+	case PROC_NS_NET:    net_ns_put(ns);    break;
+	case PROC_NS_CGROUP: cgroup_ns_put(ns); break;
+	}
+}
+
+/* p, the caller, goes on in ns (whose reference it takes) */
+static void ns_switch(process_t *p, int kind, void *ns)
+{
+	void *old = proc_swap_ns(p, kind, ns);
+	if (old) ns_put_kind(kind, old);
+}
+
 /*
  * unshare(2) — detach the caller from namespaces shared with its parent.
  * Only CLONE_NEWUTS is supported: it gives the caller a private copy of the
@@ -118,21 +140,18 @@ static long sys_unshare(unsigned long flags)
 		 * with it belong to it. */
 		user_namespace_t *ns = user_ns_create_child(p);
 		if (!ns) return -ENOMEM;
-		user_ns_put(p->user_ns);
-		p->user_ns = ns;
+		ns_switch(p, PROC_NS_USER, ns);
 		p->cap_effective = p->cap_permitted = CAP_FULL;
 	}
 	if (flags & CLONE_NEWUTS) {
 		uts_namespace_t *ns = uts_ns_clone(p->uts_ns, p->user_ns);
 		if (!ns) return -ENOMEM;
-		uts_ns_put(p->uts_ns);
-		p->uts_ns = ns;
+		ns_switch(p, PROC_NS_UTS, ns);
 	}
 	if (flags & CLONE_NEWIPC) {
 		ipc_namespace_t *ns = ipc_ns_clone(p->ipc_ns);
 		if (!ns) return -ENOMEM;
-		ipc_ns_put(p->ipc_ns);
-		p->ipc_ns = ns;
+		ns_switch(p, PROC_NS_IPC, ns);
 	}
 	if (flags & CLONE_NEWTIME) {
 		/* the new time ns applies to future children, not the caller, so its
@@ -140,28 +159,25 @@ static long sys_unshare(unsigned long flags)
 		if (!p->time_ns_new) {
 			time_namespace_t *ns = time_ns_clone(p->time_ns);
 			if (!ns) return -ENOMEM;
-			p->time_ns_new = ns;
+			ns_switch(p, PROC_NS_TIME_CHILDREN, ns);
 		}
 	}
 	if (flags & CLONE_NEWNS) {
 		mnt_namespace_t *ns = mnt_ns_clone(p->mnt_ns, p->user_ns);
 		if (!ns) return -ENOMEM;
-		mnt_ns_put(p->mnt_ns);
-		p->mnt_ns = ns;
+		ns_switch(p, PROC_NS_MNT, ns);
 	}
 	if (flags & CLONE_NEWNET) {
 		/* moves the caller into a new network namespace (only loopback) */
 		net_namespace_t *ns = net_ns_create(p->user_ns);
 		if (!ns) return -ENOMEM;
-		net_ns_put(p->net_ns);
-		p->net_ns = ns;
+		ns_switch(p, PROC_NS_NET, ns);
 	}
 	if (flags & CLONE_NEWCGROUP) {
 		/* the caller's current cgroup becomes the root of the new ns's view */
 		struct cgroup_namespace *ns = cgroup_ns_create();
 		if (!ns) return -ENOMEM;
-		cgroup_ns_put(p->cgroup_ns);
-		p->cgroup_ns = ns;
+		ns_switch(p, PROC_NS_CGROUP, ns);
 	}
 	if (flags & CLONE_NEWPID) {
 		/* applies to future children, not the caller (the caller's pid does
@@ -169,7 +185,7 @@ static long sys_unshare(unsigned long flags)
 		if (!p->pid_ns_new) {
 			pid_namespace_t *ns = pid_ns_create_child(p->pid_ns ? p->pid_ns : &init_pid_ns);
 			if (!ns) return -ENOMEM;
-			p->pid_ns_new = ns;
+			ns_switch(p, PROC_NS_PID, ns);
 		}
 	}
 	return 0;
@@ -187,20 +203,6 @@ static const struct { int flag, kind; } setns_kinds[] = {
 #define SETNS_KINDS ((int)(sizeof setns_kinds / sizeof setns_kinds[0]))
 
 static vfs_fops_t pidfd_fops;
-
-static void setns_put(int kind, void *ns)
-{
-	switch (kind) {
-	case PROC_NS_UTS:    uts_ns_put(ns);    break;
-	case PROC_NS_IPC:    ipc_ns_put(ns);    break;
-	case PROC_NS_TIME:   time_ns_put(ns);   break;
-	case PROC_NS_MNT:    mnt_ns_put(ns);    break;
-	case PROC_NS_PID:    pid_ns_put(ns);    break;
-	case PROC_NS_USER:   user_ns_put(ns);   break;
-	case PROC_NS_NET:    net_ns_put(ns);    break;
-	case PROC_NS_CGROUP: cgroup_ns_put(ns); break;
-	}
-}
 
 /* The namespace an open namespace file names, held, and its kind; NULL for any
  * other file */
@@ -233,34 +235,22 @@ static int setns_may(process_t *p, int kind)
 /* p joins ns (whose reference it takes) */
 static void setns_commit(process_t *p, int kind, void *ns)
 {
-	void *old = NULL;
-	switch (kind) {
-	case PROC_NS_UTS:    old = p->uts_ns;    p->uts_ns = ns;    break;
-	case PROC_NS_IPC:    old = p->ipc_ns;    p->ipc_ns = ns;    break;
-	case PROC_NS_TIME:   old = p->time_ns;   p->time_ns = ns;   break;
-	case PROC_NS_USER:   old = p->user_ns;   p->user_ns = ns;   break;
-	case PROC_NS_NET:    old = p->net_ns;    p->net_ns = ns;    break;
-	case PROC_NS_CGROUP: old = p->cgroup_ns; p->cgroup_ns = ns; break;
 	/* like unshare(CLONE_NEWPID): the caller's own pid ns is unchanged; the
 	 * joined ns becomes the ns for its future children */
-	case PROC_NS_PID:    old = p->pid_ns_new; p->pid_ns_new = ns; break;
-	case PROC_NS_MNT: {
-		old = p->mnt_ns;
-		p->mnt_ns = ns;
+	void *old = proc_swap_ns(p, kind, ns);
+	if (kind == PROC_NS_MNT) {
 		vfs_dentry_t *root = mnt_ns_root_get(ns), *was = p->fs->root;
 		p->fs->root = root;
 		vfs_root_put(was);
 		fs_set_cwd(p->fs, "/");
-		break;
 	}
-	}
-	if (old) setns_put(kind, old);
+	if (old) ns_put_kind(kind, old);
 }
 
 static long setns_one(process_t *p, int kind, void *ns)
 {
 	int r = setns_may(p, kind);
-	if (r) { setns_put(kind, ns); return r; }
+	if (r) { ns_put_kind(kind, ns); return r; }
 	setns_commit(p, kind, ns);
 	return 0;
 }
@@ -285,7 +275,7 @@ static long setns_pidfd(process_t *p, vfs_file_t *f, int nstype)
 	}
 	for (int i = 0; i < SETNS_KINDS; i++) {
 		if (!ns[i]) continue;
-		if (r) setns_put(setns_kinds[i].kind, ns[i]);
+		if (r) ns_put_kind(setns_kinds[i].kind, ns[i]);
 		else setns_commit(p, setns_kinds[i].kind, ns[i]);
 	}
 	return r;
@@ -302,7 +292,7 @@ static long sys_setns(int fd, int nstype)
 	if (ns) {
 		int flag = 0;
 		for (int i = 0; i < SETNS_KINDS; i++) if (setns_kinds[i].kind == kind) flag = setns_kinds[i].flag;
-		if (nstype != 0 && nstype != flag) setns_put(kind, ns);
+		if (nstype != 0 && nstype != flag) ns_put_kind(kind, ns);
 		else r = setns_one(p, kind, ns);
 	} else if (f->inode && f->inode->fops == &pidfd_fops) {
 		r = setns_pidfd(p, f, nstype);
