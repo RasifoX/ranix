@@ -1227,9 +1227,9 @@ int cgroup_proc_cgroups(char *buf, size_t sz)
  * makes the answer as stale as the caller's view) */
 static int cg_has_own_tasks(const cgroup_t *cg)
 {
-	for (int i = task_next(0); i >= 0; i = task_next(i + 1)) {
-		process_t *p = task_get(i);
-		if (p && (cgroup_t *)p->cgroup == cg) return 1;
+	int i = 0;
+	for (process_t *p = NULL; (p = task_each(p, &i)); ) {
+		if ((cgroup_t *)p->cgroup == cg) { proc_put(p); return 1; }
 	}
 	return 0;
 }
@@ -1463,7 +1463,7 @@ static int cg_put_max(char *b, long v)
 static int cg_file_fill(void *arg, char *tmp, size_t sz)
 {
 	cg_priv_t *pr = arg;
-	int n = 0;
+	int n = 0, at = 0;
 	if (pr->file == CG_MEM_STAT) return cg_mem_stat(pr->cg, tmp);
 	if (pr->file == CG_MEM_EVENTS) return cg_mem_events_fill(pr->cg, tmp);
 	if (pr->file >= CG_CPU_PRESSURE && pr->file <= CG_IO_PRESSURE) {
@@ -1512,13 +1512,12 @@ static int cg_file_fill(void *arg, char *tmp, size_t sz)
 		n = cg_put_ctrls(tmp, pr->cg->subtree);
 		break;
 	default: /* cgroup.procs: pids whose cgroup is exactly this one */
-		for (int i = task_next(0); i >= 0; i = task_next(i + 1)) {
-			process_t *p = task_get(i);
-			if (p && (pid_t)p->pid == (pid_t)p->tgid && (cgroup_t *)p->cgroup == pr->cg) {
+		for (process_t *p = NULL; (p = task_each(p, &at)); ) {
+			if ((pid_t)p->pid == (pid_t)p->tgid && (cgroup_t *)p->cgroup == pr->cg) {
 				int nr = task_pid_nr_ns(p, current_pid_ns());
 				if (nr) { n += cg_putlong(tmp + n, nr); tmp[n++]='\n'; }
 			}
-			if (n > (int)sz - 24) return (int)sz;   /* a pid and its newline fit no more */
+			if (n > (int)sz - 24) { proc_put(p); return (int)sz; }   /* a pid and its newline fit no more */
 		}
 		break;
 	}

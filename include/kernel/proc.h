@@ -692,7 +692,12 @@ int        task_last_pid(void);     /* the global pid handed out last */
 void       copy_creds(process_t *child, const process_t *parent);   /* ids, groups, caps, limits */
 int        task_backtrace(process_t *p, uint64_t *pcs, int max);   /* a stopped task's return addresses, bounded to its stack */
 int        proc_count_uid(uid_t uid);      /* live processes owned by ruid (RLIMIT_NPROC) */
-process_t *task_get(int index);
+/* The next task at or after table place *i, held, and *i moved past it; NULL when none
+ * follows. prev, the one before it, is let go. To go over all tasks:
+ *     int i = 0;
+ *     for (process_t *p = NULL; (p = task_each(p, &i)); ) ...
+ * and proc_put(p) where the loop is left early. */
+process_t *task_each(process_t *prev, int *i);
 
 /* process lifecycle */
 pid_t      proc_create(const char *name, void (*fn)(void));
@@ -784,7 +789,7 @@ typedef process_t task_t;
 
 /* scheduler internals other subsystems use (sched.c) */
 /* proctab[i] with no internal lock: the caller already holds sched_lock
- * (task_get() locks internally and would self-deadlock under a sweep). */
+ * (task_each() locks internally and would self-deadlock under a sweep). */
 process_t *task_peek_locked(int index);
 int  sched_running_now(void);
 extern uint64_t load_avg[3];

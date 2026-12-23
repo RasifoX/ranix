@@ -4012,9 +4012,9 @@ static int fill_asess_tasks(uint64_t id, char *buf, size_t sz)
 	if (asess_view(id, &v) != 0) return 0;
 	pb_t b = { buf, sz };
 	pid_namespace_t *ns = current_pid_ns();
-	for (int i = task_next(0); i >= 0; i = task_next(i + 1)) {
-		process_t *p = task_get(i);
-		if (!p || asess_id_of(p) != id) continue;
+	int i = 0;
+	for (process_t *p = NULL; (p = task_each(p, &i)); ) {
+		if (asess_id_of(p) != id) continue;
 		int nr = task_pid_nr_ns(p, ns);
 		if (nr) { pb_u64(&b, (uint64_t)nr); pb_char(&b, '\n'); }
 	}
@@ -4336,9 +4336,8 @@ static int procfs_taskdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *
 	procfs_piddir_priv_t *pp = dir->priv;
 	int tgid = pp ? pp->pid : 0;
 	uint32_t seen = 0;
-	for (int i = task_next(0); i >= 0; i = task_next(i + 1)) {
-		process_t *p = task_get(i);
-		if (!p) continue;
+	int i = 0;
+	for (process_t *p = NULL; (p = task_each(p, &i)); ) {
 		if (p->tgid != (pid_t)tgid) continue;
 		if (p->state == PROC_DEAD || p->state == PROC_ZOMBIE) continue;
 		if (seen == idx) {
@@ -4350,6 +4349,7 @@ static int procfs_taskdir_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *
 			while (v) { rev[nl++] = (char)('0' + v % 10); v /= 10; }
 			int o = 0; for (int j = nl - 1; j >= 0; j--) out->name[o++] = rev[j];
 			out->name[o] = '\0';
+			proc_put(p);
 			return 0;
 		}
 		seen++;
@@ -4363,9 +4363,9 @@ static int procfs_taskdir_stat(vfs_inode_t *in, vfs_stat_t *out)
 	procfs_piddir_priv_t *pp = in->priv;
 	int tgid = pp ? pp->pid : 0;
 	int n = 0;
-	for (int i = task_next(0); i >= 0; i = task_next(i + 1)) {
-		process_t *p = task_get(i);
-		if (!p || p->tgid != (pid_t)tgid) continue;
+	int i = 0;
+	for (process_t *p = NULL; (p = task_each(p, &i)); ) {
+		if (p->tgid != (pid_t)tgid) continue;
 		if (p->state == PROC_DEAD || p->state == PROC_ZOMBIE) continue;
 		n++;
 	}
@@ -6092,9 +6092,8 @@ static int procfs_root_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out
 	pid_namespace_t *cur_ns = current_pid_ns();
 	/* idx is the cookie of the last call: a place in the task table, so a
 	 * listing is one pass and not one pass per entry */
-	for (int i = task_next((int)idx); i >= 0; i = task_next(i + 1)) {
-		process_t *p = task_get(i);
-		if (!p) continue;
+	int i = (int)idx;
+	for (process_t *p = NULL; (p = task_each(p, &i)); ) {
 		if (p->tgid && p->tgid != p->pid) continue;  /* threads: /proc/<pid>/task */
 		int vnr = task_pid_nr_ns(p, cur_ns);
 		if (vnr <= 0) {
@@ -6105,11 +6104,12 @@ static int procfs_root_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out
 		{
 			out->ino      = 0x8000 + (uint64_t)vnr * 100 + 50;
 			out->mode     = S_IFDIR | 0555;
-			out->next_off = ROOT_FILES_N + ROOT_DIRS_N + (uint32_t)i + 1;
+			out->next_off = ROOT_FILES_N + ROOT_DIRS_N + (uint32_t)i;
 			char tmp[16]; int ti = 0;
 			uint32_t v = (uint32_t)vnr;
 			{ char rev[10]; int ri = 0; while (v) { rev[ri++] = '0' + (v % 10); v /= 10; } for (int j = ri-1; j >= 0; j--) tmp[ti++] = rev[j]; }
 			memcpy(out->name, tmp, ti); out->name[ti] = '\0';
+			proc_put(p);
 			return 0;
 		}
 	}

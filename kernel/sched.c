@@ -1969,11 +1969,15 @@ int task_nr_threads(void)
 }
 int task_last_pid(void) { return __atomic_load_n(&last_pid, __ATOMIC_RELAXED); }
 
-process_t *task_get(int i)
+process_t *task_each(process_t *prev, int *i)
 {
+	process_t *p = NULL;
+	proc_put(prev);
 	uint64_t f = spin_lock_irq(&sched_lock);
-	process_t *p = (i < 0 || i >= proc_cnt) ? NULL : proctab[i];
+	int k = task_next(*i);
+	if (k >= 0 && (p = proctab[k])) p->refcount++;
 	spin_unlock_irq(&sched_lock, f);
+	*i = k + 1;
 	return p;
 }
 

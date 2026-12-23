@@ -1184,7 +1184,7 @@ void proc_put(process_t *p)
 	spin_unlock_irq(&sched_lock, f);
 	if (free_now) {
 		proc_free_parts(p);
-		p->magic = 0;
+		p->magic = 0;   /* poison before free: trips a later use-after-free */
 		buddy_free(VIRT_TO_PHYS(p), PCB_ORDER);
 	}
 }
@@ -2182,9 +2182,10 @@ void proc_reap(process_t *child)
 	}
 	user_namespace_t *uns = child->user_ns;   /* a zombie has one still; who pinned it may read it under this lock */
 	child->user_ns = NULL;
-	/* defer the PCB free if a /proc reader still holds a proc_get pin */
+	/* the last to let go frees it, a /proc reader that holds it or the put below:
+	 * without a hold of its own the reader's could be the last while this reads on */
 	child->pcb_dead = 1;
-	int free_now = (child->refcount == 0);
+	child->refcount++;
 	spin_unlock_irq(&sched_lock, f);
 
 	/*
@@ -2197,9 +2198,5 @@ void proc_reap(process_t *child)
 		kstack_free(child->kstack);
 	pid_ns_put(child->pid_ns_left);
 	user_ns_put(uns);
-	if (free_now) {
-		proc_free_parts(child);
-		child->magic = 0;   /* poison before free: trips a later use-after-free */
-		buddy_free(VIRT_TO_PHYS(child), PCB_ORDER);
-	}
+	proc_put(child);
 }
