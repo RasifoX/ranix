@@ -37,5 +37,6 @@ void vt_task_gone(pid_t pid);
 
 /* TIOCCONS on f: /dev/console undoes the redirect, another terminal takes it */
 int tty_tioccons(vfs_file_t *f);
+void tty_redirect_gone(const void *tty);   /* tty hangs up */
 
 #endif

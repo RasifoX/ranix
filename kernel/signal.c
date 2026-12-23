@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/tty/tty_core.h>
 #include <kernel/sigframe.h>
 #include <asm/signal.h>
 #include <kernel/errno.h>
@@ -957,6 +958,7 @@ void tty_hangup(void *tty, pid_t fg_pgrp)
 		if (t->ctty == tty) { t->ctty = NULL; t->ctty_fops = NULL; }
 	}
 	spin_unlock_irq(&sched_lock, f);
+	tty_redirect_gone(tty);
 }
 
 /* Signals that kill the process by default */

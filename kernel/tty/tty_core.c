@@ -452,45 +452,73 @@ static void tty_inject_uint(tty_t *t, unsigned int v)
  * this way, and exited 69 (EX_UNAVAILABLE) when the ioctl was missing. Root
  * (CAP_SYS_ADMIN) only. On /dev/console itself it undoes the redirect; on
  * another terminal it sets one, EBUSY while one is set. The redirect holds a
- * reference to the file until it is undone, as Linux. */
+ * reference to the file until it is undone or the terminal hangs up, as Linux.
+ * A file of /dev/tty means another terminal for each who uses it: beside it is
+ * kept which one it was for the caller. */
 static spinlock_t   cons_redirect_lock;
-static vfs_file_t  *cons_redirect;
+static struct redirect {
+    vfs_file_t *file;
+    vfs_fops_t *fops;   /* of tty; NULL: file is the terminal's own */
+    void       *tty;
+    int         gone;   /* the terminal hung up: the file is dropped by who looks here next */
+} cons_redirect;
+
+/* The file of a redirect that is over, for the caller to drop; under cons_redirect_lock */
+static vfs_file_t *redirect_take(void)
+{
+    vfs_file_t *f = cons_redirect.file;
+    cons_redirect = (struct redirect){0};
+    return f;
+}
 
 static int file_is_console(const vfs_file_t *f)
 {
     return f->inode && f->inode->rdev == 0x0501;
 }
 
-int tty_tioccons(vfs_file_t *f)
+static int redirect_ioctl(vfs_file_t *f, vfs_fops_t *fops, void *tty)
 {
     if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
     vfs_file_t *old = NULL;
+    int err = 0;
     uint64_t fl = spin_lock_irq(&cons_redirect_lock);
+    if (cons_redirect.gone || file_is_console(f)) old = redirect_take();
     if (file_is_console(f)) {
-        old = cons_redirect;
-        cons_redirect = NULL;
+        ;
     } else if ((f->flags & 3) == O_RDONLY) {
-        spin_unlock_irq(&cons_redirect_lock, fl);
-        return -EBADF;
-    } else if (cons_redirect) {
-        spin_unlock_irq(&cons_redirect_lock, fl);
-        return -EBUSY;
+        err = -EBADF;
+    } else if (cons_redirect.file) {
+        err = -EBUSY;
     } else {
         atomic_fetch_add32((volatile uint32_t *)&f->refcount, 1);
-        cons_redirect = f;
+        cons_redirect = (struct redirect){ f, fops, tty, 0 };
     }
     spin_unlock_irq(&cons_redirect_lock, fl);
     if (old) fput(old);
-    return 0;
+    return err;
 }
 
-/* the redirect's file, with a reference the caller drops; NULL for none */
-static vfs_file_t *cons_redirect_get(void)
+int tty_tioccons(vfs_file_t *f) { return redirect_ioctl(f, NULL, NULL); }
+
+/* tty hangs up: a redirect to it is over. The caller may hold what the file's close
+ * waits for (a serial cable pulled), so the file is not dropped here. */
+void tty_redirect_gone(const void *tty)
 {
     uint64_t fl = spin_lock_irq(&cons_redirect_lock);
-    vfs_file_t *r = cons_redirect;
-    if (r) atomic_fetch_add32((volatile uint32_t *)&r->refcount, 1);
+    struct redirect *r = &cons_redirect;
+    if (r->file && (r->fops ? r->tty : r->file->priv) == tty) r->gone = 1;
     spin_unlock_irq(&cons_redirect_lock, fl);
+}
+
+/* the redirect, its file with a reference the caller drops; no file for none */
+static struct redirect cons_redirect_get(void)
+{
+    uint64_t fl = spin_lock_irq(&cons_redirect_lock);
+    vfs_file_t *old = cons_redirect.gone ? redirect_take() : NULL;
+    struct redirect r = cons_redirect;
+    if (r.file) atomic_fetch_add32((volatile uint32_t *)&r.file->refcount, 1);
+    spin_unlock_irq(&cons_redirect_lock, fl);
+    if (old) fput(old);
     return r;
 }
 
@@ -499,10 +527,16 @@ static ssize_t tty_write_local(vfs_file_t *f, const void *buf, size_t len);
 static ssize_t tty_write(vfs_file_t *f, const void *buf, size_t len)
 {
     if (file_is_console(f)) {
-        vfs_file_t *r = cons_redirect_get();
-        if (r) {
-            ssize_t n = vfs_file_write(r, buf, len, NULL);
-            fput(r);
+        struct redirect r = cons_redirect_get();
+        if (r.file) {
+            ssize_t n;
+            if (r.fops) {
+                vfs_file_t tmp = *r.file; tmp.priv = r.tty;
+                n = r.fops->write(&tmp, buf, len);
+            } else {
+                n = vfs_file_write(r.file, buf, len, NULL);
+            }
+            fput(r.file);
             return n;
         }
     }
@@ -826,7 +860,8 @@ static vfs_fops_t tty_fops = {
 
 /* /dev/tty — the calling process's controlling terminal. Routes read/write/
  * ioctl/poll to whatever the session set via TIOCSCTTY (a pts slave or the
- * console); with no ctty it falls back to the console line discipline. */
+ * console); with no ctty it falls back to the console line discipline.
+ * What they are given is a copy on the stack: nothing may keep it past the call. */
 static vfs_fops_t *ctty_fops(void **obj)
 {
     process_t *cur = task_current();
@@ -853,6 +888,7 @@ static int ctty_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
 {
     void *obj; vfs_fops_t *fo = ctty_fops(&obj);
     if (!fo->ioctl) return -ENOTTY;
+    if (cmd == TIOCCONS) return redirect_ioctl(f, fo, obj);   /* it keeps the file */
     vfs_file_t tmp = *f; tmp.priv = obj;
     return fo->ioctl(&tmp, cmd, arg);
 }

@@ -11,15 +11,19 @@
  * Root: TIOCCONS on a pty slave works, a write to /dev/console comes out of
  * the master, a second redirect is EBUSY, TIOCCONS on /dev/console undoes it
  * and then the master hears nothing. Without CAP_SYS_ADMIN it is EPERM.
+ * The same through /dev/tty, whose caller then goes away: the terminal that was
+ * its own then is the one written to, until that one hangs up.
  */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -52,9 +56,28 @@ static int drain(int m, char *buf, int cap, int ms)
 	return n;
 }
 
+/* a session of its own on the slave s asks through /dev/tty; it stays until told on go */
+static pid_t by_dev_tty(int m, int s, int go[2], int *said)
+{
+	int p[2];
+	pid_t c = pipe(p) ? -1 : fork();
+	if (c) { close(p[1]); *said = p[0]; return c; }
+	close(go[1]); close(m);
+	int r = setsid() < 0 || ioctl(s, TIOCSCTTY, 0) ? errno : 0, t = open("/dev/tty", O_RDWR);
+	if (!r && (t < 0 || ioctl(t, TIOCCONS))) r = errno;
+	close(t);
+	char deep[8192];                /* what the kernel's stack held is written over */
+	for (int i = 0; i < 200; i++) { poll(NULL, 0, 0); readlink("/proc/self/exe", deep, sizeof deep); stat("/dev/pts/0", &(struct stat){0}); }
+	write(p[1], &r, sizeof r);
+	read(go[0], deep, 1);
+	_exit(0);
+}
+
 int main(void)
 {
 	int s1, s2;
+	static char out[4096];
+	setvbuf(stdout, out, _IOFBF, sizeof out);   /* told at the end: the console is somewhere else in between */
 	int m1 = open_pty(&s1), m2 = open_pty(&s2);
 	check("ptys", m1 >= 0 && m2 >= 0);
 	int con = open("/dev/console", O_WRONLY | O_NOCTTY);
@@ -84,6 +107,22 @@ int main(void)
 	check("the master hears nothing now", strstr(buf, "after-undo") == NULL);
 	check("a new redirect is allowed", ioctl(s2, TIOCCONS) == 0);
 	check("and undone", ioctl(con, TIOCCONS) == 0);
+
+	int go[2], said, r = -1;
+	check("pipe", pipe(go) == 0);
+	c = by_dev_tty(m1, s1, go, &said);
+	check("TIOCCONS on /dev/tty", read(said, &r, sizeof r) == sizeof r && r == 0);
+	drain(m1, buf, sizeof buf, 100);
+	for (int i = 0; i < 50; i++) check("write to the console, by /dev/tty", write(con, "by-dev-tty\n", 11) == 11);
+	drain(m1, buf, sizeof buf, 1000);
+	check("the master of that terminal reads it", strstr(buf, "by-dev-tty") != NULL);
+	check("a redirect is there: EBUSY", ioctl(s2, TIOCCONS) == -1 && errno == EBUSY);
+	signal(SIGHUP, SIG_IGN);
+	close(m1);
+	check("its terminal hung up: a new redirect is allowed", ioctl(s2, TIOCCONS) == 0);
+	check("and undone again", ioctl(con, TIOCCONS) == 0);
+	close(go[1]);
+	waitpid(c, &st, 0);
 
 	if (fails) return 1;
 	printf("OK\n");
