@@ -675,6 +675,7 @@ check "c-capdrop"         "OK"                 "$(timeout 30 /bin/test_capdrop 2
 check "c-ficlone"         "OK"                 "$(timeout 30 /bin/test_ficlone /mnt /dev/shm 2>&1 | last)"
 check "c-ioperm"          "OK"                 "$(timeout 30 /bin/test_ioperm 2>&1 | last)"
 check "c-ovlrel"          "OK"                 "$(timeout 30 /bin/test_ovlrel 2>&1 | last)"
+check "c-ovlhold" "OK" "$(timeout 40 /bin/test_ovlhold 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-ovlstatleak"     "OK"                 "$(timeout 120 /bin/test_ovlstatleak 2>&1 | last)"
 check "c-ovlcopyattr"     "OK"                 "$(timeout 30 /bin/test_ovlcopyattr 2>&1 | last)"
 check "c-bindumount-ext"  "OK"                 "$(timeout 30 /bin/test_bindumount /mnt 2>&1 | last)"

@@ -785,6 +785,11 @@ typedef struct vfs_deferred {
 void       vfs_defer(vfs_deferred_t *d);
 void       vfs_inode_orphan(vfs_inode_t *in);
 void       vfs_inode_put(vfs_inode_t *in);     /* an open (open_refs) lets go; the last one frees */
+/* The files of the filesystems under a stacked one (overlay), held as an open
+ * file holds its own; a directory's names are asked of its filesystem */
+vfs_inode_t *vfs_layer_hold(vfs_inode_t *in);
+void       vfs_layer_put(vfs_inode_t *in);                         /* may run under vfs_lock */
+vfs_inode_t *vfs_layer_lookup(vfs_inode_t *dir, const char *name); /* held; NULL: no such name */
 int        vfs_dir_dead(const vfs_inode_t *dir);   /* its name is gone (rmdir): no new names, no listing */  /* last name gone: iops->evict follows, in time */
 struct process;
 void       vfs_walk_done(struct process *p);

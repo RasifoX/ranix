@@ -28,13 +28,16 @@
  */
 
 typedef struct {
-	vfs_inode_t *upper_root;
+	vfs_inode_t *upper_root;   /* held */
 	vfs_inode_t *lower_root;
-	vfs_dentry_t *lower_dent, *upper_dent;
-	uint32_t     refcount;
-	spinlock_t   lock;
+	vfs_dentry_t *lower_dent, *upper_dent;   /* pinned while it is mounted */
+	vfs_dentry_t *root;
+	uint32_t     mounts;
+	uint32_t     refs;         /* its mounts and its inodes: one open after the last umount still looks here */
 } ovl_sb_t;
 
+/* The three layer inodes are held (vfs_layer_hold): a layer may lose the name
+ * any time, and frees what no one holds. */
 typedef struct {
 	ovl_sb_t    *sb;
 	vfs_inode_t *upper;        /* real inode in upper layer, or NULL */
@@ -55,6 +58,15 @@ static int is_whiteout(vfs_inode_t *in)
 	return in && S_ISCHR(in->mode) && in->rdev == 0;
 }
 
+static void ovl_sb_put(ovl_sb_t *sb)
+{
+	if (atomic_sub_fetch32(&sb->refs, 1) != 0) return;
+	vfs_layer_put(sb->upper_root);
+	vfs_layer_put(sb->lower_root);
+	kfree(sb);
+}
+
+/* takes over the caller's holds on upper and lower, on failure too */
 static vfs_inode_t *ovl_make_inode(ovl_sb_t *sb, vfs_inode_t *upper, vfs_inode_t *lower,
                                    vfs_inode_t *upper_parent, const char *name)
 {
@@ -62,13 +74,17 @@ static vfs_inode_t *ovl_make_inode(ovl_sb_t *sb, vfs_inode_t *upper, vfs_inode_t
 	if (!real) return NULL;
 
 	vfs_inode_t *vi = kmalloc(sizeof(*vi));
-	if (!vi) return NULL;
-	memset(vi, 0, sizeof(*vi));
-
 	ovl_inode_t *oi = kmalloc(sizeof(*oi));
-	if (!oi) { kfree(vi); return NULL; }
+	if (!vi || !oi) {
+		kfree(vi); kfree(oi);
+		vfs_layer_put(upper); vfs_layer_put(lower);
+		return NULL;
+	}
+	memset(vi, 0, sizeof(*vi));
 	memset(oi, 0, sizeof(*oi));
-	oi->sb = sb; oi->upper = upper; oi->lower = lower; oi->upper_parent = upper_parent;
+	atomic_fetch_add32(&sb->refs, 1);
+	oi->sb = sb; oi->upper = upper; oi->lower = lower;
+	oi->upper_parent = upper_parent ? vfs_layer_hold(upper_parent) : NULL;
 	int n = 0; while (name && name[n] && n < 255) { oi->name[n] = name[n]; n++; }
 	oi->name[n] = '\0';
 
@@ -183,21 +199,29 @@ static int copy_up_attr(vfs_inode_t *nu, vfs_inode_t *lo)
  * the caller as owner must not stay in the upper layer. */
 static void copy_up_undo(vfs_inode_t *up, const char *name, vfs_inode_t *nu, int dir)
 {
-	vfs_inode_free(nu);
+	vfs_layer_put(nu);
 	if (up->iops->remove) up->iops->remove(up, name, dir);
 	else if (!dir && up->iops->unlink) up->iops->unlink(up, name);
 }
 
-/* Create dir `name` in upper_parent as a copy of lower and return its inode.
+/* nu, held, is oi's upper inode from now on, unless another task was first */
+static void ovl_set_upper(ovl_inode_t *oi, vfs_inode_t *nu)
+{
+	vfs_inode_t *none = NULL;
+	if (!__atomic_compare_exchange_n(&oi->upper, &none, nu, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+		vfs_layer_put(nu);
+}
+
+/* Create dir `name` in upper_parent as a copy of lower and return its inode, held.
  * Made 0700 and given lower's attributes once it is there. */
 static vfs_inode_t *upper_copy_dir(vfs_inode_t *upper_parent, const char *name, vfs_inode_t *lower)
 {
 	if (!upper_parent || !upper_parent->iops || !upper_parent->iops->lookup) return NULL;
-	vfs_inode_t *ex = upper_parent->iops->lookup(upper_parent, name);
+	vfs_inode_t *ex = vfs_layer_lookup(upper_parent, name);
 	if (ex) return ex;
 	if (!upper_parent->iops->mkdir) return NULL;
 	if (upper_parent->iops->mkdir(upper_parent, name, lower ? 0700 : 0755) != 0) return NULL;
-	vfs_inode_t *nu = upper_parent->iops->lookup(upper_parent, name);
+	vfs_inode_t *nu = vfs_layer_lookup(upper_parent, name);
 	if (nu && lower && copy_up_attr(nu, lower) != 0) { copy_up_undo(upper_parent, name, nu, 1); return NULL; }
 	return nu;
 }
@@ -212,7 +236,7 @@ static int copy_up_file(ovl_inode_t *oi)
 	if (!up->iops || !up->iops->create || !up->iops->lookup) return -1;
 
 	if (up->iops->create(up, oi->name, 0600) != 0) return -1;   /* the caller's until copy_up_attr */
-	vfs_inode_t *nu = up->iops->lookup(up, oi->name);
+	vfs_inode_t *nu = vfs_layer_lookup(up, oi->name);
 	if (!nu) return -1;
 
 	/* copy lower → upper through their file ops */
@@ -227,7 +251,7 @@ static int copy_up_file(ovl_inode_t *oi)
 		if (n < 0) { copy_up_undo(up, oi->name, nu, 0); return -1; }
 	}
 	if (copy_up_attr(nu, oi->lower) != 0) { copy_up_undo(up, oi->name, nu, 0); return -1; }
-	oi->upper = nu;
+	ovl_set_upper(oi, nu);
 	return 0;
 }
 
@@ -382,38 +406,27 @@ static vfs_fops_t ovl_dir_fops = { 0 };
 
 /* ── inode ops ───────────────────────────────────────────── */
 
-static vfs_inode_t *dir_lookup(vfs_inode_t *dir, const char *name)
-{
-	if (!dir || !dir->iops || !dir->iops->lookup) return NULL;
-	return dir->iops->lookup(dir, name);
-}
-
-/* What a layer's lookup returns is the caller's to give back (ext2 hands out a
- * new inode each time; ramfs and tmpfs their own, which vfs_inode_free leaves
- * alone): an overlay inode owns its upper and lower ones until it goes
- * (ovl_release), and every probe that keeps nothing gives back at once.
- * Lookups through an ext2 lower layer kept every one: each stat leaked one. */
-static void layer_put(vfs_inode_t *in) { vfs_inode_free(in); }
+/* What a layer's lookup returns is held: an overlay inode keeps its upper and
+ * lower ones until it goes (ovl_release), and every probe that keeps nothing
+ * gives back at once. */
 
 /* 1 if name is in the layer directory dir, 2 if it is a whiteout there */
 static int layer_has(vfs_inode_t *dir, const char *name)
 {
-	vfs_inode_t *in = dir ? dir_lookup(dir, name) : NULL;
+	vfs_inode_t *in = dir ? vfs_layer_lookup(dir, name) : NULL;
 	int r = !in ? 0 : is_whiteout(in) ? 2 : 1;
-	layer_put(in);
+	vfs_layer_put(in);
 	return r;
 }
 
 static vfs_inode_t *ovl_lookup(vfs_inode_t *dir, const char *name)
 {
 	ovl_inode_t *od = dir->priv;
-	vfs_inode_t *u = od->upper ? dir_lookup(od->upper, name) : NULL;
-	if (is_whiteout(u)) { layer_put(u); return NULL; }   /* deleted in upper: hide lower */
-	vfs_inode_t *l = od->lower ? dir_lookup(od->lower, name) : NULL;
+	vfs_inode_t *u = od->upper ? vfs_layer_lookup(od->upper, name) : NULL;
+	if (is_whiteout(u)) { vfs_layer_put(u); return NULL; }   /* deleted in upper: hide lower */
+	vfs_inode_t *l = od->lower ? vfs_layer_lookup(od->lower, name) : NULL;
 	if (!u && !l) return NULL;
-	vfs_inode_t *vi = ovl_make_inode(od->sb, u, l, od->upper, name);
-	if (!vi) { layer_put(u); layer_put(l); }
-	return vi;
+	return ovl_make_inode(od->sb, u, l, od->upper, name);
 }
 
 /* the view inode goes: the layer inodes it held go with it (oi itself is the
@@ -422,9 +435,11 @@ static void ovl_release(vfs_inode_t *in)
 {
 	ovl_inode_t *oi = in->priv;
 	if (!oi) return;
-	layer_put(oi->upper);
-	layer_put(oi->lower);
-	oi->upper = oi->lower = NULL;
+	vfs_layer_put(oi->upper);
+	vfs_layer_put(oi->lower);
+	vfs_layer_put(oi->upper_parent);
+	oi->upper = oi->lower = oi->upper_parent = NULL;
+	ovl_sb_put(oi->sb);
 }
 
 static int ovl_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
@@ -437,9 +452,6 @@ static int ovl_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 	}
 	uint32_t want = idx - 2;
 	uint32_t seen = 0;
-
-	/* probes give back what they looked up (layer_has); vfs_inode_free leaves
-	 * a layer's own live inode (ramfs, tmpfs: cached) alone */
 
 	/* upper entries first (skip "." ".." and whiteouts) */
 	if (od->upper && od->upper->iops && od->upper->iops->readdir) {
@@ -473,7 +485,7 @@ static int dir_copy_up(ovl_inode_t *od)
 	if (!od->upper_parent) return -1;
 	vfs_inode_t *nu = upper_copy_dir(od->upper_parent, od->name, od->lower);
 	if (!nu) return -1;
-	od->upper = nu;
+	ovl_set_upper(od, nu);
 	return 0;
 }
 
@@ -605,23 +617,19 @@ static int get_opt(const char *opts, const char *key, char *out, size_t sz)
 static void ovl_get_sb(void *priv)
 {
 	ovl_sb_t *sb = priv;
-	if (!sb) return;
-	uint64_t f = spin_lock_irq(&sb->lock);
-	sb->refcount++;
-	spin_unlock_irq(&sb->lock, f);
+	atomic_fetch_add32(&sb->refs, 1);
+	atomic_fetch_add32(&sb->mounts, 1);
 }
 
 static void ovl_kill_sb(void *priv)
 {
 	ovl_sb_t *sb = priv;
-	if (!sb) return;
-	uint64_t f = spin_lock_irq(&sb->lock);
-	int last = (--sb->refcount == 0);
-	spin_unlock_irq(&sb->lock, f);
-	if (!last) return;
-	vfs_dentry_unpin(sb->lower_dent);
-	if (sb->upper_dent) vfs_dentry_unpin(sb->upper_dent);
-	kfree(sb);
+	if (atomic_sub_fetch32(&sb->mounts, 1) == 0) {
+		vfs_dentry_free_tree(sb->root, 1);
+		vfs_dentry_unpin(sb->lower_dent);
+		if (sb->upper_dent) vfs_dentry_unpin(sb->upper_dent);
+	}
+	ovl_sb_put(sb);
 }
 
 /* A layer named relative to the mounter's cwd, as Linux's kern_path on the
@@ -644,8 +652,8 @@ static int ovl_abs(char *path, size_t sz)
 	return r;
 }
 
-/* The directory option key names: 1 and its dentry in *d, 0 when it is not
- * given, or why there is none (-ENOENT, -EINVAL for a file, ...) */
+/* The directory option key names: 1 and its dentry in *d, pinned, 0 when it is
+ * not given, or why there is none (-ENOENT, -EINVAL for a file, ...) */
 static int ovl_layer(const char *opts, const char *key, vfs_dentry_t **d)
 {
 	PATHBUF(path);
@@ -654,9 +662,11 @@ static int ovl_layer(const char *opts, const char *key, vfs_dentry_t **d)
 	int r = get_opt(opts, key, path, PATH_MAX);
 	if (r > 0 && ovl_abs(path, PATH_MAX)) r = -ENAMETOOLONG;
 	if (r <= 0) return r;
-	*d = vfs_dentry_resolve(path);
-	if (!*d || !(*d)->inode) return -ENOENT;
-	return S_ISDIR((*d)->inode->mode) ? 1 : -EINVAL;
+	vfs_dentry_t *at = vfs_dentry_resolve_kept(path);
+	if (at && at->inode && S_ISDIR(at->inode->mode)) { *d = at; return 1; }
+	r = at && at->inode ? -EINVAL : -ENOENT;
+	if (at) vfs_dentry_unpin(at);
+	return r;
 }
 
 /* lowerdir=, and upperdir= for one that can be written. workdir= is taken and
@@ -666,29 +676,28 @@ int overlay_mount(vfs_mount_t *mnt, void *data)
 	vfs_dentry_t *ld, *ud;
 	int r = ovl_layer(data, "lowerdir", &ld);
 	if (r <= 0) return r ? r : -EINVAL;
-	if ((r = ovl_layer(data, "upperdir", &ud)) < 0) return r;
+	if ((r = ovl_layer(data, "upperdir", &ud)) < 0) { vfs_dentry_unpin(ld); return r; }
 
 	ovl_sb_t *sb = kmalloc(sizeof(*sb));
-	if (!sb) return -ENOMEM;
-	memset(sb, 0, sizeof(*sb));
-	sb->lock = (spinlock_t)SPINLOCK_INIT;
-	sb->refcount = 1;
-	sb->lower_root = ld->inode;
-	sb->upper_root = ud ? ud->inode : NULL;
+	vfs_inode_t *root = NULL;
+	if (sb) {
+		memset(sb, 0, sizeof(*sb));
+		sb->mounts = sb->refs = 1;
+		sb->lower_dent = ld;
+		sb->upper_dent = ud;
+		sb->lower_root = vfs_layer_hold(ld->inode);
+		sb->upper_root = ud ? vfs_layer_hold(ud->inode) : NULL;
+		root = ovl_make_inode(sb, ud ? vfs_layer_hold(ud->inode) : NULL, vfs_layer_hold(ld->inode), sb->upper_root, "");
+		if (root && !(sb->root = vfs_dentry_create(NULL, "/", root))) vfs_inode_free(root);
+	}
+	if (!sb || !sb->root) {
+		if (sb) ovl_sb_put(sb);
+		vfs_dentry_unpin(ld);
+		if (ud) vfs_dentry_unpin(ud);
+		return -ENOMEM;
+	}
 
-	vfs_inode_t *root = ovl_make_inode(sb, sb->upper_root, sb->lower_root, sb->upper_root, "");
-	if (!root) { kfree(sb); return -ENOMEM; }
-
-	vfs_dentry_t *root_dentry = vfs_dentry_create(NULL, "/", root);
-	if (!root_dentry) { kfree(root->priv); kfree(root); kfree(sb); return -ENOMEM; }
-
-	/* the layers' inodes stay referenced until the last unmount */
-	sb->lower_dent = ld;
-	sb->upper_dent = ud;
-	vfs_dentry_pin(ld);
-	if (ud) vfs_dentry_pin(ud);
-
-	mnt->root    = root_dentry;
+	mnt->root    = sb->root;
 	mnt->priv    = sb;
 	mnt->kill_sb = ovl_kill_sb;
 	mnt->get_sb  = ovl_get_sb;

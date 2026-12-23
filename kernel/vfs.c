@@ -690,6 +690,31 @@ void vfs_inode_put(vfs_inode_t *in)
 	if (mine) inode_free_claimed(in);
 }
 
+vfs_inode_t *vfs_layer_hold(vfs_inode_t *in)
+{
+	atomic_fetch_add32((volatile uint32_t *)&in->open_refs, 1);
+	return in;
+}
+
+/* May run under vfs_lock: what the last hold frees is left to the grave. */
+void vfs_layer_put(vfs_inode_t *in)
+{
+	if (!in) return;
+	uint64_t f = spin_lock_irq(&grave_lock);
+	if (atomic_sub_fetch32((volatile uint32_t *)&in->open_refs, 1) == 0) {
+		if (in->iops && in->iops->evict && in->deferred_unlink) inode_retire_if_idle(in);
+		else if (inode_claim(in)) inode_to_grave(in);   /* a copy its lookup made */
+	}
+	spin_unlock_irq(&grave_lock, f);
+}
+
+vfs_inode_t *vfs_layer_lookup(vfs_inode_t *dir, const char *name)
+{
+	walk_begin();   /* a remove may let go of what lookup gave before it is held */
+	vfs_inode_t *in = dir->iops && dir->iops->lookup ? dir->iops->lookup(dir, name) : NULL;
+	return in ? vfs_layer_hold(in) : NULL;
+}
+
 /* ── permission check ────────────────────────────────────── */
 /* accmode: bitmask of MAY_READ=4, MAY_WRITE=2, MAY_EXEC=1   */
 #define MAY_READ  4
