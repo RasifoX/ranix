@@ -6,8 +6,12 @@
  * pivots into /tmp/nr and then sees its marker as /hello, while paths outside
  * the new root (/tmp) are no longer reachable. The parent's root is untouched,
  * so this is the switch_root primitive (an init that pivots then execs the real
- * init moves the whole tree) without disturbing the rest of the system. */
+ * init moves the whole tree) without disturbing the rest of the system. The
+ * child pivots in a mount namespace of its own, onto a mount point, as Linux
+ * asks: in the shared one it moved the root every later namespace starts from. */
 #define _GNU_SOURCE
+#include <sys/mount.h>
+#include <sched.h>
 #include <stdio.h>
 #include <string.h>
 #include <fcntl.h>
@@ -27,6 +31,8 @@ int main(void)
 
 	pid_t pid = fork();
 	if (pid == 0) {
+		if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) _exit(18);
+		if (mount("/tmp/nr", "/tmp/nr", NULL, MS_BIND, NULL)) _exit(19);
 		if (syscall(SYS_pivot_root, "/tmp/nr", "/tmp/nr/old") != 0) _exit(20);
 		/* new root: the marker is now at /hello */
 		int f = open("/hello", O_RDONLY);
