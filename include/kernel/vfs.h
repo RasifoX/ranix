@@ -807,6 +807,11 @@ int        vfs_dir_dead(const vfs_inode_t *dir);   /* its name is gone (rmdir): 
 struct process;
 void       vfs_walk_done(struct process *p);
 void       vfs_task_exit(struct process *p);
+/* Around paths the kernel uses of its own accord, where no system call runs (a
+ * kernel thread, the boot): what a walk finds stays until vfs_kernel_walked, as it
+ * does for a system call until it returns. */
+void       vfs_kernel_walk(void);
+void       vfs_kernel_walked(void);
 int        vfs_ll_check_file(vfs_file_t *f, uint64_t want);   /* Landlock on an open file, by its path */
 int        vfs_ll_check_dentry(vfs_dentry_t *d, uint64_t want);
 int        vfs_mkreg(const char *path, mode_t mode);   /* mknod(S_IFREG): made, not opened */        /* both, as a task ends */   /* syscall/task exit: the walks' unopened volatile inodes go */

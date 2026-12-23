@@ -460,7 +460,7 @@ typedef struct process {
 	const void     *walk_end;      /* the dentry its last walk ended at (compared, never followed), */
 	uint32_t        walk_mnt;      /* and the mnt_id of the mount it came there through (walked_mnt in vfs.c) */
 	uint8_t         walk_kinds;    /* this syscall's path starts: 1 the root, 2 walk_top */
-	uint8_t         walk_to_exit;  /* past its last syscall and still walking paths (a core dump): until it has exited */
+	uint8_t         walk_to_exit;  /* walks paths outside a syscall: a core dump, until it has exited; vfs_kernel_walk */
 	uint32_t        walk_gen;
 
 	uint32_t        magic;         /* PROC_MAGIC; corruption/use-after-free tripwire */

@@ -2159,6 +2159,17 @@ void vfs_task_exit(process_t *p)
 	vfs_walk_done(p);
 }
 
+void vfs_kernel_walk(void)
+{
+	task_current()->walk_to_exit = 1;
+}
+
+void vfs_kernel_walked(void)
+{
+	task_current()->walk_to_exit = 0;
+	vfs_task_exit(task_current());
+}
+
 static void vfs_volatile_release(process_t *p)
 {
 	/* only p adds to its list, so one that reads empty is */

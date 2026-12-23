@@ -893,8 +893,10 @@ static void write_resolv_conf(uint32_t dns)
         buf[n++] = '0' + v % 10;
         buf[n++] = (i < 3) ? '.' : '\n';
     }
+    vfs_kernel_walk();
     vfs_unlink("/etc/resolv.conf");
     vfs_kernel_install("/etc/resolv.conf", buf, n);
+    vfs_kernel_walked();
 }
 
 /* Who configures the NICs' addresses. Booted into a distribution's root (root=),
