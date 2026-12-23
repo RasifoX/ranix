@@ -1,5 +1,76 @@
 # Ranix release notes
 
+## 0.9.5 (2026-12-24)
+
+Four hundred changes since 0.9.4. Most make the kernel behave as programs
+written for Linux expect, take less memory for itself, and scale better with
+many processes and connections. Still experimental: do not run it on a machine
+whose data you cannot afford to lose.
+
+### Files
+
+- POSIX access control lists on ext4 and ext2, `O_TMPFILE` on ext4 and in
+  memory, the `*xattrat` calls, `RWF_SYNC` and `RWF_DSYNC`.
+- iso9660 reads Rock Ridge and Joliet names and takes its mount options. Disk
+  filesystems say why a mount was refused.
+- ext4 writes take fewer locks and sum their metadata once a commit. ext2
+  reads and writes by runs and syncs one file at a time.
+- Partitions have Linux's numbers, logical ones included. Every disk of every
+  AHCI and NVMe controller is found, and every virtio disk.
+- `mount`, `umount` and `pivot_root` hold more of Linux's rules, and an
+  `umount` no longer waits for walks elsewhere.
+
+### Memory
+
+- The page array takes 16 bytes a page, and tables follow the size of the RAM
+  and the devices found. A tiny configuration boots with 8 MB.
+- `munmap` clears a range in batches, a `fork` copies less, and only the CPUs
+  that run an address space are interrupted for it.
+- `/proc/PID/status` and `statm` say what a process's memory is for.
+
+### Processes and time
+
+- Sleepers, POSIX timers and timerfds are on time queues: a short sleep stays
+  exact however many tasks sleep.
+- `poll`, `select` and `epoll` wait on a list of each object: a wake goes to
+  who waits for it. Futexes have a lock for each hash bucket.
+- Under KVM a lock goes to whoever sees it free, so guests with more CPUs than
+  the host has to give do not stall.
+- User namespaces with maps of up to 340 lines, `/dev/uinput`, line
+  disciplines, serial ports as terminals of their own.
+
+### Network
+
+- A TCP segment finds its socket by its ports. `TCP_CORK`, `TCP_INFO` and
+  `TCP_MAXSEG` answer in Linux's terms.
+- Programs keep their share of the CPU while packets come in without end.
+- UDP over IPv4 carries its checksum. Network cards can be renamed, and several
+  virtio-net and e1000 cards work side by side.
+
+### Architectures
+
+- aarch64 boots on QEMU's `virt` machine with GICv2 or v3, PCI, MSI and
+  virtio. It has been tried there only.
+- x86_64 boots without a boot loader through PVH.
+
+### Experimental, off by default
+
+- ALSA devices with an HD Audio driver (`CONFIG_SND`).
+- Drivers outside the kernel, started again when they break (`CONFIG_DOMAIN`).
+
+### Security
+
+- Security hardening.
+
+### Known gaps
+
+- Receiving from the network in a virtual machine is far behind Linux.
+- AVX-512 is not enabled. A program that picks its instructions by the CPU's
+  model instead of asking what is enabled can stop with `SIGILL`.
+- Loop devices stand at most 8 above one another.
+- `setfont` cannot change the console's font.
+- Many parts are days old and have had little use.
+
 ## 0.9.4 (2026-12-21)
 
 Two weeks of work since 0.9.3, most of it to run unchanged Linux
