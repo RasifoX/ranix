@@ -3,10 +3,12 @@
 /* UDP MSG_MORE (corking), as Linux: a send with it is held, nothing arrives,
  * and the next send without it sends one datagram of both. Through send(),
  * sendto() and sendmsg(). Ranix sent each piece at once (LTP send02: 16 bytes
- * read where one datagram of 17 was due). OK. */
+ * read where one datagram of 17 was due). Threads may add to one datagram at the
+ * same time: every datagram is whole pieces. OK. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -22,6 +24,51 @@ static int rcv(int s, int want, const char *how)
 	}
 	if (n != want) { printf("FAIL %s: read %zd, want %d in one datagram\n", how, n, want); return 1; }
 	return 0;
+}
+
+enum { THREADS = 3, ROUNDS = 4000, PIECE = 97 };
+
+static int shared, threads_bad;
+
+/* Pieces of one letter each: a datagram is whole pieces, whatever thread they
+ * are from. */
+static void *adder(void *arg)
+{
+	char piece[PIECE];
+	memset(piece, 'a' + (int)(long)arg, sizeof(piece));
+	for (int i = 0; i < ROUNDS; i++) {
+		ssize_t n = send(shared, piece, sizeof(piece), (i & 3) != 3 ? MSG_MORE : 0);
+		if (n != sizeof(piece) && errno != EMSGSIZE) __atomic_store_n(&threads_bad, errno, __ATOMIC_RELAXED);
+	}
+	return NULL;
+}
+
+static int threads(int r, int s)
+{
+	static char b[65536];
+	pthread_t t[THREADS];
+	shared = s;
+	for (long i = 0; i < THREADS; i++) pthread_create(&t[i], NULL, adder, (void *)i);
+	int bad = 0;
+	for (int i = 0, idle = 0; idle < 2; i++) {
+		ssize_t n = recv(r, b, sizeof(b), MSG_DONTWAIT);
+		if (n < 0) {   /* nothing now: the last look comes after the threads are done */
+			if (__atomic_load_n(&shared, __ATOMIC_RELAXED) == -1) idle++;
+			else if (i % 64 == 0) usleep(100);
+			if (idle == 0 && i > 0 && pthread_tryjoin_np(t[THREADS - 1], NULL) == 0) {
+				for (int j = 0; j < THREADS - 1; j++) pthread_join(t[j], NULL);
+				__atomic_store_n(&shared, -1, __ATOMIC_RELAXED);
+			}
+			continue;
+		}
+		if (n % PIECE) bad++;
+		for (ssize_t k = 0; k < n; k++)
+			if (b[k] != b[k - k % PIECE]) { bad++; break; }
+	}
+	if (bad || threads_bad) printf("FAIL threads: %d datagrams of broken pieces, errno %d\n", bad, threads_bad);
+	send(s, "", 0, 0);   /* what they left held */
+	recv(r, b, sizeof(b), MSG_DONTWAIT);
+	return bad || threads_bad;
 }
 
 int main(void)
@@ -50,6 +97,7 @@ int main(void)
 	v.iov_base = "y"; v.iov_len = 1;
 	if (sendmsg(s, &m, 0) != 1) { puts("FAIL sendmsg"); return 1; }
 	if (rcv(r, 17, "sendmsg")) return 1;
+	if (threads(r, s)) return 1;
 	puts("OK");
 	return 0;
 }

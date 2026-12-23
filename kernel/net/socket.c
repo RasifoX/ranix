@@ -131,6 +131,7 @@ socket_t *sock_alloc(int domain, int type, int proto)
     s->proto  = proto;
     s->tcp_state = TCP_CLOSED;
     s->recv_lock = (spinlock_t)SPINLOCK_INIT;
+    s->udp_cork_lock = (mutex_t)MUTEX_INIT;
     s->net_ns    = net_ns_get(current_net_ns());   /* the fd may outlive every process in it */
     s->so_rcvbuf = SOCK_RCVBUF_DEFAULT;
     s->so_sndbuf = 65536;

@@ -205,6 +205,7 @@ typedef struct socket {
     uint8_t   so_keepalive;
     uint8_t   tcp_nodelay;      /* disable Nagle: send small segments immediately */
     uint8_t   tcp_cork;         /* TCP_CORK: every send is held as if it had MSG_MORE */
+    mutex_t   udp_cork_lock;    /* the next two: one sender at a time, for as long as its send lasts */
     uint8_t  *udp_cork;         /* UDP MSG_MORE: the datagram still being built (kmalloc) */
     struct poll_src src;        /* who polls it: sock_ready */
     uint32_t  udp_cork_len;

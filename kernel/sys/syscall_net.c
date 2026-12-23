@@ -2357,6 +2357,32 @@ static int sock_oob_refused(const socket_t *s, int flags)
 
 #define MSG_MORE_     0x8000
 
+#define UDP_DGRAM_MAX 65507   /* data bytes over IPv4 */
+
+/* Put len bytes to the datagram s holds back, and with more = 0 send it. Caller
+ * holds s->udp_cork_lock. */
+static long udp_cork_add(socket_t *s, int nonblock, const void *buf, size_t len, int more,
+                         const void *uaddr, uint32_t addrlen)
+{
+    size_t total = s->udp_cork_len + len;
+    if (total > UDP_DGRAM_MAX) {   /* dropped, as Linux */
+        kfree(s->udp_cork); s->udp_cork = NULL; s->udp_cork_len = 0;
+        return -EMSGSIZE;
+    }
+    uint8_t *nb = kmalloc(total ? total : 1);
+    if (!nb) return -ENOMEM;
+    if (s->udp_cork_len) memcpy(nb, s->udp_cork, s->udp_cork_len);
+    if (len && copy_from_user(nb + s->udp_cork_len, buf, len) != 0) { kfree(nb); return -EFAULT; }
+    kfree(s->udp_cork);
+    s->udp_cork = nb;
+    s->udp_cork_len = (uint32_t)total;
+    if (more) return (long)len;
+    long r = sock_sendto(s, nonblock, nb, total, uaddr, addrlen, BUF_KERNEL);
+    kfree(nb);
+    s->udp_cork = NULL; s->udp_cork_len = 0;
+    return r < 0 ? r : (long)len;
+}
+
 /* UDP MSG_MORE, as Linux (corking): a send with it adds to a datagram that is
  * not sent yet, and the next send without it sends the whole as one, to the
  * address that send gives (or the connected peer). Ranix sent each piece at
@@ -2366,26 +2392,13 @@ static int udp_cork_send(socket_t *s, int nonblock, const void *buf, size_t len,
                          const void *uaddr, uint32_t addrlen, long *r)
 {
     int udp = s->type == SOCK_DGRAM && (s->domain == AF_INET || s->domain == AF_INET6) && s->proto != 1;
-    if (!udp || (!(flags & MSG_MORE_) && !s->udp_cork_len)) return 0;
-    size_t total = s->udp_cork_len + len;
-    if (total > 65507) {   /* the corked datagram would be too big: dropped, as Linux */
-        kfree(s->udp_cork); s->udp_cork = NULL; s->udp_cork_len = 0;
-        *r = -EMSGSIZE;
-        return 1;
-    }
-    uint8_t *nb = kmalloc(total ? total : 1);
-    if (!nb) { *r = -ENOMEM; return 1; }
-    if (s->udp_cork_len) memcpy(nb, s->udp_cork, s->udp_cork_len);
-    if (len && copy_from_user(nb + s->udp_cork_len, buf, len) != 0) { kfree(nb); *r = -EFAULT; return 1; }
-    kfree(s->udp_cork);
-    s->udp_cork = nb;
-    s->udp_cork_len = (uint32_t)total;
-    if (flags & MSG_MORE_) { *r = (long)len; return 1; }
-    long sr = sock_sendto(s, nonblock, nb, total, uaddr, addrlen, BUF_KERNEL);
-    s->udp_cork = NULL; s->udp_cork_len = 0;
-    kfree(nb);
-    *r = sr < 0 ? sr : (long)len;
-    return 1;
+    int more = (flags & MSG_MORE_) != 0;
+    if (!udp || (!more && !__atomic_load_n(&s->udp_cork_len, __ATOMIC_RELAXED))) return 0;
+    mutex_lock(&s->udp_cork_lock);
+    int took = more || s->udp_cork_len;   /* another thread may have sent it meanwhile */
+    if (took) *r = udp_cork_add(s, nonblock, buf, len, more, uaddr, addrlen);
+    mutex_unlock(&s->udp_cork_lock);
+    return took;
 }
 
 static long sendto_file(vfs_file_t *f, const void *buf, size_t len, int flags,
