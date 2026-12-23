@@ -2885,6 +2885,21 @@ long sock_writev(vfs_file_t *f, const void *uiov, int cnt)
     return sock_epipe(sendmsg_kmsg(f, m, 0), 0);
 }
 
+/* Each control message of a send says its own length, header included, and has to
+ * lie in the buffer (cmsg(3)); one that does not ends the send before anything of
+ * it moves. *rights: the one with the descriptors, wherever it stands, or NULL. */
+static int cmsg_rights(uint8_t *cb, size_t clen, k_cmsghdr **rights)
+{
+    *rights = NULL;
+    for (size_t at = 0; at + sizeof(k_cmsghdr) <= clen; ) {
+        k_cmsghdr *c = (k_cmsghdr *)(cb + at);
+        if (c->cmsg_len < sizeof(*c) || c->cmsg_len > clen - at) return -EINVAL;
+        if (!*rights && c->cmsg_level == SOL_SOCKET_ && c->cmsg_type == SCM_RIGHTS_) *rights = c;
+        at += CMSG_ALIGN_(c->cmsg_len);
+    }
+    return 0;
+}
+
 static long sendmsg_kmsg(vfs_file_t *f, k_msghdr m, int flags)
 {
     socket_t *s = file_sock(f);
@@ -2919,25 +2934,14 @@ static long sendmsg_kmsg(vfs_file_t *f, k_msghdr m, int flags)
             uint8_t cb[sizeof(k_cmsghdr) + SKB_SCM_MAX * sizeof(int)];
             size_t clen = m.msg_controllen < sizeof(cb) ? m.msg_controllen : sizeof(cb);
             if (copy_from_user(cb, m.msg_control, clen) != 0) return -EFAULT;
-            k_cmsghdr *ch = (k_cmsghdr *)cb;
             if (m.msg_controllen > sizeof(cb)) {
                 kprintf(KERN_WARN "sendmsg: control %lu bytes too long\n", (unsigned long)m.msg_controllen);
                 return -EINVAL;
             }
-            /* the rights may follow other messages (SCM_CREDENTIALS): find them */
-            for (size_t co = 0; co + sizeof(k_cmsghdr) <= clen; ) {
-                k_cmsghdr *c = (k_cmsghdr *)(cb + co);
-                if (c->cmsg_len < sizeof(k_cmsghdr) || c->cmsg_len > clen - co) break;
-                if (c->cmsg_level == SOL_SOCKET_ && c->cmsg_type == SCM_RIGHTS_) { ch = c; break; }
-                co += CMSG_ALIGN_(c->cmsg_len);
-            }
-            if (ch->cmsg_level == SOL_SOCKET_ && ch->cmsg_type == SCM_RIGHTS_ &&
-                ch->cmsg_len >= sizeof(k_cmsghdr) && (uint8_t *)ch + ch->cmsg_len <= cb + clen) {
-                int nfd = (int)((ch->cmsg_len - sizeof(k_cmsghdr)) / sizeof(int));
-                if (nfd > SKB_SCM_MAX) {                 /* never lose them quietly */
-                    kprintf(KERN_WARN "sendmsg: %d descriptors, limit %d\n", nfd, SKB_SCM_MAX);
-                    return -EINVAL;
-                }
+            k_cmsghdr *ch;
+            if (cmsg_rights(cb, clen, &ch) < 0) return -EINVAL;
+            if (ch) {
+                int nfd = (int)((ch->cmsg_len - sizeof(k_cmsghdr)) / sizeof(int));   /* no more than cb holds: SKB_SCM_MAX */
                 int *cfds = (int *)((uint8_t *)ch + sizeof(k_cmsghdr));
                 process_t *p = task_current();
                 KARRAY(void *, files, nfd); int nf = 0;   /* 1 KB on the stack before */
