@@ -33,7 +33,7 @@ void irq_dispatch(uint32_t irq);
 int  pci_msi_attach(uint8_t bus, uint8_t dev, uint8_t fn, irq_handler_t h, const char *name);
 /* The same for one entry of its MSI-X table; the shared interrupt line goes off. */
 int  pci_msix_attach(uint8_t bus, uint8_t dev, uint8_t fn, uint32_t entry, irq_handler_t h, const char *name);
-void pci_msix_detach(uint8_t bus, uint8_t dev, uint8_t fn, int vec);   /* back to the line; vec is what attach gave */
+void pci_msix_detach(uint8_t bus, uint8_t dev, uint8_t fn, int vec);   /* vec is what attach gave; after the last one the function is back on its line */
 void irq_enable(void);
 void irq_disable(void);
 uint64_t irq_save(void);

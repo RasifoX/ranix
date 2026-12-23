@@ -5,6 +5,7 @@
 #include <kernel/irq.h>
 #include <kernel/pci.h>
 #include <kernel/sync.h>
+#include <kernel/mm/heap.h>
 #include <kernel/mm/vm.h>
 #include <asm/idt.h>
 #include <asm/cpu.h>
@@ -62,41 +63,93 @@ int pci_msi_attach(uint8_t bus, uint8_t dev, uint8_t fn, irq_handler_t h, const 
 #define MSIX_ENTRY_WORDS  4
 #define MSIX_ENTRY_MASKED 1u
 
+/* A function whose messages are in use. ioremap cannot give a mapping back, so its
+ * table is mapped once and stays. One driver owns a function and takes and gives back
+ * its messages one after another; only the list is shared, and grows only. */
+struct msix_func {
+	struct msix_func  *next;
+	volatile uint32_t *table;
+	uint32_t           entries, used;   /* in the table; of those with a vector now */
+	uint8_t            bus, dev, fn;
+};
+static struct msix_func *msix_funcs;
+static spinlock_t msix_lock = SPINLOCK_INIT;
+
+static struct msix_func *msix_known(uint8_t bus, uint8_t dev, uint8_t fn)
+{
+	uint64_t f = spin_lock_irq(&msix_lock);
+	struct msix_func *m = msix_funcs;
+	while (m && (m->bus != bus || m->dev != dev || m->fn != fn)) m = m->next;
+	spin_unlock_irq(&msix_lock, f);
+	return m;
+}
+
+static struct msix_func *msix_map(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t cap)
+{
+	uint32_t where = pci_read32(bus, dev, fn, cap + MSIX_TABLE), off = where & ~MSIX_TABLE_BAR, flags;
+	uint32_t entries = (pci_read16(bus, dev, fn, cap + MSIX_CTRL) & MSIX_CTRL_LAST) + 1u;
+	uint32_t bytes = entries * MSIX_ENTRY_WORDS * (uint32_t)sizeof(uint32_t);
+	uint64_t bar, size;
+	if (pci_func_resource(pci_func_index(bus, dev, fn), (int)(where & MSIX_TABLE_BAR), &bar, &size, &flags)
+	    || !(flags & PCI_RES_MEM) || size < bytes || off > size - bytes) return NULL;
+	struct msix_func *m = kmalloc(sizeof(*m));
+	if (!m) return NULL;
+	*m = (struct msix_func){ .entries = entries, .bus = bus, .dev = dev, .fn = fn,
+		.table = ioremap(bar + off, bytes, VM_READ | VM_WRITE | VM_NOCACHE | VM_DEVICE) };
+	if (!m->table) { kfree(m); return NULL; }
+	uint64_t f = spin_lock_irq(&msix_lock);
+	m->next = msix_funcs;
+	msix_funcs = m;
+	spin_unlock_irq(&msix_lock, f);
+	return m;
+}
+
 int pci_msix_attach(uint8_t bus, uint8_t dev, uint8_t fn, uint32_t entry, irq_handler_t h, const char *name)
 {
 	uint8_t cap = pci_find_cap(bus, dev, fn, PCI_CAP_MSIX);
 	if (!cap) return -1;
-	uint16_t ctrl = pci_read16(bus, dev, fn, cap + MSIX_CTRL);
-	uint32_t where = pci_read32(bus, dev, fn, cap + MSIX_TABLE), last = ctrl & MSIX_CTRL_LAST;
-	uint32_t off = where & ~MSIX_TABLE_BAR, bytes = (last + 1) * MSIX_ENTRY_WORDS * (uint32_t)sizeof(uint32_t), flags;
-	uint64_t bar, size;
-	if (entry > last || pci_func_resource(pci_func_index(bus, dev, fn), (int)(where & MSIX_TABLE_BAR), &bar, &size, &flags)
-	    || !(flags & PCI_RES_MEM) || size < bytes || off > size - bytes) return -1;
-	volatile uint32_t *t = ioremap(bar + off, bytes, VM_READ | VM_WRITE | VM_NOCACHE | VM_DEVICE);
-	int vec = t ? msi_vector(h, name, "PCI-MSI-X") : -1;
+	struct msix_func *m = msix_known(bus, dev, fn);
+	if (!m) m = msix_map(bus, dev, fn, cap);
+	if (!m || entry >= m->entries) return -1;
+	volatile uint32_t *t = m->table + entry * MSIX_ENTRY_WORDS;
+	if (m->used && !(t[3] & MSIX_ENTRY_MASKED)) return -1;   /* taken */
+	int vec = msi_vector(h, name, "PCI-MSI-X");
 	if (vec < 0) return -1;
 
-	uint16_t cmd = pci_read16(bus, dev, fn, PCI_COMMAND);
-	pci_write16(bus, dev, fn, PCI_COMMAND, cmd | PCI_CMD_MEM | PCI_CMD_MASTER | PCI_CMD_INTX_OFF);
-	pci_write16(bus, dev, fn, cap + MSIX_CTRL, ctrl | MSIX_CTRL_EN | MSIX_CTRL_MASKALL);
-	if (!(ctrl & MSIX_CTRL_EN))   /* the first entry taken: the others stay quiet */
-		for (uint32_t i = 0; i <= last; i++) t[i * MSIX_ENTRY_WORDS + 3] = MSIX_ENTRY_MASKED;
-	t += entry * MSIX_ENTRY_WORDS;
+	uint16_t ctrl = pci_read16(bus, dev, fn, cap + MSIX_CTRL) | MSIX_CTRL_EN;
+	if (!m->used) {
+		uint16_t cmd = pci_read16(bus, dev, fn, PCI_COMMAND);
+		pci_write16(bus, dev, fn, PCI_COMMAND, cmd | PCI_CMD_MEM | PCI_CMD_MASTER | PCI_CMD_INTX_OFF);
+		pci_write16(bus, dev, fn, cap + MSIX_CTRL, ctrl | MSIX_CTRL_MASKALL);
+		/* all quiet, also what a kernel before this one left on (kexec) */
+		for (uint32_t i = 0; i < m->entries; i++) m->table[i * MSIX_ENTRY_WORDS + 3] = MSIX_ENTRY_MASKED;
+	}
 	t[0] = MSI_ADDR_BASE | (lapic_self_id() << 12);
 	t[1] = 0;
 	t[2] = (uint32_t)vec;
 	t[3] = 0;
-	pci_write16(bus, dev, fn, cap + MSIX_CTRL, (ctrl | MSIX_CTRL_EN) & ~MSIX_CTRL_MASKALL);
+	m->used++;
+	pci_write16(bus, dev, fn, cap + MSIX_CTRL, ctrl & ~MSIX_CTRL_MASKALL);
 	return vec;
 }
 
 void pci_msix_detach(uint8_t bus, uint8_t dev, uint8_t fn, int vec)
 {
-	uint8_t cap = pci_find_cap(bus, dev, fn, PCI_CAP_MSIX);
-	if (!cap || vec < 0) return;
-	pci_write16(bus, dev, fn, cap + MSIX_CTRL, pci_read16(bus, dev, fn, cap + MSIX_CTRL) & ~MSIX_CTRL_EN);
-	pci_write16(bus, dev, fn, PCI_COMMAND, pci_read16(bus, dev, fn, PCI_COMMAND) & ~PCI_CMD_INTX_OFF);
-	irq_register((uint32_t)vec, 0, NULL);
+	struct msix_func *m = msix_known(bus, dev, fn);
+	if (!m || vec < 0) return;
+	for (uint32_t i = 0; i < m->entries; i++) {
+		volatile uint32_t *t = m->table + i * MSIX_ENTRY_WORDS;
+		if ((t[3] & MSIX_ENTRY_MASKED) || t[2] != (uint32_t)vec) continue;
+		t[3] = MSIX_ENTRY_MASKED;
+		(void)t[3];   /* comes back when the write has arrived: the device sends no more of these */
+		if (--m->used == 0) {
+			uint8_t cap = pci_find_cap(bus, dev, fn, PCI_CAP_MSIX);
+			pci_write16(bus, dev, fn, cap + MSIX_CTRL, pci_read16(bus, dev, fn, cap + MSIX_CTRL) & ~MSIX_CTRL_EN);
+			pci_write16(bus, dev, fn, PCI_COMMAND, pci_read16(bus, dev, fn, PCI_COMMAND) & ~PCI_CMD_INTX_OFF);
+		}
+		irq_register((uint32_t)vec, 0, NULL);
+		return;
+	}
 }
 
 uint64_t irq_save(void)
