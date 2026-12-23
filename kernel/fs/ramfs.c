@@ -42,11 +42,8 @@
  * uncharging has nothing to give back. */
 uint64_t vm_wmark_high(void);   /* kernel/mm/reclaim.c */
 
-static int ramfs_charge(void *ctx, uint64_t n)
+static int ramfs_room(uint64_t n, uint64_t reserve)
 {
-	(void)ctx;
-	uint64_t reserve = buddy_total_pages() / 16, high = vm_wmark_high();
-	if (reserve < high) reserve = high;
 	uint64_t need = reserve + (n + PAGE_SIZE - 1) / PAGE_SIZE;
 	uint64_t free = buddy_free_pages();
 	if (free >= need) return 0;
@@ -54,6 +51,23 @@ static int ramfs_charge(void *ctx, uint64_t n)
 	 * fill this CPU's magazine, which buddy_free_pages does not count */
 	mm_reclaim_cache(need - free < 256 ? 256 : need - free);
 	return buddy_free_pages() < need ? -1 : 0;
+}
+
+static int ramfs_charge(void *ctx, uint64_t n)
+{
+	(void)ctx;
+	uint64_t reserve = buddy_total_pages() / 16, high = vm_wmark_high();
+	return ramfs_room(n, reserve < high ? high : reserve);
+}
+
+/* A file without a name (memfd, shared anonymous memory, SysV shm) is program
+ * memory, not part of the live root: it may use what a program's own pages may,
+ * down to the high watermark. Past that a write is told ENOSPC, where Linux,
+ * whose internal shmem mount has no size, would let the OOM killer end it. */
+static int ramfs_anon_charge(void *ctx, uint64_t n)
+{
+	(void)ctx;
+	return ramfs_room(n, vm_wmark_high());
 }
 
 static void ramfs_uncharge(void *ctx, uint64_t n) { (void)ctx; (void)n; }
@@ -65,6 +79,7 @@ static void ramfs_uncharge(void *ctx, uint64_t n) { (void)ctx; (void)n; }
  * busy a program got SIGBUS with 92 of 1477 MB free: Wine, at the first drawing
  * into the segment it shares with the X server. */
 static const pagefile_limit_t ramfs_limit = { ramfs_charge, ramfs_uncharge, .reserve = 1 };
+static const pagefile_limit_t ramfs_anon_limit = { ramfs_anon_charge, ramfs_uncharge, .reserve = 1 };
 
 typedef struct ramfs_entry {
 	namedir_node_t      node;    /* first: a node is its entry */
@@ -593,7 +608,7 @@ vfs_inode_t *ramfs_create_anon(void)
 {
 	vfs_inode_t *in = ramfs_inode_alloc(NULL, S_IFREG | 0600);
 	if (!in) return NULL;
-	pagefile_t *pf = pagefile_new(&ramfs_limit, NULL);
+	pagefile_t *pf = pagefile_new(&ramfs_anon_limit, NULL);
 	if (!pf) { ramfs_inode_drop(in); return NULL; }
 	pagefile_set_shmem(pf);   /* memfd, shared anonymous memory, SysV shm: Linux's shmem */
 	in->priv = pf;
