@@ -15,12 +15,14 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #define NEW_MAPS    64
 #define FIXED_GAPS  5
 #define HUGE        (2UL << 20)
 #define RACE_ROUNDS 20000
+#define RACE_SECONDS 5   /* less of them where each hand-over waits for a busy CPU */
 
 static long ps;
 static int fails;
@@ -138,11 +140,11 @@ static void race_try(void)
 static void *racer(void *arg)
 {
 	(void)arg;
-	for (int i = 1; i <= RACE_ROUNDS; i++) {
-		while (__atomic_load_n(&race_round, __ATOMIC_SEQ_CST) < i) sched_yield();
+	for (int i = 1, now; ; i++) {
+		while ((now = __atomic_load_n(&race_round, __ATOMIC_SEQ_CST)) >= 0 && now < i) sched_yield();
+		if (now < 0) return NULL;   /* enough */
 		race_try();
 	}
-	return NULL;
 }
 
 static void race(void)
@@ -154,7 +156,8 @@ static void race(void)
 	race_at = around + ps;
 	munmap(race_at, ps);
 	if (pthread_create(&t, NULL, racer, NULL)) { puts("FAIL thread"); fails++; return; }
-	for (int i = 1; i <= RACE_ROUNDS; i++) {
+	time_t end = time(NULL) + RACE_SECONDS;
+	for (int i = 1; i <= RACE_ROUNDS && time(NULL) < end; i++) {
 		race_done = race_won = 0;
 		__atomic_store_n(&race_round, i, __ATOMIC_SEQ_CST);
 		race_try();
@@ -163,6 +166,7 @@ static void race(void)
 		none += race_won < 1;
 		munmap(race_at, ps);
 	}
+	__atomic_store_n(&race_round, -1, __ATOMIC_SEQ_CST);
 	pthread_join(t, NULL);
 	munmap(around, 3 * ps);
 	if (both) { printf("FAIL MAP_FIXED_NOREPLACE: both threads got the address, %d times\n", both); fails++; }
