@@ -275,9 +275,21 @@ typedef struct bc_ent {
 	uint64_t        sum;
 	struct bc_ent  *snext;
 	void           *cg;       /* the cgroup its page is charged to (held), NULL: none */
+	struct bc_cglru *cglru;   /* cg's own list, which this one is on through cprev, cnext */
+	struct bc_ent  *cprev, *cnext;
 	uint32_t        csum_of, csum_inos;   /* for the checksum it is due, see CSUM_* */
 	uint8_t         csum_due;
 } bc_ent_t;
+
+/* The blocks charged to one cgroup, in the order of the filesystem's whole list.
+ * A cgroup at its limit looks for blocks here: on the whole list it met other
+ * cgroups' first, any number of them, and gave up. There while it has blocks. */
+#define BC_CGLRU_SIZE 64
+typedef struct bc_cglru {
+	void            *cg;
+	bc_ent_t        *head, *tail;
+	struct bc_cglru *next;
+} bc_cglru_t;
 
 /* metadata_csum: the checksum a changed metadata block is due before it goes to
  * the disk (csum_due), and what csum_of holds for it. Each change used to compute
@@ -407,6 +419,7 @@ typedef struct ext2_fs {
 	bc_ent_t      **hash;
 	uint32_t        hash_bits;
 	bc_ent_t       *lru_head, *lru_tail;
+	bc_cglru_t     *cglru[BC_CGLRU_SIZE];   /* by cgroup, cache_lock */
 	bc_ent_t       *dirty_head;  /* metadata */
 	bc_list_t       data;        /* contents of whichever file: what a scan of every mapping found */
 	ext2_inode_priv_t *dfiles;   /* the files with contents that wait for the disk */
@@ -567,6 +580,11 @@ static void lru_unlink(ext2_fs_t *fs, bc_ent_t *e)
 	if (e->lprev) e->lprev->lnext = e->lnext; else fs->lru_head = e->lnext;
 	if (e->lnext) e->lnext->lprev = e->lprev; else fs->lru_tail = e->lprev;
 	e->lprev = e->lnext = NULL;
+	bc_cglru_t *c = e->cglru;
+	if (!c) return;
+	if (e->cprev) e->cprev->cnext = e->cnext; else c->head = e->cnext;
+	if (e->cnext) e->cnext->cprev = e->cprev; else c->tail = e->cprev;
+	e->cprev = e->cnext = NULL;
 }
 
 static void lru_front(ext2_fs_t *fs, bc_ent_t *e)
@@ -574,6 +592,38 @@ static void lru_front(ext2_fs_t *fs, bc_ent_t *e)
 	e->lnext = fs->lru_head;
 	if (fs->lru_head) fs->lru_head->lprev = e; else fs->lru_tail = e;
 	fs->lru_head = e;
+	bc_cglru_t *c = e->cglru;
+	if (!c) return;
+	e->cnext = c->head;
+	if (c->head) c->head->cprev = e; else c->tail = e;
+	c->head = e;
+}
+
+static bc_cglru_t **cglru_slot(ext2_fs_t *fs, const void *cg)
+{
+	uint64_t h = (uint64_t)cg;
+	return &fs->cglru[(h >> 6 ^ h >> 12) % BC_CGLRU_SIZE];
+}
+
+static bc_cglru_t *cglru_find(ext2_fs_t *fs, const void *cg)
+{
+	bc_cglru_t *c = *cglru_slot(fs, cg);
+	while (c && c->cg != cg) c = c->next;
+	return c;
+}
+
+/* e leaves the lists for good, and with the last of its cgroup's blocks the
+ * cgroup's list goes. cache_lock held, or the filesystem out of use. */
+static void lru_drop(ext2_fs_t *fs, bc_ent_t *e)
+{
+	bc_cglru_t *c = e->cglru;
+	lru_unlink(fs, e);
+	e->cglru = NULL;
+	if (!c || c->head) return;
+	bc_cglru_t **pp = cglru_slot(fs, c->cg);
+	while (*pp != c) pp = &(*pp)->next;
+	*pp = c->next;
+	kfree(c);
 }
 
 /* cache_lock and the block's lock held */
@@ -582,7 +632,7 @@ static void bc_unhash(ext2_fs_t *fs, bc_ent_t *e)
 	bc_ent_t **pp = &fs->hash[bc_slot(fs, e->blkno)];
 	while (*pp != e) pp = &(*pp)->hnext;
 	*pp = e->hnext;
-	lru_unlink(fs, e);
+	lru_drop(fs, e);
 	fs->bc_pages--;
 }
 
@@ -612,13 +662,36 @@ static void bc_release(bc_ent_t *e)
 	kfree(e);
 }
 
+/* From tail towards the front of the whole list, or of its cgroup's with own:
+ * takes up to want blocks nobody uses, looking at limit at most. cache_lock held. */
+static uint64_t bc_walk(ext2_fs_t *fs, bc_ent_t *tail, int own, uint64_t want, uint64_t limit, int spare, bc_ent_t **gone)
+{
+	uint64_t scan = 0, got = 0;
+	for (bc_ent_t *e = tail, *prev; e && got < want && scan < limit; e = prev) {
+		prev = own ? e->cprev : e->lprev;
+		scan++;
+		if (e->pins > 1 || !e->valid) continue;
+		if ((spare && e->used) || bc_page_mapped(e)) {
+			e->used = 0;
+			lru_unlink(fs, e);
+			lru_front(fs, e);
+			continue;
+		}
+		if (!bc_take(fs, e)) continue;
+		e->hnext = *gone;
+		*gone = e;
+		got++;
+	}
+	return got;
+}
+
 /* try: only if cache_lock is free (direct reclaim, whose caller may hold it).
  * cg: only blocks charged to that cgroup or below it (its memory.high or
  * memory.max); NULL: any. */
 static uint64_t bc_evict_how(ext2_fs_t *fs, uint64_t want, int try, void *cg)
 {
 	bc_ent_t *gone = NULL;
-	uint64_t scan = 0, got = 0;
+	uint64_t got = 0;
 	uint64_t f;
 	if (try) { if (!spin_trylock_irq(&fs->cache_lock, &f)) return 0; }
 	else f = spin_lock_irq(&fs->cache_lock);
@@ -630,23 +703,12 @@ static uint64_t bc_evict_how(ext2_fs_t *fs, uint64_t want, int try, void *cg)
 	uint64_t limit = want > (uint64_t)-1 / 64 ? (uint64_t)-1 : want * 64;
 	if (limit > fs->bc_pages + 1) limit = fs->bc_pages + 1;
 	for (int spare = want < fs->bc_pages; spare >= 0 && !got; spare--) {
-		scan = 0;
-		for (bc_ent_t *e = fs->lru_tail, *prev; e && got < want && scan < limit; e = prev) {
-			prev = e->lprev;
-			scan++;
-			if (e->pins > 1 || !e->valid) continue;
-			if (cg && (!e->cg || !cgroup_is_in_subtree(e->cg, cg))) continue;
-			if ((spare && e->used) || bc_page_mapped(e)) {
-				e->used = 0;
-				lru_unlink(fs, e);
-				lru_front(fs, e);
-				continue;
+		if (!cg) { got = bc_walk(fs, fs->lru_tail, 0, want, limit, spare, &gone); continue; }
+		for (int i = 0; i < BC_CGLRU_SIZE && got < want; i++)
+			for (bc_cglru_t *c = fs->cglru[i], *next; c && got < want; c = next) {
+				next = c->next;   /* c goes with its last block */
+				if (cgroup_is_in_subtree(c->cg, cg)) got += bc_walk(fs, c->tail, 1, want - got, limit, spare, &gone);
 			}
-			if (!bc_take(fs, e)) continue;
-			e->hnext = gone;
-			gone = e;
-			got++;
-		}
 	}
 	spin_unlock_irq(&fs->cache_lock, f);
 	while (gone) {
@@ -681,13 +743,28 @@ static bc_ent_t *bc_lookup(ext2_fs_t *fs, uint64_t blkno, int *fresh, uint64_t k
 	n->pins  = 2;   /* the cache's and the caller's */
 	n->cg    = cgroup_cache_charge(PAGE_SIZE);   /* whoever brings a block in pays for it */
 
+	bc_cglru_t *list = NULL;
 	uint64_t f = spin_lock_irq(&fs->cache_lock);
+	if (n->cg && !cglru_find(fs, n->cg)) {   /* the first block of its cgroup */
+		spin_unlock_irq(&fs->cache_lock, f);
+		list = kmalloc(sizeof(*list));
+		if (!list) { bc_release(n); return NULL; }
+		memset(list, 0, sizeof(*list));
+		list->cg = n->cg;
+		f = spin_lock_irq(&fs->cache_lock);
+	}
 	spinlock_t *l = bc_lock(fs, blkno);
 	uint64_t lf = spin_lock_irq(l);
 	int over = 0;
 	e = bc_find(fs, blkno);
 	if (e) bc_hold(e);
 	else {
+		if (n->cg && !(n->cglru = cglru_find(fs, n->cg))) {
+			bc_cglru_t **c = cglru_slot(fs, n->cg);
+			list->next = *c;
+			n->cglru = *c = list;
+			list = NULL;
+		}
 		bc_ent_t **slot = &fs->hash[bc_slot(fs, blkno)];
 		n->hnext = *slot;
 		*slot = n;
@@ -696,6 +773,7 @@ static bc_ent_t *bc_lookup(ext2_fs_t *fs, uint64_t blkno, int *fresh, uint64_t k
 	}
 	spin_unlock_irq(l, lf);
 	spin_unlock_irq(&fs->cache_lock, f);
+	if (list) kfree(list);
 	if (e) { bc_release(n); return e; }   /* another CPU was faster */
 	if (over) bc_evict(fs, 64);
 	/* past its cgroup's memory.max, or well past memory.high: the cgroup's
@@ -6550,6 +6628,7 @@ uint64_t ext2_try_shrink(uint64_t want)
 uint64_t ext2_shrink_cg(void *cg, uint64_t want, int try)
 {
 	uint64_t got = 0, f;
+	if (want < 32) want = 32;   /* as Linux reclaims for a charge (SWAP_CLUSTER_MAX): not a walk for each page */
 	if (try) { if (!spin_trylock_irq(&ext2_all_spin, &f)) return 0; }
 	else f = spin_lock_irq(&ext2_all_spin);
 	for (ext2_fs_t *fs = ext2_all; fs && got < want; fs = fs->next)
@@ -6624,7 +6703,7 @@ static void ext2_free(ext2_fs_t *fs)
 	spin_unlock_irq(&fs->vn_lock, f);
 	while (fs->lru_head) {
 		bc_ent_t *e = fs->lru_head;
-		lru_unlink(fs, e);
+		lru_drop(fs, e);
 		bc_release(e);
 	}
 	for (int i = 0; i < EXT2_IHASH_SIZE; i++)
