@@ -1718,10 +1718,10 @@ static int fat_statfs(vfs_inode_t *vi, vfs_statfs_t *out)
 	return 0;
 }
 
-static int fat_fsync(vfs_inode_t *in)
+static int fat_fsync(vfs_inode_t *in, int how)
 {
 	fat_priv_t *n = in->priv;
-	return n ? block_flush(n->fs->bdev) : 0;
+	return n && how < VFS_SYNC_OUT ? block_flush(n->fs->bdev) : 0;
 }
 
 static vfs_iops_t fat_iops = {

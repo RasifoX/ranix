@@ -33,7 +33,7 @@ int  host_model_save(const char *name, const void *data, size_t size);
 int  host_noext(void);
 int  host_crash_after(void);
 int  ext2_sync_all(void);
-int  ext2_sync_inode_fs(vfs_inode_t *in);
+int  ext2_sync_inode(vfs_inode_t *in, int how);
 extern volatile uint64_t kernel_ticks;
 
 #define MAXM 8
@@ -349,7 +349,7 @@ static void p_write(vfs_inode_t *vi, uint64_t off, uint32_t len, uint32_t kind, 
 	CHECK(vi->fops->write(&f, wbuf, len) == (ssize_t)len, "write", kind);
 	vi->fops->close(&f);
 	if (!kind) return;
-	CHECK(ext2_sync_inode_fs(vi) == 0 && block_flush_all() == 0, "fsync", kind);
+	CHECK(ext2_sync_inode(vi, VFS_SYNC_ALL) == 0 && block_flush_all() == 0, "fsync", kind);
 	host_mark(kind, promise);
 }
 

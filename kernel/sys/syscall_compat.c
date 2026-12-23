@@ -121,7 +121,8 @@ static long sys_pwritev2(int fd, const iovec_t *iov, int cnt, off_t pos, int fla
 	long ask = rwf_check(f, iov, cnt, pos, flags);
 	if (ask <= 0) return ask;
 	long r = iov_file(f, iov, cnt, pos, 1);
-	return r > 0 && (flags & (RWF_DSYNC | RWF_SYNC)) ? vfs_write_synced(f, r, 1) : r;
+	if (r <= 0 || !(flags & (RWF_DSYNC | RWF_SYNC))) return r;
+	return vfs_write_synced(f, r, flags & RWF_SYNC ? VFS_SYNC_ALL : VFS_SYNC_DATA);
 }
 
 static long utimes_common(int dirfd, const char *path, const ktv_t *utv)

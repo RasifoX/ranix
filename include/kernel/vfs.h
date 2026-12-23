@@ -253,7 +253,7 @@ typedef struct {
     int               (*create_open)(struct vfs_inode *dir, const char *name, mode_t mode, struct vfs_inode **out);
     void              (*create_release)(struct vfs_inode *inode);
     int               (*statfs)(struct vfs_inode *inode, vfs_statfs_t *out);
-    int               (*fsync)(struct vfs_inode *in);   /* what was written to in, a file or directory, on stable storage */
+    int               (*fsync)(struct vfs_inode *in, int how);   /* what was written to in, a file or directory, on stable storage: VFS_SYNC_* */
     void              (*evict)(struct vfs_inode *inode); /* free a deferred-unlink inode at last close */
     int               (*setattr)(struct vfs_inode *in, const struct vfs_iattr *a);  /* NULL: in-core edit only */
     /* Extended attributes a filesystem keeps itself: one's value, all names (each with
@@ -900,8 +900,14 @@ int        vfs_symlink(const char *target, const char *linkpath);
 int        vfs_stat(const char *path, vfs_stat_t *out);
 int        vfs_link_file(vfs_file_t *f, const char *newpath);   /* AT_EMPTY_PATH of an O_TMPFILE file */
 void       vfs_inode_unorphan(vfs_inode_t *in);                  /* an O_TMPFILE file named */
-int        vfs_fsync_inode(vfs_inode_t *in);                       /* fsync(2)'s write-back of one file */
-ssize_t    vfs_write_synced(vfs_file_t *f, ssize_t r, int sync);   /* after a write that gave r: the O_DSYNC (or sync) part */
+/* How much of a file goes to the disk */
+#define VFS_SYNC_ALL   1   /* all of it, on stable storage: fsync(2), O_SYNC */
+#define VFS_SYNC_DATA  2   /* what reading it back needs, so not its times: fdatasync(2), O_DSYNC */
+#define VFS_SYNC_OUT   3   /* its contents, the disk may still have them in its cache: sync_file_range(2) */
+#define VFS_SYNC_START 4   /* the same, and nobody waits for it */
+int        vfs_sync_inode(vfs_inode_t *in, int how);
+static inline int vfs_fsync_inode(vfs_inode_t *in) { return vfs_sync_inode(in, VFS_SYNC_ALL); }
+ssize_t    vfs_write_synced(vfs_file_t *f, ssize_t r, int how);    /* after a write that gave r: O_DSYNC's and O_SYNC's part, and how (or 0) */
 int        vfs_inode_getattr(vfs_inode_t *in, vfs_stat_t *out);   /* zeroed, then the filesystem's stat (or the inode's fields) */
 uint64_t   vfs_stat_blocks(const vfs_stat_t *vs);                 /* st_blocks */
 static inline uint32_t vfs_stat_blksize(const vfs_stat_t *vs) { return vs->blksize ? vs->blksize : 4096; }
@@ -928,7 +934,7 @@ int        vfs_utimes_inode(vfs_inode_t *in, vfs_iattr_t *a, int explicit_times)
 int        vfs_inode_setattr(vfs_inode_t *in, const vfs_iattr_t *a);
 int        vfs_iattr_apply(vfs_inode_t *in, const vfs_iattr_t *a);  /* the in-core edit */
 int        ext2_sync_all(void);                 /* the write-back cache reaches the disk */
-int        ext2_sync_inode_fs(vfs_inode_t *in); /* fsync: in's filesystem only; 1 when in is not ext2's */
+int        ext2_sync_inode(vfs_inode_t *in, int how);   /* VFS_SYNC_*; 1 when in is not ext2's */
 void       ext2_shutdown_all(void);             /* last flush; the disks read as unmounted */
 uint64_t   ext2_shrink(uint64_t want);          /* drop clean blocks; never sleeps */
 int        vfs_dcache_shrink(int want);         /* drop up to want unheld dentries; how many went */

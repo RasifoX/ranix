@@ -5200,33 +5200,33 @@ vfs_file_t *fget_raw(fd_table_t *t, int fd)
 	return f;
 }
 
-/* fsync's work for one file: its filesystem written back, then the disks'
- * caches flushed. fsync(2) and io_uring's FSYNC both come here (io_uring's
- * wrote nothing back and said 0). */
-int vfs_fsync_inode(vfs_inode_t *in)
+/* fsync's work for one file, and that of its relatives (VFS_SYNC_*): what the
+ * filesystem still has of it is written, then its disk's cache flushed. */
+int vfs_sync_inode(vfs_inode_t *in, int how)
 {
 	/* only what has storage behind it: a pipe, socket or character device is
 	 * EINVAL, as Linux says for a file with no fsync (LTP fsync03) */
 	if (!S_ISREG(in->mode) && !S_ISDIR(in->mode) && !S_ISBLK(in->mode)) return -EINVAL;
-	if (in->iops && in->iops->fsync) return in->iops->fsync(in);
-	if (S_ISBLK(in->mode) && block_is_device(in->priv)) return block_flush(in->priv);
+	if (in->iops && in->iops->fsync) return in->iops->fsync(in, how);
+	if (S_ISBLK(in->mode) && block_is_device(in->priv))   /* a write to it has gone to the disk already */
+		return how >= VFS_SYNC_OUT ? 0 : block_flush(in->priv);
 #if IS_ENABLED(CONFIG_FS_EXT2)
-	/* the filesystem the file is on, not every mount: one small file's fsync
-	 * wrote back both partitions of a slow USB stick (Nitro 29a froze) */
-	int r = ext2_sync_inode_fs(in);       /* its disk's cache too, and no other disk's */
+	int r = ext2_sync_inode(in, how);     /* its disk's cache too, and no other disk's */
 	if (r <= 0) return r;
 #endif
 	return 0;                             /* in memory (tmpfs) or read-only: no disk to wait for */
 }
 
-/* O_DSYNC and O_SYNC, or sync (pwritev2's RWF_DSYNC, RWF_SYNC): what was just
- * written is on stable storage before the caller hears of it, as Linux's
- * generic_write_sync. r is the write's result, an fsync error replaces it. */
-ssize_t vfs_write_synced(vfs_file_t *f, ssize_t r, int sync)
+/* O_DSYNC and O_SYNC, or how (pwritev2's RWF_DSYNC, RWF_SYNC; 0: only the file's
+ * flags): what was just written is on stable storage before the caller hears of it,
+ * as Linux's generic_write_sync. r is the write's result, an fsync error replaces it. */
+ssize_t vfs_write_synced(vfs_file_t *f, ssize_t r, int how)
 {
-	if (r <= 0 || !(sync || (f->flags & O_DSYNC))) return r;
+	if ((f->flags & O_SYNC) == O_SYNC) how = VFS_SYNC_ALL;
+	else if (!how && (f->flags & O_DSYNC)) how = VFS_SYNC_DATA;
+	if (r <= 0 || !how) return r;
 	if (!S_ISREG(f->inode->mode) && !S_ISBLK(f->inode->mode)) return r;
-	int e = vfs_fsync_inode(f->inode);
+	int e = vfs_sync_inode(f->inode, how);
 	return e ? e : r;
 }
 

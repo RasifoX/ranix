@@ -16,7 +16,7 @@
 
 void host_say(const char *msg);
 int  ext2_sync_all(void);
-int  ext2_sync_inode_fs(vfs_inode_t *in);
+int  ext2_sync_inode(vfs_inode_t *in, int how);
 extern uint64_t host_writes;
 extern volatile uint64_t kernel_ticks;
 int  host_crash_after(void);
@@ -182,7 +182,7 @@ int ext4rw_scenario(uint64_t sectors, int mode)
 		names++;
 		if (size_of(i)) EXPECT(write_file(T, nm("f", i), i, size_of(i), 0) == 0, "write", i);
 		if (i < 200) EXPECT(R->iops->create(R, nm("root-entry-with-a-long-name-", i), 0600) == 0, "root create", i);
-		if (i % 50 == 49) EXPECT(ext2_sync_inode_fs(T) == 0, "fsync", i);
+		if (i % 50 == 49) EXPECT(ext2_sync_inode(T, VFS_SYNC_ALL) == 0, "fsync", i);
 	}
 	for (int i = 0; i < 300; i += 3) EXPECT(T->iops->rename(T, nm("f", i), T, nm("r", i)) == 0, "rename", i);
 	EXPECT(T->iops->rename2(T, "f001", T, "f002", VFS_RENAME_EXCHANGE) == 0, "exchange", 0);

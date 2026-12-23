@@ -53,6 +53,9 @@ struct io_uring_cqe {
 #define IORING_OP_SEND       26
 #define IORING_OP_RECV       27
 
+/* sqe->fsync_flags */
+#define IORING_FSYNC_DATASYNC (1U << 0)
+
 /* sqe->flags */
 #define IOSQE_FIXED_FILE       (1U << 0)   /* fd indexes the registered files */
 #define IOSQE_IO_DRAIN         (1U << 1)

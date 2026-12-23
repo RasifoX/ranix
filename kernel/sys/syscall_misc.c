@@ -773,29 +773,32 @@ static long sys_flock(int fd, int operation)
 	}
 }
 
-static long sys_fsync(int fd)
+static long do_fsync(int fd, int how)
 {
 	FDGET(f, fd);
-	return f.file ? vfs_fsync_inode(f.file->inode) : -EBADF;
+	return f.file ? vfs_sync_inode(f.file->inode, how) : -EBADF;
 }
-static long sys_fdatasync(int fd) { return sys_fsync(fd); }
+static long sys_fsync(int fd) { return do_fsync(fd, VFS_SYNC_ALL); }
+static long sys_fdatasync(int fd) { return do_fsync(fd, VFS_SYNC_DATA); }
 
-/* sync_file_range(fd, offset, nbytes, flags): write back a byte range. Ranix
- * writes back the whole file, as fsync does. Its checks are Linux's: flags
- * beyond WAIT_BEFORE|WRITE|WAIT_AFTER (7), a negative offset or length, or an
- * end that wraps are EINVAL; a file that is not regular, a directory, a block
- * device or a symlink is ESPIPE (a pipe, a socket); a bad fd EBADF. It took
- * anything an fd went with (LTP sync_file_range01). */
+/* sync_file_range(fd, offset, nbytes, flags): a byte range's contents go to the disk,
+ * which may keep them in its cache. Ranix writes the whole file's; with WRITE alone it
+ * only starts to. Its checks are Linux's: flags beyond the three, a negative offset or
+ * length, or an end that wraps are EINVAL; a file that is not regular, a directory, a
+ * block device or a symlink is ESPIPE (a pipe, a socket); a bad fd EBADF. */
+#define SYNC_FILE_RANGE_WAIT_BEFORE 1u
+#define SYNC_FILE_RANGE_WRITE       2u
+#define SYNC_FILE_RANGE_WAIT_AFTER  4u
 static long sys_sync_file_range(int fd, off_t offset, off_t nbytes, unsigned int flags)
 {
-	if (flags & ~7u) return -EINVAL;
+	if (flags & ~(SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER)) return -EINVAL;
 	if (offset < 0 || nbytes < 0 || (uint64_t)offset + (uint64_t)nbytes > 0x7fffffffffffffffULL) return -EINVAL;
 	FDGET(f, fd);
 	if (!f.file) return -EBADF;
 	mode_t m = f.file->inode->mode;
 	if (!S_ISREG(m) && !S_ISDIR(m) && !S_ISBLK(m) && !S_ISLNK(m)) return -ESPIPE;
-	if (!flags) return 0;   /* nothing asked for */
-	return S_ISLNK(m) ? 0 : vfs_fsync_inode(f.file->inode);
+	if (!flags || S_ISLNK(m)) return 0;   /* nothing asked for, or nothing to write */
+	return vfs_sync_inode(f.file->inode, flags == SYNC_FILE_RANGE_WRITE ? VFS_SYNC_START : VFS_SYNC_OUT);
 }
 
 static long sys_fchdir(int fd)

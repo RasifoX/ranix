@@ -6209,8 +6209,9 @@ int ext2_sync_all(void)
 /* fsync: the filesystem the file is on, written back as ext2_sync_all does for
  * each. 1 for an inode that is not an ext2 file or directory (a FIFO or device
  * node on ext2 has nothing here to write). An open file keeps its mount. */
-int ext2_sync_inode_fs(vfs_inode_t *in)
+int ext2_sync_inode(vfs_inode_t *in, int how)
 {
+	(void)how;   /* the whole filesystem goes, whichever was asked for */
 	if (!in || in->iops != &ext2_iops || !in->priv) return 1;
 	ext2_fs_t *fs = ((ext2_inode_priv_t *)in->priv)->fs;
 	if (!fs) return 1;

@@ -463,10 +463,11 @@ static int32_t sqe_execute(io_ring_t *r, const struct io_uring_sqe *s)
 		return res;
 	}
 
-	case IORING_OP_FSYNC: {   /* as fsync(2): it said 0 and wrote nothing back */
+	case IORING_OP_FSYNC: {   /* as fsync(2), or fdatasync(2) */
+		if (s->fsync_flags & ~IORING_FSYNC_DATASYNC) return -EINVAL;
 		vfs_file_t *f = sqe_file(r, s);
 		if (!f) return -EBADF;
-		int32_t res = vfs_fsync_inode(f->inode);
+		int32_t res = vfs_sync_inode(f->inode, s->fsync_flags ? VFS_SYNC_DATA : VFS_SYNC_ALL);
 		fput(f);
 		return res;
 	}
