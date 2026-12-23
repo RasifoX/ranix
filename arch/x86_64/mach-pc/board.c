@@ -25,6 +25,8 @@
 #include <asm/kvm.h>
 #include <kernel/sound.h>
 
+uint64_t _dtb_ptr;                  /* no device tree on a PC */
+
 static board_config_t config = {
 	.name     = "x86 PC",
 	.uart_base = 0x3F8,
@@ -38,7 +40,7 @@ void board_early_init(void)
 {
 	uart16550_init();
 	if (_pvh_info) pvh_parse(_pvh_info, &config.mem_size);
-	else multiboot2_parse(_dtb_ptr, &config.mem_size);
+	else multiboot2_parse(_mb2_info, &config.mem_size);
 }
 
 

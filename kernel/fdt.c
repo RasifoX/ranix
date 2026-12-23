@@ -319,9 +319,7 @@ int fdt_init(void *dtb_addr)
         return -1;
 
     if (fdt_open(dtb_addr) != 0) {
-    #ifndef __x86_64__
     	kprintf(KERN_ERR "fdt: bad magic: 0x%x\n", be32(dtb_addr));
-    #endif
     	return -1;
     }
 

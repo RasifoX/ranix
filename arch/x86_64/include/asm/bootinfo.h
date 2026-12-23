@@ -13,7 +13,10 @@
  * Both fill the same few facts; the rest of the kernel asks here and does not
  * know which it was. */
 
-extern uint64_t _pvh_info;      /* boot.S: physical address of the PVH start info, 0: multiboot2 */
+/* boot.S: the physical address of what came, 0 for the other one. Not to be read
+ * there: the identity map of the start ends at 1 GB, and a loader puts it higher. */
+extern uint64_t _mb2_info;
+extern uint64_t _pvh_info;
 
 void multiboot2_parse(uint64_t ptr, uint64_t *mem_size);
 void pvh_parse(uint64_t info, uint64_t *mem_size);

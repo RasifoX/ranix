@@ -39,7 +39,7 @@ _start:
 	mov  $boot_stack32_top, %esp
 
 	/* Save Multiboot2 info pointer */
-	mov  %ebx, _dtb_ptr
+	mov  %ebx, _mb2_info
 
 	/* zero .bss.boot (page tables, boot stack) */
 	mov  $__bss_boot_start, %edi
@@ -87,7 +87,7 @@ _start:
 
 	/* EFER: LME (long mode) + NXE (no-execute) when CPUID advertises NX. NXE
 	 * must be on before any NX-tagged PTE is walked, else bit 63 faults as
-	 * reserved. ebx (multiboot ptr) was already saved to _dtb_ptr above. */
+	 * reserved. ebx (multiboot ptr) was already saved to _mb2_info above. */
 	mov  $0x80000001, %eax
 	cpuid
 	and  $(1 << 20), %edx     /* EDX.NX */
@@ -271,8 +271,8 @@ la57_enabled: .skip 8
 
 .section ".data.boot", "aw"
 .balign 8
-.global _dtb_ptr
-_dtb_ptr: .quad 0
+.global _mb2_info
+_mb2_info: .quad 0
 .global _pvh_info
 _pvh_info: .quad 0
 

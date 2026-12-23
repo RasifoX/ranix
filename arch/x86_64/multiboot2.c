@@ -159,7 +159,9 @@ void multiboot2_parse(uint64_t ptr, uint64_t *mem_size_out)
 {
     if (ptr == 0) return;
 
-    const uint8_t *info = (const uint8_t *)ptr;
+    /* anywhere below 4 GB, which the direct map has from the start; GRUB puts it
+     * behind a large initramfs */
+    const uint8_t *info = (const uint8_t *)PHYS_TO_VIRT(ptr);
     uint32_t total_size = ((const mb2_info_t *)info)->total_size;
     if (total_size > FW_MB2_INFO_MAX) total_size = FW_MB2_INFO_MAX;
     boot_reserved_set(ptr, total_size);
@@ -188,13 +190,12 @@ void multiboot2_parse(uint64_t ptr, uint64_t *mem_size_out)
             boot_initrd_size  = (uint64_t)(mod->mod_end - mod->mod_start);
             kprintf(KERN_DEBUG "boot: module start=0x%x end=0x%x\n", mod->mod_start, mod->mod_end);
         } else if (t.type == MB2_TAG_TYPE_ACPI_OLD || t.type == MB2_TAG_TYPE_ACPI_NEW) {
-            /* The tag carries a copy of the RSDP; the boot identity map makes
-             * its VA equal its PA, so this is the physical address acpi.c
-             * re-reads through the direct map. New (v2) wins if both present;
+            /* The tag carries a copy of the RSDP, which acpi.c reads again
+             * later, by its physical address. New (v2) wins if both present;
              * one that does not check out is not taken. */
             if (!fw_acpi_rsdp_ok(t.body, t.len)) continue;
             if (_rsdp_phys == 0 || t.type == MB2_TAG_TYPE_ACPI_NEW)
-                boot_rsdp_set((uint64_t)t.body, t.len);
+                boot_rsdp_set(VIRT_TO_PHYS(t.body), t.len);
         } else if (t.type == MB2_TAG_TYPE_FRAMEBUFFER) {
             mb2_framebuffer(&t);
         }
