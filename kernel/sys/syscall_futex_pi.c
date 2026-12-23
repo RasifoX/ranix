@@ -16,15 +16,33 @@
  *    served among equals: the word already names it when it wakes;
  *  - an owner that exits leaves its waiters with owner NULL, and the first of
  *    them takes the lock with FUTEX_OWNER_DIED set.
- * All of it is under futex_lock (before sched_lock), held with page faults off
- * (futex_lock_take). The word is changed only by user_cas32; a word not in
- * fails under the lock, is faulted in outside it (pi_touch) and tried again. */
+ * All of it is under futex_pi_lock, held with page faults off (pi_lock_take):
+ * the chains run from lock to lock and task to task, and only contended PI locks
+ * come here. The waiters hang in the same buckets as plain ones (syscall_proc.c),
+ * whose lists need the bucket's lock as well, inside futex_pi_lock; a PI waiter
+ * leaves its bucket only under futex_pi_lock. The word is changed only by
+ * user_cas32; a word not in fails under the lock, is faulted in outside it
+ * (pi_touch) and tried again. */
 
 enum { PI_NONE = 0, PI_LOCK, PI_REQUEUE };   /* futex_q.pi; PI_REQUEUE: WAIT_REQUEUE_PI, not moved yet */
 
 #define PI_CHAIN_MAX 1024   /* Linux max_lock_depth */
 
-static uint64_t pi_seq;     /* arrival order */
+static spinlock_t futex_pi_lock = SPINLOCK_INIT;
+static uint64_t   pi_seq;     /* arrival order */
+
+static uint64_t pi_lock_take(void)
+{
+	uint64_t f = spin_lock_irq(&futex_pi_lock);
+	pagefault_disable();
+	return f;
+}
+
+static void pi_lock_drop(uint64_t f)
+{
+	pagefault_enable();
+	spin_unlock_irq(&futex_pi_lock, f);
+}
 
 static int pi_before(const futex_q_t *a, const futex_q_t *b)
 {
@@ -37,11 +55,14 @@ static futex_q_t *pi_top(void *mm, uint32_t *key, int kind, int *n)
 {
 	futex_q_t *top = NULL;
 	int c = 0;
-	for (futex_q_t *q = futex_bucket[futex_hash(mm, key)]; q; q = q->next) {
+	struct futex_bkt *b = futex_bucket(mm, key);
+	spin_lock(&b->lock);
+	for (futex_q_t *q = b->first; q; q = q->next) {
 		if (q->mm != mm || q->uaddr != key || q->pi != kind) continue;
 		c++;
 		if (!top || pi_before(q, top)) top = q;
 	}
+	spin_unlock(&b->lock);
 	if (n) *n = c;
 	return top;
 }
@@ -78,21 +99,44 @@ static void pi_adjust(process_t *p)
 /* t has just got the lock: the others on the word wait for t now */
 static void pi_took(process_t *t, void *mm, uint32_t *key)
 {
-	for (futex_q_t *q = futex_bucket[futex_hash(mm, key)]; q; q = q->next)
+	struct futex_bkt *b = futex_bucket(mm, key);
+	spin_lock(&b->lock);
+	for (futex_q_t *q = b->first; q; q = q->next)
 		if (q->mm == mm && q->uaddr == key && q->pi == PI_LOCK) pi_set_owner(q, t);
+	spin_unlock(&b->lock);
 	pi_adjust(t);
+}
+
+/* q into the bucket of its key, and out of it */
+static void pi_queue(futex_q_t *q)
+{
+	struct futex_bkt *b = futex_bucket(q->mm, q->uaddr);
+	futex_count(b);
+	spin_lock(&b->lock);
+	futex_queue(b, q);
+	spin_unlock(&b->lock);
+}
+
+static void pi_unqueue(futex_q_t *q)
+{
+	struct futex_bkt *b = q->bkt;
+	if (!b) return;
+	spin_lock(&b->lock);
+	futex_unqueue(q);
+	q->bkt = NULL;
+	spin_unlock(&b->lock);
 }
 
 /* q no longer waits (it got the lock, or gave up) */
 static void pi_dequeue(futex_q_t *q)
 {
-	futex_unlink(q);
+	pi_unqueue(q);
 	pi_set_owner(q, NULL);
 	q->task->pi_wait = NULL;
 }
 
 /* The task a tid in the word names. One that has passed futex_exit_pi owns
- * nothing any more; one that has not cannot pass it while futex_lock is held. */
+ * nothing any more; one that has not cannot pass it while futex_pi_lock is held. */
 static process_t *pi_owner_lookup(uint32_t tid)
 {
 	pid_namespace_t *ns = current_pid_ns();
@@ -160,44 +204,26 @@ static int pi_touch(uint32_t *uaddr) { return futex_fault_in(uaddr, 1); }
 
 static void pi_enqueue(futex_q_t *q, void *mm, uint32_t *key, process_t *owner)
 {
-	unsigned h = futex_hash(mm, key);
 	q->mm = mm; q->uaddr = key; q->pi = PI_LOCK;
-	q->next = futex_bucket[h]; futex_bucket[h] = q;
+	pi_queue(q);
 	q->task->pi_wait = q;
 	pi_set_owner(q, owner);
 	pi_adjust(owner);
 }
 
-/* Sleep until woken, releasing futex_lock (held with flags f); back with it. */
+/* Sleep until woken, releasing futex_pi_lock (held with flags f); back with it. */
 static uint64_t pi_sleep(process_t *self, uint64_t f, int timed, int64_t end_ns)
 {
-	uint64_t fs = spin_lock_irq(&sched_lock);
-	self->state = PROC_SLEEPING;
-	self->sleeping_on_queue = 1;
-	if (timed) {
-		self->wake_deadline = futex_deadline_ticks(end_ns);
-		sched_note_wake_deadline(self->wake_deadline);
-		if (end_ns > 0) sched_note_wake_ns((uint64_t)end_ns);
-	}
-	spin_unlock_irq(&sched_lock, fs);
-	futex_lock_drop(f);
+	futex_sleep_mark(self, timed, end_ns);
+	pi_lock_drop(f);
 	arch_yield();
-	f = futex_lock_take();
-	self->wake_deadline = 0;
-	self->wake_ns = 0;
+	f = pi_lock_take();
+	futex_sleep_over(self);
 	return f;
 }
 
-static int pi_timed_out(int timed, int64_t end_ns)
-{
-	int64_t s, n;
-	if (!timed) return 0;
-	mono_time(&s, &n);
-	return s * 1000000000LL + n >= end_ns;
-}
-
 /* q waits for the lock at uaddr (the caller's own address of it). Called and
- * returning with futex_lock held: 0 the lock is ours, else q is off the queue. */
+ * returning with futex_pi_lock held: 0 the lock is ours, else q is off the queue. */
 static long pi_wait_lock(futex_q_t *q, uint32_t *uaddr, uint64_t *f, int timed, int64_t end_ns)
 {
 	long r = 0;
@@ -211,15 +237,15 @@ static long pi_wait_lock(futex_q_t *q, uint32_t *uaddr, uint64_t *f, int timed, 
 			r = pi_try(uaddr, mm, key, q->task, &owner);
 			if (r == 1) { pi_dequeue(q); pi_took(q->task, mm, key); return 0; }
 			if (r == -EFAULT && faults++ < 8) {
-				futex_lock_drop(*f);
+				pi_lock_drop(*f);
 				int bad = pi_touch(uaddr);
-				*f = futex_lock_take();
+				*f = pi_lock_take();
 				if (!bad) continue;
 			}
 			if (r < 0) break;
 		}
 		if (task_has_actionable_signal()) { r = -EINTR; break; }
-		if (pi_timed_out(timed, end_ns)) { r = -ETIMEDOUT; break; }
+		if (futex_timed_out(timed, end_ns)) { r = -ETIMEDOUT; break; }
 		*f = pi_sleep(q->task, *f, timed, end_ns);
 	}
 	process_t *owner = q->owner;
@@ -246,7 +272,7 @@ static long futex_lock_pi(process_t *self, uint32_t *uaddr, int op, linux_timesp
 		if ((r = futex_key(self, op, uaddr, &mm, &key)) != 0) return r;
 		if (pi_touch(uaddr) != 0) return -EFAULT;
 		process_t *owner = NULL;
-		uint64_t f = futex_lock_take();
+		uint64_t f = pi_lock_take();
 		r = pi_try(uaddr, mm, key, self, &owner);
 		if (r == 1) pi_took(self, mm, key);
 		else if (r == 0 && try) r = -EWOULDBLOCK;
@@ -257,10 +283,21 @@ static long futex_lock_pi(process_t *self, uint32_t *uaddr, int op, linux_timesp
 			r = pi_wait_lock(&q, uaddr, &f, timed, end_ns);
 			if (r == 0) r = 1;
 		}
-		futex_lock_drop(f);
+		pi_lock_drop(f);
 		if (r == -EINTR) self->sys_nointr = 1;   /* no EINTR from here: pthread_mutex_lock has none */
 		if (r != -EFAULT || faults >= 8) return r == 1 ? 0 : r;
 	}
+}
+
+/* does anyone wait on the word, in whatever way? */
+static int pi_any_waiter(void *mm, uint32_t *key)
+{
+	struct futex_bkt *b = futex_bucket(mm, key);
+	futex_q_t *q;
+	spin_lock(&b->lock);
+	for (q = b->first; q && (q->mm != mm || q->uaddr != key); q = q->next) { }
+	spin_unlock(&b->lock);
+	return q != NULL;
 }
 
 static long futex_unlock_pi(process_t *self, uint32_t *uaddr, int op)
@@ -273,18 +310,16 @@ static long futex_unlock_pi(process_t *self, uint32_t *uaddr, int op)
 		if (copy_from_user(&cur, uaddr, sizeof(cur)) != 0) return -EFAULT;
 		if ((cur & FUTEX_TID_MASK) != tid) return -EPERM;
 		if (pi_touch(uaddr) != 0) return -EFAULT;
-		uint64_t f = futex_lock_take();
+		uint64_t f = pi_lock_take();
 		int n;
 		futex_q_t *top = pi_top(mm, key, PI_LOCK, &n);
-		if (top && top->owner != self) { futex_lock_drop(f); return -EINVAL; }
-		if (!top)                 /* plain waiters on a PI word: not a PI futex */
-			for (futex_q_t *q = futex_bucket[futex_hash(mm, key)]; q; q = q->next)
-				if (q->mm == mm && q->uaddr == key) { futex_lock_drop(f); return -EINVAL; }
+		/* plain waiters on a PI word: not a PI futex */
+		if (top ? top->owner != self : pi_any_waiter(mm, key)) { pi_lock_drop(f); return -EINVAL; }
 		uint32_t new = top ? (uint32_t)task_vpid(top->task) | (n > 1 ? FUTEX_WAITERS : 0) : 0;
 		int bad;
 		while ((bad = user_cas32(uaddr, cur, new, &seen)) == 0 && seen != cur) {
 			cur = seen;       /* FUTEX_WAITERS came on; nobody else may take our tid out */
-			if ((cur & FUTEX_TID_MASK) != tid) { futex_lock_drop(f); return -EPERM; }
+			if ((cur & FUTEX_TID_MASK) != tid) { pi_lock_drop(f); return -EPERM; }
 		}
 		if (!bad && top) {
 			process_t *t = top->task;
@@ -294,7 +329,7 @@ static long futex_unlock_pi(process_t *self, uint32_t *uaddr, int op)
 			pi_adjust(self);
 			task_wake(t);
 		}
-		futex_lock_drop(f);
+		pi_lock_drop(f);
 		if (!bad) return 0;
 	}
 	return -EFAULT;
@@ -315,24 +350,23 @@ static long futex_wait_requeue_pi(process_t *self, uint32_t *uaddr, int op, uint
 	uint64_t f;
 	for (int faults = 0; ; faults++) {
 		if (copy_from_user(&cur, uaddr, sizeof(cur)) != 0) return -EFAULT;
-		f = futex_lock_take();
+		f = pi_lock_take();
 		if (copy_from_user(&cur, uaddr, sizeof(cur)) == 0) break;
-		futex_lock_drop(f);
+		pi_lock_drop(f);
 		if (faults >= 8) return -EFAULT;
 	}
-	if (cur != val) { futex_lock_drop(f); return -EAGAIN; }
+	if (cur != val) { pi_lock_drop(f); return -EAGAIN; }
 	q.seq = ++pi_seq;
-	unsigned h = futex_hash(q.mm, q.uaddr);
-	q.next = futex_bucket[h]; futex_bucket[h] = &q;
+	pi_queue(&q);
 	while (!q.woken && q.pi == PI_REQUEUE) {
 		if (task_has_actionable_signal()) r = -EINTR;
-		else if (pi_timed_out(timed, end_ns)) r = -ETIMEDOUT;
-		if (r) { futex_unlink(&q); break; }
+		else if (futex_timed_out(timed, end_ns)) r = -ETIMEDOUT;
+		if (r) { pi_unqueue(&q); break; }
 		f = pi_sleep(self, f, timed, end_ns);
 	}
 	int moved = q.pi == PI_LOCK;
 	if (!r && moved) r = pi_wait_lock(&q, uaddr2, &f, timed, end_ns);
-	futex_lock_drop(f);
+	pi_lock_drop(f);
 	if (r == -EINTR && moved) return -EWOULDBLOCK;   /* uaddr changed meanwhile: a restart could not wait again */
 	if (r == -EINTR) self->sys_nointr = 1;
 	return r;
@@ -352,7 +386,7 @@ static long futex_cmp_requeue_pi(process_t *self, uint32_t *uaddr, int op, int n
 		if (r || (r = futex_key(self, op, uaddr2, &mm2, &key2)) != 0) return r;
 		if (mm == mm2 && key == key2) return -EINVAL;
 		if (copy_from_user(&cur, uaddr, sizeof(cur)) != 0 || pi_touch(uaddr2) != 0) return -EFAULT;
-		uint64_t f = futex_lock_take();
+		uint64_t f = pi_lock_take();
 		if (copy_from_user(&cur, uaddr, sizeof(cur)) != 0) r = -EFAULT;
 		else if (!done && cur != val) r = -EAGAIN;
 		while (!r && done < (long)nr_wake + nr_req) {
@@ -363,13 +397,13 @@ static long futex_cmp_requeue_pi(process_t *self, uint32_t *uaddr, int op, int n
 			r = pi_try(uaddr2, mm2, key2, q->task, &owner);
 			if (r == 0 && pi_deadlock(q->task, owner)) r = -EDEADLK;
 			if (r < 0) break;
-			futex_unlink(q);
+			pi_unqueue(q);
 			if (r == 1) { q->woken = 1; pi_took(q->task, mm2, key2); task_wake(q->task); }
 			else        { pi_enqueue(q, mm2, key2, owner); }
 			r = 0;
 			done++;
 		}
-		futex_lock_drop(f);
+		pi_lock_drop(f);
 		if (r != -EFAULT || faults >= 8) return done ? done : r;
 	}
 }
@@ -390,7 +424,7 @@ static long futex_pi_op(process_t *self, uint32_t *uaddr, int op, int cmd, uint3
 /* p is exiting, its robust list done: the PI locks others wait for go to them */
 void futex_exit_pi(process_t *p)
 {
-	uint64_t f = futex_lock_take();
+	uint64_t f = pi_lock_take();
 	p->pi_exited = 1;
 	while (p->pi_waiters) {
 		futex_q_t *q = p->pi_waiters;
@@ -398,7 +432,7 @@ void futex_exit_pi(process_t *p)
 		task_wake(q->task);   /* the first in line takes it, the others sleep on */
 	}
 	pi_adjust(p);
-	futex_lock_drop(f);
+	pi_lock_drop(f);
 }
 
 void futex_exec(process_t *p)
@@ -411,7 +445,7 @@ void futex_exec(process_t *p)
 
 void futex_pi_reprio(process_t *p)
 {
-	uint64_t f = futex_lock_take();
+	uint64_t f = pi_lock_take();
 	if (p->pi_wait) pi_adjust(p->pi_wait->owner);
-	futex_lock_drop(f);
+	pi_lock_drop(f);
 }

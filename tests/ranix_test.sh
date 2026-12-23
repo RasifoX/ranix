@@ -1435,6 +1435,11 @@ check "c-getdentsold"       "OK"                 "$(timeout 30 /bin/test_getdent
 check "c-sigbus"           "OK"                 "$(timeout 30 /bin/test_sigbus /mnt2 2>&1 | last)"
 check "c-futexkey"         "OK"                 "$(timeout 30 /bin/test_futexkey 2>&1 | last)"
 check "c-futexrq"          "OK"                 "$(timeout 30 /bin/test_futexrq 2>&1 | last)"
+check "c-futexorder"       "OK"                 "$(timeout 60 /bin/test_futexorder 2>&1 | last)"
+check "c-futexstress"      "OK"                 "$(timeout 120 /bin/test_futexstress 2>&1 | last)"
+# work on separate objects goes on side by side: no lock that every CPU shares
+CS=$(timeout 180 /bin/test_cpuscale 2>&1); echo "$CS" | grep -v "^OK" | sed 's/^/  cpuscale: /'
+check "c-cpuscale"         "OK"                 "$(echo "$CS" | tail -1 | cut -c1-2)"
 check "c-prctlargs"        "OK"                 "$(timeout 30 /bin/test_prctlargs 2>&1 | last)"
 check "c-dumpablegroup"    "OK"                 "$(timeout 30 /bin/test_dumpablegroup 2>&1 | last)"
 check "c-capset"           "OK"                 "$(timeout 30 /bin/test_capset 2>&1 | last)"

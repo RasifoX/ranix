@@ -391,7 +391,7 @@ typedef struct process {
 	int             single_step;          /* PTRACE_SINGLESTEP: a trap after one instruction (STEP_*, kernel/ptrace.h) */
 	void           *uctx;                 /* last trap frame entered from ring3 (ptrace task_pt_regs) */
 	uint32_t       *clear_child_tid;
-	struct futex_q *pi_wait;              /* the PI futex it is blocked on (futex_lock) */
+	struct futex_q *pi_wait;              /* the PI futex it is blocked on (futex_pi_lock) */
 	struct futex_q *pi_waiters;           /* the waiters of the PI futexes it owns */
 	uint8_t         pi_exited;            /* past futex_exit_pi: owns no futex any more */
 	void           *robust_list;          /* set_robust_list head (user ptr); walked on exit for OWNER_DIED handoff */
@@ -510,6 +510,7 @@ void       task_sleep_unless_sigs_until_ns(uint64_t sigs, uint64_t end);
  * not take sched_lock. Use it in a loop. */
 extern spinlock_t sched_lock;
 void task_sleep_locked(uint64_t irq_flags);
+void       task_sleep_cancel(void);   /* marked asleep, but need not: go on */
 #define task_sleep_if(cond) do { \
 	uint64_t f_ = spin_lock_irq(&sched_lock); \
 	if (cond) task_sleep_locked(f_); \
@@ -824,6 +825,7 @@ int  proc_check_or_sleep(process_t *child, process_t *parent, int will_sleep, in
                          wait_snap_t *snap);
 
 /* futexes (sys/syscall_proc.c) and POSIX timers (sys/syscall_timer.c) */
+void futex_init(int ncpus);
 void futex_wake_addr(uint32_t *uaddr);
 void futex_exit_robust(process_t *p);
 void futex_exit_pi(process_t *p);      /* after it: the PI futexes it still owns go to their waiters */

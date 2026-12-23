@@ -34,10 +34,7 @@ static long sys_futex_wake(uint32_t *uaddr, uint64_t mask, int nr, unsigned flag
 	int r = futex_key(task_current(), op, uaddr, &mm, &key);
 	if (r) return r;
 	if (!nr) return 0;
-	uint64_t f = futex_lock_take();
-	int woken = futex_wake_mask(mm, key, nr < 0 ? 1 : nr, NULL, NULL, 0, NULL, (uint32_t)mask);
-	futex_lock_drop(f);
-	return woken;
+	return futex_wake(mm, key, nr < 0 ? 1 : nr, (uint32_t)mask);
 }
 
 /* futex_wait(uaddr, val, mask, flags, timeout, clockid): sleep while the word

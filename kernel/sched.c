@@ -1562,6 +1562,17 @@ void task_sleep_interruptible(void) {
 	arch_yield();
 }
 
+/* The current task marked itself asleep and then found that it need not sleep:
+ * it goes on. A wake that came in between has nothing left to do. */
+void task_sleep_cancel(void)
+{
+	uint64_t f = spin_lock_irq(&sched_lock);
+	process_t *c = task_current();
+	c->sleeping_on_queue = 0;
+	c->state = PROC_RUNNING;
+	spin_unlock_irq(&sched_lock, f);
+}
+
 /* Caller holds sched_lock, taken with irq_flags, and has checked its condition. */
 void task_sleep_locked(uint64_t irq_flags)
 {

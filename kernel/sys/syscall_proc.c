@@ -335,19 +335,20 @@ static long sys_setns(int fd, int nstype)
 /* ── futex: event-driven, per-address hash buckets (futex_q model) ──────
  * Waiters are stack-allocated nodes linked into a bucket keyed by
  * (address space, uaddr), or by the page for a MAP_SHARED one (futex_key).
- * FUTEX_WAIT does an atomic value-check + enqueue under
- * futex_lock, then sleeps; FUTEX_WAKE dequeues and wakes — no fixed slot table,
- * no slot-reuse races. The wait loop re-reads the user word each iteration, so a
- * release whose wake was never delivered is still noticed. (A non-timed waiter
- * could set sleeping_on_queue=1 to drop the per-tick poll entirely — phase 2,
- * with the blocking-I/O wait-queue rework; kept 0 here for signal/timeout
- * responsiveness via the existing tick walk.) */
+ * FUTEX_WAIT does an atomic value-check + enqueue under the bucket's lock,
+ * then sleeps; FUTEX_WAKE dequeues and wakes — no fixed slot table, no
+ * slot-reuse races. The wait loop re-reads the user word each iteration, so a
+ * release whose wake was never delivered is still noticed. */
+struct futex_bkt;
 typedef struct futex_q {
 	struct process *task;
 	uint32_t       *uaddr;
 	void           *mm;
-	int             woken;
-	struct futex_q *next;
+	/* the bucket it is queued in, NULL in none. Set and cleared under that
+	 * bucket's lock; a requeue changes it, under both. */
+	struct futex_bkt *volatile bkt;
+	int             woken;     /* a wake took it; a PI waiter's: the lock was handed to it (futex_pi_lock) */
+	struct futex_q *next, *prev;
 	/* a PI futex's waiter (syscall_futex_pi.c); 0 for a plain one */
 	int             pi;
 	uint64_t        seq;       /* arrival order */
@@ -358,27 +359,135 @@ typedef struct futex_q {
 	uint32_t        bitset;    /* FUTEX_WAIT_BITSET, futex_wait(2): the wakes it answers; 0 any */
 } futex_q_t;
 
-#define FUTEX_BUCKETS 64
-static futex_q_t  *futex_bucket[FUTEX_BUCKETS];
-static spinlock_t  futex_lock = SPINLOCK_INIT;
+/* One lock per bucket, so that waits and wakes on different words meet only when
+ * their keys share a bucket; a single lock over the whole table let one CPU at a
+ * time into any futex call of any process.
+ *
+ * waiters counts those in the bucket and those about to be. A waiter counts
+ * itself before it reads the word, a waker has changed the word before it looks
+ * here, both with a full barrier: at least one of them sees the other. So a wake
+ * that finds 0 is done without the lock, and most wakes find 0: a lock whose
+ * last user had to queue is released with a wake whether or not it still has. */
+struct futex_bkt {
+	spinlock_t        lock;
+	volatile uint32_t waiters;
+	futex_q_t        *first, *last;   /* in the order they came */
+} __attribute__((aligned(64)));
 
-/* futex_lock is a spinlock, IRQs off: nothing under it may sleep or allocate,
- * so no user page fault may be taken there. It is held with faults off
+static struct futex_bkt  futex_boot = { .lock = SPINLOCK_INIT };   /* until futex_init */
+static struct futex_bkt *futex_tab = &futex_boot;
+static unsigned          futex_mask;
+
+/* Before the first process: 256 buckets for each CPU, at most 1/2048 of memory. */
+void futex_init(int ncpus)
+{
+	int order = 0;
+	while ((PAGE_SIZE << order) < 256 * sizeof(struct futex_bkt) * (size_t)ncpus) order++;
+	while (order > 0 && ((uint64_t)1 << order) > pmm_free_pages() / 2048) order--;
+	void *p;
+	while (!(p = buddy_alloc(order)) && order > 0) order--;
+	if (!p) return;   /* one bucket: slow, and right */
+	struct futex_bkt *t = (struct futex_bkt *)PHYS_TO_VIRT((uint64_t)(uintptr_t)p);
+	unsigned n = (unsigned)((PAGE_SIZE << order) / sizeof *t);
+	for (unsigned i = 0; i < n; i++) t[i] = (struct futex_bkt){ .lock = SPINLOCK_INIT };
+	futex_tab = t;
+	futex_mask = n - 1;
+}
+
+static struct futex_bkt *futex_bucket(void *mm, uint32_t *uaddr)
+{
+	uint64_t h = (((uint64_t)(uintptr_t)uaddr >> 2) + ((uint64_t)(uintptr_t)mm >> 6) * 31) * 0x9E3779B97F4A7C15ULL;
+	return &futex_tab[(unsigned)(h >> 40) & futex_mask];
+}
+
+/* The lock is a spinlock, IRQs off: nothing under it may sleep or allocate, so
+ * no user page fault may be taken there. It is held with faults off
  * (pagefault_disable), as Linux reads a futex word under its bucket lock
  * (get_futex_value_locked): a word whose page is not in fails with EFAULT, and
  * the caller drops the lock, faults the page in with the lock dropped
- * (futex_fault_in) and tries again. */
-static uint64_t futex_lock_take(void)
+ * (futex_fault_in) and tries again. Order: futex_pi_lock, buckets by address,
+ * sched_lock. */
+static uint64_t futex_lock(struct futex_bkt *b)
 {
-	uint64_t f = spin_lock_irq(&futex_lock);
+	uint64_t f = spin_lock_irq(&b->lock);
 	pagefault_disable();
 	return f;
 }
 
-static void futex_lock_drop(uint64_t f)
+static void futex_unlock(struct futex_bkt *b, uint64_t f)
 {
 	pagefault_enable();
-	spin_unlock_irq(&futex_lock, f);
+	spin_unlock_irq(&b->lock, f);
+}
+
+/* two buckets, which may be the same one */
+static uint64_t futex_lock2(struct futex_bkt *a, struct futex_bkt *b)
+{
+	if (a > b) { struct futex_bkt *t = a; a = b; b = t; }
+	uint64_t f = futex_lock(a);
+	if (a != b) spin_lock(&b->lock);
+	return f;
+}
+
+static void futex_unlock2(struct futex_bkt *a, struct futex_bkt *b, uint64_t f)
+{
+	if (a != b) spin_unlock(&b->lock);
+	futex_unlock(a, f);
+}
+
+/* the caller is about to read the word and queue itself; futex_uncount if not */
+static void futex_count(struct futex_bkt *b)   { atomic_fetch_add32(&b->waiters, 1); }
+static void futex_uncount(struct futex_bkt *b) { atomic_fetch_add32(&b->waiters, (uint32_t)-1); }
+
+/* q into b, locked and already counted: behind the others, so that they are
+ * woken in the order they came, but a real-time task before every task of lower
+ * priority, as Linux. */
+static void futex_queue(struct futex_bkt *b, futex_q_t *q)
+{
+	futex_q_t *after = b->last;
+	int prio = sched_rt_prio(q->task);
+	if (prio)
+		while (after && sched_rt_prio(after->task) < prio) after = after->prev;
+	q->prev = after;
+	q->next = after ? after->next : b->first;
+	if (q->next) q->next->prev = q; else b->last = q;
+	if (after) after->next = q; else b->first = q;
+	q->bkt = b;
+}
+
+/* q out of the locked bucket it is in; the caller clears or changes q->bkt */
+static void futex_unqueue(futex_q_t *q)
+{
+	struct futex_bkt *b = q->bkt;
+	if (q->next) q->next->prev = q->prev; else b->last = q->prev;
+	if (q->prev) q->prev->next = q->next; else b->first = q->next;
+	q->next = q->prev = NULL;
+	futex_uncount(b);
+}
+
+/* Lock the bucket q is in, which a requeue may change meanwhile. NULL: it is in
+ * none any more, it was woken, and no waker touches it again. */
+static struct futex_bkt *futex_lock_q(futex_q_t *q, uint64_t *f)
+{
+	for (;;) {
+		struct futex_bkt *b = __atomic_load_n(&q->bkt, __ATOMIC_ACQUIRE);
+		if (!b) return NULL;
+		*f = futex_lock(b);
+		if (q->bkt == b) return b;
+		futex_unlock(b, *f);
+	}
+}
+
+/* q, if it is still queued, off its queue: 1. 0: it was woken. */
+static int futex_cancel(futex_q_t *q)
+{
+	uint64_t f;
+	struct futex_bkt *b = futex_lock_q(q, &f);
+	if (!b) return 0;
+	futex_unqueue(q);
+	q->bkt = NULL;
+	futex_unlock(b, f);
+	return 1;
 }
 
 /* The futex word at uaddr is read (and, for write, written in place) with
@@ -391,65 +500,49 @@ static int futex_fault_in(uint32_t *uaddr, int write)
 	return write && user_cas32(uaddr, cur, cur, &cur) != 0 ? -EFAULT : 0;
 }
 
-static unsigned futex_hash(void *mm, uint32_t *uaddr)
+/* In the locked bucket b, wake up to max waiters on (mm,uaddr) whose bitset
+ * shares a bit with mask, and move up to max_req of the rest to (mm2,uaddr2) in
+ * bucket b2, locked as well (NULL: move none). The number woken; *nreq, the
+ * number moved. -EINVAL at a PI futex's waiter, as Linux: only an unlock ends
+ * its wait. */
+static int futex_wake_locked(struct futex_bkt *b, void *mm, uint32_t *uaddr, int max, uint32_t mask,
+                             struct futex_bkt *b2, void *mm2, uint32_t *uaddr2, int max_req, int *nreq)
 {
-	uintptr_t a = (uintptr_t)uaddr >> 2, m = (uintptr_t)mm >> 6;
-	return (unsigned)((a ^ m) & (FUTEX_BUCKETS - 1));
-}
-
-/* caller holds futex_lock; unlink q if still queued, return 1 if found */
-static int futex_unlink(futex_q_t *q)
-{
-	for (futex_q_t **pp = &futex_bucket[futex_hash(q->mm, q->uaddr)]; *pp; pp = &(*pp)->next)
-		if (*pp == q) { *pp = q->next; q->next = NULL; return 1; }
-	return 0;
-}
-
-/* caller holds futex_lock; wake up to max waiters on (mm,uaddr) whose bitset
- * shares a bit with mask, requeue up to max_req of the remainder onto uaddr2.
- * returns number woken; *nreq, if given, the number requeued. -EINVAL at a PI
- * futex's waiter, as Linux: only an unlock ends its wait. */
-static int futex_wake_mask(void *mm, uint32_t *uaddr, int max, void *mm2, uint32_t *uaddr2,
-                           int max_req, int *nreq, uint32_t mask)
-{
-	int woken = 0, requeued = 0;
-	futex_q_t **pp = &futex_bucket[futex_hash(mm, uaddr)];
-	while (*pp) {
-		futex_q_t *q = *pp;
-		if (q->mm != mm || q->uaddr != uaddr || (q->bitset && !(q->bitset & mask))) {
-			pp = &q->next;
+	int woken = 0, moved = 0;
+	for (futex_q_t *q = b->first, *next; q && (woken < max || (b2 && moved < max_req)); q = next) {
+		next = q->next;
+		if (q->mm != mm || q->uaddr != uaddr || (q->bitset && !(q->bitset & mask))) continue;
+		if (q->pi) return -EINVAL;
+		futex_unqueue(q);
+		if (woken < max) {
+			woken++;
+			__atomic_store_n(&q->woken, 1, __ATOMIC_RELAXED);   /* before the look at the task: sys_futex_waitv */
+			task_wake(q->task);
+			/* last: seeing it, the waiter returns, and q, on its stack, is gone */
+			__atomic_store_n(&q->bkt, NULL, __ATOMIC_RELEASE);
 			continue;
 		}
-		if (q->pi && (woken < max || (uaddr2 && requeued < max_req))) { if (nreq) *nreq = 0; return -EINVAL; }
-		if (woken < max) {
-			*pp = q->next; q->next = NULL;
-			q->woken = 1;
-			task_wake(q->task);
-			woken++;
-		} else if (uaddr2 && requeued < max_req) {
-			*pp = q->next;
-			q->mm = mm2;
-			q->uaddr = uaddr2;
-			unsigned h2 = futex_hash(mm2, uaddr2);
-			q->next = futex_bucket[h2]; futex_bucket[h2] = q;
-			requeued++;
-		} else {
-			pp = &q->next;
-		}
+		moved++;
+		q->mm = mm2;
+		q->uaddr = uaddr2;
+		futex_count(b2);
+		futex_queue(b2, q);
 	}
-	if (nreq) *nreq = requeued;
+	if (nreq) *nreq = moved;
 	return woken;
 }
 
-static int futex_do_wake_rq(void *mm, uint32_t *uaddr, int max,
-                            void *mm2, uint32_t *uaddr2, int max_req, int *nreq)
+/* Wake up to max waiters on (mm,uaddr) whose bitset meets mask. The caller, or
+ * user space before it called, has changed the word. */
+static int futex_wake(void *mm, uint32_t *uaddr, int max, uint32_t mask)
 {
-	return futex_wake_mask(mm, uaddr, max, mm2, uaddr2, max_req, nreq, 0xffffffffu);
-}
-
-static int futex_do_wake(void *mm, uint32_t *uaddr, int max, void *mm2, uint32_t *uaddr2, int max_req)
-{
-	return futex_do_wake_rq(mm, uaddr, max, mm2, uaddr2, max_req, NULL);
+	struct futex_bkt *b = futex_bucket(mm, uaddr);
+	smp_mb();   /* the word, then the count: see struct futex_bkt */
+	if (!__atomic_load_n(&b->waiters, __ATOMIC_RELAXED)) return 0;
+	uint64_t f = futex_lock(b);
+	int woken = futex_wake_locked(b, mm, uaddr, max, mask, NULL, NULL, NULL, 0, NULL);
+	futex_unlock(b, f);
+	return woken;
 }
 
 static void mono_time(int64_t *sec, int64_t *nsec);
@@ -533,6 +626,55 @@ static long futex_deadline(int op, int cmd, linux_timespec_t *timeout, int64_t *
 	return 0;
 }
 
+/* Mark self asleep, until end_ns if timed. Its caller has published it to the
+ * wakers, checks for their wake, and calls arch_yield; the wakers do it in the
+ * other order. */
+static void futex_sleep_mark(process_t *self, int timed, int64_t end_ns)
+{
+	uint64_t f = spin_lock_irq(&sched_lock);
+	self->state = PROC_SLEEPING;
+	/* event-driven: woken by a futex wake or task_signal. A timed wait also
+	 * arms wake_deadline so the sched_tick deadline sweep fires a wake-up — no
+	 * per-tick blanket poll either way. */
+	self->sleeping_on_queue = 1;
+	if (timed) {
+		self->wake_deadline = futex_deadline_ticks(end_ns);
+		sched_note_wake_deadline(self->wake_deadline);
+		if (end_ns > 0) sched_note_wake_ns((uint64_t)end_ns);   /* the one-shot timer ends it */
+	}
+	spin_unlock_irq(&sched_lock, f);
+}
+
+static void futex_sleep_over(process_t *self)
+{
+	self->wake_deadline = 0;
+	self->wake_ns = 0;
+}
+
+static int futex_timed_out(int timed, int64_t end_ns)
+{
+	int64_t s, n;
+	if (!timed) return 0;
+	mono_time(&s, &n);
+	return s * 1000000000LL + n >= end_ns;
+}
+
+/* Count and lock b and read the word at uaddr there. 0; or -EFAULT, nothing held.
+ * The word is read under the lock with faults off; one that is not in (never
+ * touched, unmapped and mapped again by a sibling, out on swap) is faulted in
+ * with the lock dropped, and read again, as Linux futex_wait_setup. */
+static int futex_lock_read(struct futex_bkt *b, uint32_t *uaddr, uint32_t *cur, uint64_t *f)
+{
+	for (;;) {
+		futex_count(b);
+		*f = futex_lock(b);
+		if (copy_from_user(cur, uaddr, sizeof(*cur)) == 0) return 0;
+		futex_unlock(b, *f);
+		futex_uncount(b);
+		if (futex_fault_in(uaddr, 0)) return -EFAULT;
+	}
+}
+
 /* FUTEX_WAIT and FUTEX_WAIT_BITSET: sleep while *uaddr == val, until woken by a
  * wake whose mask meets bitset, a delivered signal, a changed word or the
  * deadline. */
@@ -545,37 +687,20 @@ static long futex_wait(process_t *self, void *mm, uint32_t *key, uint32_t *uaddr
 	if (err) return err;
 	if (task_has_actionable_signal()) return -EINTR;   /* the first sleep would not see it */
 	futex_q_t q = { .task = self, .uaddr = key, .mm = mm, .bitset = bitset };
-	/* The word is read under the lock with faults off; one that is not in
-	 * (never touched, unmapped and mapped again by a sibling, out on swap) is
-	 * faulted in with the lock dropped, and read again, as Linux futex_wait_setup. */
 	uint32_t cur;
 	if ((uintptr_t)uaddr & 3) return -EINVAL;
 	uint64_t f;
-	for (;;) {
-		f = futex_lock_take();
-		if (copy_from_user(&cur, uaddr, sizeof(cur)) == 0) break;
-		futex_lock_drop(f);
-		if (futex_fault_in(uaddr, 0)) return -EFAULT;
-	}
-	if (cur != val)                                    { futex_lock_drop(f); return -EAGAIN; }
-	unsigned h = futex_hash(mm, key);
-	q.next = futex_bucket[h]; futex_bucket[h] = &q;
-	uint64_t fs = spin_lock_irq(&sched_lock);
-	self->state = PROC_SLEEPING;
-	/* event-driven: woken by futex_do_wake or task_signal. timed waits also
-	 * arm wake_deadline so the sched_tick deadline sweep fires a wake-up — no
-	 * per-tick blanket poll either way. */
-	self->sleeping_on_queue = 1;
-	if (timed) { self->wake_deadline = futex_deadline_ticks(end_ns);
-	             sched_note_wake_deadline(self->wake_deadline);
-	             if (end_ns > 0) sched_note_wake_ns((uint64_t)end_ns); }   /* the one-shot timer ends it */
-	spin_unlock_irq(&sched_lock, fs);
-	futex_lock_drop(f);
+	struct futex_bkt *b = futex_bucket(mm, key);
+	if (futex_lock_read(b, uaddr, &cur, &f)) return -EFAULT;
+	if (cur != val) { futex_unlock(b, f); futex_uncount(b); return -EAGAIN; }
+	futex_queue(b, &q);
+	futex_sleep_mark(self, timed, end_ns);
+	futex_unlock(b, f);
 
 	for (;;) {
 		arch_yield();
-		f = futex_lock_take();
-		if (q.woken) { self->wake_deadline = 0; self->wake_ns = 0; futex_lock_drop(f); return 0; }
+		b = futex_lock_q(&q, &f);
+		if (!b) { futex_sleep_over(self); return 0; }
 		/* Only a signal that will actually be delivered interrupts the wait.
 		 * An ignored (SIG_IGN) or non-fatal-default pending signal must not —
 		 * a process that ignores SIGPIPE would otherwise get a spurious EINTR
@@ -583,23 +708,15 @@ static long futex_wait(process_t *self, void *mm, uint32_t *key, uint32_t *uaddr
 		int sig = task_has_actionable_signal();
 		uint32_t c2;
 		int vchg = (copy_from_user(&c2, uaddr, sizeof(c2)) == 0 && c2 != val);
-		int tmo  = 0;
-		if (timed) { int64_t s, n; mono_time(&s, &n); tmo = (s * 1000000000LL + n) >= end_ns; }
+		int tmo  = futex_timed_out(timed, end_ns);
 		if (sig || vchg || tmo) {
-			self->wake_deadline = 0;
-			self->wake_ns = 0;
-			futex_unlink(&q);
-			futex_lock_drop(f);
+			futex_sleep_over(self);
+			futex_unqueue(&q);
+			futex_unlock(b, f);
 			return sig ? -4 : (tmo ? -110 : -11);
 		}
-		fs = spin_lock_irq(&sched_lock);
-		self->state = PROC_SLEEPING;
-		self->sleeping_on_queue = 1;
-		if (timed) { self->wake_deadline = futex_deadline_ticks(end_ns);
-		             sched_note_wake_deadline(self->wake_deadline);
-		             if (end_ns > 0) sched_note_wake_ns((uint64_t)end_ns); }
-		spin_unlock_irq(&sched_lock, fs);
-		futex_lock_drop(f);
+		futex_sleep_mark(self, timed, end_ns);
+		futex_unlock(b, f);
 	}
 }
 
@@ -635,16 +752,35 @@ static long futex_waitv_in(process_t *self, const struct futex_waitv_u *uw, unsi
 	return 0;
 }
 
-/* under futex_lock: take every waiter that is still queued off; the index of
- * the first one woken, or -1 */
+/* Take every one of the first nr waiters that is still queued off; the index of
+ * the first one woken, or -1. */
 static int futex_waitv_done(futex_q_t *q, unsigned nr)
 {
 	int first = -1;
-	for (unsigned i = 0; i < nr; i++) {
-		if (q[i].woken) { if (first < 0) first = (int)i; }
-		else futex_unlink(&q[i]);
-	}
+	for (unsigned i = 0; i < nr; i++)
+		if (!futex_cancel(&q[i]) && first < 0) first = (int)i;
 	return first;
+}
+
+/* Queue on each word that holds its value, one after the other. 0: on all of
+ * them. 1: a word was woken meanwhile, *idx; or -EAGAIN, -EFAULT; then on none. */
+static long futex_waitv_queue(struct futex_waitv_u *w, futex_q_t *q, unsigned nr, int *idx)
+{
+	for (unsigned i = 0; i < nr; i++) {
+		uint32_t cur = 0, *ua = (uint32_t *)(uintptr_t)w[i].uaddr;
+		struct futex_bkt *b = futex_bucket(q[i].mm, q[i].uaddr);
+		uint64_t f;
+		long r = futex_lock_read(b, ua, &cur, &f);
+		if (!r) {
+			if (cur == (uint32_t)w[i].val) { futex_queue(b, &q[i]); futex_unlock(b, f); continue; }
+			futex_unlock(b, f);
+			futex_uncount(b);
+			r = -EAGAIN;
+		}
+		*idx = futex_waitv_done(q, i);
+		return *idx >= 0 ? 1 : r;   /* a wake taken is answered: its waker counted on us */
+	}
+	return 0;
 }
 
 static long sys_futex_waitv(const struct futex_waitv_u *uw, unsigned nr, unsigned flags,
@@ -670,50 +806,24 @@ static long sys_futex_waitv(const struct futex_waitv_u *uw, unsigned nr, unsigne
 	futex_q_t *q = (futex_q_t *)(w + nr);
 	long r = futex_waitv_in(self, uw, nr, w, q);
 	if (!r && task_has_actionable_signal()) r = -EINTR;
-	uint64_t f = 0;
+	int idx = -1;
+	if (!r) r = futex_waitv_queue(w, q, nr, &idx);
 	while (!r) {
-		f = futex_lock_take();
-		uint32_t *miss = NULL;
-		int missed = 0;   /* not miss itself: a waiter's address may be NULL */
-		for (unsigned i = 0; i < nr && !r && !missed; i++) {   /* every word still holds its value */
-			uint32_t cur, *ua = (uint32_t *)(uintptr_t)w[i].uaddr;
-			if (copy_from_user(&cur, ua, sizeof cur) != 0) { miss = ua; missed = 1; }
-			else if (cur != (uint32_t)w[i].val) r = -EAGAIN;
-		}
-		if (!r && !missed) break;   /* all read and equal: queued below, lock held */
-		futex_lock_drop(f);
-		if (missed && futex_fault_in(miss, 0)) r = -EFAULT;   /* else read them all again */
-	}
-	if (r) { kfree(w); return r; }
-	for (unsigned i = 0; i < nr; i++) {
-		unsigned h = futex_hash(q[i].mm, q[i].uaddr);
-		q[i].next = futex_bucket[h]; futex_bucket[h] = &q[i];
-	}
-	for (;;) {
-		uint64_t fs = spin_lock_irq(&sched_lock);
-		self->state = PROC_SLEEPING;
-		self->sleeping_on_queue = 1;
-		if (uts) { self->wake_deadline = futex_deadline_ticks(end_ns);
-		           sched_note_wake_deadline(self->wake_deadline);
-		           if (end_ns > 0) sched_note_wake_ns((uint64_t)end_ns); }
-		spin_unlock_irq(&sched_lock, fs);
-		futex_lock_drop(f);
-		arch_yield();
-		f = futex_lock_take();
+		/* asleep first, then the look for a wake: one that came before the
+		 * mark found this task awake, and is seen here. By its flag, for the
+		 * waker leaves the queue only after it has looked at the task. */
+		futex_sleep_mark(self, uts != NULL, end_ns);
 		int any = 0;
-		for (unsigned i = 0; i < nr && !any; i++) any = q[i].woken;
-		int tmo = 0;
-		if (uts) { int64_t s, n; mono_time(&s, &n); tmo = (s * 1000000000LL + n) >= end_ns; }
-		int sig = !any && task_has_actionable_signal();
-		if (any || tmo || sig) {
-			int idx = futex_waitv_done(q, nr);
-			self->wake_deadline = 0;
-			self->wake_ns = 0;
-			futex_lock_drop(f);
-			kfree(w);
-			return idx >= 0 ? idx : (sig ? -EINTR : -ETIMEDOUT);
-		}
+		for (unsigned i = 0; i < nr && !any; i++) any = __atomic_load_n(&q[i].woken, __ATOMIC_ACQUIRE);
+		int tmo = futex_timed_out(uts != NULL, end_ns), sig = !any && task_has_actionable_signal();
+		if (!any && !tmo && !sig) { arch_yield(); continue; }
+		task_sleep_cancel();
+		futex_sleep_over(self);
+		idx = futex_waitv_done(q, nr);
+		r = idx >= 0 ? 1 : (sig ? -EINTR : -ETIMEDOUT);
 	}
+	kfree(w);
+	return r == 1 ? idx : r;
 }
 
 /* FUTEX_WAKE_OP: change *uaddr2 by the op in val3, wake val waiters on uaddr and,
@@ -737,8 +847,7 @@ static long futex_wake_op(void *mm, uint32_t *key, uint32_t val, void *mm2, uint
 		if (user_cas32(uaddr2, oldval, newval, &seen) != 0) return -EFAULT;
 		if (seen == oldval) break;
 	}
-	uint64_t f = futex_lock_take();
-	int woken = futex_do_wake(mm, key, (int)val, NULL, NULL, 0);
+	int woken = futex_wake(mm, key, (int)val, 0xffffffffu);
 	int do2 = 0;
 	switch (cmp3) {
 	case 0: do2 = (oldval == cmparg); break; case 1: do2 = (oldval != cmparg); break;
@@ -748,10 +857,9 @@ static long futex_wake_op(void *mm, uint32_t *key, uint32_t val, void *mm2, uint
 	case 5: do2 = ((int32_t)oldval >= (int32_t)cmparg); break;
 	}
 	if (do2 && woken >= 0) {
-		int w2 = futex_do_wake(mm2, key2, (int)(uintptr_t)timeout, NULL, NULL, 0);
+		int w2 = futex_wake(mm2, key2, (int)(uintptr_t)timeout, 0xffffffffu);
 		woken = w2 < 0 ? w2 : woken + w2;
 	}
-	futex_lock_drop(f);
 	return woken;
 }
 
@@ -771,26 +879,24 @@ static long futex_requeue(int op, uint32_t *uaddr, void *mm, uint32_t *key, uint
 	 * only a user address */
 	if (!access_ok(uaddr2, sizeof(cur2))) return -EFAULT;
 	if (!(op & FUTEX_PRIVATE_FLAG) && copy_from_user(&cur2, uaddr2, sizeof(cur2)) != 0) return -EFAULT;
-	/* the comparison holds with the requeue, under the lock, as Linux's */
+	/* the comparison holds with the requeue, under the locks, as Linux's */
+	struct futex_bkt *b = futex_bucket(mm, key), *b2 = futex_bucket(mm2, key2);
 	uint64_t f;
 	for (;;) {
-		f = futex_lock_take();
+		f = futex_lock2(b, b2);
 		if (!cmp || copy_from_user(&cur, uaddr, sizeof(cur)) == 0) break;
-		futex_lock_drop(f);
+		futex_unlock2(b, b2, f);
 		if (futex_fault_in(uaddr, 0)) return -EFAULT;
 	}
-	if (cmp && cur != val3) { futex_lock_drop(f); return -EAGAIN; }
-	/* onto itself the requeue keeps re-finding the same waiter, up to 2^31
-	 * times with IRQs off */
+	if (cmp && cur != val3) { futex_unlock2(b, b2, f); return -EAGAIN; }
 	int same = mm == mm2 && key == key2;
 	int requeued = 0;
-	int woken = futex_do_wake_rq(mm, key, nr_wake, mm2, same ? NULL : key2, nr_req, &requeued);
-	if (woken < 0) { futex_lock_drop(f); return woken; }
-	if (same)   /* requeued onto the word they wait on: they stay, and count, as Linux */
-		for (futex_q_t *q = futex_bucket[futex_hash(mm, key)]; q && requeued < nr_req; q = q->next)
+	int woken = futex_wake_locked(b, mm, key, nr_wake, 0xffffffffu, same ? NULL : b2, mm2, key2, nr_req, &requeued);
+	if (same && woken >= 0)   /* requeued onto the word they wait on: they stay, and count, as Linux */
+		for (futex_q_t *q = b->first; q && requeued < nr_req; q = q->next)
 			if (q->mm == mm && q->uaddr == key) requeued++;
-	futex_lock_drop(f);
-	return woken + requeued;
+	futex_unlock2(b, b2, f);
+	return woken < 0 ? woken : woken + requeued;
 }
 
 static long futex_pi_op(process_t *self, uint32_t *uaddr, int op, int cmd, uint32_t val,
@@ -821,13 +927,8 @@ static long sys_futex(uint32_t *uaddr, int op, uint32_t val,
 		return futex_wait(self, mm, key, uaddr, op, cmd, val, timeout,
 		                  cmd == FUTEX_WAIT ? 0xffffffffu : val3);
 
-	if (cmd == FUTEX_WAKE || cmd == FUTEX_WAKE_BITSET) {
-		uint64_t f = futex_lock_take();
-		int woken = futex_wake_mask(mm, key, (int)val, NULL, NULL, 0, NULL,
-		                            cmd == FUTEX_WAKE ? 0xffffffffu : val3);
-		futex_lock_drop(f);
-		return woken;
-	}
+	if (cmd == FUTEX_WAKE || cmd == FUTEX_WAKE_BITSET)
+		return futex_wake(mm, key, (int)val, cmd == FUTEX_WAKE ? 0xffffffffu : val3);
 
 	if (cmd == FUTEX_WAKE_OP)
 		return futex_wake_op(mm, key, val, mm2, key2, uaddr2, timeout, val3);
@@ -847,9 +948,7 @@ void futex_wake_addr(uint32_t *uaddr)
 	void *mm = self ? self->vm : NULL;
 	uint32_t *key = uaddr;
 	if (self) (void)futex_key(self, 0, uaddr, &mm, &key);   /* best effort at exit */
-	uint64_t f = futex_lock_take();
-	futex_do_wake(mm, key, 0x7fffffff, NULL, NULL, 0);
-	futex_lock_drop(f);
+	futex_wake(mm, key, 0x7fffffff, 0xffffffffu);
 }
 
 /* ── robust futexes (NPTL robust-mutex support) ──────────────────────────
@@ -885,9 +984,7 @@ static void robust_handle_futex(process_t *self, void *mm, void *node, long offs
 	if (pi) return;
 	uint32_t *key = uaddr;
 	(void)futex_key(self, 0, uaddr, &mm, &key);   /* the word was just read: it is there */
-	uint64_t f = futex_lock_take();
-	futex_do_wake(mm, key, 1, NULL, NULL, 0);
-	futex_lock_drop(f);
+	futex_wake(mm, key, 1, 0xffffffffu);
 }
 
 /* Walk this thread's robust list on exit. Called from task_exit while p->vm is

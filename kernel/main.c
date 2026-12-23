@@ -294,6 +294,7 @@ static void start_init(void)
 	static const char *const defaults[] = { "/sbin/init", "/etc/init", "/bin/init", "/bin/sh" };
 	static char msg[300];
 	char path[256];
+	futex_init(smp_ncpus);
 	if (!cmdline_get("rdinit", path, sizeof path) || !path[0])
 		memcpy(path, "/init", 6);
 	vfs_stat_t st;
