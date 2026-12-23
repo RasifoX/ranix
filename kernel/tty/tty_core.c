@@ -563,9 +563,18 @@ static ssize_t tty_write_local(vfs_file_t *f, const void *buf, size_t len)
         }
         tty_out(t, p, (int)emit, 1, file_is_console(f));
         off += want;
+        /* a serial line that takes every byte at once never sleeps: the CPU is
+         * given up here, and a signal ends the write short, as n_tty's */
+        if (off < len) {
+            if (task_has_actionable_signal()) {
+                tty_out(t, carry, (int)carry_n, 1, file_is_console(f));
+                break;
+            }
+            cond_resched();
+        }
     }
     fb_tty_flush();
-    return len;
+    return (ssize_t)off;
 }
 
 static int tty_poll(vfs_file_t *f)

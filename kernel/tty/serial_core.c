@@ -244,6 +244,11 @@ static ssize_t serial_write(vfs_file_t *f, const void *buf, size_t len)
 		uint32_t m = sl_output(&p->ln, in, n, out);
 		while (r == 0 && !tx_put(p, out, m)) r = tx_wait(p, f, m);
 		if (r == 0) done += n;
+		/* a line that takes every byte at once never sleeps in tx_wait */
+		if (done < len) {
+			if (task_has_actionable_signal()) break;
+			cond_resched();
+		}
 	}
 	return done ? (ssize_t)done : r;
 }
