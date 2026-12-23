@@ -4,8 +4,8 @@
  */
 /*
  * Ranix DRM core: /dev/dri/card0 and /dev/dri/renderD128, the ioctl dispatcher,
- * per-open state (GEM handles, syncobjs, the event queue), GEM objects with dumb
- * buffers and mmap, PRIME (dma-buf fds), syncobj with sync_file export.
+ * per-open state (GEM handles, the event queue), GEM objects with dumb buffers and
+ * mmap, PRIME (dma-buf fds). Fences are in drm_fence.c, syncobjs in drm_syncobj.c.
  *
  * Written for Ranix from the published uAPI (Linux include/uapi/drm) and libdrm's
  * behaviour; no Linux code. Display (KMS) lives in drm_kms.c.
@@ -36,14 +36,14 @@ char         drm_driver_name[16] = "simpledrm";
 int     drm_pci_found;
 uint8_t drm_pci_bus, drm_pci_dev, drm_pci_fn;
 
+const drm_driver_t *drm_drv;           /* the hardware driver's ioctls and hooks, or none */
 static int        drm_ready;
-static drm_gem_t *gem_all;            /* every live object, for flink names */
+static drm_gem_t *gem_named;          /* the objects with a flink name */
 static uint32_t   gem_next_name = 1;
 static uint64_t   gem_next_off  = 0x10000000ULL;   /* fake mmap offsets, never reused */
 static uint32_t   drm_next_magic = 1;
 
 #define EVENT_SPACE 4096
-#define SYNCOBJ_MAX 256
 
 uint64_t drm_now_ns(void) { return mono_ns(); }
 
@@ -95,9 +95,16 @@ drm_gem_t *drm_gem_alloc(uint64_t size)
 	o->npages   = (uint32_t)n;
 	o->size     = size;
 	o->refcount = 1;
-	o->next     = gem_all;
-	gem_all     = o;
+	o->uses     = o->use0;
+	o->cap_uses = sizeof(o->use0) / sizeof(o->use0[0]);
 	return o;
+}
+
+void drm_gem_free_pages(drm_gem_t *o)
+{
+	for (uint32_t i = 0; i < o->npages; i++) pmm_free((void *)o->pages[i]);
+	kfree(o->pages);
+	kfree(o);
 }
 
 void drm_gem_get(drm_gem_t *o) { if (o) o->refcount++; }
@@ -106,11 +113,89 @@ void drm_gem_put(drm_gem_t *o)
 {
 	if (!o || --o->refcount) return;
 	drm_kms_gem_release(o);                 /* off the display, out of the GGTT */
-	for (drm_gem_t **pp = &gem_all; *pp; pp = &(*pp)->next)
+	for (drm_gem_t **pp = &gem_named; o->name && *pp; pp = &(*pp)->next)
 		if (*pp == o) { *pp = o->next; break; }
-	for (uint32_t i = 0; i < o->npages; i++) pmm_free((void *)o->pages[i]);
-	kfree(o->pages);
-	kfree(o);
+	for (uint32_t i = 0; i < o->nuses; i++) drm_fence_put(o->uses[i].f);
+	if (o->uses != o->use0) kfree(o->uses);
+	if (drm_drv && drm_drv->gem_free) drm_drv->gem_free(o);
+	else drm_gem_free_pages(o);
+}
+
+/* ── what the GPU still has to do with an object ─────────────── */
+
+static void uses_prune(drm_gem_t *o)
+{
+	uint32_t n = 0;
+	for (uint32_t i = 0; i < o->nuses; i++) {
+		if (drm_fence_done(o->uses[i].f)) drm_fence_put(o->uses[i].f);
+		else o->uses[n++] = o->uses[i];
+	}
+	o->nuses = n;
+}
+
+int drm_gem_use_reserve(drm_gem_t *o)
+{
+	if (o->nuses < o->cap_uses) return 0;
+	uses_prune(o);
+	if (o->nuses < o->cap_uses) return 0;
+	drm_use_t *u = kmalloc(2 * o->cap_uses * sizeof(*u));
+	if (!u) return -ENOMEM_;
+	memcpy(u, o->uses, o->nuses * sizeof(*u));
+	if (o->uses != o->use0) kfree(o->uses);
+	o->uses = u;
+	o->cap_uses *= 2;
+	return 0;
+}
+
+void drm_gem_use(drm_gem_t *o, drm_fence_t *f, int write)
+{
+	uint32_t i = 0;
+	uint64_t ctx = drm_fence_ctx(f);
+	while (i < o->nuses && drm_fence_ctx(o->uses[i].f) != ctx) i++;
+	if (i == o->nuses) { uses_prune(o); i = o->nuses++; }     /* reserved: there is room */
+	else {
+		/* the later of the two stands for both, so it also ends the other's write */
+		drm_fence_t *was = o->uses[i].f;
+		write |= o->uses[i].write && !drm_fence_done(was);
+		if (!drm_fence_later(f, was)) f = was;
+		drm_fence_get(f);
+		drm_fence_put(was);
+		o->uses[i] = (drm_use_t){ f, write };
+		return;
+	}
+	o->uses[i] = (drm_use_t){ drm_fence_get(f), write };
+}
+
+int drm_gem_busy(drm_gem_t *o, int write)
+{
+	for (uint32_t i = 0; i < o->nuses; i++)
+		if ((write || o->uses[i].write) && !drm_fence_done(o->uses[i].f)) return 1;
+	return 0;
+}
+
+int drm_gem_fence(drm_gem_t *o, int write, drm_fence_t **out)
+{
+	uses_prune(o);
+	*out = NULL;
+	uint32_t n = 0;
+	drm_fence_t *few[8], **f = o->nuses > 8 ? kmalloc(o->nuses * sizeof(*f)) : few;
+	if (!f) return -ENOMEM_;
+	for (uint32_t i = 0; i < o->nuses; i++) if (write || o->uses[i].write) f[n++] = o->uses[i].f;
+	if (n) *out = drm_fence_all(f, n);
+	if (f != few) kfree(f);
+	return n && !*out ? -ENOMEM_ : 0;
+}
+
+int drm_gem_wait(drm_gem_t *o, int write, uint64_t end_ns)
+{
+	drm_fence_t *f;
+	if (mutex_lock_killable(&drm_lock)) return -EINTR_;
+	int e = drm_gem_fence(o, write, &f);
+	mutex_unlock(&drm_lock);
+	if (e || !f) return e;
+	e = drm_fence_wait(f, end_ns);
+	drm_fence_put(f);
+	return e;
 }
 
 /* kernel address of byte off, and how many bytes follow it in the same page */
@@ -136,7 +221,7 @@ static uint32_t gem_handle_of(drm_filep_t *fp, drm_gem_t *o)
 	return 0;
 }
 
-static int slot_grow(void ***arr, uint32_t *n)
+int drm_slot_grow(void ***arr, uint32_t *n)
 {
 	uint32_t nn = *n ? *n * 2 : 16;
 	if (nn > 65536) return -ENOSPC_;
@@ -152,17 +237,22 @@ static int slot_grow(void ***arr, uint32_t *n)
 /* takes a new reference for the handle */
 int drm_gem_handle_new(drm_filep_t *fp, drm_gem_t *o, uint32_t *handle)
 {
-	for (;;) {
-		for (uint32_t i = 0; i < fp->nhandles; i++)
-			if (!fp->handles[i]) {
-				fp->handles[i] = o;
-				drm_gem_get(o);
-				*handle = i + 1;
-				return 0;
-			}
-		int e = slot_grow((void ***)&fp->handles, &fp->nhandles);
+	uint32_t i = fp->free_from;
+	while (i < fp->nhandles && fp->handles[i]) i++;
+	if (i == fp->nhandles) {
+		int e = drm_slot_grow((void ***)&fp->handles, &fp->nhandles);
 		if (e) return e;
 	}
+	fp->free_from = i;
+	if (drm_drv && drm_drv->handle_open) {
+		int e = drm_drv->handle_open(fp, i + 1, o);
+		if (e) return e;
+	}
+	fp->handles[i] = o;
+	fp->free_from = i + 1;
+	drm_gem_get(o);
+	*handle = i + 1;
+	return 0;
 }
 
 static int gem_handle_delete(drm_filep_t *fp, uint32_t h)
@@ -171,6 +261,7 @@ static int gem_handle_delete(drm_filep_t *fp, uint32_t h)
 	if (!o) return -EINVAL_;
 	if (drm_drv && drm_drv->handle_close) drm_drv->handle_close(fp, h, o);
 	fp->handles[h - 1] = NULL;
+	if (h - 1 < fp->free_from) fp->free_from = h - 1;
 	drm_gem_put(o);
 	return 0;
 }
@@ -251,15 +342,14 @@ static int drm_poll(vfs_file_t *f)
 }
 static struct poll_src *drm_poll_src(vfs_file_t *f) { return f->priv ? &((drm_filep_t *)f->priv)->wq : NULL; }
 
-/* a buffer or a fence that is always ready: nothing changes it */
-static struct poll_src *drm_poll_const(vfs_file_t *f) { (void)f; return NULL; }
+/* ── anonymous files: mappings and dma-buf here, syncobj and sync_file elsewhere ── */
 
-/* ── anonymous fds: dma-buf, syncobj, sync_file ─────────────────── */
-
-static int anon_fd(vfs_fops_t *fops, void *priv, uint64_t ino, int flags)
+/* one without a reference yet */
+static vfs_file_t *anon_file(vfs_fops_t *fops, void *priv, uint64_t ino, int flags)
 {
 	vfs_inode_t *in = kmalloc(sizeof(*in));
-	if (!in) return -ENOMEM_;
+	vfs_file_t *f = kmalloc(sizeof(*f));
+	if (!in || !f) { kfree(in); kfree(f); return NULL; }
 	memset(in, 0, sizeof(*in));
 	in->ino      = ino;
 	in->mode     = 0600;
@@ -267,91 +357,228 @@ static int anon_fd(vfs_fops_t *fops, void *priv, uint64_t ino, int flags)
 	in->refcount = 1;
 	in->fops     = fops;
 	in->priv     = priv;
-	vfs_file_t *f = kmalloc(sizeof(*f));
-	if (!f) { kfree(in); return -ENOMEM_; }
 	memset(f, 0, sizeof(*f));
 	f->inode    = in;
-	f->flags    = (flags & DRM_RDWR) ? O_RDWR : 0;
-	f->refcount = 0;                         /* fd_alloc takes the reference */
+	f->flags    = flags;
+	return f;
+}
+
+int drm_anon_fd(vfs_fops_t *fops, void *priv, uint64_t ino, int flags)
+{
+	vfs_file_t *f = anon_file(fops, priv, ino, (flags & DRM_RDWR) ? O_RDWR : 0);
+	if (!f) return -ENOMEM_;
 	process_t *p = task_current();
-	int fd = fd_alloc(p->fds, f);
-	if (fd < 0) { kfree(f); kfree(in); return fd; }
+	int fd = fd_alloc(p->fds, f);            /* takes the reference */
+	if (fd < 0) { kfree(f->inode); kfree(f); return fd; }
 	if (flags & DRM_CLOEXEC) fd_set_cloexec(p->fds, fd, 1);
 	return fd;
 }
 
-/* dma-buf: the object's pages, mappable and passable between processes */
+/* ── mappings ─────────────────────────────────────────────────── */
+
+/* A mapping through the card is one of a file of the buffer's own. It holds the
+ * buffer, through fork, mremap and a munmap of a part, whatever handle the program
+ * closes before it touches a page; and it holds the open card, as any mapping holds
+ * its file: the screen stays until the last mapping goes too. The fault path needs
+ * no lock: the pages of a buffer do not change. */
+static uint64_t object_page(const drm_gem_t *o, off_t off)
+{
+	if (off < 0 || (uint64_t)off >= o->size) return 0;
+	uint64_t phys = o->pages[(uint64_t)off / PAGE_SIZE];
+	pmm_hold((void *)phys);                  /* the mapping's */
+	return phys;
+}
+
+/* offsets are the card's where it came from one, else from the buffer's start */
+static uint64_t map_page(vfs_file_t *f, off_t off, int sw)
+{
+	const drm_gem_t *o = f->inode->priv;
+	(void)sw;
+	return object_page(o, f->priv ? off - (off_t)o->mmap_off : off);
+}
+
+static int map_close(vfs_file_t *f)
+{
+	mutex_lock(&drm_lock);
+	drm_gem_put(f->inode->priv);
+	mutex_unlock(&drm_lock);
+	f->inode->priv = NULL;                   /* the inode is freed with the file */
+	fput(f->priv);                           /* the card, if any */
+	return 0;
+}
+
+static vfs_fops_t map_fops = { .mmap_page = map_page, .close = map_close };
+
+vfs_file_t *drm_gem_file(drm_gem_t *o, uint64_t ino)
+{
+	vfs_file_t *f = anon_file(&map_fops, o, ino, O_RDWR);
+	if (!f) return NULL;
+	f->refcount = 1;
+	drm_gem_get(o);
+	return f;
+}
+
+/* mmap of the card fd: the buffer that off, from MAP_DUMB or a driver's own ioctl,
+ * is in. Where there is none the card is mapped itself, and has no pages. */
+static vfs_file_t *drm_mmap_file(vfs_file_t *card, uint64_t off, int *err)
+{
+	drm_filep_t *fp = card->priv;
+	drm_gem_t *o = NULL;
+	if (mutex_lock_killable(&drm_lock)) { *err = -EINTR_; return NULL; }
+	for (uint32_t i = 0; i < fp->nhandles && !o; i++) {
+		o = fp->handles[i];
+		if (o && (!o->mmap_off || off < o->mmap_off || off - o->mmap_off >= o->size)) o = NULL;
+	}
+	vfs_file_t *f = o ? drm_gem_file(o, card->inode->ino) : NULL;
+	mutex_unlock(&drm_lock);
+	*err = o ? -ENOMEM_ : 0;
+	if (!f) return NULL;
+	atomic_fetch_add32((volatile uint32_t *)&card->refcount, 1);
+	f->priv = card;
+	f->sdev = card->sdev;
+	/* lpath: the name for /proc/PID/maps. Not path, which says it was opened by that
+	 * name: its close would be an inotify event of the card's */
+	const char *name = card->lpath ? card->lpath : card->path;
+	f->lpath = kmalloc(strlen(name) + 1);
+	if (!f->lpath) { fput(f); return NULL; }
+	strcpy(f->lpath, name);
+	return f;
+}
+
+static uint64_t drm_mmap_page(vfs_file_t *f, off_t off, int sw) { (void)f; (void)off; (void)sw; return 0; }
+
+/* dma-buf: the object's pages, mappable and passable between processes. Its poll
+ * says when the GPU is done with them: for reading (POLLIN) once the writes are,
+ * for writing (POLLOUT) once everything is. */
+typedef struct { drm_fence_t *f; drm_fence_cb_t cb; struct poll_src *src; uint32_t event; } watch_t;
+typedef struct { drm_gem_t *o; struct poll_src src; watch_t watch[2]; } dmabuf_t;   /* for reading, for writing; under drm_lock */
 static vfs_fops_t dmabuf_fops;
-static vfs_fops_t syncobj_fops;
-static vfs_fops_t syncfile_fops;
 
 static uint64_t dmabuf_mmap_page(vfs_file_t *f, off_t off, int sw)
 {
 	(void)sw;
-	mutex_lock(&drm_lock);
-	drm_gem_t *o = f->inode->priv;
-	uint64_t phys = 0;
-	if (o && off >= 0 && (uint64_t)off < o->size) {
-		phys = o->pages[(uint64_t)off / PAGE_SIZE];
-		pmm_hold((void *)phys);
-	}
-	mutex_unlock(&drm_lock);
-	return phys;
+	dmabuf_t *b = f->inode->priv;            /* the mapping holds the file, and it the object */
+	return object_page(b->o, off);
 }
 
 static off_t dmabuf_seek(vfs_file_t *f, off_t off, int whence)
 {
-	drm_gem_t *o = f->inode->priv;
+	dmabuf_t *b = f->inode->priv;
 	off_t np;
 	if (whence == 0) np = off;
 	else if (whence == 1) np = f->pos + off;
-	else if (whence == 2) np = (off_t)(o ? o->size : 0) + off;
+	else if (whence == 2) np = (off_t)b->o->size + off;
 	else return -EINVAL_;
 	if (np < 0) return -EINVAL_;
 	f->pos = np;
 	return np;
 }
 
+static void watch_wake(drm_fence_t *f, drm_fence_cb_t *cb)
+{
+	(void)f;
+	watch_t *w = (watch_t *)((char *)cb - __builtin_offsetof(watch_t, cb));
+	poll_src_wake(w->src, w->event);
+}
+
+/* 1 when its wake was still to come */
+static int watch_end(watch_t *w)
+{
+	if (!w->f) return 0;
+	int waited = drm_fence_del_cb(w->f, &w->cb);
+	drm_fence_put(w->f);
+	w->f = NULL;
+	return waited;
+}
+
+/* Is the object free for the access; if not, pollers of the fd hear when it is. Asked
+ * anew after each wake: there may be other work on it by then, to hear of next. */
+static int watch_ready(dmabuf_t *b, int write)
+{
+	watch_t *w = &b->watch[write];
+	drm_fence_t *f;
+	if (drm_gem_fence(b->o, write, &f)) return 1;     /* no memory to watch with: an access waits by itself, a poll would for ever */
+	if (f && f == w->f) { drm_fence_put(f); return 0; }
+	int waited = watch_end(w);
+	if (f) {
+		w->f = f;
+		w->src = &b->src;
+		w->event = write ? POLLOUT : POLLIN;
+		if (!drm_fence_add_cb(f, &w->cb, watch_wake)) { drm_fence_want(f); return 0; }
+		watch_end(w);
+	}
+	if (waited) poll_src_wake(&b->src, write ? POLLOUT : POLLIN);   /* the fd's other pollers slept on the wake just taken away */
+	return 1;
+}
+
+static int dmabuf_poll(vfs_file_t *f)
+{
+	dmabuf_t *b = f->inode->priv;
+	mutex_lock(&drm_lock);
+	int r = (watch_ready(b, 0) ? POLLIN : 0) | (watch_ready(b, 1) ? POLLOUT : 0);
+	mutex_unlock(&drm_lock);
+	return r;
+}
+
+static struct poll_src *dmabuf_poll_src(vfs_file_t *f) { return &((dmabuf_t *)f->inode->priv)->src; }
+
 static int dmabuf_close(vfs_file_t *f)
 {
-	mutex_lock(&drm_lock);
-	drm_gem_put(f->inode->priv);
+	dmabuf_t *b = f->inode->priv;
 	f->inode->priv = NULL;               /* the inode is freed with the file */
+	mutex_lock(&drm_lock);
+	watch_end(&b->watch[0]);
+	watch_end(&b->watch[1]);
+	drm_gem_put(b->o);
 	mutex_unlock(&drm_lock);
+	kfree(b);
 	return 0;
 }
 
-static int syncfile_new(int flags);
-
-static int dmabuf_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
+static int dmabuf_ioctl(vfs_file_t *file, uint32_t cmd, uint64_t arg)
 {
-	(void)f;
+	dmabuf_t *b = file->inode->priv;
+	struct { uint32_t flags; int32_t fd; } a;
+	drm_fence_t *f;
+	int e, fd;
 	switch (cmd) {
-	case DMA_BUF_IOCTL_SYNC: {
+	case DMA_BUF_IOCTL_SYNC: {               /* READ 1, WRITE 2, END 4; pages are CPU-coherent: only the GPU's work to wait for */
 		uint64_t fl;
 		if (copy_from_user(&fl, (void *)(uintptr_t)arg, 8)) return -EFAULT_;
-		if (fl & ~7ULL) return -EINVAL_;  /* READ|WRITE|END: CPU-coherent, nothing to do */
-		return 0;
+		if (fl & ~7ULL) return -EINVAL_;
+		return (fl & 4) || !(fl & 3) ? 0 : drm_gem_wait(b->o, (fl & 2) != 0, DRM_FENCE_FOREVER);
 	}
 	case DMA_BUF_SET_NAME_A: case DMA_BUF_SET_NAME_B:
 		return 0;
-	case DMA_BUF_IOCTL_EXPORT_SYNC_FILE: {   /* no GPU work: every fence is signaled */
-		struct { uint32_t flags; int32_t fd; } a;
+	case DMA_BUF_IOCTL_EXPORT_SYNC_FILE:     /* what an access like this would wait for */
 		if (copy_from_user(&a, (void *)(uintptr_t)arg, sizeof(a))) return -EFAULT_;
 		if (!(a.flags & 3) || (a.flags & ~3u)) return -EINVAL_;
-		int fd = syncfile_new(DRM_CLOEXEC);
+		if (mutex_lock_killable(&drm_lock)) return -EINTR_;
+		e = drm_gem_fence(b->o, (a.flags & 2) != 0, &f);
+		mutex_unlock(&drm_lock);
+		if (e) return e;
+		if (!f) f = drm_fence_none();
+		fd = drm_fence_fd(f);
+		drm_fence_put(f);
 		if (fd < 0) return fd;
 		a.fd = fd;
-		if (copy_to_user((void *)(uintptr_t)arg, &a, sizeof(a))) return -EFAULT_;
-		return 0;
-	}
-	case DMA_BUF_IOCTL_IMPORT_SYNC_FILE:
-		return 0;
+		return copy_to_user((void *)(uintptr_t)arg, &a, sizeof(a)) ? -EFAULT_ : 0;
+	case DMA_BUF_IOCTL_IMPORT_SYNC_FILE:     /* later accesses wait for this one too */
+		if (copy_from_user(&a, (void *)(uintptr_t)arg, sizeof(a))) return -EFAULT_;
+		if (!(a.flags & 3) || (a.flags & ~3u)) return -EINVAL_;
+		f = drm_fence_from_fd(a.fd);
+		if (!f) return -EINVAL_;
+		if (mutex_lock_killable(&drm_lock)) e = -EINTR_;
+		else {
+			e = drm_gem_use_reserve(b->o);
+			if (!e) drm_gem_use(b->o, f, (a.flags & 2) != 0);
+			mutex_unlock(&drm_lock);
+		}
+		drm_fence_put(f);
+		return e;
 	}
 	return -ENOTTY_;
 }
-
-static int dmabuf_poll(vfs_file_t *f) { (void)f; return POLLIN | POLLOUT; }
 
 static vfs_fops_t dmabuf_fops = {
 	.mmap_page = dmabuf_mmap_page,
@@ -359,7 +586,7 @@ static vfs_fops_t dmabuf_fops = {
 	.close     = dmabuf_close,
 	.ioctl     = dmabuf_ioctl,
 	.poll      = dmabuf_poll,
-	.poll_src  = drm_poll_const,
+	.poll_src  = dmabuf_poll_src,
 };
 
 /* ── the card / render fd ────────────────────────────────────── */
@@ -381,8 +608,6 @@ static int drm_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 	return 0;
 }
 
-static void syncobj_put(drm_syncobj_t *s) { if (s && !--s->refcount) kfree(s); }
-
 static int drm_close(vfs_file_t *f)
 {
 	drm_filep_t *fp = f->priv;
@@ -397,8 +622,7 @@ static int drm_close(vfs_file_t *f)
 	while (q) { drm_pending_t *n = q->next; kfree(q); q = n; }
 	for (uint32_t i = 0; i < fp->nhandles; i++) drm_gem_put(fp->handles[i]);
 	kfree(fp->handles);
-	for (uint32_t i = 0; i < fp->nsyncobjs; i++) syncobj_put(fp->syncobjs[i]);
-	kfree(fp->syncobjs);
+	drm_syncobj_file_close(fp);
 	if (drm_master == fp) drm_master = NULL;
 	mutex_unlock(&drm_lock);
 	f->priv = NULL;
@@ -406,24 +630,42 @@ static int drm_close(vfs_file_t *f)
 	return 0;
 }
 
-/* dumb buffers on the card fd: offset from MAP_DUMB, the page with a ref for the map */
-static uint64_t drm_mmap_page(vfs_file_t *f, off_t off, int sw)
+/* ── a program's memory ──────────────────────────────────────── */
+
+/* It is never touched while drm_lock is held: a page of it can take any time to come. */
+
+typedef struct give { struct give *next; uint64_t to; size_t n; uint8_t data[]; } give_t;
+static give_t *gives;                        /* of the call that holds drm_lock */
+
+int drm_fetch(void *to, uint64_t from, size_t n)
 {
-	(void)sw;
-	drm_filep_t *fp = f->priv;
-	if (!fp || off < 0) return 0;
-	uint64_t phys = 0, u = (uint64_t)off;
-	mutex_lock(&drm_lock);
-	for (uint32_t i = 0; i < fp->nhandles; i++) {
-		drm_gem_t *o = fp->handles[i];
-		if (o && o->mmap_off && u >= o->mmap_off && u < o->mmap_off + o->size) {
-			phys = o->pages[(u - o->mmap_off) / PAGE_SIZE];
-			pmm_hold((void *)phys);
-			break;
-		}
-	}
 	mutex_unlock(&drm_lock);
-	return phys;
+	int e = n && copy_from_user(to, (void *)(uintptr_t)from, n) ? -EFAULT_ : 0;
+	mutex_lock(&drm_lock);
+	return e;
+}
+
+int drm_give(uint64_t to, const void *from, size_t n)
+{
+	if (!n) return 0;
+	give_t *g = kmalloc(sizeof(*g) + n);
+	if (!g) return -ENOMEM_;
+	*g = (give_t){ .next = gives, .to = to, .n = n };
+	memcpy(g->data, from, n);
+	gives = g;
+	return 0;
+}
+
+/* the call is over (its result: r) and drm_lock is free */
+static int gives_out(give_t *g, int r)
+{
+	while (g) {
+		give_t *n = g->next;
+		if (r >= 0 && copy_to_user((void *)(uintptr_t)g->to, g->data, g->n)) r = -EFAULT_;
+		kfree(g);
+		g = n;
+	}
+	return r;
 }
 
 /* ── core ioctls ─────────────────────────────────────────────── */
@@ -431,7 +673,8 @@ static uint64_t drm_mmap_page(vfs_file_t *f, off_t off, int sw)
 static int put_str(uint64_t uptr, uint64_t *ulen, const char *s)
 {
 	uint64_t n = strlen(s), c = *ulen < n ? *ulen : n;
-	if (c && uptr && copy_to_user((void *)(uintptr_t)uptr, s, c)) return -EFAULT_;
+	int e = uptr ? drm_give(uptr, s, c) : 0;
+	if (e) return e;
 	*ulen = n;
 	return 0;
 }
@@ -441,9 +684,9 @@ static int ioc_version(drm_filep_t *fp, void *d)
 	(void)fp;
 	struct drm_version *v = d;
 	const drm_display_t *hw = drm_display();
-	v->version_major = 1;
-	v->version_minor = hw ? hw->version_minor : 0;
-	v->version_patchlevel = 0;
+	v->version_major = hw ? (int)hw->version_major : 1;
+	v->version_minor = hw ? (int)hw->version_minor : 0;
+	v->version_patchlevel = hw ? (int)hw->version_patch : 0;
 	int e;
 	if ((e = put_str(v->name, &v->name_len, drm_driver_name))) return e;
 	if ((e = put_str(v->date, &v->date_len, "20261108"))) return e;
@@ -482,15 +725,16 @@ static int ioc_set_version(drm_filep_t *fp, void *d)
 {
 	(void)fp;
 	struct drm_set_version *v = d;
-	int dd_minor = drm_display() ? (int)drm_display()->version_minor : 0;
+	const drm_display_t *hw = drm_display();
+	int dd_major = hw ? (int)hw->version_major : 1, dd_minor = hw ? (int)hw->version_minor : 0;
 	int e = 0;
 	if (v->di_major != -1) {
 		if (v->di_major != 1 || v->di_minor < 0 || v->di_minor > 4) e = -EINVAL_;
 		else if (v->di_minor >= 1) busid_set = 1;
 	}
-	if (!e && v->dd_major != -1 && (v->dd_major != 1 || v->dd_minor < 0 || v->dd_minor > dd_minor)) e = -EINVAL_;
+	if (!e && v->dd_major != -1 && (v->dd_major != dd_major || v->dd_minor < 0 || v->dd_minor > dd_minor)) e = -EINVAL_;
 	v->di_major = 1; v->di_minor = 4;
-	v->dd_major = 1; v->dd_minor = dd_minor;
+	v->dd_major = dd_major; v->dd_minor = dd_minor;
 	return e;
 }
 
@@ -536,7 +780,7 @@ static int ioc_get_cap(drm_filep_t *fp, void *d)
 	case DRM_CAP_DUMB_PREFER_SHADOW:   c->value = 0; break;   /* dumb maps are cached RAM */
 	case DRM_CAP_PRIME:                c->value = DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT; break;
 	case DRM_CAP_TIMESTAMP_MONOTONIC:  c->value = 1; break;
-	case DRM_CAP_ASYNC_PAGE_FLIP:      c->value = 0; break;
+	case DRM_CAP_ASYNC_PAGE_FLIP:      c->value = (uint64_t)drm_kms_async(); break;
 	case DRM_CAP_CURSOR_WIDTH:         c->value = 64; break;
 	case DRM_CAP_CURSOR_HEIGHT:        c->value = 64; break;
 	case DRM_CAP_ADDFB2_MODIFIERS:     c->value = 1; break;
@@ -576,7 +820,7 @@ static int ioc_gem_flink(drm_filep_t *fp, void *d)
 	struct drm_gem_flink *a = d;
 	drm_gem_t *o = drm_gem_lookup(fp, a->handle);
 	if (!o) return -ENOENT_;
-	if (!o->name) o->name = gem_next_name++;
+	if (!o->name) { o->name = gem_next_name++; o->next = gem_named; gem_named = o; }
 	a->name = o->name;
 	return 0;
 }
@@ -585,7 +829,7 @@ static int ioc_gem_open(drm_filep_t *fp, void *d)
 {
 	struct drm_gem_open *a = d;
 	if (!a->name) return -ENOENT_;
-	for (drm_gem_t *o = gem_all; o; o = o->next)
+	for (drm_gem_t *o = gem_named; o; o = o->next)
 		if (o->name == a->name) {
 			int e = drm_gem_handle_new(fp, o, &a->handle);
 			if (e) return e;
@@ -605,6 +849,7 @@ static int ioc_create_dumb(drm_filep_t *fp, void *d)
 	uint64_t size = (pitch * c->height + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
 	drm_gem_t *o = drm_gem_alloc(size);
 	if (!o) return -ENOMEM_;
+	o->stride = (uint32_t)pitch;             /* before the driver sees it (handle_open) */
 	uint32_t h;
 	int e = drm_gem_handle_new(fp, o, &h);
 	drm_gem_put(o);                          /* the handle holds it now */
@@ -642,9 +887,14 @@ static int ioc_prime_handle_to_fd(drm_filep_t *fp, void *d)
 	if (a->flags & ~(uint32_t)(DRM_CLOEXEC | DRM_RDWR)) return -EINVAL_;
 	drm_gem_t *o = drm_gem_lookup(fp, a->handle);
 	if (!o) return -ENOENT_;
+	dmabuf_t *b = kmalloc(sizeof(*b));
+	if (!b) return -ENOMEM_;
+	memset(b, 0, sizeof(*b));
+	poll_src_init(&b->src);
+	b->o = o;
+	int fd = drm_anon_fd(&dmabuf_fops, b, 0xdb000000ULL + (uint64_t)(uintptr_t)o / 64, (int)a->flags);
+	if (fd < 0) { kfree(b); return fd; }
 	drm_gem_get(o);
-	int fd = anon_fd(&dmabuf_fops, o, 0xdb000000ULL + (uint64_t)(uintptr_t)o / 64, (int)a->flags);
-	if (fd < 0) { drm_gem_put(o); return fd; }
 	a->fd = fd;
 	return 0;
 }
@@ -658,7 +908,7 @@ static int ioc_prime_fd_to_handle(drm_filep_t *fp, void *d)
 	int e = -EINVAL_;
 	if (mutex_lock_killable(&drm_lock)) { e = -EINTR_; goto out; }
 	if (f->inode && f->inode->fops == &dmabuf_fops && f->inode->priv) {
-		drm_gem_t *o = f->inode->priv;
+		drm_gem_t *o = ((dmabuf_t *)f->inode->priv)->o;
 		uint32_t h = gem_handle_of(fp, o);
 		e = h ? 0 : drm_gem_handle_new(fp, o, &h);
 		if (!e) a->handle = h;
@@ -669,293 +919,9 @@ out:
 	return e;
 }
 
-/* ── syncobj ─────────────────────────────────────────────────── */
-/* No engine runs work yet, so a fence is either there and signaled or not there.
- * Binary objects keep "signaled", timelines the highest signaled point. */
-
-static wait_queue_t syncobj_wq = WAIT_QUEUE_INIT;
-
-static drm_syncobj_t *syncobj_lookup(drm_filep_t *fp, uint32_t h)
-{
-	if (!h || h > fp->nsyncobjs) return NULL;
-	return fp->syncobjs[h - 1];
-}
-
-/* for drivers: a file's syncobj, and signaling one (binary, or a timeline point) */
-drm_syncobj_t *drm_syncobj_find(drm_filep_t *fp, uint32_t h) { return syncobj_lookup(fp, h); }
-void drm_syncobj_signal(drm_syncobj_t *s, uint64_t point)
-{
-	if (point > s->point) s->point = point;
-	s->signaled = 1;
-	wake_up(&syncobj_wq);
-}
-
-static int syncobj_handle_new(drm_filep_t *fp, drm_syncobj_t *s, uint32_t *h)
-{
-	for (;;) {
-		for (uint32_t i = 0; i < fp->nsyncobjs; i++)
-			if (!fp->syncobjs[i]) { fp->syncobjs[i] = s; s->refcount++; *h = i + 1; return 0; }
-		int e = slot_grow((void ***)&fp->syncobjs, &fp->nsyncobjs);
-		if (e) return e;
-	}
-}
-
-static int ioc_syncobj_create(drm_filep_t *fp, void *d)
-{
-	struct drm_syncobj_create *c = d;
-	if (c->flags & ~(uint32_t)DRM_SYNCOBJ_CREATE_SIGNALED) return -EINVAL_;
-	drm_syncobj_t *s = kmalloc(sizeof(*s));
-	if (!s) return -ENOMEM_;
-	memset(s, 0, sizeof(*s));
-	s->signaled = (c->flags & DRM_SYNCOBJ_CREATE_SIGNALED) != 0;
-	int e = syncobj_handle_new(fp, s, &c->handle);
-	if (e) { kfree(s); return e; }
-	return 0;
-}
-
-static int ioc_syncobj_destroy(drm_filep_t *fp, void *d)
-{
-	struct drm_syncobj_destroy *c = d;
-	drm_syncobj_t *s = syncobj_lookup(fp, c->handle);
-	if (!s || c->pad) return -EINVAL_;
-	fp->syncobjs[c->handle - 1] = NULL;
-	syncobj_put(s);
-	return 0;
-}
-
-static int syncfile_poll(vfs_file_t *f) { (void)f; return POLLIN; }
-
-static int syncfile_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
-{
-	(void)f;
-	if (cmd == SYNC_IOC_FILE_INFO) {
-		struct { char name[32]; int32_t status; uint32_t flags, num_fences, pad; uint64_t info; } i;
-		if (copy_from_user(&i, (void *)(uintptr_t)arg, sizeof(i))) return -EFAULT_;
-		memset(i.name, 0, sizeof(i.name));
-		memcpy(i.name, "ranix", 6);
-		i.status = 1;                        /* signaled */
-		i.num_fences = 0;
-		return copy_to_user((void *)(uintptr_t)arg, &i, sizeof(i)) ? -EFAULT_ : 0;
-	}
-	if (cmd == SYNC_IOC_MERGE) {
-		struct { char name[32]; int32_t fd2, fence; uint32_t flags, pad; } m;
-		if (copy_from_user(&m, (void *)(uintptr_t)arg, sizeof(m))) return -EFAULT_;
-		int fd = syncfile_new(DRM_CLOEXEC);
-		if (fd < 0) return fd;
-		m.fence = fd;
-		return copy_to_user((void *)(uintptr_t)arg, &m, sizeof(m)) ? -EFAULT_ : 0;
-	}
-	return -ENOTTY_;
-}
-
-static int syncfile_close(vfs_file_t *f) { f->inode->priv = NULL; return 0; }
-
-static vfs_fops_t syncfile_fops = {
-	.poll  = syncfile_poll,
-	.poll_src = drm_poll_const,
-	.ioctl = syncfile_ioctl,
-	.close = syncfile_close,
-};
-
-static uint64_t syncfile_ino = 0x5f000000ULL;
-static int syncfile_new(int flags) { return anon_fd(&syncfile_fops, NULL, syncfile_ino++, flags); }
-int drm_syncfile_new(void) { return syncfile_new(DRM_CLOEXEC); }
-int drm_is_syncfile(vfs_file_t *f) { return f && f->inode && f->inode->fops == &syncfile_fops; }
-
-static int syncobjfd_close(vfs_file_t *f)
-{
-	mutex_lock(&drm_lock);
-	syncobj_put(f->inode->priv);
-	f->inode->priv = NULL;
-	mutex_unlock(&drm_lock);
-	return 0;
-}
-
-static vfs_fops_t syncobj_fops = { .no_poll = 1, .close = syncobjfd_close };
-
-static int ioc_syncobj_handle_to_fd(drm_filep_t *fp, void *d)
-{
-	struct drm_syncobj_handle *a = d;
-	if (a->pad || (a->flags & ~(uint32_t)DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE)) return -EINVAL_;
-	drm_syncobj_t *s = syncobj_lookup(fp, a->handle);
-	if (!s) return -ENOENT_;
-	int fd;
-	if (a->flags & DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE) {
-		if (!s->signaled) return -EINVAL_;   /* no fence to export */
-		fd = syncfile_new(DRM_CLOEXEC);
-	} else {
-		s->refcount++;
-		fd = anon_fd(&syncobj_fops, s, 0x5e000000ULL + (uint64_t)(uintptr_t)s / 64, DRM_CLOEXEC | DRM_RDWR);
-		if (fd < 0) s->refcount--;
-	}
-	if (fd < 0) return fd;
-	a->fd = fd;
-	return 0;
-}
-
-/* without drm_lock, like the PRIME import */
-static int ioc_syncobj_fd_to_handle(drm_filep_t *fp, void *d)
-{
-	struct drm_syncobj_handle *a = d;
-	if (a->pad || (a->flags & ~(uint32_t)DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE)) return -EINVAL_;
-	vfs_file_t *f = fget(task_current()->fds, a->fd);
-	if (!f) return -EINVAL_;
-	int e = -EINVAL_;
-	if (mutex_lock_killable(&drm_lock)) { e = -EINTR_; goto out; }
-	if (a->flags & DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE) {
-		drm_syncobj_t *s = syncobj_lookup(fp, a->handle);
-		if (s && f->inode->fops == &syncfile_fops) { s->signaled = 1; e = 0; }
-		else if (!s) e = -ENOENT_;
-	} else if (f->inode->fops == &syncobj_fops && f->inode->priv) {
-		e = syncobj_handle_new(fp, f->inode->priv, &a->handle);
-	}
-	mutex_unlock(&drm_lock);
-out:
-	fput(f);
-	if (!e) wake_up(&syncobj_wq);
-	return e;
-}
-
-static int syncobj_array(drm_filep_t *fp, uint64_t uh, uint32_t n, drm_syncobj_t **out)
-{
-	if (!n || n > SYNCOBJ_MAX) return -EINVAL_;
-	for (uint32_t i = 0; i < n; i++) {
-		uint32_t h;
-		if (copy_from_user(&h, (void *)(uintptr_t)(uh + i * 4ULL), 4)) return -EFAULT_;
-		out[i] = syncobj_lookup(fp, h);
-		if (!out[i]) return -ENOENT_;
-	}
-	return 0;
-}
-
-static int ioc_syncobj_reset(drm_filep_t *fp, void *d)
-{
-	struct drm_syncobj_array *a = d;
-	if (a->pad || a->count_handles > SYNCOBJ_MAX) return -EINVAL_;
-	drm_syncobj_t *s[SYNCOBJ_MAX];
-	int e = syncobj_array(fp, a->handles, a->count_handles, s);
-	if (e) return e;
-	for (uint32_t i = 0; i < a->count_handles; i++) s[i]->signaled = 0;
-	return 0;
-}
-
-static int ioc_syncobj_signal(drm_filep_t *fp, void *d)
-{
-	struct drm_syncobj_array *a = d;
-	if (a->pad || a->count_handles > SYNCOBJ_MAX) return -EINVAL_;
-	drm_syncobj_t *s[SYNCOBJ_MAX];
-	int e = syncobj_array(fp, a->handles, a->count_handles, s);
-	if (e) return e;
-	for (uint32_t i = 0; i < a->count_handles; i++) s[i]->signaled = 1;
-	wake_up(&syncobj_wq);
-	return 0;
-}
-
-static int ioc_syncobj_timeline_signal(drm_filep_t *fp, void *d)
-{
-	struct drm_syncobj_timeline_array *a = d;
-	if (a->flags || a->count_handles > SYNCOBJ_MAX) return -EINVAL_;
-	drm_syncobj_t *s[SYNCOBJ_MAX];
-	int e = syncobj_array(fp, a->handles, a->count_handles, s);
-	if (e) return e;
-	for (uint32_t i = 0; i < a->count_handles; i++) {
-		uint64_t pt;
-		if (copy_from_user(&pt, (void *)(uintptr_t)(a->points + i * 8ULL), 8)) return -EFAULT_;
-		if (pt > s[i]->point) s[i]->point = pt;
-		s[i]->signaled = 1;
-	}
-	wake_up(&syncobj_wq);
-	return 0;
-}
-
-static int ioc_syncobj_query(drm_filep_t *fp, void *d)
-{
-	struct drm_syncobj_timeline_array *a = d;
-	if ((a->flags & ~(uint32_t)DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED) || a->count_handles > SYNCOBJ_MAX) return -EINVAL_;
-	drm_syncobj_t *s[SYNCOBJ_MAX];
-	int e = syncobj_array(fp, a->handles, a->count_handles, s);
-	if (e) return e;
-	for (uint32_t i = 0; i < a->count_handles; i++)
-		if (copy_to_user((void *)(uintptr_t)(a->points + i * 8ULL), &s[i]->point, 8)) return -EFAULT_;
-	return 0;
-}
-
-static int syncobj_done(drm_syncobj_t *s, uint64_t pt)
-{
-	return pt ? s->point >= pt : s->signaled;
-}
-
-static int ioc_syncobj_transfer(drm_filep_t *fp, void *d)
-{
-	struct drm_syncobj_transfer *t = d;
-	if (t->pad) return -EINVAL_;
-	drm_syncobj_t *src = syncobj_lookup(fp, t->src_handle), *dst = syncobj_lookup(fp, t->dst_handle);
-	if (!src || !dst) return -ENOENT_;
-	if (!syncobj_done(src, t->src_point)) return -EINVAL_;   /* nothing pending can exist */
-	if (t->dst_point) { if (t->dst_point > dst->point) dst->point = t->dst_point; }
-	dst->signaled = 1;
-	wake_up(&syncobj_wq);
-	return 0;
-}
-
-/* WAIT and TIMELINE_WAIT, without drm_lock while sleeping */
-static int syncobj_wait_common(drm_filep_t *fp, uint64_t uh, uint64_t upts, uint32_t n,
-                               int64_t timeout, uint32_t flags, uint32_t *first)
-{
-	if (!n || n > SYNCOBJ_MAX) return -EINVAL_;
-	if (flags & ~0xfu) return -EINVAL_;
-	drm_syncobj_t **s = kmalloc(n * (sizeof(drm_syncobj_t *) + sizeof(uint64_t)));
-	if (!s) return -ENOMEM_;
-	uint64_t *pts = (uint64_t *)(s + n);
-	if (mutex_lock_killable(&drm_lock)) { kfree(s); return -EINTR_; }
-	int e = syncobj_array(fp, uh, n, s);
-	for (uint32_t i = 0; !e && i < n; i++) {
-		pts[i] = 0;
-		if (upts && copy_from_user(&pts[i], (void *)(uintptr_t)(upts + i * 8ULL), 8)) e = -EFAULT_;
-	}
-	if (!e) for (uint32_t i = 0; i < n; i++) s[i]->refcount++;
-	mutex_unlock(&drm_lock);
-	if (e) { kfree(s); return e; }
-	int all = (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL) != 0;
-	int submit = (flags & (DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE)) != 0;
-	int r = -ETIME_;
-	/* a binary object without a fence fails at once unless the caller waits for submit */
-	if (!submit) for (uint32_t i = 0; i < n; i++)
-		if (!syncobj_done(s[i], pts[i])) { r = -EINVAL_; goto out; }
-	for (;;) {
-		uint32_t done = 0, fsig = n;
-		for (uint32_t i = 0; i < n; i++)
-			if (syncobj_done(s[i], pts[i])) { done++; if (fsig == n) fsig = i; }
-		if (all ? done == n : done > 0) { *first = fsig == n ? 0 : fsig; r = 0; break; }
-		if (timeout <= 0 || (uint64_t)timeout <= drm_now_ns()) { r = -ETIME_; break; }
-		task_sleep_until(kernel_ticks + 1);
-		if (task_has_actionable_signal()) { r = -EINTR_; break; }
-	}
-out:
-	mutex_lock(&drm_lock);
-	for (uint32_t i = 0; i < n; i++) syncobj_put(s[i]);
-	mutex_unlock(&drm_lock);
-	kfree(s);
-	return r;
-}
-
-static int ioc_syncobj_wait(drm_filep_t *fp, void *d)
-{
-	struct drm_syncobj_wait *w = d;
-	return syncobj_wait_common(fp, w->handles, 0, w->count_handles, w->timeout_nsec, w->flags, &w->first_signaled);
-}
-
-static int ioc_syncobj_timeline_wait(drm_filep_t *fp, void *d)
-{
-	struct drm_syncobj_timeline_wait *w = d;
-	return syncobj_wait_common(fp, w->handles, w->points, w->count_handles, w->timeout_nsec, w->flags, &w->first_signaled);
-}
-
 static int ioc_atomic(drm_filep_t *fp, void *d) { (void)fp; (void)d; return -EOPNOTSUPP_; }
 
 /* ── dispatch ────────────────────────────────────────────────── */
-
-const drm_driver_t *drm_drv;   /* the hardware driver's ioctls (i915), or none */
 
 #define D(nr, st, fl, f) [nr] = { sizeof(st), fl, f }
 static const drm_ioctl_desc_t drm_ioctls[256] = {
@@ -1007,17 +973,17 @@ static const drm_ioctl_desc_t drm_ioctls[256] = {
 	D(DRM_NR_MODE_ATOMIC,       uint64_t,                  F_CARD, ioc_atomic),
 	D(DRM_NR_MODE_CREATEPROPBLOB, struct drm_mode_create_blob, F_CARD, drm_ioctl_createpropblob),
 	D(DRM_NR_MODE_DESTROYPROPBLOB, struct drm_mode_destroy_blob, F_CARD, drm_ioctl_destroypropblob),
-	D(DRM_NR_SYNCOBJ_CREATE,    struct drm_syncobj_create,  F_RENDER, ioc_syncobj_create),
-	D(DRM_NR_SYNCOBJ_DESTROY,   struct drm_syncobj_destroy, F_RENDER, ioc_syncobj_destroy),
-	D(DRM_NR_SYNCOBJ_HANDLE_TO_FD, struct drm_syncobj_handle, F_RENDER, ioc_syncobj_handle_to_fd),
-	D(DRM_NR_SYNCOBJ_FD_TO_HANDLE, struct drm_syncobj_handle, F_RENDER | F_NOLOCK, ioc_syncobj_fd_to_handle),
-	D(DRM_NR_SYNCOBJ_WAIT,      struct drm_syncobj_wait,    F_RENDER | F_NOLOCK, ioc_syncobj_wait),
-	D(DRM_NR_SYNCOBJ_RESET,     struct drm_syncobj_array,   F_RENDER, ioc_syncobj_reset),
-	D(DRM_NR_SYNCOBJ_SIGNAL,    struct drm_syncobj_array,   F_RENDER, ioc_syncobj_signal),
-	D(DRM_NR_SYNCOBJ_TIMELINE_WAIT, struct drm_syncobj_timeline_wait, F_RENDER | F_NOLOCK, ioc_syncobj_timeline_wait),
-	D(DRM_NR_SYNCOBJ_QUERY,     struct drm_syncobj_timeline_array, F_RENDER, ioc_syncobj_query),
-	D(DRM_NR_SYNCOBJ_TRANSFER,  struct drm_syncobj_transfer, F_RENDER, ioc_syncobj_transfer),
-	D(DRM_NR_SYNCOBJ_TIMELINE_SIGNAL, struct drm_syncobj_timeline_array, F_RENDER, ioc_syncobj_timeline_signal),
+	D(DRM_NR_SYNCOBJ_CREATE,    struct drm_syncobj_create,  F_RENDER, drm_ioctl_syncobj_create),
+	D(DRM_NR_SYNCOBJ_DESTROY,   struct drm_syncobj_destroy, F_RENDER, drm_ioctl_syncobj_destroy),
+	D(DRM_NR_SYNCOBJ_HANDLE_TO_FD, struct drm_syncobj_handle, F_RENDER, drm_ioctl_syncobj_handle_to_fd),
+	D(DRM_NR_SYNCOBJ_FD_TO_HANDLE, struct drm_syncobj_handle, F_RENDER | F_NOLOCK, drm_ioctl_syncobj_fd_to_handle),
+	D(DRM_NR_SYNCOBJ_WAIT,      struct drm_syncobj_wait,    F_RENDER | F_NOLOCK, drm_ioctl_syncobj_wait),
+	D(DRM_NR_SYNCOBJ_RESET,     struct drm_syncobj_array,   F_RENDER, drm_ioctl_syncobj_reset),
+	D(DRM_NR_SYNCOBJ_SIGNAL,    struct drm_syncobj_array,   F_RENDER, drm_ioctl_syncobj_signal),
+	D(DRM_NR_SYNCOBJ_TIMELINE_WAIT, struct drm_syncobj_timeline_wait, F_RENDER | F_NOLOCK, drm_ioctl_syncobj_timeline_wait),
+	D(DRM_NR_SYNCOBJ_QUERY,     struct drm_syncobj_timeline_array, F_RENDER, drm_ioctl_syncobj_query),
+	D(DRM_NR_SYNCOBJ_TRANSFER,  struct drm_syncobj_transfer, F_RENDER, drm_ioctl_syncobj_transfer),
+	D(DRM_NR_SYNCOBJ_TIMELINE_SIGNAL, struct drm_syncobj_timeline_array, F_RENDER, drm_ioctl_syncobj_timeline_signal),
 };
 
 static int drm_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
@@ -1052,7 +1018,10 @@ static int drm_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
 			if (!drm_master) drm_master = fp;
 		}
 		r = ((dsc->flags & F_MASTER) && drm_master != fp) ? -EACCES_ : dsc->fn(fp, kbuf);
+		give_t *g = gives;
+		gives = NULL;
 		mutex_unlock(&drm_lock);
+		r = gives_out(g, r);
 	}
 	if ((dir & DRM_IOC_READ) && n && copy_to_user((void *)(uintptr_t)arg, kbuf, n)) return -EFAULT_;
 	return r;
@@ -1065,6 +1034,7 @@ static vfs_fops_t drm_fops = {
 	.poll      = drm_poll,
 	.poll_src  = drm_poll_src,
 	.ioctl     = drm_ioctl,
+	.mmap_file = drm_mmap_file,
 	.mmap_page = drm_mmap_page,
 };
 
@@ -1086,6 +1056,11 @@ void drm_init(void)
 		if (drm_pci_found && hw->sysfs_driver && strncmp(hw->sysfs_driver, "pci/drivers/", 12) == 0)
 			pci_set_driver(b, dv, fn, hw->sysfs_driver + 12);
 	}
+#if IS_ENABLED(CONFIG_DRM_I915_MOCK)
+	strcpy(drm_driver_name, "i915");
+	drm_drv = ranix_i915_mock();
+#endif
+	drm_kms_start();
 	drm_ready = 1;
 	devfs_register_device_gid("dri/card0", S_IFCHR | 0660, DEVFS_GID_VIDEO, (DRM_MAJOR << 8) | 0, &drm_fops);
 	devfs_register_device_gid("dri/renderD128", S_IFCHR | 0660, DEVFS_GID_VIDEO, (DRM_MAJOR << 8) | DRM_MINOR_RENDER, &drm_fops);

@@ -874,6 +874,11 @@ check "c-getfbperm"   "OK"  "$(timeout 30 /bin/test_getfbperm 2>/dev/null | last
 check "c-i915"       "OK"  "$(timeout 60 /bin/test_i915 2>/dev/null | last)"
 # virtio-gpu KMS back end (the VM has -device virtio-gpu-pci,xres=1280,yres=720; OK without one)
 check "c-virtio-gpu" "OK"  "$(timeout 40 /bin/test_virtio_gpu 1280x720 2>/dev/null | last)"
+check "c-drmargs"    "OK"  "$(timeout 60 /bin/test_drmargs 2>/dev/null | last)"
+check "c-drmmap"     "OK"  "$(timeout 60 /bin/test_drmmap 2>/dev/null | last)"
+check "c-drmsync"    "OK"  "$(timeout 60 /bin/test_drmsync 1 2>/dev/null | last)"
+# 3D: only with TEST_GPU='-device virtio-gpu-gl-pci -display egl-headless'; else that it is refused
+check "c-virgl"      "OK"  "$(timeout 90 /bin/test_virgl 2>/dev/null | last)"
 check "c-thermal"    "OK"  "$(timeout 8 /bin/test_thermal 2>/dev/null)"
 check "c-casper-ec"  "OK"  "$(timeout 8 /bin/test_casper_ec 2>/dev/null)"
 check "c-mmap"       "OK"  "$(timeout 8 /bin/test_mmap 2>/dev/null)"

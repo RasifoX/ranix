@@ -756,14 +756,18 @@ static int ioc_execbuffer2(drm_filep_t *fp, void *d)
 				if (kloop_should_stop()) { e = -EINTR_; break; }
 				drm_syncobj_t *s = drm_syncobj_find(fp, fen[i].handle);
 				if (!s) e = -ENOENT_;
-				else if ((fen[i].flags & I915_EXEC_FENCE_WAIT) && !s->signaled) e = -EINVAL_;
+				else if (fen[i].flags & I915_EXEC_FENCE_WAIT) {
+					drm_fence_t *in = drm_syncobj_fence(s, 0);
+					if (!in) e = -EINVAL_;
+					drm_fence_put(in);
+				}
 			}
 		}
 	}
 	if (!e && (eb->flags & I915_EXEC_FENCE_IN)) {
-		vfs_file_t *ff = fget(task_current()->fds, (int)(uint32_t)eb->rsvd2);
-		if (!ff) e = -EINVAL_;
-		else { if (!drm_is_syncfile(ff)) e = -EINVAL_; fput(ff); }
+		drm_fence_t *in = drm_fence_from_fd((int)(uint32_t)eb->rsvd2);
+		if (!in) e = -EINVAL_;
+		drm_fence_put(in);
 	}
 
 	uint32_t bi = (eb->flags & I915_EXEC_BATCH_FIRST) ? 0 : n - 1;
@@ -782,18 +786,20 @@ static int ioc_execbuffer2(drm_filep_t *fp, void *d)
 
 	if (must_wait) {                       /* signal only finished work: wait for it */
 		int we = gt_wait_seqno(seq, -1);
+		drm_fence_t *none = drm_fence_none();
 		mutex_lock(&drm_lock);
 		for (uint32_t i = 0; i < nfen; i++)
 			if (fen[i].flags & I915_EXEC_FENCE_SIGNAL) {
 				drm_syncobj_t *s = drm_syncobj_find(fp, fen[i].handle);
-				if (s && !we) drm_syncobj_signal(s, 0);
+				if (s && !we) drm_syncobj_attach(s, 0, none);
 			}
 		mutex_unlock(&drm_lock);
 		if (!we && (eb->flags & I915_EXEC_FENCE_OUT)) {
-			int fd = drm_syncfile_new();
+			int fd = drm_fence_fd(none);
 			if (fd < 0) e = fd;
 			else eb->rsvd2 = (eb->rsvd2 & 0xffffffffULL) | ((uint64_t)(uint32_t)fd << 32);
 		}
+		drm_fence_put(none);
 		if (we == -EIO_) e = -EIO_;
 	}
 	kfree(fen);

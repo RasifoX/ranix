@@ -281,6 +281,11 @@ Transmit report setting of the rtw8723 driver.
 .BI enetsw.mac= MAC ", enetsw.loopback=" PORT
 Router switch: the board's address from the loader, a port in loopback for
 tests.
+.TP
+.BI virtio_gpu.virgl=off
+Do not use the 3D of a virtual machine's graphics card (QEMU's
+.IR virtio-gpu-gl ):
+it is a 2D display then, and programs draw with the processor.
 .SS Test kernels only
 .BR ranix.test_hooks ,
 .BR ranix.kfree_trace ,

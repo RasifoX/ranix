@@ -242,7 +242,7 @@ int main(int argc, char **argv)
 	}
 	double per = (now_ms() - t0) / flips;
 	fprintf(stderr, "%d flips, %.2f ms/flip\n", flips, per);
-	CHECK(per > 4 && per < 100, "flip pacing %.2f ms", per);
+	CHECK((per > 4 || state_has("3d=")) && per < 100, "flip pacing %.2f ms", per);   /* in 3D as fast as the host takes them */
 	uint64_t f1 = state_num("flips=");
 	CHECK(f1 != ~0ULL && f1 - f0 >= (uint64_t)flips, "back end flips %llu -> %llu", (unsigned long long)f0, (unsigned long long)f1);
 

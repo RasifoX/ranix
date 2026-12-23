@@ -17,9 +17,13 @@
 #define DRIVERS_VIRTIO_PCI_H
 
 #include <uapi/types.h>
+#include <kernel/irq.h>
 
 #define VIRTQ_DESC_F_NEXT  1
 #define VIRTQ_DESC_F_WRITE 2       /* the device writes this buffer */
+#define VIRTQ_DESC_F_INDIRECT 4    /* the buffer is a table of descriptors, the chain itself */
+#define VIRTIO_F_INDIRECT_DESC (1ULL << 28)
+#define VIRTQ_MAX 256              /* entries of the largest queue set up here */
 
 typedef struct {
 	uint64_t addr;
@@ -47,6 +51,7 @@ typedef struct {
 	uint32_t notify_len;           /* bytes mapped at notify */
 	uint32_t device_len;           /* and at device */
 	uint64_t features;             /* what both sides agreed on */
+	int      irq;                  /* the queues' interrupt has a vector (virtio_pci_irq) */
 } virtio_pci_t;
 
 /* Find the first modern PCI function of virtio device type `type` (16 = GPU)
@@ -55,13 +60,27 @@ int  virtio_pci_find(uint16_t type, virtio_pci_t *vp);
 /* Reset, then offer `want` (VIRTIO_F_VERSION_1 is always added). 0 when the
  * device accepted; vp->features holds the result. */
 int  virtio_pci_start(virtio_pci_t *vp, uint64_t want);
-/* Queue `index` with at most `size` entries in one zeroed page. 0 on success. */
+/* The queues set up after this interrupt through h (MSI-X entry 0). They start
+ * with their interrupt off: virtq_irq. 0, or -1: no such interrupt, poll. */
+int  virtio_pci_irq(virtio_pci_t *vp, irq_handler_t h, const char *name);
+/* Queue `index` with at most `size` (and VIRTQ_MAX) entries. 0 on success. */
 int  virtio_pci_queue(virtio_pci_t *vp, uint16_t index, uint16_t size, virtq_t *q);
 void virtio_pci_ready(virtio_pci_t *vp);      /* DRIVER_OK: the device may run */
 void virtio_pci_fail(virtio_pci_t *vp);       /* FAILED: we gave up on it */
 
-/* Offer the chain starting at descriptor `head` and ring the doorbell. */
+/* Offer the chain starting at descriptor `head`; the device looks at the next
+ * virtq_ring (the doorbell; it may also ring with nothing new). kick: both. */
+void virtq_add(virtq_t *q, uint16_t head);
+void virtq_ring(virtq_t *q);
 void virtq_kick(virtq_t *q, uint16_t head);
+/* Interrupt when a chain is finished, or not. After switching it on, look at the
+ * queue once more: what was finished before does not interrupt. */
+void virtq_irq(virtq_t *q, int on);
+/* Chains offered and finished since the start, both modulo 2^16. */
+static inline uint16_t virtq_offered(const virtq_t *q) { return q->avail[1]; }
+static inline uint16_t virtq_finished(const virtq_t *q) { return *(const volatile uint16_t *)(q->used + 2); }
+/* Has the device finished something that was not popped yet. */
+static inline int virtq_pending(const virtq_t *q) { return virtq_finished(q) != q->last_used; }
 /* The next chain the device finished: 1 and its head (and bytes written), or 0. */
 int  virtq_pop(virtq_t *q, uint16_t *head, uint32_t *len);
 

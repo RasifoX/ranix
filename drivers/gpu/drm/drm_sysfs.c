@@ -244,7 +244,8 @@ static int gen(int node, char *o)
 		n += ranix_power_status(o);
 		break;
 	case F_FLIP:
-		n += puts_(o, drm_kms_hwflip(-1) ? "1\n" : "0\n");
+		o[n++] = (char)('0' + drm_kms_hwflip(-1));
+		o[n++] = '\n';
 		n += drm_kms_debug(o + n);
 		break;
 	case F_CDPMS: {
@@ -342,7 +343,9 @@ static ssize_t file_read(vfs_file_t *f, void *buf, size_t len)
 	return (ssize_t)c;
 }
 
-/* ranix_flip: "1" puts client buffers on the plane directly, "0" copies them */
+/* ranix_flip: "1" puts client buffers on the plane directly, "0" copies them; "2" is
+ * "1" where KMS waits for the picture even if the device keeps the order itself; "t" and
+ * "l" are the display's and KMS's own checks */
 static ssize_t file_write(vfs_file_t *f, const void *buf, size_t len)
 {
 	int node = (int)(uintptr_t)f->inode->priv;
@@ -368,9 +371,9 @@ static ssize_t file_write(vfs_file_t *f, const void *buf, size_t len)
 	}
 	char c;
 	if (!len || fop_copy_from(&c, buf, 1) != 0) return -EFAULT_;
-	if (c != '0' && c != '1' && c != 't') return -EINVAL_;
+	if ((c < '0' || c > '2') && c != 't' && c != 'l') return -EINVAL_;
 	if (mutex_lock_killable(&drm_lock)) return -EINTR_;
-	int r = c == 't' ? drm_kms_selftest() : drm_kms_hwflip(c == '1');
+	int r = c == 't' ? drm_kms_selftest() : c == 'l' ? drm_kms_layouts_selftest() : drm_kms_hwflip(c - '0');
 	mutex_unlock(&drm_lock);
 	return r < 0 ? r : (ssize_t)len;
 }

@@ -8,8 +8,10 @@ ABI); the code is Ranix's own.
 | file | what |
 |---|---|
 | `drm_uapi.h` | ioctl numbers, structs, constants (checked against Linux headers with static asserts) |
-| `drm_core.c` | device nodes, dispatcher, per-open state, GEM/dumb, mmap, PRIME (dma-buf fds), syncobj, sync_file |
-| `drm_kms.c`  | one CRTC/encoder/connector, primary + cursor plane, scanout (copy or flip), vblank |
+| `drm_core.c` | device nodes, dispatcher, per-open state, GEM/dumb, mmap, PRIME (dma-buf fds) |
+| `drm_fence.h`, `drm_fence.c` | "this piece of GPU work has ended": fences, timelines, sync_file. `drm_fence.h` says how a driver uses them |
+| `drm_syncobj.c` | syncobjs, binary and timeline, on those fences |
+| `drm_kms.c`  | one CRTC/encoder/connector, primary + cursor plane, scanout (copy or flip), vblank, a flip's wait for the drawing |
 | `drm_sysfs.c`| `/sys/dev/char/226:*`, `/sys/class/drm/*`, the PCI device directory libdrm reads |
 
 Hooks outside this directory: `drm_init()` after `fbdev_init()` in `kernel/main.c`,
@@ -22,12 +24,22 @@ use legacy KMS), GEM_CLOSE, GEM_FLINK, GEM_OPEN, PRIME_HANDLE_TO_FD, PRIME_FD_TO
 WAIT_VBLANK (blocking and event), CRTC_GET_SEQUENCE, CRTC_QUEUE_SEQUENCE,
 MODE_GETRESOURCES, GETCRTC, SETCRTC, CURSOR, CURSOR2, GET/SETGAMMA (size 0), GETENCODER,
 GETCONNECTOR, GETPROPERTY, SETPROPERTY, OBJ_GETPROPERTIES, OBJ_SETPROPERTY, GETPROPBLOB,
-CREATE/DESTROYPROPBLOB, GETFB, GETFB2, ADDFB, ADDFB2 (LINEAR modifier), RMFB, CLOSEFB,
-PAGE_FLIP (+EVENT), DIRTYFB, CREATE_DUMB, MAP_DUMB, DESTROY_DUMB, GETPLANERESOURCES,
+CREATE/DESTROYPROPBLOB, GETFB, GETFB2, ADDFB, ADDFB2 (LINEAR and the tilings the driver lists), RMFB, CLOSEFB,
+PAGE_FLIP (+EVENT, +ASYNC where the display back end can), DIRTYFB, CREATE_DUMB, MAP_DUMB, DESTROY_DUMB, GETPLANERESOURCES,
 GETPLANE, SETPLANE, SYNCOBJ_CREATE/DESTROY/HANDLE_TO_FD/FD_TO_HANDLE/WAIT/RESET/SIGNAL,
 SYNCOBJ_TIMELINE_WAIT/QUERY/TRANSFER/TIMELINE_SIGNAL. MODE_ATOMIC answers EOPNOTSUPP.
 dma-buf fds: mmap, lseek(SEEK_END) = size, DMA_BUF_IOCTL_SYNC, EXPORT/IMPORT_SYNC_FILE.
 Properties: connector DPMS, non-desktop; plane type. Formats XRGB/ARGB/XBGR/ABGR8888, RGB565.
+
+## Memory and locks
+- A mapping through the card is one of a file of the buffer's own (`mmap_file` in `vfs_fops_t`), and holds
+  the buffer: through fork, mremap and a munmap of a part, after GEM_CLOSE and after the card fd is closed.
+  It holds the open card too, as any mapping holds its file: the screen stays the program's until it is gone.
+- `drm_lock` covers the driver's state. No user memory is touched under it: a program may give the address
+  of a card mapping. A handler gets its fixed-size argument copied in and out by the dispatcher, reads
+  arrays with `drm_fetch()` (which gives the lock up for that) and answers through `drm_give()`.
+- Who waits for the GPU takes a reference to a fence and sleeps without `drm_lock`. (Room in a full
+  command queue is waited for with it: every other sender needs that room as well.)
 
 ## Display
 No modeset on real hardware: the CRTC keeps the mode the firmware (GOP) set; SETCRTC accepts
@@ -60,27 +72,60 @@ direct flip and the per-tick hook; without one KMS copies and keeps a 60 Hz cloc
 flip, GGTT PTEs, pipe CRC). Writing `t` (root, no client on screen) runs a self-test that
 shows the firmware image through the GGTT window from the firmware's pages and from a RAM
 copy, then black three ways, and logs the pipe CRCs (they must match); it leaves the
-firmware buffer black.
+firmware buffer black. Writing `l` checks how framebuffers in tiled layouts are taken and read; it needs no
+card and touches no screen.
+
+A framebuffer may be in any layout that the driver of its buffer lists (`tilings` in `drm_driver_t`). A back
+end that cannot scan it out says so in `flip`, and the picture is copied, tile by tile, like any other.
+
+A PAGE_FLIP returns at once, also when the buffer is still being drawn: the `drm_flip` thread puts it up when
+the fence of the last write ends (`echo 2 > /sys/class/drm/ranix_flip` makes KMS wait like this on a device
+that keeps the order itself). A second flip meanwhile is EBUSY; a framebuffer that is removed or a client
+that goes takes its waiting flip along; work that failed ends its fence too. DIRTYFB returns at once too:
+where the picture is copied to the screen, `drm_flip` copies it when the drawing is done. SETCRTC and SETPLANE
+return with the picture on the screen, so they sleep until then, and are refused (EACCES) when the card has
+another master by the time they wake. The cursor calls wait for no drawing.
 
 While a client's buffer is on screen the kernel text console is switched to graphics mode
 (as KDSETMODE does) and restored when the CRTC goes off.
 
-## virtio-gpu (`virtio/virtio_gpu.c`, VMs)
-QEMU `-device virtio-gpu-pci` or `-vga virtio`: the first back end probed; it needs no
-firmware framebuffer. Spec: OASIS virtio 1.2 §5.7, over the modern virtio-PCI transport in
-`drivers/virtio/virtio_pci.c` (polled from the 1 ms tick, no interrupts).
+## virtio-gpu (`virtio/`, VMs)
+QEMU `-device virtio-gpu-pci`, `-device virtio-gpu-gl-pci` (3D) or `-vga virtio`: the first back end
+probed; it needs no firmware framebuffer. Spec: OASIS virtio 1.3 §5.7, over the modern virtio-PCI
+transport in `drivers/virtio/virtio_pci.c`.
+
+| file | what |
+|---|---|
+| `vgpu_queue.c` | the control queue: commands in flight up to the ring's size, fences, answers by MSI-X interrupt (the tick without one), who rings the doorbell |
+| `vgpu_3d.c` | the virtgpu uAPI over virgl: contexts, resources, transfers, EXECBUFFER, WAIT, capsets |
+| `virtio_gpu.c` | modes, scanout, flips, cursor |
+
 - Modes: the host's size (GET_DISPLAY_INFO, re-read when the host window changes) preferred,
   the current one, then common sizes up to 2560x1600. SETCRTC to any listed size switches.
 - KMS's copy target is a RAM "shadow" resource; what KMS copies there is sent with
   TRANSFER_TO_HOST_2D + RESOURCE_FLUSH (the `damage` hook).
-- Flip: a dumb buffer becomes a resource (its own pages, ATTACH_BACKING) on first flip; each
-  flip sends the pixels, SET_SCANOUT and RESOURCE_FLUSH. It lands when the host has processed
+- Flip: a dumb buffer becomes a resource (its own pages, ATTACH_BACKING) on first flip, in 3D when
+  it is made: there programs name it by number (RESOURCE_INFO), so it keeps that one. Each flip
+  sends the pixels, SET_SCANOUT and RESOURCE_FLUSH. It lands when the host has processed
   the flush; KMS's 60 Hz clock paces completions. DIRTYFB on the front buffer sends the clips.
 - Cursor: up to 64x64 on the host's cursor queue (UPDATE/MOVE_CURSOR), so it stays on while
   buffers are flipped; bigger ones are drawn by KMS.
-- `ranix_flip` shows `virtio-gpu mode= pref= screen= res= flips= damages= cursor= err=`.
-- No 3D yet. Test: `userspace/test_virtio_gpu.c` (`c-virtio-gpu`;
-  the suite VM has `TEST_GPU`, `make test TEST_GPU=` runs it on the firmware framebuffer).
+- 3D (`virtio-gpu-gl-pci`): Mesa's virgl driver, unmodified, on `/dev/dri/renderD128` and `card0`. Every
+  open file has a host context. A buffer drawn in 3D is a resource already and its flip sends no pixels; a flip
+  lands when the host has shown the one before it: there is no refresh to wait for, and one picture can be drawn
+  while another is on its way. EXECBUFFER and the transfers return when the command is queued; WAIT, fence
+  fds, a dma-buf's poll and flips wait for its fence. Command streams go to the host as they are: it checks
+  them against the context. Sizes, handles and boxes are checked here. No blobs, no CONTEXT_INIT.
+- Without 3D, at a host that has none or with `virtio_gpu.virgl=off` on the command line, the card is the 2D
+  display alone: no calls of its own, no context, no interrupt (the tick takes the answers), no doorbell thread.
+- The doorbell, in 3D: QEMU handles it on the calling CPU, behind a lock it also draws under, which can take
+  milliseconds. So a kernel thread (`virtio_gpu`) rings while the host has work of ours that it has not
+  answered; an idle host is rung by the caller. `/sys/class/drm/ranix_flip` counts both.
+- `ranix_flip` shows `virtio-gpu mode= pref= screen= res= flips= damages= cursor= err=` and in 3D
+  `3d=virgl sent= rings= by_thread= ring_us=mean/longest irqs= fences=`.
+- Tests: `userspace/test_virtio_gpu.c` (`c-virtio-gpu`; the suite VM has `TEST_GPU`, `make test TEST_GPU=` runs
+  it on the firmware framebuffer), `test_virgl.c` (`c-virgl`; the suite's card has no 3D, so there it checks
+  the refusal; `TEST_GPU='-device virtio-gpu-gl-pci -display egl-headless'` runs it all).
 
 ## Measured on Casper (i5-7200U, HD 620, 1366x768 eDP, 2026-11-08)
 - copy: 300 flips at 16.67 ms (60.0 fps), worst 17.3 ms; PAGE_FLIP blocks until the vblank
@@ -98,6 +143,13 @@ caps, resources, planes and properties, dumb buffers, SETCRTC, 30 page flips wit
 (pacing checked), WAIT_VBLANK, cursor, DIRTYFB, PRIME export/mmap/import (card and
 render node), flink, syncobj and sync_file, RMFB. `test_drm -v N` animates for N
 seconds and prints the frame rate; `test_drm -h N` holds a still image.
+`test_drmargs.c`: every call with its arguments in card memory that was never touched, and with bad addresses.
+`test_drmmap.c`: a mapping outlives the handle, the card fd and a fork; its memory comes back.
+`test_virgl.c`: 3D by raw ioctls (skipped without it): what Mesa's virgl driver does, what is refused, many programs
+at once, showing pictures that are still being drawn, dumb buffers named in what the host draws, a screen that
+changes hands. It ran on Linux 6.12 too.
+`test_drmsync.c`: many threads on timeline and binary syncobjs, no early and no lost wake-up; what each call
+makes of a timeline, and the answers at the edges, as Linux 6.12 gives them.
 
 ## Stage 1: i915 on the render engine (`i915/`, in progress)
 Linux 6.1.176 i915 parts (MIT, listed in `i915/NOTICE`) over the LinuxKPI shim in

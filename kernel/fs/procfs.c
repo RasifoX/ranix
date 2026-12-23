@@ -989,7 +989,8 @@ static void pb_maps_line(pb_t *b, const vm_space_t *vs, const vma_t *v)
 	num[23] = '\0';
 	do { num[--ni] = (char)('0' + ino % 10); ino /= 10; } while (ino);
 	pb_str(b, num + ni);
-	if (f->path[0]) pb_maps_path(b, addrs + 1 + 4 + 1 + (16 - hi) + 1 + 5 + 1 + (23 - ni), f->path);
+	const char *name = f->lpath ? f->lpath : f->path;
+	if (name[0]) pb_maps_path(b, addrs + 1 + 4 + 1 + (16 - hi) + 1 + 5 + 1 + (23 - ni), name);
 	pb_char(b, '\n');
 }
 

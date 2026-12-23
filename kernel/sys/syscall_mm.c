@@ -741,10 +741,17 @@ static long mmap_file(process_t *p, uint64_t va, size_t len, int prot, int flags
 	/* an active swap area: stores through the mapping would reach its blocks */
 	if (f->inode->swapfile && (flags & MAP_SHARED) && (prot & PROT_WRITE)) { r = -ETXTBSY; goto out; }
 
+	int noexec = (f->mnt_flags & MS_NOEXEC) != 0;
+	const vfs_fops_t *ops = f->inode->fops;
+	if (ops && ops->mmap_file) {      /* what is at off may have a file of its own: then that one is mapped */
+		int err = 0;
+		vfs_file_t *own = ops->mmap_file(f, off, &err);
+		if (!own && err) { r = err; goto out; }
+		if (own) { fput(f); f = own; ops = f->inode->fops; }
+	}
 	mmap_file_t m = { .p = p, .f = f, .va = va, .off = off, .len = len, .prot = prot,
 	                  .flags = flags, .ro_shared = ro_shared, .vmflags = vmflags,
-	                  .noexec = (f->mnt_flags & MS_NOEXEC) != 0 };
-	const vfs_fops_t *ops = f->inode->fops;
+	                  .noexec = noexec };
 	if (ops && ops->mmap_check) {
 		if ((r = ops->mmap_check(f, off, len, prot & PROT_READ, prot & PROT_WRITE)) < 0) goto out;
 		if (r == VFS_MAP_NOWRITE) {

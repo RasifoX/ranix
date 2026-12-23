@@ -311,7 +311,8 @@ int main(int argc, char **argv)
 	double per = (now_ms() - t0) / flips;
 	fprintf(stderr, "%d flips, %.2f ms/flip (%.1f fps), worst %.1f ms; PAGE_FLIP ioctl avg %.2f worst %.2f ms\n",
 	        flips, per, 1000 / per, worst, sum_ioctl / flips, worst_ioctl);
-	CHECK(per > 4 && per < 100, "flip pacing %.2f ms", per);
+	/* virtio-gpu in 3D (version 0.x) has no refresh to wait for: a flip is done when the host has taken it */
+	CHECK((per > 4 || !v.major) && per < 100, "flip pacing %.2f ms", per);
 
 	/* vblank wait and sequence */
 	union drm_wait_vblank wv = { .req = { .type = 1, .sequence = 1 } };

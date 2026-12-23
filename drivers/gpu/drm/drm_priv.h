@@ -3,8 +3,11 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 /*
- * Ranix DRM: shared state of the core (drm_core.c), KMS (drm_kms.c) and the
- * /sys tree (drm_sysfs.c). One device: card0 (226:0) and renderD128 (226:128).
+ * Ranix DRM: shared state of the core (drm_core.c), syncobjs (drm_syncobj.c), KMS
+ * (drm_kms.c) and the /sys tree (drm_sysfs.c). One device: card0 (226:0) and
+ * renderD128 (226:128). What a hardware driver fills in is drm_display_t (its name
+ * and version, the screen) and drm_driver_t (its ioctls and hooks); what it calls
+ * is under "core" below, and drm_fence.h for the end of its work.
  */
 #ifndef RANIX_DRM_PRIV_H
 #define RANIX_DRM_PRIV_H
@@ -15,6 +18,7 @@
 #include <kernel/fb.h>
 #include <kernel/time.h>
 #include "drm_uapi.h"
+#include "drm_fence.h"
 
 #define DRM_MAJOR        226
 #define DRM_MINOR_RENDER 128
@@ -36,12 +40,16 @@
 #define ENOSPC_  28
 #define ERANGE_  34
 #define ENOTTY_  25
+#define ENOSYS_  38
 #define ETIME_   62
 #define EOPNOTSUPP_ 95
 
-/* A buffer: whole pages, not contiguous. Every handle, framebuffer, dma-buf fd
- * and the cursor hold one reference. User mappings hold their own page refs, so a
- * mapping outliving the object keeps its pages and nothing else. */
+/* Work the GPU has with a buffer, until its fence is done. */
+typedef struct { drm_fence_t *f; int write; } drm_use_t;
+
+/* A buffer: whole pages, not contiguous. Every handle, framebuffer, dma-buf fd,
+ * mapping and the cursor hold one reference; a page a program has mapped has one of
+ * its own too. */
 typedef struct drm_gem {
 	uint32_t  refcount;     /* under drm_lock */
 	uint32_t  npages;
@@ -53,14 +61,15 @@ typedef struct drm_gem {
 	uint32_t  gpu_seqno;    /* last GPU request that used it (0 = never) */
 	uint32_t  caching;      /* i915 SET_CACHING value, kept for GET_CACHING */
 	uint32_t  ggtt_slots;
-	struct drm_gem *next;   /* all objects: flink lookup */
+	uint64_t  modifier;     /* its layout, for a framebuffer that names none (I915_GEM_SET_TILING); 0: linear */
+	uint32_t  stride;       /* and the row length that goes with it; a dumb buffer's; 0: not known */
+	void     *priv;         /* the driver's own state for it, freed in its gem_free */
+	drm_use_t *uses, use0[2];   /* under drm_lock: at most one per timeline (drm_gem_use) */
+	uint32_t  nuses, cap_uses;
+	struct drm_gem *next;   /* named objects: flink lookup */
 } drm_gem_t;
 
-typedef struct drm_syncobj {
-	uint32_t refcount;
-	int      signaled;      /* binary payload: a signaled fence, or none */
-	uint64_t point;         /* timeline payload: highest signaled point */
-} drm_syncobj_t;
+typedef struct drm_syncobj drm_syncobj_t;   /* drm_syncobj.c */
 
 struct drm_filep;
 
@@ -82,6 +91,7 @@ typedef struct drm_filep {
 	int             render;         /* opened through renderD128 */
 	drm_gem_t     **handles;        /* handle h is handles[h-1] */
 	uint32_t        nhandles;
+	uint32_t        free_from;      /* no free handle slot below this one */
 	drm_syncobj_t **syncobjs;
 	uint32_t        nsyncobjs;
 	drm_pending_t  *evq, *evq_tail; /* under drm_ev_lock */
@@ -98,8 +108,16 @@ typedef struct drm_fb {
 	drm_filep_t *owner;
 	drm_gem_t *obj;
 	uint32_t   width, height, pitch, offset, format, cpp;
-	struct drm_fb *next;
+	uint64_t   modifier;
+	const struct drm_tiling *tiling;   /* NULL: linear rows */
+	struct drm_fb *next, *old_next;    /* all of them; those to let go of when the flip lands */
+	uint32_t   old_refs;               /* how many references that is, 0: not among them */
 } drm_fb_t;
+
+/* A layout of pixels that is not rows: tiles of w bytes by h rows, stored one after
+ * the other, a row of tiles at a time. Inside a tile, columns of col bytes, each
+ * from top to bottom (col == w: plain rows). Intel's X is { .., 512, 8, 512 }. */
+typedef struct drm_tiling { uint64_t modifier; uint16_t w, h, col; } drm_tiling_t;
 
 #define F_RENDER 1   /* allowed on the render node */
 #define F_MASTER 2   /* only the master of the card */
@@ -111,12 +129,16 @@ typedef struct drm_fb {
 typedef int (*drm_ioctl_fn)(drm_filep_t *, void *);
 typedef struct { uint16_t size; uint8_t flags; drm_ioctl_fn fn; } drm_ioctl_desc_t;
 
-/* a hardware driver on top of the core (i915/) */
+/* a hardware driver on top of the core (i915/, virtio/). The hooks are optional. */
 typedef struct {
 	const drm_ioctl_desc_t *ioctls;            /* indexed by nr - DRM_COMMAND_BASE */
 	uint32_t nioctls;
 	void (*close)(drm_filep_t *fp);           /* under drm_lock, before handles are dropped */
+	int  (*handle_open)(drm_filep_t *fp, uint32_t handle, drm_gem_t *o);    /* under drm_lock: this file can name o from now on (created, imported, opened by name); not 0: no handle */
 	void (*handle_close)(drm_filep_t *fp, uint32_t handle, drm_gem_t *o);   /* under drm_lock */
+	const drm_tiling_t *tilings;              /* the layouts its buffers can have besides rows (o->modifier); a display back end need not take them */
+	uint32_t ntilings;
+	void (*gem_free)(drm_gem_t *o);           /* the last reference is gone: call drm_gem_free_pages(o) once the device lets go of the pages, now or later, from any context */
 } drm_driver_t;
 extern const drm_driver_t *drm_drv;
 
@@ -131,12 +153,31 @@ void       drm_gem_get(drm_gem_t *o);
 void       drm_gem_put(drm_gem_t *o);
 int        drm_gem_handle_new(drm_filep_t *fp, drm_gem_t *o, uint32_t *handle);
 drm_gem_t *drm_gem_alloc(uint64_t size);
+void       drm_gem_free_pages(drm_gem_t *o);     /* for a driver's gem_free; any context */
+/* The GPU's use of an object, under drm_lock. Before submitting: reserve room for
+ * one more, so that nothing can fail after; after it: use(). Everybody who has to
+ * wait (WAIT, a dma-buf's poll and sync ioctls, KMS) asks fence(). write: as for an
+ * access that writes, which waits for readers too. */
+int          drm_gem_use_reserve(drm_gem_t *o);
+void         drm_gem_use(drm_gem_t *o, drm_fence_t *f, int write);
+int          drm_gem_fence(drm_gem_t *o, int write, drm_fence_t **out);   /* 0 and a reference, *out NULL: idle; -ENOMEM */
+int          drm_gem_busy(drm_gem_t *o, int write);
+int          drm_gem_wait(drm_gem_t *o, int write, uint64_t end_ns);   /* without drm_lock, o held by the caller; as drm_fence_wait */
 void      *drm_gem_vaddr(drm_gem_t *o, uint64_t off, uint64_t *avail);
 uint64_t   drm_gem_mmap_offset(drm_gem_t *o);
+struct vfs_file *drm_gem_file(drm_gem_t *o, uint64_t ino);     /* one of its own that holds it, for a mapping; NULL: no memory */
+/* syncobjs, under drm_lock. point 0: the binary payload, else a timeline point. */
 drm_syncobj_t *drm_syncobj_find(drm_filep_t *fp, uint32_t h);
-void       drm_syncobj_signal(drm_syncobj_t *s, uint64_t point);
-int        drm_syncfile_new(void);              /* a signaled sync_file fd */
-int        drm_is_syncfile(vfs_file_t *f);
+int          drm_syncobj_attach(drm_syncobj_t *s, uint64_t point, drm_fence_t *f);   /* takes its own reference; -ENOMEM (never for point 0) */
+drm_fence_t *drm_syncobj_fence(drm_syncobj_t *s, uint64_t point);   /* a reference, NULL: nothing submitted there yet */
+void         drm_syncobj_file_close(drm_filep_t *fp);
+int        drm_anon_fd(vfs_fops_t *fops, void *priv, uint64_t ino, int flags);   /* a new fd on a nameless inode, or -errno */
+int        drm_slot_grow(void ***arr, uint32_t *n);   /* a handle table, doubled */
+/* A program's memory, in a call that holds drm_lock: never copy_*_user there. fetch
+ * gives the lock up meanwhile, so it comes before anything is looked up; give keeps
+ * what is to be written until the call is over (a bad address makes it end in EFAULT). */
+int        drm_fetch(void *to, uint64_t from, size_t n);         /* 0, -EFAULT */
+int        drm_give(uint64_t to, const void *from, size_t n);    /* 0, -ENOMEM */
 int        drm_event_space_take(drm_filep_t *fp, uint32_t len);
 void       drm_event_deliver(drm_pending_t *p);    /* under drm_ev_lock */
 void       drm_event_free_unqueued(drm_pending_t *p);
@@ -153,13 +194,19 @@ typedef struct { uint32_t w, h, pitch; uint8_t *mem; uint64_t size; } drm_fw_fb_
 typedef struct {
 	const char *name, *desc;                   /* "i915", for DRM_IOCTL_VERSION */
 	const char *sysfs_driver;                  /* driver link under /sys/bus */
-	uint32_t version_minor;
+	uint32_t version_major, version_minor, version_patch;   /* Linux's for this driver: Mesa goes by them */
 	uint32_t conn_type, enc_type;
 	int  (*vblank)(uint32_t *count, uint64_t *since_ns);   /* 0: no hardware counter */
 	void (*wait_vblank_start)(void);           /* bounded */
-	int  (*flip)(drm_gem_t *o, uint32_t pitch);   /* 0: plane points at o from the next vblank */
+	int  (*flip)(const drm_fb_t *fb, int async);   /* 0: the plane shows fb from the next vblank; async: from now on, if it can.
+	                                            * Not 0: it cannot show this one (its layout, say). fb's picture is finished, or in_order has it */
 	void (*flip_firmware)(void);               /* plane back on the firmware buffer */
-	int  (*flip_landed)(void);                 /* the last flip is on screen */
+	int  (*flip_landed)(void);                 /* the last flip is done: what it took off the screen may be drawn into; any context */
+	int  async_flip;                           /* it can flip outside vblank: DRM_CAP_ASYNC_PAGE_FLIP */
+	int  no_beam;                              /* no refresh of its own: a flip is done when the device has taken it,
+	                                            * and the driver says so with drm_kms_flip_landed() */
+	const drm_timeline_t *in_order;            /* flips and fetches go through the queue of this work and never overtake
+	                                            * it: no wait for its fences. NULL: a flip waits for all of them */
 	void (*release)(drm_gem_t *o);             /* object going away */
 	void (*tick)(void);                        /* every 1 ms, interrupt context */
 	int  (*debug)(char *o, int max);
@@ -171,6 +218,7 @@ typedef struct {
 	int  (*modes)(uint32_t *wh, int max);      /* sizes it can show (w, h pairs), preferred first */
 	int  (*set_mode)(uint32_t w, uint32_t h, drm_fw_fb_t *fb);   /* 0: switched; fb is the new copy target */
 	void (*damage)(drm_gem_t *o, int x1, int y1, int x2, int y2);   /* o (NULL: the copy target) changed there */
+	int  (*fetch)(drm_gem_t *o, uint32_t w, uint32_t h);   /* the picture of a buffer the device draws in its own memory, into o's pages; sleeps */
 	int  (*cursor)(drm_gem_t *o, uint32_t w, uint32_t h, uint32_t pitch, int32_t x, int32_t y);
 	                                           /* 0: the hardware shows it (o NULL: hides it) */
 	void (*cursor_move)(int32_t x, int32_t y);
@@ -183,18 +231,36 @@ const drm_display_t *intel_display_probe(const drm_fw_fb_t *fb, struct drm_mode_
 const drm_display_t *virtio_gpu_probe(drm_fw_fb_t *fb, struct drm_mode_modeinfo *mode,
                                       uint64_t *frame_ns, int *can_flip);
 
+const drm_driver_t *ranix_i915_mock(void);      /* CONFIG_DRM_I915_MOCK: the i915 ioctls without a card */
+
 /* KMS (drm_kms.c) */
 int  drm_kms_init(void);
+void drm_kms_start(void);                      /* after it, once drm_drv is set */
 void drm_kms_file_close(drm_filep_t *fp);
 void drm_kms_gem_release(drm_gem_t *o);
 void drm_kms_tick(void);
+void drm_kms_flip_landed(void);     /* from a back end with no_beam: look at flip_landed() again; any context, no lock held */
 int  drm_kms_mode_size(uint32_t *w, uint32_t *h);
 int  drm_kms_modes(uint32_t *wh, int max);      /* the connector's sizes, preferred first */
 int  drm_kms_connector_status(void);
 uint32_t drm_kms_dpms(void);
-int  drm_kms_hwflip(int set);       /* set < 0: query */
+int  drm_kms_hwflip(int set);       /* 0 copy, 1 flip, 2 flip and wait for the picture even if the device keeps the order; < 0: query */
+int  drm_kms_async(void);           /* DRM_CAP_ASYNC_PAGE_FLIP */
 int  drm_kms_debug(char *o);        /* one line, < 400 bytes */
 int  drm_kms_selftest(void);
+int  drm_kms_layouts_selftest(void);
+
+int drm_ioctl_syncobj_create(drm_filep_t *fp, void *d);
+int drm_ioctl_syncobj_destroy(drm_filep_t *fp, void *d);
+int drm_ioctl_syncobj_handle_to_fd(drm_filep_t *fp, void *d);
+int drm_ioctl_syncobj_fd_to_handle(drm_filep_t *fp, void *d);     /* these three without drm_lock */
+int drm_ioctl_syncobj_wait(drm_filep_t *fp, void *d);
+int drm_ioctl_syncobj_timeline_wait(drm_filep_t *fp, void *d);
+int drm_ioctl_syncobj_reset(drm_filep_t *fp, void *d);
+int drm_ioctl_syncobj_signal(drm_filep_t *fp, void *d);
+int drm_ioctl_syncobj_timeline_signal(drm_filep_t *fp, void *d);
+int drm_ioctl_syncobj_query(drm_filep_t *fp, void *d);
+int drm_ioctl_syncobj_transfer(drm_filep_t *fp, void *d);
 
 int drm_ioctl_getresources(drm_filep_t *fp, void *d);
 int drm_ioctl_getcrtc(drm_filep_t *fp, void *d);

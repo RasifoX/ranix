@@ -396,6 +396,12 @@ typedef struct {
      * it (EINVAL), the length is rounded up to it, the address chosen is one.
      * 0: the page size. */
     uint64_t mmap_align;
+    /* Optional, for a file whose offsets name things of their own (a graphics
+     * card's buffers): the file to map in its place, at the same offsets, with a
+     * reference for the caller. NULL with *err 0: map this one; else -errno. The
+     * mapping and every copy of it hold that file, so the thing stays while it is
+     * mapped, whatever is closed before. */
+    struct vfs_file *(*mmap_file)(struct vfs_file *file, uint64_t off, int *err);
     /* Page of the file at off with one reference for the mapping, for shared and
      * private maps alike; a private one is mapped read-only and copied on write.
      * shared_write: stores through the mapping must reach the file. */

@@ -8,9 +8,10 @@
  * names a BAR, an offset and a length for one register block: common config,
  * doorbells, interrupt status, device config. We map the blocks we use, walk
  * the status handshake (ACKNOWLEDGE, DRIVER, FEATURES_OK, DRIVER_OK) and lay
- * each split virtqueue (descriptors, available ring, used ring) in one page.
- * No interrupts (INTx disabled, no MSI-X vectors, the rings ask for none):
- * drivers poll the used ring (virtio-gpu does it from the 1 ms tick). x86_64 only for now: that is where PCI config access exists.
+ * each split virtqueue (descriptors, available ring, used ring) in one block.
+ * Interrupts are one MSI-X message for all queues, for a driver that asks, and
+ * only while it asks (virtq_irq); INTx stays disabled. Without them drivers poll
+ * the used ring. x86_64 only for now: that is where PCI config access exists.
  */
 #include <drivers/virtio/virtio_pci.h>
 #include <kernel/pci.h>
@@ -144,13 +145,19 @@ int virtio_pci_start(virtio_pci_t *v, uint64_t want)
 	return 0;
 }
 
+int virtio_pci_irq(virtio_pci_t *v, irq_handler_t h, const char *name)
+{
+	v->irq = pci_msix_attach(v->bus, v->dev, v->fn, 0, h, name) >= 0;
+	return v->irq ? 0 : -1;
+}
+
 int virtio_pci_queue(virtio_pci_t *v, uint16_t index, uint16_t size, virtq_t *q)
 {
 	if (index >= r16(v, C_NUMQ)) return -1;
 	w16(v, C_QSELECT, index);
 	uint16_t max = r16(v, C_QSIZE);
 	if (!max) return -1;
-	if (size > 64) size = 64;                           /* everything fits in one page */
+	if (size > VIRTQ_MAX) size = VIRTQ_MAX;
 	while (size > max) size >>= 1;
 	/* the queue's doorbell, from the device, inside the notify mapping */
 	uint16_t qoff = r16(v, C_QNOTIFYOFF);
@@ -159,22 +166,30 @@ int virtio_pci_queue(virtio_pci_t *v, uint16_t index, uint16_t size, virtq_t *q)
 		        index, qoff, v->notify_mul, v->notify_len);
 		return -1;
 	}
-	void *phys = buddy_alloc(0);
+	/* 16 bytes a descriptor, 6 + 2 a head offered, 6 + 8 (on 4) a chain used */
+	uint32_t avail = 16u * size, used = (avail + 6 + 2u * size + 3) & ~3u, bytes = used + 6 + 8u * size;
+	int ord = 0;
+	while ((4096u << ord) < bytes) ord++;
+	void *phys = buddy_alloc(ord);
 	if (!phys) return -1;
-	uint8_t *page = (uint8_t *)PHYS_TO_VIRT(phys);
-	memset(page, 0, 4096);
+	uint8_t *block = (uint8_t *)PHYS_TO_VIRT(phys);
+	memset(block, 0, 4096u << ord);
 	memset(q, 0, sizeof(*q));
 	q->size = size;
 	q->index = index;
-	q->desc = (virtq_desc_t *)page;                     /* 16 * size <= 1024 */
-	q->avail = (volatile uint16_t *)(page + 1024);      /* 6 + 2 * size <= 134 */
-	q->used = page + 2048;                              /* 6 + 8 * size <= 518 */
+	q->desc = (virtq_desc_t *)block;
+	q->avail = (volatile uint16_t *)(block + avail);
+	q->used = block + used;
 	q->avail[0] = 1;                                    /* VIRTQ_AVAIL_F_NO_INTERRUPT */
 	w16(v, C_QSIZE, size);
-	w16(v, C_QMSIX, NO_VECTOR);
+	w16(v, C_QMSIX, v->irq ? 0 : NO_VECTOR);
+	if (v->irq && r16(v, C_QMSIX) == NO_VECTOR) {       /* the device had no room for it (4.1.5.1.2) */
+		kprintf(KERN_WARN "virtio-pci: queue %u got no interrupt, polled\n", index);
+		v->irq = 0;
+	}
 	w64(v, C_QDESC, (uint64_t)phys);
-	w64(v, C_QDRIVER, (uint64_t)phys + 1024);
-	w64(v, C_QDEVICE, (uint64_t)phys + 2048);
+	w64(v, C_QDRIVER, (uint64_t)phys + avail);
+	w64(v, C_QDEVICE, (uint64_t)phys + used);
 	q->doorbell = (volatile uint16_t *)(v->notify + (uint64_t)qoff * v->notify_mul);
 	w16(v, C_QENABLE, 1);
 	return 0;
@@ -183,14 +198,30 @@ int virtio_pci_queue(virtio_pci_t *v, uint16_t index, uint16_t size, virtq_t *q)
 void virtio_pci_ready(virtio_pci_t *v) { w8(v, C_STATUS, (uint8_t)(r8(v, C_STATUS) | S_DRIVER_OK)); }
 void virtio_pci_fail(virtio_pci_t *v)  { w8(v, C_STATUS, (uint8_t)(r8(v, C_STATUS) | S_FAILED)); }
 
-void virtq_kick(virtq_t *q, uint16_t head)
+void virtq_add(virtq_t *q, uint16_t head)
 {
 	uint16_t idx = q->avail[1];
 	q->avail[2 + (idx & (q->size - 1))] = head;
 	mb();                                              /* the entry before the index */
 	q->avail[1] = (uint16_t)(idx + 1);
+}
+
+void virtq_ring(virtq_t *q)
+{
 	mb();                                              /* the index before the doorbell */
 	*q->doorbell = q->index;
+}
+
+void virtq_kick(virtq_t *q, uint16_t head)
+{
+	virtq_add(q, head);
+	virtq_ring(q);
+}
+
+void virtq_irq(virtq_t *q, int on)
+{
+	q->avail[0] = on ? 0 : 1;                          /* VIRTQ_AVAIL_F_NO_INTERRUPT */
+	mb();                                              /* the device sees it before we look at the used ring */
 }
 
 int virtq_pop(virtq_t *q, uint16_t *head, uint32_t *len)

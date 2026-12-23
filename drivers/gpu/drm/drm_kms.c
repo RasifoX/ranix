@@ -21,8 +21,16 @@
  * to copy into instead of the firmware's, is told which rectangles changed
  * (damage), and may show the cursor itself (cursor plane in hardware).
  *
+ * A picture the GPU is still drawing: PAGE_FLIP returns at once, the flip waits
+ * (K.next) and a kernel thread does it when the buffer's fence ends; until then
+ * another flip gets EBUSY, as while one is in flight. Work that failed ends its
+ * fence too: its picture goes up as it is and the program gets its event. DIRTYFB
+ * returns at once as well, a copy it asks for waits here (K.change). Calls that
+ * return with the picture on the screen (SETCRTC, SETPLANE) sleep for it.
+ *
  * Vblank: the back end's frame counter, sampled from the 1 ms tick; without
- * one a 60 Hz clock.
+ * one a 60 Hz clock. A device without a beam (no_beam) makes a refresh of every
+ * picture it shows, and the clock goes on from there.
  */
 #include <kernel/vfs.h>
 #include <kernel/fb.h>
@@ -72,7 +80,7 @@ static struct {
 	uint32_t conn_type, enc_type, mm_w, mm_h;
 
 	const drm_display_t *hw;   /* display back end, or NULL */
-	int      hwflip;           /* flips allowed */
+	int      hwflip;           /* flips allowed (drm_kms_hwflip) */
 	int      hw_scan;          /* plane shows a client buffer, not the firmware fb */
 	int      hwcount;          /* back end has a frame counter */
 	uint32_t hw_last;
@@ -94,13 +102,31 @@ static struct {
 	int        cur_hw;         /* the back end shows (or hides) the cursor: not drawn here */
 
 	/* vblank and flips, under drm_ev_lock */
-	uint64_t vbl_seq, vbl_ns, frame_ns, sw_base;
+	uint64_t vbl_seq, vbl_ns, frame_ns;
 	drm_pending_t *pending;    /* waiting for a sequence */
-	int       flip_pending;    /* hardware flip latched at next vblank */
+	int       flip_pending;    /* the back end has it, it is not on the screen yet */
+	int       flip_async;      /* it need not wait for a vblank */
 	drm_pending_t *flip_ev;
-	drm_fb_t *flip_old;        /* shown until the flip lands, released after */
-	int       flip_done;
+	drm_fb_t *flip_old;        /* shown until the flip lands, released after (old_next) */
 	uint64_t  flip_seq;        /* vblank that completed the last flip */
+	wait_queue_t flip_wq;      /* a flip landed, or the waiting one can go */
+	int       work;            /* for flip_thread: next can go, or nobody else releases flip_old */
+
+	/* the flip that waits for its picture, under drm_lock */
+	drm_fb_t      *next;       /* NULL: none */
+	int            next_async;
+	drm_pending_t *next_ev;
+	drm_fence_t   *next_fence;
+	drm_fence_cb_t next_cb;
+
+	/* changes to the picture on the screen that are still being drawn, under drm_lock:
+	 * [0] is copied when its fence ends, [1] is what came since, its turn is next */
+	struct change {
+		drm_fb_t    *fb;       /* NULL: none */
+		drm_fence_t *fence;    /* NULL: finished */
+		int          x1, y1, x2, y2;
+	} change[2];
+	drm_fence_cb_t change_cb;      /* on change[0].fence */
 
 	/* the kernel text console keeps off the screen while a client shows a buffer */
 	int       kd_taken, kd_prev;
@@ -131,19 +157,21 @@ int drm_kms_debug(char *o)
 	kout_init(&k, o, 400);
 	kout_s(&k, "scan="); kout_u(&k, (uint64_t)K.hw_scan);
 	kout_s(&k, " pend="); kout_u(&k, (uint64_t)K.flip_pending);
+	kout_s(&k, " wait="); kout_u(&k, (uint64_t)(K.next != NULL));
 	kout_s(&k, " seq="); kout_u(&k, K.vbl_seq);
 	if (K.hw && K.hw->debug) { kout_c(&k, ' '); k.len += (size_t)K.hw->debug(o + k.len, (int)(k.cap - k.len)); }
 	kout_c(&k, '\n');
 	return (int)k.len;
 }
-/* /sys/class/drm/ranix_flip: flip mode on (1) or off (0) at run time */
+/* /sys/class/drm/ranix_flip, at run time */
 int drm_kms_hwflip(int set)
 {
 	if (set < 0) return K.hwflip;
 	if (set && (!K.hw || !K.hw->flip)) return -ENODEV_;
-	K.hwflip = set ? 1 : 0;
+	K.hwflip = set;
 	return K.hwflip;
 }
+int drm_kms_async(void) { return K.hw && K.hw->async_flip; }
 int drm_kms_mode_size(uint32_t *w, uint32_t *h) { *w = K.w; *h = K.h; return K.ok; }
 int drm_kms_connector_status(void) { return K.ok; }
 uint32_t drm_kms_dpms(void) { return K.dpms; }
@@ -163,12 +191,10 @@ static void vbl_update_locked(void)
 			K.vbl_seq += d;
 			K.vbl_ns = now > since ? now - since : now;   /* when this vblank began */
 		}
-	} else {
-		uint64_t s = now / K.frame_ns;
-		if (s != K.sw_base + K.vbl_seq) {
-			K.vbl_seq = s - K.sw_base;
-			K.vbl_ns = s * K.frame_ns;
-		}
+	} else if ((int64_t)(now - K.vbl_ns) >= (int64_t)K.frame_ns) {      /* the processor that wrote it may be a little ahead */
+		uint64_t d = (now - K.vbl_ns) / K.frame_ns;
+		K.vbl_seq += d;
+		K.vbl_ns += d * K.frame_ns;
 	}
 }
 
@@ -195,6 +221,33 @@ static void stamp(drm_pending_t *p, uint64_t seq, uint64_t ns)
 	}
 }
 
+/* under drm_ev_lock: finish the flip in flight if its picture is on the screen */
+static void flip_check(void)
+{
+	if (!K.flip_pending || !K.hw->flip_landed()) return;
+	vbl_update_locked();
+	if (K.hw->no_beam) {
+		uint64_t now = drm_now_ns();
+		K.vbl_seq++;
+		if ((int64_t)(now - K.vbl_ns) > 0) K.vbl_ns = now;
+	} else if (K.vbl_seq <= K.flip_seq && !K.flip_async) {
+		/* at most one flip per vblank: a flip written during a vblank can latch before
+		 * the frame counter moves, and two completions must not share a sequence */
+		return;
+	}
+	K.flip_seq = K.vbl_seq;
+	K.flip_pending = 0;
+	if (K.flip_ev) { stamp(K.flip_ev, K.vbl_seq, K.vbl_ns); drm_event_deliver(K.flip_ev); K.flip_ev = NULL; }
+	wake_up(&K.flip_wq);
+}
+
+void drm_kms_flip_landed(void)
+{
+	uint64_t f = spin_lock_irq(&drm_ev_lock);
+	flip_check();
+	spin_unlock_irq(&drm_ev_lock, f);
+}
+
 /* 1 ms tick on CPU0, interrupt context */
 void drm_kms_tick(void)
 {
@@ -203,14 +256,7 @@ void drm_kms_tick(void)
 	uint64_t f = spin_lock_irq(&drm_ev_lock);
 	if (!K.pending && !K.flip_pending) { spin_unlock_irq(&drm_ev_lock, f); return; }
 	vbl_update_locked();
-	/* at most one flip per vblank: a flip written during a vblank can latch before
-	 * the frame counter moves, and two completions must not share a sequence */
-	if (K.flip_pending && K.vbl_seq > K.flip_seq && K.hw->flip_landed()) {
-		K.flip_seq = K.vbl_seq;
-		K.flip_pending = 0;
-		K.flip_done = 1;
-		if (K.flip_ev) { stamp(K.flip_ev, K.vbl_seq, K.vbl_ns); drm_event_deliver(K.flip_ev); K.flip_ev = NULL; }
-	}
+	flip_check();
 	drm_pending_t **pp = &K.pending;
 	while (*pp) {
 		drm_pending_t *p = *pp;
@@ -248,21 +294,25 @@ static int hw_eligible(drm_fb_t *fb)
 	return 1;
 }
 
-static void hw_restore_fw(void)
-{
-	if (!K.hw_scan) return;
-	K.hw->flip_firmware();
-	K.hw_scan = 0;
-}
-
 /* "t" into ranix_flip: the back end's own check that a flip shows the right pixels */
 int drm_kms_selftest(void)
 {
-	if (!K.hw || !K.hw->selftest || K.hw_scan || K.flip_pending) return -EBUSY_;
+	if (!K.hw || !K.hw->selftest || K.hw_scan || K.flip_pending || K.next) return -EBUSY_;
 	return K.hw->selftest();
 }
 
 /* ── copy presentation ────────────────────────────────────────── */
+
+/* where byte xb of row y is in fb's object; *run: how many follow it in one piece */
+static uint64_t fb_at(const drm_fb_t *fb, uint32_t xb, uint32_t y, uint64_t *run)
+{
+	const drm_tiling_t *t = fb->tiling;
+	if (!t) { *run = fb->pitch - xb; return fb->offset + (uint64_t)y * fb->pitch + xb; }
+	uint64_t tile = (uint64_t)(y / t->h) * (fb->pitch / t->w) + xb / t->w;
+	uint32_t in = xb % t->w, col = in / t->col;
+	*run = t->col - in % t->col;
+	return fb->offset + tile * t->w * t->h + (uint64_t)col * t->col * t->h + (y % t->h) * t->col + in % t->col;
+}
 
 static void fill_row(uint32_t *row, int x1, int x2, int y)
 {
@@ -276,18 +326,19 @@ static void fill_row(uint32_t *row, int x1, int x2, int y)
 		memset(row + x1 + keep, 0, (size_t)(x2 - x1 - keep) * 4);
 		sx2 = fb->width;
 	}
-	uint64_t off = fb->offset + (uint64_t)sy * fb->pitch + (uint64_t)sx1 * fb->cpp;
+	uint32_t xb = (uint32_t)sx1 * fb->cpp;
 	uint64_t bytes = (uint64_t)(sx2 - sx1) * fb->cpp;
 	uint32_t *out = row + x1;
 	if (fb->cpp == 4) {
 		uint8_t *dst = (uint8_t *)out;
 		while (bytes) {
-			uint64_t av;
+			uint64_t av, run, off = fb_at(fb, xb, (uint32_t)sy, &run);
 			void *src = drm_gem_vaddr(fb->obj, off, &av);
 			if (!src) { memset(dst, 0, bytes); break; }
 			uint64_t n = av < bytes ? av : bytes;
+			if (n > run) n = run;
 			memcpy(dst, src, n);
-			dst += n; off += n; bytes -= n;
+			dst += n; xb += (uint32_t)n; bytes -= n;
 		}
 		int np = (int)(sx2 - sx1);
 		if (fb->format == DRM_FORMAT_XBGR8888 || fb->format == DRM_FORMAT_ABGR8888)
@@ -297,8 +348,9 @@ static void fill_row(uint32_t *row, int x1, int x2, int y)
 			}
 	} else {                                   /* RGB565 */
 		int np = (int)(sx2 - sx1);
-		for (int i = 0; i < np; i++, off += 2) {
-			uint16_t *s = drm_gem_vaddr(fb->obj, off, NULL);
+		for (int i = 0; i < np; i++, xb += 2) {
+			uint64_t run;
+			uint16_t *s = drm_gem_vaddr(fb->obj, fb_at(fb, xb, (uint32_t)sy, &run), NULL);
 			uint16_t v = s ? *s : 0;
 			uint32_t r = (v >> 11) & 31, g = (v >> 5) & 63, b = v & 31;
 			out[i] = ((r << 3 | r >> 2) << 16) | ((g << 2 | g >> 4) << 8) | (b << 3 | b >> 2);
@@ -373,59 +425,70 @@ static void fb_put(drm_fb_t *fb)
 	kfree(fb);
 }
 
+/* release what the last flip took off the screen, once it has landed */
 static void reap_flip(void)
 {
 	uint64_t f = spin_lock_irq(&drm_ev_lock);
-	drm_fb_t *old = K.flip_done ? K.flip_old : NULL;
-	if (old) { K.flip_old = NULL; K.flip_done = 0; }
+	drm_fb_t *old = K.flip_pending ? NULL : K.flip_old;
+	if (old) K.flip_old = NULL;
 	spin_unlock_irq(&drm_ev_lock, f);
-	fb_put(old);
+	while (old) {
+		drm_fb_t *n = old->old_next;
+		uint32_t refs = old->old_refs;
+		old->old_refs = 0;
+		while (refs--) fb_put(old);
+		old = n;
+	}
 }
 
-/* wait (bounded) for a hardware flip in flight */
-static void flip_settle(void)
+/* The back end was told to show another picture (client: a program's own buffer).
+ * Until that is on the screen, ev waits and old stays. */
+static void flip_started(drm_pending_t *ev, drm_fb_t *old, int client, int async)
 {
-	for (int i = 0; i < 60 && K.flip_pending; i++) drm_sleep_ms(1);
-	reap_flip();
+	uint64_t f = spin_lock_irq(&drm_ev_lock);
+	if (K.flip_ev) { stamp(K.flip_ev, K.vbl_seq, K.vbl_ns); drm_event_deliver(K.flip_ev); }   /* one still in flight: overtaken */
+	K.flip_ev = ev;
+	if (old && !old->old_refs++) { old->old_next = K.flip_old; K.flip_old = old; }
+	K.flip_pending = 1;
+	K.flip_async = async;
+	K.hw_scan = client;
+	flip_check();                          /* it may have landed before we said that one is pending */
+	spin_unlock_irq(&drm_ev_lock, f);
 }
 
-/* Make fb (already referenced by the caller for the CRTC) the scanout. With ev,
- * deliver it when the new image is on screen. vsync: wait for vblank (copy). */
-static int show(drm_fb_t *fb, drm_pending_t *ev, int vsync)
+/* the device draws this buffer in its own memory: have the picture in the pages KMS copies from */
+static void copy_ready(drm_fb_t *fb)
+{
+	if (fb && K.hw && K.hw->fetch) K.hw->fetch(fb->obj, fb->width, fb->height);
+}
+
+/* Make fb (already referenced by the caller for the CRTC) the scanout; its picture
+ * is finished. With ev, deliver it when the new image is on screen. vsync: wait for
+ * vblank (copy). No flip is in flight. */
+static void show(drm_fb_t *fb, drm_pending_t *ev, int vsync, int async)
 {
 	drm_fb_t *old = K.scan;
 	K.scan = fb;
 	if (fb) console_off();
-	/* bind and flush outside the lock (a whole buffer's cache lines); the flip
-	 * counts as pending from here, and the tick completes it once it lands */
-	if (fb && K.enabled && hw_eligible(fb) && K.hw->flip(fb->obj, fb->pitch) == 0) {
-		uint64_t f = spin_lock_irq(&drm_ev_lock);
-		K.flip_ev = ev;
-		K.flip_old = old;
-		K.flip_done = 0;
-		K.flip_pending = 1;
-		K.hw_scan = 1;
-		spin_unlock_irq(&drm_ev_lock, f);
-		return 0;
+	/* outside the lock: binding and flushing touch the whole buffer, and may sleep */
+	if (fb && K.enabled && hw_eligible(fb) && K.hw->flip(fb, async) == 0) {
+		flip_started(ev, old, 1, async);
+		return;
 	}
-	if (vsync) wait_vblank_start();
+	copy_ready(fb);
+	if (vsync && !async) wait_vblank_start();
 	present_all();
 	if (K.hw_scan) {
 		/* back to the firmware buffer, now holding this image */
-		uint64_t f = spin_lock_irq(&drm_ev_lock);
-		K.flip_ev = ev;
-		K.flip_old = old;
-		K.flip_done = 0;
-		K.flip_pending = 1;
-		hw_restore_fw();
-		spin_unlock_irq(&drm_ev_lock, f);
-		return 0;
+		K.hw->flip_firmware();
+		flip_started(ev, old, 0, 0);
+		return;
 	}
 	if (ev) {
 		uint64_t f = spin_lock_irq(&drm_ev_lock);
 		vbl_update_locked();
-		if (vsync && K.hwcount) {
-			/* copied right after this vblank began: it is on screen now */
+		if ((vsync && K.hwcount) || async) {
+			/* copied right after this vblank began, or not to wait for one: it is on screen now */
 			stamp(ev, K.vbl_seq, K.vbl_ns);
 			drm_event_deliver(ev);
 		} else {
@@ -437,26 +500,211 @@ static int show(drm_fb_t *fb, drm_pending_t *ev, int vsync)
 		spin_unlock_irq(&drm_ev_lock, f);
 	}
 	fb_put(old);
+}
+
+/* ── a flip that waits for its picture ────────────────────────── */
+
+static void flip_thread_wake(void)
+{
+	uint64_t f = spin_lock_irq(&drm_ev_lock);
+	K.work = 1;
+	spin_unlock_irq(&drm_ev_lock, f);
+	wake_up(&K.flip_wq);
+}
+
+static void next_finished(drm_fence_t *f, drm_fence_cb_t *cb) { (void)f; (void)cb; flip_thread_wake(); }
+
+/* What has to end before fb's picture can be shown, or copied if that is what will be
+ * done with it; *work NULL: nothing. A device that keeps the order shows a picture after
+ * its drawing by itself; a copy is made here, and nobody may wait for it with drm_lock. */
+static int picture_fence(const drm_fb_t *fb, int copied, drm_fence_t **work)
+{
+	int e = drm_gem_fence(fb->obj, 0, work);
+	if (e || !*work) return e;
+	int ordered = !copied && K.hw && K.hw->in_order && K.hwflip != 2 && drm_fence_on(*work, K.hw->in_order->ctx);
+	if (ordered || drm_fence_done(*work)) {
+		drm_fence_put(*work);
+		*work = NULL;
+	}
 	return 0;
 }
 
+/* take the waiting flip off its fence; its fb and event are the caller's */
+static drm_fb_t *next_take(drm_pending_t **ev)
+{
+	drm_fb_t *fb = K.next;
+	if (!fb) { *ev = NULL; return NULL; }
+	drm_fence_del_cb(K.next_fence, &K.next_cb);
+	drm_fence_put(K.next_fence);
+	*ev = K.next_ev;
+	K.next = NULL;
+	K.next_fence = NULL;
+	K.next_ev = NULL;
+	return fb;
+}
+
+/* and put it up, if its picture is finished and nothing is in flight */
+static void next_go(void)
+{
+	if (!K.next || K.flip_pending || !drm_fence_done(K.next_fence)) return;
+	drm_pending_t *ev;
+	int async = K.next_async;
+	drm_fb_t *fb = next_take(&ev);
+	show(fb, ev, 1, async);
+}
+
+/* the program that asked for it is going, or its framebuffer: it will not be shown */
+static void next_drop(void)
+{
+	drm_pending_t *ev;
+	fb_put(next_take(&ev));
+	if (!ev) return;
+	uint64_t f = spin_lock_irq(&drm_ev_lock);
+	vbl_update_locked();
+	stamp(ev, K.vbl_seq, K.vbl_ns);
+	drm_event_deliver(ev);
+	spin_unlock_irq(&drm_ev_lock, f);
+}
+
+/* ── a change to the picture on the screen that is still being drawn ── */
+
+static void change_drop(struct change *c)
+{
+	drm_fence_put(c->fence);
+	fb_put(c->fb);
+	memset(c, 0, sizeof(*c));
+}
+
+/* Copy what is finished, and have the fence of the next one tell the flip thread. A client
+ * that draws without a pause gets a copy for every picture it finishes: a later change
+ * never puts an earlier one off. */
+static void change_go(void)
+{
+	struct change *c = K.change;
+	while (c->fb) {
+		int shown = c->fb == K.scan && K.enabled && !K.hw_scan;     /* else it is of no more interest */
+		if (K.flip_pending) { flip_thread_wake(); return; }     /* it goes on when that has landed */
+		if (shown && c->fence && !drm_fence_done(c->fence)) {
+			if (K.change_cb.fn) return;            /* the fence knows already */
+			if (!drm_fence_add_cb(c->fence, &K.change_cb, next_finished)) { drm_fence_want(c->fence); return; }
+		}
+		if (c->fence) drm_fence_del_cb(c->fence, &K.change_cb);
+		memset(&K.change_cb, 0, sizeof(K.change_cb));
+		if (shown) {
+			copy_ready(c->fb);
+			present(c->x1 - (int)K.cx, c->y1 - (int)K.cy, c->x2 - (int)K.cx, c->y2 - (int)K.cy);
+		}
+		change_drop(c);
+		c[0] = c[1];
+		memset(&c[1], 0, sizeof(c[1]));
+	}
+}
+
+/* takes the reference to work */
+static void change_add(drm_fb_t *fb, const struct drm_clip_rect *r, uint32_t n, drm_fence_t *work)
+{
+	struct change *c = &K.change[K.change[0].fb != NULL];
+	if (c->fb != fb) {
+		change_drop(c);
+		fb->refcount++;
+		*c = (struct change){ .fb = fb, .x1 = (int)fb->width, .y1 = (int)fb->height };
+	}
+	if (!n) { c->x1 = c->y1 = 0; c->x2 = (int)fb->width; c->y2 = (int)fb->height; }
+	for (uint32_t i = 0; i < n; i++) {
+		if (r[i].x1 < c->x1) c->x1 = r[i].x1;
+		if (r[i].y1 < c->y1) c->y1 = r[i].y1;
+		if (r[i].x2 > c->x2) c->x2 = r[i].x2;
+		if (r[i].y2 > c->y2) c->y2 = r[i].y2;
+	}
+	drm_fence_put(c->fence);                               /* the later fence ends after this one */
+	c->fence = work;
+	change_go();
+}
+
+static void flip_thread(void)
+{
+	for (;;) {
+		uint64_t f = spin_lock_irq(&drm_ev_lock);
+		while (!K.work || K.flip_pending) {
+			sleep_on_locked(&K.flip_wq, &drm_ev_lock, f);
+			f = spin_lock_irq(&drm_ev_lock);
+		}
+		K.work = 0;
+		spin_unlock_irq(&drm_ev_lock, f);
+		mutex_lock(&drm_lock);
+		reap_flip();
+		next_go();
+		change_go();
+		mutex_unlock(&drm_lock);
+	}
+}
+
+/* ── the screen at rest ───────────────────────────────────────── */
+
+/* what the CRTC is set to: it may not be on the screen yet */
+static drm_fb_t *crtc_fb(void) { return K.next ? K.next : K.scan; }
+
+static drm_fb_t *fb_lookup(uint32_t id);
+
+/* Sleep until no flip is in flight or waiting and, with fb_id, that framebuffer's
+ * picture is finished, all at the same moment. drm_lock is given up meanwhile, so
+ * look things up after it, not before. 0, -EINTR on a signal, -ENOMEM; -EACCES:
+ * the card is not owner's any more (the session changed since the call began), and
+ * its picture would come on top of the new one's. NULL: a call anybody may make. */
+static int settle(const drm_filep_t *owner, uint32_t fb_id)
+{
+	uint64_t end = drm_now_ns() + 2000000000ULL;       /* a stopped pipe takes no flip */
+	for (;;) {
+		if (owner && drm_master != owner) return -EACCES_;
+		drm_fence_t *work = NULL;
+		int e = 0;
+		next_go();
+		reap_flip();
+		if (K.flip_pending) {
+			if (drm_now_ns() >= end) return 0;
+		} else if (K.next) {
+			work = drm_fence_get(K.next_fence);
+		} else {
+			drm_fb_t *fb = fb_id ? fb_lookup(fb_id) : NULL;
+			if (fb) e = picture_fence(fb, !hw_eligible(fb), &work);
+			if (e || !work) return e;
+		}
+		mutex_unlock(&drm_lock);
+		if (work) e = drm_fence_wait(work, DRM_FENCE_FOREVER);
+		else {
+			uint64_t f = spin_lock_irq(&drm_ev_lock);
+			if (K.flip_pending) sleep_on_locked_until_ns(&K.flip_wq, &drm_ev_lock, f, end);
+			else spin_unlock_irq(&drm_ev_lock, f);
+			if (task_has_actionable_signal()) e = -EINTR_;
+		}
+		mutex_lock(&drm_lock);
+		drm_fence_put(work);
+		if (e) return e;
+	}
+}
+
 /* turn the CRTC off. blank: paint black (an explicit disable), else leave the
- * last image (its owner went away). */
+ * last image (its owner went away). Does not wait, a closing program may be a
+ * killed one: a call that promises a dark screen settles after it. */
 static void crtc_disable(int blank)
 {
-	flip_settle();
+	next_drop();
 	drm_fb_t *old = K.scan;
-	K.scan = NULL;
-	if (K.hw_scan) {
-		/* the firmware buffer gets the last image, then the plane goes back to it */
-		if (old && !blank) { K.scan = old; K.hw_scan = 0; present_all(); K.scan = NULL; K.hw_scan = 1; }
-		hw_restore_fw();
-		for (int i = 0; i < 40 && !K.hw->flip_landed(); i++) drm_sleep_ms(1);
+	int client = K.hw_scan;
+	if (client && old && !blank) {       /* the firmware buffer gets the last image, then the plane goes back to it */
+		copy_ready(old);
+		K.hw_scan = 0;
+		present_all();
 	}
+	K.scan = NULL;
 	K.enabled = 0;
 	if (blank) present_all();
+	if (client) {
+		K.hw->flip_firmware();
+		flip_started(NULL, old, 0, 0);
+		flip_thread_wake();          /* perhaps nobody comes back to release it */
+	} else fb_put(old);
 	console_back();
-	fb_put(old);
 }
 
 /* ── lookups ──────────────────────────────────────────────────── */
@@ -469,8 +717,7 @@ static drm_fb_t *fb_lookup(uint32_t id)
 
 static int put_ids(uint64_t uptr, uint32_t ucount, const uint32_t *ids, uint32_t n)
 {
-	if (ucount >= n && n && uptr && copy_to_user((void *)(uintptr_t)uptr, ids, n * 4)) return -EFAULT_;
-	return 0;
+	return ucount >= n && uptr ? drm_give(uptr, ids, n * sizeof(*ids)) : 0;
 }
 
 static void mode_name(char *o, uint32_t w, uint32_t h)
@@ -554,7 +801,6 @@ static int mode_switch(uint32_t w, uint32_t h)
 	if (!K.hw || !K.hw->set_mode) return -EINVAL_;
 	uint32_t *row = kmalloc((size_t)w * 4);
 	if (!row) return -ENOMEM_;
-	flip_settle();
 	drm_fw_fb_t fw;
 	if (K.hw->set_mode(w, h, &fw)) { kfree(row); return -EINVAL_; }
 	kfree(K.row);
@@ -575,17 +821,17 @@ int drm_ioctl_getresources(drm_filep_t *fp, void *d)
 	struct drm_mode_card_res *r = d;
 	uint32_t n = 0;
 	for (drm_fb_t *f = K.fbs; f; f = f->next) if (f->owner == fp) n++;
+	int err = 0;
 	if (r->count_fbs >= n && n && r->fb_id_ptr) {
-		uint32_t i = 0;
-		for (drm_fb_t *f = K.fbs; f; f = f->next)
-			if (f->owner == fp) {
-				if (copy_to_user((void *)(uintptr_t)(r->fb_id_ptr + 4ULL * i), &f->id, 4)) return -EFAULT_;
-				i++;
-			}
+		uint32_t i = 0, *ids = kmalloc(n * sizeof(*ids));
+		if (!ids) return -ENOMEM_;
+		for (drm_fb_t *f = K.fbs; f; f = f->next) if (f->owner == fp) ids[i++] = f->id;
+		err = drm_give(r->fb_id_ptr, ids, n * sizeof(*ids));
+		kfree(ids);
+		if (err) return err;
 	}
 	r->count_fbs = n;
 	uint32_t c = ID_CRTC, e = ID_ENCODER, k = ID_CONNECTOR;
-	int err;
 	if ((err = put_ids(r->crtc_id_ptr, r->count_crtcs, &c, 1))) return err;
 	if ((err = put_ids(r->encoder_id_ptr, r->count_encoders, &e, 1))) return err;
 	if ((err = put_ids(r->connector_id_ptr, r->count_connectors, &k, 1))) return err;
@@ -600,7 +846,7 @@ int drm_ioctl_getcrtc(drm_filep_t *fp, void *d)
 	(void)fp;
 	struct drm_mode_crtc *c = d;
 	if (c->crtc_id != ID_CRTC) return -ENOENT_;
-	c->fb_id = K.enabled && K.scan ? K.scan->id : 0;
+	c->fb_id = K.enabled && crtc_fb() ? crtc_fb()->id : 0;
 	c->x = K.cx; c->y = K.cy;
 	c->gamma_size = 0;
 	c->mode_valid = K.enabled;
@@ -610,29 +856,31 @@ int drm_ioctl_getcrtc(drm_filep_t *fp, void *d)
 
 int drm_ioctl_setcrtc(drm_filep_t *fp, void *d)
 {
-	(void)fp;
 	struct drm_mode_crtc *c = d;
 	if (c->crtc_id != ID_CRTC) return -ENOENT_;
-	reap_flip();
+	uint32_t conn = 0;
+	int ce = c->mode_valid && c->count_connectors == 1 ? drm_fetch(&conn, c->set_connectors_ptr, 4) : 0;
+	int se = settle(fp, c->mode_valid ? c->fb_id : 0);
+	if (se) return se;
 	if (!c->mode_valid) {
 		if (c->fb_id || c->count_connectors) return -EINVAL_;
 		crtc_disable(1);
+		settle(NULL, 0);
 		return 0;
 	}
 	uint32_t mw = c->mode.hdisplay, mh = c->mode.vdisplay;
 	if ((mw != K.w || mh != K.h) && !(K.hw && K.hw->set_mode && mode_listed(mw, mh))) return -EINVAL_;
 	if (c->count_connectors > 1) return -EINVAL_;
-	if (c->count_connectors) {
-		uint32_t id;
-		if (copy_from_user(&id, (void *)(uintptr_t)c->set_connectors_ptr, 4)) return -EFAULT_;
-		if (id != ID_CONNECTOR) return -ENOENT_;
-	}
+	if (ce) return ce;
+	if (c->count_connectors && conn != ID_CONNECTOR) return -ENOENT_;
 	if (c->fb_id == 0) {
 		/* the state GETCRTC reported before any client: the firmware picture with no
 		 * framebuffer object. Clients (glmark2) put it back on exit; the console
 		 * returns to the screen. */
 		crtc_disable(0);
-		int e = mode_switch(mw, mh);
+		int e = settle(fp, 0);
+		if (e) return e;
+		e = mode_switch(mw, mh);
 		K.enabled = 1;
 		return e;
 	}
@@ -641,15 +889,14 @@ int drm_ioctl_setcrtc(drm_filep_t *fp, void *d)
 	else fb = fb_lookup(c->fb_id);
 	if (!fb) return -ENOENT_;
 	if ((uint64_t)c->x + mw > fb->width || (uint64_t)c->y + mh > fb->height) return -ENOSPC_;
-	flip_settle();
 	int me = mode_switch(mw, mh);
 	if (me) return me;
 	fb->refcount++;
 	K.cx = c->x; K.cy = c->y;
 	K.enabled = 1;
-	int e = show(fb, NULL, 0);
-	flip_settle();                         /* legacy SETCRTC returns with the image on screen */
-	return e;
+	show(fb, NULL, 0, 0);
+	settle(NULL, 0);                       /* legacy SETCRTC returns with the image on screen */
+	return 0;
 }
 
 static int cursor_set(uint32_t flags, uint32_t crtc, int32_t x, int32_t y, uint32_t w, uint32_t h,
@@ -675,24 +922,18 @@ static int cursor_set(uint32_t flags, uint32_t crtc, int32_t x, int32_t y, uint3
 	if (flags & DRM_MODE_CURSOR_BO) cursor_define();
 	else if (K.cur_hw && K.cur) K.hw->cursor_move(K.cur_x, K.cur_y);
 	if (!K.enabled) return 0;
-	if (K.hw_scan && sw_cursor()) {                  /* the cursor is drawn by copying: leave flip mode */
-		flip_settle();
-		drm_fb_t *s = K.scan;
-		if (s) s->refcount++;
-		int e = show(s, NULL, 1);
-		flip_settle();
-		return e;
-	}
 	if (!K.hw_scan) {
 		if (was) present(ox, oy, ox + ow, oy + oh);
 		if (sw_cursor()) present(K.cur_x, K.cur_y, K.cur_x + (int)K.cur_w, K.cur_y + (int)K.cur_h);
-		if (!sw_cursor() && was && K.scan && hw_eligible(K.scan)) {   /* cursor gone: flip mode again */
-			K.scan->refcount++;
-			flip_settle();
-			show(K.scan, NULL, 0);
-			flip_settle();
-		}
 	}
+	/* a cursor drawn here needs the copy, and without it the buffer itself can be shown again */
+	if (!K.scan || K.hw_scan == hw_eligible(K.scan) || (!K.hw_scan && !was)) return 0;
+	int e = settle(fp, 0);
+	if (e) return e;
+	if (!K.scan || !K.enabled) return 0;             /* gone while we slept */
+	K.scan->refcount++;
+	show(K.scan, NULL, 1, 0);
+	settle(NULL, 0);
 	return 0;
 }
 
@@ -743,13 +984,12 @@ int drm_ioctl_getconnector(drm_filep_t *fp, void *d)
 	/* as many as the caller has room for, preferred first: clients that ask for
 	 * one mode (test_drm, Fjord) get the preferred one */
 	uint32_t nc = c->count_modes < nm ? c->count_modes : nm;
-	if (nc && c->modes_ptr &&
-	    copy_to_user((void *)(uintptr_t)c->modes_ptr, ml, nc * sizeof(ml[0]))) return -EFAULT_;
+	if (nc && c->modes_ptr && (e = drm_give(c->modes_ptr, ml, nc * sizeof(ml[0])))) return e;
 	uint32_t props[2] = { PROP_DPMS, PROP_NONDESKTOP };
 	uint64_t vals[2] = { K.dpms, 0 };
 	if (c->count_props >= 2) {
-		if (c->props_ptr && copy_to_user((void *)(uintptr_t)c->props_ptr, props, sizeof(props))) return -EFAULT_;
-		if (c->prop_values_ptr && copy_to_user((void *)(uintptr_t)c->prop_values_ptr, vals, sizeof(vals))) return -EFAULT_;
+		if (c->props_ptr && (e = drm_give(c->props_ptr, props, sizeof(props)))) return e;
+		if (c->prop_values_ptr && (e = drm_give(c->prop_values_ptr, vals, sizeof(vals)))) return e;
 	}
 	c->count_encoders = 1;
 	c->count_modes = nm;
@@ -785,30 +1025,22 @@ int drm_ioctl_getproperty(drm_filep_t *fp, void *d)
 	p->flags = props_tab[i].flags;
 	if (p->prop_id == PROP_NONDESKTOP) {
 		uint64_t mm[2] = { 0, 1 };
-		if (p->count_values >= 2 && p->values_ptr &&
-		    copy_to_user((void *)(uintptr_t)p->values_ptr, mm, sizeof(mm))) return -EFAULT_;
+		int e = p->count_values >= 2 && p->values_ptr ? drm_give(p->values_ptr, mm, sizeof(mm)) : 0;
 		p->count_values = 2;
 		p->count_enum_blobs = 0;
-		return 0;
+		return e;
 	}
 	const char *const *names = p->prop_id == PROP_DPMS ? dpms_names : type_names;
 	uint32_t n = p->prop_id == PROP_DPMS ? 4 : 3;
-	if (p->count_values >= n && p->values_ptr)
-		for (uint32_t k = 0; k < n; k++) {
-			uint64_t v = k;
-			if (copy_to_user((void *)(uintptr_t)(p->values_ptr + 8ULL * k), &v, 8)) return -EFAULT_;
-		}
-	if (p->count_enum_blobs >= n && p->enum_blob_ptr)
-		for (uint32_t k = 0; k < n; k++) {
-			struct drm_mode_property_enum en;
-			memset(&en, 0, sizeof(en));
-			en.value = k;
-			strcpy(en.name, names[k]);
-			if (copy_to_user((void *)(uintptr_t)(p->enum_blob_ptr + sizeof(en) * k), &en, sizeof(en))) return -EFAULT_;
-		}
+	uint64_t v[4];
+	struct drm_mode_property_enum en[4];
+	memset(en, 0, sizeof(en));
+	for (uint32_t k = 0; k < n; k++) { v[k] = en[k].value = k; strcpy(en[k].name, names[k]); }
+	int e = p->count_values >= n && p->values_ptr ? drm_give(p->values_ptr, v, n * sizeof(v[0])) : 0;
+	if (!e && p->count_enum_blobs >= n && p->enum_blob_ptr) e = drm_give(p->enum_blob_ptr, en, n * sizeof(en[0]));
 	p->count_values = n;
 	p->count_enum_blobs = n;
-	return 0;
+	return e;
 }
 
 static int set_prop(uint32_t obj, uint32_t type, uint32_t prop, uint64_t v)
@@ -852,12 +1084,13 @@ int drm_ioctl_obj_getproperties(drm_filep_t *fp, void *d)
 	} else if (g->obj_id == ID_ENCODER || fb_lookup(g->obj_id)) {
 		return -EINVAL_;                  /* objects without properties */
 	} else return -ENOENT_;
-	if (g->count_props >= n && n) {
-		if (g->props_ptr && copy_to_user((void *)(uintptr_t)g->props_ptr, ids, n * 4)) return -EFAULT_;
-		if (g->prop_values_ptr && copy_to_user((void *)(uintptr_t)g->prop_values_ptr, vals, n * 8)) return -EFAULT_;
+	int e = 0;
+	if (g->count_props >= n) {
+		if (g->props_ptr) e = drm_give(g->props_ptr, ids, n * sizeof(ids[0]));
+		if (!e && g->prop_values_ptr) e = drm_give(g->prop_values_ptr, vals, n * sizeof(vals[0]));
 	}
 	g->count_props = n;
-	return 0;
+	return e;
 }
 
 int drm_ioctl_getpropblob(drm_filep_t *fp, void *d)
@@ -866,10 +1099,9 @@ int drm_ioctl_getpropblob(drm_filep_t *fp, void *d)
 	struct drm_mode_get_blob *g = d;
 	for (drm_blob_t *b = K.blobs; b; b = b->next)
 		if (b->id == g->blob_id) {
-			if (g->length >= b->len && g->data &&
-			    copy_to_user((void *)(uintptr_t)g->data, b->data, b->len)) return -EFAULT_;
+			int e = g->length >= b->len && g->data ? drm_give(g->data, b->data, b->len) : 0;
 			g->length = b->len;
-			return 0;
+			return e;
 		}
 	return -ENOENT_;
 }
@@ -880,7 +1112,8 @@ int drm_ioctl_createpropblob(drm_filep_t *fp, void *d)
 	if (!c->length || c->length > 65536) return -EINVAL_;
 	drm_blob_t *b = kmalloc(sizeof(*b) + c->length);
 	if (!b) return -ENOMEM_;
-	if (copy_from_user(b->data, (void *)(uintptr_t)c->data, c->length)) { kfree(b); return -EFAULT_; }
+	int e = drm_fetch(b->data, c->data, c->length);
+	if (e) { kfree(b); return e; }
 	b->id = BLOB_ID_BASE + K.next_blob++;
 	b->len = c->length;
 	b->owner = fp;
@@ -914,8 +1147,9 @@ static uint32_t fmt_cpp(uint32_t f)
 	return 0;
 }
 
+/* mod: the layout the caller names, NULL: it names none, the object says */
 static int fb_create(drm_filep_t *fp, uint32_t w, uint32_t h, uint32_t fmt, uint32_t handle,
-                     uint32_t pitch, uint32_t offset, uint32_t *id)
+                     uint32_t pitch, uint32_t offset, const uint64_t *mod, uint32_t *id)
 {
 	uint32_t cpp = fmt_cpp(fmt);
 	if (!cpp) return -EINVAL_;
@@ -923,7 +1157,16 @@ static int fb_create(drm_filep_t *fp, uint32_t w, uint32_t h, uint32_t fmt, uint
 	if (pitch < w * cpp || (pitch & (cpp - 1))) return -EINVAL_;
 	drm_gem_t *o = drm_gem_lookup(fp, handle);
 	if (!o) return -ENOENT_;
-	if ((uint64_t)offset + (uint64_t)pitch * (h - 1) + (uint64_t)w * cpp > o->size) return -EINVAL_;
+	uint64_t layout = mod ? *mod : o->modifier, bytes = (uint64_t)pitch * (h - 1) + (uint64_t)w * cpp;
+	const drm_tiling_t *t = NULL;
+	if (layout != DRM_FORMAT_MOD_LINEAR) {
+		for (uint32_t i = 0; drm_drv && i < drm_drv->ntilings && !t; i++)
+			if (drm_drv->tilings[i].modifier == layout) t = &drm_drv->tilings[i];
+		if (!t || pitch % t->w || offset % ((uint32_t)t->w * t->h)) return -EINVAL_;
+		if (o->modifier == layout && o->stride != pitch) return -EINVAL_;
+		bytes = (uint64_t)pitch * ((h + t->h - 1) / t->h * t->h);      /* whole tiles */
+	}
+	if (offset + bytes > o->size) return -EINVAL_;
 	drm_fb_t *fb = kmalloc(sizeof(*fb));
 	if (!fb) return -ENOMEM_;
 	memset(fb, 0, sizeof(*fb));
@@ -934,6 +1177,7 @@ static int fb_create(drm_filep_t *fp, uint32_t w, uint32_t h, uint32_t fmt, uint
 	drm_gem_get(o);
 	fb->width = w; fb->height = h; fb->pitch = pitch; fb->offset = offset;
 	fb->format = fmt; fb->cpp = cpp;
+	fb->modifier = layout; fb->tiling = t;
 	fb->next = K.fbs;
 	K.fbs = fb;
 	*id = fb->id;
@@ -948,16 +1192,16 @@ int drm_ioctl_addfb(drm_filep_t *fp, void *d)
 	else if (c->bpp == 32 && c->depth == 32) fmt = DRM_FORMAT_ARGB8888;
 	else if (c->bpp == 16 && c->depth == 16) fmt = DRM_FORMAT_RGB565;
 	else return -EINVAL_;
-	return fb_create(fp, c->width, c->height, fmt, c->handle, c->pitch, 0, &c->fb_id);
+	return fb_create(fp, c->width, c->height, fmt, c->handle, c->pitch, 0, NULL, &c->fb_id);
 }
 
 int drm_ioctl_addfb2(drm_filep_t *fp, void *d)
 {
 	struct drm_mode_fb_cmd2 *c = d;
 	if (c->flags & ~(uint32_t)DRM_MODE_FB_MODIFIERS) return -EINVAL_;
-	if ((c->flags & DRM_MODE_FB_MODIFIERS) && c->modifier[0] != DRM_FORMAT_MOD_LINEAR) return -EINVAL_;
 	for (int i = 1; i < 4; i++) if (c->handles[i] || c->pitches[i] || c->offsets[i]) return -EINVAL_;
-	return fb_create(fp, c->width, c->height, c->pixel_format, c->handles[0], c->pitches[0], c->offsets[0], &c->fb_id);
+	return fb_create(fp, c->width, c->height, c->pixel_format, c->handles[0], c->pitches[0], c->offsets[0],
+	                 c->flags & DRM_MODE_FB_MODIFIERS ? &c->modifier[0] : NULL, &c->fb_id);
 }
 
 static int fb_remove(drm_filep_t *fp, uint32_t id, int disable)
@@ -967,14 +1211,75 @@ static int fb_remove(drm_filep_t *fp, uint32_t id, int disable)
 			drm_fb_t *fb = *pp;
 			if (fb->owner != fp) return -ENOENT_;
 			*pp = fb->next;
-			if (K.scan == fb && disable) crtc_disable(0);
+			if (crtc_fb() == fb && disable) crtc_disable(0);
 			fb_put(fb);
 			return 0;
 		}
 	return -ENOENT_;
 }
 
-int drm_ioctl_rmfb(drm_filep_t *fp, void *d) { reap_flip(); return fb_remove(fp, *(uint32_t *)d, 1); }
+/* "l" into ranix_flip, no card needed: a framebuffer in a layout its buffer's driver lists is taken, whatever the
+ * display can scan out, and every byte of it has a place of its own, where the layout puts it (the copy path reads
+ * it there); any other layout is refused. Under drm_lock. */
+int drm_kms_layouts_selftest(void)
+{
+	static const drm_tiling_t listed[] = { { 1, 512, 8, 512 }, { 2, 128, 32, 16 } };   /* the shapes of Intel's X and Y */
+	static drm_driver_t drv;                   /* stays: somebody may read drm_drv without the lock */
+	enum { H = 32, UNSAID = 0 };
+	static const struct { uint64_t named, of; uint32_t stride, pitch; int want; } c[] = {
+		{ 1, 0, 0, 1024, 0 }, { 2, 0, 0, 1024, 0 }, { 3, 0, 0, 1024, -EINVAL_ },   /* the third is in no list */
+		{ 1, 0, 0, 1280, -EINVAL_ },                                               /* rows of two and a half tiles */
+		{ UNSAID, 1, 1024, 1024, 0 }, { UNSAID, 1, 2048, 1024, -EINVAL_ },          /* what the buffer says of itself */
+	};
+	const drm_driver_t *was = drm_drv;
+	drm_gem_t *o = drm_gem_alloc(16 * PAGE_SIZE);
+	drm_filep_t *fp = kmalloc(sizeof(*fp));
+	uint8_t *seen = kmalloc(H * 1024);
+	int e = o && fp && seen ? 0 : -ENOMEM_;
+	if (e) goto out;
+	memset(fp, 0, sizeof(*fp));
+	fp->handles = &o;
+	fp->nhandles = 1;
+	if (was) drv = *was;
+	drv.tilings = listed;
+	drv.ntilings = 2;
+	drm_drv = &drv;
+	for (uint32_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+		uint32_t id;
+		uint64_t run;
+		o->modifier = c[i].of;
+		o->stride = c[i].stride;
+		int r = fb_create(fp, 256, H, DRM_FORMAT_XRGB8888, 1, c[i].pitch, 0, c[i].named == UNSAID ? NULL : &c[i].named, &id);
+		int ok = r == c[i].want;
+		if (r == 0) {
+			drm_fb_t *fb = fb_lookup(id);
+			const drm_tiling_t *t = fb->tiling;
+			ok &= t && fb_at(fb, 0, 1, &run) == t->col && fb_at(fb, t->w, 0, &run) == (uint64_t)t->w * t->h;
+			memset(seen, 0, H * 1024);
+			for (uint32_t y = 0; y < H && ok; y++)
+				for (uint32_t x = 0; x < 1024 && ok; x++) {
+					uint64_t at = fb_at(fb, x, y, &run);
+					ok = at < H * 1024 && !seen[at]++;
+				}
+			fb_remove(fp, id, 0);
+		}
+		if (!ok) { kprintf(KERN_ERR "drm: layouts selftest: case %u answered %d\n", i, r); e = -EIO_; }
+	}
+	drm_drv = was;
+out:
+	if (o) drm_gem_put(o);
+	kfree(fp);
+	kfree(seen);
+	return e;
+}
+
+int drm_ioctl_rmfb(drm_filep_t *fp, void *d)
+{
+	reap_flip();
+	int shown = K.scan != NULL, e = fb_remove(fp, *(uint32_t *)d, 1);
+	if (shown && !K.scan) settle(NULL, 0);   /* it was the one on the screen */
+	return e;
+}
 
 int drm_ioctl_closefb(drm_filep_t *fp, void *d)
 {
@@ -1023,7 +1328,7 @@ int drm_ioctl_getfb2(drm_filep_t *fp, void *d)
 	c->width = fb->width; c->height = fb->height; c->pixel_format = fb->format;
 	c->flags = DRM_MODE_FB_MODIFIERS;
 	c->handles[0] = h; c->pitches[0] = fb->pitch; c->offsets[0] = fb->offset;
-	c->modifier[0] = DRM_FORMAT_MOD_LINEAR;
+	c->modifier[0] = fb->modifier;
 	return 0;
 }
 
@@ -1032,22 +1337,27 @@ int drm_ioctl_page_flip(drm_filep_t *fp, void *d)
 	struct drm_mode_crtc_page_flip *f = d;
 	if (f->crtc_id != ID_CRTC) return -ENOENT_;
 	if (f->flags & ~(uint32_t)(DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_PAGE_FLIP_ASYNC)) return -EINVAL_;
-	if (f->flags & DRM_MODE_PAGE_FLIP_ASYNC) return -EINVAL_;      /* DRM_CAP_ASYNC_PAGE_FLIP is 0 */
+	int async = (f->flags & DRM_MODE_PAGE_FLIP_ASYNC) != 0;
+	if (async && !drm_kms_async()) return -EINVAL_;
 	reap_flip();
-	if (K.flip_pending) return -EBUSY_;
+	if (K.scan && (K.flip_pending || K.next)) return -EBUSY_;      /* with nothing shown: the screen going off */
 	drm_fb_t *fb = fb_lookup(f->fb_id);
 	if (!fb) return -ENOENT_;
 	if (!K.enabled || !K.scan) return -EINVAL_;
 	if (fb->format != K.scan->format) return -EINVAL_;
 	if ((uint64_t)K.cx + K.w > fb->width || (uint64_t)K.cy + K.h > fb->height) return -ENOSPC_;
+	drm_fence_t *work;
+	int e = picture_fence(fb, !hw_eligible(fb), &work);
+	if (e) return e;
 	drm_pending_t *ev = NULL;
 	if (f->flags & DRM_MODE_PAGE_FLIP_EVENT) {
-		if (drm_event_space_take(fp, sizeof(struct drm_event_vblank))) return -ENOMEM_;
+		if (drm_event_space_take(fp, sizeof(struct drm_event_vblank))) { drm_fence_put(work); return -ENOMEM_; }
 		ev = kmalloc(sizeof(*ev));
 		if (!ev) {
 			uint64_t fl = spin_lock_irq(&drm_ev_lock);
 			fp->ev_space += sizeof(struct drm_event_vblank);
 			spin_unlock_irq(&drm_ev_lock, fl);
+			drm_fence_put(work);
 			return -ENOMEM_;
 		}
 		memset(ev, 0, sizeof(*ev));
@@ -1059,7 +1369,41 @@ int drm_ioctl_page_flip(drm_filep_t *fp, void *d)
 		ev->ev.vbl.user_data = f->user_data;
 	}
 	fb->refcount++;
-	return show(fb, ev, 1);
+	if (!work) { show(fb, ev, 1, async); return 0; }
+	K.next = fb;
+	K.next_ev = ev;
+	K.next_async = async;
+	K.next_fence = work;
+	if (drm_fence_add_cb(work, &K.next_cb, next_finished)) next_go();     /* finished just now */
+	else drm_fence_want(work);
+	return 0;
+}
+
+static int dirty(uint32_t fb_id, const struct drm_clip_rect *r, uint32_t n)
+{
+	drm_fb_t *fb = fb_lookup(fb_id);
+	if (!fb) return -ENOENT_;
+	if (fb != K.scan || !K.enabled) return 0;
+	if (!K.hw_scan) {                         /* copied, once the picture is finished: nobody waits for that here */
+		drm_fence_t *work;
+		int e = picture_fence(fb, 1, &work);
+		if (e) return e;
+		if (work || K.flip_pending || K.change[0].fb) { change_add(fb, r, n, work); return 0; }
+		copy_ready(fb);
+	}
+	if (K.hw_scan && K.hw->damage) {          /* the device keeps its own copy: send it the changes */
+		if (!n) K.hw->damage(fb->obj, 0, 0, (int)fb->width, (int)fb->height);
+		for (uint32_t i = 0; i < n; i++) K.hw->damage(fb->obj, r[i].x1, r[i].y1, r[i].x2, r[i].y2);
+		return 0;
+	}
+	if (K.hw_scan) {                          /* the plane reads memory: push the CPU's writes out */
+		drm_gem_flush(fb->obj, fb->offset, (uint64_t)fb->pitch * fb->height);
+		return 0;
+	}
+	if (!n) present_all();
+	for (uint32_t i = 0; i < n; i++)
+		present((int)r[i].x1 - (int)K.cx, (int)r[i].y1 - (int)K.cy, (int)r[i].x2 - (int)K.cx, (int)r[i].y2 - (int)K.cy);
+	return 0;
 }
 
 int drm_ioctl_dirtyfb(drm_filep_t *fp, void *d)
@@ -1070,26 +1414,12 @@ int drm_ioctl_dirtyfb(drm_filep_t *fp, void *d)
 	if (!fb) return -ENOENT_;
 	if (c->num_clips > DRM_MODE_FB_DIRTY_MAX_CLIPS) return -EINVAL_;
 	if (fb != K.scan || !K.enabled) return 0;
-	if (K.hw_scan && K.hw->damage) {          /* the device keeps its own copy: send it the changes */
-		if (!c->num_clips) { K.hw->damage(fb->obj, 0, 0, (int)fb->width, (int)fb->height); return 0; }
-		for (uint32_t i = 0; i < c->num_clips; i++) {
-			struct drm_clip_rect r;
-			if (copy_from_user(&r, (void *)(uintptr_t)(c->clips_ptr + sizeof(r) * i), sizeof(r))) return -EFAULT_;
-			K.hw->damage(fb->obj, r.x1, r.y1, r.x2, r.y2);
-		}
-		return 0;
-	}
-	if (K.hw_scan) {                          /* the plane reads memory: push the CPU's writes out */
-		drm_gem_flush(fb->obj, fb->offset, (uint64_t)fb->pitch * fb->height);
-		return 0;
-	}
-	if (!c->num_clips) { present_all(); return 0; }
-	for (uint32_t i = 0; i < c->num_clips; i++) {
-		struct drm_clip_rect r;
-		if (copy_from_user(&r, (void *)(uintptr_t)(c->clips_ptr + sizeof(r) * i), sizeof(r))) return -EFAULT_;
-		present((int)r.x1 - (int)K.cx, (int)r.y1 - (int)K.cy, (int)r.x2 - (int)K.cx, (int)r.y2 - (int)K.cy);
-	}
-	return 0;
+	struct drm_clip_rect *r = c->num_clips ? kmalloc(c->num_clips * sizeof(*r)) : NULL;
+	if (c->num_clips && !r) return -ENOMEM_;
+	int e = drm_fetch(r, c->clips_ptr, c->num_clips * sizeof(*r));
+	if (!e) e = dirty(c->fb_id, r, c->num_clips);
+	kfree(r);
+	return e;
 }
 
 int drm_ioctl_getplaneresources(drm_filep_t *fp, void *d)
@@ -1116,7 +1446,7 @@ int drm_ioctl_getplane(drm_filep_t *fp, void *d)
 	if (p->plane_id == ID_PLANE_PRIMARY) {
 		fmts = primary_formats; n = 5;
 		p->crtc_id = K.enabled ? ID_CRTC : 0;
-		p->fb_id = K.enabled && K.scan ? K.scan->id : 0;
+		p->fb_id = K.enabled && crtc_fb() ? crtc_fb()->id : 0;
 	} else if (p->plane_id == ID_PLANE_CURSOR) {
 		fmts = cursor_formats; n = 1;
 		p->crtc_id = K.cur ? ID_CRTC : 0;
@@ -1148,8 +1478,10 @@ int drm_ioctl_setplane(drm_filep_t *fp, void *d)
 		return cursor_set(DRM_MODE_CURSOR_MOVE, ID_CRTC, s->crtc_x, s->crtc_y, 0, 0, 0, fp);
 	}
 	if (s->plane_id != ID_PLANE_PRIMARY) return -ENOENT_;
-	if (!s->fb_id) { reap_flip(); crtc_disable(1); return 0; }
-	if (s->crtc_id != ID_CRTC) return -ENOENT_;
+	if (s->fb_id && s->crtc_id != ID_CRTC) return -ENOENT_;
+	int e = settle(fp, s->fb_id);
+	if (e) return e;
+	if (!s->fb_id) { crtc_disable(1); settle(NULL, 0); return 0; }
 	drm_fb_t *fb = fb_lookup(s->fb_id);
 	if (!fb) return -ENOENT_;
 	/* the primary plane covers the CRTC exactly, unscaled */
@@ -1157,14 +1489,12 @@ int drm_ioctl_setplane(drm_filep_t *fp, void *d)
 	if ((s->src_w >> 16) != K.w || (s->src_h >> 16) != K.h || (s->src_x & 0xFFFF) || (s->src_y & 0xFFFF)) return -EINVAL_;
 	uint32_t sx = s->src_x >> 16, sy = s->src_y >> 16;
 	if ((uint64_t)sx + K.w > fb->width || (uint64_t)sy + K.h > fb->height) return -ENOSPC_;
-	reap_flip();
-	flip_settle();
 	fb->refcount++;
 	K.cx = sx; K.cy = sy;
 	K.enabled = 1;
-	int e = show(fb, NULL, 1);
-	flip_settle();
-	return e;
+	show(fb, NULL, 1, 0);
+	settle(NULL, 0);
+	return 0;
 }
 
 /* ── vblank waits and sequence events ─────────────────────────── */
@@ -1272,11 +1602,13 @@ void drm_kms_file_close(drm_filep_t *fp)
 	}
 	if (K.flip_ev && K.flip_ev->file == fp) { kfree(K.flip_ev); K.flip_ev = NULL; }
 	spin_unlock_irq(&drm_ev_lock, f);
+	if (K.next_ev && K.next_ev->file == fp) { kfree(K.next_ev); K.next_ev = NULL; }
+	if (K.next && K.next->owner == fp) next_drop();
 	for (drm_fb_t **pp = &K.fbs; *pp; ) {
 		drm_fb_t *fb = *pp;
 		if (fb->owner == fp) {
 			*pp = fb->next;
-			if (K.scan == fb) crtc_disable(0);
+			if (crtc_fb() == fb) crtc_disable(0);
 			fb_put(fb);
 		} else pp = &fb->next;
 	}
@@ -1349,9 +1681,17 @@ int drm_kms_init(void)
 		K.hwcount = K.hw->vblank && K.hw->vblank(&K.hw_last, &since);
 		if (!K.hw->flip) K.hwflip = 0;
 	}
-	if (!K.hwcount) K.sw_base = drm_now_ns() / K.frame_ns;
+	K.vbl_ns = drm_now_ns();
+	wait_queue_init(&K.flip_wq);
 	mode_finish(&K.mode, DRM_MODE_TYPE_PREFERRED | DRM_MODE_TYPE_DRIVER);
 	K.enabled = 1;                          /* the firmware's picture is on */
 	K.ok = 1;
 	return 0;
+}
+
+/* The driver is known. What waits for pictures is needed where the back end flips, and
+ * where something draws: a copy waits for its picture too. */
+void drm_kms_start(void)
+{
+	if (((K.hw && K.hw->flip) || drm_drv) && proc_create("drm_flip", flip_thread) < 0) K.hwflip = 0;
 }

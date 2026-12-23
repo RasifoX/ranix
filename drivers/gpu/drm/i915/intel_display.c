@@ -212,8 +212,11 @@ static void plane_point(uint32_t surf, uint32_t stride)
 	(void)rd(PLANE_SURF(D.pipe));
 }
 
-static int flip(drm_gem_t *o, uint32_t pitch)
+static int flip(const drm_fb_t *fb, int async)
 {
+	(void)async;
+	drm_gem_t *o = fb->obj;
+	uint32_t pitch = fb->pitch;
 	if (pitch & 63 || pitch / 64 > 0x3FF) return -EINVAL_;   /* what the plane can take */
 	int e = intel_ggtt_bind(o);
 	if (e) return e;
@@ -299,7 +302,7 @@ static void tick(void) { gt_tick(); }
 
 static const drm_display_t intel_display = {
 	.name = "i915", .desc = "Intel Graphics (Ranix)", .sysfs_driver = "pci/drivers/i915",
-	.version_minor = 6,
+	.version_major = 1, .version_minor = 6,
 	.conn_type = DRM_MODE_CONNECTOR_eDP, .enc_type = DRM_MODE_ENCODER_TMDS,
 	.vblank = vblank, .wait_vblank_start = wait_vblank_start,
 	.flip = flip, .flip_firmware = flip_firmware, .flip_landed = flip_landed,
