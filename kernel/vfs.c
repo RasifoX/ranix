@@ -287,9 +287,14 @@ static spinlock_t grave_lock = SPINLOCK_INIT;
 /* in goes off the list of the syscall that found it. Caller holds grave_lock. */
 static void vol_remove_locked(process_t *p, vfs_inode_t *in)
 {
-	for (int i = 0; i < p->nvol; i++)
-		if (p->vol_pending[i] == in) { p->vol_pending[i] = p->vol_pending[--p->nvol]; break; }
 	in->vol_task = NULL;
+	for (int i = 0, n = p->nvol; i < n; i++)
+		if (p->vol_pending[i] == in) {
+			p->vol_pending[i] = p->vol_pending[n - 1];
+			/* last: p, seeing none left, may be gone at once (vfs_volatile_release) */
+			__atomic_store_n(&p->nvol, (uint8_t)(n - 1), __ATOMIC_RELEASE);
+			break;
+		}
 }
 
 /* The caller has let go of in: 1 when nothing else keeps it, and then it is the
@@ -1996,7 +2001,8 @@ void vfs_task_exit(process_t *p)
 
 static void vfs_volatile_release(process_t *p)
 {
-	while (p->nvol) {   /* only p adds to its list */
+	/* only p adds to its list, so one that reads empty is */
+	while (__atomic_load_n(&p->nvol, __ATOMIC_ACQUIRE)) {
 		/* one still on the list has not been claimed by anyone; once off it,
 		 * it is not looked at again unless this claimed it */
 		uint64_t f = spin_lock_irq(&grave_lock);
