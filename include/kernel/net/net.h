@@ -149,7 +149,7 @@ typedef struct netdev {
     uint32_t   *ip6_conf_hash;
 
     int       (*tx)(struct netdev *, skb_t *);
-    void      (*poll)(struct netdev *);   /* hardware poll, set by driver */
+    void      (*poll)(struct netdev *);   /* hardware poll, set by driver; called by net_poll alone, one CPU at a time */
     int       (*link_check)(struct netdev *); /* 1=carrier up, 0=down; NULL=always up */
     void      (*admin)(struct netdev *, int up); /* root set it up or down; NULL: nothing to do */
     /* One whole frame onto the wire now, polled, for netconsole: no allocation,

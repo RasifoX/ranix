@@ -145,7 +145,7 @@ static skb_t *dhcp_poll_reply(netdev_t *dev, uint32_t xid, int want_type,
                               int can_sleep)
 {
 	while (kernel_ticks < deadline) {
-		if (dev->poll) dev->poll(dev);
+		net_poll();        /* not dev->poll: the RX thread may be in it, and a card's ring bears one reader */
 		skb_t *skb;
 		while ((skb = netdev_rx_dequeue(dev)) != NULL) {
 			int mt = dhcp_parse(skb, xid, yiaddr, mask, gw, dns, serverid);
@@ -203,8 +203,9 @@ static int dhcp_exchange(netdev_t *dev, uint32_t *out_dns, int can_sleep)
 	return 0;
 }
 
-/* The exchange reads replies straight off dev's RX queue, so the net_rx thread
- * has to stay off it for the duration or it swallows the OFFER/ACK. */
+/* The exchange reads replies straight off dev's RX queue, so net_poll leaves that
+ * queue alone for the duration, or it would swallow the OFFER/ACK. Whoever runs
+ * net_poll meanwhile, the card's frames end up there. */
 int dhcp_configure(netdev_t *dev, uint32_t *out_dns, int can_sleep)
 {
 	netdev_rx_claim(dev, 1);
