@@ -799,6 +799,15 @@ static int sig_default_stop(int sig)
 	return sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU;
 }
 
+/* p stopped, or went on: its parent may be in waitpid(WUNTRACED, WCONTINUED) */
+static void job_tell_parent(process_t *p)
+{
+	process_t *par = proc_get(p->ppid);
+	if (par) task_wake(par);
+	proc_put(par);
+	proc_wake_waiters(p->ppid);
+}
+
 /* Stop the current task on signal `sig` (SIGSTOP/TSTP/TTIN/TTOU): publish the
  * job-control stop, wake the parent's waitpid(WUNTRACED) poll, and sleep until
  * SIGCONT clears job_stopped (SIGKILL also breaks out, to terminate). The caller
@@ -815,9 +824,7 @@ static void job_stop_self(int sig)
 	p->job_stop_sig      = sig;
 	p->job_stop_reported = 0;
 	spin_unlock_irq(&sched_lock, sf);
-	process_t *par = proc_find(p->ppid);
-	if (par) task_wake(par);
-	proc_wake_waiters(p->ppid);
+	job_tell_parent(p);
 	arch_get_cpu_ctx()->wd_where = "sig:stop";
 	/* A tracer attaching to the stopped task ends the job-control stop: the
 	 * SIGSTOP the attach queues is then taken as a ptrace stop and reported,
@@ -829,10 +836,7 @@ static void job_stop_self(int sig)
 		task_sleep_if(p->job_stopped && !p->tracer && !(p->sig_pending & SIG_BIT(SIGKILL)));
 	cgroup_stop_end(p, 0);
 	p->job_stopped = 0;
-	if (!p->job_continued) return;
-	par = proc_find(p->ppid);   /* for its waitpid(WCONTINUED) */
-	if (par) task_wake(par);
-	proc_wake_waiters(p->ppid);
+	if (p->job_continued) job_tell_parent(p);
 }
 
 /* A pgrp is orphaned if no member has a parent in a different pgrp of the same

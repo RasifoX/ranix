@@ -6042,9 +6042,11 @@ static vfs_inode_t *procfs_root_lookup(vfs_inode_t *dir, const char *name)
 	 * The idle task, pid 0, is none: it runs when no process does. */
 	int vnr = proc_name_num(name);
 	if (vnr > 0) {
-		process_t *tp = pidns_find(current_pid_ns(), vnr);
+		process_t *tp = proc_get_user((pid_t)vnr);
 		if (!tp) return NULL;
-		return procfs_piddir_inode((int)tp->pid);
+		int pid = (int)tp->pid;
+		proc_put(tp);
+		return procfs_piddir_inode(pid);
 	}
 
 	return procreg_lookup("", name);

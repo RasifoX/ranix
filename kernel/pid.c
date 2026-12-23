@@ -158,10 +158,9 @@ int task_vpid(process_t *p)
 	return p->pidnrs[p->pid_levels - 1].nr;        /* deepest level = own ns */
 }
 
-process_t *pidns_find(pid_namespace_t *ns, int nr)
+process_t *pidns_find_locked(pid_namespace_t *ns, int nr)
 {
-	if (!ns) ns = &init_pid_ns;
-	if (ns == &init_pid_ns) return proc_find((pid_t)nr);
+	if (!ns || ns == &init_pid_ns) return proc_find_locked((pid_t)nr);
 	uint64_t f = spin_lock_irq(&pidns_lock);
 	process_t *p = (nr > 0 && nr < ns->map_cap) ? ns->map[nr] : NULL;
 	spin_unlock_irq(&pidns_lock, f);
@@ -173,9 +172,8 @@ process_t *pidns_find(pid_namespace_t *ns, int nr)
 process_t *proc_get_user(pid_t nr)
 {
 	pid_namespace_t *ns = current_pid_ns();
-	if (ns == &init_pid_ns) return proc_get(nr);
 	uint64_t f = spin_lock_irq(&sched_lock);
-	process_t *p = pidns_find(ns, (int)nr);
+	process_t *p = pidns_find_locked(ns, (int)nr);
 	if (p) p->refcount++;
 	spin_unlock_irq(&sched_lock, f);
 	return p;

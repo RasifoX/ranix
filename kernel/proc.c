@@ -1129,23 +1129,6 @@ process_t *proc_find_locked(pid_t pid)
 	return pid < 0 || pid >= proc_cnt ? NULL : proctab[pid];
 }
 
-process_t *proc_find(pid_t pid)
-{
-	uint64_t f = spin_lock_irq(&sched_lock);
-	process_t *p = proc_find_locked(pid);
-	spin_unlock_irq(&sched_lock, f);
-	return p;
-}
-
-/*
- * get_task_struct/put_task_struct equivalent. proc_find returns a raw pointer
- * that proc_reap can free the moment sched_lock is dropped; a caller that
- * dereferences the result after that (procfs fills, ptrace, …) races a
- * concurrent exit. proc_get pins the PCB under sched_lock so reap defers the
- * free, and proc_put releases the pin (running the deferred free when it is the
- * last one). refcount counts only outstanding pins; the PCB is freed when the
- * count reaches 0 after proc_reap has marked it reaped.
- */
 /* Has every task of thread group tgid exited (what a pidfd waits for)? */
 int proc_group_exited(pid_t tgid)
 {
@@ -1159,6 +1142,14 @@ int proc_group_exited(pid_t tgid)
 	return !live;
 }
 
+/*
+ * get_task_struct/put_task_struct equivalent. proc_find_locked returns a raw
+ * pointer that proc_reap can free the moment sched_lock is dropped. proc_get
+ * pins the PCB under sched_lock so reap defers the free, and proc_put releases
+ * the pin (running the deferred free when it is the last one). refcount counts
+ * only outstanding pins; the PCB is freed when the count reaches 0 after
+ * proc_reap has marked it reaped.
+ */
 process_t *proc_get(pid_t pid)
 {
 	uint64_t f = spin_lock_irq(&sched_lock);

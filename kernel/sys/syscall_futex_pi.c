@@ -141,7 +141,7 @@ static process_t *pi_owner_lookup(uint32_t tid)
 {
 	pid_namespace_t *ns = current_pid_ns();
 	uint64_t f = spin_lock_irq(&sched_lock);
-	process_t *p = ns == &init_pid_ns ? proc_find_locked((pid_t)tid) : pidns_find(ns, (int)tid);
+	process_t *p = pidns_find_locked(ns, (int)tid);
 	if (p && p->pi_exited) p = NULL;
 	spin_unlock_irq(&sched_lock, f);
 	return p;

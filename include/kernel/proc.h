@@ -735,8 +735,7 @@ pid_t      proc_clone_vm_ns(uint64_t newsp, uint64_t tls, uint32_t *ctid, uint32
 pid_t      proc_clone_thread_ex(uint64_t newsp, uint64_t tls, uint32_t *ctid, uint32_t *ptid, uint32_t *set_tid,
                                 int as_process, int share_fs);
 int        proc_move_cgroup(process_t *t, void *cg);  /* 0, -1 at pids.max, -3 no live thread */
-process_t *proc_find_locked(pid_t pid);    /* the same, for a caller that holds sched_lock */
-process_t *proc_find(pid_t pid);           /* lookup, no reference — safe only under sched_lock or for an existence check */
+process_t *proc_find_locked(pid_t pid);    /* no pin: good only while the caller holds sched_lock */
 process_t *proc_find_child(pid_t ppid, struct pid_namespace *ns, int nr);
 int        proc_group_exited(pid_t tgid);   /* no task of the group left alive */
 process_t *proc_get(pid_t pid);            /* lookup + pin (get_task_struct); release with proc_put */
