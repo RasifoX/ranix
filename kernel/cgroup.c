@@ -54,6 +54,8 @@ typedef struct cgroup {
 	long            nr_procs;   /* processes in this subtree */
 	long            mem_max;    /* memory.max bytes, -1 = unlimited */
 	long            mem_cur;    /* memory.current bytes in this subtree */
+	long            vm_cur;     /* of mem_cur, what address spaces were charged for */
+	long            pt_cur;     /* of vm_cur, their page tables */
 	long            swap_cur;   /* memory.swap.current: its pages out on swap */
 	long            cache_cur;  /* of mem_cur, the page cache of disk files (memory.stat's active_file) */
 	long            swap_max;   /* memory.swap.max bytes, -1 = unlimited */
@@ -103,6 +105,20 @@ static void cg_mem_add(cgroup_t *cg, long n)
 	}
 }
 
+/* n of an address space's, pt of it page tables: counted here, for memory.stat, as
+ * it is charged. Summed up over the spaces at a read, one that was slow met every
+ * task born meanwhile and counted them all, those long gone as well. */
+static void cg_space_add(cgroup_t *cg, long n, long pt)
+{
+	cg_mem_add(cg, n);
+	for (cgroup_t *c = cg; c; c = c->parent) {
+		c->vm_cur += n;
+		if (c->vm_cur < 0) c->vm_cur = 0;
+		c->pt_cur += pt;
+		if (c->pt_cur < 0) c->pt_cur = 0;
+	}
+}
+
 static void cg_swap_add(cgroup_t *cg, long n)
 {
 	for (cgroup_t *c = cg; c; c = c->parent) {
@@ -119,7 +135,8 @@ static void cg_put_locked(cgroup_t *cg)
 		*pp = cg->sibling;
 		cgroup_t *up = cg->parent;
 		/* pages of a file mapped elsewhere when it went: their cgroup is gone */
-		cg_mem_add(up, -cg->mem_cur);
+		cg_space_add(up, -cg->vm_cur, -cg->pt_cur);
+		cg_mem_add(up, cg->vm_cur - cg->mem_cur);
 		cg->gen++;
 		cg->sibling = cg_parked;
 		cg_parked = cg;
@@ -209,12 +226,13 @@ static int cg_over(const cgroup_t *cg, long n)
 	return 0;
 }
 
-static void cg_vm_add(vm_space_t *vm, cgroup_t *cg, long n)
+static void cg_vm_add(vm_space_t *vm, cgroup_t *cg, long n, long pt)
 {
-	cg_mem_add(cg, n);
+	cg_space_add(cg, n, pt);
 	if (!vm->mem_cg) cg->refs++;
 	vm->mem_cg = cg;
 	vm->mem_charged += n;
+	vm->pt_charged += pt;
 	vm->rss += n;
 }
 
@@ -225,13 +243,14 @@ static int cg_room_from_cache(cgroup_t *cg, long n, int file);
 static void cg_note_high(cgroup_t *cg, long n);
 static void cg_mem_event_locked(cgroup_t *cg, int ev);
 
-int cgroup_charge_mem(vm_space_t *vm, void *cgp, long n)
+/* pt of n are page tables, those of a forked space */
+int cgroup_charge_fork(vm_space_t *vm, void *cgp, long n, long pt)
 {
 	for (int tries = 0; ; tries++) {
 		uint64_t f = spin_lock_irq(&cg_lock);
 		cgroup_t *cg = vm->mem_cg ? vm->mem_cg : cgp ? (cgroup_t *)cgp : &cgroup_root;
 		if (!cg_over(cg, n)) {
-			cg_vm_add(vm, cg, n);
+			cg_vm_add(vm, cg, n, pt);
 			if (vm->rss - vm->pt_charged > vm->rss_hiwater)
 				vm->rss_hiwater = vm->rss - vm->pt_charged;
 			cg_note_high(cg, n);
@@ -243,6 +262,8 @@ int cgroup_charge_mem(vm_space_t *vm, void *cgp, long n)
 	}
 }
 
+int cgroup_charge_mem(vm_space_t *vm, void *cgp, long n) { return cgroup_charge_fork(vm, cgp, n, 0); }
+
 /* For a page table, which vm_map cannot refuse in time. It may overshoot the limit
  * by a few pages; the next user page then fails. */
 void cgroup_charge_table(vm_space_t *vm)
@@ -251,8 +272,7 @@ void cgroup_charge_table(vm_space_t *vm)
 	process_t *p = task_current();
 	uint64_t f = spin_lock_irq(&cg_lock);
 	cgroup_t *cg = vm->mem_cg ? vm->mem_cg : p && p->cgroup ? (cgroup_t *)p->cgroup : &cgroup_root;
-	cg_vm_add(vm, cg, PAGE_SIZE);
-	vm->pt_charged += PAGE_SIZE;
+	cg_vm_add(vm, cg, PAGE_SIZE, PAGE_SIZE);
 	cg_note_high(cg, PAGE_SIZE);
 	spin_unlock_irq(&cg_lock, f);
 }
@@ -564,7 +584,7 @@ int cgroup_is_in_subtree(void *cgp, void *ancestorp)
 void cgroup_uncharge_mem(vm_space_t *vm, long n)
 {
 	uint64_t f = spin_lock_irq(&cg_lock);
-	if (vm->mem_cg) cg_mem_add(vm->mem_cg, -n);
+	if (vm->mem_cg) cg_space_add(vm->mem_cg, -n, 0);
 	vm->mem_charged = vm->mem_charged > n ? vm->mem_charged - n : 0;
 	vm->rss = vm->rss > n ? vm->rss - n : 0;
 	spin_unlock_irq(&cg_lock, f);
@@ -588,7 +608,7 @@ void cgroup_unmap_mem(vm_space_t *vm, long n)
 void cgroup_uncharge_unmapped(vm_space_t *vm, long n)
 {
 	uint64_t f = spin_lock_irq(&cg_lock);
-	if (vm->mem_cg) cg_mem_add(vm->mem_cg, -n);
+	if (vm->mem_cg) cg_space_add(vm->mem_cg, -n, 0);
 	vm->mem_charged = vm->mem_charged > n ? vm->mem_charged - n : 0;
 	spin_unlock_irq(&cg_lock, f);
 }
@@ -614,7 +634,7 @@ void cgroup_swap_out(vm_space_t *vm, long n)
 	uint64_t f = spin_lock_irq(&cg_lock);
 	if (vm->mem_cg && vm->mem_charged - vm->pt_charged >= n) {
 		vm->mem_charged -= n;
-		cg_mem_add(vm->mem_cg, -n);
+		cg_space_add(vm->mem_cg, -n, 0);
 		vm->swap_charged += n;
 		cg_swap_add(vm->mem_cg, n);
 	}
@@ -642,7 +662,7 @@ void cgroup_swap_in(vm_space_t *vm, long n)
 		vm->swap_charged -= n;
 		cg_swap_add(vm->mem_cg, -n);
 		vm->mem_charged += n;
-		cg_mem_add(vm->mem_cg, n);
+		cg_space_add(vm->mem_cg, n, 0);
 	}
 	spin_unlock_irq(&cg_lock, f);
 }
@@ -747,6 +767,9 @@ void cgroup_vm_low_event(vm_space_t *vm)
 void cgroup_vm_release(vm_space_t *vm)
 {
 	if (vm->swap_charged) cgroup_uncharge_swap(vm, vm->swap_charged);   /* a slot a fork relative still holds */
+	uint64_t f = spin_lock_irq(&cg_lock);
+	if (vm->mem_cg) cg_space_add(vm->mem_cg, 0, -vm->pt_charged);
+	spin_unlock_irq(&cg_lock, f);
 	cgroup_uncharge_mem(vm, vm->pt_charged);
 	if (vm->mem_cg) cgroup_put(vm->mem_cg);
 	vm->mem_cg = NULL;
@@ -1095,8 +1118,8 @@ int cgroup_migrate(void *fromp, void *top, long n, long stopped, vm_space_t *vm)
 	for (long i = 0; i < n; i++) cg_put_locked(from);
 	if (vm) {
 		if (vm->mem_charged) {
-			for (cgroup_t *c = vm->mem_cg; c; c = c->parent) c->mem_cur -= vm->mem_charged;
-			for (cgroup_t *c = to; c; c = c->parent) c->mem_cur += vm->mem_charged;
+			cg_space_add(vm->mem_cg, -vm->mem_charged, -vm->pt_charged);
+			cg_space_add(to, vm->mem_charged, vm->pt_charged);
 		}
 		if (vm->swap_charged) {
 			if (vm->mem_cg) cg_swap_add(vm->mem_cg, -vm->swap_charged);
@@ -1354,20 +1377,12 @@ static int cg_putlong(char *b, long v)
  * shmem, inside file). */
 static void cg_mem_split(cgroup_t *cg, long *anon, long *pt, long *file)
 {
-	*anon = *pt = 0;
 	uint64_t f = spin_lock_irq(&cg_lock);
-	long cur = cg->mem_cur;
-	spin_unlock_irq(&cg_lock, f);
-	for (vm_space_t *vs = vm_space_next(NULL); vs; vs = vm_space_next(vs)) {
-		f = spin_lock_irq(&cg_lock);
-		int in = 0;
-		for (cgroup_t *c = vs->mem_cg; c && !in; c = c->parent) in = c == cg;
-		if (in) { *pt += vs->pt_charged; *anon += vs->mem_charged - vs->pt_charged; }
-		spin_unlock_irq(&cg_lock, f);
-	}
-	if (*anon < 0) *anon = 0;
-	*file = cur - *anon - *pt;
+	*pt = cg->pt_cur;
+	*anon = cg->vm_cur > *pt ? cg->vm_cur - *pt : 0;
+	*file = cg->mem_cur - *anon - *pt;
 	if (*file < 0) *file = 0;
+	spin_unlock_irq(&cg_lock, f);
 }
 
 static int cg_stat_line(char *b, const char *key, long v)

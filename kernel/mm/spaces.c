@@ -5,7 +5,7 @@
 /* Every user address space, in one list, the oldest first.
  *
  * For what goes over memory and not over tasks: swap-out, swapoff, a truncated
- * file's mappings, memory.stat. The way through the process table met a space
+ * file's mappings. The way through the process table met a space
  * once per thread, and looked at every pid ever handed out to find a few.
  *
  * A space comes here once it is complete and a process lives in it (fork,

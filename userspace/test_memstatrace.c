@@ -1,9 +1,8 @@
 /* SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  *
- * memory.stat read while tasks of the cgroup exit: the walk over their address
- * spaces must hold each space, not only its task, which lets go of the space
- * when it exits. Children with some memory are born and die in a cgroup for a
+ * memory.stat read while tasks of the cgroup are born and exit: anon is what they
+ * have now, not the sum over all that lived while it was being read. Children with some memory are born and die in a cgroup for a
  * few seconds (first argument) while readers read its memory.stat. Surviving
  * it, with an anon that is never negative nor past what the children could
  * hold, is the pass. Prints OK or FAIL lines. */
@@ -36,7 +35,7 @@ static void reader(void)
 		b[n] = 0;
 		char *a = strstr(b, "anon ");
 		long v = a ? atol(a + 5) : -1;
-		if (v < 0 || v > 256L << 20) { printf("FAIL anon %ld\n", v); _exit(3); }
+		if (v < 0 || v > 32L << 20) { dprintf(1, "FAIL anon %ld\n", v); _exit(3); }
 	}
 }
 

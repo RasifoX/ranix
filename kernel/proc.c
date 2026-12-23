@@ -637,7 +637,6 @@ static void fork_exec_ids(process_t *child, process_t *parent, int sibling)
  * vm_copy made of pinned pages; the membarrier registrations, as Linux's dup_mm. */
 static void fork_vm_carry(vm_space_t *child, const vm_space_t *parent)
 {
-	child->pt_charged = parent->pt_charged;
 	child->start_brk = parent->start_brk;
 	child->stack_top = parent->stack_top;
 	child->vdso = parent->vdso;
@@ -679,10 +678,8 @@ static int fork_memory(process_t *child, process_t *parent, uint64_t clone_flags
 	child->vm = vm_copy(parent->vm);
 	if (!child->vm) return -ENOMEM;
 	fork_vm_carry(child->vm, parent->vm);
-	if (cgroup_charge_mem(child->vm, cg, child->vm->pt_charged + child->vm->fork_copied * (long)PAGE_SIZE) != 0) {
-		child->vm->pt_charged = 0;
-		return -ENOMEM;
-	}
+	long pt = parent->vm->pt_charged;
+	if (cgroup_charge_fork(child->vm, cg, pt + child->vm->fork_copied * (long)PAGE_SIZE, pt) != 0) return -ENOMEM;
 	cgroup_note_mapped(child->vm, child->vm->fork_shared * (long)PAGE_SIZE);
 	return fork_copy_vmas(child, parent) ? -ENOMEM : 0;
 }
