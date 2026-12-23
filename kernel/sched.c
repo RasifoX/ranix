@@ -12,6 +12,7 @@
 #include <kernel/keys.h>   /* a task's keyrings across fork, exec and exit (proc.c) */
 #include <kernel/rseq.h>
 #include <kernel/proc.h>
+#include <kernel/domain.h>
 #include <kernel/nsproxy.h>
 #include <kernel/pid_namespace.h>
 #include <kernel/user_namespace.h>
@@ -1172,8 +1173,8 @@ static void itimer_charge_cpu(process_t *p)
 	if (!p || p->pid == 0) return;
 	/* what the tick interrupted: every arch's interrupt entry leaves its frame in
 	 * p->ctx. A page fault, or a task ended by a signal, is kernel time as well,
-	 * outside any system call. */
-	int in_user = CTX_FROM_USER(p->ctx);
+	 * outside any system call, and so is a domain's code. */
+	int in_user = CTX_FROM_USER(p->ctx) && !task_in_domain(p);
 	/* user/system CPU-time split for times(2) and cputime clocks. Lock-free:
 	 * a process is current on at most one CPU, so only this CPU writes these. */
 	if (in_user) p->utime_ticks++; else p->stime_ticks++;
@@ -1423,6 +1424,7 @@ static int sched_slice(process_t *p)
  * for a queued CPU-bound loop by the next IPI, and requeued behind it. */
 static int sched_keep_prev(process_t *prev, cpu_context_t *cpu)
 {
+	if (domain_keeps_cpu(prev)) return 1;
 	if (prev->state != PROC_RUNNING || !prev->pid || prev->yielding || prev->exiting) return 0;
 	if (!cpu_allowed(prev, (int)cpu->cpu_id)) return 0;
 	process_t *h = cpu->rq_head;
@@ -1527,7 +1529,7 @@ void schedule(void)
 	cpu->psi = next->psi;
 	next->hung_switches++;
 	/* IMPORTANT: update the syscall kstack pointer */
-	cpu->kstack_top = kstack_top(next);
+	cpu->kstack_top = (uint8_t *)(uintptr_t)domain_trap_stack(next, (uint64_t)(uintptr_t)kstack_top(next));
 	smp_mb();
 
 	arch_restore_tls(next);

@@ -81,6 +81,7 @@
  * registers in place, interrupts off. The IRETQ is where the CPU looks at the
  * cs, ss and rip it is to take. What it refuses faults there, in ring 0, and
  * common_exc makes that the program's own fault. */
+.global to_user
 to_user:
 	swapgs
 iretq_to_user:

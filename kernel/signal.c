@@ -1248,6 +1248,9 @@ static void take_signals(arch_context_t *tf)
 void signal_dispatch(arch_context_t *tf)
 {
 	process_t *p = task_current();
+	/* back into a domain: the frame is its, not the task's. A signal waits
+	 * until the task is out and on its own way to user mode. */
+	if (task_in_domain(p) && CTX_FROM_USER(tf)) { domain_user_return(tf); return; }
 	/* past a cgroup's memory.high in this syscall: give back and wait first,
 	 * as Linux's resume_user_mode_work runs mem_cgroup_handle_over_high */
 	if (p && p->mem_high_due && CTX_FROM_USER(tf) && spin_held_count() == 0) {

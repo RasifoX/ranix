@@ -29,6 +29,7 @@ void mips_cache_geometry(uint32_t *dsize, uint32_t *dline, uint32_t *isize, uint
 static inline void arch_dcache_wb_line(void *p) { arch_clean_dcache((uintptr_t)p, 1); }
 static inline void arch_dcache_wb_range(void *p, size_t len) { arch_clean_dcache((uintptr_t)p, len); }
 #define ARCH_ALIAS_MAP_OK  0
+#define ARCH_HAS_DOMAINS   0   /* no way into a domain yet (kernel/domain.h) */
 
 static inline void arch_user_access_begin(void) { __asm__ volatile("" ::: "memory"); }
 static inline void arch_user_access_end(void)   { __asm__ volatile("" ::: "memory"); }

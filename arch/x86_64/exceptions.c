@@ -23,6 +23,8 @@
 #include <kernel/irq.h>
 #include <kernel/watchdog.h>
 #include <asm/nmi_watchdog.h>
+#include <kernel/domain.h>
+#include <asm/domain.h>
 
 void exceptions_init(void)
 {
@@ -89,6 +91,7 @@ arch_context_t *iretq_refused(arch_context_t *tf)
 void exc_dispatch(arch_context_t *ctx)
 {
 	if (ctx->vector == 2) { nmi_dispatch(ctx); return; }
+	if ((ctx->cs & 3) == 3 && task_in_domain(task_current())) { x86_domain_trap(ctx, exc_name(ctx->vector)); return; }
 
 	if ((ctx->cs & 3) == 3) {
 		process_t *cur = task_current();

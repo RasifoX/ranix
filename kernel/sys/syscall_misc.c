@@ -2288,6 +2288,7 @@ static long sys_prctl(int option, uint64_t arg2, uint64_t arg3, uint64_t arg4, u
 	case 0x52580011: /* PR_RANIX_GET_UNAME_LINUX */
 		return p->uname_linux;
 	case 0x52580020: return swap_test_hook_set(arg2);   /* PR_RANIX_TEST_HOOK, test kernels only */
+	case 0x52580021: return domain_test(arg2, arg3);    /* PR_RANIX_DOMAIN_TEST, the same */
 	case PR_SET_NAME: {
 		char name[16];
 		if (strncpy_from_user(name, (const void *)(uintptr_t)arg2, 16) < 0) return -EFAULT;

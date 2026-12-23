@@ -315,12 +315,25 @@ ifneq ($(CONFIG_FS_TMPFS),y)
     FS_GATED_OFF += kernel/fs/tmpfs.c
 endif
 
+# Domains (kernel/domain.c): code the kernel runs outside itself. Each image is
+# domain/NAME.c with the runtime, linked on its own and carried in the kernel as
+# bytes. On an arch without a way into a domain (ARCH_HAS_DOMAINS, asm/arch.h)
+# or with CONFIG_DOMAIN off, neither they nor domain.c are built.
+DOMAIN_IMAGES =
+DOMAIN_GATED_OFF = kernel/domain.c
+ifeq ($(CONFIG_DOMAIN)$(ARCH),yx86_64)
+    DOMAIN_IMAGES = selftest
+    DOMAIN_GATED_OFF =
+    SRCS_ARCH += arch/x86_64/domain.c
+    SRCS_ARCH_ASM += arch/x86_64/domain_entry.S
+endif
+
 # Auto-discovered. proc.c + signal.c are textual-#included by sched.c, and
 # mm/mmu.c is not built standalone, so they are filtered out. kernel/sys/*.c
 # (syscall_*.c) are #included by syscall.c and live in a subdir the kernel/*.c
 # glob doesn't reach. New files under kernel/{,fs,mm,lib,tty} are picked up
 # automatically — no hand-editing this list.
-SRCS_KERNEL = $(filter-out kernel/proc.c kernel/signal.c,$(wildcard kernel/*.c)) \
+SRCS_KERNEL = $(filter-out kernel/proc.c kernel/signal.c $(DOMAIN_GATED_OFF),$(wildcard kernel/*.c)) \
     $(filter-out $(FS_GATED_OFF),$(wildcard kernel/fs/*.c)) \
     $(filter-out kernel/mm/mmu.c,$(wildcard kernel/mm/*.c)) \
     $(wildcard kernel/lib/*.c) \
@@ -415,6 +428,27 @@ OBJS  = $(SRCS_C:%.c=$(BUILD_DIR)/%.o)
 SRCS_LIB = kernel/lib/poly1305.c kernel/lib/chacha20poly1305.c kernel/lib/blake2s.c kernel/lib/curve25519.c
 OBJS_LIB = $(SRCS_LIB:%.c=$(BUILD_DIR)/%.o)
 LINK_OBJS = $(filter-out $(OBJS_LIB),$(OBJS)) --start-lib $(OBJS_LIB) --end-lib
+# The images: user-privilege code at a low address, so the small code model
+# instead of the kernel's; the rest is what the kernel is built with. The loader
+# copies them, so their file needs no page alignment (12 KB of padding each).
+DOMAIN_CFLAGS = $(filter-out -mcmodel=kernel,$(CFLAGS)) -mcmodel=small
+DOMAIN_ELFS = $(DOMAIN_IMAGES:%=$(BUILD_DIR)/domain/%.elf)
+$(BUILD_DIR)/domain/%.o: domain/%.c $(AUTOCONF_H)
+	@mkdir -p $(dir $@)
+	$(CC) $(DOMAIN_CFLAGS) -c $< -o $@
+$(BUILD_DIR)/domain/%.elf: $(BUILD_DIR)/domain/%.o $(BUILD_DIR)/domain/rt.o domain/domain.lds
+	$(LD) -nostdlib -static -s -z max-page-size=16 -Map=$@.map -T domain/domain.lds $(filter %.o,$^) -o $@
+.PRECIOUS: $(BUILD_DIR)/domain/%.o
+$(BUILD_DIR)/domain_images.h: $(DOMAIN_ELFS) Makefile
+	@mkdir -p $(BUILD_DIR)
+	@{ for n in $(DOMAIN_IMAGES); do \
+	     printf 'static const unsigned char domain_image_%s[] = {\n' $$n; \
+	     od -An -v -tx1 $(BUILD_DIR)/domain/$$n.elf | sed 's/[0-9a-f][0-9a-f]/0x&,/g'; printf '};\n'; done; \
+	   printf 'static const domain_image_t domain_images[] = {\n'; \
+	   for n in $(DOMAIN_IMAGES); do printf '\t{ "%s", domain_image_%s, sizeof domain_image_%s },\n' $$n $$n $$n; done; \
+	   printf '};\n'; } > $@
+$(BUILD_DIR)/kernel/domain.o: $(BUILD_DIR)/domain_images.h
+-include $(wildcard $(BUILD_DIR)/domain/*.d)
 
 # /proc/config.gz: the Linux options Ranix answers to (kernel/linux.config) and
 # its architecture's, gzip'ed without a timestamp so the build is reproducible

@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: 2026 RasifoX
  * SPDX-License-Identifier: EUPL-1.2
  */
+#include <kernel/domain.h>
 #include <kernel/kout.h>
 #include <kernel/keys.h>
 #include <kernel/config.h>
@@ -1268,6 +1269,7 @@ static int fill_proc_limits(char *buf, size_t sz, int pid);
 #define PROC_F_KEYS              172  /* /proc/keys: kernel/keys.c */
 #define PROC_F_KEY_USERS         173  /* /proc/key-users */
 #define PROC_F_KMSITES           164  /* /proc/kmalloc_sites (ranix.kmtrack), root and CAP_SYSLOG only */
+#define PROC_F_DOMAINS           159  /* /proc/domains (kernel/domain.c), root's: it shows where a domain stopped */
 #define PROC_F_SYS_RANIX_NETCON  160   /* /proc/sys/kernel/ranix_netconsole */
 #define PROC_F_SYSRQ             161   /* /proc/sysrq-trigger */
 #define PROC_F_SYS_KINT_FIRST    175   /* 175..177: kernel.ctrl-alt-del, kernel.sysrq, kernel.cad_pid */
@@ -1433,6 +1435,9 @@ static const struct {
 	{ "ioports",  PROC_F_IOPORTS  },
 	{ "iomem",    PROC_F_IOMEM    },
 	{ "kvm_exits", PROC_F_KVM_EXITS },
+#if IS_ENABLED(CONFIG_DOMAIN)
+	{ "domains",  PROC_F_DOMAINS  },
+#endif
 	{ "sysrq-trigger", PROC_F_SYSRQ },   /* write-only, root */
 };
 #define ROOT_FILES_N ((int)(sizeof(root_files) / sizeof(root_files[0])))
@@ -1715,6 +1720,7 @@ static int procfs_fill(procfs_inode_priv_t *pr, char *tmp, size_t sz)
 	case PROC_F_KMSITES:  /* code addresses: the kernel's layout, as /proc/kallsyms */
 		n = capable_task(task_current(), CAP_SYSLOG) ? kmt_report(tmp, sz) : 0;
 		break;
+	case PROC_F_DOMAINS:  n = capable_task(task_current(), CAP_SYSLOG) ? domains_report(tmp, sz) : 0; break;
 	case PROC_F_MOUNTS:   n = fill_mounts(tmp,   sz); break;
 	case PROC_F_UPTIME:   n = fill_uptime(tmp,   sz); break;
 	case PROC_F_STAT:     n = fill_stat(tmp,     sz); break;
@@ -2429,6 +2435,27 @@ static vfs_fops_t procfs_fops = {
 	.poll_src = procfs_sysctl_poll_src,
 };
 
+/* /proc/domains: read as the others; root writes "NAME out" or "NAME in" to
+ * have a driver run outside the kernel or in it (kernel/domain.c) */
+static ssize_t procfs_domains_write(vfs_file_t *f, const void *buf, size_t len)
+{
+	char cmd[32];
+	(void)f;
+	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
+	if (len > sizeof cmd) return -EINVAL;
+	if (fop_copy_from(cmd, buf, len) != 0) return -EFAULT;
+	long e = domains_command(cmd, len);
+	return e < 0 ? e : (ssize_t)len;
+}
+static vfs_fops_t procfs_domains_fops = {
+	.open  = procfs_file_open,
+	.read  = procfs_file_read,
+	.write = procfs_domains_write,
+	.close = procfs_file_close,
+	.poll  = procfs_sysctl_poll,
+	.poll_src = procfs_sysctl_poll_src,
+};
+
 /* A task's own files (/proc/<pid>/maps, status, ...) have no poll method on
  * Linux, mounts and mountinfo aside: epoll refuses them, poll finds them ready. */
 static vfs_fops_t procfs_pid_fops = {
@@ -2774,10 +2801,11 @@ static vfs_inode_t *procfs_inode_file(int pid, int type)
 	memset(in, 0, sizeof(*in));
 	in->ino     = proc_file_ino(pid, type);
 	in->mode    = S_IFREG | (type == PROC_F_P_OOMADJ || type == PROC_F_P_COREFILTER || type == PROC_F_P_COMM || type == PROC_F_P_LOGINUID ? 0644 :
-	                         type == PROC_F_SYSRQ ? 0200 : type == PROC_F_KMSITES ? 0400 : 0444);
+	                         type == PROC_F_SYSRQ ? 0200 : type == PROC_F_KMSITES ? 0400 : type == PROC_F_DOMAINS ? 0600 : 0444);
 	in->nlink   = 1;
 	in->refcount= 1;
 	in->fops    = (type == PROC_F_MOUNTS || type == PROC_F_P_MOUNTINFO) ? &procfs_mounts_fops :
+	              type == PROC_F_DOMAINS ? &procfs_domains_fops :
 	              pid >= 0 ? &procfs_pid_fops : &procfs_fops;
 	if (type == PROC_F_CONFIGGZ) in->size = (uint64_t)(ikconfig_gz_end - ikconfig_gz);   /* as Linux */
 

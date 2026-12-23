@@ -34,6 +34,11 @@ CONFIG_SKB_DATA_MAX=1536
 CONFIG_SKB_SCM_MAX=8
 
 #
+# Isolation
+#
+# CONFIG_DOMAIN is not set
+
+#
 # Networking
 #
 CONFIG_NET=y

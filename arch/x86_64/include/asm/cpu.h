@@ -29,6 +29,8 @@ struct process;
 void seg_forget(void);                           /* the registers changed behind its back */
 void seg_changed(struct process *p);             /* p's copy was written */
 void seg_after_guest(struct process *p);
+void seg_lend(struct process *p);                /* before other ring 3 code runs in its place, */
+void seg_take_back(struct process *p);           /* and after */
 void seg_fork(struct process *child, struct process *parent);
 int  seg_stack_ok(uint16_t ss);
 uint16_t seg_load_gs(uint16_t sel);              /* exceptions_asm.S */

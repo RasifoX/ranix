@@ -14,4 +14,7 @@
  * O_CREAT, mkdir, mknod, symlink) answer and caching the new name; 16 = the same in an unlink or
  * rmdir between detaching the name's dentries and asking the filesystem */
 #define PR_RANIX_TEST_HOOK       0x52580020
+/* Test kernels only, as above; ENOSYS where the arch has no domains: run operation arg2 (DOMT_*,
+ * uapi/domain.h) with argument arg3 in the self-test's domain. Its result, or a negative errno. */
+#define PR_RANIX_DOMAIN_TEST     0x52580021
 #endif

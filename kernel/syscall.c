@@ -16,6 +16,7 @@
 #include <kernel/vdso.h>
 #include <kernel/capabilities.h>
 #include <kernel/proc.h>
+#include <kernel/domain.h>
 #include <kernel/tick.h>
 #include <kernel/nsproxy.h>
 #include <kernel/cgroup.h>
@@ -1549,6 +1550,7 @@ static void syscall_missing(long n)
 
 void syscall_handle(arch_context_t *ctx)
 {
+	if (task_in_domain(task_current())) { domain_syscall(ctx); return; }   /* a domain has calls of its own */
 	int64_t ss_s = 0, ss_ns = 0;
 	slowsys_enter(ctx, &ss_s, &ss_ns);
 	arch_get_cpu_ctx()->wd_where = "syscall";

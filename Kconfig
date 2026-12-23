@@ -114,6 +114,17 @@ config SKB_SCM_MAX
 
 endmenu
 
+menu "Isolation"
+
+config DOMAIN
+	bool "Domains: run drivers outside the kernel (experimental)"
+	default n
+	help
+	  kernel/domain.c and the images it can start. Nothing runs in a domain
+	  unless asked to. Where the arch has no way into one it is not built.
+
+endmenu
+
 menu "Networking"
 
 config NET

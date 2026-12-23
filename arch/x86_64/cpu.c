@@ -10,6 +10,8 @@
 #include <kernel/lib/string.h>
 #include <asm/gdt.h>
 #include <kernel/proc.h>
+#include <kernel/domain.h>
+#include <asm/domain.h>
 #include <asm/cpu.h>
 #include <kernel/time.h>
 #include <kernel/errno.h>
@@ -588,6 +590,8 @@ void arch_fpu_init(process_t *p)
 void arch_fpu_switch(process_t *prev, process_t *next)
 {
 	if (prev == next) return;
+	if (task_in_domain(prev)) x86_vector_lock(0);   /* inside, the registers are locked (arch/x86_64/domain.c) */
 	if (prev && prev->vm) arch_fpu_save(prev);
 	if (next && next->vm) arch_fpu_load(next);
+	if (task_in_domain(next)) x86_vector_lock(1);
 }

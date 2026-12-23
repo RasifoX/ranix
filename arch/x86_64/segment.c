@@ -141,6 +141,26 @@ void seg_after_guest(process_t *p)
 	}
 }
 
+/* Ring 3 code that is no program of its own runs in p's place (a domain,
+ * arch/x86_64/domain.c) and can do to these registers what a program can. So
+ * it is as if another program had run: p's are put away before and loaded again
+ * after, and those a kernel thread found in them are when their owner runs
+ * next. Interrupts off. */
+void seg_lend(process_t *p)
+{
+	arch_save_tls(p);
+	arch_get_cpu_ctx()->seg_task = NULL;
+}
+
+void seg_take_back(process_t *p)
+{
+	cpu_context_t *c = arch_get_cpu_ctx();
+	if (SEG_READ(fs)) c->fs_zero = 0;
+	if (SEG_READ(gs)) c->gs_zero = 0;
+	c->seg_task = NULL;                      /* a switch inside may have loaded p's */
+	if (p->pid && !p->kthread) seg_load(c, p);
+}
+
 void seg_fork(process_t *child, process_t *parent)
 {
 	if (parent == task_current()) arch_save_tls(parent);

@@ -36,6 +36,9 @@ check "c-uidmapout"        "OK"                 "$(timeout 30 /bin/test_uidmapou
 check "c-devdirs"          "OK"                 "$(timeout 30 /bin/test_devdirs 2>&1 | last)"
 check "c-smpbringup"  "OK" "$(timeout 60 /bin/test_smpbringup 2>&1 | last)"
 
+# ── code the kernel runs outside itself, stopped in every way it knows (docs/DOMAINS.md)
+check "c-domain"      "OK" "$(timeout 90 /bin/test_domain 2>&1 | last)"
+
 # ── 1. echo / printf ──────────────────────────────────────────
 check "c-rthdrsplice"      "OK"                 "$(timeout 60 /bin/test_rthdrsplice 2>&1 | last)"
 check "c-pipecgref"        "OK"                 "$(timeout 60 /bin/test_pipecgref 2>&1 | last)"

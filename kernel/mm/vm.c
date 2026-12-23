@@ -18,6 +18,7 @@
 #include <kernel/lib/string.h>
 #include <kernel/kprintf.h>
 #include <kernel/sched.h>
+#include <kernel/domain.h>
 #include <kernel/smp.h>
 #include <kernel/vfs.h>
 #include <kernel/cgroup.h>
@@ -802,6 +803,7 @@ int vm_handle_fault_irq(uint64_t vaddr, int is_write, int irqs_on)
 		return -1;
 	}
 	if (p->pagefault_off) return -1;   /* pagefault_disable: the copy's fixup answers EFAULT */
+	if (task_in_domain(p)) return -1;  /* p->vm is not the address space it runs in; that one is mapped whole */
 
 	/* Reclaim may sleep: not for a fault the kernel took under a spinlock. */
 	int may_sleep = irqs_on && spin_held_count() == 0;
@@ -1070,9 +1072,10 @@ void vm_activate(void)
 		kprintf(KERN_ERR "mm: vm_activate bad current=%p\n", t);
 		kpanic("vm_activate: invalid cpu->current");
 	}
-	if (t->vm) {
-		arch_set_user_kstack((uint64_t)kstack_top(t));
-		arch_vm_switch((uint64_t)t->vm->root, t->vm->asid);
+	vm_space_t *vs = domain_space(t);
+	if (vs) {
+		arch_set_user_kstack(domain_trap_stack(t, (uint64_t)(uintptr_t)kstack_top(t)));
+		arch_vm_switch((uint64_t)vs->root, vs->asid);
 	} else if (kernel_pt_phys) {
 		arch_vm_switch(kernel_pt_phys, 0);
 	}

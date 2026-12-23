@@ -53,6 +53,8 @@ static inline void arch_dcache_wb_line(void *p) { __asm__ volatile("clflush (%0)
 void arch_dcache_wb_range(void *p, size_t len);
 /* the same memory may be mapped again with other cache attributes (PAT) */
 #define ARCH_ALIAS_MAP_OK  1
+/* the kernel can run code outside itself (kernel/domain.c) */
+#define ARCH_HAS_DOMAINS   1
 
 /* the free-running cycle counter (TSC) */
 static inline uint64_t arch_counter(void)

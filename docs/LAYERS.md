@@ -15,6 +15,7 @@ layer registers a hook: `tick_register()`, `vfs_register_fs()` and the like.
 | 6. filesystems, drivers | `kernel/fs/*`, `drivers/*` | 1-5 | another driver or filesystem |
 | 7. syscalls | `kernel/syscall.c`, `kernel/sys/*` | 1-6, through headers only | — |
 | 8. procfs, sysfs | `kernel/fs/procfs.c`, `kernel/fs/sysfs.c` | anyone's `*_report(kout_t *)` | producing data, walking another subsystem's internals |
+| outside: domains | `domain/*` (docs/DOMAINS.md) | the calls in `uapi/domain.h`, their grants | the kernel, by address or by name |
 
 Rules:
 - **A driver does not call another driver.** Shared work gets a core layer

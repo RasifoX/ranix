@@ -76,6 +76,7 @@ static inline void arch_dcache_wb_range(void *p, size_t len) { (void)p; (void)le
 #define ARCH_VDSO_SIGRETURN 1
 /* mismatched cache attributes for one physical page are not allowed */
 #define ARCH_ALIAS_MAP_OK  0
+#define ARCH_HAS_DOMAINS   0   /* no way into a domain yet (kernel/domain.h) */
 
 /* a GICv2's shared interrupts as boards use them, those of an MSI frame included */
 #define ARCH_NR_IRQS 256
