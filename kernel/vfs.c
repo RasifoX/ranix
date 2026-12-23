@@ -365,6 +365,16 @@ static void dentry_to_grave(vfs_dentry_t *d)
 	grave_new.de = d;
 }
 
+/* The cache, or a lookup's caller, lets go of in: it is freed once no walk can
+ * have it, or with its last close. Caller holds grave_lock. */
+static void inode_to_grave(vfs_inode_t *in)
+{
+	if (in->in_grave) return;
+	in->in_grave = 2;
+	in->grave_next = grave_new.fr;
+	grave_new.fr = in;
+}
+
 /* a dentry whose parent up was no longer names it. Caller holds grave_lock. */
 static void dentry_let_go_up(vfs_dentry_t *up)
 {
@@ -954,11 +964,7 @@ static void dentry_copy_to_grave(vfs_dentry_t *d)
 	vfs_inode_t *in = d->inode;
 	if (!in || !in->lookup_copy) return;
 	uint64_t f = spin_lock_irq(&grave_lock);
-	if (!in->in_grave) {
-		in->in_grave = 2;
-		in->grave_next = grave_new.fr;
-		grave_new.fr = in;
-	}
+	inode_to_grave(in);
 	spin_unlock_irq(&grave_lock, f);
 }
 
@@ -1520,24 +1526,21 @@ void vfs_dentry_unpin(vfs_dentry_t *d)
 
 /* Free the dentries of a dead mount, depth first but without recursion: a tree
  * can be as deep as PATH_MAX allows. root is the mount's, so its ->parent lies
- * outside and is never followed. An inode still open stays with its files, and
- * the last close frees it. */
+ * outside and is never followed. An inode still open stays with its files, one a
+ * walk is at stays until that ends. */
 void vfs_dentry_free_tree(vfs_dentry_t *root, int free_inodes)
 {
+	walk_begin();   /* what goes from here on is freed at this syscall's end, with no lock held */
 	uint64_t f = spin_lock_irq(&vfs_lock);
 	vfs_dentry_t *d = root;
 	for (;;) {
 		while (d->child) d = d->child;
 		vfs_dentry_t *up = d == root ? NULL : d->parent;
 		dentry_unlink(d);
-		if (free_inodes && d->inode) {
-			/* the tree lets go: an open file or the grave may still have it */
-			vfs_inode_t *in = d->inode;
+		if (free_inodes && d->inode && !d->inode->static_inode) {   /* a fixed one stays, in other mounts too */
 			uint64_t g = spin_lock_irq(&grave_lock);
-			if (!in->static_inode) in->cached = 0;   /* a fixed one stays, in other mounts too */
-			int mine = inode_claim(in);
+			inode_to_grave(d->inode);
 			spin_unlock_irq(&grave_lock, g);
-			if (mine) inode_free_claimed(in);
 		}
 		dentry_retire(d);
 		dentry_count--;
@@ -1545,6 +1548,7 @@ void vfs_dentry_free_tree(vfs_dentry_t *root, int free_inodes)
 		d = up;
 	}
 	spin_unlock_irq(&vfs_lock, f);
+	grave_advance();
 }
 
 typedef struct {

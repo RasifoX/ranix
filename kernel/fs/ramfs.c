@@ -530,30 +530,36 @@ static vfs_iops_t ramfs_iops = {
 
 /* ── mount ───────────────────────────────────────────────── */
 
-/* The last mount is gone, so nothing reaches these names any more; a file still
- * open keeps its inode. Subdirectories are spliced into root's list rather than
- * recursed into: depth is user-chosen. */
+/* One step of a dead mount's end: the first name in root goes, or, when that is a
+ * directory with names left, one of those moves to root's list (depth is
+ * user-chosen, so none is recursed into). A directory still open is searched and
+ * listed meanwhile, so each step holds dir_lock. 0: root itself went. */
+static int ramfs_drop_next(vfs_inode_t *root)
+{
+	namedir_t *top = &((ramfs_dir_t *)root->priv)->nd;
+	uint64_t f = spin_lock_irq(&dir_lock);
+	ramfs_entry_t *e = top->head ? RENT(top->head) : NULL;
+	vfs_inode_t *in = e ? e->inode : root;
+	namedir_t *sub = S_ISDIR(in->mode) ? &((ramfs_dir_t *)in->priv)->nd : NULL;
+	namedir_node_t *x = e && sub ? sub->head : NULL;
+	if (x) {
+		namedir_remove(sub, x);
+		namedir_insert(top, x, RENT(x)->name);
+	} else {
+		if (e) namedir_remove(top, &e->node);
+		if (sub) namedir_free(sub);
+		ramfs_drop_name(in);
+	}
+	spin_unlock_irq(&dir_lock, f);
+	if (!x) kfree(e);
+	return e != NULL;
+}
+
+/* The last mount is gone, so no path leads to these names any more; a file still
+ * open keeps its inode. */
 static void ramfs_release(vfs_inode_t *root)
 {
-	ramfs_dir_t *rd = root->priv;
-	while (rd->nd.head) {
-		ramfs_entry_t *e = RENT(rd->nd.head);
-		namedir_remove(&rd->nd, &e->node);
-		vfs_inode_t *in = e->inode;
-		if (S_ISDIR(in->mode)) {   /* its names move to root's list */
-			ramfs_dir_t *sub = in->priv;
-			while (sub->nd.head) {
-				namedir_node_t *x = sub->nd.head;
-				namedir_remove(&sub->nd, x);
-				namedir_insert(&rd->nd, x, RENT(x)->name);
-			}
-			namedir_free(&sub->nd);
-		}
-		ramfs_drop_name(in);
-		kfree(e);
-	}
-	namedir_free(&rd->nd);
-	ramfs_drop_name(root);
+	while (ramfs_drop_next(root)) ;
 }
 
 int ramfs_mount(vfs_mount_t *mnt, void *data)

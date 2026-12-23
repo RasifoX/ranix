@@ -1314,6 +1314,7 @@ check "c-vtkline"         "OK"                 "$(timeout 20 /bin/test_vtkline 2
 # VT_GETSTATE leaves v_signal, VT_ACTIVATE/VT_WAITACTIVE/KDSKBMODE need this very VT as the controlling terminal, KDSKBMODE flushes input
 check "c-vtstate"         "OK"                 "$(timeout 30 /bin/test_vtstate 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # a bind copied into a new mount namespace unmounts there (systemd-machine-id-commit)
+check "c-umountwalk" "OK" "$(timeout 40 /bin/test_umountwalk 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-umountns"         "OK"                 "$(timeout 20 /bin/test_umountns 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-mntbusy"          "OK"                 "$(timeout 30 /bin/test_mntbusy 2>&1 | last)"
 check "c-bindroot"          "OK"                 "$(timeout 30 /bin/test_bindroot 2>&1 | last)"

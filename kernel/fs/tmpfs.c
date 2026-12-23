@@ -667,9 +667,33 @@ static void tmpfs_get_sb(void *priv)
 	spin_unlock_irq(&sb->lock, f);
 }
 
-/* The last mount is gone, so nothing reaches these names any more. A file still
- * open keeps its inode, which holds sb alive through used_inodes. Subdirectories
- * are spliced into root's list rather than recursed into: depth is user-chosen. */
+/* One step of a dead mount's end: the first name in root goes, or, when that is a
+ * directory with names left, one of those moves to root's list (depth is
+ * user-chosen, so none is recursed into). A directory still open is searched and
+ * listed meanwhile, so each step holds dir_lock. 0: root itself went. */
+static int tmpfs_drop_next(vfs_inode_t *root)
+{
+	namedir_t *top = &((tmpfs_dir_t *)root->priv)->nd;
+	uint64_t f = spin_lock_irq(&dir_lock);
+	tmpfs_entry_t *e = top->head ? TENT(top->head) : NULL;
+	vfs_inode_t *in = e ? e->inode : root;
+	namedir_t *sub = S_ISDIR(in->mode) ? &((tmpfs_dir_t *)in->priv)->nd : NULL;
+	namedir_node_t *x = e && sub ? sub->head : NULL;
+	if (x) {
+		namedir_remove(sub, x);
+		namedir_insert(top, x, TENT(x)->name);
+	} else {
+		if (e) namedir_remove(top, &e->node);
+		if (sub) namedir_free(sub);
+		tmpfs_drop_name(in);
+	}
+	spin_unlock_irq(&dir_lock, f);
+	if (!x) kfree(e);
+	return e != NULL;
+}
+
+/* The last mount is gone, so no path leads to these names any more. A file still
+ * open keeps its inode, which holds sb alive through used_inodes. */
 static void tmpfs_kill_sb(void *priv)
 {
 	tmpfs_sb_t *sb = priv;
@@ -684,25 +708,7 @@ static void tmpfs_kill_sb(void *priv)
 	f = spin_lock_irq(&sb->lock);
 	sb->dead = 1;
 	spin_unlock_irq(&sb->lock, f);
-	tmpfs_dir_t *rd = root->priv;
-	while (rd->nd.head) {
-		tmpfs_entry_t *e = TENT(rd->nd.head);
-		namedir_remove(&rd->nd, &e->node);
-		vfs_inode_t *in = e->inode;
-		if (S_ISDIR(in->mode)) {   /* its names move to root's list */
-			tmpfs_dir_t *sub = in->priv;
-			while (sub->nd.head) {
-				namedir_node_t *x = sub->nd.head;
-				namedir_remove(&sub->nd, x);
-				namedir_insert(&rd->nd, x, TENT(x)->name);
-			}
-			namedir_free(&sub->nd);
-		}
-		tmpfs_drop_name(in);
-		kfree(e);
-	}
-	namedir_free(&rd->nd);
-	tmpfs_drop_name(root);
+	while (tmpfs_drop_next(root)) ;
 }
 
 /* the data limit, and with it one inode per data page plus headroom */
