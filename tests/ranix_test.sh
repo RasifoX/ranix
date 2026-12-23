@@ -1461,6 +1461,8 @@ check "c-nropen"           "OK"                 "$(timeout 30 /bin/test_nropen 2
 check "c-xattrname"        "OK"                 "$(timeout 30 /bin/test_xattrname /tmp 2>&1 | last)"
 check "c-xattrat"          "OK"                 "$(timeout 30 /bin/test_xattrat /tmp 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 check "c-lchownro"         "OK"                 "$(timeout 30 /bin/test_lchownro /tmp 2>&1 | last)"
+# lchown, utimensat, fchmodat2 and lsetxattr of a mount point change the mounted root
+check "c-lmount"           "OK"                 "$(timeout 30 /bin/test_lmount 2>&1 | last)"
 check "c-chmodsgid"        "OK"                 "$(timeout 30 /bin/test_chmodsgid /mnt2 2>&1 | last)"
 check "c-readlinkat2"      "OK"                 "$(timeout 30 /bin/test_readlinkat2 /mnt2 2>&1 | last)"
 check "c-nofollowdangle"   "OK"                 "$(timeout 30 /bin/test_nofollowdangle /mnt2 2>&1 | last)"

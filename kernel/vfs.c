@@ -753,6 +753,30 @@ static int not_dir(vfs_dentry_t *parent)
 	return parent && parent->inode && !S_ISDIR(parent->inode->mode);
 }
 
+/* A call about a name itself (mkdir, unlink, link, lstat...) and not about what it
+ * leads to walks to the directory the name is in and asks that filesystem for the
+ * name. dir_refused: 0, or why the walk ends before the name: dir (NULL when it is
+ * not there) is no directory, whose filesystem's ops would read a file's private
+ * data as an entry list, or the caller may not search it. As Linux's
+ * link_path_walk, before anything the call itself has to say. */
+static int dir_refused(vfs_dentry_t *dir)
+{
+	if (!dir || !dir->inode || !dir->inode->iops) return -ENOENT;
+	if (!S_ISDIR(dir->inode->mode)) { walk_fail(ENOTDIR); return -ENOTDIR; }
+	return vfs_may_search(dir->inode) ? 0 : -ENOENT;   /* EACCES, once the syscall sees walk_denied */
+}
+
+/* And what the lookup of name there says on Linux: a name over NAME_MAX is
+ * refused, whoever's directory it is. A filesystem's ops take what they are given:
+ * ramfs made files of longer names. */
+static int name_refused(vfs_dentry_t *dir, const char *name)
+{
+	int r = dir_refused(dir);
+	if (r || strlen(name) <= NAME_MAX) return r;
+	walk_fail(ENAMETOOLONG);
+	return -ENAMETOOLONG;
+}
+
 /* Linux may_delete, past the directory's own write permission: a name goes
  * neither from an append-only directory nor when its file is immutable,
  * append-only or a swap file (EPERM), and in a sticky directory only by its
@@ -7209,38 +7233,46 @@ int vfs_chown(const char *path, uid_t uid, gid_t gid)
 	return r;
 }
 
-/* resolve the final path component WITHOUT following a terminal symlink and
- * return its inode, so chmod/chown can act on the link itself. The inode is the
- * cached dentry's, the one every later walk checks: a private copy from lookup
- * would take the change while the walk kept the old mode and owner. Only below
- * a directory that caches nothing is it a fresh copy, freed by the caller. */
+/* The symlink path names, itself, and in *dir the directory it is in; NULL when
+ * the name is none, and on every error. */
+static vfs_inode_t *link_itself(const char *path, vfs_dentry_t **dir)
+{
+	const char *name;
+	char *dpath = vfs_parent_alloc(path, &name);
+	if (!dpath) return NULL;
+	vfs_inode_t *in = NULL;
+	/* "", "." and ".." are directories, and no filesystem's names */
+	int named = *name && strcmp(name, ".") && strcmp(name, "..");
+	vfs_dentry_t *parent = named ? vfs_dentry_resolve(dpath) : NULL;
+	if (parent && !name_refused(parent, name) && parent->inode->iops->lookup) {
+		vfs_inode_t *pin = parent->inode;
+		vfs_dentry_t *c = vfs_dentry_is_volatile(parent) ? NULL : vfs_dentry_child(parent, name);
+		in = c ? c->inode : pin->iops->lookup(pin, name);
+		*dir = parent;
+	}
+	kfree(dpath);
+	if (in && S_ISLNK(in->mode)) return in;
+	vfs_inode_free(in);
+	return NULL;
+}
+
+/* What path names, a final symlink not followed: for the calls that act on the
+ * link itself (lchown, readlink, the AT_SYMLINK_NOFOLLOW ones). Anything but a
+ * link is what every walk finds there, so a mount on the name counts: lchown and
+ * utimensat of a mount point changed the directory below the mount. The inode is
+ * the cached dentry's, the one every later walk checks: a private copy from
+ * lookup would take the change while the walk kept the old mode and owner. Only
+ * below a directory that caches nothing is it a fresh copy, freed by the caller. */
 vfs_inode_t *vfs_lresolve(const char *path, int *ro)
 {
-	int len = (int)strlen(path);
-	const char *slash = path + (len > 0 ? len - 1 : 0);
-	while (slash > path && *slash != '/') slash--;
-	const char *last = slash + 1;
-	if (!*last || !strcmp(last, ".") || !strcmp(last, "..")) {   /* a directory: nothing to not follow */
-		vfs_dentry_t *d = vfs_dentry_resolve(path);
-		if (d) *ro = vfs_dentry_readonly(d);
-		return d ? d->inode : NULL;
+	vfs_dentry_t *d;
+	vfs_inode_t *in = link_itself(path, &d);
+	if (!in) {
+		d = vfs_dentry_resolve(path);
+		in = d ? d->inode : NULL;
 	}
-	const char *fname;
-	char *parent_path = vfs_parent_alloc(path, &fname);
-	if (!parent_path) return NULL;
-	vfs_dentry_t *parent = vfs_dentry_resolve(parent_path);
-	kfree(parent_path);
-	if (not_dir(parent)) { walk_fail(ENOTDIR); return NULL; }
-	if (!parent || !parent->inode || !parent->inode->iops || !parent->inode->iops->lookup ||
-	    !vfs_may_search(parent->inode))
-		return NULL;
-	*ro = vfs_dentry_readonly(parent);
-	vfs_inode_t *pin = parent->inode;   /* the next resolve may reuse a volatile dentry */
-	if (!vfs_dentry_is_volatile(parent)) {
-		vfs_dentry_t *c = vfs_dentry_child(parent, fname);
-		if (c) return c->inode;
-	}
-	return pin->iops->lookup(pin, fname);
+	if (in) *ro = vfs_dentry_readonly(d);
+	return in;
 }
 
 int vfs_lchown(const char *path, uid_t uid, gid_t gid)
@@ -7248,15 +7280,7 @@ int vfs_lchown(const char *path, uid_t uid, gid_t gid)
 	int ro = 0;
 	vfs_inode_t *in = vfs_lresolve(path, &ro);
 	if (!in) return -ENOENT;
-	/* EROFS before EPERM, as Linux. A name that is not a link is walked through
-	 * a mount on it: lchown of a read-only mount's mount point is that
-	 * filesystem's root, read-only (LTP lchown02 got EPERM from the parent's) */
-	if (ro || (vfs_parent_mnt_flags(path) & MS_RDONLY) ||
-	    (!S_ISLNK(in->mode) && (vfs_path_mnt_flags(path) & MS_RDONLY))) {
-		if (!in->cached) vfs_inode_free(in);
-		return -EROFS;
-	}
-	int rc = vfs_chown_inode(in, uid, gid);
+	int rc = ro ? -EROFS : vfs_chown_inode(in, uid, gid);   /* EROFS before EPERM */
 	if (!in->cached) vfs_inode_free(in);
 	return rc;
 }
@@ -7265,9 +7289,8 @@ int vfs_lutimes(const char *path, vfs_iattr_t *a, int explicit_times)
 {
 	int ro = 0;
 	vfs_inode_t *in = vfs_lresolve(path, &ro);
-	if (ro) return -EROFS;
 	if (!in) return -ENOENT;
-	int rc = vfs_utimes_inode(in, a, explicit_times);
+	int rc = ro ? -EROFS : vfs_utimes_inode(in, a, explicit_times);
 	if (!in->cached) vfs_inode_free(in);
 	return rc;
 }
@@ -7276,16 +7299,13 @@ int vfs_lchmod(const char *path, mode_t mode)
 {
 	int ro = 0;
 	vfs_inode_t *in = vfs_lresolve(path, &ro);
-	if (ro) return -EROFS;
 	if (!in) return -ENOENT;
-	int r = S_ISLNK(in->mode) ? -95 : vfs_chmod_inode(in, mode);   /* EOPNOTSUPP: a link has no mode */
+	/* a link has no mode */
+	int r = ro ? -EROFS : S_ISLNK(in->mode) ? -EOPNOTSUPP : vfs_chmod_inode(in, mode);
 	if (!in->cached) vfs_inode_free(in);
 	return r;
 }
 
-/* oldpath's own inode, a final symlink not followed, and the ID of its mount:
- * what link(2) without AT_SYMLINK_FOLLOW names. *put: the inode is a lookup's
- * uncached copy, for the caller to free. */
 static int vfs_link_inode(vfs_inode_t *old_in, uint32_t old_mnt, vfs_dentry_t *old_dir, const char *newpath);
 
 /* linkat(fd, "", ..., AT_EMPTY_PATH) of an O_TMPFILE file: the file itself */
@@ -7297,41 +7317,16 @@ int vfs_link_file(vfs_file_t *f, const char *newpath)
 	return vfs_link_inode(f->inode, 0, NULL, newpath);   /* no directory it comes from */
 }
 
-static vfs_inode_t *link_source_nofollow(const char *oldpath, uint32_t *mnt, vfs_dentry_t **dir, int *put)
-{
-	*put = 0;
-	const char *fname;
-	char *parent_path = vfs_parent_alloc(oldpath, &fname);
-	if (!parent_path) return NULL;
-	vfs_dentry_t *parent = vfs_dentry_resolve(parent_path);
-	kfree(parent_path);
-	if (!parent || !parent->inode || not_dir(parent) || !parent->inode->iops ||
-	    !parent->inode->iops->lookup || !vfs_may_search(parent->inode))
-		return NULL;
-	vfs_inode_t *pin = parent->inode;
-	vfs_dentry_t *c = vfs_dentry_is_volatile(parent) ? NULL : vfs_dentry_child(parent, fname);
-	if (c && c->inode && !S_ISLNK(c->inode->mode)) return NULL;   /* not a link: the usual path */
-	*mnt = dentry_mnt_id(parent);
-	*dir = parent;
-	if (c) return c->inode;
-	vfs_inode_t *in = pin->iops->lookup(pin, fname);
-	if (in && !S_ISLNK(in->mode)) { if (!in->cached) vfs_inode_free(in); return NULL; }
-	if (in && !in->cached) *put = 1;
-	return in;
-}
-
 /* follow: AT_SYMLINK_FOLLOW, a final symlink's target gets the new name. Without
  * it the symlink itself does, as Linux (cp -al keeps a tree's links that way;
  * Ranix said EINVAL, 11-30). */
 int vfs_link(const char *oldpath, const char *newpath, int follow)
 {
 	if (vfs_path_mnt_flags(newpath) & MS_RDONLY) return -EROFS;
-	vfs_inode_t *old_in = NULL;
 	vfs_dentry_t *old_dir = NULL;
-	uint32_t old_mnt = 0;
-	int put = 0;
-	if (!follow) old_in = link_source_nofollow(oldpath, &old_mnt, &old_dir, &put);
-	if (!old_in) {
+	vfs_inode_t *link = follow ? NULL : link_itself(oldpath, &old_dir), *old_in = link;
+	uint32_t old_mnt = link ? dentry_mnt_id(old_dir) : 0;
+	if (!link) {
 		vfs_dentry_t *od = vfs_dentry_resolve(oldpath);
 		if (!od || !od->inode) return -ENOENT;
 		if (S_ISDIR(od->inode->mode)) return -EPERM;   /* Linux: no hard links to directories */
@@ -7342,12 +7337,9 @@ int vfs_link(const char *oldpath, const char *newpath, int follow)
 	/* Landlock compares the two directories: one the next resolve may reuse
 	 * (an uncached /proc one) cannot be compared, and the link is refused */
 	if (old_dir && vfs_dentry_is_volatile(old_dir)) old_dir = NULL;
-	if (!old_dir && task_current() && task_current()->landlock) {
-		if (put) vfs_inode_free(old_in);
-		return -EXDEV;
-	}
-	int r = vfs_link_inode(old_in, old_mnt, old_dir, newpath);
-	if (put) vfs_inode_free(old_in);
+	int r = !old_dir && task_current() && task_current()->landlock ? -EXDEV
+	      : vfs_link_inode(old_in, old_mnt, old_dir, newpath);
+	vfs_inode_free(link);   /* a copy, below a directory that caches nothing */
 	return r;
 }
 

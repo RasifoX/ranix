@@ -441,7 +441,7 @@ static long access_check(const char *kp, int mode, int flags)
 	if (sr != 0) return -ENOENT;
 	/* before any permission bit and for root too (Linux inode_permission) */
 	if ((mode & 2) && vfs_ro_applies(vs.mode)) {
-		unsigned long fl = (flags & AT_SYMLINK_NOFOLLOW) ? vfs_parent_mnt_flags(kp) : vfs_path_mnt_flags(kp);
+		unsigned long fl = S_ISLNK(vs.mode) ? vfs_parent_mnt_flags(kp) : vfs_path_mnt_flags(kp);
 		if (fl & MS_RDONLY) return -EROFS;
 	}
 	/* a link has no ACL, so the one that has is what kp leads to */

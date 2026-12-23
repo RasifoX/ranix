@@ -4329,54 +4329,19 @@ static long sys_readlinkat_vfs(int dirfd, const char *upath, char *ubuf, size_t 
     if (!bufsiz) return -EINVAL;
     long er;
     if (readlink_fd(dirfd, upath, ubuf, bufsiz, &er)) return er;
-    char *kp = kmalloc(PATH_MAX);
-    if (!kp) return -ENOMEM;
-    char *parent_path = kmalloc(PATH_MAX);
-    char *kbuf = kmalloc(PATH_MAX);
-    if (!parent_path || !kbuf) { kfree(kp); kfree(parent_path); kfree(kbuf); return -ENOMEM; }
-
-    long ret = resolve_path(kp, dirfd, upath);
-    if (ret) goto out;
-
-    /* Split into parent dir and filename — look up last component without following */
-    const char *slash = kp + strlen(kp) - 1;
-    while (slash > kp && *slash != '/') slash--;
-    int plen = (int)(slash - kp);
-    if (plen == 0) { parent_path[0] = '/'; parent_path[1] = '\0'; }
-    else           { memcpy(parent_path, kp, plen); parent_path[plen] = '\0'; }
-    const char *fname = slash + 1;
-
-    vfs_dentry_t *parent = vfs_dentry_resolve(parent_path);
-    if (!parent || !parent->inode) { ret = -2; goto out; }
-    /* a file in the middle is ENOTDIR before any search permission: asking
-     * that of a file marked the walk denied, and ENOENT came out EACCES (LTP
-     * readlinkat02 "test_file/test_file") */
-    if (!S_ISDIR(parent->inode->mode)) { ret = -ENOTDIR; goto out; }
-    if (!vfs_may_search(parent->inode)) { ret = -2; goto out; }
-    /* a final component of "", ".", or ".." names a directory (the parent or an
-     * ancestor, already shown to exist) — never a symlink → EINVAL, not ENOENT. */
-    if (fname[0] == '\0' ||
-        (fname[0] == '.' && (fname[1] == '\0' ||
-                             (fname[1] == '.' && fname[2] == '\0')))) {
-        ret = -22; goto out;
-    }
-    if (!parent->inode->iops || !parent->inode->iops->lookup) { ret = -2; goto out; }
-
-    vfs_inode_t *in = parent->inode->iops->lookup(parent->inode, fname);
-    if (!in) { ret = -2; goto out; }
+    PATHBUF(kp);
+    PATHBUF(kbuf);
+    if (!kp || !kbuf) return -ENOMEM;
+    int ro, ret = resolve_path(kp, dirfd, upath);
+    if (ret) return ret;
+    vfs_inode_t *in = vfs_lresolve(kp, &ro);
+    if (!in) return -ENOENT;
     /* /dev/stdin and friends are devices that also read as links */
-    if ((!S_ISLNK(in->mode) && !S_ISCHR(in->mode)) || !in->iops || !in->iops->readlink) {
-        vfs_inode_free(in);
-        ret = -22; goto out;
-    }
-
-    int n = in->iops->readlink(in, kbuf, PATH_MAX);
+    int link = (S_ISLNK(in->mode) || S_ISCHR(in->mode)) && in->iops && in->iops->readlink;
+    int n = link ? in->iops->readlink(in, kbuf, PATH_MAX) : -EINVAL;
     vfs_inode_free(in);
-    if (n < 0) { ret = n; goto out; }
+    if (n < 0) return n;
     size_t slen = strlen(kbuf);
     if (slen > bufsiz) slen = bufsiz;
-    ret = copy_to_user(ubuf, kbuf, slen) ? -14 : (long)slen;
-out:
-    kfree(kp); kfree(parent_path); kfree(kbuf);
-    return ret;
+    return copy_to_user(ubuf, kbuf, slen) ? -EFAULT : (long)slen;
 }
