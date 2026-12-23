@@ -53,7 +53,7 @@
  * task switched out, does not use any. */
 #define CALL_TICKS       (20 * TIMER_HZ / 1000)     /* an operation: 20 ms, some hundred times what one needs */
 #define START_TICKS      (1000 * TIMER_HZ / 1000)   /* a start, which may wait for hardware */
-#define START_TRIES      5                          /* domain_start's; domaind goes on */
+#define START_TRIES      5                          /* domain_start waits for as many; domaind goes on */
 #define CLAIM_SPIN_NS    200000ULL                  /* a port that is taken is spun on this long, then slept on */
 
 /* A stopped domain starts again at once. When the instance did not live
@@ -352,14 +352,16 @@ static long instance_init(domain_t *d)
 	return r;
 }
 
-/* A new instance in place of the old one, if it still is to have one. The log
- * line comes last: a serial console takes longer to print it than the restart
- * takes. */
-static void instance_start(domain_t *d)
+/* A new instance: the first one, or one in place of the last if d still is to
+ * have one. Only one task is ever at it: domain_start for a new domain, domaind
+ * for a stopped one. A second one would want the port of a domain that runs by
+ * then, and turn its callers away for nothing. The log line comes last: a serial
+ * console takes longer to print it than the restart takes. */
+static void instance_start(domain_t *d, int from)
 {
 	dom_port_t *pt = &d->port;
 	port_claim(pt);
-	if (d->state != DOM_STOPPED) { port_drop(pt); return; }   /* domain_stop came first, or another start */
+	if (d->state != from) { port_drop(pt); return; }   /* domain_stop came first */
 	instance_drop(d);
 	const char *was = d->why;
 	uint64_t was_pc = d->why_pc, was_addr = d->why_addr;
@@ -396,7 +398,7 @@ static void domaind(void)
 		uint64_t next = 0;
 		__atomic_store_n(&domaind_due, 0, __ATOMIC_SEQ_CST);
 		for (domain_t *d = __atomic_load_n(&domains, __ATOMIC_ACQUIRE); d; d = d->next) {
-			if (d->state == DOM_STOPPED && mono_ns() >= d->retry_ns) instance_start(d);
+			if (d->state == DOM_STOPPED && mono_ns() >= d->retry_ns) instance_start(d, DOM_STOPPED);
 			if (d->state == DOM_STOPPED && (!next || d->retry_ns < next)) next = d->retry_ns;
 		}
 		task_sleep_flag_until_ns(&domaind_due, next);
@@ -503,18 +505,13 @@ int domain_start(domain_t *d)
 	}
 	if (d->state == DOM_NEW) {
 		d->down_ns = mono_ns();
-		d->retry_ns = 0;
 		d->strikes = 0;
 		d->why = NULL;
-		d->state = DOM_STOPPED;
+		instance_start(d, DOM_NEW);
+		if (d->state != DOM_RUNNING) domaind_kick();   /* the next tries are domaind's */
 	}
-	for (int i = 0; i < START_TRIES && d->state != DOM_RUNNING; i++) {
-		if (i) task_sleep_until_ns(d->retry_ns);
-		instance_start(d);
-	}
-	if (d->state == DOM_RUNNING) return 0;
-	domaind_kick();
-	return -ENODEV;
+	while (d->state == DOM_STOPPED && d->strikes < START_TRIES) task_sleep_until(kernel_ticks + 1);
+	return d->state == DOM_RUNNING ? 0 : -ENODEV;
 }
 
 void domain_stop(domain_t *d)
@@ -524,6 +521,7 @@ void domain_stop(domain_t *d)
 	d->up_ns = 0;
 	d->state = DOM_NEW;
 	port_drop(&d->port);
+	while (d->port.wanted) task_sleep_until(kernel_ticks + 1);   /* domaind, come to start it: it finds it new, and goes */
 }
 
 void domain_reject(domain_t *d, const char *what)
