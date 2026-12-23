@@ -7,6 +7,10 @@
  * own: one 48-bit PPGTT per open file, contexts with an engine map, softpin and
  * relocations, a request per execbuffer, waits by seqno.
  *
+ * A program's memory is never touched under drm_lock: it can be a mapping of the
+ * card, whose pages come in under that lock, or take any time to come. What a call
+ * needs is read before, and what it answers is written after.
+ *
  * Not yet: other engines (BCS/VCS/VECS), VM_CREATE, userptr, real asynchronous
  * fences (an execbuffer that signals a syncobj or returns a fence waits for its
  * request first, so every fence it hands out is already signaled), tiling.
@@ -33,6 +37,7 @@
 #define VA_HIGH  (1ULL << 32)
 #define BOUND    1ULL                      /* low bit of va[]: bound */
 #define MAX_EXT  512                       /* user extension chains: i915 stops loops too */
+#define EXEC_OBJECT_MOVED (1ULL << 63)     /* in the kernel's copy of the list: its offset is another now */
 
 typedef struct uctx {
 	uint32_t id;
@@ -55,6 +60,8 @@ typedef struct {
 	uint64_t *va;                          /* per handle: address | BOUND */
 	uint32_t  nva;
 	uint64_t  lo_next, hi_next;
+	mutex_t   exec;                        /* one EXECBUFFER2 at a time, taken before drm_lock: the addresses
+	                                        * it gave its buffers stand until its batch is queued */
 } ifile_t;
 
 static uint16_t pci_devid, pci_rev;
@@ -69,6 +76,7 @@ static ifile_t *ifile(drm_filep_t *fp)
 	f->lo_next = VA_LOW;
 	f->hi_next = VA_HIGH;
 	f->next_ctx = 1;
+	f->exec = (mutex_t)MUTEX_INIT;
 	fp->driver_priv = f;
 	return f;
 }
@@ -93,6 +101,35 @@ static int obj_wait(drm_gem_t *o, int64_t timeout_ns)
 	return gt_wait_seqno(o->gpu_seqno, timeout_ns);
 }
 
+/* the object behind a handle, with a reference; NULL: *e says why */
+static drm_gem_t *hold(drm_filep_t *fp, uint32_t h, int *e)
+{
+	*e = -EINTR_;
+	if (mutex_lock_killable(&drm_lock)) return NULL;
+	drm_gem_t *o = drm_gem_lookup(fp, h);
+	drm_gem_get(o);
+	mutex_unlock(&drm_lock);
+	*e = o ? 0 : -ENOENT_;
+	return o;
+}
+
+static void drop(drm_gem_t *o)
+{
+	mutex_lock(&drm_lock);
+	drm_gem_put(o);
+	mutex_unlock(&drm_lock);
+}
+
+static int wait_handle(drm_filep_t *fp, uint32_t h, int64_t timeout)
+{
+	int e;
+	drm_gem_t *o = hold(fp, h, &e);
+	if (!o) return e;
+	e = obj_wait(o, timeout);
+	drop(o);
+	return e;
+}
+
 /* ── objects ── */
 
 static int ioc_gem_create(drm_filep_t *fp, void *d)
@@ -103,9 +140,11 @@ static int ioc_gem_create(drm_filep_t *fp, void *d)
 	if (sz > buddy_total_pages() * PAGE_SIZE) return -E2BIG_;   /* more than the machine has */
 	drm_gem_t *o = drm_gem_alloc(sz);
 	if (!o) return -ENOMEM_;
+	mutex_lock(&drm_lock);
 	int e = drm_gem_handle_new(fp, o, &c->handle);
 	c->size = o->size;
 	drm_gem_put(o);
+	mutex_unlock(&drm_lock);
 	return e;
 }
 
@@ -136,47 +175,29 @@ static int ioc_gem_create_ext(drm_filep_t *fp, void *d)
 	return e;
 }
 
-static int rw_obj(drm_filep_t *fp, uint32_t h, uint64_t off, uint64_t size, uint64_t uptr, int write)
+/* PREAD and PWRITE wait for the GPU first, as i915 (they move the object to the CPU domain) */
+static int rw(drm_filep_t *fp, const struct drm_i915_gem_pwrite *a, int write)
 {
-	drm_gem_t *o = drm_gem_lookup(fp, h);
-	if (!o) return -ENOENT_;
-	if (off > o->size || size > o->size - off) return -EINVAL_;
-	while (size) {
-		if (kloop_should_stop()) return -EINTR_;          /* up to the whole object, a page at a time */
-		uint64_t av;
-		void *p = drm_gem_vaddr(o, off, &av);
-		uint64_t n = av < size ? av : size;
-		long r = write ? copy_from_user(p, (void *)(uintptr_t)uptr, n) : copy_to_user((void *)(uintptr_t)uptr, p, n);
-		if (r) return -EFAULT_;
-		off += n; uptr += n; size -= n;
+	int e;
+	drm_gem_t *o = hold(fp, a->handle, &e);
+	if (!o) return e;
+	e = obj_wait(o, -1);
+	if (e == -EIO_) e = 0;
+	if (!e && (a->offset > o->size || a->size > o->size - a->offset)) e = -EINVAL_;
+	for (uint64_t done = 0, n; !e && done < a->size; done += n) {
+		uint64_t have;
+		uint8_t *p = drm_gem_vaddr(o, a->offset + done, &have), *u = (uint8_t *)(uintptr_t)(a->data_ptr + done);
+		n = have < a->size - done ? have : a->size - done;
+		if (kloop_should_stop()) e = -EINTR_;             /* up to the whole object, a page at a time */
+		else if (write ? copy_from_user(p, u, n) : copy_to_user(u, p, n)) e = -EFAULT_;
 	}
-	return 0;
-}
-
-static int wait_handle(drm_filep_t *fp, uint32_t h, int64_t timeout, drm_gem_t **keep);
-
-/* like i915: pread/pwrite wait for the GPU first (they move the object to the CPU domain) */
-static int rw_waited(drm_filep_t *fp, uint32_t h, uint64_t off, uint64_t size, uint64_t uptr, int write)
-{
-	int e = wait_handle(fp, h, -1, NULL);
-	if (e && e != -EIO_) return e;
-	if (mutex_lock_killable(&drm_lock)) return -EINTR_;
-	e = rw_obj(fp, h, off, size, uptr, write);
-	mutex_unlock(&drm_lock);
+	drop(o);
 	return e;
 }
 
-static int ioc_pread(drm_filep_t *fp, void *d)
-{
-	struct drm_i915_gem_pread *a = d;
-	return rw_waited(fp, a->handle, a->offset, a->size, a->data_ptr, 0);
-}
-
-static int ioc_pwrite(drm_filep_t *fp, void *d)
-{
-	struct drm_i915_gem_pwrite *a = d;
-	return rw_waited(fp, a->handle, a->offset, a->size, a->data_ptr, 1);
-}
+_Static_assert(sizeof(struct drm_i915_gem_pread) == sizeof(struct drm_i915_gem_pwrite), "one layout for both");
+static int ioc_pread(drm_filep_t *fp, void *d) { return rw(fp, d, 0); }
+static int ioc_pwrite(drm_filep_t *fp, void *d) { return rw(fp, d, 1); }
 
 static int ioc_mmap_legacy(drm_filep_t *fp, void *d) { (void)fp; (void)d; return -EOPNOTSUPP_; }
 
@@ -192,25 +213,11 @@ static int ioc_mmap_offset(drm_filep_t *fp, void *d)
 	return 0;
 }
 
-/* lookup under drm_lock, wait without it */
-static int wait_handle(drm_filep_t *fp, uint32_t h, int64_t timeout, drm_gem_t **keep)
-{
-	if (mutex_lock_killable(&drm_lock)) return -EINTR_;
-	drm_gem_t *o = drm_gem_lookup(fp, h);
-	if (o) drm_gem_get(o);
-	mutex_unlock(&drm_lock);
-	if (!o) return -ENOENT_;
-	int e = obj_wait(o, timeout);
-	if (keep) *keep = o;
-	else { mutex_lock(&drm_lock); drm_gem_put(o); mutex_unlock(&drm_lock); }
-	return e;
-}
-
 static int ioc_set_domain(drm_filep_t *fp, void *d)
 {
 	struct drm_i915_gem_set_domain *s = d;
 	if (s->write_domain && s->write_domain != s->read_domains && s->read_domains) return -EINVAL_;
-	int e = wait_handle(fp, s->handle, -1, NULL);
+	int e = wait_handle(fp, s->handle, -1);
 	return e == -EIO_ ? 0 : e;
 }
 
@@ -234,7 +241,7 @@ static int ioc_wait(drm_filep_t *fp, void *d)
 	struct drm_i915_gem_wait *w = d;
 	if (w->flags) return -EINVAL_;
 	uint64_t t0 = drm_now_ns();
-	int e = wait_handle(fp, w->bo_handle, w->timeout_ns, NULL);
+	int e = wait_handle(fp, w->bo_handle, w->timeout_ns);
 	if (w->timeout_ns > 0) {
 		int64_t left = w->timeout_ns - (int64_t)(drm_now_ns() - t0);
 		w->timeout_ns = left > 0 ? left : 0;
@@ -350,19 +357,25 @@ static uctx_t *ctx_lookup(ifile_t *f, uint32_t id)
 	return NULL;
 }
 
-static uctx_t *ctx_new(ifile_t *f, uint32_t id)
+static uctx_t *ctx_alloc(void)
 {
-	if (gt_start()) return NULL;
 	uctx_t *c = kmalloc(sizeof(*c));
 	if (!c) return NULL;
 	memset(c, 0, sizeof(*c));
-	c->gt[0] = gt_ctx_create(f->vm.pml4);
-	if (!c->gt[0]) { kfree(c); return NULL; }
-	c->id = id;
 	c->bannable = c->recoverable = c->persistence = 1;
+	return c;
+}
+
+/* c, which nobody else knows yet, becomes context id of f. drm_lock held. */
+static int ctx_add(ifile_t *f, uctx_t *c, uint32_t id)
+{
+	if (gt_start()) return -EIO_;
+	c->gt[0] = gt_ctx_create(f->vm.pml4);
+	if (!c->gt[0]) return gt_usable() ? -ENOMEM_ : -EIO_;
+	c->id = id;
 	c->next = f->ctxs;
 	f->ctxs = c;
-	return c;
+	return 0;
 }
 
 /* every hardware context of c (waits for their requests), then c itself */
@@ -383,28 +396,39 @@ static gt_ctx_t *ctx_engine(ifile_t *f, uctx_t *c, uint32_t ring, int *e)
 	return c->gt[ring];
 }
 
-static int ctx_setparam(ifile_t *f, uctx_t *c, struct drm_i915_gem_context_param *p)
+typedef struct { uint32_t n; struct i915_engine_class_instance e[8]; } engine_map_t;
+
+/* The part of a parameter that is in the program's memory, the map of ENGINES,
+ * read and checked before drm_lock is taken; the others have none. */
+static int ctx_param_read(const struct drm_i915_gem_context_param *p, engine_map_t *m)
+{
+	m->n = 0;
+	if (p->param != I915_CONTEXT_PARAM_ENGINES || !p->size) return 0;
+	if (p->size < 8 || (p->size - 8) % 4) return -EINVAL_;
+	uint32_t n = (p->size - 8) / 4;
+	if (n > 8) return -EINVAL_;
+	uint64_t ext;
+	if (copy_from_user(&ext, (void *)(uintptr_t)p->value, 8)) return -EFAULT_;
+	if (ext) return -ENODEV_;                          /* load balancing, bonds: not yet */
+	if (n && copy_from_user(m->e, (void *)(uintptr_t)(p->value + 8), n * 4)) return -EFAULT_;
+	for (uint32_t i = 0; i < n; i++)
+		if (!(m->e[i].engine_class == I915_ENGINE_CLASS_RENDER && m->e[i].engine_instance == 0) &&
+		    m->e[i].engine_class != 0xffff)
+			return -EINVAL_;
+	m->n = n;
+	return 0;
+}
+
+/* drm_lock held, or c is nobody else's yet */
+static int ctx_setparam(uctx_t *c, const struct drm_i915_gem_context_param *p, const engine_map_t *m)
 {
 	switch (p->param) {
-	case I915_CONTEXT_PARAM_ENGINES: {
-		if (!p->size) { c->nengines = 0; return 0; }
-		if (p->size < 8 || (p->size - 8) % 4) return -EINVAL_;
-		uint32_t n = (p->size - 8) / 4;
-		if (n > 8) return -EINVAL_;
-		uint64_t ext;
-		if (copy_from_user(&ext, (void *)(uintptr_t)p->value, 8)) return -EFAULT_;
-		if (ext) return -ENODEV_;                      /* load balancing, bonds: not yet */
-		struct i915_engine_class_instance e[8];
-		if (n && copy_from_user(e, (void *)(uintptr_t)(p->value + 8), n * 4)) return -EFAULT_;
-		for (uint32_t i = 0; i < n; i++)
-			if (!(e[i].engine_class == I915_ENGINE_CLASS_RENDER && e[i].engine_instance == 0) &&
-			    e[i].engine_class != 0xffff)
-				return -EINVAL_;
-		memcpy(c->eng, e, n * 4);
-		c->nengines = (int)n;
+	case I915_CONTEXT_PARAM_ENGINES:
+		c->nengines = (int)m->n;
+		if (!p->size) return 0;
+		memcpy(c->eng, m->e, m->n * sizeof(m->e[0]));
 		for (int i = 1; i < 8; i++) { gt_ctx_destroy(c->gt[i]); c->gt[i] = NULL; }   /* a new map: new slots */
 		return 0;
-	}
 	case I915_CONTEXT_PARAM_PRIORITY:
 		if ((int64_t)p->value > 1023 || (int64_t)p->value < -1023) return -EINVAL_;
 		c->priority = (int32_t)p->value;
@@ -424,37 +448,38 @@ static int ctx_setparam(ifile_t *f, uctx_t *c, struct drm_i915_gem_context_param
 	case I915_CONTEXT_PARAM_SSEU:
 		return -ENODEV_;
 	}
-	(void)f;
 	return -EINVAL_;
 }
 
 static int ioc_ctx_create(drm_filep_t *fp, void *d)
 {
 	struct drm_i915_gem_context_create_ext *a = d;
-	ifile_t *f = ifile(fp);
-	if (!f) return -ENOMEM_;
 	if (a->flags & ~(I915_CONTEXT_CREATE_FLAGS_USE_EXTENSIONS | I915_CONTEXT_CREATE_FLAGS_SINGLE_TIMELINE)) return -EINVAL_;
-	uctx_t *c = ctx_new(f, f->next_ctx);
-	if (!c) return gt_usable() ? -ENOMEM_ : -EIO_;
+	uctx_t *c = ctx_alloc();
+	if (!c) return -ENOMEM_;
 	int e = 0;
 	if (a->flags & I915_CONTEXT_CREATE_FLAGS_USE_EXTENSIONS)
 		for (uint64_t ext = a->extensions, hops = 0; ext && !e; ) {
 			struct drm_i915_gem_context_create_ext_setparam sp;
+			engine_map_t m;
 			if (++hops > MAX_EXT) { e = -E2BIG_; break; }     /* a looping chain must not spin here */
 			if (kloop_should_stop()) { e = -EINTR_; break; }
 			if (copy_from_user(&sp, (void *)(uintptr_t)ext, sizeof(sp))) { e = -EFAULT_; break; }
 			if (sp.base.name != I915_CONTEXT_CREATE_EXT_SETPARAM) { e = -EINVAL_; break; }
 			if (sp.param.ctx_id) { e = -EINVAL_; break; }
-			e = ctx_setparam(f, c, &sp.param);
+			e = ctx_param_read(&sp.param, &m);
+			if (!e) e = ctx_setparam(c, &sp.param, &m);
 			ext = sp.base.next_extension;
 		}
-	if (e) {
-		f->ctxs = c->next;
-		ctx_free(c);
-		return e;
+	if (!e && mutex_lock_killable(&drm_lock)) e = -EINTR_;
+	else if (!e) {
+		ifile_t *f = ifile(fp);
+		e = f ? ctx_add(f, c, f->next_ctx) : -ENOMEM_;
+		if (!e) a->ctx_id = f->next_ctx++;
+		mutex_unlock(&drm_lock);
 	}
-	a->ctx_id = f->next_ctx++;
-	return 0;
+	if (e) kfree(c);
+	return e;
 }
 
 static int ioc_ctx_destroy(drm_filep_t *fp, void *d)
@@ -477,8 +502,12 @@ static int ctx_get(drm_filep_t *fp, uint32_t id, uctx_t **out)
 	ifile_t *f = ifile(fp);
 	if (!f) return -ENOMEM_;
 	uctx_t *c = ctx_lookup(f, id);
-	if (!c && id == 0) c = ctx_new(f, 0);              /* the default context, on first use */
-	if (!c) return id ? -ENOENT_ : (gt_usable() ? -ENOMEM_ : -EIO_);
+	if (!c && id) return -ENOENT_;
+	if (!c) {                                          /* the default context, on first use */
+		if (!(c = ctx_alloc())) return -ENOMEM_;
+		int e = ctx_add(f, c, 0);
+		if (e) { kfree(c); return e; }
+	}
 	*out = c;
 	return 0;
 }
@@ -486,9 +515,15 @@ static int ctx_get(drm_filep_t *fp, uint32_t id, uctx_t **out)
 static int ioc_ctx_setparam(drm_filep_t *fp, void *d)
 {
 	struct drm_i915_gem_context_param *p = d;
+	engine_map_t m;
 	uctx_t *c;
-	int e = ctx_get(fp, p->ctx_id, &c);
-	return e ? e : ctx_setparam(fp->driver_priv, c, p);
+	int e = ctx_param_read(p, &m);
+	if (e) return e;
+	if (mutex_lock_killable(&drm_lock)) return -EINTR_;
+	e = ctx_get(fp, p->ctx_id, &c);
+	if (!e) e = ctx_setparam(c, p, &m);
+	mutex_unlock(&drm_lock);
+	return e;
 }
 
 static int ioc_ctx_getparam(drm_filep_t *fp, void *d)
@@ -509,11 +544,10 @@ static int ioc_ctx_getparam(drm_filep_t *fp, void *d)
 		uint32_t need = c->nengines ? 8 + 4 * (uint32_t)c->nengines : 0;
 		if (!p->size) { p->size = need; return 0; }
 		if (p->size < need) return -EINVAL_;
-		uint64_t zero = 0;
-		if (need && (copy_to_user((void *)(uintptr_t)p->value, &zero, 8) ||
-		             copy_to_user((void *)(uintptr_t)(p->value + 8), c->eng, need - 8))) return -EFAULT_;
+		struct { uint64_t extensions; struct i915_engine_class_instance e[8]; } map = { 0 };
+		memcpy(map.e, c->eng, sizeof(map.e));
 		p->size = need;
-		return 0;
+		return drm_give(p->value, &map, need);
 	}
 	}
 	return -EINVAL_;
@@ -646,6 +680,14 @@ static void evict_overlaps(drm_filep_t *fp, ifile_t *f, uint32_t self, uint64_t 
 	}
 }
 
+/* x is at va: the program is told where that is not the address it gave */
+static int tell(struct drm_i915_gem_exec_object2 *x, uint64_t va)
+{
+	if (x->offset != canonical(va)) x->flags |= EXEC_OBJECT_MOVED;
+	x->offset = canonical(va);
+	return 0;
+}
+
 static int bind(drm_filep_t *fp, ifile_t *f, uint32_t h, drm_gem_t *o, struct drm_i915_gem_exec_object2 *x)
 {
 	uint64_t *v = va_slot(f, h);
@@ -655,18 +697,18 @@ static int bind(drm_filep_t *fp, ifile_t *f, uint32_t h, drm_gem_t *o, struct dr
 	if (x->flags & EXEC_OBJECT_PINNED) {
 		want = x->offset & (VA_48B - 1);
 		if (want & (PAGE_SIZE - 1)) return -EINVAL_;
-		if (!b48 && want + o->size > VA_HIGH) return -EINVAL_;
+		if (want > (b48 ? VA_48B : VA_HIGH) - o->size) return -EINVAL_;
 		if ((*v & BOUND) && (*v & ~BOUND) == want) return 0;
 	} else {
 		if (*v & BOUND) {
 			uint64_t cur = *v & ~BOUND;
-			if (b48 || cur + o->size <= VA_HIGH) { x->offset = canonical(cur); return 0; }
+			if (b48 || cur + o->size <= VA_HIGH) return tell(x, cur);
 		}
 		uint64_t align = x->alignment > PAGE_SIZE ? x->alignment : PAGE_SIZE;
 		if (align & (align - 1)) return -EINVAL_;
 		uint64_t *next = b48 ? &f->hi_next : &f->lo_next;
 		want = (*next + align - 1) & ~(align - 1);
-		if (!b48 && want + o->size > VA_HIGH) return -ENOSPC_;
+		if (want > (b48 ? VA_48B : VA_HIGH) - o->size) return -ENOSPC_;
 		*next = want + o->size + PAGE_SIZE;             /* a guard page between objects */
 	}
 	unbind(f, h, o);
@@ -674,38 +716,165 @@ static int bind(drm_filep_t *fp, ifile_t *f, uint32_t h, drm_gem_t *o, struct dr
 	int e = ppgtt_map(&f->vm, want, o);
 	if (e) return e;
 	*v = want | BOUND;
-	x->offset = canonical(want);
+	return tell(x, want);
+}
+
+/* n relocations into o, drm_lock held. *moved: a bit for each target that is not at
+ * the address its entry had. */
+static int relocate(drm_filep_t *fp, ifile_t *f, const struct drm_i915_gem_exec_object2 *x, uint32_t count, uint64_t flags,
+                    drm_gem_t *o, struct drm_i915_gem_relocation_entry *re, uint32_t n, uint32_t *moved)
+{
+	for (uint32_t r = 0; r < n; r++) {
+		uint32_t th = re[r].target_handle;
+		if (flags & I915_EXEC_HANDLE_LUT) {
+			if (th >= count) return -EINVAL_;
+			th = x[th].handle;
+		}
+		if (!th || th > f->nva || !(f->va[th - 1] & BOUND) || !drm_gem_lookup(fp, th)) return -ENOENT_;
+		uint64_t va = f->va[th - 1] & ~BOUND, target = canonical(va + (uint64_t)(int64_t)(int32_t)re[r].delta), at = re[r].offset;
+		if ((flags & I915_EXEC_NO_RELOC) && re[r].presumed_offset == canonical(va)) continue;
+		if ((at & 3) || at > o->size - 8) return -EINVAL_;
+		uint64_t av;
+		uint8_t *p = drm_gem_vaddr(o, at, &av);
+		if (av >= 8) *(uint64_t *)p = target;
+		else for (int k = 0; k < 8; k++) *(uint8_t *)drm_gem_vaddr(o, at + k, NULL) = (uint8_t)(target >> (8 * k));
+		if (re[r].presumed_offset == canonical(va)) continue;
+		re[r].presumed_offset = canonical(va);
+		*moved |= 1u << r;
+	}
 	return 0;
 }
 
-static int do_relocs(drm_filep_t *fp, ifile_t *f, struct drm_i915_gem_exec_object2 *x, drm_gem_t **objs,
-                     uint32_t count, uint32_t i, uint64_t flags)
+/* a program's work on its way to the engine */
+typedef struct {
+	uint32_t n, held, nfen;
+	struct drm_i915_gem_exec_object2 *x;   /* its list, copied */
+	drm_gem_t **objs;                      /* the first held of its buffers, each with a reference */
+	struct drm_i915_gem_exec_fence *fen;
+} exec_t;
+
+#define RELOCS 32                          /* taken at a time: a bit each in moved */
+
+/* the relocations of buffer i, without drm_lock */
+static int exec_relocs(drm_filep_t *fp, ifile_t *f, const exec_t *w, uint32_t i, uint64_t flags)
 {
-	drm_gem_t *o = objs[i];
-	if (x[i].relocation_count > o->size / 4) return -EINVAL_;   /* more entries than dwords to patch */
-	for (uint32_t r = 0; r < x[i].relocation_count; r++) {
+	struct drm_i915_gem_relocation_entry re[RELOCS], *up = (void *)(uintptr_t)w->x[i].relocs_ptr;
+	uint32_t count = w->x[i].relocation_count;
+	if (count > w->objs[i]->size / 4) return -EINVAL_;   /* more entries than dwords to patch */
+	for (uint32_t n; count; count -= n, up += n) {
+		uint32_t moved = 0;
+		n = count < RELOCS ? count : RELOCS;
 		if (kloop_should_stop()) return -EINTR_;
-		struct drm_i915_gem_relocation_entry re;
-		uint64_t up = x[i].relocs_ptr + r * sizeof(re);
-		if (copy_from_user(&re, (void *)(uintptr_t)up, sizeof(re))) return -EFAULT_;
-		uint32_t th;
-		if (flags & I915_EXEC_HANDLE_LUT) {
-			if (re.target_handle >= count) return -EINVAL_;
-			th = x[re.target_handle].handle;
-		} else th = re.target_handle;
-		uint64_t *tv = th <= f->nva ? &f->va[th - 1] : NULL;
-		if (!th || !tv || !(*tv & BOUND) || !drm_gem_lookup(fp, th)) return -ENOENT_;
-		uint64_t target = canonical((*tv & ~BOUND) + (int64_t)(int32_t)re.delta);
-		if ((flags & I915_EXEC_NO_RELOC) && re.presumed_offset == canonical(*tv & ~BOUND)) continue;
-		if ((re.offset & 3) || re.offset + 8 > o->size) return -EINVAL_;
-		uint64_t av;
-		uint8_t *p = drm_gem_vaddr(o, re.offset, &av);
-		if (av >= 8) *(uint64_t *)p = target;
-		else for (int k = 0; k < 8; k++) *(uint8_t *)drm_gem_vaddr(o, re.offset + k, NULL) = (uint8_t)(target >> (8 * k));
-		re.presumed_offset = canonical(*tv & ~BOUND);
-		if (copy_to_user((void *)(uintptr_t)up, &re, sizeof(re))) return -EFAULT_;
+		if (copy_from_user(re, up, n * sizeof(*re))) return -EFAULT_;
+		if (mutex_lock_killable(&drm_lock)) return -EINTR_;
+		int e = relocate(fp, f, w->x, w->n, flags, w->objs[i], re, n, &moved);
+		mutex_unlock(&drm_lock);
+		for (uint32_t r = 0; moved; r++, moved >>= 1)
+			if ((moved & 1) && copy_to_user(&up[r].presumed_offset, &re[r].presumed_offset, sizeof(up->presumed_offset)))
+				return -EFAULT_;
+		if (e) return e;
 	}
 	return 0;
+}
+
+/* what the program gives with the call: its lists and the fence to wait for. Without
+ * drm_lock. A sync_file here has always been signaled, or it is none. */
+static int exec_read(exec_t *w, const struct drm_i915_gem_execbuffer2 *eb)
+{
+	w->n = eb->buffer_count;
+	w->x = kmalloc(w->n * sizeof(*w->x));
+	w->objs = kmalloc(w->n * sizeof(*w->objs));
+	if (!w->x || !w->objs) return -ENOMEM_;
+	if (copy_from_user(w->x, (void *)(uintptr_t)eb->buffers_ptr, w->n * sizeof(*w->x))) return -EFAULT_;
+	for (uint32_t i = 0; i < w->n; i++) {
+		if (kloop_should_stop()) return -EINTR_;       /* n up to 4096, the scan below n^2/2 */
+		if (w->x[i].flags & ~(uint64_t)EXEC_OBJECT_KNOWN_FLAGS) return -EINVAL_;
+		for (uint32_t j = 0; j < i; j++) if (w->x[j].handle == w->x[i].handle) return -EINVAL_;
+	}
+	if ((eb->flags & I915_EXEC_FENCE_ARRAY) && eb->num_cliprects) {
+		if (eb->num_cliprects > 1024) return -EINVAL_;
+		w->nfen = eb->num_cliprects;
+		w->fen = kmalloc(w->nfen * sizeof(*w->fen));
+		if (!w->fen) return -ENOMEM_;
+		if (copy_from_user(w->fen, (void *)(uintptr_t)eb->cliprects_ptr, w->nfen * sizeof(*w->fen))) return -EFAULT_;
+	}
+	if (eb->flags & I915_EXEC_FENCE_IN) {
+		drm_fence_t *in = drm_fence_from_fd((int)(uint32_t)eb->rsvd2);
+		if (!in) return -EINVAL_;
+		drm_fence_put(in);
+	}
+	return 0;
+}
+
+static gt_ctx_t *exec_engine(drm_filep_t *fp, ifile_t *f, const struct drm_i915_gem_execbuffer2 *eb, int *e)
+{
+	uctx_t *c;
+	*e = ctx_get(fp, (uint32_t)eb->rsvd1, &c);
+	return *e ? NULL : ctx_engine(f, c, (uint32_t)(eb->flags & I915_EXEC_RING_MASK), e);
+}
+
+/* everything the program names is there, and each buffer has its place. drm_lock held. */
+static int exec_bind(drm_filep_t *fp, ifile_t *f, const struct drm_i915_gem_execbuffer2 *eb, exec_t *w)
+{
+	int e;
+	if (!exec_engine(fp, f, eb, &e)) return e;
+	for (uint32_t i = 0; i < w->nfen; i++) {               /* syncobjs too: signaled, or nothing submitted yet */
+		if (kloop_should_stop()) return -EINTR_;
+		drm_syncobj_t *s = drm_syncobj_find(fp, w->fen[i].handle);
+		if (!s) return -ENOENT_;
+		if (!(w->fen[i].flags & I915_EXEC_FENCE_WAIT)) continue;
+		drm_fence_t *in = drm_syncobj_fence(s, 0);
+		if (!in) return -EINVAL_;
+		drm_fence_put(in);
+	}
+	for (; w->held < w->n; w->held++) {
+		if (kloop_should_stop()) return -EINTR_;
+		drm_gem_t *o = drm_gem_lookup(fp, w->x[w->held].handle);
+		if (!o) return -ENOENT_;
+		drm_gem_get(o);
+		w->objs[w->held] = o;
+	}
+	for (uint32_t i = 0; i < w->n; i++) {
+		if (kloop_should_stop()) return -EINTR_;
+		if ((e = bind(fp, f, w->x[i].handle, w->objs[i], &w->x[i]))) return e;
+	}
+	return 0;
+}
+
+/* The batch goes to the engine, drm_lock held. It was given up for relocations: the
+ * context and the batch's buffer may have been closed meanwhile. */
+static int exec_queue(drm_filep_t *fp, ifile_t *f, const struct drm_i915_gem_execbuffer2 *eb, exec_t *w, uint32_t *seq)
+{
+	int e;
+	gt_ctx_t *gc = exec_engine(fp, f, eb, &e);
+	if (!gc) return e;
+	uint32_t b = (eb->flags & I915_EXEC_BATCH_FIRST) ? 0 : w->n - 1, h = w->x[b].handle;
+	if (eb->batch_start_offset >= w->objs[b]->size) return -EINVAL_;
+	if (drm_gem_lookup(fp, h) != w->objs[b] || !(f->va[h - 1] & BOUND)) return -ENOENT_;
+	e = gt_submit(gc, (f->va[h - 1] & ~BOUND) + eb->batch_start_offset, seq);
+	for (uint32_t i = 0; !e && i < w->n; i++) w->objs[i]->gpu_seqno = *seq;
+	return e;
+}
+
+/* Request seq was asked for a fence: only finished work is signaled, so wait for it. */
+static int exec_signal(drm_filep_t *fp, struct drm_i915_gem_execbuffer2 *eb, const exec_t *w, uint32_t seq)
+{
+	int e = 0, we = gt_wait_seqno(seq, -1);
+	drm_fence_t *none = drm_fence_none();
+	mutex_lock(&drm_lock);
+	for (uint32_t i = 0; !we && i < w->nfen; i++)
+		if (w->fen[i].flags & I915_EXEC_FENCE_SIGNAL) {
+			drm_syncobj_t *s = drm_syncobj_find(fp, w->fen[i].handle);
+			if (s) drm_syncobj_attach(s, 0, none);
+		}
+	mutex_unlock(&drm_lock);
+	if (!we && (eb->flags & I915_EXEC_FENCE_OUT)) {
+		int fd = drm_fence_fd(none);
+		if (fd < 0) e = fd;
+		else eb->rsvd2 = (eb->rsvd2 & 0xffffffffULL) | ((uint64_t)(uint32_t)fd << 32);
+	}
+	drm_fence_put(none);
+	return we == -EIO_ ? -EIO_ : e;
 }
 
 static int ioc_execbuffer2(drm_filep_t *fp, void *d)
@@ -717,94 +886,40 @@ static int ioc_execbuffer2(drm_filep_t *fp, void *d)
 	if (!eb->buffer_count || eb->buffer_count > 4096) return -EINVAL_;
 	if (eb->batch_start_offset & 7) return -EINVAL_;
 
-	uint32_t ctx_id = (uint32_t)eb->rsvd1;
-	uctx_t *c;
-	int e;
-	if (mutex_lock_killable(&drm_lock)) return -EINTR_;
-	ifile_t *f = ifile(fp);
-	if (!f) { mutex_unlock(&drm_lock); return -ENOMEM_; }
-	if ((e = ctx_get(fp, ctx_id, &c))) { mutex_unlock(&drm_lock); return e; }
-	gt_ctx_t *gc = ctx_engine(f, c, (uint32_t)(eb->flags & I915_EXEC_RING_MASK), &e);
-	if (!gc) { mutex_unlock(&drm_lock); return e; }
-
-	uint32_t n = eb->buffer_count;
-	struct drm_i915_gem_exec_object2 *x = kmalloc(n * sizeof(*x));
-	drm_gem_t **objs = kmalloc(n * sizeof(*objs));
-	if (!x || !objs) { kfree(x); kfree(objs); mutex_unlock(&drm_lock); return -ENOMEM_; }
-	e = copy_from_user(x, (void *)(uintptr_t)eb->buffers_ptr, n * sizeof(*x)) ? -EFAULT_ : 0;
-	for (uint32_t i = 0; !e && i < n; i++) {
-		if (kloop_should_stop()) { e = -EINTR_; break; }       /* n up to 4096, the scan below n^2/2 */
-		if (x[i].flags & ~(uint64_t)EXEC_OBJECT_KNOWN_FLAGS) { e = -EINVAL_; break; }
-		objs[i] = drm_gem_lookup(fp, x[i].handle);
-		if (!objs[i]) { e = -ENOENT_; break; }
-		for (uint32_t j = 0; j < i; j++) if (x[j].handle == x[i].handle) { e = -EINVAL_; break; }
-	}
-	for (uint32_t i = 0; !e && i < n; i++) e = kloop_should_stop() ? -EINTR_ : bind(fp, f, x[i].handle, objs[i], &x[i]);
-	for (uint32_t i = 0; !e && i < n; i++) if (x[i].relocation_count) e = do_relocs(fp, f, x, objs, n, i, eb->flags);
-
-	/* fences in: sync_files and syncobjs here are always signaled, or absent */
-	struct drm_i915_gem_exec_fence *fen = NULL;
-	uint32_t nfen = 0;
-	if (!e && (eb->flags & I915_EXEC_FENCE_ARRAY)) {
-		nfen = eb->num_cliprects;
-		if (nfen > 1024) e = -EINVAL_;
-		else if (nfen) {
-			fen = kmalloc(nfen * sizeof(*fen));
-			if (!fen) e = -ENOMEM_;
-			else if (copy_from_user(fen, (void *)(uintptr_t)eb->cliprects_ptr, nfen * sizeof(*fen))) e = -EFAULT_;
-			for (uint32_t i = 0; !e && i < nfen; i++) {
-				if (kloop_should_stop()) { e = -EINTR_; break; }
-				drm_syncobj_t *s = drm_syncobj_find(fp, fen[i].handle);
-				if (!s) e = -ENOENT_;
-				else if (fen[i].flags & I915_EXEC_FENCE_WAIT) {
-					drm_fence_t *in = drm_syncobj_fence(s, 0);
-					if (!in) e = -EINVAL_;
-					drm_fence_put(in);
-				}
-			}
-		}
-	}
-	if (!e && (eb->flags & I915_EXEC_FENCE_IN)) {
-		drm_fence_t *in = drm_fence_from_fd((int)(uint32_t)eb->rsvd2);
-		if (!in) e = -EINVAL_;
-		drm_fence_put(in);
-	}
-
-	uint32_t bi = (eb->flags & I915_EXEC_BATCH_FIRST) ? 0 : n - 1;
+	exec_t w = { 0 };
+	ifile_t *f;
 	uint32_t seq = 0;
-	if (!e) {
-		uint64_t batch = (*va_slot(f, x[bi].handle) & ~BOUND) + eb->batch_start_offset;
-		if (eb->batch_start_offset >= objs[bi]->size) e = -EINVAL_;
-		else e = gt_submit(gc, batch, &seq);
-	}
-	if (!e) {
-		for (uint32_t i = 0; i < n; i++) objs[i]->gpu_seqno = seq;
-		if (copy_to_user((void *)(uintptr_t)eb->buffers_ptr, x, n * sizeof(*x))) e = -EFAULT_;
-	}
-	int must_wait = !e && ((eb->flags & I915_EXEC_FENCE_OUT) || fen);
+	int e = exec_read(&w, eb);
+	if (e) goto out;
+	e = -EINTR_;
+	if (mutex_lock_killable(&drm_lock)) goto out;
+	f = ifile(fp);                                     /* there until fp closes */
 	mutex_unlock(&drm_lock);
-
-	if (must_wait) {                       /* signal only finished work: wait for it */
-		int we = gt_wait_seqno(seq, -1);
-		drm_fence_t *none = drm_fence_none();
-		mutex_lock(&drm_lock);
-		for (uint32_t i = 0; i < nfen; i++)
-			if (fen[i].flags & I915_EXEC_FENCE_SIGNAL) {
-				drm_syncobj_t *s = drm_syncobj_find(fp, fen[i].handle);
-				if (s && !we) drm_syncobj_attach(s, 0, none);
-			}
+	if (!f) { e = -ENOMEM_; goto out; }
+	if (mutex_lock_killable(&f->exec)) goto out;
+	mutex_lock(&drm_lock);
+	e = exec_bind(fp, f, eb, &w);
+	for (uint32_t i = 0; !e && i < w.n; i++) {
+		if (!w.x[i].relocation_count) continue;
 		mutex_unlock(&drm_lock);
-		if (!we && (eb->flags & I915_EXEC_FENCE_OUT)) {
-			int fd = drm_fence_fd(none);
-			if (fd < 0) e = fd;
-			else eb->rsvd2 = (eb->rsvd2 & 0xffffffffULL) | ((uint64_t)(uint32_t)fd << 32);
-		}
-		drm_fence_put(none);
-		if (we == -EIO_) e = -EIO_;
+		e = exec_relocs(fp, f, &w, i, eb->flags);
+		mutex_lock(&drm_lock);
 	}
-	kfree(fen);
-	kfree(x);
-	kfree(objs);
+	if (!e) e = exec_queue(fp, f, eb, &w, &seq);
+	for (uint32_t i = 0; i < w.held; i++) drm_gem_put(w.objs[i]);
+	mutex_unlock(&drm_lock);
+	mutex_unlock(&f->exec);
+	if (e) goto out;
+
+	/* The batch runs. A list that cannot be written any more does not undo it. */
+	struct drm_i915_gem_exec_object2 *up = (void *)(uintptr_t)eb->buffers_ptr;
+	for (uint32_t i = 0; i < w.n; i++)
+		if ((w.x[i].flags & EXEC_OBJECT_MOVED) && copy_to_user(&up[i].offset, &w.x[i].offset, sizeof(up->offset))) break;
+	if ((eb->flags & I915_EXEC_FENCE_OUT) || w.nfen) e = exec_signal(fp, eb, &w, seq);
+out:
+	kfree(w.fen);
+	kfree(w.x);
+	kfree(w.objs);
 	return e;
 }
 
@@ -835,10 +950,10 @@ static void i915_close(drm_filep_t *fp)
 
 #define I(nr, st, fl, fn) [DRM_I915_##nr] = { sizeof(st), (fl) | F_RENDER, fn }
 static const drm_ioctl_desc_t i915_ioctls[DRM_I915_NIOCTLS] = {
-	I(GETPARAM,          struct drm_i915_getparam, 0, ioc_getparam),
+	I(GETPARAM,          struct drm_i915_getparam, F_NOLOCK, ioc_getparam),
 	I(GEM_BUSY,          struct drm_i915_gem_busy, 0, ioc_busy),
 	I(GEM_THROTTLE,      uint32_t, 0, ioc_throttle),
-	I(GEM_CREATE,        struct drm_i915_gem_create, 0, ioc_gem_create),
+	I(GEM_CREATE,        struct drm_i915_gem_create, F_NOLOCK, ioc_gem_create),
 	I(GEM_PREAD,         struct drm_i915_gem_pread, F_NOLOCK, ioc_pread),
 	I(GEM_PWRITE,        struct drm_i915_gem_pwrite, F_NOLOCK, ioc_pwrite),
 	I(GEM_MMAP,          uint64_t[5], 0, ioc_mmap_legacy),
@@ -851,7 +966,7 @@ static const drm_ioctl_desc_t i915_ioctls[DRM_I915_NIOCTLS] = {
 	I(GEM_MADVISE,       struct drm_i915_gem_madvise, 0, ioc_madvise),
 	I(GEM_EXECBUFFER2,   struct drm_i915_gem_execbuffer2, F_NOLOCK, ioc_execbuffer2),
 	I(GEM_WAIT,          struct drm_i915_gem_wait, F_NOLOCK, ioc_wait),
-	I(GEM_CONTEXT_CREATE, struct drm_i915_gem_context_create_ext, 0, ioc_ctx_create),
+	I(GEM_CONTEXT_CREATE, struct drm_i915_gem_context_create_ext, F_NOLOCK, ioc_ctx_create),
 	I(GEM_CONTEXT_DESTROY, struct drm_i915_gem_context_destroy, 0, ioc_ctx_destroy),
 	I(GEM_SET_CACHING,   struct drm_i915_gem_caching, 0, ioc_set_caching),
 	I(GEM_GET_CACHING,   struct drm_i915_gem_caching, 0, ioc_get_caching),
@@ -859,11 +974,11 @@ static const drm_ioctl_desc_t i915_ioctls[DRM_I915_NIOCTLS] = {
 	I(GET_RESET_STATS,   struct drm_i915_reset_stats, 0, ioc_reset_stats),
 	I(GEM_USERPTR,       uint64_t[3], 0, ioc_userptr),
 	I(GEM_CONTEXT_GETPARAM, struct drm_i915_gem_context_param, 0, ioc_ctx_getparam),
-	I(GEM_CONTEXT_SETPARAM, struct drm_i915_gem_context_param, 0, ioc_ctx_setparam),
-	I(QUERY,             struct drm_i915_query, 0, ioc_query),
+	I(GEM_CONTEXT_SETPARAM, struct drm_i915_gem_context_param, F_NOLOCK, ioc_ctx_setparam),
+	I(QUERY,             struct drm_i915_query, F_NOLOCK, ioc_query),
 	I(GEM_VM_CREATE,     uint64_t[2], 0, ioc_vm_create),
 	I(GEM_VM_DESTROY,    uint64_t[2], 0, ioc_vm_create),
-	I(GEM_CREATE_EXT,    struct drm_i915_gem_create_ext, 0, ioc_gem_create_ext),
+	I(GEM_CREATE_EXT,    struct drm_i915_gem_create_ext, F_NOLOCK, ioc_gem_create_ext),
 };
 
 static const drm_driver_t i915_driver = {

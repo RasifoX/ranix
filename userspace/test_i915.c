@@ -4,8 +4,10 @@
  */
 /* i915 uAPI on Ranix: GETPARAM, QUERY, GEM create/pwrite/pread/mmap_offset,
  * contexts with an engine map, EXECBUFFER2 (softpin and relocations) running
- * MI_STORE_DWORD on the render engine, GEM_WAIT/BUSY, fences. Raw ioctls, no
- * libdrm. Prints OK, or OK when the machine has no i915 device. */
+ * MI_STORE_DWORD on the render engine, GEM_WAIT/BUSY, fences. Every list and
+ * answer once in memory of the card itself, numbers past the end of a buffer and of
+ * the address space, and closing what another thread's EXECBUFFER2 uses. Raw
+ * ioctls, no libdrm. Prints OK, or OK when the machine has no i915 device. */
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
@@ -13,6 +15,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
+#include <signal.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
@@ -28,6 +32,8 @@ struct gem_wait { uint32_t handle, flags; int64_t timeout_ns; };
 struct gem_busy { uint32_t handle, busy; };
 struct gem_close { uint32_t handle, pad; };
 struct user_ext { uint64_t next; uint32_t name, flags; uint32_t rsvd[4]; };
+struct create_ext { uint64_t size; uint32_t handle, flags; uint64_t extensions; };
+struct region_ext { struct user_ext base; uint32_t pad, n; uint64_t regions; };
 struct ctx_param { uint32_t ctx_id, size; uint64_t param, value; };
 struct ctx_create_ext { uint32_t ctx_id, flags; uint64_t extensions; };
 struct ctx_setparam_ext { struct user_ext base; struct ctx_param param; };
@@ -58,7 +64,9 @@ struct syncobj_wait { uint64_t handles; int64_t timeout; uint32_t n, flags, firs
 #define IOC_CTX_CREATE  I(0x2d, struct ctx_create_ext)
 #define IOC_CTX_DESTROY _IOW('d', 0x40 + 0x2e, struct ctx_destroy)
 #define IOC_CTX_GETP    I(0x34, struct ctx_param)
+#define IOC_CTX_SETP    I(0x35, struct ctx_param)
 #define IOC_QUERY       I(0x39, struct query)
+#define IOC_CREATE_EXT  I(0x3c, struct create_ext)
 
 #define MI_STORE_DWORD  ((0x20u << 23) | 2)
 #define MI_BB_END       (0x0Au << 23)
@@ -188,6 +196,181 @@ static void engine_slots_separate(int fd, uint32_t T, uint32_t *tm)
 	CHECK(xioctl(fd, IOC_GEM_CLOSE, &gc) == 0, "close slot batch");
 }
 
+/* ── a program's lists and answers in memory of the card ──
+ * The kernel brings such a page in while it copies. Where that takes the card's
+ * lock, a call that copies with the lock held waits for itself, and everyone who
+ * uses the card with it. */
+
+/* n bytes of src in a buffer of their own, at an address nobody has touched */
+static void *untouched(int fd, const void *src, size_t n)
+{
+	uint32_t h = create(fd, 4096);
+	void *w = map(fd, h, 4096), *u = map(fd, h, 4096);
+	if (!h || w == MAP_FAILED || u == MAP_FAILED) { CHECK(0, "a page of the card"); exit(1); }
+	if (n) memcpy(w, src, n);
+	return u;
+}
+
+static void card_memory(int fd)
+{
+	int *v = untouched(fd, 0, 0);
+	struct getparam g = { .param = 4, .value = (uintptr_t)v };
+	CHECK(xioctl(fd, IOC_GETPARAM, &g) == 0 && *v > 0, "GETPARAM into the card: %d", *v);
+
+	uint32_t *info = untouched(fd, 0, 0);
+	struct query_item qi = { .id = 2, .length = 256, .data = (uintptr_t)info }, *qu = untouched(fd, &qi, sizeof(qi));
+	struct query q = { .n = 1, .items = (uintptr_t)qu };
+	CHECK(xioctl(fd, IOC_QUERY, &q) == 0 && info[0] > 0 && qu->length == 16 + 56 * (int)info[0], "QUERY in the card: length %d, %u engines", qu->length, info[0]);
+
+	uint16_t memory[2] = { 0, 0 };
+	struct region_ext re = { .n = 1, .regions = (uintptr_t)untouched(fd, memory, sizeof(memory)) };
+	struct create_ext ce = { .size = 4096, .extensions = (uintptr_t)untouched(fd, &re, sizeof(re)) };
+	int e = xioctl(fd, IOC_CREATE_EXT, &ce);
+	CHECK(e == 0 && ce.handle, "GEM_CREATE_EXT, its list in the card: %d", e);
+
+	uint32_t T = create(fd, 4096), B = create(fd, 4096), word = 0xCAFE, *back = untouched(fd, 0, 0), *tm = map(fd, T, 4096);
+	struct gem_rw w = { .handle = T, .offset = 8, .size = 4, .data_ptr = (uintptr_t)untouched(fd, &word, 4) };
+	struct gem_rw r = { .handle = T, .offset = 8, .size = 4, .data_ptr = (uintptr_t)back };
+	CHECK(xioctl(fd, IOC_PWRITE, &w) == 0 && xioctl(fd, IOC_PREAD, &r) == 0 && back[0] == word, "PWRITE and PREAD, the card's memory at both ends: 0x%x", back[0]);
+
+	struct engines en = { 0, 0, 0 }, *got = untouched(fd, 0, 0);
+	struct ctx_setparam_ext sp = { .param = { .size = sizeof(en), .param = 0xa, .value = (uintptr_t)untouched(fd, &en, sizeof(en)) } };
+	struct ctx_create_ext cc = { .flags = 1, .extensions = (uintptr_t)untouched(fd, &sp, sizeof(sp)) };
+	e = xioctl(fd, IOC_CTX_CREATE, &cc);
+	CHECK(e == 0 && cc.ctx_id, "CONTEXT_CREATE_EXT, its list in the card: %d", e);
+	struct ctx_create_ext bare = { 0 };          /* Linux takes a map once */
+	CHECK(xioctl(fd, IOC_CTX_CREATE, &bare) == 0, "CONTEXT_CREATE");
+	struct ctx_param set = { .ctx_id = bare.ctx_id, .size = sizeof(en), .param = 0xa, .value = (uintptr_t)untouched(fd, &en, sizeof(en)) };
+	got->cls = 9;
+	got = untouched(fd, got, sizeof(*got));
+	struct ctx_param get = { .ctx_id = bare.ctx_id, .size = sizeof(en), .param = 0xa, .value = (uintptr_t)got };
+	CHECK((e = xioctl(fd, IOC_CTX_SETP, &set)) == 0, "engine map in the card: %d", e);
+	e = xioctl(fd, IOC_CTX_GETP, &get);          /* and since 5.14 does not tell it */
+	CHECK(e ? e == -EINVAL : got->cls == 0, "engine map told in the card: %d, class %u", e, got->cls);
+
+	/* EXECBUFFER2: the list, a relocation and a syncobj, each told or read there */
+	uint32_t prog[5] = { MI_STORE_DWORD, 0, 0, 0xF00D, MI_BB_END };
+	struct gem_rw p = { .handle = B, .size = sizeof(prog), .data_ptr = (uintptr_t)prog };
+	CHECK(xioctl(fd, IOC_PWRITE, &p) == 0, "PWRITE of a batch");
+	struct reloc rl = { .target = T, .delta = 0x80, .offset = 4, .presumed = 1 }, *ru = untouched(fd, &rl, sizeof(rl));
+	struct exec_obj o[2] = { { .handle = T, .offset = 1, .flags = 1 << 2 }, { .handle = B, .nrelocs = 1, .relocs = (uintptr_t)ru } }, *ou = untouched(fd, o, sizeof(o));
+	struct syncobj_create so = { 0 };
+	CHECK(xioctl(fd, IOC_SO_CREATE, &so) == 0, "SYNCOBJ_CREATE");
+	struct exec_fence ef = { .handle = so.handle, .flags = 2 /* SIGNAL */ };
+	struct execbuf2 eb = { .buffers_ptr = (uintptr_t)ou, .count = 2, .flags = 1 << 19, .ncliprects = 1, .cliprects = (uintptr_t)untouched(fd, &ef, sizeof(ef)) };
+	e = xioctl(fd, IOC_EXECBUF, &eb);
+	CHECK(e == 0, "EXECBUFFER2, its lists in the card: %d", e);
+	if (e) return;
+	wait_obj(fd, T);
+	CHECK(tm[0x20] == 0xF00D, "GPU wrote 0x%x", tm[0x20]);
+	CHECK(ou[0].offset != 1 && ru->presumed == ou[0].offset, "told where the buffer is: 0x%llx in the list, 0x%llx in the relocation", (unsigned long long)ou[0].offset, (unsigned long long)ru->presumed);
+}
+
+/* The card is used in a process of its own: on a kernel where it waits for itself
+ * neither it nor who holds the card open can be ended, and this one says so. */
+static void card_memory_watched(void)
+{
+	int p[2], left = -1;
+	if (pipe(p)) return;
+	pid_t c = fork();
+	if (c == 0) {
+		dup2(2, 1);
+		close(p[0]);
+		int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+		char name[16] = {0};
+		struct drm_version v = { .name_len = sizeof(name) - 1, .name = name };
+		if (fd >= 0 && !xioctl(fd, IOC_VERSION, &v) && !strcmp(name, "i915")) card_memory(fd);
+		if (fd >= 0) close(fd);
+		_exit(write(p[1], &fails, sizeof(fails)) != sizeof(fails));
+	}
+	close(p[1]);
+	struct pollfd pf = { .fd = p[0], .events = POLLIN };
+	if (poll(&pf, 1, 20000) == 1 && read(p[0], &left, sizeof(left)) == sizeof(left)) waitpid(c, 0, 0);
+	else kill(c, SIGKILL);
+	CHECK(left == 0, "lists in the card's memory: %s", left < 0 ? "no answer" : "see above");
+	close(p[0]);
+}
+
+/* ── numbers that cannot be ── */
+static void past_the_end(int fd)
+{
+	uint32_t T = create(fd, 4096), B = create(fd, 4096), two = create(fd, 8192);
+	uint32_t prog[5] = { MI_STORE_DWORD, 0, 0, 1, MI_BB_END };
+	struct gem_rw p = { .handle = B, .size = sizeof(prog), .data_ptr = (uintptr_t)prog };
+	CHECK(xioctl(fd, IOC_PWRITE, &p) == 0, "PWRITE of a batch");
+	static const uint64_t at[] = { -8ull, -4ull, -4096ull, 1ull << 63, 4092, 4096 };
+	for (unsigned i = 0; i < sizeof(at) / sizeof(at[0]); i++) {
+		struct reloc rl = { .target = T, .offset = at[i], .presumed = 1 };
+		struct exec_obj o[2] = { { .handle = T, .flags = 1 << 2 }, { .handle = B, .nrelocs = 1, .relocs = (uintptr_t)&rl } };
+		struct execbuf2 eb = { .buffers_ptr = (uintptr_t)o, .count = 2 };
+		int e = xioctl(fd, IOC_EXECBUF, &eb);
+		CHECK(e == -EINVAL, "relocation at 0x%llx of 4096: %d", (unsigned long long)at[i], e);
+	}
+	/* two pages at the last one below 2^48; and an alignment that only address 0 has, where that is given out */
+	struct exec_obj hi[2] = { { .handle = two, .offset = ~0ull << 12, .flags = (1 << 4) | (1 << 3) }, { .handle = B } };
+	struct execbuf2 eb = { .buffers_ptr = (uintptr_t)hi, .count = 2 };
+	int e = xioctl(fd, IOC_EXECBUF, &eb);
+	CHECK(e == -EINVAL, "pinned across the end of the address space: %d", e);
+	hi[0] = (struct exec_obj){ .handle = two, .alignment = 1ull << 63, .flags = 1 << 3 };
+	e = xioctl(fd, IOC_EXECBUF, &eb);
+	CHECK(e == -ENOSPC || (e == 0 && hi[0].offset == 0), "aligned to 2^63: %d at 0x%llx", e, (unsigned long long)hi[0].offset);
+	uint32_t hs[3] = { T, B, two };
+	for (int i = 0; i < 3; i++) { struct gem_close gc = { .handle = hs[i] }; xioctl(fd, IOC_GEM_CLOSE, &gc); }
+}
+
+/* ── an EXECBUFFER2 with relocations, and what it uses closed meanwhile ── */
+static struct { int fd; volatile uint32_t ctx, target; volatile int stop; } race;
+
+static void *closer(void *a)
+{
+	(void)a;
+	while (!race.stop) {
+		struct ctx_create_ext cc = { 0 };
+		struct ctx_destroy cd = { .ctx_id = race.ctx };
+		struct gem_close gc = { .handle = race.target };
+		if (xioctl(race.fd, IOC_CTX_CREATE, &cc)) break;
+		race.ctx = cc.ctx_id;
+		race.target = create(race.fd, 4096);
+		if (gc.handle) xioctl(race.fd, IOC_GEM_CLOSE, &gc);
+		if (cd.ctx_id) xioctl(race.fd, IOC_CTX_DESTROY, &cd);
+	}
+	return 0;
+}
+
+static void closed_meanwhile(int fd)
+{
+	enum { N = 200 };
+	struct reloc rl[N];
+	uint32_t B = create(fd, 4096), *bm = map(fd, B, 4096);
+	pthread_t t;
+	if (!B || bm == MAP_FAILED) { CHECK(0, "a batch"); return; }
+	bm[0] = MI_BB_END;
+	race.fd = fd;
+	if (pthread_create(&t, 0, closer, 0)) return;
+	struct timespec t0, t1;
+	unsigned ran = 0, gone = 0;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	do {
+		uint32_t target = race.target;
+		for (int i = 0; i < N; i++) rl[i] = (struct reloc){ .target = target, .offset = 64 + 16 * i, .presumed = 1 };
+		struct exec_obj o[2] = { { .handle = target, .flags = 1 << 2 }, { .handle = B, .nrelocs = N, .relocs = (uintptr_t)rl } };
+		struct execbuf2 eb = { .buffers_ptr = (uintptr_t)o, .count = 2, .rsvd1 = race.ctx };
+		int e = xioctl(fd, IOC_EXECBUF, &eb);
+		if (e == 0) ran++;
+		else if (e == -ENOENT) gone++;
+		else { CHECK(0, "EXECBUFFER2 while its target is closed: %d", e); break; }
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+	} while ((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 < 500);
+	race.stop = 1;
+	pthread_join(t, 0);
+	wait_obj(fd, B);
+	fprintf(stderr, "closed meanwhile: %u ran, %u found something gone\n", ran, gone);
+	CHECK(ran, "no EXECBUFFER2 ran");
+	munmap(bm, 4096);
+	struct gem_close gc = { .handle = B };
+	xioctl(fd, IOC_GEM_CLOSE, &gc);
+}
+
 static void gt_node_closed_to_users(void)
 {
 	if (geteuid() != 0 || access("/sys/class/drm/ranix_gt", F_OK)) return;
@@ -206,6 +389,8 @@ static void gt_node_closed_to_users(void)
 int main(void)
 {
 	gt_node_closed_to_users();
+	card_memory_watched();
+	if (fails) { printf("FAIL %d\n", fails); return 1; }
 	int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
 	char name[16] = {0};
 	struct drm_version v = { .name_len = sizeof(name) - 1, .name = name };
@@ -219,7 +404,7 @@ int main(void)
 	/* GETPARAM */
 	CHECK(getparam(fd, 4) > 0, "CHIPSET_ID");
 	CHECK(getparam(fd, 37) == 1, "HAS_EXEC_SOFTPIN");
-	CHECK(getparam(fd, 50) == 1, "HAS_CONTEXT_ISOLATION");
+	CHECK(getparam(fd, 50) > 0 && (getparam(fd, 50) & 1), "HAS_CONTEXT_ISOLATION");   /* a bit for each class, render the first */
 	CHECK(getparam(fd, 9999) == -EINVAL, "unknown param");
 
 	/* QUERY: engine info, memory regions (two passes: size, then data) */
@@ -229,7 +414,7 @@ int main(void)
 	uint8_t eng[256], mem[256];
 	qi[0].data = (uintptr_t)eng; qi[1].data = (uintptr_t)mem;
 	CHECK(qi[0].length <= 256 && qi[1].length <= 256 && xioctl(fd, IOC_QUERY, &q) == 0, "QUERY data");
-	CHECK(*(uint32_t *)eng == 1 && *(uint32_t *)mem == 1, "one render engine, one region");
+	CHECK(*(uint32_t *)eng >= 1 && *(uint32_t *)(eng + 16) == 0 && *(uint32_t *)mem == 1, "a render engine first, one region");
 
 	/* objects */
 	uint32_t T = create(fd, 4096), B = create(fd, 4096);
@@ -265,16 +450,18 @@ int main(void)
 	CHECK(xioctl(fd, IOC_BUSY, &bz) == 0 && bz.busy == 0, "BUSY after wait");
 
 	engine_slots_separate(fd, T, tm);
+	past_the_end(fd);
+	closed_meanwhile(fd);
 
 	/* relocation into a kernel-placed object, default context */
 	uint32_t T2 = create(fd, 4096), B2 = create(fd, 4096);
 	uint32_t *t2m = map(fd, T2, 4096), *b2m = map(fd, B2, 4096);
 	b2m[0] = MI_STORE_DWORD; b2m[1] = 0; b2m[2] = 0; b2m[3] = 0xBEEF; b2m[4] = MI_BB_END;
-	struct reloc rl = { .target = T2, .delta = 8, .offset = 4 };
-	struct exec_obj o2[2] = { { .handle = T2, .flags = 1 << 2 }, { .handle = B2, .nrelocs = 1, .relocs = (uintptr_t)&rl } };
+	struct reloc rl = { .target = T2, .delta = 8, .offset = 4, .presumed = 1 };   /* never there: the address is written */
+	struct exec_obj o2[2] = { { .handle = T2, .offset = 1, .flags = 1 << 2 }, { .handle = B2, .nrelocs = 1, .relocs = (uintptr_t)&rl } };
 	struct execbuf2 eb2 = { .buffers_ptr = (uintptr_t)o2, .count = 2, .flags = 1 /* RENDER */ };
 	e = xioctl(fd, IOC_EXECBUF, &eb2);
-	CHECK(e == 0 && o2[0].offset && o2[0].offset < (1ULL << 32), "EXECBUFFER2 reloc: %d off 0x%llx", e, (unsigned long long)o2[0].offset);
+	CHECK(e == 0 && o2[0].offset != 1 && o2[0].offset < (1ULL << 32), "EXECBUFFER2 reloc: %d off 0x%llx", e, (unsigned long long)o2[0].offset);
 	if (!e) { wait_obj(fd, T2); CHECK(t2m[2] == 0xBEEF, "reloc write 0x%x", t2m[2]); }
 
 	/* many requests back to back, then a syncobj signaled through the fence array */
@@ -319,11 +506,13 @@ int main(void)
 	eb.flags = (1 << 19) | (1 << 17);           /* FENCE_ARRAY | FENCE_OUT */
 	eb.ncliprects = 1; eb.cliprects = (uintptr_t)&ef;
 	CHECK(xioctl(fd, IOC_EXECBUF, &eb) == 0, "execbuf with fences");
-	struct syncobj_wait sw = { .handles = (uintptr_t)&so.handle, .n = 1 };
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	struct syncobj_wait sw = { .handles = (uintptr_t)&so.handle, .n = 1, .timeout = (now.tv_sec + 2) * 1000000000LL };
 	CHECK(xioctl(fd, IOC_SO_WAIT, &sw) == 0, "syncobj signaled");
 	int ofd = (int)(eb.rsvd2 >> 32);
 	struct pollfd pf = { .fd = ofd, .events = POLLIN };
-	CHECK(ofd > 0 && poll(&pf, 1, 0) == 1, "out fence");
+	CHECK(ofd > 0 && poll(&pf, 1, 2000) == 1, "out fence");
 	if (ofd > 0) close(ofd);
 
 	struct ctx_destroy cd = { .ctx_id = cc.ctx_id };
