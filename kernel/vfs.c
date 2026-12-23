@@ -445,30 +445,63 @@ static void grave_free(grave_t g)
 		spin_unlock_irq(&grave_lock, f);
 		if (mine) inode_free_claimed(in);
 	}
-	/* last: a filesystem freed here may be what the inodes above evicted into */
-	while (g.call) {
-		vfs_deferred_t *c = g.call;
-		g.call = c->next;
-		c->fn(c);
+}
+
+/* A deferred call frees a whole filesystem, and the inodes and dentries of a
+ * batch look into theirs until they are gone: two batches freed at once, by two
+ * tasks, had one free the filesystem under an inode the other still held. So the
+ * calls wait until no batch is being freed, and none is taken until they have
+ * run; what is retired meanwhile stays for the turn after. grave_lock. */
+static vfs_deferred_t *grave_calls;
+static int             grave_freeing, grave_shut;
+
+static void grave_calls_add(vfs_deferred_t *c)
+{
+	while (c) {
+		vfs_deferred_t *next = c->next;
+		c->next = grave_calls;
+		grave_calls = c;
+		grave_shut = 1;
+		c = next;
 	}
 }
 
 static void grave_advance(void)
 {
-	grave_t a = { 0 }, b = { 0 };
-	uint64_t f = spin_lock_irq(&grave_lock);
-	if (!walkers[0] && !walkers[1]) {
-		a = grave_old; b = grave_new;
-		grave_old = grave_new = (grave_t){ 0 };
-	} else if (!walkers[(walk_gen & 1) ^ 1]) {
-		a = grave_old;
-		grave_old = grave_new;
-		grave_new = (grave_t){ 0 };
-		walk_gen++;
+	for (;;) {
+		grave_t a = { 0 }, b = { 0 };
+		uint64_t f = spin_lock_irq(&grave_lock);
+		if (grave_shut) { spin_unlock_irq(&grave_lock, f); return; }   /* who shut it comes back here */
+		if (!walkers[0] && !walkers[1]) {
+			a = grave_old; b = grave_new;
+			grave_old = grave_new = (grave_t){ 0 };
+		} else if (!walkers[(walk_gen & 1) ^ 1]) {
+			a = grave_old;
+			grave_old = grave_new;
+			grave_new = (grave_t){ 0 };
+			walk_gen++;
+		}
+		grave_calls_add(a.call);
+		grave_calls_add(b.call);
+		grave_freeing++;
+		spin_unlock_irq(&grave_lock, f);
+		grave_free(a);
+		grave_free(b);
+
+		f = spin_lock_irq(&grave_lock);
+		vfs_deferred_t *c = NULL;
+		if (!--grave_freeing) { c = grave_calls; grave_calls = NULL; }
+		spin_unlock_irq(&grave_lock, f);
+		if (!c) return;
+		while (c) {
+			vfs_deferred_t *next = c->next;
+			c->fn(c);
+			c = next;
+		}
+		f = spin_lock_irq(&grave_lock);
+		grave_shut = 0;
+		spin_unlock_irq(&grave_lock, f);
 	}
-	spin_unlock_irq(&grave_lock, f);
-	grave_free(a);
-	grave_free(b);
 }
 
 static void walk_begin(void)
