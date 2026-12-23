@@ -74,7 +74,7 @@ typedef struct block_device {
     uint32_t devno;                               /* (major << 8) | minor of its node; 0: sd's 8 */
     /* driver ioctls past the generic block ones (loop's LOOP_*); -ENOTTY if not its */
     int    (*ioctl)(struct block_device *dev, uint32_t cmd, uint64_t arg);
-    void   (*last_close)(struct block_device *dev);   /* its last open node closed */
+    void   (*last_close)(struct block_device *dev);   /* its last user gone (block_put); may sleep */
     /* SCSI commands from SG_IO (kernel/scsi_sg.c); NULL: the disk takes none. A
      * partition has no hook of its own: SG_IO there reaches its disk's. */
     int    (*scsi)(struct block_device *dev, struct scsi_req *rq);
@@ -141,7 +141,7 @@ void block_fs_put(block_device_t *dev);
  * -EBUSY while a filesystem or another exclusive opener has it. */
 int  block_excl_claim(block_device_t *dev, const void *holder);
 void block_excl_release(block_device_t *dev, const void *holder);
-void block_put(block_device_t *dev);
+void block_put(block_device_t *dev);    /* task context, no spinlock held: the last one calls last_close */
 /* A registered disk now stands for other media: its partitions empty until probed
  * again, its protection back as for a new disk. The caller has set name, size,
  * serial and lba_size. */

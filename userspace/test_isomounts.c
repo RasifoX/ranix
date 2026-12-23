@@ -4,7 +4,8 @@
  */
 /* Two ISO 9660 discs mounted at once: each shows its own files, whichever was
  * mounted last, an unmounted one goes on for a file still open on it, and one
- * with nonsense in its directories harms neither the kernel nor the other. The
+ * with nonsense in its directories harms neither the kernel nor the other. A
+ * loop device told to go with its last user goes when that is a mount. The
  * discs are made here (ECMA-119: a volume descriptor at sector 16, directory
  * records, one extent a file) and bound to loop devices. Prints OK or FAIL lines. */
 #define _GNU_SOURCE
@@ -273,10 +274,44 @@ static void broken(void)
 	disc_out(g);
 }
 
+/* What mount -o loop leaves behind: nothing. Its device is told to go with its
+ * last user, and that is the mount, or a file open on a detached one. Told from
+ * the outside: the image's own filesystem is busy until the device let it go. */
+static void last_user(void)
+{
+	mkdir(TOP "/t", 0755);
+	for (int lazy = 0; lazy < 2; lazy++) {
+		const char *how = lazy ? "detached" : "umounted";
+		char dev[32];
+		CHECK(!mount("t", TOP "/t", "tmpfs", 0, 0), "%s: a filesystem for the image", how);
+		disc_make('A');
+		int d = disc_in(TOP "/t/a.iso", dev);
+		struct loop_info64 li = { .lo_flags = LO_FLAGS_AUTOCLEAR };
+		CHECK(!ioctl(d, LOOP_SET_STATUS64, &li), "%s: to go with its last user", how);
+		CHECK(!disc_mount(dev, TOP "/a"), "%s: mount", how);
+		close(d);
+		CHECK(says(TOP "/a/a.txt", "a of A\n"), "%s: read with the node closed", how);
+		CHECK(umount(TOP "/t") == -1 && errno == EBUSY, "%s: the image went under the mount", how);
+		int f = lazy ? open(TOP "/a/big.txt", O_RDONLY) : -1;
+		CHECK(!umount2(TOP "/a", lazy ? MNT_DETACH : 0), "%s: umount", how);
+		if (lazy) {
+			CHECK(is_big(f, 'A'), "%s: a file open on it", how);
+			CHECK(umount(TOP "/t") == -1 && errno == EBUSY, "%s: the image went under an open file", how);
+			close(f);
+		}
+		int r = -1;   /* a distribution's udev may look at the device for a moment */
+		for (int k = 0; r && k < 100; k++) if ((r = umount(TOP "/t"))) usleep(20000);
+		CHECK(!r, "%s: the device still holds the image", how);
+		if (r) umount2(TOP "/t", MNT_DETACH);
+	}
+	rmdir(TOP "/t");
+}
+
 int main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } part[] = {
 		{ "two", two }, { "detached", detached }, { "read_only", read_only }, { "broken", broken },
+		{ "last_user", last_user },
 	};
 	alarm(60);
 	mkdir(TOP, 0755); mkdir(TOP "/a", 0755); mkdir(TOP "/b", 0755);

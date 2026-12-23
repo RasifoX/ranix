@@ -417,7 +417,7 @@ static int loop_ioctl(block_device_t *bd, uint32_t cmd, uint64_t arg)
 	return -ENOTTY;
 }
 
-/* The last open node closed: a device told to go meanwhile goes now. */
+/* The last node closed, or the last mount gone: a device told to go meanwhile goes now. */
 static void loop_last_close(block_device_t *bd)
 {
 	loop_t *lo = loop_of(bd);

@@ -408,7 +408,6 @@ static int blkdev_close(vfs_file_t *f)
     if (!bd) return 0;
     if (f->priv == f) block_excl_release(bd, f);
     block_put(bd);
-    if (bd->last_close && bd->users == 0) bd->last_close(bd);
     return 0;
 }
 
@@ -811,10 +810,12 @@ void block_get(block_device_t *dev)
         __atomic_add_fetch(&b->users, 1, __ATOMIC_SEQ_CST);
 }
 
+/* The last user of a device, or of the last of its parts in use, is gone when a
+ * node is closed and also when a mount ends: the driver hears of both here. */
 void block_put(block_device_t *dev)
 {
     for (block_device_t *b = dev; b; b = b->parent)
-        __atomic_sub_fetch(&b->users, 1, __ATOMIC_SEQ_CST);
+        if (!__atomic_sub_fetch(&b->users, 1, __ATOMIC_SEQ_CST) && b->last_close) b->last_close(b);
 }
 
 /* ── claims: mounted filesystems against exclusive openers ── */
