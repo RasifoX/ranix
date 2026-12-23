@@ -4,7 +4,9 @@
  * Linux: nr_open + 1 and RLIM_INFINITY are EPERM, nr_open itself is taken.
  * Ranix had no nr_open and took any limit (LTP setrlimit03). Run as root. OK. */
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
+#include <unistd.h>
 #include <sys/resource.h>
 
 int main(void)
@@ -12,6 +14,18 @@ int main(void)
 	FILE *f = fopen("/proc/sys/fs/nr_open", "r");
 	unsigned long nr = 0;
 	if (!f || fscanf(f, "%lu", &nr) != 1 || nr == 0) { puts("FAIL /proc/sys/fs/nr_open"); return 1; }
+	/* less than a word of descriptors is no ceiling: with 0 no program could start any more */
+	for (int i = 0; i < 2; i++) {
+		int fd = open("/proc/sys/fs/nr_open", O_WRONLY);
+		ssize_t r = write(fd, i ? "63" : "0", i ? 2 : 1);
+		if (r != -1 || errno != EINVAL) {
+			char b[24];
+			if (pwrite(fd, b, (size_t)snprintf(b, sizeof b, "%lu", nr), 0) < 0) { }
+			printf("FAIL %s taken as nr_open\n", i ? "63" : "0");
+			return 1;
+		}
+		close(fd);
+	}
 	fclose(f);
 	struct rlimit old, r;
 	getrlimit(RLIMIT_NOFILE, &old);

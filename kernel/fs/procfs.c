@@ -2118,6 +2118,17 @@ static ssize_t sysctl_write_root_int(const char *buf, size_t len, long max, int 
 	return (ssize_t)len;
 }
 
+/* fs.nr_open: a word of descriptors at least, as Linux: with 0 no program starts any more */
+static ssize_t sysctl_write_nr_open(const void *buf, size_t len)
+{
+	int v = fs_nr_open;
+	ssize_t r = sysctl_write_root_int(buf, len, 0x7FFFFFF8, &v);
+	if (r < 0) return r;
+	if (v < 8 * (int)sizeof(long)) return -EINVAL;
+	fs_nr_open = v;
+	return r;
+}
+
 /* vm.drop_caches (as Linux: 1 page cache, 2 slab, 3 both, 4 quiet; else EINVAL)
  * and vm.min_free_kbytes, root's */
 static ssize_t vm_sysctl_write(int type, const void *buf, size_t len)
@@ -2340,7 +2351,8 @@ static ssize_t procfs_sysctl_write(vfs_file_t *f, const void *buf, size_t len)
 	if (pr->type == PROC_F_SYS_SWAP_DRAIN) return sysctl_write_root_int(buf, len, 86400, &vm_swap_drain);
 	if (pr->type == PROC_F_SYS_LEAK_SCAN) return sysctl_write_root_int(buf, len, 86400, &vm_leak_scan);
 	if (pr->type == PROC_F_SYS_LEASE_BREAK) return sysctl_write_root_int(buf, len, 86400, &vfs_lease_break_time);
-	if (pr->type == PROC_F_SYS_NR_OPEN) return sysctl_write_root_int(buf, len, 0x7FFFFFF8, &fs_nr_open);
+	if (pr->type == PROC_F_SYS_NR_OPEN) return sysctl_write_nr_open(buf, len);
+
 	if (pr->type >= PROC_F_SYS_KINT_FIRST && pr->type <= PROC_F_SYS_KINT_FIRST + 2) {
 		int v = 0;
 		ssize_t r = sysctl_write_root_int(buf, len, 0x7fffffff, &v);
