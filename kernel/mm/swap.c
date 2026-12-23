@@ -226,10 +226,11 @@ int swap_out_pte(vm_space_t *vs, uint64_t va, uint64_t *pte)
 {
 	uint64_t pa = arch_pte_page(*pte);
 	page_t *pg = pa ? paddr_to_page(pa) : NULL;
-	if (!pg || !(pg->flags & PG_ANON) || (pg->flags & PG_SWAPREAD)) return 0;
+	if (!pg || !(pg->flags & PG_ANON) || (pg->flags & (PG_SWAPREAD | PG_SWAPLEAVE))) return 0;
 	if (pmm_must_stay(pa)) return 0;                  /* a device has it */
 	if (!cgroup_swap_room(vs, PAGE_SIZE)) return 0;   /* memory.swap.max: it stays in */
 	uint64_t f = spin_lock_irq(&swap_lock);
+	if (pg->flags & PG_SWAPLEAVE) { spin_unlock_irq(&swap_lock, f); return 0; }   /* on its way out of another space */
 	if (!(pg->flags & PG_SWAPCACHE)) {
 		uint64_t e;
 		if (slot_alloc(&e) != 0) { spin_unlock_irq(&swap_lock, f); return -1; }
@@ -243,6 +244,7 @@ int swap_out_pte(vm_space_t *vs, uint64_t va, uint64_t *pte)
 	swap_area_t *a = area_of(e);
 	if (!a || a->draining) { spin_unlock_irq(&swap_lock, f); return 0; }   /* swapoff is emptying it */
 	a->count[swp_slot(e)]++;
+	pg->flags |= PG_SWAPLEAVE;
 	arch_pte_set(vs, va, pte, e);
 	/* no other mapping (two references: the cache's and the caller's), and no
 	 * entry but this one beside the cache's own count */
@@ -296,10 +298,18 @@ long swap_writeback(const uint64_t *pages, int n)
  * Only now does the reference of each old mapping go, and a page nothing else
  * holds is written. Until then a CPU could still store to the page, so nobody may
  * write it out: not another reclaimer either, that has it in its own batch from
- * before it came back in and was taken again. */
+ * before it came back in and was taken again. Nor may anyone have it back: a fault
+ * on another CPU mapped it, copied it for its write, and what the first CPU still
+ * stored by its old translation was not in the copy (PG_SWAPLEAVE). */
 long swap_out_done(vm_space_t *vs, const uint64_t *pages, int n)
 {
 	long freed = 0, gone = 0;
+	if (n > 0) {
+		uint64_t f = spin_lock_irq(&swap_lock);
+		for (int i = 0; i < n; i++) paddr_to_page(pages[i])->flags &= ~(uint32_t)PG_SWAPLEAVE;
+		wake_up(&swap_wait);
+		spin_unlock_irq(&swap_lock, f);
+	}
 	for (int i = 0; i < n; i++) {
 		if (page_put(pages[i], 0)) gone++;       /* unmapped meanwhile, which took it off the resident size */
 		else freed += writeback_one(pages[i]);
@@ -344,7 +354,7 @@ static int swap_in_page(uint64_t e, uint64_t *pap, uint64_t va)
 		swap_area_t *a = area_of(e);
 		if (!a || a->count[slot] == 0) { spin_unlock_irq(&swap_lock, f); break; }
 		uint64_t pa = a->cache[slot];
-		if (pa && (paddr_to_page(pa)->flags & PG_SWAPREAD)) {
+		if (pa && (paddr_to_page(pa)->flags & (PG_SWAPREAD | PG_SWAPLEAVE))) {
 			sleep_on_locked(&swap_wait, &swap_lock, f);
 			continue;
 		}

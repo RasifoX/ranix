@@ -37,6 +37,7 @@ _Static_assert(sizeof(page_t) == 16, "page_t is paid for every page of memory");
 #define PG_FREE       (1 << 7)   /* first page of a block on the buddy's free lists, of the order in PG_ORDER */
 #define PG_ORDER_SHIFT 8
 #define PG_ORDER      (15 << PG_ORDER_SHIFT)
+#define PG_SWAPLEAVE  (1 << 13)  /* its PTE is a swap entry, but a CPU may still have the old translation: wait on swap_wait */
 #define PG_SOLE       (1 << 12)  /* a private page one address space alone maps, though its count says more: a device
                                   * holds it too (vm_pin_user_page). Off when it is shared, or goes to swap */
 
