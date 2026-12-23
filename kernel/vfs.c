@@ -3832,7 +3832,8 @@ int vfs_move_mount(const char *src, const char *target)
 /* move_mount(2) of an attached mount it found already: m, held by the caller */
 int vfs_move_mount_of(vfs_mount_t *m, const char *target)
 {
-	return move_mount_to(m->root, m->mnt_id, target);
+	vfs_dentry_t *root = mount_root_of(m);
+	return root ? move_mount_to(root, m->mnt_id, target) : -EINVAL;   /* unmounted meanwhile */
 }
 
 /* root's mount to target: the entry with this mnt_id, or with 0 the newest of root */
@@ -4042,7 +4043,9 @@ int vfs_mount_attach(vfs_mount_t *m, const char *target)
 static int vfs_mount_attach_at(vfs_mount_t *m, vfs_dentry_t *mp, uint32_t ctx, const char *target)
 {
 	if (!mp->inode) return -ENOENT;
-	if (S_ISDIR(m->root->inode->mode) != S_ISDIR(mp->inode->mode)) return -ENOTDIR;
+	vfs_dentry_t *top = mount_root_of(m);
+	if (!top) return -EINVAL;   /* attached and unmounted meanwhile */
+	if (S_ISDIR(top->inode->mode) != S_ISDIR(mp->inode->mode)) return -ENOTDIR;
 	mnt_namespace_t *ns = current_mnt_ns();
 	uint64_t f = spin_lock_irq(&vfs_lock);
 	if (!m->detached || !mountpoint_ours(ns, mp, ctx, m)) {   /* attached already, or nowhere to go */

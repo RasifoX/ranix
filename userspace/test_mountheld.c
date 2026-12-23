@@ -9,8 +9,9 @@
  *   2. a mount picked (fspick) and then unmounted can be told its options again
  *   3. a bind of a tree another mount namespace shows, reached by /proc/PID/root,
  *      keeps the files it had once that namespace is gone
- *   4. asking a file whether it is a mount's root, cloning by it and statx of it,
- *      while another task mounts and unmounts lazily, for 3 seconds
+ *   4. asking a file whether it is a mount's root, cloning by it, statx of it and
+ *      moving the mount by it, while another task mounts and unmounts lazily, for
+ *      3 seconds
  * Runs in mount namespaces of its own. Root. FAIL lines, then OK or FAIL. */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -127,8 +128,17 @@ static void *mounter(void *a)
 		if (mount("none", D1, "tmpfs", 0, NULL)) continue;
 		int fd = open(D1, O_RDONLY | O_DIRECTORY), old = __atomic_exchange_n(&shared, fd, __ATOMIC_ACQ_REL);
 		umount2(D1, MNT_DETACH);
+		umount2(D2, MNT_DETACH);   /* moved there first, by the mover */
 		if (old >= 0) close(old);
 	}
+	return NULL;
+}
+
+static void *mover(void *a)
+{
+	(void)a;
+	while (!over)
+		if (shared >= 0) syscall(429, shared, "", AT_FDCWD, D2, 4);
 	return NULL;
 }
 
@@ -154,11 +164,13 @@ static void child(void)
 	clone_outlives();
 	picked_then_unmounted();
 	other_namespaces_tree();
-	pthread_t t[4];
-	for (long i = 0; i < 4; i++) pthread_create(&t[i], NULL, i ? asker : mounter, NULL);
+	void *(*role[])(void *) = { mounter, asker, asker, mover, mover };
+	pthread_t t[5];
+	for (int i = 0; i < 5; i++) pthread_create(&t[i], NULL, role[i], NULL);
 	sleep(3);
 	over = 1;
-	for (int i = 0; i < 4; i++) pthread_join(t[i], NULL);
+	for (int i = 0; i < 5; i++) pthread_join(t[i], NULL);
+	umount2(D2, MNT_DETACH);
 	rmdir(D1); rmdir(D2);
 }
 
