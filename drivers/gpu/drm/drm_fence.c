@@ -20,6 +20,7 @@
 #include <kernel/mm/heap.h>
 #include <kernel/mm/vm.h>
 #include <kernel/lib/string.h>
+#include <kernel/lib/uidcount.h>
 #include <kernel/proc.h>
 #include <kernel/hal.h>
 #include <kernel/kout.h>
@@ -178,9 +179,23 @@ typedef struct fence_set {
 	volatile uint32_t left;            /* parts not done yet, and one while it is being built */
 	volatile uint32_t err;             /* the first part's error */
 	uint32_t n;                        /* never 0 */
+	uid_count_t *user;                 /* it waits, and counts as this user's */
 	drm_place_t place;                 /* of a point */
 	struct set_part { drm_fence_cb_t cb; struct fence_set *set; drm_fence_t *f; } part[];
 } fence_set_t;
+
+/* A set that waits stays in memory until its parts have ended, also when nothing holds
+ * it any more. So they are counted by user, and not by open file: closing one frees none. */
+#define SETS_WAITING 4096
+static uid_counts_t set_users = UID_COUNTS_INIT;
+
+static void set_uncount(fence_set_t *s)
+{
+	if (!s->user) return;
+	uid_count_add(s->user, -1);
+	uid_count_put(&set_users, s->user);
+	s->user = NULL;
+}
 
 static void set_want(drm_fence_t *f)
 {
@@ -207,7 +222,9 @@ static int is_set(const drm_fence_t *f) { return f->ops == &set_ops || f->ops ==
 static void set_count(fence_set_t *s, const drm_fence_t *part)
 {
 	if (part && part->status < 0) atomic_cmpxchg32(&s->err, 0, (uint32_t)part->status);
-	if (atomic_sub_fetch32(&s->left, 1) == 0) drm_fence_signal(&s->base, (int)s->err);
+	if (atomic_sub_fetch32(&s->left, 1)) return;
+	set_uncount(s);
+	drm_fence_signal(&s->base, (int)s->err);
 }
 
 /* A part is done. Each armed callback holds the set, so it cannot go away under
@@ -256,8 +273,16 @@ static fence_set_t *set_new(const drm_fence_ops_t *ops, drm_fence_t *const *f, u
 	return s;
 }
 
+/* s and its place are let go of when its user has too many that wait: NULL */
 static drm_fence_t *set_start(fence_set_t *s)
 {
+	int waits = 0;
+	for (uint32_t i = 0; i < s->n; i++) waits |= !drm_fence_done(s->part[i].f);
+	if (waits && (!(s->user = uid_count_get(&set_users, task_current()->uid)) || uid_count_add(s->user, 1) > SETS_WAITING)) {
+		set_uncount(s);
+		set_free(&s->base);
+		return NULL;
+	}
 	s->left = s->n + 1;
 	for (uint32_t i = 0; i < s->n; i++) {
 		drm_fence_get(&s->base);

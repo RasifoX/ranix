@@ -29,6 +29,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 
 struct version { int major, minor, patch; size_t name_len; char *name; size_t date_len; char *date; size_t desc_len; char *desc; };
@@ -344,6 +345,72 @@ static void shared(int fd, const tex_t *a, const tex_t *b)
 		close(f);
 	}
 	close(p.fd);
+}
+
+/* Points of a timeline that wait for work that runs. A user has 4096 of them at most (Linux has no such end), closing the
+ * card makes no room, the one refused leaves the timeline as it was, and once the work has ended there is room again. */
+struct so_create { uint32_t handle, flags; };
+struct so_handle { uint32_t handle, flags; int32_t fd; uint32_t pad; };
+struct so_tarray { uint64_t handles, points; uint32_t n, flags; };
+struct so_transfer { uint32_t src, dst; uint64_t src_point, dst_point; uint32_t flags, pad; };
+#define SO_CREATE   D(0xBF, struct so_create)
+#define SO_DESTROY  D(0xC0, struct so_create)
+#define SO_FROM_FD  D(0xC2, struct so_handle)
+#define SO_QUERY    D(0xCB, struct so_tarray)
+#define SO_TRANSFER D(0xCC, struct so_transfer)
+#define SO_TSIGNAL  D(0xCD, struct so_tarray)
+
+static int points(int fd, uint32_t h, uint64_t from, uint32_t n)       /* from + 1 ... from + n */
+{
+	uint32_t hs[1000];
+	uint64_t pt[1000];
+	int e = 0;
+	for (uint32_t i = 0; i < n && !e; i += 1000) {
+		struct so_tarray a = { (uintptr_t)hs, (uintptr_t)pt, n - i < 1000 ? n - i : 1000, 0 };
+		for (uint32_t k = 0; k < a.n; k++) { hs[k] = h; pt[k] = from + i + k + 1; }
+		e = io(fd, SO_TSIGNAL, &a);
+	}
+	return e;
+}
+
+static uint64_t last_of(int fd, uint32_t h, uint32_t flags)            /* flags 1: the last put in, 0: the last that ended */
+{
+	uint64_t pt = 0;
+	struct so_tarray a = { (uintptr_t)&h, (uintptr_t)&pt, 1, flags };
+	CHECK(io(fd, SO_QUERY, &a) == 0, "SYNCOBJ_QUERY");
+	return pt;
+}
+
+static void piled(int fd, const tex_t *a, const tex_t *b)
+{
+	struct utsname u;
+	uname(&u);
+	int ends = strstr(u.version, "Ranix") != NULL, two = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC), e;
+	struct so_create here = {0}, there = {0};
+	if (io(fd, SO_CREATE, &here) == -EOPNOTSUPP) { close(two); return; }
+	CHECK(io(two, SO_CREATE, &there) == 0, "SYNCOBJ_CREATE");
+	int32_t f = -1;
+	CHECK(work(fd, a, b, N, 2, &f) == 0, "EXECBUFFER");
+	struct so_handle x = { here.handle, 1, f, 0 }, y = { there.handle, 1, f, 0 };
+	CHECK(io(fd, SO_FROM_FD, &x) == 0 && io(two, SO_FROM_FD, &y) == 0, "the work's fence into a syncobj");
+	e = points(two, there.handle, 0, 3000);
+	CHECK(e == 0, "3000 points that wait: %d", e);
+	close(two);
+	e = points(fd, here.handle, 0, 20000);
+	uint64_t last = last_of(fd, here.handle, 1), over = last_of(fd, here.handle, 0);
+	struct so_transfer t = { .src = here.handle, .dst = here.handle, .src_point = 1, .dst_point = last + 1 };
+	int e2 = io(fd, SO_TRANSFER, &t), late = busy(fd, b) == 0;
+	fprintf(stderr, "points that wait: %llu more, then %s\n", (unsigned long long)last, strerror(-e));
+	CHECK(late || over == 0, "point %llu before the work has ended", (unsigned long long)over);
+	if (ends && !late) CHECK(e == -ENOMEM && e2 == -ENOMEM && last > 1000 && last <= 1096, "%llu more points wait: %d; TRANSFER: %d", (unsigned long long)last, e, e2);
+	else CHECK(late || (e == 0 && e2 == 0), "20000 points: %d, TRANSFER: %d", e, e2);
+	last += !e2;
+	CHECK(done(fd, b) == 0, "WAIT");
+	for (double t0 = ms(); last_of(fd, here.handle, 0) != last && ms() - t0 < 3000; ) usleep(1000);
+	CHECK(last_of(fd, here.handle, 0) == last, "the work has ended, but not its points");
+	CHECK(points(fd, here.handle, last, 5000) == 0 && last_of(fd, here.handle, 0) == last + 5000, "no room again after the work");
+	CHECK(io(fd, SO_DESTROY, &here) == 0, "SYNCOBJ_DESTROY");
+	close(f);
 }
 
 static void refused(int fd, const tex_t *a)
@@ -880,6 +947,7 @@ int main(int argc, char **argv)
 		waiting(fd, &a, &b);
 		watched(fd, &a, &b);
 		shared(fd, &a, &b);
+		piled(fd, &a, &b);
 	}
 	refused(fd, &a);
 	together();

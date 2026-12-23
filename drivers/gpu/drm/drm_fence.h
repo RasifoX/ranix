@@ -122,13 +122,13 @@ static inline int drm_fence_later(const drm_fence_t *a, const drm_fence_t *b)   
 
 drm_fence_t *drm_fence_none(void);                 /* a reference to one that has ended: "nothing to wait for" */
 drm_fence_t *drm_fence_now(void);                  /* one that ends at this moment, for who asks a sync_file when. NULL: no memory */
-/* one that ends when all n have; takes its own references. NULL: no memory. */
+/* one that ends when all n have; takes its own references. NULL: no memory, or the user has 4096 that wait (points count too). */
 drm_fence_t *drm_fence_all(drm_fence_t *const *f, uint32_t n);
 int          drm_fence_on(const drm_fence_t *f, uint64_t ctx);     /* nothing in f is off that timeline: work queued there after it needs no wait */
 
 /* A point of a syncobj's timeline: ends when f and all of prev (NULL: none) have, and
  * knows its place. It takes the place along into a sync_file and into another
- * syncobj. NULL: no memory. Points and their places are used under drm_lock. */
+ * syncobj. NULL: as drm_fence_all. Points and their places are used under drm_lock. */
 typedef struct {
 	uint64_t at, before;              /* its number, and that of the point before it, 0: the first */
 	drm_fence_t *prev;                /* the point before it, NULL: it has ended */
