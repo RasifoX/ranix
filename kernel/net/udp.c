@@ -34,6 +34,17 @@ void udp_rx(netdev_t *dev, skb_t *skb, ip_hdr_t *iph)
     skb_free(skb);
 }
 
+/* The checksum of the datagram at uh, len bytes with its header. A sum of 0 goes
+ * out as all ones: 0 says that there is none. */
+static uint16_t udp_cksum(uint32_t src, uint32_t dst, const udp_hdr_t *uh, uint32_t len)
+{
+    uint32_t addr[2] = { htonl(src), htonl(dst) };
+    uint16_t rest[2] = { htons(IP_PROTO_UDP), htons((uint16_t)len) };
+    uint32_t sum = inet_csum_add(inet_csum_add(0, addr, sizeof addr), rest, sizeof rest);
+    uint16_t c = inet_csum_fold(inet_csum_add(sum, uh, len));
+    return c ? c : 0xffff;
+}
+
 int udp_tx(netdev_t *dev, uint32_t dst_ip, uint16_t src_port,
            uint16_t dst_port, const void *data, uint16_t len)
 {
@@ -47,7 +58,9 @@ int udp_tx(netdev_t *dev, uint32_t dst_ip, uint16_t src_port,
     uh->src_port = htons(src_port);
     uh->dst_port = htons(dst_port);
     uh->len      = htons((uint16_t)(sizeof(udp_hdr_t) + len));
-    uh->checksum = 0;  /* optional for IPv4 UDP */
+    uh->checksum = 0;
+    /* what stays in this machine's memory has none (RFC 768 allows it) */
+    if (dst_ip != dev->ip && (dst_ip >> 24) != 127) uh->checksum = udp_cksum(dev->ip, dst_ip, uh, skb->len);
 
     return ip_tx(dev, skb, dst_ip, IP_PROTO_UDP);
 }
