@@ -466,14 +466,20 @@ void lapic_resume_cpu(void)
 	}
 }
 
-/* An AP back from S3: INIT, then SIPI to the wake page (sleep.c fills it). */
-void arch_smp_wake_cpu(int cpu_id, uint64_t page_phys)
+/* INIT: the CPU stops wherever it is and waits for a SIPI */
+static void lapic_init_ipi(uint32_t apic_id)
 {
-	uint32_t apic_id = cpu_apic_id[cpu_id];
 	lapic_icr(apic_id, ICR_INIT | ICR_ASSERT | ICR_LEVEL);
 	io_delay();
 	lapic_icr(apic_id, ICR_INIT | ICR_LEVEL);
 	io_delay();
+}
+
+/* An AP back from S3: INIT, then SIPI to the wake page (sleep.c fills it). */
+void arch_smp_wake_cpu(int cpu_id, uint64_t page_phys)
+{
+	uint32_t apic_id = cpu_apic_id[cpu_id];
+	lapic_init_ipi(apic_id);
 	for (int i = 0; i < 2; i++) {
 		lapic_icr(apic_id, ICR_SIPI | (uint32_t)(page_phys >> 12));
 		io_delay();
@@ -578,14 +584,20 @@ void arch_smp_boot_cpu(int slot)
 	uint32_t apic_id = cpu_boot_apic_id[slot];
 
 	/* INIT-SIPI-SIPI sequence per Intel spec */
-	lapic_icr(apic_id, ICR_INIT | ICR_ASSERT | ICR_LEVEL);
-	io_delay();
-	lapic_icr(apic_id, ICR_INIT | ICR_LEVEL);
-	io_delay();
+	lapic_init_ipi(apic_id);
 
 	lapic_icr(apic_id, ICR_SIPI | (TRAMP_PHYS >> 12));
 	io_delay();
 	lapic_icr(apic_id, ICR_SIPI | (TRAMP_PHYS >> 12));
+}
+
+int arch_smp_boot_restarts(void) { return 1; }
+
+void arch_smp_reset_cpu(int slot)
+{
+	lapic_init_ipi(cpu_boot_apic_id[slot]);
+	uint64_t end = mono_ns() + 10000000ULL;   /* the 10 ms Intel's manual gives it to stop */
+	while (mono_ns() < end) cpu_relax();
 }
 
 void arch_secondary_init(int cpu_id)

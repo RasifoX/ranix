@@ -124,6 +124,8 @@ int  arch_smp_cpu_count(void);
 void arch_smp_ap_roots(uint64_t *root0, uint64_t *root1);
 /* SMP: start the secondary CPU of firmware slot `slot` (arch-specific boot sequence) */
 void arch_smp_boot_cpu(int slot);
+int  arch_smp_boot_restarts(void);    /* 1: arch_smp_reset_cpu(slot), and boot_cpu may be asked again */
+void arch_smp_reset_cpu(int slot);
 /* SMP: send reschedule IPI to cpu_id */
 void arch_smp_ipi_send(int cpu_id);
 /* SMP: acknowledge and clear IPI (called inside IPI handler) */

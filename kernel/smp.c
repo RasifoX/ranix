@@ -134,6 +134,10 @@ __attribute__((weak)) void arch_smp_pair_reset(void) { }
 __attribute__((weak)) void arch_smp_pair_boot(int cpu) { (void)cpu; }
 __attribute__((weak)) void arch_smp_pair_ap(void) { }
 
+/* 1: a CPU can be reset and started again. Not where firmware starts it once. */
+__attribute__((weak)) int arch_smp_boot_restarts(void) { return 0; }
+__attribute__((weak)) void arch_smp_reset_cpu(int slot) { (void)slot; }
+
 static uint64_t ap_take_wait_ms(void)
 {
 	char b[16];
@@ -158,14 +162,28 @@ static int smp_start_ap(int i, uint64_t take_ms)
 	arch_smp_pair_reset();
 	arch_smp_boot_cpu(i);
 
-	uint64_t end = mono_ns() + take_ms * 1000000ULL;
-	while (ap_boot_sync[i].token == AP_TOK_OFFERED && mono_ns() < end)
+	/* The call can be lost (5 of 240 boots of a 32-CPU guest on a busy host left one
+	 * out): it is made again after 250 ms, 500, 1000... The offer is taken back
+	 * first, so a CPU that was only late has not begun when it is reset. */
+	uint64_t end = mono_ns() + take_ms * 1000000ULL, wait = 250000000ULL, again = mono_ns() + wait;
+	int calls = 1;
+	while (ap_boot_sync[i].token == AP_TOK_OFFERED && mono_ns() < end) {
 		cpu_relax();
+		if (mono_ns() < again || !arch_smp_boot_restarts()) continue;
+		if (!ap_tok_cas(i, AP_TOK_OFFERED, AP_TOK_REVOKED)) break;
+		arch_smp_reset_cpu(i);
+		__atomic_store_n(&ap_boot_sync[i].token, AP_TOK_OFFERED, __ATOMIC_SEQ_CST);
+		arch_smp_boot_cpu(i);
+		calls++;
+		wait *= 2;
+		again = mono_ns() + wait;
+	}
 	if (ap_tok_cas(i, AP_TOK_OFFERED, AP_TOK_REVOKED)) {
 		kprintf(KERN_WARN "smp: cpu slot %d did not start in %lu ms, left out\n",
 		        i, (unsigned long)take_ms);
 		return 0;
 	}
+	if (calls > 1) kprintf(KERN_INFO "smp: cpu slot %d came at call %d\n", i, calls);
 	/* taken: the AP is running its setup, wait for it to finish */
 	if (!ap_wait_flag(&ap_boot_sync[i].ready, AP_SETUP_WAIT_MS)) {
 		ap_boot_sync[i].go = AP_GO_ABORT;
