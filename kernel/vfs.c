@@ -3683,9 +3683,13 @@ int vfs_move_mount_of(vfs_mount_t *m, const char *target)
 static int move_mount_to(vfs_dentry_t *root, uint32_t id, const char *target)
 {
 	uint32_t ctx;
-	vfs_dentry_t *mp = resolve_ctx(target, &ctx);
-	if (!mp || !mp->inode) return -ENOENT;
-	if (S_ISDIR(mp->inode->mode) != (root->inode && S_ISDIR(root->inode->mode))) return -ENOTDIR;
+	vfs_dentry_t *mp = resolve_ctx_keep(target, &ctx, 1);   /* pinned, for m to keep */
+	if (!mp) return -ENOENT;
+	if (!mp->inode || S_ISDIR(mp->inode->mode) != (root->inode && S_ISDIR(root->inode->mode))) {
+		int r = mp->inode ? -ENOTDIR : -ENOENT;
+		vfs_dentry_unpin(mp);
+		return r;
+	}
 	mnt_namespace_t *ns = current_mnt_ns();
 	uint64_t f = spin_lock_irq(&vfs_lock);
 	vfs_mount_t *prev = NULL, *m = ns->mounts;
@@ -3703,7 +3707,7 @@ static int move_mount_to(vfs_dentry_t *root, uint32_t id, const char *target)
 	/* one under a shared parent stays: its peers' copies could not follow (Linux do_move_mount) */
 	vfs_mount_t *was_under = m ? mnt_prop_holder(ns, m->mountpoint, m->under_id, m) : NULL;
 	if (!bad && was_under && was_under->prop_group) bad = -EINVAL;
-	if (bad) { spin_unlock_irq(&vfs_lock, f); return bad; }
+	if (bad) { vfs_dentry_unpin_locked(mp); spin_unlock_irq(&vfs_lock, f); return bad; }
 	for (vfs_mount_t *n = ns->mounts; n; n = n->next) {   /* the mounts below go with it */
 		if (n == m || strncmp(n->mnt_path, old, ol) != 0 || n->mnt_path[ol] != '/') continue;
 		size_t rest = strlen(n->mnt_path + ol);
@@ -3714,7 +3718,6 @@ static int move_mount_to(vfs_dentry_t *root, uint32_t id, const char *target)
 	size_t i = 0;
 	for (; target[i] && i < sizeof m->mnt_path - 1; i++) m->mnt_path[i] = target[i];
 	m->mnt_path[i] = 0;
-	mp->pins++;
 	vfs_dentry_unpin_locked(m->mountpoint);
 	m->mountpoint = mp;
 	m->orig_inode = mp->inode;
