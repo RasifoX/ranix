@@ -698,6 +698,7 @@ check "c-execfd"          "OK"                 "$(timeout 60 /bin/test_execfd /t
 check "c-vnethdr"         "OK"                 "$(timeout 30 /bin/test_vnethdr 2>&1 | last)"
 check "c-chrootrm"    "OK"            "$(timeout 120 /bin/test_chrootrm 2>&1 | last)"
 check "c-loopdev"     "OK"            "$(timeout 60 /bin/test_loopdev 2>&1 | last)"
+check "c-loopstack"   "OK"            "$(timeout 150 /bin/test_loopstack 2>&1 | last)"
 check "c-fatnames"    "OK"            "$(timeout 120 /bin/test_fatnames 2>&1 | last)"
 check "c-isomounts"   "OK"            "$(timeout 60 /bin/test_isomounts 2>&1 | last)"
 check "c-fatmix"      "OK"            "$(timeout 120 /bin/test_fatmix 2>&1 | last)"

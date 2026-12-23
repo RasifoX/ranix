@@ -26,6 +26,7 @@
 #define LOOP_MAJOR      7
 #define LOOP_MIN_COUNT  8     /* made at boot, as Linux's CONFIG_BLK_DEV_LOOP_MIN_COUNT */
 #define LOOP_MAX        64
+#define LOOP_DEEP       8     /* on top of each other: loop_stands_on() */
 
 /* <linux/loop.h> */
 #define LOOP_SET_FD         0x4C00
@@ -96,12 +97,17 @@ static loop_t *loop_of(block_device_t *bd)
 	return (loop_t *)bd->priv;
 }
 
+static uint64_t loop_file_bytes(const vfs_file_t *f)
+{
+	vfs_inode_t *in = f->inode;
+	if (S_ISBLK(in->mode) && in->priv && block_is_device(in->priv))
+		return ((block_device_t *)in->priv)->size_blocks * BLOCK_SIZE;
+	return in->size;
+}
+
 static uint64_t loop_backing_bytes(const loop_t *lo)
 {
-	vfs_inode_t *in = lo->file->inode;
-	uint64_t size = in->size;
-	if (S_ISBLK(in->mode) && in->priv && block_is_device(in->priv))
-		size = ((block_device_t *)in->priv)->size_blocks * BLOCK_SIZE;
+	uint64_t size = loop_file_bytes(lo->file);
 	size = size > lo->offset ? size - lo->offset : 0;
 	if (lo->sizelimit && lo->sizelimit < size) size = lo->sizelimit;
 	return size;
@@ -159,8 +165,10 @@ static void loop_flags(loop_t *lo, uint32_t flags)
 	lo->bd.no_scan = !(flags & LO_FLAGS_PARTSCAN);
 }
 
-/* Drop the file. Caller holds loop_ctl. */
-static void loop_unbind(loop_t *lo)
+/* Take the file out of the device. Caller holds loop_ctl, and puts the file
+ * once it has let go of it: that may be another loop device's last close,
+ * which takes loop_ctl too. */
+static vfs_file_t *loop_unbind(loop_t *lo)
 {
 	mutex_lock(&lo->bd.lock);      /* no I/O in flight on the file */
 	vfs_file_t *f = lo->file;
@@ -173,26 +181,61 @@ static void loop_unbind(loop_t *lo)
 	lo->bd.ro = 0;
 	lo->bd.ro_user = 0;
 	mutex_unlock(&lo->bd.lock);
-	if (f) fput(f);
+	return f;
 }
 
-static int loop_bind(loop_t *lo, int fd, uint32_t flags)
+/* The loop device a file's bytes are on: the file is its node or a partition's,
+ * or lies in a filesystem on it. NULL: on none. */
+static loop_t *loop_under(const vfs_file_t *f)
 {
-	process_t *p = task_current();
-	vfs_file_t *of = fget(p->fds, fd);
-	if (!of) return -EBADF;
-	vfs_inode_t *in = of->inode;
-	if (!in || !(S_ISREG(in->mode) || S_ISBLK(in->mode))) { fput(of); return -EINVAL; }
-	if (S_ISBLK(in->mode) && in->priv == &lo->bd) { fput(of); return -EINVAL; }   /* itself */
+	block_device_t *bd = f->inode && S_ISBLK(f->inode->mode) ? f->inode->priv : f->bdev;
+	if (!bd || !block_is_device(bd)) return NULL;
+	while (bd->parent) bd = bd->parent;
+	return loop_owns(bd) ? loop_of(bd) : NULL;
+}
+
+/* The most devices that stand on lo, one on the other. Caller holds loop_ctl. */
+static int loop_above(const loop_t *lo)
+{
+	int most = 0;
+	for (int i = 0; i < LOOP_MAX; i++) {
+		const loop_t *l = loops[i];
+		int n = 0;
+		for (; l && l != lo && l->file; l = loop_under(l->file)) n++;
+		if (l == lo && n > most) most = n;
+	}
+	return most;
+}
+
+/* May lo stand on of? Not on itself, whatever is between them: its I/O would
+ * wait for itself. Nor on one without a file, which could be put on lo later.
+ * And not on too many, those on lo already (LOOP_CHANGE_FD) counted too: the
+ * I/O of each runs on the stack of whoever reads the top one. That is about
+ * 1100 bytes a device with an ext2 between them, so 8 take little more than
+ * half of 16 KB. Caller holds loop_ctl. */
+static int loop_stands_on(const loop_t *lo, const vfs_file_t *of)
+{
+	int deep = loop_above(lo) + 1;   /* lo itself */
+	for (const loop_t *l = loop_under(of); l; l = loop_under(l->file)) {
+		if (l == lo) return -EBADF;
+		if (!l->file) return -EINVAL;
+		if (++deep > LOOP_DEEP) return -ELOOP;
+	}
+	return of->inode && (S_ISREG(of->inode->mode) || S_ISBLK(of->inode->mode)) ? 0 : -EINVAL;
+}
+
+/* Caller holds loop_ctl, has seen that lo has no file, and puts of. */
+static int loop_bind(loop_t *lo, vfs_file_t *of, uint32_t flags)
+{
+	int r = loop_stands_on(lo, of);
+	if (r) return r;
 	/* a file open for reading only makes a read-only device, as Linux */
 	int acc = of->flags & 3;
 	if (acc == O_RDONLY || (of->mnt_flags & MS_RDONLY)) flags |= LO_FLAGS_READ_ONLY;
 	vfs_file_t *f = vfs_file_reopen(of, (flags & LO_FLAGS_READ_ONLY) ? O_RDONLY : O_RDWR);
-	fput(of);
 	if (!f) return -EINVAL;
 
 	mutex_lock(&lo->bd.lock);
-	if (lo->file) { mutex_unlock(&lo->bd.lock); fput(f); return -EBUSY; }
 	lo->file = f;
 	loop_flags(lo, flags);
 	block_new_medium(&lo->bd);
@@ -284,6 +327,7 @@ static int loop_ioctl(block_device_t *bd, uint32_t cmd, uint64_t arg)
 {
 	loop_t *lo = loop_of(bd);
 	void *ua = (void *)(uintptr_t)arg;
+	vfs_file_t *of, *left = NULL;   /* the caller's file, and one the device lets go: both put without loop_ctl */
 	int r = 0;
 	switch (cmd) {
 	case LOOP_SET_FD:
@@ -298,15 +342,18 @@ static int loop_ioctl(block_device_t *bd, uint32_t cmd, uint64_t arg)
 		} else {
 			c.fd = (uint32_t)arg;
 		}
+		of = fget(task_current()->fds, (int)c.fd);
+		if (!of) return -EBADF;
 		mutex_lock(&loop_ctl);
-		if (lo->file) { mutex_unlock(&loop_ctl); return -EBUSY; }
-		r = loop_bind(lo, (int)c.fd, c.info.lo_flags & (LO_FLAGS_READ_ONLY | LO_SETTABLE));
+		r = lo->file ? -EBUSY : loop_bind(lo, of, c.info.lo_flags & (LO_FLAGS_READ_ONLY | LO_SETTABLE));
 		if (!r && cmd == LOOP_CONFIGURE) {
 			r = info64_set(lo, &c.info);
 			if (!r && c.block_size) lo->bd.lba_size = c.block_size;
-			if (r) loop_unbind(lo);
+			if (r) left = loop_unbind(lo);
 		}
 		mutex_unlock(&loop_ctl);
+		fput(of);
+		fput(left);
 		return r;
 	}
 	case LOOP_CLR_FD:
@@ -315,8 +362,9 @@ static int loop_ioctl(block_device_t *bd, uint32_t cmd, uint64_t arg)
 		mutex_lock(&loop_ctl);
 		if (!lo->file) r = -ENXIO;
 		else if (bd->users > 1) lo->flags |= LO_FLAGS_AUTOCLEAR;
-		else loop_unbind(lo);
+		else left = loop_unbind(lo);
 		mutex_unlock(&loop_ctl);
+		fput(left);
 		return r;
 	case LOOP_SET_STATUS64:
 	case LOOP_SET_STATUS:
@@ -346,24 +394,24 @@ static int loop_ioctl(block_device_t *bd, uint32_t cmd, uint64_t arg)
 		return r;
 	case LOOP_CHANGE_FD: {
 		/* Linux allows it only for a read-only device, to a file of the same size */
+		of = fget(task_current()->fds, (int)arg);
+		if (!of) return -EBADF;
 		mutex_lock(&loop_ctl);
-		if (!lo->file || !(lo->flags & LO_FLAGS_READ_ONLY)) { mutex_unlock(&loop_ctl); return -EINVAL; }
-		vfs_file_t *of = fget(task_current()->fds, (int)arg);
-		if (!of) { mutex_unlock(&loop_ctl); return -EBADF; }
-		vfs_file_t *nf = of->inode && S_ISREG(of->inode->mode) ? vfs_file_reopen(of, O_RDONLY) : NULL;
-		fput(of);
-		if (!nf || nf->inode->size != lo->file->inode->size) {
-			if (nf) fput(nf);
-			mutex_unlock(&loop_ctl);
-			return -EINVAL;
+		r = !lo->file ? -ENXIO : !(lo->flags & LO_FLAGS_READ_ONLY) ? -EINVAL : loop_stands_on(lo, of);
+		if (!r && loop_file_bytes(of) != loop_file_bytes(lo->file)) r = -EINVAL;
+		vfs_file_t *nf = r ? NULL : vfs_file_reopen(of, O_RDONLY);
+		if (nf) {
+			mutex_lock(&bd->lock);
+			left = lo->file;
+			lo->file = nf;
+			mutex_unlock(&bd->lock);
+		} else if (!r) {
+			r = -EINVAL;
 		}
-		mutex_lock(&bd->lock);
-		vfs_file_t *old = lo->file;
-		lo->file = nf;
-		mutex_unlock(&bd->lock);
 		mutex_unlock(&loop_ctl);
-		fput(old);
-		return 0;
+		fput(of);
+		fput(left);
+		return r;
 	}
 	}
 	return -ENOTTY;
@@ -373,9 +421,11 @@ static int loop_ioctl(block_device_t *bd, uint32_t cmd, uint64_t arg)
 static void loop_last_close(block_device_t *bd)
 {
 	loop_t *lo = loop_of(bd);
+	vfs_file_t *left = NULL;
 	mutex_lock(&loop_ctl);
-	if (lo->file && (lo->flags & LO_FLAGS_AUTOCLEAR) && bd->users == 0) loop_unbind(lo);
+	if (lo->file && (lo->flags & LO_FLAGS_AUTOCLEAR) && bd->users == 0) left = loop_unbind(lo);
 	mutex_unlock(&loop_ctl);
+	fput(left);
 }
 
 /* Make loopN if it is not there. Caller holds loop_ctl. */
