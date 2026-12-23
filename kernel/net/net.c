@@ -560,6 +560,10 @@ static spinlock_t net_poll_lock = SPINLOCK_INIT;
 static volatile int net_poll_busy;
 static int net_poll_owed;   /* a round of the devices was asked for while another ran (net_poll_lock) */
 
+/* Packets of one device in one round. The next device has its turn then, and this
+ * one's ring is looked at again before it is full. */
+#define NET_ROUND 256
+
 /* hw: also the devices' own poll hooks and the dead-namespace reaper. A send's
  * loopback drain only wants the queues: a real NIC's poll costs more than the
  * round trip it serves (measured on bare metal). */
@@ -573,6 +577,7 @@ static void net_poll_run(int hw)
     }
     net_poll_busy = 1;
     spin_unlock_irq(&net_poll_lock, f);
+    int more = 0;
 
     /* A device leaves devs[] while this walks it, but is only freed by the reaper
      * below. One that moved down past i has its turn in the next round, which its
@@ -584,10 +589,13 @@ static void net_poll_run(int hw)
 
         if (dev->rx_claimed) continue;
         skb_t *skb;
-        while ((skb = netdev_rx_dequeue(dev)) != NULL) {
+        int left = NET_ROUND;
+        while (left > 0 && (skb = netdev_rx_dequeue(dev)) != NULL) {
+            left--;
             if (dev->admin_down) { skb_free(skb); continue; }   /* nothing arrives either */
             eth_rx(dev, skb);
         }
+        if (!left) more = 1;
     }
     if (hw) net_ns_reap();
 
@@ -597,8 +605,9 @@ static void net_poll_run(int hw)
     net_poll_owed = 0;
     spin_unlock_irq(&net_poll_lock, f);
     /* A device that interrupts once and then waits to be polled raises no other
-     * interrupt for the round it was refused here: the thread runs it now. */
-    if (owed) net_rx_wake();
+     * interrupt for the round it was refused here: the thread runs it now, and
+     * what a full round has left. */
+    if (owed || more) net_rx_wake();
 }
 
 void net_poll(void) { net_poll_run(1); }
@@ -633,7 +642,13 @@ static void net_rx_thread(void)
         spin_unlock_irq(&net_rx_lock, f);
         net_poll();
         f = spin_lock_irq(&net_rx_lock);
-        if (net_rx_pending) { spin_unlock_irq(&net_rx_lock, f); continue; }
+        if (net_rx_pending) {
+            spin_unlock_irq(&net_rx_lock, f);
+            /* Packets can come without end. This thread has its turn as any other
+             * task has, and wakes for those who wait for them do not shorten it. */
+            if (task_current()->ticks_remaining <= 0) cond_resched();
+            continue;
+        }
         /* Poll again in ~10ms even without an RX interrupt. The Pi's genet is
          * poll-driven, and once the scheduler takes over the boot CPU stops
          * running the net_poll idle loop — so userspace sitting at a shell
