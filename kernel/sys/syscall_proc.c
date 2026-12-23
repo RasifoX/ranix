@@ -1950,8 +1950,7 @@ static long sys_pidfd_getfd(int pidfd, int targetfd, unsigned int flags)
 	process_t *t = proc_get(pid);
 	if (!t || !task_pid_nr_ns(t, current_pid_ns())) { proc_put(t); return -ESRCH; }
 	int may = ptrace_may_access(t);
-	/* pin the table while t is held: it is gone once t is reaped */
-	fd_table_t *tfds = may ? proc_get_fds(pid) : NULL;
+	fd_table_t *tfds = may ? task_get_fds(t) : NULL;
 	proc_put(t);
 	if (!may) return -EPERM;
 	if (!tfds) return -ESRCH;
@@ -2127,7 +2126,10 @@ static long sys_kcmp(pid_t pid1, pid_t pid2, int type, unsigned long idx1, unsig
 	const void *x, *y;
 	switch (type) {
 	case 0: {                                   /* KCMP_FILE */
-		vfs_file_t *fa = fget_raw(a->fds, (int)idx1), *fb = fget_raw(b->fds, (int)idx2);
+		fd_table_t *ta = task_get_fds(a), *tb = task_get_fds(b);   /* gone once they exit */
+		vfs_file_t *fa = ta ? fget_raw(ta, (int)idx1) : NULL, *fb = tb ? fget_raw(tb, (int)idx2) : NULL;
+		if (ta) fd_table_put(ta);
+		if (tb) fd_table_put(tb);
 		x = fa; y = fb;
 		if (fa) fput(fa);
 		if (fb) fput(fb);

@@ -1313,6 +1313,14 @@ vm_space_t *proc_access_vm(pid_t pid, int *err)
  * reaped PCB (proc_reap NULLs the slot under the lock before freeing). Release
  * with fd_table_put().
  */
+fd_table_t *task_get_fds(process_t *p)
+{
+	uint64_t f = spin_lock_irq(&sched_lock);
+	fd_table_t *fds = p->fds ? fd_table_get(p->fds) : NULL;
+	spin_unlock_irq(&sched_lock, f);
+	return fds;
+}
+
 fd_table_t *proc_get_fds(pid_t pid)
 {
 	uint64_t f = spin_lock_irq(&sched_lock);
