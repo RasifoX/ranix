@@ -91,7 +91,7 @@ static int nl80211_target(const genl_req_t *r, wiphy_t **pw, wifi_if_t **pwif)
     wifi_if_t *wif = NULL;
     wiphy_t *w = NULL;
     if (genl_attr_u32(r->attrs, r->alen, NL80211_ATTR_IFINDEX, &v32) == 0) {
-        netdev_t *d = v32 ? net_dev_in(r->s->net_ns, (int)v32 - 1) : NULL;
+        netdev_t *d = net_dev_by_index(r->s->net_ns, (int)v32);
         if (!d || !(wif = wifi_if_of(d))) return -ENODEV;
         w = wif->phy;
     } else if (genl_attr_u64(r->attrs, r->alen, NL80211_ATTR_WDEV, &v64) == 0) {
