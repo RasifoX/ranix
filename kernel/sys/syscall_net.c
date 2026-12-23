@@ -2079,7 +2079,7 @@ static long sendto_ipv6(socket_t *s, const void *buf, size_t len, const uint8_t 
     /* What an IPv6 payload holds is fragmented by ipv6_tx; more is EMSGSIZE, as on
      * Linux. UDP's header takes 8 of it, an ICMPv6 message brings its own along. */
     if (len > (icmp ? 65535u : 65527u)) return -EMSGSIZE;
-    uint8_t *kb = kmalloc(len);
+    uint8_t *kb = kmalloc(len ? len : 1);      /* a datagram may be empty */
     if (!kb) return -ENOMEM;
     if (copy_from_buf(kb, buf, len, kind) != 0) { kfree(kb); return -EFAULT; }
     /* fail fast if the destination has no route, rather than spinning the
@@ -2186,7 +2186,7 @@ static long sendto_ipv4(socket_t *s, const void *buf, size_t len, const uint8_t 
     /* What an IPv4 packet can carry is fragmented by ip_tx; more is EMSGSIZE, as
      * Linux (LTP sendto01 got 0). An ICMP message brings its 8 bytes of header along. */
     if (len > (s->proto == 1 /* IPPROTO_ICMP */ ? 65515u : 65507u)) return -EMSGSIZE;
-    uint8_t *kbuf = kmalloc(len);
+    uint8_t *kbuf = kmalloc(len ? len : 1);    /* a datagram may be empty */
     if (!kbuf) return -ENOMEM;
     if (copy_from_buf(kbuf, buf, len, kind) != 0) { kfree(kbuf); return -EFAULT; }
 
@@ -2880,9 +2880,9 @@ static long sendmsg_kmsg(vfs_file_t *f, k_msghdr m, int flags)
 {
     socket_t *s = file_sock(f);
     if (!s) return sock_fd_err(f);
-    /* no data: nothing to send on a stream; a unix datagram is still one
-     * message, empty, and may carry descriptors (systemd's send_one_fd) */
-    if (m.msg_iovlen == 0 && !(s->domain == AF_UNIX && s->type != SOCK_STREAM)) return 0;
+    /* no data: nothing to send on a stream; a datagram is still one message,
+     * empty, and may carry descriptors (systemd's send_one_fd) */
+    if (m.msg_iovlen == 0 && (s->type == SOCK_STREAM || s->domain == AF_NETLINK || s->domain == AF_PACKET)) return 0;
     /* Linux: a name of length 0 is no name, a longer one is cut to the maximum */
     if (m.msg_namelen == 0) m.msg_name = NULL;
     if (m.msg_iovlen > 1024 || (int)m.msg_namelen < 0) return m.msg_iovlen > 1024 ? -EMSGSIZE : -EINVAL;   /* Linux UIO_MAXIOV; a negative name length */
@@ -2967,8 +2967,10 @@ static long sendmsg_kmsg(vfs_file_t *f, k_msghdr m, int flags)
     }
 
     /* a message socket's pieces are one message (sendmsg_gather) */
-    if (s->type != SOCK_STREAM && m.msg_iovlen > 1)
-        return sendmsg_gather(s, sock_nonblocking(f, flags), flags, &m, iov);
+    if (s->type != SOCK_STREAM) {
+        if (m.msg_iovlen > 1) return sendmsg_gather(s, sock_nonblocking(f, flags), flags, &m, iov);
+        if (!m.msg_iovlen || !iov[0].len) return sendto_file(f, NULL, 0, flags, m.msg_name, m.msg_namelen);
+    }
 
     long total = 0;
     for (uint64_t i = 0; i < m.msg_iovlen; i++) {
