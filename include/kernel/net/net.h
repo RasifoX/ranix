@@ -149,6 +149,8 @@ typedef struct netdev {
     uint32_t   *ip6_conf_hash;
 
     int       (*tx)(struct netdev *, skb_t *);
+    void      (*tx_tell)(struct netdev *);  /* the card hears of the frames tx() put on its ring and
+                                             * net_tx_hold() said to leave; NULL: tx() leaves none */
     void      (*poll)(struct netdev *);   /* hardware poll, set by driver; called by net_poll alone, one CPU at a time */
     int       (*link_check)(struct netdev *); /* 1=carrier up, 0=down; NULL=always up */
     void      (*admin)(struct netdev *, int up); /* root set it up or down; NULL: nothing to do */
@@ -290,6 +292,7 @@ extern volatile int net_boot_done;
 
 /* Called from scheduler tick / idle loop — drains RX queues */
 void net_poll(void);
+int  net_tx_hold(void);   /* for tx(): 1, the frame may wait for tx_tell(), which comes; 0, tell the card now */
 
 /* Wake the RX softirq thread — called from a driver's RX interrupt handler */
 void net_rx_wake(void);

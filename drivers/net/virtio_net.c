@@ -177,17 +177,22 @@ typedef struct {
     skb_t        **skb;    /* by slot: descriptors 2 * slot and the one after */
     uint16_t      *free;   /* slots not in use, a stack */
     uint16_t       qsz, slots, nfree, last;
+    uint16_t       told;   /* the avail index the device was last told of */
     uint8_t        event;  /* VNET_F_EVENT_IDX was agreed */
+    void         (*notify)(void *card);   /* the transport's */
+    void          *card;
 } vnet_txq_t;
 
 static const virtio_net_hdr_t vnet_tx_hdr;   /* no offload asked for: all zero */
 
 /* the ring is set up (desc, avail, used, qsz): the rest; 0, -1 when it cannot be had */
-static int vnet_txq_init(vnet_txq_t *q)
+static int vnet_txq_init(vnet_txq_t *q, void (*notify)(void *card), void *card)
 {
     q->lock = (spinlock_t)SPINLOCK_INIT;
+    q->notify = notify;
+    q->card = card;
     q->slots = q->qsz / 2;
-    q->last = 0;
+    q->last = q->told = 0;
     q->skb = q->slots ? kmalloc(q->slots * (sizeof(*q->skb) + sizeof(*q->free))) : NULL;
     if (!q->skb) return -1;
     q->free = (uint16_t *)(q->skb + q->slots);
@@ -230,16 +235,35 @@ static void vnet_txq_reap(vnet_txq_t *q)
     vnet_free_list(done);
 }
 
-/* skb goes on the ring with a hdr-byte header before it: 1 when the caller has
- * to notify the device, 0 when that is at work on the ring and will see it, -1
- * when it was dropped. A notify leaves the guest, 8 to 24 us on a nested host. */
+/* under q->lock: are there frames on the ring the device was not told of, and must it
+ * be? Not when it is at work on the ring and will see them. Whoever gets a 1 notifies
+ * it, for everybody's frames up to here: a notify leaves the guest, 8 to 24 us on a
+ * nested host. */
+static int vnet_txq_untold(vnet_txq_t *q)
+{
+    uint16_t now = q->avail->idx, old = q->told;
+    q->told = now;
+    return now != old && vring_need_notify(q->used, q->qsz, q->event, now, old);
+}
+
+static void vnet_txq_tell(vnet_txq_t *q)
+{
+    uint64_t f = spin_lock_irq(&q->lock);
+    int notify = vnet_txq_untold(q);
+    spin_unlock_irq(&q->lock, f);
+    if (notify) q->notify(q->card);
+}
+
+/* skb goes on the ring with a hdr-byte header before it, and the device is told
+ * unless vnet_txq_tell is to come. 0, or -1 when it was dropped. */
 static int vnet_txq_put(vnet_txq_t *q, skb_t *skb, uint32_t hdr)
 {
     if (skb->len + VNET_HDR_SZ > VNET_BUF_SZ) { skb_free(skb); return -1; }
+    int hold = net_tx_hold();
     for (int i = 0; i < VNET_TX_SPINS; i++) {
         uint64_t f = spin_lock_irq(&q->lock);
         skb_t *done = vnet_txq_done(q);
-        int room = q->nfree > 0, notify = 0;
+        int room = q->nfree > 0;
         if (room) {
             uint16_t slot = q->free[--q->nfree], d = (uint16_t)(2 * slot);
             q->skb[slot] = skb;
@@ -249,11 +273,12 @@ static int vnet_txq_put(vnet_txq_t *q, skb_t *skb, uint32_t hdr)
             q->avail->ring[was % q->qsz] = d;
             vnet_wmb();
             vring_avail_store(q->avail, (uint16_t)(was + 1));
-            notify = vring_need_notify(q->used, q->qsz, q->event, (uint16_t)(was + 1), was);
         }
+        int notify = (!hold || !room) && vnet_txq_untold(q);   /* to wait for room is to wait for the device */
         spin_unlock_irq(&q->lock, f);
+        if (notify) q->notify(q->card);
         vnet_free_list(done);
-        if (room) return notify;
+        if (room) return 0;
         cpu_relax();
     }
     skb_free(skb);
@@ -401,13 +426,15 @@ static uint16_t setup_queue(vnet_priv_t *p, int qidx,
 
 /* ── TX ──────────────────────────────────────────────────── */
 
+static void vnet_tx_notify(void *card) { vw(card, VNET_QUEUE_NTFY, 1); }   /* TX queue (index 1) */
+
 static int vnet_tx(netdev_t *dev, skb_t *skb)
 {
     vnet_priv_t *p = (vnet_priv_t *)dev->priv;
-    int r = vnet_txq_put(&p->tx, skb, p->rx.hdr);
-    if (r > 0) vw(p, VNET_QUEUE_NTFY, 1);   /* TX queue (index 1) */
-    return r < 0 ? -1 : 0;
+    return vnet_txq_put(&p->tx, skb, p->rx.hdr);
 }
+
+static void vnet_tx_tell(netdev_t *dev) { vnet_txq_tell(&((vnet_priv_t *)dev->priv)->tx); }
 
 /* ── RX poll ─────────────────────────────────────────────── */
 
@@ -461,7 +488,7 @@ static int virtio_net_setup(volatile uint32_t *regs, uint32_t irq)
     /* setup queues */
     p->rx.qsz = setup_queue(p, 0, &p->rx.desc, &p->rx.avail, &p->rx.used);
     p->tx.qsz = setup_queue(p, 1, &p->tx.desc, &p->tx.avail, &p->tx.used);
-    if (!p->rx.qsz || !p->tx.qsz || vnet_txq_init(&p->tx)) {
+    if (!p->rx.qsz || !p->tx.qsz || vnet_txq_init(&p->tx, vnet_tx_notify, p)) {
         vw(p, VNET_STATUS, VIRTIO_STATUS_FAILED);
         buddy_free((uint64_t)mem, order);
         return -1;
@@ -482,6 +509,7 @@ static int virtio_net_setup(volatile uint32_t *regs, uint32_t irq)
     /* register netdev */
     netdev_alloc_name(dev, "eth");
     dev->tx   = vnet_tx;
+    dev->tx_tell = vnet_tx_tell;
     dev->poll = vnet_poll;   /* also the IRQ fallback: net_rx polls every ~10ms */
     dev->priv = p;
     dev->rx_lock = (spinlock_t)SPINLOCK_INIT;
@@ -564,13 +592,18 @@ typedef struct {
     netdev_t       dev;
 } vnet_pci_priv_t;
 
+static void vnet_pci_tx_notify(void *card)
+{
+    outw((uint16_t)(((vnet_pci_priv_t *)card)->iobase + VIO_QUEUE_NOTIFY), 1);
+}
+
 static int vnet_pci_tx(netdev_t *dev, skb_t *skb)
 {
     vnet_pci_priv_t *p = (vnet_pci_priv_t *)dev->priv;
-    int r = vnet_txq_put(&p->tx, skb, p->rx.hdr);
-    if (r > 0) outw((uint16_t)(p->iobase + VIO_QUEUE_NOTIFY), 1);
-    return r < 0 ? -1 : 0;
+    return vnet_txq_put(&p->tx, skb, p->rx.hdr);
 }
+
+static void vnet_pci_tx_tell(netdev_t *dev) { vnet_txq_tell(&((vnet_pci_priv_t *)dev->priv)->tx); }
 
 static void vnet_pci_poll(netdev_t *dev)
 {
@@ -674,7 +707,7 @@ static int vnet_pci_probe(const pci_fn_t *pf)
     p->rx.hdr = VNET_HDR_SZ_OLD;
     p->rx.qsz = setup_pci_queue(iobase, 0, &p->rx.desc, &p->rx.avail, &p->rx.used);
     p->tx.qsz = setup_pci_queue(iobase, 1, &p->tx.desc, &p->tx.avail, &p->tx.used);
-    if (!p->rx.qsz || !p->tx.qsz || vnet_txq_init(&p->tx)) {
+    if (!p->rx.qsz || !p->tx.qsz || vnet_txq_init(&p->tx, vnet_pci_tx_notify, p)) {
         outb((uint16_t)(iobase + VIO_STATUS), VIRTIO_STATUS_FAILED);   /* a reset device: nothing of p is in its hands */
         buddy_free((uint64_t)bufs, order);
         kfree(p);
@@ -699,6 +732,7 @@ static int vnet_pci_probe(const pci_fn_t *pf)
 
     netdev_alloc_name(dev, "eth");
     dev->tx   = vnet_pci_tx;
+    dev->tx_tell = vnet_pci_tx_tell;
     dev->poll = vnet_pci_poll;   /* also the IRQ fallback: net_rx polls every ~10ms */
     dev->priv = p;
     dev->rx_lock = (spinlock_t)SPINLOCK_INIT;

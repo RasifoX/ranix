@@ -567,6 +567,22 @@ static int net_poll_owed;   /* a round of the devices was asked for while anothe
 /* hw: also the devices' own poll hooks and the dead-namespace reaper. A send's
  * loopback drain only wants the queues: a real NIC's poll costs more than the
  * round trip it serves (measured on bare metal). */
+/* Who hands on a device's packets now. What it sends meanwhile are answers, an ACK for
+ * every few of them, and a driver with tx_tell() leaves those on its ring: its card is
+ * told once for all, when the packets are through. Told of each, a virtio card took
+ * more of the CPU than the packets did. Everybody else's frame is told of at once, and
+ * so is one that an interrupt sends, whomever it came upon. */
+static process_t *volatile net_answering;
+static int net_answers_held;   /* that task's alone */
+
+int net_tx_hold(void)
+{
+    process_t *me = task_current();
+    if (!me || net_answering != me || in_irq_ctx()) return 0;
+    net_answers_held = 1;
+    return 1;
+}
+
 static void net_poll_run(int hw)
 {
     uint64_t f = spin_lock_irq(&net_poll_lock);
@@ -590,12 +606,21 @@ static void net_poll_run(int hw)
         if (dev->rx_claimed) continue;
         skb_t *skb;
         int left = NET_ROUND;
+        net_answering = task_current();
         while (left > 0 && (skb = netdev_rx_dequeue(dev)) != NULL) {
             left--;
             if (dev->admin_down) { skb_free(skb); continue; }   /* nothing arrives either */
             eth_rx(dev, skb);
         }
+        net_answering = NULL;
         if (!left) more = 1;
+        if (net_answers_held) {        /* on this device or another one */
+            net_answers_held = 0;
+            for (int j = 0; j < __atomic_load_n(&ndevs, __ATOMIC_ACQUIRE); j++) {
+                netdev_t *d = __atomic_load_n(&__atomic_load_n(&devs, __ATOMIC_ACQUIRE)[j], __ATOMIC_ACQUIRE);
+                if (d && d->tx_tell) d->tx_tell(d);
+            }
+        }
     }
     if (hw) net_ns_reap();
 

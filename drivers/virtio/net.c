@@ -62,11 +62,12 @@ static int vnet_tx(netdev_t *net, skb_t *skb)
 	vq_piece_t p[2] = { { VIRT_TO_PHYS((uint64_t)&v->none), v->hdr }, { VIRT_TO_PHYS((uint64_t)skb->data), skb->len } };
 	uint64_t end = 0;
 	if (skb->len > FRAME_MAX) { skb_free(skb); return -EMSGSIZE; }
+	int hold = net_tx_hold();
 	for (;;) {
 		uint64_t f = spin_lock_irq(&v->tx_lock);
 		skb_t *done = tx_finished(v);
 		int r = vq_add(&v->tx, p, 2, 0, skb);
-		if (r == 0) vq_kick(&v->tx);
+		if (r || !hold) vq_kick(&v->tx);        /* to wait for room is to wait for the device */
 		spin_unlock_irq(&v->tx_lock, f);
 		free_list(done);
 		if (r == 0) return 0;
@@ -77,6 +78,14 @@ static int vnet_tx(netdev_t *net, skb_t *skb)
 	}
 	skb_free(skb);
 	return -ENOBUFS;
+}
+
+static void vnet_tx_tell(netdev_t *net)
+{
+	vnet_t *v = net->priv;
+	uint64_t f = spin_lock_irq(&v->tx_lock);
+	vq_kick(&v->tx);
+	spin_unlock_irq(&v->tx_lock, f);
 }
 
 /* ── receiving ──────────────────────────────────────────────────────────── */
@@ -148,6 +157,7 @@ int virtio_net_attach(virtio_dev_t *d)
 	netdev_alloc_name(n, "eth");
 	for (unsigned k = 0; k < 6; k++) n->mac[k] = (uint8_t)virtio_config(d, C_MAC + k, 1);
 	n->tx      = vnet_tx;
+	n->tx_tell = vnet_tx_tell;
 	n->poll    = vnet_poll;      /* every 10 ms too, if an interrupt is lost */
 	n->priv    = v;
 	n->rx_lock = (spinlock_t)SPINLOCK_INIT;
