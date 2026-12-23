@@ -515,13 +515,13 @@ static long sys_shmctl(int shmid, int cmd, void *buf)
          * Ranix freed the slot at once: another thread's IPC_RMID of the same
          * segment (LTP shm_test's threads share keys) was EINVAL. Marked first,
          * then counted: a last detach racing this finds the mark or is counted. */
-        vfs_file_t *file = seg->file;
+        vfs_inode_t *in = seg->file->inode;
         seg->mode |= SHM_DEST;
         seg->key   = 0;   /* IPC_PRIVATE */
-        file->inode->sysv_shm = 3;
+        in->sysv_shm = 3;
         seg->ctime = ipc_now();
         spin_unlock_irq(&shm_lock, f);
-        shm_mapping_gone(file->inode);   /* not attached: it goes now */
+        shm_mapping_gone(in);   /* not attached: it goes now. Only compared: a last detach may have been first */
         return 0;
     }
     case IPC_STAT: case SHM_STAT: case SHM_STAT_ANY: {
