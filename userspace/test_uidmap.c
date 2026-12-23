@@ -54,7 +54,8 @@ static int own_ns(void)
 	r = put("/proc/self/gid_map", "0 65534 1\n");
 	if (r) { printf("FAIL own gid map refused %d\n", r); return 1; }
 	get("/proc/self/uid_map", b, sizeof b);
-	if (strncmp(b, "0 65534 1", 9)) { printf("FAIL uid_map reads '%s'\n", b); return 1; }
+	int in, out, len;   /* Linux pads the columns */
+	if (sscanf(b, "%d %d %d", &in, &out, &len) != 3 || in != 0 || out != 65534 || len != 1) { printf("FAIL uid_map reads '%s'\n", b); return 1; }
 	if (getuid() != 0) { printf("FAIL uid inside %d, want 0\n", (int)getuid()); return 1; }
 	return 0;
 }
@@ -70,7 +71,9 @@ int main(void)
 	pid_t c = fork();
 	if (c == 0) {
 		if (setgid(NOBODY) || setuid(NOBODY) || prctl(PR_SET_DUMPABLE, 1, 0, 0, 0)) _exit(2);
-		_exit(own_ns());
+		int bad = own_ns();
+		fflush(stdout);
+		_exit(bad);
 	}
 	int st = 0;
 	waitpid(c, &st, 0);
