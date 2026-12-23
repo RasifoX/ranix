@@ -1201,16 +1201,40 @@ vfs_dentry_t *vfs_dentry_create(vfs_dentry_t *parent, const char *name, vfs_inod
 	return d;
 }
 
+/* top and all cached below it keep their files from now on (see dentry_keep). A
+ * name whose file is gone already leaves the cache; 0: top is one, the caller
+ * lets it go. Caller holds vfs_lock. */
+static int dentry_share(vfs_dentry_t *top)
+{
+	for (vfs_dentry_t *d = top; d; ) {
+		int live = 1;
+		if (!d->shared) {
+			d->shared = 1;
+			live = dentry_keep(d, d->inode);
+		}
+		if (!live && d == top) return 0;
+		if (live && d->child) { d = d->child; continue; }
+		vfs_dentry_t *was = d;
+		while (d != top && !d->next) d = d->parent;
+		d = d == top ? NULL : d->next;
+		if (!live) dentry_let_go(was);
+	}
+	return 1;
+}
+
 void vfs_dentry_share(vfs_dentry_t *top)
 {
 	uint64_t f = spin_lock_irq(&vfs_lock);
-	for (vfs_dentry_t *d = top; d; ) {
-		if (!d->shared) { d->shared = 1; dentry_keep(d, d->inode); }
-		if (d->child) { d = d->child; continue; }
-		while (d != top && !d->next) d = d->parent;
-		d = d == top ? NULL : d->next;
-	}
+	dentry_share(top);
 	spin_unlock_irq(&vfs_lock, f);
+}
+
+/* d, out of the cache for a rename or a remove, is a name in dir (again): what
+ * comes into a shared tree is shared from there on. Caller holds vfs_lock. */
+static void dentry_put_in(vfs_dentry_t *dir, vfs_dentry_t *d)
+{
+	if (dir->shared && !dentry_share(d)) dentry_let_go(d);
+	else dentry_link(dir, d);
 }
 
 /* Test kernels only (PR_RANIX_TEST_HOOK bit 8): 200 ms between a create's
@@ -1526,7 +1550,7 @@ static void names_settle_locked(name_turn_t *t, int gone)
 		 * ext2 vnode and its in-core inode per unlink or rmdir, whose dead list
 		 * every later inode allocation walked: 16000 mkdir+rmdir took 0.4 s,
 		 * then 14 s, then 29 s on one mount) */
-		if (!gone && !dir->retired && d->inode && !d->inode->deferred_unlink) dentry_link(dir, d);
+		if (!gone && !dir->retired && d->inode && !d->inode->deferred_unlink) dentry_put_in(dir, d);
 		else dentry_let_go(d);
 	}
 	if (dir) {
@@ -6994,7 +7018,7 @@ static void names_move(vfs_dentry_t *list, vfs_dentry_t *dir, const char *name)
 		while (name[n] && n < 255) n++;
 		memcpy(d->name, name, n);
 		d->name[n] = '\0';
-		if (dir && !dir->retired) dentry_link(dir, d);
+		if (dir && !dir->retired) dentry_put_in(dir, d);
 		else dentry_let_go(d);
 	}
 }
