@@ -125,7 +125,11 @@ void vfs_file_signal_owner(vfs_file_t *f)
 	struct sig_creds c = { f->owner_uid, f->owner_euid, f->owner_asess, f->owner_euid == 0 };
 	if (f->owner > 0) {
 		process_t *p = proc_get(f->owner);
-		if (p) { if (sig_creds_may_send(&c, p)) task_signal(p, sig); proc_put(p); }
+		if (p && sig_creds_may_send(&c, p)) {
+			if (f->owner_type == F_OWNER_TID) task_signal(p, sig);
+			else                              task_signal_group(p, sig);
+		}
+		proc_put(p);
 	} else {
 		task_signal_pgrp_as(&c, -f->owner, sig);
 	}

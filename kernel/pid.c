@@ -111,7 +111,7 @@ int pidns_attach(process_t *p, pid_namespace_t *ns, int global_pid)
 				spin_unlock_irq(&pidns_lock, f);
 				return -1;
 			}
-			if (nr == 1) c->reaper = p;            /* first process = ns init */
+			if (nr == 1) c->init_tgid = p->tgid;   /* first process = ns init */
 		}
 		p->pidnrs[lvl].ns = c;
 		p->pidnrs[lvl].nr = nr;
@@ -120,6 +120,15 @@ int pidns_attach(process_t *p, pid_namespace_t *ns, int global_pid)
 	if (ns != &init_pid_ns) ns->refcount++;   /* process's own-ns ref (lock held) */
 	spin_unlock_irq(&pidns_lock, f);
 	return 0;
+}
+
+process_t *pid_ns_init_get(pid_namespace_t *ns)
+{
+	uint64_t f = spin_lock_irq(&sched_lock);
+	process_t *p = ns->init_tgid ? task_peek_locked((int)ns->init_tgid) : NULL;
+	if (p) p->refcount++;
+	spin_unlock_irq(&sched_lock, f);
+	return p;
 }
 
 /* The nr ns handed out last, as Linux's idr cursor - 1 (/proc/loadavg's 5th

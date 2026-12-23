@@ -87,7 +87,7 @@ static void power_pressed(void)
 	input_power_button(0);
 	process_t *init = proc_get(1);
 	if (init) {
-		task_signal(init, SIGPWR);
+		task_signal_group(init, SIGPWR);
 		proc_put(init);
 	}
 }

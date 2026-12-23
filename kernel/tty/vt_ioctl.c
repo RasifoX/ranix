@@ -84,7 +84,7 @@ static int vt_signal(pid_t pid, int sig)
 {
 	process_t *p = proc_get(pid);
 	if (!p) return 0;
-	if (sig > 0) task_signal(p, sig);
+	if (sig > 0) task_signal_group(p, sig);
 	proc_put(p);
 	return 1;
 }

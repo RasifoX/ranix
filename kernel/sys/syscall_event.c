@@ -772,7 +772,7 @@ static void dnotify_deliver(const char *dir, uint32_t mask)
     for (int i = 0; i < nd; i++) kfree(drop[i]);
     for (int i = 0; i < n; i++) {
         process_t *p = proc_get(who[i]);
-        if (p) { task_signal(p, sig[i]); proc_put(p); }
+        if (p) { task_signal_group(p, sig[i]); proc_put(p); }
     }
 }
 

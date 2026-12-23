@@ -541,8 +541,8 @@ int        task_has_actionable_signal_but(uint64_t but);
  * loop whose bound comes from user data. */
 int        fatal_signal_pending(process_t *p);
 int        kloop_should_stop(void);
-void       task_signal(process_t *p, int sig);
-void       task_signal_group(process_t *leader, int sig);
+void       task_signal(process_t *p, int sig);              /* to exactly thread p */
+void       task_signal_group(process_t *leader, int sig);   /* to its process: any thread that takes it */
 void       task_group_exit(process_t *p, int code, int by_sig);
 int        task_exec_kill_others(process_t *p);   /* exec: end the group's other threads */
 void       task_signal_pgrp(pid_t pgrp, int sig);

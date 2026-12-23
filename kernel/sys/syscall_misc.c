@@ -1671,8 +1671,9 @@ static long sys_reboot(int magic1, int magic2, int cmd, void *arg)
 			/* Linux reboot_pid_ns: only the restarts and halts mean something here */
 			if ((uint32_t)cmd != 0x01234567u && (uint32_t)cmd != 0xCDEF0123u &&
 			    (uint32_t)cmd != 0x4321FEDCu) return -EINVAL;
-			process_t *init = ns->reaper;
-			if (init) task_signal(init, SIGKILL);
+			process_t *init = pid_ns_init_get(ns);
+			task_signal_group(init, SIGKILL);
+			proc_put(init);
 			return 0;
 		}
 	}

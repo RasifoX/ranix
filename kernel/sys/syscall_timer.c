@@ -244,10 +244,10 @@ static int rlimit_cpu_scan(void)
 			if (!p) continue;
 			uint64_t s = cpu_ticks_of(p, 1, 0) / TIMER_HZ;
 			if (p->rlim_max[RLIMIT_CPU] != RLIM_INFINITY && s >= p->rlim_max[RLIMIT_CPU]) {
-				task_signal(p, SIGKILL);
+				task_signal_group(p, SIGKILL);
 			} else if (s >= p->rlim_cur[RLIMIT_CPU] && s > p->xcpu_sent) {
 				p->xcpu_sent = (uint32_t)s;
-				task_signal(p, SIGXCPU);
+				task_signal_group(p, SIGXCPU);
 			}
 			proc_put(p);
 		}

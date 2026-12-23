@@ -1801,10 +1801,10 @@ static void init_exit_check(const process_t *p)
  * p's place that counts, not the child's: a container's init has a namespace of
  * its own and goes to the supervisor outside that had it made, and a child that
  * has ended is in none. sched_lock held: it guards the ppid links, the mark and
- * ns->reaper. */
+ * ns->init_tgid. */
 static process_t *heir_of(process_t *p, pid_namespace_t *ns)
 {
-	process_t *init = ns && ns->reaper ? ns->reaper : task_peek_locked(1);
+	process_t *init = task_peek_locked(ns && ns->init_tgid ? (int)ns->init_tgid : 1);
 	process_t *a = task_peek_locked((int)p->ppid);
 	for (int hops = proc_cnt; a && a != init && a->pid > 0 && hops > 0; hops--) {
 		if ((a->pid_ns ? a->pid_ns : a->pid_ns_left) != ns) break;   /* above p's namespace */
@@ -1936,8 +1936,8 @@ void task_exit(void)
 	exit_free_tracees(p);
 	if (!group_left) {
 		/* a pid namespace ends with its init (nr 1), whichever of its threads was the last */
-		int ns_ends = ns && ns->reaper && ns->reaper->tgid == p->tgid;
-		if (ns_ends) ns->reaper = NULL;
+		int ns_ends = ns && ns->init_tgid && ns->init_tgid == p->tgid;
+		if (ns_ends) ns->init_tgid = 0;
 		ptimer_drop(p->tgid);
 		leave_children(p, ns);
 		if (ns_ends) exit_kill_pidns(p, ns);

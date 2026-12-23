@@ -29,10 +29,10 @@ typedef struct pid_namespace {
 	struct pid_namespace *parent;
 	int                   level;     /* initial ns = 0 */
 	int                   last_nr;   /* ns-local nr allocator */
-	struct process       *reaper;    /* nr 1 of this ns */
+	pid_t                 init_tgid; /* nr 1 of this ns, as the initial ns numbers it; 0: none yet, or it has ended. Under sched_lock */
 	struct process      **map;       /* nr -> process (NULL for init ns: uses proctab) */
 	int                   map_cap;
-	int                   dead;      /* reaper exited: ns is being torn down */
+	int                   dead;      /* nr 1 has ended: ns is being torn down */
 	struct vfs_file      *acct;      /* acct(2)'s file for this ns, NULL: off (kernel/acct.c) */
 } pid_namespace_t;
 
@@ -42,6 +42,7 @@ pid_namespace_t *current_pid_ns(void);
 pid_namespace_t *pid_ns_get(pid_namespace_t *ns);
 void             pid_ns_put(pid_namespace_t *ns);
 pid_namespace_t *pid_ns_create_child(pid_namespace_t *parent); /* refcount 1 */
+struct process  *pid_ns_init_get(pid_namespace_t *ns);         /* its nr 1, pinned (release with proc_put); NULL: none */
 
 /* attach p to namespace ns and all ancestors, assigning a nr in each; pidnrs[0]
  * uses the already-assigned global pid. Returns 0 on success. */

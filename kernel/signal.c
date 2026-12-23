@@ -326,10 +326,14 @@ void signal_sender(process_t *t, pid_t *pid, uid_t *uid)
 	proc_put(leader);
 }
 
-void task_signal(process_t *p, int sig)
+static process_t *group_pick_locked(process_t *p, uint64_t bit);
+
+/* From the kernel, with no siginfo: to p, or (group) to a thread of p's process */
+static void post_signal(process_t *p, int sig, int group)
 {
 	if (!p || sig <= 0 || sig > NSIG || p->kthread) return;   /* see target_refuses_locked */
 	uint64_t f = spin_lock_irq(&sched_lock);
+	if (group) p = group_pick_locked(p, SIG_BIT(sig));
 	if (!sig_dropped_locked(p, sig)) {
 		sig_add_locked(p, SIG_BIT(sig));
 		if (sig == SIGKILL && !p->kill_posted_at) p->kill_posted_at = kernel_ticks ? kernel_ticks : 1;
@@ -338,6 +342,14 @@ void task_signal(process_t *p, int sig)
 	}
 	spin_unlock_irq(&sched_lock, f);
 	poll_run_later();
+}
+
+/* To exactly this thread: what it did itself, or what a tracer asks of it. A
+ * process whose first thread has ended does not hear what is posted to that one:
+ * for a process there is task_signal_group. */
+void task_signal(process_t *p, int sig)
+{
+	post_signal(p, sig, 0);
 }
 
 int fatal_signal_pending(process_t *p)
@@ -355,11 +367,12 @@ int kloop_should_stop(void)
 	return fatal_signal_pending(p);
 }
 
-/* Any thread of its pid namespace's nr 1 (the global init, or a container's) */
+/* Any thread of its pid namespace's nr 1 (the global init, or a container's).
+ * t is the caller, or sched_lock is held. */
 int task_is_ns_init(process_t *t)
 {
 	if (!t || !t->pid_ns || t->pid_ns == &init_pid_ns) return t && t->tgid == 1;
-	return t->pid_ns->reaper && t->pid_ns->reaper->tgid == t->tgid;
+	return __atomic_load_n(&t->pid_ns->init_tgid, __ATOMIC_RELAXED) == t->tgid;
 }
 
 /* Linux's SIGNAL_UNKILLABLE, the half that needs the sender: SIGKILL and
@@ -394,7 +407,6 @@ static int signal_info(process_t *p, int sig, int si_code, pid_t si_pid,
                        uid_t si_uid, uint64_t si_value, int thread_directed, int timer)
 {
 	if (!p || sig <= 0 || sig > NSIG) return -EINVAL;
-	if (target_refuses_locked(task_current(), p, sig)) return 0;   /* as Linux: no error */
 
 	/* Standard signals coalesce: the bit and one record of the sender do. A
 	 * real-time signal queues, and so does every timer's, as Linux: a timer posts
@@ -419,7 +431,8 @@ static int signal_info(process_t *p, int sig, int si_code, pid_t si_pid,
 	}
 
 	uint64_t f = spin_lock_irq(&sched_lock);
-	if (timer && !ptimer_current(p->tgid, (int)si_pid, (uint32_t)si_uid)) {
+	if (target_refuses_locked(task_current(), p, sig) ||   /* as Linux: no error */
+	    (timer && !ptimer_current(p->tgid, (int)si_pid, (uint32_t)si_uid))) {
 		spin_unlock_irq(&sched_lock, f);
 		kfree(q);
 		return 0;
@@ -477,16 +490,7 @@ int task_signal_timer(process_t *p, int sig, int id, uint32_t gen, uint64_t si_v
  * If every thread blocks it, leave it pending on the leader. */
 void task_signal_group(process_t *leader, int sig)
 {
-	if (!leader || sig <= 0 || sig > NSIG || leader->kthread) return;
-	uint64_t f = spin_lock_irq(&sched_lock);
-	process_t *target = group_pick_locked(leader, SIG_BIT(sig));
-	if (!sig_dropped_locked(target, sig)) {
-		sig_add_locked(target, SIG_BIT(sig));
-		sig_cont_stop_locked(target, sig);
-		sig_wake_locked(target);
-	}
-	spin_unlock_irq(&sched_lock, f);
-	poll_run_later();
+	post_signal(leader, sig, 1);
 }
 
 /* A thread other than its group's leader speaks for the group only when the
