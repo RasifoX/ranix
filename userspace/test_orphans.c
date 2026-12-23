@@ -218,24 +218,23 @@ static void joined(void)
 }
 
 /* a container in a container ends with the outer one */
-static int held[2];
+static int held[2], up[2];
 static void inner(void) { close(held[0]); pause(); }
 static void outer(void)
 {
-	int up = say[1];
 	IS(pipe(say), 0);   /* the one inside tells this one */
 	container(inner);
-	say[1] = up;
-	tell(0);
 	close(held[1]);
+	if (write(up[1], "x", 1) != 1) _exit(9);
 	pause();
 }
 static void nested(void)
 {
 	int st = 0;
-	IS(pipe(held), 0);
+	char c;
+	IS(pipe(held) || pipe(up), 0);
 	pid_t i = container(outer);
-	IS(told(), 0);
+	IS(read(up[0], &c, 1), 1);
 	close(held[1]);
 	struct pollfd p = { held[0], POLLIN, 0 };
 	IS(poll(&p, 1, 0), 0);
@@ -274,12 +273,17 @@ int main(void)
 		fflush(stdout);
 		pid_t p = fork();
 		if (!p) {
+			setpgid(0, 0);
 			alarm(5);
 			IS(prctl(PR_SET_CHILD_SUBREAPER, 1), 0);
 			IS(pipe(say) || pipe(go), 0);
 			cases[i].f();
 			_exit(0);
 		}
+		/* what a case that failed leaves would hold our output open for ever */
+		siginfo_t si;
+		waitid(P_PID, (id_t)p, &si, WEXITED | WNOWAIT);
+		kill(-p, SIGKILL);
 		waitpid(p, &st, 0);
 		if (WIFSIGNALED(st)) printf("FAIL %s: %s\n", what, WTERMSIG(st) == SIGALRM ? "nothing heard for 5 s" : strsignal(WTERMSIG(st)));
 		fails += st != 0;
