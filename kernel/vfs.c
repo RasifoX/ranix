@@ -195,6 +195,7 @@ ssize_t vfs_inode_listxattr(vfs_inode_t *in, char *list, size_t size)
 	int trusted = !p || capable_task(p, CAP_SYS_ADMIN);
 	if (in->iops && in->iops->listxattr) return fs_listxattr(in, list, size, trusted);
 #define XATTR_HIDDEN(x) (!trusted && !strncmp((x)->name, "trusted.", 8))
+	if (in->iops && in->iops->listxattr) return in->iops->listxattr(in, list, size);
 	uint64_t f = spin_lock_irq(&xattr_lock);
 	size_t total = 0;
 	for (vfs_xattr_t *x = in->xattrs; x; x = x->next) if (!XATTR_HIDDEN(x)) total += strlen(x->name) + 1;
@@ -1704,11 +1705,12 @@ static void *dentry_bdev_get(vfs_dentry_t *d)
 	return bd;
 }
 
-/* st_dev of the filesystem d is on: each mount numbers its own, a bind and a
- * namespace copy keep their source's, so find -xdev, du -x and tools reading
- * /proc/self/mountinfo see mount points. */
+/* st_dev of what d is on: each mount numbers its own, a bind and a namespace copy
+ * keep their source's, so find -xdev, du -x and tools reading /proc/self/mountinfo
+ * see mount points. A filesystem with several numbers of its own says which. */
 static uint32_t sdev_next = 16;
 static uint32_t mnt_id_next = 20;   /* mountinfo IDs, as Linux's mnt_id_ida hands them out */
+uint32_t vfs_sdev_new(void) { return __atomic_add_fetch(&sdev_next, 1, __ATOMIC_SEQ_CST); }
 
 /* Every mount there is, in any table, detached or kept by an open file, by the
  * filesystem it shows. When the last one of a filesystem goes, the filesystem
@@ -1745,6 +1747,7 @@ static uint32_t dentry_sdev_locked(vfs_dentry_t *d)
 {
 	vfs_file_t *jf = jumped_file(d);
 	if (jf) return jf->sdev;
+	if (d && !d->retired && d->inode && d->inode->sdev) return d->inode->sdev;
 	mnt_namespace_t *ns = current_mnt_ns();
 	for (; d; d = d->parent)
 		for (vfs_mount_t *m = ns->mounts; m; m = m->next)
@@ -1771,14 +1774,15 @@ static int dentry_lineage(vfs_dentry_t *d, vfs_objid_t *out, int max)
 	int n = 0, from = 0;
 	uint64_t f = spin_lock_irq(&vfs_lock);
 	for (vfs_dentry_t *c = d; c && n < max;) {
-		out[n].ino = c->inode && !c->retired ? c->inode->ino : 0;   /* a retired one's inode may be freed */
-		out[n].sdev = 0;
+		const vfs_inode_t *in = c->retired ? NULL : c->inode;   /* a retired one's may be freed */
+		out[n].ino = in ? in->ino : 0;
+		out[n].sdev = in ? in->sdev : 0;
 		n++;
 		vfs_mount_t *m = NULL;
 		for (vfs_mount_t *x = ns->mounts; x; x = x->next)
 			if (x->root == c) { m = x; break; }
 		if (m) {
-			for (int i = from; i < n; i++) out[i].sdev = m->sdev;
+			for (int i = from; i < n; i++) if (!out[i].sdev) out[i].sdev = m->sdev;
 			from = n;
 			if (!m->mountpoint || m->mountpoint == c) break;   /* the namespace's root */
 			c = m->mountpoint;
@@ -3327,9 +3331,9 @@ static void mount_set_source(vfs_mount_t *m, const char *source, void *data)
 
 /* A filled mount of fstype with no place in any tree yet; NULL on failure, and
  * then *err says why: no such type (ENODEV), the disk is another's (EBUSY), or
- * what the filesystem said. */
+ * what the filesystem said. opts: the options of one on a disk, or NULL. */
 static vfs_mount_t *mount_alloc(const char *path, const char *fstype, void *data, unsigned long flags,
-                                const char *source, int *err)
+                                const char *source, const char *opts, int *err)
 {
 	const vfs_fstype_t *ft = fstype_find(fstype);
 	if (!ft) { *err = -ENODEV; return NULL; }
@@ -3378,7 +3382,9 @@ static vfs_mount_t *mount_alloc(const char *path, const char *fstype, void *data
 	 * (mkfs) has it alone, and a mounted one is not given to such an opener. */
 	block_device_t *bd = data && block_is_device(data) ? data : NULL;
 	if (bd && block_fs_claim(bd)) { kfree(mnt); *err = -EBUSY; return NULL; }
+	mnt->fs_opts = opts;
 	int fr = ft->fill(mnt, data);
+	mnt->fs_opts = NULL;
 	if (fr) {
 		if (bd) block_fs_put(bd);
 		kfree(mnt);
@@ -3450,8 +3456,15 @@ int vfs_mount_flags(const char *path, const char *fstype, void *data, unsigned l
 int vfs_mount_src(const char *path, const char *fstype, void *data, unsigned long flags,
                   const char *source)
 {
+	return vfs_mount_opts(path, fstype, data, flags, source, NULL);
+}
+
+/* The same with the options of a filesystem on a disk, whose data is the disk */
+int vfs_mount_opts(const char *path, const char *fstype, void *data, unsigned long flags,
+                   const char *source, const char *opts)
+{
 	int err;
-	vfs_mount_t *mnt = mount_alloc(path, fstype, data, flags, source, &err);
+	vfs_mount_t *mnt = mount_alloc(path, fstype, data, flags, source, opts, &err);
 	if (!mnt) return err;
 
 	mnt_namespace_t *mns = current_mnt_ns();
@@ -3492,10 +3505,10 @@ int vfs_mount_src(const char *path, const char *fstype, void *data, unsigned lon
  * on it leave the table: nothing walks to them from the new root, and
  * /proc/mounts would list them as hanging from it. Their entries stay
  * allocated, as Linux keeps rootfs underneath. Boot only, before init. */
-int vfs_mount_root(const char *fstype, void *data, unsigned long flags, const char *source)
+int vfs_mount_root(const char *fstype, void *data, unsigned long flags, const char *source, const char *opts)
 {
 	int err;
-	vfs_mount_t *mnt = mount_alloc("/", fstype, data, flags, source, &err);
+	vfs_mount_t *mnt = mount_alloc("/", fstype, data, flags, source, opts, &err);
 	if (!mnt) return err;
 	mnt_namespace_t *mns = current_mnt_ns();
 	uint64_t f = spin_lock_irq(&vfs_lock);
@@ -3514,7 +3527,7 @@ vfs_mount_t *vfs_mount_at(mnt_namespace_t *ns, vfs_dentry_t *mp, const char *pat
                           const char *fstype, void *data, unsigned long flags)
 {
 	int err;
-	vfs_mount_t *mnt = mount_alloc(path, fstype, data, flags, NULL, &err);
+	vfs_mount_t *mnt = mount_alloc(path, fstype, data, flags, NULL, NULL, &err);
 	if (!mnt) return NULL;
 	uint64_t f = spin_lock_irq(&vfs_lock);
 	mnt->mountpoint = mp;
@@ -3718,9 +3731,9 @@ static void detached_unlink(vfs_mount_t *m)
 }
 
 vfs_mount_t *vfs_mount_new_detached(const char *fstype, void *data, unsigned long flags,
-                                    const char *source, int *err)
+                                    const char *source, const char *opts, int *err)
 {
-	vfs_mount_t *m = mount_alloc("", fstype, data, flags, source, err);
+	vfs_mount_t *m = mount_alloc("", fstype, data, flags, source, opts, err);
 	if (!m) return NULL;
 	if (!m->root) { mount_release(m); *err = -EINVAL; return NULL; }
 	detached_link(m);

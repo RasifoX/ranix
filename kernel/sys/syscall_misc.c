@@ -35,6 +35,7 @@ static long fstype_to_magic(const char *fs)
 	if (!strcmp(fs, "iso9660"))  return 0x9660;
 	if (!strcmp(fs, "exfat"))    return 0x2011BAB0;
 	if (!strcmp(fs, "ntfs"))     return 0x5346544e;
+	if (!strcmp(fs, "btrfs"))    return 0x9123683E;
 	if (!strcmp(fs, "tmpfs"))    return 0x01021994;
 	if (!strcmp(fs, "cgroup2"))  return 0x63677270;
 	if (!strcmp(fs, "hugetlbfs")) return 0x958458f6;   /* HUGETLBFS_MAGIC */
@@ -1215,7 +1216,7 @@ static long mount_block_fs(const char *source, const char *ktarget, const char *
 	if (!S_ISDIR(mpd->inode->mode)) return -ENOTDIR;
 	/* ... and the same filesystem on the same mount point is EBUSY */
 	if (vfs_mounted_here(ktarget, bd)) return -EBUSY;
-	return vfs_mount_src(ktarget, fsname, bd, mflags, ksrc);
+	return vfs_mount_opts(ktarget, fsname, bd, mflags, ksrc, opts);
 }
 
 /* opts: mount(2)'s data (mount_opts_in), NULL without any */

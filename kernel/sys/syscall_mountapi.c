@@ -198,14 +198,15 @@ static int fsctx_create(fs_ctx_t *c)
 	if (err) return err;
 	c->phase = CTX_FAILED;
 	unsigned long fl = c->ro > 0 ? MS_RDONLY : 0;
-	void *data = c->optlen ? c->opts : NULL;
+	const char *opts = c->optlen ? c->opts : NULL;
+	void *data = (void *)opts;
 	if (vfs_fstype_props(c->fstype) & FS_ON_DISK) {
 		block_device_t *bd = fsctx_disk(c, &err);
 		if (!bd) return err;
 		if (bd->ro_user && !(fl & MS_RDONLY)) return -EACCES;
 		data = bd;
 	}
-	vfs_mount_t *m = vfs_mount_new_detached(c->fstype, data, mnt_flags_of(fl), c->source, &err);
+	vfs_mount_t *m = vfs_mount_new_detached(c->fstype, data, mnt_flags_of(fl), c->source, opts, &err);
 	if (!m) return err;
 	vfs_mount_hold(m);
 	vfs_mount_ctx_hold(m);

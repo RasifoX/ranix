@@ -9,7 +9,7 @@
  *        LABEL=... | PARTLABEL=... | MAJ:MIN     the device (Ranix's own names,
  *                                                 /dev/vblk0p0, work as well)
  *   rootfstype=ext4[,vfat...]   the types to try, else the one found on the device
- *   rootflags=noatime,...       mount options (the generic ones; others are ignored)
+ *   rootflags=noatime,...       mount options (the file system gets its own: subvol=...)
  *   ro (the default) | rw       how / is mounted
  *   rootwait[=SECONDS]          poll until the device appears (USB, slow disks);
  *                               without it the wait is ROOT_WAIT_DEFAULT_S
@@ -215,9 +215,9 @@ static int root_readonly(void)
 	return ro;
 }
 
-/* rootflags=: the generic options as mount(8) maps them; a file system's own
- * (data=ordered, errors=remount-ro) are not taken by Ranix's drivers. */
-static unsigned long root_flags(unsigned long fl)
+/* rootflags=: the generic options as mount(8) maps them, and the file system's own
+ * (subvol=root, errors=remount-ro), comma separated, in own (cap bytes) for it. */
+static unsigned long root_flags(unsigned long fl, char *own, size_t cap)
 {
 	static const struct { const char *o; unsigned long set, clr; } opts[] = {
 		{ "ro", MS_RDONLY, 0 }, { "rw", 0, MS_RDONLY }, { "nosuid", MS_NOSUID, 0 },
@@ -225,7 +225,9 @@ static unsigned long root_flags(unsigned long fl)
 		{ "nodiratime", MS_NODIRATIME, 0 }, { "relatime", 0, MS_NOATIME | MS_STRICTATIME },
 		{ "strictatime", MS_STRICTATIME, MS_NOATIME }, { "defaults", 0, 0 },
 	};
-	char buf[128];
+	char buf[256];
+	size_t n = 0;
+	own[0] = '\0';
 	if (!cmdline_get("rootflags", buf, sizeof buf)) return fl;
 	for (char *p = buf; *p; ) {
 		char *e = p;
@@ -235,8 +237,12 @@ static unsigned long root_flags(unsigned long fl)
 		size_t i;
 		for (i = 0; i < sizeof opts / sizeof opts[0]; i++)
 			if (!strcmp(p, opts[i].o)) { fl = (fl | opts[i].set) & ~opts[i].clr; break; }
-		if (i == sizeof opts / sizeof opts[0] && *p)
-			kprintf(KERN_WARN "rootflags: %s is not known here, ignored\n", p);
+		size_t len = (size_t)(e - p);
+		if (i == sizeof opts / sizeof opts[0] && len && n + len + 2 <= cap) {
+			if (n) own[n++] = ',';
+			memcpy(own + n, p, len + 1);
+			n += len;
+		}
 		p = c ? e + 1 : e;
 	}
 	return fl;
@@ -244,7 +250,7 @@ static unsigned long root_flags(unsigned long fl)
 
 /* Mount bd as / with one of the types in list (comma separated), or the type
  * found on it. 0, and *type the one that worked. */
-static int root_try_types(block_device_t *bd, const char *list, unsigned long fl, const char **type)
+static int root_try_types(block_device_t *bd, const char *list, unsigned long fl, const char *own, const char **type)
 {
 	static char t[64];
 	if (list) {
@@ -266,8 +272,9 @@ static int root_try_types(block_device_t *bd, const char *list, unsigned long fl
 		*e = '\0';
 		/* writable underneath, read-only at the mount: see the top of this file.
 		 * One that is only ever read (iso9660) says EACCES to that. */
-		int r = vfs_fstype_index(p) < 0 ? -ENODEV : vfs_mount_root(p, bd, fl & ~MS_RDONLY, src);
-		if (r == -EACCES) r = vfs_mount_root(p, bd, fl | MS_RDONLY, src);
+		const char *o = own[0] ? own : NULL;
+		int r = vfs_fstype_props(p) & FS_ON_DISK ? vfs_mount_root(p, bd, fl & ~MS_RDONLY, src, o) : -ENODEV;
+		if (r == -EACCES) r = vfs_mount_root(p, bd, fl | MS_RDONLY, src, o);
 		if (r == 0) {
 			if (fl & MS_RDONLY) vfs_remount("/", fl, NULL);
 			*type = p;
@@ -343,13 +350,15 @@ void rootfs_mount(void)
 	block_root_writable(bd);
 	char types[64];
 	const char *list = cmdline_get("rootfstype", types, sizeof types) ? types : NULL;
-	unsigned long fl = mnt_flags_of(root_flags(root_readonly() ? MS_RDONLY : 0));
+	char own[256];
+	unsigned long fl = mnt_flags_of(root_flags(root_readonly() ? MS_RDONLY : 0, own, sizeof own));
 	const char *type = NULL;
-	int r = root_try_types(bd, list, fl, &type);
+	int r = root_try_types(bd, list, fl, own, &type);
 	if (r) {
 		kprintf(KERN_ERR "List of all bdev filesystems:\n");
-		static const char *const all[] = { "ext4", "ext3", "ext2", "vfat", "exfat", "iso9660", "ntfs" };
-		for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) kprintf(KERN_ERR " %s\n", all[i]);
+		const char *name;
+		for (int i = 0; (name = vfs_fstype_name(i)) != NULL; i++)
+			if (vfs_fstype_props(name) & FS_ON_DISK) kprintf(KERN_ERR " %s\n", name);
 		root_fail(spec, bd, r);
 	}
 	kprintf(KERN_INFO "VFS: Mounted root (%s filesystem)%s on device %u:%u.\n", type,

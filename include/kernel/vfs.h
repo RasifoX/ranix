@@ -443,6 +443,8 @@ typedef struct vfs_inode {
     uint32_t     i_flags;   /* S_* below: the generic inode flags (Linux inode->i_flags), set by the filesystem */
     uint32_t     fsflags;   /* FS_*_FL as a filesystem with no disk keeps them (tmpfs: shmem fsflags) */
     dev_t        rdev;
+    uint32_t     sdev;      /* its st_dev (SDEV_MKDEV form) where one filesystem has several, as
+                             * the subvolumes of btrfs; 0: its mount's */
     vfs_iops_t  *iops;
     vfs_fops_t  *fops;
     void        *priv;      /* filesystem-private data */
@@ -577,6 +579,8 @@ typedef struct vfs_mount {
     int                pin_root;      /* root belongs to another mount's tree (session views) */
     int                ro_lock;       /* read-only for good: no remount may lift it. MNT_RO_FS: its
                                        * filesystem is only ever read, and one that asks is told */
+    const char        *fs_opts;       /* the filesystem's own options, comma separated, while its
+                                       * mount function runs; NULL: none */
     char               mnt_path[256]; /* absolute mountpoint path, for flag/fstype lookup */
     const void        *path_root;     /* the root mnt_path was written from (mount(2), MS_MOVE,
                                        * pivot_root): mountinfo shows mnt_path to the tasks with
@@ -678,9 +682,11 @@ int        vfs_mount(const char *path, const char *fstype, void *data);
 int        vfs_mount_flags(const char *path, const char *fstype, void *data, unsigned long flags);
 int        vfs_mount_src(const char *path, const char *fstype, void *data, unsigned long flags,
                          const char *source);   /* source: what /proc/mounts shows, NULL: default */
+int        vfs_mount_opts(const char *path, const char *fstype, void *data, unsigned long flags,
+                          const char *source, const char *opts);
 int        vfs_remount(const char *path, unsigned long flags, const char *opts);   /* opts: the filesystem's own, or NULL */
-int        vfs_mount_root(const char *fstype, void *data, unsigned long flags,
-                          const char *source);   /* root=: the disk becomes /, boot only */
+int        vfs_mount_root(const char *fstype, void *data, unsigned long flags, const char *source,
+                          const char *opts);   /* root=: the disk becomes /, boot only */
 void vfs_file_accessed(struct vfs_file *f);   /* a read moves its atime (relatime etc.) */
 unsigned long vfs_path_mnt_flags(const char *path);   /* MS_* of the mount covering path */
 unsigned long vfs_parent_mnt_flags(const char *path);   /* the mount holding path's last name */
@@ -723,7 +729,7 @@ mnt_namespace_t *nsfile_to_mnt(struct vfs_file *f);
 int              vfs_move_mount(const char *src, const char *target);   /* MS_MOVE */
 /* The new mount API's detached mounts (kernel/sys/syscall_mountapi.c) */
 vfs_mount_t     *vfs_mount_new_detached(const char *fstype, void *data, unsigned long flags,
-                                         const char *source, int *err);   /* fsconfig CMD_CREATE: data as mount(2)'s fill; *err -EBUSY: the disk is another's */
+                                         const char *source, const char *opts, int *err);   /* fsconfig CMD_CREATE: data as mount(2)'s fill; *err why not, -EBUSY: the disk is another's */
 vfs_mount_t     *vfs_mount_clone_detached(const char *path, unsigned long flags);   /* open_tree CLONE */
 vfs_mount_t     *vfs_mount_clone_detached_at(vfs_dentry_t *d, unsigned long flags);
 int              vfs_mount_fd(vfs_mount_t *m, int cloexec);   /* an O_PATH fd on its root */
@@ -1081,7 +1087,8 @@ void    vfs_inode_free_xattrs(vfs_inode_t *in);
 
 /* A filesystem type. fill makes a mount of it: 0, or -errno, which mount(2)
  * gives its caller (-1, no reason, is EINVAL). data is the block device of an
- * FS_ON_DISK type, the option string of another, or NULL without options. */
+ * FS_ON_DISK type, whose options are mnt->fs_opts, the option string of
+ * another, or NULL without options. */
 #define FS_ON_DISK 1   /* its source names a block device */
 typedef struct vfs_fstype {
 	const char        *name;
@@ -1092,6 +1099,7 @@ typedef struct vfs_fstype {
 void vfs_register_fstype(vfs_fstype_t *ft);   /* ft is kept: a static */
 void vfs_register_fs(const char *name, int (*fill)(vfs_mount_t *, void *));   /* a type with no properties */
 int  vfs_fstype_props(const char *name);      /* FS_*, or -ENODEV: this kernel has no such type */
+uint32_t vfs_sdev_new(void);   /* a device number of its own (major 0), as a filesystem on no disk has */
 int  vfs_file_is_socket(vfs_file_t *f);          /* sys/syscall_net.c */
 /* A socket that is no stream: what is to be one message is written in one piece,
  * and what a read has no room for is gone. splice and sendfile make messages of
