@@ -623,6 +623,8 @@ typedef struct vfs_mount {
                                        * the entry readable but, as on Linux, do not keep it mounted */
     uint32_t           writers;       /* of those, open for writing: a read-only remount is EBUSY */
     int                gone;          /* out of its table; the last of files frees it */
+    int                left;          /* taken out of its table (vfs_lock): root and priv are not its
+                                       * own any more, though who holds it may still look at the rest */
     int                detached;      /* made by fsmount/open_tree, in no table yet: the files
                                        * that name it keep it, the last one takes the filesystem
                                        * with it unless move_mount attached it meanwhile */
@@ -751,10 +753,11 @@ int              vfs_move_mount(const char *src, const char *target);   /* MS_MO
 vfs_mount_t     *vfs_mount_new_detached(const char *fstype, void *data, unsigned long flags,
                                          const char *source, const char *opts, int *err);   /* fsconfig CMD_CREATE: data as mount(2)'s fill; *err why not, -EBUSY: the disk is another's */
 vfs_mount_t     *vfs_mount_clone_detached(const char *path, unsigned long flags);   /* open_tree CLONE */
-vfs_mount_t     *vfs_mount_clone_detached_at(vfs_dentry_t *d, unsigned long flags);
+vfs_mount_t     *vfs_mount_clone_detached_of(vfs_mount_t *m, int *err);   /* the same of a held mount */
 int              vfs_mount_fd(vfs_mount_t *m, int cloexec);   /* an O_PATH fd on its root */
 int              vfs_mount_attach(vfs_mount_t *m, const char *target);   /* move_mount of a detached one */
 vfs_mount_t     *vfs_mount_rooted(const char *path);   /* the mount path is the root of, held; NULL none */
+vfs_mount_t     *vfs_file_mount_hold(struct vfs_file *f);   /* the mount f is the root of, held; NULL none */
 void             vfs_mount_hold(vfs_mount_t *m);
 void             vfs_mount_put(vfs_mount_t *m);        /* a detached one goes with its last holder */
 void             vfs_mount_ctx_hold(vfs_mount_t *m);   /* a hold already taken becomes a context's */

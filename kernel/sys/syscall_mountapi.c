@@ -408,9 +408,7 @@ static vfs_mount_t *mountapi_fd_mount(int dfd, const char *upath, int empty_ok, 
 	if (e <= 0 || dfd == AT_FDCWD) return NULL;
 	vfs_file_t *f = fget_raw(task_current()->fds, dfd);
 	if (!f) { *err = -EBADF; return NULL; }
-	vfs_mount_t *m = f->mnt;
-	if (m && m->root && m->root->inode == f->inode && !m->gone) vfs_mount_hold(m);
-	else m = NULL;
+	vfs_mount_t *m = vfs_file_mount_hold(f);
 	fput(f);
 	return m;
 }
@@ -481,10 +479,9 @@ static long sys_open_tree(int dfd, const char *upath, unsigned int flags)
 		if (!(flags & OPEN_TREE_CLONE)) { r = vfs_mount_fd(fm, cloexec); vfs_mount_put(fm); return r; }
 		int ar = mount_api_allowed();
 		if (!ar && fm->unbindable) ar = -EINVAL;
-		vfs_mount_t *m = ar ? NULL : vfs_mount_clone_detached_at(fm->root, fm->flags);
+		vfs_mount_t *m = ar ? NULL : vfs_mount_clone_detached_of(fm, &ar);
 		vfs_mount_put(fm);
-		if (ar) return ar;
-		if (!m) return -ENOMEM;
+		if (!m) return ar;
 		vfs_mount_hold(m);
 		r = vfs_mount_fd(m, cloexec);
 		vfs_mount_put(m);
