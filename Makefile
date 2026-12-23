@@ -322,9 +322,10 @@ endif
 DOMAIN_IMAGES =
 DOMAIN_GATED_OFF = kernel/domain.c
 ifeq ($(CONFIG_DOMAIN)$(ARCH),yx86_64)
-    DOMAIN_IMAGES = selftest
+    DOMAIN_IMAGES = selftest virtio_net
     DOMAIN_GATED_OFF =
     SRCS_ARCH += arch/x86_64/domain.c
+    SRCS_DRIVERS += drivers/net/nic.c drivers/net/vnet.c
     SRCS_ARCH_ASM += arch/x86_64/domain_entry.S
 endif
 
@@ -1594,6 +1595,7 @@ hostpowertest:
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Itests/host_board -Iinclude tests/host_fdt.c kernel/fdt.c -o $(BUILD_DIR)/host/fdt && $(BUILD_DIR)/host/fdt
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Itests/host_board -Iinclude tests/host_pcisetup.c drivers/pci/setup.c -o $(BUILD_DIR)/host/pcisetup && $(BUILD_DIR)/host/pcisetup
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Itests/host_board -Iinclude tests/host_virtqueue.c drivers/virtio/queue.c kernel/lib/fwcheck.c -o $(BUILD_DIR)/host/virtqueue && $(BUILD_DIR)/host/virtqueue
+	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_vnet.c -o $(BUILD_DIR)/host/vnet && $(BUILD_DIR)/host/vnet
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_thermal.c drivers/thermal/thermal_policy.c -o $(BUILD_DIR)/host/thermal && $(BUILD_DIR)/host/thermal
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_lockwait.c kernel/lib/lockwait.c -o $(BUILD_DIR)/host/lockwait && $(BUILD_DIR)/host/lockwait
 	cc -std=gnu11 -Wall -Wextra -Wno-format -DHOST_TEST -I. -Iinclude tests/host_kfmt.c kernel/lib/kfmt.c kernel/lib/kout.c -o $(BUILD_DIR)/host/kfmt && $(BUILD_DIR)/host/kfmt

@@ -151,6 +151,12 @@ typedef struct netdev {
     int       (*tx)(struct netdev *, skb_t *);
     void      (*tx_tell)(struct netdev *);  /* the card hears of the frames tx() put on its ring and
                                              * net_tx_hold() said to leave; NULL: tx() leaves none */
+    /* tx() only queues the frame, and this has the driver take what is queued:
+     * called with no lock held and interrupts on, once for all a send left.
+     * NULL: tx() gives it to the device itself. */
+    int       (*flush)(struct netdev *);
+    volatile int tx_due;                  /* frames wait for flush() */
+    struct netdev *flush_next;            /* the next one with a flush() */
     void      (*poll)(struct netdev *);   /* hardware poll, set by driver; called by net_poll alone, one CPU at a time */
     int       (*link_check)(struct netdev *); /* 1=carrier up, 0=down; NULL=always up */
     void      (*admin)(struct netdev *, int up); /* root set it up or down; NULL: nothing to do */
@@ -169,6 +175,7 @@ typedef struct netdev {
     uint32_t    dns;                      /* the DNS server its last lease gave, 0 none
                                            * (/proc/net/pnp, host byte order) */
     void       *priv;
+    struct nic *nic;          /* its driver is one that can move (drivers/net/nic.c) */
     struct wifi_if *wif;      /* an 802.11 interface's core state (kernel/net/wifi.c), NULL: wired */
     const char *driver;       /* its driver's name where that is not the PCI function's (a
                                * virtio card: "virtio_net" on a "virtio-pci" function) */
@@ -315,6 +322,15 @@ void netdev_rx_drop(netdev_t *dev);              /* driver discarded a frame */
 void netdev_count_tx(netdev_t *dev, uint32_t len);
 /* Every frame leaves through here, not dev->tx: this is what counts it. */
 int  netdev_tx(netdev_t *dev, skb_t *skb);
+/* From now on dev's tx() only queues. For a card, which never goes. */
+void netdev_set_flush(netdev_t *dev, int (*flush)(netdev_t *));
+/* Frames this task sent and a driver only queued go to their device now. Where
+ * a sender has let go of its locks, before it waits for an answer; the end of a
+ * system call does it too. */
+void net_tx_flush(void);
+#define NET_TX_BATCH 32   /* a long send stops for it this often: 45 KB for one crossing and one doorbell */
+/* Run fn(arg) in the net thread, while no poll is on, and wait for it: its answer */
+int  net_thread_run(int (*fn)(void *), void *arg);
 skb_t *netdev_rx_dequeue(netdev_t *dev);
 void netdev_rx_claim(netdev_t *dev, int on);     /* on: the caller empties dev's RX queue, not net_poll */
 

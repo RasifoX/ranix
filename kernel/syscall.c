@@ -1633,6 +1633,7 @@ void syscall_handle(arch_context_t *ctx)
 		kprintf(KERN_WARN "syscall %ld: kernel buffer kind left set\n", n);
 		task_current()->fop_kbuf = BUF_USER;
 	}
+	if (task_current()->net_tx_due) net_tx_flush();
 	task_current()->in_syscall = 0;
 	ptrace_stop_check(ctx, 1);
 }

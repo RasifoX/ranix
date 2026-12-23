@@ -468,6 +468,7 @@ typedef struct process {
 	uint8_t         pcb_dead;      /* proc_reap tore the PCB down; the last proc_put frees it */
 	uint8_t         net_lo_inline; /* a send that drains its own loopback frames (net_lo_drain) */
 	uint8_t         net_lo_pending;/* it left some on a loopback queue, the RX thread not woken */
+	uint8_t         net_tx_due;    /* frames it left with a driver that waits to be run (net_tx_flush), 255 for more */
 
 	/* ── hung-task detector (khungtaskd) ──────────────────────── */
 	uint8_t         hung_watch;        /* 1 = an uninterruptible block the detector must time out */

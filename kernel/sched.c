@@ -1461,6 +1461,10 @@ void schedule(void)
 			}
 		}
 	}
+	if (task_current()->net_tx_due && task_current()->state != PROC_RUNNING) {
+		task_current()->net_tx_due = 0;   /* it waits (or ends), maybe for the answer to frames nobody has sent yet */
+		net_rx_wake();
+	}
 	uint64_t f = spin_lock_irq(&sched_lock);
 	process_t *prev = task_current();
 

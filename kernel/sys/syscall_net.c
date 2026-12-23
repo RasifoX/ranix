@@ -276,8 +276,10 @@ static long tcp_stream_tx(socket_t *s, const void *buf, size_t len, int nonblock
             int rc = tcp_send(s, kbuf + off, n - off > 65535 ? 65535 : (uint16_t)(n - off));
             self->net_lo_inline = 0;
             net_lo_drain();     /* before any wait: the peer's ACK comes from this drain */
+            if (self->net_tx_due >= NET_TX_BATCH) net_tx_flush();
             if (rc == -11) {
                 if (nonblock) { err = -11; break; }
+                net_tx_flush();   /* nor does an ACK come for frames still here */
                 err = tcp_send_wait(s);
                 if (err) break;
                 continue;

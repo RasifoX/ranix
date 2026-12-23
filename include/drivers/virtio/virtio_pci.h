@@ -50,6 +50,8 @@ typedef struct {
 	uint32_t notify_mul;
 	uint32_t notify_len;           /* bytes mapped at notify */
 	uint32_t device_len;           /* and at device */
+	uint32_t common_len;           /* and at common */
+	uint64_t common_phys, notify_phys, device_phys;   /* where each is, for a driver that maps them itself */
 	uint64_t features;             /* what both sides agreed on */
 	int      irq;                  /* the queues' interrupt has a vector (virtio_pci_irq) */
 } virtio_pci_t;
@@ -57,6 +59,9 @@ typedef struct {
 /* Find the first modern PCI function of virtio device type `type` (16 = GPU)
  * and map its registers. 0 on success. */
 int  virtio_pci_find(uint16_t type, virtio_pci_t *vp);
+/* The same for the function vp->bus, dev, fn, whatever its id: a transitional
+ * device (0x1000 to 0x103f) has the modern registers as well. */
+int  virtio_pci_open(virtio_pci_t *vp);
 /* Reset, then offer `want` (VIRTIO_F_VERSION_1 is always added). 0 when the
  * device accepted; vp->features holds the result. */
 int  virtio_pci_start(virtio_pci_t *vp, uint64_t want);

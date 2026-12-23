@@ -18,6 +18,7 @@
 #include <kernel/mm/heap.h>
 #include <kernel/kprintf.h>
 #include <kernel/proc.h>
+#include <kernel/domain.h>
 #include <kernel/sync.h>
 #include <kernel/capabilities.h>
 #include <kernel/user_namespace.h>
@@ -26,7 +27,6 @@
 #include <kernel/time.h>
 #include <kernel/sleep.h>
 #include <kernel/rootfs.h>
-#include <kernel/cmdline.h>
 #include <kernel/cmdline.h>
 #include <kernel/vfs.h>
 
@@ -438,6 +438,18 @@ void netdev_count_tx(netdev_t *dev, uint32_t len)
     atomic_fetch_add64(&dev->tx_bytes, len);
 }
 
+/* A frame waits in dev's queue for its driver to be run. Here and now if this
+ * task may; with a lock held, when the send has let go of it (net_tx_flush);
+ * from an interrupt (a retransmission), by the net thread. */
+static void netdev_flush_soon(netdev_t *dev)
+{
+    if (domain_enterable()) { dev->flush(dev); return; }
+    __atomic_store_n(&dev->tx_due, 1, __ATOMIC_RELEASE);
+    process_t *t = task_current();
+    if (!t || !t->pid || in_irq_ctx()) net_rx_wake();
+    else if (t->net_tx_due < 255) t->net_tx_due++;
+}
+
 int netdev_tx(netdev_t *dev, skb_t *skb)
 {
     if (dev->admin_down) {                /* root took it down: nothing leaves */
@@ -450,7 +462,33 @@ int netdev_tx(netdev_t *dev, skb_t *skb)
     int rc = dev->tx(dev, skb);
     if (rc < 0) atomic_fetch_add64(&dev->tx_dropped, 1);
     else        netdev_count_tx(dev, len);
+    if (rc >= 0 && dev->flush) netdev_flush_soon(dev);
     return rc;
+}
+
+/* The devices with a flush(). Not found through devs[]: a device that leaves it is
+ * freed once the poller's walk is over, and senders walk here beside the poller. */
+static netdev_t *flushers;
+
+void netdev_set_flush(netdev_t *dev, int (*flush)(netdev_t *))
+{
+    uint64_t f = spin_lock_irq(&devs_lock);
+    dev->flush_next = flushers;
+    __atomic_store_n(&dev->flush, flush, __ATOMIC_RELEASE);
+    __atomic_store_n(&flushers, dev, __ATOMIC_RELEASE);
+    spin_unlock_irq(&devs_lock, f);
+}
+
+static void net_tx_flush_all(void)
+{
+    task_current()->net_tx_due = 0;
+    for (netdev_t *d = __atomic_load_n(&flushers, __ATOMIC_ACQUIRE); d; d = d->flush_next)
+        if (d->tx_due && __atomic_exchange_n(&d->tx_due, 0, __ATOMIC_ACQ_REL)) d->flush(d);
+}
+
+void net_tx_flush(void)
+{
+    if (task_current()->net_tx_due) net_tx_flush_all();
 }
 
 /* A frame to one of our own addresses: it turns round here without a driver.
@@ -657,6 +695,41 @@ void net_rx_wake(void)
 
 static void net_link_thread(void);   /* carrier hotplug watcher, defined below */
 
+/* Work for the net thread (net_thread_run): one at a time */
+static mutex_t net_work_lock = MUTEX_INIT;
+static struct { int (*volatile fn)(void *); void *arg; int ret; } net_work;
+
+int net_thread_run(int (*fn)(void *), void *arg)
+{
+    mutex_lock(&net_work_lock);
+    net_work.arg = arg;
+    __atomic_store_n(&net_work.fn, fn, __ATOMIC_RELEASE);
+    net_rx_wake();
+    while (__atomic_load_n(&net_work.fn, __ATOMIC_ACQUIRE)) task_sleep_until(kernel_ticks + 1);
+    int r = net_work.ret;
+    mutex_unlock(&net_work_lock);
+    return r;
+}
+
+/* No poll runs meanwhile: this holds the place of one */
+static void net_work_run(void)
+{
+    if (!__atomic_load_n(&net_work.fn, __ATOMIC_ACQUIRE)) return;
+    for (;;) {
+        uint64_t f = spin_lock_irq(&net_poll_lock);
+        int busy = net_poll_busy;
+        net_poll_busy = 1;
+        spin_unlock_irq(&net_poll_lock, f);
+        if (!busy) break;
+        task_sleep_until(kernel_ticks + 1);
+    }
+    net_work.ret = net_work.fn(net_work.arg);
+    uint64_t f = spin_lock_irq(&net_poll_lock);
+    net_poll_busy = 0;
+    spin_unlock_irq(&net_poll_lock, f);
+    __atomic_store_n(&net_work.fn, NULL, __ATOMIC_RELEASE);
+}
+
 static void net_rx_thread(void)
 {
     stack_check();   /* every kernel thread starts this way (arch_context_init) */
@@ -665,7 +738,9 @@ static void net_rx_thread(void)
         uint64_t f = spin_lock_irq(&net_rx_lock);
         net_rx_pending = 0;
         spin_unlock_irq(&net_rx_lock, f);
+        net_work_run();
         net_poll();
+        net_tx_flush_all();   /* answers to what came in, and frames an interrupt or a sleeper left */
         f = spin_lock_irq(&net_rx_lock);
         if (net_rx_pending) {
             spin_unlock_irq(&net_rx_lock, f);

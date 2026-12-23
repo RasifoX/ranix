@@ -34,6 +34,9 @@ int  pci_msi_attach(uint8_t bus, uint8_t dev, uint8_t fn, irq_handler_t h, const
 /* The same for one entry of its MSI-X table; the shared interrupt line goes off. */
 int  pci_msix_attach(uint8_t bus, uint8_t dev, uint8_t fn, uint32_t entry, irq_handler_t h, const char *name);
 void pci_msix_detach(uint8_t bus, uint8_t dev, uint8_t fn, int vec);   /* vec is what attach gave; after the last one the function is back on its line */
+/* Where that table is; 0 when there is one. Whoever can write it can have any
+ * interrupt sent: a driver outside the kernel is not given its page. */
+int  pci_msix_table(uint8_t bus, uint8_t dev, uint8_t fn, uint64_t *phys, uint32_t *bytes);
 void irq_enable(void);
 void irq_disable(void);
 uint64_t irq_save(void);

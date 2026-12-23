@@ -622,7 +622,7 @@ long domains_command(const char *cmd, size_t len)
 	return mover ? mover(name, out) : -ENODEV;
 }
 
-/* ── tests (userspace/test_domain.c) ──────────────────────── */
+/* ── tests (userspace/test_domain.c, test_nicmove.c) ──────── */
 
 /* An operation in d as soon as it runs and nobody is inside */
 static long test_call(domain_t *d, uint32_t op, uint64_t arg)

@@ -21,6 +21,7 @@
 #include <kernel/lib/string.h>
 #include <kernel/pstore.h>
 #include <kernel/init.h>
+#include <kernel/config.h>
 #include <asm/cpu.h>
 #include <asm/kvm.h>
 #include <kernel/sound.h>
@@ -104,6 +105,7 @@ void board_drivers_register(void)
 	INITCALL(uhci_init);           /* USB 1.1 keyboards and mice (ICH, PIIX, VIA) */
 	INITCALL(nvme_init);
 	INITCALL(virtio_net_pci_init);
+	if (IS_ENABLED(CONFIG_DOMAIN)) INITCALL(nic_init);
 	INITCALL(rtl8168_init);
 	INITCALL(e1000_init);          /* Intel 8254x: QEMU's and VirtualBox's default NIC */
 	INITCALL(hda_init);

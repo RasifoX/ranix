@@ -84,18 +84,28 @@ static struct msix_func *msix_known(uint8_t bus, uint8_t dev, uint8_t fn)
 	return m;
 }
 
-static struct msix_func *msix_map(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t cap)
+int pci_msix_table(uint8_t bus, uint8_t dev, uint8_t fn, uint64_t *phys, uint32_t *bytes)
 {
+	uint8_t cap = pci_find_cap(bus, dev, fn, PCI_CAP_MSIX);
+	if (!cap) return -1;
 	uint32_t where = pci_read32(bus, dev, fn, cap + MSIX_TABLE), off = where & ~MSIX_TABLE_BAR, flags;
-	uint32_t entries = (pci_read16(bus, dev, fn, cap + MSIX_CTRL) & MSIX_CTRL_LAST) + 1u;
-	uint32_t bytes = entries * MSIX_ENTRY_WORDS * (uint32_t)sizeof(uint32_t);
 	uint64_t bar, size;
+	*bytes = ((pci_read16(bus, dev, fn, cap + MSIX_CTRL) & MSIX_CTRL_LAST) + 1u) * MSIX_ENTRY_WORDS * (uint32_t)sizeof(uint32_t);
 	if (pci_func_resource(pci_func_index(bus, dev, fn), (int)(where & MSIX_TABLE_BAR), &bar, &size, &flags)
-	    || !(flags & PCI_RES_MEM) || size < bytes || off > size - bytes) return NULL;
+	    || !(flags & PCI_RES_MEM) || size < *bytes || off > size - *bytes) return -1;
+	*phys = bar + off;
+	return 0;
+}
+
+static struct msix_func *msix_map(uint8_t bus, uint8_t dev, uint8_t fn)
+{
+	uint64_t at;
+	uint32_t bytes;
+	if (pci_msix_table(bus, dev, fn, &at, &bytes)) return NULL;
 	struct msix_func *m = kmalloc(sizeof(*m));
 	if (!m) return NULL;
-	*m = (struct msix_func){ .entries = entries, .bus = bus, .dev = dev, .fn = fn,
-		.table = ioremap(bar + off, bytes, VM_READ | VM_WRITE | VM_NOCACHE | VM_DEVICE) };
+	*m = (struct msix_func){ .entries = bytes / (MSIX_ENTRY_WORDS * (uint32_t)sizeof(uint32_t)), .bus = bus, .dev = dev, .fn = fn,
+		.table = ioremap(at, bytes, VM_READ | VM_WRITE | VM_NOCACHE | VM_DEVICE) };
 	if (!m->table) { kfree(m); return NULL; }
 	uint64_t f = spin_lock_irq(&msix_lock);
 	m->next = msix_funcs;
@@ -109,7 +119,7 @@ int pci_msix_attach(uint8_t bus, uint8_t dev, uint8_t fn, uint32_t entry, irq_ha
 	uint8_t cap = pci_find_cap(bus, dev, fn, PCI_CAP_MSIX);
 	if (!cap) return -1;
 	struct msix_func *m = msix_known(bus, dev, fn);
-	if (!m) m = msix_map(bus, dev, fn, cap);
+	if (!m) m = msix_map(bus, dev, fn);
 	if (!m || entry >= m->entries) return -1;
 	volatile uint32_t *t = m->table + entry * MSIX_ENTRY_WORDS;
 	if (m->used && !(t[3] & MSIX_ENTRY_MASKED)) return -1;   /* taken */

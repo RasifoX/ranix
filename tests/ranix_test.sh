@@ -38,6 +38,8 @@ check "c-smpbringup"  "OK" "$(timeout 60 /bin/test_smpbringup 2>&1 | last)"
 
 # ── code the kernel runs outside itself, stopped in every way it knows (docs/DOMAINS.md)
 check "c-domain"      "OK" "$(timeout 90 /bin/test_domain 2>&1 | last)"
+# eth0's driver out of the kernel and back, and ended in every way on both sides, under four TCP connections
+check "c-nicmove"     "OK" "$(timeout 120 /bin/test_nicmove 2>&1 | last)"
 
 # ── 1. echo / printf ──────────────────────────────────────────
 check "c-rthdrsplice"      "OK"                 "$(timeout 60 /bin/test_rthdrsplice 2>&1 | last)"

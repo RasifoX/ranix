@@ -78,7 +78,7 @@ static uint64_t bar_addr(virtio_pci_t *v, int n)
 /* map the register block a vendor capability at config offset `cap` describes,
  * at least min bytes of it; its length in *lenp: every access past the
  * mapping is checked against it */
-static volatile uint8_t *cap_map(virtio_pci_t *v, uint8_t cap, uint32_t min, uint32_t *lenp)
+static volatile uint8_t *cap_map(virtio_pci_t *v, uint8_t cap, uint32_t min, uint32_t *lenp, uint64_t *physp)
 {
 	uint8_t bar = (uint8_t)(pci_read32(v->bus, v->dev, v->fn, (uint8_t)(cap + 4)) & 0xFF);
 	uint32_t off = pci_read32(v->bus, v->dev, v->fn, (uint8_t)(cap + 8));
@@ -87,6 +87,7 @@ static volatile uint8_t *cap_map(virtio_pci_t *v, uint8_t cap, uint32_t min, uin
 	*lenp = len;
 	uint64_t base = bar_addr(v, bar);
 	if (!base) return NULL;
+	*physp = base + off;
 	return ioremap(base + off, len, VM_READ | VM_WRITE | VM_NOCACHE | VM_DEVICE);
 }
 
@@ -94,6 +95,11 @@ int virtio_pci_find(uint16_t type, virtio_pci_t *v)
 {
 	memset(v, 0, sizeof(*v));
 	if (pci_find(0x1AF4, (uint16_t)(0x1040 + type), &v->bus, &v->dev, &v->fn)) return -1;
+	return virtio_pci_open(v);
+}
+
+int virtio_pci_open(virtio_pci_t *v)
+{
 	if (!(pci_read16(v->bus, v->dev, v->fn, 0x06) & 0x10)) return -1;   /* no capability list */
 	uint16_t cmd = pci_read16(v->bus, v->dev, v->fn, PCI_COMMAND);
 	/* polled, so the INTx line stays off: nobody would read the ISR to lower it,
@@ -104,11 +110,10 @@ int virtio_pci_find(uint16_t type, virtio_pci_t *v)
 		uint32_t h = pci_read32(v->bus, v->dev, v->fn, cap);
 		if ((h & 0xFF) == PCI_CAP_VNDR) {
 			uint8_t t = (uint8_t)(h >> 24);
-			uint32_t len;
-			if (t == CAP_COMMON && !v->common) v->common = cap_map(v, cap, C_QDEVICE + 8, &len);
-			else if (t == CAP_DEVICE && !v->device) v->device = cap_map(v, cap, 1, &v->device_len);
+			if (t == CAP_COMMON && !v->common) v->common = cap_map(v, cap, C_QDEVICE + 8, &v->common_len, &v->common_phys);
+			else if (t == CAP_DEVICE && !v->device) v->device = cap_map(v, cap, 1, &v->device_len, &v->device_phys);
 			else if (t == CAP_NOTIFY && !v->notify) {
-				v->notify = cap_map(v, cap, 2, &v->notify_len);
+				v->notify = cap_map(v, cap, 2, &v->notify_len, &v->notify_phys);
 				v->notify_mul = pci_read32(v->bus, v->dev, v->fn, (uint8_t)(cap + 16));
 			}
 		}
@@ -120,6 +125,7 @@ int virtio_pci_find(uint16_t type, virtio_pci_t *v)
 }
 #else
 int virtio_pci_find(uint16_t type, virtio_pci_t *v) { (void)type; memset(v, 0, sizeof(*v)); return -1; }
+int virtio_pci_open(virtio_pci_t *v) { (void)v; return -1; }
 #endif
 
 int virtio_pci_start(virtio_pci_t *v, uint64_t want)

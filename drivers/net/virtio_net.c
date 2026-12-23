@@ -15,6 +15,8 @@
 #include <drivers/irqchip/irqchip.h>
 #include <asm/mmu.h>
 #include <kernel/lib/fwcheck.h>
+#include <kernel/time.h>
+#include <drivers/net/virtio_net.h>
 
 #if defined(__x86_64__)
 #include <kernel/pci.h>
@@ -179,6 +181,7 @@ typedef struct {
     uint16_t       qsz, slots, nfree, last;
     uint16_t       told;   /* the avail index the device was last told of */
     uint8_t        event;  /* VNET_F_EVENT_IDX was agreed */
+    uint8_t        gone;   /* the device has another driver now: nothing more goes on the ring */
     void         (*notify)(void *card);   /* the transport's */
     void          *card;
 } vnet_txq_t;
@@ -254,14 +257,17 @@ static void vnet_txq_tell(vnet_txq_t *q)
     if (notify) q->notify(q->card);
 }
 
+#define VNET_GONE 2
 /* skb goes on the ring with a hdr-byte header before it, and the device is told
- * unless vnet_txq_tell is to come. 0, or -1 when it was dropped. */
+ * unless vnet_txq_tell is to come. 0, or -1 when it was dropped. VNET_GONE: the
+ * device has another driver, and skb is still the caller's. */
 static int vnet_txq_put(vnet_txq_t *q, skb_t *skb, uint32_t hdr)
 {
     if (skb->len + VNET_HDR_SZ > VNET_BUF_SZ) { skb_free(skb); return -1; }
     int hold = net_tx_hold();
     for (int i = 0; i < VNET_TX_SPINS; i++) {
         uint64_t f = spin_lock_irq(&q->lock);
+        if (q->gone) { spin_unlock_irq(&q->lock, f); return VNET_GONE; }
         skb_t *done = vnet_txq_done(q);
         int room = q->nfree > 0;
         if (room) {
@@ -585,6 +591,7 @@ void virtio_net_init(void)
 /* One virtio-net PCI function: its queues (VNET_Q_PCI receive buffers), its netdev. */
 typedef struct {
     uint16_t       iobase;
+    int            msix;     /* the receive queue's vector; -1: the shared line */
     uint32_t       irq;
     vnet_rxq_t     rx;
     vnet_txq_t     tx;
@@ -600,7 +607,8 @@ static void vnet_pci_tx_notify(void *card)
 static int vnet_pci_tx(netdev_t *dev, skb_t *skb)
 {
     vnet_pci_priv_t *p = (vnet_pci_priv_t *)dev->priv;
-    return vnet_txq_put(&p->tx, skb, p->rx.hdr);
+    int r = vnet_txq_put(&p->tx, skb, p->rx.hdr);
+    return r == VNET_GONE ? dev->tx(dev, skb) : r;   /* the driver that has the device now */
 }
 
 static void vnet_pci_tx_tell(netdev_t *dev) { vnet_txq_tell(&((vnet_pci_priv_t *)dev->priv)->tx); }
@@ -625,19 +633,19 @@ static void vnet_pci_irq_handler(void *arg)
 /* The receive queue gets a message of its own (virtio 1.x 4.1.5.1) instead of
  * the shared line, whose every interrupt costs a read of the ISR and the
  * interrupt controller's acknowledgement, all of them exits to the host. Before
- * the device runs: 1 when it has it, 0 when it is left to the line. */
+ * the device runs: the vector, or -1 when it is left to the line. */
 static int vnet_pci_msix(vnet_pci_priv_t *p, uint8_t bus, uint8_t devn, uint8_t fn)
 {
     int vec = pci_msix_attach(bus, devn, fn, VNET_MSIX_RX, net_rx_wake, "virtio-net");
-    if (vec < 0) return 0;
+    if (vec < 0) return -1;
     outw((uint16_t)(p->iobase + VIO_MSIX_CONFIG), VIO_MSIX_NONE);
     outw((uint16_t)(p->iobase + VIO_QUEUE_SEL), 1);
     outw((uint16_t)(p->iobase + VIO_MSIX_QUEUE), VIO_MSIX_NONE);
     outw((uint16_t)(p->iobase + VIO_QUEUE_SEL), 0);
     outw((uint16_t)(p->iobase + VIO_MSIX_QUEUE), VNET_MSIX_RX);
-    if (inw((uint16_t)(p->iobase + VIO_MSIX_QUEUE)) == VNET_MSIX_RX) return 1;
+    if (inw((uint16_t)(p->iobase + VIO_MSIX_QUEUE)) == VNET_MSIX_RX) return vec;
     pci_msix_detach(bus, devn, fn, vec);   /* the device had no room for it */
-    return 0;
+    return -1;
 }
 
 /* Legacy PCI: QUEUE_SIZE is read-only, the driver takes the device's size.
@@ -717,7 +725,7 @@ static int vnet_pci_probe(const pci_fn_t *pf)
 
     for (int i = 0; i < 6; i++)   /* MSI-X moves it */
         dev->mac[i] = inb((uint16_t)(iobase + VIO_NET_MAC + i));
-    int msix = vnet_pci_msix(p, bus, devn, fn);
+    p->msix = vnet_pci_msix(p, bus, devn, fn);
 
     outb((uint16_t)(iobase + VIO_STATUS),
          VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_OK);
@@ -725,7 +733,7 @@ static int vnet_pci_probe(const pci_fn_t *pf)
     kprintf(KERN_INFO "virtio_net: pci iobase=0x%x mac=%02x:%02x:%02x:%02x:%02x:%02x%s\n",
             iobase,
             dev->mac[0], dev->mac[1], dev->mac[2],
-            dev->mac[3], dev->mac[4], dev->mac[5], msix ? " msi-x" : "");
+            dev->mac[3], dev->mac[4], dev->mac[5], p->msix >= 0 ? " msi-x" : "");
 
     vnet_rxq_fill(&p->rx);
     outw((uint16_t)(iobase + VIO_QUEUE_NOTIFY), 0);
@@ -741,13 +749,37 @@ static int vnet_pci_probe(const pci_fn_t *pf)
     net_register(dev);
 
     uint8_t line = (uint8_t)pci_read16(bus, devn, fn, PCI_INT_LINE);
-    if (!msix && line < 16) {
+    if (p->msix < 0 && line < 16) {
         p->irq = 0x20 + line;
         p->act = (irq_action_t){ .fn = vnet_pci_irq_handler, .arg = p, .name = "virtio-net" };
         irq_register_shared(p->irq, &p->act);
         irqchip_enable_irq(p->irq);
     }
     return 0;
+}
+
+int virtio_net_pci_owns(const netdev_t *dev) { return dev->tx == vnet_pci_tx; }
+
+/* Give dev's PCI function up for another driver (drivers/net/nic.c), whose tx()
+ * is dev's by now. In the net thread, no poll running. The device finishes what
+ * it was given to send, within reason, and what it has received is taken. */
+#define VNET_LAST_NS 10000000ULL
+void virtio_net_pci_release(netdev_t *dev)
+{
+    vnet_pci_priv_t *p = (vnet_pci_priv_t *)dev->priv;
+    uint64_t f = spin_lock_irq(&p->tx.lock);
+    p->tx.gone = 1;
+    spin_unlock_irq(&p->tx.lock, f);
+    dev->tx_tell = NULL;
+    vnet_pci_tx_notify(p);   /* who put the last frame on the ring may not have come to this yet */
+    uint64_t end = mono_ns() + VNET_LAST_NS;
+    do vnet_txq_reap(&p->tx); while (p->tx.nfree < p->tx.slots && mono_ns() < end);
+    outb((uint16_t)(p->iobase + VIO_STATUS), 0);    /* reset: it reads and writes no memory after this */
+    (void)inb((uint16_t)(p->iobase + VIO_STATUS));
+    int at = dev->sysfs_pci - 1;
+    pci_msix_detach((uint8_t)(at >> 8), (uint8_t)(at >> 3) & 31, (uint8_t)at & 7, p->msix);
+    vnet_pci_poll(dev);
+    for (uint16_t s = 0; s < p->tx.slots; s++) if (p->tx.skb[s]) { skb_free(p->tx.skb[s]); p->tx.skb[s] = NULL; }
 }
 
 void virtio_net_pci_init(void)
