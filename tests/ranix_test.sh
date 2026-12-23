@@ -494,6 +494,7 @@ check "mount-lists"       "1"  "$(mount 2>/dev/null | grep -c ' /proc ')"
 check "ps-lists"          "1"  "$([ -n "$(ps 2>/dev/null | grep -i pid)" ] && echo 1)"
 check "proc-version"      "1"  "$([ -f /proc/version ] && echo 1)"
 check "proc-net-dev"      "1"  "$([ -f /proc/net/dev ] && echo 1)"
+check "c-netdevcol"       "OK" "$(timeout 30 /bin/test_netdevcol 2>&1 | last)"
 check "proc-self-pid"     "1"  "$(awk '/^Pid:/{print ($2>0)?1:0}' /proc/self/status)"
 check "proc-tgid-eq-pid"  "1"  "$(awk '/^Pid:/{p=$2} /^Tgid:/{t=$2} END{print (p==t)?1:0}' /proc/self/status)"
 

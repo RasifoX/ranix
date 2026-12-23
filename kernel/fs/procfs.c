@@ -4390,6 +4390,14 @@ static void pb_u64col(pb_t *b, uint64_t v, int width)
 	pb_col(b, tmp, width);
 }
 
+/* A space and a column, so that a number wider than its column stays one of its
+ * own: a reader counts the fields of the line. */
+static void pb_u64field(pb_t *b, uint64_t v, int width)
+{
+	pb_char(b, ' ');
+	pb_u64col(b, v, width);
+}
+
 static int fill_net_dev(char *buf, size_t sz)
 {
 	pb_t b = {buf, sz};
@@ -4400,15 +4408,15 @@ static int fill_net_dev(char *buf, size_t sz)
 		if (!dev) break;
 		pb_col(&b, dev->name, 6);
 		pb_char(&b, ':');
-		pb_u64col(&b, dev->rx_bytes, 8);
-		pb_u64col(&b, dev->rx_packets, 8);
-		pb_u64col(&b, 0, 5);                 /* errs */
-		pb_u64col(&b, dev->rx_dropped, 5);
+		pb_u64field(&b, dev->rx_bytes, 7);
+		pb_u64field(&b, dev->rx_packets, 7);
+		pb_u64field(&b, 0, 4);               /* errs */
+		pb_u64field(&b, dev->rx_dropped, 4);
 		pb_str(&b, "    0     0          0         0");   /* fifo..multicast */
-		pb_u64col(&b, dev->tx_bytes, 9);
-		pb_u64col(&b, dev->tx_packets, 8);
-		pb_u64col(&b, 0, 5);                 /* errs */
-		pb_u64col(&b, dev->tx_dropped, 5);
+		pb_u64field(&b, dev->tx_bytes, 8);
+		pb_u64field(&b, dev->tx_packets, 7);
+		pb_u64field(&b, 0, 4);               /* errs */
+		pb_u64field(&b, dev->tx_dropped, 4);
 		pb_str(&b, "    0     0       0          0\n");   /* fifo..compressed */
 	}
 	return (int)(sz - b.rem);
