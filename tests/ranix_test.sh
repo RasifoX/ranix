@@ -733,6 +733,14 @@ if [ "$kvm_out" = "SKIP" ]; then
 else
     check "c-kvmhost" "OK"            "$kvm_out"
 fi
+# a page the guest reaches is the page its owner has: after a fork, mprotect, swap
+pin_out="$(timeout 90 /bin/test_pinwrite 2>&1)"
+if [ "$pin_out" = "SKIP" ]; then
+    echo "SKIP: c-pinwrite (no VMX)"
+else
+    [ "$(echo "$pin_out" | tail -1)" = "OK" ] || echo "$pin_out" | head -20
+    check "c-pinwrite" "OK"           "$(echo "$pin_out" | last)"
+fi
 check "c-peercred"    "OK"            "$(timeout 10 /bin/test_peercred 2>&1 | last)"
 check "c-peergroups"  "OK"            "$(timeout 30 /bin/test_peergroups 2>&1 | last)"
 check "c-inputsrc"     "OK"            "$(timeout 20 /bin/test_inputsrc 2>&1 </dev/null | last)"

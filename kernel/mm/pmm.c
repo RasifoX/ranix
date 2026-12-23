@@ -73,6 +73,17 @@ int pmm_maybe_pinned(uint64_t pa)
 	return pg && (pg->flags & PG_MANAGED) && __atomic_load_n(&pg->refcount, __ATOMIC_RELAXED) >= PMM_PIN_BIAS;
 }
 
+/* The mark is asked first: past 1023 processes that share it any page has the
+ * count of a pinned one, and none of those is one space's alone. */
+int pmm_must_stay(uint64_t pa)
+{
+	page_t *pg = paddr_to_page(pa);
+	if (!pg || !(pg->flags & PG_SOLE)) return 0;
+	if (pmm_maybe_pinned(pa)) return 1;
+	atomic_and32(&pg->flags, ~(uint32_t)PG_SOLE);
+	return 0;
+}
+
 int pmm_free(void *p)
 {
 	page_t *pg = paddr_to_page((uint64_t)p);

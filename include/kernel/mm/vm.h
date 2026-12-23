@@ -141,6 +141,9 @@ void        vm_init_kernel(uint64_t root_phys);
 void       *ioremap(uint64_t phys_addr, size_t size, uint32_t flags);
 int         vm_handle_fault(uint64_t vaddr, int is_write);   /* as from interrupts off: never sleeps */
 int         vm_handle_fault_irq(uint64_t vaddr, int is_write, int irqs_on);
+/* is_write besides 0 and 1: a read for a device that is to hold the page. Private
+ * memory becomes this space's own, as at a write, whether it may be written or not. */
+#define FAULT_OWN 2
 void        vm_fault_quiet(int on);   /* no error log for an expected kernel fault */
 int         vm_protect_page(vm_space_t *vs, uint64_t va);   /* the page there takes its region's rights */
 #define VM_REMOTE_WRITE 1

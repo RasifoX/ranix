@@ -37,6 +37,8 @@ _Static_assert(sizeof(page_t) == 16, "page_t is paid for every page of memory");
 #define PG_FREE       (1 << 7)   /* first page of a block on the buddy's free lists, of the order in PG_ORDER */
 #define PG_ORDER_SHIFT 8
 #define PG_ORDER      (15 << PG_ORDER_SHIFT)
+#define PG_SOLE       (1 << 12)  /* a private page one address space alone maps, though its count says more: a device
+                                  * holds it too (vm_pin_user_page). Off when it is shared, or goes to swap */
 
 extern page_t *mem_map;
 
@@ -56,6 +58,12 @@ void pmm_hold(void *page);
 void pmm_pin(void *page);
 void pmm_unpin(void *page);
 int  pmm_maybe_pinned(uint64_t paddr);
+/* Would a write to this private page be seen by somebody else's program? Then it
+ * goes to a copy. A device is not somebody else: it has the page its owner has. */
+static inline int pmm_shared(const page_t *pg) { return pg->refcount > 1 && !(pg->flags & PG_SOLE); }
+/* A page is about to be shared with a child, or to go to swap (its space's fault_lock
+ * held). 1: it stays as it is, a device holds it. 0: go on; PG_SOLE is off. */
+int  pmm_must_stay(uint64_t paddr);
 long pmm_free_block(uint64_t phys, int order);
 
 page_t *paddr_to_page(uint64_t paddr);
