@@ -397,6 +397,8 @@ static void dentry_set_parent(vfs_dentry_t *d, vfs_dentry_t *up)
 	spin_unlock_irq(&grave_lock, f);
 }
 
+static void inode_retire_if_idle(vfs_inode_t *in);
+
 static void grave_free(grave_t g)
 {
 	while (g.in) {
@@ -427,6 +429,7 @@ static void grave_free(grave_t g)
 		d->graved = 0;
 		int used = dentry_used(d);   /* taken up since: the last to let go brings it back */
 		if (!used && d->parent) dentry_let_go_up(d->parent);
+		if (!used && d->keeps && --d->inode->shown == 0 && d->inode->deferred_unlink) inode_retire_if_idle(d->inode);
 		spin_unlock_irq(&grave_lock, f);
 		if (!used) kfree(d);
 	}
@@ -580,7 +583,7 @@ static void inode_retire_if_idle(vfs_inode_t *in)
 		        ARCH_RETURN_ADDRESS(0), ARCH_RETURN_ADDRESS(1), ARCH_RETURN_ADDRESS(2));
 		return;
 	}
-	if (in->open_refs || in->in_grave) return;
+	if (in->open_refs || in->shown || in->in_grave) return;
 	in->in_grave = 1;
 	in->retired_by = ARCH_RETURN_ADDRESS(0);
 	in->grave_next = grave_new.in;
@@ -1068,6 +1071,31 @@ int vfs_dcache_shrink(int want)
 	return got;
 }
 
+static int dentry_tree_pinned(vfs_dentry_t *root);
+
+/* dentry_child_find for a walk: in a tree whose filesystem has others, the name may
+ * have gone through one of those, and its dentry here goes now that it is asked
+ * for. One a mount holds stays with the mount. Caller holds vfs_lock. */
+static vfs_dentry_t *dentry_child_live(vfs_dentry_t *parent, const char *name)
+{
+	vfs_dentry_t *d = dentry_child_find(parent, name);
+	if (!d || !d->keeps || !d->inode->deferred_unlink || dentry_tree_pinned(d)) return d;
+	dentry_let_go(d);
+	return NULL;
+}
+
+/* d, new in a tree its filesystem has more of, keeps in: the name can go through
+ * another tree, and that tree can go, and in is still what d names. Only what the
+ * filesystem frees itself: a copy lookup made is d's own. 0: in has no name left. */
+static int dentry_keep(vfs_dentry_t *d, vfs_inode_t *in)
+{
+	if (!d->shared || !in || in->lookup_copy || !in->iops || !in->iops->evict) return 1;
+	uint64_t f = spin_lock_irq(&grave_lock);
+	if (!in->deferred_unlink) { in->shown++; d->keeps = 1; }
+	spin_unlock_irq(&grave_lock, f);
+	return d->keeps;
+}
+
 static vfs_dentry_t *_dentry_create(vfs_dentry_t *parent, const char *name, vfs_inode_t *inode)
 {
 	/* The lookup that returned inode ran unlocked, so unlink may have overtaken
@@ -1101,6 +1129,9 @@ static vfs_dentry_t *_dentry_create(vfs_dentry_t *parent, const char *name, vfs_
 	d->graved = 0;
 	d->hnext  = NULL;
 	d->hpprev = NULL;
+	d->keeps  = 0;
+	d->shared = parent && parent->shared;
+	if (!dentry_keep(d, inode)) { kfree(d); return NULL; }
 
 	if (parent) {
 		/* full: make room among the oldest first, never under the new name */
@@ -1131,7 +1162,7 @@ vfs_dentry_t *vfs_dentry_create(vfs_dentry_t *parent, const char *name, vfs_inod
 	 * that drops the first, and later name a file that is gone or another file
 	 * that got its inode number. The one there wins; inode is then not taken
 	 * (the caller still owns it: dentry_adopt frees an uncached one). */
-	vfs_dentry_t *d = parent && !vfs_dentry_is_volatile(parent) ? dentry_child_find(parent, name) : NULL;
+	vfs_dentry_t *d = parent && !vfs_dentry_is_volatile(parent) ? dentry_child_live(parent, name) : NULL;
 	if (!d) d = _dentry_create(parent, name, inode);
 	spin_unlock_irq(&vfs_lock, f);
 	return d;
@@ -1309,12 +1340,12 @@ static vfs_dentry_t *name_ask(vfs_dentry_t *d, const char *name, uint64_t *f, vf
 		}
 		if (name_turn_take(&t, dir, name, f) != 0) { walk_fail(EINTR); break; }
 		turn = 1;
-		if ((child = dentry_child_find(d, name))) break;   /* one that waited before this did it */
+		if ((child = dentry_child_live(d, name))) break;   /* one that waited before this did it */
 	}
 	if (in && d->retired) {
 		*bare = in;
 	} else if (in) {
-		child = dentry_child_find(d, name);   /* another walk may have been quicker */
+		child = dentry_child_live(d, name);   /* another walk may have been quicker */
 		if (!child) child = _dentry_create(d, name, in);
 		if (!child || child->inode != in) vfs_inode_free(in);
 	}
@@ -1337,7 +1368,7 @@ static vfs_dentry_t *dentry_cache_new(vfs_dentry_t *parent, const char *name, vf
 	const char *key = name_key(parent->inode, name);
 	const name_bucket_t *b = name_bucket(parent->inode->i_sb, parent->inode->ino, key);
 	if (!parent->retired && b->ended == ended && !name_changing(b, parent->inode, key)) {
-		d = dentry_child_find(parent, name);   /* one dentry per name, as vfs_dentry_create */
+		d = dentry_child_live(parent, name);   /* one dentry per name, as vfs_dentry_create */
 		if (!d) d = _dentry_create(parent, name, in);
 	}
 	spin_unlock_irq(&vfs_lock, f);
@@ -1562,7 +1593,8 @@ void vfs_dentry_free_tree(vfs_dentry_t *root, int free_inodes)
 		while (d->child) d = d->child;
 		vfs_dentry_t *up = d == root ? NULL : d->parent;
 		dentry_unlink(d);
-		if (free_inodes && d->inode && !d->inode->static_inode) {   /* a fixed one stays, in other mounts too */
+		/* a fixed one stays, in other mounts too; one d keeps is its filesystem's to free */
+		if (free_inodes && d->inode && !d->inode->static_inode && !d->keeps) {
 			uint64_t g = spin_lock_irq(&grave_lock);
 			inode_to_grave(d->inode);
 			spin_unlock_irq(&grave_lock, g);
@@ -2403,7 +2435,7 @@ static vfs_dentry_t *walk_lookup(walk_t *w, const char *name)
 
 	/* look in dentry children first (skip if parent marks children volatile) */
 	if (!w->d_is_volatile && (!d->inode || !d->inode->no_cache))
-		child = dentry_child_find(d, name);
+		child = dentry_child_live(d, name);
 	if (child) {
 		lru_touch(child);
 		/* Found in dentry cache; free any prior volatile inode */
@@ -2993,7 +3025,7 @@ vfs_dentry_t *vfs_dentry_child(vfs_dentry_t *dir, const char *name)
 	vfs_inode_t *di = dir->inode;
 	if (!di || di->no_cache || !di->iops || !di->iops->lookup) return NULL;
 	uint64_t f = spin_lock_irq(&vfs_lock);
-	vfs_dentry_t *c = dentry_child_find(dir, name);
+	vfs_dentry_t *c = dentry_child_live(dir, name);
 	vfs_inode_t *in = NULL;
 	if (!c) c = name_ask(dir, name, &f, &in);
 	spin_unlock_irq(&vfs_lock, f);

@@ -457,6 +457,7 @@ typedef struct vfs_inode {
     void        *i_sb;      /* per-mount superblock (tmpfs/overlay); NULL otherwise */
     uint32_t     refcount;
     uint32_t     open_refs;       /* live open file descriptions referencing this inode */
+    uint32_t     shown;     /* dentries that keep it (vfs_dentry_t.keeps); under grave_lock */
     struct process *vol_task;     /* whose syscall-end list holds it (grave_lock), or NULL:
                                    * a free by any task takes it off that list */
     uint32_t     deferred_unlink; /* no name left; evict once out of every file and walk */
@@ -547,6 +548,9 @@ typedef struct vfs_dentry {
     struct vfs_dentry *next;     /* next sibling */
     uint32_t           pins;     /* mounts holding this dentry; unlink and umount refuse */
     uint32_t           retired;  /* waiting in the grave: a walk may still read it */
+    uint8_t            shared;   /* its filesystem has other trees that show the same inodes, each with
+                                  * dentries of its own (devtmpfs, mounted twice) */
+    uint8_t            keeps;    /* and so its inode stays as long as it does: counted in shown */
     struct vfs_dentry *grave_next;   /* its own link: next stays what a walker follows */
     struct vfs_dentry **pprev;   /* the link pointing here (parent->child or a sibling's next); NULL if in no list */
     struct vfs_dentry *lru_prev, *lru_next;   /* cache order, newest first; under vfs_lock */

@@ -1220,6 +1220,7 @@ int devfs_mount(vfs_mount_t *mnt, void *data)
 
 	vfs_dentry_t *root_dentry = vfs_dentry_create(NULL, "/", root_inode);
 	if (!root_dentry) { kfree(root_inode); return -1; }
+	root_dentry->shared = !session;   /* what was made in /dev is in every such mount */
 
 	mnt->root = root_dentry;
 	return vfs_simple_sb(mnt, NULL);
