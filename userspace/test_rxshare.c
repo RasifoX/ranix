@@ -8,7 +8,9 @@
  * side; a loop runs on each of the other CPUs. Where the two meet each is owed half
  * of the CPU, and the loop must have had a quarter. Shares and not times: a host
  * that takes the CPU away for a while takes it from both. The best of a few rounds
- * counts. Needs root and two CPUs. Prints OK, or FAIL lines and FAIL. */
+ * counts. Then the same with thousands of sockets there, as a server has them: each
+ * packet's search and the timers that go over them all do not add up to a CPU.
+ * Needs root and two CPUs. Prints OK, or FAIL lines and FAIL. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -18,8 +20,10 @@
 #include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -29,6 +33,7 @@
 #define ROUND  0.5      /* seconds */
 #define SHARE  0.25
 #define CPUS   64
+#define MANY   10000
 
 static double end, share[CPUS];
 static volatile long sent, taken;
@@ -108,7 +113,28 @@ static void *take(void *arg)
 	return NULL;
 }
 
-int main(void)
+/* 0 if programs keep their CPUs while packets come in without end */
+static int crowded(int cpus, const char *how)
+{
+	pthread_t w[CPUS];
+	double best = 0;
+	sent = taken = 0;
+	for (int k = 0; k < ROUNDS && best < SHARE; k++) {
+		double least = 1;
+		end = now() + ROUND;
+		for (long i = 0; i < cpus; i++) pthread_create(&w[i], NULL, i == cpus - 1 ? send_all : look, (void *)i);
+		for (int i = 0; i < cpus; i++) pthread_join(w[i], NULL);
+		for (int i = 0; i < cpus - 1; i++) if (share[i] < least) least = share[i];
+		printf("%s, round %d: a program had %.0f%% of its CPU at least\n", how, k, least * 100);
+		if (least > best) best = least;
+	}
+	printf("%ld frames sent, %ld taken up\n", sent, taken);
+	if (!taken) puts("FAIL nothing arrived");
+	if (best < SHARE) printf("FAIL %s, a program has %.0f%% of its CPU while packets come in\n", how, best * 100);
+	return best < SHARE || !taken;
+}
+
+int main(int argc, char **argv)
 {
 	int cpus = (int)sysconf(_SC_NPROCESSORS_ONLN);
 	if (cpus < 2) { puts("skipped: one CPU\nOK"); return 0; }
@@ -118,22 +144,19 @@ int main(void)
 	ioctl(r, SIOCSIFFLAGS, &lo);
 	struct sockaddr_in6 a = { .sin6_family = AF_INET6, .sin6_port = htons(PORT), .sin6_addr = IN6ADDR_LOOPBACK_INIT };
 	if (bind(r, (struct sockaddr *)&a, sizeof a) < 0) { printf("FAIL bind: %s\nFAIL\n", strerror(errno)); return 1; }
-	pthread_t w[CPUS], t;
+	pthread_t t;
 	pthread_create(&t, NULL, take, (void *)(long)r);
-	double best = 0;
-	for (int k = 0; k < ROUNDS && best < SHARE; k++) {
-		double least = 1;
-		end = now() + ROUND;
-		for (long i = 0; i < cpus; i++) pthread_create(&w[i], NULL, i == cpus - 1 ? send_all : look, (void *)i);
-		for (int i = 0; i < cpus; i++) pthread_join(w[i], NULL);
-		for (int i = 0; i < cpus - 1; i++) if (share[i] < least) least = share[i];
-		printf("round %d: a program had %.0f%% of its CPU at least\n", k, least * 100);
-		if (least > best) best = least;
+	int bad = crowded(cpus, "alone");
+	int n = 0, many = argc > 1 ? atoi(argv[1]) : MANY;
+	struct rlimit files = { (rlim_t)many + 100, (rlim_t)many + 100 };
+	setrlimit(RLIMIT_NOFILE, &files);
+	for (; n < many; n++) {
+		struct sockaddr_in any = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+		int s = socket(AF_INET, SOCK_STREAM, 0);
+		if (s < 0 || bind(s, (struct sockaddr *)&any, sizeof any) < 0) break;
 	}
-	printf("%ld frames sent, %ld taken up\n", sent, taken);
-	if (!taken) puts("FAIL nothing arrived");
-	if (best < SHARE) printf("FAIL a program has %.0f%% of its CPU while packets come in\n", best * 100);
-	int bad = best < SHARE || !taken;
+	if (n < many) printf("only %d sockets: %s\n", n, strerror(errno));
+	bad |= crowded(cpus, "beside thousands of sockets");
 	puts(bad ? "FAIL" : "OK");
 	return bad;
 }

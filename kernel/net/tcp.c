@@ -1790,73 +1790,84 @@ static int tcp_timer_due(const socket_t *s, uint64_t now)
            (s->tcp_hold_deadline && now >= s->tcp_hold_deadline);
 }
 
+/* s's timers that are due. The caller holds s; that reference goes here. */
+static void tcp_timers(socket_t *s)
+{
+    uint64_t tl = spin_lock_irq(&tcp_lock);   /* serialise vs RX + syscalls */
+    if (s->orphan && s->tcp_state == TCP_CLOSED) {
+        s->orphan = 0;
+        spin_unlock_irq(&tcp_lock, tl);
+        sock_free(s);
+        sock_put(s);
+        return;
+    }
+    if (s->tcp_hold_deadline && kernel_ticks >= s->tcp_hold_deadline)
+        tcp_hold_flush_locked(s, 0);   /* MSG_MORE held 200 ms: out it goes */
+    if (s->linger_deadline && kernel_ticks >= s->linger_deadline)
+        tcp_closed(s, 0);
+    if (s->persist_deadline && kernel_ticks >= s->persist_deadline)
+        tcp_persist(s);
+    if (s->delack_deadline && kernel_ticks >= s->delack_deadline && s->tcp_state != TCP_CLOSED)
+        tcp_tx_seg(s, TCP_ACK, s->snd_nxt, s->rcv_nxt, NULL, 0);
+    if (!s->retx_deadline || kernel_ticks < s->retx_deadline) {
+        spin_unlock_irq(&tcp_lock, tl);
+        sock_put(s);
+        return;
+    }
+    tcp_seg_t *g = s->unacked_head;
+    if (!g) { s->retx_deadline = 0; spin_unlock_irq(&tcp_lock, tl); sock_put(s); return; }
+
+    s->retx_count++;
+    if (s->retx_count > TCP_RETX_GIVEUP) {
+        /* the peer may still be there, waiting: say that this is the end */
+        if (s->tcp_state != TCP_SYN_SENT)
+            tcp_tx_seg(s, TCP_RST | TCP_ACK, s->snd_nxt, s->rcv_nxt, NULL, 0);
+        tcp_closed(s, 110);   /* ETIMEDOUT */
+        spin_unlock_irq(&tcp_lock, tl);
+        sock_put(s);
+        return;
+    }
+
+    /* timeout: drop ssthresh per the active algorithm, collapse cwnd to slow
+     * start, abandon any fast recovery, retransmit the oldest non-SACKed
+     * segment, and back off the timer (RFC 6298 §5.5). */
+    if (s->retx_count == 1) tcp_cc_on_loss(s);
+    s->cwnd        = TCP_MSS;
+    s->dup_acks    = 0;
+    s->in_recovery = 2;
+    s->recover     = s->snd_nxt;
+    s->cubic_epoch = 0;
+    s->rtx_next    = g->seq;
+    tcp_retransmit_one(s);
+    s->rto = (s->rto ? s->rto : TCP_RTO_INIT) * 2;
+    if (s->rto > TCP_RTO_MAX) s->rto = TCP_RTO_MAX;
+    s->retx_deadline = kernel_ticks + s->rto;
+    spin_unlock_irq(&tcp_lock, tl);
+    sock_put(s);
+}
+
+#define TICK_MATCH_MAX 32
+/* The sockets with a timer due are gathered this many at a time under gsock_lock,
+ * then served with it dropped. The lock is taken once for each lot, not for each
+ * socket: who receives a datagram holds it for as long as it looks through the
+ * table, and with thousands of sockets a lock for each made the timer interrupt
+ * wait for as many of those, longer than from one tick to the next. */
 void tcp_tick(void)
 {
     /* walks every socket: 100 times a second is plenty */
     if (!tick_every(TIMER_HZ / 100))
         return;
-    for (int i = 0; i < gsock_cap; i++) {
-        /* Read + pin the slot under gsock_lock: a concurrent close runs
-         * sock_free under it, and gsock_ensure may realloc the array, so the
-         * bare gsock[i] read + deref raced both. */
-        uint64_t gf = spin_lock_irq(&gsock_lock);
-        socket_t *s = (i < gsock_cap) ? gsock[i] : NULL;
-        if (s && (s->type != SOCK_STREAM || !tcp_timer_due(s, kernel_ticks)))
-            s = NULL;
-        if (s) sock_hold(s);
-        spin_unlock_irq(&gsock_lock, gf);
-        if (!s) continue;
-
-        uint64_t tl = spin_lock_irq(&tcp_lock);   /* serialise vs RX + syscalls */
-        if (s->orphan && s->tcp_state == TCP_CLOSED) {
-            s->orphan = 0;
-            spin_unlock_irq(&tcp_lock, tl);
-            sock_free(s);
-            sock_put(s);
-            continue;
+    socket_t *m[TICK_MATCH_MAX];
+    for (int next = 0, n = TICK_MATCH_MAX; n == TICK_MATCH_MAX; ) {
+        n = 0;
+        uint64_t f = spin_lock_irq(&gsock_lock);
+        for (; next < gsock_cap && n < TICK_MATCH_MAX; next++) {
+            socket_t *s = gsock[next];
+            if (!s || s->type != SOCK_STREAM || !tcp_timer_due(s, kernel_ticks)) continue;
+            sock_hold(s);
+            m[n++] = s;
         }
-        if (s->tcp_hold_deadline && kernel_ticks >= s->tcp_hold_deadline)
-            tcp_hold_flush_locked(s, 0);   /* MSG_MORE held 200 ms: out it goes */
-        if (s->linger_deadline && kernel_ticks >= s->linger_deadline)
-            tcp_closed(s, 0);
-        if (s->persist_deadline && kernel_ticks >= s->persist_deadline)
-            tcp_persist(s);
-        if (s->delack_deadline && kernel_ticks >= s->delack_deadline && s->tcp_state != TCP_CLOSED)
-            tcp_tx_seg(s, TCP_ACK, s->snd_nxt, s->rcv_nxt, NULL, 0);
-        if (!s->retx_deadline || kernel_ticks < s->retx_deadline) {
-            spin_unlock_irq(&tcp_lock, tl);
-            sock_put(s);
-            continue;
-        }
-        tcp_seg_t *g = s->unacked_head;
-        if (!g) { s->retx_deadline = 0; spin_unlock_irq(&tcp_lock, tl); sock_put(s); continue; }
-
-        s->retx_count++;
-        if (s->retx_count > TCP_RETX_GIVEUP) {
-            /* the peer may still be there, waiting: say that this is the end */
-            if (s->tcp_state != TCP_SYN_SENT)
-                tcp_tx_seg(s, TCP_RST | TCP_ACK, s->snd_nxt, s->rcv_nxt, NULL, 0);
-            tcp_closed(s, 110);   /* ETIMEDOUT */
-            spin_unlock_irq(&tcp_lock, tl);
-            sock_put(s);
-            continue;
-        }
-
-        /* timeout: drop ssthresh per the active algorithm, collapse cwnd to slow
-         * start, abandon any fast recovery, retransmit the oldest non-SACKed
-         * segment, and back off the timer (RFC 6298 §5.5). */
-        if (s->retx_count == 1) tcp_cc_on_loss(s);
-        s->cwnd        = TCP_MSS;
-        s->dup_acks    = 0;
-        s->in_recovery = 2;
-        s->recover     = s->snd_nxt;
-        s->cubic_epoch = 0;
-        s->rtx_next    = g->seq;
-        tcp_retransmit_one(s);
-        s->rto = (s->rto ? s->rto : TCP_RTO_INIT) * 2;
-        if (s->rto > TCP_RTO_MAX) s->rto = TCP_RTO_MAX;
-        s->retx_deadline = kernel_ticks + s->rto;
-        spin_unlock_irq(&tcp_lock, tl);
-        sock_put(s);
+        spin_unlock_irq(&gsock_lock, f);
+        for (int i = 0; i < n; i++) tcp_timers(m[i]);
     }
 }
