@@ -44,17 +44,27 @@ static int db_sector_is(const uint8_t *q, uint32_t v, uint32_t at)
 	return 1;
 }
 
+/* A file that only grew: at least the promised bytes, and none that were not written. */
+static int check_log(const char *dir, const char *name, uint32_t promised)
+{
+	char path[512];
+	size_t n = 0;
+	snprintf(path, sizeof path, "%s/%s", dir, name);
+	uint8_t *p = slurp(path, &n);
+	if (promised && (!p || n < promised)) { printf("%s: %zu bytes, fsync promised %u\n", name, n, promised); return 1; }
+	for (uint32_t i = 0; p && i < n; i++)
+		if (p[i] != wal_byte(i)) { printf("%s: byte %u of %zu (%u promised) is not what was written\n", name, i, n, promised); return 1; }
+	free(p);
+	return 0;
+}
+
 static int check(const char *dir, uint32_t wal, uint32_t db, uint32_t nw, uint32_t whole)
 {
 	char path[512];
 	size_t n = 0;
 	int bad = 0;
-	snprintf(path, sizeof path, "%s/p_wal", dir);
-	uint8_t *p = slurp(path, &n);
-	if (wal && (!p || n < wal)) { printf("p_wal: %zu bytes, fsync promised %u\n", n, wal); return 1; }
-	for (uint32_t i = 0; p && i < n; i++)
-		if (p[i] != wal_byte(i)) { printf("p_wal: byte %u of %zu (%u promised) is not what was written\n", i, n, wal); return 1; }
-	free(p);
+	uint8_t *p;
+	if (check_log(dir, "p_wal", wal) || check_log(dir, "p_idle", 0)) return 1;
 	snprintf(path, sizeof path, "%s/p_db", dir);
 	p = slurp(path, &n);
 	for (uint32_t pg = 0; db && pg < DB_PAGES; pg++) {   /* the newest promised version; of the page being written over, any part of the next */

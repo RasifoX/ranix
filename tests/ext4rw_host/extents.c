@@ -336,9 +336,12 @@ static void st_sums(void)
 	}
 }
 
-/* What fsync promises, for the power cuts of run.sh: see promise.h. Meanwhile
- * directories and split extent trees come and go, so that blocks pass from
- * metadata to file contents and back. */
+static void p_sync(vfs_inode_t *vi, int how, uint32_t kind, uint64_t promise)
+{
+	CHECK(ext2_sync_inode(vi, how) == 0, "fsync", kind);   /* which flushes the disk itself */
+	host_mark(kind, promise);
+}
+
 static void p_write(vfs_inode_t *vi, uint64_t off, uint32_t len, uint32_t kind, uint64_t promise)
 {
 	vfs_file_t f;
@@ -348,9 +351,7 @@ static void p_write(vfs_inode_t *vi, uint64_t off, uint32_t len, uint32_t kind, 
 	f.pos = (off_t)off;
 	CHECK(vi->fops->write(&f, wbuf, len) == (ssize_t)len, "write", kind);
 	vi->fops->close(&f);
-	if (!kind) return;
-	CHECK(ext2_sync_inode(vi, VFS_SYNC_ALL) == 0 && block_flush_all() == 0, "fsync", kind);
-	host_mark(kind, promise);
+	if (kind) p_sync(vi, VFS_SYNC_ALL, kind, promise);
 }
 
 static const char *p_name(const char *pre, uint32_t i)
@@ -373,21 +374,49 @@ static void p_unlink(vfs_inode_t *dir, const char *pre, uint32_t i)
 	CHECK(dir->iops->unlink(dir, p_name(pre, i)) == 0, "unlink", i);
 }
 
+/* n bytes more at the end of p_idle, which nobody syncs: its contents wait, or go
+ * with a commit that others asked for */
+static void idle_grow(vfs_inode_t *idle, uint32_t *at, uint32_t n)
+{
+	for (uint32_t k = 0; k < n; k++) wbuf[k] = wal_byte(*at + k);
+	p_write(idle, *at, n, 0, 0);
+	*at += n;
+}
+
+static void new_fill(uint32_t i) { for (uint32_t k = 0; k < new_size(i); k++) wbuf[k] = new_byte(i, k); }
+
+/* What fsync and fdatasync promise, for the power cuts of run.sh: see promise.h. Every
+ * other new file is there and written when p_wal is synced, so the commit that has it
+ * is another file's. Meanwhile a third file grows unsynced, and directories and split
+ * extent trees come and go, so that blocks pass from metadata to contents and back. */
 static void st_promise(void)
 {
-	uint32_t wal = 0;
-	CHECK(R->iops->create(R, "p_wal", 0644) == 0 && R->iops->create(R, "p_db", 0644) == 0, "create", 0);
-	vfs_inode_t *w = look(R, "p_wal"), *db = look(R, "p_db");
+	uint32_t wal = 0, idle = 0;
+	CHECK(R->iops->create(R, "p_wal", 0644) == 0 && R->iops->create(R, "p_db", 0644) == 0 &&
+	      R->iops->create(R, "p_idle", 0644) == 0, "create", 0);
+	vfs_inode_t *w = look(R, "p_wal"), *db = look(R, "p_db"), *id = look(R, "p_idle");
 	for (uint32_t i = 1; i <= 48; i++) {
 		uint32_t n = 1 + rnd() % 6000;
+		vfs_inode_t *early = NULL;
+		if (i % 2) {
+			early = p_create(R, "p", i);
+			new_fill(i);
+			p_write(early, 0, new_size(i), 0, 0);
+		}
+		idle_grow(id, &idle, 1 + rnd() % 9000);
 		for (uint32_t k = 0; k < n; k++) wbuf[k] = wal_byte(wal + k);
 		p_write(w, wal, n, PROMISE_WAL, wal + n);
 		wal += n;
 		memcpy(wbuf, &i, 4);
 		for (uint32_t k = 4; k < DB_PSIZE; k++) wbuf[k] = db_byte(i, k);
-		p_write(db, (uint64_t)db_page(i) * DB_PSIZE, DB_PSIZE, PROMISE_DB, i);
-		for (uint32_t k = 0; k < new_size(i); k++) wbuf[k] = new_byte(i, k);
-		p_write(p_create(R, "p", i), 0, new_size(i), PROMISE_NEW, i);
+		p_write(db, (uint64_t)db_page(i) * DB_PSIZE, DB_PSIZE, 0, 0);
+		p_sync(db, VFS_SYNC_DATA, PROMISE_DB, i);
+		if (early) p_sync(early, i % 3 ? VFS_SYNC_ALL : VFS_SYNC_DATA, PROMISE_NEW, i);
+		else {
+			new_fill(i);
+			p_write(p_create(R, "p", i), 0, new_size(i), PROMISE_NEW, i);
+		}
+		if (i % 5 == 0) CHECK(ext2_sync_inode(id, VFS_SYNC_OUT) == 0, "sync_file_range", i);
 		if (i % 4 == 1) {   /* a directory of files in pieces: every other block, so each has a tree block */
 			CHECK(R->iops->mkdir(R, "churn", 0755) == 0, "mkdir", i);
 			vfs_inode_t *c = look(R, "churn");

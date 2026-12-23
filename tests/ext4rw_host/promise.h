@@ -6,6 +6,7 @@
  * p_wal that grows, a database p_db whose pages are written over in turn, version
  * i by step i, and a new file pNNN a step. Each is fsynced, then promised:
  * host_mark(PROMISE_*, the bytes of p_wal, the version, the file's number).
+ * Nothing is promised of p_idle, but what is there of it are the bytes of a p_wal.
  * PROMISE_WHOLE, by the stages on a full disk: the files w001 to that number, once
  * fsynced, are whole for as long as they are there at all. */
 #define PROMISE_WAL   1

@@ -265,6 +265,7 @@ typedef struct bc_ent {
 	uint8_t         failed;
 	uint8_t         dirty;
 	uint8_t         ondirty;
+	uint8_t         writing;  /* on its way to the disk: no second write may overtake it (cache_lock) */
 	uint8_t         shared;   /* mapped MAP_SHARED writable: on fs->shared_head, see shared_scan */
 	uint8_t         summed;   /* sum is that of the contents last sent to the disk */
 	uint8_t         dead;     /* out of the cache, freed by the last unpin */
@@ -295,6 +296,13 @@ enum {
 typedef struct { spinlock_t l; } __attribute__((aligned(64))) bc_lock_t;   /* a cache line each */
 
 struct ext2_fs;
+
+/* Blocks that wait for the disk, by dnext, the newest first (cache_lock). */
+typedef struct { bc_ent_t *head, *tail; uint32_t n; } bc_list_t;
+
+/* A write-back of file contents while it runs. A file remembers the last one that
+ * took blocks of it: who finds nothing left to write waits for that. */
+typedef struct ext2_batch { uint32_t id; struct ext2_batch *next; } ext2_batch_t;
 
 /* Blocks freed since the last commit, pages of them, the newest first. Reusing one
  * earlier would let new contents land on a block the on-disk metadata still gives
@@ -335,6 +343,16 @@ typedef struct ext2_inode_priv {
 	uint32_t        home_off;
 	struct ext2_inode_priv *cnext, **cprev;
 	uint64_t        marked;   /* the tick of the last write's mark, see write_mark */
+	/* The commit that took its last change along, or will: any change, and one of
+	 * what is needed to read it back, its size and its map (fs->lock). fsync waits
+	 * for the first, fdatasync for the second. */
+	uint32_t        tid, map_tid;
+	bc_list_t       dirty;    /* its contents that wait for the disk; on fs->dfiles while it has any */
+	struct ext2_inode_priv *wnext, **wprev;
+	uint32_t        batch;    /* the last write-back that took some of them (cache_lock) */
+	uint8_t         fresh;    /* the next commit names some of them: they go first (cache_lock) */
+	uint8_t         asked;    /* the flusher writes them soon, see ext2_flush_asked (cache_lock) */
+	uint8_t         mapped;   /* a shared writable mapping may be storing into it, see shared_scan */
 	vfs_acl_t      *acl;      /* its access ACL once acl_known, on every vfs_inode too */
 	uint8_t         acl_known;
 	uint8_t         ea_none;  /* seen to have no attributes: most files, nothing to open */
@@ -390,7 +408,11 @@ typedef struct ext2_fs {
 	uint32_t        hash_bits;
 	bc_ent_t       *lru_head, *lru_tail;
 	bc_ent_t       *dirty_head;  /* metadata */
-	bc_ent_t       *data_head;
+	bc_list_t       data;        /* contents of whichever file: what a scan of every mapping found */
+	ext2_inode_priv_t *dfiles;   /* the files with contents that wait for the disk */
+	uint32_t        batches;     /* write-backs begun; those that run, and who waits for one */
+	ext2_batch_t   *running;
+	wait_queue_t    batch_wait;
 	bc_ent_t       *shared_head;   /* pages a shared writable mapping may be storing into */
 	uint64_t        bc_pages, bc_max, bc_dirty, bc_meta;
 	/* What every change of a file needs, held so that nobody looks it up in the
@@ -405,7 +427,7 @@ typedef struct ext2_fs {
 	uint32_t        free_ops;   /* blocks freed: every so many, a chance to yield */
 	int             err;         /* first write error, reported by the next sync */
 	int             rdonly;
-	int             frozen;      /* marked clean: nothing more may reach the disk */
+	int             frozen;      /* marked clean: nothing more may reach the disk (flush_lock and cache_lock) */
 	int             aborted;     /* the log failed: disk stays at the last commit */
 	/* jbd2 log; jmap is NULL without one */
 	uint64_t       *jmap;        /* log block -> disk block */
@@ -418,9 +440,13 @@ typedef struct ext2_fs {
 	int             j64;         /* tags carry the high half of the block number */
 	uint64_t        jctime;      /* last commit time written or replayed, never goes back */
 	uint8_t         juuid[16];
+	/* Commits are numbered: the one that takes along what changes now (lock), and
+	 * the last one that is on the disk. They wrap: compare with tid_after. */
+	uint32_t        tid, tid_done;
 	/* namespace, allocation and inode metadata */
 	mutex_t         lock;
 	mutex_t         flush_lock;
+	mutex_t         scan_lock;  /* one shared_scan at a time */
 	mutex_t         io_lock;    /* owns ra_buf */
 	spinlock_t      vn_lock;    /* the vnodes lists; taken under vfs_lock as well */
 	ext2_inode_priv_t *ihash[EXT2_IHASH_SIZE];
@@ -758,7 +784,31 @@ static bc_ent_t *bnew_key(ext2_fs_t *fs, uint64_t blkno, uint64_t key)
 
 static bc_ent_t *bnew(ext2_fs_t *fs, uint64_t blkno) { return bnew_key(fs, blkno, BC_ANY); }
 
-static void bdirty_locked(ext2_fs_t *fs, bc_ent_t *e)   /* cache_lock held */
+/* a comes after b, of commits or write-backs, whose numbers wrap */
+static inline int tid_after(uint32_t a, uint32_t b) { return (int32_t)(a - b) > 0; }
+
+static void bc_list_add(bc_list_t *l, bc_ent_t *e)
+{
+	e->dnext = l->head;
+	if (!l->head) l->tail = e;
+	l->head = e;
+	l->n++;
+}
+
+/* what is in from goes to the front of to, and from is empty */
+static void bc_list_join(bc_list_t *to, bc_list_t *from)
+{
+	if (!from->head) return;
+	from->tail->dnext = to->head;
+	if (!to->head) to->tail = from->tail;
+	to->head = from->head;
+	to->n += from->n;
+	*from = (bc_list_t){ 0 };
+}
+
+/* e changed: file contents wait with their file p, when the caller knows it, and
+ * metadata for the next commit. cache_lock held. */
+static void bdirty_locked(ext2_fs_t *fs, ext2_inode_priv_t *p, bc_ent_t *e)
 {
 	if (e->dead) return;
 	if (!e->dirty) task_io_dirtied(fs->block_size);
@@ -767,8 +817,12 @@ static void bdirty_locked(ext2_fs_t *fs, bc_ent_t *e)   /* cache_lock held */
 	e->ondirty = 1;
 	atomic_fetch_add32(&e->pins, 1);
 	if (e->data) {
-		e->dnext = fs->data_head;
-		fs->data_head = e;
+		if (p && !p->dirty.head) {
+			if ((p->wnext = fs->dfiles)) p->wnext->wprev = &p->wnext;
+			p->wprev = &fs->dfiles;
+			fs->dfiles = p;
+		}
+		bc_list_add(p ? &p->dirty : &fs->data, e);
 		fs->bc_dirty++;
 	} else {
 		e->dnext = fs->dirty_head;
@@ -780,22 +834,42 @@ static void bdirty_locked(ext2_fs_t *fs, bc_ent_t *e)   /* cache_lock held */
 static void bdirty(ext2_fs_t *fs, bc_ent_t *e)
 {
 	uint64_t f = spin_lock_irq(&fs->cache_lock);
-	bdirty_locked(fs, e);
+	bdirty_locked(fs, NULL, e);
 	spin_unlock_irq(&fs->cache_lock, f);
 }
 
-/* Of n blocks held, the first `changed` are dirty now, and all are let go. */
-static void bput_run(ext2_fs_t *fs, bc_ent_t **e, uint32_t n, uint32_t changed)
+/* e, held, has new contents of the file p. fresh: and the next commit is the first to
+ * name the block, so it waits for them. */
+static void bdirty_file(ext2_fs_t *fs, ext2_inode_priv_t *p, bc_ent_t *e, int fresh)
+{
+	uint64_t f = spin_lock_irq(&fs->cache_lock);
+	e->data = 1;
+	bdirty_locked(fs, p, e);
+	if (fresh) p->fresh = 1;
+	spin_unlock_irq(&fs->cache_lock, f);
+}
+
+/* The next commit names what was written past the old end of p. */
+static void file_ordered(ext2_fs_t *fs, ext2_inode_priv_t *p)
+{
+	uint64_t f = spin_lock_irq(&fs->cache_lock);
+	if (p->dirty.head) p->fresh = 1;   /* else it is on its way, and the commit waits for that */
+	spin_unlock_irq(&fs->cache_lock, f);
+}
+
+/* Of n blocks held, the first `changed` are dirty now (contents of the file p, or
+ * metadata), and all are let go. */
+static void bput_run(ext2_fs_t *fs, ext2_inode_priv_t *p, bc_ent_t **e, uint32_t n, uint32_t changed)
 {
 	if (changed) {
 		uint64_t f = spin_lock_irq(&fs->cache_lock);
-		for (uint32_t i = 0; i < changed && i < n; i++) bdirty_locked(fs, e[i]);
+		for (uint32_t i = 0; i < changed && i < n; i++) bdirty_locked(fs, p, e[i]);
 		spin_unlock_irq(&fs->cache_lock, f);
 	}
 	for (uint32_t i = 0; i < n; i++) bput(fs, e[i]);
 }
 
-static void bput_dirty(ext2_fs_t *fs, bc_ent_t *e) { bput_run(fs, &e, 1, 1); }
+static void bput_dirty(ext2_fs_t *fs, bc_ent_t *e) { bput_run(fs, NULL, &e, 1, 1); }
 
 /* Metadata changed. One that waits for the next commit already needs nothing more:
  * a commit copies it under fs->lock, which the caller holds. */
@@ -920,7 +994,10 @@ static void flush_run(ext2_fs_t *fs, bc_ent_t **run, uint32_t n, int meta)
 		        (unsigned long)run[0]->blkno, n);
 		if (!fs->err) fs->err = -5;
 	}
-	bput_run(fs, run, n, 0);
+	uint64_t f = spin_lock_irq(&fs->cache_lock);
+	for (uint32_t i = 0; i < n; i++) run[i]->writing = 0;
+	spin_unlock_irq(&fs->cache_lock, f);
+	bput_run(fs, NULL, run, n, 0);
 }
 
 static void sb_store(ext2_fs_t *fs)
@@ -951,19 +1028,20 @@ static bc_ent_t *bc_live(ext2_fs_t *fs, bc_ent_t *l)
 		l = e->dnext;
 		if (e->dead) {
 			gone[n++] = e;
-			if (n == 32) { bput_run(fs, gone, n, 0); n = 0; }
+			if (n == 32) { bput_run(fs, NULL, gone, n, 0); n = 0; }
 			continue;
 		}
 		*t = e;
 		t = &e->dnext;
 	}
 	*t = NULL;
-	if (n) bput_run(fs, gone, n, 0);
+	if (n) bput_run(fs, NULL, gone, n, 0);
 	return live;
 }
 
 /* Write a list in disk order and in as few commands as possible. A block
- * redirtied meanwhile goes round again, as that write may have missed it. */
+ * redirtied meanwhile goes round again, as that write may have missed it: maybe by
+ * another list, which then waits until this one has written it. */
 static void flush_list(ext2_fs_t *fs, bc_ent_t *l, int meta)
 {
 	bc_ent_t *run[EXT2_RA_MAX > 1 ? EXT2_RA_MAX : 1];
@@ -974,14 +1052,16 @@ static void flush_list(ext2_fs_t *fs, bc_ent_t *l, int meta)
 		uint64_t f = spin_lock_irq(&fs->cache_lock);
 		do {
 			bc_ent_t *e = l;
-			if (n && run[0]->blkno + n != e->blkno) break;
+			if (e->writing || (n && run[0]->blkno + n != e->blkno)) break;
 			l = e->dnext;
 			e->ondirty = 0;
 			e->dirty = 0;
 			if (e->dead) gone = 1;
+			else e->writing = 1;
 			run[n++] = e;
 		} while (l && n < rmax && !gone);
 		spin_unlock_irq(&fs->cache_lock, f);
+		if (!n) yield();
 		if (gone) bput(fs, run[--n]);   /* freed since it was put on the list */
 		if (n) flush_run(fs, run, n, meta);
 	}
@@ -1033,11 +1113,12 @@ static void shared_add(ext2_fs_t *fs, bc_ent_t *e, uint32_t ino)
 	spin_unlock_irq(&fs->cache_lock, f);
 }
 
-/* Queue the mapped pages that changed, those of file ino or (0) of every file.
- * One whose last mapping is gone is looked at once more and leaves the list.
- * Caller holds flush_lock. */
-static void shared_scan(ext2_fs_t *fs, uint32_t ino)
+/* Queue the mapped pages that changed, those of the file p or (NULL) of every file.
+ * One whose last mapping is gone is looked at once more and leaves the list. */
+static void shared_scan(ext2_fs_t *fs, ext2_inode_priv_t *p)
 {
+	uint32_t ino = p ? p->ino : 0;
+	mutex_lock(&fs->scan_lock);
 	uint64_t f = spin_lock_irq(&fs->cache_lock);
 	bc_ent_t *l = fs->shared_head, *keep = NULL, **tail = &keep;
 	fs->shared_head = NULL;
@@ -1055,7 +1136,8 @@ static void shared_scan(ext2_fs_t *fs, uint32_t ino)
 			if (!e->summed || sum != e->sum) {
 				e->sum = sum;
 				e->summed = 1;
-				bdirty(fs, e);
+				if (p) bdirty_file(fs, p, e, 0);
+				else bdirty(fs, e);
 			}
 		}
 		if (mapped) { *tail = e; tail = &e->snext; }
@@ -1065,16 +1147,78 @@ static void shared_scan(ext2_fs_t *fs, uint32_t ino)
 	*tail = fs->shared_head;
 	fs->shared_head = keep;
 	spin_unlock_irq(&fs->cache_lock, f);
+	mutex_unlock(&fs->scan_lock);
 }
 
-static void flush_data(ext2_fs_t *fs)
+/* ── write-back of file contents ── */
+
+/* The contents of p that wait go to l, for the write-back id. cache_lock held. */
+static void file_take(ext2_inode_priv_t *p, bc_list_t *l, uint32_t id)
+{
+	if (!p->dirty.head) return;
+	bc_list_join(l, &p->dirty);
+	if ((*p->wprev = p->wnext)) p->wnext->wprev = p->wprev;
+	p->fresh = p->asked = 0;
+	p->batch = id;
+}
+
+/* p goes: its blocks are nobody's any more, and what is left of its list goes by
+ * with the next write-back. */
+static void file_drop(ext2_fs_t *fs, ext2_inode_priv_t *p)
 {
 	uint64_t f = spin_lock_irq(&fs->cache_lock);
-	bc_ent_t *l = fs->data_head;
-	fs->data_head = NULL;
-	fs->bc_dirty = 0;
+	file_take(p, &fs->data, 0);
 	spin_unlock_irq(&fs->cache_lock, f);
-	flush_list(fs, l, 0);
+}
+
+/* Until every write-back up to id has ended. */
+static void batches_wait(ext2_fs_t *fs, uint32_t id)
+{
+	for (;;) {
+		uint64_t f = spin_lock_irq(&fs->cache_lock);
+		ext2_batch_t *b = fs->running;
+		while (b && tid_after(b->id, id)) b = b->next;
+		if (!b) { spin_unlock_irq(&fs->cache_lock, f); return; }
+		sleep_on_locked(&fs->batch_wait, &fs->cache_lock, f);
+	}
+}
+
+/* Write contents that wait: those of the file p, or (NULL) of the files `which` says. */
+enum { OUT_ALL, OUT_FRESH /* with blocks the next commit is the first to name */, OUT_ASKED };
+static void data_out(ext2_fs_t *fs, ext2_inode_priv_t *p, int which)
+{
+	ext2_batch_t b;
+	bc_list_t l = { 0 };
+	uint64_t f = spin_lock_irq(&fs->cache_lock);
+	b.id = fs->batches + 1;
+	if (fs->frozen || fs->aborted) {   /* they stay in memory */
+		spin_unlock_irq(&fs->cache_lock, f);
+		return;
+	}
+	if (p) file_take(p, &l, b.id);
+	else {
+		for (ext2_inode_priv_t *q = fs->dfiles, *nx; q; q = nx) {
+			nx = q->wnext;
+			if (which == OUT_ALL || (which == OUT_FRESH ? q->fresh : q->asked)) file_take(q, &l, b.id);
+		}
+	}
+	/* a scan of every mapping does not say whose the pages are: maybe p's */
+	if (p ? p->mapped : which != OUT_ASKED) bc_list_join(&l, &fs->data);
+	if (l.head) {
+		fs->batches = b.id;
+		fs->bc_dirty -= l.n;
+		b.next = fs->running;
+		fs->running = &b;
+	}
+	spin_unlock_irq(&fs->cache_lock, f);
+	if (!l.head) return;
+	flush_list(fs, l.head, 0);
+	f = spin_lock_irq(&fs->cache_lock);
+	ext2_batch_t **pp = &fs->running;
+	while (*pp != &b) pp = &(*pp)->next;
+	*pp = b.next;
+	spin_unlock_irq(&fs->cache_lock, f);
+	wq_wake(&fs->batch_wait);
 }
 
 /* ── journal ─────────────────────────────────────────────────── */
@@ -1383,12 +1527,13 @@ static void home_write(ext2_fs_t *fs, uint32_t n, const uint8_t *c)
 	for (uint32_t i = 0; i < n; i++) bput(fs, fs->jm[i]);
 }
 
-/* Metadata reaches the disk in place, journalled if there is a log. */
-static void flush_meta(ext2_fs_t *fs, bc_ent_t *l)
+/* Metadata reaches the disk in place, journalled if there is a log: 1 when the log
+ * has it, and the disk everything written before. */
+static int flush_meta(ext2_fs_t *fs, bc_ent_t *l)
 {
 	uint32_t n = 0;
 	l = bc_live(fs, l);
-	if (!l) { mutex_unlock(&fs->lock); return; }
+	if (!l) { mutex_unlock(&fs->lock); return 0; }
 	for (bc_ent_t *e = l; e; e = e->dnext) csum_fill(fs, e);
 	if (fs->jmap) {
 		l = bc_sort(l);
@@ -1422,11 +1567,11 @@ static void flush_meta(ext2_fs_t *fs, bc_ent_t *l)
 					kprintf(KERN_ERR "ext2: journal write failed, no further writes\n");
 					fs->aborted = 1;
 					for (uint32_t i = 0; i < n; i++) bput(fs, fs->jm[i]);
-					return;
+					return 0;
 				}
 				if (block_flush(fs->bdev) && !fs->err) fs->err = -5;
 				if (jsb_store(fs, fs->jhead, fs->jseq) && !fs->err) fs->err = -5;
-				return;
+				return 1;
 			}
 			int r = jcommit(fs, fs->jm, n, NULL);
 			if (r < 0) {
@@ -1435,7 +1580,7 @@ static void flush_meta(ext2_fs_t *fs, bc_ent_t *l)
 				fs->aborted = 1;
 				mutex_unlock(&fs->lock);
 				for (uint32_t i = 0; i < n; i++) bput(fs, fs->jm[i]);
-				return;
+				return 0;
 			}
 			if (r == 0) {
 				/* fs->lock stays until these are issued: once the log moves on, disk
@@ -1457,7 +1602,7 @@ static void flush_meta(ext2_fs_t *fs, bc_ent_t *l)
 				if (block_flush(fs->bdev) && !fs->err) fs->err = -5;
 				/* the log is spent; the next flush makes this durable too */
 				if (jsb_store(fs, fs->jhead, fs->jseq) && !fs->err) fs->err = -5;
-				return;
+				return 1;
 			}
 			/* too big for the log: not atomic, say so and keep the data */
 			for (uint32_t i = 0; i < n; i++) fs->jm[i]->ondirty = 1;
@@ -1466,21 +1611,26 @@ static void flush_meta(ext2_fs_t *fs, bc_ent_t *l)
 	}
 	mutex_unlock(&fs->lock);
 	flush_list(fs, l, 1);
+	return 0;
 }
 
 /* Ordered mode: file data first, without blocking the namespace for what may be
  * hundreds of megabytes, then under fs->lock what slipped in, and the metadata
  * that points at it. jcommit's device flush covers the data too. Without a log,
  * everything is durable once a following block_flush returns.
- * shared_of: whose shared mappings to look through, 0 all, a file's inode number
- * (its fsync), -1 none. */
-static void ext2_flush(ext2_fs_t *fs, int64_t shared_of)
+ * A file that was only written over is not named by the commit: its contents wait
+ * for its own fsync or the next round of ext2_flushd (all). Caller holds flush_lock.
+ * 1: all of it is in the log, durably, with the contents written before. */
+#define FLUSH_TRIES 4
+static int flush_all(ext2_fs_t *fs, int all)
 {
-	mutex_lock(&fs->flush_lock);
-	if (fs->frozen || fs->aborted) { mutex_unlock(&fs->flush_lock); return; }
-	if (shared_of >= 0) shared_scan(fs, (uint32_t)shared_of);
-	flush_data(fs);
-	mutex_lock(&fs->lock);
+	for (int i = 1;; i++) {
+		data_out(fs, NULL, all ? OUT_ALL : OUT_FRESH);
+		batches_wait(fs, __atomic_load_n(&fs->batches, __ATOMIC_ACQUIRE));
+		mutex_lock(&fs->lock);
+		if (i == FLUSH_TRIES || !__atomic_load_n(&fs->running, __ATOMIC_ACQUIRE)) break;
+		mutex_unlock(&fs->lock);   /* an fsync has begun to write: not with the namespace waiting */
+	}
 	pend_apply(fs);
 	sb_store(fs);
 	while (fs->ichanged) ino_store(fs, fs->ichanged);
@@ -1489,8 +1639,22 @@ static void ext2_flush(ext2_fs_t *fs, int64_t shared_of)
 	fs->dirty_head = NULL;
 	fs->bc_meta = 0;
 	spin_unlock_irq(&fs->cache_lock, f);
-	flush_data(fs);
-	flush_meta(fs, l);
+	uint32_t tid = fs->tid++;
+	data_out(fs, NULL, all ? OUT_ALL : OUT_FRESH);
+	batches_wait(fs, __atomic_load_n(&fs->batches, __ATOMIC_ACQUIRE));   /* what an fsync took: the commit may name it */
+	int durable = flush_meta(fs, l);
+	if (!fs->aborted) __atomic_store_n(&fs->tid_done, tid, __ATOMIC_RELEASE);
+	return durable;
+}
+
+/* Everything that changed until now. scan: in the shared mappings too. */
+static void ext2_flush(ext2_fs_t *fs, int scan)
+{
+	mutex_lock(&fs->flush_lock);
+	if (!fs->frozen && !fs->aborted) {
+		if (scan) shared_scan(fs, NULL);
+		flush_all(fs, 1);
+	}
 	mutex_unlock(&fs->flush_lock);
 }
 
@@ -1979,6 +2143,7 @@ static void dh_free_mem(struct ext2_dirhash *dh);
 static void iforget(ext2_fs_t *fs, ext2_inode_priv_t *p)
 {
 	if (p->home) ino_store(fs, p);   /* the next one with its number comes after it */
+	file_drop(fs, p);
 	dh_drop(fs, p);   /* its names, if it was a large directory */
 	vfs_acl_put(p->acl);
 	p->acl = NULL;
@@ -2021,11 +2186,13 @@ static void vn_fill(ext2_fs_t *fs, const ext2_inode_t *raw, vfs_inode_t *vi)
 }
 
 /* p's inode changed: every vfs_inode of it is brought up to date, and the next
- * commit takes it along. It goes into its block only then (ext2_flush), however
+ * commit takes it along. It goes into its block only then (flush_all), however
  * often it changes before: a file growing 4 KB at a time changed it every time.
- * Every change to raw ends here. Caller holds fs->lock. */
-static int ino_write(ext2_fs_t *fs, ext2_inode_priv_t *p)
+ * Every change to raw ends here, or in ino_write below when it is more than times,
+ * mode, owner or attributes. Caller holds fs->lock. */
+static int ino_touch(ext2_fs_t *fs, ext2_inode_priv_t *p)
 {
+	__atomic_store_n(&p->tid, fs->tid, __ATOMIC_RELEASE);
 	uint64_t f = spin_lock_irq(&fs->vn_lock);
 	for (ext2_vnode_t *v = p->vnodes; v; v = v->next) {
 		vn_fill(fs, &p->raw, &v->vi);
@@ -2039,6 +2206,12 @@ static int ino_write(ext2_fs_t *fs, ext2_inode_priv_t *p)
 	p->cprev = &fs->ichanged;
 	fs->ichanged = p;
 	return 0;
+}
+
+static int ino_write(ext2_fs_t *fs, ext2_inode_priv_t *p)
+{
+	__atomic_store_n(&p->map_tid, fs->tid, __ATOMIC_RELEASE);
+	return ino_touch(fs, p);
 }
 
 /* iops->release: the VFS is freeing this copy. */
@@ -2483,7 +2656,7 @@ static uint32_t alloc_block(ext2_fs_t *fs, uint32_t pref_group, int meta)
 #define FULL_TRIES 3   /* others may be quicker to take them */
 static int frees_commit(ext2_fs_t *fs)
 {
-	ext2_flush(fs, -1);
+	ext2_flush(fs, 0);
 	return !fs->aborted && !fs->frozen;
 }
 
@@ -2588,20 +2761,20 @@ static void free_inode(ext2_fs_t *fs, uint32_t ino, int isdir)
 
 /* Allocate and link a physical block at logical position lbn in inode.
  * Modifies *in in memory; caller must write_inode afterwards. */
-static bc_ent_t *ino_zero_block(ext2_fs_t *fs, uint64_t phys, uint32_t lbn);
+static bc_ent_t *ino_zero_block(ext2_fs_t *fs, ext2_inode_priv_t *p, uint64_t phys, uint32_t lbn);
 
-/* A file's data block: allocated and, for file contents (data), its cache page
+/* A file's data block: allocated and, for the contents of a file, its cache page
  * zeroed and dirty BEFORE any pointer to it is stored. Readers walk the block
  * map without fs->lock: with the pointer first, one reading the hole meanwhile
  * missed the cache and read the block's old contents from the disk, another
  * file's deleted data (shown on Casper: a reader of a sparse file being filled
- * saw a removed file's bytes). Directory and other metadata blocks (data 0)
+ * saw a removed file's bytes). Directory and other metadata blocks (file NULL)
  * are set up by their callers through the journal and are not touched here. */
-static uint32_t leaf_alloc(ext2_fs_t *fs, uint32_t pg, uint32_t key, int data)
+static uint32_t leaf_alloc(ext2_fs_t *fs, uint32_t pg, uint32_t key, ext2_inode_priv_t *file)
 {
-	uint32_t b = alloc_block(fs, pg, !data);
-	if (b && data) {
-		bc_ent_t *z = ino_zero_block(fs, b, key);
+	uint32_t b = alloc_block(fs, pg, !file);
+	if (b && file) {
+		bc_ent_t *z = ino_zero_block(fs, file, b, key);
 		if (z) bput(fs, z);
 	}
 	return b;
@@ -2609,7 +2782,7 @@ static uint32_t leaf_alloc(ext2_fs_t *fs, uint32_t pg, uint32_t key, int data)
 
 /* Single indirect: i_block[12] points to one block of ppp pointers. */
 static uint32_t inode_alloc_ind1(ext2_fs_t *fs, ext2_inode_t *in, uint32_t pg, uint32_t ppp, uint32_t lbn,
-                                 uint32_t key, int data)
+                                 uint32_t key, ext2_inode_priv_t *file)
 {
 	uint8_t *tmp = ext2_alloc_page();
 	if (!tmp) return 0;
@@ -2625,7 +2798,7 @@ static uint32_t inode_alloc_ind1(ext2_fs_t *fs, ext2_inode_t *in, uint32_t pg, u
 	}
 	uint32_t *ptrs = (uint32_t *)tmp;
 	if (!ptrs[lbn]) {
-		uint32_t b = leaf_alloc(fs, pg, key, data);
+		uint32_t b = leaf_alloc(fs, pg, key, file);
 		if (!b) { ext2_free_page(tmp); return 0; }
 		ptrs[lbn] = b;
 		in->i_blocks_lo += (uint32_t)fs->sectors_per_block;
@@ -2638,7 +2811,7 @@ static uint32_t inode_alloc_ind1(ext2_fs_t *fs, ext2_inode_t *in, uint32_t pg, u
 
 /* Double indirect: i_block[13] -> block of pointers -> block of pointers. */
 static uint32_t inode_alloc_ind2(ext2_fs_t *fs, ext2_inode_t *in, uint32_t pg, uint32_t ppp, uint32_t lbn,
-                                 uint32_t key, int data)
+                                 uint32_t key, ext2_inode_priv_t *file)
 {
 	uint8_t *t1 = ext2_alloc_page(), *t2 = ext2_alloc_page();
 	if (!t1 || !t2) { ext2_free_page(t1); ext2_free_page(t2); return 0; }
@@ -2667,7 +2840,7 @@ static uint32_t inode_alloc_ind2(ext2_fs_t *fs, ext2_inode_t *in, uint32_t pg, u
 	}
 	uint32_t *l2 = (uint32_t *)t2;
 	if (!l2[l2i]) {
-		uint32_t b = leaf_alloc(fs, pg, key, data);
+		uint32_t b = leaf_alloc(fs, pg, key, file);
 		if (!b) { ext2_free_page(t1); ext2_free_page(t2); return 0; }
 		l2[l2i] = b;
 		in->i_blocks_lo += (uint32_t)fs->sectors_per_block;
@@ -2680,7 +2853,7 @@ static uint32_t inode_alloc_ind2(ext2_fs_t *fs, ext2_inode_t *in, uint32_t pg, u
 
 /* Triple indirect: i_block[14], three levels of pointer blocks. */
 static uint32_t inode_alloc_ind3(ext2_fs_t *fs, ext2_inode_t *in, uint32_t pg, uint32_t ppp, uint32_t lbn,
-                                 uint32_t key, int data)
+                                 uint32_t key, ext2_inode_priv_t *file)
 {
 	uint8_t *t1 = ext2_alloc_page(), *t2 = ext2_alloc_page(), *t3 = ext2_alloc_page();
 	if (!t1 || !t2 || !t3) {
@@ -2725,7 +2898,7 @@ static uint32_t inode_alloc_ind3(ext2_fs_t *fs, ext2_inode_t *in, uint32_t pg, u
 	}
 	uint32_t *l3 = (uint32_t *)t3;
 	if (!l3[l3i]) {
-		uint32_t b = leaf_alloc(fs, pg, key, data);
+		uint32_t b = leaf_alloc(fs, pg, key, file);
 		if (!b) { ext2_free_page(t1); ext2_free_page(t2); ext2_free_page(t3); return 0; }
 		l3[l3i] = b;
 		in->i_blocks_lo += (uint32_t)fs->sectors_per_block;
@@ -2736,7 +2909,9 @@ static uint32_t inode_alloc_ind3(ext2_fs_t *fs, ext2_inode_t *in, uint32_t pg, u
 	return r;
 }
 
-static uint32_t inode_alloc_block_how(ext2_fs_t *fs, ext2_inode_t *in, uint32_t ino, uint32_t lbn, int data)
+/* file: the block is for its contents. NULL: for a directory or a symlink's target. */
+static uint32_t inode_alloc_block_how(ext2_fs_t *fs, ext2_inode_t *in, uint32_t ino, uint32_t lbn,
+                                      ext2_inode_priv_t *file)
 {
 	uint32_t key = lbn;
 	uint32_t pg = (ino - 1) / fs->inodes_per_group;
@@ -2745,7 +2920,7 @@ static uint32_t inode_alloc_block_how(ext2_fs_t *fs, ext2_inode_t *in, uint32_t 
 	/* Direct */
 	if (lbn < 12) {
 		if (in->i_block[lbn]) return in->i_block[lbn];
-		uint32_t b = leaf_alloc(fs, pg, key, data);
+		uint32_t b = leaf_alloc(fs, pg, key, file);
 		if (!b) return 0;
 		in->i_block[lbn] = b;
 		in->i_blocks_lo += (uint32_t)fs->sectors_per_block;
@@ -2755,21 +2930,21 @@ static uint32_t inode_alloc_block_how(ext2_fs_t *fs, ext2_inode_t *in, uint32_t 
 
 	/* Single indirect */
 	if (lbn < ppp)
-		return inode_alloc_ind1(fs, in, pg, ppp, lbn, key, data);
+		return inode_alloc_ind1(fs, in, pg, ppp, lbn, key, file);
 	lbn -= ppp;
 
 	/* Double indirect */
 	if (lbn < ppp * ppp)
-		return inode_alloc_ind2(fs, in, pg, ppp, lbn, key, data);
+		return inode_alloc_ind2(fs, in, pg, ppp, lbn, key, file);
 	lbn -= ppp * ppp;
 
 	/* Triple indirect */
-	return inode_alloc_ind3(fs, in, pg, ppp, lbn, key, data);
+	return inode_alloc_ind3(fs, in, pg, ppp, lbn, key, file);
 }
 
 static uint32_t inode_alloc_block(ext2_fs_t *fs, ext2_inode_t *in, uint32_t ino, uint32_t lbn)
 {
-	return inode_alloc_block_how(fs, in, ino, lbn, 0);
+	return inode_alloc_block_how(fs, in, ino, lbn, NULL);
 }
 
 /* ── extent trees: append and free ───────────────────────────── */
@@ -3251,14 +3426,16 @@ static int ext_convert(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *in, uint32_t l
  * EXT4_GET_BLOCKS_CREATE): the one mapped, a new one in a hole, or the block of
  * an unwritten extent made written. *fresh: its contents are not the file's
  * yet, the caller zeroes it. An error other than -EIO leaves the file as it was. */
-static void ext_prezero(ext2_fs_t *fs, uint64_t b, uint32_t lbn)
+static void ext_prezero(ext2_fs_t *fs, ext2_inode_priv_t *file, uint64_t b, uint32_t lbn)
 {
-	bc_ent_t *z = ino_zero_block(fs, b, lbn);
+	bc_ent_t *z = ino_zero_block(fs, file, b, lbn);
 	if (z) bput(fs, z);
 }
 
-static int ext_map_write(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *in, uint32_t lbn, uint64_t *phys, int *fresh)
+static int ext_map_write(ext2_fs_t *fs, ext2_inode_priv_t *file, uint32_t lbn, uint64_t *phys, int *fresh)
 {
+	uint32_t ino = file->ino;
+	ext2_inode_t *in = &file->raw;
 	ext_path_t p;
 	int r = ext_path_find(fs, in, lbn, &p);
 	*fresh = 0;
@@ -3271,14 +3448,14 @@ static int ext_map_write(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *in, uint32_t
 		ext_path_put(fs, &p);
 		if (!uw) return 0;
 		*fresh = 1;
-		ext_prezero(fs, *phys, lbn);   /* an unwritten block holds old contents: zero before it reads as written */
+		ext_prezero(fs, file, *phys, lbn);   /* an unwritten block holds old contents: zero before it reads as written */
 		return ext_convert(fs, ino, in, lbn);
 	}
 	if (x) fs->goal = ext_start(x) + ext_len(x);   /* the block after the extent before it, as Linux's goal */
 	ext_path_put(fs, &p);
 	uint64_t b = alloc_block(fs, (ino - 1) / fs->inodes_per_group, 0);
 	if (!b) return -ENOSPC;
-	ext_prezero(fs, b, lbn);   /* zeroed before the extent links it, see leaf_alloc */
+	ext_prezero(fs, file, b, lbn);   /* zeroed before the extent links it, see leaf_alloc */
 	if ((r = ext_insert_run(fs, ino, in, lbn, b, 1, 0))) {
 		free_block(fs, b);
 		return r;
@@ -3870,7 +4047,7 @@ static int ino_block_for_write(ext2_fs_t *fs, ext2_inode_priv_t *priv, uint32_t 
 {
 	ext2_inode_t *in = &priv->raw;
 	if (in->i_flags & EXT4_EXTENTS_FL) {
-		int r = ext_map_write(fs, priv->ino, in, lbn, phys, created);
+		int r = ext_map_write(fs, priv, lbn, phys, created);
 		if (r) { *phys = 0; *created = 1; }
 		return r;
 	}
@@ -3882,20 +4059,19 @@ static int ino_block_for_write(ext2_fs_t *fs, ext2_inode_priv_t *priv, uint32_t 
 		uint64_t prev = inode_map_block(fs, in, lbn - 1);
 		if (prev) fs->goal = prev + 1;
 	}
-	*phys = inode_alloc_block_how(fs, in, priv->ino, lbn, 1);   /* zeroed before it is linked */
+	*phys = inode_alloc_block_how(fs, in, priv->ino, lbn, priv);   /* zeroed before it is linked */
 	return *phys ? 0 : -ENOSPC;
 }
 
 /* A block whose contents the file does not have yet: all zeros, dirty together
  * with the pointer that makes it the file's. A cached copy of an earlier life of
  * the block is zeroed too. NULL if the cache has no entry. */
-static bc_ent_t *ino_zero_block(ext2_fs_t *fs, uint64_t phys, uint32_t lbn)
+static bc_ent_t *ino_zero_block(ext2_fs_t *fs, ext2_inode_priv_t *p, uint64_t phys, uint32_t lbn)
 {
 	bc_ent_t *e = bnew_key(fs, phys, lbn);
 	if (!e) return NULL;
 	memset(e->buf, 0, fs->block_size);
-	e->data = 1;
-	bdirty(fs, e);
+	bdirty_file(fs, p, e, 1);
 	return e;
 }
 
@@ -3910,7 +4086,7 @@ static void write_mark(ext2_fs_t *fs, ext2_inode_priv_t *p, vfs_inode_t *vi)
 	if (p->marked == now && in->i_mtime == in->i_ctime && in->i_mtime_extra == in->i_ctime_extra) return;
 	p->marked = now;
 	ino_stamp(fs, in, vi, 1);
-	ino_write(fs, p);
+	ino_touch(fs, p);
 }
 
 /* The pages under the file's bytes [pos, pos + len), held: from the first on, as
@@ -3972,7 +4148,7 @@ static ssize_t ext2_write(vfs_file_t *f, const void *buf, size_t len)
 				if (fop_copy_from(run[i++]->buf + boff, src + done, chunk) != 0) err = -14;
 				else { pos += chunk; done += chunk; }
 			}
-			if (n) bput_run(fs, run, n, i);
+			if (n) bput_run(fs, priv, run, n, i);
 			if (err) break;
 			if (n) continue;
 		}
@@ -4006,8 +4182,7 @@ static ssize_t ext2_write(vfs_file_t *f, const void *buf, size_t len)
 				memcpy(e->buf + boff, got, chunk);
 				memset(e->buf + boff + chunk, 0, fs->block_size - boff - chunk);
 				if (fresh) bc_finish(fs, e, 0);
-				e->data = 1;
-				bdirty(fs, e);
+				bdirty_file(fs, priv, e, 1);
 				if (ino_size(in) < pos + chunk) {
 					in->i_size_lo   = (uint32_t)(pos + chunk);
 					in->i_size_high = (uint32_t)((pos + chunk) >> 32);
@@ -4030,8 +4205,7 @@ static ssize_t ext2_write(vfs_file_t *f, const void *buf, size_t len)
 			if (e) {
 				memcpy(e->buf + boff, got, chunk);
 				if (fresh && whole) bc_finish(fs, e, 0);
-				e->data = 1;
-				bdirty(fs, e);
+				bdirty_file(fs, priv, e, 0);
 			}
 		}
 		if (!e) { err = -5; break; }
@@ -4051,11 +4225,12 @@ static ssize_t ext2_write(vfs_file_t *f, const void *buf, size_t len)
 			in->i_size_lo   = (uint32_t)pos;
 			in->i_size_high = (uint32_t)(pos >> 32);
 			f->inode->size  = (off_t)pos;
+			file_ordered(fs, priv);
 			ino_write(fs, priv);
 		}
 		mutex_unlock(&fs->lock);
 	}
-	if (fs->bc_dirty > fs->bc_max / 4) ext2_flush(fs, -1);
+	if (fs->bc_dirty > fs->bc_max / 4) ext2_flush(fs, 0);
 	return done ? (ssize_t)done : err;
 }
 
@@ -4154,7 +4329,7 @@ again:
 		int er = ino_block_for_write(fs, priv, (uint32_t)lbn, &phys, &created);
 		if (created) {
 			if (phys) {
-				bc_ent_t *e = ino_zero_block(fs, phys, (uint32_t)lbn);
+				bc_ent_t *e = ino_zero_block(fs, priv, phys, (uint32_t)lbn);
 				if (e) bput(fs, e);
 			}
 			ino_write(fs, priv);   /* a failed alloc may have linked indirects or split the tree */
@@ -4197,7 +4372,7 @@ static uint64_t ext2_mmap_page(vfs_file_t *f, off_t off, int shared_write)
 	for (int full = 0; inside && !phys && shared_write; full++) {
 		int er = ino_block_for_write(fs, priv, lbn, &phys, &created);
 		if (created) {   /* with the pointer, as in ext2_write */
-			bc_ent_t *z = phys ? ino_zero_block(fs, phys, lbn) : NULL;
+			bc_ent_t *z = phys ? ino_zero_block(fs, priv, phys, lbn) : NULL;
 			if (z) bput(fs, z);
 			ino_write(fs, priv);
 		}
@@ -4221,7 +4396,10 @@ static uint64_t ext2_mmap_page(vfs_file_t *f, off_t off, int shared_write)
 	uint64_t pa = VIRT_TO_PHYS((uint64_t)e->buf);
 	pmm_hold((void *)pa);
 	e->data = 1;
-	if (shared_write) shared_add(fs, e, priv->ino);
+	if (shared_write) {
+		__atomic_store_n(&priv->mapped, 1, __ATOMIC_RELEASE);
+		shared_add(fs, e, priv->ino);
+	}
 	bput(fs, e);
 	return pa;
 }
@@ -4875,9 +5053,9 @@ static int do_truncate(ext2_fs_t *fs, ext2_inode_priv_t *priv, vfs_inode_t *vi, 
 			uint64_t phys = inode_map_block(fs, in, (uint32_t)(len / fs->block_size));
 			bc_ent_t *e = phys ? bget(fs, phys) : NULL;
 			if (e) {
-				e->data = 1;
 				memset(e->buf + tail, 0, fs->block_size - tail);
-				bput_dirty(fs, e);
+				bdirty_file(fs, priv, e, 1);
+				bput(fs, e);
 			}
 		}
 	}
@@ -5647,7 +5825,7 @@ static int ino_setattr(ext2_fs_t *fs, ext2_inode_priv_t *p, vfs_inode_t *vi, con
 	if (a->valid & ATTR_ATIME) { in->i_atime = (uint32_t)vi->atime; if (ns) in->i_atime_extra = vi->atime_nsec << 2; }
 	if (a->valid & ATTR_MTIME) { in->i_mtime = (uint32_t)vi->mtime; if (ns) in->i_mtime_extra = vi->mtime_nsec << 2; }
 	if (a->valid & ATTR_CTIME) { in->i_ctime = (uint32_t)vi->ctime; if (ns) in->i_ctime_extra = vi->ctime_nsec << 2; }
-	return ino_write(fs, p) ? -EIO : 0;
+	return ino_touch(fs, p) ? -EIO : 0;
 }
 
 static int ext2_setattr(vfs_inode_t *vi, const vfs_iattr_t *a)
@@ -5878,14 +6056,14 @@ again:;
 
 /* Zero the bytes [from, to) of file block lbn if it is written; a hole or an
  * unwritten block already reads as zeros. */
-static void ino_zero_range(ext2_fs_t *fs, ext2_inode_t *in, uint32_t lbn, uint32_t from, uint32_t to)
+static void ino_zero_range(ext2_fs_t *fs, ext2_inode_priv_t *p, uint32_t lbn, uint32_t from, uint32_t to)
 {
-	uint64_t phys = inode_map_block(fs, in, lbn);
+	uint64_t phys = inode_map_block(fs, &p->raw, lbn);
 	bc_ent_t *e = phys && from < to ? bget_key(fs, phys, lbn) : NULL;
 	if (!e) return;
 	memset(e->buf + from, 0, to - from);
-	e->data = 1;
-	bput_dirty(fs, e);
+	bdirty_file(fs, p, e, 1);
+	bput(fs, e);
 }
 
 /* PUNCH_HOLE (Linux ext4_punch_hole for extent files; the size stays): whole
@@ -5907,10 +6085,10 @@ static int ext2_punch_hole(vfs_inode_t *vi, uint64_t off, uint64_t len)
 		uint64_t end = off + len, first = (off + bs - 1) / bs, last = end / bs;
 		r = ext_remove_range(fs, priv->ino, in, first, last);
 		if (first > last) {   /* inside one block */
-			ino_zero_range(fs, in, (uint32_t)(off / bs), (uint32_t)(off % bs), (uint32_t)(end % bs));
+			ino_zero_range(fs, priv, (uint32_t)(off / bs), (uint32_t)(off % bs), (uint32_t)(end % bs));
 		} else if (!r) {
-			if (off % bs) ino_zero_range(fs, in, (uint32_t)(first - 1), (uint32_t)(off % bs), bs);
-			if (end % bs) ino_zero_range(fs, in, (uint32_t)last, 0, (uint32_t)(end % bs));
+			if (off % bs) ino_zero_range(fs, priv, (uint32_t)(first - 1), (uint32_t)(off % bs), bs);
+			if (end % bs) ino_zero_range(fs, priv, (uint32_t)last, 0, (uint32_t)(end % bs));
 		}
 		ino_stamp(fs, in, vi, 1);
 		if (ino_write(fs, priv) && !r) r = -EIO;
@@ -6198,7 +6376,7 @@ int ext2_sync_all(void)
 	int r = 0;
 	mutex_lock(&ext2_all_lock);
 	for (ext2_fs_t *fs = ext2_all; fs; fs = fs->next) {
-		ext2_flush(fs, 0);
+		ext2_flush(fs, 1);
 		if (fs->err) { if (!r) r = fs->err; fs->err = 0; }
 		if (fs->aborted && !r) r = -5;
 	}
@@ -6206,18 +6384,80 @@ int ext2_sync_all(void)
 	return r;
 }
 
-/* fsync: the filesystem the file is on, written back as ext2_sync_all does for
- * each. 1 for an inode that is not an ext2 file or directory (a FIFO or device
- * node on ext2 has nothing here to write). An open file keeps its mount. */
+/* The commit tid is on the disk when this returns, made now if nobody else did: one
+ * serves all who wait for it. 1: and so is everything written before the call. */
+static int commit_to(ext2_fs_t *fs, uint32_t tid)
+{
+	int durable = 0;
+	if (!tid_after(tid, __atomic_load_n(&fs->tid_done, __ATOMIC_ACQUIRE))) return 0;
+	mutex_lock(&fs->flush_lock);
+	if (!fs->frozen && !fs->aborted && tid_after(tid, fs->tid_done)) durable = flush_all(fs, 0);
+	mutex_unlock(&fs->flush_lock);
+	return durable;
+}
+
+/* The contents of p written until now are with the disk (in its cache, maybe). */
+static void file_out(ext2_fs_t *fs, ext2_inode_priv_t *p)
+{
+	data_out(fs, p, OUT_ALL);
+	uint64_t f = spin_lock_irq(&fs->cache_lock);
+	uint32_t last = p->mapped ? fs->batches : p->batch;   /* mapped: any may have taken a page of it, see data_out */
+	spin_unlock_irq(&fs->cache_lock, f);
+	batches_wait(fs, last);
+}
+
+/* The flusher writes the contents of files whose owner asked for it and does not
+ * wait: many at a time, in disk order. */
+static spinlock_t   ext2_ask_lock = SPINLOCK_INIT;
+static int          ext2_asked;
+static wait_queue_t ext2_ask_wait = WAIT_QUEUE_INIT;
+
+static void file_ask(ext2_fs_t *fs, ext2_inode_priv_t *p)
+{
+	uint64_t f = spin_lock_irq(&fs->cache_lock);
+	int ask = p->dirty.head && !p->asked;
+	if (ask) p->asked = 1;
+	spin_unlock_irq(&fs->cache_lock, f);
+	if (!ask) return;
+	f = spin_lock_irq(&ext2_ask_lock);
+	ext2_asked = 1;
+	spin_unlock_irq(&ext2_ask_lock, f);
+	wq_wake(&ext2_ask_wait);
+}
+
+/* The flusher's: sleeps until some are asked for, or the tick `until`. */
+static void ext2_flush_asked(uint64_t until)
+{
+	uint64_t f = spin_lock_irq(&ext2_ask_lock);
+	if (!ext2_asked && kernel_ticks < until) {
+		sleep_on_locked_until(&ext2_ask_wait, &ext2_ask_lock, f, until);
+		f = spin_lock_irq(&ext2_ask_lock);
+	}
+	int asked = ext2_asked;
+	ext2_asked = 0;
+	spin_unlock_irq(&ext2_ask_lock, f);
+	if (!asked) return;
+	mutex_lock(&ext2_all_lock);
+	for (ext2_fs_t *fs = ext2_all; fs; fs = fs->next) data_out(fs, NULL, OUT_ASKED);
+	mutex_unlock(&ext2_all_lock);
+}
+
+/* fsync and its relatives (VFS_SYNC_*): the file's own contents, and for those that
+ * promise something the commit that has its last change, if that is not on the disk
+ * yet. 1 for an inode that is not an ext2 file or directory (a FIFO or device node on
+ * ext2 has nothing here to write). An open file keeps its mount. */
 int ext2_sync_inode(vfs_inode_t *in, int how)
 {
-	(void)how;   /* the whole filesystem goes, whichever was asked for */
-	if (!in || in->iops != &ext2_iops || !in->priv) return 1;
-	ext2_fs_t *fs = ((ext2_inode_priv_t *)in->priv)->fs;
+	ext2_inode_priv_t *p = in && in->iops == &ext2_iops ? in->priv : NULL;
+	ext2_fs_t *fs = p ? p->fs : NULL;
 	if (!fs) return 1;
-	int r = 0;
-	ext2_flush(fs, ((ext2_inode_priv_t *)in->priv)->ino);
-	int b = block_flush(fs->bdev);        /* data written over in place made no commit */
+	if (__atomic_load_n(&p->mapped, __ATOMIC_ACQUIRE)) shared_scan(fs, p);
+	if (how == VFS_SYNC_START) file_ask(fs, p);
+	else file_out(fs, p);
+	if (how >= VFS_SYNC_OUT) return fs->aborted ? -5 : 0;   /* an error is the next fsync's to say */
+	int r = 0, b = 0;
+	if (!commit_to(fs, __atomic_load_n(how == VFS_SYNC_DATA ? &p->map_tid : &p->tid, __ATOMIC_ACQUIRE)))
+		b = block_flush(fs->bdev);   /* contents written over in place made no commit */
 	if (fs->err) { r = fs->err; fs->err = 0; }
 	if (fs->aborted && !r) r = -5;
 	return r ? r : b;
@@ -6254,10 +6494,14 @@ static void sb_state(ext2_fs_t *fs, int clean)
 static void ext2_seal(ext2_fs_t *fs)
 {
 	if (fs->rdonly) return;
-	ext2_flush(fs, 0);
+	ext2_flush(fs, 1);
 	mutex_lock(&fs->flush_lock);
 	if (!fs->frozen) {
+		uint64_t f = spin_lock_irq(&fs->cache_lock);
 		fs->frozen = 1;
+		uint32_t last = fs->batches;
+		spin_unlock_irq(&fs->cache_lock, f);
+		batches_wait(fs, last);   /* an fsync's */
 		if (fs->aborted) { mutex_unlock(&fs->flush_lock); return; }
 		/* empty log first: e2fsck refuses one with no recovery flag */
 		if (fs->jmap) { jsb_store(fs, 0, fs->jseq); block_flush(fs->bdev); }
@@ -6329,11 +6573,12 @@ static void ext2_flushd(void)
 {
 	/* frequent enough that metadata stays well within a log */
 	for (uint32_t n = 1;; n++) {
-		task_sleep_until(kernel_ticks + TIMER_HZ);
+		uint64_t until = kernel_ticks + TIMER_HZ;
+		while (kernel_ticks < until) ext2_flush_asked(until);
 		int due = n % EXT2_FLUSH_SECS == 0;
 		mutex_lock(&ext2_all_lock);
 		for (ext2_fs_t *fs = ext2_all; fs; fs = fs->next)
-			if (due || (fs->jmap && fs->bc_meta > fs->jlen / 4)) ext2_flush(fs, 0);
+			if (due || (fs->jmap && fs->bc_meta > fs->jlen / 4)) ext2_flush(fs, 1);
 		mutex_unlock(&ext2_all_lock);
 	}
 }
@@ -6740,6 +6985,9 @@ static ext2_fs_t *ext2_fs_new(block_device_t *bdev, const ext2_super_t *sb, uint
 	fs->lock        = (mutex_t)MUTEX_INIT;
 	fs->flush_lock  = (mutex_t)MUTEX_INIT;
 	fs->io_lock     = (mutex_t)MUTEX_INIT;
+	fs->scan_lock   = (mutex_t)MUTEX_INIT;
+	wait_queue_init(&fs->batch_wait);
+	fs->tid         = 1;
 	fs->ref_lock    = (spinlock_t)SPINLOCK_INIT;
 	fs->mounts      = 1;   /* the mount being made; a failed one drops it */
 	fs->bc_max = buddy_free_pages() / 2;

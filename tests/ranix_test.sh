@@ -1121,6 +1121,7 @@ check "c-ext2rw-1k"       "OK"                 "$(timeout 40 /bin/test_ext2rw /m
 check "c-ext2rw-4k"       "OK"                 "$(timeout 40 /bin/test_ext2rw /mnt2 2>&1 | last)"
 check "c-lockfair"        "OK"                 "$(timeout 30 /bin/test_lockfair /mnt2 2>&1 | last)"
 check "c-fsyncscope"      "OK"                 "$(timeout 30 /bin/test_fsyncscope /mnt2 2>&1 | last)"
+check "c-fsynccost"       "OK"                 "$(timeout 60 /bin/test_fsynccost /mnt 2>&1 | last)"
 check "c-truncmap"         "OK"                 "$(timeout 30 /bin/test_truncmap /mnt2 2>&1 | last)"
 check "c-procleak"         "OK"                 "$(timeout 60 /bin/test_procleak 2>&1 | last)"
 check "c-rmlist"           "OK"                 "$(mkdir -p /root/rmlist && timeout 120 /bin/test_rmlist /tmp /dev/shm /root/rmlist /mnt 2>&1 | tail -3 | tr '\n' ' ' | sed 's/ *$//;s/.* OK$/OK/'; rmdir /root/rmlist 2>/dev/null)"

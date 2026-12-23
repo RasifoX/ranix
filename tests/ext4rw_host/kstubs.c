@@ -135,6 +135,11 @@ void csprng_bytes(void *out, size_t len)
 	for (size_t i = 0; i < len; i++) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; o[i] = (unsigned char)x; }
 }
 void task_sleep_until(uint64_t deadline) { (void)deadline; }
+/* One thread: whoever would sleep until another has done something sleeps for ever. */
+void sleep_on_locked(wait_queue_t *q, spinlock_t *l, uint64_t f) { (void)q; (void)l; (void)f; host_die("a sleep nobody ends"); }
+void sleep_on_locked_until(wait_queue_t *q, spinlock_t *l, uint64_t f, uint64_t deadline) { (void)q; (void)l; (void)f; (void)deadline; }
+void wait_queue_init(wait_queue_t *q) { memset(q, 0, sizeof(*q)); }
+void wake_up(wait_queue_t *q) { (void)q; }
 /* the page cache's cgroup charge (kernel/cgroup.c): the host model has no cgroups */
 void *cgroup_cache_charge(long n) { (void)n; return NULL; }
 void cgroup_cache_uncharge(void *cg, long n) { (void)cg; (void)n; }
