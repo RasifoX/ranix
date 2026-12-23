@@ -14,8 +14,8 @@ for t in mkfs.ext4 mkfs.ext3 debugfs e2fsck; do
 	command -v $t >/dev/null 2>&1 || { echo "ext4rw: SKIP (no $t)"; exit 0; }
 done
 case $(uname -m) in
-	x86_64|amd64) A=x86_64 ;;
-	aarch64|arm64) A=aarch64 ;;
+	x86_64|amd64) A=x86_64 CRC="kernel/lib/crc32c.c arch/x86_64/crc32c.c" ;;
+	aarch64|arm64) A=aarch64 CRC=kernel/lib/crc32c.c ;;
 	*) echo "ext4rw: SKIP (no kernel headers for $(uname -m))"; exit 0 ;;
 esac
 O=$(mktemp -d)
@@ -31,11 +31,11 @@ if [ -n "$EXT4RW_ASAN" ]; then SAN="-fsanitize=address -fno-omit-frame-pointer";
 # the driver as the kernel builds it: its own headers, freestanding
 sh "$T/scripts/genconfig.sh" "$T/defconfig" "$O/inc/generated/autoconf.h" "$O/auto.conf"
 K="-std=gnu11 -ffreestanding -nostdinc -O1 -g -fno-strict-aliasing -w -I$T/include -I$T/drivers -I$T -I$T/arch/$A/include -I$O/inc"
-for f in kernel/fs/ext2.c kernel/fs/ext4_csum.c kernel/fs/ext4_xattr.c kernel/lib/acl.c kernel/lib/crc32c.c tests/ext4rw_host/kstubs.c tests/ext4rw_host/scenario.c tests/ext4rw_host/extents.c tests/ext4rw_host/xattrs.c; do
-	$CC $K $SAN -c "$T/$f" -o "$O/$(basename "$f" .c).o"
+for f in kernel/fs/ext2.c kernel/fs/ext4_csum.c kernel/fs/ext4_xattr.c kernel/lib/acl.c $CRC tests/ext4rw_host/kstubs.c tests/ext4rw_host/scenario.c tests/ext4rw_host/extents.c tests/ext4rw_host/xattrs.c; do
+	$CC $K $SAN -c "$T/$f" -o "$O/$(echo "$f" | tr / _ | sed "s/[.]c$//").o"
 done
 $CC -std=gnu11 -O1 -g -Wall $SAN -c "$D/hostio.c" -o "$O/hostio.o"
-$CC $SAN -Wl,--wrap=crc32c_update "$O"/ext2.o "$O"/ext4_csum.o "$O"/ext4_xattr.o "$O"/acl.o "$O"/crc32c.o "$O"/kstubs.o "$O"/scenario.o "$O"/extents.o "$O"/xattrs.o "$O"/hostio.o -o "$O/ext4rw"
+$CC $SAN -Wl,--wrap=crc32c_update "$O"/*.o -o "$O/ext4rw"
 $CC -std=gnu11 -O2 -Wall "$D/cutpower.c" -o "$O/cutpower"
 $CC -std=gnu11 -O2 -Wall -DHOST_TEST -I"$T" -I"$T/include" "$T/tests/host_ext4csum.c" "$T/kernel/fs/ext4_csum.c" \
 	"$T/kernel/lib/crc32c.c" -o "$O/ext4csum"

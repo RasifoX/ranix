@@ -3,9 +3,12 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 /* kernel/lib/crc32c.c: the standard check value, a split update equal to one
- * pass, and the raw (ext4_chksum) form against a bitwise reference. */
+ * pass, and the raw (ext4_chksum) form against a bitwise reference. On x86_64
+ * the crc32 instruction's version (arch/x86_64/crc32c.c) against the same, at
+ * every alignment. "crc32c speed": what a 4 KB block takes each way. */
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <kernel/lib/crc32c.h>
 
 static int fails;
@@ -20,7 +23,44 @@ static uint32_t ref(uint32_t crc, const unsigned char *p, size_t n)
 	return crc;
 }
 
-int main(void)
+static double block_ns(uint32_t (*f)(uint32_t, const void *, size_t), const void *buf)
+{
+	enum { BLOCKS = 20000 };
+	struct timespec a, b;
+	uint32_t c = ~0u;
+	clock_gettime(CLOCK_MONOTONIC, &a);
+	for (int i = 0; i < BLOCKS; i++) c = f(c, buf, 4096);
+	clock_gettime(CLOCK_MONOTONIC, &b);
+	if (c == 0) puts("(the sum is 0)");   /* it is used */
+	return ((b.tv_sec - a.tv_sec) * 1e9 + (b.tv_nsec - a.tv_nsec)) / BLOCKS;
+}
+
+#ifdef __x86_64__
+int arch_crc32c(uint32_t *crc, const void *buf, size_t len);
+
+static uint32_t by_instruction(uint32_t crc, const void *buf, size_t len)
+{
+	arch_crc32c(&crc, buf, len);
+	return crc;
+}
+
+/* 0: this CPU does not have it */
+static int instruction(const unsigned char *buf)
+{
+	uint32_t c = 0;
+	if (!arch_crc32c(&c, buf, 0)) return 0;
+	for (size_t at = 0; at < 9; at++)
+		for (size_t n = 0; n < 300; n++)
+			T(by_instruction(0x9ABCDEF0u ^ (uint32_t)n, buf + at, n) == ref(0x9ABCDEF0u ^ (uint32_t)n, buf + at, n),
+			  "by instruction, %zu bytes at %zu", n, at);
+	return 1;
+}
+#else
+static uint32_t by_instruction(uint32_t crc, const void *buf, size_t len) { (void)buf; (void)len; return crc; }
+static int instruction(const unsigned char *buf) { (void)buf; return 0; }
+#endif
+
+int main(int argc, char **argv)
 {
 	const char *v = "123456789";
 	uint32_t c = ~crc32c_update(~0u, v, 9);
@@ -42,8 +82,13 @@ int main(void)
 		  "split update, %zu bytes", n);
 	}
 	T(crc32c_update(0x5A5A5A5Au, buf, 0) == 0x5A5A5A5Au, "empty update");
+	int has = instruction(buf);
 
+	if (argc > 1 && !strcmp(argv[1], "speed")) {
+		printf("4 KB by table: %.0f ns\n", block_ns(crc32c_update, buf));
+		if (has) printf("4 KB by instruction: %.0f ns\n", block_ns(by_instruction, buf));
+	}
 	if (fails) { printf("crc32c: %d failures\n", fails); return 1; }
-	printf("crc32c: OK\n");
+	printf("crc32c: OK%s\n", has ? "" : " (the table; no instruction here)");
 	return 0;
 }
