@@ -3469,8 +3469,8 @@ int vfs_mount_opts(const char *path, const char *fstype, void *data, unsigned lo
 
 	mnt_namespace_t *mns = current_mnt_ns();
 	uint64_t f = spin_lock_irq(&vfs_lock);
-	if (strcmp(path, "/") == 0) {
-		root_dentry = mnt->root;
+	if (!root_dentry) {
+		root_dentry = mnt->root;   /* the boot's first; a later one on "/" lies on what is there, as anywhere */
 	} else {
 		spin_unlock_irq(&vfs_lock, f);
 		uint32_t ctx;
