@@ -154,6 +154,7 @@ static void sig_cont_stop_locked(process_t *t, int sig)
 {
 	if (sig == SIGCONT) {
 		sig_cancel_locked(t, STOP_SIG_MASK);
+		t->job_stop_due = 0;
 		if (t->job_stopped) {
 			t->job_stopped = 0;
 			t->job_continued = 1;
@@ -800,11 +801,16 @@ static int sig_default_stop(int sig)
 
 /* Stop the current task on signal `sig` (SIGSTOP/TSTP/TTIN/TTOU): publish the
  * job-control stop, wake the parent's waitpid(WUNTRACED) poll, and sleep until
- * SIGCONT clears job_stopped (SIGKILL also breaks out, to terminate). */
+ * SIGCONT clears job_stopped (SIGKILL also breaks out, to terminate). The caller
+ * set job_stop_due as it took the signal: a SIGCONT that came since called the
+ * stop off, and stopping all the same would be for good (Linux's
+ * JOBCTL_STOP_DEQUEUED). */
 static void job_stop_self(int sig)
 {
 	process_t *p = task_current();
 	uint64_t sf = spin_lock_irq(&sched_lock);
+	if (!p->job_stop_due) { spin_unlock_irq(&sched_lock, sf); return; }
+	p->job_stop_due      = 0;
 	p->job_stopped       = 1;
 	p->job_stop_sig      = sig;
 	p->job_stop_reported = 0;
@@ -864,6 +870,7 @@ int tty_jobctl_check(void *tty, vfs_fops_t *tty_fops, pid_t fg_pgrp, int sig)
 
 	uint64_t f = spin_lock_irq(&sched_lock);
 	int orphan = pgrp_is_orphaned_locked(p->pgrp, p->sid);
+	p->job_stop_due = !orphan;
 	spin_unlock_irq(&sched_lock, f);
 	if (orphan) return -EIO;
 
@@ -1347,9 +1354,11 @@ static int sig_take_next(process_t *p, sigqueue_t *si)
 		 * write could erase a bit a poster OR'd in concurrently — a silently dropped
 		 * signal. (Cross-CPU on both arches.) */
 		uint64_t sigf = spin_lock_irq(&sched_lock);
-		have_si = sig_take_locked(p, sig, si);
+		/* a SIGCONT takes a stop signal back, and it may since it was chosen */
+		have_si = p->sig_pending & SIG_BIT(sig) ? sig_take_locked(p, sig, si) : -1;
+		if (have_si >= 0) p->job_stop_due = 1;   /* of any signal: a tracer may put a stop in its place */
 		spin_unlock_irq(&sched_lock, sigf);
-	} while (have_si < 0);   /* a stale timer signal, dropped: the next */
+	} while (have_si < 0);   /* a stale timer signal, dropped, or one taken back: the next */
 
 	if (!have_si) {
 		si->si_signo = sig;

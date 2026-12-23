@@ -1628,6 +1628,7 @@ static void exit_hangup_session(process_t *p)
 		if (t->ctty == dead_ctty && t->sid == dead_sid && t != p) {
 			sig_add_locked(t, SIG_BIT(SIGHUP) | SIG_BIT(SIGCONT));
 			sig_cancel_locked(t, SIG_BIT(SIGTSTP) | SIG_BIT(SIGTTIN) | SIG_BIT(SIGTTOU));
+			t->job_stop_due = 0;
 			if (t->job_stopped) { t->job_stopped = 0; t->job_continued = 1; }
 			if (t->state == PROC_SLEEPING) {
 				t->state = PROC_READY;

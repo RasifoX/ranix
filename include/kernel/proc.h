@@ -370,6 +370,7 @@ typedef struct process {
 	stack_t         altstack;
 
 	/* ── job control (terminal stop/cont) ─────── */
+	int             job_stop_due;         /* 1 from taking a signal to the stop it may end in; a SIGCONT in between calls it off */
 	int             job_stopped;          /* 1 while stopped by SIGSTOP/TSTP/TTIN/TTOU */
 	int             job_stop_sig;         /* the stop signal (waitpid WIFSTOPPED status) */
 	int             job_stop_reported;    /* 1 = waitpid WUNTRACED already reported this stop */
