@@ -372,36 +372,25 @@ static void pipe_side_gone(pipe_t *pipe)
     poll_src_gone(&pipe->src);
 }
 
-/* The pipe's inode is the pipe's own (cached = 1): the last end frees it here.
- * So no end's file may reach it after this returns: the other end may be
- * closing on another CPU and free it the moment the lock drops. file->inode is
- * cleared before that, and fput, which goes on after ->close, sees
- * no inode. (They read it after close: the last close freed the inode, its
- * memory went to someone else, and fput freed that: "kfree bad ptr", panic.) */
+/* An end leaves the pipe. The pipe itself is its inode's and goes with that, once
+ * no file is on it: the other end's, one opened through /proc/self/fd/N, or one
+ * that is only a place (O_PATH) and is neither reader nor writer. */
 static int pipe_close(vfs_file_t *file)
 {
     pipe_t *pipe = (pipe_t *)file->inode->priv;
-    vfs_inode_t *inode = file->inode;
-    file->inode = NULL;
     uint64_t f = spin_lock_irq(&pipe->lock);
-
     int acc = file->flags & 3;           /* O_RDWR: a reopened end counts as both */
     if (acc != O_WRONLY && pipe->readers > 0) pipe->readers--;
     if (acc != O_RDONLY && pipe->writers > 0) pipe->writers--;
     if (pipe->async_rd == file) pipe->async_rd = NULL;
     pipe_side_gone(pipe);
-
-    if (pipe->readers == 0 && pipe->writers == 0) {
-        spin_unlock_irq(&pipe->lock, f);
-        pipe_buffer_undo(pipe);
-        kfree(pipe);
-        kfree(inode);
-    } else {
-        spin_unlock_irq(&pipe->lock, f);
-    }
-
+    spin_unlock_irq(&pipe->lock, f);
     return 0;
 }
+
+/* The last file has left the pipe's inode; the pipe_t goes with the inode (priv) */
+static void pipe_inode_release(vfs_inode_t *in) { pipe_buffer_undo(in->priv); }
+static vfs_iops_t pipe_iops = { .release = pipe_inode_release };
 
 static int pipe_poll(vfs_file_t *file)
 {
@@ -667,9 +656,10 @@ int vfs_pipe(int pipefd[2], int flags)
     inode->uid    = task_fsuid(task_current());
     inode->gid    = task_fsgid(task_current());
     inode->fops   = &pipe_fops;
+    inode->iops   = &pipe_iops;
     inode->priv   = pipe;
     inode->refcount = 2;
-    inode->cached = 1; /* pipe_close handles inode lifetime internally */
+    inode->open_refs = 2;   /* its two ends */
 
     vfs_file_t *rf = kmalloc(sizeof(*rf));
     vfs_file_t *wf = kmalloc(sizeof(*wf));
@@ -685,14 +675,12 @@ int vfs_pipe(int pipefd[2], int flags)
     memset(rf, 0, sizeof(*rf));
     rf->inode = inode;
     rf->flags = O_RDONLY | (flags & O_NONBLOCK);
-    rf->refcount = 0;
 
     memset(wf, 0, sizeof(*wf));
     wf->inode = inode;
     /* O_DIRECT, a packet pipe (Linux 3.4): only the write end carries the flag, as
      * in Linux's create_pipe_files (F_GETFL shows it there, not on the read end) */
     wf->flags = O_WRONLY | (flags & (O_NONBLOCK | O_DIRECT));
-    wf->refcount = 0;
 
     /* Both ends in the table or neither. The results were not looked at: past
      * RLIMIT_NOFILE pipe() said 0 with -EMFILE for an fd, and the pipe, its
@@ -710,13 +698,12 @@ int vfs_pipe(int pipefd[2], int flags)
     }
     int r1 = fd_alloc_from(p->fds, wf, 0, flags & O_CLOEXEC);
     if (r1 < 0) {
-        /* the read end is in the table: take it back and let it go as any close
-         * would (fput: pipe_close drops the reader); the write end never was in
-         * it, so its close is called directly, and the pipe goes with it */
-        vfs_file_t *x = fd_remove(p->fds, r0);
-        if (x == rf) fput(x);
-        else if (x) fd_alloc_at(p->fds, x, r0);   /* not ours any more: put it back */
+        /* the read end is in the table: take it back, if it is still ours, and let
+         * it go as any close would; the write end never was in it */
+        vfs_file_t *x = fd_remove_same(p->fds, r0, rf);
+        if (x) fput(x);
         pipe_close(wf);
+        vfs_inode_put(inode);
         kfree(wf);
         return r1;
     }

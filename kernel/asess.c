@@ -419,10 +419,8 @@ static int sfd_alloc(asess_t *s)
 	in->priv = s;
 	in->priv_static = 1;
 	in->refcount = 1;
-	f->inode = in;
-	int fd = fd_alloc(task_current()->fds, f);
-	if (fd < 0) { kfree(in); kfree(f); return fd; }
-	fd_set_cloexec(task_current()->fds, fd, 1);
+	int fd = fd_alloc_own(f, in, 1);
+	if (fd < 0) { kfree(in); kfree(f); }
 	return fd;
 }
 

@@ -4967,6 +4967,18 @@ int fd_alloc(fd_table_t *t, vfs_file_t *f)
 	return fd_alloc_from(t, f, 0, 0);
 }
 
+/* A new descriptor of the caller's for f, a file (its flags and priv set) on the
+ * inode in, which has no name and no other file: an eventfd, a socket, a message
+ * queue. The file is an open of its inode as one by a path is. All of it is set
+ * before the number shows: from then on any thread may use it, or close it. On an
+ * error f and in are still the caller's. */
+int fd_alloc_own(vfs_file_t *f, vfs_inode_t *in, int cloexec)
+{
+	f->inode = in;
+	in->open_refs = 1;
+	return fd_alloc_from(task_current()->fds, f, 0, cloexec);
+}
+
 /* The caller's hold on f becomes a descriptor's. Whatever is still to be done to f
  * is done before this: from here on any thread may use it, or close it. With no
  * descriptor to be had f goes. The fd or -errno. */

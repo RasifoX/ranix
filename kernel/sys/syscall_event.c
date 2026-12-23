@@ -205,14 +205,10 @@ static long sys_eventfd2(unsigned int initval, int flags)
     vfs_file_t *f = kmalloc(sizeof(*f));
     if (!f) { kfree(in); kfree(efd); return -ENOMEM; }
     memset(f, 0, sizeof(*f));
-    f->inode    = in;
     f->flags    = anon_file_flags(flags);
-    f->refcount = 0;   /* fd_alloc takes the +1; a single close() then frees */
 
-    process_t *p = task_current();
-    int fd = fd_alloc(p->fds, f);
-    if (fd < 0) { kfree(f); kfree(in); kfree(efd); return fd == -1 ? -12 : fd; }
-    if (flags & EFD_CLOEXEC) fd_set_cloexec(p->fds, fd, 1);
+    int fd = fd_alloc_own(f, in, flags & EFD_CLOEXEC);
+    if (fd < 0) { kfree(f); kfree(in); kfree(efd); }
     return fd;
 }
 
@@ -354,17 +350,10 @@ static long sys_timerfd_create(int clockid, int flags)
     vfs_file_t *f = kmalloc(sizeof(*f));
     if (!f) { kfree(in); kfree(t); return -ENOMEM; }
     memset(f, 0, sizeof(*f));
-    f->inode    = in;
     f->flags    = anon_file_flags(flags);
-    f->refcount = 0;   /* fd_alloc takes the +1; a single close() then frees */
 
-    process_t *p = task_current();
-    int fd = fd_alloc(p->fds, f);
-    if (fd < 0) {
-        kfree(f); kfree(in); kfree(t);
-        return fd == -1 ? -12 : fd;
-    }
-    if (flags & O_CLOEXEC) fd_set_cloexec(p->fds, fd, 1);
+    int fd = fd_alloc_own(f, in, flags & O_CLOEXEC);
+    if (fd < 0) { kfree(f); kfree(in); kfree(t); }
     return fd;
 }
 
@@ -513,13 +502,11 @@ static long anon_file_install(vfs_inode_t *in, vfs_file_t *f, int cloexec)
     process_t *p = task_current();
     /* before the fd is visible: a sibling's close drops this count */
     atomic_fetch_add32((volatile uint32_t *)&in->open_refs, 1);
-    int fd = fd_alloc(p->fds, f);
+    int fd = fd_alloc_from(p->fds, f, 0, cloexec);
     if (fd < 0) {
         vfs_inode_put(in);   /* nameless: it goes with its last open */
         kfree(f);
-        return fd == -1 ? -12 : fd;
     }
-    if (cloexec) fd_set_cloexec(p->fds, fd, 1);
     return fd;
 }
 
@@ -1030,18 +1017,13 @@ static long sys_inotify_init1(int flags)
     in->fops     = &inotify_fops;
     in->priv     = inst;
     in->refcount = 1;
-    f->inode    = in;
-    f->refcount = 0;   /* fd_alloc takes the +1; close() frees */
     f->flags    = O_RDONLY | (flags & O_NONBLOCK);   /* Linux opens inotify read-only */
 
-    int fd = fd_alloc(p->fds, f);
+    int fd = fd_alloc_own(f, in, flags & O_CLOEXEC);
     if (fd < 0) {
-        f->refcount = 1;
         inotify_close_vfs(f);
         kfree(f); kfree(in);
-        return fd == -1 ? -12 : fd;
     }
-    if (flags & O_CLOEXEC) fd_set_cloexec(p->fds, fd, 1);
     return fd;
 }
 
@@ -1310,13 +1292,10 @@ static long sys_signalfd4(int fd, const uint64_t *umask, size_t sigsetsize, int 
     vfs_file_t *f = kmalloc(sizeof(*f));
     if (!f) { kfree(sfd); kfree(in); return -ENOMEM; }
     __builtin_memset(f, 0, sizeof(*f));
-    f->inode    = in;
-    f->refcount = 0;   /* fd_alloc takes the +1; a single close() then frees */
     f->flags = anon_file_flags(flags);
 
-    int newfd = fd_alloc(p->fds, f);
-    if (newfd < 0) { kfree(f); kfree(sfd); kfree(in); return newfd == -1 ? -12 : newfd; }
-    if (flags & O_CLOEXEC) fd_set_cloexec(p->fds, newfd, 1);
+    int newfd = fd_alloc_own(f, in, flags & O_CLOEXEC);
+    if (newfd < 0) { kfree(f); kfree(sfd); kfree(in); }
     return newfd;
 }
 

@@ -112,11 +112,9 @@ static int fsctx_fd(fs_ctx_t *c, int cloexec)
 	vfs_file_t *f = kmalloc(sizeof(*f));
 	if (!f) { kfree(in); return -ENOMEM; }
 	memset(f, 0, sizeof(*f));
-	f->inode = in;
 	f->flags = O_RDWR;
-	int fd = fd_alloc(task_current()->fds, f);
-	if (fd < 0) { kfree(f); kfree(in); return fd == -1 ? -ENOMEM : fd; }
-	fd_set_cloexec(task_current()->fds, fd, cloexec);
+	int fd = fd_alloc_own(f, in, cloexec);
+	if (fd < 0) { kfree(f); kfree(in); }
 	return fd;
 }
 

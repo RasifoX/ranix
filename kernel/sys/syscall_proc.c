@@ -1877,12 +1877,9 @@ int pidfd_open_since(pid_t global, uint64_t since, unsigned int flags)
 	vfs_file_t *f = kmalloc(sizeof(*f));
 	if (!f) { kfree(in); return -ENOMEM; }
 	memset(f, 0, sizeof(*f));
-	f->inode    = in;
 	f->flags    = O_RDWR | (flags & O_NONBLOCK);
-	f->refcount = 0;   /* fd_alloc takes the +1 */
-	int fd = fd_alloc(task_current()->fds, f);
-	if (fd < 0) { kfree(f); kfree(in); return fd == -1 ? -12 : fd; }
-	fd_set_cloexec(task_current()->fds, fd, 1);
+	int fd = fd_alloc_own(f, in, 1);
+	if (fd < 0) { kfree(f); kfree(in); }
 	return fd;
 }
 
@@ -1899,11 +1896,9 @@ int pidfd_reserve(unsigned int flags)
 	vfs_file_t *f = kmalloc(sizeof(*f));
 	if (!f) { kfree(in); return -ENOMEM; }
 	memset(f, 0, sizeof(*f));
-	f->inode = in;
 	f->flags = O_RDWR | (flags & O_NONBLOCK);
-	int fd = fd_alloc(task_current()->fds, f);
-	if (fd < 0) { kfree(f); kfree(in); return fd == -1 ? -ENOMEM : fd; }
-	fd_set_cloexec(task_current()->fds, fd, 1);
+	int fd = fd_alloc_own(f, in, 1);
+	if (fd < 0) { kfree(f); kfree(in); }
 	return fd;
 }
 
@@ -1981,10 +1976,8 @@ static long sys_pidfd_getfd(int pidfd, int targetfd, unsigned int flags)
 	vfs_file_t *f = fget_raw(tfds, targetfd);
 	fd_table_put(tfds);
 	if (!f) return -EBADF;
-	int fd = fd_alloc(task_current()->fds, f);   /* takes its own reference */
+	int fd = fd_alloc_from(task_current()->fds, f, 0, 1);   /* takes its own reference */
 	fput(f);
-	if (fd < 0) return fd == -1 ? -EMFILE : fd;
-	fd_set_cloexec(task_current()->fds, fd, 1);
 	return fd;
 }
 

@@ -130,12 +130,9 @@ static long sys_create_ruleset(const struct landlock_ruleset_attr *uattr, size_t
 	vfs_file_t *f = kmalloc(sizeof *f);
 	if (!f) { kfree(in); kfree(rs); return -ENOMEM; }
 	memset(f, 0, sizeof *f);
-	f->inode = in;
 	f->flags = O_RDWR;
-	process_t *p = task_current();
-	int fd = fd_alloc(p->fds, f);
-	if (fd < 0) { kfree(f); kfree(in); kfree(rs); return fd == -1 ? -ENOMEM : fd; }
-	fd_set_cloexec(p->fds, fd, 1);   /* as Linux: a ruleset fd never crosses exec */
+	int fd = fd_alloc_own(f, in, 1);   /* close-on-exec, as Linux: a ruleset fd never crosses exec */
+	if (fd < 0) { kfree(f); kfree(in); kfree(rs); }
 	return fd;
 }
 

@@ -55,17 +55,14 @@ static int kvm_new_fd(vfs_fops_t *fops, void *priv)
 	vfs_file_t  *file  = kmalloc(sizeof(*file));
 	if (!inode || !file) { kfree(inode); kfree(file); return -ENOMEM; }
 	memset(inode, 0, sizeof(*inode));
-	inode->mode = S_IFREG | 0600;
+	inode->mode = 0600;   /* no file type, as Linux's anon inodes */
 	inode->fops = fops;
 	inode->iops = &kvm_iops;
 	memset(file, 0, sizeof(*file));
 	file->flags = O_RDWR;
 	file->priv  = priv;
-	file->inode = inode;
-	process_t *p = task_current();
-	int fd = fd_alloc(p->fds, file);
-	if (fd < 0) { kfree(file); kfree(inode); return -EMFILE; }
-	fd_set_cloexec(p->fds, fd, 1);
+	int fd = fd_alloc_own(file, inode, 1);
+	if (fd < 0) { kfree(file); kfree(inode); }
 	return fd;
 }
 

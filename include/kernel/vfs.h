@@ -977,6 +977,7 @@ void        fd_table_put(fd_table_t *t);    /* decrement refcount; destroy when 
 int         fd_alloc(fd_table_t *t, vfs_file_t *f);
 int         fd_alloc_at(fd_table_t *t, vfs_file_t *f, int fd);
 int         fd_alloc_from(fd_table_t *t, vfs_file_t *f, int start, int cloexec);   /* the first free number from start on */
+int         fd_alloc_own(vfs_file_t *f, vfs_inode_t *in, int cloexec);   /* the caller's new fd for f on an inode of its own */
 void        fd_free(fd_table_t *t, int fd);
 /* The file of a descriptor. There is no way to it without a hold: a call may
  * sleep, and another thread may close the descriptor or give its number to

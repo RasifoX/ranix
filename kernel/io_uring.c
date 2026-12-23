@@ -285,13 +285,7 @@ long io_uring_setup(uint32_t entries, struct io_uring_params *uparams)
 	 * also where io_ring_close() reclaims the ring pages. */
 	memset(file, 0, sizeof(*file));
 	file->flags    = O_RDWR;
-	file->refcount = 0;
 	file->priv     = r;
-	file->inode    = inode;
-
-	process_t *proc = task_current();
-	int fd = fd_alloc(proc->fds, file);
-	if (fd < 0) { kfree(file); kfree(inode); io_ring_free(r); return -EMFILE; }
 
 	p.sq_entries = sq;
 	p.cq_entries = cq;
@@ -304,7 +298,8 @@ long io_uring_setup(uint32_t entries, struct io_uring_params *uparams)
 		.head = cq_off_head, .tail = cq_off_tail, .ring_mask = cq_off_mask,
 		.ring_entries = cq_off_entries, .overflow = cq_off_overflow,
 		.cqes = cq_off_cqes, .flags = cq_off_flags };
-	if (copy_to_user(uparams, &p, sizeof(p)) != 0) { vfs_close(fd); return -EFAULT; }
+	int fd = copy_to_user(uparams, &p, sizeof(p)) != 0 ? -EFAULT : fd_alloc_own(file, inode, 0);
+	if (fd < 0) { kfree(file); kfree(inode); io_ring_free(r); }
 	return fd;
 }
 

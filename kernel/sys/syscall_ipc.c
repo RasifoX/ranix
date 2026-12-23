@@ -1638,7 +1638,7 @@ typedef struct {
     mq_msg_t *msgs;             /* highest priority first, FIFO within one */
     wait_queue_t rd_wait, wr_wait;
     int       rd_waiting;       /* receivers asleep: a message goes to them, no notification */
-    int       refs;             /* open descriptions */
+    int       refs;             /* mq_opens whose file, or another on its inode, is still open */
     ipc_namespace_t *ipc_ns;
     uid_t     uid;
     gid_t     gid;
@@ -1934,18 +1934,13 @@ static int mqfd_poll(vfs_file_t *file)
 static int mqfd_close(vfs_file_t *file)
 {
     mq_t *mq = (mq_t *)file->inode->priv;
-    mq_msg_t *freeq = NULL;
     uint8_t cookie[NOTIFY_COOKIE_];
     socket_t *s = NULL;
     uint64_t f = spin_lock_irq(&mq_lock);
     if (mq->notify_owner && mq->notify_owner == task_current()->tgid)
         s = mq_notify_take_locked(mq, cookie);
-    mq->refs--;
-    mq_release_locked(mq, &freeq);
     spin_unlock_irq(&mq_lock, f);
     mq_notify_post(s, cookie, 2);
-    mq_free_list(freeq);
-    file->inode->priv = NULL;
     return 0;
 }
 
@@ -1964,6 +1959,12 @@ static void mq_drop_ref(mq_t *mq)
     spin_unlock_irq(&mq_lock, f);
     mq_free_list(freeq);
 }
+
+/* The inode mq_open made holds the queue, not the file: another file may be on it
+ * (/proc/self/fd/N opened again, or as a place with O_PATH), which must not come
+ * out at whatever queue has the slot by then. */
+static void mqfd_release(vfs_inode_t *in) { mq_drop_ref(in->priv); }
+static vfs_iops_t mqfd_iops = { .release = mqfd_release };
 
 /* mq_open's attr, as Linux: both sizes positive, within msg_max/msgsize_max
  * unless CAP_SYS_RESOURCE, and the hard limits always. 0 or -EINVAL. */
@@ -2022,16 +2023,17 @@ static long mq_open_fd(mq_t *mq, int oflag, int created)
     if (!vf) { kfree(in); mq_open_undo(mq, created); return -ENOMEM; }
     memset(in, 0, sizeof(*in));
     in->fops = &mq_fops;
-    in->priv = mq;
+    in->iops = &mqfd_iops;
+    in->priv = mq;          /* a slot of mq_table, no block of its own */
+    in->priv_static = 1;
     in->refcount = 1;
     in->mode = S_IFREG | (mode_t)mq->mode;
+    in->uid = mq->uid;      /* who may open /proc/self/fd/N of it, and what fstat says */
+    in->gid = mq->gid;
     memset(vf, 0, sizeof(*vf));
-    vf->inode = in;
-    vf->refcount = 0;   /* fd_alloc takes the +1; close() frees */
     vf->flags = oflag & (O_NONBLOCK | 3);
-    int fd = fd_alloc(task_current()->fds, vf);
-    if (fd < 0) { kfree(vf); kfree(in); mq_open_undo(mq, created); return fd == -1 ? -EMFILE : fd; }
-    if (oflag & O_CLOEXEC) fd_set_cloexec(task_current()->fds, fd, 1);
+    int fd = fd_alloc_own(vf, in, oflag & O_CLOEXEC);
+    if (fd < 0) { kfree(vf); kfree(in); mq_open_undo(mq, created); }
     return fd;
 }
 

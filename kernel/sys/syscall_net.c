@@ -1015,14 +1015,10 @@ static int sock_to_fd(socket_t *s, int sflags)
     vfs_file_t *f = kmalloc(sizeof(*f));
     if (!f) { kfree(in); return -ENOMEM; }
     memset(f, 0, sizeof(*f));
-    f->inode    = in;
-    f->refcount = 0;   /* fd_alloc takes the +1, like vfs_open; a single close() then frees */
     f->flags    = O_RDWR | (sflags & SOCK_NONBLOCK ? O_NONBLOCK : 0);   /* fdopen(3) asks F_GETFL which way it is open */
 
-    process_t *p = task_current();
-    int fd = fd_alloc(p->fds, f);
-    if (fd < 0) { kfree(f); kfree(in); return fd == -1 ? -12 : fd; }
-    if (sflags & SOCK_CLOEXEC) fd_set_cloexec(p->fds, fd, 1);
+    int fd = fd_alloc_own(f, in, sflags & SOCK_CLOEXEC);
+    if (fd < 0) { kfree(f); kfree(in); }
     return fd;
 }
 

@@ -673,11 +673,9 @@ long sys_epoll_create1(int flags)
 	in->fops     = &epoll_fops;
 	in->priv     = ep;
 	in->refcount = 1;
-	f->inode = in;
 	f->flags = anon_file_flags(0);
-	fd = fd_alloc(p->fds, f);   /* takes the reference that close drops */
+	fd = fd_alloc_own(f, in, flags & O_CLOEXEC);
 	if (fd < 0) goto fail;
-	if (flags & O_CLOEXEC) fd_set_cloexec(p->fds, fd, 1);
 	return fd;
 fail:
 	if (u) uid_count_put(&epoll_users, u);
