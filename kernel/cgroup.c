@@ -284,19 +284,23 @@ static void cg_cache_add(cgroup_t *cg, long n)
 	}
 }
 
-/* cg_lock held: a charge of n that leaves cg or one above it over memory.high
- * is the charging task's to pay back before user mode (cgroup_handle_high) */
+/* cg_lock held: a charge of n that leaves cg or one above it over memory.high,
+ * or over memory.max where it could not be refused (a page table, a page read
+ * into the cache), is the charging task's to pay back before user mode
+ * (cgroup_handle_high) */
 static void cg_note_high(cgroup_t *cg, long n)
 {
 	process_t *p = task_current();
 	if (!p || n <= 0) return;
-	for (cgroup_t *c = cg; c && c->parent; c = c->parent)
+	for (cgroup_t *c = cg; c && c->parent; c = c->parent) {
+		if (c->mem_max >= 0 && c->mem_cur > c->mem_max) p->mem_high_due = 1;
 		if (c->mem_high >= 0 && c->mem_cur > c->mem_high) {
 			uint32_t pages = (uint32_t)((n + PAGE_SIZE - 1) / PAGE_SIZE);
 			p->mem_high_due = 1;
 			p->mem_high_pages = p->mem_high_pages + pages < p->mem_high_pages ? ~0u : p->mem_high_pages + pages;
 			return;
 		}
+	}
 }
 
 /* cg_lock held: the nearest cgroup from cg up that a charge of n takes over
@@ -450,7 +454,8 @@ void cgroup_handle_high(void)
 	unsigned psi = psi_enter(PSI_MEM);
 	uint64_t worst = 0;
 	for (cgroup_t *c = cg; c && c->parent; c = c->parent) {
-		long high = c->mem_high;
+		long high = c->mem_high, max = c->mem_max;
+		if (max >= 0 && c->mem_cur > max) cg_reclaim_to(c, max);
 		if (high < 0 || c->mem_cur <= high) continue;
 		cgroup_mem_event(c, CG_MEV_HIGH);
 		cg_reclaim_to(c, high);
