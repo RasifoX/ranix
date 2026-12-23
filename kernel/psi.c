@@ -48,7 +48,7 @@ unsigned psi_enter(unsigned what)
 	unsigned prev = p->psi;
 	unsigned add = what & ~prev;
 	if (!add) return prev;
-	p->psi = prev | add;
+	p->psi = arch_get_cpu_ctx()->psi = prev | add;
 	if (add & PSI_MEM) __atomic_add_fetch(&n_stalled[PSI_RES_MEM], 1, __ATOMIC_RELAXED);
 	if (add & PSI_IO)  __atomic_add_fetch(&n_stalled[PSI_RES_IO], 1, __ATOMIC_RELAXED);
 	return prev;
@@ -66,7 +66,7 @@ void psi_leave(unsigned prev)
 	if (!p) return;
 	unsigned drop = p->psi & ~prev;
 	if (!drop) return;
-	p->psi = prev;
+	p->psi = arch_get_cpu_ctx()->psi = prev;
 	if (drop & PSI_MEM) __atomic_sub_fetch(&n_stalled[PSI_RES_MEM], 1, __ATOMIC_RELAXED);
 	if (drop & PSI_IO)  __atomic_sub_fetch(&n_stalled[PSI_RES_IO], 1, __ATOMIC_RELAXED);
 }
@@ -84,18 +84,18 @@ static void psi_average(uint64_t window)
 		}
 }
 
-/* A sample: reads other CPUs' current task and queue without their locks.
- * A stale read moves one tick of accounting, never memory: process structs
- * are heap objects that stay mapped. */
+/* A sample: reads what the other CPUs run without their locks, from their own
+ * records (cpu_context_t.psi), so a stale read moves one tick of accounting. */
 void psi_tick(uint64_t ticks)
 {
 	int some_cpu = sched_any_queued();
 	int busy_mem = some_cpu, busy_io = some_cpu;   /* runnable: not stalled */
 	for (int i = -1; !(busy_mem && busy_io) && (i = sched_next_busy(i)) >= 0; ) {
-		process_t *cur = all_cpus[i] ? all_cpus[i]->current : NULL;
-		if (cur && cur->pid) {
-			if (!(cur->psi & PSI_MEM)) busy_mem = 1;
-			if (!(cur->psi & PSI_IO))  busy_io = 1;
+		const cpu_context_t *c = all_cpus[i];
+		if (c && cpu_busy(c)) {
+			uint32_t stalled = c->psi;
+			if (!(stalled & PSI_MEM)) busy_mem = 1;
+			if (!(stalled & PSI_IO))  busy_io = 1;
 		}
 	}
 	int mem = __atomic_load_n(&n_stalled[PSI_RES_MEM], __ATOMIC_RELAXED) > 0;

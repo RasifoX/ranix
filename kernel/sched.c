@@ -354,7 +354,7 @@ static void wd_check(struct wd_seen *w, int i, const char *stop)
 	/* An idle CPU halted in WFI/HLT legitimately takes no tick until an IPI
 	 * wakes it (x86 secondaries lack a per-CPU timer): only a CPU running real
 	 * work with frozen ticks counts. */
-	if (cur && cur->pid != 0 && c->wd_ticks == w->ticks) {
+	if (cpu_busy(c) && c->wd_ticks == w->ticks) {
 		if (!w->frozen++) w->since = now;
 	} else {
 		if (w->told)
@@ -1194,8 +1194,7 @@ int sched_running_now(void)
 		cpu_context_t *c = all_cpus[i];
 		if (!c) continue;
 		n += c->rq_n;                    /* every queued task, as Linux nr_running; a counter, read unlocked in the tick */
-		process_t *t = c->current;
-		if (t && t->pid != 0) n++;
+		n += cpu_busy(c);
 	}
 	return n;
 }
@@ -1519,6 +1518,7 @@ void schedule(void)
 
 	cpu->current = next;
 	cpus_mark(cpus_idle, (int)cpu->cpu_id, next->pid == 0);
+	cpu->psi = next->psi;
 	next->hung_switches++;
 	/* IMPORTANT: update the syscall kstack pointer */
 	cpu->kstack_top = next->kstack + kstack_size_val;

@@ -99,7 +99,16 @@ typedef struct cpu_context {
 	uintptr_t pcpu_off;    /* to this CPU's per-CPU data (kernel/percpu.h); 0 on the boot CPU */
 	int resched_due;      /* CPUs this one interrupts when it lets go of sched_lock (kernel/smp.c) */
 	struct process *fpu_owner;   /* aarch64: the task whose FP/SIMD registers were loaded last (arch/aarch64/fpsimd.c) */
+	uint32_t psi;          /* what the task running here is stalled on (kernel/psi.c), for the other CPUs */
 } cpu_context_t;
+
+/* Does c run a task? For other CPUs, which may not look at c->current itself
+ * without sched_lock: it can end, and its record go, at any time. */
+static inline int cpu_busy(const cpu_context_t *c)
+{
+	const struct process *p = c->current;
+	return p && p != c->idle;
+}
 
 /* Get the current CPU's context structure. Implemented in arch/ */
 cpu_context_t *arch_get_cpu_ctx(void);
