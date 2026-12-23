@@ -41,64 +41,77 @@ void user_ns_put(user_namespace_t *ns)
 		spin_unlock_irq(&userns_lock, f);
 		if (!last) return;
 		user_namespace_t *parent = ns->parent;
+		kfree(ns->uid_map.many);
+		kfree(ns->gid_map.many);
 		kfree(ns);
 		ns = parent;
 	}
 }
 
-/* How deep user namespaces nest, as Linux create_user_ns: a parent past level
- * 32 makes no child (ENOSPC). Each one holds its parent, so the chain would
- * otherwise grow without end. */
-int user_ns_may_nest(user_namespace_t *parent)
+/* As clone(2) has it. A parent past level 32 makes no child: each one holds its
+ * parent, so the chain would otherwise grow without end. */
+int user_ns_may_create(struct process *p)
 {
-	if (!parent) parent = &init_user_ns;
-	return parent->level <= USERNS_MAX_LEVEL;
+	user_namespace_t *ns = p->user_ns ? p->user_ns : &init_user_ns;
+	if (ns->level > USERNS_MAX_LEVEL) return -ENOSPC;
+	return kuid_has_mapping(ns, p->euid) && kgid_has_mapping(ns, p->egid) ? 0 : -EPERM;
 }
 
-user_namespace_t *user_ns_create_child(user_namespace_t *parent, const struct process *creator)
+user_namespace_t *user_ns_create_child(struct process *p)
 {
-	if (!parent) parent = &init_user_ns;
-	if (!user_ns_may_nest(parent)) return NULL;
+	user_namespace_t *parent = p->user_ns ? p->user_ns : &init_user_ns;
 	user_namespace_t *ns = kmalloc(sizeof(*ns));
 	if (!ns) return NULL;
-	memset(ns, 0, sizeof(*ns));
 	ns->refcount  = 1;
 	ns->inum      = ns_inum_alloc();
 	ns->parent    = user_ns_get(parent);
 	ns->level     = parent->level + 1;
-	ns->owner_uid = ((const process_t *)creator)->euid;
-	ns->owner_setfcap = cap_has(((const process_t *)creator)->cap_effective, CAP_SETFCAP);
+	ns->owner_uid = p->euid;
+	ns->setgroups_denied = __atomic_load_n(&parent->setgroups_denied, __ATOMIC_RELAXED);
+	ns->maker_setfcap = cap_has(p->cap_effective, CAP_SETFCAP);
 	return ns;
 }
 
-/* ── id translation (extents store kuid in lower_first, flattened on write) ── */
+/* ── id translation (extents hold kuids in lower_first, flattened on write) ── */
 
-/* A map is published once: its extents are written, then its count with a
- * release store, so a reader that sees the count sees the extents. */
-#define MAP_N(ns, is_gid) __atomic_load_n((is_gid) ? &(ns)->n_gid : &(ns)->n_uid, __ATOMIC_ACQUIRE)
-
-static uint32_t map_down(uid_extent_t *m, int n, uint32_t local)  /* ns-local -> kuid */
+/* The extent of m that holds all of [id, id + count), id being the namespace's
+ * own or, for up, the kernel's. NULL: none does. */
+static const uid_extent_t *map_find(const id_map_t *m, uint32_t id, uint32_t count, int up)
 {
-	for (int i = 0; i < n; i++)
-		if (local >= m[i].first && local - m[i].first < m[i].count)
-			return m[i].lower_first + (local - m[i].first);
-	return (uint32_t)-1;
+	int n = __atomic_load_n(&m->n, __ATOMIC_ACQUIRE), i = 0, end = n;
+	const uid_extent_t *e = n <= IDMAP_FEW ? m->few : up ? m->many + n : m->many;
+	while (n > IDMAP_FEW && end - i > 1) {   /* the last one that begins at id or before */
+		int mid = (i + end) / 2;
+		if ((up ? e[mid].lower_first : e[mid].first) <= id) i = mid;
+		else end = mid;
+	}
+	for (; i < end; i++) {
+		uint32_t from = up ? e[i].lower_first : e[i].first;
+		if (id >= from && id - from < e[i].count && count <= e[i].count - (id - from)) return &e[i];
+	}
+	return NULL;
 }
 
-static uint32_t map_up(uid_extent_t *m, int n, uint32_t kid)      /* kuid -> ns-local */
+static const id_map_t *ns_map(const user_namespace_t *ns, int is_gid)
 {
-	for (int i = 0; i < n; i++)
-		if (kid >= m[i].lower_first && kid - m[i].lower_first < m[i].count)
-			return m[i].first + (kid - m[i].lower_first);
-	return OVERFLOW_UID;
+	return is_gid ? &ns->gid_map : &ns->uid_map;
 }
 
-static int has_up(uid_extent_t *m, int n, uint32_t kid)
+/* the namespace's name for a kernel id, OVERFLOW_UID when it has none */
+static uint32_t id_up(user_namespace_t *ns, uint32_t kid, int is_gid)
 {
-	for (int i = 0; i < n; i++)
-		if (kid >= m[i].lower_first && kid - m[i].lower_first < m[i].count)
-			return 1;
-	return 0;
+	if (!ns || ns == &init_user_ns) return kid;
+	const uid_extent_t *e = map_find(ns_map(ns, is_gid), kid, 1, 1);
+	return e ? e->first + (kid - e->lower_first) : OVERFLOW_UID;
+}
+
+/* the kernel's id for the first of count ids of the namespace that are mapped in
+ * one piece, else -1 */
+static uint32_t id_down(user_namespace_t *ns, uint32_t id, uint32_t count, int is_gid)
+{
+	if (!ns || ns == &init_user_ns) return id;
+	const uid_extent_t *e = map_find(ns_map(ns, is_gid), id, count, 0);
+	return e ? e->lower_first + (id - e->first) : (uint32_t)-1;
 }
 
 /* Does this kuid/kgid have a name in ns? (Linux kuid_has_mapping.) The
@@ -106,24 +119,19 @@ static int has_up(uid_extent_t *m, int n, uint32_t kid)
 int kuid_has_mapping(user_namespace_t *ns, uint32_t kuid)
 {
 	if (!ns || ns == &init_user_ns) return 1;
-	return has_up(ns->uid_map, MAP_N(ns, 0), kuid);
+	return map_find(&ns->uid_map, kuid, 1, 1) != NULL;
 }
 int kgid_has_mapping(user_namespace_t *ns, uint32_t kgid)
 {
 	if (!ns || ns == &init_user_ns) return 1;
-	return has_up(ns->gid_map, MAP_N(ns, 1), kgid);
+	return map_find(&ns->gid_map, kgid, 1, 1) != NULL;
 }
 
-uint32_t from_kuid(user_namespace_t *ns, uint32_t kuid)
-{
-	if (!ns || ns == &init_user_ns) return kuid;
-	return map_up(ns->uid_map, MAP_N(ns, 0), kuid);
-}
-uint32_t make_kuid(user_namespace_t *ns, uint32_t uid)
-{
-	if (!ns || ns == &init_user_ns) return uid;
-	return map_down(ns->uid_map, MAP_N(ns, 0), uid);
-}
+uint32_t from_kuid(user_namespace_t *ns, uint32_t kuid) { return id_up(ns, kuid, 0); }
+uint32_t from_kgid(user_namespace_t *ns, uint32_t kgid) { return id_up(ns, kgid, 1); }
+uint32_t make_kuid(user_namespace_t *ns, uint32_t uid)  { return id_down(ns, uid, 1, 0); }
+uint32_t make_kgid(user_namespace_t *ns, uint32_t gid)  { return id_down(ns, gid, 1, 1); }
+
 int uid_from_user(uint32_t *id)
 {
 	if (*id == (uint32_t)-1) return 0;
@@ -138,200 +146,161 @@ int gid_from_user(uint32_t *id)
 	return *id == (uint32_t)-1 ? -EINVAL : 0;
 }
 
-uint32_t from_kgid(user_namespace_t *ns, uint32_t kgid)
-{
-	if (!ns || ns == &init_user_ns) return kgid;
-	return map_up(ns->gid_map, MAP_N(ns, 1), kgid);
-}
-uint32_t make_kgid(user_namespace_t *ns, uint32_t gid)
-{
-	if (!ns || ns == &init_user_ns) return gid;
-	return map_down(ns->gid_map, MAP_N(ns, 1), gid);
-}
+/* ── /proc/<pid>/{uid,gid}_map and setgroups ─────────────────── */
 
-/* ── /proc/<pid>/{uid,gid}_map parse + format ──────────────────── */
-
-static uint32_t parse_u32(const char **s)
+/* One line of a map, three numbers; *s moves to the next line, or to NULL behind
+ * the last one. */
+static int map_parse_line(const char **s, uint32_t v[3])
 {
-	while (**s == ' ' || **s == '\t') (*s)++;
-	uint32_t v = 0;
-	while (**s >= '0' && **s <= '9') { v = v * 10 + (uint32_t)(**s - '0'); (*s)++; }
-	return v;
-}
-
-/* one number of a map line: digits that fit in 32 bits, else -1 */
-static int parse_id(const char **s, uint32_t *out)
-{
-	while (**s == ' ' || **s == '\t') (*s)++;
-	if (**s < '0' || **s > '9') return -1;
-	uint64_t v = 0;
-	while (**s >= '0' && **s <= '9') {
-		v = v * 10 + (uint64_t)(**s - '0');
-		if (v > 0xffffffffULL) return -1;
-		(*s)++;
+	const char *p = *s;
+	for (int i = 0; i < 3; i++) {
+		uint64_t n = 0;
+		while (*p == ' ' || *p == '\t') p++;
+		if (*p < '0' || *p > '9') return -EINVAL;
+		while (*p >= '0' && *p <= '9') {
+			n = n * 10 + (uint64_t)(*p++ - '0');
+			if (n > 0xffffffff) return -EINVAL;
+		}
+		v[i] = (uint32_t)n;
 	}
-	*out = (uint32_t)v;
+	while (*p == ' ' || *p == '\t') p++;
+	if (*p && *p != '\n') return -EINVAL;
+	*s = *p && p[1] ? p + 1 : NULL;
 	return 0;
 }
 
-static int ranges_overlap(uint32_t a, uint32_t b, uint32_t count_a, uint32_t count_b)
+static int ranges_meet(uint32_t a, uint32_t na, uint32_t b, uint32_t nb)
 {
-	return a < b ? b - a < count_a : a - b < count_b;
+	return a < b ? b - a < na : a - b < nb;
 }
 
-/* the whole range [id, id+count) inside one extent of a parent map, as Linux
- * map_id_range_down: the kuid of id, or -1 */
-static uint32_t map_range_down(user_namespace_t *ns, uint32_t id, uint32_t count, int is_gid)
+/* The text of a map, as extents whose lower_first is still an id of the parent:
+ * how many, or -EINVAL. No range is empty or runs past the last id, and no two
+ * meet, inside or outside. */
+static int map_parse(const char *s, uid_extent_t *e)
 {
-	if (!ns || ns == &init_user_ns) return id;
-	uid_extent_t *m = is_gid ? ns->gid_map : ns->uid_map;
-	int n = MAP_N(ns, is_gid);
-	for (int i = 0; i < n; i++)
-		if (id >= m[i].first && id - m[i].first < m[i].count &&
-		    count <= m[i].count - (id - m[i].first))
-			return m[i].lower_first + (id - m[i].first);
-	return (uint32_t)-1;
-}
-
-/* "inside outside count" lines, as Linux map_write: every line three numbers,
- * a count that is not zero and does not wrap, no two lines overlapping inside
- * or outside (EINVAL); each outside range mapped whole in the parent (EPERM).
- * "outside" is flattened to a kuid so translation needs no recursion. The map
- * is written once (EPERM after), under the namespace lock, so two writers
- * cannot both install one. 0 or -errno. */
-int user_ns_set_map(user_namespace_t *ns, const char *buf, int is_gid)
-{
-	if (!ns || ns == &init_user_ns) return -EPERM;
-	uid_extent_t m[UIDMAP_MAX_EXTENTS];
-	uid_extent_t outside_of[UIDMAP_MAX_EXTENTS];   /* first = outside id in the parent */
-	const char *s = buf;
-	int cnt = 0;
-	for (;;) {
-		while (*s == ' ' || *s == '\t' || *s == '\n') s++;
-		if (!*s) break;
-		if (cnt == UIDMAP_MAX_EXTENTS) return -EINVAL;
-		uint32_t inside, outside, count;
-		if (parse_id(&s, &inside) || parse_id(&s, &outside) || parse_id(&s, &count))
-			return -EINVAL;
-		while (*s == ' ' || *s == '\t') s++;
-		if (*s && *s != '\n') return -EINVAL;
-		if (count == 0 || inside == (uint32_t)-1 || outside == (uint32_t)-1 ||
-		    inside + count - 1 < inside || outside + count - 1 < outside)
-			return -EINVAL;
-		for (int i = 0; i < cnt; i++)
-			if (ranges_overlap(m[i].first, inside, m[i].count, count) ||
-			    ranges_overlap(outside_of[i].first, outside, outside_of[i].count, count))
-				return -EINVAL;
-		uint32_t kbase = map_range_down(ns->parent, outside, count, is_gid);
-		if (kbase == (uint32_t)-1) return -EPERM;   /* outside not mapped in parent */
-		m[cnt].first = inside; m[cnt].lower_first = kbase; m[cnt].count = count;
-		outside_of[cnt].first = outside; outside_of[cnt].count = count;
-		cnt++;
+	int n = 0;
+	while (s) {
+		uint32_t v[3];
+		if (n == IDMAP_MAX || map_parse_line(&s, v)) return -EINVAL;
+		uint32_t in = v[0], out = v[1], count = v[2];
+		if (in + count <= in || out + count <= out) return -EINVAL;
+		for (int i = 0; i < n; i++)
+			if (ranges_meet(e[i].first, e[i].count, in, count) || ranges_meet(e[i].lower_first, e[i].count, out, count)) return -EINVAL;
+		e[n++] = (uid_extent_t){ in, out, count };
 	}
-	if (cnt == 0) return -EINVAL;
+	return n;
+}
 
-	uid_extent_t *dst = is_gid ? ns->gid_map : ns->uid_map;
-	int *n = is_gid ? &ns->n_gid : &ns->n_uid;
-	int rc = 0;
+static int cred_capable(const user_namespace_t *mine, uint32_t euid, uint64_t caps, const user_namespace_t *ns, int cap);
+
+int user_ns_opener_capable(const user_ns_opener_t *o, user_namespace_t *ns, int cap)
+{
+	return cred_capable(o->ns, o->euid, o->caps, ns, cap);
+}
+
+/* May the one who opened the file write this map, its ids outside still the
+ * parent's? */
+static int map_permitted(const user_ns_opener_t *o, user_namespace_t *ns, const uid_extent_t *e, int n, int is_gid)
+{
+	/* The parent's uid 0 is given only by one who may set file capabilities
+	 * there: files of root inside will count as root's outside. */
+	for (int i = 0; i < n && !is_gid; i++) {
+		if (e[i].lower_first) continue;
+		if (o->ns == ns ? !ns->maker_setfcap : !user_ns_opener_capable(o, ns->parent, CAP_SETFCAP)) return 0;
+	}
+	/* The maker maps its own id without any right; a group only where
+	 * setgroups(2) is denied, which could otherwise drop groups that files
+	 * deny access to. */
+	if (n == 1 && e->count == 1 && o->euid == ns->owner_uid) {
+		uint32_t k = id_down(ns->parent, e->lower_first, 1, is_gid);
+		if (is_gid ? ns->setgroups_denied && k == o->egid : k == o->euid) return 1;
+	}
+	int cap = is_gid ? CAP_SETGID : CAP_SETUID;
+	return ns_capable_task(task_current(), ns->parent, cap) && user_ns_opener_capable(o, ns->parent, cap);
+}
+
+static void map_sort(uid_extent_t *e, int n, int by_lower)
+{
+	for (int i = 1; i < n; i++) {
+		uid_extent_t x = e[i];
+		int j = i;
+		for (; j && (by_lower ? e[j - 1].lower_first > x.lower_first : e[j - 1].first > x.first); j--) e[j] = e[j - 1];
+		e[j] = x;
+	}
+}
+
+long user_ns_write_map(user_namespace_t *ns, const user_ns_opener_t *o, const char *text, int is_gid)
+{
+	if (!ns->parent || (o->ns != ns && o->ns != ns->parent)) return -EPERM;
+	id_map_t *m = is_gid ? &ns->gid_map : &ns->uid_map;
+	if (__atomic_load_n(&m->n, __ATOMIC_ACQUIRE)) return -EPERM;   /* once */
+	if (!user_ns_opener_capable(o, ns, CAP_SYS_ADMIN)) return -EPERM;
+	uid_extent_t *e = kmalloc(IDMAP_MAX * sizeof(*e)), *many = NULL;
+	if (!e) return -ENOMEM;
+	int n = map_parse(text, e);
+	long r = n < 0 ? n : map_permitted(o, ns, e, n, is_gid) ? 0 : -EPERM;
+	for (int i = 0; i < n && !r; i++) {
+		e[i].lower_first = id_down(ns->parent, e[i].lower_first, e[i].count, is_gid);
+		if (e[i].lower_first == (uint32_t)-1) r = -EPERM;   /* the parent has no such ids */
+	}
+	if (!r && n > IDMAP_FEW) {
+		many = kmalloc(2 * (size_t)n * sizeof(*many));
+		if (!many) r = -ENOMEM;
+		else {
+			map_sort(e, n, 0);
+			memcpy(many, e, (size_t)n * sizeof(*e));
+			map_sort(e, n, 1);
+			memcpy(many + n, e, (size_t)n * sizeof(*e));
+		}
+	}
 	uint64_t f = spin_lock_irq(&userns_lock);
-	if (*n != 0) rc = -EPERM;   /* write-once */
-	else {
-		memcpy(dst, m, (size_t)cnt * sizeof(m[0]));
-		__atomic_store_n(n, cnt, __ATOMIC_RELEASE);
+	if (!r && m->n) r = -EPERM;          /* another writer was first */
+	if (!r) {
+		if (many) m->many = many;
+		else      memcpy(m->few, e, (size_t)n * sizeof(*e));
+		many = NULL;
+		__atomic_store_n(&m->n, n, __ATOMIC_RELEASE);
 	}
 	spin_unlock_irq(&userns_lock, f);
-	return rc;
+	kfree(many);
+	kfree(e);
+	return r;
 }
 
-/* Who may write a namespace's id map (Linux's new_idmap_permitted): root of the
- * machine may map anything. Anyone else must hold CAP_SETUID/SETGID in the new
- * namespace (its creator does until exec), be inside it or its creator in the
- * parent, and may map exactly one id: their own. */
-/* Does a line of the map start at the parent's uid 0? File capabilities written
- * in such a namespace count in the parent, so it takes CAP_SETFCAP there. */
-static int maps_root(const char *s)
+/* The ids outside are the reader's; one inside the namespace itself is shown
+ * the parent's. An id that has no name there reads as -1. */
+int user_ns_map_line(user_namespace_t *ns, user_namespace_t *reader, int is_gid, int i, uint32_t v[3])
 {
-	while (*s) {
-		parse_u32(&s);
-		if (parse_u32(&s) == 0) return 1;
-		while (*s && *s != '\n') s++;
-		if (*s) s++;
-	}
-	return 0;
-}
-
-int user_ns_map_permitted(struct process *writer, user_namespace_t *ns, const char *buf, int is_gid)
-{
-	process_t *w = (process_t *)writer;
-	int cap = is_gid ? CAP_SETGID : CAP_SETUID;
-	if (!ns || ns == &init_user_ns) return 0;
-	user_namespace_t *wns = w->user_ns ? w->user_ns : &init_user_ns;
-	if (wns != ns && wns != ns->parent) return 0;
-	/* over the namespace itself: a task in it, or its creator from outside
-	 * (bubblewrap maps its child from the parent) */
-	if (!ns_capable_task(writer, ns, CAP_SYS_ADMIN)) return 0;
-	if (!is_gid && maps_root(buf) &&
-	    !(wns == ns ? ns->owner_setfcap : ns_capable_task(writer, ns->parent, CAP_SETFCAP)))
-		return 0;
-	if (ns_capable_task(writer, ns->parent, cap)) return 1;
-	if (w->euid != ns->owner_uid) return 0;
-	const char *s = buf;
-	parse_u32(&s);
-	uint32_t outside = parse_u32(&s);
-	uint32_t count   = parse_u32(&s);
-	while (*s == ' ' || *s == '\t' || *s == '\n') s++;
-	if (count != 1 || *s) return 0;          /* one line, one id */
-	/* a gid map of one's own needs "deny" in /proc/<pid>/setgroups first, as
-	 * Linux new_idmap_permitted: setgroups(2) there could otherwise drop the
-	 * writer's other groups, which group-denied files rely on */
-	if (is_gid && !ns->setgroups_denied) return 0;
-	uint32_t k = is_gid ? make_kgid(ns->parent, outside) : make_kuid(ns->parent, outside);
-	return k == (is_gid ? w->egid : w->euid);
+	static const uid_extent_t all = { 0, 0, 0xffffffff };
+	const id_map_t *m = ns_map(ns, is_gid);
+	int init = ns == &init_user_ns, n = init ? 1 : __atomic_load_n(&m->n, __ATOMIC_ACQUIRE);
+	if (i >= n) return 0;
+	const uid_extent_t *e = init ? &all : n <= IDMAP_FEW ? &m->few[i] : &m->many[i];
+	if (reader == ns && ns->parent) reader = ns->parent;
+	v[0] = e->first;
+	v[1] = (is_gid ? kgid_has_mapping : kuid_has_mapping)(reader, e->lower_first) ? id_up(reader, e->lower_first, is_gid) : (uint32_t)-1;
+	v[2] = e->count;
+	return 1;
 }
 
 /* "deny" only before a gid_map is written (it would not take back groups
- * already settable); "allow" never after "deny". The writer needs
- * CAP_SYS_ADMIN over the namespace. */
-int user_ns_set_setgroups(struct process *writer, user_namespace_t *ns, const char *buf)
+ * already settable); "allow" never after "deny". */
+int user_ns_set_setgroups(user_namespace_t *ns, const char *s)
 {
-	int deny;
-	while (*buf == ' ' || *buf == '\t') buf++;
-	if (!strncmp(buf, "allow", 5)) { deny = 0; buf += 5; }
-	else if (!strncmp(buf, "deny", 4)) { deny = 1; buf += 4; }
-	else return -EINVAL;
-	while (*buf == ' ' || *buf == '\t' || *buf == '\n') buf++;
-	if (*buf) return -EINVAL;
-	if (!ns_capable_task(writer, ns, CAP_SYS_ADMIN)) return -EPERM;
-	if (ns == &init_user_ns) return deny ? -EPERM : 0;
+	int deny = !strncmp(s, "deny", 4);
+	if (!deny && strncmp(s, "allow", 5)) return -EINVAL;
+	s += deny ? 4 : 5;
+	while (*s == ' ' || *s == '\t' || *s == '\n') s++;
+	if (*s) return -EINVAL;
 	/* under the lock the gid_map write takes, so "deny" and the map are ordered */
 	int rc = 0;
 	uint64_t f = spin_lock_irq(&userns_lock);
 	if (!deny) rc = ns->setgroups_denied ? -EPERM : 0;
-	else if (ns->n_gid) rc = -EPERM;
+	else if (ns == &init_user_ns || ns->gid_map.n) rc = -EPERM;
 	else ns->setgroups_denied = 1;
 	spin_unlock_irq(&userns_lock, f);
 	return rc;
-}
-
-int user_ns_format_map(user_namespace_t *ns, char *buf, int sz, int is_gid)
-{
-	uid_extent_t *m = is_gid ? ns->gid_map : ns->uid_map;
-	int n = MAP_N(ns, is_gid);
-	int pos = 0;
-	for (int i = 0; i < n && pos < sz - 40; i++) {
-		uint32_t outside = ns->parent
-		    ? (is_gid ? from_kgid(ns->parent, m[i].lower_first) : from_kuid(ns->parent, m[i].lower_first))
-		    : m[i].lower_first;
-		uint32_t vals[3] = { m[i].first, outside, m[i].count };
-		for (int k = 0; k < 3; k++) {
-			uint32_t v = vals[k]; char r[12]; int ri = 0;
-			if (v == 0) r[ri++] = '0';
-			while (v) { r[ri++] = '0' + (int)(v % 10); v /= 10; }
-			while (ri) buf[pos++] = r[--ri];
-			buf[pos++] = (k < 2) ? ' ' : '\n';
-		}
-	}
-	return pos;
 }
 
 /* May p call setgroups(2) in its user namespace? As Linux may_setgroups and
@@ -344,25 +313,27 @@ int user_ns_may_setgroups(struct process *p)
 	if (!capable_own_ns(p, CAP_SETGID)) return 0;
 	user_namespace_t *ns = t->user_ns;
 	if (!ns || ns == &init_user_ns) return 1;
-	if (!MAP_N(ns, 1)) return 0;   /* setgroups_denied is fixed once the map is */
+	if (!__atomic_load_n(&ns->gid_map.n, __ATOMIC_ACQUIRE)) return 0;   /* setgroups_denied is fixed once the map is */
 	return !ns->setgroups_denied;
 }
 
-/* Does p hold cap over namespace ns, as Linux ns_capable / cap_capable? In
- * its own user namespace its effective set counts; over a namespace below
- * it, the creator of that namespace's top holds everything; over one above
- * or beside it, nothing. */
-int ns_capable_task(struct process *p, user_namespace_t *ns, int cap)
+/* Do these credentials give cap over namespace ns (user_namespaces(7))? In the
+ * namespace they are of, the effective set counts, and so it does over every one
+ * below it; the maker of one right below it holds everything there and further
+ * down; over one above or beside it, nothing. */
+static int cred_capable(const user_namespace_t *mine, uint32_t euid, uint64_t caps, const user_namespace_t *ns, int cap)
 {
-	process_t *t = (process_t *)p;
-	user_namespace_t *mine = t->user_ns ? t->user_ns : &init_user_ns;
-	if (!ns) ns = &init_user_ns;
 	for (;;) {
-		if (ns == mine) return cap_has(t->cap_effective, cap);
+		if (ns == mine) return cap_has(caps, cap);
 		if (ns->level <= mine->level) return 0;
-		if (ns->parent == mine && ns->owner_uid == t->euid) return 1;
+		if (ns->parent == mine && ns->owner_uid == euid) return 1;
 		ns = ns->parent;
 	}
+}
+
+int ns_capable_task(struct process *p, user_namespace_t *ns, int cap)
+{
+	return cred_capable(p->user_ns ? p->user_ns : &init_user_ns, p->euid, p->cap_effective, ns ? ns : &init_user_ns, cap);
 }
 
 /* Does p hold cap in its own user namespace? (Linux ns_capable with

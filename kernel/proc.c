@@ -421,7 +421,7 @@ static int fork_namespaces(process_t *child, process_t *parent, uint64_t clone_f
 {
 	/* the user namespace first: the others made with it belong to it */
 	if (clone_flags & CLONE_NEWUSER) {
-		child->user_ns = user_ns_create_child(parent->user_ns ? parent->user_ns : &init_user_ns, parent);
+		child->user_ns = user_ns_create_child(parent);
 		if (!child->user_ns) return -1;
 		child->cap_effective = child->cap_permitted = CAP_FULL;
 	} else {
@@ -655,7 +655,10 @@ static long fork_flags_refused(process_t *parent, uint64_t clone_flags, struct a
 	if (parent->asess && (clone_flags & ASESS_CLONE_DENIED)) return -EPERM;
 	/* the low byte of clone flags is the exit signal, not CLONE_NEWTIME */
 	if (!enter && !may_create_ns(parent, clone_flags & ~0xffUL)) return -EPERM;
-	if ((clone_flags & CLONE_NEWUSER) && !user_ns_may_nest(parent->user_ns)) return -ENOSPC;
+	if (clone_flags & CLONE_NEWUSER) {
+		int e = user_ns_may_create(parent);
+		if (e) return e;
+	}
 	/* a shared root and cwd would reach across the new mount namespace (Linux EINVAL) */
 	if ((clone_flags & (CLONE_NEWNS | CLONE_FS)) == (CLONE_NEWNS | CLONE_FS)) return -EINVAL;
 	/* init has no parent to give a sibling to (Linux EINVAL) */

@@ -20,11 +20,21 @@
  * creator becomes all-powerful inside its own namespace — the basis of
  * rootless containers (uid 0 inside, an unprivileged kuid outside).
  */
-#define UIDMAP_MAX_EXTENTS 5
+#define IDMAP_MAX 340         /* lines of a uid_map or gid_map */
+#define IDMAP_FEW 5
 #define USERNS_MAX_LEVEL 32   /* a parent deeper than this makes no child (Linux) */
 #define OVERFLOW_UID 65534u
 
 typedef struct { uint32_t first; uint32_t lower_first; uint32_t count; } uid_extent_t;
+
+/* The ids of one namespace: count ids from first on are the kernel's from
+ * lower_first on. Up to IDMAP_FEW extents stay as they were written; more are
+ * kept twice, by first and behind that by lower_first, to be searched by halves. */
+typedef struct {
+	int           n;           /* 0: not written yet. Stored last, it publishes the rest */
+	uid_extent_t  few[IDMAP_FEW];
+	uid_extent_t *many;
+} id_map_t;
 
 struct process;
 
@@ -34,10 +44,9 @@ typedef struct user_namespace {
 	struct user_namespace *parent;
 	int                    level;
 	uint32_t               owner_uid;   /* kuid of the creator */
-	uint8_t                owner_setfcap;   /* the creator held CAP_SETFCAP: tasks inside may map the parent's uid 0 */
-	uid_extent_t           uid_map[UIDMAP_MAX_EXTENTS]; int n_uid;
-	uid_extent_t           gid_map[UIDMAP_MAX_EXTENTS]; int n_gid;
-	int                    setgroups_denied;   /* /proc/<pid>/setgroups "deny": setgroups(2) is EPERM */
+	id_map_t               uid_map, gid_map;
+	int                    setgroups_denied;   /* /proc/<pid>/setgroups "deny": setgroups(2) is EPERM; children inherit it */
+	int                    maker_setfcap;      /* its maker held CAP_SETFCAP in the parent */
 } user_namespace_t;
 
 extern user_namespace_t init_user_ns;
@@ -45,8 +54,10 @@ extern user_namespace_t init_user_ns;
 user_namespace_t *current_user_ns(void);
 user_namespace_t *user_ns_get(user_namespace_t *ns);
 void              user_ns_put(user_namespace_t *ns);
-user_namespace_t *user_ns_create_child(user_namespace_t *parent, const struct process *creator);
-int user_ns_may_nest(user_namespace_t *parent);   /* 0: too deep, ENOSPC */
+/* a namespace below p's own, made by p; NULL: out of memory */
+user_namespace_t *user_ns_create_child(struct process *p);
+/* may p make one? 0, -ENOSPC: too deep, -EPERM: p's own ids have no name in its namespace */
+int user_ns_may_create(struct process *p);
 
 /* kuid <-> namespace-local id translation */
 uint32_t from_kuid(user_namespace_t *ns, uint32_t kuid);   /* kuid -> ns-local (OVERFLOW_UID if unmapped) */
@@ -61,16 +72,23 @@ int kgid_has_mapping(user_namespace_t *ns, uint32_t kgid);
 int uid_from_user(uint32_t *id);
 int gid_from_user(uint32_t *id);
 
-/* parse+install a uid_map/gid_map ("inside outside count" lines); is_gid
- * selects; 0 or -errno (EINVAL malformed or overlapping, EPERM written or
- * not mapped in the parent) */
-int user_ns_set_map(user_namespace_t *ns, const char *buf, int is_gid);
-int user_ns_format_map(user_namespace_t *ns, char *buf, int sz, int is_gid);
-/* may this task write that map, as user_namespaces(7) has it? With the capability in the
- * parent namespace any map the parent can name; the creator without it one line, its own id. */
-int user_ns_map_permitted(struct process *writer, user_namespace_t *ns, const char *buf, int is_gid);
-/* /proc/<pid>/setgroups: "allow" or "deny" (Linux proc_setgroups_write); 0 or -errno */
-int user_ns_set_setgroups(struct process *writer, user_namespace_t *ns, const char *buf);
+/* Who opened a map file, as of the open: what may be written goes by that, also
+ * when the descriptor has moved on to another process. */
+typedef struct {
+	user_namespace_t *ns;      /* held by whoever fills this in */
+	uint32_t euid, egid;
+	uint64_t caps;
+} user_ns_opener_t;
+int user_ns_opener_capable(const user_ns_opener_t *o, user_namespace_t *ns, int cap);
+
+/* /proc/<pid>/uid_map and gid_map (user_namespaces(7)). One write makes the map:
+ * text of up to IDMAP_MAX lines "inside outside count"; 0 or -errno. */
+long user_ns_write_map(user_namespace_t *ns, const user_ns_opener_t *o, const char *text, int is_gid);
+/* line i of it as a reader in that namespace sees it; 0: there is no such line */
+int user_ns_map_line(user_namespace_t *ns, user_namespace_t *reader, int is_gid, int i, uint32_t v[3]);
+/* /proc/<pid>/setgroups takes "allow" or "deny" from one with CAP_SYS_ADMIN over
+ * ns, which the open asks for; 0 or -errno */
+int user_ns_set_setgroups(user_namespace_t *ns, const char *text);
 
 /* setgroups(2) allowed: CAP_SETGID in its ns, gid_map written, not denied */
 int user_ns_may_setgroups(struct process *p);

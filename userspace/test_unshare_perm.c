@@ -6,9 +6,11 @@
  * it, the way in is CLONE_NEWUSER, alone or in the same call. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
+#include <string.h>
 #include <unistd.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
@@ -57,13 +59,28 @@ static int run(int (*fn)(unsigned long), unsigned long a)
 
 static int call_unpriv(unsigned long a) { (void)a; return unpriv(); }
 
-/* the same call carries every flag, and clone may too */
+static int put(const char *path, const char *text)
+{
+	int fd = open(path, O_WRONLY);
+	ssize_t n = fd < 0 ? -1 : write(fd, text, strlen(text));
+	if (fd >= 0) close(fd);
+	return n != (ssize_t)strlen(text);
+}
+
+/* the same call carries every flag, and clone may too. A namespace is known by
+ * its creator's ids in the one above: with no map there yet it takes none (EPERM) */
 static int bundled(unsigned long a)
 {
 	(void)a;
 	if (setuid(64003)) return 1;
+	prctl(PR_SET_DUMPABLE, 1);   /* its files in /proc are its own again */
 	if (unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWNET)) return 2;
 	long c = syscall(SYS_clone, CLONE_NEWUSER | CLONE_NEWPID | SIGCHLD, 0, 0, 0, 0);
+	if (c == 0) _exit(0);
+	if (c != -1 || errno != EPERM) return 5;
+	if (put("/proc/self/uid_map", "0 64003 1") || put("/proc/self/setgroups", "deny") ||
+	    put("/proc/self/gid_map", "0 0 1")) return 6;
+	c = syscall(SYS_clone, CLONE_NEWUSER | CLONE_NEWPID | SIGCHLD, 0, 0, 0, 0);
 	if (c == 0) _exit(getpid() == 1 ? 0 : 3);
 	if (c < 0) return 4;
 	int st = 0;

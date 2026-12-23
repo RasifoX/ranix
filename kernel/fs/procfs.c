@@ -3766,72 +3766,121 @@ static vfs_inode_t *procfs_timens_off_inode(int pid)
 
 typedef struct { int pid; int is_gid; } procfs_uidmap_priv_t;
 
-static ssize_t procfs_uidmap_read(vfs_file_t *f, void *buf, size_t len)
+/* An open one holds the user namespace its task was in then, and who opened it. */
+typedef struct { user_namespace_t *ns; user_ns_opener_t by; } procfs_idmap_open_t;
+
+static int procfs_idmap_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 {
-	procfs_uidmap_priv_t *pr = f->inode->priv;
-	process_t *p = pr->pid == 0 ? task_current() : proc_get((pid_t)pr->pid);
-	if (!p) return -1;
-	user_namespace_t *ns = p->user_ns ? p->user_ns : &init_user_ns;
-	char tmp[256];
-	int n = user_ns_format_map(ns, tmp, sizeof(tmp), pr->is_gid);
-	if (pr->pid) proc_put(p);
-	if (f->pos >= (off_t)n) return 0;
-	size_t avail = (size_t)(n - f->pos);
-	if (len > avail) len = avail;
-	if (fop_copy_to(buf, tmp + f->pos, len) != 0) return -EFAULT;
-	f->pos += (off_t)len;
-	return (ssize_t)len;
+	(void)flags;
+	procfs_uidmap_priv_t *pr = in->priv;
+	process_t *me = task_current();
+	user_namespace_t *ns = proc_get_ns(pr->pid ? (pid_t)pr->pid : (pid_t)me->pid, PROC_NS_USER);
+	if (!ns) return -ESRCH;
+	procfs_idmap_open_t *o = kmalloc(sizeof(*o));
+	if (!o) { user_ns_put(ns); return -ENOMEM; }
+	*o = (procfs_idmap_open_t){ ns, { user_ns_get(me->user_ns), me->euid, me->egid, me->cap_effective } };
+	f->priv = o;
+	return 0;
 }
 
-static ssize_t procfs_uidmap_write(vfs_file_t *f, const void *buf, size_t len)
+static int procfs_idmap_close(vfs_file_t *f)
 {
-	procfs_uidmap_priv_t *pr = f->inode->priv;
-	process_t *p = pr->pid == 0 ? task_current() : proc_get((pid_t)pr->pid);
-	if (!p) return -1;
-	if (!p->user_ns) { if (pr->pid) proc_put(p); return -1; }   /* only a non-initial user ns is mappable */
-	char kb[256];
-	size_t n = len < sizeof(kb) - 1 ? len : sizeof(kb) - 1;
-	if (fop_copy_from(kb, buf, n) != 0) { if (pr->pid) proc_put(p); return -EFAULT; }
-	kb[n] = '\0';
-	int rc = user_ns_map_permitted(task_current(), p->user_ns, kb, pr->is_gid)
-	         ? user_ns_set_map(p->user_ns, kb, pr->is_gid) : -EPERM;
-	if (pr->pid) proc_put(p);
-	return rc != 0 ? rc : (ssize_t)len;
+	procfs_idmap_open_t *o = f->priv;
+	if (!o) return 0;
+	user_ns_put(o->ns);
+	user_ns_put(o->by.ns);
+	kfree(o);
+	f->priv = NULL;
+	return 0;
 }
 
-static vfs_fops_t procfs_uidmap_fops = { .read = procfs_uidmap_read, .write = procfs_uidmap_write };
-
-/* /proc/<pid>/setgroups: "allow" or "deny" for the task's user namespace */
-static ssize_t procfs_setgroups_read(vfs_file_t *f, void *buf, size_t len)
+static ssize_t procfs_idmap_give(vfs_file_t *f, void *buf, size_t len, const char *text, size_t n)
 {
-	procfs_uidmap_priv_t *pr = f->inode->priv;
-	process_t *p = pr->pid == 0 ? task_current() : proc_get((pid_t)pr->pid);
-	if (!p) return -ESRCH;
-	const char *t = p->user_ns && p->user_ns->setgroups_denied ? "deny\n" : "allow\n";
-	if (pr->pid) proc_put(p);
-	size_t n = strlen(t);
 	if (f->pos >= (off_t)n) return 0;
 	if (len > n - (size_t)f->pos) len = n - (size_t)f->pos;
-	if (fop_copy_to(buf, t + f->pos, len) != 0) return -EFAULT;
+	if (fop_copy_to(buf, text + f->pos, len) != 0) return -EFAULT;
 	f->pos += (off_t)len;
 	return (ssize_t)len;
+}
+
+#define IDMAP_LINE 33   /* three numbers of width 10 */
+static ssize_t procfs_uidmap_read(vfs_file_t *f, void *buf, size_t len)
+{
+	const procfs_idmap_open_t *o = f->priv;
+	int is_gid = ((procfs_uidmap_priv_t *)f->inode->priv)->is_gid, n = 0;
+	uint32_t v[3];
+	while (user_ns_map_line(o->ns, o->by.ns, is_gid, n, v)) n++;
+	char *t = kmalloc((size_t)n * IDMAP_LINE + 1);
+	if (!t) return -ENOMEM;
+	for (int i = 0; i < n && user_ns_map_line(o->ns, o->by.ns, is_gid, i, v); i++) {
+		char *e = t + i * IDMAP_LINE;
+		memset(e, ' ', IDMAP_LINE);
+		for (int k = 0; k < 3; k++) {
+			char *d = e + k * 11 + 10;
+			do *--d = (char)('0' + v[k] % 10); while (v[k] /= 10);
+		}
+		e[IDMAP_LINE - 1] = '\n';
+	}
+	ssize_t r = procfs_idmap_give(f, buf, len, t, (size_t)n * IDMAP_LINE);
+	kfree(t);
+	return r;
+}
+
+/* one write, at the start of the file, is all of a map */
+static ssize_t procfs_uidmap_write(vfs_file_t *f, const void *buf, size_t len)
+{
+	const procfs_idmap_open_t *o = f->priv;
+	if (f->pos || len >= PAGE_SIZE) return -EINVAL;
+	char *t = kmalloc(len + 1);
+	if (!t) return -ENOMEM;
+	long r = fop_copy_from(t, buf, len) ? -EFAULT : 0;
+	t[len] = '\0';
+	if (!r) r = user_ns_write_map(o->ns, &o->by, t, ((procfs_uidmap_priv_t *)f->inode->priv)->is_gid);
+	kfree(t);
+	if (r) return r;
+	f->pos = (off_t)len;
+	return (ssize_t)len;
+}
+
+static vfs_fops_t procfs_uidmap_fops = {
+	.open = procfs_idmap_open, .read = procfs_uidmap_read, .write = procfs_uidmap_write, .close = procfs_idmap_close,
+};
+
+/* /proc/<pid>/setgroups: "allow" or "deny" for the task's user namespace. Who
+ * may write is asked at the open. */
+static int procfs_setgroups_open(vfs_inode_t *in, vfs_file_t *f, int flags)
+{
+	int r = procfs_idmap_open(in, f, flags);
+	if (r || (flags & 3) == O_RDONLY) return r;
+	const procfs_idmap_open_t *o = f->priv;
+	if (user_ns_opener_capable(&o->by, o->ns, CAP_SYS_ADMIN)) return 0;
+	procfs_idmap_close(f);
+	return -EACCES;
+}
+
+static ssize_t procfs_setgroups_read(vfs_file_t *f, void *buf, size_t len)
+{
+	const procfs_idmap_open_t *o = f->priv;
+	const char *t = o->ns->setgroups_denied ? "deny\n" : "allow\n";
+	return procfs_idmap_give(f, buf, len, t, strlen(t));
 }
 
 static ssize_t procfs_setgroups_write(vfs_file_t *f, const void *buf, size_t len)
 {
-	procfs_uidmap_priv_t *pr = f->inode->priv;
-	char kb[16];
-	if (len >= sizeof(kb)) return -EINVAL;
+	const procfs_idmap_open_t *o = f->priv;
+	char kb[8];
+	if (f->pos || len >= sizeof(kb)) return -EINVAL;
 	if (fop_copy_from(kb, buf, len) != 0) return -EFAULT;
 	kb[len] = '\0';
-	process_t *p = pr->pid == 0 ? task_current() : proc_get((pid_t)pr->pid);
-	if (!p) return -ESRCH;
-	int rc = user_ns_set_setgroups(task_current(), p->user_ns ? p->user_ns : &init_user_ns, kb);
-	if (pr->pid) proc_put(p);
-	return rc ? rc : (ssize_t)len;
+	int r = user_ns_set_setgroups(o->ns, kb);
+	if (r) return r;
+	f->pos = (off_t)len;
+	return (ssize_t)len;
 }
 
-static vfs_fops_t procfs_setgroups_fops = { .read = procfs_setgroups_read, .write = procfs_setgroups_write };
+static vfs_fops_t procfs_setgroups_fops = {
+	.open = procfs_setgroups_open, .read = procfs_setgroups_read, .write = procfs_setgroups_write, .close = procfs_idmap_close,
+};
 
 static vfs_inode_t *procfs_uidmap_inode(int pid, int is_gid)
 {

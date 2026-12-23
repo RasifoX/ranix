@@ -1313,6 +1313,7 @@ check "c-sockxattr"        "OK"                 "$(timeout 10 /bin/test_sockxatt
 check "c-nsfsmagic"        "OK"                 "$(timeout 10 /bin/test_nsfsmagic init 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # nsfs ioctls: NS_GET_NSTYPE, NS_GET_ID and NS_GET_MNTNS_ID (initial ids 1..8) (systemd 262 machine-id-commit)
 check "c-nsioctl"          "OK"                 "$(timeout 10 /bin/test_nsioctl 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
+check "c-idmap"            "OK"                 "$(timeout 30 /bin/test_idmap 2>&1 | last)"
 # a mount made inside a recursive bind covers the copy only (systemd service sandbox)
 check "c-bindctx"          "OK"                 "$(timeout 20 /bin/test_bindctx 2>&1 | grep -E '^(FAIL|OK)' | tail -4 | tr '\n' ' ' | sed 's/ *$//')"
 # a name below a directory descriptor inside a bind of "/" finds that bind's mounts (systemd's sandbox; polkit)

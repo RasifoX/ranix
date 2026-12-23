@@ -93,7 +93,10 @@ static long sys_unshare(unsigned long flags)
 	if ((flags & (UNSHARE_SIGHAND | UNSHARE_VM)) && p->sighand && p->sighand->refcount > 1)
 		return -EINVAL;
 	if (!may_create_ns(p, flags)) return -EPERM;
-	if ((flags & CLONE_NEWUSER) && !user_ns_may_nest(p->user_ns)) return -ENOSPC;
+	if (flags & CLONE_NEWUSER) {
+		int e = user_ns_may_create(p);
+		if (e) return e;
+	}
 	/* SYSVSEM, as Linux exit_sem: the SEM_UNDO list is let go (applied if this
 	 * was its last holder) and the task starts with none */
 	if (flags & UNSHARE_SYSVSEM) sem_undo_put(p);
@@ -113,7 +116,7 @@ static long sys_unshare(unsigned long flags)
 		 * there (rootless-container basis); uid_map is written afterwards. It comes
 		 * first, as Linux create_new_namespaces: the other namespaces made
 		 * with it belong to it. */
-		user_namespace_t *ns = user_ns_create_child(p->user_ns ? p->user_ns : &init_user_ns, p);
+		user_namespace_t *ns = user_ns_create_child(p);
 		if (!ns) return -ENOMEM;
 		user_ns_put(p->user_ns);
 		p->user_ns = ns;
@@ -2748,23 +2751,17 @@ static void exec_apply_creds(process_t *p, uid_t new_euid, gid_t new_egid)
 	p->egid = new_egid; p->sgid = new_egid;
 	p->fs_uid_set = p->fs_gid_set = 0;   /* fsuid/fsgid = the new euid/egid */
 
-	/* capability transition on exec (no file caps):
-	 * P'(permitted)   = P(inheritable)
-	 * P'(effective)   = P'(permitted)   (if new euid == 0, keep all)
-	 * P'(inheritable) = P(inheritable)  (unchanged)
-	 * Root gets full caps, others keep only inherited subset */
-	if (new_euid == 0 && !(p->securebits & SECBIT_NOROOT)) {   /* as Linux: P' = P(inheritable) | bounding set */
-		p->cap_permitted   = (p->cap_inheritable | ~p->cap_bset_dropped) & CAP_FULL;   /* only the capabilities there are */
-		p->cap_effective   = p->cap_permitted;
-	} else {
-		/* Linux with no file capabilities: P' = (P(inheritable) & F(inheritable)) |
-		 * (F(permitted) & bounding) | P'(ambient) = the ambient set alone. The
-		 * inheritable set passed whole, so a process that kept it across a drop to
-		 * another uid (init's was all-ones) had every capability back at its next
-		 * exec, as that user. */
-		p->cap_permitted   = p->cap_ambient & CAP_FULL;
-		p->cap_effective   = p->cap_permitted;
-	}
+	/* The capabilities after execve, capabilities(7), of a file that carries none
+	 * itself. For the root of this user namespace, by its real or effective uid,
+	 * the file counts as giving all: permitted is what the bounding set lets
+	 * through and what was inheritable, effective the same if the effective uid is
+	 * root's. Anyone else, and a root under SECBIT_NOROOT, goes on with the ambient
+	 * set alone, whatever was inheritable. */
+	uint32_t root = cred_root_kuid(p);
+	int by_uid = root != (uint32_t)-1 && !(p->securebits & SECBIT_NOROOT);
+	uint64_t all = p->cap_inheritable | ~p->cap_bset_dropped;
+	p->cap_permitted = (p->cap_ambient | (by_uid && (new_euid == root || p->uid == root) ? all : 0)) & CAP_FULL;
+	p->cap_effective = by_uid && new_euid == root ? p->cap_permitted : p->cap_ambient & CAP_FULL;
 }
 
 /* The initial stack's words (argc, argv[], envp[], auxv) are the user ABI's
