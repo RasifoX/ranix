@@ -1684,6 +1684,7 @@ RT=$(timeout 20 /bin/test_recv_trunc 2>&1); echo "$RT" | grep -v "^OK$" | sed 's
 check "c-recv-trunc" "OK" "$(echo "$RT" | last)"
 check "proc-if-inet6" "1" "$(grep -c '00000000000000000000000000000001' /proc/net/if_inet6 2>/dev/null)"
 check "c-execveat"   "OK"  "$(timeout 10 /bin/test_execveat 2>/dev/null)"
+check "c-waitsoon"   "OK"  "$(timeout 40 /bin/test_waitsoon 2>&1 | last)"
 check "c-pidfd"      "OK"  "$(timeout 10 /bin/test_pidfd 2>/dev/null)"
 check "c-fdlistclose" "OK"  "$(timeout 10 /bin/test_fdlistclose 2>&1 | last)"
 check "c-unixsend"   "OK"  "$(timeout 20 /bin/test_unixsend 2>&1 | last)"

@@ -3419,13 +3419,13 @@ static long wait_one_child(process_t *p, process_t *child, pid_t pid, wait_snap_
 		int r = proc_check_or_sleep(child, p, !wnohang && !intr, flags, ws);
 		if (r < 0) return -ECHILD;   /* reaped by another wait, or exits not asked for */
 		if (r == 1) break;           /* zombie, now ours */
-		if (r) return (long)pid;     /* ptrace stop, job stop, continued */
+		if (r && r != WAIT_ENDING) return (long)pid;   /* ptrace stop, job stop, continued */
 		/* WNOHANG: a child mid-exit has sent its SIGCHLD already; it is
 		 * waitable once off its CPU, a few microseconds away. Saying "nothing"
 		 * now loses that exit for a caller that waits for the signal next
 		 * (busybox ash's wait slept for good). */
-		if (wnohang && child->state != PROC_DEAD) return 0;
-		if (intr && child->state != PROC_DEAD) return -EINTR;   /* mid-exit: wait for it */
+		if (!r && wnohang) return 0;
+		if (!r && intr) return -EINTR;
 		arch_yield();
 		p->in_wait = 0;
 		if (task_has_actionable_signal()) intr = 1;   /* look once more, as do_waitpid */

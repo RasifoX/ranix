@@ -821,6 +821,7 @@ typedef struct {
 void proc_find_zombie_or_sleep(pid_t ppid, process_t *parent, pid_t pgrp, int will_sleep, int flags,
                                process_t **out_child, int *out_any_alive, int *out_event,
                                wait_snap_t *snap);
+#define WAIT_ENDING 6
 int  proc_check_or_sleep(process_t *child, process_t *parent, int will_sleep, int flags,
                          wait_snap_t *snap);
 

@@ -2061,7 +2061,10 @@ void proc_find_zombie_or_sleep(pid_t ppid, process_t *parent, pid_t pgrp, int wi
  * is set, marks parent PROC_SLEEPING under the same lock hold that checked the
  * child — no wakeup can slip through.
  * zombie=1, ptrace=2, job-stopped(WUNTRACED)=3, continued(WCONTINUED)=4,
- * sleep=0, -1: a zombie but no WEXITED (nothing will ever come: ECHILD). */
+ * sleep=0, -1: a zombie but no WEXITED (nothing will ever come: ECHILD),
+ * WAIT_ENDING: on its way out, its SIGCHLD sent, a zombie once off its CPU. The
+ * caller goes by this one look: a second one, without the lock, found the
+ * zombie and took the 0 of the first for "still running". */
 int proc_check_or_sleep(process_t *child, process_t *parent, int will_sleep, int flags,
                         wait_snap_t *snap)
 {
@@ -2093,7 +2096,8 @@ int proc_check_or_sleep(process_t *child, process_t *parent, int will_sleep, int
 	/* A child in PROC_DEAD has exited and already passed its wakeup in
 	 * task_exit; it only becomes PROC_ZOMBIE later in schedule(). Sleeping now
 	 * would miss that wakeup forever — yield and retry until it is ZOMBIE. */
-	if (!ev && will_sleep && child->state != PROC_DEAD) {
+	if (!ev && child->state == PROC_DEAD) ev = WAIT_ENDING;
+	if (!ev && will_sleep) {
 		parent->state = PROC_SLEEPING;
 		parent->sleeping_on_queue = 1;  /* woken by task_exit, not the per-tick poll */
 		parent->in_wait = 1;
