@@ -412,6 +412,7 @@ static process_t *find_proc(int pid)
  * panicked the kernel when a /proc/PID/maps read met the exit. */
 typedef struct {
 	uint64_t vm, rss, lck, swap, brk, start_brk, grow_scans, grow_kb, pte, pte_empty;
+	uint64_t data, stack, text, lib;   /* of vm: proc(5)'s VmData, VmStk, VmExe, VmLib */
 	int      has;   /* the task had an address space */
 } proc_vmst_t;
 
@@ -425,6 +426,10 @@ static void proc_vm_stats(process_t *p, proc_vmst_t *s, int want_swap)
 	for (vma_t *v = vs->vmas; v; v = v->next) {
 		s->vm += v->size;
 		if (v->flags & VMA_LOCKED) s->lck += v->size;
+		if (v->flags & VMA_GROWSDOWN) s->stack += v->size;
+		else if ((v->flags & (VMA_WRITE | VMA_SHARED)) == VMA_WRITE) s->data += v->size;
+		else if (v->flags & VMA_EXEC && !(v->flags & VMA_WRITE))   /* the heap starts behind the program */
+			*(v->vaddr < vs->start_brk ? &s->text : &s->lib) += v->size;
 	}
 	long n = vs->rss - vs->pt_charged;   /* resident: what it was charged for, less its page tables */
 	s->rss = n > 0 ? (uint64_t)n : 0;
@@ -561,6 +566,10 @@ static int fill_proc_status(char *buf, size_t sz, int pid)
 		pb_str(&b, "VmGrowthKB:\t"); pb_u64(&b, vst.grow_kb); pb_char(&b, '\n');
 	}
 	pb_str(&b, "VmLck:\t");  pb_u64(&b, vst.lck / 1024); pb_str(&b, " kB\n");
+	pb_str(&b, "VmData:\t"); pb_u64(&b, vst.data / 1024); pb_str(&b, " kB\n");
+	pb_str(&b, "VmStk:\t");  pb_u64(&b, vst.stack / 1024); pb_str(&b, " kB\n");
+	pb_str(&b, "VmExe:\t");  pb_u64(&b, vst.text / 1024); pb_str(&b, " kB\n");
+	pb_str(&b, "VmLib:\t");  pb_u64(&b, vst.lib / 1024); pb_str(&b, " kB\n");
 	pb_str(&b, "VmPTE:\t");  pb_u64(&b, vst.pte * (PAGE_SIZE / 1024)); pb_str(&b, " kB\n");
 	pb_str(&b, "VmSwap:\t"); pb_u64(&b, swap_b / 1024); pb_str(&b, " kB\n");
 	pb_str(&b, "Threads:\t"); pb_u64(&b, (uint64_t)proc_thread_count(p->tgid)); pb_char(&b, '\n');
@@ -759,8 +768,9 @@ static int fill_proc_statm(char *buf, size_t sz, int pid)
 	 * browser reserving terabytes for its sandbox is not using them */
 	uint64_t res  = p ? vst.rss / PAGE_SIZE : size;
 	pb_u64(&b, size);                  pb_char(&b, ' ');   /* size     */
-	pb_u64(&b, res);                   pb_str(&b, " 0 1 0 ");/* resident shared text lib */
-	pb_u64(&b, size > 1 ? size - 1 : 0); pb_str(&b, " 0\n"); /* data dt */
+	pb_u64(&b, res);                   pb_str(&b, " 0 ");   /* resident shared */
+	pb_u64(&b, vst.text / PAGE_SIZE);  pb_str(&b, " 0 ");   /* text lib */
+	pb_u64(&b, (vst.data + vst.stack) / PAGE_SIZE); pb_str(&b, " 0\n"); /* data dt */
 	if (p) proc_put(p);
 	return (int)(sz - b.rem);
 }
