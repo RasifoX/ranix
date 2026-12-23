@@ -4929,7 +4929,7 @@ void fd_table_keep_only(fd_table_t *t, const int *keep, int n)
 		t->files[fd] = NULL;
 		BM_CLR(t->open_bm, fd);
 		BM_CLR(t->cloexec, fd);
-		vfs_file_put(f);
+		fput(f);
 	}
 }
 
@@ -5133,8 +5133,8 @@ static void deny_write_end(vfs_file_t *f)
 	f->deny_write = 0;
 }
 
-/* Drop a file reference; the last one tears the file down. Canonical teardown
- * shared by vfs_close, fd_table_destroy and the fget() readers. */
+/* Drop a file reference; the last one tears the file down. The only way an open
+ * file ends, whoever held it last: a descriptor, an fget() reader, a message. */
 static void lease_release(vfs_file_t *f);   /* file leases, below */
 
 /* vfs_open: a lease on the file is broken before it opens (may wait) */
@@ -6145,27 +6145,6 @@ static void plock_drop(void *inode, long pid, int all)
 void vfs_posix_drop_pid(int pid)              { plock_drop(NULL, pid, 1); }
 void vfs_posix_drop_pid_inode(void *in, int pid) { plock_drop(in, pid, 0); }
 void vfs_posix_drop_ofd(vfs_file_t *f)        { plock_drop(NULL, (long)(uintptr_t)f, 1); }
-
-/* drop one reference to an open file; close + free it when the last goes.
- * Used by SCM_RIGHTS fd-passing to manage in-flight file references. */
-void vfs_file_put(vfs_file_t *f)
-{
-	if (!f) return;
-	if (atomic_sub_fetch32((volatile uint32_t *)&f->refcount, 1) == 0) {
-		vfs_flock_release(f);
-		vfs_posix_drop_ofd(f);
-		vfs_dnotify_flush(f, NULL);
-		if (!(f->flags & O_PATH)) {     /* an O_PATH file was never opened */
-			notify_file(f, (f->flags & 3) != 0 ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE);
-			if (f->inode && f->inode->fops && f->inode->fops->close)
-				f->inode->fops->close(f);
-		}
-		else if (f->path_held && f->inode->fops->path_release) f->inode->fops->path_release(f);
-		deny_write_end(f);
-		vfs_inode_put(f->inode);
-		file_free(f);
-	}
-}
 
 int vfs_close(int fd)
 {

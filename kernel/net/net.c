@@ -98,7 +98,7 @@ static void skb_free_scm(skb_t *skb)
         scm_pending = skb->next;
         spin_unlock_irq(&scm_lock, f);
         unix_inflight_del(skb->scm_files, skb->scm_nfiles);
-        for (int i = 0; i < skb->scm_nfiles; i++) vfs_file_put((vfs_file_t *)skb->scm_files[i]);
+        for (int i = 0; i < skb->scm_nfiles; i++) fput((vfs_file_t *)skb->scm_files[i]);
         skb->scm_nfiles = 0;
         skb_release(skb);
         f = spin_lock_irq(&scm_lock);

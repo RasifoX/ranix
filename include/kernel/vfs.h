@@ -849,7 +849,6 @@ int        vfs_open(const char *path, int flags, mode_t mode);
 int        vfs_open_fds(fd_table_t *fds, uid_t uid, gid_t gid, mode_t umask,
                         const char *path, int flags, mode_t mode);
 int        vfs_close(int fd);
-void       vfs_file_put(vfs_file_t *f);
 int        vfs_flock_try(vfs_file_t *f, int cmd);   /* cmd: 1=LOCK_SH 2=LOCK_EX */
 void       vfs_flock_release(vfs_file_t *f);
 int        vfs_fsize_check(vfs_inode_t *in, off_t pos, size_t *len);   /* RLIMIT_FSIZE */

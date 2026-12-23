@@ -2948,7 +2948,7 @@ static long sendmsg_kmsg(vfs_file_t *f, k_msghdr m, int flags)
                 if (!files && nfd) return -ENOMEM;
                 for (int i = 0; i < nfd; i++) {
                     vfs_file_t *vf = fget_raw(p->fds, cfds[i]);   /* atomic in-flight ref; O_PATH passes too */
-                    if (!vf) { for (int j = 0; j < nf; j++) vfs_file_put(files[j]); return -EBADF; }
+                    if (!vf) { for (int j = 0; j < nf; j++) fput(files[j]); return -EBADF; }
                     files[nf++] = vf;
                 }
                 /* a stream takes the first skb's worth now, the caller sends the
@@ -2957,23 +2957,23 @@ static long sendmsg_kmsg(vfs_file_t *f, k_msghdr m, int flags)
                 for (uint64_t i = 0; i < m.msg_iovlen; i++) want += (size_t)iov[i].len;
                 size_t dcap = s->type == SOCK_STREAM ? SKB_DATA_MAX : UNIX_DGRAM_MAX;
                 if (s->type != SOCK_STREAM && want > dcap) {
-                    for (int j = 0; j < nf; j++) vfs_file_put(files[j]); return -EMSGSIZE;
+                    for (int j = 0; j < nf; j++) fput(files[j]); return -EMSGSIZE;
                 }
                 if (want > dcap) want = dcap;
                 uint8_t *dbuf = kmalloc(want ? want : 1); size_t dl = 0;
-                if (!dbuf) { for (int j = 0; j < nf; j++) vfs_file_put(files[j]); return -ENOMEM; }
+                if (!dbuf) { for (int j = 0; j < nf; j++) fput(files[j]); return -ENOMEM; }
                 for (uint64_t i = 0; i < m.msg_iovlen && dl < want; i++) {
                     size_t c = iov[i].len; if (c > want - dl) c = want - dl;
                     if (c && copy_from_user(dbuf + dl, iov[i].base, c) != 0) {
                         kfree(dbuf);
-                        for (int j = 0; j < nf; j++) vfs_file_put(files[j]); return -EFAULT;
+                        for (int j = 0; j < nf; j++) fput(files[j]); return -EFAULT;
                     }
                     dl += c;
                 }
                 int r = unix_by_name(s) ? unix_scm_by_name(s, m.msg_name, m.msg_namelen, dbuf, dl, files, nf)
                                         : unix_send_scm(s, dbuf, (uint16_t)dl, files, nf);
                 kfree(dbuf);
-                if (r < 0) { for (int j = 0; j < nf; j++) vfs_file_put(files[j]); return r; }
+                if (r < 0) { for (int j = 0; j < nf; j++) fput(files[j]); return r; }
                 return r;
             }
         }
@@ -3134,11 +3134,11 @@ static void recvmsg_unix_cmsg(socket_t *s, void *umsg, k_msghdr m,
             /* no room in the buffer or the table: MSG_CTRUNC, as Linux */
             int nfd = nf < maxfds && !(p->asess && !asess_file_allowed(vf)) ? fd_alloc(p->fds, vf) : -1;
             if (nfd >= 0) { newfds[nf] = nfd; newf[nf++] = vf; }
-            else { vfs_file_put(vf); truncated = 1; }
+            else { fput(vf); truncated = 1; }
         }
         if (nf > 0 && cmsg_put(&o, SCM_RIGHTS_, newfds, (size_t)nf * sizeof(int)))
             cmsg_fds_undo(p->fds, newfds, newf, nf);
-        for (int i = 0; i < nf; i++) vfs_file_put(newf[i]);
+        for (int i = 0; i < nf; i++) fput(newf[i]);
     }
     if (truncated) o.trunc = 1;
     cmsg_out_done(&o, umsg, msg_trunc ? MSG_TRUNC_ : 0);
@@ -3260,7 +3260,7 @@ static long recvmsg_unix(socket_t *s, int nonblock, int flags, void *umsg, k_msg
         for (int j = 0; j < skb->scm_nfiles; j++) {      /* collect fds once */
             if (!cfiles) cfiles = kmalloc_buf(sizeof(void *) * SKB_SCM_MAX);
             if (cfiles && ncf < SKB_SCM_MAX) cfiles[ncf++] = skb->scm_files[j];
-            else { vfs_file_put((vfs_file_t *)skb->scm_files[j]); truncated = 1; }
+            else { fput((vfs_file_t *)skb->scm_files[j]); truncated = 1; }
         }
         skb->scm_nfiles = 0;
         if (off < skb->len && s->type != SOCK_STREAM) {  /* a datagram: the rest is lost */

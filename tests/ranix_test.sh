@@ -706,6 +706,7 @@ check "c-errnos"      "OK"            "$(timeout 20 /bin/test_errnos 2>&1 | last
 check "c-inotifymerge" "OK"           "$(timeout 20 /bin/test_inotifymerge 2>&1 | last)"
 check "c-sysfsleak"    "OK"            "$(timeout 60 /bin/test_sysfsleak 2>&1 | last)"
 check "c-scmleak"      "OK"            "$(timeout 60 /bin/test_scmleak 2>&1 | last)"
+check "c-fileend"      "OK"            "$(timeout 30 /bin/test_fileend 2>&1 | last)"
 check "c-unixbuf"     "OK"            "$(timeout 60 /bin/test_unixbuf 2>&1 | last)"
 check "c-sockzero"     "OK"            "$(timeout 40 /bin/test_sockzero 2>&1 | last)"
 check "c-ramfsfull"    "OK"            "$(timeout 120 /bin/test_ramfsfull 2>&1 | last)"

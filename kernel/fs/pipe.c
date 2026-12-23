@@ -375,7 +375,7 @@ static void pipe_side_gone(pipe_t *pipe)
 /* The pipe's inode is the pipe's own (cached = 1): the last end frees it here.
  * So no end's file may reach it after this returns: the other end may be
  * closing on another CPU and free it the moment the lock drops. file->inode is
- * cleared before that, and fput / vfs_file_put, which run after ->close, see
+ * cleared before that, and fput, which goes on after ->close, sees
  * no inode. (They read it after close: the last close freed the inode, its
  * memory went to someone else, and fput freed that: "kfree bad ptr", panic.) */
 static int pipe_close(vfs_file_t *file)
