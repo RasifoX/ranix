@@ -1100,15 +1100,17 @@ static void tcp_no_socket(netdev_t *dev, skb_t *skb, const tcp_rxkey_t *key, tcp
         ns->orphan = 1;      /* TCP's own until it reaches the accept queue */
         ns->syn_listener = ls;   /* our reference on ls becomes the child's */
         __atomic_fetch_add(&ls->synq_len, 1, __ATOMIC_RELAXED);
-        ls = NULL;
         sock_register(ns);
 
+        /* from here on tcp_tick finds it: once closed it is freed at the unlock */
+        uint64_t tl = spin_lock_irq(&tcp_lock);
         tcp_tx_seg(ns, TCP_SYN | TCP_ACK, ns->snd_nxt, ns->rcv_nxt, NULL, 0);
         if (seg_enqueue(ns, TCP_SYN | TCP_ACK, ns->snd_nxt, NULL, 0) != 0)
             tcp_closed(ns, 0);
         ns->snd_nxt++;
+        spin_unlock_irq(&tcp_lock, tl);
 
-        skb_free(skb); sock_put(ls); return;
+        skb_free(skb); return;
     }
     /* unexpected segment → RST */
     if (!(flags & TCP_RST)) {
@@ -1651,6 +1653,7 @@ int tcp_release(socket_t *s)
     s->orphan = 1;
     if (s->tcp_state == TCP_FIN_WAIT2 && !s->linger_deadline)
         s->linger_deadline = kernel_ticks + TCP_FIN_LINGER;
+    sock_hold(s);   /* the connection may end, and TCP let go of it, from the unlock on */
     spin_unlock_irq(&tcp_lock, tl);
 
     uint64_t f = spin_lock_irq(&s->recv_lock);
@@ -1659,6 +1662,7 @@ int tcp_release(socket_t *s)
     s->rcv_buffered = 0;
     spin_unlock_irq(&s->recv_lock, f);
     while (skb) { skb_t *n = skb->next; skb_free(skb); skb = n; }
+    sock_put(s);
     return 0;
 }
 
