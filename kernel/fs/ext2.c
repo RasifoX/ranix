@@ -4822,7 +4822,8 @@ static ext2_dirhash_t *dh_get(ext2_fs_t *fs, ext2_inode_priv_t *p)
 	dh->owner = p;
 	p->dh = dh;
 	dh_front(fs, dh);
-	if (dh_charge(fs, dh, sizeof *dh)) { dh_drop(fs, p); return NULL; }
+	/* a table from the start: a damaged directory may hold no record at all */
+	if (dh_charge(fs, dh, sizeof *dh) || dh_resize(fs, dh, 64)) { dh_drop(fs, p); return NULL; }
 	uint32_t nblk = (uint32_t)((size + bs - 1) / bs);
 	for (uint32_t lbn = 0; lbn < nblk; lbn++) {
 		uint64_t phys = inode_map_block(fs, &p->raw, lbn);
