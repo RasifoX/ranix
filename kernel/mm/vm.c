@@ -651,6 +651,16 @@ int vm_tlb_elsewhere(vm_space_t *vs)
 	return vs->refcount > 1 || !p || p->vm != vs;
 }
 
+/* All of vs's translations go, on this CPU too when it runs vs: a sibling thread
+ * may have left some here before the caller came to this CPU. (Both halves are on
+ * one CPU: the kernel is not preemptible.) */
+void vm_tlb_drop(vm_space_t *vs)
+{
+	process_t *p = task_current();
+	if (p && p->vm == vs) arch_tlb_flush_local(vs, 0, ARCH_USER_VA_END);
+	arch_tlb_flush_range(vs, 0, 0);
+}
+
 /* What an architecture may do better. The local flush comes under the same
  * fault_lock as the clearing: a task that moved to another CPU in between would
  * leave the stale translations behind. */

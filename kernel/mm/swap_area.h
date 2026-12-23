@@ -38,9 +38,15 @@ extern uint64_t     swap_nr_in, swap_nr_out;   /* pages read and written, for /p
 extern uint64_t     swap_nr_cached;            /* pages in the swap cache, for SwapCached */
 
 int  swap_io(swap_area_t *a, uint64_t slot, void *buf, int write);   /* 0 or -EIO; may sleep */
-int  swap_out_pte(vm_space_t *vs, uint64_t va, uint64_t *pte, uint64_t *wb);   /* under fault_lock */
-long swap_writeback(const uint64_t *pages, int n);   /* no locks held: pages freed */
-long swap_writeback_pending(void);                   /* the same for pages anon_page_put left */
+/* Under fault_lock: the entry at va becomes a swap entry, and the reference it had
+ * on its page the caller's. 1 done, 0 this page cannot go, -1 there is no slot. */
+int  swap_out_pte(vm_space_t *vs, uint64_t va, uint64_t *pte);
+/* No locks held, and no CPU has those pages in its TLB any more: drop these
+ * references and write the pages only the cache holds now. The pages freed. */
+long swap_out_done(vm_space_t *vs, const uint64_t *pages, int n);
+/* The same for pages without such a reference. pending: the ones anon_page_put left. */
+long swap_writeback(const uint64_t *pages, int n);
+long swap_writeback_pending(void);
 void swap_kswapd_start(void);
 
 #endif

@@ -835,6 +835,7 @@ check "c-membarrier"  "OK"            "$(timeout 10 /bin/test_membarrier 2>/dev/
 check "c-rseq"        "OK"            "$(timeout 30 /bin/test_rseq 2>&1 | last)"
 check "c-rseqcid"     "OK"            "$(timeout 30 /bin/test_rseqcid 2>&1 | last)"
 check "c-rseqswap"    "OK"            "$(timeout 60 /bin/test_rseqswap 2>&1 | last)"
+check "c-swaprace"    "OK"            "$(timeout 60 /bin/test_swaprace 2>&1 | last)"
 check "c-itimer"      "OK"            "$(timeout 18 /bin/test_itimer 2>/dev/null)"
 check "c-times"       "OK"            "$(timeout 15 /bin/test_times 2>/dev/null)"
 check "c-vdso"        "OK"            "$(timeout 10 /bin/test_vdso 2>/dev/null)"

@@ -6,13 +6,13 @@
  *
  * A page goes out in two steps. Reclaim turns each page-table entry that maps
  * it into a swap entry (swap_out_pte): the page enters the swap cache with a
- * slot, and the entry's reference on the page becomes a reference on the slot.
- * Once only the cache holds the page, it is written to its slot and freed
- * (swap_writeback). Coming back (swap_fault) the page is taken from the cache
- * when it is still there - a fork relative shares the slot - else read into a
- * new page that enters the cache, so a slot is read once however many page
- * tables point at it. When no page table points at a slot any more, the slot
- * and its cache entry go.
+ * slot, and the entry holds a reference on the slot. Its old one on the page goes
+ * when no CPU can use the old translation any more (swap_out_done). Once only the
+ * cache holds the page, it is written to its slot and freed. Coming back
+ * (swap_fault) the page is taken from the cache when it is still there - a fork
+ * relative shares the slot - else read into a new page that enters the cache, so
+ * a slot is read once however many page tables point at it. When no page table
+ * points at a slot any more, the slot and its cache entry go.
  *
  * A page that was one space's alone moves its charge from memory.current to
  * memory.swap.current when its entry goes out and back when it comes in
@@ -152,7 +152,7 @@ int swap_pte_free(uint64_t e)
 static uint64_t pending[PENDING];
 static unsigned npending;
 
-int anon_page_put(uint64_t pa)
+static int page_put(uint64_t pa, int later)
 {
 	page_t *pg = paddr_to_page(pa);
 	if (!pg || !(pg->flags & PG_SWAPCACHE)) return pmm_free((void *)pa);
@@ -166,13 +166,15 @@ int anon_page_put(uint64_t pa)
 		if (a && pg->refcount == 1 && a->count[slot] == 1) {
 			gone = 1;                    /* nothing points at it: the cache goes too */
 			cache_trim(a, slot);
-		} else if (a && pg->refcount == 1 && npending < PENDING) {
+		} else if (later && a && pg->refcount == 1 && npending < PENDING) {
 			pending[npending++] = pa;    /* out already elsewhere: write it, free the RAM */
 		}
 	}
 	spin_unlock_irq(&swap_lock, f);
 	return gone;
 }
+
+int anon_page_put(uint64_t pa) { return page_put(pa, 1); }
 
 /* A user page leaves vs's page tables: the charge goes when it was the last
  * reference, the resident size goes either way for an anonymous page (another
@@ -220,11 +222,10 @@ void anon_page_mark(uint64_t pa)
 	if (pg && (pg->flags & PG_MANAGED)) atomic_or32(&pg->flags, PG_ANON);
 }
 
-int swap_out_pte(vm_space_t *vs, uint64_t va, uint64_t *pte, uint64_t *wb)
+int swap_out_pte(vm_space_t *vs, uint64_t va, uint64_t *pte)
 {
 	uint64_t pa = arch_pte_page(*pte);
 	page_t *pg = pa ? paddr_to_page(pa) : NULL;
-	*wb = 0;
 	if (!pg || !(pg->flags & PG_ANON) || (pg->flags & PG_SWAPREAD)) return 0;
 	if (!cgroup_swap_room(vs, PAGE_SIZE)) return 0;   /* memory.swap.max: it stays in */
 	uint64_t f = spin_lock_irq(&swap_lock);
@@ -242,10 +243,9 @@ int swap_out_pte(vm_space_t *vs, uint64_t va, uint64_t *pte, uint64_t *wb)
 	if (!a || a->draining) { spin_unlock_irq(&swap_lock, f); return 0; }   /* swapoff is emptying it */
 	a->count[swp_slot(e)]++;
 	arch_pte_set(vs, va, pte, e);
-	pmm_free((void *)pa);                     /* the entry's; the cache keeps the page */
-	/* no other mapping, and no entry but this one beside the cache's own count */
-	int alone = pg->refcount == 1 && a->count[swp_slot(e)] == 2;
-	if (pg->refcount == 1) *wb = pa;
+	/* no other mapping (two references: the cache's and the caller's), and no
+	 * entry but this one beside the cache's own count */
+	int alone = pg->refcount == 2 && a->count[swp_slot(e)] == 2;
 	spin_unlock_irq(&swap_lock, f);
 	if (alone) cgroup_swap_out(vs, PAGE_SIZE);
 	return 1;
@@ -287,9 +287,24 @@ static int writeback_one(uint64_t pa)
 long swap_writeback(const uint64_t *pages, int n)
 {
 	long freed = 0;
-	for (int i = 0; i < n; i++)
-		if (pages[i]) freed += writeback_one(pages[i]);
+	for (int i = 0; i < n; i++) freed += writeback_one(pages[i]);
 	return freed;
+}
+
+/* The pages swap_out_pte took out of vs, when no CPU translates to them any more.
+ * Only now does the reference of each old mapping go, and a page nothing else
+ * holds is written. Until then a CPU could still store to the page, so nobody may
+ * write it out: not another reclaimer either, that has it in its own batch from
+ * before it came back in and was taken again. */
+long swap_out_done(vm_space_t *vs, const uint64_t *pages, int n)
+{
+	long freed = 0, gone = 0;
+	for (int i = 0; i < n; i++) {
+		if (page_put(pages[i], 0)) gone++;       /* unmapped meanwhile, which took it off the resident size */
+		else freed += writeback_one(pages[i]);
+	}
+	if (gone) cgroup_uncharge_unmapped(vs, gone * PAGE_SIZE);
+	return freed + gone;
 }
 
 /* A page for swap-in at va's colour (every sharer maps it at va, as forked):

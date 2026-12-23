@@ -182,6 +182,7 @@ void arch_tlb_flush_range(vm_space_t *vs, uint64_t start, uint64_t end);
 /* before freeing a page vs mapped: 1 if another CPU may translate through vs now
  * and must be shot down (vm.c) */
 int  vm_tlb_elsewhere(vm_space_t *vs);
+void vm_tlb_drop(vm_space_t *vs);   /* no CPU, this one included, keeps what it knew of vs's tables; no lock held */
 
 uint64_t arch_vm_get_paddr(uint64_t *root, uint64_t vaddr);   /* a closed page's too */
 int      arch_vm_closed(vm_space_t *vs, uint64_t va);         /* its page is there, out of reach (PROT_NONE) */

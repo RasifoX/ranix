@@ -138,9 +138,8 @@ uint64_t vm_drop_caches(int what)
 }
 
 typedef struct {
-	uint64_t wb[BATCH];   /* pages only the swap cache holds now: to write */
-	int      nwb;
-	int      out;         /* entries turned into swap entries */
+	uint64_t out[BATCH];  /* pages turned into swap entries, still held: for swap_out_done */
+	int      nout;
 	int      full;        /* no free slot left */
 	int      all;         /* MADV_PAGEOUT: ignore the accessed bit */
 } scan_t;
@@ -164,7 +163,7 @@ static void scan_range(vm_space_t *vs, uint64_t *va, uint64_t end, scan_t *s)
 	vma_t *v = NULL;
 	uint64_t *pte;
 	int budget = SCAN_BUDGET;
-	while (s->nwb < BATCH && budget > 0 && (pte = arch_pte_next(vs, va, end))) {
+	while (s->nout < BATCH && budget > 0 && (pte = arch_pte_next(vs, va, end))) {
 		uint64_t a = *va;
 		*va += PAGE_SIZE;
 		budget--;                       /* every entry: a space of swap entries is walked too */
@@ -172,18 +171,18 @@ static void scan_range(vm_space_t *vs, uint64_t *va, uint64_t end, scan_t *s)
 		if (!v || a < v->vaddr || a >= v->vaddr + v->size) v = vma_at(vs, a);
 		if (!vma_swappable(v)) { *va = v->vaddr + v->size; continue; }
 		if (arch_pte_young(pte) && !s->all) continue;   /* used since the last turn */
-		uint64_t wb;
-		int r = swap_out_pte(vs, a, pte, &wb);
+		uint64_t pa = arch_pte_page(*pte);
+		int r = swap_out_pte(vs, a, pte);
 		if (r < 0) { s->full = 1; return; }
-		if (r > 0) { s->out++; if (wb) s->wb[s->nwb++] = wb; }
+		if (r > 0) s->out[s->nout++] = pa;
 	}
 }
 
 /* After the lock: no CPU may keep using a page that is about to be written. */
 static long scan_finish(vm_space_t *vs, scan_t *s)
 {
-	if (s->out) arch_tlb_flush_range(vs, 0, 0);
-	return swap_writeback(s->wb, s->nwb);
+	if (s->nout) vm_tlb_drop(vs);
+	return swap_out_done(vs, s->out, s->nout);
 }
 
 /* The hand over one space: up to want pages freed, at most two turns. Pages
@@ -195,7 +194,7 @@ static long reclaim_space(vm_space_t *vs, long want, int *full)
 	if (vs->locked_all) return 0;     /* mlockall: heap and stack have no VMA to carry the lock */
 	if (!cgroup_swap_room(vs, PAGE_SIZE)) return 0;   /* its cgroup is at memory.swap.max */
 	for (int turns = 0; freed < want && out < 4 * want + BATCH && turns < 2; ) {
-		scan_t s = { .nwb = 0 };
+		scan_t s = { .nout = 0 };
 		uint64_t lf = spin_lock_irq(&vs->fault_lock);
 		uint64_t va = vs->swap_scan;
 		scan_range(vs, &va, USER_END, &s);
@@ -203,7 +202,7 @@ static long reclaim_space(vm_space_t *vs, long want, int *full)
 		vs->swap_scan = va;
 		spin_unlock_irq(&vs->fault_lock, lf);
 		freed += scan_finish(vs, &s);
-		out += s.out;
+		out += s.nout;
 		if (s.full) { *full = 1; break; }
 	}
 	return freed;
@@ -294,7 +293,7 @@ long swap_pageout(vm_space_t *vs, uint64_t start, uint64_t end)
 		scan_range(vs, &va, end, &s);
 		spin_unlock_irq(&vs->fault_lock, lf);
 		scan_finish(vs, &s);
-		out += s.out;
+		out += s.nout;
 		if (s.full) break;
 	}
 	return out;
