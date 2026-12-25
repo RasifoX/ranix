@@ -1050,9 +1050,10 @@ long netlink_recv(socket_t *s, const k_iovec *iov, uint64_t niov, int flags,
 {
     uint64_t deadline = s->rcv_timeo ? kernel_ticks + s->rcv_timeo : 0;
     int peek = flags & MSG_PEEK_;
-    /* a peeked skb stays queued for a sibling thread to free: copy it under the lock */
-    uint8_t *peeked = peek ? kmalloc(SKB_DATA_MAX) : NULL;
-    if (peek && !peeked) return -ENOMEM;
+    /* a peeked skb stays queued for a sibling thread to free: copy it under the
+     * lock, into room bytes, which the loop makes as many as the datagram has */
+    uint8_t *peeked = NULL;
+    uint32_t room = 0;
 
     skb_t *skb = NULL;
     const uint8_t *src;
@@ -1067,6 +1068,15 @@ long netlink_recv(socket_t *s, const k_iovec *iov, uint64_t niov, int flags,
             goto out;
         }
         skb = s->recv_head;
+        if (skb && peek && skb->len > room) {
+            room = skb->len;
+            spin_unlock_irq(&s->recv_lock, f);
+            if (peeked) kfree(peeked);
+            peeked = kmalloc(room);
+            skb = NULL;
+            if (!peeked) return -ENOMEM;
+            continue;   /* another may be first by now: measured again */
+        }
         if (skb) {
             total = skb->len;
             if (from) {
@@ -1214,8 +1224,8 @@ int netlink_unicast_port(int proto, net_namespace_t *ns, uint32_t portid, const 
     return r;
 }
 
-/* A send on a uevent socket. To a group: root only (CAP_NET_ADMIN), as Linux
- * allows only the kernel and the admin to speak on these groups, and only the
+/* A send on a uevent socket. To a group or a port: CAP_NET_ADMIN only, as on
+ * Linux (measured: EPERM for others, also to their own port), and only the
  * lowest group named. To a port: that socket, ECONNREFUSED if no socket of
  * this protocol has it. To the kernel (port 0): taken and dropped. */
 long netlink_uevent_send(socket_t *s, const void *buf, uint32_t len,
@@ -1223,7 +1233,7 @@ long netlink_uevent_send(socket_t *s, const void *buf, uint32_t len,
 {
     int r = netlink_bind(s, 0, s->nl_groups);
     if (r) return r;
-    if (dst_groups && !net_capable(s->net_ns, CAP_NET_ADMIN)) return -EPERM;
+    if ((dst_groups || dst_pid) && !net_capable(s->net_ns, CAP_NET_ADMIN)) return -EPERM;
     process_t *p = task_current();
     int32_t pid = p ? (int32_t)p->tgid : 0;
     uint32_t uid = p ? p->uid : 0, gid = p ? p->gid : 0;

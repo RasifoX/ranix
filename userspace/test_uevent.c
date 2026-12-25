@@ -11,6 +11,9 @@
  *  - between userspace sockets: multicast to another group (root only, not
  *    back to the sender) and unicast to a port, with the sender's port and
  *    credentials; a port nobody has is ECONNREFUSED; a socket filter applies.
+ *  - a datagram of any length up to 32768 is looked at with MSG_PEEK whole or
+ *    cut to the buffer, by recvfrom and recvmsg, and is still there to take; to a port, too, only
+ *    root sends.
  *  - root makes names in /dev as udev does for /dev/disk/by-uuid: a
  *    directory, a symlink by a temporary name renamed into place, a touch
  *    through an O_PATH fd (utimensat AT_EMPTY_PATH), removal; /dev's mount
@@ -237,6 +240,49 @@ static void check_user_traffic(void)
 	close(a); close(b); close(c);
 }
 
+/* n bytes from a socket to itself, looked at twice and then taken */
+static void check_peek(int s, const struct sockaddr_nl *me, int n)
+{
+	static unsigned char out[32768], in[32768 + 64];
+	for (int i = 0; i < n; i++) out[i] = (unsigned char)(i * 7 + n);
+	CHECK(sendto(s, out, n, 0, (const struct sockaddr *)me, sizeof *me) == n, "send of %d: %s", n, strerror(errno));
+	for (int how = 0; how < 4; how++) {
+		int fl = (how < 3 ? MSG_PEEK : 0) | MSG_DONTWAIT;
+		size_t room = how == 2 ? 16 : sizeof in;
+		struct iovec v = { in, room };
+		struct msghdr h = { .msg_iov = &v, .msg_iovlen = 1 };
+		memset(in, 0xee, sizeof in);
+		int r = (int)(how == 1 || how == 2 ? recvmsg(s, &h, fl) : recvfrom(s, in, room, fl, NULL, NULL));
+		int want = n < (int)room ? n : (int)room;
+		CHECK(r == want && !memcmp(in, out, want) && in[want] == 0xee, "%d bytes, receive %d: %d (%s)", n, how, r,
+		      r < 0 ? strerror(errno) : "content");
+		if (how == 2) CHECK(!(h.msg_flags & MSG_TRUNC) == (n <= 16), "%d bytes in 16: flags %x", n, h.msg_flags);
+	}
+	CHECK(recv(s, in, sizeof in, MSG_DONTWAIT) < 0 && errno == EAGAIN, "%d bytes: still there after the receive", n);
+}
+
+static void check_peeks(void)
+{
+	static const int len[] = { 1, 16, 17, 1500, 1536, 1537, 2048, 4097, 20000, 32768 };
+	pid_t k = fork();
+	if (k == 0) {
+		fails = 0;
+		int s = open_nl(0);
+		struct sockaddr_nl me;
+		socklen_t l = sizeof me;
+		CHECK(s >= 0 && getsockname(s, (struct sockaddr *)&me, &l) == 0, "socket: %s", strerror(errno));
+		for (int round = 0; round < 8 && !fails; round++)
+			for (unsigned i = 0; i < sizeof len / sizeof *len; i++) check_peek(s, &me, len[i]);
+		CHECK(setuid(65534) == 0, "setuid: %s", strerror(errno));
+		CHECK(sendto(s, "x", 1, 0, (struct sockaddr *)&me, sizeof me) < 0 && errno == EPERM,
+		      "non-root unicast: %s", strerror(errno));
+		fflush(stdout);
+		_exit(fails != 0);
+	}
+	int st = 0;
+	CHECK(waitpid(k, &st, 0) == k && WIFEXITED(st) && WEXITSTATUS(st) == 0, "peeks: status %x", st);
+}
+
 /* udev's node_symlink: mkdir -p, symlink to a temporary name, rename over */
 static void check_dev_links(void)
 {
@@ -328,6 +374,7 @@ int main(int argc, char **argv)
 		      strstr(ue, "IFINDEX=1\n"), "lo's uevent: %s", ue);
 	}
 	check_user_traffic();
+	check_peeks();
 	check_dev_links();
 	close(s);
 	if (!fails) puts("OK");
