@@ -82,6 +82,7 @@ CONFIG_LD_DEAD_CODE_DATA_ELIMINATION=y
 # CONFIG_ZRAM is not set
 # CONFIG_E1000 is not set
 # CONFIG_IWX is not set
+# CONFIG_I2C_TOUCHPAD is not set
 # CONFIG_R8169 is not set
 # CONFIG_KVM is not set
 # CONFIG_SUSPEND is not set

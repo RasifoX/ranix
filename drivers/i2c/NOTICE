@@ -1,0 +1,30 @@
+SPDX-License-Identifier: ISC AND BSD-2-Clause AND EUPL-1.2
+
+A touchpad behind HID over I2C, the bus and protocol parts taken from OpenBSD
+
+Origin: OpenBSD, git mirror github.com/openbsd/src at commit
+95f59ea3d01d4c95bb58adb90535e072a34504d4 (2026-12):
+  sys/dev/hid/hid.h         BSD-2-Clause  hid.h: only its include and #ifdef changed
+  sys/dev/hid/hid.c         BSD-2-Clause  hid.c: its includes and allocation, two shifts
+                                          made unsigned, one variable initialised
+  sys/dev/ic/dwiicreg.h     ISC           dwiicreg.h: unchanged
+  sys/dev/ic/dwiic.c 1.21, dwiicvar.h     ISC  dwiic.c, dwiic.h
+  sys/dev/i2c/ihidev.c 1.47, ihidev.h     ISC  ihidev.c, ihidev.h
+  sys/dev/hid/hidmt.c 1.16, hidmtvar.h    ISC  hidmt.c, hidmt.h
+From sys/dev/pci/dwiic_pci.c, ISC: the order of the LPSS start in
+lpss_touchpad.c. That file, i2c_touchpad.c, i2c_touchpad.h and compat.h were
+written for Ranix (EUPL-1.2). Every notice is kept in the files. No code was
+taken from Linux's i2c-designware, i2c-hid or hid-multitouch.
+
+What was changed:
+- dwiic: registers and waits come through functions, so that a test can stand
+  in for the chip; polled only; one call that writes, then reads; reading asks
+  for no more than the FIFOs hold; a missing acknowledge, a STOP that was not
+  asked for and every wait end the transfer with an error;
+- ihidev: one device, feature reports only; the descriptor's sizes are checked
+  before they are used; the reset's answer also shows whether the attention
+  line works;
+- hidmt: evdev slots (include/kernel/input_dev.h) in place of wsmouse; frames
+  in more than one report are put together before they are passed on; contacts
+  that are not in a frame are let go; the switches for finger and button
+  reports are set as well as the mode.

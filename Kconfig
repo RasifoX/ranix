@@ -283,6 +283,14 @@ config IWX
 	depends on WLAN
 	default y
 
+config I2C_TOUCHPAD
+	bool "Touchpads behind HID over I2C on Intel chipsets"
+	depends on INPUT_EVDEV
+	default y
+	help
+	  Precision Touchpads of the boards in drivers/i2c/lpss_touchpad.c, or
+	  where ranix.i2c_touchpad= says. Tried with an ELAN07C8.
+
 config R8169
 	bool "Realtek 8168 network cards"
 	default y

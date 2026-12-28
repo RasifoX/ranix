@@ -48,6 +48,7 @@ void e1000_init(void);
 void rtw8723_init(void);
 void mt7922_init(void);           /* MediaTek MT7922 Wi-Fi: probe and register bring-up */
 void iwx_init(void);              /* Intel AX211 Wi-Fi */
+void i2c_touchpad_init(void);     /* a HID over I2C touchpad on Intel LPSS (drivers/i2c) */
 void bcmgenet_init(void);                        /* Pi 4 built-in gigabit ethernet */
 
 #endif

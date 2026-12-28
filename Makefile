@@ -291,6 +291,12 @@ else ifeq ($(ARCH),x86_64)
         drivers/net/iwx/iwx_mac.c \
         drivers/net/iwx/iwx_rx.c \
         drivers/net/iwx/iwx_sta.c \
+        drivers/i2c/dwiic.c \
+        drivers/i2c/ihidev.c \
+        drivers/i2c/hid.c \
+        drivers/i2c/hidmt.c \
+        drivers/i2c/i2c_touchpad.c \
+        drivers/i2c/lpss_touchpad.c \
         drivers/net/rtw8723.c \
         drivers/net/mt7922.c \
         drivers/net/mt7922_hw.c \
@@ -397,6 +403,7 @@ OPT_BLK_DEV_LOOP      = drivers/block/loop.c
 OPT_ZRAM              = drivers/block/zram.c
 OPT_E1000             = drivers/net/e1000.c
 OPT_IWX               = drivers/net/iwx/%
+OPT_I2C_TOUCHPAD      = drivers/i2c/%
 OPT_R8169             = drivers/net/rtl8168%
 OPT_KVM               = arch/x86_64/kvm% arch/x86_64/vmx%
 OPT_SUSPEND           = kernel/suspend.c arch/x86_64/sleep.c arch/x86_64/wakeup.S
@@ -1685,6 +1692,8 @@ hostpowertest:
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_kbd_model.c kernel/tty/kbd_model.c kernel/tty/keymaps.c drivers/input/ps2/set1.c -o $(BUILD_DIR)/host/kbd_model && $(BUILD_DIR)/host/kbd_model
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_synaptics.c drivers/input/ps2/synaptics.c -o $(BUILD_DIR)/host/synaptics && $(BUILD_DIR)/host/synaptics
 	cc -std=gnu11 -Wall -Wextra -I. tests/host_ec_hotkey.c drivers/input/ec_hotkey.c -o $(BUILD_DIR)/host/ec_hotkey && $(BUILD_DIR)/host/ec_hotkey
+	cc -std=gnu11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Wno-sign-compare -DTP_HOST -I. -Itests/host_input_dev tests/host_i2c_touchpad.c drivers/i2c/dwiic.c drivers/i2c/ihidev.c drivers/i2c/hid.c drivers/i2c/hidmt.c drivers/i2c/i2c_touchpad.c drivers/input/input_dev.c -o $(BUILD_DIR)/host/i2c_touchpad && $(BUILD_DIR)/host/i2c_touchpad
+	cc -std=gnu11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Wno-sign-compare -DTP_HOST -I. -Itests/i2c_touchpad tests/host_lpss_touchpad.c drivers/i2c/dwiic.c drivers/i2c/ihidev.c drivers/i2c/hid.c drivers/i2c/hidmt.c drivers/i2c/i2c_touchpad.c kernel/pci.c -o $(BUILD_DIR)/host/lpss_touchpad && $(BUILD_DIR)/host/lpss_touchpad
 	cc -std=gnu11 -Wall -Wextra -I. -Itests/host_input_dev tests/host_input_dev.c drivers/input/input_dev.c -o $(BUILD_DIR)/host/input_dev && $(BUILD_DIR)/host/input_dev
 	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/casper_ec_host/run.sh
 	TMPDIR=$(abspath $(BUILD_DIR))/host sh tests/fbcon_host/run.sh

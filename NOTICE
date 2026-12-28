@@ -229,6 +229,18 @@ as long as its notice is kept.
               binaries (LICENCE.iwlwifi_firmware). An image that ships the files must
               ship that licence text with them.
 
+12. OpenBSD dwiic(4), ihidev(4), hidmt and the HID parser in the I2C touchpad driver
+   Path:      drivers/i2c/ (i2c_touchpad.*, lpss_touchpad.c and compat.h there are
+              Ranix's own)
+   Origin:    OpenBSD sys/dev/ic/dwiic.c 1.21, sys/dev/i2c/ihidev.c 1.47,
+              sys/dev/hid/hidmt.c 1.16, sys/dev/hid/hid.c 1.11 and their headers,
+              from the git mirror at commit 95f59ea3d01d (2026-12). What was
+              changed: drivers/i2c/NOTICE. No code was taken from Linux.
+   Copyright: Copyright (c) 2015-2017 joshua stein; (c) 1998 The NetBSD
+              Foundation, Inc.
+   Licence:   ISC, and for hid.c and hid.h BSD-2-Clause. Full texts in the file
+              headers.
+
 -------------------------------------------------------------------------------
 Interfaces and reference material (no code copied)
 -------------------------------------------------------------------------------

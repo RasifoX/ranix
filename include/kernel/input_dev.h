@@ -25,7 +25,11 @@
  * each report with input_dev_sync. Keys, switches, LEDs and absolute axes pass
  * on changes only, except a key's value 2 (an autorepeat: the driver sends it
  * for a key that is held, as atkbd does); relative motion and EV_MSC pass every
- * non-zero value. When the hardware leaves, input_dev_gone hides the nodes; open
+ * non-zero value. A device with ABS_MT_SLOT among its axes (absmax: its last slot)
+ * has the ABS_MT_* values once for each slot, those of the slot last reported
+ * (Linux's multi-touch protocol B); a slot is named to the readers only when
+ * something in it changed, and one without a contact has tracking ID -1. When the
+ * hardware leaves, input_dev_gone hides the nodes; open
  * readers get ENODEV and the slot is reused once they close.
  */
 
@@ -62,8 +66,23 @@
 #define INPUT_BTN_TOUCH          0x14a
 #define INPUT_BTN_TOOL_DOUBLETAP 0x14d
 #define INPUT_BTN_TOOL_TRIPLETAP 0x14e
+#define INPUT_BTN_TOOL_QUADTAP   0x14f
+#define INPUT_BTN_TOOL_QUINTTAP  0x148
+#define INPUT_ABS_X              0x00
+#define INPUT_ABS_Y              0x01
+#define INPUT_ABS_MT_SLOT        0x2f
+#define INPUT_ABS_MT_FIRST       0x30     /* ..INPUT_ABS_MT_LAST: a value for each slot */
+#define INPUT_ABS_MT_POSITION_X  0x35
+#define INPUT_ABS_MT_POSITION_Y  0x36
+#define INPUT_ABS_MT_TOOL_TYPE   0x37
+#define INPUT_ABS_MT_TRACKING_ID 0x39
+#define INPUT_ABS_MT_LAST        0x3d
+#define INPUT_MT_TOOL_FINGER     0
+#define INPUT_MT_TOOL_PALM       2
+#define INPUT_MT_SLOTS           10       /* the most a device may have */
 
 #define INPUT_BUS_I8042 0x11
+#define INPUT_BUS_I2C   0x18
 #define INPUT_BUS_HOST  0x19
 #define INPUT_BUS_USB   0x03
 

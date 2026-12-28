@@ -4,6 +4,7 @@
  */
 #include <kernel/export.h>
 #include <kernel/pci.h>
+#include <kernel/board.h>
 #include <kernel/kprintf.h>
 #include <asm/arch.h>
 #include <kernel/irq.h>
@@ -270,6 +271,71 @@ int pci_func_resource(int i, int r, uint64_t *start, uint64_t *size, uint32_t *f
 	return 0;
 }
 EXPORT(pci_func_resource);
+
+#define ABOVE_4G 0x100000000ULL
+
+typedef struct { uint64_t start, end; int hit; } pci_span_t;
+
+static void pci_ram_hit(uint64_t base, uint64_t size, void *ud)
+{
+	pci_span_t *s = ud;
+	if (base < s->end && s->start < base + size) s->hit = 1;
+}
+
+/* the end of a bridge's 64-bit prefetchable window, 0 without one */
+static uint64_t pci_window_end(const pci_func_t *p)
+{
+	if (((pci_read32(p->b, p->d, p->f, 0x0C) >> 16) & 0x7F) != 1) return 0;
+	uint32_t v = pci_read32(p->b, p->d, p->f, 0x24);
+	uint64_t base = (uint64_t)pci_read32(p->b, p->d, p->f, 0x28) << 32 | (v & 0xFFF0u) << 16;
+	uint64_t lim = (uint64_t)pci_read32(p->b, p->d, p->f, 0x2C) << 32 | (v & 0xFFF00000u) | 0xFFFFFu;
+	return (v & 0xF) == 1 && lim > base ? lim + 1 : 0;
+}
+
+int pci_assign_bar64(int i, int r, uint64_t *start)
+{
+	pci_ensure();
+	if (i < 0 || i >= pci_nfuncs || r < 0 || r > 4) return -1;
+	pci_func_t *p = &pci_funcs[i];
+	pci_res_t *res = &p->res[r];
+	uint64_t top = 0, step = res->size < 0x100000 ? 0x100000 : res->size;
+	if (p->up >= 0 || res->start || !res->size || !(res->flags & PCI_RES_MEM64)) return -1;
+	for (int j = 0; j < pci_nfuncs; j++) {
+		if (pci_funcs[j].up >= 0) continue;
+		uint64_t end = pci_window_end(&pci_funcs[j]);
+		if (end > ABOVE_4G && end > top) top = end;
+		for (int k = 0; k < PCI_RES_ROM; k++) {
+			const pci_res_t *o = &pci_funcs[j].res[k];
+			end = o->start + o->size;
+			if ((o->flags & PCI_RES_MEM) && o->start >= ABOVE_4G && end > top) top = end;
+		}
+	}
+	/* a step clear of it: firmware also gives addresses to functions it then hides */
+	pci_span_t s = { .start = ((top + step - 1) & ~(step - 1)) + step };
+	s.end = s.start + res->size;
+	/* in the same 4 GB as its neighbour, and no memory there */
+	if (!top || (s.end - 1) >> 32 != (top - 1) >> 32) return -1;
+	board_foreach_mem_region(pci_ram_hit, &s);
+	if (s.hit) return -1;
+
+	uint8_t reg = (uint8_t)(PCI_BAR0 + 4 * r);
+	uint64_t fl = irq_save();
+	uint16_t cmd = pci_decode_off(p->b, p->d, p->f);
+	pci_write32(p->b, p->d, p->f, reg, (uint32_t)s.start);
+	pci_write32(p->b, p->d, p->f, (uint8_t)(reg + 4), (uint32_t)(s.start >> 32));
+	int ok = (pci_read32(p->b, p->d, p->f, reg) & 0xFFFFFFF0u) == (uint32_t)s.start &&
+	         pci_read32(p->b, p->d, p->f, (uint8_t)(reg + 4)) == (uint32_t)(s.start >> 32);
+	if (!ok) {
+		pci_write32(p->b, p->d, p->f, reg, 0);
+		pci_write32(p->b, p->d, p->f, (uint8_t)(reg + 4), 0);
+	}
+	pci_decode_back(p->b, p->d, p->f, cmd);
+	irq_restore(fl);
+	if (!ok) return -1;
+	*start = res->start = s.start;
+	return 0;
+}
+EXPORT(pci_assign_bar64);
 
 int pci_func_parent(int i)
 {

@@ -39,6 +39,11 @@ int pci_func_at(int i, uint8_t *bus, uint8_t *devn, uint8_t *fn, uint32_t *id, u
 #define PCI_RES_MEM64    0x00100000u
 int pci_func_index(uint8_t bus, uint8_t devn, uint8_t fn);
 int pci_func_resource(int i, int r, uint64_t *start, uint64_t *size, uint32_t *flags);
+/* An address for a 64-bit BAR (r: its first) that firmware left at zero, of a
+ * function on a root bus: after the last one firmware gave out above 4 GB, since
+ * the window it lies in is told only in AML. Drivers call it from their probe. 0,
+ * or -1: none there, or the BAR did not take it. */
+int pci_assign_bar64(int i, int r, uint64_t *start);
 /* The bridge function i sits behind (its index), or -1 on a root bus. */
 int pci_func_parent(int i);
 /* A driver that took a function names itself with Linux's name for that

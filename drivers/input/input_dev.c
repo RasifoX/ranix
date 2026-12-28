@@ -36,7 +36,8 @@
 
 #define IDEV_MAX  INPUT_DEV_MAX
 #define CL_RING   256
-#define FRAME_MAX 64
+#define FRAME_MAX 96                       /* ten slots with five values and their numbers fit */
+#define MT_AXES   (INPUT_ABS_MT_LAST - INPUT_ABS_MT_FIRST + 1)
 
 struct js_event { uint32_t time; int16_t value; uint8_t type, number; };
 
@@ -62,6 +63,8 @@ typedef struct input_dev {
 	wait_queue_t wq;
 	ev_client_t *clients, *grab;
 	int32_t      absval[64];
+	int          mtslots, mtslot;          /* 0: no slots; the one being reported (absval: the one readers know) */
+	int32_t      mtval[INPUT_MT_SLOTS][MT_AXES];
 	uint64_t     keystate[INPUT_DEV_KEYS / 64];
 	uint32_t     ledstate, swstate;
 	int          rep[2];                   /* REP_DELAY, REP_PERIOD in ms */
@@ -134,6 +137,13 @@ input_dev_t *input_dev_add(const input_dev_info_t *info)
 	d->grab = 0;
 	for (int a = 0; a < 64; a++)                    /* a centred stick reads as centred */
 		if (d->info.absbits >> a & 1) d->absval[a] = d->info.absmin[a] < 0 ? 0 : d->info.absmin[a];
+	d->mtslots = d->mtslot = 0;
+	if (d->info.absbits >> INPUT_ABS_MT_SLOT & 1) {
+		int n = d->info.absmax[INPUT_ABS_MT_SLOT] + 1;
+		d->mtslots = n < 1 ? 1 : n > INPUT_MT_SLOTS ? INPUT_MT_SLOTS : n;
+	}
+	memset(d->mtval, 0, sizeof d->mtval);
+	for (int s = 0; s < INPUT_MT_SLOTS; s++) d->mtval[s][INPUT_ABS_MT_TRACKING_ID - INPUT_ABS_MT_FIRST] = -1;
 	if (!d->registered) {
 		d->lock = (spinlock_t)SPINLOCK_INIT;
 		wait_queue_init(&d->wq);
@@ -164,6 +174,35 @@ static int32_t defuzz(int32_t v, int32_t old, int32_t fuzz)
 	return v;
 }
 
+static int is_mt(const input_dev_t *d, unsigned code)
+{
+	return d->mtslots && code >= INPUT_ABS_MT_FIRST && code <= INPUT_ABS_MT_LAST && (d->info.absbits >> code & 1);
+}
+
+static void frame_put(input_dev_t *d, uint16_t type, uint16_t code, int32_t value)
+{
+	if (d->nframe >= FRAME_MAX) return;
+	struct input_event *e = &d->frame[d->nframe++];
+	e->type = type;
+	e->code = code;
+	e->value = value;
+}
+
+/* A slot's axis: 1 when its value is new, with the slot's number in the frame
+ * before it if the readers are at another. d->lock held. */
+static int mt_report(input_dev_t *d, uint16_t code, int32_t *value)
+{
+	int32_t *v = &d->mtval[d->mtslot][code - INPUT_ABS_MT_FIRST];
+	if (code != INPUT_ABS_MT_TRACKING_ID) *value = defuzz(*value, *v, d->info.absfuzz[code]);
+	if (*v == *value || d->nframe + 2 > FRAME_MAX) return 0;
+	*v = *value;
+	if (d->absval[INPUT_ABS_MT_SLOT] != d->mtslot) {
+		d->absval[INPUT_ABS_MT_SLOT] = d->mtslot;
+		frame_put(d, EV_ABS, INPUT_ABS_MT_SLOT, d->mtslot);
+	}
+	return 1;
+}
+
 void input_dev_report(input_dev_t *d, uint16_t type, uint16_t code, int32_t value)
 {
 	if (!d) return;
@@ -187,6 +226,14 @@ void input_dev_report(input_dev_t *d, uint16_t type, uint16_t code, int32_t valu
 		pass = code < 16 && (d->info.relbits >> code & 1) && value;
 		break;
 	case EV_ABS:
+		if (d->mtslots && code == INPUT_ABS_MT_SLOT) {
+			if (value >= 0 && value < d->mtslots) d->mtslot = value;
+			break;
+		}
+		if (is_mt(d, code)) {
+			pass = mt_report(d, code, &value);
+			break;
+		}
 		if (code < 64) value = defuzz(value, d->absval[code], d->info.absfuzz[code]);
 		if (code < 64 && (d->info.absbits >> code & 1) && d->absval[code] != value) {
 			d->absval[code] = value;
@@ -209,12 +256,7 @@ void input_dev_report(input_dev_t *d, uint16_t type, uint16_t code, int32_t valu
 	}
 	if (pass && d->info.event && (type == INPUT_EV_LED || type == INPUT_EV_MSC))
 		d->info.event(d->info.ctx, type, code, value);
-	if (pass && d->nframe < FRAME_MAX) {
-		struct input_event *e = &d->frame[d->nframe++];
-		e->type = type;
-		e->code = code;
-		e->value = value;
-	}
+	if (pass) frame_put(d, type, code, value);
 	spin_unlock_irq(&d->lock, f);
 }
 

@@ -70,7 +70,7 @@ static inline long copy_to_user(void *d, const void *s, size_t n) { memcpy(d, s,
 static inline long copy_from_user(void *d, const void *s, size_t n) { memcpy(d, s, n); return 0; }
 static inline long fop_copy_to(void *d, const void *s, size_t n) { memcpy(d, s, n); return 0; }
 static inline long fop_copy_from(void *d, const void *s, size_t n) { memcpy(d, s, n); return 0; }
-static inline void *kmalloc(size_t n) { return malloc(n); }
+static inline void *kmalloc(size_t n) { return calloc(1, n); }   /* the kernel's zeroes */
 static inline void kfree(void *p) { free(p); }
 /* the clocks: monotonic 5 s, realtime 1000 s on, boottime 2 s on */
 static inline uint64_t mono_ns(void) { return 5000000000ULL + 250000; }

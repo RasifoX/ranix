@@ -278,6 +278,20 @@ Keep the speakers on when headphones are plugged in.
 .BI ranix.touchpad= MODE
 Touchpad mode.
 .TP
+.B ranix.notouchpad
+Leave a touchpad on an I2C controller alone: no look at it, no thread.
+.TP
+.BI ranix.i2c_touchpad= BUS:DEV.FN,ADDRESS,REGISTER
+Where a HID over I2C touchpad is on a board the kernel has no entry for, all in
+hexadecimal: the PCI function of the Intel I2C controller, the device's address
+.RI ( _CRS )
+and the register of its HID descriptor
+.RI ( _DSM ),
+for example
+.IR ranix.i2c_touchpad=00:15.0,15,1 .
+Where no such device answers, nothing is used. This driver has not been tried on
+a device yet.
+.TP
 .B ranix.drmcopy
 The display copies frames instead of flipping.
 .SS Drivers

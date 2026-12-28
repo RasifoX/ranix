@@ -163,6 +163,23 @@ static int evd_bits(input_dev_t *d, uint32_t cmd, uint64_t arg)
 	return put_var(arg, cmd, &one, 8);
 }
 
+/* EVIOCGMTSLOTS: an axis' number in, its value in each slot out after it, as many
+ * as the request has room for */
+static int evd_mtslots(input_dev_t *d, uint32_t cmd, uint64_t arg)
+{
+	uint32_t code = 0;
+	int32_t v[INPUT_MT_SLOTS] = { 0 };
+	int n = (int)(IOC_SIZE(cmd) / 4) - 1;
+	if (!d->mtslots || n < 0) return -EINVAL;
+	if (copy_from_user(&code, (const void *)(uintptr_t)arg, 4)) return -EFAULT;
+	if (!is_mt(d, code)) return -EINVAL;
+	if (n > d->mtslots) n = d->mtslots;
+	uint64_t fl = spin_lock_irq(&d->lock);
+	for (int s = 0; s < n; s++) v[s] = d->mtval[s][code - INPUT_ABS_MT_FIRST];
+	spin_unlock_irq(&d->lock, fl);
+	return n && copy_to_user((void *)(uintptr_t)(arg + 4), v, (size_t)n * 4) ? -EFAULT : 0;
+}
+
 static int evd_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
 {
 	ev_client_t *c = f->priv;
@@ -254,7 +271,7 @@ static int evd_ioctl(vfs_file_t *f, uint32_t cmd, uint64_t arg)
 	case 0x07: return put_str(arg, cmd, d->info.phys);                    /* GPHYS */
 	case 0x08: return put_str(arg, cmd, d->info.uniq);                    /* GUNIQ */
 	case 0x09: { uint64_t p = d->info.propbits; return put_var(arg, cmd, &p, 8); }   /* GPROP */
-	case 0x0a: return -EINVAL;                                            /* GMTSLOTS: no MT axes */
+	case 0x0a: return evd_mtslots(d, cmd, arg);                           /* GMTSLOTS */
 	case 0x18: case 0x19: case 0x1a: case 0x1b: {                         /* GKEY, GLED, GSND, GSW */
 		uint64_t s[INPUT_DEV_KEYS / 64] = { 0 };
 		uint64_t fl = spin_lock_irq(&d->lock);
