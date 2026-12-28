@@ -21,6 +21,7 @@ EXPORTS
 	SHGetSetSettings @68
 	Shell_GetImageLists @71
 	PathYetAnotherMakeUniqueName @75
+	SHCloneSpecialIDList @89
 	ILGetSize @152
 	ILGetNext @153
 	ILAppendID @154

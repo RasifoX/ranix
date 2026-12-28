@@ -310,6 +310,21 @@ EXPORT const char *NTAPI RtxSystemDir(void)
 	return dir;
 }
 
+/* is this link of the drive right? make: put it right. A drive serves programs of both widths, so the links do not depend on who asks */
+static BOOL dll_link(const char *base, const char *name, const char *sub, BOOL make)
+{
+	char at[1200], want[600], now[600];
+	int k = rx_snprintf(want, sizeof want, "%s", RtxSystemDir());
+	if (sizeof(void *) == 4 && k > 4 && !strcmp(want + k - 4, "/x86")) k -= 4;
+	rx_snprintf(want + k, sizeof want - k, "%s", sub);
+	rx_snprintf(at, sizeof at, "%s/windows/%s", base, name);
+	LONG_PTR n = lx(LX_readlink, at, now, sizeof now - 1);
+	if (n > 0) { now[n] = 0; if (!strcmp(now, want)) return TRUE; }
+	if (!make) return FALSE;
+	if (n > 0) lx(LX_unlink, at); else lx(LX_rmdir, at);    /* older drives have an empty directory */
+	return lx(LX_symlink, want, at) == 0;
+}
+
 void drives_init(void)
 {
 	static char base[1024], t[1200];
@@ -321,16 +336,9 @@ void drives_init(void)
 	cdirlen = strlen(base);
 	NtRtxSetDrive('C', base);
 	if (!u || !*u) u = "user";
-	/* the DLL directory is seen as system32 through a link; it is also the sign that the drive is complete */
-	rx_snprintf(t, sizeof t, "%s/windows/system32/ntdll.dll", base);
-	if (!lx(LX_access, t, 0)) {
-		char now[600];
-		rx_snprintf(t, sizeof t, "%s/windows/system32", base);
-		LONG_PTR n = lx(LX_readlink, t, now, sizeof now - 1);
-		if (n > 0) { now[n] = 0; if (!strcmp(now, RtxSystemDir())) return; }
-		if (n > 0) lx(LX_unlink, t);
-	}
-	static const char *const dirs[] = { "windows/fonts", "windows/temp", "windows/syswow64", "windows/registry", "program files/common files", "program files (x86)/common files",
+	/* the DLL directories are seen as system32 and syswow64 through links; they are also the sign that the drive is complete */
+	if (dll_link(base, "system32", "", FALSE) && dll_link(base, "syswow64", "/x86", FALSE)) return;
+	static const char *const dirs[] = { "windows/fonts", "windows/temp", "windows/registry", "program files/common files", "program files (x86)/common files",
 		"programdata/microsoft/windows/start menu/programs", "users/public/documents", "users/%s/appdata/local/temp", "users/%s/appdata/locallow",
 		"users/%s/appdata/roaming/microsoft/windows/start menu/programs", "users/%s/desktop", "users/%s/documents", "users/%s/downloads",
 		"users/%s/music", "users/%s/pictures", "users/%s/videos", "users/%s/saved games" };
@@ -339,7 +347,6 @@ void drives_init(void)
 		rx_snprintf(t + n, sizeof t - n, dirs[i], u);
 		make_dirs(t);
 	}
-	rx_snprintf(t, sizeof t, "%s/windows/system32", base);
-	lx(LX_unlink, t);
-	lx(LX_symlink, RtxSystemDir(), t);
+	dll_link(base, "system32", "", TRUE);
+	dll_link(base, "syswow64", "/x86", TRUE);
 }

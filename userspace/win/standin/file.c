@@ -313,7 +313,8 @@ static void fill_basic(const struct stat *s, int64_t *b)
 static uint32_t put_name(const struct file *f, uint8_t *b, uint32_t len, NTSTATUS *st)
 {
 	WCHAR w[4096];
-	const char *p = f->path ? f->path : "";
+	char rest[4096];
+	const char *p = f->path ? unix_to_dos(f->path, rest, sizeof rest) ? rest : f->path : "";
 	uint32_t n = utf8_utf16(p, strlen(p), w, 4096) * 2, room = len > 4 ? len - 4 : 0;
 	for (uint32_t i = 0; i < n / 2; i++) if (w[i] == '/') w[i] = '\\';
 	memcpy(b, &n, 4);

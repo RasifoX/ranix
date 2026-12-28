@@ -267,6 +267,10 @@ extern bool g_wow;
 extern void *exe_base, *wow_thunk, *wow_user;
 void wow_init(void);
 void wow_peb(void);
+char unix_to_dos(const char *path, char *rest, size_t max);     /* drive letter, 0 = none */
+NTSTATUS process_create(RTX_SPAWN *in, RTX_SPAWNED *out);
+uint8_t *params_widen(const void *old, uint32_t size, uint64_t *newsize);   /* free() it */
+uint32_t params_narrow(const void *old);
 uint32_t wow_block(int argc, char **argv, const char *exe, void *ntdll, void *const std[3], bool spawned);
 void wow_enter(struct thread *t, void *teb);
 bool wow_leave(void);                   /* end this thread; false if it cannot return to where it came from */

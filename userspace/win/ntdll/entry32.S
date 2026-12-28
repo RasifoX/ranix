@@ -116,3 +116,39 @@ _call_handler32:
 EXPORTED RtlUnwind@16, _RtlUnwind@16
 _RtlUnwind@16:
 	jmp	_unwind32@16
+
+/* edx:eax shifted by cl, as compilers of 32-bit programs call it; 64 and more leave 0 */
+	.att_syntax prefix
+	.section .drectve,"yn"
+	.ascii	" -export:\"_allshl\" -export:\"_aullshr\""
+	.text
+	.globl	__allshl, __aullshr
+__allshl:
+	cmpb	$64, %cl
+	jae	2f
+	cmpb	$32, %cl
+	jae	1f
+	shldl	%cl, %eax, %edx
+	shll	%cl, %eax
+	ret
+1:	movl	%eax, %edx
+	xorl	%eax, %eax
+	andb	$31, %cl
+	shll	%cl, %edx
+	ret
+__aullshr:
+	cmpb	$64, %cl
+	jae	2f
+	cmpb	$32, %cl
+	jae	1f
+	shrdl	%cl, %edx, %eax
+	shrl	%cl, %edx
+	ret
+1:	movl	%edx, %eax
+	xorl	%edx, %edx
+	andb	$31, %cl
+	shrl	%cl, %eax
+	ret
+2:	xorl	%eax, %eax
+	xorl	%edx, %edx
+	ret

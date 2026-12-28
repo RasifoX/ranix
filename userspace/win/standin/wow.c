@@ -110,7 +110,7 @@ static const struct { char letter; bool write, may_be_0; uint16_t size; } shapes
 };
 
 typedef NTSTATUS special(const uint32_t *a);
-static special query_object, remove_completions, query_section, query_process, query_thread, set_thread, query_memory, set_file, create_thread, go_on, raise32;
+static special query_object, remove_completions, query_section, query_process, query_thread, set_thread, query_memory, set_file, create_thread, go_on, raise32, create_process;
 
 static const struct { uint16_t nr; const char *args; } forms[] = {
 	{ 0x000, "" }, { 0x001, "h" }, { 0x002, "hhhHvvv" }, { 0x003, "hvWvn" }, { 0x004, "hvRv" }, { 0x005, "hvL" }, { 0x006, "vAvvL" },
@@ -124,7 +124,7 @@ static const struct { uint16_t nr; const char *args; } forms[] = {
 	{ 0x050, "HvOLvvh" }, { 0x051, "HvO" }, { 0x052, "hhZvvMZvvv" }, { 0x053, "hv" }, { 0x054, "hvWvn" }, { 0x055, "hZZS" },
 	{ 0x060, "HvOhvvvvvvv" }, { 0x061, "HvOC" }, { 0x062, "hh" }, { 0x063, "hn" }, { 0x064, "hn" }, { 0x065, "hX" }, { 0x066, "hX" },
 	{ 0x067, "hvWvn" }, { 0x068, "hvRv" }, { 0x069, "hvvvv" }, { 0x06A, "Xv" }, { 0x06B, "EXv" }, { 0x06D, "h" },
-	{ 0x071, "HvOC" }, { 0x072, "hh" }, { 0x073, "hvWvn" }, { 0x074, "hvRv" },
+	{ 0x070, "vv" }, { 0x071, "HvOC" }, { 0x072, "hh" }, { 0x073, "hvWvn" }, { 0x074, "hvRv" },
 	{ 0x080, "HvOSLvvvvRv" }, { 0x081, "HvOSvv" }, { 0x082, "hhvvSWvLn" }, { 0x083, "hhvvSRvLn" }, { 0x084, "hSWvv" }, { 0x085, "hSRvv" },
 	{ 0x086, "hhvvSWvvvUv" }, { 0x087, "Oi" }, { 0x088, "Of" }, { 0x089, "hSWvv" }, { 0x08A, "hS" }, { 0x08B, "hhvvSllvvv" }, { 0x08C, "hSllv" }, { 0x08D, "hvS" },
 	{ 0x08E, "O" }, { 0x08F, "HvOSvvvvvvvvvL" },
@@ -133,7 +133,7 @@ static const struct { uint16_t nr; const char *args; } forms[] = {
 
 static const struct { uint16_t nr; special *fn; } specials[] = {
 	{ 0x003, query_object }, { 0x033, remove_completions }, { 0x043, query_memory }, { 0x054, query_section },
-	{ 0x060, create_thread }, { 0x067, query_thread }, { 0x068, set_thread }, { 0x06A, go_on }, { 0x06B, raise32 }, { 0x073, query_process }, { 0x085, set_file },
+	{ 0x060, create_thread }, { 0x067, query_thread }, { 0x068, set_thread }, { 0x06A, go_on }, { 0x06B, raise32 }, { 0x070, create_process }, { 0x073, query_process }, { 0x085, set_file },
 };
 
 static NTSTATUS probe_string(uint32_t p)
@@ -652,6 +652,30 @@ uint32_t wow_block(int argc, char **argv, const char *exe, void *ntdll, void *co
 	return LOW(b);
 }
 
+/* RTX_SPAWN and RTX_SPAWNED of 32 bits */
+static NTSTATUS create_process(const uint32_t *a)
+{
+	const struct { uint32_t size, flags, image, params; uint64_t bytes; uint32_t std[3]; int32_t fd[3]; } *i = P(a[0]);
+	NTSTATUS st = vm_probe(a[0], sizeof *i, false);
+	if (!st) st = vm_probe(a[1], 16, true);
+	if (!st) st = probe_string(i->image);
+	if (!st) st = i->bytes >> 31 ? STATUS_INVALID_PARAMETER : vm_probe(i->params, i->bytes, false);
+	if (st) return st;
+	const STR32 *s = P(i->image);
+	UNICODE_STRING image = { s->len, s->max, P(s->buf) };
+	RTX_SPAWN in = { .size = sizeof in, .flags = i->flags, .image = &image };
+	RTX_SPAWNED out;
+	in.params = params_widen(P(i->params), i->bytes, &in.params_size);
+	if (!in.params) return STATUS_NO_MEMORY;
+	for (int k = 0; k < 3; k++) { in.std_handle[k] = SX(i->std[k]); in.unix_fd[k] = i->fd[k]; }
+	st = process_create(&in, &out);
+	free(in.params);
+	if (st) return st;
+	void *const v[4] = { out.process, out.thread, out.pid, out.tid };
+	for (int k = 0; k < 4; k++) ((uint32_t *)P(a[1]))[k] = (uint32_t)(uintptr_t)v[k];
+	return STATUS_SUCCESS;
+}
+
 /* PEB: the fields main.c fills, where 32-bit programs have them */
 void wow_peb(void)
 {
@@ -661,6 +685,6 @@ void wow_peb(void)
 	memset(p, 0, sizeof old);
 	for (int i = 0; i < 2; i++) memcpy(p + from[i][1], old + from[i][0], 4);
 	memcpy(p + 0xa4, old + 0x118, 28);
-	uint64_t params = *(uint64_t *)(old + 0x20);
-	if (params) die("a 32-bit program cannot be started by another Windows program yet");
+	const void *params = *(void **)(old + 0x20);
+	if (params) *(uint32_t *)(p + 0x10) = params_narrow(params);
 }

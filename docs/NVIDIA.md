@@ -12,8 +12,10 @@ Tried: one card, GeForce RTX 4060 Laptop GPU, with driver 620.85.02.
 - In a virtual machine that was given the card (vfio): `nvidia-smi`, Vulkan and
   OpenGL programs off screen and in windows of an X server, Direct3D 11 programs
   through Ranix's own Windows libraries.
-- On the laptop itself: the module loads and the card starts. Nothing longer has
-  been tried there yet.
+- On the laptop itself, an HP Victus 16, for minutes at a time: OpenGL programs and a
+  Windows game (Daggerfall Unity) in windows of an X server, with sound. The game drew
+  61 pictures a second on its opening screen; the card and the processor stayed at
+  50 C or below.
 
 Expected to work, not tried: other cards of the Turing generation (GTX 16, RTX 20)
 and later. The driver has nothing made for one card, but no other one has been seen
@@ -28,7 +30,7 @@ What does not work yet:
 - No screen that is wired to the card itself.
 - No CUDA (`nvidia-uvm`).
 - `vulkaninfo` crashes where it asks for displays.
-- Wayland, suspend and long runs have not been tried.
+- Wayland, suspend and runs of hours have not been tried.
 
 Known fault: after a guest was killed, the card did not start in 2 of 60 following
 guests, and one of those guests ended without a message. The card worked again in

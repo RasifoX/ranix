@@ -7,7 +7,7 @@ $(eval $(call DLL,advapi32,kernel32 ntdll,0x7ff8c9000000))
 $(eval $(call DLL,ws2_32,kernel32 ntdll,0x7ff8ca000000))
 
 # DLLs of one file, small/NAME.c, a megabyte each
-NETSMALL := bcrypt dbghelp rpcrt4 psapi secur32 crypt32 shlwapi iphlpapi dnsapi normaliz wldap32 version sensapi wintrust wininet mpr winhttp
+NETSMALL := bcrypt dbghelp rpcrt4 psapi secur32 crypt32 shlwapi iphlpapi dnsapi normaliz wldap32 version sensapi wintrust wininet mpr winhttp wtsapi32
 DLLS += $(NETSMALL)
 shlwapi_LIBS := advapi32
 m :=

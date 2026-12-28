@@ -144,6 +144,9 @@ EXPORT HRESULT WINAPI SHGetFolderLocation(HWND w, int c, HANDLE t, DWORD f, LPIT
 }
 EXPORT HRESULT WINAPI SHGetSpecialFolderLocation(HWND w, int c, LPITEMIDLIST *o) { return SHGetFolderLocation(w, c, NULL, 0, o); }
 
+/* number 89: the item list itself, 0 when there is none */
+EXPORT LPITEMIDLIST WINAPI SHCloneSpecialIDList(HWND w, int c, BOOL make) { LPITEMIDLIST l; return SHGetFolderLocation(w, (c & 0xff) | (make ? CSIDL_FLAG_CREATE : 0), NULL, 0, &l) == S_OK ? l : NULL; }
+
 EXPORT int WINAPI SHCreateDirectoryExW(HWND w, LPCWSTR p, const SECURITY_ATTRIBUTES *s)
 {
 	UNUSED(w);

@@ -430,7 +430,9 @@ EXPORT WINBOOL WINAPI FlatSB_GetScrollRange(HWND h, int b, LPINT a, LPINT z) { r
 EXPORT WINBOOL WINAPI FlatSB_GetScrollInfo(HWND h, int b, LPSCROLLINFO i) { return GetScrollInfo(h, b, i); }
 EXPORT int WINAPI FlatSB_GetScrollPos(HWND h, int b) { return GetScrollPos(h, b); }
 EXPORT WINBOOL WINAPI FlatSB_GetScrollProp(HWND h, int i, LPINT v) { UNUSED(h); UNUSED(i); if (v) *v = 0; return FALSE; }
+#ifdef _WIN64                                   /* else the header gives the one above this name */
 EXPORT WINBOOL WINAPI FlatSB_GetScrollPropPtr(HWND h, int i, PINT_PTR v) { UNUSED(h); UNUSED(i); if (v) *v = 0; return FALSE; }
+#endif
 EXPORT int WINAPI FlatSB_SetScrollPos(HWND h, int b, int p, WINBOOL r) { return SetScrollPos(h, b, p, r); }
 EXPORT int WINAPI FlatSB_SetScrollInfo(HWND h, int b, LPSCROLLINFO i, WINBOOL r) { return SetScrollInfo(h, b, i, r); }
 EXPORT int WINAPI FlatSB_SetScrollRange(HWND h, int b, int a, int z, WINBOOL r) { return SetScrollRange(h, b, a, z, r); }

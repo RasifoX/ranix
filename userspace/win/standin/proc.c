@@ -16,11 +16,11 @@ extern char **environ;
 extern char *exe_unix;
 void threads_stop(void);
 
-struct spawnhead { uint64_t size, base; int32_t suspended; char image[4096]; };
+struct spawnhead { uint64_t size, base; int32_t suspended, wow; char image[4096]; };
 
-static MSABI NTSTATUS NtRtxCreateProcess(RTX_SPAWN *in, RTX_SPAWNED *out)
+NTSTATUS process_create(RTX_SPAWN *in, RTX_SPAWNED *out)
 {
-	struct spawnhead h = { .size = in->params_size, .base = (uint64_t)in->params, .suspended = in->flags & 1 };
+	struct spawnhead h = { .size = in->params_size, .base = (uint64_t)in->params, .suspended = in->flags & 1, .wow = g_wow };
 	OBJECT_ATTRIBUTES oa = { sizeof oa, NULL, in->image, OBJ_CASE_INSENSITIVE, NULL, NULL };
 	NTSTATUS st = nt_to_unix(&oa, h.image, sizeof h.image, false);
 	uint8_t head[4096];
@@ -73,6 +73,8 @@ static MSABI NTSTATUS NtRtxCreateProcess(RTX_SPAWN *in, RTX_SPAWNED *out)
 	return STATUS_SUCCESS;
 }
 
+static MSABI NTSTATUS NtRtxCreateProcess(RTX_SPAWN *in, RTX_SPAWNED *out) { return process_create(in, out); }
+
 /* the block a parent sent, moved to where it fits; 0 when started from a shell */
 void *spawn_params(void)
 {
@@ -92,6 +94,8 @@ void *spawn_params(void)
 			uint64_t *q = (uint64_t *)(at + o);
 			if (*q >= h.base && *q < h.base + h.size) *q += (uint64_t)at - h.base;
 		}
+	/* what the C runtime of the parent wrote about its files has handles of its width */
+	if (h.wow != g_wow) *(uint32_t *)(at + 0xe0) = 0;
 	return at;
 }
 

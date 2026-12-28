@@ -21,7 +21,8 @@ their error output when another program has it.
 
 - KDE Plasma with PipeWire in a virtual machine: `pw-play`, `aplay`, Firefox and a
   Windows program, alone and two at a time.
-- `/dev/dsp` with the older driver on an HP Victus 16 laptop.
+- An HP Victus 16 laptop, through its speakers: `/dev/snd` with PipeWire, together with a
+  Windows game, and `/dev/dsp` with the older driver.
 
 In a virtual machine, sound that asks for a short delay, as games do, can crackle.
 PipeWire knows a virtual machine by `/sys/class/dmi`, which Ranix does not have yet, and

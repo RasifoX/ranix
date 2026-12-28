@@ -399,6 +399,14 @@ EXPORT int WINAPI GetCalendarInfoEx(LPCWSTR n, CALID cal, LPCWSTR r, CALTYPE t, 
 }
 EXPORT int WINAPI GetCalendarInfoW(LCID id, CALID cal, CALTYPE t, LPWSTR out, int max, LPDWORD v) { WCHAR n[LOCALE_NAME_MAX_LENGTH]; return LCIDToLocaleName(id, n, COUNT(n), 0) ? GetCalendarInfoEx(n, cal, NULL, t, out, max, v) : 0; }
 EXPORT WINBOOL WINAPI EnumCalendarInfoExEx(CALINFO_ENUMPROCEXEX fn, LPCWSTR n, CALID cal, LPCWSTR r, CALTYPE t, LPARAM p) { WCHAR b[256]; (void)cal; (void)r; if (!GetCalendarInfoEx(n, 1, NULL, t & ~CAL_RETURN_NUMBER, b, COUNT(b), NULL)) return FALSE; fn(b, 1, NULL, p); return TRUE; }
+/* one calendar, the Gregorian one: the callers get it once */
+static BOOL calendar_text(LCID id, CALID cal, CALTYPE t, WCHAR *b, int n)
+{
+	if (cal != ENUM_ALL_CALENDARS && cal != CAL_GREGORIAN) return fail(ERROR_INVALID_PARAMETER);
+	return GetCalendarInfoW(id, CAL_GREGORIAN, t & ~CAL_RETURN_NUMBER, b, n, NULL) != 0;
+}
+EXPORT WINBOOL WINAPI EnumCalendarInfoW(CALINFO_ENUMPROCW fn, LCID id, CALID cal, CALTYPE t) { WCHAR b[256]; if (!calendar_text(id, cal, t, b, COUNT(b))) return FALSE; fn(b); return TRUE; }
+EXPORT WINBOOL WINAPI EnumCalendarInfoExW(CALINFO_ENUMPROCEXW fn, LCID id, CALID cal, CALTYPE t) { WCHAR b[256]; if (!calendar_text(id, cal, t, b, COUNT(b))) return FALSE; fn(b, CAL_GREGORIAN); return TRUE; }
 
 /* ---- lists ---------------------------------------------------------------------------------------------------- */
 

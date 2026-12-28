@@ -69,6 +69,19 @@ static NTSTATUS lookup(char *path)
 
 static bool starts(const char *s, const char *prefix) { return !strncasecmp(s, prefix, strlen(prefix)); }
 
+/* What a 32-bit program calls system32 is syswow64, and the real one is sysnative for it, as Windows has it. rest: what follows "C:" */
+static const char *redirected(const char *rest, char *buf, size_t max)
+{
+	static const char *const names[][2] = { { "/windows/system32", "/windows/syswow64" }, { "/windows/sysnative", "/windows/system32" } };
+	for (int i = 0; g_wow && i < 2; i++) {
+		size_t n = strlen(names[i][0]);
+		if (!starts(rest, names[i][0]) || (rest[n] && rest[n] != '/')) continue;
+		snprintf(buf, max, "%s%s", names[i][1], rest + n);
+		return buf;
+	}
+	return rest;
+}
+
 /*
  * out gets the Unix path. The status says whether it exists: SUCCESS,
  * OBJECT_NAME_NOT_FOUND (only the last part is missing) or OBJECT_PATH_NOT_FOUND.
@@ -101,11 +114,31 @@ NTSTATUS nt_to_unix(const OBJECT_ATTRIBUTES *oa, char *out, size_t max, bool cre
 	else if (n[0] && n[1] == ':') {
 		int d = (n[0] | 32) - 'a';
 		if (d < 0 || d > 25 || !drives[d]) return STATUS_OBJECT_PATH_NOT_FOUND;
-		snprintf(out, max, "%s/%s", strcmp(drives[d], "/") ? drives[d] : "", n + 2 + (n[2] == '/'));
+		char other[4096];
+		const char *rest = d == 2 ? redirected(n + 2, other, sizeof other) : n + 2;
+		snprintf(out, max, "%s/%s", strcmp(drives[d], "/") ? drives[d] : "", rest + (*rest == '/'));
 	} else return STATUS_OBJECT_NAME_NOT_FOUND;
 	size_t l = strlen(out);
 	while (l > 1 && out[l - 1] == '/') out[--l] = 0;
 	return lookup(out);
+}
+
+/* The other way: the letter of the drive a Unix path lies on, the one with the longest directory, and in rest what follows "X:". 0: on none */
+char unix_to_dos(const char *path, char *rest, size_t max)
+{
+	int best = -1;
+	size_t len = 0;
+	for (int d = 0; d < 26 && *path == '/'; d++) {
+		size_t n = drives[d] ? strlen(drives[d]) : 0;
+		if (n && drives[d][n - 1] == '/') n--;
+		if (!drives[d] || strncmp(path, drives[d], n) || (path[n] && path[n] != '/') || (best >= 0 && n <= len)) continue;
+		best = d;
+		len = n;
+	}
+	if (best < 0) return 0;
+	snprintf(rest, max, "%s", path[len] ? path + len : "/");
+	for (char *p = rest; *p; p++) if (*p == '/') *p = '\\';
+	return 'A' + best;
 }
 
 static MSABI NTSTATUS NtRtxSetDrive(uint32_t letter, const char *dir)

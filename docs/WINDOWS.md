@@ -75,7 +75,8 @@ the Windows program as 32-bit code.
 32-bit programs are at their beginning. `make -C userspace/win x86` (it needs
 gcc-mingw-w64-i686) builds the DLLs a console program needs, `ntdll`,
 `kernel32`, `ucrtbase`, `msvcrt`, `shlwapi`, `advapi32`, `combase` and
-`oleaut32`, and `user32` and `gdi32` without a display, into `build/win/x86`; `make check-x86` runs
+`oleaut32`, and without a display `user32`, `gdi32`, `ole32`, `shell32`, `comctl32`, `comdlg32`, `version`,
+`mpr`, `uxtheme`, `imm32`, `dwmapi`, `msimg32`, `bcrypt`, `bcryptprimitives`, `userenv`, `secur32` and `wtsapi32`, into `build/win/x86`; `make check-x86` runs
 a program that prints, reads its arguments, writes and reads a file, uses a
 thread and an exception handler and ends with its exit code, and tests of
 threads, wrong pointers, and C++ exceptions and `__try` as clang makes them for
@@ -83,8 +84,10 @@ Visual C++. A wrong pointer given to a system call is answered with error 998
 (`ERROR_NOACCESS`). Used on Ranix: the 32-bit `7zr.exe` 26.04 makes, lists, tests
 and unpacks an archive of a small tree, the files the same after it, and the
 32-bit `jq.exe` filters a file. Not there yet: every other DLL, and windows;
-`_except_handler4`, which programs built with `/GS` against a newer runtime use;
-starting them from another Windows program, or another program from them.
+`_except_handler4`, which programs built with `/GS` against a newer runtime use.
+Programs of either width start each other. They share one `C:`; for a 32-bit program
+`C:\windows\system32` is the directory `syswow64` and the real one is `sysnative`, as on Windows, but
+`Wow64DisableWow64FsRedirection` changes nothing.
 
 A program that needs a DLL which is not there does not start either. Drivers and
 Windows services are not supported.

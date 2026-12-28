@@ -204,8 +204,8 @@ EXPORT WINBOOL WINAPI IsWow64Process(HANDLE h, PBOOL w) { (void)h; *w = OUR_MACH
 EXPORT WINBOOL WINAPI IsWow64Process2(HANDLE h, USHORT *p, USHORT *n) { (void)h; *p = OUR_MACHINE == IMAGE_FILE_MACHINE_I386 ? OUR_MACHINE : IMAGE_FILE_MACHINE_UNKNOWN; if (n) *n = IMAGE_FILE_MACHINE_AMD64; return TRUE; }
 EXPORT WINBOOL WINAPI Wow64DisableWow64FsRedirection(PVOID *old) { *old = NULL; return TRUE; }
 EXPORT WINBOOL WINAPI Wow64RevertWow64FsRedirection(PVOID old) { (void)old; return TRUE; }
-EXPORT UINT WINAPI GetSystemWow64DirectoryW(LPWSTR b, UINT n) { (void)b; (void)n; set_error(ERROR_CALL_NOT_IMPLEMENTED); return 0; }
-EXPORT UINT WINAPI GetSystemWow64DirectoryA(LPSTR b, UINT n) { (void)b; (void)n; set_error(ERROR_CALL_NOT_IMPLEMENTED); return 0; }
+EXPORT UINT WINAPI GetSystemWow64DirectoryW(LPWSTR b, UINT n) { static const WCHAR d[] = L"C:\\windows\\syswow64"; if (n < COUNT(d)) return COUNT(d); memcpy(b, d, sizeof d); return COUNT(d) - 1; }
+EXPORT UINT WINAPI GetSystemWow64DirectoryA(LPSTR b, UINT n) { static const char d[] = "C:\\windows\\syswow64"; if (n < sizeof d) return sizeof d; memcpy(b, d, sizeof d); return sizeof d - 1; }
 EXPORT WINBOOL WINAPI ProcessIdToSessionId(DWORD pid, DWORD *s) { (void)pid; *s = 1; return TRUE; }
 EXPORT DWORD WINAPI WTSGetActiveConsoleSessionId(void) { return 1; }
 EXPORT WINBOOL WINAPI SetProcessShutdownParameters(DWORD a, DWORD b) { (void)a; (void)b; return TRUE; }

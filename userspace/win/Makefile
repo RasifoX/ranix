@@ -24,7 +24,7 @@ ONLY32 := ntdll/entry32.S ntdll/seh32.c ntdll/unixside32.c kernel32/fiber32.S ke
 SKIP := $(addprefix $(HERE),$(if $(WIN32),$(ONLY64),$(ONLY32)))
 PY := python3
 
-DLLS := ntdll kernel32 ucrtbase msvcrt $(if $(WIN32),shlwapi advapi32 gdi32 user32 combase oleaut32)
+DLLS := ntdll kernel32 ucrtbase msvcrt $(if $(WIN32),shlwapi advapi32 gdi32 user32 combase oleaut32 ole32 shell32 comctl32 comdlg32 version mpr uxtheme imm32 dwmapi msimg32 bcrypt bcryptprimitives userenv secur32 wtsapi32)
 
 # DLLs of one file, small/NAME.c. Their image bases follow the order of this
 # list, 1 MB apart: add new ones at the end.
@@ -59,7 +59,7 @@ HDRS := $(wildcard $(HERE)include/*.h)
 define IMPLIB
 $(W)gcc $(filter-out %--kill-at,$(subst $(comma)--kill-at,,$(LDFLAGS))) -Wl,--entry=0,--output-def=$(OUT)/lib/$(1).def -o $(OUT)/lib/$(1).tmp $(2)
 	$(PY) $(HERE)tools/implib32.py $(OUT)/lib $(1)
-	$(W)dlltool --kill-at -D $(1).dll -d $(OUT)/lib/$(1).def -l $(OUT)/lib/lib$(1).a
+	$(W)dlltool --temp-prefix $(OUT)/lib/$(1) --kill-at -D $(1).dll -d $(OUT)/lib/$(1).def -l $(OUT)/lib/lib$(1).a
 	rm -f $(OUT)/lib/$(1).tmp
 endef
 
@@ -67,7 +67,7 @@ endef
 # $(4) = more flags, $(5) = source directory if it is not named like the DLL
 define DLL
 $(1)_DIR := $$(HERE)$$(or $(5),$(1))/
-$(1)_SRC := $$(filter-out $$(SKIP),$$(sort $$(wildcard $$($(1)_DIR)$$(if $$(filter small,$(5)),$(1).c,*.c) $$($(1)_DIR)*.S)))
+$(1)_SRC := $$(filter-out $$(SKIP),$$(sort $$(wildcard $$($(1)_DIR)$$(if $$(filter small gui,$(5)),$(1).c,*.c) $$($(1)_DIR)*.S)))
 $(1)_DEF := $$(wildcard $$($(1)_DIR)$$(if $(5),$(1),*).def)
 ifdef WIN32
 $$(OUT)/gen/$(1).def: $$($(1)_DEF) $$(HERE)Makefile
@@ -131,7 +131,25 @@ combase_LD := -luuid
 oleaut32_LD := -luuid
 $(eval $(call DLL,combase,kernel32 ntdll,0x70000000))
 $(eval $(call DLL,oleaut32,combase msvcrt kernel32 ntdll,0x6f000000))
-$(eval $(call DLL,shlwapi,kernel32 ntdll,0x6e000000,-Wno-attributes,small))
+$(eval $(call DLL,shlwapi,advapi32 kernel32 ntdll,0x6e000000,-Wno-attributes,small))
+ole32_LD := -luuid
+shell32_LD := -luuid
+comdlg32_LD := -luuid
+$(eval $(call DLL,ole32,combase user32 gdi32 kernel32 ntdll,0x6d000000))
+$(eval $(call DLL,shell32,ole32 combase user32 gdi32 kernel32 ntdll msvcrt,0x6c000000))
+$(eval $(call DLL,comctl32,user32 gdi32 kernel32 ntdll msvcrt,0x6b000000))
+$(eval $(call DLL,comdlg32,comctl32 shell32 ole32 combase user32 gdi32 kernel32 ntdll msvcrt,0x6a000000))
+$(eval $(call DLL,version,kernel32 ntdll,0x69000000,-Wno-attributes,small))
+$(eval $(call DLL,mpr,kernel32 ntdll,0x68000000,-Wno-attributes,small))
+$(eval $(call DLL,uxtheme,user32 gdi32 kernel32 ntdll,0x67000000,-Wno-attributes,gui))
+$(eval $(call DLL,imm32,user32 kernel32 ntdll,0x66000000,-Wno-attributes,gui))
+$(eval $(call DLL,dwmapi,user32 kernel32 ntdll,0x64000000,-Wno-attributes,gui))
+$(eval $(call DLL,msimg32,gdi32 kernel32 ntdll,0x63000000,-Wno-attributes,gui))
+$(eval $(call DLL,bcrypt,kernel32 ntdll,0x62000000,-Wno-attributes,small))
+$(eval $(call DLL,bcryptprimitives,kernel32 ntdll,0x61000000,-Wno-attributes,small))
+$(eval $(call DLL,userenv,kernel32 ntdll,0x60000000,-Wno-attributes,small))
+$(eval $(call DLL,secur32,kernel32 ntdll,0x5f000000,-Wno-attributes,small))
+$(eval $(call DLL,wtsapi32,kernel32 ntdll,0x5e000000,,small))
 endif
 
 n :=
@@ -152,7 +170,7 @@ $(OUT)/winstart: $(STANDIN) $(wildcard $(HERE)standin/*.h) $(UNIXHDRS)
 	@mkdir -p $(@D)
 	gcc -O2 -g -Wall -Wextra -mno-red-zone -fPIE -pie -Wl,-Ttext-segment=0x550000000000 -I$(HERE)include -o $@ $(STANDIN) -lpthread -ldl
 
-TESTS := hello args unix thread crt_msvcrt crt_ucrt num_msvcrt num_ucrt shell
+TESTS := hello args unix thread crt_msvcrt crt_ucrt num_msvcrt num_ucrt shell child
 
 ifndef WIN32
 -include $(wildcard $(HERE)*.mk)
@@ -173,6 +191,9 @@ $(T)/t_args.exe: $(HERE)tests/t_args.c
 	@mkdir -p $(@D)
 	$(W)gcc $(TFLAGS) -municode -o $@ $<
 $(T)/t_thread.exe: $(HERE)tests/t_thread.c $(HERE)tests/check.h
+	@mkdir -p $(@D)
+	$(W)gcc $(TFLAGS) -o $@ $<
+$(T)/t_child.exe: $(HERE)tests/t_child.c
 	@mkdir -p $(@D)
 	$(W)gcc $(TFLAGS) -o $@ $<
 $(T)/t_shell.exe: $(HERE)tests/t_shell.c $(HERE)tests/check_shell.sh
@@ -231,6 +252,10 @@ check-x86: x86 $(OUT)/winstart
 		(cd $(T)/run-hello32 && timeout 100 $(OUT)/winstart $(T)/t_$${t}_x86.exe) && echo "ok   $$t, 32-bit" || { echo "FAIL $$t, 32-bit"; exit 1; }; done
 	@i686-w64-mingw32-gcc $(TFLAGS) -o $(T)/t_shell_x86.exe $(HERE)tests/t_shell.c
 	@bash $(HERE)tests/check_shell.sh $(OUT)/winstart $(T)/t_shell_x86.exe 32 && echo "ok   shell, 32-bit" || { echo "FAIL shell, 32-bit"; exit 1; }
+	@# 32 starts 32, 32 starts 64, 64 starts 32
+	@i686-w64-mingw32-gcc $(TFLAGS) -o $(T)/t_child_x86.exe $(HERE)tests/t_child.c; $(W)gcc $(TFLAGS) -o $(T)/t_child.exe $(HERE)tests/t_child.c
+	@set -e; for p in "_x86 _x86" "_x86 " " _x86"; do (cd $(T)/run-hello32 && timeout 100 $(OUT)/winstart $(T)/t_child$${p% *}.exe "$$(printf 'Z:%s' $(T)/t_child$${p#* }.exe | tr / '\\')") \
+		&& echo "ok   child, $$p" || { echo "FAIL child, $$p"; exit 1; }; done
 	@set -e; for t in $(EH); do r=$${t#eh_}; r=$${r%_*}; x=$(T)/t_$${t}_x86; d=; if [ $$r = msvcrt ]; then d=-DMSVCRT; fi; \
 		$(CLANG) --target=i686-pc-windows-msvc19.29.0 -std=c++17 -$${t##*_} $$d -w $(EHFLAGS) -c -o $$x.obj $(HERE)tests/t_eh.cpp; \
 		$(LLD) /nologo /safeseh:no /entry:start /subsystem:console /out:$$x.exe $$x.obj $(OUT)/x86/lib/lib$$r.a $(OUT)/x86/lib/libkernel32.a; \

@@ -55,7 +55,7 @@ int rx_vsnprintf(char *b, SIZE_T max, const char *f, __builtin_ms_va_list ap)
 		case 'u': case 'x': case 'X':
 			put_num(&o, size == 8 ? __builtin_va_arg(ap, ULONG64) : __builtin_va_arg(ap, ULONG), *f == 'u' ? 10 : 16, *f == 'X', width, zero, left, FALSE);
 			break;
-		case 'p': put_num(&o, __builtin_va_arg(ap, ULONG64), 16, FALSE, 16, TRUE, FALSE, FALSE); break;
+		case 'p': put_num(&o, (ULONG_PTR)__builtin_va_arg(ap, void *), 16, FALSE, sizeof(void *) * 2, TRUE, FALSE, FALSE); break;
 		case 'c': put(&o, __builtin_va_arg(ap, int)); break;
 		case 'Z': {
 			const UNICODE_STRING *u = __builtin_va_arg(ap, const UNICODE_STRING *);

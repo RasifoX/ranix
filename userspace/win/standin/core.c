@@ -366,7 +366,9 @@ static MSABI NTSTATUS NtQueryObject(HANDLE h, int cls, void *buf, uint32_t len, 
 		if (len < 56) st = STATUS_INFO_LENGTH_MISMATCH;
 		else { memset(b, 0, 56); b[0] = attrs; b[1] = access; b[2] = 1; b[3] = ob->refs; if (ret) *ret = 56; }
 	} else if (cls == 1) {
-		st = put_string(buf, len, ret, ob->type == OB_FILE && ob->file.path ? ob->file.path : ob->name ? ob->name : "", 16);
+		char rest[4096], full[4110], d = ob->type == OB_FILE && ob->file.path ? unix_to_dos(ob->file.path, rest, sizeof rest) : 0;
+		if (d) snprintf(full, sizeof full, "\\??\\%c:%s", d, rest);
+		st = put_string(buf, len, ret, d ? full : ob->type == OB_FILE && ob->file.path ? ob->file.path : ob->name ? ob->name : "", 16);
 	} else if (cls == 2) {
 		st = put_string(buf, len, ret, typenames[ob->type], 0x68);
 	} else if (cls == 4) {

@@ -103,3 +103,7 @@ EXPORT HRESULT WINAPI DllGetClassObject(REFCLSID c, REFIID i, LPVOID *o) { UNUSE
 EXPORT HRESULT WINAPI DllCanUnloadNow(void) { return S_FALSE; }
 
 BOOL WINAPI DllMain(HINSTANCE h, DWORD why, LPVOID r) { UNUSED(r); if (why == DLL_PROCESS_ATTACH) DisableThreadLibraryCalls(h); return TRUE; }
+
+/* a macro in today's headers, a function for programs that ask for it by name */
+#undef IsEqualGUID
+EXPORT BOOL WINAPI IsEqualGUID(REFGUID a, REFGUID b) { return !memcmp(a, b, sizeof *a); }

@@ -1,11 +1,35 @@
 # Ranix release notes
 
-## 0.9.5 (2026-12-24)
+## 0.9.5 (2026-12-28)
 
-Four hundred changes since 0.9.4. Most make the kernel behave as programs
-written for Linux expect, take less memory for itself, and scale better with
-many processes and connections. Still experimental: do not run it on a machine
-whose data you cannot afford to lose.
+Windows programs, 3D on NVIDIA cards, a package for computers with Debian or
+Ubuntu on them, and what a laptop needs. Below that, hundreds of changes that
+make the kernel behave as programs written for Linux expect, take less memory
+for itself, and scale better with many processes and connections. Still
+experimental: do not run it on a machine whose data you cannot afford to lose.
+
+### New
+
+- **Windows programs.** 64-bit `.exe` files run beside Linux ones, on Windows
+  libraries of Ranix's own: windows, Direct3D 11, OpenGL, sound, and console
+  programs of .NET 8. 32-bit console programs run too. `docs/WINDOWS.md` says
+  what does not: installers, among others.
+- **NVIDIA cards, Turing (GTX 16, RTX 20) and later,** with the core of NVIDIA's
+  open kernel modules. Nothing of NVIDIA's is included; `ranix-nvidia` fetches and
+  builds it with one command. Tried with one card, an RTX 4060 Laptop GPU, on
+  Debian 13 and Arch (`docs/NVIDIA.md`).
+- **One package to try it.** `ranix-try` starts Ranix once on the system that is
+  already installed, and the start after that is the old kernel again
+  (`docs/PACKAGE.md`).
+- **Laptops.** I2C touchpads, tried with an ELAN07C8. HD Audio through `/dev/snd`
+  and PipeWire, on by default. Wi-Fi with Intel's AX211, at up to 54 Mb/s for
+  now. The brightness of screens on Intel graphics, and with `ranix.acpi_battery=1`
+  the battery and the charger; both tried on an HP Victus 16. Sleep and wake have
+  been tried in virtual machines only.
+- **The start-up files of Debian, Ubuntu and Arch** (initramfs) are read and reach
+  the installed system. Plymouth's boot and shutdown screens work.
+- Loadable modules for this kernel (`docs/MODULES.md`). Linux's own `.ko` files do
+  not load.
 
 ### Files
 
@@ -55,7 +79,6 @@ whose data you cannot afford to lose.
 
 ### Experimental, off by default
 
-- ALSA devices with an HD Audio driver (`CONFIG_SND`).
 - Drivers outside the kernel, started again when they break (`CONFIG_DOMAIN`).
 
 ### Security
@@ -69,6 +92,16 @@ whose data you cannot afford to lose.
   model instead of asking what is enabled can stop with `SIGILL`.
 - Loop devices stand at most 8 above one another.
 - `setfont` cannot change the console's font.
+- NTFS is read only. There is no Bluetooth, and Intel and AMD graphics draw
+  without 3D acceleration.
+- In a virtual machine with a virtio screen the text console does not come back
+  once a graphical program has drawn: Ctrl+Alt+F3 leaves the desktop's last picture
+  there (Ctrl+Alt+F1 returns to it). If a boot screen stays, start without `quiet
+  splash` to see the messages.
+- `docker run` does not work. `podman` runs a container with the host's network, if
+  it is started with `--cgroups=disabled` or `--privileged`.
+- On a file system that Linux left uncleanly and that uses ext4's `orphan_file`,
+  the root stays read-only until `e2fsck` has run.
 - Many parts are days old and have had little use.
 
 ## 0.9.4 (2026-12-21)
