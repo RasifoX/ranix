@@ -47,6 +47,7 @@ void pvh_parse(uint64_t info, uint64_t *mem_size)
 			boot_initrd_size  = m[1];
 		}
 	}
+	smbios_read(0, 0);
 	if (p.rsdp) {
 		boot_rsdp_set(p.rsdp, 36);
 		boot_reserved_set(p.rsdp, 36);

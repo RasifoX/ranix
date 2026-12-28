@@ -190,7 +190,7 @@ void multiboot2_parse(uint64_t ptr, uint64_t *mem_size_out)
     if (total_size > FW_MB2_INFO_MAX) total_size = FW_MB2_INFO_MAX;
     boot_reserved_set(ptr, total_size);
 
-    uint64_t max_ram = 0;
+    uint64_t max_ram = 0, efi_table = 0;
     uint32_t off = 8;
     fw_mb2_tag_t t;
     while (fw_mb2_next(info, total_size, &off, &t)) {
@@ -199,8 +199,11 @@ void multiboot2_parse(uint64_t ptr, uint64_t *mem_size_out)
          * BIOS data area means nothing */
         if (t.type == 11 || t.type == 12 || (t.type >= 17 && t.type <= 20))
             _mb2_efi = 1;
-        if (t.type == 11) _mb2_efi_bits = 32;
-        if (t.type == 12) _mb2_efi_bits = 64;
+        if ((t.type == 11 && !efi_table) || t.type == 12) {
+            _mb2_efi_bits = t.type == 11 ? 32 : 64;
+            efi_table = 0;
+            memcpy(&efi_table, t.body, t.type == 11 ? 4 : 8);
+        }
         if (t.type == MB2_TAG_TYPE_CMDLINE) {
             if (!fw_mb2_string_ok(t.body, t.len)) continue;
             cmdline_init((const char *)t.body);
@@ -224,6 +227,8 @@ void multiboot2_parse(uint64_t ptr, uint64_t *mem_size_out)
             mb2_framebuffer(&t);
         }
     }
+
+    if (efi_table || !_mb2_efi) smbios_read(efi_table, _mb2_efi_bits);
 
     if (max_ram > 0)
         *mem_size_out = max_ram;

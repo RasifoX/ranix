@@ -234,6 +234,7 @@ else ifeq ($(ARCH),x86_64)
         arch/x86_64/tsc_sync.c \
         arch/x86_64/mach-pc/board.c \
         arch/x86_64/mach-pc/pstore.c \
+        arch/x86_64/mach-pc/smbios.c \
         arch/x86_64/acpi.c \
         arch/x86_64/acpi_events.c \
         arch/x86_64/sleep.c \
@@ -1668,6 +1669,7 @@ hostpowertest:
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Itests/host_board -Iinclude tests/host_fdt.c kernel/fdt.c -o $(BUILD_DIR)/host/fdt && $(BUILD_DIR)/host/fdt
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Itests/host_board -Iinclude tests/host_pcisetup.c drivers/pci/setup.c -o $(BUILD_DIR)/host/pcisetup && $(BUILD_DIR)/host/pcisetup
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Itests/host_board -Iinclude tests/host_virtqueue.c drivers/virtio/queue.c kernel/lib/fwcheck.c -o $(BUILD_DIR)/host/virtqueue && $(BUILD_DIR)/host/virtqueue
+	cc -std=gnu11 -Wall -Wextra -g -fsanitize=address,undefined -DHOST_TEST -I. -Iinclude tests/host_smbios.c -o $(BUILD_DIR)/host/smbios && $(BUILD_DIR)/host/smbios
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_vnet.c -o $(BUILD_DIR)/host/vnet && $(BUILD_DIR)/host/vnet
 	cc -std=gnu11 -O2 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_nvmeq.c -o $(BUILD_DIR)/host/nvmeq && $(BUILD_DIR)/host/nvmeq
 	cc -std=gnu11 -Wall -Wextra -DHOST_TEST -I. -Iinclude tests/host_thermal.c drivers/thermal/thermal_policy.c -o $(BUILD_DIR)/host/thermal && $(BUILD_DIR)/host/thermal

@@ -1354,6 +1354,8 @@ check "c-ptypkt"           "OK"                 "$(timeout 10 /bin/test_ptypkt 2
 check "sys-class-tty"      "tty0 tty1 4:1"      "$(cat /sys/class/tty/console/active /sys/class/tty/tty0/active /sys/class/tty/tty1/dev 2>&1 | tr '\n' ' ' | sed 's/ *$//')"
 # all 63 virtual terminals can be opened, as on Linux: Plymouth's shutdown screen is on tty63
 check "vt-63"              "4:63 in front"      "$(cat /sys/class/tty/tty63/dev) $(timeout 10 /bin/test_vtmany 2>&1 | tail -1)"
+# the machine by name, from the firmware's tables: udev and desktops ask here
+check "sys-class-dmi"      "QEMU 444 dmi:bvn"   "$(cat /sys/class/dmi/id/sys_vendor) $(stat -c %a /sys/class/dmi/id/product_name) $(cut -c1-7 /sys/class/dmi/id/modalias)"
 # /proc/consoles, one line each, the preferred one marked C: Plymouth asks it which console is the kernel's
 check "proc-consoles"      "1 tty0:-WU:(EC"     "$(awk '/\(EC/ { n++; l=$1 ":" $2 ":" $3 } END { print n " " l }' /proc/consoles)"
 # the initial namespaces carry Linux's fixed numbers (systemd tells "no container" by pid:[4026531836])
