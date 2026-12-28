@@ -47,6 +47,20 @@
 #define RECLAIM_PASSES 4
 #define CACHE_WAIT_PASSES 12   /* cgroup_cache_room waits 100 ms in one with only dirty cache */
 
+/* A page of zeros that a program is to have for itself at va, for who fills it before the
+ * program's space is in use (exec: a segment's last page). It is marked as such before
+ * it is mapped: a page in a file's region without the mark is taken for the file's own,
+ * and what the program wrote there is dropped as something the file still has. The
+ * caller has charged it. NULL: no memory. */
+void *vm_private_page(uint64_t va)
+{
+	void *pg = pmm_alloc_colour(PMM_KEY_VA(va));
+	if (!pg) return NULL;
+	memset((void *)PHYS_TO_VIRT(pg), 0, PAGE_SIZE);
+	anon_page_mark((uint64_t)pg);
+	return pg;
+}
+
 /* a page for a user address: at its colour (pmm_alloc_colour) */
 static void *vm_alloc_page_oom(uint64_t va, int may_kill)
 {

@@ -1205,6 +1205,7 @@ mkdir -p /mnt2 2>/dev/null
 mount -t ext2 /dev/nvme0n1 /mnt2 2>/dev/null
 check "ext2-multi-mnt2"   "ranix-nvme-ext2-ok" "$(cat /mnt2/marker.txt 2>/dev/null)"
 check "c-rmdirrace-ext2" "OK"          "$(timeout 40 /bin/test_rmdirrace /mnt2 2>&1 | last)"
+check "c-forkdata"      "OK"          "$(timeout 60 /bin/test_forkdata /mnt2 2>&1 | last)"
 check "c-longname"        "OK"                 "$(timeout 60 /bin/test_longname /tmp /dev/shm /mnt2 2>&1 | tail -1)"
 check "ext2-multi-mnt"    "ranix-gpt-ok"       "$(cat /mnt/hello.txt 2>/dev/null)"
 # write into /mnt2 and confirm /mnt's marker file is untouched (separate caches)

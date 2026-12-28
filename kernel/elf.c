@@ -88,9 +88,8 @@ static int elf_map_pages(vm_space_t *vm, process_t *cur, uint64_t vstart, uint64
 			continue;
 		}
 		if (cgroup_charge_mem(vm, cur ? cur->cgroup : NULL, PAGE_SIZE) != 0) return -ENOMEM;
-		void *page_phys = pmm_alloc_colour(PMM_KEY_VA(va));
+		void *page_phys = vm_private_page(va);
 		if (!page_phys) return -ENOMEM;
-		memset((void *)PHYS_TO_VIRT(page_phys), 0, PAGE_SIZE);
 		vm_map(vm, va, (uint64_t)page_phys, vmflags);
 	}
 	return 0;

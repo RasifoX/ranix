@@ -153,6 +153,7 @@ void        vm_unmap(vm_space_t *vs, uint64_t vaddr);
 /* [lo, hi): a shootdown per batch, not per page; may sleep (no spinlock held) */
 void        vm_unmap_range(vm_space_t *vs, uint64_t lo, uint64_t hi);
 struct vfs_inode;
+void       *vm_private_page(uint64_t va);                /* zeros, marked a program's own: for exec */
 uint32_t    vm_file_walks(void);
 uint32_t    vm_file_walks_done(void);
 void        vm_file_pages_forget(vm_space_t *vs);
