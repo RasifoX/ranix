@@ -457,6 +457,7 @@ check "c-fchdirperm"  "OK"   "$(timeout 10 /bin/test_fchdirperm 2>&1)"
 check "c-semops"      "OK"   "$(timeout 30 /bin/test_semops 2>&1 | grep -v '^ns-arrays' | tail -3)"
 check "c-unixperm"    "OK"   "$(timeout 30 /bin/test_unixperm 2>&1)"
 check "c-ofdlockwait" "OK"   "$(timeout 15 /bin/test_ofdlockwait 2>&1)"
+check "c-lockwait"    "OK"   "$(timeout 90 /bin/test_lockwait 2>&1 | tail -3)"
 
 
 # ── 26. umount ────────────────────────────────────────────────

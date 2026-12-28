@@ -6519,7 +6519,8 @@ gid_t vfs_new_inode_gid(mode_t dmode, gid_t dgid, mode_t *mode)
 /* ── flock(2): BSD whole-file advisory locks, tied to the open file ──
  * LOCK_SH=1 LOCK_EX=2 LOCK_NB=4 LOCK_UN=8. The lock follows the open file
  * description (shared by dup/fork), released when the file is finally closed. */
-static spinlock_t flock_lock = SPINLOCK_INIT;
+static spinlock_t   flock_lock = SPINLOCK_INIT;
+static wait_queue_t flock_wq   = WAIT_QUEUE_INIT;   /* waiting for one, of any file */
 
 void vfs_flock_release(vfs_file_t *f)
 {
@@ -6529,22 +6530,36 @@ void vfs_flock_release(vfs_file_t *f)
 	else if (f->flock_held == 1 && f->inode->flock_sh > 0) f->inode->flock_sh--;
 	f->flock_held = 0;
 	spin_unlock_irq(&flock_lock, fl);
+	wq_wake(&flock_wq);
 }
 
-/* try to acquire LOCK_SH(1)/LOCK_EX(2); 0 = got it, -11 (EWOULDBLOCK) = conflict */
-int vfs_flock_try(vfs_file_t *f, int cmd)
+/* LOCK_SH(1) or LOCK_EX(2): 0 got it. In conflict -EAGAIN, or with wait asleep
+ * until it is ours or a signal comes (-EINTR). */
+int vfs_flock(vfs_file_t *f, int cmd, int wait)
 {
 	if (!f || !f->inode) return -EBADF;
 	vfs_inode_t *in = f->inode;
 	uint64_t fl = spin_lock_irq(&flock_lock);
-	int other_ex = in->flock_ex && in->flock_ex != f;
-	int other_sh = in->flock_sh - (f->flock_held == 1 ? 1 : 0);
-	int conflict = (cmd == 2) ? (other_ex || other_sh > 0) : other_ex;
-	if (conflict) { spin_unlock_irq(&flock_lock, fl); return -EAGAIN; }
-	if (f->flock_held == 2) in->flock_ex = NULL;          /* drop prior hold */
-	else if (f->flock_held == 1) in->flock_sh--;
-	if (cmd == 2) { in->flock_ex = f; f->flock_held = 2; }
-	else          { in->flock_sh++;  f->flock_held = 1; }
+	for (;;) {      /* from the start after every sleep: another task may have locked by this same open file meanwhile */
+		if (f->flock_held == cmd) { spin_unlock_irq(&flock_lock, fl); return 0; }
+		if (f->flock_held) {      /* the other kind goes first, as on Linux: two readers that both want to write do not wait for each other */
+			if (f->flock_held == 2) in->flock_ex = NULL;
+			else in->flock_sh--;
+			f->flock_held = 0;
+			spin_unlock_irq(&flock_lock, fl);
+			wq_wake(&flock_wq);
+			fl = spin_lock_irq(&flock_lock);
+			continue;
+		}
+		if (!in->flock_ex && (cmd != 2 || !in->flock_sh)) break;
+		int sig = wait && task_has_actionable_signal();
+		if (!wait || sig) { spin_unlock_irq(&flock_lock, fl); return sig ? -EINTR : -EAGAIN; }
+		sleep_on_locked(&flock_wq, &flock_lock, fl);
+		fl = spin_lock_irq(&flock_lock);
+	}
+	if (cmd == 2) in->flock_ex = f;
+	else          in->flock_sh++;
+	f->flock_held = cmd;
 	spin_unlock_irq(&flock_lock, fl);
 	return 0;
 }
@@ -6566,6 +6581,17 @@ typedef struct posix_lock {
 
 static posix_lock_t *g_plocks = NULL;
 static spinlock_t    plock_lock = SPINLOCK_INIT;
+static wait_queue_t  plock_wq   = WAIT_QUEUE_INIT;     /* asleep in vfs_posix_wait */
+
+/* who sleeps for a range (F_SETLKW), on its own stack; under plock_lock */
+typedef struct plock_waiter {
+	void                *inode;
+	long                 pid;
+	int                  type;
+	int64_t              start, end;
+	struct plock_waiter *next;
+} plock_waiter_t;
+static plock_waiter_t *plock_waiters;
 
 static int pl_overlap(posix_lock_t *l, int64_t s, int64_t e)
 { return l->start <= e && s <= l->end; }
@@ -6604,17 +6630,59 @@ static int pl_cut(void *inode, long pid, int64_t start, int64_t end)
 	return 0;
 }
 
+/* plock_lock held: another owner's record that keeps pid from the range; the one
+ * that starts lowest, as Linux's sorted list gives */
+static posix_lock_t *pl_conflict(void *inode, long pid, int type, int64_t start, int64_t end)
+{
+	posix_lock_t *c = NULL;
+	for (posix_lock_t *l = g_plocks; l; l = l->next) {
+		if (l->inode != inode || l->pid == pid) continue;
+		if (pl_overlap(l, start, end) && (type == 1 || l->type == 1) && (!c || l->start < c->start)) c = l;
+	}
+	return c;
+}
+
+/* plock_lock held: would `me` wait for itself, holder being in its way? Followed as
+ * Linux's posix_locks_deadlock does, from a holder to what it sleeps for itself. An
+ * open file (F_OFD_SETLKW, negative) is nobody who waits. */
+static int pl_deadlock(long me, long holder)
+{
+	for (int i = 0; i < 16 && holder > 0; i++) {   /* Linux gives up after 10 */
+		if (holder == me) return 1;
+		plock_waiter_t *w = plock_waiters;
+		while (w && w->pid != holder) w = w->next;
+		posix_lock_t *c = w ? pl_conflict(w->inode, w->pid, w->type, w->start, w->end) : NULL;
+		holder = c ? c->pid : 0;
+	}
+	return 0;
+}
+
+/* Sleep until nothing is in the way of the range: 0 (somebody else may still be
+ * quicker: ask again), -EINTR, or -EDEADLK when that would never be. */
+int vfs_posix_wait(void *inode, long pid, int type, int64_t start, int64_t end)
+{
+	plock_waiter_t w = { inode, pid, type, start, end, NULL }, **pp;
+	int r = 0;
+	uint64_t f = spin_lock_irq(&plock_lock);
+	w.next = plock_waiters;
+	plock_waiters = &w;
+	for (posix_lock_t *c; (c = pl_conflict(inode, pid, type, start, end)); ) {
+		if (pid > 0 && pl_deadlock(pid, c->pid)) { r = -EDEADLK; break; }
+		if (task_has_actionable_signal()) { r = -EINTR; break; }
+		sleep_on_locked(&plock_wq, &plock_lock, f);
+		f = spin_lock_irq(&plock_lock);
+	}
+	for (pp = &plock_waiters; *pp != &w; ) pp = &(*pp)->next;
+	*pp = w.next;
+	spin_unlock_irq(&plock_lock, f);
+	return r;
+}
+
 /* returns 0 if granted, -11 (EAGAIN) on conflict; F_UNLCK via vfs_posix_unlock */
 int vfs_posix_setlk(void *inode, long pid, int type, int64_t start, int64_t end)
 {
 	uint64_t f = spin_lock_irq(&plock_lock);
-	for (posix_lock_t *l = g_plocks; l; l = l->next) {
-		if (l->inode != inode || l->pid == pid) continue;
-		if (pl_overlap(l, start, end) && (type == 1 || l->type == 1)) {
-			spin_unlock_irq(&plock_lock, f);
-			return -EAGAIN;   /* conflicting lock held by another process */
-		}
-	}
+	if (pl_conflict(inode, pid, type, start, end)) { spin_unlock_irq(&plock_lock, f); return -EAGAIN; }
 	/* this pid's own records: one of the same type that touches the range joins
 	 * it, then the range is cut out of the rest and added as one record */
 	posix_lock_t *nl = kmalloc(sizeof(*nl));
@@ -6631,6 +6699,7 @@ int vfs_posix_setlk(void *inode, long pid, int type, int64_t start, int64_t end)
 	nl->start = start; nl->end = end;
 	nl->next = g_plocks; g_plocks = nl;
 	spin_unlock_irq(&plock_lock, f);
+	if (type == 0) wq_wake(&plock_wq);   /* it may have been a write lock: readers can share it */
 	return 0;
 }
 
@@ -6639,20 +6708,15 @@ void vfs_posix_unlock(void *inode, long pid, int64_t start, int64_t end)
 	uint64_t f = spin_lock_irq(&plock_lock);
 	pl_cut(inode, pid, start, end);
 	spin_unlock_irq(&plock_lock, f);
+	wq_wake(&plock_wq);
 }
 
 /* find a lock conflicting with the (type,range) request; returns 1 + fills the
  * holder's type/range/pid, or 0 if the range is free. */
 int vfs_posix_getlk(void *inode, long pid, int *type, int64_t *start, int64_t *end, int *holder_pid)
 {
-	/* the conflicting record that starts lowest, as Linux's sorted list gives */
 	uint64_t f = spin_lock_irq(&plock_lock);
-	posix_lock_t *c = NULL;
-	for (posix_lock_t *l = g_plocks; l; l = l->next) {
-		if (l->inode != inode || l->pid == pid) continue;
-		if (pl_overlap(l, *start, *end) && (*type == 1 || l->type == 1) && (!c || l->start < c->start))
-			c = l;
-	}
+	posix_lock_t *c = pl_conflict(inode, pid, *type, *start, *end);
 	if (c) { *type = c->type; *start = c->start; *end = c->end; *holder_pid = c->pid < 0 ? -1 : (int)c->pid; }
 	spin_unlock_irq(&plock_lock, f);
 	return c != NULL;
@@ -6668,6 +6732,7 @@ static void plock_drop(void *inode, long pid, int all)
 		else pp = &l->next;
 	}
 	spin_unlock_irq(&plock_lock, f);
+	wq_wake(&plock_wq);
 }
 
 /* Is there any record lock at all? */

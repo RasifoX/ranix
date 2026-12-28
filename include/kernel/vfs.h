@@ -986,7 +986,7 @@ int        vfs_open(const char *path, int flags, mode_t mode);
 int        vfs_open_fds(fd_table_t *fds, uid_t uid, gid_t gid, mode_t umask,
                         const char *path, int flags, mode_t mode);
 int        vfs_close(int fd);
-int        vfs_flock_try(vfs_file_t *f, int cmd);   /* cmd: 1=LOCK_SH 2=LOCK_EX */
+int        vfs_flock(vfs_file_t *f, int cmd, int wait);   /* cmd: 1=LOCK_SH 2=LOCK_EX */
 void       vfs_flock_release(vfs_file_t *f);
 int        vfs_fsize_check(vfs_inode_t *in, off_t pos, size_t *len);   /* RLIMIT_FSIZE */
 int        vfs_seal_write(vfs_inode_t *in, uint64_t pos, size_t len);   /* memfd seals: 0 or -EPERM */
@@ -1009,6 +1009,7 @@ int        vfs_lease_break_truncate(vfs_inode_t *in);   /* truncate(2) by name *
 void       vfs_file_signal_owner(vfs_file_t *f); /* kernel/sys/syscall_sig.c */
 void       vfs_file_set_owner(vfs_file_t *f, int owner, int type); /* records the caller's uids */
 int        vfs_posix_setlk(void *inode, long pid, int type, int64_t start, int64_t end);
+int        vfs_posix_wait(void *inode, long pid, int type, int64_t start, int64_t end);
 void       vfs_posix_unlock(void *inode, long pid, int64_t start, int64_t end);
 int        vfs_posix_getlk(void *inode, long pid, int *type, int64_t *start, int64_t *end, int *holder_pid);
 int        vfs_posix_locks(void);

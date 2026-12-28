@@ -570,18 +570,14 @@ static long sys_flock(int fd, int operation)
 #define LOCK_NB 4
 #define LOCK_UN 8
 	process_t *p = task_current();
-	vfs_file_t *f = (p && p->fds) ? fget(p->fds, fd) : NULL;  /* pin across the wait loop */
+	vfs_file_t *f = (p && p->fds) ? fget(p->fds, fd) : NULL;  /* pin across the wait */
 	if (!f) return -EBADF;
 	int cmd = operation & ~LOCK_NB;
 	if (cmd == LOCK_UN) { vfs_flock_release(f); fput(f); return 0; }
 	if (cmd != LOCK_SH && cmd != LOCK_EX) { fput(f); return -EINVAL; } /* EINVAL */
-	for (;;) {
-		int r = vfs_flock_try(f, cmd);
-		if (r == 0) { fput(f); return 0; }
-		if (operation & LOCK_NB) { fput(f); return -EAGAIN; } /* EWOULDBLOCK */
-		yield();                              /* block: retry when holder releases */
-		if (task_has_actionable_signal()) { fput(f); return -EINTR; } /* EINTR */
-	}
+	int r = vfs_flock(f, cmd, !(operation & LOCK_NB));
+	fput(f);
+	return r;
 }
 
 static long do_fsync(int fd, int how)
