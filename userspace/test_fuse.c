@@ -21,6 +21,7 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
 #include <time.h>
@@ -39,6 +40,7 @@ static int bad;
 #define ROOM  (1u << 20)
 static struct file { int used, dir, up; unsigned mode, uid, gid, nlink; char name[64], *data, link[128]; size_t len; long long looked; time_t mt; } fs[FILES];
 static int dev, opens, releases, forgets, interrupts, flushes;
+static int spliced, pipes[2], cuts;            /* messages by splice(2), as libfuse can; O_TRUNC in the open */
 static volatile int slow_unique_on;            /* reads of "slow" are not answered but by an interrupt */
 static unsigned long long slow_unique;
 static volatile unsigned long long still_unique;   /* the rename of "still", not answered here */
@@ -49,6 +51,17 @@ static void answer(unsigned long long unique, int err, const void *p, size_t n)
 	struct fuse_out_header h = { .len = (unsigned)(sizeof h + (err ? 0 : n)), .error = -err, .unique = unique };
 	memcpy(b, &h, sizeof h);
 	if (!err && n) memcpy(b + sizeof h, p, n);
+	if (spliced) {          /* the head and the data are two pieces in the pipe, one answer to the device */
+		struct iovec v[2] = { { b, sizeof h }, { b + sizeof h, h.len - sizeof h } };
+		if (vmsplice(pipes[1], v, h.len > sizeof h ? 2 : 1, 0) != (ssize_t)h.len) BAD("vmsplice: %s", strerror(errno));
+		ssize_t r = splice(pipes[0], NULL, dev, NULL, h.len, SPLICE_F_MOVE);
+		if (r != (ssize_t)h.len && errno != ENOENT && n != 8) BAD("an answer of %u by splice: %zd %s", h.len, r, strerror(errno));
+		int fl = fcntl(pipes[0], F_GETFL);      /* what was not taken is no part of the next */
+		fcntl(pipes[0], F_SETFL, fl | O_NONBLOCK);
+		while (read(pipes[0], b, sizeof b) > 0) ;
+		fcntl(pipes[0], F_SETFL, fl);
+		return;
+	}
 	if (write(dev, b, h.len) != (ssize_t)h.len && errno != ENOENT && n != 8) {   /* 8: the half answer */ perror("fuse answer"); }
 }
 
@@ -87,7 +100,8 @@ static void entry(int i, struct fuse_entry_out *e)
 
 static int serve_one(char *b)
 {
-	ssize_t n = read(dev, b, ROOM + 8192);
+	ssize_t n = spliced ? splice(dev, NULL, pipes[1], NULL, 200000, 0) : read(dev, b, ROOM + 8192);
+	if (spliced && n > 0 && read(pipes[0], b, ROOM + 8192) != n) BAD("a message through the pipe");
 	if (n < 0) return errno == EINTR ? 1 : 0;
 	struct fuse_in_header *h = (void *)b;
 	char *arg = b + sizeof *h;
@@ -97,7 +111,10 @@ static int serve_one(char *b)
 	if ((size_t)n != h->len) BAD("a message of %zd bytes says %u", n, h->len);
 	switch (h->opcode) {
 	case FUSE_INIT: {
-		struct fuse_init_out o = { .major = 7, .minor = 13, .max_write = 65536 };
+		struct fuse_init_in *in = (void *)arg;
+		unsigned all = FUSE_ATOMIC_O_TRUNC | FUSE_SPLICE_READ | FUSE_SPLICE_WRITE | FUSE_SPLICE_MOVE;
+		if ((in->flags & all) != all || in->minor < 14) BAD("offered: 7.%u, flags %x", in->minor, in->flags);
+		struct fuse_init_out o = { .major = 7, .minor = in->minor, .max_write = 65536, .flags = spliced ? all : 0 };
 		answer(h->unique, 0, &o, 24);
 		break; }
 	case FUSE_LOOKUP:
@@ -179,6 +196,11 @@ static int serve_one(char *b)
 	case FUSE_OPEN: case FUSE_OPENDIR: {
 		struct fuse_open_out o = { .fh = 7000 + (unsigned)me };
 		if (h->opcode == FUSE_OPEN) opens++;
+		if (((struct fuse_open_in *)arg)->flags & O_TRUNC) {
+			if (!spliced) BAD("O_TRUNC in an open, not asked for");
+			cuts++;
+			fs[me].len = 0;
+		}
 		answer(h->unique, 0, &o, OPEN_OUT);
 		break; }
 	case FUSE_READ: {
@@ -419,6 +441,18 @@ int main(void)
 		else if (errno != (i == 2 ? ENOTDIR : EINVAL)) BAD("\"%s\": %s", o, strerror(errno));
 	}
 	close(dev);
+
+	SYS(pipe(pipes));
+	SYS(fcntl(pipes[1], F_SETPIPE_SZ, 1 << 19));
+	spliced = 1;
+	if (mounted(0, "", &t)) {
+		files();
+		SYS(umount(AT));
+		pthread_join(t, NULL);
+		close(dev);
+		if (!cuts) BAD("no open said O_TRUNC");
+	}
+	spliced = opens = releases = forgets = flushes = 0;
 
 	if (mounted(0, "", &t)) {
 		files();

@@ -6,7 +6,7 @@
  * that descriptor (fd=N, usually by way of fusermount); from then on every
  * operation on the mount is a message it reads there, and its answer is one it
  * writes. AppImage, sshfs, ntfs-3g and the like are such programs. The messages
- * are those of Linux's <linux/fuse.h>, protocol 7.13; docs/FUSE.md says what of it
+ * are those of Linux's <linux/fuse.h>, protocol 7.14; docs/FUSE.md says what of it
  * is here.
  *
  * - A node is what the program calls one file, by its number. Lookups count on it
@@ -108,7 +108,7 @@ typedef struct conn {
 	spinlock_t   lock;
 	uint32_t     refs;              /* nodes and inodes, descriptors, mounts, requests */
 	uint32_t     devs, users;       /* descriptors; mounts and open files */
-	uint8_t      connected, inited, blk, allow_other, default_perm, no_create, no_flush;
+	uint8_t      connected, inited, blk, allow_other, default_perm, no_create, no_flush, atomic_trunc;
 	uint8_t      no_xattr;          /* XATTR_BIT of each call the program does not know */
 	uint32_t     user_id, group_id, max_read, max_write;
 	uint64_t     uniq, distrust;    /* names found before distrust (ns) are asked again */
@@ -1117,9 +1117,11 @@ static int fuse_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 	node_t *n = in->priv;
 	conn_t *c = n->c;
 	if (!allowed(c)) return -EACCES;
+	int cut = (flags & O_TRUNC) && c->atomic_trunc;      /* the program empties it as it opens it */
 	handle_t *h = v->maker == task_current() ? __atomic_exchange_n(&v->made, NULL, __ATOMIC_ACQ_REL) : NULL;
+	if (h) cut = 0;                 /* made by CREATE, which did not say so */
 	if (!h) {
-		const fuse_open_in_t a = { .flags = (uint32_t)flags & ~(uint32_t)(O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC) };
+		const fuse_open_in_t a = { .flags = (uint32_t)flags & ~(uint32_t)(O_CREAT | O_EXCL | O_NOCTTY | (cut ? 0 : O_TRUNC)) };
 		fuse_open_out_t o = { 0 };
 		h = kmalloc(sizeof *h);
 		if (!h) return -ENOMEM;
@@ -1127,9 +1129,13 @@ static int fuse_open(vfs_inode_t *in, vfs_file_t *f, int flags)
 		long r = call(c, FUSE_OPEN, n->id, &a, sizeof a, NULL, 0, NULL, 0, &o, sizeof o);
 		if (r < 0 && r != -ENOSYS) { kfree(h); return (int)r; }
 		h->none = r < 0;
-		handle_join(h, n, o.fh, a.flags);
+		handle_join(h, n, o.fh, a.flags & ~(uint32_t)O_TRUNC);
+		if (cut && !h->none) {
+			int e = node_getattr(n);
+			if (e) { handle_release(c, h); return e; }
+		}
 	}
-	if ((flags & O_TRUNC) && n->attr.size) {
+	if ((flags & O_TRUNC) && n->attr.size && (!cut || h->none)) {
 		const fuse_setattr_in_t t = { .valid = FATTR_SIZE | (h->none ? 0 : FATTR_FH), .fh = h->fh };
 		int r = send_setattr(n, &t);
 		if (r) { handle_release(c, h); return r; }
@@ -1294,10 +1300,14 @@ static void init_answer(conn_t *c, req_t *r)
 {
 	const fuse_init_out_t *o = (const void *)r->out;
 	if (r->error || r->len < FUSE_INIT_OUT_MIN || o->major != 7 || o->minor < 9) {
-		kprintf(KERN_ERR "fuse: the program does not speak protocol 7.9 or later\n");
+		if (r->error || r->len < FUSE_INIT_OUT_MIN)      /* it went away, or did not want to: Linux says nothing */
+			kprintf(KERN_INFO "fuse: no answer to the first request (error %d, %u bytes)\n", r->error, (unsigned)r->len);
+		else
+			kprintf(KERN_WARN "fuse: the program speaks protocol %u.%u, 7.9 is the oldest known here\n", o->major, o->minor);
 		conn_abort(c);
 		return;
 	}
+	c->atomic_trunc = (o->flags & FUSE_ATOMIC_O_TRUNC) != 0;
 	c->max_write = o->max_write < 4096 ? 4096 : o->max_write > DATA_MAX ? DATA_MAX : o->max_write;
 	/* the root's rights, before anyone is let in: the mount said only what kind it is */
 	req_t *q = req_new(c, FUSE_GETATTR, ROOT_ID, sizeof(fuse_getattr_in_t), sizeof(fuse_attr_out_t));
@@ -1417,7 +1427,8 @@ static int fuse_fill(vfs_mount_t *mnt, const char *opts, int blk)
 		conn_put(c);
 		return r;
 	}
-	*(fuse_init_in_t *)req_arg(q) = (fuse_init_in_t){ .major = 7, .minor = 13, .max_readahead = DATA_MAX, .flags = FUSE_ASYNC_READ | FUSE_BIG_WRITES };
+	*(fuse_init_in_t *)req_arg(q) = (fuse_init_in_t){ .major = 7, .minor = 14, .max_readahead = DATA_MAX,
+		.flags = FUSE_ASYNC_READ | FUSE_BIG_WRITES | FUSE_ATOMIC_O_TRUNC | FUSE_SPLICE_WRITE | FUSE_SPLICE_MOVE | FUSE_SPLICE_READ };
 	q->done = init_answer;
 	req_post(q);
 	mnt->priv = c;

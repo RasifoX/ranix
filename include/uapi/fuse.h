@@ -24,7 +24,11 @@ enum {
 
 /* fuse_init_in/out.flags */
 #define FUSE_ASYNC_READ  (1u << 0)
+#define FUSE_ATOMIC_O_TRUNC (1u << 3)
 #define FUSE_BIG_WRITES  (1u << 5)
+#define FUSE_SPLICE_WRITE (1u << 7)
+#define FUSE_SPLICE_MOVE (1u << 8)
+#define FUSE_SPLICE_READ (1u << 9)
 
 /* fuse_setattr_in.valid */
 #define FATTR_MODE   (1u << 0)

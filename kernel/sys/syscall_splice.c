@@ -12,7 +12,7 @@
 /* The end of a splice that is no pipe. */
 typedef struct {
 	vfs_file_t *f;
-	int message;    /* a socket whose reads and writes are messages: each goes in one piece */
+	size_t message; /* its reads and writes are messages, each in one piece: the longest; 0 for a stream */
 	off_t *pos;     /* where to read or write; NULL: at the file's own position, which moves */
 } splice_file_t;
 
@@ -46,7 +46,7 @@ static long splice_to_pipe(const splice_file_t *from, vfs_file_t *to, size_t len
 	long r = 0;
 	uint8_t *run;
 	while (done < len && !(r = splice_pause())) {
-		ssize_t room = pipe_hold(to, 1, len - done, nonblock || done, from->message, &run);
+		ssize_t room = pipe_hold(to, 1, len - done, nonblock || done, from->message != 0, &run);
 		if (room < 0) { r = room; break; }
 		r = splice_file_io(from, run, (size_t)room, 0);
 		pipe_release(to, 1, run, r > 0 ? (size_t)r : 0);
@@ -62,9 +62,9 @@ static long splice_from_pipe(vfs_file_t *from, const splice_file_t *to, size_t l
 	size_t done = 0;
 	long r = 0;
 	uint8_t *run;
-	if (to->message && len > SPLICE_MSG_MAX) len = SPLICE_MSG_MAX;
+	if (to->message && len > to->message) len = to->message;
 	while (done < len && !(r = splice_pause())) {
-		ssize_t n = pipe_hold(from, 0, len - done, nonblock || done, to->message, &run);
+		ssize_t n = pipe_hold(from, 0, len - done, nonblock || done, to->message != 0, &run);
 		if (n <= 0) { r = n; break; }
 		r = splice_file_io(to, run, (size_t)n, 1);
 		pipe_release(from, 0, run, r > 0 ? (size_t)r : 0);
@@ -100,6 +100,14 @@ static long splice_pipes(vfs_file_t *from, vfs_file_t *to, size_t len, int nonbl
 		if (room < 0) { r = room; break; }
 	}
 	return done ? (long)done : r;
+}
+
+/* The longest message f takes in one write: a socket's, or a device's that says so
+ * (/dev/fuse: an answer is one write, header and data) */
+static size_t splice_message(vfs_file_t *f)
+{
+	if (vfs_file_takes_messages(f)) return SPLICE_MSG_MAX;
+	return f->inode->fops && S_ISCHR(f->inode->mode) ? f->inode->fops->write_record : 0;
 }
 
 /* Of all sockets only a unix stream lets SPLICE_F_NONBLOCK speak for it too, as
@@ -159,7 +167,7 @@ static long sys_splice(int fd_in, off_t *off_in, int fd_out, off_t *off_out,
 	if (!r) {
 		int out = pipe_of(fi) != NULL;
 		splice_file_t e = { .f = out ? fo : fi, .pos = user ? &pos : NULL };
-		e.message = vfs_file_takes_messages(e.f);
+		e.message = splice_message(e.f);
 		if (out && pipe_of(fo))                       r = splice_pipes(fi, fo, len, nonblock);
 		else if (out)                                 r = splice_from_pipe(fi, &e, len, nonblock);
 		else if (nonblock && unix_stream_is_dry(e.f)) r = -EAGAIN;

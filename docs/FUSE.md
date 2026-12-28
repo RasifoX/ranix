@@ -5,7 +5,8 @@ mounts with a descriptor of the device and answers what is asked of its mount. l
 and 3, and the programs built on them, need nothing else; `fusermount` mounts for a user.
 Code: `kernel/fs/fuse.c`; messages: `include/uapi/fuse.h`; test: `userspace/test_fuse.c`.
 
-Spoken is protocol 7.13; a program has to know 7.9.
+Spoken is protocol 7.14; a program has to know 7.9. Messages can go through a pipe
+(`splice`), and `O_TRUNC` in the open itself.
 
 - Who may: only the user whose mount it is, unless it says `allow_other`; root is no
   exception, since the program could hold root up or mislead it. With
@@ -29,5 +30,5 @@ Spoken is protocol 7.13; a program has to know 7.9.
 Not there: a cache of data (`keep_cache`, writeback), locks passed to the program
 (`GETLK`, `SETLK`; they work between the programs of this machine), `ioctl`, `poll`,
 `fallocate`, `copy_file_range`, READDIRPLUS, ACLs, notifications that name what changed
-(any of them makes all names be asked again), splice, passthrough, `cuse`, virtiofs, and
+(any of them makes all names be asked again), passthrough, `cuse`, virtiofs, and
 mounting inside a user namespace.
