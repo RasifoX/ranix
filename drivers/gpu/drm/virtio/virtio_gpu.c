@@ -36,6 +36,7 @@
 #include <kernel/hal.h>
 #include <kernel/cmdline.h>
 #include <kernel/sync.h>
+#include <kernel/tty/fb_tty.h>
 #include <asm/mmu.h>
 #include "vgpu.h"
 
@@ -355,9 +356,33 @@ static void damage(drm_gem_t *o, int x1, int y1, int x2, int y2)
 	if (x1 >= x2 || y1 >= y2) return;
 	if (!V.scan_id && !o) scanout(V.shadow_id, 0);   /* the first picture */
 	rect_t r = { (uint32_t)x1, (uint32_t)y1, (uint32_t)(x2 - x1), (uint32_t)(y2 - y1) };
+	if (b && V.scan_id != b->id && V.console_took && fb_tty_get_graphics()) scanout(b->id, 0);   /* its terminal is in front again */
 	if (!b || !b->is3d) transfer(id, pitch, r);
 	repaint(id, r);
 	V.damages++;
+}
+
+/* The kernel's text console, in the shadow. A panic comes here too: commands are
+ * taken from those kept for who cannot sleep, and the host is called at once. */
+static int console(int x1, int y1, int x2, int y2)
+{
+	rect_t r = { (uint32_t)x1, (uint32_t)y1, (uint32_t)(x2 - x1), (uint32_t)(y2 - y1) };
+	xfer_t t = { H(TRANSFER_TO_HOST_2D), r, (uint64_t)r.y * V.shadow_pitch + (uint64_t)r.x * 4, V.shadow_id, 0 };
+	flush_t fl = { H(RESOURCE_FLUSH), r, V.shadow_id, 0 };
+	if (V.cur_on) {
+		cursor_t none = { H(UPDATE_CURSOR), 0, 0, 0, 0, 0, 0, 0, 0 };
+		cursor_cmd(&none, 0);
+		V.cur_on = 0;
+	}
+	vgpu_reap();
+	if (V.scan_id != V.shadow_id) {
+		uint32_t was = V.scan_id;
+		if (scanout(V.shadow_id, 1)) { V.scan_id = was; vgpu_ring_now(); return -1; }
+		V.console_took = 1;
+	}
+	int full = cmd(&t, sizeof(t), 1) || cmd(&fl, sizeof(fl), 1);
+	vgpu_ring_now();
+	return full ? -1 : 0;
 }
 
 static int set_mode(uint32_t w, uint32_t h, drm_fw_fb_t *fb)
@@ -499,7 +524,7 @@ static drm_display_t virtio_display = {
 	.flip = flip, .flip_firmware = flip_firmware, .flip_landed = flip_landed,
 	.release = release, .tick = tick, .debug = debug, .driver = driver,
 	.modes = modes, .set_mode = set_mode, .damage = damage, .fetch = vgpu_fetch,
-	.cursor = cursor, .cursor_move = cursor_move,
+	.cursor = cursor, .cursor_move = cursor_move, .console = console,
 };
 
 /* ── probe ────────────────────────────────────────────────────── */

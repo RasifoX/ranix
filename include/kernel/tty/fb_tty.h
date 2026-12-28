@@ -24,6 +24,17 @@ void fb_tty_get_cursor(int *col, int *row);
 void fb_tty_get_font(int *w, int *h);     /* one cell in pixels */
 void fb_tty_set_cover(int on);            /* the boot screen owns the pixels (splash.c) */
 int  fb_tty_get_cover(void);
+
+/* A display that shows memory of its own once a program has drawn on it, no longer
+ * the firmware's framebuffer: the text goes there too, 32 bits a pixel, and show is
+ * told what changed (x2, y2 exclusive). It may sleep unless last is set: then nothing
+ * else runs any more (a panic). Not 0: not now, it is asked again. */
+typedef struct {
+	u8 *mem;
+	u32 pitch, width, height;
+	int (*show)(u32 x1, u32 y1, u32 x2, u32 y2, int last);
+} fb_mirror_t;
+void fb_tty_mirror(const fb_mirror_t *m);        /* NULL: none; the old memory is not written after this */
 const u8 *fb_tty_glyph(u32 cp);           /* 8x16 bitmap, one byte a row */
 
 /* Virtual terminals tty1..FB_TTY_VTS, as many as Linux has: each gets its own

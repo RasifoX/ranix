@@ -125,6 +125,9 @@ long.
 .BI ranix.fontscale= N
 Console font scale 1 to 3; default 1 below 2560x1440, 2 from there.
 .TP
+.BI vt.global_cursor_default= 0
+The text consoles show no cursor until a program asks for one, as on Linux.
+.TP
 .BI ranix.fb_pitch= BYTES
 Bytes from one row of pixels to the next in the screen's memory, when the boot
 loader's number is wrong: every line of text is then torn sideways into stripes.

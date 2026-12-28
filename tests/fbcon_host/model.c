@@ -121,8 +121,54 @@ static void guards(void)
 	for (u32 y = 0; y < scr.height; y++) for (u32 x = used; x < scr.pitch; x++) if (mem[GUARD + y * scr.pitch + x] != 0xEE) FAIL("written past row %u's pixels", y);
 }
 
+/* a display with memory of its own (fb_tty_mirror): mir is what the console writes,
+ * glass what the display was told of, and so shows */
+static fb_mirror_t mir;
+static u32 *glass;
+static int told_last;
+
+static int glass_show(u32 x1, u32 y1, u32 x2, u32 y2, int last)
+{
+	if (depth || irqs_off) FAIL("the display told under a lock");
+	if (_graphics || _covered) FAIL("the display told of text while someone else has it");
+	if (x1 >= x2 || y1 >= y2 || x2 > mir.width || y2 > mir.height) FAIL("told of %u,%u to %u,%u", x1, y1, x2, y2);
+	if (!last && rnd(5) == 0) return -1;
+	told_last = last;
+	for (u32 y = y1; y < y2; y++) memcpy(glass + y * mir.width + x1, mir.mem + y * mir.pitch + x1 * 4, (x2 - x1) * 4);
+	return 0;
+}
+
+static void drain(void) { do fb_tty_drain(); while (_due); }
+
+/* the glass has the screen's text at its top left, black around it */
+static void glass_check(const char *when)
+{
+	if (!M.m.show) return;
+	for (u32 y = 0; y < mir.height; y++) {
+		for (u32 x = 0; x < mir.width; x++) {
+			u32 want = x < scr.width && y < scr.height ? *(u32 *)(mem + GUARD + y * scr.pitch + x * 4) : 0;
+			if (glass[y * mir.width + x] != want) FAIL("%s: the display's pixel %u,%u is %x, not %x", when, x, y, glass[y * mir.width + x], want);
+		}
+		for (u32 x = mir.width * 4; x < mir.pitch; x++) if (mir.mem[y * mir.pitch + x] != 0xEE) FAIL("written past the mirror's row %u", y);
+	}
+}
+
+static void mirror_new(void)
+{
+	fb_tty_mirror(NULL);
+	host_free(mir.mem); host_free(glass);
+	mir.width = 1 + rnd(2 * scr.width); mir.height = 1 + rnd(2 * scr.height); mir.pitch = mir.width * 4 + 4 * rnd(9);
+	mir.mem = host_alloc(mir.pitch * mir.height); glass = host_alloc(mir.width * mir.height * 4);
+	memset(mir.mem, 0xEE, mir.pitch * mir.height);
+	mir.show = glass_show;
+	fb_tty_mirror(&mir);
+	if (!M.m.show && scr.depth == 32 && !scr.blue_shift) FAIL("the mirror was not taken");
+}
+
 static void garbage(void)   /* only where pixels are */
 {
+	for (u32 y = 0; mir.mem && y < mir.height; y++) for (u32 x = 0; x < mir.width; x++)
+		((u32 *)(mir.mem + y * mir.pitch))[x] = glass[y * mir.width + x] = rnd(1u << 24);
 	u32 used = scr.width * ((scr.depth + 7) / 8);
 	for (u32 y = 0; y < scr.height; y++) for (u32 x = 0; x < used; x++) mem[GUARD + y * scr.pitch + x] = (u8)rnd(256);
 }
@@ -143,13 +189,15 @@ static void steps(u32 n)
 static void check(const char *when)
 {
 	if (_graphics || _covered) return;
-	fb_tty_drain();
+	drain();
 	if (draw_step()) FAIL("%s: not all drawn", when);
+	glass_check(when);
 	memcpy(before, mem, mem_n);
 	fb_tty_set_graphics(1);
 	garbage();
 	fb_tty_set_graphics(0);
-	fb_tty_drain();
+	drain();
+	glass_check(when);
 	u32 rows;
 	size_t n = changed(before, mem, &rows);
 	if (n) FAIL("%s: %lu bytes in %u rows differ from a repaint", when, (unsigned long)n, rows);
@@ -180,7 +228,7 @@ static void setup(void)
 	garbage();
 	scr.fb = mem + GUARD;
 	/* as at power on */
-	memset(vcs, 0, sizeof(vcs)); memset(&D, 0, sizeof(D)); memset(_dirty, 0, sizeof(_dirty));
+	memset(vcs, 0, sizeof(vcs)); memset(&D, 0, sizeof(D)); memset(&M, 0, sizeof(M)); memset(_dirty, 0, sizeof(_dirty));
 	A = V = &vcs[1]; _dirty_all = _repaint = _due = _graphics = _covered = _blink_ticks = 0; _blink_state = 1; sync_draw = 1; con_total = 0;
 	fb_tty_init(&scr);
 	if (!_fb) FAIL("no console");
@@ -191,7 +239,8 @@ static void done(void)
 {
 	for (int i = 0; i <= FB_TTY_VTS; i++) if (vcs[i].cells) host_free(vcs[i].cells);
 	host_free(D.shown); host_free(D.want); host_free(D.line);
-	host_free(mem); host_free(before);
+	host_free(mem); host_free(before); host_free(mir.mem); host_free(glass);
+	memset(&mir, 0, sizeof(mir)); glass = NULL;
 }
 
 static void output(void)
@@ -268,6 +317,7 @@ static void run(void)
 		case 3: for (u32 n = rnd(3 * TIMER_HZ); n; n--) { kernel_ticks++; fb_tty_tick(); } break;
 		case 4: if (rnd(4) == 0) fb_tty_clear(); break;
 		case 5: check("midway"); break;
+		case 6: if (rnd(3) == 0) mirror_new(); else output(); break;
 		case 7: if (rnd(4) == 0) clears(); else line_cost(); break;
 		case 8: case 9: steps(rnd(400)); break;
 		default: output(); break;
@@ -287,6 +337,9 @@ static void run(void)
 	fb_tty_clear();
 	fb_tty_kernel_write("  RANIX kernel panic\n", 21, 1);
 	if (draw_step()) FAIL("a panic line waits to be drawn");
+	if (M.m.show && !told_last) FAIL("the display was not told of the panic");
+	told_last = 0;
+	glass_check("panic");
 	check("panic");
 	done();
 }

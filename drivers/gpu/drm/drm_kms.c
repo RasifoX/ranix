@@ -133,12 +133,40 @@ static struct {
 } K;
 
 
+/* The kernel's text, in the copy target. last: a panic, nobody holds the lock who
+ * will let go of it. */
+static int console_show(u32 x1, u32 y1, u32 x2, u32 y2, int last)
+{
+	int r = 0;
+	if (last) {       /* nobody asks again after this: a device that is behind gets a moment */
+		uint64_t end = drm_now_ns() + 50000000ULL;
+		while ((r = K.hw->console((int)x1, (int)y1, (int)x2, (int)y2)) && drm_now_ns() < end) cpu_relax();
+		return r;
+	}
+	mutex_lock(&drm_lock);
+	/* while we waited a program may have taken the screen, or changed its size: all is drawn anew after that */
+	if (!fb_tty_get_graphics() && !fb_tty_get_cover() && x2 <= K.w && y2 <= K.h)
+		r = K.hw->console((int)x1, (int)y1, (int)x2, (int)y2);
+	mutex_unlock(&drm_lock);
+	return r;
+}
+
+/* From the first picture on, a back end with a copy target of its own no longer
+ * shows the firmware's memory, where the text console draws. */
+static void console_mirror(void)
+{
+	if (!K.hw || !K.hw->console) return;
+	fb_mirror_t m = { K.fbmem, K.fbpitch, K.w, K.h, console_show };
+	fb_tty_mirror(&m);
+}
+
 static void console_off(void)
 {
 	if (K.kd_taken) return;
 	K.kd_prev = fb_tty_get_graphics();
 	fb_tty_set_graphics(1);
 	K.kd_taken = 1;
+	console_mirror();
 }
 
 static void console_back(void)
@@ -146,6 +174,7 @@ static void console_back(void)
 	if (!K.kd_taken) return;
 	K.kd_taken = 0;
 	if (!K.kd_prev) fb_tty_set_graphics(0);    /* text mode before: it repaints itself */
+	else if (!fb_tty_get_graphics()) console_mirror();   /* another terminal is in front: its text again, over what the program left */
 }
 
 /* state for /sys/class/drm/ranix_flip (after the 0/1 line) */
@@ -802,10 +831,12 @@ static int mode_switch(uint32_t w, uint32_t h)
 	uint32_t *row = kmalloc((size_t)w * 4);
 	if (!row) return -ENOMEM_;
 	drm_fw_fb_t fw;
-	if (K.hw->set_mode(w, h, &fw)) { kfree(row); return -EINVAL_; }
+	if (K.hw->console) fb_tty_mirror(NULL);        /* its memory goes */
+	if (K.hw->set_mode(w, h, &fw)) { console_mirror(); kfree(row); return -EINVAL_; }
 	kfree(K.row);
 	K.row = row;
 	K.w = fw.w; K.h = fw.h; K.fbpitch = fw.pitch; K.fbmem = fw.mem;
+	console_mirror();
 	K.fb_packed = 0;                               /* a back end's own buffer is 32-bit */
 	K.hw_scan = 0;
 	struct drm_mode_modeinfo ml[MAX_MODES];       /* GETCRTC reports the listed mode */

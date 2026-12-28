@@ -244,6 +244,8 @@ typedef struct {
 	int  (*cursor)(drm_gem_t *o, uint32_t w, uint32_t h, uint32_t pitch, int32_t x, int32_t y);
 	                                           /* 0: the hardware shows it (o NULL: hides it) */
 	void (*cursor_move)(int32_t x, int32_t y);
+	int  (*console)(int x1, int y1, int x2, int y2);   /* the kernel's text is in the copy target and changed there: put
+	                                            * that on the screen, whatever is on it. Never sleeps; not 0: no room, again later */
 } drm_display_t;
 const drm_display_t *drm_display(void);         /* NULL: firmware framebuffer only */
 const drm_display_t *intel_display_probe(const drm_fw_fb_t *fb, struct drm_mode_modeinfo *mode,

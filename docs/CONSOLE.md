@@ -55,7 +55,7 @@ serial line mirrors the one in front. Alt+F1 to Alt+F6 switch.
 | `VT_GETSTATE` | the VT in front; state bit 0 and a bit for each VT in use |
 | `VT_ACTIVATE` | 1-63 brings it in front, made if it was not there; 0 or above 63 `ENXIO` |
 | `VT_WAITACTIVE` | returns once that VT is in front, `EINTR` on a signal |
-| `VT_GETMODE` / `VT_SETMODE` | kept, `VT_AUTO` or `VT_PROCESS` with its signals; see the limit below |
+| `VT_GETMODE` / `VT_SETMODE` | kept, `VT_AUTO` or `VT_PROCESS` with its signals; handed over as described below |
 | `VT_RELDISP` | `VT_ACKACQ` accepted under `VT_PROCESS`; anything else `EINVAL` (nothing pending) |
 | `VT_DISALLOCATE` | 0 succeeds (frees nothing), 1 `EBUSY`, above 63 `ENXIO` |
 | `VT_GETHIFONTMASK` | 0 (256-glyph font) |
@@ -67,43 +67,7 @@ serial line mirrors the one in front. Alt+F1 to Alt+F6 switch.
 `tty0`. `/proc/consoles` has the same consoles in Linux's format, the preferred one
 first and marked `C`.
 
-The limit: while a program owns the pixels (`KD_GRAPHICS`: an X server, a
-compositor), switching to another VT is refused (`EBUSY`, and Alt+Fn does
-nothing). There is one graphics owner and no `VT_PROCESS` hand-over yet, so a
-switch would draw text over its screen. The rest of the plan below (steps 3's
-`VT_PROCESS` release and acquire, per-VT keyboard modes) is what lifts it.
-
-## What is left of the VT plan
-
-1. **A `vc` structure per VT.** Split today's single `tty0` in
-   `tty_core.c` into `struct vc[MAX_NR_CONSOLES]` allocated on first open
-   (Linux's `vc_allocate`): each with its own line discipline state (input
-   ring, line buffer, termios, foreground process group, session), its own
-   screen buffer (cells and attributes, cursor, scroll region, the escape
-   parser's state now in `fb_tty.c`), and its own keyboard state (mode,
-   LEDs, dead key; the keymaps stay shared as on Linux). The device numbers
-   are already right: 4:N is VT N, 4:0 and 5:1 follow the foreground one.
-2. **Drawing only the foreground VT.** `fb_tty.c` renders from the active
-   vc's cells; a write to a background VT only updates its cells. Switching
-   redraws the whole screen from the new vc (the shadow buffer already
-   exists for the desktop cover).
-3. **Switching.** `VT_ACTIVATE` and the keymap's `KT_CONS` keysyms
-   (Alt+F1 to Alt+F6, already in the built-in maps) call one
-   `vt_switch(n)`: under `VT_AUTO` switch at once; under `VT_PROCESS` send
-   `relsig` to the owner and wait for `VT_RELDISP 1` (refusal: `VT_RELDISP
-   0`), then switch and send `acqsig` to the new owner, as Linux's
-   `complete_change_console`; a `KD_GRAPHICS` VT is never redrawn by the
-   kernel. `VT_WAITACTIVE` sleeps on a wait queue the switch wakes.
-   `VT_OPENQRY` then answers the first VT nobody has open.
-4. **Input routing.** Keys go to the foreground vc only; `K_OFF` on the
-   compositor's VT stops tty input there while another VT switched to keeps
-   its own mode.
-5. **Tests.** Two VTs with different termios and keyboard modes, a switch
-   under `VT_PROCESS` with signals and refusal, `VT_WAITACTIVE` woken by a
-   switch, output to a background VT not reaching the screen, and Alt+Fn
-   switching with a scancode injected through `/dev/input/rawkbd`; each
-   compared with Linux's answers.
-
-What it unblocks: getty on tty1-6 as Debian's systemd sets it up, X on its
-own VT with the text console a key press away, and `chvt`/`openvt`/
-`deallocvt` as on Linux.
+A program that owns the pixels (`KD_GRAPHICS`: an X server, a compositor) hands
+them over when another VT is brought in front, under `VT_PROCESS`, and gets them
+back with its VT. A display that shows memory of its own once a program has drawn
+on it (virtio-gpu) shows the text there too, a panic over a desktop included.

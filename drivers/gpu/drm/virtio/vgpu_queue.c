@@ -132,6 +132,14 @@ static void call_host(uint32_t queues)
 void vgpu_ring(void) { if (__atomic_load_n(&unrung, __ATOMIC_ACQUIRE)) call_host(CTRL); }
 void vgpu_ring_cursor(void) { call_host(CURSOR); }
 
+void vgpu_ring_now(void)
+{
+	uint64_t f = spin_lock_irq(&vgpu.lock);
+	announce();
+	spin_unlock_irq(&vgpu.lock, f);
+	ring(CTRL);
+}
+
 /* ── interrupts only while somebody waits ─────────────────────── */
 
 static int waited_for(void) { return vgpu.want > vgpu.tl.done || vgpu.expected || nsleep; }

@@ -221,6 +221,12 @@ static struct {
     u8     *line;             /* one row of pixels, as the screen wants them */
 } D;
 
+/* the display's own memory (fb_tty_mirror), and what was drawn there since show; under pix_lock */
+static struct {
+    fb_mirror_t m;            /* show NULL: there is none */
+    u32 x1, y1, x2, y2;       /* x1 >= x2: nothing */
+} M;
+
 static wait_queue_t draw_wq = WAIT_QUEUE_INIT;
 static volatile int sync_draw = 1;       /* no thread: whoever writes draws */
 
@@ -234,9 +240,31 @@ static u32 px(u32 rgb)
     return (r >> 3) << _fb->red_shift | (g >> (8 - gb)) << _fb->green_shift | (b >> 3) << _fb->blue_shift;
 }
 
+/* PIX HELD: pixels x to x2 of the mirror's row y: from src, or black */
+static void mirror_line(u32 x, u32 x2, u32 y, const u8 *src)
+{
+    if (x2 > M.m.width) x2 = M.m.width;
+    if (!M.m.show || y >= M.m.height || x >= x2) return;
+    u8 *to = M.m.mem + (size_t)y * M.m.pitch + (size_t)x * 4;
+    if (src) memcpy(to, src, (size_t)(x2 - x) * 4);
+    else memset(to, 0, (size_t)(x2 - x) * 4);
+    if (M.x1 >= M.x2) { M.x1 = x; M.x2 = x2; M.y1 = y; M.y2 = y + 1; return; }
+    if (x < M.x1) M.x1 = x;
+    if (x2 > M.x2) M.x2 = x2;
+    if (y < M.y1) M.y1 = y;
+    if (y >= M.y2) M.y2 = y + 1;
+}
+
+/* PIX HELD: how many pixel rows there are to keep in order */
+static u32 all_rows(void)
+{
+    return M.m.show && M.m.height > _fb->height ? M.m.height : _fb->height;
+}
+
 /* PIX HELD: n bytes of D.line to pixel x of pixel row y */
 static void line_out(u32 x, u32 y, size_t n)
 {
+    mirror_line(x, x + (u32)n / 4, y, D.line);
     memcpy((u8 *)_fb->fb + (size_t)y * _fb->pitch + (size_t)x * ((_fb->depth + 7) / 8), D.line, n);
 }
 
@@ -273,9 +301,12 @@ static void draw_line(void)
 static void edge_line(void)
 {
     u32 x = D.edge < _rows * FONT_H ? _cols * FONT_W : 0;
-    size_t n = (size_t)(_fb->width - x) * ((_fb->depth + 7) / 8);
-    memset(D.line, 0, n);
-    line_out(x, D.edge, n);
+    if (D.edge < _fb->height) {
+        size_t n = (size_t)(_fb->width - x) * ((_fb->depth + 7) / 8);
+        memset(D.line, 0, n);
+        line_out(x, D.edge, n);
+    }
+    mirror_line(x, M.m.width, D.edge, NULL);
     D.edge++;
 }
 
@@ -288,7 +319,7 @@ static int next_row(void)
         _repaint = 0;
         _dirty_all = 1;
         memset(D.shown, 0xFF, (size_t)_rows * _cols * sizeof(cell_t));
-        D.edge = _cols * FONT_W < _fb->width ? 0 : _rows * FONT_H;
+        D.edge = _cols * FONT_W < _fb->width || (M.m.show && _cols * FONT_W < M.m.width) ? 0 : _rows * FONT_H;
         D.cur_row = NO_ROW;
     }
     if (_dirty_all) {
@@ -332,11 +363,51 @@ static int draw_step(void)
     if (more) {
         if (D.y < FONT_H) draw_line();
         else if (next_row()) ;
-        else if (D.edge < _fb->height) edge_line();
+        else if (D.edge < all_rows()) edge_line();
         else more = 0;
     }
     spin_unlock_irq(&pix_lock, f);
     return more;
+}
+
+/* No lock held: the display told what was drawn in its memory. 0: it did not take it. */
+static int mirror_show(void)
+{
+    uint64_t f = spin_lock_irq(&pix_lock);
+    u32 x1 = M.x1, y1 = M.y1, x2 = M.x2, y2 = M.y2;
+    int (*show)(u32, u32, u32, u32, int) = M.m.show;
+    int ours = show && x1 < x2 && !_graphics && !_covered;   /* else all of it is drawn anew when the screen comes back */
+    M.x1 = M.x2 = 0;
+    spin_unlock_irq(&pix_lock, f);
+    if (!ours || show(x1, y1, x2, y2, sync_draw) == 0) return 1;
+    f = spin_lock_irq(&pix_lock);
+    if (M.x1 >= M.x2) { M.x1 = x1; M.y1 = y1; M.x2 = x2; M.y2 = y2; }
+    else {
+        if (x1 < M.x1) M.x1 = x1;
+        if (y1 < M.y1) M.y1 = y1;
+        if (x2 > M.x2) M.x2 = x2;
+        if (y2 > M.y2) M.y2 = y2;
+    }
+    if (M.x2 > M.m.width) M.x2 = M.m.width;          /* it may be another display memory by now */
+    if (M.y2 > M.m.height) M.y2 = M.m.height;
+    if (M.y1 >= M.y2) M.x1 = M.x2 = 0;
+    spin_unlock_irq(&pix_lock, f);
+    return 0;
+}
+
+void fb_tty_mirror(const fb_mirror_t *m)
+{
+    uint64_t f = spin_lock_irq(&pix_lock);
+    if (m && _fb && _fb->depth == 32 && _fb->red_shift == 16 && _fb->green_shift == 8 && !_fb->blue_shift) M.m = *m;
+    else memset(&M.m, 0, sizeof(M.m));
+    M.x1 = M.x2 = 0;
+    int text = !_graphics && !_covered;
+    spin_unlock_irq(&pix_lock, f);
+    if (!_fb || !m || !text) return;
+    f = spin_lock_irq(&fb_tty_lock);
+    _repaint = 1;
+    spin_unlock_irq(&fb_tty_lock, f);
+    fb_tty_flush();
 }
 
 /* What has changed until now, to the screen: what is left of the round under way
@@ -345,9 +416,9 @@ static int draw_step(void)
 static void draw_now(void)
 {
     _due = 0;
-    u32 n = 4 * (_fb->height + _rows);
+    u32 n = 4 * (all_rows() + _rows);
     while (n && draw_step()) n--;
-    if (!n) _due = 1;
+    if (!mirror_show() || !n) _due = 1;
 }
 
 /* LOCK HELD: there is something to draw. The cursor may have moved: the row it
@@ -751,13 +822,15 @@ static u32 pick_scale(const fb_info_t *fb)
     return (fb->width >= 2560 && fb->height >= 1440) ? 2 : 1;
 }
 
+static int cursor_default = 1;               /* vt.global_cursor_default=0: none until a program shows it, as on Linux */
+
 /* LOCK HELD: a fresh VT's state around the memory of its cells and map */
 static void vc_setup(vc_t *v, void *mem)
 {
     v->cells = mem;
     v->map = (u16 *)(v->cells + (size_t)_rows * _cols);
     v->cur_col = 0; v->cur_row = 0;
-    v->cursor_visible = 1;
+    v->cursor_visible = cursor_default;
     v->cur_fg = v->def_fg; v->cur_bg = v->def_bg; v->bold = 0;
     v->esc_state = ESC_NONE; v->csi_n = 0; v->csi_private = 0;
     v->u8_state = 0; v->u8_cp = 0;
@@ -769,6 +842,8 @@ static void *vc_mem(void) { return kmalloc(((size_t)_cols * sizeof(cell_t) + siz
 
 void fb_tty_init(fb_info_t *fb)
 {
+    char arg[4];
+    if (cmdline_get("vt.global_cursor_default", arg, sizeof(arg)) && arg[0] == '0') cursor_default = 0;
     _scale = pick_scale(fb);
     _fb    = fb;
     _cols  = fb->width  / FONT_W;

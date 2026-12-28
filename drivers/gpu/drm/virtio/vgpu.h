@@ -111,6 +111,7 @@ void    vgpu_payload_free(vpayload_t *p);                  /* what was not added
 int     vgpu_send(vcmd_t *c, uint32_t req_len, drm_fence_t *f);
 void    vgpu_ring(void);
 void    vgpu_ring_cursor(void);
+void    vgpu_ring_now(void);                               /* from here, not by the thread: a panic's too */
 int     vgpu_call(vcmd_t *c, uint32_t req_len, void *resp, uint32_t resp_len);   /* send, sleep for the answer (copied to resp, up to 4096 bytes); 0 or -errno */
 drm_fence_t *vgpu_fence(void);                             /* a new one for vgpu_send, NULL: no memory */
 void    vgpu_reap(void);                                   /* take what the host has finished; any context */
@@ -152,6 +153,7 @@ typedef struct {
 	uint64_t shadow_phys;
 	int      shadow_order;
 	uint32_t scan_id;                  /* resource on screen 0, 0 = none yet */
+	int      console_took;             /* the text console put the shadow there over a program's buffer once */
 	volatile uint32_t flip_sent, flip_shown;   /* flips given to the host, and shown by it */
 	uint32_t cur_id;                   /* 64x64 cursor resource */
 	uint8_t *cur_mem;
