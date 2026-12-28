@@ -45,7 +45,7 @@ cat > "$stage/control/control" <<EOF
 Package: ranix-kernel
 Version: $version-$rev
 Architecture: amd64
-Maintainer: RasifoX <RasifoX@users.noreply.github.com>
+Maintainer: Staz Labs <labs@stazlabs.com>
 Installed-Size: $(du -sk "$root" | cut -f1)
 Depends: grub-common, grub2-common, systemd, python3
 Section: kernel
