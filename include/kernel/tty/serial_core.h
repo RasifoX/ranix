@@ -129,6 +129,7 @@ int  serial_vhangup(void *tty);
 /* /sys/class/tty and /proc/tty/drivers: the i'th port, NULL past the last */
 const uart_port_t *serial_port_nth(int i);
 int  serial_consoles(char *buf, int size);      /* console/active: "tty0 ttyS0\n" */
+int  serial_proc_consoles(char *buf, int size); /* /proc/consoles: the preferred one first */
 int  serial_drivers(char *buf, int size);
 
 #endif

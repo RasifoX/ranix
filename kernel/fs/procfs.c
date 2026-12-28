@@ -1186,6 +1186,7 @@ typedef struct {
 #define PROC_F_STAT      5
 #define PROC_F_LOADAVG   6
 #define PROC_F_CMDLINE   7
+#define PROC_F_CONSOLES  263
 #define PROC_F_FILESYSTEMS 8
 #define PROC_F_MODULES   9
 #define PROC_F_SWAPS     15
@@ -1542,6 +1543,7 @@ static const struct {
 	{ "stat",     PROC_F_STAT     },
 	{ "loadavg",  PROC_F_LOADAVG  },
 	{ "cmdline",  PROC_F_CMDLINE  },
+	{ "consoles", PROC_F_CONSOLES },
 	{ "config.gz", PROC_F_CONFIGGZ },
 	{ "filesystems", PROC_F_FILESYSTEMS },
 	{ "modules",  PROC_F_MODULES  },
@@ -1874,6 +1876,7 @@ static int procfs_fill(procfs_inode_priv_t *pr, char *tmp, size_t sz)
 	case PROC_F_ASESS_TASKS:  n = fill_asess_tasks((uint64_t)pr->pid, tmp, sz); break;
 	case PROC_F_ASESS_DENIED: n = fill_asess_denied((uint64_t)pr->pid, tmp, sz); break;
 	case PROC_F_CMDLINE:  n = fill_cmdline(tmp,  sz); break;
+	case PROC_F_CONSOLES: n = serial_proc_consoles(tmp, sz); break;
 	case PROC_F_FILESYSTEMS: n = fill_proc_filesystems(tmp, sz); break;
 	case PROC_F_MODULES:  n = fill_modules(tmp,  sz); break;
 	case PROC_F_SWAPS:    n = fill_swaps(tmp,    sz); break;

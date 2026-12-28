@@ -307,8 +307,11 @@ else ifeq ($(ARCH),x86_64)
 endif
 
 # Auto-discovered: every .c in kernel/net is compiled (no textual-includes here).
-SRCS_NET = $(wildcard kernel/net/*.c)
-SRCS_ACPI = $(if $(filter x86_64,$(ARCH)),$(wildcard drivers/acpi/*.c) $(filter-out %/rsdump.c %/rsdumpinfo.c,$(wildcard drivers/acpi/acpica/*/*.c)))
+# in one order everywhere: wildcard alone sorts by the language of whoever builds, and the
+# order of the objects is part of the kernel a module is made for (its build id)
+files = $(sort $(wildcard $(1)))
+SRCS_NET = $(call files,kernel/net/*.c)
+SRCS_ACPI = $(if $(filter x86_64,$(ARCH)),$(call files,drivers/acpi/*.c) $(filter-out %/rsdump.c %/rsdumpinfo.c,$(call files,drivers/acpi/acpica/*/*.c)))
 
 # Optional filesystems: dropped from the build when CONFIG_FS_x != y (their
 # *_register() calls in vfs.c are #if IS_ENABLED(CONFIG_FS_x)-guarded so the
@@ -358,18 +361,18 @@ endif
 # (syscall_*.c) are #included by syscall.c and live in a subdir the kernel/*.c
 # glob doesn't reach. New files under kernel/{,fs,mm,lib,tty} are picked up
 # automatically — no hand-editing this list.
-SRCS_KERNEL = $(filter-out kernel/proc.c kernel/signal.c $(DOMAIN_GATED_OFF) $(MODULE_GATED_OFF),$(wildcard kernel/*.c)) \
-    $(filter-out $(FS_GATED_OFF),$(wildcard kernel/fs/*.c)) \
-    $(filter-out kernel/mm/mmu.c,$(wildcard kernel/mm/*.c)) \
-    $(wildcard kernel/lib/*.c) \
-    $(wildcard kernel/tty/*.c) \
+SRCS_KERNEL = $(filter-out kernel/proc.c kernel/signal.c $(DOMAIN_GATED_OFF) $(MODULE_GATED_OFF),$(call files,kernel/*.c)) \
+    $(filter-out $(FS_GATED_OFF),$(call files,kernel/fs/*.c)) \
+    $(filter-out kernel/mm/mmu.c,$(call files,kernel/mm/*.c)) \
+    $(call files,kernel/lib/*.c) \
+    $(call files,kernel/tty/*.c) \
     drivers/video/fbdev.c \
     drivers/video/backlight.c \
     drivers/video/scanout.c \
     drivers/block/zram.c \
     drivers/block/loop.c \
     drivers/block/dm.c \
-    $(wildcard drivers/gpu/drm/*.c drivers/gpu/drm/i915/*.c drivers/gpu/drm/virtio/*.c drivers/thermal/*.c drivers/platform/*.c) $(SRCS_ACPI) \
+    $(call files,drivers/gpu/drm/*.c drivers/gpu/drm/i915/*.c drivers/gpu/drm/virtio/*.c drivers/thermal/*.c drivers/platform/*.c) $(SRCS_ACPI) \
     drivers/input/input_core.c \
     drivers/input/input_dev.c \
     drivers/input/input_sysfs.c \
@@ -378,9 +381,9 @@ SRCS_KERNEL = $(filter-out kernel/proc.c kernel/signal.c $(DOMAIN_GATED_OFF) $(M
 
 # Sound: /dev/dsp alone, or with CONFIG_SND the core with ALSA's devices and its drivers
 ifeq ($(CONFIG_SND),y)
-    SRCS_SOUND = $(wildcard drivers/sound/snd_*.c)
+    SRCS_SOUND = $(call files,drivers/sound/snd_*.c)
     ifeq ($(ARCH),x86_64)
-        SRCS_SOUND += $(wildcard drivers/sound/hda_*.c)
+        SRCS_SOUND += $(call files,drivers/sound/hda_*.c)
     endif
 else ifeq ($(ARCH),x86_64)
     SRCS_SOUND = drivers/sound/hda.c

@@ -30,6 +30,8 @@ extern struct poll_src vt_switch_src;   /* told of each */
 int  tty_is_vt(const void *obj);
 int  tty_vt_of(const void *obj);   /* the VT obj is the line discipline of, 0 none */
 void tty_vt_flush_input(int n);    /* drop VT n's unread input (KDSKBMODE) */
+int  tty_vt_made(int n);           /* VT n (1..FB_TTY_VTS) was opened, or is in front */
+const char *tty_vt_name(int n);    /* "tty5" */
 int  tty_vt_unused(void);         /* VT_OPENQRY: first VT nobody has open, -1 none */
 int  tty_vt_used_mask(void);      /* bit n: VT n open now */
 int  vt_switch(int n);            /* bring VT n in front (VT_ACTIVATE, Alt+Fn) */  /* one of the VTs' ttys (a controlling terminal on the console) */

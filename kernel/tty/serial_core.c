@@ -9,6 +9,8 @@
  * and tx_lock the output queue, both also taken in the interrupt. */
 #include <kernel/tty/serial_core.h>
 #include <kernel/tty/tty_core.h>
+#include <kernel/tty/fb_tty.h>
+#include <kernel/kout.h>
 #include <kernel/termios_abi.h>
 #include <kernel/capabilities.h>
 #include <kernel/cmdline.h>
@@ -65,30 +67,53 @@ static int is_vt_name(const char *s)
 	return 1;
 }
 
-int serial_consoles(char *buf, int size)
+/* The kernel's consoles in the order console= first names them, the screen when
+ * it names none; the last is the preferred one, /dev/console. How many. */
+#define CONSOLES_MAX 8
+static int console_names(char names[CONSOLES_MAX][16])
 {
 	const char *s = cmdline_str();
-	char name[16], seen[64] = "";
 	uint32_t baud;
 	int n = 0;
-	while (s && next_console(&s, name, sizeof name, &baud)) {
-		int l = (int)strlen(name);
-		if (!port_named(name) && !is_vt_name(name)) continue;
-		if (strcmp(name, "tty") == 0) continue;
-		char key[20];
-		key[0] = ' ';
-		memcpy(key + 1, name, (size_t)l);
-		key[l + 1] = ' ';
-		key[l + 2] = '\0';
-		if (strstr(seen, key) || strlen(seen) + (size_t)l + 3 > sizeof seen || n + l + 2 > size) continue;
-		memcpy(seen + strlen(seen), key, (size_t)l + 3);
-		if (n) buf[n++] = ' ';
-		memcpy(buf + n, name, (size_t)l);
-		n += l;
+	while (s && n < CONSOLES_MAX && next_console(&s, names[n], sizeof names[n], &baud)) {
+		int i = 0;
+		if ((!port_named(names[n]) && !is_vt_name(names[n])) || strcmp(names[n], "tty") == 0) continue;
+		while (i < n && strcmp(names[i], names[n]) != 0) i++;
+		if (i == n) n++;
 	}
-	if (!n) { memcpy(buf, "tty0", 4); n = 4; }   /* none given: the screen */
-	buf[n++] = '\n';
+	if (!n) memcpy(names[n++], "tty0", 5);
 	return n;
+}
+
+int serial_consoles(char *buf, int size)
+{
+	char names[CONSOLES_MAX][16];
+	int count = console_names(names);
+	kout_t o;
+	kout_init(&o, buf, (size_t)size);
+	for (int i = 0; i < count; i++) kout_f(&o, "%s%c", names[i], i + 1 < count ? ' ' : '\n');
+	return (int)o.len;
+}
+
+/* As Linux writes them: what the console can do (never read by the kernel itself,
+ * so "-W", and U: it can be written to in a panic), its state (E enabled, C the
+ * preferred one, p gets the log) and the terminal behind it. Plymouth reads the C. */
+int serial_proc_consoles(char *buf, int size)
+{
+	char names[CONSOLES_MAX][16];
+	int count = console_names(names);
+	kout_t o;
+	kout_init(&o, buf, (size_t)size);
+	for (int i = count - 1; i >= 0; i--) {
+		const uart_port_t *p = port_named(names[i]);
+		unsigned minor = p ? (unsigned)p->minor : 0;
+		if (!p) {
+			for (const char *d = names[i] + 3; *d; d++) minor = minor * 10 + (unsigned)(*d - '0');
+			if (!minor) minor = (unsigned)fb_tty_active();
+		}
+		kout_f(&o, "%-20s -W%c (E%c p   ) %4u:%u\n", names[i], p ? '-' : 'U', i == count - 1 ? 'C' : ' ', p ? (unsigned)p->major : 4u, minor);
+	}
+	return (int)o.len;
 }
 
 /* ---- registration ---- */

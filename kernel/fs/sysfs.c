@@ -1830,7 +1830,7 @@ static int sysfs_class_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out
 }
 
 /* ── /sys/class/tty: the console's terminals, as Linux names them ─
- * console (5:1), tty (5:0), tty0 (4:0, the foreground VT), tty1..tty6 (4:N),
+ * console (5:1), tty (5:0), tty0 (4:0, the foreground VT), tty1..tty63 (4:N),
  * ptmx (5:2), and the serial ports. console/active says which terminals the
  * kernel's console is on (console=, "tty0" without one) and tty0/active the
  * foreground VT. systemd's
@@ -1844,7 +1844,6 @@ static const char *sysfs_tty_at(int i, unsigned *maj, unsigned *min)
 {
 	static const struct { const char *name; uint8_t maj, min; } fixed[] = {
 		{ "console", 5, 1 }, { "tty", 5, 0 }, { "ptmx", 5, 2 }, { "tty0", 4, 0 },
-		{ "tty1", 4, 1 }, { "tty2", 4, 2 }, { "tty3", 4, 3 }, { "tty4", 4, 4 }, { "tty5", 4, 5 }, { "tty6", 4, 6 },
 	};
 	const int n = (int)(sizeof fixed / sizeof fixed[0]);
 	if (i < 0) return NULL;
@@ -1853,7 +1852,13 @@ static const char *sysfs_tty_at(int i, unsigned *maj, unsigned *min)
 		if (min) *min = fixed[i].min;
 		return fixed[i].name;
 	}
-	const uart_port_t *p = serial_port_nth(i - n);
+	if (i < n + FB_TTY_VTS) {
+		int v = i - n + 1;
+		if (maj) *maj = 4;
+		if (min) *min = (unsigned)v;
+		return tty_vt_name(v);
+	}
+	const uart_port_t *p = serial_port_nth(i - n - FB_TTY_VTS);
 	if (!p) return NULL;
 	if (maj) *maj = p->major;
 	if (min) *min = p->minor;

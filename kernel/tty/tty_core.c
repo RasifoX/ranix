@@ -8,6 +8,7 @@
 #include <kernel/tty/serial_core.h>
 #include <kernel/tty/splash.h>
 #include <kernel/kprintf.h>
+#include <kernel/lib/kfmt.h>
 #include <drivers/serial/uart.h>
 #include <kernel/fs/devfs.h>
 #include <kernel/proc.h>
@@ -66,7 +67,7 @@ typedef struct {
     int      vt;               /* 1..FB_TTY_VTS */
 } tty_t;
 
-/* VT 1's line discipline, from boot; tty2..tty6 get theirs on first open
+/* VT 1's line discipline, from boot; tty2..tty63 get theirs on first open
  * (as Linux's vc_allocate), each with its own input, termios and foreground
  * group. Keys go to the one in front. One shared line before this: Alpine's
  * six gettys (inittab tty1..tty6) read the same keys, each a few of them. */
@@ -110,6 +111,15 @@ static tty_t *vt_tty(int n)
     spin_unlock_irq(&vts_lock, f);
     if (had) { kfree(t); return had; }
     return t;
+}
+
+static char vt_names[FB_TTY_VTS + 1][6];   /* "tty1".."tty63", for as long as the kernel runs */
+const char *tty_vt_name(int n) { return vt_names[n]; }
+
+/* Has VT n been opened since boot, or is it in front? VT 1 always */
+int tty_vt_made(int n)
+{
+    return n == fb_tty_active() || __atomic_load_n(&vts[n], __ATOMIC_ACQUIRE) != NULL;
 }
 
 /* the VT in front: where the keys go, what /dev/tty0 and /dev/console open */
@@ -328,11 +338,11 @@ int tty_vt_unused(void)
     return -1;
 }
 
-/* VT_GETSTATE's v_state: bit n for each VT in use */
+/* VT_GETSTATE's v_state, 16 bits: bit n for each of VTs 1 to 15 in use, as on Linux */
 int tty_vt_used_mask(void)
 {
     int m = 0;
-    for (int i = 1; i <= FB_TTY_VTS; i++)
+    for (int i = 1; i <= 15; i++)
         if (__atomic_load_n(&vt_opens[i], __ATOMIC_ACQUIRE)) m |= 1 << i;
     return m;
 }
@@ -948,12 +958,15 @@ void tty_core_init(void)
 {
     devfs_register_device("tty",     S_IFCHR | 0666, 0x0500, &ctty_dev_fops);
     devfs_register_device("console", S_IFCHR | 0600, 0x0501, &tty_fops);
-    /* tty0 is the console itself (its keystrokes, its screen): root only, like tty1-6 */
+    /* tty0 is the console itself (its keystrokes, its screen): root only, like tty1-63 */
     devfs_register_device("tty0",    S_IFCHR | 0620, 0x0400, &tty_fops);
-    /* /dev/tty1..tty6: the virtual terminals, each its own screen and line */
-    static const char *vtn[] = { "tty1","tty2","tty3","tty4","tty5","tty6" };
-    for (int i = 0; i < FB_TTY_VTS; i++)
-        devfs_register_device(vtn[i], S_IFCHR | 0620, 0x0400 | (i + 1), &tty_fops);
+    /* /dev/tty1..tty63: the virtual terminals, each its own screen and line. All
+     * the nodes are there from the start, as on Linux: Plymouth's shutdown screen
+     * opens tty63, and takes a serial port when it is missing */
+    for (int i = 1; i <= FB_TTY_VTS; i++) {
+        ksnprintf(vt_names[i], sizeof vt_names[i], "tty%d", i);
+        devfs_register_device(vt_names[i], S_IFCHR | 0620, 0x0400 | i, &tty_fops);
+    }
     vt_kbd_init();
     tick_register(tty_tick);
 }

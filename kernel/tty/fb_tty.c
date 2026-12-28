@@ -57,7 +57,7 @@ typedef u64 cell_t;
 #define CELL_INVERT  0xFFFFFFFFFFFFULL   /* the cursor: both colours turned */
 #define CELL_UNKNOWN (~0ULL)             /* on the screen: anything */
 
-/* One virtual terminal's screen (tty1 to tty6): its cells, cursor, colours and
+/* One virtual terminal's screen (tty1 to tty63): its cells, cursor, colours and
  * escape parser. Only the active one is drawn. A text row is found through
  * map, so a scroll, of the whole screen or of a region, moves numbers and
  * blanks the new rows; no text is copied. VT 1's cells are made at boot, the

@@ -4,7 +4,7 @@ The text console is what a machine without a desktop shows: the kernel's
 framebuffer text (`kernel/tty/fb_tty.c`), one line discipline
 (`kernel/tty/tty_core.c`), and the keyboard's translation
 (`kernel/tty/keyboard.c`). Programs reach it through `/dev/console`,
-`/dev/tty0` and `/dev/tty1` to `/dev/tty6`, and talk to it with the ioctls
+`/dev/tty0` and `/dev/tty1` to `/dev/tty63`, and talk to it with the ioctls
 Linux's `drivers/tty/vt/vt_ioctl.c` and `keyboard.c` answer
 (`kernel/tty/vt_ioctl.c`). `userspace/test_vtkbd.c` (suite check `c-vtkbd`)
 checks every answer below against numbers measured on Linux 5.15.
@@ -40,9 +40,9 @@ screen in `KD_GRAPHICS`, or took `VT_PROCESS`, and then exits gives them back:
 Linux leaves a crashed game's keyboard dead and its screen blank until someone
 types `kbd_mode -u` blind; Ranix restores the console when the owner is gone.
 
-## Virtual terminals: tty1 to tty6
+## Virtual terminals: tty1 to tty63
 
-`/dev/tty1` to `/dev/tty6` are six terminals, each with its own screen (a
+`/dev/tty1` to `/dev/tty63` are terminals made when first opened, each with its own screen (a
 shadow of the framebuffer, made on first use), cursor, colours, escape parser,
 input line, termios and foreground group. The one in front is drawn and gets
 the keys; a write to another only changes its own screen. `/dev/tty0` and
@@ -53,7 +53,7 @@ serial line mirrors the one in front. Alt+F1 to Alt+F6 switch.
 |---|---|
 | `VT_OPENQRY` | the first VT nobody has opened yet, -1 when all six are in use |
 | `VT_GETSTATE` | the VT in front; state bit 0 and a bit for each VT in use |
-| `VT_ACTIVATE` | 1-6 brings it in front; 0 or above 63 `ENXIO`; 7-63 `ENXIO` (Linux would make that VT) |
+| `VT_ACTIVATE` | 1-63 brings it in front, made if it was not there; 0 or above 63 `ENXIO` |
 | `VT_WAITACTIVE` | returns once that VT is in front, `EINTR` on a signal |
 | `VT_GETMODE` / `VT_SETMODE` | kept, `VT_AUTO` or `VT_PROCESS` with its signals; see the limit below |
 | `VT_RELDISP` | `VT_ACKACQ` accepted under `VT_PROCESS`; anything else `EINVAL` (nothing pending) |
@@ -64,7 +64,8 @@ serial line mirrors the one in front. Alt+F1 to Alt+F6 switch.
 | `TIOCLINUX` | 6 shift state, 7 mouse reporting (0), 10 VESA blank, 11/17 kernel-message console, 12 the VT in front (from 0), 15 blanked (0); selection and scrolling `EINVAL` |
 
 `/sys/class/tty/tty0/active` names the VT in front, `console/active` says
-`tty0`.
+`tty0`. `/proc/consoles` has the same consoles in Linux's format, the preferred one
+first and marked `C`.
 
 The limit: while a program owns the pixels (`KD_GRAPHICS`: an X server, a
 compositor), switching to another VT is refused (`EBUSY`, and Alt+Fn does

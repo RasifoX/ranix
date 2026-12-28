@@ -234,12 +234,16 @@ static int unicode_letter(uint32_t c)
 	return (c >= 0xC0 && c <= 0x24F && c != 0xD7 && c != 0xF7) || (c >= 0x370 && c <= 0x52F);
 }
 
-/* A VT by its distance from the front one, wrapping (Decr/Incr_Console) */
+/* The next VT that has been used, up or down from the front one, wrapping
+ * (Decr/Incr_Console) */
 static void switch_rel(int d)
 {
-	int n = fb_tty_active() + d;
-	if (n < 1) n = FB_TTY_VTS;
-	if (n > FB_TTY_VTS) n = 1;
+	int n = fb_tty_active();
+	do {
+		n += d;
+		if (n < 1) n = FB_TTY_VTS;
+		if (n > FB_TTY_VTS) n = 1;
+	} while (!tty_vt_made(n));
 	vt_switch(n);
 }
 

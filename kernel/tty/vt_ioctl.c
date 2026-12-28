@@ -282,7 +282,7 @@ int vt_ioctl(int vt, uint32_t cmd, uint64_t arg, int *ret)
 		if (!perm) *ret = -EPERM;
 		else if (arg == 0 || arg > MAX_NR_CONSOLES) *ret = -ENXIO;
 		else {
-			/* above FB_TTY_VTS: ENXIO, none made. A switch the front VT
+			/* a switch the front VT
 			 * does not allow (VT_AUTO in KD_GRAPHICS) is not made, and as
 			 * Linux's set_console that is still 0 to the caller. */
 			int r = vt_switch((int)arg);

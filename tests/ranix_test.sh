@@ -1351,6 +1351,10 @@ check "c-ptmxpeer"         "OK"                 "$(timeout 10 /bin/test_ptmxpeer
 check "c-ptypkt"           "OK"                 "$(timeout 10 /bin/test_ptypkt 2>&1 | grep -E '^(FAIL|OK)' | tail -3 | tr '\n' ' ' | sed 's/ *$//')"
 # /sys/class/tty as Linux names it: systemd's getty generator reads console/active
 check "sys-class-tty"      "tty0 tty1 4:1"      "$(cat /sys/class/tty/console/active /sys/class/tty/tty0/active /sys/class/tty/tty1/dev 2>&1 | tr '\n' ' ' | sed 's/ *$//')"
+# all 63 virtual terminals can be opened, as on Linux: Plymouth's shutdown screen is on tty63
+check "vt-63"              "4:63 in front"      "$(cat /sys/class/tty/tty63/dev) $(timeout 10 /bin/test_vtmany 2>&1 | tail -1)"
+# /proc/consoles, one line each, the preferred one marked C: Plymouth asks it which console is the kernel's
+check "proc-consoles"      "1 tty0:-WU:(EC"     "$(awk '/\(EC/ { n++; l=$1 ":" $2 ":" $3 } END { print n " " l }' /proc/consoles)"
 # the initial namespaces carry Linux's fixed numbers (systemd tells "no container" by pid:[4026531836])
 check "init-ns-numbers"    "pid:[4026531836] uts:[4026531838] ipc:[4026531839] user:[4026531837] cgroup:[4026531835]" "$(for n in pid uts ipc user cgroup; do readlink /proc/1/ns/$n; done | tr '\n' ' ' | sed 's/ *$//')"
 # a sysfs attribute can be watched with epoll (systemd-logind: tty0/active)
