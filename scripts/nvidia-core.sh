@@ -7,7 +7,7 @@
 # this tree, and neither is the firmware, which comes with NVIDIA's driver package:
 # /lib/firmware/nvidia/VERSION/ of the system that is to use the card.
 #
-#   scripts/nvidia-core.sh DIR      nvidia-module.sh does this itself
+#   scripts/nvidia-core.sh DIR [--fetch]   nvidia-module.sh does this itself; --fetch: only the source
 set -eu
 VERSION=620.85.02
 SHA256=afdbd06c129d83834caee49d9764ac8fe0afb2dd07e6030db776ef18befaad58
@@ -16,8 +16,12 @@ DIR=${1:?usage: nvidia-core.sh DIR}
 mkdir -p "$DIR"
 DIR=$(cd "$DIR" && pwd)
 tar=$DIR/$VERSION.tar.gz
-[ -f "$tar" ] || curl -fsSL -o "$tar" "$URL"
-echo "$SHA256  $tar" | sha256sum -c -
+if ! echo "$SHA256  $tar" | sha256sum -c --status - 2>/dev/null; then
+	curl -fL --retry 3 --progress-bar -o "$tar.part" "$URL"
+	mv "$tar.part" "$tar"
+	echo "$SHA256  $tar" | sha256sum -c -
+fi
+[ "${2:-}" != --fetch ] || exit 0
 rm -rf "$DIR/src"
 mkdir "$DIR/src"
 tar -xzf "$tar" -C "$DIR/src" --strip-components=1

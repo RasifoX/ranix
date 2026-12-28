@@ -61,7 +61,7 @@ The files in `/dev/dri` get their group from udev. With `users=1` the card start
 once and stays on. If it does not start, or the core has made one window over all its
 memory, which is never taken back, the files stay root's and the kernel log says so.
 
-The module is never loaded by itself, and `users=1` is never the default. These are the
+The kernel never loads the module by itself, and `users=1` is never the default. These are the
 reasons, all of them open:
 
 - NVIDIA's core and this driver have not been examined with a hostile ordinary
@@ -90,20 +90,43 @@ Nothing of NVIDIA's comes with Ranix: no source, no firmware, no libraries.
    NVIDIA's driver licence, which is not a free software licence. Read it before
    you install them.
 
-## Building and loading it
+## Setting it up
 
-The kernel must have been built with `CONFIG_MODULE_LOAD=y` ([MODULES.md](MODULES.md)).
+On Debian, Ubuntu, Arch and systems made from them, with Ranix running and the
+computer connected:
+
+    sudo ranix-nvidia
+
+It looks at the card, says what it will download and how long it takes, shows where
+NVIDIA's licence is, and asks once. Then it installs the compiler with the system's
+package manager, fetches NVIDIA's driver package and the source of the open kernel
+modules, checks both by their SHA-256, builds the module, loads it, and has it loaded
+at every later start of Ranix, open to every user of the computer (`users=1`, see above).
+Open programs have to be started again to see the card.
+
+- Cut off in the middle, by a lost connection or the power: run it again. It goes on
+  from what is there.
+- **After a kernel update** run it again. The module fits only the kernel it was built
+  for; this time nothing is downloaded.
+- `sudo ranix-nvidia --status` says what is there, `sudo ranix-nvidia --remove` takes
+  it away.
+
+The system's own NVIDIA driver, which Linux uses, stays as it is. The libraries for
+Ranix are in `/opt/ranix/nvidia/620.85.02`. The linker looks for them through
+`/run/ranix-nvidia`, a link that only a start of Ranix makes.
+
+## By hand
+
+For other systems, or to see each step. The kernel must have been built with
+`CONFIG_MODULE_LOAD=y` ([MODULES.md](MODULES.md)), which is the default.
 `make module_kit_install` puts what a module is built with into
-`/usr/src/ranix-VERSION`. There, or on another machine with `clang`, `lld`, `llvm`,
+`/usr/src/ranix-VERSION`; the deb package has it there. With `clang`, `lld`, `llvm`,
 `make`, `gcc`, `g++` and `curl`:
 
     /usr/src/ranix-VERSION/nvidia-module.sh ~/nvidia
 
-It downloads and builds NVIDIA's core, needs about 260 MB, and leaves
-`~/nvidia/nvidia.ko`. **Run it again after every
-kernel update**: the module fits only the kernel it was built for, and `insmod`
-refuses it otherwise (the kernel log says why). The core is kept, so the second time
-takes seconds. Then, as root:
+leaves `~/nvidia/nvidia.ko`. It needs about 260 MB. Install NVIDIA's driver package of
+the version above without its kernel modules, then, as root:
 
     insmod ~/nvidia/nvidia.ko
     nvidia-smi

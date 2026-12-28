@@ -1,0 +1,323 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 RasifoX
+# SPDX-License-Identifier: EUPL-1.2
+#
+# Sets up an NVIDIA card on a Debian, Ubuntu or Arch system that runs on Ranix
+# (docs/NVIDIA.md). One command, one question; run it again after an interruption or a
+# kernel update and it goes on from where things are.
+#   ranix-nvidia            set it up
+#   ranix-nvidia --remove   take everything away again
+#   ranix-nvidia --status   what is there
+#   ranix-nvidia --load     what the service does at every start
+#
+# No file of the distribution is changed. NVIDIA's libraries lie in /opt/ranix/nvidia,
+# and the system finds them through /run/ranix-nvidia, a link that only a start of
+# Ranix makes. Under Linux it does not exist, and the distribution's own driver is used.
+#
+# Every place is written out below and none comes from the environment. What is put
+# outside /var/lib/ranix-nvidia is noted in its file "installed", and --remove deletes
+# what is noted there, nothing else.
+set -eu
+export LC_ALL=C
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+umask 022
+VERSION=620.85.02
+readonly VERSION
+readonly OPT=/opt/ranix/nvidia/620.85.02
+readonly FW=/lib/firmware/nvidia/620.85.02
+readonly WORK=/var/lib/ranix-nvidia
+readonly LIST=/var/lib/ranix-nvidia/installed
+readonly RUN=/run/ranix-nvidia
+readonly CONF=/etc/ld.so.conf.d/00-ranix-nvidia.conf
+readonly UNIT=/etc/systemd/system/ranix-nvidia.service
+readonly ICD=/etc/vulkan/icd.d/ranix_nvidia.json
+readonly EGL=/etc/glvnd/egl_vendor.d/09_ranix_nvidia.json
+readonly SMI=/usr/local/bin/nvidia-smi
+readonly PKG=/var/lib/ranix-nvidia/driver.run
+readonly PKG_URL=https://download.nvidia.com/XFree86/Linux-x86_64/620.85.02/NVIDIA-Linux-x86_64-620.85.02.run
+readonly PKG_SHA256=7e4d8a1e690ca3d4b9bd5650d19450b864ef970eb4d0a8b3a74dfcb84395e534
+readonly PKG_BYTES=549850362
+readonly CORE_BYTES=25352836
+readonly OBJECTS=1350            # files of NVIDIA's core, for the progress line
+readonly CORE_SECONDS=2400       # of one processor, to build them
+readonly NEED_MB=5000
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'ranix-nvidia: %s\n' "$*" >&2; exit 1; }
+on_ranix() { grep -q '^Ranix version' /proc/version; }
+
+KIT=
+for k in /usr/src/ranix-*/nvidia-core.sh; do [ ! -f "$k" ] || KIT=${k%/nvidia-core.sh}; done
+
+# The first NVIDIA display controller: "slot id"; Turing's numbers begin at 1e00
+card() {
+	for d in /sys/bus/pci/devices/*; do
+		[ "$(cat "$d/vendor" 2>/dev/null)" = 0x10de ] || continue
+		case $(cat "$d/class") in 0x03*) echo "${d##*/} $(cat "$d/device")"; return 0 ;; esac
+	done
+	return 1
+}
+
+fits() { [ -n "$KIT" ] && cmp -s "$KIT/build-id" $OPT/build-id; }
+note() { grep -qxF "$1" $LIST 2>/dev/null || printf '%s\n' "$1" >>$LIST; }
+
+# ICD or EGL: a link to our entry, unless a driver of the distribution has one already
+entry() { # LINK FILE LIBRARY DIR...
+	link=$1 file=$2 library=$3
+	shift 3
+	[ ! -L "$link" ] || rm -f "$link"
+	if ! grep -qrs "$library" "$@"; then
+		mkdir -p "${link%/*}"
+		note "$link"
+		ln -s "$RUN/share/$file" "$link"
+	fi
+}
+
+# At every start of Ranix: the libraries come into reach, then the module
+load() {
+	on_ranix || return 0
+	[ -d $OPT/lib ] || die "not set up: run sudo ranix-nvidia"
+	card >/dev/null || { say "No NVIDIA card in this computer."; return 0; }
+	fits || die "the kernel was updated, and the module does not fit it: run sudo ranix-nvidia again (short, nothing to download)."
+	if [ ! -e /dev/nvidiactl ]; then
+		insmod $OPT/nvidia.ko users=1 || die "the kernel did not take the module; its reason: $(dmesg | grep -i 'module:\|nvidia:' | tail -1)"
+	fi
+	ln -sfn $OPT $RUN
+	ldconfig
+	entry $ICD icd.json libGLX_nvidia /usr/share/vulkan/icd.d /etc/vulkan/icd.d
+	entry $EGL egl.json libEGL_nvidia /usr/share/glvnd/egl_vendor.d /etc/glvnd/egl_vendor.d
+	i=0
+	while [ ! -e /dev/nvidia0 ] && [ $i -lt 50 ]; do sleep 0.2; i=$((i + 1)); done
+	[ -e /dev/nvidia0 ] || die "the card did not start; the kernel's reason: $(dmesg | grep 'nvidia:\|NVRM:' | tail -1)"
+	# users=1 lets everybody in, the files' own rights have to as well
+	for f in /dev/nvidiactl /dev/nvidia[0-9] /dev/nvidia-modeset $(render_nodes); do [ ! -e "$f" ] || chmod 666 "$f"; done
+}
+
+# The render file of the NVIDIA card, not those of other cards
+render_nodes() {
+	for d in /sys/class/drm/renderD*; do
+		[ "$(cat "$d/device/vendor" 2>/dev/null)" != 0x10de ] || echo "/dev/dri/${d##*/}"
+	done
+}
+
+remove() {
+	if [ -f $LIST ]; then
+		systemctl disable ranix-nvidia.service >/dev/null 2>&1 || true
+		# files and links first, then the directories, if nothing else is in them
+		while IFS= read -r f; do
+			case $f in
+			*/../*|*/..|*/) continue ;;
+			/opt/ranix/?*|/lib/firmware/nvidia/620.85.02/?*|$CONF|$UNIT|$ICD|$EGL|$SMI) ;;
+			*) continue ;;
+			esac
+			if [ -L "$f" ] || [ -f "$f" ]; then rm -f -- "$f"; fi
+		done <$LIST
+		for d in $OPT/lib $OPT/bin $OPT/share $OPT /opt/ranix/nvidia /opt/ranix $FW; do
+			[ ! -d "$d" ] || rmdir "$d" 2>/dev/null || true
+		done
+	fi
+	[ ! -L $RUN ] || rm -f $RUN
+	rm -rf /var/lib/ranix-nvidia
+	systemctl daemon-reload 2>/dev/null || true
+	ldconfig
+	say "Removed. If the card is in use, it stays so until the next start."
+	say "The compiler and the other tools stay; your package manager can remove them."
+}
+
+# ---- setting it up ----
+
+TOOLS=
+if command -v apt-get >/dev/null; then
+	TOOLS="clang lld llvm make gcc g++ curl ca-certificates xz-utils kmod"
+	missing() { for p in $TOOLS; do dpkg-query -W -f '${Status}' "$p" 2>/dev/null | grep -q ' installed' || printf '%s ' "$p"; done; }
+	tools_bytes() { apt-get install --no-install-recommends --print-uris -qq "$@" 2>/dev/null | awk '{ s += $3 } END { printf "%d\n", s }'; }
+	# another apt may be at work, or one that was cut off has left packages half set up
+	tools_get() {
+		DEBIAN_FRONTEND=noninteractive dpkg --configure -a || true
+		DEBIAN_FRONTEND=noninteractive apt-get install -y -o DPkg::Lock::Timeout=600 --no-install-recommends "$@"
+	}
+	tools_fresh() { apt-get update -qq; }
+	tools_hint="sudo apt update"
+elif command -v pacman >/dev/null; then
+	TOOLS="clang lld llvm make gcc curl ca-certificates xz kmod"
+	missing() { for p in $TOOLS; do pacman -Qq "$p" >/dev/null 2>&1 || printf '%s ' "$p"; done; }
+	tools_bytes() { pacman -Sp --print-format %s "$@" 2>/dev/null | awk '{ s += $1 } END { printf "%d\n", s }'; }
+	tools_get() { pacman -S --needed --noconfirm "$@"; }
+	tools_fresh() { [ -n "$(ls /var/lib/pacman/sync 2>/dev/null)" ] || pacman -Sy; }
+	tools_hint="sudo pacman -Syu"
+fi
+
+mb() { echo $((($1 + 999999) / 1000000)); }
+have() { [ -f "$1" ] && echo "$2  $1" | sha256sum -c --status -; }
+
+# NVIDIA's package, going on with what an earlier run has of it
+fetch() {
+	have $PKG $PKG_SHA256 && return 0
+	n=0
+	until curl -fL --connect-timeout 20 -C - --progress-bar -o $PKG.part $PKG_URL; do
+		n=$((n + 1))
+		[ $n -lt 4 ] || die "the download stopped. Check the connection and run sudo ranix-nvidia again: it goes on from there."
+		sleep 3
+	done
+	mv $PKG.part $PKG
+	have $PKG $PKG_SHA256 || { rm -f $PKG; die "NVIDIA's driver arrived damaged and was deleted. Run sudo ranix-nvidia again."; }
+}
+
+# FILE DIR [NAME]: a copy that --remove knows of; never over a file that is not ours
+place() {
+	to=$2/${3:-${1##*/}}
+	[ ! -e "$to" ] || grep -qxF "$to" $LIST || die "$to is there already and is not from this command. Nothing was overwritten."
+	note "$to"
+	cp "$1" "$to"
+}
+
+# From the unpacked package: 64-bit libraries, nvidia-smi, the card's firmware
+libraries() {
+	x=/var/lib/ranix-nvidia/unpacked
+	mkdir -p $OPT/lib.new $OPT/bin $OPT/share
+	for f in $x/libGLX_nvidia.so.* $x/libEGL_nvidia.so.* $x/libGLESv*_nvidia.so.* $x/libnvidia-*.so.*; do
+		[ ! -f "$f" ] || cp "$f" $OPT/lib.new/
+	done
+	ldconfig -n $OPT/lib.new
+	for f in $OPT/lib.new/*; do note "$OPT/lib/${f##*/}"; done
+	place $x/nvidia-smi $OPT/bin
+	place $x/LICENSE $OPT
+	place $x/nvidia_icd.json $OPT/share icd.json
+	place $x/10_nvidia.json $OPT/share egl.json
+	if [ ! -d $FW ] || grep -q "^$FW/" $LIST; then
+		mkdir -p $FW
+		for f in $x/firmware/*.bin; do place "$f" $FW; done
+	fi
+	mv $OPT/lib.new $OPT/lib            # last: this is what says that all of it is there
+}
+
+attach() {
+	note $CONF
+	echo $RUN/lib >$CONF
+	if [ ! -e $SMI ] && [ ! -L $SMI ]; then
+		mkdir -p /usr/local/bin
+		note $SMI
+		ln -s $RUN/bin/nvidia-smi $SMI
+	fi
+	note $UNIT
+	cat >$UNIT <<-EOF
+	[Unit]
+	Description=NVIDIA card on Ranix
+	Before=display-manager.service
+	After=local-fs.target systemd-tmpfiles-setup-dev.service
+
+	[Service]
+	Type=oneshot
+	ExecStart=/usr/sbin/ranix-nvidia --load
+
+	[Install]
+	WantedBy=multi-user.target
+	EOF
+	systemctl daemon-reload 2>/dev/null || true
+	systemctl enable ranix-nvidia.service >/dev/null 2>&1 || die "the service for the next start could not be set up."
+}
+
+setup() {
+	on_ranix || die "this computer is running Linux now. Start Ranix (sudo ranix-try), then run this again."
+	c=$(card) || die "there is no NVIDIA card in this computer. Nothing was changed."
+	[ $((${c#* })) -ge $((0x1e00)) ] || die "this NVIDIA card is older than the GTX 16 and RTX 20 series, and NVIDIA's open driver does not support it. Nothing was changed."
+	[ -n "$TOOLS" ] || die "this works on Debian, Ubuntu, Arch and systems made from them. docs/NVIDIA.md has the steps by hand."
+	[ -n "$KIT" ] || die "/usr/src/ranix-VERSION is missing: install the Ranix kernel package again."
+	[ "$(sed -n 's/^VERSION=//p' "$KIT/nvidia-core.sh")" = $VERSION ] || die "this command and $KIT are of different versions: install the Ranix kernel package again."
+	if [ -d $OPT/lib ] && fits && [ -f $UNIT ]; then
+		load
+		say "The card is set up. Nothing to do. (sudo ranix-nvidia --remove takes it away.)"
+		return
+	fi
+	want=$(missing)
+	libs=$([ -d $OPT/lib ] || echo 1)
+	core=$([ "$(cat $WORK/core/version 2>/dev/null)" = $VERSION ] || echo 1)
+	if [ -n "$want$libs$core" ]; then
+		getent hosts download.nvidia.com >/dev/null || die "no internet connection. Connect the computer and run this again. Nothing was changed."
+		bytes=0
+		if [ -n "$want" ]; then
+			tools_fresh || die "the package lists could not be read. Try $tools_hint, then run this again."
+			# shellcheck disable=SC2086
+			t=$(tools_bytes $want)
+			bytes=$((bytes + t))
+		fi
+		[ -z "$libs" ] || have $PKG $PKG_SHA256 || bytes=$((bytes + PKG_BYTES))
+		[ -z "$core" ] || bytes=$((bytes + CORE_BYTES))
+		free=$(df -Pm /var/lib | awk 'END { print $4 }')
+		[ "$free" -ge $NEED_MB ] || die "this needs $NEED_MB MB of free space and there are $free MB. Make room and run it again. Nothing was changed."
+		minutes=$(((${core:-0} * CORE_SECONDS / $(nproc) + 90) / 60 + 1))
+		say "This sets up the NVIDIA card in this computer."
+		say ""
+		say "  To download: $(mb $bytes) MB"
+		[ -z "$libs" ] || say "    NVIDIA's driver $VERSION, from download.nvidia.com"
+		[ -z "$core" ] || say "    the source of NVIDIA's open kernel driver, from github.com"
+		[ -z "$want" ] || say "    tools of your system: $want"
+		say "  Then about $minutes minutes of work for this computer, besides the download."
+		say "  NVIDIA's driver is under NVIDIA's own licence, not a free one:"
+		say "    https://www.nvidia.com/en-us/drivers/nvidia-license/"
+		say "  Every user of this computer will be able to use the card. This is experimental."
+		say "  Your system's own files stay as they are, also its NVIDIA driver under Linux."
+		say "  To undo it: sudo ranix-nvidia --remove"
+		say ""
+		if [ "${1:-}" != --yes ]; then
+			printf 'Do you accept the licence and want to go on? [y/N] '
+			read -r a || a=
+			case $a in y|Y|yes|Yes|YES) ;; *) say "Nothing was changed."; exit 1 ;; esac
+		fi
+	fi
+	mkdir -p /var/lib/ranix-nvidia
+	touch $LIST
+
+	if [ -n "$want" ]; then
+		say "[1/5] Tools"
+		# shellcheck disable=SC2086
+		tools_get $want >$WORK/tools.log 2>&1 || die "the tools could not be installed ($(grep -i '^E:\|^error' $WORK/tools.log | head -1)). Try $tools_hint, then run this again."
+	fi
+	if [ -n "$libs" ]; then
+		say "[2/5] NVIDIA's driver"
+		fetch
+		rm -rf /var/lib/ranix-nvidia/unpacked /opt/ranix/nvidia/620.85.02/lib.new
+		sh $PKG --extract-only --target /var/lib/ranix-nvidia/unpacked >/dev/null || die "NVIDIA's package could not be unpacked. Is there room in /var/lib?"
+		libraries
+		rm -rf /var/lib/ranix-nvidia/unpacked
+		rm -f $PKG
+	fi
+	if [ -n "$core" ]; then
+		say "[3/5] The source of the kernel driver"
+		sh "$KIT/nvidia-core.sh" $WORK/core --fetch || die "the download stopped. Check the connection and run sudo ranix-nvidia again."
+		say "[4/5] Building it"
+		JOBS=$(nproc) sh "$KIT/nvidia-core.sh" $WORK/core >$WORK/core.log 2>&1 &
+		while kill -0 $! 2>/dev/null; do
+			n=$(find $WORK/core/src/src/*/_out -name '*.o' 2>/dev/null | wc -l)
+			n=$((n * 100 / OBJECTS))
+			[ ! -t 1 ] || printf '\r      %d%% ' $((n > 99 ? 99 : n))
+			sleep 1
+		done
+		wait $! || die "NVIDIA's source did not build. The reason is at the end of $WORK/core.log."
+		[ ! -t 1 ] || printf '\r      100%%\n'
+	fi
+	say "[5/5] The module for this kernel"
+	sh "$KIT/nvidia-module.sh" $WORK/core >$WORK/module.log 2>&1 || die "the module did not build. The reason is at the end of $WORK/module.log."
+	place $WORK/core/nvidia.ko $OPT
+	place "$KIT/build-id" $OPT
+	rm -f $WORK/core/nvidia.ko $WORK/core/$VERSION.tar.gz
+	attach
+	load
+	say ""
+	say "Done. The card is ready, now and at every start of Ranix: nvidia-smi shows it."
+	say "Programs that are open have to be started again to see it."
+}
+
+[ "$(id -u)" = 0 ] || die "run this as root: sudo ranix-nvidia"
+case ${1:-} in
+''|--yes) setup "$@" ;;
+--load) load ;;
+--remove) remove ;;
+--status)
+	if c=$(card); then say "card: ${c% *} (${c#* })"; else say "card: none"; fi
+	if [ -d $OPT/lib ]; then say "NVIDIA's driver: $VERSION in $OPT"; else say "NVIDIA's driver: not set up"; fi
+	if fits; then say "module: fits this kernel"
+	elif [ -f $OPT/build-id ]; then say "module: for another kernel, run sudo ranix-nvidia"; fi
+	if [ -e /dev/nvidia0 ]; then say "running: yes"; else say "running: no"; fi ;;
+*) sed -n 's/^#   \(ranix-nvidia.*\)/\1/p' "$0"; exit 2 ;;
+esac

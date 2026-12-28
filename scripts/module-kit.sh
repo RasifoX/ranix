@@ -18,7 +18,7 @@ mkdir "$kit/example"
 cp tests/module/rxtest.c "$kit/example"
 if [ "$arch" = x86_64 ]; then
 	cp -r drivers/gpu/nvidia/rm "$kit/nvidia"
-	cp scripts/nvidia-core.sh scripts/module-kit/nvidia-module.sh "$kit"
+	cp scripts/nvidia-core.sh scripts/module-kit/nvidia-module.sh scripts/module-kit/ranix-nvidia "$kit"
 fi
 echo "$id" >"$kit/build-id"
 "$nm" "$build/ranix.stage1.elf" | sed -n 's/.* __export_//p' | sort >"$kit/exports"

@@ -19,6 +19,7 @@ name=ranix-kernel_$version-${rev}_amd64.deb
 rm -rf "$stage"
 mkdir -p "$root/usr/lib" "$stage/control"
 make -s -C "$top" ARCH=x86_64 DESTDIR="$root" INSTALL_PATH=/boot install modules_install
+[ ! -d "$build/module-kit" ] || make -s -C "$top" ARCH=x86_64 DESTDIR="$root" module_kit_install   # for ranix-nvidia
 mv "$root/lib/modules" "$root/usr/lib/modules"    # /lib is a link to usr/lib
 rmdir "$root/lib"
 

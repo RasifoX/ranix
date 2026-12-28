@@ -21,7 +21,7 @@ in the tree shows the answer, it says unknown.
 3. A boot loader: GRUB 2, with `multiboot2`.
 4. Optionally an initramfs, given to GRUB with `module2`.
 
-Drivers are built in (`.config`); with `CONFIG_MODULE_LOAD`, off by default, modules
+Drivers are built in (`.config`); with `CONFIG_MODULE_LOAD`, on by default, modules
 built for exactly this kernel load too (docs/MODULES.md). A distribution
 needs no `.ko` files under `/lib/modules/VERSION`.
 The module calls answer as Linux does for a module it cannot load:
