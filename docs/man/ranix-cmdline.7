@@ -275,7 +275,8 @@ Embedded controller features of supported laptops: battery reading (on unless
 .BR ranix.acpi_battery= 1
 Batteries and power adapters through the firmware's own ACPI methods, shown in
 /sys/class/power_supply. Off unless 1. The methods can read memory and use the
-embedded controller; other writes are refused.
+embedded controller; other writes are refused. A battery whose full charge cannot be
+read has no percentage.
 .TP
 .BR ranix.hda_automute= 0
 Keep the speakers on when headphones are plugged in.

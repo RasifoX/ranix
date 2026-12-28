@@ -117,6 +117,7 @@ void board_drivers_register(void)
 	INITCALL(mt7922_init);         /* MediaTek MT7922 Wi-Fi (Nitro): registers only so far */
 	INITCALL(iwx_init);            /* Intel AX211 Wi-Fi */
 	INITCALL(i2c_touchpad_init);   /* HID over I2C on Intel LPSS: boards in its table */
+	INITCALL(backlight_init);      /* the panel's brightness, on Intel graphics */
 	INITCALL(casper_ec_init);      /* one laptop's EC: the one way into it */
 	INITCALL(casper_power_init);   /* its adapter and battery (EC RAM); needs casper_ec_init */
 	INITCALL(acpi_battery_init);   /* others', by ACPI methods: ranix.acpi_battery=1 */

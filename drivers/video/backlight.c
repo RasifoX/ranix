@@ -7,8 +7,15 @@
  * display registers. Up to Kaby Lake one register holds the period and the duty; from
  * Tiger Lake on each has its own, and there are two such PWMs. The firmware has already
  * set up the one the panel is on, so only the duty is touched, and only of a PWM that is
- * running. Mapped on first use: a machine that never asks never touches it.
+ * running. Looked for once at the start; other machines' registers are never touched.
+ * Desktops and logind use /sys/class/backlight/intel_backlight, which counts in the PWM's
+ * own steps; /sys/kernel/backlight is the same in percent.
  */
+#include <kernel/device.h>
+#include <kernel/errno.h>
+#include <kernel/init.h>
+#include <kernel/kprintf.h>
+#include <kernel/lib/kfmt.h>
 #include <kernel/pci.h>
 #include <kernel/mm/vm.h>
 #include <kernel/hal.h>
@@ -27,6 +34,7 @@ static volatile uint8_t *mmio;
 static volatile int64_t blank_duty = -1;  /* see backlight_unblank */
 static int probed, split;               /* split: period and duty apart */
 static uint32_t second;                 /* PWM_SECOND if the panel is on that one */
+static uint16_t where;                  /* the card: bus << 8 | dev << 3 | fn */
 
 static int probe(void)
 {
@@ -43,6 +51,7 @@ static int probe(void)
 	uint64_t bar = (pci_read32(bus, dev, fn, PCI_BAR0) & ~0xFUL) |
 	               (uint64_t)pci_read32(bus, dev, fn, PCI_BAR1) << 32;
 	if (!bar) return 0;
+	where = (uint16_t)(bus << 8 | dev << 3 | fn);
 	mmio = ioremap(bar, 0x100000, VM_READ | VM_WRITE | VM_NOCACHE | VM_DEVICE);
 	return mmio != 0;
 }
@@ -98,6 +107,71 @@ int backlight_set(int pct)
 	set_duty((uint32_t)((uint64_t)period_of() * (uint32_t)pct / 100));
 	return 0;
 }
+
+/* ---- /sys/class/backlight/intel_backlight ---- */
+
+static uint32_t asked, given;           /* what was written there, and what became of it */
+
+static int show(device_t *d, const dev_attr_t *a, char *buf, int cap)
+{
+	(void)d;
+	uint32_t duty = blank_duty >= 0 ? (uint32_t)blank_duty : duty_of();
+	switch (a->name[0]) {
+	case 't': return ksnprintf(buf, (size_t)cap, "raw\n");
+	case 'm': return ksnprintf(buf, (size_t)cap, "%u\n", period_of());
+	case 'a': return ksnprintf(buf, (size_t)cap, "%u\n", duty_of());
+	}
+	if (a->name[1] == 'l') return ksnprintf(buf, (size_t)cap, "%d\n", blank_duty >= 0 ? 4 : 0);   /* bl_power: FB_BLANK_* */
+	return ksnprintf(buf, (size_t)cap, "%u\n", duty == given ? asked : duty);
+}
+
+static int store(device_t *d, const dev_attr_t *a, const char *buf, int len)
+{
+	(void)d;
+	uint64_t v = 0;
+	int i = 0;
+	for (; i < len && i < 10 && buf[i] >= '0' && buf[i] <= '9'; i++) v = v * 10 + (uint64_t)(buf[i] - '0');
+	if (!i || (i < len && buf[i] != '\n')) return -EINVAL;
+	if (a->name[1] == 'l') {
+		if (v > 4) return -EINVAL;
+		if (v) backlight_blank();
+		else backlight_unblank();
+		return 0;
+	}
+	uint64_t period = period_of(), least = period * MIN_PCT / 100;
+	if (v > period) return -EINVAL;
+	asked = (uint32_t)v;
+	given = (uint32_t)(v < least ? least : v);
+	if (blank_duty >= 0) blank_duty = given;        /* dark stays dark */
+	else set_duty(given);
+	return 0;
+}
+
+static const dev_attr_t attrs[] = {
+	{ "brightness", 0644, show, store }, { "max_brightness", 0444, show, NULL },
+	{ "actual_brightness", 0444, show, NULL }, { "bl_power", 0644, show, store },
+	{ "type", 0444, show, NULL }, { NULL, 0, NULL, NULL },
+};
+static const dev_attr_t *const groups[] = { attrs, NULL };
+static void stays(device_t *d) { (void)d; }
+
+void backlight_init(void)
+{
+	static device_t dev = { .name = "intel_backlight", .cls = "backlight", .groups = groups, .release = stays };
+	static char base[96];
+	if (!probe()) return;
+	int pct = backlight_get();
+	if (pct < 0) {
+		kprintf(KERN_INFO "backlight: no PWM is running: %x %x, %x %x\n", rd(PWM_CTL), rd(PWM_BOTH),
+		        split ? rd(PWM_CTL + PWM_SECOND) : 0, split ? rd(PWM_BOTH + PWM_SECOND) : 0);
+		return;
+	}
+	if (sysfs_pci_devpath(where, base, sizeof(base)) < 0) return;
+	dev.base = base;
+	device_init(&dev);
+	if (device_add(&dev) == 0) kprintf(KERN_INFO "backlight: intel_backlight, %d%% of %u steps\n", pct, period_of());
+}
+
 /* The line the display is scanning now, and how many lines a frame has. A program that
  * paints where the beam is not does not tear, and that needs no page flips. */
 int igd_scanline(uint32_t *total)

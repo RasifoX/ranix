@@ -167,9 +167,12 @@ ACPI_STATUS osl_ec_space(UINT32 function, ACPI_PHYSICAL_ADDRESS at, UINT32 bits,
 	uint8_t *b = (uint8_t *)value;
 	if (!ec_ctl || at + bits / 8 > 256) return AE_BAD_PARAMETER;
 	if (!write) *value = 0;
-	if (arch_fw_lock(1000)) return AE_TIME;
+	/* the lock shared with the firmware, by ACPICA's own hand: a field declared with Lock
+	 * has it already, and this thread may take it twice only there */
+	UINT32 held;
+	if (ACPI_FAILURE(AcpiAcquireGlobalLock(1000, &held))) return AE_TIME;
 	for (UINT32 i = 0; i < bits / 8 && !r; i++) r = ec_byte((uint8_t)(at + i), b + i, write);
-	arch_fw_unlock();
+	AcpiReleaseGlobalLock(held);
 	return r ? AE_TIME : AE_OK;
 }
 

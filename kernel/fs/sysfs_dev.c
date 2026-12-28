@@ -390,6 +390,7 @@ static ssize_t file_write(vfs_file_t *f, const void *buf, size_t len)
 	sysnode_t *n = f->inode->priv;
 	const dev_attr_t *a = n->a;
 	if (!a->store) return -EIO;
+	if (!len) return 0;                     /* as kernfs: nothing is asked of the driver */
 	if (len >= ATTR_BUF) return -EINVAL;
 	char *t = kmalloc(len + 1);
 	if (!t) return -ENOMEM;

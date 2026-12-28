@@ -22,7 +22,8 @@
 #include "osl.h"
 
 #define POLL_MS   15000
-#define SUPPLIES  4
+#define SUPPLIES  6
+#define TRIES     3                       /* then only every 20th time: a method may take a second to fail */
 #define UNKNOWN   0xFFFFFFFFu               /* ACPI's word for it */
 
 typedef struct {
@@ -30,6 +31,7 @@ typedef struct {
 	ps_t        ps;
 	int         listed;
 	int         energy;                 /* mWh and mW, not mAh and mA */
+	int         asked;                  /* how often for the next two, in vain */
 	uint32_t    full, design;           /* UNKNOWN: ask again */
 } supply_t;
 static supply_t sup[SUPPLIES];
@@ -83,9 +85,10 @@ static void ask_battery(supply_t *s)
 		if (s->listed) power_supply_remove(p->name);
 		s->listed = 0;
 		s->full = s->design = UNKNOWN;
+		s->asked = 0;
 		return;
 	}
-	if (s->full == UNKNOWN || !s->full) {
+	if ((s->full == UNKNOWN || !s->full) && (s->asked++ < TRIES || s->asked % 20 == 0)) {
 		int x = has(s->h, "_BIX"), n = numbers(s->h, x ? "_BIX" : "_BIF", v, 20);
 		if (n >= 4 + x) {               /* _BIX has its revision in front */
 			s->energy = v[x] == 0;
@@ -105,8 +108,12 @@ static void ask_battery(supply_t *s)
 		int full = v[2] != UNKNOWN && s->full != UNKNOWN && s->full && v[2] >= s->full;
 		p->status = v[0] & 1 ? PS_ST_DISCHARGING : v[0] & 2 ? PS_ST_CHARGING : full ? PS_ST_FULL : PS_ST_NOT_CHARGING;
 		p->capacity_level_critical = v[0] >> 2 & 1;
-		p->now = micro(v[2]);
 		p->voltage_now = micro(v[3]);
+		/* the unit is told with the full charge, and some firmware scales by it too:
+		 * without that answer these two numbers mean nothing */
+		int unit = s->full != UNKNOWN && s->full;
+		if (!unit) v[1] = v[2] = UNKNOWN;
+		p->now = micro(v[2]);
 		if (v[1] != UNKNOWN && !s->energy) p->current_now = micro(v[1]);
 		else if (v[1] != UNKNOWN && v[3] != UNKNOWN && v[3]) p->current_now = (long)((uint64_t)v[1] * 1000000 / v[3]);
 		if (v[2] != UNKNOWN && s->full != UNKNOWN && s->full)

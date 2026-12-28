@@ -118,13 +118,14 @@ static vfs_inode_t *root_lookup(vfs_inode_t *dir, const char *name)
 static int root_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	(void)dir;
+	uint32_t next = idx + 1;
 	ps_t p;
-	if (power_supply_get((int)idx, &p)) return -1;   /* the idx-th supply there is: holes skipped */
-	int s = find(p.name, &p);
-	if (s < 0) return -1;
+	int s = 0;
+	while (slot_get(s, &p) || idx-- > 0)             /* the idx-th supply there is: holes skipped */
+		if (++s >= PS_MAX) return -1;
 	out->ino = ino_born(born[s], 0);
 	out->mode = S_IFDIR | 0555;
-	out->next_off = idx + 1;
+	out->next_off = next;
 	memcpy(out->name, p.name, strlen(p.name) + 1);
 	return 0;
 }

@@ -752,6 +752,9 @@ check "c-pidfdpoll"   "OK"            "$(timeout 30 /bin/test_pidfdpoll 2>&1 | l
 check "c-errnos"      "OK"            "$(timeout 20 /bin/test_errnos 2>&1 | last)"
 check "c-inotifymerge" "OK"           "$(timeout 20 /bin/test_inotifymerge 2>&1 | last)"
 check "c-sysfsleak"    "OK"            "$(timeout 60 /bin/test_sysfsleak 2>&1 | last)"
+bl_out=$(timeout 20 /bin/test_backlight 2>&1 | last)      # a virtual machine has no panel
+if [ "${bl_out#SKIP}" != "$bl_out" ]; then echo "SKIP: c-backlight (no panel)"
+else check "c-backlight" "OK" "$bl_out"; fi
 check "c-scmleak"      "OK"            "$(timeout 60 /bin/test_scmleak 2>&1 | last)"
 check "c-fileend"      "OK"            "$(timeout 30 /bin/test_fileend 2>&1 | last)"
 check "c-unixbuf"     "OK"            "$(timeout 60 /bin/test_unixbuf 2>&1 | last)"
