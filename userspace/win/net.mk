@@ -7,8 +7,9 @@ $(eval $(call DLL,advapi32,kernel32 ntdll,0x7ff8c9000000))
 $(eval $(call DLL,ws2_32,kernel32 ntdll,0x7ff8ca000000))
 
 # DLLs of one file, small/NAME.c, a megabyte each
-NETSMALL := bcrypt dbghelp rpcrt4 psapi secur32 crypt32 shlwapi iphlpapi dnsapi normaliz wldap32 version sensapi wintrust wininet mpr
+NETSMALL := bcrypt dbghelp rpcrt4 psapi secur32 crypt32 shlwapi iphlpapi dnsapi normaliz wldap32 version sensapi wintrust wininet mpr winhttp
 DLLS += $(NETSMALL)
+shlwapi_LIBS := advapi32
 m :=
 $(foreach d,$(NETSMALL),$(eval m += x)$(eval $(call ONEFILE,$(d),0x7ff8cb$(if $(word 10,$(m)),,0)$(words $(m))0000)))
 # the headers want these to be imported, and here they are made

@@ -893,3 +893,12 @@ EXPORT WINBOOL WINAPI IsTextUnicode(const void *p, int n, int *ask)
 	if (r & (IS_TEXT_UNICODE_ILLEGAL_CHARS | IS_TEXT_UNICODE_ODD_LENGTH | IS_TEXT_UNICODE_REVERSE_MASK)) return FALSE;
 	return (r & (IS_TEXT_UNICODE_SIGNATURE | IS_TEXT_UNICODE_ASCII16 | IS_TEXT_UNICODE_STATISTICS | IS_TEXT_UNICODE_CONTROLS)) != 0;
 }
+
+EXPORT void WINAPI BuildTrusteeWithSidW(PTRUSTEE_W t, PSID sid) { *t = (TRUSTEE_W){ .TrusteeForm = TRUSTEE_IS_SID, .ptstrName = (LPWSTR)sid }; }
+EXPORT void WINAPI BuildTrusteeWithSidA(PTRUSTEE_A t, PSID sid) { *t = (TRUSTEE_A){ .TrusteeForm = TRUSTEE_IS_SID, .ptstrName = (LPSTR)sid }; }
+/* no passwords are looked at: LogonUser */
+EXPORT WINBOOL WINAPI CreateProcessWithLogonW(LPCWSTR u, LPCWSTR d, LPCWSTR p, DWORD how, LPCWSTR app, LPWSTR cmd, DWORD flags, LPVOID env, LPCWSTR dir, LPSTARTUPINFOW si, LPPROCESS_INFORMATION pi)
+{
+	(void)u; (void)d; (void)p; (void)how; (void)app; (void)cmd; (void)flags; (void)env; (void)dir; (void)si; (void)pi;
+	return fail(ERROR_LOGON_FAILURE);
+}

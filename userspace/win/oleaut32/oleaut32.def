@@ -105,6 +105,7 @@ EXPORTS
 	GetErrorInfo @200
 	SetErrorInfo @201
 	CreateErrorInfo @202
+	VarCyFromDec @228
 	VarBstrFromUI4 @231
 	VarUI2FromStr @264
 	VarUI4FromI4 @272

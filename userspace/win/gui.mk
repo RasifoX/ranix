@@ -29,7 +29,9 @@ $(OUT)/tests/g_%.exe: $(HERE)tests/g_%.c $(HERE)tests/gtest.h $(patsubst %,$(OUT
 	$(W)gcc -O2 -g -Wall -Wextra -ffreestanding -fno-builtin -fno-strict-aliasing -municode -nostdlib -Wl,--entry=start,--subsystem,$(or $(g_$*_SUB),console) \
 		-o $@ $< -L$(OUT)/lib $(g_$*_LIBS:%=-l%) $(GUIDLLS:%=-l%) -lkernel32 -lntdll -lgcc
 $(OUT)/tests/g_sound.exe: $(OUT)/debug/winmm.dll $(OUT)/debug/mmdevapi.dll
+$(OUT)/tests/g_glswap.exe: $(OUT)/debug/opengl32.dll
 g_sound_LIBS := winmm
+g_glswap_LIBS := opengl32 gdi32 user32
 all: $(GTESTS)
 $(eval $(call DLL,user32,gdi32 kernel32 ntdll,0x7ff8c2000000))
 

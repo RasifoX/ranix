@@ -45,6 +45,11 @@ the Windows program as 32-bit code.
 
 - The file needs the execute permission, like any program: `chmod +x program.exe`.
 - `Z:` is `/`, and `C:` is `~/.local/share/ranix-win/c`, made at the first start.
+- `winhttp.dll` answers only which proxy is set (none). A program that opens a
+  connection through it is told that the function is missing.
+- Where the screen has no OpenGL of its own but the processor's, programs draw on
+  another card if there is one that can, and the picture is copied to the window.
+  `RXWIN_CARD=screen` turns that off; `RXWIN_CARD=other` asks for it on any screen.
 - A program gets the environment without the variables that hold Unix paths or
   mean something else on Windows (`HOME`, `PATH`, `TMPDIR`, ...); it finds
   `USERPROFILE`, `TEMP` and the like of Windows instead.
@@ -61,7 +66,8 @@ the Windows program as 32-bit code.
 
 `winstart` says so and ends with 127:
 
-- .NET programs: ".NET programs are not supported yet"
+- .NET Framework programs (an .exe that is itself an assembly): ".NET programs are not supported yet". With the .NET 8 runtime
+  for Windows, fetched by the user, `dotnet.exe program.dll` runs console programs; windows (WinForms, WPF), TLS and certificates do not work there yet
 - programs for ARM or for DOS, and DLLs started as if they were programs
 
 32-bit programs are at their beginning. `make -C userspace/win x86` (it needs

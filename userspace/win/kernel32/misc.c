@@ -282,6 +282,7 @@ EXPORT PVOID WINAPI LocateXStateFeature(PCONTEXT c, DWORD f, PDWORD len)
 
 /* no error reports are sent, so no file can be added to one */
 EXPORT HRESULT WINAPI WerRegisterFile(PCWSTR f, int t, DWORD fl) { (void)f; (void)t; (void)fl; return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED); }
+EXPORT HRESULT WINAPI WerRegisterRuntimeExceptionModule(PCWSTR f, PVOID c) { (void)f; (void)c; return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED); }
 EXPORT HRESULT WINAPI WerUnregisterFile(PCWSTR f) { (void)f; return HRESULT_FROM_WIN32(ERROR_NOT_FOUND); }
 
 /* a program may ask to be started again after a crash or an update; nobody does it here, but it can read what it asked for */

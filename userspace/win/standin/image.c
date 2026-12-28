@@ -18,30 +18,34 @@ static uint32_t rd32(const void *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 static uint16_t rd16(const void *p) { uint16_t v; memcpy(&v, p, 2); return v; }
 static uint64_t rd64(const void *p) { uint64_t v; memcpy(&v, p, 8); return v; }
 
-struct pehead { uint32_t off, opt, nsec, entry, imagesize, headsize, relrva, relsize; uint16_t chars, dllchars, subsystem, subma, submi; uint64_t base, stackres, stackcom; };
+struct pehead { uint32_t off, opt, nsec, entry, imagesize, headsize, relrva, relsize; uint16_t chars, dllchars, subsystem, subma, submi; uint64_t base, stackres, stackcom; uint32_t clirva; bool foreign; };
 
 static bool pe_head(const uint8_t *h, struct pehead *p)
 {
 	memset(p, 0, sizeof *p);
 	if (h[0] != 'M' || h[1] != 'Z') return false;
 	p->off = rd32(h + 0x3c);
-	if (p->off > 4096 - 264 || memcmp(h + p->off, "PE\0\0", 4) || rd16(h + p->off + 4) != (g_wow ? 0x14c : 0x8664)) return false;
+	if (p->off > 4096 - 264 || memcmp(h + p->off, "PE\0\0", 4)) return false;
 	p->nsec = rd16(h + p->off + 6);
 	p->chars = rd16(h + p->off + 22);
 	p->opt = p->off + 24;
-	if (rd16(h + p->opt) != (g_wow ? 0x10b : 0x20b)) return false;
+	uint16_t machine = rd16(h + p->off + 4), magic = rd16(h + p->opt);
+	bool pe32 = magic == 0x10b;
+	if (machine != (pe32 ? 0x14c : 0x8664) || (!pe32 && magic != 0x20b) || (g_wow && !pe32)) return false;
+	p->foreign = pe32 && !g_wow;            /* only il_only() makes that right */
 	p->entry = rd32(h + p->opt + 16);
-	p->base = g_wow ? rd32(h + p->opt + 28) : rd64(h + p->opt + 24);
+	p->base = pe32 ? rd32(h + p->opt + 28) : rd64(h + p->opt + 24);
 	p->subma = rd16(h + p->opt + 48);
 	p->submi = rd16(h + p->opt + 50);
 	p->imagesize = rd32(h + p->opt + 56);
 	p->headsize = rd32(h + p->opt + 60);
 	p->subsystem = rd16(h + p->opt + 68);
 	p->dllchars = rd16(h + p->opt + 70);
-	p->stackres = g_wow ? rd32(h + p->opt + 72) : rd64(h + p->opt + 72);
-	p->stackcom = g_wow ? rd32(h + p->opt + 76) : rd64(h + p->opt + 80);
-	const uint8_t *dirs = h + p->opt + (g_wow ? 96 : 112);
+	p->stackres = pe32 ? rd32(h + p->opt + 72) : rd64(h + p->opt + 72);
+	p->stackcom = pe32 ? rd32(h + p->opt + 76) : rd64(h + p->opt + 80);
+	const uint8_t *dirs = h + p->opt + (pe32 ? 96 : 112);
 	if (rd32(dirs - 4) > 5) { p->relrva = rd32(dirs + 40); p->relsize = rd32(dirs + 44); }
+	if (rd32(dirs - 4) > 14) p->clirva = rd32(dirs + 14 * 8);
 	return true;
 }
 
@@ -70,6 +74,25 @@ const char *image_refused(const char *path)
 	else if (machine != 0x8664 || magic != 0x20b) return "a Windows program for another processor";
 	if (rd16(h + off + 22) & 0x2000) return "a DLL, not a program";
 	return NULL;
+}
+
+/*
+ * A .NET assembly for any processor has the head of a 32-bit file and no machine code (ECMA-335 II.25): a process of
+ * 64 bits maps it too, unless its flags ask for 32 bits (0x2, and not as a mere preference, 0x20000).
+ */
+static bool il_only(int fd, const uint8_t *h, const struct pehead *p)
+{
+	uint8_t cli[20];
+	const struct pesec *s = (const void *)(h + p->opt + rd16(h + p->off + 20));
+	if (!p->clirva || p->imagesize < 72 || p->clirva > p->imagesize - 72) return false;    /* all 72 bytes of its head */
+	for (uint32_t i = 0; i < p->nsec && (const uint8_t *)(s + i + 1) <= h + 4096; i++) {
+		if (p->clirva < s[i].va || p->clirva - s[i].va >= s[i].rawsize || s[i].rawsize - (p->clirva - s[i].va) < 72) continue;
+		if (s[i].vsize && UP((uint64_t)s[i].vsize, PAGE) < (uint64_t)p->clirva - s[i].va + 72) return false;
+		if (pread(fd, cli, sizeof cli, (off_t)s[i].raw + p->clirva - s[i].va) != sizeof cli) return false;
+		uint32_t f = rd32(cli + 16);
+		return (f & 1) && (!(f & 2) || (f & 0x20000));
+	}
+	return false;
 }
 
 static uint32_t sec_prot(uint32_t f)
@@ -103,7 +126,7 @@ NTSTATUS image_map(struct section *s, void **out)
 	uint64_t size = UP(p.imagesize, PAGE);
 	uint8_t *b = p.base % GRAN ? NULL : vm_place(p.base, size);
 	if (!b) {
-		if ((p.chars & 1) || !p.relsize) return STATUS_CONFLICTING_ADDRESSES;   /* relocations were stripped */
+		if (!p.foreign && ((p.chars & 1) || !p.relsize)) return STATUS_CONFLICTING_ADDRESSES;   /* relocations were stripped */
 		b = vm_place(0, size);
 		st = STATUS_IMAGE_NOT_AT_BASE;
 	}
@@ -124,7 +147,7 @@ NTSTATUS image_map(struct section *s, void **out)
 			if (n > whole && pread(s->fd, b + sec[i].va + whole, n - whole, sec[i].raw + whole) < 0) return errno_status(errno);
 		} else if (n && pread(s->fd, b + sec[i].va, n, sec[i].raw) < 0) return errno_status(errno);
 	}
-	if (st) relocate(b, &p, (uint64_t)b - p.base);
+	if (st && !p.foreign) relocate(b, &p, (uint64_t)b - p.base);
 	vm_note(b, size, MEM_IMAGE, PAGE_EXECUTE_WRITECOPY);
 	mprotect(b, UP(p.headsize, PAGE), PROT_READ);
 	vm_note_range(b, p.headsize, PAGE_READONLY);
@@ -160,7 +183,7 @@ static struct object *section_from_fd(int fd, bool owns, const char *path, uint6
 	*st = STATUS_SUCCESS;
 	if (attrs & SEC_IMAGE) {
 		struct pehead p;
-		if (pread(fd, ob->section.head, 4096, 0) < 512 || !pe_head(ob->section.head, &p)) *st = STATUS_INVALID_IMAGE_FORMAT;
+		if (pread(fd, ob->section.head, 4096, 0) < 512 || !pe_head(ob->section.head, &p) || (p.foreign && !il_only(fd, ob->section.head, &p))) *st = STATUS_INVALID_IMAGE_FORMAT;
 		else ob->section.size = p.imagesize;
 	}
 	if (*st) { ob_put(ob); return NULL; }

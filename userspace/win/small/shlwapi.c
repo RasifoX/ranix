@@ -139,4 +139,7 @@ EXPORT COLORREF WINAPI ColorAdjustLuma(COLORREF c, int n, WINBOOL scale)
 	int v = scale ? n > 0 ? l + (240 - l) * n / 1000 : l * (n + 1000) / 1000 : l + n * 240 / 1000;
 	return ColorHLSToRGB(h, (WORD)(v < 0 ? 0 : v > 240 ? 240 : v), s);
 }
+/* the key with all below it */
+EXPORT DWORD WINAPI SHDeleteKeyW(HKEY h, LPCWSTR sub) { DWORD e = (DWORD)RegDeleteTreeW(h, sub); return e || !sub || !*sub ? e : (RegDeleteKeyW(h, sub), 0); }
+EXPORT DWORD WINAPI SHDeleteKeyA(HKEY h, LPCSTR sub) { DWORD e = (DWORD)RegDeleteTreeA(h, sub); return e || !sub || !*sub ? e : (RegDeleteKeyA(h, sub), 0); }
 DLL_MAIN

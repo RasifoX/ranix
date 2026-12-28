@@ -79,6 +79,14 @@ struct module *module_of(const void *p)
 
 static struct module *by_handle(const void *h) { struct module *m = module_of(h); return m && m->e.DllBase == h ? m : NULL; }
 
+/* a .NET assembly without machine code: nothing in it is bound or called here, its runtime reads it */
+static BOOL il_only(void *base)
+{
+	ULONG n;
+	const IMAGE_COR20_HEADER *il = image_dir(base, IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR, &n);
+	return il && (il->Flags & COMIMAGE_FLAGS_ILONLY);
+}
+
 static struct module *module_new(void *base, const WCHAR *full)
 {
 	struct module *m = rx_alloc(sizeof *m);
@@ -87,7 +95,7 @@ static struct module *module_new(void *base, const WCHAR *full)
 	m->e.DllBase = base;
 	m->e.SizeOfImage = m->nt->OptionalHeader.SizeOfImage;
 	m->e.EntryPoint = m->nt->OptionalHeader.AddressOfEntryPoint ? (BYTE *)base + m->nt->OptionalHeader.AddressOfEntryPoint : NULL;
-	m->e.OriginalBase = m->nt->OptionalHeader.ImageBase;
+	m->e.OriginalBase = m->nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC ? ((IMAGE_NT_HEADERS32 *)m->nt)->OptionalHeader.ImageBase : m->nt->OptionalHeader.ImageBase;
 	m->e.TimeDateStamp = m->nt->FileHeader.TimeDateStamp;
 	m->isdll = !!(m->nt->FileHeader.Characteristics & IMAGE_FILE_DLL);
 	m->e.Flags = LDRP_ENTRY_PROCESSED | (m->isdll ? LDRP_IMAGE_DLL : 0);
@@ -177,8 +185,7 @@ static NTSTATUS map_file(const WCHAR *dos, void **base)
 	IMAGE_NT_HEADERS *nh = RtlImageNtHeader(*base);
 	if (!nh || nh->FileHeader.Machine != OUR_MACHINE) {
 		/* pure IL assemblies are marked i386 and have no code of their own; everything else for another CPU is refused */
-		ULONG n;
-		if (!nh || nh->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR_MAGIC || !image_dir(*base, IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR, &n)) {
+		if (!nh || !il_only(*base)) {
 			NtUnmapViewOfSection(NtCurrentProcess(), *base);
 			return STATUS_INVALID_IMAGE_FORMAT;
 		}
@@ -507,9 +514,7 @@ static NTSTATUS load(const WCHAR *name, const struct search *how, struct module 
 		wcsrchr(dir, '\\')[1] = 0;
 		next.loaddir = dir;
 	}
-	ULONG n;
-	const IMAGE_COR20_HEADER *il = image_dir(base, IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR, &n);
-	if (il && (il->Flags & COMIMAGE_FLAGS_ILONLY)) { m->e.EntryPoint = NULL; m->tls = NULL; }
+	if (il_only(base)) { m->e.EntryPoint = NULL; m->tls = NULL; }
 	else if (!(how->flags & DONT_RESOLVE_DLL_REFERENCES)) st = bind_module(m, &next);
 	else m->e.EntryPoint = NULL;
 	if (NT_SUCCESS(st) && m->tls) st = tls_add(m);

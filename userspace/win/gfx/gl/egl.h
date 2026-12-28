@@ -12,6 +12,8 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 
+struct xcb_connection_t;
+
 namespace rxegl {
 
 struct Display {
@@ -21,7 +23,12 @@ struct Display {
 	bool noconfig;                  /* contexts work with surfaces of every config */
 	bool srgb;                      /* surfaces can be asked for in sRGB */
 	bool noerror, robust, flush;    /* context options */
+	EGLint drawable;                /* what a config must be good for: EGL_WINDOW_BIT, or EGL_PBUFFER_BIT when apart */
+	bool apart;                     /* another card than the screen's: its windows are pbuffers, copied (apart.cpp) */
+	xcb_connection_t *x;
 };
+
+struct Apart;
 
 /* a window, a pbuffer: something eglMakeCurrent takes */
 struct Surface {
@@ -29,6 +36,9 @@ struct Surface {
 	EGLSurface egl;
 	void *wayland;                  /* struct wl_egl_window * */
 	int width, height;
+	Apart *apart;
+	EGLConfig config;
+	unsigned flags;
 };
 
 enum : unsigned { SURFACE_SRGB = 1, SURFACE_KEEP = 2 /* swapping leaves the back buffer as it is */ };
@@ -39,6 +49,12 @@ Surface *window(Display *, EGLConfig, const RXG_SURFACE &, unsigned flags);
 Surface *pbuffer(Display *, EGLConfig, int width, int height, unsigned flags);
 void resize(Surface *, int width, int height);
 void destroy(Surface *);
+bool swap(Surface *);                   /* it is current for drawing */
+
+Apart *apart_open(Display *, const RXG_SURFACE &);
+void apart_close(Apart *, EGLSurface);
+bool apart_swap(Apart *, EGLSurface, int width, int height);
+bool apart_good(EGLDisplay, xcb_connection_t *);
 bool has_extension(const char *list, const char *name);
 
 typedef void (*GlFunction)(void);

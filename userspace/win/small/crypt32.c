@@ -97,4 +97,5 @@ EXPORT WINBOOL WINAPI CryptStringToBinaryA(LPCSTR s, DWORD n, DWORD f, BYTE *out
 EXPORT WINBOOL WINAPI CryptMsgClose(HCRYPTMSG m) { (void)m; return TRUE; }
 EXPORT WINBOOL WINAPI CryptMsgGetParam(HCRYPTMSG m, DWORD t, DWORD i, void *o, DWORD *n) { (void)m; (void)t; (void)i; (void)o; (void)n; SetLastError(ERROR_INVALID_HANDLE); return FALSE; }
 EXPORT DWORD WINAPI CertNameToStrW(DWORD e, PCERT_NAME_BLOB b, DWORD t, LPWSTR o, DWORD n) { (void)e; (void)b; (void)t; if (o && n) *o = 0; return 1; }
+EXPORT WINBOOL WINAPI CertAddEncodedCertificateToStore(HCERTSTORE h, DWORD enc, const BYTE *b, DWORD n, DWORD d, PCCERT_CONTEXT *out) { (void)h; (void)enc; (void)b; (void)n; (void)d; if (out) *out = NULL; return no(ERROR_NOT_SUPPORTED); }
 DLL_MAIN

@@ -691,3 +691,6 @@ EXPORT int WINAPI IdnToAscii(DWORD flags, LPCWSTR s, int n, LPWSTR out, int max)
 	return k;
 }
 EXPORT int WINAPI IdnToUnicode(DWORD flags, LPCWSTR s, int n, LPWSTR out, int max) { return IdnToAscii(flags, s, n, out, max); }
+
+EXPORT DWORD WINAPI VerLanguageNameW(DWORD lang, LPWSTR out, DWORD n) { return (DWORD)GetLocaleInfoW(lang & 0xffff, LOCALE_SLANGUAGE, out, (int)n); }
+EXPORT DWORD WINAPI VerLanguageNameA(DWORD lang, LPSTR out, DWORD n) { return (DWORD)GetLocaleInfoA(lang & 0xffff, LOCALE_SLANGUAGE, out, (int)n); }

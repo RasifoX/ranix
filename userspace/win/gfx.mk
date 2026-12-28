@@ -30,15 +30,15 @@ $(GFX_OBJ)/%.o: $(GFX_HERE)gfx/%.cpp
 GFX_GL := $(patsubst $(GFX_HERE)gfx/%.cpp,$(GFX_OBJ)/%.o,$(wildcard $(GFX_HERE)gfx/gl/*.cpp))
 $(OUT)/unix/win_gl.so: $(GFX_GL)
 	@mkdir -p $(@D)
-	$(GFX_CXX) $(GFX_LDFLAGS) -o $@ $^ -lEGL -lxcb -ldl
+	$(GFX_CXX) $(GFX_LDFLAGS) -o $@ $^ -lEGL -lxcb -lxcb-shm -lpthread -ldl
 
 # Direct3D: the interfaces are those of mingw-w64's headers
 GFX_DX ?= $(firstword $(wildcard /usr/$(W:%-=%)/include /usr/$(W:%-=%)/sys-root/mingw/include))
-GFX_D3D := $(patsubst $(GFX_HERE)gfx/%.cpp,$(GFX_OBJ)/%.o,$(wildcard $(GFX_HERE)gfx/d3d/*.cpp)) $(GFX_OBJ)/guids.o $(GFX_OBJ)/gl/egl.o
+GFX_D3D := $(patsubst $(GFX_HERE)gfx/%.cpp,$(GFX_OBJ)/%.o,$(wildcard $(GFX_HERE)gfx/d3d/*.cpp)) $(GFX_OBJ)/guids.o $(GFX_OBJ)/gl/egl.o $(GFX_OBJ)/gl/apart.o
 $(GFX_D3D): GFX_CXXFLAGS += -idirafter $(GFX_DX)
 $(OUT)/unix/win_d3d.so: $(filter-out %/disasm.o,$(GFX_D3D))
 	@mkdir -p $(@D)
-	$(GFX_CXX) $(GFX_LDFLAGS) -o $@ $^ -lEGL -lxcb -lpthread
+	$(GFX_CXX) $(GFX_LDFLAGS) -o $@ $^ -lEGL -lxcb -lxcb-shm -lpthread
 
 # ---- DLLs ---------------------------------------------------------------------------
 GFX_WFLAGS := -O2 -g -Wall -Wextra -fno-ident -fno-strict-aliasing -I$(GFX_HERE)include -I$(GFX_HERE)opengl32
@@ -106,7 +106,7 @@ RUN_gl = $(MAKE_GLSYS) && cp $(T)/t_gl.exe $(GFX_PE)/ && cd $(GFX_PE) && RXWIN_D
 GFX_TESTS := $(OUT)/tests/test_wgl $(OUT)/tests/dxbcdump $(OUT)/tests/glslcheck $(OUT)/tests/test_d3d11
 $(OUT)/tests/test_wgl: $(GFX_OBJ)/tests/test_wgl.o $(GFX_OBJ)/tests/fakehost.o $(OUT)/unix/win_gl.so
 	@mkdir -p $(@D)
-	$(GFX_CXX) -o $@ $^ -lEGL -lxcb -lpthread -Wl,-rpath,'$$ORIGIN/../unix'
+	$(GFX_CXX) -o $@ $^ -lEGL -lxcb -lxcb-shm -lpthread -Wl,-rpath,'$$ORIGIN/../unix'
 $(GFX_OBJ)/tests/pe/t_d3d11.o: GFX_CXXFLAGS += -idirafter $(GFX_DX)
 $(OUT)/tests/test_d3d11: $(GFX_OBJ)/tests/pe/t_d3d11.o $(GFX_OBJ)/tests/fakehost.o $(OUT)/unix/win_d3d.so
 	@mkdir -p $(@D)

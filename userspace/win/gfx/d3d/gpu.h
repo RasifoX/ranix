@@ -340,7 +340,7 @@ private:
 	EGLSurface surface = EGL_NO_SURFACE;	// that is current
 
 	// RXD3D_FPS: a line a second on stderr
-	struct { double since; uint32_t frames, draws; } speed = {};
+	struct { double since, last; uint32_t frames, draws, built; } speed = {};
 	void Speed(double time);
 };
 

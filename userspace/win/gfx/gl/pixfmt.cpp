@@ -42,7 +42,7 @@ static bool usable(const rxegl::Display *d, EGLConfig c)
 {
 	if (!(attribute(d->egl, c, EGL_RENDERABLE_TYPE) & EGL_OPENGL_BIT) || attribute(d->egl, c, EGL_COLOR_BUFFER_TYPE) != EGL_RGB_BUFFER) return false;
 	if (attribute(d->egl, c, EGL_CONFIG_CAVEAT) == EGL_NON_CONFORMANT_CONFIG) return false;
-	EGLint kinds = d->platform == RXG_NONE ? EGL_PBUFFER_BIT : EGL_WINDOW_BIT;
+	EGLint kinds = d->platform == RXG_NONE ? EGL_PBUFFER_BIT : d->drawable;
 	if ((attribute(d->egl, c, EGL_SURFACE_TYPE) & kinds) != kinds) return false;
 	/* another visual would need a window of its own kind, with transparency the program did not ask for */
 	return !d->visual || (UINT32)attribute(d->egl, c, EGL_NATIVE_VISUAL_ID) == d->visual;

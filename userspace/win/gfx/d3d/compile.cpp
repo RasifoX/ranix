@@ -13,6 +13,8 @@ namespace rxd3d {
 
 static const GLenum kinds[STAGES] = { GL_FRAGMENT_SHADER, GL_VERTEX_SHADER, GL_GEOMETRY_SHADER, GL_TESS_CONTROL_SHADER, GL_TESS_EVALUATION_SHADER, GL_COMPUTE_SHADER };
 
+std::atomic<uint32_t> built{ 0 };
+
 static uint32_t NextProgram()
 {
 	static std::atomic<uint32_t> last{ 0 };
@@ -107,6 +109,7 @@ void Compiler::Build(Code *c, Compiled *k)
 		shader.icb = {};
 	}
 	k->program.text = {};
+	built.fetch_add(1, std::memory_order_relaxed);
 	k->state.store(good ? 2 : 3, std::memory_order_release);
 	std::lock_guard<std::mutex> hold(lock);
 	ready.notify_all();

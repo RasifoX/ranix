@@ -30,6 +30,7 @@ namespace rxd3d {
 
 class Device;
 
+extern std::atomic<uint32_t> built;	// shaders made so far, on any thread
 void Log(const char *format, ...) __attribute__((format(printf, 1, 2)));	// a line on stderr
 extern bool verbose;								// RXD3D_DEBUG is set
 

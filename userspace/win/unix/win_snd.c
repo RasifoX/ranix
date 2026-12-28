@@ -29,9 +29,9 @@ struct dev {
 	int frame;                              /* bytes */
 	snd_pcm_t *pcm;
 	int fd;
-	/* the file: what has gone through since start, by the clock */
+	int64_t done;                           /* frames that have gone through */
+	/* the file: since start, by the clock */
 	struct timespec start;
-	int64_t done;
 	uint32_t bytes;
 };
 
@@ -154,8 +154,26 @@ bad:
 	close(d->fd);
 	return -1;
 }
+/* The write itself would wait too, but its caller holds the lock every program's
+ * sound goes through: they could not bring the next piece while the card plays this. */
+static int oss_room(struct dev *d, int n)
+{
+	audio_buf_info i;
+	for (int waits = 0; waits < 1000; waits++) {
+		if (ioctl(d->fd, SNDCTL_DSP_GETOSPACE, &i) < 0) return -1;
+		int64_t want = (int64_t)n * d->frame, all = (int64_t)i.fragstotal * i.fragsize;
+		if (want > all) want = all;
+		if (i.bytes >= want) return 0;
+		int64_t us = (want - i.bytes) * 1000000 / d->frame / d->f.rate;
+		usleep((useconds_t)(us < 500 ? 500 : us));
+	}
+	return -1;
+}
 static int oss_io(struct dev *d, char *p, int n)
 {
+	int left_to_hear;
+	if (d->dir == RXSND_OUT && d->done && ioctl(d->fd, SNDCTL_DSP_GETODELAY, &left_to_hear) >= 0 && left_to_hear <= 0) d->gaps++;
+	d->done += n;
 	size_t left = (size_t)n * (size_t)d->frame;
 	while (left) {
 		ssize_t r = d->dir == RXSND_IN ? read(d->fd, p, left) : write(d->fd, p, left);
@@ -255,7 +273,7 @@ static int RX_SYSV api_there(int dir, char *name, int n)
 	return 1;
 }
 static void *RX_SYSV api_open(int dir, rx_sndfmt *f) { return snd_do_open(dir, f); }
-static int RX_SYSV api_room(void *h, int n) { struct dev *d = h; return d->kind == ALSA ? alsa_room(d, n) : d->kind == WAV ? wav_room(d, n) : 0; }
+static int RX_SYSV api_room(void *h, int n) { struct dev *d = h; return d->kind == ALSA ? alsa_room(d, n) : d->kind == WAV ? wav_room(d, n) : oss_room(d, n); }
 static int RX_SYSV api_io(void *h, const void *p, int n) { struct dev *d = h; char *q = (char *)(uintptr_t)p; return d->kind == ALSA ? alsa_io(d, q, n) : d->kind == OSS ? oss_io(d, q, n) : wav_io(d, q, n); }
 static int RX_SYSV api_read(void *h, void *p, int n) { return api_io(h, p, n); }
 static int RX_SYSV api_delay(void *h)

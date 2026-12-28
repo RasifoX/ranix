@@ -441,7 +441,7 @@ void WINAPI Flushed(void)
 	Drawable *d = me.draw;
 	if (!d || d->holder != &me || d->kind == Drawable::PBUFFER) return;
 	if (d->kind == Drawable::BITMAP) to_bitmap(d);
-	else if (!format_of(d->display, d->format)->back) eglSwapBuffers(d->display->egl, d->surface->egl);
+	else if (!format_of(d->display, d->format)->back) rxegl::swap(d->surface);
 }
 
 BOOL WINAPI Swap(HDC dc)
@@ -451,7 +451,7 @@ BOOL WINAPI Swap(HDC dc)
 	if (d->kind == Drawable::BITMAP || !format_of(d->display, d->format)->back) { if (d == me.draw) Flushed(); return TRUE; }
 	if (d->kind == Drawable::PBUFFER) return TRUE;
 	if (d == me.draw && d->holder == &me) {
-		bool ok = eglSwapBuffers(d->display->egl, d->surface->egl);
+		bool ok = rxegl::swap(d->surface);
 		UINT32 serial = d->serial;
 		/* a new native window: the old surface stays bound until the program makes its context current again, so do it here */
 		RXG_SURFACE s = {};
@@ -468,7 +468,7 @@ BOOL WINAPI Swap(HDC dc)
 	std::lock_guard<std::mutex> hold(lock);
 	EGLDisplay egl = me.ctx->display->egl;
 	EGLSurface draw = eglGetCurrentSurface(EGL_DRAW), read = eglGetCurrentSurface(EGL_READ);
-	bool ok = eglMakeCurrent(egl, d->surface->egl, d->surface->egl, me.ctx->egl) && eglSwapBuffers(egl, d->surface->egl);
+	bool ok = eglMakeCurrent(egl, d->surface->egl, d->surface->egl, me.ctx->egl) && rxegl::swap(d->surface);
 	eglMakeCurrent(egl, draw, read, me.ctx->egl);
 	return ok || fail(ERROR_INVALID_OPERATION);
 }

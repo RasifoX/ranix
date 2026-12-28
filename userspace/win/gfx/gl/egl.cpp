@@ -36,6 +36,37 @@ static UINT32 root_visual(xcb_connection_t *c, int screen)
 	return i.rem ? i.data->root_visual : 0;
 }
 
+static bool software(EGLDeviceEXT device)
+{
+	static auto string = (PFNEGLQUERYDEVICESTRINGEXTPROC)resolve("eglQueryDeviceStringEXT");
+	return has_extension(string ? string(device, EGL_EXTENSIONS) : NULL, "EGL_MESA_device_software");
+}
+
+/* The screen's own OpenGL is done by the processor, or there is none: a card that
+ * is not the screen's draws then, if there is one that can. RXWIN_CARD=other asks
+ * for it on any screen, RXWIN_CARD=screen forbids it. DRI_PRIME is Mesa's: it has
+ * chosen by it already, among the cards it can show itself. */
+static EGLDisplay other_card(EGLDisplay screens, xcb_connection_t *x)
+{
+	const char *card = getenv("RXWIN_CARD"), *soft = getenv("LIBGL_ALWAYS_SOFTWARE");
+	const bool forced = card && !strcmp(card, "other");
+	if ((card && !strcmp(card, "screen")) || (!forced && soft && *soft && strcmp(soft, "0") && strcmp(soft, "false"))) return EGL_NO_DISPLAY;
+	auto devices = (PFNEGLQUERYDEVICESEXTPROC)resolve("eglQueryDevicesEXT");
+	auto attribute = (PFNEGLQUERYDISPLAYATTRIBEXTPROC)resolve("eglQueryDisplayAttribEXT");
+	EGLAttrib own = 0;
+	if (screens && attribute) attribute(screens, EGL_DEVICE_EXT, &own);
+	if (!forced && screens && (!own || !software((EGLDeviceEXT)own))) return EGL_NO_DISPLAY;
+	EGLDeviceEXT all[16];
+	EGLint n = 0;
+	if (!devices || !devices(16, all, &n)) return EGL_NO_DISPLAY;
+	for (int i = 0; i < n; i++) {
+		if (all[i] == (EGLDeviceEXT)own || software(all[i])) continue;
+		EGLDisplay d = eglGetPlatformDisplay(EGL_PLATFORM_DEVICE_EXT, all[i], NULL);
+		if (d && d != screens && eglInitialize(d, NULL, NULL) && apart_good(d, x)) return d;
+	}
+	return EGL_NO_DISPLAY;
+}
+
 static bool open_platform(Display *d, const RXG_SURFACE &where)
 {
 	const char *client = eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
@@ -46,6 +77,7 @@ static bool open_platform(Display *d, const RXG_SURFACE &where)
 		EGLAttrib attrs[] = { EGL_PLATFORM_XCB_SCREEN_EXT, screen, EGL_NONE };
 		d->egl = eglGetPlatformDisplay(EGL_PLATFORM_XCB_EXT, c, attrs);
 		d->visual = root_visual(c, screen);
+		d->x = c;
 	} else if (where.platform == RXG_WAYLAND) d->egl = eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR, where.display, NULL);
 	else if (where.platform == RXG_NONE) d->egl = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
 	return d->egl != EGL_NO_DISPLAY;
@@ -59,8 +91,17 @@ Display *display(const RXG_SURFACE &where)
 	if (tried[where.platform]) return d->egl ? d : NULL;
 	tried[where.platform] = true;
 	d->platform = where.platform;
-	EGLint major, minor;
-	if (!open_platform(d, where) || !eglInitialize(d->egl, &major, &minor)) {
+	d->drawable = EGL_WINDOW_BIT;
+	if (!open_platform(d, where) || !eglInitialize(d->egl, NULL, NULL)) d->egl = EGL_NO_DISPLAY;
+	if (d->x || where.platform == RXG_NONE)
+		if (EGLDisplay other = other_card(d->egl, d->x)) {
+			if (d->egl) eglTerminate(d->egl);
+			d->egl = other;
+			d->apart = true;
+			d->drawable = EGL_PBUFFER_BIT;
+			d->visual = 0;
+		}
+	if (!d->egl) {
 		fprintf(stderr, "win_gl: no OpenGL here (EGL error %#x)\n", eglGetError());
 		d->egl = NULL;
 		return NULL;
@@ -107,6 +148,11 @@ Surface *window(Display *d, EGLConfig config, const RXG_SURFACE &native, unsigne
 {
 	EGLAttrib attrs[8];
 	int n = 0;
+	if (d->apart) {
+		Surface *s = pbuffer(d, config, native.width > 0 ? native.width : 1, native.height > 0 ? native.height : 1, flags);
+		if (s && !(s->apart = apart_open(d, native))) { destroy(s); return NULL; }
+		return s;
+	}
 	xcb_window_t xid = (xcb_window_t)native.window;
 	void *handle = &xid, *way = NULL;
 	if (d->platform == RXG_WAYLAND) {
@@ -125,7 +171,7 @@ Surface *window(Display *d, EGLConfig config, const RXG_SURFACE &native, unsigne
 		return NULL;
 	}
 	if (flags & SURFACE_KEEP) eglSurfaceAttrib(d->egl, egl, EGL_SWAP_BEHAVIOR, EGL_BUFFER_PRESERVED);
-	return new Surface{ d, egl, way, native.width, native.height };
+	return new Surface{ d, egl, way, native.width, native.height, NULL, config, flags };
 }
 
 Surface *pbuffer(Display *d, EGLConfig config, int width, int height, unsigned flags)
@@ -141,13 +187,22 @@ Surface *pbuffer(Display *d, EGLConfig config, int width, int height, unsigned f
 		attrs[4] = EGL_NONE;
 		egl = eglCreatePbufferSurface(d->egl, config, attrs);
 	}
-	return egl ? new Surface{ d, egl, NULL, width, height } : NULL;
+	return egl ? new Surface{ d, egl, NULL, width, height, NULL, config, flags } : NULL;
 }
 
 /* X11 tells Mesa itself */
 void resize(Surface *s, int width, int height)
 {
 	if (s->width == width && s->height == height) return;
+	if (s->apart && width > 0 && height > 0) {      /* another pbuffer in its place, current where the old one was */
+		Surface *n = pbuffer(s->display, s->config, width, height, s->flags);
+		if (!n) return;
+		EGLSurface draw = eglGetCurrentSurface(EGL_DRAW), read = eglGetCurrentSurface(EGL_READ);
+		if (draw == s->egl || read == s->egl) eglMakeCurrent(s->display->egl, draw == s->egl ? n->egl : draw, read == s->egl ? n->egl : read, eglGetCurrentContext());
+		eglDestroySurface(s->display->egl, s->egl);
+		s->egl = n->egl;
+		delete n;
+	}
 	s->width = width;
 	s->height = height;
 	if (s->wayland && width > 0 && height > 0) wl.resize(s->wayland, width, height, 0, 0);
@@ -156,9 +211,15 @@ void resize(Surface *s, int width, int height)
 void destroy(Surface *s)
 {
 	if (!s) return;
+	apart_close(s->apart, s->egl);
 	eglDestroySurface(s->display->egl, s->egl);
 	if (s->wayland) wl.destroy(s->wayland);
 	delete s;
+}
+
+bool swap(Surface *s)
+{
+	return s->apart ? apart_swap(s->apart, s->egl, s->width, s->height) : eglSwapBuffers(s->display->egl, s->egl);
 }
 
 }
