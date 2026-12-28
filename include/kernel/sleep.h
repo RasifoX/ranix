@@ -76,7 +76,7 @@ int  sleep_in_progress(void);           /* 1 between the parking of the CPUs and
 
 struct vfs_inode;
 struct vfs_inode *power_sysfs_root(void);     /* /sys/power */
-struct vfs_inode *rtc_sysfs_root(void);       /* /sys/class/rtc */
+void rtc_class_init(void);                     /* /sys/class/rtc/rtc0 */
 
 /* the clock side (kernel/sys/syscall_proc.c) */
 void clock_sleep_resume(uint64_t mono_at_entry_ns, uint64_t slept_ns);

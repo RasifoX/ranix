@@ -38,7 +38,7 @@
 enum {
 	N_NONE, N_DEVCHAR, N_CLASS, N_NODE0, N_NODE1, N_PLAT, N_PCIDRM, N_CONN, N_PLATROOT,
 	F_FIRST,
-	F_DEV0 = F_FIRST, F_DEV1, F_UEV0, F_UEV1, F_VERSION, F_PUEVENT,
+	F_DEV0 = F_FIRST, F_DEV1, F_UEV0, F_UEV1, F_UEVC, F_VERSION, F_PUEVENT,
 	F_CSTATUS, F_CENABLED, F_CDPMS, F_CMODES, F_FLIP, F_GT, F_POWER, F_ACPI,
 	L_FIRST,
 	L_SUBDRM = L_FIRST, L_SUBPLAT, L_DRIVER, L_DEVICE, L_CARD0, L_RENDER, L_CONNL,
@@ -57,12 +57,12 @@ static const child_t ch_node1[]   = { { "dev", F_DEV1 }, { "uevent", F_UEV1 }, {
 static const child_t ch_plat[]    = { { "uevent", F_PUEVENT }, { "subsystem", L_SUBPLAT }, { "driver", L_DRIVER }, { "drm", N_PCIDRM } };
 static const child_t ch_pcidrm[]  = { { "card0", N_NODE0 }, { "renderD128", N_NODE1 } };
 static const child_t ch_conn[]    = { { "status", F_CSTATUS }, { "enabled", F_CENABLED }, { "dpms", F_CDPMS },
-                                      { "modes", F_CMODES }, { "subsystem", L_SUBDRM }, { "device", L_DEVICE } };
+                                      { "modes", F_CMODES }, { "uevent", F_UEVC }, { "subsystem", L_SUBDRM }, { "device", L_DEVICE } };
 static const child_t ch_platroot[] = { { "simple-framebuffer.0", N_PLAT } };
 
 /* Closed by default: what libdrm and Mesa need to find the device is world-readable,
  * as on Linux; Ranix's own control and diagnostic files are root's alone, and only
- * ranix_flip, ranix_gt and the nodes' uevent files take writes. */
+ * ranix_flip, ranix_gt and the uevent files take writes. */
 static uint32_t node_mode(int node)
 {
 	if (node < F_FIRST) return S_IFDIR | 0555;
@@ -70,7 +70,7 @@ static uint32_t node_mode(int node)
 	switch (node) {
 	case F_FLIP: case F_GT:     return S_IFREG | 0600;
 	case F_POWER: case F_ACPI:  return S_IFREG | 0400;
-	case F_UEV0: case F_UEV1:   return S_IFREG | 0644;   /* a write sends the event again */
+	case F_UEV0: case F_UEV1: case F_UEVC: return S_IFREG | 0644;   /* a write sends the event again */
 	default:                    return S_IFREG | 0444;
 	}
 }
@@ -228,6 +228,7 @@ static int gen(int node, char *o)
 		n += puts_(o + n, node == F_UEV0 ? "\nDEVNAME=dri/card0\n" : "\nDEVNAME=dri/renderD128\n");
 		n += puts_(o + n, "DEVTYPE=drm_minor\n");
 		break;
+	case F_UEVC:    n += puts_(o + n, "DEVTYPE=drm_connector\n"); break;
 	case F_VERSION: n += puts_(o, "drm 1.1.0 20060810\n"); break;
 	case F_PUEVENT:   /* the platform device a display on no PCI bus stands on */
 		n += puts_(o + n, "DRIVER=");
@@ -348,13 +349,13 @@ static ssize_t file_read(vfs_file_t *f, void *buf, size_t len)
 static ssize_t file_write(vfs_file_t *f, const void *buf, size_t len)
 {
 	int node = (int)(uintptr_t)f->inode->priv;
-	if (node == F_UEV0 || node == F_UEV1) {   /* udevadm trigger: the node's event again */
+	if (node == F_UEV0 || node == F_UEV1 || node == F_UEVC) {   /* udevadm trigger: the device's event again */
 		char text[512], env[128];
 		if (len >= sizeof(text)) return -EINVAL_;
 		if (fop_copy_from(text, buf, len) != 0) return -EFAULT_;
 		int n = gen(node, env);
 		char path[256];
-		if (home(node == F_UEV0 ? N_NODE0 : N_NODE1, path, sizeof path) < 0) return -ENODEV_;
+		if (home(node == F_UEV0 ? N_NODE0 : node == F_UEV1 ? N_NODE1 : N_CONN, path, sizeof path) < 0) return -ENODEV_;
 		return uevent_synth(text, len, path, "drm", env, (size_t)n);
 	}
 	if (node != F_FLIP && node != F_GT) return -EACCES_;

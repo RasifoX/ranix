@@ -27,6 +27,7 @@
 #include <kernel/capabilities.h>
 #include <kernel/cmdline.h>
 #include <kernel/cpumask.h>
+#include <kernel/device.h>
 #include <kernel/errno.h>
 #include <kernel/hal.h>
 #include <kernel/kprintf.h>
@@ -215,7 +216,7 @@ out:
 /* ---- the files ---- */
 
 enum { N_ROOT = 1, N_STATE, N_MEMSLEEP, N_LAST, N_STATS, N_SUCCESS, N_FAIL, N_STEP,
-       N_RTCCLASS, N_RTC0, N_WAKEALARM, N_RTCNAME, N_MAX };
+       N_MAX };
 
 static const struct { int parent; const char *name; uint32_t mode; } nodes[N_MAX] = {
 	[N_STATE]     = { N_ROOT, "state", S_IFREG | 0644 },
@@ -225,9 +226,6 @@ static const struct { int parent; const char *name; uint32_t mode; } nodes[N_MAX
 	[N_SUCCESS]   = { N_STATS, "success", S_IFREG | 0444 },
 	[N_FAIL]      = { N_STATS, "fail", S_IFREG | 0444 },
 	[N_STEP]      = { N_STATS, "last_failed_step", S_IFREG | 0444 },
-	[N_RTC0]      = { N_RTCCLASS, "rtc0", S_IFDIR | 0555 },
-	[N_WAKEALARM] = { N_RTC0, "wakealarm", S_IFREG | 0644 },
-	[N_RTCNAME]   = { N_RTC0, "name", S_IFREG | 0444 },
 };
 
 static vfs_iops_t pdir_iops;
@@ -241,7 +239,7 @@ static vfs_inode_t *mk(int id)
 	in->refcount = 1;
 	in->priv = (void *)(uintptr_t)id;
 	in->priv_static = 1;
-	uint32_t mode = id == N_ROOT || id == N_RTCCLASS ? (S_IFDIR | 0555) : nodes[id].mode;
+	uint32_t mode = id == N_ROOT ? (S_IFDIR | 0555) : nodes[id].mode;
 	in->mode = mode;
 	if (S_ISDIR(mode)) {
 		in->nlink = 2; in->iops = &pdir_iops; in->fops = &pdir_fops; in->no_cache = 1;
@@ -307,12 +305,6 @@ static int fill(int id, char *t)
 	case N_SUCCESS:   n = put_u(t, 0, n_success); t[n++] = '\n'; break;
 	case N_FAIL:      n = put_u(t, 0, n_fail); t[n++] = '\n'; break;
 	case N_STEP:      n = put(t, 0, failed_step); t[n++] = '\n'; break;
-	case N_WAKEALARM: {
-		int64_t a = rtc_wakealarm_get();
-		if (a > 0) { n = put_u(t, 0, (uint64_t)a); t[n++] = '\n'; }
-		break;
-	}
-	case N_RTCNAME:   n = put(t, 0, "rtc_cmos\n"); break;
 	}
 	return n < 0 ? 0 : n;
 }
@@ -332,7 +324,7 @@ static ssize_t pfile_read(vfs_file_t *f, void *buf, size_t len)
 static ssize_t pfile_write(vfs_file_t *f, const void *buf, size_t len)
 {
 	int id = dir_id(f->inode);
-	if (id != N_STATE && id != N_MEMSLEEP && id != N_WAKEALARM) return -EINVAL;
+	if (id != N_STATE && id != N_MEMSLEEP) return -EINVAL;
 	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
 	char k[32];
 	size_t n = len < sizeof(k) ? len : sizeof(k);
@@ -342,17 +334,6 @@ static ssize_t pfile_write(vfs_file_t *f, const void *buf, size_t len)
 		if (m < 0 || (m == SLEEP_DEEP && !arch_sleep_deep_ok())) return -EINVAL;
 		mem_default = m;
 		return (ssize_t)len;
-	}
-	if (id == N_WAKEALARM) {
-		/* "+N" from the RTC's own second, as Linux (rtc_read_time): the alarm
-		 * matches the RTC, whose second does not turn with the wall clock's, and
-		 * from the wall clock N came out up to a second short (2.7 s for +4) */
-		int64_t at, s = arch_rtc_read(), ns;
-		if (s <= 0) ranix_walltime(&s, &ns);
-		if (wakealarm_parse(k, n, s, &at)) return -EINVAL;
-		if (at && rtc_wakealarm_get() > 0) return -EBUSY;    /* as Linux: clear with 0 first */
-		int e = rtc_wakealarm_set(at);
-		return e ? e : (ssize_t)len;
 	}
 	int kind = sleep_parse_state(k, n, mem_default);
 	if (kind < 0) return kind;
@@ -365,4 +346,51 @@ static vfs_fops_t pfile_fops = { .read = pfile_read, .write = pfile_write };
 static vfs_fops_t pdir_fops = { 0 };
 
 vfs_inode_t *power_sysfs_root(void) { return mk(N_ROOT); }
-vfs_inode_t *rtc_sysfs_root(void) { return mk(N_RTCCLASS); }
+
+/* ---- /sys/class/rtc/rtc0 ---- */
+
+static int rtc_name(device_t *d, const dev_attr_t *a, char *t, int cap)
+{
+	(void)d; (void)a; (void)cap;
+	return put(t, 0, "rtc_cmos\n");
+}
+
+static int alarm_show(device_t *d, const dev_attr_t *at, char *t, int cap)
+{
+	(void)d; (void)at; (void)cap;
+	int64_t a = rtc_wakealarm_get();
+	int n = 0;
+	if (a > 0) { n = put_u(t, 0, (uint64_t)a); t[n++] = '\n'; }
+	return n;
+}
+
+static int alarm_store(device_t *d, const dev_attr_t *a, const char *k, int n)
+{
+	(void)d; (void)a;
+	if (!capable_task(task_current(), CAP_SYS_ADMIN)) return -EPERM;
+	/* "+N" from the RTC's own second, as Linux (rtc_read_time): the alarm
+	 * matches the RTC, whose second does not turn with the wall clock's, and
+	 * from the wall clock N came out up to a second short (2.7 s for +4) */
+	int64_t at, s = arch_rtc_read(), ns;
+	if (s <= 0) ranix_walltime(&s, &ns);
+	if (wakealarm_parse(k, (size_t)n, s, &at)) return -EINVAL;
+	if (at && rtc_wakealarm_get() > 0) return -EBUSY;    /* as Linux: clear with 0 first */
+	return rtc_wakealarm_set(at);
+}
+
+static void stays(device_t *d) { (void)d; }
+
+/* its node, /dev/rtc0, is devfs's own */
+void rtc_class_init(void)
+{
+	static const dev_attr_t attrs[] = {
+		{ .name = "name", .mode = 0444, .show = rtc_name },
+		{ .name = "wakealarm", .mode = 0644, .show = alarm_show, .store = alarm_store },
+		{ .name = NULL },
+	};
+	static const dev_attr_t *const groups[] = { attrs, NULL };
+	static device_t dev = { .name = "rtc0", .cls = "rtc", .groups = groups, .devname = "rtc0", .devt_valid = 1, .release = stays };
+	dev.devt = device_mkdev(254, 0);
+	device_init(&dev);
+	device_add(&dev);
+}

@@ -95,7 +95,7 @@ struct sysnode *sysnode_mkdir(struct sysnode *parent, const char *name, device_t
 void sysnode_attr(struct sysnode *dir, device_t *d, const dev_attr_t *a);
 void sysnode_link(struct sysnode *dir, const char *name, const char *target);   /* target below /sys */
 void sysnode_unlink(struct sysnode *dir, const char *name);
-void sysnode_remove(struct sysnode *n);                              /* it and all below; empty glue above too */
-int  sysnode_path(const struct sysnode *n, char *out, int cap);
+void sysnode_remove(struct sysnode **at);                            /* it and all below; empty glue above too; *at NULL after */
+int  sysnode_where(struct sysnode *const *at, char *out, int cap);   /* its path, or -1 with *at NULL */
 
 #endif

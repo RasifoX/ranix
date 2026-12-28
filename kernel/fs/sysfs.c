@@ -105,7 +105,7 @@ static vfs_iops_t sysfs_root_iops, sysfs_kernel_iops, sysfs_class_iops,
                   sysfs_attrdir_iops, sysfs_slaves_iops, sysfs_holders_iops,
                   sysfs_classblock_iops, sysfs_firmware_iops, sysfs_efi_iops, sysfs_empty_iops,
                   sysfs_module_iops,
-                  sysfs_ttyclass_iops, sysfs_ttydev_iops,
+                  sysfs_ttyclass_iops, sysfs_ttyhome_iops, sysfs_ttydev_iops,
                   sysfs_pcidrivers_iops, sysfs_pcidrv_iops, sysfs_pciroot_iops,
                   sysfs_phyclass_iops, sysfs_phyhome_iops, sysfs_phy_iops;
 static vfs_fops_t sysfs_file_fops;
@@ -800,6 +800,8 @@ static int sysfs_may_turn(int type)
 	return p->egid == g || groups_has(p, g);
 }
 
+static void tty_home(int i, char *path);
+
 /* A write to a device's uevent file sends its event again (udevadm trigger):
  * the action and optional "UUID KEY=VALUE..." of Linux's synthetic uevents.
  * The file is root's (0644), as on Linux. */
@@ -823,9 +825,7 @@ static ssize_t sysfs_uevent_write(sysfs_priv_t *pr, const void *buf, size_t len)
 	} else if (pr->type == SF_TTY_UEVENT) {
 		n = sysfs_tty_fill(SF_TTY_UEVENT, pr->dev, env);
 		if (n <= 0) return -ENODEV;
-		int k = put_str(path, "/devices/virtual/tty/");
-		k += put_str(path + k, sysfs_tty_at(pr->dev, NULL, NULL));
-		path[k] = '\0';
+		tty_home(pr->dev, path);
 		subsys = "tty";
 	} else {
 		netdev_t *d = net_dev_by_index(current_net_ns(), pr->dev);
@@ -1811,8 +1811,6 @@ static vfs_inode_t *sysfs_class_lookup(vfs_inode_t *dir, const char *name)
 	(void)dir;
 	if (strcmp(name, "net") == 0) return sysfs_dir(&sysfs_net_iops, -1);
 	if (strcmp(name, "drm") == 0) return drm_sysfs_root("class/drm");
-	if (strcmp(name, "power_supply") == 0) return power_supply_sysfs_root();
-	if (strcmp(name, "rtc") == 0) return rtc_sysfs_root();
 	if (strcmp(name, "block") == 0) return sysfs_dir(&sysfs_classblock_iops, -1);
 	if (strcmp(name, "input") == 0) return input_sysfs_root("class/input");
 	if (strcmp(name, "tty") == 0) return sysfs_dir(&sysfs_ttyclass_iops, -1);
@@ -1822,8 +1820,9 @@ static vfs_inode_t *sysfs_class_lookup(vfs_inode_t *dir, const char *name)
 static int sysfs_class_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	(void)dir;
-	const char *names[] = { "net", "drm", "power_supply", "rtc", "block", "input", "tty", "ieee80211" };
-	if (idx >= 8) return after(sysfs_dev_readdir("/class", idx - 8, out), idx, out);
+	const char *names[] = { "net", "drm", "block", "input", "tty", "ieee80211" };
+	const uint32_t n = sizeof names / sizeof names[0];
+	if (idx >= n) return after(sysfs_dev_readdir("/class", idx - n, out), idx, out);
 	out->ino = 0; out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
 	put_str(out->name, names[idx]); out->name[strlen(names[idx])] = '\0';
 	return 0;
@@ -1886,7 +1885,7 @@ static int sysfs_tty_fill(int type, int i, char *tmp)
 	}
 	return n;
 }
-static vfs_inode_t *sysfs_ttyclass_lookup(vfs_inode_t *dir, const char *name)
+static vfs_inode_t *sysfs_ttyhome_lookup(vfs_inode_t *dir, const char *name)
 {
 	(void)dir;
 	const char *t;
@@ -1894,7 +1893,25 @@ static vfs_inode_t *sysfs_ttyclass_lookup(vfs_inode_t *dir, const char *name)
 		if (strcmp(name, t) == 0) return sysfs_dir(&sysfs_ttydev_iops, i);
 	return NULL;
 }
-static int sysfs_ttyclass_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+static void tty_home(int i, char *path)
+{
+	int n = put_str(path, "/devices/virtual/tty/");
+	n += put_str(path + n, sysfs_tty_at(i, NULL, NULL));
+	path[n] = '\0';
+}
+static vfs_inode_t *sysfs_ttyclass_lookup(vfs_inode_t *dir, const char *name)
+{
+	(void)dir;
+	char to[64];
+	const char *t;
+	for (int i = 0; (t = sysfs_tty_at(i, NULL, NULL)); i++) {
+		if (strcmp(name, t)) continue;
+		tty_home(i, to);
+		return sysfs_link("/class/tty", to);
+	}
+	return NULL;
+}
+static int sysfs_ttyhome_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	(void)dir;
 	const char *t = sysfs_tty_at((int)idx, NULL, NULL);
@@ -1902,6 +1919,12 @@ static int sysfs_ttyclass_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *
 	out->ino = 0; out->mode = S_IFDIR | 0555; out->next_off = idx + 1;
 	put_str(out->name, t); out->name[strlen(t)] = '\0';
 	return 0;
+}
+static int sysfs_ttyclass_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
+{
+	int r = sysfs_ttyhome_readdir(dir, idx, out);
+	out->mode = S_IFLNK | 0777;
+	return r;
 }
 static int tty_has_active(int i)
 {
@@ -1916,16 +1939,22 @@ static vfs_inode_t *sysfs_ttydev_lookup(vfs_inode_t *dir, const char *name)
 	if (strcmp(name, "dev") == 0) return sysfs_file(SF_TTY_DEV, i);
 	if (strcmp(name, "uevent") == 0) return sysfs_file_rw(SF_TTY_UEVENT, i);   /* udevadm trigger writes it */
 	if (strcmp(name, "active") == 0 && tty_has_active(i)) return sysfs_file(SF_TTY_ACTIVE, i);
+	if (strcmp(name, "subsystem") == 0) {
+		char me[64];
+		tty_home(i, me);
+		return sysfs_link(me, "/class/tty");
+	}
 	return NULL;
 }
 static int sysfs_ttydev_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *out)
 {
 	sysfs_priv_t *pr = dir->priv;
 	int i = pr ? pr->dev : -1;
-	static const char *const files[] = { "dev", "uevent", "active" };
-	uint32_t nf = tty_has_active(i) ? 3 : 2;
+	static const char *const files[] = { "dev", "uevent", "subsystem", "active" };
+	static const uint32_t modes[] = { S_IFREG | 0444, S_IFREG | 0644, S_IFLNK | 0777, S_IFREG | 0444 };
+	uint32_t nf = tty_has_active(i) ? 4 : 3;
 	if (idx >= nf) return -1;
-	out->ino = 0; out->mode = idx == 1 ? S_IFREG | 0644 : S_IFREG | 0444; out->next_off = idx + 1;
+	out->ino = 0; out->mode = modes[idx]; out->next_off = idx + 1;
 	put_str(out->name, files[idx]); out->name[strlen(files[idx])] = '\0';
 	return 0;
 }
@@ -2299,17 +2328,18 @@ static int sysfs_vblock_readdir(vfs_inode_t *dir, uint32_t idx, vfs_dirent_t *ou
 
 /* /sys/devices/virtual: Linux's devices on no bus; drivers/input/input_sysfs.c
  * owns the directory and lists input/ first, then these */
-static const char *const virtual_names[] = { "block", "net", "ieee80211" };
+static const char *const virtual_names[] = { "block", "net", "ieee80211", "tty" };
 vfs_inode_t *sysfs_virtual_lookup(const char *name)
 {
 	if (strcmp(name, "block") == 0) return sysfs_dir(&sysfs_vblock_iops, -1);
 	if (strcmp(name, "net") == 0)   return sysfs_dir(&sysfs_netgrp_iops, 0);
 	if (strcmp(name, "ieee80211") == 0) return sysfs_dir(&sysfs_phyhome_iops, -1);
+	if (strcmp(name, "tty") == 0) return sysfs_dir(&sysfs_ttyhome_iops, -1);
 	return sysfs_dev_lookup("/devices/virtual", name);
 }
 int sysfs_virtual_readdir(uint32_t idx, vfs_dirent_t *out)
 {
-	if (idx >= 3) return sysfs_dev_readdir("/devices/virtual", idx - 3, out);
+	if (idx >= 4) return sysfs_dev_readdir("/devices/virtual", idx - 4, out);
 	out->ino = 0; out->mode = S_IFDIR | 0555;
 	put_str(out->name, virtual_names[idx]); out->name[strlen(virtual_names[idx])] = '\0';
 	return 0;
@@ -2605,9 +2635,7 @@ static vfs_inode_t *sysfs_devchar_lookup(vfs_inode_t *dir, const char *name)
 	char t[64];
 	for (int i = 0; devchar_tty_name(i, t); i++) {
 		if (strcmp(t, name)) continue;
-		int n = put_str(t, "/class/tty/");
-		n += put_str(t + n, sysfs_tty_at(i, NULL, NULL));
-		t[n] = '\0';
+		tty_home(i, t);
 		return sysfs_link("/dev/char", t);
 	}
 	vfs_inode_t *rest = drm_sysfs_root("dev/char");
@@ -2747,6 +2775,7 @@ INO_DIR_IOPS(sysfs_root_iops, sysfs_root_lookup, sysfs_root_readdir);
 INO_DIR_IOPS(sysfs_kernel_iops, sysfs_kernel_lookup, sysfs_kernel_readdir);
 INO_DIR_IOPS(sysfs_class_iops, sysfs_class_lookup, sysfs_class_readdir);
 INO_DIR_IOPS(sysfs_ttyclass_iops, sysfs_ttyclass_lookup, sysfs_ttyclass_readdir);
+INO_DIR_IOPS(sysfs_ttyhome_iops, sysfs_ttyhome_lookup, sysfs_ttyhome_readdir);
 INO_DIR_IOPS(sysfs_ttydev_iops, sysfs_ttydev_lookup, sysfs_ttydev_readdir);
 INO_DIR_IOPS(sysfs_net_iops, sysfs_net_lookup, sysfs_net_readdir);
 INO_DIR_IOPS(sysfs_netdev_iops, sysfs_netdev_lookup, sysfs_netdev_readdir);

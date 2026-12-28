@@ -48,10 +48,10 @@ static vfs_fops_t file_fops, dir_fops;
 
 /* the hand-written directories a device may add to */
 static const char *const by_hand[] = {
-	"/class", "/class/net", "/class/drm", "/class/power_supply", "/class/rtc", "/class/block",
+	"/class", "/class/net", "/class/drm", "/class/block",
 	"/class/input", "/class/tty", "/class/ieee80211", "/bus", "/bus/pci", "/bus/pci/drivers",
 	"/dev", "/dev/char", "/dev/block", "/devices", "/devices/virtual", "/devices/virtual/input",
-	"/devices/virtual/net", "/devices/virtual/block", "/devices/virtual/ieee80211",
+	"/devices/virtual/net", "/devices/virtual/block", "/devices/virtual/ieee80211", "/devices/virtual/tty",
 	"/devices/platform", "/module", "/kernel", "/firmware", "/power", "/fs",
 };
 
@@ -139,7 +139,8 @@ static sysnode_t *node_at(const char *path, int make)
 	return n;
 }
 
-int sysnode_path(const sysnode_t *n, char *out, int cap)
+/* tree_lock held */
+static int sysnode_path(const sysnode_t *n, char *out, int cap)
 {
 	int len = 0;
 	if (!n || n->dead) return -1;
@@ -228,16 +229,26 @@ static void drop_glue(sysnode_t *up)
 	}
 }
 
-void sysnode_remove(sysnode_t *n)
+void sysnode_remove(sysnode_t **at)
 {
-	if (!n) return;
 	mutex_lock(&tree_lock);
-	if (!n->dead) {
+	sysnode_t *n = *at;
+	*at = NULL;
+	if (n && !n->dead) {
 		sysnode_t *up = n->parent;
 		cut(n);
 		drop_glue(up);
 	}
 	mutex_unlock(&tree_lock);
+}
+
+/* The path of a node its owner may be removing: both look at *at under the lock. */
+int sysnode_where(sysnode_t *const *at, char *out, int cap)
+{
+	mutex_lock(&tree_lock);
+	int r = sysnode_path(*at, out, cap);
+	mutex_unlock(&tree_lock);
+	return r;
 }
 
 void sysnode_unlink(sysnode_t *dir, const char *name)

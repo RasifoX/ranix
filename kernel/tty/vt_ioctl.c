@@ -99,6 +99,13 @@ static void vt_reset(int v)   /* Linux's reset_vc: back to VT_AUTO */
 	spin_unlock_irq(&vt_lock, f);
 }
 
+/* the front VT shows text: a desktop had the screen, and the lights of the lock keys */
+static void text_back(void)
+{
+	fb_tty_set_graphics(0);
+	input_kbd_relight();
+}
+
 /* Linux's complete_change_console: VT n in front, its mode on the screen,
  * and a VT_PROCESS owner told it has the screen again */
 static int vt_complete(int n)
@@ -110,7 +117,7 @@ static int vt_complete(int n)
 		r = fb_tty_switch(n);
 	} else {
 		r = fb_tty_switch(n);
-		fb_tty_set_graphics(0);
+		text_back();
 	}
 	if (!r && vt_modes[n].mode == VT_PROCESS && !vt_signal(vt_mode_owner[n], vt_modes[n].acqsig))
 		vt_reset(n);
@@ -214,7 +221,7 @@ int vt_ioctl(int vt, uint32_t cmd, uint64_t arg, int *ret)
 		kd_mode[v] = (uint8_t)arg;
 		kd_owner[v] = arg == KD_GRAPHICS ? (pid_t)cur->pid : 0;
 		if (v == fb_tty_active()) {
-			fb_tty_set_graphics(arg == KD_GRAPHICS);
+			if (arg == KD_GRAPHICS) fb_tty_set_graphics(1); else text_back();
 			fb_tty_drain();             /* the text is back when this returns, as on Linux */
 		}
 		*ret = 0;
@@ -326,7 +333,7 @@ void vt_task_gone(pid_t pid)
 		if (kd_owner[v] && kd_owner[v] == pid) {
 			kd_owner[v] = 0;
 			kd_mode[v] = KD_TEXT;
-			if (v == fb_tty_active()) fb_tty_set_graphics(0);
+			if (v == fb_tty_active()) text_back();
 		}
 		if (vt_mode_owner[v] && vt_mode_owner[v] == pid) {
 			vt_reset(v);

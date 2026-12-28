@@ -51,7 +51,6 @@ void power_supply_remove(const char *name);   /* gone (a battery taken out): lea
 int  power_supply_get(int idx, ps_t *out);     /* 0, or -1 past the end */
 void power_lid_set(int open);                 /* the lid: 1 open, 0 closed */
 int  power_lid_get(void);                      /* -1 unknown (no driver knows it) */
-struct vfs_inode;
-struct vfs_inode *power_supply_sysfs_root(void);   /* /sys/class/power_supply */
+void power_supply_init(void);                  /* the class, empty */
 #endif
 #endif

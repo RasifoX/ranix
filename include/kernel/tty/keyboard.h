@@ -41,5 +41,6 @@ unsigned vt_kbd_shift_state(void);
  * LED_CAP 4). The keyboard driver keeps them and lights the LEDs. */
 uint8_t input_kbd_lockflags(void);
 void    input_kbd_set_lockflags(uint8_t f);
+void    input_kbd_relight(void);               /* the lights as the locks are */
 
 #endif

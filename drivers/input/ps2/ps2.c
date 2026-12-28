@@ -43,11 +43,14 @@ static int scroll_lock   = 0;
 
 /* ---- the lock lights ----
  * One state for every keyboard: a lock key on any of them changes it, and
- * each shows it. USB keyboards are set by their host controller's thread
+ * each shows it. In front of a desktop the lock keys are the desktop's: it writes
+ * EV_LED to a keyboard's eventN, and what the lights show is what came last. USB keyboards are set by their host controller's thread
  * (input_kbd_leds, input_kbd_led_gen); the PS/2 one here, from the interrupt:
  * 0xED, its ACK (0xFA), the bits, its ACK, with the ACKs kept off the keys.
  * No answer in 100 ms (no keyboard on the port): given up until the next. */
 static volatile uint32_t led_gen;
+static volatile uint8_t lights;   /* what they show, in USB HID order */
+static spinlock_t led_lock = SPINLOCK_INIT;   /* the three below; a program's write and an answer meet */
 static int     led_step;          /* 0 idle, 1 waiting for 0xED's ACK, 2 for the bits' */
 static uint8_t led_sent;
 static uint64_t led_at;
@@ -56,13 +59,11 @@ static int wait_write(void);
 
 static uint8_t leds_ps2(void)     /* bit 0 Scroll, 1 Num, 2 Caps */
 {
-    return (uint8_t)(scroll_lock | num_lock << 1 | caps_lock << 2);
+    uint8_t l = lights;
+    return (uint8_t)((l >> 2 & 1) | (l & 3) << 1);
 }
 
-uint8_t input_kbd_leds(void)      /* USB HID order: bit 0 Num, 1 Caps, 2 Scroll */
-{
-    return (uint8_t)(num_lock | caps_lock << 1 | scroll_lock << 2);
-}
+uint8_t input_kbd_leds(void) { return lights; }   /* USB HID order: bit 0 Num, 1 Caps, 2 Scroll */
 
 uint32_t input_kbd_led_gen(void) { return led_gen; }
 
@@ -78,19 +79,56 @@ static void ps2_led_send(uint8_t b)
     spin_unlock_irq(&ctl_lock, f);
 }
 
-static void leds_changed(void)
+/* the lights onto the keyboards */
+static void led_begin(void)       /* led_lock held */
 {
-    led_gen++;
-    input_dev_set_leds(input_kbd_leds());   /* EV_LED on every keyboard's eventN */
-    if (!kbd_port) return;
     if (led_step && kernel_ticks - led_at < TIMER_HZ / 10) return;   /* the running one sends again */
     led_step = 1;
     led_at = kernel_ticks;
     ps2_led_send(0xED);
 }
 
+static void leds_send(void)
+{
+    __atomic_add_fetch(&led_gen, 1, __ATOMIC_RELEASE);
+    if (!kbd_port) return;
+    uint64_t f = spin_lock_irq(&led_lock);
+    led_begin();
+    spin_unlock_irq(&led_lock, f);
+}
+
+static uint8_t locks_now(void)    /* in the order of lights */
+{
+    return (uint8_t)(__atomic_load_n(&num_lock, __ATOMIC_SEQ_CST) | __atomic_load_n(&caps_lock, __ATOMIC_SEQ_CST) << 1 |
+                     __atomic_load_n(&scroll_lock, __ATOMIC_SEQ_CST) << 2);
+}
+
+/* the locks changed: the lights show them */
+static void leds_changed(void)
+{
+    uint8_t l;
+    do {                          /* again when a key on another CPU changed them meanwhile */
+        l = locks_now();
+        __atomic_store_n(&lights, l, __ATOMIC_SEQ_CST);
+        input_dev_set_leds(l);    /* EV_LED on every keyboard's eventN */
+    } while (l != locks_now());
+    leds_send();
+}
+
+/* EV_LED came to a keyboard's eventN, from a program or from above (then the light is
+ * as it says already). The device's lock is held: no other device is told from here. */
+static void led_event(void *ctx, uint16_t type, uint16_t code, int32_t value)
+{
+    (void)ctx;
+    if (type != INPUT_EV_LED || code > 2) return;
+    uint8_t bit = (uint8_t)(1u << code);
+    uint8_t was = value ? __atomic_fetch_or(&lights, bit, __ATOMIC_ACQ_REL)
+                        : __atomic_fetch_and(&lights, (uint8_t)~bit, __ATOMIC_ACQ_REL);
+    if (!(was & bit) != !value) leds_send();
+}
+
 /* a byte that answers the LED command: 1 when it was one, not a key */
-static int led_answer(uint8_t sc)
+static int led_answer_locked(uint8_t sc)
 {
     if (!led_step || (sc != 0xFA && sc != 0xFE)) return 0;
     if (sc == 0xFE || kernel_ticks - led_at > TIMER_HZ / 10) { led_step = 0; return 1; }
@@ -100,14 +138,26 @@ static int led_answer(uint8_t sc)
         ps2_led_send(led_sent);
     } else {
         led_step = 0;
-        if (led_sent != leds_ps2()) leds_changed();   /* changed while it was going */
+        if (led_sent != leds_ps2()) led_begin();   /* changed while it was going */
     }
     return 1;
 }
+
+static int led_answer(uint8_t sc)
+{
+    uint64_t f = spin_lock_irq(&led_lock);
+    int r = led_answer_locked(sc);
+    spin_unlock_irq(&led_lock, f);
+    return r;
+}
+
+/* the text console is in front again, after a desktop that had the lights */
+void input_kbd_relight(void) { leds_changed(); }
+
 /* KDGKBLED's lock flags: LED_SCR 1, LED_NUM 2, LED_CAP 4 */
 uint8_t input_kbd_lockflags(void)
 {
-    return leds_ps2();
+    return (uint8_t)(scroll_lock | num_lock << 1 | caps_lock << 2);
 }
 
 void input_kbd_set_lockflags(uint8_t f)
@@ -153,6 +203,7 @@ static void kbd_caps(input_dev_info_t *i)
     i->mscbits = 1u << INPUT_MSC_SCAN;
     i->ledbits = 1u << INPUT_LED_NUML | 1u << INPUT_LED_CAPSL | 1u << INPUT_LED_SCROLLL;
     i->rep = 1;
+    i->event = led_event;
 }
 
 struct input_dev *input_kbd_dev_add(input_dev_info_t *i)
@@ -795,6 +846,7 @@ void ps2_kbd_init(void)
         kprintf(KERN_INFO "ps2: no i8042 controller\n");
     kbd_port = inb(PS2_STATUS) != 0xFF;
     num_lock = x86_bios_numlock();          /* as the BIOS left it, like Linux's kbd_status */
+    lights = (uint8_t)num_lock;
     for (int i = 0; i < 16 && (inb(PS2_STATUS) & 0x01) && inb(PS2_STATUS) != 0xFF; i++)
         inb(PS2_DATA);
 

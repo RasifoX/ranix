@@ -19,6 +19,8 @@
 #include <kernel/mm/bootmem.h>
 #include <kernel/mm/buddy.h>
 #include <kernel/mm/vm.h>
+#include <kernel/power_supply.h>
+#include <kernel/sleep.h>
 #include <kernel/proc.h>
 #include <kernel/cgroup.h>
 #include <kernel/lib/string.h>
@@ -89,6 +91,14 @@ static void panic_test_if_asked(void)
 	if (cmdline_has("panic_test")) {
 		arch_trap_undefined();
 	}
+}
+
+/* Device classes, before a driver finds something for them. */
+static void classes_init(void)
+{
+	input_core_init();
+	power_supply_init();
+	rtc_class_init();
 }
 
 /* The root ramfs and the fixed mount points under it. */
@@ -473,7 +483,7 @@ void kernel_main(void)
 	swap_kswapd_start();            /* the memory keeper: swap drain, leak scan; reclaim once swap is on */
 	mm_reclaim_ready = 1;           /* per-CPU areas exist: a failed allocation may reclaim (buddy.c) */
 	heap_trace_init();              /* kfree's deep trail on test and trace kernels (heap.c) */
-	input_core_init();
+	classes_init();
 	uinput_init();                  /* /dev/uinput: devices made by programs (drivers/input/uinput.c) */
 	tty_core_init();
 	pty_init();

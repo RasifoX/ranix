@@ -137,6 +137,7 @@ unsigned vt_kbd_shift_state(void) { return cur_shift; }
 static uint8_t lockflags_soft;
 __attribute__((weak)) uint8_t input_kbd_lockflags(void) { return lockflags_soft; }
 __attribute__((weak)) void input_kbd_set_lockflags(uint8_t f) { lockflags_soft = f & 7; }
+__attribute__((weak)) void input_kbd_relight(void) { }
 
 void vt_kbd_load_builtin(int which)
 {

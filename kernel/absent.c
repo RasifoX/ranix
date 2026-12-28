@@ -70,7 +70,7 @@ WEAK void ec_keys_init(void) {}
 WEAK void thermal_guard_init(void) {}
 WEAK int  power_supply_get(int idx, ps_t *out) { (void)idx; (void)out; return -1; }
 WEAK int  power_lid_get(void) { return -1; }
-WEAK struct vfs_inode *power_supply_sysfs_root(void) { return NULL; }
+WEAK void power_supply_init(void) {}
 WEAK vfs_inode_t *thermal_sysfs_file(void)   { return NULL; }
 WEAK vfs_inode_t *casper_ec_sysfs_file(void) { return NULL; }
 
@@ -139,7 +139,7 @@ WEAK int  coredump(process_t *p, int sig, arch_context_t *ctx) { (void)p; (void)
 
 /* SUSPEND (its processor side: arch/x86_64/absent.c) */
 WEAK struct vfs_inode *power_sysfs_root(void) { return NULL; }
-WEAK struct vfs_inode *rtc_sysfs_root(void)   { return NULL; }
+WEAK void rtc_class_init(void) {}
 
 /* BLK_DEV_LOOP */
 WEAK void loop_init(void) {}

@@ -50,7 +50,7 @@ void device_put(device_t *d)
 
 int device_path(const device_t *d, char *out, int cap)
 {
-	return d && d->node ? sysnode_path(d->node, out, cap) : -1;
+	return d ? sysnode_where(&d->node, out, cap) : -1;
 }
 
 /* ---- events ---- */
@@ -176,6 +176,5 @@ void device_del(device_t *d)
 	if (d->devt_valid && d->devname && d->fops) devfs_del(d->devname, d->devt);
 	in_lists(d, unlink_it, NULL);
 	device_uevent(d, "remove", NULL);
-	sysnode_remove(d->node);
-	d->node = NULL;
+	sysnode_remove(&d->node);
 }
