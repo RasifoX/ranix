@@ -3,10 +3,11 @@
  * SPDX-License-Identifier: EUPL-1.2
  */
 /*
- * Panel brightness on Intel graphics from Sunrise Point on: the PWM that feeds the
- * backlight sits in the south display registers, BLC_PWM_PCH_CTL2 holding the period and
- * the duty. The firmware has already set it up, so only the duty is touched, and only if
- * the PWM is running. Mapped on first use: a machine that never asks never touches it.
+ * Panel brightness on Intel graphics: the PWM that feeds the backlight sits in the south
+ * display registers. Up to Kaby Lake one register holds the period and the duty; from
+ * Tiger Lake on each has its own, and there are two such PWMs. The firmware has already
+ * set up the one the panel is on, so only the duty is touched, and only of a PWM that is
+ * running. Mapped on first use: a machine that never asks never touches it.
  */
 #include <kernel/pci.h>
 #include <kernel/mm/vm.h>
@@ -15,14 +16,17 @@
 #include <kernel/fb.h>
 
 #if defined(__x86_64__)
-#define BLC_PWM_PCH_CTL1 0xC8250
-#define BLC_PWM_PCH_CTL2 0xC8254
-#define BLC_ENABLE       (1u << 31)
-#define MIN_PCT          5              /* black is not a brightness: nobody could fix it */
+#define PWM_CTL     0xC8250u
+#define PWM_BOTH    0xC8254u            /* period << 16 | duty; later the period alone */
+#define PWM_DUTY    0xC8258u
+#define PWM_SECOND  0x100u              /* from the first to the second */
+#define PWM_ENABLE  (1u << 31)
+#define MIN_PCT     5                   /* black is not a brightness: nobody could fix it */
 
 static volatile uint8_t *mmio;
-static volatile int blank_duty = -1;      /* see backlight_unblank */
-static int probed;
+static volatile int64_t blank_duty = -1;  /* see backlight_unblank */
+static int probed, split;               /* split: period and duty apart */
+static uint32_t second;                 /* PWM_SECOND if the panel is on that one */
 
 static int probe(void)
 {
@@ -31,8 +35,11 @@ static int probe(void)
 	uint8_t bus, dev, fn;
 	if (pci_find_class(0x03, 0x00, 0x00, &bus, &dev, &fn) != 0) return 0;
 	if (pci_read16(bus, dev, fn, 0) != 0x8086) return 0;
-	uint16_t id = pci_read16(bus, dev, fn, 2);
-	if ((id >> 8) != 0x59 && (id >> 8) != 0x19) return 0;   /* Sky Lake, Kaby Lake */
+	switch (pci_read16(bus, dev, fn, 2) >> 8) {
+	case 0x19: case 0x59: break;                            /* Sky Lake, Kaby Lake */
+	case 0x9A: case 0x46: case 0xA7: split = 1; break;      /* Tiger, Alder, Raptor Lake */
+	default: return 0;
+	}
 	uint64_t bar = (pci_read32(bus, dev, fn, PCI_BAR0) & ~0xFUL) |
 	               (uint64_t)pci_read32(bus, dev, fn, PCI_BAR1) << 32;
 	if (!bar) return 0;
@@ -41,15 +48,26 @@ static int probe(void)
 }
 
 static uint32_t rd(uint32_t off) { return *(volatile uint32_t *)(mmio + off); }
+static void wr(uint32_t off, uint32_t v) { *(volatile uint32_t *)(mmio + off) = v; }
+
+static uint32_t period_of(void) { return split ? rd(PWM_BOTH + second) : rd(PWM_BOTH) >> 16; }
+static uint32_t duty_of(void) { return split ? rd(PWM_DUTY + second) : rd(PWM_BOTH) & 0xFFFF; }
+static void set_duty(uint32_t duty)
+{
+	if (split) wr(PWM_DUTY + second, duty);
+	else wr(PWM_BOTH, period_of() << 16 | duty);
+}
 
 /* percent, -1 when this machine has no such control */
 int backlight_get(void)
 {
-	if (!probe() || !(rd(BLC_PWM_PCH_CTL1) & BLC_ENABLE)) return -1;
-	uint32_t v = rd(BLC_PWM_PCH_CTL2), period = v >> 16, duty = v & 0xFFFF;
+	if (!probe()) return -1;
+	if (split && !(rd(PWM_CTL + second) & PWM_ENABLE)) second ^= PWM_SECOND;
+	if (!(rd(PWM_CTL + second) & PWM_ENABLE)) return -1;
+	uint32_t period = period_of();
 	if (!period) return -1;
 	if (blank_duty >= 0) return 0;
-	return (int)((duty * 100 + period / 2) / period);
+	return (int)(((uint64_t)duty_of() * 100 + period / 2) / period);
 }
 
 /* Blanked: duty 0, what it was kept. Any key, touch or USB input lights it again
@@ -58,17 +76,15 @@ int backlight_get(void)
 void backlight_unblank(void)
 {
 	if (blank_duty < 0 || !mmio) return;
-	uint32_t period = rd(BLC_PWM_PCH_CTL2) >> 16;
-	*(volatile uint32_t *)(mmio + BLC_PWM_PCH_CTL2) = period << 16 | (uint32_t)blank_duty;
+	set_duty((uint32_t)blank_duty);
 	blank_duty = -1;
 }
 
 static int backlight_blank(void)
 {
 	if (blank_duty >= 0) return 0;
-	uint32_t v = rd(BLC_PWM_PCH_CTL2);
-	blank_duty = (int)(v & 0xFFFF);
-	*(volatile uint32_t *)(mmio + BLC_PWM_PCH_CTL2) = v & 0xFFFF0000u;
+	blank_duty = duty_of();
+	set_duty(0);
 	return 0;
 }
 
@@ -79,8 +95,7 @@ int backlight_set(int pct)
 	blank_duty = -1;
 	if (pct < MIN_PCT) pct = MIN_PCT;
 	if (pct > 100) pct = 100;
-	uint32_t period = rd(BLC_PWM_PCH_CTL2) >> 16;
-	*(volatile uint32_t *)(mmio + BLC_PWM_PCH_CTL2) = period << 16 | (period * (uint32_t)pct / 100);
+	set_duty((uint32_t)((uint64_t)period_of() * (uint32_t)pct / 100));
 	return 0;
 }
 /* The line the display is scanning now, and how many lines a frame has. A program that
@@ -88,7 +103,7 @@ int backlight_set(int pct)
 int igd_scanline(uint32_t *total)
 {
 	static int pipe = -1;
-	if (!probe()) return -1;
+	if (!probe() || split) return -1;               /* other registers there */
 	if (pipe < 0) {
 		for (int i = 0; i < 3; i++)
 			if (rd(0x70180 + (uint32_t)i * 0x1000) & (1u << 31)) {   /* PLANE_CTL_1 */
